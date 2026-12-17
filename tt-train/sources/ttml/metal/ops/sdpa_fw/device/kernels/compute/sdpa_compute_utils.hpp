@@ -14,7 +14,6 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/recip.h"
-#include "api/compute/mask.h"
 #include "api/compute/matmul.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reduce.h"
@@ -63,7 +62,6 @@ void sdpa_fw_recip_tile_first_column(uint32_t idst) {
 //   update_row_max_values              -> reduce_c
 //   apply_exp_inplace_and_find_exp_sum -> sub_exp_block_bcast_cols_inplace (incl. the L1-acc row sum)
 //   update_exp_max_diffs               -> sub_exp_block
-//   row_reduce_tiles_inplace           -> matmul_reduce
 //   recip_tiles_inplace                -> recip_block_inplace
 //   matmul_qk_by_v, the QK^T loop      -> matmul_blocks
 // The causal mask stamp (sdpa_causal_mask_stamp.hpp) is a copy of its apply_causal_mask_lightweight.
@@ -177,24 +175,12 @@ void apply_exp_inplace_and_find_exp_sum(uint32_t cb_attention_weights, uint32_t 
     }
 }
 
-// Lightweight init for unary_bcast<COL> with B2D datacopy path.
-// Reads column 0 from a CB tile and replicates it to all 32 columns in a DST register.
-// Only reprograms UNPACK and MATH MOPs — safe inside a tile_regs_acquire block.
-// Uses reconfig_data_format_srcb so SrcA format register is preserved for the caller.
-void init_unary_bcast_col(uint32_t cb_col_vec) {
-    reconfig_data_format_srcb(cb_col_vec);
-    UNPACK((llk_unpack_A_init<BroadcastType::COL, false, EltwiseBinaryReuseDestType::NONE, false>(
-        false, false, cb_col_vec)));
-    MATH((llk_math_eltwise_unary_datacopy_init<ckernel::DataCopyType::B2D, DST_ACCUM_MODE, BroadcastType::COL>(
-        cb_col_vec)));
-}
-
 // O_cur = P @ V (+ O_prev * alpha) for the whole item. P is rows x Sk_chunk_t tiles (row-major), V is
 // Sk_chunk_t x Wt tiles (row-major, as read from DRAM). P @ V goes first, one block_h x block_w rectangle of
 // output tiles per DST pass (the whole DST), packed to cb_cur_mm_out. With `rescale`, O_prev * alpha is then
 // added onto it by the packer with L1-accumulate, as on main: rescale_block tiles of one row per DST pass,
-// the previous accumulator loaded at full fp32 (UnpackToDestFp32), its row's alpha broadcast into the spare
-// slot rescale_block, and the product formed on the SFPU. The packs of the two loops go through the same
+// the previous accumulator and its row's alpha (broadcast into the spare slot rescale_block) both loaded at full
+// fp32 (UnpackToDestFp32), and the product formed on the SFPU. The packs of the two loops go through the same
 // packer in order, so the accumulate always finds the matmul result in L1.
 template <uint32_t Sk_chunk_t, uint32_t rows>
 void matmul_qk_by_v(
@@ -263,7 +249,7 @@ void matmul_qk_by_v(
                 for (uint32_t j = 0; j < rescale_block; ++j) {
                     copy_tile(cb_prev_mm_out, r * Wt + col0 + j, j);
                 }
-                init_unary_bcast_col(cb_exp_max_diff);
+                unary_bcast_init<BroadcastType::COL>(cb_exp_max_diff);
                 unary_bcast<BroadcastType::COL>(cb_exp_max_diff, r, rescale_block);
                 mul_binary_tile_init();
                 for (uint32_t j = 0; j < rescale_block; ++j) {
@@ -283,11 +269,7 @@ void matmul_qk_by_v(
 }
 
 // exp(scale * (prev_max - cur_max)) for rows [row0, row0 + n) -> cb_exp_max_diff[row], n <= 4 (one DST slot
-// per row). The accurate FP32 exp, not the fast bf16 one: this factor rescales the running sum and the output
-// accumulator once per K/V step and is exactly exp(0) whenever the row max did not move. The fast exp returns slightly
-// more than 1 there, so over n steps the sum, the output and the stored lse drift upward
-// (https://github.com/tenstorrent/tt-metal/issues/64302). Both max values are column vectors, so only the left faces
-// (VectorMode::C, which hold column 0) are computed.
+// per row), with the FP32 scale and the accurate exp. Both max values are column vectors, so only column 0 is computed.
 template <uint32_t scaler_fp32>
 void update_exp_max_diffs(
     uint32_t cb_prev_max_value, uint32_t cb_cur_max_value, uint32_t cb_exp_max_diff, uint32_t row0, uint32_t n) {
@@ -297,13 +279,9 @@ void update_exp_max_diffs(
     for (uint32_t i = 0; i < n; ++i) {
         sub_tiles(cb_prev_max_value, cb_cur_max_value, /* tile_idx */ row0 + i, /* tile_idx */ row0 + i, i);
     }
-    binop_with_scalar_tile_init();
-    for (uint32_t i = 0; i < n; ++i) {
-        mul_unary_tile(i, scaler_fp32);
-    }
     exp_tile_init</* approx */ false>();
     for (uint32_t i = 0; i < n; ++i) {
-        exp_tile</* approx */ false>(i, VectorMode::C);
+        sdpa_exp_tile_first_column_scaled<scaler_fp32>(i);
     }
     tile_regs_commit();
 
@@ -315,12 +293,10 @@ void update_exp_max_diffs(
     tile_regs_release();
 }
 
-// cur_sum[row] = prev_sum[row] * exp_max_diff[row] + cur_sum[row] for rows [row0, row0 + n), in place, in FP32 on
-// the SFPU. Two DST slots per row (sum, operand), so n <= 2. Both sum CBs are UnpackToDestFp32, so the running sum
-// reaches DST exactly, as the output accumulator does in matmul_qk_by_v: read through SrcA it lost up to 2^-10 of its
-// value (TF32) on every K/V step while the accumulator did not, so O = acc / sum drifted upward linearly in the step
-// count (https://github.com/tenstorrent/tt-metal/issues/64302). The factor is column-broadcast the same way as in
-// matmul_qk_by_v, so the sum and the accumulator are rescaled by the same value.
+// cur_sum[row] += prev_sum[row] * exp_max_diff[row] for rows [row0, row0 + n), in FP32: the product is formed on the
+// SFPU and added onto cur_sum in L1 by the packer (L1-accumulate), as matmul_qk_by_v adds O_prev * alpha onto O. The
+// sum CBs and cb_exp_max_diff are UnpackToDestFp32, so every operand reaches DST exactly, and the factor is
+// column-broadcast as in matmul_qk_by_v. Two DST slots per row (sum, factor), so n <= 2.
 void update_cur_exp_sums_inplace(
     uint32_t cb_prev_sum_exp, uint32_t cb_cur_sum_exp, uint32_t cb_exp_max_diff, uint32_t row0, uint32_t n) {
     tile_regs_acquire();
@@ -329,7 +305,7 @@ void update_cur_exp_sums_inplace(
     for (uint32_t i = 0; i < n; ++i) {
         copy_tile(cb_prev_sum_exp, /* tile_idx */ row0 + i, /* register idx */ i);
     }
-    init_unary_bcast_col(cb_exp_max_diff);
+    unary_bcast_init<BroadcastType::COL>(cb_exp_max_diff);
     for (uint32_t i = 0; i < n; ++i) {
         unary_bcast<BroadcastType::COL>(cb_exp_max_diff, /* tile_idx */ row0 + i, /* register idx */ n + i);
     }
@@ -337,56 +313,32 @@ void update_cur_exp_sums_inplace(
     for (uint32_t i = 0; i < n; ++i) {
         mul_binary_tile(i, n + i, i);
     }
-    reconfig_data_format(cb_cur_sum_exp, cb_cur_sum_exp);
-    copy_init(cb_cur_sum_exp);
-    for (uint32_t i = 0; i < n; ++i) {
-        copy_tile(cb_cur_sum_exp, /* tile_idx */ row0 + i, /* register idx */ n + i);
-    }
-    add_binary_tile_init();
-    for (uint32_t i = 0; i < n; ++i) {
-        add_binary_tile(i, n + i, i);
-    }
     tile_regs_commit();
 
     tile_regs_wait();
     pack_to(cb_cur_sum_exp);
+    pack_reconfig_l1_acc(1);
     for (uint32_t i = 0; i < n; ++i) {
         pack_tile</* out_of_order */ true>(i, cb_cur_sum_exp, /* offset */ row0 + i);
     }
+    pack_reconfig_l1_acc(0);
     tile_regs_release();
 }
 
-// Row-reduce the running exp sums [row0, row0 + n) of cb_sum in place (matmul with a ones column), n <= 4; each
-// result is a column vector (value in column 0 of each row). cb_sum is UnpackToDestFp32, which a matmul operand cannot
-// be, so the tiles go through cb_sum_reduce (default unpack mode) first: their one TF32 rounding happens here, once
-// per row.
-template <uint32_t cb_matmul_reduce, uint32_t cb_sum_reduce>
+// Row-reduce the running exp sums [row0, row0 + n) of cb_sum in place, n <= 4: each row's 32 columns are summed in
+// FP32 on the SFPU, the result in column 0 of the row. cb_sum is UnpackToDestFp32, so the tiles reach DST exactly.
 void row_reduce_exp_sums_inplace(uint32_t cb_sum, uint32_t row0, uint32_t n) {
-    cb_reserve_back(cb_sum_reduce, n);
     tile_regs_acquire();
     reconfig_data_format(cb_sum, cb_sum);
     copy_init(cb_sum);
     for (uint32_t i = 0; i < n; ++i) {
         copy_tile(cb_sum, /* tile_idx */ row0 + i, i);
     }
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_to(cb_sum_reduce);
+    sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
     for (uint32_t i = 0; i < n; ++i) {
-        pack_tile</* out_of_order */ true>(i, cb_sum_reduce, /* offset */ i);
-    }
-    tile_regs_release();
-    cb_push_back(cb_sum_reduce, n);
-
-    cb_wait_front(cb_sum_reduce, n);
-    reconfig_data_format(cb_matmul_reduce, cb_sum_reduce);
-    tile_regs_acquire();
-    matmul_init(cb_sum_reduce, cb_matmul_reduce, 0);
-    for (uint32_t i = 0; i < n; ++i) {
-        matmul_tiles(cb_sum_reduce, cb_matmul_reduce, /* tile_idx */ i, /* tile_idx */ 0, i);
+        sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(i);
     }
     tile_regs_commit();
-    cb_pop_front(cb_sum_reduce, n);
 
     tile_regs_wait();
     pack_to(cb_sum);
@@ -418,8 +370,7 @@ void recip_tiles_inplace(uint32_t cb_in_idx, uint32_t row0, uint32_t n) {
     tile_regs_release();
 }
 
-// lse[row] = scale * max + log(sum_exp) in FP32, packed to cb_out_lse[row] with the value in every column, so a
-// consumer can load it with copy_tile instead of column-broadcasting column 0 through SrcB at TF32 precision. The row
+// lse[row] = scale * max + log(sum_exp) in FP32, packed to cb_out_lse[row] with the value in every column. The row
 // max (bf16, exact in TF32) and the row sum (an UnpackToDestFp32 CB, so unary_bcast reads it exactly) are
 // column-broadcast into DST. Max is unscaled (raw QK^T max), so it is multiplied by scale.
 void compute_and_pack_lse(

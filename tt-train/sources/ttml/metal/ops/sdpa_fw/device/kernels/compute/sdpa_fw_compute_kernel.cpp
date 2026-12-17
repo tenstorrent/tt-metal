@@ -20,7 +20,6 @@
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
-#include "api/compute/mask.h"
 #include "api/compute/matmul.h"
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
@@ -82,7 +81,6 @@ constexpr uint32_t cb_value = tt::CBIndex::c_2;
 constexpr uint32_t cb_attn_mask = tt::CBIndex::c_3;
 constexpr uint32_t cb_intermediates = tt::CBIndex::c_4;
 constexpr uint32_t cb_reduction_scaler = tt::CBIndex::c_5;
-constexpr uint32_t cb_matmul_reduce = tt::CBIndex::c_6;  // ones-column tile: row reduce of the sum
 constexpr uint32_t cb_attention_weights = tt::CBIndex::c_7;
 
 constexpr uint32_t cb_prev_max = tt::CBIndex::c_8;       // used to store previous max value
@@ -95,7 +93,6 @@ constexpr uint32_t cb_cur_mm_out = tt::CBIndex::c_14;    // used for holding cur
 
 constexpr uint32_t cb_output = tt::CBIndex::c_15;
 constexpr uint32_t cb_gate = tt::CBIndex::c_16;
-constexpr uint32_t cb_sum_reduce = tt::CBIndex::c_17;  // default-mode copy of the exp sums for their row reduce
 
 // Finalize a chunk from its running state: out = (O / sum) [* sigmoid(gate)], and lse for the backward
 // pass. Consumes (pops) the three state CBs and the gate.
@@ -103,13 +100,12 @@ FORCE_INLINE void finalize_chunk(uint32_t cb_mm_out, uint32_t cb_max, uint32_t c
     cb_wait_front(cb_mm_out, out_tiles);
     cb_wait_front(cb_max, rows);
     cb_wait_front(cb_sum_exp, rows);
-    cb_wait_front(cb_matmul_reduce, onetile);
 
     // The row sum so far is per 32-column tile column; reduce it to one value per row (in place).
     cb_pop_front(cb_sum_exp, rows);
     cb_reserve_back(cb_sum_exp, rows);
     for (uint32_t r0 = 0; r0 < rows; r0 += kRowsPerPass) {
-        row_reduce_exp_sums_inplace<cb_matmul_reduce, cb_sum_reduce>(cb_sum_exp, r0, rows_in_pass(r0, kRowsPerPass));
+        row_reduce_exp_sums_inplace(cb_sum_exp, r0, rows_in_pass(r0, kRowsPerPass));
     }
     cb_push_back(cb_sum_exp, rows);
     cb_wait_front(cb_sum_exp, rows);
@@ -149,8 +145,7 @@ FORCE_INLINE void finalize_chunk(uint32_t cb_mm_out, uint32_t cb_max, uint32_t c
             }
 
             // Load this row's 1/sum_exp with column broadcast to DST[block_size]. The sum CBs are
-            // UnpackToDestFp32, so unary_bcast reads them exactly (through DST, not SrcB); its own init matches
-            // that path.
+            // UnpackToDestFp32, so unary_bcast reads them exactly (through DST, not SrcB).
             reconfig_data_format(cb_sum_exp, cb_sum_exp);
             unary_bcast_init<BroadcastType::COL>(cb_sum_exp);
             unary_bcast<BroadcastType::COL>(cb_sum_exp, r, block_size);
@@ -352,9 +347,6 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
 
         // (2) alpha = exp(scale * (old max - new max)): the running sum and output of the previous steps
         //     were computed against the old max, so they get scaled by alpha before this step's are added.
-        //     Alpha uses the accurate exp and the running sum is rescaled in FP32 (see update_exp_max_diffs and
-        //     update_cur_exp_sums_inplace), so neither drifts with the step count
-        //     (NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference, https://github.com/tenstorrent/tt-metal/issues/64302).
         if (!first_step) {
             cb_reserve_back(cb_exp_max_diff, rows);
             for (uint32_t r0 = 0; r0 < rows; r0 += kRowsPerPass) {
@@ -391,8 +383,8 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
         cb_pop_front(cb_attention_weights, score_tiles);
         cb_pop_front(cb_value, v_tiles);
 
-        // (5) sum = sum_prev * alpha + sum_step, in place (CB holds exactly rows tiles, pop + reserve lands
-        //     on the same slots)
+        // (5) sum = sum_prev * alpha + sum_step, the product added onto sum_step in L1 (CB holds exactly rows
+        //     tiles, pop + reserve lands on the same slots)
         if (!first_step) {
             cb_wait_front(alias_cb_prev_sum_exp, rows);
             cb_wait_front(alias_cb_cur_sum_exp, rows);

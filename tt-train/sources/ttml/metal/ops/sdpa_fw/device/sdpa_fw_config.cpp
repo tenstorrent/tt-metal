@@ -73,10 +73,7 @@ SDPAForwardCbTiles cb_tiles(const SDPAForwardShape& shape, const SDPAForwardChun
         .stat = rows,
         .mm_out = rows * shape.vWt,
         .output = rows * shape.vWt,
-        .reduction_scaler = 1U,
-        .matmul_reduce = 1U,
-        // The row reduce goes one DST pass of rows at a time: at most 4 fp32 tiles.
-        .sum_reduce = std::min(rows, 4U)};
+        .reduction_scaler = 1U};
 }
 
 std::array<SDPAForwardCb, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& t) {
@@ -93,7 +90,6 @@ std::array<SDPAForwardCb, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& 
         {kAttnMaskCbIndex, bf16, t.attn_mask},
         {kIntermediateCbIndex, fp32, t.intermediate},
         {kReductionScalerCbIndex, bf16, t.reduction_scaler},
-        {kMatMulReduceCbIndex, bf16, t.matmul_reduce},
         {kAttentionWeightsCbIndex, fp32, t.attention_weights},
         {kPrevMaxValueCbIndex, bf16, t.stat},
         {kCurMaxValueCbIndex, bf16, t.stat},
@@ -104,7 +100,6 @@ std::array<SDPAForwardCb, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& 
         {kCurMmOutCbIndex, fp32, t.mm_out},
         {kOutputCbIndex, bf16, t.output},
         {kGateCbIndex, bf16, t.gate},
-        {kSumReduceCbIndex, fp32, t.sum_reduce},
     }};
 }
 

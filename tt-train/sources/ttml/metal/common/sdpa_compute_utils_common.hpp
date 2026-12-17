@@ -92,6 +92,24 @@ inline void mul_then_sfpi_exp() {
 }  // namespace _sdpa_detail
 #endif  // ARCH_WORMHOLE
 
+namespace _sdpa_detail {
+// exp(scale * x) on one face's even columns (4 SFPU rows, DEST stride 2), which hold column 0: an FP32 multiply by the
+// scale, then the accurate exp that exp_tile<false> runs.
+template <bool is_fp32_dest_acc_en, uint32_t scaler_fp32>
+inline void scaled_exp_accurate_first_column() {
+    constexpr float scale = __builtin_bit_cast(float, scaler_fp32);
+    for (int d = 0; d < 4; d++) {
+        const sfpi::vFloat val = sfpi::dst_reg[0] * scale;
+        sfpi::vFloat result = ckernel::sfpu::_sfpu_exp_accurate_<is_fp32_dest_acc_en>(val);
+        if constexpr (!is_fp32_dest_acc_en) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+        sfpi::dst_reg[0] = result;
+        sfpi::dst_reg += 2;
+    }
+}
+}  // namespace _sdpa_detail
+
 #endif  // TRISC_MATH
 
 // Full-tile exp (8 SFPU face groups, VectorMode::RC).
@@ -152,5 +170,16 @@ inline void sdpa_exp_tile_scaled(uint32_t idst) {
 #endif
 #elif defined(ARCH_BLACKHOLE)
     sdpa_exp_tile(idst);
+#endif
+}
+
+// exp(scale * x) on column 0 of a tile: the left faces (VectorMode::C), even columns only, a quarter of a full-tile
+// exp's SFPU vectors. FP32 scale and the accurate exp, as mul_unary_tile + exp_tile<false> compute them. Needs an SFPU
+// init first (exp_tile_init<false>).
+template <uint32_t scaler_fp32>
+inline void sdpa_exp_tile_first_column_scaled(uint32_t idst) {
+#ifdef TRISC_MATH
+    _llk_math_eltwise_unary_sfpu_params_(
+        _sdpa_detail::scaled_exp_accurate_first_column<DST_ACCUM_MODE, scaler_fp32>, idst, VectorMode::C);
 #endif
 }
