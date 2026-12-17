@@ -157,6 +157,7 @@ inline DecodedCompileTime decode_emitted_ct(const std::vector<uint32_t>& ct, uin
         }
     }
     m.mcast.remote_count_known = (control >> 18) & 1u;
+    m.mcast.shared_signal_source = (control >> 22) & 1u;
     if (m.mcast.remote_count_known) {
         m.mcast.uniform_remote_count = next();
     }

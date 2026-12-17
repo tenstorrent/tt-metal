@@ -971,6 +971,9 @@ TEST_F(McastHostFixture, RotatingFlagChannelsShareBoundSignalSource) {
     EXPECT_EQ(emitted_semaphore(ct, wire::DATA_READY, ct_offset), 11u);
     EXPECT_EQ(emitted_semaphore(ct, wire::CONSUMER_READY, ct_offset), 12u);
     EXPECT_EQ(emitted_semaphore(ct, wire::SIGNAL_SOURCE, ct_offset), 10u);
+    // Only the borrower initializes conditionally; the owner keeps the unshared single store.
+    EXPECT_TRUE(emitted_metadata(ct, ct_offset).mcast.shared_signal_source);
+    EXPECT_FALSE(emitted_metadata(ct).mcast.shared_signal_source);
 
     // The binding must name an existing semaphore on the senders, of a rotating Flag channel.
     auto missing = make_mcast(device_, {rotating}, {.signal_source_semaphore_id = 15u});

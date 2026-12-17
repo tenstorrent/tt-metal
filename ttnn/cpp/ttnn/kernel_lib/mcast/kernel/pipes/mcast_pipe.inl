@@ -28,7 +28,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    bool SHARED_SIGNAL_SOURCE>
 FORCE_INLINE SenderPipeImpl<
     NOC_ID,
     DataReadyBinding,
@@ -38,7 +39,8 @@ FORCE_INLINE SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::SenderPipeImpl(const Noc& noc, const SenderRuntimeArgumentsFor<MAX_RECTS>& runtime_args) :
+    MAX_RECTS,
+    SHARED_SIGNAL_SOURCE>::SenderPipeImpl(const Noc& noc, const SenderRuntimeArgumentsFor<MAX_RECTS>& runtime_args) :
     noc_(noc),
     data_ready_(detail::make_mcast_semaphore<DataReadyBinding{}>()),
     consumer_ready_(detail::make_mcast_semaphore<ConsumerReadyBinding{}>()),
@@ -53,15 +55,20 @@ FORCE_INLINE SenderPipeImpl<
         ASSERT((rectangle.sender_mcast_mode == SenderMcastMode::LocalCopy) == (rectangle.remote_count == 0));
         loopback_ |= rectangle.sender_mcast_mode == SenderMcastMode::LocalCopy ||
                      rectangle.sender_mcast_mode == SenderMcastMode::MulticastIncludeSource;
-        include_source_ |= rectangle.sender_mcast_mode == SenderMcastMode::MulticastIncludeSource;
+        include_source_rectangle_ |= rectangle.sender_mcast_mode == SenderMcastMode::MulticastIncludeSource;
     }
     // Never initialize data-ready or consumer-ready cells: receivers may already have acknowledged readiness.
     // The signal source is local and never written remotely. Channels sharing it on this RISC initialize
     // it once: after the first store, later pipes see VALID and leave the cell the NoC may be reading alone.
-    if constexpr (SPLIT_SIGNAL_SOURCE) {
+    // An unshared source has one initializer, so it skips that check.
+    if constexpr (SHARED_SIGNAL_SOURCE) {
         if (signal_source_.value() != VALID) {
             signal_source_.set(VALID);
         }
+    } else if constexpr (SPLIT_SIGNAL_SOURCE) {
+        signal_source_.set(VALID);
+    }
+    if constexpr (SPLIT_SIGNAL_SOURCE) {
         value_landed(signal_source_.value());  // the NoC reads the cell as the multicast source
     }
 }
@@ -75,7 +82,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    bool SHARED_SIGNAL_SOURCE>
 template <SourceL1Guard SOURCE_GUARD>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
@@ -86,7 +94,8 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::send(uint32_t src_l1, uint32_t dst_l1, uint32_t size, uint32_t value) {
+    MAX_RECTS,
+    SHARED_SIGNAL_SOURCE>::send(uint32_t src_l1, uint32_t dst_l1, uint32_t size, uint32_t value) {
     ASSERT(value >= VALID);
     if constexpr (DATA_READY_SIGNAL == DataReadySignal::Counter) {
         ASSERT(value == VALID);
@@ -115,7 +124,7 @@ FORCE_INLINE void SenderPipeImpl<
     // guards apply. Wait for ACKED completion only when we wrote a local destination.
     // The Counter atomic barrier also covers the self-targeted increment above.
     fence_<SOURCE_GUARD>(loopback_ && src_l1 != dst_l1, !SPLIT_SIGNAL_SOURCE || value != VALID);
-    settle_own_flag_(value, include_source_ && src_l1 != dst_l1);
+    settle_own_flag_(value, include_source_() && src_l1 != dst_l1);
 }
 
 template <
@@ -127,7 +136,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    bool SHARED_SIGNAL_SOURCE>
 template <SenderMcastMode RECTANGLE_MCAST_MODE>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
@@ -138,7 +148,8 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::
+    MAX_RECTS,
+    SHARED_SIGNAL_SOURCE>::
     send_rectangle_(
         const RectangleRuntimeArguments& rectangle, uint32_t src_l1, uint32_t dst_l1, uint32_t size, uint32_t value) {
     if constexpr (RECTANGLE_MCAST_MODE == SenderMcastMode::Unknown) {
@@ -175,7 +186,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    bool SHARED_SIGNAL_SOURCE>
 template <SourceL1Guard SOURCE_GUARD>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
@@ -186,7 +198,8 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::send_signal(uint32_t value) {
+    MAX_RECTS,
+    SHARED_SIGNAL_SOURCE>::send_signal(uint32_t value) {
     if constexpr (PRE_HANDSHAKE) {
         consumer_ready_.wait(args_.ack_count);
         consumer_ready_.set(0);
@@ -235,7 +248,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    bool SHARED_SIGNAL_SOURCE>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
     DataReadyBinding,
@@ -245,7 +259,8 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::
+    MAX_RECTS,
+    SHARED_SIGNAL_SOURCE>::
     send_data_(
         const RectangleRuntimeArguments& rectangle,
         bool loopback,
@@ -282,7 +297,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    bool SHARED_SIGNAL_SOURCE>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
     DataReadyBinding,
@@ -292,7 +308,8 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::
+    MAX_RECTS,
+    SHARED_SIGNAL_SOURCE>::
     signal_ready_(const RectangleRuntimeArguments& rectangle, bool loopback, uint32_t mcast_dests, uint32_t value) {
     const auto& r = rectangle.bounds;  // Already in routing order, prepared by the host.
     if constexpr (DATA_READY_SIGNAL == DataReadySignal::Counter) {
@@ -336,7 +353,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    bool SHARED_SIGNAL_SOURCE>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
     DataReadyBinding,
@@ -346,7 +364,8 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::settle_own_flag_(uint32_t value, bool self_delivered) {
+    MAX_RECTS,
+    SHARED_SIGNAL_SOURCE>::settle_own_flag_(uint32_t value, bool self_delivered) {
     if constexpr (SPLIT_SIGNAL_SOURCE) {
         // A value above VALID was staged in the data-ready cell. VALID left it untouched unless the
         // loopback multicast delivered it here; fence_() waited for that write to land.
@@ -367,7 +386,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    bool SHARED_SIGNAL_SOURCE>
 template <SourceL1Guard SOURCE_GUARD>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
@@ -378,7 +398,8 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::fence_(bool loopback, bool reused_flag_source) {
+    MAX_RECTS,
+    SHARED_SIGNAL_SOURCE>::fence_(bool loopback, bool reused_flag_source) {
     // Loopback and local unicast copies require ACKED completion to protect the locally published
     // destination as well as the source lifetime, independent of SOURCE_GUARD.
     if (loopback) {
@@ -406,7 +427,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL,
     bool ROTATING_SENDER,
     SenderMcastMode SENDER_MCAST_MODE,
-    uint32_t MAX_RECTS>
+    uint32_t MAX_RECTS,
+    bool SHARED_SIGNAL_SOURCE>
 FORCE_INLINE void SenderPipeImpl<
     NOC_ID,
     DataReadyBinding,
@@ -416,7 +438,8 @@ FORCE_INLINE void SenderPipeImpl<
     DATA_READY_SIGNAL,
     ROTATING_SENDER,
     SENDER_MCAST_MODE,
-    MAX_RECTS>::local_copy_(uint32_t src_l1, uint32_t dst_l1, uint32_t size) {
+    MAX_RECTS,
+    SHARED_SIGNAL_SOURCE>::local_copy_(uint32_t src_l1, uint32_t dst_l1, uint32_t size) {
     // PRECONDITION: src_l1 != dst_l1 (send() owns that test, so it can pair the copy with its fence).
     // Issued on the write channel so it settles under the caller's / the pipe's own write accounting;
     // the completion wait belongs to send().

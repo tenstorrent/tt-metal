@@ -57,6 +57,8 @@ struct McastMetadata {
     dataflow_kernel_lib::SenderMcastMode sender_mcast_mode = dataflow_kernel_lib::SenderMcastMode::Unknown;
     bool has_remote_receivers = false;
     uint32_t flags = 0;
+    // A rotating Flag channel relaying VALID from a signal source another channel also binds.
+    bool shared_signal_source = false;
 };
 
 constexpr uint32_t ABSENT = 0;

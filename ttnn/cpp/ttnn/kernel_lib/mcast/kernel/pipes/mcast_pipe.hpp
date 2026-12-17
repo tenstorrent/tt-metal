@@ -60,6 +60,7 @@ namespace detail {
 //   * SignalSourceBinding       — local cell holding VALID, the source of outgoing rotating Flag signals.
 //   * DATA_READY_SIGNAL          — Flag (default) or Counter.
 //   * ROTATING_SENDER            — whether this core sends on some rounds and receives on others.
+//   * SHARED_SIGNAL_SOURCE       — another channel on this RISC binds the same signal source.
 // Semaphore arguments accept either legacy numeric IDs or native SemaphoreBindingToken values.
 // An unused role accepts nullptr; no Semaphore is constructed for that role.
 //
@@ -77,7 +78,8 @@ template <
     DataReadySignal DATA_READY_SIGNAL = DataReadySignal::Flag,
     bool ROTATING_SENDER = false,
     SenderMcastMode SENDER_MCAST_MODE = SenderMcastMode::Unknown,
-    uint32_t MAX_RECTS = 1>
+    uint32_t MAX_RECTS = 1,
+    bool SHARED_SIGNAL_SOURCE = false>
 class SenderPipeImpl {
     static_assert(MAX_RECTS >= 1 && MAX_RECTS <= MAX_MCAST_RECTANGLES, "Multicast supports one to three rectangles");
     static_assert(
@@ -146,7 +148,14 @@ private:
     // Sender membership selects the payload fence even when src == dst skips a local write.
     bool loopback_ = false;
     // A loopback multicast to a different dst_l1 also delivers the Flag to this core's data-ready cell.
-    bool include_source_ = false;
+    FORCE_INLINE bool include_source_() const {
+        if constexpr (SENDER_MCAST_MODE == SenderMcastMode::Unknown) {
+            return include_source_rectangle_;
+        } else {
+            return SENDER_MCAST_MODE == SenderMcastMode::MulticastIncludeSource;
+        }
+    }
+    bool include_source_rectangle_ = false;
 };
 
 // =============================================================================
