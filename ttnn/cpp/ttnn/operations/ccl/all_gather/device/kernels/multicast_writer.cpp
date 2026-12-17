@@ -4,8 +4,9 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/global_semaphore.h"
+#include "experimental/kernel_args.h"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/routing_plane_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/api_common.h"
@@ -27,7 +28,6 @@ inline FabricRange make_fabric_range(uint8_t e, uint8_t w, uint8_t n, uint8_t s)
 
 #include "all_gather_common_metal2.hpp"
 
-using address_t = uint32_t;
 namespace ag = ttnn::operations::ccl::all_gather_walk;
 
 // Multicast writer: CB consumer, owns all fabric. Each packet goes once over every connection (one per direction with
@@ -46,7 +46,6 @@ void kernel_main() {
     constexpr uint32_t unit_bytes = get_named_compile_time_arg_val("unit_bytes");
     constexpr uint32_t packet_cap = get_named_compile_time_arg_val("packet_cap");
     constexpr uint32_t packets_per_slot = get_named_compile_time_arg_val("packets_per_slot");
-    constexpr uint32_t cb0_id = get_named_compile_time_arg_val("cb0_id");
     constexpr uint32_t slot_bytes = get_named_compile_time_arg_val("slot_bytes");
     constexpr uint32_t num_connections = get_named_compile_time_arg_val("num_connections");
     constexpr bool load_balance_across_alt_routes =
@@ -70,32 +69,30 @@ void kernel_main() {
     ///////////////////////////////////////////////////
     // RUNTIME ARGS
     ///////////////////////////////////////////////////
-    size_t arg_idx = 0;
-    const uint32_t slice_count = get_arg_val<uint32_t>(arg_idx++);
-    const address_t barrier_sem = get_arg_val<uint32_t>(arg_idx++);
-    const address_t done_sem = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);  // mirror core (semaphore location)
-    const uint32_t sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_init_credits = get_arg_val<uint32_t>(arg_idx++);  // one from every other device
-    const uint8_t e_hops = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t w_hops = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t n_hops = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t s_hops = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t e_dir = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t w_dir = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t n_dir = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t s_dir = get_arg_val<uint32_t>(arg_idx++);
-    size_t arg_for_fab = arg_idx;
+    const uint32_t slice_count = get_arg(args::slice_count);
+    const uint32_t sem_noc0_x = get_arg(args::sem_noc0_x);  // mirror core (semaphore location)
+    const uint32_t sem_noc0_y = get_arg(args::sem_noc0_y);
+    const uint32_t num_init_credits = get_arg(args::num_init_credits);  // one from every other device
+    const uint8_t e_hops = get_arg(args::e_hops);
+    const uint8_t w_hops = get_arg(args::w_hops);
+    const uint8_t n_hops = get_arg(args::n_hops);
+    const uint8_t s_hops = get_arg(args::s_hops);
+    const uint8_t e_dir = get_arg(args::e_dir);
+    const uint8_t w_dir = get_arg(args::w_dir);
+    const uint8_t n_dir = get_arg(args::n_dir);
+    const uint8_t s_dir = get_arg(args::s_dir);
 
     Noc noc;
-    CircularBuffer cb(cb0_id);
+    DataflowBuffer in0(dfb::in0);
+    GlobalSemaphore barrier_sem(global_sem::barrier);
+    GlobalSemaphore done_sem(global_sem::done);
 
     ///////////////////////////////////////////////////
     // FABRIC INIT
     ///////////////////////////////////////////////////
 
     tt::tt_fabric::RoutingPlaneConnectionManager fabric_connection;
-    tt::tt_fabric::common::experimental::open_connections(fabric_connection, num_connections, arg_for_fab);
+    tt::tt_fabric::common::experimental::open_connections(fabric_connection, fabric::routes);
 
     // One connection per direction with a neighbor, in the host's order: the E and W lines, then the S and N spines,
     // which branch E and W at every hop. Each hop count is placed at its direction's index; an absent branch (hop == 0)
@@ -143,7 +140,7 @@ void kernel_main() {
         scatter_route_id[r] = PacketHeaderPool::allocate_header_n(num_connections);
     }
     // Sends one credit to the mirror core on every other device, over route r.
-    auto signal_all = [&](address_t sem, uint32_t r) {
+    auto signal_all = [&](const GlobalSemaphore& sem, uint32_t r) {
         fabric_api::fabric_multicast_noc_unicast_atomic_inc_set_state<
             UnicastAtomicIncUpdateMask::DstAddr | UnicastAtomicIncUpdateMask::Val | UnicastAtomicIncUpdateMask::Flush>(
             fabric_connection,
@@ -152,7 +149,7 @@ void kernel_main() {
             starts,
 #endif
             ranges[r],
-            tt::tt_fabric::NocUnicastAtomicIncCommandHeader{ag::noc0_addr(sem_noc0_x, sem_noc0_y, sem), 1});
+            tt::tt_fabric::NocUnicastAtomicIncCommandHeader{ag::noc0_addr(sem_noc0_x, sem_noc0_y, sem.address()), 1});
         fabric_api::fabric_multicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::None>(
             fabric_connection, unicast_route_id[r]);
         noc.async_writes_flushed();
@@ -179,7 +176,7 @@ void kernel_main() {
     }
     // Our data goes into every other device's output: wait until all are alive (each sent its init the same way). Our
     // reader fills the slots and does the local copy meanwhile.
-    GlobalSemaphore(barrier_sem).down(num_init_credits);
+    barrier_sem.down(num_init_credits);
 
     ///////////////////////////////////////////////////
     // MAIN
@@ -187,8 +184,8 @@ void kernel_main() {
 
     uint32_t route = 0;  // toggled per packet under load_balance_across_alt_routes
     for (bool iter_end = slice_count == 0; !iter_end;) {
-        cb.wait_front(1);
-        const uint32_t slot = cb.get_read_ptr();
+        in0.wait_front(1);
+        const uint32_t slot = in0.get_read_ptr();
         ag::slot_acquire();
         const ag::SlotInfo info = *reinterpret_cast<const ag::SlotInfo*>(slot);
         for (uint32_t j = 0; j < info.packets; ++j) {
@@ -220,7 +217,7 @@ void kernel_main() {
         }
         // Wait for the fabric writes to leave L1 before popping the slot
         noc.async_writes_flushed();
-        cb.pop_front(1);
+        in0.pop_front(1);
         iter_end = info.iter_end != 0;
     }
 

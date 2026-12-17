@@ -9,11 +9,13 @@
 
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/experimental/fabric/pipeline_builder.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
-#include "ttnn/operations/ccl/common/host/descriptor_runtime_args.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::operations::ccl {
 
@@ -21,7 +23,7 @@ using namespace ::ttnn::ccl;
 
 namespace {
 
-tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
+ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_multicast_program_at(
     const AllGatherParams& operation_attributes,
     const ttnn::MeshCoordinate& sender_device_coord,
     const AllGatherInputs& tensor_args,
@@ -29,8 +31,29 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
     const tt::tt_metal::GlobalSemaphore& barrier_sem,
     const tt::tt_metal::GlobalSemaphore& done_sem,
     uint32_t num_available_cores) {
+    using tt::tt_metal::AddRuntimeArgsForNode;
+    using tt::tt_metal::DFBBinding;
+    using tt::tt_metal::DFBEndpointType;
+    using tt::tt_metal::GlobalSemaphoreBinding;
+    using tt::tt_metal::GlobalSemaphoreParameter;
+    using tt::tt_metal::GlobalSemaphoreParamName;
+    using tt::tt_metal::KernelRunArgs;
+    using tt::tt_metal::KernelSpec;
+    using tt::tt_metal::KernelSpecName;
+    using tt::tt_metal::TensorBinding;
+    using tt::tt_metal::TensorParameter;
+    using tt::tt_metal::TensorParamName;
+
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const tt::tt_metal::DFBSpecName IN0{"in0"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUTPUT{"output"};
+    const GlobalSemaphoreParamName BARRIER{"barrier"};
+    const GlobalSemaphoreParamName DONE{"done"};
+    const tt::tt_metal::experimental::FabricConnectionsSpecName ROUTES{"routes"};
+
     const auto& input_tensor = tensor_args.input_tensor;
-    tt::tt_metal::ProgramDescriptor desc;
     TT_FATAL(input_tensor.is_allocated(), "all_gather multicast requires an allocated input buffer");
     TT_FATAL(output_tensor.is_allocated(), "all_gather multicast requires an allocated output buffer");
 
@@ -208,150 +231,219 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
     const uint32_t slot_bytes = all_gather_walk::slot_offsets(packets_per_slot, unit_bytes, 0, packet_cap).slot_bytes;
 
     ////////////////////////////////////////////////////////////////
-    // Circular Buffer and Kernel creation
+    // DataflowBuffer and Kernel creation
     ////////////////////////////////////////////////////////////////
 
-    // Input CB: slots of records and payload.
-    uint32_t cb0_id = tt::CB::c_in0;
-    desc.cbs.push_back(slot_cb_descriptor(cb0_id, slot_bytes, worker_core_range));
-
     // KERNEL CREATION
-    const auto writer_noc = writer_on_noc0 ? tt::tt_metal::NOC::NOC_0 : tt::tt_metal::NOC::NOC_1;
-    const auto reader_noc = writer_on_noc0 ? tt::tt_metal::NOC::NOC_1 : tt::tt_metal::NOC::NOC_0;
+    auto reader_hw_config = ttnn::create_reader_datamovement_config();
+    auto writer_hw_config = ttnn::create_writer_datamovement_config();
+    writer_hw_config.config_1xx->noc = writer_on_noc0 ? tt::tt_metal::NOC::NOC_0 : tt::tt_metal::NOC::NOC_1;
+    reader_hw_config.config_1xx->noc = writer_on_noc0 ? tt::tt_metal::NOC::NOC_1 : tt::tt_metal::NOC::NOC_0;
 
-    // Reader (no fabric: reads the input, writes the local output, fills the CB)
-    tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs reader_named_compile_args;
-    append_walk_ct_args(reader_named_compile_args, geo, packet_cap);
-    reader_named_compile_args.insert(
-        reader_named_compile_args.end(),
-        {{"packets_per_slot", packets_per_slot}, {"cb0_id", cb0_id}, {"slot_bytes", slot_bytes}});
-    std::vector<uint32_t> reader_compile_args;
-    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);
-    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(reader_compile_args);
+    // Reader (no fabric: reads the input, writes the local output, fills the DFB)
+    tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs walk_compile_args;
+    append_walk_ct_args(walk_compile_args, geo, packet_cap);
+    KernelSpec::CompileTimeArgs reader_compile_args = {
+        {"packets_per_slot", packets_per_slot}, {"slot_bytes", slot_bytes}};
+    for (const auto& [name, value] : walk_compile_args) {
+        reader_compile_args.emplace(name, value);
+    }
 
     // Writer: one connection per direction with hops. The E and W lines run along axis 1; the S and N spines run along
     // axis 0 and branch E and W at every hop, so on a 2D fabric they cover the rest of the mesh.
     const uint32_t num_connections = (e_hops > 0) + (w_hops > 0) + (s_hops > 0) + (n_hops > 0);
-    tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs writer_named_compile_args = {
+    KernelSpec::CompileTimeArgs writer_compile_args = {
         {"unit_bytes", unit_bytes},
         {"packet_cap", packet_cap},
         {"packets_per_slot", packets_per_slot},
-        {"cb0_id", cb0_id},
         {"slot_bytes", slot_bytes},
         {"num_connections", num_connections},
         {"load_balance_across_alt_routes", static_cast<uint32_t>(load_balance_across_alt_routes)},
     };
 
-    const auto reader_kernel_id = static_cast<tt::tt_metal::KernelHandle>(desc.kernels.size());
-    tt::tt_metal::KernelDescriptor reader_kernel_desc;
-    reader_kernel_desc.kernel_source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/multicast_reader.cpp";
-    reader_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    reader_kernel_desc.core_ranges = worker_core_range;
-    reader_kernel_desc.compile_time_args = std::move(reader_compile_args);
-    reader_kernel_desc.named_compile_time_args = std::move(reader_named_compile_args);
-    reader_kernel_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
-        .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = reader_noc};
-    desc.kernels.push_back(std::move(reader_kernel_desc));
+    KernelSpec reader_kernel{
+        .unique_id = READER,
+        .source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/multicast_reader.cpp",
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = IN0, .accessor_name = "in0", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"},
+                TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"},
+            },
+        .global_semaphore_bindings = {GlobalSemaphoreBinding{
+            .global_semaphore_parameter_name = DONE, .accessor_name = "done"}},
+        .compile_time_args = std::move(reader_compile_args),
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names = {"slice_start", "slice_count"},
+                .common_runtime_arg_names = {"device_idx", "num_done_credits"},
+            },
+        .hw_config = reader_hw_config,
+    };
 
-    // Writer
-    auto writer_kernel_id = static_cast<tt::tt_metal::KernelHandle>(desc.kernels.size());
-    tt::tt_metal::KernelDescriptor writer_kernel_desc;
-    writer_kernel_desc.kernel_source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/multicast_writer.cpp";
-    writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel_desc.core_ranges = worker_core_range;
-    writer_kernel_desc.named_compile_time_args = std::move(writer_named_compile_args);
-    writer_kernel_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
-        .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = writer_noc};
-    desc.kernels.push_back(std::move(writer_kernel_desc));
+    KernelSpec writer_kernel{
+        .unique_id = WRITER,
+        .source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/multicast_writer.cpp",
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = IN0, .accessor_name = "in0", .endpoint_type = DFBEndpointType::CONSUMER}},
+        .global_semaphore_bindings =
+            {
+                GlobalSemaphoreBinding{.global_semaphore_parameter_name = BARRIER, .accessor_name = "barrier"},
+                GlobalSemaphoreBinding{.global_semaphore_parameter_name = DONE, .accessor_name = "done"},
+            },
+        .compile_time_args = std::move(writer_compile_args),
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names = {"slice_count", "sem_noc0_x", "sem_noc0_y"},
+                .common_runtime_arg_names =
+                    {"num_init_credits", "e_hops", "w_hops", "n_hops", "s_hops", "e_dir", "w_dir", "n_dir", "s_dir"},
+            },
+        .hw_config = writer_hw_config,
+    };
+    writer_kernel.advanced_options.fabric_connection_bindings.push_back(
+        tt::tt_metal::experimental::FabricConnectionBinding{
+            .fabric_connections_spec_name = ROUTES,
+            .accessor_name = "routes",
+        });
 
     ////////////////////////////////////////////////////////////////
     // Runtime args
     ////////////////////////////////////////////////////////////////
 
+    // Every route reaches every other chip once:
+    //   1D: e_hops + w_hops (or n_hops + s_hops) along the active axis = axis_size - 1.
+    //   2D: every chip in the mesh outside me is covered by exactly one of the 4 mcast packets.
+    // Both equal num_devices - 1. Each other chip sends each worker one init credit (route 0) and one done credit
+    // per route.
+    const uint32_t num_peers = num_devices - 1;
+    const uint32_t num_done_credits = num_routes * num_peers;
+
+    KernelRunArgs reader_run_args{.kernel = READER};
+    reader_run_args.common_runtime_arg_values = {{"device_idx", device_idx}, {"num_done_credits", num_done_credits}};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    writer_run_args.common_runtime_arg_values = {
+        {"num_init_credits", num_peers},
+        {"e_hops", e_hops},
+        {"w_hops", w_hops},
+        {"n_hops", n_hops},
+        {"s_hops", s_hops},
+        {"e_dir", e_dir},  // fabric direction (eth_chan_directions) to the E neighbor
+        {"w_dir", w_dir},
+        {"n_dir", n_dir},
+        {"s_dir", s_dir},
+    };
+
+    // Writer connections, in the kernel's order: the E and W lines (axis 1), then the S and N spines (axis 0).
+    std::vector<tt::tt_fabric::FabricNodeId> writer_dst_nodes;
+    if (e_hops > 0 && e_coord.has_value()) {
+        writer_dst_nodes.push_back(mesh_device->get_fabric_node_id(*e_coord));
+    }
+    if (w_hops > 0 && w_coord.has_value()) {
+        writer_dst_nodes.push_back(mesh_device->get_fabric_node_id(*w_coord));
+    }
+    if (s_hops > 0 && s_coord.has_value()) {
+        writer_dst_nodes.push_back(mesh_device->get_fabric_node_id(*s_coord));
+    }
+    if (n_hops > 0 && n_coord.has_value()) {
+        writer_dst_nodes.push_back(mesh_device->get_fabric_node_id(*n_coord));
+    }
+    TT_FATAL(writer_dst_nodes.size() == num_connections, "AllGather multicast: a direction with hops has no neighbor");
+    // A 2D fabric connection names its peer; a 1D one, the routing direction to it.
+    tt::tt_metal::experimental::FabricTargets writer_targets;
+    if (fabric_is_2d) {
+        writer_targets = tt::tt_metal::experimental::Fabric2DTargets(writer_dst_nodes);
+    } else {
+        tt::tt_metal::experimental::Fabric1DTargets directions;
+        for (const auto& dst_node : writer_dst_nodes) {
+            const auto direction =
+                tt::tt_fabric::pipeline_get_forwarding_direction(*mesh_device, sender_fabric_node_id, dst_node);
+            TT_FATAL(
+                direction.has_value(), "AllGather multicast: no route from {} to {}", sender_fabric_node_id, dst_node);
+            directions.push_back(*direction);
+        }
+        writer_targets = std::move(directions);
+    }
+
+    tt::tt_metal::Table<tt::tt_metal::NodeCoord, uint32_t> fabric_links;
     for (uint32_t link = 0; link < min_num_links; link++) {
         CoreCoord core = worker_cores[link];
         CoreCoord virtual_core = mesh_device->worker_core_from_logical_core(core);
-
-        // Set runtime args
         const auto [slice_start, slice_count] = walk_slice(num_elements, min_num_links, link);
 
-        // Every route reaches every other chip once:
-        //   1D: e_hops + w_hops (or n_hops + s_hops) along the active axis = axis_size - 1.
-        //   2D: every chip in the mesh outside me is covered by exactly one of the 4 mcast packets.
-        // Both equal num_devices - 1. Each other chip sends each worker one init credit (route 0) and one done credit
-        // per route.
-        const uint32_t num_peers = num_devices - 1;
-        const uint32_t num_done_credits = num_routes * num_peers;
-
-        // Slots 0 and 1 are tensor addresses. They are placeholders here; emplace replaces them with Buffer*.
-        std::vector<uint32_t> reader_rt_args = {
-            0u,                  // input tensor address (Buffer* binding)
-            0u,                  // output tensor address (Buffer* binding)
-            slice_start,         // this worker's slice start (elements)
-            slice_count,         // this worker's slice length (elements)
-            device_idx,          // this device's index
-            done_sem.address(),  // smuggled-rta-ok: persistent GlobalSemaphore (parked on the WorkloadDescriptor)
-            num_done_credits,    // done credits to wait for
-        };
-        emplace_runtime_args_with_leading_buffers(
-            desc.kernels[reader_kernel_id], core, {input_tensor.buffer(), output_tensor.buffer()}, reader_rt_args);
-
-        std::vector<uint32_t> writer_rt_args = {
-            slice_count,            // this worker's slice length (elements)
-            barrier_sem.address(),  // smuggled-rta-ok: persistent GlobalSemaphore (parked on the WorkloadDescriptor)
-            done_sem.address(),     // smuggled-rta-ok: persistent GlobalSemaphore (parked on the WorkloadDescriptor)
-            virtual_core.x,         // semaphore location (core.x)
-            virtual_core.y,         // semaphore location (core.y)
-            num_peers,              // init credits to wait for
-            e_hops,                 // E line hops
-            w_hops,                 // W line hops
-            n_hops,                 // N spine hops
-            s_hops,                 // S spine hops
-            e_dir,                  // fabric direction (eth_chan_directions) to the E neighbor
-            w_dir,                  // fabric direction to the W neighbor
-            n_dir,                  // fabric direction to the N neighbor
-            s_dir,                  // fabric direction to the S neighbor
-        };
-        // Writer connections, in the kernel's order: the E and W lines (axis 1), then the S and N spines (axis 0).
-        std::vector<tt::tt_fabric::FabricNodeId> writer_dst_nodes;
-        if (e_hops > 0 && e_coord.has_value()) {
-            writer_dst_nodes.push_back(mesh_device->get_fabric_node_id(*e_coord));
-        }
-        if (w_hops > 0 && w_coord.has_value()) {
-            writer_dst_nodes.push_back(mesh_device->get_fabric_node_id(*w_coord));
-        }
-        if (s_hops > 0 && s_coord.has_value()) {
-            writer_dst_nodes.push_back(mesh_device->get_fabric_node_id(*s_coord));
-        }
-        if (n_hops > 0 && n_coord.has_value()) {
-            writer_dst_nodes.push_back(mesh_device->get_fabric_node_id(*n_coord));
-        }
-        TT_FATAL(
-            writer_dst_nodes.size() == num_connections, "AllGather multicast: a direction with hops has no neighbor");
-        tt::tt_fabric::append_routing_plane_connection_manager_rt_args(
-            *mesh_device,
-            sender_fabric_node_id,
-            writer_dst_nodes,
-            {link},
-            desc,
-            writer_kernel_id,
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values, core, {{"slice_start", slice_start}, {"slice_count", slice_count}});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
             core,
-            writer_rt_args,
-            fabric_is_2d ? tt::tt_fabric::FabricApiType::Mesh : tt::tt_fabric::FabricApiType::Linear);
-        desc.kernels[writer_kernel_id].runtime_args.emplace_back(core, std::move(writer_rt_args));
+            {
+                {"slice_count", slice_count},
+                {"sem_noc0_x", static_cast<uint32_t>(virtual_core.x)},  // semaphore location
+                {"sem_noc0_y", static_cast<uint32_t>(virtual_core.y)},
+            });
+        fabric_links.emplace(core, link);
     }
 
-    return desc;
+    // A slot (all_gather_walk::slot_offsets) is untyped bytes; the format only sizes the entry.
+    tt::tt_metal::ProgramSpec spec{
+        .name = "all_gather_multicast",
+        .kernels = {std::move(reader_kernel), std::move(writer_kernel)},
+        .dataflow_buffers =
+            {
+                tt::tt_metal::DataflowBufferSpec{
+                    .unique_id = IN0,
+                    .entry_size = slot_bytes,
+                    .num_entries = all_gather_walk::kNumSlots,
+                    .data_format_metadata = tt::DataFormat::RawUInt8,
+                },
+            },
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = INPUT, .spec = input_tensor.mesh_tensor().tensor_spec()},
+                TensorParameter{.unique_id = OUTPUT, .spec = output_tensor.mesh_tensor().tensor_spec()},
+            },
+        .global_semaphore_parameters =
+            {
+                GlobalSemaphoreParameter{.unique_id = BARRIER},
+                GlobalSemaphoreParameter{.unique_id = DONE},
+            },
+        .work_units =
+            {
+                tt::tt_metal::WorkUnitSpec{
+                    .name = "all_gather_multicast",
+                    .kernels = {READER, WRITER},
+                    .target_nodes = worker_core_range,
+                },
+            },
+    };
+    spec.advanced_options.fabric_connections.push_back(tt::tt_metal::experimental::FabricConnectionsSpec{
+        .unique_id = ROUTES,
+        .targets = std::move(writer_targets),
+        .links = std::move(fabric_links),
+    });
+
+    tt::tt_metal::ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.tensor_args.emplace(INPUT, input_tensor.mesh_tensor());
+    run_args.tensor_args.emplace(OUTPUT, output_tensor.mesh_tensor());
+    run_args.global_semaphore_args.emplace(BARRIER, std::cref(barrier_sem));
+    run_args.global_semaphore_args.emplace(DONE, std::cref(done_sem));
+
+    return {
+        .range = ttnn::MeshCoordinateRange(sender_device_coord),
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace
 
-tt::tt_metal::WorkloadDescriptor AllGatherMulticastFactory::create_workload_descriptor(
+ttnn::device_operation::MeshWorkloadArtifacts AllGatherMulticastFactory::create_mesh_workload_artifacts(
     const AllGatherParams& operation_attributes,
     const AllGatherInputs& tensor_args,
     Tensor& output_tensor,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-    tt::tt_metal::WorkloadDescriptor workload_descriptor;
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
 
     auto* mesh_device = tensor_args.input_tensor.device();
     auto subdevice_id = operation_attributes.subdevice_id.value_or(mesh_device->get_sub_device_ids().at(0));
@@ -366,30 +458,30 @@ tt::tt_metal::WorkloadDescriptor AllGatherMulticastFactory::create_workload_desc
     ttnn::ccl::warn_if_semaphores_fall_back_to_l1(sem_buffer_type);
     // One semaphore per phase: on a shared one, a fast device's next-launch startup credit could stand in for
     // a slow device's completion credit, and the op would exit before that device's data has landed.
-    workload_descriptor.semaphores.push_back(
+    // Fill the vector before taking references: growing it moves its elements.
+    artifacts.global_semaphores.push_back(
         ttnn::global_semaphore::create_global_semaphore(mesh_device, available_cores, 0, sem_buffer_type));
-    workload_descriptor.semaphores.push_back(
+    artifacts.global_semaphores.push_back(
         ttnn::global_semaphore::create_global_semaphore(mesh_device, available_cores, 0, sem_buffer_type));
-    const auto& barrier_sem = workload_descriptor.semaphores[0];
-    const auto& done_sem = workload_descriptor.semaphores[1];
+    const auto& barrier_sem = artifacts.global_semaphores[0];
+    const auto& done_sem = artifacts.global_semaphores[1];
     log_debug(tt::LogOp, "Semaphore allocated and waiting for all devices to be ready");
     tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt, subdevices);
     log_debug(tt::LogOp, "All devices are ready, starting program execution");
 
-    workload_descriptor.programs.reserve(tensor_coords.coords().size());
+    artifacts.programs.reserve(tensor_coords.coords().size());
     for (const auto& coord : tensor_coords.coords()) {
-        auto desc = build_multicast_descriptor_at(
+        artifacts.programs.push_back(build_multicast_program_at(
             operation_attributes,
             coord,
             tensor_args,
             output_tensor,
             barrier_sem,
             done_sem,
-            available_cores.num_cores());
-        workload_descriptor.programs.push_back({ttnn::MeshCoordinateRange(coord), std::move(desc)});
+            available_cores.num_cores()));
     }
 
-    return workload_descriptor;
+    return artifacts;
 }
 
 }  // namespace ttnn::operations::ccl
