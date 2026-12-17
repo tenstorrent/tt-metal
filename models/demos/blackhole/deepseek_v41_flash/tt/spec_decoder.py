@@ -211,6 +211,18 @@ TOP2 = (
     os.environ.get("DSV41_SPEC_TOP2", "0") == "1"
 )  # per-round top-2 logits for the demo's near-tie diagnostics (off: the round does not compute them)
 
+# DSV41_SPEC2_DUMP=<dir> (default off; measurement only, tokens unchanged): per-column top-32 of the verify logits (trace A) and of the drafter's
+# markov-biased logits, read by SpecRunner after each round (tt/spec2_dump.py) to size block verification with sampled drafts offline.
+SPEC2_DUMP = os.environ.get("DSV41_SPEC2_DUMP", "")
+SPEC2_K = 32  # the served law is the top-32 truncation (tt/shared_sampler.py): each column's top-32 holds every global top-32 member
+
+
+def _spec2_topk(logits):
+    """[1,1,R,V/cols] fp32 (tile or row-major) -> (values bf16, column-local indices), each [1,1,R,32] per device."""
+    x = logits if logits.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(logits, ttnn.TILE_LAYOUT)
+    v, i = ttnn.topk(ttnn.typecast(x, ttnn.bfloat16), k=SPEC2_K, dim=-1, largest=True, sorted=True)
+    return v, i
+
 
 class SpecDecoder(SpecVerifier):
     """One whole speculative ROUND as a single traced step (verify block -> greedy argmax of every row -> accept -> drafter), n = 1 + k rows per user.
@@ -563,6 +575,8 @@ class SpecDecoder(SpecVerifier):
         logits, taps, x, xs, tokens = yield from self._verify_body_staged()
         ttnn.copy(self._hidden(taps, x, xs), self.hidden_buf)
         self.logits = logits
+        if SPEC2_DUMP:
+            self.spec2_t = _spec2_topk(logits)
         return logits
 
     def forward_staged(self):
@@ -577,6 +591,8 @@ class SpecDecoder(SpecVerifier):
         logits, taps, x, xs, tokens = self._verify_body()
         ttnn.copy(self._hidden(taps, x, xs), self.hidden_buf)
         self.logits = logits  # (kept alive: the input of the sampler trace)
+        if SPEC2_DUMP:
+            self.spec2_t = _spec2_topk(logits)
         return logits
 
     def forward_sampler(self, fast=False, masked=False):
@@ -590,6 +606,42 @@ class SpecDecoder(SpecVerifier):
             tok = self.samp.run(logits, self.samp.params, fast)
         if tok is not self.a_in:
             ttnn.copy(tok, self.a_in)
+
+    # ---- spec2 Stage B (DSV41_SPEC2_SAMPLED; tt/spec2_stageb.py) ------------------------------------------------------------------------------------
+    def forward_sampler_spec2(self):
+        """Trace S of a flag-on sampled round: greedy rows get the exact argmax (as the stock trace S), sampled rows the token / block verification
+        of their drafts against the drafter laws in the store (or target draws), written into ``a_in`` by one program (draft_kernels/s2_verify.cpp).
+        """
+        from models.demos.blackhole.deepseek_v41_flash.tt import spec2_dev as S2D
+
+        logits = self.logits
+        base = self._s2_greedy(logits)
+        kw = {"lean_ag": True} if getattr(self.mesh_config, "_dsv41_lean", False) else {}
+        cv, ci = S2D.gather_cands(self.mesh_config, self.ccl, *S2D.local_cands(logits), **kw)
+        S2D.verify(cv, ci, base, self.ctrl, self.s2, self.a_in, self.U, self.n)
+
+    def _s2_greedy(self, logits):
+        """Exact fp32 argmax of every row, uint32 RM [T,1]: the greedy tokens the stock trace S keeps for greedy rows."""
+        T = self.U * self.n
+        smp = self.samp
+        if getattr(smp, "shared", False):
+            b = smp._greedy_argpack(logits)
+            if b is not None:
+                return b
+            smp = smp._greedy_helper
+        g = ttnn.reshape(smp._greedy(logits, with_min=False)[2], [T, 1])
+        return ttnn.to_layout(ttnn.typecast(g, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
+
+    def _s2_draft_ctx(self, fn):
+        """Runs a drafting tail with the drafter's Stage B hook on (sampled-draft users draw from q, their laws go to the store) when this
+        capture is a flag-on one."""
+        if not getattr(self, "s2_live", False):
+            return fn()
+        self.drafter._s2 = self.s2
+        try:
+            return fn()
+        finally:
+            self.drafter._s2 = None
 
     def forward_tail1(self):
         """DSV41_SPLIT_TAIL=1, trace B1: accept + commit + the drafter's main-row write; ends with ``pack1`` = [a (T), m (U)] (uint32, one row per mesh row) so the host can read the accepted
@@ -663,8 +715,9 @@ class SpecDecoder(SpecVerifier):
             T = U * self.n
             pos = ttnn.reshape(ttnn.slice(self.ctrl, [0, 1], [T, 2]), [T])
             self.drafter.write_main_full(self.hidden_buf, pos, self.f_keep if wm2 == "2" else None)
-        d, drafts = self.drafter.draft_full(self.t_keep, self.f_keep)
+        d, drafts = self._s2_draft_ctx(lambda: self.drafter.draft_full(self.t_keep, self.f_keep))
         self.draft_out = d
+        self._spec2_draft(d)
         parts = [ttnn.reshape(drafts, [1, 5 * U])]
         cq = getattr(self.drafter, "conf_q", None)
         if cq is not None:
@@ -676,7 +729,7 @@ class SpecDecoder(SpecVerifier):
         """Trace B of the split round: accept (rule of ``forward``) over the host-chosen ids ``a_in``, commit, drafter. Same ``pack`` as ``forward``."""
         T = self.U * self.n
         tokens, self.pos = _ctrl_split(self.ctrl, T)
-        return self._accept_commit_draft(self.a_in, tokens, self.hidden_buf, None)
+        return self._s2_draft_ctx(lambda: self._accept_commit_draft(self.a_in, tokens, self.hidden_buf, None))
 
     def _hidden(self, taps, x, xs):
         if taps and isinstance(taps[0], _TapHidden):
@@ -911,6 +964,7 @@ class SpecDecoder(SpecVerifier):
             return self.pack1
         d, drafts = dr.draft_full(t, f)  # drafts [5U,1] uint32 block-index-major
         self.draft_out = d
+        self._spec2_draft(d)
         m = m_u32()  # [U,1]
         parts = [ttnn.reshape(a, [1, T]), ttnn.reshape(m, [1, U]), ttnn.reshape(drafts, [1, 5 * U])]
         cq = getattr(dr, "conf_q", None)
@@ -920,6 +974,18 @@ class SpecDecoder(SpecVerifier):
         if logits is not None:
             self.logits = logits
         return self.pack
+
+    def _spec2_draft(self, d):
+        """DSV41_SPEC2_DUMP: top-32 of the 5 markov steps' biased logits, rows block-index-major like the drafts."""
+        if not SPEC2_DUMP:
+            return
+        lgs = d.get("logits") or []
+        if len(lgs) != 5 or int(lgs[0].shape[2]) != self.U:
+            raise RuntimeError(
+                "DSV41_SPEC2_DUMP needs the drafter's per-step logits of all users: DSV41_DRAFT_MCHAIN=0 and DSV41_DRAFT_MADD=0 (both bit-identical"
+                " toggles), and at most 6 users per mesh row (no ChunkedDrafter)"
+            )
+        self.spec2_d = _spec2_topk(ttnn.concat(lgs, dim=2))
 
     def commit(self, onehot=None):
         for _, layer, _ in self.layers:

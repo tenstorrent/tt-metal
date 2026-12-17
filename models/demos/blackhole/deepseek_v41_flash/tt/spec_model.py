@@ -28,6 +28,7 @@ from ttnn.experimental.moe_compute_utils import auto_output_width_shard_dim
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
 from models.demos.blackhole.deepseek_v41_flash.tt import host1, hostopt
+from models.demos.blackhole.deepseek_v41_flash.tt import spec2_stageb as S2
 from models.demos.blackhole.deepseek_v41_flash.tt.attention import HEAD_DIM, PAD_HEADS
 from models.demos.blackhole.deepseek_v41_flash.tt.indexer import pos_buckets  # noqa: F401 (re-exported)
 from models.demos.blackhole.deepseek_v41_flash.tt.moe_block import CONFIG_PATH, clamp_text
@@ -41,7 +42,7 @@ from models.demos.blackhole.deepseek_v41_flash.tt.mtp import (
     load_mtp_stage,
 )
 from models.demos.blackhole.deepseek_v41_flash.tt.paged_attention import DSV41PagedStepState
-from models.demos.blackhole.deepseek_v41_flash.tt.spec_decoder import SpecDecoder
+from models.demos.blackhole.deepseek_v41_flash.tt.spec_decoder import SPEC2_DUMP, SPEC2_K, SpecDecoder
 from models.demos.blackhole.deepseek_v41_flash.tt.spec_paged import (
     SpecIndexer,
     SpecPagedCompressedAttention,
@@ -302,6 +303,20 @@ class SpecRunner:
         self.parts_st = dict(n=0, ctrl=0.0, rows=0.0)
         if self.sampled:
             self.dec.alloc_sampled()
+        # spec2 Stage B (DSV41_SPEC2_SAMPLED; DSV41_SPEC2_ALLOC=1 allocates the buffers without turning it on, for in-boot A/B): one set of
+        # persistent buffers per drafter (all k, all buckets), allocated before any trace; the flag itself is read at each capture
+        self.s2, self.dec.s2, self.dec.s2_live, self.s2_on, self.tid_s2 = None, None, False, False, None
+        self.tid_b2m = self.pack_b2m = None
+        if self.sampled and self.draft and (S2.sampled_on() or os.environ.get("DSV41_SPEC2_ALLOC", "0") == "1"):
+            root = self.drafter_root
+            if getattr(root, "_s2bufs", None) is None:
+                from models.demos.blackhole.deepseek_v41_flash.tt.spec2_dev import Spec2Buffers
+
+                assert (
+                    BLOCK * model.U <= 32 and self.n <= 6
+                ), "DSV41_SPEC2_SAMPLED: at most 6 users per mesh row (no chunked drafter), k <= 5"
+                root._s2bufs = Spec2Buffers(self.md, model.U)
+            self.s2 = self.dec.s2 = root._s2bufs
         self.mask_on = self.sampled and getattr(self.dec, "mask_buf", None) is not None
         self.log = model.log
         model.log_dram("spec: after runner build (views + drafter)")
@@ -594,7 +609,65 @@ class SpecRunner:
             if rest.shape[1] == BLOCK * U
             else None
         )
+        if SPEC2_DUMP:
+            self._spec2_draft(d, "s2_d_b")
         return d
+
+    # ---- DSV41_SPEC2_DUMP (measurement only; tt/spec2_dump.py) -------------------------------------------------------------------------------
+    def _spec2_read(self, pair):
+        """(values, column-local ids) [1,1,R,32] per device -> (values [rows, R, 32] fp32, global ids [rows, R, 32]) = the top-32 of the 8 column top-32s."""
+        from models.demos.blackhole.deepseek_v41_flash.tt.device_sampler import VOCAB
+        from models.demos.blackhole.deepseek_v41_flash.tt.spec2_dump import merge_column_topk
+
+        vals, idx = (ttnn.get_device_tensors(x) for x in pair)
+        ov, oi = [], []
+        for r in range(self.rows):
+            v, i = merge_column_topk(
+                [ttnn.to_torch(vals[r * self.cols + c]) for c in range(self.cols)],
+                [ttnn.to_torch(idx[r * self.cols + c]) for c in range(self.cols)],
+                VOCAB // self.cols,
+                SPEC2_K,
+            )
+            ov.append(v)
+            oi.append(i)
+        return torch.stack(ov), torch.stack(oi)
+
+    def _spec2_verify(self, X, base, force, a, mm):
+        from models.demos.blackhole.deepseek_v41_flash.tt.spec2_dump import store
+
+        pair = self.tr[self.cur_bucket].get("s2_t")
+        if pair is None:
+            return
+        tv, ti = self._spec2_read(pair)  # rows user-major (u * n + j) per mesh row
+        sh = (self.B, self.n, SPEC2_K)
+        store(SPEC2_DUMP).add_verify(
+            torch.as_tensor(X).reshape(self.B, self.n),
+            torch.as_tensor(base),
+            force,
+            a,
+            mm,
+            self.sample_cfg,
+            tv.reshape(sh),
+            ti.reshape(sh),
+        )
+
+    def _spec2_draft(self, d, key):
+        from models.demos.blackhole.deepseek_v41_flash.tt.spec2_dump import store
+
+        pair = self.tr[self.cur_bucket].get(key)
+        if pair is None or d is None:
+            return
+        dv, di = self._spec2_read(pair)  # rows block-index-major (i * U + u) per mesh row
+        f = lambda x: x.reshape(self.rows, BLOCK, self.U, SPEC2_K).permute(0, 2, 1, 3).reshape(self.B, BLOCK, SPEC2_K)
+        store(SPEC2_DUMP).add_draft(d, f(dv), f(di))
+
+    def _spec2_post(self, X, base, force, res, sampled):
+        """Dump hook of the rounds that return (a, m, d) at once (no split tail)."""
+        a, mm, d = res
+        if sampled:
+            self._spec2_verify(X, base, force, a, mm)
+        self._spec2_draft(d, "s2_d_b" if sampled else "s2_d_mono")
+        return res
 
     def _round(self, X, base, force=None, lazy_tail=False):
         if self._tail is not None:  # (a lazy round whose drafts nobody collected: drop them, the queue is in order)
@@ -638,25 +711,36 @@ class SpecRunner:
             if not self.sampled:
                 raise ValueError("sampled rows need the in-trace sampler (DSV41_INTRACE_SAMPLE=1, the default)")
             # sampled rows: verify | sample | accept-commit-draft, three replays and one synchronization (a round without sampled rows replays the single trace: the greedy fast path)
+            # spec2 Stage B (a flag-on capture): trace S is the Stage B verify; a masked round keeps the stock masked sampler and argmax drafts
+            s2v = self.s2_on and gp is None
+            params = (lambda: self._spec2_params(force, masked=gp is not None)) if self.s2_on else (lambda: None)
             if not late:
-                self._set_sample_params()
+                if not s2v:
+                    self._set_sample_params()
+                params()
             if self._parts:
                 self._replay_parts(self.tid_a)
             else:
                 ttnn.execute_trace(self.md, self.tid_a, cq_id=0, blocking=False)
             if late:
-                self._set_sample_params()
+                if not s2v:
+                    self._set_sample_params()
+                params()
                 if gp is not None:
                     self.dec.set_mask(gp)
                 self.dec.set_force(-1 if force is None else force)
                 self.dec.set_cap(self.accept_cap)
-            (self.tid_sm if gp is not None else self.tid_s).replay()
+            if s2v:
+                ttnn.execute_trace(self.md, self.tid_s2, cq_id=0, blocking=False)
+            else:
+                (self.tid_sm if gp is not None else self.tid_s).replay()
             if self.split_tail:
                 ttnn.execute_trace(self.md, self.tid_b1, cq_id=0, blocking=False)
                 hs1 = self._rb_issue(self.pack_b1)  # (reads of [a | m] queued right behind B1)
                 ev1 = ttnn.record_event(self.md, 0)
-                ttnn.execute_trace(self.md, self.tid_b2, cq_id=0, blocking=False)
-                hs2 = self._rb_issue(self.pack_b2)
+                b2m = gp is not None and self.tid_b2m is not None
+                ttnn.execute_trace(self.md, self.tid_b2m if b2m else self.tid_b2, cq_id=0, blocking=False)
+                hs2 = self._rb_issue(self.pack_b2m if b2m else self.pack_b2)
                 ev2 = ttnn.record_event(self.md, 0)
                 if host1.GC.active:
                     host1.GC.safe_point()
@@ -671,6 +755,8 @@ class SpecRunner:
                 v = torch.cat([h.to_torch().reshape(1, -1) for h in hs1]).long()
                 a, mm = v[:, :T_loc].reshape(self.B, self.n), v[:, T_loc : T_loc + U].reshape(self.B)
                 self._tail = (hs2, ev2)
+                if SPEC2_DUMP:
+                    self._spec2_verify(X, base, force, a, mm)
                 if lazy_tail:
                     return a, mm, None
                 return a, mm, self.finish_tail()
@@ -686,17 +772,21 @@ class SpecRunner:
                 if host1.GC.active:
                     host1.GC.set_phase("post")
                 self.sample_stats["rows"] += 1
-                return self._rb_finish(hs)
-            tok = AS.round_shadow() if AS.ON else None
-            ttnn.synchronize_device(self.md)
-            if tok is not None:
-                AS.round_waited(tok)
-            self.sample_stats["rows"] += 1
-            return self._readback(self.pack_b)
+                res = self._rb_finish(hs)
+            else:
+                tok = AS.round_shadow() if AS.ON else None
+                ttnn.synchronize_device(self.md)
+                if tok is not None:
+                    AS.round_waited(tok)
+                self.sample_stats["rows"] += 1
+                res = self._readback(self.pack_b)
+            return self._spec2_post(X, base, force, res, True) if SPEC2_DUMP else res
         if self._parts:
             self._replay_parts(self.tid)
         else:
             ttnn.execute_trace(self.md, self.tid, cq_id=0, blocking=False)
+        if self.s2 is not None:  # (argmax drafts for every user of this runner: no drafter law in the store)
+            self.s2.qok[self._s2_users()] = False
         if hostopt.on("READBACK"):
             hs = self._rb_issue()
             if host1.GC.active:
@@ -707,12 +797,77 @@ class SpecRunner:
                 AS.round_waited(tok)
             if host1.GC.active:
                 host1.GC.set_phase("post")
-            return self._rb_finish(hs)
-        tok = AS.round_shadow() if AS.ON else None
-        ttnn.synchronize_device(self.md)
-        if tok is not None:
-            AS.round_waited(tok)
-        return self._readback()
+            res = self._rb_finish(hs)
+        else:
+            tok = AS.round_shadow() if AS.ON else None
+            ttnn.synchronize_device(self.md)
+            if tok is not None:
+                AS.round_waited(tok)
+            res = self._readback()
+        return self._spec2_post(X, base, force, res, False) if SPEC2_DUMP else res
+
+    def _s2_users(self):
+        """Model user of every runner row (bucket runners map to the first Ub users of each mesh row)."""
+        return self.phys if self.phys is not None else torch.arange(self.B)
+
+    def _spec2_params(self, force, masked=False):
+        """spec2 Stage B parameters of one sampled round (one upload): per user the mode of trace S (greedy / match / rule), the law of its
+        request (1/T, top-p, top-k), the drafts to verify, the draft mode of trace B2, and the round's uniforms from the request's generator.
+        A user verifies with the rule only when its store holds the laws of the drafts it carries (``qok``, set by the last round that drafted
+        for it; the device also checks the drafts against the store), its accept count is not forced and no grammar mask applies.
+        """
+        c, B, n = self.sample_cfg, self.B, self.n
+        vec = lambda x, d: [
+            d if v is None else v for v in (list(x) if isinstance(x, (list, tuple)) else [x] * B)
+        ]  # noqa: E731
+        temp = torch.tensor(vec(c["temperature"], 0.0), dtype=torch.float64)
+        topk = torch.tensor(vec(c["top_k"], 0), dtype=torch.long)
+        topp = vec(c["top_p"], 1.0)
+        greedy = (temp <= 0) | (topk == 1)
+        smp = ~greedy
+        users = self._s2_users()
+        nv = getattr(self, "spec2_nv", None)
+        g = torch.full((B,), n - 1, dtype=torch.long) if nv is None else torch.as_tensor(nv).long().clamp(0, n - 1)
+        if self.dec.keff is not None:
+            g = g.clamp(max=int(self.dec.keff))
+        if self.accept_cap is not None:
+            g = torch.minimum(g, torch.as_tensor(self.accept_cap).long())
+        forced = (
+            torch.zeros(B, dtype=torch.bool) if force is None else (torch.as_tensor(force).reshape(-1).expand(B) >= 0)
+        )
+        rule = smp & self.s2.qok[users] & ~forced & (g >= 1) & (not masked)
+        mode = torch.where(rule, S2.MODE_RULE, torch.where(smp, S2.MODE_MATCH, S2.MODE_GREEDY))
+        draft = smp & (not masked)
+        rows = getattr(self, "spec2_rows", None)
+        gens = c["gens"]
+        uni = torch.zeros(B, 2 * n + 5, dtype=torch.long)
+        sel = smp.nonzero().reshape(-1).tolist()
+        if sel:
+            gl = [gens[i] for i in sel] if isinstance(gens, (list, tuple)) else gens
+            uni[torch.tensor(sel)] = S2.draw_uniforms(gl, len(sel), n)
+        par = S2.pack_params(
+            B,
+            n,
+            mode,
+            [S2.q16_invT(t) for t in temp.tolist()],
+            [S2.q24_topp(p) for p in topp],
+            [int(k) if 1 <= int(k) <= S2.KC else S2.KC for k in topk.tolist()],
+            g,
+            draft.long(),
+            S2.rule_from_env(),
+            uni,
+            U=self.U,
+            row0=None if rows is None else rows[0],
+            nrow=None if rows is None else rows[1],
+        )
+        host = torch.zeros(self.rows * self.Ufull, S2.PAR_W, dtype=torch.long)
+        host[users] = par
+        self.s2.upload(host)
+        self.s2.qok[users] = draft
+        if os.environ.get("DSV41_SPEC2_STATS", "0") == "1":
+            st = self.__dict__.setdefault("spec2_stats", {"rule": 0, "match": 0, "greedy": 0})
+            for k_, v_ in (("rule", rule), ("match", smp & ~rule), ("greedy", greedy)):
+                st[k_] += int(v_.sum())
 
     def _set_sample_params(self):
         """Per block row (user-major, ``n`` rows per user) sampling params of the in-trace sampler for the next sampled round: every row draws from its own request's distribution with its own uniform
@@ -801,13 +956,17 @@ class SpecRunner:
                 if i == 0:  # (the sampler does not depend on the context)
                     dec.forward_sampler(False)
                     dec.forward_sampler(True)
+                    if self.s2 is not None:
+                        dec.forward_sampler_spec2()
                     if self.mask_on:
                         dec.forward_sampler(False, masked=True)
                         dec.forward_sampler(True, masked=True)
+                dec.s2_live = self.s2 is not None  # (compile the flag-on tail programs too)
                 dec.forward_tail()
                 if self.split_tail:
                     dec.forward_tail1()
                     dec.forward_tail2()
+                dec.s2_live = False
                 ttnn.synchronize_device(self.md)
                 dec.restore_states(self.snaps)
         if self._parts_ok():
@@ -867,6 +1026,8 @@ class SpecRunner:
         self.cur_bucket = P
         self.cur_logits = t.get("logits")
         self._parts = self.dec.split_a = isinstance(t["tid"], list)
+        self.tid_s2, self.s2_on = t.get("tid_s2"), bool(t.get("s2"))
+        self.tid_b2m, self.pack_b2m = t.get("tid_b2m"), t.get("pack_b2m")
 
     def capture_trace(self):
         dec = self.dec
@@ -883,6 +1044,7 @@ class SpecRunner:
         for P in self.bucket_list():
             self.set_bucket(P)
             t = {"tid_a": None, "tid_b": None, "tid_s": None, "tid_sm": None, "pack_mono": None, "pack_b": None}
+            s2_on = self.s2 is not None and S2.sampled_on()
             if os.environ.get("DSV41_SPEC_PRECAPTURE_WARM", "1") == "1":
                 # one eager step of every traced function right before its capture (programs that were missing from the program cache at a 1M context after the prefill / decode
                 # captures: "Cannot load new binaries during trace capture"); state restored after each
@@ -891,10 +1053,12 @@ class SpecRunner:
                 dec.restore_states(self.snaps)
                 if self.sampled:
                     dec.forward_verify()
+                    dec.s2_live = s2_on
                     dec.forward_tail()
                     if self.split_tail:
                         dec.forward_tail1()
                         dec.forward_tail2()
+                    dec.s2_live = False
                     ttnn.synchronize_device(self.md)
                     dec.restore_states(self.snaps)
             if parts:
@@ -906,6 +1070,8 @@ class SpecRunner:
             ttnn.synchronize_device(self.md)
             dec.restore_states(self.snaps)
             t["pack_mono"] = dec.pack  # (the output buffer of THIS trace: every capture binds a new one)
+            if SPEC2_DUMP:
+                t["s2_d_mono"] = getattr(dec, "spec2_d", None)
             if (
                 os.environ.get("DSV41_KEEP_DRAFT_OUT") == "1"
             ):  # (tests: the drafter outputs of this trace, read after a replay)
@@ -920,11 +1086,19 @@ class SpecRunner:
                 t[
                     "logits"
                 ] = dec.logits  # (trace A's output buffer of this bucket: read back by the grammar-mask device tests)
+                if SPEC2_DUMP:
+                    t["s2_t"] = getattr(dec, "spec2_t", None)
                 t["tid_s"] = SamplerTraces(self.samp)  # (reads the logits buffer of THIS bucket's verify trace)
                 t["tid_s"].capture(dec.forward_sampler)
                 if self.mask_on:  # the same sampler behind the grammar bias (replayed by a round that carries a mask)
                     t["tid_sm"] = SamplerTraces(self.samp)
                     t["tid_sm"].capture(lambda fast: dec.forward_sampler(fast, masked=True))
+                t["s2"] = s2_on
+                if s2_on:  # trace S of a flag-on sampled round (spec2 Stage B verify; reads this bucket's logits)
+                    t["tid_s2"] = ttnn.begin_trace_capture(self.md, cq_id=0)
+                    dec.forward_sampler_spec2()
+                    ttnn.end_trace_capture(self.md, t["tid_s2"], cq_id=0)
+                dec.s2_live = s2_on  # (the drafting tail of this capture: Stage B draws for sampled-draft users)
                 if self.split_tail:
                     t["tid_b1"] = ttnn.begin_trace_capture(self.md, cq_id=0)
                     dec.forward_tail1()
@@ -934,11 +1108,24 @@ class SpecRunner:
                     dec.forward_tail2()
                     ttnn.end_trace_capture(self.md, t["tid_b2"], cq_id=0)
                     t["pack_b2"] = dec.pack2
+                    if SPEC2_DUMP:
+                        t["s2_d_b"] = getattr(dec, "spec2_d", None)
+                    if (
+                        s2_on and self.mask_on
+                    ):  # (grammar-masked rounds draft argmax for every user: the stock trace B2, no sampled tail)
+                        dec.s2_live = False
+                        t["tid_b2m"] = ttnn.begin_trace_capture(self.md, cq_id=0)
+                        dec.forward_tail2()
+                        ttnn.end_trace_capture(self.md, t["tid_b2m"], cq_id=0)
+                        t["pack_b2m"] = dec.pack2
                 else:
                     t["tid_b"] = ttnn.begin_trace_capture(self.md, cq_id=0)
                     dec.forward_tail()
                     ttnn.end_trace_capture(self.md, t["tid_b"], cq_id=0)
                     t["pack_b"] = dec.pack
+                    if SPEC2_DUMP:
+                        t["s2_d_b"] = getattr(dec, "spec2_d", None)
+                dec.s2_live = False
                 ttnn.synchronize_device(self.md)
                 dec.restore_states(self.snaps)
             self.tr[P] = t
@@ -973,7 +1160,7 @@ class SpecRunner:
 
     def release(self):
         for t in self.tr.values():
-            for name in ("tid", "tid_a", "tid_b", "tid_b1", "tid_b2"):
+            for name in ("tid", "tid_a", "tid_b", "tid_b1", "tid_b2", "tid_s2", "tid_b2m"):
                 v = t.get(name)
                 if v is not None:
                     for tid in v if isinstance(v, list) else [v]:
@@ -1045,6 +1232,8 @@ class SpecRunner:
             self.conf_final = torch.zeros(B, BLOCK)
             self.dev_first = torch.zeros(B, dtype=torch.long)
         self._taps_seed(sel, lens, first, draft=draft)
+        if self.s2 is not None:  # (seeded drafts are argmax drafts)
+            self.s2.qok[self._s2_users()[sel]] = False
         X0 = torch.zeros(B, n, dtype=torch.long)
         X0[:, 0] = first
         X0[:, 1:] = self.d_final[:, : self.k]

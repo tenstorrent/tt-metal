@@ -1276,6 +1276,21 @@ class DSparkDrafter:
             logits = ttnn.matmul(xn, hw_d, compute_kernel_config=ckc_d, dtype=ttnn.float32)  # [1,1,R,V/cols]
         if self.stop == "head":
             return {"tokens": [], "logits": [], "conf": logits}
+        s2b = getattr(self, "_s2", None)
+        if s2b is None:
+            return self._markov_tail(tok_rows, logits, lrm, xb, U, T, R, rm_mode)
+        # spec2 Stage B (SpecDecoder._s2_draft_ctx): the stock markov tail first, so greedy users' drafts and confidences are exactly those of
+        # the flag-off round; then the sampled tail over the same logits, in which greedy users copy the stock tokens (draft_kernels/s2_draw.cpp)
+        st = self._markov_tail(tok_rows, logits, lrm, xb, U, T, R, rm_mode)
+        gsrc = st["drafts"] if st.get("drafts") is not None else ttnn.concat(st["tokens"], dim=0)
+        out = self._markov_tail(tok_rows, logits, st["lrm"], xb, U, T, R, rm_mode, s2b=s2b, gsrc=gsrc)
+        out["conf_st"], out["s2b"] = st["conf"], s2b
+        return out
+
+    def _markov_tail(self, tok_rows, logits, lrm, xb, U, T, R, rm_mode, s2b=None, gsrc=None):
+        """The 5 markov steps over the drafter's logits -> dict(tokens, logits, conf[, drafts], lrm). ``s2b`` / ``gsrc`` (spec2 Stage B): the
+        Stage B buffers and the stock tail's drafts [5U,1]: each step's token is a draw from q for sampled-draft users and the stock token for
+        the others."""
         toks, lgs, mes = [], [], []
         tok = ttnn.slice(tok_rows, [0, 0], [U, 1])  # t_u
         conf_rm = os.environ.get("DSV41_DRAFT_CONF_RM", "1") == "1"
@@ -1292,8 +1307,14 @@ class DSparkDrafter:
         # DSV41_DRAFT_MCHAIN=1 (bit-identical, on top of the PAIRSEL_TILE / ARGPACK / MADD / CONFBF chain): each markov step is ONE program (token
         # select of the gathered pairs, embedding row, bias matmul, add, argmax partials, pair tile) plus the all-gather; the draft tokens and the
         # bf16 markov-embedding block of the confidence head are written in place (draft_fused.markov_step / markov_final).
+        # spec2 Stage B (s2b): the per-step loop with the biased logits materialized; the token select is draft_kernels/s2_draw.cpp
+        if s2b is not None and not (rm_mode and pairsel):
+            raise RuntimeError(
+                "DSV41_SPEC2_SAMPLED needs the row-major pair-select drafter (DSV41_DRAFT_SAMPLE_RM=1, DSV41_DRAFT_PAIRSEL=1)"
+            )
         if (
-            sel_tile
+            s2b is None
+            and sel_tile
             and confbf
             and _DF.flag("DSV41_DRAFT_MCHAIN")
             and os.environ.get("DSV41_DRAFT_PAIRSEL_TILES", "1") == "1"
@@ -1316,7 +1337,7 @@ class DSparkDrafter:
                 ttnn.matmul(xb, cx, compute_kernel_config=self.ckc, dtype=ttnn.float32),
                 ttnn.matmul(me_all, cm, compute_kernel_config=self.ckc, dtype=ttnn.float32),
             )
-            return {"tokens": _DraftRows(drafts, U), "logits": [], "conf": conf, "drafts": drafts}
+            return {"tokens": _DraftRows(drafts, U), "logits": [], "conf": conf, "drafts": drafts, "lrm": lrm}
         for i in range(BLOCK):
             if conf_rm:
                 if me_next is not None:
@@ -1337,7 +1358,8 @@ class DSparkDrafter:
             if rm_mode:
                 tp = os.environ.get("DSV41_DRAFT_PAIRSEL_TILES", "1") == "1"
                 madd = (
-                    pairsel
+                    s2b is None
+                    and pairsel
                     and tp
                     and _DF.flag("DSV41_DRAFT_ARGPACK")
                     and _DF.flag("DSV41_DRAFT_MADD")
@@ -1351,7 +1373,16 @@ class DSparkDrafter:
                         ttnn.slice(lrm, [0, 0, i * U, 0], [1, 1, (i + 1) * U, V8]),
                         ttnn.to_layout(bias, ttnn.ROW_MAJOR_LAYOUT),
                     )
-                if pairsel:
+                if pairsel and s2b is not None:
+                    from models.demos.blackhole.deepseek_v41_flash.tt import spec2_dev as S2D
+
+                    kw = {"lean_ag": True} if getattr(self.mesh_config, "_dsv41_lean", False) else {}
+                    cv, ci = S2D.gather_cands(self.mesh_config, self.ccl, *S2D.local_cands(lg), **kw)
+                    if sel_tile and i + 1 < BLOCK:
+                        tok, me_next, me_next_t = S2D.draw(gsrc, cv, ci, s2b, self.embed_m, i, tile_out=True)
+                    else:
+                        tok, me_next = S2D.draw(gsrc, cv, ci, s2b, self.embed_m, i)
+                elif pairsel:
                     from models.demos.blackhole.deepseek_v41_flash.tt.pair_select import pair_select
 
                     if madd:
@@ -1406,7 +1437,7 @@ class DSparkDrafter:
                 ttnn.matmul(ttnn.typecast(xb, ttnn.float32), self.conf_x, compute_kernel_config=self.ckc),
                 ttnn.matmul(me_all, self.conf_m, compute_kernel_config=self.ckc),
             )
-        return {"tokens": toks, "logits": lgs, "conf": conf}
+        return {"tokens": toks, "logits": lgs, "conf": conf, "lrm": lrm}
 
     # -- whole-batch entry points used by SpecDecoder (the chunked drafter implements the same two) ----------------------------
     def write_main_full(self, hidden, pos, f_next=None):
@@ -1439,6 +1470,10 @@ class DSparkDrafter:
         pend, self._pending_d = getattr(self, "_pending_d", None), None
         d = self.draft(tok_rows, f_rows, st=pend[1] if pend is not None and pend[0] is f_next else None)
         self.conf_q = self._conf_quant(d["conf"])
+        if d.get("conf_st") is not None:  # (spec2 Stage B: greedy users keep the stock tail's confidences)
+            from models.demos.blackhole.deepseek_v41_flash.tt import spec2_dev as S2D
+
+            self.conf_q = S2D.blend(self._conf_quant(d["conf_st"]), self.conf_q, d["s2b"], U)
         if d.get("drafts") is not None:  # (DSV41_DRAFT_MCHAIN: written in place, block-index-major)
             return d, d["drafts"]
         return d, ttnn.concat(d["tokens"], dim=0)
