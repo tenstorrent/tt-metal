@@ -15,7 +15,12 @@ m = lambda xs: round(mean(xs), 3) if xs else None
 for (cell, side), cs in by.items():
     print(cell, side, "n", len(cs), "wall", m([c["wall_s"] for c in cs]), [c["wall_s"] for c in cs],
           "denoise", m([c["sections_s"]["denoising"] for c in cs]), "decode", m([c["sections_s"]["vae"] for c in cs]),
-          "load1", m([c["load1"] for c in cs]), "misses", [c.get("misses") for c in cs], "stages", cs[0]["stage_steps"],
+          "encoder", m([c["sections_s"].get("encoder", 0) for c in cs]),
+          "vae_encode", m([c["sections_s"].get("vae_encode", 0) for c in cs]),
+          "audio", m([c["sections_s"].get("audio", 0) for c in cs]),
+          "export", m([c["export_s"] for c in cs if c.get("export_s") is not None]),
+          "load1", m([c["load1"] for c in cs]),
+          "misses", sum(sum((c.get("misses") or {}).values()) for c in cs), "stages", cs[0]["stage_steps"],
           "tags", [(p["tag"], len(p.get("steps", []))) for p in cs[0].get("parts", [])])
 for r in rows:
     if r.get("row") == "batch":  # 10 requests at once (orders 6996 / 7001)
