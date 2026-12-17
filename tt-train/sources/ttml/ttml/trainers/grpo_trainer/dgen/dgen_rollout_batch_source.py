@@ -46,6 +46,7 @@ from ..rollout_batch_source import (
     score_rollout,
     validate_rollout_batch,
 )
+from .frontend_client import generate_tokens, resolve_frontend_kind
 from .kvm_weight_bridge import KvmWeightSender, WeightTransferStats
 
 logger = logging.getLogger(__name__)
@@ -131,6 +132,8 @@ class DGenRolloutBatchSource(RolloutBatchSource):
         agent_orchestrator_url: Optional[str] = None,
         env_id: str = "calc",
         max_turns: int = 4,
+        frontend_kind: str = "sglang",
+        frontend_model: Optional[str] = None,
     ) -> None:
         self.worker_url = worker_url.rstrip("/")
         # In Step 3, SGLang HTTP (/generate, /flush_cache) is served by C++ sglang_worker
@@ -139,6 +142,8 @@ class DGenRolloutBatchSource(RolloutBatchSource):
         self.agent_orchestrator_url = agent_orchestrator_url.rstrip("/") if agent_orchestrator_url else None
         self._env_id = str(env_id)
         self._max_turns = int(max_turns)
+        self._frontend_kind = resolve_frontend_kind(self.worker_url, frontend_kind)
+        self._frontend_model = frontend_model
         self.weight_sender = weight_sender
         self._prompts = prompts
         self._extra_columns = extra_columns
@@ -187,39 +192,21 @@ class DGenRolloutBatchSource(RolloutBatchSource):
             wver = int(resp.get("weight_version", self._weight_version))
             return output_ids, logprobs, wver, loss_mask
 
-        payload = {
-            "input_ids": [int(t) for t in prompt_ids],
-            "sampling_params": {
+        output_ids, logprobs, wver = generate_tokens(
+            self.worker_url,
+            prompt_ids,
+            {
                 "max_new_tokens": self._max_completion_length,
                 "temperature": self._temperature,
                 "top_k": self._top_k,
                 "top_p": self._top_p,
                 "n": 1,
             },
-            "return_logprob": True,
-            "stream": False,
-        }
-        resp = _http_json(
-            f"{self.worker_url}/generate",
-            payload,
-            method="POST",
+            frontend_kind=self._frontend_kind,
+            frontend_model=self._frontend_model,
             timeout_s=self._request_timeout_s,
         )
-        output_ids = [int(t) for t in resp.get("output_ids", [])]
-        meta = resp.get("meta_info") or {}
-        raw_lps = meta.get("output_token_logprobs")
-        if raw_lps is None:
-            raise RuntimeError(f"/generate response missing meta_info.output_token_logprobs: {resp}")
-        logprobs = []
-        for item in raw_lps:
-            if isinstance(item, (list, tuple)):
-                logprobs.append(float(item[0]))
-            else:
-                logprobs.append(float(item))
-        if len(logprobs) != len(output_ids):
-            raise RuntimeError(f"/generate returned {len(logprobs)} logprobs for {len(output_ids)} output_ids")
-        wver = int(meta.get("weight_version", self._weight_version))
-        return output_ids, logprobs, wver, None
+        return output_ids, logprobs, (self._weight_version if wver is None else int(wver)), None
 
     def _generate_batch(self, prompts: List[List[int]]) -> RolloutBatch:
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
@@ -297,7 +284,12 @@ class DGenRolloutBatchSource(RolloutBatchSource):
 
         # 2. Direct chip-to-chip DRAM weight migration via kv_manager (DRISC + Mooncake)
         weights = weights_ref_hf_dict(model)
-        transfer_stats = self.weight_sender.send_weights(weights, dst_slot=landing_slot)
+        pd_targets = pause_resp.get("targets")
+        if pd_targets:
+            target_pairs = [(t.get("kvm_id"), int(t["landing_slot"])) for t in pd_targets]
+            transfer_stats = self.weight_sender.send_weights_multi(weights, target_pairs)
+        else:
+            transfer_stats = self.weight_sender.send_weights(weights, dst_slot=landing_slot)
 
         # 3. Commit landed weights on rollout worker (on-device update_weights + slot swap)
         t0 = time.perf_counter()
@@ -309,10 +301,11 @@ class DGenRolloutBatchSource(RolloutBatchSource):
         )
         commit_s = time.perf_counter() - t0
 
-        # 4. Flush prefix cache on serving frontend (SGLang /flush_cache)
+        # 4. Flush prefix cache (on control_url for PD/Dynamo coordinator, else SGLang worker_url)
         t0 = time.perf_counter()
+        flush_base = self.control_url if (pd_targets or self._frontend_kind == "dynamo") else self.worker_url
         _http_json(
-            f"{self.worker_url}/flush_cache",
+            f"{flush_base}/flush_cache",
             {},
             method="POST",
             timeout_s=self._request_timeout_s,

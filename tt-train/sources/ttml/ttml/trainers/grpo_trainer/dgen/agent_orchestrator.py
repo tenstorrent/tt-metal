@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .agent_harness import AgentHarnessClient
-from .dgen_rollout_batch_source import _http_json
+from .frontend_client import generate_tokens, resolve_frontend_kind
 
 logger = logging.getLogger("agent_orchestrator")
 
@@ -109,6 +109,8 @@ class AgentOrchestratorRuntime:
         harness_url: str,
         encode_fn: Callable[[str], List[int]],
         decode_fn: Callable[[List[int]], str],
+        frontend_kind: str = "sglang",
+        frontend_model: Optional[str] = None,
         request_timeout_s: float = 600.0,
         harness_timeout_s: float = 30.0,
     ) -> None:
@@ -117,6 +119,8 @@ class AgentOrchestratorRuntime:
         self.harness = AgentHarnessClient(self.harness_url, timeout_s=harness_timeout_s)
         self._encode = encode_fn
         self._decode = decode_fn
+        self._frontend_kind = resolve_frontend_kind(self.inference_url, frontend_kind)
+        self._frontend_model = frontend_model
         self._request_timeout_s = float(request_timeout_s)
 
         self._lock = threading.Lock()
@@ -159,28 +163,15 @@ class AgentOrchestratorRuntime:
         sp = dict(sampling_params)
         sp["max_new_tokens"] = int(max_new_tokens)
         sp.setdefault("n", 1)
-        payload = {
-            "input_ids": [int(t) for t in input_ids],
-            "sampling_params": sp,
-            "return_logprob": True,
-            "stream": False,
-        }
-        resp = _http_json(
-            f"{self.inference_url}/generate",
-            payload,
-            method="POST",
+        output_ids, lps, wver = generate_tokens(
+            self.inference_url,
+            input_ids,
+            sp,
+            frontend_kind=self._frontend_kind,
+            frontend_model=self._frontend_model,
             timeout_s=self._request_timeout_s,
         )
-        output_ids = [int(t) for t in resp.get("output_ids", [])]
-        meta = resp.get("meta_info") or {}
-        raw_lps = meta.get("output_token_logprobs")
-        if raw_lps is None:
-            raise RuntimeError(f"d-gen /generate missing meta_info.output_token_logprobs: {resp}")
-        lps = [float(item[0]) if isinstance(item, (list, tuple)) else float(item) for item in raw_lps]
-        if len(lps) != len(output_ids):
-            raise RuntimeError(f"d-gen /generate returned {len(lps)} logprobs for {len(output_ids)} output_ids")
-        wver = int(meta.get("weight_version", 0))
-        return output_ids, lps, wver
+        return output_ids, lps, (0 if wver is None else int(wver))
 
     def run_episode(
         self,
@@ -370,6 +361,8 @@ def start_orchestrator_server(
     harness_url: str,
     encode_fn: Callable[[str], List[int]],
     decode_fn: Callable[[List[int]], str],
+    frontend_kind: str = "sglang",
+    frontend_model: Optional[str] = None,
     host: str = "127.0.0.1",
     port: int = 0,
 ) -> Tuple[ThreadingHTTPServer, AgentOrchestratorRuntime]:
@@ -378,6 +371,8 @@ def start_orchestrator_server(
         harness_url=harness_url,
         encode_fn=encode_fn,
         decode_fn=decode_fn,
+        frontend_kind=frontend_kind,
+        frontend_model=frontend_model,
     )
     server = ThreadingHTTPServer((host, port), make_orchestrator_handler(runtime))
     return server, runtime
@@ -393,6 +388,8 @@ def main() -> int:
     p.add_argument("--inference-url", required=True, help="d-gen frontend URL (sglang_worker / dynamo / ttt_dgen)")
     p.add_argument("--harness-url", required=True, help="Containerized agent harness HTTP URL")
     p.add_argument("--tokenizer", required=True, help="HuggingFace model/tokenizer path or repo id")
+    p.add_argument("--frontend-kind", default="sglang", choices=["auto", "sglang", "dynamo"])
+    p.add_argument("--frontend-model", default=None)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=30500)
     args = p.parse_args()
@@ -405,6 +402,8 @@ def main() -> int:
         harness_url=args.harness_url,
         encode_fn=lambda text: tok.encode(text, add_special_tokens=False),
         decode_fn=lambda ids: tok.decode(ids, skip_special_tokens=False),
+        frontend_kind=args.frontend_kind,
+        frontend_model=args.frontend_model,
         host=args.host,
         port=args.port,
     )

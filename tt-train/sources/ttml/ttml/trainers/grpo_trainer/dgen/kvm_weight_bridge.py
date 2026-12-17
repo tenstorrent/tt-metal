@@ -27,13 +27,15 @@ Rollout side (:class:`KvmWeightReceiver`):
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import ttnn
 
@@ -119,6 +121,7 @@ class KvmWeightSender:
         )
         self._session_id: int = int(time.time_ns())
         self._seq: int = 0
+        self._seq_lock = threading.Lock()
         logger.info(
             "KvmWeightSender initialized: %d tensors, %d chunks (%.2f MiB) -> %s",
             self.summary.num_tensors,
@@ -156,8 +159,9 @@ class KvmWeightSender:
         Pure HTTP RPC — safe to execute on a background thread while the trainer
         runs forward/backward and the rollout worker generates from its active slot.
         """
-        self._seq += 1
-        cmd_id = self._session_id + self._seq
+        with self._seq_lock:
+            self._seq += 1
+            cmd_id = self._session_id + self._seq
         # Every tier config uses KvChunkTensorType.Snapshot, so kv_manager expands
         # [0, 1) to [0, config.max_sequence_length) for every tier in one RPC.
         payload: Dict[str, Any] = {
@@ -216,6 +220,87 @@ class KvmWeightSender:
             effective_gbps=effective_gbps,
             kvm_response=resp_json,
         )
+
+    def migrate_packed_multi(
+        self,
+        targets: Sequence[Tuple[Optional[str], int]],
+        *,
+        pad_copy_s: float = 0.0,
+        report_timings: bool = True,
+    ) -> WeightTransferStats:
+        """Fan out ``POST /migrate`` concurrently from the packed pad to multiple PD targets.
+
+        Each target is ``(receiver_kvm_id, dst_slot)``. Returns aggregate
+        :class:`WeightTransferStats` whose ``migrate_rpc_s`` is the wall-clock
+        fan-out time across all receivers and whose ``total_bytes`` sums the
+        bytes delivered across all targets.
+        """
+        if not targets:
+            raise ValueError("migrate_packed_multi requires at least one target")
+        if len(targets) == 1:
+            recv_id, slot = targets[0]
+            return self.migrate_packed(
+                dst_slot=slot,
+                pad_copy_s=pad_copy_s,
+                receiver_kvm_id=recv_id,
+                report_timings=report_timings,
+            )
+
+        t_all = time.perf_counter()
+        per_target: List[WeightTransferStats] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets), thread_name_prefix="kvm-fanout") as pool:
+            futs = [
+                pool.submit(
+                    self.migrate_packed,
+                    dst_slot=int(slot),
+                    pad_copy_s=0.0,
+                    receiver_kvm_id=recv_id,
+                    report_timings=report_timings,
+                )
+                for recv_id, slot in targets
+            ]
+            for fut in futs:
+                per_target.append(fut.result())
+        migrate_rpc_s = time.perf_counter() - t_all
+        total_s = float(pad_copy_s) + migrate_rpc_s
+        total_bytes = sum(s.total_bytes for s in per_target)
+        num_chunks = sum(s.num_chunks for s in per_target)
+        wire_gbps = (total_bytes / 1e9) / migrate_rpc_s if migrate_rpc_s > 0 else 0.0
+        effective_gbps = (total_bytes / 1e9) / total_s if total_s > 0 else 0.0
+        return WeightTransferStats(
+            migration_id=per_target[-1].migration_id,
+            dst_slot=per_target[0].dst_slot,
+            total_bytes=total_bytes,
+            num_chunks=num_chunks,
+            pad_copy_s=float(pad_copy_s),
+            migrate_rpc_s=migrate_rpc_s,
+            total_s=total_s,
+            wire_gbps=wire_gbps,
+            effective_gbps=effective_gbps,
+            kvm_response={
+                "status": "SUCCESSFUL",
+                "targets": [
+                    {
+                        "receiver": targets[i][0],
+                        "dst_slot": per_target[i].dst_slot,
+                        "migrate_rpc_s": per_target[i].migrate_rpc_s,
+                        "wire_gbps": per_target[i].wire_gbps,
+                    }
+                    for i in range(len(per_target))
+                ],
+            },
+        )
+
+    def send_weights_multi(
+        self,
+        weights: Mapping[str, "ttnn.Tensor"],
+        targets: Sequence[Tuple[Optional[str], int]],
+        *,
+        report_timings: bool = True,
+    ) -> WeightTransferStats:
+        """Pack ``weights`` once into the trainer pad and stream to all PD targets concurrently."""
+        pad_copy_s = self.pack_weights(weights)
+        return self.migrate_packed_multi(targets, pad_copy_s=pad_copy_s, report_timings=report_timings)
 
     def send_weights(
         self,
