@@ -58,7 +58,7 @@ template <class F>
 void fields(cost2d::Cfg& c, F&& fn) {
     auto& [grid_x, grid_y, pcm, pcn, ibw, sh, sw, pad, read_ahead, in0_amm, Mt, Nt, budget, cores, l1acc, oscale, ocb,
            rem, tr, nob, nobw, Nt_full, nt0, out_px, out_perm, dst16, atb, bias, il, trb, bias_tb, l1b, l1shr, l1shc,
-           tra, mmb, bl1, natw, bq, bg] = c;
+           tra, mmb, bl1, sp_res, natw, bq, bg] = c;
     fn("grid_x", grid_x);
     fn("grid_y", grid_y);
     fn("pcm", pcm);
@@ -96,6 +96,7 @@ void fields(cost2d::Cfg& c, F&& fn) {
     fn("tra", tra);
     fn("mmb", mmb);
     fn("bl1", bl1);
+    fn("sp_res", sp_res);  // SPM: sparse_matmul's resident activation
     fn("natw", natw);
     fn("bq", bq);
     fn("bg", bg);
@@ -115,12 +116,13 @@ void fields(cost2d::Chunk& c, F&& fn) {
 
 template <class F>
 void fields(cost1d::Geo& g, F&& fn) {
-    auto& [east, gx, gy, phys_x, oy] = g;
+    auto& [east, gx, gy, phys_x, oy, place_x] = g;
     fn("east", east);
     fn("gx", gx);
     fn("gy", gy);
     fn("phys_x", phys_x);
     fn("oy", oy);
+    fn("place_x", place_x);  // FIT2 piece 9: the placement's columns under the harvest margin (unset in a plan)
 }
 
 template <class F>
