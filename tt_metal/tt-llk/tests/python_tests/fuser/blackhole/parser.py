@@ -421,10 +421,8 @@ _tilize_no_bfp8_input = reject(
     "tilize unpackers do not support a Bfp8_b input",
 )
 
-# The experimental custom ops' own tests run only these in0 formats
-# (test_eltwise_bcast_col_custom.py, test_reduce_block_max.py)
+# The experimental block-max reduces' own tests run only these in0 formats (test_reduce_block_max.py)
 _CUSTOM_OP_IN0_FORMATS = {
-    SubBcastColCustomUnpacker: (DataFormat.Float16_b, DataFormat.Float32),
     ReduceBlockMaxUnpacker: (DataFormat.Float16_b,),
     ReduceBlockMaxRuntimeUnpacker: (DataFormat.Float16_b,),
 }
