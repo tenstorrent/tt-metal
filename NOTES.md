@@ -103,3 +103,11 @@ Next (at the wake):
   `rows-note.txt`), `no_push` naming the landed commit. Checks or push failed: quote the log's last 20 lines and first
   error line, fix, rerun `land2065.sh`. A push that fell back from the spill host and waits at the load gate over 3 min:
   the rule in the worker prompt (stop it, start again when the spill host passes).
+
+## State 07:52 PST (run 8406): landed
+
+- 11f4a10239ba is on origin/ltx-rt (pushed 07:51 PST by `tt-project/t2065/land2065.sh`: checks 4 of 4 on the land head, then
+  `ttp push`; the script sent the `landed:` note). ltx-rt had not moved, so the sha is unchanged.
+- The final hand-off of run 8406 is written (status done, outcome landed, `no_push` naming the landed commit, the chat
+  message from /home/smarton/fasth3/data/t2065/chat-draft.txt). Nothing is left to do in this task.
+- Open, not this task's: the look at the pairs (ltx-rt-mac), the hand-over to sulphur (the coordinator), Console not measured.
