@@ -1249,6 +1249,63 @@ class TestConfig:
         TestConfig._PENDING_WORKER_INDEX = None
 
     # === Instance fields and methods ===
+    @staticmethod
+    def _matmul_test_params(templates, runtimes):
+        """tests/sources/matmul_test.cpp reads LOOP_FACTOR, NUM_FACES, the transpose,
+        the dest index, the block count, the partial-face flags and the tile shapes as
+        compile-time parameters (constexpr in the kernel). A test that lists them as
+        runtimes, or leaves one out, gets them here as templates, with the defaults of
+        the plain matmul tests; the ones the perf report has no column for stay
+        compile-only (blaze.compile_only).
+        """
+        from . import test_variant_parameters as tvp
+        from .llk_params import Transpose
+
+        names = (
+            "LOOP_FACTOR",
+            "UNPACK_TRANS_FACES",
+            "NUM_FACES",
+            "DEST_INDEX",
+            "PARTIAL_FACE",
+            "IN_TILE_DIMS",
+            "NUM_BLOCKS",
+        )
+        have = {type(t).__name__ for t in templates}
+        moved = [
+            p
+            for p in runtimes
+            if type(p).__name__ in names and type(p).__name__ not in have
+        ]
+        runtimes = [p for p in runtimes if type(p).__name__ not in names]
+        templates = templates + moved
+        have = {type(t).__name__ for t in templates}
+
+        def compile_only(p):
+            p.perf_report_compile_only = True
+            return p
+
+        defaults = (
+            ("LOOP_FACTOR", lambda: tvp.LOOP_FACTOR(1), False),
+            ("UNPACK_TRANS_FACES", lambda: tvp.UNPACK_TRANS_FACES(Transpose.No), False),
+            ("NUM_FACES", lambda: tvp.NUM_FACES(), False),
+            ("DEST_INDEX", lambda: tvp.DEST_INDEX(), True),
+            ("PARTIAL_FACE", lambda: tvp.PARTIAL_FACE(), True),
+            ("IN_TILE_DIMS", lambda: tvp.IN_TILE_DIMS(), True),
+            ("NUM_BLOCKS", lambda: tvp.NUM_BLOCKS(), True),
+        )
+        for name, make, only in defaults:
+            if name not in have:
+                templates.append(compile_only(make()) if only else make())
+        rnames = {type(r).__name__ for r in runtimes}
+        crk = next((r for r in runtimes if type(r).__name__ == "CRK_TILE_DIMM"), None)
+        if "NUM_TILES_IN_BLOCK" not in rnames and crk is not None:
+            runtimes.append(
+                compile_only(tvp.NUM_TILES_IN_BLOCK(crk.r_dimm * crk.c_dimm))
+            )
+        if "UNPACK_TRANS_WITHIN_FACE" not in rnames:
+            runtimes.append(compile_only(tvp.UNPACK_TRANS_WITHIN_FACE(Transpose.No)))
+        return templates, runtimes
+
     def __init__(
         self,
         test_name: str,
@@ -1294,6 +1351,26 @@ class TestConfig:
         # compiled. Regression coverage: tests/hardware_free/harness/test_config.py.)
         templates = list(templates or [])
         runtimes = list(runtimes or [])
+        if os.path.basename(str(test_name)) == "matmul_test.cpp":
+            templates, runtimes = TestConfig._matmul_test_params(templates, runtimes)
+        elif os.path.basename(str(test_name)) == "matmul_dyn_switch_test.cpp":
+            # this kernel reads the same parameters from the run-time struct, as matmul_test.cpp did before it took them as templates
+            names = (
+                "LOOP_FACTOR",
+                "UNPACK_TRANS_FACES",
+                "NUM_FACES",
+                "DEST_INDEX",
+                "PARTIAL_FACE",
+                "IN_TILE_DIMS",
+                "NUM_BLOCKS",
+            )
+            have = {type(r).__name__ for r in runtimes}
+            runtimes = runtimes + [
+                p
+                for p in templates
+                if type(p).__name__ in names and type(p).__name__ not in have
+            ]
+            templates = [p for p in templates if type(p).__name__ not in names]
         # Extra compiler flags of this variant's kernel parts, e.g. production's LTO for a test that times compute API code.
         self.kernel_flags = list(kernel_flags or [])
 

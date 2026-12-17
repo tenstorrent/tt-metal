@@ -831,6 +831,9 @@ class PerfConfig(TestConfig):
         # when we reasign them in run method of PerfConfig
         self.passed_templates = templates.copy()
         self.passed_runtimes = runtimes.copy()
+        if os.path.basename(str(test_name)) == "matmul_test.cpp":
+            # the kernel takes LOOP_FACTOR, NUM_FACES ... as templates (#68413): the report columns above stay those the module passed
+            templates, runtimes = TestConfig._matmul_test_params(templates, runtimes)
         self.current_run_type = None
 
         # TODO Add check here for all selected runs, to see if the profiler/counter supports them

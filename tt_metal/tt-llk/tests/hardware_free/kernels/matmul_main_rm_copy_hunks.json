@@ -156,6 +156,14 @@
      "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
     },
     {
+     "original_first_line": "}",
+     "copy_first_line": "",
+     "original_lines": 49,
+     "copy_lines": 0,
+     "sha256": "3401ef5e1f4fa11c",
+     "reason": "the original gains llk_math_matmul_init_switch, the init of the dynamic throttle switch; the copy keeps main's init (the hunk may also hold the changes of the nodes below it)"
+    },
+    {
      "original_first_line": "    bool row_mop = false,",
      "copy_first_line": "    bool ROW_MOP = false,",
      "original_lines": 5,

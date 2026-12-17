@@ -152,6 +152,55 @@ inline void llk_math_matmul_init(
         get_operand_tensor_shape(in0_id), get_operand_tensor_shape(in1_id), transpose, ct_dim, rt_dim);
 }
 
+// the init of a throttle switch, for matmul_block_math_dynamic_throttle only: main's switch, the full init again (also with row_mop), with
+// the form levers of the kernel
+template <
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL = 0,
+    bool row_mop = false,
+    bool tile_mop = true,
+    int in1_order = 0,
+    std::uint32_t reuse_dir = 0,
+    bool row_end_fold = false,
+    bool half_end_fold = false,
+    std::uint32_t key_ct = 0,
+    std::uint32_t key_rt = 0>
+inline void llk_math_matmul_init_switch(
+    const std::uint32_t operandA,
+    const std::uint32_t operandB,
+    const std::uint32_t transpose = 0,
+    const std::uint32_t ct_dim = 1,
+    const std::uint32_t rt_dim = 1) {
+    const std::uint32_t in0_id = get_operand_id(operandA);
+    const std::uint32_t in1_id = get_operand_id(operandB);
+
+    // In0/operandA -> srcB, In1/operandB -> srcA
+    SAN_HOOK(init<OperationFpuMatmul>(
+        StateVal<OperationFpuMatmul::MathFidelity>(to_underlying(math_fidelity)),
+        StateVal<OperationFpuMatmul::ThrottleLevel>(THROTTLE_LEVEL),
+        StateVal<OperationFpuMatmul::CtDim>(ct_dim),
+        StateVal<OperationFpuMatmul::RtDim>(rt_dim),
+        StateVal<Operand<Exu::Fpu>::Format>(unpack_dst_format[in1_id]),
+        StateDiscard<std::uint32_t>(transpose),
+        StateDiscard<std::uint32_t>(get_operand_tile_r_dim(in0_id)),
+        StateDiscard<std::uint32_t>(get_operand_tile_c_dim(in0_id)),
+        StateDiscard<std::uint32_t>(get_operand_tile_r_dim(in1_id)),
+        StateDiscard<std::uint32_t>(get_operand_tile_c_dim(in1_id)),
+        StateDiscard<bool>(get_operand_tile_r_dim(in0_id) < FACE_R_DIM)));
+
+    llk_math_matmul_init_impl<
+        math_fidelity,
+        THROTTLE_LEVEL,
+        row_mop,
+        tile_mop,
+        in1_order,
+        reuse_dir,
+        row_end_fold,
+        half_end_fold,
+        key_ct,
+        key_rt>(get_operand_tensor_shape(in0_id), get_operand_tensor_shape(in1_id), transpose, ct_dim, rt_dim);
+}
+
 template <
     MathFidelity math_fidelity,
     int THROTTLE_LEVEL = 0,
