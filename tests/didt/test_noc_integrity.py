@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """NOC data integrity on OpTestBase: finds NOC paths that corrupt data or hang, and names the chip, source, destination
-and NOC affected. It replaces the deployment C++ NOC test (its Noc01 case is the from_tensix_unicast_burst8 case
+and NOC affected. It replaces the deployment C++ NOC test (its Noc01 case is part of the from_tensix_unicast case
 here). The Ethernet-source cases moved to the C++ gtest tests/didt/noc_eth, with the same settings and log lines:
 from_eth_unicast (NocFromEth.Unicast: the C++ test's Noc00 and the full transaction-type matrix in one, every type at
 burst 1, then at burst 8) and from_eth_multicast (NocFromEth.Multicast).
@@ -21,13 +21,16 @@ packet of the slice but the last holds the VC), at the full packet size or at on
 VC and packet size. One OpTestBase iteration is one such full pass. A destination pair fails on any mismatch, a
 write/read barrier timeout, or not being reached at all.
 
-Cases (the `case` parameter), named for who sends, unicast or multicast, and how many writes are in flight (burst):
-  from_tensix_unicast_burst8
-      the four corner Tensix cores to every destination; one transaction type, burst 8. Tells a source-side fault
-      from a destination-side one.
-  from_tensix_unicast_burst1
-      every Tensix core to every Ethernet core, and the four corners to every destination too; all 16 transaction
-      types, burst 1 (the C++ test's Noc01 since #66133). Covers Tensix-to-Ethernet paths.
+Cases (the `case` parameter), named for who sends, unicast or multicast:
+  from_tensix_unicast
+      every Tensix core sends. 20 of them (cover_senders: two in every row on two diagonals, every column used) write
+      to every destination; every other core writes to every Ethernet core and to the next core in its row. All 16
+      transaction types, each pass at burst 1 and then at burst 8 (each slice written 8 times before its barrier, as
+      fabric forwards to local cores). On NOC0 a request runs along its sender's row, then down the destination's
+      column, and its response along the destination's row, then down the sender's column (NOC1 goes north first,
+      then west), so the 20 turn at every router and use every link, for requests and for responses. The next core in
+      a row adds the two ways in and out of a core that traffic to the Ethernet row never takes: a NOC1 request
+      leaving westward and NOC0 read data arriving from the west.
   from_tensix_multicast
       multicast: every Tensix core to its next core in each NOC's direction (NOC0 east and south, NOC1 west and
       north): a chain over every router hop between neighbours, through harvested and non-worker columns (SYS-5241);
@@ -39,7 +42,7 @@ Cases (the `case` parameter), named for who sends, unicast or multicast, and how
       read back by the host, NOC0 then NOC1 (NOC_TEST_PCIE_NOCS=0: NOC0 only, as firmware load uses it). No kernel
       runs.
 The multicast cases need TT_METAL_SLOW_DISPATCH_MODE=1. Destinations: every Tensix core (rows limited by
-NOC_TEST_TENSIX_ROWS, which limits the from_tensix_unicast_burst1 sources too), the free L1 of every Ethernet core, and
+NOC_TEST_TENSIX_ROWS, which limits the from_tensix_unicast senders too), the free L1 of every Ethernet core, and
 every DRAM bank (addressed by bank through the firmware's per-NOC bank table). Each source writes to its own slot in
 every destination; when the sources' slots do not all fit in Ethernet L1, sources run in waves that reuse the slots.
 On Blackhole also, wherever they can be tested safely: host memory through the PCIe tile (slow dispatch, packets of at
@@ -48,8 +51,8 @@ most 16 KB), ARC's telemetry table (read only, compared with the host's copy; wa
 NOC_TEST_PCIE, NOC_TEST_ARC and NOC_TEST_X280: 0 off, 1 fail when unsafe, 2 skip with a warning (the default).
 NOC_TEST_DRAM_ALL_NIUS=1 (opt-in) adds the other GDDR NIUs: it needs DRISC firmware off since the last chip reset
 (TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0), and NOC1 never targets a channel's NOC0 endpoint (SYS-1419).
-Like the Tensix and DRAM destinations, these are left out for the from_tensix_unicast_burst1 sources that target
-Ethernet cores only.
+Like the Tensix and DRAM destinations, these are left out for the from_tensix_unicast senders that write only to the
+Ethernet cores and the next core in their row.
 
 Multicast (from_tensix_multicast) reaches Tensix cores only. Its types are 16-31 (NOC_TXN_MCAST): linked and 64 B
 as for unicast, on VC 4 or VC 5 (the broadcast VCs), with or without loopback (the sender writes its own slot too;
@@ -82,14 +85,14 @@ waiting for it, and a failing record is kept until the next check reads it. The 
 the run's last pass are checks too (OpTestBase.holds_results), so every pass is judged, at the point it ran at.
 
 Settings: NOC_TEST_ITERATIONS (pattern passes per pair, 1, at least 1),
-NOC_TEST_SLICE_SIZE (4096), NOC_TEST_PACKET_SIZE (2048), NOC_TEST_BURST (8 for from_tensix_unicast_burst8, 1 for the
-others), NOC_TEST_VC (2: the from_tensix_unicast_burst8 case's VC), NOC_TEST_TXN_MASK (bit n runs transaction type n;
-overrides the case's; bits 16-31, the multicast types, for from_tensix_multicast only),
+NOC_TEST_SLICE_SIZE (4096), NOC_TEST_PACKET_SIZE (2048), NOC_TEST_BURST (n: that burst alone; from_tensix_unicast
+runs 1 and then 8 in each pass, the multicast cases 1), NOC_TEST_TXN_MASK (bit n runs transaction type n; overrides the
+case's; bits 16-31, the multicast types, for from_tensix_multicast only),
 NOC_TEST_TENSIX_ROWS (0 = all), NOC_TEST_TIMEOUT_MS (2000), NOC_TEST_EXIT_ON_HANG (1: after naming a wedged chip the
 process exits with code 3 instead of closing the mesh, which would wait on it forever). NOC_TEST_DRY_RUN=1 launches no kernels, to check that
 every pair then fails.
-NOC_TEST_EVERY_TENSIX=1 replaces the case's sources with every Tensix core, each to every destination:
-a diagnostic rerun after a failure (didt runner fallback noc_every_tensix), with many more routes into each tile.
+NOC_TEST_EVERY_TENSIX=1 makes every Tensix core write to every destination in from_tensix_unicast: a diagnostic
+rerun after a failure (didt runner fallback noc_every_tensix), with every pair of sender and destination.
 It has no effect on from_tensix_multicast, where every Tensix core already sends.
 NOC_TEST_INJECT_TXN=n (test only) flips one read-back bit of transaction type n in every pattern pass, on the chip
 NOC_TEST_INJECT_CHIP (metal id; default every chip) and destination NOC_TEST_INJECT_DEST ("x-y" as the kernel gets it:
@@ -119,10 +122,11 @@ After each check that fails, "NOC FAILURE SUMMARY" groups the failures per chip 
 -> several destinations: suspect the source's path), recurring destinations (several sources -> one destination:
 suspect the destination's path) and isolated pairs. A hang adds the chip to "wedged chips". On a Blackhole Galaxy,
 Ethernet channels 10 and 11 are unused by design: failures there are warnings and are left out of the summary.
-A pair's "noc" is the pass.
+A pair's "noc" is the pass. In from_tensix_unicast, which runs two bursts, a failure line ends with the bursts the
+pair failed at ("at burst 8", "at bursts 1 and 8"), and the timeout and wedged-chips lines name the burst that ran.
 
 At the end of a run with failures, "NOC link report" lines sum up every check, per chip and NOC the kernels ran on:
-  NOC link report: chip <id> (<where>) NOC<n> <scope>: <k>/<n> pairs fail; types <mask>: <signature>
+  NOC link report: chip <id> (<where>) NOC<n> <scope>: <k>/<n> pairs fail; types <mask>: <signature>[, burst <b> only]
 scope "all", then "dst <kind>" and "src <kind>" per kind with a failure (destinations: tensix, eth, gddr-endpoint = a
 DRAM bank through its channel's endpoint for that NOC, which on NOC0 is the MRISC port; gddr-niu = another GDDR NIU,
 pcie, arc, x280, tensix-mcast for the cores a multicast reached; sources: tensix), "shape <name>" per multicast
@@ -133,7 +137,8 @@ k/n tells two faults apart: every pair (k = n) points at the tile's NOC interfac
 some pairs only, at a link on the failing pairs' routes (the FAILURE SUMMARY names the pairs). No endpoint lines where
 every pair of the chip and NOC failed. mask is the OR of the failing records' transaction types (a timeout: the type
 it was on), and the signature names it: "all 16 run", what every failing type shares ("vc 2 only", "linked, 64 B
-only"), the one type the case runs, or the list.
+only"), the one type the case runs, or the list. ", burst <b> only" follows where the case runs two bursts and every
+failing pair of the scope failed at that one.
 """
 
 import math
@@ -150,7 +155,7 @@ from loguru import logger
 import ttnn
 from tt_py_test_utils_common.op_test_base import OpParameter, OpTestBase
 
-from tests.didt.noc_mcast_schedule import Window, corners, fanout_groups, hop_targets, mcast_windows
+from tests.didt.noc_mcast_schedule import Window, corners, cover_senders, fanout_groups, hop_targets, mcast_windows
 
 KERNEL = "tests/tt_metal/tt_metal/deployment/kernels/noc_integrity_kernel.cpp"
 
@@ -176,12 +181,12 @@ MCAST_INSIDE, MCAST_SELF, MCAST_LEAK, MCAST_FIRST, MCAST_POISON = 0x40000, 0x800
 # group sends MCAST_ATOMIC_INCS multicast atomic increments; a slot holds its flag at slice_size and its counter
 # MCAST_COUNTER_OFFSET after it, and is MCAST_SYNC_BYTES longer than the slice
 MCAST_SYNC_FLAG, MCAST_SYNC_ATOMIC, MCAST_COUNTER_OFFSET, MCAST_SYNC_BYTES, MCAST_ATOMIC_INCS = 1, 2, 16, 64, 4
-# Per case: sources, transaction types ("vc": NOC_TEST_VC only, unlinked, full packet; "all": all 16), default burst
+# Per case: sources, transaction types ("all": the 16 unicast ones; "mcast": the 16 multicast ones; "pcie": the host's
+# one), and the bursts each pass runs in turn (how many times a slice is written before its barrier)
 CASES = {
-    "from_tensix_unicast_burst8": {"sources": "corners", "txns": "vc", "burst": 8},
-    "from_tensix_unicast_burst1": {"sources": "tensix_all", "txns": "all", "burst": 1},
-    "from_tensix_multicast": {"sources": "mcast", "txns": "mcast", "burst": 1},
-    "from_host_multicast": {"sources": "pcie_mcast", "txns": "pcie", "burst": 1},
+    "from_tensix_unicast": {"sources": "cover", "txns": "all", "bursts": (1, 8)},
+    "from_tensix_multicast": {"sources": "mcast", "txns": "mcast", "bursts": (1,)},
+    "from_host_multicast": {"sources": "pcie_mcast", "txns": "pcie", "bursts": (1,)},
 }
 # from_host_multicast: host multicasts through the PCIe tile have one transaction type, whatever the multicast TLB
 # window sends; its records carry type PCIE_TXN, which txn_str names for that case only (TXN_NAMES)
@@ -368,11 +373,12 @@ def host_pattern(pattern, iteration, addr, words, seed):
 
 
 class Source:
-    def __init__(self, kind, logical, virtual, eth_dests_only=False):
+    def __init__(self, kind, logical, virtual, to_all=True):
         self.kind = kind  # "tensix" or "pcie"
         self.logical = logical
         self.virtual = virtual
-        self.eth_dests_only = eth_dests_only  # tensix_all: a non-corner Tensix source targets Ethernet cores only
+        # from_tensix_unicast: False for a source that writes only to the Ethernet cores and the next core in its row
+        self.to_all = to_all
         self.slot = None  # this source's slot in every destination, within its wave
         self.wave = 0
         self.extra = [[], []]  # per NOC: destinations from ExperimentalGetNocTestEndpoints, after dests
@@ -455,8 +461,6 @@ class NocIntegrityTest(OpTestBase):
             "slice_size": env_int("NOC_TEST_SLICE_SIZE", 4096),
             "timeout_ms": env_int("NOC_TEST_TIMEOUT_MS", 2000),
             "packet_size": env_int("NOC_TEST_PACKET_SIZE", 2048),
-            "burst": env_int("NOC_TEST_BURST", CASES[case]["burst"]),
-            "vc": env_int("NOC_TEST_VC", 2),
             "tensix_rows": env_int("NOC_TEST_TENSIX_ROWS", 0),
             "dram_all_nius": env_int("NOC_TEST_DRAM_ALL_NIUS", 0),
             "pcie": env_int("NOC_TEST_PCIE", 2),
@@ -464,6 +468,10 @@ class NocIntegrityTest(OpTestBase):
             "x280": env_int("NOC_TEST_X280", 2),
         }
         self.passes = 0
+        # The bursts each pass runs in turn: the case's, or NOC_TEST_BURST alone; burst_idx: the one running now
+        burst = os.environ.get("NOC_TEST_BURST", "").strip()
+        self.bursts = (env_int("NOC_TEST_BURST", 1),) if burst else CASES[case]["bursts"]
+        self.burst_idx = 0
         # Zero pattern passes or a zero packet size would run no transfers (or never end a slice) yet look like a pass
         assert self.p["iterations"] >= 1, "NOC_TEST_ITERATIONS must be at least 1"
         assert (
@@ -472,13 +480,8 @@ class NocIntegrityTest(OpTestBase):
         assert (
             self.p["packet_size"] > 0 and self.p["packet_size"] % 16 == 0
         ), "NOC_TEST_PACKET_SIZE must be a positive multiple of 16"
-        assert self.p["burst"] >= 1, "NOC_TEST_BURST must be at least 1"
-        assert 0 <= self.p["vc"] < 4, "NOC_TEST_VC must be a unicast VC (0-3)"
-        # from_tensix_unicast_burst8 keeps the original screen: one transaction type (NOC_TEST_VC, unlinked, full
-        # packet)
-        default_mask = {"all": ALL_TXNS, "mcast": MCAST_TXNS, "pcie": 1 << PCIE_TXN}.get(
-            CASES[case]["txns"], 1 << self.p["vc"]
-        )
+        assert all(b >= 1 for b in self.bursts), "NOC_TEST_BURST must be at least 1"
+        default_mask = {"all": ALL_TXNS, "mcast": MCAST_TXNS, "pcie": 1 << PCIE_TXN}[CASES[case]["txns"]]
         self.txn_mask = env_int("NOC_TEST_TXN_MASK", default_mask)
         case_txns = MCAST_TXNS if self.mcast else (1 << PCIE_TXN if self.pcie_mcast else ALL_TXNS)
         assert self.txn_mask and not self.txn_mask & ~case_txns, f"NOC_TEST_TXN_MASK must select from {case_txns:#x}"
@@ -498,6 +501,9 @@ class NocIntegrityTest(OpTestBase):
         # Records each launch leaves, latched between determinism checks (see _latch): a failure in a pass that is not
         # a check still reaches the next check. (device_id, source index, noc, destination index) -> record
         self.latched = {}
+        # The bursts each latched pair failed at, in a case that runs more than one (same key -> set of bursts): since
+        # the last check, those the check reads, and every check's of the run, for the link report
+        self.latched_bursts, self.check_bursts, self.run_bursts = {}, {}, {}
         # Every pair that failed at a check of this run, for the link report: same key -> OR of its failing types
         self.run_failures = {}
         self.aborted = {}  # device_id -> a source that stopped on a barrier timeout (_log_abort)
@@ -549,18 +555,18 @@ class NocIntegrityTest(OpTestBase):
                 tensix_dests.append(
                     Dest("tensix", v.x, v.y, f"tensix [logical {x}-{y}, virtual {v.x}-{v.y}]", logical=(x, y))
                 )
+        # from_tensix_unicast: the next core in each core's row, the one Tensix destination of a core that does not
+        # write to every destination
+        by_logical = {d.logical: d for d in tensix_dests}
+        row_next = {(x, y): by_logical[((x + 1) % grid.x, y)] for x, y in by_logical}
         num_banks = md.dram_grid_size().x
         dram_dests = [Dest("dram", DEST_DRAM_BANK, b, f"dram bank {b}") for b in range(num_banks)]
         virt = {
             (x, y): md.worker_core_from_logical_core(ttnn.CoreCoord(x, y)) for y in range(rows) for x in range(grid.x)
         }
 
-        # from_tensix_unicast_burst8 keeps its corners of the whole grid; from_tensix_unicast_burst1 takes the corners
-        # of the rows under test
-        corner_rows = rows if self.sources_kind in ("tensix_all", "every_tensix") else grid.y
-        corners = sorted(
-            {(0, 0), (grid.x - 1, 0), (0, corner_rows - 1), (grid.x - 1, corner_rows - 1)}, key=lambda c: (c[1], c[0])
-        )
+        # from_tensix_unicast: the senders that write to every destination; every_tensix: all of them
+        to_all = cover_senders(grid.x, rows) if self.sources_kind == "cover" else None
 
         # Per chip: Ethernet cores differ (active/idle, which channels exist), Tensix and DRAM do not.
         self.chips = {}
@@ -570,15 +576,10 @@ class NocIntegrityTest(OpTestBase):
             sources = []
             if self.sources_kind == "pcie_mcast":  # the host, writing through the chip's PCIe tile
                 sources.append(Source("pcie", ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0)))
-            if self.sources_kind == "corners":
-                for x, y in corners:
-                    sources.append(
-                        Source("tensix", ttnn.CoreCoord(x, y), md.worker_core_from_logical_core(ttnn.CoreCoord(x, y)))
-                    )
-            if self.sources_kind in ("tensix_all", "every_tensix"):
-                # Every Tensix core in the rows under test sends to every Ethernet core; the corners of those rows
-                # send to every other destination too, which tells a source-side fault from a destination-side one.
-                # every_tensix (NOC_TEST_EVERY_TENSIX): every one of them sends to every destination.
+            if self.sources_kind in ("cover", "every_tensix"):
+                # Every Tensix core in the rows under test sends: cover_senders' to every destination, the others to
+                # every Ethernet core and the next core in their row. every_tensix (NOC_TEST_EVERY_TENSIX): every one
+                # of them to every destination.
                 for y in range(rows):
                     for x in range(grid.x):
                         logical = ttnn.CoreCoord(x, y)
@@ -587,7 +588,7 @@ class NocIntegrityTest(OpTestBase):
                                 "tensix",
                                 logical,
                                 md.worker_core_from_logical_core(logical),
-                                eth_dests_only=self.sources_kind == "tensix_all" and (x, y) not in corners,
+                                to_all=to_all is None or (x, y) in to_all,
                             )
                         )
             if self.sources_kind == "mcast":  # every Tensix core in the rows under test sends; the corners fan out too
@@ -710,17 +711,20 @@ class NocIntegrityTest(OpTestBase):
                     s.dests, s.extra = [], [[(e, self._mcast_slot(e, noc)) for e in s.mcast[noc]] for noc in (0, 1)]
                     continue
                 dests = []
-                if not s.eth_dests_only:
+                tensix_addr = self.tensix_layout["dest"] + s.slot * slice_size
+                if s.to_all:
                     for d in tensix_dests:
                         if not (s.kind == "tensix" and (d.x, d.y) == (s.virtual.x, s.virtual.y)):
-                            dests.append((d, self.tensix_layout["dest"] + s.slot * slice_size))
+                            dests.append((d, tensix_addr))
+                elif grid.x > 1:  # the next core in its row: its own ways in and out of the NOC along the row
+                    dests.append((row_next[(s.logical.x, s.logical.y)], tensix_addr))
                 for d in chip["eth_dests"]:
                     dests.append((d, self.eth_layout["dest"] + s.slot * slice_size))
-                if not s.eth_dests_only:
+                if s.to_all:
                     for d in dram_dests:
                         dests.append((d, dram_base + s.slot * slice_size))
                 s.dests = dests
-                for d, nocs, base, per_slot in [] if s.eth_dests_only else chip["extra"]:
+                for d, nocs, base, per_slot in chip["extra"] if s.to_all else []:
                     addr = (dram_base if base is None else base) + (s.slot * slice_size if per_slot else 0)
                     for noc in (0, 1):
                         if nocs[noc]:
@@ -729,6 +733,7 @@ class NocIntegrityTest(OpTestBase):
         first = next(iter(self.chips.values()))["sources"]
         n_eth = sum(1 for s in first if s.kind == "eth")
         types = f"transaction types: {txns_str(self.txn_mask, self.txn_mask, self.p['packet_size'])}"
+        bursts = " and ".join(map(str, self.bursts))
         if self.pcie_mcast:
             logger.info(
                 f"NOC integrity: case {self.case}, the host multicasts through each chip's PCIe tile (as firmware load "
@@ -749,30 +754,40 @@ class NocIntegrityTest(OpTestBase):
                 + f": the hop chains in {hop_counts[0]} and {hop_counts[1]} whose senders share no router, then each "
                 f"corner alone, so no two multicasts of a launch pass through one router of a NOC; "
                 f"slice {slice_size} B, "
-                f"packets {self.p['packet_size']} and {SMALL_PACKET} B, burst {self.p['burst']}, {types}, "
+                f"packets {self.p['packet_size']} and {SMALL_PACKET} B, burst {bursts}, {types}, "
                 f"{self.p['iterations']} pattern pass(es) per pair"
             )
         else:
             logger.info(
                 f"NOC integrity: case {self.case}, sources {self.sources_kind} ({n_eth} Ethernet + "
-                f"{len(first) - n_eth} Tensix per chip, {sum(1 for s in first if s.eth_dests_only)} of them to "
-                f"Ethernet cores only), up to {self.max_dests} destinations each ({len(tensix_dests)} Tensix, "
-                f"{len(dram_dests)} DRAM banks, Ethernet), {self.num_slots} slots, {self.num_waves} wave(s) x "
-                f"{self.num_batches} batch(es) x 2 NOCs per pass, slice {slice_size} B, packets "
-                f"{self.p['packet_size']} and {SMALL_PACKET} B, burst {self.p['burst']}, {types}, "
-                f"{self.p['iterations']} pattern pass(es) per pair"
+                f"{len(first) - n_eth} Tensix per chip, {sum(1 for s in first if s.to_all)} of them to every "
+                f"destination, the others to the Ethernet cores and the next core in their row), up to "
+                f"{self.max_dests} destinations each ({len(tensix_dests)} Tensix, {len(dram_dests)} DRAM banks, "
+                f"Ethernet), {self.num_slots} slots, {self.num_waves} wave(s) x {self.num_batches} batch(es) x 2 NOCs "
+                f"per pass, slice {slice_size} B, packets {self.p['packet_size']} and {SMALL_PACKET} B, burst "
+                f"{bursts}, {types}, {self.p['iterations']} pattern pass(es) per pair"
             )
-        # programs[noc][wave][batch]: None where no source of the wave has a destination in that batch. Both NOCs at
-        # once: programs[0] holds each launch's kernels for both NOCs, and programs[1] stays empty.
+            if to_all is not None:
+                logger.info(
+                    f"NOC integrity: the {len(to_all)} senders to every destination (logical x-y): "
+                    + " ".join(f"{x}-{y}" for x, y in sorted(to_all, key=lambda c: (c[1], c[0])))
+                )
+        # programs[burst][noc][wave][batch]: None where no source of the wave has a destination in that batch. Both
+        # NOCs at once: programs[b][0] holds each launch's kernels for both NOCs, and programs[b][1] stays empty.
         self.programs = [
             [
                 [
-                    self._mesh_program(self._launch_nocs(noc), wave, batch) if noc in self._pass_nocs() else None
-                    for batch in range(len(self.windows[noc]))
+                    [
+                        self._mesh_program(self._launch_nocs(noc), wave, batch, burst)
+                        if noc in self._pass_nocs()
+                        else None
+                        for batch in range(len(self.windows[noc]))
+                    ]
+                    for wave in range(self.num_waves)
                 ]
-                for wave in range(self.num_waves)
+                for noc in (0, 1)
             ]
-            for noc in (0, 1)
+            for burst in self.bursts
         ]
 
     def _mcast_entries(self, grid, rows, s, noc, virt):
@@ -979,7 +994,7 @@ class NocIntegrityTest(OpTestBase):
             mesh_mapper=self.from_torch_mesh_mapper,
         )
 
-    def _compile_args(self, layout, noc, batch, device_id):
+    def _compile_args(self, layout, noc, batch, device_id, burst):
         results = layout["results"] + (noc * self.max_dests + self.windows[noc][batch].offset) * RESULT_WORDS * 4
         p = self.p
         inject = self.inject_txn != INJECT_ANY and self.inject_chip in (-1, device_id)
@@ -992,7 +1007,7 @@ class NocIntegrityTest(OpTestBase):
             p["iterations"],
             p["timeout_ms"],
             p["packet_size"],
-            p["burst"],
+            burst,
             self.txn_mask,
             self.inject_txn if inject else INJECT_ANY,
             *self.inject_xy,
@@ -1022,9 +1037,9 @@ class NocIntegrityTest(OpTestBase):
         label = self.windows[noc][batch].label
         return f"batch {batch + 1}/{len(self.windows[noc])}" + (f" ({label})" if label else "")
 
-    def _mesh_program(self, nocs, wave, batch):
-        """One launch: each chip's kernels for batch of wave on nocs (both NOCs at once: a kernel per NOC on each
-        core, on that NOC's processor)."""
+    def _mesh_program(self, nocs, wave, batch, burst):
+        """One launch: each chip's kernels for batch of wave on nocs, at burst (both NOCs at once: a kernel per NOC on
+        each core, on that NOC's processor)."""
         mesh_program = ttnn.MeshProgramDescriptor()
         empty = True
         for device_id, chip in self.chips.items():
@@ -1054,7 +1069,7 @@ class NocIntegrityTest(OpTestBase):
                     ttnn.KernelDescriptor(
                         kernel_source=KERNEL,
                         core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(s.logical, s.logical) for s in sources]),
-                        compile_time_args=self._compile_args(self.tensix_layout, noc, batch, device_id),
+                        compile_time_args=self._compile_args(self.tensix_layout, noc, batch, device_id, burst),
                         runtime_args=rt_args,
                         config=config,
                     )
@@ -1068,7 +1083,8 @@ class NocIntegrityTest(OpTestBase):
         """Overwrite every source's result records, so stale ones from an earlier pass cannot look like a pass."""
         for device_idx in self.device_ids:
             ttnn.device.synchronize_device(self.get_device(device_idx))
-        # Only the records each source uses, per NOC: a tensix_all source to Ethernet cores only has a few of them
+        # Only the records each source uses, per NOC: a source that writes only to the Ethernet cores and the next core
+        # in its row has a few of them
         for chip in self.chips.values():
             for s in chip["sources"]:
                 if s.kind == "pcie":  # the host keeps its records itself
@@ -1091,20 +1107,28 @@ class NocIntegrityTest(OpTestBase):
         if self.pcie_mcast:
             self._run_pcie_mcast()
             return None
-        for noc in self._pass_nocs():
-            nocs = self._launch_nocs(noc)
-            for wave in range(self.num_waves):
-                for batch in range(len(self.windows[noc])):
-                    if self.programs[noc][wave][batch] is None:
-                        continue
-                    logger.debug(
-                        f"NOC integrity: launch pass {self.passes} noc {'+'.join(map(str, nocs))} wave {wave} "
-                        f"batch {batch}"
-                    )
-                    self._launch(nocs, wave, batch)
-                    for n in nocs:
-                        self._wait_launch(n, wave, batch)
+        for b in range(len(self.bursts)):
+            self.burst_idx = b
+            if b:
+                self._clear_results()  # this burst's launches reuse the records: a kernel that never starts cannot pass
+            for noc in self._pass_nocs():
+                nocs = self._launch_nocs(noc)
+                for wave in range(self.num_waves):
+                    for batch in range(len(self.windows[noc])):
+                        if self.programs[b][noc][wave][batch] is None:
+                            continue
+                        logger.debug(
+                            f"NOC integrity: launch pass {self.passes} noc {'+'.join(map(str, nocs))} wave {wave} "
+                            f"batch {batch}{self._burst_note(' burst ')}"
+                        )
+                        self._launch(nocs, wave, batch)
+                        for n in nocs:
+                            self._wait_launch(n, wave, batch)
         return None
+
+    def _burst_note(self, prefix):
+        """prefix and the burst the launches run at now, in a case that runs more than one; nothing otherwise."""
+        return f"{prefix}{self.bursts[self.burst_idx]}" if len(self.bursts) > 1 else ""
 
     def _launch(self, nocs, wave, batch):
         """generic_op under a watchdog. In slow dispatch the launch goes chip by chip and waits for each chip to take
@@ -1154,25 +1178,28 @@ class NocIntegrityTest(OpTestBase):
             logger.error(
                 f"NOC FAILURE SUMMARY: wedged chips: {self._chip(stuck)} noc {'+'.join(map(str, nocs))} "
                 + (f"wave {wave + 1}/{self.num_waves} " if self.num_waves > 1 else "")
-                + f"{self._batch_str(nocs[0], batch)} (pass {self.passes}): the launch never reached it"
-                + l1_ecc_halt_note(halts)
+                + f"{self._batch_str(nocs[0], batch)} (pass {self.passes}{self._burst_note(', burst ')}): the launch "
+                "never reached it" + l1_ecc_halt_note(halts)
             )
             self._exit_wedged(stuck, force=True)
 
         watchdog = threading.Thread(target=watch, name="noc-launch-watchdog", daemon=True)
         watchdog.start()
         try:
-            ttnn.generic_op([self.tensix_tensor, self.dram_tensor], self.programs[nocs[0]][wave][batch])
+            ttnn.generic_op([self.tensix_tensor, self.dram_tensor], self.programs[self.burst_idx][nocs[0]][wave][batch])
         finally:
             done.set()
 
     def _where(self, noc, wave, batch):
-        """ "pass <p> NOC<n> batch <b>" (noc: one NOC, or the NOCs of a launch that runs both, "NOC0+1")."""
+        """ "pass <p> NOC<n> batch <b>" (noc: one NOC, or the NOCs of a launch that runs both, "NOC0+1"), then
+        " burst <n>" in a case that runs more than one."""
         nocs = noc if isinstance(noc, tuple) else (noc,)
         waves = f" wave {wave + 1}/{self.num_waves}" if self.num_waves > 1 else ""
         label = self.windows[nocs[0]][batch].label
-        return f"pass {self.passes} NOC{'+'.join(map(str, nocs))}{waves} batch {batch}" + (
-            f" ({label})" if label else ""
+        return (
+            f"pass {self.passes} NOC{'+'.join(map(str, nocs))}{waves} batch {batch}"
+            + (f" ({label})" if label else "")
+            + self._burst_note(" burst ")
         )
 
     def _wait_launch(self, noc, wave, batch):
@@ -1224,7 +1251,8 @@ class NocIntegrityTest(OpTestBase):
                 logger.error(
                     f"NOC FAILURE SUMMARY: wedged chips: {self._chip(device_id)} noc {noc} "
                     + (f"wave {wave + 1}/{self.num_waves} " if self.num_waves > 1 else "")
-                    + f"{self._batch_str(noc, batch)} (pass {self.passes}): {len(pending)} source(s) did not "
+                    + f"{self._batch_str(noc, batch)} (pass {self.passes}{self._burst_note(', burst ')}): "
+                    f"{len(pending)} source(s) did not "
                     "finish"
                     + (f"; host read of src {reading} failed" if reading is not None else "")
                     + l1_ecc_halt_note(halts)
@@ -1292,6 +1320,8 @@ class NocIntegrityTest(OpTestBase):
             kept = self.latched.get(key)
             if kept is None or is_clean(kept):
                 self.latched[key] = record
+            if not is_clean(record):
+                self.latched_bursts.setdefault(key, set()).add(self.bursts[self.burst_idx])
 
     def _layout(self, s):
         return self.tensix_layout
@@ -1433,6 +1463,7 @@ class NocIntegrityTest(OpTestBase):
 
         outputs = list(pool.map(read_chip, self.device_ids))
         self.latched = {}
+        self.check_bursts, self.latched_bursts = self.latched_bursts, {}
         return outputs
 
     def output_failures(self, outputs):
@@ -1455,12 +1486,18 @@ class NocIntegrityTest(OpTestBase):
                         pairs.setdefault((device_id, noc), []).append((str(s), f"{d}{d.via}"))
                         key = (device_id, i, noc, d_idx)
                         self.run_failures[key] = self.run_failures.get(key, 0) | record_types(record)
+                        at_burst = ""  # the bursts the pair failed at, in a case that runs more than one
+                        if len(self.bursts) > 1 and key in self.check_bursts:
+                            failed_at = sorted(self.check_bursts[key])
+                            self.run_bursts.setdefault(key, set()).update(failed_at)
+                            plural = "s" if len(failed_at) > 1 else ""
+                            at_burst = f" at burst{plural} {' and '.join(map(str, failed_at))}"
                         if logged < MAX_LOGGED_FAILURES:
                             logged += 1
                             logger.error(
                                 f"NOC {'mismatch' if record[0] == STATUS_DONE else 'failure'}: {self._chip(device_id)} "
                                 f"src {s} -> dst {d}{d.via} @{addr:#x} noc {noc}: "
-                                f"{self._describe(record)}"
+                                f"{self._describe(record)}{at_burst}"
                             )
             bad.append(failed)
         if logged >= MAX_LOGGED_FAILURES:
@@ -1519,42 +1556,46 @@ class NocIntegrityTest(OpTestBase):
 
     def _log_link_report(self):
         """The "NOC link report" lines of the module docstring: every pair that failed at any check of the run
-        (run_failures), counted per chip and NOC its kernel ran on, against every pair that ran there."""
+        (run_failures), counted per chip and NOC its kernel ran on, against every pair that ran there; in a case that
+        runs two bursts, ", burst <b> only" where every failing pair of the scope failed at that one (run_bursts)."""
         if not self.run_failures:
             return
         packet = self.p["packet_size"]
         lines = []
         for device_id in self.device_ids:
-            per_noc = {}  # kernel NOC -> scope -> [failing pairs, pairs, OR of the failing types]
+            per_noc = {}  # kernel NOC -> scope -> [failing pairs, pairs, OR of the failing types, their bursts]
             for i, s in enumerate(self.chips[device_id]["sources"]):
                 for noc in (0, 1):
                     scopes = per_noc.setdefault(noc, {})
                     for d_idx, (d, _) in enumerate(s.noc_dests(noc)):
                         if self._unused(s, d):
                             continue
-                        types = self.run_failures.get((device_id, i, noc, d_idx))
+                        key = (device_id, i, noc, d_idx)
+                        types = self.run_failures.get(key)
                         names = ["all", f"dst {dst_kind(d)}", f"src {s.kind}", ("dst", str(d)), ("src", str(s))]
                         if d.kind == "mcast":
                             names.append(f"shape {d.shape}")
                         for scope in names:
-                            count = scopes.setdefault(scope, [0, 0, 0])
+                            count = scopes.setdefault(scope, [0, 0, 0, set()])
                             count[1] += 1
                             if types is not None:
                                 count[0] += 1
                                 count[2] |= types
+                                count[3] |= self.run_bursts.get(key, set())
             for kernel_noc, scopes in sorted(per_noc.items()):
-                k_all, n_all, _ = scopes.get("all", (0, 0, 0))
+                k_all, n_all = scopes.get("all", (0, 0))[:2]
                 if not k_all:
                     continue
                 head = f"NOC link report: {self._chip(device_id)} NOC{kernel_noc}"
-                tail = lambda k, n, types: (
+                tail = lambda k, n, types, bursts: (
                     f"{k}/{n} pairs fail; types {types:#06x}: {txn_signature(types, self.txn_mask, packet)}"
+                    + (f", burst {min(bursts)} only" if len(self.bursts) > 1 and len(bursts) == 1 else "")
                 )
                 kinds = sorted((s for s in scopes if isinstance(s, str) and s != "all"), key=lambda s: (s[0] != "d", s))
                 for scope in ["all"] + kinds:
-                    k, n, types = scopes[scope]
+                    k, n, types, bursts = scopes[scope]
                     if k:
-                        lines.append(f"{head} {scope}: {tail(k, n, types)}")
+                        lines.append(f"{head} {scope}: {tail(k, n, types, bursts)}")
                 if k_all == n_all:
                     continue  # every pair failed: no endpoint stands out
                 # Behind two or more failures, most failing first (then the higher share): k/n says whether the tile
@@ -1563,8 +1604,8 @@ class NocIntegrityTest(OpTestBase):
                     ((s, c) for s, c in scopes.items() if isinstance(s, tuple) and c[0] >= 2),
                     key=lambda e: (-e[1][0], e[1][1], e[0][0] != "dst", e[0][1]),
                 )
-                for (side, label), (k, n, types) in endpoints[:MAX_SUMMARY_ENTRIES]:
-                    lines.append(f"{head} endpoint {side} {label}: {tail(k, n, types)}")
+                for (side, label), (k, n, types, bursts) in endpoints[:MAX_SUMMARY_ENTRIES]:
+                    lines.append(f"{head} endpoint {side} {label}: {tail(k, n, types, bursts)}")
                 if len(endpoints) > MAX_SUMMARY_ENTRIES:
                     lines.append(
                         f"{head} endpoints: {len(endpoints)} fail on 2 or more pairs, "

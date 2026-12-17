@@ -2,8 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The NOC integrity test's multicast case (from_tensix_multicast): its groups and which cores multicast together, on
-the logical Tensix grid. No ttnn, so the unit tests (test_noc_mcast_schedule.py) run anywhere.
+"""The NOC integrity test's Tensix sender layouts, on the logical Tensix grid: the unicast case's senders to every
+destination (from_tensix_unicast, cover_senders), and the multicast case's groups and which cores multicast together
+(from_tensix_multicast). No ttnn, so the unit tests (test_noc_mcast_schedule.py) run anywhere.
 
 Blackhole hardware bug (tt-isa-documentation BlackholeA0/NoC/MemoryMap.md, NOC_CMD_PATH_RESERVE): a multicast with
 path reservation, as the dataflow API and this test send them, can lose a flit and hang the NOC when its reservation
@@ -25,6 +26,21 @@ from collections import namedtuple
 # A kernel launch: the entries [offset, offset + size) of each sender's list, senders as logical (x, y), or None for
 # every source; label names it in the log lines ("" for the unicast cases' batches)
 Window = namedtuple("Window", "offset size senders label")
+
+
+def cover_senders(columns, rows):
+    """The logical (x, y) of the from_tensix_unicast senders that write to every destination: two in every row, on two
+    diagonals (row y sends from columns y and y + shift), and at least one in every column. A request on NOC0 runs along
+    its sender's row, then down the destination's column, and its response along the destination's row, then down the
+    sender's column (NOC1: north first, then west). So a sender turns at every router of its row but its own, which the
+    row's second sender covers, and its responses turn down its own column. 20 senders on a Blackhole Galaxy chip (13
+    columns, 10 rows); with fewer rows than half the columns, each column left out gets a sender too."""
+    shift = columns - rows if columns > rows else max(1, columns // 2)
+    senders = {(y % columns, y) for y in range(rows)} | {((y + shift) % columns, y) for y in range(rows)}
+    for x in range(columns):
+        if all(sx != x for sx, _ in senders):
+            senders.add((x, x % rows))
+    return senders
 
 
 def corners(gx, rows):
