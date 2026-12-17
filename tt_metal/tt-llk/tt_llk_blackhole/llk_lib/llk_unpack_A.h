@@ -440,8 +440,10 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
     // Wait for free context
     wait_for_next_context(2);
 
-    // Set upk0/1 L1 read addr
-    if constexpr (_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>())
+    // Set upk0/1 L1 read addr. unpack_to_dest moves the address to unpacker A only for a 32-bit operand: any other
+    // takes the SrcA/SrcB path the MOP was programmed with (see should_unpack_to_dest in _llk_unpack_A_init_)
+    if (_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, false>() ||
+        should_unpack_to_dest(unpack_to_dest, unpack_src_format, unpack_dst_format))
     {
         const std::uint32_t upk0_reg = (unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
         cfg[upk0_reg]                = address;
