@@ -251,7 +251,9 @@ class WanVaeDecoder2D(Module):
         dims = [dim * u for u in [dim_mult[-1], *dim_mult[::-1]]]
         eps = 1e-12
 
-        self.post_quant_conv = Linear(z_dim, z_dim, mesh_device=device)
+        # The latent's row count follows the image size, so with runtime_shape the matmul takes one config, and
+        # one program, for every row count.
+        self.post_quant_conv = Linear(z_dim, z_dim, mesh_device=device, row_independent_matmul_config=ctx.runtime_shape)
         self.conv_in = VaeConv2d(z_dim, dims[0], kernel_size=3, padding=1, ctx=ctx)
         self.mid_block = VaeMidBlock(
             num_channels=dims[0],
@@ -528,11 +530,18 @@ class WanVaeDecoder2DAdapter:
 
         _check_divisible(self._parallel_config, latents_h=h, latents_w=w)
 
-        tt_latents = tensor.from_torch(
-            latents,
-            device=self._device,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_axes=_bhwc_mesh_axes(self._parallel_config),
+        # Converted on the host: ttnn converts a float32 tensor on the device otherwise, with a tilize and a
+        # typecast whose programs follow the size.
+        tt_latents = ttnn.to_device(
+            tensor.from_torch(
+                latents,
+                device=self._device,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_axes=_bhwc_mesh_axes(self._parallel_config),
+                on_host=True,
+            ),
+            self._device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
         if (h, w) not in self._tracers:
@@ -634,8 +643,10 @@ class WanVaeEncoder2DAdapter:
         )
         mesh_axes = _bhwc_mesh_axes(self._parallel_config)
 
+        # In bfloat16 already: ttnn converts a float32 tensor on the device otherwise, with a tilize, a typecast
+        # and an untilize whose programs follow the size.
         tt_images = tensor.from_torch(
-            _patchify(images, patch_size=self.patch_size),
+            _patchify(images, patch_size=self.patch_size).to(torch.bfloat16),
             device=self._device,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             mesh_axes=mesh_axes,
