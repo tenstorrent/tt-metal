@@ -224,9 +224,8 @@ def _run_batch(pipeline, prompt, kw):
     600 s (HyperFlow on blx04) the next job runs the other arm, again after one untimed clip of that arm."""
     from concurrent.futures import ThreadPoolExecutor
 
-    seeds = list(range(42, 42 + BATCH))
     clip_s, first = float(os.environ.get("T2056_CLIP_S", "17")), 30.0  # the process's first clip costs about 30 s more
-    done = set()
+    done = {}
     if (ROOT / "rows.jsonl").exists():
         for line in (ROOT / "rows.jsonl").read_text().splitlines():
             try:
@@ -234,14 +233,25 @@ def _run_batch(pipeline, prompt, kw):
             except ValueError:
                 continue
             if row.get("row") == "batch":
-                done.add(row.get("arm"))
+                done[row.get("arm")] = int(row.get("requests", BATCH))
     got = sum(arm in done for arm in ARMS)
+    # T2056_BATCH_FIT=1 (coordinator 12-17 01:46 PST: both arms in the same job): where the asked count does not fit
+    # the job's seconds for every arm still to run, both arms take the largest count that does, never under 5. An
+    # arm run after a cut takes the count of the arm already done.
+    n, todo = min(done.values(), default=BATCH), [arm for arm in ARMS if arm not in done]
+    if os.environ.get("T2056_BATCH_FIT") == "1" and not done:
+        left = DEADLINE - time.time()
+        while n > 5 and len(todo) * (1.06 * (1 + n) * clip_s + 8) + first > left:
+            n -= 1
+    if n != BATCH:
+        _append({"row": "fit", "requests": n, "asked": BATCH, "left_s": round(DEADLINE - time.time(), 1)})
+    seeds = list(range(42, 42 + n))
     with ThreadPoolExecutor(1) as pool:
         for arm in ARMS:
             if arm in done:
                 _append({"row": "skip", "arm": arm, "why": "this root has the arm's batch row from an earlier job"})
                 continue
-            need = 1.04 * (1 + BATCH) * clip_s + first + 8
+            need = 1.04 * (1 + n) * clip_s + first + 8
             if (ROOT / "stop").exists() or time.time() + need > DEADLINE:
                 _append({"row": "cut", "at_arm": arm, "need_s": round(need, 1), "left_s": round(DEADLINE - time.time(), 1)})
                 return

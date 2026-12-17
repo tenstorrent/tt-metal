@@ -25,7 +25,18 @@ Running (detached from run 8349)
 - `vbcpu2`: CPU VBench of hf and lx on yyz2-d26u08, rc file tt-project/state/runs/8349/vbcpu2.rc; 16 of 24 parts
   done at 01:45 PST (hf motion_smoothness parts take about 730 s each).
 
-Next steps
+Since then (01:55 PST)
+- Line 8 on CPU HOLDS for hf and lx (vbcpu2 rc 0; judge output read/<m>/judge-vbcpu.txt): hf subject 0.96939 against
+  bar 0.96588, background 0.95477 / 0.95068, motion smoothness 0.99220 / 0.99204; lx subject 0.96664 / 0.96620,
+  background 0.95243 / 0.94958, motion smoothness 0.99106 / 0.99092. Both: VERDICT pass-so-far, no miss; lines 3
+  and 10 are looks (done, no seam, halves alike).
+- Coordinator 01:46 PST: hf-b10 both arms in the same job. drive2056.py got `T2056_BATCH_FIT=1` (job2056-b10m.sh
+  sets it): where 10 an arm does not fit the job, both arms take the largest equal count that fits (row `fit`).
+  New driver and body are in /home/smarton/fasth3/data/t2056/job/ (the running chain sends hf with them).
+- Result message parts: /home/smarton/fasth3/data/t2056/result/lines-<m>.txt (one text line per pass line, made by
+  result/lines.py from the judge tables).
+
+Next steps (step 1 is done)
 1. vbcpu2.rc exists: `cd /home/smarton/fasth3/data/t2056/read/<m> && cat vb/*.log vbcpu/*.log > vb.all` (CPU last)
    for hf and lx, then `tt-project/harness/bin/fasth3-cpu python_env/bin/python tt-project/t2056/judge2056.py
    <m> --vbench /home/smarton/fasth3/data/t2056/read/<m>/vb.all` -> line 8 on CPU, verdict (a miss is a miss with

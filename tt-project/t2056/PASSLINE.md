@@ -123,3 +123,12 @@ The coordinator's three conditions for going ahead under the rule of message id 
   and a still camera on HyperFlow and LightX2V, on Flash the camera moves (1.2 px a frame pair) so its still-area
   rows hold camera motion; no stop rests on them alone. Hand-overs of all three models wait for ltx-rt-mac's look.
   Against Console: not measured in this task (unverified); the matched Console baseline comes from task 2058.
+- 01:48 PST 12-17, the 10 at once jobs of LightX2V and HyperFlow move to blx04's broker: the lane yyz2-c21u08 fell
+  out before either was sent (01:35 PST its broker held the device, 'device recovery: chip(s) left PCIe bus'; from
+  01:36 PST the box gives no ssh banner; listed down by the coordinator since 01:31 PST; nothing of ours resets or
+  retries there). Same driver, same arms as blocks, one untimed clip of each arm first, kept encodes cleared before
+  every timed clip, judged by decode-stage seconds; each row names the box and its 1-minute host load.
+  LightX2V: both arms, 10 timed clips an arm, in one job (blx04 broker job 349, sent 01:43 PST).
+  HyperFlow: both arms in one job (coordinator 01:46 PST); 10 timed clips an arm (22 clips of 20.3 s plus load) do
+  not fit a job's 600 s on blx04, so both arms take the largest equal count that fits, never under 5
+  (`T2056_BATCH_FIT=1`, row `fit`); the count is written beside the row. No line and no bar changes.

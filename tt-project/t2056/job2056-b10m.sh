@@ -55,7 +55,7 @@ aiclk before
 RUNLOG=$O/run-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
 (
   cd $Q/cwd
-  export T2056_MODEL=$M T2056_BATCH=10 T2056_CLIP_S=$CS T2056_ROOT=$O T2056_IN=$IN T2056_ADAPTER=$AD T2056_DEADLINE=$JDL T2056_TAG=$JOB
+  export T2056_BATCH_FIT=1 T2056_MODEL=$M T2056_BATCH=10 T2056_CLIP_S=$CS T2056_ROOT=$O T2056_IN=$IN T2056_ADAPTER=$AD T2056_DEADLINE=$JDL T2056_TAG=$JOB
   exec nice -n 5 $KILL $((left + 25)) $PYBIN/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest \
     -sv -p no:cacheprovider $DRV -k test_t2056 --timeout=$((left + 20)) > $RUNLOG 2>&1
 ) &

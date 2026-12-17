@@ -11,7 +11,8 @@ Shared facts (all three models)
   (https://github.com/tenstorrent/tt-metal/commit/86f0e94e2667 of 11-27,
   https://github.com/tenstorrent/tt-metal/commit/a55b182e028f of 11-28). No other fix is needed.
 - The served tree has it: `git merge-base --is-ancestor 91179de6a19a 0f426385c2fe` exits 0 (so do 86f0e94e2667,
-  a40c38868afc, db64696263a9, a55b182e028f); 0f426385c2fe is the ltx-rt tip and the tree all jobs here ran.
+  a40c38868afc, db64696263a9, a55b182e028f); 0f426385c2fe is the ltx-rt tip. The blx04 jobs here ran that tree; the
+  lane pair jobs of HyperFlow and LightX2V ran task 2054's export of d6bd9cd803a3 (same decode code, same key).
 - Serving never pinned the key off for these workers (ltx-server head 0bb90e63eec, read only): `h3.py:273`
   `EROS_V1_VAE_ENV = {"H3_VAE_TILE_OVERLAP": "32"}` is applied in `config.py:2488` only where the base weights are
   the ErosMax V1 files; no line sets 64 or unsets the key for `h3-fast`, `h3-hyperflow` or the Flash modes.
