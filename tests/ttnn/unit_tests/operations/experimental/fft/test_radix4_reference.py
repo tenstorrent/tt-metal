@@ -62,8 +62,13 @@ def bit_reverse(x: np.ndarray, log2_N: int) -> np.ndarray:
 
 
 def radix4_fused_butterfly(
-    a: complex, b: complex, c: complex, d: complex,
-    w_half: complex, w_quarter: complex, w_q_nj: complex,
+    a: complex,
+    b: complex,
+    c: complex,
+    d: complex,
+    w_half: complex,
+    w_quarter: complex,
+    w_q_nj: complex,
 ) -> Tuple[complex, complex, complex, complex]:
     """Fused pair-of-r2-stages butterfly.
 
