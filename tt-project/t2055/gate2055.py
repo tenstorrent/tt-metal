@@ -24,6 +24,7 @@ WANT = {  # arm: (dense per small forward, dense per full forward, first pass la
     "fast32a": ([D] * 3, [D] * 2, "32x56", False),
     "fast32r": ([D] * 3, [D] * 2, "32x56", False),
 }
+FIRST_SOUND = {"fast32a"}
 out, arms = Path(sys.argv[1]), ["srv"] + [a for a in sys.argv[2:] if a != "srv"]
 rows = [json.loads(l) for l in open(out / "clips.jsonl")]
 bad = []
@@ -48,6 +49,11 @@ for arm in arms:
             break
     for r in by.get(arm, []):  # job j3's rows: the pipeline's own answer on whose sound the clip returns
         sl = r.get("sound_listed")
+        if arm in FIRST_SOUND:  # task 2055: the tree's tables do not list this recipe, so its clip returns the first pass's sound
+            if not sl or any(x[1] for x in sl):
+                bad.append("%s seed %s %s: the first pass's sound was expected (%s)" % (arm, r.get("seed"), r.get("kind"), sl))
+                break
+            continue
         if sl is not None and not (sl and all(x[1] for x in sl)):
             bad.append("%s seed %s %s: the refine pass's sound is not listed (%s)" % (arm, r.get("seed"), r.get("kind"), sl))
             break
