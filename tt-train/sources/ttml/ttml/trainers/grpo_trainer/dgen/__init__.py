@@ -15,6 +15,8 @@
   for token IDs + scalar behavior logprobs and ``KvmWeightSender`` for weights.
 """
 
+from .agent_harness import AgentHarnessClient, AgentHarnessRuntime, safe_eval_calc
+from .agent_orchestrator import AgentOrchestratorRuntime, parse_first_tool_call
 from .dgen_async_rollout_batch_source import DGenAsyncRolloutBatchSource, DGenAsyncSyncStats
 from .dgen_rollout_batch_source import DGenRolloutBatchSource, DGenSyncStats
 from .kvm_weight_bridge import KvmWeightReceiver, KvmWeightSender, WeightTransferStats
@@ -28,6 +30,9 @@ from .weight_table import (
 )
 
 __all__ = [
+    "AgentHarnessClient",
+    "AgentHarnessRuntime",
+    "AgentOrchestratorRuntime",
     "DEFAULT_MAX_CHUNK_BYTES",
     "DGenAsyncRolloutBatchSource",
     "DGenAsyncSyncStats",
@@ -40,5 +45,7 @@ __all__ = [
     "allocate_weight_pads",
     "build_weight_kv_chunk_table",
     "extract_weight_manifest",
+    "parse_first_tool_call",
+    "safe_eval_calc",
     "validate_weight_tensor",
 ]

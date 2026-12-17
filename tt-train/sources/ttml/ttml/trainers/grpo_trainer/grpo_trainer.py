@@ -209,6 +209,9 @@ class DGenRolloutConfig:
     top_p: float = 1.0
     ready_timeout_s: float = 180.0
     rollout_queue_capacity: int = 2
+    agent_orchestrator_url: Optional[str] = None
+    env_id: str = "calc"
+    max_turns: int = 4
 
 
 @dataclass
@@ -1311,6 +1314,8 @@ class GRPOTrainer:
             wait_for_worker_ready(dg.worker_url, timeout_s=dg.ready_timeout_s)
             if dg.control_url and dg.control_url != dg.worker_url:
                 wait_for_worker_ready(dg.control_url, timeout_s=dg.ready_timeout_s)
+            if dg.agent_orchestrator_url:
+                wait_for_worker_ready(dg.agent_orchestrator_url, timeout_s=dg.ready_timeout_s)
             self._rollout_client = sender
             self._setup(dataset_func())
         else:
