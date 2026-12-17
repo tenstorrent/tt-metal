@@ -123,3 +123,20 @@ reference); rows by 15:30 PST (`--milestone flicker-device-rows`).
   and v6-asrun repeats job 432 (rail 1.03 / 1.95 at 17k), the decoder is cleared and the level comes with
   the latents of the voice form. Then the open split is ref2va_bf16 weights against the voice rows: a
   ref2va_bf16 render with no reference, latents kept (a pipeline job; not in the packet).
+
+## State at 13:53 PST (hand-off as waiting)
+
+- Wait probe: `/home/smarton/fasth3/data/t2075/kit/probe2075.sh` (passes on `out/dec1/complete-dec1` or
+  `failed-dec1`, on the chain's rc file, or at 14:55 PST 12-17 so the rows due 15:30 PST are written
+  from whatever is there).
+- `read2075.sh` now also pulls the authors' VAE region crops from yyz2-d26u08 once its DONE file is
+  there (`out/authors-v6-regions.npz`) and runs `cmp2075.py` on them (check the RGB scale of the npz on
+  first use before trusting the PSNR rows). After that pull: remove `/home/smarton/fasth3-t2075/in` and
+  `out` on yyz2-d26u08.
+- Code read of job 432's tree (subagent, file:line in the hand-off): the voice goes on the audio stream
+  only; the picture latents have the same length (72) and the same pinned first/last rows in both forms;
+  the picture and sound rows start Na_ref later on the time axis (no change of spacing). Decode side:
+  tile overlap is 32 only for listed fl2va first + last jobs, ref2va gets 64 (policy.py:567-593); only
+  fl2va passes `keep_color` and `step_cache_default`; fl2va stretches the first picture, ref2va crops
+  it to fill. So the steady no-voice clips of ours were decoded with overlap 32 and job 432 with 64:
+  arm `v6-ov32` against `v6-asrun` tests exactly that, `t6-asrun` tests t6's latents at 64.
