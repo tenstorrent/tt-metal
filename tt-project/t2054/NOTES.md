@@ -91,3 +91,22 @@ Luma lines are read on raw clips; the serving host corrects them for users.
 - 22:15 PST 12-16: Step 0 done, pass line written, no clip exists, no job sent. yyz2-c21u08: the broker reset the mesh
   at 21:59 after another project's bench job hung a chip (coordinator update 22:05); submit only when the broker shows
   no hold and 32 chips, else blx04's broker behind the fast-recipes job of message id 7046.
+- 22:36 PST 12-16: kit and readers committed (ced0db58b53c). Coordinator steer 22:35: ONE job only (srv against off, ov64
+  rides in it, no job of its own); `off` is judged by the fine-text line and the background line, a miss on either closes
+  it with its rows (no second try, nothing lands); budget $50; hand off as soon as the rows are read. Row 1 of task 2053's
+  record corrected in the project root (tp-commit 6193848030ce on fasth3-opt).
+- 22:36:42 PST: job sent, broker job 408 on yyz2-c21u08 (tag j1-1; box read before: no hold, 32 chips, load1 2.68; the
+  broker had reset the mesh twice, 21:59 and 22:10, after another project's failed jobs). Chain: `ttp detach t2054-j1`,
+  log `tt-project/state/runs/8314/t2054-j1.log`, rc file beside it; records in `tt-project/t2054/broker/`; staged folder
+  on the box in change ledger #11366. Plan: 26 clips, about 492 s of 540; a cut job (code 7) is re-sent by the chain
+  (up to 3 tries), finished groups (done-d, done-x) are skipped.
+- NEXT (after the chain's rc file exists; results in /home/smarton/fasth3/data/t2054/out/j1*/, QUIET rows in
+  /home/smarton/fasth3/data/t2054/box/quiet-rows.txt). K = tt-project/t2054, C = harness/bin/fasth3-cpu
+  /home/smarton/fasth3/tt-metal/python_env/bin/python:
+  1. `C K/secs2054.py` (seconds per arm, savings, reconcile) -> post `ROWS` notes (each with chip clock, host load, QUIET
+     row, and srv against its earlier value on this box: 13.415-13.446 s clip, decode 1.197 s).
+  2. `C K/text2054.py` (fine-text lines of off, group x), `C K/seam2054.py` (srv against ov64).
+  3. `bash K/after2054.sh off` (about 7 min; pairs, VBench on the device backend, pic, flk, bgstab, crops, judge ->
+     /home/smarton/fasth3/data/t2054/read/off/judge-off.txt), then `bash K/after2054.sh ov64` (rows only).
+  4. Verdict by the PASSLINE. `off` passes every line on every seed and saves >= 0.05 s: one 10-at-once job (off and srv),
+     then the landing (policy entry for the cell + off key + CPU test). Else nothing lands; hand off with the rows.
