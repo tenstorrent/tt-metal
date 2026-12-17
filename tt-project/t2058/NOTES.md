@@ -116,3 +116,46 @@ Not done yet:
 - Cells mode-fl2va, mode-ref2va, mode-fl-voice: not in the chain (5712 serves Flash FL2VA and Ref2VA only).
 - Scoring only through `harness/bin/fasth3-score`; criteria and verdict are ltx-rt-mac's.
 - Every his-stack row: 'proxy; Console's deployed identity unverified'.
+
+## State at 02:45 PST 12-17 (run 8359): contract order, chain relaunched as chain2058b
+- ltx-rt-mac's contract (02:22 PST) applied. Chain order now:
+  `hfs:p4 ofc:p4 hhd:p10 ofd:p4 hfd:p4 hhs:p10 hfs:p10 ohd:p10 hfd:p10 ofd:p10 ohc:p10 ohk:p10 ofc:p10`.
+  p4 = 4 s (107 frames) Flash pilot: hedgehog start picture seed 44, then text st1/st2/st3 seed 42 (seed 41 = cold,
+  untimed). p10 = 10 s text + first+last, seeds 42-44. p4x (text seeds 43-44) is in job2058.sh but not in the chain:
+  run it only for cases whose pairs tell the arms apart. HyperFlow 4 s pilots: not built (contract: only after Flash).
+- Chain: `ttp detach chain2058b` from run 8359; rc `tt-project/state/runs/8359/chain2058b.rc`, log beside it;
+  state `/home/smarton/fasth3/data/t2058/chain.state`, `chain.log`, `chain-steps.log`. A relaunch needs a new detach
+  name per run and adopts the job recorded in chain.state. Stop an earlier run's chain with `ttp detach --stop <name>`.
+- The chain itself sends: a `t2058 blx04 job ...` note and a `ttp progress report result` per job; `FIRST` after
+  hhd p10 (his dense HyperFlow against the tracker's 20.1 / 25.0 s); `ROWS` per 10 s arm; `ROWS pilot ...` with the
+  pair folder per pilot case as soon as two arms have it.
+- Pair folders: `pair2058.py <token>` (through fasth3-cpu) writes `/home/smarton/fasth3/private/t2058/pairs/<token>/`
+  (FFV1 lossless frames checked against the row's hash, x264 clips with sound, side-by-side pairs against the
+  baseline hfs, grid, stills sheet, manifest.json with prompt, picture and noise hashes, settings, sha256 of each
+  file). Checked on synthetic clips (lossless True, pair 2688x816, sound in). Log: `$Q/pair.log`.
+- `rows2058.py <arm> <frames>` and `rows2058.py --token <token> <arms>`: the one-line seconds rows of the notes.
+- Set-up row of each arm now has `pins` (pipeline class and source file, ttnn file, python, torch, attributes, Sol
+  config). Job 357 ran before that: hfs gets its pins with its next job.
+- Job 357 (hfs p4 try 1, 02:30-02:40 PST): his tree built its own Flash leaf (95.8 s convert; load 207.3 s), Sol
+  config as loaded `tau=1.25, k_chunk=256, dense_prefix_queries=False, band=1, keep_video_reference_dense=True,
+  length_tensor=True`; the cold first clip (kernel compiles from nothing) ran into the 560 s pytest limit after the
+  video decode (39.6 s cold); no clip row. The broker reset the device after it. job2058.sh now counts such a
+  time-limit hit apart (`timeouts-<phase>`, resend, failed after 3) and not as an error.
+- Console identity (sulphur run 36420, read only): Console exposes no deployment fields; for HyperFlow and Flash
+  nothing is verified (no model id, no render allowed) -> every his-tree row is 'proxy; Console deployed identity
+  unverified'. Console LightX2V lone jobs (their own numbers, never mixed with ours): job ~17 s (10 s first+last),
+  ~16 s (10 s text); client 19.3-19.5 s and 17.3 s.
+- Wake probe: `tt-project/t2058/wake2058.sh <rc file>` passes when the chain ended, a step failed after
+  `$Q/woke-mark` was touched, or hhs p10 is through (touch `$Q/woke-first` once that wake has been used).
+- yyz2-d26u08 and yyz2-c31u02 are down (02:35 PST): nothing of ours there; no CPU work on yyz2-c21u08 13:00-21:00 PST.
+
+## Next (after the wake)
+1. `cat $Q/chain-steps.log; ls $Q/out/*/{complete,failed}-*; tail $Q/pair.log`. A failed step: last 20 log lines and
+   first error line of its newest `run-<phase>-*.log`, fix, remove `failed-<phase>`, relaunch the chain (new name).
+2. Look at `private/t2058/pairs/<token>/sheet-*.png` and the pair clips; rows by `rows2058.py`; split by
+   `fasth3_ab.py table $Q/out/<arm>/results.jsonl`. Reconcile forwards x s/forward + stages with the whole clip.
+3. Settings table from each arm's last `setup.jsonl` row (`switches`, `pins`, `sol_config`) + the card + 5712.
+4. `touch $Q/woke-first $Q/woke-mark`; if the chain still runs, hand off waiting on `wake2058.sh` again.
+5. The message (result.json `message`): seconds per case and arm, his tracker rows reproduced or not, what his Sol
+   does that ours does not, the pair folders; no verdict from ratios; cells listed; modes fl2va / ref2va / fl-voice
+   as a `continue:` follow-up if not run.
