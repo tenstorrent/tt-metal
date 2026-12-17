@@ -77,3 +77,12 @@ State at 13:25 PST 12-17 (run 8454).
 - Left, in order: `ttp note "$(cat out/rows-note.txt)"`; `ttp note --to ltx-rt-mac "$(cat out/mac-note.txt)"` (keep the id it prints);
   `ttp obligation receipt o1134 "<paths, sha256, note ids>"`; `handoff2077.py <run dir>/result.json <mac note id> sent`;
   `tp-commit --check`.
+
+## Delivered at 14:32 PST (run 8464)
+
+- ROWS note sent (`ttp note`, in run 8464's progress.md).
+- Note to ltx-rt-mac filed as 6bceaaa905feaaa6 (`ttp note --to ltx-rt-mac@Steve-Martons-Mac`; plain `--to ltx-rt-mac` is refused as an
+  unknown project on this machine). It waits for the Mac's daemon; `ttp note --status 6bceaaa905feaaa6` shows whether it was read.
+- Receipt on obligation o1134 recorded.
+- Hand-off written with `handoff2077.py <run dir>/result.json 6bceaaa905feaaa6 sent` (status done, the table as `message`, no_push).
+- Nothing left for this task.

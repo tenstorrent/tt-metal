@@ -28,8 +28,8 @@ def main():
             f"The table of CPU sound measures is delivered: {n} existing clips scored on blx04's CPUs with DNSMOS P.835, NISQA v2, ECAPA speaker cosine "
             f"against the voice reference, SyncNet LSE-D / LSE-C and FFmpeg ebur128 loudness, peak, full-scale samples and noise floor; no device job, "
             f"no render, public model files only, no token. Calibration rows (ErosMax web 8+3 and TT Console on four scenes, 5 seeds each, and the "
-            f"served 8+3 clips of task 2062) come first in the table. Lip sync ran on {n_sync} clips and found a face track on {n_track}; the scenes "
-            f"with cartoon characters have no track and nothing was forced. The table went to ltx-rt-mac as note {mac} (that project is stopped until "
+            f"served 8+3 clips of [task #2062](http://127.0.0.1:18701/#task=2062)) come first in the table. Lip sync ran on {n_sync} clips and found a face track on {n_track}; the scenes "
+            f"with cartoon characters have no track and nothing was forced. The table went to ltx-rt-mac as note {mac}, filed in its inbox and taken on its Mac's next call (that project is stopped until "
             f"21 Dec; no answer is expected) and the ROWS note is {rows_note}. No verdict is given, as ordered; nothing goes to ltx-rt."),
         "message": msg,
         "no_push": "scoring scripts, tables and notes only; nothing goes to ltx-rt",
@@ -41,7 +41,7 @@ def main():
             "speaker-similarity": "done: ECAPA cosine of the VAD-cut speech to the voice file on the 6 Flash voice clips (0.486 to 0.657) and the 2 "
                                   "extra clips (0.015, 0.047), with anchors (reference halves 0.765, other speakers 0.108 to 0.186, clips not given "
                                   "the voice -0.17 to 0.17)",
-            "lip-sync": f"done: SyncNet LSE-D / LSE-C with S3FD on {n_sync} clips, a track on {n_track}; the 12 Flash clips of task 2058 all tracked; "
+            "lip-sync": f"done: SyncNet LSE-D / LSE-C with S3FD on {n_sync} clips, a track on {n_track}; the 12 Flash clips of [task #2058](http://127.0.0.1:18701/#task=2058) all tracked; "
                         "no track marked on hedgehog, mallow and Console coffee, nothing forced",
             "loudness-noise": f"done: integrated loudness, peak, full-scale samples and noise floor on all {n} clips; the two extra clips reproduce "
                               "the owner's agent's -9.2 and -9.1 LUFS",
