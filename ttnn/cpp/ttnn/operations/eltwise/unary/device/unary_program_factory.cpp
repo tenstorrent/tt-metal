@@ -618,13 +618,15 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     }
     const bool logit_clamp_enabled = pack_first_op_scalars(ops_chain[0], input.dtype(), packed_scalar1, packed_scalar2);
 
-    // The generic chain kernel splits its tiles by thread id, so it alone may run on several compute threads.
     const bool generic_chain_kernel =
         bf16_kernel_defines || !uses_dedicated_compute_kernel(ops_chain[0].type(), input.dtype());
     const std::string compute_path = fmt::format(
         "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/compute/{}",
         generic_chain_kernel ? std::string_view{"eltwise_sfpu_metal2.cpp"}
                              : get_compute_kernel_path(ops_chain[0].type(), input.dtype()));
+    // The generic chain and identity kernels split their tiles by thread id, so they alone may run on several compute
+    // threads.
+    const bool thread_split_kernel = generic_chain_kernel || ops_chain[0].type() == unary::UnaryOpType::IDENTITY;
 
     DataFormat dfb_data_format_for_input =
         (ops_chain[0].type() == unary::UnaryOpType::BITCAST) ? dfb_data_format_output : dfb_data_format;
@@ -634,14 +636,14 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     // Quasar threads: R reader harts feed C NEOs, which feed W writer harts, on STRIDED rings. Thread t of N on a
     // STRIDED ring takes entries t, t + N, ... in ring order, and every ring carries the core's tiles in order, so
     // reader, compute and writer thread t each handle tiles start + t, start + t + N, ... The kernels rely only on
-    // that, which holds whenever R and W divide C (static_assert below). Only the generic chain kernel and the plain
-    // interleaved TILE walk are threaded: the kernels' sharded, ROW_MAJOR and DRAM-flow branches walk every page on
-    // each thread, so those programs (and temporary-buffer ones) keep one thread each.
+    // that, which holds whenever R and W divide C (static_assert below). Only the thread-splitting kernels and the
+    // plain interleaved TILE walk are threaded: the kernels' sharded, ROW_MAJOR and DRAM-flow branches walk every
+    // page on each thread, so those programs (and temporary-buffer ones) keep one thread each.
     constexpr uint32_t kReaderThreads = 4;
     constexpr uint32_t kComputeThreads = 4;
     constexpr uint32_t kWriterThreads = 2;
     static_assert(kComputeThreads % kReaderThreads == 0 && kComputeThreads % kWriterThreads == 0);
-    const bool threaded = arch == tt::ARCH::QUASAR && generic_chain_kernel && !has_sharding && !rm_interleaved &&
+    const bool threaded = arch == tt::ARCH::QUASAR && thread_split_kernel && !has_sharding && !rm_interleaved &&
                           !dram_flow && !needs_tmp0;
     const uint32_t reader_threads = threaded ? kReaderThreads : 1;
     const uint32_t compute_threads = threaded ? kComputeThreads : 1;
