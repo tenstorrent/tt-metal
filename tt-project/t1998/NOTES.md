@@ -261,3 +261,13 @@ This task gives rows and pairs only: no verdict here lands anything.
 - A waiting hand-off's `message` does not reach the chat (replymsg.py: only a done hand-off's does), so the done
   hand-off carries the full answer; handoff1998.py has no short second form.
 - The CPU rows cannot change a verdict: each arm misses other lines on every seed or swims. They are reported as rows.
+
+### Run 8217, 18:10 PST 12-16: CPU rescore in, handed off done
+
+- The CPU rescore `t1998-cpu2` ended rc=0 (15 of 15 rows on yyz2-c31u02, 1477 s). `finish1998.sh` reran the writers:
+  ROWS (pair folder `ROWS.txt`, task folder, commit 151dc2e5688f) and INDEX.txt now carry the CPU lines.
+- CPU lines (mean of seeds 42-44; bar = as served's mean minus its seed spread): background_consistency passes on all
+  four arms (0.9758-0.9761 against 0.9741); motion_smoothness 0.9932 against 0.9933 misses on sol3 and sol3qkv and
+  passes on qkv and small05 (0.9936). They change no verdict: no arm holds its lines.
+- handoff1998.py: the chat message now carries the luma head line. result.json of run 8217 is `done`, no_push.
+- Nothing runs for this task any more. Ledger #11170 (data and pairs on blx04) stays open for the owner's agent's look.

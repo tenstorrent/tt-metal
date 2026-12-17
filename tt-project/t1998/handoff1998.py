@@ -81,6 +81,8 @@ N = {"sol3": nmiss("sol3", 2, True), "qkv": nmiss("qkv", 8, False), "sol3qkv": n
 
 msg = """Beyond-list switches on the ErosMax web default (first + last pictures, 10 s 1344x768, 8 small + 3 full LCM, device LCM step on): four arms measured, none holds its lines. Nothing lands and nothing is set on serving; the pairs wait for the owner's agent's look. State at %(now)s.
 
+Brightness rows: luma lines are read on raw clips; the serving host corrects them for users.
+
 How: same start noise as the clip as served, seeds 42-44, both sides in one job on the ErosMax lane yyz2-c21u08 (through its broker), tree %(tip)s. The seconds are that lane's (chip clock 1350 MHz, 1-minute load 4-9): not to be set beside a blx04 row. As served there: 13.46 s a clip. The pass and miss rule was written at 11:52 PST 12-16, before any clip was opened.
 
 - **sol3**, Sol on the 3 full forwards (small 1-8 dense, full 1-3 sparse, no dense end): 13.456 -> 12.162 s, **saves 1.29 s** | still background, grey levels a frame, seeds 42 / 43 / 44: as served 0.159 0.121 0.111, arm 0.167 0.139 0.121, ratio 1.05 1.15 1.09 (under 1.25: no swim by the line) | **lines missed (%(n_sol3)d)**: still-quarter flicker +0.099 +0.100 +0.114 against a bar of 0.009 (11-13x, every seed) and first-frame brightness against the picture +0.29 +0.22 +0.24 against 0.04 (every seed); device VBench motion_smoothness 0.9932 against 0.9933; %(c_sol3)s. Holds: detail, brightness at frames 8 / 24 / 120, last frame, head shift, sound.
