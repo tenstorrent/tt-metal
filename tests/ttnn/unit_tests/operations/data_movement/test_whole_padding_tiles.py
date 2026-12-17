@@ -14,6 +14,7 @@ import torch
 
 import ttnn
 from tests.ttnn.utils_for_testing import assert_equal
+from tt_py_test_utils_common.utility_functions import is_quasar
 
 pytestmark = pytest.mark.use_module_device
 
@@ -157,6 +158,22 @@ def test_typecast_into_output_with_same_padded_shape(device):
     assert_equal(torch_input.float(), ttnn.to_torch(result))
 
 
+def test_tilize_with_val_padding_padded_middle_dim_keeps_pad_value(device):
+    """A padded middle dim makes the rank-5 tilize rebuild through a reshape; the partial-tile padding it keeps still
+    holds the requested pad value."""
+    torch.manual_seed(0)
+    logical_shape = [2, 2, 3, 50, 70]
+    torch_input = torch.randn(logical_shape).bfloat16()
+    row_major = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    result = ttnn.tilize_with_val_padding(row_major, ttnn.Shape([2, 3, 4, 64, 96]), _PAD_VALUE)
+    assert list(result.shape) == logical_shape
+    assert_equal(torch_input, ttnn.to_torch(result))
+    readback = ttnn.from_device(result).to_torch_with_padded_shape()
+    padding = torch.ones(readback.shape, dtype=torch.bool)
+    padding[tuple(slice(0, d) for d in logical_shape)] = False
+    assert padding.any() and (readback[padding] == _PAD_VALUE).all()
+
+
 @pytest.mark.parametrize(
     "logical_shape, padded_shape",
     [
@@ -208,6 +225,8 @@ def _whole_padding_tiles(device, torch_input, padded_shape, dtype=ttnn.bfloat16)
 
 def test_reshape_block_float4(device):
     """bfloat4_b cannot be row major, so rebuilding its tile grid goes through bfloat16."""
+    if is_quasar():
+        pytest.skip("Quasar's tilize takes no BFLOAT4_B output")
     torch.manual_seed(0)
     torch_input = torch.randn([1, 1, 64, 96]).bfloat16()
     padded = _whole_padding_tiles(device, torch_input, [1, 1, 64, 128], ttnn.bfloat4_b)
@@ -261,6 +280,8 @@ _RESHAPES = {
 )
 def test_reshape_whole_padding_tiles_dtypes(device, op, dtype, input_dtype):
     """The rebuild runs untilize_with_unpadding and tilize_with_val_padding in the tensor's own dtype."""
+    if is_quasar() and dtype in (ttnn.bfloat8_b, ttnn.uint32):
+        pytest.skip("Quasar's tilize takes no BFLOAT8_B or UINT32 format")
     torch.manual_seed(0)
     if dtype in (ttnn.int32, ttnn.uint32, ttnn.uint16):
         torch_input = torch.randint(0, 1000, [1, 1, 64, 96], dtype=torch.int32)
@@ -318,7 +339,7 @@ def test_whole_padding_tiles_to_sharded(device, op, strategy, shard_shape, core_
 def test_reshape_whole_padding_tiles_uint8(device, op):
     """tilize_with_val_padding takes no uint8, so the rebuild widens to int32 and narrows back."""
     torch_input = (torch.arange(64 * 96, dtype=torch.int32) % 256).reshape([1, 1, 64, 96])
-    row_major = ttnn.from_torch(torch_input, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    row_major = ttnn.from_torch(torch_input, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     padded = ttnn.typecast(ttnn.tilize_with_val_padding(row_major, ttnn.Shape([1, 1, 64, 128]), 7), ttnn.uint8)
     assert padded.dtype == ttnn.uint8 and list(padded.padded_shape) == [1, 1, 64, 128]
 
@@ -397,3 +418,16 @@ def test_reshape_rebuild_keeps_bfloat16_bits(device, logical_shape, padded_shape
         padding = torch.ones(list(rebuilt.padded_shape), dtype=torch.bool)
         padding[logical] = False
         assert (padded_readback[padding] == torch.tensor(pad_value).bfloat16()).all()
+
+
+def test_reshape_small_tile_view_to_its_own_shape(device):
+    """A tensor of 16x32 tiles viewed with a smaller logical shape reshapes to that shape as a view: the rebuild only
+    takes 32x32 tiles."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([32, 32]).bfloat16()
+    full = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device, tile=ttnn.Tile((16, 32)))
+    viewed = ttnn.reshape(full, ttnn.Shape([16, 32]), ttnn.Shape([32, 32]))
+    assert list(viewed.padded_shape) == [32, 32]
+    result = ttnn.reshape(viewed, viewed.shape)
+    assert list(result.shape) == [16, 32]
+    assert_equal(torch_input[:16], ttnn.to_torch(result))
