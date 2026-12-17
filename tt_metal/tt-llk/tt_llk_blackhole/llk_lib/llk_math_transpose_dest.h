@@ -10,11 +10,47 @@
 #include "ckernel_globals.h"
 #include "ckernel_include.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
 #include "cmath_common.h"
+#include "hal/cfg.h"
+#include "hal/counters/rwc.h"
+#include "hal/fpu.h"
+#include "hal/mop.h"
+#include "hal/replay.h"
+#include "hal/sync.h"
+#include "hal/tensix_registers.h"
 #include "llk_math_common.h"
 
 using namespace ckernel;
+
+namespace hal_lib
+{
+namespace transpose_dest
+{
+namespace move = hal::move;
+
+// Replay buffer ranges of the 32-bit sequence (16 instructions).
+inline constexpr hal::replay::BufferRange REPLAY_32B {ckernel::math::replay_buf_offset, 16};
+// Low halves of a Dst face into SrcB, transpose, rows 0..11 into SrcA.
+inline constexpr hal::replay::BufferRange REPLAY_32B_LO {ckernel::math::replay_buf_offset, 8};
+// High halves of a Dst face into SrcB, transpose, rows 0..11 back into Dst.
+inline constexpr hal::replay::BufferRange REPLAY_32B_HI {ckernel::math::replay_buf_offset + 8, 8};
+// High halves of a Dst face into SrcB and transpose.
+inline constexpr hal::replay::BufferRange REPLAY_32B_HI_D2B {ckernel::math::replay_buf_offset + 8, 5};
+// Transposed rows 0..11 from SrcB into SrcA.
+inline constexpr hal::replay::BufferRange REPLAY_32B_B2A {ckernel::math::replay_buf_offset + 5, 3};
+
+// The replays move transposed rows 0..11 of a face; the caller moves rows 12..15 with the address modifier that ends
+// the face.
+template <hal::AddressModifier AddrMod>
+inline constexpr move::Transfer<move::SrcB, move::Dst> transposed_rows_12_15_to_dest {
+    .from_row = move::face(1).row(12), .to_row = move::face(0).row(12), .number_of_rows = move::rows::Four, .address_modifier = AddrMod};
+
+template <hal::AddressModifier AddrMod>
+inline constexpr move::Transfer<move::SrcB, move::SrcA> transposed_rows_12_15_to_srca {
+    .from_row = move::face(1).row(12), .to_row = move::face(0).row(12), .number_of_rows = move::rows::Four, .address_modifier = AddrMod};
+
+} // namespace transpose_dest
+} // namespace hal_lib
 
 // local function declarations
 template <bool is_32bit>
@@ -38,107 +74,129 @@ inline void transpose_dest_32b()
     // Disable implied SrcA format inference so manual SrcA format switches take effect.
     // On Blackhole the ALU format is normally inferred; we must disable this for
     // the SrcA format switching approach to control MOVD2B/MOVB2D behavior.
-    TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 1);
+    hal_lib::set_disable_implied_srca_fmt<1>();
 
     // Zero-flag PRESERVE for the hi16/lo16 MOV sequence is established by the caller
     // (_llk_math_transpose_dest_), covering both the 32-bit and 16-bit paths.
 
     // Transpose all the low 16 bit elements of all faces and put them in SrcA.
     // Eventually Dest=0, SrcA=0.
-    cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcA_RMW>(to_underlying(DataFormat::Float16_b));
-    ckernel_template::run();
+    hal_lib::set_srca_format<DataFormat::Float16_b>();
+    hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
 
     if constexpr (!transpose_of_faces)
     {
         // Transpose Face 0 hi bits and put back in Dest register.
-        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcA_RMW>(to_underlying(DataFormat::Tf32));
-        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
-        TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_0, p_movb2d::MOV_4_ROWS, 12); // Dest=16, SrcA=0
+        hal_lib::set_srca_format<DataFormat::Tf32>();
+        hal::replay::run<hal_lib::transpose_dest::REPLAY_32B_HI>();
+        hal::fpu::MatrixUnit.transfer<hal_lib::transpose_dest::transposed_rows_12_15_to_dest<hal::AddressModifier::AddrMod0>>(); // Dest=16, SrcA=0
 
         // Transpose Face 1 hi bits and put back in Dest register.
-        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
-        TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_0, p_movb2d::MOV_4_ROWS, 12); // Dest=32, SrcA=0
+        hal::replay::run<hal_lib::transpose_dest::REPLAY_32B_HI>();
+        hal::fpu::MatrixUnit.transfer<hal_lib::transpose_dest::transposed_rows_12_15_to_dest<hal::AddressModifier::AddrMod0>>(); // Dest=32, SrcA=0
 
         // Transpose Face 2 hi bits and put back in Dest register.
-        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
-        TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_0, p_movb2d::MOV_4_ROWS, 12); // Dest=48, SrcA=0
+        hal::replay::run<hal_lib::transpose_dest::REPLAY_32B_HI>();
+        hal::fpu::MatrixUnit.transfer<hal_lib::transpose_dest::transposed_rows_12_15_to_dest<hal::AddressModifier::AddrMod0>>(); // Dest=48, SrcA=0
 
         // Transpose Face 3 hi bits and put back in Dest register.
-        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
-        TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 12); // Dest=0, SrcA=0
+        hal::replay::run<hal_lib::transpose_dest::REPLAY_32B_HI>();
+        hal::fpu::MatrixUnit.transfer<hal_lib::transpose_dest::transposed_rows_12_15_to_dest<hal::AddressModifier::AddrMod3>>(); // Dest=0, SrcA=0
 
         // Since all high bits have been written. We can set the appropriate formats and
         // write all the transposed low bits to Dest register.
-        cfg_reg_rmw_tensix<ALU_ACC_CTRL_Fp32_enabled_RMW>(0);
-        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcA_RMW>(to_underlying(DataFormat::Float32));
+        hal_lib::set_fp32_enabled<0>();
+        hal_lib::set_srca_format<DataFormat::Float32>();
 
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 0, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 0);
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 8, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 8);
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 16, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 16);
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 24, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 24);
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 32, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 32);
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 40, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 40);
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 48, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 48);
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 56, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 56);
+        // SrcA faces 0..3 -> low halves of Dst faces 0..3: eight MOVA2D
+        hal_lib::move<hal::move::Span<hal::move::SrcA, hal::move::Dst> {
+            .from_row              = hal::move::face(0).row(0),
+            .to_row                = hal::move::face(0).row(0),
+            .rows                  = hal::move::rows::faces(4),
+            .address_modifier      = hal::AddressModifier::AddrMod1,
+            .destination_32bit_low = true}>();
     }
     else
     {
         // Transpose Face 0 hi bits and put back in Dest register.
-        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcA_RMW>(to_underlying(DataFormat::Tf32));
-        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
-        TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 12); // Dest=0, SrcA=0
+        hal_lib::set_srca_format<DataFormat::Tf32>();
+        hal::replay::run<hal_lib::transpose_dest::REPLAY_32B_HI>();
+        hal::fpu::MatrixUnit.transfer<hal_lib::transpose_dest::transposed_rows_12_15_to_dest<hal::AddressModifier::AddrMod1>>(); // Dest=0, SrcA=0
 
-        cfg_reg_rmw_tensix<ALU_ACC_CTRL_Fp32_enabled_RMW>(0);
-        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcA_RMW>(to_underlying(DataFormat::Float32));
+        hal_lib::set_fp32_enabled<0>();
+        hal_lib::set_srca_format<DataFormat::Float32>();
 
         // Write transposed Face 0 low bits to Dest, to make room for Face 1 high bits
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 0, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 0);
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 8, ADDR_MOD_0, p_mova2d::MOV_8_ROWS, 8); // Dest=16, SrcA=0
+        hal_lib::move<hal::move::Span<hal::move::SrcA, hal::move::Dst> {
+            .from_row               = hal::move::face(0).row(0),
+            .to_row                 = hal::move::face(0).row(0),
+            .rows                   = hal::move::rows::Face,
+            .address_modifier       = hal::AddressModifier::AddrMod1,
+            .final_address_modifier = hal::AddressModifier::AddrMod0,
+            .destination_32bit_low  = true}>(); // Dest=16, SrcA=0
 
-        cfg_reg_rmw_tensix<ALU_ACC_CTRL_Fp32_enabled_RMW>(1);
+        hal_lib::set_fp32_enabled<1>();
 
         // Transpose Face 1 hi bits and move to SrcA
-        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcA_RMW>(to_underlying(DataFormat::Tf32));
-        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 5, 0, 0);
-        TTI_REPLAY(ckernel::math::replay_buf_offset + 5, 3, 0, 0);
-        TTI_MOVB2A(12, ADDR_MOD_0, p_movb2a::MOV_4_ROWS, 28); // Dest=32, SrcA=0
+        hal_lib::set_srca_format<DataFormat::Tf32>();
+        hal::replay::run<hal_lib::transpose_dest::REPLAY_32B_HI_D2B>();
+        hal::replay::run<hal_lib::transpose_dest::REPLAY_32B_B2A>();
+        hal::fpu::MatrixUnit.transfer<hal_lib::transpose_dest::transposed_rows_12_15_to_srca<hal::AddressModifier::AddrMod0>>(); // Dest=32, SrcA=0
 
         // Transpose Face 2 hi bits and move to Face 1's area in Dest
-        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 5, 0, 0);
-        TTI_MOVB2D(p_mov::DEST_NORM, 16, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, (0x3ff & (-16 + 0)));
-        TTI_MOVB2D(p_mov::DEST_NORM, 20, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, (0x3ff & (-16 + 4)));
-        TTI_MOVB2D(p_mov::DEST_NORM, 24, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, (0x3ff & (-16 + 8)));
-        TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, (0x3ff & (-16 + 12))); // Dest=32, SrcA=0
+        hal::replay::run<hal_lib::transpose_dest::REPLAY_32B_HI_D2B>();
+        // SrcB face 1 -> Dst counter - 16 .. - 1: four MOVB2D
+        hal_lib::move<hal::move::Span<hal::move::SrcB, hal::move::Dst> {
+            .from_row         = hal::move::face(1).row(0),
+            .to_row           = hal::move::relative_row<-16>(),
+            .rows             = hal::move::rows::Face,
+            .address_modifier = hal::AddressModifier::AddrMod1}>(); // Dest=32, SrcA=0
 
         // Write transposed Face 1 hi bits and move to Face 2's area in Dest
-        TTI_MOVA2D(p_mov::DEST_NORM, 0, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 0);
-        TTI_MOVA2D(p_mov::DEST_NORM, 8, ADDR_MOD_0, p_mova2d::MOV_8_ROWS, 8); // Dest=48, SrcA=0
+        hal_lib::move<hal::move::Span<hal::move::SrcA, hal::move::Dst> {
+            .from_row               = hal::move::face(0).row(0),
+            .to_row                 = hal::move::face(0).row(0),
+            .rows                   = hal::move::rows::Face,
+            .address_modifier       = hal::AddressModifier::AddrMod1,
+            .final_address_modifier = hal::AddressModifier::AddrMod0}>(); // Dest=48, SrcA=0
 
         // Transpose Face 3 hi bits and put back in Dest register
-        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
-        TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 12);
+        hal::replay::run<hal_lib::transpose_dest::REPLAY_32B_HI>();
+        hal::fpu::MatrixUnit.transfer<hal_lib::transpose_dest::transposed_rows_12_15_to_dest<hal::AddressModifier::AddrMod3>>();
 
         // Since all high bits have been written. We can set the appropriate formats and
         // write all the low bits to Dest register.
-        cfg_reg_rmw_tensix<ALU_ACC_CTRL_Fp32_enabled_RMW>(0);
-        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcA_RMW>(to_underlying(DataFormat::Float32));
+        hal_lib::set_fp32_enabled<0>();
+        hal_lib::set_srca_format<DataFormat::Float32>();
 
         // Write transposed Face 1 low bits to Face 2's area in Dest
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 16, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 32);
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 24, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 40);
+        hal_lib::move<hal::move::Span<hal::move::SrcA, hal::move::Dst> {
+            .from_row              = hal::move::face(1).row(0),
+            .to_row                = hal::move::face(2).row(0),
+            .rows                  = hal::move::rows::Face,
+            .address_modifier      = hal::AddressModifier::AddrMod1,
+            .destination_32bit_low = true}>();
 
         // Write transposed Face 2 low bits to Face 1's area in Dest
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 32, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 16);
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 40, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 24);
+        hal_lib::move<hal::move::Span<hal::move::SrcA, hal::move::Dst> {
+            .from_row              = hal::move::face(2).row(0),
+            .to_row                = hal::move::face(1).row(0),
+            .rows                  = hal::move::rows::Face,
+            .address_modifier      = hal::AddressModifier::AddrMod1,
+            .destination_32bit_low = true}>();
 
         // Write transposed Face 3 low bits to Face 3's area in Dest
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 48, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 48);
-        TTI_MOVA2D(p_mov::DEST_32B_LOW, 56, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 56);
+        hal_lib::move<hal::move::Span<hal::move::SrcA, hal::move::Dst> {
+            .from_row              = hal::move::face(3).row(0),
+            .to_row                = hal::move::face(3).row(0),
+            .rows                  = hal::move::rows::Face,
+            .address_modifier      = hal::AddressModifier::AddrMod1,
+            .destination_32bit_low = true}>();
     }
 
     // Restore config state
-    TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 0);
-    cfg_reg_rmw_tensix<ALU_ACC_CTRL_Fp32_enabled_RMW>(1);
+    hal_lib::set_disable_implied_srca_fmt<0>();
+    hal_lib::set_fp32_enabled<1>();
 }
 
 // Notes on these template parameters:
@@ -169,21 +227,26 @@ inline void transpose_dest_32b()
 template <bool transpose_of_faces = true, bool is_32bit = false>
 inline void _llk_math_transpose_dest_(const std::uint32_t dst_index)
 {
-    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    namespace sync = hal::sync;
+    namespace rwc  = hal::counters::rwc;
+
+    hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+    hal_lib::reset_counters_abd_f();
 
     // Wait condition SRCA_VLD is required as MOVB2A doesn't automatically wait
     // for SrcA[MatrixUnit.SrcABank].AllowedClient == SrcClient::MatrixUnit.
     // Wait condition SRCB_VLD is required as MOVD2B doesn't automatically wait
     // for SrcB[MatrixUnit.SrcBBank].AllowedClient == SrcClient::MatrixUnit.
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU | p_stall::MATH | p_stall::SRCA_VLD | p_stall::SRCB_VLD);
+    sync::wait::stall<
+        sync::StallTarget::Math,
+        sync::StallCondition::SfpuIdle | sync::StallCondition::MathIdle | sync::StallCondition::SrcAValid | sync::StallCondition::SrcBValid>();
 
     // Both paths run a MOVD2B/MOVB2D/MOVA2D transpose sequence that flushes any datum with a zero low
     // byte (e.g. bf16 0x4400 = 768.0) when the Src zero-substitution flag is at the operand DEFAULT,
     // corrupting ordinary finite values (same hazard as reduce_row_perform_transpose). transpose_dest
     // owns the PRESERVE policy here — asserted in execute (not init) so it survives any
     // llk_math_hw_configure that ran after the init; skip-if-set keeps it cheap.
-    math::_configure_preserve_zero_flag_state_();
+    ckernel::math::_configure_preserve_zero_flag_state_();
 
     if constexpr (is_32bit)
     {
@@ -191,10 +254,11 @@ inline void _llk_math_transpose_dest_(const std::uint32_t dst_index)
     }
     else
     {
-        ckernel_unpack_template::run(2, 2);
+        hal::mop::Runner<hal::mop::MopTemplate::Template0>::configure_mask_high<2>();
+        hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<2, 2, hal::mop::MaskHigh::Preset>();
     }
 
-    TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_ABD);
+    rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::A | rwc::Src::B}>();
 }
 
 /**
@@ -205,72 +269,38 @@ inline void _llk_math_transpose_dest_(const std::uint32_t dst_index)
 template <bool is_32bit>
 inline void transpose_dest_configure_addrmod()
 {
+    namespace addr_mod = hal_lib::addr_mod;
+
     if constexpr (is_32bit)
     {
-        addr_mod_t {
-            .srca = {.incr = 0},
-            .srcb = {.incr = 0},
-            .dest = {.incr = 16},
-        }
-            .set(ADDR_MOD_0);
-
-        addr_mod_t {
-            .srca = {.incr = 0},
-            .srcb = {.incr = 0},
-            .dest = {.incr = 0},
-        }
-            .set(ADDR_MOD_1);
-
-        addr_mod_t {
-            .srca = {.incr = 16},
-            .srcb = {.incr = 0},
-            .dest = {.incr = 16},
-        }
-            .set(ADDR_MOD_2);
-
-        addr_mod_t {
-            .srca = {.clr = 1},
-            .dest = {.clr = 1},
-        }
-            .set(ADDR_MOD_3);
+        constexpr addr_mod::Math next_dest_face {.dest = {.incr = 16}};
+        constexpr addr_mod::Math hold {};
+        constexpr addr_mod::Math next_face {.srca = {.incr = 16}, .dest = {.incr = 16}};
+        constexpr addr_mod::Math rewind {.srca = {.clr = 1}, .dest = {.clr = 1}};
+        addr_mod::set<hal::AddressModifier::AddrMod0, next_dest_face>();
+        addr_mod::set<hal::AddressModifier::AddrMod1, hold>();
+        addr_mod::set<hal::AddressModifier::AddrMod2, next_face>();
+        addr_mod::set<hal::AddressModifier::AddrMod3, rewind>();
     }
     else
     {
-        addr_mod_t {
-            .srca = {.incr = 0},
-            .srcb = {.incr = 0},
-            .dest = {.incr = 16},
-        }
-            .set(ADDR_MOD_0);
-
-        addr_mod_t {
-            .srca = {.incr = 0},
-            .srcb = {.incr = 0},
-            .dest = {.incr = 0},
-        }
-            .set(ADDR_MOD_1);
-
-        addr_mod_t {
-            .srca = {.incr = 0},
-            .srcb = {.incr = 0},
-            .dest = {.incr = 0x3ff & -16},
-        }
-            .set(ADDR_MOD_2);
-
-        addr_mod_t {
-            .srca = {.incr = 0},
-            .srcb = {.incr = 0},
-            .dest = {.incr = 32},
-        }
-            .set(ADDR_MOD_3);
+        constexpr addr_mod::Math next_dest_face {.dest = {.incr = 16}};
+        constexpr addr_mod::Math hold {};
+        constexpr addr_mod::Math prev_dest_face {.dest = {.incr = 0x3ff & -16}};
+        constexpr addr_mod::Math skip_dest_face {.dest = {.incr = 32}};
+        addr_mod::set<hal::AddressModifier::AddrMod0, next_dest_face>();
+        addr_mod::set<hal::AddressModifier::AddrMod1, hold>();
+        addr_mod::set<hal::AddressModifier::AddrMod2, prev_dest_face>();
+        addr_mod::set<hal::AddressModifier::AddrMod3, skip_dest_face>();
     }
 }
 
 /**
  * @brief Build the transpose MOP, recording the per-face MOVD2B/TRNSPSRCB/MOVB2D-MOVB2A sequence into the replay buffer.
  *
- * The 32-bit path records a 16-instruction replay buffer and drives it with a ckernel_template; the non-32-bit path
- * records a 15-instruction replay buffer and assembles a ckernel_unpack_template that runs the seven per-face steps.
+ * The 32-bit path records a 16-instruction replay buffer and drives it with a Template 1 MOP (mop::loop); the
+ * non-32-bit path records a 15-instruction replay buffer and runs the seven per-face steps with a Template 0 MOP
+ * (mop::foreach_mask_bit).
  *
  * @tparam transpose_of_faces: Also transpose the arrangement of faces, not just elements within a face.
  * @tparam is_32bit: True for 32-bit datums (records the format-switching transpose sequence).
@@ -278,72 +308,97 @@ inline void transpose_dest_configure_addrmod()
 template <bool transpose_of_faces, bool is_32bit>
 inline void transpose_dest_configure_mop()
 {
+    namespace mop    = hal::mop;
+    namespace replay = hal::replay;
+
     if constexpr (is_32bit)
     {
-        load_replay_buf(
-            ckernel::math::replay_buf_offset,
-            16,
+        replay::record<hal_lib::transpose_dest::REPLAY_32B>(
             []
             {
-                TTI_MOVD2B(p_mov::DEST_32B_LOW, 16, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 0);
-                TTI_MOVD2B(p_mov::DEST_32B_LOW, 20, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 4);
-                TTI_MOVD2B(p_mov::DEST_32B_LOW, 24, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 8);
-                TTI_MOVD2B(p_mov::DEST_32B_LOW, 28, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 12);
+                // Low halves of Dst face 0 -> SrcB face 1: four MOVD2B
+                hal_lib::move<hal::move::Span<hal::move::Dst, hal::move::SrcB> {
+                    .from_row         = hal::move::face(0).row(0),
+                    .to_row           = hal::move::face(1).row(0),
+                    .rows             = hal::move::rows::Face,
+                    .address_modifier = hal::AddressModifier::AddrMod1,
+                    .source_32bit_low = true}>();
 
-                TTI_TRNSPSRCB;
+                hal::tensix_registers::SrcB.transpose();
 
-                TTI_MOVB2A(0, ADDR_MOD_1, p_movb2a::MOV_4_ROWS, 16);
-                TTI_MOVB2A(4, ADDR_MOD_1, p_movb2a::MOV_4_ROWS, 20);
-                TTI_MOVB2A(8, ADDR_MOD_1, p_movb2a::MOV_4_ROWS, 24);
+                // SrcB face 1, rows 0..11 -> SrcA face 0, rows 0..11: three MOVB2A (the MOP issues the fourth)
+                hal_lib::move<hal::move::Span<hal::move::SrcB, hal::move::SrcA> {
+                    .from_row         = hal::move::face(1).row(0),
+                    .to_row           = hal::move::face(0).row(0),
+                    .rows             = hal::move::RowCount {12},
+                    .address_modifier = hal::AddressModifier::AddrMod1}>();
 
-                TTI_MOVD2B(p_mov::DEST_NORM, 16, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 0);
-                TTI_MOVD2B(p_mov::DEST_NORM, 20, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 4);
-                TTI_MOVD2B(p_mov::DEST_NORM, 24, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 8);
-                TTI_MOVD2B(p_mov::DEST_NORM, 28, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 12);
+                // High halves of Dst face 0 -> SrcB face 1: four MOVD2B
+                hal_lib::move<hal::move::Span<hal::move::Dst, hal::move::SrcB> {
+                    .from_row         = hal::move::face(0).row(0),
+                    .to_row           = hal::move::face(1).row(0),
+                    .rows             = hal::move::rows::Face,
+                    .address_modifier = hal::AddressModifier::AddrMod1}>();
 
-                TTI_TRNSPSRCB;
+                hal::tensix_registers::SrcB.transpose();
 
-                TTI_MOVB2D(p_mov::DEST_NORM, 16, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 0);
-                TTI_MOVB2D(p_mov::DEST_NORM, 20, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 4);
-                TTI_MOVB2D(p_mov::DEST_NORM, 24, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 8);
+                // SrcB face 1, rows 0..11 -> Dst face 0, rows 0..11: three MOVB2D (REPLAY_32B_HI's caller issues the fourth)
+                hal_lib::move<hal::move::Span<hal::move::SrcB, hal::move::Dst> {
+                    .from_row         = hal::move::face(1).row(0),
+                    .to_row           = hal::move::face(0).row(0),
+                    .rows             = hal::move::RowCount {12},
+                    .address_modifier = hal::AddressModifier::AddrMod1}>();
             });
 
-        std::uint32_t loop_op_0          = TT_OP_REPLAY(ckernel::math::replay_buf_offset, 8, 0, 0);
-        std::uint32_t loop_op_1          = TT_OP_MOVB2A(12, ADDR_MOD_2, p_movb2a::MOV_4_ROWS, 28);
-        std::uint32_t loop_op_last_outer = TT_OP_MOVB2A(12, ADDR_MOD_3, p_movb2a::MOV_4_ROWS, 28);
+        constexpr std::uint32_t loop_op_0 = replay::get_operation<hal_lib::transpose_dest::REPLAY_32B_LO>();
+        constexpr std::uint32_t loop_op_1 =
+            hal::fpu::MatrixUnit.operation().transfer<hal_lib::transpose_dest::transposed_rows_12_15_to_srca<hal::AddressModifier::AddrMod2>>();
+        constexpr std::uint32_t loop_op_last_outer =
+            hal::fpu::MatrixUnit.operation().transfer<hal_lib::transpose_dest::transposed_rows_12_15_to_srca<hal::AddressModifier::AddrMod3>>();
 
-        ckernel_template tmp(4, 1, loop_op_0, loop_op_1);
-        tmp.set_last_outer_loop_instr(loop_op_last_outer);
-        tmp.program();
+        mop::program(mop::loop(4, mop::loop(1, loop_op_0, loop_op_1)).patch(mop::last_outer, loop_op_last_outer));
     }
     else
     {
-        load_replay_buf(
-            16,
-            15,
+        replay::record<replay::BufferRange {16, 15}>(
             []
             {
-                // ABCD
-                TTI_MOVB2A(0, ADDR_MOD_1, p_movb2a::MOV_4_ROWS, 16);
-                TTI_MOVB2A(4, ADDR_MOD_1, p_movb2a::MOV_4_ROWS, 20);
-                TTI_MOVB2A(8, ADDR_MOD_1, p_movb2a::MOV_4_ROWS, 24);
-                TTI_MOVB2A(12, ADDR_MOD_0, p_movb2a::MOV_4_ROWS, 28); // dst += 16
+                // ABCD: SrcB face 1 -> SrcA face 0, the last move with dst += 16
+                hal_lib::move<hal::move::Span<hal::move::SrcB, hal::move::SrcA> {
+                    .from_row               = hal::move::face(1).row(0),
+                    .to_row                 = hal::move::face(0).row(0),
+                    .rows                   = hal::move::rows::Face,
+                    .address_modifier       = hal::AddressModifier::AddrMod1,
+                    .final_address_modifier = hal::AddressModifier::AddrMod0}>();
 
                 // EFGHIJKLM
-                TTI_MOVD2B(p_mov::DEST_NORM, 16, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 0);
-                TTI_MOVD2B(p_mov::DEST_NORM, 20, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 4);
-                TTI_MOVD2B(p_mov::DEST_NORM, 24, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 8);
-                TTI_MOVD2B(p_mov::DEST_NORM, 28, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 12);
-                TTI_TRNSPSRCB;
-                TTI_MOVB2D(p_mov::DEST_NORM, 16, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 0);
-                TTI_MOVB2D(p_mov::DEST_NORM, 20, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 4);
-                TTI_MOVB2D(p_mov::DEST_NORM, 24, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 8);
-                TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_0, p_movb2d::MOV_4_ROWS, 12); // dst += 16
+                hal_lib::move<hal::move::Span<hal::move::Dst, hal::move::SrcB> {
+                    .from_row         = hal::move::face(0).row(0),
+                    .to_row           = hal::move::face(1).row(0),
+                    .rows             = hal::move::rows::Face,
+                    .address_modifier = hal::AddressModifier::AddrMod1}>();
+                hal::tensix_registers::SrcB.transpose();
+                hal_lib::move<hal::move::Span<hal::move::SrcB, hal::move::Dst> {
+                    .from_row               = hal::move::face(1).row(0),
+                    .to_row                 = hal::move::face(0).row(0),
+                    .rows                   = hal::move::rows::Face,
+                    .address_modifier       = hal::AddressModifier::AddrMod1,
+                    .final_address_modifier = hal::AddressModifier::AddrMod0}>(); // dst += 16
 
-                // NO
-                // Note: the 0x3ff mask ensures the negative offsets are 10 bits.
-                TTI_MOVA2D(p_mov::DEST_NORM, 0, ADDR_MOD_2, p_mova2d::MOV_8_ROWS, 0x3ff & (0 - 32)); // dst -= 16
-                TTI_MOVA2D(p_mov::DEST_NORM, 8, ADDR_MOD_2, p_mova2d::MOV_8_ROWS, 0x3ff & (8 - 16)); // dst -= 16
+                // NO: SrcA face 0 into the Dst face two behind the counter, in two halves; ADDR_MOD_2 steps the counter
+                // back 16 after each, so the second half's offset is relative to the stepped counter.
+                constexpr hal::move::Transfer<hal::move::SrcA, hal::move::Dst> srca_rows_0_7_to_dest {
+                    .from_row         = hal::move::face(0).row(0),
+                    .to_row           = hal::move::relative_row<0 - 32>(),
+                    .number_of_rows   = hal::move::rows::Eight,
+                    .address_modifier = hal::AddressModifier::AddrMod2};
+                constexpr hal::move::Transfer<hal::move::SrcA, hal::move::Dst> srca_rows_8_15_to_dest {
+                    .from_row         = hal::move::face(0).row(8),
+                    .to_row           = hal::move::relative_row<8 - 16>(),
+                    .number_of_rows   = hal::move::rows::Eight,
+                    .address_modifier = hal::AddressModifier::AddrMod2};
+                hal::fpu::MatrixUnit.transfer<srca_rows_0_7_to_dest>();
+                hal::fpu::MatrixUnit.transfer<srca_rows_8_15_to_dest>();
             });
 
         // The next 7 instructions expand as follows:
@@ -353,17 +408,24 @@ inline void transpose_dest_configure_mop()
         // Face 3: 4x MOVD2B, TRNSPSRCB, 4x MOVB2D, dst += 16 (EFGHIJKLM..)
         // Face 1: 2x MOVA2D (2x dst -= 16) (..NO)
 
-        std::uint32_t EFGHIJKLM   = TT_OP_REPLAY(20, 9, 0, 0);
-        std::uint32_t EFGHI       = TT_OP_REPLAY(20, 5, 0, 0);
-        std::uint32_t ABCDEFG     = TT_OP_REPLAY(16, 7, 0, 0);
-        std::uint32_t P           = TT_OP_MOVD2B(p_mov::DEST_NORM, 28, ADDR_MOD_2, p_movd2b::MOV_4_ROWS, 12); // dst -= 16
-        std::uint32_t IJKL        = TT_OP_REPLAY(24, 4, 0, 0);
-        std::uint32_t Q           = TT_OP_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 12); // dst += 32
-        std::uint32_t EFGHIJKLMNO = TT_OP_REPLAY(20, 11, 0, 0);
+        constexpr std::uint32_t EFGHIJKLM = replay::get_operation<replay::BufferRange {20, 9}>();
+        constexpr std::uint32_t EFGHI     = replay::get_operation<replay::BufferRange {20, 5}>();
+        constexpr std::uint32_t ABCDEFG   = replay::get_operation<replay::BufferRange {16, 7}>();
+        // Dst face rows 12..15 into SrcB face 1 rows 12..15, dst -= 16
+        constexpr hal::move::Transfer<hal::move::Dst, hal::move::SrcB> dest_rows_12_15_to_srcb {
+            .from_row         = hal::move::face(0).row(12),
+            .to_row           = hal::move::face(1).row(12),
+            .number_of_rows   = hal::move::rows::Four,
+            .address_modifier = hal::AddressModifier::AddrMod2};
+        constexpr std::uint32_t P    = hal::fpu::MatrixUnit.operation().transfer<dest_rows_12_15_to_srcb>();
+        constexpr std::uint32_t IJKL = replay::get_operation<replay::BufferRange {24, 4}>();
+        constexpr std::uint32_t Q =
+            hal::fpu::MatrixUnit.operation().transfer<hal_lib::transpose_dest::transposed_rows_12_15_to_dest<hal::AddressModifier::AddrMod3>>(); // dst += 32
+        constexpr std::uint32_t EFGHIJKLMNO = replay::get_operation<replay::BufferRange {20, 11}>();
 
-        // The following MOP config simply runs the above 7 instructions in order (when executed with zmask 0b10):
-        ckernel_unpack_template tmp(true, true, EFGHIJKLM, EFGHI, ABCDEFG, P, /* skip A */ Q, /* B */ IJKL, /* skip B */ EFGHIJKLMNO);
-        tmp.program();
+        // The following MOP config simply runs the above 7 instructions in order (when executed with zmask 0b10).
+        // Template 0 slots: A0..A3 = EFGHIJKLM, EFGHI, ABCDEFG, P; B = IJKL; skip A = Q; skip B = EFGHIJKLMNO.
+        mop::program(mop::foreach_mask_bit(mop::if_clear(EFGHIJKLM, EFGHI, ABCDEFG, P, IJKL), mop::otherwise(Q, EFGHIJKLMNO)));
     }
 }
 
@@ -380,7 +442,8 @@ inline void _llk_math_transpose_dest_init_()
     transpose_dest_configure_addrmod<is_32bit>();
     transpose_dest_configure_mop<transpose_of_faces, is_32bit>();
 
-    TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
+    namespace cfg = hal::cfg;
+    hal_lib::enable_src_dvalid_clear();
 }
 
 /**
