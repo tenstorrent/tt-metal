@@ -289,7 +289,7 @@ class TTTRolloutSampler(RolloutSampler):
         start_pos = None
         if append_to_previous:
             self._check_append(token_ids, max_new_tokens)
-            # Decode never feeds back the last sampled token, so its KV is not in the cache.
+            # The KV of the last sampled token can be missing from the cache, so prefill that token again.
             start_pos = [len(h) - 1 if t else 0 for h, t in zip(self._histories, token_ids)]
             token_ids = [h + list(t) if t else None for h, t in zip(self._histories, token_ids)]
         completions, logprobs = self._generate_impl(
