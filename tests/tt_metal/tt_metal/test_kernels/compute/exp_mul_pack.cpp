@@ -19,7 +19,8 @@ void kernel_main() {
     constexpr uint32_t scale_bits = get_compile_time_arg_val(4);
     constexpr uint32_t use_single_tile_api = get_compile_time_arg_val(5);
     constexpr uint32_t guard_dst = get_compile_time_arg_val(6);
-    constexpr bool has_guard = guard_dst < 8U;
+    constexpr uint32_t kNoGuardSlot = 8U;
+    constexpr bool has_guard = guard_dst < kNoGuardSlot;
 
     constexpr uint32_t cb_x_id = tt::CBIndex::c_0;
     constexpr uint32_t cb_y_id = tt::CBIndex::c_1;
@@ -31,7 +32,8 @@ void kernel_main() {
     CircularBuffer cb_out_exp(cb_out_exp_id);
     CircularBuffer cb_out_mul(cb_out_mul_id);
 
-    compute_kernel_hw_startup(cb_x_id, cb_out_exp_id);
+    compute_kernel_hw_startup(cb_x_id, cb_y_id, cb_out_exp_id);
+    copy_init(cb_x_id);
     if constexpr (scale_bits == 0x3F800000U) {
         exp_mul_21f_pack_init();
     } else {
@@ -44,12 +46,8 @@ void kernel_main() {
         cb_y.wait_front(batch_pairs);
 
         tile_regs_acquire();
-        copy_init(cb_x_id);
         for (uint32_t i = 0U; i < batch_pairs; ++i) {
             copy_tile(cb_x_id, i, dst_exp_start + i);
-        }
-        copy_init(cb_y_id);
-        for (uint32_t i = 0U; i < batch_pairs; ++i) {
             copy_tile(cb_y_id, i, dst_mul_start + i);
         }
         if constexpr (has_guard) {
@@ -58,19 +56,23 @@ void kernel_main() {
         tile_regs_commit();
 
         tile_regs_wait();
+        cb_out_exp.reserve_back(out_per_batch);
+        cb_out_mul.reserve_back(out_per_batch);
+        // Exercise the num_tiles == 0 early-return guard before mutating DEST.
+        exp_mul_21f_pack_tiles(dst_exp_start, dst_mul_start, 0U);
         if constexpr (use_single_tile_api != 0U) {
+            // Interleave pack_tile between consecutive exp_mul_21f_pack_tile calls.
             for (uint32_t i = 0U; i < batch_pairs; ++i) {
                 exp_mul_21f_pack_tile(dst_exp_start + i, dst_mul_start + i);
+                pack_tile(dst_exp_start + i, cb_out_exp_id);
+                pack_tile(dst_mul_start + i, cb_out_mul_id);
             }
         } else {
             exp_mul_21f_pack_tiles(dst_exp_start, dst_mul_start, batch_pairs);
-        }
-
-        cb_out_exp.reserve_back(out_per_batch);
-        cb_out_mul.reserve_back(out_per_batch);
-        for (uint32_t i = 0U; i < batch_pairs; ++i) {
-            pack_tile(dst_exp_start + i, cb_out_exp_id);
-            pack_tile(dst_mul_start + i, cb_out_mul_id);
+            for (uint32_t i = 0U; i < batch_pairs; ++i) {
+                pack_tile(dst_exp_start + i, cb_out_exp_id);
+                pack_tile(dst_mul_start + i, cb_out_mul_id);
+            }
         }
         if constexpr (has_guard) {
             pack_tile(guard_dst, cb_out_exp_id);

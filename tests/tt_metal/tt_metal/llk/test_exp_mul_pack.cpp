@@ -41,13 +41,15 @@ constexpr uint32_t kDramBankId = 0U;
 constexpr uint32_t kNoGuardSlot = 8U;
 constexpr size_t kMaxReportedMismatches = 8U;
 
-// Moroz et al. exp_21f max relative error is ~1.73e-3 across normal FP32 outputs.
+// exp_21f max relative error is ~1.73e-3 across normal FP32 outputs.
 constexpr double kFp32Exp21fRelTol = 2.0e-3;
-constexpr double kFp32FusedMulRelTol = 1.0e-5;
-constexpr double kBf16RelTol = 1.2e-2;
+// SFPMUL multiplies DEST[dst_mul] by the exact LREG0 value stored as P (~1 FP32 ULP = 1.2e-7).
+constexpr double kFp32FusedMulRelTol = 1.0e-6;
+// exp_21f (~1.73e-3) + BF16 pack quantization (<= 7.81e-3), matching test_sfpu_exp_fp32_replay.
+constexpr double kBf16RelTol = 1.0e-2;
+constexpr float kUnderflowThreshold = -87.34f;
 constexpr float kNormalRangeMin = -87.0f;
 constexpr float kNormalRangeMax = 88.7f;
-constexpr float kUnderflowThreshold = -88.1f;
 
 constexpr uint32_t tile_index(uint32_t r, uint32_t c) {
     return ((r / kFaceDim) * 2U + (c / kFaceDim)) * (kFaceDim * kFaceDim) + (r % kFaceDim) * kFaceDim + (c % kFaceDim);
@@ -243,56 +245,69 @@ std::pair<std::vector<float>, std::vector<float>> make_stimulus(uint32_t num_til
     x.reserve(total);
     y.reserve(total);
 
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> y_dist(-8.0f, 8.0f);
+    if (scale == 0.0f) {
+        std::uniform_real_distribution<float> x_zero_scale(-1000.0f, 1000.0f);
+        for (size_t i = 0; i < total; ++i) {
+            x.push_back(x_zero_scale(rng));
+            y.push_back(y_dist(rng));
+        }
+        return {std::move(x), std::move(y)};
+    }
+
     const float inv_scale = 1.0f / scale;
     const float ln2 = std::numbers::ln2_v<float>;
-    constexpr std::array<float, 24> kScaledEdges = {
-        0.0f,
-        -0.0f,
-        1e-6f,
-        -1e-6f,
-        0.5f * std::numbers::ln2_v<float>,
-        -0.5f * std::numbers::ln2_v<float>,
-        std::numbers::ln2_v<float>,
-        -std::numbers::ln2_v<float>,
-        1.0f,
-        -1.0f,
-        -4.5f,
-        -12.0f,
-        -40.0f,
-        -87.0f,
-        10.0f,
-        40.0f,
-        88.0f,
-        88.7f,
-        -88.5f,
-        -100.0f,
-        -500.0f,
-        -1000.0f,
-        -1e10f,
-        -std::numeric_limits<float>::infinity()};
-    constexpr std::array<float, 8> kYEdges = {1.0f, -1.0f, 0.0f, -0.0f, 2.5f, -0.125f, 1e-4f, -37.25f};
+    // Edge pairs (sx, y): keep |y| <= 1 at 88.7f so |exp(88.7) * y| stays finite, and pair
+    // underflow edges with non-zero +/- y so SFPMUL subnormal DAZ flushing is exercised.
+    constexpr std::array<std::pair<float, float>, 24> kEdges = {{
+        {0.0f, 1.0f},
+        {-0.0f, -1.0f},
+        {1e-6f, 0.0f},
+        {-1e-6f, -0.0f},
+        {0.5f * std::numbers::ln2_v<float>, 2.5f},
+        {-0.5f * std::numbers::ln2_v<float>, -0.125f},
+        {std::numbers::ln2_v<float>, 1e-4f},
+        {-std::numbers::ln2_v<float>, -37.25f},
+        {1.0f, 1.5f},
+        {-1.0f, -2.0f},
+        {-4.5f, 3.25f},
+        {-12.0f, -4.5f},
+        {-40.0f, 6.0f},
+        {-87.0f, -1.5f},
+        {10.0f, 0.75f},
+        {40.0f, -0.5f},
+        {88.0f, 0.5f},
+        {88.7f, -1.0f},
+        {-87.5f, 2.5f},
+        {-88.03f, -3.5f},
+        {-88.5f, 1.75f},
+        {-100.0f, -37.25f},
+        {-1e10f, 4.0f},
+        {-std::numeric_limits<float>::infinity(), -2.5f},
+    }};
+    constexpr std::array<float, 4> kSweepY = {1.0f, -1.0f, 0.5f, -0.25f};
 
-    for (size_t i = 0; i < kScaledEdges.size() && x.size() < total; ++i) {
-        const float sx = kScaledEdges[i];
+    for (size_t i = 0; i < kEdges.size() && x.size() < total; ++i) {
+        const float sx = kEdges[i].first;
         x.push_back(std::isinf(sx) ? (scale > 0.0f ? sx : -sx) : sx * inv_scale);
-        y.push_back(kYEdges[i % kYEdges.size()]);
+        y.push_back(kEdges[i].second);
     }
     for (int k = -125; k <= 127 && x.size() < total; ++k) {
         const float sx = static_cast<float>(k) * ln2;
         if (sx >= kNormalRangeMin && sx <= kNormalRangeMax) {
             x.push_back(sx * inv_scale);
-            y.push_back(kYEdges[static_cast<size_t>(k + 125) % kYEdges.size()]);
+            y.push_back(kSweepY[static_cast<size_t>(k + 125) % kSweepY.size()]);
         }
     }
 
-    std::mt19937 rng(seed);
     std::uniform_real_distribution<float> sx_normal(-40.0f, 40.0f);
     std::uniform_real_distribution<float> sx_wide(-115.0f, 88.5f);
-    std::uniform_real_distribution<float> y_dist(-8.0f, 8.0f);
+    std::uniform_real_distribution<float> y_unit(-1.0f, 1.0f);
     while (x.size() < total) {
         const float sx = (x.size() % 4U == 0U) ? sx_wide(rng) : sx_normal(rng);
         x.push_back(sx * inv_scale);
-        y.push_back(y_dist(rng));
+        y.push_back(sx > 85.0f ? y_unit(rng) : y_dist(rng));
     }
     return {std::move(x), std::move(y)};
 }
@@ -307,35 +322,49 @@ void verify_exp_mul_pair(
     tt::DataFormat out_df) {
     const double rel_tol = out_df == tt::DataFormat::Float32 ? kFp32Exp21fRelTol : kBf16RelTol;
     const float min_normal = std::numeric_limits<float>::min();
+    const double max_finite = static_cast<double>(
+        out_df == tt::DataFormat::Float32 ? std::numeric_limits<float>::max() : std::bit_cast<float>(0x7F7F0000U));
     size_t mismatches = 0;
 
     for (size_t i = 0; i < count; ++i) {
         const double sx = static_cast<double>(x[i]) * static_cast<double>(scale);
         const float p = got_exp[i];
         const float m = got_mul[i];
-        bool ok = true;
+        bool ok = false;
 
         if (sx < kUnderflowThreshold) {
-            ok = std::isfinite(p) && p >= 0.0f && p < min_normal && m == 0.0f;
-        } else if (sx >= kNormalRangeMin && sx <= kNormalRangeMax) {
+            // FP32 DEST holds a non-negative subnormal (< min_normal); BF16 RNE packing
+            // may round subnormals near 0x007F8xxx up to min_normal. SFPMUL is DAZ -> m == 0.
+            const bool p_underflow = out_df == tt::DataFormat::Float32 ? (p < min_normal) : (p <= min_normal);
+            ok = std::isfinite(p) && !std::signbit(p) && p_underflow && m == 0.0f;
+        } else if (sx < kNormalRangeMin) {
+            // Narrow transition band [-87.34, -87.0) around xlog2 in [0, 1.5).
+            const double max_p = 4.0 * static_cast<double>(min_normal);
+            ok = std::isfinite(p) && !std::signbit(p) && p <= max_p && std::isfinite(m) &&
+                 std::fabs(static_cast<double>(m)) <= max_p * std::fabs(static_cast<double>(y[i])) + min_normal;
+        } else if (sx <= kNormalRangeMax) {
             const double ref_p = std::exp(sx);
             const double ref_m = ref_p * static_cast<double>(y[i]);
-            if (std::isfinite(ref_p) && ref_p < 3.4e38) {
-                const bool p_ok = std::isfinite(p) && std::fabs(static_cast<double>(p) - ref_p) <= rel_tol * ref_p;
-                bool m_ok = true;
-                bool fused_ok = true;
-                if (std::isfinite(ref_m) && std::fabs(ref_m) < 3.0e38) {
-                    m_ok =
-                        std::isfinite(m) &&
-                        std::fabs(static_cast<double>(m) - ref_m) <= rel_tol * std::fabs(ref_m) + 1e-37;
-                    if (out_df == tt::DataFormat::Float32) {
-                        const double py = static_cast<double>(p) * static_cast<double>(y[i]);
-                        fused_ok =
-                            std::fabs(static_cast<double>(m) - py) <= kFp32FusedMulRelTol * std::fabs(py) + 1e-37;
+            const bool p_ok = std::isfinite(p) && !std::signbit(p) &&
+                              std::fabs(static_cast<double>(p) - ref_p) <= rel_tol * ref_p;
+            bool m_ok = false;
+            bool fused_ok = true;
+            if (y[i] == 0.0f) {
+                m_ok = (m == 0.0f);
+            } else if (std::fabs(ref_m) >= max_finite) {
+                m_ok = std::isinf(m) && (std::signbit(m) == std::signbit(y[i]));
+            } else if (std::fabs(ref_m) < static_cast<double>(min_normal)) {
+                m_ok = std::isfinite(m) && std::fabs(static_cast<double>(m)) <= 2.0 * static_cast<double>(min_normal);
+            } else {
+                m_ok = std::isfinite(m) && std::fabs(static_cast<double>(m) - ref_m) <= rel_tol * std::fabs(ref_m);
+                if (out_df == tt::DataFormat::Float32) {
+                    const double py = static_cast<double>(p) * static_cast<double>(y[i]);
+                    if (std::fabs(py) < max_finite) {
+                        fused_ok = std::fabs(static_cast<double>(m) - py) <= kFp32FusedMulRelTol * std::fabs(py);
                     }
                 }
-                ok = p_ok && m_ok && fused_ok;
             }
+            ok = p_ok && m_ok && fused_ok;
         }
         if (!ok) {
             if (mismatches < kMaxReportedMismatches) {
@@ -424,7 +453,7 @@ MatmulStimulus make_matmul_stimulus(uint32_t num_sections, uint32_t seed) {
 void run_overlapped_matmul_test(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, float scale, tt::DataFormat out_df) {
     constexpr uint32_t kNumSections = 8U;
-    const auto stim = make_matmul_stimulus(kNumSections, 20261217U + static_cast<uint32_t>(out_df));
+    auto stim = make_matmul_stimulus(kNumSections, 20261217U + static_cast<uint32_t>(out_df));
     const uint32_t in_tile_bytes = kTileHW * sizeof(bfloat16);
     const uint32_t out_tile_bytes = kTileHW * elem_bytes(out_df);
 
@@ -485,136 +514,112 @@ void run_overlapped_matmul_test(
     }
 }
 
-}  // namespace unit_tests::compute::exp_mul_pack
+void run_and_verify_config(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device, const ExpMulRunConfig& cfg, uint32_t seed) {
+    const auto [x, y] = make_stimulus(cfg.num_batches * cfg.batch_pairs, cfg.scale, seed);
+    const auto out = run_exp_mul_pack(mesh_device, cfg, x, y);
 
-TEST_F(LLKBlackholeSingleCardFixture, ExpMulPackUnscaledAndSpecialValues) {
-    using namespace unit_tests::compute::exp_mul_pack;
-    const ExpMulRunConfig cfg{
-        .num_batches = 8U,
-        .batch_pairs = 1U,
-        .dst_exp_start = 0U,
-        .dst_mul_start = 1U,
-        .scale = 1.0f,
-        .use_single_tile_api = true};
-    const auto [x, y] = make_stimulus(cfg.num_batches * cfg.batch_pairs, cfg.scale, /*seed=*/20261201U);
-    const auto out = run_exp_mul_pack(this->devices_.at(0), cfg, x, y);
-    ASSERT_EQ(out.exp_out.size(), x.size());
-    ASSERT_EQ(out.mul_out.size(), y.size());
-    verify_exp_mul_pair(x.data(), y.data(), out.exp_out.data(), out.mul_out.data(), x.size(), cfg.scale, cfg.out_df);
-}
+    const bool has_guard = cfg.guard_dst < kNoGuardSlot;
+    const uint32_t out_per_batch = cfg.batch_pairs + (has_guard ? 1U : 0U);
+    ASSERT_EQ(out.exp_out.size(), cfg.num_batches * out_per_batch * kTileHW);
+    ASSERT_EQ(out.mul_out.size(), cfg.num_batches * out_per_batch * kTileHW);
 
-TEST_F(LLKBlackholeSingleCardFixture, ExpMulPackScaledAndNegativeScale) {
-    using namespace unit_tests::compute::exp_mul_pack;
-    constexpr std::array<float, 2> kScales = {0.0883883476f /* 1/sqrt(128) */, -0.5f};
-    for (float scale : kScales) {
-        SCOPED_TRACE(::testing::Message() << "scale=" << scale);
-        const ExpMulRunConfig cfg{
-            .num_batches = 4U,
-            .batch_pairs = 2U,
-            .dst_exp_start = 0U,
-            .dst_mul_start = 2U,
-            .scale = scale,
-            .use_single_tile_api = false};
-        const auto [x, y] =
-            make_stimulus(cfg.num_batches * cfg.batch_pairs, cfg.scale, /*seed=*/20261202U + (scale < 0.0f ? 1U : 0U));
-        const auto out = run_exp_mul_pack(this->devices_.at(0), cfg, x, y);
-        ASSERT_EQ(out.exp_out.size(), x.size());
-        ASSERT_EQ(out.mul_out.size(), y.size());
+    for (uint32_t b = 0U; b < cfg.num_batches; ++b) {
+        const size_t in_off = static_cast<size_t>(b) * cfg.batch_pairs * kTileHW;
+        const size_t out_off = static_cast<size_t>(b) * out_per_batch * kTileHW;
         verify_exp_mul_pair(
-            x.data(), y.data(), out.exp_out.data(), out.mul_out.data(), x.size(), cfg.scale, cfg.out_df);
+            x.data() + in_off,
+            y.data() + in_off,
+            out.exp_out.data() + out_off,
+            out.mul_out.data() + out_off,
+            static_cast<size_t>(cfg.batch_pairs) * kTileHW,
+            cfg.scale,
+            cfg.out_df);
+
+        if (has_guard) {
+            const size_t guard_off = out_off + static_cast<size_t>(cfg.batch_pairs) * kTileHW;
+            for (uint32_t i = 0U; i < kTileHW; ++i) {
+                const uint32_t want_bits = std::bit_cast<uint32_t>(y[in_off + i]);
+                ASSERT_EQ(std::bit_cast<uint32_t>(out.exp_out[guard_off + i]), want_bits)
+                    << "guard corrupted in batch " << b << " elem " << i;
+                ASSERT_EQ(std::bit_cast<uint32_t>(out.mul_out[guard_off + i]), want_bits)
+                    << "guard corrupted in batch " << b << " elem " << i;
+            }
+        }
     }
 }
 
-TEST_F(LLKBlackholeSingleCardFixture, ExpMulPackLayoutsReversedAndNeighborPreservation) {
+}  // namespace unit_tests::compute::exp_mul_pack
+
+TEST_F(LLKBlackholeSingleCardFixture, ExpMulPackAccuracyAndScales) {
     using namespace unit_tests::compute::exp_mul_pack;
     const std::array<ExpMulRunConfig, 4> kCases = {{
-        // Reversed single-tile order (dst_exp > dst_mul) with sentinel guard in slot 3.
-        {.num_batches = 4U,
+        // Default unscaled init(), single-tile API across 8 SyncHalf sections (edges, underflow, -inf).
+        {.num_batches = 8U,
          .batch_pairs = 1U,
-         .dst_exp_start = 2U,
-         .dst_mul_start = 0U,
-         .scale = 0.25f,
-         .use_single_tile_api = true,
-         .guard_dst = 3U},
-        // Non-zero start with sentinel guard in slot 0.
+         .dst_exp_start = 0U,
+         .dst_mul_start = 1U,
+         .scale = 1.0f,
+         .use_single_tile_api = true},
+        // Attention scale 1/sqrt(128), batched forward API.
         {.num_batches = 4U,
-         .batch_pairs = 1U,
-         .dst_exp_start = 1U,
-         .dst_mul_start = 3U,
-         .scale = 0.5f,
-         .use_single_tile_api = true,
-         .guard_dst = 0U},
-        // Batched 2-tile reversed layout (dst_exp = 2..3, dst_mul = 0..1).
+         .batch_pairs = 2U,
+         .dst_exp_start = 0U,
+         .dst_mul_start = 2U,
+         .scale = 0.0883883476f,
+         .use_single_tile_api = false},
+        // Negative scale, batched reversed layout, Float16_b output over full stimulus + underflow.
         {.num_batches = 4U,
          .batch_pairs = 2U,
          .dst_exp_start = 2U,
          .dst_mul_start = 0U,
-         .scale = 0.125f,
-         .use_single_tile_api = false},
-        // Back-to-back single-tile calls inside one tile_regs_wait() section.
+         .scale = -0.5f,
+         .use_single_tile_api = false,
+         .out_df = tt::DataFormat::Float16_b},
+        // Zero scale: exp(0) == 1, mul == y.
+        {.num_batches = 1U,
+         .batch_pairs = 1U,
+         .dst_exp_start = 0U,
+         .dst_mul_start = 1U,
+         .scale = 0.0f,
+         .use_single_tile_api = true},
+    }};
+    for (size_t c = 0; c < kCases.size(); ++c) {
+        SCOPED_TRACE(::testing::Message() << "case=" << c << " scale=" << kCases[c].scale);
+        run_and_verify_config(this->devices_.at(0), kCases[c], /*seed=*/20261201U + static_cast<uint32_t>(c));
+    }
+}
+
+TEST_F(LLKBlackholeSingleCardFixture, ExpMulPackDestLayoutsAndSyncFull) {
+    using namespace unit_tests::compute::exp_mul_pack;
+    const std::array<ExpMulRunConfig, 3> kCases = {{
+        // Max SyncHalf separation (dst_exp = 3, dst_mul = 0) with sentinel guard between them (slot 1).
+        {.num_batches = 4U,
+         .batch_pairs = 1U,
+         .dst_exp_start = 3U,
+         .dst_mul_start = 0U,
+         .scale = 0.25f,
+         .use_single_tile_api = true,
+         .guard_dst = 1U},
+        // Back-to-back single-tile calls interleaved with pack_tile inside one tile_regs_wait() section.
         {.num_batches = 4U,
          .batch_pairs = 2U,
          .dst_exp_start = 0U,
          .dst_mul_start = 2U,
          .scale = 1.0f,
          .use_single_tile_api = true},
+        // SyncFull 8-tile capacity in reversed order (dst_exp = 4..7, dst_mul = 0..3).
+        {.num_batches = 2U,
+         .batch_pairs = 4U,
+         .dst_exp_start = 4U,
+         .dst_mul_start = 0U,
+         .scale = 0.0883883476f,
+         .use_single_tile_api = false,
+         .dst_full_sync = true},
     }};
-
     for (size_t c = 0; c < kCases.size(); ++c) {
-        const auto& cfg = kCases[c];
         SCOPED_TRACE(::testing::Message() << "case=" << c);
-        const auto [x, y] = make_stimulus(cfg.num_batches * cfg.batch_pairs, cfg.scale, /*seed=*/20261210U + c);
-        const auto out = run_exp_mul_pack(this->devices_.at(0), cfg, x, y);
-
-        const bool has_guard = cfg.guard_dst < kNoGuardSlot;
-        const uint32_t out_per_batch = cfg.batch_pairs + (has_guard ? 1U : 0U);
-        ASSERT_EQ(out.exp_out.size(), cfg.num_batches * out_per_batch * kTileHW);
-        ASSERT_EQ(out.mul_out.size(), cfg.num_batches * out_per_batch * kTileHW);
-
-        for (uint32_t b = 0U; b < cfg.num_batches; ++b) {
-            const size_t in_off = static_cast<size_t>(b) * cfg.batch_pairs * kTileHW;
-            const size_t out_off = static_cast<size_t>(b) * out_per_batch * kTileHW;
-            verify_exp_mul_pair(
-                x.data() + in_off,
-                y.data() + in_off,
-                out.exp_out.data() + out_off,
-                out.mul_out.data() + out_off,
-                static_cast<size_t>(cfg.batch_pairs) * kTileHW,
-                cfg.scale,
-                cfg.out_df);
-
-            if (has_guard) {
-                const size_t guard_off = out_off + static_cast<size_t>(cfg.batch_pairs) * kTileHW;
-                for (uint32_t i = 0U; i < kTileHW; ++i) {
-                    const uint32_t want_bits = std::bit_cast<uint32_t>(y[in_off + i]);
-                    ASSERT_EQ(std::bit_cast<uint32_t>(out.exp_out[guard_off + i]), want_bits)
-                        << "guard corrupted in batch " << b << " elem " << i;
-                    ASSERT_EQ(std::bit_cast<uint32_t>(out.mul_out[guard_off + i]), want_bits)
-                        << "guard corrupted in batch " << b << " elem " << i;
-                }
-            }
-        }
-    }
-}
-
-TEST_F(LLKBlackholeSingleCardFixture, ExpMulPackSyncFullEightTileCapacity) {
-    using namespace unit_tests::compute::exp_mul_pack;
-    for (const auto [exp_start, mul_start] : {std::pair{0U, 4U}, std::pair{4U, 0U}}) {
-        SCOPED_TRACE(::testing::Message() << "exp_start=" << exp_start << " mul_start=" << mul_start);
-        const ExpMulRunConfig cfg{
-            .num_batches = 2U,
-            .batch_pairs = 4U,
-            .dst_exp_start = exp_start,
-            .dst_mul_start = mul_start,
-            .scale = 0.0883883476f,
-            .use_single_tile_api = false,
-            .dst_full_sync = true};
-        const auto [x, y] = make_stimulus(cfg.num_batches * cfg.batch_pairs, cfg.scale, /*seed=*/20261220U + exp_start);
-        const auto out = run_exp_mul_pack(this->devices_.at(0), cfg, x, y);
-        ASSERT_EQ(out.exp_out.size(), x.size());
-        ASSERT_EQ(out.mul_out.size(), y.size());
-        verify_exp_mul_pair(
-            x.data(), y.data(), out.exp_out.data(), out.mul_out.data(), x.size(), cfg.scale, cfg.out_df);
+        run_and_verify_config(this->devices_.at(0), kCases[c], /*seed=*/20261210U + static_cast<uint32_t>(c));
     }
 }
 
