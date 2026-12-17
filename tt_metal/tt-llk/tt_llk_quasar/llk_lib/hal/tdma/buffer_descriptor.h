@@ -58,20 +58,25 @@ struct TileDims
     std::uint8_t z; ///< Faces per hardware tile (1 or 4).
 };
 
+/** @brief Fixed L1 data format and physical tile dimensions for a buffer descriptor. */
+struct BufferLayout
+{
+    DataFormat format  = DataFormat::Float32;
+    TileSize tile_size = TileSize::Tile32x32;
+};
+
 /**
- * @brief Typed descriptor for one entry of Quasar's BUFFER_DESCRIPTOR_TABLE_REG0..31.
+ * @brief Live L1 binding for one entry of Quasar's BUFFER_DESCRIPTOR_TABLE_REG0..31.
  *
  * All L1 addresses are 16-byte line addresses within Quasar's 4 MiB L1 (`<= L1_ADDR_16B_MAX`),
  * stored in the 20-bit CFG address fields. When @ref l1_limit_addr_16b is 0, hardware wraparound
  * is disabled; when non-zero, hardware computes `fifo_size = limit - base + 1`, so
  * `l1_limit_addr_16b >= l1_base_addr_16b` is required.
  */
-struct BufferDescriptor
+struct BufferAddresses
 {
-    std::uint32_t l1_base_addr_16b  = 0u;                  ///< L1 base address in 16B units (<= L1_ADDR_16B_MAX).
-    DataFormat format               = DataFormat::Float32; ///< L1 tile data format (20 legal Quasar L1 formats).
-    TileSize tile_size              = TileSize::Tile32x32; ///< Hardware-legal {X, Y, Z} tile dimensions.
-    std::uint32_t l1_limit_addr_16b = 0u;                  ///< L1 wraparound limit in 16B units (0 = disabled, <= L1_ADDR_16B_MAX).
+    std::uint32_t l1_base_addr_16b  = 0u;
+    std::uint32_t l1_limit_addr_16b = 0u;
 };
 
 namespace detail
@@ -88,11 +93,6 @@ inline constexpr std::uint32_t VALID_L1_FORMAT_MASK =
     (1u << hal::to_underlying(DataFormat::UInt8)) | (1u << hal::to_underlying(DataFormat::MxFp8R)) | (1u << hal::to_underlying(DataFormat::MxFp6R)) |
     (1u << hal::to_underlying(DataFormat::MxFp8P)) | (1u << hal::to_underlying(DataFormat::MxFp6P)) | (1u << hal::to_underlying(DataFormat::MxFp4)) |
     (1u << hal::to_underlying(DataFormat::Int4)) | (1u << hal::to_underlying(DataFormat::UInt4));
-
-constexpr bool is_valid(const BufferDescriptorId id)
-{
-    return hal::to_underlying(id) < BUFFER_DESCRIPTOR_COUNT;
-}
 
 constexpr bool is_valid_tile_size(const TileSize size)
 {
@@ -116,16 +116,19 @@ constexpr bool is_valid_format_for_tile_size(const DataFormat format, const Tile
 
 } // namespace detail
 
-/** @brief Return the explicit `{X, Y, Z}` hardware dimensions for @p size. */
-constexpr TileDims tile_dims(const TileSize size)
+/** @brief Return the explicit `{X, Y, Z}` hardware dimensions for @p Size. */
+template <TileSize Size>
+constexpr TileDims tile_dims()
 {
-    hal::detail::require(detail::is_valid_tile_size(size), "BufferDescriptor tile_size must be a valid hal::tdma::TileSize");
-    const std::uint32_t raw = hal::to_underlying(size);
-    if (raw == 0u)
+    static_assert(detail::is_valid_tile_size(Size), "BufferDescriptor tile_size must be a valid hal::tdma::TileSize");
+    if constexpr (Size == TileSize::Tile32x32)
     {
         return {16u, 16u, 4u};
     }
-    return {16u, static_cast<std::uint8_t>(16u >> (raw - 1u)), 1u};
+    else
+    {
+        return {16u, static_cast<std::uint8_t>(16u >> (hal::to_underlying(Size) - 1u)), 1u};
+    }
 }
 
 /** @brief Return whether @p format is one of the 20 hardware-legal Quasar L1 DataFormat encodings. */
@@ -135,44 +138,38 @@ constexpr bool is_valid_l1_format(const DataFormat format)
     return raw <= detail::MAX_L1_FORMAT_VALUE && ((detail::VALID_L1_FORMAT_MASK >> raw) & 1u) != 0u;
 }
 
-/** @brief Return whether all fields of @p desc satisfy Quasar TDMA buffer descriptor hardware rules. */
-constexpr bool is_valid(const BufferDescriptor &desc)
-{
-    return detail::is_valid_l1_addr(desc.l1_base_addr_16b) && detail::is_valid_l1_addr(desc.l1_limit_addr_16b) &&
-           detail::is_valid_limit_range(desc.l1_base_addr_16b, desc.l1_limit_addr_16b) && is_valid_l1_format(desc.format) &&
-           detail::is_valid_tile_size(desc.tile_size) && detail::is_valid_format_for_tile_size(desc.format, desc.tile_size);
-}
-
 namespace detail
 {
-constexpr void validate(const BufferDescriptor &desc)
+template <BufferLayout Layout>
+constexpr TileDims checked_dims()
+{
+    static_assert(is_valid_l1_format(Layout.format), "BufferDescriptor format must be a valid Quasar L1 DataFormat");
+    static_assert(is_valid_format_for_tile_size(Layout.format, Layout.tile_size), "BufferDescriptor TileSize::Face1x16 is not valid with MX formats");
+    return tile_dims<Layout.tile_size>();
+}
+
+constexpr void validate_addresses(const BufferAddresses &addresses)
 {
     hal::detail::require(
-        is_valid_l1_addr(desc.l1_base_addr_16b), "BufferDescriptor l1_base_addr_16b must lie within Quasar L1 (<= hal::tdma::L1_ADDR_16B_MAX)");
+        is_valid_l1_addr(addresses.l1_base_addr_16b), "BufferDescriptor l1_base_addr_16b must lie within Quasar L1 (<= hal::tdma::L1_ADDR_16B_MAX)");
     hal::detail::require(
-        is_valid_l1_addr(desc.l1_limit_addr_16b), "BufferDescriptor l1_limit_addr_16b must lie within Quasar L1 (<= hal::tdma::L1_ADDR_16B_MAX)");
+        is_valid_l1_addr(addresses.l1_limit_addr_16b), "BufferDescriptor l1_limit_addr_16b must lie within Quasar L1 (<= hal::tdma::L1_ADDR_16B_MAX)");
     hal::detail::require(
-        is_valid_limit_range(desc.l1_base_addr_16b, desc.l1_limit_addr_16b), "BufferDescriptor non-zero l1_limit_addr_16b must be >= l1_base_addr_16b");
-    hal::detail::require(is_valid_l1_format(desc.format), "BufferDescriptor format must be a valid Quasar L1 DataFormat");
-    hal::detail::require(is_valid_tile_size(desc.tile_size), "BufferDescriptor tile_size must be a valid hal::tdma::TileSize");
-    hal::detail::require(is_valid_format_for_tile_size(desc.format, desc.tile_size), "BufferDescriptor TileSize::Face1x16 is not valid with MX formats");
+        is_valid_limit_range(addresses.l1_base_addr_16b, addresses.l1_limit_addr_16b),
+        "BufferDescriptor non-zero l1_limit_addr_16b must be >= l1_base_addr_16b");
 }
 } // namespace detail
 
-/**
- * @brief Encode @p desc into the three active 32-bit CFG words (word 3 is unused in hardware).
- *
- * @note Usable in constant expressions, where an invalid descriptor is a compile error.
- */
-constexpr std::array<std::uint32_t, 3> encode(const BufferDescriptor &desc)
+/** @brief Encode @p Layout and @p addresses into the three active 32-bit CFG words (word 3 is unused). */
+template <BufferLayout Layout>
+constexpr std::array<std::uint32_t, 3> encode(const BufferAddresses &addresses)
 {
-    detail::validate(desc);
-    constexpr auto bd = hal::cfg::BufferDescriptorTable[0];
-    const auto dims   = tile_dims(desc.tile_size);
-    const std::uint32_t w0 =
-        (desc.l1_base_addr_16b << bd.L1BaseAddr.shamt) | (static_cast<std::uint32_t>(hal::to_underlying(desc.format)) << bd.TileFormat.shamt);
-    const std::uint32_t w1 = (desc.l1_limit_addr_16b << bd.L1LimitAddr.shamt) | (static_cast<std::uint32_t>(dims.x) << bd.TileXDim.shamt);
-    const std::uint32_t w2 = (static_cast<std::uint32_t>(dims.y) << bd.TileYDim.shamt) | (static_cast<std::uint32_t>(dims.z) << bd.TileZDim.shamt);
+    detail::validate_addresses(addresses);
+    constexpr auto bd          = hal::cfg::BufferDescriptorTable[0];
+    constexpr auto dims        = detail::checked_dims<Layout>();
+    const std::uint32_t w0     = (addresses.l1_base_addr_16b << bd.L1BaseAddr.shamt) | (static_cast<std::uint32_t>(Layout.format) << bd.TileFormat.shamt);
+    const std::uint32_t w1     = (addresses.l1_limit_addr_16b << bd.L1LimitAddr.shamt) | (static_cast<std::uint32_t>(dims.x) << bd.TileXDim.shamt);
+    constexpr std::uint32_t w2 = (static_cast<std::uint32_t>(dims.y) << bd.TileYDim.shamt) | (static_cast<std::uint32_t>(dims.z) << bd.TileZDim.shamt);
     return {w0, w1, w2};
 }
 
@@ -180,8 +177,9 @@ constexpr std::array<std::uint32_t, 3> encode(const BufferDescriptor &desc)
  * @brief Zero-size handle to one entry (`0..31`) of Quasar's BUFFER_DESCRIPTOR_TABLE.
  *
  * @code
- * hal::tdma::buffer_descriptor<0>.write(desc);
- * hal::tdma::buffer_descriptor<BD_ID>.write_base_addr(new_base);
+ * constexpr hal::tdma::BufferLayout layout {DataFormat::Float16_b, hal::tdma::TileSize::Tile32x32};
+ * hal::tdma::buffer_descriptor<0>.write<layout>({base, limit});
+ * hal::tdma::buffer_descriptor<0>.write_base_addr(new_base);
  * @endcode
  *
  * @tparam Id: Buffer descriptor index in `[0, 31]`.
@@ -198,12 +196,6 @@ public:
         return static_cast<BufferDescriptorId>(Id);
     }
 
-    /** @brief Implicitly convert this slot handle to its @ref BufferDescriptorId for TDMA ops. */
-    constexpr operator BufferDescriptorId() const noexcept
-    {
-        return id();
-    }
-
     /**
      * @brief Program this buffer descriptor entry (words 0..2; word 3 is unused).
      *
@@ -212,17 +204,18 @@ public:
      * - Access::RvWrcfg: 1x 64-bit RV_WRCFG (words 0..1) + 1x 32-bit RV_WRCFG (word 2) via @ref encode.
      * - Access::TensixCfgUnit: immediate/register 9-bit RMWCIB writes via @ref hal::cfg::write.
      *
+     * @tparam Layout: Fixed L1 format and physical tile size.
      * @tparam A: CFG write access path (defaults to hal::cfg::Access::MMIO).
-     * @param desc: Validated descriptor to program.
+     * @param addresses: Live L1 base and optional wraparound limit.
      */
-    template <hal::cfg::Access A = hal::cfg::Access::MMIO>
-    inline __attribute__((always_inline)) void write(const BufferDescriptor &desc) const
+    template <BufferLayout Layout, hal::cfg::Access A = hal::cfg::Access::MMIO>
+    inline __attribute__((always_inline)) void write(const BufferAddresses &addresses) const
     {
         constexpr auto bd = hal::cfg::BufferDescriptorTable[Id];
 
         if constexpr (A == hal::cfg::Access::MMIO)
         {
-            const auto words             = encode(desc);
+            const auto words             = encode<Layout>(addresses);
             const std::uint32_t w0       = words[0];
             const std::uint32_t w1       = words[1];
             const std::uint32_t w2       = words[2];
@@ -234,26 +227,26 @@ public:
         }
         else if constexpr (A == hal::cfg::Access::RvWrcfg)
         {
-            const auto words = encode(desc);
+            const auto words = encode<Layout>(addresses);
             hal::cfg::rv_write64<bd, 0xffu /*ByteMask*/, 0u /*WordOffset*/>(words[0], words[1]);
             hal::cfg::rv_write32<bd, 0x3u /*ByteMask*/, 2u /*WordOffset*/>(words[2]);
         }
         else
         {
-            detail::validate(desc);
-            const auto dims = tile_dims(desc.tile_size);
+            detail::validate_addresses(addresses);
+            constexpr auto dims = detail::checked_dims<Layout>();
             hal::cfg::write<A>(
-                hal::cfg::set<bd.L1BaseAddr>(desc.l1_base_addr_16b),
-                hal::cfg::set<bd.TileFormat>(hal::to_underlying(desc.format)),
-                hal::cfg::set<bd.L1LimitAddr>(desc.l1_limit_addr_16b),
-                hal::cfg::set<bd.TileXDim>(dims.x),
-                hal::cfg::set<bd.TileYDim>(dims.y),
-                hal::cfg::set<bd.TileZDim>(dims.z));
+                hal::cfg::set<bd.L1BaseAddr>(addresses.l1_base_addr_16b),
+                hal::cfg::set<bd.TileFormat, hal::to_underlying(Layout.format)>(),
+                hal::cfg::set<bd.L1LimitAddr>(addresses.l1_limit_addr_16b),
+                hal::cfg::set<bd.TileXDim, dims.x>(),
+                hal::cfg::set<bd.TileYDim, dims.y>(),
+                hal::cfg::set<bd.TileZDim, dims.z>());
         }
     }
 
     /**
-     * @brief Update only the L1 base address, preserving @ref BufferDescriptor::format across shared byte 2 of word 0.
+     * @brief Update only the L1 base address, preserving @ref BufferLayout::format across shared byte 2 of word 0.
      *
      * @tparam A: CFG write access path (Access::MMIO or Access::TensixCfgUnit; Access::RvWrcfg is
      *            rejected because L1BaseAddr and TileFormat share byte 2 of word 0).
@@ -289,36 +282,21 @@ public:
     }
 
     /**
-     * @brief Update only the L1 tile format, preserving @ref BufferDescriptor::l1_base_addr_16b across shared byte 2 of word 0.
+     * @brief Update the format and physical tile dimensions together, preserving both L1 addresses.
      *
-     * @tparam A: CFG write access path (Access::MMIO or Access::TensixCfgUnit; Access::RvWrcfg is
-     *            rejected because TileFormat and L1BaseAddr share byte 2 of word 0).
-     * @param format: Valid Quasar L1 @ref DataFormat.
-     * @note MX formats must not be paired with @ref TileSize::Face1x16.
+     * @tparam A: MMIO or TensixCfgUnit. RvWrcfg cannot preserve the address bits sharing
+     *            byte 2 with TileFormat in word 0 and TileXDim in word 1.
      */
-    template <hal::cfg::Access A = hal::cfg::Access::MMIO>
-    inline __attribute__((always_inline)) void write_format(const DataFormat format) const
+    template <BufferLayout Layout, hal::cfg::Access A = hal::cfg::Access::MMIO>
+    inline __attribute__((always_inline)) void write_layout() const
     {
-        hal::detail::require(is_valid_l1_format(format), "BufferDescriptor format must be a valid Quasar L1 DataFormat");
-
-        constexpr auto bd = hal::cfg::BufferDescriptorTable[Id];
-        hal::cfg::write<A, bd.TileFormat>(hal::to_underlying(format));
-    }
-
-    /**
-     * @brief Update the `{X, Y, Z}` tile dimensions (preserving `L1LimitAddr` in word 1).
-     *
-     * @tparam A: CFG write access path (Access::MMIO or Access::TensixCfgUnit; Access::RvWrcfg is
-     *            rejected because TileXDim and L1LimitAddr share byte 2 of word 1).
-     * @param size: Hardware-legal @ref TileSize.
-     * @note @ref TileSize::Face1x16 must not be paired with MX formats.
-     */
-    template <hal::cfg::Access A = hal::cfg::Access::MMIO>
-    inline __attribute__((always_inline)) void write_tile_size(const TileSize size) const
-    {
-        const auto dims   = tile_dims(size);
-        constexpr auto bd = hal::cfg::BufferDescriptorTable[Id];
-        hal::cfg::write<A>(hal::cfg::set<bd.TileXDim>(dims.x), hal::cfg::set<bd.TileYDim>(dims.y), hal::cfg::set<bd.TileZDim>(dims.z));
+        constexpr auto dims = detail::checked_dims<Layout>();
+        constexpr auto bd   = hal::cfg::BufferDescriptorTable[Id];
+        hal::cfg::write<A>(
+            hal::cfg::set<bd.TileFormat, hal::to_underlying(Layout.format)>(),
+            hal::cfg::set<bd.TileXDim, dims.x>(),
+            hal::cfg::set<bd.TileYDim, dims.y>(),
+            hal::cfg::set<bd.TileZDim, dims.z>());
     }
 };
 

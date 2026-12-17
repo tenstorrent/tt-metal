@@ -8,6 +8,16 @@
 // Positive standalone inclusion + constexpr bit-exact parity across all 15 pack opcodes (14 PACR* + RV_PACR):
 // RUN: %{quasar_tensix_diagnose} %{quasar_pack_thread} %t/positive.cpp
 //
+// Programmed fields must be checked even without optimization or runtime assertions.
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/bd-oob.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_SLOT
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/face-oob.cpp 2>&1 | FileCheck %s --check-prefix=FACE_OFFSET
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/row-oob.cpp 2>&1 | FileCheck %s --check-prefix=ROW_OFFSET
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/face-src-step-oob.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_SRC_STEP
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/face-dst-step-oob.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_DST_STEP
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/stride-inc-step-oob.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_STRIDE_STEP
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/invalid-schedule.cpp 2>&1 | FileCheck %s --check-prefix=SCHEDULE
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/runtime-config.cpp 2>&1 | FileCheck %s --check-prefix=RUNTIME
+//
 // Template static_assert rejections:
 // RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} %t/forged-engine.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_ENGINE
 // RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} %t/forged-dvalid.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_DVALID
@@ -20,34 +30,57 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} %t/rv-packer1-untilize-inc.cpp 2>&1 | FileCheck %s --check-prefix=RV_UNTILIZE_PACKER0_ONLY
 //
 // Compile-time value-range & format-conversion rejections (with -UENABLE_LLK_ASSERT):
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/bd-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/tile-src-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/tile-dst-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/face-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/face-src-step-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/face-dst-step-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/row-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/stride-row-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/stride-tile-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/stride-src-row-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/stride-inc-step-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-src-row-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-l1-addr-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-l1-base-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-stride-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-inc-src-row.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-untilize-inc-src-row.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-fp16-to-fp32.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-fp16-to-tf32.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-tf32-src.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-int16-to-int8.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-int32-to-int16.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-int8-to-uint8.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-cross-domain.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-uint16-dst.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-mx-1x16.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/rv-bad-dst-fmt.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -O0 %t/rv-inc-src-row.cpp 2>&1 | FileCheck %s --check-prefix=INC_ROW
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -O0 %t/rv-untilize-inc-src-row.cpp 2>&1 | FileCheck %s --check-prefix=INC_ROW
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/rv-fp16-to-fp32.cpp 2>&1 | FileCheck %s --check-prefix=RV_CONVERSION
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/rv-fp16-to-tf32.cpp 2>&1 | FileCheck %s --check-prefix=RV_CONVERSION
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/rv-tf32-src.cpp 2>&1 | FileCheck %s --check-prefix=RV_CONVERSION
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/rv-int16-to-int8.cpp 2>&1 | FileCheck %s --check-prefix=RV_CONVERSION
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/rv-int32-to-int16.cpp 2>&1 | FileCheck %s --check-prefix=RV_CONVERSION
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/rv-int8-to-uint8.cpp 2>&1 | FileCheck %s --check-prefix=RV_CONVERSION
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/rv-cross-domain.cpp 2>&1 | FileCheck %s --check-prefix=RV_CONVERSION
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/rv-uint16-dst.cpp 2>&1 | FileCheck %s --check-prefix=RV_CONVERSION
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/rv-mx-1x16.cpp 2>&1 | FileCheck %s --check-prefix=RV_MX_SIZE
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/rv-bad-dst-fmt.cpp 2>&1 | FileCheck %s --check-prefix=RV_CONVERSION
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/rv-runtime.cpp 2>&1 | FileCheck %s --check-prefix=RV_RUNTIME
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/rv-bad-size.cpp 2>&1 | FileCheck %s --check-prefix=RV_SIZE
+// RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/rv-untilize-size.cpp 2>&1 | FileCheck %s --check-prefix=RV_TRANSFORM_SIZE
 
+// INVALID_SLOT: error: static assertion failed: BufferDescriptor index must be in [0, 31]
+// FACE_OFFSET-DAG: error: static assertion failed: PACR FACE src_face must be in [0, 3]
+// FACE_OFFSET-DAG: error: static assertion failed: PACR FACE dst_face must be in [0, 3]
+// ROW_OFFSET-DAG: error: static assertion failed: PACR ROW src_row must be in [0, 15]
+// ROW_OFFSET-DAG: error: static assertion failed: PACR ROW dst_row must be in [0, 15]
+// ROW_OFFSET-DAG: error: static assertion failed: PACR ROW src_face must be in [0, 3]
+// ROW_OFFSET-DAG: error: static assertion failed: PACR ROW dst_face must be in [0, 3]
+// INVALID_SRC_STEP: error: static assertion failed: PACR FACE SrcStep must be a valid
+// INVALID_DST_STEP: error: static assertion failed: PACR FACE DstStep must be a valid
+// INVALID_STRIDE_STEP: error: static assertion failed: PACR_STRIDE Step must be a valid
+// SCHEDULE-DAG: error: static assertion failed: PACR TILE src_tile increment must fit
+// SCHEDULE-DAG: error: static assertion failed: PACR FACE dst_face increment must be in [0, 3]
+// SCHEDULE-DAG: error: static assertion failed: PACR ROW src_row increment must be in [0, 15]
+// SCHEDULE-DAG: error: static assertion failed: PACR_STRIDE SrcRowInc must be in [0, 63]
+// SCHEDULE-DAG: error: static assertion failed: PACR_STRIDE SrcRowInc requires Increment mode
+// RUNTIME-COUNT-4: error: no matching function for call to
+// RUNTIME: error: no matching function for call to {{.*}}face<
+// RUNTIME: error: no matching function for call to {{.*}}row<
+// RUNTIME: error: no matching function for call to {{.*}}row_inc<
+// RUNTIME: error: no matching function for call to {{.*}}face_inc<
+// RUNTIME: error: no matching function for call to {{.*}}stride<
+// RUNTIME: error: no matching function for call to {{.*}}stride_inc<
+// RUNTIME-COUNT-2: error: no matching function for call to {{.*}}face<
+// RUNTIME-COUNT-2: error: no matching function for call to {{.*}}row<
+// RUNTIME-DAG: error: 'face_offset' is not a constant expression
+// RUNTIME-DAG: error: 'row_offset' is not a constant expression
 // INVALID_ENGINE: error: static assertion failed: Pack Engine must be Packer0 or Packer1
 // INVALID_DVALID: error: static assertion failed: Pack DataValid must be Keep or Clear
 // INVALID_STRIDE_MODE: error: static assertion failed: PACR_STRIDE StrideSrcRowMode must be Offset or Increment
@@ -55,7 +88,21 @@
 // INVALID_UNTILIZE_RESET: error: static assertion failed: PACR_UNTILIZE ZCounterReset must be None, SrcZ, DstZ, or Both
 // INVALID_UNTILIZE_SRCZ: error: static assertion failed: PACR_UNTILIZE SrcZInc must be in [0, 3]
 // INVALID_UNTILIZE_DSTZ: error: static assertion failed: PACR_UNTILIZE DstZInc must be in [0, 3]
+// RV_CONVERSION: error: static assertion failed: RV_PACR (src_format, dst_format) pair is not a legal Quasar packer conversion
+// RV_MX_SIZE: error: static assertion failed: RV transfer MX L1 formats cannot use TileSize::Face1x16
+// RV_SIZE: error: static assertion failed: RV transfer tile_size must be a valid hal::tdma::TileSize
+// RV_TRANSFORM_SIZE: error: static assertion failed: RV tilize and untilize require TileSize::Tile32x32
+// RV_RUNTIME-DAG: error: 'src' is not a constant expression
+// RV_RUNTIME-DAG: error: 'dst' is not a constant expression
+// RV_RUNTIME-DAG: error: 'size' is not a constant expression
+// RV_RUNTIME-DAG: error: 'inc_src' is not a constant expression
+// RV_RUNTIME-DAG: error: 'inc_dst' is not a constant expression
+// RV_RUNTIME-DAG: error: no matching function for call to {{.*}}rv_pack<
+// RV_RUNTIME-DAG: error: no matching function for call to {{.*}}encode_rv_tile<
+// RV_RUNTIME-DAG: error: no matching function for call to {{.*}}encode_rv_common<
+// RV_RUNTIME-DAG: error: no matching function for call to {{.*}}rv_untilize_inc<
 // RV_UNTILIZE_PACKER0_ONLY: error: static assertion failed: RV_PACR untilize only supports Packer0 (Dest -> L1)
+// INC_ROW: error: cannot convert {{.*}}Rv{{.*}}Inc
 // COMPILE_TIME_REQUIRE: error: call to '{{.*}}fail_compile_time{{.*}}' declared with attribute error: HAL requirement violated by a compile-time constant
 // clang-format on
 
@@ -96,64 +143,74 @@ constexpr std::uint32_t count_legal_pack_conversions()
 
 static_assert(count_legal_pack_conversions() == 44u);
 
+// Omitted offsets and tile steps encode as zero.
+static_assert(
+    static_cast<std::uint32_t>(pack::Packer0.operation().face<pack::DataValid::Keep>(tdma::buffer_descriptor<3>)) == TT_OP_PACR0_FACE(0u, 0u, 0u, 0u, 3u, 0u));
+static_assert(
+    static_cast<std::uint32_t>(pack::Packer1.operation().row<pack::DataValid::Clear>(tdma::buffer_descriptor<3>)) ==
+    TT_OP_PACR1_ROW(0u, 0u, 0u, 0u, 0u, 0u, 3u, 1u));
+
 // 12 regular transfer opcodes (2 engines x 6 opcodes) bit-exact parity against TT_OP_PACR*.
 static_assert(
     static_cast<std::uint32_t>(pack::Packer0.operation().tile<pack::DataValid::Clear>(tdma::buffer_descriptor<31>, {.src_tile = 511u, .dst_tile = 255u})) ==
     TT_OP_PACR0_TILE(255u, 511u, 31u, 1u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer0.operation().tile_inc<pack::DataValid::Keep>(tdma::buffer_descriptor<1>, {.src_tile = 33u, .dst_tile = 17u})) ==
-    TT_OP_PACR0_TILE_INC(17u, 33u, 1u, 0u));
+    static_cast<std::uint32_t>(pack::Packer0.operation().tile_inc<pack::DataValid::Keep, pack::Tile {.src_tile = 33u, .dst_tile = 17u}>(
+        tdma::buffer_descriptor<1>)) == TT_OP_PACR0_TILE_INC(17u, 33u, 1u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer0.operation().face<pack::DataValid::Clear>(
-        tdma::buffer_descriptor<2>, {.src_face = 3u, .dst_face = 2u, .src_tile_inc = tdma::RegTileStep::Step4, .dst_tile_inc = tdma::L1TileStep::Step64})) ==
-    TT_OP_PACR0_FACE(2u, 3u, 7u, 3u, 2u, 1u));
+    static_cast<std::uint32_t>(
+        pack::Packer0.operation().face<pack::DataValid::Clear, pack::Face {.src_face = 3u, .dst_face = 2u}, tdma::RegTileStep::Step4, tdma::L1TileStep::Step64>(
+            tdma::buffer_descriptor<2>)) == TT_OP_PACR0_FACE(2u, 3u, 7u, 3u, 2u, 1u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer0.operation().face_inc<pack::DataValid::Keep>(
-        tdma::buffer_descriptor<3>, {.src_face = 1u, .dst_face = 3u, .src_tile_inc = tdma::RegTileStep::Step2, .dst_tile_inc = tdma::L1TileStep::Step16})) ==
-    TT_OP_PACR0_FACE_INC(3u, 1u, 5u, 2u, 3u, 0u));
+    static_cast<std::uint32_t>(
+        pack::Packer0.operation()
+            .face_inc<pack::DataValid::Keep, pack::Face {.src_face = 1u, .dst_face = 3u}, tdma::RegTileStep::Step2, tdma::L1TileStep::Step16>(
+                tdma::buffer_descriptor<3>)) == TT_OP_PACR0_FACE_INC(3u, 1u, 5u, 2u, 3u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer0.operation().row<pack::DataValid::Clear>(
-        tdma::buffer_descriptor<4>,
-        {.src_row = 15u, .dst_row = 14u, .src_face = 2u, .dst_face = 1u, .src_tile_inc = tdma::RegTileStep::Step1, .dst_tile_inc = tdma::L1TileStep::Step8})) ==
-    TT_OP_PACR0_ROW(14u, 15u, 1u, 2u, 4u, 1u, 4u, 1u));
+    static_cast<std::uint32_t>(pack::Packer0.operation()
+                                   .row<
+                                       pack::DataValid::Clear,
+                                       pack::Row {.src_row = 15u, .dst_row = 14u, .src_face = 2u, .dst_face = 1u},
+                                       tdma::RegTileStep::Step1,
+                                       tdma::L1TileStep::Step8>(tdma::buffer_descriptor<4>)) == TT_OP_PACR0_ROW(14u, 15u, 1u, 2u, 4u, 1u, 4u, 1u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer0.operation().row_inc<pack::DataValid::Keep>(
-        tdma::buffer_descriptor<5>, {.src_row = 9u, .dst_row = 6u, .src_face = 3u, .dst_face = 0u})) == TT_OP_PACR0_ROW_INC(6u, 9u, 0u, 3u, 0u, 0u, 5u, 0u));
+    static_cast<std::uint32_t>(
+        pack::Packer0.operation().row_inc<pack::DataValid::Keep, pack::Row {.src_row = 9u, .dst_row = 6u, .src_face = 3u, .dst_face = 0u}>(
+            tdma::buffer_descriptor<5>)) == TT_OP_PACR0_ROW_INC(6u, 9u, 0u, 3u, 0u, 0u, 5u, 0u));
 
 static_assert(
     static_cast<std::uint32_t>(pack::Packer1.operation().tile<pack::DataValid::Keep>(tdma::buffer_descriptor<8>, {.src_tile = 20u, .dst_tile = 10u})) ==
     TT_OP_PACR1_TILE(10u, 20u, 8u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer1.operation().tile_inc<pack::DataValid::Clear>(tdma::buffer_descriptor<9>, {.src_tile = 2u, .dst_tile = 1u})) ==
-    TT_OP_PACR1_TILE_INC(1u, 2u, 9u, 1u));
+    static_cast<std::uint32_t>(pack::Packer1.operation().tile_inc<pack::DataValid::Clear, pack::Tile {.src_tile = 2u, .dst_tile = 1u}>(
+        tdma::buffer_descriptor<9>)) == TT_OP_PACR1_TILE_INC(1u, 2u, 9u, 1u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer1.operation().face<pack::DataValid::Keep>(tdma::buffer_descriptor<10>, {.src_face = 2u, .dst_face = 1u})) ==
-    TT_OP_PACR1_FACE(1u, 2u, 0u, 0u, 10u, 0u));
+    static_cast<std::uint32_t>(pack::Packer1.operation().face<pack::DataValid::Keep, pack::Face {.src_face = 2u, .dst_face = 1u}>(
+        tdma::buffer_descriptor<10>)) == TT_OP_PACR1_FACE(1u, 2u, 0u, 0u, 10u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer1.operation().face_inc<pack::DataValid::Clear>(tdma::buffer_descriptor<11>, {.src_face = 1u, .dst_face = 0u})) ==
-    TT_OP_PACR1_FACE_INC(0u, 1u, 0u, 0u, 11u, 1u));
+    static_cast<std::uint32_t>(pack::Packer1.operation().face_inc<pack::DataValid::Clear, pack::Face {.src_face = 1u, .dst_face = 0u}>(
+        tdma::buffer_descriptor<11>)) == TT_OP_PACR1_FACE_INC(0u, 1u, 0u, 0u, 11u, 1u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer1.operation().row<pack::DataValid::Keep>(
-        tdma::buffer_descriptor<12>, {.src_row = 5u, .dst_row = 4u, .src_face = 1u, .dst_face = 2u})) == TT_OP_PACR1_ROW(4u, 5u, 2u, 1u, 0u, 0u, 12u, 0u));
+    static_cast<std::uint32_t>(pack::Packer1.operation().row<pack::DataValid::Keep, pack::Row {.src_row = 5u, .dst_row = 4u, .src_face = 1u, .dst_face = 2u}>(
+        tdma::buffer_descriptor<12>)) == TT_OP_PACR1_ROW(4u, 5u, 2u, 1u, 0u, 0u, 12u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer1.operation().row_inc<pack::DataValid::Clear>(tdma::buffer_descriptor<13>, {.src_row = 3u, .dst_row = 2u})) ==
-    TT_OP_PACR1_ROW_INC(2u, 3u, 0u, 0u, 0u, 0u, 13u, 1u));
+    static_cast<std::uint32_t>(pack::Packer1.operation().row_inc<pack::DataValid::Clear, pack::Row {.src_row = 3u, .dst_row = 2u}>(
+        tdma::buffer_descriptor<13>)) == TT_OP_PACR1_ROW_INC(2u, 3u, 0u, 0u, 0u, 0u, 13u, 1u));
 
 // PACR_STRIDE (both engines, both TileIdxInc, both StrideSrcRowMode) & PACR_UNTILIZE.
 static_assert(
     static_cast<std::uint32_t>(pack::Packer0.operation().stride<pack::DataValid::Keep, pack::StrideSrcRowMode::Offset>(
         tdma::buffer_descriptor<6>, {.l1_row = 63u, .l1_tile = 7u, .src_row_mul4 = 63u})) == TT_OP_PACR_STRIDE(63u, 0u, 7u, 0u, 63u, 6u, 0u, 0u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer0.operation().stride_inc<pack::DataValid::Clear, pack::StrideSrcRowMode::Increment>(
-        tdma::buffer_descriptor<7>, {.l1_row = 12u, .l1_tile_inc = tdma::StrideTileStep::Step128, .src_row_mul4 = 0u})) ==
-    TT_OP_PACR_STRIDE(0u, 1u, 7u, 1u, 12u, 7u, 0u, 1u));
+    static_cast<std::uint32_t>(
+        pack::Packer0.operation().stride_inc<pack::DataValid::Clear, pack::StrideSrcRowMode::Increment, tdma::StrideTileStep::Step128, 0u>(
+            tdma::buffer_descriptor<7>, {.l1_row = 12u})) == TT_OP_PACR_STRIDE(0u, 1u, 7u, 1u, 12u, 7u, 0u, 1u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer1.operation().stride<pack::DataValid::Clear, pack::StrideSrcRowMode::Increment>(
-        tdma::buffer_descriptor<14>, {.l1_row = 2u, .l1_tile = 3u, .src_row_mul4 = 8u})) == TT_OP_PACR_STRIDE(8u, 1u, 3u, 0u, 2u, 14u, 1u, 1u));
+    static_cast<std::uint32_t>(pack::Packer1.operation().stride<pack::DataValid::Clear, pack::StrideSrcRowMode::Increment, 8u>(
+        tdma::buffer_descriptor<14>, {.l1_row = 2u, .l1_tile = 3u})) == TT_OP_PACR_STRIDE(8u, 1u, 3u, 0u, 2u, 14u, 1u, 1u));
 static_assert(
-    static_cast<std::uint32_t>(pack::Packer1.operation().stride_inc<pack::DataValid::Keep, pack::StrideSrcRowMode::Offset>(
-        tdma::buffer_descriptor<15>, {.l1_row = 16u, .l1_tile_inc = tdma::StrideTileStep::Step1, .src_row_mul4 = 4u})) ==
-    TT_OP_PACR_STRIDE(4u, 0u, 0u, 1u, 16u, 15u, 1u, 0u));
+    static_cast<std::uint32_t>(pack::Packer1.operation().stride_inc<pack::DataValid::Keep, pack::StrideSrcRowMode::Offset, tdma::StrideTileStep::Step1>(
+        tdma::buffer_descriptor<15>, {.l1_row = 16u, .src_row_mul4 = 4u})) == TT_OP_PACR_STRIDE(4u, 0u, 0u, 1u, 16u, 15u, 1u, 0u));
 
 static_assert(
     static_cast<std::uint32_t>(pack::Packer0.operation().untilize<pack::DataValid::Clear, tdma::ZCounterReset::None, 3u, 2u>(tdma::buffer_descriptor<0>)) ==
@@ -163,52 +220,42 @@ static_assert(
     TT_OP_PACR_UNTILIZE(0u, 3u, 0u, 1u, 0u, 31u, 0u));
 
 // RV_PACR 3-word bitfield encoding (direct/inc whole-tile and direct/inc untilize).
-constexpr pack::detail::RvWords rv_untilize_inc_w = pack::detail::encode_rv_untilize<pack::Engine::Packer0, pack::DataValid::Clear, true>(pack::RvUntilize {
-    .l1_base_addr_16b = 0x12345u,
-    .l1_row_offset    = 0x2abcdu,
-    .src_format       = DataFormat::Float32,
-    .dst_format       = DataFormat::MxFp4,
-    .untilize_stride  = 0xbeefu,
-    .inc_src          = true,
-    .inc_dst          = false,
-});
+constexpr tdma::RvConfig untilize_inc {.src_format = DataFormat::Float32, .dst_format = DataFormat::MxFp4, .inc_src = true};
+constexpr auto rv_untilize_inc_w = pack::detail::encode_rv_untilize<pack::Engine::Packer0, pack::DataValid::Clear, untilize_inc, true>(
+    {.l1_base_addr_16b = 0x12345u, .l1_row_offset = 0x2abcdu, .untilize_stride = 0xbeefu});
 static_assert(rv_untilize_inc_w.word0 == ((0x2abcdu << 11u) | 1u));
 static_assert(
     rv_untilize_inc_w.word1 == ((0xbeefu << 16u) | (static_cast<std::uint32_t>(DataFormat::Float32) << 8u) | static_cast<std::uint32_t>(DataFormat::MxFp4)));
 static_assert(rv_untilize_inc_w.word2 == ((0u << 26u) | (1u << 25u) | (1u << 24u) | (1u << 23u) | (0u << 20u) | (0x12345u << 2u) | 0u));
 
-constexpr pack::detail::RvWords rv_untilize_direct_w = pack::detail::encode_rv_untilize<pack::Engine::Packer0, pack::DataValid::Keep, false>(pack::RvUntilize {
-    .l1_base_addr_16b = 0x400u,
-    .l1_row_offset    = 0x10u,
-    .src_row          = 0x20u,
-    .src_format       = DataFormat::Int32,
-    .dst_format       = DataFormat::UInt8,
-    .untilize_stride  = 0x80u,
-});
+constexpr tdma::RvConfig untilize_direct {.src_format = DataFormat::Int32, .dst_format = DataFormat::UInt8};
+constexpr auto rv_untilize_direct_w = pack::detail::encode_rv_untilize<pack::Engine::Packer0, pack::DataValid::Keep, untilize_direct, false>(
+    {.l1_base_addr_16b = 0x400u, .l1_row_offset = 0x10u, .src_row = 0x20u, .untilize_stride = 0x80u});
 static_assert(rv_untilize_direct_w.word0 == ((0x10u << 11u) | (0x20u << 1u)));
 static_assert(
     rv_untilize_direct_w.word1 == ((0x80u << 16u) | (static_cast<std::uint32_t>(DataFormat::Int32) << 8u) | static_cast<std::uint32_t>(DataFormat::UInt8)));
 static_assert(rv_untilize_direct_w.word2 == ((1u << 23u) | (0x400u << 2u) | 0u));
 
-constexpr pack::detail::RvWords rv_tile_w = pack::detail::encode_rv_tile<pack::Engine::Packer0, pack::DataValid::Keep, false>(pack::RvTile {
-    .l1_addr_16b = 0x200u,
-    .src_row     = 16u,
-    .src_format  = DataFormat::Float32,
-    .dst_format  = DataFormat::Tf32,
-    .tile_size   = tdma::TileSize::Face8x16,
-});
+// Direct addressing does not preclude a post-increment.
+constexpr tdma::RvConfig tile_direct {
+    .src_format = DataFormat::Float32,
+    .dst_format = DataFormat::Tf32,
+    .tile_size  = tdma::TileSize::Face8x16,
+    .inc_src    = true,
+};
+constexpr auto rv_tile_w =
+    pack::detail::encode_rv_tile<pack::Engine::Packer0, pack::DataValid::Keep, tile_direct, false>({.l1_addr_16b = 0x200u, .src_row = 16u});
 static_assert(rv_tile_w.word0 == ((0x200u << 11u) | (16u << 1u)));
 static_assert(rv_tile_w.word1 == ((static_cast<std::uint32_t>(DataFormat::Float32) << 8u) | static_cast<std::uint32_t>(DataFormat::Tf32)));
-static_assert(rv_tile_w.word2 == ((2u << 20u) | 0u));
+static_assert(rv_tile_w.word2 == ((1u << 25u) | (2u << 20u) | 0u));
 
-constexpr pack::detail::RvWords rv_inc_w = pack::detail::encode_rv_tile<pack::Engine::Packer1, pack::DataValid::Clear, true>(pack::RvTile {
-    .l1_addr_16b = 0x100u,
-    .src_format  = DataFormat::Float16,
-    .dst_format  = DataFormat::Fp8P,
-    .tile_size   = tdma::TileSize::Face16x16,
-    .inc_src     = false,
-    .inc_dst     = true,
-});
+constexpr tdma::RvConfig tile_inc {
+    .src_format = DataFormat::Float16,
+    .dst_format = DataFormat::Fp8P,
+    .tile_size  = tdma::TileSize::Face16x16,
+    .inc_dst    = true,
+};
+constexpr auto rv_inc_w = pack::detail::encode_rv_tile<pack::Engine::Packer1, pack::DataValid::Clear, tile_inc, true>({.l1_addr_16b = 0x100u});
 static_assert(rv_inc_w.word0 == 1u);
 static_assert(rv_inc_w.word1 == ((static_cast<std::uint32_t>(DataFormat::Float16) << 8u) | static_cast<std::uint32_t>(DataFormat::Fp8P)));
 static_assert(rv_inc_w.word2 == ((1u << 26u) | (0u << 25u) | (1u << 24u) | (1u << 20u) | (0x100u << 2u) | 1u));
@@ -274,7 +321,7 @@ void probe()
 
 void probe()
 {
-    hal::pack::Packer1.rv_untilize<hal::pack::DataValid::Keep>({});
+    hal::pack::Packer1.rv_untilize<hal::pack::DataValid::Keep, hal::tdma::RvConfig {}>({});
 }
 
 //--- rv-packer1-untilize-inc.cpp
@@ -282,7 +329,58 @@ void probe()
 
 void probe()
 {
-    hal::pack::Packer1.rv_untilize_inc<hal::pack::DataValid::Keep>({});
+    hal::pack::Packer1.rv_untilize_inc<hal::pack::DataValid::Keep, hal::tdma::RvConfig {}>({});
+}
+
+//--- invalid-schedule.cpp
+#include "hal/pack.h"
+
+namespace tdma = hal::tdma;
+using namespace hal::pack;
+constexpr auto bd     = tdma::buffer_descriptor<3>;
+constexpr auto engine = Packer0;
+constexpr auto keep   = DataValid::Keep;
+
+void probe()
+{
+    engine.tile_inc<keep, Tile {.src_tile = 512u}>(bd);
+    (void)engine.operation().face_inc<keep, Face {.dst_face = 4u}>(bd);
+    engine.row_inc<keep, Row {.src_row = 16u}>(bd);
+    engine.stride<keep, StrideSrcRowMode::Increment, 64u>(bd);
+    (void)engine.operation().stride_inc<keep, StrideSrcRowMode::Offset, tdma::StrideTileStep::Step1, 1u>(bd);
+}
+
+//--- runtime-config.cpp
+#include "hal/pack.h"
+
+namespace tdma = hal::tdma;
+using namespace hal::pack;
+constexpr auto bd     = tdma::buffer_descriptor<3>;
+constexpr auto engine = Packer0;
+constexpr auto keep   = DataValid::Keep;
+
+void probe(tdma::BufferDescriptorId id, Tile inc, tdma::RegTileStep step, tdma::StrideTileStep stride_step, std::uint32_t rows)
+{
+    engine.tile<keep>(id);
+    (void)engine.operation().tile<keep>(id);
+    engine.tile_inc<keep>(bd, inc);
+    (void)engine.operation().tile_inc<keep>(bd, inc);
+    engine.face<keep, Face {}, step>(bd);
+    (void)engine.operation().row<keep, Row {}, step>(bd);
+    engine.row_inc<keep, Row {.src_row = rows}>(bd);
+    (void)engine.operation().face_inc<keep, Face {.dst_face = rows}>(bd);
+    engine.stride<keep, StrideSrcRowMode::Increment, rows>(bd);
+    (void)engine.operation().stride_inc<keep, StrideSrcRowMode::Offset, stride_step>(bd);
+}
+
+void probe_offsets(Face face_offset, Row row_offset)
+{
+    engine.face<keep>(bd, face_offset);
+    (void)engine.operation().face<keep>(bd, face_offset);
+    engine.row<keep>(bd, row_offset);
+    (void)engine.operation().row<keep>(bd, row_offset);
+    engine.face<keep, face_offset>(bd);
+    (void)engine.operation().row<keep, row_offset>(bd);
 }
 
 //--- bd-oob.cpp
@@ -290,7 +388,7 @@ void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.tile<hal::pack::DataValid::Clear>(static_cast<hal::tdma::BufferDescriptorId>(32u));
+    hal::pack::Packer0.tile<hal::pack::DataValid::Clear>(hal::tdma::buffer_descriptor<32>);
 }
 
 //--- tile-src-oob.cpp
@@ -314,7 +412,9 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer1.face<hal::pack::DataValid::Keep>(hal::tdma::buffer_descriptor<0>, {.src_face = 4u});
+    using namespace hal::pack;
+    Packer1.face<DataValid::Keep, Face {.src_face = 4u}>(hal::tdma::buffer_descriptor<0>);
+    (void)Packer1.operation().face<DataValid::Keep, Face {.dst_face = 4u}>(hal::tdma::buffer_descriptor<0>);
 }
 
 //--- face-src-step-oob.cpp
@@ -322,7 +422,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer1.face<hal::pack::DataValid::Keep>(hal::tdma::buffer_descriptor<0>, {.src_tile_inc = static_cast<hal::tdma::RegTileStep>(4u)});
+    hal::pack::Packer1.face<hal::pack::DataValid::Keep, hal::pack::Face {}, static_cast<hal::tdma::RegTileStep>(4u)>(hal::tdma::buffer_descriptor<0>);
 }
 
 //--- face-dst-step-oob.cpp
@@ -330,7 +430,8 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer1.face<hal::pack::DataValid::Keep>(hal::tdma::buffer_descriptor<0>, {.dst_tile_inc = static_cast<hal::tdma::L1TileStep>(8u)});
+    hal::pack::Packer1.face<hal::pack::DataValid::Keep, hal::pack::Face {}, hal::tdma::RegTileStep::Step0, static_cast<hal::tdma::L1TileStep>(8u)>(
+        hal::tdma::buffer_descriptor<0>);
 }
 
 //--- row-oob.cpp
@@ -338,7 +439,12 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer1.row<hal::pack::DataValid::Clear>(hal::tdma::buffer_descriptor<0>, {.dst_row = 16u});
+    using namespace hal::pack;
+    constexpr auto bd = hal::tdma::buffer_descriptor<0>;
+    Packer1.row<DataValid::Clear, Row {.src_row = 16u}>(bd);
+    Packer1.row<DataValid::Clear, Row {.dst_row = 16u}>(bd);
+    (void)Packer1.operation().row<DataValid::Clear, Row {.src_face = 4u}>(bd);
+    (void)Packer1.operation().row<DataValid::Clear, Row {.dst_face = 4u}>(bd);
 }
 
 //--- stride-row-oob.cpp
@@ -370,7 +476,8 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.stride_inc<hal::pack::DataValid::Clear>(hal::tdma::buffer_descriptor<0>, {.l1_tile_inc = static_cast<hal::tdma::StrideTileStep>(8u)});
+    hal::pack::Packer0.stride_inc<hal::pack::DataValid::Clear, hal::pack::StrideSrcRowMode::Offset, static_cast<hal::tdma::StrideTileStep>(8u)>(
+        hal::tdma::buffer_descriptor<0>);
 }
 
 //--- rv-src-row-oob.cpp
@@ -378,7 +485,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep>(hal::pack::RvTile {.src_row = 1024u});
+    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep, hal::tdma::RvConfig {}>({.src_row = 1024u});
 }
 
 //--- rv-l1-addr-oob.cpp
@@ -386,7 +493,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep>(hal::pack::RvTile {.l1_addr_16b = hal::tdma::RV_L1_ADDR_16B_MAX + 1u});
+    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep, hal::tdma::RvConfig {}>({.l1_addr_16b = hal::tdma::RV_L1_ADDR_16B_MAX + 1u});
 }
 
 //--- rv-l1-base-oob.cpp
@@ -394,7 +501,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_pack_inc<hal::pack::DataValid::Keep>(hal::pack::RvTile {.l1_addr_16b = hal::tdma::RV_L1_ADDR_16B_MAX + 1u});
+    hal::pack::Packer0.rv_pack_inc<hal::pack::DataValid::Keep, hal::tdma::RvConfig {}>({.l1_addr_16b = hal::tdma::RV_L1_ADDR_16B_MAX + 1u});
 }
 
 //--- rv-stride-oob.cpp
@@ -402,7 +509,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_untilize<hal::pack::DataValid::Keep>(hal::pack::RvUntilize {.untilize_stride = hal::tdma::RV_STRIDE_MAX + 1u});
+    hal::pack::Packer0.rv_untilize<hal::pack::DataValid::Keep, hal::tdma::RvConfig {}>({.untilize_stride = hal::tdma::RV_STRIDE_MAX + 1u});
 }
 
 //--- rv-inc-src-row.cpp
@@ -410,7 +517,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_pack_inc<hal::pack::DataValid::Keep>(hal::pack::RvTile {.src_row = 4u});
+    hal::pack::Packer0.rv_pack_inc<hal::pack::DataValid::Keep, hal::tdma::RvConfig {}>({.src_row = 4u});
 }
 
 //--- rv-untilize-inc-src-row.cpp
@@ -418,7 +525,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_untilize_inc<hal::pack::DataValid::Keep>(hal::pack::RvUntilize {.src_row = 4u});
+    hal::pack::Packer0.rv_untilize_inc<hal::pack::DataValid::Keep, hal::tdma::RvConfig {}>({.src_row = 4u});
 }
 
 //--- rv-fp16-to-fp32.cpp
@@ -426,7 +533,8 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep>(hal::pack::RvTile {.src_format = DataFormat::Float16_b, .dst_format = DataFormat::Float32});
+    constexpr auto config = hal::tdma::RvConfig {.src_format = DataFormat::Float16_b, .dst_format = DataFormat::Float32};
+    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep, config>({});
 }
 
 //--- rv-fp16-to-tf32.cpp
@@ -434,7 +542,8 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep>(hal::pack::RvTile {.src_format = DataFormat::Float16, .dst_format = DataFormat::Tf32});
+    constexpr auto config = hal::tdma::RvConfig {.src_format = DataFormat::Float16, .dst_format = DataFormat::Tf32};
+    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep, config>({});
 }
 
 //--- rv-tf32-src.cpp
@@ -442,7 +551,8 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep>(hal::pack::RvTile {.src_format = DataFormat::Tf32, .dst_format = DataFormat::Float16_b});
+    constexpr auto config = hal::tdma::RvConfig {.src_format = DataFormat::Tf32, .dst_format = DataFormat::Float16_b};
+    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep, config>({});
 }
 
 //--- rv-int16-to-int8.cpp
@@ -450,7 +560,8 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep>(hal::pack::RvTile {.src_format = DataFormat::Int16, .dst_format = DataFormat::Int8});
+    constexpr auto config = hal::tdma::RvConfig {.src_format = DataFormat::Int16, .dst_format = DataFormat::Int8};
+    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep, config>({});
 }
 
 //--- rv-int32-to-int16.cpp
@@ -458,7 +569,8 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep>(hal::pack::RvTile {.src_format = DataFormat::Int32, .dst_format = DataFormat::Int16});
+    constexpr auto config = hal::tdma::RvConfig {.src_format = DataFormat::Int32, .dst_format = DataFormat::Int16};
+    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep, config>({});
 }
 
 //--- rv-int8-to-uint8.cpp
@@ -466,7 +578,8 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep>(hal::pack::RvTile {.src_format = DataFormat::Int8, .dst_format = DataFormat::UInt8});
+    constexpr auto config = hal::tdma::RvConfig {.src_format = DataFormat::Int8, .dst_format = DataFormat::UInt8};
+    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep, config>({});
 }
 
 //--- rv-cross-domain.cpp
@@ -474,7 +587,8 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep>(hal::pack::RvTile {.src_format = DataFormat::Float32, .dst_format = DataFormat::Int32});
+    constexpr auto config = hal::tdma::RvConfig {.src_format = DataFormat::Float32, .dst_format = DataFormat::Int32};
+    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep, config>({});
 }
 
 //--- rv-uint16-dst.cpp
@@ -482,7 +596,8 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep>(hal::pack::RvTile {.src_format = DataFormat::Int32, .dst_format = DataFormat::UInt16});
+    constexpr auto config = hal::tdma::RvConfig {.src_format = DataFormat::Int32, .dst_format = DataFormat::UInt16};
+    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep, config>({});
 }
 
 //--- rv-mx-1x16.cpp
@@ -490,8 +605,9 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep>(
-        hal::pack::RvTile {.src_format = DataFormat::Float32, .dst_format = DataFormat::MxFp4, .tile_size = hal::tdma::TileSize::Face1x16});
+    constexpr auto config =
+        hal::tdma::RvConfig {.src_format = DataFormat::Float32, .dst_format = DataFormat::MxFp4, .tile_size = hal::tdma::TileSize::Face1x16};
+    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep, config>({});
 }
 
 //--- rv-bad-dst-fmt.cpp
@@ -499,5 +615,41 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep>(hal::pack::RvTile {.dst_format = DataFormat::Invalid});
+    constexpr auto config = hal::tdma::RvConfig {.dst_format = DataFormat::Invalid};
+    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep, config>({});
+}
+
+//--- rv-runtime.cpp
+#include "hal/pack.h"
+
+namespace pack = hal::pack;
+namespace tdma = hal::tdma;
+
+void probe(DataFormat src, DataFormat dst, tdma::TileSize size, bool inc_src, bool inc_dst, bool transform)
+{
+    pack::Packer0.rv_pack<pack::DataValid::Keep, tdma::RvConfig {.src_format = src}>({});
+    pack::Packer0.rv_untilize<pack::DataValid::Keep, tdma::RvConfig {.dst_format = dst}>({});
+    pack::Packer1.rv_pack_inc<pack::DataValid::Keep, tdma::RvConfig {.tile_size = size}>({});
+    pack::detail::encode_rv_tile<pack::Engine::Packer0, pack::DataValid::Keep, tdma::RvConfig {.inc_src = inc_src}, true>({});
+    pack::detail::encode_rv_untilize<pack::Engine::Packer0, pack::DataValid::Keep, tdma::RvConfig {.inc_dst = inc_dst}, false>({});
+    pack::detail::encode_rv_common<pack::Engine::Packer0, pack::DataValid::Keep, tdma::RvConfig {}, transform, false>(0u, 0u, 0u, 0u);
+    pack::Packer0.rv_untilize_inc<pack::DataValid::Keep>({.src_format = src, .dst_format = dst, .inc_dst = inc_dst});
+}
+
+//--- rv-bad-size.cpp
+#include "hal/pack.h"
+
+void probe()
+{
+    constexpr auto config = hal::tdma::RvConfig {.tile_size = static_cast<hal::tdma::TileSize>(6u)};
+    hal::pack::Packer0.rv_pack<hal::pack::DataValid::Keep, config>({});
+}
+
+//--- rv-untilize-size.cpp
+#include "hal/pack.h"
+
+void probe()
+{
+    constexpr auto config = hal::tdma::RvConfig {.tile_size = hal::tdma::TileSize::Face16x16};
+    hal::pack::Packer0.rv_untilize_inc<hal::pack::DataValid::Keep, config>({});
 }

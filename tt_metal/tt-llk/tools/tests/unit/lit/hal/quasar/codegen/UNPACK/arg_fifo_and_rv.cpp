@@ -38,8 +38,8 @@ namespace unp  = hal::unpack;
 extern "C" __attribute__((noinline, used)) bool arg_fifo_ops(const std::uint32_t tile, const std::uint32_t l1_addr)
 {
     unp::Unpacker0.arg_fifo().push(unp::IndexOverride {.tile = tile, .face = 2u, .row = 5u});
-    unp::Unpacker0.arg_fifo().push(unp::AddressOverride {.l1_addr_16b = l1_addr, .format = DataFormat::Float16_b});
-    unp::Unpacker1.arg_fifo().push_raw(0x12345678u);
+    unp::Unpacker0.arg_fifo().push(unp::AddressOverride<DataFormat::Float16_b> {.l1_addr_16b = l1_addr});
+    unp::Unpacker1.arg_fifo().push(unp::IndexOverride {.tile = 0x78u});
     unp::Unpacker2.arg_fifo().clear();
     return unp::Unpacker0.arg_fifo().is_empty();
 }
@@ -48,7 +48,7 @@ extern "C" __attribute__((noinline, used)) bool reference_arg_fifo_ops(const std
 {
     *reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0 + 0x30u) = (5u << 10u) | (2u << 8u) | tile;
     *reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0 + 0x30u) = (static_cast<std::uint32_t>(DataFormat::Float16_b) << 20u) | l1_addr;
-    *reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE1 + 0x30u) = 0x12345678u;
+    *reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE1 + 0x30u) = 0x78u;
     *reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE2 + 0x80u) = 0u;
     return (*reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0 + 0x80u) & 1u) != 0u;
 }
@@ -69,13 +69,8 @@ extern "C" __attribute__((noinline, used)) std::uintptr_t reference_arg_fifo_vec
 // -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void rv_unpack_tile(const std::uint32_t tile_addr, const std::uint32_t dst_row)
 {
-    unp::Unpacker0.rv_unpack<unp::DataValid::Set>(unp::RvTile {
-        .l1_addr_16b = tile_addr,
-        .dst_row     = dst_row,
-        .src_format  = DataFormat::Float16_b,
-        .dst_format  = DataFormat::Float16_b,
-        .tile_size   = tdma::TileSize::Tile32x32,
-    });
+    constexpr auto config = tdma::RvConfig {.src_format = DataFormat::Float16_b, .dst_format = DataFormat::Float16_b, .tile_size = tdma::TileSize::Tile32x32};
+    unp::Unpacker0.rv_unpack<unp::DataValid::Set, config>({.l1_addr_16b = tile_addr, .dst_row = dst_row});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_rv_unpack_tile(const std::uint32_t tile_addr, const std::uint32_t dst_row)
@@ -88,14 +83,13 @@ extern "C" __attribute__((noinline, used)) void reference_rv_unpack_tile(const s
 
 extern "C" __attribute__((noinline, used)) void rv_unpack_inc_mode(const std::uint32_t base_addr)
 {
-    unp::Unpacker2.rv_unpack_inc<unp::DataValid::Set>(unp::RvTile {
-        .l1_addr_16b = base_addr,
-        .src_format  = DataFormat::Float32,
-        .dst_format  = DataFormat::Float32,
-        .tile_size   = tdma::TileSize::Face16x16,
-        .inc_src     = true,
-        .inc_dst     = false,
-    });
+    constexpr tdma::RvConfig config {
+        .src_format = DataFormat::Float32,
+        .dst_format = DataFormat::Float32,
+        .tile_size  = tdma::TileSize::Face16x16,
+        .inc_src    = true,
+    };
+    unp::Unpacker2.rv_unpack_inc<unp::DataValid::Set, config>({.l1_addr_16b = base_addr});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_rv_unpack_inc_mode(const std::uint32_t base_addr)
@@ -106,22 +100,16 @@ extern "C" __attribute__((noinline, used)) void reference_rv_unpack_inc_mode(con
     asm volatile("ttrv_unpacr %0, %1, %2" : : "r"(word0), "r"(word1), "r"(word2));
 }
 
-extern "C" __attribute__((noinline, used)) void rv_unpack_tilize(const std::uint32_t base_addr, const std::uint32_t stride)
+extern "C" __attribute__((noinline, used)) void rv_unpack_tilize(const std::uint32_t base_addr, const std::uint32_t offset, const std::uint32_t stride)
 {
-    unp::Unpacker0.to_dest().rv_tilize_inc<unp::DataValid::Keep>(unp::RvTilize {
-        .l1_base_addr_16b = base_addr,
-        .l1_row_offset    = 0u,
-        .src_format       = DataFormat::Float16_b,
-        .dst_format       = DataFormat::Float16_b,
-        .tilize_stride    = stride,
-        .inc_src          = true,
-        .inc_dst          = true,
-    });
+    constexpr tdma::RvConfig config {.inc_src = true, .inc_dst = true};
+    unp::Unpacker0.to_dest().rv_tilize_inc<unp::DataValid::Keep, config>({.l1_base_addr_16b = base_addr, .l1_row_offset = offset, .tilize_stride = stride});
 }
 
-extern "C" __attribute__((noinline, used)) void reference_rv_unpack_tilize(const std::uint32_t base_addr, const std::uint32_t stride)
+extern "C" __attribute__((noinline, used)) void reference_rv_unpack_tilize(
+    const std::uint32_t base_addr, const std::uint32_t offset, const std::uint32_t stride)
 {
-    const std::uint32_t word0 = 0u;
+    const std::uint32_t word0 = offset << 11u;
     const std::uint32_t word1 = (stride << 16u) | (static_cast<std::uint32_t>(DataFormat::Float16_b) << 8u) | static_cast<std::uint32_t>(DataFormat::Float16_b);
     const std::uint32_t word2 = (1u << 26u) | (1u << 25u) | (1u << 24u) | (1u << 23u) | (base_addr << 2u) | 3u;
     asm volatile("ttrv_unpacr %0, %1, %2" : : "r"(word0), "r"(word1), "r"(word2));
@@ -139,13 +127,12 @@ namespace unp  = hal::unpack;
 extern "C" __attribute__((noinline, used)) void assert_valid_constants()
 {
     unp::Unpacker0.arg_fifo().push(unp::IndexOverride {.tile = 255u, .face = 3u, .row = 15u});
-    unp::Unpacker1.arg_fifo().push(unp::AddressOverride {.l1_addr_16b = tdma::L1_ADDR_16B_MAX, .format = DataFormat::UInt4});
-    unp::Unpacker1.rv_tilize<unp::DataValid::Set>(unp::RvTilize {
+    unp::Unpacker1.arg_fifo().push(unp::AddressOverride<DataFormat::UInt4> {.l1_addr_16b = tdma::L1_ADDR_16B_MAX});
+    constexpr auto config = tdma::RvConfig {.src_format = DataFormat::MxFp4, .dst_format = DataFormat::MxFp4_2x_B};
+    unp::Unpacker1.rv_tilize<unp::DataValid::Set, config>({
         .l1_base_addr_16b = tdma::L1_ADDR_16B_MAX,
         .l1_row_offset    = tdma::RV_L1_ROW_OFFSET_MAX,
         .dst_row          = tdma::RV_REG_ROW_MAX,
-        .src_format       = DataFormat::MxFp4,
-        .dst_format       = DataFormat::MxFp4_2x_B,
         .tilize_stride    = tdma::RV_STRIDE_MAX,
     });
 }
@@ -157,9 +144,16 @@ extern "C" __attribute__((noinline, used)) void checked_arg_fifo_index(const std
     unp::Unpacker0.arg_fifo().push(unp::IndexOverride {.tile = tile});
 }
 
+// ASSERT-LABEL: <checked_arg_fifo_address>:
+// ASSERT: ebreak
+extern "C" __attribute__((noinline, used)) void checked_arg_fifo_address(const std::uint32_t addr)
+{
+    unp::Unpacker0.arg_fifo().push(unp::AddressOverride<DataFormat::Float16_b> {.l1_addr_16b = addr});
+}
+
 // ASSERT-LABEL: <checked_rv_unpack>:
 // ASSERT: ebreak
 extern "C" __attribute__((noinline, used)) void checked_rv_unpack(const std::uint32_t dst_row)
 {
-    unp::Unpacker0.rv_unpack<unp::DataValid::Keep>(unp::RvTile {.dst_row = dst_row});
+    unp::Unpacker0.rv_unpack<unp::DataValid::Keep, tdma::RvConfig {}>({.dst_row = dst_row});
 }

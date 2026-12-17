@@ -6,11 +6,12 @@
 // RUN: %split-file %s %t
 //
 // Positive constexpr bit-level encoding parity across all 4 opcodes, 8 targets, Handle<Target>, broadcast handles, and 4 fields:
-// RUN: %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/positive.cpp
+// RUN: %{quasar_tensix_diagnose} %{quasar_unpack_thread} -O0 -UENABLE_LLK_ASSERT %t/positive.cpp
 //
-// Forged enum rejections (static_assert):
-// RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/forged-target.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_TARGET
-// RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/forged-field.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_FIELD
+// Fixed targets and fields, both when issuing and when encoding:
+// RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} -O0 -UENABLE_LLK_ASSERT %t/forged-target.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_TARGET
+// RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} -O0 -UENABLE_LLK_ASSERT %t/forged-field.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_FIELD
+// RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} -O0 -UENABLE_LLK_ASSERT %t/nonconstant.cpp 2>&1 | FileCheck %s --check-prefix=NONCONSTANT
 //
 // Value width bounds (18-bit Tile, 11-bit Face/Row/All):
 // RUN: not %{quasar_tensix_compile} %{quasar_unpack_thread} -UENABLE_LLK_ASSERT -c %t/set-tile-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
@@ -25,6 +26,9 @@
 
 // INVALID_TARGET: error: static assertion failed: TDMA counter Target must be in [Unpacker0, All]
 // INVALID_FIELD: error: static assertion failed: TDMA counter Field must be Tile, Face, Row, or All
+// NONCONSTANT: error: 'target' is not a constant expression
+// NONCONSTANT: error: 'src' is not a constant expression
+// NONCONSTANT: error: 'dst' is not a constant expression
 // COMPILE_TIME_REQUIRE: error: call to '{{.*}}fail_compile_time{{.*}}' declared with attribute error: HAL requirement violated by a compile-time constant
 // CONSTEXPR_SET_OOB: in 'constexpr' expansion of 'hal::detail::require({{.*}}"TDMA counter SET value exceeds hardware counter width (18b for Tile, 11b for Face/Row/All)"))'
 // CONSTEXPR_SET_OOB: error: '__builtin_trap()' is not a constant expression
@@ -56,10 +60,10 @@ constexpr std::uint32_t expected_word(const std::uint32_t opcode, const std::uin
 
 static_assert(counters::TILE_IDX_MAX == 0x3ffffu);
 static_assert(counters::FACE_ROW_IDX_MAX == 0x7ffu);
-static_assert(counters::max_set_value(Fld::Tile) == 0x3ffffu);
-static_assert(counters::max_set_value(Fld::Face) == 0x7ffu);
-static_assert(counters::max_set_value(Fld::Row) == 0x7ffu);
-static_assert(counters::max_set_value(Fld::All) == 0x7ffu);
+static_assert(counters::max_set_value<Fld::Tile>() == 0x3ffffu);
+static_assert(counters::max_set_value<Fld::Face>() == 0x7ffu);
+static_assert(counters::max_set_value<Fld::Row>() == 0x7ffu);
+static_assert(counters::max_set_value<Fld::All>() == 0x7ffu);
 
 // Zero-size Handle<Target> & broadcast handle properties.
 static_assert(sizeof(counters::handle<Tgt::Unpacker0>) == 1u);
@@ -104,6 +108,18 @@ void probe()
 void probe()
 {
     hal::tdma::counters::handle<hal::tdma::counters::Target::Unpacker0>.set_src<static_cast<hal::tdma::counters::Field>(4)>(0u);
+}
+
+//--- nonconstant.cpp
+#include "hal/tdma/counters.h"
+
+namespace counters = hal::tdma::counters;
+
+void probe(counters::Target target, counters::Field src, counters::Field dst, std::uint32_t value)
+{
+    counters::handle<target>.set_src(value);
+    counters::AllUnpackers.set_src<src>(value);
+    (void)counters::AllPackers.operation().set_dst<dst>(value);
 }
 
 //--- set-tile-oob.cpp

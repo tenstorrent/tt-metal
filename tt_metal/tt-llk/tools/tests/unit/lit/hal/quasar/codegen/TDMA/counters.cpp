@@ -101,6 +101,24 @@ extern "C" __attribute__((noinline, used)) void reference_inc_dec_runtime(const 
     TT_INC_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, 3 /*Packer0*/, (0u - rewind) & 0x3ffffu);
 }
 
+extern "C" __attribute__((noinline, used)) void loop_tile_indices(const std::uint32_t start, const std::uint32_t count)
+{
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        counters::handle<Tgt::Packer0>.set_src(i);
+        hal::run(counters::handle<Tgt::Packer0>.operation().set_dst(start + i));
+    }
+}
+
+extern "C" __attribute__((noinline, used)) void reference_loop_tile_indices(const std::uint32_t start, const std::uint32_t count)
+{
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        TT_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, 3 /*Packer0*/, i);
+        TT_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, 3 /*Packer0*/, start + i);
+    }
+}
+
 // Encoded counter operations compose directly into MOP Template 1 bodies.
 extern "C" __attribute__((noinline, used)) void program_mop_with_counters()
 {

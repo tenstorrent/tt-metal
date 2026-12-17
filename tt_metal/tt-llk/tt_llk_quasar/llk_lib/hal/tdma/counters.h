@@ -20,6 +20,7 @@
  * broadcast targets (`AllUnpackers`, `AllPackers`, `All`). Access per-engine counters via
  * `hal::unpack::Unpacker{0,1,2}.counters()` / `hal::pack::Packer{0,1}.counters()`, broadcast groups
  * via @ref AllUnpackers / @ref AllPackers / @ref All, or any @ref Target via @ref handle<Target>.
+ * Target and field are fixed per instruction. Values and deltas may follow live tile-loop indices.
  *
  * Hardware counter widths and encoding constraints:
  * - @ref Field::Tile: 18-bit unsigned wrapping counter (`0..TILE_IDX_MAX`).
@@ -96,11 +97,12 @@ constexpr bool is_valid(const Field field)
 
 } // namespace detail
 
-/** @brief Maximum value accepted by SET for @p field (`0x3ffff` for Tile, `0x7ff` otherwise). */
-constexpr std::uint32_t max_set_value(const Field field)
+/** @brief Maximum value accepted by SET for @p F (`0x3ffff` for Tile, `0x7ff` otherwise). */
+template <Field F>
+constexpr std::uint32_t max_set_value()
 {
-    hal::detail::require(detail::is_valid(field), "TDMA counter Field must be Tile, Face, Row, or All");
-    return field == Field::Tile ? TILE_IDX_MAX : FACE_ROW_IDX_MAX;
+    static_assert(detail::is_valid(F), "TDMA counter Field must be Tile, Face, Row, or All");
+    return F == Field::Tile ? TILE_IDX_MAX : FACE_ROW_IDX_MAX;
 }
 
 namespace detail
@@ -110,8 +112,7 @@ template <Channel Ch, Target Tgt, Field F>
 inline constexpr __attribute__((always_inline)) hal::Operation encode_set(const std::uint32_t value)
 {
     static_assert(is_valid(Tgt), "TDMA counter Target must be in [Unpacker0, All]");
-    static_assert(is_valid(F), "TDMA counter Field must be Tile, Face, Row, or All");
-    constexpr std::uint32_t limit = max_set_value(F);
+    constexpr std::uint32_t limit = max_set_value<F>();
     hal::detail::require(value <= limit, "TDMA counter SET value exceeds hardware counter width (18b for Tile, 11b for Face/Row/All)");
 
     constexpr std::uint32_t field_bits  = hal::to_underlying(F);
