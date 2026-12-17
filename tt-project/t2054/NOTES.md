@@ -123,3 +123,35 @@ Luma lines are read on raw clips; the serving host corrects them for users.
   says 'CPU rescore due', run its printed `ttp detach` command, then `bash tt-project/t2054/after2054.sh off` again.
   A failed step: run it alone (NEXT list above). Then step 4 above, and the hand-off (result.json `message`: per arm
   seconds beside lines, verdict, nothing landed or the commit; row 1 of task 2053's table is in the base, no open cut).
+- 23:20 PST 12-16 (run 8331), RESULTS READ. Job 408 (tag j1-1, yyz2-c21u08 broker, 423 s, rc 0); reads all rc 0 (23:00 PST).
+  Label of every seconds row: NOT CLEAN as a whole (QUIET row `load_start=4.16 load_end=6.30 aiclk=1350-1350MHz/x32
+  wait_s=33 clips=15 clean_clips=6`; host load1 6.0-11.1 over the clips; 0 program-cache misses on timed clips).
+  As served here 13.500 s clip (n 6, 13.453-13.564) against 13.415-13.446 s of task 2040 on this box (+0.05-0.09 s);
+  decode 1.198 s against 1.197 s.
+  - `off`: decode 1.107 s, saving 0.092 s a clip (per pair 0.076-0.099; decode device part 0.528 -> 0.535, the rest is
+    host side). Whole clip 13.236 s, but that 0.264 s is not the lever: `srv` ran first for each picture and paid the
+    picture encode (vae_encode 0.292 s against 0.041 s) because the pipeline keeps picture rows and prompt encodes
+    (`_keyframe_reuse`, `_prompt_reuse`, pipeline_minimax_h3.py:2079-2092, 2783-2790) and the driver's `_forget` clears
+    them only before untimed clips. Denoise equal on all arms (11.54-11.62 s). The honest number is the decode section.
+    Reconcile: srv 0.353+0.292+5.355+6.200+0.013+0.064+1.198+0.024 = 13.500; off 0.415+0.041+5.360+6.208+0.013+0.065+
+    1.107+0.028 = 13.236.
+  - `off` fine-text line (frames 24-106, seeds 42 / 43 / 44): text flicker x1.027 / x1.030 / x1.012 (bar 1.03) held;
+    LEAVES FLICKER x1.023 / x1.023 / x1.023 (bar 1.005) MISSED on all three seeds (srv 1.1167 / 1.0010 / 0.8596 ->
+    off 1.1427 / 1.0238 / 0.8792; repeat noise 0.0000); sharpness x1.024 / x1.023 / x1.027 held; luma +0.12 / +0.12 /
+    +0.10 held. Frames 24-242: the same (leaves x1.036 / x1.025 / x1.014).
+  - `off` lines 1-8 (judge-off.txt): all held, not final (VBench background_consistency 0.9756 against bar 0.9741 and
+    motion_smoothness 0.9936 against 0.9933 are within 0.002, CPU rescore due; NOT run: the verdict cannot change).
+    Background off/srv 0.998 / 0.988 / 1.005; flicker +0.009 / +0.010 / +0.010; head shift +0.07 / +0.08 / +0.08;
+    last frame +0.05 / +0.10 / +0.12 dB; loudness 0.00 LU; first pass 43.2-43.4 dB.
+  - VERDICT `off`: closed by the fine-text line (leaves flicker, 3 of 3 seeds), steer 22:35: no second try, no 10-at-once
+    job, NOTHING LANDS. No code changed on this branch (notes and drivers only -> no_push).
+  - `ov64` (rows only): decode 1.397 s -> overlap 32 is worth 0.199 s a clip, already in the 13.45 s base (row 1 of
+    task 2053's table is no open cut). Seam line on what is served (32 against 64): widest border step 2.255 / 1.611 /
+    1.940 grey levels (bar 2.0: seed 42 over, column edge 207|208); column bands' mean over median 2.12 / 2.01 / 2.23
+    (bar 2.0: over on 3 seeds); row bands 1.09-1.10 held; 32 against 64 43.3-43.6 dB. LOOK at 2x and 8x contrast at the
+    three widest places (read/seam/seam-s42-1.png, seam-s42-2.png, seam-s44-1.png): no seam line visible in either arm
+    (the step at seed 42's edge 207 sits on the wall / window edge of the scene, the same in both arms).
+    judge-ov64: 64 has slightly lower detail than 32 at frames 0-24 (rows only, no verdict).
+  - Housekeeping: staged folder on yyz2-c21u08 removed (23 M), ledger 11366 closed; box hours booked (408: 423 s,
+    411: 194 s, 412: 121 s). Outputs stay in /home/smarton/fasth3/data/t2054/{out/j1,read,box}.
+- DONE. Nothing left to run.
