@@ -52,6 +52,10 @@ struct WeightLayout {
     // ISR-7: the compute's Dst accumulates in fp32 (default); false = the caller's compute_kernel_config asked for
     // fp32_dest_acc_en=False (tt's model configs): a bf16 Dst and bf16 partials for a bf16 output (hw::dst_fp32)
     bool dst_fp32 = true;
+    // CLK task 2 (DESIGN §2.47): the caller's compute_kernel_config asked math_approx_mode=False: a fused activation runs
+    // tt-metal's fp32-accurate SFPU forms (hw::act_variant exact), not form H. A layout copy (automatmul_layout_numerics)
+    // with its own plans; not in content_hash (the program hash has the activation's form bits, epi.act p2)
+    bool act_exact = false;
     uint32_t num_devices = 1;  // devices the weight is on (an in-place interleaved weight on one die reads tile by tile)
     // NAT: a DRAM-interleaved weight read tile by tile through its TensorAccessor in natural column order (no strips):
     // ceil(N / 32) % 8 != 0 (a column's tiles change bank from one K row to the next), or stored [N, K] (trb: read

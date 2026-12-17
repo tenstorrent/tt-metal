@@ -71,14 +71,18 @@ struct Automatmul2DChunk {
     uint32_t bq = 0;            // NAT round 3: the batched mode: batches per core (0: not batched)
     uint32_t bg = 1;            // ... batch groups (cores: Nt / pcn columns x bg groups)
     uint32_t bl1 = 0;           // NWT-3: the batched mode's L1 variant flags (mm2d_program.hpp BL1_*; 0: none)
+    // R2D (DESIGN 2.49): an in-place interleaved weight (WeightLayout::out_perm) read in natural column order, tile by
+    // tile through its TensorAccessor (the il read), so each writer's columns are consecutive output columns (no
+    // AMM_OUT_PERM_WB scatter over an L1-sharded output's shard cores). Only with out_perm; planned behind 2D_NATW.
+    bool natw = false;
 
     static constexpr auto attribute_names = std::forward_as_tuple(
         "Mt", "Nt", "mt0", "nt0", "ibw", "sub_h", "sub_w", "rem", "pcm", "pcn", "l1acc", "read_ahead", "cb_budget",
-        "in0_amm", "tr", "nob", "nobw", "bq", "bg", "bl1");
+        "in0_amm", "tr", "nob", "nobw", "bq", "bg", "bl1", "natw");
     auto attribute_values() const {
         return std::forward_as_tuple(
             Mt, Nt, mt0, nt0, ibw, sub_h, sub_w, rem, pcm, pcn, l1acc, read_ahead, cb_budget, in0_amm, tr, nob, nobw,
-            bq, bg, bl1);
+            bq, bg, bl1, natw);
     }
 };
 

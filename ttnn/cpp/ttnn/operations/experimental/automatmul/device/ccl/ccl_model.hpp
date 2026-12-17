@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "../automatmul_weight_layout.hpp"
+#include "../model/clock.hpp"
 #include "../model/cost2d.hpp"
 #include "../model/cost_bands.hpp"
 #include "../model/noc.hpp"
@@ -140,9 +141,11 @@ struct Placement {
     std::vector<PlaceRow> table;
 };
 // exclude: (place, noc) pairs never chosen (no debug hooks in the C++ op)
+// f_ghz: the AICLK the Ethernet streams' link rates are taken at: F_MAX, or the pinned clock (CLK, DESIGN §2.47)
 Placement choose_workers(
     const RingGeo& g, const cost::Geometry& geo, std::pair<uint32_t, uint32_t> used, uint32_t L, const LoopCosts& lc,
-    const std::vector<std::pair<std::string, int>>& exclude = {}, double loop_us = XRD_LOOP_US, double f_ghz = 1.35);
+    const std::vector<std::pair<std::string, int>>& exclude = {}, double loop_us = XRD_LOOP_US,
+    double f_ghz = clk::price_clock());
 
 // the 2D plans of the fused programs (_ccl.plan_2d; the weight's epilogue in epi, cb_room None)
 struct Plan2D {

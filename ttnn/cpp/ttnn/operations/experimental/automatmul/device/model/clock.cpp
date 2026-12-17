@@ -82,6 +82,41 @@ Contour& current() {
 
 const Contour& tdp() { return current(); }
 
+// CLK (DESIGN §2.47): the pinned clock (GHz; 0: none) and whether every die in use is pinned. Read on every clock()
+// call: relaxed atomics (set_pin also bumps the generation the cached curves are keyed on)
+namespace {
+std::atomic<double> g_pin_f{0.0};
+std::atomic<bool> g_pin_all{true};
+}  // namespace
+
+void set_pin(std::optional<Pin> p) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_pin_all.store(p ? p->all : true, std::memory_order_relaxed);
+    g_pin_f.store(p ? p->f : 0.0, std::memory_order_relaxed);
+    g_gen.fetch_add(1);
+}
+
+std::optional<Pin> pin() {
+    const double f = g_pin_f.load(std::memory_order_relaxed);
+    if (f <= 0.0) {
+        return std::nullopt;
+    }
+    return Pin{f, g_pin_all.load(std::memory_order_relaxed)};
+}
+
+std::optional<double> flat_pin() {
+    const double f = g_pin_f.load(std::memory_order_relaxed);
+    if (f <= 0.0 || !g_pin_all.load(std::memory_order_relaxed)) {
+        return std::nullopt;
+    }
+    return f;
+}
+
+double price_clock() {
+    const double f = g_pin_f.load(std::memory_order_relaxed);
+    return f > 0.0 ? f : F_MAX;
+}
+
 void use_contour(const Contour& c) {
     std::lock_guard<std::mutex> lock(g_mu);
     for (const auto& [k, v] : c) {
@@ -137,7 +172,22 @@ const std::vector<Point>& contour_pts(const std::string& dtype, const std::strin
 }
 }  // namespace
 
+namespace {
+double contour_clock(const std::string& dtype, const std::string& fid, double gcyc, bool dst16);
+}  // namespace
+
+// CLK: a pinned clock replaces the contour (every die pinned) or caps it (the slowest die: some die not pinned)
 double clock(const std::string& dtype, const std::string& fid, double gcyc, bool dst16) {
+    const double pf = g_pin_f.load(std::memory_order_relaxed);
+    if (pf > 0.0 && g_pin_all.load(std::memory_order_relaxed)) {
+        return pf;
+    }
+    const double f = contour_clock(dtype, fid, gcyc, dst16);
+    return pf > 0.0 ? std::min(pf, f) : f;
+}
+
+namespace {
+double contour_clock(const std::string& dtype, const std::string& fid, double gcyc, bool dst16) {
     const auto& pts = contour_pts(dtype, fid, dst16);
     const double f0 = pts[0].first, g0 = pts[0].second;
     // Below the lowest probe point (32 cores): F_MAX up to half its activity, then linear to the point. PROVENANCE
@@ -158,7 +208,7 @@ double clock(const std::string& dtype, const std::string& fid, double gcyc, bool
     const auto [a1, b1] = pts[pts.size() - 1];
     return std::max(F_MIN, a1 + (a1 - a0) * (gcyc - b1) / (b1 - b0));
 }
-
+}  // namespace
 
 uint64_t contour_generation() { return g_gen.load(); }
 
@@ -183,7 +233,52 @@ const Curve& curve_cached(const std::string& dtype, const std::string& fid, bool
     return memo.back().c;
 }
 
+namespace {
+// CLK: the contour's curve capped at the pinned clock pf (some die not pinned): each piece's line min(pf, a + b G)
+// split where it crosses pf (a piece floored at F_MIN stays floored: pf >= F_MIN). Capping a non-increasing curve at a
+// constant keeps it non-increasing, so the curve stays monotone where it was.
+Curve cap_curve(const Curve& c, double pf) {
+    Curve out;
+    out.monotone = c.monotone;
+    for (const auto& p : c.pieces) {
+        auto above = [&](double G) { return p.a + p.b * G > pf; };
+        if (p.b == 0.0) {
+            out.pieces.push_back(p.a > pf ? Curve::Piece{p.g0, p.g1, pf, 0.0, false} : p);
+            continue;
+        }
+        const double gx = (pf - p.a) / p.b;  // where the line meets pf
+        if (gx <= p.g0 || gx >= p.g1) {      // no crossing inside the piece: all above or all below
+            const double gm = std::isfinite(p.g0) ? (std::isfinite(p.g1) ? 0.5 * (p.g0 + p.g1) : p.g0 + 1.0)
+                                                  : (std::isfinite(p.g1) ? p.g1 - 1.0 : 0.0);
+            out.pieces.push_back(above(gm) ? Curve::Piece{p.g0, p.g1, pf, 0.0, false} : p);
+            continue;
+        }
+        const bool first_above = p.b < 0.0;  // a falling line is above pf before gx
+        Curve::Piece lo_part = p, hi_part = p;
+        lo_part.g1 = gx;
+        hi_part.g0 = gx;
+        if (first_above) {
+            lo_part = Curve::Piece{p.g0, gx, pf, 0.0, false};
+        } else {
+            hi_part = Curve::Piece{gx, p.g1, pf, 0.0, false};
+        }
+        out.pieces.push_back(lo_part);
+        out.pieces.push_back(hi_part);
+    }
+    return out;
+}
+}  // namespace
+
 Curve curve(const std::string& dtype, const std::string& fid, bool dst16) {
+    if (const auto p = pin()) {
+        if (p->all) {  // CLK: one flat piece (fixed_clock returns it at once)
+            Curve c;
+            c.monotone = true;
+            c.pieces.push_back({-std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), p->f,
+                                0.0, false});
+            return c;
+        }
+    }
     Curve c;
     const auto& pts = contour_pts(dtype, fid, dst16);
     c.monotone = clock_monotone(dtype, fid, dst16);
@@ -205,6 +300,9 @@ Curve curve(const std::string& dtype, const std::string& fid, bool dst16) {
     const auto [a1, q1] = pts[pts.size() - 1];
     const double b = (a1 - a0) / (q1 - q0);
     c.pieces.push_back({q1, std::numeric_limits<double>::infinity(), a1 - b * q1, b, true});
+    if (const auto p = pin()) {  // CLK: some die not pinned: the contour capped at the pin
+        return cap_curve(c, p->f);
+    }
     return c;
 }
 

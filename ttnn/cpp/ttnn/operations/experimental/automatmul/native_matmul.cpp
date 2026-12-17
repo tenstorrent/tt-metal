@@ -31,6 +31,7 @@
 #include "device/amm_lock_scheme.hpp"
 #include "device/bands/bands_program.hpp"
 #include "device/model/call_path.hpp"
+#include "device/model/clock.hpp"
 #include "device/l1s/l1s_geometry.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
@@ -49,8 +50,9 @@ struct Entry {
 // (M, th, tile width, in L1, out L1, in sharded, out sharded, activation, output dtype, plan, the preallocated output's
 // shape / dtype / tile ("" when allocated by the call): FIX-5; input dtype (NAT); a fused bias and its dtype (NAT);
 // the L1-sharded output's geometry (ISR-5))
+// (+ NAT-4: transpose_a; + CLK: the pinned clock in GHz, 0 when none, and whether every die is pinned)
 using Key = std::tuple<uint32_t, uint32_t, uint32_t, bool, bool, bool, bool, std::string, uint8_t, std::string, std::string,
-                       uint8_t, bool, uint8_t, std::string, bool, bool>;  // (+ NAT-4: transpose_a; FAB: the fabric bit)
+                       uint8_t, bool, uint8_t, std::string, bool, bool, double, bool>;  // (FAB: the fabric bit; CLK: the pin)
 struct Last {
     std::shared_ptr<const Entry> e;
     uint32_t M = 0, th = 32;
@@ -284,6 +286,7 @@ std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
         k.bq = c.bq;  // NAT round 3: the batched mode
         k.bg = c.bg;
         k.bl1 = c.bl1;  // NWT-3
+        k.natw = c.natw;  // R2D: the in-place weight read in natural column order
         chunks.push_back(k);
     }
     return chunks;
@@ -534,7 +537,7 @@ Tensor matmul(
         out_sig += std::to_string(int(output->dtype())) + "," + std::to_string(ot.get_height());
     }
     cost::CostEpi epi;
-    epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
+    epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt, layout->act_exact);
     epi.odt = odt;
     epi.idt = idt;
     epi.bias = bias.has_value();
@@ -568,8 +571,11 @@ Tensor matmul(
     // no transposed 2D / swapped BANDS) and part of the plan key
     const bool fab = fabric_enabled(a.device());
     const prim::FabricScope fab_scope(fab);
+    // CLK (DESIGN §2.47): the pinned clock the plan is priced at (amm.set_clock / AMM_AICLK_MHZ): a new pin re-plans
+    const auto pin = prim::clk::pin();
     const Key key{Mp, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), uint8_t(odt),
-                  force.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig, tra, fab};
+                  force.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig, tra, fab,
+                  pin ? pin->f : 0.0, pin ? pin->all : true};
     auto plan_timed = [&]() {
         const auto t0 = std::chrono::steady_clock::now();
         auto en = std::make_shared<const Entry>(

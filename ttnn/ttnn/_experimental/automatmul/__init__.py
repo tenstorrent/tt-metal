@@ -59,7 +59,7 @@ if _N is not None and _debug._CUR:
 
 __all__ = ["prepare_weight", "matmul", "linear", "AutoMatmulWeight", "input_tile_height", "prepare_mlp", "mlp",
            "MLPWeight", "prepare_ag_weight", "prepare_rs_weight", "all_gather_matmul", "matmul_reduce_scatter",
-           "CollectiveWeight", "warmup", "reserve", "release", "stats", "last_info"]
+           "CollectiveWeight", "warmup", "reserve", "release", "stats", "last_info", "set_clock", "clock"]
 
 KDIR = os.environ.get("AMM_KERNEL_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 _DTYPES = (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b)
@@ -266,15 +266,22 @@ class AutoMatmulWeight:
     def with_dst(self, dst_fp32):
         """ISR-7: this weight with the Dst accumulation format a caller's compute_kernel_config asks for (fp32_dest_acc_en):
         the same device tensor, a layout copy with its own plans (cached on the weight)."""
-        if dst_fp32 == self.layout.dst_fp32:
+        return self.with_numerics(dst_fp32, self.layout.act_exact)
+
+    def with_numerics(self, dst_fp32, act_exact):
+        """ISR-7 + CLK task 2: this weight with the numerics a caller's compute_kernel_config asks for: fp32_dest_acc_en
+        (dst_fp32) and math_approx_mode=False (act_exact: tt-metal's fp32-accurate activation forms). The same device
+        tensor, a layout copy with its own plans (cached on the weight)."""
+        dst_fp32, act_exact = bool(dst_fp32), bool(act_exact)
+        if dst_fp32 == self.layout.dst_fp32 and act_exact == self.layout.act_exact:
             return self
         cache = self.__dict__.setdefault("_dst_copies", {})
-        w = cache.get(dst_fp32)
+        w = cache.get((dst_fp32, act_exact))
         if w is None:
             w = copy.copy(self)
-            w.layout = _op().automatmul_layout_dst(self.layout, bool(dst_fp32))
+            w.layout = _op().automatmul_layout_numerics(self.layout, dst_fp32, act_exact)
             w.__dict__.pop("_dst_copies", None)
-            cache[dst_fp32] = w
+            cache[(dst_fp32, act_exact)] = w
         w.W = self.W
         return w
 
@@ -420,7 +427,8 @@ def prepare_weight(device, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi"
                              "mesh_shard_dim instead")
         if any(d != 1 for d in list(weight.shape)[:-2]):
             raise ValueError(f"weight must be [1, 1, K, N] or [K, N], got {list(weight.shape)}: a batched second "
-                             "operand is ttnn.matmul's")
+                             "operand is not a prepared weight: pass it to amm.matmul(a, w_batched) as it is (DRAM "
+                             "interleaved / height-sharded by batch or L1 interleaved, read in place)")
         host = ttnn.to_torch(weight).reshape(weight.shape[-2], weight.shape[-1])
         wdt = weight.dtype if (weight.dtype in _DTYPES or weight.dtype == ttnn.float32) else dtype
         return prepare_weight(device, host, dtype=wdt, math_fidelity=math_fidelity, transpose_b=transpose_b)
@@ -665,10 +673,12 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
     math_fidelity / compute_kernel_config.math_fidelity: a plain ttnn weight's fidelity (default HiFi2, as
        ttnn.linear); a prepared weight's must match. compute_kernel_config.fp32_dest_acc_en (ISR-7): False runs a bf16
        Dst and bf16 partials (the caller's accuracy choice, as tt-metal; a float32 output keeps the fp32 Dst); without
-       a config the Dst is fp32. packer_l1_acc, math_approx_mode, dst_full_sync_en: accepted and ignored. A bf16 (or
-       bf8 / bf4) output runs automatmul's form-H SFPU code for silu, sigmoid, gelu, gelu_tanh and swiglu (within 1 bf16
-       ulp of fp32-accurate) whatever math_approx_mode says. K is accumulated in automatmul's own K blocks: results are
-       not bit-exact with ttnn but are as accurate or more against fp32 (README "Numerics").
+       a config the Dst is fp32. compute_kernel_config.math_approx_mode (CLK, DESIGN.md §2.47): False runs tt-metal's
+       fp32-accurate SFPU forms for a fused activation (as ttnn.linear with that config); True, or no config, runs
+       automatmul's form-H code for silu, sigmoid, gelu, gelu_tanh and swiglu on a bf16 (or bf8 / bf4) output (within 1
+       bf16 ulp of fp32-accurate: at least as accurate as tt-metal's approximate forms, and as its accurate ones within
+       that ulp). packer_l1_acc, dst_full_sync_en: accepted and ignored. K is accumulated in automatmul's own K blocks:
+       results are not bit-exact with ttnn but are as accurate or more against fp32 (README "Numerics").
     program_config: on the whole grid, fused_activation and untilize_out (a row-major output: to_layout after the
        call) are used; the tuning fields (blocking, subblocks, per_core_*, num_workers_per_dram_bank, hop_cores, ...)
        are ignored, as automatmul plans the grid and blocking itself. USE: a config whose
@@ -768,9 +778,12 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
     if math_fidelity is not None and ckc_fid is not None and _fid_name(math_fidelity) != ckc_fid:
         raise ValueError(f"math_fidelity={math_fidelity} and compute_kernel_config.math_fidelity={ckc_fid} differ")
     fidelity = math_fidelity if math_fidelity is not None else ckc_fid
-    dst_fp32 = True
+    dst_fp32, act_exact = True, False
     if compute_kernel_config is not None:  # ISR-7: the caller's Dst accumulation format
         dst_fp32 = bool(getattr(compute_kernel_config, "fp32_dest_acc_en", True))
+        # CLK task 2: math_approx_mode=False -> tt-metal's fp32-accurate activation forms (form H otherwise); only a
+        # call with a fused activation gets its own layout copy (without one the programs are the same)
+        act_exact = activation is not None and not bool(getattr(compute_kernel_config, "math_approx_mode", True))
     raw = isinstance(w, ttnn.Tensor)
     t_raw = w
     if raw:
@@ -783,8 +796,8 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         if bool(transpose_b) != w.transposed:
             raise ValueError(f"transpose_b={bool(transpose_b)} but w was prepared with transpose_b={w.transposed}")
     w0 = w
-    if not dst_fp32:
-        w = w.with_dst(False)
+    if not dst_fp32 or act_exact:
+        w = w.with_numerics(dst_fp32, act_exact)
     py_io = []
     a_in, sliced = a, None
     try:
@@ -936,6 +949,23 @@ def stats(device=None):
     if device is not None:
         s.update({f"store_{k}": v for k, v in _op().automatmul_argtab_stats(device).items()})
     return s
+
+
+def set_clock(device, mhz):
+    """CLK: plan this device's calls for a pinned AICLK of mhz MHz (800..1350; ValueError outside), or None to clear the
+    pin. For a model run with the clock forced (e.g. prefill under tt_umd's arc_msg 0x33): the planner prices every
+    candidate at that clock instead of the TDP contour's (DESIGN.md §2.47). Precedence: this call, then the
+    AMM_AICLK_MHZ environment variable (read when the device is first seen), then the contour. Plans re-derive (the pin
+    is part of the plan-cache key). It does not change the device's clock."""
+    _op().automatmul_set_clock(device, None if mhz is None else float(mhz))
+
+
+def clock(device):
+    """CLK: the clock the planner uses for this device: {"pin_mhz": MHz or None, "source": "amm.set_clock" |
+    "AMM_AICLK_MHZ" | "contour", "model_pin_mhz": the process model's pin (the lowest over the devices seen),
+    "model_all_pinned": every seen device pinned (else the pin caps the contour: the slowest die)}."""
+    _op().automatmul_new_device(device)
+    return dict(_op().automatmul_clock(device))
 
 
 # ------------------------------------------------------------------------------------------------ fused decode MLP
