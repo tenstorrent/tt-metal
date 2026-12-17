@@ -5,10 +5,12 @@
 #include "whole_padding_tiles.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <optional>
 
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
+#include "ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp"
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -109,10 +111,21 @@ Tensor mask_on_input_grid(const Tensor& mask, const Tensor& input_arg, const Ten
                 ends[i] = std::min(ends[i], static_cast<int32_t>(*extent));
             }
         }
-        if (std::equal(ends.begin(), ends.end(), shape.cbegin())) {
-            return mask;
+        const Tensor trimmed =
+            std::equal(ends.begin(), ends.end(), shape.cbegin()) ? mask : ttnn::slice(mask, begins, ends, steps);
+        // Softmax tilizes a row-major mask to its padded width with -inf past its logical width. A mask padded past
+        // its logical width is tilized here to the rebuilt input's width instead, with the same fill.
+        const auto& trimmed_logical = trimmed.logical_shape();
+        const auto& trimmed_padded = trimmed.padded_shape();
+        if (trimmed_padded[-1] != trimmed_logical[-1] && static_cast<int32_t>(trimmed_padded[-1]) != width &&
+            static_cast<int32_t>(trimmed_logical[-1]) <= width) {
+            auto target = trimmed_padded;
+            target[-1] = width;
+            target[-2] = tt::round_up(trimmed_padded[-2], trimmed.tensor_spec().tile().get_height());
+            return ttnn::tilize_with_val_padding(
+                trimmed, target, -std::numeric_limits<float>::infinity(), trimmed.memory_config());
         }
-        return ttnn::slice(mask, begins, ends, steps);
+        return trimmed;
     }
     if (mask.layout() != tt::tt_metal::Layout::TILE) {
         return mask;

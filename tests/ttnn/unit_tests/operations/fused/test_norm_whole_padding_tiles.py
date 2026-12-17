@@ -346,3 +346,22 @@ def test_scale_mask_softmax_surplus_mask_batches_are_trimmed(device, layout):
         ttnn.scale_mask_softmax(_padded(device, torch_input, [2, 1, 32, 96]), scale=0.5, mask=make(torch_mask))
     )
     assert_equal(expected, result)
+
+
+def test_scale_mask_softmax_explicitly_padded_row_major_mask(device):
+    """A row-major mask logical [1, 1, 1, 80] padded to the input's padded width 128 is tilized to the rebuilt input's
+    width 96, with -inf past its logical width as softmax would fill it."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 32, 96]).bfloat16()
+    torch_mask = torch.where(torch.rand([1, 1, 1, 128]) < 0.3, -1e4, 0.0).bfloat16()
+    host_mask = ttnn.reshape(
+        ttnn.from_torch(torch_mask, layout=ttnn.ROW_MAJOR_LAYOUT), ttnn.Shape([1, 1, 1, 80]), ttnn.Shape([1, 1, 1, 128])
+    )
+    mask = ttnn.to_device(host_mask, device)
+    assert list(mask.shape) == [1, 1, 1, 80] and list(mask.padded_shape) == [1, 1, 1, 128]
+
+    plain = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    expected_mask = _neg_inf_padded_mask(device, torch_mask[..., :80], [1, 1, 32, 96])
+    expected = ttnn.to_torch(ttnn.scale_mask_softmax(plain, scale=0.5, mask=expected_mask))
+    result = ttnn.to_torch(ttnn.scale_mask_softmax(_padded(device, torch_input, [1, 1, 32, 128]), scale=0.5, mask=mask))
+    assert_equal(expected, result)
