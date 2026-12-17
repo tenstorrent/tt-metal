@@ -101,11 +101,25 @@ AutomatmulCollectiveWeight automatmul_prepare_ag_swiglu_weight(
 AutomatmulCollectiveWeight automatmul_prepare_rs_weight(
     tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
     const std::string& fidelity, std::optional<uint32_t> cluster_axis = std::nullopt);
+// GCL2 (DESIGN.md 2.52): a ttnn weight read in place (its natural K order): the layout only; each call passes the
+// tensor as w_tensor
+AutomatmulCollectiveWeight automatmul_wrap_ag_weight(
+    const Tensor& w, const std::string& fidelity, uint32_t kbw = 0, std::optional<uint32_t> cluster_axis = std::nullopt,
+    bool swiglu = false);
+AutomatmulCollectiveWeight automatmul_wrap_rs_weight(
+    const Tensor& w, const std::string& fidelity, std::optional<uint32_t> cluster_axis = std::nullopt);
 Tensor automatmul_all_gather_matmul(
     const Tensor& x, const AutomatmulCollectiveWeight& w, const std::optional<std::string>& activation,
-    const std::optional<std::string>& path, const std::string& kernel_dir);
+    const std::optional<std::string>& path, const std::string& kernel_dir,
+    const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
+    const std::optional<Tensor>& bias = std::nullopt, const std::optional<Tensor>& output_tensor = std::nullopt,
+    const std::optional<Tensor>& gather_buffer = std::nullopt, const std::optional<Tensor>& w_tensor = std::nullopt);
 Tensor automatmul_matmul_reduce_scatter(
     const Tensor& x, const AutomatmulCollectiveWeight& w, const std::optional<std::string>& path,
-    const std::string& kernel_dir);
+    const std::string& kernel_dir, const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
+    const std::optional<Tensor>& bias = std::nullopt, const std::optional<Tensor>& output_tensor = std::nullopt,
+    const std::optional<Tensor>& gather_buffer = std::nullopt, const std::optional<Tensor>& w_tensor = std::nullopt);
 
 }  // namespace ttnn::operations::experimental

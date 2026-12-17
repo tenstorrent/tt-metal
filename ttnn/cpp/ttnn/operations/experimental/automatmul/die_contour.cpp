@@ -372,7 +372,8 @@ std::pair<std::optional<std::string>, bool> new_device(tt::tt_metal::distributed
             } else if (c) {
                 src = "the die's cache record " + clk::cache_path(*key);
             } else {
-                const bool rejected = key && std::filesystem::exists(clk::cache_path(*key));
+                std::error_code ec;  // CALFIX: never throws (a path the filesystem refuses is not a record)
+                const bool rejected = key && std::filesystem::exists(clk::cache_path(*key), ec);
                 c = default_contour(tdp);  // GLX: a Galaxy chip's site cap
                 src = c ? "the measured Galaxy default for its TDP" : "the default contour (die qb2-120-p03t08)";
                 if (rejected) {

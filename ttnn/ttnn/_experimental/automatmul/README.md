@@ -76,7 +76,6 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
 
 | call | error | instead |
 |---|---|---|
-| a batched second operand L1-sharded by batch (attention P·V's V, HEIGHT / BLOCK_SHARDED) | ValueError: `a batched second operand L1-sharded by batch ([..., B, K, N], e.g. attention's V HEIGHT_SHARDED) is refused for now (NWT-3, DESIGN 2.43: 1.36x tt-metal's reuse program on P V, exabox 286156); keep it L1 interleaved or in DRAM, or use ttnn.matmul` | L1 interleaved or DRAM; refused until it is at or below tt-metal (DESIGN §2.43 NWT-3) |
 | `amm.sparse_matmul` with `core_grid` (ttnn.sparse_matmul refuses it with the program config it requires), `prefetcher_pipes`, or the indexed bias with input tiles below 32 rows (`global_cb` is accepted and ignored, as ttnn.sparse_matmul ignores it) | ValueError naming it (`fallback=True` runs `ttnn.sparse_matmul`) | `fallback=True`, or ttnn.sparse_matmul |
 | `core_grid` | ValueError: `automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. ...` | a rectangular `sub_device_id`, or ttnn.matmul |
 | `program_config` with `compute_with_storage_grid_size` smaller than the device's worker grid (tt_transformers' 8 x 8 on 11 x 10) | ValueError: `automatmul: program_config.compute_with_storage_grid_size (x, y) is smaller than the device's X x Y worker grid: ...` (not checked with a `sub_device_id`) | drop the config, give it the whole grid, or pass a `sub_device_id` |
@@ -102,8 +101,8 @@ place; not a strip weight from torch). It never catches the trace-capture refusa
 not tt-metal's interleaved or DRAM-sharded weight layout: each of the 8 DRAM channels holds 4 column strips, each
 stored as one contiguous K-major byte range (`HEIGHT_SHARDED` `[8 * T * 32, 32]` tensor). Columns are dealt to the
 strips channel-interleaved (strip 0 of every channel, then strip 1, ...), so adjacent columns come from different
-channels. Convert from torch through `prepare_weight` only. `mlp()` and the fused collectives keep their own narrower
-checks ("Fused collectives" below; SUPPORT_MATRIX.md).
+channels. Convert from torch through `prepare_weight` only. `mlp()` keeps its own narrower checks (SUPPORT_MATRIX.md); the
+fused collectives take what tt-metal's fused ops take ("Fused collectives").
 
 ## Using it in a ttnn model
 
@@ -272,7 +271,42 @@ automatmul's programs are built to stay clear of the Blackhole DRAM hangs on rec
   The contour is the pointwise minimum over every device opened in the process; opening a new one clears the cached
   plans.
 * **Inspecting a decision.** `w.plan(M, th=32, io="dram" | "l1")` returns the pick and the priced candidates;
-  `w.last_info` says what the last call ran; `amm.stats(device)` gives the planning counters and the store.
+  `w.last_info` says what the last call ran (with its price terms, "Stats, price terms and plan files");
+  `amm.stats(device)` gives the planning counters and the store.
+
+## Benchmarking: burst and sustained times (the QB2 / Galaxy power limiter)
+
+A Blackhole die runs under its firmware's power limiter: AICLK is lowered until the die's power stays under its TDP
+(125 W QB2 p300c, 75-190 W Galaxy chips). That shapes every timing of a compute-heavy call (DESIGN.md §0.1 items 4-6,
+§1.8):
+
+* **Burst vs sustained.** After about 2 s idle a die starts near the 1.35 GHz cap and the limiter takes 75-110 ms to
+  pull the clock down to its equilibrium. A single call, a short loop or the first window after a pause measures this
+  *burst* clock; a model running continuously sees the *sustained* clock, which for a TDP-limited call is lower. The
+  two can rank configurations differently.
+* **Phase lock.** Sustained times of TDP-limited calls lock to the firmware's DVFS loop: a replayed call's time lands
+  on k x T, T the loop step (83.0-83.5 us; the QB2's TDP loop is 1.0008 ms), instead of the kernel's own time. A
+  sustained number within 0.12 % of k x T (k >= 2) measures the loop, not the kernel.
+* **Data-dependent power.** Power, and so the sustained clock, depends on the values: all-zero operands never throttle,
+  uniform random inputs run about 7 % faster clocks than randn, real activations differ again.
+* **What the planner assumes.** Each candidate is priced at the equilibrium clock its own busy-core count and
+  precision sustain under the die's TDP (the contour, "Performance model"), at randn-like power, continuous (not
+  locked to the loop's steps), and not at the burst clock. A pinned clock (`amm.set_clock`) replaces the contour.
+
+How to benchmark automatmul (or any matmul) on these parts:
+
+1. Use data like the model's (at least randn x 0.5 activations and weight / sqrt(K)), never zeros.
+2. Time **sustained**: a traced loop of the call (10 calls per trace), about 1 s of load first, then the median of
+   5 windows of 0.2 s (calls under 60 us at M <= 32: 0.3 s + 3 x 0.1 s).
+3. Time **burst** separately: one 0.2 s window after 2 s idle, if the model's calls come in bursts (decode after a
+   pause, interactive use).
+4. Flag sustained times within 0.12 % of k x T (T from the run's own times) as locked; decide a comparison with a
+   locked side by its burst times.
+5. Compare against tt-metal on the same die in a separate process (automatmul's argument-table store and prepared
+   weights stay in L1 and can make tt's large-CB configs fail in the same process), back to back; dies differ by up
+   to 11 % at 110 cores.
+
+The release comparison contract (DESIGN.md §0.1) is this protocol.
 
 ## Numerics
 
@@ -309,26 +343,146 @@ Not logged (still silent):
 
 | behaviour | where to see it |
 |---|---|
-| a re-plan after a CB clash with the caller's L1 | `amm.stats()["replanned"]` |
-| a conversion route taken | `w.last_info["io"]` |
 | `program_config` blocking fields, `packer_l1_acc`, `dst_full_sync_en` ignored | this README |
 | a plan evicted from the per-weight LRU | `amm.stats()["evicted"]` |
 
-## Fused collectives
+## Stats, price terms and plan files
 
-`amm.all_gather_matmul(x, w, activation=None, path=None)` and `amm.matmul_reduce_scatter(x, w, path=None)` fuse the
-tensor-parallel collective into the matmul (DESIGN.md §2.23). Limits:
+**Logged** (USE2, DESIGN.md §2.51), besides the list above:
 
-* x must be bf16 in TILE layout with 32x32 tiles (ValueError otherwise), shaped `[1, 1, S, K']` per die with S a
-  multiple of 32 (RuntimeError otherwise). An x not in DRAM interleaved is copied to DRAM first. The output is DRAM
-  interleaved bf16; there are no memory_config, dtype or bias arguments and no persistent output.
-* Weights are prepared from torch only: `prepare_ag_weight(mesh, ...)` / `prepare_rs_weight(mesh, ...)`.
-* The signatures differ from tt-metal's `all_gather_minimal_matmul_async` / `matmul_reduce_scatter_async`, so these
-  are not drop-ins for those calls.
-* Any group of either axis of a 2D mesh: QB2's (1, 4), and a Galaxy 8 x 4 on axis 0 (the 8-die columns) or axis 1
-  (the 4-die rows). Pass `cluster_axis` to the prepare call. Each group runs as a ring where the fabric closes it
-  (FABRIC_1D_RING) or as a line (FABRIC_1D); `_ccl.topology(mesh, axis)` says which. The kernels use the 1D fabric only
-  (no 2D fabric configs), and on a line the reduce-scatter runs the split path (automatmul + tt-metal's reduce-scatter).
+* log_info once per device, at its first call: the argument-table store held per worker core and the plan-cache
+  bound per weight;
+* log_info once per kind and process, when a conversion route runs (one ttnn op before or after the call: a retile,
+  a typecast, a sharded-to-interleaved copy, a bias added after the call, a slice for `in0_column_offset`, an
+  activation run after the call); `last_info()["io"]` lists every call's;
+* log_warning when a call is planned again because the caller's L1 tensors grew into the circular-buffer room it was
+  planned in (`amm.stats()["replanned"]`).
+
+**The CB room check.** A plan's circular buffers never exceed the L1 room it was planned in (the room below the lowest
+L1 buffer, less an output the call allocates). When a launch fails, automatmul asks tt-metal's allocator for the room
+now: if it shrank below the plan's, the call is planned again for the room left and launched once more; otherwise the
+error propagates unchanged. No error message is parsed.
+
+**`amm.stats(device=None, w=None)`** returns:
+
+| key | meaning |
+|---|---|
+| calls, planned, replanned, imported | matmul calls; call signatures planned; planned again after a CB room loss; served by an imported plan |
+| plan_ns, plan_max_ns | host time spent planning (sum, largest one) |
+| evicted, plan_cache_max | signatures dropped by the per-weight LRU; its bound (256 per weight) |
+| store_bytes_per_core, store_l1_bytes_total | with a device: the argument-table store held on each worker core, and on the whole device (cores x dies) |
+| store_used_bytes_per_core, store_max_bytes_per_core, store_chunks | used, largest held, chunks |
+| store_writes, store_write_ns, store_refused_n13, store_refused_full | table writes and their host time; refused growths |
+| store_converted, store_kept_store, store_kept_unwrappable, store_release_epoch | kernels moved to tables / kept on per-core args; `release()` count |
+| last | with a weight: `last_info(w)` |
+
+**`last_info(w)["terms"]`** is the price of the plan that ran, as its model reports it (us unless noted); `t_us` is
+the price. By mode:
+
+* BANDS: `clk` (GHz), `t_bank` (the busiest DRAM bank's read time), `t_link`, `act_end`, `w_end` (last weight block
+  in), `comp_end`, `t_w`, `wr_delay`, `end`, `busy_cyc` (busy core-cycles, the TDP activity), `cores`, `dram_bytes`,
+  `noc_bytes`;
+* 2D: `f` (GHz), `rho` (in0 read duty), `fill` (block 0's critical path), `compute`, `exp_in0` / `exp_in1` (compute's
+  waits on the in0 / in1 chains), `out_tail`, `busy`, `period`, `cores`, `nb`, `disp` / `replay10` (dispatch); several
+  chunks report `chunk<i>.<term>`;
+* 1D: `f`, `fill`, `compute`, `reload`, `blk_c`, `blk_in0_rd`, `blk_in0_mc`, `blk_in1_rd`, `exp_in0`, `exp_in1`,
+  `out_w`, `out_tail`, `cyc`, `busy`, `cores`, `nb`, `disp` / `replay10`;
+* ROWS: `clk`, `busy_cyc`, `dram_bytes`, `noc_bytes`, `act_max`, `act_med`, `t_w`, `t_ch`, `comp_max`, `t_out`;
+* GATHER, the fused MLP and a conversion route's outer call: none (`{}`).
+
+**Errors.** Every check of user input raises `ValueError` (C++ `std::invalid_argument`) or `TypeError` and names the
+fix: shapes, dtypes, layouts, placements, devices (operands on different devices), forced plans that leave no program,
+weight preparation (K not a multiple of 32, a SwiGLU pair of odd tiles, a host weight of the wrong size, a per-device
+list of the wrong length), unsupported hardware, a signature first seen inside a trace capture. A `RuntimeError` is an
+internal invariant or the launch check's hang-safety refusal ("Hang safety"), never a user-input check. The fused
+collectives' checks: "Fused collectives".
+
+**Plan files: skip first-call planning in a deployment.** Planning a call signature takes ~6 ms median (up to ~100 ms)
+of host time on its first call. A deployment can plan once and load the plans:
+
+```python
+# once, on a machine like the deployment's (same tree, firmware, TDP / Galaxy setup, AMM_* switches)
+for w, Ms, kw in model_calls:                 # every weight with the Ms and keyword arguments its calls use
+    amm.warmup(w, Ms, **kw)                   # plans, places tables, builds and compiles each signature
+amm.export_plans("plans.json", device)
+
+# deployment: after opening every device, before the first call
+amm.import_plans("plans.json", device)        # ValueError if the identity differs (nothing is read then)
+for w, Ms, kw in model_calls:                 # still warm up before a trace capture: programs are built per process
+    amm.warmup(w, Ms, **kw)                   # (now without planning: amm.stats()["imported"] counts the signatures)
+```
+
+* `warmup(w, Ms, input_dtype=, input_memory_config=, input_tile=, **matmul_kwargs)` runs one call per M on a zero
+  input with the model's keyword arguments (bias, activation, dtype, memory_config, transpose_a, ...): it plans the
+  signature, places its argument tables, builds and compiles its programs and any conversion op, so the same calls
+  inside a trace capture only replay. Plans are shared per whole input tile; programs are per exact M: warm the Ms
+  the trace runs.
+* A file holds JSON: a format version, the planning identity (the tree it was built from, the firmware bundle, the
+  grid, the Galaxy settings, a fingerprint of the clock contour in use, the debug hooks and the `AMM_*` switches other
+  than paths), and one entry per signature keyed by the weight layout's fingerprint and the call key. One file serves
+  every weight of a layout (shape, dtype, fidelity, placement), on any die of the same kind: planning is
+  harvest-free (HRV2, DESIGN.md §2.53), so a layout carries the column model, not its die's harvested columns.
+* `import_plans` refuses a file whose format version or any identity field differs (ValueError listing the fields),
+  reading nothing. A debug hook, a newly opened device or a pinned clock afterwards drops the imported plans
+  (planned again). A signature not in the file is planned as usual; an imported plan whose CB room the caller's L1
+  no longer leaves is planned again (the room check above).
+
+**Memory footprint.**
+
+* L1: the argument-table store, 16 KB per worker core from the first `prepare_weight` / wrap on a device, growing to
+  at most 64 KB per core ("L1 used by the op outside its programs" above): `amm.stats(device)["store_bytes_per_core"]`
+  and `["store_l1_bytes_total"]`. `amm.reserve(device, kb)` sizes it before the model's L1 tensors exist;
+  `amm.release(device)` frees it. Programs' circular buffers use the room below the lowest L1 buffer at their first
+  call (released after each program like any op's).
+* `release` and traces: a captured trace replays its programs with the table addresses they had. Release
+  (`ttnn.release_trace`) every trace holding an automatmul call, then `amm.release(device)`; later calls rebuild
+  their programs with new tables (the release epoch is in the program-cache key); warm up and capture again.
+  `release` is refused inside a capture and on a device that ran a fused collective.
+* DRAM: a weight prepared from torch holds its own strip copy (the tiled weight's bytes, columns padded to whole
+  tiles); a ttnn weight read in place costs nothing. A conversion route allocates its one converted copy for the
+  call's duration. The fused collectives keep persistent gather / scatter buffers per mesh and shape.
+
+## Fused collectives (all-gather + matmul, matmul + reduce-scatter)
+
+Two collectives with the matmul fused in, on one axis of a mesh (QB2's (1, 4) ring; a Galaxy's 8 x 4 mesh on either
+axis, ring or line as the fabric connects each group). GCL2 (2026-12-17, DESIGN.md §2.52): they take what tt-metal's
+fused ops take, under tt-metal's own signatures, so a model swaps the call:
+
+```python
+amm = ttnn.experimental.automatmul   # (ttnn._experimental.automatmul)
+# was: ttnn.experimental.all_gather_minimal_matmul_async(x, w, ...)[0]
+y = amm.all_gather_minimal_matmul_async(x, w, multi_device_global_semaphore=sems, num_links=2, cluster_axis=0,
+                                        memory_config=mc, dtype=ttnn.bfloat16, compute_kernel_config=ckc,
+                                        persistent_output_buffer=gather_buf, fuse_swiglu=False, bias_tensor=b)[0]
+# was: ttnn.experimental.minimal_matmul_strided_reduce_scatter_async(x, w, 3, sems, offset, ...)
+mm, rs = amm.minimal_matmul_strided_reduce_scatter_async(x, w, 3, sems, offset, cluster_axis=0, bias=b,
+                                                         compute_kernel_config=ckc, dtype=ttnn.bfloat16)
+# also amm.all_gather_matmul_async (-> [ag, mm]) and amm.matmul_reduce_scatter_async (-> [mm, rs])
+# automatmul's own calls (priced path choice, prepared weights too):
+y = amm.all_gather_matmul(x, w, cluster_axis=0, dtype=ttnn.bfloat16, memory_config=mc, bias=b)
+z = amm.matmul_reduce_scatter(x, w_rs, cluster_axis=0)
+```
+
+* **Weights** are the same ttnn tensors tt-metal's ops read, read in place: per die [K, N'] for the all-gather (K the
+  gathered width; tt-metal's fuse_swiglu tile-pair layout with `fuse_swiglu=True` / `swiglu=True`), [K_r, N] for the
+  reduce-scatter; bf16 / bf8_b / bf4_b / fp32, DRAM interleaved or DRAM width-sharded. No torch-side preparation. The
+  torch-prepared weights (`prepare_ag_weight` / `prepare_rs_weight`) still work with `all_gather_matmul` /
+  `matmul_reduce_scatter`.
+* **x**: [..., S, K'] per die (leading dims fold into M), S a multiple of 32, bf16 / bf8_b / bf4_b (gathered as they
+  are: a bf8 x halves the gathered bytes) or fp32 (gathered by ttnn.all_gather); any placement (DRAM interleaved is
+  read in place, others are copied there first).
+* **Options**: `dtype` (default x's, as tt-metal), `memory_config` (DRAM / L1 interleaved native, sharded converted),
+  `bias` / `bias_tensor` (per die [..., 1, N']; the reduce-scatter adds each die's to its partial, as tt-metal), a
+  persistent output (written in place), the gather buffer (`persistent_output_buffer`), `fused_activation`,
+  `fuse_swiglu`, `chunks` / `chunk_sizes` and the addcmul ternary (the last two converted: one ttnn op after).
+* **Ignored** (automatmul places its own workers on the fabric the mesh has): semaphores, links, workers, buffers per
+  channel, core offsets, configs, topology, force_transpose. **Refused** (ValueError): FSDP weight gathers,
+  transpose_a / b, sub-devices and core grids, SwiGLU with a bias, a two-tensor reduce-scatter input.
+* **Paths**: the all-gather prices its fused program against the split (its own gather, then automatmul on the full
+  grid) per call shape. The reduce-scatter's fused programs serve bf16 x and output, DRAM interleaved, a prepared
+  weight, no bias; any other call runs automatmul's matmul then tt-metal's reduce_scatter_minimal_async (the tt-metal
+  signatures always do: they return the matmul's output too). Open the mesh with FABRIC_1D or FABRIC_1D_RING; under a
+  2D fabric config both collectives run tt-metal's collectives around automatmul's matmul.
 * After a fused collective ran on a device, `amm.release(device)` is refused.
 
 ## Environment switches
@@ -344,9 +498,8 @@ Nothing needs setting. The user-relevant switches:
 | `AMM_KERNEL_DIR=<dir>` | read the kernel sources from this directory instead of the package's `kernels/` (part of every program-cache key); read at import |
 | `AMM_DEBUG="NAME=value,..."` | experiment hooks (`_debug.py`); never needed for speed or correctness; read at import |
 
-The other `AMM_*` switches (`AMM_1D*`, `AMM_2D_FORCE`, `AMM_2D_OUT_LINKS`, `AMM_BATCHED`, `AMM_BL1`, `AMM_GLX_WLAT`,
-`AMM_NWT3`) are experiment switches: they force or exclude choices the planner already prices, or lift a refusal for
-device rounds. They are described where they are read (`_debug.py`, DESIGN.md). Those read when a signature is planned
+The other `AMM_*` switches (`AMM_1D*`, `AMM_2D_FORCE`, `AMM_2D_OUT_LINKS`, `AMM_BATCHED`, `AMM_BL1`,
+`AMM_GLX_WLAT`) are experiment switches: they force or exclude choices the planner already prices. They are described where they are read (`_debug.py`, DESIGN.md). Those read when a signature is planned
 need `amm._debug.reset_caches()` after a change inside a running process.
 ## Weight layout: strips or tt-metal's DRAM-sharded weight
 
@@ -944,7 +1097,8 @@ has 12 x 10 = 120 workers (p300c 11 x 10); the planner uses the grid the device 
   axis; 1: the eight 4-die rows). Weights: one per rank (the same on every group) or one per mesh die (row-major); x
   per die [1, 1, S, K / n] (gather) or [1, 1, S, K_r] (reduce-scatter). Every group of the axis runs at once, as a ring
   where the fabric connects its ends (FABRIC_1D_RING on a torus-cabled Galaxy) or as a line (FABRIC_1D); the kernels
-  use the 1D fabric, so open the mesh with FABRIC_1D or FABRIC_1D_RING. `_ccl.topology(mesh, axis)` says which. On a
-  line the reduce-scatter runs the split path (automatmul + tt-metal's reduce-scatter). DESIGN.md §2.23.
+  use the 1D fabric, so open the mesh with FABRIC_1D or FABRIC_1D_RING (under a 2D config: tt-metal's collectives
+  around automatmul's matmul). `_ccl.topology(mesh, axis)` says which. On a line the reduce-scatter runs the split
+  path (automatmul + tt-metal's reduce-scatter). DESIGN.md §2.23, §2.52 ("Fused collectives" above).
 * **Versus tt-metal main** (the strongest tt config per point, same chip, DESIGN.md §0.1; 35 shape-precisions x 10 M,
   exabox 75 W chips: geomean automatmul / tt 0.857 over 643 pairs, 13 tt wins with their mechanisms): see DESIGN.md §2.21.
