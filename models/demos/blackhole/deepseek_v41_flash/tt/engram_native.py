@@ -22,6 +22,7 @@ the numpy classes (one log line), unless DSV41_ENGRAM_NATIVE_JIT=1 (dev trees, o
 ctypes releases the GIL for the calls.
 
     DSV41_ENGRAM_NATIVE=1          use it (default 0: the stock FastRows path)
+    DSV41_ENGRAM_NATIVE_SWITCH=f   a file whose first byte switches the flag at run time (in-boot served A/B)
     DSV41_ENGRAM_NATIVE_LIB=path   the library to load instead of the shipped one
     DSV41_ENGRAM_NATIVE_JIT=1      build the library at first use when no matching one is found (default 0)
     DSV41_ENGRAM_NATIVE_THREADS=N  rows split over N threads inside the call (default 1: the round thread only)
@@ -386,8 +387,27 @@ class NativeNgramHash(hostopt.FastNgramHash):
         return out
 
 
+_SW = {"t": 0.0, "v": None}
+
+
 def on():
-    """DSV41_ENGRAM_NATIVE=1, read per call (the round A/B harness switches it between arms of one process)."""
+    """DSV41_ENGRAM_NATIVE=1, read per call (the round A/B harness switches it between arms of one process). With
+    DSV41_ENGRAM_NATIVE_SWITCH=<file> the file's first byte decides ('1' on, else off; re-read at most every 0.5 s; env value while it is
+    missing): an in-boot served A/B on one server."""
+    sw = os.environ.get("DSV41_ENGRAM_NATIVE_SWITCH")
+    if sw:
+        import time
+
+        t = time.monotonic()
+        if t - _SW["t"] > 0.5:
+            _SW["t"] = t
+            try:
+                with open(sw, "rb") as f:
+                    _SW["v"] = f.read(1) == b"1"
+            except OSError:
+                _SW["v"] = None
+        if _SW["v"] is not None:
+            return _SW["v"]
     return os.environ.get("DSV41_ENGRAM_NATIVE", "0") == "1"
 
 

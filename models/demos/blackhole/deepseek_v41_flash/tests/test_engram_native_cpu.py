@@ -284,3 +284,18 @@ def test_runner_feeds_flag_on_equal_off(built, monkeypatch, B, n):
         assert torch.equal(hr_off.engram.hash.cache, hr_on.engram.hash.cache)
     finally:
         torch.set_num_threads(threads)
+
+
+def test_switch_file(monkeypatch, tmp_path):
+    sw = tmp_path / "sw"
+    monkeypatch.setenv("DSV41_ENGRAM_NATIVE_SWITCH", str(sw))
+    monkeypatch.setenv("DSV41_ENGRAM_NATIVE", "1")
+    monkeypatch.setattr(EN, "_SW", {"t": 0.0, "v": None})
+    assert EN.on()  # no file: the env value
+    sw.write_bytes(b"0")
+    EN._SW["t"] = 0.0
+    assert not EN.on()
+    sw.write_bytes(b"1\n")
+    assert not EN.on()  # (re-read at most every 0.5 s)
+    EN._SW["t"] = 0.0
+    assert EN.on()
