@@ -5517,6 +5517,86 @@ def test_ring_joint_attention_gqa_bf4_v_accuracy():
     )
 
 
+# 160 rows x 96 columns per chip is 15 tiles a head, so with two pages a packet some worker ends on a one-page packet.
+MIXED_GATHER_ROWS_PER_CHIP = 160
+MIXED_GATHER_HEAD_DIM = 96
+
+
+@pytest.mark.parametrize(
+    "output_buffer_type", [ttnn.BufferType.L1, ttnn.BufferType.DRAM], ids=["l1_output", "dram_output"]
+)
+def test_ring_attention_all_gather_mixed_page_sizes(output_buffer_type):
+    """The standalone gather of a bfloat8_b K and a bfloat4_b V delivers every peer's slice byte for byte.
+
+    L1 outputs take the non-bank-owned packet schedule and DRAM outputs the bank-owned one. A device does not copy
+    its own slice into its output, so only the peers' slices are compared.
+    """
+    torch.manual_seed(1234)
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    mesh_device = runtime.mesh_device
+    sp = MESH_CONFIG.sp_size
+    rows = MIXED_GATHER_ROWS_PER_CHIP
+    shape = (1, 2, rows * sp, MIXED_GATHER_HEAD_DIM)
+    shard_dims = [None, None]
+    shard_dims[runtime.sp_axis] = 2
+    output_memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, output_buffer_type)
+    try:
+        inputs, outputs = [], []
+        for dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+            inputs.append(
+                ttnn.from_torch(
+                    torch.randn(shape),
+                    dtype=dtype,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh_device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ShardTensor2dMesh(
+                        mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims
+                    ),
+                )
+            )
+            outputs.append(
+                ttnn.from_torch(
+                    torch.zeros(shape),
+                    dtype=dtype,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh_device,
+                    memory_config=output_memory_config,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+                )
+            )
+        fence_persistent_buffers(mesh_device)
+
+        ttnn.experimental.ring_attention_all_gather_async(
+            inputs,
+            persistent_output_buffer=outputs,
+            dim=2,
+            multi_device_global_semaphore=runtime.ccl_semaphore_handles,
+            num_links=runtime.num_links,
+            cluster_axis=runtime.sp_axis,
+            mesh_device=mesh_device,
+            memory_config=output_memory_config,
+            topology=runtime.topology,
+            subdevice_id=runtime.worker_sub_device_id,
+        )
+        ttnn.synchronize_device(mesh_device)
+
+        for name, tt_input, tt_output in zip(("K bfloat8_b", "V bfloat4_b"), inputs, outputs):
+            slices = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(ttnn.from_device(tt_input))]
+            gathered = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(ttnn.from_device(tt_output))]
+            for device_idx, output in enumerate(gathered):
+                own_rank = device_idx % sp
+                for rank in range(sp):
+                    if rank == own_rank:
+                        continue
+                    peer = device_idx - own_rank + rank
+                    assert torch.equal(
+                        output[:, :, rank * rows : (rank + 1) * rows, :], slices[peer]
+                    ), f"{name}: device {device_idx}'s slice {rank} differs from device {peer}'s input"
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
 # (tile rows per chip, k_chunk_size, pad rows, fp32 accumulation, logical_n as a device tensor, balanced); q_chunk 128.
 # In the first six a Q chunk's causal cut ends before the length-boundary tile of its K chunk; the rest are controls.
 CAUSAL_PARTIAL_TILE_CASES = [
