@@ -297,11 +297,20 @@ def test_slice_write_last_dim_strided_keeps_gaps(layout, device):
     torch_ref = torch_out.clone()
     torch_ref[slices] = torch_src
 
-    # The second call hits the cached program with new buffers.
-    retained = []
-    for _ in range(2):
+    def allocate():
         tt_out = ttnn.from_torch(torch_out, device=device, layout=layout, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         tt_in = ttnn.from_torch(torch_src, device=device, layout=layout, memory_config=ttnn.L1_MEMORY_CONFIG)
-        retained.append((tt_in, tt_out))
-        ttnn.experimental.slice_write(tt_in, tt_out, begins, ends, strides)
-        assert_equal(torch_ref, ttnn.to_torch(tt_out))
+        return tt_in, tt_out
+
+    tt_in_a, tt_out_a = allocate()
+    ttnn.experimental.slice_write(tt_in_a, tt_out_a, begins, ends, strides)
+    assert_equal(torch_ref, ttnn.to_torch(tt_out_a))
+
+    # A second allocation of the same spec must hit the cached program and still write the new buffers.
+    tt_in_b, tt_out_b = allocate()
+    assert tt_in_b.buffer_address() != tt_in_a.buffer_address(), "second input must land at a new address"
+    assert tt_out_b.buffer_address() != tt_out_a.buffer_address(), "second output must land at a new address"
+    entries = device.num_program_cache_entries()
+    ttnn.experimental.slice_write(tt_in_b, tt_out_b, begins, ends, strides)
+    assert device.num_program_cache_entries() == entries
+    assert_equal(torch_ref, ttnn.to_torch(tt_out_b))
