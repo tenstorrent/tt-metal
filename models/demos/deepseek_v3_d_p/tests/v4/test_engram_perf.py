@@ -12,7 +12,7 @@ from tokenizers import Tokenizer
 
 from models.demos.common.prefill.checkpoints import resolve_checkpoint
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
-from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
+from models.demos.deepseek_v3_d_p.tests.measure.gate import gate
 from models.demos.deepseek_v3_d_p.tests.measure.timing import time_untraced
 from models.demos.deepseek_v3_d_p.tests.v4.engram_fixtures import checkpoint  # noqa: F401 (pytest fixture)
 from models.demos.deepseek_v3_d_p.tt.v4.engram import EngramInputs
@@ -113,6 +113,7 @@ def test_engram_host_performance(capsys):
             f"copy model {model_ms:.3f} ms at {payload / model_ms / 1e6:.2f} GB/s, "
             f"{model_ms / best_ms:.2%} of same-run copy throughput for equal logical bytes"
         )
-        # Blaze run 50065619948, minimum of ten warm calls. Other hosts only report.
-        target_ms = 173.346 if os.environ.get("DSV41_GATE_ENGRAM_CPU") == "1" else None
-        gate("Engram 5120, 4 threads", {"CPU wall": (samples, best_ms, target_ms, MARGIN["untraced"])})
+        # Blaze 50112194089 and 50115500197 plus three earlier runs gave 19 CPU minima from 173.346 to 209.146 ms.
+        # Center on the midrange. Add one pooled within-batch SD (4.962 ms) to the radius and round up to 12%.
+        target_ms = 191.2 if os.environ.get("DSV41_GATE_ENGRAM_CPU") == "1" else None
+        gate("Engram 5120, 4 threads", {"CPU wall": (samples, best_ms, target_ms, 0.12)})
