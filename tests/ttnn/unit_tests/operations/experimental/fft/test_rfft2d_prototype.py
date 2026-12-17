@@ -181,6 +181,7 @@ def test_rfft2d_correctness(device, B, N1, N2):
 # Perf — cryo-EM 4096² target (B=1 per frame, ~40 frames per movie)
 # ─────────────────────────────────────────────────────────────────────
 
+
 @pytest.mark.parametrize("N1,N2", [(4096, 4096)])
 @pytest.mark.parametrize("B", [1])
 def test_rfft2d_perf_cryoem(device, B, N1, N2):
