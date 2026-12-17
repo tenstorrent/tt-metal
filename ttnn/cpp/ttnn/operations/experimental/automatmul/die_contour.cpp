@@ -15,6 +15,8 @@
 #include <sstream>
 #include <stdexcept>
 
+#include <tt-logger/tt-logger.hpp>
+
 #if __has_include(<tt-metalium/mesh/mesh_device.hpp>)  // tt-metal main (the old path warns there)
 #include <tt-metalium/mesh/mesh_device.hpp>
 #else
@@ -49,8 +51,40 @@ namespace clk = prim::clk;
 
 namespace {
 std::mutex g_die_mu;
-std::map<const tt::tt_metal::distributed::MeshDevice*, std::pair<std::optional<std::string>, std::optional<clk::Contour>>>
-    g_seen;
+struct Seen {
+    std::optional<std::string> key;
+    std::optional<clk::Contour> contour;
+    std::optional<double> api_pin, env_pin;  // CLK: GHz (amm.set_clock; AMM_AICLK_MHZ read on first sight)
+};
+std::map<const tt::tt_metal::distributed::MeshDevice*, Seen> g_seen;
+
+// CLK: the process's pin from every seen device's (set_clock first, then AMM_AICLK_MHZ): none pinned -> the contour;
+// all pinned -> flat at the lowest; some -> the lowest pin caps the contour (the slowest die). -> changed (g_die_mu held)
+bool update_pin() {
+    std::optional<double> f;
+    bool all = true;
+    for (const auto& [d, e] : g_seen) {
+        const auto p = e.api_pin ? e.api_pin : e.env_pin;
+        if (p) {
+            f = f ? std::min(*f, *p) : *p;
+        } else {
+            all = false;
+        }
+    }
+    const auto old = clk::pin();
+    const std::optional<clk::Pin> now = f ? std::optional<clk::Pin>(clk::Pin{*f, all}) : std::nullopt;
+    if (old.has_value() == now.has_value() && (!old || (old->f == now->f && old->all == now->all))) {
+        return false;
+    }
+    clk::set_pin(now);
+    return true;
+}
+
+std::string mhz_str(double ghz) {
+    std::ostringstream o;
+    o << ghz * 1e3;
+    return o.str();
+}
 
 std::optional<std::string> cluster_descriptor() {
     try {
@@ -279,6 +313,40 @@ void check_supported(tt::tt_metal::distributed::MeshDevice* device) {
         "ttnn.experimental.automatmul.matmul / linear with a ttnn weight, which then calls them)");
 }
 
+double pin_ghz(double mhz, const std::string& what) {
+    if (!std::isfinite(mhz) || mhz < clk::F_MIN * 1e3 - 1e-9 || mhz > clk::F_MAX * 1e3 + 1e-9) {
+        std::ostringstream o;
+        o << "automatmul: " << what << " = " << mhz << " MHz is outside the AICLK range " << clk::F_MIN * 1e3 << ".."
+          << clk::F_MAX * 1e3 << " MHz (the firmware floor and cap)";
+        throw std::invalid_argument(o.str());
+    }
+    return std::min(clk::F_MAX, std::max(clk::F_MIN, mhz / 1e3));
+}
+
+namespace {
+// AMM_AICLK_MHZ (CLK): nullopt if unset or empty; std::invalid_argument for a value that is not a number in range
+std::optional<double> env_pin() {
+    const char* v = std::getenv("AMM_AICLK_MHZ");
+    if (!v || !*v) {
+        return std::nullopt;
+    }
+    double mhz = 0.0;
+    size_t used = 0;
+    try {
+        mhz = std::stod(v, &used);
+    } catch (const std::exception&) {
+        used = 0;
+    }
+    std::string rest(v + used);
+    rest.erase(0, rest.find_first_not_of(" \t"));
+    if (used == 0 || !rest.empty()) {
+        throw std::invalid_argument(std::string("automatmul: AMM_AICLK_MHZ=") + v +
+                                    " is not a clock in MHz (e.g. AMM_AICLK_MHZ=1000)");
+    }
+    return pin_ghz(mhz, "AMM_AICLK_MHZ");
+}
+}  // namespace
+
 std::pair<std::optional<std::string>, bool> new_device(tt::tt_metal::distributed::MeshDevice* device, uint32_t store_kb) {
     bool installed = false;
     std::pair<std::optional<std::string>, bool> out;
@@ -287,6 +355,7 @@ std::pair<std::optional<std::string>, bool> new_device(tt::tt_metal::distributed
         auto it = g_seen.find(device);
         if (it == g_seen.end()) {
             check_supported(device);  // USE: refused before anything is set up on the device
+            const auto epin = env_pin();  // CLK: a bad AMM_AICLK_MHZ is refused before anything is set up
             const char* ov = std::getenv("AMM_DIE_CONTOUR");
             const auto ids = (ov && *ov) ? std::nullopt : chip_ids(device);
             std::optional<std::string> key;
@@ -296,10 +365,35 @@ std::pair<std::optional<std::string>, bool> new_device(tt::tt_metal::distributed
             const auto fw = key ? firmware_version(device) : std::nullopt;
             const auto tdp = (ov && *ov) ? std::nullopt : tdp_limit_w(device);
             auto c = clk::resolve(key, fw, tdp);
-            if (!c && !(ov && *ov)) {
+            // DROPIN_AUDIT 17: the contour's source, said once per device below
+            std::string src;
+            if (ov && *ov) {
+                src = std::string("AMM_DIE_CONTOUR=") + ov;
+            } else if (c) {
+                src = "the die's cache record " + clk::cache_path(*key);
+            } else {
+                const bool rejected = key && std::filesystem::exists(clk::cache_path(*key));
                 c = default_contour(tdp);  // GLX: a Galaxy chip's site cap
+                src = c ? "the measured Galaxy default for its TDP" : "the default contour (die qb2-120-p03t08)";
+                if (rejected) {
+                    src += " (cache record " + clk::cache_path(*key) +
+                           " not used: unreadable, or measured under another firmware bundle or TDP limit)";
+                }
             }
-            it = g_seen.emplace(device, std::make_pair(key, c)).first;
+            it = g_seen.emplace(device, Seen{key, c, std::nullopt, epin}).first;
+            const std::string who = key ? *key : "mesh " + std::to_string(device->id());
+            std::ostringstream tdps;
+            if (tdp) {
+                tdps << *tdp << " W";
+            } else {
+                tdps << "not read";
+            }
+            if (epin) {
+                log_info(tt::LogOp, "automatmul: device {} clock: pinned at {} MHz (AMM_AICLK_MHZ; the contour, {}, is not used); chip TDP limit {}",
+                         who, mhz_str(*epin), src, tdps.str());
+            } else {
+                log_info(tt::LogOp, "automatmul: device {} clock: {}; chip TDP limit {}", who, src, tdps.str());
+            }
             const char* wl = std::getenv("AMM_GLX_WLAT");
             if (is_galaxy() && !(wl && std::string(wl) == "0")) {
                 // GLX: the BANDS first fill's door wait at busy fraction 1 (DESIGN.md 2.21; AMM_GLX_WLAT=0: off)
@@ -307,14 +401,15 @@ std::pair<std::optional<std::string>, bool> new_device(tt::tt_metal::distributed
             }
             std::vector<clk::Contour> cs;
             for (const auto& [d, kc] : g_seen) {
-                if (kc.second) {
-                    cs.push_back(*kc.second);
+                if (kc.contour) {
+                    cs.push_back(*kc.contour);
                 }
             }
             clk::apply(cs);
+            update_pin();  // CLK: the new device's pin (or its absence) joins the process's
             installed = true;
         }
-        out = {it->second.first, it->second.second.has_value()};
+        out = {it->second.key, it->second.contour.has_value()};
     }
     if (installed) {  // a contour installed for a new die changes later plans: no cached call plan survives it
         bump_generation();
@@ -322,6 +417,43 @@ std::pair<std::optional<std::string>, bool> new_device(tt::tt_metal::distributed
     }
     prim::argtab::Store::of(device).reserve(store_kb);
     return out;
+}
+
+void set_clock(tt::tt_metal::distributed::MeshDevice* device, std::optional<double> mhz) {
+    const std::optional<double> g = mhz ? std::optional<double>(pin_ghz(*mhz, "set_clock")) : std::nullopt;
+    new_device(device);  // the device's contour and its AMM_AICLK_MHZ first (logged once there)
+    {
+        std::lock_guard<std::mutex> lock(g_die_mu);
+        auto& e = g_seen.at(device);
+        e.api_pin = g;
+        // the pin is in the plan-cache keys (native_matmul Key, ccl call_key): plans of the new pin are derived on their
+        // next call, and those of an earlier pin stay cached for a switch back (no new generation)
+        update_pin();
+        if (g) {
+            log_info(tt::LogOp, "automatmul: device {} clock: pinned at {} MHz (amm.set_clock)", (e.key ? *e.key : "mesh " + std::to_string(device->id())),
+                     mhz_str(*g));
+        } else if (e.env_pin) {
+            log_info(tt::LogOp, "automatmul: device {} clock: amm.set_clock pin cleared; pinned at {} MHz (AMM_AICLK_MHZ)",
+                     (e.key ? *e.key : "mesh " + std::to_string(device->id())), mhz_str(*e.env_pin));
+        } else {
+            log_info(tt::LogOp, "automatmul: device {} clock: amm.set_clock pin cleared; the contour", (e.key ? *e.key : "mesh " + std::to_string(device->id())));
+        }
+    }
+}
+
+std::optional<std::pair<double, std::string>> clock_pin(tt::tt_metal::distributed::MeshDevice* device) {
+    std::lock_guard<std::mutex> lock(g_die_mu);
+    auto it = g_seen.find(device);
+    if (it == g_seen.end()) {
+        return std::nullopt;
+    }
+    if (it->second.api_pin) {
+        return std::make_pair(*it->second.api_pin * 1e3, std::string("amm.set_clock"));
+    }
+    if (it->second.env_pin) {
+        return std::make_pair(*it->second.env_pin * 1e3, std::string("AMM_AICLK_MHZ"));
+    }
+    return std::nullopt;
 }
 
 }  // namespace ttnn::experimental::automatmul
