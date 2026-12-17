@@ -299,6 +299,7 @@ class MiniMaxH3Transformer3DModel(Module):
         agmm_mode: AgmmMode | str | None = None,
         agmm_table_floor_rows: Collection[int] = (),
         agmm_balanced_rows: Collection[int] = (),
+        agmm_pins_only_rows: Collection[int] = (),
         pruned_speed_defaults: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
         # VSA: when set, bind a geometry's pre-pass with `set_vsa_prepass` and feed the sequence in its tile order.
@@ -307,7 +308,8 @@ class MiniMaxH3Transformer3DModel(Module):
         """`dynamic_length`: every length-keyed program choice is frozen at construction and the fused norms are sized
         for `kv_gather_capacity / sp` rows per device. Defaults to the legacy, length-keyed behaviour. `agmm_mode` picks
         the all-gather matmul pins (`resolve_agmm_mode`), read with the block table's floor at the per-device
-        `agmm_table_floor_rows` and BALANCED's at the `agmm_balanced_rows`. `pruned_speed_defaults` False gives a pruned
+        `agmm_table_floor_rows` and BALANCED's at the `agmm_balanced_rows`, of which `agmm_pins_only_rows` have their floor
+        read apart (`set_balanced_rows_pins`). `pruned_speed_defaults` False gives a pruned
         checkpoint's blocks the defaults of a full one. `ff1_output_dtype` is the blocks' feed-forward intermediate
         dtype (None: bfloat16)."""
         super().__init__()
@@ -414,8 +416,16 @@ class MiniMaxH3Transformer3DModel(Module):
         # 4. The block stack. `_sol_dense_step`: see `set_sol_dense_step`; `_balanced_rows_pins`: its setter too.
         self._sol_dense_step = False
         self._balanced_rows_pins = True
+        self._floor_rows_key = (True, False)
         floor = frozenset(agmm_table_floor_rows)
-        self._floor_rows = {True: floor, False: floor & frozenset(agmm_balanced_rows)}
+        balanced = frozenset(agmm_balanced_rows)
+        # Keyed by (pins on, floor free): `agmm_pins_only_rows` (inside the balanced rows) lose the floor when it is free.
+        self._floor_rows = {
+            (True, False): floor,
+            (True, True): floor,
+            (False, False): floor & balanced,
+            (False, True): floor & (balanced - frozenset(agmm_pins_only_rows)),
+        }
         self._sdpa_step_fidelity = None  # see `set_sdpa_matmul_fidelity`
         self._sol_constants: dict = {}  # rows per device -> SolRouteConstants, shared by the blocks
         self.transformer_blocks = ModuleList(
@@ -719,6 +729,7 @@ class MiniMaxH3Transformer3DModel(Module):
                 adaln_step_selector is not None,
                 self._sol_dense_step,
                 self._balanced_rows_pins,
+                self._floor_rows_key,
                 self._sdpa_step_fidelity,
             ),
             timestep_idx=timestep_idx,
@@ -1015,14 +1026,16 @@ class MiniMaxH3Transformer3DModel(Module):
         for block in self.transformer_blocks:
             block.attn.set_sdpa_matmul_fidelity(fidelity)
 
-    def set_balanced_rows_pins(self, on: bool) -> None:
+    def set_balanced_rows_pins(self, on: bool, floor_free: bool = False) -> None:
         """Run the next forwards with the pins of `agmm_balanced_rows` (True, as built) or, at those rows too, with the
         swept table (False), whose floor is then read at those rows alone: any other `agmm_table_floor_rows` row loses
-        it. The flag is part of `block_stack`'s trace key: a bucket holds a trace of each."""
+        it, but for `agmm_pins_only_rows`, which lose it when `floor_free` and keep it otherwise. The flags are part of
+        `block_stack`'s trace key: a bucket holds a trace of each."""
         self._balanced_rows_pins = on
+        self._floor_rows_key = (on, floor_free)
         for block in self.transformer_blocks:
             block.balanced_rows_pins = block.attn.balanced_rows_pins = on
-            block.agmm_table_floor_rows = block.attn.agmm_table_floor_rows = self._floor_rows[on]
+            block.agmm_table_floor_rows = block.attn.agmm_table_floor_rows = self._floor_rows[on, floor_free]
 
     def release_traces(self) -> None:
         """Release every captured `block_stack` trace, across all `tracer_trace_key` buckets."""

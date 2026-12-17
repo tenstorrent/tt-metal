@@ -34,7 +34,7 @@ def _audio_decoder():
 
 
 def _fake_pipeline(*, trace_denoise):
-    transformer = SimpleNamespace(released=0, set_balanced_rows_pins=lambda on: None)
+    transformer = SimpleNamespace(released=0, set_balanced_rows_pins=lambda *_: None)
     transformer.release_traces = lambda: setattr(transformer, "released", transformer.released + 1)
     fake = SimpleNamespace(
         arena_caps=SimpleNamespace(
@@ -157,12 +157,14 @@ def test_a_request_the_balanced_pins_gate_turns_down_on_a_warm_rung_runs_untrace
     fake._request_state = MagicMock(warm=True, warm_table=False, tile_rows=False)
     transformer = fake._transformer = MagicMock(
         side_effect=lambda **inputs: traced.append(inputs["traced"]) or (stub, stub),
-        set_balanced_rows_pins=flags.append,
+        set_balanced_rows_pins=lambda on, floor_free: flags.append(on),
     )
     stubbed = "_tt_cond_video _tt_video _tt_audio _tt_timestep _tt_logical_n _tt_video_out_idx _tt_audio_out_idx"
     vars(fake).update(
         dict.fromkeys(f"{stubbed} _pad_host_rows _logical_length _output_indices _before_step".split(), stub),
         _balanced_pins_at=lambda rung, canvas: canvas == (48, 84),
+        _floor_free_at=lambda rung, canvas: False,
+        _pins_only_rows=frozenset,
         _log=log,
         mesh_device=None,
         use_persistent_ccl_buffers=True,
@@ -205,6 +207,8 @@ def test_the_first_request_of_a_condition_video_buffer_on_a_warm_rung_runs_untra
         _tt_cond_video=long,
         condition_video_short_rows=8192,
         _balanced_pins_at=lambda rung, canvas: True,
+        _floor_free_at=lambda rung, canvas: False,
+        _pins_only_rows=frozenset,
         _log=log,
         mesh_device=None,
         use_persistent_ccl_buffers=True,

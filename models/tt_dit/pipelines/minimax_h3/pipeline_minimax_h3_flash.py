@@ -55,7 +55,13 @@ FLASH_TEXT_RUNG_MIN_TOKENS = {73728: 73386}
 # Text clips missed flicker, pulse and luma with these pins, so no text rung is here. The 10 s first + last request
 # packs to 77824 at 1536x672 too and to 79872 at 768x1344 (82688 when measured): each canvas was rendered with these
 # pins on three seeds and missed a picture line on a seed, so both keep the table.
-FLASH_BALANCED_RUNGS = {("t2va", 4, 8): (77824,)}
+# 79872 serves the 10 s voice + picture request of 6 forwards (a reference job at 1344x768): the pins save 0.42 s a clip
+# with a voice and 0.44 s with a sheet, and are not byte-equal, so that cell was judged on picture and sound rows.
+# Its 4-forward request keeps the table and its floor there, as a sheet one keeps neither; so does another canvas.
+# MINIMAX_H3_FLASH_VOICE_PINS=0 takes the pins away, and with them the 4-forward job's build keeps its table as before.
+FLASH_VOICE_PIN_RUNGS = {("ref2va", 4, 8): (79872,)}
+FLASH_VOICE_PINS_ENV = "MINIMAX_H3_FLASH_VOICE_PINS"
+FLASH_BALANCED_RUNGS = {("t2va", 4, 8): (77824,), **FLASH_VOICE_PIN_RUNGS}
 FLASH_BALANCED_CANVAS = (768, 1344)
 # The other served canvas whose 10 s first + last request packs to that rung, where it reads the table: warmup runs the
 # rung on it as well, so its first request finds those programs made.
@@ -385,10 +391,21 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         ratio = self.vae_config.spatial_compression_ratio
         return canvas[0] * ratio, canvas[1] * ratio
 
+    def _rows(self, table: dict) -> frozenset[int]:
+        return frozenset(rung // self.sp_factor for rung in _own_rungs(self, table))
+
+    def _pins_only_rows(self) -> frozenset[int]:
+        """The rows per device whose pins serve a 6-forward request alone: a 4-forward job's build has none."""
+        if os.environ.get(FLASH_VOICE_PINS_ENV) == "0" or os.environ.get(FLASH_STEPS_JOB_ENV) == str(
+            FLASH_DENSE_FORWARDS
+        ):
+            return frozenset()
+        return self._rows(FLASH_VOICE_PIN_RUNGS)
+
     def _balanced_pin_rows(self) -> frozenset[int]:
         if self.agmm_mode is not None or os.environ.get("MINIMAX_H3_AGMM_MODE"):
             return frozenset()
-        return frozenset(rung // self.sp_factor for rung in _own_rungs(self, FLASH_BALANCED_RUNGS))
+        return (self._rows(FLASH_BALANCED_RUNGS) - self._rows(FLASH_VOICE_PIN_RUNGS)) | self._pins_only_rows()
 
     def _one_canvas_rows(self) -> frozenset[int]:
         """The rows per device read as measured on `FLASH_BALANCED_CANVAS` alone: those pins' and the floor's."""
@@ -398,9 +415,20 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def _balanced_pins_at(self, rung: int, canvas: tuple[int, int]) -> bool:
         """Off only at a rung of `_one_canvas_rows`, on another canvas than the measured one or for a sheet job of
         `FLASH_DENSE_FORWARDS` forwards, so any other rung keeps one trace for every request."""
-        if rung // self.sp_factor not in self._one_canvas_rows():
+        rows = rung // self.sp_factor
+        if rows not in self._one_canvas_rows():
             return True
+        if rows in self._pins_only_rows():
+            return self._pixels(canvas) == FLASH_BALANCED_CANVAS and not self._all_dense
         return self._pixels(canvas) == FLASH_BALANCED_CANVAS and not (self._all_dense and self._sheet_job)
+
+    def _floor_free_at(self, rung: int, canvas: tuple[int, int]) -> bool:
+        """Whether the pins-only rows lose their floor: on another canvas than the measured one or for a sheet job of
+        `FLASH_DENSE_FORWARDS` forwards, as before the pins. A 4-forward voice request keeps the floor and not the pins.
+        """
+        if rung // self.sp_factor not in self._pins_only_rows():
+            return False
+        return self._pixels(canvas) != FLASH_BALANCED_CANVAS or (self._all_dense and self._sheet_job)
 
     def _table_key_request(self, rung: int, request: dict) -> dict | None:
         if rung // self.sp_factor not in self._one_canvas_rows():

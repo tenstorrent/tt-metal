@@ -598,7 +598,7 @@ def test_only_a_text_job_of_4_forwards_takes_a_lowres_first_stage(tmp_path, monk
     assert pipeline("a prompt", **pictures) == stage
 
 
-def _one_block_transformer(monkeypatch, floor_rows, balanced_rows=()):
+def _one_block_transformer(monkeypatch, floor_rows, balanced_rows=(), pins_only_rows=()):
     """Built with no device: two patched names upload at construction, and the SDPA config's arguments differ between
     builds."""
     monkeypatch.delenv("MINIMAX_H3_AGMM_MODE", raising=False)
@@ -617,6 +617,7 @@ def _one_block_transformer(monkeypatch, floor_rows, balanced_rows=()):
         parallel_config=SimpleNamespace(tensor_parallel=tp, sequence_parallel=sp),
         agmm_table_floor_rows=frozenset(floor_rows),
         agmm_balanced_rows=frozenset(balanced_rows),
+        agmm_pins_only_rows=frozenset(pins_only_rows),
     )
 
 
@@ -915,6 +916,52 @@ def test_a_reference_job_reads_the_floor_at_its_10_s_rung_on_the_measured_canvas
     assert pipeline._one_canvas_rows() == {9984}
     # Rendered at 1344x768 only: any other canvas keeps the rung and reads the table without its floor.
     assert pipeline._balanced_pins_at(79872, (48, 84)) and not pipeline._balanced_pins_at(79872, (84, 48))
+
+
+def test_the_voice_form_s_balanced_pins_serve_6_forward_requests_on_the_measured_canvas(monkeypatch):
+    for name in ("MINIMAX_H3_FLASH_VOICE_PINS", "MINIMAX_H3_FLASH_STEPS_JOB", "MINIMAX_H3_AGMM_MODE"):
+        monkeypatch.delenv(name, raising=False)
+    pipeline = _flash_reference_pipeline(monkeypatch)
+    pipeline.agmm_mode = None
+    measured, other = (48, 84), (84, 48)
+    assert pipeline._balanced_pin_rows() == pipeline._pins_only_rows() == {9984}
+    # 6 forwards, voice or sheet: the pins; another canvas: neither the pins nor the floor.
+    for sheet in (False, True):
+        pipeline._all_dense, pipeline._sheet_job = False, sheet
+        assert pipeline._balanced_pins_at(79872, measured) and not pipeline._floor_free_at(79872, measured)
+        assert not pipeline._balanced_pins_at(79872, other) and pipeline._floor_free_at(79872, other)
+    # 4 forwards: no pins. A voice request keeps the floor (as served), a sheet one loses it (cfce12888e58).
+    pipeline._all_dense, pipeline._sheet_job = True, False
+    assert not pipeline._balanced_pins_at(79872, measured) and not pipeline._floor_free_at(79872, measured)
+    pipeline._sheet_job = True
+    assert not pipeline._balanced_pins_at(79872, measured) and pipeline._floor_free_at(79872, measured)
+    # The job's 4 forwards build without the pins, and the off key takes them away from a 6-forward build.
+    monkeypatch.setenv("MINIMAX_H3_FLASH_STEPS_JOB", "4")
+    assert pipeline._balanced_pin_rows() == frozenset() and pipeline._pins_only_rows() == frozenset()
+    monkeypatch.setenv("MINIMAX_H3_FLASH_STEPS_JOB", "6")
+    assert pipeline._balanced_pin_rows() == {9984}
+    monkeypatch.setenv("MINIMAX_H3_FLASH_VOICE_PINS", "0")
+    assert pipeline._balanced_pin_rows() == frozenset() and not pipeline._floor_free_at(79872, other)
+    pipeline._all_dense = False
+    assert pipeline._balanced_pins_at(79872, measured) and not pipeline._balanced_pins_at(79872, other)
+
+
+def test_the_transformer_reads_the_pins_only_rows_floor_by_its_floor_free_flag(monkeypatch):
+    transformer = _one_block_transformer(monkeypatch, {9728, 9984}, balanced_rows={9728, 9984}, pins_only_rows={9984})
+    block = transformer.transformer_blocks[0]
+    key = lambda: block.attn.agmm_table_floor_rows  # noqa: E731
+    seen = {}
+    for on, free in ((True, False), (False, False), (False, True)):
+        transformer.set_balanced_rows_pins(on, free)
+        seen[on, free] = (set(key()), transformer._floor_rows_key)
+        assert block.agmm_table_floor_rows == key()
+    assert seen == {
+        (True, False): ({9728, 9984}, (True, False)),  # the pins at both rows, the floor too
+        (False, False): ({9728, 9984}, (False, False)),  # a 4-forward voice request: the table with its floor
+        (False, True): ({9728}, (False, True)),  # a sheet or other canvas: no floor at the pins-only rows
+    }
+    transformer.set_balanced_rows_pins(False)
+    assert key() == {9728, 9984}, "the default keeps the floor"
 
 
 _START_AND_LAST = [pm.MiniMaxH3Reference(image=_PICTURE, anchor=anchor) for anchor in FIRST_LAST]

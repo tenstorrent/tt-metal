@@ -555,6 +555,8 @@ class _BucketState:
     warm: bool = False
     # Warm with the swept table at the rows `agmm_balanced_rows` pins too (a request `_balanced_pins_at` turns down).
     warm_table: bool = False
+    # Warm with the table and its floor at the pins-only rows, which a request without their pins reads (`_floor_free_at`).
+    warm_floor: bool = False
     shape_key: tuple | None = None
     # The shape's tables as host tensors, by field name; kept only beside device copies that are not trusted.
     host_tables: dict[str, ttnn.Tensor] | None = None
@@ -2194,9 +2196,17 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """The token rows per device whose fused matmuls run the BALANCED pins in another mode (`agmm_pins`): none."""
         return frozenset()
 
+    def _pins_only_rows(self) -> frozenset[int]:
+        """The rows of `_balanced_pin_rows` whose table floor is read apart from the pins (`_floor_free_at`): none."""
+        return frozenset()
+
     def _balanced_pins_at(self, rung: int, canvas: tuple[int, int]) -> bool:
         """Whether a request at `rung` on the latent `canvas` (height, width) runs `_balanced_pin_rows`' pins."""
         return True
+
+    def _floor_free_at(self, rung: int, canvas: tuple[int, int]) -> bool:
+        """Whether a request without those pins loses the table floor at `_pins_only_rows`: it keeps it."""
+        return False
 
     def _table_key_request(self, rung: int, request: dict) -> dict | None:
         """`request` on a canvas `_balanced_pins_at` turns down at `rung`, for warmup to compile that rung's other
@@ -2240,6 +2250,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             agmm_mode=self.agmm_mode,
             agmm_table_floor_rows=self._table_floor_rows(),
             agmm_balanced_rows=self._balanced_pin_rows(),
+            agmm_pins_only_rows=self._pins_only_rows(),
             pruned_speed_defaults=self.transformer_file is None
             or self.transformer_file.stem not in PRUNED_SPEED_DEFAULTS_OFF,
             ff1_output_dtype=self.ff1_output_dtype,
@@ -4672,7 +4683,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if schedule != self._sol_schedule:
             self._release_denoise_traces()
             for state in (*self._buckets.values(), self._request_state):
-                state.warm = state.warm_table = False
+                state.warm = state.warm_table = state.warm_floor = False
         if sol is None:
             transformer.set_sol_request(None)
         else:
@@ -5261,7 +5272,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self.last_seq_len = SeqLen(padded=rung, logical=layout.sequence_length)
         # The full-size passes say their canvas; a low-res stage's rung has no pins by rows.
         rows_pins = canvas is None or self._balanced_pins_at(rung, canvas)
-        transformer.set_balanced_rows_pins(rows_pins)
+        floor_free = canvas is not None and self._floor_free_at(rung, canvas)
+        transformer.set_balanced_rows_pins(rows_pins, floor_free)
+        floor_kept = not rows_pins and not floor_free and rung // self.sp_factor in self._pins_only_rows()
         self._log(
             f"packed sequence {layout.sequence_length} -> bucket {rung}, "
             f"{rung // self.sp_factor} rows/device, {num_cond} condition rows"
@@ -5317,7 +5330,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # So does the first request of a condition-video buffer: it binds the buffer and compiles its programs.
         cond_video, cond_rows = self._condition_video_buffer(num_cond, caps.condition_video_rows)
         cond_bound = cond_video.value is not None
-        warm = (state.warm if rows_pins else state.warm_table) and cond_bound
+        warm = (state.warm if rows_pins else state.warm_floor if floor_kept else state.warm_table) and cond_bound
         traced = self.trace_denoise and warm
         if self.trace_denoise and not warm:
             self._release_traces_for_recapture()
@@ -5703,6 +5716,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     ttnn.deallocate(valid_rows)
             if rows_pins:
                 state.warm = True
+            elif floor_kept:
+                state.warm_floor = True
             else:
                 state.warm_table = True
             if step_cache is not None:
