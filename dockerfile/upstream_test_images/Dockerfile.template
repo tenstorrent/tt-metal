@@ -1,4 +1,5 @@
-FROM ghcr.io/tenstorrent/tt-metal/tt-metalium/ubuntu-22.04-dev-amd64:${TT_METAL_DEV_VERSION} as base
+# The dev image built from the same commit as the build artifact copied in below.
+FROM ${TT_METAL_DEV_IMAGE} as base
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -45,10 +46,6 @@ RUN sudo chmod -R 777 /home/user
 # Allow files with insecure permissions to be used as authorized keys by disabling SSH StrictModes (for MPI operator key mounts)
 RUN sudo mkdir -p /run/sshd
 RUN echo "StrictModes no" | sudo tee -a /etc/ssh/sshd_config
-# No SSH host keys in the image: the Trivy gate fails on private keys, and baked keys would be shared
-# by every container. A dev base image from this repo already has none and its sshd wrapper creates
-# them at start; this removes the keys a dev image published before that change still carries.
-RUN sudo rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
 
 ENTRYPOINT ["$TEST_COMMAND"]
 CMD ["$HW_TOPOLOGY"]
