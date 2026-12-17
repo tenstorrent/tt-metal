@@ -24,6 +24,9 @@ case $ARM in
   ohd) STACK=ours; MODEL=hf; SOL=none;;
   ohc) STACK=ours; MODEL=hf; SOL=console;;
   ohk) STACK=ours; MODEL=hf; SOL=card;;
+  # pair arms (pairjob2058.sh): both in one broker job, fresh rows of that submit; the digit is the submit's try
+  phs[1-3]) STACK=his; MODEL=hf; SOL=his;;
+  poc[1-3]) STACK=ours; MODEL=hf; SOL=console;;
   *) echo "job2058: unknown arm $ARM"; exit 2;;
 esac
 case $PHASE in
@@ -32,6 +35,9 @@ case $PHASE in
   # p4x = seeds 43-44 of the text pilots: only for a case that told the arms apart (not in the chain by default)
   p4x) PLAN="st1-n107-t-s41,st1-n107-t-s43,st1-n107-t-s44,st2-n107-t-s43,st2-n107-t-s44,st3-n107-t-s43,st3-n107-t-s44";;
   p10) PLAN="st1-n243-t-s41,st1-n243-t-s42,st1-n243-t-s43,st1-n243-t-s44,ex4-n243-e-s41,ex4-n243-e-s42,ex4-n243-e-s43,ex4-n243-e-s44";;
+  # pt / pe = the 10 s text / first + last cases alone, for the same-submit pair
+  pt) PLAN="st1-n243-t-s41,st1-n243-t-s42,st1-n243-t-s43,st1-n243-t-s44";;
+  pe) PLAN="ex4-n243-e-s41,ex4-n243-e-s42,ex4-n243-e-s43,ex4-n243-e-s44";;
   *) echo "job2058: unknown phase $PHASE"; exit 2;;
 esac
 if [ $STACK = his ]; then

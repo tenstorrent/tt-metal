@@ -10,4 +10,7 @@ fi
 if [ ! -e $Q/woke-first ] && { [ -e $Q/out/hhs/complete-p10 ] || [ -e $Q/out/hhs/failed-p10 ]; }; then
   echo "t2058: the pilot arms and both HyperFlow rows of his stack are in"; exit 0
 fi
+if [ ! -e $Q/woke-pair ] && { [ -e $Q/out/pair/complete-pt ] || [ -e $Q/out/pair/failed-pt ]; }; then
+  echo "t2058: the same-submit pair (text, his Sol beside ours with his Sol settings) is in"; exit 0
+fi
 exec /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check $RC

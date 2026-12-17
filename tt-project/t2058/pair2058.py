@@ -38,6 +38,9 @@ LABELS = {
     "ohc": "ours ltx-rt 0f426385, HyperFlow 8 forwards, Sol tau 1.25, every forward and block sparse",
     "ohk": "ours ltx-rt 0f426385, HyperFlow 8 forwards, the card's Sol set-up (2 dense forwards, tau 1.0)",
 }
+for _n in "123":  # the same-submit pair (pairjob2058.sh)
+    LABELS["phs" + _n] = LABELS["hhs"] + ", same broker job as the other arm"
+    LABELS["poc" + _n] = LABELS["ohc"] + ", same broker job as the other arm"
 
 
 def sha(path):

@@ -159,3 +159,43 @@ Not done yet:
 5. The message (result.json `message`): seconds per case and arm, his tracker rows reproduced or not, what his Sol
    does that ours does not, the pair folders; no verdict from ratios; cells listed; modes fl2va / ref2va / fl-voice
    as a `continue:` follow-up if not run.
+
+## Run 8372 (03:30-03:55 PST 12-17): same-submit pair job, Console manifest, rows note
+
+State at 03:55 PST
+- Chain relaunched as `chain2058c` (`ttp detach`, rc file `tt-project/state/runs/8372/chain2058c.rc`, log beside it; chain2058b was stopped by its
+  detach name). It waits at blx04's lint gate behind task 2062's job and another owner's job (`$Q/chain.log`).
+- Step order now: `ohc:p10 pair:pt hfs:p10 ofc:p10 ohk:p10 ohd:p10 pair:pe hfd:p10 ofd:p10` (done before: hfs/ofc/ofd/hfd p4, hhd p10, hhs p10).
+- New kit: `pairjob2058.sh <pt|pe> <budget>` = one broker job with his HyperFlow Sol (arm `phs<N>`) then ours with his Sol settings
+  (arm `poc<N>`), N = the submit's try (1-3), every submit renders both arms again. Phases `pt` (st1 text, seeds 41-44) and `pe` (ex4 first + last).
+  Done marker `$Q/pair-<phase>.done` ("try N broker job J arms phsN pocN"), `$Q/out/pair/complete-<phase>` or `failed-<phase>`.
+  The chain then sends a `ROWS same submit` note and makes pair folders `private/t2058/pairs/same-submit-<token>`.
+- `wake2058.sh <rc>` passes at: pair:pt complete or failed (once; then `touch $Q/woke-pair $Q/woke-mark`), a `failed-*` file newer than
+  `$Q/woke-mark`, `$Q/chain.done`, or the chain's rc.
+
+Rows new in this run (not in the chat post of 03:34 PST)
+- his HyperFlow Sol, 10 s first + last (ex4), seeds 43, 44: 15.50 / 15.54 s (1.619 s a forward; tracker 18.1). Seed 42: 15.46 s, untimed
+  (first clip after the resend, job 377). Stage split: denoising 13.23 s.
+- Job 374 (hhs p10 try 1) stopped on his tree's guard at ex4 seed 42: `RuntimeError: 578 of 2016 video conditioning rows changed during
+  denoising; the loop's write mask is wrong and the conditioning is not being honoured` (run-p10-1217-032424.log line 1497). Job 377 rendered
+  the same clip without it. 1 of 5 first + last Sol HyperFlow calls; cause not established.
+
+Console manifest (read only, `/home/smarton/chat-run/master-1217/console/manifest.json`)
+- Model LightX2V: no case matches an arm by model. `hh` = ex4 first + last and `coffee` = st1 text match our 10 s cases in prompt sha256,
+  seeds 42-44, 1344x768, 243 frames. Clips copied (hashes equal) to `/home/smarton/fasth3/private/t2058/console-captured/` with `manifest.json`
+  (identity fields, the unverified list, Console's single-call seconds: coffee 17.4/17.3/17.3, hh 19.7/19.1/19.1 submit to done; started to
+  completed 16-17 s). No 10-at-once batch, no device-complete / video-ready boundaries, no worker count in it. `momo`, `mallow`: not matched.
+- Not checked: that Console's ex4 start and end pictures are the files our case uses (Console's first.jpg sha256 809c50a1d4167126...).
+
+Sent
+- Rows note to ltx-rt-mac at 03:51 PST by `ttp note --reply 66b2e2f9d47efc9b` (filed as e48347560cd3b4aa): the forward-time finding with no
+  verdict, the per-op split proposal (not started without its plan), the new row, the guard observation, the Console binding.
+- Obligation progress o1128, o1129 recorded 03:51 PST. Box hours booked for jobs 374 (273 s) and 377 (212 s).
+
+Next step (the wake)
+1. `tail $Q/chain-steps.log`; `$PY $D/rows2058.py ohc 243`; `cat $Q/pair-pt.done`; `rows2058.py phs<N> 243`, `rows2058.py poc<N> 243`.
+2. `touch $Q/woke-pair $Q/woke-mark`. Post only new rows (the same-submit pair, ohc) in the hand-off `message`; reply to ltx-rt-mac with them.
+3. Add the Console captured clips beside the 10 s arms in the pair folders (label 'Console, captured (LightX2V)', another model).
+4. Book box hours per job (`tt-project/harness/bin/fasth3-box-hours add blx04 2058 <s> <what>`), obligation progress every 2 h.
+5. Final message once `$Q/chain.done`: stage split (`fasth3_ab.py table`), settings table (`setup.jsonl`: switches, pins, sol_config; the
+   cards; 5712), reconcile lines, gap to 8.0 s, the plain answers. Not in the chain: a card set-up arm for Flash, the 10-at-once rows, p4x.

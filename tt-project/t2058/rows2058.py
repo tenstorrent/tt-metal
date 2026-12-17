@@ -24,6 +24,12 @@ TRACKER = {("hhd", "text"): 20.1, ("hhd", "first+last"): 25.0, ("hhs", "text"): 
            ("hfs", "text"): 12.1, ("hfs", "first+last"): 16.8}
 
 
+for _n in "123":  # the same-submit pair (pairjob2058.sh): both arms in one broker job
+    NAME["phs" + _n] = "his HyperFlow 8 fwd Sol (proxy; Console deployed identity unverified)"
+    NAME["poc" + _n] = "ours HyperFlow 8 fwd with the proxy's Sol settings"
+    TRACKER[("phs" + _n, "text")], TRACKER[("phs" + _n, "first+last")] = 14.0, 18.1
+
+
 def rows(arm):
     out = []
     for f in sorted((Q / arm).glob(f"{arm}-*.json")):
