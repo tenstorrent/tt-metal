@@ -110,3 +110,16 @@ Luma lines are read on raw clips; the serving host corrects them for users.
      /home/smarton/fasth3/data/t2054/read/off/judge-off.txt), then `bash K/after2054.sh ov64` (rows only).
   4. Verdict by the PASSLINE. `off` passes every line on every seed and saves >= 0.05 s: one 10-at-once job (off and srv),
      then the landing (policy entry for the cell + off key + CPU test). Else nothing lands; hand off with the rows.
+- 22:41 PST 12-16: job 408 half way (round 1, seed 44), rows.jsonl on the box shows every arm's setting took effect:
+  `srv` tile_overlap 32 with decoder sdpa / to_qkv HiFi4, `off` 32 with HiFi2, `ov64` 64 with HiFi4.
+- 22:43 PST 12-16: the reads of NEXT 1-3 are folded into the wait: `ttp detach t2054-read` runs
+  `tt-project/t2054/read-all2054.sh` (waits for the chain's rc file, then secs, text, seam, after off, after ov64).
+  Outputs: /home/smarton/fasth3/data/t2054/read/{secs,text,seam,after-off,after-ov64}.txt, the judge in
+  read/off/judge-off.txt; its log and rc: tt-project/state/runs/8314/t2054-read.log / .rc. Hand-off `waiting` on that rc.
+- NEXT (the wake): read `t2054-read.log` (each step's rc), then secs.txt -> post the `ROWS` notes (chip clock, host
+  load, QUIET row from /home/smarton/fasth3/data/t2054/box/quiet-rows.txt, srv against 13.415-13.446 s clip and
+  1.197 s decode of task 2040 on this box); text.txt and judge-off.txt (background line) decide `off` (steer 22:35: a
+  miss on either closes it, nothing lands, no second job); seam.txt is the finding on what is served. If after-off.txt
+  says 'CPU rescore due', run its printed `ttp detach` command, then `bash tt-project/t2054/after2054.sh off` again.
+  A failed step: run it alone (NEXT list above). Then step 4 above, and the hand-off (result.json `message`: per arm
+  seconds beside lines, verdict, nothing landed or the commit; row 1 of task 2053's table is in the base, no open cut).
