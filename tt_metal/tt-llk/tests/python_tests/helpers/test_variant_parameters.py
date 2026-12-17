@@ -8,6 +8,7 @@ import struct
 from abc import ABC, abstractmethod
 from ctypes import c_uint32
 from dataclasses import dataclass, field
+from enum import IntEnum
 from typing import ClassVar
 
 from .chip_architecture import ChipArchitecture, get_chip_architecture, quasar_variant
@@ -34,6 +35,7 @@ from .llk_params import (
     MathOperation,
     NarrowTile,
     PackerReluType,
+    PackL1AccDst,
     PackReconfig,
     PackUntilizeBenchmark,
     PerfRunType,
@@ -96,6 +98,14 @@ class RuntimeParameter(ABC):
 
 
 @dataclass
+class LOOP_FACTOR(TemplateParameter):
+    loop_factor: int = 1
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint32_t LOOP_FACTOR = {self.loop_factor};"
+
+
+@dataclass
 class THROTTLE_LEVEL(TemplateParameter):
     throttle_level: int = 0
 
@@ -127,12 +137,22 @@ class MATMUL_ROW_MOP(TemplateParameter):
 
 @dataclass
 class CONFIGURE_REMAP(TemplateParameter):
-    """Blackhole fast untilize: False selects the skip-remap math init (Dest remap already configured)."""
+    """Blackhole fast untilize / fast tilize: False selects the skip-remap math init (Dest remap already configured)."""
 
     configure_remap: bool = True
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool CONFIGURE_REMAP = {str(self.configure_remap).lower()};"
+
+
+@dataclass
+class REINIT_PER_ROW(TemplateParameter):
+    """Fast tilize: run init, one tile row and uninit inside TILE_LOOP for every row, as pool2d does."""
+
+    reinit_per_row: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_ROW = {str(self.reinit_per_row).lower()};"
 
 
 @dataclass
@@ -204,6 +224,47 @@ class SFPU_BCAST_DIM(TemplateParameter):
         return f"constexpr auto BCAST_DIM = ckernel::BroadcastType::{self.sfpu_bcast_dim.value};"
 
 
+class BcastKernel(IntEnum):
+    """The entry points of ``ckernel_sfpu_binary_bcast.h``, in the order of the
+    ``BCAST_KERNEL_*`` constants in ``quasar/sfpu_binary_bcast_quasar_test.cpp``.
+
+    One source of truth for the Python side: :class:`SFPU_BCAST_KERNEL` and the test's
+    ``KERNELS`` table both name members here instead of repeating the bare index. Keep the
+    values in step with that C++ list; its ``static_assert`` only checks the upper bound, so a
+    wrong index runs a different kernel without failing.
+    """
+
+    COL_FULL = 0
+    COL_ROWS_0_15 = 1
+    COL_BAND = 2
+    NORMALIZE_COL = 3
+    NORMALIZE_COL_TWO_TILES = 4
+    RESIDUAL_NORMALIZE_COL = 5
+    NORMALIZE_SCALAR = 6
+
+
+@dataclass
+class SFPU_BCAST_KERNEL(TemplateParameter):
+    """Which entry point of ``ckernel_sfpu_binary_bcast.h`` the Quasar
+    ``sfpu_binary_bcast_quasar_test.cpp`` kernel calls, and the band indices the 4-row
+    column-broadcast form takes. ``kernel`` is a :class:`BcastKernel`; the binop comes from :class:`MATH_OP` as ``SFPU_BINARY_OPERATION``.
+    """
+
+    kernel: BcastKernel = BcastKernel.COL_FULL
+    data_band: int = 0
+    bcast_band: int = 0
+
+    def convert_to_cpp(self) -> str:
+        # int() not the member: an IntEnum renders as its name, not its value, before Python 3.11.
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t SFPU_BCAST_KERNEL = {int(self.kernel)};",
+                f"constexpr std::uint32_t SFPU_BCAST_DATA_BAND = {self.data_band};",
+                f"constexpr std::uint32_t SFPU_BCAST_BCAST_BAND = {self.bcast_band};",
+            ]
+        )
+
+
 @dataclass
 class ACC_TO_DEST(TemplateParameter):
     acc_to_dest: bool
@@ -224,6 +285,14 @@ class REUSE_DEST_TYPE(TemplateParameter):
 class EN_DEST_REUSE(TemplateParameter):
     def convert_to_cpp(self) -> str:
         return "#define EN_DEST_REUSE"
+
+
+@dataclass
+class PER_OPERAND_SRC_FORMATS(TemplateParameter):
+    """Math configures SrcA and SrcB from each operand's unpacked format, not one shared format."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define PER_OPERAND_SRC_FORMATS"
 
 
 @dataclass
@@ -1045,11 +1114,14 @@ class PACK_NUM_TILES(TemplateParameter):
 
 @dataclass
 class SDPA_BCAST_NUM_TILES(TemplateParameter):
-    """Outer-loop tile count of the SDPA bcast-col SrcB-reuse MOP (``sdpa_bcast_col_srcb_reuse_test.cpp``).
+    """Tile count of the SDPA bcast-col reuse ops (``sdpa_bcast_col_srcb_reuse_test.cpp``,
+    ``sdpa_bcast_col_srca_srcb_reuse_test.cpp``).
 
-    A template argument on both the math and the unpack LLK (``num_tiles``), so it cannot be a
-    runtime parameter: one ``_llk_unpack_A_`` call walks this many tiles and the math MOP writes
-    them to consecutive DEST tiles. Emits ``constexpr std::uint32_t SDPA_BCAST_NUM_TILES``.
+    A template argument of the LLK (``num_tiles``), so it cannot be a runtime parameter. In
+    srcb_reuse it is the MOP outer-loop count on both math and unpack: one ``_llk_unpack_A_`` call
+    walks this many tiles and the math MOP writes them to consecutive DEST tiles. In
+    srca_srcb_reuse it is the number of MOP runs, one 16-row DEST chunk each.
+    Emits ``constexpr std::uint32_t SDPA_BCAST_NUM_TILES``.
 
     The field carries the ``sdpa_bcast_`` prefix so it stays globally unique
     (``test_perf_header_gate.py``); bare ``num_tiles`` belongs to ``PACK_NUM_TILES``.
@@ -1059,6 +1131,22 @@ class SDPA_BCAST_NUM_TILES(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr std::uint32_t SDPA_BCAST_NUM_TILES = {self.sdpa_bcast_num_tiles}u;"
+
+
+@dataclass
+class SDPA_BCAST_DENSE(TemplateParameter):
+    """``dense`` argument of ``_llk_math_sdpa_bcast_col_srcb_reuse_init_``.
+
+    When true, consecutive two-face output tiles sit 32 DEST rows apart instead of 64, and the
+    test's packer halves its tile W-stride to match. Emits ``constexpr bool SDPA_BCAST_DENSE``.
+    """
+
+    sdpa_bcast_dense: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr bool SDPA_BCAST_DENSE = {str(self.sdpa_bcast_dense).lower()};"
+        )
 
 
 @dataclass
@@ -1258,6 +1346,26 @@ class DEST_SYNC(TemplateParameter):
         return (
             f"constexpr auto dest_sync = ckernel::DstSync::Sync{self.dest_sync.name};"
         )
+
+
+@dataclass
+class REINIT_PER_TILE(TemplateParameter):
+    """Reissue the op init before every tile, as production does when one loop interleaves the op with others."""
+
+    reinit_per_tile: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_TILE = {str(self.reinit_per_tile).lower()};"
+
+
+@dataclass
+class PRESERVE_ZERO_FLAG_FIRST(TemplateParameter):
+    """Leave the Src zero flag at preserve before the op init, as an earlier data-movement op would."""
+
+    preserve_zero_flag_first: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool PRESERVE_ZERO_FLAG_FIRST = {str(self.preserve_zero_flag_first).lower()};"
 
 
 @dataclass
@@ -1632,6 +1740,29 @@ class TOPK_XL(TemplateParameter):
 
 
 @dataclass
+class TOPK_XL_QUASAR(TemplateParameter):
+    """Quasar-only knobs for ``quasar/topk_xl_quasar_test.cpp``.
+
+    ``topk_xl_move_segment``  K = 2048 Separate flow: move the sorted Dest tiles 0-3 to 4-7
+                              (``MoveSegmentResult``) and split and pack from tile 4.
+    ``topk_xl_presorted``     The stimulus arrives already sorted in sort-position order, so the
+                              harness skips the local sort and drives stamp / merge / rebuild / split
+                              without it.
+    """
+
+    topk_xl_move_segment: bool = False
+    topk_xl_presorted: bool = False
+
+    def convert_to_cpp(self) -> str:
+        lines = []
+        if self.topk_xl_move_segment:
+            lines.append("#define TOPK_XL_MOVE_SEGMENT 1")
+        if self.topk_xl_presorted:
+            lines.append("#define TOPK_XL_PRESORTED 1")
+        return "\n".join(lines)
+
+
+@dataclass
 class TOP32_RM(TemplateParameter):
     """Compile-time knobs for ``top32_rm_test.cpp`` (the DeepSeek top32_rm family).
 
@@ -1926,19 +2057,6 @@ class INPUT_DIMENSIONS(RuntimeParameter):
 
 
 @dataclass
-class LOOP_FACTOR(TemplateParameter, RuntimeParameter):
-    """Passed in ``templates`` it is a constexpr; in ``runtimes`` a RuntimeParams field."""
-
-    loop_factor: int = 1
-
-    def convert_to_cpp(self) -> str:
-        return f"constexpr std::uint32_t LOOP_FACTOR = {self.loop_factor};"
-
-    def convert_to_struct_fields(self) -> tuple[str, str]:
-        return f"std::uint32_t LOOP_FACTOR;", "I"
-
-
-@dataclass
 class TOP32_GEOMETRY(RuntimeParameter):
     """Top32 row geometry: runtime in normal builds, generated constants in SoL."""
 
@@ -2155,6 +2273,20 @@ class SFPU_DST_ROUNDING_MODE(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr ckernel::DstRoundingMode SFPU_DST_ROUNDING_MODE = {self.dst_rounding.cpp_enum_value};"
+
+
+@dataclass
+class L1_ACC_DST(TemplateParameter):
+    """L1 destination of each packed Dest tile (the C++ ``PackL1AccDst`` mirrors the Python enum)."""
+
+    l1_acc_dst: PackL1AccDst = PackL1AccDst.PerTile
+
+    def convert_to_cpp(self) -> str:
+        members = ", ".join(member.name for member in PackL1AccDst)
+        return (
+            f"enum class PackL1AccDst {{ {members} }};\n"
+            f"constexpr PackL1AccDst L1_ACC_DST = PackL1AccDst::{self.l1_acc_dst.name};"
+        )
 
 
 @dataclass
@@ -2935,3 +3067,41 @@ class GATED_REDUCE_SCALARS(RuntimeParameter):
             "\n".join(f"std::uint32_t {name.upper()};" for name in vars(self)),
             "IIII",
         )
+
+
+@dataclass
+class CT_DIM(TemplateParameter):
+    ct_dim: int
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint32_t CT_DIM = {self.ct_dim};"
+
+
+@dataclass
+class PRESERVE_SRC_ZERO_FLAG(TemplateParameter):
+    """Math sets the Src zero flag to keep before the custom init, as a preceding copy_init does."""
+
+    bcast_preserve: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool PRESERVE_SRC_ZERO_FLAG = {str(self.bcast_preserve).lower()};"
+
+
+@dataclass
+class BCAST_COL_COMPENSATED(TemplateParameter):
+    """Math runs LayerNorm Welford's compensated subtraction instead of the reuse op."""
+
+    bcast_compensated: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool COMPENSATED = {str(self.bcast_compensated).lower()};"
+
+
+@dataclass
+class BCAST_COL_REINIT_PER_BLOCK(TemplateParameter):
+    """Unpack and math re-run their inits once per dest section inside TILE_LOOP."""
+
+    bcast_reinit_per_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_BLOCK = {str(self.bcast_reinit_per_block).lower()};"

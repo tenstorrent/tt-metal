@@ -14,6 +14,7 @@ from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
+    docstring_sharded_params,
     interleaved_memory_config,
 )
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
@@ -633,6 +634,108 @@ def test_reshape_view_of_over_padded_tile_input(shape, padded_shape, output_shap
 
     assert tuple(output.shape) == output_shape
     assert output.buffer_address() == input_tensor.buffer_address()
+    assert_exact(values.reshape(output_shape), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [ttnn.bfloat16, ttnn.float32, ttnn.int32, ttnn.uint32, ttnn.bfloat8_b],
+    ids=["bfloat16", "float32", "int32", "uint32", "bfloat8_b"],
+)
+@pytest.mark.parametrize(
+    "shape, padded_shape, output_shape",
+    [
+        ((2, 32, 64), (2, 64, 64), (64, 64)),
+        ((2, 64, 64), (2, 96, 64), (128, 64)),
+        ((2, 32, 40), (2, 32, 96), (64, 40)),
+        ((2, 32, 64), (2, 64, 64), (1, 64, 64)),
+        ((2, 16, 64), (2, 64, 64), (32, 64)),
+        ((2, 32, 64), (2, 64, 64), (4, 16, 64)),
+        ((2, 32, 64), (2, 64, 64), (2, 2048)),
+        ((2, 32, 64), (2, 64, 64), (4096,)),
+    ],
+    ids=[
+        "height_tile_multiples",
+        "height_tile_multiples_64",
+        "width_over_padded",
+        "rank_kept",
+        "height_to_tile_multiple",
+        "height_from_tile_multiple",
+        "width_changes",
+        "rank_1",
+    ],
+)
+def test_reshape_over_padded_tile_input_changing_last_two_dims(shape, padded_shape, output_shape, dtype, device):
+    """ttnn.reshape that changes either of the last two dims of a TILE tensor padded past the next multiple of 32, as
+    ttnn.tilize_with_val_padding gives. The output holds the input's values in row-major order, in TILE layout with
+    its padded shape rounded up to the next tile multiple.
+
+    The copy into tight tiles takes a BFLOAT8_B input through BFLOAT16 and back, so its values are in +-[1, 2): with
+    one shared exponent they come back exactly from any block."""
+    if dtype == ttnn.bfloat8_b:
+        torch.manual_seed(0)
+        magnitude = 1 + torch.rand(shape)
+        torch_input = torch.where(torch.rand(shape) < 0.5, -magnitude, magnitude)
+        row_major = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, device=device)
+        input_tensor = ttnn.tilize_with_val_padding(row_major, list(padded_shape), 0.0, dtype=dtype)
+    else:
+        torch_input = full_range_input(shape, dtype)
+        row_major = ttnn.from_torch(torch_input, dtype=dtype, device=device)
+        integer = dtype in (ttnn.int32, ttnn.uint32)
+        input_tensor = ttnn.tilize_with_val_padding(row_major, list(padded_shape), 0 if integer else 0.0)
+    assert tuple(input_tensor.padded_shape) == padded_shape
+    values = ttnn.to_torch(input_tensor)
+
+    output = ttnn.reshape(input_tensor, output_shape)
+
+    assert tuple(output.shape) == output_shape
+    assert output.dtype == dtype
+    assert output.layout == ttnn.TILE_LAYOUT
+    if len(output_shape) > 1:
+        assert list(output.padded_shape)[-2:] == [math.ceil(dim / 32) * 32 for dim in output_shape[-2:]]
+    assert_exact(values.reshape(output_shape), ttnn.to_torch(output))
+
+
+# An L1 shard spec on the cores (0, 0) and (1, 0) for a (2, 64, 64) TILE tensor (128 x 64 as a 2D tensor).
+_OVER_PADDED_SHARDS = {
+    "height": (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (64, 64)),
+    "width": (ttnn.TensorMemoryLayout.WIDTH_SHARDED, (128, 32)),
+    "block": (ttnn.TensorMemoryLayout.BLOCK_SHARDED, (128, 32)),
+}
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.int32], ids=["bfloat16", "int32"])
+@pytest.mark.parametrize("sharding", list(_OVER_PADDED_SHARDS))
+@pytest.mark.parametrize(
+    "shape, output_shape",
+    [((2, 32, 64), (64, 64)), ((2, 16, 64), (32, 64)), ((2, 32, 64), (2, 2048)), ((2, 32, 64), (4, 16, 64))],
+    ids=["height_tile_multiples", "height_to_tile_multiple", "width_changes", "height_from_tile_multiple"],
+)
+@pytest.mark.parametrize("memory_config", [None, ttnn.DRAM_MEMORY_CONFIG], ids=["inherited", "dram"])
+def test_reshape_over_padded_sharded_tile_input(shape, output_shape, sharding, dtype, memory_config, device):
+    """The same reshape of an L1-sharded input padded to (2, 64, 64). The output holds the input's values in row-major
+    order. With no memory_config it stays in L1, and with one it uses that config."""
+    memory_layout, shard_shape = _OVER_PADDED_SHARDS[sharding]
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    sharded = ttnn.MemoryConfig(
+        memory_layout, ttnn.BufferType.L1, ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    )
+    row_major = ttnn.from_torch(full_range_input(shape, dtype), dtype=dtype, device=device)
+    input_tensor = ttnn.tilize_with_val_padding(
+        row_major, [2, 64, 64], 0.0 if dtype == ttnn.bfloat16 else 0, memory_config=sharded
+    )
+    assert input_tensor.is_sharded()
+    values = ttnn.to_torch(input_tensor)
+
+    output = ttnn.reshape(input_tensor, output_shape, memory_config=memory_config)
+
+    assert tuple(output.shape) == output_shape
+    assert output.dtype == dtype
+    assert output.layout == ttnn.TILE_LAYOUT
+    if memory_config is None:
+        assert output.memory_config().buffer_type == ttnn.BufferType.L1
+    else:
+        assert output.memory_config() == memory_config
     assert_exact(values.reshape(output_shape), ttnn.to_torch(output))
 
 
@@ -1513,8 +1616,9 @@ def _reshape_on_device_needs_l1_input(dtype, layout, input_last_dim, output_last
 @pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.reshape_on_device))
 def test_reshape_on_device_docstring_supported_inputs(dtype, layout, input_buffer_type, output_buffer_type, device):
     """Runs every dtype, layout and interleaved buffer type the ttnn.reshape_on_device docstring lists, keeping and
-    changing the last dim as its rules allow. A reshape that changes the last dim also runs into every interleaved
-    buffer type the docstring lists; one that keeps it gives a view of the input."""
+    changing the last dim as its rules allow, into every interleaved buffer type the docstring lists and with the
+    default memory_config. A reshape that keeps the last dim returns a view of the input when memory_config is None or
+    equal to the input's memory_config, and a copy using the provided memory_config otherwise."""
     check_readable(dtype, layout, input_buffer_type, output_buffer_type)
     cases = _RESHAPE_ON_DEVICE_CASES[layout]
     if dtype == ttnn.bfloat16 and layout == ttnn.ROW_MAJOR_LAYOUT:
@@ -1534,18 +1638,54 @@ def test_reshape_on_device_docstring_supported_inputs(dtype, layout, input_buffe
         )
         expected = ttnn.to_torch(input_tensor).reshape(output_shape)
         same_last_dim = output_last_dim == input_shape[-1]
-        output_memory_config = input_tensor.memory_config()
-        if not same_last_dim:
-            output_memory_config = interleaved_memory_config(output_buffer_type)
-        for memory_config in (output_memory_config, None):
+        for memory_config in (interleaved_memory_config(output_buffer_type), None):
             output = ttnn.reshape_on_device(input_tensor, *output_shape, memory_config=memory_config)
 
             assert output.dtype == dtype
             assert output.layout == layout
             assert output.memory_config() == (memory_config or input_tensor.memory_config())
-            if same_last_dim:
+            if same_last_dim and output.memory_config() == input_tensor.memory_config():
                 assert output.buffer_address() == input_tensor.buffer_address()
             assert_exact(expected, ttnn.to_torch(output))
+
+
+# A reshape that keeps the last dim, per layout, with the shard shape of each shard layout for its [rows, 64] output.
+_RESHAPE_ON_DEVICE_VIEW_CASES = {
+    ttnn.TILE_LAYOUT: ((1, 2, 64, 64), (1, 1, 128, 64)),
+    ttnn.ROW_MAJOR_LAYOUT: ((1, 2, 50, 64), (1, 1, 100, 64)),
+}
+_TWO_CORES = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+
+
+@pytest.mark.parametrize(
+    "memory_layout, buffer_type", docstring_sharded_params(ttnn.reshape_on_device, "Sharded output")
+)
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.reshape_on_device))
+def test_reshape_on_device_docstring_sharded_outputs(memory_layout, buffer_type, dtype, layout, device):
+    """Runs every dtype and layout the ttnn.reshape_on_device docstring lists, from a DRAM interleaved input, into each
+    shard layout and buffer type of its Sharded output item, with a reshape that keeps the last dim."""
+    check_readable(memory_layout, buffer_type, dtype, layout)
+    input_shape, output_shape = _RESHAPE_ON_DEVICE_VIEW_CASES[layout]
+    rows, width = math.prod(output_shape[:-1]), output_shape[-1]
+    shard_shape = (rows // 2, width) if memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED else (rows, width // 2)
+    memory_config = ttnn.MemoryConfig(
+        memory_layout, buffer_type, ttnn.ShardSpec(_TWO_CORES, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    )
+    input_tensor = ttnn.from_torch(
+        full_range_input(input_shape, dtype),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    expected = ttnn.to_torch(input_tensor).reshape(output_shape)
+
+    output = ttnn.reshape_on_device(input_tensor, *output_shape, memory_config=memory_config)
+
+    assert output.dtype == dtype
+    assert output.layout == layout
+    assert output.memory_config() == memory_config
+    assert_exact(expected, ttnn.to_torch(output))
 
 
 def test_reshape_on_device_rejects_unaligned_dram_rows(device, expect_error):

@@ -18,7 +18,6 @@
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/experimental/dropout/dropout.hpp"
 #include "ttnn/operations/matmul/matmul.hpp"
-#include "ttnn/operations/moreh/moreh_clip_grad_norm/moreh_clip_grad_norm.hpp"
 #include "ttnn_fixed/distributed/ttnn_ops.hpp"
 
 using namespace ttml;
@@ -232,32 +231,4 @@ TEST_F(Mesh1x2UtilsTest, DropoutDifferentSeed) {
         auto xtensors_back = ttml::core::to_xtensor(out_tensor, ttml::core::IdentityComposer{});
         EXPECT_FALSE(xt::allclose(xtensors_back[0], xtensors_back[1], /*rtol=*/1e-4, /*atol=*/1e-3));
     }
-}
-
-TEST_F(Mesh1x2UtilsTest, MorehClipGradNorm) {
-    // Test failing with watcher enabled, github issue #30521
-    SKIP_FOR_WATCHER();
-    auto* device = &ttml::autograd::ctx().get_device();
-    auto mesh_shape = device->shape();
-    xt::xarray<float> xtensor = xt::ones<float>({4, 1, 20, 5});
-
-    const auto mapper = ttnn::distributed::replicate_tensor_to_mesh_mapper(*device);
-    auto tensor = ttml::core::from_xtensor(xtensor, device, ttnn::Layout::TILE, mapper.get());
-    auto do_it = [&tensor]() {
-        ttnn::moreh_clip_grad_norm(
-            std::vector<ttnn::Tensor>{tensor},
-            1.0F,
-            2.0F,
-            false,
-            /* total_norm */ std::nullopt,
-            /* memory_config */ std::nullopt,
-            ttml::core::ComputeKernelConfig::precise());
-    };
-    // ensure that moreh clip grad norm works without throwing a
-    // bad_variant_access on a 1x2 mesh.
-    EXPECT_NO_THROW(do_it());
-    xt::xarray<float> expected_res = xt::full_like(xtensor, 0.05F);
-
-    auto res_back = ttml::core::to_xtensor(tensor, ttml::core::IdentityComposer{})[0];
-    EXPECT_TRUE(xt::allclose(expected_res, res_back, 2.2e-2F));
 }

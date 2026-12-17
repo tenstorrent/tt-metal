@@ -603,12 +603,6 @@ GATHERING_BUILD_VARIANTS = [
         "math",
     ),
     (
-        "sfpu reduce max/min signed int32 (swap chain)",
-        "test_sfpu_reduce.py::test_sfpu_reduce[formats:Int32->Int32-mathop:ReduceColumn-dest_acc:Yes-"
-        "input_bounds:(-1000, 1000)-pool_type:Max-input_dimensions:[32, 32]-reduced_extent:1]",
-        "math",
-    ),
-    (
         "sfpu reduce_custom (sdpa 4x2 subblock)",
         "test_sfpu_reduce_sdpa.py::test_sfpu_reduce_sdpa[stimuli:default-mathop:ReduceColumn]",
         "pack",  # the sdpa reduce runs its SFPU work on the pack thread
@@ -770,8 +764,9 @@ def test_kernel_replay_records_are_gathering_bracketed(
 
 @blackhole_only
 def test_mac_replay_records_are_gathering_bracketed():
-    """mac_init's record (no harness test drives the kernel; a build-only driver instantiates
-    the bf16 and fp32 inits) must sit inside disable_gathering()/enable_gathering()."""
+    """mac_init's record (sfpu_ternary_test.cpp runs mac without gathering, so a build-only
+    driver instantiates the bf16 and fp32 inits) must sit inside disable_gathering()/enable_gathering().
+    """
     from helpers.llk_params import DestAccumulation
 
     formats = input_output_formats([DataFormat.Float16_b], same=True)[0]

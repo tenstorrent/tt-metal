@@ -28,7 +28,7 @@ from loguru import logger
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.demos.common.prefill.media.splice import splice_media
+from models.demos.common.prefill.media.fetch import fetch_media, image_rows, report_failed
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res import TtAttnRes
 from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res_stream import BLOCK_SIZE, TtAttnResWalk
@@ -37,7 +37,7 @@ from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaStates
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import K3AttnContext, build_attention, build_kda_scalars
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.block import TtKimiK3Block
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.layer_schedule import KimiK3LayerSchedule
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice, fetch_media, report_failed
+from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.residual import TtAttnResResidual
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import mark_layer_cached
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
@@ -46,6 +46,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import packed_paddi
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
+from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 
 
 class TtKimiK3Transformer(LightweightModule):
@@ -476,8 +477,8 @@ class TtKimiK3Transformer(LightweightModule):
                 raise ValueError("media refs need a media_embedding_reader")
             media_refs, rows_of, failed = fetch_media(
                 self.media_embedding_reader,
-                self.embed.emb_dim,
                 media_refs,
+                image_rows(media_format, self.embed.emb_dim),
                 self.chunk_failure_sink,
                 self.media_failures,
             )
@@ -805,7 +806,7 @@ class TtKimiK3Transformer(LightweightModule):
             if media_refs:
                 hidden = self._splice_media(hidden, chunks, media_refs)
             elif traced and self.traced_media is not None:
-                embedded, hidden = hidden, splice_media(hidden, self.traced_media.buffers)
+                embedded, hidden = hidden, self.traced_media.splice(hidden)
                 ttnn.deallocate(embedded)
             if self.inbound_planes > 1:
                 # A capacity probe past layer 0 (PREFILL_PP_LAYER_OFFSET), as in forward: no upstream rank sends the

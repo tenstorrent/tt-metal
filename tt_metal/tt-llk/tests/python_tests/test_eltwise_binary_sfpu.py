@@ -736,6 +736,7 @@ def sfpu_binary(
         "test_name": "sources/sfpu_binary_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(block_dimensions, block_dimensions),
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
@@ -749,7 +750,6 @@ def sfpu_binary(
             TILE_COUNT(result_tile_cnt),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES(),
             ZERO_POINT(0),
             OUT_ZERO_POINT(0),
@@ -1079,6 +1079,31 @@ def test_eltwise_binary_sfpu_div(formats, dest_acc, **run_kwargs):
         MathOperation.SfpuElwdiv,
         broadcast_type=LlkBroadcastType.None_,
         **run_kwargs,
+    )
+
+
+# Every dividend class over both signed zeros; the random and nightly edge sweeps never
+# divide by -0. The golden flushes a subnormal dividend, so it gives NaN like 0 / 0.
+_DIV_BY_SIGNED_ZERO_PAIRS = [
+    (a, b)
+    for a in (0.0, -0.0, 1.5, -1.5, 1e-40, -1e-40, math.inf, -math.inf, math.nan)
+    for b in (0.0, -0.0)
+]
+
+
+# Float32 with a 32-bit Dest delivers -0.0 and subnormal operands to the SFPU intact.
+@parametrize(
+    formats=input_output_formats([DataFormat.Float32]),
+    dest_acc=[DestAccumulation.Yes],
+)
+def test_eltwise_binary_sfpu_div_by_signed_zero(formats, dest_acc):
+    sfpu_binary(
+        formats,
+        dest_acc,
+        MathOperation.SfpuElwdiv,
+        src_A_override=_build_paired_tile_override(
+            _DIV_BY_SIGNED_ZERO_PAIRS, torch.float32
+        ),
     )
 
 
@@ -1439,6 +1464,7 @@ def _run_sfpu_binary_word_pairs(
         "test_name": "sources/sfpu_binary_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(input_dimensions, input_dimensions),
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
@@ -1453,7 +1479,6 @@ def _run_sfpu_binary_word_pairs(
             TILE_COUNT(tile_cnt_A),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES(),
             ZERO_POINT(zero_point_bits),
             OUT_ZERO_POINT(out_zero_point_bits),
@@ -2878,6 +2903,7 @@ def _run_sfpu_add_top_row(
         "test_name": "sources/sfpu_binary_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(input_dimensions, input_dimensions),
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
@@ -2891,7 +2917,6 @@ def _run_sfpu_add_top_row(
             TILE_COUNT(tile_cnt_A),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES(),
             ZERO_POINT(0),
             OUT_ZERO_POINT(0),
@@ -3111,6 +3136,7 @@ def _run_sfpu_binary_bcast(
         "test_name": "sources/sfpu_binary_bcast_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(input_dimensions, input_dimensions),
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
@@ -3125,7 +3151,6 @@ def _run_sfpu_binary_bcast(
             TILE_COUNT(tile_cnt_A + tile_cnt_B),
             NUM_BLOCKS(num_blocks),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            LOOP_FACTOR(loop_factor),
             NUM_FACES(),
             ZERO_POINT(0),
             # Unread by this kernel. Present so the report columns match sfpu_binary.
