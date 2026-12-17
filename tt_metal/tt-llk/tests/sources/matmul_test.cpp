@@ -28,6 +28,7 @@
 // a ttnn kernel's plain matmul_block_init / matmul_block: none of the harness's unpack and math opt-ins, the compute API's direction
 #undef MATMUL_REUSE_DIR
 #undef MATMUL_PHASE_ELIDE
+#undef MATMUL_FORM_KEYS
 #undef MATMUL_TRUE_MAIN
 #undef MATMUL_BLOCK
 #undef MATMUL_KEY_IN0
@@ -40,6 +41,8 @@
 #undef MATMUL_ROW_MOP
 #undef MATMUL_ROW_END_FOLD
 #undef MATMUL_STREAM_NARROW
+#undef MATMUL_STREAM_Z
+#undef MATMUL_UNPACK_TTSYNC
 #undef MATMUL_UNPACK_TTSYNC_EXCL
 #undef MATMUL_TTSYNC_BLOCK
 #undef MATMUL_PROD_KEYS
@@ -115,6 +118,13 @@ constexpr ckernel::MathFidelity MATMUL_FIDELITY = MATH_FIDELITY;
 #else
 #define MATMUL_TILE_SIZE_IN0 TILE_SIZE_UNPACK_A
 #define MATMUL_TILE_SIZE_IN1 TILE_SIZE_UNPACK_B
+#endif
+// the tile sizes the unpack call strides in0 and in1 by: in0 goes through unpacker 1 (TILE_SIZE_UNPACK_B), in1 through unpacker 0 (TILE_SIZE_UNPACK_A), which
+// differ where the operands are of different formats or tile shapes; every other kernel keeps in1 on the size of in0 (the tiles of a tiny in0 sit in full-size slots)
+#if defined(MATMUL_OPERAND_SIZES) || defined(MATMUL_MIXED_STRIDE)
+#define MATMUL_CALL_TILE_SIZE_IN1 TILE_SIZE_UNPACK_A
+#else
+#define MATMUL_CALL_TILE_SIZE_IN1 TILE_SIZE_UNPACK_B
 #endif
 
 // reuse direction of the block (llk_matmul_forms.h matmul_reuse_dir), chosen by the test's python key from the operand formats
@@ -439,7 +449,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 48
         START_PERF_MEASURE("INIT")
-#line 390
+#line 393
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
             formats.unpack_A_src,
             formats.unpack_B_src,
@@ -449,7 +459,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             in0_tile_r_dim < FACE_R_DIM ? in0_tile_r_dim : FACE_R_DIM,
             num_faces_B, // in1
             num_faces_A, // in0
-#ifdef MATMUL_OPERAND_SIZES
+#if defined(MATMUL_OPERAND_SIZES) || defined(MATMUL_MIXED_STRIDE)
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B);
 #else
@@ -483,7 +493,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 64
         START_PERF_MEASURE("TILE_LOOP")
-#line 434
+#line 437
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
@@ -512,7 +522,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             j /*tile_index_a*/,
                             j * CT_DIM /*tile_index_b*/,
                             TILE_SIZE_UNPACK_B,
-                            TILE_SIZE_UNPACK_B, // in1 tiles sit in full-size L1 slots; TILE_SIZE_UNPACK_A is scaled for tiny in0
+                            MATMUL_CALL_TILE_SIZE_IN1, // in1 tiles sit in full-size L1 slots; TILE_SIZE_UNPACK_A is scaled for tiny in0
                             in0_tensor_shape,
                             in1_tensor_shape,
                             CT_DIM,
@@ -913,7 +923,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 131
         START_PERF_MEASURE("INIT")
-#line 839
+#line 842
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
 #ifdef MATMUL_SFPU_AFTER
@@ -932,7 +942,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 138
         START_PERF_MEASURE("TILE_LOOP")
-#line 856
+#line 859
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
@@ -1198,12 +1208,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
     [[maybe_unused]] constexpr bool matmul_const_count     = false;
     [[maybe_unused]] constexpr std::uint32_t matmul_ntiles = 0;
 #endif
+#ifdef MATMUL_L1_FUNC
+    // packer L1 accumulate: the blocks of a group pack onto the same result tiles, the first writes and the later ones accumulate (as the ttnn bmm kernels spill partials)
+    [[maybe_unused]] constexpr std::uint32_t result_block_stride = 0;
+#else
     [[maybe_unused]] const std::uint32_t result_block_stride = NUM_TILES_IN_BLOCK;
+#endif
 
     {
 #line 205
         START_PERF_MEASURE("INIT")
-#line 1110
+#line 1118
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
             formats.pack_src,
             formats.pack_dst,
@@ -1239,7 +1254,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 220
         START_PERF_MEASURE("TILE_LOOP")
-#line 1140
+#line 1148
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
         }
@@ -1297,6 +1312,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         _llk_packer_wait_for_math_done_();
                     }
+#ifdef MATMUL_L1_FUNC
+                    reconfigure_packer_l1_acc(block % MATMUL_L1_FUNC == 0 ? 0 : 1);
+#endif
 #if MATMUL_PACK_SHIM
                     matmul_pack_block<matmul_const_count, matmul_ntiles>(DST_INDEX, NUM_TILES_IN_BLOCK);
 #else
@@ -1315,6 +1333,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
                 }
             }
+#ifdef MATMUL_L1_FUNC
+            reconfigure_packer_l1_acc(0);
+#endif
         }
         PROFILER_SYNC();
     }

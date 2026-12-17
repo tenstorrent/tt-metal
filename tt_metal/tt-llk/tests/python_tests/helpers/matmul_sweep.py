@@ -4,6 +4,7 @@
 """
 Helper functions for dimension-related calculations in matrix operations and Matmul test configurations for matmul test sweeping.
 """
+
 from dataclasses import dataclass
 from typing import Iterable, List, NamedTuple, Tuple
 
@@ -1166,6 +1167,17 @@ _PACK_DENSE_CELLS = {
     ("LoFi", "B8", "F32", "F32", 1, 4, 4): 0,
     ("LoFi", "B8", "F32", "F32", 4, 1, 4): 0,
 }
+
+
+def first_of_each(cases, key) -> set:
+    """The positions of the first case of every value of key(case): the part of a sweep that the nightly runs."""
+    seen, first = set(), set()
+    for i, case in enumerate(cases):
+        k = key(case)
+        if k not in seen:
+            seen.add(k)
+            first.add(i)
+    return first
 
 
 def matmul_pack_form(

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Two CHIP_ARCH passes: gathering is @blackhole_only, the out-of-tree contract inherits CHIP_ARCH so blackhole runs it too,
-# and the accuracy suite judges the table of the CHIP_ARCH it runs under, so blackhole runs it over its own table.
+# the matmul stream and stride key rules check Blackhole's keys, and the accuracy suite judges the table of the CHIP_ARCH it runs under, so blackhole runs it over its own table.
 # -c and --confcutdir keep this suite's pytest.ini when a parent checkout has its own.
 # Do not export PYTHONPATH: the plugin inserts tools/python, and the out-of-tree child copies this environment.
 
@@ -38,7 +38,7 @@ pytest "${COMMON[@]}" "${XDIST[@]}" \
 export CHIP_ARCH=blackhole
 # A directory plus -k, not two files: file args outside the rootdir leave classname empty in the junit report.
 pytest "${COMMON[@]}" ../hardware_free \
-    -k "test_gathering_config or test_out_of_tree_contract" \
+    -k "test_gathering_config or test_out_of_tree_contract or test_matmul_mixed_stride or test_matmul_stream_reuse_exclusive" \
     --junitxml=pytest-report-hardware-free-blackhole.xml \
     || pytest_exit=$?
 # The accuracy suite by its directory, not by -k: a renamed directory fails here rather than selecting nothing.

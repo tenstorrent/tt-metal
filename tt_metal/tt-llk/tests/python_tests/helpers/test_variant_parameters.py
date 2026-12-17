@@ -532,6 +532,8 @@ _MATMUL_MAIN_FORM_KEEP = (
     "MATMUL_L1_ACC",
     "PACK_SRC_FROM_OUTPUT",
     "MATMUL_MATH_HARNESS",
+    # operands of different formats: the kernel strides each by its own tile size
+    "MATMUL_MIXED_STRIDE",
     # matmul_test.cpp's kernel parameters that are templates, not keyed by the block
     "LOOP_FACTOR",
     "UNPACK_TRANS_FACES",
@@ -1519,6 +1521,44 @@ class MATMUL_PROD_KEYS(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return "#define MATMUL_PROD_KEYS"
+
+
+@dataclass
+class MATMUL_FORCE_FORM(TemplateParameter):
+    """The math MOP kind (0 tile MOP, 1 rows MOP of the default form, 2 row MOP: also pass MATMUL_ROW_MOP) and the hoisted unpack
+    of a cell, whatever the forms table says. Measures every form of a cell so any key can be judged without another run.
+
+    Both fields are report columns: the forms of a cell share every other sweep parameter, so without them the rows of the forms
+    would collide on one key."""
+
+    form_kind: int = 0
+    form_hoist: int = 0
+
+    def __post_init__(self):
+        self.form_hoist = int(self.form_hoist)
+
+    def convert_to_cpp(self) -> str:
+        return f"#define MATMUL_FORCE_FORM {2 * self.form_kind + self.form_hoist}"
+
+
+@dataclass
+class MATMUL_MIXED_STRIDE(TemplateParameter):
+    """Wormhole and Blackhole matmul functional test with operands of different formats: operand A (in0) is strided by the tile size of unpacker 1."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_MIXED_STRIDE"
+
+    @staticmethod
+    def for_formats(formats, in0_r_dim: int = 32) -> list:
+        """[MATMUL_MIXED_STRIDE()] on Wormhole and Blackhole where in1 and in0 are of different formats and in0 is a full 32 row tile (a tiny in0 keeps the size of unpacker 1 for both operands), else []."""
+        if get_chip_architecture() not in (
+            ChipArchitecture.WORMHOLE,
+            ChipArchitecture.BLACKHOLE,
+        ):
+            return []
+        if formats.input_format == formats.input_format_B or in0_r_dim != 32:
+            return []
+        return [MATMUL_MIXED_STRIDE()]
 
 
 @dataclass
