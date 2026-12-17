@@ -44,6 +44,7 @@ from ttml.formats.hf import HF_FLOAT_DTYPES, check_fused_layout
 from ttml.formats.hf._reader import _rule_agreement_sig
 from ttml.formats.hf._spec import validate_str_collection
 from ttml.formats.hf._writer import (
+    _BF16,
     _cast_for_export,
     _check_rank_zero,
     _export_dtype,
@@ -573,7 +574,9 @@ def export_peft_from_checkpoint(
         if key in seen_rules:
             raise ValueError(f"{prefix}: maps to the same spec rule {key!r} as {seen_rules[key]}")
         seen_rules[key] = prefix
-        adapted = tuple(_leaf(ref.name) in wanted for ref in rule.target.tensors)
+        adapted = tuple(
+            _leaf(ref.name) in wanted or ref.name.removesuffix(".weight") in wanted for ref in rule.target.tensors
+        )
         projections = [_leaf(ref.name) for ref in rule.target.tensors]
         rank = _check_positive_int(int(entries[b_name].canonical_shape[-1]), name=f"{b_name}.rank")
         a_rows = int(entries[name].canonical_shape[-2])
@@ -593,7 +596,15 @@ def export_peft_from_checkpoint(
         expected_a, expected_b = _expected_lora_shapes(layer)
         check_canonical_shape(name, expected_a, entries[name].canonical_shape)
         check_canonical_shape(b_name, expected_b, entries[b_name].canonical_shape)
-        seen.update(p for p, has in zip(projections, adapted) if has)
+        for ref, has in zip(rule.target.tensors, adapted, strict=True):
+            if not has:
+                continue
+            leaf = _leaf(ref.name)
+            qual = ref.name.removesuffix(".weight")
+            if leaf in wanted:
+                seen.add(leaf)
+            if qual in wanted:
+                seen.add(qual)
         layers.append(layer)
     if not layers:
         raise ValueError(f"{ckpt_dir} holds no LoRA adapters")
@@ -766,6 +777,7 @@ def load_peft(
             )
 
         manifest: list[tuple[str, str, str, tuple[int, ...]]] = []
+        bf16_overflows: set[str] = set()
         for norm_key in sorted(expected_shapes):
             raw_key = raw_keys[norm_key]
             header = handle.get_slice(raw_key)
@@ -778,6 +790,15 @@ def load_peft(
                 raise ValueError(
                     f"{norm_key}: has shape {shape}, the model's adapter needs {expected_shapes[norm_key]}"
                 )
+            value = _check_peft_array_dtype(norm_key, handle.get_tensor(raw_key))
+            if not np.isfinite(value).all():
+                raise ValueError(f"{norm_key}: adapter contains non-finite values (NaN or Inf)")
+            if stored_dtype == "F32" and value.size > 0:
+                with np.errstate(over="ignore", invalid="ignore"):
+                    peak = np.asarray(np.abs(value).max(), dtype=np.float32).astype(_BF16)
+                if not np.isfinite(peak):
+                    bf16_overflows.add(norm_key)
+            del value
             manifest.append((norm_key, raw_key, stored_dtype, shape))
 
         # Check shared-A equality up front so no parameter is written if a per-projection adapter is loaded into a
@@ -829,6 +850,15 @@ def load_peft(
                         supported = ", ".join(sorted(_STORED_FLOAT_DTYPES))
                         raise ValueError(f"{name}: load_peft supports {supported} parameters, not {info.dtype}")
                     check_canonical_shape(name, shape, info.canonical_shape)
+                if bf16_overflows:
+                    for ref, has_adapter in zip(layer.rule.target.tensors, layer.adapted, strict=True):
+                        if not has_adapter:
+                            continue
+                        key_a, key_b = peft_keys(ref.name)
+                        if infos[layer.a].dtype == "BF16" and key_a in bf16_overflows:
+                            raise ValueError(f"{key_a}: converting float32 adapter to BF16 overflows to non-finite")
+                        if infos[layer.b].dtype == "BF16" and key_b in bf16_overflows:
+                            raise ValueError(f"{key_b}: converting float32 adapter to BF16 overflows to non-finite")
 
         def stream() -> Iterator[tuple[str, np.ndarray]]:
             for layer in layers:

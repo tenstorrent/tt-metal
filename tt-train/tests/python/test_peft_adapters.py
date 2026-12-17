@@ -541,6 +541,43 @@ def test_load_peft_uses_assign_canonical_stream_and_checks_fused_layout(tmp_path
     monkeypatch.setattr(dcp, "assign_canonical_stream", ok_stream)
     load_peft(fake_model, spec, unprefixed_dir, base_model_name_or_path="base")
 
+    # Non-finite values (e.g. finite A + NaN B) and F32->BF16 overflow are refused before stream() yields anything.
+    streamed: list[str] = []
+
+    def tracking_stream(model, prepare, *, roles, wording, ranks):
+        with ExitStack() as stack:
+            plan = prepare(stack)
+            a_info = make_fake_tensor_info(layer.a, (1, 1, RANK, 64), dtype="BF16")
+            b_info = make_fake_tensor_info(layer.b, (1, 1, 128, RANK), dtype="BF16")
+            plan.validate_model({layer.a: a_info, layer.b: b_info})
+            for k, _ in plan.stream():
+                streamed.append(k)
+            return tuple(streamed)
+
+    monkeypatch.setattr(dcp, "assign_canonical_stream", tracking_stream)
+
+    nan_b_dir = tmp_path / "nan_b"
+    nan_b_dir.mkdir()
+    (nan_b_dir / ADAPTER_CONFIG_NAME).write_text((adapter_dir / ADAPTER_CONFIG_NAME).read_text(encoding="utf-8"))
+    nan_tensors = lora_to_peft(a_arr, b_arr, layer)
+    q_b_key = peft_keys("model.layers.0.self_attn.q_proj.weight")[1]
+    nan_tensors[q_b_key] = nan_tensors[q_b_key].copy()
+    nan_tensors[q_b_key][0, 0] = np.nan
+    save_file(nan_tensors, str(nan_b_dir / ADAPTER_WEIGHTS_NAME))
+    with expect_error(ValueError, "non-finite"):
+        load_peft(fake_model, spec, nan_b_dir, base_model_name_or_path="base")
+    assert not streamed
+
+    ovf_b_dir = tmp_path / "ovf_b"
+    ovf_b_dir.mkdir()
+    (ovf_b_dir / ADAPTER_CONFIG_NAME).write_text((adapter_dir / ADAPTER_CONFIG_NAME).read_text(encoding="utf-8"))
+    ovf_tensors = lora_to_peft(a_arr, b_arr, layer)
+    ovf_tensors[q_b_key] = np.full_like(ovf_tensors[q_b_key], 3.4e38, dtype=np.float32)
+    save_file(ovf_tensors, str(ovf_b_dir / ADAPTER_WEIGHTS_NAME))
+    with expect_error(ValueError, "overflows"):
+        load_peft(fake_model, spec, ovf_b_dir, base_model_name_or_path="base")
+    assert not streamed
+
 
 def test_adapted_weight_rejects_layer_mismatch_and_leaf_collisions(expect_error):
     from ttml.models.llama import Llama, LlamaConfig
@@ -783,6 +820,43 @@ def test_export_peft_live_extra_trainable_and_checkpoint_edge_cases(tmp_path, mo
     monkeypatch.setattr(dcp, "read_index", lambda _d: empty_idx)
     with expect_error(ValueError, "no LoRA adapters"):
         export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "out", "base", ["o_proj"], 8.0)
+
+    # Qualified per-layer target_modules (q_proj only in layer 0, v_proj only in layer 1) export offline cleanly.
+    l0_a = "LoraModel/model/blocks/0/attention/qkv_linear/lora_A"
+    l0_b = "LoraModel/model/blocks/0/attention/qkv_linear/lora_B"
+    l1_a = "LoraModel/model/blocks/1/attention/qkv_linear/lora_A"
+    l1_b = "LoraModel/model/blocks/1/attention/qkv_linear/lora_B"
+    per_layer_idx = SimpleNamespace(
+        trainable_only=True,
+        entries={
+            f"model/{l0_a}": make_fake_dcp_entry(f"model/{l0_a}", (1, 1, RANK, 64)),
+            f"model/{l0_b}": make_fake_dcp_entry(f"model/{l0_b}", (1, 1, 128, RANK)),
+            f"model/{l1_a}": make_fake_dcp_entry(f"model/{l1_a}", (1, 1, RANK, 64)),
+            f"model/{l1_b}": make_fake_dcp_entry(f"model/{l1_b}", (1, 1, 128, RANK)),
+        },
+    )
+    b0 = np.zeros((128, RANK), dtype=np.float32)
+    b0[:64] = 1.0  # q_proj rows only
+    b1 = np.zeros((128, RANK), dtype=np.float32)
+    b1[96:] = 2.0  # v_proj rows only
+    per_layer_arrays = {
+        l0_a: np.ones((RANK, 64), dtype=np.float32),
+        l0_b: b0,
+        l1_a: np.full((RANK, 64), 3.0, dtype=np.float32),
+        l1_b: b1,
+    }
+    monkeypatch.setattr(dcp, "read_index", lambda _d: per_layer_idx)
+    monkeypatch.setattr(dcp, "iter_canonical", lambda _d, names, index: [(n, per_layer_arrays[n]) for n in names])
+    qual_targets = ["model.layers.0.self_attn.q_proj", "model.layers.1.self_attn.v_proj"]
+    qual_out = export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "qual_out", "base", qual_targets, 8.0)
+    qual_cfg = json.loads((qual_out / ADAPTER_CONFIG_NAME).read_text(encoding="utf-8"))
+    assert qual_cfg["target_modules"] == qual_targets
+    from safetensors.numpy import load_file as _load_st
+
+    qual_tensors = _load_st(str(qual_out / ADAPTER_WEIGHTS_NAME))
+    assert sorted(qual_tensors) == sorted(
+        [*peft_keys("model.layers.0.self_attn.q_proj.weight"), *peft_keys("model.layers.1.self_attn.v_proj.weight")]
+    )
 
     # _write_adapter refuses when adapter_config.json is an existing directory, and overwrites existing files cleanly.
     layer = _qkv_layer(adapted=(True, False, False))
