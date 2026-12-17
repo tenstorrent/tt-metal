@@ -449,10 +449,9 @@ void Cluster::assign_mem_channels_to_devices(
 }
 
 void Cluster::get_metal_desc_from_tt_desc() {
-    // UMD leaves device_descriptor_file_path empty when it uses an arch-default soc descriptor (silicon, or a ttsim
-    // image that ships no soc_descriptor.yaml); only then is it set, on a copy (public field on tt::umd::SocDescriptor),
-    // for metal_SocDescriptor's dram_views YAML load. A descriptor UMD loaded from a YAML, as for IP clients'
-    // silicon, keeps its own path.
+    // UMD has no device descriptor path when it uses an arch-default soc descriptor (silicon, or a ttsim image that
+    // ships no soc_descriptor.yaml); only then does metal_SocDescriptor read its dram_views from Metal's YAML. A
+    // descriptor UMD loaded from a YAML, as for IP clients' silicon, keeps its own path.
     std::string default_dram_metadata_yaml;
     if (this->target_type_ == TargetDevice::Silicon || this->target_type_ == TargetDevice::Simulator) {
         default_dram_metadata_yaml = get_soc_description_file(this->arch_, this->target_type_, rtoptions_);
@@ -476,10 +475,11 @@ void Cluster::get_metal_desc_from_tt_desc() {
         }
     }
     for (const auto& id : this->driver_->get_target_device_ids()) {
-        tt::umd::SocDescriptor umd_soc = this->driver_->get_soc_descriptor(id);
+        const tt::umd::SocDescriptor& umd_soc = this->driver_->get_soc_descriptor(id);
+        std::optional<std::string> dram_metadata_yaml_path;
         if ((this->target_type_ == TargetDevice::Silicon || this->target_type_ == TargetDevice::Simulator) &&
-            umd_soc.device_descriptor_file_path.empty()) {
-            umd_soc.device_descriptor_file_path = default_dram_metadata_yaml;
+            umd_soc.get_device_descriptor_file_path().empty()) {
+            dram_metadata_yaml_path = default_dram_metadata_yaml;
         }
         const bool fully_backed =
             emulator_model != nullptr && tt_metal::quasar_emu::backs_declared_dram(umd_soc.dram_bank_size);
@@ -492,6 +492,7 @@ void Cluster::get_metal_desc_from_tt_desc() {
             this->get_cluster_desc()->get_board_type(id),
             this->target_type_ == TargetDevice::Silicon ? read_mrisc_noc2axi_ports(this->driver_->get_tt_device(id))
                                                         : std::nullopt,
+            dram_metadata_yaml_path,
             dram_view_size_limit);
         if (dram_view_size_limit.has_value()) {
             log_info(
