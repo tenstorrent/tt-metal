@@ -1,0 +1,13 @@
+{
+  "note": "New: the quality cost of all_bf8_lofi, measured instead of assumed. Report-only until pinned with --generate_baseline.",
+  "quality.psnr": {
+    "gate": "report",
+    "unit": "dB"
+  },
+  "quality.pcc": {
+    "gate": "report"
+  },
+  "time.speedup": {
+    "gate": "report"
+  }
+}
