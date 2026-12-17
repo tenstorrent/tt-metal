@@ -267,6 +267,32 @@ class SFPU_BCAST_KERNEL(TemplateParameter):
 
 
 @dataclass
+class SFPU_BCAST_SCALAR(TemplateParameter):
+    """``sfpu_mul_bcast_scalar`` arguments for ``quasar/sfpu_binary_bcast_forms_quasar_test.cpp``.
+
+    ``sfpu_bcast_tiles`` are the Dest operand tiles T0..T3 (data, scalar, data, unused; see the C++
+    header comment); the iterations and vector mode are the ``sfpu_mul_bcast_scalar`` arguments.
+    """
+
+    sfpu_bcast_tiles: tuple = (0, 1, 2, 3)
+    sfpu_bcast_scalar_iterations: int = 8
+    sfpu_bcast_vector_mode: VectorMode = VectorMode.RC
+
+    def convert_to_cpp(self) -> str:
+        t0, t1, t2, t3 = self.sfpu_bcast_tiles
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t SFPU_BCAST_T0 = {t0};",
+                f"constexpr std::uint32_t SFPU_BCAST_T1 = {t1};",
+                f"constexpr std::uint32_t SFPU_BCAST_T2 = {t2};",
+                f"constexpr std::uint32_t SFPU_BCAST_T3 = {t3};",
+                f"constexpr int SFPU_BCAST_SCALAR_ITERATIONS = {self.sfpu_bcast_scalar_iterations};",
+                f"constexpr auto SFPU_BCAST_VECTOR_MODE = {self.sfpu_bcast_vector_mode.cpp_enum_value};",
+            ]
+        )
+
+
+@dataclass
 class ACC_TO_DEST(TemplateParameter):
     acc_to_dest: bool
 

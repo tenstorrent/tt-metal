@@ -435,8 +435,6 @@ ALWI void sfpu_normalize_bcast_scalar(
  * Neither the column-broadcast mask nor its replay program is touched, so the
  * two families coexist.
  *
- * Not supported on Quasar: a kernel that calls it fails to build.
- *
  * Return value: None
  */
 // clang-format on
@@ -457,8 +455,6 @@ ALWI void sfpu_bcast_scalar_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, s
  * lane mask: a column-broadcast op that follows a load runs its init first,
  * which leaves the parked value alone. The scalar tile and DEST must be FP32
  * and DEST acquired.
- *
- * Not supported on Quasar: a kernel that calls it fails to build.
  *
  * Return value: None
  *
@@ -493,8 +489,6 @@ ALWI void sfpu_bcast_scalar_load(uint32_t dst_scalar_idx) {
  * else is untouched. The multiply is the column broadcast's own instruction,
  * so the result is bit-identical to `sfpu_mul_bcast_col` with a column tile
  * that holds the scalar in every row. FP32 DEST only; DEST must be acquired.
- *
- * Not supported on Quasar: a kernel that calls it fails to build.
  *
  * Return value: None
  *

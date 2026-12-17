@@ -12,6 +12,7 @@
 #include "ckernel_sfpu_add.h"
 #include "ckernel_sfpu_conversions.h"
 #include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_log.h"
 #include "ckernel_sfpu_recip.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_operand.h"
@@ -76,20 +77,25 @@ inline void calculate_sfpu_binary_two_row(
 }
 
 /**
- * @brief LLK caller for binary SFPU operations, currently supports ADD, SUB, RSUB, MUL and DIV.
+ * @brief LLK caller for binary SFPU operations: ADD, SUB, RSUB, MUL, DIV, XLOGY, NEXTAFTER and NEXTAFTER_BF16.
  *
  * @note DIV special cases (matching BH semantics):
  *   - 0 / 0 -> NaN
  *   - x / 0 -> ±inf, sign of x
  *   - x / x -> 1.0 (forced exact, regardless of reciprocal rounding)
+ * @note XLOGY is in0 * ln(in1): NaN for a negative (also negative denormal) or NaN in1, in0 * -inf for +-0 and
+ *       positive denormal in1.
+ * @note NEXTAFTER / NEXTAFTER_BF16 step in0 one fp32 / bfloat16 ULP toward in1 (in1 when they are equal); a
+ *       subnormal result is flushed to zero by the store, and a NaN operand gives NaN.
  *
  * The template parameters follow the BH order, so one Compute API call compiles on every arch;
  * TILE_SHAPE is Quasar-only and comes last.
  *
  * @tparam APPROXIMATION_MODE: unused, preserved to match the BH metal signature
- * @tparam BINOP: selects which binary op to compute (ADD, SUB, RSUB, MUL or DIV)
+ * @tparam BINOP: selects which binary op to compute
  * @tparam ITERATIONS: number of sfpi rows to process (one call per face)
- * @tparam is_fp32_dest_acc_en: enables FP32 DEST accumulation (skips bf16 RNE for DIV, ADD, SUB, RSUB)
+ * @tparam is_fp32_dest_acc_en: enables FP32 DEST accumulation (skips bf16 RNE for DIV, ADD, SUB, RSUB). NEXTAFTER
+ *         requires it: a 16-bit Dest keeps only the high half of its fp32 step (NEXTAFTER_BF16 is that op).
  * @tparam dst_rounding_mode: bf16 narrowing applied to ADD/SUB/RSUB results (no-op if is_fp32_dest_acc_en).
  *         DIV ignores this and always rounds RNE, to match BH semantics.
  * @tparam TILE_SHAPE: destination tile shape used to calculate operand offsets
@@ -105,12 +111,16 @@ inline void calculate_sfpu_binary(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static_assert(
         BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::MUL ||
-            BINOP == BinaryOp::DIV,
-        "calculate_sfpu_binary only supports ADD, SUB, RSUB, MUL and DIV");
+            BINOP == BinaryOp::DIV || BINOP == BinaryOp::XLOGY || BINOP == BinaryOp::NEXTAFTER ||
+            BINOP == BinaryOp::NEXTAFTER_BF16,
+        "calculate_sfpu_binary only supports ADD, SUB, RSUB, MUL, DIV, XLOGY, NEXTAFTER and NEXTAFTER_BF16");
     static_assert(
         dst_rounding_mode == DstRoundingMode::Default || BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB ||
             BINOP == BinaryOp::RSUB,
         "NearestEven rounding parameter is currently supported for ADD, SUB and RSUB only");
+    static_assert(
+        BINOP != BinaryOp::NEXTAFTER || is_fp32_dest_acc_en,
+        "NEXTAFTER needs a 32-bit Dest (fp32_dest_acc_en); use NEXTAFTER_BF16 on a 16-bit Dest");
     // ADD/SUB/RSUB narrow to bf16 only under NearestEven on a 16-bit Dest; MUL never does
     // (no narrowing), DIV always does on a 16-bit Dest and is excluded by use_two_row_binary.
     constexpr bool round_to_bf16_rne = !is_fp32_dest_acc_en && dst_rounding_mode == DstRoundingMode::NearestEven;
@@ -126,6 +136,9 @@ inline void calculate_sfpu_binary(
     }
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
     constexpr bool round_div_to_bf16 = BINOP == BinaryOp::DIV && !is_fp32_dest_acc_en;
+    [[maybe_unused]] constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    [[maybe_unused]] constexpr std::int32_t kAbsMask = 0x7FFFFFFF;
+    [[maybe_unused]] constexpr std::int32_t kInfBits = 0x7F800000;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
@@ -162,6 +175,60 @@ inline void calculate_sfpu_binary(
                 // RNE to match FPU bf16 rounding (Quasar SFPSTORE truncates by default).
                 result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
             }
+        } else if constexpr (BINOP == BinaryOp::XLOGY) {
+            // ln(in1) on the register rather than through Dest, with the log op's body. Its 32-bit Dest
+            // polynomial in both Dest modes: sfpu_binary_init does not know the Dest mode, and log_init
+            // programs that polynomial's constants. Zero and denormal in1 give -inf. The log stays fp32
+            // into the product on a 16-bit Dest too, so only the store truncates here.
+            sfpi::vFloat log_in1 =
+                calculate_log_body<false /*FAST_APPROX*/, false /*HAS_BASE_SCALING*/, true /*is_fp32_dest_acc_en*/>(
+                    in1, 0 /*log_base_scale_factor*/);
+            result = log_in1 * in0;
+            // NaN for a negative in1 and for a NaN in1, as on Blackhole. The log body already returns NaN
+            // there, but it flushes a negative denormal to +0 (-inf); this guard reads in1's own sign. The
+            // NaN test is on the bit pattern: sfpi's vFloat equality compares integer patterns, so
+            // `in1 == nan` would match one NaN encoding only. Flat v_ifs, not one `||` condition.
+            v_if(in1 < 0.0f) { result = nan; }
+            v_endif;
+            v_if((sfpi::as<sfpi::vInt>(in1) & kAbsMask) > kInfBits) { result = nan; }
+            v_endif;
+        } else if constexpr (BINOP == BinaryOp::NEXTAFTER || BINOP == BinaryOp::NEXTAFTER_BF16) {
+            // Step in0 one representable value toward in1 on its bit pattern: consecutive floats of one
+            // sign are consecutive integers, so that is one ULP at in0's own magnitude. bfloat16 keeps its
+            // mantissa in the top 16 bits of the fp32 register, so one of its ULPs is 0x10000 there.
+            constexpr int kUlpStep = (BINOP == BinaryOp::NEXTAFTER_BF16) ? 0x10000 : 1;
+            // Flat v_ifs, every value declared up front: the predication pass does not survive nesting here.
+            sfpi::vInt bits = sfpi::as<sfpi::vInt>(in0);
+            sfpi::vInt step = 0;  // in0 == in1 keeps in0
+            // The pattern grows away from zero for either sign, so the direction depends on in0's sign too.
+            v_if(in0 < in1 && in0 >= 0.0f) { step = kUlpStep; }
+            v_endif;
+            v_if(in0 < in1 && in0 < 0.0f) { step = -kUlpStep; }
+            v_endif;
+            // in1 < in0 rather than in0 > in1: the < form is the one known false for two equal infinities.
+            v_if(in1 < in0 && in0 > 0.0f) { step = -kUlpStep; }
+            v_endif;
+            v_if(in1 < in0 && in0 <= 0.0f) { step = kUlpStep; }
+            v_endif;
+            result = sfpi::as<sfpi::vFloat>(bits + step);
+            // Zeros: neither zero reaches its neighbour by stepping its own pattern, and the answer's sign
+            // comes from in1. Tested on the magnitudes so that -0.0 takes the same path as +0.0.
+            sfpi::vFloat mag_a = sfpi::setsgn(in0, 0 /*sign*/);
+            sfpi::vFloat mag_b = sfpi::setsgn(in1, 0 /*sign*/);
+            sfpi::vFloat tiny = sfpi::as<sfpi::vFloat>(sfpi::vInt(kUlpStep));
+            v_if(mag_a == 0.0f && in1 > 0.0f) { result = tiny; }
+            v_endif;
+            v_if(mag_a == 0.0f && in1 < 0.0f) { result = -tiny; }
+            v_endif;
+            // Equal zeros return in1's zero: nextafter(+0, -0) is -0.
+            v_if(mag_a == 0.0f && mag_b == 0.0f) { result = in1; }
+            v_endif;
+            // A NaN operand propagates; classified on the magnitude's integer pattern (exponent all ones,
+            // non-zero mantissa), last so it wins over the direction and zero arms.
+            v_if(sfpi::as<sfpi::vInt>(mag_a) > kInfBits) { result = nan; }
+            v_endif;
+            v_if(sfpi::as<sfpi::vInt>(mag_b) > kInfBits) { result = nan; }
+            v_endif;
         }
 
         if constexpr (
@@ -293,7 +360,8 @@ inline void calculate_sfpu_binary_div(
 
 /**
  * @brief Initialisation hook for binary SFPU kernels.
- * For DIV, programs the Newton-Raphson reciprocal constant; no-op for MUL.
+ * For DIV, programs the Newton-Raphson reciprocal constant; for XLOGY, the 32-bit Dest log constants in
+ * vConstFloatPrgm0-2 (log_init); no-op for the other ops.
  *
  * @tparam APPROXIMATION_MODE: forwarded to the op-specific init
  * @tparam BINOP: selects which op's init to run
@@ -304,6 +372,8 @@ inline void sfpu_binary_init() {
         // DIV always runs the Newton-refined _sfpu_reciprocal_<2>, so the Newton constant is
         // needed in every mode, not just the non-approximate one.
         _init_reciprocal_</*APPROXIMATION_MODE=*/false>();
+    } else if constexpr (BINOP == BinaryOp::XLOGY) {
+        log_init<APPROXIMATION_MODE, false /*FAST_APPROX*/, true /*is_fp32_dest_acc_en*/>();
     }
 }
 
