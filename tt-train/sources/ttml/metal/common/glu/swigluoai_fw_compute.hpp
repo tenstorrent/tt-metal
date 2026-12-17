@@ -18,7 +18,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
-#include "tt-train/sources/ttml/metal/common/swigluoai_fw_sfpu.h"
+#include "tt-train/sources/ttml/metal/common/glu/swigluoai_fw_sfpu.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 
 // Compute one block of the swigluoai activation. `Constants` gives alpha and limit (see swigluoai_fw_sfpu.h).

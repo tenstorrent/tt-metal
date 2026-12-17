@@ -7,8 +7,8 @@
 
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
-#include "tt-train/sources/ttml/metal/common/glu_activation_common.hpp"
-#include "tt-train/sources/ttml/metal/common/swigluoai_fw_compute.hpp"
+#include "tt-train/sources/ttml/metal/common/glu/glu_activation_common.hpp"
+#include "tt-train/sources/ttml/metal/common/glu/swigluoai_fw_compute.hpp"
 
 constexpr uint32_t num_rows_per_core = get_compile_time_arg_val(0);
 constexpr uint32_t block_size = get_compile_time_arg_val(1);

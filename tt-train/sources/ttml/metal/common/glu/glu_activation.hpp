@@ -9,7 +9,7 @@
 #include <string_view>
 #include <tt_stl/assert.hpp>
 
-#include "metal/common/glu_activation_common.hpp"
+#include "metal/common/glu/glu_activation_common.hpp"
 
 namespace ttml::metal {
 

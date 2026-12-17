@@ -4,7 +4,7 @@
 
 #include "swigluoai_elemwise_fw_device_operation.hpp"
 
-#include "metal/common/glu_activation.hpp"
+#include "metal/common/glu/glu_activation.hpp"
 #include "metal/common/tensor_validation.hpp"
 #include "swigluoai_elemwise_fw_program_factory.hpp"
 #include "ttnn/device_operation.hpp"

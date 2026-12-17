@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "autograd/tensor.hpp"
-#include "metal/common/glu_activation.hpp"
+#include "metal/common/glu/glu_activation.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttml::ops {

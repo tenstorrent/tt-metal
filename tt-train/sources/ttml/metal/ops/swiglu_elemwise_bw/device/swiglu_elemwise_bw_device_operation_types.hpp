@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "metal/common/glu_activation.hpp"
+#include "metal/common/glu/glu_activation.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
 namespace ttml::metal::ops::swiglu_elemwise_bw::device {
@@ -12,9 +12,7 @@ namespace ttml::metal::ops::swiglu_elemwise_bw::device {
 // The activation whose gradients the op computes. alpha and limit are swigluoai's constants and compile-time
 // constants of the compute kernel, so each pair gets its own program; for SiLU they keep their defaults.
 struct SwigluElemwiseBwParams {
-    GluActivationKind activation{GluActivationKind::Silu};
-    float alpha{kSwigluOaiDefaultAlpha};
-    float limit{kSwigluOaiDefaultLimit};
+    GluActivation activation{};
 };
 
 struct SwigluElemwiseBwInputs {

@@ -18,7 +18,7 @@
 #include "autograd/tensor.hpp"
 #include "benchmark_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
-#include "metal/common/glu_activation.hpp"
+#include "metal/common/glu/glu_activation.hpp"
 #include "ops/moe_ffn_swiglu_op.hpp"
 #include "test_utils/random_data.hpp"
 

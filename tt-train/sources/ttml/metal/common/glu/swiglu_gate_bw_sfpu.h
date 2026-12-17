@@ -18,7 +18,7 @@
 #include <limits>
 
 #include "api/compute/common_globals.h"
-#include "tt-train/sources/ttml/metal/common/sigmoid_core_sfpu.h"
+#include "tt-train/sources/ttml/metal/common/glu/sigmoid_core_sfpu.h"
 
 #ifdef TRISC_MATH
 #include "llk_assert.h"
