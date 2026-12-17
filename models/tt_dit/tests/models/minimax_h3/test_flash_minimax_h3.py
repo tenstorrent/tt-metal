@@ -1100,6 +1100,8 @@ def test_flash_turns_a_loud_waveform_down_to_the_level_key_and_leaves_it_bit_for
     down = pf.level_waveform(loud, -18.0)
     assert torch.allclose(10 * torch.log10(down.square().mean()), torch.tensor(-18.0), atol=1e-4)
     assert torch.allclose(down / loud, (down / loud).flatten()[0].expand_as(down)), "one gain: the shape is kept"
+    broken = torch.tensor([[[1.0, float("nan")]]])
+    assert pf.level_waveform(broken, -18.0) is broken, "one NaN sample never becomes a whole NaN clip"
 
     monkeypatch.setattr(MiniMaxH3Pipeline, "_decode_audio", lambda self, audio_decoder, *a, **k: loud * 3.2)
     decoder = SimpleNamespace(pre_clamp=False)

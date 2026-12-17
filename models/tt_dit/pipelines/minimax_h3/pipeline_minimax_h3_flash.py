@@ -299,7 +299,7 @@ def level_waveform(waveform: torch.Tensor, level_db: float | None) -> torch.Tens
         return waveform
     power = waveform.double().square().mean()
     target = 10.0 ** (level_db / 10.0)
-    if power <= target:
+    if not power > target:  # a quieter clip, and one a bad sample made NaN, stay as they are
         return waveform
     return waveform * float((target / power).sqrt())
 
@@ -349,7 +349,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
 
     # The voice form comes out loud: the first + last clip with a voice of task 2073 at -12.5 dB mean square (-9.2
     # LUFS) against -18.2 to -18.5 dB (-14.2 to -14.4 LUFS) for HyperFlow 8 and full H3, and the same clip without the
-    # voice at -19.7 dB. `MINIMAX_H3_FLASH_AUDIO_LEVEL=<dB, at most 0>` turns a louder clip down to that mean-square
+    # voice at -19.7 dB. `MINIMAX_H3_FLASH_AUDIO_LEVEL=<dB, -60 to 0>` turns a louder clip down to that mean-square
     # level after the limit; unset, the waveform is the limit's, bit for bit.
     @property
     def _audio_level(self) -> float | None:
