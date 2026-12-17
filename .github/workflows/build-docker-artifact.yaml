@@ -465,6 +465,9 @@ jobs:
           trivy-allowed-private-keys: |
             */lib/python3*/test/*
             */site-packages/*/tests/*
+            # Vendor-shipped fixtures and templates (e.g. CMake Windows_TemporaryKey.pfx)
+            usr/share/*
+            usr/local/share/*
 
   # Build ManyLinux image (runs in parallel with Ubuntu)
   manylinux:
@@ -559,6 +562,9 @@ jobs:
           trivy-allowed-private-keys: |
             */lib/python3*/test/*
             */site-packages/*/tests/*
+            # Vendor-shipped fixtures and templates (e.g. CMake Windows_TemporaryKey.pfx)
+            usr/share/*
+            usr/local/share/*
 
   build-llk-images:
     name: "🐳️ Build LLK Docker images"

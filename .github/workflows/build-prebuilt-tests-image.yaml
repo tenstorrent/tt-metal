@@ -360,6 +360,9 @@ jobs:
           trivy-allowed-private-keys: |
             */lib/python3*/test/*
             */site-packages/*/tests/*
+            # Vendor-shipped fixtures and templates (e.g. CMake Windows_TemporaryKey.pfx)
+            usr/share/*
+            usr/local/share/*
 
       # Runs only if the push succeeded, so a failed build yields an empty ref
       # and the consumer falls back to the artifact path instead of pulling a
