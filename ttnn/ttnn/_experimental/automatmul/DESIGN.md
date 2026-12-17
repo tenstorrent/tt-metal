@@ -11154,8 +11154,8 @@ il_q27_inproj / tra_m32 / wl1 / wl1ws / sub86o prep (290747, piece 10), and Gala
 1 x 1 (25.62 -> 25.58 priced; FIT2c's per-subblock call; unmeasured, a device ABBA follows).
 - **290810's rows arms hung.** sub86o_m32 prep forced 1D pcn 2 ibw 8 1 x 2 tt rows (AMM_1D_PLACE=rows) on the [2,2]-[9,7]
   sub-device hung both arms (the 12-min hang guard, a / b, a reset between). No pick on the 830 is a rows layout on a
-  sub-device, but the planner prices rows candidates there (sub86o prep 2/16 rows 12.72 us, within 1 % of the pick).
-  Open: §4 FIT2-5.
+  sub-device, but the planner priced rows candidates there (sub86o prep 2/16 rows 12.72 us, within 1 % of the pick).
+  Guarded in piece 12 (no rows on a sub-device, planner and launch); root cause open, §4 FIT2-5.
 
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
@@ -13734,11 +13734,31 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the other way (pcn 1 ibw 16 1.0 % slower, §2.33 NTQ-1), priced 13.75 / 13.55. Next (FIT2): zone stamps of both
   configs on QB2 d0 and the Galaxy (the reader's per-block issue and landing, the compute's in1 waits, the first block's
   fill) to find which 1D cycle term flips with the platform.
-- **FIT2-5 (2026-12-17, §2.48 FIT2 piece 11): a rows layout on a sub-device hangs (290810).** sub86o_m32 prep forced 1D
-  pcn 2 ibw 8 1 x 2 tt rows on the [2,2]-[9,7] sub-device: both arms hung (hang guard). The planner offers Place::Rows
-  for sub-device candidates (layout_impl's rows rows are die rows of the bank endpoints, clamped into the sub-device
-  grid); none is a pick on the 830. Next: exclude rows for sub-device candidates (as the dedicated-sender case does) or
-  find the hang; a device repro with the watcher.
+- **FIT2-5 (2026-12-17, §2.48 FIT2 pieces 11-12): a rows layout on a sub-device hangs (290810); guarded, root cause
+  open.** What is known:
+  - Shape and plan: sub86o_m32 prep (M 32, K 2048, N 2048, bf16 activation in DRAM, prepared bf8 strips, HiFi2, fp32
+    Dst, bf16 DRAM output), sub-device rectangle [2,2]-[9,7] (8 x 6 workers, the view's oy = 2), forced
+    AMM_1D=1 AMM_1D_CORNER=1 AMM_1D_PCN=2 AMM_1D_IBW=8 AMM_1D_SUB=1x2 AMM_1D_IN0=tt AMM_1D_PLACE=rows (32 slice cores,
+    8 K blocks, IN1_NSLOT 2). Kernels: mm2d_in1_sender_writer.cpp (BRISC, -DIN1_STRIPS=1 -DSKIP_MCAST=1
+    -DAMM_OUT_R1=1 -DIN1_NSLOT=2 -DIN1_MAXSEG=1), mm2d_in0_sender.cpp (the tt in0 sender and receivers),
+    mm2d_compute.cpp.
+  - Evidence (exabox 290810, qb2-120-p03t06 d0, tree 0fbc1c2aa6a, cmp4r one-cell runs): the rows arm compiled its
+    kernels (log ends after the JIT build) and never returned; the hang guard killed it at 12 min (rc 137), the
+    host-served reset (tt-smi -r) recovered the chip, and the next arm (2/8 tt near, same cell) ran 13.29 us. The b arm
+    (rows again, after a near arm) hung the same way; reset served again; the job's end reset was clean. tt-metal's
+    own reference attempt in the same process refused the shape before (TT_FATAL "grid_size 11-10 anchored at
+    sub-device start 2-2 extends past the sub-device's worker bounding box"), as in the near arms that ran; no watcher.
+  - Suspect (unverified): the rows branch of the slice placement (mode1d_program.cpp place_slices, cost1d.cpp
+    layout_impl) puts bank b's slices in row = EP_NOC0[b].y - 2, a die row, used as the view's local row (clamped to
+    gy - 1); on a sub-device with oy = 2 that is two die rows off the banks, and the slice box (bx x by from the
+    holders) can contain rows with no slice core between the sender and the receivers of the in0 multicast. Near and
+    blind compact the slices into the box's first rows; rows is the only placement that leaves holes.
+  - Guard (FIT2 piece 12): cost1d no longer offers Place::Rows for a sub-device candidate (kw.subdev), and
+    build_1d_program refuses a rows config on a sub-device view (TT_FATAL, before any program is built), so neither a
+    forced environment nor an explicit Automatmul1DProgramConfig reaches it. No pick moves on the 830 (no sub-device
+    pick was rows). Test: test_automatmul_io.py::test_io_sub_device_no_rows (both rectangles, two shapes, with and
+    without AMM_1D_PLACE=rows). Next (root cause, another agent): a watcher-enabled repro of the forced plan above and
+    the rows layout's holder map on the view.
 - **FIT2c-1 (2026-12-17, §2.48): the compute rows no stamp or count reaches yet; one CMO-style probe job closes
   them** (cmo_mm.cpp / cmo_feed.cpp, one core, operands resident, per-thread stamps; no device setting changes):
   (a) C_REM_SWITCH: AMM_REM_W r = 1-3 on a 1 x 4 row loop, kd 1 / 2 / 4 / 8, LoFi and HiFi2; per subblock row the
