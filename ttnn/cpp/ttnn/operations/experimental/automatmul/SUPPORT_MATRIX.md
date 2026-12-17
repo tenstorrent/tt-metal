@@ -101,16 +101,11 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 
 ## Validation
 
-* **Not on record for the current tree (ed7043f203c, 2026-12-17).** No full suite has run on a tree with the hang fix
-  (KRN, DESIGN §2.41). The KRN full suite on 22c9168b6ff (every test_automatmul*.py file, one process each) is in
-  progress: the Galaxy run (exabox 287762) passed `test_automatmul_io.py -k batched` (13 passed, 1 skipped) and
-  test_automatmul_use (11 passed) and was then cancelled from outside; the QB2 run (287764) is pending. Targeted device
-  checks of the newer trees: KRN job A (QB2 285792 / 285844, Galaxy 285793: smoke suites, race tests (100 k producer
-  calls per path) and 600 s soaks, 0 mismatching words), job B (QB2 285961, Galaxy
-  285960: the release A / B), KRN7 races (288122, 288345, 288489: 0 mismatching words), NWT R2 (285806:
-  test_io_transpose_tile 7 / 7, raw 132, 1d 82, epi 118), NWT-3 round 3 (286156: `test_automatmul_io.py -k batched` 14
-  passed), BLK (QB2 286847 and Galaxy 288114: transpose_b / weight_tiles 11 / 11; 288114's race clean). The collectives after the hang fix
-  (QB2 286844, Galaxy 286845) have no result on record. The USE suite (below) predates all of these.
+* **Full suite on ed7043f203c (2026-12-17, KRN8)**, every test_automatmul*.py file in its own process, reset first:
+  QB2 exabox 288885 (qb2-120-p03t06) and Galaxy exabox 288884 (bh-glx-110-a09u02). Every group passed on both: io 610
+  passed / 2 skipped, test_automatmul 177 / 2, act_fast 242, act 127, raw 132 / 1, epi 118, 1d 82, l1s 81 / 2, mlp 17,
+  int_combos 18, io -k batched 13 / 1 (the skip: the refused batch-sharded L1 weight), use 11, l1room 11, guard 5;
+  ccl 49 on QB2, glxmesh 154 on Galaxy.
 * USE QB2 single-die suite, one pytest process per file, reset first; test_automatmul_ccl in one process on the 1 x 4
   mesh (exabox 285769, qb2-120-p03t06, tree bb9782cb450 = tcheda/automatmul 0a122751070 + USE): use 11 passed; io 594
   passed, 1 skipped; raw 130 passed, 1 skipped; act 127 passed; act_fast 242 passed; epi 118 passed; guard 5 passed;
