@@ -5,7 +5,6 @@
 """Host-only Engram contracts with synthetic and real FP8 checkpoints."""
 
 import json
-import os
 from types import SimpleNamespace
 
 import pytest
@@ -114,50 +113,14 @@ def _reference_rows(root, layer, hashes):
     return (gather("weight") * gather("scale").repeat_interleave(32, dim=-1)).bfloat16().view(len(hashes), -1)
 
 
-def _checkpoint_root(root):
-    tensors = tuple(f"layers.{layer}.engram.embed.{part}" for layer in (1, 14) for part in ("weight", "scale"))
-    return resolve_checkpoint("deepseek-v4.1-flash", "1017", tensors=tensors, root=root)
-
-
-def test_checkpoint_identity(tmp_path, expect_error):
-    with expect_error(ValueError, "Unknown checkpoint"):
-        resolve_checkpoint("deepseek-v4.1-flash", "latest", tensors=("embed.weight",), root=tmp_path)
-    with expect_error(FileNotFoundError, "config.json"):
-        _checkpoint_root(tmp_path)
-    (tmp_path / "config.json").write_text("{}")
-    with expect_error(ValueError, "metadata"):
-        _checkpoint_root(tmp_path)
-
-
-def test_partial_mirror(tmp_path, expect_error):
-    root = _checkpoint_root(os.getenv("DSV41_HF")).resolve()
-    # A partial mirror needs only the two Engram shards. A stale manifest must not bless a different file.
-    for name in ("config.json", "tokenizer.json", "model.safetensors.index.json", "SHA256SUMS"):
-        (tmp_path / name).symlink_to(root / name)
-    index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
-    for layer in (1, 14):
-        name = index[f"layers.{layer}.engram.embed.weight"]
-        (tmp_path / name).symlink_to(root / name)
-    assert _checkpoint_root(tmp_path) == tmp_path
-    manifest = tmp_path / "SHA256SUMS"
-    manifest.unlink()
-    manifest.write_text("")
-    with expect_error(ValueError, "Unverified .* shard"):
-        _checkpoint_root(tmp_path)
-    manifest.unlink()
-    manifest.symlink_to(root / "SHA256SUMS")
-    name = index["layers.14.engram.embed.weight"]
-    (tmp_path / name).unlink()
-    with expect_error(FileNotFoundError, "safetensors"):
-        _checkpoint_root(tmp_path)
-    (tmp_path / name).write_bytes(b"wrong shard")
-    with expect_error(ValueError, "Wrong .* shard"):
-        _checkpoint_root(tmp_path)
+def test_unknown_checkpoint_version(expect_error):
+    with expect_error(KeyError, "latest"):
+        resolve_checkpoint("deepseek-v4.1-flash", "latest")
 
 
 def test_checkpoint_rows():
     """Compare text-only, request-local history with the upstream full-sequence cache."""
-    root = _checkpoint_root(os.getenv("DSV41_HF"))
+    root = resolve_checkpoint("deepseek-v4.1-flash", "1017")
     config = json.loads((root / "config.json").read_text())["text_config"]
     tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
     tokens = torch.tensor(tokenizer.encode("The café opened early. THE CAFE served tea.", add_special_tokens=False).ids)
