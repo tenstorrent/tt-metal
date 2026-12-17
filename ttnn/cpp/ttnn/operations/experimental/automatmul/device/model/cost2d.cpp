@@ -5330,14 +5330,10 @@ namespace ttnn::experimental::prim::automatmul::cost2d {
 // measured readers (PV 4:8:8, QKt, B4) sit on grid rows, and NoC1 brings every response into the reader's row first
 // (Y then X), so the row's westbound links carry the responses of every reader of the row (PV: 1221 flits on one link
 // vs the reader's own 264; measured 1572 cycles). A reader's own rate is its ejection port's, one flit per cycle.
-// L1_SAT: one NoC's L1-interleaved page stream across the die saturates at ~590 B per cycle (FITTED: 286127 TT2 G96
-// fp32 B384, NoC0's 31.0 MB in 52.5k cycles). The same job's core-count scan (31.5 MB in 59.9 / 47.6 / 41.4 / 38.9 us
-// at 32 / 48 / 64 / 96 cores: 390 / 490 / 564 / 600 B per cycle) shows it depends on the streaming cores; PV tried the
-// scan as the rate (289292): it fixed P V 32 heads d 128 with V interleaved but moved P V 8 heads (SPLIT priced above
-// TT2: the activation on NoC0 counted at the 32-core weight-stream rate; measured the other way, 1.12-1.17x tt), so it
-// stays the one point until the stream's saturation is derived (NWT-3a). The max-link-load bound (l1_link_flits) is 2.2x
-// below it: the wormhole network saturates well under its links' capacity.
-constexpr double L1_SAT_B_CLK = 590.0;
+// L1SAT (DESIGN 2.43 L1SAT): the fitted L1_SAT (590 B per cycle per NoC, one B384 point) is gone. It was the busiest
+// links' wormhole occupancy (l1_wormhole below): a packet waiting downstream holds the links its worm spans, so the
+// busiest link carries its flits plus those holds; the core-count scan's 390-600 B per cycle is that bound's spread
+// over 32-96 readers (priced 0.79-0.90 of the measured span).
 
 // PV (DESIGN 2.43 PV): the batched program's launch. It is three kernels on one core set, the shape of DM s6's
 // variant A and of BANDS, not program_2d's seven kernels on five core groups (period()'s floor B, 3.23 us + 0.0384 us per
@@ -5453,8 +5449,9 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
     // Tensix columns 1-7, 10-16 in order (the DRAM columns 0 and 9 skipped), not the die's phys_x. A harvested column
     // shifts the cores east of it by one column; the row / column sharing this bound prices is the same.
     std::vector<int> px;
-    for (int c = 1; c < noc::GX && int64_t(px.size()) < std::max<int64_t>(kw.gx, 1); ++c) {
-        if (c != 9 && c != 8 + 9) {
+    // (L1SAT: noc::PHYS_TENSIX_COLS; the loop before took column 8, which holds no Tensix, and stopped at 12)
+    for (const int c : noc::PHYS_TENSIX_COLS) {
+        if (int64_t(px.size()) < std::max<int64_t>(kw.gx, 1)) {
             px.push_back(c);
         }
     }
@@ -5606,7 +5603,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
     const bool inplace = (bl1 & BL1_INPLACE) && kw.l1bps > 0;
     std::map<std::tuple<int64_t, int64_t, int64_t, bool, bool, bool, bool, bool>, L1Links> link_cache;  // NWT-3: l1_link_flits
     // PV: an L1 weight's tie preference (DESIGN §2.0 "Ties": a measured preference): within TIE, more cores. At a
-    // die-wide bound (L1_SAT, the links) the candidates price the same; measured, the one on more cores is faster every
+    // die-wide bound (the links, their wormhole occupancy) the candidates price the same; measured, the one on more cores is faster every
     // time: GDN B384 SPLIT on 96 cores 28.4 us (286156, 289046) vs 64 cores 30.8 (288959); P V and Q K^T at 32 heads,
     // S 128, d 128, K / V interleaved: 64 cores 3.69 / 3.65 us (288959) vs 32 cores 5.39 / 5.37 (289046)
     int64_t best_cores = 0;
@@ -5715,15 +5712,6 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         const double dram_b = (io.din ? double(B) * Mt * Kt * atb * s : 0.0) +
                                               (io.dout ? double(B) * Mt * Nt * ocb : 0.0);
                         const double dram_c = dram_b / (8.0 * C::CH_PG_GBPS) * f + tail;
-                        // the die's L1 streams per NoC against L1_SAT: NoC0 the weight (its even half with SPLIT) and
-                        // the output writes, NoC1 the activation (re-read by the s column cores) and SPLIT's odd half
-                        const double wb = v_in ? 0.0 : double(B) * Kt * Nt * w_tb;
-                        const double ab = (!io.din && !io.in_mh) ? double(B) * Mt * Kt * atb * double(s) : 0.0;
-                        const double ob = !io.dout ? double(B) * Mt * Nt * ocb : 0.0;
-                        // (the in1 RISC's NoC: the weight, its even half with SPLIT, and the output; the in0 RISC's:
-                        // the activation and SPLIT's odd half; PV: swapped with BL1_N0)
-                        const double n1b_ = (v_split ? wb / 2 : wb) + ob, n0b_ = ab + (v_split ? wb / 2 : 0.0);
-                        const double sat = lat + std::max(n1b_, n0b_) / L1_SAT_B_CLK + comp;
                         // PV: the weight's L1 banks serve its B Kt Nt pages (each read once), one read at a time per bank:
                         // the L1 target service then the response's flits on the bank's port (NWT R3's serve term, the
                         // lone-read decomposition, MEAS_dm s10.6), over the l1b banks (interleaved: every bank; sharded
@@ -5732,7 +5720,6 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                                                   : lat + double(B) * Kt * Nt / double(std::max<uint32_t>(1, kw.l1b)) *
                                                               (double(noc::T_SVC_L1) + fw) + tail;
                         double tc = std::max({core, dram_c, serve});
-                        (void)sat;
                         if (!best || batched_period(tc, fk, uint32_t(cores), 4) < best->first * (1 - TIE)) {
                             // (SPLIT's odd tiles, (k mod ibw) pcn + n odd, depend on ibw only when pcn and ibw are both odd)
                             const auto key = std::make_tuple(pcn, G, (v_split && pcn % 2 && ibw % 2) ? ibw : 0, v_split, v_in,
