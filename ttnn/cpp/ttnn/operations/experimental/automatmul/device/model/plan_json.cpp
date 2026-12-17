@@ -116,12 +116,13 @@ void fields(cost2d::Chunk& c, F&& fn) {
 
 template <class F>
 void fields(cost1d::Geo& g, F&& fn) {
-    auto& [east, gx, gy, phys_x, oy] = g;
+    auto& [east, gx, gy, phys_x, oy, place_x] = g;
     fn("east", east);
     fn("gx", gx);
     fn("gy", gy);
     fn("phys_x", phys_x);
     fn("oy", oy);
+    fn("place_x", place_x);  // FIT2 piece 9: the placement's columns under the harvest margin (unset in a plan)
 }
 
 template <class F>
