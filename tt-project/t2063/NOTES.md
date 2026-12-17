@@ -20,6 +20,11 @@ Rows only: no verdict of ours, no arm ended, no render, no speed measurement, no
   at 05:35 PST (the loopback forward refused: the Mac bridge route, not ours to repair). They wait on that route.
   Not on that box's host cores 07:30-08:15 PST 12-17 (tt-buddy's broker upgrade).
 
+- Pilot passed: 05:36:38 to 05:38:37 PST, `VB {"tag": "t2063-pilot-srv-s42", "subject_consistency": 0.9649279074481696}`
+  (CPU). The 12 rows started 05:38:37 PST on 3 places (host load 34.9 at the start); expected end about 06:55 PST.
+- `tt-project/t2063/rows.py` prints the rows text (per recipe and seed, five dimensions, difference to 8 + 3).
+- Second ssh test to yyz2-c31u02 at 05:37 PST: rc 255 again (loopback forward refused).
+
 ## Next step (the wake after the scoring)
 1. `tt-project/t2063/probe.sh`; `cat /home/smarton/fasth3/data/t2063/score/times.txt`; the three logs in
    tt-project/state/runs/8391/t2063-vb*.log (a FAILED row: quote its log's last 20 lines).
