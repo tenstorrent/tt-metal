@@ -227,6 +227,22 @@ class MATMUL_LLK_ROW(TemplateParameter):
 
 
 @dataclass
+class MATMUL_DYN_SECTIONS(TemplateParameter):
+    """Blackhole matmul_dyn_switch_test: the LOOP_FACTOR sections are a functional run on the real buffers, section s packing onto the result tiles after section s - 1."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_DYN_SECTIONS"
+
+
+@dataclass
+class MATMUL_ONE_STALL_END(TemplateParameter):
+    """Blackhole matmul_test: the half sync section end is the single stall form (main_section_end false of _llk_math_dest_section_done_), the end matmul_block kernels take."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_ONE_STALL_END"
+
+
+@dataclass
 class MATMUL_ROW_MOP(TemplateParameter):
     """Blackhole matmul math with one MOP per reuse row (row_mop False: none)."""
 
