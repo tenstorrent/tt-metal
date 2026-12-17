@@ -177,7 +177,7 @@ class TtLanguageModel(LightweightModule):
         ttnn.deallocate(last)
         return self._head_logits(last_sharded, logit_rows)
 
-    def decode(self, x, cos, sin, cache_index) -> ttnn.Tensor:
+    def decode(self, x, cos, sin, trans_mat, cache_index) -> ttnn.Tensor:
         """Writes the token in row 0 of ``x`` ``[1, 1, DECODE_ROWS, hidden]`` at ``cache_index``. Consumes ``x``.
 
         Returns the logits after the token, ``[1, 1, 1, vocab]`` row-major in DRAM.
@@ -185,5 +185,5 @@ class TtLanguageModel(LightweightModule):
         residual = ttnn.interleaved_to_sharded(x, self.residual_memory_config)
         ttnn.deallocate(x)
         for layer, cache in zip(self.layers, self.caches):
-            residual = layer.forward_decode(residual, cos, sin, cache_index, cache)
+            residual = layer.forward_decode(residual, cos, sin, trans_mat, cache_index, cache)
         return self._head_logits(residual)

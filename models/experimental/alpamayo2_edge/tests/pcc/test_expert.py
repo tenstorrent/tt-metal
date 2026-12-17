@@ -24,14 +24,13 @@ from models.experimental.alpamayo2_edge.tests._util import (
     traced_model,
 )
 from models.experimental.alpamayo2_edge.tt.expert.action_in_proj import TtActionInProj
-from models.experimental.alpamayo2_edge.common.rope import mrope_cos_sin
 from models.experimental.alpamayo2_edge.tt.expert.inputs import TtExpertInputs, expert_cache_start
 from models.experimental.alpamayo2_edge.tt.expert.model import TtActionExpert
 from models.experimental.alpamayo2_edge.tt.expert.model_config import ACTION_DTYPE
 from models.experimental.alpamayo2_edge.tt.expert.traced_flow import TtTracedFlow
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.model_config import MAX_CACHE_LEN
-from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
+from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope, mrope_pair_tables, to_pair_order
 from models.experimental.alpamayo2_edge.tt.positions import TtDecodePositions
 from models.experimental.alpamayo2_edge.validation import cases
 from models.experimental.alpamayo2_edge.validation.cases import PCC
@@ -58,7 +57,8 @@ def prefix_caches(device, cfg, official) -> tuple[list[TtLayerKVCache], int]:
         cache = TtLayerKVCache(device, cfg.text, MAX_CACHE_LEN, PRECISION.kv_cache)
         for name, buffer in (("k", cache.keys), ("v", cache.values)):
             rows = torch.zeros(tuple(buffer.shape))
-            rows[:, :, :prefix_len] = official[name][layer][:1, :, :prefix_len]
+            official_rows = official[name][layer][:1, :, :prefix_len]
+            rows[:, :, :prefix_len] = to_pair_order(official_rows, cfg.text.head_dim) if name == "k" else official_rows
             rows[:, :, prefix_len:start] = POISON
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(rows, dtype=buffer.dtype, layout=ttnn.TILE_LAYOUT), buffer)
         caches.append(cache)
@@ -94,7 +94,7 @@ def test_expert_inputs(device, cfg, sample_inputs, official):
     assert torch.equal(visible[:, -n:], official_visible[:, prefix_len:])
     assert not visible[:, prefix_len:-n].any()
     assert (mask[~visible] == torch.finfo(torch.bfloat16).min).all()
-    golden_cos, golden_sin = mrope_cos_sin(cfg.expert, official["expert_position_ids"][:, 0])
+    golden_cos, golden_sin = mrope_pair_tables(cfg.expert, official["expert_position_ids"][:, 0])
     # Both sides are bf16 rows of the same fp32 tables.
     torch.testing.assert_close(cos, golden_cos.bfloat16().float(), rtol=0, atol=0)
     torch.testing.assert_close(sin, golden_sin.bfloat16().float(), rtol=0, atol=0)

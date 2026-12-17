@@ -40,7 +40,7 @@ class TtTracedDecode:
     def _step(self) -> StepOutputs:
         x = self.model.embed(self.sampler.token, DECODE_MEMORY_CONFIG)
         positions = self.positions
-        logits = self.model.decode(x, *self.rope.cos_sin(positions.rope_position), positions.cache_index)
+        logits = self.model.decode(x, *self.rope.decode_tables(positions.rope_position), positions.cache_index)
         at_anchor = positions.at_anchor()
         token = self.sampler(logits, at_anchor)
         ttnn.deallocate(at_anchor)

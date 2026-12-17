@@ -16,6 +16,7 @@ from models.experimental.alpamayo2_edge.tt.expert.model_config import (
 )
 from models.experimental.alpamayo2_edge.tt.model_config import Precision, matmul_compute_config, sdpa_compute_config
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
+from models.experimental.alpamayo2_edge.tt.text.rope import to_pair_order, transformation_matrix
 from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
 
 
@@ -33,9 +34,11 @@ class TtExpertAttention(LightweightModule):
         self.num_heads = config.heads
         self.num_kv_heads = config.kv_heads
         # The queries carry the softmax scale, so SDPA runs at scale 1: at any other scale it rescales the mask
-        # into a new tensor on every call. The rotary embedding is linear, so it keeps the scale.
+        # into a new tensor on every call. The rotary embedding is linear, so it keeps the scale. Queries and keys
+        # are in the cache's pair order (tt/text/rope.py).
         q = linear_weight(state_dict, f"{prefix}q_proj") * config.head_dim**-0.5
-        qkv = torch.cat([q] + [linear_weight(state_dict, f"{prefix}{name}_proj") for name in ("k", "v")], dim=1)
+        k, v = (linear_weight(state_dict, f"{prefix}{name}_proj") for name in ("k", "v"))
+        qkv = torch.cat([to_pair_order(q, config.head_dim), to_pair_order(k, config.head_dim), v], dim=1)
         self.qkv = as_weight(qkv, device, precision.expert_weights)
         self.o_proj = as_weight(linear_weight(state_dict, f"{prefix}o_proj"), device, precision.expert_weights)
         grid = device.compute_with_storage_grid_size()
@@ -43,6 +46,7 @@ class TtExpertAttention(LightweightModule):
         self.matmul_compute_config = precision.expert.compute_config(device)
         self.rotary_compute_config = matmul_compute_config(device)
         self.sdpa_compute_config = sdpa_compute_config(device)
+        self.trans_mat = transformation_matrix(device)
 
     def forward(self, x, cos, sin, mask, cache: TtLayerKVCache):
         """``x`` ``[1, 1, n_waypoints, hidden]``; ``cos``, ``sin`` ``[1, 1, n_waypoints, head_dim]``; ``mask``
@@ -63,8 +67,12 @@ class TtExpertAttention(LightweightModule):
             memory_config=EXPERT_MEMORY_CONFIG,
         )
         ttnn.deallocate(qkv)
-        q_rot = ttnn.experimental.rotary_embedding_hf(q, cos, sin, compute_kernel_config=self.rotary_compute_config)
-        k_rot = ttnn.experimental.rotary_embedding_hf(k, cos, sin, compute_kernel_config=self.rotary_compute_config)
+        q_rot, k_rot = (
+            ttnn.experimental.rotary_embedding_llama(
+                t, cos, sin, self.trans_mat, compute_kernel_config=self.rotary_compute_config
+            )
+            for t in (q, k)
+        )
         ttnn.deallocate(q)
         ttnn.deallocate(k)
         start = expert_cache_start(cache.keys.shape[2], rows)

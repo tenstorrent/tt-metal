@@ -8,12 +8,13 @@ from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.model_config import RELU, RELU_SQUARE, Precision
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_FC1_MATMUL,
-    PREFILL_FC2_MATMUL,
     PREFILL_MEMORY_CONFIG,
     check_fc1_pass_fits,
     decode_fc2_matmul,
     prefill_fc1_matmul,
+    prefill_fc2_matmul,
     prefill_grid,
+    prefill_mlp_intermediate_dtype,
 )
 from models.experimental.alpamayo2_edge.tt.text.decode_linear import TtDecodeLinear
 from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
@@ -40,6 +41,8 @@ class TtTextMLP(LightweightModule):
         self.intermediate = config.mlp
         self.prefill_compute_config = precision.prefill.compute_config(device)
         self.prefill_fc1 = prefill_fc1_matmul(precision.prefill)
+        self.prefill_fc2 = prefill_fc2_matmul(precision.prefill)
+        self.prefill_intermediate_dtype = prefill_mlp_intermediate_dtype(precision.prefill)
         self.prefill_grid = prefill_grid(device)
         check_fc1_pass_fits(self.prefill_fc1, self.prefill_grid)
 
@@ -56,6 +59,7 @@ class TtTextMLP(LightweightModule):
             ttnn.reshape(x, (1, passes, pass_rows, self.hidden)),
             self.fc1,
             memory_config=PREFILL_MEMORY_CONFIG,
+            dtype=self.prefill_intermediate_dtype,
             program_config=self.prefill_fc1.program_config(
                 pass_rows, self.intermediate, self.prefill_grid, fused_activation=RELU
             ),
@@ -68,7 +72,7 @@ class TtTextMLP(LightweightModule):
             h,
             self.fc2,
             memory_config=PREFILL_MEMORY_CONFIG,
-            program_config=PREFILL_FC2_MATMUL.program_config(rows, self.hidden, self.prefill_grid),
+            program_config=self.prefill_fc2.program_config(rows, self.hidden, self.prefill_grid),
             compute_kernel_config=self.prefill_compute_config,
         )
         ttnn.deallocate(h)

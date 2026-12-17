@@ -52,7 +52,7 @@ class PrefillShape(NamedTuple):
 class FramePlan:
     """Which of a prompt's frames the tower encodes; with frame keys, also where each frame is stored."""
 
-    encoded: tuple[int, ...]  # indices into the prompt's frames, in order
+    encoded: tuple[int, ...]  # indices into the prompt's frames, in the order the tower encodes them
     slots: SlotPlan | None  # None without frame keys
     shape: PrefillShape
 
@@ -165,11 +165,15 @@ class TtTracedPrefill:
         rows = prefill_rows(n + (self.draft_tokens if drafted else 0))
         if drafted and not self.drafts(n):
             raise ValueError(f"the draft rows after a {n}-token prompt cross into another prefill chunk")
+        tokens = self.vision.frame_tokens(grid_thw)
         if frame_keys is None:
-            encoded, slots = tuple(range(len(grid_thw))), None
+            encoded, slots = range(len(grid_thw)), None
         else:
-            slots = self.store.plan(frame_keys, self.vision.frame_tokens(grid_thw))
+            slots = self.store.plan(frame_keys, tokens)
             encoded = slots.new_frames
+        # Largest frames first: equally sized frames then sit side by side, so the tower's attention runs one
+        # batched call per frame size.
+        encoded = tuple(sorted(encoded, key=lambda i: -tokens[i]))
         grids = tuple(map(tuple, grid_thw[list(encoded)].tolist()))
         return FramePlan(encoded, slots, PrefillShape(rows, grids, slots.shape if slots else None, drafted))
 
