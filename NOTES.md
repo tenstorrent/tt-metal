@@ -357,3 +357,26 @@ Next steps, in order:
   seeds 42-44; `blx04 due: 17:30`), rows, looks, listening copies under /home/smarton/fasth3/private/t2069/,
   ROWS note + reply on ltx-rt-mac thread d78e3f3d5f85a3c6, receipt o1132 milestone sound-hold-wavs by 17:30 PST,
   own small landing, drop follow-ups 25394 and 25391. Then step 2c (task 840's tool, one table line re-picked).
+
+## 15:07 PST 12-17 (run 8469, after the 5th compaction)
+- **Landed**: the C2S key, https://github.com/tenstorrent/tt-metal/commit/e4d923188bace8e932f56a282140f70cf8c1bfad on
+  origin/ltx-rt at 14:56 PST; `landed:` note sent, receipt on o1132 recorded.
+- **Step 2d code**: `a1a289ce44fa` in `/home/smarton/fasth3/data/t2069/land2d` (branch `ttp/t2069-c2s-sound-hold-land`,
+  one commit on the ltx-rt tip e4d923188bac, 130 added lines): key `MINIMAX_H3_FLASH_C2S_SOUND_HOLD` (0/1, unset = off).
+  `ttp checks --target origin/ltx-rt`: 4 passed on a1a289ce44fa (run 8469 checks.log). Review lane: pass, 3 optional
+  notes, `state/runs/8469/ponytail.json` names a1a289ce44fa. **Not pushed yet**: the landing waits for the key-unset
+  proof from the job (control on tree a1a289ce44fa against the earlier control: same noise, same frames).
+  Push: `cd /home/smarton/fasth3/data/t2069/land2d && ttp push --detach` from a run whose `$TTP_RUN_DIR/ponytail.json`
+  names the head (copy run 8469's if ltx-rt has not moved; else rebase, checks, review again).
+- **Step 2d job**: kit commit 22a078b3fa2f, phase `hold1` (arms hold, full, control; seeds 42-44; hold = mode full +
+  the key; one warm clip per arm, seed 41), tree `/home/smarton/fasth3/data/t2069/tree-a1a289ce44fa`. Chain launched
+  14:58 PST: `ttp detach chain2069d` (run 8469: chain2069d.log / .rc). It waits at blx04's users-first check: a real
+  user's stream holds blx04 since about 14:53 PST. yyz2-c21u08 cannot take it: only `models/flash/fl2va_bf16` is there,
+  the voice form needs `ref2va_bf16` and its device leaf, and no weight or cache copy goes from the project host.
+  Output: `/home/smarton/fasth3/data/t2069/out/hold1/{hold,full,control}-s{42,43,44}.{mp4,wav,json}` + `frames/*.yuv`.
+- **After the job**: box hours (`bin/fasth3-box-hours add blx04 2069 <s> "step 2d hold1"`), rows and pictures
+  (`tt-project/t2069/post2d.sh`, if present), look at them, listening copies under
+  `/home/smarton/fasth3/private/t2069/hold/`, ROWS note + reply on ltx-rt-mac's thread (`--reply d78e3f3d5f85a3c6`),
+  `ttp obligation receipt o1132 "<evidence>" --milestone sound-hold-wavs` (due 17:30 PST), push of a1a289ce44fa,
+  `landed:` note, `ttp task FastH3 drop-followup 25394 ...` and 25391.
+- **Step 2c** (kernel-zone profile of `sparse_ring_sdpa`, forward 4 of mode full): not started; its job goes after 2d's.
