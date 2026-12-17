@@ -101,15 +101,15 @@ ones this package applies (the ops' arguments):
   2D_RA0=1            C++: the 2D read-ahead in1 sender's block 0 also priced as overtaken by the readers downstream of
                       it on row 0 (their early block 1, less the door column's queue; DESIGN.md 2.46 W32B; held off: alone
                       it over-prices the read-ahead fill against the device)
-  2D_NATW=1           C++: an in-place interleaved weight with an L1-sharded output also planned read in natural
-                      column order (the il read, no output permutation: a writer's columns on one or two shard cores);
-                      the cheaper plan wins (DESIGN.md 2.49 R2D; with 2D_OWL1, held off until its move is measured)
+  2D_NATW=0           C++: an in-place interleaved weight with an L1-sharded output planned with its strips only, as
+                      before R2D3 (default on: also planned read in natural column order, the il read with no output
+                      permutation, the cheaper plan wins; it moves no pick without 2D_OWL1; DESIGN.md 2.49, 2.57; A / B)
   2D_RXLAW=1          C++: MC_RX_S / MC_COL_RX (fitted) replaced by FIT2's receiver-port law (a multicast at 1 + 0.5 f
                       of its data time, f the other flow's duty at the receivers; DESIGN.md 2.49 R2D; held off until
                       its pick moves are measured)
-  2D_I0RT=1           C++: the 2D tt in0 senders' reads of an L1-sharded input priced on their routes (the busiest link
-                      or port of every sender's shard pages of a K block bounds the block's read; DESIGN.md 2.56 R2D2;
-                      held off: alone it moves QB2 bs_rm_m1024 to the transposed 3/8/8, not yet measured)
+  2D_I0RT=0           C++: the 2D tt in0 senders' reads of an L1-sharded input priced at the shard core's port alone,
+                      as before R2D3 (default on: the busiest link or port of every sender's shard pages of a K block
+                      bounds the block's read; DESIGN.md 2.56 R2D2, 2.57 R2D3; A / B only)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
   2D_SIM=1            C++: the 2D estimate by the block simulation (simulate, its rho loop and clock solve) instead of
