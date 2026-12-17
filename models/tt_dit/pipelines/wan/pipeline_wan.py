@@ -30,6 +30,7 @@ from models.tt_dit.pipelines.pipeline_api import (
 )
 from models.tt_dit.pipelines.wan.dbcache import ExpertCacheRunner, WanDBCacheConfig
 from models.tt_dit.pipelines.wan.policy import served_resolutions
+from models.tt_dit.pipelines.wan.quant_config import QuantConfig, set_quant_config
 from models.tt_dit.pipelines.wan.text_encoder import TextEncoder
 from models.tt_dit.solvers import solver_for_scheduler
 from models.tt_dit.utils import tensor
@@ -158,6 +159,8 @@ class WanPipelineConfig:
     # this with `WanDBCacheConfig.default()` (the I2V recipe) for ``model_type="i2v"`` and leaves T2V
     # uncached; pass ``cache_config`` there explicitly to override either way.
     cache_config: WanDBCacheConfig | None = None
+    # Transformer precision (`QuantConfig`); None keeps the checkpoint's bf16 weights and default compute.
+    quant_config: QuantConfig | None = None
 
     @classmethod
     def default(
@@ -186,6 +189,7 @@ class WanPipelineConfig:
         max_sequence_length: int = 512,
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
         cache_config: WanDBCacheConfig | DBCacheConfig | None = _UNSET,
+        quant_config: QuantConfig | None = None,
     ) -> WanPipelineConfig:
         """The preset for ``mesh_shape``.
 
@@ -270,6 +274,7 @@ class WanPipelineConfig:
             max_sequence_length=max_sequence_length,
             checkpoint_name=ensure_cached(checkpoint_name),
             cache_config=WanDBCacheConfig.coerce(cache_config) if cache_config is not None else None,
+            quant_config=quant_config,
         )
 
 
@@ -584,6 +589,8 @@ class WanPipeline(PipelineAPIMixin):
 
         if run_warmup:
             self._warmup()
+        if config.quant_config is not None:
+            set_quant_config(self, config.quant_config)
 
     @property
     def resolutions(self) -> tuple[tuple[int, int], ...]:

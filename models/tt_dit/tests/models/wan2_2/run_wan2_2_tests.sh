@@ -108,10 +108,10 @@ if [[ "$ARCH" == bh ]]; then
     I2V_UNIT_K="i2v"                            # BH has the DRAM for is_fsdp0
 else
     GLX_ID="wh_glx"                             # umt5 / embeddings: 4x8, 4 links
-    PERF_ID="wh_4x8_sp1tp0"
-    PIPE_T2V_ID="4x8sp1tp0nl4_ring_is_fsdp1"
-    PIPE_I2V_ID="4x8sp1tp0nl4_ring_is_fsdp1"
-    I2V_UNIT_K="i2v and is_fsdp1"               # wh_galaxy OOMs on is_fsdp0 (CI hack)
+    PERF_ID="ring_bh_4x8_sp1tp0"                # the 4x8 row runs the Wormhole preset on Wormhole
+    PIPE_T2V_ID="4x8sp1tp0nl2_ring_is_fsdp0"
+    PIPE_I2V_ID="4x8sp1tp0nl2_ring_is_fsdp0"
+    I2V_UNIT_K="i2v"
 fi
 
 TS="$(date +%Y%m%d-%H%M%S)"

@@ -60,20 +60,19 @@ def _parse_size(text: str) -> tuple[int, int]:
     "mesh_device, device_params, pipeline_overrides",
     [
         # One bucket, 480p.
-        pytest.param(
+        [
             (2, 2),
             WanPipeline.get_device_params((2, 2), trace_region_size=_TRACE_REGION_SIZE_PER_BUCKET, **REQ_EXACT),
             {},
-            id="bh_2x2sp0tp1nl2_linear",
-        ),
+        ],
         # Two buckets, 480p and 720p.
-        pytest.param(
+        [
             (4, 8),
             WanPipeline.get_device_params((4, 8), trace_region_size=2 * _TRACE_REGION_SIZE_PER_BUCKET, **REQ_EXACT),
             {},
-            id="bh_4x8sp1tp0nl2_ring",
-        ),
+        ],
     ],
+    ids=["bh_2x2sp0tp1nl2_linear", "bh_4x8sp1tp0nl2_ring"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("model", ["t2v", "i2v"])

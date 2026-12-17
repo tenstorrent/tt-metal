@@ -23,13 +23,9 @@ from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt
     "mesh_device, device_params, pipeline_overrides",
     [
         # BH Galaxy 4x8 Ring — sole supported config in the first AniSora PR.
-        pytest.param(
-            (4, 8),
-            AniSoraPipeline.get_device_params((4, 8)),
-            {},
-            id="bh_4x8sp1tp0_ring",
-        ),
+        [(4, 8), AniSoraPipeline.get_device_params((4, 8)), {}],
     ],
+    ids=["bh_4x8sp1tp0_ring"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
@@ -141,13 +137,9 @@ def test_pipeline_inference(
 @pytest.mark.parametrize(
     "mesh_device, device_params, pipeline_overrides",
     [
-        pytest.param(
-            (4, 8),
-            AniSoraPipeline.get_device_params((4, 8)),
-            {},
-            id="bh_4x8sp1tp0_ring",
-        ),
+        [(4, 8), AniSoraPipeline.get_device_params((4, 8)), {}],
     ],
+    ids=["bh_4x8sp1tp0_ring"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(

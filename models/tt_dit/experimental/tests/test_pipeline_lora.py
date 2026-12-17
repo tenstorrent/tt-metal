@@ -84,26 +84,12 @@ def _resolve_lora_args() -> Tuple[List[LoRASpec], List[LoRASpec], float]:
 @pytest.mark.parametrize(
     "mesh_device, device_params, pipeline_overrides",
     [
-        pytest.param(
-            (2, 4),
-            WanPipelineI2VLora.get_device_params((2, 4)),
-            {},
-            id="bh_2x4sp1tp0",
-        ),
-        pytest.param(
-            (4, 8),
-            WanPipelineI2VLora.get_device_params((4, 8), fabric_router_config=create_fabric_router_config()),
-            {},
-            id="bh_4x8sp1tp0_ring",
-        ),
+        [(2, 4), WanPipelineI2VLora.get_device_params((2, 4)), {}],
+        [(4, 8), WanPipelineI2VLora.get_device_params((4, 8), fabric_router_config=create_fabric_router_config()), {}],
         # Only the 4x32 row traces, so only it carves the trace region out of DRAM.
-        pytest.param(
-            (4, 32),
-            WanPipelineI2VLora.get_device_params((4, 32), trace_region_size=150_000_000),
-            {},
-            id="bh_4x32sp1tp0_ring",
-        ),
+        [(4, 32), WanPipelineI2VLora.get_device_params((4, 32), trace_region_size=150_000_000), {}],
     ],
+    ids=["bh_2x4sp1tp0", "bh_4x8sp1tp0_ring", "bh_4x32sp1tp0_ring"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(

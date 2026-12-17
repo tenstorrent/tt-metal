@@ -185,19 +185,10 @@ def _touch(path) -> str:
 @pytest.mark.parametrize(
     "mesh_device, device_params, pipeline_overrides",
     [
-        pytest.param(
-            (2, 4),
-            WanPipelineSVI.get_device_params((2, 4)),
-            {},
-            id="bh_2x4sp1tp0",
-        ),
-        pytest.param(
-            (4, 8),
-            WanPipelineSVI.get_device_params((4, 8)),
-            {},
-            id="bh_4x8sp1tp0_ring",
-        ),
+        [(2, 4), WanPipelineSVI.get_device_params((2, 4)), {}],
+        [(4, 8), WanPipelineSVI.get_device_params((4, 8)), {}],
     ],
+    ids=["bh_2x4sp1tp0", "bh_4x8sp1tp0_ring"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(

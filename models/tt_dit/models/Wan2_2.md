@@ -60,13 +60,13 @@ export TT_DIT_CACHE_DIR=/your/cache/path
 pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 2x2sp0tp1"
 
 # Run T2V on Wormhole Loud Box (2x4 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 2x4sp0tp1 and not bf8"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 2x4 and not bf8"
 
 # Run T2V on Blackhole Loud Box (2x4 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 2x4sp1tp0"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 2x4 and not bf8"
 
 # Run T2V on Wormhole Galaxy (4x8 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 4x8sp1tp0nl4_ring"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 4x8sp1tp0nl2_ring"
 
 # Run T2V on Blackhole Galaxy (4x8 mesh)
 pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 4x8sp1tp0nl2_ring"
@@ -77,13 +77,13 @@ pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "t2v and 4x8sp1
 pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 2x2sp0tp1"
 
 # Run I2V on Wormhole Loud Box (2x4 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 2x4sp0tp1"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 2x4"
 
 # Run I2V on Blackhole Loud Box (2x4 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 2x4sp1tp0"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 2x4"
 
 # Run I2V on Wormhole Galaxy (4x8 mesh)
-pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 4x8sp1tp0nl4_ring"
+pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 4x8sp1tp0nl2_ring"
 
 # Run I2V on Blackhole Galaxy (4x8 mesh)
 pytest models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and 4x8sp1tp0nl2_linear"

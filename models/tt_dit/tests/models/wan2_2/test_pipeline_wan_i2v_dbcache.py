@@ -153,40 +153,26 @@ def _flow_shifts() -> list[float | None]:
     "mesh_device, device_params, pipeline_overrides, traced",
     [
         # The only 4x8 Blackhole config test_pipeline_wan.py runs I2V on (it skips the 4x8 ring for I2V).
-        pytest.param(
+        [
             (4, 8),
             WanPipelineI2V.get_device_params((4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D, **REQ_EXACT),
             {"topology": ttnn.Topology.Linear},
             False,
-            id="bh_4x8sp1tp0nl2_linear",
-        ),
-        pytest.param(
+        ],
+        [
             (4, 8),
             WanPipelineI2V.get_device_params(
                 (4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D, trace_region_size=_TRACE_REGION_SIZE, **REQ_EXACT
             ),
             {"topology": ttnn.Topology.Linear},
             True,
-            id="bh_4x8sp1tp0nl2_traced_linear",
-        ),
-        pytest.param(
-            (4, 8),
-            WanPipelineI2V.get_device_params((4, 8), **REQ_EXACT),
-            {},
-            False,
-            id="bh_4x8sp1tp0nl2_ring",
-        ),
-        pytest.param(
-            (2, 4),
-            WanPipelineI2V.get_device_params((2, 4), **REQ_EXACT),
-            {},
-            False,
-            id="bh_2x4sp1tp0nl2_linear",
-        ),
+        ],
+        [(4, 8), WanPipelineI2V.get_device_params((4, 8), **REQ_EXACT), {}, False],
+        [(2, 4), WanPipelineI2V.get_device_params((2, 4), **REQ_EXACT), {}, False],
         # FSDP over all 8 chips (3.5 GB/chip per expert instead of 14 GB): 832x1104 on the Loudbox
         # OOMs in the transformer with the TP-2 layout even with the T5 encoder swapped out.
         # sp on mesh axis 0 (2 chips), tp on axis 1 (4 chips), 1 link.
-        pytest.param(
+        [
             (2, 4),
             WanPipelineI2V.get_device_params((2, 4), **REQ_EXACT),
             {
@@ -197,8 +183,14 @@ def _flow_shifts() -> list[float | None]:
                 "encoder_parallel_config": EncoderParallelConfig.from_tuple((4, 1)),
             },
             False,
-            id="bh_2x4sp0tp1nl1_linear_fsdp",
-        ),
+        ],
+    ],
+    ids=[
+        "bh_4x8sp1tp0nl2_linear",
+        "bh_4x8sp1tp0nl2_traced_linear",
+        "bh_4x8sp1tp0nl2_ring",
+        "bh_2x4sp1tp0nl2_linear",
+        "bh_2x4sp0tp1nl1_linear_fsdp",
     ],
     indirect=["mesh_device", "device_params"],
 )

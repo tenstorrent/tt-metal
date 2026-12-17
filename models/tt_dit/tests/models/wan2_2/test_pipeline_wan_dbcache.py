@@ -146,36 +146,18 @@ _TRACE_REGION_SIZE = 256 * 1024 * 1024
 @pytest.mark.parametrize(
     "mesh_device, device_params, pipeline_overrides, traced",
     [
-        pytest.param(
-            (4, 8),
-            WanPipeline.get_device_params((4, 8), **REQ_EXACT),
-            {},
-            False,
-            id="bh_4x8sp1tp0nl2_ring",
-        ),
-        pytest.param(
-            (4, 8),
-            WanPipeline.get_device_params((4, 8), trace_region_size=_TRACE_REGION_SIZE, **REQ_EXACT),
-            {},
-            True,
-            id="bh_4x8sp1tp0nl2_traced_ring",
-        ),
+        [(4, 8), WanPipeline.get_device_params((4, 8), **REQ_EXACT), {}, False],
+        [(4, 8), WanPipeline.get_device_params((4, 8), trace_region_size=_TRACE_REGION_SIZE, **REQ_EXACT), {}, True],
         # experiment: line vs ring
-        pytest.param(
+        [
             (4, 8),
             WanPipeline.get_device_params((4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D, **REQ_EXACT),
             {"topology": ttnn.Topology.Linear},
             False,
-            id="bh_4x8sp1tp0nl2_linear",
-        ),
-        pytest.param(
-            (2, 4),
-            WanPipeline.get_device_params((2, 4), **REQ_EXACT),
-            {},
-            False,
-            id="bh_2x4sp1tp0nl2_linear",
-        ),
+        ],
+        [(2, 4), WanPipeline.get_device_params((2, 4), **REQ_EXACT), {}, False],
     ],
+    ids=["bh_4x8sp1tp0nl2_ring", "bh_4x8sp1tp0nl2_traced_ring", "bh_4x8sp1tp0nl2_linear", "bh_2x4sp1tp0nl2_linear"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("width, height", [(832, 480), (1280, 720)], ids=["480p", "720p"])
