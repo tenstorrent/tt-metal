@@ -4,11 +4,13 @@
 
 #include "reduce_scatter_minimal_direct_factory.hpp"
 
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/experimental/fabric/pipeline_builder.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 #include <algorithm>
 #include <set>
@@ -19,10 +21,25 @@ namespace ttnn::experimental::prim {
 using namespace ::ttnn::ccl;
 
 namespace {
-constexpr uint32_t direct_cb_send_id = tt::CBIndex::c_0;    // local input slices queued for the fabric
-constexpr uint32_t direct_cb_reduce_id = tt::CBIndex::c_1;  // num_devices blocks per chunk (own + arrivals)
-constexpr uint32_t direct_cb_invocation_id = tt::CBIndex::c_2;  // the reader's invocation count, for the reducer
-constexpr uint32_t direct_cb_out_id = tt::CBIndex::c_16;    // reduced result (compute -> writer)
+// The experimental ccl library may be a unity build, so this file's names live in a per-source namespace.
+namespace CMAKE_UNIQUE_NAMESPACE {
+const tt::tt_metal::KernelSpecName READER{"reader"};
+const tt::tt_metal::KernelSpecName WRITER{"writer"};
+const tt::tt_metal::KernelSpecName REDUCER{"reducer"};
+const tt::tt_metal::DFBSpecName SEND_DFB{"send"};              // local input slices queued for the fabric
+const tt::tt_metal::DFBSpecName REDUCE_DFB{"reduce"};          // num_devices blocks per chunk (own + arrivals)
+const tt::tt_metal::DFBSpecName INVOCATION_DFB{"invocation"};  // the reader's invocation count, for the reducer
+const tt::tt_metal::DFBSpecName OUT_DFB{"out"};                // reduced result (compute -> writer)
+const tt::tt_metal::TensorParamName INPUT{"input"};
+const tt::tt_metal::TensorParamName STAGING{"staging"};
+const tt::tt_metal::TensorParamName OUTPUT{"output"};
+const tt::tt_metal::GlobalSemaphoreParamName ARRIVAL_EVEN{"arrival_even"};
+const tt::tt_metal::GlobalSemaphoreParamName ARRIVAL_ODD{"arrival_odd"};
+const tt::tt_metal::GlobalSemaphoreParamName READER_GEN{"reader_gen"};
+const tt::tt_metal::GlobalSemaphoreParamName WRITER_GEN{"writer_gen"};
+const tt::tt_metal::GlobalSemaphoreParamName INIT_SYNC{"init_sync"};
+const tt::tt_metal::experimental::FabricConnectionsSpecName ROUTES{"routes"};
+}  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
 bool reduce_scatter_direct_fabric_supported(
@@ -174,8 +191,8 @@ std::pair<CoreRangeSet, std::vector<CoreCoord>> reduce_scatter_direct_worker_cor
 
 namespace {
 
-// Per-coordinate ProgramDescriptor. Declared here, defined below create_workload_descriptor.
-tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
+// Per-coordinate ProgramSpec. Declared here, defined below create_mesh_workload_artifacts.
+ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_spec_at(
     const ReduceScatterMinimalDirectParams& operation_attributes,
     const ttnn::MeshCoordinate& sender_device_coord,
     const ReduceScatterMinimalDirectInputs& tensor_args,
@@ -185,12 +202,12 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
 
 }  // namespace
 
-tt::tt_metal::WorkloadDescriptor ReduceScatterMinimalDirectProgramFactory::create_workload_descriptor(
+ttnn::device_operation::MeshWorkloadArtifacts ReduceScatterMinimalDirectProgramFactory::create_mesh_workload_artifacts(
     const ReduceScatterMinimalDirectParams& operation_attributes,
     const ReduceScatterMinimalDirectInputs& tensor_args,
     tensor_return_value_t& output_tensors,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-    tt::tt_metal::WorkloadDescriptor workload_descriptor;
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
 
     auto* mesh_device = tensor_args.input_tensor.device();
     auto subdevice_id = operation_attributes.subdevice_id.value_or(mesh_device->get_sub_device_ids().at(0));
@@ -202,11 +219,10 @@ tt::tt_metal::WorkloadDescriptor ReduceScatterMinimalDirectProgramFactory::creat
 
     // One arrival counter per invocation parity (a device can run at most one invocation ahead, so it counts
     // into the other one), plus the reader's and writer's private invocation counters. Allocate in L1_SMALL
-    // when available.
-    // Parked on the descriptor's `semaphores` slot, which keeps them alive for the cached workload's
-    // lifetime -- the kernels take their addresses as runtime args. Order is the contract in SemaphoreIndex.
+    // when available. Parked on MeshWorkloadArtifacts, which keeps them for the cached workload. Order is the
+    // contract in SemaphoreIndex. Fill the vector before taking references: growing it moves its elements.
     const auto sem_buffer_type = ttnn::ccl::prefer_l1_small_buffer_type(*mesh_device);
-    auto& sems = workload_descriptor.semaphores;
+    auto& sems = artifacts.global_semaphores;
     sems.reserve(SemaphoreIndex::count);
     for (size_t s = 0; s < SemaphoreIndex::count; ++s) {
         sems.push_back(
@@ -217,30 +233,44 @@ tt::tt_metal::WorkloadDescriptor ReduceScatterMinimalDirectProgramFactory::creat
     const bool needs_init_sync =
         !(tensor_args.persistent_output_tensor.has_value() && tensor_args.persistent_staging_tensor.has_value());
 
+    artifacts.programs.reserve(tensor_coords.coords().size());
     for (const auto& coord : tensor_coords.coords()) {
-        workload_descriptor.programs.push_back(
-            {ttnn::MeshCoordinateRange(coord),
-             build_program_descriptor_at(
-                 operation_attributes, coord, tensor_args, output_tensors, sems, needs_init_sync)});
+        artifacts.programs.push_back(
+            build_program_spec_at(operation_attributes, coord, tensor_args, output_tensors, sems, needs_init_sync));
     }
 
-    return workload_descriptor;
+    return artifacts;
+}
+
+tt::tt_metal::ProgramRunArgs ReduceScatterMinimalDirectProgramFactory::override_runtime_arguments(
+    const ReduceScatterMinimalDirectParams& /*operation_attributes*/,
+    const ReduceScatterMinimalDirectInputs& tensor_args,
+    tensor_return_value_t& output_tensors,
+    const ttnn::MeshCoordinateRange& /*range*/) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;
+    // Tensor args also move the reduce DFB when it is borrowed from the staging shard.
+    tt::tt_metal::ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(INPUT, tensor_args.input_tensor.mesh_tensor());
+    run_args.tensor_args.emplace(OUTPUT, output_tensors.at(0).mesh_tensor());
+    run_args.tensor_args.emplace(STAGING, output_tensors.at(1).mesh_tensor());
+    return run_args;
 }
 
 namespace {
 
-tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
+ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_spec_at(
     const ReduceScatterMinimalDirectParams& operation_attributes,
     const ttnn::MeshCoordinate& sender_device_coord,
     const ReduceScatterMinimalDirectInputs& tensor_args,
     const std::vector<Tensor>& output_tensors,
     const std::vector<tt::tt_metal::GlobalSemaphore>& sems,
     bool needs_init_sync) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;
+    using namespace tt::tt_metal;
     using SemaphoreIndex = ReduceScatterMinimalDirectProgramFactory::SemaphoreIndex;
     const auto& input_tensor = tensor_args.input_tensor;
     const auto& output_tensor = output_tensors.at(0);
     const auto& staging = output_tensors.at(1);
-    tt::tt_metal::ProgramDescriptor desc;
     auto* mesh_device = input_tensor.device();
 
     const uint32_t axis = reduce_scatter_direct_active_axis(operation_attributes);
@@ -320,27 +350,6 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
 
     const uint32_t cb_page_size = single_tile_bytes;
     tt::DataFormat df = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
-    for (auto [cb_id, num_pages] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
-             {direct_cb_send_id, 2 * tile_granularity}, {direct_cb_out_id, 2 * tile_granularity}}) {
-        desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-            .total_size = num_pages * cb_page_size,
-            .core_ranges = worker_core_range,
-            .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_id), .data_format = df, .page_size = cb_page_size}}},
-        });
-    }
-    // One word: the reducer reads it with read_tile_value and never unpacks it.
-    const uint32_t invocation_page_size =
-        tt::tt_metal::experimental::get_device_properties(*mesh_device).node_local_mem_alignment();
-    desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = invocation_page_size,
-        .core_ranges = worker_core_range,
-        .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(direct_cb_invocation_id),
-            .data_format = tt::DataFormat::UInt32,
-            .page_size = invocation_page_size}}},
-    });
-
     if (arrivals_in_cb) {
         TT_FATAL(
             staging.mesh_buffer().aligned_page_size() * staging.buffer()->shard_spec().shape()[0] ==
@@ -352,77 +361,44 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
             cb_reduce_pages,
             cb_page_size);
     }
-    // On the aliased path the reduce CB IS this core's staging shard, so it is backed by the staging buffer
-    desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = cb_reduce_pages * cb_page_size,
-        .core_ranges = worker_core_range,
-        .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(direct_cb_reduce_id), .data_format = df, .page_size = cb_page_size}}},
-        .tensor = arrivals_in_cb ? &staging.mesh_tensor() : nullptr,
-    });
-
-    // --- Kernels ---
-    std::vector<uint32_t> reader_ct_args = {
-        single_tile_bytes,
-        tile_granularity,
-        chunks_per_slice,
-        pages_per_slice,
-        slice_run_pages,
-        stride_pages,
-        num_devices,
-        direct_cb_send_id,
-        direct_cb_reduce_id,
-        (uint32_t)arrivals_in_cb,
-        parity_stride_tiles,
-        direct_cb_invocation_id};
-    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_ct_args);  // tiled
-    tt::tt_metal::TensorAccessorArgs(staging.mesh_tensor()).append_to(reader_ct_args);       // chunk-paged
-
-    std::vector<uint32_t> writer_ct_args = {
-        single_tile_bytes,
-        tile_granularity,
-        chunks_per_slice,
-        pages_per_slice,
-        num_devices,
-        interm_tiles_per_packet,
-        direct_cb_send_id,
-        direct_cb_out_id,
-        (uint32_t)arrivals_in_cb,
-        parity_stride_tiles,
-        (uint32_t)needs_init_sync};
-    tt::tt_metal::TensorAccessorArgs(staging.mesh_tensor()).append_to(writer_ct_args);        // chunk-paged
-    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_ct_args);  // tiled
-
-    std::vector<uint32_t> compute_ct_args = {
-        tile_granularity,
-        num_devices,
-        direct_cb_reduce_id,
-        direct_cb_out_id,
-        parity_stride_tiles,
-        direct_cb_invocation_id};
-
-    constexpr const char* kernel_dir =
-        "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_direct/device/kernels/";
-    desc.kernels.push_back(tt::tt_metal::KernelDescriptor{
-        .kernel_source = std::string(kernel_dir) + "reduce_scatter_minimal_direct_reader.cpp",
-        .core_ranges = worker_core_range,
-        .compile_time_args = std::move(reader_ct_args),
-        .config = tt::tt_metal::ReaderConfigDescriptor{}});
-    desc.kernels.push_back(tt::tt_metal::KernelDescriptor{
-        .kernel_source = std::string(kernel_dir) + "reduce_scatter_minimal_direct_writer.cpp",
-        .core_ranges = worker_core_range,
-        .compile_time_args = std::move(writer_ct_args),
-        .config = tt::tt_metal::WriterConfigDescriptor{}});
-    desc.kernels.push_back(tt::tt_metal::KernelDescriptor{
-        .kernel_source = std::string(kernel_dir) + "reduce_scatter_minimal_direct_compute.cpp",
-        .core_ranges = worker_core_range,
-        .compile_time_args = std::move(compute_ct_args),
-        // MUST match the geometry's value (it halves max_dst_size 8 -> 4); the descriptor defaults to
-        // false, which would accumulate FLOAT32 in bf16-precision dest registers.
-        .config = tt::tt_metal::ComputeConfigDescriptor{.fp32_dest_acc_en = fp32_dest_acc_en}});
-    constexpr tt::tt_metal::KernelHandle reader_kernel_id = 0;
-    constexpr tt::tt_metal::KernelHandle writer_kernel_id = 1;
-    constexpr tt::tt_metal::KernelHandle compute_kernel_id = 2;
+    ProgramSpec spec{.name = "reduce_scatter_minimal_direct"};
+    spec.dataflow_buffers = {
+        DataflowBufferSpec{
+            .unique_id = SEND_DFB,
+            .entry_size = cb_page_size,
+            .num_entries = 2 * tile_granularity,
+            .data_format_metadata = df},
+        DataflowBufferSpec{
+            .unique_id = OUT_DFB,
+            .entry_size = cb_page_size,
+            .num_entries = 2 * tile_granularity,
+            .data_format_metadata = df},
+        // One word: the reducer reads it with read_tile_value and never unpacks it.
+        DataflowBufferSpec{
+            .unique_id = INVOCATION_DFB,
+            .entry_size = tt::tt_metal::experimental::get_device_properties(*mesh_device).node_local_mem_alignment(),
+            .num_entries = 1,
+            .data_format_metadata = tt::DataFormat::UInt32},
+        // On the aliased path the reduce DFB IS this core's staging shard, so it is backed by the staging buffer
+        DataflowBufferSpec{
+            .unique_id = REDUCE_DFB,
+            .entry_size = cb_page_size,
+            .num_entries = cb_reduce_pages,
+            .data_format_metadata = df,
+            .borrowed_from = arrivals_in_cb ? std::optional<TensorParamName>(STAGING) : std::nullopt},
+    };
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = INPUT, .spec = input_tensor.tensor_spec()},
+        TensorParameter{.unique_id = STAGING, .spec = staging.tensor_spec()},
+        TensorParameter{.unique_id = OUTPUT, .spec = output_tensor.tensor_spec()},
+    };
+    spec.global_semaphore_parameters = {
+        GlobalSemaphoreParameter{.unique_id = ARRIVAL_EVEN},
+        GlobalSemaphoreParameter{.unique_id = ARRIVAL_ODD},
+        GlobalSemaphoreParameter{.unique_id = READER_GEN},
+        GlobalSemaphoreParameter{.unique_id = WRITER_GEN},
+        GlobalSemaphoreParameter{.unique_id = INIT_SYNC},
+    };
 
     // --- Destination order: farthest ring distance first, since a destination cannot start reducing until
     // its last contribution lands. Direction is whichever way round the ring is shorter (ties -> forward,
@@ -555,13 +531,138 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
             "start barrier would multicast backward on a connection that was never opened");
     }
 
-    // --- Runtime args ---
-    const auto sender_fabric_node_id = mesh_device->get_fabric_node_id(sender_device_coord);
-    const auto& reader_gen_sem = sems[SemaphoreIndex::reader_gen];
-    const auto& writer_gen_sem = sems[SemaphoreIndex::writer_gen];
-    const auto& init_sync_sem = sems[SemaphoreIndex::init_sync];
-    const uint32_t arrival_even_address = sems[SemaphoreIndex::arrival_even].address();
-    const uint32_t arrival_odd_address = sems[SemaphoreIndex::arrival_odd].address();
+    // --- Kernels and run args ---
+    const uint32_t num_dests = num_devices - 1;
+    constexpr const char* kernel_dir =
+        "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_direct/device/kernels/";
+    const auto global_sem = [](const GlobalSemaphoreParamName& name) {
+        return GlobalSemaphoreBinding{.global_semaphore_parameter_name = name, .accessor_name = name.get()};
+    };
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = READER,
+        .source = std::string(kernel_dir) + "reduce_scatter_minimal_direct_reader.cpp",
+        .dfb_bindings =
+            {ProducerOf(SEND_DFB, "send"), ProducerOf(REDUCE_DFB, "reduce"), ProducerOf(INVOCATION_DFB, "invocation")},
+        .tensor_bindings =
+            {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"},
+             TensorBinding{.tensor_parameter_name = STAGING, .accessor_name = "staging"}},
+        .global_semaphore_bindings = {global_sem(ARRIVAL_EVEN), global_sem(ARRIVAL_ODD), global_sem(READER_GEN)},
+        .compile_time_args =
+            {{"tile_bytes", single_tile_bytes},
+             {"tile_granularity", tile_granularity},
+             {"chunks_per_slice", chunks_per_slice},
+             {"slice_run_pages", slice_run_pages},
+             {"stride_pages", stride_pages},
+             {"num_devices", num_devices},
+             {"arrivals_in_cb", static_cast<uint32_t>(arrivals_in_cb)},
+             {"half_stride_tiles", parity_stride_tiles}},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"chunk_start", "chunk_count", "tile_start", "tile_count"},
+             .common_runtime_arg_names = {"device_idx"},
+             .common_runtime_array_args = {{.name = "dest_slices", .size = num_dests}}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    });
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source = std::string(kernel_dir) + "reduce_scatter_minimal_direct_writer.cpp",
+        .dfb_bindings = {ConsumerOf(SEND_DFB, "send"), ConsumerOf(OUT_DFB, "out")},
+        .tensor_bindings =
+            {TensorBinding{.tensor_parameter_name = STAGING, .accessor_name = "staging"},
+             TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
+        .global_semaphore_bindings =
+            {global_sem(ARRIVAL_EVEN), global_sem(ARRIVAL_ODD), global_sem(WRITER_GEN), global_sem(INIT_SYNC)},
+        .compile_time_args =
+            {{"tile_bytes", single_tile_bytes},
+             {"tile_granularity", tile_granularity},
+             {"chunks_per_slice", chunks_per_slice},
+             {"num_devices", num_devices},
+             {"interm_tiles_per_packet", interm_tiles_per_packet},
+             {"arrivals_in_cb", static_cast<uint32_t>(arrivals_in_cb)},
+             {"half_stride_tiles", parity_stride_tiles},
+             {"needs_init_sync", static_cast<uint32_t>(needs_init_sync)}},
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"chunk_start",
+                  "chunk_count",
+                  "tile_start",
+                  "tile_count",
+                  "peer_core_x",
+                  "peer_core_y",
+                  "staging_shard_id"},
+             .common_runtime_arg_names = {"device_idx", "fwd_mcast_range", "bwd_mcast_range"},
+             .common_runtime_array_args =
+                 {{.name = "dest_conn", .size = num_dests},
+                  {.name = "dest_hops", .size = num_dests},
+                  {.name = "dest_block", .size = num_dests},
+                  {.name = "dest_chip", .size = num_dests},
+                  {.name = "dest_mesh", .size = num_dests}}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
+    writer.advanced_options.fabric_connection_bindings.push_back(tt::tt_metal::experimental::FabricConnectionBinding{
+        .fabric_connections_spec_name = ROUTES, .accessor_name = "routes"});
+    spec.kernels.push_back(std::move(writer));
+    // The legacy factory's default unpack mode for the FP32 operands.
+    ComputeHardwareConfig reducer_hw{.enable_32_bit_dest = fp32_dest_acc_en};
+    if (fp32_dest_acc_en) {
+        reducer_hw.unpack_modes[REDUCE_DFB] = UnpackMode::UnpackToSrc;
+    }
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = REDUCER,
+        .source = std::string(kernel_dir) + "reduce_scatter_minimal_direct_compute.cpp",
+        .dfb_bindings =
+            {ConsumerOf(REDUCE_DFB, "reduce"), ConsumerOf(INVOCATION_DFB, "invocation"), ProducerOf(OUT_DFB, "out")},
+        .compile_time_args =
+            {{"tile_granularity", tile_granularity},
+             {"num_devices", num_devices},
+             {"half_stride_tiles", parity_stride_tiles}},
+        .runtime_arg_schema = {.runtime_arg_names = {"chunk_count", "tile_count"}},
+        // MUST match the geometry's value (it halves max_dst_size 8 -> 4); the default is false, which would
+        // accumulate FLOAT32 in bf16-precision dest registers.
+        .hw_config = std::move(reducer_hw),
+    });
+    spec.work_units = {WorkUnitSpec{
+        .name = "reduce_scatter_minimal_direct",
+        .kernels = {READER, WRITER, REDUCER},
+        .target_nodes = worker_core_range}};
+
+    ProgramRunArgs run_args;
+    run_args.tensor_args = {
+        {INPUT, input_tensor.mesh_tensor()}, {STAGING, staging.mesh_tensor()}, {OUTPUT, output_tensor.mesh_tensor()}};
+    run_args.global_semaphore_args = {
+        {ARRIVAL_EVEN, std::cref(sems[SemaphoreIndex::arrival_even])},
+        {ARRIVAL_ODD, std::cref(sems[SemaphoreIndex::arrival_odd])},
+        {READER_GEN, std::cref(sems[SemaphoreIndex::reader_gen])},
+        {WRITER_GEN, std::cref(sems[SemaphoreIndex::writer_gen])},
+        {INIT_SYNC, std::cref(sems[SemaphoreIndex::init_sync])},
+    };
+
+    // Per destination, in send order: its slice, connection (0 = forward, 1 = backward), hop count, our block
+    // index in its N-block reduce group, and its chip/mesh for a 2D fabric. The destination lays its blocks out
+    // as [own, then every other device in ascending order], so a source before it shifts up by one. Only the
+    // aliased path reads the blocks (off it, the sender indexes staging by source directly).
+    std::vector<uint32_t> dest_slices, dest_conn, dest_hops, dest_block, dest_chip, dest_mesh;
+    for (const auto& d : dests) {
+        dest_slices.push_back(d.slice);
+        dest_conn.push_back(d.conn);
+        dest_hops.push_back(d.hops);
+        dest_block.push_back(device_idx < d.slice ? device_idx + 1 : device_idx);
+        dest_chip.push_back(d.chip_id);
+        dest_mesh.push_back(d.mesh_id);
+    }
+    KernelRunArgs reader_run_args{.kernel = READER};
+    reader_run_args.common_runtime_arg_values = {{"device_idx", device_idx}};
+    reader_run_args.common_runtime_array_arg_values = {{"dest_slices", dest_slices}};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    writer_run_args.common_runtime_arg_values = {
+        {"device_idx", device_idx}, {"fwd_mcast_range", mcast_range[0]}, {"bwd_mcast_range", mcast_range[1]}};
+    writer_run_args.common_runtime_array_arg_values = {
+        {"dest_conn", dest_conn},
+        {"dest_hops", dest_hops},
+        {"dest_block", dest_block},
+        {"dest_chip", dest_chip},
+        {"dest_mesh", dest_mesh}};
+    KernelRunArgs reducer_run_args{.kernel = REDUCER};
+
     // On the aliased path a sender writes into the mirror core's staging shard, which has the same shard id.
     std::vector<uint32_t> staging_shard_ids(num_links, 0u);
     if (arrivals_in_cb) {
@@ -573,6 +674,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         }
     }
 
+    Table<NodeCoord, uint32_t> fabric_links;
     for (uint32_t link = 0; link < num_links; ++link) {
         const CoreCoord core = worker_cores_vec[link];
         const uint32_t chunk_start = link * base_chunks + std::min(link, extra_chunks);
@@ -582,104 +684,59 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         // Mirror core: deterministic placement means the peer's worker `link` is at these same coords.
         const CoreCoord peer_core = mesh_device->worker_core_from_logical_core(core);
 
-        std::vector<uint32_t> reader_rt = {
-            0u,  // input base address  -- replaced by a Buffer* binding below
-            0u,  // staging base address -- replaced by a Buffer* binding below
-            device_idx,
-            chunk_start,
-            chunk_count,
-            tile_start,
-            tile_count,
-            reader_gen_sem.address(),
-            arrival_even_address,
-            arrival_odd_address};
-        for (const auto& d : dests) {
-            reader_rt.push_back(d.slice);
-        }
-        tt::tt_metal::KernelDescriptor::RTArgList reader_rt_args;
-        reader_rt_args.reserve(reader_rt.size());
-        reader_rt_args.push_back(input_tensor.mesh_tensor());
-        reader_rt_args.push_back(staging.mesh_tensor());
-        for (size_t i = 2; i < reader_rt.size(); ++i) {
-            reader_rt_args.push_back(reader_rt[i]);
-        }
-        desc.kernels[reader_kernel_id].emplace_runtime_args(core, reader_rt_args);
-
-        desc.kernels[compute_kernel_id].emplace_runtime_args(core, {chunk_count, tile_count});
-
-        std::vector<uint32_t> writer_rt = {
-            0u,  // staging base address -- replaced by a Buffer* binding below
-            0u,  // output base address  -- replaced by a Buffer* binding below
-            device_idx,
-            chunk_start,
-            chunk_count,
-            tile_start,
-            tile_count,
-            writer_gen_sem.address(),
-            // the arrival counters, same addresses on every peer
-            arrival_even_address,
-            arrival_odd_address,
-            (uint32_t)peer_core.x,
-            (uint32_t)peer_core.y,
-            staging_shard_ids[link],
-            num_connections,
-            init_sync_sem.address(),  // same address on every peer's mirror core
-            mcast_range[0],
-            mcast_range[1]};
-        for (const auto& d : dests) {
-            writer_rt.push_back(d.conn);
-        }
-        for (const auto& d : dests) {
-            writer_rt.push_back(d.hops);
-        }
-        // Our block index in the destination's N-block reduce group. The destination lays its blocks out
-        // as [own, then every other device in ascending order], so a source before it shifts up by one.
-        // Only the aliased path reads these (off it, the sender indexes staging by source directly).
-        for (const auto& d : dests) {
-            writer_rt.push_back(device_idx < d.slice ? device_idx + 1 : device_idx);
-        }
-        // 2D-fabric route targets, ignored by the 1D path. MUST stay last before the fabric connection
-        // args -- the writer reads conn, hops, block, chip, mesh in exactly this order.
-        for (const auto& d : dests) {
-            writer_rt.push_back(d.chip_id);
-        }
-        for (const auto& d : dests) {
-            writer_rt.push_back(d.mesh_id);
-        }
-        // Fabric connections, appended last: index 0 = forward neighbour, 1 = backward, both on this
-        // worker's own routing plane so the links stay independent.
-        std::vector<tt::tt_fabric::FabricNodeId> dst_nodes = {mesh_device->get_fabric_node_id(*fwd_coord)};
-        std::vector<uint32_t> link_indices = {link};
-        if (uses_backward) {
-            dst_nodes.push_back(mesh_device->get_fabric_node_id(*bwd_coord));
-            link_indices.push_back(link);
-        }
-        // The helper's ProgramDescriptor overload indexes desc.kernels via the KernelHandle to add
-        // per-kernel defines, and appends the connection args (plus, on a 2D mesh, extra header words)
-        // onto writer_rt.
-        tt::tt_metal::KernelHandle writer_kernel_handle = writer_kernel_id;
-        append_routing_plane_connection_manager_rt_args(
-            *mesh_device,
-            sender_fabric_node_id,
-            dst_nodes,
-            link_indices,
-            desc,
-            writer_kernel_handle,
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
             core,
-            writer_rt,
-            tt::tt_fabric::FabricApiType::Linear);
-
-        tt::tt_metal::KernelDescriptor::RTArgList writer_rt_args;
-        writer_rt_args.reserve(writer_rt.size());
-        writer_rt_args.push_back(staging.mesh_tensor());
-        writer_rt_args.push_back(output_tensor.mesh_tensor());
-        for (size_t i = 2; i < writer_rt.size(); ++i) {
-            writer_rt_args.push_back(writer_rt[i]);
-        }
-        desc.kernels[writer_kernel_id].emplace_runtime_args(core, writer_rt_args);
+            {{"chunk_start", chunk_start},
+             {"chunk_count", chunk_count},
+             {"tile_start", tile_start},
+             {"tile_count", tile_count}});
+        AddRuntimeArgsForNode(
+            reducer_run_args.runtime_arg_values, core, {{"chunk_count", chunk_count}, {"tile_count", tile_count}});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"chunk_start", chunk_start},
+             {"chunk_count", chunk_count},
+             {"tile_start", tile_start},
+             {"tile_count", tile_count},
+             {"peer_core_x", static_cast<uint32_t>(peer_core.x)},
+             {"peer_core_y", static_cast<uint32_t>(peer_core.y)},
+             {"staging_shard_id", staging_shard_ids[link]}});
+        fabric_links.emplace(core, link);
     }
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(reducer_run_args)};
 
-    return desc;
+    // Fabric connections: 0 = forward neighbour, 1 = backward, both on this worker's own routing plane so the
+    // links stay independent. On a 2D fabric a target is the peer itself; on a 1D fabric it is the direction of
+    // the neighbour, as legacy append_routing_plane_connection_manager_rt_args resolved them.
+    const auto sender_fabric_node_id = mesh_device->get_fabric_node_id(sender_device_coord);
+    std::vector<tt::tt_fabric::FabricNodeId> peers = {mesh_device->get_fabric_node_id(*fwd_coord)};
+    if (uses_backward) {
+        peers.push_back(mesh_device->get_fabric_node_id(*bwd_coord));
+    }
+    tt::tt_metal::experimental::FabricTargets targets;
+    if (::tt::tt_fabric::is_2d_fabric_config(operation_attributes.fabric_config)) {
+        targets = tt::tt_metal::experimental::Fabric2DTargets(peers);
+    } else {
+        tt::tt_metal::experimental::Fabric1DTargets directions;
+        for (const auto& peer : peers) {
+            const auto direction =
+                tt::tt_fabric::pipeline_get_forwarding_direction(*mesh_device, sender_fabric_node_id, peer);
+            TT_FATAL(
+                direction.has_value(), "no fabric route from {} to ring neighbour {}", sender_fabric_node_id, peer);
+            directions.push_back(*direction);
+        }
+        targets = std::move(directions);
+    }
+    spec.advanced_options.fabric_connections.push_back(tt::tt_metal::experimental::FabricConnectionsSpec{
+        .unique_id = ROUTES, .targets = std::move(targets), .links = std::move(fabric_links)});
+
+    return {
+        .range = ttnn::MeshCoordinateRange(sender_device_coord),
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace
