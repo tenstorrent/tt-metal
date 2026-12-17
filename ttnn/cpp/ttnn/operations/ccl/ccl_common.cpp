@@ -229,7 +229,8 @@ tt::tt_fabric::Topology get_axis_topology(
                 mesh_axis == 0 ? mesh_view.get_fabric_node_ids_on_column(0) : mesh_view.get_fabric_node_ids_on_row(0);
             std::optional<uint32_t> fabric_dim;
             if (nodes.size() >= 2 && nodes[0].mesh_id == nodes[1].mesh_id) {
-                const uint32_t fabric_cols = tt::tt_fabric::get_physical_mesh_shapes().at(nodes[0].mesh_id)[1];
+                const uint32_t fabric_cols =
+                    tt::tt_fabric::get_physical_mesh_shapes(mesh_device).at(nodes[0].mesh_id)[1];
                 const uint32_t step = nodes[1].chip_id > nodes[0].chip_id ? nodes[1].chip_id - nodes[0].chip_id
                                                                           : nodes[0].chip_id - nodes[1].chip_id;
                 if (step == fabric_cols) {
@@ -1245,8 +1246,8 @@ std::vector<TensorSlice> generate_slice_sequence_on_dim(
     return slices;
 }
 
-void validate_fabric_2d_dynamic_config() {
-    auto physical_mesh_shapes = tt::tt_fabric::get_physical_mesh_shapes();
+void validate_fabric_2d_dynamic_config(const MeshDevice& mesh_device) {
+    auto physical_mesh_shapes = tt::tt_fabric::get_physical_mesh_shapes(mesh_device);
     TT_FATAL(
         physical_mesh_shapes.size() == 1,
         "Fabric 2D dynamic CCLs expected a single Physical Mesh to be instantiated, but got {} meshes",
@@ -1297,7 +1298,7 @@ std::tuple<std::array<uint32_t, 2>, std::array<uint32_t, 2>> get_forward_backwar
 
     auto fabric_config = tt::tt_fabric::GetFabricConfig(*mesh_device);
     if (tt::tt_fabric::is_2d_fabric_config(fabric_config)) {
-        validate_fabric_2d_dynamic_config();
+        validate_fabric_2d_dynamic_config(*mesh_device);
         if (forward_device_coord) {
             auto forward_device_fabric_node_id = mesh_device->get_fabric_node_id(forward_device_coord.value());
             forward_args[0] = *forward_device_fabric_node_id.mesh_id;
@@ -1358,7 +1359,7 @@ std::tuple<std::array<uint32_t, 6>, std::array<uint32_t, 6>> get_forward_backwar
     auto fabric_config = tt::tt_fabric::GetFabricConfig(*mesh_device);
 
     if (tt::tt_fabric::is_2d_fabric_config(fabric_config)) {
-        validate_fabric_2d_dynamic_config();
+        validate_fabric_2d_dynamic_config(*mesh_device);
         auto src_fabric_node_id = mesh_device->get_fabric_node_id(src_device_coord);
         auto set_mcast_args = [&src_fabric_node_id](
                                   std::array<uint32_t, 6>& args,

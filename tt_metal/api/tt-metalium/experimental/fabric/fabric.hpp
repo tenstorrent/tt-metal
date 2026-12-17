@@ -143,6 +143,10 @@ tt::tt_metal::CoreCoord get_forwarding_eth_core(
 
 std::unordered_map<MeshId, tt::tt_metal::distributed::MeshShape> get_physical_mesh_shapes();
 
+// The physical shape of each mesh in `mesh_device`'s context.
+std::unordered_map<MeshId, tt::tt_metal::distributed::MeshShape> get_physical_mesh_shapes(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device);
+
 std::vector<FabricType> get_all_mgd_fabric_types();
 
 // The fabric topology of `mesh_device`'s context.

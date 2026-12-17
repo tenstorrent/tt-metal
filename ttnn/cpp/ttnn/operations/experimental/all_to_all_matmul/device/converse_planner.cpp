@@ -419,7 +419,7 @@ std::vector<uint32_t> physical_ring(
     if (line) {
         return iota_heads(0, n);
     }
-    const auto shapes = tt::tt_fabric::get_physical_mesh_shapes();
+    const auto shapes = tt::tt_fabric::get_physical_mesh_shapes(mesh_device);
     std::vector<FabricNodeId> nodes;
     nodes.reserve(n);
     for (uint32_t i = 0; i < n; ++i) {

@@ -68,13 +68,21 @@ size_t get_tt_fabric_max_payload_size_bytes() {
     return control_plane.get_fabric_context().get_fabric_max_payload_size_bytes();
 }
 
-std::unordered_map<MeshId, MeshShape> get_physical_mesh_shapes() {
+static std::unordered_map<MeshId, MeshShape> physical_mesh_shapes(const ControlPlane& control_plane) {
     std::unordered_map<MeshId, MeshShape> mesh_shapes;
-    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
     for (auto mesh_id : control_plane.get_user_physical_mesh_ids()) {
         mesh_shapes[mesh_id] = control_plane.get_physical_mesh_shape(mesh_id);
     }
     return mesh_shapes;
+}
+
+std::unordered_map<MeshId, MeshShape> get_physical_mesh_shapes() {
+    return physical_mesh_shapes(tt::tt_metal::MetalContext::instance().get_control_plane());
+}
+
+std::unordered_map<MeshId, MeshShape> get_physical_mesh_shapes(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device) {
+    return physical_mesh_shapes(mesh_device.impl().metal_env().get_control_plane());
 }
 
 std::vector<FabricType> get_all_mgd_fabric_types() {
