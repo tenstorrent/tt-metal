@@ -92,7 +92,7 @@ inline void _llk_pack_dest_section_done_()
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
  * @tparam pack_mode: Packing layout, values = <Default/Untilize>
  * @tparam diagonal: True to lay out dest offsets for diagonal (per-packer split) packing.
- * @param tensor_shape: Tile geometry.
+ * @param tensor_shape: Tile geometry. The tile is narrow when num_faces_c_dim == 1 (one face wide: 32x16, 16x16 or a single face).
  */
 template <DstSync Dst, PackMode pack_mode = PackMode::Default, bool diagonal = false>
 inline void _llk_init_packer_dest_offset_registers_(const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
@@ -171,7 +171,7 @@ inline void _llk_init_packer_dest_offset_registers_(const ckernel::TensorShape t
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
  * @tparam is_fp32_dest_acc_en: True if the destination register accumulates in FP32.
  * @tparam pack_mode: Packing layout, values = <Default/Untilize>
- * @param tensor_shape: Tile geometry.
+ * @param tensor_shape: Tile geometry. The tile is narrow when num_faces_c_dim == 1 (one face wide: 32x16, 16x16 or a single face).
  * @ref _llk_init_packer_dest_offset_registers_ performs the dest-offset register setup.
  */
 template <DstSync Dst, bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
