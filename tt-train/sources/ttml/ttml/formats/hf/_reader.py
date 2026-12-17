@@ -33,7 +33,6 @@ from ttml.formats import (
     WeightRule,
     apply_to_ttml,
     check_canonical_shape,
-    validate_str_iterable,
 )
 
 from ._spec import (
@@ -91,11 +90,7 @@ class HfCheckpoint:
         if allowed_dtypes is None:
             self._allowed_dtypes: tuple[str, ...] | None = None
         else:
-            if isinstance(allowed_dtypes, memoryview):
-                raise TypeError(
-                    f"allowed_dtypes must be an iterable of dtype names, not {type(allowed_dtypes).__name__}"
-                )
-            validated_dtypes = validate_str_iterable(allowed_dtypes, source="allowed_dtypes", item_desc="dtype names")
+            validated_dtypes = validate_str_collection(allowed_dtypes, source="allowed_dtypes", item_desc="dtype names")
             if not validated_dtypes:
                 raise ValueError("allowed_dtypes must be non-empty or None")
             self._allowed_dtypes = validated_dtypes

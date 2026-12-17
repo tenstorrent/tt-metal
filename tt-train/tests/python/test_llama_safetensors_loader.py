@@ -344,6 +344,8 @@ class TestReadCheckpoint:
         ckpt_manual = HfCheckpoint(valid_dir)
         assert "w" in ckpt_manual
         ckpt_manual.close()
+        with expect_error(Exception, "closed"):
+            _ = ckpt_manual["w"]
         with expect_error(TypeError, "canonical_name must be callable"):
             HfCheckpoint(valid_dir, canonical_name="not-callable")
         with expect_error(TypeError, "must return a non-empty str"):
@@ -354,6 +356,8 @@ class TestReadCheckpoint:
             HfCheckpoint(valid_dir, allowed_dtypes=())
         with expect_error(TypeError, "iterable of dtype names"):
             HfCheckpoint(valid_dir, allowed_dtypes="F32")
+        with expect_error(TypeError, "iterable of dtype names"):
+            HfCheckpoint(valid_dir, allowed_dtypes={"F32": False})
 
     @pytest.mark.parametrize("dtype", [np.float32, ml_dtypes.bfloat16], ids=["f32", "bf16"])
     def test_slice_reads_leading_rows_and_rejects_quantized(self, tmp_path, dtype, expect_error):
@@ -1729,6 +1733,8 @@ class TestLoad:
                 hf_format.load(model, ckpt, canonical_name=lambda n: n)
             res2 = hf_format.load(model, ckpt)
             assert res2.loaded == ("p1",)
+            # Caller-owned HfCheckpoint must stay open after hf.load returns.
+            assert np.array_equal(ckpt["w"], w)
         with expect_error(TypeError, "allowed_dtypes must be an iterable"):
             HfCheckpoint(tmp_path, allowed_dtypes=memoryview(b""))
 

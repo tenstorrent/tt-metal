@@ -89,22 +89,31 @@ def test_fsdp_bf16_model_and_checkpoint_export_bit_for_bit(fsdp_mesh, tmp_path):
     assert_same_tensors(read_safetensors_dir(offline), hf_expected)
 
 
-@pytest.mark.parametrize("tying", [WeightTyingType.Disabled, WeightTyingType.Enabled], ids=["untied", "tied"])
+@pytest.mark.parametrize(
+    ("tying", "np_dtype", "ttnn_dtype"),
+    [
+        (WeightTyingType.Disabled, ml_dtypes.bfloat16, ttnn.DataType.BFLOAT16),
+        (WeightTyingType.Enabled, ml_dtypes.bfloat16, ttnn.DataType.BFLOAT16),
+        (WeightTyingType.Disabled, np.float32, ttnn.DataType.FLOAT32),
+    ],
+    ids=["untied_bf16", "tied_bf16", "untied_f32"],
+)
 def test_fsdp_load_reshards_gathered_model_clears_cache_and_preserves_state_on_error(
-    fsdp_mesh, tmp_path, expect_error, tying
+    fsdp_mesh, tmp_path, expect_error, tying, np_dtype, ttnn_dtype
 ):
     """hf.load leaves a gathered FSDP model untouched on checkpoint errors, and on a valid load reshards it,
-    clears stale _cached_shards, and installs weights that survive a subsequent forward + reshard (both untied and
-    root-sharded tied embeddings)."""
+    clears stale _cached_shards, and installs weights that survive a subsequent forward + reshard (covering untied
+    BF16, root-sharded tied BF16, and FP32 master-shard storage)."""
     tied = tying == WeightTyingType.Enabled
     source_a = tmp_path / "source_a"
     source_b = tmp_path / "source_b"
     source_a.mkdir()
     source_b.mkdir()
-    write_hf_checkpoint(source_a, hf_tensors(dtype=ml_dtypes.bfloat16, tied=tied, seed=1))
-    hf_b = write_hf_checkpoint(source_b, hf_tensors(dtype=ml_dtypes.bfloat16, tied=tied, seed=2))
+    write_hf_checkpoint(source_a, hf_tensors(dtype=np_dtype, tied=tied, seed=1))
+    hf_b = write_hf_checkpoint(source_b, hf_tensors(dtype=np_dtype, tied=tied, seed=2))
 
     model = Llama(coverage_config(weight_tying=tying))
+    store_as(model, ttnn_dtype)
     load_from_safetensors(model, source_a)
     for block in model.blocks:
         ttml.fsdp.fully_shard(block, reshard_after_forward=False)

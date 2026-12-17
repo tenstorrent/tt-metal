@@ -200,7 +200,7 @@ _DEFAULT_ROLE = _DefaultRole()
 def _validate_roles(
     roles: Iterable[str] | None,
     *,
-    valid: frozenset[str] = _VALID_ROLES,
+    valid: frozenset[str] = _MODEL_ROLES,
     default: frozenset[str] | None = None,
     label: str = "role names",
 ) -> frozenset[str] | None:
