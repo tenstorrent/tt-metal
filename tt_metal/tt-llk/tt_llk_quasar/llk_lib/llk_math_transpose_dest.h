@@ -12,16 +12,26 @@
 using namespace ckernel;
 
 /**
- * @brief Sets up addr mods for transpose dest operations.
+ * @brief Sets up addr mods for transpose dest operations; writes only the addr mods the MOP selected by the template arguments reads.
+ *
+ * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
+ * @note ADDR_MOD_1 is always written. ADDR_MOD_0 is written for every 32-bit configuration and for 16-bit faces-No (no 16-bit replay reads it).
+ *       ADDR_MOD_2 is written for 32-bit faces-No and, on the 4-row arch only, for 32-bit faces-Yes (the issue-from-RISC path reads it).
  */
+template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 inline void _llk_math_transpose_dest_addrmod_()
 {
-    addr_mod_t {
-        .srca = {.incr = 0},
-        .srcb = {.incr = 0},
-        .dest = {.incr = ckernel::MAX_FACE_R_DIM},
+    // The 16-bit replay reads ADDR_MOD_1 only; ADDR_MOD_0 (dest + MAX_FACE_R_DIM) is read by the 32-bit mops.
+    if constexpr (!TRANSPOSE_OF_FACES || EN_32BIT_DEST)
+    {
+        addr_mod_t {
+            .srca = {.incr = 0},
+            .srcb = {.incr = 0},
+            .dest = {.incr = ckernel::MAX_FACE_R_DIM},
+        }
+            .set(ADDR_MOD_0);
     }
-        .set(ADDR_MOD_0);
 
     addr_mod_t {
         .srca = {.incr = 0},
@@ -30,12 +40,17 @@ inline void _llk_math_transpose_dest_addrmod_()
     }
         .set(ADDR_MOD_1);
 
-    addr_mod_t {
-        .srca = {.incr = 0},
-        .srcb = {.incr = 0},
-        .dest = {.incr = 0x3ff & -ckernel::MAX_FACE_R_DIM},
+    // ADDR_MOD_2 (dest - MAX_FACE_R_DIM) is the lo16 final addr mod of the 32-bit faces-No mop and is read by the 4-row issue-from-RISC swap;
+    // the 8-row 32-bit faces-Yes paired mop uses ADDR_MOD_0 and ADDR_MOD_1 only.
+    if constexpr (EN_32BIT_DEST && (!TRANSPOSE_OF_FACES || ELTWISE_MATH_ROWS == 4))
+    {
+        addr_mod_t {
+            .srca = {.incr = 0},
+            .srcb = {.incr = 0},
+            .dest = {.incr = 0x3ff & -ckernel::MAX_FACE_R_DIM},
+        }
+            .set(ADDR_MOD_2);
     }
-        .set(ADDR_MOD_2);
 }
 
 // The row bases and addr mods become instruction immediates, so these helpers must be inlined: a
@@ -230,7 +245,7 @@ inline void _llk_math_transpose_dest_mop_config_()
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 inline void _llk_math_transpose_dest_init_()
 {
-    _llk_math_transpose_dest_addrmod_();
+    _llk_math_transpose_dest_addrmod_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
     _llk_math_transpose_dest_mop_config_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
     if constexpr (ELTWISE_MATH_ROWS == 4)
     {
