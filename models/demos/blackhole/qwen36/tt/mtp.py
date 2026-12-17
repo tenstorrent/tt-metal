@@ -93,7 +93,9 @@ class Qwen36MTP:
     # TIEBREAK_INDEX_SENTINEL in models/common/sampling/tt_sampling.py.
     _SENTINEL = 2**24
 
-    def __init__(self, mesh_device, args, state_dict, parent, tensor_cache_path=None, tt_ccl=None):
+    def __init__(self, mesh_device, args, state_dict, parent, tensor_cache_path=None, tt_ccl=None, drafter=True):
+        # drafter=False: the KV warm only (forward_prefill); no draft logits, so no draft-head copy of the LM head and
+        # no sharded-argmax constants, and state_dict needs only the mtp.* tensors (the d-gen prefill runner).
         self.args = args
         self.device = mesh_device
         self.mesh_device = mesh_device
@@ -107,7 +109,7 @@ class Qwen36MTP:
         # The per-shard draft logits read the drafter's own bfloat4_b, DRAM-sharded head copy (tt/draft_head.py)
         # when the head is vocab-sharded and the copy's program takes the shape; the verify keeps lm_head_weight.
         self.draft_head = None
-        if self.num_devices > 1 and parent._lmhead_vocab_sharded:
+        if drafter and self.num_devices > 1 and parent._lmhead_vocab_sharded:
             self.draft_head = build_draft_head(
                 state_dict["output.weight"],
                 mesh_device,
@@ -201,7 +203,7 @@ class Qwen36MTP:
         # On by default; QWEN36_DRAFT_SHARDED_ARGMAX=0 opts out. Changes the DRAFTER's argmax
         # reduction order — a bf16 near-tie can draft a different token, shifting acceptance only
         # (verify arbitrates every draft, so correctness holds); measured acceptance was identical.
-        if bool(int(os.environ.get("QWEN36_DRAFT_SHARDED_ARGMAX", "1"))):
+        if drafter and bool(int(os.environ.get("QWEN36_DRAFT_SHARDED_ARGMAX", "1"))):
             self._init_sharded_argmax(parent)
 
     def _init_sharded_argmax(self, parent):

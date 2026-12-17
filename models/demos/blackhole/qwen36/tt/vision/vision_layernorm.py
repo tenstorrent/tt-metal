@@ -20,10 +20,12 @@ class LayerNorm(LightweightModule):
         weight_dtype=ttnn.bfloat8_b,
         model_config=None,
         eps: float = 1e-05,
+        fp32_acc: bool = False,
     ):
         super().__init__()
         self.device = device
         self.eps = eps
+        self.fp32_acc = fp32_acc  # fp32 dest accumulation in the (interleaved) norm
 
         torch_weight = (
             state_dict[f"{state_dict_prefix}.weight"].unsqueeze(0).view(1, 1, dim).expand([1, SHARD_HEIGHT, dim])
@@ -108,7 +110,7 @@ class LayerNorm(LightweightModule):
                 compute_kernel_config=ttnn.WormholeComputeKernelConfig(
                     math_fidelity=ttnn.MathFidelity.HiFi4,
                     math_approx_mode=False,
-                    fp32_dest_acc_en=False,
+                    fp32_dest_acc_en=self.fp32_acc,
                     packer_l1_acc=False,
                 ),
             )

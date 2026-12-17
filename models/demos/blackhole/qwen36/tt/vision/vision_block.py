@@ -72,6 +72,7 @@ class VisionBlock(LightweightModule):
             weight_dtype=ttnn.bfloat16,
             tt_ccl=tt_ccl,
             ccl_topology=args.ccl_topology(),
+            fp32_acc=args.high_precision,
         )
         self.attention_norm = DistributedLayerNorm(
             state_dict_prefix=args.get_state_dict_prefix("norm1", layer_num),

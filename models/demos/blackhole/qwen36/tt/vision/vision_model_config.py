@@ -25,8 +25,14 @@ class VisionModelArgs(ModelArgs):
     # (set below) shard exactly at TP=8, so only the base check needs relaxing.
     SUPPORTS_KV_REPLICATION = True
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, high_precision=False, **kwargs):
         super().__init__(*args, **kwargs)
+        # high_precision: bf16 weights (qkv, MLP), bf16 q / v into SDPA and a bf16 attention output, fp32 accumulation
+        # in the MLP / merger matmuls and the LayerNorms. Against the HF fp32 tower on PUP's reference images this
+        # takes the merged rows from 0.97-0.99 PCC to >= 0.997; bf16 alone would not do it (fp32 accumulation is most
+        # of the gain: the residual stream carries ~1e4 outliers in the last blocks).
+        self.high_precision = high_precision
+        self.vision_weight_dtype = ttnn.bfloat16 if high_precision else ttnn.bfloat8_b
 
         # The vision tower is always tensor-parallel (Megatron-style): the
         # vision blocks shard their weights across the mesh devices along

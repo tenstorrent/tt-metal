@@ -70,7 +70,7 @@ class MLP(LightweightModule):
         # Shape: [1, 1, dim, hidden_dim]; shard dim=-1 across cluster axis 1.
         self.linear_fc1_weight = ttnn.as_tensor(
             fc1_w,
-            dtype=ttnn.bfloat4_b if args.optimizations.bfp4_mlp else ttnn.bfloat8_b,
+            dtype=ttnn.bfloat4_b if args.optimizations.bfp4_mlp else args.vision_weight_dtype,
             device=self.mesh_device,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, dims=(None, -1), mesh_shape=self.cluster_shape),
             layout=ttnn.TILE_LAYOUT,
@@ -97,7 +97,7 @@ class MLP(LightweightModule):
         # Shape: [1, 1, hidden_dim, dim]; shard dim=-2 across cluster axis 1.
         self.linear_fc2_weight = ttnn.as_tensor(
             fc2_w,
-            dtype=ttnn.bfloat8_b,
+            dtype=args.vision_weight_dtype,
             device=self.mesh_device,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, dims=(None, -2), mesh_shape=self.cluster_shape),
             layout=ttnn.TILE_LAYOUT,
@@ -136,7 +136,11 @@ class MLP(LightweightModule):
             activation="gelu",
             compute_kernel_config=self.args.compute_kernel_config_lofi
             if self.four_bit_mlp
-            else self.args.compute_kernel_config_hifi2_fp16,
+            else (
+                self.args.compute_kernel_config_hifi4
+                if self.args.high_precision
+                else self.args.compute_kernel_config_hifi2_fp16
+            ),
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
@@ -147,7 +151,11 @@ class MLP(LightweightModule):
             self.linear_fc2_weight,
             compute_kernel_config=self.args.compute_kernel_config_lofi
             if self.four_bit_mlp
-            else self.args.compute_kernel_config_hifi2_fp16,
+            else (
+                self.args.compute_kernel_config_hifi4
+                if self.args.high_precision
+                else self.args.compute_kernel_config_hifi2_fp16
+            ),
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(w1_out)
