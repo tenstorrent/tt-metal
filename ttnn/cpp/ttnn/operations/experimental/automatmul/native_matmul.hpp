@@ -137,7 +137,8 @@ Tensor sparse_matmul(
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& output,
     const std::string& kernel_dir,
-    bool arg_tables = true);
+    bool arg_tables = true,
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt);  // SPM: the sub-device's rectangle
 
 MatmulStats matmul_stats();
 void clear_plans();  // drops every cached call plan (new contour, debug switch): a new generation

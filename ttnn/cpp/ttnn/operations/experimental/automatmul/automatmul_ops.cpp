@@ -101,9 +101,10 @@ Tensor automatmul_sparse_matmul(
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& output_tensor,
     const std::string& kernel_dir,
-    bool arg_tables) {
+    bool arg_tables,
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id) {
     return amm::sparse_matmul(a, b, layout, sparsity, indices, nnz, is_input_a_sparse, is_input_b_sparse, dtype,
-                              memory_config, output_tensor, kernel_dir, arg_tables);
+                              memory_config, output_tensor, kernel_dir, arg_tables, sub_device_id);
 }
 
 Tensor automatmul_mlp_call(

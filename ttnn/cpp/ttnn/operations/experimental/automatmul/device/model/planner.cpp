@@ -133,7 +133,8 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
 // is [E, K, N] (w_.batch = E). nullopt where no configuration fits.
 std::optional<PlanC> Planner::plan_sparse(uint32_t M, const cost2d::SparseShape& sp, bool in_l1, bool out_l1) {
     const uint32_t Mt = (M + 31) / 32;
-    const cost2d::CandKw kw = cand_kw(false);
+    cost2d::CandKw kw = cand_kw(false);
+    kw.dst16 = false;  // SPM: build_sparse_program's compute always accumulates in an fp32 Dst
     const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
     const auto b = cost2d::plan_sparse(Mt, w_.Kt, w_.Nt, sp, dtype_name(w_), fid_name(w_.fidelity),
                                        cost2d::Io{!in_l1, !out_l1, 0, 0}, {w_.gx, w_.gy}, budget, w_.tb,

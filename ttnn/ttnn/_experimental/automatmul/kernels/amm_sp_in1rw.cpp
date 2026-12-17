@@ -45,13 +45,7 @@ void kernel_main() {
     constexpr uint32_t W_E = get_named_compile_time_arg_val("w_experts");     // the weight's expert count
     constexpr uint32_t ZF = get_named_compile_time_arg_val("sp_zero");        // write zeros to the inactive slots
     constexpr uint32_t CAP = get_named_compile_time_arg_val("sp_cap");        // compact output: nnz slots (0: expanded)
-    constexpr uint32_t sp_T = get_named_compile_time_arg_val("sp_T");
-    constexpr uint32_t sp_E = get_named_compile_time_arg_val("sp_E");
-    constexpr uint32_t sp_D0 = get_named_compile_time_arg_val("sp_D0");
-    constexpr uint32_t sp_pages = get_named_compile_time_arg_val("sp_pages");
-    constexpr uint32_t sp_pb = get_named_compile_time_arg_val("sp_page_bytes");
-    constexpr uint32_t sp_stride = get_named_compile_time_arg_val("sp_stride");
-    constexpr uint32_t sp_k = get_named_compile_time_arg_val("sp_k");
+    constexpr uint32_t sp_idx = get_named_compile_time_arg_val("sp_idx");  // indexed (the aux ids are expert ids)
     constexpr uint32_t sp_G = get_named_compile_time_arg_val("sp_G");
     constexpr uint32_t cb_in1 = get_named_compile_time_arg_val("cb_in1");
     constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
@@ -74,33 +68,32 @@ void kernel_main() {
     const auto so = TensorAccessor(o_args, o_addr);
     const uint32_t tb1 = get_tile_size(cb_in1), tbo = get_tile_size(cb_out);
 
-    // 1. the item lists (scratch: the rows, then the active items, then the inactive ones)
+    // 1. the item lists (scratch: the rows, then each item's slot and expert, then the inactive slots)
     const uint32_t scratch = get_write_ptr(cb_sp);
-    volatile tt_l1_ptr uint16_t* items = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch + sp_pages * sp_stride);
-    volatile tt_l1_ptr uint16_t* zitems = items + sp_T;
-    amm_sp::read_rows(TensorAccessor(sp_args, sp_addr), sp_pages, sp_pb, sp_stride, scratch);
-    uint32_t nz = 0;
-    uint32_t n = sp_k ? amm_sp::index_items(sp_k, g, sp_G, items)
-                      : amm_sp::mask_items(scratch, sp_stride, sp_E, sp_T, g, sp_G, items, ZF ? zitems : nullptr, &nz);
-    if constexpr (CAP > 0) {
-        n = amm_sp::cap_items(n, g, sp_G, CAP);
-    }
+    const amm_sp::List lst = amm_sp::build_list<true, ZF != 0, get_named_compile_time_arg_val("sp_T"),
+                                                get_named_compile_time_arg_val("sp_E"),
+                                                get_named_compile_time_arg_val("sp_pages"),
+                                                get_named_compile_time_arg_val("sp_page_bytes"),
+                                                get_named_compile_time_arg_val("sp_stride"), sp_idx,
+                                                get_named_compile_time_arg_val("sp_d0one"), sp_G, CAP>(
+        TensorAccessor(sp_args, sp_addr), scratch, g);
+    const uint32_t n = lst.n, nz = lst.nz;
+    volatile tt_l1_ptr uint16_t* items = lst.slot;
+    volatile tt_l1_ptr uint16_t* experts = lst.aux;
+    volatile tt_l1_ptr uint16_t* zitems = lst.zslot;
     // 2. the count to the compute threads
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, n);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, n);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, n);
 
-    volatile tt_l1_ptr uint16_t* ids = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch);
-    // the first weight tile of item j's expert (indexed: ids[slot], clamped to the weight's experts; mask: t mod E)
+    // the first weight tile of item j's expert (stored by the scan; an indexed id past the weight's experts reads the
+    // last expert: a wrong result, never another buffer)
     auto w_base = [&](uint32_t j) -> uint32_t {
-        uint32_t e;
-        if constexpr (sp_k > 0) {
-            e = ids[items[j]];
+        uint32_t e = experts[j];
+        if constexpr (sp_idx != 0) {
             if (e >= W_E) {
-                e = W_E - 1;  // an out-of-range id reads the last expert (garbage, never another buffer)
+                e = W_E - 1;
             }
-        } else {
-            e = amm_sp::item_of(items[j], sp_D0, sp_E, nullptr, false).expert;
         }
         return e * KtNt + w_col0;
     };

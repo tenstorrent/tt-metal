@@ -5354,14 +5354,22 @@ std::optional<std::pair<double, Chunk>> plan_batched(
 // sparse_matmul_device_operation.cpp zero_fill_on_matmul_cores); the inactive items, ranked the same way, cost each
 // group ceil((T - nnz) / G) output blocks of zero tiles (its writer's link and the DRAM channels, no compute).
 // Startup before the first weight read, serial on each core: the mask's pages (T / E reads of E x 2 B, issued
-// together: one page latency + their bytes on the link) and the rank scan, T x SP_SCAN cycles.
+// together: one page latency + their bytes on the link) and the scan (amm_sparse.h mask_items: SP_SCAN cycles per
+// visited entry; without zero fill a zero word, two inactive entries, SP_ZW).
 // Per item: as plan_batched (its K blocks at the slowest of in1 / in0 / compute, then the last block's compute, the
-// activation and the output write). DRAM: only the active experts' weights, their activation rows, every output slot.
+// activation and the output write). DRAM (SPM): only the active items' expert weights, each item its expert's Kt Nt
+// pages once over the s column parts; the mask is runtime data, so the busiest bank is bounded per expert: an
+// interleaved expert's Kt Nt pages rotate over the 8 banks (at most ceil(Kt Nt / 8) on one), an expert of a weight
+// height-sharded by batch (NAT-14, bpb experts per bank) lives on one bank, so up to min(A, bpb) active experts on one
+// bank; an L1 weight (NAT-4 / NWT-3) is no DRAM read: its banks serve the pages (as plan_batched). The activation rows
+// (once per column part) and every output slot (zeros included) spread over the 8 channels.
 namespace {
-// SP_SCAN: cycles per mask entry of the rank scan (amm_sparse.h amm_sp_rank: halfword load, compare, branch, add, store
-// on the in-order data-movement RISC). Derived: the loop's instruction count, one cycle each plus the L1 load-use
-// stall; not measured yet (NWT R1 device job). [NM]
+// SP_SCAN: cycles per visited mask entry (amm_sparse.h mask_items' visit: the halfword extract, compare, branch, the
+// rank counter's add / compare / reset, and for a kept item two halfword stores and the count). SP_ZW: a zero word
+// without zero fill (load, compare, branch, add, loop). Derived: the loops' instruction counts, one cycle each plus the
+// L1 load-use stall; not measured yet (SPM device job). [NM]
 constexpr double SP_SCAN = 8.0;
+constexpr double SP_ZW = 5.0;
 }  // namespace
 
 std::optional<std::pair<double, Chunk>> plan_sparse(
@@ -5375,15 +5383,25 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     if (T <= 0) {
         return std::nullopt;
     }
-    // startup: the mask pages (or the index row) and the scan
+    // startup: the mask pages (or the index row) and the in1 reader-writer's scan (the in0 sender's, without zero
+    // fill, is no longer). Indexed: every item visited once by the index loop (SP_SCAN each).
     const double pages = sp.mask_pages ? double(sp.mask_pages) : 1.0;
-    const double mask_us = C::L_PAGE_DRAM + (pages * double(sp.page_bytes) / C::LINK_B_CLK + double(T) * SP_SCAN) / fk;
-    const double stride = std::ceil(double(sp.page_bytes) / 64.0) * 64.0;
-    auto r64 = [](double b) { return std::ceil(b / 64.0) * 64.0; };
-    const double sp_cb = r64(pages * stride + double(T) * 2.0 + 64.0) + r64(pages * stride + double(T) * 4.0 + 64.0);
+    const double scan_cyc = sp.indexed      ? double(T) * SP_SCAN
+                            : sp.zero_fill ? double(T) * SP_SCAN
+                                           : double(A) * SP_SCAN + double(T - A) / 2.0 * SP_ZW;
+    const double mask_us =
+        (sp.mask_l1 ? C::L_PAGE_L1 : C::L_PAGE_DRAM) + (pages * double(sp.page_bytes) / C::LINK_B_CLK + scan_cyc) / fk;
+    const double sp_cb = double(sparse_scratch_bytes(uint32_t(pages), sp.page_bytes, uint32_t(T), false)) +
+                         double(sparse_scratch_bytes(uint32_t(pages), sp.page_bytes, uint32_t(T), true));
+    const int64_t KtNt = int64_t(Kt) * Nt;
     std::optional<std::pair<double, Chunk>> best;
+    // SPM: the resident activation (amm_sparse AMM_SP_RES): items that share an in0 batch (b-sparse: the experts of one
+    // activation row block, sp.in0_rows rows) read it once; the in0 CB holds the whole row block (nb slots, one per K
+    // block) and the next item of the same row replays the slots (no read). A core's items span at most
+    // min(q, in0_rows) rows.
+    const int res_max = sp.in0_rows ? 1 : 0;
     for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
-        if (Nt % pcn || pcn > 16) {  // (search limits as plan_batched)
+        if (Nt % pcn) {  // (SPM: any divisor: a prime Nt (gpt-oss 23) keeps pcn = Nt; the CB budget bounds it)
             continue;
         }
         const int64_t s = Nt / pcn;
@@ -5394,7 +5412,10 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     continue;
                 }
                 const int64_t nb = Kt / ibw;
-                const int64_t s0 = nb * q > 1 ? 3 : 1;
+                const int64_t s1 = nb * q > 1 ? 3 : 1;
+                for (int res = 0; res <= res_max; ++res) {
+                const int64_t s0 = res ? nb : s1;
+                const int64_t r = res ? std::min<int64_t>(q, sp.in0_rows) : q;  // items that read their activation
                 for (int64_t sh = 1; sh <= int64_t(Mt); ++sh) {
                     if (Mt % sh) {
                         continue;
@@ -5408,16 +5429,16 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     if (!sw) {
                         continue;
                     }
-                    // CBs as plan_batched, plus each reader's mask scratch (mm2d_program build_sparse_program: the
-                    // rows at a 64 B stride, then the item lists, 2 B each, the in1 reader-writer's two) and one zero
-                    // tile for the fill
-                    const double cb = double(Mt * ibw * s0) * atb + double(pcn * ibw * s0 * w_tb) +
+                    // CBs as plan_batched (the resident activation: its whole row block), plus each reader's mask
+                    // scratch (build_sparse_program, sparse_scratch_bytes) and one zero tile for the fill
+                    const double cb = double(Mt * ibw * s0) * atb + double(pcn * ibw * s1 * w_tb) +
                                       double(Mt * pcn) * (ocb + 4096.0) + sp_cb + (sp.zero_fill ? ocb : 0.0);
                     if (cb > double(budget)) {
                         continue;
                     }
                     const double nreq1 = double(ibw * pcn);
-                    const double in1_iss_us = (C::C_ISS1_BLK + nreq1 * C::C_REQ1_ALONE) / fk;
+                    // an L1 weight's request is an L1 page read (C_PG_L1, as plan_batched's NWT R3)
+                    const double in1_iss_us = (C::C_ISS1_BLK + nreq1 * (kw.l1b ? C::C_PG_L1 : C::C_REQ1_ALONE)) / fk;
                     const double in1_us = std::max(in1_iss_us * fk, nreq1 * double(w_tb) / C::LINK_B_CLK) / fk;
                     const double in0_us = (io.din ? std::max(C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1,
                                                              double(Mt * ibw) * atb / C::LINK_B_CLK)
@@ -5426,10 +5447,12 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16, kw.mmb);  // CMO
                     const double comp_us = (double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false)) / fk;
                     const double blk = std::max({in1_us, in0_us, comp_us});
+                    const double blk_rep = std::max(in1_us, comp_us);  // a replayed activation block: no read
                     const double act_us = double(Mt * pcn) * act_cyc / fk;
                     const double out_us = double(Mt * pcn) * ocb / (C::LINK_B_CLK * fk);
                     const double tail = comp_us + act_us + out_us;
-                    const double lat0 = mask_us + std::max(io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1, C::L_RD_IN1);
+                    const double lat0 =
+                        mask_us + std::max(io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1, kw.l1b ? C::L_PAGE_L1 : C::L_RD_IN1);
                     // amm_sp_in1rw.cpp writes the zero tiles while it would wait (a read barrier, the next output
                     // subblock): the fill costs nothing until it outgrows those waits; then the writer's own work
                     // bounds the core: its outgoing link (every output and zero tile) plus its weight reads' issue
@@ -5439,14 +5462,27 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     const double fen = posted_out(io, io.dout) && wtiles > 0
                                            ? noc::fence_cyc(int(std::min(8.0, wtiles))) / fk
                                            : 0.0;
-                    const double core = std::max(lat0 + double(q) * (double(nb) * blk + tail),
-                                                 lat0 + double(q + zq) * out_us + double(q * nb) * in1_iss_us) +
-                                        fen;
-                    const double dram_b = (io.din ? double(A) * Mt * Kt * atb * s : 0.0) +
+                    const double core =
+                        std::max(lat0 + double(nb) * (double(r) * blk + double(q - r) * blk_rep) + double(q) * tail,
+                                 lat0 + double(q + zq) * out_us + double(q * nb) * in1_iss_us) +
+                        fen;
+                    // the activation rows read: every item's on each of the s column parts, or (resident) each group's
+                    // rows once (the groups that get an item, at most min(q, in0_rows) rows each)
+                    const double in0_reads = res ? double(std::min<int64_t>(G, A)) * double(r) : double(A);
+                    const double dram_b = (io.din ? in0_reads * Mt * Kt * atb * s : 0.0) +
                                           (io.dout ? double(A + Z) * Mt * Nt * ocb : 0.0);
-                    const double w_b = double(A) * Kt * Nt * w_tb;
-                    const double dram_us = (w_b + dram_b) / (8.0 * C::CH_PG_GBPS * 1e3);
-                    const double t = period(std::max(core, dram_us + lat0 + tail), uint32_t(cores));
+                    // the busiest bank's weight pages (see above), then the spread activation / output bytes
+                    const double wbank = kw.l1b  ? 0.0
+                                         : kw.bpb ? double(std::min<int64_t>(A, kw.bpb)) * double(KtNt)
+                                                  : double(A) * double((KtNt + 7) / 8);
+                    const double dram_us = (wbank * w_tb + dram_b / 8.0) / (C::CH_PG_GBPS * 1e3);
+                    // an L1 weight's banks serve its pages one read at a time (plan_batched's serve_w_us)
+                    const double serve_w_us =
+                        kw.l1b ? double(A) * double(KtNt) / double(kw.l1b) *
+                                     (double(noc::T_SVC_L1) + double(noc::flits(double(w_tb)))) / fk
+                               : 0.0;
+                    const double t = period(std::max({core, dram_us + lat0 + tail, serve_w_us + lat0 + tail}),
+                                            uint32_t(cores));
                     if (!best || t < best->first * (1 - TIE)) {
                         Chunk ch;
                         ch.cfg.grid_x = uint32_t(s);
@@ -5463,12 +5499,14 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         ch.cfg.budget = budget;
                         ch.cfg.bq = uint32_t(q);  // the most active items a group can get
                         ch.cfg.bg = uint32_t(G);
+                        ch.cfg.sp_res = res != 0;
                         ch.Mt = Mt;
                         ch.Nt = Nt;
                         ch.t_us = t;
                         best = std::make_pair(t, ch);
                     }
                 }
+                }  // res
             }
         }
     }

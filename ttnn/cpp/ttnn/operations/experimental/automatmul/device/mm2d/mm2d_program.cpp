@@ -309,34 +309,46 @@ static Mm2dProgram build_sparse_program(
     TT_FATAL(NF % pcn == 0 && pcn % sw == 0 && Mt % sh == 0 && Kt % ibw == 0 && G >= 1,
              "automatmul sparse: inconsistent blocking");
     TT_FATAL(s * G <= w.gx * w.gy, "automatmul sparse: {} cores > the grid", s * G);
-    TT_FATAL(!io.in_sharded && !io.out_sharded, "automatmul sparse: interleaved activation and output");
+    // SPM: a sharded activation is read through its TensorAccessor (AMM_IN0_ACC, as the batched mode's NAT-13); a
+    // sharded output only in L1 (the writer's accessor; the posted DRAM fence needs interleaved banks)
+    TT_FATAL(!io.out_sharded || io.out_l1, "automatmul sparse: a DRAM output must be interleaved");
+    TT_FATAL(!io.in_sharded || !io.a_accessor_ct.empty(), "automatmul sparse: a sharded activation needs its accessor");
     TT_FATAL(!io.sp_accessor_ct.empty(), "automatmul sparse: no mask / index tensor");
-    TT_FATAL(sp.T >= 1 && sp.T < 65536 && (sp.k == 0 || sp.k == sp.T), "automatmul sparse: item space {} (k {})", sp.T,
-             sp.k);
+    TT_FATAL(sp.T >= 1 && sp.T < 65536 && sp.E >= 1 && (sp.k ? sp.T % sp.k == 0 : sp.T == sp.pages * sp.E),
+             "automatmul sparse: item space {} (E {}, k {}, pages {})", sp.T, sp.E, sp.k, sp.pages);
     const uint32_t nb = Kt / ibw, pcm = Mt;
     const uint32_t dbuf = nb * qmax > 1 ? 3 : 1;
+    // SPM: the resident activation: the in0 CB is the row block (one slot per K block), same-row items replay it
+    TT_FATAL(!sp.res || sp.D0 != 1, "automatmul sparse: a resident activation needs items that share a row block");
+    const uint32_t dbuf0 = sp.res ? nb : dbuf;
     const bool l1acc_en = c.l1acc && nb > 2;
     const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32), out_tb = hw::out_tile_bytes(32, epi.odt), in1_tb = w.tb;
     const uint32_t nsw = pcn / sw;
-    // the mask rows at a 64 B stride (DRAM reads land at the source's alignment), then the item lists (2 B each; the
-    // in1 reader-writer keeps the inactive ones too), and 64 B of slack for the fence's aligned scratch
-    const uint32_t stride = (sp.page_bytes + 63) / 64 * 64;
-    const uint32_t sp_cb0 = (sp.pages * stride + sp.T * 2 + 64 + 63) / 64 * 64;
-    const uint32_t sp_cb1 = (sp.pages * stride + sp.T * 4 + 64 + 63) / 64 * 64;
+    // the mask rows at a 64 B stride (DRAM reads land at the source's alignment), then the item lists (amm_sparse.h
+    // build_list: slot and aux, 2 B each per item; the in1 reader-writer also the inactive slots), and 64 B of slack for
+    // the fence's aligned scratch
+    const uint32_t stride = sparse_stride(sp);
+    const uint32_t sp_cb0 = sparse_scratch_bytes(sp, false);
+    const uint32_t sp_cb1 = sparse_scratch_bytes(sp, true);
     std::vector<Core> cores;
     for (uint32_t i = 0; i < s * G; ++i) {
         cores.emplace_back(i % w.gx, i / w.gx);
     }
     const CoreRangeSet all = hw::rects_crs(cores);
+    // amm_sparse.h build_list's arguments: entries per row (E, or k for the index row), indexed, in0 batch = t
     const std::vector<std::pair<std::string, uint32_t>> sp_named{
-        {"sp_T", sp.T}, {"sp_E", sp.E}, {"sp_D0", sp.D0}, {"sp_pages", sp.pages}, {"sp_page_bytes", sp.page_bytes},
-        {"sp_stride", stride}, {"sp_k", sp.k}, {"sp_G", G}, {"sp_cap", sp.cap}};
+        {"sp_T", sp.T},          {"sp_E", sp.k ? sp.k : sp.E},     {"sp_pages", sp.pages},
+        {"sp_page_bytes", sp.page_bytes}, {"sp_stride", stride}, {"sp_idx", sp.k ? 1u : 0u},
+        {"sp_d0one", sp.D0 == 1 ? 1u : 0u}, {"sp_G", G},        {"sp_cap", sp.cap}};
     // the mask's reads on NoC1 (the in0 sender) are <= 1024 B by amm_sparse.h; under the NoC-split scheme every read
     const std::string sp_rd = LOCK_RD_SPLIT ? "1024" : "16384";
     // in0: as the batched mode's (ct 0-27 tt-metal's layout, IN0_DRAM at 28), then the mask accessor
     std::vector<uint32_t> in0_ct{1, Kt, ibw, pcm * Kt, ibw, pcm, pcm * ibw, 0, 0, 0, 0, 0, nb, 1, 1, SEM_IN0_S, SEM_IN0_R,
                                  0, 0, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
     in0_ct.push_back(io.in_l1 ? 0 : 1);  // IN0_DRAM
+    if (io.in_sharded) {  // SPM: AMM_IN0_ACC's accessor args at ct 29
+        in0_ct.insert(in0_ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
+    }
     const uint32_t sp_acc_off = uint32_t(in0_ct.size());
     in0_ct.insert(in0_ct.end(), io.sp_accessor_ct.begin(), io.sp_accessor_ct.end());
     // in1 reader-writer: the weight, mask and output accessors from ct 0
@@ -375,10 +387,16 @@ static Mm2dProgram build_sparse_program(
         k.core_ranges = all;
         k.compile_time_args = in0_ct;
         k.runtime_args = to_rt(rt0);
-        k.defines = {{"SKIP_MCAST", "1"}, {"IN0_NSLOT", std::to_string(dbuf)}, {"IN0_PFCAP", "32"}, {"IN0_PFMIN", "48"},
+        k.defines = {{"SKIP_MCAST", "1"}, {"IN0_NSLOT", std::to_string(dbuf0)}, {"IN0_PFCAP", "32"}, {"IN0_PFMIN", "48"},
                      {"AMM_SPARSE", "1"}, {"AMM_SP_ACC_OFF", std::to_string(sp_acc_off)}, {"AMM_SP_RD_MAX", sp_rd}};
+        if (sp.res) {
+            k.defines.emplace_back("AMM_SP_RES", "1");
+        }
         if (LOCK_RD_SPLIT) {
             k.defines.emplace_back("AMM_RD1", "1");
+        }
+        if (io.in_sharded) {
+            k.defines.emplace_back("AMM_IN0_ACC", "1");
         }
         k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
         k.named_compile_time_args.insert(k.named_compile_time_args.end(), sp_named.begin(), sp_named.end());
@@ -392,7 +410,7 @@ static Mm2dProgram build_sparse_program(
         k.compile_time_args = in1_ct;
         k.runtime_args = to_rt(rt1);
         k.defines = {{"AMM_SP_RD_MAX", sp_rd}};
-        if (!io.out_l1 && out_posted()) {  // KRN's scheme: posted DRAM output pages, the writer's own fence
+        if (!io.out_l1 && !io.out_sharded && out_posted()) {  // KRN: posted DRAM output pages, the writer's own fence
             k.defines.emplace_back("AMM_OUT_POSTED", "1");
         }
         k.named_compile_time_args = {{"Kt", Kt},          {"NF", NF},           {"Mt", Mt},
@@ -427,7 +445,7 @@ static Mm2dProgram build_sparse_program(
         k.config = cc;
         pd.kernels.push_back(std::move(k));
     }
-    pd.cbs.push_back(cb(pcm * ibw * dbuf * in0_tb, all, 0, hw::dt_format(epi.idt), in0_tb));
+    pd.cbs.push_back(cb(pcm * ibw * dbuf0 * in0_tb, all, 0, hw::dt_format(epi.idt), in0_tb));
     pd.cbs.push_back(cb(pcn * ibw * dbuf * in1_tb, all, 1, weight_format(w.wdtype), in1_tb));
     pd.cbs.push_back(cb(pcm * pcn * out_tb, all, 4, hw::dt_format(epi.odt), out_tb));
     pd.cbs.push_back(cb(pcm * pcn * 4096, all, 5, tt::DataFormat::Float32, 4096));

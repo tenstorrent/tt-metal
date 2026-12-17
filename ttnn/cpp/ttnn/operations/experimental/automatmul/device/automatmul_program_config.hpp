@@ -45,26 +45,39 @@ inline constexpr uint32_t BL1_TT2 = 1;      // L1 weight: tt-metal's in1 read (t
 inline constexpr uint32_t BL1_WFLUSH = 2;   // L1 output: each subblock flushed, one write barrier at the kernel end
 inline constexpr uint32_t BL1_SPLIT = 4;    // L1 weight: the NoC1 RISC reads the odd tiles of every block (with TT2)
 inline constexpr uint32_t BL1_INPLACE = 8;  // L1 weight sharded by batch: each core's shard is its in1 CB
-// NWT R1 (DESIGN.md 2.43 R1): sparse_matmul on the batched mode's program shape (Automatmul2DChunk::sparse). The item
-// space of kernels/amm_sparse.h: T items over the mask's pages (pages rows of E bf16 entries; b-sparse: t = ab E + e,
-// in0 batch t / D0 with D0 = E; a-sparse / both: D0 = 1), or k slots of an index row (indexed: expert ids[j]).
+// NWT R1 / SPM (DESIGN.md 2.43 R1): sparse_matmul on the batched mode's program shape (Automatmul2DChunk::sparse). The
+// item space of kernels/amm_sparse.h: T items over the mask's pages (rows of E bf16 entries; t = r E + e; in0 batch r
+// when D0 = E (b-sparse), t when D0 = 1 (a-sparse, both)), or the index row's k ids over the outer batches (indexed:
+// T = rows x k, expert ids[t mod k], in0 batch t / k (D0 = k) or t (D0 = 1)).
 struct AutomatmulSparse {
-    uint32_t T = 0;           // items (mask entries, or k)
-    uint32_t E = 1;           // entries per mask row (the weight's experts in mask mode)
-    uint32_t D0 = 1;          // E (b-sparse: the activation row block shared by the experts) or 1
+    uint32_t T = 0;           // items
+    uint32_t E = 1;           // entries per mask row (the weight's experts)
+    uint32_t D0 = 1;          // 1: in0 batch = t; else in0 batch = the row (mask) / t / k (indexed)
     uint32_t pages = 1;       // mask rows (1: the index row)
     uint32_t page_bytes = 0;  // bytes of a mask row / the index row
     uint32_t k = 0;           // indexed: ids (0: mask mode)
-    bool a_sparse = false;    // indexed: one activation batch per slot (else the one shared row block)
+    bool a_sparse = false;    // (informational: the call's is_input_a_sparse)
     bool zero_fill = false;   // an expanded output: the inactive slots written as zeros
     uint32_t cap = 0;         // a compact output [1, nnz, M, N]: nnz slots, item j of group g at slot g + j G
+    bool res = false;         // SPM: the resident activation (the in0 CB holds the row block; same-row items replay)
 
     static constexpr auto attribute_names =
-        std::forward_as_tuple("T", "E", "D0", "pages", "page_bytes", "k", "a_sparse", "zero_fill", "cap");
+        std::forward_as_tuple("T", "E", "D0", "pages", "page_bytes", "k", "a_sparse", "zero_fill", "cap", "res");
     auto attribute_values() const {
-        return std::forward_as_tuple(T, E, D0, pages, page_bytes, k, a_sparse, zero_fill, cap);
+        return std::forward_as_tuple(T, E, D0, pages, page_bytes, k, a_sparse, zero_fill, cap, res);
     }
 };
+// the scratch layout of kernels/amm_sparse.h build_list (build_sparse_program's CBs 6 / 7, cost2d::plan_sparse's L1):
+// the rows at a 64 B stride, the lists (slot and aux, 2 B each per item; the in1 reader-writer also the inactive slots),
+// 64 B for the fence's aligned scratch
+inline uint32_t sparse_stride(uint32_t page_bytes) { return (page_bytes + 63) / 64 * 64; }
+inline uint32_t sparse_scratch_bytes(uint32_t pages, uint32_t page_bytes, uint32_t T, bool in1rw) {
+    return (pages * sparse_stride(page_bytes) + T * (in1rw ? 6u : 4u) + 64 + 63) / 64 * 64;
+}
+inline uint32_t sparse_stride(const AutomatmulSparse& sp) { return sparse_stride(sp.page_bytes); }
+inline uint32_t sparse_scratch_bytes(const AutomatmulSparse& sp, bool in1rw) {
+    return sparse_scratch_bytes(sp.pages, sp.page_bytes, sp.T, in1rw);
+}
 
 // One program of a 2D multicast call (_mm2d.program_2d; tt-metal's MatmulMultiCoreReuseMultiCastProgramConfig program
 // reading the weight from the strip layout). A call runs its chunks as consecutive programs into one output.

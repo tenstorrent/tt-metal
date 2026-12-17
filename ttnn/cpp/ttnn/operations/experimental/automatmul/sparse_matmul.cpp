@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// NWT R1 (DESIGN.md §2.43 R1): sparse_matmul (MoE experts) with ttnn.sparse_matmul's semantics, planned by
+// NWT R1 / SPM (DESIGN.md §2.43 R1): sparse_matmul (MoE experts) with ttnn.sparse_matmul's semantics, planned by
 // cost2d::plan_sparse and run by mm2d's sparse program (build_sparse_program: every core its own readers, the item
 // list built on device from the mask or the index row). No conversion: the activation, the expert weights [1, E, K, N],
 // the mask / indices and the output are read and written as they are.
@@ -22,6 +22,7 @@
 #include "automatmul.hpp"
 #include "native_matmul.hpp"
 #include "device/amm_hw.hpp"
+#include "device/amm_lock_scheme.hpp"
 #include "device/automatmul_device_operation.hpp"
 #include "device/model/call_path.hpp"
 #include "device/model/planner.hpp"
@@ -29,7 +30,14 @@
 
 namespace ttnn::experimental::automatmul {
 
-namespace {
+namespace io_detail {  // matmul_io.cpp (NAT-4): the weight layout seen from a sub-device's worker rectangle
+std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout> sub_view(
+    const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& base,
+    const tt::tt_metal::CoreRangeSet& cores);
+}  // namespace io_detail
+
+// (a named namespace: the op builds as a unity build, where anonymous namespaces' helpers collide)
+namespace sp_detail {
 
 namespace prim = ttnn::experimental::prim::automatmul;
 namespace cost = prim::cost;
@@ -47,8 +55,9 @@ uint64_t vol(const ttnn::Shape& s, int from, int to) {  // product of dims [from
     return v;
 }
 
-bool interleaved(const tt::tt_metal::MemoryConfig& mc) {
-    return mc.memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED;
+bool tile32(const Tensor& t) {
+    return t.layout() == tt::tt_metal::Layout::TILE && t.tensor_spec().tile().get_height() == 32 &&
+           t.tensor_spec().tile().get_width() == 32;
 }
 
 // tt-metal's compute_sparse_matmul_output_shape (sparse_matmul_device_operation.cpp): B's batch dims inner, A's outer;
@@ -74,17 +83,17 @@ ttnn::Shape expanded_shape(const ttnn::Shape& sa, const ttnn::Shape& sb, bool as
 }
 
 // a plan per call signature (planning is ~0.1 ms, but a decode loop calls the same signature every step)
-using PKey = std::tuple<uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, bool, uint32_t, bool,
-                        bool, uint8_t, uint8_t, uint64_t, uint32_t>;
+using PKey = std::tuple<uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, uint32_t, bool,
+                        bool, uint8_t, uint8_t, uint64_t, uint32_t, bool, bool, uint32_t>;
 std::mutex g_mu;
 std::map<PKey, std::optional<cost::PlanC>> g_plans;
 
-}  // namespace
+}  // namespace sp_detail
 
 Tensor sparse_matmul(
     const Tensor& a,
     const Tensor& b,
-    const std::shared_ptr<const prim::WeightLayout>& layout,
+    const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout_in,
     const std::optional<Tensor>& sparsity,
     const std::optional<Tensor>& indices,
     std::optional<uint32_t> nnz,
@@ -94,42 +103,61 @@ Tensor sparse_matmul(
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& output,
     const std::string& kernel_dir,
-    bool arg_tables) {
+    bool arg_tables,
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id) {
+    using namespace sp_detail;
+    std::shared_ptr<const prim::WeightLayout> layout = layout_in;
+    if (sub_device_id.has_value()) {  // planned and run on the sub-device's worker rectangle (as matmul, NAT-4)
+        layout = io_detail::sub_view(
+            layout_in, a.device()->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *sub_device_id));
+    }
     const prim::WeightLayout& w = *layout;
     if (!is_input_a_sparse && !is_input_b_sparse) {
         refuse("needs is_input_a_sparse or is_input_b_sparse (as ttnn.sparse_matmul)");
     }
-    // the activation: TILE 32x32, interleaved, a float dtype the batched in0 sender reads
-    if (a.layout() != tt::tt_metal::Layout::TILE || a.tensor_spec().tile().get_height() != 32 ||
-        a.tensor_spec().tile().get_width() != 32) {
-        refuse("a must be TILE 32x32 (tt-metal's sparse_matmul program reads 32x32 tiles)");
+    if (!sparsity.has_value()) {
+        refuse("needs sparsity (as ttnn.sparse_matmul; with indices it is checked, not read)");
     }
-    if (!interleaved(a.memory_config())) {
-        refuse("a must be interleaved (DRAM or L1), as tt-metal's sparse_matmul reads it");
+    // the activation: TILE 32x32, any float dtype, interleaved or sharded (read through its TensorAccessor)
+    if (!tile32(a)) {
+        refuse("a must be TILE 32x32 (other tile shapes: not native yet; fallback=True runs ttnn.sparse_matmul)");
     }
     const prim::Dt idt = dt_of(a.dtype());
-    if (idt == prim::Dt::BF4) {
-        refuse("a bfloat4_b activation is not read by the in0 sender");
-    }
     // the expert weights: [..., E, K, N], E its only batch dimension (the layout's batch)
     const auto& sa = a.logical_shape();
     const auto& sb = b.logical_shape();
     if (sb.rank() < 3 || vol(sb, 0, -2) != sb[-3] || w.batch != sb[-3]) {
         refuse("b must be [..., E, K, N] with E its only batch dimension, read in place as a batched weight");
     }
-    if (w.trb || w.ttr || w.pairs || !w.il) {
-        refuse("b must be a plain [1, E, K, N] TILE weight in natural 32x32 tiles");
+    if (w.trb || w.ttr || w.pairs || !w.il || !w.l1_shard_cores.empty()) {
+        refuse("b must be a [1, E, K, N] TILE weight in natural 32x32 tiles, DRAM (interleaved or height-sharded by "
+               "expert) or L1 interleaved");
     }
     const uint32_t E = sb[-3];
-    const uint32_t M = sa[-2];
-    if ((sa[-1] + 31) / 32 != w.Kt) {
+    if (sa.rank() < 2 || (sa[-1] + 31) / 32 != w.Kt) {
         refuse("a's K (" + std::to_string(sa[-1]) + ") does not match b's (" + std::to_string(w.K) + ")");
     }
+    const uint32_t M = sa[-2];
     const uint64_t Ab = vol(sa, 0, -2);
+    // tt-metal's batch_length: b-sparse A's batches x E, a-sparse A's batches, both E
+    const uint64_t blen = (is_input_a_sparse && is_input_b_sparse) ? E : (is_input_a_sparse ? Ab : Ab * E);
+    const Tensor& m = *sparsity;
+    if (m.layout() != tt::tt_metal::Layout::ROW_MAJOR ||
+        (m.dtype() != tt::tt_metal::DataType::BFLOAT16 && m.dtype() != tt::tt_metal::DataType::UINT16)) {
+        refuse("sparsity must be ROW_MAJOR bfloat16 (as ttnn.sparse_matmul reads it: 16-bit entries)");
+    }
+    if (m.logical_volume() != blen) {
+        refuse("sparsity has " + std::to_string(m.logical_volume()) + " entries, ttnn.sparse_matmul's batch length is " +
+               std::to_string(blen));
+    }
+    if (nnz.has_value() && (*nnz == 0 || *nnz > blen)) {
+        refuse("nnz " + std::to_string(*nnz) + " must be in [1, " + std::to_string(blen) + "]");
+    }
     prim::AutomatmulSparse sp;
     sp.E = E;
+    sp.a_sparse = is_input_a_sparse;
     std::optional<uint32_t> k_ids;
-    const Tensor* side = nullptr;
+    const Tensor* side = &m;
     if (indices.has_value()) {
         // indexed: one ROW_MAJOR UINT16 stick of k expert ids (tt-metal: b sparse; nnz must not be given)
         const Tensor& ix = *indices;
@@ -140,86 +168,86 @@ Tensor sparse_matmul(
             refuse("nnz must not be given with indices (as ttnn.sparse_matmul)");
         }
         if (ix.layout() != tt::tt_metal::Layout::ROW_MAJOR || ix.dtype() != tt::tt_metal::DataType::UINT16 ||
-            ix.logical_shape()[-1] != ix.logical_volume() || !interleaved(ix.memory_config())) {
-            refuse("indices must be one interleaved ROW_MAJOR UINT16 stick (as ttnn.sparse_matmul)");
+            ix.logical_shape()[-1] != ix.logical_volume()) {
+            refuse("indices must be one ROW_MAJOR UINT16 stick (as ttnn.sparse_matmul)");
         }
         const uint32_t k = ix.logical_volume();
         if (k == 0 || k > E) {
             refuse("indices length " + std::to_string(k) + " must be in [1, E = " + std::to_string(E) + "]");
         }
-        if (is_input_a_sparse ? Ab != k : Ab != 1) {
-            refuse(is_input_a_sparse ? "with indices and is_input_a_sparse, a must hold one batch per index"
-                                     : "with indices, a must have one batch (the activation every slot reads)");
+        if (is_input_a_sparse) {  // tt-metal: one A batch per slot (A batch j for slot j)
+            if (Ab < k) {
+                refuse("with indices and is_input_a_sparse, a must hold a batch per index (" + std::to_string(k) + ")");
+            }
+            sp.T = k;
+            sp.D0 = 1;
+        } else {  // every outer A batch takes the k slots
+            if (Ab * k >= 65536) {
+                refuse("more than 65535 items");
+            }
+            sp.T = uint32_t(Ab * k);
+            sp.D0 = k;
         }
-        sp.T = k;
         sp.k = k;
-        sp.a_sparse = is_input_a_sparse;
-        sp.D0 = is_input_a_sparse ? 1 : 0;
         sp.pages = 1;
         sp.page_bytes = k * 2;
         k_ids = k;
         side = &ix;
     } else {
-        if (!sparsity.has_value()) {
-            refuse("needs sparsity (or indices)");
+        if (m.logical_shape()[-1] != E) {
+            refuse("sparsity must hold one row of E = " + std::to_string(E) +
+                   " entries per outer batch (as ttnn.sparse_matmul)");
         }
-        const Tensor& m = *sparsity;
-        if (m.layout() != tt::tt_metal::Layout::ROW_MAJOR || m.dtype() != tt::tt_metal::DataType::BFLOAT16 ||
-            !interleaved(m.memory_config()) || m.logical_shape()[-1] != E) {
-            refuse("sparsity must be interleaved ROW_MAJOR bfloat16 with E entries per row (as ttnn.sparse_matmul)");
+        if (is_input_a_sparse && is_input_b_sparse && Ab < E) {
+            refuse("is_input_a_sparse and is_input_b_sparse: a must hold a batch per expert (E = " + std::to_string(E) +
+                   ")");
         }
-        const uint64_t T = is_input_a_sparse ? Ab : Ab * E;
-        if (is_input_a_sparse && (sa.rank() < 3 || sa[-3] != E)) {
-            refuse("is_input_a_sparse: a must be [..., E, M, K] (one batch per expert)");
-        }
-        if (m.logical_volume() != T) {
-            refuse("sparsity has " + std::to_string(m.logical_volume()) + " entries, the item space " +
-                   std::to_string(T));
-        }
-        if (T >= 65536) {
+        if (blen >= 65536) {
             refuse("more than 65535 items");
         }
-        sp.T = uint32_t(T);
+        sp.T = uint32_t(blen);
         sp.D0 = is_input_a_sparse ? 1 : E;
-        sp.pages = uint32_t(T / E);
+        sp.pages = uint32_t(blen / E);
         sp.page_bytes = E * 2;
-        if (nnz.has_value() && (*nnz == 0 || *nnz > T)) {
-            refuse("nnz " + std::to_string(*nnz) + " must be in [1, " + std::to_string(T) + "]");
-        }
-        side = &m;
     }
     // the output: expanded (the inactive slots zero), indexed (k slots), or a caller's compact [1, nnz, M, N]
-    const prim::Dt odt = dtype.has_value() ? dt_of(*dtype) : idt;
     const auto exp_shape = expanded_shape(sa, sb, is_input_a_sparse, is_input_b_sparse, k_ids);
     const ttnn::Shape compact{1u, nnz.value_or(0), M, sb[-1]};
+    prim::Dt odt = dtype.has_value() ? dt_of(*dtype) : idt;
     tt::tt_metal::MemoryConfig omc = memory_config.value_or(tt::tt_metal::MemoryConfig{
         tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM});
     if (output.has_value()) {
+        if (dtype.has_value() && output->dtype() != *dtype) {
+            refuse("the output tensor's dtype differs from dtype (as ttnn.sparse_matmul)");
+        }
+        odt = dt_of(output->dtype());
         omc = output->memory_config();
         const auto& so = output->logical_shape();
-        if (so == compact && nnz.has_value() && !k_ids) {
+        if (so == compact && nnz.has_value() && !k_ids && so != exp_shape) {
             sp.cap = *nnz;
         } else if (so != exp_shape) {
             refuse("the output tensor's shape must be the expanded / indexed shape or [1, nnz, M, N] with nnz");
         }
-        if (output->layout() != tt::tt_metal::Layout::TILE || output->tensor_spec().tile().get_height() != 32 ||
-            output->tensor_spec().tile().get_width() != 32 || dt_of(output->dtype()) != odt) {
-            refuse("the output tensor must be TILE 32x32 of the call's dtype");
+        if (!tile32(*output)) {
+            refuse("the output tensor must be TILE 32x32");
         }
     }
-    if (!interleaved(omc)) {
-        refuse("the output must be interleaved (DRAM or L1), as tt-metal's sparse_matmul writes it");
+    const bool out_l1 = omc.buffer_type() == tt::tt_metal::BufferType::L1;
+    if (omc.memory_layout() != tt::tt_metal::TensorMemoryLayout::INTERLEAVED && !out_l1) {
+        refuse("a DRAM output must be interleaved (DRAM-sharded output: not native yet; fallback=True runs "
+               "ttnn.sparse_matmul)");
     }
     sp.zero_fill = !k_ids && sp.cap == 0;
     const bool in_l1 = a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
-    const bool out_l1 = omc.buffer_type() == tt::tt_metal::BufferType::L1;
     const ttnn::Shape oshape = sp.cap ? compact : exp_shape;
     const uint32_t Mt = (M + 31) / 32;
-    // the plan (cached per signature)
+    // the plan (cached per signature), under the fabric bit (FAB, DESIGN.md 2.41 item 4)
     cost::CostEpi epi;
     epi.odt = odt;
     epi.idt = idt;
     auto* dev = a.device();
+    const bool fab = fabric_enabled(dev);
+    const prim::FabricScope fab_scope(fab);
     uint32_t out_pb = 0;
     if (!output.has_value() && out_l1) {  // an L1 output about to be allocated lowers every bank (as plan_entry)
         const uint32_t banks = dev->allocator()->get_num_banks(tt::tt_metal::BufferType::L1);
@@ -227,9 +255,10 @@ Tensor sparse_matmul(
         out_pb = uint32_t((tiles + banks - 1) / banks) * prim::hw::out_tile_bytes(32, odt);
     }
     const auto room = cost::call_cb_room(cost::cb_room_from_allocator(dev, out_pb));
-    const PKey key{w.content_hash(), Mt, sp.T, sp.E, sp.D0, sp.k, nnz.value_or(0), sp.zero_fill, sp.a_sparse, sp.cap,
-                   in_l1, out_l1, uint8_t(odt), uint8_t(idt), uint64_t(room.value_or(0)) + (room ? 1ULL << 40 : 0),
-                   generation() & 0xFFFFFFFFu};
+    const bool mask_l1 = side->memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
+    const PKey key{w.content_hash(), Mt, sp.T, sp.E, sp.D0, sp.k, nnz.value_or(0), sp.zero_fill, sp.cap, in_l1,
+                   out_l1, uint8_t(odt), uint8_t(idt), uint64_t(room.value_or(0)) + (room ? 1ULL << 40 : 0),
+                   uint32_t(generation() & 0xFFFFFFFFu), fab, mask_l1, sp.pages};
     std::optional<cost::PlanC> plan;
     {
         std::lock_guard<std::mutex> lock(g_mu);
@@ -238,10 +267,13 @@ Tensor sparse_matmul(
             cost::Planner pl(w, epi, room);
             prim::cost2d::SparseShape ss;
             ss.items = sp.T;
-            ss.nnz = k_ids ? sp.T : nnz.value_or(0);
+            ss.nnz = k_ids ? sp.T : (sp.cap ? std::min(sp.cap, sp.T) : nnz.value_or(0));
             ss.mask_pages = sp.pages;
             ss.page_bytes = sp.page_bytes;
             ss.zero_fill = sp.zero_fill;
+            ss.indexed = k_ids.has_value();
+            ss.mask_l1 = mask_l1;
+            ss.in0_rows = sp.D0 == 1 ? 0 : uint32_t(Ab);  // b-sparse / indexed b: the items of a row share its block
             if (g_plans.size() > 4096) {
                 g_plans.clear();
             }
@@ -266,6 +298,7 @@ Tensor sparse_matmul(
     ch.in0_amm = true;
     ch.bq = c.cfg.bq;
     ch.bg = c.cfg.bg;
+    sp.res = c.cfg.sp_res;
     ch.sparse = sp;
     prim::NativeLaunch L;
     L.weight = layout;
@@ -275,6 +308,7 @@ Tensor sparse_matmul(
     L.cb_room = room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
+    L.fabric = fab;
     L.config = ch;
     Tensor out = output.has_value()
                      ? *output

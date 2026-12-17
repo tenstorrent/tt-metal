@@ -76,7 +76,8 @@ Tensor automatmul_sparse_matmul(
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& output_tensor,
     const std::string& kernel_dir,
-    bool arg_tables);
+    bool arg_tables,
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt);
 Tensor automatmul_mlp_call(
     const Tensor& a,
     const Tensor& w_gu,
