@@ -5,6 +5,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/global_semaphore.h"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/routing_plane_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/api_common.h"
@@ -24,7 +25,7 @@ using FabricRange = uint8_t;  // under 1D each connection carries a single hop c
 inline FabricRange make_fabric_range(uint8_t e, uint8_t w, uint8_t n, uint8_t s) { return e + w + n + s; }
 #endif
 
-#include "all_gather_common.hpp"
+#include "all_gather_common_metal2.hpp"
 
 using address_t = uint32_t;
 namespace ag = ttnn::operations::ccl::all_gather_walk;
@@ -178,7 +179,7 @@ void kernel_main() {
     }
     // Our data goes into every other device's output: wait until all are alive (each sent its init the same way). Our
     // reader fills the slots and does the local copy meanwhile.
-    ag::wait_and_consume(barrier_sem, num_init_credits);
+    GlobalSemaphore(barrier_sem).down(num_init_credits);
 
     ///////////////////////////////////////////////////
     // MAIN
