@@ -454,8 +454,11 @@ void kernel_main() {
         cb_pop_front(in0_cb, in0_block_num_tiles);
         cb_pop_front(in1_cb, in1_block_num_tiles);
     }
+#if defined(AMM_BIAS) && defined(AMM_BIAS_PH)
+    cb_pop_front(get_named_compile_time_arg_val("cb_bias"), in1_block_w);  // SPM: one bias row per phase (item)
+#endif
     }  // phases
-#ifdef AMM_BIAS
+#if defined(AMM_BIAS) && !defined(AMM_BIAS_PH)
     cb_pop_front(get_named_compile_time_arg_val("cb_bias"), in1_block_w);
 #endif
 #ifdef AMM_PACK_RELU

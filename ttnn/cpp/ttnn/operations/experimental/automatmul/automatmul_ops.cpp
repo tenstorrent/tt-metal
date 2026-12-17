@@ -61,13 +61,16 @@ std::pair<Tensor, AutomatmulLayout> automatmul_prepare_swiglu_weight(
 std::pair<Tensor, AutomatmulLayout> automatmul_prepare_weight_dies(
     tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
     const std::string& fidelity, bool pairs, uint32_t n_half) {
+    if (per_die.empty()) {  // USE2: user input
+        throw std::invalid_argument("automatmul: prepare_weight_dies needs one weight per device, got none");
+    }
     const auto& sh = per_die.at(0).logical_shape();
     return unconst(amm::prepare_weight_dies(mesh, hosts(per_die), sh[-2], sh[-1], dtype, fid_of(fidelity), pairs,
                                             n_half));
 }
 
-AutomatmulLayout automatmul_wrap_weight(const Tensor& weight, const std::string& fidelity, bool transposed) {
-    return std::const_pointer_cast<prim::WeightLayout>(amm::wrap_weight(weight, fid_of(fidelity), transposed));
+AutomatmulLayout automatmul_wrap_weight(const Tensor& weight, const std::string& fidelity, bool transposed, bool sparse) {
+    return std::const_pointer_cast<prim::WeightLayout>(amm::wrap_weight(weight, fid_of(fidelity), transposed, sparse));
 }
 
 Tensor automatmul_matmul(
@@ -86,6 +89,26 @@ Tensor automatmul_matmul(
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id) {
     return amm::matmul_io(a, w, layout, activation, dtype, memory_config, output_tensor, bias, transpose_a, plan,
                           kernel_dir, arg_tables, sub_device_id);
+}
+
+Tensor automatmul_sparse_matmul(
+    const Tensor& a,
+    const Tensor& b,
+    const AutomatmulLayout& layout,
+    const std::optional<Tensor>& sparsity,
+    const std::optional<Tensor>& indices,
+    std::optional<uint32_t> nnz,
+    bool is_input_a_sparse,
+    bool is_input_b_sparse,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor,
+    const std::string& kernel_dir,
+    bool arg_tables,
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id,
+    const std::optional<Tensor>& bias) {
+    return amm::sparse_matmul(a, b, layout, sparsity, indices, nnz, is_input_a_sparse, is_input_b_sparse, dtype,
+                              memory_config, output_tensor, kernel_dir, arg_tables, sub_device_id, bias);
 }
 
 Tensor automatmul_mlp_call(
@@ -124,16 +147,56 @@ AutomatmulCollectiveWeight automatmul_prepare_rs_weight(
     return amm::prepare_rs_weight(mesh, hosts(per_die), sh[-2], sh[-1], dtype, fid_of(fidelity), cluster_axis);
 }
 
+AutomatmulCollectiveWeight automatmul_wrap_ag_weight(
+    const Tensor& w, const std::string& fidelity, uint32_t kbw, std::optional<uint32_t> cluster_axis, bool swiglu) {
+    return amm::wrap_ag_weight(w, fid_of(fidelity), kbw, cluster_axis, swiglu);
+}
+
+AutomatmulCollectiveWeight automatmul_wrap_rs_weight(
+    const Tensor& w, const std::string& fidelity, std::optional<uint32_t> cluster_axis) {
+    return amm::wrap_rs_weight(w, fid_of(fidelity), cluster_axis);
+}
+
+namespace {
+amm::CclOpts ccl_opts(
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& bias, const std::optional<Tensor>& output_tensor,
+    const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor) {
+    amm::CclOpts o;
+    o.dtype = dtype;
+    o.memory_config = memory_config;
+    o.bias = bias;
+    o.output = output_tensor;
+    o.gather_buffer = gather_buffer;
+    o.w_tensor = w_tensor;
+    return o;
+}
+}  // namespace
+
 Tensor automatmul_all_gather_matmul(
     const Tensor& x, const AutomatmulCollectiveWeight& w, const std::optional<std::string>& activation,
-    const std::optional<std::string>& path, const std::string& kernel_dir) {
-    return amm::all_gather_matmul(x, *w, activation, path, kernel_dir);
+    const std::optional<std::string>& path, const std::string& kernel_dir,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& bias, const std::optional<Tensor>& output_tensor,
+    const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor) {
+    return amm::all_gather_matmul(
+        x, *w, activation, path, kernel_dir,
+        ccl_opts(dtype, memory_config, bias, output_tensor, gather_buffer, w_tensor));
 }
 
 Tensor automatmul_matmul_reduce_scatter(
     const Tensor& x, const AutomatmulCollectiveWeight& w, const std::optional<std::string>& path,
-    const std::string& kernel_dir) {
-    return amm::matmul_reduce_scatter(x, *w, path, kernel_dir);
+    const std::string& kernel_dir, const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& bias, const std::optional<Tensor>& output_tensor,
+    const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor) {
+    if (gather_buffer) {
+        throw std::invalid_argument("automatmul: matmul_reduce_scatter takes no gather buffer");
+    }
+    return amm::matmul_reduce_scatter(
+        x, *w, path, kernel_dir, ccl_opts(dtype, memory_config, bias, output_tensor, gather_buffer, w_tensor));
 }
 
 }  // namespace ttnn::operations::experimental

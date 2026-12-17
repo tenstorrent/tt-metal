@@ -31,6 +31,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -47,7 +48,13 @@ struct PlanC {
     std::optional<BandsVariant> variant;
     std::vector<cost2d::Chunk> chunks;  // 2D
     std::optional<cost1d::Cfg> cfg1d;   // 1D
+    // USE2 (DESIGN.md 2.51): the price's terms as its model reports them, for last_info()["terms"] (names and units per
+    // mode: README "Logging, stats and last_info"); reported only, never read by the planner
+    std::vector<std::pair<std::string, double>> terms;
 };
+// USE2: a 2D chunk's / a 1D choice's reported terms (name prefix: "" for one chunk, "chunk<i>." for several)
+void add_terms(std::vector<std::pair<std::string, double>>& out, const cost2d::Terms& t, const std::string& prefix = "");
+void add_terms(std::vector<std::pair<std::string, double>>& out, const cost1d::Terms& t);
 
 // force: monostate (planner's choice), "BANDS" | "2D" | "1D" | "ROWS" | "P<P>c<cs>k<ks>", or a band count
 using Force = std::variant<std::monostate, std::string, uint32_t>;
@@ -72,6 +79,8 @@ public:
     // PRVB2 (DESIGN §2.45): the call's L1-sharded output geometry (cost2d::out_sg_pack; 0: none), set by l1s_choice for
     // its 2D plans' Io (one Planner per call)
     uint64_t out_sg = 0;
+    // NWT R1: sparse_matmul (the weight [E, K, N]; cost2d::plan_sparse): nullopt where no configuration fits
+    std::optional<PlanC> plan_sparse(uint32_t M, const cost2d::SparseShape& sp, bool in_l1, bool out_l1);
 
 private:
     std::vector<PlanC> plan_others(uint32_t M, std::optional<uint32_t> th, bool in_l1, bool out_l1, double bound);
@@ -81,6 +90,7 @@ private:
     BandsPlanner bp_;
     std::map<std::tuple<uint32_t, bool, bool>, std::optional<PlanC>> plans2d_, plans1d_;
     std::map<std::tuple<uint32_t, bool, uint32_t, uint32_t>, std::optional<PlanC>> plans2d_sh_;
+    cost2d::CandKw cand_kw(bool tt_only) const;
     std::optional<PlanC> plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool tt_only,
                                    uint32_t in_mh, uint32_t in_kw);
 };

@@ -66,6 +66,7 @@ struct Cfg {
     bool tra = false;   // NAT-4: transpose_a: the in0 tiles transposed in compute before the matmul (tt sender only)
     bool mmb = false;   // NWT R2: transposed-tile storage: matmul_block priced (no row loop)
     uint32_t bl1 = 0;         // NWT-3: the batched mode's L1 variant flags (mm2d_program.hpp BL1_*)
+    bool sp_res = false;      // SPM: sparse_matmul's resident activation (AutomatmulSparse::res)
     // R2D (DESIGN 2.49): an in-place interleaved weight read in natural column order (il read, out_perm 0); planned
     // only behind 2D_NATW for an L1-sharded output (Planner::plan2d_kw), carried to Automatmul2DChunk::natw
     bool natw = false;
@@ -128,6 +129,9 @@ struct CandKw {
     const std::vector<uint16_t>* l1_bank_core = nullptr;  // NWT-3: WeightLayout::l1_bank_core (L1 bank map)
     const std::vector<int>* phys_x = nullptr;              // NWT-3: WeightLayout::phys_x (logical x -> NoC x)
     uint32_t gx = 0;                                       // NWT-3: the grid's columns (logical core index y gx + x)
+    // PV: WeightLayout::l1_shard_cores (INPLACE runs on them: their positions for the link loads)
+    const std::vector<std::pair<uint32_t, uint32_t>>* l1_cores = nullptr;
+    bool l1wil = false;  // PV: WeightLayout::l1_il (the weight's own pages on l1_bank_core; else sharded: not routed)
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: WeightLayout::l1_shr / l1_shc
     bool tra = false;         // NAT-4: transpose_a (C++ only)
 };
@@ -205,6 +209,11 @@ std::optional<std::pair<double, Chunk>> plan_batched(
 struct SparseShape {
     uint32_t items = 0, nnz = 0, mask_pages = 1, page_bytes = 0;
     bool zero_fill = false;
+    bool indexed = false;  // SPM: the index row (every item active)
+    bool mask_l1 = false;  // SPM: the mask / index row in L1
+    uint32_t in0_rows = 0;  // SPM: the activation row blocks the items share (b-sparse: a's batches; 0: none shared)
+    uint32_t th = 32;         // SPM2: the activation's (and the output's) tile height (Mt counts th-row tiles)
+    double out_share = 0.125;  // SPM2: the output pages' share on the busiest DRAM bank (1 / 8: interleaved)
 };
 std::optional<std::pair<double, Chunk>> plan_sparse(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const SparseShape& sp, const std::string& dtype, const std::string& fid,

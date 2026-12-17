@@ -322,6 +322,20 @@ inline void k_in1_receiver_writer(const KCtx& c) {  // mm2d_in1_receiver_writer 
     }
 }
 
+// NWT R1: a sparse program's mask / index rows (amm_sparse.h read_rows): one command per page up to AMM_SP_RD_MAX
+// (default the 16 KiB burst), <= 1024 B on NoC1 (amm_sparse.h RD_MAX)
+inline void sp_rows(const KCtx& c, const Acc& a, const std::string& what) {
+    if (!a.dram) {
+        return;
+    }
+    const uint32_t mx = def_u(c.k, "AMM_SP_RD_MAX", BURST);
+    uint32_t cmd = std::min(a.page ? a.page : mx, mx);
+    if (c.noc == 1) {
+        cmd = std::min<uint32_t>(cmd, RVL_READ_MAX);
+    }
+    c.read(cmd, ALL_BANKS, what);
+}
+
 inline void k_in0_sender_amm(const KCtx& c) {  // mm2d_in0_sender.cpp (and in0s_wr.cpp)
     // read_pages (lines 95-120): one tile (CB 0 page) per read, bank id or the accessor (AMM_IN0_ACC, ct 29)
     const uint32_t tb = cb_page(c.pd, named_ct(c.k, "cb_in0").value_or(0));
@@ -332,7 +346,36 @@ inline void k_in0_sender_amm(const KCtx& c) {  // mm2d_in0_sender.cpp (and in0s_
     if (dram) {  // AMM_RD1: amm_dram_read (<= 1 KiB pieces on NoC1)
         c.read(has_def(c.k, "AMM_RD1") ? rd1(c.noc, tb) : tb, ALL_BANKS, "in0 tiles (lines 109 / 115)");
     }
+    if (has_def(c.k, "AMM_SPARSE")) {  // NWT R1: the mask / index rows (amm_sparse.h read_rows, accessor at AMM_SP_ACC_OFF)
+        sp_rows(c, acc_at(c.k, def_u(c.k, "AMM_SP_ACC_OFF", 0)), "sparsity rows (amm_sparse.h read_page)");
+    }
     out_r1(c);
+}
+
+// NWT R1 (DESIGN.md 2.43 R1): sparse_matmul's in1 reader-writer, amm_sp_in1rw.cpp (RISCV_0). Accessors from ct 0:
+// weight, mask / index, output. Reads: weight tiles one per command (read_blk), the mask / index rows (amm_sparse.h
+// read_rows: commands of <= AMM_SP_RD_MAX, NoC1 <= 1024 B). Writes: the output and zero tiles, one tile per command,
+// posted through AmmOwFence with AMM_OUT_POSTED (owrite), else acked; static VCs (AMM_OWVC: NOC_UNICAST_WRITE_VC on NoC0).
+inline void k_sp_in1rw(const KCtx& c) {
+    const auto& k = c.k;
+    const Acc aw = acc_at(k, 0);
+    const Acc asp = acc_at(k, aw.len);
+    const Acc ao = acc_at(k, aw.len + asp.len);
+    if (aw.dram) {
+        c.read(aw.page ? aw.page : cb_page(c.pd, named_ct(k, "cb_in1").value_or(1)), ALL_BANKS, "weight tiles (read_blk)");
+    }
+    sp_rows(c, asp, "sparsity rows (amm_sparse.h read_page)");
+    if (ao.dram) {
+        c.write(cb_page(c.pd, named_ct(k, "cb_out").value_or(4)), ALL_BANKS, has_def(k, "AMM_OUT_POSTED"),
+                "output and zero tiles (owrite)");
+    }
+    if (has_def(k, "AMM_SP_BIAS")) {  // SPM: the per-group bias rows (read_bias: one tile per command)
+        const Acc ab = acc_at(k, aw.len + asp.len + ao.len);
+        if (ab.dram) {
+            c.read(ab.page ? ab.page : cb_page(c.pd, named_ct(k, "cb_bias").value_or(3)), ALL_BANKS,
+                   "bias rows (read_bias)");
+        }
+    }
 }
 
 inline void k_in0_sender_tt(const KCtx& c) {  // tt_mm2d_in0_sender.cpp (and in0s_tt_wr.cpp)
@@ -547,6 +590,8 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
             k_in1_receiver_writer(c);
         } else if (b == "mm2d_in0_sender.cpp" || b == "in0s_wr.cpp") {
             k_in0_sender_amm(c);
+        } else if (b == "amm_sp_in1rw.cpp") {
+            k_sp_in1rw(c);
         } else if (b == "tt_mm2d_in0_sender.cpp" || b == "in0s_tt_wr.cpp") {
             k_in0_sender_tt(c);
         } else if (b == "in0d_rd.cpp") {

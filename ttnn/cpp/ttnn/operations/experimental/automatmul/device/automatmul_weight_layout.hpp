@@ -88,18 +88,29 @@ struct WeightLayout {
     // NWT-3: the die's L1 banks (an interleaved L1 batched weight): bank id -> logical core index y gx + x (the
     // allocator's shuffled bank map; tt-metal's l1_banking_allocator), for the L1-to-L1 streams' link loads
     std::vector<uint16_t> l1_bank_core;
+    bool l1_il = false;  // PV: an L1 weight interleaved (its pages rotate over l1_bank_core; else sharded)
     // NAT-4: sub_device_id: plans and programs on the sub-device's worker rectangle; logical core (x, y) of a program is
     // die core (x + ox, y + oy). gx / gy are then the rectangle's size and co the rectangle's NoC coordinates.
     uint32_t ox = 0, oy = 0;
     bool subdev = false;  // NAT-4: a sub-device view (1D / 2D plans only: BANDS / ROWS / GATHER place by bank anchors)
     std::map<Core, std::array<uint32_t, 4>> co;   // logical -> (noc0 x, noc0 y, noc1 x, noc1 y)
-    std::vector<std::array<uint32_t, 4>> readers;  // (x, y, bank, j): tt-metal's per-bank anchor + the next cores east
-    // HRV: the die's true physical NoC0 column of each logical column x (Blackhole harvests whole Tensix columns, so a
-    // logical core (x, y) sits at physical (phys_x[x], y + 2)), probed from the opened device (probe_geometry: tt-metal's
-    // harvest-aware NoC hop distances). The translated coordinates in co hide the harvest. Empty: not probed (an offline
-    // record): the model then infers the columns from the east DRAM anchor (cost::phys_columns). A sub-device view
-    // carries its rectangle's columns.
+    // (x, y, bank, j): bank's reader j. y: tt-metal's per-bank anchor row; x: the anchor's side on the column model
+    // (HRV2: west banks from x 0, east banks from hw::model_east_anchor), + j
+    std::vector<std::array<uint32_t, 4>> readers;
+    // HRV2: the die row (logical) of each bank's tt-metal anchor, i.e. the die's DRAM view (-1: unknown). Unlike readers a
+    // sub-device view keeps it whole: ILNOC1's row-sharing bank pair (mode1d_program.cpp) is the die's, not the
+    // rectangle's
+    std::array<int32_t, 8> bank_row{-1, -1, -1, -1, -1, -1, -1, -1};
+    // HRV2 (DESIGN.md 2.53): the NoC0 column of each logical column x every plan is priced and placed on (a logical
+    // core (x, y) at (phys_x[x], y + 2)): the column model hw::model_columns, the same on every die (planning does not
+    // depend on the harvest). Empty (an offline record): cost::phys_columns' anchor rule. A sub-device view carries its
+    // rectangle's columns.
     std::vector<int> phys_x;
+    // HRV2: the true physical columns of the mesh's dies (probe_geometry: tt-metal's harvest-aware NoC hop distances),
+    // one entry per distinct harvest, the first device's first; empty when not probed. Not in the content hash and read
+    // by no plan, price or placement: the K5 / K6 / K7 broadcast guard checks each (cost::guard_geometries; hang safety
+    // is per die), and it is a diagnostic. A sub-device view carries its rectangle's columns.
+    std::vector<std::vector<int>> die_phys_x;
     std::vector<Strip> strips;                     // 8 banks x 4, bank-major
 
     std::vector<Strip> live() const {  // the computed strips (AutoMatmulWeight.G)
@@ -159,6 +170,8 @@ struct CallIo {
     std::vector<uint32_t> a_accessor_ct, out_accessor_ct;  // TensorAccessorArgs(...).get_compile_time_args()
     uint32_t bias_addr = 0;                                 // NAT: the fused bias (io index 3)
     std::vector<uint32_t> bias_accessor_ct;
+    uint32_t sp_addr = 0;                                   // NWT R1: the sparsity mask / index row (io index 4)
+    std::vector<uint32_t> sp_accessor_ct;
     std::optional<uint32_t> cb_room;                       // L1 left for CBs (None: the full budgets)
     tt::tt_metal::Buffer* w_buffer = nullptr;              // NWT-3: the weight's buffer (an in-place in1 CB)
     std::string kernel_dir;                                // where automatmul's kernels live

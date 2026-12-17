@@ -49,7 +49,8 @@ prim::WeightDtype wdt(DataType d) {
         case DataType::BFLOAT8_B: return prim::WeightDtype::BF8;
         case DataType::BFLOAT4_B: return prim::WeightDtype::BF4;
         case DataType::FLOAT32: return prim::WeightDtype::FP32;  // NAT-4: a float32 weight read in place
-        default: TT_THROW("automatmul: weight dtype must be bfloat16, bfloat8_b, bfloat4_b or float32");
+        default:  // USE2: user input (std::invalid_argument -> ValueError)
+            throw std::invalid_argument("automatmul: weight dtype must be bfloat16, bfloat8_b, bfloat4_b or float32");
     }
 }
 
@@ -98,7 +99,10 @@ Tensor upload(const std::vector<float>& host, uint32_t rows, DataType dtype, con
 }  // namespace
 
 prim::WeightLayout strip_layout(uint32_t K, uint32_t N, DataType dtype, prim::Fidelity fid, bool pairs, uint32_t n_half) {
-    TT_FATAL(K % 32 == 0, "automatmul: K must be a multiple of 32");
+    if (K % 32 != 0) {  // USE2: user input (ValueError, not a TT_FATAL)
+        throw std::invalid_argument("automatmul: the weight's K = " + std::to_string(K) +
+                                    " must be a multiple of 32 (per device); pad it with zero rows");
+    }
     prim::WeightLayout w;
     w.K = K;
     w.N = N;
@@ -109,7 +113,10 @@ prim::WeightLayout strip_layout(uint32_t K, uint32_t N, DataType dtype, prim::Fi
     w.tb = prim::hw::tile_bytes(w.wdtype);
     w.pairs = pairs;
     w.n_half = n_half;
-    TT_FATAL(!pairs || N % 64 == 0, "automatmul: a paired weight needs N = 2 x whole tiles");
+    if (pairs && N % 64 != 0) {  // USE2: user input
+        throw std::invalid_argument("automatmul: a SwiGLU-paired weight needs N = 2 x whole tiles (gate and up widths "
+                                    "padded to multiples of 32), got N = " + std::to_string(N));
+    }
     const auto widths = pairs ? prim::hw::pair_widths(w.Nt) : prim::hw::strip_widths(w.Nt);
     std::map<std::pair<uint32_t, uint32_t>, uint32_t> c0s;
     uint32_t c0 = 0;
@@ -133,7 +140,10 @@ prim::WeightLayout strip_layout(uint32_t K, uint32_t N, DataType dtype, prim::Fi
 }
 
 std::vector<float> to_strips(const prim::WeightLayout& w, const std::vector<float>& wt) {
-    TT_FATAL(wt.size() == size_t(w.K) * w.N, "automatmul: weight data is not K x N");
+    if (wt.size() != size_t(w.K) * w.N) {  // USE2: user input (a host weight of another size)
+        throw std::invalid_argument("automatmul: the weight data holds " + std::to_string(wt.size()) +
+                                    " values, not K x N = " + std::to_string(w.K) + " x " + std::to_string(w.N));
+    }
     std::array<uint32_t, NB> bank_tiles{};
     for (const auto& s : w.strips) {
         bank_tiles[s.bank] = std::max(bank_tiles[s.bank], s.off_tiles + s.w * w.Kt);
@@ -173,23 +183,24 @@ std::vector<float> pair_columns(const std::vector<float>& g, const std::vector<f
     return out;
 }
 
-// HRV: the true physical NoC0 column of each logical column of the planner's die (the mesh's first device), from
-// tt-metal's harvest-aware hop distances: NoC0 runs east on Blackhole's 17-column torus, so the hops from logical (0, 0)
+// HRV: the true physical NoC0 column of each logical column of the mesh's device at `coord`, from tt-metal's
+// harvest-aware hop distances. HRV2 (DESIGN.md 2.53): no plan, price, placement or key reads it; the K5 / K6 / K7 guard
+// (a hang-safety check, per die like the DRAM door tables) checks every die's columns, and it is a diagnostic
+// (WeightLayout::die_phys_x). The rule: NoC0 runs east on Blackhole's 17-column torus, so the hops from logical (0, 0)
 // to (x, 0) are (phys(x) - phys(0)) mod 17. Tensix columns are 1-7 and 10-16 (0 and 9: DRAM, 8: L2CPU / ARC), so the
 // offsets fix phys(0) once every column must be a Tensix column and the columns ascend; when more than one phys(0)
 // fits, the one whose west count equals tt-metal's east DRAM anchor (the logical x of its first east worker). Empty
-// when the API is not available or no single answer exists: the model then infers from the anchor (as before).
-static std::vector<int> probe_phys_x(distributed::MeshDevice* device, uint32_t gx, std::optional<uint32_t> east_anchor) {
+// when the API is not available or no single answer exists.
+static std::vector<int> probe_phys_x(
+    distributed::MeshDevice* device, const distributed::MeshCoordinate& coord, uint32_t gx) {
     namespace ed = tt::tt_metal::experimental::Device;
     std::vector<int> d(gx, 0);
     try {
-        const auto first = distributed::MeshCoordinate::zero_coordinate(device->shape().dims());
         for (uint32_t x = 1; x < gx; ++x) {
-            d[x] = int(ed::get_worker_noc_hop_distance(device, first, CoreCoord{0, 0}, CoreCoord{x, 0}, NOC::NOC_0));
+            d[x] = int(ed::get_worker_noc_hop_distance(device, coord, CoreCoord{0, 0}, CoreCoord{x, 0}, NOC::NOC_0));
         }
     } catch (const std::exception& e) {
-        log_warning(tt::LogOp, "automatmul: no NoC hop distances on this device ({}): the die's physical columns are "
-                    "inferred from the DRAM anchor (planner prices may misplace a harvested die)", e.what());
+        log_debug(tt::LogOp, "automatmul: no NoC hop distances on this device ({}): its columns not probed", e.what());
         return {};
     }
     auto tensix = [](int c) { return (c >= 1 && c <= 7) || (c >= 10 && c <= 16); };
@@ -209,6 +220,16 @@ static std::vector<int> probe_phys_x(distributed::MeshDevice* device, uint32_t g
             fits.push_back(px);
         }
     }
+    std::optional<uint32_t> east_anchor;  // (asked only to break a tie)
+    if (fits.size() > 1) {
+        try {
+            const auto a = device->get_optimal_dram_bank_to_logical_worker_assignment(NOC::NOC_0, coord);
+            if (const auto it = a.find(4); it != a.end()) {
+                east_anchor = uint32_t(it->second.x);
+            }
+        } catch (const std::exception&) {
+        }
+    }
     if (fits.size() > 1 && east_anchor) {
         std::vector<std::vector<int>> keep;
         for (const auto& px : fits) {
@@ -219,8 +240,8 @@ static std::vector<int> probe_phys_x(distributed::MeshDevice* device, uint32_t g
         fits = keep;
     }
     if (fits.size() != 1) {
-        log_warning(tt::LogOp, "automatmul: {} physical column layouts fit this die's NoC hop distances: its columns are "
-                    "inferred from the DRAM anchor (planner prices may misplace a harvested die)", fits.size());
+        log_debug(tt::LogOp, "automatmul: {} physical column layouts fit this die's NoC hop distances: its columns "
+                  "not probed", fits.size());
         return {};
     }
     return fits[0];
@@ -238,21 +259,33 @@ void probe_geometry(distributed::MeshDevice* device, prim::WeightLayout& w) {
             w.co[{x, y}] = {uint32_t(v.x), uint32_t(v.y), uint32_t(v.x), uint32_t(v.y)};
         }
     }
+    // HRV2 (DESIGN.md 2.53): planning does not depend on the die's harvest. The planner prices and places on the column
+    // model (hw::model_columns), the same on every die; the readers' rows are tt-metal's (the die's DRAM view), their
+    // columns fixed: a west bank's (tt-metal anchor x 0) from x 0, an east bank's from hw::model_east_anchor (7), east of
+    // the DRAM column on every die. The dies' own columns are probed for the broadcast guard and as a diagnostic.
     w.readers.clear();
     const auto anchors = device->get_optimal_dram_bank_to_logical_worker_assignment(NOC::NOC_0);
+    const uint32_t east_model = prim::hw::model_east_anchor(g.x);
     for (uint32_t b = 0; b < anchors.size(); ++b) {
         const auto& a = anchors[b];
-        TT_FATAL(a.x + SPB <= g.x, "automatmul: bank {} anchor x={} leaves too few columns east", b, a.x);
+        const uint32_t x0 = a.x == 0 ? 0 : east_model;
+        TT_FATAL(x0 + SPB <= g.x, "automatmul: bank {} reader column x={} leaves too few columns east", b, x0);
         for (uint32_t j = 0; j < SPB; ++j) {
-            w.readers.push_back({uint32_t(a.x + j), uint32_t(a.y), b, j});
+            w.readers.push_back({x0 + j, uint32_t(a.y), b, j});
+        }
+        if (b < w.bank_row.size()) {
+            w.bank_row[b] = int32_t(a.y);
         }
     }
-    // HRV: the die's true physical columns (the east anchor: banks 4-7's reader column, as cost::east_anchor_of)
-    std::optional<uint32_t> east;
-    if (anchors.size() > 4) {
-        east = uint32_t(anchors[4].x);
+    w.phys_x = prim::hw::model_columns(g.x);
+    // every die's true physical columns, distinct, the first device's first (the broadcast guard's and a diagnostic)
+    w.die_phys_x.clear();
+    for (const auto& c : distributed::MeshCoordinateRange(device->shape())) {
+        auto px = probe_phys_x(device, c, g.x);
+        if (!px.empty() && std::find(w.die_phys_x.begin(), w.die_phys_x.end(), px) == w.die_phys_x.end()) {
+            w.die_phys_x.push_back(std::move(px));
+        }
     }
-    w.phys_x = probe_phys_x(device, g.x, east);
 }
 
 std::pair<Tensor, LayoutPtr> prepare_weight(
@@ -287,7 +320,7 @@ std::pair<Tensor, LayoutPtr> prepare_swiglu_weight(
     return {W, w};
 }
 
-LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
+LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool sparse) {
     auto w = std::make_shared<prim::WeightLayout>();
     const auto mc = t.memory_config();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
@@ -313,16 +346,11 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
     // TensorAccessor) when DRAM interleaved / HEIGHT_SHARDED by batch, or (NWT R3: runtime operands such as attention's
     // or a GDN recurrence's state, tt-metal's reuse config) L1 interleaved / HEIGHT or BLOCK_SHARDED with whole
     // batches per shard (shard width N, shard height a multiple of K: matmul_device_operation.cpp:2205-2236)
-    const char* nwt3_env = std::getenv("AMM_NWT3");  // (temporary during NWT-3's device rounds)
-    // NWT-3 (DESIGN 2.43): interleaved L1 batched weights (a GDN recurrence's state, attention's K) run natively; a
-    // batch-sharded one (P V's V, HEIGHT / BLOCK_SHARDED) stays refused until it is at or below tt-metal's reuse program
-    if (batch > 1 && in_l1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
-        !(nwt3_env && std::string(nwt3_env) == "1")) {
-        refuse("a batched second operand L1-sharded by batch ([..., B, K, N], e.g. attention's V HEIGHT_SHARDED) is refused for now (NWT-3, DESIGN 2.43: 1.36x tt-metal's reuse program on P V, exabox 286156); keep it L1 interleaved or in DRAM, or use ttnn.matmul");
-    }
+    // NWT-3 / PV (DESIGN 2.43): batched weights in L1, interleaved or sharded by batch (P V's V, HEIGHT / BLOCK_SHARDED),
+    // run natively (PV lifted the batch-sharded refusal: the NoCs swapped, P V 0.97x tt-metal's reuse program)
     if (batch > 1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
         mc.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED &&
-        !(in_l1 && mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED)) {
+        !(in_l1 && (sparse || mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED))) {
         refuse("a batched weight [..., B, K, N] is read in place when interleaved (DRAM or L1), DRAM HEIGHT_SHARDED by "
                "batch, or L1 HEIGHT / BLOCK_SHARDED with whole batches per shard");
     }
@@ -402,6 +430,17 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
         if (in_l1) {  // NWT R3: its L1 banks serve the reads (plan_batched prices them, kw.l1b)
             if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED) {
                 w->l1_banks = t.device()->allocator()->get_num_banks(BufferType::L1);
+                w->l1_il = true;
+            } else if (sparse) {
+                // SPM2: sparse_matmul's experts L1-sharded in any layout: read tile by tile through the accessor (the
+                // in1 reader-writer, as tt-metal's); its shard cores serve the tiles (plan_sparse: the busiest one)
+                if (transposed || !mc.shard_spec().has_value()) {
+                    refuse("sparse_matmul's L1-sharded experts need a shard spec (and no transpose_b)");
+                }
+                const auto& ss = *mc.shard_spec();
+                w->l1_banks = ss.grid.num_cores();
+                w->l1_shr = (ss.shape[0] + 31) / 32;
+                w->l1_shc = (ss.shape[1] + 31) / 32;
             } else {
                 const auto& ss = *mc.shard_spec();
                 if (transposed || ss.shape[1] < Np || ss.shape[0] % K) {
@@ -422,8 +461,11 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
             }
             w->out_perm = 0;
             probe_geometry(t.device(), *w);
-            if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED && w->ox == 0 && w->oy == 0) {
-                for (uint32_t b = 0; b < w->l1_banks; ++b) {  // NWT-3: the bank map (link loads, plan_batched)
+            // NWT-3: the die's L1 bank map (link loads, plan_batched). PV: for a batch-sharded weight too: the
+            // activation and the output are L1-interleaved over the same banks (P V's P rows, 286127)
+            if (w->ox == 0 && w->oy == 0) {
+                const uint32_t nl1 = t.device()->allocator()->get_num_banks(BufferType::L1);
+                for (uint32_t b = 0; b < nl1; ++b) {
                     const auto c = t.device()->allocator()->get_logical_core_from_bank_id(b);
                     w->l1_bank_core.push_back(uint16_t(c.y * w->gx + c.x));
                 }
@@ -511,7 +553,10 @@ std::pair<Tensor, LayoutPtr> prepare_weight_dies(
     distributed::MeshDevice* device, const std::vector<std::vector<float>>& per_die, uint32_t K, uint32_t N,
     DataType dtype, prim::Fidelity fid, bool pairs, uint32_t n_half) {
     const uint32_t nd = device->num_devices();
-    TT_FATAL(per_die.size() == nd, "automatmul: need {} per-die weights, got {}", nd, per_die.size());
+    if (per_die.size() != nd) {  // USE2: user input
+        throw std::invalid_argument("automatmul: need one weight per device of the mesh (" + std::to_string(nd) +
+                                    "), got " + std::to_string(per_die.size()));
+    }
     auto w = std::make_shared<prim::WeightLayout>(strip_layout(K, N, dtype, fid, pairs, n_half));
     new_device(device);
     std::vector<float> host;

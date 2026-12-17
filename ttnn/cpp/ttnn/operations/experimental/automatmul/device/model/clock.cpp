@@ -528,7 +528,21 @@ std::string cache_dir() {
 }
 
 std::string cache_path(const std::string& key) {
-    return cache_dir() + "/contour_" + std::regex_replace(key, std::regex("[^0-9A-Za-z_.+-]"), "_") + ".json";
+    std::string k = std::regex_replace(key, std::regex("[^0-9A-Za-z_.+-]"), "_");
+    if (k.size() > 160) {
+        // CALFIX: a mesh of many dies (a Galaxy's 32 chip ids: 543 characters) exceeds a file name's 255 bytes
+        // (ENAMETOOLONG: std::filesystem::exists threw from new_device on every 8 x 4 mesh): the dies' count and a 64-bit
+        // FNV-1a hash of the key name the file
+        uint64_t h = 1469598103934665603ULL;
+        for (unsigned char c : key) {
+            h = (h ^ c) * 1099511628211ULL;
+        }
+        std::ostringstream o;
+        o << "mesh" << (std::count(key.begin(), key.end(), '+') + 1) << "_" << std::hex << std::setw(16)
+          << std::setfill('0') << h;
+        k = o.str();
+    }
+    return cache_dir() + "/contour_" + k + ".json";
 }
 
 std::string key_of(const std::vector<uint64_t>& chip_ids) {
