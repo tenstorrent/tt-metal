@@ -1176,3 +1176,38 @@ Next steps (a later wake):
 2. j20: read c21-j20.verdict.txt, post 'VERDICT fl10p4 flicker 45-50:' and 'VERDICT st6 hair 45-50:', touch c21-j20.read.
 3. j21: read c21-j21.sound.txt, post 'VERDICT tx10 sound 45-50: pass|miss', touch c21-j21.read.
 4. The final table from TABLE-draft.md and the final hand-off.
+
+## State, run 8205 (17:40 PST 12-16): st10p4 closed, the final message prepared
+
+- Posted 17:25 PST: 'VERDICT st10p4 sound: pass' (nine seeds, worst -0.74 LU on seed 42, no clipping, picture keys 9 of 9
+  equal in both arms) and 'CELL st10p4: miss, not ready to land' (head shift frames 1-8 past the 0.12 bar on 3 of 9
+  seeds, at most 2 allowed, seed 42 +0.22 = 1.83 times; background ratio seed 47 1.298 against 1.25). Note text:
+  /home/smarton/fasth3/data/t1971/note-st10p4-cell.txt; `verdict-st10p4s.read` touched. The cell stays off.
+- Updates of 17:23 PST: the two files named as uncommitted were committed already (`tp-commit --check`: none). Budget
+  raised to $215. Order o1102 (the serve line moves to 82482c13efa1) is task 2027's; no job of mine changes: the rows
+  still owed stay on 4f60c90b109a, the tree the pairs were made on.
+- Settled against git: the landing commits of fl10p4 (1fc7ecd1a7bc), st6 (a24e689d67af) and fl15 (b583dde65f83) are on
+  ltx-rt; LCM_DEVICE_STEP_ON at tip 82482c13efa1 lists nine jobs (task 1965's 3 + 2 cell, fl10, st10, tx10, st5, tx5,
+  fl10p4, st6, fl15). TABLE-draft.md has them and st10p4's sound row.
+- `MESSAGE-draft.md`: the final chat message (one table, a row a cell, left out and why, still open) with eight
+  placeholders: {{TIME}}, {{HEADLINE}}, {{TX10_J21}}, {{TX10_V}}, {{ST6_J20}}, {{FL10P4_J20}}, {{TX10P4_SND}},
+  {{TX10P4_V}}, {{OPEN}}. Task links are `[task #N](http://127.0.0.1:18701/#task=N)`, commit links
+  `https://github.com/tenstorrent/tt-metal/commit/<full sha>`.
+- Chain `t1971-c21z` and poster `t1971-postj19` (run 8173) still run; 17:19 PST: j19-c3 (tx10p4s) queued behind 2
+  waiting jobs. Wait probe unchanged: `bash tt-project/t1971/probe-8173b.sh`.
+- tx10p4's cell line, as the written rules give it whatever its sound says: the detail line at frame 24 misses by the
+  stricter bar of seeds 42-44 (4 of 9 seeds, at most 3; seed 42 at 3.2 times), which is the reading that decides
+  (NOTES.md 547-550); by off's nine-seed SD it would pass (0 of 9), so re-opening it is the coordinator's call. So:
+  'VERDICT tx10p4: miss' and 'CELL tx10p4: miss' with those numbers and the sound re-read beside them; never 'go'.
+
+Next steps (a later wake), each alone as the probe names it:
+1. tx10p4s rows in posted-8173.txt: post 'VERDICT tx10p4 sound: ...', 'VERDICT tx10p4: miss' (or 'proposal'), 'CELL
+   tx10p4: ...'; `touch /home/smarton/fasth3/data/t1971/verdict-tx10p4s.read`; j19 all done: `touch .../c21-j19.read`.
+2. j20: read /home/smarton/fasth3/data/t1971/c21-j20.verdict.txt against the lines at NOTES.md 1021-1040; post 'VERDICT
+   fl10p4 flicker 45-50: ...' and 'VERDICT st6 hair 45-50: ...' with the per-seed tables (a miss: playable pairs, off
+   left, on right; no table entry changed by me); `touch .../c21-j20.read`.
+3. j21: read c21-j21.sound.txt against the line at NOTES.md 1064-1077, check `lcm_on_device` in out/c21-j21/clips.jsonl;
+   post 'VERDICT tx10 sound 45-50: pass|miss'; `touch .../c21-j21.read`.
+4. All three in: fill the placeholders of MESSAGE-draft.md and the `pending` cells of TABLE-draft.md, save them as
+   TABLE.md and the hand-off's `message`, tp-commit, hand off `done` with `no_push` and the follow-up for the 109 CPU
+   lines with no scoring route.
