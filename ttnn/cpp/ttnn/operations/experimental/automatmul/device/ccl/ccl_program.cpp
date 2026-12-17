@@ -970,7 +970,7 @@ std::optional<uint32_t> stash_bytes(const Die2D& d0, const cost2d::Chunk& c, con
     for (const auto& cb : d0.prog.cbs) {
         cb_use += cb.total_size;
     }
-    if (cb_use + stash <= L1_CB_BUDGET_2D) {
+    if (cb_use + stash <= ccl_cb_budget()) {
         return uint32_t(stash);
     }
     return std::nullopt;

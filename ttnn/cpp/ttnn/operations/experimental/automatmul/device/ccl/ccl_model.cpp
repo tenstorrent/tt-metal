@@ -318,6 +318,19 @@ Placement choose_workers(
 }
 
 // ------------------------------------------------------------------------------------------------ plans
+namespace {
+thread_local std::optional<uint32_t> t_room;
+}
+CclRoomScope::CclRoomScope(std::optional<uint32_t> room) : old(t_room) { t_room = room; }
+CclRoomScope::~CclRoomScope() { t_room = old; }
+uint32_t ccl_cb_budget() {
+    if (!t_room) {
+        return L1_CB_BUDGET_2D;
+    }
+    const uint32_t fence = 128;  // FENCE_CB (ccl_program.cpp program_2d)
+    return std::min<uint32_t>(L1_CB_BUDGET_2D, *t_room > fence ? *t_room - fence : 0);
+}
+
 cost::CostEpi ccl_epi(const std::optional<std::string>& act, Dt idt, Dt odt, bool bias, Dt bdt) {
     cost::CostEpi e;
     e.act = hw::act_variant(hw::act_key(act), odt);
@@ -372,7 +385,7 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
         kw.ibw_only = ibw;
         std::optional<std::pair<double, std::vector<cost2d::Chunk>>> r;
         try {
-            r = cost2d::plan(w.Kt * 32, Nt * 32, S, dt, fid, cost2d::Io{true, !a.out_l1, 0, 0, 0, false}, a.grid, L1_CB_BUDGET_2D, w.tb,
+            r = cost2d::plan(w.Kt * 32, Nt * 32, S, dt, fid, cost2d::Io{true, !a.out_l1, 0, 0, 0, false}, a.grid, ccl_cb_budget(), w.tb,
                              std::nullopt, hw::act_cycles(epi.act, 0), a.m_mult, kw);
         } catch (const std::exception&) {
             r.reset();
@@ -579,7 +592,7 @@ bool stash_fits(const cost2d::Chunk& c, const WeightLayout& w) {
     const int64_t pcm = c.cfg.pcm, pcn = c.cfg.pcn, ibw = c.cfg.ibw;
     const int64_t stash = cdiv(nb, c.cfg.grid_x) * pcm * ibw * 2048;
     const int64_t cbs = 3 * pcm * ibw * 2048 + 3 * pcn * ibw * int64_t(w.tb) + pcm * pcn * (4096 + 2048);
-    return cbs + stash <= int64_t(L1_CB_BUDGET_2D);
+    return cbs + stash <= int64_t(ccl_cb_budget());
 }
 
 double dram_us(double rd, double wr, double f) {

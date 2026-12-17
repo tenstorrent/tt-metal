@@ -32,6 +32,7 @@
 #include "device/automatmul_device_operation.hpp"
 #include "device/ccl/ccl_program.hpp"
 #include "device/model/clock.hpp"
+#include "device/model/call_path.hpp"  // GCL2: cb_room_from_allocator
 #include "device/model/planner.hpp"
 #include "native_matmul.hpp"
 #include "ttnn/global_semaphore.hpp"
@@ -540,6 +541,13 @@ Tensor unfold(const Tensor& y, const XFold& f) {
     return ttnn::experimental::view(y, ttnn::Shape(d));
 }
 
+// GCL2 (DESIGN.md 2.48): the CB room of the mesh's L1 for a collective's fused programs (as native_matmul's cb_room;
+// out_pb: an L1 output about to be allocated, its bytes per bank); nullopt: the full budget
+std::optional<uint32_t> ccl_room(MeshDevice* mesh, uint32_t out_pb = 0) {
+    return cost::call_cb_room(cost::cb_room_from_allocator(mesh, out_pb));
+}
+std::string room_sig(std::optional<uint32_t> r) { return r ? std::to_string(*r) : std::string("-"); }
+
 cost::PlanC amm_plan(const prim::WeightLayout& w, const cost::CostEpi& epi, uint32_t S) {
     // GCL2: the split path's matmul runs on the fabric-enabled mesh, under the fabric bit (native_matmul's FabricScope)
     const prim::FabricScope fab_scope(true);
@@ -733,6 +741,7 @@ std::vector<std::pair<std::string, double>> ccl_prices(
     if (ring_of(w.mesh, w.axis, w.force_line).geo.L == 0) {  // GCL2: a 2D fabric config: tt-metal's collectives
         return {{"split", 0.0}};
     }
+    const ccl::CclRoomScope room_scope(ccl_room(w.mesh));
     if (w.kind == "ag") {
         const auto epi = ccl::ccl_epi(activation);
         auto& ring = ring_of(w.mesh, w.axis, w.force_line);
@@ -1016,12 +1025,19 @@ Tensor all_gather_matmul(
     const bool out_l1 = place.mc.buffer_type() == BufferType::L1;
     const auto epi = ccl::ccl_epi(activation, idt, odt, o.bias.has_value(),
                                   o.bias ? dt_of(o.bias->dtype()) : prim::Dt::BF16);
+    uint32_t out_pb = 0;  // an L1 interleaved output about to be allocated lowers every bank
+    if (out_l1 && !o.output) {
+        const uint32_t banks = mesh->allocator()->get_num_banks(BufferType::L1);
+        out_pb = ((S / 32) * (outN / 32) + banks - 1) / banks * prim::hw::out_tile_bytes(32, odt);
+    }
+    const auto room = ccl_room(mesh, out_pb);
+    const ccl::CclRoomScope room_scope(room);
     // the call key: shape, forced path, hooks, x placement, then GCL2's dtypes, bias, output placement and the
     // caller's gather buffer (its address is baked into the fused programs)
     const auto key = call_key("ag", S, activation, path, x) + ":" + std::to_string(int(x.dtype())) + "/" +
                      std::to_string(int(odt_t)) + "/" + mc_sig(place.mc) + "/" +
                      (o.bias ? std::to_string(addr_of(*o.bias)) + "." + std::to_string(int(o.bias->dtype())) : "-") +
-                     "/" + (o.gather_buffer ? std::to_string(addr_of(*o.gather_buffer)) : "-");
+                     "/" + (o.gather_buffer ? std::to_string(addr_of(*o.gather_buffer)) : "-") + "/" + room_sig(room);
     std::shared_ptr<CclCall> ent;
     if (auto it = w.calls.find(key); it != w.calls.end()) {
         ent = it->second;
@@ -1219,7 +1235,9 @@ Tensor matmul_reduce_scatter(
         }
         return unfold(y, f);
     }
-    const auto key = call_key("rs", S, std::nullopt, path, x);
+    const auto room = ccl_room(mesh);
+    const ccl::CclRoomScope room_scope(room);
+    const auto key = call_key("rs", S, std::nullopt, path, x) + "/" + room_sig(room);
     std::shared_ptr<CclCall> ent;
     if (auto it = w.calls.find(key); it != w.calls.end()) {
         ent = it->second;
@@ -1355,6 +1373,7 @@ std::string ccl_choose(CollectiveWeight& w, uint32_t S, const std::optional<std:
     if (ring.geo.L == 0) {  // GCL2: a 2D fabric config
         return "split";
     }
+    const ccl::CclRoomScope room_scope(ccl_room(w.mesh));
     const auto geo = cost::geometry(L);
     if (w.kind == "ag") {
         const auto epi = ccl::ccl_epi(activation);

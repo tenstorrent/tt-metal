@@ -9660,6 +9660,9 @@ harness's define summary). Non-collective model sources unchanged: the 830-run p
 On 32a1696fff9 against 491ebfadc3f (pharn, 830 runs, `scratchpad/gcl2/tools/krn/out_p/p830_*`): 0 of 830 picks
 change, every price identical (2D 380, BANDS 315, native 50, 1D 85: new / old 1.0000); the files differ only in the
 planning-time stamp.
+After merging tcheda/automatmul 5b6359f783e (CLK: DESIGN 2.47 is CLK's; this section renumbered 2.48) as
+d240541f147: 830 runs against 5b6359f783e, 0 pick changes, every price identical; the 33 collective audit cases' programs
+identical to 32a1696fff9's (doors under both tables, 0 lock exposures with the EDM writes, fence check clean).
 Fresh-clone sandbox build of 289d1638572 (gcl2_build.sh: clang-20 Release, -Werror, 1480 / 1480 steps): 0 warnings in
 automatmul (3 third-party: tracy, emscripten); staged /data/tcheda/dbkx/gcl2_289d1638572/krn_tree.tar.
 
@@ -9729,6 +9732,18 @@ natural-weight AG +0.4-2.4 %); audit clean (doors, 0 lock exposures with the EDM
   on axis 1 for the fused paths, signatures, refusals and RS options, the 2D fabric test): **128 passed, 8 skipped,
   0 failed**. Skips: matmul_reduce_scatter_async (whole-mesh semantics, two axes on a Galaxy) and a prepared weight
   with an fp32 x (refused by design). test_fabric_2d (GCL-6, FABRIC_2D, both axes): passed.
+- **Exabox Galaxy 289178** (bh-glx-110-a09u20; reset first / end / exit rc 0; tree 32a1696fff9): the 100 k consumer
+  race on the 7 new paths x both axes x ring (FABRIC_1D_RING) and line (FABRIC_1D): **28 records, 0 mismatching words
+  on both consumer NoCs, warm 0, comparator check >= 1 each, PCC >= 0.99997**; the word-compare smoke (ring, both
+  axes, 9 paths x 2000 calls): 0 changed words. test_automatmul_glxmesh.py's ring collectives: 58 / 59 passed; **1
+  failed: rsd S 4096 axis 1** (TT_THROW: the 2D program's static CBs clash with an L1 buffer, by 1728 B). Mechanism:
+  the fabric-bit pricing of the 2D plans (above) moved this call's FusedRSD plan from 2 M chunks to 1 (141.7 -> 142.6
+  us priced; the 1-chunk plan's CBs plus the RS stash fill the fixed 1400 KB budget) while the collectives' plans never
+  looked at the device's L1 room: the argument-table store (32-64 KB per core) sits below the top of L1. Fix (GCL2):
+  the collectives plan with the device's CB room as native_matmul does (cost::cb_room_from_allocator, an L1 output's
+  bytes per bank subtracted; the call key carries it), less the 2D writers' 128 B fence CB: plan_2d's budget, the RS
+  stash checks (stash_fits, stash_bytes) take ccl_cb_budget() = min(1400 KB, room - 128 B). Offline (no device: the
+  full budget) unchanged. Device recheck: below.
 
 ## 3. Rejected or removed: do not retry
 
