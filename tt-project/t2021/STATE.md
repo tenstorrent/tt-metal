@@ -89,3 +89,21 @@ Next:
 - Next: read b10 (`python3 tt-project/t2021/read2021.py /home/smarton/fasth3/data/t2021/out/b10`), tp-commit
   `tt-project/t2021/broker/b10-1.*`; a gain with byte-equal output: review lane, -land branch, a job on the landing
   head with the arms in reverse order (on, off), push, notes; no gain: hand off rejected with no_push.
+
+## 20:00 PST 12-16 (run 8255, hand-off)
+
+- Job 378 (yyz2-c21u08, tree dd4f83bbc40c, web default first + last 10 s, seeds 42-51, 10 requests at once per arm
+  through the driver's queue, off block then on block): off 13.723 s a clip to device end (13.787 to ready video),
+  on 13.960 (14.025). Median clip wall 13.525 off, 13.546 on. Frames and sound byte-equal on all 10 seeds, 0 warm
+  misses in 20 clips. Two slow clips in the on arm (seed 42: 15.14 s, seed 48: 14.04 s), cause not established.
+- Decision: neither build gains (build 1: +0.01 s, job 372; build 2, the lagged step wait: +0.02 s median). The step
+  loop is device-bound. Rejected, nothing lands (`no_push`). Head 0c002b7926fb stays on the task branch.
+- The two new no-device tests are not proven: `ttp checks --tests` ran them with a python3 without numpy, and the
+  builds at hand lack `ttnn/comparison.py`.
+- Review lane (ponytail.json, pass) left two notes for any later use of the lagged wait: sync first in the
+  `finally` of `_denoise`; keep `ahead` off on the host LCM path.
+- Lane clean-up: tree-db9c8dcfac1f, tree-61c59f0d9df1, tree-dd4f83bbc40c and the t2021 folder removed from
+  /mnt/raid/smarton/fasth3-c21u08; ledger #11247 and #11252 closed. Open: #11257 (blx04 data folder
+  /home/smarton/fasth3/data/t2021, the rows; ends 2026-12-23 19:04 PST).
+- Next (follow-up, not started): prepare a stage's set-up ahead (`_denoise` split into prepare and run), at most
+  about 0.09 s a stage; a batch driver through a server on the lane.
