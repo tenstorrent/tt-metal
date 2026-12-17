@@ -23,6 +23,9 @@ import av
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import manifest2068 as m68  # inputs, per-call settings and sound of a clip (task 2068)
+
 Q = Path(os.environ.get("T2058_Q", "/home/smarton/fasth3/data/t2058"))
 P = Path(os.environ.get("T2058_P", "/home/smarton/fasth3/private/t2058"))
 W, H, FPS, BAR = 1344, 768, 24, 48
@@ -131,12 +134,13 @@ def main():
     token = args.token
     out = Path(args.out) if args.out else P / "pairs" / token
     out.mkdir(parents=True, exist_ok=True)
-    arms, vids, rows = [], {}, {}
+    arms, vids, rows, arm_rows = [], {}, {}, {}
     for arm in args.arms.split(","):
         rj, raw = Q / "out" / arm / f"{arm}-{token}.json", Q / "out" / arm / "frames" / f"{arm}-{token}.yuv"
         if not (rj.exists() and raw.exists()):
             continue
         row = json.loads(rj.read_text())
+        arm_rows[arm] = [json.loads(f.read_text()) for f in sorted(rj.parent.glob(f"{arm}-*.json")) if f != rj and '"job": "%s"' % row.get("job") in f.read_text()]
         v = np.fromfile(raw, dtype=np.uint8).reshape(row["frames"], H * 3 // 2, W)
         got = hashlib.sha256(v.tobytes()).hexdigest()
         assert got == row["frames_sha256"], f"{arm}: frames on disk differ from the row's hash"
@@ -160,17 +164,9 @@ def main():
         "arms": {},
         "files": {},
     }
-    cases = json.loads((Q / "job" / "cases1762t.json").read_text())
-    try:
-        case = cases[man["case"]] if isinstance(cases, dict) else next(c for c in cases if c.get("id") == man["case"])
-        man["prompt"] = case.get("video_prompt")
-        man["prompt_sha256"] = hashlib.sha256(man["prompt"].encode()).hexdigest()
-    except Exception as e:
-        man["prompt_error"] = f"{type(e).__name__}: {e}"[:200]
-    pic = Path("/home/smarton/fasth3/data/exabox/stage-b03u08-1210T085607")
-    if man["kind"] != "text":
-        names = ["ex4-first.png"] + (["ex4-last.png"] if man["kind"] == "first+last" else [])
-        man["pictures"] = {n: {"path": str(pic / n), "sha256": sha(pic / n)} for n in names}
+    inp = m68.inputs(man["case"], man["kind"])  # the case file and pictures the driver bound (cases2064.json for vo)
+    man["prompt"], man["prompt_sha256"], man["prompt_source"] = inp["prompt"], inp["prompt_sha256"], inp["prompt_source"]
+    man["pictures"], man["voice"] = inp["pictures"], inp["voice"]
     for arm in arms:
         row, v = rows[arm], vids[arm]
         name = f"{arm}-{token}"
@@ -200,7 +196,9 @@ def main():
             "lossless_frames": n,
             "lossless_matches_frames": back == row["frames_sha256"],
             "leaf_note": row.get("leaf_note"),
-            "switches": setup.get("switches"),
+            "process_env_at_load": setup.get("switches"),  # not the per-call settings: see "effective"
+            "effective": m68.effective(row, setup, arm_rows.get(arm, [])),
+            "sound": m68.sound(npy, row, out / f"{name}.mp4"),
             "pins": setup.get("pins"),
             "info": {k: setup.get(k) for k in ("flash_dir", "sol_config", "sol_kwargs", "load_s") if k in setup},
         }

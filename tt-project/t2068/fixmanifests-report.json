@@ -1,0 +1,294 @@
+[
+ {
+  "task": "t2058",
+  "folder": "ex4-n107-i-s44",
+  "kind": "start picture",
+  "fixes": [
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "flash-ex4-n243-e-s42",
+  "kind": "first+last",
+  "fixes": [
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "flash-st1-n243-t-s42",
+  "kind": "text",
+  "fixes": [
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "hyperflow-ex4-n243-e-s42",
+  "kind": "first+last",
+  "fixes": [
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "hyperflow-st1-n243-t-s42",
+  "kind": "text",
+  "fixes": [
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "same-submit-ex4-n243-e-s42",
+  "kind": "first+last",
+  "fixes": [
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "same-submit-ex4-n243-e-s43",
+  "kind": "first+last",
+  "fixes": [
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "same-submit-ex4-n243-e-s44",
+  "kind": "first+last",
+  "fixes": [
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "same-submit-st1-n243-t-s42",
+  "kind": "text",
+  "fixes": [
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "same-submit-st1-n243-t-s43",
+  "kind": "text",
+  "fixes": [
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "same-submit-st1-n243-t-s44",
+  "kind": "text",
+  "fixes": [
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "st1-n107-t-s42",
+  "kind": "text",
+  "fixes": [
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "st2-n107-t-s42",
+  "kind": "text",
+  "fixes": [
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "st3-n107-t-s42",
+  "kind": "text",
+  "fixes": [
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "vo-n243-e-s42",
+  "kind": "first+last",
+  "fixes": [
+   "prompt: the earlier copy holds prompt_error KeyError 'vo' (the vo case is in cases2064.json); prompt and sha256 now bound",
+   "pictures: earlier copy named ex4-first.png,ex4-last.png; now first.png,last.png with roles for kind 'first+last'",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "vo-n243-e-s43",
+  "kind": "first+last",
+  "fixes": [
+   "prompt: the earlier copy holds prompt_error KeyError 'vo' (the vo case is in cases2064.json); prompt and sha256 now bound",
+   "pictures: earlier copy named ex4-first.png,ex4-last.png; now first.png,last.png with roles for kind 'first+last'",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "vo-n243-e-s44",
+  "kind": "first+last",
+  "fixes": [
+   "prompt: the earlier copy holds prompt_error KeyError 'vo' (the vo case is in cases2064.json); prompt and sha256 now bound",
+   "pictures: earlier copy named ex4-first.png,ex4-last.png; now first.png,last.png with roles for kind 'first+last'",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "vo-n243-r-s42",
+  "kind": "picture references",
+  "fixes": [
+   "prompt: the earlier copy holds prompt_error KeyError 'vo' (the vo case is in cases2064.json); prompt and sha256 now bound",
+   "pictures: earlier copy named ex4-first.png; now first.png,last.png with roles for kind 'picture references'",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "vo-n243-r-s43",
+  "kind": "picture references",
+  "fixes": [
+   "prompt: the earlier copy holds prompt_error KeyError 'vo' (the vo case is in cases2064.json); prompt and sha256 now bound",
+   "pictures: earlier copy named ex4-first.png; now first.png,last.png with roles for kind 'picture references'",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "vo-n243-r-s44",
+  "kind": "picture references",
+  "fixes": [
+   "prompt: the earlier copy holds prompt_error KeyError 'vo' (the vo case is in cases2064.json); prompt and sha256 now bound",
+   "pictures: earlier copy named ex4-first.png; now first.png,last.png with roles for kind 'picture references'",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "vo-n243-t-s42",
+  "kind": "text",
+  "fixes": [
+   "prompt: the earlier copy holds prompt_error KeyError 'vo' (the vo case is in cases2064.json); prompt and sha256 now bound",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "vo-n243-t-s43",
+  "kind": "text",
+  "fixes": [
+   "prompt: the earlier copy holds prompt_error KeyError 'vo' (the vo case is in cases2064.json); prompt and sha256 now bound",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "vo-n243-t-s44",
+  "kind": "text",
+  "fixes": [
+   "prompt: the earlier copy holds prompt_error KeyError 'vo' (the vo case is in cases2064.json); prompt and sha256 now bound",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "vo-n243-v-s42",
+  "kind": "first+last with a voice",
+  "fixes": [
+   "prompt: the earlier copy holds prompt_error KeyError 'vo' (the vo case is in cases2064.json); prompt and sha256 now bound",
+   "pictures: earlier copy named ex4-first.png; now first.png,last.png with roles for kind 'first+last with a voice'",
+   "voice: earlier copy named no voice file; now voice.wav with sha256",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "vo-n243-v-s43",
+  "kind": "first+last with a voice",
+  "fixes": [
+   "prompt: the earlier copy holds prompt_error KeyError 'vo' (the vo case is in cases2064.json); prompt and sha256 now bound",
+   "pictures: earlier copy named ex4-first.png; now first.png,last.png with roles for kind 'first+last with a voice'",
+   "voice: earlier copy named no voice file; now voice.wav with sha256",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2058",
+  "folder": "vo-n243-v-s44",
+  "kind": "first+last with a voice",
+  "fixes": [
+   "prompt: the earlier copy holds prompt_error KeyError 'vo' (the vo case is in cases2064.json); prompt and sha256 now bound",
+   "pictures: earlier copy named ex4-first.png; now first.png,last.png with roles for kind 'first+last with a voice'",
+   "voice: earlier copy named no voice file; now voice.wav with sha256",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2065",
+  "folder": "ex4-n243-e-s42",
+  "kind": "first+last",
+  "fixes": [
+   "nosink: process env at load read H3_SOL_ATTN=0 but the request keys ran Sol on (tau 1.25, dense steps 0, dense layers 0, sinks False)",
+   "sink: process env at load read H3_SOL_ATTN=0 but the request keys ran Sol on (tau 1.25, dense steps 0, dense layers 0, sinks True)",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2065",
+  "folder": "ex4-n243-e-s43",
+  "kind": "first+last",
+  "fixes": [
+   "nosink: process env at load read H3_SOL_ATTN=0 but the request keys ran Sol on (tau 1.25, dense steps 0, dense layers 0, sinks False)",
+   "sink: process env at load read H3_SOL_ATTN=0 but the request keys ran Sol on (tau 1.25, dense steps 0, dense layers 0, sinks True)",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2065",
+  "folder": "ex4-n243-e-s44",
+  "kind": "first+last",
+  "fixes": [
+   "nosink: process env at load read H3_SOL_ATTN=0 but the request keys ran Sol on (tau 1.25, dense steps 0, dense layers 0, sinks False)",
+   "sink: process env at load read H3_SOL_ATTN=0 but the request keys ran Sol on (tau 1.25, dense steps 0, dense layers 0, sinks True)",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2065",
+  "folder": "st1-n243-t-s42",
+  "kind": "text",
+  "fixes": [
+   "nosink: process env at load read H3_SOL_ATTN=0 but the request keys ran Sol on (tau 1.25, dense steps 0, dense layers 0, sinks False)",
+   "sink: process env at load read H3_SOL_ATTN=0 but the request keys ran Sol on (tau 1.25, dense steps 0, dense layers 0, sinks True)",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2065",
+  "folder": "st1-n243-t-s43",
+  "kind": "text",
+  "fixes": [
+   "nosink: process env at load read H3_SOL_ATTN=0 but the request keys ran Sol on (tau 1.25, dense steps 0, dense layers 0, sinks False)",
+   "sink: process env at load read H3_SOL_ATTN=0 but the request keys ran Sol on (tau 1.25, dense steps 0, dense layers 0, sinks True)",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ },
+ {
+  "task": "t2065",
+  "folder": "st1-n243-t-s44",
+  "kind": "text",
+  "fixes": [
+   "nosink: process env at load read H3_SOL_ATTN=0 but the request keys ran Sol on (tau 1.25, dense steps 0, dense layers 0, sinks False)",
+   "sink: process env at load read H3_SOL_ATTN=0 but the request keys ran Sol on (tau 1.25, dense steps 0, dense layers 0, sinks True)",
+   "every arm: `switches` renamed process_env_at_load (it is the env at model load, not the call's settings); `effective` and `sound` added"
+  ]
+ }
+]
