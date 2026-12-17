@@ -79,6 +79,8 @@ public:
     // PRVB2 (DESIGN §2.45): the call's L1-sharded output geometry (cost2d::out_sg_pack; 0: none), set by l1s_choice for
     // its 2D plans' Io (one Planner per call)
     uint64_t out_sg = 0;
+    // R2D2 (DESIGN §2.54): the call's L1-sharded input's shard grid (cost2d::Io::in_sg; 0: none), set by l1s_choice
+    uint64_t in_sg = 0;
 
 private:
     std::vector<PlanC> plan_others(uint32_t M, std::optional<uint32_t> th, bool in_l1, bool out_l1, double bound);

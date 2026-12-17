@@ -822,6 +822,17 @@ bool owl1_enabled() {
 // R2D (DESIGN §2.49): debug hook 2D_RXLAW ("1": MC_RX_S / MC_COL_RX replaced by FIT2's receiver-port law, a
 // multicast whose receivers also take another flow's packets lands at 1 + 0.5 f of its data time; default off until
 // its pick moves are measured). Read once per debug::set generation, per thread.
+// R2D2 (DESIGN §2.54, R2D-1): debug hook 2D_I0RT ("1": the tt in0 senders' shard reads of an L1-sharded input priced on
+// their routes, in0_l1_link_cycles). Read once per debug::set generation, per thread.
+bool i0rt_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_I0RT", "") == "1";
+        gen = g;
+    }
+    return on;
+}
 bool rxlaw_enabled() {
     thread_local uint64_t gen = ~uint64_t(0);
     thread_local bool on = false;
@@ -1563,6 +1574,7 @@ struct BlkPre {
     double bal = 0, cap = 0, B0 = 0, mc0c = 0, mccol0 = 0, fl0c = 0, mc1c = 0, mccol1 = 0, fl1c = 0, npk1 = 0;
     double tb_c = 0, blk_cyc = 0, wc = 0, odc = 0, resc = 0, pgc = 0, fencec = 0, k0 = 1, effr = 1;
     double bias_x = 0, bias_xb = 0;  // PLN: the bias read's split per K block (cycles; channel bytes-equivalent)
+    double i0l0 = 0, i0l = 0;  // R2D2 (R2D-1): the tt in0 senders' shard reads' busiest link, block 0 / later (cycles)
     int64_t ovb = 0, ovr = 0;
     bool resp = false;
     std::shared_ptr<const In1Pre> in1;  // P7: the per-thread In1Pre (in1_pre_shared), not a fresh one per configuration
@@ -1738,6 +1750,14 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
                                    cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px, io.out_sg,
                                    2048.0 * b.osc);
     }
+    // R2D2 (DESIGN §2.54, R2D-1): the tt in0 senders' reads of an L1-sharded input on their routes (in0_l1_link_cycles):
+    // the busiest link or port bounds every sender's block read (blk_at: its page time)
+    if (!din && io.in_sg && !cfg.in0_amm && !cfg.out_px.empty() && i0rt_enabled()) {
+        const auto [l0, l] = in0_l1_link_cycles(uint32_t(Mt), uint32_t(Kt), uint32_t(pcm), uint32_t(ibw), tr, cfg.out_px,
+                                                io.in_sg, cfg.atbv());
+        p.i0l0 = l0;
+        p.i0l = l;
+    }
     if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {
         // KRN (DESIGN.md 2.41): posted pages: a flush per subblock, no ack round trip (the fence closes the kernel)
         p.wc = C::C_WPG * b.tiles * b.osc + ((cfg.out_perm || posted_out(io, dout)) ? 0.0 : C::RTT_W_DRAM_CYC);
@@ -1785,6 +1805,11 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     b.tpg_ = tpg0;
     // IN0_FIRST_ALL (W8 job 220433 zones): block 0's reads share the cap among all rows (DESIGN §2.4 Cost model)
     b.tpg_first = b.din ? atb / (std::min(C::LINK_B_CLK * f, agg / double(n0s * nby)) * 1e3) : tpg0;  // IN0_FIRST_ALL
+    if (p.i0l > 0.0 || p.i0l0 > 0.0) {  // R2D2 (R2D-1): an L1-sharded input's block read at least its busiest link's flits
+        const double n0 = double(std::max<int64_t>(1, b.n0));
+        b.tpg_ = std::max(b.tpg_, p.i0l / (n0 * fk));
+        b.tpg_first = std::max(b.tpg_first, p.i0l0 / (n0 * fk));
+    }
     b.mc0 = p.mc0c / fk;
     b.fl0 = p.fl0c / fk;
     if (p.mccol0 >= 0) {
@@ -5060,6 +5085,104 @@ double out_l1_link_cycles(uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, 
         cyc = double(m) * noc::FLIT / noc::LINK_B;
     }
     return cache.emplace(key, cyc).first->second;
+}
+
+// R2D2 (DESIGN §2.54, R2D-1): the tt in0 senders read an L1-sharded input page by page from its shard cores (the
+// TensorAccessor; one barrier a block). In0 sender by (the pcm tile rows by x pcm ..): untransposed at (phys_x[0],
+// by + 2), reading on NoC1; transposed at (phys_x[by], 2), on NoC0 (mm2d_program: the in0 sender's NoC). K block k
+// covers tiles k x ibw ..; tile (m, kk) lies in shard (m / mh, kk / kw) on its core of the shard grid (out_sg_pack:
+// ROW_MAJOR shard s = rb x ncb + cb on core (s mod gw, s / gw), COL_MAJOR on core (rb, cb)), physical (phys_x[cx],
+// cy + 2). A read's response travels from the shard core to the sender on the torus: NoC0 +x then +y; NoC1 +y then -x.
+// The NoC1 y direction is the measured one (exabox 290798 / 290799, bs_rm_m1024 untransposed 4/6/8, in0 sender zones):
+// the documented north-first order (-y, as out_l1_link_cycles' writes) puts 7 of the 8 senders' 64 KB on one link a
+// block, 7392 flits, above the 6.3-6.6 k cycle period the device runs with no compute wait; +y gives 4224, the slow
+// senders' steady 4.1-4.5 k block read (open: §4 R2D2-1). noc::wr_flits(page_bytes) flits on every link a response
+// crosses, out of the shard core's injection port and into the sender's ejection port, one flit a cycle each
+// (noc::LINK_B). All senders read a block at once (the tt sender reads block k + 1 as soon as its slot frees), so the
+// block's reads take at least the busiest link's or port's flits. No constant. Cached per (geometry, shape, grid).
+std::pair<double, double> in0_l1_link_cycles(uint32_t Mt, uint32_t Kt, uint32_t pcm, uint32_t ibw, bool tr,
+                                             const std::vector<int>& phys_x, uint64_t in_sg, double page_bytes) {
+    const uint32_t mh = uint32_t(in_sg & 0xffff), kw = uint32_t((in_sg >> 16) & 0xffff),
+                   gw = uint32_t((in_sg >> 32) & 0xff);
+    const bool cm = ((in_sg >> 40) & 1) != 0;
+    if (!mh || !kw || !gw || !pcm || !ibw || phys_x.empty()) {
+        return {0.0, 0.0};
+    }
+    struct K {
+        uint64_t a, b;
+        bool operator==(const K&) const = default;
+    };
+    struct H {
+        size_t operator()(const K& x) const noexcept { return size_t(OwHash::mix(x.a ^ OwHash::mix(x.b))); }
+    };
+    thread_local std::unordered_map<K, std::pair<double, double>, H> cache;
+    const K key{uint64_t(Mt) | uint64_t(Kt) << 16 | uint64_t(pcm) << 32 | uint64_t(ibw) << 48,
+                (in_sg & ((uint64_t(1) << 42) - 1)) ^ (uint64_t(geometry_id(phys_x)) << 42) ^
+                    (uint64_t(tr) << 63) ^ (uint64_t(page_bytes) << 43)};
+    if (auto it = cache.find(key); it != cache.end()) {
+        return it->second;
+    }
+    constexpr int GX = noc::GX, GY = noc::GY;
+    const int64_t fl = int64_t(noc::wr_flits(page_bytes));
+    const uint32_t ncb = (Kt + kw - 1) / kw, nby = (Mt + pcm - 1) / pcm, nb = (Kt + ibw - 1) / ibw;
+    const size_t npx = phys_x.size();
+    std::vector<int64_t> lk(size_t(4 * GX * GY), 0), pt(size_t(2 * GX * GY), 0);
+    std::map<std::pair<int, int>, int64_t> pages;  // one sender's pages of one block per shard core (physical)
+    double first = 0.0, later = 0.0;
+    for (uint32_t k = 0; k < nb; ++k) {
+        std::fill(lk.begin(), lk.end(), 0);
+        std::fill(pt.begin(), pt.end(), 0);
+        const uint32_t k0 = k * ibw, k1 = std::min(Kt, k0 + ibw);
+        for (uint32_t by = 0; by < nby; ++by) {
+            const size_t sxi = tr ? by : 0;
+            if (sxi >= npx) {
+                return cache.emplace(key, std::pair{0.0, 0.0}).first->second;
+            }
+            const int sx = phys_x[sxi], sy = tr ? 2 : int(by) + 2;
+            const uint32_t m0 = by * pcm, m1 = std::min(Mt, m0 + pcm);
+            pages.clear();
+            for (uint32_t rb = m0 / mh; rb * mh < m1; ++rb) {
+                const int64_t nm = int64_t(std::min(m1, (rb + 1) * mh)) - int64_t(std::max(m0, rb * mh));
+                for (uint32_t cb = k0 / kw; cb * kw < k1; ++cb) {
+                    const int64_t nk = int64_t(std::min(k1, (cb + 1) * kw)) - int64_t(std::max(k0, cb * kw));
+                    const uint32_t sidx = rb * ncb + cb;
+                    const uint32_t cx = cm ? rb : sidx % gw, cy = cm ? cb : sidx / gw;
+                    if (cx >= npx || int(cy) + 2 >= GY) {
+                        return cache.emplace(key, std::pair{0.0, 0.0}).first->second;
+                    }
+                    pages[{phys_x[cx], int(cy) + 2}] += nm * nk;
+                }
+            }
+            for (const auto& [s, n] : pages) {
+                const int64_t w = n * fl;
+                int X = s.first, Y = s.second;
+                if (X == sx && Y == sy) {
+                    continue;  // the sender's own shard: a local read
+                }
+                pt[size_t((0 * GY + Y) * GX + X)] += w;  // the shard core's injection port
+                if (tr) {  // NoC0: +x then +y
+                    for (; X != sx; X = (X + 1) % GX) {
+                        lk[size_t((0 * GY + Y) * GX + X)] += w;
+                    }
+                    for (; Y != sy; Y = (Y + 1) % GY) {
+                        lk[size_t((1 * GY + Y) * GX + X)] += w;
+                    }
+                } else {  // NoC1: +y then -x (the measured direction of these responses; see the header)
+                    for (; Y != sy; Y = (Y + 1) % GY) {
+                        lk[size_t((3 * GY + Y) * GX + X)] += w;
+                    }
+                    for (; X != sx; X = (X - 1 + GX) % GX) {
+                        lk[size_t((2 * GY + Y) * GX + X)] += w;
+                    }
+                }
+                pt[size_t((1 * GY + sy) * GX + sx)] += w;  // the sender's ejection port
+            }
+        }
+        const int64_t m = std::max(*std::max_element(lk.begin(), lk.end()), *std::max_element(pt.begin(), pt.end()));
+        const double cyc = double(m) * noc::FLIT / noc::LINK_B;
+        (k == 0 ? first : later) = std::max(k == 0 ? first : later, cyc);
+    }
+    return cache.emplace(key, std::pair{first, later}).first->second;
 }
 
 double out_write_cycles(

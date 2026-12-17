@@ -341,9 +341,22 @@ Entry plan_entry(
                 in_kw = w.Kt;
             }
         }
+        // R2D2 (DESIGN §2.54, R2D-1): the input's shard grid for the tt in0 senders' routed shard reads
+        // (cost2d::in0_l1_link_cycles); a grid not anchored at (0, 0): none
+        uint64_t in_sg = 0;
+        if (in_sh && th == 32 && a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1 &&
+            a.memory_config().shard_spec().has_value()) {
+            const auto& ss = *a.memory_config().shard_spec();
+            const auto bb = ss.grid.bounding_box();
+            if (bb.start_coord.x == 0 && bb.start_coord.y == 0) {
+                in_sg = prim::cost2d::out_sg_pack(ss.shape[0] / 32, ss.shape[1] / 32, uint32_t(bb.end_coord.x + 1),
+                                                  ss.orientation == tt::tt_metal::ShardOrientation::COL_MAJOR);
+            }
+        }
         e.l1s_choice = cost::l1s_choice(w, epi, e.cb_room, M, th, in_l1, out_l1, in_sh, out_sh,
                                         !ov && force && *force == "2D", ov ? std::nullopt : force,
-                                        ov.value_or(std::map<std::string, uint32_t>{}), ov.has_value(), in_mh, in_kw, out_sg);
+                                        ov.value_or(std::map<std::string, uint32_t>{}), ov.has_value(), in_mh, in_kw, out_sg,
+                                        in_sg);
     } else {
         e.call = cost::plan_call(w, epi, e.cb_room, M, th, force_of(force), in_l1, out_l1);
     }
