@@ -120,7 +120,7 @@ Do not change:
 - The case-id grammar: every swept value except `tile_dims` adds a `<label>_<value>` token (`unpack_to_dest_True` included); swept tile shapes add `tiles_RxC` or `<operand>_RxC`, nothing when all are 32x32
 - Validation rules in `fuser/<arch>/parser.py` (allowed tile shapes and formats, `reject(...)` and `require_*` rules) and existing op entries
 - Existing op generators in `fuser/<arch>/{fpu,sfpu,packer,unpacker}/`
-- Existing YAML configs in `fuser/tests/`: no edits, deletions or looser `atol`/`rtol`, except adding an architecture to `supported_archs` or a reason to `excluded_archs`
+- Existing YAML configs in `fuser/tests/`: no edits, deletions or looser `atol`/`rtol`, except adding an architecture to `supported_archs` or a reason to `excluded_archs`, or relocating cases without losing any: moving swept values that every architecture supports from a `fuser/tests/quasar/` YAML to a shared one, or deleting a YAML whose cases another YAML already generates with the same kernels. List the before/after case ids in the PR
 - The harness entry points `test_fused.py`, `quasar/test_fused_quasar.py`, `perf_fused.py` and `quasar/perf_fused_quasar.py`: add no tests there; fuser cases come from YAML configs
 
 Allowed:
