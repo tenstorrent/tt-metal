@@ -10,6 +10,8 @@
 #include "per_core_routed_expert_ffn_program_factory.hpp"
 #include "per_core_routed_expert_ffn_types.hpp"
 
+#include <tt-metalium/experimental/program_descriptor_patching.hpp>
+
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
@@ -27,7 +29,14 @@ struct PerCoreRoutedExpertFfnDeviceOperation {
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
     // the attributes and tensors, and the L1 free for the circular buffers (the program's unit size follows it)
+    // Row-free: x's, x_tail's and x_row_index's row counts leave the hash; the reader's row words are rewritten on
+    // each cache hit.
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
+    static std::vector<tt::tt_metal::DynamicRuntimeArg> get_dynamic_runtime_args(
+        const operation_attributes_t&,
+        const tensor_args_t&,
+        const tensor_return_value_t&,
+        const std::optional<ttnn::MeshCoordinate>& = std::nullopt);
 };
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert

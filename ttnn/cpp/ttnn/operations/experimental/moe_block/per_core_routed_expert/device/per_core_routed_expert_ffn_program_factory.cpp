@@ -135,6 +135,14 @@ uint32_t PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(const PerCoreRouted
     return ceiling > base ? ceiling - base : 0;
 }
 
+std::array<uint32_t, 4> expert_row_words(const PerCoreRoutedExpertFfnInputs& t) {
+    const uint32_t d = t.gate_proj.padded_shape()[-2];
+    const uint32_t x_head_rows = t.x.logical_shape().volume() / d;  // rows in x; the rest are x_tail's
+    const uint32_t x_rows = x_head_rows + (t.x_tail.has_value() ? t.x_tail->logical_shape().volume() / d : 0);
+    const uint32_t out_rows = t.x_row_index.logical_shape()[-1];  // the output's rows: one per x_row_index entry
+    return {x_rows, out_rows, x_head_rows, static_cast<uint32_t>(t.x_row_index.logical_shape()[-1] * 4)};
+}
+
 tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_descriptor(
     const PerCoreRoutedExpertFfnParams& op, const PerCoreRoutedExpertFfnInputs& t, ttnn::Tensor& output) {
     tt::tt_metal::ProgramDescriptor desc;
@@ -147,10 +155,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const uint32_t d_tiles = d / TILE;
     const uint32_t hidden_tiles = hidden / TILE;
     const uint32_t num_global_experts = t.counts.logical_shape()[-1];
-    const uint32_t x_head_rows = t.x.logical_shape().volume() / d;  // rows in x; the rest are x_tail's
-    const uint32_t x_rows = x_head_rows + (t.x_tail.has_value() ? t.x_tail->logical_shape().volume() / d : 0);
-    const uint32_t out_rows = output.logical_shape().volume() / d;
-    const uint32_t row_index_bytes = t.x_row_index.logical_shape()[-1] * 4;
+    const auto row_words = expert_row_words(t);
 
     // Hidden tiles per weight block (even: the gate / up matmul fills dest with two hidden tiles' gate and up tiles at
     // a time). Down output tiles per dest acquire: up to 4 (fp32 dest, half sync).
@@ -245,10 +250,6 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"grid_x", static_cast<uint32_t>(grid.x)},
         {"num_cores", num_cores},
         {"max_rows", op.max_rows_per_expert},
-        {"x_rows", x_rows},
-        {"out_rows", out_rows},
-        {"x_head_rows", x_head_rows},
-        {"row_index_bytes", row_index_bytes},
         {"weight_tile_bytes", weight_tile_bytes},
         {"routing_stride", routing_stride},
         {"team_size", team_size},
@@ -295,6 +296,9 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     reader_args.push_back(t.x_tail.has_value() ? t.x_tail->buffer() : t.x.buffer());
     for (const uint32_t xy : core_xy) {
         reader_args.push_back(xy);
+    }
+    for (const uint32_t w : row_words) {  // at kExpertRowsArgBase + num_cores
+        reader_args.push_back(w);
     }
     reader.emplace_common_runtime_args(reader_args);
     reader.config = tt::tt_metal::ReaderConfigDescriptor{};

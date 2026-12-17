@@ -13,6 +13,7 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
@@ -142,9 +143,36 @@ void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_hit(
 
 ttsl::hash::hash_t PerCoreRoutedExpertFfnDeviceOperation::compute_program_hash(
     const operation_attributes_t& op, const tensor_args_t& t) {
-    // the unit size (pinned L1 budget, or the free L1 where that is less), not the free L1 itself
+    // the unit size (pinned L1 budget, or the free L1 where that is less), not the free L1 itself; the rows of x,
+    // x_tail and x_row_index are runtime words (get_dynamic_runtime_args)
+    namespace common = ttnn::operations::common;
     return tt::tt_metal::operation::hash_operation<PerCoreRoutedExpertFfnDeviceOperation>(
-        op, t, PerCoreRoutedExpertFfnProgramFactory::unit_tiles(t));
+        op,
+        common::hash_spec_without_rows(t.x),
+        t.gate_proj.tensor_spec(),
+        t.up_proj.tensor_spec(),
+        t.down_proj.tensor_spec(),
+        t.counts.tensor_spec(),
+        t.global_expert_idx_table.tensor_spec(),
+        t.expert_region_offsets.tensor_spec(),
+        common::hash_spec_without_rows(t.x_row_index, -1),
+        common::hash_spec_without_rows(t.x_tail),
+        PerCoreRoutedExpertFfnProgramFactory::unit_tiles(t));
+}
+
+std::vector<tt::tt_metal::DynamicRuntimeArg> PerCoreRoutedExpertFfnDeviceOperation::get_dynamic_runtime_args(
+    const operation_attributes_t&,
+    const tensor_args_t& t,
+    const tensor_return_value_t&,
+    const std::optional<ttnn::MeshCoordinate>&) {
+    const auto grid = t.x.device()->compute_with_storage_grid_size();
+    const uint32_t base = kExpertRowsArgBase + grid.x * grid.y;
+    const auto words = expert_row_words(t);
+    std::vector<tt::tt_metal::DynamicRuntimeArg> args;
+    for (uint32_t w = 0; w < words.size(); ++w) {
+        args.push_back({.kernel_idx = 0, .arg_idx = base + w, .value = words[w], .is_common = true});
+    }
+    return args;
 }
 
 PerCoreRoutedExpertFfnDeviceOperation::spec_return_value_t PerCoreRoutedExpertFfnDeviceOperation::compute_output_specs(
