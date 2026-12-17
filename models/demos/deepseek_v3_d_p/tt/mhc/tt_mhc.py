@@ -13,7 +13,8 @@ The implementation splits along the design boundary:
   - Parametrization (X -> the H matrices, including the Sinkhorn projection of H_res onto the
     doubly-stochastic manifold) is the fused kernel
     ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn, fed by `project`.
-  - Computation (apply the H matrices around the sublayer F) stays composite ttnn.
+  - V4.1 applies the H matrices around the sublayer F with two fused FP32 mixing programs.
+    The original forward path uses composite TTNN operations.
 
 Tensor convention: the n residual streams are packed along the last dim, x [1, 1, T, n*C] with
 stream i at columns [i*C, (i+1)*C) and the T = B*S tokens down the tile rows. Both tiled dims
@@ -35,6 +36,7 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
+from models.demos.glm53_flash.custom_ops.mhc_post_mix.op import MhcPostMix
 
 W = 32  # one tile wide; the packed Sinkhorn state requires n*n <= W
 
@@ -130,10 +132,9 @@ def _streams(x, n):
 
 
 def _cols(t, k):
-    """Split [1,1,T,k] into k broadcastable [1,1,T,1] coefficients."""
-    # Move k outside the tiled dimensions once. Slicing individual columns on
-    # the last axis otherwise untilizes and retilizes every nonzero offset.
-    return ttnn.split(ttnn.permute(t, (0, 3, 2, 1)), [1] * k, dim=1)
+    """The k single-column slices of [1,1,T,k], each broadcastable across a stream's C."""
+    T = t.shape[-2]
+    return [ttnn.slice(t, [0, 0, 0, j], [1, 1, T, j + 1]) for j in range(k)]
 
 
 def _mix(streams, coeffs):
@@ -201,6 +202,7 @@ class TtMHCWrap(LightweightModule):
         self.device = device
         self.cfg = cfg
         self.n = cfg.n
+        self.mix = MhcPostMix(n=self.n, version=2)
         self.iters = int(cfg.sinkhorn_iters)
         self.eps = float(cfg.eps)
         self.norm_eps = float(cfg.norm_eps)
@@ -266,9 +268,6 @@ class TtMHCWrap(LightweightModule):
         r4 = lambda t: ttnn.reshape(t, [1, 1, T, t.shape[-1]])
         return r4(pre), r4(post), r4(comb)
 
-    def _collapse(self, x: ttnn.Tensor, pre: ttnn.Tensor) -> ttnn.Tensor:
-        return _mix(_streams(x, self.n), _cols(pre, self.n))
-
     def hc_pre(self, x):
         """[1,1,T,n*C] -> (y [1,1,T,C], post [1,1,T,n], comb [1,1,T,n*n]).
 
@@ -276,7 +275,7 @@ class TtMHCWrap(LightweightModule):
         stream values; only the projection input is normalised.
         """
         pre, post, comb = self.hc_mixes(x)
-        return self._collapse(x, pre), post, comb
+        return _mix(_streams(x, self.n), _cols(pre, self.n)), post, comb
 
     def forward_with_pre(
         self, x: ttnn.Tensor, pre: ttnn.Tensor, sublayer: Callable[[ttnn.Tensor], ttnn.Tensor]
@@ -289,8 +288,13 @@ class TtMHCWrap(LightweightModule):
         if tuple(pre.shape) != (1, 1, x.shape[-2], self.n):
             raise ValueError(f"Expected one pre coefficient per token and stream, got {pre.shape}")
         next_pre, post, comb = self.hc_mixes(x)
-        h = sublayer(self._collapse(x, pre))
-        return self.hc_post(h, x, post, comb), next_pre
+        collapsed = self.mix.allocate_h(x)
+        self.mix.h_mix(x, pre, collapsed)
+        h = sublayer(collapsed)
+        # Mix the four residual streams and add the scaled sublayer output in one pass.
+        out = self.mix.allocate_output(x)
+        self.mix(x, h, post, comb, out)
+        return out, next_pre
 
     def hc_post(self, x, residual, post, comb):
         """x: F's output [1,1,T,C]; residual: [1,1,T,n*C] -> [1,1,T,n*C].
