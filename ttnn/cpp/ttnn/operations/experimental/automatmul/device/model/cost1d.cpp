@@ -77,18 +77,19 @@ constexpr double F_MAX = 1.35;  // GHz: the AICLK cap (= clk::F_MAX). Spec: CAT 
 // L_PAGE_DRAM: first response of a lone 2 KB DRAM page, us (the in0 block's latency L0). Measured: DM s4 (576-625
 // cycles), s10.6 (MECH). L_PAGE_L1: first response + barrier of an L1 page block, us (the 500-cycle intercept of
 // 500 + 34 x pages). FITTED: DM s10D intercept (COMP). C_PG_L1: the amm sender's L1 page issue loop, cycles per page.
-// Measured: DM s10D (MECH). CH_PG_GBPS: in0 bank-balance cap per channel (8 x CH_PG_GBPS x balance): a 2 KB page's
-// channel rate, noc::CH_GBPS x REQ_EFF's 2 KB point 0.99 (D; FIT2, DESIGN §2.48: was 54.5, FITTED: DM s2 run A's median
-// channel of placement-blind readers). DESIGN §2.0, §2.18 N14
-constexpr double L_PAGE_DRAM = 0.43, L_PAGE_L1 = 0.37, C_PG_L1 = 34.0, CH_PG_GBPS = noc::CH_GBPS * 0.99;
+// Measured: DM s10D (MECH). CH_PG_GBPS: in0 bank-balance cap per channel (8 x 54.5 x balance). FITTED: DM s2 run A,
+// median channel of placement-blind readers (COMP). FIT2 (DESIGN §2.48 piece 6): the derived channel rate (62.7)
+// moved q27_qkvg_p2k prep d1-d2 to a 2D split measured 2.6-3.6 % slower (exabox 289930): kept (F, open). §2.0, §2.18 N14
+constexpr double L_PAGE_DRAM = 0.43, L_PAGE_L1 = 0.37, C_PG_L1 = 34.0, CH_PG_GBPS = 54.5;
 // L_RD_IN1: first response + barrier of a strip block, us (L1 below). FITTED: DM s2 run B intercept, 328-482 cycles
 // (COMP). (FIT2, DESIGN §2.48: C_REQ_IN1 66, a strip request under the in0 burst, FITTED in situ, removed: it was only
 // the fallback when no request time is passed, and NOC1D / IN1_CH_SHARE always pass cost2d's in1_req_us.) C_REQ1_ALONE: a strip
 // request with no in0 DRAM stream, cycles: FITTED (W8 job 221532), no longer read here (FIT2, DESIGN §2.48: the lower
 // bound takes the reader's issue per request, C_ISS1_REQ (K); cost2d keeps its own copy in in1_req_us). RD1_GBPS 30
-// GB/s, the per-reader strip cap (FITTED in situ, DM s2B / s10C) removed by FIT2: a reader's own floor is its issue
-// chain per block, C_ISS1_BLK + requests x C_ISS1_REQ (K, MEAS_dm s10B), beside its response link and its requests
-constexpr double L_RD_IN1 = 0.32;
+// GB/s: the per-reader strip cap (a core's block bytes / 30 GB/s). FITTED: DM s2B / s10C in situ, 20-24 B/clk (COMP).
+// FIT2 (DESIGN §2.48 piece 6): the issue-chain replacement under-prices the blind sub-device readers (sub86o prep on
+// a 7-west die +31 % measured, exabox 289930): the cap holds a mechanism the chain lacks; kept (F, open)
+constexpr double L_RD_IN1 = 0.32, RD1_GBPS = 30.0;
 constexpr double LINK_B_CLK = noc::LINK_B;  // B per AICLK cycle on one NoC link (64: one flit per cycle). Spec: NOC-1
 // H_WRONG: hops a multicast reserves from the wrong corner: the whole 17 x 12 ring, 16 + 11. Derived: NoC geometry;
 // measured DM s3 (705-714 cycles per 16 KB). Used when the sender is not at the box's SE corner
@@ -126,8 +127,14 @@ double C_ISS0_PG() { return noc::c_iss("in0_amm"); }
 // AMM_1D_NOC default 1: the strip request priced as 2D's (C_REQ1_ALONE + the in0 residual; N2, DESIGN §2.18)
 constexpr bool NOC1D = true;  // AMM_1D_NOC default 1
 
-// (FIT2, DESIGN.md 2.48: CH_MED, the channel rate by request size from MEAS_dm s2 run A's placement-blind medians
-// (FITTED), removed: the interleaved / no-geometry read goes through the door model, ch_time_us.)
+// CH_MED: B per AICLK cycle per DRAM channel by request bytes, log-linear between points: tt-metal's interleaved
+// weight read without a die geometry (tt_cfg) or outside the il price (trb, L1, sub-device, 1D_ILQ=0). FITTED: MEAS_dm
+// s2 run A's median channel of placement-blind readers, assumed for this pattern [A] (not measured in it; DESIGN §2.29)
+const std::vector<std::pair<double, double>>& CH_MED() {
+    static const std::vector<std::pair<double, double>> v{{576, 34.0},   {1024, 36.4},  {1088, 36.75}, {2048, 40.5},
+                                                          {3072, 41.6},  {4096, 42.05}, {8192, 40.6},  {16384, 39.45}};
+    return v;
+}
 // REQ_EFF: the GDDR channel's efficiency by request size (1 / 2 / >= 4 KB requests run at 0.93 / 0.99 / 1.0 of its
 // rate: 1.6 / 0.4 / 0 cycles per request at 1.35 GHz). Measured: MEAS_dm s10.6, DESIGN §1.4, §2.18 N14
 const std::vector<std::pair<double, double>>& REQ_EFF() {
@@ -413,7 +420,7 @@ Segs weight_segments(const WeightLayout& w) {
 }
 
 // ------------------------------------------------------------------------------------------------------- prices
-// log-linear interpolation of a (request bytes, value) table (REQ_EFF), clamped at both ends
+// log-linear interpolation of a (request bytes, value) table (CH_MED, REQ_EFF), clamped at both ends
 double ch_blind(double req_bytes, const std::vector<std::pair<double, double>>& pts) {
     if (req_bytes <= pts[0].first) {
         return pts[0].second;
@@ -527,13 +534,18 @@ In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb
 double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, double req_bytes, double occ, double f,
                   double act_b, bool lb) {
     const double fk = f * 1e3;
-    if (cfg.w_interleaved || !cfg.geo) {
-        // FIT2 (DESIGN.md 2.48; FIT-3's 1D_SDDOOR, now the only form): no die geometry or an interleaved weight (tt_cfg,
-        // trb tile reads, an L1 or sub-device weight, 1D_ILQ=0): the busiest bank's reads at noc::door_read_cycles (the
-        // channel behind the column FIFO's head-of-line with all four doors of each column busy, the per-request floor,
-        // the flits; as the 2D strip's in1_door_us), its activation pages at the channel rate. Replaces CH_MED (FITTED)
+    if (cfg.subdev && cfg.w_interleaved && cfg.geo && req_bytes > 0.0 && debug::get_or("1D_SDDOOR", "") == "1") {
+        // FIT-3 (DESIGN.md 2.48): a sub-device's interleaved read through the door model (as the 2D strip's
+        // in1_door_us): the busiest bank's reads at noc::door_read_cycles (the channel behind the column FIFO's
+        // head-of-line with all four doors of each column busy, the per-request floor, the flits), its activation
+        // pages at the channel rate, instead of CH_MED (FITTED). Debug hook 1D_SDDOOR (_debug.py): "1" opts in
+        // (A / B only; held until its pick moves are measured: Galaxy sub84 / sub86o in place ibw 8 -> 16, QB2
+        // sub86o in place and d1-d3 sub84 / sub86o in0 tt -> amm)
         const double chb = noc::ch_bclk(f);
-        return (req_bytes > 0.0 ? occ / req_bytes * noc::door_read_cycles(req_bytes, f, 4) : occ / chb) / fk + act_b / chb / fk;
+        return (occ / req_bytes * noc::door_read_cycles(req_bytes, f, 4) + act_b / chb) / fk;
+    }
+    if (cfg.w_interleaved || !cfg.geo) {  // no geometry / interleaved: the busiest bank at CH_MED (FITTED, see above)
+        return (occ + act_b) / (ch_blind(req_bytes, CH_MED()) * fk);
     }
     const auto lp = layout_ptr(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner);
     const Layout& lay = need_layout(lp);
@@ -737,11 +749,11 @@ std::tuple<double, double, int64_t> in1_block_us(
     if (cfg.l1b) {  // NAT-4: an L1 weight: no DRAM channel for it (the activation's DRAM pages still are), L1 banks
         const double req = req_us.value();  // (every caller passes the request time: cost2d in1_req_us or the bound's)
         const double core = std::max(double(s.link) / (C::LINK_B_CLK * fk), double(s.nreq_max) * req);
-        const double ch = std::max({act_b ? act_b / (noc::ch_bclk(f) * fk) : 0.0,
+        const double ch = std::max({act_b ? act_b / (ch_blind(double(w_tb), CH_MED()) * fk) : 0.0,
                                     l1_serve_us(cfg, Nt, ibw, w_tb, f), l1_resp_link_us(cfg, Nt, ibw, w_tb, f)});
         return {core, ch, s.nreq_max};
     }
-    const double per = (C::C_ISS1_BLK + double(s.nreq_max) * C::C_ISS1_REQ) / fk;  // FIT2: the reader's issue chain
+    const double per = double(s.link) / (C::RD1_GBPS * 1e3);  // (FITTED, see C; FIT2 piece 6: kept)
     const double req = req_us.value();
     const double core = std::max({double(s.link) / (C::LINK_B_CLK * fk), double(s.nreq_max) * req, per});
     const double ch = ch_time_us(cfg, ibw, w_tb, segs, s.rsz, s.occ, f, act_b, lb);
@@ -977,7 +989,7 @@ uint32_t strip_vcmap() {
 }
 
 // Request head-of-line wait (cycles per K block) of the slowest strip reader on its path under strip_vcs
-// (noc::hol_waits, N9 / N10: outstanding = ibw per flow, the piece time below, merge = true). 0 on every
+// (noc::hol_waits, N9 / N10: outstanding = ibw per flow, the piece time at CH_SHARED_BCLK, merge = true). 0 on every
 // measured shape under bank & 3. DESIGN §2.18 N10 "Priced"; the clock is not an input (N15)
 double strip_hol_cyc(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
                      int64_t ibw) {
@@ -1006,33 +1018,10 @@ double strip_hol_cyc(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, cons
                     out.push_back(double(ibw));
                     core_of.push_back(i);
                     auto it = piece.find(d);
-                    const double v = double((hi - lo) * w_tb);  // the piece's bytes (its time: below)
+                    const double v = double((hi - lo) * w_tb) / CH_SHARED_BCLK;
                     piece[d] = std::max(it != piece.end() ? it->second : 0.0, v);
                 }
             }
-        }
-        // FIT2 (DESIGN §2.48, replaces CH_SHARED_BCLK 34.8, FITTED): a door's piece takes the larger of its bytes at the
-        // GDDR channel (noc::ch_bclk at F_MAX: the N10 waits are in cycles at the reference clock) and its response's
-        // flits on the busiest response link of its flows, shared by s doors' pieces (s = the most doors whose NoC0
-        // responses cross one link of this door's routes; per-packet round robin, one packet of each in turn)
-        std::map<noc::Link, std::set<XY>> lk_doors;
-        for (const auto& [rd, d] : flows) {
-            for (const auto& l : noc::route(0, d, rd)) {
-                if (l.kind == noc::Link::Hop) {
-                    lk_doors[l].insert(d);
-                }
-            }
-        }
-        std::map<XY, int> share;
-        for (const auto& [rd, d] : flows) {
-            for (const auto& l : noc::route(0, d, rd)) {
-                if (l.kind == noc::Link::Hop) {
-                    share[d] = std::max(share[d], int(lk_doors[l].size()));
-                }
-            }
-        }
-        for (auto& [d, by] : piece) {
-            by = std::max(by / noc::ch_bclk(C::F_MAX), double(noc::flits(by)) * double(std::max(1, share[d])));
         }
         const auto hw = noc::hol_waits(0, flows, vcs, out, piece, noc::REQ_DOOR_ACC, false, true);
         std::map<size_t, double> per_core;
@@ -1287,7 +1276,7 @@ constexpr int IL_BUF = 16, IL_GX = 17, IL_GY = 12;
 constexpr double IL_SKEW = 740.0;
 constexpr int64_t IL_NPH = 4;
 
-// Debug hook 1D_ILQ (_debug.py): "0" prices the il weight through ch_time_us on one core's timeline (the pre-NTP price) instead
+// Debug hook 1D_ILQ (_debug.py): "0" prices the il weight at CH_MED on one core's timeline (the pre-NTP price) instead
 // of the il read; default on (DESIGN §2.30)
 bool il_enabled() { return debug::get_or("1D_ILQ", "") != "0"; }
 

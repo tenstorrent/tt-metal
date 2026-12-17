@@ -90,9 +90,9 @@ constexpr double F_MAX = 1.35, FLOOR_A = 3.23, FLOOR_B = 0.0384, OVH_A = 1.5, OV
 // (c1_bclk interpolates). Measured lumped cap: MEAS_dm s5 (177-182, constant in B/clk over two clocks); register COMP.
 // The transposed in1 readers share the same cap (DESIGN §2.4 PF).
 constexpr double L_PAGE_DRAM = 0.43, L_PAGE_L1 = 0.37, C_PG_L1 = 34.0, C1_BCLK = 180.0, C1_BCLK_8 = 164.0;
-// CH_PG_GBPS: in0 bank-balance cap (8 x CH_PG_GBPS x balance) and an in0 page's channel service in in1_req_us: a 2 KB
-// page's channel rate, noc::CH_GBPS x REQ_EFF's 2 KB point 0.99 = 62.7 GB/s (D; FIT2, DESIGN §2.48: was 54.5, MEAS_dm
-// s2 run A's median channel of placement-blind readers, FITTED).
+// CH_PG_GBPS 54.5 GB/s / channel: in0 bank-balance cap (8 x 54.5 x balance) and an in0 page's channel service in
+// in1_req_us. Measured lumped: MEAS_dm s2 run A, median channel of placement-blind readers; register COMP. (FIT2 piece 6:
+// the derived 62.7 measured slower picks, kept; DESIGN §2.48.)
 // L_RD_IN1 0.32 us: first response + barrier of an in1 strip-row block. FITTED: MEAS_dm s2 run B intercept (328-482
 // cycles); register COMP. A time in us.
 // C_REQ1_ALONE 52.8 cycles / request: an in1 strip-row request with no in0 DRAM stream. Measured: W8 job 221532
@@ -101,7 +101,7 @@ constexpr double L_PAGE_DRAM = 0.43, L_PAGE_L1 = 0.37, C_PG_L1 = 34.0, C1_BCLK =
 // for the larger of its bytes at CH0_GBPS and the door's measured per-read floor (door_req_ns; FIT2, DESIGN §2.48:
 // replaces REQ_A_NS 5 ns, MEAS_dm s2A's affine intercept, FITTED). Used by the il strip shape always, and by the strip
 // shape only under AMM_DEBUG=CMO=0 (else the door model, in1_door_us; DESIGN §2.32 CMO-3 round 4).
-constexpr double CH_PG_GBPS = noc::CH_GBPS * 0.99, L_RD_IN1 = 0.32, C_REQ1_ALONE = 52.8, CH0_GBPS = 65.6;
+constexpr double CH_PG_GBPS = 54.5, L_RD_IN1 = 0.32, C_REQ1_ALONE = 52.8, CH0_GBPS = 65.6;
 // H_WRONG 27 hops: the path reservation of a multicast from the wrong corner of the 17 x 12 torus (16 + 11).
 // Measured: MEAS_dm s3 (705-714 cycles / 16 KB), N1 probe P6 (wrong corner 27 hops, priced within 1 %); DESIGN §2.4,
 // §2.18 (Multicast).

@@ -10283,6 +10283,42 @@ fit2c2_an.py; outputs /data/tcheda/ibwx/out_289682/fit2c*).**
 - **Batch 2's BANDS 8 / 16 / 32-row tiles:** math per weight block 698-712 cycles at every tile height (LoFi / HiFi2):
   FIT2c's max(weight unpack, MVMUL) form (unpack-bound) holds.
 
+**FIT2 piece 6 (2026-12-17): the QB2 device check (exabox 289930, qb2-120-p03t06 dies 0-3, tree 4ca86947dea = pieces
+1-4 + PLN + HRV2; template v2, reset first, every reset served, io subset 11 passed; cmp4r ABBA, sustained us a / b;
+new = the planner's pick, old = the head's (b10086ad493) pick on that die forced, tt = tt-metal's best) and what it
+reverted.**
+
+| die | cell | new | old (head) | tt | new / old |
+|---|---|---|---|---|---|
+| d0 | il_q27_inproj_m128 prep | 2/16 tt near 57.55 | amm near 59.95 | 70.92 | 0.960 |
+| d0 | l70_wo_p1k in place (HRV2's move) | 30.07 | 31.81 | 34.68 | 0.945 |
+| d0 | notra_m1024 in place (HRV2's move) | 2D ibw 8 61.44 | ibw 16 60.85 | 69.79 | **1.010** |
+| d0 | t5120_m128 prep | 2/8 amm near 64.31 | 3/10 tt near 67.85 | 85.22 | 0.948 |
+| d0 | tra_m32 prep | 2/8 tt near 13.67 | 2/16 rows 14.88 | 15.52 | 0.918 |
+| d0 | w32_m1024 in place | 89.51 | 89.74 (same config) | 89.84 | 0.998 |
+| d0 | sub84_m32 prep | 2/8 tt near 14.37 | 3/8 1x1 near 16.65 | 17.71 | 0.863 |
+| d0 | sub86o_m32 prep | 2/8 amm blind **17.47** | 2/8 tt near 13.29 | 14.70 | **1.315** |
+| d1-d3 | sub86o_m32 prep | 2/8 amm blind 12.64-12.67 | near tt 13.02-13.23 | 14.33-14.50 | 0.958-0.971 |
+| d0-d3 | sub86o_m32 in place | 2/8 amm blind 13.76-13.90 | tt blind 13.54-13.61 | 14.29-14.72 | **1.015-1.022** |
+| d1-d3 | sub84_m32 in place | amm blind 13.17-13.18 | tt blind 13.04-13.05 | 14.21-14.27 | **1.009-1.010** |
+| d0 | sub84_m32 in place | amm blind 14.29 | 4/16 tt 14.70 (2/8 tt 14.64) | 17.59 | 0.972 |
+| d1-d2 | q27_qkvg_p2k prep | 2D split 256.7 / 259.1 | 250.2 / 250.2 | 314 / 334 | **1.026 / 1.036** |
+| d1-d2 | t5120_m128 prep | 63.43 / 63.47 | 64.87 / 65.14 | 80.3 / 80.4 | 0.978 / 0.974 |
+
+Every pick is under tt but one: sub86o_m32 prep on d0 (a 7-west die), where the blind layout's readers run 31 % slower
+than near (blind 2/8 17.1-17.5 on d0 for both sub cells and both senders, 12.6-12.8 on the 6-west dies d1-d3): the
+blind sub-device readers' rate depends on the die's columns, which harvest-free planning must not see. The losses trace
+to piece 2 (RD1_GBPS and CH_SHARED_BCLK's replacements made the blind sub-device candidates cheap; CH_PG_GBPS's moved
+q27_qkvg_p2k to the slower split) and piece 3 (the door model makes the tt sender's in0 chain bind on the sub-device
+in-place read, so the amm sender wins on price; measured 1-2 % slower). **Reverted: RD1_GBPS, CH_SHARED_BCLK and
+CH_PG_GBPS keep their fitted values (F, open: the derived forms lack the blind readers' mechanism); piece 3 is reverted
+(CH_MED and the held 1D_SDDOOR hook back).** Kept: piece 1, MC_2S's receiver law, the lower bound's request, piece 4's
+ILNOC1 link term, piece 5. After the revert (FIT2's harness on HRV2's column model) the QB2 sub cells pick 2/8 tt
+blind in place (head's d1-d3; d0 measured 14.64 vs the head's 14.70) and 2/8 tt near prep (d0 14.37 vs 16.65; d1-d3
+the head's or 13.17 vs 13.23); the Galaxy prep cells keep PLN's picks (sub84 tt near, sub86o 2/16 tt blind: PLN-5).
+notra_m1024 (+1.0 %) is HRV2's column-model move, forwarded. The Galaxy job (289931) found no 0x3ffb chip on
+bh-glx-110-a08u02 and ran nothing; rerun on any chip (planning is harvest-free).
+
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
 Branch `tcheda/automatmul-r2d`. Tools: `scratchpad/r2d/` (`h/`: FIT's harness copy with `nat=1`, an in-place weight
