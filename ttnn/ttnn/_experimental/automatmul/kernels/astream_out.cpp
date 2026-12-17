@@ -52,6 +52,7 @@
 // goes posted through amm_ow_fence.h, finished before the slots are popped; fence-early: the reads of the banks written
 // before the last tile go out while it is computed, the rest behind its writes, one read barrier (close())
 #ifdef AMM_OUT_POSTED
+#define AMM_OW_ZONES 1  // KRN7: the fence steps' zone stamps (profiler builds only; DESIGN.md 2.41)
 #include "amm_ow_fence.h"
 #endif
 
@@ -412,7 +413,12 @@ void kernel_main() {
                     fence.issue();
                 }
 #endif
-                cb_wait_front(cb_out, t + 1);
+                if (t + 1 == nt) {
+                    DeviceZoneScopedN("O_LWAIT");  // KRN7 zone (profiler builds only): the last tile's wait
+                    cb_wait_front(cb_out, t + 1);
+                } else {
+                    cb_wait_front(cb_out, t + 1);
+                }
                 if (!no_out && m < m_valid && oc0 + n < Nt_out) {  // a DRAM-sharded weight pads N to 8 equal shards
 #ifdef ROWS_HALF
                     // a 16-row result tile is the top or bottom half (faces 0-1 or 2-3: otb bytes) of its 32-row
@@ -459,7 +465,10 @@ void kernel_main() {
 #endif
 #undef AMM_OW_W
 #undef AMM_OW_WZ
-        noc_async_write_barrier();
+        {
+            DeviceZoneScopedN("O_WBAR");  // KRN7 zone (profiler builds only)
+            noc_async_write_barrier();
+        }
         cb_pop_front(cb_out, nt);
     }
     noc_async_write_barrier();

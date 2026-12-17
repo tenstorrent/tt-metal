@@ -342,7 +342,7 @@ RowsProgram build_rows_program(
         k.defines.emplace_back("ACT_RA", std::to_string(cfg.act_ra));
         if (!io.out_l1 && !io.out_sharded && out_posted()) {  // KRN (DESIGN.md 2.41): posted output, own fence
             k.defines.emplace_back("AMM_OUT_POSTED", "1");
-            if (fence_early()) {
+            if (fence_early_astream()) {  // KRN7: ROWS keeps the flush-first fence by default (DESIGN.md 2.41)
                 k.defines.emplace_back("AMM_FENCE_EARLY", "1");
             }
         }

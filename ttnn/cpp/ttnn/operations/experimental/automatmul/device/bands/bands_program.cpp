@@ -552,7 +552,7 @@ BandsProgram build_bands_program(
     // KRN (DESIGN.md 2.41): a DRAM interleaved output's pages go posted, each writer fencing its own (amm_ow_fence.h)
     if (!io.out_l1 && !io.out_sharded && !(gather && gather->og.has_value()) && out_posted()) {
         ak.defines.emplace_back("AMM_OUT_POSTED", "1");
-        if (fence_early()) {
+        if (fence_early_astream()) {  // KRN7: BANDS keeps the flush-first fence by default (DESIGN.md 2.41)
             ak.defines.emplace_back("AMM_FENCE_EARLY", "1");
         }
     }

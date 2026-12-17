@@ -8393,6 +8393,35 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
     inplace (QB2 1.0087 over tt) is not expected to drop under tt from this alone. Device check: krn/jobb/krn_f.sh (the
     race on the new kernels, then the A / B of the fence-cost cells, new vs FENCE_EARLY=0 vs tt).
     QB2 287787 (afterany:287764, 4 h). The Galaxy half waits with the suite's Galaxy resubmit (below).
+- **Fence-early on device: 1D only (KRN7, 2026-12-17).** Branch `tcheda/automatmul-krn7` (from 0a89ab0a85a).
+  - A / B, QB2 287787 (p03t06 die 0, krn_f.sh; one tree 092b064748b: new = default, old = FENCE_EARLY=0; tt = the job-B
+    tt winners re-timed). Order new a, old a, tt a, old b, new b, tt b; new / old = (new_a + new_b) / (old_a + old_b),
+    sustained µs. The same arm's a / b spread: median 0.02 %, max 0.23 %. Plans identical in both arms, PCC identical,
+    AICLK 1.35 GHz (dt_dn 1.07). No cell over tt in either arm.
+    - BANDS (astream_out), 13 cells: **all slower**, 1.0017-1.0168 (median 1.011): l70_qkv 1.0141 / 1.0120,
+      l70_wo 1.0168 / 1.0132, l70_ff1 1.0145 / 1.0089, th16_bf16_m16 1.0106 / 1.0090, th16_bf4_m16 1.0110 / 1.0093,
+      th16_bf8_m32 1.0141 / 1.0137, wl1_m32 prep 1.0056, wl1ws_m32 prep 1.0058, dt_up_bf16_bf4_m32 1.0063 / 1.0017
+      (in place / prep). +0.06-0.16 µs where the price said -0.024 µs (fence_cyc(1) for fence_cyc(n banks)).
+    - 1D: tt-in0 cells faster: sub84_m32 0.9972 / 0.9920, sub86o_m32 0.9974 / 0.9951, tra_m32 0.9981 / 0.9956;
+      amm-in0 wl1_m32 in place 1.0022, wl1ws_m32 in place 0.9961.
+    - 2D (dt_dn_bf8_bf8_m1024, the flush-first finish() in both arms): 1.0000 / 1.0001.
+  - Race, QB2 288122 (p01t01, krn_r.sh; 287787's race had not run: its staging lacked race_c.cpp): bands, d1, il, d2,
+    rows at 100 k producer calls, new and old, plus new at 1 M: comparator check 1, 0 mismatching words on both
+    consumer NoCs and in the warm pass, every case.
+  - Decision (coordinator, 2026-12-17): fence-early in the 1D writer only. astream_out (BANDS, ROWS, fused MLP phase B)
+    keeps the flush-first `finish()`, and the BANDS / ROWS prices go back to fence_cyc over the member's banks
+    (`amm_lock_scheme.hpp` `fence_early_astream()`, false by default). Debug hook FENCE_EARLY: 1 (default) 1D only;
+    0 the flush-first fence everywhere (= 22c9168b6ff); all = 092b064748b (BANDS / ROWS too; the zone probe's arm).
+  - Offline (krn7 tools: scratchpad krn7/tools/krn, pharn and krn_audit built from this tree): against 22c9168b6ff,
+    830 runs, 0 pick changes, 15 prices change, all 1D, all lower (0.9967-0.9999, -0.004 to -0.146 µs): the 1D fence
+    term fence_cyc(min(8, Mt x pcn)) becomes fence_cyc(last_h x last_w), e.g. il_q27_inproj_m128 (Mt 4, pcn 2,
+    subblock 1 x 2: 8 -> 2 banks) and the m32 pcn-3 picks (3 -> 1). 6 of them in the 332 release runs. Identities:
+    FENCE_EARLY=0 = 22c9168b6ff and FENCE_EARLY=all = 092b064748b on all 830 (prices and picks). Audit: 858 release
+    programs clean (doors under both tables, 0 lock exposures, fence check), coverage 268 clean + the 12 GCL refusals.
+    Planning: median 5.5 ms, p99 55 ms, max 80 ms (q27_qkvg_p128 prep).
+  - Zone stamps (profiler builds only; empty otherwise): amm_ow_fence.h F_ISS / F_FLUSH / F_RD / F_RBAR around the
+    fence's steps where the kernel defines AMM_OW_ZONES (astream_out.cpp), and astream_out's O_LWAIT (the last tile's
+    wait) and O_WBAR (the closing write barrier), for the BANDS probe below.
 - **Full device suite on the merged tree 22c9168b6ff (KRN, 2026-12-16; in progress).** `krn/jobb/krn_suite.sh` through
   ibw17.sbatch (IBW_TREE = IBW_TREE_K = /data/tcheda/dbkx/22c9168b6ff/krn_tree.tar; 22c9 is code-identical to a6cf497e8d2,
   the diff is DESIGN only). Order: reset first, health and tree check, then `test_automatmul_io.py -k batched -rA` with

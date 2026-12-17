@@ -2117,14 +2117,13 @@ std::tuple<double, double, Detail> Sim::run() {
             nt.at(m) ? us(C::C_WPAGE0 + C::C_WPAGE * double(std::max<int64_t>(wpt * nt.at(m) - 1, 0))) : 0.0;
         // member end = max(its own write issue, the write phase from the first member's output) + the write barrier
         // (L_WR_US DRAM, L_L1_US L1); KRN (DESIGN.md 2.41): a posted DRAM output closes with the fence instead.
-        // Fence-early (astream_out.cpp): the banks written before the member's last tile are fenced while that tile is
-        // computed; after the last write only its page's bank is read (ROWS_HALF_ZERO's zero half: the same page):
-        // noc::fence_cyc(1)
-        const double lwr =
-            pl.out_l1      ? C::L_L1_US
-            : out_posted() ? us(noc::fence_cyc(
-                                 fence_early() ? 1 : int(std::min<int64_t>(8, std::max<int64_t>(1, wpt * nt.at(m))))))
-                           : C::L_WR_US;
+        // Fence-early (astream_out.cpp; debug FENCE_EARLY=all only, KRN7): the banks written before the member's last
+        // tile are fenced while that tile is computed; after the last write only its page's bank is read
+        // (ROWS_HALF_ZERO's zero half: the same page): noc::fence_cyc(1). Default: the flush-first fence over the
+        // member's banks
+        const int fence_nb =
+            fence_early_astream() ? 1 : int(std::min<int64_t>(8, std::max<int64_t>(1, wpt * nt.at(m))));
+        const double lwr = pl.out_l1 ? C::L_L1_US : out_posted() ? us(noc::fence_cyc(fence_nb)) : C::L_WR_US;
         set_end(m, std::max(t + iss, fin ? fin->at(m) : t_first + t_w) + lwr);
     }
     double end = -INF;

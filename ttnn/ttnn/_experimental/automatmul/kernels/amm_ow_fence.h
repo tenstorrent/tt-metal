@@ -26,6 +26,15 @@
 #define AMM_OWVC(p) NOC_UNICAST_WRITE_VC
 #endif
 
+// KRN7 zone stamps (device profiler only; empty otherwise): a kernel that defines AMM_OW_ZONES before including this
+// header (astream_out.cpp; it includes kernel_profiler.hpp first) gets F_ISS (issue()), F_FLUSH (the posted flush),
+// F_RD (finish()'s read issue) and F_RBAR (the read barrier) around the fence's steps (DESIGN.md 2.41, the BANDS probe)
+#ifdef AMM_OW_ZONES
+#define AMM_OWZ(n) DeviceZoneScopedN(n)
+#else
+#define AMM_OWZ(n)
+#endif
+
 // Fence-early (KRN, DESIGN.md 2.41 "The fence's cost"): issue() sends the reads without waiting for the posted flush,
 // and close() is the only barrier, at the writer's exit. Ordering is unchanged: the posted write and the later fence read
 // are both NOC_CMD_VC_STATIC on vc[b] from this NIU to one door, and requests that get the same VC number leave an NIU
@@ -64,6 +73,7 @@ struct AmmOwFence {
     // command-buffer poll per read (set_state + with_state poll twice): the read's static VC, then
     // ncrisc_noc_fast_read (dedicated NoC: no NOC_CTRL write of its own, MID 0 for a DRAM bank, the issued count)
     FORCE_INLINE void issue() {
+        AMM_OWZ("F_ISS");
         if (mask == 0) {
             return;
         }
@@ -87,22 +97,37 @@ struct AmmOwFence {
     // of this core is in its bank's controller), then the posted flush (already satisfied: kept as the L1 guard)
     FORCE_INLINE void close() {
         issue();
-        noc_async_read_barrier();
-        noc_async_posted_writes_flushed();
+        {
+            AMM_OWZ("F_RBAR");
+            noc_async_read_barrier();
+        }
+        {
+            AMM_OWZ("F_FLUSH");
+            noc_async_posted_writes_flushed();
+        }
     }
     // the completion: `scratch` is 64 B of free L1 (aligned to 64 B); the fence reads land there
     FORCE_INLINE void finish(uint32_t scratch) {
-        noc_async_posted_writes_flushed();
+        {
+            AMM_OWZ("F_FLUSH");
+            noc_async_posted_writes_flushed();
+        }
         if (mask == 0) {
             return;
         }
-        for (uint32_t b = 0; b < 8; ++b) {
-            if (mask & (1u << b)) {
-                noc_async_read_one_packet_set_state<true>(last[b], 64, vc[b]);
-                noc_async_read_one_packet_with_state<true>(static_cast<uint32_t>(last[b]), scratch);
+        {
+            AMM_OWZ("F_RD");
+            for (uint32_t b = 0; b < 8; ++b) {
+                if (mask & (1u << b)) {
+                    noc_async_read_one_packet_set_state<true>(last[b], 64, vc[b]);
+                    noc_async_read_one_packet_with_state<true>(static_cast<uint32_t>(last[b]), scratch);
+                }
             }
         }
-        noc_async_read_barrier();
+        {
+            AMM_OWZ("F_RBAR");
+            noc_async_read_barrier();
+        }
         // the firmware's read VC back on this RISC's read command buffer (noc_init: static VC 1)
         NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CTRL,
                               NOC_CMD_CPY | NOC_CMD_RD | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(1));

@@ -37,8 +37,9 @@ ones this package applies (the ops' arguments):
   WRDOOR=1            C++: the DRAM write door's probe form (PWR, DESIGN.md 2.33 round 16: WR_DOOR_PKT plus
                       WR_DOOR_FLIT per flit) instead of N14's 45.8 cycles per 2 KB page (the default; the probe form
                       is held; A / B only)
-  FENCE_EARLY=0       C++: the 1D and BANDS / ROWS writers' flush-first fence of 22c9168b6ff (kernels and prices) instead
-                      of fence-early (DESIGN.md 2.41 "The fence's cost"; A / B only)
+  FENCE_EARLY=0|all   C++: 0: the 1D writer's flush-first fence of 22c9168b6ff (kernels and prices) instead of fence-early
+                      (the default fences early in the 1D writer only); all: fence-early in the BANDS / ROWS writer too
+                      (092b064748b; measured slower, exabox 287787) (DESIGN.md 2.41 "The fence's cost"; A / B only)
   1D_ILTAIL=0         C++: the 1D il price without round 19's barrier tail (the laggards' share of each block past the
                       chain the next block pays; DESIGN.md 2.33 round 19; A / B only)
   1D_ILCF=0           C++: the 1D il price by the fluid il read and the request-level refine (1D_ILR) instead of ILCF2's
