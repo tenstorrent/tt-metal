@@ -167,10 +167,18 @@ std::optional<Placement> place_slices(const WeightLayout& w, const Automatmul1DP
     }
     Placement out;
     if (cfg.place == Placement1D::Rows) {
+        // HANG1 (DESIGN.md §4 FIT2-5, exabox 290810): each bank's die row taken in the view's rows (a sub-device view's
+        // local row y is die row y + oy), clamped into the view, with one cursor per (row, side): two banks whose rows
+        // clamp to the same view row share that row's cores instead of both taking its first ones. The earlier code
+        // clamped the die row (no oy) and started every bank at its row's first core: on [2,2]-[9,7] banks 0 / 2 (west)
+        // and 4 / 6 (east) all landed in view row 5, 8 of the 32 slices sat on a core another slice held (runtime args
+        // overwritten, banks 0 / 4 never read) and the in0 sender waited for 31 receiver credits from 23 cores: a
+        // deterministic hang. On a full die (gy 10, oy 0) each bank's row is its own on its side: unchanged.
         out.holder.assign(n, Core{UINT32_MAX, UINT32_MAX});
+        std::map<std::pair<uint32_t, bool>, size_t> used;  // (view row, west) -> cores taken
         for (uint32_t b = 0; b < 8; ++b) {
             const auto [ex, ey] = bands::EP_NOC0[b];
-            const uint32_t row = std::min<int>(std::max(ey - 2, 0), gyg - 1);
+            const uint32_t row = uint32_t(std::clamp<int>(ey - 2 - int(w.oy), 0, int(gyg) - 1));
             std::vector<Core> cores;
             for (uint32_t x = 0; x < gxg; ++x) {
                 if ((phys({x, row}).first < 9) == (ex == 0)) {
@@ -185,12 +193,14 @@ std::optional<Placement> place_slices(const WeightLayout& w, const Automatmul1DP
                     mine.push_back(i);
                 }
             }
-            if (mine.size() > cores.size()) {
+            size_t& k0 = used[{row, ex == 0}];
+            if (k0 + mine.size() > cores.size()) {
                 return std::nullopt;
             }
             for (size_t k = 0; k < mine.size(); ++k) {
-                out.holder[mine[k]] = cores[k];
+                out.holder[mine[k]] = cores[k0 + k];
             }
+            k0 += mine.size();
         }
         uint32_t mx = 0, my = 0;
         for (const auto& c : out.holder) {
@@ -280,6 +290,11 @@ Mode1DProgram build_1d_program(
     const auto plc = place_slices(w, cfg);
     TT_FATAL(plc.has_value(), "automatmul 1D: the slices do not fit the placement");
     const auto& holder = plc->holder;
+    // HANG1 (DESIGN.md §4 FIT2-5): one slice per core, every slice core inside the view: a core holding two slices keeps
+    // only the last one's runtime args and the in0 sender waits for credits from cores that do not exist (290810)
+    TT_FATAL(std::set<Core>(holder.begin(), holder.end()).size() == n &&
+                 std::all_of(holder.begin(), holder.end(), [&](const Core& c) { return c.first < w.gx && c.second < w.gy; }),
+             "automatmul 1D: the placement puts two slices on one core or a slice outside the grid");
     const Core snd = plc->sender;
     const uint32_t gx = plc->bx, gy = plc->by;
     // FAB (DESIGN.md 2.41 item 4): the dedicated in0 sender: one core one row below the box's SE corner (outside the

@@ -1220,3 +1220,49 @@ def test_io_mesh(mesh_device):
     p = pcc(got, ref)
     assert p >= 0.997
     log_cell("mesh:1x4 bf8 batched+bias+bf8 out", w, p)
+
+
+@pytest.mark.parametrize("rect, K, N, pcn", [((2, 2, 9, 7), 2048, 2048, 8), ((2, 2, 9, 7), 2048, 1024, 4),
+                                             ((0, 0, 7, 5), 2048, 1024, 8), ((1, 1, 10, 8), 2048, 2048, 2)])
+@pytest.mark.parametrize("M", [32, 128])
+def test_io_sub_device_rows(device, monkeypatch, rect, K, N, pcn, M):
+    """HANG1 (DESIGN.md §4 FIT2-5): the 1D rows placement on a sub-device. Each bank's slices go to its die row taken
+    in the view (- the origin row), clamped into it, banks sharing a clamped row sharing its cores (one slice per core).
+    exabox 290810 hung on [2,2]-[9,7] with two banks' slices on the same cores (31 in0 credits awaited from 23 cores);
+    [2,2]-[9,7] pcn 8 puts banks 0 and 2 in view row 5 (the shared-row path)."""
+    monkeypatch.setenv("AMM_1D_PLACE", "rows")
+    monkeypatch.setenv("AMM_1D_PCN", str(pcn))
+    w_t, w = weight(device, K, N)
+    a, a_q = act(device, (1, 1, M, K))
+    mgr = device.create_sub_device_manager([ttnn.SubDevice([crs(*rect)])], 0)
+    device.load_sub_device_manager(mgr)
+    try:
+        y = amm.matmul(a, w, plan="1D", sub_device_id=ttnn.SubDeviceId(0))
+        li = w.last_info
+        assert li.get("mode") == "1D" and str(li.get("place")) == "rows" and int(li.get("pcn")) == pcn, li
+        check(f"sub_device_rows:{rect}:{K}x{N}:pcn{pcn}:M{M}", w, y, a_q.reshape(M, K) @ w_t, shape=[1, 1, M, N])
+    finally:
+        device.clear_loaded_sub_device_manager()
+        device.remove_sub_device_manager(mgr)
+
+
+def test_io_sub_device_rows_refused(device, monkeypatch):
+    """HANG1: 290810's forced plan (sub86o prep, [2,2]-[9,7], 1D rows pcn 2) has no rows layout once a core holds one
+    slice (banks 0 / 2 share view row 5's 4 west cores with 8 slices): the forced 1D plan is refused, the unforced
+    call plans something else."""
+    monkeypatch.setenv("AMM_1D_PLACE", "rows")
+    monkeypatch.setenv("AMM_1D_PCN", "2")
+    w_t, w = weight(device, 2048, 2048)
+    a, a_q = act(device, (1, 1, 32, 2048))
+    mgr = device.create_sub_device_manager([ttnn.SubDevice([crs(2, 2, 9, 7)])], 0)
+    device.load_sub_device_manager(mgr)
+    try:
+        with pytest.raises(Exception):
+            amm.matmul(a, w, plan="1D", sub_device_id=ttnn.SubDeviceId(0))
+        y = amm.matmul(a, w, sub_device_id=ttnn.SubDeviceId(0))
+        li = w.last_info
+        assert not (li.get("mode") == "1D" and str(li.get("place")) == "rows"), li
+        check("sub_device_rows_refused", w, y, a_q.reshape(32, 2048) @ w_t, shape=[1, 1, 32, 2048])
+    finally:
+        device.clear_loaded_sub_device_manager()
+        device.remove_sub_device_manager(mgr)

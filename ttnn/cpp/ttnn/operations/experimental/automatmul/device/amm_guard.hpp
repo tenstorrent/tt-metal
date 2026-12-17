@@ -495,13 +495,90 @@ inline std::vector<Mcast> program_mcasts(const tt::tt_metal::ProgramDescriptor& 
     return out;
 }
 
-// K5 / K6 / K7 on a built program (per-core runtime args, before the arg-table conversion); throws on a violation
+// K8 (HANG1, 2026-12-17, DESIGN.md §1.2 K8): the in0 credit handshake must balance. Each in0 multicast sender (one per
+// core of an in0 sender kernel that multicasts) waits every block for ndests receiver credits (compile-time arg 17 of
+// every in0 sender: tt_mm2d_in0_sender / in0s_tt_wr / mm2d_in0_sender / in0s_wr / xfu_in0_sender / in0d_mc); each
+// in0 receiver core (tt_mm2d_in0_receiver / in0r_wr / in0r_il / xrs_in0_receiver) sends its credit to the sender named
+// by its runtime args 0 / 1. So the receivers, grouped by the sender they name, must form one group per sender core
+// whose sizes are the senders' ndests (as multisets: no coordinate map needed). 290810's forced 1D rows plan on a
+// sub-device put 8 of 32 slices on cores other slices held: ndests 31, 23 receiver cores, a hang at the first block;
+// K7 passed (the rectangle's count was right). Independent of hook K6 (a balance, not a routing rule).
+inline std::optional<Violation> handshake_violation(const tt::tt_metal::ProgramDescriptor& pd) {
+    static const std::set<std::string> snd{"tt_mm2d_in0_sender.cpp", "in0s_tt_wr.cpp", "mm2d_in0_sender.cpp",
+                                           "in0s_wr.cpp",            "xfu_in0_sender.cpp", "in0d_mc.cpp"};
+    static const std::set<std::string> rcv{"tt_mm2d_in0_receiver.cpp", "in0r_wr.cpp", "in0r_il.cpp",
+                                           "xrs_in0_receiver.cpp"};
+    std::multiset<uint32_t> want;
+    std::map<std::pair<uint32_t, uint32_t>, std::set<std::pair<uint32_t, uint32_t>>> groups;
+    bool any_rcv = false;
+    for (const auto& kd : pd.kernels) {
+        if (kd.source_type != tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH) {
+            continue;
+        }
+        const std::string base = std::filesystem::path(kd.kernel_source).filename().string();
+        if (snd.contains(base)) {
+            const bool skip = std::any_of(kd.defines.begin(), kd.defines.end(),
+                                          [](const auto& d) { return d.first == "SKIP_MCAST"; });
+            if (skip || kd.compile_time_args.size() <= 17 || kd.compile_time_args[17] == 0) {
+                continue;
+            }
+            std::set<std::pair<uint32_t, uint32_t>> cores;
+            for (const auto& [cc, a] : kd.runtime_args) {
+                if (!a.empty()) {
+                    cores.insert({uint32_t(cc.x), uint32_t(cc.y)});
+                }
+            }
+            for (size_t i = 0; i < cores.size(); ++i) {
+                want.insert(kd.compile_time_args[17]);
+            }
+        } else if (rcv.contains(base)) {
+            any_rcv = true;
+            for (const auto& [cc, a] : kd.runtime_args) {
+                if (a.size() >= 2) {
+                    groups[{a[0], a[1]}].insert({uint32_t(cc.x), uint32_t(cc.y)});
+                }
+            }
+        }
+    }
+    if (want.empty() && !any_rcv) {
+        return std::nullopt;
+    }
+    std::multiset<uint32_t> have;
+    size_t ncores = 0;
+    std::set<std::pair<uint32_t, uint32_t>> all;
+    for (const auto& [s, cs] : groups) {
+        have.insert(uint32_t(cs.size()));
+        ncores += cs.size();
+        all.insert(cs.begin(), cs.end());
+    }
+    if (have == want && all.size() == ncores) {
+        return std::nullopt;
+    }
+    auto list = [](const std::multiset<uint32_t>& m) {
+        std::string s;
+        for (uint32_t v : m) {
+            s += (s.empty() ? "" : ",") + std::to_string(v);
+        }
+        return "[" + s + "]";
+    };
+    return Violation{"K8", "in0 senders wait for " + list(want) + " credits, receivers per sender " + list(have) +
+                               (all.size() == ncores ? "" : " (a core receives from two senders)")};
+}
+inline void check_handshake(const tt::tt_metal::ProgramDescriptor& pd, const std::string& what = "program") {
+    if (const auto v = handshake_violation(pd)) {
+        throw std::runtime_error("automatmul " + what + ": " + v->rule + " violation: " + v->text + " (DESIGN.md §1.2 K8)");
+    }
+}
+
+// K5 / K6 / K7 on a built program (per-core runtime args, before the arg-table conversion); throws on a violation.
+// K8 (the in0 credit balance) runs first, whatever hook K6 says
 inline void check_program(
     const tt::tt_metal::ProgramDescriptor& pd, const cost::Geometry& g, const std::string& what = "program");
 // HRV2: a built program checked on every geometry of cost::guard_geometries(w) (the column model's and each probed die's)
 inline void check_program(
     const tt::tt_metal::ProgramDescriptor& pd, const WeightLayout& w, const std::string& what = "program") {
     if (!enabled()) {
+        check_handshake(pd, what);
         return;
     }
     for (const auto& g : *cost::guard_geometries(w)) {
@@ -509,6 +586,7 @@ inline void check_program(
     }
 }
 inline void check_program(const tt::tt_metal::ProgramDescriptor& pd, const cost::Geometry& g, const std::string& what) {
+    check_handshake(pd, what);
     if (!enabled()) {
         return;
     }
