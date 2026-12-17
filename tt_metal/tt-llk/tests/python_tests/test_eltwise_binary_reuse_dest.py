@@ -4,6 +4,7 @@
 import torch
 from helpers.constraints import (
     REUSE_DEST_MATH_OPS,
+    distinct_dest_accumulation_modes,
     get_valid_math_fidelities,
 )
 from helpers.format_config import DataFormat
@@ -63,10 +64,28 @@ DEST_REUSE_MATH_OPS = REUSE_DEST_MATH_OPS
 
 
 def get_dest_reuse_formats(mathop):
+    # The 16-bit formats run as a full cross product, so the expA/expB
+    # conversions through a reused Dest are covered; Float32 and Bfp8_b stay
+    # same-format.
     return input_output_formats(
-        [DataFormat.Float16_b, DataFormat.Float32]
+        [DataFormat.Float16_b, DataFormat.Float16], same=False
+    ) + input_output_formats(
+        [DataFormat.Float32]
         + ([] if mathop == MathOperation.Elwmul else [DataFormat.Bfp8_b]),
         same=True,
+    )
+
+
+def get_dest_reuse_dest_acc(formats):
+    # A Float16 input runs with a 16-bit Dest only. With a 32-bit Dest, the
+    # Dest-to-Src move into Float16 SrcA/SrcB corrupts the folded operand on
+    # Blackhole (about 2^16 too large for Elwmul; Elwadd and Elwsub fail too).
+    if formats.input_format == DataFormat.Float16:
+        return [DestAccumulation.No]
+    # Float16_b -> Float16 is promoted to dest_acc=Yes, so No would rebuild
+    # the same kernel.
+    return distinct_dest_accumulation_modes(
+        formats, [DestAccumulation.No, DestAccumulation.Yes]
     )
 
 
@@ -512,7 +531,7 @@ def _run_eltwise_binary_dest_reuse_test(
     ],
     mathop=DEST_REUSE_MATH_OPS,
     formats=get_dest_reuse_formats,
-    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    dest_acc=get_dest_reuse_dest_acc,
     dest_sync=[DestSync.Half],
     unpack_to_dest=[False],
     math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
