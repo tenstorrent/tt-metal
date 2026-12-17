@@ -237,3 +237,18 @@ motion_smoothness 0.9931 under 0.9933 (miss, as on the device), ssmall both pass
   tt-project/t2040/chain2040-box.sh 4 3 1`; then box-hours, ledger, `after2040.sh j3 w73a w63a w82a` detached,
   `secs2040.py .../out/j3/clips.jsonl srv <arm>`, `judge2040.py <arm> --forwards`, one ROWS note per arm, the hand-off
   (build_result.py needs its j3 section; cells small03, ssmall, srv-83, arm-73, arm-63, arm-82).
+- 21:18 PST: job j3 done (broker job 391 on yyz2-c21u08, 289 s, sent 21:10:51, code 0; gates of w73a, w63a, w82a pass;
+  every clip row `sound_listed` true; chip clock 1350 MHz on all 32 chips at start and end; QUIET row: 6 of 12 clips
+  clean, host load1 3.8 at start, 8.6 at end). Box-hours added. Ledger #11298 (pairs folders t2040-{w73a,w63a,w82a}).
+  Single-clip seconds, 3 timed clips an arm (`/home/smarton/fasth3/data/t2040/read/secs-j3.txt`):
+  | arm | clip s (SD) | saved | gap to 8.0 s | load1 |
+  |---|---|---|---|---|
+  | srv 8 + 3 | 13.446 (0.018) | | 5.446 | 6.5-7.1 |
+  | w73a 7 + 3 | 12.830 (0.022) | 0.616 | 4.830 | 5.7-7.7 |
+  | w63a 6 + 3 | 12.137 (0.010) | 1.309 | 4.137 | 8.2-10.2 |
+  | w82a 8 + 2 | 11.562 (0.045) | 1.884 | 3.562 | 8.6-10.4 |
+  Stage split as served: small steady 0.657, set-up 0.091, full first 2.345, full steady 1.911, upscale 0.302.
+  Readers started 21:18 PST: detached `t2040-after3` (`after2040.sh j3 w73a w63a w82a`), log
+  `/home/smarton/fasth3/data/t2040/after-j3.log`, rc in the run folder (`t2040-after3.rc`).
+  Next: judge files `read/<arm>/judge-<arm>.txt`, the look, one ROWS note per arm, `j3.json` beside build_result.py
+  (run 8287; static text in `j3-static.md` there), rebuild result.json with `cpu` and published `yes`.
