@@ -112,3 +112,12 @@ The one visible difference at the clip that trips is the trace: in the failing o
   - 390 job-ofc-p10-1.spec b0e863eadd6a3f9e895d2568a3ef748f650eb94eccd5027c0be74522b27192b8
   - 395 job-pair-pe-1.spec 508612311d765a056bb82d7390c0b191a4c23c30d776eed155ff3b19aced5f75
 - jobs 369 (hhd p10 try 1, spec job-hhd-p10-1.spec): a00cae098cb44bd3d32232980de3383c1ca6e8b21fd2bf398abef9ede50d2583. Jobs the specs above do not cover (box-side broker command line only): not saved.
+
+## Final ROWS (task 2068, records only; nothing run)
+- A: the pair manifests were corrected (per-call settings, pictures, voice, raw sound bound to each arm); ROWS note 61f14f1d7fccc366, report `fixmanifests-report.json`.
+- B: first+last with a voice, ours 0f426385c2fe, single clip: the voice adds about 0.73 s; picture encode about 0.19 s, voice load+pad+key at most 0.007 s, voice encode+transfer+normalise about 0.72 s by difference (a ceiling, no timers exist inside `encode_references`).
+- C: ours keeps all 4934 sink rows exact; the proxy (a1a797985f28, hvs job 418, keep=0) keeps 2918 exact and the 2016 picture rows sparse; no per-block receipt was saved; the 0.196 s per forward (1.18 s a clip) cannot be attributed from records, one same-job arm (reference rows exact vs sparse) would, not run.
+- D: proxy jobs 374 (578 of 2016) and 386 (615 of 2016) tripped on the second first+last clip (s42) after four text clips; index range, which picture and which forward are not recorded; cause not established; one job printing changed indices and trace state would settle it, not run.
+- ab-check: each bucket beside the earlier A/B of the same stage (task, saving per step); profiler overhead a bucket; a gap is reconciled or named: no profile bucket reported.
+- gap vs 8.0 s: 10 at once with his Sol settings, picture references 13.77 s (5.77 s over), first+last with a voice 13.32 s (5.32 s over); open cuts (estimated, unmeasured here): voice encode up to 0.72 s a clip, tree difference up to 1.18 s a clip; gap left about 4.9 s and 4.6 s.
+- sent: `ttp note --reply d891bd55d1ee8778` = note ad67d3911e86521e.
