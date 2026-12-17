@@ -224,7 +224,7 @@ Shrink:
 - (C, G) drop to the smallest pair with the same group-size flags. The real records become C=32, G=2.
 - Mask is `[1,G,32,span*32]`; RM gamma/beta are resized to match.
 
-Quasar risk: `ttnn.group_norm` welford TT_FATALs on Quasar, but this op runs the same `welford_groupnorm.cpp` with no Quasar guard.
+Quasar risk: this op runs `welford_groupnorm.cpp`, which has no Quasar fixes (`ttnn.group_norm` welford runs `welford_groupnorm_metal2.cpp` / `welford_groupnorm_sharded_v2.cpp`), and it has no Quasar guard.
 
 `_create_stats_buffer` only calls `gn_make_sizing` and `create_device_tensor`, so it has no kernel and is keyed `HOST_ONLY`. Its shrink applies the same (C, G) so it stays paired with the groupnorm call.
 

@@ -1175,8 +1175,8 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
     }
 
     // Unpack modes. The welford-fp32 aliases (and ex2pe, under the fp32 SFPU normalizer) unpack to DEST; every
-    // other Float32 DFB compute consumes
-    // keeps the default (unpack to SrcA/B), which Metal 2.0 requires to be stated under fp32 DEST.
+    // other Float32 DFB compute consumes keeps the default (unpack to SrcA/B), which Metal 2.0 requires to be
+    // stated under fp32 DEST.
     for (KernelSpec* compute : {&compute_sender_spec, &compute_receiver_spec}) {
         auto& compute_hw = std::get<ComputeHardwareConfig>(compute->hw_config);
         if (welford_fp32_alias) {
