@@ -282,7 +282,8 @@ bool use_relay_backward(
         dropout_probability == 0.0F,
         "scaled_dot_product_attention: relay backward does not support dropout, got dropout_probability={}",
         dropout_probability);
-    if (!autograd::any_requires_grad(query, key, value)) {
+    if (autograd::ctx().get_gradient_mode() == autograd::GradMode::DISABLED ||
+        !autograd::any_requires_grad(query, key, value)) {
         return false;
     }
     std::optional<std::string> reason;
@@ -314,12 +315,15 @@ void relay_backward(
     const ttnn::Tensor& grad_output,
     const ttnn::Tensor& attn_output,
     const ttnn::Tensor& intermediates) {
-    const auto [dL_dQ, dL_dK, dL_dV] = metal::relay_sdpa_bw(
+    auto [dL_dQ, dL_dK, dL_dV] = metal::relay_sdpa_bw(
         grad_output, attn_output, query->get_value(), key->get_value(), value->get_value(), intermediates);
     const auto dtype = query->get_value().dtype();
     query->add_grad(ttnn::typecast(dL_dQ, dtype));
+    dL_dQ.deallocate();
     key->add_grad(ttnn::typecast(dL_dK, dtype));
+    dL_dK.deallocate();
     value->add_grad(ttnn::typecast(dL_dV, dtype));
+    dL_dV.deallocate();
 }
 
 }  // namespace
@@ -405,11 +409,16 @@ autograd::TensorPtr scaled_dot_product_attention(
         if (use_relay) {
             if (!compute_grad_q || !compute_grad_k || !compute_grad_v) {
                 warn_relay_fallback_once("at least one of query, key, value has requires_grad=false");
-            } else if (!relay_grad_output_supported(grad_output, query->get_value())) {
-                warn_relay_fallback_once("grad_output is not bf16 interleaved TILE with tile-only padding");
-            } else {
+            } else if (relay_grad_output_supported(grad_output, query->get_value())) {
                 relay_backward(query, key, value, grad_output, attn_output, intermediates);
                 return;
+            } else if (
+                grad_output.storage_type() == ttnn::StorageType::DEVICE && grad_output.is_allocated() &&
+                grad_output.device() == query->get_value().device() &&
+                grad_output.dtype() == tt::tt_metal::DataType::BFLOAT16 &&
+                grad_output.layout() == tt::tt_metal::Layout::TILE &&
+                grad_output.logical_shape() == query->get_value().logical_shape()) {
+                warn_relay_fallback_once("grad_output is not interleaved with tile-only padding");
             }
         }
 

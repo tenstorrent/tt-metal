@@ -61,6 +61,12 @@ bool calltrace_ran_relay(const std::vector<std::string>& trace) {
     return std::find(trace.begin(), trace.end(), name) != trace.end();
 }
 
+std::vector<std::string> backward_calltrace_with_retain(const ttml::autograd::TensorPtr& out, bool retain_graph) {
+    ttnn::graph::ScopedGraphCapture capture(ttnn::graph::GraphProcessor::RunMode::NORMAL);
+    out->backward(retain_graph);
+    return ttnn::graph::extract_calltrace(capture.end_graph_capture());
+}
+
 struct BackwardResult {
     std::array<ttnn::Tensor, 3> grads;
     bool ran_relay = false;
@@ -119,10 +125,6 @@ void expect_relay_grads_are_the_ops_grads(const Inputs& in) {
 
 }  // namespace
 
-TEST_F(SdpaRelayAutogradTest, RelayGradsAreTheOpsGradsInTheInputDtype) {
-    expect_relay_grads_are_the_ops_grads(make_inputs(2U, 2U, 256U, 64U));
-}
-
 TEST_F(SdpaRelayAutogradTest, GroupedQueryRelayGradsAreTheOpsGrads) {
     expect_relay_grads_are_the_ops_grads(make_inputs(4U, 2U, 256U, 64U));
 }
@@ -134,10 +136,10 @@ TEST_F(SdpaRelayAutogradTest, AccumulatesGradientsAcrossRetainedGraphBackward) {
     auto q = create_tensor(in.q, true), k = create_tensor(in.k, true), v = create_tensor(in.v, true);
     auto out = ttml::ops::scaled_dot_product_attention(q, k, v, std::nullopt, 0.0F, std::nullopt, SDPABackward::Relay);
     out->set_grad(in.dout);
-    out->backward(/*retain_graph=*/true);
+    EXPECT_TRUE(calltrace_ran_relay(backward_calltrace_with_retain(out, /*retain_graph=*/true)));
     const HostGrads pass1 = to_host({q->get_grad(), k->get_grad(), v->get_grad()});
     out->set_grad(dout2);
-    out->backward(/*retain_graph=*/false);
+    EXPECT_TRUE(calltrace_ran_relay(backward_calltrace_with_retain(out, /*retain_graph=*/false)));
     const HostGrads acc = to_host({q->get_grad(), k->get_grad(), v->get_grad()});
     ttml::autograd::ctx().reset_graph();
     const HostGrads pass2 = to_host(autograd_grads_with_trace({in.q, in.k, in.v, dout2}, SDPABackward::Relay).grads);
@@ -167,6 +169,26 @@ TEST_F(SdpaRelayAutogradTest, FallsBackToDefaultWhenNoCoreLayoutFits) {
 TEST_F(SdpaRelayAutogradTest, FallsBackToDefaultOnUnsupportedInputs) {
     const Inputs in = make_inputs(1U, 1U, 256U, 64U);
     expect_bitwise_fallback(in, upload({1U, 1U, 256U, 64U}, 46U));  // gate
+
+    // Dv != Dqk falls back to default sdpa_bw.
+    const Inputs diff_vdim{
+        .q = in.q, .k = in.k, .v = upload({1U, 1U, 256U, 128U}, 51U), .dout = upload({1U, 1U, 256U, 128U}, 52U)};
+    EXPECT_TRUE(ttml::metal::relay_sdpa_bw_unsupported_reason(diff_vdim.q, diff_vdim.k, diff_vdim.v).has_value());
+    expect_bitwise_fallback(diff_vdim);
+
+    // All-frozen inputs skip relay cleanly without attaching a backward node or initializing grads.
+    {
+        auto q = ttml::autograd::create_tensor(in.q, false);
+        auto k = ttml::autograd::create_tensor(in.k, false);
+        auto v = ttml::autograd::create_tensor(in.v, false);
+        auto out =
+            ttml::ops::scaled_dot_product_attention(q, k, v, std::nullopt, 0.0F, std::nullopt, SDPABackward::Relay);
+        EXPECT_FALSE(out->get_requires_grad());
+        EXPECT_FALSE(q->is_grad_initialized());
+        EXPECT_FALSE(k->is_grad_initialized());
+        EXPECT_FALSE(v->is_grad_initialized());
+        ttml::autograd::ctx().reset_graph();
+    }
 
     Inputs sharded = in;
     sharded.dout = ttnn::interleaved_to_sharded(

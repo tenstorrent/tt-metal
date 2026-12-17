@@ -38,6 +38,15 @@ def _to_ag(arr: np.ndarray, requires_grad: bool = False):
     return t
 
 
+def _backward_ran_relay(out) -> bool:
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    try:
+        out.backward(False)
+    finally:
+        captured = ttnn.graph.end_graph_capture()
+    return any("RelaySDPABackwardDeviceOperation" in name for name in ttnn.graph.extract_calltrace(captured))
+
+
 def test_sdpa_backward_relay_matches_default_and_rejects_mask():
     rng = np.random.default_rng(42)
     q_np, k_np, v_np, dout_np = (rng.uniform(-1.0, 1.0, size=(1, 2, 256, 64)).astype(np.float32) for _ in range(4))
@@ -46,17 +55,19 @@ def test_sdpa_backward_relay_matches_default_and_rejects_mask():
         q, k, v, dout = _to_ag(q_np, True), _to_ag(k_np, True), _to_ag(v_np, True), _to_ag(dout_np)
         out = ttml.ops.attention.scaled_dot_product_attention(q, k, v, mask=None, backward=mode)
         out.set_grad(dout.get_value())
-        out.backward(False)
+        ran_relay = _backward_ran_relay(out)
         ttnn.synchronize_device(ttml.autograd.AutoContext.get_instance().get_device())
         res = tuple(
             t.to_numpy().astype(np.float64)
             for t in (out, q.get_grad_tensor(), k.get_grad_tensor(), v.get_grad_tensor())
         )
         ttml.autograd.AutoContext.get_instance().reset_graph()
-        return res
+        return res, ran_relay
 
-    def_res = _run(ttml.ops.attention.SDPABackward.Default)
-    rel_res = _run(ttml.ops.attention.SDPABackward.Relay)
+    def_res, def_ran = _run(ttml.ops.attention.SDPABackward.Default)
+    rel_res, rel_ran = _run(ttml.ops.attention.SDPABackward.Relay)
+    assert not def_ran
+    assert rel_ran
     np.testing.assert_array_equal(rel_res[0], def_res[0])
     for name, rel, ref in zip(("dQ", "dK", "dV"), rel_res[1:], def_res[1:]):
         rel_l2 = np.linalg.norm(rel - ref) / np.linalg.norm(ref)
@@ -96,7 +107,7 @@ def test_llama_config_sdpa_backward_relay_matches_default():
         logits = model(tokens, None)
         dlogits = _to_ag(np.linspace(-0.5, 0.5, int(np.prod(logits.shape())), dtype=np.float32).reshape(logits.shape()))
         logits.set_grad(dlogits.get_value())
-        logits.backward(False)
+        ran_relay = _backward_ran_relay(logits)
         ttnn.synchronize_device(ttml.autograd.AutoContext.get_instance().get_device())
         out = logits.to_numpy().astype(np.float64)
         grads = {
@@ -105,17 +116,24 @@ def test_llama_config_sdpa_backward_relay_matches_default():
             if p.is_grad_initialized()
         }
         ttml.autograd.AutoContext.get_instance().reset_graph()
-        return out, grads
+        return out, grads, ran_relay
 
-    def_logits, def_grads = _run_llama(ttml.ops.attention.SDPABackward.Default)
-    rel_logits, rel_grads = _run_llama(ttml.ops.attention.SDPABackward.Relay)
+    def_logits, def_grads, def_ran = _run_llama(ttml.ops.attention.SDPABackward.Default)
+    rel_logits, rel_grads, rel_ran = _run_llama(ttml.ops.attention.SDPABackward.Relay)
+    assert not def_ran
+    assert rel_ran
     np.testing.assert_array_equal(rel_logits, def_logits)
+    assert def_grads
     assert set(rel_grads) == set(def_grads)
     for name, ref in def_grads.items():
+        got = rel_grads[name]
+        assert np.all(np.isfinite(ref)) and np.all(np.isfinite(got)), f"{name} has non-finite gradients"
         denom = np.linalg.norm(ref)
-        if denom > 0.0:
-            rel_l2 = np.linalg.norm(rel_grads[name] - ref) / denom
+        if denom == 0.0:
+            np.testing.assert_array_equal(got, ref)
+        else:
+            rel_l2 = np.linalg.norm(got - ref) / denom
             assert np.isfinite(rel_l2) and rel_l2 < 2e-2, f"{name} rel_l2={rel_l2}"
 
     with pytest.raises(ValueError, match="use_composite_sdpa"):
-        Llama(LlamaConfig(**base_kw, use_composite_sdpa=True, sdpa_backward=ttml.ops.attention.SDPABackward.Relay))
+        LlamaConfig(**base_kw, use_composite_sdpa=True, sdpa_backward=ttml.ops.attention.SDPABackward.Relay)

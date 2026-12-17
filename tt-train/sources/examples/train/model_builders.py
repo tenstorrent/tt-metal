@@ -391,6 +391,8 @@ def parse_model_config(yaml_config: dict) -> ModelConfig:
     adapter = MODEL_ADAPTERS.get(cfg.model_type)
     if adapter is None:
         raise ValueError(f"Unsupported model type: {cfg.model_type}")
+    if "sdpa_backward" in transformer_config and cfg.model_type != "llama":
+        raise ValueError(f"sdpa_backward is only supported for model_type=llama, got {cfg.model_type!r}")
     cfg.spec = adapter.parse(transformer_config)
     return cfg
 

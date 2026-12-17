@@ -72,7 +72,8 @@ class LlamaConfig:
     ``(B, 1, S, S)``. The KV-cache forward picks its SDPA from the mask shape.
 
     ``sdpa_backward`` selects the fused SDPA backward kernel (``Default`` or ``Relay``,
-    Blackhole-only). Incompatible with ``use_composite_sdpa`` and context parallelism.
+    Blackhole-only, causal-only with ``mask=None`` — explicit masks raise). Incompatible with
+    ``use_composite_sdpa`` and context parallelism.
 
     Context parallelism follows the parallelism context: turn CP on before the model is built, since the RoPE tables
     and the attention op are chosen then, and train at ``max_position_embeddings``.
@@ -129,6 +130,8 @@ class LlamaConfig:
                 "Number of attention heads must be divisible by the number of key/value heads. "
                 f"Provided num_attention_heads={self.num_attention_heads}, num_key_value_heads={self.num_key_value_heads}"
             )
+        if self.use_composite_sdpa and self.sdpa_backward != ttml.ops.attention.SDPABackward.Default:
+            raise ValueError("sdpa_backward=Relay is not supported with use_composite_sdpa")
         if self.tp_strategy.tensor_parallel:
             if (
                 self.weight_tying == WeightTyingType.Enabled

@@ -25,7 +25,7 @@ _TRAIN_EXAMPLE_DIR = os.path.realpath(
 if _TRAIN_EXAMPLE_DIR in sys.path:
     sys.path.remove(_TRAIN_EXAMPLE_DIR)
 sys.path.insert(0, _TRAIN_EXAMPLE_DIR)
-for _name in ("train", "callbacks"):
+for _name in ("train", "callbacks", "cli", "model_builders"):
     _cached = sys.modules.get(_name)
     if _cached is not None and not os.path.realpath(getattr(_cached, "__file__", "") or "").startswith(
         _TRAIN_EXAMPLE_DIR
@@ -33,11 +33,14 @@ for _name in ("train", "callbacks"):
         del sys.modules[_name]
 
 from callbacks import EpochCallback  # noqa: E402
-from model_builders import LlamaSpec, parse_model_config  # noqa: E402
+from cli import _build_parser  # noqa: E402
+import model_builders  # noqa: E402
+from model_builders import LlamaSpec, _build_llama, parse_model_config  # noqa: E402
 from ttml.datasets import causal_lm_cp_collate_fn  # noqa: E402
 from train import (  # noqa: E402
     DeviceConfig,
     TrainingConfig,
+    _apply_sdpa_backward_override,
     build_collate,
     build_lr_lambda,
     init_context_parallel,
@@ -238,3 +241,65 @@ def test_parse_model_config_sdpa_backward_and_example_yaml():
     # Checkpoint headers pickle ModelConfig, so the nanobind enum must round-trip cleanly.
     restored = pickle.loads(pickle.dumps(relay_cfg))
     assert restored.spec.sdpa_backward == ttml.ops.attention.SDPABackward.Relay
+
+    # Training example YAML resolves its model_config and selects relay backward.
+    tt_train_root = Path(__file__).resolve().parents[2]
+    train_yaml_path = tt_train_root / "configs" / "training_configs" / "training_shakespeare_tinyllama_char_relay.yaml"
+    with open(train_yaml_path, "r") as f:
+        train_cfg = TrainingConfig(yaml.safe_load(f))
+    with open(tt_train_root / train_cfg.model_config, "r") as f:
+        linked_model_cfg = parse_model_config(yaml.safe_load(f))
+    assert isinstance(linked_model_cfg.spec, LlamaSpec)
+    assert linked_model_cfg.spec.sdpa_backward == ttml.ops.attention.SDPABackward.Relay
+
+    with pytest.raises(ValueError, match="model_type=llama"):
+        parse_model_config({"transformer_config": {"model_type": "gpt2", "sdpa_backward": "relay"}})
+
+
+def test_sdpa_backward_cli_and_builder_wiring(monkeypatch):
+    parsed = _build_parser().parse_args(["--sdpa-backward", "relay"])
+    assert parsed.sdpa_backward == "relay"
+
+    llama_cfg = parse_model_config({"transformer_config": {"model_type": "llama", "vocab_size": 64}})
+    _apply_sdpa_backward_override(llama_cfg, "relay")
+    assert llama_cfg.spec.sdpa_backward == ttml.ops.attention.SDPABackward.Relay
+
+    captured = {}
+    monkeypatch.setattr(model_builders, "Llama", lambda cfg: captured.setdefault("cfg", cfg))
+    _build_llama(llama_cfg, ttml.parallel.TPStrategy.NONE)
+    assert captured["cfg"].sdpa_backward == ttml.ops.attention.SDPABackward.Relay
+
+    with pytest.raises(SystemExit, match="Unknown sdpa_backward"):
+        _apply_sdpa_backward_override(llama_cfg, "bogus")
+
+    gpt2_cfg = parse_model_config({"transformer_config": {"model_type": "gpt2"}})
+    with pytest.raises(SystemExit, match="model_type=llama"):
+        _apply_sdpa_backward_override(gpt2_cfg, "relay")
+
+
+def test_sdpa_backward_rejects_composite_and_context_parallel(monkeypatch):
+    from ttml.models.llama import LlamaConfig
+    import ttml.models.llama.gqattn as gqattn
+
+    with pytest.raises(ValueError, match="use_composite_sdpa"):
+        LlamaConfig(
+            hidden_size=128,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            vocab_size=64,
+            max_position_embeddings=256,
+            use_composite_sdpa=True,
+            sdpa_backward=ttml.ops.attention.SDPABackward.Relay,
+        )
+
+    monkeypatch.setattr(gqattn, "context_parallel_axis", lambda: "cp")
+    with pytest.raises(ValueError, match="context parallelism"):
+        gqattn.GroupedQueryAttention(
+            embedding_size=128,
+            num_heads=2,
+            num_groups=1,
+            dropout=0.0,
+            rope_params=None,
+            sdpa_backward=ttml.ops.attention.SDPABackward.Relay,
+        )
