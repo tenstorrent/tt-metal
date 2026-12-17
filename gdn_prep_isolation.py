@@ -88,9 +88,12 @@ def main():
     print("ISOLATION OK", flush=True)
     sys.stdout.flush()
     sys.stderr.flush()
-    # Both arms leave the same way, so the two are comparable: the data is already on disk, and
-    # skipping teardown keeps a hung core from costing us the measurement.
-    os._exit(0)
+    if os.environ.get("GDN_SKIP_CLOSE") == "1":
+        # Only the arm that hangs at teardown leaves this way. The measurement is already on disk,
+        # flushed per shape above. The base arm closes properly, because leaving a command queue open
+        # puts the next arm's device open through cq_backing.
+        os._exit(0)
+    ttnn.close_device(device)
 
 
 if __name__ == "__main__":
