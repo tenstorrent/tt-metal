@@ -256,16 +256,23 @@ double pack_sub_cycles(int64_t tiles, bool dst16);
 // constants; default "0", the earlier ones (MEAS_cp s10, the [NM] 60): the stamped ones moved QB2 picks 1-3 % slower on
 // device (exabox 290810, DESIGN §2.48 FIT2 piece 11, §4 FIT2-2), so they stay an A / B arm until the 2D block model
 // that reads them is right
+// FIT2 piece 13: the 1-tile FASTBLK block at its stamped 95 by default (2D_CBLK unset / "0"): alone it moves two picks,
+// both measured faster (Galaxy tra_m128_k4096 prep 1 x 1 -> 1 x 3 pad, exabox 290811: 25.881 -> 25.766 us; QB2
+// trb_m1024 in place 1 x 1 pcn 5 -> 1 x 3 pcn 6, 290810 d0: 155.23 -> 154.57); "old" prices it at MEAS_cp s10's 60 too
 bool cblk_measured() { return debug::get_or("2D_CBLK", "0") == "1"; }
+double cblk_fb1() { return debug::get_or("2D_CBLK", "0") == "old" ? C::C_BLK_FB_1_OLD : C::C_BLK_FB_1; }
 double rem_switch() { return cblk_measured() ? C::C_REM_SWITCH : C::C_REM_SWITCH_OLD; }
 // the least FASTBLK block over subblock sizes (the lower bounds' c_blk)
-double cblk_fb_min() { return cblk_measured() ? std::min({C::C_BLK_FB_1, C::C_BLK_FB_2, C::C_BLK_FB_3, C::C_BLK_FB_4}) : C::C_BLK_FB_1_OLD; }
+double cblk_fb_min() {
+    return cblk_measured() ? std::min({C::C_BLK_FB_1, C::C_BLK_FB_2, C::C_BLK_FB_3, C::C_BLK_FB_4})
+                           : std::min({cblk_fb1(), C::C_BLK_FB_2_OLD, C::C_BLK_FB_4_OLD});
+}
 
 double c_blk(int64_t tiles_per_sub, int64_t nb, bool power = false) {
     const int64_t t = std::max<int64_t>(1, std::min<int64_t>(4, tiles_per_sub));
     if (nb > 2 && !power) {  // FASTBLK (FB_POWER_SAME: the power path keeps the base cycles)
         if (!cblk_measured()) {
-            return t == 1 ? C::C_BLK_FB_1_OLD : (t == 2 ? C::C_BLK_FB_2_OLD : (t == 3 ? (C::C_BLK_FB_2_OLD + C::C_BLK_FB_4_OLD) / 2 : C::C_BLK_FB_4_OLD));
+            return t == 1 ? cblk_fb1() : (t == 2 ? C::C_BLK_FB_2_OLD : (t == 3 ? (C::C_BLK_FB_2_OLD + C::C_BLK_FB_4_OLD) / 2 : C::C_BLK_FB_4_OLD));
         }
         return t == 1 ? C::C_BLK_FB_1 : (t == 2 ? C::C_BLK_FB_2 : (t == 3 ? C::C_BLK_FB_3 : C::C_BLK_FB_4));
     }
