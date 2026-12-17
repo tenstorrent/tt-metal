@@ -267,8 +267,10 @@ def test_twiddle_generator_matches_butterfly_math():
                     X[lo], X[lo + S], X[lo + 2 * S], X[lo + 3 * S],
                     w_half[k], w_quarter[k], w_q_nj[k],
                 )
-                X[lo] = a2; X[lo + S] = b2
-                X[lo + 2 * S] = c2; X[lo + 3 * S] = d2
+                X[lo] = a2
+                X[lo + S] = b2
+                X[lo + 2 * S] = c2
+                X[lo + 3 * S] = d2
     y_precomp = X
 
     err = np.max(np.abs(y_precomp - y_ref))
