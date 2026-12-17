@@ -64,6 +64,19 @@ def roll(tensor, shifts, dims):
     return result
 
 
+# Window counts whose qkv and proj matmuls take a height-sharded input, mapped to the padded window count
+# the shard plan was laid out for (stage 1: 361 windows, stage 2: 100 windows).
+HEIGHT_SHARDED_WINDOWS = {361: 384, 100: 128}
+
+
+def largest_divisor_at_most(n, limit):
+    """Largest divisor of ``n`` that is at most ``limit``."""
+    for d in range(min(n, limit), 0, -1):
+        if n % d == 0:
+            return d
+    return 1
+
+
 class TtShiftedWindowAttention(nn.Module):
     def __init__(
         self,
@@ -88,6 +101,25 @@ class TtShiftedWindowAttention(nn.Module):
         self.num_heads = num_heads
         self.attn_mask = attn_mask
         self.core_grid = self.device.compute_with_storage_grid_size()
+
+    def _height_sharded_config(self, padded_windows, channels):
+        """Height-shard ``padded_windows`` windows over as many cores as divide its tile rows evenly.
+
+        Each shard must hold whole tiles, so the core count is the largest divisor of the tile-row
+        count that fits the device grid: 64 for both stages on an 8x8 grid, 96 and 64 on Blackhole's
+        11x10, fewer on a reduced grid.
+        """
+        shape = align_shape_to_tile([1, padded_windows, self.window_size[0] * self.window_size[1], channels])
+        tile_rows = shape[1] * shape[2] // ttnn.TILE_SIZE
+        num_cores = largest_divisor_at_most(tile_rows, self.core_grid.x * self.core_grid.y)
+        cores = ttnn.num_cores_to_corerangeset(num_cores, self.core_grid, row_wise=True)
+        return ttnn.create_sharded_memory_config_(
+            shape=shape,
+            core_grid=cores,
+            strategy=ttnn.ShardStrategy.HEIGHT,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=False,
+        )
 
     def forward(self, input_tensor):
         relative_position_bias = self.parameters[
@@ -141,46 +173,10 @@ class TtShiftedWindowAttention(nn.Module):
         qkv_bias = self.parameters.qkv.bias
 
         input_tensor = ttnn.to_layout(input_tensor, ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
-        if input_tensor.shape[0] == 361:
-            shape = align_shape_to_tile([1, 384, 49, 96])
-            mem_config = ttnn.create_sharded_memory_config_(
-                shape=shape,
-                core_grid=ttnn.CoreGrid(y=self.core_grid.y, x=self.core_grid.x),
-                strategy=ttnn.ShardStrategy.HEIGHT,
-                orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                use_height_and_width_as_shard_shape=False,
-            )
-
+        if input_tensor.shape[0] in HEIGHT_SHARDED_WINDOWS:
             input_tensor = ttnn.unsqueeze(input_tensor, dim=0)
-            input_tensor = ttnn.interleaved_to_sharded(input_tensor, mem_config)
-        elif input_tensor.shape[0] == 100:
-            shape = align_shape_to_tile([1, 128, 49, 192])
-            mem_config = ttnn.create_sharded_memory_config_(
-                shape=shape,
-                core_grid=ttnn.CoreGrid(y=self.core_grid.y, x=self.core_grid.x),
-                strategy=ttnn.ShardStrategy.HEIGHT,
-                orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                use_height_and_width_as_shard_shape=False,
-            )
-            input_tensor = ttnn.unsqueeze(input_tensor, dim=0)
-            input_tensor = ttnn.interleaved_to_sharded(input_tensor, mem_config)
-        elif input_tensor.shape[0] == 25:
-            shape = align_shape_to_tile([1, 32, 49, 384])
-            mem_config = ttnn.create_sharded_memory_config_(
-                shape=shape,
-                core_grid=ttnn.CoreGrid(y=self.core_grid.y, x=self.core_grid.x),
-                strategy=ttnn.ShardStrategy.HEIGHT,
-                orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                use_height_and_width_as_shard_shape=False,
-            )
-        elif input_tensor.shape[0] == 9:
-            shape = align_shape_to_tile([1, 9, 49, 768])
-            mem_config = ttnn.create_sharded_memory_config_(
-                shape=shape,
-                core_grid=ttnn.CoreGrid(y=self.core_grid.y, x=self.core_grid.x),
-                strategy=ttnn.ShardStrategy.HEIGHT,
-                orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                use_height_and_width_as_shard_shape=False,
+            input_tensor = ttnn.interleaved_to_sharded(
+                input_tensor, self._height_sharded_config(HEIGHT_SHARDED_WINDOWS[input_tensor.shape[1]], C)
             )
         qkv = ttnn.linear(
             input_tensor,
@@ -251,45 +247,10 @@ class TtShiftedWindowAttention(nn.Module):
         proj_bias = self.parameters.proj.bias
 
         input_tensor = ttnn.to_layout(input_tensor, ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
-        if input_tensor.shape[0] == 361:
-            shape = align_shape_to_tile([1, 384, 49, 96])
-            mem_config = ttnn.create_sharded_memory_config_(
-                shape=shape,
-                core_grid=ttnn.CoreGrid(y=self.core_grid.y, x=self.core_grid.x),
-                strategy=ttnn.ShardStrategy.HEIGHT,
-                orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                use_height_and_width_as_shard_shape=False,
-            )
+        if input_tensor.shape[0] in HEIGHT_SHARDED_WINDOWS:
             input_tensor = ttnn.unsqueeze(input_tensor, dim=0)
-            input_tensor = ttnn.interleaved_to_sharded(input_tensor, mem_config)
-        elif input_tensor.shape[0] == 100:
-            shape = align_shape_to_tile([1, 128, 49, 192])
-            mem_config = ttnn.create_sharded_memory_config_(
-                shape=shape,
-                core_grid=ttnn.CoreGrid(y=self.core_grid.y, x=self.core_grid.x),
-                strategy=ttnn.ShardStrategy.HEIGHT,
-                orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                use_height_and_width_as_shard_shape=False,
-            )
-            input_tensor = ttnn.unsqueeze(input_tensor, dim=0)
-            input_tensor = ttnn.interleaved_to_sharded(input_tensor, mem_config)
-        elif input_tensor.shape[0] == 25:
-            shape = align_shape_to_tile([1, 32, 49, 384])
-            mem_config = ttnn.create_sharded_memory_config_(
-                shape=shape,
-                core_grid=ttnn.CoreGrid(y=self.core_grid.y, x=self.core_grid.x),
-                strategy=ttnn.ShardStrategy.HEIGHT,
-                orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                use_height_and_width_as_shard_shape=False,
-            )
-        elif input_tensor.shape[0] == 9:
-            shape = align_shape_to_tile([1, 9, 49, 768])
-            mem_config = ttnn.create_sharded_memory_config_(
-                shape=shape,
-                core_grid=ttnn.CoreGrid(y=self.core_grid.y, x=self.core_grid.x),
-                strategy=ttnn.ShardStrategy.HEIGHT,
-                orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                use_height_and_width_as_shard_shape=False,
+            input_tensor = ttnn.interleaved_to_sharded(
+                input_tensor, self._height_sharded_config(HEIGHT_SHARDED_WINDOWS[input_tensor.shape[1]], C)
             )
         output_tensor = ttnn.linear(
             input_tensor,
