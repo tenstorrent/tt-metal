@@ -34,6 +34,10 @@ constexpr uint32_t FP32_TILE_BYTES = TILE * TILE * 4;
 // once, so the larger the units the fewer weight bytes per call (the DRAM reads pace the op).
 constexpr uint32_t MAX_UNIT_TILES = 32;
 constexpr uint32_t L1_MARGIN = 16 * 1024;
+// L1 left (at the top) for other ops' long-lived L1 buffers (global semaphores, counters): the circular buffers are
+// planned for the L1 above the allocator's base less this, a fixed budget, so the program (and its hash) does not
+// depend on what else is allocated in L1 at the call; every launch checks the buffers fit what is free then.
+constexpr uint32_t L1_RESERVE = 32 * 1024;
 // Cores per team (kernels/expert_team.hpp): only a team's leader reads the weights from DRAM, the other members read
 // them from its L1, so the weight bytes per call fall by about this factor. Teams pay off where the weight reads pace
 // the op: 2 KB (bf16) weight tiles, not bfloat8_b's (MAGI-2's experts at 14,528 rows a device: bf16 4.56 -> 3.87 ms
@@ -66,6 +70,56 @@ uint32_t queue_bytes(uint32_t num_cores) { return tt::round_up(2 * num_cores * Q
 uint32_t row_ids_bytes(uint32_t unit_tiles) { return tt::round_up(unit_tiles * TILE * 4 + 128, 64); }
 
 }  // namespace
+
+namespace {
+
+struct UnitPlan {
+    uint32_t unit_tiles = 0;
+    uint64_t cb_bytes = 0;
+    uint64_t budget = 0;
+};
+
+// The largest unit (row tiles per weight pass, up to MAX_UNIT_TILES) whose circular buffers fit the pinned budget.
+UnitPlan plan_units(const PerCoreRoutedExpertFfnInputs& t) {
+    auto* device = t.x.device();
+    const auto& gate_shape = t.gate_proj.padded_shape();
+    const uint32_t num_experts = gate_shape[0];
+    const uint32_t d_tiles = gate_shape[-2] / TILE;
+    const uint32_t block_tiles = gate_shape[3] / TILE;
+    const uint32_t num_global_experts = t.counts.logical_shape()[-1];
+    const uint32_t weight_tile_bytes =
+        tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(t.gate_proj.dtype()));
+    const uint32_t routing_bytes = 6 * tt::round_up(std::max(num_global_experts, num_experts) * 4, 64) + 256;
+    const auto grid = device->compute_with_storage_grid_size();
+    const uint32_t num_cores = grid.x * grid.y;
+    const auto footprint = [&](uint32_t unit_tiles) -> uint64_t {
+        const uint32_t plan_bytes = 2 * UNIT_PAGES * UNIT_PAGE_BYTES;
+        return std::max(2u, unit_tiles) * uint64_t{d_tiles} * BF16_TILE_BYTES  // x rows, a whole unit
+               + 2ull * 2 * block_tiles * d_tiles * weight_tile_bytes          // gate / up, two blocks
+               + 2ull * block_tiles * d_tiles * weight_tile_bytes              // down, two blocks
+               + 1ull * unit_tiles * d_tiles * BF16_TILE_BYTES                 // x tiles
+               + 1ull * unit_tiles * block_tiles * BF16_TILE_BYTES             // hidden
+               + 1ull * unit_tiles * d_tiles * FP32_TILE_BYTES                 // partials
+               + 2ull * d_tiles * BF16_TILE_BYTES                              // output rows
+               + plan_bytes + routing_bytes + row_ids_bytes(unit_tiles) + queue_bytes(num_cores);
+    };
+    const uint32_t base = device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    const uint32_t size = device->l1_size_per_core();
+    UnitPlan plan;
+    plan.budget = size > base + L1_RESERVE + L1_MARGIN ? size - base - L1_RESERVE - L1_MARGIN : 0;
+    plan.unit_tiles = MAX_UNIT_TILES;
+    while (plan.unit_tiles > 0 && footprint(plan.unit_tiles) > plan.budget) {
+        --plan.unit_tiles;
+    }
+    plan.cb_bytes = plan.unit_tiles > 0 ? footprint(plan.unit_tiles) : 0;
+    return plan;
+}
+
+}  // namespace
+
+uint32_t PerCoreRoutedExpertFfnProgramFactory::cb_bytes(const PerCoreRoutedExpertFfnInputs& t) {
+    return static_cast<uint32_t>(plan_units(t).cb_bytes);
+}
 
 uint32_t PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(const PerCoreRoutedExpertFfnInputs& t) {
     auto* device = t.x.device();
@@ -111,24 +165,10 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const uint32_t team_size = num_cores > TEAM_SIZE && weight_tile_bytes >= BF16_TILE_BYTES ? TEAM_SIZE : 1;
     const uint32_t num_teams = num_cores > 1 ? (num_cores - 1) / team_size : 1;
 
-    // Row tiles per unit: the most (up to MAX_UNIT_TILES) whose circular buffers fit in L1.
-    const auto footprint = [&](uint32_t unit_tiles) -> uint64_t {
-        const uint32_t plan_bytes = 2 * UNIT_PAGES * UNIT_PAGE_BYTES;
-        return std::max(2u, unit_tiles) * uint64_t{d_tiles} * BF16_TILE_BYTES  // x rows, a whole unit
-               + 2ull * 2 * block_tiles * d_tiles * weight_tile_bytes  // gate / up, two blocks
-               + 2ull * block_tiles * d_tiles * weight_tile_bytes      // down, two blocks
-               + 1ull * unit_tiles * d_tiles * BF16_TILE_BYTES         // x tiles
-               + 1ull * unit_tiles * block_tiles * BF16_TILE_BYTES     // hidden
-               + 1ull * unit_tiles * d_tiles * FP32_TILE_BYTES         // partials
-               + 2ull * d_tiles * BF16_TILE_BYTES                      // output rows
-               + plan_bytes + routing_bytes + row_ids_bytes(unit_tiles) + queue_bytes(num_cores);
-    };
-    const uint32_t l1_free = l1_free_bytes(t);
-    const uint64_t l1_budget = l1_free > L1_MARGIN ? l1_free - L1_MARGIN : 0;
-    uint32_t unit_tiles = MAX_UNIT_TILES;
-    while (unit_tiles > 0 && footprint(unit_tiles) > l1_budget) {
-        --unit_tiles;
-    }
+    // Row tiles per unit: the most (up to MAX_UNIT_TILES) whose circular buffers fit the pinned L1 budget.
+    const UnitPlan plan = plan_units(t);
+    const uint32_t unit_tiles = plan.unit_tiles;
+    const uint64_t l1_budget = plan.budget;
     TT_FATAL(
         unit_tiles > 0,
         "per_core_routed_expert_moe: one expert's blocks (d {}, hidden block {} tiles) do not fit in a core's L1 ({} "

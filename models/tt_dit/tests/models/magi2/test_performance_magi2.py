@@ -357,7 +357,9 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
         out_dir = output_dir(tmp_path, f"full_{tag}_{clip}")
         write_video(frames, result["fps"], out_dir, result["audio"], result["audio_sample_rate"])
         mean = check_frames(frames, out_dir, prompt)
-        f0 = first_frame_pcc(frames, images["<Figure 1>"], pipe) if n_images and mode != "refmax" else None
+        # the first frame copies <Figure 1> where it has the frame's shape: a 16:9 "original" image (not a square one)
+        copies = n_images and mode != "refmax" and ref_image_type == "original"
+        f0 = first_frame_pcc(frames, images["<Figure 1>"], pipe) if copies else None
         stages = sum(timings.get(k, 0.0) for k in STAGE_KEYS) + sum(
             v for k, v in timings.items() if k.endswith("_load_s")
         )

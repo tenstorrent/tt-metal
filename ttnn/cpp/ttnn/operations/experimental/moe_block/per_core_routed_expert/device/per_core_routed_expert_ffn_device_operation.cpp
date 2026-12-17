@@ -19,6 +19,18 @@ namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 namespace {
 
 // The reader reads each routing vector as page 0 of a row-major tensor: one row holding every entry.
+// The circular buffers (sized from the pinned budget) must fit the L1 free at this launch.
+void validate_l1(const PerCoreRoutedExpertFfnInputs& t) {
+    const uint32_t cbs = PerCoreRoutedExpertFfnProgramFactory::cb_bytes(t);
+    const uint32_t free = PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(t);
+    TT_FATAL(
+        cbs <= free,
+        "per_core_routed_expert_moe: its circular buffers need {} B of L1, {} B are free below the live L1 buffers "
+        "(more than the op's L1_RESERVE is allocated in L1)",
+        cbs,
+        free);
+}
+
 void validate_vector(const char* name, const ttnn::Tensor& v) {
     TT_FATAL(v.storage_type() == ttnn::StorageType::DEVICE, "{} must be on device", name);
     TT_FATAL(v.dtype() == tt::tt_metal::DataType::UINT32, "{} must be UINT32, got {}", name, v.dtype());
@@ -120,15 +132,18 @@ void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
         t.global_expert_idx_table.logical_shape()[-1],
         num_experts);
     TT_FATAL(op.max_rows_per_expert > 0, "max_dispatched_tokens_per_expert must be > 0");
+    validate_l1(t);
 }
 
 void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_hit(
-    const operation_attributes_t&, const tensor_args_t&) {}
+    const operation_attributes_t&, const tensor_args_t& t) {
+    validate_l1(t);
+}
 
 ttsl::hash::hash_t PerCoreRoutedExpertFfnDeviceOperation::compute_program_hash(
     const operation_attributes_t& op, const tensor_args_t& t) {
-    return tt::tt_metal::operation::hash_operation<PerCoreRoutedExpertFfnDeviceOperation>(
-        op, t, PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(t));
+    // the circular buffers come from a pinned L1 budget (a device constant): no live allocator state in the hash
+    return tt::tt_metal::operation::hash_operation<PerCoreRoutedExpertFfnDeviceOperation>(op, t);
 }
 
 PerCoreRoutedExpertFfnDeviceOperation::spec_return_value_t PerCoreRoutedExpertFfnDeviceOperation::compute_output_specs(
