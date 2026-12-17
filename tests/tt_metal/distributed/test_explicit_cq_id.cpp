@@ -226,6 +226,8 @@ TEST_F(ExplicitCqTest, DeprecatedThreadLocalSelectionStillHonoredWhenIdOmitted) 
     EXPECT_EQ(GetCurrentCommandQueueIdForThread(), 1);
     EXPECT_EQ(mesh_device->mesh_command_queue().id(), 1);
     EXPECT_EQ(mesh_device->mesh_command_queue(0).id(), 0);  // explicit id wins
+    EXPECT_EQ(mesh_device->mesh_command_queue(std::nullopt).id(), 1);
+    EXPECT_EQ(mesh_device->mesh_command_queue(std::optional<uint8_t>{0}).id(), 0);
     EXPECT_EQ(PopCurrentCommandQueueIdForThread(), 1);
 
     EXPECT_EQ(mesh_device->mesh_command_queue().id(), 0);
@@ -247,9 +249,9 @@ TEST_F(ExplicitCqTest, GlobalCircularBufferByCqId) {
 TEST_F(ExplicitCqTest, InspectorTraceIdByCqId) {
     auto mesh_device = get_mesh_device();
 
-    EXPECT_FALSE(experimental::inspector::GetCurrentMeshTraceId(mesh_device.get(), /*cq_id=*/0).has_value());
-    EXPECT_FALSE(experimental::inspector::GetCurrentMeshTraceId(mesh_device.get(), /*cq_id=*/1).has_value());
-    EXPECT_ANY_THROW(experimental::inspector::GetCurrentMeshTraceId(mesh_device.get(), kOutOfRangeCqId));
+    EXPECT_FALSE(experimental::inspector::GetCurrentMeshTraceId(*mesh_device, /*cq_id=*/0).has_value());
+    EXPECT_FALSE(experimental::inspector::GetCurrentMeshTraceId(*mesh_device, /*cq_id=*/1).has_value());
+    EXPECT_ANY_THROW(experimental::inspector::GetCurrentMeshTraceId(*mesh_device, kOutOfRangeCqId));
 }
 
 }  // namespace

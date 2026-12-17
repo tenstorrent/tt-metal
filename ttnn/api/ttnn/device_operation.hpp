@@ -161,9 +161,7 @@ auto get_operation_name(const typename device_operation_t::operation_attributes_
     }
 }
 
-// GCC 12 has a bug that causes a segfault when using reflection to log tensors in debug mode.
-// If building with clang, allow this to be compiled
-#if !defined(NDEBUG) && defined(__clang__)
+#if !defined(NDEBUG)
 
 template <typename device_operation_t>
 inline void log_operation(
@@ -209,7 +207,7 @@ inline void log_operation(
 
 // Records `workload` into the calling thread's TTNN CommandListBuilder, with the op-owned tensors and GlobalSemaphores
 // of a spec-adapter workload. With binds pushed and a spec-adapter workload, first collects each program's stored
-// CmdListBindings and the tensors this call binds.
+// CmdListBindings and the tensors and pipes this call binds.
 template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t>
 [[gnu::noinline]] void record_mesh_workload(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
@@ -242,13 +240,19 @@ template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t>
         if (!sv.cmd_list_bindings) {
             continue;
         }
-        CmdListProgramBindings& entry = programs.emplace_back(
-            CmdListProgramBindings{.program = &program, .bindings = sv.cmd_list_bindings.get(), .bound_tensors = {}});
+        CmdListProgramBindings& entry = programs.emplace_back(CmdListProgramBindings{
+            .program = &program, .bindings = sv.cmd_list_bindings.get(), .bound_tensors = {}, .bound_pipes = {}});
         for (const auto& binding : sv.bindings) {
             entry.bound_tensors.emplace_back(
                 binding.tensor_parameter_name,
                 &mesh_device_operation_t::SpecBindingSupport::bound_mesh_tensor(
                     sv, io_mesh_tensors, binding.tensor_idx));
+        }
+        if constexpr (mesh_device_operation_t::SpecBindingSupport::attrs_hold_prefetcher_pipes) {
+            for (const auto& binding : sv.pipe_bindings) {
+                entry.bound_pipes.emplace_back(
+                    binding.pipe_parameter_name, operation_attributes.prefetcher_pipes.at(binding.pipe_idx).get());
+            }
         }
     }
     record_to_command_list(operation_name, mesh_device, workload, programs, op_owned_resources);
@@ -273,11 +277,11 @@ void enqueue_mesh_workload(
     const auto cq_id = ttnn::core::get_current_command_queue_id_for_thread();
 
     // Inspector: emit debug entry with tensor parameters
-    if (tt::tt_metal::experimental::inspector::IsEnabled()) {
+    if (tt::tt_metal::experimental::inspector::IsEnabled(*mesh_device)) {
         auto operation_name = get_operation_name<mesh_device_operation_t>(operation_attributes);
 
         std::vector<tt::tt_metal::TensorSpec> spec_copies;
-        if (tt::tt_metal::experimental::inspector::ShouldCaptureTensorSpecs()) {
+        if (tt::tt_metal::experimental::inspector::ShouldCaptureTensorSpecs(*mesh_device)) {
             size_t specs_count = ttsl::reflection::count_object_of_type<Tensor>(tensor_args);
             spec_copies.reserve(specs_count);
 
@@ -293,7 +297,7 @@ void enqueue_mesh_workload(
                 ttnn::core::current_mesh_command_queue(*mesh_device, cq_id));
         }
         tt::tt_metal::experimental::inspector::EmitMeshWorkloadDebugEntry(
-            workload, runtime_id, operation_name, std::move(spec_copies), trace_id);
+            *mesh_device, workload, runtime_id, operation_name, std::move(spec_copies), trace_id);
     }
 
     if (mesh_device_operation_utils::track_workload(workload, mesh_device)) {
@@ -456,16 +460,13 @@ CachedProgramFactory create_mesh_workload(
 
     auto program_factory = mesh_device_operation_t::select_program_factory(operation_attributes, tensor_args);
     auto program_factory_index = program_factory.index();
-    auto log_msg_func = [] {
-        log_warning(
-            tt::LogOp,
-            "Tensors that are distributed across mesh device unevenly negatively affect Op dispatch performance.");
-    };
     std::optional<CachedProgramFactory> created;
     // WorkloadFactory is unconstrained — dispatch_to_mesh_workload_factory resolves the type.
     dispatch_to_mesh_workload_factory<mesh_device_operation_t>(program_factory, [&]<typename WorkloadFactory>() {
         if (!mesh_device_operation_utils::all_tensors_have_uniform_storage(tensor_args)) {
-            log_msg_func();  // Work around for g++12 compiler bug
+            log_warning(
+                tt::LogOp,
+                "Tensors that are distributed across mesh device unevenly negatively affect Op dispatch performance.");
         }
         const ttnn::MeshCoordinateRangeSet tensor_coords =
             mesh_device_operation_utils::launch_ranges(tensor_args, mesh_device);

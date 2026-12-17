@@ -57,7 +57,9 @@ def test_backbone_fpn_perf(device, reset_seeds):
     torch_outputs = torch_fpn(list(torch_features))
 
     on_reduced_grid = reduced_grid(device)
-    backbone_parameters = create_resnet_parameters(torch_backbone, torch_input, tt_resnet_kwargs(on_reduced_grid))
+    backbone_parameters = create_resnet_parameters(
+        torch_backbone, torch_input, device, tt_resnet_kwargs(on_reduced_grid)
+    )
     fpn_parameters = create_fpn_parameters(
         torch_fpn, torch_features, tt_fpn_kwargs(len(torch_fpn.fpn_convs), on_reduced_grid)
     )

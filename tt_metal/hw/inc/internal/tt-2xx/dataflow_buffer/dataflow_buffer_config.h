@@ -190,27 +190,43 @@ constexpr uint8_t DFB_TRISC_ROLE_PRODUCER_T2 = (1u << 2);
 constexpr uint8_t DFB_TRISC_ROLE_PRODUCER_T3 = (1u << 3);
 constexpr uint8_t DFB_HART_FLAG_TRISC_MASK = 0x0Fu;
 
-// Which DFB ops this TRISC image compiles: unpack consumes, pack produces, trisc3 both, math neither.
-#if defined(COMPILE_FOR_TRISC) && (defined(UCK_CHLKC_PACK) || defined(UCK_CHLKC_ISOLATE_SFPU))
+// trisc3 compiles DFB ops only for a kernel that drives one side of a DFB from the SFPU thread; the
+// host defines DFB_SFPU_PIPELINE for exactly those. Otherwise trisc3 carried both roles for ops
+// whose tensix_trisc_mask test is false at runtime on every DFB, and that mask is no compile-time
+// constant, so nothing could drop them: issue #69923.
+//
+// FW_BUILD stays as it was. Firmware is built once per TRISC, without any kernel's defines, and
+// trisc.cc's g_dfb_interface / g_dfb_logical_to_compact / g_dfb_tc_slots plus
+// setup_local_dfb_interfaces sit behind DFB_TRISC_HAS_INTERFACE -- an opted-in kernel links against
+// them, so gating the firmware on a kernel define would leave those symbols undefined.
+#if defined(UCK_CHLKC_ISOLATE_SFPU) && (defined(FW_BUILD) || defined(DFB_SFPU_PIPELINE))
+#define DFB_TRISC_SFPU_PIPELINE 1
+#else
+#define DFB_TRISC_SFPU_PIPELINE 0
+#endif
+
+// Which DFB ops this TRISC image compiles: unpack consumes, pack produces, math neither, trisc3
+// both but only for an SFPU-pipeline kernel.
+#if defined(COMPILE_FOR_TRISC) && (defined(UCK_CHLKC_PACK) || DFB_TRISC_SFPU_PIPELINE)
 #define DFB_TRISC_CAN_PRODUCE 1
 #else
 #define DFB_TRISC_CAN_PRODUCE 0
 #endif
-#if defined(COMPILE_FOR_TRISC) && (defined(UCK_CHLKC_UNPACK) || defined(UCK_CHLKC_ISOLATE_SFPU))
+#if defined(COMPILE_FOR_TRISC) && (defined(UCK_CHLKC_UNPACK) || DFB_TRISC_SFPU_PIPELINE)
 #define DFB_TRISC_CAN_CONSUME 1
 #else
 #define DFB_TRISC_CAN_CONSUME 0
 #endif
 #define DFB_TRISC_HAS_INTERFACE (DFB_TRISC_CAN_PRODUCE || DFB_TRISC_CAN_CONSUME)
 
-// The tensix_trisc_mask bits for the TRISC image.
+// The tensix_trisc_mask bits for the TRISC image. Zero on a trisc3 that owns no DFB end.
 #if defined(UCK_CHLKC_UNPACK)
 constexpr uint8_t DFB_TRISC_MY_CONSUMER_ROLE = DFB_TRISC_ROLE_CONSUMER_T0;
 constexpr uint8_t DFB_TRISC_MY_PRODUCER_ROLE = 0;
 #elif defined(UCK_CHLKC_PACK)
 constexpr uint8_t DFB_TRISC_MY_CONSUMER_ROLE = 0;
 constexpr uint8_t DFB_TRISC_MY_PRODUCER_ROLE = DFB_TRISC_ROLE_PRODUCER_T2;
-#elif defined(UCK_CHLKC_ISOLATE_SFPU)
+#elif DFB_TRISC_SFPU_PIPELINE
 constexpr uint8_t DFB_TRISC_MY_CONSUMER_ROLE = DFB_TRISC_ROLE_CONSUMER_T3;
 constexpr uint8_t DFB_TRISC_MY_PRODUCER_ROLE = DFB_TRISC_ROLE_PRODUCER_T3;
 #else

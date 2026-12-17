@@ -13,6 +13,7 @@ transformation followed by top-k selection to assign tokens to experts.
 import torch
 
 import ttnn
+from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 from models.experimental.ops.quasar.gpt_oss.utils.general_utils import get_cache_file_name
 
 
@@ -53,15 +54,30 @@ class TopKRouter:
         self.num_experts = hf_config.num_local_experts
         self.hidden_dim = hf_config.hidden_size
         self.tensor_cache_path = tensor_cache_path
+        # Fused op support: matmul + topk + softmax in one kernel
+        # The fused kernel uses 4 groups of 3 cores, one per N-tile (32 experts
+        # each), so it requires exactly 128 experts and 12 DRAM-aligned cores.
+        # Blackhole has only 8 DRAM banks; use the generic router on that architecture.
+        # Issue for native 8 bank BH support: https://github.com/tenstorrent/tt-metal/issues/57186
+        self.use_fused_op = self.num_experts == 128 and not ttnn.device.is_blackhole(mesh_device)
         torch_weight = state_dict["weight"].transpose(0, 1) if state_dict else None
         torch_bias = state_dict["bias"].unsqueeze(0) if state_dict else None
+        # Keep the router weight DRAM-interleaved when the fused op is enabled, because
+        # topk_router_gpt reads self.weight directly and expects an interleaved tensor.
+        router_weight_mem_cfg = (
+            ttnn.DRAM_MEMORY_CONFIG
+            if self.use_fused_op
+            else prefetch.weight_memory_config_for_load(
+                mesh_device, (self.hidden_dim, self.num_experts), ttnn.bfloat16, grouped=False
+            )
+        )
         self.weight = ttnn.as_tensor(
             torch_weight,
             device=mesh_device,
             layout=ttnn.TILE_LAYOUT,
             dtype=ttnn.bfloat16,
             cache_file_name=get_cache_file_name(tensor_cache_path, "weight"),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=router_weight_mem_cfg,
         )
         self.bias = ttnn.as_tensor(
             torch_bias,
@@ -85,12 +101,6 @@ class TopKRouter:
             packer_l1_acc=False,
         )
 
-        # Fused op support: matmul + topk + softmax in one kernel
-        # The fused kernel uses 4 groups of 3 cores, one per N-tile (32 experts
-        # each), so it requires exactly 128 experts and 12 DRAM-aligned cores.
-        # Blackhole has only 8 DRAM banks; use the generic router on that architecture.
-        # Issue for native 8 bank BH support: https://github.com/tenstorrent/tt-metal/issues/57186
-        self.use_fused_op = self.num_experts == 128 and not ttnn.device.is_blackhole(mesh_device)
         self._fused_bias = None
         # Keep the original unsharded bias for fused op initialization
         # (ttnn.as_tensor shards self.bias across the mesh, but the fused op
@@ -99,6 +109,13 @@ class TopKRouter:
             self._bias_torch = state_dict["bias"].unsqueeze(0).to(torch.bfloat16)
         else:
             self._bias_torch = None
+
+        # Move the weight to the prefetch layout once, here, so no forward call moves it, and so its ring is
+        # reserved before the pipes are made. The fused router reads the original weight, which then stays too.
+        self.prefetched_weight = prefetch.prepare_dense_weight(self.weight)
+        if self.prefetched_weight is not self.weight and not self.use_fused_op:
+            self.weight.deallocate(True)
+            self.weight = self.prefetched_weight
 
     def _init_fused_op(self, device, B):
         """Lazily initialize fused op tensors (bias broadcast + output pre-alloc)."""
@@ -135,9 +152,9 @@ class TopKRouter:
         # Use L1 for decode (small tensors), DRAM for prefill (large sequences)
         is_decode = actual_tokens <= 128
         mem_config = ttnn.L1_MEMORY_CONFIG if is_decode else ttnn.DRAM_MEMORY_CONFIG
-        router_logits = ttnn.linear(
+        router_logits = prefetch.experimental_linear(
             hidden_states,
-            self.weight,
+            self.prefetched_weight,
             bias=self.bias,
             memory_config=mem_config,
             compute_kernel_config=self.compute_config,

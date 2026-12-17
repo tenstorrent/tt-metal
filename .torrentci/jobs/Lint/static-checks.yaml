@@ -24,7 +24,6 @@ jobs:
           run:
             - |
               if (( $(find tt_metal/kernels/ -type f | wc -l) > 8 )); then exit 1; fi
-          shell: bash
   - id: check-forbidden-imports
     name: Check forbidden imports
     description: Check ttnn and tt_eager constructs are not used in tt_metal tests
@@ -51,7 +50,6 @@ jobs:
               if (( $(grep -Rnw 'tests/tt_metal' -e 'ttnn' | wc -l ) > 32 )); then exit 1; fi
               if (( $(grep -Rnw 'tests/tt_metal' -e 'tt_lib' | wc -l ) > 0 )); then exit 1; fi
               if (( $(grep -Rnw 'tests/tt_metal' -e 'tt_eager' | wc -l ) > 10 )); then exit 1; fi
-          shell: bash
   - id: check-symlinks-valid
     name: Check symlinks valid
     description: Check the tree's tracked symlinks are not broken
@@ -85,7 +83,6 @@ jobs:
               else
                 echo "All symlinks are valid."
               fi
-          shell: bash
   - id: check-sweeps-workflow
     name: Check sweeps workflow
     description: Check the sweeps workflow option count against the sweep file count
@@ -111,7 +108,6 @@ jobs:
             - |
               python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q pyyaml
               /tmp/venv/bin/python tests/sweep_framework/framework/sweeps_workflow_verification.py
-          shell: bash
   - id: check-interleaved-addr-gen-usage
     name: Check InterleavedAddrGen usage
     description: Check changed C/C++ files add no InterleavedAddrGen usages against HEAD^
@@ -192,4 +188,3 @@ jobs:
               else
                 echo "✅ No increase in InterleavedAddrGen usages found in changed files."
               fi
-          shell: bash

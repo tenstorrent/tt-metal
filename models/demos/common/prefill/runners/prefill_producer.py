@@ -4,6 +4,7 @@
 
 
 import argparse
+import functools
 import json
 import math
 import os
@@ -35,6 +36,7 @@ from models.demos.common.prefill.prefill_chunk import (
     sentinel_metadata,
     validate_media_refs,
 )
+from models.demos.common.prefill.runners.kv_error_bars import KvErrorBars
 from models.demos.common.prefill.runners.layer_completion_ring_reader import (
     chunk_key,
     connect_layer_completion_channel,
@@ -134,9 +136,9 @@ def _parse_media(spec: str) -> list:
 
 def _load_env_config(check_budget: bool = True) -> None:
     global SP_FACTOR, CHUNK_SIZE, MAX_SEQ_LEN, NUM_LAYERS, ADAPTER, NUM_ACK_LAYERS, MTP_LEVELS
-    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA
+    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA, PASS_SCHEDULE
     # The host payload is one row per SP chip, in SP order, whichever mesh axis SP runs on; the
-    # runner's H2D mapper (PREFILL_SP_AXIS) places the rows, so the producer needs only the factor.
+    # runner's H2D mapper places the rows, so the producer needs only the factor.
     SP_FACTOR = int(os.environ.get("PREFILL_SP", 8))
     CHUNK_SIZE = prefill_chunk_tokens()
     # Tokens per forward, a multiple of the chunk size; must match the runner's.
@@ -168,7 +170,10 @@ def _load_env_config(check_budget: bool = True) -> None:
     # Default from the adapter's own depth (see prefill_runner.py's MODEL_CFG.NUM_LAYERS
     # pattern) rather than a literal -- a hardcoded default silently under-covers any model
     # deeper than that literal when a manifest omits PREFILL_NUM_LAYERS.
-    NUM_LAYERS = int(os.environ.get("PREFILL_NUM_LAYERS", ADAPTER.model_config.NUM_LAYERS))
+    # A looped model (GLM-5.4) counts layer PASSES, as the runner does (prefill_runner.MODEL_POSITIONS).
+    PASS_SCHEDULE = ADAPTER.pipeline_schedule()
+    model_depth = len(PASS_SCHEDULE) if PASS_SCHEDULE is not None else ADAPTER.model_config.NUM_LAYERS
+    NUM_LAYERS = int(os.environ.get("PREFILL_NUM_LAYERS", model_depth))
     NUM_ACK_LAYERS = NUM_LAYERS
 
 
@@ -439,8 +444,10 @@ def _completion_layers_per_chunk(kv_table) -> int:
 
 
 def _completion_layer_bound(chunk_layers: int) -> int:
-    """Global ack-layer axis per chunk: the model's layers plus the rows acked past them (MTP, DFlash)."""
-    return NUM_LAYERS + (chunk_layers - NUM_ACK_LAYERS)
+    """Global ack-layer axis per chunk: the model's layers plus the rows acked past them (MTP, DFlash). A looped
+    model's later passes ack under ids past its layers (pass_schedule.loop_ack_id), which the axis also covers."""
+    bound = NUM_LAYERS + (chunk_layers - NUM_ACK_LAYERS)
+    return bound if PASS_SCHEDULE is None else max(bound, PASS_SCHEDULE.ack_id_bound)
 
 
 def _decode_bfp8_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
@@ -458,6 +465,17 @@ def _decode_bfp8_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
     by_face = values.reshape(n_tiles, 2, 2, 16, 16).transpose(0, 1, 3, 2, 4).reshape(n_tiles, TILE, TILE)
     decoded = by_face.transpose(1, 0, 2).reshape(TILE, n_tiles * TILE)
     return torch.from_numpy(np.ascontiguousarray(decoded))
+
+
+def _decode_bfp4_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
+    # BFP4 index keys have the same exponent groups as BFP8. Align each sign/magnitude
+    # nibble with the top four bits of a BFP8 mantissa, low nibble first.
+    packed = np.frombuffer(raw, dtype=np.uint8).reshape(-1, _BFP4_TILE_BYTES)
+    expanded = np.empty((len(packed), _BFP8_TILE_BYTES), dtype=np.uint8)
+    expanded[:, :64] = packed[:, :64]
+    expanded[:, 64::2] = packed[:, 64:] << 4
+    expanded[:, 65::2] = packed[:, 64:] & 0xF0
+    return _decode_bfp8_chunk(expanded.tobytes(), head_dim)
 
 
 def _decode_bf16_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
@@ -485,6 +503,7 @@ def _decode_row_major_chunk(raw: bytes, head_dim: int, dtype: torch.dtype) -> to
 
 
 _KV_CHUNK_TOKENS = 32
+_BFP4_TILE_BYTES = 576
 _BFP8_TILE_BYTES = 1088
 _SCALED_FP8_LATENT_DIM = 512
 _SCALED_FP8_SCALE_BLOCK = 128
@@ -518,6 +537,8 @@ def _decode_scaled_fp8_kv_rows(rows: torch.Tensor, head_dim: int) -> torch.Tenso
 
 
 def _decode_kv_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
+    if head_dim % 32 == 0 and len(raw) == (head_dim // 32) * _BFP4_TILE_BYTES:
+        return _decode_bfp4_chunk(raw, head_dim)
     if head_dim % 32 == 0 and len(raw) == (head_dim // 32) * _BFP8_TILE_BYTES:
         return _decode_bfp8_chunk(raw, head_dim)
 
@@ -559,6 +580,9 @@ class ProducerConfig:
     seed: int
     verify: bool
     pcc_threshold: float
+    # A single producer without verification (a perf-only leg) still drains every rank's layer acks, which time its
+    # chunks (CHUNK_RETIRE lines), and fails unless one ack per layer per chunk arrived.
+    drain_acks: bool = False
     interleave: str = "random"
     slot_lengths: dict = None
     multi_turn_prob: float = 0.0
@@ -595,6 +619,7 @@ def _config_from_env() -> ProducerConfig:
         mid_chunk_end_prob=float(os.environ.get("PREFILL_PRODUCER_MID_END_PROB", "0.0")),
         seed=int(os.environ.get("PREFILL_PRODUCER_SEED", "1234")),
         verify=os.environ.get("PREFILL_PRODUCER_CHECK_PCC", "0") == "1",
+        drain_acks=os.environ.get("PREFILL_PRODUCER_DRAIN_ACKS", "0") == "1",
         pcc_threshold=float(os.environ.get("PREFILL_STANDALONE_CHUNKED_PCC", "0.93")),
         interleave=interleave,
         multi_turn_prob=float(os.environ.get("PREFILL_PRODUCER_MULTI_TURN_PROB", "0.0")),
@@ -854,22 +879,26 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
 
 
 def _read_slot_kv_and_check_pcc(
-    table, device_map: dict, slot_id: int, real_len: int, trace_dir, num_ranks: int | None = None
+    table, device_map: dict, slot_id: int, real_len: int, trace_dir, num_ranks: int | None = None, error_bars=None
 ):
+    """Per-cache minimum PCC of one slot. ``error_bars`` (a ``KvErrorBars``) also scores each KVPE layer's halves (PCC
+    and NRMSE gated) into it; only the MLA path has those bars, so any other model rejects them."""
     golden_cap = int(os.environ.get("PREFILL_PCC_GOLDEN_LEN", "0"))
     if golden_cap:
         real_len = min(real_len, golden_cap)
     if ADAPTER.name == "gemma4_d_p":
-        from models.demos.gemma4_d_p.tt.runners.kv_validation import read_slot_kv_and_check_pcc
-
-        return read_slot_kv_and_check_pcc(table, device_map, slot_id, real_len, trace_dir)
-    if ADAPTER.name == "minimax_m3":
-        return _read_slot_kv_and_check_pcc_m3(table, device_map, slot_id, real_len, trace_dir)
-    if ADAPTER.name == "llama_3p1_8b":
-        return _read_slot_kv_and_check_pcc_llama(table, device_map, slot_id, real_len, trace_dir)
-    if ADAPTER.name == "gpt_oss_d_p":
-        return _read_slot_kv_and_check_pcc_gpt_oss(table, device_map, slot_id, real_len, trace_dir, num_ranks)
-    return _read_slot_kv_and_check_pcc_mla(table, device_map, slot_id, real_len, trace_dir)
+        from models.demos.gemma4_d_p.tt.runners.kv_validation import read_slot_kv_and_check_pcc as check
+    elif ADAPTER.name == "minimax_m3":
+        check = _read_slot_kv_and_check_pcc_m3
+    elif ADAPTER.name == "llama_3p1_8b":
+        check = _read_slot_kv_and_check_pcc_llama
+    elif ADAPTER.name == "gpt_oss_d_p":
+        check = functools.partial(_read_slot_kv_and_check_pcc_gpt_oss, num_ranks=num_ranks)
+    else:
+        return _read_slot_kv_and_check_pcc_mla(table, device_map, slot_id, real_len, trace_dir, error_bars)
+    if error_bars is not None:
+        raise ValueError(f"{error_bars.path}: KV error bars are scored only on the MLA KVPE cache, not {ADAPTER.name}")
+    return check(table, device_map, slot_id, real_len, trace_dir)
 
 
 def _config_names(table) -> list:
@@ -1446,7 +1475,7 @@ def _resolve_pcc_window(trace_dir, real_len: int, tokens_per_block: int) -> tupl
     return first_pos, gold_start - first_pos, min(gold_end, real_len) - gold_start, 0
 
 
-def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_len: int, trace_dir):
+def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_len: int, trace_dir, error_bars=None):
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import rotate_index_keys
     from models.demos.deepseek_v3_d_p.tt.runners.prefill_kv_validation import (
         _load_golden_index_k,
@@ -1455,7 +1484,8 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
         kvpe_golden_present,
     )
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-    from models.demos.deepseek_v3_d_p.utils.test_utils import cache_half_pccs
+    from models.demos.deepseek_v3_d_p.utils.kv_sharing import kv_source
+    from models.demos.deepseek_v3_d_p.utils.test_utils import cache_half_pccs, cache_halves
     from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     # The pe half needs re-basing only if the model rotates it. The adapter's own declaration wins:
@@ -1470,6 +1500,9 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
     tokens_per_block = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
     first_pos, skip_rows, cmp_len, golden_offset = _resolve_pcc_window(trace_dir, real_len, tokens_per_block)
     read_end = ((first_pos + skip_rows + cmp_len + tokens_per_block - 1) // tokens_per_block) * tokens_per_block
+    # The bars hold on the window they were derived on, whatever the request length; refused before any read when the
+    # scored span does not cover it. The whole-cache PCC below still scores the full span.
+    bar_rows = None if error_bars is None else error_bars.rows_of(first_pos + skip_rows, cmp_len)
 
     # Which layers own a KV slab according to the MODEL, not according to what happens to be on
     # disk. A hybrid stack legitimately has goldens for only some layers, but a mispointed or partial
@@ -1483,6 +1516,8 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
     unreferenced = []
     missing_golden = []
     local_layers = []
+    # A KV-sharing consumer's slot holds its source's record, which the trace stores under the source only.
+    golden_layers = {layer: kv_source(ADAPTER.model_config, layer) for layer in range(NUM_LAYERS)}
     for layer in range(NUM_LAYERS):
         # A hybrid attention stack writes a KV slab on only some layers, so the table publishes rows
         # for only those. Decide from the MODEL, not from what is on disk: a shared or dense-variant
@@ -1491,7 +1526,7 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
         if layer not in expected_slabs:
             unreferenced.append(layer)
             continue
-        if not kvpe_golden_present(trace_dir, layer):
+        if not kvpe_golden_present(trace_dir, golden_layers[layer]):
             missing_golden.append(layer)
             continue
         loc0 = table.lookup(layer, 0, slot_id)
@@ -1524,7 +1559,12 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
             except Exception as exc:  # diagnostics must never fail the gate
                 logger.warning(f"[producer] KV dump for layer {layer} failed: {exc}")
 
-        golden = _load_golden_kv_post(trace_dir, layer, cmp_len, start=golden_offset)
+        golden_layer = golden_layers[layer]
+        golden = _load_golden_kv_post(trace_dir, golden_layer, cmp_len, start=golden_offset)
+        if bar_rows is not None:
+            bar_kv, bar_golden = _visible_rows(
+                device_kv[bar_rows], available[bar_rows], golden[bar_rows], f"layer {layer} KVPE bar window"
+            )
         device_kv, golden = _visible_rows(device_kv, available, golden, f"layer {layer} KVPE")
         # Re-base the pe half only if the model rotates it. Kimi-K3 is NoPE (`mla_use_nope`): its 64
         # rope dims pass through unrotated, so applying the half-split re-interleave scores the
@@ -1533,7 +1573,15 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
 
         min_pcc = min(min_pcc, pcc_nope, pcc_pe)
         checked += 1
-        logger.info(f"[producer] slot {slot_id} layer {layer:>2} KV PCC: nope={pcc_nope:.5f} pe={pcc_pe:.5f}")
+        scale_note = ""
+        if error_bars is not None:
+            errors = error_bars.check(layer, cache_halves(bar_golden, bar_kv, KV_LORA, pe_interleave=_KVPE_INTERLEAVE))
+            scale_note = " " + " ".join(f"{half}: {e}" for half, e in errors.items())
+        logger.info(
+            f"[producer] slot {slot_id} layer {layer:>2} KV PCC: nope={pcc_nope:.5f} pe={pcc_pe:.5f}"
+            + scale_note
+            + (f" (vs its KV source {golden_layer}'s golden)" if golden_layer != layer else "")
+        )
 
     logger.info(
         f"[producer] slot {slot_id} KV PCC over "
@@ -1676,7 +1724,13 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
 
 
 def _write_pcc_verdict(
-    rank: int, ok: bool, min_pcc: float, checked: int, threshold: float, per_cache: dict | None = None
+    rank: int,
+    ok: bool,
+    min_pcc: float,
+    checked: int,
+    threshold: float,
+    per_cache: dict | None = None,
+    kv_error_bars: dict | None = None,
 ) -> None:
     summary_dir = os.environ.get("PREFILL_PCC_SUMMARY_DIR")
     if not summary_dir:
@@ -1690,6 +1744,8 @@ def _write_pcc_verdict(
         "slots_checked": checked,
         "threshold": threshold,
     }
+    if kv_error_bars is not None:
+        verdict["kv_error_bars"] = kv_error_bars
     with open(os.path.join(summary_dir, f"rank{rank}.json"), "w") as f:
         json.dump(verdict, f)
 
@@ -1737,6 +1793,7 @@ def _verify_resident_slots(
     # inherits the trunk error and adds one block's worth per level -- GLM-5.3 measures ~0.03/level
     # against its own CPU reference. Relaxing the shared threshold instead would weaken the trunk gate.
     mtp_threshold = float(os.environ.get("PREFILL_MTP_PCC", threshold))
+    error_bars = KvErrorBars.from_env()
     check_dflash = any(name.startswith("dflash_") for name in _config_names(kv_table))
     if check_dflash and not _dflash_caches_are_local(kv_table, device_map, slot_id=min(stats.resident, default=0)):
         logger.info(
@@ -1763,7 +1820,7 @@ def _verify_resident_slots(
         if real_len <= 0:
             continue
         slot_mins = _read_slot_kv_and_check_pcc(
-            kv_table, device_map, slot_id, real_len, slot_traces[slot_id], num_ranks=num_ranks
+            kv_table, device_map, slot_id, real_len, slot_traces[slot_id], num_ranks=num_ranks, error_bars=error_bars
         )
         for cache, value in slot_mins.items():
             per_cache[cache] = value if cache not in per_cache else min(per_cache[cache], value)
@@ -1798,8 +1855,17 @@ def _verify_resident_slots(
         f"[producer] kv_cache_pcc_complete slots_checked={checked} min_pcc={min_pcc_overall:.6f}"
         f"{dflash_field}{per_cache_field}"
     )
-    ok = bool(checked) and not failures and not dflash_failures
-    _write_pcc_verdict(rank, ok=ok, min_pcc=min_pcc_overall, checked=checked, threshold=threshold, per_cache=per_cache)
+    bar_failures = error_bars.failures if error_bars is not None else []
+    ok = bool(checked) and not failures and not dflash_failures and not bar_failures
+    _write_pcc_verdict(
+        rank,
+        ok=ok,
+        min_pcc=min_pcc_overall,
+        checked=checked,
+        threshold=threshold,
+        per_cache=per_cache,
+        kv_error_bars=error_bars.verdict() if error_bars is not None else None,
+    )
     if failures:
         logger.error(
             f"[producer] KV cache PCC below {threshold} (MTP caches: {mtp_threshold}) "
@@ -1807,7 +1873,9 @@ def _verify_resident_slots(
         )
     if dflash_failures:
         logger.error(f"[producer] drafter KV PCC below {dflash_threshold} for (slot, real_len, pcc): {dflash_failures}")
-    if failures or dflash_failures:
+    if bar_failures:
+        logger.error(f"[producer] KV error bars ({error_bars.path}) breached: {'; '.join(bar_failures)}")
+    if failures or dflash_failures or bar_failures:
         return False
     if not checked:
         logger.error("[producer] verify requested but no resident slots had data to check.")
@@ -1817,6 +1885,11 @@ def _verify_resident_slots(
         f"[producer] KV cache PCC PASSED (min {min_pcc_overall:.6f} >= {threshold} across {checked} slots"
         f"{f'; per cache: {per_cache_note}' if per_cache_note else ''})"
     )
+    if error_bars is not None:
+        logger.success(
+            f"[producer] KV error bars (PCC, NRMSE) PASSED on layers {error_bars.layers_checked} over positions"
+            f" [{error_bars.window[0]},{error_bars.window[1]}) ({error_bars.path})"
+        )
     if min_dflash_overall is not None:
         logger.success(
             f"[producer] drafter KV PCC PASSED (min {min_dflash_overall:.6f} >= {dflash_threshold} "
@@ -2003,7 +2076,8 @@ def main() -> None:
     logger.info(
         f"[producer] service_id={service_id!r} users={cfg.num_users} chunks=[{cfg.chunks_min},{cfg.chunks_max}] "
         f"max_requests={cfg.max_requests} duration={cfg.duration_s}s p_gap={cfg.p_gap} p_burst={cfg.p_burst} "
-        f"mid_end={cfg.mid_chunk_end_prob} interleave={cfg.interleave} verify={cfg.verify} seed={cfg.seed}"
+        f"mid_end={cfg.mid_chunk_end_prob} interleave={cfg.interleave} verify={cfg.verify} drain_acks={cfg.drain_acks} "
+        f"seed={cfg.seed}"
     )
 
     service = ttnn.H2DStreamService.connect(service_id, timeout_ms=timeout_s * 1000)
@@ -2012,16 +2086,18 @@ def main() -> None:
 
     kv_table = _read_kv_chunk_table(timeout_s) if cfg.verify else None
 
-    # Without verification the completions are left to whatever consumer owns the channel.
-    completion_channel = connect_layer_completion_channel(timeout_s) if cfg.verify else None
-    if cfg.verify and completion_channel is None:
+    # Without verification or PREFILL_PRODUCER_DRAIN_ACKS the completions are left to whatever consumer owns the
+    # channel.
+    consume_acks = cfg.verify or cfg.drain_acks
+    completion_channel = connect_layer_completion_channel(timeout_s) if consume_acks else None
+    if consume_acks and completion_channel is None:
         logger.error(
-            "[producer] CHECK_PCC=1 but LayerAck channel missing — UMD read would race the runner's "
-            "prefill (H2D push return ≠ layers done). The master rank always owns this channel, so "
-            "either the runner is not up yet or it died before wiring acks."
+            "[producer] CHECK_PCC=1 or DRAIN_ACKS=1 but LayerAck channel missing — the UMD read would race the "
+            "runner's prefill (H2D push return ≠ layers done), and no chunk can be timed. The master rank always owns "
+            "this channel, so either the runner is not up yet or it died before wiring acks."
         )
         sys.exit(1)
-    if not cfg.verify:
+    if not consume_acks:
         logger.info(
             "[producer] CHECK_PCC off — skipping the KV table read and not consuming the completion "
             "channel (pure token feeder; the real consumer owns it). Some consumer must be attached, or "
@@ -2109,7 +2185,9 @@ def main() -> None:
     elif cfg.verify:
         logger.error("[producer] PREFILL_PRODUCER_CHECK_PCC=1 but no KV chunk table available; skipping PCC.")
         verify_ok = False
-    if cfg.verify and ADAPTER.verify_layer_completions and received_completions != expected_completions:
+    if (cfg.drain_acks or (cfg.verify and ADAPTER.verify_layer_completions)) and (
+        received_completions != expected_completions
+    ):
         logger.error(f"[producer] layer completions: received {received_completions}/{expected_completions}")
         verify_ok = False
 
@@ -2129,7 +2207,7 @@ def main() -> None:
     else:
         logger.info("[producer] exiting (the runner keeps its sync-op loop running).")
 
-    if cfg.verify and not verify_ok:
+    if not verify_ok:
         sys.exit(1)
 
 

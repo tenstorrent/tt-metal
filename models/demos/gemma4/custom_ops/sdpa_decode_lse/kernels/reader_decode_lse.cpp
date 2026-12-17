@@ -24,6 +24,9 @@
 #if defined(SDPA_LSE_PAIR_SPLIT) || defined(SDPA_LSE_HALF_BLOCK)
 #include "pair_split.hpp"  // [sdpa_decode_lse] pair split / half-block mode
 #endif
+#ifdef SDPA_LSE_K_FROM_V
+#include "k_from_v.hpp"  // [sdpa_decode_lse] K from V
+#endif
 
 void kernel_main() {
     Noc noc;
@@ -250,6 +253,10 @@ void kernel_main() {
     constexpr uint32_t q_tile_bytes = get_tile_size(cb_q_in);
     constexpr uint32_t k_tile_bytes = get_tile_size(cb_k_in);
     constexpr uint32_t v_tile_bytes = get_tile_size(cb_v_in);
+#ifdef SDPA_LSE_K_FROM_V
+    // [sdpa_decode_lse] K from V: the paged, non-multicast, non-reused K path only (planner.py pins all three)
+    static_assert(is_paged_attention && !use_k_mcast && !reuse_k && DHt == vDHt && k_tile_bytes == v_tile_bytes);
+#endif
     constexpr uint32_t mask_tile_bytes = get_tile_size(cb_mask_in);
     constexpr uint32_t attention_sink_tile_bytes = get_tile_size(cb_attention_sink);
     constexpr uint32_t barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_cores>();
@@ -347,6 +354,32 @@ void kernel_main() {
         if constexpr (is_paged_attention) {
             for (uint32_t k_chunk = k_chunk_start; k_chunk < k_chunk_end; ++k_chunk) {
                 const uint32_t k_chunk_start_row_num = k_chunk * Sk_chunk_t_dynamic;
+#ifdef SDPA_LSE_K_FROM_V
+                // [sdpa_decode_lse] K from V: V in full, K's masked tiles from DRAM, the rest from V in L1
+                read_k_from_v<
+                    cb_k_in,
+                    cb_v_in,
+                    DHt,
+                    num_kv_heads,
+                    block_size_t,
+                    k_tile_bytes,
+                    barrier_threshold,
+                    is_page_table_sharded,
+                    capacity_t,
+                    SDPA_LSE_K_FROM_V>(
+                    Sk_chunk_t_dynamic,
+                    cur_head,
+                    k_chunk_start_row_num,
+                    k_reader,
+                    v_reader,
+                    page_table_ptr_u16,
+                    page_table_ptr_u32,
+                    barrier_count);
+                if constexpr (use_attention_mask) {
+                    mask_start_tile_id = read_mask_chunk<cb_mask_in, mask_tile_bytes, barrier_threshold, PNHt>(
+                        PSt, Sk_chunk_t_dynamic, mask_chunk_tiles, mask_start_tile_id, mask_reader);
+                }
+#else
                 uint64_t k_base_read_ptr;
 
                 // Read K chunk - supports both multicast and non-multicast paths
@@ -395,6 +428,7 @@ void kernel_main() {
                     barrier_count,
                     k_base_read_ptr,
                     k_tile_bytes);
+#endif
             }
         } else {
             // Offset for current batch
