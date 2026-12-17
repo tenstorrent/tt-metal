@@ -180,8 +180,10 @@ class MiniMaxM3Attention(Qwen3Attention):
         if not config.tp_strategy.tensor_parallel:
             return super()._projections(config, q_out, kv_out)
         bias, init, zeros = config.attention_bias, ttml.init.normal(0.0, 0.02), ttml.init.zeros()
-        # Each device's rows of q_proj (and columns of o_proj) hold a piece of every KV head's query heads.
-        per_kv_head = (q_out // config.num_key_value_heads,) * config.num_key_value_heads
+        # Each device's rows of q_proj (and columns of o_proj) hold a piece of every KV head's query heads; each
+        # segment is named for the KV head whose query heads it holds.
+        rows_per_kv_head = q_out // config.num_key_value_heads
+        per_kv_head = tuple((f"kv_head{i}", rows_per_kv_head) for i in range(config.num_key_value_heads))
         # forward() runs the input through replicate_for_tp once for q_proj and kv_proj, so one all-reduce sums the
         # input gradients of both; a broadcast per projection would cost one more.
         q_proj = ColumnParallelLinear(

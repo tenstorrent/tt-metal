@@ -305,7 +305,7 @@ class _LoraOut(AbstractModuleBase):
     def __init__(self, dim: int) -> None:
         super().__init__()
         base = RowParallelLinear(2 * dim, dim, has_bias=False)
-        base.weight.checkpoint_layout = {"fused": (3, (dim, dim))}
+        base.weight.checkpoint_layout = {"fused": (3, (("kv_head0", dim), ("kv_head1", dim)))}
         self.o_proj = LoraRowParallelLinear(base, LoraConfig(rank=8))
 
 
