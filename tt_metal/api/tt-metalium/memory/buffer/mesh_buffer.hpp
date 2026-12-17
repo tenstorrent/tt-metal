@@ -110,7 +110,9 @@ std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> create_on_single_device(
 
 namespace tt::tt_metal::detail {
 struct BoundTensorFootprint;
-BoundTensorFootprint make_bound_buffer_footprint(const distributed::MeshBuffer& mesh_buffer);
+BoundTensorFootprint make_bound_buffer_footprint(
+    const distributed::MeshBuffer& mesh_buffer,
+    const std::optional<distributed::MeshCoordinateRangeSet>& device_ranges);
 }  // namespace tt::tt_metal::detail
 
 namespace tt::tt_metal::distributed {
@@ -324,7 +326,7 @@ private:
         const tt::tt_metal::distributed::MeshCoordinate&);
 
     friend tt::tt_metal::detail::BoundTensorFootprint tt::tt_metal::detail::make_bound_buffer_footprint(
-        const distributed::MeshBuffer&);
+        const distributed::MeshBuffer&, const std::optional<distributed::MeshCoordinateRangeSet>&);
 #pragma GCC diagnostic pop
 };
 

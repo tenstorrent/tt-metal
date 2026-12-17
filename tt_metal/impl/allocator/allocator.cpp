@@ -16,6 +16,7 @@
 #include <mutex>
 
 #include <tt_stl/assert.hpp>
+#include <tt_stl/span.hpp>
 #include "tt-metalium/memory/buffer/buffer_types.hpp"
 #include "impl/allocator/bank_manager.hpp"
 #include "impl/allocator/allocator_types.hpp"
@@ -415,6 +416,31 @@ std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_allocated_rang
     }
 }
 
+std::vector<ScopedL1Allocation> AllocatorImpl::get_lockstep_l1_allocations() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto ranges = l1_manager_->get_allocated_ranges();
+    std::unordered_map<DeviceAddr, CoreRangeSet> range_lockstep_cores;
+    for (const Buffer* buffer : allocated_buffers_) {
+        if (buffer->buffer_type() != BufferType::L1 || buffer->impl().per_core_allocation_ ||
+            !experimental::range_lockstep_allocation::is_range_lockstep_allocation(*buffer)) {
+            continue;
+        }
+        const std::vector<CoreCoord> cores =
+            allocator::range_lockstep_allocation_nodes(buffer->buffer_distribution_spec(), buffer->impl().shard_spec_);
+        range_lockstep_cores.emplace(buffer->address(), CoreRangeSet(ttsl::Span<const CoreCoord>(cores)));
+    }
+    std::vector<ScopedL1Allocation> result;
+    result.reserve(ranges.size());
+    for (const auto& [begin, end] : ranges) {
+        const auto it = range_lockstep_cores.find(begin);
+        result.push_back(ScopedL1Allocation{
+            .begin = begin,
+            .end = end,
+            .cores = it != range_lockstep_cores.end() ? std::optional<CoreRangeSet>(it->second) : std::nullopt});
+    }
+    return result;
+}
+
 std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_dram_allocations() const {
     return get_allocated_ranges(BufferType::DRAM);
 }
@@ -426,6 +452,25 @@ std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_l1_per_core_al
     }
     using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
     return l1_manager_->get_allocated_ranges(AllocatorID{bank_id + 1});
+}
+
+std::optional<DeviceAddr> AllocatorImpl::get_allocation_size(BufferType buffer_type, DeviceAddr address) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    switch (buffer_type) {
+        case BufferType::DRAM: return dram_manager_->get_allocation_size(address);
+        case BufferType::L1: return l1_manager_->get_allocation_size(address);
+        case BufferType::L1_SMALL: return l1_small_manager_->get_allocation_size(address);
+        default: return std::nullopt;
+    }
+}
+
+std::optional<DeviceAddr> AllocatorImpl::get_l1_per_core_allocation_size(uint32_t bank_id, DeviceAddr address) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (config_->allocator_mode != AllocatorMode::HYBRID) {
+        return std::nullopt;
+    }
+    using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
+    return l1_manager_->get_allocation_size(address, AllocatorID{bank_id + 1});
 }
 
 bool AllocatorImpl::is_buffer_allocated_at(size_t unique_id, DeviceAddr address) const {

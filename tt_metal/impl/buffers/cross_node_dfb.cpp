@@ -7,6 +7,8 @@
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
+#include "impl/allocator/allocator.hpp"
+#include "impl/buffers/buffer_impl.hpp"
 #include "impl/dataflow_buffer/cross_node_dfb.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
@@ -223,6 +225,10 @@ void CrossNodeDFB::setup_buffers(BufferType buffer_type) {
         },
         device_);
     data_address_ = static_cast<uint32_t>(owned_dfb_buffer_->address());
+    data_buffer_type_ = buffer_type;
+    data_sub_device_id_ = std::nullopt;
+    data_buffer_id_ = owned_dfb_buffer_->unique_id();
+    data_allocated_size_per_bank_ = device_->allocator_impl()->get_allocation_size(buffer_type, data_address_);
     allocate_config_buffer(buffer_type);
     build_config_pages();
 }
@@ -235,6 +241,9 @@ void CrossNodeDFB::validate_data_buffer(Buffer& data_buffer) const {
         buffer_type == BufferType::L1 || buffer_type == BufferType::L1_SMALL,
         "CrossNodeDFB data buffer must be L1 or L1_SMALL, got {}",
         static_cast<int>(buffer_type));
+    TT_FATAL(
+        !data_buffer.impl().per_core_allocation_,
+        "CrossNodeDFB data buffer must use lockstep allocation, not per-core allocation");
     TT_FATAL(
         is_compatible_borrowed_device(device_, data_buffer.device()),
         "CrossNodeDFB data buffer device does not match Create device");
@@ -271,9 +280,19 @@ void CrossNodeDFB::set_data_address(uint32_t data_address) {
     data_address_ = data_address;
 }
 
+void CrossNodeDFB::record_borrowed_data_metadata(const Buffer& data_buffer) {
+    data_buffer_type_ = data_buffer.buffer_type();
+    data_sub_device_id_ = data_buffer.impl().owner_sub_device_id();
+    data_buffer_id_ = data_buffer.impl().owner_buffer_id();
+    const auto& target_allocator =
+        data_sub_device_id_.has_value() ? device_->allocator_impl(*data_sub_device_id_) : device_->allocator_impl();
+    data_allocated_size_per_bank_ = target_allocator->get_allocation_size(data_buffer_type_, data_address_);
+}
+
 void CrossNodeDFB::setup_buffers_with_borrowed_data(Buffer& data_buffer) {
     validate_data_buffer(data_buffer);
     set_data_address(static_cast<uint32_t>(data_buffer.address()));
+    record_borrowed_data_metadata(data_buffer);
     allocate_config_buffer(data_buffer.buffer_type());
     build_config_pages();
 }
@@ -282,6 +301,7 @@ void CrossNodeDFB::retarget_data_buffer(Buffer& data_buffer) {
     validate_data_buffer(data_buffer);
     TT_FATAL(config_buffer_ != nullptr, "CrossNodeDFB config buffer must already exist for retarget");
     set_data_address(static_cast<uint32_t>(data_buffer.address()));
+    record_borrowed_data_metadata(data_buffer);
     // Host-only rebuild; device L1 is unchanged until the next program launch.
     build_config_pages();
 }

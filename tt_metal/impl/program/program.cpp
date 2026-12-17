@@ -1070,7 +1070,9 @@ std::vector<std::string> ProgramImpl::get_registered_mesh_socket_parameter_names
     return names;
 }
 
-detail::BoundTensorFootprint detail::make_bound_buffer_footprint(const distributed::MeshBuffer& mesh_buffer) {
+detail::BoundTensorFootprint detail::make_bound_buffer_footprint(
+    const distributed::MeshBuffer& mesh_buffer,
+    const std::optional<distributed::MeshCoordinateRangeSet>& device_ranges) {
     const auto& local_cfg = mesh_buffer.device_local_config();
     const Buffer* ref_buffer = mesh_buffer.get_reference_buffer();
     BoundTensorFootprint footprint{
@@ -1078,7 +1080,13 @@ detail::BoundTensorFootprint detail::make_bound_buffer_footprint(const distribut
         .address = mesh_buffer.address(),
         .size_per_bank = ref_buffer->aligned_size_per_bank(),
         .buffer_id = mesh_buffer.unique_id(),
-        .sub_device_id = local_cfg.sub_device_id};
+        .sub_device_id = local_cfg.sub_device_id,
+        .device_ranges = device_ranges};
+    if (const auto* owned = std::get_if<distributed::MeshBuffer::OwnedBufferState>(&mesh_buffer.state_);
+        owned != nullptr && owned->backing_buffer != nullptr && owned->backing_buffer->impl().allocator_ != nullptr) {
+        footprint.allocated_size_per_bank =
+            owned->backing_buffer->impl().allocator_->get_allocation_size(local_cfg.buffer_type, mesh_buffer.address());
+    }
     if (ref_buffer->buffer_type() == BufferType::L1 || ref_buffer->buffer_type() == BufferType::L1_SMALL) {
         if (ref_buffer->buffer_distribution_spec().has_value()) {
             const auto dist_cores = ref_buffer->buffer_distribution_spec()->cores_with_data();
@@ -1087,13 +1095,32 @@ detail::BoundTensorFootprint detail::make_bound_buffer_footprint(const distribut
             footprint.cores = ref_buffer->shard_spec().grid();
         }
         if (ref_buffer->impl().per_core_allocation_) {
+            auto in_device_ranges = [&](const distributed::MeshCoordinate& coord) {
+                if (!device_ranges.has_value()) {
+                    return true;
+                }
+                return std::any_of(
+                    device_ranges->ranges().begin(), device_ranges->ranges().end(), [&](const auto& range) {
+                        return range.contains(coord);
+                    });
+            };
             for (const auto& [coord, entry] : mesh_buffer.buffers_) {
-                if (!entry.is_local()) {
+                if (!entry.is_local() || !in_device_ranges(coord)) {
                     continue;
                 }
                 const Buffer* dev_buf = entry.value().get();
-                if (dev_buf == nullptr) {
-                    continue;
+                TT_FATAL(
+                    dev_buf != nullptr,
+                    "Expected local per-core device buffer at mesh coordinate {} to be non-null",
+                    coord);
+                if (!footprint.allocated_size_per_bank.has_value() && !dev_buf->impl().per_core_addresses_.empty() &&
+                    dev_buf->impl().allocator_ != nullptr) {
+                    const auto& [first_core, first_addr] = *dev_buf->impl().per_core_addresses_.begin();
+                    if (const auto* bank_ids = dev_buf->impl().allocator_->find_bank_ids(BufferType::L1, first_core);
+                        bank_ids != nullptr && !bank_ids->empty()) {
+                        footprint.allocated_size_per_bank =
+                            dev_buf->impl().allocator_->get_l1_per_core_allocation_size(bank_ids->front(), first_addr);
+                    }
                 }
                 for (const auto& [core, addr] : dev_buf->impl().per_core_addresses_) {
                     footprint.per_core_ranges.push_back({.device_coord = coord, .core = core, .address = addr});
@@ -1104,8 +1131,9 @@ detail::BoundTensorFootprint detail::make_bound_buffer_footprint(const distribut
     return footprint;
 }
 
-detail::BoundTensorFootprint detail::make_bound_tensor_footprint(const MeshTensor& tensor) {
-    return make_bound_buffer_footprint(tensor.mesh_buffer());
+detail::BoundTensorFootprint detail::make_bound_tensor_footprint(
+    const MeshTensor& tensor, const std::optional<distributed::MeshCoordinateRangeSet>& device_ranges) {
+    return make_bound_buffer_footprint(tensor.mesh_buffer(), device_ranges);
 }
 
 void ProgramImpl::set_bound_tensor_footprint(const std::string& name, const detail::BoundTensorFootprint& footprint) {

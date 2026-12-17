@@ -231,6 +231,9 @@ struct BoundTensorFootprint {
     BufferType buffer_type = BufferType::DRAM;
     DeviceAddr address = 0;
     DeviceAddr size_per_bank = 0;
+    // Allocator-reserved block size per bank (may exceed size_per_bank due to DRAM-alignment padding or HYBRID
+    // per-page alignment). When unset, verification rounds size_per_bank up to the allocator's dram_alignment.
+    std::optional<DeviceAddr> allocated_size_per_bank;
     // MeshBuffer::unique_id() of the tensor's allocation when it was bound. Empty when the tensor does not own its
     // allocation.
     std::optional<size_t> buffer_id;
@@ -238,12 +241,17 @@ struct BoundTensorFootprint {
     std::optional<SubDeviceId> sub_device_id;
     // Sharded L1/L1_SMALL cores, if the buffer is sharded (nullopt for interleaved).
     std::optional<CoreRangeSet> cores;
+    // Mesh coordinates that access this buffer (nullopt means all local devices in the mesh).
+    std::optional<distributed::MeshCoordinateRangeSet> device_ranges;
     // Non-empty for per-core HYBRID L1 allocations, where each (device, core) has its own address.
     std::vector<PerCoreTensorRange> per_core_ranges;
 };
 
-BoundTensorFootprint make_bound_buffer_footprint(const distributed::MeshBuffer& mesh_buffer);
-BoundTensorFootprint make_bound_tensor_footprint(const MeshTensor& tensor);
+BoundTensorFootprint make_bound_buffer_footprint(
+    const distributed::MeshBuffer& mesh_buffer,
+    const std::optional<distributed::MeshCoordinateRangeSet>& device_ranges = std::nullopt);
+BoundTensorFootprint make_bound_tensor_footprint(
+    const MeshTensor& tensor, const std::optional<distributed::MeshCoordinateRangeSet>& device_ranges = std::nullopt);
 
 // The internal implementation of the Program class. Program is a view of this class that's usable by API clients.
 class ProgramImpl : public std::enable_shared_from_this<ProgramImpl> {

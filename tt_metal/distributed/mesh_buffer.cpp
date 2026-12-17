@@ -191,7 +191,7 @@ bool build_all_device_buffers_at_allocation(MeshDevice& mesh_device) {
 // Builds the non-owning Buffer for one device of `mesh_buffer`, at the mesh buffer's lockstep address.
 std::shared_ptr<Buffer> create_device_buffer_at_lockstep_address(const MeshBuffer& mesh_buffer, IDevice* device) {
     const auto& config = mesh_buffer.device_local_config();
-    return BufferImpl::create(
+    auto buffer = BufferImpl::create(
         device,
         mesh_buffer.address(),
         mesh_buffer.device_local_size(),
@@ -200,6 +200,9 @@ std::shared_ptr<Buffer> create_device_buffer_at_lockstep_address(const MeshBuffe
         config.sharding_args,
         config.bottom_up,
         /*sub_device_id=*/std::nullopt);  // TODO: sub_device_id is unsupported
+    buffer->impl().backing_unique_id_ = mesh_buffer.unique_id();
+    buffer->impl().backing_sub_device_id_ = config.sub_device_id;
+    return buffer;
 }
 
 // Guards the lazily built entries of MeshBuffer::buffers_ and the change of MeshBuffer::state_ in deallocate(). A pool

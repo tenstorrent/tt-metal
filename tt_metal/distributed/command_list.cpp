@@ -535,16 +535,18 @@ void CommandList::Impl::verify_no_dram_overlap() const {
 
 void CommandList::Impl::replay(bool blocking, bool check_dram_overlap) const {
     validate();
-    if (check_dram_overlap) {
-        verify_no_dram_overlap();
-    }
-    // Queued ahead of the commands, as trace replay does, so the prefetcher can start filling the pipes while the
-    // consumers are dispatched. Queued under the same API lock as the commands, after the list is accepted, so a
-    // rejected list sends nothing and concurrent replays reach the pipes in the order their consumers run.
-    std::function<void()> queue_prefetcher_requests;
-    if (!tensor_prefetcher_requests.requests.empty()) {
-        queue_prefetcher_requests = [this] {
-            mesh_device->impl().tensor_prefetcher(mesh_device).replay_captured_nolock(tensor_prefetcher_requests);
+    // Run overlap validation and prefetcher replay under the CQ API lock, after trace-capture and active
+    // sub-device-manager checks pass, and ahead of command submission so a rejected list queues nothing and concurrent
+    // replays reach the pipes in the order their consumers run.
+    std::function<void()> before_submit;
+    if (check_dram_overlap || !tensor_prefetcher_requests.requests.empty()) {
+        before_submit = [this, check_dram_overlap] {
+            if (check_dram_overlap) {
+                verify_no_dram_overlap();
+            }
+            if (!tensor_prefetcher_requests.requests.empty()) {
+                mesh_device->impl().tensor_prefetcher(mesh_device).replay_captured_nolock(tensor_prefetcher_requests);
+            }
         };
     }
     as_fd_queue(mesh_device->mesh_command_queue(bound_cq_id))
@@ -554,7 +556,7 @@ void CommandList::Impl::replay(bool blocking, bool check_dram_overlap) const {
             *command_buffer,
             sub_device_manager_id,
             blocking,
-            queue_prefetcher_requests);
+            before_submit);
 }
 
 void CommandList::Impl::update_args(const CmdListArgPatch& patch, bool blocking) {
@@ -612,9 +614,11 @@ void CommandList::Impl::update_args(const CmdListArgPatch& patch, bool blocking)
             TT_FATAL(tensor_words.size() == target.num_words, "Command-list tensor parameter '{}' changed size", *name);
             stage(target, tensor_words);
         }
-        const auto footprint = ::tt::tt_metal::detail::make_bound_tensor_footprint(tensor);
         for (const size_t slot : registry.tensor_region_slots.at(name)) {
-            staged_regions.emplace_back(slot, footprint);
+            staged_regions.emplace_back(
+                slot,
+                ::tt::tt_metal::detail::make_bound_tensor_footprint(
+                    tensor, registry.tensor_regions[slot].device_ranges));
         }
     }
 
@@ -1136,6 +1140,7 @@ void CommandListBuilderImpl::add(
     std::map<std::pair<const ::tt::tt_metal::detail::ProgramImpl*, std::string>, size_t> region_slot_of;
     for (auto& [device_range, program] : workload.get_programs()) {
         const auto& program_impl = program.impl();
+        const distributed::MeshCoordinateRangeSet program_device_ranges(device_range);
         for (const auto& param_name : program_impl.get_registered_tensor_parameter_names()) {
             const auto* footprint = program_impl.get_bound_tensor_footprint(param_name);
             TT_FATAL(
@@ -1143,25 +1148,32 @@ void CommandListBuilderImpl::add(
                 "TensorParameter '{}' has no bound tensor. Call Program::set_program_run_args before recording "
                 "the workload",
                 param_name);
+            BoundTensorFootprint scoped_footprint = *footprint;
+            scoped_footprint.device_ranges = program_device_ranges;
+            std::erase_if(scoped_footprint.per_core_ranges, [&](const auto& entry) {
+                return !device_range.contains(entry.device_coord);
+            });
             region_slot_of.emplace(std::pair{&program_impl, param_name}, tensor_regions.size() + new_regions.size());
-            new_regions.push_back(*footprint);
+            new_regions.push_back(std::move(scoped_footprint));
         }
         new_recorded_cores.push_back(make_recorded_core_usage(device_range, program_impl));
         for (const auto& [slot_id, gdfb] : program_impl.cross_node_dfbs()) {
             (void)slot_id;
             if (const auto& cfg_buf = gdfb.config_mesh_buffer(); cfg_buf != nullptr) {
-                new_auxiliary_regions.push_back(make_bound_buffer_footprint(*cfg_buf));
+                new_auxiliary_regions.push_back(make_bound_buffer_footprint(*cfg_buf, program_device_ranges));
             }
             if (const auto& data_buf = gdfb.owned_data_mesh_buffer(); data_buf != nullptr) {
-                new_auxiliary_regions.push_back(make_bound_buffer_footprint(*data_buf));
+                new_auxiliary_regions.push_back(make_bound_buffer_footprint(*data_buf, program_device_ranges));
             } else {
                 new_auxiliary_regions.push_back(BoundTensorFootprint{
-                    .buffer_type = gdfb.config_buffer().buffer_type(),
+                    .buffer_type = gdfb.data_buffer_type(),
                     .address = gdfb.buffer_address(),
                     .size_per_bank = gdfb.ring_size(),
-                    .buffer_id = std::nullopt,
-                    .sub_device_id = std::nullopt,
-                    .cores = gdfb.all_cores()});
+                    .allocated_size_per_bank = gdfb.data_allocated_size_per_bank(),
+                    .buffer_id = gdfb.data_buffer_id(),
+                    .sub_device_id = gdfb.data_sub_device_id(),
+                    .cores = gdfb.all_cores(),
+                    .device_ranges = program_device_ranges});
             }
         }
         for (const auto& [core, participants] : program_impl.get_per_core_prefetcher_pipes()) {
@@ -1221,10 +1233,13 @@ void CommandListBuilderImpl::add_tensor_prefetcher_request(
             prefetcher_pipe_records.push_back(experimental::make_prefetcher_pipe_liveness_record(pipe_impl));
         }
     }
+    const std::optional<distributed::MeshCoordinateRangeSet> request_device_ranges =
+        device_subset.has_value() ? std::optional<distributed::MeshCoordinateRangeSet>(*device_subset) : std::nullopt;
     for (const auto& input : input_tensors) {
-        auxiliary_buffer_regions.push_back(make_bound_tensor_footprint(input.tensor.get()));
+        auxiliary_buffer_regions.push_back(make_bound_tensor_footprint(input.tensor.get(), request_device_ranges));
         if (input.group_selector.has_value()) {
-            auxiliary_buffer_regions.push_back(make_bound_tensor_footprint(input.group_selector->mask.get()));
+            auxiliary_buffer_regions.push_back(
+                make_bound_tensor_footprint(input.group_selector->mask.get(), request_device_ranges));
         }
     }
 }
