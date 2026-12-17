@@ -3617,8 +3617,12 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_host_rdma_connection_i
         builder_context.requires_host_rdma(),
         "The fabric was built without host_rdma channels: set TT_METAL_ENABLE_FABRIC_HOST_RDMA=1 before fabric init");
     const auto& layout = builder_context.get_router_channel_layout(fabric_node_id, eth_chan);
-    TT_FATAL(!layout.senders[0].empty(), "Router {} eth chan {} has no VC0 senders", fabric_node_id, eth_chan);
-    const auto sender_channel = static_cast<uint32_t>(layout.senders[0].size() - 1);
+    TT_FATAL(
+        layout.host_rdma_sender.has_value(),
+        "Router {} eth chan {} has no host_rdma channel",
+        fabric_node_id,
+        eth_chan);
+    const uint32_t sender_channel = *layout.host_rdma_sender;
     TT_FATAL(
         sender_channel != get_worker_connected_sender_channel(),
         "Router {} eth chan {}: the host_rdma channel must not be the worker channel ({})",
@@ -3626,7 +3630,14 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_host_rdma_connection_i
         eth_chan,
         sender_channel);
     auto info = get_router_connection_info(fabric_node_id, eth_chan, sender_channel);
-    info.edm_direction = static_cast<uint8_t>(this->get_eth_chan_direction(fabric_node_id, eth_chan));
+    // an inter-domain perimeter router has no fabric link: it faces its port's direction
+    const auto& ports = builder_context.get_inter_domain_ports();
+    const auto port = std::find_if(ports.begin(), ports.end(), [&](const internal::InterDomainPort& p) {
+        return p.node == fabric_node_id && p.eth_chan == eth_chan;
+    });
+    info.edm_direction = static_cast<uint8_t>(
+        port != ports.end() ? this->routing_direction_to_eth_direction(port->direction)
+                            : this->get_eth_chan_direction(fabric_node_id, eth_chan));
     return info;
 }
 

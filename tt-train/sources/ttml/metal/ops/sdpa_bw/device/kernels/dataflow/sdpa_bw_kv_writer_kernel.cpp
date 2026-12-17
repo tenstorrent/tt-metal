@@ -34,7 +34,7 @@ void kernel_main() {
     // Get compile-time arguments
     constexpr uint32_t kWt = get_compile_time_arg_val(0);              // key width in tiles (grad_K)
     constexpr uint32_t vWt = get_compile_time_arg_val(1);              // value width in tiles (grad_V)
-    constexpr uint32_t Ht = get_compile_time_arg_val(2);               // sequence length in tiles
+    constexpr uint32_t Kt = get_compile_time_arg_val(2);               // key/value sequence length in tiles
     constexpr uint32_t q_heads = get_compile_time_arg_val(3);          // number of query heads
     constexpr uint32_t heads_per_group = get_compile_time_arg_val(4);  // heads per group
 
@@ -57,26 +57,26 @@ void kernel_main() {
 
     const uint32_t num_of_groups = q_heads / heads_per_group;
 
-    // Writes grad_V and grad_K for one global row of the (B, num_of_groups, Ht) grid of K/V tile rows; each output has
-    // the same shape as its input, (B, kNH, S, kEmbd) and (B, vNH, S, vEmbd).
+    // Writes grad_V and grad_K for one global row of the (B, num_of_groups, Kt) grid of K/V tile rows; each output has
+    // the same shape as its input, (B, kNH, Sk, kEmbd) and (B, vNH, Sk, vEmbd).
     auto write_row = [&](const uint32_t global_row_idx) {
-        const uint32_t batch_idx = global_row_idx / (num_of_groups * Ht);
-        const uint32_t s_tile_idx = global_row_idx % Ht;                   // position in sequence (tile idx)
-        const uint32_t group_idx = (global_row_idx / Ht) % num_of_groups;  // which group of K and V we are processing
+        const uint32_t batch_idx = global_row_idx / (num_of_groups * Kt);
+        const uint32_t s_tile_idx = global_row_idx % Kt;                   // position in sequence (tile idx)
+        const uint32_t group_idx = (global_row_idx / Kt) % num_of_groups;  // which group of K and V we are processing
 
         if constexpr (compute_grad_value) {
-            const uint32_t grad_v_row_base_tiles = ((batch_idx * num_of_groups + group_idx) * Ht + s_tile_idx) * vWt;
+            const uint32_t grad_v_row_base_tiles = ((batch_idx * num_of_groups + group_idx) * Kt + s_tile_idx) * vWt;
             write_tiles_by_row(cb_grad_value, grad_value_addr_generator, grad_v_row_base_tiles, vWt, tile_bytes_v, vWt);
         }
 
         if constexpr (compute_grad_key) {
-            const uint32_t grad_k_row_base_tiles = ((batch_idx * num_of_groups + group_idx) * Ht + s_tile_idx) * kWt;
+            const uint32_t grad_k_row_base_tiles = ((batch_idx * num_of_groups + group_idx) * Kt + s_tile_idx) * kWt;
             write_tiles_by_row(cb_grad_key, grad_key_addr_generator, grad_k_row_base_tiles, kWt, tile_bytes_k, kWt);
         }
     };
 
 #ifdef BALANCED_PARALLELISM
-    constexpr uint32_t pairs_per_seq = Ht / 2;
+    constexpr uint32_t pairs_per_seq = Kt / 2;
 
     // Runtime args reuse: num_rows_to_process = num_pairs, start_row = start_pair_idx
     for (uint32_t p = 0; p < num_rows_to_process; ++p) {
@@ -86,10 +86,10 @@ void kernel_main() {
         const uint32_t pair_in_seq = global_pair_idx % pairs_per_seq;
 
         const uint32_t light_row_in_seq = pair_in_seq;
-        const uint32_t heavy_row_in_seq = Ht - 1 - pair_in_seq;
+        const uint32_t heavy_row_in_seq = Kt - 1 - pair_in_seq;
 
-        const uint32_t light_global_row = seq_idx * Ht + light_row_in_seq;
-        const uint32_t heavy_global_row = seq_idx * Ht + heavy_row_in_seq;
+        const uint32_t light_global_row = seq_idx * Kt + light_row_in_seq;
+        const uint32_t heavy_global_row = seq_idx * Kt + heavy_row_in_seq;
 
         write_row(heavy_global_row);
         write_row(light_global_row);

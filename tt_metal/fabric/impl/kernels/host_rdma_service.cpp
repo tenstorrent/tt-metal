@@ -44,6 +44,8 @@ struct ChannelState {
 };
 
 struct Packet {
+    uint32_t addr;  // its header, padded, in the staging buffer
+    uint32_t alloc_bytes;
     uint32_t header_and_payload_bytes;
     uint8_t channel;
     bool last_of_request;
@@ -74,9 +76,42 @@ uint32_t writes_issued = 0;
 uint32_t next_channel = 0;
 
 FORCE_INLINE uint32_t trid_of(uint32_t index) { return index + 1; }
-FORCE_INLINE uint32_t staging_of(uint32_t index) {
-    return header->staging_addr + index * header->staging_stride + HEADER_PAD;
-}
+// The staging buffer: one byte ring that packets of every direction share, allocated as they are started and freed as
+// they retire, both in window order. Allocations are NOC_DRAM_READ_ALIGNMENT_BYTES aligned, so a header HEADER_PAD in
+// puts the payload at the DRAM read alignment. An allocation that would cross the end starts over at the base and is
+// charged the bytes it skipped, so freeing in order gives them back.
+struct StagingRing {
+    uint32_t base;
+    uint32_t size;
+    uint32_t tail;
+    uint32_t used;
+
+    void init(uint32_t ring_base, uint32_t ring_size) {
+        base = ring_base;
+        size = ring_size;
+        tail = 0;
+        used = 0;
+    }
+    // Returns false while the oldest packets still hold the bytes; otherwise sets addr and the bytes to free later.
+    bool try_alloc(uint32_t bytes, uint32_t& addr, uint32_t& alloc_bytes) {
+        const uint32_t aligned = align(bytes, NOC_DRAM_READ_ALIGNMENT_BYTES);
+        const bool wrap = tail + aligned > size;
+        const uint32_t skipped = wrap ? size - tail : 0;
+        if (used + skipped + aligned > size) {
+            return false;
+        }
+        if (wrap) {
+            tail = 0;
+        }
+        addr = base + tail;
+        alloc_bytes = skipped + aligned;
+        tail += aligned;
+        used += alloc_bytes;
+        return true;
+    }
+    void free(uint32_t alloc_bytes) { used -= alloc_bytes; }
+};
+StagingRing staging_ring;
 
 // Blackhole's BabyRISCV can perform a later load before the stores that issued a NoC request, so a poll of the
 // request's transaction ID could otherwise see nothing outstanding.
@@ -142,6 +177,7 @@ void retire_acked_packets() {
         if (p.last_of_request) {
             state(p.channel).consumed++;
         }
+        staging_ring.free(p.alloc_bytes);
         head = tt::tt_fabric::wrap_increment<abi::WINDOW>(head);
         in_flight--;
         writes_issued--;
@@ -170,7 +206,7 @@ void send_packets_whose_reads_landed() {
             stateful_cmd_bufs_channel = p.channel;
         }
         s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid(
-            staging_of(index), p.header_and_payload_bytes, trid_of(index), noc_index);
+            p.addr, p.header_and_payload_bytes, trid_of(index), noc_index);
         wait_until_noc_took_request(s.conn.get_stateful_send_data_noc_cmd_buf());
         s.packets_reading--;
         writes_issued++;
@@ -204,8 +240,14 @@ void start_packets_round_robin() {
             const uint32_t remaining = s.req.size - s.bytes_packetized;
             const uint32_t payload = remaining < ch.max_payload ? remaining : ch.max_payload;
             const bool last = payload == remaining;
+            const uint32_t header_and_payload_bytes = align(HEADER_BYTES + payload, abi::NOC_ALIGNMENT);
+            uint32_t slot_addr;
+            uint32_t slot_bytes;
+            if (!staging_ring.try_alloc(HEADER_PAD + header_and_payload_bytes, slot_addr, slot_bytes)) {
+                return;  // the buffer frees as the oldest packets retire
+            }
             const uint32_t index = tt::tt_fabric::wrap_increment_n<abi::WINDOW>(head, in_flight);
-            const uint32_t staging = staging_of(index);
+            const uint32_t staging = slot_addr + HEADER_PAD;
 
             form_header(staging, s, payload, last);
             noc_async_read_set_trid(trid_of(index));
@@ -218,7 +260,9 @@ void start_packets_round_robin() {
             Packet& p = window[index];
             p.channel = static_cast<uint8_t>(c);
             p.last_of_request = last;
-            p.header_and_payload_bytes = align(HEADER_BYTES + payload, abi::NOC_ALIGNMENT);
+            p.addr = staging;
+            p.alloc_bytes = slot_bytes;
+            p.header_and_payload_bytes = header_and_payload_bytes;
             s.packets_reading++;
             in_flight++;
             s.bytes_packetized += payload;
@@ -280,6 +324,7 @@ void kernel_main() {
     for (uint32_t c = 0; c < abi::MAX_CHANNELS; c++) {
         initialized[c] = false;
     }
+    staging_ring.init(header->staging_addr, header->staging_bytes);
 #ifdef COMPILE_FOR_DRISC
     // The control plane gives every Tensix core this chip's routing table, and a DRAM core none.
     noc_async_read(
