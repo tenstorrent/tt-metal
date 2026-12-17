@@ -211,6 +211,10 @@ std::vector<ProgramDescriptor> die_programs(
                     const auto gd = gen_defines(g, r, d, s.mc, cnt);
                     rd.back().defines.insert(rd.back().defines.end(), gd.begin(), gd.end());
                 }
+                if (s.nat) {  // GCL2: natural G (xag_common.h XAG_NAT): the die's rank picks each segment's slice
+                    rd.back().defines.emplace_back("XAG_NAT", "1");
+                    rd.back().defines.emplace_back("XAG_RANK", std::to_string(r));
+                }
                 std::vector<uint32_t> a{xa, ga, arr, s.delay, rdy, opp.first, opp.second};
                 a.insert(a.end(), gate_flat.begin(), gate_flat.end());
                 wr_args.push_back(a);
@@ -227,6 +231,10 @@ std::vector<ProgramDescriptor> die_programs(
                     if (s.gen) {
                         const auto gd = gen_defines(g, r, d, s.mc, cnt);
                         v.back().defines.insert(v.back().defines.end(), gd.begin(), gd.end());
+                    }
+                    if (s.nat) {
+                        v.back().defines.emplace_back("XAG_NAT", "1");
+                        v.back().defines.emplace_back("XAG_RANK", std::to_string(r));
                     }
                 }
             }
@@ -290,7 +298,7 @@ struct Prog2D {
 Prog2D program_2d(
     const WeightLayout& w, const Epilogue& epi, const CclEnv& env, uint32_t a_addr, uint32_t w_addr, uint32_t out_addr,
     const cost2d::Chunk& ch, std::optional<uint32_t> budget, std::optional<uint32_t> nt0, const mm2d::Mm2dExtra& extra,
-    std::optional<uint32_t> a_io, std::optional<uint32_t> o_io) {
+    std::optional<uint32_t> a_io, std::optional<uint32_t> o_io, uint32_t bias_addr = 0, bool out_l1 = false) {
     Automatmul2DChunk k;
     const auto& c = ch.cfg;
     k.Mt = ch.Mt;
@@ -319,6 +327,10 @@ Prog2D program_2d(
     io.a_accessor_ct = env.a_accessor_ct;
     io.out_accessor_ct = env.out_accessor_ct;
     io.kernel_dir = env.kernel_dir;
+    // GCL2: a fused bias (Epilogue::bias; baked: the call is keyed by its address) and an L1 interleaved output
+    io.bias_addr = bias_addr;
+    io.bias_accessor_ct = env.bias_accessor_ct;
+    io.out_l1 = out_l1;
     mm2d::Mm2dExtra ex = extra;
     // KRN (DESIGN.md 2.41, the collectives fix): the DRAM output written posted, each writer fencing its own; under
     // XRS_SIG the writer fences each phase before its signal (mm2d_in1_sender_writer.cpp, xrs_in1_receiver_writer.cpp),
@@ -472,9 +484,10 @@ void check_m_chunks(const std::vector<cost2d::Chunk>& chunks, uint32_t Nbt, uint
 
 AgPlan plan_fused_ag(
     const WeightLayout& w, const cost::CostEpi& epi, uint32_t kbw, uint32_t S, const RingGeo& ring,
-    const cost::Geometry& geo) {
+    const cost::Geometry& geo, bool out_l1) {
     Plan2DArgs a;
     a.grid = mm_grid(&ring);
+    a.out_l1 = out_l1;  // GCL2
     for (uint32_t d : divisors(kbw)) {
         if (kbw % d == 0) {
             a.ibws.push_back(d);
@@ -642,9 +655,31 @@ std::vector<CclLaunch> build_fused_ag(
     const AgPlan& plan, const CclEnv& env, const AgIo& io) {
     const uint32_t L = env.ring.L;
     std::vector<CclLaunch> out;
+    TT_FATAL(!io.nat || ilv == 2, "automatmul CCL: the natural G layout runs the full interleave");
+    // GCL2 (DESIGN.md 2.47): a natural-K weight (read in place): the in0 sender maps this die's ring K order onto the
+    // natural G (XAG_NAT, XAG_ORD), the in1 senders read the natural weight rows of each ring-order K block (AMM_KMAP)
+    auto nat_defines = [&](KernelDescriptor& in0, Kernels& ks, uint32_t r) {
+        const auto ord = ring_order(env.ring, r);
+        add_defines(in0, {{"XAG_NAT", "1"}, {"XAG_ORD", join(std::vector<uint32_t>(ord.begin() + 1, ord.end()))}});
+        if (std::none_of(in0.defines.begin(), in0.defines.end(), [](const auto& d) { return d.first == "XAG_NG"; })) {
+            add_defines(in0, {{"XAG_NG", std::to_string(env.ring.n)}});
+        }
+        bool any = false;
+        for (auto& k : ks) {
+            if (base(k.kernel_source) == "mm2d_in1_sender_writer.cpp") {
+                add_defines(k, {{"AMM_KMAP", "1"},
+                                {"AMM_KMAP_ORD", join(ord)},
+                                {"AMM_KMAP_KTL", std::to_string(Ktl)},
+                                {"AMM_KMAP_KBW", std::to_string(kbw)}});
+                any = true;
+            }
+        }
+        TT_FATAL(any, "automatmul CCL: the fused program has no in1 sender for the natural weight's K map");
+    };
     for (size_t i = 0; i < plan.chunks.size(); ++i) {
         const auto& c = plan.chunks[i];
-        auto pp = program_2d(w, epi, env, io.g, io.w, io.out, c, std::nullopt, std::nullopt, {}, std::nullopt, 2);
+        auto pp = program_2d(w, epi, env, io.g, io.w, io.out, c, std::nullopt, std::nullopt, {}, std::nullopt, 2,
+                             io.bias, io.out_l1);
         auto& prog = pp.p.program;
         auto ks = prog.kernels;
         auto& k0 = ks[0];  // the in0 sender (program_2d's first kernel)
@@ -675,14 +710,21 @@ std::vector<CclLaunch> build_fused_ag(
             Spec spec(S / 32, Ktl, L, 8, 12, 2, plan.cores, vxy, std::nullopt, WORKER_SEM_BASE, kbw, ilv,
                       plan.row_chunks);
             spec.set_group(env.ring);
-            spec.mc = mc_ok(env.ring);  // GCL: FusedAG gathers by multicast on a general group
+            spec.tb = io.tb;    // GCL2: the activation's pages
+            spec.nat = io.nat;  // GCL2: natural G (store-and-forward only)
+            spec.mc = !io.nat && mc_ok(env.ring);  // GCL: FusedAG gathers by multicast on a general group
             spec.swap = plan.noc == 0;  // X9: sender on NoC0 = xag_wr on NCRISC, xag_rd on BRISC
             const Other o{ks, prog.cbs, sems_};
             const RingGeo& g = env.ring;
             const uint32_t segk = spec.segk;
             ln.dies = die_programs(spec, env, io.x, io.g, [&](uint32_t r) {
                 if (!spec.gen) {
-                    return o;
+                    if (!io.nat) {
+                        return o;
+                    }
+                    Other od = o;
+                    nat_defines(od.ks[0], od.ks, r);
+                    return od;
                 }
                 // GCL: the in0 senders' gate table of rank r (xfu_in0_sender.cpp XAG_GEN)
                 Other od = o;
@@ -701,6 +743,9 @@ std::vector<CclLaunch> build_fused_ag(
                     add_defines(od.ks[0], {{"XAG_MC", "1"},
                                            {"XAG_ORD", join(std::vector<uint32_t>(ord.begin() + 1, ord.end()))}});
                 }
+                if (io.nat) {
+                    nat_defines(od.ks[0], od.ks, r);
+                }
                 return od;
             });
             const auto ws = worker_slots(ks.size(), spec, 0, std::nullopt);
@@ -711,7 +756,11 @@ std::vector<CclLaunch> build_fused_ag(
             pd.semaphores = sems_;
             pd.cbs = prog.cbs;
             ln.dies.assign(env.ring.n, pd);
-            if (mc_ok(env.ring)) {  // GCL: later chunks read the multicast gather's absolute G too
+            if (io.nat) {  // GCL2: later chunks read the natural G and the natural weight too
+                for (uint32_t r = 0; r < env.ring.n; ++r) {
+                    nat_defines(ln.dies[r].kernels[0], ln.dies[r].kernels, r);
+                }
+            } else if (mc_ok(env.ring)) {  // GCL: later chunks read the multicast gather's absolute G too
                 for (uint32_t r = 0; r < env.ring.n; ++r) {
                     const auto ord = ring_order(env.ring, r);
                     add_defines(ln.dies[r].kernels[0],
@@ -1372,10 +1421,12 @@ std::vector<CclLaunch> build_fused_rsd(
 // ------------------------------------------------------------------------------------------------ AllGather
 CclLaunch build_all_gather(
     uint32_t S, uint32_t K, uint32_t kbw, uint32_t ilv, uint32_t L, const CclEnv& env, uint32_t x_addr,
-    uint32_t g_addr) {
+    uint32_t g_addr, uint32_t tb, bool nat) {
     Spec s(S / 32, K / 32, L, 8, 12, 1, {}, {}, std::array<uint32_t, 3>{0, 0, 0}, 0, kbw, kbw ? ilv : 0);
     s.swap = true;  // X7: senders on NoC0
     s.set_group(env.ring);
+    s.tb = tb;    // GCL2: the activation's pages (2-tile packets: <= 2 x 2048 B, inside the 4352 B fabric payload)
+    s.nat = nat;  // GCL2: natural G (the split's matmul reads it with the natural weight)
     CclLaunch ln;
     ln.dies = die_programs(s, env, x_addr, g_addr, [](uint32_t) { return Other{}; });
     ln.slots = worker_slots(0, s, 0, 1);

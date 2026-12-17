@@ -39,6 +39,9 @@ struct CollectiveWeight {
     uint32_t Nb = 0;                     // "rs": the output block width per die
     uint32_t axis = 1;                   // GCL: the mesh axis the collective runs on (its groups: ring_of)
     bool force_line = false;             // GCL: prepared under the debug hook CCL_LINE=1 (line schedule on a ring)
+    // GCL2 (DESIGN.md 2.47): a ttnn weight read in place in its natural K order (wrap_ag_weight / wrap_rs_weight), not
+    // a prepared one. W is then the caller's tensor of the current call only (bound by the call, never kept)
+    bool natural = false;
     std::map<std::string, std::shared_ptr<CclCall>> calls;
 };
 using CollectiveWeightPtr = std::shared_ptr<CollectiveWeight>;
@@ -60,12 +63,37 @@ CollectiveWeightPtr prepare_rs_weight(
     uint32_t N, tt::tt_metal::DataType dtype, ttnn::experimental::prim::automatmul::Fidelity fid,
     std::optional<uint32_t> axis = std::nullopt);
 
+// GCL2 (DESIGN.md 2.47): a ttnn weight read in place, as tt-metal's fused ops take it: per die [K, N'] (AG: K the
+// gathered width, N' the die's columns; swiglu: N' = 2 n in gate / up tile pairs, tt-metal's fuse_swiglu layout) or
+// [K_r, N] (RS: the row-parallel shard), bf16 / bf8_b / bf4_b / fp32 TILE, DRAM interleaved or DRAM WIDTH_SHARDED
+// (wrap_weight's layouts). The weight object holds the layout only; each call passes the tensor (w_tensor).
+CollectiveWeightPtr wrap_ag_weight(
+    const Tensor& t, ttnn::experimental::prim::automatmul::Fidelity fid, uint32_t kbw = 0,
+    std::optional<uint32_t> axis = std::nullopt, bool swiglu = false);
+CollectiveWeightPtr wrap_rs_weight(
+    const Tensor& t, ttnn::experimental::prim::automatmul::Fidelity fid, std::optional<uint32_t> axis = std::nullopt);
+
+// GCL2: a call's I/O options (tt-metal's fused ops' arguments)
+struct CclOpts {
+    std::optional<tt::tt_metal::DataType> dtype;              // output dtype (default: x's, as tt-metal)
+    std::optional<tt::tt_metal::MemoryConfig> memory_config;  // output placement (default DRAM interleaved)
+    std::optional<Tensor> bias;    // per die [..., 1, N'] (RS: added to the die's partial before the reduction)
+    std::optional<Tensor> output;  // persistent output: written in place (its dtype, TILE, interleaved)
+    std::optional<Tensor> gather_buffer;  // AG: the gathered x (tt-metal's persistent_output_buffer)
+    std::optional<Tensor> w_tensor;       // a natural weight's tensor for this call (wrap_*_weight)
+};
+
 // path: nullopt (priced), "fused" | "split" (AG); "decoupled" | "fused" | "split" (RS)
 Tensor all_gather_matmul(
     const Tensor& x, CollectiveWeight& w, const std::optional<std::string>& activation,
-    const std::optional<std::string>& path, const std::string& kernel_dir);
+    const std::optional<std::string>& path, const std::string& kernel_dir, const CclOpts& opts = {});
 Tensor matmul_reduce_scatter(
-    const Tensor& x, CollectiveWeight& w, const std::optional<std::string>& path, const std::string& kernel_dir);
+    const Tensor& x, CollectiveWeight& w, const std::optional<std::string>& path, const std::string& kernel_dir,
+    const CclOpts& opts = {});
+
+// GCL2: tt-metal's reduce_scatter_minimal_async of a matmul output p [..., S, N] over the weight's groups
+Tensor ccl_tt_rs(const Tensor& p, CollectiveWeight& w, const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+                 const std::optional<Tensor>& output);
 
 // the prices of a call shape (diagnostics): AG {fused, split, gather, stall, ...}; RS {split, fused, decoupled}
 std::vector<std::pair<std::string, double>> ccl_prices(

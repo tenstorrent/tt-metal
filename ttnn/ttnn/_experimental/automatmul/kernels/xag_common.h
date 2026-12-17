@@ -140,6 +140,16 @@ constexpr bool HALF = true;
 constexpr uint32_t DSTB[] = {BLK_OUT, BLK_FWD_DST};
 constexpr uint32_t SRCB[] = {0xff, BLK_FWD_SRC};
 #endif
+#ifdef XAG_NAT
+// GCL2 (DESIGN.md 2.47): G in natural K order (slice s at columns [s Ktl, (s + 1) Ktl) of every row, the same pages on
+// every die), for a weight read in place in its natural K order (the matmul's in0 / in1 readers map the ring K order
+// onto it). Segment k of a worker's sequence carries one slice: the forward worker (DIR 0) its own slice, then the
+// slices its upstream neighbours sent (rank - k); the backward worker rank + k. Source (this die's G) and destination
+// (the neighbour's G) pages of a forwarded tile are therefore the same page.
+static_assert(!RS && ILV == 2, "the natural G layout is the all-gather's, with the full interleave");
+constexpr uint32_t NAT_RANK = XAG_RANK;
+constexpr uint32_t nat_slice(uint32_t k) { return DIR == 0 ? (NAT_RANK + NG - k % NG) % NG : (NAT_RANK + k) % NG; }
+#endif
 // packets of segment k of sub-block i in a sequence of nseg segments, and of the whole sequence of sub-block i
 constexpr uint32_t seg_np(uint32_t i, uint32_t k, uint32_t nseg) {
     return (HALF && k > 0 && k + 1 == nseg) ? s_nh(i) : s_na(i);
@@ -261,6 +271,8 @@ struct Cur {
     FORCE_INLINE uint32_t xp() const { return rk + XC0 + kbw + c; }
     // GCL multicast: slice s's page in G's absolute order (row of NG slices, gather K blocks of all slices in turn)
     FORCE_INLINE uint32_t ga(uint32_t s) const { return r4 + NG * kbw + s * W + c; }
+    // GCL2 natural G (XAG_NAT): slice s's page in natural K order
+    FORCE_INLINE uint32_t gn(uint32_t s) const { return r4 + s * Ktl + kbw + c; }
     FORCE_INLINE uint32_t gp(uint32_t b) const {
         if constexpr (RS) {
             return r4 + GC0 + kbw + c;

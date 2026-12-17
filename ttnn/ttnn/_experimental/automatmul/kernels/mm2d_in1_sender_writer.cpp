@@ -141,6 +141,26 @@ void kernel_main() {
     constexpr uint32_t num_blocks_inner_dim = get_compile_time_arg_val(7);
     constexpr uint32_t num_blocks_w_dim = get_compile_time_arg_val(8);
     constexpr uint32_t num_blocks_h_dim = get_compile_time_arg_val(9);
+#ifdef AMM_KMAP
+    // GCL2 (DESIGN.md 2.47): the fused all-gather's matmul runs K in this die's ring order (own slice, then gather K
+    // block kb of each remote slice in G block order: xfu_in0_sender.cpp); a weight read in place keeps its natural K
+    // order, so K block blk reads the natural rows that block holds. AMM_KMAP_ORD: ring_order(rank), own slice first.
+#if defined(AMM_IN1_COLREAD) || defined(AMM_IN1_PIPE) || defined(AMM_IN1_SPLIT) || defined(IN1_KPERM) || \
+    defined(IN1_DRAM_WIDTH_SHARDED) || defined(IN1_DRAM_HEIGHT_SHARDED) || defined(IN1_SHARDED) || defined(AMM_IL_NOC1)
+#error "AMM_KMAP: the interleaved tile read or the strips only"
+#endif
+    constexpr uint32_t KM_ORD[] = {AMM_KMAP_ORD};
+    constexpr uint32_t KM_KTL = AMM_KMAP_KTL, KM_KBW = AMM_KMAP_KBW, KM_NB1 = sizeof(KM_ORD) / sizeof(KM_ORD[0]) - 1;
+    static_assert(KM_KTL % in1_block_h == 0 && KM_KBW % in1_block_h == 0, "AMM_KMAP: K blocks inside gather K blocks");
+    auto amm_kmap = [&](uint32_t blk) -> uint32_t {  // the natural K tile of K block blk's first row
+        constexpr uint32_t XKB = KM_KTL / in1_block_h, R = KM_KBW / in1_block_h;
+        if (blk < XKB) {
+            return KM_ORD[0] * KM_KTL + blk * in1_block_h;
+        }
+        const uint32_t j = blk - XKB, jb = j / R, sl = jb % KM_NB1, kb = jb / KM_NB1;
+        return KM_ORD[1 + sl] * KM_KTL + kb * KM_KBW + (j - jb * R) * in1_block_h;
+    };
+#endif
 
     // in1 mcast args
     constexpr uint32_t in1_mcast_num_dests = get_compile_time_arg_val(12);
@@ -462,7 +482,11 @@ void kernel_main() {
 #ifdef IN1_STRIPS
     // segment i covers strip_seg[4i+3] tile columns of one strip; every K row of a segment is one contiguous read
     auto strips_read = [&](uint32_t blk, uint32_t l1_base) {
+#ifdef AMM_KMAP
+        const uint32_t k0 = amm_kmap(blk);  // GCL2: the natural K row of this ring-order block
+#else
         const uint32_t k0 = blk * in1_block_h;
+#endif
 #ifdef AMM_IN1_EARLY
         noc_async_read_set_trid((blk % 15) + 1);  // K10: unique among the <= 2 blocks in flight; set before the reads
 #endif
@@ -829,6 +853,11 @@ void kernel_main() {
                             dfb_in1.get_write_ptr();  // copy start address of block, to be used for mcasting
 
                         // Copy in1 block into CB, as the default kernel
+#ifdef AMM_KMAP
+                        // GCL2: this ring-order K block's natural rows (in1_tensor_stride_h tiles per K row)
+                        in1_tensor_current_inner_dim_block_start_tile_id =
+                            in1_tensor_current_w_dim_block_tile_id + amm_kmap(block) * in1_tensor_stride_h;
+#endif
                         uint32_t in1_tensor_row_start_tile_id = in1_tensor_current_inner_dim_block_start_tile_id;
 #ifdef AMM_IN1_SPLIT
                         *amm_il_addr = static_cast<uint32_t>(in1_start_address);
