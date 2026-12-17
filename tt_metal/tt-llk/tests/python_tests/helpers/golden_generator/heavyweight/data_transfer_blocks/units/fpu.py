@@ -16,6 +16,7 @@ from helpers.llk_params import MathFidelity, MathOperation
 
 from ..l1_support import L1Support
 from ..storage import (
+    DEST_MANTISSA_BITS,
     dest_to_src_storage,
     to_dest_storage,
     truncate_mantissa,
@@ -241,15 +242,23 @@ class Fpu:
         values: torch.Tensor,
         dest_format: DataFormat = DataFormat.Float32,
         current: Optional[torch.Tensor] = None,
+        *,
+        truncate: bool = False,
     ) -> torch.Tensor:
         """Write a math result into Dest.
 
         Rounded on the way *in*, not on the way out to L1, so a multi-pass op
-        passing `current` to accumulate rounds on every pass.
+        passing `current` to accumulate rounds on every pass. With `truncate`
+        the low bits are dropped instead, as a MOVA2D or MOVB2D into a 16-bit
+        Dest does.
         """
         self.l1.check_dest_format(dest_format)
         if current is not None:
             values = self._accumulate(values, current)
+        keep = DEST_MANTISSA_BITS.get(dest_format)
+        if truncate and keep is not None:
+            # On the Dest grid now, so the rounding below has nothing to round.
+            values = truncate_mantissa(values, keep)
         warn_dest_ties_unmodelled(
             values, dest_format, self.dest_ties_away, self.l1.name
         )

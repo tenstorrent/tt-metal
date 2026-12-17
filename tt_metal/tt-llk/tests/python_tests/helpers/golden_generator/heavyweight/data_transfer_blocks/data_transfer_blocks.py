@@ -142,9 +142,16 @@ class DataTransferBlocks:
         values: torch.Tensor,
         dest_format: DataFormat = DataFormat.Float32,
         current: Optional[torch.Tensor] = None,
+        *,
+        truncate: bool = False,
     ) -> torch.Tensor:
-        """Write a math result into Dest, replacing or accumulating."""
-        return self.arch.fpu.src_to_dest(values, dest_format, current)
+        """Write a math result into Dest, replacing or accumulating.
+
+        With `truncate` the write drops the low bits, as a MOV does.
+        """
+        return self.arch.fpu.src_to_dest(
+            values, dest_format, current, truncate=truncate
+        )
 
     def dest_to_srcA(
         self,
