@@ -45,8 +45,8 @@ combine's int32 snap keeps its sums bit-identical in any landing order.
 * Reader (`quantized_row_stage.hpp`, `RowStager`): the row's values into the row CB (Int8: behind each Bfp8_b tile's
   exponent section), its cells into a scratch; once landed, Int8's exponents into the tiles, Fp8E4m3's FP16 factor
   tiles (a factor a DEST row).
-* Compute (`quantized_row_weigh.hpp`, `RowWeigher`): Int8 a datacopy of the Bfp8_b tile; Fp8E4m3 an ELWMUL of the
-  codes by the factor column (fp8 unpacks to FP16, and the FPU takes one exponent family); then the gate x 1 / q and
+* Compute (`quantized_row_weigh.hpp`, `RowWeigher`): Int8 uses the BF16 broadcast multiply and snap on Bfp8_b pages; Fp8E4m3 an ELWMUL of the
+  codes by the factor column (fp8 unpacks to FP16, and the FPU takes one exponent family); then, for FP8, the gate x 1 / q and
   the snap on the SFPU. Output rows stay bf16 (`out_row_bytes`).
 
 ## Historical measurements on the original branch (2026-11-25)

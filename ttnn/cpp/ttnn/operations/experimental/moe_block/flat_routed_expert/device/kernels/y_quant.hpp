@@ -166,11 +166,15 @@ ALWI void quantize_pass(
         const uint32_t dest_row = row < 16 ? row : row + 16;  // faces 0 / 2 (left), + 16: faces 1 / 3 (right)
         volatile uint16_t* cell =
             reinterpret_cast<volatile uint16_t*>(cells + row * cell_stride_bytes + 2 * TILES * pass);
+        // A volatile read from DEST costs a round trip. Read once per distinct scale.
 #pragma GCC unroll 3
-        for (uint32_t tile = 0; tile < TILES; ++tile) {
-            const uint32_t block = tile / BLOCK_TILES;  // its scale: slot `block`, column block % 2
+        for (uint32_t block = 0; block < TILES / BLOCK_TILES; ++block) {
             const uint32_t e = (dest[(dest_row + (block / 2) * 16) * 16 + block % 2] >> 23) + bias;
-            cell[tile] = static_cast<uint16_t>(e | (e << 8));
+            const auto pair = static_cast<uint16_t>(e | (e << 8));
+#pragma GCC unroll 3
+            for (uint32_t j = 0; j < BLOCK_TILES; ++j) {
+                cell[block * BLOCK_TILES + j] = pair;
+            }
         }
     }
 #endif

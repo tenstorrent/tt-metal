@@ -103,8 +103,8 @@ def golden(y, gates, fmt, block, n_rows, *, accumulator=False):
     for n in range(n_rows):
         s, t = n % POOL, n % TOKENS
         scaled = (rows[s] * factor[s]).float()
-        # The production BF16 accumulator snaps ties away from zero. RowWeigher uses ties to even.
-        if accumulator and fmt == "bf16":
+        # The production BF16 and INT8 accumulator snaps ties away from zero. RowWeigher uses ties to even.
+        if accumulator and fmt != "fp8":
             rounded = torch.copysign(torch.floor(scaled.abs() + 0.5), scaled)
         else:
             rounded = torch.round(scaled)

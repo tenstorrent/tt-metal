@@ -155,15 +155,18 @@ void compute_schedule() {
                 PACK((cells = get_local_cb_interface(cells_cb).fifo_wr_ptr << 4));
                 PACK(({  // (the cells' spare bytes: 0)
                     volatile uint32_t* c = reinterpret_cast<volatile uint32_t*>(cells);
-                    for (uint32_t i = 0; i < 32 * quantized_row::kCellBytes / 4; ++i) {
-                        c[i] = 0;
+                    constexpr uint32_t words = quantized_row::kCellBytes / 4;
+                    for (uint32_t i = 0; i < 32; ++i) {
+                        for (uint32_t w = columns / 2; w < words; ++w) {
+                            c[i * words + w] = 0;
+                        }
                     }
                 }));
             }
             for (uint32_t first_column = 0; first_column < columns; first_column += pass_columns) {
                 const uint32_t width = columns - first_column < pass_columns ? columns - first_column : pass_columns;
                 const bool last_pass = first_column + width == columns;
-                if constexpr (columns > pass_columns) {
+                if constexpr (!quantized_y && columns > pass_columns) {
                     matmul_block_init<use_row_mop>(
                         h_cb, weight_cb, false, width, row_batch, row_batch > 1 ? 1u : in0_block_k_tiles);
                 } else if constexpr (batch_two_rows) {

@@ -147,12 +147,10 @@ void kernel_main() {
     constexpr uint32_t cb_finished = get_named_compile_time_arg_val(combine_names::kFinishedCb);
     constexpr uint32_t cb_sync = get_named_compile_time_arg_val(combine_names::kSyncCb);
     static_assert(top_k >= 1 && top_k < 256, "top_k must be in [1, 255]: rows_seen counts a token's rows in a byte");
-    // quantized rows (common/kernels/quantized_row.hpp): row x gate (and the snap) through quantized_row::RowWeigher -
-    // fp8 against its factor tiles (cb_fac), int8 read as Bfp8_b tiles; the gate on the SFPU (its bf16 bits from the
-    // gate tile's element 0)
+    // INT8 arrives as native Bfp8_b pages. It can use the same BF16 gate broadcast and snap as BF16 rows.
+    // FP8 needs a separate factor tile and applies the gate on the SFPU after dequantization.
     constexpr auto row_format =
         static_cast<quantized_row::Format>(get_named_compile_time_arg_val(combine_names::kRowFormat));
-    constexpr bool quantized_rows = quantized_row::is_quantized(row_format);
     constexpr bool fp8_rows = row_format == quantized_row::Format::Fp8E4m3;
     constexpr uint32_t cb_fac = get_named_compile_time_arg_val(combine_names::kFactorCb);
     constexpr uint32_t cb_b = fp8_rows ? cb_fac : cb_w;
@@ -170,12 +168,12 @@ void kernel_main() {
     // the broadcast multiply uses ADDR_MOD 0-3 and its own unpack / math MOPs, the SFPU init sets only ADDR_MOD 7, the
     // SFPU config and the RWC counters, so neither undoes the other. Only an early write-out changes the setup, and it
     // puts it back (below).
-    if constexpr (quantized_rows) {
+    if constexpr (fp8_rows) {
         Weigher::init();
     } else {
         mul_bcast_scalar_init(cb_row, cb_w);
     }
-    if constexpr (snap && !quantized_rows) {
+    if constexpr (snap && !fp8_rows) {
         snap_sfpu_init();
     }
     // the packer's L1 accumulate as last set: off for a token's first row (overwrites its cb_acc slot), on after
@@ -273,8 +271,8 @@ void kernel_main() {
         if constexpr (fp8_rows) {
             cb_wait_front(cb_fac, tiles_per_row);
         }
-        // (quantized rows: the gate's bf16 bits, element 0 of the gate tile)
-        const uint32_t gate_bits = quantized_rows ? read_tile_value(cb_w, 0, 0) & 0xFFFFu : 0u;
+        // (FP8 rows: the gate's bf16 bits, element 0 of the gate tile)
+        const uint32_t gate_bits = fp8_rows ? read_tile_value(cb_w, 0, 0) & 0xFFFFu : 0u;
         // (a packer config write waits for the packs in flight: only when the value changes, not every row)
         if (const uint32_t want = rows_seen[token] ? 1 : 0; want != l1_acc) {
             pack_reconfig_l1_acc(want);
@@ -283,14 +281,14 @@ void kernel_main() {
         for (uint32_t first = 0; first < tiles_per_row; first += kDestTiles) {
             const uint32_t count = chunk_tiles<tiles_per_row>(first);
             tile_regs_acquire();
-            if constexpr (quantized_rows) {
+            if constexpr (fp8_rows) {
                 Weigher::weigh(first, count, gate_bits);
             } else {
                 for (uint32_t j = 0; j < count; ++j) {
                     mul_tiles_bcast_scalar(cb_row, cb_w, first + j, 0, j);
                 }
             }
-            if constexpr (snap && !quantized_rows) {
+            if constexpr (snap && !fp8_rows) {
                 for (uint32_t j = 0; j < count; ++j) {
                     snap_to_sign_magnitude_count_tile<inverse_snap_step_bits>(j);
                 }
@@ -320,12 +318,12 @@ void kernel_main() {
             // back to accumulating (begin_output()'s reverse; L1 accumulate comes back on with the next row)
             reconfig_data_format_srca(cb_row);
             pack_reconfig_data_format(cb_acc);
-            if constexpr (quantized_rows) {
+            if constexpr (fp8_rows) {
                 Weigher::init();
             } else {
                 mul_bcast_scalar_init(cb_row, cb_w);
             }
-            if constexpr (snap && !quantized_rows) {
+            if constexpr (snap && !fp8_rows) {
                 snap_sfpu_init();
             }
         }

@@ -88,6 +88,8 @@ struct RowStager {
             volatile tt_l1_ptr uint32_t* cell = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cells_l1);
             volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row_l1);
             uint32_t w = 0;
+            // Use immediate offsets for the exponent words, including crossings of BFP8 pages.
+#pragma GCC unroll 32
             for (uint32_t c = 0; c < producers; ++c, cell += kCellBytes / 4) {
 #pragma GCC unroll 4
                 for (uint32_t j = 0; j < kCellWords; ++j, ++w) {
