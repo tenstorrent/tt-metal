@@ -431,3 +431,19 @@ def test_reshape_small_tile_view_to_its_own_shape(device):
     result = ttnn.reshape(viewed, viewed.shape)
     assert list(result.shape) == [16, 32]
     assert_equal(torch_input[:16], ttnn.to_torch(result))
+
+
+def test_small_tile_view_to_sharded_does_not_recurse(device, expect_error):
+    """A small-tile tensor isn't normalized (the rebuild takes 32x32 tiles only), so converting a padded view of one to
+    sharded memory reaches the copy's own validation instead of retrying the normalization forever."""
+    torch_input = torch.randn([32, 32]).bfloat16()
+    full = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device, tile=ttnn.Tile((16, 32)))
+    viewed = ttnn.reshape(full, ttnn.Shape([16, 32]), ttnn.Shape([32, 32]))
+    memory_config = ttnn.create_sharded_memory_config(
+        (32, 32),
+        core_grid=ttnn.CoreGrid(x=1, y=1),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        use_height_and_width_as_shard_shape=True,
+    )
+    with expect_error(RuntimeError, "same tile shape"):
+        ttnn.to_memory_config(viewed, memory_config)
