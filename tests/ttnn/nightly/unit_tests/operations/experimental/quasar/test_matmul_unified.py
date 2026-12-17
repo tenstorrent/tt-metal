@@ -39,6 +39,8 @@ Run on the Quasar simulator (one config per process; a sim-side hang ignores pyt
     timing on Quasar.
 """
 
+import math
+
 import pytest
 import torch
 
@@ -1705,11 +1707,19 @@ def test_auto_config_block_sharded_caps_per_core_to_output(
     a, b = _randn(*a_shape), _randn(*b_shape)
     a_t = ttnn.from_torch(a, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
     b_t = ttnn.from_torch(b, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
+    # Quasar's unified matmul keeps the given shard grid, so it needs one core per output shard. On Wormhole /
+    # Blackhole the legacy config computes the grid itself, and a one-column BLOCK_SHARDED grid would turn the
+    # output HEIGHT_SHARDED, so the 1x1 grid stays.
+    if _on_quasar(device):
+        shard_rows = -(-math.prod(a_shape[:-1]) // expected_shard_shape[0])
+        shard_cols = -(-b_shape[-1] // expected_shard_shape[1])
+    else:
+        shard_rows = shard_cols = 1
     out_mem = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.BLOCK_SHARDED,
         ttnn.BufferType.L1,
         ttnn.ShardSpec(
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(shard_cols - 1, shard_rows - 1))}),
             expected_shard_shape,
             ttnn.ShardOrientation.ROW_MAJOR,
         ),
