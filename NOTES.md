@@ -85,3 +85,9 @@ t2003-voicefix, expect audio equal to voicepad). Then: ponytail review, ttp chec
 - cliptext43 (text form, short 11-word line, seeds 43/44): words of line (of 11), extras, start second. Pass: 11/11 and 0 extras (as seed 42 text forms: 1.0, no extras).
 - Reading: if the voice form at 43/44 with the long line has <=1 extras while the short line gives extras -> model fills time after a short line (serving can send a line that fills the clip). If text form 43/44 is clean while voice 43/44 short line has extras -> voice form (reference) specific.
 - voicefinal (voice form, same inputs, final head af9b6fc1e621, seeds 42-44): 0 clipped, 1 sample at 1.0, raw dump present, words/likeness as clipvoice.
+
+## State 17:35 PST 12-16
+- Done: A, B, C clip rows (old head), D rows (not landed: mixed), F(1) from files. Ponytail pass on af9b6fc1e621 (ponytail.json in run dir; notes: _capture_audio loads decoder when trace_audio False, inf->nan in scale mode; both non-blocking).
+- Running: detached chain t2003-f2 (voicelong, cliptext43, voicefinal) waiting on blx04 broker (live stream held it 17:12). Results to out/<form>/. Read with read2003b.py on yyz2-c31u02 (T2003_LINE env for the long line; npy to in/ first).
+- Next: when jobs finish: read words/word times (outputs LINE=22 words for voicelong), m.py rows, check voicefinal 0 clipped + raw dump, then post ROWS; if voicefinal OK: ttp push af9b6fc1e621 (size 105 lines), note landed, reply to serving note 5cfacade4090c726, result.json message, obligation receipt o1079.
+- Update 17:07: o1099 mallow redo on Harry's clip is another task's (no owner yet); Flash arm there is HyperFlow-Flash.
