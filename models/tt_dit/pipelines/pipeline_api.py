@@ -36,7 +36,16 @@ class _Pipeline(Protocol[_R_co]):
 class PipelineAPIMixin:
     @classmethod
     def get_device_params(cls, mesh_shape: tuple[int, ...], **variant) -> dict:
-        """Kwargs for ttnn.open_mesh_device so that create_pipeline(mesh_device) works on this shape."""
+        """Kwargs for ttnn.open_mesh_device so that create_pipeline(mesh_device) works on this shape.
+
+        - Each class returns what that class needs to run.
+        - Modes of the same pipeline are keywords (`task=`, `traced=`, ...), never raw device values.
+        - A pipeline built on another overrides: `super()` (it may pick one of the parent's modes), then adjusts. A
+          parent never branches on its subclasses.
+        - Unknown shape: this architecture's preset, else the other architecture's, else `ValueError`. Pipelines
+          whose params do not depend on the shape do not raise.
+        - Tests add only `REQ_EXACT`, or a key for a labeled experiment.
+        """
         raise NotImplementedError(f"{cls.__name__} must define get_device_params")
 
     @cached_property
