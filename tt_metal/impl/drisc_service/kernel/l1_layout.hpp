@@ -31,8 +31,7 @@ constexpr uint32_t BATCH_WINDOWS_START = (MEM_DRISC_MAP_END - BATCH_WINDOWS_SIZE
 // Bounce arena for the DRAM <-> host streaming pipe: a byte ring of variably
 // sized extents (one per in-flight transaction), each capped at CHUNK_SIZE.
 constexpr uint32_t BOUNCE_BUFFER_START = align_power_of_2(MEM_DRISC_BANK_TO_NOC_SCRATCH, DRAM_ALIGNMENT);
-constexpr uint32_t CHUNK_SIZE = 24 * 1024;
-constexpr uint32_t BOUNCE_BUFFER_SIZE = 4 * CHUNK_SIZE;
+constexpr uint32_t BOUNCE_BUFFER_SIZE = 4 * tt::tt_metal::internal::drisc_service::abi::CHUNK_SIZE;
 
 static_assert(SCRATCH % PCIE_ALIGNMENT == 0);
 static_assert(SCRATCH + SCRATCH_SIZE <= MEM_DRISC_FIRMWARE_BASE);

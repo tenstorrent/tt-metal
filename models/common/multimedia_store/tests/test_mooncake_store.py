@@ -8,9 +8,11 @@ test_mooncake_store_integration.py."""
 import ctypes
 import gc
 import hashlib
+import os
 import sys
 import threading
 import weakref
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -52,7 +54,7 @@ class FakeClient:
         self.master_up = True
         self.lookups = 0
         self.registered = {}
-        self.registrable = 1 << 40  # bytes register_buffer accepts in one buffer
+        self.registrable = 1 << 40  # bytes register_buffer accepts in all, like RDMA within `ulimit -l`
         self.setup_rc = setup_rc
         self.unregister_rc = 0
         self.closed = False
@@ -68,7 +70,7 @@ class FakeClient:
         self.objects[key.hex() if isinstance(key, bytes) else key] = (segment, data, status, replicas)
 
     def register_buffer(self, ptr, size):
-        if size > self.registrable:
+        if sum(self.registered.values()) + size > self.registrable:
             return -1
         self.registered[ptr] = size
         return 0
@@ -81,11 +83,11 @@ class FakeClient:
     def health_check(self):
         return 0 if self.master_up else 2
 
-    def is_exist(self, key):
+    def batch_is_exist(self, keys):
         self.lookups += 1
         if not self.master_up:
-            return -1
-        return 1 if key in self.objects else 0
+            return [-900] * len(keys)  # RPC_FAIL
+        return [1 if key in self.objects else 0 for key in keys]
 
     def batch_get_replica_desc(self, keys):
         self.lookups += 1
@@ -201,18 +203,25 @@ def test_batch_mixes_local_and_remote(setup):
     assert (s["local_hits"], s["remote_hits"], s["fetch_calls"]) == (3, 3, 1)
 
 
-def test_one_missing_key_fails_the_batch(setup, expect_error):
-    _, reader, _, _ = setup
-    with expect_error(Missing, _key(9).hex()):
-        reader.fetch_batch([FetchRequest(_key(1)), FetchRequest(_key(9)), FetchRequest(_key(2))])
+def test_missing_keys_fail_only_their_requests(setup):
+    """The keys the lookup left out are checked in one more batched call; only the ones Mooncake says don't exist are
+    Missing, and the rest of the batch is read."""
+    client, reader, local, remote = setup
+    got = reader.fetch_batch(
+        [FetchRequest(_key(1)), FetchRequest(_key(9)), FetchRequest(_key(2)), FetchRequest(_key(8))]
+    )
+    assert bytes(got[0]) == local.tobytes() and bytes(got[2]) == remote.tobytes()
+    assert type(got[1]) is Missing and type(got[3]) is Missing
+    # The lookup, one existence check for both misses, the remote read's snapshot, the local key again.
+    assert client.lookups == 4
     s = reader.stats.snapshot()
-    assert (s["misses"], s["hits"]) == (1, 0)
+    assert (s["misses"], s["hits"], s["errors"]) == (2, 2, 0)
 
 
-def test_range_outside_value(setup, expect_error):
+def test_range_outside_value(setup):
     _, reader, local, _ = setup
-    with expect_error(ValueError, "outside the"):
-        reader.fetch_batch([FetchRequest(_key(1), local.nbytes - 1, 2)])
+    (got,) = reader.fetch_batch([FetchRequest(_key(1), local.nbytes - 1, 2)])
+    assert type(got) is ValueError and "outside the" in str(got)
 
 
 def test_read_buffer_starts_empty_and_grows_on_demand(setup):
@@ -230,16 +239,50 @@ def test_read_buffer_starts_empty_and_grows_on_demand(setup):
 
 
 def test_failed_buffer_registration_is_unavailable(setup, expect_error):
-    """A read buffer Mooncake refuses to register (e.g. over `ulimit -l` with RDMA) fails the read, and the next read
-    that fits registers one."""
+    """A read buffer Mooncake refuses to register (e.g. over `ulimit -l` with RDMA) fails the reads from other hosts,
+    not the values read in place. A buffer that can't grow is kept, also when it had to be unregistered to try."""
     client, reader, local, remote = setup
     client.registrable = remote.nbytes - 1
-    with expect_error(StoreUnavailable, "registering a"):
-        reader.fetch_batch([FetchRequest(_key(1)), FetchRequest(_key(2))])
-    assert not client.registered and reader.stats.snapshot()["errors"] == 1
-    assert bytes(reader.fetch(_key(1))) == local.tobytes()  # in place: needs no buffer
+    got = reader.fetch_batch([FetchRequest(_key(1)), FetchRequest(_key(2))])
+    assert bytes(got[0]) == local.tobytes()  # in place: needs no buffer
+    assert type(got[1]) is StoreUnavailable and "registering a" in str(got[1])
+    s = reader.stats.snapshot()
+    assert not client.registered and (s["errors"], s["read_buffer_failures"]) == (1, 1)
     (rows,) = reader.fetch_batch([FetchRequest(_key(2), 0, 4096)])
     assert bytes(rows) == remote[:4096].tobytes() and list(client.registered.values()) == [4096]
+    client.registrable = 6000  # 5000 B fits only once the 4096 B buffer is unregistered, and 8192 B not at all
+    (rows,) = reader.fetch_batch([FetchRequest(_key(2), 0, 5000)])
+    assert bytes(rows) == remote[:5000].tobytes() and list(client.registered.values()) == [5000]
+    (got,) = reader.fetch_batch([FetchRequest(_key(2), 0, 7000)])
+    assert type(got) is StoreUnavailable and "registering a 7000 B" in str(got)  # neither 10000 nor 7000 B
+    s = reader.stats.snapshot()
+    assert list(client.registered.values()) == [5000]
+    assert (s["read_buffer_bytes"], s["read_buffer_failures"]) == (5000, 2)
+    (rows,) = reader.fetch_batch([FetchRequest(_key(2), 0, 4000)])
+    assert bytes(rows) == remote[:4000].tobytes() and list(client.registered.values()) == [5000]
+    client.registrable = 4000  # 6000 B fits nowhere, and the 5000 B buffer no longer registers again
+    (got,) = reader.fetch_batch([FetchRequest(_key(2), 0, 6000)])
+    assert type(got) is StoreUnavailable and not client.registered and reader.stats.snapshot()["read_buffer_bytes"] == 0
+
+
+def test_read_buffer_that_cannot_be_allocated(setup, monkeypatch):
+    """Allocating the doubled size can fail where the exact size fits; the old buffer is kept when neither does."""
+    client, reader, _, remote = setup
+    reader.fetch_batch([FetchRequest(_key(2), 0, 4096)])
+    empty = np.empty
+
+    def allocate(size, dtype):
+        if size > 6000:
+            raise MemoryError
+        return empty(size, dtype=dtype)
+
+    monkeypatch.setattr(np, "empty", allocate)
+    (rows,) = reader.fetch_batch([FetchRequest(_key(2), 0, 5000)])
+    assert bytes(rows) == remote[:5000].tobytes() and list(client.registered.values()) == [5000]
+    client.unregister_rc = -1
+    (got,) = reader.fetch_batch([FetchRequest(_key(2), 0, 7000)])
+    assert type(got) is StoreUnavailable and str(got) == "allocating or registering a 7000 B read buffer failed"
+    assert list(client.registered.values()) == [5000]
 
 
 def test_missing_key(setup, expect_error):
@@ -263,16 +306,83 @@ def test_unfinished_put_reads_as_missing(setup, expect_error):
 def test_replicated_value_is_unavailable(setup, expect_error):
     client, reader, local, _ = setup
     client.put(_key(5), ME, local, replicas=2)
-    with expect_error(StoreUnavailable, "2 replicas"):
+    with expect_error(StoreUnavailable, "2 replicas") as e:
         reader.fetch(_key(5))
+    assert type(e.value) is StoreUnavailable
 
 
-def test_unreachable_master_is_unavailable(setup, expect_error):
+def test_unreachable_master_fails_the_batch(setup, expect_error):
     client, reader, _, _ = setup
     client.master_up = False
     with expect_error(StoreUnavailable, "unreachable"):
         reader.fetch_batch([FetchRequest(_key(1)), FetchRequest(_key(2))])
-    assert reader.stats.snapshot()["errors"] == 1
+    s = reader.stats.snapshot()
+    assert (s["errors"], s["unreachable"]) == (2, 1)
+    assert client.lookups == 0, "a master the client's pings found gone is not asked, so its timeouts are not waited"
+
+
+def test_an_outage_counts_once(setup, expect_error):
+    """However many fetches fail while the master is gone, the outage counts once, until a lookup answers again. With
+    no pings (pull mode), the lookups find it gone, each failed existence check counted."""
+    client, reader, local, _ = setup
+    client.health_check = lambda: 0
+    for _ in range(2):
+        client.master_up = False
+        for _ in range(2):
+            with expect_error(StoreUnavailable, "unreachable"):
+                reader.fetch(_key(1))
+        client.master_up = True
+        assert bytes(reader.fetch(_key(1))) == local.tobytes()
+    s = reader.stats.snapshot()
+    assert (s["unreachable"], s["master_failures"], s["master_timeouts"]) == (2, 4, 0)
+
+
+def test_timed_out_check_fails_the_batch_only_when_the_lookup_found_nothing(setup, expect_error):
+    """A master that found a key is up. In push mode the client's pings, not a wait, keep later fetches from calling a
+    master that is gone."""
+    client, reader, local, _ = setup
+    client.batch_is_exist = lambda keys: [-901] * len(keys)  # RPC_TIMEOUT
+    got = reader.fetch_batch([FetchRequest(_key(1)), FetchRequest(_key(3))])
+    assert bytes(got[0]) == local.tobytes() and type(got[1]) is StoreUnavailable and "(-901)" in str(got[1])
+    for _ in range(2):
+        with expect_error(StoreUnavailable, "unreachable"):
+            reader.fetch(_key(3))
+    s = reader.stats.snapshot()
+    assert client.lookups == 3 and (s["unreachable"], s["master_timeouts"], s["master_failures"]) == (1, 3, 0)
+
+
+@pytest.mark.parametrize(
+    "protocol, warned",
+    [
+        ("rdma", "MC_RPC_CONNECT_TIMEOUT_MS"),
+        ("tcp", "MC_RPC_CONNECT_TIMEOUT_MS, MC_TCP_STATUS_TIMEOUT_SEC, MC_TCP_PROGRESS_TIMEOUT_SEC"),
+    ],
+)
+def test_open_warns_about_timeouts_the_deployment_left_unset(monkeypatch, protocol, warned):
+    """Mooncake reads its timeouts from the environment, which open() leaves as it is. The TCP ones apply to tcp only,
+    and Mooncake reads one that is set but not above 0 as unset."""
+    monkeypatch.setattr(mooncake_store, "MooncakeDistributedStore", FakeClient)
+    for name in mooncake_store.MASTER_TIMEOUTS + mooncake_store.TCP_TIMEOUTS:
+        monkeypatch.setenv(name, "2000")
+    for name in ("MC_RPC_CONNECT_TIMEOUT_MS", "MC_TCP_STATUS_TIMEOUT_SEC"):
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("MC_TCP_PROGRESS_TIMEOUT_SEC", "")
+    warnings = []
+    monkeypatch.setattr(mooncake_store.logger, "warning", warnings.append)
+    MooncakeEmbeddingReader.open(replace(CONFIG, protocol=protocol)).close()
+    assert warnings == [f"[media_embedding_reader] {warned} unset or not above 0, so Mooncake waits 30 s for each"]
+    assert "MC_RPC_CONNECT_TIMEOUT_MS" not in os.environ
+
+
+@pytest.mark.parametrize("value", ["", "2s", "0", "-1"])
+def test_open_refuses_a_master_timeout_that_is_not_positive_milliseconds(monkeypatch, expect_error, value):
+    """Mooncake parses it with atoll: "" and "0" give 0 ms and "2s" 2 ms, timing every call to the master out at once,
+    and a negative value turns the timeout off."""
+    monkeypatch.setattr(mooncake_store, "MooncakeDistributedStore", lambda: pytest.fail("no client is created"))
+    monkeypatch.setenv("MC_RPC_TIMEOUT_MS", "2000")
+    monkeypatch.setenv("MC_RPC_CONNECT_TIMEOUT_MS", value)
+    with expect_error(StoreUnavailable, f"MC_RPC_CONNECT_TIMEOUT_MS={value!r}: each must be a positive number"):
+        MooncakeEmbeddingReader.open(CONFIG)
 
 
 def test_closed_reader_is_unavailable(setup, expect_error):
@@ -299,13 +409,26 @@ def test_plain_tuples_and_an_empty_batch(setup):
     assert reader.fetch_batch([]) == [] and client.lookups == lookups
 
 
-@pytest.mark.parametrize("rc", [-800, -900], ids=["peer_gone", "master_gone"])
-def test_failed_remote_read_is_unavailable(setup, rc, expect_error):
-    """The codes Mooncake returns when the host holding the value, or the master, has died."""
+def test_failed_remote_read_is_unavailable(setup):
+    """The code Mooncake returns when the host holding the value has died fails that request only."""
+    client, reader, local, _ = setup
+    client.get_into_ranges_from_snapshot = lambda *args: [[[-800]]]
+    got = reader.fetch_batch([FetchRequest(_key(1), 0, 8), FetchRequest(_key(2), 0, 8)])
+    assert bytes(got[0]) == local[:8].tobytes()
+    assert type(got[1]) is StoreUnavailable and "read -800 of" in str(got[1])
+
+
+def test_master_gone_during_a_remote_read_fails_the_batch(setup, expect_error):
     client, reader, _, _ = setup
-    client.get_into_ranges_from_snapshot = lambda *args: [[[rc]]]
-    with expect_error(StoreUnavailable, f"read {rc} of"):
-        reader.fetch_batch([FetchRequest(_key(1), 0, 8), FetchRequest(_key(2), 0, 8)])
+
+    def read(*args):
+        client.master_up = False
+        return [[[-900]]]
+
+    client.get_into_ranges_from_snapshot = read
+    with expect_error(StoreUnavailable, "unreachable"):
+        reader.fetch_batch([FetchRequest(_key(2), 0, 8)])  # remote only: no lookup after the read
+    assert reader.stats.snapshot()["unreachable"] == 1
 
 
 def test_mooncake_raising_is_unavailable(setup, expect_error):
@@ -316,16 +439,17 @@ def test_mooncake_raising_is_unavailable(setup, expect_error):
     def raises(*args):
         raise RuntimeError("binding failed")
 
-    client.batch_get_replica_desc = raises
-    with expect_error(StoreUnavailable, "lookup on segment .* Mooncake raised RuntimeError"):
-        reader.fetch(_key(1))
-    with expect_error(StoreUnavailable, "lookup on segment"):
-        reader.size(_key(1))
-    del client.batch_get_replica_desc
+    for call in ("health_check", "batch_get_replica_desc"):
+        setattr(client, call, raises)
+        with expect_error(StoreUnavailable, "lookup on segment .* Mooncake raised RuntimeError"):
+            reader.fetch(_key(1))
+        with expect_error(StoreUnavailable, "lookup on segment"):
+            reader.size(_key(1))
+        delattr(client, call)
     client.prepare_get_into_ranges_snapshot = raises
     with expect_error(StoreUnavailable, "read on segment .* Mooncake raised RuntimeError"):
         reader.fetch(_key(2))
-    assert reader.stats.snapshot()["errors"] == 2  # the two fetches; size() is a lookup, not a fetch
+    assert reader.stats.snapshot()["errors"] == 3  # the three fetches; size() is a lookup, not a fetch
 
 
 def _raise(*args):
@@ -415,11 +539,11 @@ def test_close_waits_for_a_read_in_progress(setup):
 
 
 @pytest.mark.parametrize("change", ["removed", "moved"])
-def test_local_value_changed_during_a_remote_read(setup, expect_error, change):
+def test_local_value_changed_during_a_remote_read(setup, change):
     """A batch that also reads from another host looks this host's values up again after that read: its lease may
-    have run out meanwhile, so one the master removed, or that is no longer on this host, fails the batch instead of
+    have run out meanwhile, so one the master removed, or that is no longer on this host, fails its request instead of
     coming back as a view of memory that may hold something else."""
-    client, reader, local, _ = setup
+    client, reader, local, remote = setup
     read = client.get_into_ranges_from_snapshot
 
     def read_then_change(*args):
@@ -432,23 +556,34 @@ def test_local_value_changed_during_a_remote_read(setup, expect_error, change):
 
     client.get_into_ranges_from_snapshot = read_then_change
     error, message = (Missing, _key(1).hex()) if change == "removed" else (StoreUnavailable, "changed on this host")
-    with expect_error(error, message):
-        reader.fetch_batch([FetchRequest(_key(1)), FetchRequest(_key(2))])
+    got = reader.fetch_batch([FetchRequest(_key(1)), FetchRequest(_key(2))])
+    assert type(got[0]) is error and message in str(got[0]) and bytes(got[1]) == remote.tobytes()
 
 
-def test_failed_unregistration_keeps_the_read_buffer(setup, expect_error):
-    """Growing the read buffer unregisters the old one. If Mooncake refuses, it may still use that memory, so the
-    reader keeps it rather than free it, and the read fails."""
+@pytest.mark.parametrize("raises", [False, True])
+def test_failed_unregistration_keeps_the_read_buffer(setup, expect_error, raises):
+    """Growing the read buffer unregisters the old one. If Mooncake refuses or its binding raises, it may still use
+    that memory, so the reader never frees it. The read goes to the new buffer, or fails when the new one fits only
+    without the old."""
     client, reader, _, remote = setup
+    n = remote.nbytes
     reader.fetch(_key(2))
-    (old,) = client.registered
-    client.put(_key(3), OTHER, np.zeros(2 * remote.nbytes, dtype=np.uint8))
-    client.unregister_rc = -1
-    with expect_error(StoreUnavailable, "unregistering the"):
-        reader.fetch(_key(3))
-    assert list(client.registered) == [old] and reader.stats.snapshot()["read_buffer_bytes"] == remote.nbytes
-    client.unregister_rc = 0
-    assert bytes(reader.fetch(_key(3))) == bytes(2 * remote.nbytes)
+    old = weakref.ref(reader._read_buffer)
+    client.put(_key(3), OTHER, np.zeros(2 * n, dtype=np.uint8))
+    client.put(_key(4), OTHER, np.zeros(4 * n, dtype=np.uint8))
+    if raises:
+        client.unregister_buffer = _raise
+    else:
+        client.unregister_rc = -1
+    assert bytes(reader.fetch(_key(3))) == bytes(2 * n)
+    gc.collect()
+    assert sorted(client.registered.values()) == [n, 2 * n] and old() is not None
+    client.registrable = 6 * n
+    with expect_error(StoreUnavailable, "unregistering the .* failed: " + ("RuntimeError" if raises else "-1")):
+        reader.fetch(_key(4))
+    s = reader.stats.snapshot()
+    assert sorted(client.registered.values()) == [n, 2 * n] and s["read_buffer_bytes"] == 2 * n
+    assert s["read_buffer_failures"] == 2
 
 
 @pytest.mark.parametrize(
@@ -459,7 +594,7 @@ def test_failed_lookup_with_a_healthy_master_is_unavailable(setup, expect_error,
     a miss: only a key Mooncake says doesn't exist is Missing."""
     client, reader, _, _ = setup
     client.batch_get_replica_desc = lambda keys: {}
-    client.is_exist = lambda key: exists
+    client.batch_is_exist = lambda keys: [exists] * len(keys)
     with expect_error(StoreUnavailable, message):
         reader.fetch(_key(1))
     s = reader.stats.snapshot()

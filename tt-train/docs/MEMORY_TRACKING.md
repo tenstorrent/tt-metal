@@ -167,29 +167,28 @@ This mode records allocations without actually allocating memory and executing o
 - `Cumulative Current[N] = Cumulative Current[N-1] + Segment Change[N]`
 - `Cumulative Peak[N] = max(Cumulative Peak[N-1], Cumulative Current[N-1] + Segment Peak[N])`
 
-## Example: NanoGPT Training Loop
+## Example: `train.py --track-memory`
 
-From `tt-train/sources/examples/nano_gpt/main.cpp`:
+From `tt-train/sources/examples/train/train.py` and its `MemoryTrackerCallback` (`callbacks.py`):
 
-```cpp
-// Line 327: Begin capture
-ttnn::ScopeGuard memory_usage_guard =
-    ttml::utils::MemoryUsageTracker::begin_capture(RunMode::NO_DISPATCH);
+```python
+# Begin capture, held for the whole run
+mem_guard = MemoryUsageTracker.begin_capture()
+MemoryUsageTracker.snapshot("ENTRY")
 
-// Line 553: After model creation
-ttml::utils::MemoryUsageTracker::snapshot("MODEL_CREATION");
+# After model creation
+MemoryUsageTracker.snapshot("MODEL_CREATION")
 
-// Line 638: After optimizer creation
-ttml::utils::MemoryUsageTracker::snapshot("OPTIMIZER_CREATION");
+# After optimizer creation
+MemoryUsageTracker.snapshot("OPTIMIZER_CREATION")
 
-// Lines 697-703: During training iteration
-memory_snapshot("FORWARD_PASS");
-loss->backward();
-memory_snapshot("BACKWARD_PASS");
+# During the first training step
+MemoryUsageTracker.snapshot("FORWARD_PASS")
+MemoryUsageTracker.snapshot("BACKWARD_PASS")
 
-// Lines 754-756: Print results
-ttml::utils::MemoryUsageTracker::end_capture("FIRST_ITERATION_COMPLETE");
-ttml::utils::MemoryUsageTracker::print_memory_usage();
+# After the first step: print results
+MemoryUsageTracker.end_capture("FIRST_ITERATION_COMPLETE")
+MemoryUsageTracker.print_memory_usage()
 ```
 
 ### TinyLlama Results Analysis
@@ -246,7 +245,7 @@ python scripts/analyze_memory.py --logs <logfile> [options]
 ```
 
 **Required:**
-- `--logs`: A single log file containing memory usage summaries created by training script ([cpp](/tt-train/sources/examples/nano_gpt/main.cpp) or [python](/tt-train/sources/examples/train/train.py)). Note: you can concatenate multiple training logs in one file, it would analyze them separately, and add all of them on the histogram
+- `--logs`: A single log file containing memory usage summaries created by the training script ([`train.py`](/tt-train/sources/examples/train/train.py) with `--track-memory`). Note: you can concatenate multiple training logs in one file, it would analyze them separately, and add all of them on the histogram
 
 **Optional:**
 - `--device_memory`: Device memory in bytes (default: 12GB)

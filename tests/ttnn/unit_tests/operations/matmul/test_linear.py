@@ -1655,11 +1655,13 @@ def _exact_batched_linear_inputs():
 
 
 @pytest.mark.parametrize("config_type", ["2d_mcast", "1d_mcast_in0"])
-@pytest.mark.parametrize("with_activation_arg", [False, True], ids=["fused_only", "fused_and_activation_arg"])
-def test_linear_fused_activation_after_post_processed_bias(device, config_type, with_activation_arg):
+@pytest.mark.parametrize(
+    "activation_arg", [None, "relu", "silu"], ids=["fused_only", "same_activation_arg", "different_activation_arg"]
+)
+def test_linear_fused_activation_after_post_processed_bias(device, config_type, activation_arg, expect_error):
     """Batched weights put the bias in a post-matmul add. The program config's fused_activation has to run after
-    that add, as activation(A @ B + bias), not activation(A @ B) + bias (#67353). An activation argument runs after
-    it."""
+    that add, as activation(A @ B + bias), not activation(A @ B) + bias (#67353). The same activation in the
+    activation argument runs once; a different one is an error (#35060)."""
     a, w, bias = _exact_batched_linear_inputs()
     relu = ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)
     if config_type == "2d_mcast":
@@ -1688,17 +1690,13 @@ def test_linear_fused_activation_after_post_processed_bias(device, config_type, 
         )
     put = lambda t: ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
 
+    if activation_arg == "silu":
+        with expect_error(RuntimeError, "different activations"):
+            ttnn.linear(put(a), put(w), bias=put(bias), program_config=program_config, activation=activation_arg)
+        return
     expected = torch.relu(a @ w + bias)
-    activation = None
-    if with_activation_arg:
-        activation = "silu"
-        expected = torch.nn.functional.silu(expected)
-    result = ttnn.linear(put(a), put(w), bias=put(bias), program_config=program_config, activation=activation)
-    output = ttnn.to_torch(result).float()
-    if with_activation_arg:
-        assert_with_pcc(expected, output, 0.999)
-    else:
-        assert torch.equal(output, expected)
+    result = ttnn.linear(put(a), put(w), bias=put(bias), program_config=program_config, activation=activation_arg)
+    assert torch.equal(ttnn.to_torch(result).float(), expected)
 
 
 def _batched_2d_mcast_config(fused_activation):
@@ -1742,14 +1740,22 @@ def test_linear_deferred_fused_activation_keeps_default_params(device, op_type, 
     ],
     ids=["logsigmoid", "hardswish"],
 )
-def test_linear_deferred_activations_run_in_order(device, op_type, golden):
-    """fused_activation, then an activation argument that runs in its own kernel, both after the bias."""
+def test_linear_deferred_activation_arg_after_bias(device, op_type, golden):
+    """An activation argument that runs in its own kernel runs after a post-processed bias. A program config's
+    fused_activation cannot be combined with a different activation argument (#35060)."""
     a, w, bias = _exact_batched_linear_inputs()
     a, w = a / 4, w / 4
     put = lambda t: ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    config = _batched_2d_mcast_config(ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU))
+    config = _batched_2d_mcast_config(None)
     output = ttnn.linear(put(a), put(w), bias=put(bias), program_config=config, activation=ttnn.UnaryWithParam(op_type))
-    assert_with_pcc(golden(torch.relu(a @ w + bias)), ttnn.to_torch(output).float(), 0.999)
+    assert_numeric_metrics(
+        golden(a @ w + bias),
+        ttnn.to_torch(output).float(),
+        atol=0.01,
+        rtol=0.02,
+        frobenius_threshold=0.02,
+        pcc_threshold=0.999,
+    )
 
 
 def test_linear_batched_reuse_fused_bias_program_cache(device):

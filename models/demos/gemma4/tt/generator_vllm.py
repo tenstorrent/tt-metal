@@ -740,6 +740,7 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         # align_num_cached_tokens_to_sdpa applies locally.
         "resumed_prefill_token_alignment": SDPA_CHUNK_ALIGN,
         "supports_sample_on_device": True,
+        "supports_device_grammar": True,
         # prefill_forward_text routes a nonzero start_pos to the chunked SDPA and
         # floors the offset to resumed_prefill_token_alignment, so a prompt split
         # across engine steps needs no new prefill code.
@@ -860,6 +861,7 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
             self.model_capabilities = {
                 **self.model_capabilities,
                 "supports_sample_on_device": False,
+                "supports_device_grammar": False,
             }
             _tp = getattr(getattr(model0, "mesh_config", None), "tp", "?")
             logger.info(
@@ -5734,6 +5736,8 @@ class Gemma4DFlashContractForCausalLM(Gemma4SpecContractBase, Gemma4DFlashBase):
         # A step this class does not speculate on runs the plain decode; the
         # device sampler keeps that step from pulling [B, vocab] logits to host.
         "supports_sample_on_device": True,
+        # The spec rails do not implement deferred grammar sampling.
+        "supports_device_grammar": False,
         # The TT sampler represents at most 32 candidates. Use host sampling
         # for sampled contract requests that ask for a wider top_k.
         "max_device_top_k": 32,
@@ -7049,6 +7053,8 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
         # A step this class does not speculate on runs the plain decode; the
         # device sampler keeps that step from pulling [B, vocab] logits to host.
         "supports_sample_on_device": True,
+        # The spec rails do not implement deferred grammar sampling.
+        "supports_device_grammar": False,
         # Sampling routes exactly as on the plain class: no ``max_device_top_k``
         # and no ``supports_device_penalties`` pin, so the runner device-samples
         # a penalised or wide-top_k request here as the plain entry does (the
@@ -7284,7 +7290,6 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
         self._mtp_row_needs_logits = {}
         self._mtp_step_tables = None  # (page_table, page_tables_per_layer, kv_cache) of the latest decode step
         self._mtp_installed_tables = None  # the per-layer record tables last handed to the decoder
-        self._mtp_installed_keys = None  # (storage, version, shape, dtype) of the tables they were cloned from
         self._mtp_decline_logged = None
         # Proposals the runner committed past before verifying them (contract s.4d: an ordinary decode
         # submitted before the proposal was published drops it rather than verifying it).
@@ -7587,7 +7592,6 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
         self._mtp_last_replay = None
         self._mtp_step_tables = None
         self._mtp_installed_tables = None
-        self._mtp_installed_keys = None
         self._mtp_plain_epoch = 0
         self._mtp_slot_epoch = {}
         self._spec_costs = None
@@ -8077,18 +8081,10 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
             flat[i] = full[r].to(torch.int32)
         return flat
 
-    @staticmethod
-    def _mtp_table_key(table):
-        """What identifies a host table's content without reading it: its storage, in-place version, shape and
-        dtype (a view shares its base's version counter, so a block appended in place changes the key)."""
-        if table is None:
-            return None
-        return (table.data_ptr(), int(table._version), tuple(table.shape), str(table.dtype))
-
     def _mtp_remember_tables(self, layers):
         """Keep what the decoder was handed: one clone per distinct table object (the layers of a KV group share
-        one host table) and each layer's key, so the next step's check is a key compare per layer and at most one
-        content compare per distinct object. Cloning every layer cost 48 x 512 KB a refresh at 32 rows."""
+        one host table), so the next check compares each distinct pair once. Cloning every layer cost 48 x 512 KB
+        a refresh at 32 rows."""
         clones = {}
         kept = []
         for table in layers:
@@ -8100,28 +8096,21 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
                 clone = clones[id(table)] = table.clone()
             kept.append(clone)
         self._mtp_installed_tables = kept
-        self._mtp_installed_keys = [self._mtp_table_key(table) for table in layers]
 
     def _mtp_tables_changed(self, layers):
-        """Whether the step's per-layer tables differ from the ones last handed to the decoder: a layer whose
-        table is the same storage at the same version is unchanged without a read; a new object is compared
-        once per distinct (old, new) pair (every layer of a KV group shares one table, so 48 layers cost two or
-        three compares, not 48); when nothing changed the new objects' keys are kept for the next step."""
+        """Whether the step's per-layer tables differ from the ones last handed to the decoder, by content: each
+        distinct (installed, new) table pair is compared once (every layer of a KV group shares one table, so 48
+        layers cost two or three compares, not 48). Nothing short of the content says a table is unchanged: a
+        step's tables are released with the step, so a later table can sit in the same storage at the same
+        version, and vLLM writes its block tables through numpy, which moves no tensor version."""
         previous = self._mtp_installed_tables
         if previous is None or len(previous) != len(layers):
             return True
-        keys = self._mtp_installed_keys or []
-        new_keys = []
         compared = {}
-        for i, (a, b) in enumerate(zip(previous, layers)):
+        for a, b in zip(previous, layers):
             if a is None or b is None:
                 if (a is None) != (b is None):
                     return True
-                new_keys.append(None)
-                continue
-            key = self._mtp_table_key(b)
-            new_keys.append(key)
-            if i < len(keys) and keys[i] == key:
                 continue
             pair = (id(a), id(b))
             same = compared.get(pair)
@@ -8130,7 +8119,6 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
                 compared[pair] = same
             if not same:
                 return True
-        self._mtp_installed_keys = new_keys
         return False
 
     def _mtp_decline_step(self, rows, k, live, reason, log=True, sessions=None):

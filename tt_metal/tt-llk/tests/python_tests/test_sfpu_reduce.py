@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import dataclass
+from enum import Enum
 
 import pytest
 import torch
@@ -28,7 +29,6 @@ from helpers.llk_params import (
 from helpers.logger import logger
 from helpers.param_config import (
     get_num_blocks_and_num_tiles_in_block,
-    input_output_formats,
     parametrize,
 )
 from helpers.perf.core import create_test_or_perf_config
@@ -42,6 +42,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
     TILE_COUNT,
+    TemplateParameter,
     generate_input_dim,
 )
 from helpers.tilize_untilize import tilize_block, untilize_block
@@ -83,6 +84,15 @@ def get_format_input_bounds(formats: InputOutputFormat) -> list[tuple[int, int]]
 def get_supported_reduce_axioms(
     pool_type: ReducePool, formats: InputOutputFormat
 ) -> list[MathOperation]:
+    # UInt16 MAX/MIN is column-only. Wormhole rejects a row reduce outright, at the REDUCE_COL
+    # static_assert in calculate_reduce_max_min_uint16. Blackhole compiles it but is no better off:
+    # without a 32-bit dest the UINT16 load trips the row MAX/MIN static_assert, and with one it
+    # routes through the INT32 sign-magnitude row path, which never masks UInt16's high bits.
+    if (
+        pool_type in (ReducePool.Max, ReducePool.Min)
+        and formats.input_format == DataFormat.UInt16
+    ):
+        return [MathOperation.ReduceColumn]
     # Row reduce (REDUCE_ROW) supports SUM/MAX/MIN for every format and AVG for float formats only
     # (the row AVG divisor is the runtime column count, which only the float reciprocal-multiply
     # divides exactly; integer AVG stays column-only). See ckernel_sfpu_reduce.h::calculate_reduce.
@@ -98,16 +108,110 @@ def get_supported_reduce_axioms(
     return [MathOperation.ReduceColumn]
 
 
+# Base data formats exercised by the reduce suite.
+REDUCE_BASE_FORMATS = [
+    DataFormat.Float32,
+    DataFormat.Int32,
+    DataFormat.UInt32,
+    DataFormat.UInt16,
+    DataFormat.Float16_b,
+]
+
+# Float32 and Int32 are the formats ttnn routes to the SFPU reduce. UInt16 and UInt32 take separate
+# kernel paths (the unsigned MAX/MIN order maps, and the UInt16 column kernel), so they are timed too
+# rather than assumed to track their signed twins. Float16_b shares the Float32 paths, so it is left
+# to the functional suite.
+REDUCE_PERF_FORMATS = [
+    DataFormat.Float32,
+    DataFormat.Int32,
+    DataFormat.UInt32,
+    DataFormat.UInt16,
+]
+
+
+def reduce_format_pairs(
+    pool_type: ReducePool, base_formats: list[DataFormat]
+) -> list[InputOutputFormat]:
+    """Input/output format pairs for the reduce suite.
+
+    A UInt16 Sum/Average reduction can exceed the UInt16 range: a single 32-wide tile row/column
+    sums up to 32 values, and a multi-tile row reduction sums even more (e.g. 128 columns of up to
+    1000 reaches ~128000 >> 65535). To avoid output overflow we widen the OUTPUT to UInt32 for those
+    cases; the SFPU already accumulates in 32-bit and stores the full word into a 32-bit (fp32) dest.
+    Every other case keeps input == output.
+    """
+    widening = pool_type in (ReducePool.Sum, ReducePool.Average)
+    return [
+        (
+            InputOutputFormat(fmt, DataFormat.UInt32)
+            if (widening and fmt == DataFormat.UInt16)
+            else InputOutputFormat(fmt, fmt)
+        )
+        for fmt in base_formats
+    ]
+
+
+def get_reduce_formats(pool_type: ReducePool) -> list[InputOutputFormat]:
+    return reduce_format_pairs(pool_type, REDUCE_BASE_FORMATS)
+
+
+def get_reduce_perf_formats(pool_type: ReducePool) -> list[InputOutputFormat]:
+    """Perf sweep pairs. Same widening as the functional suite, so every timed case is one that
+    test_sfpu_reduce validates: a UInt16 Sum timed as UInt16->UInt16 would use a store mode
+    (pack_low16) that nothing checks for correctness."""
+    return reduce_format_pairs(pool_type, REDUCE_PERF_FORMATS)
+
+
+class SfpuReduceDispatch(Enum):
+    """How the math thread calls the reduce.
+
+    Direct starts the SFPU at each call's Dest index and calls calculate_reduce, leaving the section
+    open for the block loop to close once per Dest block. Api calls it through SFPU_UNARY_CALL, as the
+    compute API's sfpu_reduce does, which also closes the section after every call. ApiReinit also runs
+    sfpu_reduce_init before every call, as a kernel that interleaves the reduce with another SFPU op
+    must. test_sfpu_reduce runs Direct; test_sfpu_reduce_dispatch checks Api and ApiReinit.
+    """
+
+    Direct = "Direct"
+    Api = "Api"
+    ApiReinit = "ApiReinit"
+
+
+@dataclass
+class SFPU_REDUCE_DISPATCH(TemplateParameter):
+    sfpu_reduce_dispatch: SfpuReduceDispatch = SfpuReduceDispatch.Direct
+
+    def convert_to_cpp(self) -> str:
+        api = self.sfpu_reduce_dispatch != SfpuReduceDispatch.Direct
+        reinit = self.sfpu_reduce_dispatch == SfpuReduceDispatch.ApiReinit
+        return (
+            f"constexpr bool SFPU_REDUCE_API_DISPATCH = {str(api).lower()};\n"
+            f"constexpr bool SFPU_REDUCE_REINIT_PER_CALL = {str(reinit).lower()};"
+        )
+
+
+# The single tile and the Dest-full blocks that the perf sweep times (the Quasar perf sweep times the
+# same blocks), where the functional validity check accepts them.
+SFPU_REDUCE_PERF_DIMENSIONS = [[32, 32], [128, 32], [32, 128], [64, 64]]
+
+# Every stage is timed, so one loop factor: 50, the value the multi-tile shapes already published.
+SFPU_REDUCE_PERF_LOOP_FACTOR = 50
+
+
 SFPU_REDUCE_PERF_SWEEP = dict(
-    # Float32 and Int32 are the formats ttnn routes to the SFPU reduce.
-    formats=input_output_formats(
-        [DataFormat.Float32, DataFormat.Int32],
-        same=True,
-    ),
+    formats=get_reduce_perf_formats,
     dest_acc=[DestAccumulation.Yes],
     pool_type=[ReducePool.Max, ReducePool.Sum, ReducePool.Average],
     mathop=get_supported_reduce_axioms,
 )
+
+# The pools the perf modules time.
+SFPU_REDUCE_PERF_POOLS = [
+    ReducePool.Max,
+    ReducePool.Sum,
+    ReducePool.Average,
+    ReducePool.Min,
+]
 
 
 def use_int32_twos_complement(
@@ -117,14 +221,13 @@ def use_int32_twos_complement(
 
     This matches how ttnn feeds the device: Int32 reduce operands sit in DEST as two's-complement.
 
-    Both the column and the row MAX/MIN paths expect two's-complement operands. On Wormhole they now
-    load with plain ``INT32`` (bits preserved) and correct the ordering in software via a signed
-    compare-and-swap, so INT32_MIN is handled over the full range (see ckernel_sfpu_reduce.h). On
-    Blackhole they still cast two's-complement -> sign-magnitude explicitly around the sign-magnitude
-    ``SFPSWAP(VEC_MIN_MAX)`` comparator (tt-isa ``SFPSWAP.md``). Either way they expect two's-complement
-    operands. Row MAX must agree with the column path because a multi-axis reduce chains
-    column-then-row over the same DEST (the column path leaves two's-complement there), so the row
-    path consumes and produces two's-complement just like the column path.
+    Both the column and the row MAX/MIN paths expect two's-complement operands. On both arches they
+    load with plain ``INT32`` (bits preserved) and map each operand into the order of the
+    sign-magnitude ``SFPSWAP(VEC_MIN_MAX)`` comparator (``int32_to_swap_order``), so INT32_MIN is
+    handled over the full range (see ckernel_sfpu_reduce.h and tt-isa ``SFPSWAP.md``). Row MAX must
+    agree with the column path because a multi-axis reduce chains column-then-row over the same DEST
+    (the column path leaves two's-complement there), so the row path consumes and produces
+    two's-complement just like the column path.
 
     SUM loads with plain ``INT32`` so the word reaches ``SFPIADD`` (a two's-complement adder)
     unchanged. Sign-magnitude stimuli would hide the SUM bug where ``INT32_2S_COMP`` corrupts
@@ -157,10 +260,23 @@ def _sfpu_reduce_config_kwargs(
     is_perf,
     loop_factor,
     twos_complement=False,
+    num_blocks=None,
+    num_tiles_in_block=None,
+    sfpu_reduce_dispatch=SfpuReduceDispatch.Direct,
 ):
+    if num_blocks is None or num_tiles_in_block is None:
+        num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
+            DestSync.Half,
+            dest_acc,
+            formats,
+            input_dimensions,
+            TILE_DIMENSIONS,
+            BlocksCalculationAlgorithm.Standard,
+        )
     runtimes = [
+        NUM_BLOCKS(num_blocks),
+        NUM_TILES_IN_BLOCK(num_tiles_in_block),
         TILE_COUNT(tile_cnt),
-        LOOP_FACTOR(loop_factor),
         # The kernel is written for full 32x32 tiles (four faces).
         NUM_FACES(4),
     ]
@@ -169,10 +285,12 @@ def _sfpu_reduce_config_kwargs(
         "test_name": "sources/sfpu_reduce_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(input_dimensions, input_dimensions),
             # The kernel only syncs Dest in halves.
             DEST_SYNC(DestSync.Half),
             MATH_OP(mathop=mathop, pool_type=pool_type),
+            SFPU_REDUCE_DISPATCH(sfpu_reduce_dispatch),
         ],
         "runtimes": runtimes,
         "variant_stimuli": StimuliConfig(
@@ -231,6 +349,7 @@ def _run_functional_sfpu_reduce(
     num_blocks,
     num_tiles_in_block,
     twos_complement=False,
+    sfpu_reduce_dispatch=SfpuReduceDispatch.Direct,
 ):
     test_config_kwargs = _sfpu_reduce_config_kwargs(
         formats,
@@ -244,12 +363,10 @@ def _run_functional_sfpu_reduce(
         is_perf=False,
         loop_factor=1,
         twos_complement=twos_complement,
+        num_blocks=num_blocks,
+        num_tiles_in_block=num_tiles_in_block,
+        sfpu_reduce_dispatch=sfpu_reduce_dispatch,
     )
-    test_config_kwargs["runtimes"] = [
-        NUM_BLOCKS(num_blocks),
-        NUM_TILES_IN_BLOCK(num_tiles_in_block),
-        *test_config_kwargs["runtimes"],
-    ]
     return _run_sfpu_reduce(test_config_kwargs)
 
 
@@ -311,36 +428,6 @@ def get_reduce_extents(
     if formats.input_format == DataFormat.Int32:
         return [1, 13, 15, 16, 17, 30, 31, TILE_DIM]
     return [15, TILE_DIM]  # thin sanity slice for non-Int32 formats
-
-
-# Base data formats exercised by the reduce suite.
-REDUCE_BASE_FORMATS = [
-    DataFormat.Float32,
-    DataFormat.Int32,
-    DataFormat.UInt32,
-    DataFormat.UInt16,
-    DataFormat.Float16_b,
-]
-
-
-def get_reduce_formats(pool_type: ReducePool) -> list[InputOutputFormat]:
-    """Input/output format pairs for the reduce suite.
-
-    A UInt16 Sum/Average reduction can exceed the UInt16 range: a single 32-wide tile row/column
-    sums up to 32 values, and a multi-tile row reduction sums even more (e.g. 128 columns of up to
-    1000 reaches ~128000 >> 65535). To avoid output overflow we widen the OUTPUT to UInt32 for those
-    cases; the SFPU already accumulates in 32-bit and stores the full word into a 32-bit (fp32) dest.
-    Every other case keeps input == output.
-    """
-    widening = pool_type in (ReducePool.Sum, ReducePool.Average)
-    return [
-        (
-            InputOutputFormat(fmt, DataFormat.UInt32)
-            if (widening and fmt == DataFormat.UInt16)
-            else InputOutputFormat(fmt, fmt)
-        )
-        for fmt in REDUCE_BASE_FORMATS
-    ]
 
 
 # Relative precision (unit roundoff) of the floating-point dest/output formats.
@@ -409,6 +496,16 @@ def is_valid_reduce_dimension(mathop, dest_acc, formats, dim):
         return False
 
 
+def sfpu_reduce_perf_input_dimensions(mathop, formats):
+    """The single tile plus the Dest-full perf blocks the reduce accepts with dest_acc=Yes."""
+    single_tile, *multi_tile = SFPU_REDUCE_PERF_DIMENSIONS
+    return [single_tile] + [
+        dim
+        for dim in multi_tile
+        if is_valid_reduce_dimension(mathop, DestAccumulation.Yes, formats, dim)
+    ]
+
+
 @parametrize(
     formats=get_reduce_formats,
     mathop=get_supported_reduce_axioms,
@@ -431,20 +528,30 @@ def test_sfpu_reduce(
     input_dimensions,
     reduced_extent,
 ):
+    check_sfpu_reduce(
+        formats,
+        dest_acc,
+        mathop,
+        pool_type,
+        input_bounds,
+        input_dimensions,
+        reduced_extent,
+        SfpuReduceDispatch.Direct,
+    )
 
+
+def check_sfpu_reduce(
+    formats,
+    dest_acc,
+    mathop,
+    pool_type,
+    input_bounds,
+    input_dimensions,
+    reduced_extent,
+    sfpu_reduce_dispatch,
+):
+    """Run one functional reduce with the given dispatch and check it against the golden."""
     skip_if_32bit_input_without_dest_acc(formats, dest_acc)
-
-    if (
-        mathop == MathOperation.ReduceRow
-        and pool_type in (ReducePool.Max, ReducePool.Min)
-        and formats.input_format == DataFormat.UInt16
-    ):
-        pytest.skip(
-            reason="UInt16 row MAX/MIN is unsupported by the kernel: without a 32-bit dest it loads "
-            "with UINT16 (rejected by the row MAX/MIN static_assert), and with a 32-bit dest it routes "
-            "through the INT32 sign-magnitude row path, which does not mask UInt16's high bits and "
-            "returns garbage. Column UInt16 MAX/MIN (the ttnn-exercised path) is still covered."
-        )
 
     if (
         formats.input_format == DataFormat.UInt16
@@ -542,6 +649,7 @@ def test_sfpu_reduce(
         num_blocks=num_blocks,
         num_tiles_in_block=num_tiles_in_block,
         twos_complement=use_int32_twos_complement(formats, pool_type, mathop),
+        sfpu_reduce_dispatch=sfpu_reduce_dispatch,
     )
 
     res_tensor = result_tensor(res_from_L1, formats.output_format)
@@ -668,10 +776,8 @@ def _run_integer_reduce(
     return golden_tensor[:, 0], res_tensor[:, 0]
 
 
-# Green on both arches. The Blackhole INT32_MIN divergence this was written against is fixed: #49589
-# routes Int32 MAX/MIN through calculate_reduce_max_min_int32_col and perform_reduce_row_max_min_int32,
-# dedicated two's-complement compare-and-swap paths correct over the full Int32 range, rather than the
-# sign-magnitude cast around a plain SFPSWAP that ranked INT32_MIN as 0.
+# Int32 MAX/MIN maps operands through the swap-order map (int32_to_swap_order) before a plain SFPSWAP,
+# so the full Int32 range orders correctly, including INT32_MIN.
 #
 @pytest.mark.parametrize(
     "mathop", [MathOperation.ReduceColumn, MathOperation.ReduceRow]
@@ -791,9 +897,10 @@ class SignBoundaryRow:
     others: tuple[int, ...]
 
 
-# Rows whose MAX and MIN are decided by -1 vs 0, -2 vs -1 or INT32_MIN. Blackhole's row MAX/MIN
-# remaps negative Int32 values so that SFPSWAP orders them correctly (see int32_to_swap_order); that
-# turns -1 into -0, which only works if -0 is ranked just below 0. Random data almost never tests it.
+# Rows whose MAX and MIN are decided by -1 vs 0, -2 vs -1 or INT32_MIN. Every Int32 MAX/MIN reduce, rows and
+# columns on both arches, remaps negative values so that SFPSWAP orders them correctly (see
+# int32_to_swap_order); that turns -1 into -0, which only works if -0 is ranked just below 0. Random data
+# almost never tests it.
 SIGN_BOUNDARY_ROWS = [
     SignBoundaryRow(fill=-1, others=(0,)),  # max 0, min -1
     SignBoundaryRow(fill=0, others=(-1,)),  # max 0, min -1
@@ -892,7 +999,21 @@ def test_uint32_reduce_max_min_bit31(block, pool_type):
 #   nan                   the total-order case. Under SFPSWAP's order a +NaN is the maximum, so
 #                         Min over a column containing one must return the *finite* minimum --
 #                         where torch.min propagates the NaN. This is the class that caught the
-#                         golden modelling IEEE instead of the kernel.
+#                         golden modelling IEEE instead of the kernel. On Quasar the NaN is the
+#                         fold's first operand, so Min returns it there.
+#   nan_not_first         the same +NaN at reduced position 5 instead of 0. On Wormhole and
+#                         Blackhole the order makes the position irrelevant; on Quasar the NaN
+#                         is dropped once it is not the fold's first operand (see
+#                         UnarySFPUGolden._quasar_reduce_extremum), which position 0 cannot show.
+#                         With a uniform 1.0 fill, dropping the NaN and skipping it give the same
+#                         answer, so the two classes below are the ones that pin the fold order.
+#   nan_subtree           NaN at position 5 and 2.0 at position 9. On Quasar, the column fold
+#                         folds row 9 into row 5 while the NaN is DST, so the 2.0 is lost with it
+#                         and column Max is 1.0. The row fold meets the NaN first as SRC (column
+#                         4 . column 5) and drops it, so row Max is 2.0. A golden that only skips
+#                         NaN gives 2.0 for both.
+#   nan_shadows_max       [1, 1, NaN, 2]: the case measured on ZeBu, where Max is 1.0 for both
+#                         column and row on Quasar. The 2.0 is folded into the NaN and lost.
 #   all_inf               every lane +inf: the degenerate fold, where the pool identity is the
 #                         only other operand involved.
 #   signed_zero           every lane -0.0. Read this one narrowly: it asserts that the fold
@@ -927,6 +1048,9 @@ _REDUCE_SPECIAL_CLASSES = {
     "neg_inf": [-_INF],
     "both_inf": [_INF, -_INF],
     "nan": [_NAN],
+    "nan_not_first": [1.0] * 5 + [_NAN],  # positions 0-4 keep the 1.0 fill
+    "nan_subtree": [1.0] * 5 + [_NAN] + [1.0] * 3 + [2.0],
+    "nan_shadows_max": [1.0, 1.0, _NAN, 2.0],
     "all_inf": None,  # whole tile, handled below
     "signed_zero": None,  # whole tile, handled below
 }

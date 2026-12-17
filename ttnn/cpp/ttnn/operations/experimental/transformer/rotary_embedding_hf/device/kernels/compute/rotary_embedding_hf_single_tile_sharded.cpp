@@ -9,7 +9,8 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 
 namespace ckl = compute_kernel_lib;
@@ -17,34 +18,34 @@ namespace ckl = compute_kernel_lib;
 void kernel_main() {
     constexpr uint32_t onetile = 1;
 
-    constexpr uint32_t in_cb_id = get_compile_time_arg_val(0);
-    constexpr uint32_t cos_cb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t sin_cb_id = get_compile_time_arg_val(2);
-    constexpr uint32_t trans_mat_cb_id = get_compile_time_arg_val(3);
-    constexpr uint32_t rotated_in_interm_cb_id = get_compile_time_arg_val(4);
-    constexpr uint32_t cos_interm_cb_id = get_compile_time_arg_val(5);
-    constexpr uint32_t sin_interm_cb_id = get_compile_time_arg_val(6);
-    constexpr uint32_t out_cb_id = get_compile_time_arg_val(7);
-    constexpr uint32_t heads_per_batch_t = get_compile_time_arg_val(8);
-    constexpr uint32_t batch_per_core = get_compile_time_arg_val(9);
+    constexpr uint32_t in_cb_id = dfb::input;
+    constexpr uint32_t cos_cb_id = dfb::cos;
+    constexpr uint32_t sin_cb_id = dfb::sin;
+    constexpr uint32_t trans_mat_cb_id = dfb::trans_mat;
+    constexpr uint32_t rotated_in_interm_cb_id = dfb::rotated_input_interm;
+    constexpr uint32_t cos_interm_cb_id = dfb::cos_interm;
+    constexpr uint32_t sin_interm_cb_id = dfb::sin_interm;
+    constexpr uint32_t out_cb_id = dfb::output;
+    constexpr uint32_t heads_per_batch_t = get_arg(args::heads_per_batch_t);
+    constexpr uint32_t batch_per_core = get_arg(args::batch_per_core);
     constexpr auto pre_reserved_output = [](uint32_t cb_id) {
         return ckl::output(cb_id, ckl::ReservePolicy::None, ckl::PushPolicy::AtEnd);
     };
 
-    CircularBuffer in_cb(in_cb_id);
+    DataflowBuffer in_cb(in_cb_id);
     DataflowBuffer in_cb_dfb(in_cb_id);  // chain-side handle for the same buffer
-    CircularBuffer cos_cb(cos_cb_id);
+    DataflowBuffer cos_cb(cos_cb_id);
     DataflowBuffer cos_cb_dfb(cos_cb_id);  // chain-side handle for the same buffer
-    CircularBuffer sin_cb(sin_cb_id);
+    DataflowBuffer sin_cb(sin_cb_id);
     DataflowBuffer sin_cb_dfb(sin_cb_id);  // chain-side handle for the same buffer
-    CircularBuffer trans_mat_cb(trans_mat_cb_id);
-    CircularBuffer rotated_in_interm_cb(rotated_in_interm_cb_id);
+    DataflowBuffer trans_mat_cb(trans_mat_cb_id);
+    DataflowBuffer rotated_in_interm_cb(rotated_in_interm_cb_id);
     DataflowBuffer rotated_in_interm_cb_dfb(rotated_in_interm_cb_id);  // chain-side handle for the same buffer
-    CircularBuffer cos_interm_cb(cos_interm_cb_id);
+    DataflowBuffer cos_interm_cb(cos_interm_cb_id);
     DataflowBuffer cos_interm_cb_dfb(cos_interm_cb_id);  // chain-side handle for the same buffer
-    CircularBuffer sin_interm_cb(sin_interm_cb_id);
+    DataflowBuffer sin_interm_cb(sin_interm_cb_id);
     DataflowBuffer sin_interm_cb_dfb(sin_interm_cb_id);  // chain-side handle for the same buffer
-    CircularBuffer out_cb(out_cb_id);
+    DataflowBuffer out_cb(out_cb_id);
     DataflowBuffer out_cb_dfb(out_cb_id);  // chain-side handle for the same buffer
 
     trans_mat_cb.wait_front(onetile);
