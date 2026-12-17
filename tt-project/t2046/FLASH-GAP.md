@@ -96,11 +96,11 @@ T text, FL first + last, V voice. Seconds are per 10 s clip at 6 forwards unless
 
 | # | lever | seconds a clip | basis | changes the picture? | risk |
 |---|---|---|---|---|---|
-| 1 | small first forward: forward 1 at 736x416 (46x26 latent), forwards 2-6 full, learned upscaler | *est* 1.0-1.4 (ceiling 2.370) | section 6 | yes | high: its nearest relative made sign edges swim on first + last |
+| 1 | small first forward: forward 1 at 736x416 (46x26 latent), forwards 2-6 full, learned upscaler | 1.23 measured single-clip, not clean (15.39 to 14.15 s; was *est* 1.0-1.4, ceiling 2.370) | [task 2049](http://127.0.0.1:18701/#task=2049), pair job 302 on blx04, 21:30-21:35 PST 12-16, seeds 52/42/43/44 | yes | **miss as built, nothing landed** (the arm has a fault; diagnostic job approved 22:17 PST 12-16): background ratio 4.195 / 1.574 / 1.784 / 3.216 against 1.10, the arm's clips are broken renders on every seed; rows in `/home/smarton/fasth3/private/flash-small-first/` |
 | 2 | sparse on forward 4 only | *est* about 0.78 | one sparse forward saves 0.74 ([task 2011](http://127.0.0.1:18701/#task=2011)) | yes | the sparse campaign is ended; not to be reopened here |
 | 3 | clean rows as queries dropped | *est* up to 0.7 FL | [task 1698](http://127.0.0.1:18701/#task=1698) sizing | yes | unknown |
 | 4 | factored to_out / ff2, all 102 layers | *est* about 0.7 at 4F | paper estimate ([task 1911](http://127.0.0.1:18701/#task=1911)) | yes | its sibling missed every picture line |
-| 5 | reference pins for the voice form | *est* 0.42-0.44 | [task 1809](http://127.0.0.1:18701/#task=1809), approximate | yes: the pins are not exact (pair PSNR 25.5-30.1 dB) | low; T missed with balanced pins |
+| 5 | reference pins for the voice form | 0.48 measured single-clip (15.99 to 15.51 s; was *est* 0.42-0.44) | [task 2052](http://127.0.0.1:18701/#task=2052), job 305 on blx04, 21:41-21:48 PST 12-16, seeds 42/43/44/52 | yes: the pins are not exact (pair PSNR 25.5-30.1 dB) | **closed, nothing landed**: background ratio 1.027 / 1.073 / 1.123 / 0.990 against 1.10, a miss on seed 44 (detail at frame 24 at 79 % of served); message id 7038: 'A background miss does not ship'; message id 7046: 'no seed-44 re-render for the pins'; rows in `/home/smarton/fasth3/private/flash-pins-voice/TABLE.md` |
 | 6 | chip power 160 to 190 W | *est* 0.3-0.6 | [task 1832](http://127.0.0.1:18701/#task=1832) | no | not ours; refused once (message 3771) |
 | 7 | LoFi on forward 5, or 5 and 6 | *est* up to 0.3 | forward 6 measured 0.18-0.22 | yes | closed by order (message 5386) |
 | 8 | K chunk 1,024, bf8 K/V | *est* up to 0.2 | [task 1683](http://127.0.0.1:18701/#task=1683); [task 2041](http://127.0.0.1:18701/#task=2041) sized bf8 at about 0.05 for ErosMax, not Flash | yes | ltx-rt-mac dropped bf8 for Flash (note 780c68b11037966f) |
@@ -118,7 +118,7 @@ byte-equal (task 1809 job 5: pair PSNR 25.5-30.1 dB with the pins on the voice f
 about 0.15-0.4 s, not 0.5-1.0 s; the lines below are 0.3-0.6 s too kind.
 
 gap: 15.40 s against 8.0 s = 7.40 s. Every byte-equal lever together (rows 5, 9-13): about 0.5-1.0 s. With the
-small first forward on top (*est* 1.0-1.4 s): about 13.0-13.9 s on the voice form. **Gap left: 5.6-6.25 s** (corrected by task 2050: 7.0-7.25 s on exact cuts alone; 5.6-6.25 s with the small first forward).
+small first forward on top (*est* 1.0-1.4 s): about 13.0-13.9 s on the voice form. **Gap left: 7.0-7.25 s**, on exact cuts alone (sized by [task 2050](http://127.0.0.1:18701/#task=2050)). The 5.6-6.25 s that counted the small first forward is withdrawn: [task 2049](http://127.0.0.1:18701/#task=2049), pair job 302 on blx04, 21:30-21:35 PST 12-16, seeds 52/42/43/44: background ratio 4.195 / 1.574 / 1.784 / 3.216 against 1.10, the arm's clips are broken renders on every seed, 1.23 s saved single-clip (15.39 to 14.15 s, not clean); a miss by its written line, nothing landed: the arm as built has a fault; one diagnostic job is approved (22:17 PST 12-16) and the lever is not counted unless a re-pair passes every written line. The pins of row 5 are closed too (0.48 s measured, background miss on seed 44).
 
 ## 5. The floor, and whether any route reaches 8.0 s
 
