@@ -26,9 +26,9 @@ pre() { # pre <tag>: 0 a job may go, 75 not now
   [ "$chips" = 32 ] || { say "$1: $chips chips show, not 32: nothing sent"; return 75; }
   [ "$hf" = 0 ] && [ "$held" = 0 ] || { say "$1: a HOLD file or the broker's hold: nothing sent"; return 75; }
   [ "$leaf" -ge 1 ] && [ "$stag" = 0 ] || { say "$1: the ErosMax leaf is not there or a staging folder is left: nothing sent"; return 3; }
-  [ "$a" -ge $((202 * GIB)) ] || { say "$1: under 202 GiB free: nothing sent"; return 75; }
+  [ "$a" -ge $((201 * GIB + GIB / 2)) ] || { say "$1: under 201.5 GiB free ($((a / 1048576)) MiB): nothing sent"; return 75; }
 }
-for tag in q1 q2 q3; do
+for tag in q2 q3 q4; do # q1 (broker job 341) was refused by the job's own 202 GiB line
   c=$(code $tag)
   if [ -z "$c" ]; then
     pre $tag || exit $?

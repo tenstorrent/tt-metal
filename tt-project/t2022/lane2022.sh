@@ -54,10 +54,12 @@ if [ $MODE = build ]; then
 fi
 # Disk rule (message id 6345: /mnt/raid keeps at least 200 G free at every moment): no start without room, and a
 # watcher that stops the run when free space falls under 201 GiB (other jobs write on this disk too).
-GIB=1073741824; FLOOR=$((201 * GIB)); NEEDG=202; [ $MODE = build ] && NEEDG=242 # build: 38.6 GiB leaf + 203
+# A run job writes rows and logs only (no clips: megabytes), so it starts from 201.5 GiB; job 341 was refused at
+# 201.98 GiB by the 202 GiB line this had first.
+GIB=1073741824; FLOOR=$((201 * GIB)); NEED=$((FLOOR + GIB / 2)); [ $MODE = build ] && NEED=$((242 * GIB)) # build: 38.6 GiB leaf + 203
 free() { df -B1 --output=avail /mnt/raid | tail -n 1 | tr -d ' '; }
 A0=$(free); [[ $A0 =~ ^[0-9]+$ ]] || { echo "T2022 $L: df gave no number"; exit 75; }
-[ $A0 -ge $((NEEDG * GIB)) ] || { echo "T2022 $L: free $((A0 / GIB)) GiB under the $NEEDG GiB this $MODE job needs: nothing started"; exit 75; }
+[ $A0 -ge $NEED ] || { echo "T2022 $L: free $((A0 / 1048576)) MiB under the $((NEED / 1048576)) MiB this $MODE job needs: nothing started"; exit 75; }
 STOP=0
 trap 'STOP=1; touch $O/stop 2>/dev/null' TERM INT
 rm -f $O/stop $O/failed $O/lowdisk
