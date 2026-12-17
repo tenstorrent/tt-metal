@@ -32,3 +32,14 @@ Order o1133. Deadlines: ROWS (A, B, A-sound) 17:15 PST; ROWS C likely 17:00, 18:
   Control s0 = 2.155/1.032 rail, 3.252/1.627 reel (matches task 2075). s1: peaks staying at 17/34/51 = in the latents; moving to 21/38/55 = the chunk boundary.
   Tile-overlap table: /home/smarton/fasth3/data/t2080/c/decode-settings-table.txt (ov32 reel -14.0% at marks, -10.9% elsewhere, ratio -3.4%; rail 0%).
 - Next: read rows as jobs end (scratch/phase17.py --brief, export rows, lat2075.py), sound read of hf8 by task 2073's reader, notes FIRST / ROWS C / ROWS / ROWS A-sound, receipts o1133.
+
+## State 15:57 PST
+- lx.1 = blx04 job 476 done (exit 0). LightX2V 4 rows read (out/rowsA.txt), FIRST note posted.
+  raw rail 13, 0.951, 1.318/0.779; reel 12, 0.917, 2.900/1.378; export default rail 6, 0.526, 0.230/0.115; reel 12, 0.818, 1.798/0.700;
+  veryfast + zero latency crf 17 rail 2, 0.434, 0.268/0.117; reel 10, 0.802, 1.826/0.666. Crops looked at (step at 17-18, 34-35).
+- hf.1 = job 475 exit 7: built the leaf (534 tensors), no clip yet. hf.2 comes after b.1.
+- b.1 = job 477 submitted 15:53 PST.
+- Step C detach c2080 on yyz2-d26u08 still running.
+- Next: scratch/pullC2080.sh when c2080 ends -> ROWS C note + receipt chunk-vs-latents-rows;
+  scratch/readB2080.sh flash-<arm> out/b/frames/<arm>-s42.yuv out/b/lat/<arm>/vae-latent.npy for nv, vz, ctl;
+  scratch/readA2080.sh hf8-s42 out/hf/frames/hf8-s42.yuv; scratch/sound2080.sh; ROWS notes; receipts; cleanup of d26 and c31u02 folders.
