@@ -41,14 +41,14 @@
     out=$PWD/generated/test_reports/null_qwen38_mathonly
     # Round 3: math-only null. Unpack and pack still move their tiles, so every counter and hand-off
     # stays intact; only the FPU and SFPU work goes. chunk_gdn_prep hangs two cores under the full
-    # null, so this is the way to get a number for it, and it splits the other ops' LLK time in two.
+    # null, so this is the way to get a number for it, and it splits the LLK time of the other ops in two.
     for arm in base gdn_prep_math conv1d_math topk_math; do
       unset TT_LLK_NULL TT_LLK_NULL_MATH TT_LLK_NULL_SKIP
       case $arm in
         base) ;;
         gdn_prep_math) export TT_LLK_NULL_MATH=chunk_gdn_prep ;;
         conv1d_math)   export TT_LLK_NULL_MATH=qkv_causal_conv1d_silu ;;
-        topk_math)     export TT_LLK_NULL_MATH='^compute/' ;;
+        topk_math)     export TT_LLK_NULL_MATH="^compute/" ;;
       esac
       mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true
       TT_METAL_CACHE=/tmp/cache_pk3_$arm timeout -k 30 900 python -m tracy -r -p -v -o $out/$arm/profiler models/demos/qwen38_27b_qb2/demo/text_demo.py --profile --length 128 --generate 4 --output $out/$arm/demo.json > $out/$arm/run.log 2>&1 || echo "ARM $arm DID NOT FINISH" >> $out/$arm/run.log
@@ -57,8 +57,8 @@
       find generated/profiler $out/$arm/profiler -name "profile_log_device.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
       find generated/profiler $out/$arm/profiler -name "*device_perf_report*.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
       rm -rf $out/$arm/profiler
-      echo "=== arm $arm nulled kernels: $(grep -cE 'TT_LLK_NULL(_MATH)?:' $out/$arm/run.log || true)"
-      grep -oE "TT_LLK_NULL(_MATH)?: [^/]*" $out/$arm/run.log | sort -u || true
+      echo "=== arm $arm nulled kernels: $(grep -c "TT_LLK_NULL" $out/$arm/run.log || true)"
+      grep -o "TT_LLK_NULL[A-Z_]*: [^/]*" $out/$arm/run.log | sort -u || true
       tail -3 $out/$arm/run.log
     done
     ls -R $out
