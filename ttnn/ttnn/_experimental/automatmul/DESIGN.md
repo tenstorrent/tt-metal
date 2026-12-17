@@ -9677,7 +9677,7 @@ open (§4 NWT-3b).
 | RD1_GBPS | 30 GB/s | F | MEAS_dm s2B / s10C in situ | open: the reader's own issue chain (C_ISS) and round trip, as IL0's reader chain |
 | CH0_GBPS, REQ_A_NS | 65.6, 5 ns | H / F | MEAS_dm s2B; s2A affine intercept | REQ_A_NS: as REQ_A |
 | H_WRONG, MC_WRONG_H | 27 | D | torus ring 16 + 11; MEAS_dm s3 | |
-| Q_RD | 48 | F | MEAS_dm s10A | the derivation exists behind 2D_QPATH=1 (PRVB), held: its moves fail on QB2 / Galaxy through rd1_own's serial chain at C_REQ1_ALONE (§2.49, §4 R2D-3) |
+| Q_RD | 48 | F | MEAS_dm s10A | the derivation exists behind 2D_QPATH=1 (PRVB), held: its per-path Q is too small (both measured moves fail, the arms move away from the device; §2.49, §4 R2D-3) |
 | MC_RESP_SLOW | 1.0 | H (neutral) | MEAS_dm s10B | |
 | MC_2S (1D) | 160 | F | MEAS_dm s10B ratio form | open: the receivers' NIU port shared by the multicast and the strip stream (the port's flits, a link load) |
 | MC_RX_S (2D) | 0.13 | F | median in-situ ratio (W4 zones) | open: the same NIU-port mechanism (R2D's; takes FIT2's form for MC_2S, §2.49) |
@@ -9970,13 +9970,15 @@ forced at its own stamped clock (priced / measured; `tools/arms.py`, `arms_28614
      routes), and the K-row bank pattern of pcm 4 / pcn 6. Not found here (§4 R2D-1).
   2. **The 2D block-depth loss.** ibw 16 vs 8 measured +5.8 % (dt_dn tr), +1.9 % (bs_cm_m256 prep, Galaxy) and -2.9 %
      (bs_cm_m1024 prep, QB2). Both directions occur and the price has neither (as 1D's BLK-1, §2.46) (§4 R2D-2).
-  3. QPATH's two failures are its q1 term on the read-ahead in1 sender's own floor rd1_own. That floor chains the
-     widest reader's requests one after another at C_REQ1_ALONE (52.8 cycles, class F): tra_m128 prep has 48 requests,
-     2832 cycles a block against an implied 649. QPATH's q1 adds to that over-priced term (q27_o_p512 prep: ibw 12
-     priced +2.3 % over ibw 8, measured 2.9 % faster). The requests of one reader go to several doors and pipeline, so
-     the own floor is max(link, issue nreq x C_ISS1_REQ, the busiest door's share), not a serial chain. Replacing it moves
-     every strip read's price (C_REQ1_ALONE is the default's term), so it needs its own offline diff and device A/B
-     (§4 R2D-3). Q_RD's derivation (QPATH) is retried on top of it.
+  3. **QPATH is wrong as derived.** Unlike RESP and OWL1, it moves the arms it touches away from the device: Galaxy
+     q27_o_p512 prep ibw 12 goes 1.010 -> 1.033 (its q1 adds 1.2 us at 0.819 GHz, with ibw 8 unchanged), and QB2
+     tra_m128 prep 1x3 pad goes 1.036 -> 1.043. The per-path Q (NIU_Q + (DOOR_RD + REQ_VC_BUF x hops) / senders) is
+     smaller than the requests the read-ahead sender really keeps in flight. PRVB2's other suspect, rd1_own's serial
+     chain at C_REQ1_ALONE (2832 cycles a block vs 649 implied, on 1ab15d57b4d), does not bind on this tree.
+     Experiment (`scratchpad/r2d/dbg2`, env R2D_OWN): replacing that chain in rd1 and rd1_own by the issue-paced
+     pipeline (nreq x C_ISS1_REQ) moves 1 of the 551 records (QB2 l8_qkv_p1k prep 58.85 -> 58.23 us, measured 56.39).
+     It moves neither tra_m128 config nor q27_o_p512. tra_m128's remaining flip is its 1x1 vs 1x3-pad compute: priced
+     1x1 1.3 % cheaper, measured 0.4 % slower (the per-call MOP terms, §4 PRV-4) (§4 R2D-3).
 - Decision: `2D_RESP`, `2D_QPATH` and `2D_OWL1` stay default off. RESP and OWL1 land when items 1 and 2 are priced.
   Each is right where it acts: transposed in-place arms 0.963-0.989 -> 0.981-1.000, and transposed bs_rm in place
   0.934 -> 0.985.
@@ -11934,10 +11936,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   3/7/16, prepared, one Galaxy chip.
 - **R2D-2 (§2.49): the 2D block-depth loss.** ibw 16 vs 8: dt_dn_bf16_bf4 tr +5.8 %, bs_cm_m256 prep +1.9 % (Galaxy);
   bs_cm_m1024 prep -3.2 % (QB2). No 2D term separates them (the 1D analogue is §2.46 BLK-1).
-- **R2D-3 (§2.49): the in1 reader's own floor rd1_own.** It chains the widest reader's requests at C_REQ1_ALONE (52.8
-  cycles, F) one after another (tra_m128 prep 2832 cycles a block vs 649 implied). One reader's requests go to several
-  doors and pipeline, so the floor is max(link, nreq x C_ISS1_REQ, the reader's busiest door share). Changing it moves
-  the default strip price (needs its own 830 diff and device A / B). Q_RD's derivation (2D_QPATH) is retried on top.
+- **R2D-3 (§2.49): 2D_QPATH's Q per path is too small.** Its q1 over-paces the read-ahead sender (Galaxy q27_o_p512
+  prep ibw 12 priced 1.010 -> 1.033 of the device, QB2 tra_m128 prep 1.036 -> 1.043). The in-flight limit the device
+  shows is larger than NIU_Q + (DOOR_RD + REQ_VC_BUF x hops) / senders. Next: zone the read-ahead sender's issue and
+  barrier (R_ISS / R_BAR, prvb2_zones.py) on q27_o_p512 prep ibw 12, then count the requests in flight at each issue
+  stall. rd1_own's serial C_REQ1_ALONE chain does not bind on 0c6052e7798 (1 of 551 records moves without it).
+  Q_RD 48 stays (F).
 
 - **PIN-1 (2026-12-17, §2.47): microsecond latencies with an AICLK mechanism.** L_L1_US, L_PAGE_DRAM(_US), L_PAGE_L1,
   L_RD_IN1, L_WR_US, L_NOC_US, ROWS_FIXED_US, the launch floors (DISP_E / DISP_CB, FLOOR_A / B, OVH_A / B),
