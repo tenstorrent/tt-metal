@@ -7875,7 +7875,8 @@ program config keeps NWT-3's `bl1` and R1's `sparse`; `Planner::cand_kw` takes H
 | program_config | required, MultiCast1D mcast_in0 (validated) | a tuning field: planned on the whole grid / the sub-device's rectangle (coordinator 2026-12-17, below) |
 | compute_kernel_config | fidelity (default with a program config: LoFi; fp32 a and b: HiFi4), fp32 acc, packer l1 acc | fidelity honoured (same default); fp32 Dst always (accuracy, as or more accurate); packer / approx ignored |
 | sub_device_id | the program on the sub-device's cores | planned and run on its worker rectangle (NAT-4's sub_view) |
-| core_grid, global_cb, prefetcher_pipes, indexed per-group bias | accepted | refused (ValueError); `fallback=True` runs ttnn.sparse_matmul. No model call on main passes any of them (survey) |
+| indexed per-group bias | TILE bf16 interleaved [E, 32, N], tile row ids[j] added row-broadcast (FUSE_BIAS / BIAS_PER_GROUP) | native: the in1 reader-writer reads tile row ids[j] per item (two rows deep, NoC0), mm2d_compute's bias pass (AMM_BIAS) popped per phase (AMM_BIAS_PH); priced (each item's row read + bias_sub_cycles per subblock) |
+| core_grid, global_cb, prefetcher_pipes | accepted | refused (ValueError); `fallback=True` runs ttnn.sparse_matmul. No model call on main passes any of them (survey) |
 
 *Model call sites (origin/main 2e81da46e58, survey):* gpt-oss (decode gate / up b-sparse M 1, down a-sparse; prefill
 grouped [1, G, 32, H] and down M <= 1024, bf4), Quasar gpt-oss (prefetcher_pipes: fallback), qwen36 (BH P150x4: gate|up
@@ -7924,8 +7925,8 @@ best price at that count is smallest wins (a decision rule for runtime data, no 
 *Tests* (`test_automatmul_sparse.py`): b-sparse every mask (top-k, all-zero, all-active, one, -0.0) with and without
 nnz; decode bf16 / bf8 / bf4 weights, DRAM / L1 output; a-sparse [1, 8] / [2, 8] batches; a and b sparse; indexed (b, b
 over 2 outer batches, a and b); compact output; dtypes (bf8 / fp32 / bf4 activation, bf8 / fp32 output); L1 activation,
-mask, output and weight; 1024 items; a dense 512-row chunk; the fallback (a per-group bias: ValueError, and with
-fallback=True ttnn.sparse_matmul's result). Each against torch on the quantized operands (PCC) and against
+mask, output and weight; 1024 items; a dense 512-row chunk; the indexed per-group bias (b, a and b); the fallback
+(core_grid: ValueError, and with fallback=True ttnn.sparse_matmul's result). Each against torch on the quantized operands (PCC) and against
 ttnn.sparse_matmul (PCC), every inactive slot exactly zero.
 
 #### R3 (first part): the raw-weight cache keyed on the spec, not the address

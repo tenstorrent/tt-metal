@@ -84,7 +84,7 @@ ttnn::Shape expanded_shape(const ttnn::Shape& sa, const ttnn::Shape& sb, bool as
 
 // a plan per call signature (planning is ~0.1 ms, but a decode loop calls the same signature every step)
 using PKey = std::tuple<uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, uint32_t, bool,
-                        bool, uint8_t, uint8_t, uint64_t, uint32_t, bool, bool, uint32_t>;
+                        bool, uint8_t, uint8_t, uint64_t, uint32_t, bool, bool, uint32_t, bool>;
 std::mutex g_mu;
 std::map<PKey, std::optional<cost::PlanC>> g_plans;
 
@@ -104,7 +104,8 @@ Tensor sparse_matmul(
     const std::optional<Tensor>& output,
     const std::string& kernel_dir,
     bool arg_tables,
-    std::optional<tt::tt_metal::SubDeviceId> sub_device_id) {
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id,
+    const std::optional<Tensor>& bias) {
     using namespace sp_detail;
     std::shared_ptr<const prim::WeightLayout> layout = layout_in;
     if (sub_device_id.has_value()) {  // planned and run on the sub-device's worker rectangle (as matmul, NAT-4)
@@ -238,6 +239,21 @@ Tensor sparse_matmul(
                "ttnn.sparse_matmul)");
     }
     sp.zero_fill = !k_ids && sp.cap == 0;
+    // the indexed mode's per-group bias (tt-metal: indices only; TILE bf16 interleaved, padded [E, 32, N], tile row e =
+    // group e's bias, added row-broadcast inside the matmul): the in1 reader-writer reads tile row ids[j] per item, the
+    // compute adds it in the last K block (mm2d_compute AMM_BIAS, popped per phase)
+    if (bias.has_value()) {
+        const Tensor& bt = *bias;
+        if (!k_ids) {
+            refuse("a bias needs indices (indexed mode, as ttnn.sparse_matmul)");
+        }
+        const auto& bp = bt.padded_shape();
+        if (!tile32(bt) || bt.dtype() != tt::tt_metal::DataType::BFLOAT16 ||
+            bt.memory_config().memory_layout() != tt::tt_metal::TensorMemoryLayout::INTERLEAVED || bp.rank() < 3 ||
+            bp[-1] != w.Nt * 32 || bp[-2] != 32 || bp[-3] != E || bp.volume() != uint64_t(E) * 32 * w.Nt * 32) {
+            refuse("bias must be TILE bfloat16 interleaved with padded shape [E, 32, N] (as ttnn.sparse_matmul)");
+        }
+    }
     const bool in_l1 = a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
     const ttnn::Shape oshape = sp.cap ? compact : exp_shape;
     const uint32_t Mt = (M + 31) / 32;
@@ -245,6 +261,8 @@ Tensor sparse_matmul(
     cost::CostEpi epi;
     epi.odt = odt;
     epi.idt = idt;
+    epi.bias = bias.has_value();
+    epi.bdt = prim::Dt::BF16;
     auto* dev = a.device();
     const bool fab = fabric_enabled(dev);
     const prim::FabricScope fab_scope(fab);
@@ -258,7 +276,7 @@ Tensor sparse_matmul(
     const bool mask_l1 = side->memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
     const PKey key{w.content_hash(), Mt, sp.T, sp.E, sp.D0, sp.k, nnz.value_or(0), sp.zero_fill, sp.cap, in_l1,
                    out_l1, uint8_t(odt), uint8_t(idt), uint64_t(room.value_or(0)) + (room ? 1ULL << 40 : 0),
-                   uint32_t(generation() & 0xFFFFFFFFu), fab, mask_l1, sp.pages};
+                   uint32_t(generation() & 0xFFFFFFFFu), fab, mask_l1, sp.pages, bias.has_value()};
     std::optional<cost::PlanC> plan;
     {
         std::lock_guard<std::mutex> lock(g_mu);
@@ -305,6 +323,8 @@ Tensor sparse_matmul(
     L.weight_hash = layout->content_hash();
     L.epi.odt = odt;
     L.epi.idt = idt;
+    L.epi.bias = bias.has_value();
+    L.epi.bdt = prim::Dt::BF16;
     L.cb_room = room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
@@ -319,7 +339,7 @@ Tensor sparse_matmul(
                                            tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE, tt::tt_metal::Tile({32, 32})),
                                            omc)),
                            dev);
-    return ttnn::prim::automatmul_native_launch(a, b, out, L, std::nullopt, std::nullopt, std::nullopt, *side);
+    return ttnn::prim::automatmul_native_launch(a, b, out, L, std::nullopt, std::nullopt, bias, *side);
 }
 
 }  // namespace ttnn::experimental::automatmul

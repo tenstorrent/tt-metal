@@ -304,7 +304,10 @@ static Mm2dProgram build_sparse_program(
     const AutomatmulSparse& sp = *c.sparse;
     const uint32_t Mt = c.Mt, Kt = w.Kt, NF = w.Nt, pcn = c.pcn, ibw = c.ibw, sh = c.sub_h, sw = c.sub_w;
     const uint32_t G = c.bg, s = NF / pcn, qmax = std::max<uint32_t>(c.bq, 1);
-    TT_FATAL(!epi.bias && !hw::is_pair(epi.act), "automatmul sparse: no fused bias / SwiGLU");
+    TT_FATAL(!hw::is_pair(epi.act), "automatmul sparse: no SwiGLU");
+    // SPM: the indexed mode's per-group bias (tile row ids[j] per item, read by the in1 reader-writer, popped per phase)
+    const bool bias = epi.bias;
+    TT_FATAL(!bias || (sp.k && !io.bias_accessor_ct.empty()), "automatmul sparse: a per-group bias in indexed mode only");
     TT_FATAL(!w.trb && !w.ttr, "automatmul sparse: an [E, K, N] weight in natural tiles");
     TT_FATAL(NF % pcn == 0 && pcn % sw == 0 && Mt % sh == 0 && Kt % ibw == 0 && G >= 1,
              "automatmul sparse: inconsistent blocking");
@@ -355,6 +358,9 @@ static Mm2dProgram build_sparse_program(
     std::vector<uint32_t> in1_ct = w_accessor_ct;
     in1_ct.insert(in1_ct.end(), io.sp_accessor_ct.begin(), io.sp_accessor_ct.end());
     in1_ct.insert(in1_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
+    if (bias) {  // SPM: the bias accessor after the output's
+        in1_ct.insert(in1_ct.end(), io.bias_accessor_ct.begin(), io.bias_accessor_ct.end());
+    }
     std::vector<uint32_t> comp_ct{ibw, pcm / sh, pcm * ibw, sh * ibw, nsw, pcn * ibw, pcn, nb, 1,
                                   1,   sh,       sw,        sh * sw,  1,   pcm * pcn, 0,   0,  0};
     using RT = std::map<Core, std::vector<uint32_t>>;
@@ -365,6 +371,10 @@ static Mm2dProgram build_sparse_program(
         const Core cc = cores[i];
         rt0[cc] = {io.a_addr, 0, 0, 0, 0, 0, Mt, io.sp_addr, g};
         rt1[cc] = {io.w_addr, x * pcn, io.out_addr, x * pcn, io.sp_addr, g};
+        if (bias) {
+            rt1[cc].push_back(io.bias_addr);
+            out.io_slots.push_back(IoSlot{1, cc, 6, 3, 0});
+        }
         out.io_slots.push_back(IoSlot{0, cc, 0, 0, 0});
         out.io_slots.push_back(IoSlot{0, cc, 7, 4, 0});
         out.io_slots.push_back(IoSlot{1, cc, 0, 1, 0});
@@ -410,6 +420,9 @@ static Mm2dProgram build_sparse_program(
         k.compile_time_args = in1_ct;
         k.runtime_args = to_rt(rt1);
         k.defines = {{"AMM_SP_RD_MAX", sp_rd}};
+        if (bias) {
+            k.defines.emplace_back("AMM_SP_BIAS", "1");
+        }
         if (!io.out_l1 && !io.out_sharded && out_posted()) {  // KRN: posted DRAM output pages, the writer's own fence
             k.defines.emplace_back("AMM_OUT_POSTED", "1");
         }
@@ -417,7 +430,8 @@ static Mm2dProgram build_sparse_program(
                                      {"ibw", ibw},        {"pcn", pcn},         {"sh", sh},
                                      {"sw", sw},          {"in1_nslot", dbuf},  {"w_experts", w.batch},
                                      {"sp_zero", sp.zero_fill ? 1u : 0u},     {"cb_in1", 1},
-                                     {"cb_out", 4},       {"cb_sparsity", 7},   {"cb_zero", 8}};
+                                     {"cb_out", 4},       {"cb_sparsity", 7},   {"cb_zero", 8},
+                                     {"cb_bias", 3}};
         k.named_compile_time_args.insert(k.named_compile_time_args.end(), sp_named.begin(), sp_named.end());
         k.config = dm(DataMovementProcessor::RISCV_0, NOC::NOC_0);
         pd.kernels.push_back(std::move(k));
@@ -435,6 +449,10 @@ static Mm2dProgram build_sparse_program(
         k.core_ranges = all;
         k.compile_time_args = comp_ct;
         k.defines = {{"FP32_DEST_ACC_EN", "1"}, {"AMM_SPARSE", "1"}, {"AMM_FAST_MM", "1"}, {"AMM_FASTBLK", "1"}};
+        if (bias) {  // SPM: the bias pass (scratch CB 9), its bias popped per phase (one bias row per item)
+            k.defines.emplace_back("AMM_BIAS", "9");
+            k.defines.emplace_back("AMM_BIAS_PH", "1");
+        }
         if (l1acc_en) {
             k.defines.emplace_back("PACKER_L1_ACC", "1");
         }
@@ -453,6 +471,11 @@ static Mm2dProgram build_sparse_program(
     pd.cbs.push_back(cb(sp_cb1, all, 7, tt::DataFormat::UInt32, sp_cb1));
     if (sp.zero_fill) {
         pd.cbs.push_back(cb(out_tb, all, 8, hw::dt_format(epi.odt), out_tb));
+    }
+    if (bias) {  // SPM: two items' bias rows (the next item's read while this one's is in use), the pass's fp32 scratch
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);
+        pd.cbs.push_back(cb(2 * pcn * btb, all, 3, hw::dt_format(epi.bdt), btb));
+        pd.cbs.push_back(cb(sh * sw * 4096, all, 9, tt::DataFormat::Float32, 4096));
     }
     for (const auto& c2 : pd.cbs) {
         out.cb_bytes += c2.total_size;

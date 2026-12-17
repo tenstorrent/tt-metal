@@ -234,19 +234,43 @@ def test_sparse_prefill_dense(device):
     run_case(device, (1, 1, 512, 256), 4, 256, 256, mask_shape=(1, 1, 1, 4), kind="all_one", nnz="exact")
 
 
+@pytest.mark.parametrize("variant", ["b", "ab"])
+def test_sparse_indexed_bias(device, variant):
+    """the indexed mode's per-group bias [E, 32, N] (tile row e = expert e's row, broadcast over the slot's rows)"""
+    torch.manual_seed(0)
+    E, K, N, ids = 8, 256, 512, [5, 1, 6]
+    k = len(ids)
+    a = torch.randn(1, k if variant == "ab" else 1, 32, K)
+    a_t = to_dev(device, a, ttnn.bfloat16)
+    b_t = to_dev(device, torch.randn(1, E, K, N) / math.sqrt(K), ttnn.bfloat8_b)
+    m_t = to_dev(device, torch.zeros(1, 1, 1, E, dtype=torch.bfloat16), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    ix = ttnn.from_torch(torch.tensor(ids, dtype=torch.int32).reshape(1, 1, 1, -1), dtype=ttnn.uint16,
+                         layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    bias_rows = torch.randn(E, 1, N)
+    bias = to_dev(device, torch.cat([bias_rows, torch.zeros(E, 31, N)], dim=1), ttnn.bfloat16)
+    pc = tt_cfg(device, 1, K // 32, N // 32)
+    kw = dict(sparsity=m_t, indices=ix, bias=bias, program_config=pc, is_input_a_sparse=variant == "ab")
+    y = ttnn.to_torch(amm.sparse_matmul(a_t, b_t, **kw)).float()
+    aq, bq = ttnn.to_torch(a_t).float(), ttnn.to_torch(b_t).float()
+    bb = ttnn.to_torch(bias).float()[:, :1, :]
+    ref = torch.stack([(aq[0, j if variant == "ab" else 0] @ bq[0, e]) + bb[e] for j, e in enumerate(ids)])
+    assert pcc(y.reshape(k, 32, N), ref) >= 0.998
+    yr = ttnn.to_torch(ttnn.sparse_matmul(a_t, b_t, **kw)).float()
+    assert pcc(y, yr) >= 0.998
+
+
 def test_sparse_fallback(device):
-    """what automatmul refuses (here a per-group bias) runs ttnn.sparse_matmul with fallback=True and raises without"""
+    """what automatmul refuses (here core_grid) runs ttnn.sparse_matmul with fallback=True and raises without"""
     torch.manual_seed(0)
     a_t = to_dev(device, torch.randn(1, 1, 32, 64), ttnn.bfloat16)
     b_t = to_dev(device, torch.randn(1, 4, 64, 64), ttnn.bfloat8_b)
-    m_t = to_dev(device, torch.zeros(1, 1, 1, 4, dtype=torch.bfloat16), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
-    ix = ttnn.from_torch(torch.tensor([[[[2, 0]]]], dtype=torch.int32), dtype=ttnn.uint16,
-                         layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-    bias = to_dev(device, torch.randn(4, 32, 64), ttnn.bfloat16)
+    m_t = to_dev(device, torch.tensor([[[[1.0, 0.0, 0.5, 0.0]]]]).to(torch.bfloat16), ttnn.bfloat16,
+                 layout=ttnn.ROW_MAJOR_LAYOUT)
     pc = tt_cfg(device, 1, 2, 2)
-    with pytest.raises(ValueError, match="bias"):
-        amm.sparse_matmul(a_t, b_t, sparsity=m_t, indices=ix, bias=bias, program_config=pc)
-    y = amm.sparse_matmul(a_t, b_t, sparsity=m_t, indices=ix, bias=bias, program_config=pc, fallback=True)
-    yr = ttnn.sparse_matmul(a_t, b_t, sparsity=m_t, indices=ix, bias=bias, program_config=pc)
+    kw = dict(sparsity=m_t, program_config=pc, core_grid=ttnn.CoreGrid(y=1, x=2))
+    with pytest.raises(ValueError, match="core_grid"):
+        amm.sparse_matmul(a_t, b_t, **kw)
+    y = amm.sparse_matmul(a_t, b_t, fallback=True, **kw)
+    yr = ttnn.sparse_matmul(a_t, b_t, **kw)
     assert torch.equal(ttnn.to_torch(y), ttnn.to_torch(yr))
     assert amm.last_info(b_t)["mode"] == "ttnn.sparse_matmul"

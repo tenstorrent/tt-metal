@@ -97,6 +97,29 @@ void kernel_main() {
         }
         return e * KtNt + w_col0;
     };
+#ifdef AMM_SP_BIAS
+    // SPM: the indexed mode's per-group bias: item j's bias row (tile row ids[j] of the [E, 32, N] bias, this core's pcn
+    // columns) into cb_bias when the item starts (two rows deep: the compute pops one per phase); NoC0, 2 KiB tiles
+    constexpr auto b_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
+    const auto sbias = TensorAccessor(b_args, get_arg_val<uint32_t>(6));
+    constexpr uint32_t cb_bias = get_named_compile_time_arg_val("cb_bias");
+    const uint32_t tbb = get_tile_size(cb_bias);
+    auto read_bias = [&](uint32_t j) {
+        cb_reserve_back(cb_bias, pcn);
+        uint32_t l1 = get_write_ptr(cb_bias);
+        uint32_t e = experts[j];
+        if (e >= W_E) {
+            e = W_E - 1;
+        }
+        const uint32_t t0 = e * NF + w_col0;
+        for (uint32_t w = 0; w < pcn; ++w) {
+            noc_async_read(sbias.get_noc_addr(t0 + w), l1, tbb);
+            l1 += tbb;
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_bias, pcn);
+    };
+#endif
     // item j's output slot: its item index (expanded output, indexed mode), or its global rank g + j G (compact)
     auto o_base = [&](uint32_t j) -> uint32_t {
         const uint32_t slot = CAP > 0 ? g + j * sp_G : uint32_t(items[j]);
@@ -189,6 +212,11 @@ void kernel_main() {
     uint32_t slot = 0, j = 0, kb = 0;
     bool pf = false;
     for (uint32_t gb = 0; gb < ntot; ++gb) {
+#ifdef AMM_SP_BIAS
+        if (kb == 0) {
+            read_bias(j);
+        }
+#endif
         cb_reserve_back(cb_in1, blk_tiles);
         if (!pf) {
             read_blk(j, kb, base + slot * blk_bytes, gb);

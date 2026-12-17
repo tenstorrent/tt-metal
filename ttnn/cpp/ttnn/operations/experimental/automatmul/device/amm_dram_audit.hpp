@@ -369,6 +369,13 @@ inline void k_sp_in1rw(const KCtx& c) {
         c.write(cb_page(c.pd, named_ct(k, "cb_out").value_or(4)), ALL_BANKS, has_def(k, "AMM_OUT_POSTED"),
                 "output and zero tiles (owrite)");
     }
+    if (has_def(k, "AMM_SP_BIAS")) {  // SPM: the per-group bias rows (read_bias: one tile per command)
+        const Acc ab = acc_at(k, aw.len + asp.len + ao.len);
+        if (ab.dram) {
+            c.read(ab.page ? ab.page : cb_page(c.pd, named_ct(k, "cb_bias").value_or(3)), ALL_BANKS,
+                   "bias rows (read_bias)");
+        }
+    }
 }
 
 inline void k_in0_sender_tt(const KCtx& c) {  // tt_mm2d_in0_sender.cpp (and in0s_tt_wr.cpp)

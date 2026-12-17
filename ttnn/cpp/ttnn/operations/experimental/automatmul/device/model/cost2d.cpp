@@ -5443,8 +5443,10 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     }
                     // CBs as plan_batched (the resident activation: its whole row block), plus each reader's mask
                     // scratch (build_sparse_program, sparse_scratch_bytes) and one zero tile for the fill
+                    // (SPM: the indexed bias, two items' bias rows and the bias pass's fp32 scratch)
                     const double cb = double(Mt * ibw * s0) * atb + double(pcn * ibw * s1 * w_tb) +
-                                      double(Mt * pcn) * (ocb + 4096.0) + sp_cb + (sp.zero_fill ? ocb : 0.0);
+                                      double(Mt * pcn) * (ocb + 4096.0) + sp_cb + (sp.zero_fill ? ocb : 0.0) +
+                                      (kw.bias ? double(2 * pcn * kw.bias_tb + sh * sw * 4096) : 0.0);
                     if (cb > double(budget)) {
                         continue;
                     }
@@ -5462,7 +5464,12 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     const double blk_rep = std::max(in1_us, comp_us);  // a replayed activation block: no read
                     const double act_us = double(Mt * pcn) * act_cyc / fk;
                     const double out_us = double(Mt * pcn) * ocb / (C::LINK_B_CLK * fk);
-                    const double tail = comp_us + act_us + out_us;
+                    // SPM: the indexed bias: each item's bias row read (pcn tiles: their issue, one barrier's latency)
+                    // and the last block's bias pass per subblock (mm2d_compute AMM_BIAS, bias_sub_cycles)
+                    const double bias_us = kw.bias ? (double(pcn) * C::C_REQ1_ALONE / fk + C::L_RD_IN1 +
+                                                      double((Mt / sh) * (pcn / sw)) * bias_sub_cycles(double(sh * sw)) / fk)
+                                                   : 0.0;
+                    const double tail = comp_us + act_us + out_us + bias_us;
                     const double lat0 =
                         mask_us + std::max(io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1, kw.l1b ? C::L_PAGE_L1 : C::L_RD_IN1);
                     // amm_sp_in1rw.cpp writes the zero tiles while it would wait (a read barrier, the next output
@@ -5487,7 +5494,8 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         // group's rows once (the groups that get an item, at most min(q, in0_rows) rows each)
                         const double in0_reads = res ? double(std::min<int64_t>(G, Av)) * double(rv) : double(Av);
                         const double dram_b = (io.din ? in0_reads * Mt * Kt * atb * s : 0.0) +
-                                              (io.dout ? double(Av + Zv) * Mt * Nt * ocb : 0.0);
+                                              (io.dout ? double(Av + Zv) * Mt * Nt * ocb : 0.0) +
+                                              (kw.bias ? double(Av) * Nt * double(kw.bias_tb) : 0.0);
                         // the busiest bank's weight pages (see above), then the spread activation / output bytes
                         const double wbank = kw.l1b  ? 0.0
                                              : kw.bpb ? double(std::min<int64_t>(Av, kw.bpb)) * double(KtNt)

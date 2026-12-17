@@ -911,8 +911,10 @@ def sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity=None, program_conf
     compute_kernel_config.math_fidelity / math_fidelity: the experts' fidelity; default as ttnn.sparse_matmul (a
        program config is always given): LoFi, HiFi4 for float32 a and b. fp32_dest_acc_en, packer_l1_acc,
        math_approx_mode: accepted; the program accumulates in an fp32 Dst (as accurate or more).
-    output_tile: None or [32, 32]. core_grid, global_cb, prefetcher_pipes, the indexed mode's per-group bias, tiles
-       other than 32x32, transposed-tile weights and a DRAM-sharded output are refused (ValueError) for now.
+    bias: the indexed mode's per-group bias (TILE bf16 interleaved, padded [E, 32, N]; tile row ids[j] added to slot j),
+       fused as ttnn.sparse_matmul's.
+    output_tile: None or [32, 32]. core_grid, global_cb, prefetcher_pipes, tiles other than 32x32, transposed-tile or
+       L1-sharded expert weights and a DRAM-sharded output are refused (ValueError) for now.
     fallback: True runs a refused call (ValueError / TypeError / NotImplementedError) as ttnn.sparse_matmul with the
        same arguments (last_info(input_tensor_b) says why; logged once). None: the AMM_FALLBACK environment switch."""
     kw = dict(sparsity=sparsity, program_config=program_config, nnz=nnz, is_input_a_sparse=is_input_a_sparse,
@@ -941,8 +943,6 @@ def _sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity, program_config, 
     if global_cb is not None or prefetcher_pipes:
         raise ValueError("automatmul sparse_matmul: global_cb / prefetcher_pipes (the DRAM prefetcher) are not "
                          "supported; automatmul reads the experts from DRAM itself")
-    if bias is not None:
-        raise ValueError("automatmul sparse_matmul: the indexed mode's per-group bias is not supported yet")
     if output_tile is not None and list(output_tile.tile_shape) != [32, 32]:
         raise ValueError(f"automatmul sparse_matmul: output_tile {list(output_tile.tile_shape)} unsupported ([32, 32])")
     if sparsity is None:
@@ -963,7 +963,7 @@ def _sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity, program_config, 
             nnz=None if nnz is None else int(nnz), is_input_a_sparse=bool(is_input_a_sparse),
             is_input_b_sparse=bool(is_input_b_sparse), dtype=dtype, memory_config=memory_config,
             output_tensor=optional_output_tensor, kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0",
-            sub_device_id=sub_device_id)
+            sub_device_id=sub_device_id, bias=bias)
         _note_raw(input_tensor_b, {"mode": "sparse_matmul", "fallback": None, "io": []})
         return y
     finally:
