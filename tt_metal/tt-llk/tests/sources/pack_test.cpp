@@ -191,8 +191,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "params.h"
 
 #if defined(ARCH_BLACKHOLE)
-// One block. pack_block 5: the plain and closed blocks that program the output (the first block of an output); 4 the fast forms of the
-// matmul harness.
+// W base and its tile (pack_block 6): llk_pack_w_take programs the base again before a block passes the W reach.
+static std::uint32_t w_page_words = 0;
+static std::uint32_t w_base_tile  = 0;
+
+// One block. pack_block 1 and 2: llk_pack_block's calls with the W offset, the output programmed once; 3 and 4 are
+// library forms on purpose (the W offset forms behind the fast init, the matmul harness's fast forms).
 template <DstSync sync, bool fp32>
 inline void pack_block_call(
     std::uint32_t dst_index,
@@ -202,7 +206,27 @@ inline void pack_block_call(
     bool bfp,
     [[maybe_unused]] std::uint32_t out_tile = 0)
 {
-    if constexpr (pack_block_plain)
+    if constexpr (pack_block_far)
+    {
+        if (out_tile < w_base_tile || !_llk_pack_block_w_reach_(out_tile - w_base_tile + num_tiles, w_page_words))
+        {
+            _llk_pack_block_w_init_(address, w_page_words << 4);
+            w_base_tile = out_tile;
+        }
+        out_tile -= w_base_tile;
+    }
+    if constexpr (pack_block_w)
+    {
+        if (bfp)
+        {
+            _llk_pack_block_closed_w_<sync, fp32>(dst_index, out_tile, num_tiles);
+        }
+        else
+        {
+            _llk_pack_block_w_<sync, fp32>(dst_index, out_tile, num_tiles);
+        }
+    }
+    else if constexpr (pack_block_plain)
     {
         // the blocks llk_pack_block makes when it programs the output: the first block of an output, W offset off
         if (bfp)
@@ -223,6 +247,17 @@ inline void pack_block_call(
         else
         {
             _llk_pack_block_fast_<sync, fp32>(dst_index, address, num_tiles);
+        }
+    }
+    else
+    {
+        if (bfp)
+        {
+            _llk_pack_block_closed_w_mop_<sync, fp32>(dst_index, out_tile, num_tiles);
+        }
+        else
+        {
+            _llk_pack_block_w_<sync, fp32>(dst_index, out_tile, num_tiles);
         }
     }
 }
@@ -273,9 +308,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(ARCH_BLACKHOLE)
         if constexpr (pack_block_en)
         {
-            if constexpr (pack_block_fast)
+            if constexpr (pack_block_far)
+            {
+                w_page_words = L1_ADDRESS(buffer_Res[1]) - L1_ADDRESS(buffer_Res[0]);
+                w_base_tile  = 0;
+            }
+            if constexpr (pack_block_w || pack_block_fast)
             {
                 _llk_pack_block_fast_init_<false>();
+            }
+            if constexpr (!pack_block_fast && !pack_block_plain)
+            {
+                _llk_pack_block_w_init_(L1_ADDRESS(buffer_Res[0]), (L1_ADDRESS(buffer_Res[1]) - L1_ADDRESS(buffer_Res[0])) << 4);
             }
         }
 #endif
