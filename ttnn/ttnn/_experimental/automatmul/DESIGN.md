@@ -9835,6 +9835,21 @@ rewrite.
   holds to within the stamps; FE_ROUND_CYC stays the stamp (class K) because the line-fill time is documented only as
   a lower bound (>= 8) and issue()'s own ELF needs the FENCE_EARLY=all build. Tools: scratchpad/fit/mockjit.py,
   mockrun.sh (a mock device JIT-builds every kernel of a call, useful for any code-count derivation).
+- **wl1_m32 in place +0.25 % under fence-early: the in0 kernel's code layout, the same cold-fetch mechanism (FIT-1b,
+  evidence offline, not device-checked).** Mock-JIT builds of wl1_m32's 1D program (pcn 2 ibw 16 1 x 2 amm, the NCRISC
+  kernels in0r_il.cpp / in0s_wr.cpp, which inline amm_out_r1.h's writer) with and without fence-early (FENCE_EARLY=0):
+  fence-early adds 460-480 B of NCRISC text (in0r_il 2576 -> 3036 B; in0s_wr 2724 -> 3204 B), 71 more writer
+  instructions (amm_out_r1.h + amm_ow_fence.h: 144 -> 215), and the compiler places writer code inside the block loops'
+  address range (in0r_il.cpp lines 131-216 span 1448 -> 1572 B, +8 16-byte lines; writer code at 0x68ec-0x6efc /
+  0x692c-0x7084 overlaps it). RISCV NC's instruction cache is 512 B (tt-isa-documentation InstructionCache.md, WH and
+  BH) and Blackhole runs it with the prefetcher off, so the block loop (1.1-1.8 KB) is refetched from L1 line by line on
+  every block (>= 8 cycles a line): any line the loop's executed path gains costs >= 8 cycles a block. The measured
+  +0.25 % (~44 cycles over wl1_m32's 8 blocks) is under one line a block, and the zone build (another layout) showed
+  the opposite sign (288412: fence-early's span 88 cycles shorter), as a layout effect would. Not priced: the price
+  cannot know the compiler's layout. The kernel fix that removes it: keep the writer's once-per-program code out of the
+  block loop's lines (amm_out_r1 / AmmOwFence::issue and close outlined, `__attribute__((noinline, cold))`, or the
+  writer in its own function after the loop), then re-measure wl1_m32 (an A / B; a kernel change, krn rules). Tools:
+  scratchpad/fit/mock_wl1.sh / mock_wl1.py (both arms' ELFs).
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
   release early round with two or more reads is hidden by the writer's wait for its last subblock); 551-config
