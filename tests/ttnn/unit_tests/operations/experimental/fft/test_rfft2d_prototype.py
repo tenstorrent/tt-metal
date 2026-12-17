@@ -324,6 +324,7 @@ def test_rfft2d_perf_cryoem_batched(device, B, N1, N2):
 # FFT calls?"
 # ─────────────────────────────────────────────────────────────────────
 
+
 @pytest.mark.parametrize("B,N1,N2", [(1, 4096, 4096)])
 def test_rfft2d_profile_cryoem(device, B, N1, N2):
     """Decompose rfft2d_proto_device into per-step GPU time."""
