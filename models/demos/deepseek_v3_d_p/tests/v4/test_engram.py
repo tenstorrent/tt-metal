@@ -64,7 +64,7 @@ _VOCAB = "Token outside Engram vocabulary"
 @pytest.mark.parametrize(
     "change, message",
     [
-        pytest.param(dict(tokens=torch.tensor([[0, 1]])), _TOKEN_VECTOR, id="token-rank"),
+        pytest.param(dict(tokens=torch.tensor([[0], [1]])), _TOKEN_VECTOR, id="token-rank"),
         pytest.param(dict(tokens=torch.tensor([0.0, 1.0])), _TOKEN_VECTOR, id="token-dtype"),
         pytest.param(dict(tokens=torch.empty(2, device="meta", dtype=torch.long)), _TOKEN_VECTOR, id="token-device"),
         pytest.param(dict(valid=-1), "Invalid token count", id="negative-count"),
