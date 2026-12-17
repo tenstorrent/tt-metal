@@ -27,8 +27,12 @@ case $ARM in
   # pair arms (pairjob2058.sh): both in one broker job, fresh rows of that submit; the digit is the submit's try
   phs[1-3]) STACK=his; MODEL=hf; SOL=his;;
   poc[1-3]) STACK=ours; MODEL=hf; SOL=console;;
+  # 10 at once (update of 04:34 PST): ours, loaded as served; the driver sets the arm's Sol keys per request
+  bh) STACK=ours; MODEL=hf; SOL=none;;
+  bf) STACK=ours; MODEL=flash; SOL=none;;
   *) echo "job2058: unknown arm $ARM"; exit 2;;
 esac
+case $ARM:$PHASE in b?:b?) ;; b*|*:b?) echo "job2058: arm $ARM and phase $PHASE do not go together"; exit 2;; esac
 case $PHASE in
   # p4 = ltx-rt-mac's contract of 02:22 PST: (a) hedgehog ex4 start picture seed 44, then (b) cafe, library, doorstep text seed 42
   p4) PLAN="ex4-n107-i-s41,ex4-n107-i-s44,st1-n107-t-s41,st1-n107-t-s42,st2-n107-t-s42,st3-n107-t-s42";;
@@ -38,6 +42,9 @@ case $PHASE in
   # pt / pe = the 10 s text / first + last cases alone, for the same-submit pair
   pt) PLAN="st1-n243-t-s41,st1-n243-t-s42,st1-n243-t-s43,st1-n243-t-s44";;
   pe) PLAN="ex4-n243-e-s41,ex4-n243-e-s42,ex4-n243-e-s43,ex4-n243-e-s44";;
+  # bt / be = 10 requests at once, text / first + last: as served, then with his Sol settings, one model load
+  bt) PLAN="st1-n243-t-s42"; BATCH=10; [ $MODEL = hf ] && EST=19.9,13.2 || EST=14.2,9.5;;
+  be) PLAN="ex4-n243-e-s42"; BATCH=10; [ $MODEL = hf ] && EST=23.3,14.6 || EST=15.2,11.2;;
   *) echo "job2058: unknown phase $PHASE"; exit 2;;
 esac
 if [ $STACK = his ]; then
@@ -99,6 +106,7 @@ RUNLOG=$O/run-$PHASE-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
   export T2058_KEEP=/home/smarton/fasth3/private/t2058/$ARM T2058_DEADLINE=$JDL T2058_STOP_FILE=$O/stop T2058_CASES=$CASES
   export T2058_FRAME=$PIC/ex4-first.png T2058_END=$PIC/ex4-last.png T2058_ADAPTER=$AD T2058_FLASH=$F T2058_SHA=$SHA
   export T2058_NO_LEAF=0 T2058_LEAF_NOTE="$LEAF_NOTE"
+  export T2058_BATCH=${BATCH:-0} T2058_BATCH_ARMS=served,hissol T2058_BATCH_EST=${EST:-0,0}
   exec nice -n 5 timeout --foreground -k 10 $((left + 25)) $PYBIN/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W \
     -p conftest -sv -p no:cacheprovider $DRV -k test_t2058 --timeout=$((left + 20)) > $RUNLOG 2>&1
 ) &
@@ -108,7 +116,11 @@ wait $PID; rc=$?
 aiclk "end rc $rc"
 grep -n -m 3 -E "Traceback|Error|FAILED|refus" $RUNLOG | cut -c1-300
 grep -E "^T2058 " $RUNLOG | cut -c1-900 | tail -n 40
-if [ -e $O/done ] && [ $rc = 0 ]; then
+grep -E "^T2058 BATCH " $RUNLOG | cut -c1-1500
+if [ -e $O/done ] && [ $rc = 0 ] && [ ${BATCH:-0} -gt 0 ]; then
+  n=$(grep -c -E "\"row\": \"batch\", \"tag\": \"$ARM-${PLAN%-s*}\", \"arm\": \"[a-z]+\", \"job\": \"$JOB\"" $O/batch.jsonl)
+  [ "$n" = 2 ] && { echo "$JOB" > $O/complete-$PHASE; echo "job2058: $ARM $PHASE complete, both arms in job $JOB"; exit 0; }
+elif [ -e $O/done ] && [ $rc = 0 ]; then
   n=0; for t in ${PLAN//,/ }; do [ -e $O/$ARM-$t.json ] && n=$((n + 1)); done
   want=$(echo $PLAN | tr ',' '\n' | wc -l)
   [ $n = $want ] && { echo "$JOB" > $O/complete-$PHASE; echo "job2058: $ARM $PHASE complete, $n clips"; exit 0; }

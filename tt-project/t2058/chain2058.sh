@@ -18,7 +18,7 @@ CHAIN_SSH=; CHAIN_BOX=blx04; CHAIN_TASK=2058; CHAIN_LOG=$Q/chain.log
 CHAIN_SUBMIT_WAIT=30; CHAIN_SUBMIT_TRIES=600
 REASON="the build of Parshwa's tree and both stacks' weights and caches are on blx04 only (no weight or cache copy goes from the project host to the lane), and all arms of the A/B must run on one box"
 export FASTH3_BLX04_DUE=$DUE FASTH3_BLX04_TASK=2058 FASTH3_BLX04_REASON="$REASON"
-KIT="blx04-submit.sh job2058.sh env2058-his.yaml env2058-ours.yaml drive2058.py fasth3_ab.py cases1762t.json pair2058.py rows2058.py pairjob2058.sh"
+KIT="blx04-submit.sh job2058.sh env2058-his.yaml env2058-ours.yaml drive2058.py fasth3_ab.py cases1762t.json pair2058.py rows2058.py pairjob2058.sh b10rows2058.py"
 for f in $KIT; do [ -e $S/$f ] || { echo "chain2058: missing $S/$f, nothing submitted"; exit 3; }; done
 for f in $Q/tree-a1a797985f28/pytest.ini $Q/tree-0f426385c2fe/pytest.ini $Q/dit_his/minimax-h3 $Q/dit_ours/minimax-h3; do
   [ -e $f ] || { echo "chain2058: missing $f, nothing submitted"; exit 3; }
@@ -42,6 +42,10 @@ after_job() {   # host CPUs only, in the background: seconds note, and the pair 
     for tok in $(cd $Q/out/phs$n && ls phs$n-*-s4[234].json 2>/dev/null | sed "s/^phs$n-//; s/.json$//"); do
       $H/fasth3-cpu $PY $D/pair2058.py $tok --arms phs$n,poc$n --base phs$n --out /home/smarton/fasth3/private/t2058/pairs/same-submit-$tok >> $Q/pair.log 2>&1
     done
+  elif [ $PHASE = bt ] || [ $PHASE = be ]; then
+    [ -e $Q/out/$ARM/complete-$PHASE ] && [ ! -e $Q/sent-$ARM-$PHASE ] || return 0
+    line=$($PY $D/b10rows2058.py $ARM $PHASE 2>/dev/null | tr '\n' '|' | sed 's/|$//; s/|/ || /g')
+    [ -n "$line" ] && $TTP note "ROWS $line. Method: the arm's requests queued at once, one worker calls the pipeline back to back, hash and export on one host thread behind it, no server; both arms in one job on one model load (the Sol keys are read per request), one untimed clip an arm first." >/dev/null 2>&1 && touch $Q/sent-$ARM-$PHASE
   elif [ $PHASE = p10 ]; then
     line=$($PY $D/rows2058.py $ARM 243 2>/dev/null)
     if [ -n "$line" ] && [ "$line" != "$(cat $Q/sent-$ARM-$PHASE 2>/dev/null)" ]; then
@@ -70,6 +74,7 @@ for STEP in $STEPS; do
   O=$Q/out/$ARM
   case $ARM in h*|pair) ENVF=$D/env2058-his.yaml;; *) ENVF=$D/env2058-ours.yaml;; esac
   CMD="bash $D/job2058.sh $ARM $PHASE 570"; GLOB="$O/$ARM-*.json"
+  case $ARM in b?) GLOB="/home/smarton/fasth3/private/t2058/$ARM/*.mp4";; esac
   [ $ARM = pair ] && { CMD="bash $D/pairjob2058.sh $PHASE 570"; GLOB="$Q/out/phs[1-3]/*-n243-*.json $Q/out/poc[1-3]/*-n243-*.json"; }
   for t in 1 2 3 4 5 6; do
     [ -e $O/complete-$PHASE ] && break

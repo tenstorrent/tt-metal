@@ -391,6 +391,7 @@ def _render(pipeline, prompt, pics, frames, seed):
         "video": np.ascontiguousarray(video),
         "call_s": round(t1 - t0, 3),
         "t0": t0,
+        "t1": t1,
         "sections": sections,
         "step_end_rel": rel,
         "step_gaps": gaps,
@@ -545,6 +546,150 @@ def _clip(pipeline, token, cases, pictures, state):
     _say(f"clip {name}: call {row['call_s']} s, timed {timed}, {_left():.0f} s left")
 
 
+# 10 at once (update of 04:34 PST 12-17): the arm's requests are queued at once and one worker calls the pipeline back
+# to back; hash and export on one host thread behind it; no server. Both arms of the pair in one job on one model load:
+# our tree reads its Sol keys per request (pipeline_minimax_h3.py _requested_sol_schedule), so the arm is set before
+# its calls. Per arm one untimed clip (seed 41), then N requests from the plan's seed; the clock starts at the first.
+BATCH = int(os.environ.get("T2058_BATCH", "0") or 0)
+BATCH_ARMS = {
+    "served": {"H3_SOL_ATTN": "0"},
+    "hissol": {"H3_SOL_ATTN": "1", "H3_SOL_TAU": "1.25", "H3_SOL_DENSE_STEPS": "0", "H3_SOL_DENSE_LAYERS": "0"},
+}
+SOL_KEYS = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_DENSE_LAYERS", "H3_SOL_DENSE_BLOCKS")
+
+
+def _ready(video, name, b0):  # host thread of a batch clip: hash, then the same export as the single-clip rows
+    t = time.time()
+    sha = hashlib.sha256(video.tobytes()).hexdigest()
+    te = time.time()
+    _write_mp4(video, KEEP / f"{name}.mp4.tmp")
+    os.replace(KEEP / f"{name}.mp4.tmp", KEEP / f"{name}.mp4")
+    now = time.time()
+    return {
+        "frames_sha256": sha,
+        "export_s": round(now - te, 3),
+        "host_s": round(now - t, 3),
+        "ready_s": round(now - b0, 3),
+        "clip": str(KEEP / f"{name}.mp4"),
+    }
+
+
+def _run_batch(mesh_device, cases, pictures):
+    from concurrent.futures import ThreadPoolExecutor
+
+    assert STACK == "ours" and len(PLAN) == 1, (STACK, PLAN)
+    case_id, frames, kind, first = _parse(PLAN[0])
+    arms = [a for a in os.environ["T2058_BATCH_ARMS"].split(",") if a]
+    est = dict(zip(arms, (float(v) for v in os.environ["T2058_BATCH_EST"].split(","))))
+    tag = f"{LABEL}-{case_id}-n{frames}-{kind}"
+    path = ROOT / "batch.jsonl"
+    _say(f"{tag}: batch of {BATCH}, arms {arms}, {_left():.0f} s left")
+    t0 = time.time()
+    pipeline, info = _build(mesh_device)
+    load_s = round(time.time() - t0, 1)
+    _append(
+        ROOT / "setup.jsonl",
+        {
+            "job": JOB,
+            "label": LABEL,
+            "batch": tag,
+            "stack": STACK,
+            "model": MODEL,
+            "load_s": load_s,
+            **info,
+            "switches": _switches(),
+            "mesh": str(mesh_device.shape),
+            "sha": os.environ.get("T2058_SHA", ""),
+            "pins": _pins(pipeline),
+            "host": _host(),
+        },
+    )
+    n = BATCH
+
+    def cost(k):  # per arm: the untimed clip, then k requests
+        return sum(45.0 + 1.05 * k * est[a] + 5.0 for a in arms)
+
+    while n > 5 and cost(n) > _left() - 15.0:
+        n -= 1
+    _say(f"load {load_s} s, {info}, {_left():.0f} s left: {n} requests an arm, estimated {cost(n):.0f} s")
+    if cost(n) > _left() - 15.0:
+        raise OutOfTime(f"{_left():.0f} s left, {tag} needs {cost(n):.0f} s at 5 requests an arm")
+    prompt = cases[case_id]["video_prompt"]
+    pics = {} if kind == "t" else {"image": pictures["image"]}
+    if kind == "e":
+        pics["last_image"] = pictures["last_image"]
+    keys = ("call_s", "forward_s", "step_gaps", "step_end_rel", "sections", "steps_seen", "noise", "host", "forgot")
+    for arm in arms:
+        for k in SOL_KEYS:
+            os.environ.pop(k, None)
+        os.environ.update(BATCH_ARMS[arm])
+        r = _render(pipeline, prompt, pics, frames, 41)
+        sol = repr(getattr(pipeline, "_sol_schedule", None))[:300]
+        _append(
+            path,
+            {"row": "warm", "tag": tag, "arm": arm, "job": JOB, "sol": sol, "sol_lines": r["sol_lines"][:4]}
+            | {k: r[k] for k in keys},
+        )
+        _say(f"{tag} {arm}: untimed clip {r['call_s']} s, forward {r['forward_s']} s, sol {sol}, {_left():.0f} s left")
+        del r
+        pool, futs, rows = ThreadPoolExecutor(1), [], []
+        b0 = time.time()
+        for seed in range(first, first + n):
+            if _left() < est[arm] + 12.0:
+                raise OutOfTime(f"{_left():.0f} s left inside the batch of {tag} {arm}: the batch is void")
+            r = _render(pipeline, prompt, pics, frames, seed)
+            video = r.pop("video")
+            r.pop("out")
+            assert video.dtype == np.uint8 and video.shape == (frames, HEIGHT * 3 // 2, WIDTH), video.shape
+            futs.append((seed, pool.submit(_ready, video, f"{tag}-{arm}-s{seed}", b0)))
+            row = {"row": "clip", "tag": tag, "arm": arm, "job": JOB, "seed": seed}
+            row |= {"start_s": round(r["t0"] - b0, 3), "dev_end_s": round(r["t1"] - b0, 3)}
+            row |= {k: r[k] for k in keys} | {"power_denoise": r["power_denoise"]}
+            rows.append(row)
+            _append(path, row)
+            del r, video
+        dev_s = rows[-1]["dev_end_s"]
+        ready = [{"row": "ready", "tag": tag, "arm": arm, "job": JOB, "seed": seed, **f.result()} for seed, f in futs]
+        pool.shutdown()
+        for row in ready:
+            _append(path, row)
+        calls = [row["call_s"] for row in rows]
+        sec = {}
+        for name in sorted({k for row in rows for k in row["sections"]}):
+            sec[name] = round(statistics.mean(sum(row["sections"].get(name, [0])) for row in rows), 3)
+        out = {
+            "row": "batch",
+            "tag": tag,
+            "arm": arm,
+            "job": JOB,
+            "model": MODEL,
+            "kind": {"t": "text", "i": "start picture", "e": "first+last"}[kind],
+            "frames": frames,
+            "requests": n,
+            "seeds": [first, first + n - 1],
+            "dev_s": dev_s,
+            "ready_s": ready[-1]["ready_s"],
+            "dev_per_clip_s": round(dev_s / n, 3),
+            "ready_per_clip_s": round(ready[-1]["ready_s"] / n, 3),
+            "call_mean_s": round(statistics.mean(calls), 3),
+            "call_min_s": min(calls),
+            "call_max_s": max(calls),
+            "between_calls_s": round((dev_s - sum(calls)) / n, 3),
+            "forward_s": round(statistics.mean(row["forward_s"] for row in rows), 3),
+            "sections_mean_s": sec,
+            "export_mean_s": round(statistics.mean(row["export_s"] for row in ready), 3),
+            "host_mean_s": round(statistics.mean(row["host_s"] for row in ready), 3),
+            "sol": sol,
+            "switches": {k: os.environ.get(k) for k in SOL_KEYS if k in os.environ},
+            "path": "driver queue: the arm's requests are queued at once and one worker calls the pipeline back to "
+            "back; hash and export on one host thread behind it; no server",
+            **_host(),
+        }
+        _append(path, out)
+        print("T2058 BATCH " + json.dumps(out), flush=True)
+    (ROOT / "done").write_text(f"{JOB}\n")
+
+
 def _run(mesh_device):
     cases = json.loads(Path(os.environ["T2058_CASES"]).read_text())
     pictures = {}
@@ -552,6 +697,8 @@ def _run(mesh_device):
         for key, env in (("image", "T2058_FRAME"), ("last_image", "T2058_END")):
             pictures[key] = Image.open(os.environ[env]).convert("RGB")
             assert pictures[key].size == (WIDTH, HEIGHT), pictures[key].size
+    if BATCH:
+        return _run_batch(mesh_device, cases, pictures)
     todo = [t for t in PLAN if not (ROOT / f"{LABEL}-{t}.json").exists()]
     _say(f"{LABEL} ({STACK} {MODEL}): plan {len(PLAN)} clips, {len(todo)} to do, {_left():.0f} s left")
     if not todo:
