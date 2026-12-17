@@ -11772,6 +11772,24 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   usually below 1.35 under load) they are under-priced by up to 1.35 / f - 1 of their AICLK share. Fix: split each into
   its GDDR / host part (time) and its AICLK part (cycles), measured at two pinned clocks (a device clock change: needs
   the user's OK). It moves default prices, so it lands with its own offline diff and A / B.
+  **FIT's mechanism split (2026-12-17, §2.48; not landed).** Every term below runs on AICLK except a DRAM access's
+  GDDR-side part (the AXI interface and the controller, on the DRAM clock; tt-isa-documentation "Clock domains": the
+  NoC, the Tensix and the DRAM tiles' routers are on AICLK). Cycles = the µs value x 1350 (its measuring clock):
+  | term | µs | AICLK cycles | fixed ns | basis |
+  |---|---|---|---|---|
+  | L_L1_US | 0.25 | 337 | 0 | NoC + L1 + RISC poll (lat_read's pieces, no DRAM) |
+  | L_PAGE_L1 | 0.37 | 500 | 0 | as L_L1_US (F: the 500 + 34 x pages intercept; better lat_read at the page's hops) |
+  | L_PAGE_DRAM(_US) | 0.43 (0.5) | 580 - g | g / 1.35 | g <= DOOR_LAT_CYC 144 (DRAM - L1 at equal hops, PRV-10): the door latency is the only place the GDDR clock can enter |
+  | L_RD_IN1 | 0.32 | 432 - g | g / 1.35 | as L_PAGE_DRAM (F: an intercept) |
+  | L_WR_US | 0.30 | 405 - g_w | g_w / 1.35 | the write ack's controller commit: g_w unmeasured |
+  | L_NOC_US | 0.10 | noc::lat_oneway(hops) | 0 | D: replaces an unmeasured 0.1 (A) |
+  | ROWS_FIXED_US, DISP_E / DISP_CB, FLOOR_A / B, OVH_A / B, CONV_FIXED_US | | all | 0 inside a trace | the dispatcher's and the kernels' RISCs; host / PCIe only outside a trace (REPLAY_US, not priced) |
+  | XRD_LOOP_US | | GCL2's | | |
+  The only unknown is g (and g_w): the GDDR-clock share of the door latency, 0 <= g <= 144 cycles at 1.35 GHz. PIN-2's
+  two-clock measurement of the one-reader DRAM vs L1 round trip (PRV-10's probe at 800 and 1350 MHz) gives it
+  directly: the L1 round trip scales as 1 / f, the DRAM one as (RT_L1 cycles + (144 - g)) / f + g / 1.35. Until then,
+  every term above is exactly convertible except g, and g = 144 (all of the door latency fixed in time) is the bound
+  that under-prices least at low clocks.
 - **PIN-2 (2026-12-17, §2.47): no measurement at a pinned clock yet.** The CLK device check ran at the default clock (the
   user had not approved clock changes): the pinned plan at the cell's stamped clock against the measured time. Pinned
   800 / 1000 / 1350 against measured needs a job that forces AICLK (arc_msg 0x33) and releases it, with the user's OK.
