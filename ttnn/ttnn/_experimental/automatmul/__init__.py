@@ -6,12 +6,12 @@
     amm = ttnn.experimental.automatmul
     w = amm.prepare_weight(device, torch_w, dtype=ttnn.bfloat8_b, math_fidelity="LoFi")
     # on a mesh: prepare_weight(mesh_device, torch_w, ..., mesh_shard_dim=1) for column-parallel TP
-    y = amm.matmul(a, w)                                   # a: [..., M, K] bf16, TILE layout, interleaved or L1 sharded
+    y = amm.matmul(a, w)                                   # a: [..., M, K] TILE, interleaved or L1 sharded
     y = amm.matmul(a, w, activation="silu")                # fused activation epilogue
     w_gu = amm.prepare_weight(device, (w_gate, w_up), swiglu=True)
     y = amm.matmul(a, w_gu, activation="swiglu")           # silu(a @ W_gate) * (a @ W_up)
     y = amm.matmul(a, w, dtype=ttnn.float32)               # the fp32 accumulator as output
-    y = amm.matmul(a, w_ttnn)                              # a plain ttnn weight on device (DRAM-sharded or interleaved)
+    y = amm.matmul(a, w_ttnn)                              # a ttnn weight on device, read in place (README)
     y = amm.linear(x, w_ttnn, fallback=True)               # calls automatmul refuses run ttnn.linear (last_info says why)
     amm.warmup(w, [32, 128, 1024])                         # plan and build signatures before a trace capture
     y = amm.linear(x, w, bias=b, dtype=ttnn.bfloat8_b, memory_config=mc, program_config=pc, compute_kernel_config=ckc)
@@ -381,6 +381,10 @@ def prepare_weight(device, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi"
     DRAM-interleaved otherwise: converted once through the host into the strip layout (single device).
     Any other device weight (L1, row-major, another sharding, fp32, ...) is converted once through the host into the
     strip layout (single device; dtype: the tensor's if bf16 / bf8 / bf4, else the dtype argument).
+    Most ttnn weights need no prepare step at all: matmul / linear read them in place when passed as they are (DRAM
+    interleaved or WIDTH_SHARDED, [N, K] with transpose_b, transposed 32x32 tiles, L1 interleaved / WIDTH /
+    BLOCK_SHARDED, fp32, batched DRAM or L1-interleaved; README "Inputs and outputs"). Only row-major, DRAM
+    HEIGHT_SHARDED (single), ND-sharded and non-32x32-tile weights need this conversion.
     swiglu=True: weight = (W_gate, W_up), torch [K, n] each (or a list of per-device pairs): one paired weight for
     matmul(a, w, activation="swiglu") = silu(a @ W_gate) * (a @ W_up).
     transpose_b=True: weight is stored [N, K] (ttnn.linear(..., transpose_b=True)); the prepared weight is its
@@ -630,18 +634,23 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
            sub_device_id=None, prefetcher_pipes=None, in0_column_offset=None, fallback=None, **kwargs):
     """y = act(a @ W + bias): ttnn.matmul / ttnn.linear's arguments, planned and run by the C++ op (no tuning).
 
-    a: ttnn tensor [..., M, K] on w's device. Native: bfloat16 / bfloat8_b / bfloat4_b / float32 in TILE 32x32 (bf16
-       also 8/16-row tiles for M <= 32), DRAM or L1 interleaved, or L1 width/height/block sharded (ROW_MAJOR or
-       COL_MAJOR) at any M. Converted by one ttnn op first: block-float / fp32 in tiny tiles (typecast), ROW_MAJOR
-       (tilized), DRAM sharded or an ND shard spec (made interleaved; tt-metal's matmul refuses those), other tiles.
+    a: ttnn tensor [..., M, K] on w's device. Native: bfloat16 / bfloat8_b / bfloat4_b / float32 in TILE 32x32
+       (bf16 / bf8 / bf4 also 16x32 tiles up to 256 rows, bf16 8x32 tiles at M <= 32), DRAM or L1 interleaved, or L1
+       width/height/block sharded (ROW_MAJOR or COL_MAJOR) at any M. Converted by one ttnn op first: fp32 in tiny tiles
+       (typecast), ROW_MAJOR (tilized), DRAM sharded or an ND shard spec (made interleaved; tt-metal's matmul refuses
+       those), bf16 / fp32 16x32 tiles above 256 rows (retiled). Block-float 8x32 tiles are refused, as by tt-metal.
        Leading dims against the one weight are folded into M (a view, no copy).
-    w: AutoMatmulWeight from prepare_weight, or a plain ttnn weight read in place (TILE 32x32): bf16 / bf8 / bf4 DRAM
-       WIDTH_SHARDED or DRAM interleaved (any N; [N, K] with transpose_b), batched [..., B, K, N], and (NAT-4) any L1
-       weight (interleaved or sharded) and float32 weights, read tile by tile by the 1D / 2D programs.
+    w: AutoMatmulWeight from prepare_weight, or a plain ttnn weight read in place (TILE, 32x32 tiles, also stored
+       transposed): bf16 / bf8 / bf4 / fp32, DRAM WIDTH_SHARDED or DRAM interleaved (any N; [N, K] with transpose_b),
+       L1 interleaved / WIDTH / BLOCK_SHARDED (an L1 HEIGHT_SHARDED weight is refused, as by tt-metal), K padded to
+       whole tiles as tt-metal; batched [..., B, K, N] in DRAM (interleaved or height-sharded by batch) or L1
+       interleaved (a batched operand L1-sharded by batch, attention P V's V, is refused for now: NWT-3). Wrapped once
+       per tensor spec (not address), so a runtime operand re-allocated every call is planned once. Row-major, DRAM
+       HEIGHT_SHARDED (single), ND-sharded and non-32x32-tile weights: prepare_weight(device, w) once.
     memory_config: output placement (default DRAM interleaved). L1 interleaved / L1 sharded native; DRAM sharded and
        ND shard specs are converted from an interleaved result.
     dtype: output dtype; None = a's dtype, as ttnn.matmul. bfloat16 / float32 / bfloat8_b / bfloat4_b packed by the
-       kernels (block-float in 32x32 tiles; tiny tiles or with a bias: typecast after).
+       kernels (block-float in 32x32 and 16x32 tiles; 8x32 tiles or a bias added after the call: typecast after).
     output_tensor / optional_output_tensor: a preallocated output (written in place when it is the default output's
        spec, else filled by a copy).
     activation: fused into the kernels: "relu", "silu", "gelu" ("gelu_approx" fast), "gelu_tanh", "tanh", "sigmoid",
@@ -658,12 +667,15 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
     math_fidelity / compute_kernel_config.math_fidelity: a plain ttnn weight's fidelity (default HiFi2, as
        ttnn.linear); a prepared weight's must match. compute_kernel_config.fp32_dest_acc_en (ISR-7): False runs a bf16
        Dst and bf16 partials (the caller's accuracy choice, as tt-metal; a float32 output keeps the fp32 Dst); without
-       a config the Dst is fp32. packer_l1_acc, math_approx_mode, dst_full_sync_en: accepted, the planner's choice.
-    program_config: fused_activation and untilize_out (a row-major output: to_layout after the call) are taken; the
-       tuning fields (blocking, subblocks, per_core_*, num_workers_per_dram_bank, hop_cores, ...) are ignored, as
-       automatmul plans the grid and blocking itself. USE: a config whose compute_with_storage_grid_size is smaller
-       than the device's worker grid is refused (ValueError; the cores it leaves free would be used) unless a
-       sub_device_id is passed. core_grid (USE): refused (ValueError): automatmul
+       a config the Dst is fp32. packer_l1_acc, math_approx_mode, dst_full_sync_en: accepted and ignored. A bf16 (or
+       bf8 / bf4) output runs automatmul's form-H SFPU code for silu, sigmoid, gelu, gelu_tanh and swiglu (within 1 bf16
+       ulp of fp32-accurate) whatever math_approx_mode says. K is accumulated in automatmul's own K blocks: results are
+       not bit-exact with ttnn but are as accurate or more against fp32 (README "Numerics").
+    program_config: on the whole grid, fused_activation and untilize_out (a row-major output: to_layout after the
+       call) are used; the tuning fields (blocking, subblocks, per_core_*, num_workers_per_dram_bank, hop_cores, ...)
+       are ignored, as automatmul plans the grid and blocking itself. USE: a config whose
+       compute_with_storage_grid_size is smaller than the device's worker grid is refused (ValueError; the cores it
+       leaves free would be used) unless a sub_device_id is passed. core_grid (USE): refused (ValueError): automatmul
        plans its own grid; a rectangular sub_device_id keeps it on a rectangle, ttnn.matmul runs on a given grid.
        output_tile: must be the output's tile (the input's tile height x 32) or None.
     sub_device_id: planned and run on that sub-device's worker rectangle (1D / 2D programs; NAT-4).
@@ -1021,16 +1033,21 @@ def prepare_rs_weight(mesh, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi
 
 
 def all_gather_matmul(x, w, *, activation=None, path=None):
-    """y_r = act(gather(x) @ W_r) on every die of the weight's groups: x [1, 1, S, K / n] per die (sharded on dim 3).
-    path: None (priced), "fused" or "split"."""
+    """y_r = act(gather(x) @ W_r) on every die of the weight's groups (any group of either mesh axis, QB2 (1, 4) or a
+    Galaxy 8 x 4; ring or line as the 1D fabric connects it): x [1, 1, S, K / n] per die (sharded on dim 3), bfloat16
+    TILE 32x32 (ValueError otherwise), S a multiple of 32 (RuntimeError otherwise). The output is DRAM interleaved
+    bf16; no memory_config / dtype / bias. w from prepare_ag_weight (torch weights). Not tt-metal's
+    all_gather_minimal_matmul_async signature. path: None (priced), "fused" or "split"."""
     return _op().automatmul_all_gather_matmul(x, w, activation=_act_arg(activation),
                                               path=path if path is not None else _debug.get("AG_PATH"),
                                               kernel_dir=KDIR)
 
 
 def matmul_reduce_scatter(x, w, *, path=None):
-    """out_r = columns [r N/n, (r+1) N/n) of sum_q x_q @ W_q over the die's group: x [1, 1, S, K_r] per die. path: None (priced),
-    "decoupled", "fused" or "split"."""
+    """out_r = columns [r N/n, (r+1) N/n) of sum_q x_q @ W_q over the die's group (any group of either mesh axis; on a
+    line only the split path runs): x [1, 1, S, K_r] per die, bfloat16 TILE 32x32, S a multiple of 32. The output is
+    DRAM interleaved bf16; no memory_config / dtype / bias. w from prepare_rs_weight (torch weights). Not tt-metal's
+    matmul_reduce_scatter_async signature. path: None (priced), "decoupled", "fused" or "split"."""
     return _op().automatmul_matmul_reduce_scatter(x, w, path=path if path is not None else _debug.get("RS_PATH"),
                                                   kernel_dir=KDIR)
 
