@@ -10941,6 +10941,15 @@ power model does with them.**
     5 %, 1.00 GHz in place against 0.817 prepared.** The model prices both at the 0.80 floor on either record: no
     contour can tell them apart, only a per-activity term (what the in-place reads do per cycle against the strips).
     This is the pair the role-pure probes must explain.
+  - **tra_m32 prep (PLN3; exabox 290746, Galaxy 75 W): two light configs both run unthrottled (1.3461 / 1.3475 GHz
+    stamped) but the model throttles one.** pcn 1 (64 cores) is solved at 1.324 GHz, pcn 2 (1x2) at 1.344: pcn 1's
+    busy count 323.9k core-cycles against pcn 2's 299.9k puts its activity just past the glx75 record's 16-core point,
+    where clock() leaves F_MAX. At the stamped clocks pcn 1 wins (13.747 vs 13.788 us priced; device 13.52 vs 13.70),
+    under the solved ones pcn 2. Two mechanisms meet here: the record's knee below its 16-core point (clock() assumes
+    F_MAX up to half the lowest point's activity, then a line: PROVENANCE UNKNOWN, clock.cpp) and the busy count of a
+    light, DRAM-bound call (per-role terms); the 551 accuracy set's clock term reads +1.2 % on Galaxy, the same bias.
+    A calibrated record does not settle it either (its lowest point is 16 cores as well): CAL-1's probes need a point
+    at low activity (8 cores, or the 16-core probe at a lower duty) on the 75 W record.
 - Part of QB2's offset is the die: R2D's records ran on p03t06 and are priced on p03t08's contour, 1.6-4 % slower. By
   the user's rule this is not a per-die default: `amm.calibrate(device)` measures the die (its cache record then
   prices it), and without it the default contour is the margin.
@@ -13106,7 +13115,9 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   streaming, NoC flits, SFPU, unpacker-bound fp32 input and FPU duty with role-pure kernels on calibrate.cpp's program
   factory (one die, ratios die-independent), and form each plan's busy count from its per-role cycles and bytes.
   Validation pairs (§2.54 item 5): Galaxy q27_o_p512 prep 10x8 read-ahead (0.965 GHz) vs 12x8 stock (0.80), ordered
-  right only with the die's calibrated record today; Galaxy ws_p512 in place 1.00 vs prep 0.817 GHz at one busy count.
+  right only with the die's calibrated record today; Galaxy ws_p512 in place 1.00 vs prep 0.817 GHz at one busy count;
+  Galaxy tra_m32 prep pcn 1 vs pcn 2 (both unthrottled on device, pcn 1 modelled at 1.324 GHz past the record's
+  16-core knee: the low-activity end of the contour and the light call's busy count).
 - **NPY-1 (2026-12-11, §2.34): what only the removed Python planner had.** None of it is on the call path; each is
   a tool or an inspection aid with no C++ equivalent yet:
   - `calibrate_clock(device)` (`_clockcal`): the per-die contour probe that writes the cache `die_contour.cpp` reads
