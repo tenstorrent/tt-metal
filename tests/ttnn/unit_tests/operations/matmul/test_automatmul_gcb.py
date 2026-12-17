@@ -266,5 +266,10 @@ def test_gcb_refusals(device):
         with pytest.raises(ValueError, match="global_cb"):
             amm.linear(s.tt_a[0], s.tt_w[0], bias=s.tt_w[0], memory_config=s.out_mc[0], global_cb=s.gcb,
                        sub_device_id=s.worker)
+        a_il = ttnn.to_memory_config(s.tt_a[0], ttnn.L1_MEMORY_CONFIG)  # not the ring's width shards
+        with pytest.raises(ValueError, match="L1 WIDTH_SHARDED"):
+            amm.matmul(a_il, s.tt_w[0], memory_config=s.out_mc[0], global_cb=s.gcb, sub_device_id=s.worker)
+        with pytest.raises(ValueError, match="global circular buffer"):
+            amm.matmul(s.tt_a[0], s.tt_w[0], memory_config=s.out_mc[0], global_cb=object(), sub_device_id=s.worker)
     finally:
         s.close()

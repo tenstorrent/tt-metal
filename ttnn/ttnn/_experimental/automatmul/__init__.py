@@ -869,6 +869,9 @@ def _gcb_matmul(a, w, global_cb, *, activation, trail, fidelity, dst_fp32, act_e
     width-sharded on the ring cores (global_cb's receivers), the output L1 width-sharded on the ring. What tt-metal's
     gather_in0 refuses (a bias, transpose_a / transpose_b) is refused; a prepared AutoMatmulWeight is refused (the data
     is the prefetcher's)."""
+    if not (hasattr(global_cb, "receiver_cores") and hasattr(global_cb, "size")):
+        raise ValueError(f"automatmul: global_cb must be a ttnn global circular buffer (ttnn.create_global_circular_buffer), "
+                         f"got {type(global_cb).__name__}")
     if isinstance(w, AutoMatmulWeight):
         raise ValueError("automatmul: global_cb takes the prefetcher's ttnn weight tensor (its data arrives through the "
                          "global CB), not a prepared AutoMatmulWeight")
