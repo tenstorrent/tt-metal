@@ -48,9 +48,10 @@ class VaeContext:
     local_query_attention: bool = False
     group_norm_max_block_rows: int | None = None
     # Layout conversions of interleaved bfloat16 and float32 activations,
-    # row-major upsamples and the convs' halo exchange use one program for every
-    # image size (`runtime_rows=True` of `ttnn.to_layout`, `runtime_shape=True` of `ttnn.upsample` and
-    # `ttnn.experimental.neighbor_pad_async`), at more host time per call.
+    # row-major upsamples, the convs' halo exchange and conv3d use one program for all image sizes
+    # (`runtime_rows=True` of `ttnn.to_layout`, `runtime_shape=True` of `ttnn.upsample`,
+    # `ttnn.experimental.neighbor_pad_async` and `ttnn.experimental.conv3d`), at a higher host cost
+    # per call.
     # Sharded and other activations keep a program per size.
     runtime_shape: bool = False
 
@@ -198,6 +199,31 @@ def warm_token_gather(ctx: VaeContext, channels: int) -> None:
     )
     ttnn.deallocate(_all_gather_tokens(ctx, x))
     ttnn.deallocate(x)
+
+
+def warm_attention_reshapes(ctx: VaeContext, channels: int) -> None:
+    """Run VaeAttention's two reshapes, between [N, h, w, C] and [N, 1, h * w, C], once at a width that is
+    not whole tiles.
+
+    With a width of whole tiles they are views and run no program, so a model warmed at such a size, as
+    1024x1024, would compile the data-moving reshape at the first size whose width per chip is not. With
+    RUNTIME_ROWS one program serves every such size. `channels` is the attention's channel count; with
+    a TP axis its input holds the chip's part of it."""
+    if ctx.tp_axis is not None:
+        channels //= tuple(ctx.device.shape)[ctx.tp_axis]
+    rows = ttnn.TileReshapeMapMode.RUNTIME_ROWS
+    image = ttnn.from_torch(
+        torch.zeros(1, 2, ttnn.TILE_SIZE + 1, channels),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=ctx.device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(ctx.device),
+    )
+    tokens = ttnn.reshape(image, (1, 1, 2 * (ttnn.TILE_SIZE + 1), channels), reshape_tile_mode=rows)
+    ttnn.deallocate(ttnn.reshape(tokens, (1, 2, ttnn.TILE_SIZE + 1, channels), reshape_tile_mode=rows))
+    ttnn.deallocate(tokens)
+    ttnn.deallocate(image)
 
 
 def _get_neighbor_pad_num_links(ccl_manager: CCLManager, input_tensor: ttnn.Tensor, dim: int) -> int:
@@ -379,6 +405,7 @@ class _VaeConv2dConv3d(Module):
             padding_mode="zeros",
             dtype=ttnn.bfloat16,
             compute_kernel_config=self.compute_kernel_config,
+            runtime_shape=self._ctx.runtime_shape,
         )
 
         # [N, 1, H_out, W_out, C_out] → [N, H_out, W_out, C_out]
@@ -579,6 +606,8 @@ class VaeResnetBlock(Module):
                 mesh_axis=ctx.tp_axis,
                 mesh_device=ctx.device,
                 ccl_manager=ctx.ccl_manager,
+                # The input's rows are the image's pixels, so the config must not depend on their count.
+                row_independent_matmul_config=ctx.runtime_shape,
             )
             if in_channels != out_channels
             else None
