@@ -1691,3 +1691,59 @@ def test_ttt_dgen_worker_landing_slot_endpoint():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Phase B1: Multi-turn RolloutBatch.loss_mask tests
+# ---------------------------------------------------------------------------
+
+
+def test_rollout_batch_loss_mask_layout_and_validation(expect_error):
+    prompts = [[10, 11, 12], [20, 21]]
+    # Row 0: 2 assistant tokens + 2 tool-response tokens + 1 assistant token
+    # Row 1: 3 assistant tokens
+    completions = [[101, 102, 900, 901, 103], [201, 202, 203]]
+    token_lps = [[-0.2, -0.3, 0.0, 0.0, -0.4], [-0.1, -0.2, -0.3]]
+    token_masks = [[1.0, 1.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]]
+
+    padded_lps = rollout_batch_source.pad_logprobs(completions, token_lps, width=6)
+    padded_mask = rollout_batch_source.pad_loss_mask(completions, token_masks, width=6)
+    rb = RolloutBatch(
+        weight_version=1,
+        prompts=prompts,
+        completions=completions,
+        logprobs=padded_lps,
+        loss_mask=padded_mask,
+    )
+    rollout_batch_source.validate_rollout_batch(rb, num_prompts=2, num_generations=1, max_completion_length=6)
+
+    inputs, targets, mask_np, Tp = grpo_trainer.layout_microbatch(
+        prompts, completions, pad_token=0, loss_mask_rows=rb.loss_mask
+    )
+    # Row 0 prompt len=3 -> completion starts at col 2; cols 2,3=1.0, cols 4,5=0.0 (env), col 6=1.0
+    assert mask_np[0, :8].tolist() == [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0]
+    # Env tokens MUST still be present in inputs/targets so subsequent assistant tokens attend to them!
+    assert targets[0, 2:7].tolist() == [101, 102, 900, 901, 103]
+    assert inputs[0, 4:7].tolist() == [102, 900, 901]
+    # Row 1 prompt len=2 -> completion starts at col 1; cols 1,2,3=1.0
+    assert mask_np[1, :5].tolist() == [0.0, 1.0, 1.0, 1.0, 0.0]
+
+    # clipping_stats only counts masked-in assistant tokens (3 + 3 = 6 tokens, excluding the 2 env tokens)
+    old_np = grpo_trainer.place_old_nlog_probs(prompts, completions, rb.logprobs, Tp)
+    new_np = old_np.copy()
+    # Put huge mismatch on masked-out env tokens to verify they are excluded from clipping_stats
+    new_np[0, 4] = 99.0
+    new_np[0, 5] = 99.0
+    mismatch, clipped = grpo_trainer.clipping_stats(old_np, new_np, mask_np, np.array([1.0, -1.0]), eps=0.2)
+    assert mismatch.size == 6
+    assert float(mismatch.max()) == pytest.approx(0.0)
+    assert float(clipped.mean()) == pytest.approx(0.0)
+
+    # Non-binary loss_mask must fail validation
+    bad_mask = padded_mask.copy()
+    bad_mask[0, 0] = 0.5
+    bad_rb = RolloutBatch(
+        weight_version=1, prompts=prompts, completions=completions, logprobs=padded_lps, loss_mask=bad_mask
+    )
+    with expect_error(RuntimeError, "loss_mask values must be binary"):
+        rollout_batch_source.validate_rollout_batch(bad_rb, num_prompts=2, num_generations=1, max_completion_length=6)
