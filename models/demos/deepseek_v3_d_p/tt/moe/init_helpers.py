@@ -272,6 +272,14 @@ class ExpertMapping:
     """
 
     @staticmethod
+    def local_expert_count(num_routed_experts: int, num_devices: int) -> int:
+        """Number of routed experts per chip when the mesh holds one copy of each expert."""
+        count, remainder = divmod(num_routed_experts, num_devices)
+        if remainder:
+            raise ValueError(f"{num_routed_experts} routed experts do not divide over {num_devices} chips")
+        return count
+
+    @staticmethod
     def get_global_expert_idx(
         group: int,
         chip: int,
@@ -704,7 +712,7 @@ def compute_constants(
         ), f"experts_per_chip_override must be positive, got {experts_per_chip_override}"
         experts_per_chip = experts_per_chip_override
     else:
-        experts_per_chip = num_routed_experts // num_devices
+        experts_per_chip = ExpertMapping.local_expert_count(num_routed_experts, num_devices)
     metadata_len = 3  # chip, token, topk_idx
     if fp8_scaled_input:
         # Each token appends its emb_dim/128 fp32 scales (bit-cast int32) after the 3 routing fields.
