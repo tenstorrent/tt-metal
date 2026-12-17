@@ -192,9 +192,13 @@ D2H and indices records keep their sizes.
    `KimiMediaSplice.stage`, and `supports_traced_media` on `KimiK31Adapter`
    (`models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py`).
 7. **Configs.** Set `PREFILL_MEDIA_MAX_REFS` (below) in the model's media manifest, and the `PREFILL_MEDIA_STORE_*`
-   variables (`models/common/multimedia_store/config.py`) on the first rank's host. `PREFILL_MEDIA_STORE_BYTES`
-   (default 1 GiB) bounds how many values the host holds at once: a MiniMax-M3 value is at most 6.75 MiB, a Kimi value
-   up to 230 MiB (four of the largest Kimi images fill the default). Copy
+   variables (`models/common/multimedia_store/config.py`) on the first rank's host. `PREFILL_MEDIA_STORE_BYTES` is
+   the size of this host's store segment (default 1 GiB; 0 for pull mode, where the host holds nothing and reads
+   every value from another host). It bounds how many values the host holds at once: a MiniMax-M3 value is at most
+   6.75 MiB, a Kimi value up to 230 MiB (four of the largest Kimi images fill the default). The default is for
+   bring-up; the deployment sets the real size. Values read from another host also need a read buffer on top of the
+   segment: it grows to the distinct values one forward reads remotely (whole values, not only the rows it splices),
+   up to 230 MiB per Kimi image, and is registered for RDMA, so it counts against `ulimit -l`. Copy
    `models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_media.json`.
 8. **Tests.** See [Testing](#testing).
 

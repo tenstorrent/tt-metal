@@ -300,10 +300,10 @@ forward then carries every chunk's MTP lookahead, chunk by chunk:
 
 ### 2.2 Media embeddings (optional)
 
-A runtime that splices multimedia embeddings into the first rank's token embeddings sets
-`supports_media = True` and takes `media_refs=` in `prefill_forward` / `prefill_chunk`. What the runner passes, what
-it refuses, the shared splice code and how to add a model's media module are in
-[`../media/README.md`](../media/README.md).
+For a model whose first rank splices multimedia embeddings into its token embeddings, the adapter sets
+`supports_media = True` (the runner checks the adapter's flag at startup) and the runtime takes `media_refs=` in
+`prefill_forward` / `prefill_chunk`. What the runner passes, what it refuses, the shared splice code and how to add
+a model's media module are in [`../media/README.md`](../media/README.md).
 
 ---
 
