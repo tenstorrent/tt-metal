@@ -9850,6 +9850,24 @@ rewrite.
   block loop's lines (amm_out_r1 / AmmOwFence::issue and close outlined, `__attribute__((noinline, cold))`, or the
   writer in its own function after the loop), then re-measure wl1_m32 (an A / B; a kernel change, krn rules). Tools:
   scratchpad/fit/mock_wl1.sh / mock_wl1.py (both arms' ELFs).
+**FIT-3, the rest of sub84's miss, decomposed (288011 zones, pcn 4 ibw 8 in place; price at 1.35 GHz; cycles).** The
+price is 16.26 us = 21.95 k (span 14.73 us + OVH 1.53 us); measured 17.21 us sustained (23.2 k), kernel span in the zone
+build 22.4-22.9 k. Against the price's own timeline (fill 1.59 us, eight blocks gated by the read at 2.0 k each,
+last compute end 14.16 us = 19.1 k, writer tail 0.57 us):
+- block 0 lands at 2.9 k median (3.3 k max) against the priced 2.15 k: +0.75 k. The readers' first request leaves
+  ~0.6 k after the kernel start (zl `iss`: 0.3-0.9 k), which the 1D price does not have (BANDS has T_PRE_W_CYC 330
+  for wstream; the 1D reader's preamble is not stamped or counted);
+- the blocks land every 2.16 k (median rows) against 2.0-2.16 k priced (the flits fix took most of it), and the
+  slowest core lands its last block ~1 k after the median core (19.3-19.7 k against 18.3 k): the busiest link's
+  service order among the rows (the price takes the link's mean block);
+- the last compute (1.9-2.0 k after the last landing: t_blk + reload, as priced) and the writer tail 1.1 k after the
+  compute (priced 0.77 k: +0.3 k);
+- against those +2.8 k, OVH_A + OVH_B (1.53 us = 2.07 k) sits ~1.4 k above what the device shows between the zone
+  span and the sustained period (~0.3-0.6 k; the profiled span is the slower one, so this is an upper bound on the
+  true gap). The miss is the sum of two misses of opposite sign, not one term.
+Next (FIT-3, not landed): the 1D reader's preamble (count it from the in0r_il / in1 reader ELFs, mock JIT, as FIT-1's
+fence: cold code once per program) and the slowest row's share of the busiest link per block; OVH is PIN-1's question.
+
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
   release early round with two or more reads is hidden by the writer's wait for its last subblock); 551-config
