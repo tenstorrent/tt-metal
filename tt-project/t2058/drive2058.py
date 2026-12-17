@@ -15,6 +15,7 @@ and the mp4 is written by this driver from the raw frames (libx264 ultrafast, cr
 A clip whose json exists is skipped, so a job resumes. Plan tokens: <case>-n<frames>-<t|i|e>-s<seed>
 (t text, i start picture only, e first + last picture).
 """
+
 import faulthandler
 import hashlib
 import json
@@ -56,9 +57,7 @@ if STACK == "ours" and MODEL == "hf":
     from models.tt_dit.utils.test import ring_params
 
     _MESHES = [
-        pytest.param(
-            (4, 8), {**ring_params, "trace_region_size": 640 << 20, "l1_small_size": 32768}, id="4x8_serving"
-        )
+        pytest.param((4, 8), {**ring_params, "trace_region_size": 640 << 20, "l1_small_size": 32768}, id="4x8_serving")
     ]
 else:
     _MESHES = GALAXY_MESHES[:1]
@@ -235,8 +234,11 @@ def _build(mesh_device):
 
             flash_dir = resolve_snapshot(FLASH_REPO_ID, FLASH_SUBFOLDERS["t2va"], **FLASH_SNAPSHOT)
             sol_kwargs = sol_kwargs_from_env()
-            info = {"flash_dir": str(flash_dir), "sol_config": repr(sol_kwargs.get("sol_config")),
-                    "sol_kwargs": sorted(sol_kwargs)}
+            info = {
+                "flash_dir": str(flash_dir),
+                "sol_config": repr(sol_kwargs.get("sol_config")),
+                "sol_kwargs": sorted(sol_kwargs),
+            }
             pipeline = MiniMaxH3FlashPipeline.create_pipeline(
                 mesh_device=mesh_device,
                 weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
@@ -293,6 +295,45 @@ def _build(mesh_device):
             lora_strength=1.0,
         )
     return pipeline, info
+
+
+def _simple(obj, limit=60):
+    out = {}
+    for k, v in sorted(getattr(obj, "__dict__", {}).items()):
+        if isinstance(v, (bool, int, float, type(None))) or (isinstance(v, str) and len(v) <= 200):
+            out[k] = v
+        elif isinstance(v, (tuple, list)) and len(v) <= 16 and all(isinstance(x, (bool, int, float, str)) for x in v):
+            out[k] = list(v)
+        elif "sol" in k.lower() or "config" in k.lower():
+            out[k] = repr(v)[:400]
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _pins(pipeline):
+    """What this arm loaded, for the settings table: class, source file, build, attributes (never fails a job)."""
+    pins = {}
+    try:
+        import inspect
+
+        import ttnn
+
+        cls = type(pipeline)
+        pins["pipeline_class"] = f"{cls.__module__}.{cls.__qualname__}"
+        pins["pipeline_file"] = inspect.getsourcefile(cls)
+        pins["ttnn_file"] = getattr(ttnn, "__file__", "")
+        pins["python"] = sys.version.split()[0]
+        pins["torch"] = torch.__version__
+        pins["pipeline_attrs"] = _simple(pipeline)
+        for name in ("transformer", "_transformer", "dit", "sol_config", "_sol_config", "scheduler"):
+            obj = getattr(pipeline, name, None)
+            if obj is not None:
+                pins[f"{name}_class"] = f"{type(obj).__module__}.{type(obj).__qualname__}"
+                pins[f"{name}_attrs"] = _simple(obj, 40)
+    except Exception as e:
+        pins["pins_error"] = f"{type(e).__name__}: {e}"[:300]
+    return pins
 
 
 def _render(pipeline, prompt, pics, frames, seed):
@@ -473,9 +514,34 @@ def _clip(pipeline, token, cases, pictures, state):
     state["warm"].add(shape)
     state["decodes"] += 1
     state["last_s"] = time.time() - r["t0"]
-    print("T2058 ROW " + json.dumps({k: short[k] for k in (
-        "name", "stack", "model", "kind", "frames", "seed", "timed", "call_s", "forward_s", "steps_seen", "sections",
-        "export_s", "padded", "noise", "host", "power_denoise", "job")}), flush=True)
+    print(
+        "T2058 ROW "
+        + json.dumps(
+            {
+                k: short[k]
+                for k in (
+                    "name",
+                    "stack",
+                    "model",
+                    "kind",
+                    "frames",
+                    "seed",
+                    "timed",
+                    "call_s",
+                    "forward_s",
+                    "steps_seen",
+                    "sections",
+                    "export_s",
+                    "padded",
+                    "noise",
+                    "host",
+                    "power_denoise",
+                    "job",
+                )
+            }
+        ),
+        flush=True,
+    )
     _say(f"clip {name}: call {row['call_s']} s, timed {timed}, {_left():.0f} s left")
 
 
@@ -496,9 +562,20 @@ def _run(mesh_device):
     load_s = round(time.time() - t0, 1)
     _append(
         ROOT / "setup.jsonl",
-        {"job": JOB, "label": LABEL, "stack": STACK, "model": MODEL, "load_s": load_s, **info,
-         "switches": _switches(), "mesh": str(mesh_device.shape), "sha": os.environ.get("T2058_SHA", ""),
-         "host": _host(), "watts_idle": _watts()[:4]},
+        {
+            "job": JOB,
+            "label": LABEL,
+            "stack": STACK,
+            "model": MODEL,
+            "load_s": load_s,
+            **info,
+            "switches": _switches(),
+            "mesh": str(mesh_device.shape),
+            "sha": os.environ.get("T2058_SHA", ""),
+            "pins": _pins(pipeline),
+            "host": _host(),
+            "watts_idle": _watts()[:4],
+        },
     )
     _say(f"load {load_s} s, {info}, {_left():.0f} s left")
     state = {"warm": set(), "decodes": 0}

@@ -4,7 +4,7 @@
 # Arms: hfs/hfd his tree Flash Sol/dense, hhs/hhd his tree HyperFlow Sol/dense (his tree = tt-metal main
 # a1a797985f28, unchanged: the labelled proxy for Console), ofd/ofc ours Flash as served / with his Sol settings,
 # ohd/ohc/ohk ours HyperFlow as served / with his Sol settings / with the card's set-up.
-# Phases: p4 = the 4 s pilots, p10 = the 10 s tracker cases. A clip on disk is skipped, so a resend resumes.
+# Phases: p4 = the 4 s pilots (hedgehog seed 44, then three text cases seed 42), p4x = their seeds 43-44, p10 = the 10 s tracker cases. A clip on disk is skipped, so a resend resumes.
 # Exit 0 = the phase is complete, 7 = more to do (send again), 6 = failed.
 set -uo pipefail
 START=$(date +%s)
@@ -27,7 +27,10 @@ case $ARM in
   *) echo "job2058: unknown arm $ARM"; exit 2;;
 esac
 case $PHASE in
-  p4) PLAN="st1-n107-t-s41,st1-n107-t-s42,st1-n107-t-s43,st1-n107-t-s44,st2-n107-t-s42,st2-n107-t-s43,st2-n107-t-s44,st3-n107-t-s42,st3-n107-t-s43,st3-n107-t-s44,ex4-n107-i-s41,ex4-n107-i-s44";;
+  # p4 = ltx-rt-mac's contract of 02:22 PST: (a) hedgehog ex4 start picture seed 44, then (b) cafe, library, doorstep text seed 42
+  p4) PLAN="ex4-n107-i-s41,ex4-n107-i-s44,st1-n107-t-s41,st1-n107-t-s42,st2-n107-t-s42,st3-n107-t-s42";;
+  # p4x = seeds 43-44 of the text pilots: only for a case that told the arms apart (not in the chain by default)
+  p4x) PLAN="st1-n107-t-s41,st1-n107-t-s43,st1-n107-t-s44,st2-n107-t-s43,st2-n107-t-s44,st3-n107-t-s43,st3-n107-t-s44";;
   p10) PLAN="st1-n243-t-s41,st1-n243-t-s42,st1-n243-t-s43,st1-n243-t-s44,ex4-n243-e-s41,ex4-n243-e-s42,ex4-n243-e-s43,ex4-n243-e-s44";;
   *) echo "job2058: unknown phase $PHASE"; exit 2;;
 esac
