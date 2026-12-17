@@ -75,7 +75,10 @@ class Qwen3ToolCallParser(ToolCallParser):
         for body in self._CALL.findall(text):
             try:
                 call = json.loads(body)
-                calls.append(ToolCall(name=str(call["name"]), arguments=dict(call.get("arguments", {}))))
+                name, arguments = call["name"], call.get("arguments", {})
+                if not isinstance(name, str) or not isinstance(arguments, dict):
+                    raise TypeError("the name must be a string and the arguments an object")
+                calls.append(ToolCall(name=name, arguments=arguments))
             except (ValueError, KeyError, TypeError) as e:
                 calls.append(ToolCall(name="", arguments={}, error=f"invalid tool call ({e})"))
         return calls

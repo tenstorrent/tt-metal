@@ -86,6 +86,14 @@ ERROR = ("", {}, True)
             [ERROR],
             id="arguments not an object",
         ),
+        pytest.param(
+            '<tool_call>\n{"name": "a", "arguments": [["x", 1]]}\n</tool_call><|im_end|>',
+            [ERROR],
+            id="arguments a list of pairs",
+        ),
+        pytest.param(
+            '<tool_call>\n{"name": 7, "arguments": {}}\n</tool_call><|im_end|>', [ERROR], id="name not a string"
+        ),
         pytest.param('<tool_call>\n{"name": "a"}\n</tool_call><|im_end|>', [("a", {}, False)], id="no arguments"),
         pytest.param(
             CALC + "\n<tool_call>\n{oops}\n</tool_call><|im_end|>", [CALC_CALL, ERROR], id="good call, then bad call"
