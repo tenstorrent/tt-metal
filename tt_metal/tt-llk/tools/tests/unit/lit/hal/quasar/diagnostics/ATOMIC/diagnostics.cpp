@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // clang-format off
-// DEFINE: %{diagnose} = %{quasar_tensix_diagnose} %{quasar_math_thread}
+// DEFINE: %{diagnose} = %{quasar_tensix_diagnose} %{quasar_math_thread} -O0 -UENABLE_LLK_ASSERT
 // RUN: %split-file %s %t
 // RUN: %{diagnose} %t/valid.cpp
 // RUN: %{diagnose} -DENABLE_LLK_ASSERT %t/valid.cpp
@@ -23,22 +23,23 @@
 // RUN: not %{diagnose} %t/fifo-bad-state.cpp 2>&1 | FileCheck %s --check-prefix=FIFO_STATE
 // RUN: not %{diagnose} %t/swap-unaligned-1.cpp 2>&1 | FileCheck %s --check-prefix=SWAP_ALIGN
 // RUN: not %{diagnose} %t/swap-unaligned-63.cpp 2>&1 | FileCheck %s --check-prefix=SWAP_ALIGN
-// RUN: not %{diagnose} %t/constexpr-counter-word-oob.cpp 2>&1 | FileCheck %s --check-prefix=TRAP
-// RUN: not %{diagnose} %t/constexpr-fifo-pop-inc-oob.cpp 2>&1 | FileCheck %s --check-prefix=TRAP
-// RUN: not %{diagnose} %t/constexpr-fifo-push-inc-oob.cpp 2>&1 | FileCheck %s --check-prefix=TRAP
-// RUN: not %{diagnose} %t/constexpr-lock-word-oob.cpp 2>&1 | FileCheck %s --check-prefix=TRAP
+// RUN: not %{diagnose} %t/constexpr-counter-word-oob.cpp 2>&1 | FileCheck %s --check-prefix=CNT_WORD
+// RUN: not %{diagnose} %t/constexpr-fifo-pop-inc-oob.cpp 2>&1 | FileCheck %s --check-prefix=FIFO_INC
+// RUN: not %{diagnose} %t/constexpr-fifo-push-inc-oob.cpp 2>&1 | FileCheck %s --check-prefix=FIFO_INC
+// RUN: not %{diagnose} %t/constexpr-lock-word-oob.cpp 2>&1 | FileCheck %s --check-prefix=LOCK_WORD
+// RUN: not %{diagnose} %t/const-counter-word-oob.cpp 2>&1 | FileCheck %s --check-prefix=CNT_WORD
+// RUN: not %{diagnose} %t/const-fifo-inc-oob.cpp 2>&1 | FileCheck %s --check-prefix=FIFO_INC
+// RUN: not %{diagnose} %t/const-lock-word-oob.cpp 2>&1 | FileCheck %s --check-prefix=LOCK_WORD
+// RUN: not %{diagnose} %t/runtime-config.cpp 2>&1 | FileCheck %s --check-prefix=RUNTIME
+// RUN: not %{diagnose} %t/ambiguous.cpp 2>&1 | FileCheck %s --check-prefix=AMBIGUOUS
+// RUN: not %{diagnose} %t/invalid-batches.cpp 2>&1 | FileCheck %s --check-prefix=BAD_BATCH
+// RUN: not %{diagnose} %t/invalid-word.cpp 2>&1 | FileCheck %s --check-prefix=BAD_WORD
 // RUN: not %{diagnose} %t/constexpr-lock-cmp-oob.cpp 2>&1 | FileCheck %s --check-prefix=TRAP
 // RUN: not %{diagnose} %t/constexpr-lock-set-oob.cpp 2>&1 | FileCheck %s --check-prefix=TRAP
 // RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -c %t/const-set-address-unaligned.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
 // RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -DENABLE_LLK_ASSERT -c %t/const-set-address-unaligned.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
 // RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -c %t/const-set-address-oob.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
 // RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -DENABLE_LLK_ASSERT -c %t/const-set-address-oob.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -c %t/const-counter-word-oob.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -DENABLE_LLK_ASSERT -c %t/const-counter-word-oob.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -c %t/const-fifo-inc-oob.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -DENABLE_LLK_ASSERT -c %t/const-fifo-inc-oob.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -c %t/const-lock-word-oob.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -DENABLE_LLK_ASSERT -c %t/const-lock-word-oob.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
 // RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -c %t/const-lock-cmp-oob.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
 // RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -DENABLE_LLK_ASSERT -c %t/const-lock-cmp-oob.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
 // RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -c %t/const-lock-set-oob.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
@@ -46,11 +47,26 @@
 
 // GPR_OOB: error: static assertion failed: GPR index must be in [0, 63]
 // CNT_WIDTH: error: static assertion failed: ATINCGET counter width must be in [1, 32]
+// CNT_WORD: error: static assertion failed: ATINCGET word selection must be in [0, 3]
+// LOCK_WORD: error: static assertion failed: ATCAS word selection must be in [0, 3]
+// FIFO_INC: error: static assertion failed: ATINCGETPTR batch size must not exceed FIFO capacity
+// BAD_BATCH-COUNT-2: error: static assertion failed: ATINCGETPTR batch size must be a nonzero power of two
+// BAD_WORD: error: static assertion failed: Atomic word selection must be in [0, 3]
+// AMBIGUOUS-COUNT-2: error: no matching function for call to {{.*}}pop<2>
+// AMBIGUOUS-COUNT-2: error: no matching function for call to {{.*}}push<2>
+// AMBIGUOUS: error: no matching function for call to {{.*}}lock<2>
+// AMBIGUOUS: error: no matching function for call to {{.*}}counter<8, 2>
 // CNT_ALIAS: error: static assertion failed: ATINCGET data GPR must not alias the Counter address GPR
 // FIFO_CAP: error: static assertion failed: ATINCGETPTR FIFO capacity logarithm must be in [0, 14]
 // FIFO_ALIAS: error: static assertion failed: ATINCGETPTR result GPR must not alias the Fifo control-address GPR
 // FIFO_STATE: error: static assertion failed: FIFO state must be Empty or Full
 // SWAP_ALIGN: error: static assertion failed: ATSWAP data GPR must be four-word aligned
+// RUNTIME-COUNT-2: error: no matching function for call to {{.*}}counter
+// RUNTIME-COUNT-2: error: no matching function for call to {{.*}}lock
+// RUNTIME-COUNT-2: error: no matching function for call to {{.*}}pop
+// RUNTIME-COUNT-2: error: no matching function for call to {{.*}}push
+// RUNTIME: error: no matching function for call to {{.*}}store_masked(
+// RUNTIME: error: no matching function for call to {{.*}}store_masked_operation(
 // TRAP: error: {{.*}}__builtin_trap(){{.*}} is not a constant expression
 // CONST_ERR: error: {{.*}}HAL requirement violated by a compile-time constant
 // clang-format on
@@ -66,31 +82,82 @@ namespace ha = hal::atomic;
 #include "common.h"
 
 // Absolute instruction words for ATINCGET (0x61).
-static_assert(ha::counter<1>(hal::gpr<0>(), 0u).operation().fetch_add(hal::gpr<1>()) == 0x61000040u);
-static_assert(ha::counter<16>(hal::gpr<4>(), 2u).operation().fetch_add(hal::gpr<17>()) == 0x6103E444u);
-static_assert(ha::counter<32>(hal::gpr<63>(), 3u).operation().fetch_add(hal::gpr<62>()) == 0x6107FFBFu);
+static_assert(ha::counter<1>(hal::gpr<0>()).operation().fetch_add(hal::gpr<1>()) == 0x61000040u);
+static_assert(ha::counter<16>(hal::gpr<4>(), ha::word<2>).operation().fetch_add(hal::gpr<17>()) == 0x6103E444u);
+static_assert(ha::counter<32>(hal::gpr<63>(), ha::word<3>).operation().fetch_add(hal::gpr<62>()) == 0x6107FFBFu);
 
 // Absolute instruction words for ATINCGETPTR (0x62).
 static_assert(ha::fifo<0>(hal::gpr<1>()).operation().pop(hal::gpr<2>()) == 0x62004081u);
-static_assert(ha::fifo<4>(hal::gpr<3>()).operation().push(hal::gpr<5>(), 2u) == 0x62095143u);
-static_assert(ha::fifo<14>(hal::gpr<63>()).operation().push(hal::gpr<62>(), 14u) == 0x623BDFBFu);
+static_assert(ha::fifo<0>(hal::gpr<1>()).operation().pop_batch<1>(hal::gpr<2>()) == 0x62004081u);
+static_assert(ha::fifo<4>(hal::gpr<3>()).operation().push_batch<4>(hal::gpr<5>()) == 0x62095143u);
+static_assert(ha::fifo<14>(hal::gpr<63>()).operation().push_batch<16384>(hal::gpr<62>()) == 0x623BDFBFu);
 static_assert(ha::fifo<14>(hal::gpr<62>()).operation().wait_while<ha::FifoState::Empty>(hal::gpr<63>()) == 0x6243CFFEu);
 static_assert(ha::fifo<14>(hal::gpr<63>()).operation().wait_while<ha::FifoState::Full>(hal::gpr<62>()) == 0x6243DFBFu);
 
 // Absolute instruction words for ATSWAP (0x63).
-static_assert(ha::store_masked_operation(hal::gpr<0>(), hal::gpr<0>(), 0x00u) == 0x63000000u);
-static_assert(ha::store_masked_operation(hal::gpr<5>(), hal::gpr<8>(), 0x5au) == 0x63168205u);
-static_assert(ha::store_masked_operation(hal::gpr<63>(), hal::gpr<60>(), 0xffu) == 0x633FCF3Fu);
+static_assert(ha::store_masked_operation<0x00>(hal::gpr<0>(), hal::gpr<0>()) == 0x63000000u);
+static_assert(ha::store_masked_operation<0x5a>(hal::gpr<5>(), hal::gpr<8>()) == 0x63168205u);
+static_assert(ha::store_masked_operation<0xff>(hal::gpr<63>(), hal::gpr<60>()) == 0x633FCF3Fu);
 
 // Absolute instruction words for ATCAS (0x64).
 static_assert(ha::lock(hal::gpr<1>()).operation().acquire() == 0x64040001u);
-static_assert(ha::lock(hal::gpr<1>(), 3u).operation().release() == 0x64007001u);
-static_assert(ha::lock(hal::gpr<63>(), 2u).operation().compare_set(0u, 15u) == 0x643C203Fu);
-static_assert(ha::lock(hal::gpr<5>(), 1u).operation().compare_set(15u, 7u) == 0x641FD005u);
+static_assert(ha::lock(hal::gpr<1>(), ha::word<3>).operation().release() == 0x64007001u);
+static_assert(ha::lock(hal::gpr<63>(), ha::word<2>).operation().compare_set(0u, 15u) == 0x643C203Fu);
+static_assert(ha::lock(hal::gpr<5>(), ha::word<1>).operation().compare_set(15u, 7u) == 0x641FD005u);
 
 // CTAD for Lock.
-constexpr ha::Lock deduced_lock {hal::gpr<2>(), 1u};
-static_assert(deduced_lock.operation().acquire() == 0x64041002u);
+constexpr ha::Lock deduced_lock {hal::gpr<2>()};
+static_assert(deduced_lock.operation().acquire() == 0x64040002u);
+
+//--- ambiguous.cpp
+#include "common.h"
+
+// These numbers previously named the GPR. Reject them even when deduction would agree.
+void f()
+{
+    constexpr auto reg  = hal::gpr<2>();
+    constexpr auto fifo = ha::fifo<4>(hal::gpr<1>());
+    fifo.pop<2>(reg);
+    (void)fifo.operation().pop<2>(reg);
+    fifo.push<2>(reg);
+    (void)fifo.operation().push<2>(reg);
+    ha::lock<2>(reg).acquire();
+    ha::counter<8, 2>(reg).fetch_add(hal::gpr<3>());
+}
+
+//--- invalid-batches.cpp
+#include "common.h"
+
+void f()
+{
+    constexpr auto fifo = ha::fifo<4>(hal::gpr<1>());
+    fifo.pop_batch<0>(hal::gpr<2>());
+    (void)fifo.operation().push_batch<3>(hal::gpr<2>());
+}
+
+//--- invalid-word.cpp
+#include "common.h"
+constexpr auto bad = ha::word<4>;
+
+//--- runtime-config.cpp
+#include "common.h"
+
+void f(std::uint8_t word, std::uint8_t increment, std::uint8_t mask)
+{
+    constexpr auto addr = hal::gpr<1>();
+    constexpr auto data = hal::gpr<4>();
+    constexpr auto fifo = ha::fifo<4>(addr);
+    ha::counter<8>(addr, word).fetch_add(data);
+    (void)ha::counter<8>(addr, word).operation().fetch_add(data);
+    ha::lock(addr, word).acquire();
+    (void)ha::lock(addr, word).operation().compare_set(0, 1);
+    fifo.pop(data, increment);
+    (void)fifo.operation().pop(data, increment);
+    fifo.push(data, increment);
+    (void)fifo.operation().push(data, increment);
+    ha::store_masked(addr, data, mask);
+    (void)ha::store_masked_operation(addr, data, mask);
+}
 
 //--- set-address-gpr-oob.cpp
 #include "common.h"
@@ -129,7 +196,7 @@ void f()
 
 void f()
 {
-    ha::store_masked(hal::gpr<0>(), hal::gpr<64>(), 0xffu);
+    ha::store_masked<0xff>(hal::gpr<0>(), hal::gpr<64>());
 }
 
 //--- counter-width-zero.cpp
@@ -185,7 +252,7 @@ void f()
 
 void f()
 {
-    ha::fifo<4>(hal::gpr<2>()).push(hal::gpr<2>(), 1u);
+    ha::fifo<4>(hal::gpr<2>()).push_batch<2>(hal::gpr<2>());
 }
 
 //--- fifo-wait-alias.cpp
@@ -209,7 +276,7 @@ void f()
 
 void f()
 {
-    ha::store_masked(hal::gpr<0>(), hal::gpr<1>(), 0xffu);
+    ha::store_masked<0xff>(hal::gpr<0>(), hal::gpr<1>());
 }
 
 //--- swap-unaligned-63.cpp
@@ -217,32 +284,32 @@ void f()
 
 void f()
 {
-    ha::store_masked(hal::gpr<0>(), hal::gpr<63>(), 0xffu);
+    ha::store_masked<0xff>(hal::gpr<0>(), hal::gpr<63>());
 }
 
 //--- constexpr-counter-word-oob.cpp
 #include "common.h"
-constexpr auto bad = ha::counter<8>(hal::gpr<0>(), 4u).operation().fetch_add(hal::gpr<1>());
+constexpr auto bad = ha::counter<8>(hal::gpr<0>(), ha::word<4>).operation().fetch_add(hal::gpr<1>());
 
 //--- constexpr-fifo-pop-inc-oob.cpp
 #include "common.h"
-constexpr auto bad = ha::fifo<4>(hal::gpr<0>()).operation().pop(hal::gpr<1>(), 5u);
+constexpr auto bad = ha::fifo<4>(hal::gpr<0>()).operation().pop_batch<32>(hal::gpr<1>());
 
 //--- constexpr-fifo-push-inc-oob.cpp
 #include "common.h"
-constexpr auto bad = ha::fifo<4>(hal::gpr<0>()).operation().push(hal::gpr<1>(), 5u);
+constexpr auto bad = ha::fifo<4>(hal::gpr<0>()).operation().push_batch<32>(hal::gpr<1>());
 
 //--- constexpr-lock-word-oob.cpp
 #include "common.h"
-constexpr auto bad = ha::lock(hal::gpr<0>(), 4u).operation().acquire();
+constexpr auto bad = ha::lock(hal::gpr<0>(), ha::word<4>).operation().acquire();
 
 //--- constexpr-lock-cmp-oob.cpp
 #include "common.h"
-constexpr auto bad = ha::lock(hal::gpr<0>(), 0u).operation().compare_set(16u, 0u);
+constexpr auto bad = ha::lock(hal::gpr<0>()).operation().compare_set(16u, 0u);
 
 //--- constexpr-lock-set-oob.cpp
 #include "common.h"
-constexpr auto bad = ha::lock(hal::gpr<0>(), 0u).operation().compare_set(0u, 16u);
+constexpr auto bad = ha::lock(hal::gpr<0>()).operation().compare_set(0u, 16u);
 
 //--- const-set-address-unaligned.cpp
 #include "common.h"
@@ -265,7 +332,7 @@ void f()
 
 void f()
 {
-    ha::counter<8>(hal::gpr<0>(), 4u).fetch_add(hal::gpr<1>());
+    ha::counter<8>(hal::gpr<0>(), ha::word<4>).fetch_add(hal::gpr<1>());
 }
 
 //--- const-fifo-inc-oob.cpp
@@ -273,7 +340,7 @@ void f()
 
 void f()
 {
-    ha::fifo<4>(hal::gpr<0>()).pop(hal::gpr<1>(), 5u);
+    ha::fifo<4>(hal::gpr<0>()).pop_batch<32>(hal::gpr<1>());
 }
 
 //--- const-lock-word-oob.cpp
@@ -281,7 +348,7 @@ void f()
 
 void f()
 {
-    ha::lock(hal::gpr<0>(), 4u).acquire();
+    ha::lock(hal::gpr<0>(), ha::word<4>).acquire();
 }
 
 //--- const-lock-cmp-oob.cpp
@@ -289,7 +356,7 @@ void f()
 
 void f()
 {
-    ha::lock(hal::gpr<0>(), 0u).compare_set(16u, 0u);
+    ha::lock(hal::gpr<0>()).compare_set(16u, 0u);
 }
 
 //--- const-lock-set-oob.cpp
@@ -297,5 +364,5 @@ void f()
 
 void f()
 {
-    ha::lock(hal::gpr<0>(), 0u).compare_set(0u, 16u);
+    ha::lock(hal::gpr<0>()).compare_set(0u, 16u);
 }
