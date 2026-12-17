@@ -969,11 +969,15 @@ void jit_build_genfiles_triscs_src(
     // Trial only: drop the LLK work of compute kernels whose name matches TT_LLK_NULL and not TT_LLK_NULL_SKIP.
     const std::string& kernel_name = settings.get_full_kernel_name();
     const char* null_re = std::getenv("TT_LLK_NULL");
+    const char* math_re = std::getenv("TT_LLK_NULL_MATH");
     const char* skip_re = std::getenv("TT_LLK_NULL_SKIP");
-    if (null_re && std::regex_search(kernel_name, std::regex(null_re)) &&
-        !(skip_re && std::regex_search(kernel_name, std::regex(skip_re)))) {
+    const bool skipped = skip_re && std::regex_search(kernel_name, std::regex(skip_re));
+    if (null_re && std::regex_search(kernel_name, std::regex(null_re)) && !skipped) {
         gen_defines_file << "#define LLK_NULL_WORK 1\n";
         std::cerr << "TT_LLK_NULL: " << kernel_name << std::endl;
+    } else if (math_re && std::regex_search(kernel_name, std::regex(math_re)) && !skipped) {
+        gen_defines_file << "#define LLK_NULL_MATH_ONLY 1\n";
+        std::cerr << "TT_LLK_NULL_MATH: " << kernel_name << std::endl;
     }
     settings.process_defines([&gen_defines_file](const string& define, const string& value) {
         gen_defines_file << "#define " << define << " " << value << endl;

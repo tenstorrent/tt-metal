@@ -18,12 +18,22 @@
 
 #ifndef LLK_WORK
 // Trial only: LLK_NULL_WORK (set per kernel by TT_LLK_NULL) drops the unpack, math and pack work and keeps the
-// CB and dest syncs, so the op runs as if the LLK took no time.
-#ifdef LLK_NULL_WORK
-#define LLK_WORK(...) { if (false) { __VA_ARGS__; } }
+// CB and dest syncs, so the op runs as if the LLK took no time. LLK_NULL_MATH_ONLY (TT_LLK_NULL_MATH) drops only
+// the math and SFPU work: unpack and pack still move their tiles, so every counter and hand-off stays intact.
+#if defined(LLK_NULL_MATH_ONLY)
+#define LLK_WORK_MATH(...) { if (false) { __VA_ARGS__; } }
+#define LLK_WORK_PACK(...) __VA_ARGS__
+#define LLK_WORK_UNPACK(...) __VA_ARGS__
+#elif defined(LLK_NULL_WORK)
+#define LLK_WORK_MATH(...) { if (false) { __VA_ARGS__; } }
+#define LLK_WORK_PACK(...) { if (false) { __VA_ARGS__; } }
+#define LLK_WORK_UNPACK(...) { if (false) { __VA_ARGS__; } }
 #else
-#define LLK_WORK(...) __VA_ARGS__
+#define LLK_WORK_MATH(...) __VA_ARGS__
+#define LLK_WORK_PACK(...) __VA_ARGS__
+#define LLK_WORK_UNPACK(...) __VA_ARGS__
 #endif
+#define LLK_WORK(...) LLK_WORK_MATH(__VA_ARGS__)
 #endif
 
 #ifdef TRISC_MATH
@@ -92,7 +102,7 @@
 #endif
 #define MATH(...) __VA_ARGS__
 #define MATH_SYNC(...) __VA_ARGS__
-#define MATH_WORK(...) LLK_WORK(__VA_ARGS__)
+#define MATH_WORK(...) LLK_WORK_MATH(__VA_ARGS__)
 #else
 #define MATH(...)
 #define MATH_SYNC(...)
@@ -112,7 +122,7 @@
 #endif
 #define PACK(...) __VA_ARGS__
 #define PACK_SYNC(...) __VA_ARGS__
-#define PACK_WORK(...) LLK_WORK(__VA_ARGS__)
+#define PACK_WORK(...) LLK_WORK_PACK(__VA_ARGS__)
 #else
 #define PACK(...)
 #define PACK_SYNC(...)
@@ -137,7 +147,7 @@
 #include "llk_io_unpack.h"
 #define UNPACK(...) __VA_ARGS__
 #define UNPACK_SYNC(...) __VA_ARGS__
-#define UNPACK_WORK(...) LLK_WORK(__VA_ARGS__)
+#define UNPACK_WORK(...) LLK_WORK_UNPACK(__VA_ARGS__)
 #else
 #define UNPACK(...)
 #define UNPACK_SYNC(...)

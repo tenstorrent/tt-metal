@@ -31,32 +31,34 @@
   team: models
   budget_type: device_perf
 
-- name: Qwen3.8-27B LLK null per kernel 2
+- name: Qwen3.8-27B LLK math-only null
   cmd: |
     export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
     export HF_HOME=/mnt/MLPerf/huggingface
     export TT_MESH_GRAPH_DESC_PATH=$PWD/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto
     export QWEN_DECODE_BUCKETS=1 QWEN_COMPACT_DECODE_RESIDUAL=1 QWEN_COMPACT_DECODE_MLP=1
     export QWEN_BATCHED_DECODE_ROPE=1 QWEN_COMPACT_DECODE_ATTENTION=1
-    out=$PWD/generated/test_reports/null_qwen38_perkernel2
-    # Round 2: chunk_gdn_prep (round 1 lost its CSV to a Tracy assert, not a device hang) and the
-    # kernel literally named "compute", which is topk_large_indices' compute kernel.
-    for arm in base gdn_prep topk_compute; do
-      unset TT_LLK_NULL TT_LLK_NULL_SKIP
+    out=$PWD/generated/test_reports/null_qwen38_mathonly
+    # Round 3: math-only null. Unpack and pack still move their tiles, so every counter and hand-off
+    # stays intact; only the FPU and SFPU work goes. chunk_gdn_prep hangs two cores under the full
+    # null, so this is the way to get a number for it, and it splits the other ops' LLK time in two.
+    for arm in base gdn_prep_math conv1d_math topk_math; do
+      unset TT_LLK_NULL TT_LLK_NULL_MATH TT_LLK_NULL_SKIP
       case $arm in
         base) ;;
-        gdn_prep)     export TT_LLK_NULL=chunk_gdn_prep ;;
-        topk_compute) export TT_LLK_NULL='^compute/' ;;
+        gdn_prep_math) export TT_LLK_NULL_MATH=chunk_gdn_prep ;;
+        conv1d_math)   export TT_LLK_NULL_MATH=qkv_causal_conv1d_silu ;;
+        topk_math)     export TT_LLK_NULL_MATH='^compute/' ;;
       esac
       mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true
-      TT_METAL_CACHE=/tmp/cache_pk2_$arm timeout -k 30 900 python -m tracy -r -p -v -o $out/$arm/profiler models/demos/qwen38_27b_qb2/demo/text_demo.py --profile --length 128 --generate 4 --output $out/$arm/demo.json > $out/$arm/run.log 2>&1 || echo "ARM $arm DID NOT FINISH" >> $out/$arm/run.log
+      TT_METAL_CACHE=/tmp/cache_pk3_$arm timeout -k 30 900 python -m tracy -r -p -v -o $out/$arm/profiler models/demos/qwen38_27b_qb2/demo/text_demo.py --profile --length 128 --generate 4 --output $out/$arm/demo.json > $out/$arm/run.log 2>&1 || echo "ARM $arm DID NOT FINISH" >> $out/$arm/run.log
       find $out/$arm/profiler -name "ops_perf_results_*.csv" -exec cp {} $out/$arm/ \; || true
       # Tracy post-processing asserts when one op has no device data; keep the raw device log so the arm is still readable.
       find generated/profiler $out/$arm/profiler -name "profile_log_device.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
       find generated/profiler $out/$arm/profiler -name "*device_perf_report*.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
       rm -rf $out/$arm/profiler
-      echo "=== arm $arm nulled kernels: $(grep -c 'TT_LLK_NULL:' $out/$arm/run.log || true)"
-      grep -o "TT_LLK_NULL: [^/]*" $out/$arm/run.log | sort -u || true
+      echo "=== arm $arm nulled kernels: $(grep -cE 'TT_LLK_NULL(_MATH)?:' $out/$arm/run.log || true)"
+      grep -oE "TT_LLK_NULL(_MATH)?: [^/]*" $out/$arm/run.log | sort -u || true
       tail -3 $out/$arm/run.log
     done
     ls -R $out
