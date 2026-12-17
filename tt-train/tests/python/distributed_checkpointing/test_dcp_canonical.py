@@ -1830,8 +1830,89 @@ def test_assign_canonical_stream_ranks_validation_and_multirank_coordination(mon
         for e in err.values()
     ), err
 
-    # Single-rank empty target_names still drains stream() so undeclared yields are caught consistently.
+    # Multi-rank disagreement on target_names / allow_row_padding when agreement=None stops BEFORE FSDP reshard.
+    reshards = [0, 0]
+    monkeypatch.setattr(
+        canonical_module,
+        "reshard_fsdp_modules",
+        lambda _m: (reshards.__setitem__(tls.group.rank, reshards[tls.group.rank] + 1), [])[1],
+    )
+
+    def targets_mismatch(group, _fake):
+        tls.group = group
+        targets = ("p0", "p1") if group.rank == 0 else ("p1", "p0")
+        return dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(target_names=targets, stream=lambda: [(n, arr0) for n in targets]),
+        )
+
+    _, err = run_ranks(2, targets_mismatch)
+    assert set(err) == {0, 1} and all(
+        isinstance(e, CheckpointError) and "target names and row-padding" in str(e) for e in err.values()
+    ), err
+    assert reshards == [0, 0]
+
+    # Single-rank failure inside validate_model propagates CheckpointError to both ranks before placement.
+    placed_keys: list[str] = []
+    monkeypatch.setattr(canonical_module, "_place", lambda lt, shards, dev, loc: placed_keys.append(lt.key))
+
+    def rank1_validate_fail(group, _fake):
+        tls.group = group
+
+        def vm(_infos):
+            if group.rank == 1:
+                raise ValueError("bad layout on rank 1")
+
+        return dcp.assign_canonical_stream(
+            object(),
+            lambda _s: dcp.CanonicalAssignPlan(target_names=("p0",), stream=lambda: [("p0", arr0)], validate_model=vm),
+        )
+
+    _, err = run_ranks(2, rank1_validate_fail)
+    assert set(err) == {0, 1} and all(
+        isinstance(e, CheckpointError) and "bad layout on rank 1" in str(e) for e in err.values()
+    ), err
+    assert not placed_keys
+
+    # Public dcp.assign_canonical accepts 3-D stacked (D, rows, cols) arrays for (D, 1, rows, cols) parameters.
+    stacked_placed: dict[str, np.ndarray] = {}
+    stacked_arr = np.arange(2 * 3 * 4, dtype=np.float32).reshape(2, 3, 4)
+    monkeypatch.setattr(
+        canonical_module,
+        "collect_model",
+        lambda _m: [
+            LiveTensor(
+                key="model/e",
+                tensor=None,
+                info=info("model/e", single, (2, 1, 3, 4), Identity(), dtype="F32"),
+                fused_name=False,
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        canonical_module,
+        "_place",
+        lambda lt, shards, dev, loc: stacked_placed.__setitem__(lt.key, next(iter(shards.values())).copy()),
+    )
     tls.group = canonical_module.Group(canonical_module.LoopbackTransport(0))
+    dcp.assign_canonical(object(), {"e": stacked_arr})
+    assert stacked_placed["model/e"].shape == (2, 1, 3, 4)
+    assert np.array_equal(stacked_placed["model/e"][:, 0], stacked_arr)
+
+    # Single-rank empty target_names still drains stream() so undeclared yields are caught consistently.
+    monkeypatch.setattr(
+        canonical_module,
+        "collect_model",
+        lambda _m: [
+            LiveTensor(
+                key=f"model/p{i}",
+                tensor=None,
+                info=info(f"model/p{i}", single, (1, 1, 4, 2), Identity(), dtype="F32"),
+                fused_name=False,
+            )
+            for i in (0, 1)
+        ],
+    )
     with expect_error(dcp.UnexpectedKeyError, "not declared in target_names"):
         dcp.assign_canonical_stream(
             object(),

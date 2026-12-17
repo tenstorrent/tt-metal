@@ -144,9 +144,7 @@ class HfSpec(FormatSpec):
             ),
         )
         if self.tied_embeddings is not None:
-            if isinstance(self.tied_embeddings, (str, bytes, bytearray, memoryview)) or not isinstance(
-                self.tied_embeddings, Sequence
-            ):
+            if isinstance(self.tied_embeddings, _NON_SEQ_ITERABLES) or not isinstance(self.tied_embeddings, Sequence):
                 raise TypeError(
                     "HfSpec.tied_embeddings must be a (embed_key, head_key) 2-tuple of str or None, "
                     f"got {type(self.tied_embeddings).__name__}"
