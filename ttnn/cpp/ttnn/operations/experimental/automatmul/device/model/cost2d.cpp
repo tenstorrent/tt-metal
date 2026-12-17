@@ -1525,6 +1525,10 @@ double tra_pass_cycles(double n) {
 // dispatch with binaries (FLR, DESIGN §2.27).
 // PIN-1 (DESIGN.md 2.48): the launch floor and the per-op overhead are the dispatcher's and the kernels' RISC work
 // (AICLK), measured at 1.35 GHz: scaled to the call's clock f (noc::at_clock_us, no fixed part inside a trace)
+// the traced launch floor alone (FIT-3b's 1D period floors its parts by it), PIN-1 as period()
+double launch_floor(uint32_t cores, double f) {
+    return noc::pin1_enabled() ? noc::at_clock_us(C::FLOOR_A + C::FLOOR_B * cores, 0.0, f) : C::FLOOR_A + C::FLOOR_B * cores;
+}
 double period(double span, uint32_t cores, double f) {
     if (!noc::pin1_enabled()) {  // held (PIN1=1 opts in): the measured times, bit for bit as before
         return std::max(C::FLOOR_A + C::FLOOR_B * cores, span + C::OVH_A + C::OVH_B * cores);

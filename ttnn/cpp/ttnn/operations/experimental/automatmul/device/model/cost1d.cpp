@@ -22,7 +22,8 @@
 // - In-place interleaved weight (il): ILCF2's whole-run bound (DESIGN §2.33 round 13) plus round 19's barrier tail,
 //   maxed with the in0 sender's chain (IL0, round 15) and round 17's edge (a).
 // - Output: the writer's tail after the last block (per subblock issue, the DRAM doors' write pace, the closing ack).
-// - T = max(cost2d::period(span), the in-replay dispatch floor) (FLR, DESIGN §2.27).
+// - T = max(period1d(span): the launch gap + the replay boundary's share (FIT-3b), the in-replay dispatch floor) (FLR,
+//   DESIGN §2.27).
 // Units: per-block terms are us at f; ILCF2 and the door / NoC terms count AICLK cycles (fk = f x 1e3 cycles per us
 // converts); DRAM channel rates are fixed in GB/s (noc::CH_GBPS), so their cycle cost grows with f.
 // Clock: estimate() solves f = clk::clock(busy / T(f)) (clk::solve_clock, regula falsi, DESIGN §1.8 / §2.0), busy =
@@ -390,6 +391,29 @@ double pre_1d_cyc() { return fit3_enabled() ? PRE_1D_LINES * L1_LINE_CYC + NOC_R
 // a posted page's issue on the writer's chain: the issue floor + the packet's flits (the command buffer takes the next
 // write when the previous packet has left)
 double posted_page_cyc(double page_bytes) { return noc::C_ISS_FLOOR + noc::wr_flits(page_bytes); }
+
+// FIT-3b (DESIGN.md 2.48): the 1D call's period from its parts instead of OVH_A + OVH_B x cores (cost2d::period's lump):
+// T = max(the traced launch floor, span + T_LAUNCH_1D + disp_bin / L_REPLAY). Debug hook 1D_OVH (_debug.py): "1" the
+// lump as before (A / B only); default the parts.
+// - T_LAUNCH_1D_CYC: the in-replay launch gap of a 1D program, last core's end -> the next call's kernels start, in each
+//   core's own clock (BSM's N14 stamps on 1D programs, L1 output: 0.78-0.86 us at 1.35 GHz; their DRAM-output 1.17-1.20
+//   included the acked writes' closing barrier, now the span's fence): the midpoint 0.82 us = 1107 cycles (class H,
+//   stamped). sub84 (exabox 290056): the in-replay period P 16.627 us less FIT3's priced span 15.834 = 0.79 us.
+// - the replay boundary's share: each execute_trace replay starts with the reset handshake and the first program's whole
+//   dispatch with its binaries (BSM / N16: E), measured per replay as E = 10 x (sust - P): sub84 5.26-5.30 us, QB2
+//   t5120_m128 prep 7.6-9.4, Galaxy tra_m32 prep 8.2-8.4 against FLR's dispatch with binaries (dispatch_terms'
+//   disp_bin) 5.70 / 8.43 / 7.18; priced as disp_bin over L_REPLAY = 10 calls a replay (class M: the release protocol's
+//   10-call trace, the sustained time every comparison uses). Per-tile clock offsets are not a part (they only
+//   distorted the raw-stamp reading of the gap).
+// - No per-core term: the launch gap is flat over 20-110 cores (BSM) and disp_bin carries the cores.
+bool fit3b_enabled() { return debug::get_or("1D_OVH", "") != "1"; }
+constexpr double T_LAUNCH_1D_CYC = 1107.0, L_REPLAY = 10.0;
+double period1d(double span, uint32_t cores, double f, double disp_bin_us) {
+    if (!fit3b_enabled()) {
+        return cost2d::period(span, cores, f);
+    }
+    return std::max(cost2d::launch_floor(cores, f), span + T_LAUNCH_1D_CYC / (f * 1e3) + disp_bin_us / L_REPLAY);
+}
 
 // The 1D TDP activity's power per busy cycle of a LoFi 1x1 subblock vs 1x4 (PR_LOFI_1x1: bf8 0.75, bf4 0.91; 1.0
 // otherwise). FITTED: a lumped ratio measured in MEAS_cp s2 (s9 gives bf4 0.86; register class COMP). The duty form
@@ -2761,7 +2785,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     if (ilq && t_ilr) {  // IBW round 11: T from the last block's compute end (the last landing at 0: a lower bound)
         IlReqCtx* q = t_ilr;
         q->T_of = [&, q](double C_last) {
-            const double per = cost2d::period(span_of(C_last, 0.0) + pre_1d_cyc() / fk, uint32_t(n), f);  // FIT-3 (1)
+            const double per = period1d(span_of(C_last, 0.0) + pre_1d_cyc() / fk, uint32_t(n), f, q->disp_bin);  // FIT-3 (1), 3b
             return q->disp_bin > per ? q->disp_bin : per;
         };
     }
@@ -3373,7 +3397,8 @@ std::pair<double, Terms> estimate(int64_t Mt, int64_t Kt, int64_t Nt, const std:
     auto run = [&](double f) {
         auto [span, tm] = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc);
         tm.disp = dispatch_terms(cfg, Nt, w_tb, segs, f);
-        const double per = cost2d::period(span, tm.cores, f), d = tm.disp ? tm.disp->disp_bin : 0.0;  // FLR
+        const double d = tm.disp ? tm.disp->disp_bin : 0.0;  // FLR
+        const double per = period1d(span, tm.cores, f, d);       // FIT-3b
         return std::make_pair(d > per ? d : per, tm);
     };
     if (il_applies(cfg) && il_cf_enabled()) {
@@ -3418,7 +3443,7 @@ std::optional<std::pair<double, Terms>> il_req_run(int64_t Mt, int64_t Kt, int64
         return std::nullopt;
     }
     r.second.disp = disp;
-    const double per = cost2d::period(r.first, r.second.cores, f), d = q.disp_bin;
+    const double d = q.disp_bin, per = period1d(r.first, r.second.cores, f, d);  // FIT-3b
     return std::make_pair(d > per ? d : per, r.second);
 }
 
@@ -3567,7 +3592,7 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
         } no_tail;
         const auto [span, tm] = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, 0.0);
         const auto dt = dispatch_terms(cfg, Nt, w_tb, segs, f);
-        const double per = cost2d::period(span, tm.cores, f), dd = dt ? dt->disp_bin : 0.0;
+        const double dd = dt ? dt->disp_bin : 0.0, per = period1d(span, tm.cores, f, dd);  // FIT-3b
         return dd > per ? dd : per;
     }
     const int64_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sh, sw = cfg.sw;
@@ -3617,9 +3642,9 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
     // reads + the last block; nb - 1 blocks + the writer (its subblocks one at a time, or the doors' paced phase)
     const double span = std::max({comp, s0 + blk, s1 + blk,
                                   double(nb - 1) * blk + std::max(double(nsub) * w, door_cyc) / fk});
-    const double per = cost2d::period(span, uint32_t(n), f);
     const auto dt = dispatch_terms(cfg, Nt, w_tb, segs, f);
     const double d = dt ? dt->disp_bin : 0.0;  // FLR
+    const double per = period1d(span, uint32_t(n), f, d);  // FIT-3b
     return d > per ? d : per;
 }
 
