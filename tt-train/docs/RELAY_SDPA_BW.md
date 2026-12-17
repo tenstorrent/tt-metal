@@ -106,7 +106,7 @@ This layout preserves two hardware properties simultaneously:
 | 16384 | 64 | `8 × 8` | 1 | 64 / 120 | 53% |
 | 30720 | 120 | `12 × 10` | 1 | 120 / 120 | 100% |
 
-Note that because PR 1 uses rectangular groups and always chooses the largest fitting `Bt`, sequences whose `C` does not tile `12 × 10` evenly leave remainder cores idle, and small `B · Hk < capacity` uses only `B · Hk` groups.  
+Note that because PR 1 uses rectangular groups and always chooses the largest fitting `Bt`, sequences whose `C` does not tile `12 × 10` evenly leave remainder cores idle, and small `B · Hk < capacity` uses only `B · Hk` groups.
 
 We are aware of suboptimality of core grid utilization. The fix for that is present in a followup PR.
 
