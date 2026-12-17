@@ -6,6 +6,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_conversions.h"
 #include "cmath_common.h"
 
 using namespace sfpi;
@@ -25,7 +26,11 @@ namespace sfpu {
      t4)
 inline void i0_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <
+    bool APPROXIMATION_MODE,
+    int ITERATIONS = 8,
+    bool is_fp32_dest_acc_en = true,
+    DataFormat DEST_16BIT_FORMAT = DataFormat::Float16_b>
 inline void calculate_i0() {
 #pragma GCC unroll 0
 
@@ -48,6 +53,7 @@ inline void calculate_i0() {
                             0.25f,
                             x);
 
+        result = round_to_dest_rne<is_fp32_dest_acc_en, DEST_16BIT_FORMAT>(result);
         dst_reg[0] = result;
         dst_reg++;
     }

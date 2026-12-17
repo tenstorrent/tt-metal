@@ -6,6 +6,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_conversions.h"
 #include "sfpu/ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_sfpu_exp.h"
@@ -13,7 +14,11 @@
 namespace ckernel {
 namespace sfpu {
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <
+    bool APPROXIMATION_MODE,
+    int ITERATIONS = 8,
+    bool is_fp32_dest_acc_en = true,
+    DataFormat DEST_16BIT_FORMAT = DataFormat::Float16_b>
 inline void calculate_logsigmoid(
     const uint dst_index_in0,  // Index for input (x)
     const uint dst_index_in1,  // Index for exp(-x)
@@ -64,6 +69,7 @@ inline void calculate_logsigmoid(
             result = -result;
         }
         v_endif;
+        result = round_to_dest_rne<is_fp32_dest_acc_en, DEST_16BIT_FORMAT>(result);
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
         sfpi::dst_reg++;
     }

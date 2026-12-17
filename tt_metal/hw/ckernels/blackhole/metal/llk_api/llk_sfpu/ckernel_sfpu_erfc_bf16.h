@@ -4,6 +4,8 @@
 #pragma once
 #include <cstdint>
 #include <array>
+
+#include "ckernel_sfpu_conversions.h"
 namespace ckernel::sfpu {
 struct ErfcBf16Config {
     static constexpr float kNumerator[] = {
@@ -42,6 +44,7 @@ inline bool bf16_dest_erfc() {
     return false;
 #endif
 }
+// The generated body explicitly rounds its final fp32 result to BF16 with RNE.
 template <int ITERATIONS = 32>
 __attribute__((noinline)) inline void calculate_erfc_bf16() {
     ckernel::sfpu::bf16::erfc::calculate_abs_exp_correction<ckernel::sfpu::ErfcBf16Config, ITERATIONS>();

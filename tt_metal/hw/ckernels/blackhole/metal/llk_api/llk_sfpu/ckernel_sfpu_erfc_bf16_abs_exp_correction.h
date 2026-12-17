@@ -38,7 +38,7 @@ inline void calculate_abs_exp_correction() {
             v_if(encoded == sfpi::vUInt(0x00ffu)) { result = Config::kPositiveInfinityConstant; }
             v_endif;
         }
-        result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        result = float32_to_bf16_rne(result);
         sfpi::dst_reg[row] = result;
     }
 }

@@ -9,6 +9,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_conversions.h"
 #include "cmath_common.h"
 #include "sfpu/ckernel_sfpu_converter.h"
 
@@ -113,7 +114,10 @@ inline constexpr bool erfc_bf16_whole_tile = true;
 // The ORDER below is deliberate. BH waits in hardware when an instruction needs the result of the one before it.
 // This kernel has long chains of dependent multiply-adds, so independent chains are interleaved to fill those waits.
 // Regrouping the statements keeps the instruction count and the results but adds stall cycles.
-template <int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
+template <
+    int ITERATIONS = 8,
+    bool is_fp32_dest_acc_en = true,
+    DataFormat DEST_16BIT_FORMAT = DataFormat::Float16_b>
 inline void calculate_erfc() {
     if constexpr (!is_fp32_dest_acc_en && ITERATIONS == 32) {
         if (bf16_dest_erfc()) {
@@ -192,7 +196,9 @@ inline void calculate_erfc() {
         sfpi::vFloat eu = e * u;
         sfpi::vFloat r = eu * q;
         // erfc(x) = sg*r + (1 - sg): r for x >= 0, 2 - r for x < 0
-        sfpi::dst_reg[0] = sg * r + (1.0f - sg);
+        sfpi::vFloat result = sg * r + (1.0f - sg);
+        result = round_to_dest_rne<is_fp32_dest_acc_en, DEST_16BIT_FORMAT>(result);
+        sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
     }
 }

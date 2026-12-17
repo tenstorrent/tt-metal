@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ckernel.h"
+#include "ckernel_sfpu_conversions.h"
 #include "ckernel_sfpu_recip.h"
 #include "cmath_common.h"
 
@@ -62,7 +63,11 @@ sfpi_inline void _softsign_x2_(sfpi::vFloat& out0, sfpi::vFloat& out1, sfpi::vFl
     out1 = y1 * scale1;
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <
+    bool APPROXIMATION_MODE,
+    int ITERATIONS,
+    bool is_fp32_dest_acc_en = true,
+    DataFormat DEST_16BIT_FORMAT = DataFormat::Float16_b>
 inline void calculate_softsign() {
     static_assert(ITERATIONS % 2 == 0, "calculate_softsign processes two rows per iteration");
 #pragma GCC unroll 4
@@ -78,6 +83,8 @@ inline void calculate_softsign() {
         v1 = sfpi::dst_reg[1];
         sfpi::vFloat out0 = v0 * reciprocal0;
         sfpi::vFloat out1 = v1 * reciprocal1;
+        out0 = round_to_dest_rne<is_fp32_dest_acc_en, DEST_16BIT_FORMAT>(out0);
+        out1 = round_to_dest_rne<is_fp32_dest_acc_en, DEST_16BIT_FORMAT>(out1);
         sfpi::dst_reg[0] = out0;
         sfpi::dst_reg[1] = out1;
         sfpi::dst_reg += 2;

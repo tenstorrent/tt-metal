@@ -25,8 +25,19 @@ namespace ckernel {
  * | tile_index     | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
  */
 // clang-format on
+template <DataFormat DEST_16BIT_FORMAT = DataFormat::Invalid>
 ALWI void erfinv_tile(uint32_t idst) {
+#ifdef ARCH_QUASAR
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfinv, (APPROX), idst, VectorMode::RC));
+#else
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_erfinv,
+        (APPROX, DST_ACCUM_MODE, DEST_16BIT_FORMAT),
+        idst,
+        VectorMode::RC));
+#endif
 }
 
 /**

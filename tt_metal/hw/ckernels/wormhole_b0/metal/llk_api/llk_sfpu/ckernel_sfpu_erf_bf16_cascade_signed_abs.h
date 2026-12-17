@@ -59,7 +59,7 @@ sfpi_inline sfpi::vFloat signed_abs_finish(sfpi::vFloat x, sfpi::vFloat magnitud
     // TTNN input DAZ maps both zero signs and every BF16 subnormal to +0.
     v_if(input_exponent == 0) { result = 0.0f; }
     v_endif;
-    return sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+    return float32_to_bf16_rne(result);
 }
 
 // SFPLOADIs a coefficient costs at each use: none for +0 and +-1, which constant

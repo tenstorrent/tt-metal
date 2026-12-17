@@ -6,6 +6,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_conversions.h"
 #include "cmath_common.h"
 
 using namespace sfpi;
@@ -51,7 +52,11 @@ inline void i0_init() {
  *       ADDR_MOD_6 stride is set at entry and restored to the dest += 2 invariant at exit, as the
  *       throttled matmul does, so the two can be interleaved.
  */
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <
+    bool APPROXIMATION_MODE,
+    int ITERATIONS = 8,
+    bool is_fp32_dest_acc_en = true,
+    DataFormat DEST_16BIT_FORMAT = DataFormat::Float16_b>
 inline void calculate_i0() {
     static_assert(ITERATIONS % 2 == 0, "calculate_i0 processes two rows per trip");
     // The paired store's advance: dest += 2 rows through ADDR_MOD_6, restored below.
@@ -95,8 +100,12 @@ inline void calculate_i0() {
         a = I0Series::A1;
         r0 = r0 * t0 + a;
         r1 = r1 * t1 + a;
-        dst_reg[0] = r0 * t0 + I0Series::A0;
-        dst_reg[1].mode(ADDR_MOD_2) = r1 * t1 + I0Series::A0;
+        r0 = r0 * t0 + I0Series::A0;
+        r1 = r1 * t1 + I0Series::A0;
+        r0 = round_to_dest_rne<is_fp32_dest_acc_en, DEST_16BIT_FORMAT>(r0);
+        r1 = round_to_dest_rne<is_fp32_dest_acc_en, DEST_16BIT_FORMAT>(r1);
+        dst_reg[0] = r0;
+        dst_reg[1].mode(ADDR_MOD_2) = r1;
     }
     // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);

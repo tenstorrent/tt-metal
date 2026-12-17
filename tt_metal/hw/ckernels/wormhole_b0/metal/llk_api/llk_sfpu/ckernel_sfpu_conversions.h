@@ -83,3 +83,25 @@ sfpi_inline sfpi::vFloat round_to_dest(sfpi::vFloat result) {
         return sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
     }
 }
+
+// Round-to-nearest-even variant. A 32-bit or Float16 Dest is left to the store. Invalid asks the
+// compute API to infer the Dest format, so its default cannot silently round a Float16 Dest to BF16.
+template <bool is_fp32_dest_acc_en, DataFormat DEST_16BIT_FORMAT>
+sfpi_inline sfpi::vFloat round_to_dest_rne(sfpi::vFloat result) {
+    if constexpr (is_fp32_dest_acc_en) {
+        return result;
+    } else if constexpr (DEST_16BIT_FORMAT == DataFormat::Float16_b) {
+        // The one-instruction conversion resolves exact ties away from zero on WH, not to even.
+        return float32_to_bf16_rne(result);
+    } else if constexpr (DEST_16BIT_FORMAT == DataFormat::Invalid) {
+        const std::uint32_t format = ckernel::math::src_zero_flag_srcb_fmt;
+        if (
+            format == ckernel::to_underlying(DataFormat::Float16_b) || format == ckernel::to_underlying(DataFormat::Bfp8_b) ||
+            format == ckernel::to_underlying(DataFormat::Bfp4_b) || format == ckernel::to_underlying(DataFormat::Bfp2_b)) {
+            return float32_to_bf16_rne(result);
+        }
+        return result;
+    } else {
+        return result;
+    }
+}

@@ -8,6 +8,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_conversions.h"
 #include "cmath_common.h"
 #include "sfpu/ckernel_sfpu_converter.h"
 
@@ -66,7 +67,10 @@ inline void calculate_erfc_bf16();
 // Whether BF16 DEST runs the generated erfc kernel as one call over the whole tile.
 inline constexpr bool erfc_bf16_whole_tile = true;
 
-template <int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
+template <
+    int ITERATIONS = 8,
+    bool is_fp32_dest_acc_en = true,
+    DataFormat DEST_16BIT_FORMAT = DataFormat::Float16_b>
 inline void calculate_erfc() {
     if constexpr (!is_fp32_dest_acc_en && ITERATIONS == 32) {
         if (bf16_dest_erfc()) {
@@ -84,6 +88,7 @@ inline void calculate_erfc() {
         // erfc(-x) = 2 - erfc(x)
         v_if(x < 0.0f) { r = 2.0f - r; }
         v_endif;
+        r = round_to_dest_rne<is_fp32_dest_acc_en, DEST_16BIT_FORMAT>(r);
         sfpi::dst_reg[0] = r;
         sfpi::dst_reg++;
     }

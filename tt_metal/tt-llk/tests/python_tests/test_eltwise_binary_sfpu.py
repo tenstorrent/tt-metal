@@ -1416,6 +1416,45 @@ def test_eltwise_binary_sfpu_xlogy_denormal(mathop, dest_acc):
     sfpu_binary(formats, dest_acc, mathop, spec_A=spec_A, spec_B=spec_B)
 
 
+def test_eltwise_binary_sfpu_logsigmoid_dest_rounding():
+    """Compare the BF16 result with the kernel's own fp32 polynomial rounded by RNE."""
+    input_dimensions = [64, 32]
+    elements_per_tile = math.prod(input_dimensions) // 2
+    src_A = torch.linspace(-4.0, 4.0, elements_per_tile).to(torch.bfloat16)
+    src_B = torch.exp(-src_A.float()).to(torch.bfloat16)
+    src = torch.cat((src_A, src_B))
+
+    # Signed coefficients for logsigmoid's direct Horner evaluation in x.
+    coefficients = [
+        -0.6924354434013367,
+        0.49275708198547363,
+        -0.12142381817102432,
+        0.0031102809589356184,
+        0.00330807245336473,
+        -0.00028794066747650504,
+        -5.3185409342404455e-05,
+        7.1853546614875086e-06,
+        -7.4961114648886e-08,
+    ]
+    x = src_A.float()
+    reference = torch.full_like(x, coefficients[-1])
+    for coefficient in reversed(coefficients[:-1]):
+        reference = reference * x + coefficient
+    reference = torch.where(x > -4.0, reference, x)
+
+    result = sfpu_binary(
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        DestAccumulation.No,
+        MathOperation.SfpuLogsigmoid,
+        src_A_override=src,
+        input_dimensions=input_dimensions,
+        check_contract=False,
+    )[0][:elements_per_tile]
+    expected = reference.to(torch.bfloat16)
+    assert_bf16_separates_rne(reference)
+    torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+
 @parametrize(**LOGSIGMOID_SWEEP)
 def test_eltwise_binary_sfpu_logsigmoid(formats, dest_acc, mathop, **run_kwargs):
     # logsigmoid(x) with x = tile0. Piecewise poly/passthrough approximation, gated by its

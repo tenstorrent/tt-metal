@@ -91,7 +91,7 @@ template <typename Config>
 sfpi_inline sfpi::vFloat signed_abs_nan_finish(sfpi::vFloat x, sfpi::vFloat negated) {
     sfpi::vFloat bound = -signed_abs_fp32_from_bits(Config::kClampMaxBits);
     sfpi::vFloat bounded = sfpi::min_max(bound, negated).second;
-    sfpi::vFloat result = sfpi::convert<sfpi::vFloat16b>(bounded, sfpi::RoundMode::Nearest);
+    sfpi::vFloat result = float32_to_bf16_rne(bounded);
     // Narrowing drops a zero's sign. Restore it before the multiply-add, which is an
     // identity on finite values, including -0, and regenerates +NaN from a NaN or Inf.
     result = sfpi::copysgn(result, x);

@@ -6,6 +6,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_conversions.h"
 #include "cmath_common.h"
 #include "ckernel_sfpu_log.h"
 
@@ -41,7 +42,10 @@ sfpi_inline void calculate_erfinv_body(sfpi::vFloat x, sfpi::vFloat& p, sfpi::vF
     t = t * u + 0x1.93939cp-1f;
 }
 
-template <bool APPROXIMATION_MODE>
+template <
+    bool APPROXIMATION_MODE,
+    bool is_fp32_dest_acc_en = true,
+    DataFormat DEST_16BIT_FORMAT = DataFormat::Float16_b>
 inline void calculate_erfinv() {
     constexpr int ITERATIONS = 8;
     for (int d = 0; d < ITERATIONS; d++) {
@@ -53,7 +57,9 @@ inline void calculate_erfinv() {
         sfpi::vFloat r = p * x;
         v_if(u_plus_7 < 0.0f) { r = t * x; }
         v_endif;
-        sfpi::dst_reg[0] = sfpi::copysgn(r, x);
+        sfpi::vFloat result = sfpi::copysgn(r, x);
+        result = round_to_dest_rne<is_fp32_dest_acc_en, DEST_16BIT_FORMAT>(result);
+        sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
     }
 }
