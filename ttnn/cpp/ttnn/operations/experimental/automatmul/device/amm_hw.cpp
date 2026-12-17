@@ -401,14 +401,16 @@ std::pair<double, double> ab_lo(double r8, double r4) { return {2 * r4 - r8, (r8
 // p02t05 2026-11-18 job 219932 (fast 0) and p01t01 220411 (form H); the other rows measured on the same runs sit on
 // the line within 1-4 cycles (32 / 16 / 8 / 4). Was a least-squares fit over the four rows (F). The *_APPROX LUT forms
 // as before (ab of their 32 / 16-row stamps). SELU / SOFTPLUS: Measured NAT round 3 (below). RELU6 / HARDSIGMOID /
-// HARDTANH: one 32-row stamp each, taken proportional to the rows [A] (§4 FIT2c-1). DESIGN §1.7, §2.15.
+// HARDTANH: K (stamped, FIT2c batch 2, exabox 289682 QB2 p03t06 d0, act_probe): 218 / 274 / 210 cycles per tile at
+// 32, 16, 8 and 4 rows alike (tt-metal's whole-tile forms, as SELU / SOFTPLUS); was one 32-row stamp taken
+// proportional to the rows [A]. DESIGN §1.7, §2.15, §2.48.
 const std::map<std::string, std::pair<double, double>>& act_ab() {
     static const std::map<std::string, std::pair<double, double>> m{
         {"RELU", {0.0, 0.0}}, {"SILU", ab(1714.06, 862.87)}, {"GELU", ab(2830.98, 1430.9)},
         {"GELU_APPROX", ab(210, 111)},
         {"GELU_TANH", ab(1938.09, 974.85)}, {"GELU_TANH_APPROX", ab(1394, 703)}, {"TANH", ab(1514.38, 759.43)},
         {"TANH_APPROX", ab(146, 79)}, {"SIGMOID", ab(1681.95, 846.97)}, {"SIGMOID_APPROX", ab(210, 111)},
-        {"RELU6", {0.0, 218.0 / 32}}, {"HARDSIGMOID", {0.0, 274.0 / 32}}, {"HARDTANH", {0.0, 210.0 / 32}},
+        {"RELU6", ab(218.0, 218.0)}, {"HARDSIGMOID", ab(274.0, 274.0)}, {"HARDTANH", ab(210.0, 210.0)},
         {"SWIGLU", ab(905.08, 455.45)},
         {"SILU_BF3", ab_lo(201.02, 118.89)}, {"SIGMOID_BF3", ab_lo(188.87, 112.83)},
         {"GELU_TANH_BF3", ab_lo(227.96, 134.95)}, {"SWIGLU_BF3", ab_lo(108.45, 63.44)},

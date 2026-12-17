@@ -10261,6 +10261,28 @@ ibw 8 amm blind (13.16 us priced; the head's tt blind 14.44-14.76), sub84 prep p
   converging responses; the ABBA measures near / blind x tt / amm at 2 / 8 (and PLN's 2 / 16 tt blind) on QB2 d0-d1 and
   the Galaxy against the head's picks on every die.
 
+**FIT2 piece 5 (2026-12-17): FIT2c's probes (exabox 289682, QB2 qb2-120-p03t06 d0, tree 1719f25f096, the op's own
+zones; batch 1 `fit2c_inner.sh`, batch 2 `fit2c2_inner.sh`; analysis fit2c_an.py (an empty-arm guard added) /
+fit2c2_an.py; outputs /data/tcheda/ibwx/out_289682/fit2c*).**
+- **Landed: RELU6 / HARDSIGMOID / HARDTANH per tile (K, stamped):** 218 / 274 / 210 cycles at 32, 16, 8 and 4 rows
+  alike (act_probe), i.e. tt-metal's whole-tile forms as SELU / SOFTPLUS; was one 32-row stamp taken proportional to
+  the rows (A). Inert on the 830 set and the 551 records (no 8 / 16-row tile with these activations there).
+- **Measured, not landed (each moves too many picks to measure today):** C_REM_SWITCH: a 1 x 4 + 1 x 3 remainder row
+  costs 1636 cycles against 1037 + 781 for its two subblocks' periods (-182: no switch cost visible; HiFi2, ibw 8): at
+  0 the 830 set moves 48 + 66 picks and the 551 stamped mean -0.0079 -> -0.0109 (rms equal). C_BLK_FB (FASTBLK, per
+  K block, boundary gap less the in-block gap): 95 / 97 / 79 / 80 cycles at 1 / 2 / 3 / 4 tiles (MEAS_cp s10: 60 / 130
+  / - / 75; CMO 0-40): with these 33 + 39 picks move, stamped mean -0.0110. Both lower 2D prices that the 551 set
+  already has near 0 / slightly under, so neither lands without its device ABBA (§4 FIT2-2).
+- **Not isolated by these probes:** the bias pass (0-1 cycles per subblock), transpose_a (-68 .. -116 per block) and the
+  fused activations at r = 32 (0-0.7 per tile) are hidden in these shapes (the math period, 781 cycles at 1 x 3, binds;
+  pack has 83 cycles of slack): C_BIAS_UNPACK, C_TR_BLK / C_TR_TILE stay (A) and need a pack-bound probe. The
+  multicast NoC-activity arms (mc m75 / m150) recorded 0 GB/s (the stream did not run; the unicast arms 76 / 194 GB/s
+  moved f_sust by < 0.1 %, below the probe's resolution): NOC_CYC_PER_B's multicast count stays [A]. The duty sweep's
+  points (f_sust at bf8 LoFi / HiFi2, bf16 HiFi4, sub 1 x 1-4, ibw 2 / 8: 0.85-1.28 GHz) are recorded for DUTY_K's
+  interpolation (not changed: the points sit between the existing ones within the probe's spread).
+- **Batch 2's BANDS 8 / 16 / 32-row tiles:** math per weight block 698-712 cycles at every tile height (LoFi / HiFi2):
+  FIT2c's max(weight unpack, MVMUL) form (unpack-bound) holds.
+
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
 Branch `tcheda/automatmul-r2d`. Tools: `scratchpad/r2d/` (`h/`: FIT's harness copy with `nat=1`, an in-place weight
