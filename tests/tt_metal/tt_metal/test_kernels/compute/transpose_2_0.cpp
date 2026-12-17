@@ -44,9 +44,9 @@ void kernel_main() {
         if constexpr (direct) {
             // Re-init per block: transpose_dest_init reprograms math.
             experimental::copy_direct_to_dest_init(SrcOp(in_cb.read_address()));
-            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+            ckernel::experimental::tile_regs_borrow<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
             experimental::copy_direct_to_dest_block<1, 1>(SrcOp(in_cb.read_address()), 0);
-            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+            ckernel::experimental::tile_regs_return<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
             transpose_dest_init<true /*is_32bit*/, true /*transpose_of_faces*/>();
             transpose_dest<true /*is_32bit*/, true /*transpose_of_faces*/>(0);
         } else {

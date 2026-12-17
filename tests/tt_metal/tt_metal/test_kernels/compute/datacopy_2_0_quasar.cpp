@@ -6,15 +6,14 @@
 // id-free 2.0 compute API. Every op init runs before its op, every Dest use is a legacy tile_regs_acquire / commit /
 // wait / release section, and the copy/pack TDMA sits between each wait/reserve and its pop/push.
 //
-// The copy path: copy_direct_to_dest_* (unpack-to-dest, under one tile_regs_borrow per block) for a Float32 input at
-// 32-bit Dest, copy_src_to_dest_* (FPU datacopy) otherwise.
-// Compile-time args: num_tiles (per compute thread), tiles_per_section (the most tiles per section; each run uses the
-// <B, 1> block forms with B the largest divisor of its tile count that fits, so the block divides the full dim), mode:
-// 0 = one run, 6 = three runs of 3, 5, 3 sections, re-init between, 7 = two DFB pairs (in0 -> out0 then in1 -> out1,
-// num_tiles / 2 each), 12 = early return by runtime arg skip: 1 = before compute_kernel_hw_startup, 2 = right after
-// it, 3 = after one copied + packed section, inside a second section after its copy; 0 = one run.
-// 20 = one run packed with ReLU (pack_init<Relu::Zero>), 21 = one run with each section packed twice to the same
-// output tiles, the second time with L1 accumulation on (out = 2 x in).
+// The copy path: copy_direct_to_dest_* (unpack-to-dest, under one experimental::tile_regs_borrow per block) for a
+// Float32 input at 32-bit Dest, copy_src_to_dest_* (FPU datacopy) otherwise. Compile-time args: num_tiles (per compute
+// thread), tiles_per_section (the most tiles per section; each run uses the <B, 1> block forms with B the largest
+// divisor of its tile count that fits, so the block divides the full dim), mode: 0 = one run, 6 = three runs of 3, 5, 3
+// sections, re-init between, 7 = two DFB pairs (in0 -> out0 then in1 -> out1, num_tiles / 2 each), 12 = early return by
+// runtime arg skip: 1 = before compute_kernel_hw_startup, 2 = right after it, 3 = after one copied + packed section,
+// inside a second section after its copy; 0 = one run. 20 = one run packed with ReLU (pack_init<Relu::Zero>), 21 = one
+// run with each section packed twice to the same output tiles, the second time with L1 accumulation on (out = 2 x in).
 // LTA (host define): in0 / out0 are resident L1 tensors read through LocalTensorAccessor, with no DFBs and no DM
 // kernels; one run of num_tiles / tiles_per_section full sections (mode is ignored).
 // 30 (host define MID) = compute -> compute: per section, in0 -> copy -> pack -> the self-loop DFB mid, then
@@ -56,9 +55,9 @@ template <std::uint32_t N, typename In>
 void copy_block(In in, std::uint32_t start_itile) {
     if constexpr (DIRECT<In>) {
         // One Dest loan for the whole block; the copies do not borrow.
-        ckernel::tile_regs_borrow<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
+        ckernel::experimental::tile_regs_borrow<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
         ex::copy_direct_to_dest_block<N, 1>(in, start_itile);
-        ckernel::tile_regs_return<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
+        ckernel::experimental::tile_regs_return<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
     } else {
         ex::copy_src_to_dest_block<N, 1>(in, start_itile);
     }

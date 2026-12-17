@@ -57,7 +57,7 @@ inline void llk_math_unpack_to_dest_init() {}
 
 /**
  * @brief Math side of one unpack-to-Dest tile. On Quasar the unpacker writes Dest alone (the caller lends Dest with
- * one tile_regs_borrow<MATH, UNPACK> around the block), so math only checks the Dest index.
+ * one experimental::tile_regs_borrow<MATH, UNPACK> around the block), so math only checks the Dest index.
  */
 template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
 inline void llk_math_unpack_to_dest(const std::uint32_t dst_index) {

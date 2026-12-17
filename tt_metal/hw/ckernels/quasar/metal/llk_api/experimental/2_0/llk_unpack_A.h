@@ -83,7 +83,7 @@ __attribute__((noinline)) void llk_unpack_A_to_dest_init(const std::uint32_t l1_
 
 /**
  * @brief Unpack L1 tile `l1_tile` (relative to the init's base) straight into Dest tile `dst_index`. Does not borrow
- * Dest: the caller holds one tile_regs_borrow<MATH, UNPACK> around the whole block.
+ * Dest: the caller holds one experimental::tile_regs_borrow<MATH, UNPACK> around the whole block.
  */
 template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
 inline void llk_unpack_A_to_dest(const std::uint32_t l1_tile, const std::uint32_t dst_index) {

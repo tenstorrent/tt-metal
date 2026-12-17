@@ -23,9 +23,9 @@
 //
 // A 32-bit register format (Float32 at fp32 Dest, Int32, UInt32) does not fit the 19-bit SrcA. For it, unpack to
 // Dest under one borrow, then transpose in Dest with the legacy Dest-only op (api/compute/transpose_dest.h):
-//   tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+//   experimental::tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
 //   copy_direct_to_dest_block<ct_dim, rt_dim>(src, start_itile, start_idst);
-//   tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+//   experimental::tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
 //   transpose_dest_init<true /*is_32bit*/, true /*transpose_of_faces*/>();
 //   transpose_dest<true, true>(idst);  // per Dest tile
 // =====================================================================================================
@@ -46,7 +46,7 @@ constexpr void transpose_check() {
     static_assert(
         !is_unpack_to_dest<Format, DST_ACCUM_MODE>(),
         "transpose: a 32-bit register format (Float32 at fp32 Dest, Int32, UInt32) does not fit the 19-bit SrcA; "
-        "use copy_direct_to_dest_block under one tile_regs_borrow, then transpose_dest "
+        "use copy_direct_to_dest_block under one experimental::tile_regs_borrow, then transpose_dest "
         "(api/compute/transpose_dest.h).");
 }
 
@@ -61,8 +61,8 @@ constexpr void transpose_check() {
  *
  * Any format whose register format is not 32-bit. A 32-bit register format (Float32 at fp32 Dest, Int32, UInt32)
  * does not fit the 19-bit SrcA and is rejected at compile time: use copy_direct_to_dest_block under one
- * tile_regs_borrow, then transpose_dest (see the file header). 32x32 or 16x16 tiles only (16-row faces, 1 or 4
- * faces).
+ * experimental::tile_regs_borrow, then transpose_dest (see the file header). 32x32 or 16x16 tiles only (16-row
+ * faces, 1 or 4 faces).
  *
  * | Param Type | Name                | Description                                                  | Type        | Valid Range                | Required |
  * |------------|---------------------|--------------------------------------------------------------|-------------|----------------------------|----------|

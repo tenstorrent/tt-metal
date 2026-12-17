@@ -7,7 +7,8 @@
 #include <cstdint>
 #include "api/compute/common_globals.h"
 #include "api/compute/experimental/2_0/llk_operand.h"
-#include "experimental/2_0/llk_formats.h"  // per-arch operand legality (llk_*_format)
+#include "api/compute/experimental/2_0/reg_api.h"  // experimental::tile_regs_borrow / tile_regs_return
+#include "experimental/2_0/llk_formats.h"          // per-arch operand legality (llk_*_format)
 
 #ifdef TRISC_MATH
 #include "experimental/2_0/llk_math_unary_datacopy.h"
@@ -127,9 +128,10 @@ ALWI void copy_src_to_dest_init(LLKOperand<Format, Shape> src) {
  * Src-path ops and the source can be a LocalTensorAccessor. Re-init when another op ran in between (Quasar rule). No
  * uninit. For any other format use copy_src_to_dest_init.
  *
- * The copies do not borrow Dest. The caller must wrap them in ONE tile_regs_borrow<DstClient::MATH,
- * DstClient::UNPACK>() / tile_regs_return<DstClient::MATH, DstClient::UNPACK>() pair (a no-op on Blackhole), then run
- * any math on Dest (e.g. transpose_dest) after the return.
+ * The copies do not borrow Dest. The caller must wrap them in ONE
+ * experimental::tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() /
+ * experimental::tile_regs_return<DstClient::MATH, DstClient::UNPACK>() pair (a no-op on Blackhole), then run any math
+ * on Dest (e.g. transpose_dest) after the return.
  *
  * | Param Type | Name | Description | Type | Valid Range | Required |
  * |------------|------|-------------|------|-------------|----------|
@@ -168,8 +170,8 @@ ALWI void copy_src_to_dest_tile(LLKOperand<Format, Shape> src, std::uint32_t iti
 /**
  * Id-free datacopy, direct path. Unpacks tile `itile` of `src` straight into DST. Requires copy_direct_to_dest_init,
  * and the DST register to be acquired (tile_regs_acquire). The copy itself does not borrow: the caller must wrap the
- * copies in ONE tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() / tile_regs_return<DstClient::MATH,
- * DstClient::UNPACK>() pair (a no-op on Blackhole).
+ * copies in ONE experimental::tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() /
+ * experimental::tile_regs_return<DstClient::MATH, DstClient::UNPACK>() pair (a no-op on Blackhole).
  *
  * | Param Type | Name | Description | Type | Valid Range | Required |
  * |------------|------|-------------|------|-------------|----------|
@@ -212,8 +214,8 @@ ALWI void copy_src_to_dest_block(
  * straight into DST slot start_dst_tile_index + i. Loop form of copy_direct_to_dest_tile. Requires
  * copy_direct_to_dest_init. Quasar: the block must fit one Dest section (static_assert). No tails: the block divides
  * the full dim, so every block op covers the same tile count. The copy itself does not borrow: the caller must wrap
- * the block in ONE tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() / tile_regs_return<DstClient::MATH,
- * DstClient::UNPACK>() pair (a no-op on Blackhole).
+ * the block in ONE experimental::tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() /
+ * experimental::tile_regs_return<DstClient::MATH, DstClient::UNPACK>() pair (a no-op on Blackhole).
  *
  * | Param Type | Name                 | Description                                 | Type       | Valid Range | Required |
  * |------------|----------------------|---------------------------------------------|------------|-------------|----------|
