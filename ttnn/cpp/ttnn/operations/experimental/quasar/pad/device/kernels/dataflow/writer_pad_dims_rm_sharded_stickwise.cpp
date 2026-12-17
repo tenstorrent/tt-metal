@@ -10,6 +10,7 @@
 //     NoC doesn't take.
 //   - c_1 pad stick     -> scratch::pad (writer-private scratchpad; no longer a self-loop DFB, which Gen2 rejects).
 #include <stdint.h>
+#include <type_traits>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -20,33 +21,22 @@
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
 
-#define u16_l1_ptr volatile tt_l1_ptr uint16_t*
-#define u32_l1_ptr volatile tt_l1_ptr uint32_t*
-
-// Fill the pad stick with the padding value. The scoped lock's release makes the stores visible to the NoC
-// writes that copy the stick out: on Quasar DM they land in the RISC's caches, and the release flushes them to L1
-// (it does nothing on WH/BH).
+// Fill the pad stick with the padding value, viewing the scratchpad as elements of the padding value's size. The
+// scoped lock's release makes the stores visible to the NoC writes that copy the stick out: on Quasar DM they land in
+// the RISC's caches, and the release flushes them to L1 (it does nothing on WH/BH).
 template <uint32_t padding_value_num_bytes, uint32_t num_bytes>
-inline __attribute__((always_inline)) void fill_pad_with_padding_value(
-    const Scratchpad<uint8_t>& pad, const uint32_t padding_value_as_u32) {
+FORCE_INLINE void fill_pad_with_padding_value(
+    const ScratchpadBindingToken& pad_token, const uint32_t padding_value_as_u32) {
+    static_assert(
+        padding_value_num_bytes == 2 || padding_value_num_bytes == 4, "padding_value_num_bytes is not 2 or 4");
+    using T = std::conditional_t<padding_value_num_bytes == 4, uint32_t, uint16_t>;
     constexpr uint32_t num_elts =
         num_bytes / padding_value_num_bytes;  // constexpr so that this division happens once on host
-    const auto pad_lock = pad.scoped_lock(0, num_bytes);
 
-    if constexpr (padding_value_num_bytes == 4) {
-        u32_l1_ptr pad_as_u32 = reinterpret_cast<u32_l1_ptr>(&pad[0]);
-        for (uint32_t i = 0; i < num_elts; i++) {
-            pad_as_u32[i] = padding_value_as_u32;
-        }
-    } else if constexpr (padding_value_num_bytes == 2) {
-        uint16_t padding_value_as_u16 = static_cast<uint16_t>(padding_value_as_u32);
-        u16_l1_ptr pad_as_u16 = reinterpret_cast<u16_l1_ptr>(&pad[0]);
-        for (uint32_t i = 0; i < num_elts; i++) {
-            pad_as_u16[i] = padding_value_as_u16;
-        }
-    } else {
-        static_assert(
-            padding_value_num_bytes == 2 || padding_value_num_bytes == 4, "padding_value_num_bytes is not 2 or 4");
+    const Scratchpad<volatile T> pad(pad_token);
+    const auto pad_lock = pad.scoped_lock(0, num_elts);
+    for (uint32_t i = 0; i < num_elts; i++) {
+        pad[i] = static_cast<T>(padding_value_as_u32);
     }
 }
 
@@ -66,7 +56,7 @@ void kernel_main() {
 
     cb_output_shard.reserve_back(padded_shard_height);
 
-    fill_pad_with_padding_value<padding_value_num_bytes, padded_stick_bytes>(pad, padding_value_as_u32);
+    fill_pad_with_padding_value<padding_value_num_bytes, padded_stick_bytes>(scratch::pad, padding_value_as_u32);
 
     uint32_t output_stick_addr = noc_address_backend::extract_local_address(s_out.get_noc_addr(0));
     for (uint32_t h = 0; h < padded_shard_height; h++) {
