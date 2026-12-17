@@ -51,6 +51,12 @@ inline constexpr uint32_t BL1_INPLACE = 8;  // L1 weight sharded by batch: each 
 // that row's links (a row-shaped shard grid: P V's 8 heads on one row; exabox 286127 I0_READ 1572 cycles = the row
 // link's 1221 flits + latency). Priced per assignment (cost2d l1_link_flits).
 inline constexpr uint32_t BL1_N0 = 16;
+// L1SAT (DESIGN 2.43 L1SAT): the batched program's cores on the grid's diagonals instead of row-major: core i at
+// (x, y) = ((i mod gy + i / gy) mod gx, i mod gy), a bijection onto the gx x gy grid, so n cores take at most
+// ceil(n / gy) cores of a row and about n / gx of a column. The L1-to-L1 streams converge on the readers' rows (NoC1:
+// Y then X) or columns (NoC0: X then Y); row-major placement packs 32 readers into three rows. Not with INPLACE (the
+// shard cores). Priced per placement (cost2d l1_link_flits).
+inline constexpr uint32_t BL1_DIAG = 32;
 
 // One program of a 2D multicast call (_mm2d.program_2d; tt-metal's MatmulMultiCoreReuseMultiCastProgramConfig program
 // reading the weight from the strip layout). A call runs its chunks as consecutive programs into one output.

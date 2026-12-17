@@ -104,6 +104,7 @@ Mm2dProgram build_batched_program(
     // both kernels is addressed for its own noc_index (bank ids, TensorAccessor), so a DRAM activation / output takes
     // the door of the NoC it travels on (KRN's audit reads the NoC from these descriptors)
     const bool n0 = (c.bl1 & BL1_N0) && w_l1;
+    const bool diag = (c.bl1 & BL1_DIAG) && w_l1;
     if (inplace) {
         TT_FATAL(pcn == NF && q == w.l1_bps && G == w.l1_shard_cores.size() && !w.trb,
                  "automatmul batched: the in-place weight needs pcn = N, its batches per shard and its shard cores");
@@ -120,7 +121,10 @@ Mm2dProgram build_batched_program(
     const uint32_t nsw = pcn / sw;
     std::vector<Core> cores;
     for (uint32_t i = 0; i < s * G; ++i) {
-        cores.push_back(inplace ? w.l1_shard_cores[i] : Core{i % w.gx, i / w.gx});  // NWT-3: on the shard cores
+        // NWT-3: on the shard cores; L1SAT BL1_DIAG: on the grid's diagonals (automatmul_program_config.hpp)
+        cores.push_back(inplace ? w.l1_shard_cores[i]
+                        : diag  ? Core{(i % w.gy + i / w.gy) % w.gx, i % w.gy}
+                                : Core{i % w.gx, i / w.gx});
     }
     const CoreRangeSet all = hw::rects_crs(cores);
     // in0: automatmul's own sender with SKIP_MCAST and AMM_NOB = bq (block j's rows start j Mt Kt pages on: batch j);
