@@ -52,10 +52,25 @@ class SyncRemoteRolloutBatchSource(RolloutBatchSource):
         self._weight_sync_every = int(weight_sync_every)
         self._pushed_version: Optional[int] = None
         self._client = client
+        self._next_batch_idx = 0
+
+    def get_state_dict(self) -> Dict[str, Any]:
+        return {"next_batch_idx": int(self._next_batch_idx), "pushed_version": self._pushed_version}
+
+    def set_state_dict(self, state: Dict[str, Any]) -> None:
+        idx = int(state["next_batch_idx"])
+        total_batches = len(self._prompts) // self._batch_prompts
+        if not (0 <= idx <= total_batches):
+            raise ValueError(f"SyncRemoteRolloutBatchSource: next_batch_idx {idx} out of range [0, {total_batches}]")
+        self._next_batch_idx = idx
+        # Always push restored weights to a fresh remote rollout rank on resume.
+        self._pushed_version = None
 
     def __iter__(self) -> Iterator[ScoredRolloutBatch]:
         n, g = self._batch_prompts, self._num_generations
-        for start in range(0, len(self._prompts), n):
+        total_batches = len(self._prompts) // n
+        for batch_idx in range(self._next_batch_idx, total_batches):
+            start = batch_idx * n
             prompts = [list(p) for p in self._prompts[start : start + n]]
             extra = {k: list(col[start : start + n]) for k, col in self._extra_columns.items()}
             generate_start = time.perf_counter()
@@ -74,6 +89,7 @@ class SyncRemoteRolloutBatchSource(RolloutBatchSource):
             validate_rollout_batch(
                 rollout, num_prompts=len(prompts), num_generations=g, max_completion_length=self._max_completion_length
             )
+            self._next_batch_idx = batch_idx + 1
             yield score_rollout(
                 rollout,
                 prompts,
