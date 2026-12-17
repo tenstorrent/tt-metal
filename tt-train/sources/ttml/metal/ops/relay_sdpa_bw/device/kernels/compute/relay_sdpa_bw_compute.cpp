@@ -20,7 +20,6 @@
 #include "api/compute/matmul.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose.h"
-#include "api/compute/transpose_dest.h"
 #include "tt-train/sources/ttml/metal/common/compute_utils.hpp"
 #include "tt-train/sources/ttml/metal/common/sdpa_compute_utils_common.hpp"
 #include "tt-train/sources/ttml/metal/ops/relay_sdpa_bw/device/relay_schedule.hpp"
@@ -106,16 +105,13 @@ void unpacker_fence() {
     cb_pop_front(cb_fence, onetile);
 }
 
-// Each dQ tile transposed within itself, in place, exactly (unpack to DST, transpose, pack).
+// Each dQ tile transposed within itself, in place, exactly (UNP0 face swap + 32-bit DST transpose, pack).
 void transpose_packet_in_place() {
     reconfig_data_format_srca(cb_grad_scores, cb_grad_query_seed);
+    transpose_init(cb_grad_query_seed);
     for (uint32_t p = 0; p < kRowTiles; ++p) {
         tile_regs_acquire();
-        // Both inits every tile: the transpose reprograms the math MOP the copy needs.
-        copy_init(cb_grad_query_seed);
-        copy_tile(cb_grad_query_seed, p, 0);
-        transpose_dest_init</*is_32bit=*/true>(cb_grad_query_seed);
-        transpose_dest</*is_32bit=*/true>(0);
+        transpose_tile(cb_grad_query_seed, p, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile</*out_of_order_output=*/true>(0, cb_grad_query_out, p);
@@ -148,8 +144,8 @@ void transpose_key_block() {
 void hand_over(const uint32_t cb_accum, const uint32_t cb_out, const bool scaled, const bool seeded) {
     cb_wait_front(cb_accum, kRowTiles);
     cb_reserve_back(cb_out, kRowTiles);
-    pack_reconfig_data_format(cb_out);
-    reconfig_data_format(cb_accum, cb_accum);
+    pack_reconfig_data_format(cb_accum, cb_out);
+    reconfig_data_format_srca(cb_accum);
     if (seeded) {
         pack_reconfig_l1_acc(1);
     }
@@ -190,13 +186,13 @@ void handover_column_gradients(const bool seeded) {
 }
 
 // P'^T and dS'^T are read back through 19-bit Src registers: round them to that width in the packer rather than
-// let the unpacker truncate, which biases every product by -2^-11 on average. The next pack reconfig clears it.
-void pack_score_outputs_rounded() {
-    pack_reconfig_data_format(cb_attention_weights);
-    PACK((cfg_reg_rmw_tensix<PCK_DEST_RD_CTRL_Round_10b_mant_RMW>(1)));
+// let the unpacker truncate, which biases every product by -2^-11 on average. Cleared explicitly after score packing.
+void set_pack_round_10b_mant(const bool enable) {
+    PACK(TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK));
+    PACK(cfg_reg_rmw_tensix<PCK_DEST_RD_CTRL_Round_10b_mant_RMW>(enable ? 1U : 0U));
 }
 
-// Adds row 0 of a bf16 tile (broadcast across all rows) into FP32 DEST in 8 cycles via B2D ROW ELWADD.
+// Adds row 0 of a bf16 tile (broadcast across all rows) into FP32 DEST via 8-ELWADD B2D ROW broadcast.
 void bcast_row_acc_init(const uint32_t cb) {
     UNPACK((llk_unpack_A_init<BroadcastType::ROW, /*acc_to_dest=*/true>(false, false, cb)));
     MATH((llk_math_eltwise_unary_datacopy_init<
@@ -219,7 +215,7 @@ void bcast_row_acc(const uint32_t cb, const uint32_t tile_idx, const uint32_t ds
 }
 
 // Both hi and lo halves are bf16 (same format as K/V/Q/dO), so compute_scores never reconfigures SrcB.
-// DEST is already zeroed by tile_regs_release(), so both halves accumulate directly via 8-cycle B2D ROW ELWADD.
+// DEST is already zeroed by tile_regs_release(), so both halves accumulate directly via B2D ROW ELWADD.
 void broadcast_group_statistics(const uint32_t a, const uint32_t n_live) {
     bcast_row_acc_init(cb_neg_lse_hi);
     for (uint32_t i = 0; i < n_live; ++i) {
@@ -332,10 +328,11 @@ uint32_t live_tiles(const uint32_t a, const uint32_t b0, const bool skip_masked)
     return a + 1U - b0 < kGroup ? a + 1U - b0 : kGroup;
 }
 
-void compute_scores(const bool diagonal, const bool skip_masked) {
+void compute_scores(const bool diagonal, const bool skip_masked, const bool column_starts) {
     cb_reserve_back(cb_attention_weights, kScoreTiles);
     cb_reserve_back(cb_grad_scores, kScoreTiles);
-    pack_score_outputs_rounded();
+    pack_reconfig_data_format(column_starts ? cb_key_t : cb_grad_key_accum, cb_attention_weights);
+    set_pack_round_10b_mant(true);
     reconfig_data_format(cb_query, cb_key);
     for (uint32_t a = 0; a < Bt; ++a) {
         for (uint32_t h = 0; h < kGroups; ++h) {
@@ -347,6 +344,7 @@ void compute_scores(const bool diagonal, const bool skip_masked) {
             score_group(a, b0, n_live, diagonal && b0 + n_live > a);
         }
     }
+    set_pack_round_10b_mant(false);
     cb_push_back(cb_attention_weights, kScoreTiles);
     cb_push_back(cb_grad_scores, kScoreTiles);
     cb_wait_front(cb_attention_weights, kScoreTiles);
@@ -358,7 +356,7 @@ void compute_scores(const bool diagonal, const bool skip_masked) {
 void update_grad_query(const bool row_seeded, const bool row_continues, const bool skip_masked) {
     cb_wait_front(cb_grad_query_seed, kRowTiles);
     cb_reserve_back(cb_grad_query_out, kRowTiles);
-    pack_reconfig_data_format(cb_grad_query_out);
+    pack_reconfig_data_format(cb_grad_scores, cb_grad_query_out);
     reconfig_data_format(cb_grad_scores, cb_key_t);
     matmul_block_init<kRowMop>(
         cb_key_t, cb_grad_scores, /*transpose=*/0, /*ct_dim=*/1U, /*rt_dim=*/block_size, /*kt_dim=*/Bt);
@@ -387,7 +385,7 @@ void update_grad_query(const bool row_seeded, const bool row_continues, const bo
 }
 
 // cb_accum holds exactly kRowTiles pages, so after a push the packer's sequential write position is the slot's start
-// again, and pop + reserve rewinds the counters without moving it.
+// again, and wait + pop + reserve rewinds the counters without moving it.
 void accumulate_column_gradient(
     const uint32_t cb_scores,
     const uint32_t cb_rows,
@@ -395,9 +393,12 @@ void accumulate_column_gradient(
     const bool accumulate,
     const bool skip_masked) {
     if (accumulate) {
+        cb_wait_front(cb_accum, kRowTiles);
+        cb_pop_front(cb_accum, kRowTiles);
+    }
+    cb_reserve_back(cb_accum, kRowTiles);
+    if (accumulate) {
         pack_reconfig_l1_acc(1);
-    } else {
-        cb_reserve_back(cb_accum, kRowTiles);
     }
     for (uint32_t b = 0; b < Bt; ++b) {
         const uint32_t a0 = skip_masked ? b : 0U;
@@ -426,11 +427,8 @@ void accumulate_column_gradient(
     }
     if (accumulate) {
         pack_reconfig_l1_acc(0);
-        cb_pop_front(cb_accum, kRowTiles);
-        cb_reserve_back(cb_accum, kRowTiles);
     }
     cb_push_back(cb_accum, kRowTiles);
-    cb_wait_front(cb_accum, kRowTiles);
 }
 
 // The conditional reconfigs name what the previous step left: dQ's pack target and dO in SrcA (dV's second operand).
@@ -510,7 +508,7 @@ void kernel_main() {
                 column_seeded = seeded || sched.revisits_column(core, t);
             }
             wait_packet();
-            compute_scores(diagonal, skip_masked);
+            compute_scores(diagonal, skip_masked, column_starts);
             const bool row_seeded = sched.prev_consumer(pair.i, t) != kNoCore || sched.is_later_streak_start(pair.i, t);
             const bool row_continues = sched.next_consumer(pair.i, t) != kNoCore || sched.has_later_active(pair.i, t);
             update_grad_query(row_seeded, row_continues, skip_masked);

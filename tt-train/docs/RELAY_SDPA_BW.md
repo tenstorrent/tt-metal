@@ -2,7 +2,7 @@
 
 This document describes the algorithm, grid mapping, multi-head/GQA execution, and per-core dataflow of `ttml::metal::relay_sdpa_bw`, a fused single-pass causal Scaled Dot-Product Attention (SDPA) backward op for Tenstorrent Blackhole.
 
-It implements the lockless two-endpoint parity-snake row-packet relay algorithm from [*"FlashAttention Backward Pass on a NoC-Connected Core Grid"* (B. Klockiewicz, 2026)](<LINK_TO_BAZYLIS_PAPER>) and extends it to multi-head attention and Grouped-Query Attention (GQA) across multiple core groups on a 2D Tensix grid.
+It implements the lockless two-endpoint parity-snake row-packet relay algorithm from *"FlashAttention Backward Pass on a NoC-Connected Core Grid"* (B. Klockiewicz, 2026) and extends it to multi-head attention and Grouped-Query Attention (GQA) across multiple core groups on a 2D Tensix grid.
 
 ---
 
@@ -43,13 +43,13 @@ The parity-snake schedule satisfies all four at once over `T = 2C` sequence bloc
 
 ![Causal Relay SDPA Backward — Parity-Snake Schedule](images/relay_sdpa_bw_snake.gif)
 
-For the closed-form schedule equations and formal proofs of balance, 1-hop locality, link collision freedom, and the `≤ 2` DRAM loads/step bound, see [B. Klockiewicz (2026)](<LINK_TO_BAZYLIS_PAPER>).
+For the closed-form schedule equations and formal proofs of balance, 1-hop locality, link collision freedom, and the `≤ 2` DRAM loads/step bound, see *"FlashAttention Backward Pass on a NoC-Connected Core Grid"* (B. Klockiewicz, 2026).
 
 ## 3. Placing Core Groups on the Blackhole Grid
 
 ### 3.1 Block Size Selection and Rectangular Group Factoring
 
-`find_relay_plan` (`relay_layout.cpp`) maps a shape `(B, H, S, d)` onto the device compute grid `(gx, gy)` (12×10 = 120 cores on Blackhole P150; 11×10 = 110 cores on LoudBox):
+`find_relay_plan` (`relay_layout.cpp`) maps a shape `(B, H, S, d)` onto the device compute grid `(gx, gy)` (e.g., 12×10 = 120 cores on Blackhole Galaxy / 1-col harvested P150; 11×10 = 110 cores on 2-col harvested P150 / LoudBox):
 
 1. **Try `Bt` in `{4, 2, 1}`** (block height `Br = 128, 64, 32` tokens, largest first, unless overridden by `block_tiles`):
    - Require exact divisibility `S = 2 · C · Bt · 32` with `C ≥ 2`.
@@ -106,9 +106,7 @@ This layout preserves two hardware properties simultaneously:
 | 16384 | 64 | `8 × 8` | 1 | 64 / 120 | 53% |
 | 30720 | 120 | `12 × 10` | 1 | 120 / 120 | 100% |
 
-Note that because PR 1 uses rectangular groups and always chooses the largest fitting `Bt`, sequences whose `C` does not tile `12 × 10` evenly leave remainder cores idle, and small `B · Hk < capacity` uses only `B · Hk` groups.
-
-We are aware of suboptimality of core grid utilization. The fix for that is present in a followup PR.
+Because groups are axis-aligned rectangles and `find_relay_plan` picks the largest fitting `Bt`, sequences whose `C` does not tile `12 × 10` evenly leave remainder cores idle, and small `B · Hk < capacity` uses only `B · Hk` groups.
 
 ---
 
@@ -228,7 +226,7 @@ Every core allocates 22 circular buffers (with 3 aliased seed/output pairs so co
 
 - **Transposed score layout:** Compute forms `S^T = K · Q^T` and `dP^T = V · dO^T` directly so key/query matmul operands require no extra transpose, and propagates `dQ^T` **tile-transposed** across the entire relay (including inter-streak DRAM spills). Only a row's final active visit transposes `dQ` back in-place (`transpose_packet_in_place`) before the final DRAM write.
 - **Folded attention scale (`score_seed`):** Host precomputes `D = rowsum(dO ⊙ O)` in FP32 and `score_seed = -(L + 0.5 · ln(d)) · √d` (`relay_sdpa_bw.cpp`). Feeding `score_seed` into `S^T` and folding `a = 1 / √d` into the SFPU `exp` constant produces `P'^T = a · P^T` and `dS'^T = a · dS^T` directly — avoiding extra scaling passes on `dQ` and `dK`, and rescaling `dV` by `√d` once at column handover.
-- **Split `hi + lo` BF16 statistics:** Each row's FP32 `score_seed` and `-D` are split into two BF16 halves (`hi + lo` to 15 mantissa bits, 256 B per tile row in `c_4`) so both halves stay in BF16 (matching `K, V, Q, dO`) and accumulate into FP32 DST via 8-cycle row broadcasts without any `FP32 ↔ BF16` SrcB format reconfiguration inside `compute_scores`.
+- **Split `hi + lo` BF16 statistics:** Each row's FP32 `score_seed` and `-D` are split into two BF16 halves (`hi + lo` to 14 mantissa / 15 significand bits, 256 B per tile row in `c_4`) so both halves stay in BF16 (matching `K, V, Q, dO`) and accumulate into FP32 DST via 8-ELWADD B2D ROW broadcasts without any `FP32 ↔ BF16` SrcB format reconfiguration inside `compute_scores`.
 - **FP32 gradient accumulators:** Running `dQ, dK, dV` accumulators (`c_15`, `c_19`, `c_22`) stay in FP32 with `fp32_dest_acc_en = true` and `UnpackToDestFp32`, so they pass between L1 and `DEST` at full 32-bit precision without ever going through the 19-bit `Src` register files.
 
 ---
@@ -248,13 +246,13 @@ Every core allocates 22 circular buffers (with 3 aliased seed/output pairs so co
 | `.../device/kernels/dataflow/relay_sdpa_bw_reader.cpp` | `RISCV_1 / NOC_1` row-packet relay, DRAM loads/spills, `E1`/`E2` waits, credit flow control, prefetch |
 | `.../device/kernels/dataflow/relay_sdpa_bw_writer.cpp` | `RISCV_0 / NOC_0` `K/V` loads, stat gather/expand, deferred `dK/dV` seeds, flushes, `E1`/`E2` multicast |
 | `.../device/kernels/compute/relay_sdpa_bw_compute.cpp` | `TRISC0–2` transposed FlashAttention-2 backward, pack-thread SFPU `exp`/`mul`, L1 accumulation |
-| `tt-train/tests/ops/relay_schedule_test.cpp` | Host schedule & layout invariant tests (schedule, snake locality, endpoint spills, grid packing, GQA slots) |
-| `tt-train/tests/ops/relay_sdpa_bw_op_test.cpp` | On-device correctness tests against FP32 reference across causal MHA/GQA shapes and block sizes |
+| `tt-train/tests/ops/relay_schedule_test.cpp` | Host schedule & layout invariant tests (schedule, snake locality, endpoint spills, serpentine coordinates, region packing) |
+| `tt-train/tests/ops/relay_sdpa_bw_op_test.cpp` | Host GQA assignment tests + on-device correctness/cache/validation tests against an FP64 reference across causal MHA/GQA shapes and block sizes |
 
 ### Current Scope and Constraints
 
 - **Architecture:** Blackhole only (`ARCH_BLACKHOLE`).
 - **Mask:** Causal lower-triangular attention only.
 - **Tensors:** `Q, K, V, dO, O` are BF16 interleaved `TILE` with tile-only padding; `intermediates` (`L`) is FP32 `(B, H, S, 32)`; outputs `dQ, dK, dV` are FP32.
-- **Sequence & head dim:** `d % 32 == 0`, `S = 2 * C * Bt * 32` with `Bt ∈ {1, 2, 4}`, `C ≥ 2`, and `C` factorable into a rectangle fitting the compute grid.
+- **Sequence & head dim:** `d % 32 == 0`, `S = 2 * C * Bt * 32` with `Bt ∈ {1, 2, 4}`, `C ≥ 2`, and `C` factorable into a rectangle fitting the compute grid `(gx, gy)`. This gives a single-pass ceiling of `S ≤ 256 · gx · gy` (`30,720` on `12×10`, `28,160` on `11×10`; `S = 32,768` exceeds single-pass capacity).
 - **Per-group head limit:** Each core group's assigned query heads must satisfy `6 + 3 * heads ≤ max_runtime_args` (writer runtime-arg budget).

@@ -198,4 +198,23 @@ private:
     uint32_t C_;
 };
 
+// Split an fp32 value into two bf16 halves (hi + lo = x to 14 mantissa / 15 significand bits) using integer bit ops.
+// Keeping both halves in bf16 eliminates all FP32<->BF16 SrcB format reconfigs inside compute_scores.
+inline constexpr void split_statistic(uint32_t x, uint16_t& hi, uint16_t& lo) {
+    constexpr uint32_t kFp32Sign = 0x80000000U;
+    const uint32_t sign = x & kFp32Sign;
+    const uint32_t mag = x & ~kFp32Sign;
+    const uint32_t e = mag >> 23;
+    if (e < 8U || e == 255U) {
+        hi = (e == 255U && (mag & 0x7FFFFFU) != 0U) ? uint16_t{0x7FC0U} : static_cast<uint16_t>(x >> 16);
+        lo = 0U;
+        return;
+    }
+    const uint32_t hi32 =
+        sign | ((mag & 0x7F0000U) != 0U ? (mag & 0xFFFF0000U) - 0x10000U : ((e - 1U) << 23) | 0x7E0000U);
+    const uint32_t lo32 = sign | ((e - 7U) << 23) | ((mag & 0xFFFFU) << 7);
+    hi = static_cast<uint16_t>(hi32 >> 16);
+    lo = static_cast<uint16_t>((lo32 + 0x8000U) >> 16);
+}
+
 }  // namespace ttml::metal::ops::relay_sdpa_bw
