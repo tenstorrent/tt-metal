@@ -11,6 +11,9 @@ W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t2011; S=/home/smarton/fast
 IN=/home/smarton/fasth3/data/flash-voice-authors/in/voice; F=/home/smarton/fasth3/data/flash
 MP=/home/smarton/models/minimax-h3; PYBIN=/home/smarton/fasth3/tt-metal/python_env/bin; KILL="timeout --foreground -k 10"
 CACHE=/home/smarton/fasth3/data/t2003/dit_cache_ref; DRV=$Q/job/drive2029.py
+# stage key: the landing head's frozen tree (tree-key, same build key) and the driver with arm K, which sets the
+# tree's key H3_SOL_DENSE_BLOCKS instead of the driver's override. Cells D:52 N:52 K:52.
+[ "$STAGE" != key ] || { W=$Q/tree-key; DRV=$Q/job/drive2029k.py; }
 # the drive runs from outside the tree: two conftests in one pytest run clash on --tt-arch
 mkdir -p $Q/job $Q/cwd $Q/tmp $Q/out-$STAGE && cp -f $S/t1808/drive1808.py $Q/job/
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "T2011 budget outside 150..570"; exit 2; }
@@ -26,6 +29,8 @@ export LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B PYTHONDONTWRITEBYTE
 export MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=60
 export PYTHONPATH=$W:$B/ttnn:$B/tools MINIMAX_H3_MODEL_PATH=$MP TT_DIT_CACHE_DIR=$CACHE
 export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0
+# stage key: the voice pad and the sound limiter came after task 2011's tree; both off, the clips are set beside job 236's
+[ "$STAGE" != key ] || { unset H3_SOL_DENSE_BLOCKS; export MINIMAX_H3_FLASH_VOICE_OWN_LENGTH=1 MINIMAX_H3_FLASH_AUDIO_LIMIT=off; }
 export MINIMAX_H3_FLASH_PATH=$F T1808_FLASH=$F T1808_ARMS=a2 T1808_TASK=ref2va T1808_IN_VOICE=$IN T1808_IN_PICS=$IN
 export T2011_DIR=$Q/job T2011_CELLS="$CELLS" T2011_STAGE=$STAGE T1808_BUILD=91b739f8f40b
 export T1808_SHA=$(git -C $W rev-parse --short=12 HEAD)

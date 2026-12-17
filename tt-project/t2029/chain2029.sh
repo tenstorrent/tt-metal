@@ -11,9 +11,10 @@ DUE=${T2029_DUE:-19:00}
 CHAIN_SSH=; CHAIN_BOX=blx04; CHAIN_TASK=2029; CHAIN_LOG=$Q/chain.log
 CHAIN_SUBMIT_WAIT=30; CHAIN_SUBMIT_TRIES=600
 REASON="task 2011's kit, saved inputs and dense clips of jobs 228 and 236 are on blx04, and the voice form's weights and cache (ref2va_bf16) are only there, so the row needs no copy; rows promised in chat for $DUE PST"
+[ "$STAGE" != key ] || REASON="the reference job's weights (26.0 GiB) and the ref2va cache leaf (37.3 GiB) are only on blx04, a copy to the lane runs at about 1 MB/s; the key's landing is promised in chat for $DUE PST"
 export FASTH3_BLX04_DUE=$DUE FASTH3_BLX04_TASK=2029 FASTH3_BLX04_REASON="$REASON"
 mkdir -p $D $Q/out-$STAGE
-cp -f $S/blx04-submit.sh $S/job2029.sh $S/env2029.yaml $S/drive2029.py $D/
+cp -f $S/blx04-submit.sh $S/job2029.sh $S/env2029.yaml $S/drive2029.py $S/drive2029k.py $D/
 # the driver's bindings record reads the job script and the env file under task 2011's names
 cp -f $S/job2029.sh $D/job2011.sh; cp -f $S/env2029.yaml $D/env2011.yaml
 rm -f $Q/chain-$STAGE.done
