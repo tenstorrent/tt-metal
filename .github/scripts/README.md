@@ -12,7 +12,7 @@ This directory contains scripts used by GitHub Actions workflows for Docker imag
 | `compute-tool-tags.sh` | Single source of truth for content-addressed tool image tags (ccache, mold, doxygen, gdb, cmake, etc.). Extracts versions from `Dockerfile.tools`, hashes each tool's install script, and outputs canonical `ghcr.io/...` tags as JSON. Usage: `compute-tool-tags.sh [REPOSITORY]` |
 | `get-target-tools.sh` | Lists tool names required by a given Docker Bake target or group. Parses `docker-bake.hcl` context keys. Usage: `get-target-tools.sh <bake-target-or-group>` (e.g., `ci-build`, `dev-light`, `basic-dev`, `tools`) |
 | `validate-docker-bake-ci.py` | Validates CI-facing Docker Bake wiring (output settings, tag formats, target-specific venv contexts, Harbor prefixes) without building any images. Run as a pre-merge check. |
-| `llk-build-docker-images.sh` | Builds Docker images for the LLK (Low-Level Kernel) test infrastructure. Patches LLK Dockerfiles to use the Metal repo's base image registry and builds both base and CI images. |
+| `llk-prepare-docker-images.sh` | Prepares the LLK (Low-Level Kernel) test image builds for the `build-llk-images` action. Patches LLK Dockerfiles to use the Metal repo's base image registry, works out which of the base and CI images are missing, and moves `latest` on main. |
 | `llk-get-docker-tag.sh` | Computes a content-addressed tag for LLK Docker images by hashing all relevant Dockerfiles, requirements, and install scripts. |
 
 ## Infrastructure & Installation
