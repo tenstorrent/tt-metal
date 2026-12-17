@@ -127,20 +127,15 @@ int main(int argc, char** argv) {
     auto c = MakeBufferBFP16(mesh_device, n_tiles, false);
 
     std::mt19937 rng(seed);
-    std::vector<uint32_t> a_data = create_random_vector_of_bfloat16(tile_size * n_tiles * 2, 10, rng());
-    std::vector<uint32_t> b_data = create_random_vector_of_bfloat16(tile_size * n_tiles * 2, 10, rng());
+    std::vector<bfloat16> a_data = create_random_vector_of_bfloat16_native(tile_size * n_tiles * 2, 10, rng());
+    std::vector<bfloat16> b_data = create_random_vector_of_bfloat16_native(tile_size * n_tiles * 2, 10, rng());
 
-    // The device works on 32x32 tiles, each stored as four 16x16 faces. a_data and b_data pack two bfloat16 values into
-    // each uint32_t, so view them as bfloat16 and treat each input as a row-major matrix that is one tile wide and
-    // n_tiles tiles high. Convert both to the tiled layout before the upload.
+    // The device works on 32x32 tiles, each stored as four 16x16 faces. Treat each input as a row-major matrix that is
+    // one tile wide and n_tiles tiles high, and convert both to the tiled layout before the upload.
     const uint32_t n_rows = n_tiles * TILE_HEIGHT;
     const uint32_t n_cols = TILE_WIDTH;
-    auto as_bfloat16 = [](const std::vector<uint32_t>& packed) {
-        const auto* first = reinterpret_cast<const bfloat16*>(packed.data());
-        return std::vector<bfloat16>(first, first + (packed.size() * 2));
-    };
-    std::vector<bfloat16> a_tiled = tilize_nfaces(as_bfloat16(a_data), n_rows, n_cols);
-    std::vector<bfloat16> b_tiled = tilize_nfaces(as_bfloat16(b_data), n_rows, n_cols);
+    std::vector<bfloat16> a_tiled = tilize_nfaces(a_data, n_rows, n_cols);
+    std::vector<bfloat16> b_tiled = tilize_nfaces(b_data, n_rows, n_cols);
 
     const uint32_t tiles_per_cb = 4;
     // Create 3 circular buffers. These will be used by the data movement kernels to stream data into the compute cores
@@ -223,12 +218,9 @@ int main(int argc, char** argv) {
     // Print partial results so we can see the output is correct (plus or minus some error due to BFP16 precision)
     std::cout << "Partial results: (note we are running under BFP16. It's going to be less accurate)\n";
     size_t n = std::min((size_t)10, (size_t)tile_size * n_tiles);
-    bfloat16* a_bf16 = reinterpret_cast<bfloat16*>(a_data.data());
-    bfloat16* b_bf16 = reinterpret_cast<bfloat16*>(b_data.data());
-    bfloat16* c_bf16 = c_data.data();
     for (int i = 0; i < n; i++) {
-        std::cout << "  " << static_cast<float>(a_bf16[i]) << " + " << static_cast<float>(b_bf16[i]) << " = "
-                  << static_cast<float>(c_bf16[i]) << "\n";
+        std::cout << "  " << static_cast<float>(a_data[i]) << " + " << static_cast<float>(b_data[i]) << " = "
+                  << static_cast<float>(c_data[i]) << "\n";
     }
     std::cout << std::flush;
 
