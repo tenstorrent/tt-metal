@@ -257,3 +257,12 @@ row is split by forward. Chain chain2058c ended 04:46 PST with every arm and bot
   to `/home/smarton/fasth3/private/t2058/pairs/{hyperflow,flash}-{st1-n243-t-s42,ex4-n243-e-s42}/`.
 - Next step: read each batch job (`b10rows2058.py`), check the `sol` field and forward time of each arm (the per-request
   switch), then write result.json with the full table (table2058.py), the settings table, the split and the answers.
+- 05:04 PST: job 401 (bf bt, Flash text 10 at once): the per-request Sol switch works on one load (hissol untimed clip
+  forward 1.269 s, sol SolSchedule(tau=1.25, dense_steps=0, dense_layers=0, sinks=True, pooled=True); served 2.025 s,
+  sol None). Served row: 14.46 s a clip to device end, 14.53 s to last file, single 14.11 s (job 398), gap +0.34 s
+  (between calls +0.20). Our HyperFlow preset has sinks=False and no env key for it (policy.py:95-97): arm ohc is his
+  tau and all-sparse but without his sink rows; Flash (no preset entry -> SolSchedule()) has sinks=True like his.
+  His tree always has the pooled term (sol_attn.py:8), ours pooled=True: same.
+- Next: read bh:bt, bf:be, bh:be as the chain ends them (`b10rows2058.py <bh|bf> <bt|be>`; the chain posts ROWS
+  itself), then write result.json (message structure: section "Planned message" of the run summary: answers first,
+  rows newer than 04:27 PST, line list, settings differences, gap to 8.0 s, guard follow-up).
