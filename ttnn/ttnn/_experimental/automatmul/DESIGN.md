@@ -10981,6 +10981,24 @@ columns a planning input; §2.26's per-die data and the probe itself stay.
 - **Build.** Fresh clone, clang-20 Release, -Werror (the tree's 769 Werror flags), through the sandbox build gate:
   e21af0b0a39 (code-identical to this commit) 1700 / 1700 steps, 0 warnings in automatmul (3 third-party); the device
   checks ran on b335121a095 (check 1) and 20c473f8887 (check 2), both fresh-clone -Werror builds, 0 automatmul warnings.
+- **Landed (INT, 2026-12-17) on tcheda/automatmul 8ed4196afeb (PLN, W32B, USE2, PV, GCL2 since this branch's base
+  0c6052e7798); merge e57cbc5928b.** Code merged without conflict; this section renumbered 2.50 -> 2.53. Offline
+  (`scratchpad/int`: pharn with probe_geometry's column model, `die=1` the die's columns; krn audit with the same probe):
+  - die mode on the merged tree = 8ed4196afeb, bit for bit (830 runs, picks and prices; 551 accuracy identical): the
+    merge changes prices only through the columns.
+  - column model against 8ed4196afeb (the die's columns): 8 picks move, all QB2 d0 (7 west columns; the Galaxy release
+    die and d1-d3 have 6, as the model, and do not move): l70_wo_p1k / notra_m1024 / sub84_m32 in place, q27_qkvg_p2k /
+    sub84_m32 / tra_m32 / t5120_m128 / sub86o_m32 prep. Each is this section's d0 move, or a PLN move (DESIGN 2.50) that
+    the 6-west dies already had, now on d0 too: sub86o_m32 prep d0 takes PLN's 2/16 tt blind, t5120_m128 prep d0
+    PLN's 2/8 amm near. This section's sub86o d1 and t5120 d3 moves are gone: PLN's door pricing already picks the
+    model's choice there. Nothing outside the union of HRV2's and PLN's known moves.
+  - PLN's and W32B's moves survive: from HRV2's own tree to the merged one, on the column model, the picks that change
+    are exactly PLN's and W32B's known cells (w32_m1024, q27_o_p512, ttt8_ff1_p512, ws_p512, q27_qkvg_p2k in place,
+    il_q27_inproj_m128, sub84 / sub86o / t5120 prep), on every die.
+  - krn audit: 830 runs, 857 programs, doors OK under both tables, 0 response-VC lock exposures, fabric off and on; the
+    K5 / K6 / K7 check (grd=1, the real kernels) 857 / 857 OK; coverage clean but the 12 GCL refusals. Determinism:
+    830 x 2 bit-identical. 551 accuracy on the column model: stamped -0.011 / 0.065, solved +0.004 / 0.055 (die mode
+    -0.009 / 0.065, +0.005 / 0.056: the harvest error, as above).
 
 ## 3. Rejected or removed: do not retry
 
