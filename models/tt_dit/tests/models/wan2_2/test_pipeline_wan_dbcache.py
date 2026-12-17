@@ -29,7 +29,6 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
 from models.tt_dit.pipelines.events import DenoiseStep, SectionEnd, SectionStart
 from models.tt_dit.pipelines.wan.dbcache import WanDBCacheConfig
 from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline, WanPipelineConfig
@@ -143,22 +142,40 @@ def _psnr(a: np.ndarray, b: np.ndarray) -> float:
 # Baseline needs 2 traces (one per expert), DBCache 3 per expert; other tt_dit pipelines use 26-60 MB.
 _TRACE_REGION_SIZE = 256 * 1024 * 1024
 
-WAN_2X4 = WanPipeline.get_device_params((2, 4), **REQ_EXACT)
-WAN_4X8 = WanPipeline.get_device_params((4, 8), **REQ_EXACT)
-WAN_4X8_TRACED = WanPipeline.get_device_params((4, 8), trace_region_size=_TRACE_REGION_SIZE, **REQ_EXACT)
-# experiment: line vs ring
-WAN_4X8_LINE = WanPipeline.get_device_params((4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D, **REQ_EXACT)
-
 
 @pytest.mark.parametrize(
-    "mesh_device, sp_axis, tp_axis, num_links, dynamic_load, device_params, topology, is_fsdp, traced",
+    "mesh_device, device_params, pipeline_overrides, traced",
     [
-        [(4, 8), 1, 0, 2, False, WAN_4X8, ttnn.Topology.Ring, False, False],
-        [(4, 8), 1, 0, 2, False, WAN_4X8_TRACED, ttnn.Topology.Ring, False, True],
-        [(4, 8), 1, 0, 2, False, WAN_4X8_LINE, ttnn.Topology.Linear, False, False],
-        [(2, 4), 1, 0, 2, True, WAN_2X4, ttnn.Topology.Linear, False, False],
+        pytest.param(
+            (4, 8),
+            WanPipeline.get_device_params((4, 8), **REQ_EXACT),
+            {},
+            False,
+            id="bh_4x8sp1tp0nl2_ring",
+        ),
+        pytest.param(
+            (4, 8),
+            WanPipeline.get_device_params((4, 8), trace_region_size=_TRACE_REGION_SIZE, **REQ_EXACT),
+            {},
+            True,
+            id="bh_4x8sp1tp0nl2_traced_ring",
+        ),
+        # experiment: line vs ring
+        pytest.param(
+            (4, 8),
+            WanPipeline.get_device_params((4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D, **REQ_EXACT),
+            {"topology": ttnn.Topology.Linear},
+            False,
+            id="bh_4x8sp1tp0nl2_linear",
+        ),
+        pytest.param(
+            (2, 4),
+            WanPipeline.get_device_params((2, 4), **REQ_EXACT),
+            {},
+            False,
+            id="bh_2x4sp1tp0nl2_linear",
+        ),
     ],
-    ids=["bh_4x8sp1tp0nl2_ring", "bh_4x8sp1tp0nl2_traced_ring", "bh_4x8sp1tp0nl2_linear", "bh_2x4sp1tp0nl2_linear"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("width, height", [(832, 480), (1280, 720)], ids=["480p", "720p"])
@@ -166,17 +183,11 @@ WAN_4X8_LINE = WanPipeline.get_device_params((4, 8), fabric_config=ttnn.FabricCo
 def test_wan_dbcache_ab(
     *,
     mesh_device: ttnn.MeshDevice,
-    sp_axis: int,
-    tp_axis: int,
-    num_links: int,
-    dynamic_load: bool,
-    topology: ttnn.Topology,
-    is_fsdp: bool,
+    pipeline_overrides: dict,
     traced: bool,
     width: int,
     height: int,
 ) -> None:
-    skip_if_unsupported_num_links(mesh_device, num_links)
     if not ttnn.device.is_blackhole():
         pytest.skip("DBCache A/B test is parametrized for Blackhole meshes")
 
@@ -186,29 +197,16 @@ def test_wan_dbcache_ab(
     shared = {"residual_diff_threshold": float(rdt_env)} if rdt_env else {}  # else: preset default
     runs = os.environ.get("WAN_DBCACHE_RUNS", "baseline,split_nocache,dbcache").split(",")
 
-    h_factor = tuple(mesh_device.shape)[tp_axis]
-    w_factor = tuple(mesh_device.shape)[sp_axis]
-    parallel_config = DiTParallelConfig.from_tuples(cfg=(1, 0), sp=(w_factor, sp_axis), tp=(h_factor, tp_axis))
-    vae_parallel_config = VaeHWParallelConfig.from_tuples(height=(h_factor, tp_axis), width=(w_factor, sp_axis))
-    encoder_parallel_config = EncoderParallelConfig.from_tuple((h_factor, tp_axis))
-
-    pipeline = WanPipeline(
-        device=mesh_device,
-        config=WanPipelineConfig.default(
-            mesh_shape=mesh_device.shape,
-            dit_parallel_config=parallel_config,
-            vae_parallel_config=vae_parallel_config,
-            encoder_parallel_config=encoder_parallel_config,
-            num_links=num_links,
-            dynamic_load=dynamic_load,
-            topology=topology,
-            is_fsdp=is_fsdp,
-            checkpoint_name="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
-            height=height,
-            width=width,
-            num_frames=num_frames,
-        ),
+    config = WanPipelineConfig.default(
+        mesh_shape=mesh_device.shape,
+        **pipeline_overrides,
+        checkpoint_name="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+        height=height,
+        width=width,
+        num_frames=num_frames,
     )
+    skip_if_unsupported_num_links(mesh_device, config.num_links)
+    pipeline = WanPipeline(device=mesh_device, config=config)
 
     prompt = os.environ.get(
         "WAN_DBCACHE_PROMPT",

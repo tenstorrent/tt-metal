@@ -11,7 +11,6 @@ import pytest
 import torch
 from loguru import logger
 
-import ttnn
 from models.tt_dit.experimental.pipelines.pipeline_anisora import AniSoraPipeline
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt
 
@@ -21,12 +20,16 @@ from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), False)],
 )
 @pytest.mark.parametrize(
-    "mesh_device, mesh_shape, num_links, dynamic_load, device_params, topology, is_fsdp",
+    "mesh_device, device_params, pipeline_overrides",
     [
         # BH Galaxy 4x8 Ring — sole supported config in the first AniSora PR.
-        [(4, 8), (4, 8), 2, False, AniSoraPipeline.get_device_params((4, 8)), ttnn.Topology.Ring, False],
+        pytest.param(
+            (4, 8),
+            AniSoraPipeline.get_device_params((4, 8)),
+            {},
+            id="bh_4x8sp1tp0_ring",
+        ),
     ],
-    ids=["bh_4x8sp1tp0_ring"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
@@ -42,17 +45,13 @@ from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt
 )
 def test_pipeline_inference(
     mesh_device,
-    mesh_shape,
-    num_links,
-    dynamic_load,
-    topology,
+    pipeline_overrides,
     width,
     height,
-    is_fsdp,
     no_prompt,
 ):
     parent_mesh = mesh_device
-    mesh_device = parent_mesh.create_submesh(ttnn.MeshShape(*mesh_shape))
+    mesh_device = parent_mesh.create_submesh(parent_mesh.shape)
 
     pil_image = PIL.Image.open(os.environ.get("PROMPT_IMAGE", "./prompt_image.png"))
     image_prompt = [ImagePrompt(image=pil_image, frame_pos=0)]
@@ -70,12 +69,7 @@ def test_pipeline_inference(
         height=height,
         width=width,
         num_frames=num_frames,
-        config_overrides={
-            "num_links": num_links,
-            "dynamic_load": dynamic_load,
-            "topology": topology,
-            "is_fsdp": is_fsdp,
-        },
+        config_overrides=pipeline_overrides,
     )
 
     prompt = "An anime girl smiling, soft lighting, cinematic."
@@ -145,11 +139,15 @@ def test_pipeline_inference(
 
 
 @pytest.mark.parametrize(
-    "mesh_device, mesh_shape, num_links, dynamic_load, device_params, topology, is_fsdp",
+    "mesh_device, device_params, pipeline_overrides",
     [
-        [(4, 8), (4, 8), 2, False, AniSoraPipeline.get_device_params((4, 8)), ttnn.Topology.Ring, False],
+        pytest.param(
+            (4, 8),
+            AniSoraPipeline.get_device_params((4, 8)),
+            {},
+            id="bh_4x8sp1tp0_ring",
+        ),
     ],
-    ids=["bh_4x8sp1tp0_ring"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
@@ -161,16 +159,12 @@ def test_pipeline_inference(
 )
 def test_pipeline_inference_random_weights(
     mesh_device,
-    mesh_shape,
-    num_links,
-    dynamic_load,
-    topology,
+    pipeline_overrides,
     width,
     height,
-    is_fsdp,
 ):
     parent_mesh = mesh_device
-    mesh_device = parent_mesh.create_submesh(ttnn.MeshShape(*mesh_shape))
+    mesh_device = parent_mesh.create_submesh(parent_mesh.shape)
 
     pil_image = PIL.Image.open(os.environ.get("PROMPT_IMAGE", "./prompt_image.png"))
     image_prompt = [ImagePrompt(image=pil_image, frame_pos=0)]
@@ -185,12 +179,7 @@ def test_pipeline_inference_random_weights(
             height=height,
             width=width,
             num_frames=num_frames,
-            config_overrides={
-                "num_links": num_links,
-                "dynamic_load": dynamic_load,
-                "topology": topology,
-                "is_fsdp": is_fsdp,
-            },
+            config_overrides=pipeline_overrides,
         )
     finally:
         os.environ.pop("TT_DIT_RANDOM_WEIGHTS", None)

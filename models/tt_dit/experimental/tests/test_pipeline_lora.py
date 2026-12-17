@@ -28,10 +28,6 @@ from models.tt_dit.pipelines.events import profiler_event_callback
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt
 from models.tt_dit.utils.test import create_fabric_router_config
 
-LORA_4X8_8K = WanPipelineI2VLora.get_device_params((4, 8), fabric_router_config=create_fabric_router_config())
-# Only the 4x32 row traces, so only it carves the trace region out of DRAM.
-LORA_4X32 = WanPipelineI2VLora.get_device_params((4, 32), trace_region_size=150_000_000)
-
 
 def _rank() -> int:
     return int(ttnn.distributed_context_get_rank()) if ttnn.using_distributed_env() else 0
@@ -86,13 +82,28 @@ def _resolve_lora_args() -> Tuple[List[LoRASpec], List[LoRASpec], float]:
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), False)],
 )
 @pytest.mark.parametrize(
-    "mesh_device, mesh_shape, num_links, dynamic_load, device_params, topology, is_fsdp",
+    "mesh_device, device_params, pipeline_overrides",
     [
-        [(2, 4), (2, 4), 2, True, WanPipelineI2VLora.get_device_params((2, 4)), ttnn.Topology.Linear, False],
-        [(4, 8), (4, 8), 2, False, LORA_4X8_8K, ttnn.Topology.Ring, False],
-        [(4, 32), (4, 32), 2, False, LORA_4X32, ttnn.Topology.Ring, False],
+        pytest.param(
+            (2, 4),
+            WanPipelineI2VLora.get_device_params((2, 4)),
+            {},
+            id="bh_2x4sp1tp0",
+        ),
+        pytest.param(
+            (4, 8),
+            WanPipelineI2VLora.get_device_params((4, 8), fabric_router_config=create_fabric_router_config()),
+            {},
+            id="bh_4x8sp1tp0_ring",
+        ),
+        # Only the 4x32 row traces, so only it carves the trace region out of DRAM.
+        pytest.param(
+            (4, 32),
+            WanPipelineI2VLora.get_device_params((4, 32), trace_region_size=150_000_000),
+            {},
+            id="bh_4x32sp1tp0_ring",
+        ),
     ],
-    ids=["bh_2x4sp1tp0", "bh_4x8sp1tp0_ring", "bh_4x32sp1tp0_ring"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
@@ -108,13 +119,9 @@ def _resolve_lora_args() -> Tuple[List[LoRASpec], List[LoRASpec], float]:
 )
 def test_pipeline_inference(
     mesh_device,
-    mesh_shape,
-    num_links,
-    dynamic_load,
-    topology,
+    pipeline_overrides,
     width,
     height,
-    is_fsdp,
     no_prompt,
 ):
     lora_high, lora_low, scale = _resolve_lora_args()
@@ -125,11 +132,11 @@ def test_pipeline_inference(
         )
 
     # Trace on 4x32 only, matching test_performance_wan; TEST_TRACED overrides either way.
-    traced = True if mesh_shape == (4, 32) else False
-    logger.info(f"traced={traced} (mesh_shape={mesh_shape})")
+    traced = True if tuple(mesh_device.shape) == (4, 32) else False
+    logger.info(f"traced={traced} (mesh_shape={tuple(mesh_device.shape)})")
 
     parent_mesh = mesh_device
-    mesh_device = parent_mesh.create_submesh(ttnn.MeshShape(*mesh_shape))
+    mesh_device = parent_mesh.create_submesh(parent_mesh.shape)
 
     prompt_image_path = os.environ.get("PROMPT_IMAGE")
     pil_image = PIL.Image.open(prompt_image_path) if prompt_image_path else create_fractal_image(width, height)
@@ -147,22 +154,17 @@ def test_pipeline_inference(
     cfg_enabled = guidance_scale > 1 or guidance_scale_2 > 1
     logger.info(f"cfg_enabled={cfg_enabled} (guidance_scale={guidance_scale}, guidance_scale_2={guidance_scale_2})")
 
+    config = WanPipelineI2VLora.default_config(
+        mesh_device=mesh_device,
+        height=height,
+        width=width,
+        num_frames=num_frames,
+        cfg_enabled=cfg_enabled,
+        config_overrides={**pipeline_overrides, "boundary_ratio": boundary_ratio},
+    )
     pipeline = WanPipelineI2VLora(
         device=mesh_device,
-        config=WanPipelineI2VLora.default_config(
-            mesh_device=mesh_device,
-            height=height,
-            width=width,
-            num_frames=num_frames,
-            cfg_enabled=cfg_enabled,
-            config_overrides={
-                "num_links": num_links,
-                "dynamic_load": dynamic_load,
-                "topology": topology,
-                "is_fsdp": is_fsdp,
-                "boundary_ratio": boundary_ratio,
-            },
-        ),
+        config=config,
         lora_high=lora_high if lora_high else None,
         lora_low=lora_low if lora_low else None,
     )
@@ -270,9 +272,9 @@ def test_pipeline_inference(
             print(f"  Denoising steps: {num_inference_steps}")
             print(f"  Mesh shape:      {tuple(mesh_device.shape)}")
             print(f"  SP factor:       {sp_factor}  TP factor: {tp_factor}")
-            print(f"  Topology:        {topology}")
-            print(f"  FSDP:            {is_fsdp}")
-            print(f"  Num links:       {num_links}")
+            print(f"  Topology:        {config.topology}")
+            print(f"  FSDP:            {config.is_fsdp}")
+            print(f"  Num links:       {config.num_links}")
             print(f"  LoRA high:       {len(lora_high)} adapter(s)")
             print(f"  LoRA low:        {len(lora_low)} adapter(s)")
             print(f"  Perf runs:       {num_perf_runs}")
