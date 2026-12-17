@@ -10,12 +10,12 @@ from tests.didt.runner.noc_report import add_noc_links, noc_link_report
 from tests.didt.runner.test_steps import CHIPS, TESTDATA
 from tests.didt.runner.test_vf_sweep import _run
 
-NOC = "nd:noc-integrity-tensix"  # a NOC integrity step of the Python test (pytest); the C++ steps: test_gtest_noc.py
+NOC = "nd:noc-from-tensix-unicast-burst8"  # a NOC integrity step of the Python test; the C++ steps: test_gtest_noc.py
 REPORT = (TESTDATA / "noc_link_report_qbge20.txt").read_text()
 ALL_FAIL = (TESTDATA / "noc_link_report_all_fail_qbge20.txt").read_text()
 SOME_ROUTES = (TESTDATA / "noc_link_report_k15u08.txt").read_text()
 MCAST = (TESTDATA / "noc_mcast_link_report_qbge20.txt").read_text()
-MCAST_STEP = "nd:noc-integrity-tensix-mcast"
+MCAST_STEP = "nd:noc-from-tensix-multicast"
 SWEEP = (TESTDATA / "vf_sweep_noc_qbge20.txt").read_text()
 WEDGE = (TESTDATA / "noc_hang_vf_sweep_qbge20.txt").read_text()
 SIGNATURE = "vc 2, linked, 2048 B only (1 of 16 run)"
@@ -97,7 +97,7 @@ def test_a_multicast_fault_is_named_by_shape_tile_and_type():
 
 
 def test_the_multicast_step_status_has_its_shapes(tmp_path):
-    _, steps, _ = _run(tmp_path, [MCAST_STEP], outcomes={"nd/noc-integrity-tensix-mcast": (MCAST, 1)})
+    _, steps, _ = _run(tmp_path, [MCAST_STEP], outcomes={"nd/noc-from-tensix-multicast": (MCAST, 1)})
     s = steps[MCAST_STEP]
     (d,) = s["devices"]
     assert s["status"] == "FAIL" and d["noc_links"][1]["shape"]["grid"]["fail"] == 4
@@ -116,7 +116,7 @@ def test_the_nd_device_carries_its_link_report():
 
 
 def test_a_noc_step_status_has_the_link_report(tmp_path):
-    _, steps, _ = _run(tmp_path, [NOC], outcomes={"nd/noc-integrity-tensix": (REPORT, 1)})
+    _, steps, _ = _run(tmp_path, [NOC], outcomes={"nd/noc-from-tensix-unicast-burst8": (REPORT, 1)})
     s = steps[NOC]
     (d,) = s["devices"]
     assert s["status"] == "FAIL" and d["noc_links"][0]["endpoints"][0]["endpoint"] == "dram bank 3"

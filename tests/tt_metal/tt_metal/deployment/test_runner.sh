@@ -22,8 +22,8 @@ An iteration is a board reset followed by one run of the Ethernet, DRAM, DRAM AC
 The DRAM ACT test takes about 10.3 minutes per iteration.
 After all iterations, the boards are reset and DIDT runs once: tests/didt/didt_runner.py with its install config
 (the same steps as the weekly health check), results under <logdir>/didt. Its steps include NOC data integrity,
-once per source case: nd:noc-integrity-eth and the other Ethernet-source steps in C++ (tests/didt/noc_eth), the
-others in tests/didt/test_noc_integrity.py (nd:noc-integrity-tensix and so on).
+once per source case: nd:noc-from-eth-unicast-burst8 and the other Ethernet-source steps in C++ (tests/didt/noc_eth),
+the others in tests/didt/test_noc_integrity.py (nd:noc-from-tensix-unicast-burst8 and so on).
 The runner resets before each step and handles failures the same way as the weekly health check: a step with
 non-deterministic chips gets a clock x VDD sweep (its vf_sweep fallback, all failing chips forced together), and a
 hang is triaged and reported (throttled rerun where the step has one), not swept.

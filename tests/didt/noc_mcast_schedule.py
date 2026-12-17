@@ -2,8 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The NOC integrity test's multicast case (tensix_mcast): its groups and which cores multicast together, on the
-logical Tensix grid. No ttnn, so the unit tests (test_noc_mcast_schedule.py) run anywhere.
+"""The NOC integrity test's multicast case (from_tensix_multicast): its groups and which cores multicast together, on
+the logical Tensix grid. No ttnn, so the unit tests (test_noc_mcast_schedule.py) run anywhere.
 
 Blackhole hardware bug (tt-isa-documentation BlackholeA0/NoC/MemoryMap.md, NOC_CMD_PATH_RESERVE): a multicast with
 path reservation, as the dataflow API and this test send them, can lose a flit and hang the NOC when its reservation

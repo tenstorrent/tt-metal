@@ -94,9 +94,9 @@ enum : uint32_t { NOC_DEST_UNLINKED = 0x20000, NOC_DEST_FLAGS = 0x30000 };
 // fault as inject_txn, any destination as inject_x / inject_y.
 enum : uint32_t { NOC_INJECT_ANY = 0xFFFFFFFF };
 
-// Multicast (compile arg mcast = 1, the host's tensix_mcast case): transaction types 16-31. Linked and 64 B keep their
-// unicast bits; multicast writes take the broadcast VCs, so bit 0 picks VC 5 instead of VC 4, and bit 1 is loopback
-// (the sender writes its own slot too: run only where it is inside the rectangle).
+// Multicast (compile arg mcast = 1, the host's from_tensix_multicast case): transaction types 16-31. Linked and 64 B
+// keep their unicast bits; multicast writes take the broadcast VCs, so bit 0 picks VC 5 instead of VC 4, and bit 1 is
+// loopback (the sender writes its own slot too: run only where it is inside the rectangle).
 enum : uint32_t {
     NOC_TXN_MCAST_VC5 = 1u << 0,
     NOC_TXN_LOOPBACK = 1u << 1,

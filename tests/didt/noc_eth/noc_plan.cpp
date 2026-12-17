@@ -123,10 +123,10 @@ struct Extra {
     bool per_slot = true;
 };
 
-// The cores an Ethernet sender reads back after its multicasts (eth_mcast): the whole Tensix grid of the rows under
-// test, from its Ethernet tile (down its own column, then along every row). Never inside the rectangle: no self entry,
-// an ack from every core, no loopback types. With fewer rows than the grid, the first core of the next row must keep
-// its poison.
+// The cores an Ethernet sender reads back after its multicasts (from_eth_multicast): the whole Tensix grid of the
+// rows under test, from its Ethernet tile (down its own column, then along every row). Never inside the rectangle: no
+// self entry, an ack from every core, no loopback types. With fewer rows than the grid, the first core of the next row
+// must keep its poison.
 std::vector<std::shared_ptr<const Dest>> eth_mcast_entries(
     distributed::MeshDevice& mesh, const CoreCoord& grid, int64_t rows) {
     TT_FATAL(rows > 0 && grid.x > 0, "list index out of range");  // Python's cores[0] of an empty grid
@@ -176,9 +176,9 @@ std::vector<std::shared_ptr<const Dest>> eth_mcast_entries(
 
 std::string_view case_name(Case test_case) {
     switch (test_case) {
-        case Case::ETH: return "eth";
-        case Case::ETH_TXNS: return "eth_txns";
-        case Case::ETH_MCAST: return "eth_mcast";
+        case Case::UNICAST_BURST8: return "from_eth_unicast_burst8";
+        case Case::UNICAST_BURST1: return "from_eth_unicast_burst1";
+        case Case::MULTICAST: return "from_eth_multicast";
     }
     TT_THROW("unknown NOC integrity case {}", static_cast<int>(test_case));
 }
@@ -186,7 +186,7 @@ std::string_view case_name(Case test_case) {
 Settings read_settings(Case test_case) {
     Settings p;
     p.test_case = test_case;
-    const bool mcast = test_case == Case::ETH_MCAST;
+    const bool mcast = test_case == Case::MULTICAST;
     if (mcast) {
         // What the multicasts send around their data, as production does: NOC_TEST_MCAST_FLAGS=0 / _ATOMICS=0 drop
         // the 4-byte flag that ends each chain / the multicast atomic increments
@@ -197,7 +197,7 @@ Settings read_settings(Case test_case) {
     p.slice_size = env_int("NOC_TEST_SLICE_SIZE", 4096);
     p.timeout_ms = env_int("NOC_TEST_TIMEOUT_MS", 2000);
     p.packet_size = env_int("NOC_TEST_PACKET_SIZE", 2048);
-    p.burst = env_int("NOC_TEST_BURST", test_case == Case::ETH ? 8 : 1);
+    p.burst = env_int("NOC_TEST_BURST", test_case == Case::UNICAST_BURST8 ? 8 : 1);
     p.vc = env_int("NOC_TEST_VC", 2);
     p.tensix_rows = env_int("NOC_TEST_TENSIX_ROWS", 0);
     p.dram_all_nius = env_int("NOC_TEST_DRAM_ALL_NIUS", 0);
@@ -218,12 +218,12 @@ Settings read_settings(Case test_case) {
     TT_FATAL(p.packet_size > 0 && p.packet_size % 16 == 0, "NOC_TEST_PACKET_SIZE must be a positive multiple of 16");
     TT_FATAL(p.burst >= 1, "NOC_TEST_BURST must be at least 1");
     TT_FATAL(0 <= p.vc && p.vc < 4, "NOC_TEST_VC must be a unicast VC (0-3)");
-    // eth keeps the original screen, one transaction type (NOC_TEST_VC, unlinked, full packet); eth_txns runs all 16,
-    // eth_mcast the 8 multicast types without loopback
+    // from_eth_unicast_burst8 keeps the original screen, one transaction type (NOC_TEST_VC, unlinked, full packet);
+    // from_eth_unicast_burst1 runs all 16, from_eth_multicast the 8 multicast types without loopback
     int64_t default_mask = MCAST_ETH_TXNS;
-    if (test_case == Case::ETH) {
+    if (test_case == Case::UNICAST_BURST8) {
         default_mask = int64_t{1} << p.vc;
-    } else if (test_case == Case::ETH_TXNS) {
+    } else if (test_case == Case::UNICAST_BURST1) {
         default_mask = ALL_TXNS;
     }
     p.txn_mask = env_int("NOC_TEST_TXN_MASK", default_mask);
@@ -368,7 +368,7 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
     plan.p = settings;
     const Settings& p = plan.p;
     plan.txn_mask = static_cast<uint32_t>(p.txn_mask);
-    plan.mcast = p.test_case == Case::ETH_MCAST;
+    plan.mcast = p.test_case == Case::MULTICAST;
     plan.mcast_sync = p.mcast_sync;
     const CoreCoord grid = mesh.compute_with_storage_grid_size();
     const int64_t rows = p.tensix_rows != 0 ? std::min<int64_t>(p.tensix_rows, grid.y) : static_cast<int64_t>(grid.y);
@@ -437,7 +437,8 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
     for (const ChipPlan& chip : plan.chips) {
         max_sources = std::max(max_sources, chip.sources.size());
     }
-    // The endpoints get_endpoints adds per chip, with room for a slot per source before any waves; none for eth_mcast
+    // The endpoints get_endpoints adds per chip, with room for a slot per source before any waves; none for
+    // from_eth_multicast
     namespace noc_test = experimental::noc_test;
     const noc_test::EndpointOptions options{
         .dram = p.dram_all_nius != 0,
@@ -485,7 +486,7 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
             }
         }
     }
-    // eth_mcast: every Ethernet sender reads the same cores back, in its own slot of each
+    // from_eth_multicast: every Ethernet sender reads the same cores back, in its own slot of each
     std::vector<std::shared_ptr<const Dest>> entries;
     if (plan.mcast) {
         TT_FATAL(max_sources > 0, "max() arg is an empty sequence");  // Python's max over no source's entries
@@ -571,7 +572,7 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
     }
 
     // Ethernet L1 has no allocator: the free range every Ethernet core leaves to kernels. No Ethernet core receives a
-    // multicast, so it has no slots in eth_mcast.
+    // multicast, so it has no slots in from_eth_multicast.
     plan.eth_layout =
         core_layout(eth_range.start, plan.max_dests, slice, plan.mcast ? 0 : plan.num_slots, plan.slot_bytes, nocs);
     TT_FATAL(
@@ -608,8 +609,9 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
         &mesh);
     plan.dram_base = static_cast<uint32_t>(plan.dram_buffer->address());
 
-    // Destination lists per chip and source: everything but the source itself, then the endpoints per NOC. eth_mcast:
-    // the cores read back, all in the source's slot, among that NOC's slots when both NOCs run at once.
+    // Destination lists per chip and source: everything but the source itself, then the endpoints per NOC.
+    // from_eth_multicast: the cores read back, all in the source's slot, among that NOC's slots when both NOCs run at
+    // once.
     for (size_t c = 0; c < plan.chips.size(); c++) {
         for (Source& s : plan.chips[c].sources) {
             if (plan.mcast) {

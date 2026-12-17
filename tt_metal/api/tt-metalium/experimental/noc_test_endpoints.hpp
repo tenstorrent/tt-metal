@@ -55,7 +55,7 @@ std::vector<NocEndpoint> get_endpoints(
 // Multicasts words from the host into the Tensix cores of the rectangle logical_start to logical_end of the chip at
 // device_coord, through its PCIe tile on NOC noc: a write into a multicast TLB window
 // (tt::Cluster::noc_multicast_write), as firmware load sends binaries and launch messages. Returns once the posted
-// writes have landed (an L1 barrier on those cores). For the NOC integrity test's pcie_mcast case. Fails on a chip
+// writes have landed (an L1 barrier on those cores). For the NOC test's from_host_multicast case. Fails on a chip
 // without its own PCIe link, a rectangle outside the worker grid or with its start after its end (a wrap-around crosses
 // the PCIe row and puts the PCIe tile in the rectangle, where hardware bug BH-89 can write zeros), an address that is
 // not 4-byte aligned, and no words.

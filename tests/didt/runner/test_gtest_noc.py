@@ -24,23 +24,24 @@ CPP_REPORT = (TESTDATA / "noc_link_report_cpp_k15u02.txt").read_text()
 CPP_FAILED = json.loads((TESTDATA / "gtest_noc_eth_k15u02.json").read_text())
 CPP_HANG = (TESTDATA / "noc_hang_cpp_qbge20.txt").read_text()
 
-ETH = "nd:noc-integrity-eth"
+ETH = "nd:noc-from-eth-unicast-burst8"
 MAXUTIL = "maxutil:all-devices"
 NOC_BINARY = "build/test/didt/unit_tests_didt_noc_eth"
-PASSED = {"testsuites": [{"testsuite": [{"name": "Eth", "result": "COMPLETED"}]}]}
+PASSED = {"testsuites": [{"testsuite": [{"name": "UnicastBurst8", "result": "COMPLETED"}]}]}
 FAILED = {
     "testsuites": [
-        {"testsuite": [{"name": "Eth", "failures": [{"failure": "1 of 4 devices non-deterministic\nmore"}]}]}
+        {"testsuite": [{"name": "UnicastBurst8", "failures": [{"failure": "1 of 4 devices non-deterministic\nmore"}]}]}
     ]
 }
 
 
 def _gtest_cfg(fallbacks=("noc_all_txns",), **sweep):
-    """weekly, its nd:noc-integrity-eth gtest step keeping only the named fallbacks (sweep: vf_sweep fields)."""
+    """weekly, its nd:noc-from-eth-unicast-burst8 gtest step keeping only the named fallbacks (sweep: vf_sweep
+    fields)."""
     cfg = copy.deepcopy(WEEKLY)
     for i, s in enumerate(cfg.steps):
         if s.key == ETH:
-            assert (s.runner, s.ids) == ("gtest", [f"{NOC_BINARY}::NocEth.Eth"])
+            assert (s.runner, s.ids) == ("gtest", [f"{NOC_BINARY}::NocFromEth.UnicastBurst8"])
             cfg.steps[i] = dataclasses.replace(
                 s,
                 fallbacks=[
@@ -59,7 +60,8 @@ class GtestNocShell(FakeShell):
         if "--gtest_list_tests" in cmd:
             log.parent.mkdir(parents=True, exist_ok=True)
             log.write_text(
-                "NocEth.\n  Eth\n  EthTxns\n  EthMcast\nMeshDispatchFixture.\n  MaxUtilWorkload_AllDevices\n"
+                "NocFromEth.\n  UnicastBurst8\n  UnicastBurst1\n  Multicast\n"
+                "MeshDispatchFixture.\n  MaxUtilWorkload_AllDevices\n"
             )
             return 0
         report = re.search(r"--gtest_output=json:(\S+)", cmd)
@@ -89,28 +91,32 @@ def _run_gtest(tmp_path, monkeypatch, only, outcomes, cfg=None):
 
 
 def test_a_wedged_chip_is_hang_on_that_chip_without_a_json_report(tmp_path, monkeypatch):
-    rc, steps, _ = _run_gtest(tmp_path, monkeypatch, [ETH], {"nd/noc-integrity-eth": (CPP_HANG, 3, None)})
+    rc, steps, _ = _run_gtest(tmp_path, monkeypatch, [ETH], {"nd/noc-from-eth-unicast-burst8": (CPP_HANG, 3, None)})
     s = steps[ETH]
     assert rc == 1 and (s["status"], s["reason"]) == ("HANG", "NOC hang on chip 0 (0000:01:00.0)")
     assert [(d["dev"], d["bdf"], d["hung"]) for d in s["devices"]] == [(0, "0000:01:00.0", True)]
     assert s["fallbacks"] == []  # noc_all_txns reruns a FAIL only
     # the Python test's lines (k15u08, a real wedge on chip 25) read the same
     (tmp_path / "py").mkdir()
-    _, steps, _ = _run_gtest(tmp_path / "py", monkeypatch, [ETH], {"nd/noc-integrity-eth": (HANG_LINES, 3, None)})
+    _, steps, _ = _run_gtest(
+        tmp_path / "py", monkeypatch, [ETH], {"nd/noc-from-eth-unicast-burst8": (HANG_LINES, 3, None)}
+    )
     assert steps[ETH]["devices"] == [{**CHIPS[25].as_dict(), "hung": True}]
 
 
 def test_wedged_chip_lines_win_over_the_wall_timeout(tmp_path, monkeypatch):
-    out = {"nd/noc-integrity-eth": (CPP_HANG + "\nTIMEOUT after 2400 s\n", 124, None)}
+    out = {"nd/noc-from-eth-unicast-burst8": (CPP_HANG + "\nTIMEOUT after 2400 s\n", 124, None)}
     _, steps, _ = _run_gtest(tmp_path, monkeypatch, [ETH], out)
     assert steps[ETH]["status"] == "HANG"
     (tmp_path / "t").mkdir()
-    _, steps, _ = _run_gtest(tmp_path / "t", monkeypatch, [ETH], {"nd/noc-integrity-eth": ("\nTIMEOUT\n", 124, None)})
+    _, steps, _ = _run_gtest(
+        tmp_path / "t", monkeypatch, [ETH], {"nd/noc-from-eth-unicast-burst8": ("\nTIMEOUT\n", 124, None)}
+    )
     assert (steps[ETH]["status"], steps[ETH]["reason"]) == ("FAIL", "timeout after 2400 s")
 
 
 def test_nd_names_the_device_with_its_link_report_then_the_env_rerun_runs(tmp_path, monkeypatch):
-    out = {"nd/noc-integrity-eth": (CPP_REPORT, 1, CPP_FAILED)}
+    out = {"nd/noc-from-eth-unicast-burst8": (CPP_REPORT, 1, CPP_FAILED)}
     rc, steps, shell = _run_gtest(tmp_path, monkeypatch, [ETH], out)
     s = steps[ETH]
     (d,) = s["devices"]
@@ -120,20 +126,25 @@ def test_nd_names_the_device_with_its_link_report_then_the_env_rerun_runs(tmp_pa
     assert d["txn"] == {"mask": "0x0004", "types": "vc 2, 2048 B, the only type run"}
     (endpoint,) = d["noc_links"][0]["endpoints"]
     assert (endpoint["endpoint"], endpoint["fail"], endpoint["pairs"]) == ("tensix [logical 8-5, virtual 11-7]", 2, 10)
-    (first,) = shell.workload_calls("nd/noc-integrity-eth")
-    assert "--gtest_filter=NocEth.Eth" in first["cmd"] and "--didt-workload-iterations=20" in first["cmd"]
+    (first,) = shell.workload_calls("nd/noc-from-eth-unicast-burst8")
+    assert "--gtest_filter=NocFromEth.UnicastBurst8" in first["cmd"] and "--didt-workload-iterations=20" in first["cmd"]
     ((name, status),) = [(f["name"], f["status"]) for f in s["fallbacks"]]
-    (rerun,) = shell.workload_calls("nd/noc-integrity-eth_noc_all_txns")
+    (rerun,) = shell.workload_calls("nd/noc-from-eth-unicast-burst8_noc_all_txns")
     assert (name, status) == ("noc_all_txns", "PASS") and rerun["env"]["NOC_TEST_TXN_MASK"] == "0xffff"
-    assert "--gtest_filter=NocEth.Eth" in rerun["cmd"]
+    assert "--gtest_filter=NocFromEth.UnicastBurst8" in rerun["cmd"]
 
 
 def test_the_sweep_reruns_the_binary_with_the_sweep_flags(tmp_path, monkeypatch):
     cfg = _gtest_cfg(("vf_sweep",), freqs=(800, 1200), sweep_iterations=10, margin=False)
-    out = {"nd/noc-integrity-eth": (REPORT, 1, FAILED), "nd/noc-integrity-eth_vf_sweep/sweep": (SWEEP, 1, FAILED)}
+    out = {
+        "nd/noc-from-eth-unicast-burst8": (REPORT, 1, FAILED),
+        "nd/noc-from-eth-unicast-burst8_vf_sweep/sweep": (SWEEP, 1, FAILED),
+    }
     _, steps, shell = _run_gtest(tmp_path, monkeypatch, [ETH], out, cfg)
-    (sweep,) = shell.workload_calls("nd/noc-integrity-eth_vf_sweep/sweep")
-    assert sweep["cmd"].startswith(f"{tmp_path / 'repo' / NOC_BINARY} --gtest_filter=NocEth.Eth --gtest_output=json:")
+    (sweep,) = shell.workload_calls("nd/noc-from-eth-unicast-burst8_vf_sweep/sweep")
+    assert sweep["cmd"].startswith(
+        f"{tmp_path / 'repo' / NOC_BINARY} --gtest_filter=NocFromEth.UnicastBurst8 --gtest_output=json:"
+    )
     assert sweep["cmd"].endswith(
         "--didt-workload-iterations=20 --determinism-check-interval=5 --didt-vf-sweep=800,1200 --sweep-iterations=10 "
         "--vf-sweep-devices=0"
