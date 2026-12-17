@@ -785,6 +785,8 @@ class Magi2PreviewTransformer(Module):
         for m in self._all_modules():
             if isinstance(m, PreviewAttention):
                 m.capacity_rows = rows
+            elif isinstance(m, CoreMultiHeadMoE):  # the CFG pair's rows: two sequences
+                m.capacity_rows = 2 * rows if rows else None
 
     def warm_attention(self, rows_list) -> int:
         """Each layer's ring attention once per configuration that the per-sequence local row counts `rows_list`

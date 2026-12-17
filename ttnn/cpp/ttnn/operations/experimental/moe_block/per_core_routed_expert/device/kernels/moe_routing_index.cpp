@@ -34,7 +34,6 @@ namespace {
 
 constexpr uint32_t cb_scratch = get_named_compile_time_arg_val("cb_scratch");
 constexpr uint32_t RISC = get_named_compile_time_arg_val("risc");
-constexpr uint32_t N = get_named_compile_time_arg_val("num_rows");
 constexpr uint32_t K = get_named_compile_time_arg_val("top_k");
 constexpr uint32_t L = get_named_compile_time_arg_val("num_local");
 constexpr uint32_t G = get_named_compile_time_arg_val("num_experts");
@@ -43,12 +42,9 @@ constexpr uint32_t D = get_named_compile_time_arg_val("experts_per_device");
 constexpr uint32_t NUM_CORES = get_named_compile_time_arg_val("num_cores");
 constexpr uint32_t NV = 2 * NUM_CORES;  // workers
 constexpr uint32_t GRID_Y = get_named_compile_time_arg_val("grid_y");
-constexpr uint32_t C = get_named_compile_time_arg_val("chunk_rows");
-constexpr uint32_t P = get_named_compile_time_arg_val("num_chunks");
 constexpr uint32_t W = get_named_compile_time_arg_val("count_row_words");  // >= L + R, a multiple of 4
 constexpr uint32_t IB = get_named_compile_time_arg_val("ids_batch_rows");  // a multiple of 32
 constexpr uint32_t ROW_STRIDE = get_named_compile_time_arg_val("row_stride");
-constexpr uint32_t XRI_ENTRIES = get_named_compile_time_arg_val("x_row_index_entries");
 constexpr uint32_t GATHER_ENTRIES = get_named_compile_time_arg_val("gather_entries");
 constexpr uint32_t GATHER_IN_BYTES = get_named_compile_time_arg_val("gather_in_bytes");
 constexpr uint32_t SCRATCH_BYTES = get_named_compile_time_arg_val("scratch_bytes");  // per worker
@@ -72,11 +68,13 @@ constexpr uint32_t SEM_ARRIVE = get_named_compile_time_arg_val("sem_arrive");
 constexpr uint32_t SEM_GO = get_named_compile_time_arg_val("sem_go");
 constexpr uint32_t COUNTS_STRIDE = get_named_compile_time_arg_val("counts_stride");
 constexpr uint32_t IDS_PAGE = get_named_compile_time_arg_val("ids_page_bytes");
-constexpr uint32_t IDS_T = get_named_compile_time_arg_val("ids_rows");  // T
-constexpr uint32_t IDS_T_TILES = (IDS_T + 31) / 32;
+// The row words (common args rows_arg ..: routing_index_row_words), so one program serves every row count: token rows
+// N, rows per chunk C, chunks P, rows of a head in indices IDS_T, x_row_index entries; set first in kernel_main.
+constexpr uint32_t ROWS_ARG = get_named_compile_time_arg_val("rows_arg");
+uint32_t N, C, P, IDS_T, IDS_T_TILES, XRI_ENTRIES;
 constexpr uint32_t IDS_COLUMN_TILES = (3 * K + 31) / 32;
 // whole tiles hold whole batches (the host makes the chunks tile-aligned): a batch's ids are two 512-byte faces
-constexpr bool IDS_FACES = IDS_T % 32 == 0;
+constexpr bool IDS_FACES = get_named_compile_time_arg_val("ids_faces") != 0;  // IDS_T % 32 == 0
 // the tile holding token row `row`'s ids (its first tile column)
 FORCE_INLINE uint32_t ids_page(uint32_t row) {
     return ((row / IDS_T) * IDS_T_TILES + (row % IDS_T) / 32) * IDS_COLUMN_TILES;
@@ -92,6 +90,12 @@ FORCE_INLINE uint32_t round16(uint32_t n) { return (n + 15) & ~15u; }
 }  // namespace
 
 void kernel_main() {
+    N = get_common_arg_val<uint32_t>(ROWS_ARG);
+    C = get_common_arg_val<uint32_t>(ROWS_ARG + 1);
+    P = get_common_arg_val<uint32_t>(ROWS_ARG + 2);
+    IDS_T = get_common_arg_val<uint32_t>(ROWS_ARG + 3);
+    IDS_T_TILES = (IDS_T + 31) / 32;
+    XRI_ENTRIES = get_common_arg_val<uint32_t>(ROWS_ARG + 4);
     constexpr auto ids_args = TensorAccessorArgs<0>();
     constexpr auto table_args = TensorAccessorArgs<ids_args.next_compile_time_args_offset()>();
     constexpr auto counts_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();

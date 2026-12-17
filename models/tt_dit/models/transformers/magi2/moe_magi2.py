@@ -88,6 +88,9 @@ class CoreMultiHeadMoE(Module):
         self.last_routing: ttnn.Tensor | None = None  # the last call's routing [hl, R, 3k] uint16 (tests)
         self._pad_ids: tuple | None = None  # (pad_rows, its routing-id mask): see forward
         self.skip_padding = True  # padding rows to no expert (False: routed like any row; for comparisons)
+        # the most rows per device a call takes (Magi2PreviewTransformer.set_row_capacity): the routing ops then build
+        # one program for every row count up to it; None: one per row count
+        self.capacity_rows: int | None = None
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         h, e, d, i = self.num_heads, self.num_experts, self.d, self.inter
@@ -240,6 +243,7 @@ class CoreMultiHeadMoE(Module):
             ccl.get_ag_ping_pong_semaphore(sa), barrier_semaphore=ccl.get_barrier_semaphore(sa),
             num_links=ccl.num_links, topology=ccl.topology, ring_size=lay.sp, experts_per_device=self.local_experts,
             **ccl.get_ag_hyperparams(x_b.shape),
+            row_capacity=hl * self.capacity_rows * lay.sp if self.capacity_rows else 0,
         )  # fmt: skip
         ttnn.deallocate(x_b)
         gate, up, down = self._experts
