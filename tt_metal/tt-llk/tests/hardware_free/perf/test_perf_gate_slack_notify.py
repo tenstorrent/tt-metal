@@ -91,7 +91,8 @@ def test_missing_report_is_skipped_not_clean():
 
 def test_regression_message_names_the_author_and_the_pr():
     text = build_text("regressed", [_ROW], _CTX)
-    assert "someone" in text
+    assert "Author: 𝘀𝗼𝗺𝗲𝗼𝗻𝗲" in text
+    assert "𝗦𝗽𝗲𝗲𝗱 𝘂𝗽 𝘁𝗵𝗲 𝗺𝗮𝘁𝗺𝘂𝗹" in text
     assert "/pull/123" in text
     assert "1 point(s) regressed" in text
 
@@ -132,7 +133,7 @@ def test_skipped_message_denies_the_green_check():
 
 def test_bullet_leads_with_the_marker():
     line = _describe(_ROW)
-    assert line.startswith(":large_orange_circle: *TILE_LOOP* L1_TO_L1  *+6.50%*")
+    assert line.startswith(":large_orange_circle: *TILE_LOOP* L1_TO_L1  +𝟲.𝟱𝟬%")
 
 
 def test_the_dot_grows_with_the_regression():
@@ -142,8 +143,8 @@ def test_the_dot_grows_with_the_regression():
 
 def test_a_broadcast_in_the_pr_title_cannot_ping_the_channel():
     text = build_text("regressed", [_ROW], dict(_CTX, pr_title="<!channel> ship it"))
-    assert "<!channel>" not in text
-    assert "@channel" in text
+    assert "<!" not in text
+    assert "&lt;!" in text
 
 
 def test_payload_escapes_a_config_value_that_holds_a_quote(tmp_path, monkeypatch):

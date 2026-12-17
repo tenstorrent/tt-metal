@@ -17,6 +17,20 @@ _SHORT_SHA = 11
 _BROADCAST = re.compile(r"<!(here|channel|everyone)(\||>)")
 
 
+def _bold(value):
+    """Unicode sans-serif bold letters and digits, the same look as the Quasar perf report."""
+    out = []
+    for c in str(value):
+        if "a" <= c <= "z":
+            c = chr(ord(c) - ord("a") + 0x1D5EE)
+        elif "A" <= c <= "Z":
+            c = chr(ord(c) - ord("A") + 0x1D5D4)
+        elif "0" <= c <= "9":
+            c = chr(ord(c) - ord("0") + 0x1D7EC)
+        out.append(c)
+    return "".join(out)
+
+
 def _escape(value):
     """Make untrusted text safe for a Slack mrkdwn field."""
     text = _BROADCAST.sub(r"@\1 ", str(value))
@@ -99,7 +113,7 @@ def _describe(row, varying=()):
     module = row.get(MODULE_KEY) or ""
     what = f"{module} {marker}" if module else marker
     line = (
-        f"{_dot(row.get('delta_pct'))} *{what}* {run_type}  *{_pct(row.get('delta_pct'))}* "
+        f"{_dot(row.get('delta_pct'))} *{what}* {run_type}  {_bold(_pct(row.get('delta_pct')))} "
         f"({_cycles(row.get('delta_cycles'))})"
     )
     if pairs:
@@ -181,10 +195,10 @@ def _subject(ctx):
     if number and number != "?":
         pr = f"<{ctx['pr_url']}|#{number}>" if ctx.get("pr_url") else f"#{number}"
         commit = (ctx.get("commit") or "")[:_SHORT_SHA]
-        author = _escape(ctx.get("author") or "unknown")
+        author = _escape(_bold(ctx.get("author") or "unknown"))
         return (
             f"on PR {pr}",
-            f"Author: *{author}*" + (f"  ·  `{commit}`" if commit else ""),
+            f"Author: {author}" + (f"  ·  `{commit}`" if commit else ""),
             f"{ctx.get('arch') or '?'} · {ctx.get('run_types') or '?'}",
         )
     bits = [
@@ -254,7 +268,7 @@ def build_text(status, rows, ctx):
         "",
     ]
     if ctx.get("pr_title"):
-        lines.insert(2, f"*{_escape(ctx['pr_title'])}*")
+        lines.insert(2, _escape(_bold(ctx["pr_title"])))
     lines += regression_body(rows, ctx)
     return "\n".join(lines)
 
