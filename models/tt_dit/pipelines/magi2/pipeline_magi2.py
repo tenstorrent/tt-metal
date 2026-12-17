@@ -35,7 +35,7 @@ from loguru import logger
 
 import ttnn
 
-from ...models.transformers.magi2.layers_magi2 import MeshLayout
+from ...models.transformers.magi2.layers_magi2 import MeshLayout, text_slots
 from ...models.transformers.magi2.ops_magi2 import release_pool
 from ...models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer, PreviewSequencePair
 from ...models.vae.vae_turbo_magi2 import TurboVAEDDecoder
@@ -146,6 +146,10 @@ class Magi2RefinerConfig:
     noise_value: int = 220  # index into the ZeroSNR DDPM signal levels
     num_inference_steps: int = 5
     shift: float = 5.0
+    # where the prompt gives the cond sequence larger shards than the negative prompt's (past 2,048 tokens): the uncond
+    # sequence reserves the cond's text rows (empty text blocks, masked), so both share one layout and one set of
+    # per-shape buffers; else each forward's buffers are freed after it (a device sync between them)
+    equal_layouts: bool = False
 
 
 def zero_snr_sigmas(
@@ -471,6 +475,8 @@ class Magi2Pipeline:
         # the run's activation buffers (CCL gathers) are freed at its end: made again on the next call
         with self.layout.ccl_manager.transient_ping_pong_buffers():
             seqs = [model.sequence(thw, t.shape[0]) for t in (text, null_text)]
+            if rc.equal_layouts and seqs[0].rows.rows_per_shard != seqs[1].rows.rows_per_shard:
+                seqs[1] = model.sequence(thw, null_text.shape[0], text_slots(text.shape[0]))
             text_rows = [model.prepare_text(s, t) for s, t in zip(seqs, (text, null_text))]
             self.run_info.update(refiner_tokens=[s.n for s in seqs], refiner_rows=[s.rows.padded_len for s in seqs],
                                  refiner_k_chunk=[s.k_chunk for s in seqs])  # fmt: skip

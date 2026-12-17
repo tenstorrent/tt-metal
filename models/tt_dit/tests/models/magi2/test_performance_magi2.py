@@ -23,6 +23,7 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SIZE
 from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
+from models.tt_dit.models.transformers.magi2.layers_magi2 import text_slots
 from models.tt_dit.models.transformers.magi2.ops_magi2 import release_pool
 from models.tt_dit.models.transformers.magi2.transformer_magi2 import PreviewSequencePair
 from models.tt_dit.pipelines.magi2.conditioning_magi2 import ensure_figure_tokens, normalize_prompt
@@ -804,3 +805,49 @@ def test_steady_program_miss(mesh_device):
         logger.info(f"PROGRAM MISS {str(e).splitlines()[0][:600]}")
     finally:
         mesh_device.set_program_cache_misses_allowed(True)
+
+
+@MESH_PRODUCTION
+@pytest.mark.timeout(7200)
+def test_refiner_uncond_layouts(mesh_device):
+    """Prompts past 2,048 tokens, after the preview with every model resident: the refiner with the uncond sequence in
+    its own layout (each forward's buffers freed after it) vs in the cond's (empty text blocks reserved): s/step, and
+    the uncond velocity of both layouts compared (the empty blocks are masked: the same values)."""
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
+                         preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
+                         refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"))  # fmt: skip
+    pipe.config.num_inference_steps = 2
+    pipe.refiner_config.num_inference_steps = 3
+    pipe.load(refine=True)
+    text, null_text = pipe.encode_prompts([PROMPT, NEGATIVE_PROMPT])
+    latent, _ = pipe.sample(text, null_text, seed=SEED)
+    log_dram(mesh_device, "after sample")
+    gen = torch.Generator().manual_seed(4)
+    model, cfg = pipe.refiner, pipe.config
+    thw = pipe.refiner_latent_shape(latent.shape[2])
+    for n in (2525, 7000):
+        txt = (torch.randn(n, 5120, generator=gen) * 0.5).bfloat16()
+        for equal in (False, True):
+            pipe.refiner_config.equal_layouts = equal
+            pipe.timings = {}
+            pipe.refine(latent, txt, null_text, seed=SEED)
+            logger.info(f"UNCOND LAYOUT {n} tokens, equal layouts {equal}: rows {pipe.run_info['refiner_rows']}, K "
+                        f"{pipe.run_info['refiner_k_chunk']}, first step {pipe.timings['refiner_first_step_s']:.2f} s, "
+                        f"{pipe.timings['refiner_s_per_step']:.3f} s/step (3 steps)")  # fmt: skip
+            log_dram(mesh_device, f"after refine ({n} tokens, equal layouts {equal})")
+        # the uncond velocity in its own layout and in the cond's
+        tokens = torch.randn(thw[0] * thw[1] * thw[2], cfg.z_dim, generator=gen)
+        outs = []
+        with pipe.layout.ccl_manager.transient_ping_pong_buffers():
+            for text_rows in (None, text_slots(n)):
+                seq = model.sequence(thw, null_text.shape[0], text_rows)
+                v = model.velocity(seq, model.prepare_text(seq, null_text), tokens)
+                outs.append(seq.download_video(v, cfg.z_dim))
+                ttnn.deallocate(v)
+                ttnn.synchronize_device(mesh_device)
+                release_pool(pipe.layout.ccl_manager)
+        a, b = outs
+        pcc = torch.corrcoef(torch.stack([a.flatten(), b.flatten()]))[0, 1].item()
+        logger.info(f"UNCOND LAYOUT {n} tokens: uncond velocity own vs cond layout: PCC {pcc:.7f}, max diff "
+                    f"{(a - b).abs().max():.3g}, equal {torch.equal(a, b)}")  # fmt: skip
+    pipe.refiner_config.equal_layouts = False
