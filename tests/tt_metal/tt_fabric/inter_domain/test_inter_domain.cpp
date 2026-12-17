@@ -2182,6 +2182,15 @@ private:
                 << "round " << round << ": " << link.first << " -> " << link.second;
             ++links;
         }
+        for (const auto& route : predicted) {
+            const FabricNodeId& from = route.first.first;
+            const FabricNodeId& to = route.first.second;
+            const bool here =
+                std::any_of(chips_.begin(), chips_.end(), [&](const auto& kv) { return kv.second.node == from; });
+            EXPECT_TRUE(!here || measured.contains(route.first))
+                << "round " << round << ": no telemetry for " << from << " -> " << to << ", which VC2 routes "
+                << route.second << " packets over";
+        }
         if (dm.domain_chip.size() > 1) {
             ASSERT_GT(links, 0u) << "round " << round << ": no intra-domain router links measured";
         }
