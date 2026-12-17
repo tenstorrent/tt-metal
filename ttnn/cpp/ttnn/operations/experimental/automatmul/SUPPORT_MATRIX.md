@@ -101,6 +101,7 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 
 ## Validation
 
+* USE2 (DESIGN §2.53), one pytest process per file, reset first: QB2 (exabox 289377, qb2-120-p01t01, tree 1dd31aedead): use2 6 passed; use 12 passed; io 610 passed, 2 skipped; guard 5 passed; l1room 11 passed; mlp 17 passed. Galaxy chip 0 (exabox 289378, bh-glx-110-a09u20, 75 W, tree 1dd31aedead): use2 6 passed; io 610 passed, 2 skipped
 * **Full suite on ed7043f203c (2026-12-17, KRN8)**, every test_automatmul*.py file in its own process, reset first:
   QB2 exabox 288885 (qb2-120-p03t06) and Galaxy exabox 288884 (bh-glx-110-a09u02). Every group passed on both: io 610
   passed / 2 skipped, test_automatmul 177 / 2, act_fast 242, act 127, raw 132 / 1, epi 118, 1d 82, l1s 81 / 2, mlp 17,

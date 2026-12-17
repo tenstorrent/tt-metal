@@ -9641,6 +9641,16 @@ tests test_automatmul_use2.py (new), test_automatmul_mlp.py.
 8. **Limiter effects (item 20).** README "Benchmarking: burst and sustained times": burst vs sustained, the DVFS-loop
    lock (k x T, the 0.12 % flag), data-dependent power, what the planner assumes, the protocol (§0.1). No code.
 
+Checks. Offline (krn tools, this tree vs 491ebfadc3f): the 830 cases' picks and prices identical (0 of 830 changed;
+the 332 release cases' prices B/A 1.0000); planning median 5.9 / p90 14.9 / max 80.6 ms (base 5.8 / 14.7 / 79.8, the
+same within run noise); the DRAM audit clean with fabric off (858 programs) and under the fabric bit (857: doors OK, no
+response-VC exposure). Device (exabox, tree 1dd31aedead): QB2 289377 (qb2-120-p01t01): use2 6 passed, use 12, io 610
+passed / 2 skipped, guard 5, l1room 11, mlp 17; the log lines seen (store / plan cache once per device, a conversion
+once), an export / import round trip in one process (planned 0, imported 1), and test_use2_cb_room_replan's call
+re-planned once after the caller's L1 filler took its room (the warning logged, the result right). Galaxy 289378
+(bh-glx-110-a09u20, 75 W): use2 6 passed, io 610 passed / 2 skipped. Fixed after them (f2ab26b73b8): the planner's
+walk built its BANDS candidates without their Detail, so a BANDS pick's terms read zeros (the test now checks values).
+
 Open (§4): USE2-1 a dirty tree's plans are accepted by another dirty build of the same commit (the identity cannot see
 uncommitted edits); USE2-2 the firmware field reads the first die only (a mesh of mixed firmware is not refused);
 USE2-3 the env snapshot refuses a file whose `AMM_*` debugging variables differ even where they do not change a plan
