@@ -291,6 +291,7 @@ class DramPeak:
 
         self.mesh_device, self.armed, self.active, self.peak, self.new_programs = mesh_device, False, False, 0.0, 0
         self.points: dict[str, list[float]] = {}
+        self.dump_prefix: str | None = None  # set: a device memory dump at the first MoE combine of the next step
         for name in ("embed_rows", "ring_attention_with_sink"):
             monkeypatch.setattr(tm, name, self._probe(getattr(tm, name), name.split("_")[0]))
         combine = "moe_routed_combine_reduce_scatter"
@@ -319,6 +320,10 @@ class DramPeak:
                 self.peak = max(self.peak, used)
                 p = self.points.setdefault(point, [0.0, 1e9])
                 p[0], p[1] = max(p[0], used), min(p[1], free)
+                if point == "moe" and self.dump_prefix:  # layer 2's combine: the buffers live there, by size
+                    logger.info(f"DRAM MOE POINT {self.dump_prefix}: used {used:.3f} GiB, largest free {free:.3f}")
+                    ttnn.dump_device_memory_state(self.mesh_device, self.dump_prefix)
+                    self.dump_prefix = None
             return fn(*args, **kwargs)
 
         return probed
@@ -362,9 +367,11 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
         logger.info(f"prompt: {n_tokens} tokens with the hint")
     else:
         prompt, images = PROMPT, None
+    code = "new" if hasattr(tm, "SplitText") else "base"
     for clip in (1, 2):
         pipe.timings = {}
         peak.start()
+        peak.dump_prefix = f"magi2_{code}_{tag}_clip{clip}_moe_"
         programs_before = mesh_device.num_program_cache_entries()
         result = pipe(prompt, images=images, seed=SEED, refine=refine)
         new_programs = mesh_device.num_program_cache_entries() - programs_before
@@ -416,6 +423,7 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
             failures.append(f"clip {clip}: first frame vs <Figure 1> PCC {f0:.3f} below {FIRST_FRAME_PCC}")
         if clip == 2 and new_programs:
             failures.append(f"clip 2 made {new_programs} programs ({peak.new_programs} in the first preview step)")
+    _save_memory_dumps("moe")
     assert not failures, failures
     loads = [k for k in pipe.timings if k.endswith("_load_s")]
     assert not loads, f"the second clip loaded {loads}"
