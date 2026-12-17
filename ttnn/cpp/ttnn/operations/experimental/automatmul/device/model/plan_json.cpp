@@ -58,7 +58,7 @@ template <class F>
 void fields(cost2d::Cfg& c, F&& fn) {
     auto& [grid_x, grid_y, pcm, pcn, ibw, sh, sw, pad, read_ahead, in0_amm, Mt, Nt, budget, cores, l1acc, oscale, ocb,
            rem, tr, nob, nobw, Nt_full, nt0, out_px, out_perm, dst16, atb, bias, il, trb, bias_tb, l1b, l1shr, l1shc,
-           tra, mmb, bl1, sp_res, natw, bq, bg] = c;
+           tra, mmb, bl1, sp_res, sp_s1, sp_mc, natw, bq, bg] = c;
     fn("grid_x", grid_x);
     fn("grid_y", grid_y);
     fn("pcm", pcm);
@@ -97,6 +97,8 @@ void fields(cost2d::Cfg& c, F&& fn) {
     fn("mmb", mmb);
     fn("bl1", bl1);
     fn("sp_res", sp_res);  // SPM: sparse_matmul's resident activation
+    fn("sp_s1", sp_s1);  // SPM2: its weight read-ahead slots
+    fn("sp_mc", sp_mc);  // SPM2: its activation multicast
     fn("natw", natw);
     fn("bq", bq);
     fn("bg", bg);
