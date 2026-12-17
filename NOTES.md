@@ -99,3 +99,37 @@ N:51 13.19, NE:51 13.87, D:52 15.42, N:52 12.44, NE:52 13.94.
    `ttp note "landed: <sha> ..."`. The preset (cdcdbb73a174, f543bd5433b5) does NOT land: the arm misses.
 5. `CELL flash-ne4: misses static background frames 1-23 on seed 52 (x1.132 against 1.10)`; plain `ttp checks
    --target origin/ltx-rt`; `tp-commit --check`; obligation o1100 receipt.
+
+## State at 18:50 PST 12-16 (run 8231)
+
+Done in this run:
+- Land branch `ttp/t2029-sol-sparse-attention-on-ltx-rt-a-key-tha-land` = origin/ltx-rt 44077ab2fda3 + one commit
+  46d172a0a88f (e862a0d7cc22 + e76f456af94c squashed, the key only, 83 added lines). The preset commits
+  (cdcdbb73a174, f543bd5433b5, 990423e8a34c) stay on the task branch only: N-E4 misses seed 52.
+- Key device check, blx04 broker job 262 (129 s, exit 0), on a frozen tree of 46d172a0a88f
+  (`/home/smarton/fasth3/data/t2029/tree-key`, build 91b739f8f40b), cells D:52 N:52 K:52:
+  - key-unset-equal: D frames 6861e59100e75c7e, N 213c4a7522cb1a37, sound and tables equal to task 2011's job 236.
+  - key-s52-table: K (H3_SOL_DENSE_BLOCKS=0,1,2,3,45,46,47,48, no driver override) has job 257's N-E4 table and
+    frames d78d2048912a5a60, the same as the driver-override clip.
+  Rows: `/home/smarton/fasth3/data/t2029/out-key/{D,N,K}/results.jsonl`.
+- CPU test: 290 passed on the head; the head's test file fails at collection on origin/ltx-rt (no
+  SOL_DENSE_BLOCKS_ENV); `-k "named_blocks_stay_dense or bad_dense_blocks_value"`: 6 passed.
+- Ponytail lane (opus subagent): pass, no block. Two notes: a bad key value is not read while Sol-Attn is off
+  (as H3_SOL_DENSE_LAYERS), and no test of the trace release on a key change (generic schedule compare, as tau).
+- `ttp slop --diff origin/ltx-rt..HEAD`: nothing counted.
+- Pairs, difference videos and 23 stills of the miss: `/home/smarton/fasth3/private/flash-sparse-schedule/ne4/`
+  (tool: tt-project/t2029/pairdiff2029.py, tp-commit 6860dbc55dac). ROWS note posted 18:45 PST.
+- Imaging quality (fasth3-score, Beanfield host): D 0.7052, N-E4 0.6981 (0.0071 under dense: a miss).
+- Reply on ltx-rt-mac's thread: note 6ce2ad087397df45 (the key's render call, the imaging quality numbers).
+- Machine change #11250 (blx04, the data folder, 7 d). tp-commits 488e30403819, 6860dbc55dac on the root.
+- Order 6976 (task 2035 first on the device): job 262 was already running; nothing changed, nothing killed.
+
+Landing (the worktree stays on the land branch until the push has started):
+- `ttp push --detach` refuses until `ttp checks` passed on 46d172a0a88f in this worktree. The first try waited on
+  a live stream on blx04 and on the spill hosts (yyz2-c31u02: no ssh banner; yyz2-d26u08: no checks stage).
+  Checks started 18:46 PST: `ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/8231`.
+- Next: on a pass, `ttp push --detach` in the worktree on the land branch, then its `--result` probe. If ltx-rt
+  moved and the push rebased, the landed sha differs from 46d172a0a88f: use the sha the probe prints.
+- After the landing: `tt-project/t2029/after-land.sh <landed sha>` (the `landed:` note, the note to sulphur, the
+  receipt of o1100), then `git switch ttp/t2029-sol-sparse-attention-on-ltx-rt-a-key-tha` and the final hand-off
+  with `no_push` naming the landed commit.
