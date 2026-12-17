@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from safetensors import safe_open
+from safetensors.torch import load_file, save_file
 from tokenizers import Tokenizer
 
 from models.demos.common.prefill.checkpoints import resolve_checkpoint
@@ -54,18 +55,75 @@ def test_interleaved_requests_and_partial_chunks(checkpoint):
     assert_equal(end, history, name="chunked history")
 
 
-@pytest.mark.parametrize("valid", [-1, 2, 3])
-def test_invalid_prefix(checkpoint, valid, expect_error):
-    with expect_error(ValueError, "count|vocabulary"):
-        EngramInputs(checkpoint)(torch.tensor([0, -1]), valid=valid)
+# Exercise each existing CPU Block precondition by changing one field of a valid request.
+_TOKEN_VECTOR = "Expected a CPU vector of integer token ids"
+_HISTORY = "Expected three compressed ids or -1 for missing history"
+_VOCAB = "Token outside Engram vocabulary"
 
 
-def test_compression_mismatch(checkpoint, expect_error):
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        pytest.param(dict(tokens=torch.tensor([[0, 1]])), _TOKEN_VECTOR, id="token-rank"),
+        pytest.param(dict(tokens=torch.tensor([0.0, 1.0])), _TOKEN_VECTOR, id="token-dtype"),
+        pytest.param(dict(tokens=torch.empty(2, device="meta", dtype=torch.long)), _TOKEN_VECTOR, id="token-device"),
+        pytest.param(dict(valid=-1), "Invalid token count", id="negative-count"),
+        pytest.param(dict(valid=3), "Invalid token count", id="count-past-end"),
+        pytest.param(dict(tokens=torch.tensor([0, -1])), _VOCAB, id="negative-token"),
+        pytest.param(dict(tokens=torch.tensor([0, 5])), _VOCAB, id="token-at-vocab-size"),
+        pytest.param(
+            dict(tokens=torch.tensor([0, 0xFFFFFFFF], dtype=torch.uint32)), _VOCAB, id="unsigned-padding-in-prefix"
+        ),
+        pytest.param(dict(history=torch.tensor([0, 1])), _HISTORY, id="history-length"),
+        pytest.param(dict(history=torch.tensor([-1, 0, 1], dtype=torch.int32)), _HISTORY, id="history-dtype"),
+        pytest.param(dict(history=torch.empty(3, device="meta", dtype=torch.long)), _HISTORY, id="history-device"),
+        pytest.param(dict(history=torch.tensor([-2, 0, 1])), _HISTORY, id="history-below-sentinel"),
+        pytest.param(dict(history=torch.tensor([-1, 0, 4])), _HISTORY, id="history-at-compressed-vocab-size"),
+    ],
+)
+def test_engram_inputs_rejects_request(checkpoint, change, message, expect_error):
+    prepare = EngramInputs(checkpoint)
+    request = dict(tokens=torch.tensor([0, 1]), valid=2, history=torch.tensor([-1, 0, 1]))
+    with expect_error(ValueError, message):
+        prepare(**(request | change))
+
+
+_LAYOUT = "Expected four-gram Engram with 32-element scale groups"
+
+
+@pytest.mark.parametrize(
+    "field, value, message",
+    [
+        pytest.param("compressed_vocab_size", 5, "Engram compressed vocabulary mismatch", id="compression-mismatch"),
+        pytest.param("pad_token_id", -1, "Invalid Engram pad token", id="negative-pad"),
+        pytest.param("pad_token_id", 5, "Invalid Engram pad token", id="pad-at-vocab-size"),
+        pytest.param("max_ngram_size", 3, _LAYOUT, id="ngram-order"),
+        pytest.param("n_heads", 0, _LAYOUT, id="zero-heads"),
+        pytest.param("head_dim", 0, _LAYOUT, id="zero-width"),
+        pytest.param("head_dim", 63, _LAYOUT, id="partial-scale-group"),
+        pytest.param("num_embeddings", [23, 50], "Engram bucket sizes disagree with checkpoint", id="bucket-count"),
+    ],
+)
+def test_engram_inputs_rejects_config(checkpoint, field, value, message, expect_error):
     path = checkpoint / "config.json"
     config = json.loads(path.read_text())
-    config["text_config"]["engram_compressed_vocab_size"] += 1
+    config["text_config"][f"engram_{field}"] = value
     path.write_text(json.dumps(config))
-    with expect_error(ValueError, "compressed vocabulary"):
+    with expect_error(ValueError, message):
+        EngramInputs(checkpoint)
+
+
+@pytest.mark.parametrize("part", ["weight", "scale"])
+@pytest.mark.parametrize("defect", ["shape", "dtype"])
+def test_engram_inputs_rejects_table(checkpoint, part, defect, expect_error):
+    path = checkpoint / "1.safetensors"
+    tensors = load_file(path)
+    name = f"layers.1.engram.embed.{part}"
+    tensors[name] = tensors[name][:-1] if defect == "shape" else tensors[name].float()
+    # Avoid overwriting the mapped storage while saving the modified table.
+    path.unlink()
+    save_file(tensors, path)
+    with expect_error(ValueError, "one E8M0 scale per 32 columns"):
         EngramInputs(checkpoint)
 
 
