@@ -36,9 +36,28 @@ runs:
       run: .github/scripts/llk-prepare-docker-images.sh
 
     # docker-publish needs a builder with attestation support, not the plain docker driver.
+    # The self-hosted runners have no direct egress: the daemon has a proxy but BuildKit runs
+    # as its own container and inherits none of it, so resolving the SBOM scanner image on
+    # ghcr.io times out. Emits nothing on runners that need no proxy.
+    - name: Proxy settings for BuildKit
+      id: buildkit
+      shell: bash
+      run: |
+        set -euo pipefail
+        {
+          echo 'driver-opts<<DRIVEROPTS'
+          if [ -n "${http_proxy:-}" ]; then
+            echo "env.http_proxy=${http_proxy}"
+            echo "env.https_proxy=${https_proxy:-${http_proxy}}"
+          fi
+          echo DRIVEROPTS
+        } >> "$GITHUB_OUTPUT"
+
     - name: Set up Docker Buildx
       if: steps.prepare.outputs.build-base == 'true' || steps.prepare.outputs.build-ci == 'true'
       uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+      with:
+        driver-opts: ${{ steps.buildkit.outputs.driver-opts }}
 
     - name: Build and push LLK base image
       if: steps.prepare.outputs.build-base == 'true'
