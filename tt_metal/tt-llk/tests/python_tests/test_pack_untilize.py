@@ -54,6 +54,7 @@ PACK_UNTILIZE_FULL_TILE = [32, 32]
 # Pool (max_pool2d, avg_pool2d, grid_sample) untilizes 1-row-face tiles with two
 # faces (1x32). 16x16 covers the one-face, full-face-height path. Pool's one-face
 # 1x16 tile is not a harness tile size, so its 1-row one-face path stays uncovered.
+# TODO: #69550, add [1, 16] here once the harness accepts the 1x16 tile.
 # Shared with perf_pack_untilize.py.
 PACK_UNTILIZE_TINY_TILE_DIMENSIONS = [[1, 32], [16, 16]]
 PACK_UNTILIZE_TINY_FORMATS = (DataFormat.Float16_b, DataFormat.Float32)
