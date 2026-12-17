@@ -360,6 +360,7 @@ def _run_unpack_bcast_test(
 
     # --- Kernel configuration --------------------------------------------
     templates = [
+        LOOP_FACTOR(loop_factor),
         BROADCAST_TYPE(broadcast_type),
         DEST_SYNC(dest_sync),
         EXACT_COL_BCAST(exact_col_bcast),
@@ -385,7 +386,6 @@ def _run_unpack_bcast_test(
             TEST_FACE_DIMS(face_r_dim=face_r_dim),
             NUM_TILES_IN_BLOCK(num_tiles_in_block),
             NUM_BLOCKS(num_blocks),
-            LOOP_FACTOR(loop_factor),
             generate_input_dim(
                 input_dimensions,
                 input_dimensions,

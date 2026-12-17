@@ -9,7 +9,7 @@ from loguru import logger
 
 from tt_py_test_utils_common.utility_functions import is_quasar
 from tests.ttnn.utils_for_testing import assert_with_pcc, assert_equal
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
@@ -1155,7 +1155,11 @@ def test_indexed_fill_height_sharded_one_batch_per_core_unaligned_rows(device, d
     48 or 80 bytes overflowed the output shard (TT_FATAL); rows of 20, 24 or 88 bytes gave wrong output with no
     error, since the single bulk copy per batch stopped short of the 16-byte-aligned shard rows. Rows the native
     path can read packed (a multiple of the L1 alignment, and of the DRAM alignment with a DRAM input_b) now run
-    on it; the rest take the generic path."""
+    on it; the rest take the generic path.
+
+    #69315: with input_b in DRAM, the generic path read input_a's L1 shard rows with input_b's larger DRAM-aligned
+    page size, running past the end of L1 for the shard at the top of L1. On hardware the extra bytes only reach row
+    padding, so the output stays exact; the overrun shows up only on the simulator or with TT_METAL_WATCHER=1."""
     shape_a, shape_b = (4, 1, 32, width), (2, 1, 32, width)
     sharded = _row_major_height_sharded_padded(shape_a, 4, width)
     torch_a = full_range_input(shape_a, dtype, seed=1)
@@ -1176,11 +1180,45 @@ def test_indexed_fill_height_sharded_one_batch_per_core_unaligned_rows(device, d
     assert_exact(torch_a, ttnn.to_torch(input_a))
 
 
+@pytest.mark.parametrize(
+    "dtype, width",
+    [
+        pytest.param(ttnn.bfloat16, 10, id="bf16_20B_rows"),
+        pytest.param(ttnn.bfloat16, 24, id="bf16_48B_rows"),
+        pytest.param(ttnn.bfloat16, 40, id="bf16_80B_rows"),
+        pytest.param(ttnn.float32, 12, id="fp32_48B_rows"),
+    ],
+)
+def test_indexed_fill_dram_a_height_sharded_b_unaligned_rows(device, dtype, width):
+    """Regression for #69315, the reverse of the case above: a DRAM input_a with an L1 HEIGHT_SHARDED input_b whose
+    rows are smaller than the DRAM alignment. The generic path read input_b's shard rows with input_a's DRAM-aligned
+    page size, running past the end of L1 for the shard at the top of L1. Like the case above, this is only caught
+    on the simulator or with TT_METAL_WATCHER=1."""
+    shape_a, shape_b = (4, 1, 32, width), (2, 1, 32, width)
+    torch_a = full_range_input(shape_a, dtype, seed=1)
+    torch_b = full_range_input(shape_b, dtype, seed=2)
+    # Allocate input_b first so its shards sit at the top of L1.
+    input_b = ttnn.from_torch(
+        torch_b,
+        dtype=dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=_row_major_height_sharded_padded(shape_b, 2, width),
+    )
+    input_a = ttnn.from_torch(
+        torch_a, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+
+    output = ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b)
+
+    assert_exact(golden_indexed_fill(torch_a, torch_b, torch.tensor([3, 1]), 0), ttnn.to_torch(output))
+    assert_exact(torch_b, ttnn.to_torch(input_b))
+
+
 @pytest.mark.parametrize("dim, input_b_shard_shape", [(2, (64, 64)), (3, (128, 32))], ids=["dim2", "dim3"])
 @pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b])
-def test_indexed_fill_docstring_sharded_block_float(dtype, dim, input_b_shard_shape, device, expect_error):
-    """A sharded BFLOAT8_B or BFLOAT4_B input_a or input_b is not supported for dims 2 and 3, but interleaved inputs
-    can give a sharded output, as the Memory Support section of the ttnn.indexed_fill docstring states."""
+def test_indexed_fill_sharded_block_float(dtype, dim, input_b_shard_shape, device):
+    """A sharded BFLOAT8_B or BFLOAT4_B input_a or input_b works for dims 2 and 3, and so does a sharded output."""
     shape_a = (4, 1, 64, 64)
     shape_b = list(shape_a)
     shape_b[dim] = 2
@@ -1202,21 +1240,20 @@ def test_indexed_fill_docstring_sharded_block_float(dtype, dim, input_b_shard_sh
     input_a = ttnn.from_torch(torch_a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
     input_b = ttnn.from_torch(torch_b, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
 
-    # The permute pads with a scalar that block floats can't hold (#67720). Once that is fixed, these two calls should
-    # succeed and be checked against the golden instead.
+    expected = golden_indexed_fill(ttnn.to_torch(input_a), ttnn.to_torch(input_b), torch.tensor([3, 0]), dim)
+
     sharded_a = ttnn.from_torch(torch_a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=sharded)
-    with expect_error(RuntimeError, "Cannot pack a scalar value"):
-        ttnn.indexed_fill(_batch_id(device, [3, 0]), sharded_a, input_b, dim=dim)
+    output = ttnn.indexed_fill(_batch_id(device, [3, 0]), sharded_a, input_b, dim=dim)
+    assert_exact(expected, ttnn.to_torch(output))
 
     sharded_b = ttnn.from_torch(
         torch_b, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=sharded_b_config
     )
-    with expect_error(RuntimeError, "Cannot pack a scalar value"):
-        ttnn.indexed_fill(_batch_id(device, [3, 0]), input_a, sharded_b, dim=dim)
+    output = ttnn.indexed_fill(_batch_id(device, [3, 0]), input_a, sharded_b, dim=dim)
+    assert_exact(expected, ttnn.to_torch(output))
 
     output = ttnn.indexed_fill(_batch_id(device, [3, 0]), input_a, input_b, dim=dim, memory_config=sharded)
     assert output.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
-    expected = golden_indexed_fill(ttnn.to_torch(input_a), ttnn.to_torch(input_b), torch.tensor([3, 0]), dim)
     assert_exact(expected, ttnn.to_torch(output))
 
 

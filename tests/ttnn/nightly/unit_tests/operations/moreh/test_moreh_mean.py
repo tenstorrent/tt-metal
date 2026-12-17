@@ -342,3 +342,29 @@ def test_moreh_mean_backward_keepdim_false_last_dims(
     assert actual.shape == expected.shape
     tolerance = 0.02 * expected.abs().max() + 0.02 * expected.abs()
     assert ((actual - expected).abs() <= tolerance).all()
+
+
+@pytest.mark.parametrize(
+    "input_shape, dim",
+    [([1, 2048, 32, 32], 1), ([1, 1, 32, 32 * 512], 3)],
+    ids=["nc", "w"],
+)
+def test_moreh_mean_fp32_dest_acc_keeps_running_sum_precision(device, input_shape, dim):
+    """With fp32_dest_acc_en the running sum over a long reduced dim stays in fp32: a bf16 sum stops absorbing
+    values in [1, 2) once it reaches 256, and a sum reloaded through Tf32 SrcA loses about 2^-11 per reload."""
+    torch.manual_seed(0)
+    torch_input = torch.rand(input_shape).add_(1.0).bfloat16()
+    expected = torch_input.to(torch.float64).mean(dim=dim, keepdim=True)
+    ttnn_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    def max_error(fp32_dest_acc_en):
+        config = ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=fp32_dest_acc_en
+        )
+        output = ttnn.operations.moreh.mean(ttnn_input, dim=dim, keepdim=True, compute_kernel_config=config)
+        return (ttnn.to_torch(output).to(torch.float64) - expected).abs().max().item()
+
+    fp32_error, default_error = max_error(True), max_error(False)
+    logger.info(f"max error: fp32_dest_acc_en={fp32_error:.3e}, off={default_error:.3e}")
+    assert fp32_error <= 2**-8  # half a bf16 step in [1, 2): only the output is rounded
+    assert fp32_error < default_error / 10
