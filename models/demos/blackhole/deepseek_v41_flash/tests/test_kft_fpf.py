@@ -101,7 +101,7 @@ def test_kft_fpf(mesh_device):
     torch.manual_seed(5)
     m = DSV41MHC(md, torch.randn(24, 4 * D) * 0.02, torch.randn(24) * 0.3, torch.tensor([0.4, 0.3, 0.5]))
     for T in (4, 8, 12, 16):
-        kft_fpf.target(m, T)  # resident buffers before anything else (as DSV41Decoder.__init__ does)
+        kft_fpf.target(m, T)  # the plans' weight uploads, outside any trace
     rep = ttnn.ReplicateTensorToMesh(md)
     up = lambda t: ttnn.from_torch(  # noqa: E731
         t.contiguous(),

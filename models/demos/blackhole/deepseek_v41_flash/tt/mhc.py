@@ -285,6 +285,8 @@ class DSV41MHC:
             wbf16=wbf,
             resident=res,
         )
+        if res is not None:
+            ttnn.deallocate(res)  # (enqueued: the front reads it before any later program can reuse the space)
         return ((pre, post, comb), h, rm) if emit_rm else ((pre, post, comb), h)
 
     def expand_front(self, y, residual, post, comb, pre_in, w, eps=1e-20, pool=None):

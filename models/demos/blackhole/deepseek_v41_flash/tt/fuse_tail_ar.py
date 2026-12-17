@@ -474,7 +474,7 @@ class FuseTailAR:
                 cb(TA_FOLD, TPC, 2048, bf),
                 cb(TA_MID, TPC, 2048, bf),
             ]
-        fpf = px.get("fpf")  # DSV41_KF_TAIL_FPF: (weights, S, NW, resident) of the next mHC front
+        fpf = px.get("fpf")  # DSV41_KF_TAIL_FPF: (weights, S, NW, L1 buffer) of the next mHC front
         pidx = {}
         if fpf is not None:
             from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
@@ -601,6 +601,10 @@ class FuseTailAR:
         assert T <= 24, T
         if fpf is not None and len(parts) != 1:
             fpf = None  # (T > 16: two programs; not prefetched)
+        if fpf is not None:
+            from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
+
+            fpf = tuple(fpf) + (kft_fpf.new_buffer(self.md, fpf[1], fpf[2]),)
         fio = [fpf[0], fpf[3]] if fpf is not None else []
         if tail is not None:
             # DSV41_KF_TAIL_TAILAR: ``part`` is written by the MoE tail inside this program (tail = the moe_tail inputs, see FusedTail)
@@ -625,9 +629,7 @@ class FuseTailAR:
         from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
 
         if fpf is not None:
-            kft_fpf.arm(self.md, fpf[0])
-        else:
-            kft_fpf.disarm(self.md)
+            kft_fpf.arm(self.md, fpf[0], fpf[3])
 
     # ------------------------------------------------------------------------------------------------
     @staticmethod
