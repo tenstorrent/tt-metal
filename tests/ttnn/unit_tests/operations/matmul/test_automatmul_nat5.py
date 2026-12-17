@@ -184,12 +184,14 @@ def test_nat5_in0_column_offset_refused(device):
 
 
 # --------------------------------------------------------------------------------------------- fp32 tiny tiles
-@pytest.mark.parametrize("tile, M", [((16, 32), 16), ((16, 32), 32), ((16, 32), 64), ((16, 32), 256),
-                                     ((8, 32), 8), ((8, 32), 32)])
+@pytest.mark.parametrize("tile, M", [((16, 32), 16), ((16, 32), 32), ((16, 32), 48), ((16, 32), 64), ((16, 32), 128),
+                                     ((16, 32), 256), ((8, 32), 8), ((8, 32), 16), ((8, 32), 32)])
 @pytest.mark.parametrize("odt", ["bf16", "fp32"])
 def test_nat5_fp32_tiny_tiles(device, tile, M, odt):
     """float32 activations in 16x32 / 8x32 tiles read as they are by the tiny-tile plans (no typecast); vs ttnn.matmul
-    (which takes the same tensor) and torch"""
+    (which takes the same tensor) and torch. Regression (NAT5, QB2 289362): the route before NAT5 typecast the input to
+    bf16 first and returned wrong data from M = 64 (16x32 tiles, 2048 x 2048: PCC 0.25), which no io test covered (the
+    tile tests use bf16, the dtype tests 32x32 tiles); every M here is checked against torch."""
     K, N = 1024, 1024
     w_t, w = ttw(device, K, N)
     try:

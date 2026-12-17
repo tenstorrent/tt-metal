@@ -9502,6 +9502,14 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
 - **float32 activations in 16x32 / 8x32 tiles** are read by the tiny-tile BANDS plans as they are (a Float32 in0 CB of
   th x 32 tiles, 2048 / 1024 B pages, already 64 B aligned); the bf16 typecast is gone. tt-metal reads them in place
   (reuse; 2D / 1D).
+- **Measured (QB2 qb2-120-p01t01, exabox 289362, tree 5ba104e9667; nat5_cmp.py ABBA, traced, us per call).** ROWS
+  bias 4096 x 2560 x 256 bf8 in place: native ROWS 71.59 (priced 71.44) vs the old routes ROWS + ttnn.add 81.86 and
+  fused 2D 78.49, tt-metal's best 110.84 (2D ibw 8; default 141.37): 0.646 of tt. fp32 16x32-tile activation, 2048 x
+  2048 bf8: M 16 native 11.39 vs typecast route 14.03 vs tt's best 15.80 (1D in0 ibw 8): 0.721; M 64 native 19.81 vs
+  tt 26.68: 0.743, and the old typecast route returned wrong data there (PCC 0.25: ttnn.typecast of fp32 16x32 tiles
+  on BH). in0_column_offset 1024 x 128 x 4096 bf16 (KDA-like, offset 12288): 2D 31.54 vs slice route 34.09. Race
+  (p_race.py, 100 k producer calls, both consumer NoCs, planted check 1): rows_bias, rows_bias (planner's own ROWS
+  pick), coff2d, coff1d, rows: 0 mismatches. io 610 passed, epi 118 passed.
 - **Fused activations: nothing left.** tt-metal's matmul fuses exactly GELU, GELU_TANH, TANH, SILU, RELU6, SIGMOID,
   HARDSIGMOID, HARDTANH, SELU, SOFTPLUS (+ RELU in the packer); any other program_config.fused_activation throws
   (get_activation_type), and ttnn.linear's activation= runs ttnn::unary_chain after the call unless core_grid is given.
