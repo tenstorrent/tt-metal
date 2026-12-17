@@ -77,7 +77,7 @@ alone: it reads only `@parametrize`. Values set inside the test body
 | Runtimes | perf omits a runtime functional emits (`NUM_FACES`, `NUM_BLOCKS`), or passes a different value |
 | Run types | perf measures a subset (for example only `PACK_ISOLATE`), or a `static_assert` forbids one |
 | INIT | a different init order, `PackMode`, tensor shape or literal (`num_faces = 4`) per run type; "prefill" work in isolate INIT |
-| Addresses | any run type uses the `PERF_ADDRESS` ring or hard-coded L1 addresses instead of `buffer_A` / `buffer_Res` |
+| Addresses | any run type uses hard-coded L1 addresses instead of `buffer_A` / `buffer_Res` |
 | Loop shape | isolates iterate differently from `L1_TO_L1`: other block sizes, `MAX_TILES_DEST` chunks instead of `NUM_BLOCKS × NUM_TILES_IN_BLOCK`, a hard-coded dst index |
 | Parameters | the kernel picks values by build kind, such as `#ifdef LLK_PROFILER` stand-in zeros |
 | Build kinds | normal and speed-of-light builds assign different semantic values to the same point, or distinct sweep points collapse to one generated build |
@@ -190,10 +190,26 @@ An explicitly named phase microbenchmark is the only exception and remains a
 separate published family, not the operation's perf coverage. Include
 `counters.h`, `perf.h` and `profiler.h`. Open the setup scope with
 `START_PERF_MEASURE("INIT")` and the repeated work with
-`START_PERF_MEASURE("TILE_LOOP")`, each ending with `PROFILER_SYNC()`. The
-macro opens the profiler zone and, in counter builds, the counter window; a
-bare `ZONE_SCOPED` loses the counters. Branch with
-`if constexpr (PERF_RUN_TYPE == ...)`.
+`START_PERF_MEASURE("TILE_LOOP")`. The macro opens the profiler zone and, in
+counter builds, the counter window; a bare `ZONE_SCOPED` loses the counters.
+Branch with `if constexpr (PERF_RUN_TYPE == ...)`.
+
+**Zone rules.** They apply to every zone the kernel opens, `UNINIT` included:
+- End every zone with `PROFILER_SYNC()`. A zone's end timestamp is read when
+  the RISC finishes issuing, not when the coprocessor finishes. Math and pack
+  mostly issue `SEMWAIT` and MOPs, so without the sync their queued work falls
+  out of the zone and into the next one: the zone reads low and the next
+  zone absorbs the backlog.
+- Run no op code outside a zone. Every init call goes in `INIT` or
+  `TILE_LOOP`, and every uninit call goes in `UNINIT`, mocked and idle
+  threads included. A harness stand-in for a preceding op is not op code
+  and stays outside the zones.
+- Open each zone on every thread in every run type, with the same name on
+  every thread. `L1_TO_L1` pairs unpack's zone start with pack's zone end.
+- Never leave a zone empty on every thread. Its `L1_TO_L1` then times only
+  skew, and it can come out negative, which the runner rejects. If a template
+  moves the uninit into `TILE_LOOP`, leave the last iteration's uninit in
+  `UNINIT`.
 
 **INIT.** One INIT sequence for every run type: the functional order, the
 functional `PackMode`, the same runtime values, and no prefill. An isolate
@@ -204,7 +220,7 @@ wait for it (see the architecture reference).
 
 **Buffers.** Every run type, `L1_TO_L1` included, reads `buffer_A` (and
 `buffer_B`) and writes `buffer_Res`, with the functional tile indexing. Do
-not use `PERF_ADDRESS` or hard-coded L1 addresses; they change the L1
+not use hard-coded L1 addresses or a wrapped tile ring; they change the L1
 traffic you measure.
 
 **Loop bodies.** Put each thread's per-block work in a helper (identical
@@ -249,8 +265,9 @@ the Quasar reference).
 - Idle branches are empty and fall through to `PROFILER_SYNC()`; no early
   `return` inside the zone. Keep the same `if constexpr` chain shape in every
   thread.
-- Uninit calls (`_llk_unpack_tilize_uninit_...`) go after the `TILE_LOOP`
-  zone, for every run type.
+- Uninit calls (`_llk_unpack_tilize_uninit_...`) go in an `UNINIT` zone
+  after `TILE_LOOP` (`ZONE_SCOPED("UNINIT")` ... `PROFILER_SYNC()`), on every
+  thread, for every run type. See the zone rules above.
 - Options such as tilize work in every run type. A `static_assert` that a
   feature is functional-only is drift.
 
@@ -359,6 +376,11 @@ relative to main. The hardware-free header gate fails on any drift. Bump only
 when the column set differs from main: if main already bumped the entry to
 the same columns, keep its version.
 
+A new column that sweeps more than one value changes every existing point's
+key. Declare the value the old rows ran in the entry's `column_defaults`
+(e.g. `{"vector_mode": "VectorMode.RC"}`): the perf gate fills it into a
+baseline that lacks the column, so the old points still match.
+
 To record a value the kernel does not read, use a `TemplateParameter` whose
 `convert_to_cpp` returns `""`. Never add it as a field of a runtime
 parameter: `write_runtimes_to_L1` serializes every runtime field, so the
@@ -421,6 +443,13 @@ paired-plus-phases example.
   when a new reader of the catalog is added.
 - Prove the rename changed nothing else: collected pytest ids per architecture
   before and after are identical except for the renamed token.
+- Merging one module into another (`perf_math_matmul` into `perf_matmul`): keep the
+  function names, delete the merged entry, map both old names to the survivor in
+  its `test_name_aliases`, and add the two split costs under the survivor. The
+  collected ids of each function must match apart from the module prefix.
+- A column that is a function of other key columns goes in the entry's
+  `derived_columns` and leaves the point key. Prove an older baseline still
+  matches: an old report against a new one has no new or missing points.
 
 ### Canonical axis names
 

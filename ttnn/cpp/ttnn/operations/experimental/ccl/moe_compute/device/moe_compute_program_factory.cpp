@@ -25,7 +25,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_constants.h>
 #include <tt-metalium/experimental/device.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -272,8 +272,10 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
     tt::tt_metal::ProgramDescriptor desc;
 
     // Alignment
-    const auto l1_alignment = tt::tt_metal::hal::get_l1_alignment();
-    const auto dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const auto device_properties =
+        tt::tt_metal::experimental::get_device_properties(*tensor_args.tilize_input_tensor.device());
+    const auto l1_alignment = device_properties.node_local_mem_alignment();
+    const auto dram_alignment = device_properties.dram_alignment();
 
     // Input tensors
     const ttnn::Tensor& tilize_input_tensor = tensor_args.tilize_input_tensor;
@@ -1014,15 +1016,15 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
         {"local_output", local_output ? 1u : 0u}};
 
     std::vector<uint32_t> tilize_compile_time_args = {};
-    tt::tt_metal::TensorAccessorArgs(tilize_input_tensor.buffer()).append_to(tilize_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(tilize_indices_tensor.buffer()).append_to(tilize_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(tilize_input_scores_tensor.buffer()).append_to(tilize_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(tilize_mapping_tensor.buffer()).append_to(tilize_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(tilize_per_expert_total_tokens_output_tensor.buffer())
+    tt::tt_metal::TensorAccessorArgs(tilize_input_tensor.mesh_tensor()).append_to(tilize_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(tilize_indices_tensor.mesh_tensor()).append_to(tilize_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(tilize_input_scores_tensor.mesh_tensor()).append_to(tilize_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(tilize_mapping_tensor.mesh_tensor()).append_to(tilize_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(tilize_per_expert_total_tokens_output_tensor.mesh_tensor())
         .append_to(tilize_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(tilize_expert_activation_output_tensor.buffer())
+    tt::tt_metal::TensorAccessorArgs(tilize_expert_activation_output_tensor.mesh_tensor())
         .append_to(tilize_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(tilize_e_t_output_tensor.buffer()).append_to(tilize_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(tilize_e_t_output_tensor.mesh_tensor()).append_to(tilize_compile_time_args);
 
     // kTilizeReaderKernelIdx, then kTilizeWriterKernelIdx.
     TT_FATAL(desc.kernels.size() == kTilizeReaderKernelIdx, "tilize reader kernel index drifted");
@@ -1214,13 +1216,13 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
         tilize_compute_runtime_args[0] = subtoken_size / tile_width_bytes;
 
         tt::tt_metal::KernelDescriptor::RTArgList tilize_data_rt;
-        tilize_data_rt.push_back(tilize_input_tensor.buffer());
-        tilize_data_rt.push_back(tilize_indices_tensor.buffer());
-        tilize_data_rt.push_back(tilize_input_scores_tensor.buffer());
-        tilize_data_rt.push_back(tilize_mapping_tensor.buffer());
-        tilize_data_rt.push_back(tilize_per_expert_total_tokens_output_tensor.buffer());
-        tilize_data_rt.push_back(tilize_expert_activation_output_tensor.buffer());
-        tilize_data_rt.push_back(tilize_e_t_output_tensor.buffer());
+        tilize_data_rt.push_back(tilize_input_tensor.mesh_tensor());
+        tilize_data_rt.push_back(tilize_indices_tensor.mesh_tensor());
+        tilize_data_rt.push_back(tilize_input_scores_tensor.mesh_tensor());
+        tilize_data_rt.push_back(tilize_mapping_tensor.mesh_tensor());
+        tilize_data_rt.push_back(tilize_per_expert_total_tokens_output_tensor.mesh_tensor());
+        tilize_data_rt.push_back(tilize_expert_activation_output_tensor.mesh_tensor());
+        tilize_data_rt.push_back(tilize_e_t_output_tensor.mesh_tensor());
         tilize_data_rt.append(std::vector<uint32_t>(tilize_runtime_args.begin() + 7, tilize_runtime_args.end()));
         desc.kernels[kTilizeReaderKernelIdx].emplace_runtime_args(tilize_cores[i], tilize_data_rt);
         desc.kernels[kTilizeWriterKernelIdx].emplace_runtime_args(tilize_cores[i], tilize_data_rt);
@@ -1237,15 +1239,15 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
 
     std::vector<uint32_t> matmul_compile_time_args;
     for (const auto& tensor : matmul_tensors) {
-        tt::tt_metal::TensorAccessorArgs(*tensor->buffer()).append_to(matmul_compile_time_args);
+        tt::tt_metal::TensorAccessorArgs(tensor->mesh_tensor()).append_to(matmul_compile_time_args);
     }
     if (local_output) {
         // LOCAL_OUTPUT: dm1 reads the e_t pages and writes the final output. Accessor args follow the
         // three matmul tensors; dm0 and compute stop after those. Addresses are Buffer* bindings below.
         TT_FATAL(
             tensor_return_value.size() == 6, "path=SingleCluster expects 6 output tensors, got {}", tensor_return_value.size());
-        tt::tt_metal::TensorAccessorArgs(*tilize_e_t_output_tensor.buffer()).append_to(matmul_compile_time_args);
-        tt::tt_metal::TensorAccessorArgs(*tensor_return_value[5].buffer()).append_to(matmul_compile_time_args);
+        tt::tt_metal::TensorAccessorArgs(tilize_e_t_output_tensor.mesh_tensor()).append_to(matmul_compile_time_args);
+        tt::tt_metal::TensorAccessorArgs(tensor_return_value[5].mesh_tensor()).append_to(matmul_compile_time_args);
     }
 
     // parameters for writing to output shards
@@ -1581,14 +1583,14 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
         tt::tt_metal::KernelDescriptor::RTArgList matmul_rt;
         matmul_rt.push_back(matmul_runtime_args[0]);
         matmul_rt.push_back(matmul_runtime_args[1]);
-        matmul_rt.push_back(matmul_w0_w1_tensor.buffer());
-        matmul_rt.push_back(matmul_w2_tensor.buffer());
-        matmul_rt.push_back(tilize_output_tensor.buffer());
+        matmul_rt.push_back(matmul_w0_w1_tensor.mesh_tensor());
+        matmul_rt.push_back(matmul_w2_tensor.mesh_tensor());
+        matmul_rt.push_back(tilize_output_tensor.mesh_tensor());
         matmul_rt.append(std::vector<uint32_t>(matmul_runtime_args.begin() + 5, matmul_runtime_args.end()));
         if (local_output) {
             // Final output and e_t addresses trail the bank table. Buffer* bindings are patched on a cache hit.
-            matmul_rt.push_back(tensor_return_value[5].buffer());
-            matmul_rt.push_back(tilize_e_t_output_tensor.buffer());
+            matmul_rt.push_back(tensor_return_value[5].mesh_tensor());
+            matmul_rt.push_back(tilize_e_t_output_tensor.mesh_tensor());
         }
         desc.kernels[kMatmulDm0KernelIdx].emplace_runtime_args(core, matmul_rt);
         desc.kernels[kMatmulDm1KernelIdx].emplace_runtime_args(core, matmul_rt);

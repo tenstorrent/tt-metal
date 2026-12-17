@@ -52,6 +52,22 @@ comparison.
   zones (`counters.h`: the profiler zone plus, in counter builds, the counter
   window);
   `KERNEL` is the zone `trisc.cpp` wraps around every profiler build.
+- `UNINIT` (e.g. `fast_tilize_bh_test.cpp`, `fast_untilize_test.cpp`) is a
+  bare `ZONE_SCOPED` zone with no entry rendezvous: it is listed in
+  `NON_RENDEZVOUS_MARKERS` (`helpers/perf/schema.py`), or the cross-thread
+  overlap check fails. `L1_TO_L1` pairs unpack's zone start with pack's zone
+  end, so a zone that only one thread fills is still opened, empty, on every
+  thread. Its `L1_TO_L1` value then spans thread skew; when the module sweeps
+  the isolates, read the filling thread's (`PACK_ISOLATE` for a pack uninit).
+  A zone empty on every thread times only skew and can report a negative
+  `L1_TO_L1`, which the runner rejects. End `UNINIT` with `PROFILER_SYNC()`
+  like every other zone; without the sync, the previous zone's undrained work
+  lands in `UNINIT`.
+- A zone added after `TILE_LOOP` can still move `TILE_LOOP`: its inlined code
+  sits ahead of the out-of-line loop bodies and shifts them. This can slow
+  `TILE_LOOP` down significantly even when its instructions are unchanged.
+  Diff the `TILE_LOOP` disassembly and measure on the device before adding a
+  zone to a pinned kernel.
 - The raw `<module>.csv` holds per-marker means. The `<module>.post.csv`
   divides the `mean(...)` and `std(...)` columns of `TILE_LOOP` rows by
   `loop_factor * tile_cnt`: cycles per staged tile. `INIT` and `KERNEL` rows
@@ -99,6 +115,14 @@ comparison.
   section-done traffic.
 - Compare like with like: architecture, build kind, `loop_factor`, marker,
   schema version, and report kind.
+- Cross-arch per-tile `TILE_LOOP` numbers compare directly only when both
+  modules use one `loop_factor`, because the loop's fixed cost is amortized
+  over `loop_factor x tile_cnt`. `perf_reduce` and `perf_reduce_quasar` share
+  Quasar's `PERF_LOOP_FACTOR_QUASAR` (32, `helpers/llk_params.py`). Other pairs still
+  differ (`perf_unpack_tilize` 256, `perf_pack_untilize` 64, the WH/BH SFPU
+  modules 16, against 32 on Quasar), so check the factor before comparing.
+  Changing a module's value moves every published number and needs a baseline
+  re-pin.
 - A comparison with few or no matched points is inconclusive
   (`perf-regression-check`, "Interpreting results").
 
@@ -119,10 +143,16 @@ missing `tile_cnt` with 1, so their `TILE_LOOP` rows are divided by
 
 Differences that matter when comparing architectures:
 
-- The same matmul name carries three formulas: WH/BH `perf_matmul` and Quasar
-  count `rt * ct * kt`, `perf_math_matmul` multiplies by `num_blocks`, and
-  `perf_matmul_custom` counts only the output tiles `rt * ct`. A per-tile
-  cycle count from one is not comparable with another.
+- `matmul_tile_count(rt, ct, kt, num_blocks)` (`helpers/matmul_sweep.py`) is the
+  divisor of WH/BH `perf_matmul` and Quasar matmul; `num_blocks` is 1 outside the
+  dest hand-off rows. `perf_matmul_custom` keeps the output tile count
+  (`rt * ct`): its pack loop runs `TILE_CNT` times into `buffer_Res`, so `rt * ct * kt`
+  packs `kt` times the result tiles and the L1_TO_L1 cycles grow with K. Before
+  changing a divisor, grep the kernel for `TILE_CNT` and run the changed module
+  against its baseline.
+  `custom_mm` (`ct * kt`),
+  `compressed_custom_mm` (output tiles, so K cost stays visible) and the SDPA
+  ones (`ct`) count their own: check before comparing.
 - Binary SFPU kernels count operand tiles, not result tiles, so per-tile
   cycles are about half a result tile.
 - `tile_cnt` is not always operand A: `perf_sdpa_weighted_reduce` counts the

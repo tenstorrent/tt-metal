@@ -11,7 +11,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_constants.h>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 #include "ttnn/operations/experimental/deepseek_prefill/per_token_cast_to_fp8/per_token_cast_to_fp8.hpp"
 
@@ -30,6 +30,8 @@
 namespace ttnn::experimental::prim::per_token_cast_back {
 
 namespace fp8 = ttnn::operations::experimental::deepseek_prefill::per_token_cast_to_fp8;
+
+static_assert(fp8::BLOCK_W == 128, "per_token_cast_back kernels hard-code a 128-wide block (width >> 7)");
 
 namespace {
 
@@ -237,7 +239,8 @@ PerTokenCastBackProgramFactory::cached_program_t PerTokenCastBackProgramFactory:
 
         // cb_loop_count: reader -> compute mailbox for the device-computed num_blocks (see read_tile_value).
         // one uint32 (num_blocks), rounded up to the L1 alignment
-        const uint32_t loop_count_page_bytes = tt::align(sizeof(uint32_t), hal::get_l1_alignment());
+        const uint32_t loop_count_page_bytes = tt::align(
+            sizeof(uint32_t), tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment());
         CircularBufferConfig cb_loop_count_cfg =
             CircularBufferConfig(loop_count_page_bytes, {{cb_loop_count_idx, fp32_df}})
                 .set_page_size(cb_loop_count_idx, loop_count_page_bytes);
@@ -406,10 +409,6 @@ PerTokenCastBackProgramFactory::cached_program_t PerTokenCastBackProgramFactory:
                 rows_for_core_from_split(core, core_range_set_1, core_range_set_2, rows_per_core_g1, rows_per_core_g2);
             const uint32_t total_scale_blocks = rows_for_core * scale_blocks_per_row;
             const uint32_t num_blocks = tt::div_up(total_scale_blocks, tile_h);  // last block may be partial
-
-            TT_FATAL(
-                num_blocks == tt::div_up(rows_for_core * scale_blocks_per_row, tile_h),
-                "per_token_cast_back: num_blocks invariant violated on a core");
 
             // Pass num_blocks to the (unchanged) compute as (num_tile_rows = num_blocks, num_col_blocks
             // = 1) so its for-tr/for-c loop runs exactly num_blocks times.
