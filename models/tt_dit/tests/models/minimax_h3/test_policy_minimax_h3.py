@@ -953,11 +953,14 @@ def test_the_lcm_step_runs_on_the_device_by_default_only_for_the_listed_erosmax_
     ):
         assert not policy.lcm_device_step(other_env, *other), other
         assert policy.lcm_device_step({**other_env, policy.LCM_DEVICE_STEP_ENV: "1"}, *other), other
-    # A first pass at a named size (`MINIMAX_H3_LOWRES_SIZE`) was not judged either: no table lists a job there.
+    # A first pass at a named size (`MINIMAX_H3_LOWRES_SIZE`) was not judged either: no table of judged jobs lists
+    # a job there.
     named = {**env, policy.LOWRES_SIZE_ENV: "736x416"}
     assert not policy.lcm_device_step(named, eros, both, (8, 8, 3), size, ten)
     assert policy.lcm_device_step({**named, policy.LCM_DEVICE_STEP_ENV: "1"}, eros, both, (8, 8, 3), size, ten)
     assert policy.lcm_device_step({**named, policy.LCM_DEVICE_STEP_ENV: "1"}, eros, both, (0, 8, 0), size, ten)
+    # The refine pass's sound is not a judged default of the first pass: its table lists the recipe at any size.
+    assert policy.refine_sound_listed(named, eros, (8, 8, 3))
 
 
 def test_refine_steps_is_zero_unless_the_switch_names_a_count(expect_error):

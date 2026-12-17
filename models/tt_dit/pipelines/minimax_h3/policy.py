@@ -231,8 +231,10 @@ PROMPT_KEYFRAMES_ENV = "MINIMAX_H3_PROMPT_KEYFRAMES"
 LOWRES_SCALE_ENV = "MINIMAX_H3_LOWRES_SCALE"
 #: `MINIMAX_H3_LOWRES_SIZE=<width>x<height>`: the low-res first stage's size in px, each axis on its own, in place of
 #: `MINIMAX_H3_LOWRES_SCALE` (`736x416` is the 10Eros-Max card's 0.3 MP first pass of a 1344x768 clip). Read per
-#: request, only with `MINIMAX_H3_LOWRES_STEPS`. Unset, the scale gives the size. No table here lists a job at a
-#: named size (`_lists`): such a request names what it wants of them (`MINIMAX_H3_LCM_DEVICE_STEP=1`).
+#: request, only with `MINIMAX_H3_LOWRES_STEPS`. Unset, the scale gives the size. No table of judged jobs lists a job
+#: at a named size (`_lists`): such a request names what it wants of them (`MINIMAX_H3_LCM_DEVICE_STEP=1`).
+#: `REFINE_SOUND_ON` still does: the refine pass runs at full size whatever the first pass's size, and its sound is
+#: the sound after the second pass of the authors' code (`MINIMAX_H3_REFINE_SOUND=off` drops it).
 LOWRES_SIZE_ENV = "MINIMAX_H3_LOWRES_SIZE"
 #: `MINIMAX_H3_LOWRES_UPSCALE`: how the low-res stage's latent is upscaled, `bicubic` or `trilinear`. Unset, a stage
 #: that ran every forward of the schedule (a refine pass follows it) hands off bicubic, any other trilinear.
