@@ -5,18 +5,56 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 #include "ckernel.h"
-#include "ckernel_code_sequence.h"
 #include "ckernel_defs.h"
 #include "ckernel_globals.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
 #include "cmath_common.h"
+#include "hal/cfg.h"
+#include "hal/fpu.h"
+#include "hal/mop.h"
+#include "hal/nop.h"
+#include "hal/replay.h"
+#include "hal/sync.h"
+#include "hal/tensix_counters.h"
+#include "hal_lib/code_sequence.h"
+#include "llk_assert.h"
+#include "llk_math_common.h"
 
 using namespace ckernel;
 using namespace ckernel::math;
+
+namespace hal_lib
+{
+
+// addr_mod_dest_t::val() masks a signed increment to the 10-bit field.
+constexpr std::uint32_t face_compressed_dest_incr(const std::int32_t incr)
+{
+    return static_cast<std::uint32_t>(incr) & 0x3FF;
+}
+
+// A Template 0 run handle for the decode tables.
+constexpr std::uint32_t math_face_compressed_mop(const std::uint32_t count, const std::uint32_t mask)
+{
+    return hal::mop::Runner<hal::mop::MopTemplate::Template0> {.count = count, .mask = mask}.operation();
+}
+
+// Clear SrcB and reset the SrcA, SrcB and Dest counters.
+inline constexpr hal::Operation face_compressed_clr_b =
+    hal::counters::rwc::MathCounter {
+        .src_a = hal::counters::rwc::Set(0),
+        .src_b = hal::counters::rwc::Set(0),
+        .dest  = hal::counters::rwc::Set(0),
+        .flip  = hal::counters::rwc::Src::B,
+    }
+        .operation();
+
+} // namespace hal_lib
 
 // Dest rows from a face's accumulation to its split partial: consecutive MVMULs land in different rows so
 // the FPU does not stall on the read-after-write. A CT == 1 tile is two faces wide, so dest ends up holding
@@ -49,18 +87,18 @@ constexpr std::uint32_t _llk_math_face_compressed_mm_replay_slot_ = ckernel::REP
 //   midRevB fragments -- {n,N}{r,R}{n,N} less nrn and nrN, which the MOP issues directly. They pack as
 //   Nrn at 2, nRn at 4, nRN at 6, NrN at 8, NRN at 10, NRn at 12, and nr at 14.
 constexpr auto _llk_math_face_compressed_mm_multi_seq_ =
-    ckernel::code_seq::make_sequence<_llk_math_face_compressed_mm_replay_base_, _llk_math_face_compressed_mm_replay_slot_>("niNinINIncNcnCNC");
+    hal_lib::code_seq::make_sequence<_llk_math_face_compressed_mm_replay_base_, _llk_math_face_compressed_mm_replay_slot_>("niNinINIncNcnCNC");
 constexpr auto _llk_math_face_compressed_mm_one_seq_ =
-    ckernel::code_seq::make_sequence<_llk_math_face_compressed_mm_replay_base_, _llk_math_face_compressed_mm_replay_slot_>("ICNrnRnRNrNRNRnr");
+    hal_lib::code_seq::make_sequence<_llk_math_face_compressed_mm_replay_base_, _llk_math_face_compressed_mm_replay_slot_>("ICNrnRnRNrNRNRnr");
 
-constexpr auto _llk_math_face_compressed_mm_even_l1_table_ = ckernel::code_seq::make_table<_llk_math_face_compressed_mm_multi_seq_, 64>(
+constexpr auto _llk_math_face_compressed_mm_even_l1_table_ = hal_lib::code_seq::make_table<_llk_math_face_compressed_mm_multi_seq_, 64>(
     [](const std::uint32_t m) -> std::uint32_t
     {
         const std::uint32_t faces123 = (m >> 2) & 0b111;
-        return TT_OP_MOP(p_mop::MASK_LOOP, 2, faces123); // nnn case encoded in the mop
+        return hal_lib::math_face_compressed_mop(3 /*count*/, faces123); // nnn case encoded in the mop
     });
 
-constexpr auto _llk_math_face_compressed_mm_even_l2_table_ = ckernel::code_seq::make_table<_llk_math_face_compressed_mm_multi_seq_, 64>(
+constexpr auto _llk_math_face_compressed_mm_even_l2_table_ = hal_lib::code_seq::make_table<_llk_math_face_compressed_mm_multi_seq_, 64>(
     [](const std::uint32_t m, auto /* find */, auto case_encode) -> std::uint32_t
     {
         const std::uint32_t hdr   = m & 0b11;
@@ -74,11 +112,11 @@ constexpr auto _llk_math_face_compressed_mm_even_l2_table_ = ckernel::code_seq::
             case 0b10:
                 return case_encode("c", face4); // endClrB
             default:
-                return TT_OP_NOP; // invalid hdr
+                return hal::nop::thread_operation(); // invalid hdr
         }
     });
 
-constexpr auto _llk_math_face_compressed_mm_odd_l1_table_ = ckernel::code_seq::make_table<_llk_math_face_compressed_mm_multi_seq_, 64>(
+constexpr auto _llk_math_face_compressed_mm_odd_l1_table_ = hal_lib::code_seq::make_table<_llk_math_face_compressed_mm_multi_seq_, 64>(
     [](const std::uint32_t m, auto /* find */, auto case_encode) -> std::uint32_t
     {
         const std::uint32_t hdr      = m & 0b11;
@@ -87,19 +125,19 @@ constexpr auto _llk_math_face_compressed_mm_odd_l1_table_ = ckernel::code_seq::m
         switch (hdr)
         {
             case 0b00:
-                return TT_OP_MOP(p_mop::MASK_LOOP, 2, faces123); // noB
+                return hal_lib::math_face_compressed_mop(3 /*count*/, faces123); // noB
             case 0b01:
                 return case_encode("ni", faces12); // midIncB only two faces in this case
             case 0b10:
-                return TT_OP_MOP(p_mop::MASK_LOOP, 2, faces123); // endIncB
+                return hal_lib::math_face_compressed_mop(3 /*count*/, faces123); // endIncB
             case 0b11:
-                return TT_OP_MOP(p_mop::MASK_LOOP, 2, faces123); // endClrB
+                return hal_lib::math_face_compressed_mop(3 /*count*/, faces123); // endClrB
             default:
                 return 0;
         }
     });
 
-constexpr auto _llk_math_face_compressed_mm_odd_l2_table_ = ckernel::code_seq::make_table<_llk_math_face_compressed_mm_multi_seq_, 64>(
+constexpr auto _llk_math_face_compressed_mm_odd_l2_table_ = hal_lib::code_seq::make_table<_llk_math_face_compressed_mm_multi_seq_, 64>(
     [](const std::uint32_t m, auto /* find */, auto case_encode) -> std::uint32_t
     {
         const std::uint32_t hdr     = m & 0b11;
@@ -110,7 +148,7 @@ constexpr auto _llk_math_face_compressed_mm_odd_l2_table_ = ckernel::code_seq::m
             case 0b00:
                 return case_encode("n", face4); // noB
             case 0b01:
-                return TT_OP_MOP(p_mop::MASK_LOOP, 1, faces34); // midIncB the mop walks two faces
+                return hal_lib::math_face_compressed_mop(2 /*count*/, faces34); // midIncB the mop walks two faces
             case 0b10:
                 return case_encode("i", face4); // endIncB
             case 0b11:
@@ -120,22 +158,22 @@ constexpr auto _llk_math_face_compressed_mm_odd_l2_table_ = ckernel::code_seq::m
         }
     });
 
-constexpr auto _llk_math_face_compressed_mm_one_l1_table_ = ckernel::code_seq::make_table<_llk_math_face_compressed_mm_one_seq_, 64>(
+constexpr auto _llk_math_face_compressed_mm_one_l1_table_ = hal_lib::code_seq::make_table<_llk_math_face_compressed_mm_one_seq_, 64>(
     [](const std::uint32_t m, auto /* find */, auto case_encode) -> std::uint32_t
     {
         const std::uint32_t faces123 = (m >> 2) & 0b111;
         switch (faces123)
         {
             case 0b000:
-                return TT_OP_MOP(p_mop::MASK_LOOP, 0, 0); // "nrn" encoded in the mop
+                return hal_lib::math_face_compressed_mop(1 /*count*/, 0 /*mask*/); // "nrn" encoded in the mop
             case 0b100:
-                return TT_OP_MOP(p_mop::MASK_LOOP, 0, 1); // "nrN" encoded in the mop
+                return hal_lib::math_face_compressed_mop(1 /*count*/, 1 /*mask*/); // "nrN" encoded in the mop
             default:
                 return case_encode("nrn", faces123); // always midRevB
         }
     });
 
-constexpr auto _llk_math_face_compressed_mm_one_l2_table_ = ckernel::code_seq::make_table<_llk_math_face_compressed_mm_one_seq_, 64>(
+constexpr auto _llk_math_face_compressed_mm_one_l2_table_ = hal_lib::code_seq::make_table<_llk_math_face_compressed_mm_one_seq_, 64>(
     [](const std::uint32_t m, auto find) -> std::uint32_t
     {
         const std::uint32_t hdr   = m & 0b11;
@@ -143,86 +181,66 @@ constexpr auto _llk_math_face_compressed_mm_one_l2_table_ = ckernel::code_seq::m
         switch ((hdr << 1) | face4)
         {
             case 0b000:
-                return TT_OP_ADDRMOD_ONLY(ADDR_MOD_1); // endIncB zero face4 (i)
+                return TT_OP_ADDRMOD_ONLY(ADDR_MOD_1); // endIncB zero face4 (i); SFPLOAD, kept as production
             case 0b001:
                 return find("I"); // endIncB data face4 (I)
             case 0b010:
-                return TT_OP_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD); // endClrB zero face4 (c)
+                return hal_lib::face_compressed_clr_b; // endClrB zero face4 (c)
             case 0b011:
                 return find("C"); // endClrB data face4 (C)
             default:
-                return TT_OP_NOP; // invalid hdr
+                return hal::nop::thread_operation(); // invalid hdr
         }
     });
 
 /**
  * @brief Program the five address modifiers the code sequence moves the sources and dest with.
  *
- * Every instruction in the sequence names one of these, and it decides what moves afterwards: ADDR_MOD_0
- * holds both sources and advances dest one face, ADDR_MOD_1 and ADDR_MOD_3 step SrcB to the next activation
- * row block, ADDR_MOD_2 clears the SrcB and dest counters, and ADDR_MOD_4 walks SrcB onto the partial that
+ * Every instruction in the sequence names one of these, and it decides what moves afterwards: hal::AddressModifier::AddrMod0
+ * holds both sources and advances dest one face, hal::AddressModifier::AddrMod1 and hal::AddressModifier::AddrMod3 step SrcB to the next activation
+ * row block, hal::AddressModifier::AddrMod2 clears the SrcB and dest counters, and hal::AddressModifier::AddrMod4 walks SrcB onto the partial that
  * finalize merges.
  *
- * @param face_r_dim: Activation rows per face, 1 or 8. This is the SrcB increment, so ADDR_MOD_1 and
- *                    ADDR_MOD_3 are programmed from one of two compile-time arms.
+ * @param face_r_dim: Activation rows per face, 1 or 8. This is the SrcB increment, so hal::AddressModifier::AddrMod1 and
+ *                    hal::AddressModifier::AddrMod3 are programmed from one of two compile-time arms.
  * @note Called from @ref _llk_math_face_compressed_mm_init_ rather than directly.
  */
 inline void _llk_math_face_compressed_mm_addrmod_config_(const std::uint32_t face_r_dim)
 {
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 0, .cr = 0},
-        .srcb = {.incr = 0, .clr = 0, .cr = 0},
-        .dest = {.incr = 16, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_0); // noB: hold both sources, advance dest by one face
+    namespace addr_mod               = hal_lib::addr_mod;
+    constexpr std::uint32_t rev_dest = hal_lib::face_compressed_dest_incr(-_llk_math_face_compressed_mm_split_acc_partial_rows_);
 
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 0, .cr = 0},
-        .srcb = {.incr = 0, .clr = 1, .cr = 0},
-        .dest = {.incr = 0, .clr = 1, .cr = 0},
-    }
-        .set(ADDR_MOD_2); // clrB: reset the SrcB and dest counters
+    // noB: hold both sources, advance dest by one face
+    constexpr addr_mod::Math next_dest_face {.dest = {.incr = 16}};
+    addr_mod::set<hal::AddressModifier::AddrMod0, next_dest_face>();
 
-    // One arm per M value: set() lowers to TTI_SETC16, so every addrmod field must be a compile-time constant.
+    // clrB: reset the SrcB and dest counters
+    constexpr addr_mod::Math reset_srcb_dest {.srcb = {.clr = 1}, .dest = {.clr = 1}};
+    addr_mod::set<hal::AddressModifier::AddrMod2, reset_srcb_dest>();
+
+    // One arm per M value: every addrmod field must be a compile-time constant for the immediate SETC16.
     if (face_r_dim == 1)
     {
-        addr_mod_t {
-            .srca = {.incr = 0, .clr = 0, .cr = 0},
-            .srcb = {.incr = 1, .clr = 0, .cr = 0},
-            .dest = {.incr = 0, .clr = 1, .cr = 0},
-        }
-            .set(ADDR_MOD_1); // incB: advance SrcB one activation row block, reset dest to the beginning
-
-        addr_mod_t {
-            .srca = {.incr = 0, .clr = 0, .cr = 0},
-            .srcb = {.incr = 1, .clr = 0, .cr = 0},
-            .dest = {.incr = -_llk_math_face_compressed_mm_split_acc_partial_rows_, .clr = 0, .cr = 0},
-        }
-            .set(ADDR_MOD_3); // revB: advance SrcB one activation row block, rewind dest to the other partial
+        // incB: advance SrcB one activation row block, reset dest to the beginning
+        constexpr addr_mod::Math next_srcb_block_reset_dest {.srcb = {.incr = 1}, .dest = {.clr = 1}};
+        addr_mod::set<hal::AddressModifier::AddrMod1, next_srcb_block_reset_dest>();
+        // revB: advance SrcB one activation row block, rewind dest to the other partial
+        constexpr addr_mod::Math next_srcb_block_rewind_dest {.srcb = {.incr = 1}, .dest = {.incr = rev_dest}};
+        addr_mod::set<hal::AddressModifier::AddrMod3, next_srcb_block_rewind_dest>();
     }
     else
     {
-        addr_mod_t {
-            .srca = {.incr = 0, .clr = 0, .cr = 0},
-            .srcb = {.incr = 8, .clr = 0, .cr = 0},
-            .dest = {.incr = 0, .clr = 1, .cr = 0},
-        }
-            .set(ADDR_MOD_1); // incB: advance SrcB one activation row block, reset dest to the beginning
-
-        addr_mod_t {
-            .srca = {.incr = 0, .clr = 0, .cr = 0},
-            .srcb = {.incr = 8, .clr = 0, .cr = 0},
-            .dest = {.incr = -_llk_math_face_compressed_mm_split_acc_partial_rows_, .clr = 0, .cr = 0},
-        }
-            .set(ADDR_MOD_3); // revB: advance SrcB one activation row block, rewind dest to the other partial
+        // incB: advance SrcB one activation row block, reset dest to the beginning
+        constexpr addr_mod::Math next_srcb_block_reset_dest {.srcb = {.incr = 8}, .dest = {.clr = 1}};
+        addr_mod::set<hal::AddressModifier::AddrMod1, next_srcb_block_reset_dest>();
+        // revB: advance SrcB one activation row block, rewind dest to the other partial
+        constexpr addr_mod::Math next_srcb_block_rewind_dest {.srcb = {.incr = 8}, .dest = {.incr = rev_dest}};
+        addr_mod::set<hal::AddressModifier::AddrMod3, next_srcb_block_rewind_dest>();
     }
 
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 0, .cr = 0},
-        .srcb = {.incr = _llk_math_face_compressed_mm_split_acc_partial_rows_, .clr = 0, .cr = 0},
-        .dest = {.incr = 0, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_4); // finalize: advance SrcB onto the partial MOVD2B parked there, hold dest
+    // finalize: advance SrcB onto the partial MOVD2B parked there, hold dest
+    constexpr addr_mod::Math srcb_to_parked_partial {.srcb = {.incr = static_cast<std::uint32_t>(_llk_math_face_compressed_mm_split_acc_partial_rows_)}};
+    addr_mod::set<hal::AddressModifier::AddrMod4, srcb_to_parked_partial>();
 }
 
 /**
@@ -241,12 +259,15 @@ inline void _llk_math_face_compressed_mm_addrmod_config_(const std::uint32_t fac
 template <std::uint32_t ct_dim>
 inline void _llk_math_face_compressed_mm_mop_config_(const std::uint32_t face_r_dim)
 {
+    namespace fpu = hal::fpu;
+
     // MVMUL's instr_mod19 SrcB broadcast, using it for a single row reduces the SrcB alignment requirement from 8 to 1
-    const std::uint32_t mvmul_single_row = (face_r_dim == 1) ? 1 : 0;
+    const fpu::SrcBRowBroadcast mvmul_single_row = (face_r_dim == 1) ? fpu::SrcBRowBroadcast::Row : fpu::SrcBRowBroadcast::None;
 
     // One instruction per code-sequence character. Lower case means no data for this face, so it is
     // skipped: the counters advance via SFPLOAD or SETRWC without multiplying. Upper case multiplies it
     // in. The ADDR_MOD then picks what advances afterwards -- see _llk_math_face_compressed_mm_addrmod_config_.
+    // The MVMULs carry the runtime broadcast bit, so they go through the instruction buffer, as production's TT_MVMUL.
     auto instr_for_code = [mvmul_single_row](char code)
     {
         switch (code)
@@ -255,25 +276,41 @@ inline void _llk_math_face_compressed_mm_mop_config_(const std::uint32_t face_r_
                 TTI_ADDRMOD_ONLY(ADDR_MOD_0);
                 break; // skip, noB
             case 'N':
-                TT_MVMUL(p_setrwc::CLR_A, mvmul_single_row, ADDR_MOD_0, 0);
+                fpu::MatrixUnit.matmul(fpu::Matmul {
+                    .broadcast        = mvmul_single_row,
+                    .address_modifier = hal::AddressModifier::AddrMod0,
+                    .dest_row_offset  = 0,
+                    .release          = fpu::SourceRelease::SrcA});
                 break; // mul, noB
             case 'i':
                 TTI_ADDRMOD_ONLY(ADDR_MOD_1);
                 break; // skip, incB
             case 'I':
-                TT_MVMUL(p_setrwc::CLR_A, mvmul_single_row, ADDR_MOD_1, 0);
+                fpu::MatrixUnit.matmul(fpu::Matmul {
+                    .broadcast        = mvmul_single_row,
+                    .address_modifier = hal::AddressModifier::AddrMod1,
+                    .dest_row_offset  = 0,
+                    .release          = fpu::SourceRelease::SrcA});
                 break; // mul, incB
             case 'c':
-                TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD);
+                hal::run(hal_lib::face_compressed_clr_b);
                 break; // skip, clrB
             case 'C':
-                TT_MVMUL(p_setrwc::CLR_AB, mvmul_single_row, ADDR_MOD_2, 0);
+                fpu::MatrixUnit.matmul(fpu::Matmul {
+                    .broadcast        = mvmul_single_row,
+                    .address_modifier = hal::AddressModifier::AddrMod2,
+                    .dest_row_offset  = 0,
+                    .release          = fpu::SourceRelease::Both});
                 break; // mul, clrB
             case 'r':
                 TTI_ADDRMOD_ONLY(ADDR_MOD_3);
                 break; // skip, revB
             case 'R':
-                TT_MVMUL(p_setrwc::CLR_A, mvmul_single_row, ADDR_MOD_3, 0);
+                fpu::MatrixUnit.matmul(fpu::Matmul {
+                    .broadcast        = mvmul_single_row,
+                    .address_modifier = hal::AddressModifier::AddrMod3,
+                    .dest_row_offset  = 0,
+                    .release          = fpu::SourceRelease::SrcA});
                 break; // mul, revB
             default:
                 LLK_ASSERT(false, "Invalid code for math instruction");
@@ -303,18 +340,16 @@ inline void _llk_math_face_compressed_mm_mop_config_(const std::uint32_t face_r_
         op0m != 0 && op0M != 0 && op0s != 0 && op1s != 0 && op0S != 0 && op1S != 0,
         "face_compressed_mm (math): a MOP operand fragment is not a substring of the code sequence");
 
-    ckernel_unpack_template tmp = ckernel_unpack_template(
-        ct_dim == 1,               // unpackB    = only for CT==1
-        false,                     // unpackHalo = false
-        ct_dim == 1 ? op0s : op0m, // A
-        TT_OP_NOP,                 // A1    (unused)
-        TT_OP_NOP,                 // A2    (unused)
-        TT_OP_NOP,                 // A3    (unused)
-        ct_dim == 1 ? op0S : op0M, // skipA
-        op1s,                      // B     (only for CT==1)
-        op1S                       // skipB (only for CT==1)
-    );
-    tmp.program();
+    // ckernel_unpack_template(unpackB = ct_dim == 1, unpackHalo = false, A, A1-3 = NOP, skipA, B = op1s, skipB = op1S).
+    // The HAL leaves the words the expander does not read unwritten: InsnA1-3 always, InsnB/SkipB when ct_dim != 1.
+    if constexpr (ct_dim == 1)
+    {
+        hal::mop::program(hal::mop::foreach_mask_bit(hal::mop::if_clear(op0s, op1s), hal::mop::otherwise(op0S, op1S)));
+    }
+    else
+    {
+        hal::mop::program(hal::mop::foreach_mask_bit(hal::mop::if_clear(op0m), hal::mop::otherwise(op0M)));
+    }
 }
 
 /**
@@ -336,7 +371,8 @@ inline void _llk_math_face_compressed_mm_init_(const std::uint32_t face_r_dim)
     _llk_math_face_compressed_mm_addrmod_config_(face_r_dim);
     _llk_math_face_compressed_mm_mop_config_<ct_dim>(face_r_dim);
 
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    // math::reset_counters(p_setrwc::SET_ABD_F)
+    hal_lib::reset_counters_abd_f();
 }
 
 /**
@@ -392,7 +428,7 @@ inline void _llk_math_face_compressed_mm_(
     LLK_ASSERT(kt_dim >= 2 && kt_dim <= 256 && kt_dim % 2 == 0, "face_compressed_mm (math): kt_dim must be an even number in [2, 256]");
     LLK_ASSERT(face_r_dim == 1 || face_r_dim == 8, "face_compressed_mm (math): unsupported face_r_dim (expected 1 or 8)");
 
-    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+    hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
 
     // Geometry of the math meta section: one 6-bit meta per four faces, packed at its own width, so five
     // fit per word with two bits spare. The unpack index words share a bit between neighbours to fit six;
@@ -412,6 +448,8 @@ inline void _llk_math_face_compressed_mm_(
     constexpr const std::uint32_t* l1_table = tables[0];
     constexpr const std::uint32_t* l2_table = tables[1];
 
+    // HAL-GAP: the decode tables hold production's SFPLOAD (ADDRMOD_ONLY) word, which no HAL encoder builds, so they
+    // cannot be hal::Operation tables for hal::run; TT_INSN kept as production.
     for (std::uint32_t i = 0; i < full_iters; ++i)
     {
         std::uint32_t meta = meta_ptr[i];
@@ -436,7 +474,7 @@ inline void _llk_math_face_compressed_mm_(
     std::uint32_t meta = meta_ptr[full_iters];
     for (std::uint32_t i = 0; i < rem_iters; ++i)
     {
-        std::uint32_t idx0        = meta & meta_index_mask;
+        std::uint32_t idx0 = meta & meta_index_mask;
         TT_INSN(l1_table[idx0]);
         TT_INSN(l2_table[idx0]);
         meta >>= meta_stride_bits;
@@ -444,23 +482,44 @@ inline void _llk_math_face_compressed_mm_(
 
     if constexpr (ct_dim == 1 && finalize)
     {
-        // Merge each face's split partial into its accumulation.
-        constexpr std::int16_t partial = _llk_math_face_compressed_mm_split_acc_partial_rows_;
+        namespace sync = hal::sync;
+        namespace move = hal::move;
+        namespace fpu  = hal::fpu;
 
-        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCA_VLD | p_stall::SRCB_VLD); // wait for both operands
+        // Merge each face's split partial into its accumulation.
+        constexpr std::uint32_t partial = static_cast<std::uint32_t>(_llk_math_face_compressed_mm_split_acc_partial_rows_);
+
+        // wait for both operands
+        sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::MathIdle | sync::StallCondition::SrcAValid | sync::StallCondition::SrcBValid>();
         // Move both partials into SrcB, face 0 at row 0 and face 1 at row 8.
         // ADDR_MOD_0 advances dest by one face between the two, and ADDR_MOD_2 resets it afterwards.
-        TTI_MOVD2B(p_mov::DEST_NORM, 0, ADDR_MOD_0, p_movd2b::MOV_4_ROWS, partial);
-        TTI_MOVD2B(p_mov::DEST_NORM, partial, ADDR_MOD_2, p_movd2b::MOV_4_ROWS, partial);
+        hal::fpu::MatrixUnit.transfer<move::Transfer<move::Dst, move::SrcB> {
+            .from_row = partial, .to_row = 0, .number_of_rows = move::rows::Four, .address_modifier = hal::AddressModifier::AddrMod0}>();
+        hal::fpu::MatrixUnit.transfer<move::Transfer<move::Dst, move::SrcB> {
+            .from_row = partial, .to_row = partial, .number_of_rows = move::rows::Four, .address_modifier = hal::AddressModifier::AddrMod2}>();
         if (face_r_dim == 8)
         {
             // Rows 4-7 of each partial, walking the counters the same way as the pair above.
-            TTI_MOVD2B(p_mov::DEST_NORM, 4, ADDR_MOD_0, p_movd2b::MOV_4_ROWS, partial + 4);
-            TTI_MOVD2B(p_mov::DEST_NORM, partial + 4, ADDR_MOD_2, p_movd2b::MOV_4_ROWS, partial + 4);
+            hal::fpu::MatrixUnit.transfer<move::Transfer<move::Dst, move::SrcB> {
+                .from_row = partial + 4, .to_row = 4, .number_of_rows = move::rows::Four, .address_modifier = hal::AddressModifier::AddrMod0}>();
+            hal::fpu::MatrixUnit.transfer<move::Transfer<move::Dst, move::SrcB> {
+                .from_row = partial + 4, .to_row = partial + 4, .number_of_rows = move::rows::Four, .address_modifier = hal::AddressModifier::AddrMod2}>();
         }
         // Add each partial into its accumulation, at dest 0 and 16, with ADDR_MOD_4 stepping SrcB from the
         // first to the second in between.
-        TTI_ELWADD(p_elwise::CLR_NONE, p_elwise::DEST_ACCUM_EN, p_elwise::SRCB_NO_BCAST, ADDR_MOD_4, 0);
-        TTI_ELWADD(p_elwise::CLR_AB, p_elwise::DEST_ACCUM_EN, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 16);
+        fpu::MatrixUnit.eltwise<fpu::Eltwise {
+            .operation        = fpu::EltwiseOperation::Add,
+            .broadcast        = fpu::SrcBBroadcast::None,
+            .dest_write       = fpu::DestWriteMode::Accumulate,
+            .address_modifier = hal::AddressModifier::AddrMod4,
+            .dest_row_offset  = 0,
+            .release          = fpu::SourceRelease::None}>();
+        fpu::MatrixUnit.eltwise<fpu::Eltwise {
+            .operation        = fpu::EltwiseOperation::Add,
+            .broadcast        = fpu::SrcBBroadcast::None,
+            .dest_write       = fpu::DestWriteMode::Accumulate,
+            .address_modifier = hal::AddressModifier::AddrMod2,
+            .dest_row_offset  = 16,
+            .release          = fpu::SourceRelease::Both}>();
     }
 }
