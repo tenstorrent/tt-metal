@@ -428,11 +428,11 @@ BLOCK_US = {
     # 5k / 10k moe_head with mixed gate / up passes: local b06u08 (it matched b07u08 before them), mean of 2)
     "kimi_k3-xy4-10240": (1350.7, 357.6, 3163.6, 394.3),
     # (K3 packed 10k combine: the mean of three CI hosts, 2783 - 3059 us)
-    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1346.0, 379.7, 2957.4, 399.3),
+    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1346.0, 282.5, 2957.4, 399.3),
     "kimi_k3-xy4-2560": (374.9, 118.0, 2755.0, 127.0),
     "kimi_k3-xy4-5120": (650.3, 199.4, 2810.7, 216.4),
-    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 209.0, 2432.6, 219.0),
-    "kimi_k3_1-xy4-2560": (373.1, 115.4, 2308.5, 126.4),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 150.0, 2432.6, 219.0),
+    "kimi_k3_1-xy4-2560": (373.1, 78.9, 2308.5, 126.4),
     # (Mistral Large 4: midpoints of 14 runs on one 130 W Galaxy (14 kW class), 7 per 4x4 tray half,
     # 2026-12-11 (see BAND_MARGINS). Host-bound: routed_experts_combine read 1287.4 us on another Galaxy (2026-12-07)
     # and GLM-5.3's combine +8.4% between the same two hosts, with no MoE block change)
