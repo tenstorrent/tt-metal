@@ -1,7 +1,7 @@
 # Task 2031: room on yyz2-c21u08 /mnt/raid (target 230 GiB = 235,520 MiB free)
 
 State at 18:00 PST 12-16: **nothing removed on the box yet.** The ssh route to yyz2-c21u08 went down at about
-17:53 PST (`Connection refused` on the loopback forward, 4 tries over 7 minutes), before the dry check could run.
+17:55 PST (`Connection refused` on the loopback forward, 6 tries over 6 minutes), before the dry check could run.
 
 ## Part 1: does a lane job open the raw text encoder? (done, read only)
 
