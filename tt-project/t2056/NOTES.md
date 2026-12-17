@@ -1,5 +1,20 @@
 # Task 2056 notes (decode tile overlap 32 on Flash voice + picture, LightX2V h3-fast, HyperFlow)
 
+## State 2026-12-17 01:09 PST (run 8344, after its 7th compaction)
+- hf pair (lane job 435, 275 s): judge says pass-so-far, no deciding miss. Lines 1, 2 hold (own luma x srv: columns
+  1.007 / 1.009 / 1.021, rows 1.010 / 1.009 / 1.003; d widest step columns 1.224 / 1.339 / 1.481, rows 1.633 / 1.730 /
+  1.500, bar 2.48). Line 3 look HOLDS (nine seam pictures read, 2x and 8x contrast: no visible seam at the marked edge,
+  arms look the same). Line 10 look HOLDS (worst-s42/43/44.png at frames 175 / 108 / 180: no visible difference).
+  Lines 4-7 and 9 hold (numbers in the section below). Line 8 waits on `vbhf` (device VBench, detached; no rc at 01:07).
+  Seconds: decode 1.394 s at 64, 1.201 s at 32 (0.193 s); clip 20.314 against 20.138 s.
+- lx pair: chain `lane2056b` (tag lx-2) at its pre line since 01:01:54 PST, no rc at 01:07 (the lane broker runs it and
+  the vbhf job one after the other).
+- Flash CPU rescore `vbflashcpu`: SCORE_DONE 6 of 6 about 01:07 PST. Next: `cat read/flash/vb/*.log
+  read/flash/vbcpu/*.log > read/flash/vb.all`, `judge2056.py flash --vbench .../vb.all`, then the Flash decision of the
+  00:38 PST update ((a) VBench, (b) and (c) hold already).
+- Next after that: hf line 8 when vbhf.rc is 0 (cat read/hf/vb/*.log > vb.all; judge hf --vbench), ROWS notes,
+  lx readers when lane2056b.rc exists, b10 jobs for the models that pass, HANDOVER.md, result.json.
+
 ## State 2026-12-17 01:08 PST (run 8344, after its 5th compaction)
 
 - hf pair DONE on the lane: broker job 435 (yyz2-c21u08), exit 0, 275 s, 00:51-00:56 PST, 8 forwards, each arm a block,
