@@ -17,6 +17,12 @@ namespace ckernel::sfpu {
 constexpr int SILU_FP32_SHIFT = 49;
 constexpr float SILU_FP32_UNSCALE = __builtin_ldexpf(1.0f, -SILU_FP32_SHIFT);  // 2^-49
 constexpr float SILU_FP32_CLAMP = -122.0f;
+
+static_assert(
+    SILU_FP32_CLAMP * EXP_FP32_LOG2E + SILU_FP32_SHIFT + 127 > -0.5f &&
+        SILU_FP32_CLAMP * EXP_FP32_LOG2E + SILU_FP32_SHIFT + 127 < 0.5f,
+    "P must be 0 at the clamp");
+
 constexpr int SILU_BF16_SHIFT = 32;
 constexpr float SILU_BF16_SCALE = __builtin_ldexpf(1.0f, -SILU_BF16_SHIFT);  // 2^-32
 
@@ -43,7 +49,7 @@ sfpi_inline sfpi::vFloat _silu_exp2_(sfpi::vFloat xlog2, C0 c0, C1 c1f, C2 c2f) 
 // wherever silu(x) is one and 0 elsewhere.
 template <typename C0, typename C1, typename C2>
 sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x, C0 c0, C1 c1f, C2 c2f) {
-    sfpi::vFloat na = sfpi::setsgn(x, 1);  // -|x|
+    sfpi::vFloat na = sfpi::setsgn(x, 1 /*sgn*/);  // -|x|
     sfpi::vFloat xlog2 = na * sfpi::vConstFloatPrgm1 + (127.0f + SILU_BF16_SHIFT);
     sfpi::vFloat inv = SILU_BF16_SCALE;
     xlog2 = sfpi::max(xlog2, 0.0f);
@@ -86,7 +92,7 @@ sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x, C0 c0, C1 c1f, C2 c2f)
 // Moving them makes the kernel slower.
 template <typename H, typename L, typename P1>
 sfpi_inline sfpi::vFloat _sfpu_silu_fp32_(sfpi::vFloat x, H neg_ln2_hi, L neg_ln2_lo, P1 p1) {
-    sfpi::vFloat na = sfpi::setsgn(x, 1);
+    sfpi::vFloat na = sfpi::setsgn(x, 1 /*sgn*/);
     sfpi::vFloat nc = sfpi::max(na, SILU_FP32_CLAMP);
     sfpi::vFloat j = sfpi::vConstFloatPrgm1 * nc;
     sfpi::vFloat r = EXP_FP32_P0;
@@ -99,9 +105,9 @@ sfpi_inline sfpi::vFloat _sfpu_silu_fp32_(sfpi::vFloat x, H neg_ln2_hi, L neg_ln
     i = sfpi::as<sfpi::vInt>(sfpi::copysgn(sfpi::as<sfpi::vFloat>(i), j));
     sfpi::vInt e = i + (SILU_FP32_SHIFT + 127);
     r = r * f + p1;
-    r = r * f + 4.16695364e-2f;  // 0x1.555b5ap-5
-    r = r * f + 1.66664720e-1f;  // 0x1.555450p-3
-    r = r * f + 4.99999851e-1f;  // 0x1.fffff6p-2
+    r = r * f + EXP_FP32_C2;
+    r = r * f + EXP_FP32_C3;
+    r = r * f + EXP_FP32_C4;
     sfpi::vFloat p = sfpi::setexp(sfpi::vFloat(1.0f), e);
     r = r * f + 1.0f;
     sfpi::vFloat q = p * SILU_FP32_UNSCALE;
@@ -128,9 +134,10 @@ inline void calculate_silu() {
     // Each arm loads its constants once, before the loop, and keeps them in LRegs.
     // 1/ln2 is Prgm1 from silu_init. The bf16 arm keeps its three polynomial coefficients. The fp32 arm keeps
     // three of its constants. sfpi has eight LRegs and does not spill. A fourth constant makes the compile fail.
-    // Prgm2 is not an option: the MoE gate kernels rely on it surviving across silu calls.
+    // Prgm2 is not an option. The MoE gate topk kernels write LREG14 = Prgm2 between silu_init and the call to
+    // calculate_silu. A constant that silu_init puts there would be overwritten.
     HoistedIf<!is_fp32_dest_acc_en> c0 = EXP_21F_C0, c1 = SILU_C1F, c2 = SILU_C2F;
-    HoistedIf<is_fp32_dest_acc_en> neg_ln2_hi = EXP_FP32_NEG_LN2_HI, neg_ln2_lo = -1.42860677e-6f, p1 = EXP_FP32_P1;
+    HoistedIf<is_fp32_dest_acc_en> neg_ln2_hi = EXP_FP32_NEG_LN2_HI, neg_ln2_lo = EXP_FP32_NEG_LN2_LO, p1 = EXP_FP32_P1;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
