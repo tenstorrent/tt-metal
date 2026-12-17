@@ -744,6 +744,15 @@ class Magi2PreviewTransformer(Module):
             elif mlp.num_modality > 1:
                 for lin in (mlp.up_gate_proj, mlp.down_proj):
                     lin.keep_forward_layouts()
+            # made now, beside the weights, not by the first forward between its activations (there they split the
+            # free DRAM the refiner needs after the preview): the folded mHC projections and, for the row-split
+            # residual's single-modality attention, the gate's and output projection's gathered TP shards
+            # (MeshLayout.rows_full_mm, matmul_sum)
+            layer._phi_folded(layer.mhc_phi_fused_attn)
+            layer._phi_folded(layer.mhc_phi_fused_mlp)
+            if self.layout.tp > 1 and att.num_modality == 1:
+                self.layout.gathered_weight(att.linear_g.weight.data, 3)
+                self.layout.gathered_weight(att.linear_proj.weight.data, 2)
         ttnn.synchronize_device(self.layout.mesh_device)
 
     def set_low_precision(self) -> None:

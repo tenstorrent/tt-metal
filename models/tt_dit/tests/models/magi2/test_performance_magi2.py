@@ -700,7 +700,7 @@ def test_refiner_memory_after_preview(mesh_device):
     (long_text,) = pipe.encode_prompts([long_prompt])  # truncated to 7,000 tokens
     from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as tr
 
-    for chunks, name, txt in ((2, "2525 tokens", text), (4, "2525 tokens", text),
+    for chunks, name, txt in ((2, "2525 tokens", text), (2, f"{long_text.shape[0]} tokens", long_text),
                               (4, f"{long_text.shape[0]} tokens", long_text)):  # fmt: skip
         tr.ROW_CHUNKS = chunks
         name = f"{name}, {chunks} row chunks"
