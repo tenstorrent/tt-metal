@@ -7,7 +7,7 @@
 set -eo pipefail
 G=/home/smarton/fasth3/tt-metal; P=$G/tt-project; D=/home/smarton/fasth3/data/t1597
 BOX=f201; T=/home/smarton/fasth3-f201
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=60 -o ServerAliveInterval=30"
 RS=(nice -n 19 rsync -a --partial --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH")
 say() { echo "$(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }
 C=$(git -C $G rev-parse --verify "${1:-origin/ltx-rt}^{commit}")

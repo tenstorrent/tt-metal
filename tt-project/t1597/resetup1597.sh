@@ -6,7 +6,7 @@
 # Usage: ttp detach resetup1597 --idle-ok "waits on the route to f201, copies and downloads" -- tt-project/t1597/resetup1597.sh
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; BOX=f201; T=/home/smarton/fasth3-f201
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=60"
 say() { echo "$(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }
 W0=$(date +%s); try=0; last=
 while :; do

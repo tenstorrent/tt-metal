@@ -11,7 +11,7 @@ D=/home/smarton/fasth3/data/t1597; S=$D/stage
 BOX=f201; T=/home/smarton/fasth3-f201; H3=/home/smarton/models/minimax-h3
 B0=/home/smarton/fasth3/data/builds/f1d42f712847; TIP=ba296b215de653fbed0076d0a75e3e1915e176db
 UP=/home/smarton/fasth3/data/t1106/ref/upscaler.safetensors
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=60 -o ServerAliveInterval=30"
 RS=(nice -n 19 rsync -a --partial --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH")
 ME=$P/t1597/stage1597.sh
 say() { echo "$(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }

@@ -18,7 +18,7 @@
 # Anything unreadable is BUSY. Read-only: it sends no job and writes nothing on the box. The parse function is
 # t1598's (gate1598.sh).
 set -uo pipefail
-P=/home/smarton/fasth3/tt-metal/tt-project; BOX=f201; SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
+P=/home/smarton/fasth3/tt-metal/tt-project; BOX=f201; SSH="ssh -o BatchMode=yes -o ConnectTimeout=60"
 IDLE=/home/sulphur/ltx-server/deploy/host/ltx-idle-check
 MODE=${1:?parse or check}
 

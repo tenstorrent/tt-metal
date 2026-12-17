@@ -10,7 +10,7 @@
 # Exit: 0 DONE; 3 the tags ran out while jobs kept stopping; 5 a sent job left no RESULT; 6 submit refused; 7 FAILED; 75 no window.
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; S=$P/t1599/send1599.sh; BOX=om-f3-gbh02; T=/mnt/sulphur/fasth3
-D=/home/smarton/fasth3/data/t1599; SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
+D=/home/smarton/fasth3/data/t1599; SSH="ssh -o BatchMode=yes -o ConnectTimeout=60"
 FIRST=${1:?first tag number}; LAST=${2:?last tag number}; LABEL=${3:-flashon-f302}; MORE=${4:-build.env}
 END=$(($(date +%s) + ${CHAIN_MAX_S:-10800}))
 say() { echo "chain1599 $(TZ=America/Toronto date '+%H:%M:%S EST'): $*"; }

@@ -14,7 +14,7 @@ set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; BOX=om-f3-gbh02; D=/home/smarton/fasth3/data/t1599
 PLAN=${SEND1599_PLAN:-wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44}; CLIP=ex4s-n243-f6-e-s44   # SEND1599_PLAN: a task's own plan (task 1713: three seeds)
 case $PLAN in ''|*[!a-z0-9,-]*) echo "send1599: plan: tokens of a-z, 0-9 and -, joined by commas"; exit 2 ;; esac
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=60"
 [ -s $P/t1599/LANE ] || { echo "send1599: no tt-project/t1599/LANE (the folder from sulphur's answer): no lane yet"; exit 75; }
 T=$(head -n 1 $P/t1599/LANE)
 case $T in *[!A-Za-z0-9_./-]*|*..*) echo "send1599: LANE unreadable"; exit 2 ;; /*) ;; *) echo "send1599: LANE unreadable"; exit 2 ;; esac
@@ -59,7 +59,7 @@ after)
 rows)
   L=${2:?label}; case $L in *[!a-z0-9-]*) echo "label"; exit 2 ;; esac
   mkdir -p $D/out/$L
-  $P/harness/bin/ttp lock --shared $BOX -- scp -q -o BatchMode=yes -o ConnectTimeout=15 $BOX:$T/out/$L/$L-$CLIP.json $D/out/$L/ || { echo "ROWS_NO: no record of $L on the box"; exit 3; }
+  $P/harness/bin/ttp lock --shared $BOX -- scp -q -o BatchMode=yes -o ConnectTimeout=60 $BOX:$T/out/$L/$L-$CLIP.json $D/out/$L/ || { echo "ROWS_NO: no record of $L on the box"; exit 3; }
   python3 -I $P/t1599/cmp1599.py $D/out/$L/$L-$CLIP.json > $D/CMP.txt || { echo "ROWS_NO: no compare rows"; exit 4; }
   python3 -I - $D/CMP.txt $D/out/$L/$L-$CLIP.json > $D/ROWS.txt <<'PY'
 import json, sys
@@ -103,7 +103,7 @@ assert "@" not in out.replace("[Authored by AI]", ""), "a placeholder is left"
 sys.stdout.write(out)
 PY
   mv $D/READY.new $D/READY
-  $P/harness/bin/ttp lock $BOX -- sh -c "scp -q -o BatchMode=yes -o ConnectTimeout=15 $D/READY $BOX:$T/READY.new && $SSH $BOX 'mv $T/READY.new $T/READY && sha256sum $T/READY | cut -c1-16'" || { echo "READY_NO: the file did not reach the box"; exit 6; }
+  $P/harness/bin/ttp lock $BOX -- sh -c "scp -q -o BatchMode=yes -o ConnectTimeout=60 $D/READY $BOX:$T/READY.new && $SSH $BOX 'mv $T/READY.new $T/READY && sha256sum $T/READY | cut -c1-16'" || { echo "READY_NO: the file did not reach the box"; exit 6; }
   echo "READY_OK $T/READY bytes equal: $B"
   ;;
 *) echo "check, submit, wait, after, rows or ready"; exit 2 ;;

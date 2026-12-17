@@ -19,4 +19,4 @@ g=$($P/t1597/gate1597.sh check); rc=$?; echo "GATE $g"
 # The serving project's read-only warm-cover check, right before the submit (message id 5011): no pass, no submit.
 w=$($P/harness/bin/fasth3-warm-cover $BOX); rc=$?; echo "COVER $w"
 [ $rc = 0 ] || exit 75
-exec ssh -o BatchMode=yes -o ConnectTimeout=15 $BOX "tt-device-mcp run-bg -w $T -t 600 --preemptable '$T/bin/job1597.sh flash $TAG $BUDGET $LABEL $PLAN $MORE'"
+exec ssh -o BatchMode=yes -o ConnectTimeout=60 $BOX "tt-device-mcp run-bg -w $T -t 600 --preemptable '$T/bin/job1597.sh flash $TAG $BUDGET $LABEL $PLAN $MORE'"

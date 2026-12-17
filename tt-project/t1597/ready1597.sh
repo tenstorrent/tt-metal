@@ -5,7 +5,7 @@
 # Read-only on the box but for the one file $T/READY.
 set -u
 P=/home/smarton/fasth3/tt-metal/tt-project; D=/home/smarton/fasth3/data/t1597; BOX=f201; T=/home/smarton/fasth3-f201
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=60"
 F=$($SSH $BOX "cd $T && for m in small tree build venv check flash base transformer adapters upscaler tip; do [ -e DONE-\$m ] && echo \"M \$m yes\" || echo \"M \$m no\"; done
   for d in models/flash models/minimax-h3 models/minimax-h3/transformer models/lightx2v-h3-turbo models/upscaler cache/dit cache/jit; do [ -e \$d ] && echo \"S \$d \$(timeout 60 du -sh \$d 2>/dev/null | cut -f1)\"; done
   echo \"A \$(df -h --output=avail $T | tail -1 | tr -d ' ')\"; echo \"C \$(cat tree-ba296b215de6/COMMIT 2>/dev/null)\"") || { echo "ready1597: no answer from $BOX"; exit 1; }

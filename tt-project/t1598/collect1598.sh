@@ -7,7 +7,7 @@
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; TTP=$P/harness/bin/ttp
 . $P/t1598/lane1598.env
-D=/home/smarton/fasth3/data/t1598; SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
+D=/home/smarton/fasth3/data/t1598; SSH="ssh -o BatchMode=yes -o ConnectTimeout=60"
 [ -n "$T" ] || { echo "collect1598: T is empty in lane1598.env"; exit 75; }
 case ${1:?rows or ready} in
 rows)
@@ -47,7 +47,7 @@ os.write(3, ("ROWS: proof clip on f202 against blx04 job 366 (ltx-rt ba296b215de
              "bytes equal (noise, latent, frames, audio). f202: %s. blx04: %s." % (secs(box), secs(twin))).encode())
 PY
   mv $D/READY.new $D/READY
-  $TTP lock $BOX -- sh -c "scp -q -o BatchMode=yes -o ConnectTimeout=15 $D/READY $BOX:$T/READY.new && $SSH $BOX 'mv $T/READY.new $T/READY && sha256sum $T/READY | cut -c1-16'" \
+  $TTP lock $BOX -- sh -c "scp -q -o BatchMode=yes -o ConnectTimeout=60 $D/READY $BOX:$T/READY.new && $SSH $BOX 'mv $T/READY.new $T/READY && sha256sum $T/READY | cut -c1-16'" \
     || { echo "READY_NO: the file did not reach the box"; exit 7; }
   echo "READY_OK $T/READY $(sha256sum $D/READY | cut -c1-16)"
   echo "then: ttp note \"\$(cat $D/ROWS.note)\"; ttp note \"READY: f202 $T/READY bytes equal\""

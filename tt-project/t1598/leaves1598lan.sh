@@ -21,7 +21,7 @@ P=/home/smarton/fasth3/tt-metal/tt-project; TTP=$P/harness/bin/ttp
 SRCBOX=f201; SRC=/home/smarton/fasth3-f201/cache/dit/minimax-h3; SW=/home/smarton/fasth3-f201/tmp/t1598
 SRCIP=172.16.104.122; DSTIP=172.16.104.123; PORT=47598; CAPMB=100; CHUNK=$((6 << 30))
 DST=$T/cache/dit/minimax-h3; IN=$T/tmp/leaves; WD=/home/smarton/fasth3/data/t1598/tmp
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=60 -o ServerAliveInterval=30"
 LEAVES="audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3 vision_tower vae_decoder_t7_h16_w16_pxdenorm text_encoder"
 [ -n "$T" ] || { echo "leaves1598lan: no lane folder (T= in lane1598.env)"; exit 75; }
 say() { echo "leaves1598lan $(TZ=America/Toronto date '+%H:%M:%S EST'): $*"; }

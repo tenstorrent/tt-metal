@@ -15,7 +15,7 @@ P=/home/smarton/fasth3/tt-metal/tt-project; G=/home/smarton/fasth3/tt-metal
 . $P/t1598/lane1598.env
 S=/home/smarton/fasth3/data/t1598/stage
 B0=/home/smarton/fasth3/data/builds/$BUILD; H3=/home/smarton/models/minimax-h3
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=60"
 RS=(nice -n 19 rsync -a --partial --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH")
 MODE=${1:?prep, lane, small, build, tree, box, weights-fetch, adapters or route}
 prep() {  # the small stage on blx04: tree of the tip, driver, cases, frames, lists, our scripts. Nothing leaves blx04.

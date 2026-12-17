@@ -10,7 +10,7 @@
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; BOX=f201; T=/home/smarton/fasth3-f201
 D=/home/smarton/fasth3/data/t1597
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=60"
 PLAN=wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44; CLIP=ex4s-n243-f6-e-s44
 BL=${T1597_BL:-flashon-f201b}; PL=${T1597_PL:-flashon-f201}   # the label whose jobs build the leaves, and the proof label (no build switch)
 PL2=${T1597_PL2:-flashon-f201r}   # the proof clip a second time, a job of its own (update of 04:03 EST 12-09: READY needs both equal)
@@ -178,8 +178,8 @@ run p 4 $PL $PENV || exit 5
 run q 4 $PL2 $PENV || exit 5
 
 # 4. the records beside the twin
-for L in $PL $PL2 $BL; do mkdir -p $D/out/$L; scp -q -o BatchMode=yes -o ConnectTimeout=20 $BOX:$T/out/$L/$L-$CLIP.json $D/out/$L/ || say "no record of $L"; done
-scp -q -o BatchMode=yes -o ConnectTimeout=20 $BOX:$T/out/$PL/$PL-$CLIP.mp4 $BOX:$T/out/$PL/$PL-$CLIP.rows.npy $D/out/$PL/ || say "no mp4 or rows of $PL"
+for L in $PL $PL2 $BL; do mkdir -p $D/out/$L; scp -q -o BatchMode=yes -o ConnectTimeout=60 $BOX:$T/out/$L/$L-$CLIP.json $D/out/$L/ || say "no record of $L"; done
+scp -q -o BatchMode=yes -o ConnectTimeout=60 $BOX:$T/out/$PL/$PL-$CLIP.mp4 $BOX:$T/out/$PL/$PL-$CLIP.rows.npy $D/out/$PL/ || say "no mp4 or rows of $PL"
 python3 - $TWIN $D/out/$PL/$PL-$CLIP.json $D/out/$PL2/$PL2-$CLIP.json $D/out/$BL/$BL-$CLIP.json > $ROWS <<'EOF'
 import json, os, sys
 keys = ("noise_sha256", "latent_sha256", "frames_sha256", "audio_sha256")

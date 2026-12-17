@@ -19,7 +19,7 @@
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; BOX=om-f3-gbh02; D=/home/smarton/fasth3/data/t1599
 TTP=$P/harness/bin/ttp
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=60"
 T=$(head -n 1 $P/t1599/LANE)
 case $T in /mnt/sulphur/fasth3) ;; *) echo "open1599: LANE is not the lane folder"; exit 2 ;; esac
 now() { TZ=America/Toronto date '+%H:%M EST %m-%d'; }

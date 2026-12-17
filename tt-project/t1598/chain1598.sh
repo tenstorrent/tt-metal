@@ -13,7 +13,7 @@
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; S=$P/t1598/submit1598.sh; C=$P/t1598/collect1598.sh
 . $P/t1598/lane1598.env
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=60"
 FIRST=${1:?first tag number}; LAST=${2:?last tag number}; LABEL=${3:-flashon-f202}
 PLAN=${4:-wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44}; MORE=${5:-}   # no build file: a job on f202 never converts weights (leaves1598.sh brings the leaves)
 END=$(($(date +%s) + ${CHAIN_MAX_S:-10800}))

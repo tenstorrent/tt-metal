@@ -50,7 +50,7 @@ if [ "${1:-}" = prep ]; then prep_small; echo "PREP_OK $S $(du -sh $S | cut -f1)
 T=$(head -n 1 $P/t1599/LANE)
 case $T in /*) ;; *) echo "stage1599: LANE must be an absolute path"; exit 2 ;; esac
 case $T in *..*|*[!A-Za-z0-9_./-]*|/|/mnt|/mnt/sulphur|/home|/home/ubuntu) echo "stage1599: LANE $T is not a folder of our own"; exit 2 ;; esac
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=60"
 RS=(nice -n 19 rsync -a --partial --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH")
 X="$SSH -o ServerAliveInterval=30 $BOX $T/bin/box1599.sh"
 case ${1:?lane, small, build, tree, box, weights-fetch, more-fetch, adapters or route} in
@@ -152,7 +152,7 @@ wrapper)
   # the submit wrapper alone, after a change to its gate: a temporary name beside it, then renamed over it
   bash -n $P/t1599/submit1599.sh
   $SSH $BOX "[ \"\$(cat $T/LANE)\" = $T ]"
-  scp -q -o BatchMode=yes -o ConnectTimeout=15 $P/t1599/submit1599.sh $BOX:$T/bin/submit1599.sh.new
+  scp -q -o BatchMode=yes -o ConnectTimeout=60 $P/t1599/submit1599.sh $BOX:$T/bin/submit1599.sh.new
   $SSH $BOX "cd $T/bin && bash -n submit1599.sh.new && chmod +x submit1599.sh.new && mv submit1599.sh.new submit1599.sh && sha256sum submit1599.sh | cut -c1-16"
   sha256sum $P/t1599/submit1599.sh | cut -c1-16
   ;;
@@ -164,8 +164,8 @@ body)
   grep -q 'T1205_STOP_FILE=\$STOPF' $P/t1599/job1599.sh
   if grep -qE 'kill -(KILL|9)|timeout -s' $P/t1599/job1599.sh; then echo "body: job1599.sh still has a SIGKILL or a timeout(1)"; exit 3; fi
   $SSH $BOX "[ \"\$(cat $T/LANE)\" = $T ]"
-  scp -q -o BatchMode=yes -o ConnectTimeout=15 $P/t1599/job1599.sh $BOX:$T/bin/job1599.sh.new
-  scp -q -o BatchMode=yes -o ConnectTimeout=15 $S/in/drive_flash.py $BOX:$T/in/drive_flash.py.new
+  scp -q -o BatchMode=yes -o ConnectTimeout=60 $P/t1599/job1599.sh $BOX:$T/bin/job1599.sh.new
+  scp -q -o BatchMode=yes -o ConnectTimeout=60 $S/in/drive_flash.py $BOX:$T/in/drive_flash.py.new
   a=$($SSH $BOX "cd $T && bash -n bin/job1599.sh.new && chmod +x bin/job1599.sh.new && mv bin/job1599.sh.new bin/job1599.sh && mv in/drive_flash.py.new in/drive_flash.py && sha256sum bin/job1599.sh in/drive_flash.py | cut -c1-16 | tr '\n' ' '")
   b=$(sha256sum $P/t1599/job1599.sh $S/in/drive_flash.py | cut -c1-16 | tr '\n' ' ')
   [ "$a" = "$b" ] || { echo "body: the box's copies differ from ours: $a / $b"; exit 3; }

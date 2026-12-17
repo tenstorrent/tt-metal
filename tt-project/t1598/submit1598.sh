@@ -16,7 +16,7 @@
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; TTP=$P/harness/bin/ttp
 . $P/t1598/lane1598.env
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=60"
 MODE=${1:?check, status or submit}
 [ -n "$T" ] || { echo "BUSY the lane folder is not set yet (T= in lane1598.env, from sulphur's answer): nothing is submitted"; exit 75; }
 # A hold the serving project asked for (HOLD beside this script: line 1 an epoch, line 2 who asked and why): nothing
