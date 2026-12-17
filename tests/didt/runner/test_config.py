@@ -78,14 +78,12 @@ def test_daily_is_minimal_matmul_with_its_fallbacks():
     assert daily.hang_secs == load(WEEKLY).hang_secs
 
 
-# Tensix: the original single-VC screen (burst 8), then the full transaction-type matrix of #66133 (burst 1);
-# Ethernet: both in one step, every type at burst 1 and at burst 8. The Ethernet-source cases run in the C++ test
-# (tests/didt/noc_eth), the others in test_noc_integrity.py.
+# Unicast: one step per sender, every transaction type at burst 1 and at burst 8. The Ethernet-source cases run in the
+# C++ test (tests/didt/noc_eth), the others in test_noc_integrity.py.
 NOC_GTEST = {"from_eth_unicast": "Unicast", "from_eth_multicast": "Multicast"}
 NOC_INTEGRITY_CASES = {
     "nd:noc-from-eth-unicast": "from_eth_unicast",
-    "nd:noc-from-tensix-unicast-burst8": "from_tensix_unicast_burst8",
-    "nd:noc-from-tensix-unicast-burst1": "from_tensix_unicast_burst1",
+    "nd:noc-from-tensix-unicast": "from_tensix_unicast",
     "nd:noc-from-tensix-multicast": "from_tensix_multicast",
     "nd:noc-from-eth-multicast": "from_eth_multicast",
     "nd:noc-from-host-multicast": "from_host_multicast",
@@ -115,21 +113,18 @@ def test_install_noc_integrity_steps():
             assert (s.runner, s.check, s.env) == (runner, "nd_report", {"TT_METAL_SLOW_DISPATCH_MODE": "1"})
             # the vf_sweep fallback sweeps at the step's own iterations: a multiple of the check interval
             assert "--didt-workload-iterations=20" in s.opts and "--determinism-check-interval=5" in s.opts
-            # the sweep first, so it sweeps the screen's own load; then the diagnostic reruns, after a FAIL only: all 16
-            # transaction types where the case runs one, and every Tensix core as a source to every destination (a
-            # Tensix rerun, so not for the C++ Ethernet steps). The multicast cases run all their types from every
-            # sender already: the sweep only
-            one_type, mcast = src.endswith("_burst8"), src.endswith("_multicast")
-            every_tensix = not mcast and not cpp
+            # the sweep first, so it sweeps the screen's own load; then, after a FAIL only, the Tensix unicast step
+            # reruns with every Tensix core as a source to every destination (a Tensix rerun, so not for the C++
+            # Ethernet steps). The unicast steps run all 16 types at both bursts, and the multicast cases all their
+            # types from every sender: no rerun adds types
+            every_tensix = src == "from_tensix_unicast"
             assert [(f.name, f.kind) for f in s.fallbacks] == [("vf_sweep", "vf_sweep")] + (
-                [("noc_all_txns", "env")] if one_type else []
-            ) + ([("noc_every_tensix", "env")] if every_tensix else [])
+                [("noc_every_tensix", "env")] if every_tensix else []
+            )
             diagnostics = {f.name: (f.env, f.opts, f.on) for f in s.fallbacks[1:]}
             # every Tensix core to every destination takes about 9 min per step at 20 passes on a galaxy: 5 passes
             every = ({"NOC_TEST_EVERY_TENSIX": "1"}, ["--didt-workload-iterations=5"], ("FAIL",))
             assert not every_tensix or diagnostics["noc_every_tensix"] == every
-            if one_type:
-                assert diagnostics["noc_all_txns"] == ({"NOC_TEST_TXN_MASK": "0xffff"}, [], ("FAIL",))
             # the sweep reruns this full-mesh id and forces AICLK/VDD only on the failing chips
             assert not s.pin_id and not s.chip_id
             assert s.fallbacks[0].force == "failing"

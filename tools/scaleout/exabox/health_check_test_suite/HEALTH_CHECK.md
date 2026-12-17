@@ -317,7 +317,7 @@ runner exits 0, its `status.json` exists, at least one screen passed and none fa
 daily, 120 min weekly): the runner gets SIGTERM, which stops its workloads, then SIGKILL.
 
 **Time.** Measured on BH galaxies: `didt_runner_daily` ~7 min when it passes; `didt_runner_weekly` ~41-45 min when
-every screen passes (the 6 NOC screens ~18 min with their resets, from ~1.3 min for `nd:noc-from-eth-multicast` to ~5 min for `nd:noc-from-host-multicast`; a NOC
+every screen passes with the 6 NOC screens of 11 Dec (~18 min with their resets, from ~1.3 min for `nd:noc-from-eth-multicast` to ~5 min for `nd:noc-from-host-multicast`). The 5 NOC screens since the Tensix merge take about 21 min, an estimate until a galaxy run: `nd:noc-from-tensix-unicast` about 9 min, for the two steps of 5.7 min it replaces. A NOC
 hang adds up to ~5 min: the test's launch wait, or less when the chip stops answering MMIO), plus one full-mesh VF sweep per step with new ND chips (each chip is swept once per run, and all
 sweeping in the run stops at 45 min, `budget_s`). `run_health_check.py`'s tier limits (`TIER_TIMEOUT_MINUTES`:
 daily 120 min, weekly and deploy 270, full 360) cover the runner's whole step timeout and the galaxy load after it.

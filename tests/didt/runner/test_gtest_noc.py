@@ -35,9 +35,9 @@ FAILED = {
 }
 
 
-def _gtest_cfg(fallbacks=("noc_all_txns",), **sweep):
+def _gtest_cfg(fallbacks=("noc_every_tensix",), **sweep):
     """weekly, its nd:noc-from-eth-unicast gtest step with only the named fallbacks (sweep: vf_sweep fields). The step
-    runs every type itself, so it has no noc_all_txns: the Tensix step's lends it, to test a gtest step's env rerun."""
+    has no env rerun of its own: the Tensix step's noc_every_tensix is lent to it, to test a gtest step's env rerun."""
     cfg = copy.deepcopy(WEEKLY)
     pool = {f.name: f for s in cfg.steps for f in s.fallbacks}
     for i, s in enumerate(cfg.steps):
@@ -95,7 +95,7 @@ def test_a_wedged_chip_is_hang_on_that_chip_without_a_json_report(tmp_path, monk
     s = steps[ETH]
     assert rc == 1 and (s["status"], s["reason"]) == ("HANG", "NOC hang on chip 0 (0000:01:00.0)")
     assert [(d["dev"], d["bdf"], d["hung"]) for d in s["devices"]] == [(0, "0000:01:00.0", True)]
-    assert s["fallbacks"] == []  # noc_all_txns reruns a FAIL only
+    assert s["fallbacks"] == []  # noc_every_tensix reruns a FAIL only
     # the Python test's lines (k15u08, a real wedge on chip 25) read the same
     (tmp_path / "py").mkdir()
     _, steps, _ = _run_gtest(tmp_path / "py", monkeypatch, [ETH], {"nd/noc-from-eth-unicast": (HANG_LINES, 3, None)})
@@ -127,9 +127,9 @@ def test_nd_names_the_device_with_its_link_report_then_the_env_rerun_runs(tmp_pa
     (first,) = shell.workload_calls("nd/noc-from-eth-unicast")
     assert "--gtest_filter=NocFromEth.Unicast" in first["cmd"] and "--didt-workload-iterations=20" in first["cmd"]
     ((name, status),) = [(f["name"], f["status"]) for f in s["fallbacks"]]
-    (rerun,) = shell.workload_calls("nd/noc-from-eth-unicast_noc_all_txns")
-    assert (name, status) == ("noc_all_txns", "PASS") and rerun["env"]["NOC_TEST_TXN_MASK"] == "0xffff"
-    assert "--gtest_filter=NocFromEth.Unicast" in rerun["cmd"]
+    (rerun,) = shell.workload_calls("nd/noc-from-eth-unicast_noc_every_tensix")
+    assert (name, status) == ("noc_every_tensix", "PASS") and rerun["env"]["NOC_TEST_EVERY_TENSIX"] == "1"
+    assert "--gtest_filter=NocFromEth.Unicast" in rerun["cmd"] and "--didt-workload-iterations=5" in rerun["cmd"]
 
 
 def test_the_sweep_reruns_the_binary_with_the_sweep_flags(tmp_path, monkeypatch):

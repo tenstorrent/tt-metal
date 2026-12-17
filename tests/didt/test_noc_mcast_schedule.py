@@ -2,14 +2,23 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The multicast case's schedule (noc_mcast_schedule.py): no two multicasts of a launch share a router. No device:
+"""The Tensix sender layouts (noc_mcast_schedule.py): the unicast case's senders cover every router path every Tensix
+core would, and no two multicasts of a launch share a router. No device:
 python -m pytest -q --noconftest -p no:cacheprovider tests/didt/test_noc_mcast_schedule.py"""
 
 import itertools
 
 import pytest
 
-from tests.didt.noc_mcast_schedule import corners, fanout_groups, hop_launches, hop_routers, hop_targets, mcast_windows
+from tests.didt.noc_mcast_schedule import (
+    corners,
+    cover_senders,
+    fanout_groups,
+    hop_launches,
+    hop_routers,
+    hop_targets,
+    mcast_windows,
+)
 
 GRIDS = [(13, 10), (14, 10), (12, 10), (13, 5), (7, 10), (13, 2), (13, 1), (1, 10), (2, 2)]
 # Blackhole: Tensix in NOC0 columns 1-7 and 10-16 and rows 2-11 of a 17 x 12 torus; DRAM in columns 0 and 9, ARC and
@@ -98,3 +107,73 @@ def test_hops_wrap_around_the_grid():
     assert hop_targets(12, 9, 13, 10, 0) == [("hop east", (0, 9)), ("hop south", (12, 0))]
     assert hop_targets(0, 0, 13, 10, 1) == [("hop west", (12, 0)), ("hop north", (0, 9))]
     assert fanout_groups(5, 5, 13, 10) == []  # not a corner
+
+
+@pytest.mark.parametrize("gx,rows", GRIDS)
+def test_cover_senders_are_two_in_every_row_and_one_in_every_column(gx, rows):
+    senders = cover_senders(gx, rows)
+    assert all(0 <= x < gx and 0 <= y < rows for x, y in senders)
+    assert {x for x, _ in senders} == set(range(gx))
+    assert all(sum(1 for _, y in senders if y == r) >= min(2, gx) for r in range(rows))
+
+
+def test_cover_senders_of_a_galaxy_chip_are_two_diagonals():
+    assert cover_senders(13, 10) == {(y, y) for y in range(10)} | {(y + 3, y) for y in range(10)}
+
+
+# The unicast case's other Blackhole endpoints: Ethernet in row 1 above the Tensix columns, each GDDR channel's endpoint
+# per NOC from the bank table (blackhole_140_arch.yaml dram_views, worker_endpoint), and PCIe (a Galaxy chip's), ARC
+# and the four X280 tiles
+ETHERNET = [(x, 1) for x in TENSIX_COLUMNS]
+GDDR = {
+    0: [(0, 11), (0, 2), (0, 9), (0, 5), (9, 11), (9, 3), (9, 8), (9, 6)],
+    1: [(0, 1), (0, 10), (0, 4), (0, 7), (9, 1), (9, 10), (9, 4), (9, 7)],
+}
+OTHER_ENDPOINTS = [(11, 0), (8, 0), (8, 3), (8, 5), (8, 7), (8, 9)]
+
+
+def unicast_route(noc, src, dst):
+    """(router, in, out) for every router a unicast packet passes on Blackhole's torus, "L" for the tile's own port:
+    NOC0 east along the source's row, then south; NOC1 north along the source's column, then west."""
+    (x, y), came, hops = src, "L", []
+    legs = [(0, 1, "E", "W"), (1, 1, "S", "N")] if noc == 0 else [(1, -1, "N", "S"), (0, -1, "W", "E")]
+    for axis, step, leave, arrive in legs:
+        while (x, y)[axis] != dst[axis]:
+            hops.append(((x, y), came, leave))
+            x, y = ((x + step) % NOC_COLUMNS, y) if axis == 0 else (x, (y + step) % NOC_ROWS)
+            came = arrive
+    return hops + [((x, y), came, "L")]
+
+
+def router_paths(pairs):
+    """What (sender, destinations per NOC) pairs exercise: every router's input-to-output path per NOC, for the
+    requests (sender to destination: the writes and read requests) and for the responses (the acks and read data)."""
+    return {
+        (noc, *hop, kind)
+        for src, dests in pairs
+        for noc in (0, 1)
+        for dst in dests(noc)
+        for kind, a, b in (("request", src, dst), ("response", dst, src))
+        for hop in unicast_route(noc, a, b)
+    }
+
+
+@pytest.mark.parametrize("harvested", [(), (4,), (7, 10)])
+def test_the_unicast_senders_cover_every_path_every_tensix_core_would(harvested):
+    """cover_senders to every endpoint, every other Tensix core to every Ethernet core and the next core in its row,
+    and the Ethernet step (every Ethernet core to every endpoint) exercise every router path, and every way in and out
+    of a core, that every Tensix core writing to every endpoint would."""
+    columns = [c for c in TENSIX_COLUMNS if c not in harvested]
+    tensix = [(x, y + 2) for y in range(10) for x in columns]
+    full = {(columns[x], y + 2) for x, y in cover_senders(len(columns), 10)}
+
+    def everything(src):
+        return lambda noc: [t for t in tensix + ETHERNET if t != src] + GDDR[noc] + OTHER_ENDPOINTS
+
+    def ethernet_and_next(src):
+        return lambda noc: ETHERNET + [(columns[(columns.index(src[0]) + 1) % len(columns)], src[1])]
+
+    wanted = router_paths([(t, everything(t)) for t in tensix])
+    layout = [(t, everything(t) if t in full else ethernet_and_next(t)) for t in tensix]
+    got = router_paths(layout + [(e, everything(e)) for e in ETHERNET])
+    assert len(full) == 20 and not wanted - got, sorted(wanted - got)[:8]
