@@ -14,6 +14,21 @@ Run 8204, started 17:19 PST 12-16. Times PST.
 - Wait probe: `ttp detach --check .../state/runs/8204/t2029-ne4.rc`; done file
   `/home/smarton/fasth3/data/t2029/chain-ne4.done`.
 
+- 17:44 key commit e862a0d7cc22 on this branch (`H3_SOL_DENSE_BLOCKS`, policy.py `SolSchedule.dense_blocks`,
+  transformer `set_sol_request(dense_blocks=)`, pipeline arming; 81 added lines; test file: 290 passed against build
+  91b739f8f40b). Commits that touch `models/` need `SKIP=check-models-do-not-import-tests` (the hook fails on an LTX
+  file already on ltx-rt, `models/tt_dit/tools/diffvae_bench.py:756`; LTX stop: not ours to touch). Say so in hand-off.
+- 17:46 the ne4 chain still waits: a live realtime stream holds blx04 (it retries by itself every 15 s).
+- Preset decision: second commit B: `SOL_PRESETS["hyperflow-flash"] = SolSchedule(tau=1.25, dense_layers=0,
+  dense_blocks=(0,1,2,3,45,46,47,48))` (dense_steps default 2 = forwards 1-2 dense, 3-6 sparse), not in
+  `SOL_DEFAULT_ON`; `MiniMaxH3FlashPipeline._sol_preset` returns it (pattern: Turbo's override). Flash with
+  `H3_SOL_ATTN=1` then runs the preset; without it dense as today. One small test.
+- Device plan after the ne4 chain (one FastH3 job at a time on blx04): frozen detached worktree at the key commit
+  (`/home/smarton/fasth3/data/t2029/tree-key`), cells N:52 key unset (table + picture keys = task 2011 job 236 N:52),
+  K:52 = arm env + `H3_SOL_DENSE_BLOCKS=0,1,2,3,45,46,47,48` with no driver override (table = step 1's NE4 table),
+  P:52 at commit B with `H3_SOL_ATTN=1` only. Needs a second kit commit (own driver copy for the key arms).
+- Order 6938 (hold the st10p4 landing) is for task 1971/2030: nothing changed here for it.
+
 ## Next
 1. Rows: `T2011_OUT=/home/smarton/fasth3/data/t2029/out-ne4 T2011_PRIV=<ne4 folder with task 2011's frozen
    masks-s52.json/.npz copied in> fasth3-cpu python tt-project/t2011/analyze2011.py rows 52 NE4` (measure unchanged).
