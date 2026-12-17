@@ -348,6 +348,14 @@ class MATMUL_ROW_END_FOLD(TemplateParameter):
 
 
 @dataclass
+class MATMUL_END_FOLD(TemplateParameter):
+    """Blackhole math: the tile MOP of a high fidelity matmul ends each tile on the MVMUL that clears the consumed source and resets the fidelity phase through ADDR_MOD_3 (end_fold of _llk_math_matmul_init_)."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_END_FOLD"
+
+
+@dataclass
 class MATMUL_TINY_ROWS(TemplateParameter):
     """Blackhole math: the default row form of the init and call (one MOP per reuse row; matmul_configure_mop_rows_tiny for a tiny in0), whatever the forms table says
     (MATMUL_FORCE_FORM_CHAR 'R': matmul_test.cpp reads it in matmul_rows_form, and in matmul_tile_mop once that form exists), with the row end fold when rt_dim > ct_dim.

@@ -70,9 +70,11 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_END_FOLD,
     MATMUL_IN1_ALT,
     MATMUL_LLK_ROW,
     MATMUL_PHASE_ELIDE,
+    MATMUL_ROW_END_FOLD,
     MATMUL_ROW_MOP,
     MATMUL_TINY_ROWS,
     NUM_BLOCKS,
@@ -159,6 +161,7 @@ def test_matmul(
     dest_sync=DestSync.Half,
     source="sources/matmul_test.cpp",
     llk_row=False,
+    end_fold=False,
 ):
     torch_format = format_dict[formats.output_format]
 
@@ -219,6 +222,8 @@ def test_matmul(
             THROTTLE_LEVEL(),
             *([MATMUL_ROW_MOP()] if row_mop else []),
             *([MATMUL_LLK_ROW()] if llk_row else []),
+            *([MATMUL_END_FOLD()] if end_fold else []),
+            *MATMUL_ROW_END_FOLD.for_block(matmul_dims.ct_dim, matmul_dims.rt_dim),
             LOOP_FACTOR(1),
             UNPACK_TRANS_FACES(Transpose.No),
             NUM_FACES(),
@@ -500,6 +505,27 @@ def test_matmul_dyn_switch_llk_row(math_fidelity, formats, dims, dest_sync):
     _dyn_switch(math_fidelity, formats, dims, dest_sync, False, llk_row=True)
 
 
+# Nightly: the tile MOP end fold (end_fold of the init: the last MVMUL of every tile runs through ADDR_MOD_3), at the high fidelities it applies to,
+# full sync. MATMUL_ROW_END_FOLD above is the row form's fold, a different one.
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi4],
+    formats=DYN_SWITCH_FORMATS,
+    dims=DYN_SWITCH_BLOCKS,
+    row_mop=[False, True],
+)
+def test_matmul_dyn_switch_end_fold(math_fidelity, formats, dims, row_mop):
+    _dyn_switch(
+        math_fidelity,
+        formats,
+        dims,
+        DestSync.Full,
+        row_mop,
+        end_fold=True,
+    )
+
+
 def _dyn_switch(
     math_fidelity,
     formats,
@@ -508,6 +534,7 @@ def _dyn_switch(
     row_mop,
     dest_acc=DestAccumulation.No,
     llk_row=False,
+    end_fold=False,
 ):
     rt_dim, kt_dim = (d // TILE_DIM for d in dims[0])
     ct_dim = dims[1][1] // TILE_DIM
@@ -522,6 +549,7 @@ def _dyn_switch(
         dest_sync=dest_sync,
         source="sources/matmul_dyn_switch_test.cpp",
         llk_row=llk_row,
+        end_fold=end_fold,
     )
 
 
