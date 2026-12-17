@@ -33,6 +33,7 @@ from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
+from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     DEST_INDEX,
     DEST_SYNC,
@@ -351,6 +352,48 @@ def _run_unary_datacopy_test(
     if check_zero_flush:
         _assert_zeros_flushed(golden_tensor, res_tensor)
     assert passed_test(golden_tensor, res_tensor, formats.output_format)
+
+
+@pytest.mark.skipif(
+    get_chip_architecture() != ChipArchitecture.WORMHOLE,
+    reason="Wormhole A2D publishes the dummy SrcB bank before unpacking SrcA.",
+)
+def test_a2d_srcb_release_order():
+    """A2D unpack MOPs must publish the dummy SrcB bank before publishing SrcA."""
+    formats = input_output_formats([DataFormat.Int32])[0]
+    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=[32, 32],
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=[32, 32],
+    )
+    configuration = TestConfig(
+        "sources/eltwise_unary_datacopy_srcb_release_test.cpp",
+        formats,
+        variant_stimuli=StimuliConfig(
+            src_A,
+            formats.input_format,
+            src_B,
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tile_cnt_A,
+            tile_count_B=tile_cnt_B,
+            tile_count_res=1,
+            twos_complement=True,
+        ),
+    )
+
+    words = [int(word) & 0xFFFFFFFF for word in configuration.run().result]
+    paths = ("unpack_A", "unpack_tilize")
+    num_ops = 3
+    expected = words[2 * num_ops : 3 * num_ops]
+    assert expected[0] != expected[2], "invalid expected-op readback"
+    for index, path in enumerate(paths):
+        actual = words[index * num_ops : (index + 1) * num_ops]
+        assert actual == expected, (
+            f"{path} issues {[hex(op) for op in actual]}; expected SrcB ZEROSRC, "
+            f"SrcB SET_DVALID, then SrcA UNPACR: {[hex(op) for op in expected]}"
+        )
 
 
 @parametrize(**DATACOPY_SWEEP)
