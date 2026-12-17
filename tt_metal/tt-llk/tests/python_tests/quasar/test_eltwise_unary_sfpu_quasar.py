@@ -1951,7 +1951,8 @@ OP_CONFIGS = [
     # cross-tile carry (first=false) needs the shared C++ source to thread
     # `first = (i == 0)` through its tile loop, so it is a follow-on.
     OpConfig(MathOperation.Cumsum, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
-    # Whole-tile like cumsum: in place, carry zeroed per tile.
+    # Whole-tile like cumsum, carry zeroed per tile. Like ema_tile, the result lands one Dest tile after the
+    # input (EMA_OUTPUT_TILE_DELTA = 1), so each input tile takes two Dest tiles.
     OpConfig(MathOperation.Ema, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     # Trigonometry / inverse-hyperbolic ops: same matrix as the other transcendentals,
     # fed a uniform [0, 1] stimulus that prepare_trig_inputs maps into each op's domain.
@@ -2059,7 +2060,7 @@ _assert_op_format_pairs_partition_configs()
 
 
 # Ops whose Quasar kernel ignores approx_mode and always runs one path, labelled with that path.
-# Sqrt calls _calculate_sqrt_ with APPROX hard-coded true (sfpu_operations_quasar.h).
+# Sqrt: calculate_sqrt forwards to _calculate_sqrt_, which ignores APPROXIMATION_MODE.
 _FIXED_APPROX_MATHOPS = {MathOperation.Sqrt: ApproximationMode.Yes}
 
 
@@ -2096,6 +2097,27 @@ def _dest_acc_for_mathop_formats(mathop, formats):
         ),
         formats,
     )
+
+
+# Float16_b into a 32-bit Dest goes through FPU datacopy widening (ELWADD with a dummy SrcB dvalid). It presents
+# the same SFPU state as the Float32 Unpack-to-Dest route, so the per-state dedup drops it, but its unpack and
+# datacopy cost differ, and it is the route production unary ops on a bf16 operand with fp32 dest acc take.
+# The main family keeps it; Wormhole/Blackhole sweep Float16_b at both Dest modes too.
+_FPU_WIDENING_FORMATS = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+
+
+def _main_dest_acc_for_mathop_formats(mathop, formats):
+    dest_acc_modes = _dest_acc_for_mathop_formats(mathop, formats)
+    if formats != _FPU_WIDENING_FORMATS:
+        return dest_acc_modes
+    all_routes = generate_quasar_sfpu_format_variants(
+        mathop, [formats], full_format_route_sweep=True
+    )
+    return dest_acc_modes + [
+        dest_acc
+        for dest_acc in quasar_sfpu_dest_acc_modes(all_routes, formats)
+        if dest_acc not in dest_acc_modes
+    ]
 
 
 def _typecast_variants():
@@ -2708,7 +2730,7 @@ def test_eltwise_unary_sfpu_dest_depth_quasar(
 @parametrize(
     mathop=MAIN_MATHOPS,
     formats=_float_formats_for_mathop,
-    dest_acc=_dest_acc_for_mathop_formats,
+    dest_acc=_main_dest_acc_for_mathop_formats,
     approx_mode=_approx_modes_for_mathop,
     dest_sync=list(DEST_SYNC_MODES),
     input_dimensions=runtime(list(TENSOR_DIMS)),
@@ -2771,7 +2793,7 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
 @parametrize(
     mathop=[MathOperation.Exp, MathOperation.Square],
     formats=_float_formats_for_mathop,
-    dest_acc=_dest_acc_for_mathop_formats,
+    dest_acc=_main_dest_acc_for_mathop_formats,
     approx_mode=_approx_modes_for_mathop,
 )
 def test_unary_compute_api_kernel_quasar(mathop, formats, dest_acc, approx_mode):

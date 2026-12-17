@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import os
-import struct
 import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -27,7 +26,7 @@ import ttnn
 
 from ._coordinator import checked_payload, current_group
 from ._errors import CheckpointError, IncompleteCheckpointError, MissingKeyError, UnexpectedKeyError
-from ._index import Index, is_complete, read_checked_header, read_index
+from ._index import Index, is_complete, open_data_file, read_checked_header, read_index
 from ._planner import KeyPlan, LoadPlan, ReadItem, create_load_plan, unexpected_keys
 from ._safetensors import pread_all
 from ._state_dict import (
@@ -42,9 +41,11 @@ from ._state_dict import (
     check_undeclared_fusion,
     collect_model,
     collect_optimizer,
+    frozen_param_names,
     live_group_members,
     local_coords,
     mesh_device,
+    only_trainable,
     reshard_fsdp_modules,
     restore_scalars,
 )
@@ -119,13 +120,18 @@ def _pread_into(fd: int, buffer: memoryview, offset: int) -> None:
         done += n
 
 
-def _check_crc(plan: KeyPlan, chunk_index: int, crc: int, path: str) -> None:
-    record = plan.entry.chunks[chunk_index]
+def check_chunk_crc(entry, chunk_index: int, crc: int, path: str, *, key: str | None = None) -> None:
+    record = entry.chunks[chunk_index]
     if crc != record.crc32:
+        name = entry.key if key is None else key
         raise CheckpointError(
-            f"{plan.key}: chunk {chunk_index} ({record.box}) in {path} fails its CRC32 check (recorded "
+            f"{name}: chunk {chunk_index} ({record.box}) in {path} fails its CRC32 check (recorded "
             f"{record.crc32:08x}, read {crc:08x}); the checkpoint is corrupt"
         )
+
+
+def _check_crc(plan: KeyPlan, chunk_index: int, crc: int, path: str) -> None:
+    check_chunk_crc(plan.entry, chunk_index, crc, path, key=plan.key)
 
 
 # A rank reads a chunk with one pread, and checks it against the CRC32 save recorded for it, when its destination
@@ -277,24 +283,10 @@ class _DataFiles:
 
     def open(self, ckpt_dir: str, index: Index, plan: LoadPlan) -> None:
         for file_index in sorted({r.file for kp in plan.keys.values() for r in kp.reads}):
-            record = index.files[file_index]
-            path = self.paths[file_index] = os.path.join(ckpt_dir, record.path)
-            if not os.path.isfile(path):
-                raise CheckpointError(f"data file {path} listed in the index is missing")
-            self.fds[file_index] = os.open(path, os.O_RDONLY)
-            size = os.fstat(self.fds[file_index]).st_size
-            if size != record.nbytes:
-                raise IncompleteCheckpointError(
-                    f"data file {path} is {size} bytes but the index records {record.nbytes}; the checkpoint is "
-                    "truncated or corrupt"
-                )
-            # The data section starts after the 8-byte header length and the header, which load does not parse.
-            (length,) = struct.unpack("<Q", pread_all(self.fds[file_index], 8, 0))
-            if 8 + length > size:
-                raise IncompleteCheckpointError(
-                    f"data file {path} declares a {length}-byte header but is {size} bytes; the checkpoint is corrupt"
-                )
-            self.data_start[file_index] = 8 + length
+            fd, data_start, path = open_data_file(ckpt_dir, index.files[file_index])
+            self.fds[file_index] = fd
+            self.data_start[file_index] = data_start
+            self.paths[file_index] = path
 
     def close(self) -> None:
         for fd in self.fds.values():
@@ -302,27 +294,58 @@ class _DataFiles:
         self.fds.clear()
 
 
-def _partly_restored_advice(shared_mesh: bool, restored: bool = True) -> str:
-    """What a load that stopped after placing tensors tells its caller to do. Ranks that share a mesh must make the
-    same device allocations in the same order, and ranks that stopped at different tensors no longer have, so on such
-    a mesh the job has to restart; elsewhere the model can be loaded again. A rank of a shared mesh that failed while
-    placing its first tensor has replaced nothing (``restored`` false), so it gives the restart advice alone."""
+@dataclass(frozen=True)
+class _PartialFailureWording:
+    op: str
+    placed_items: str
+    partly: str
+    retry: str
+    verb: str
+
+
+_LOAD_WORDING = _PartialFailureWording(
+    op="the load",
+    placed_items="tensors were placed",
+    partly="the model and optimizer are partly restored",
+    retry="load again or discard them",
+    verb="loading",
+)
+
+
+def _partly_restored_advice(
+    shared_mesh: bool,
+    restored: bool = True,
+    *,
+    wording: _PartialFailureWording = _LOAD_WORDING,
+) -> str:
+    """What a load (or ``assign_canonical``) that stopped after placing tensors tells its caller to do. Ranks that
+    share a mesh must make the same device allocations in the same order, and ranks that stopped at different tensors
+    no longer have, so on such a mesh the job has to restart; elsewhere the model can be loaded again. A rank of a
+    shared mesh that failed while placing its first tensor has replaced nothing (``restored`` false), so it gives the
+    restart advice alone."""
     allocations = (
-        "the ranks sharing this mesh may now hold different device allocations: end the job and restart it instead "
-        "of loading again"
+        f"the ranks sharing this mesh may now hold different device allocations: end the job and restart it instead "
+        f"of {wording.verb} again"
     )
     if shared_mesh:
-        return f"the model and optimizer are partly restored, and {allocations}" if restored else allocations
-    return "the model and optimizer are partly restored: load again or discard them"
+        return f"{wording.partly}, and {allocations}" if restored else allocations
+    return f"{wording.partly}: {wording.retry}"
 
 
-def _shares_mesh(local: set[tuple[int, ...]]) -> bool:
+def _shares_mesh(local: set[tuple[int, ...]], device=None) -> bool:
     """Whether other ranks hold devices of this process's mesh."""
-    return len(local) < prod(list(mesh_device().shape))
+    return len(local) < prod(list((mesh_device() if device is None else device).shape))
 
 
 def _raise_partly_restored(
-    err: Exception, at: str, placed: list[str], total: int, shared_mesh: bool = False, placing: bool = False
+    err: Exception,
+    at: str,
+    placed: list[str],
+    total: int,
+    shared_mesh: bool = False,
+    placing: bool = False,
+    *,
+    wording: _PartialFailureWording = _LOAD_WORDING,
 ) -> None:
     """Re-raise ``err``, as a ``CheckpointError`` that says the live state is partly restored once a tensor was
     placed, and what to do about it (``_partly_restored_advice``). On a mesh other ranks share, a failure while
@@ -335,9 +358,10 @@ def _raise_partly_restored(
     if not placed and not (placing and shared_mesh):
         raise err
     first = f" (the first: {placed[0]})" if placed else ""
+    advice = _partly_restored_advice(shared_mesh, restored=bool(placed), wording=wording)
     raise CheckpointError(
-        f"the load failed at {at} after {len(placed)} of {total} tensors were placed{first}; "
-        f"{_partly_restored_advice(shared_mesh, restored=bool(placed))}. The error: {type(err).__name__}: {err}"
+        f"{wording.op} failed at {at} after {len(placed)} of {total} {wording.placed_items}{first}; "
+        f"{advice}. The error: {type(err).__name__}: {err}"
     ) from err
 
 
@@ -424,8 +448,14 @@ def load(
     rng: bool | None = None,
     strict: bool = True,
     threads: int | None = None,
+    trainable_only: bool = False,
 ) -> LoadResult:
     """Restore ``model`` and ``optimizer`` in place from the checkpoint directory ``ckpt_dir``.
+
+    With ``trainable_only``, only the model's parameters that require a gradient, their optimizer state, and every
+    buffer are restored, as ``save`` wrote them with ``trainable_only``; the frozen parameters and their moments keep
+    their values. A checkpoint saved that way and loaded without it is missing the frozen parameters, which ``strict``
+    refuses.
 
     Works on any mesh shape and parallelism: each destination shard reads only the bytes it needs. With ``strict``
     (default), a live tensor without an entry, or an entry of a requested role (model, and optimizer state when
@@ -485,6 +515,7 @@ def load(
         int(bool(strict)) + 2 * int(optimizer is not None),
         shown=f"strict={bool(strict)}, optimizer={'passed' if optimizer is not None else 'none'}",
     )
+    group.agree("trainable_only", int(bool(trainable_only)), shown=bool(trainable_only))
     # A resume: the generators come back with the scheduler or the dataloader, which some ranks may not pass (a
     # dataloader on rank 0 alone): the default is agreed, so the ranks of one training restore theirs together.
     passed = group.allgather(passed_components(scheduler=scheduler, dataloader=dataloader))
@@ -533,26 +564,43 @@ def load(
         # replaces is freed as it is replaced instead of at the end (the next forward rebuilds the cache).
         for state in fsdp_states:
             state._cached_shards.clear()
-        live: list[LiveTensor] = collect_model(model)
+        live_model = collect_model(model)
+        live: list[LiveTensor] = list(live_model)
         if optimizer is not None:
-            state_live, _ = collect_optimizer(optimizer, live)
+            state_live, _ = collect_optimizer(optimizer, live_model)
             live.extend(state_live)
-        return live, set(local_coords())
+        excluded = frozen_param_names(live_model) if trainable_only else set()
+        if trainable_only:
+            live = only_trainable(live)
+        return live, excluded, set(local_coords())
 
-    live, local = group.phase("collecting the live tensors", collect)
+    live, excluded, local = group.phase("collecting the live tensors", collect)
     by_key = {lt.key: lt for lt in live}
     roles = {"param", "buffer"} | ({"optimizer_state"} if optimizer is not None else set())
+    saved_trainable_only = bool(index.trainable_only)
 
     def plan_locally() -> LoadPlan:
         plan = create_load_plan(index, [lt.info for lt in live], roles=roles, local_coords=local)
         if strict and plan.missing:
+            hint = ""
+            if saved_trainable_only:
+                if not trainable_only:
+                    hint = (
+                        " (this checkpoint was saved with trainable_only=True; pass trainable_only=True to load only "
+                        "trainable parameters, or strict=False)"
+                    )
+                else:
+                    hint = (
+                        " (this checkpoint was saved with trainable_only=True; freeze the parameters it leaves out "
+                        "before loading, or pass strict=False)"
+                    )
             raise MissingKeyError(
-                f"{len(plan.missing)} live tensor(s) have no entry in the checkpoint: {plan.missing[:5]}"
+                f"{len(plan.missing)} live tensor(s) have no entry in the checkpoint: {plan.missing[:5]}{hint}"
             )
         for key, kplan in plan.keys.items():
             check_undeclared_fusion(by_key[key], kplan.entry)
         if optimizer is not None:
-            check_param_groups(optimizer, index.scalars, strict)  # before anything is placed
+            check_param_groups(optimizer, index.scalars, strict, excluded=excluded)  # before anything is placed
         return plan
 
     files = _DataFiles()
@@ -563,7 +611,8 @@ def load(
         in_part, whole_of_part = chunk_reads(plan)
         report = {
             "keys": sorted({kp.entry.key for kp in plan.keys.values()}),
-            "members": live_group_members(optimizer) if optimizer is not None else {},
+            "has_param": any(lt.info.role == "param" for lt in live),
+            "members": live_group_members(optimizer, excluded=excluded) if optimizer is not None else {},
             "in_part": in_part,
             "whole_of_part": whole_of_part,
         }
@@ -577,19 +626,35 @@ def load(
             if not group.is_coordinator:
                 return None
             reports = [json.loads(part.decode("utf-8")) for part in gathered]
+            if trainable_only and not any(report["has_param"] for report in reports):
+                raise CheckpointError("trainable_only: no parameter of the model requires a gradient")
             union_used = {key for report in reports for key in report["keys"]}
-            if strict and optimizer is not None:
+            unexpected = unexpected_keys(index, union_used, roles)
+            if strict and optimizer is not None and not unexpected:
                 check_member_union(index.scalars, [report["members"] for report in reports])
             checkers = elect_checkers(index, [(report["in_part"], report["whole_of_part"]) for report in reports])
-            verdict = {"unexpected": unexpected_keys(index, union_used, roles), "checkers": checkers}
+            verdict = {"unexpected": unexpected, "checkers": checkers}
             return checked_payload(json.dumps(verdict).encode(), "the unexpected keys and the elected checkers")
 
         verdict = json.loads(group.broadcast(group.phase("judging the unexpected entries", judge)))
         plan.unexpected = verdict["unexpected"]
         check = {(key, int(chunk)) for key, chunk in verdict["checkers"][group.rank]}
         if strict and plan.unexpected:
+            hint = ""
+            if trainable_only:
+                if not saved_trainable_only:
+                    hint = (
+                        " (this is a full checkpoint saved with trainable_only=False; frozen live parameters are not "
+                        "loaded when trainable_only=True — pass trainable_only=False for a full load, or strict=False "
+                        "to restore only the trainable subset)"
+                    )
+                else:
+                    hint = (
+                        " (trainable_only=True: some checkpoint entries are frozen in the live model or absent; "
+                        "unfreeze matching parameters or pass strict=False)"
+                    )
             raise UnexpectedKeyError(
-                f"{len(plan.unexpected)} checkpoint entr(ies) have no live tensor: {plan.unexpected[:5]}"
+                f"{len(plan.unexpected)} checkpoint entr(ies) have no live tensor: {plan.unexpected[:5]}{hint}"
             )
         stats: dict[str, float] = {"plan_s": time.perf_counter() - t0}
 
