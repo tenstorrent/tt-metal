@@ -50,7 +50,9 @@
 #endif
 #ifdef AMM_RD1
 #include "amm_rd1.h"
-#define AMM_IL_RD(src, dst, n) amm_dram_read(src, dst, n)
+// ICACHE (DESIGN.md 2.51): DRAM reads split to <= 1 KiB per command (amm_read<true>: amm_dram_read); an L1 weight's
+// reads are not DRAM reads and go whole (amm_read<false>), one call site each
+#define AMM_IL_RD(src, dst, n) amm_read<in1_dram>(src, dst, n)
 #else
 #define AMM_IL_RD(src, dst, n) noc_async_read(src, dst, n)
 #endif
@@ -87,6 +89,7 @@ __attribute__((noinline)) static void amm_il_recv() {
     Semaphore<> sender_sem(get_compile_time_arg_val(4));
     Semaphore<> receiver_sem(get_compile_time_arg_val(5));
     const auto s1 = TensorAccessor(in1_args, in1_addr);
+    constexpr bool in1_dram = in1_args.is_dram;
     volatile tt_l1_ptr uint32_t* il_go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM));
     volatile tt_l1_ptr uint32_t* il_baddr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM + 1));
     volatile tt_l1_ptr uint32_t* il_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM + 2));
