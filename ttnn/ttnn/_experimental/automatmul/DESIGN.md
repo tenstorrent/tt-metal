@@ -7955,6 +7955,46 @@ get_noc_addr); price: every slot is written each call (zeros included), so the b
 Audit (krn_audit, 13 new cases: th 1 / 4 / 8 / 16 incl. bf8 tiny, transposed tiles, L1 width / block-sharded experts,
 DRAM-sharded output on QB2 / Galaxy geometry) clean fabric off and FABRIC_BIT=1; regular picks unchanged.
 
+*Device results (SPM2, the landed code: tree 101a986ab1a + a0c47e4c940's Python; QB2 exabox 289656 qb2-120-p03t06 die
+0, Galaxy 289675 bh-glx-110-a08u20 chip 0 at its 75 W TDP; reset first, both completed):*
+- Tests (`test_automatmul_sparse.py`, one pytest process per test under a 240 s guard): 65 / 73 passed on each, and 65 /
+  73 under FABRIC_BIT=1 on Galaxy. The 8 failures were all in the ttnn.sparse_matmul reference, not in automatmul
+  (automatmul matched torch in every one). Transposed-tile experts: tt PCC 0.03-0.04. bf8 16 x 32 outputs: tt's
+  inactive slots not zero (bf4: tt's zero fill fails). The tests now use tt only where it matches torch; QB2 290513
+  (17e171addcf) then passed 73 / 73.
+- Race (sp_race.py, amm.sparse_matmul as the producer: b-sparse, grouped b-sparse, a-sparse, a and b sparse, indexed,
+  compact): 100 k producer calls each, consumers on both NoCs, 0 mismatched words, planted check counted (QB2; Galaxy
+  also under FABRIC_BIT=1).
+- io regression (`test_automatmul_io.py`): 610 passed, 2 skipped on both.
+- ABBA against ttnn.sparse_matmul's best (its model config plus a sweep of grid / in0_block_w; traced 10-call loop,
+  sustained median; tt hangs in indexed mode with a's outer batches > 1, which no cell uses):
+
+| cell | model | QB2 tt best (us) | QB2 amm (us) | QB2 amm / tt | Galaxy tt best (us) | Galaxy amm (us) | Galaxy amm / tt |
+|---|---|---|---|---|---|---|---|
+| q36_gu_b1 | qwen36 decode gate_up B=1 | 98.16 | 52.79 | 0.538 | 98.09 | 54.37 | 0.554 |
+| q36_gu_b8 | qwen36 decode gate_up B=8 | 438.86 | 388.08 | 0.884 | 437.23 | 494.95 | 1.132 |
+| q36_dn_b1 | qwen36 decode down B=1 | 54.18 | 39.85 | 0.736 | 54.33 | 42.51 | 0.783 |
+| q36_gu_p512 | qwen36 prefill gate_up (16 tile groups) | 3710.40 | 1406.79 | 0.379 | 3715.39 | 1412.68 | 0.380 |
+| g4_gu_dec | gemma4 decode gate_up | 117.29 | 143.89 | 1.227 | 117.27 | 153.65 | 1.310 |
+| g4_dn_dec | gemma4 decode down | 77.75 | 52.17 | 0.671 | 78.30 | 55.91 | 0.714 |
+| g4_gu_pd512 | gemma4 dense prefill chunk (all-ones) | 3259.58 | 2775.76 | 0.852 | 3586.28 | 3645.42 | 1.016 |
+| g4q_idx_gu | gemma4 QB2 indexed gate_up | 101.56 | 144.14 | 1.419 | 102.38 | 154.12 | 1.505 |
+| g4q_idx_dn | gemma4 QB2 indexed down | 41.05 | 34.81 | 0.848 | 42.26 | 35.00 | 0.828 |
+| kol_idx_gu | kolibri indexed gate_up | 46.83 | 60.64 | 1.295 | 47.04 | 64.47 | 1.370 |
+| gpt_gate_dec | gpt-oss decode gate | 170.31 | 84.43 | 0.496 | 170.97 | 89.39 | 0.523 |
+| gpt_down_dec | gpt-oss decode down | 114.10 | 84.42 | 0.740 | 114.16 | 89.37 | 0.783 |
+| glm_gu | glm53 _block gate_up | 720.69 | 482.74 | 0.670 | 723.59 | 475.38 | 0.657 |
+| glm_dn | glm53 _block down (a and b sparse) | 433.34 | 342.13 | 0.790 | 434.33 | 358.41 | 0.825 |
+| q36_gu_b8_t8 | qwen36 decode gate_up B=8, 8x32 tiles | 335.11 | 174.01 | 0.519 | 333.94 | 177.29 | 0.531 |
+| gpt_gate_ttr | gpt-oss decode gate, transposed-tile experts | 172.74 | 84.38 | 0.488 | 173.53 | 89.41 | 0.515 |
+| l1sh_gu | 8 experts L1 HEIGHT_SHARDED (one per core) | 50.75 | 39.80 | 0.784 | 50.83 | 43.42 | 0.854 |
+| q36_gu_p512_dsh | qwen36 prefill gate_up, DRAM WIDTH_SHARDED output | 3637.80 | 1438.28 | 0.395 | 3643.37 | 1428.80 | 0.392 |
+
+  Five cells are above tt and stay on SPM2's list, not landed until <= tt on both: gemma4 decode gate_up and the QB2
+  indexed gate_up, kolibri's indexed gate_up (decode, one column per core down K 2560-2816; the read-ahead depth was
+  not it, QB2 290513), q36 decode B=8 and gemma4's dense prefill chunk on Galaxy (activation copies per column part:
+  an activation multicast is being built).
+
 *tt-metal hang (SPM2, exabox 289366):* ttnn.sparse_matmul with indices and a's outer batches > 1 (e.g. a [1, 2, 32, K],
 3 ids) hangs: its in0 sender multicasts batchA x k batches, its compute loops num_active = k (sparse factory
 num_batch_compute). automatmul serves that mode (every outer batch takes the k slots); its tests compare it with torch
