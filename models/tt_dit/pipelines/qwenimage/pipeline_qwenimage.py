@@ -29,7 +29,12 @@ from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConf
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.cfg import CFGCombiner, create_submeshes, submesh_shape
 from models.tt_dit.pipelines.events import PipelineEventCallback, SectionEnd, SectionStart, null_callback
-from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin
+from models.tt_dit.pipelines.pipeline_api import (
+    PipelineAPIMixin,
+    base_device_params,
+    finish_device_params,
+    lookup_preset,
+)
 from models.tt_dit.pipelines.qwenimage.text_encoder import (
     EDIT_FORMAT,
     EDIT_PLUS_FORMAT,
@@ -378,25 +383,15 @@ class QwenImagePipeline(PipelineAPIMixin):
     """
 
     @classmethod
-    def get_device_params(
-        cls, mesh_shape: tuple[int, ...], *, edit: bool = False, dbcache: bool = False, **variant
-    ) -> dict:
-        """The preset's linear fabric and a trace region for its warm-up (this architecture's preset, else the other's);
-        ``edit`` for an edit checkpoint, ``dbcache`` for DBCache, which traces the leading block and the epilogue
-        separately from the remaining blocks."""
-        shape = tuple(mesh_shape)
-        if shape not in _PRESETS_BH and shape not in _PRESETS_WH:
-            known = ", ".join(map(str, sorted({*_PRESETS_BH, *_PRESETS_WH})))
-            msg = f"no Qwen-Image preset for mesh shape {shape}; known: {known}"
-            raise ValueError(msg)
-        bh_preset = shape in _PRESETS_BH if ttnn.device.is_blackhole() else shape not in _PRESETS_WH
-        if bh_preset:
-            trace_region_size = _BH_TRACE_REGION_SIZE
-        else:
-            trace_region_size = (_WH_EDIT_TRACE_REGION_SIZES if edit else _WH_TRACE_REGION_SIZES)[shape]
-        if dbcache:
-            trace_region_size = int(trace_region_size * 1.1)
-        return {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": trace_region_size}
+    def get_device_params(cls, mesh_shape: tuple[int, ...], *, edit: bool = False, **overrides) -> dict:
+        """A linear fabric and the preset's trace region for its warm-up; ``edit`` for an edit checkpoint."""
+        wh = _WH_EDIT_TRACE_REGION_SIZES if edit else _WH_TRACE_REGION_SIZES
+        bh = dict.fromkeys(_PRESETS_BH, _BH_TRACE_REGION_SIZE)
+        trace_region_size = lookup_preset(mesh_shape, wh=wh, bh=bh, pipeline="Qwen-Image")
+        params = base_device_params()
+        params["fabric_config"] = ttnn.FabricConfig.FABRIC_1D
+        params["trace_region_size"] = trace_region_size
+        return finish_device_params(params, overrides)
 
     @classmethod
     def create_pipeline(
