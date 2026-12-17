@@ -400,8 +400,9 @@ for w, Ms, kw in model_calls:                 # still warm up before a trace cap
 * A file holds JSON: a format version, the planning identity (the tree it was built from, the firmware bundle, the
   grid, the Galaxy settings, a fingerprint of the clock contour in use, the debug hooks and the `AMM_*` switches other
   than paths), and one entry per signature keyed by the weight layout's fingerprint and the call key. One file serves
-  every weight of a layout (shape, dtype, fidelity, placement), on any die of the same kind (plans do not depend on
-  the die's harvest).
+  every weight of a layout (shape, dtype, fidelity, placement), on any die of the same kind once planning is
+  harvest-free (HRV2, DESIGN.md §2.47); where the layout still carries a die's own harvested columns, a die with other
+  columns does not match the file's layouts and plans as usual (never a wrong plan).
 * `import_plans` refuses a file whose format version or any identity field differs (ValueError listing the fields),
   reading nothing. A debug hook, a newly opened device or a pinned clock afterwards drops the imported plans
   (planned again). A signature not in the file is planned as usual; an imported plan whose CB room the caller's L1
