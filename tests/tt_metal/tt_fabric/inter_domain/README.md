@@ -155,6 +155,7 @@ done
 | `CallsInDrainChangeNothing` | Cleanup ignores an unknown peer before and during service. Cleanup and disconnect leave never-connected and gracefully disconnected ports unchanged. |
 | `CleanupIdle` | Idle cleanup preserves drop counts. |
 | `CleanupRefusesASubmesh` | Passing a submesh fails before any port changes. |
+| `InvalidSourceStopsLink` | The host edits announced slots on a paused receiver. It checks the first invalid ID, 255 and the highest valid ID, credits, fused writes, termination and traffic after recovery. Two chips on the sending side exercise two outstanding channels and an idle channel zero. |
 | `DisconnectTimeoutNotifiesTheHost` | A missing peer marker puts the router in `NOTIFY_HOST`. A late marker cannot release it. |
 | `CleanupConfirmsWithMarkers` | Reconnect stays blocked until all markers arrive and the host records the drain. The healthy side needs at least two chips. |
 | `CleanupCountsPacketsFromTheFailedDomain` | Incoming traffic in `DRAIN` raises the receiver drop count and blocks reconnect. The failed side needs at least two chips. |
