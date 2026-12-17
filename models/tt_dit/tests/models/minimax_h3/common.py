@@ -16,13 +16,14 @@ from PIL import Image
 import ttnn
 from models.common.utility_functions import is_blackhole
 
+from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.weights_minimax_h3 import WeightsNotFoundError, resolve_weights_dir
 from ....utils.tensor import from_torch
 from ....utils.test import (
+    REQ_EXACT,
     line_params_8k_req_exact_devices,
     ring_params_4k_req_exact_devices,
     ring_params_8k_req_exact_devices,
-    ring_params_req_exact_devices,
 )
 
 # Fixed VAE work units: encoder (17, 256, 256) tiles, decoder (7, 16, 16) latent chunks.
@@ -117,13 +118,8 @@ def create_fractal_image(width: int, height: int) -> Image.Image:
 # `ltx_mesh_params.py` uses. Both carry `require_exact_physical_num_devices`, so exactly one runs on
 # any given cluster and the other skips.
 #
-# The fabric must be FABRIC_1D_RING: `CCLManager` runs ring collectives, and on a line fabric one
-# cannot resolve a forwarding direction (`TT_FATAL fabric.cpp:174 forwarding_direction.has_value()`).
-# 4x32 additionally takes the 8 KB router payload, matching Wan's 4x32 rows, and a trace region for
-# the quad's `trace_denoise`; the region is only reserved, so 4x8 pays nothing but address space.
-# The trace region holds one denoise capture per `bucket_ladder` rung resident at once.
+# Component tests keep their own copies: a fixed ring, since they launch ring CCLs whatever MINIMAX_H3_TOPOLOGY says.
 _L1_SMALL = 65536
-_ring = {**ring_params_req_exact_devices, "l1_small_size": _L1_SMALL}
 _ring_8k = {**ring_params_8k_req_exact_devices, "l1_small_size": _L1_SMALL}
 _ring_8k_trace = {**ring_params_8k_req_exact_devices, "trace_region_size": 1_175_000_000, "l1_small_size": _L1_SMALL}
 # Opt-in: both 4x8 rows match a 32-device Blackhole cluster; the line row is a comparison point.
@@ -132,11 +128,7 @@ _LINE_OPT_IN = pytest.mark.skipif(
     os.environ.get("MINIMAX_H3_LINE_FABRIC") != "1", reason="set MINIMAX_H3_LINE_FABRIC=1 to run the line-fabric row"
 )
 
-# Wormhole has 1.5 MB L1/core against Blackhole's larger budget, so the 64 KB reservation the
-# Blackhole meshes use leaves too little for the DiT's static circular buffers. Its fabric also caps
-# the router payload below 8 KB (conftest skips an 8 KB request on wormhole_b0), hence 4 KB.
-_L1_SMALL_WH = 32768
-_ring_4k = {**ring_params_4k_req_exact_devices, "l1_small_size": _L1_SMALL_WH}
+_ring_4k = {**ring_params_4k_req_exact_devices, "l1_small_size": 32768}
 
 # Both 4x8 rows ask for 32 devices, so `require_exact_physical_num_devices` cannot tell them apart the
 # way it separates 4x8 from 4x32 -- only the arch can. Without these marks a Wormhole cluster would also
@@ -144,14 +136,34 @@ _ring_4k = {**ring_params_4k_req_exact_devices, "l1_small_size": _L1_SMALL_WH}
 _BH_ONLY = pytest.mark.skipif(not is_blackhole(), reason="Blackhole-only mesh configuration")
 _WH_ONLY = pytest.mark.skipif(is_blackhole(), reason="Wormhole-only mesh configuration")
 
-MESH_4X8_RING = pytest.param((4, 8), _ring_8k, id="4x8", marks=_BH_ONLY)
-MESH_4X8_LINE = pytest.param((4, 8), _line_8k, id="4x8_line", marks=[_BH_ONLY, _LINE_OPT_IN])
-MESH_4X32_RING = pytest.param((4, 32), _ring_8k, id="4x32", marks=_BH_ONLY)
-MESH_4X32_RING_TRACED = pytest.param((4, 32), _ring_8k_trace, id="4x32_TRACED", marks=_BH_ONLY)
-# Links and residency come from the pipeline's `_PRESETS_WH`, so the row carries only device params.
-MESH_4X8_RING_WH = pytest.param((4, 8), _ring_4k, id="4x8_WH", marks=_WH_ONLY)
+# The rows open with `MiniMaxH3Pipeline.get_device_params` for their task; the quad is Blackhole-only (Wormhole skips
+# its rows). Links and residency come from the pipeline's presets, so a row carries only device params.
+_ROWS = {
+    "4x8": ((4, 8), {}, _BH_ONLY),
+    "4x8_line": ((4, 8), {"fabric_config": ttnn.FabricConfig.FABRIC_1D}, [_BH_ONLY, _LINE_OPT_IN]),  # experiment
+    "4x32": ((4, 32), {"trace_region_size": 0}, _BH_ONLY),  # untraced
+    "4x32_TRACED": ((4, 32), {}, _BH_ONLY),
+    "4x8_WH": ((4, 8), {}, _WH_ONLY),
+}
 
-GALAXY_MESHES = [MESH_4X8_RING, MESH_4X8_LINE, MESH_4X32_RING_TRACED, MESH_4X8_RING_WH]
+
+def mesh_row(row_id: str, task: str = "t2va"):
+    shape, overrides, marks = _ROWS[row_id]
+    params = MiniMaxH3Pipeline.get_device_params(shape, task=task, **overrides, **REQ_EXACT)
+    return pytest.param(shape, params, id=row_id, marks=marks)
+
+
+def galaxy_meshes(task: str = "t2va") -> list:
+    return [mesh_row(row_id, task) for row_id in ("4x8", "4x8_line", "4x32_TRACED", "4x8_WH")]
+
+
+MESH_4X8_RING = mesh_row("4x8")
+MESH_4X8_OPS = pytest.param((4, 8), _ring_8k, id="4x8", marks=_BH_ONLY)
+MESH_4X8_LINE = mesh_row("4x8_line")
+MESH_4X32_RING = mesh_row("4x32")
+MESH_4X8_RING_WH = mesh_row("4x8_WH")
+
+GALAXY_MESHES = galaxy_meshes()
 
 
 def fabric_topology(mesh_device) -> ttnn.Topology:

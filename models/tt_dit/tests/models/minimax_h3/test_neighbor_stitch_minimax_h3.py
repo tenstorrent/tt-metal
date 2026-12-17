@@ -25,7 +25,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import MODEL_NAME
 from ....utils import cache
 from ....utils.check import assert_quality
 from ....utils.conv3d import conv3d_blocking_hash
-from .common import MESH_4X8_RING, weights_subdir
+from .common import MESH_4X8_OPS, weights_subdir
 
 MINIMAX_H3_PIXEL_MEAN = (0.485, 0.456, 0.406)
 MINIMAX_H3_PIXEL_STD = (0.229, 0.224, 0.225)
@@ -52,7 +52,7 @@ def _decoder_state(weights_dir: str) -> dict[str, torch.Tensor]:
 
 
 @pytest.mark.timeout(2400)
-@pytest.mark.parametrize(("mesh_device", "device_params"), [MESH_4X8_RING], indirect=["mesh_device", "device_params"])
+@pytest.mark.parametrize(("mesh_device", "device_params"), [MESH_4X8_OPS], indirect=["mesh_device", "device_params"])
 def test_neighbor_stitch_matches_gather(mesh_device, reset_seeds):
     weights = weights_subdir("vae")
     if weights is None:

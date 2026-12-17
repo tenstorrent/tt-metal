@@ -61,7 +61,7 @@ import ttnn
 
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.weights_minimax_h3 import resolve_weights_dir
-from .common import MESH_4X8_RING_WH
+from .common import MESH_4X8_RING_WH, mesh_row
 from .common_av import weights_dir
 
 MOCK_CLUSTER_DESC = os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH", "")
@@ -70,15 +70,10 @@ pytestmark = pytest.mark.skipif(
     reason="mock-device-only test: set TT_METAL_MOCK_CLUSTER_DESC_PATH to a Wormhole 6U cluster descriptor",
 )
 
-# Same L1_SMALL the ref2va gates open with (test_pipeline_ref2va_minimax_h3.MESHES, test_performance_minimax_h3
-# `_REF2VA_L1_SMALL`): ref2va's taps=3 video encoder clashes with a larger pool. The mock reproduces that clash
-# too: at 65536 the vision tower's windowed SDPA fails its static circular-buffer check 23 s after the mesh opens.
-_L1_SMALL = 16384
-MESHES = [
-    pytest.param(shape, {**params, "l1_small_size": _L1_SMALL}, id=param.id, marks=param.marks)
-    for param in [MESH_4X8_RING_WH]
-    for shape, params in [param.values]
-]
+# Same ref2va L1_SMALL the ref2va gates open with: ref2va's taps=3 video encoder clashes with a larger pool. The mock
+# reproduces that clash too: at 65536 the vision tower's windowed SDPA fails its static circular-buffer check 23 s
+# after the mesh opens.
+MESHES = [mesh_row("4x8_WH", task="ref2va")]
 
 
 # The t2va gate (test_pipeline_minimax_h3.GALAXY_MESHES) opens the ring row as is.

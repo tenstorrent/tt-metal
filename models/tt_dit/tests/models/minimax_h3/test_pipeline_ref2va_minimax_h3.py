@@ -19,8 +19,9 @@ from models.perf.benchmarking_utils import BenchmarkProfiler
 
 from ....pipelines.minimax_h3.packing import padded_sequence_length
 from ....pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference, reference_from_video_file
+from ....pipelines.minimax_h3.pipeline_minimax_h3 import MINIMAX_H3_REF2VA_L1_SMALL_SIZE as _L1_SMALL
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline, select_bucket
-from .common import GALAXY_MESHES, create_fractal_image
+from .common import create_fractal_image, galaxy_meshes
 from .common_av import (
     artifact_dir,
     check_audio_sanity,
@@ -51,17 +52,8 @@ REF2VA_VBENCH_THRESHOLDS = {
     "imaging_quality": 0.44,
 }
 
-# 16384, not the other gates' 65536: the video VAE's taps=3 encoder (only ref2va reaches it) clashes with L1 above it.
-_L1_SMALL = 16384
-
-# Ring collectives require FABRIC_1D_RING; only `l1_small_size` differs from the other gates.
-# The shared shapes, but this suite runs a smaller L1_SMALL pool than they carry and reports it in
-# the measurement line, so the size is overridden rather than inherited.
-MESHES = [
-    pytest.param(shape, {**params, "l1_small_size": _L1_SMALL}, id=param.id, marks=param.marks)
-    for param in GALAXY_MESHES
-    for shape, params in [param.values]
-]
+# The shared rows with ref2va's smaller L1 small, which the measurement line reports.
+MESHES = galaxy_meshes(task="ref2va")
 
 
 REFERENCE_MEDIA = Path.home() / "h3_fl2va_artifacts" / "fl2va_first.mp4"

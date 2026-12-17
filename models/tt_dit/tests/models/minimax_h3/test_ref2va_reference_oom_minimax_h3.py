@@ -21,7 +21,7 @@ import ttnn
 from ....pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.references import prepare_references
-from .common import MESH_4X8_RING
+from .common import mesh_row
 from .common_av import weights_dir
 
 PROMPT = "Family theme park not too far from the road, with a nice picnic area and families having a good time."
@@ -36,11 +36,7 @@ CASES = [
     pytest.param(6, 3, 3, id="6img_3vid_3aud_ticket_oom_0.72GB"),
 ]
 
-MESHES = [
-    pytest.param(shape, {**params, "l1_small_size": 16384}, id=param.id, marks=param.marks)
-    for param in [MESH_4X8_RING]
-    for shape, params in [param.values]
-]
+MESHES = [mesh_row("4x8", task="ref2va")]
 
 
 def _dram_line(mesh_device, label: str) -> None:

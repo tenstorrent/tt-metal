@@ -97,7 +97,7 @@ from ...utils.conv3d import conv3d_blocking_hash
 from ...utils.tensor import bf16_tensor, from_torch, local_device_to_torch, pad_single
 from ...utils.tracing import StateTensor
 from ..events import DenoiseStep, PipelineEventCallback, event_section, null_callback
-from ..pipeline_api import PipelineAPIMixin
+from ..pipeline_api import PipelineAPIMixin, base_device_params, finish_device_params, lookup_preset
 from ..residency import Shard
 from .conditioning import MINIMAX_H3_PIXEL_MEAN as _MINIMAX_H3_PIXEL_MEAN
 from .conditioning import MINIMAX_H3_PIXEL_STD as _MINIMAX_H3_PIXEL_STD
@@ -548,6 +548,17 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
         "bucket_ladder": {"t2va": MINIMAX_H3_BUCKET_LADDER_4X8, "ref2va": MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8},
     },
 }
+
+
+# Device params per architecture. L1 small is mandatory (a bare open fails as "bank size is 0 B"). Wormhole's 1.5 MB L1
+# per core leaves the DiT's static circular buffers too little beside 64 KB, hence 32 KB there; ref2va's taps=3 video
+# VAE encoder clashes with a larger pool than 16 KB. The trace region holds one denoise capture per `bucket_ladder` rung;
+# it is only reserved, so a shape that does not trace pays nothing but address space.
+MINIMAX_H3_L1_SMALL_SIZE = {"Blackhole": 65536, "Wormhole": 32768}
+MINIMAX_H3_REF2VA_L1_SMALL_SIZE = 16384
+# Wormhole's fabric caps the router payload below 8 KB (Blackhole's 8 KB comes from the shared base).
+MINIMAX_H3_WH_ROUTER_PAYLOAD_BYTES = 4096
+MINIMAX_H3_TRACE_REGION_BYTES = 1_175_000_000
 
 
 def _presets_for_this_arch() -> tuple[str, dict[tuple[int, ...], dict]]:
@@ -1203,6 +1214,36 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             self._warmup_on_init()
 
     # ------------------------------------------------------------------ construction
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], *, task: str = "t2va", **overrides) -> dict:
+        """Kwargs for ttnn.open_mesh_device so that create_pipeline(mesh_device) works on this shape.
+
+        The fabric follows the preset topology (ring collectives need FABRIC_1D_RING: on a line fabric they have no
+        forwarding direction), and a preset that traces the denoise gets its trace region.
+        """
+        if task not in ("t2va", "ref2va"):
+            raise ValueError(f"task must be 't2va' (also serves fl2va) or 'ref2va', got {task!r}")
+        arch, presets = _presets_for_this_arch()
+        shape = tuple(mesh_shape)
+        # This chip type's preset goes through resolve_mesh_preset for its MINIMAX_H3_TOPOLOGY override.
+        if shape in presets:
+            preset = resolve_mesh_preset(shape)
+        else:
+            preset = lookup_preset(shape, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="MiniMax-H3")
+        params = base_device_params()
+        ring = preset["topology"] == ttnn.Topology.Ring
+        params["fabric_config"] = ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D
+        if arch == "Wormhole":
+            router = ttnn.FabricRouterConfig()
+            router.max_packet_payload_size_bytes = MINIMAX_H3_WH_ROUTER_PAYLOAD_BYTES
+            params["fabric_router_config"] = router
+        params["l1_small_size"] = (
+            MINIMAX_H3_REF2VA_L1_SMALL_SIZE if task == "ref2va" else MINIMAX_H3_L1_SMALL_SIZE[arch]
+        )
+        if preset.get("trace_denoise", False):
+            params["trace_region_size"] = MINIMAX_H3_TRACE_REGION_BYTES
+        return finish_device_params(params, overrides)
 
     @classmethod
     def _base_partitions(cls, task: str) -> tuple[str, ...]:

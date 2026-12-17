@@ -82,6 +82,10 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
         )
 
     @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        return super().get_device_params(mesh_shape, task="ref2va", **overrides)
+
+    @classmethod
     def _base_partitions(cls, task: str) -> tuple[str, ...]:
         return ("text_encoder", "vae", "audio_vae")
 

@@ -25,9 +25,9 @@ from ....pipelines.minimax_h3.packing_ref2va import (
     decode_reference_audio,
     reference_from_video_file,
 )
-from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+from ....pipelines.minimax_h3.pipeline_minimax_h3 import MINIMAX_H3_REF2VA_L1_SMALL_SIZE, MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.policy import align_num_frames, get_num_frames
-from .common import GALAXY_MESHES, create_fractal_image
+from .common import GALAXY_MESHES, create_fractal_image, galaxy_meshes
 from .common_av import (
     CALIBRATED_FOX_PROMPT,
     artifact_dir,
@@ -151,13 +151,8 @@ REF2VA_VIDEO_FILE = os.environ.get(
 )
 REF2VA_FALLBACK_VIDEO_FILE = os.path.expanduser("~/h3_fl2va_artifacts/fl2va_first.mp4")
 
-# ref2va's taps=3 video encoder clashes with the default L1 pool, so it runs a smaller L1_SMALL.
-_REF2VA_L1_SMALL = 16384
-REF2VA_MESHES = [
-    pytest.param(shape, {**params, "l1_small_size": _REF2VA_L1_SMALL}, id=param.id, marks=param.marks)
-    for param in GALAXY_MESHES
-    for shape, params in [param.values]
-]
+_REF2VA_L1_SMALL = MINIMAX_H3_REF2VA_L1_SMALL_SIZE
+REF2VA_MESHES = galaxy_meshes(task="ref2va")
 
 
 def _reference_video_path() -> str:

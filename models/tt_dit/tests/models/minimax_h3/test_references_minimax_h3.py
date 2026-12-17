@@ -21,8 +21,9 @@ from ....pipelines.minimax_h3 import packing as p
 from ....pipelines.minimax_h3 import packing_ref2va as rp
 from ....pipelines.minimax_h3 import policy
 from ....pipelines.minimax_h3 import references as R
+from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from ....utils.check import assert_quality
-from ....utils.test import ring_params_req_exact_devices
+from ....utils.test import REQ_EXACT
 
 # Base `packing` too: the rotary-clock gate pins both `_temporal_position_span` implementations.
 reference_before_encoder, reference_packing, reference_encoders, reference_base_packing = (
@@ -649,13 +650,11 @@ def _weights_dir() -> Path:
     return directory
 
 
-_L1_SMALL = 16384  # 65536 and 32768 clash with the taps=3 encoder CBs
-
-# The e2e ring fabric params: a LINE config happens to pass here but production never runs it.
+# The pipeline's ref2va params (a ring fabric): a LINE config happens to pass here but production never runs it.
 MESH_4X8 = [
     pytest.param(
         (4, 8),
-        {**ring_params_req_exact_devices, "l1_small_size": _L1_SMALL},
+        MiniMaxH3Pipeline.get_device_params((4, 8), task="ref2va", **REQ_EXACT),
         id="4x8",
     )
 ]
@@ -717,7 +716,6 @@ def _reference_case(case: str):
 @pytest.mark.parametrize("case", ["image", "audio", "video"])
 def test_encode_references_matches_reference(mesh_device, case, reset_seeds):
     """Per modality (the three encode paths fail independently); geometry asserted too, since the layout is built from it."""
-    from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 
     weights = _weights_dir()
     ours, theirs = _reference_case(case)
@@ -820,8 +818,6 @@ class _ProcessorStub:
 
 
 def _build(stub, prompt, references):
-    from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
-
     return MiniMaxH3Pipeline._build_ref2va_presentation(stub, prompt, references)
 
 
