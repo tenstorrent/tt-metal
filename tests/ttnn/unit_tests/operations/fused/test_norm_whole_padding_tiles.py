@@ -365,3 +365,29 @@ def test_scale_mask_softmax_explicitly_padded_row_major_mask(device):
     expected = ttnn.to_torch(ttnn.scale_mask_softmax(plain, scale=0.5, mask=expected_mask))
     result = ttnn.to_torch(ttnn.scale_mask_softmax(_padded(device, torch_input, [1, 1, 32, 128]), scale=0.5, mask=mask))
     assert_equal(expected, result)
+
+
+@pytest.mark.parametrize("norm", [ttnn.layer_norm, ttnn.rms_norm], ids=["layer_norm", "rms_norm"])
+def test_norm_row_major_affine_padded_past_its_logical_width(device, norm):
+    """A row-major gamma and beta of logical [1, 1, 4, 24] padded to [1, 1, 4, 32] are read as 4 physical 32-wide
+    pages; the rebuilt input keeps the first 3."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 64, 96]).bfloat16()
+    torch_gamma = torch.randn([1, 1, 4, 32]).bfloat16()
+    torch_beta = torch.randn([1, 1, 4, 32]).bfloat16()
+
+    def padded_rm(t):
+        host = ttnn.reshape(
+            ttnn.from_torch(t, layout=ttnn.ROW_MAJOR_LAYOUT), ttnn.Shape([1, 1, 4, 24]), ttnn.Shape([1, 1, 4, 32])
+        )
+        return ttnn.to_device(host, device)
+
+    def rm(t):
+        return ttnn.from_torch(t, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    plain = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    expected = ttnn.to_torch(norm(plain, weight=rm(torch_gamma[:, :, :3]), bias=rm(torch_beta[:, :, :3])))
+    result = ttnn.to_torch(
+        norm(_padded(device, torch_input, [1, 1, 64, 128]), weight=padded_rm(torch_gamma), bias=padded_rm(torch_beta))
+    )
+    assert_equal(expected, result)

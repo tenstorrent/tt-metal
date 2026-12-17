@@ -65,8 +65,9 @@ Tensor operand_on_input_grid(const Tensor& operand, const Tensor& input_arg, con
         const auto pages = static_cast<int32_t>(operand.physical_volume() / tt::constants::TILE_WIDTH);
         const int32_t kept = width / static_cast<int32_t>(tt::constants::TILE_WIDTH);
         if (pages > kept) {
-            const auto page_rows =
-                ttnn::reshape(operand, ttnn::Shape({static_cast<uint32_t>(pages), tt::constants::TILE_WIDTH}));
+            // A view of the physical pages: a row padded past its logical width still fills its 32-wide page.
+            const ttnn::Shape page_shape({static_cast<uint32_t>(pages), tt::constants::TILE_WIDTH});
+            const auto page_rows = operand.reshape(page_shape, page_shape);
             const auto trimmed = ttnn::slice(
                 page_rows,
                 ttsl::SmallVector<int32_t>{0, 0},
