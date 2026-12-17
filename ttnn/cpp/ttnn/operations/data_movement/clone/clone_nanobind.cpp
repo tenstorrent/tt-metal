@@ -31,6 +31,7 @@ void bind_clone_operation(nb::module_& mod) {
             * ROW_MAJOR_LAYOUT: Returns the tensor unpadded in the last two dimensions.
             * TILE_LAYOUT: Pads the tensor to ensure its width and height are multiples of 32.
             * If the input's current layout matches the specified layout, padding adjustments are applied to the last two dimensions as necessary.
+            * Converting FLOAT32 to BFLOAT16 rounds to nearest (ties away from zero). As a side effect the packer narrows NaN to inf and -0.0 to +0.0.
     )doc";
 
     ttnn::bind_function<"clone">(
