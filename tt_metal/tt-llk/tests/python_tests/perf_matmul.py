@@ -5,6 +5,7 @@ from itertools import chain
 from typing import Callable, List, Union
 
 import pytest
+from conftest import blackhole_only
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import (
     DataFormat,
@@ -59,6 +60,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATMUL_IN1_ALT,
+    MATMUL_ONE_STALL_END,
     MATMUL_ROW_MOP,
     NUM_BLOCKS,
     NUM_FACES,
@@ -221,6 +223,63 @@ def test_perf_matmul(
     kt_dim,
     math_fidelity,
 ):
+    _perf_matmul(
+        perf_report,
+        formats,
+        dest_acc,
+        dest_sync,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        math_fidelity,
+    )
+
+
+# The half sync section end the matmul_block kernels take (one stall for the post and the DEST half flip), which test_perf_matmul's
+# two stall end does not time: the same half sync ids with that end.
+@pytest.mark.perf
+@blackhole_only
+@parametrize(
+    **flat_axes(
+        MATMUL_AXIS_NAMES,
+        [c for c in PERF_MATMUL_COMBOS if c[2] == DestSync.Half],
+    ),
+    math_fidelity=ALL_MATH_FIDELITIES,
+)
+def test_perf_matmul_one_stall_end(
+    perf_report,
+    formats,
+    dest_acc,
+    dest_sync,
+    ct_dim,
+    rt_dim,
+    kt_dim,
+    math_fidelity,
+):
+    _perf_matmul(
+        perf_report,
+        formats,
+        dest_acc,
+        dest_sync,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        math_fidelity,
+        one_stall_end=True,
+    )
+
+
+def _perf_matmul(
+    perf_report,
+    formats,
+    dest_acc,
+    dest_sync,
+    ct_dim,
+    rt_dim,
+    kt_dim,
+    math_fidelity,
+    one_stall_end=False,
+):
     matmul_dims = generate_tile_dims(
         (
             [rt_dim * TILE_DIM, kt_dim * TILE_DIM],
@@ -236,6 +295,7 @@ def test_perf_matmul(
             MATH_FIDELITY(math_fidelity),
             DEST_SYNC(dest_sync),
             THROTTLE_LEVEL(),
+            *([MATMUL_ONE_STALL_END()] if one_stall_end else []),
             MATMUL_ROW_MOP(),
             LOOP_FACTOR(64),
             UNPACK_TRANS_FACES(Transpose.No),

@@ -151,6 +151,12 @@ constexpr bool matmul_end_fold_k = false;
 // the cells run main's math from its copy (namespace mm_main_rm) instead of llk_math_matmul.h, so test_matmul_main_rm_copy.py compares the two paths on the same cells
 #include "llk_math_matmul_main_rm_lib.h"
 #endif
+// MATMUL_ONE_STALL_END (Blackhole): the half sync section end of the matmul_block kernels, one stall for the post and the DEST half flip
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_ONE_STALL_END)
+#define MATMUL_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en, false /*next_op_sets_base*/, false /*main_section_end*/
+#else
+#define MATMUL_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en
+#endif
 #ifdef MATMUL_SFPU_AFTER
 // an SFPU op after the matmul block in one kernel (init once at the start, as Metal's full inits do): a negation of every tile of the block
 #include "ckernel_sfpu.h"
@@ -290,7 +296,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     if constexpr (PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE)
                     {
-                        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                        _llk_math_dest_section_done_<MATMUL_DEST_DONE_ARGS>();
                     }
                 }
             }

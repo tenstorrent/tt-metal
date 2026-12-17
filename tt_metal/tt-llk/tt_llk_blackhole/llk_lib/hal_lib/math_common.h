@@ -179,12 +179,37 @@ inline void math_dest_wait()
     sync::wait::semaphore<sync::StallTarget::Math | sync::StallTarget::Sfpu | sync::StallTarget::Sync, sync::SemaphoreCondition::WhileMaximum, MATH_PACK_SEM>();
 }
 
+// two stall section flip: advance the offset id, wait until math and SFPU1 drained, then write the new DEST base (skipped with next_op_sets_base,
+// whose successor writes the offset itself). The caller posts the semaphore before it. Kernels bound by the kernel config buffer keep its code size
+template <bool next_op_sets_base = false>
 inline void dest_section_flip()
 {
     ckernel::update_dest_offset_id();
-    std::uint32_t base_addr = ckernel::get_dest_buffer_base();
-    sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::MathIdle | sync::StallCondition::SfpuIdle>();
-    cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgMath::Offset, cfg::Sec::S0>(base_addr);
+    if constexpr (next_op_sets_base)
+    {
+        sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::MathIdle | sync::StallCondition::SfpuIdle>();
+    }
+    else
+    {
+        std::uint32_t base_addr = ckernel::get_dest_buffer_base();
+        sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::MathIdle | sync::StallCondition::SfpuIdle>();
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgMath::Offset, cfg::Sec::S0>(base_addr);
+    }
+}
+
+// Single stall section end: advance the offset id, one stall until math and SFPU1 drained (it holds the config write and the post), write the
+// new DEST base (skipped with next_op_sets_base: the successor writes DEST_TARGET_REG_CFG_MATH_Offset itself, set_dst_write_addr: base plus tile
+// index), then post. The base write follows the drain, as in the two stall flip, so no section in flight sees the new base.
+template <bool next_op_sets_base = false>
+inline void dest_section_post_flip()
+{
+    ckernel::update_dest_offset_id();
+    sync::wait::stall<sync::StallTarget::Sync | sync::StallTarget::Config, sync::StallCondition::MathIdle | sync::StallCondition::SfpuIdle>();
+    if constexpr (!next_op_sets_base)
+    {
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgMath::Offset, cfg::Sec::S0>(ckernel::get_dest_buffer_base());
+    }
+    sync::semaphore::post<MATH_PACK_SEM>();
 }
 
 template <DstStart Dst>

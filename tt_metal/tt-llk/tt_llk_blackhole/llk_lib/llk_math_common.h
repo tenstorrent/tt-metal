@@ -124,17 +124,36 @@ inline void _llk_math_wait_for_dest_available_()
  * In SyncHalf mode this resets the per-tile sync index and flips to the other DEST half so the packer can drain
  * the just-finished half while math proceeds in the other.
  *
+ * Two sequences, chosen by main_section_end. SyncHalf with main_section_end (the post-first sequence): set the semaphores (post), then flip: update the offset
+ * id, wait until math and SFPU drained, write the new DEST base. SyncHalf without it: update the offset id, wait once for math and SFPU
+ * (STALLWAIT SYNC|CFG), write the new DEST base (skipped with next_op_sets_base), then post. SyncFull only sets the semaphores.
+ *
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
  * @tparam is_fp32_dest_acc_en: Whether FP32 accumulation in the destination register is enabled.
+ * @tparam next_op_sets_base: Every math op that can follow writes DEST_TARGET_REG_CFG_MATH_Offset itself, so the flip skips that write.
+ *         Not for a successor that is the plain 32 bit unpack to DEST datacopy: it never writes the offset (see the offset comment in
+ *         llk_math_eltwise_unary_datacopy.h); its ZEROACC bank select is indifferent to a stale offset by that comment, which is not
+ *         measured with this flag.
+ * @tparam main_section_end: True (the default) is the post-first sequence. False, in SyncHalf, is the single stall end: base write,
+ *         one STALLWAIT(SYNC|CFG), post. The compute API gives it only to matmul_block kernels.
  */
-template <DstSync Dst, bool is_fp32_dest_acc_en>
+template <DstSync Dst, bool is_fp32_dest_acc_en, bool next_op_sets_base = false, bool main_section_end = true>
 inline void _llk_math_dest_section_done_()
 {
-    hal_lib::set_math_semaphores();
-    if constexpr (Dst == DstSync::SyncHalf)
+    if constexpr (Dst == DstSync::SyncHalf && main_section_end)
+    {
+        hal_lib::set_math_semaphores();
+        math_sync_tile_dst_index = 0;
+        hal_lib::dest_section_flip<next_op_sets_base>();
+    }
+    else if constexpr (Dst == DstSync::SyncHalf)
     {
         math_sync_tile_dst_index = 0;
-        hal_lib::dest_section_flip();
+        hal_lib::dest_section_post_flip<next_op_sets_base>();
+    }
+    else
+    {
+        hal_lib::set_math_semaphores();
     }
 }
 
