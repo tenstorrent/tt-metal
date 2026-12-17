@@ -56,7 +56,8 @@ The script generates a trace directory with:
 
 ```
 {out_dir}/
-    metadata.json           # Prompt, token IDs, model info
+    metadata.json           # Prompt, token IDs, model info, images
+    image_rows.safetensors  # With --image-rows: the image's rows ("rows", bf16)
     kv_cache/
         layer_0.safetensors # Contains separate K and V caches
         layer_1.safetensors
@@ -91,6 +92,13 @@ runner with `PREFILL_ENABLE_MIGRATION=0` (the default) and the producer with `PR
 ### Prompt Input
 - `--prompt-json FILE`: JSON file with `{"prompt": "..."}`
 - `--prompt TEXT`: Direct prompt text
+- `--token-ids-from DIR`: Reuse the token IDs of an existing golden
+
+### Image
+- `--image-rows FILE`: A `tests/golden_hf_vision.py` golden; its vision tokens go in as one image (start token, one
+  image token per row, end token), and their rows replace the token embeddings there. `metadata.json` records the
+  image under `images` (`start_pos`, `num_tokens`).
+- `--image-at N`: Token index the image goes in front of (default: the middle of the prompt)
 
 ### Processing
 - `--max-tokens N`: Truncate to N tokens (useful for testing)

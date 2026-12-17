@@ -47,6 +47,13 @@ Usage:
     python3 models/demos/minimax_m3/scripts/generate_golden_kv_cache.py \\
         --prompt "The capital of France is" \\
         --out /tmp/minimax_m3_golden
+
+    # With an image: its vision tokens from a tests/golden_hf_vision.py golden, inserted before token --image-at
+    G=/mnt/weka/model-cache/scratch/minimax/MiniMax-M3-cache/prefill/golden
+    python3 models/demos/minimax_m3/scripts/generate_golden_kv_cache.py \\
+        --token-ids-from $G/longbook_56320 --max-tokens 4096 \\
+        --image-rows /mnt/weka/model-weights/llm/minimax/MiniMax-M3/golden/vision/pasta.safetensors --image-at 2048 \\
+        --out $G/longbook_pasta_4674
 """
 
 import argparse
@@ -58,12 +65,13 @@ import time
 from pathlib import Path
 
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from tqdm import tqdm
 from transformers import AutoTokenizer
 
 # Make `models.demos.minimax_m3...` importable when run as a script (sys.path[0] is the script dir).
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from models.demos.minimax_m3.multimodal.media import IMAGE_END, IMAGE_START  # noqa: E402
 from models.demos.minimax_m3.reference.model import load_text_model  # noqa: E402
 from models.demos.minimax_m3.utils.model_variant import select_variant  # noqa: E402
 
@@ -106,6 +114,11 @@ def parse_args():
         "--prompt",
         type=str,
         help="Direct prompt text",
+    )
+    prompt_group.add_argument(
+        "--token-ids-from",
+        type=Path,
+        help="A golden directory: reuse its prompt's token ids (cut to --max-tokens), e.g. to add an image to it",
     )
 
     # Output
@@ -154,6 +167,19 @@ def parse_args():
         "the real schedule from sparse_attention_freq. Up to the MSA top-k window (2048 tokens) dense-only is "
         "identical to the default; above it does NOT match the real sparse model (pipeline testing only).",
     )
+    ap.add_argument(
+        "--image-rows",
+        type=Path,
+        default=None,
+        help="A tests/golden_hf_vision.py golden: its vision tokens ('final') go in as one image, expanded as the "
+        "media module does (start token, one image token per row, end token). Saved in bf16 as image_rows.safetensors.",
+    )
+    ap.add_argument(
+        "--image-at",
+        type=int,
+        default=None,
+        help="Token index (after --max-tokens) the image goes in front of (default: the middle of the prompt).",
+    )
 
     return ap.parse_args()
 
@@ -183,6 +209,7 @@ def tokenize_prompt(tokenizer, prompt: str, max_tokens: int, use_chat_template: 
             [{"role": "user", "content": prompt}],
             add_generation_prompt=True,
             tokenize=True,
+            return_dict=False,
         )
     else:
         ids = tokenizer(prompt)["input_ids"]
@@ -192,6 +219,16 @@ def tokenize_prompt(tokenizer, prompt: str, max_tokens: int, use_chat_template: 
         ids = ids[:max_tokens]
 
     return ids, len(ids)
+
+
+def insert_image(model_path, token_ids: list[int], rows_path: Path, at: int | None):
+    """``token_ids`` with the image of ``rows_path`` expanded in front of token ``at``, its first row's position and
+    its rows in bf16."""
+    rows = load_file(str(rows_path))["final"].to(torch.bfloat16)
+    image_token = json.loads((Path(model_path) / "config.json").read_text())["image_token_index"]
+    at = len(token_ids) // 2 if at is None else at
+    assert 0 <= at <= len(token_ids), f"--image-at {at}: the prompt has {len(token_ids)} tokens"
+    return token_ids[:at] + [IMAGE_START] + [image_token] * len(rows) + [IMAGE_END] + token_ids[at:], at + 1, rows
 
 
 def main():
@@ -215,19 +252,32 @@ def main():
     kv_cache_dir = out_dir / "kv_cache"
     kv_cache_dir.mkdir(exist_ok=True)
 
-    # Load prompt
-    print(f"[load] reading prompt...", flush=True)
-    prompt = load_prompt(args)
-    print(f"[load] prompt length: {len(prompt)} characters", flush=True)
-
     # Load tokenizer
     print(f"[load] loading tokenizer from {model_path}...", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
 
-    # Tokenize
-    use_chat_template = not args.no_chat_template
-    token_ids, seq_len = tokenize_prompt(tokenizer, prompt, args.max_tokens, use_chat_template)
-    print(f"[load] tokenized to {seq_len} tokens", flush=True)
+    if args.token_ids_from:
+        source = json.loads((args.token_ids_from / "metadata.json").read_text())
+        prompt, prompt_length_chars = source["prompt"], source["prompt_length_chars"]
+        use_chat_template = source["chat_template"]
+        token_ids = source["token_ids"][: args.max_tokens]
+        seq_len = len(token_ids)
+        print(f"[load] {seq_len} token ids from {args.token_ids_from}", flush=True)
+    else:
+        print(f"[load] reading prompt...", flush=True)
+        prompt = load_prompt(args)
+        prompt_length_chars = len(prompt)
+        print(f"[load] prompt length: {prompt_length_chars} characters", flush=True)
+        use_chat_template = not args.no_chat_template
+        token_ids, seq_len = tokenize_prompt(tokenizer, prompt, args.max_tokens, use_chat_template)
+        print(f"[load] tokenized to {seq_len} tokens", flush=True)
+    images = []
+    if args.image_rows:
+        token_ids, image_start, rows = insert_image(model_path, token_ids, args.image_rows, args.image_at)
+        seq_len = len(token_ids)
+        save_file({"rows": rows.contiguous()}, str(out_dir / "image_rows.safetensors"))
+        images.append({"start_pos": image_start, "num_tokens": len(rows), "source": str(args.image_rows)})
+        print(f"[load] image of {len(rows)} tokens at {image_start}: {seq_len} tokens", flush=True)
 
     # Build the self-contained torch reference (streams language_model.* weights via mmap).
     print(f"\n{'='*70}", flush=True)
@@ -297,7 +347,10 @@ def main():
         progress.update(1)
 
     with torch.no_grad():
-        model.prefill(input_ids, dense_only=args.dense_only, kv_callback=save_layer)
+        x = model.w.get("model.embed_tokens.weight")[input_ids[0]].to(torch.float32)
+        if images:
+            x[image_start : image_start + len(rows)] = rows.float()
+        model.forward_hidden(x[None], dense_only=args.dense_only, kv_callback=save_layer)
 
     progress.close()
     forward_time = time.time() - t0
@@ -315,10 +368,12 @@ def main():
         "dense_only": args.dense_only,
         # default (dense+MSA) matches the real model at any length; dense_only only up to the MSA top-k window.
         "attention_matches_real_model": (not args.dense_only) or seq_len <= model.cfg.dense_equiv_tokens,
-        "prompt_source": str(args.prompt_json) if args.prompt_json else "direct",
+        "prompt_source": str(args.prompt_json or args.token_ids_from or "direct"),
         "prompt": prompt[:500] + "..." if len(prompt) > 500 else prompt,  # Truncate for readability
-        "prompt_length_chars": len(prompt),
+        "prompt_length_chars": prompt_length_chars,
         "token_ids": token_ids,
+        # Image positions take the rows of image_rows.safetensors instead of their token embeddings.
+        "images": images,
         "n_tokens": seq_len,
         "num_layers": num_layers,
         "num_kv_heads": num_kv_heads,

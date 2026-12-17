@@ -6,7 +6,8 @@
 Builds the full 60-layer model with real bf16 weights via TtPrefillRuntime, runs prefill over the
 golden trace's prompt (one-shot or chunked), measures throughput over a few iterations, then
 PCC-checks every layer's post-RoPE K / raw V / MSA index_k against the golden trace from
-scripts/generate_golden_kv_cache.py.
+scripts/generate_golden_kv_cache.py. A trace with images (--image-rows) splices their rows over the image positions,
+served from its image_rows.safetensors.
 
 Env:
   PREFILL_TRACE_DIR   golden trace dir (metadata.json + kv_cache/layer_N.safetensors), or a bare trace name under the
@@ -122,7 +123,7 @@ from loguru import logger
 
 import ttnn
 from models.common.ci_failure import record_deterministic_failure
-from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.common.prefill.prefill_chunk import MEDIA_KEY_BYTES, MediaRef, PrefillChunk
 from models.demos.minimax_m3.tt.ccl import L1_SMALL_SIZE
 from models.demos.minimax_m3.tt.moe import shared_overlap
 from models.demos.minimax_m3.utils.fabric_env import ccl_topology_from_env, fabric_config_from_env
@@ -338,6 +339,8 @@ class RunSpec:
             raise ValueError(f"isl={self.isl}: need >= 1")
         if self.capacity is not None and self.capacity < 1:
             raise ValueError(f"capacity={self.capacity}: need >= 1")
+        if self.isl is not None and json.load(open(Path(self.trace_dir) / "metadata.json")).get("images"):
+            raise ValueError(f"isl={self.isl}: trace {self.trace_dir} has images, run it at its own length")
         return self
 
     @property
@@ -348,6 +351,43 @@ class RunSpec:
 
 def load_trace_tokens(trace_dir: str) -> list:
     return list(json.load(open(Path(trace_dir) / "metadata.json"))["token_ids"])
+
+
+class TraceImageReader:
+    """The media embedding reader over a trace's images: the value under each image's key, in the store's format."""
+
+    def __init__(self, trace_dir: str, hidden: int):
+        from safetensors.torch import load_file
+
+        from models.demos.minimax_m3.multimodal import format as media_format
+
+        images = json.load(open(Path(trace_dir) / "metadata.json")).get("images", [])
+        rows = load_file(str(Path(trace_dir) / "image_rows.safetensors"))["rows"] if images else None
+        self.images, self.values, first = [], {}, 0
+        for i, image in enumerate(images):
+            key = (i + 1).to_bytes(MEDIA_KEY_BYTES, "little")
+            n = image["num_tokens"]
+            buf = memoryview(bytearray(media_format.stored_nbytes(n, hidden)))
+            media_format.Header("image").write(buf)
+            media_format.embeddings(buf, hidden)[:] = rows[first : first + n].view(torch.int16).numpy()
+            first += n
+            self.images.append((image["start_pos"], image["start_pos"] + n, key))
+            self.values[key] = buf
+
+    def refs(self, chunks: list) -> list:
+        """The forward's MediaRefs: each image a non-empty chunk overlaps."""
+        return [
+            MediaRef(k, start, end, key)
+            for k, c in enumerate(chunks)
+            for start, end, key in self.images
+            if not c.is_empty and start < c.actual_end and end > c.actual_start
+        ]
+
+    def fetch_batch(self, requests) -> list:
+        return [self.values[r.media_key] for r in requests]
+
+    def close(self) -> None:
+        pass
 
 
 def tile_tokens(token_ids: list, isl: int) -> list:
@@ -427,6 +467,8 @@ def run_one(runtime, state: dict, mesh, spec: RunSpec, num_layers, hf_config) ->
     n_tokens = spec.isl if spec.isl is not None else n_trace  # tokens actually prefilled (the "isl")
     token_ids = tile_tokens(trace_ids, n_tokens) if n_tokens != n_trace else trace_ids
     n_pcc = min(n_tokens, n_trace)  # golden covers the trace only; causality keeps the tiled tail off it
+    images = TraceImageReader(spec.trace_dir, hf_config.hidden_size)
+    runtime.media_embedding_reader = images if images.images else None
     n_chunks = max(1, math.ceil(n_tokens / chunk))
     n_forwards = math.ceil(n_chunks / fwd_chunks)
     total = n_chunks * chunk
@@ -496,7 +538,7 @@ def run_one(runtime, state: dict, mesh, spec: RunSpec, num_layers, hf_config) ->
         chunks = [PrefillChunk(0, a, min(a + chunk, n_tokens)) if a < total else PrefillChunk(0, 0, 0) for a in starts]
         tokens = [padded[e.actual_start : e.actual_start + chunk] if not e.is_empty else [0] * chunk for e in chunks]
         inp = runtime.make_forward_input(tokens, [e.actual_start for e in chunks])
-        runtime.prefill_forward(inp, kv_cache, chunks)
+        runtime.prefill_forward(inp, kv_cache, chunks, media_refs=images.refs(chunks))
 
     def run_whole():  # cold, no mid-loop syncs — one barrier at the end
         for f in range(n_forwards):
