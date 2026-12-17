@@ -18,7 +18,14 @@ void kernel_main() {
     uint32_t value_address = get_arg_val<uint32_t>(runtime_args_counter++);  // value buffer address
     uint32_t mask_address = get_arg_val<uint32_t>(runtime_args_counter++);   // mask buffer address
     uint32_t gate_address = get_arg_val<uint32_t>(runtime_args_counter++);   // gate buffer address
-    const uint32_t work_list_arg_idx = runtime_args_counter;                 // then the work list
+    // With key ranges: the core's item count, then each item's two K/V step ranges [start0, end0, start1, end1) in
+    // work-list order. Then the work list.
+#ifdef KV_RANGES
+    const uint32_t num_range_items = get_arg_val<uint32_t>(runtime_args_counter++);
+    uint32_t range_arg = runtime_args_counter;  // the next item's ranges, advanced per item
+    runtime_args_counter += 4U * num_range_items;
+#endif
+    const uint32_t work_list_arg_idx = runtime_args_counter;
 
     constexpr uint32_t cb_query = tt::CBIndex::c_0;
     constexpr uint32_t cb_key = tt::CBIndex::c_1;
@@ -84,9 +91,9 @@ void kernel_main() {
         cb_push_back(cb, heads_per_item * tiles_per_head);
     };
 
-    // Reads one item's Q block and then its num_kv_steps K/V steps of Sk_chunk_t tiles each. The push
-    // order must match the cb_wait_front order in the compute kernel.
-    auto read_q_chunk = [&](const uint32_t item, const uint32_t num_kv_steps) {
+    // Reads one item's Q block and then its K/V steps of Sk_chunk_t tiles each: steps [0, num_kv_steps), or with key
+    // ranges the item's two step ranges. The push order must match the cb_wait_front order in the compute kernel.
+    auto read_q_chunk = [&](const uint32_t item, [[maybe_unused]] const uint32_t num_kv_steps) {
         const auto w = decode_work_item<q_num_chunks, Sq_chunk_t, q_heads, heads_per_item>(item);
 
         read_stacked_rows(cb_query, query_address_generator, qWt, w);
@@ -97,7 +104,7 @@ void kernel_main() {
 
         // Each step pushes K as soon as it lands, so the compute kernel starts QK^T while the step's mask
         // tiles and V are still in flight; those are issued together and waited for once.
-        for (uint32_t k_step = 0; k_step < num_kv_steps; ++k_step) {
+        auto read_kv_step = [&](const uint32_t k_step) {
             const uint32_t h_start = k_step * Sk_chunk_t;
             const uint32_t key_start_idx = key_offset + h_start * qWt;
             // K lands feature-major in cb_key (all Sk_chunk_t tiles of feature 0, then feature 1, ...),
@@ -128,7 +135,20 @@ void kernel_main() {
             cb_push_back(cb_attn_mask, mask_tiles);
 #endif
             cb_push_back(cb_value, v_tiles);
+        };
+#ifdef KV_RANGES
+        for (uint32_t r = 0; r < 2U; ++r) {
+            const uint32_t step_end = get_arg_val<uint32_t>(range_arg + 2U * r + 1U);
+            for (uint32_t k_step = get_arg_val<uint32_t>(range_arg + 2U * r); k_step < step_end; ++k_step) {
+                read_kv_step(k_step);
+            }
         }
+        range_arg += 4U;
+#else
+        for (uint32_t k_step = 0; k_step < num_kv_steps; ++k_step) {
+            read_kv_step(k_step);
+        }
+#endif
 #ifdef HAS_GATE
         read_stacked_rows(cb_gate, gate_address_generator, vWt, w);
 #endif
