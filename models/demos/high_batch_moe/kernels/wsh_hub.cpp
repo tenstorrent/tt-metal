@@ -9,7 +9,8 @@
 //   WSH_ROLE 1, compute: tilizes the row tile (KT tiles wide, CB 7 -> CB 8, x's format, fp32 DEST);
 //   WSH_ROLE 2, NCRISC (NOC1): a non-blocking loop over (each multicast into every NOC1 sub-rectangle of the cluster's
 //   rectangle: the hub's own with loopback, then the others; payload, then its flag as a 4-B multicast write through
-//   the same command buffer, which lands after the payload)
+//   the same command buffer, which lands after the payload). Wait for acknowledgments after both X and H.
+//   A local flush can leave the previous multicast in flight when H starts (see BH-85 in mclink.hpp).
 //     QA x: the row tile's NB blocks (s = NB i + b: BK tiles of CB 8) into slot s % NX of every rectangle core's x
 //        ring + flag (s + 1), linked; block s waits until every cluster core has popped block s - NX (its word in
 //        this feeder's XPROG: cores credit the feeder of the block that reuses the slot), and until block s - 2 has
@@ -249,7 +250,7 @@ void kernel_main() {
                     BK * xtile,
                     xscr_addr,
                     xflags + xs * 16);
-                noc_async_writes_flushed();
+                noc_async_write_barrier();
                 if (++b == NB) {
                     cb_pop_front(xst_cb, KT);
                     b = 0;
@@ -267,7 +268,7 @@ void kernel_main() {
                 *hscr = q + 1;
                 const uint32_t slot = hring + hs * KTD * htile;
                 mcast(slot, slot, KTD * htile, hscr_addr, hflags + hs * 16);
-                noc_async_writes_flushed();
+                noc_async_write_barrier();
                 ++q;
                 t_hm += wall() - a;
             }
