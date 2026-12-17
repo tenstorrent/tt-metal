@@ -192,10 +192,10 @@ class PrefillRuntime:  # structural contract — not a base class you must inher
         `set_d2h_ack_service(service)` on the runtime; without it the runner refuses
         PREFILL_LAYER_ACK_D2H=1 right after building the runtime.
 
-        As KV-writing layers finish, call `sink.layers_completed(layer_start, layer_end, slot_id,
-        actual_start, actual_end)` for the layers `[layer_start, layer_end)` (one layer, or a span), naming
-        the chunk `prefill_chunk` was given -- bind it per call rather than reading mutable state, since the
-        callback fires synchronously mid-forward. The consumer retires a chunk once completions cover all of
+        As KV-writing layers finish, call `sink.layers_completed(layer_start=, layer_end=, slot_id=,
+        pos_start=actual_start, pos_end=actual_end)`, whose fields are keyword-only, for the layers
+        `[layer_start, layer_end)` (one layer, or a span), naming the chunk `prefill_chunk` was given -- bind
+        it per call rather than reading mutable state, since the callback fires synchronously mid-forward. The consumer retires a chunk once completions cover all of
         its KV-writing layers.
 
         Layer indices MUST be GLOBAL: with rank-local indices every rank reports the same layers and the
