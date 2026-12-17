@@ -4,7 +4,7 @@
   quality predictor    : ... $V -I $S dnsmos INV.tsv OUT.jsonl   # DNSMOS P.835 SIG/BAK/OVRL + P.808 (mean and min over 9 s windows)
                          ... $V -I $S nisqa  INV.tsv OUT.jsonl   # NISQA v2 MOS, noisiness, discontinuity, coloration, loudness
   speaker similarity   : ... $V -I $S spk    INV.tsv OUT.jsonl   # ECAPA cosine of VAD-cut speech to the voice reference + anchors
-  lip sync             : ... $V -I $S sync   INV.tsv OUT.jsonl   # SyncNet LSE-D / LSE-C (clips with a voice reference and a video)
+  lip sync             : ... $V -I $S sync   INV.tsv OUT.jsonl   # SyncNet LSE-D / LSE-C (every row of INV with a video)
 INV.tsv columns: label, group, audio (npy [2,N]/[N,2] 32 kHz float, or a clip/wav), video (mp4 or -), voice_ref (wav or -).
 Models run on the channel mean at 16 kHz (DNSMOS, ECAPA, VAD, SyncNet via ffmpeg), NISQA on the channel mean at 32 kHz (it resamples to
 48 kHz itself).  Loudness and noise floor follow t2037/metrics2037.py (32 kHz, 50 ms frames, 10th percentile).  Rows are appended per label;
@@ -242,6 +242,9 @@ def make_spk():
             row["spk_cos"] = round(float(emb(s) @ ri["ref"]), 3)
             h = len(s) // 2
             row["spk_cos_halves"] = [round(float(emb(s[:h]) @ ri["ref"]), 3), round(float(emb(s[h:]) @ ri["ref"]), 3)]
+            x16 = mono16(get_audio(r["audio"]))  # per VAD stretch of 1 s or more: [start s, length s, cosine], for clips with two speakers
+            row["spk_cos_segments"] = [[round(st / 16000, 2), round((en - st) / 16000, 2), round(float(emb(x16[st:en]) @ ri["ref"]), 3)]
+                                       for st, en in vad_segments(x16) if en - st >= 16000]
         else:
             row["spk_cos"] = None
         return row
@@ -273,7 +276,7 @@ def main():
         from sync2077 import sync_clip
 
         def fn(r):
-            if r["ref"] == "-" or r["video"] == "-":
+            if r["video"] == "-":
                 return None
             a = get_audio(r["audio"])
             w = D / "sync-work" / f"{r['label']}.wav"

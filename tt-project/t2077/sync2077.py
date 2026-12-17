@@ -8,6 +8,7 @@ import glob
 import os
 import pickle
 import runpy
+import shutil
 import subprocess
 import sys
 from argparse import Namespace
@@ -43,6 +44,9 @@ def sync_clip(label, video, wav, threads=8):
         os.chdir(old_cwd)
     tracks = pickle.load(open(wd / "pywork/c/tracks.pckl", "rb"))
     flist = sorted(glob.glob(str(wd / "pycrop/c/0*.avi")))
+    for d in ("pyframes", "pyavi"):  # frames and the 25 fps copy are large; the face crops and tracks stay for a look
+        shutil.rmtree(wd / d, ignore_errors=True)
+    mkv.unlink()
     row = {"detector": "S3FD facedet_scale 0.25, min_face_size 100, min_track 100 frames @25 fps", "crop": "repo 224x224 face-track crop, crop_scale 0.40",
            "face_tracks": len(flist)}
     if not flist:
@@ -59,6 +63,7 @@ def sync_clip(label, video, wav, threads=8):
         m = np.mean(dists, axis=0)
         n = len(tracks[i]["track"]["frame"])
         res.append((n, float(m.min()), float(np.median(m) - m.min()), int(offset), float(np.mean(tracks[i]["proc_track"]["s"]))))
+    shutil.rmtree(wd / "pytmp", ignore_errors=True)
     best = max(res)
     row.update(face="track", track_frames=best[0], lse_d=round(best[1], 3), lse_c=round(best[2], 3), offset=best[3], face_half_size_px=round(best[4], 1),
                all_tracks=[[r[0], round(r[1], 3), round(r[2], 3), r[3]] for r in res])
