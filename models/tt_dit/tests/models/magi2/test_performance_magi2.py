@@ -694,21 +694,24 @@ def test_refiner_memory_after_preview(mesh_device):
         logger.info(f"REFINER MEMORY   {v}")
     logger.info(f"REFINER MEMORY ccl caches (GiB per device): preview {_ccl_caches(pipe.layout.ccl_manager)}, "
                 f"vae {_ccl_caches(pipe.vae_ccl)}")  # fmt: skip
-    long_prompt = prompt
-    while len(pipe._tokenizer()([long_prompt])["input_ids"][0]) < 7000:
-        long_prompt += " " + prompt
-    (long_text,) = pipe.encode_prompts([long_prompt])  # truncated to 7,000 tokens
+    # refine after the preview with prompts of 766 (T2V), 2,048 (the last 256-row K chunk, 65,536 rows per shard),
+    # 2,048 with 512-row K chunks forced (65,536 rows) and 2,049 tokens (512-row K chunks, 66,560 rows): K chunk vs rows
     from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as tr
 
-    for chunks, name, txt in ((2, "2525 tokens", text), (2, f"{long_text.shape[0]} tokens", long_text),
-                              (4, f"{long_text.shape[0]} tokens", long_text)):  # fmt: skip
-        tr.ROW_CHUNKS = chunks
-        name = f"{name}, {chunks} row chunks"
+    gen = torch.Generator().manual_seed(3)
+    k_chunk = tr.window_k_chunk
+    for n, force512 in ((766, False), (2048, False), (2048, True), (2049, False), (2525, False)):
+        txt = (torch.randn(n, 5120, generator=gen) * 0.5).bfloat16()
+        tr.window_k_chunk = (lambda rows, k: 512) if force512 else k_chunk
+        name = f"{n} tokens{' K 512' if force512 else ''}"
         try:
             pipe.refine(latent, txt, null_text, seed=SEED)
-            logger.info(f"REFINER MEMORY refine with {name}: ok, {pipe.run_info.get('refiner_rows')} rows")
+            logger.info(f"REFINER MEMORY refine with {name}: ok, rows {pipe.run_info.get('refiner_rows')}, "
+                        f"K {pipe.run_info.get('refiner_k_chunk')}")  # fmt: skip
         except Exception as e:  # noqa: BLE001
-            logger.info(f"REFINER MEMORY refine with {name}: {str(e).splitlines()[0][:400]}")
+            logger.info(f"REFINER MEMORY refine with {name}: {str(e).splitlines()[0][:300]}")
+        finally:
+            tr.window_k_chunk = k_chunk
         release_pool(pipe.layout.ccl_manager)
         gc.collect()
         log_dram(mesh_device, f"after refine ({name})")
