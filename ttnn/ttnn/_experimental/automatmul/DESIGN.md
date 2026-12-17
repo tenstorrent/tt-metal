@@ -9539,10 +9539,69 @@ columns a planning input; §2.26's per-die data and the probe itself stay.
   Each is a re-rank by the columns (the d0 rows' die has 7 west columns, the model 6: the d1-d3 rows' picks); the two
   near-placed 1D prep moves price lower on their own die than the old pick because the new placement on the model is
   also a better one there. The broadcast guard on the dies' columns changes no pick (identical with and without them).
-- **Gates (offline).** krn audit (`tools/krn_audit_h.cpp`: the release set on the model, the die's columns as
-  `die_phys_x`): 857 programs, doors OK under both tables, 0 response-VC lock exposures, fence OK; coverage 268 clean +
-  the 12 GCL refusals (unchanged). Planning (830 runs, cold, one thread, this Mac): median 6.1 ms, p99 51 ms, max 75 ms
-  (ed7043f203c: 6.1 / 51 / 75).
+- **Device check 1 (tree b335121a095 vs the merged head ed7043f203c vs tt-metal; exabox 288973 QB2 qb2-120-p03t06 dies
+  0-3, 288974 Galaxy bh-glx-110-a09u20 chips 0 / 2; `scratchpad/hrv2/dev/scripts/hrv2_dev.sh` through ibw_hrv2.sbatch =
+  ibw19 with the trees' mounts; template v2, reset first (host rc 0), end reset served, host reset on exit rc 0,
+  container removed).** io (`test_automatmul_io.py`, new tree): 610 passed, 2 skipped on both (incl.
+  test_io_die_columns). Cells: the 830-set's moved picks and the highest-spread ones (step 2), ABBA new a / old a / tt a
+  (tt screens its families on that die) / old b / new b / tt b (re-times tt a's winners), cmp4r / cmp7r, AMM_CKC=1;
+  sustained us, min over tags; tag spread median 0.03 %, max 3.3 % (sub86o_m32 in place, Galaxy c0). Dies (tt-smi
+  ENABLED_TENSIX_COL, the grid's columns): QB2 d0 0x1fdf 1-7, 11-13, 15 (7 west); d1 0x27ff 1-6, 10, 12-15 (6); d2
+  0x1bff 1-5, 7, 11-15 (6); d3 0x1ffb 1, 3-7, 11-15 (6) (= the 830 set's d0-d3); Galaxy c0 0x3fbf harvest 4 (6 west),
+  c2 0x3ff7 harvest 15 (7 west). new / tt per die (QB2 d0 d1 d2 d3 | Galaxy c0 c2):
+
+  | cell | in place | prep |
+  |---|---|---|
+  | il_q27_inproj_m32 | 0.812 0.849 0.850 0.852 \| 0.848 0.804 | 0.807 0.843 0.845 0.847 \| 0.840 0.791 |
+  | il_q27_inproj_m128 | 0.865 0.893 0.892 0.890 \| 0.855 0.852 | 0.845 0.871 0.872 0.868 \| 0.829 0.812 |
+  | sub84_m32 | **1.036** 0.979 0.982 0.982 \| 0.979 **1.043** | 0.824 0.917 0.921 0.922 \| 0.910 0.842 |
+  | sub86o_m32 | 0.966 0.985 0.982 0.974 \| 0.976 0.967 | 0.908 0.928 0.900 0.904 \| 0.917 0.907 |
+  | tra_m32 | 0.899 0.944 0.947 0.944 \| 0.969 0.891 | 0.883 0.934 0.937 0.936 \| 0.965 0.856 |
+  | t5120_m128 | 0.886 0.920 0.913 0.911 \| 0.935 0.882 | 0.768 0.811 0.810 0.809 \| 0.890 0.840 |
+  | notra_m1024 | 0.878 0.877 0.875 0.878 \| 0.794 0.803 | 0.878 0.876 0.875 0.879 \| 0.767 0.777 |
+  | l70_wo_p1k | 0.968 0.968 0.962 0.965 \| 0.963 0.957 | 0.942 0.943 0.937 0.938 \| 0.950 0.947 |
+  | q27_qkvg_p2k | 0.811 0.750 0.802 0.801 \| 0.728 0.739 | 0.811 0.750 0.750 0.801 \| 0.762 0.765 |
+
+  - **il_q27_inproj_m32 / m128 are not harvest-sensitive any more:** 0.79-0.89 of tt on all six dies, new = old within
+    1 % (their il read has ILNOC1 and the closed form since §2.33 rounds 12-19; §2.26's 1.077 was the INT tree).
+  - **new / old:** within +-1 % but sub84_m32 in place on the 7-west dies (QB2 d0 1.030, Galaxy c2 1.035: the model's
+    pcn 2 ibw 8 where the old per-die plan had pcn 4 ibw 16), l70_wo_p1k in place QB2 d0 1.040 (priced +2.8 %, the
+    move above) and t5120_m128 prep 1.009-1.024; faster: sub84_m32 prep 0.902 / 0.915 (7 west), tra_m32 prep QB2 d0
+    0.929.
+  - **The one failure: sub84_m32 in place on 7-west dies** (1.036 / 1.043 of tt; the old pick was over too: 1.006 /
+    1.008, as job B's 1.0087 on p01t01 d0, also 7 west). It is the row-11 link, below.
+  - **The measured harvest band of a fixed plan** (the same pick on every die of a platform; max / min of the sustained
+    time over the dies): automatmul 1.000-1.039 on every cell but q27_qkvg_p2k in place QB2 1.069 (d1) and sub84_m32
+    1.10-1.30; tt-metal's own (its winner screened per die) 1.000-1.081, tra_m32 Galaxy 1.129, sub84_m32 1.22. The
+    planner's priced band for the same picks (step 2) is under 1.012 on all of these cells but sub84 (1.08-1.10): the
+    hardware's is larger than the model's; it is the error band to expect between a price and a measurement on an
+    unknown die.
+- **sub84_m32: the row-11 response link, and ILNOC1 on a sub-device view (HRV2 step 3).** tt's own screen on QB2 d0 / d1
+  shows the same split: 1d g8x2 pcn 4 ibw 8 17.49 / 17.28 us (harvest-blind), g8x4 pcn 2 ibw 8 18.39 / 14.27. The il
+  read's page map puts core i's columns 2i, 2i + 1 in banks 2i mod 8, 2i + 1 mod 8: in the 8 x 4 box at (0, 0) the
+  banks 0, 1 readers are logical x 0 and 4, banks 4, 5 x 2 and 6. Bank 4's door (9, 11) and bank 0's (0, 11) share row
+  11; on NoC0 (X then Y) bank 4's responses to a reader west of the DRAM column run 9 -> 16 -> 0 -> x along row 11 and
+  share (0, 11) -> (1, 11) with bank 0's. Counted per link (`tools/sub84_links.py`, 64 K tiles x the reader's pcn
+  columns): pcn 2 on a 7-west die puts 1024 tiles on that link (x 6 is west, so both bank 4 / 5 reader columns wrap), on
+  a 6-west die 768; pcn 4 (8 x 2) 896 on both. At the measured door / link time per bf8 tile (~23.2 cycles, §2.30) that
+  is 23.8 k / 17.8 k / 20.8 k cycles: 17.6 / 13.2 / 15.4 us at 1.35 GHz, the measured order (18.07 / 13.96 / 17.21-17.55
+  us). ILNOC1 (§2.33 round 12) is the mechanism's fix, but its row-sharing pair came from the view's readers, which a
+  sub-device rectangle filters to its own rows: no pair, no cross reads on sub84 / sub86o (the offline audit's harness
+  kept the die's readers, so it built them with ILNOC1). Now `WeightLayout::bank_row` (the die's anchor row per bank)
+  survives the view and the pair is the die's. With banks 0 / 4 crossing on NoC1 the link counts become 768 (7 west) /
+  512 (6 west), harvest-independent in rank. The price is unchanged (a sub-device stays outside the il closed form,
+  §2.46 BLK-1), so no pick moves; the device result is below.
+
+- **Gates (offline; the tree merged with 491ebfadc3f, FAB).** krn audit (`tools/krn_audit_h.cpp` = FAB's krn_audit with
+  the geometry of probe_geometry: the model's phys_x and readers, the die's columns as die_phys_x): the 830 release
+  runs, 857 programs, doors OK under both tables, 0 response-VC lock exposures, fence OK, fabric off and fabric=1 alike;
+  the K5 / K6 / K7 launch check on the model and the die (grd=1, the real kernels): 857 / 857 OK; coverage 268 clean +
+  the 12 GCL refusals (unchanged). Pick diff against 491ebfadc3f: the 9 moves above, nothing else. Planning (830 runs,
+  cold, one thread, this Mac): median 5.5 ms, p99 53 ms, max 76 ms. Accuracy (the 547-config set, SCORER_ACCURACY.md,
+  each record forced to its measured config): priced on its die's columns (the harness's die mode: how a price is
+  compared with a measurement now, harvest accounted for) identical to 491ebfadc3f, stamped -0.0063 / rms 0.0669,
+  solved +0.0055 / 0.0572, 0 samples moved; priced on the column model -0.0077 / 0.0671 and +0.0046 / 0.0569 (81 samples
+  move, largest tra_m32 prep +0.099, q27_o_p512 -0.095, sub84_m32 prep -0.077: the harvest error).
 
 ## 3. Rejected or removed: do not retry
 
