@@ -82,10 +82,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
         llk_barrier::rendezvous(false /* is_action_thread */);
     }
     {
-        // L1_TO_L1 times each zone from unpack start to pack end, so every thread opens UNINIT.
+        // L1_TO_L1 times each zone from unpack start to pack end, so every thread opens UNINIT,
+        // and pack closes it only after unpack has opened it: the teardowns are a few cycles long.
         ZONE_SCOPED("UNINIT")
         _llk_unpack_A_uninit_<BroadcastType::NONE>();
         PROFILER_SYNC();
+#if defined(LLK_PROFILER)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            llk_barrier::rendezvous(false /* is_action_thread */);
+        }
+#endif
     }
 }
 #endif
@@ -192,6 +199,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ZONE_SCOPED("UNINIT")
         _llk_math_reconfig_remap_(false);
         PROFILER_SYNC();
+#if defined(LLK_PROFILER)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            llk_barrier::rendezvous(false /* is_action_thread */);
+        }
+#endif
     }
 }
 
@@ -261,6 +274,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ZONE_SCOPED("UNINIT")
         _llk_pack_untilize_uninit_(formats.pack_src);
         PROFILER_SYNC();
+#if defined(LLK_PROFILER)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            llk_barrier::rendezvous(true /* is_action_thread */);
+        }
+#endif
     }
 }
 
