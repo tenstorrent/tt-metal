@@ -1642,6 +1642,9 @@
     bh_p150b_civ2:
       timeout: 15
       tier: 2
+    bh_p150b_civ2_cephfs_canary:
+      timeout: 15
+      tier: 2
   owner_id: U08SXRPCTJ5 # Janko Mitrovic
   team: shield
   budget_type: unit
@@ -1663,6 +1666,9 @@
     bh_p150b_civ2:
       timeout: 15
       tier: 2
+    bh_p150b_civ2_cephfs_canary:
+      timeout: 15
+      tier: 2
   owner_id: U08SXRPCTJ5 # Janko Mitrovic
   team: shield
   budget_type: unit
@@ -1682,6 +1688,9 @@
       timeout: 20
       tier: 2
     bh_p150b_civ2:
+      timeout: 30
+      tier: 2
+    bh_p150b_civ2_cephfs_canary:
       timeout: 30
       tier: 2
   owner_id: U08SXRPCTJ5 # Janko Mitrovic
@@ -2118,6 +2127,9 @@
   model_family: Panoptic-DeepLab
   skus:
     bh_p150b_civ2:
+      timeout: 8
+      tier: 3
+    bh_p150b_civ2_cephfs_canary:
       timeout: 8
       tier: 3
   owner_id: U09LK84G4TF # Nikola Milicevic

@@ -43,7 +43,8 @@ def test_behavior_jobs_keep_hardware_tiers_and_workflow_selectors(backend):
     # Llama's single-device sweeps use CIv2 runners for the same hardware profiles.
     ci_skus = {"wh_n150": "wh_n150_civ2", "bh_p150": "bh_p150b_civ2"} if backend == "llama3.1-8b" else {}
     expected_tiers = {ci_skus.get(sku, sku): config["tier"] for sku, config in original["skus"].items()}
-    assert {sku: config["tier"] for sku, config in behavior["skus"].items()} == expected_tiers
+    behavior_skus = {sku: config for sku, config in behavior["skus"].items() if "cephfs_canary" not in sku}
+    assert {sku: config["tier"] for sku, config in behavior_skus.items()} == expected_tiers
     assert set(expected_tiers.values()) <= {1, 2}
     for tier in (1, 2):
         workflow = yaml.load(

@@ -265,7 +265,7 @@
     export HF_MODEL=meta-llama/Llama-3.1-8B-Instruct
     export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.1-8B-Instruct
     case "{sku}" in
-      wh_n150_civ2|bh_p150b_civ2|bh_p150b_civ2_cephfs_canary)
+      wh_n150_civ2|wh_n150_civ2_cephfs_canary|bh_p150b_civ2|bh_p150b_civ2_cephfs_canary)
         # This isolated suite does not use the demo's model_location_generator fixture.
         # Match its CIv2 LFC download before the model's local-files-only CI load.
         model_cache_root="${TMPDIR:-/tmp}/ttnn_model_cache"
@@ -301,6 +301,10 @@
       tier: 1
       release_ready: false
     bh_p150b_civ2_cephfs_canary:
+      timeout: 45
+      tier: 1
+      release_ready: false
+    wh_n150_civ2_cephfs_canary:
       timeout: 45
       tier: 1
       release_ready: false

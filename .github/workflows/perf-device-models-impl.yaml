@@ -119,7 +119,7 @@ jobs:
           original_matrix='[
             {"name": "N300 WH B0 Set 1", "arch": "wormhole_b0", "runs-on": ["tt-ubuntu-2204-n300-stable"], "machine-type": "CIv2", "civ2-compatible": true, "timeout": 120, "job-set1": true},
             {"name": "N300 WH B0 Set 2", "arch": "wormhole_b0", "runs-on": ["tt-ubuntu-2204-n300-stable"], "machine-type": "CIv2", "civ2-compatible": true, "timeout": 120, "job-set1": false},
-            {"name": "P150 BH", "arch": "blackhole", "runs-on": ["tt-ubuntu-2204-p150b-stable"], "machine-type": "CIv2", "civ2-compatible": true, "timeout": 120, "job-blackhole-set1": true}
+            {"name": "P150 BH", "arch": "blackhole", "runs-on": ["tt-ubuntu-2204-p150b-viommu-cephfs-canary"], "machine-type": "CIv2", "civ2-compatible": true, "timeout": 120, "job-blackhole-set1": true}
           ]'
 
           # Filter matrix based on selected models
@@ -175,7 +175,7 @@ jobs:
         - ${{ github.workspace }}/docker-job:/work # Subdir to workaround https://github.com/actions/runner/issues/691
         - /dev/hugepages-1G:/dev/hugepages-1G
         - /mnt/MLPerf:/mnt/MLPerf:ro
-      options: "--device /dev/tenstorrent -e TT_GH_CI_INFRA"
+      options: ${{ format('--device /dev/tenstorrent -e TT_GH_CI_INFRA{0}', contains(join(matrix.test-info.runs-on, ','), 'cephfs-canary') && ' -v /mnt/ci-data:/mnt/ci-data:ro -e TT_CI_DATA_DIR' || '') }}
     defaults:
       run:
         shell: bash

@@ -56,6 +56,7 @@ on:
           - "bh_quietbox_2 (BH QB2)"
           - "bh_galaxy (BH Galaxy)"
           - "bh_p150b_civ2 (P150b CIv2)"
+          - "bh_p150b_civ2_cephfs_canary (P150b CephFS canary)"
       platform:
         required: false
         type: choice
