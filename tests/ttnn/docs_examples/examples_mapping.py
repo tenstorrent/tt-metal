@@ -17,6 +17,7 @@ from . import test_reduction_examples as reduction
 from . import test_normalization_examples as normalization
 from . import test_embedding_examples as embedding
 from . import test_pooling_examples as pooling
+from . import test_convolution_examples as convolution
 from . import test_ccl_examples as ccl
 
 FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
@@ -464,7 +465,7 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     "ttnn.embedding": embedding.test_embedding,
     # Convolution
     # "ttnn.conv1d": convolution.test_conv1d, # Lack of example
-    # "ttnn.conv2d": convolution.test_conv2d, # Lack of example
+    "ttnn.conv2d": convolution.test_conv2d,
     # "ttnn.experimental.conv3d": convolution.test_conv3d, # Lack of example
     # "ttnn.conv_transpose2d": convolution.test_conv_transpose2d, # Lack of example
     # "ttnn.prepare_conv_weights": convolution.test_prepare_conv_weights, # Lack of example

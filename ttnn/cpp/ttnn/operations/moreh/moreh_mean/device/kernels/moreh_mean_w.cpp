@@ -100,8 +100,12 @@ void kernel_main() {
             dfb_reduction_input_obj.wait_front(onetile);
             if constexpr (!is_w_single_tile) {
                 dfb_accum_dst_obj.wait_front(onetile);
+                // UnpackToDest on accum_dst unpacks this reload straight into Dest, which MATH holds here
+                // (tile_regs_acquire above): lend it to the unpacker for the copy. Both calls are no-ops off Quasar.
+                tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
                 copy_tile_init_with_dt(dfb_accum_dst_obj);
                 copy_tile(dfb::accum_dst, 0, reduce_dst_idx);
+                tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
             }
 
 #if defined FP32_DEST_ACC_EN

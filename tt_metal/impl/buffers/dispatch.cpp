@@ -1169,9 +1169,6 @@ bool write_to_device_buffer(
     // TODO: When writing to L1, modify this function to use enqueue_write_to_core
     // Determine whether pinned direct read is feasible, and derive src noc params
     const bool is_unpadded = (buffer.page_size() == buffer.aligned_page_size());
-    TT_FATAL(
-        src_page_stride == 0 || (!is_sharded(buffer.buffer_layout()) && pinned_memory == nullptr),
-        "A source page stride is supported for unpinned writes to interleaved buffers only");
     const bool has_pinned_inputs = (src != nullptr && pinned_memory != nullptr);
     // The pinned interleaved path sends the whole buffer in one write_paged command, whose byte length the dispatcher
     // computes in 32 bits.
@@ -1384,9 +1381,8 @@ bool write_to_device_buffer(
         dispatch_params_variant);
     TT_ASSERT(dispatch_params != nullptr);
     TT_FATAL(
-        src_page_stride == 0 || (src_page_stride >= buffer.page_size() && !dispatch_params->write_large_pages()),
-        "Source page stride {} must be at least the page size {}, and the pages must fit one prefetch command",
-        src_page_stride,
+        src_page_stride == 0 || !dispatch_params->write_large_pages(),
+        "Pages written with a source page stride must fit one prefetch command; page size {}",
         buffer.page_size());
     dispatch_params->src_page_stride = src_page_stride;
 
