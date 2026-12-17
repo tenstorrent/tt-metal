@@ -11,6 +11,7 @@ PHASE=${1:?phase}; BUDGET=${2:?budget}
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "job2073: budget 150..570, got $BUDGET"; exit 2; }
 case $PHASE in
   sound1) ARMS=control,level,ownlen,clamp,bind;;   # the pair first (keys unset, then the level key), the cold-prone arm last
+  voice1) ARMS=both,plain,first,last,nokf,plainboth; export T2073_RAW=0;;   # where the voice is lost: job 432's form first (sha check), then the supported form, one input at a time; no raw frames
   default1) ARMS=control;;   # the default path on a later head: keys unset, against job 432's control
   *) echo "job2073: unknown phase $PHASE"; exit 2;;
 esac

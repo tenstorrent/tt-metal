@@ -52,7 +52,12 @@ V6_META = os.environ.get("T2073_V6_META", "/home/smarton/fasth3/data/flash-fl-vo
 WARM_NEED_S = float(os.environ.get("T2073_WARM_NEED_S", "150"))  # a cold clip of an arm (kernels, programs)
 KEEP_RAW = os.environ.get("T2073_RAW", "1") == "1"  # the frames as the pipeline gave them (yuv420, 376 MB a clip)
 WIDTH, HEIGHT, FPS, FORWARDS, TASK = 1344, 768, 24, 6, "ref2va"
-SOUND_KEYS = ("MINIMAX_H3_FLASH_AUDIO_LEVEL", "MINIMAX_H3_FLASH_AUDIO_LIMIT", "MINIMAX_H3_FLASH_VOICE_OWN_LENGTH")
+SOUND_KEYS = (
+    "MINIMAX_H3_FLASH_AUDIO_LEVEL",
+    "MINIMAX_H3_FLASH_AUDIO_LIMIT",
+    "MINIMAX_H3_FLASH_VOICE_OWN_LENGTH",
+    "MINIMAX_H3_PROMPT_KEYFRAMES",  # phase voice1, arm nokf
+)
 LEVEL_DB = os.environ.get("T2073_LEVEL_DB", "-18.3")
 ARM_KEYS = {
     "control": {},
@@ -60,8 +65,31 @@ ARM_KEYS = {
     "level": {"MINIMAX_H3_FLASH_AUDIO_LEVEL": LEVEL_DB},
     "clamp": {"MINIMAX_H3_FLASH_AUDIO_LIMIT": "off"},  # the authors' hard clamp, no peak scale
     "bind": {},
+    # phase voice1 (where the voice is lost): the arms differ in their reference list (ARM_REFS), not in a sound key
+    "both": {},
+    "plain": {},
+    "first": {},
+    "last": {},
+    "plainboth": {},
+    "nokf": {"MINIMAX_H3_PROMPT_KEYFRAMES": "0"},  # both anchors + voice, the anchors left out of the prompt encode
 }  # the sound keys in os.environ for the arm's requests (every other sound key is out of it)
 # The card's line that ties a voice to a speaker, added after the served prompt for the arm `bind`.
+# The reference list of an arm, in request order: "first" / "last" are anchored pictures (job 432's form), "plain" is
+# the first picture as a plain picture reference (the authors' supported voice form: picture + voice), "voice" the voice.
+ARM_REFS = {
+    "plain": ("plain", "voice"),
+    "first": ("first", "voice"),
+    "last": ("last", "voice"),
+    "plainboth": ("plain", "first", "last", "voice"),
+}
+REFS_432 = ("first", "last", "voice")  # every other arm: job 432's request
+ARM_KIND = {
+    "plain": "plain picture (the first picture) with a voice: the authors' supported voice form on this scene",
+    "first": "first picture (anchor) with a voice",
+    "last": "last picture (anchor) with a voice",
+    "plainboth": "plain picture (the first picture) + first + last picture with a voice",
+    "nokf": "first + last picture with a voice, the pictures left out of the prompt encode",
+}
 ARM_PROMPT_TAIL = {"bind": " <Audio 1> is the voice-timbre reference for the hedgehog."}
 # The first render's start-noise hashes (task 1870, v6/dump/meta.json), used when T2073_V6_META cannot be read.
 V6_NOISE = {"cond_anchor": "d53b5df415da332cd106", "video": "86f4a49fd5b0211e64e8", "audio": "0373310fab9b8f55dd36"}
@@ -233,15 +261,17 @@ def _arm_env(arm):
             os.environ.pop(k, None)
 
 
-def _refs(first, last):
+def _refs(first, last, arm="control"):
     from models.tt_dit.pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference, decode_reference_audio
 
     wave_, rate = decode_reference_audio(str(IN / INPUTS["voice"]))  # (channels, samples), the file's own rate
-    return [
-        MiniMaxH3Reference(image=first, anchor="first"),
-        MiniMaxH3Reference(image=last, anchor="last"),
-        MiniMaxH3Reference(audio=wave_, sample_rate=rate),
-    ]
+    make = {
+        "first": lambda: MiniMaxH3Reference(image=first, anchor="first"),
+        "last": lambda: MiniMaxH3Reference(image=last, anchor="last"),
+        "plain": lambda: MiniMaxH3Reference(image=first),
+        "voice": lambda: MiniMaxH3Reference(audio=wave_, sample_rate=rate),
+    }
+    return [make[k]() for k in ARM_REFS.get(arm, REFS_432)]
 
 
 def _forget(pipeline):  # kept prompt and picture encodes are cleared before every clip (as drive2058.py)
@@ -647,7 +677,8 @@ def _arm(pipeline, arm, prompt, refs, ctx, state):
             "weights": os.environ.get("T2073_FLASH", ""),
             "task": TASK,
             "model": "HyperFlow-Flash",
-            "kind": "first + last picture with a voice",
+            "kind": ARM_KIND.get(arm, "first + last picture with a voice"),
+            "references": list(ARM_REFS.get(arm, REFS_432)),
             "seed": SEED,
             "frames": FRAMES,
             "size": [WIDTH, HEIGHT],
@@ -769,10 +800,13 @@ def _run(mesh_device):
     _say(
         f"load {load_s} s, tree {pins['tree_commit'][:12]}, level key known {pins['level_key_known']}, {_left():.0f} s left"
     )
-    refs = _refs(first, last)
     state = {"calls": 0}
     for arm in todo:
-        _arm(pipeline, arm, prompt, refs, ctx, state)
+        try:
+            _arm(pipeline, arm, prompt, _refs(first, last, arm), ctx, state)
+        except ValueError as e:  # a request the tree refuses (its message is the row): the other arms still run
+            (OUT / f"{arm}-s{SEED}.refused.txt").write_text(f"{JOB} {type(e).__name__}: {e}\n")
+            print("T2073 REFUSED " + json.dumps({"arm": arm, "error": str(e)[:600]}), flush=True)
     rows = {a: json.loads(_row_path(a).read_text()) for a in ARMS if _row_path(a).exists()}
     if len(rows) == len(ARMS):
         pair = {
