@@ -1051,3 +1051,55 @@ def test_a_short_condition_stream_keeps_its_caps_rows_in_the_source_table(monkey
     )
     assert [at for _, at in fake._pending_prefix] == [0, 2048, 2048 + 149632]
     assert fake._static_prefix_rows == 2048 + 149632 + 2432
+
+
+def test_flash_limits_a_waveform_past_full_scale_by_its_peak_and_leaves_every_other_one_bit_for_bit():
+    hot = torch.tensor([[[0.5, -1.6, 0.8, 1.2]]])
+    scaled = pf.limit_waveform(hot, "scale")
+    assert scaled.abs().max() == 1.0 and (scaled.abs() >= 1.0).sum() == 1, "one sample at the peak, none clipped"
+    assert torch.allclose(scaled, hot / 1.6)  # the shape is kept
+    quiet = torch.tensor([[[0.5, -0.99, 0.0, 1.0]]])
+    assert torch.equal(pf.limit_waveform(quiet, "scale"), quiet), "a clip within full scale is byte-equal"
+    assert torch.equal(pf.limit_waveform(hot, "off"), hot.clamp(-1, 1)), "the off key is the hard clamp"
+
+
+def test_flash_decodes_audio_with_the_clamp_left_off_only_for_the_call_and_the_off_key_keeps_it(
+    monkeypatch, expect_error
+):
+    seen = []
+
+    def base_decode(self, audio_decoder, *args, **kwargs):
+        seen.append(audio_decoder.pre_clamp)
+        return torch.tensor([[[0.5, -2.0]]])
+
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_decode_audio", base_decode)
+    decoder = SimpleNamespace(pre_clamp=False)
+    flash = object.__new__(MiniMaxH3FlashPipeline)
+    monkeypatch.setattr(flash, "_prepare_audio_decoder", lambda: decoder, raising=False)
+    monkeypatch.delenv(pf.FLASH_AUDIO_LIMIT_ENV, raising=False)
+    out = flash._decode_audio(decoder, None, 1)
+    assert seen == [True] and decoder.pre_clamp is False, "set for the call, put back after"
+    assert out.abs().max() == 1.0 and torch.allclose(out, torch.tensor([[[0.25, -1.0]]]))
+    monkeypatch.setenv(pf.FLASH_AUDIO_LIMIT_ENV, "off")
+    out = flash._decode_audio(decoder, None, 1)
+    assert seen == [True, False] and torch.equal(out, torch.tensor([[[0.5, -1.0]]])), "off: the hard clamp, as it was"
+    monkeypatch.setenv(pf.FLASH_AUDIO_LIMIT_ENV, "soft")
+    with expect_error(ValueError, pf.FLASH_AUDIO_LIMIT_ENV):
+        flash._decode_audio(decoder, None, 1)
+
+
+def test_flash_warms_and_captures_the_audio_decode_with_the_clamp_left_off_like_the_serving_call(monkeypatch):
+    seen = []
+    decoder = SimpleNamespace(pre_clamp=False)
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_warm_audio_decode", lambda self: seen.append(("warm", decoder.pre_clamp)))
+    monkeypatch.setattr(
+        MiniMaxH3Pipeline, "_capture_audio", lambda self, trace: seen.append(("capture", decoder.pre_clamp))
+    )
+    flash = object.__new__(MiniMaxH3FlashPipeline)
+    monkeypatch.setattr(flash, "_prepare_audio_decoder", lambda: decoder, raising=False)
+    monkeypatch.delenv(pf.FLASH_AUDIO_LIMIT_ENV, raising=False)
+    flash._warm_audio_decode()
+    flash._capture_audio(True)
+    monkeypatch.setenv(pf.FLASH_AUDIO_LIMIT_ENV, "off")
+    flash._warm_audio_decode()
+    assert seen == [("warm", True), ("capture", True), ("warm", False)] and decoder.pre_clamp is False

@@ -76,6 +76,9 @@ class MiniMaxH3AudioDecoder(Module):
         super().__init__()
         self.mesh_device = mesh_device
         self.dtype = dtype
+        # True: the vocoder's last clamp to [-1, 1] is left off and the waveform comes back as it left conv_post, for
+        # a caller that limits it itself. It changes the captured graph, so the trace key carries it.
+        self.pre_clamp = False
         self.parallel_config = parallel_config
         self.latent_channels = latent_channels
         self.latent_dim = latent_dim
@@ -181,6 +184,7 @@ class MiniMaxH3AudioDecoder(Module):
         _, channels, _ = latents_BCT.shape
         assert channels == self.latent_channels, f"expected {self.latent_channels} latent channels, got {channels}"
         x = latents_BCT.transpose(1, 2).float().contiguous()
+        self.decoder.apply_final_activation = not self.pre_clamp
         t_pad = self.decoder.t_pad_for(x.shape[1])
         if t_pad:
             x = torch.nn.functional.pad(x, (0, 0, 0, t_pad))
@@ -196,7 +200,7 @@ class MiniMaxH3AudioDecoder(Module):
             projected_dev,
             t_pad=t_pad,
             traced=traced,
-            trace_key=tuple(latents_BCT.shape),
+            trace_key=tuple(latents_BCT.shape) + (("pre_clamp",) if self.pre_clamp else ()),
         )
 
     def _upload_batch_sharded(self, x_BTC: torch.Tensor) -> ttnn.Tensor:

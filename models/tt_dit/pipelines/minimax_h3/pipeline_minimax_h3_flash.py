@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -275,6 +276,18 @@ def lofi_steps(
 
 
 FLASH_VOICE_OWN_LENGTH_ENV = "MINIMAX_H3_FLASH_VOICE_OWN_LENGTH"
+FLASH_AUDIO_LIMIT_ENV = "MINIMAX_H3_FLASH_AUDIO_LIMIT"
+FLASH_AUDIO_LIMIT_MODES = ("off", "scale")
+
+
+def limit_waveform(waveform: torch.Tensor, mode: str) -> torch.Tensor:
+    """The audio vocoder's output with no sample past full scale. `scale` divides a waveform whose peak is over 1.0 by
+    that peak and leaves every other waveform as it is, bit for bit; `off` is the hard clamp alone, as before."""
+    if mode == "scale":
+        peak = waveform.abs().max()
+        if peak > 1.0:
+            waveform = waveform / peak
+    return waveform.clamp(-1.0, 1.0)
 
 
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
@@ -290,6 +303,41 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     @property
     def _reference_audio_pad_to_max_duration(self) -> bool:
         return os.environ.get(FLASH_VOICE_OWN_LENGTH_ENV, "").strip() != "1"
+
+    # The vocoder's output is clamped to [-1, 1]; the voice form's waveform runs past it (task 2003: 51-113 samples at
+    # full scale a clip), which is a flat-topped crackle. The clamp is left off in the decoder and the waveform is
+    # scaled by its peak instead, `MINIMAX_H3_FLASH_AUDIO_LIMIT=off` gives the hard clamp back. Export sets the level.
+    @property
+    def _audio_limit(self) -> str:
+        mode = os.environ.get(FLASH_AUDIO_LIMIT_ENV, "").strip().lower() or "scale"
+        if mode not in FLASH_AUDIO_LIMIT_MODES:
+            raise ValueError(f"{FLASH_AUDIO_LIMIT_ENV} is one of {FLASH_AUDIO_LIMIT_MODES}, got {mode!r}")
+        return mode
+
+    @contextlib.contextmanager
+    def _clamp_left_off(self):
+        """The audio decoder with the vocoder's clamp left off, put back as it was after: it is the base pipeline's
+        too after `release`. Warm-up and trace capture run under it as well, so they build the graph that serves."""
+        decoder = self._prepare_audio_decoder()
+        decoder.pre_clamp = self._audio_limit != "off"
+        try:
+            yield
+        finally:
+            decoder.pre_clamp = False
+
+    def _warm_audio_decode(self) -> None:
+        with self._clamp_left_off():
+            super()._warm_audio_decode()
+
+    def _capture_audio(self, trace_audio: bool) -> None:
+        with self._clamp_left_off():
+            super()._capture_audio(trace_audio)
+
+    def _decode_audio(self, audio_decoder, *args, **kwargs) -> torch.Tensor:
+        mode = self._audio_limit
+        with self._clamp_left_off():
+            waveform = super()._decode_audio(audio_decoder, *args, **kwargs)
+        return limit_waveform(waveform, mode)
 
     # On the 4x8 mesh a reference voice's encoder runs unsharded unless `MINIMAX_H3_AUDIO_T_SHARD=1`. An encoder a
     # pipeline built with the other split before `adopt` or `release` is built again at its next use.
