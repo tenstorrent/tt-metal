@@ -44,3 +44,14 @@ State at 13:25 PST 12-17 (run 8454).
 - At the wake: rows-sync.jsonl must have 57 rows (a failed clip: remove its sync-work/<label> folder, rerun run-sync.sh under the cap);
   `fasth3-cpu $V -I looksync2077.py look/sync-crops.png` and read it (which calibration scenes have a human face track); the VAD check on
   master-console-momo-s42; finish look.json; table2077.py; ROWS note; note to ltx-rt-mac; o1134 receipt; result.json (message, cells, no_push).
+
+## State at 14:10 PST (run 8464)
+
+- Second lip-sync run ended rc 0 with all 57 rows. Crop sheet look/sync-crops.png read: momo tracks on every model, coffee tracks on
+  ErosMax web (no speech), Console coffee / hedgehog / mallow have no track. VAD check on master-console-momo-s42 done (in look.json).
+- inv-sync.tsv now has 76 rows: 19 added (t2062 fast31a / e41 / e51 seeds 42-44, erosmax-fast momo 42-46, mystic momo 42-46).
+  Third run: `ttp detach t2077-sync3` (pid 2450561), started 14:05:55 PST, log state/runs/8464/t2077-sync3.log, rc file
+  state/runs/8464/t2077-sync3.rc, expected end about 14:30 PST. Check: `ttp detach --check .../8464/t2077-sync3.rc`.
+- Left after it ends: rows-sync.jsonl has 76 rows; `fasth3-cpu $V -I looksync2077.py look/sync-crops.png` and read the 19 new crops; one
+  look.json line for them; table2077.py; commit look.json and NOTES.md (tp-commit); `ttp note "ROWS: ..."`; `ttp note --to ltx-rt-mac`;
+  `ttp obligation receipt o1134`; result.json (message = table, no AI tag, no verdict; cells; no_push). No words column.

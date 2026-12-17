@@ -8,11 +8,15 @@
  ],
  "loudness-noise": [
   "The two extra rows reproduce the FFmpeg R128 read of job 432: raw sound -9.2 (control) and -9.0 LUFS (coarse); FFmpeg ebur128 on the mp4 files -9.3 and -9.1; master-console-hedgehog-s42 -17.1 (read by the owner's agent: -9.2, -9.1, -17.0).",
-  "flrq (level of the stretches the VAD calls non-speech) is not a hiss floor where the scene has other sound between the words (momo, streamer, coffee: -18 to -46 dBFS); the 10th-percentile floor is the steadier number."
+  "flrq (level of the stretches the VAD calls non-speech) is not a hiss floor where the scene has other sound between the words (momo, streamer, coffee: -18 to -46 dBFS); the 10th-percentile floor is the steadier number.",
+  "VAD check on master-console-momo-s42 against its spectrogram: Silero marks 0.45-0.83, 2.98-4.00 and 4.77-7.36 s as speech, while the 0.5 s level stays at -14 to -28 dBFS from 0.5 to 7.5 s and falls to -68 to -73 dBFS after 7.5 s. The spectrogram shows voiced harmonics (a high voice, about 500 Hz) at 2.1-3.0 s that the VAD does not mark, and broadband bursts without harmonics at 0.5-1.2, 1.7-2.1 and 4.2-4.5 s. So on this scene flrq holds unmarked voice and other sound, not hiss; the same on master-erosmax-web-momo-s42 (-11 to -36 dBFS between its marked stretches)."
  ],
  "lip-sync": [
-  "Face crops seen (private sheet look/sync-crops-14.png): the 12 Flash clips of task 2058 (6 with the voice, 6 with picture references) each give one S3FD track over the whole clip (254 frames at 25 fps), a human man facing the camera, the crop holds the whole face with the mouth in view.",
-  "The two extra clips of job 432 (hedgehog scene, 3D cartoon animals): S3FD finds no face track, so they have no lip-sync row; nothing was forced."
+  "Face crops seen (private sheet look/sync-crops.png): the 12 Flash clips of task 2058 (6 with the voice, 6 with picture references) each give one S3FD track over the whole clip (254 frames at 25 fps), a human man facing the camera, the crop holds the whole face with the mouth in view.",
+  "The two extra clips of job 432 (hedgehog scene, 3D cartoon animals): S3FD finds no face track, so they have no lip-sync row; nothing was forced.",
+  "Calibration clips: only the momo scene (a human-looking woman facing the camera, speaking) gives a face track with speech, on every model: the crop holds her whole face, mouth in view. ErosMax web LSE-D 6.3-6.6 / LSE-C 4.2-4.7, TT Console 7.1-8.6 / 3.6-4.0, task 2062 srv (the same served recipe, another render) 6.3-6.7 / 4.4-5.0.",
+  "Coffee on ErosMax web: S3FD tracks the barista (close shot, looking down, mouth shut, no speech in the sound): LSE-C 0.05-0.18. That is what a tracked face with no speech reads here. Coffee on TT Console is a wide shot, the face is under the detector's 100 px minimum: no track.",
+  "Hedgehog (3D cartoon animals) and mallow (2D anime girl): no face track on either model, so no lip-sync row; nothing was forced."
  ],
  "speaker-similarity": [
   "Anchors on this voice file: its first half against its second half 0.765; three other speakers 0.108 to 0.186; clips that were not given the voice -0.17 to 0.17.",
