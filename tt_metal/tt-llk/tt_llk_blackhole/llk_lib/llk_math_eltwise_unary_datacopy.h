@@ -486,6 +486,10 @@ inline void eltwise_unary_configure_mop(
     {
         std::uint32_t innerloop = (rows_per_inst == p_mova2d::MOV_1_ROW) ? total_rows : (total_rows >> 3);
         std::uint32_t outerloop = tilize ? 1 : num_faces;
+        // MOVA2D waits only on SrcA, but SETRWC CLR_AB also hands the SrcB bank back to the unpackers
+        // without waiting for it. Wait for the unpacker's dummy SrcB SET_DVALID first, so math never
+        // flips a SrcB bank it was not given; MATH drains the pipe so the wait sees the current bank.
+        constexpr std::uint32_t wait_srcb_dvalid = TT_OP_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCB_VLD);
 
         if (((is_fp32_dest_acc_en || is_int_fpu_en) && !(dst_format == to_underlying(DataFormat::UInt16))) || (dst_format == to_underlying(DataFormat::UInt8)))
         {
@@ -499,13 +503,13 @@ inline void eltwise_unary_configure_mop(
             // Typecasting uint16 to 32bit data, need data to be written to lower 16 bits without modification
             // to be consumed by SFPU easily.
             ckernel_template tmp(outerloop, innerloop, TT_OP_MOVA2D(p_mov::DEST_32B_LOW, 0, ADDR_MOD_2, p_mova2d::MOV_8_ROWS, 0));
-            tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB));
+            tmp.set_end_ops(wait_srcb_dvalid, TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB));
             tmp.program();
         }
         else
         {
             ckernel_template tmp(outerloop, innerloop, TT_OP_MOVA2D(p_mov::DEST_NORM, 0, ADDR_MOD_2, p_mova2d::MOV_8_ROWS, 0));
-            tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB));
+            tmp.set_end_ops(wait_srcb_dvalid, TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB));
             tmp.program();
         }
     }

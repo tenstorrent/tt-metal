@@ -46,10 +46,8 @@ inline void _llk_unpack_tilize_mop_config_(const bool narrow_tile = false, const
     }
     else
     {
-        // MOVA2D waits only on SrcA. Publish the dummy SrcB bank first so math cannot
-        // release SrcB with SETRWC before its SET_DVALID has landed.
-        ckernel_template tmp(outerloop, innerloop, unpack_srcb_set_dvalid, unpack_srca);
-        tmp.set_start_op(unpack_srcb_zerosrc);
+        ckernel_template tmp(outerloop, innerloop, unpack_srcb_zerosrc, unpack_srcb_set_dvalid);
+        tmp.set_start_op(unpack_srca);
         tmp.program();
     }
 }

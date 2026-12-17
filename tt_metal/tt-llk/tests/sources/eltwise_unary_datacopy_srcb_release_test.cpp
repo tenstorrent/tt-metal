@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Capture the Wormhole unpack MOPs used by A2D datacopy. SrcB must be zeroed and published before
-// the SrcA unpack publishes the bank that lets math reach its SETRWC CLR_AB.
+// Capture the A2D datacopy math MOPs that move with MOVA2D. MOVA2D waits only on SrcA, so each face
+// must wait for the unpacker's dummy SrcB SET_DVALID before SETRWC CLR_AB hands both banks back.
 
 #include <cstdint>
 
@@ -113,8 +113,7 @@ public:
 } // namespace ckernel
 
 #define ckernel_template recording_template
-#include "llk_unpack_A.h"
-#include "llk_unpack_tilize.h"
+#include "llk_math_eltwise_unary_datacopy.h"
 #undef ckernel_template
 
 // Globals the harness links against.
@@ -123,36 +122,35 @@ std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
 #ifdef LLK_TRISC_UNPACK
+void run_kernel(RUNTIME_PARAMETERS)
+{
+}
+#endif
+
+#ifdef LLK_TRISC_MATH
 
 using namespace ckernel;
-using namespace ckernel::unpacker;
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
     auto* result = reinterpret_cast<std::uint32_t*>(params.buffer_Res[0]);
 
-    _llk_unpack_A_mop_config_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, false>(
-        false /* transpose_of_faces */, ckernel::DEFAULT_TENSOR_SHAPE, to_underlying(DataFormat::Float16_b), to_underlying(DataFormat::Float16_b));
-    result[0] = recorded_mop_cfg[2]; // start op
-    result[1] = recorded_mop_cfg[5]; // loop op 0
-    result[2] = recorded_mop_cfg[6]; // loop op 1
+    // 16-bit dest: MOVA2D(DEST_NORM).
+    eltwise_unary_configure_mop<DataCopyType::A2D, false /*is_fp32_dest_acc_en*/>(
+        p_mova2d::MOV_8_ROWS, 16 /*total_rows*/, ckernel::DEFAULT_TENSOR_SHAPE, to_underlying(DataFormat::Float16_b));
+    result[0] = recorded_mop_cfg[3]; // end op 0
+    result[1] = recorded_mop_cfg[4]; // end op 1
 
-    _llk_unpack_tilize_mop_config_(false /* narrow_tile */, false /* unpack_to_dest */);
-    result[3] = recorded_mop_cfg[2];
-    result[4] = recorded_mop_cfg[5];
-    result[5] = recorded_mop_cfg[6];
+    // FP32 dest with UInt16: MOVA2D(DEST_32B_LOW).
+    eltwise_unary_configure_mop<DataCopyType::A2D, true /*is_fp32_dest_acc_en*/>(
+        p_mova2d::MOV_8_ROWS, 16 /*total_rows*/, ckernel::DEFAULT_TENSOR_SHAPE, to_underlying(DataFormat::UInt16));
+    result[2] = recorded_mop_cfg[3];
+    result[3] = recorded_mop_cfg[4];
 
-    result[6] = TT_OP_UNPACR_NOP(p_srcs::SrcB, p_unpacr_nop::UNP_ZEROSRC);
-    result[7] = TT_OP_UNPACR_NOP(p_srcs::SrcB, p_unpacr_nop::UNP_SET_DVALID);
-    result[8] = TT_OP_UNPACR(p_srcs::SrcA, 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    result[4] = TT_OP_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCB_VLD);
+    result[5] = TT_OP_SETRWC(p_setrwc::CLR_AB, 0 /*rwc_cr*/, 0 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/, p_setrwc::SET_AB);
 }
 
-#endif
-
-#ifdef LLK_TRISC_MATH
-void run_kernel(RUNTIME_PARAMETERS)
-{
-}
 #endif
 
 #ifdef LLK_TRISC_PACK

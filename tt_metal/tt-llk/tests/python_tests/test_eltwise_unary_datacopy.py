@@ -355,11 +355,12 @@ def _run_unary_datacopy_test(
 
 
 @pytest.mark.skipif(
-    get_chip_architecture() != ChipArchitecture.WORMHOLE,
-    reason="Wormhole A2D publishes the dummy SrcB bank before unpacking SrcA.",
+    get_chip_architecture()
+    not in (ChipArchitecture.WORMHOLE, ChipArchitecture.BLACKHOLE),
+    reason="The SrcB wait is in the Wormhole and Blackhole A2D math MOPs.",
 )
 def test_a2d_srcb_release_order():
-    """A2D unpack MOPs must publish the dummy SrcB bank before publishing SrcA."""
+    """A2D MOVA2D MOPs must wait for SrcB valid before SETRWC CLR_AB releases both banks."""
     formats = input_output_formats([DataFormat.Int32])[0]
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
         stimuli_format_A=formats.input_format,
@@ -384,15 +385,15 @@ def test_a2d_srcb_release_order():
     )
 
     words = [int(word) & 0xFFFFFFFF for word in configuration.run().result]
-    paths = ("unpack_A", "unpack_tilize")
-    num_ops = 3
+    paths = ("MOVA2D DEST_NORM", "MOVA2D DEST_32B_LOW")
+    num_ops = 2
     expected = words[2 * num_ops : 3 * num_ops]
-    assert expected[0] != expected[2], "invalid expected-op readback"
+    assert expected[0] != expected[1], "invalid expected-op readback"
     for index, path in enumerate(paths):
         actual = words[index * num_ops : (index + 1) * num_ops]
         assert actual == expected, (
-            f"{path} issues {[hex(op) for op in actual]}; expected SrcB ZEROSRC, "
-            f"SrcB SET_DVALID, then SrcA UNPACR: {[hex(op) for op in expected]}"
+            f"{path} end ops are {[hex(op) for op in actual]}; expected STALLWAIT on SrcB valid, "
+            f"then SETRWC CLR_AB: {[hex(op) for op in expected]}"
         )
 
 
