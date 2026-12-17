@@ -123,6 +123,7 @@ target_sources(
             concat/device/concat_s2s_tiled_program_factory.hpp
             concat/device/concat_tiled_unaligned_program_factory.hpp
             concat/device/concat_tiled_row_shift_program_factory.hpp
+            concat/device/concat_rm_flat_program_factory.hpp
             # copy/
             copy/copy_nanobind.hpp
             # data_movement nanobind
@@ -263,6 +264,7 @@ target_sources(
             slice/device/slice_device_operation.hpp
             slice/device/slice_device_operation_types.hpp
             slice/device/slice_program_factory_rm.hpp
+            slice/device/slice_program_factory_rm_flat.hpp
             slice/device/slice_program_factory_rm_sharded.hpp
             slice/device/slice_program_factory_rm_stride.hpp
             slice/device/slice_program_factory_tile.hpp
