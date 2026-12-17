@@ -365,17 +365,23 @@ def gate_mul_gseg(outs: list[ttnn.Tensor], g: ttnn.Tensor, head_tiles: int) -> t
 EM_IN, EM_MB, EM_RV, EM_RAW, EM_OUT = 0, 1, 2, 3, 16
 
 
-def embed_rows(v, a, text, m0, m1, m2, noisy, keep, e_t, e_0) -> ttnn.Tensor:
+def embed_rows(v, a, text, m0, m1, m2, noisy, keep, e_t, e_0, text_map=None) -> ttnn.Tensor:
     """Magi2PreviewTransformer.embed's elementwise tail as one op: v / a / text fp32 [1, 1, R, C], masks
     m0 / m1 / m2 / noisy fp32 [1, 1, R, 1], keep / e_t / e_0 fp32 [1, 1, 1, C] -> bf16((v * m0 + a * m1 + text) * keep
     + (noisy * e_t + m2 * e_0)) [1, 1, R, C], the same fp32 ops in the same order (9 binary ops + typecast on
-    [R, C] fp32 -> one op)."""
+    [R, C] fp32 -> one op). `text_map` (uint32 row-major [1, 1, 1, >= R / 32] per device): text holds only some
+    row-tiles, [1, 1, K * 32, C]; row-tile r's text is text's tile row text_map[r], or zeros where that is 0xFFFF."""
     for t in (v, a, text, m0, m1, m2, noisy, keep, e_t, e_0):
         assert _ok(t, ttnn.float32), (t.dtype, t.layout)
     C = v.padded_shape[-1]
     assert C == v.shape[-1] and C % TILE == 0
-    for t in (a, text):
-        assert list(t.padded_shape) == list(v.padded_shape), (t.padded_shape, v.padded_shape)
+    assert list(a.padded_shape) == list(v.padded_shape), (a.padded_shape, v.padded_shape)
+    if text_map is None:
+        assert list(text.padded_shape) == list(v.padded_shape), (text.padded_shape, v.padded_shape)
+    else:
+        assert text.padded_shape[-1] == C and text_map.dtype == ttnn.uint32 and text_map.layout == ttnn.ROW_MAJOR_LAYOUT
+        map_bytes = text_map.padded_shape[-1] * 4
+        assert _rows(v) // TILE <= text_map.padded_shape[-1] and map_bytes % 64 == 0 and map_bytes <= F32_TILE
     rows = _rows(v)
     for t in (m0, m1, m2, noisy):
         assert _rows(t) == rows and t.padded_shape[-1] == TILE, t.padded_shape
@@ -383,18 +389,21 @@ def embed_rows(v, a, text, m0, m1, m2, noisy, keep, e_t, e_0) -> ttnn.Tensor:
         assert _rows(t) == TILE and t.padded_shape[-1] == C, t.padded_shape
     device = v.device()
     out = ttnn.allocate_tensor_on_device(v.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, v.memory_config())
-    ins = [v, a, text, m0, m1, m2, noisy, keep, e_t, e_0]
+    ins = [v, a, text, m0, m1, m2, noisy, keep, e_t, e_0] + ([text_map] if text_map is not None else [])
     io = ins + [out]
     ct = C // TILE
-    key = ("emb", id(device), rows // TILE, ct) + tuple(t.memory_config().buffer_type for t in io)
+    mapped = () if text_map is None else (("map", map_bytes),)
+    key = ("emb", id(device), rows // TILE, ct) + tuple(t.memory_config().buffer_type for t in io) + mapped
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         total = (rows // TILE) * ct
         _, cores = _plan(total, grid)
         wd = _work_defines(total, grid)
+        rd = wd + ([("TEXT_MAP", "1"), ("TEXT_MAP_BYTES", str(map_bytes))] if mapped else [])
         f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
-        cbs = [f(EM_IN, 6), f(EM_MB, 8), f(EM_RV, 6), f(EM_RAW, 4), _cb(cores, EM_OUT, 2, ttnn.bfloat16, BF16_TILE)]
+        cbs = [f(EM_IN, 6), f(EM_MB, 8), f(EM_RV, 6), f(EM_RAW, 6 if mapped else 4),
+               _cb(cores, EM_OUT, 2, ttnn.bfloat16, BF16_TILE)]  # fmt: skip
         reader_ct = [EM_IN, EM_MB, EM_RV, EM_RAW, ct]
         for t in ins:
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
@@ -408,7 +417,8 @@ def embed_rows(v, a, text, m0, m1, m2, noisy, keep, e_t, e_0) -> ttnn.Tensor:
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_embed.cpp"), core_ranges=cores,
                                   compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0] * 10, config=ttnn.ReaderConfigDescriptor(), defines=wd),
+                                  common_runtime_args=[0] * len(ins), config=ttnn.ReaderConfigDescriptor(),
+                                  defines=rd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
                                   compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
                                   common_runtime_args=[0], config=ttnn.WriterConfigDescriptor(), defines=wd),

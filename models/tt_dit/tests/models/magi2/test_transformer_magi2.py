@@ -448,6 +448,54 @@ def test_moe_row_chunks(mesh_device, chunk_rows):
 
 
 @GALAXY
+@pytest.mark.timeout(1800)
+def test_split_embed_post(mesh_device):
+    """The row-split embedding (each device's rows in fixed row chunks, text from prepare_split_text's table) and
+    PostAdapter vs the whole-row ones (embed with prepare_pair_text's rows, post_adapter), on a CFG pair past BIG_ROWS
+    rows per device with a reference image: values logged (bit-identical fraction, max |diff|) and FP32-close."""
+    P, _ = shim.load()
+    gen = torch.Generator().manual_seed(78)
+    layout = mesh_layout(mesh_device)
+    acfg = _adapter_config(P)
+    ref_pre, ref_post = P.PreAdapter(acfg).eval(), P.PostAdapter(acfg).eval()
+    shim.randomize_(ref_pre, gen)
+    shim.randomize_(ref_post, gen)
+    model = tm.Magi2PreviewTransformer(layout, num_layers=0)
+    state = {f"pre_adapter.{k}": v for k, v in ref_pre.state_dict().items()}
+    state.update({f"post_adapter.{k}": v for k, v in ref_post.state_dict().items()})
+    model.load_torch_state_dict(state, strict=False)
+    video, ref_hw, t = (16, 32, 64), [(30, 56)], 700.0
+    seqs = model.cfg_sequences(video, PREVIEW_AUDIO, (PREVIEW_TEXT, 429), ref_hw, equal_layouts=True)
+    pair = tm.PreviewSequencePair(*seqs)
+    assert model.row_split(pair)
+    texts = [torch.randn(q.n_text, 5120, generator=gen).bfloat16() for q in seqs]
+    special = torch.randn(len(ref_hw), 5120, generator=gen).bfloat16()
+    vid = torch.randn(seqs[0].n_video, 48, generator=gen)
+    aud = torch.randn(PREVIEW_AUDIO, 64, generator=gen)
+    refs = [torch.randn(h * w, 48, generator=gen) for h, w in ref_hw]
+
+    def rows():
+        return pair.rows([model._noisy_rows(q, vid, aud, refs) for q in seqs])
+
+    def compare(name, a, b):
+        for i, (x, y) in enumerate(zip(a, b)):
+            logger.info(f"SPLIT {name} sequence {i}: bit-identical {(x == y).float().mean().item():.6f}, "
+                        f"max |diff| {(x - y).abs().max():.3g}")  # fmt: skip
+            assert_quality(x, y, **FP32)
+
+    old = pair.to_host(model.embed(pair, rows(), model.prepare_pair_text(pair, texts, special), t))
+    split = model.prepare_split_text(pair, texts, special)
+    h = model._embed_split(pair, rows(), split, t)
+    compare("embed", old, pair.to_host(layout.rows_full(h)))
+    s_dev = ttnn.concat([q.rows(structured_hidden(q.n, tm.HIDDEN * tm.MHC_STREAMS, gen), dtype=ttnn.bfloat16)
+                         for q in seqs], dim=2)  # fmt: skip
+    compare("post", pair.to_host(model.post_adapter(s_dev, pair.masks)),
+            pair.to_host(model._post_split(pair, layout.rows_local(s_dev))))
+    split.release()
+    model.release_run_buffers()
+
+
+@GALAXY
 @pytest.mark.timeout(900)
 def test_preview_adapters(mesh_device):
     P, _ = shim.load()

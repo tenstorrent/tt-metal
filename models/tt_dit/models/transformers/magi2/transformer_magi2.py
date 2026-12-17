@@ -30,6 +30,7 @@ from loguru import logger
 import ttnn
 
 from ....layers.module import Module, ModuleList, Parameter, release_device_cache
+from ....utils import tensor
 from .eltwise_kernel import patch_row_blocks
 from .layer_kernels import embed_rows, gate_mul_g, gate_mul_gseg, qkv_heads_norm_rope, swiglu7
 from .layers_magi2 import (
@@ -463,6 +464,51 @@ class PostAdapter(Module):
         return select_rows([v, a], masks[:2])
 
 
+def row_chunk_starts(rows: int, c: int) -> tuple[int, list[int]]:
+    """(chunk rows, first rows) of fixed chunks of c rows over `rows` rows: the last one ends at `rows` (it overlaps the
+    one before); one chunk of all rows when they are c or fewer."""
+    if rows <= c:
+        return rows, [0]
+    return c, list(range(0, rows - c, c)) + [rows - c]
+
+
+def concat_chunks(outs: list[ttnn.Tensor], starts: list[int], c: int) -> ttnn.Tensor:
+    """The rows of per-chunk outputs [1, 1, c, C] (chunks at `starts`, the last overlapping) as one [1, 1, rows, C];
+    frees the parts."""
+    parts, done = [], 0
+    for start, y in zip(starts, outs):
+        if start < done:
+            tail = ttnn.slice(y, [0, 0, done - start, 0], [1, 1, c, y.shape[-1]])
+            ttnn.deallocate(y)
+            y = tail
+        parts.append(y)
+        done = start + c
+    if len(parts) == 1:
+        return parts[0]
+    out = ttnn.concat(parts, dim=2)
+    for t in parts:
+        ttnn.deallocate(t)
+    return out
+
+
+class SplitText:
+    """A row-split sequence's (or CFG pair's) text rows for Magi2PreviewTransformer's split embedding: `table` fp32
+    [1, 1, U * 32, 12288], the same on every device: every device's row-tiles holding text rows (prompt tokens and
+    reference special tokens), the PreAdapter's text embedder output masked to those rows (zeros elsewhere); `maps`
+    per embedding row chunk, uint32 row-major [1, 1, 1, >= c / 32] per device: the chunk's row-tile -> its table
+    tile (NO_TEXT: none). Only the text rows, not the sequence's rows."""
+
+    NO_TEXT = 0xFFFF
+
+    def __init__(self, table: ttnn.Tensor, maps: list[ttnn.Tensor]):
+        self.table, self.maps = table, maps
+
+    def release(self) -> None:
+        for t in (self.table, *self.maps):
+            ttnn.deallocate(t)
+        self.maps = []
+
+
 class PreviewBlock(Module):
     """A stack of preview layers (`TransformerBlock`), e.g. a few layers for tests or all 40."""
 
@@ -513,23 +559,26 @@ class PreviewBlock(Module):
                 self._chunks[3].release()
             self._chunks = None
 
-    def forward(self, s, rope, masks, logical_n, *, free_input: bool = False):
-        """`free_input`: s is the caller's to drop (freed once the row-split copy is made)."""
+    def forward(self, s, rope, masks, logical_n, *, free_input: bool = False, local: bool = False,
+                keep_local: bool = False):  # fmt: skip
+        """`free_input`: s is the caller's to drop (freed once the row-split copy is made). `local`: s is already
+        row-split ([1, 1, R / tp, C], the split embedding's); `keep_local`: return the row-split output."""
         layers = list(self.layers)
         if not layers:
             return s
         lay = layers[0].layout
-        rows = s.padded_shape[-2]
+        rows = s.padded_shape[-2] * (lay.tp if local else 1)
         if lay.tp > 1 and rows >= BIG_ROWS:  # the row-split residual
             assert rows % (TILE * lay.tp) == 0, s.padded_shape
             lmasks = self._local_masks(masks, lay)
             chunks = self._row_chunks(masks, lay, rows)
-            x = lay.rows_local(s)
-            if free_input:
+            x = s if local else lay.rows_local(s)
+            if free_input and not local:
                 ttnn.deallocate(s)
             for layer in layers:
                 x = layer(x, rope, masks, logical_n, lmasks=lmasks, chunks=chunks)
-            return lay.rows_full(x)
+            return x if keep_local else lay.rows_full(x)
+        assert not local, "a row-split input needs the row-split residual"
         for layer in layers:
             s = layer(s, rope, masks, logical_n)
         return s
@@ -702,6 +751,7 @@ class Magi2PreviewTransformer(Module):
         self.rope_bands = None  # the checkpoint's pre_adapter.rope.bands, for PreviewSequence
         self.trace = False
         self._tracer, self._tracer_sig = None, None
+        self._split_cache = None  # (sequence, its split embedding / PostAdapter row-chunk state)
         self._extras: dict[str, torch.Tensor] = {}
 
     def sequence(self, video_thw: tuple[int, int, int], n_audio: int, n_text: int, ref_hw=(),
@@ -913,6 +963,160 @@ class Magi2PreviewTransformer(Module):
     def pair_text_rows(rows: list[ttnn.Tensor]) -> ttnn.Tensor:
         return ttnn.concat(rows, dim=2)
 
+    def row_split(self, seq) -> bool:
+        """Whether seq (a PreviewSequence or pair) runs on the row-split residual: then the embedding and the
+        PostAdapter run on each device's rows in fixed row chunks (`prepare_split_text`, `_embed_split`)."""
+        seqs = seq.seqs if isinstance(seq, PreviewSequencePair) else (seq,)
+        return self.layout.tp > 1 and sum(q.padded for q in seqs) // self.layout.sp >= BIG_ROWS
+
+    def prepare_run_text(self, seq, text_feats, ref_special=None):
+        """The text rows a forward / forward_cfg of seq takes: `prepare_split_text` on the row-split residual, else
+        prepare_text / prepare_pair_text."""
+        if self.row_split(seq):
+            return self.prepare_split_text(seq, text_feats, ref_special)
+        if isinstance(seq, PreviewSequencePair):
+            return self.prepare_pair_text(seq, text_feats, ref_special)
+        return self.prepare_text(seq, text_feats[0] if isinstance(text_feats, (list, tuple)) else text_feats,
+                                 ref_special)  # fmt: skip
+
+    def _split_plan(self, seq) -> tuple[int, list[int]]:
+        """(c, starts): the split embedding's / PostAdapter's row chunks of each device's R / tp rows."""
+        rl = sum(q.padded for q in self._seqs(seq)) // (self.layout.sp * self.layout.tp)
+        return row_chunk_starts(rl, MOE_CHUNK_ROWS // self.layout.tp)
+
+    @staticmethod
+    def _seqs(seq) -> tuple:
+        return seq.seqs if isinstance(seq, PreviewSequencePair) else (seq,)
+
+    def prepare_split_text(self, seq, text_feats, ref_special=None) -> SplitText:
+        """The text rows of a row-split sequence or CFG pair (`SplitText`; text_feats one per sequence): the rows of
+        the prompt tokens and reference special tokens, tile-aligned as each device holds them, through the text
+        embedder once and masked to the text rows. Text values as prepare_text's (the same products; the embedder's
+        matmul over other rows)."""
+        lay = self.layout
+        sp, tp = lay.sp, lay.tp
+        seqs = self._seqs(seq)
+        feats = [text_feats] if not isinstance(text_feats, (list, tuple)) else list(text_feats)
+        assert len(feats) == len(seqs)
+        table, idx, base = [], [], 0
+        for q, f in zip(seqs, feats):  # per padded row (device order of the sequence) its row of the token table
+            nva = q.n_video + q.n_audio
+            row = torch.full((q.padded,), -1, dtype=torch.int64)
+            row[nva : nva + q.n_text] = base + torch.arange(q.n_text)
+            table.append(f.float())
+            base += q.n_text
+            if q.special_rows:
+                assert ref_special is not None and ref_special.shape[0] == len(q.special_rows), "one token per image"
+                row[torch.tensor(q.special_rows)] = base + torch.arange(len(q.special_rows))
+                table.append(ref_special.float())
+                base += len(q.special_rows)
+            idx.append(row.view(sp, -1))
+        tokens = torch.cat(table)
+        idx = torch.cat(idx, dim=1)  # [sp, R]
+        rows = idx.shape[1]
+        rl, rt = rows // tp, rows // (tp * TILE)
+        dev = idx.view(sp, tp, rt, TILE)
+        has = (dev >= 0).any(-1)  # [sp, tp, rt]
+        where = has.nonzero()  # (s, t, r) of every text row-tile, a table tile each
+        tile_of = torch.full((sp, tp, rt), SplitText.NO_TEXT, dtype=torch.int64)
+        tile_of[has] = torch.arange(where.shape[0])
+        sel = dev[has].reshape(-1)  # the table's rows: token row or -1
+        u = max(1, where.shape[0])
+        x = torch.zeros(u * TILE, self.pre_adapter.channels[2])
+        m = torch.zeros(u * TILE, 1)
+        real = sel >= 0
+        x[: sel.numel()][real, : tokens.shape[-1]] = tokens[sel[real]]
+        m[: sel.numel()][real] = 1.0
+        xt, mt = lay.replicated(x), lay.replicated(m)
+        yt = self.pre_adapter.text_embedder(xt, dtype=ttnn.float32)
+        ttnn.deallocate(xt)
+        out = ttnn.multiply(yt, mt)
+        for t_ in (yt, mt):
+            ttnn.deallocate(t_)
+        c, starts = self._split_plan(seq)
+        width = 16 * -(-(c // TILE) // 16)
+        dims = [None, None, None, None]
+        dims[0], dims[2] = lay.tp_axis, lay.sp_axis
+        maps = []
+        for start in starts:
+            mp = torch.full((tp, 1, sp, width), SplitText.NO_TEXT, dtype=torch.int32)
+            mp[..., : c // TILE] = tile_of[:, :, start // TILE : (start + c) // TILE].permute(1, 0, 2).unsqueeze(1)
+            maps.append(tensor.from_torch(mp, device=lay.mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                          mesh_axes=dims))  # fmt: skip
+        return SplitText(out, maps)
+
+    def _split_state(self, seq) -> dict:
+        """Per row chunk of each device's rows: the masks the split embedding / PostAdapter read (m0, m1, the clean
+        and noisy masks), once per sequence."""
+        hit = self._split_cache
+        if hit is not None and hit[0] is seq:
+            return hit[1]
+        self.release_split_state()
+        lay = self.layout
+        c, starts = self._split_plan(seq)
+        full = [lay.rows_local(t) for t in (seq.masks[0], seq.masks[1], seq.clean_mask, seq.noisy_mask)]
+        chunks = [[ttnn.slice(t, [0, 0, a, 0], [1, 1, a + c, t.shape[-1]]) for t in full] for a in starts]
+        for t in full:
+            ttnn.deallocate(t)
+        state = {"c": c, "starts": starts, "masks": chunks, "rows": sum(q.padded for q in self._seqs(seq)) // lay.sp}
+        self._split_cache = (seq, state)
+        return state
+
+    def release_split_state(self) -> None:
+        if self._split_cache is not None:
+            for ms in self._split_cache[1]["masks"]:
+                for t in ms:
+                    ttnn.deallocate(t)
+            self._split_cache = None
+
+    def _embed_split(self, seq, x: ttnn.Tensor, text: SplitText, t: float) -> ttnn.Tensor:
+        """`embed` born row-split: each device's rows of x ([1, 1, R / tp, 64]) through the video / audio embedders
+        and embed_rows (text from `text`) in fixed row chunks -> the first layer's row-split input [1, 1, R / tp,
+        12288] bf16. The same per-row ops as embed (each row's own products, the elementwise tail bit-identical)."""
+        st, pa = self._split_state(seq), self.pre_adapter
+        e_t, e_0 = self._time_rows(t)
+        xl = self.layout.rows_local(x)
+        c, outs = st["c"], []
+        for j, (start, (m0, m1, clean, noisy)) in enumerate(zip(st["starts"], st["masks"])):
+            xc = ttnn.slice(xl, [0, 0, start, 0], [1, 1, start + c, xl.shape[-1]])
+            v = pa.video_embedder(xc, dtype=ttnn.float32)
+            a = pa.audio_embedder(xc, dtype=ttnn.float32)
+            ttnn.deallocate(xc)
+            outs.append(embed_rows(v, a, text.table, m0, m1, clean, noisy, self.keep_cols, e_t, e_0,
+                                   text_map=text.maps[j]))  # fmt: skip
+            for t_ in (v, a):
+                ttnn.deallocate(t_)
+        ttnn.deallocate(xl)
+        for t_ in (e_t, e_0):
+            ttnn.deallocate(t_)
+        return concat_chunks(outs, st["starts"], c)
+
+    def _post_split(self, seq, xl: ttnn.Tensor) -> ttnn.Tensor:
+        """The PostAdapter on the row-split output ([1, 1, R / tp, 12288] bf16) in fixed row chunks, with the whole
+        input's matmul blocking; the narrow output gathered over TP: [1, 1, R, 64] fp32 (as post_adapter's)."""
+        st, post, lay = self._split_state(seq), self.post_adapter, self.layout
+        c, outs = st["c"], []
+        lay.cfg_rows = st["rows"]
+        try:
+            for start, (m0, m1, _, _) in zip(st["starts"], st["masks"]):
+                xc = ttnn.slice(xl, [0, 0, start, 0], [1, 1, start + c, xl.shape[-1]])
+                nv = post.final_norm_video.exact(xc)
+                v = post.final_linear_video(nv, dtype=ttnn.float32)
+                ttnn.deallocate(nv)
+                na = post.final_norm_audio.exact(xc)
+                a = post.final_linear_audio(na, dtype=ttnn.float32)
+                ttnn.deallocate(na)
+                ttnn.deallocate(xc)
+                outs.append(select_rows([v, a], [m0, m1]))
+                for t_ in (v, a):
+                    ttnn.deallocate(t_)
+        finally:
+            lay.cfg_rows = None
+        out = concat_chunks(outs, st["starts"], c)
+        full = lay.rows_full(out)
+        ttnn.deallocate(out)
+        return full
+
     def forward(self, seq: PreviewSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor,
                 audio_tokens: torch.Tensor, t: float, ref_tokens=()) -> tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
         """video_tokens [T*H*W, 48], audio_tokens [A, 64] (host, fp32), t the scheduler timestep (0..1000), ref_tokens
@@ -949,6 +1153,12 @@ class Magi2PreviewTransformer(Module):
         nv, na = seq.n_video, seq.n_audio
         return out[:nv, :48], out[nv : nv + na, :64]
 
+    def _time_rows(self, t: float) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """(e_t, e_0): the time channels of t / 1000 and of 0, fp32 [1, 1, 1, 12288] replicated."""
+        emb = sinusoidal_embedding_1d(TIME_CHANNELS, torch.tensor([t / 1000.0, 0.0]))
+        emb = torch.nn.functional.pad(emb, (0, HIDDEN * MHC_STREAMS - TIME_CHANNELS)).view(2, 1, 1, 1, -1)
+        return self.layout.replicated(emb[0]), self.layout.replicated(emb[1])
+
     def embed(self, seq, x: ttnn.Tensor, text_rows: ttnn.Tensor, t: float) -> ttnn.Tensor:
         """PreAdapter on the noisy rows x plus the prepared text rows, the time channels written over the first 64
         (`Transformer.forward`: sinusoidal of t / 1000 on the noisy video / audio rows, of 0 on text and reference
@@ -956,9 +1166,7 @@ class Magi2PreviewTransformer(Module):
         pa = self.pre_adapter
         v = pa.video_embedder(x, dtype=ttnn.float32)
         a = pa.audio_embedder(x, dtype=ttnn.float32)
-        emb = sinusoidal_embedding_1d(TIME_CHANNELS, torch.tensor([t / 1000.0, 0.0]))
-        emb = torch.nn.functional.pad(emb, (0, HIDDEN * MHC_STREAMS - TIME_CHANNELS)).view(2, 1, 1, 1, -1)
-        e_t, e_0 = self.layout.replicated(emb[0]), self.layout.replicated(emb[1])
+        e_t, e_0 = self._time_rows(t)
         m = seq.masks
         # bf16((v * m0 + a * m1 + text) * keep + (noisy * e_t + clean * e_0)) as one op (clean = m2 without images)
         return embed_rows(v, a, text_rows, m[0], m[1], seq.clean_mask, seq.noisy_mask, self.keep_cols, e_t, e_0)
@@ -966,6 +1174,17 @@ class Magi2PreviewTransformer(Module):
     def _run(self, seq, x: ttnn.Tensor, text_rows: ttnn.Tensor, t: float, logical_n):
         """PreAdapter + time channels, the 40 layers and the PostAdapter on device rows x; `seq` a PreviewSequence
         or PreviewSequencePair (its masks, RoPE and to_host)."""
+        if isinstance(text_rows, SplitText):  # the row-split residual from the embedding to the PostAdapter
+            h = self._embed_split(seq, x, text_rows, t)
+            ttnn.deallocate(x)
+            s = self._block_traced(h, seq, logical_n, local=True) if self.trace else None
+            if s is None:
+                s = self.block(h, seq.rope, seq.masks, logical_n, local=True, keep_local=True)
+            del h
+            out = self._post_split(seq, s)
+            if not self.trace:
+                ttnn.deallocate(s)
+            return seq.to_host(out)
         h = self.embed(seq, x, text_rows, t)
         ttnn.deallocate(x)
         s = self._block_traced(h, seq, logical_n) if self.trace else None
@@ -974,7 +1193,7 @@ class Magi2PreviewTransformer(Module):
         del h
         return seq.to_host(self.post_adapter(s, seq.masks))
 
-    def _block_traced(self, h: ttnn.Tensor, seq, logical_n) -> ttnn.Tensor | None:
+    def _block_traced(self, h: ttnn.Tensor, seq, logical_n, local: bool = False) -> ttnn.Tensor | None:
         """The 40 layers as a captured trace (no host dispatch per op). One trace at a time, keyed by the sequence:
         a new sequence releases it and runs untraced once (which makes the per-shape constants and programs), the
         next call captures. Nothing persistent is allocated while a trace is live, except by its own capture."""
@@ -986,8 +1205,8 @@ class Magi2PreviewTransformer(Module):
             self._tracer_sig = (seq, h.shape[2])
             return None
         if self._tracer is None:
-            self._tracer = Tracer(lambda x: self.block(x, seq.rope, seq.masks, logical_n),
-                                  device=self.layout.mesh_device)  # fmt: skip
+            self._tracer = Tracer(lambda x: self.block(x, seq.rope, seq.masks, logical_n, local=local,
+                                                       keep_local=local), device=self.layout.mesh_device)  # fmt: skip
         return self._tracer(h, tracer_blocking_execution=False)
 
     def release_run_buffers(self) -> None:
@@ -998,6 +1217,7 @@ class Magi2PreviewTransformer(Module):
                 ttnn.deallocate(m.last_routing)
                 m.last_routing = None
         self.block.release_masks()
+        self.release_split_state()
 
     def release_trace(self) -> None:
         if self._tracer is not None:

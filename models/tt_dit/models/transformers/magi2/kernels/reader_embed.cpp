@@ -6,6 +6,8 @@
 //   CB_IN: v, a, text tiles (fp32 page p of each), CB_RV: row 0 of the keep / e_t / e_0 vector tiles (page c; the
 //   compute kernel broadcasts row 0 exactly), and per row-tile (before its first position) CB_MB: the masks m0, m1,
 //   m2 and the noisy mask (fp32 [.., R, 1], column 0) broadcast over the 32 columns.
+// TEXT_MAP: text holds only some row-tiles (each device its own: the rows holding text there); tensor 10 is a uint32
+//   row-major [1, 1, 1, RT] per device, row-tile r -> its tile row in text, or 0xFFFF (a zero tile instead).
 // fp32 tile layout: datum (t, c) at word ((t / 16) * 2 + c / 16) * 256 + (t % 16) * 16 + c % 16.
 
 #include "api/dataflow/dataflow_api.h"
@@ -53,8 +55,26 @@ void kernel_main() {
 
     Noc noc;
     CircularBuffer cbin(cb_in), cbmb(cb_mb), cbrv(cb_rv), cbraw(cb_raw);
+#ifdef TEXT_MAP
+    // raw pages 0-3: the masks; 4: the text row-tile map; 5: a zero tile
+    cbraw.reserve_back(6);
+    const uint32_t raw = get_write_ptr(cb_raw);
+    constexpr auto a10 = TensorAccessorArgs<a9.next_compile_time_args_offset()>();
+    const auto s_map = TensorAccessor(a10, get_common_arg_val<uint32_t>(10));
+    noc_async_read(s_map.get_noc_addr(0), raw + 4 * FP, TEXT_MAP_BYTES);
+    {
+        volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(raw + 5 * FP);
+        for (uint32_t i = 0; i < FP / 4; ++i) {
+            z[i] = 0;
+        }
+    }
+    noc_async_read_barrier();
+    volatile tt_l1_ptr uint32_t* text_map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(raw + 4 * FP);
+    const uint64_t zero_tile = get_noc_addr(raw + 5 * FP);
+#else
     cbraw.reserve_back(4);
     const uint32_t raw = get_write_ptr(cb_raw);
+#endif
 
     uint32_t cur_r = 0xFFFFFFFFu;
     for (uint32_t p = start_pos; p < start_pos + num_pos; ++p) {
@@ -86,7 +106,16 @@ void kernel_main() {
         cbin.reserve_back(3);
         noc.async_read(s_v, cbin, FP, {.page_id = p}, {.offset_bytes = 0 * FP});
         noc.async_read(s_a, cbin, FP, {.page_id = p}, {.offset_bytes = 1 * FP});
+#ifdef TEXT_MAP
+        const uint32_t tr = text_map[r];
+        if (tr == 0xFFFFu) {
+            noc_async_read(zero_tile, get_write_ptr(cb_in) + 2 * FP, FP);
+        } else {
+            noc.async_read(s_t, cbin, FP, {.page_id = tr * Ct + c}, {.offset_bytes = 2 * FP});
+        }
+#else
         noc.async_read(s_t, cbin, FP, {.page_id = p}, {.offset_bytes = 2 * FP});
+#endif
         cbrv.reserve_back(3);
         const uint32_t rv = get_write_ptr(cb_rv);
         // row 0 of faces 0 and 1 (64 bytes each) of each vector's column tile c
