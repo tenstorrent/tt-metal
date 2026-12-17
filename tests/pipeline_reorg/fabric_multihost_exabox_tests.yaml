@@ -224,10 +224,6 @@
       # tt_run.py does NOT propagate the test binary's exit code (an mpirun SIGABRT
       # from a TT_THROW returns 0), so assert test_tt_fabric's own success marker
       # rather than trusting the shell exit status.
-      # The meshes have different fabric configs, so their routers take different
-      # times to come up, and a mesh can wait on peers in a slower mesh for longer
-      # than the default router sync timeout. tt-run passes TT_* variables to every rank.
-      export TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=30000
       ttrun_fabric "${mgd}" "${bin}" --test_config "${cfg}" --filter 'name.HeterogeneousFabric*' 2>&1 | tee "${log}"
       if grep -qiE "Boundary exceeded|exited on signal|caught signal|signal 6|Aborted|terminate called|what\(\):|\bFATAL\b" "${log}"; then
         echo "::error::per-mesh heterogeneous run crashed/aborted"; return 1

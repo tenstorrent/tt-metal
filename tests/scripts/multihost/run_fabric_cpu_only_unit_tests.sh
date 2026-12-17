@@ -381,6 +381,8 @@ run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-des
 run_test ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="FabricSlotAllocatorTest.*:FabricTridAllocatorTest.*"
 # Per-router channel layouts and the fabric graph (host-only; the mock builds are in fabric-builder).
 run_test ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="RouterChannelLayoutsTest.*:FabricLaunchGateTest.*:FabricGraph*"
+# Multi-host pre-router-sync barrier (host-only).
+run_test mpirun --mca btl self,tcp -np 4 --allow-run-as-root --oversubscribe ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="FabricHostSyncTest.*"
 
 # LogicalToPhysicalConversionFixture used to be run here. Its file,
 # fabric_router/test_control_plane_logical_to_physical.cpp, is in no sources.cmake and does not
