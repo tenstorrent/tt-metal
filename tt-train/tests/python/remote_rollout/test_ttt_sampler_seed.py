@@ -42,7 +42,9 @@ def _run(monkeypatch, mesh_shape, seed):
 @pytest.mark.timeout(600)
 def test_seed_makes_sampling_repeatable(monkeypatch):
     _skip_unless_chips(1)
-    assert _run(monkeypatch, (1, 1), seed=7) == _run(monkeypatch, (1, 1), seed=7)
+    first = _run(monkeypatch, (1, 1), seed=7)
+    assert first == _run(monkeypatch, (1, 1), seed=7)
+    assert first[0] != _run(monkeypatch, (1, 1), seed=8)[0]
 
 
 # One sampler for each mesh: a second open of a [1, 2] mesh in one process crashes.

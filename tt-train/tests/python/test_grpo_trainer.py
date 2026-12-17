@@ -869,12 +869,12 @@ def test_get_grpo_config_reads_multi_turn():
     assert cfg.multi_turn == MultiTurnConfig(max_turns=4)
 
 
-@pytest.mark.parametrize("training_seed", [5, None])
-def test_get_grpo_config_takes_rollout_seed_from_training_seed(training_seed):
+@pytest.mark.parametrize("training_seed, expected", [(5, 5), (None, 42)])
+def test_get_grpo_config_takes_rollout_seed_from_training_seed(training_seed, expected):
     yaml_config = _multi_turn_yaml({"max_turns": 4})
     if training_seed is not None:
         yaml_config["training_config"]["seed"] = training_seed
-    assert get_grpo_config(yaml_config).remote_rollout.seed == TrainingConfig(yaml_config).seed
+    assert get_grpo_config(yaml_config).remote_rollout.seed == expected
 
 
 @pytest.mark.parametrize("seed", [9, None])
@@ -1034,6 +1034,67 @@ def test_optimize_decoupled_tis_uses_prox_as_pi_old(monkeypatch):
     assert trainer.metrics["tis_weight_mean"] == pytest.approx(expected_w.mean(), rel=1e-6)
     assert trainer.metrics["tis_truncated_frac"] == pytest.approx(2 / 6)
     assert trainer.metrics["prox_mismatch_mean"] == pytest.approx(np.abs(1.5 - prox[0][:, 1:4]).mean(), rel=1e-6)
+
+
+def _host_optimize_trainer(**config_overrides):
+    trainer = object.__new__(GRPOTrainer)
+    trainer.config = _remote_grpo_config(**config_overrides)
+    trainer.model = SimpleNamespace(get_run_mode=lambda: RunMode.TRAIN)
+    trainer._optimizer = SimpleNamespace(zero_grad=lambda: None)
+    trainer._batch_layout = SimpleNamespace(composer=None)
+    trainer._completions_per_microbatch = 2
+    trainer._pad_token = 0
+    trainer.metrics = {}
+    return trainer
+
+
+def test_optimize_decoupled_tis_gives_each_micro_batch_its_prox(monkeypatch):
+    olds, forwards = [], []
+    monkeypatch.setattr(
+        GRPOTrainer, "_compute_loss_and_backward", lambda self, nlog_new, m, old, adv, n, tis_np=None: olds.append(old)
+    )
+
+    def forward(self, inputs, targets):
+        forwards.append(np.full(inputs.shape, 0.1 * (len(forwards) + 1), np.float32))
+        return SimpleNamespace(to_numpy=lambda *a, value=forwards[-1], **k: value)
+
+    monkeypatch.setattr(GRPOTrainer, "_compute_policy_nlog_probs", forward)
+    trainer = _host_optimize_trainer(importance_sampling="decoupled-tis")
+    batch = RolloutBatch(
+        weight_version=0,
+        prompts=[[1, 2]] * 4,
+        completions=[[3, 4, 5]] * 4,
+        logprobs=np.full((4, 4), -1.5, dtype=np.float32),
+    )
+    prox = []
+    for _ in range(2):  # Two mini-epochs: the first fills pi_prox, the second reuses it.
+        trainer._optimize(batch, np.zeros(4, dtype=np.float32), prox)
+    assert [o[0, 0] for o in olds] == pytest.approx([0.1, 0.2, 0.1, 0.2])
+    assert len(prox) == 2
+
+
+def test_optimize_masks_truncated_completions(monkeypatch):
+    masks = []
+    monkeypatch.setattr(
+        GRPOTrainer, "_compute_loss_and_backward", lambda self, nlog_new, m, old, adv, n, **kwargs: masks.append(m)
+    )
+    monkeypatch.setattr(
+        GRPOTrainer,
+        "_compute_policy_nlog_probs",
+        lambda self, inputs, targets: SimpleNamespace(to_numpy=lambda *a, **k: np.zeros(inputs.shape, np.float32)),
+    )
+    trainer = _host_optimize_trainer(mask_truncated_completions=True)
+    trainer.tokenizer = SimpleNamespace(
+        eos_token_id=9, pad_token_id=None, unk_token_id=None, convert_tokens_to_ids=lambda token: None
+    )
+    batch = RolloutBatch(
+        weight_version=0,
+        prompts=[[1, 2], [1, 2]],
+        completions=[[3, 4, 9], [3, 4, 5]],
+        logprobs=np.full((2, 4), -0.5, dtype=np.float32),
+    )
+    trainer._optimize(batch, np.zeros(2, dtype=np.float32))
+    np.testing.assert_array_equal(masks[0][:, :5], [[0.0, 1.0, 1.0, 1.0, 0.0], [0.0] * 5])
 
 
 def test_mask_truncated_zeroes_completions_without_a_stop_token():
@@ -1367,6 +1428,7 @@ def test_build_lr_scheduler_trajectory(lr_scheduler_type, warmup_steps, total_st
 
 
 _GENERATE_TIME_S = 1.0
+_PROX_TIME_S = 0.5
 _SAVE_CHECKPOINT_TIME_S = 4.0
 _ON_SAVE_TIME_S = 2.0
 _WEIGHT_SYNC_TIME_S = 8.0
@@ -1501,6 +1563,8 @@ def _run_train_loop_on_host(monkeypatch, num_batches=1, source=None, dropout=0.0
     def fake_policy_nlog_probs(self, inputs, targets):
         grad_mode = ttml.autograd.AutoContext.get_instance().get_gradient_mode()
         run.forward_modes.append((self.model.get_run_mode(), grad_mode))
+        if self.model.get_run_mode() == RunMode.EVAL:
+            run.clock += _PROX_TIME_S
         return SimpleNamespace(to_numpy=lambda *a, **k: np.zeros(inputs.shape, np.float32))
 
     monkeypatch.setattr(GRPOTrainer, "_compute_policy_nlog_probs", fake_policy_nlog_probs)
@@ -1544,7 +1608,7 @@ def test_train_loop_decoupled_tis_recomputes_prox_once_per_batch(monkeypatch, dr
     (old_1, w_1), (old_2, w_2) = run.pi_old[:2]
     np.testing.assert_array_equal(old_1, old_2)
     np.testing.assert_array_equal(w_1, w_2)
-    assert [m["prox_time_s"] for m in run.metrics_by_step.values()][1::2] == [0.0, 0.0]
+    assert [m["prox_time_s"] for m in run.metrics_by_step.values()] == [_PROX_TIME_S if eval_passes else 0.0, 0.0] * 2
 
 
 def test_train_loop_updates_weights_once_per_batch_except_the_last(monkeypatch):
@@ -2149,12 +2213,13 @@ def _sync_source(monkeypatch, client, weight_sync_every):
 def test_sync_source_pads_the_loss_mask(monkeypatch):
     class _MaskClient(_FakeRolloutClient):
         def remote_generate(self, prompts):
-            return *super().remote_generate(prompts)[:3], [[0.0] * len(p) for p in prompts]
+            return *super().remote_generate(prompts)[:3], [[0.5] * len(p) for p in prompts]
 
     source = _sync_source(monkeypatch, _MaskClient(), weight_sync_every=1)
     source.update_weights(None, 0)
     rollout = next(iter(source)).rollout
-    assert rollout.loss_mask.shape == rollout.logprobs.shape and not rollout.loss_mask.any()
+    assert rollout.loss_mask.shape == rollout.logprobs.shape
+    assert rollout.loss_mask.tolist() == [[0.5, 0.0, 0.0, 0.0]]
 
 
 def test_in_process_source_update_weights_returns_zero_duration_and_updates_sampler_version():
