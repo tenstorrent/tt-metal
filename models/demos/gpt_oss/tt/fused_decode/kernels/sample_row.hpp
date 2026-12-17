@@ -247,6 +247,19 @@ inline uint32_t qh_find(const tt_l1_ptr uint32_t* QH, uint32_t x) {
 }
 constexpr uint32_t LEV_ACC_SALT = 0x5bd1e995u;  // (the accept test's draw)
 
+// Exact accept test u / 2^32 < num / (w tot), i.e. u w tot < num 2^32, for u, w < 2^32, tot < 2^64 and num < 2^64:
+// both sides as 128-bit (hi, lo) products from 32-bit limbs (no rounding of u w before the multiply by tot).
+inline bool accept_below(uint32_t u, uint32_t w, uint64_t tot, uint64_t num) {
+    const uint64_t a = static_cast<uint64_t>(u) * w;
+    const uint64_t a0 = a & 0xFFFFFFFFu, a1 = a >> 32, t0 = tot & 0xFFFFFFFFu, t1 = tot >> 32;
+    const uint64_t p00 = a0 * t0, p01 = a0 * t1, p10 = a1 * t0, p11 = a1 * t1;
+    const uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFu) + (p10 & 0xFFFFFFFFu);
+    const uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    const uint64_t lo = (mid << 32) | (p00 & 0xFFFFFFFFu);
+    const uint64_t rhi = num >> 32, rlo = num << 32;  // num 2^32
+    return hi < rhi || (hi == rhi && lo < rlo);
+}
+
 // Leviathan speculative sampling of one row whose draft d was drawn from q: p = (tid, tw, keep, total) (row_weights
 // of the target), q = (qid, qw, qk, qtot) (row_weights of the drafter, same parameters). Accept d iff
 // u1 < p(d) / q(d), else draw from the residual max(0, p - q) over p's kept tokens; d outside q's kept set (q cannot
@@ -259,11 +272,9 @@ inline uint32_t lev_row(volatile tt_l1_ptr uint32_t* tid, volatile tt_l1_ptr uin
     if (wq == 0 || qtot == 0) {
         return pick(tid, tw, keep, total, draw_u(seed, pos));
     }
-    // accept iff u1 < p(d) / q(d): (u1 wq / 2^32) total < wp qtot (each side < 2^54)
+    // accept iff u1 < p(d) / q(d) = (wp qtot) / (wq total), exactly
     const uint32_t u1 = draw_u(seed ^ LEV_ACC_SALT, pos);
-    const uint64_t lhs = (static_cast<uint64_t>(u1) * wq >> 32) * total;
-    const uint64_t rhs = static_cast<uint64_t>(wp) * qtot;
-    if (lhs < rhs) {
+    if (accept_below(u1, wq, total, static_cast<uint64_t>(wp) * qtot)) {
         return d;
     }
     // the residual: r_j = tw_j qtot - q_j total (< 2^54), >> 22 to 32 bits (a total of <= 32 below 2^37)

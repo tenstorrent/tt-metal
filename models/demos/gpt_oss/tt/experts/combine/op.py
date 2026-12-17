@@ -156,6 +156,10 @@ def post_combine_reduce(
         assert out_dev is not None and out_dev.id() == device.id(), "output_tensor must be on combine_output's device"
         assert output_tensor.shape[-1] == out_shape[-1], f"output_tensor width must be {out_shape[-1]}"
         assert output_tensor.logical_volume() == _volume(out_shape), "output_tensor volume must match the output's"
+        # (the writer emits one flat run of 32-row tiles: a tensor that pads rows inside its batch dims, e.g. [2, 16, H]
+        # for a [32, H] result, would take the first batch's padding rows; only the last tile may be partial)
+        rows = _volume(out_shape[:-1])
+        assert _volume(list(output_tensor.padded_shape)[:-1]) == -(-rows // 32) * 32, "output_tensor must not pad rows"
         out = output_tensor
     else:
         out = ttnn.empty.function(

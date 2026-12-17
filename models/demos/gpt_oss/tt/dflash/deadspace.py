@@ -5,7 +5,7 @@
 
 L1 buffers are allocated in lockstep: a sharded buffer at [A, A + S) holds that range on every core, but only its shard
 cores ever touch it. On any other core the range is dead for as long as the buffer lives. A buffer whose cores avoid an
-owner's cores can sit there as a non-owning view (Tensor.experimental_view_at_address, tt-metal-ovl): the allocator never
+owner's cores can sit there as a non-owning view (view_at below: ttnn.experimental_create_sram_tensor_view): the allocator never
 sees it, so the lowest resident address (the prefill ops' circular-buffer limit, Model.set_prefill_l1_end) and every
 other allocation stay exactly where they were.
 
@@ -195,7 +195,7 @@ class DeadSpace:
         if a is None:
             self.kept.append((tuple(t.shape), f"no dead range for {size} B on {len(cores)} cores {what}"))
             return t
-        v = t.experimental_view_at_address(a)
+        v = view_at(t, a)
         ttnn.copy_host_to_device_tensor(t.cpu(), v)
         ttnn.deallocate(t)
         self.moved += 1
@@ -228,6 +228,53 @@ def _cores(r):
     for y in range(r.start.y, r.end.y + 1):
         for x in range(r.start.x, r.end.x + 1):
             yield ttnn.CoreCoord(x, y)
+
+
+def _data_cores(t):
+    """The cores that hold a shard of an L1-sharded device tensor, in shard order."""
+    mc = t.memory_config()
+    ss = mc.shard_spec
+    row_wise = ss.orientation == ttnn.ShardOrientation.ROW_MAJOR
+    cores = []
+    for r in ss.grid.ranges():
+        if row_wise:
+            cores += [
+                ttnn.CoreCoord(x, y) for y in range(r.start.y, r.end.y + 1) for x in range(r.start.x, r.end.x + 1)
+            ]
+        else:
+            cores += [
+                ttnn.CoreCoord(x, y) for x in range(r.start.x, r.end.x + 1) for y in range(r.start.y, r.end.y + 1)
+            ]
+    shape = list(t.padded_shape)
+    h, w = 1, shape[-1]
+    for d in shape[:-1]:
+        h *= d
+    sh, sw = ss.shape
+    if mc.memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+        return cores[: -(-h // sh)]
+    if mc.memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED:
+        return cores[: -(-w // sw)]
+    assert -(-h // sh) * -(-w // sw) == len(cores), "view_at: a block-sharded tensor must use its whole grid"
+    return cores
+
+
+def view_at(t, address):
+    """A non-owning view of t's TensorSpec at another L1 address, the same address on every data core (like a lockstep
+    allocation), via ttnn.experimental_create_sram_tensor_view. The allocator does not know the range: the caller keeps
+    it unused while the view is live. Freeing the view frees nothing."""
+    mesh = t.device()
+    spec = t.spec
+    cores = _data_cores(t)
+    size = spec.compute_consumed_memory_bytes_per_bank(ttnn.get_l1_alignment(mesh), len(cores))
+    rows, cols = tuple(mesh.shape)
+    per_device = {
+        ttnn.MeshCoordinate(r, c): ttnn.PerNodeDeviceLocalMemorySpan(
+            {k: ttnn.NodeLocalSpan(address, size) for k in cores}
+        )
+        for r in range(rows)
+        for c in range(cols)
+    }
+    return ttnn.experimental_create_sram_tensor_view(mesh, spec, ttnn.PerNodeMeshDeviceMemorySpan(per_device))
 
 
 def leftover(dead, before, top=12):

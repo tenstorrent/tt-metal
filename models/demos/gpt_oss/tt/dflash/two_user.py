@@ -173,7 +173,7 @@ class TwoUserRunner:
                 own.memory_config().shard_spec.shape,
             )
             sz = int(t.memory_config().shard_spec.shape[0]) * int(t.memory_config().shard_spec.shape[1]) * 2
-            v_ = t.experimental_view_at_address(own.buffer_address())
+            v_ = view_at(t, own.buffer_address())
             ttnn.copy_host_to_device_tensor(t.cpu(), v_)
             ttnn.deallocate(t)
             if self.dead is not None:

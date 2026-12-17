@@ -132,7 +132,7 @@ def _lev_row(ti, tw, qd, qtot, d, seed, pos):
     if wq == 0 or qtot == 0:
         return _pick(ti, tw, uu), False
     u1 = _u(seed ^ ACC_SALT, pos)
-    if ((u1 * wq) >> 32) * tot < wp * qtot:
+    if u1 * wq * tot < (wp * qtot) << 32:  # (exact: sample_row.hpp accept_below)
         return d, True
     r = [max(0, a * qtot - qd.get(i, 0) * tot) >> 22 for i, a in zip(ti, tw)]
     return _draw_r(ti, r, uu), False
@@ -159,7 +159,7 @@ def _rrs2(ti, tw, q1, a, q3, b, seed, pos):
     pd = dict(zip(ti, tw))
     wq, wp = qd.get(a, 0), pd.get(a, 0)
     u1 = _u(seed ^ ACC_SALT, pos)
-    if ((u1 * wq) >> 32) * tot < wp * qtot:
+    if u1 * wq * tot < (wp * qtot) << 32:  # (exact: sample_row.hpp accept_below)
         return a, 1
     r = [max(0, x * qtot - qd.get(i, 0) * tot) >> 22 for i, x in zip(ti, tw)]
     rt = sum(r)
@@ -168,7 +168,7 @@ def _rrs2(ti, tw, q1, a, q3, b, seed, pos):
     rb = dict(zip(ti, r)).get(b, 0)
     w2b = q3d.get(b, 0)
     u2 = _u(seed ^ TREE_ACC2_SALT, pos)
-    if w2b > 0 and ((u2 * w2b) >> 32) * rt < rb * q3tot:
+    if w2b > 0 and u2 * w2b * rt < (rb * q3tot) << 32:  # (exact)
         return b, 2
     r2 = [max(0, x * q3tot - q3d.get(i, 0) * rt) >> 29 for i, x in zip(ti, r)]
     return _draw_r(ti, r2, _u(seed, pos)), 3

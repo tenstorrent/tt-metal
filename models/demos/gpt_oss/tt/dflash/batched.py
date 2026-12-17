@@ -1454,11 +1454,14 @@ class _LaneSample:
 
     @staticmethod
     def param_words(samp):
-        """samp: per user (seed, temperature, top_k, top_p) -> 4 UINT32 words each (greedy: top_k 1)."""
+        """samp: per user (seed, temperature, top_k, top_p) -> 4 UINT32 words each (greedy: top_k 1; top_k above 32 or
+        unrestricted: 32, dflash/argmax.py sample_top_k)."""
+        from . import argmax as _argmax_mod
+
         w = []
         for seed, t, k, p in samp:
             greedy = t is None or t <= 0.0 or k == 1
-            k = 1 if greedy else (32 if k is None or k <= 0 or k > 32 else int(k))
+            k = 1 if greedy else _argmax_mod.sample_top_k(k)
             inv = 65536 if greedy else max(1, min(round(65536.0 / t), 0x7FFFFFFF))
             pq = 65536 if p is None or p >= 1.0 else max(1, round(p * 65536.0))
             w += [int(seed) & 0x7FFFFFFF, inv, k, pq]

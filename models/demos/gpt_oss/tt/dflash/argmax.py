@@ -9,6 +9,7 @@ either the verify block [last token, 7 drafts] (kind 0: drafts go straight from 
 the next round's inputs)."""
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.demos.gpt_oss.tt.topo import hops as _hops
@@ -47,6 +48,26 @@ def lev_stash(mesh_device):
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         )  # fmt: skip
     return _LEV_STASH[k]
+
+
+MAX_SAMPLE_TOP_K = 32  # (the candidates each device keeps: the device sampler draws from at most these)
+_warned_top_k = set()
+
+
+def sample_top_k(top_k):
+    """A sampled request's top_k as the device sampler runs it: top_k <= 0 (unrestricted) or > 32 samples from the
+    top 32 only. That is a different distribution from the one requested (tokens outside the top 32 are never drawn),
+    so it is logged once per requested value rather than applied silently."""
+    k = int(top_k or 0)
+    if 0 < k <= MAX_SAMPLE_TOP_K:
+        return k
+    if k not in _warned_top_k:
+        _warned_top_k.add(k)
+        logger.warning(
+            f"gpt-oss DFlash sampling: top_k={k} requested; the device sampler draws from the top "
+            f"{MAX_SAMPLE_TOP_K} tokens only (set top_k <= {MAX_SAMPLE_TOP_K} to get exactly the requested distribution)"
+        )
+    return MAX_SAMPLE_TOP_K
 
 
 class ArgmaxGather:
@@ -130,11 +151,11 @@ class ArgmaxGather:
     @staticmethod
     def param_words(users):
         """users: [(seed, temperature, top_k, top_p)] (1 or 2) -> the params words. temperature <= 0 or top_k == 1:
-        greedy (top_k 1); top_k <= 0 or > 32: 32 (the candidates the merge keeps)."""
+        greedy (top_k 1); top_k <= 0 or > 32: 32 (the candidates the merge keeps; sample_top_k)."""
         words = []
         for seed, temp, top_k, top_p in users:
             greedy = temp is None or float(temp) <= 0.0 or int(top_k or 0) == 1
-            k = 1 if greedy else (32 if int(top_k or 0) <= 0 or int(top_k) > 32 else int(top_k))
+            k = 1 if greedy else sample_top_k(top_k)
             inv = 65536 if greedy else max(1, min(0xFFFFFFFF, int(round(65536.0 / float(temp)))))
             p = 65536 if top_p is None or float(top_p) >= 1.0 else max(1, int(round(float(top_p) * 65536)))
             words += [int(seed) & 0xFFFFFFFF, inv, k, p]

@@ -163,7 +163,10 @@ def _run(key, x, cos, sin, trans_mat, out_mem):
     if entry is None:
         entry = _PROGRAMS[key] = _build(key, x, cos, sin, trans_mat, out, out_mem)
     entry.run_args.tensor_args = {"input": x, "cos": cos, "sin": sin, "trans_mat": trans_mat, "output": out}
-    return E.generic_op([x, cos, sin, trans_mat, out], entry.spec, entry.run_args)
+    try:
+        return E.generic_op([x, cos, sin, trans_mat, out], entry.spec, entry.run_args)
+    finally:
+        entry.run_args.tensor_args = {}  # (the cache keeps no tensor alive)
 
 
 def _validate(x, cos, sin, trans_mat, out_mem):

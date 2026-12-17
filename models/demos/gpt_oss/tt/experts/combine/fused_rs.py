@@ -30,6 +30,7 @@ from types import SimpleNamespace
 
 import ttnn
 
+from ... import topo as _topo
 from .op import (
     BF16_BYTES,
     C0_BATCH_BUDGET_BYTES,
@@ -213,6 +214,7 @@ def post_combine_reduce_rs(
         )
         fabric = str(ttnn.get_fabric_config())
         assert "1D" in fabric, f"fused reduce-scatter: 1D fabric only, got {fabric}"
+        assert not _topo.LINE, "fused reduce-scatter: ring groups only (GPT_OSS_LINE=1 has no wrap link)"
         grid = mesh.compute_with_storage_grid_size()
         all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
         # ttnn.reduce_scatter's workload semaphores: 3 op semaphores and 1 barrier, on every worker core

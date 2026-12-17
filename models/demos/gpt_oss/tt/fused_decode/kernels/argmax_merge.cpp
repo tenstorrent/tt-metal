@@ -111,7 +111,7 @@ inline uint32_t tree_rrs2(volatile tt_l1_ptr uint32_t* tid, volatile tt_l1_ptr u
         return pick(tid, tw, keep, total, draw_u(seed, pos));
     }
     const uint32_t u1 = draw_u(seed ^ LEV_ACC_SALT, pos);
-    if ((static_cast<uint64_t>(u1) * wq >> 32) * total < static_cast<uint64_t>(wp) * qtot) {
+    if (accept_below(u1, wq, total, static_cast<uint64_t>(wp) * qtot)) {
         oc = 1;
         return a;
     }
@@ -130,10 +130,10 @@ inline uint32_t tree_rrs2(volatile tt_l1_ptr uint32_t* tid, volatile tt_l1_ptr u
     if (rtot == 0) {
         return tid[keep - 1];  // (rounding only: as lev_row)
     }
-    // accept b iff u2 < r(b) / q2(b): (u2 w2b / 2^32) rtot < r_b q2tot (each side < 2^61)
+    // accept b iff u2 < r(b) / q2(b) = (r_b q2tot) / (w2b rtot), exactly
     const uint32_t w2b = find_w(q2id, q2w, q2k, b);
     const uint32_t u2 = draw_u(seed ^ TREE_ACC2_SALT, pos);
-    if (w2b > 0 && (static_cast<uint64_t>(u2) * w2b >> 32) * rtot < static_cast<uint64_t>(rb) * q2tot) {
+    if (w2b > 0 && accept_below(u2, w2b, rtot, static_cast<uint64_t>(rb) * q2tot)) {
         oc = 2;
         return b;
     }

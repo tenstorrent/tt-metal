@@ -45,7 +45,6 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/tensor/storage.hpp"
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
 #include "ttnn/tensor/tensor_impl.hpp"
 #include "ttnn/tensor/py_to_tt_tensor.hpp"
 
@@ -1459,27 +1458,6 @@ void pytensor_module(nb::module_& mod) {
                 buffer = tt_tensor.cpu().host_buffer() # move TT Tensor to host and get the buffer
 
         )doc")
-        .def(
-            "experimental_view_at_address",
-            [](const Tensor& self, uint64_t address) -> Tensor {
-                TT_FATAL(
-                    is_device_tensor(self) && self.is_allocated(),
-                    "experimental_view_at_address: an allocated device tensor");
-                const auto& mb = self.mesh_buffer();
-                TT_FATAL(
-                    !experimental::per_core_allocation::is_per_core_allocation(mb.device_local_config().sharding_args),
-                    "experimental_view_at_address: not for per-core allocated tensors");
-                auto view = tt::tt_metal::distributed::MeshBuffer::create_view(
-                    mb, mb.device_local_config(), mb.device(), address);
-                return Tensor(tt::tt_metal::mesh_tensor_from_buffer_with_topology(
-                    std::move(*view), self.tensor_spec(), self.tensor_topology()));
-            },
-            nb::arg("address"),
-            R"doc(
-            A non-owning tensor with this tensor's spec, buffer config and topology at another device address (the
-            same address on every core / bank, like a lockstep allocation). The allocator does not know the range: the
-            caller guarantees nothing else uses it while the view is live. Freeing the view frees nothing.
-            )doc")
         .def(
             "buffer_address",
             [](const Tensor& self) -> uint32_t {

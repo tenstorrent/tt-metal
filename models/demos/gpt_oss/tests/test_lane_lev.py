@@ -92,7 +92,7 @@ def _lev(pk, pi, qk, qi, w, pos, d, lookup):
     if wq == 0 or qtot == 0:
         return _pick(ti, tw, uu)
     u1 = _u(w[0] ^ ACC_SALT, pos)
-    if ((u1 * wq) >> 32) * tot < wp * qtot:
+    if u1 * wq * tot < (wp * qtot) << 32:  # (exact: sample_row.hpp accept_below)
         return d
     r = [max(0, a * qtot - qd.get(i, 0) * tot) >> 22 for i, a in zip(ti, tw)]
     rt = sum(r)
