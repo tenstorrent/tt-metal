@@ -70,9 +70,9 @@ tt::tt_metal::experimental::FabricTargets fabric_target(
 // neighbor_pad_async_is_shape_free).
 struct NeighborPadLayout {
     // H fabric links, capped so the fabric cores fit the grid width.
-    uint32_t num_links = 0;
+    uint32_t num_h_links = 0;
     // W fabric links, capped the same way.
-    uint32_t pad2_num_links = 0;
+    uint32_t num_w_links = 0;
     uint32_t num_h_fabric_cores = 0;
     uint32_t num_w_fabric_cores = 0;
     // The product of the dims before the padded one.
@@ -126,8 +126,8 @@ NeighborPadLayout neighbor_pad_layout(const NeighborPadAsyncParams& operation_at
             num_links = max_total / 2;
         }
     }
-    layout.num_links = num_links;
-    layout.pad2_num_links = pad2_num_links;
+    layout.num_h_links = num_links;
+    layout.num_w_links = pad2_num_links;
     layout.num_h_fabric_cores = num_links * 2;
     layout.num_w_fabric_cores = is_2d ? (pad2_num_links * 2) : 0;
 
@@ -161,7 +161,7 @@ uint32_t h_core_dims(const NeighborPadLayout& layout, uint32_t core_x) {
 std::pair<uint32_t, uint32_t> w_link_t_range(
     const NeighborPadAsyncParams& operation_attributes, const NeighborPadLayout& layout, uint32_t w_link) {
     const uint32_t w_t_total = layout.outer_dim_size + operation_attributes.t_front_pad;
-    const auto [start, end] = ttnn::runtime_length::balanced_range(w_link, w_t_total, layout.pad2_num_links);
+    const auto [start, end] = ttnn::runtime_length::balanced_range(w_link, w_t_total, layout.num_w_links);
     return {start, end - start};
 }
 
@@ -231,7 +231,7 @@ void set_h_shape_args(
         writer.common_runtime_arg_values["num_sticks_per_halo_dim"] = v.output_num_sticks_per_halo_dim;
     }
     uint32_t link_first_dim = 0;
-    for (uint32_t link = 0; link < layout.num_links; link++) {
+    for (uint32_t link = 0; link < layout.num_h_links; link++) {
         for (uint32_t direction = 0; direction < 2; direction++) {
             const CoreCoord core = {(link * 2) + direction, 0};
             AddRuntimeArgsForNode(
@@ -299,7 +299,7 @@ void set_w_shape_args(
         writer.common_runtime_arg_values["w2_h_in"] = v.input_halo_dim_size;
         writer.common_runtime_arg_values["w2_h_out"] = v.output_halo_dim_size;
     }
-    for (uint32_t w_link = 0; w_link < layout.pad2_num_links; w_link++) {
+    for (uint32_t w_link = 0; w_link < layout.num_w_links; w_link++) {
         const uint32_t w_t_count = w_link_t_range(operation_attributes, layout, w_link).second;
         for (uint32_t w_direction = 0; w_direction < 2; w_direction++) {
             const CoreCoord core = {layout.num_h_fabric_cores + (w_link * 2) + w_direction, 0};
@@ -415,8 +415,8 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
     constexpr uint32_t MAX_PAD2_NUM_LINKS = 4;  // kernel arrays sized for pad2_num_links * 2 = 8 targets
 
     auto compute_grid_size = mesh_device->compute_with_storage_grid_size();
-    const uint32_t num_links = layout.num_links;
-    const uint32_t pad2_num_links = layout.pad2_num_links;
+    const uint32_t num_links = layout.num_h_links;
+    const uint32_t pad2_num_links = layout.num_w_links;
     if (num_links != operation_attributes.num_links ||
         (is_2d && pad2_num_links != operation_attributes.pad2_num_links)) {
         log_warning(
