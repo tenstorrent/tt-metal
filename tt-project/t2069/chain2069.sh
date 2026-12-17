@@ -16,7 +16,7 @@ CHAIN_SUBMIT_WAIT=30; CHAIN_SUBMIT_TRIES=600
 REASON="the matched control of task 2064, the Flash Ref2VA weights and the warm kernel caches are on the project host, both arms of the pair run in one job on that box, and the order asks for file paths there."
 export FASTH3_BLX04_DUE=$DUE FASTH3_BLX04_TASK=2069 FASTH3_BLX04_REASON="$REASON"
 KIT="blx04-submit.sh job2069.sh env2069.yaml drive2069.py fasth3_ab.py"
-TREE=$Q/tree-2e7c94ca15d4
+TREE=$Q/tree-237ff7bee8f8
 for f in $KIT; do [ -e $S/$f ] || { echo "chain2069: missing $S/$f, nothing submitted"; exit 3; }; done
 for f in $TREE/pytest.ini $TREE/TREE_COMMIT /home/smarton/fasth3/data/t2058/dit_ours/minimax-h3 \
          /home/smarton/fasth3/data/builds/91b739f8f40b/build_Release/lib; do

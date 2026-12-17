@@ -53,7 +53,11 @@ WARM_NEED_S = float(os.environ.get("T2069_WARM_NEED_S", "150"))  # a cold clip o
 KEEP_RAW = os.environ.get("T2069_RAW", "1") == "1"  # the frames as the pipeline gave them (yuv420, 376 MB a clip)
 WIDTH, HEIGHT, FPS, FORWARDS, TASK = 1344, 768, 24, 6, "ref2va"
 C2S_KEY = "MINIMAX_H3_FLASH_C2S"
-ARM_VALUE = {"control": None, "coarse": "coarse"}  # the key's value for the arm's requests (None: not set)
+ARM_VALUE = {
+    "control": None,
+    "coarse": "coarse",
+    "full": "full",
+}  # the key's value for the arm's requests (None: not set)
 # The first render's start-noise hashes (task 1870, v6/dump/meta.json), used when T2069_V6_META cannot be read.
 V6_NOISE = {"cond_anchor": "d53b5df415da332cd106", "video": "86f4a49fd5b0211e64e8", "audio": "0373310fab9b8f55dd36"}
 KEEP_LOG = ("low-res first stage", "C2S", "does not run")
@@ -254,6 +258,32 @@ def _serve_ladder(pipeline):  # serving's rung rule for a bucketed job (task 205
     return list(pipeline.bucket_ladder)
 
 
+_AUDIO_LATENTS = {}
+
+
+def _hook_audio_latents(pf):
+    """Keep the audio rows the last decode got: the final audio latents of each clip (update 8443.8)."""
+    import numpy
+
+    cls = pf.MiniMaxH3FlashPipeline
+    inner = cls._decode_audio
+
+    def keep(self, *args, **kwargs):
+        try:
+            rows = kwargs["rows"] if "rows" in kwargs else args[1]
+            counts = list(args[2:]) + [
+                kwargs[k] for k in ("num_audio_latents", "num_condition_audio_rows") if k in kwargs
+            ]
+            _AUDIO_LATENTS.clear()
+            _AUDIO_LATENTS["rows"] = rows.detach().float().cpu().numpy()
+            _AUDIO_LATENTS["counts"] = numpy.asarray([int(v) for v in counts], dtype=numpy.int64)
+        except Exception as error:  # the dump never breaks a render
+            print(f"t2069: audio latents not kept: {error!r}", flush=True)
+        return inner(self, *args, **kwargs)
+
+    cls._decode_audio = keep
+
+
 def _build(mesh_device):
     import ttnn  # noqa: F401  (before the pipeline modules, as the first render's driver)
 
@@ -264,6 +294,7 @@ def _build(mesh_device):
     if os.environ.get("T2069_NO_LEAF", "0") == "1":
         cache._publish_cache = _no_leaf
     _hook_noise(pm)
+    _hook_audio_latents(pf)
     pipeline = pf.MiniMaxH3FlashPipeline.create_pipeline(
         mesh_device=mesh_device,
         vae_output_type="yuv420",
@@ -498,6 +529,9 @@ def _save(name, video, out):
         rate = int(out.sampling_rate)
         a, pcm = _pcm(out.audio)
         np.save(OUT / f"{name}.audio.npy", a)
+        if _AUDIO_LATENTS:
+            np.savez(OUT / f"{name}.audio-latents.npz", **_AUDIO_LATENTS)
+            _AUDIO_LATENTS.clear()
         _write_wav(pcm, rate, str(wav) + ".tmp")
         os.replace(str(wav) + ".tmp", wav)
         sound = (pcm, rate)

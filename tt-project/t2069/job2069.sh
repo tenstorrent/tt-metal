@@ -11,6 +11,7 @@ PHASE=${1:?phase}; BUDGET=${2:?budget}
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "job2069: budget 150..570, got $BUDGET"; exit 2; }
 case $PHASE in
   coarse1) ARMS=control,coarse;;
+  full1) ARMS=control,full;;
   *) echo "job2069: unknown phase $PHASE"; exit 2;;
 esac
 Q=/home/smarton/fasth3/data/t2069; D=$Q/kit; O=$Q/out/$PHASE
