@@ -1000,7 +1000,9 @@ class QsaShard:
         if QSA_CANONICAL_ROWS:
             # row0 is baked into the chain's ops / kernel args, which a mesh runs SPMD: every device runs the row0 = 0 chain on a ROW-PERMUTED block
             # (this pair's users to rows 0..U-1), and its partial is permuted back.  P is a 0/1 permutation: the HiFi4 / fp32-acc matmul is exact.
-            perm = canonical_row_perm(self.row0, lanes)
+            # K-V (D-796, 64-row round): a pair whose block lies past tile row 32 (pair 1 of B = 8 K = 7: rows 32..63) gets its lanes from the multi-tile composite (``enable_lanes_tiles``, permute=False);
+            # the per-tile P is then never applied, so it is the identity (row0 would index outside the 32-row tile)
+            perm = canonical_row_perm(0 if lanes == ROWS else self.row0, lanes)
             up = lambda t: ttnn.from_torch(  # noqa: E731
                 t.reshape(1, 1, ROWS, ROWS).bfloat16().contiguous(),
                 dtype=ttnn.bfloat16,

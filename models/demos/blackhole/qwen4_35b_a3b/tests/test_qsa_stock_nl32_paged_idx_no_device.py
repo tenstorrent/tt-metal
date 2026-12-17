@@ -92,3 +92,10 @@ def test_pad_lanes(nl, monkeypatch):
     r = object()
     c._pad_lanes(r, 0.0)
     assert mt.clone.called == (nl == 32) and mt.pad.called == (nl < 32)
+
+
+def test_canonical_row_perm_for_a_full_tile_pair():
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import layer as L
+
+    assert torch.equal(L.canonical_row_perm(0, 32), torch.eye(32))
+    assert L.canonical_row_perm(16, 16)[0, 16] == 1
