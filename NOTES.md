@@ -233,9 +233,14 @@ candidate: a level step behind an off key), the fix + CPU test, ROWS note, revie
   ; `sig2073.py $P/f8 <label>=<wav>...`; `f8rows.py words $P/f8/rows-windows.json $P/listen $P/rows-words-f8.jsonl,$P/rows-words.jsonl f8-s42=<wav> ... job432-control=<control wav>`;
   win2073.py pictures of the three words; look at them; ROWS-f8.md note; receipt flash-8fwd-rows; box hours for job 465.
 
-## 14:55 PST 12-17 (run 8461): job 465 done (exit 0, 205.7 s); frames and signal rows made
+## 14:42 PST 12-17 (run 8461): job 465 done (exit 0, 205.7 s); frames and signal rows made
 - Arms: f8-s42 call 21.885 s, noise = job 432's; f8nv-s42 22.694 s, noise = job 432's, rung 77824; f8b-s43 21.950 s; f8c-s44 21.941 s (6-forward control 17.143 s). Single clips, as printed.
 - Frames ($P/f8/rows-frames.json, $P/frames-f8.png): frame 0 vs first / last vs last PSNR: f6 32.11 / 30.48; f8 31.22 / 29.94; f8nv 31.42 / 30.20; f8b 31.22 / 30.40; f8c 31.09 / 30.18.
 - Signal ($P/f8/rows-signal.json): LUFS / samples at full scale: f8 -10.4 / 1; f8nv -10.7 / 1; f8b -10.2 / 1; f8c -9.7 / 1.
 - Box hours recorded. Reader: detached read-f8 (rc file in the run dir; rows to $P/rows-words-f8.jsonl).
 - Next: f8rows.py words, win2073.py pictures, look, ROWS-f8.md note, receipt flash-8fwd-rows, result.json.
+
+## 14:50 PST 12-17 (run 8461): step 4 sent, task handed off done
+- ROWS-f8.md sent as a note (14:48 PST), receipt flash-8fwd-rows recorded. Reader rows: $P/rows-words-f8.jsonl; windows $P/f8/rows-windows.json; pictures $P/frames-f8.png, $P/f8/win-f8-{make,carrots,instantly}.png; 15 listening copies in $P/listen/.
+- Result: 8 forwards do not bring the voice (likeness 0.04 on seeds 42-44; 0.02 at 6 forwards; -0.00 no-voice twin). "instantly" read by both recognizers on all seeds at 8; "carrots" by both only on seed 43. No listen done.
+- Stage folders removed. Nothing left running. Proposals (b) and (c) stay with the owner's agent.
