@@ -1274,7 +1274,7 @@ Reciprocal:
 - {input: Float16, output: Float32, approx: 'No', dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 32768}]}
 - {input: Float16, output: Float32, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1}]}
 - {input: Float16, output: Float32, approx: 'Yes', dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 8192}]}
-- {input: Float16, output: Float32, approx: 'Yes', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1712}]}
+- {input: Float16, output: Float32, approx: 'Yes', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1}]}
 - {input: Float16_b, output: Float16, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: -1.52587890625e-05, ulp: 1}, {low: -1.52587890625e-05, high: 1.52587890625e-05}, {low: 1.52587890625e-05, high: .inf, ulp: 1}]}
 - {input: Float16_b, output: Float16, approx: 'Yes', dest: 'Yes', domains: [{low: -.inf, high: -1.52587890625e-05, ulp: 1}, {low: -1.52587890625e-05, high: 1.52587890625e-05}, {low: 1.52587890625e-05, high: .inf, ulp: 1}]}
 - {input: Float16_b, output: Float16_b, approx: 'No', dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 0}]}
@@ -1284,7 +1284,7 @@ Reciprocal:
 - {input: Float16_b, output: Float32, approx: 'No', dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 0}]}
 - {input: Float16_b, output: Float32, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1}]}
 - {input: Float16_b, output: Float32, approx: 'Yes', dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 65536}]}
-- {input: Float16_b, output: Float32, approx: 'Yes', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1712}]}
+- {input: Float16_b, output: Float32, approx: 'Yes', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1}]}
 - {input: Float32, output: Float16, approx: 'No', dest: 'No', domains: [{low: -.inf, high: -65536.0}, {low: -65536.0, high: -6.103515625e-05, ulp: 4}, {low: -6.103515625e-05, high: 6.103515625e-05}, {low: 6.103515625e-05, high: 65536.0, ulp: 4}, {low: 65536.0, high: .inf}]}
 - {input: Float32, output: Float16, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: -1.52587890625e-05, ulp: 1}, {low: -1.52587890625e-05, high: 1.52587890625e-05}, {low: 1.52587890625e-05, high: .inf, ulp: 1}]}
 - {input: Float32, output: Float16, approx: 'Yes', dest: 'No', domains: [{low: -.inf, high: -65536.0}, {low: -65536.0, high: -6.103515625e-05, ulp: 1}, {low: -6.103515625e-05, high: 6.103515625e-05}, {low: 6.103515625e-05, high: 65536.0, ulp: 1}, {low: 65536.0, high: .inf}]}
@@ -1296,7 +1296,7 @@ Reciprocal:
 - {input: Float32, output: Float32, approx: 'No', dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 0}]}
 - {input: Float32, output: Float32, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1}]}
 - {input: Float32, output: Float32, approx: 'Yes', dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 65536}]}
-- {input: Float32, output: Float32, approx: 'Yes', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1711}]}
+- {input: Float32, output: Float32, approx: 'Yes', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1}]}
 ReluMax:
 - {output: Float16, measured: 1, note: '1 ULP, 40 variants / 737k lanes'}
 - {output: Float16_b, measured: 1, note: '1 ULP, 48 variants / 770k lanes'}

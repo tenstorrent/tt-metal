@@ -380,22 +380,29 @@ def test_eltwise_unary_sfpu(
     )
 
 
+# Approximate reciprocal with a 32-bit Dest on Wormhole runs the precise two-step path.
+_RECIPROCAL_APPROX_MAX_ULP = 1
+
+
 @wormhole_only
 def test_reciprocal_approx_fp32_accuracy():
     """Approximate FP32 reciprocal must retain accuracy comparable to the precise path."""
     formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
+    input_dimensions = [32, 32]
     result, golden = eltwise_unary_sfpu(
         formats=formats,
         dest_acc=DestAccumulation.Yes,
         approx_mode=ApproximationMode.Yes,
         mathop=MathOperation.Reciprocal,
-        input_dimensions=[32, 32],
-        src_A=torch.linspace(1.0, 2.0, 1024, dtype=torch.float32),
+        input_dimensions=input_dimensions,
+        src_A=torch.linspace(
+            1.0, 2.0, input_dimensions[0] * input_dimensions[1], dtype=torch.float32
+        ),
         return_golden=True,
     )
     distance = ulp_distance(golden, result, flush_subnormals=FLUSH_SUBNORMAL_OUTPUTS)
     assert (
-        int(distance.max()) <= 1
+        int(distance.max()) <= _RECIPROCAL_APPROX_MAX_ULP
     ), f"approximate reciprocal reached {int(distance.max())} ULP"
 
 

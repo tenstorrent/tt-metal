@@ -117,8 +117,8 @@ inline void _calculate_reciprocal_internal_(const int iterations) {
         if constexpr (APPROXIMATION_MODE && !is_fp32_dest_acc_en) {
             out = sfpu_reciprocal_iter<0>(in);
         } else if constexpr (is_fp32_dest_acc_en) {
-            // FP32 needs both Newton steps in approximate mode too; one step leaves
-            // substantially more error than the legacy reciprocal implementation.
+            // Approximate mode deliberately matches precise mode for FP32 Dest: one
+            // Newton step from the seed leaves up to 1711 ULP in FP32, two leave at most 1.
             out = sfpu_reciprocal_iter<2>(in);
         } else {
             out = sfpu_reciprocal_iter<1 /*max_iter*/, true /*round_to_bf16*/>(in);
