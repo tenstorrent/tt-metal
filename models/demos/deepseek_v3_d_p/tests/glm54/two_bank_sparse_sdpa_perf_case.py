@@ -407,7 +407,9 @@ class TwoBankSparseSdpaPerfCase:
 
     def snapshot_workspace(self, layer):
         zero = replicated_uint32_scalar(self.mesh, 0)
-        for offset in (0, CHUNK_TOKENS):
+        # For aligned direct dispatch the second half is intentionally never restored.
+        # The dense mirror already contains the original history seed there.
+        for offset in ((0,) if self.window.direct else (0, CHUNK_TOKENS)):
             rows = ttnn.experimental.deepseek_prefill.read_padded_kv_cache(
                 self.window.workspace,
                 zero,
@@ -532,6 +534,9 @@ class TwoBankSparseSdpaPerfCase:
                 kv_actual_global=0,
                 cluster_axis=None,
             )
+            if self.dense is not None and self.window.direct:
+                assert self.prior % CHUNK_TOKENS == 0
+                self._write_rows(self.dense, rows, self.capacity + CHUNK_TOKENS, None)
             for layer in self.ids:
                 self.window.transfer(meta, layer - self.config.loop_first_layer, ttnn.experimental.WindowTransfer.SAVE)
         else:

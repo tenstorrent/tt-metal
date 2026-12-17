@@ -98,8 +98,13 @@ constexpr bool dual_source = true;
 constexpr bool dual_source = false;
 #endif
 constexpr auto workspace_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
-constexpr auto inbox_args = TensorAccessorArgs<
+constexpr bool direct_history = get_named_compile_time_arg_val("direct_history");
+constexpr auto history_args = TensorAccessorArgs<
     dual_source ? workspace_args.next_compile_time_args_offset() : input_args.next_compile_time_args_offset()>();
+constexpr auto inbox_args = TensorAccessorArgs<
+    direct_history ? history_args.next_compile_time_args_offset()
+                   : (dual_source ? workspace_args.next_compile_time_args_offset()
+                                  : input_args.next_compile_time_args_offset())>();
 constexpr auto table_args = TensorAccessorArgs<inbox_args.next_compile_time_args_offset()>();
 constexpr auto batch_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
 constexpr auto rec_args = TensorAccessorArgs<
@@ -503,6 +508,14 @@ struct OriginRows {
     // Record and replay virtual rows. Resolve the physical source only at the read,
     // so local copies and remote packets use the same split on every layer.
     uint64_t source_address(uint32_t local) const {
+        if constexpr (direct_history) {
+            if (local & kHistoryRow) {
+                const auto history =
+                    TensorAccessor(history_args, get_common_arg_val<uint32_t>(DispatchRuntimeArgs::history), row_bytes);
+                // The virtual origin and period are multiples of 128, so the low seven bits are the ring offset.
+                return history.get_noc_addr((routing_params->history_entry / chip_count) * 128 + (local % 128));
+            }
+        }
         if constexpr (dual_source) {
             constexpr uint32_t split = pages_per_slot;
             if (local >= split) {
@@ -560,6 +573,15 @@ struct OriginRows {
     uint32_t copy_rows[kCopyBatchRows];
     uint32_t copies = 0;
     // Use the rank pages to place the batched local rows, then flush the writes before reusing their L1 buffer.
+    // The history source can differ from the virtual owner used to rank this row in the compact output.
+    uint32_t virtual_block(uint32_t local) const {
+        if constexpr (direct_history) {
+            if (local & kHistoryRow) {
+                return (local & ~kHistoryRow) / stripe;
+            }
+        }
+        return local_owner + local / stripe * chip_count;
+    }
     void flush_copies() {
         uint32_t c_pg[kCopyBatchRows];
         uint32_t last_lb = ~0u;
@@ -567,11 +589,12 @@ struct OriginRows {
         for (uint32_t i = 0; i < copies; ++i) {
             noc_async_read(source_address(copy_rows[i]), row_buffer_address + i * row_bytes, row_bytes);
             // (local row lb * stripe + r is global row (local_owner + lb * N) * stripe + r; one rank page read a block)
-            if (copy_rows[i] / stripe != last_lb) {
-                last_lb = copy_rows[i] / stripe;
+            const uint32_t block = virtual_block(copy_rows[i]);
+            if (block != last_lb) {
+                last_lb = block;
                 ++pages;
                 noc_async_read(
-                    buffers.rank_table.get_noc_addr(1 + local_owner + last_lb * chip_count),
+                    buffers.rank_table.get_noc_addr(1 + last_lb),
                     buffers.rank_l1 + pages * rank_page_bytes,
                     rank_page_bytes);
             }
@@ -580,10 +603,11 @@ struct OriginRows {
         noc_async_read_barrier();
         for (uint32_t i = 0; i < copies; ++i) {
             const auto* rp = addr_to_l1_ptr(buffers.rank_l1 + c_pg[i] * rank_page_bytes);
-            const uint32_t r = copy_rows[i] % stripe;
+            const uint32_t r = (direct_history ? copy_rows[i] & ~kHistoryRow : copy_rows[i]) % stripe;
             const uint32_t w = r / 32;
-            const uint32_t page = buffers.run_bases[local_owner] + rp[w] +
-                                  __builtin_popcount(rp[stripe / 32 + w] & ((1u << (r % 32)) - 1u));
+            const uint32_t page =
+                buffers.run_bases[direct_history ? virtual_block(copy_rows[i]) % chip_count : local_owner] + rp[w] +
+                __builtin_popcount(rp[stripe / 32 + w] & ((1u << (r % 32)) - 1u));
             if (page < output_rows) {  // (a buffer too small for the plan loses rows, never writes past itself)
                 noc_async_write(row_buffer_address + i * row_bytes, buffers.output.get_noc_addr(page), row_bytes);
             }
@@ -756,7 +780,9 @@ struct OriginRows {
                 moved = true;
             }
             input_drained = replay_index == replay_count;
-        } else {
+        }
+        // The history owner can change on each reuse of the same plan. Its TRISCs always emit fresh routes.
+        if (!use_replay || direct_history) {
             for (uint32_t t = 0; t < kRoutingTriscs; ++t) {
                 auto* rh = addr_to_l1_ptr(origin_base + origin_ring_offset(t, class_parity));
                 const bool fin = rh[kOriginFin] != 0;
@@ -771,7 +797,9 @@ struct OriginRows {
                         break;
                     }
                     if constexpr (replay_mode == kRecordRoutes) {
-                        record_entry(e);
+                        if (!direct_history || !(e->local_row & kHistoryRow)) {
+                            record_entry(e);
+                        }
                     }
                     ++consumed[t];
                     --budget;
@@ -840,6 +868,7 @@ struct OriginRows {
                 header->recorder_count = kDataMovementRiscs * planner_count;
                 header->link_count = link_count;
                 header->active_port_mask = active_port_mask;
+                header->direct_history = direct_history;
                 header->format_tag =
                     invalid_batch_index ? 0u : kRecMagicPT;  // (a batch user out of range routed nothing: no record)
                 header->generation = get_common_arg_val<uint32_t>(DispatchRuntimeArgs::replay_generation);
@@ -916,7 +945,9 @@ struct OriginRows {
         const auto* header = reinterpret_cast<volatile tt_l1_ptr ReplayHeader*>(rec_l1);
         noc_async_read(rec.get_noc_addr(0), rec_l1, kReplayPageBytes);
         noc_async_read_barrier();
+        // PREFIX is independent of the window. REST/ALL must agree on which rows were recorded.
         bool ok = !invalid_batch_index && header->format_tag == kRecMagicPT &&
+                  (part == kPrefixRows || header->direct_history == direct_history) &&
                   header->recorder_count == kDataMovementRiscs * planner_count && header->link_count == link_count &&
                   header->active_port_mask == active_port_mask &&
                   header->generation == get_common_arg_val<uint32_t>(DispatchRuntimeArgs::replay_generation);
@@ -1162,10 +1193,23 @@ struct OriginRows {
             const auto batch =
                 TensorAccessor(batch_args, get_common_arg_val<uint32_t>(DispatchRuntimeArgs::batch_index_tensor));
             noc_async_read(batch.get_noc_addr(0), row_buffer_address, sizeof(uint32_t));
+            if constexpr (direct_history) {
+                const auto start =
+                    TensorAccessor(batch_args, get_common_arg_val<uint32_t>(DispatchRuntimeArgs::window_start));
+                noc_async_read(start.get_noc_addr(0), row_buffer_address + 64, sizeof(uint32_t));
+            }
             noc_async_read_barrier();
             const uint32_t user = *addr_to_l1_ptr(row_buffer_address);
             invalid_batch_index = user >= slot_count / num_layers;
             slot = invalid_batch_index ? 0 : user * num_layers + layer_idx;
+            if constexpr (direct_history) {
+                const uint32_t start = *addr_to_l1_ptr(row_buffer_address + 64);
+                routing_params->history_start = invalid_batch_index ? 0 : start;
+                routing_params->history_entry =
+                    user * get_common_arg_val<uint32_t>(DispatchRuntimeArgs::history_layers) +
+                    get_common_arg_val<uint32_t>(DispatchRuntimeArgs::history_layer);
+                routing_params->active_port_mask = active_port_mask;
+            }
         }
         const uint32_t owner_index =
             sequence_parallel_axis == 0

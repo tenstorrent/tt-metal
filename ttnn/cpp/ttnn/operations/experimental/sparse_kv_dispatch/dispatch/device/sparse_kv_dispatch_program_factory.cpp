@@ -170,6 +170,12 @@ void common_args(tt::tt_metal::KernelDescriptor& k, const SparseKvDispatchParams
     if (t.workspace) {
         c.push_back(t.workspace->buffer());
     }
+    if (t.history) {
+        c.push_back(t.history->buffer());
+        c.push_back(t.window_start->buffer());
+        c.push_back(p.history_layers);
+        c.push_back(p.history_layer);
+    }
     k.emplace_common_runtime_args(c);
 }
 
@@ -177,6 +183,12 @@ template <typename Args>
 void patch_common(Args& c, const SparseKvDispatchParams& p, const SparseKvDispatchInputs& t) {
     if (t.workspace) {
         c[DispatchRuntimeArgs::workspace] = t.workspace->buffer()->address();
+    }
+    if (t.history) {
+        c[DispatchRuntimeArgs::history] = t.history->buffer()->address();
+        c[DispatchRuntimeArgs::window_start] = t.window_start->buffer()->address();
+        c[DispatchRuntimeArgs::history_layers] = p.history_layers;
+        c[DispatchRuntimeArgs::history_layer] = p.history_layer;
     }
     c[DispatchRuntimeArgs::input] = t.input_tensor.buffer()->address();
     c[DispatchRuntimeArgs::output] = t.output_tensor.buffer()->address();
@@ -853,6 +865,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
     if (t.workspace) {
         acc(w_ct, *t.workspace);
     }
+    if (t.history) {
+        acc(w_ct, *t.history);
+    }
     acc(w_ct, t.inbox);
     acc(w_ct, t.table);
     acc(w_ct, has_batch ? *t.batch_index_tensor : t.table);  // (any valid accessor without one)
@@ -921,6 +936,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
         {"core_count", n_cores},
         {"start_semaphore", kSemGo},
         {"inbox_slot_bytes", inbox_slot},
+        {"direct_history", t.history.has_value()},
         {"pages_per_slot", pages_per_slot},
         {"has_batch_index", has_batch},
         {"slot_count", num_slots},
@@ -1148,6 +1164,10 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
         {{"chip_count", N},
          {"mesh_rows", R},
          {"mesh_columns", C},
+         {"direct_history", t.history.has_value()},
+         {"history_split", pages_per_slot * N},
+         {"tp_sharded_queries", p.tp_sharded_queries},
+         {"sp_axis", p.sp_axis},
          {"wrap_columns", mesh.wrap_x},
          {"wrap_rows", mesh.wrap_y},
          {"hop_class_count", G},

@@ -48,7 +48,12 @@ Tensor sparse_kv_dispatch(
     const std::optional<Tensor>& replay_buffer = std::nullopt,
     uint32_t replay_generation = 0,
     bool single_program = false,
-    const std::optional<Tensor>& workspace = std::nullopt);
+    const std::optional<Tensor>& workspace = std::nullopt,
+    const std::optional<Tensor>& history = std::nullopt,
+    const std::optional<Tensor>& window_start = std::nullopt,
+    uint32_t history_layers = 0,
+    uint32_t history_layer = 0,
+    bool tp_sharded_queries = false);
 
 // Whether sparse_kv_dispatch (and the plan it reads) can serve a cache of `max_rows` rows in blocks of `stripe_chunk`
 // rows on `mesh_device` with `num_links` links: a 2D fabric (FABRIC_2D or a torus on either or both axes) on a local 2D

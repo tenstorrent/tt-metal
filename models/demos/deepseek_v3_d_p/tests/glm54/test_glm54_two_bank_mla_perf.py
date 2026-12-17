@@ -99,6 +99,9 @@ def _window_program_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int 
             for e in per_program.values()
             if any("window_history_transfer" in s for s in e["kernel_sources"])
         ]
+        if case.window.direct:
+            assert len(writes) == len(transfers) == iters
+            return 0.0, statistics.median(writes) / 1e3, statistics.median(transfers) / 1e3
         assert len(writes) == iters and len(transfers) == 2 * iters
         return tuple(statistics.median(x) / 1e3 for x in (transfers[::2], writes, transfers[1::2]))
     if len(writes) != 2 * iters:

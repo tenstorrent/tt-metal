@@ -28,6 +28,10 @@ constexpr auto ring_spans() {
     return spans;
 }
 
+constexpr bool direct_history = get_named_compile_time_arg_val("direct_history");
+constexpr uint32_t history_split = get_named_compile_time_arg_val("history_split");
+constexpr uint32_t sp_axis = get_named_compile_time_arg_val("sp_axis");
+constexpr bool tp_sharded_queries = get_named_compile_time_arg_val("tp_sharded_queries");
 constexpr auto link_count = get_named_compile_time_arg_val("link_count");
 constexpr auto origin_offset = get_named_compile_time_arg_val("origin_offset");
 constexpr auto part = get_named_compile_time_arg_val("part");
@@ -128,6 +132,40 @@ struct OriginRouter {
         ring_headers[1][kOriginProduced] = produced[1];
     }
 
+    // Only the first 127 queries can request rows preceding this chunk. TwoBankIndex rotates the
+    // first SP shard to query row zero. These queries therefore touch at most two successive SP
+    // shards and only the first TP stripe of each when queries are TP sequence sharded.
+    uint32_t history_distance = 0;
+    uint32_t history_start = 0;
+    static constexpr uint32_t chunk = stripe * chip_count;
+    static constexpr uint32_t tp = sp_axis == 0 ? mesh_columns : mesh_rows;
+    static constexpr uint32_t sp = sp_axis == 0 ? mesh_rows : mesh_columns;
+    static constexpr uint32_t shard = stripe * tp;
+
+    uint32_t receivers(uint32_t s) const {
+        uint32_t mask = 0;
+        for (uint32_t t = 0; t < (tp_sharded_queries ? 1u : tp); ++t) {
+            mask |= 1u << (sp_axis == 0 ? s * mesh_columns + t : t * mesh_columns + s);
+        }
+        return mask;
+    }
+
+    void emit_history() {
+        const uint32_t distance = history_distance;
+        history_distance += walker_count;
+        const uint32_t offset = history_start % chunk;
+        const uint32_t first = offset / shard;
+        const uint32_t until_next = shard - offset % shard;
+        uint32_t mask = receivers(first);
+        // TwoBankIndex clips individual keys at end-1. Padded queries still reference the
+        // old tail, even when the valid input ends exactly on this shard boundary.
+        if (128 - distance > until_next) {
+            mask |= receivers((first + 1) % sp);
+        }
+        const uint32_t row = history_split + (offset + 2 * chunk - distance) % (2 * chunk);
+        route_row(mask, row, kHistoryRow | row, kOriginRest);
+    }
+
     // up to `budget` rows; true if anything happened
     bool route_ready_rows(uint32_t budget) {
         if (routing_done) {
@@ -138,37 +176,60 @@ struct OriginRouter {
                 return false;
             }
             local_semaphore::fence();
-            if constexpr (replay_mode == kReplayRoutes) {
-                if (routing_params->replay) {
-                    // The data movement RISCs read recorded entries directly. Forwarded packets still need decoding.
-                    routing_done = true;
-                    return true;
+            if constexpr (direct_history) {
+                history_start = routing_params->history_start;
+                active_port_mask = routing_params->active_port_mask;
+                if (part != kPrefixRows && routing_params->history_entry % chip_count == routing_params->owner_index) {
+                    history_distance = walker + 1;
                 }
             }
-            deal = Deal{
-                routing_params->first_work_unit,
-                routing_params->cold_unit_count,
-                routing_params->cold_split,
-                routing_params->hot_split,
-                routing_params->first_group,
-                routing_params->first_hot_group};
-            first_bitmap_word = routing_params->first_bitmap_word;
-            bitmap_word_end = routing_params->bitmap_word_end;
-            use_summary = routing_params->use_summary;
-            local_owner_index = routing_params->owner_index;
-            active_port_mask = routing_params->active_port_mask;
-            lines = routing_params->bitmap_lines_address;
-            requester_masks_address = routing_params->requester_masks_address;
-            has_split = routing_params->has_split;
-            split_block = routing_params->split_block;
-            first_line_index = routing_params->first_line_by_trisc[trisc_index];
-            unit_count = routing_params->units_by_trisc[trisc_index];
-            routing_ready = true;
+            if constexpr (replay_mode == kReplayRoutes) {
+                if (routing_params->replay) {
+                    // Only history is layer-dependent. The recorded rows bypass the rings.
+                    if constexpr (!direct_history) {
+                        routing_done = true;
+                        return true;
+                    }
+                    routing_ready = true;
+                }
+            }
+            if (!routing_ready) {
+                deal = Deal{
+                    routing_params->first_work_unit,
+                    routing_params->cold_unit_count,
+                    routing_params->cold_split,
+                    routing_params->hot_split,
+                    routing_params->first_group,
+                    routing_params->first_hot_group};
+                first_bitmap_word = routing_params->first_bitmap_word;
+                bitmap_word_end = routing_params->bitmap_word_end;
+                use_summary = routing_params->use_summary;
+                local_owner_index = routing_params->owner_index;
+                active_port_mask = routing_params->active_port_mask;
+                lines = routing_params->bitmap_lines_address;
+                requester_masks_address = routing_params->requester_masks_address;
+                has_split = routing_params->has_split;
+                split_block = routing_params->split_block;
+                first_line_index = routing_params->first_line_by_trisc[trisc_index];
+                unit_count = routing_params->units_by_trisc[trisc_index];
+                routing_ready = true;
+            }
         }
         const uint32_t p0 = produced[0];
         const uint32_t p1 = produced[1];
         bool moved = false;
         while (budget != 0) {
+            if constexpr (direct_history) {
+                if (history_distance && history_distance < 128 && history_distance <= history_start) {
+                    if (available_entries(0) < kMeshDirections + 1 || available_entries(1) < kMeshDirections + 1) {
+                        break;
+                    }
+                    emit_history();
+                    moved = true;
+                    --budget;
+                    continue;
+                }
+            }
             if (!in_word) {
                 if (!in_unit) {
                     if (unit_index == unit_count) {
@@ -274,6 +335,16 @@ struct OriginRouter {
         const uint32_t local = local_block * stripe + in_block;
         const uint32_t tag =
             replay_mode == kRecordRoutes && block_rest(local_owner_index + local_block * chip_count) ? kOriginRest : 0;
+        if constexpr (direct_history) {
+            // The plan still ranks history at its old virtual addresses. Suppress those workspace reads.
+            if (row >= history_split && row - history_split - history_start % chunk >= chunk) {
+                return;
+            }
+        }
+        route_row(mask, row, local, tag);
+    }
+
+    void route_row(uint32_t mask, uint32_t row, uint32_t local, uint32_t tag) {
         if (mask & local_chip_mask) {
             append_entry(0, kOriginKindCopy | tag, 0, 0, local);
         }

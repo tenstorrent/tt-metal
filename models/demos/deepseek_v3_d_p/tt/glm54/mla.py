@@ -141,6 +141,22 @@ class TtGlm54LoopMLA(ttMLA):
             chunk_start_tensor=None,
         )
 
+    def _pass2_slot(self, storage, cache_batch_idx, metadata):
+        """Physical sources for an ALL or REST dispatch. PREFIX only reads bank A."""
+        slot = self._sparse_dispatch_slot_kwargs(storage, cache_batch_idx, metadata)
+        if self._window is not None and self._window.direct:
+            # The same virtual IDs and compact ranks work across layers. Only the source changes.
+            if "batch_index_tensor" not in slot:
+                slot = dict(batch_index_tensor=metadata[0], batch_slot_num_layers=1, batch_slot_layer_idx=0)
+            slot.update(
+                history=self._window.history,
+                window_start=metadata[1],
+                history_layers=self._window.layout.layers,
+                history_layer=self.layer_idx - self.config.loop_first_layer,
+                tp_sharded_queries=self._needs_head_to_seq_reshard,
+            )
+        return slot
+
     def _kv_send(self, storage, output, plan, part, slot):
         # Pass 1 on SC1 still uses the physical cache alone.
         if self._window is not None and plan.max_rows > self.max_seq_len:
@@ -211,7 +227,7 @@ class TtGlm54LoopMLA(ttMLA):
             ]
         if self._window is not None:
             local_layer = self.layer_idx - self.config.loop_first_layer
-            if not window_prepared:
+            if not self._window.direct and not window_prepared:
                 self._window.transfer(metadata, local_layer, ttnn.experimental.WindowTransfer.RESTORE)
             if writer_metadata is None:
                 writer_metadata = index.workspace_metadata(metadata)
@@ -249,12 +265,13 @@ class TtGlm54LoopMLA(ttMLA):
         part = SparseKvDispatchPart.REST if prefetched else SparseKvDispatchPart.ALL
         cache_batch_idx = self._cache_batch_idx(cache_user_id, cache_layer_idx)
         storage = kvpe_cache.storage
+        slot = self._pass2_slot(storage, cache_batch_idx, metadata)
         compact = self._kv_send(
             storage,
             self._pass2_buffer(parity),
             plan,
             part,
-            self._sparse_dispatch_slot_kwargs(storage, cache_batch_idx, metadata),
+            slot,
         )
         prefetch = self._pass2_presend(
             next_step,

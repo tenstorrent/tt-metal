@@ -59,6 +59,7 @@ struct Factory {
         k.named_compile_time_args = {
             {"save", p.mode != WindowTransfer::RESTORE},
             {"paired", p.mode == WindowTransfer::SAVE_RESTORE},
+            {"save_direct", p.mode == WindowTransfer::SAVE_DIRECT},
             {"stripe", t.workspace.logical_shape()[2] / 2},
             {"stride", stride},
             {"rows_per_packet", std::min<uint32_t>(32, tt::tt_fabric::get_tt_fabric_max_payload_size_bytes() / stride)},

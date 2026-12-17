@@ -189,7 +189,8 @@ def test_glm54_two_bank_dispatch_perf(make_two_bank_case, mesh_device, device_pa
     joint = mla._two_bank._joint[1]
     storage = case.cache.storage
     plan = mla._pass2_plan(joint)
-    slot = mla._sparse_dispatch_slot_kwargs(storage, mla._cache_batch_idx(0, 0), case.metadata)
+    slot = mla._pass2_slot(storage, mla._cache_batch_idx(0, 0), case.metadata)
+    prefix_slot = mla._sparse_dispatch_slot_kwargs(storage, mla._cache_batch_idx(0, 0), case.metadata)
     plan_kw = dict(
         stripe_chunk=plan.stripe_chunk,
         max_rows=plan.max_rows,
@@ -241,7 +242,7 @@ def test_glm54_two_bank_dispatch_perf(make_two_bank_case, mesh_device, device_pa
     steps = {
         "plan": plan_only,
         "dispatch all rows": lambda c: mla._kv_send(storage, mla._pass2_buffer(None), plan, Part.ALL, slot),
-        "dispatch prefix": lambda c: mla._kv_send(storage, mla._pass2_buffer(0), plan, Part.PREFIX, slot),
+        "dispatch prefix": lambda c: mla._kv_send(storage, mla._pass2_buffer(0), plan, Part.PREFIX, prefix_slot),
         "dispatch rest, one program": lambda c: mla._kv_send(storage, mla._pass2_buffer(0), plan, Part.REST, slot),
         "attention, full grid": lambda c: ttnn.deallocate(attention()),
         "attention + prefix dispatch on sub-devices": lambda c: ttnn.deallocate(attention_beside_prefix(c)),

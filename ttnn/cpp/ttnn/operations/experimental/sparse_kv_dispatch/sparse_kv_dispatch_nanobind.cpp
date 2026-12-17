@@ -20,12 +20,14 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
     nb::enum_<WindowTransfer>(mod, "WindowTransfer")
         .value("RESTORE", WindowTransfer::RESTORE)
         .value("SAVE", WindowTransfer::SAVE)
+        .value("SAVE_DIRECT", WindowTransfer::SAVE_DIRECT)
         .value("SAVE_RESTORE", WindowTransfer::SAVE_RESTORE);
     ttnn::bind_function<"window_history_transfer", "ttnn.experimental.">(
         mod,
         "Restore or save a packed 128-row pass-2 history. Collective on a 32-chip mesh. "
         "SAVE_RESTORE saves layer and restores layer + 1. RESTORE clears the selected history at start zero. All peers "
-        "must provide identical metadata "
+        "must provide identical metadata. SAVE_DIRECT initializes unused rows on a first partial SAVE without RESTORE. "
+        "All peers must use identical transfer modes "
         "and serialize calls using a dedicated persistent gather semaphore initialized to zero.",
         &window_history_transfer,
         nb::arg("workspace"),
@@ -156,6 +158,10 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
                     plan build sharing a record buffer its own number, after its slices are exchanged.
                 workspace: optional batch-zero suffix. The input row capacity defines the slab-aligned split.
                     Plan over both capacities and set chunk_start to the split for PREFIX/REST.
+                history: GLM pass-2 fixed history. Requires a two-chunk workspace and the same virtual
+                    128-wide causal window plan as TwoBankIndex. Supply replicated window_start,
+                    batch_index_tensor and history_layers/history_layer (stage-local). tp_sharded_queries
+                    selects TP sequence partitioning. Keep the layout and bounds fixed for each plan build.
                 single_program: one program for the mesh (the same cores on every chip) rather than a program per
                     chip: less host time on a large mesh, slower ports on some chips; a program per chip when the
                     chips' cores do not fit one placement.
@@ -188,7 +194,12 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
         nb::arg("replay_buffer") = nb::none(),
         nb::arg("replay_generation") = 0,
         nb::arg("single_program") = false,
-        nb::arg("workspace") = nb::none());
+        nb::arg("workspace") = nb::none(),
+        nb::arg("history") = nb::none(),
+        nb::arg("window_start") = nb::none(),
+        nb::arg("history_layers") = 0,
+        nb::arg("history_layer") = 0,
+        nb::arg("tp_sharded_queries") = false);
 
     ttnn::bind_function<"is_sparse_kv_dispatch_supported", "ttnn.experimental.">(
         mod,

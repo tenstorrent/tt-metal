@@ -890,3 +890,51 @@ def test_two_bank_presend_matches_inline_dispatch(mesh_device):
             ), f"pass-2 output {k} of the pre-sent layer L{layer} differs from the in-line dispatch"
         else:
             assert not failures, failures
+
+
+@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.skipif(not is_blackhole(), reason="Direct dispatch requires a Blackhole Galaxy")
+@pytest.mark.timeout(0)
+def test_direct_history_dispatch(mesh_device, monkeypatch):
+    """Inspect the compact rows themselves, including a padded query just past an SP boundary."""
+    from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart as Part
+
+    monkeypatch.setenv("TT_GLM54_EXPERIMENTAL_SHARED_WINDOW", "1")
+    monkeypatch.setenv("TT_GLM54_WINDOW_DIRECT", "1")
+    stage = _Stage(mesh_device, "bf16")
+    stage.fill_rings(0xA5)
+    h = stage.window.history
+    seed = torch.zeros(32, h.shape[2], h.shape[3], dtype=torch.bfloat16)
+    seed[..., 0] = torch.arange(32).unsqueeze(1) + 1
+    seed[..., 1] = torch.arange(h.shape[2]) % 128
+    stage.reset_history(stage.history_input(_byte_rows(seed).reshape(1, 1, -1, 2 * h.shape[3])))
+    first, second = (stage.pass2[layer] for layer in LOOP_LAYERS)
+    storage = stage.cache.storage
+    index = first._two_bank
+    topk = ttnn.from_torch(
+        torch.zeros(first.indexer_indices_shape(), dtype=torch.int32),
+        device=mesh_device,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+    # First SP shard has 32 valid rows left. The next shard's first (padded) query
+    # still requests 95 old rows. Slot 0, layer 0 also exercises an on-owner copy.
+    for slot, start, end in [(0, 608, 640), (1, 608, 736), (0, 5088, 5216), (1, 96, 129)]:
+        meta = [_scalar(mesh_device, v) for v in (slot, start, end)]
+        index.start_chunk(meta[1], meta[2])
+        joint, _ = index.joint_for(0, topk)
+        first._dispatch.invalidate()
+        plan = first._pass2_plan(joint)
+        ranks = stage.per_chip(plan.compact_indices).long()
+        for i, mla in enumerate((first, second)):
+            kwargs = mla._pass2_slot(storage, mla._cache_batch_idx(slot, i), meta)
+            out = mla._kv_send(storage, mla._pass2_buffer(None), plan, Part.REST if i else Part.ALL, kwargs)
+            owner, base = stage.window.layout.entry(slot, i)
+            for offset in ([0] if start == 96 else [0, 32]):
+                sp = (start + offset) % CHUNK // 640
+                chip = sp * 4
+                pages = ttnn.to_torch(ttnn.get_device_tensors(out)[chip])[0, 0]
+                old = torch.arange(max(0, start + offset - 127), start)
+                got = pages[ranks[sp, 0, 0, : len(old)]]
+                assert torch.equal(got, seed[owner, base + old % 128]), (slot, start, i, chip)

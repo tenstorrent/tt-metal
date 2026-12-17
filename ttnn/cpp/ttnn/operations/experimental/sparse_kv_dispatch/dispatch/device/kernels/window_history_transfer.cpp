@@ -117,12 +117,17 @@ void kernel_main() {
         const auto history = [&](uint32_t i) { return base + (first + i) % window; };
         const auto src = [&](uint32_t i) { return save ? chip(i) : owner; };
         const auto dst = [&](uint32_t i) { return save ? owner : chip(i); };
-        if (!save && !start && me == owner) {
+        // Without a RESTORE the first partial SAVE also initializes unused rows on slot reuse.
+        constexpr bool save_direct = get_named_compile_time_arg_val("save_direct");
+        if (!start && (!save || (save_direct && n < window)) && me == owner) {
             for (uint32_t i = 0; i < stride / 4; ++i) {
                 addr_to_l1_ptr(outgoing)[i] = 0;
             }
-            for (uint32_t i = 0; i < window; ++i) {
+            for (uint32_t i = save ? n : 0; i < window; ++i) {
                 noc_async_write(outgoing, hist.get_noc_addr(base + i), stride);
+            }
+            if constexpr (save_direct) {
+                noc_async_write_barrier();  // SAVE may immediately refill outgoing.
             }
         }
         uint32_t expected = 0;

@@ -10,6 +10,8 @@ building the model and keep it fixed through trace replay. The default
 four-chunk ring and the fixed histories have different physical slot strides.
 With shared storage, TT_GLM54_WINDOW_OVERLAP=1 and TT_GLM54_WINDOW_FUSE=1
 independently schedule history alongside SDPA and pair consecutive transfers.
+TT_GLM54_WINDOW_DIRECT=1 routes prior rows from the fixed history owner
+inside sparse dispatch. It keeps SAVE and skips all RESTORE operations.
 TT_GLM54_WINDOW_METRICS=1 prints allocator snapshots around capture.
 """
 
@@ -93,6 +95,7 @@ class SharedWindow:
         self.workspace = mla.tt_ccl.get_layer_shared(key, lambda: allocate(2 * layout.chunk))
         self.semaphore = mla.tt_ccl.get_window_history_semaphore()
 
+        self.direct = os.getenv("TT_GLM54_WINDOW_DIRECT") == "1"
         self.fuse = os.getenv("TT_GLM54_WINDOW_FUSE") == "1"
         grid = mesh.compute_with_storage_grid_size()
         self.overlap = os.getenv("TT_GLM54_WINDOW_OVERLAP") == "1" and (grid.x, grid.y) == (12, 10)
@@ -103,7 +106,9 @@ class SharedWindow:
 
     def save(self, metadata, layer: int, prepare_next: bool) -> None:
         mode = ttnn.experimental.WindowTransfer
-        if prepare_next and self.fuse:
+        if self.direct:
+            self.transfer(metadata, layer, mode.SAVE_DIRECT)
+        elif prepare_next and self.fuse:
             self.transfer(metadata, layer, mode.SAVE_RESTORE)
         else:
             self.transfer(metadata, layer, mode.SAVE)

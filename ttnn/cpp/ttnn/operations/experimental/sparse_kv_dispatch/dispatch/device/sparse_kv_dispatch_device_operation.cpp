@@ -110,6 +110,38 @@ void validate_runtime(const SparseKvDispatchParams& p, const SparseKvDispatchInp
             TT_FATAL(!x || disjoint(w.buffer(), x->buffer()), "workspace must be disjoint from dispatch buffers");
         }
     }
+    TT_FATAL(t.history.has_value() == t.window_start.has_value(), "Direct history needs a window start");
+    if (t.history) {
+        TT_FATAL(
+            t.workspace && t.batch_index_tensor && p.history_layer < p.history_layers && p.batch_slot_num_layers,
+            "Direct history requires workspace, device slot and valid history layer");
+        const auto& h = *t.history;
+        const auto& w = *t.workspace;
+        const auto slots = t.input_tensor.logical_shape()[0] / p.batch_slot_num_layers;
+        const uint64_t entries = static_cast<uint64_t>(slots) * p.history_layers;
+        TT_FATAL(
+            mesh_device->shape().mesh_size() == 32 && entries <= UINT32_MAX / 128 && p.stripe_chunk >= 128 &&
+                w.logical_shape()[2] == 2 * p.stripe_chunk && h.buffer() && h.device() == mesh_device &&
+                ttnn::operations::ccl::common::tensor_dim_shard_factor(h, 2) == 32 && h.logical_shape().rank() == 4 &&
+                h.logical_shape()[0] == 1 && h.logical_shape()[1] == 1 &&
+                h.logical_shape()[2] == (entries + 31) / 32 * 128 && h.logical_shape()[3] == w.logical_shape()[3] &&
+                h.layout() == w.layout() && h.dtype() == w.dtype() && h.memory_config() == w.memory_config() &&
+                h.buffer()->num_pages() == h.logical_shape()[2] &&
+                h.buffer()->aligned_page_size() == w.buffer()->aligned_page_size(),
+            "Expected packed 128-row histories and a two-chunk workspace");
+        TT_FATAL(
+            t.window_start->buffer() && t.window_start->device() == mesh_device &&
+                t.window_start->tensor_spec() == t.batch_index_tensor->tensor_spec(),
+            "Window start must match the device slot scalar");
+        for (const auto* src : {&h, &*t.window_start}) {
+            for (const auto* dst : {&t.output_tensor, &t.inbox, t.replay_buffer ? &*t.replay_buffer : nullptr}) {
+                TT_FATAL(!dst || disjoint(src->buffer(), dst->buffer()), "History inputs overlap dispatch writes");
+            }
+        }
+        TT_FATAL(
+            disjoint(h.buffer(), w.buffer()) && disjoint(h.buffer(), t.input_tensor.buffer()),
+            "History must be separate from the workspace and bank A");
+    }
     check_semaphores(p, mesh_device);
     if (t.batch_index_tensor.has_value()) {
         TT_FATAL(
@@ -289,6 +321,8 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
             sparse_kv_dispatch_l1_budget(t.input_tensor.device()),
             t.input_tensor.tensor_spec(),
             t.workspace ? std::optional(t.workspace->tensor_spec()) : std::nullopt,
+            t.history ? std::optional(t.history->tensor_spec()) : std::nullopt,
+            p.tp_sharded_queries,
             t.output_tensor.tensor_spec(),
             t.table.tensor_spec(),
             t.inbox.tensor_spec(),
@@ -356,7 +390,12 @@ Tensor sparse_kv_dispatch(
     const std::optional<Tensor>& replay_buffer,
     uint32_t replay_generation,
     bool single_program,
-    const std::optional<Tensor>& workspace) {
+    const std::optional<Tensor>& workspace,
+    const std::optional<Tensor>& history,
+    const std::optional<Tensor>& window_start,
+    uint32_t history_layers,
+    uint32_t history_layer,
+    bool tp_sharded_queries) {
     using namespace ttnn::operations::experimental::sparse_kv_dispatch;
     auto* mesh_device = input_tensor.device();
     TT_FATAL(mesh_device != nullptr, "sparse_kv_dispatch input must be on device");
@@ -381,7 +420,10 @@ Tensor sparse_kv_dispatch(
             .sp_axis = sp_axis,
             .replay = replay,
             .replay_generation = replay_generation,
-            .single_program = single_program},
+            .single_program = single_program,
+            .history_layers = history_layers,
+            .history_layer = history_layer,
+            .tp_sharded_queries = tp_sharded_queries},
         SparseKvDispatchInputs{
             .input_tensor = input_tensor,
             .output_tensor = output_tensor,
@@ -390,7 +432,9 @@ Tensor sparse_kv_dispatch(
             .inbox = inbox,
             .batch_index_tensor = batch_index_tensor,
             .replay_buffer = replay_buffer,
-            .workspace = workspace});
+            .workspace = workspace,
+            .history = history,
+            .window_start = window_start});
 }
 
 }  // namespace ttnn::prim
