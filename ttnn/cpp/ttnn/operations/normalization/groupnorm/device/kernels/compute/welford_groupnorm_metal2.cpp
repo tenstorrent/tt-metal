@@ -94,7 +94,6 @@ void kernel_main() {
 #else
     constexpr bool do_beta = false;
 #endif
-    constexpr uint32_t num_cores_per_mcast_group = get_arg(args::num_cores_per_mcast_group);
 
     constexpr uint32_t num_batches = get_arg(args::batch);
     constexpr uint32_t num_groups = get_arg(args::group);
