@@ -847,3 +847,34 @@ def test_refiner_uncond_layouts(mesh_device):
         logger.info(f"UNCOND LAYOUT {n} tokens: uncond velocity own vs cond layout: PCC {pcc:.7f}, max diff "
                     f"{(a - b).abs().max():.3g}, equal {torch.equal(a, b)}")  # fmt: skip
     pipe.refiner_config.equal_layouts = False
+
+
+@MESH_PRODUCTION
+@pytest.mark.timeout(3600)
+def test_text_encoder_leftover(mesh_device):
+    """What the text encoder keeps on device after encoding (DRAM and the live Python-held tensors made by encode), for
+    prompts in the 1,024- and 4,096-token buckets, each encoded twice."""
+    import gc
+
+    from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import ref2vid_inputs
+
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"))
+    pipe.load_text_encoder()
+    long_prompt, _ = ref2vid_inputs(1, 4)
+    for name, prompt in (("766 tokens", PROMPT), ("2,064 tokens", ensure_figure_tokens(long_prompt))):
+        for i in range(2):
+            gc.collect()
+            before = _live_device_tensors()
+            log_dram(mesh_device, f"before encode {name} #{i + 1}")
+            pipe.encode_prompts([prompt])
+            gc.collect()
+            log_dram(mesh_device, f"after encode {name} #{i + 1}")
+            new = {k: v for k, v in _live_device_tensors().items() if k not in before}
+            logger.info(f"TEXT LEFTOVER {name} #{i + 1}: {len(new)} new live tensors, "
+                        f"{sum(v[2] for v in new.values()) / 2**30:.3f} GiB per device")  # fmt: skip
+            for v in sorted(new.values(), key=lambda v: -v[2])[:15]:
+                logger.info(f"TEXT LEFTOVER   {v}")
+    ccl = getattr(pipe.text_encoder.model, "tt_ccl", None)
+    if ccl is not None:
+        logger.info(f"TEXT LEFTOVER text encoder CCL object {type(ccl).__name__}: "
+                    f"{sorted(k for k in vars(ccl) if 'buffer' in k or 'cache' in k)}")  # fmt: skip
