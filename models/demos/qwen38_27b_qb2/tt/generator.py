@@ -524,6 +524,25 @@ class Qwen38Generator:
         self.sampler(logits, tt_out_tok=self.tokens, apply_grammar=apply_grammar)
         ttnn.plus_one(self.sampler.seeds_tt_tensor)
 
+    def warm_grammar_sampler(self):
+        """Compile the masked decode sampler so a later capture only records it.
+
+        Writes a token into the decode buffer; the next decode must reload its inputs.
+        """
+        if self.sampler.grammar_bitmask_tensor is None:
+            raise ValueError("Enable device grammar before warming its sampler")
+        # Matches the decode head's output: DRAM, padded to 32 rows, vocab-sharded.
+        self._release_traces(keep_prefill=True)
+        logits = self.model.upload(
+            torch.zeros(1, 1, 32, self.model.config.vocab_size),
+            dtype=getattr(ttnn, self.model.precision["logits_dtype"]),
+            shard=3,
+        )
+        self.sampler(logits, tt_out_tok=self.tokens, apply_grammar=True)
+        ttnn.synchronize_device(self.mesh)
+        ttnn.deallocate(logits)
+        self.counters["grammar_sampler_warmups"] += 1
+
     def sample_prefill(self, logits):
         """Sample packed prompt results with the canonical token-feedback sampler."""
         if getattr(self, "_prefill_sampling_cache", None) is not self.cache:

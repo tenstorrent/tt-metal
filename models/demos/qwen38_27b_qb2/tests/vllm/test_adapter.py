@@ -60,6 +60,9 @@ class FakeGenerator:
         if not mask.any():
             raise ValueError("mask allows no token")
 
+    def warm_grammar_sampler(self):
+        self.events.append("warm-grammar")
+
     def sample_decode(self, *, grammar=False, read_from_device=False):
         self.events.append("grammar-sample" if grammar else "sample")
         return self.output
@@ -208,6 +211,24 @@ class AdapterHostTests(unittest.TestCase):
                 payload, params, grammar_bitmask=torch.full((2, 4), -1, dtype=torch.int32)
             )
         self.assertEqual(self.gen.events, [])
+
+    def test_decode_warmup_compiles_the_grammar_sampler_once_and_unbinds_decode_inputs(self):
+        self.adapter.warmup_model_decode(kv_cache=self.gen.cache, can_sample_device_grammar=True)
+        self.assertEqual(self.gen.events, [])
+
+        self.adapter.enable_device_grammar()
+        self.gen.events.clear()
+        for _ in range(2):
+            self.adapter.warmup_model_decode(kv_cache=self.gen.cache, can_sample_device_grammar=True)
+        self.assertEqual(self.gen.events, ["warm-grammar"])
+        self.assertFalse(self.adapter._decode_bound)
+
+    def test_decode_warmup_without_grammar_does_nothing(self):
+        self.adapter.enable_device_grammar()
+        self.gen.events.clear()
+        self.adapter.warmup_model_decode(kv_cache=self.gen.cache)
+        self.assertEqual(self.gen.events, [])
+        self.assertTrue(self.adapter._decode_bound)
 
     def test_growth_refreshes_pages_and_preserves_device_token_position(self):
         grown = self.table.clone()

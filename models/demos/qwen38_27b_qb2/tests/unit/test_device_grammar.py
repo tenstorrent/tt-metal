@@ -48,6 +48,43 @@ def generator():
         yield gen
 
 
+def test_grammar_sampler_warmup_compiles_the_masked_sampler_on_vocab_sharded_logits(expect_error):
+    calls = []
+    gen = SimpleNamespace(
+        mesh=object(),
+        tokens="token-buffer",
+        counters=Counter(),
+        model=SimpleNamespace(
+            config=SimpleNamespace(vocab_size=64),
+            precision={"logits_dtype": "bfloat8_b"},
+            upload=lambda tensor, **kwargs: calls.append(("upload", tuple(tensor.shape), kwargs)) or "logits",
+        ),
+        sampler=lambda logits, **kwargs: calls.append(("sample", logits, kwargs)),
+        _release_traces=lambda **kwargs: calls.append(("release", kwargs)),
+    )
+    gen.sampler.grammar_bitmask_tensor = None
+    ops = SimpleNamespace(
+        bfloat8_b="bf8",
+        synchronize_device=lambda mesh: calls.append(("sync",)),
+        deallocate=lambda tensor: calls.append(("free", tensor)),
+    )
+    warm = MethodType(Qwen38Generator.warm_grammar_sampler, gen)
+    with patch.object(generator_module, "ttnn", ops):
+        with expect_error(ValueError, "Enable device grammar"):
+            warm()
+        assert calls == []
+        gen.sampler.grammar_bitmask_tensor = object()
+        warm()
+    assert calls == [
+        ("release", {"keep_prefill": True}),
+        ("upload", (1, 1, 32, 64), {"dtype": "bf8", "shard": 3}),
+        ("sample", "logits", {"tt_out_tok": "token-buffer", "apply_grammar": True}),
+        ("sync",),
+        ("free", "logits"),
+    ]
+    assert gen.counters == Counter(grammar_sampler_warmups=1)
+
+
 def _decode(generator, **kwargs):
     return generator.decode_forward(page_table=None, kv_cache=generator.cache, **kwargs)
 
