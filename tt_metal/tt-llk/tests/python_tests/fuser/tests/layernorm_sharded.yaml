@@ -1,5 +1,4 @@
 dest_acc: true
-skip_for_perf: true
 
 indexes:
   subblock:
