@@ -163,6 +163,42 @@ def test_producer_llama_gqa_rejects_missing_layer(gqa_trace, expect_error):
         producer._read_slot_kv_and_check_pcc(table, devices, 1, 33, trace)
 
 
+# Ergo's local layers are graded through their rings.
+@pytest.mark.parametrize("wrapped", [True, False], ids=["ring", "unwrapped"])
+def test_producer_ergo_grades_local_layers_through_their_rings(gqa_trace, monkeypatch, wrapped):
+    table, devices, trace = gqa_trace()
+    heads, window, real_len = 8, 32, 33
+    layer_types = ["full_attention" if layer % 4 == 3 else "sliding_attention" for layer in range(32)]
+    hf_config = SimpleNamespace(sliding_window=window, layer_types=layer_types)
+    monkeypatch.setattr(
+        producer,
+        "ADAPTER",
+        SimpleNamespace(name="ergo_d_p", model_config=producer.ADAPTER.model_config, load_hf_config=lambda: hf_config),
+    )
+    table.names += [f"{kind}_window_h{head}" for kind in ("k", "v") for head in range(heads)]
+    full_lookup = table.lookup
+    table.lookup = lambda layer, position, slot, config: SimpleNamespace(
+        **{**vars(full_lookup(layer, position, slot, config)), "device_group_index": config % heads}
+    )
+    order = [32, *range(1, window)] if wrapped else list(range(window))
+    for layer, kind in enumerate(layer_types):
+        if kind != "sliding_attention":
+            continue
+        for config in range(2 * heads):
+            rows = torch.cat([producer._decode_bfp8_chunk(table.pages[layer, config, p], 128) for p in (0, 32)])
+            table.pages[layer, 2 * heads + config, 0] = _bfp8_page(rows[order])
+
+    result = producer._read_slot_kv_and_check_pcc(table, devices, 1, real_len, trace)
+
+    if wrapped:
+        assert result == pytest.approx({"k": 1.0, "v": 1.0}, abs=1e-6)
+    else:
+        assert max(result.values()) < 0.999
+    assert {(layer, config >= 2 * heads) for layer, config, _ in table.reads} == {
+        (layer, kind == "sliding_attention") for layer, kind in enumerate(layer_types)
+    }
+
+
 def _golden_metadata(path, **fields):
     (path / "metadata.json").write_text(json.dumps(fields))
     return path
