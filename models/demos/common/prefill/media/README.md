@@ -68,7 +68,8 @@ class MyModelMedia:
   `[(start, 1), (placeholder, N), (end, 1)]`. End the runs with a token that carries no row (an end marker): the
   engine refuses a media span on the last prompt position, so a multimedia item at the end of a prompt would
   otherwise be rejected.
-- `stored_nbytes(item)` is the exact size of the slot `encode` gets.
+- `stored_nbytes(item)` is the size in bytes of the item's stored value. The service allocates an output buffer of
+  exactly that size for `encode` to write into, and later stores it as one value.
 - `stored_row_layout(item)` is needed only when the runs hold several placeholder blocks (video-style). The value is
   then a prefix valid for every block followed by fixed-size rows in prompt order, and the service stores one object
   per block, each its own key. No tt-metal module implements it on `main` yet.
@@ -76,8 +77,9 @@ class MyModelMedia:
   everything it can, since the service serves only after `load` returns. With `options["stub_embeddings"]`, `load`
   touches no device and `encode` writes seeded stand-in rows: the encoder service's tests and the prefill bring-up
   run that way.
-- `encode` writes one value per item into its writable, C-contiguous slot of `stored_nbytes(item)` bytes. Check every
-  slot before writing anything, and free device tensors on failure (both modules clear the failed frames).
+- `encode` gets one output buffer per item (`out[i]` for `items[i]`): a writable, C-contiguous `memoryview` of
+  `stored_nbytes(item)` bytes, and writes the item's stored value into it. Check every buffer's size and layout before
+  writing anything, and free device tensors on failure (both modules clear the failed frames).
 - `close` frees what `load` built. The mesh is the service's: leave it open.
 
 `device_params` is how the service opens the mesh: it sets `fabric_config`, if present, with
@@ -119,9 +121,9 @@ D2H and indices records keep their sizes.
 - **Pass.** The runner gives them to the first rank's runtime as `media_refs=`: the forward's refs to
   `prefill_forward`, or each chunk's own refs, renumbered to `chunk_index=0`, to `prefill_chunk`. It passes the
   keyword only when there are refs.
-- **Positions.** `start_pos` and `end_pos` are absolute positions in the chunk's slot. A ref names the whole item even
-  when only part of it falls in the chunk, so an item that spans several chunks has a ref in each, and the runtime
-  replaces only the positions inside its own chunk.
+- **Positions.** `start_pos` and `end_pos` are absolute prompt positions of the chunk's request (its KV-cache
+  positions). A ref names the whole item even when only part of it falls in the chunk, so an item that spans several
+  chunks has a ref in each, and the runtime replaces only the positions inside its own chunk.
 - **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, together with
   `PREFILL_MTP_LEVELS > 0`, and above what one H2D socket page holds. With `PREFILL_USE_TRACE=1` it also needs
   `supports_traced_media` (step 6 below).
@@ -147,8 +149,8 @@ D2H and indices records keep their sizes.
    `MiniMaxM3Media.expansion` (fixed markers) or `KimiK3Media.expansion` with `KimiTokenizer` and `tokenizer_source`
    (`models/experimental/kimi_k3_moonvit_v2/service/media.py`).
 4. **Media module.** Wrap steps 1 to 3 in the class above, with `format.py` beside it. Copy `MiniMaxM3Media` or
-   `KimiK3Media` whole: their `load`, `encode` and `close` already handle the slot checks, the stub option, a second
-   `load`, and freeing device tensors on failure (`_clear_frames`). Import ttnn only in `load`, `encode` and
+   `KimiK3Media` whole: their `load`, `encode` and `close` already handle the output-buffer checks, the stub option,
+   a second `load`, and freeing device tensors on failure (`_clear_frames`). Import ttnn only in `load`, `encode` and
    `device_params`: the service's front process runs `prepare_image` and `expansion` without it.
 5. **Prefill splice.** On the prefill adapter (`models/demos/common/prefill/docs/ADDING_A_PREFILL_MODEL.md` covers
    the rest of the adapter), set `supports_media = True` and open the reader in `build_runtime` on
@@ -221,7 +223,7 @@ checks the spliced embeddings against Hugging Face's merge; Kimi does not yet. A
 | Check | What it catches | MiniMax-M3 | Kimi K3 / K3.1 |
 |---|---|---|---|
 | Preprocess and expansion vs HF | A resize, padding or prompt that differs from the processor | `models/demos/minimax_m3/tests/unit/test_vision_preprocess_vs_hf.py`, `test_vision_media.py` (`test_prepare_matches_hf`) | `models/experimental/kimi_k3_moonvit_v2/tests/test_image_prep.py`, `test_media.py` (`test_prepare_matches_hf`, `test_prepare_image_matches_hf`, `test_expansion_matches_hf_prompt`) |
-| Module contract, host | Slot checks, stub encode, pickling, `load`/`close` order, no ttnn import when preparing | `test_vision_media.py` | `test_media.py` |
+| Module contract, host | Output-buffer checks, stub encode, pickling, `load`/`close` order, no ttnn import when preparing | `test_vision_media.py` | `test_media.py` |
 | Encoder vs reference, device | Numerics of each module and the whole tower | `models/demos/minimax_m3/tests/unit/test_vision_*_vs_ref.py` | `models/experimental/kimi_k3_moonvit_v2/tests/test_vision_*.py`, `test_full_size.py` |
 | Media module on device | `load`, `encode`, `close` as the service calls them | `test_vision_encoder_vs_ref.py` (`test_vision_media_load_and_encode`) | `test_media_encoder.py` |
 | Splice plan, host | Each row lands where the packed layout puts its token | `models/demos/common/prefill/tests/test_media_embedding.py` | same, and `models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_host.py` |
