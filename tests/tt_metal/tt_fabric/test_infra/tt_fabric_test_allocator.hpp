@@ -221,6 +221,9 @@ public:
     void initialize_receiver_pool(uint32_t num_partitions = 1);
     CoreCoord reserve_sync_core();
     CoreCoord reserve_sender_core(const std::optional<CoreCoord>& specified_core);
+    // fabric_domains_perf exp 103: keeps a core out of every pool (a host_rdma service core named by a schedule), so
+    // no sender or receiver is placed on it.
+    void exclude_core(const CoreCoord& core);
     CoreCoord reserve_receiver_core(
         const std::optional<CoreCoord>& specified_core, uint32_t partition_id = 0, uint32_t num_partitions = 1);
     CoreResources& get_or_create_core_resources(const CoreCoord& core, CoreType core_type);
@@ -317,6 +320,21 @@ inline CoreCoord TestDeviceResources::reserve_sync_core() {
     CoreCoord core = find_next_available_sync_core(pool);
     reserve_core_internal(core, CoreType::SENDER);
     return core;
+}
+
+inline void TestDeviceResources::exclude_core(const CoreCoord& core) {
+    auto it = std::find(pristine_cores_.begin(), pristine_cores_.end(), core);
+    if (it != pristine_cores_.end()) {
+        pristine_cores_.erase(it);
+        return;
+    }
+    for (const auto& pool : core_pools_) {
+        TT_FATAL(
+            std::find(pool.active_pool.begin(), pool.active_pool.end(), core) == pool.active_pool.end(),
+            "Core {} on device {} is a host_rdma service core and a test worker",
+            core.str(),
+            node_id_);
+    }
 }
 
 inline CoreCoord TestDeviceResources::reserve_sender_core(const std::optional<CoreCoord>& specified_core) {
@@ -1289,6 +1307,19 @@ private:
 inline void GlobalAllocator::allocate_resources(TestConfig& test_config) {
     // Store flow control flag for use during device creation
     enable_flow_control_ = test_config.enable_flow_control;
+
+    // PASS 0 (fabric_domains_perf exp 103), before any core is handed out: a scheduled host_rdma flow's Tensix service
+    // core runs the service, so it must not also get a sender or a receiver (with model streams on the same chip, a
+    // receiver landed on it).
+    for (const auto& sender : test_config.senders) {
+        for (const auto& pattern : sender.patterns) {
+            if (sender.is_host_rdma() && pattern.rdma_schedule.has_value() &&
+                pattern.rdma_schedule->service_core.has_value()) {
+                const auto [x, y] = pattern.rdma_schedule->service_core.value();
+                get_or_create_device_resources(sender.device).exclude_core(CoreCoord{x, y});
+            }
+        }
+    }
 
     // PASS 0: Reserve sync cores for synchronization
     for (auto& sync_config : test_config.sync_configs) {
