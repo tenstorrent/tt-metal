@@ -8,7 +8,7 @@
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "metal/ttnn_all_includes.hpp"
-#include "relay_layout.hpp"
+#include "relay_planner.hpp"
 #include "relay_sdpa_bw_device_operation_types.hpp"
 
 namespace ttml::metal::ops::relay_sdpa_bw::device {

@@ -14,10 +14,12 @@
 namespace ttml::metal::ops::relay_sdpa_bw::device {
 
 struct RelaySDPABackwardParams {
-    // Rows per block in tiles, one of {1, 2, 4}; nullopt picks the largest fitting block_tiles.
+    // Rows per block in tiles, 1 to S / 32, zero-padding S on device; nullopt picks 1 to 5 by modeled time.
     std::optional<uint32_t> block_tiles{};
     // Causal or None (full attention); Arbitrary is not supported.
     AttentionMaskType mask_type{AttentionMaskType::Causal};
+    // Restrict the serpentine layout to this rectangular core sub-grid; nullopt uses the full device grid.
+    std::optional<tt::tt_metal::CoreRange> sub_core_grid{};
 };
 
 struct RelaySDPABackwardInputs {

@@ -19,12 +19,20 @@
 
 namespace ttml::metal::ops::relay_sdpa_bw::device {
 
-// Writer takes 6 fixed runtime args (core id, 4 multicast coords, head count) plus 3 per assigned head.
-constexpr uint32_t kWriterFixedRuntimeArgs = 6U;
+// Single-pass writer takes core id, kGroupRects (packed NoC rectangle, remote count) pairs and head count; multi-pass
+// adds strip0/root and sub0 packed coordinates (2 extra args). Both add 3 args per assigned head.
+constexpr uint32_t kSinglePassWriterFixedRuntimeArgs = 2U + 2U * kGroupRects;
+constexpr uint32_t kMultiPassWriterFixedRuntimeArgs = kSinglePassWriterFixedRuntimeArgs + 2U;
 constexpr uint32_t kWriterArgsPerHead = 3U;
-constexpr uint32_t kMaxHeadsPerGroup =
-    (tt::tt_metal::max_runtime_args - kWriterFixedRuntimeArgs) / kWriterArgsPerHead;
+constexpr uint32_t kMaxSinglePassHeadsPerGroup =
+    (tt::tt_metal::max_runtime_args - kSinglePassWriterFixedRuntimeArgs) / kWriterArgsPerHead;
+constexpr uint32_t kMaxMultiPassHeadsPerGroup =
+    (tt::tt_metal::max_runtime_args - kMultiPassWriterFixedRuntimeArgs) / kWriterArgsPerHead;
 constexpr uint32_t kNoAlias = NUM_CIRCULAR_BUFFERS;
+
+constexpr uint32_t relay_max_heads_per_group(bool multi_pass) {
+    return multi_pass ? kMaxMultiPassHeadsPerGroup : kMaxSinglePassHeadsPerGroup;
+}
 
 constexpr RelayScheduleMode relay_schedule_mode(AttentionMaskType mask_type) {
     return mask_type == AttentionMaskType::None ? RelayScheduleMode::Full : RelayScheduleMode::Causal;
@@ -35,17 +43,22 @@ constexpr bool is_supported_relay_mask_type(AttentionMaskType mask_type) {
 }
 
 struct RelayCbSpec {
-    uint32_t index, alias_index;
+    uint32_t index;
+    uint32_t alias_index;
     tt::DataFormat format;
-    uint32_t page_bytes, pages;
+    uint32_t page_bytes;
+    uint32_t pages;
 };
 
-// Every core uses this exact CB layout so peer L1 addresses match across the group.
+// The relay addresses a peer's slots from its own CB bases, so every core must have this exact layout: all CBs go on
+// the same CoreRangeSet.
 template <typename Fn>
 void for_each_relay_cb(uint32_t Bt, uint32_t Wt, Fn&& fn) {
-    constexpr auto kBf16 = tt::DataFormat::Float16_b, kFp32 = tt::DataFormat::Float32;
-    const uint32_t bf = tt::tile_size(kBf16), f32 = tt::tile_size(kFp32);
-    const uint32_t tok = static_cast<uint32_t>(tt::tt_metal::hal::get_dram_alignment());
+    constexpr auto kBf16 = tt::DataFormat::Float16_b;
+    constexpr auto kFp32 = tt::DataFormat::Float32;
+    const uint32_t bf = tt::tile_size(kBf16);
+    const uint32_t f32 = tt::tile_size(kFp32);
+    const uint32_t token_page_bytes = static_cast<uint32_t>(tt::tt_metal::hal::get_dram_alignment());
     const uint32_t rowT = Bt * Wt;
     const std::array<RelayCbSpec, 22> specs = {{
         {cb::kQuery, kNoAlias, kBf16, bf, 2U * rowT},
@@ -55,7 +68,7 @@ void for_each_relay_cb(uint32_t Bt, uint32_t Wt, Fn&& fn) {
         {cb::kStatBlock, kNoAlias, kFp32, kStatBlockBytes, 2U * Bt},
         {cb::kStatsDram, kNoAlias, kFp32, f32, 4U * Bt},
         {cb::kAttnMask, kNoAlias, kBf16, bf, 1U},
-        {cb::kSlotRelease, kNoAlias, kFp32, tok, 2U},
+        {cb::kSlotRelease, kNoAlias, kFp32, token_page_bytes, 2U},
         {cb::kFence, kNoAlias, kBf16, bf, 1U},
         {cb::kNegLseLo, kNoAlias, kBf16, bf, 2U * Bt},
         {cb::kAttnWeights, kNoAlias, kFp32, f32, Bt * Bt},
@@ -64,12 +77,12 @@ void for_each_relay_cb(uint32_t Bt, uint32_t Wt, Fn&& fn) {
         {cb::kNegDHi, kNoAlias, kBf16, bf, 2U * Bt},
         {cb::kGradQuerySeed, cb::kGradQueryOut, kFp32, f32, 2U * rowT},
         {cb::kKeyT, kNoAlias, kBf16, bf, rowT},
-        {cb::kGradKeySeed, cb::kGradKeyOut, kFp32, f32, rowT},
         {cb::kGradKeyAccum, kNoAlias, kFp32, f32, rowT},
-        {cb::kGradValueSeed, cb::kGradValueOut, kFp32, f32, rowT},
         {cb::kGradValueAccum, kNoAlias, kFp32, f32, rowT},
         {cb::kNegDLo, kNoAlias, kBf16, bf, 2U * Bt},
-        {cb::kStatsReady, kNoAlias, kBf16, tok, 2U},
+        {cb::kStatsReady, kNoAlias, kBf16, token_page_bytes, 2U},
+        {cb::kGradValueSeed, cb::kGradValueOut, kFp32, f32, rowT},
+        {cb::kGradKeySeed, cb::kGradKeyOut, kFp32, f32, rowT},
     }};
     for (const auto& spec : specs) {
         fn(spec);
@@ -78,53 +91,53 @@ void for_each_relay_cb(uint32_t Bt, uint32_t Wt, Fn&& fn) {
 
 uint64_t relay_cb_bytes(uint32_t Bt, uint32_t Wt);
 
-// One (batch, head) runs on a w x h rectangle of C cores laid along a serpentine path (1-hop causal snake, <=2-hop
-// folded full ring). Groups tile the grid side by side, row-major.
+// Groups sit end to end on one serpentine path over the active CoreRange (row-major, alternating direction each row),
+// group g taking cells g * C to (g + 1) * C - 1. Single-pass causal lays the parity snake along the run (1-hop edges);
+// single-pass full folds the ring onto the run (<= 2-hop edges); multi-pass addresses cells directly by path position
+// pos in [0, C - 1] so every linear pipeline edge is 1 hop.
 struct RelayPlan {
     uint32_t block_tiles{};     // Bt
     uint32_t cores{};           // C
     uint32_t head_dim_tiles{};  // Wt = d / 32
-    uint32_t group_width{};
-    uint32_t group_height{};
-    uint32_t groups_across{};
+    uint32_t seq_blocks{};      // N = ceil((S / 32) / Bt)
+    tt::tt_metal::CoreCoord grid_origin{0U, 0U};
+    uint32_t grid_width{};
     uint32_t capacity{};  // groups that fit the grid in one launch
     AttentionMaskType mask_type{AttentionMaskType::Causal};
 
     [[nodiscard]] constexpr bool is_full() const {
         return mask_type == AttentionMaskType::None;
     }
+
+    [[nodiscard]] constexpr bool multi_pass() const {
+        return seq_blocks > (is_full() ? cores : 2U * cores);
+    }
 };
 
-// Largest block_tiles in {4, 2, 1} whose core layout fits L1 and the device grid; nullopt when none fits.
-std::optional<RelayPlan> find_relay_plan(
-    const ttnn::distributed::MeshDevice& device,
-    uint32_t sequence_length,
-    uint32_t head_dim,
-    AttentionMaskType mask_type = AttentionMaskType::Causal);
+std::optional<tt::tt_metal::CoreRange> resolve_relay_core_grid(
+    const ttnn::distributed::MeshDevice& device, std::optional<tt::tt_metal::CoreRange> sub_core_grid = std::nullopt);
 
-RelayPlan plan_relay_layout(
-    const ttnn::distributed::MeshDevice& device,
-    uint32_t sequence_length,
-    uint32_t head_dim,
-    std::optional<uint32_t> block_tiles,
-    AttentionMaskType mask_type = AttentionMaskType::Causal);
+// At most kGroupRects rectangles covering group g's cells, in path order: optional partial first row, optional block of
+// full rows, optional partial last row.
+std::vector<tt::tt_metal::CoreRange> relay_group_ranges(const RelayPlan& plan, uint32_t g);
 
-tt::tt_metal::CoreRange relay_group_range(const RelayPlan& plan, uint32_t g);
+tt::tt_metal::CoreCoord relay_path_cell(const RelayPlan& plan, uint32_t g, uint32_t pos);
+
 tt::tt_metal::CoreCoord relay_core_of(const RelayPlan& plan, uint32_t g, uint32_t c);
+
 tt::tt_metal::CoreRangeSet relay_plan_region(const RelayPlan& plan, uint32_t groups);
 
-// All query heads sharing a KV head run back to back on one core group and accumulate into its dK, dV slice.
+// Query head h of KV head u writes dK, dV copy r = (h mod G) mod R. The query heads of one (copy, KV head) unit run
+// back to back on one core group and sum into that copy.
 struct RelayHeadSlot {
     uint32_t query_head;  // b * H + h
     uint32_t key_head;    // b * Hk + kv
-    uint32_t grad_head;   // dK, dV head index (= key_head)
-    bool seeded;          // not the KV head's first query head
+    uint32_t grad_head;   // copy * B * Hk + key_head
+    bool seeded;          // not the unit's first query head
 };
 
 void check_relay_runtime_args(size_t count);
-void check_relay_head_load(uint32_t max_heads_per_group);
-uint32_t relay_max_group_heads(uint32_t capacity, uint32_t batch, uint32_t heads, uint32_t key_heads);
-std::vector<std::vector<RelayHeadSlot>> relay_assign_heads(
-    uint32_t capacity, uint32_t batch, uint32_t heads, uint32_t key_heads);
+
+void check_relay_head_load(uint32_t max_heads_per_group, bool multi_pass = false);
 
 }  // namespace ttml::metal::ops::relay_sdpa_bw::device

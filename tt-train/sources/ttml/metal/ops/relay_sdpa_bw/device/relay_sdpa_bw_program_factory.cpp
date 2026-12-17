@@ -17,7 +17,7 @@
 
 #include "hostdevcommon/kernel_structs.h"
 #include "metal/common/program_utils.hpp"
-#include "relay_layout.hpp"
+#include "relay_planner.hpp"
 #include "relay_schedule.hpp"
 #include "relay_sdpa_bw_device_operation.hpp"
 
@@ -47,7 +47,10 @@ constexpr uint32_t kEndpoint1SemId = 4U;
 constexpr uint32_t kEndpoint2SemId = 5U;
 constexpr uint32_t kSpillDoneSemId = 6U;
 constexpr uint32_t kPublishSrcSemId = 7U;
-constexpr uint32_t kNumSemaphores = 8U;
+constexpr uint32_t kPassReaderDoneSemId = 8U;
+constexpr uint32_t kBarrierCountSemId = 9U;
+constexpr uint32_t kPassDoneSemId = 10U;
+constexpr uint32_t kNumSemaphores = 11U;
 
 // Common runtime arg slots, rewritten by override_runtime_arguments().
 constexpr uint32_t kQueryAddrIdx = 0U;
@@ -62,6 +65,7 @@ constexpr uint32_t kGradValueAddrIdx = 3U;
 
 // Half of Blackhole's 8-tile FP32 DST in half-sync mode: bounds the matmul output block width.
 constexpr uint32_t kFp32DstHalfSyncTiles = 4U;
+constexpr uint32_t kTile = tt::constants::TILE_HEIGHT;
 
 tt::tt_metal::CBDescriptor make_cb(const tt::tt_metal::CoreRangeSet& region, const RelayCbSpec& spec) {
     auto cb = make_cb_descriptor_bytes(region, spec.index, spec.format, spec.pages * spec.page_bytes, spec.page_bytes);
@@ -73,6 +77,10 @@ tt::tt_metal::CBDescriptor make_cb(const tt::tt_metal::CoreRangeSet& region, con
         });
     }
     return cb;
+}
+
+uint32_t sequence_tiles(const tensor_args_t& t) {
+    return t.query.logical_shape()[-2] / kTile;
 }
 
 std::vector<uint32_t> reader_compile_args(const RelayPlan& plan, const tensor_args_t& t, const ttnn::Tensor& dq) {
@@ -87,7 +95,10 @@ std::vector<uint32_t> reader_compile_args(const RelayPlan& plan, const tensor_ar
         kEndpoint1SemId,
         kEndpoint2SemId,
         kSpillDoneSemId,
-        static_cast<uint32_t>(relay_schedule_mode(plan.mask_type))};
+        static_cast<uint32_t>(relay_schedule_mode(plan.mask_type)),
+        sequence_tiles(t),
+        kPassReaderDoneSemId,
+        kPassDoneSemId};
     for (const auto* tensor : {&t.query, &t.grad_output, &t.score_seed, &t.row_scalar, &dq}) {
         tt::tt_metal::TensorAccessorArgs(tensor->buffer()).append_to(args);
     }
@@ -106,7 +117,11 @@ std::vector<uint32_t> writer_compile_args(
         kEndpoint2SemId,
         kSpillDoneSemId,
         kPublishSrcSemId,
-        static_cast<uint32_t>(relay_schedule_mode(plan.mask_type))};
+        static_cast<uint32_t>(relay_schedule_mode(plan.mask_type)),
+        sequence_tiles(t),
+        kPassReaderDoneSemId,
+        kBarrierCountSemId,
+        kPassDoneSemId};
     for (const auto* tensor : {&t.key, &t.value, &dk, &dv}) {
         tt::tt_metal::TensorAccessorArgs(tensor->buffer()).append_to(args);
     }
@@ -114,7 +129,7 @@ std::vector<uint32_t> writer_compile_args(
 }
 
 tt::tt_metal::KernelDescriptor compute_kernel(
-    const tt::tt_metal::CoreRangeSet& region, const RelayPlan& plan, uint32_t d) {
+    const tt::tt_metal::CoreRangeSet& region, const RelayPlan& plan, uint32_t seq_tiles, uint32_t d) {
     const auto head_dim = static_cast<float>(d);
     const std::vector<uint32_t> args = {
         plan.cores,
@@ -123,7 +138,8 @@ tt::tt_metal::KernelDescriptor compute_kernel(
         get_block_size(plan.head_dim_tiles, kFp32DstHalfSyncTiles),
         std::bit_cast<uint32_t>(1.0F / std::sqrt(head_dim)),
         std::bit_cast<uint32_t>(std::sqrt(head_dim)),
-        static_cast<uint32_t>(relay_schedule_mode(plan.mask_type))};
+        static_cast<uint32_t>(relay_schedule_mode(plan.mask_type)),
+        seq_tiles};
     // The running dQ, dK and dV sums are only copied through DST, so they keep all 32 bits.
     std::vector<tt::tt_metal::UnpackToDestMode> unpack_modes(
         NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
@@ -150,8 +166,8 @@ void add_kernels(
     const tensor_return_value_t& output) {
     const auto& [dq, dk, dv] = output;
     const uint32_t d = t.query.logical_shape()[-1];
-    // Writer takes RISCV_0/NOC_0 so its loopback endpoint multicast uses the default NOC_0 coordinate order while
-    // reader takes RISCV_1/NOC_1.
+    // Writer takes RISCV_0/NOC_0 so its loopback endpoint multicast uses the default NOC_0 coordinate order,
+    // while reader takes RISCV_1/NOC_1 to avoid sharing a NoC with writer traffic.
     auto reader = make_kernel_descriptor(
         kReaderKernelPath,
         region,
@@ -171,16 +187,54 @@ void add_kernels(
     writer.emplace_common_runtime_args({t.key.buffer(), t.value.buffer(), dk.buffer(), dv.buffer()});
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(writer));
-    desc.kernels.push_back(compute_kernel(region, plan, d));
+    desc.kernels.push_back(compute_kernel(region, plan, sequence_tiles(t), d));
 }
 
-uint32_t head_flags(const std::vector<RelayHeadSlot>& slots, size_t n) {
+uint32_t head_flags(const std::vector<RelayHeadSlot>& slots, size_t n, bool allow_carry) {
+    const uint32_t seeded = slots[n].seeded ? kHeadSeeded : 0U;
+    if (!allow_carry) {
+        return seeded;
+    }
     const auto shares_grad = [&](size_t a, size_t b) { return slots[a].grad_head == slots[b].grad_head; };
-    return (slots[n].seeded ? kHeadSeeded : 0U) | (n > 0U && shares_grad(n - 1U, n) ? kHeadCarryIn : 0U) |
+    return seeded | (n > 0U && shares_grad(n - 1U, n) ? kHeadCarryIn : 0U) |
            (n + 1U < slots.size() && shares_grad(n, n + 1U) ? kHeadCarryOut : 0U);
 }
 
-void add_group_runtime_args(
+void append_head_runtime_args(
+    std::vector<uint32_t>& reader,
+    std::vector<uint32_t>& writer,
+    std::vector<uint32_t>& compute,
+    const std::vector<RelayHeadSlot>& slots,
+    bool allow_carry) {
+    for (size_t n = 0U; n < slots.size(); ++n) {
+        const uint32_t flags = head_flags(slots, n, allow_carry);
+        reader.push_back(slots[n].query_head);
+        writer.insert(writer.end(), {slots[n].key_head, slots[n].grad_head, flags});
+        compute.push_back(flags);
+    }
+    check_relay_runtime_args(writer.size());
+}
+
+// Per group rectangle: its NoC corners, and how many of its cores the multicast reaches, never this one.
+std::vector<uint32_t> group_rect_args(
+    const ttnn::distributed::MeshDevice& device,
+    const std::vector<tt::tt_metal::CoreRange>& ranges,
+    const tt::tt_metal::CoreCoord& core) {
+    std::vector<uint32_t> args(2U * kGroupRects, 0U);
+    for (size_t r = 0U; r < ranges.size(); ++r) {
+        const auto start = device.worker_core_from_logical_core(ranges[r].start_coord);
+        const auto end = device.worker_core_from_logical_core(ranges[r].end_coord);
+        args.at(2U * r) = pack_noc_rect(
+            static_cast<uint32_t>(start.x),
+            static_cast<uint32_t>(start.y),
+            static_cast<uint32_t>(end.x),
+            static_cast<uint32_t>(end.y));
+        args.at(2U * r + 1U) = static_cast<uint32_t>(ranges[r].size() - (ranges[r].contains(core) ? 1U : 0U));
+    }
+    return args;
+}
+
+void add_single_pass_group_args(
     tt::tt_metal::ProgramDescriptor& desc,
     const ttnn::distributed::MeshDevice& device,
     const RelayPlan& plan,
@@ -188,9 +242,7 @@ void add_group_runtime_args(
     const std::vector<RelayHeadSlot>& slots) {
     const RelaySchedule sched(plan.cores, relay_schedule_mode(plan.mask_type));
     const auto noc_of = [&](uint32_t c) { return device.worker_core_from_logical_core(relay_core_of(plan, g, c)); };
-    const auto range = relay_group_range(plan, g);
-    const auto mcast_start = device.worker_core_from_logical_core(range.start_coord);
-    const auto mcast_end = device.worker_core_from_logical_core(range.end_coord);
+    const auto ranges = relay_group_ranges(plan, g);
     const auto heads = static_cast<uint32_t>(slots.size());
     for (uint32_t c = 1U; c <= plan.cores; ++c) {
         const uint32_t prev_core = sched.prev_neighbor(c);
@@ -204,24 +256,75 @@ void add_group_runtime_args(
             static_cast<uint32_t>(next.x),
             static_cast<uint32_t>(next.y),
             heads};
-        std::vector<uint32_t> writer = {
-            c,
-            static_cast<uint32_t>(mcast_start.x),
-            static_cast<uint32_t>(mcast_start.y),
-            static_cast<uint32_t>(mcast_end.x),
-            static_cast<uint32_t>(mcast_end.y),
-            heads};
-        std::vector<uint32_t> compute = {c, heads};
-        for (size_t n = 0U; n < slots.size(); ++n) {
-            reader.push_back(slots[n].query_head);
-            writer.insert(writer.end(), {slots[n].key_head, slots[n].grad_head, head_flags(slots, n)});
-            compute.push_back(head_flags(slots, n));
-        }
-        check_relay_runtime_args(writer.size());
         const auto core = relay_core_of(plan, g, c);
+        std::vector<uint32_t> writer = {c};
+        const auto rect_args = group_rect_args(device, ranges, core);
+        writer.insert(writer.end(), rect_args.begin(), rect_args.end());
+        writer.push_back(heads);
+        std::vector<uint32_t> compute = {c, heads};
+        append_head_runtime_args(reader, writer, compute, slots, /*allow_carry=*/true);
         desc.kernels[kReaderKernel].runtime_args.emplace_back(core, std::move(reader));
         desc.kernels[kWriterKernel].runtime_args.emplace_back(core, std::move(writer));
         desc.kernels[kComputeKernel].runtime_args.emplace_back(core, std::move(compute));
+    }
+}
+
+void add_multi_pass_group_args(
+    tt::tt_metal::ProgramDescriptor& desc,
+    const ttnn::distributed::MeshDevice& device,
+    const RelayPlan& plan,
+    uint32_t g,
+    const std::vector<RelayHeadSlot>& slots) {
+    const RelayHeadPlan head_plan(plan.cores, plan.seq_blocks, relay_schedule_mode(plan.mask_type));
+    const uint32_t rem_sub = head_plan.remainder_sub_cores();
+    const auto pos_noc = [&](uint32_t pos) {
+        return device.worker_core_from_logical_core(relay_path_cell(plan, g, pos));
+    };
+    const auto ranges = relay_group_ranges(plan, g);
+    const auto strip0 = pos_noc(0U);
+    const auto root = pos_noc(plan.cores - 1U);
+    const uint32_t strip0_root = pack_noc_rect(
+        static_cast<uint32_t>(strip0.x),
+        static_cast<uint32_t>(strip0.y),
+        static_cast<uint32_t>(root.x),
+        static_cast<uint32_t>(root.y));
+    const auto heads = static_cast<uint32_t>(slots.size());
+    for (uint32_t pos = 0U; pos < plan.cores; ++pos) {
+        const auto core = relay_path_cell(plan, g, pos);
+        const auto prev = pos_noc(pos > 0U ? pos - 1U : pos);
+        const auto next = pos_noc(pos + 1U < plan.cores ? pos + 1U : pos);
+        const auto sub0 = pos_noc((pos / rem_sub) * rem_sub);
+        std::vector<uint32_t> reader = {
+            pos,
+            static_cast<uint32_t>(prev.x),
+            static_cast<uint32_t>(prev.y),
+            static_cast<uint32_t>(next.x),
+            static_cast<uint32_t>(next.y),
+            heads};
+        std::vector<uint32_t> writer = {pos};
+        const auto rect_args = group_rect_args(device, ranges, core);
+        writer.insert(writer.end(), rect_args.begin(), rect_args.end());
+        writer.push_back(strip0_root);
+        writer.push_back(pack_noc_rect(static_cast<uint32_t>(sub0.x), static_cast<uint32_t>(sub0.y), 0U, 0U));
+        writer.push_back(heads);
+        std::vector<uint32_t> compute = {pos, heads};
+        append_head_runtime_args(reader, writer, compute, slots, /*allow_carry=*/false);
+        desc.kernels[kReaderKernel].runtime_args.emplace_back(core, std::move(reader));
+        desc.kernels[kWriterKernel].runtime_args.emplace_back(core, std::move(writer));
+        desc.kernels[kComputeKernel].runtime_args.emplace_back(core, std::move(compute));
+    }
+}
+
+void add_group_runtime_args(
+    tt::tt_metal::ProgramDescriptor& desc,
+    const ttnn::distributed::MeshDevice& device,
+    const RelayPlan& plan,
+    uint32_t g,
+    const std::vector<RelayHeadSlot>& slots) {
+    if (plan.multi_pass()) {
+        add_multi_pass_group_args(desc, device, plan, g, slots);
+    } else {
+        add_single_pass_group_args(desc, device, plan, g, slots);
     }
 }
 
@@ -233,9 +336,10 @@ tt::tt_metal::ProgramDescriptor RelaySDPABackwardProgramFactory::create_descript
     const auto& device = *query.device();
     const auto [B, H, S, d] = query.logical_shape().to_array_4D();
     const uint32_t Hk = tensor_args.key.logical_shape()[1];
-    const RelayPlan plan = plan_relay_layout(device, S, d, args.block_tiles, args.mask_type);
-    const auto group_slots = relay_assign_heads(plan.capacity, B, H, Hk);
-    const auto groups = static_cast<uint32_t>(group_slots.size());
+    const RelayPlan plan =
+        plan_relay_layout(device, S, d, args.block_tiles, B * H, args.mask_type, args.sub_core_grid, B * Hk);
+    const auto assignment = relay_assign_heads(plan.capacity, B, H, Hk);
+    const auto groups = static_cast<uint32_t>(assignment.groups.size());
     const auto region = relay_plan_region(plan, groups);
 
     tt::tt_metal::ProgramDescriptor desc;
@@ -247,7 +351,7 @@ tt::tt_metal::ProgramDescriptor RelaySDPABackwardProgramFactory::create_descript
     }
     add_kernels(desc, region, plan, tensor_args, output);
     for (uint32_t g = 0U; g < groups; ++g) {
-        add_group_runtime_args(desc, device, plan, g, group_slots[g]);
+        add_group_runtime_args(desc, device, plan, g, assignment.groups[g]);
     }
     return desc;
 }
