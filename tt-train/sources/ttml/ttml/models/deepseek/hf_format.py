@@ -91,6 +91,10 @@ def _prepare_load(_checkpoint: HfCheckpoint, parameter_names: AbstractSet[str], 
     check_parameter_coverage(parameter_names, spec.rules, model_name="DeepSeek")
 
 
+def _reject_non_sigmoid_export(score_func: str) -> None:
+    raise ValueError(f"HF DeepseekV3ForCausalLM only supports sigmoid routing, cannot export score_func={score_func!r}")
+
+
 def patch_hf_config(config: DeepSeekConfig, hf_config: dict[str, Any]) -> None:
     """Keep a copied DeepSeek-V3 ``config.json`` consistent with the exported weights."""
     from ttml.formats.hf import sync_rope_config, sync_tie_word_embeddings
@@ -101,9 +105,7 @@ def patch_hf_config(config: DeepSeekConfig, hf_config: dict[str, Any]) -> None:
             f"cannot export with rope_interleave={hf_config.get('rope_interleave')!r}"
         )
     if config.score_func != "sigmoid":
-        raise ValueError(
-            f"HF DeepseekV3ForCausalLM only supports sigmoid routing, cannot export score_func={config.score_func!r}"
-        )
+        _reject_non_sigmoid_export(config.score_func)
     if hf_config.get("attention_bias") is True:
         raise ValueError("TTML DeepSeek has no attention biases; cannot export with attention_bias=True in config.json")
     sync_tie_word_embeddings(False, hf_config)
@@ -317,6 +319,9 @@ def _build_hf_spec(
         rules=tuple(rules),
         patch_hf_config=partial(patch_hf_config, config),
         prepare_load=_prepare_load,
+        check_export=(
+            partial(_reject_non_sigmoid_export, config.score_func) if config.score_func != "sigmoid" else None
+        ),
     )
 
 

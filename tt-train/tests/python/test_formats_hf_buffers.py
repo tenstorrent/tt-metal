@@ -40,7 +40,6 @@ from ttml.formats.hf import (
 from ttml.formats.hf._writer import _export_dtype
 
 safetensors_numpy = pytest.importorskip("safetensors.numpy")
-transformers = pytest.importorskip("transformers")
 
 
 def test_check_parameter_coverage_and_resolve_tied_name_validation(expect_error):
@@ -88,8 +87,17 @@ def test_check_parameter_coverage_and_resolve_tied_name_validation(expect_error)
 
 
 def test_sync_rope_config_clear_scaling_and_dual_key_theta():
+    transformers = pytest.importorskip("transformers")
+
     # Dual-key v5 + default rope_scaling with changed rope_theta clears rope_scaling so transformers v5 does not revert.
     cfg_ds = SimpleNamespace(rope_theta=50000.0)
+    # Empty or type-less rope_scaling dict is also cleared so transformers v4/v5 reloads cleanly.
+    typeless = {"model_type": "deepseek_v3", "rope_theta": 50000.0, "rope_scaling": {}}
+    sync_rope_config(cfg_ds, typeless, clear_scaling=True)
+    assert typeless["rope_scaling"] is None
+    typeless_theta = {"model_type": "deepseek_v3", "rope_theta": 50000.0, "rope_scaling": {"rope_theta": 50000.0}}
+    sync_rope_config(cfg_ds, typeless_theta, clear_scaling=True)
+    assert typeless_theta["rope_scaling"] is None
     dual = {
         "model_type": "deepseek_v3",
         "rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0, "factor": 40},
@@ -468,9 +476,27 @@ def test_hf_load_export_and_offline_export_mapped_buffers_device_free(tmp_path, 
         return real_iter(*args, **kwargs)
 
     monkeypatch.setattr(dcp, "iter_canonical", _spy_iter)
-    param_only_spec = HfSpec(rules=(WeightRule.one_to_one("M/w", "w.weight", (4, 2)),))
+    check_calls = 0
+
+    def _count_check() -> None:
+        nonlocal check_calls
+        check_calls += 1
+
+    param_only_spec = HfSpec(rules=(WeightRule.one_to_one("M/w", "w.weight", (4, 2)),), check_export=_count_check)
     hf.export_from_checkpoint(dcp_dir, param_only_spec, tmp_path / "off_param_only")
     assert seen_roles == ["param"]
+    assert check_calls == 1, "check_export must run exactly once on export_from_checkpoint"
+
+    # check_export refuses export_from_checkpoint before validating entries or creating out_dir.
+    def _refuse_offline() -> None:
+        raise ValueError("offline export refused")
+
+    refused_off = tmp_path / "off_refused"
+    with expect_error(ValueError, "offline export refused"):
+        hf.export_from_checkpoint(
+            dcp_dir, HfSpec(rules=param_only_spec.rules, check_export=_refuse_offline), refused_off
+        )
+    assert not refused_off.exists()
 
     # Non-float mapped buffer in checkpoint fails before creating out_dir.
     entries["model/M/buf"] = make_fake_dcp_entry(

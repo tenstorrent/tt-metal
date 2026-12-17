@@ -669,8 +669,10 @@ def test_legacy_padded_identity_checkpoint_loads_into_logical_extent_model_and_o
         np.testing.assert_array_equal(loaded[:, :, :logical, :], saved_arrays[key][:, :, :logical, :])
         assert not loaded[:, :, logical:, :].any(), f"{key}: destination padding rows must be zero-filled"
 
-    # Cross-TP resharding from a legacy TP=1 Identity checkpoint (logical=130 -> saved 160) into TP=2 (padded 192).
+    # Cross-TP resharding from a legacy TP=1 Identity checkpoint (logical=130 -> saved 160) into TP=2 (padded 192),
+    # and vice versa from a legacy TP=2 sharded head + TP=2 replicated tok_emb (both saved at 192 rows) into TP=2 and TP=1.
     tp2_rows = world([R(), S(2)], (1, 2))
+    tp2_rep = world([R(), R()], (1, 2))
     legacy_160 = arange((1, 1, 160, 16))
     legacy_160[:, :, 130:, :] = -99.0
     ckpt_cross = FakeCheckpoint()
@@ -679,6 +681,65 @@ def test_legacy_padded_identity_checkpoint_loads_into_logical_extent_model_and_o
     rebuilt = np.concatenate([cross_shards["model/DeepSeek/head/weight"][(r,)] for r in range(2)], axis=2)
     np.testing.assert_array_equal(rebuilt[:, :, :130, :], legacy_160[:, :, :130, :])
     assert not rebuilt[:, :, 130:, :].any()
+
+    legacy_192_head = arange((1, 1, 192, 16))
+    legacy_192_head[:, :, 130:, :] = -55.0
+    legacy_192_emb = arange((1, 1, 192, 16)) + 500.0
+    legacy_192_emb[:, :, 130:, :] = -66.0
+    ckpt_tp2 = FakeCheckpoint()
+    ckpt_tp2.save(
+        {
+            "model/DeepSeek/head/weight": (legacy_192_head, tp2_rows, Identity()),
+            "model/DeepSeek/tok_emb/weight": (legacy_192_emb, tp2_rep, Identity()),
+        }
+    )
+    _, tp2_same = ckpt_tp2.load(
+        {
+            "model/DeepSeek/head/weight": (tp2_rows, Pad(2, 130, 192), (1, 1, 192, 16)),
+            "model/DeepSeek/tok_emb/weight": (tp2_rep, Pad(2, 130, 192), (1, 1, 192, 16)),
+        }
+    )
+    emb_tp2 = tp2_same["model/DeepSeek/tok_emb/weight"][()]
+    np.testing.assert_array_equal(emb_tp2[:, :, :130, :], legacy_192_emb[:, :, :130, :])
+    assert not emb_tp2[:, :, 130:, :].any()
+    _, tp2_to_1 = ckpt_tp2.load(
+        {
+            "model/DeepSeek/head/weight": (SINGLE, Pad(2, 130, 160), (1, 1, 160, 16)),
+            "model/DeepSeek/tok_emb/weight": (SINGLE, Pad(2, 130, 160), (1, 1, 160, 16)),
+        }
+    )
+    np.testing.assert_array_equal(
+        tp2_to_1["model/DeepSeek/head/weight"][()][:, :, :130, :], legacy_192_head[:, :, :130, :]
+    )
+    assert not tp2_to_1["model/DeepSeek/head/weight"][()][:, :, 130:, :].any()
+    np.testing.assert_array_equal(
+        tp2_to_1["model/DeepSeek/tok_emb/weight"][()][:, :, :130, :], legacy_192_emb[:, :, :130, :]
+    )
+    assert not tp2_to_1["model/DeepSeek/tok_emb/weight"][()][:, :, 130:, :].any()
+
+    # Mixed non-legacy Pad + legacy Identity entries sharing the same chunk boxes must not collide in the layout cache
+    # (Pad keeps same_layout=True preserving padding rows; legacy Identity uses same_layout=False zeroing padding rows).
+    src_fsdp = world([S(3)], (2,))
+    pad_arr = arange((1, 1, padded, hidden))
+    pad_arr[:, :, logical:, :] = 42.0
+    leg_arr = arange((1, 1, padded, hidden)) + 200.0
+    leg_arr[:, :, logical:, :] = -77.0
+    ckpt_mix = FakeCheckpoint()
+    ckpt_mix.save(
+        {
+            "model/a": (pad_arr, src_fsdp, dest_pad),
+            "model/b": (leg_arr, src_fsdp, Identity()),
+        }
+    )
+    _, mix_shards = ckpt_mix.load(
+        {
+            "model/a": (SINGLE, dest_pad, (1, 1, padded, hidden)),
+            "model/b": (SINGLE, dest_pad, (1, 1, padded, hidden)),
+        }
+    )
+    np.testing.assert_array_equal(mix_shards["model/a"][()], pad_arr)
+    np.testing.assert_array_equal(mix_shards["model/b"][()][:, :, :logical, :], leg_arr[:, :, :logical, :])
+    assert not mix_shards["model/b"][()][:, :, logical:, :].any(), "legacy entry must not reuse same_layout=True cache"
 
     # Genuinely mismatched vocab size (256 saved rows vs logical=120 -> expected padded=128) must still be refused.
     ckpt_wrong = FakeCheckpoint()

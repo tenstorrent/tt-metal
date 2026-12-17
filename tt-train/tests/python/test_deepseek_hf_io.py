@@ -249,6 +249,11 @@ def test_patch_hf_config_syncs_deepseek_fields_and_clears_yarn(expect_error):
         patch_hf_config(cfg, {"rope_interleave": None})
     with expect_error(ValueError, "sigmoid routing"):
         patch_hf_config(DeepSeekConfig(**{**cfg.__dict__, "score_func": "softmax"}), {})
+    # check_export refuses non-sigmoid DeepSeek exports even when hf_source_dir=None.
+    softmax_spec = DeepSeek.hf_spec(DeepSeekConfig(**{**cfg.__dict__, "score_func": "softmax"}))
+    assert softmax_spec.check_export is not None
+    with expect_error(ValueError, "sigmoid routing"):
+        softmax_spec.check_export()
     with expect_error(ValueError, "attention_bias=True"):
         patch_hf_config(cfg, {"attention_bias": True})
 

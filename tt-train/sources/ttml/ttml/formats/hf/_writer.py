@@ -706,7 +706,6 @@ def _export_from_entries(
     ordered_spec = HfSpec(
         rules=_order_rules(resolved.rules),
         patch_hf_config=resolved.patch_hf_config,
-        check_export=resolved.check_export,
     )
     return _write(
         make_stream(ordered_spec.ttml_names, has_buffers),

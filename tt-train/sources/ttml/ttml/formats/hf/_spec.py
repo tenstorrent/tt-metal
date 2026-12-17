@@ -287,6 +287,7 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any], *, clear_scaling: b
         if (
             cur_scaling.get("rope_type", "default") != "default"
             or cur_scaling.get("type", "default") != "default"
+            or ("rope_type" not in cur_scaling and "type" not in cur_scaling)
             or not set(cur_scaling).issubset({"rope_type", "type", "rope_theta"})
             or has_rope_params
             or ("rope_theta" in cur_scaling and cur_scaling["rope_theta"] != config.rope_theta)
