@@ -5,11 +5,13 @@
 // Compute helpers of sparse ring attention (sparse_ring_sdpa.cpp): the per-piece step over the resident Q
 // chunks and the ring-iteration driver. Depends on primitives from compute_common.hpp (must be included first).
 // The generic streaming helpers it shares with compute_streaming.hpp live in sdpa_streaming_common.hpp.
+// A piece is one K/V chunk (`Sk_chunk_t` tiles), or one pooled entry, as the resident step consumes it.
 
 #pragma once
 
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/chunked_prefill_utils.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_ring_balance_plan.hpp"
+#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_ring_k_chunk.hpp"
 
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 #include "api/compute/experimental/matmul_custom.h"
@@ -39,7 +41,7 @@ ALWI bool should_use_blocked_pack_width(uint32_t pack_width) { return pack_width
 // (cb_stack_scratch, one kSparseRingScratchPerTrisc region per TRISC) instead of on the stack. Blackhole keeps them on
 // the stack. Offsets within a TRISC's region, bytes:
 //   0 W[32]  64 off[32] (u16)  128 ResidentStepState (<= 256)  384 m_chunk[32]  416 m_width[32]  448 m_nruns[32]
-//   512 m_cols[32 * 16]  1024 m_ws[32 * 16]  1536 ks[64]  1600 blk_tiles[32]  1632 bias_cols[32]  (end 1664)
+//   512 m_cols[32 * 16]  1024 m_ws[32 * 16]  1536 ks[128]  1664 blk_tiles[32]  1696 bias_cols[32]  (end 1728)
 #define SPARSE_RING_L1_TABLES 1
 #if defined(TRISC_UNPACK)
 constexpr uint32_t kSparseRingTriscIndex = 0;
@@ -114,9 +116,9 @@ static __attribute__((noinline, noclone)) void res_pack_units(
 }
 
 // Members sorted by width (stable insertion sort of the member rows, in place: the tables are the caller's one
-// shared set, so no copy lands on the compute threads' stack), then stepped in groups of at most kQkCap scratch tiles
-// (Sq_chunk_t x width per member).
-template <uint32_t kRunStride, uint32_t Sq_chunk_t, uint32_t kQkCap, typename StepFn>
+// shared set, so no copy lands on the compute threads' stack), then stepped in groups of at most group_cap scratch
+// tiles (Sq_chunk_t x width per member).
+template <uint32_t kRunStride, uint32_t Sq_chunk_t, typename StepFn>
 static __attribute__((noinline, noclone)) void res_run_groups(
     StepFn& run_step,
     uint8_t* members,
@@ -125,7 +127,8 @@ static __attribute__((noinline, noclone)) void res_run_groups(
     uint8_t* runws,
     uint8_t* nruns,
     const uint32_t n,
-    const bool apply_col_bias) {
+    const bool apply_col_bias,
+    const uint32_t group_cap) {
     const auto swap8 = [](uint8_t* t, uint32_t a, uint32_t b) {
         const uint8_t x = t[a];
         t[a] = t[b];
@@ -146,11 +149,11 @@ static __attribute__((noinline, noclone)) void res_run_groups(
     while (g0 < n) {
         uint32_t g1 = g0;
         uint32_t tiles = 0;
-        while (g1 < n && tiles + Sq_chunk_t * widths[g1] <= kQkCap) {
+        while (g1 < n && tiles + Sq_chunk_t * widths[g1] <= group_cap) {
             tiles += Sq_chunk_t * widths[g1];
             ++g1;
         }
-        ASSERT(g1 > g0);  // one member always fits: Sq_chunk_t x Sk_chunk_t <= kQkCap
+        ASSERT(g1 > g0);  // one member always fits: Sq_chunk_t x Sk_chunk_t <= group_cap
         run_step(members + g0, g1 - g0, runs + g0 * kRunStride, runws + g0 * kRunStride, nruns + g0, apply_col_bias);
         g0 = g1;
     }
@@ -183,9 +186,9 @@ struct ResidentStepState {
     uint32_t init_cw = 0;          // broadcast-subtract MOP width in effect (0: a matmul MOP is)
     uint32_t pv_stride = 0;        // P@V MOP row stride in effect (0: the subtract MOP is)
     bool mm_fmt = false;           // unpacker srcA format: V (true) or the intermediate (false)
-    bool v_waited = false;
-    uint32_t v_wait_tiles = 0;  // the step's V entries (one piece, or a pair with pair_steps)
-    uint32_t s6_next = 0;  // next member whose P@V is pending
+    bool v_waited = false;         // cb_v_in waited for v_wait_tiles (at the step's first P@V)
+    uint32_t v_wait_tiles = 0;     // the step's V entries (one piece, or a pair with pair_steps)
+    uint32_t s6_next = 0;          // next member whose P@V is pending
 };
 
 // P@V of one member of the compact step (S6): pv_w-wide sub-blocks of its Sq_chunk_t x vDHt output, one DEST batch
@@ -453,7 +456,7 @@ static __attribute__((noinline, noclone)) void res_normalize_slot() {
  */
 template <
     uint32_t Sq_chunk_t,
-    uint32_t Sk_chunk_t,
+    uint32_t Sk_max_t,
     uint32_t DHt,
     uint32_t vDHt,
     uint32_t scale_fp32,
@@ -485,20 +488,23 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
     const uint32_t initialized_mask,
     const bool apply_col_bias,
     const uint32_t n_entries,
+    const uint32_t Sk_chunk_t,
     const uint8_t* bias_cols,
     const uint32_t n_bias) {
     constexpr uint32_t kDst = compute_kernel_lib::DEST_AUTO_LIMIT;
     constexpr uint32_t kBlockTiles = get_named_compile_time_arg_val("block_tiles");
-    // A step covers n_entries (1, or 2 with kStepPieces == 2: pair steps) consecutive K/V entries of the CB. Run
-    // columns are step columns: column c is tile c % Sk_chunk_t of entry c / Sk_chunk_t (runs never cross an entry),
-    // so K^T tiles are addressed per entry and V rows, whose entries are contiguous rows of vDHt tiles, linearly.
-    constexpr uint32_t kMaxRuns = (Sk_chunk_t / kBlockTiles) * kStepPieces;
+    // A step covers n_entries (1, or 2 with kStepPieces == 2: pair steps) consecutive K/V entries of the CB, each
+    // Sk_max_t rows of which the piece fills the first Sk_chunk_t (the call's chunk). Run columns are step columns:
+    // column c is tile c % Sk_chunk_t of entry c / Sk_chunk_t (runs never cross an entry), so K^T tiles (Sk_chunk_t per
+    // head-dim tile) are addressed per entry and V rows, whose entries are contiguous rows of vDHt tiles when
+    // Sk_chunk_t == Sk_max_t, linearly.
+    constexpr uint32_t kMaxRuns = (Sk_max_t / kBlockTiles) * kStepPieces;
     constexpr uint32_t kMaxMembers = 32;
     constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
-    constexpr uint32_t kt_entry_tiles = DHt * Sk_chunk_t;
-    constexpr uint32_t v_entry_tiles = Sk_chunk_t * v_cb_physical_width_t;
+    constexpr uint32_t kt_entry_tiles = DHt * Sk_max_t;
+    constexpr uint32_t v_entry_tiles = Sk_max_t * v_cb_physical_width_t;
     static_assert(v_cb_physical_width_t == vDHt, "resident mode addresses V rows at a vDHt tile stride");
-    static_assert(Sk_chunk_t % kBlockTiles == 0, "a piece holds whole blocks");
+    static_assert(Sk_max_t % kBlockTiles == 0, "a piece holds whole blocks");
     constexpr uint32_t max_cols_per_acq = kDst / Sq_chunk_t;
     static_assert(max_cols_per_acq >= 1, "one Q chunk row of one tile column must fit DEST");
     constexpr uint32_t qk_cw_cap = qkt_subblock_w < max_cols_per_acq ? qkt_subblock_w : max_cols_per_acq;
@@ -550,6 +556,7 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
 
     // ---- S1: Q@K^T into the compact scratch. Units: (member, run, column batch of cw <= qk_cw_cap). ----
     ASSERT(n_entries >= 1 && n_entries <= kStepPieces && (!apply_col_bias || n_entries == 1));
+    ASSERT(n_entries == 1 || Sk_chunk_t == Sk_max_t);
     CircularBuffer(cb_qkt_im).reserve_back(qk_cap);
     CircularBuffer(cb_kt_in).wait_front(kt_entry_tiles * n_entries);
     CircularBuffer(cb_q_in).wait_front(q_wait_tiles);
@@ -591,7 +598,8 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
                     }
                     uint32_t in0 = slots[g] * q_chunk_tiles;
                     const uint32_t c1 = run_col(g, s) + q0;
-                    uint32_t in1 = (c1 / Sk_chunk_t) * kt_entry_tiles + c1 % Sk_chunk_t;
+                    const uint32_t entry = c1 >= Sk_chunk_t ? 1u : 0u;  // c1 < 2 Sk_chunk_t
+                    uint32_t in1 = entry * kt_entry_tiles + c1 - entry * Sk_chunk_t;
                     for (uint32_t d = 0; d < DHt; ++d) {
                         sdpa_matmul_block_no_mop(cb_q_in, cb_kt_in, in0, in1, st.uu_tiles, true, cw, Sq_chunk_t, DHt);
                         in0++;
@@ -616,7 +624,7 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
         // each bias tile is read.
         for (uint32_t g = 0; g < n_slots; ++g) {
             ASSERT(n_runs[g] == 1 && run_col(g, 0) == 0);
-            CircularBuffer(cb_pooled_bias).wait_front(Sk_chunk_t);
+            CircularBuffer(cb_pooled_bias).wait_front(Sk_max_t);
             configure_single_tile_pack(cb_qkt_im);
             reconfig_data_format_srcb(cb_qkt_im, cb_pooled_bias);
             unary_bcast_init<BroadcastType::ROW>(cb_pooled_bias);
@@ -641,7 +649,7 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
             end_mask_l1_accumulate();
             unary_bcast_uninit<BroadcastType::ROW>(cb_pooled_bias);
             reconfig_data_format_srcb(cb_pooled_bias, cb_qkt_im);
-            CircularBuffer(cb_pooled_bias).pop_front(Sk_chunk_t);
+            CircularBuffer(cb_pooled_bias).pop_front(Sk_max_t);
         }
     }
     if (n_bias > 0) {
@@ -1055,7 +1063,7 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
  * popped, so every slot CB is empty with its pointers at the base for the next pass.
  *
  * Steps are per piece: per streamed piece, one step per group of the head's resident chunks that keep a block of it,
- * grouped until their compact scores fill kQkCap tiles; each chunk has its own run table of kept blocks (its Q
+ * grouped until their compact scores fill qk_group_cap tiles; each chunk has its own run table of kept blocks (its Q
  * rows against those blocks' K^T columns / V rows, addressed in place in the staged entry). A piece streamed only for
  * another chain member is drained. A slot's state is created by its first step, at whichever piece (or pooled entry)
  * that falls; a chunk that keeps no block in the whole op gets a zero output. Dropped blocks are pooled by the column
@@ -1070,7 +1078,7 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
  */
 template <
     uint32_t Sq_chunk_t,
-    uint32_t Sk_chunk_t,
+    uint32_t Sk_max_t,
     uint32_t DHt,
     uint32_t vDHt,
     uint32_t NH,
@@ -1112,13 +1120,15 @@ template <
     uint32_t cb_key_bias,
     uint32_t key_bias_tiles,
     uint32_t cb_sum_identity,
-    bool unit_table_on = false>
+    bool unit_table_on = false,
+    bool dynamic_local_n = false>
 void sdpa_ring_resident(
     const uint32_t global_q_start,
     const uint32_t global_q_end,
     const uint32_t num_q_chunks,
     const uint32_t ring_id,
     const uint32_t num_local_k_chunks,
+    const uint32_t Sk_chunk_t,
     const uint32_t logical_nt,
     const bool ring_iter_needs_global_n_mask,
     const uint32_t global_n_mask_chunk_id,
@@ -1130,8 +1140,13 @@ void sdpa_ring_resident(
     const bool is_last_ring_iter,
     const bool is_first_active_iter,
     [[maybe_unused]] const volatile uint8_t* block_counts,
-    [[maybe_unused]] const volatile uint32_t* unit_table = nullptr) {
+    [[maybe_unused]] const volatile uint32_t* unit_table = nullptr,
+    [[maybe_unused]] const uint32_t dynamic_local_padded_Nt = 0,
+    [[maybe_unused]] const uint32_t dynamic_local_n_padded_tiles = 0) {
     static_assert(resident_slots >= 1 && resident_slots <= 32, "resident state is tracked in a 32-bit mask");
+    // dynamic_local_n: the call's shard rows (one KV region per ring rank) replace the compiled-in ones.
+    const uint32_t shard_Nt = dynamic_local_n ? dynamic_local_padded_Nt : local_padded_Nt;
+    const uint32_t shard_padded_tiles = dynamic_local_n ? dynamic_local_n_padded_tiles : local_n_padded_tiles;
     // The step reconfigures the unpacker/packer only around the Q@K^T and P@V matmuls (whose inputs may be block
     // float) and the Float32 output and sum slots, and otherwise assumes the intermediate format.
 #if defined(TRISC_UNPACK) || defined(TRISC_MATH)
@@ -1159,36 +1174,49 @@ void sdpa_ring_resident(
 #endif
     constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
     constexpr uint32_t out_tiles = Sq_chunk_t * vDHt;
-    constexpr uint32_t kt_entry_tiles = DHt * Sk_chunk_t;
-    constexpr uint32_t v_entry_tiles = Sk_chunk_t * v_cb_physical_width_t;
+    // K/V CB entries hold Sk_max_t rows (the program's chunk); a piece fills the first Sk_chunk_t (the call's chunk).
+    constexpr uint32_t kt_entry_tiles = DHt * Sk_max_t;
+    constexpr uint32_t v_entry_tiles = Sk_max_t * v_cb_physical_width_t;
 
-    // Blocks of kBlockTiles tiles (block_tiles); a piece holds kBlocksPerPiece of them. The plan page carries this
-    // shard's kept-block bits per resident chunk (block b: word b/32, bit b%32; only blocks holding a real token).
+    // Blocks of kBlockTiles tiles (block_tiles); a piece holds blocks_per_piece of them, at most kMaxBlocksPerPiece.
+    // The plan page carries this shard's kept-block bits per resident chunk (block b: word b/32, bit b%32; only blocks
+    // holding a real token).
     constexpr uint32_t kBlockTiles = get_named_compile_time_arg_val("block_tiles");
-    constexpr uint32_t kBlocksPerPiece = Sk_chunk_t / kBlockTiles;
+    constexpr uint32_t kMaxBlocksPerPiece = Sk_max_t / kBlockTiles;
+    const uint32_t blocks_per_piece = Sk_chunk_t / kBlockTiles;
     constexpr uint32_t kBW = plan_block_words;
-    static_assert(Sk_chunk_t % kBlockTiles == 0, "a piece holds whole blocks");
+    constexpr uint32_t kPW = sparse_ring_k_chunk::kPieceWords;
+    static_assert(Sk_max_t % kBlockTiles == 0, "a piece holds whole blocks");
     static_assert(
-        kBW >= 1 && kBW + 3 <= plan_header_words, "the plan header holds the block words, the union bits and the flag");
-    static_assert(kBlocksPerPiece <= 255 && Sk_chunk_t <= 255, "run tables are byte-indexed");
+        kBW >= 1 && kBW + kPW + 1 <= plan_header_words,
+        "the plan header holds the block words, the union bits and the flag");
+    static_assert(kMaxBlocksPerPiece <= 255 && Sk_max_t <= 255, "run tables are byte-indexed");
+    ASSERT(
+        Sk_chunk_t <= Sk_max_t && Sk_chunk_t % kBlockTiles == 0 &&
+        num_local_k_chunks <= sparse_ring_k_chunk::kMaxPieces);
 
     // CB capacities, as the program factory allocates them for resident Q: the score
     // scratch holds max(qk_tiles, slots x Sq_chunk_t x kBlockTiles); the max/alpha scratches and the max/sum slot
     // CBs hold Sq_chunk_t per slot; the out slot CB holds Sq_chunk_t x vDHt per slot. The step pushes and pops the
     // scratches at full capacity and the slot CBs are filled at full capacity, so the counts must match exactly.
     // The score scratch holds kGroupCap full-width chunks (the factory's kResidentGroup); a step packs as many
-    // compact members as fit in kQkCap.
+    // compact members as fit in qk_group_cap.
     constexpr uint32_t kGroupCap = resident_slots < 4 ? resident_slots : 4;
-    constexpr uint32_t kQkTiles = Sq_chunk_t * Sk_chunk_t;
+    constexpr uint32_t kQkTiles = Sq_chunk_t * Sk_max_t;
     // Pair steps: a step covers two consecutive pieces of a head, so it holds two pieces' widths per member (the
     // factory doubles the scratch the same way) and the run tables have room for both pieces' runs.
     constexpr uint32_t kStepPieces = pair_steps ? 2 : 1;
-    constexpr uint32_t kRunStride = kBlocksPerPiece * kStepPieces;  // run-table entries per member
+    constexpr uint32_t kRunStride = kMaxBlocksPerPiece * kStepPieces;  // run-table entries per member
     static_assert(kRunStride <= 255, "run tables are byte-indexed");
     static_assert(!pair_steps || kv_cb_pages >= 2, "a pair needs two K/V entries in the CB");
-    constexpr uint32_t kQkCap = kQkTiles > kGroupCap * Sq_chunk_t * Sk_chunk_t * kStepPieces
+    constexpr uint32_t kQkCap = kQkTiles > kGroupCap * Sq_chunk_t * Sk_max_t * kStepPieces
                                     ? kQkTiles
-                                    : kGroupCap * Sq_chunk_t * Sk_chunk_t * kStepPieces;
+                                    : kGroupCap * Sq_chunk_t * Sk_max_t * kStepPieces;
+    // Step groups fill the scratch as far as a program built at the call's chunk would (kQkCap at Sk_chunk_t): the
+    // steps, and the lazy rescales that depend on which members step together, are then the same whatever Sk_max_t.
+    const uint32_t qk_group_cap = Sq_chunk_t * Sk_chunk_t > kGroupCap * Sq_chunk_t * Sk_chunk_t * kStepPieces
+                                      ? Sq_chunk_t * Sk_chunk_t
+                                      : kGroupCap * Sq_chunk_t * Sk_chunk_t * kStepPieces;
     constexpr uint32_t kStatsCap = resident_slots * Sq_chunk_t;
     constexpr uint32_t kOutCap = resident_slots * out_tiles;
 #ifdef TRISC_PACK
@@ -1212,13 +1240,13 @@ void sdpa_ring_resident(
     const uint32_t n_res = global_q_end - global_q_start;
     ASSERT(n_res <= resident_slots);
 
-    // Chunk i's plan record: [kBW kept-block words][union lo, hi][do_pooled]. With one plan page per ring iteration
+    // Chunk i's plan record: [kBW kept-block words][kPW union words][do_pooled]. With one plan page per ring iteration
     // (plan_rec_base != 0) the records are read in place, from L1, for the whole iteration: the page is popped at the
     // end of this call, and the plan CB holds two pages so the reader fills the next iteration's meanwhile. A stack
-    // copy (kBW + 3 words per slot) would overflow the unpack and pack threads' stack (4 KB shared with their
+    // copy (kBW + kPW + 1 words per slot) would overflow the unpack and pack threads' stack (4 KB shared with their
     // globals). With a page per chunk (plan_rec_base == 0: a one-shard ring) each record is copied
     // and its page popped at once.
-    constexpr uint32_t kRec = kBW + 3;
+    constexpr uint32_t kRec = kBW + kPW + 1;
     constexpr bool kPlanInL1 = plan_rec_base != 0;
     [[maybe_unused]] uint32_t plan_copy[kPlanInL1 ? 1 : resident_slots * kRec];
     [[maybe_unused]] const volatile uint32_t* plan_l1 = nullptr;
@@ -1249,17 +1277,17 @@ void sdpa_ring_resident(
     // With load balancing, global_q_start and global_q_end are positions in the core's unit table.
     const auto res_head = [&](uint32_t i) -> uint32_t {
         if constexpr (unit_table_on) {
-            return (sparse_balance::unit_of(unit_table[global_q_start + i]) / num_q_chunks) % NH;
-        } else {
-            return ((global_q_start + i) / num_q_chunks) % NH;
+            if (!dynamic_local_n || unit_table != nullptr) {
+                return (sparse_balance::unit_of(unit_table[global_q_start + i]) / num_q_chunks) % NH;
+            }
         }
+        return ((global_q_start + i) / num_q_chunks) % NH;
     };
-    const auto union_lo = [&](uint32_t i) -> uint32_t { return plan_word(i, kBW); };
-    const auto union_hi = [&](uint32_t i) -> uint32_t { return plan_word(i, kBW + 1); };
     // The same in every record of the iteration.
-    [[maybe_unused]] const uint32_t do_pooled = n_res > 0 ? plan_word(0, kBW + 2) : 0u;
-    const auto bit = [](uint32_t lo, uint32_t hi, uint32_t k) -> bool {
-        return k < 32 ? ((lo >> k) & 1u) != 0 : ((hi >> (k - 32)) & 1u) != 0;
+    [[maybe_unused]] const uint32_t do_pooled = n_res > 0 ? plan_word(0, kBW + kPW) : 0u;
+    // Does the head-group union of chunk i's record keep piece k?
+    const auto union_kept = [&](uint32_t i, uint32_t k) -> bool {
+        return ((plan_word(i, kBW + (k >> 5)) >> (k & 31)) & 1u) != 0;
     };
     // Does resident chunk i keep local block b (of this ring iteration's shard)?
     const auto block_kept = [&](uint32_t i, uint32_t b) -> bool {
@@ -1267,7 +1295,8 @@ void sdpa_ring_resident(
     };
     // Real tokens of local block b of this ring iteration's shard, as the reader counts them (its byte table, or
     // the geometric length; chunked_prefill_utils.hpp).
-    constexpr uint32_t kMaskNb = get_named_compile_time_arg_val("mask_nb");
+    const uint32_t kMaskNb =
+        dynamic_local_n ? (shard_Nt + kBlockTiles - 1) / kBlockTiles : get_named_compile_time_arg_val("mask_nb");
     [[maybe_unused]] constexpr uint32_t kMaskNbPad = get_named_compile_time_arg_val("mask_nb_pad");
 #if defined(SPARSE_LOGICAL_N_TENSOR)
     [[maybe_unused]] const uint32_t kLogicalN =
@@ -1282,14 +1311,14 @@ void sdpa_ring_resident(
         if constexpr (has_block_counts) {
             return block_counts[ring_id * kMaskNbPad + b];
         } else {
-            return sparse_blocks::geometric_len<kBlockTiles * 32>(local_padded_Nt * 32, kLogicalN, kMaskNb, ring_id, b);
+            return sparse_blocks::geometric_len<kBlockTiles * 32>(shard_Nt * 32, kLogicalN, kMaskNb, ring_id, b);
         }
     };
     // Key-bias tiles the reader pushes after piece k: one per block whose real tokens end inside a tile.
     [[maybe_unused]] const auto piece_bias_tiles = [&](uint32_t k) -> uint32_t {
         uint32_t n = 0;
-        for (uint32_t j = 0; j < kBlocksPerPiece; ++j) {
-            n += blk_count(k * kBlocksPerPiece + j) % 32 != 0 ? 1u : 0u;
+        for (uint32_t j = 0; j < blocks_per_piece; ++j) {
+            n += blk_count(k * blocks_per_piece + j) % 32 != 0 ? 1u : 0u;
         }
         return n;
     };
@@ -1326,7 +1355,7 @@ void sdpa_ring_resident(
                               const bool apply_col_bias) {
         sdpa_resident_piece_step_compact<
             Sq_chunk_t,
-            Sk_chunk_t,
+            Sk_max_t,
             DHt,
             vDHt,
             scale_fp32,
@@ -1357,6 +1386,7 @@ void sdpa_ring_resident(
             initialized,
             apply_col_bias,
             step_entries,
+            Sk_chunk_t,
             step_bias_cols,
             step_n_bias);
         for (uint32_t g = 0; g < n_slots; ++g) {
@@ -1380,11 +1410,11 @@ void sdpa_ring_resident(
     uint8_t m_ws[resident_slots * kRunStride];
     uint8_t m_nruns[resident_slots];
 #endif
-    // The first n members sorted by width (in place) and stepped in groups of at most kQkCap scratch tiles
+    // The first n members sorted by width (in place) and stepped in groups of at most qk_group_cap scratch tiles
     // (res_run_groups, outlined: reached from the piece loop and the pooled loop).
     const auto run_groups = [&](const uint32_t n, const bool apply_col_bias) {
-        res_run_groups<kRunStride, Sq_chunk_t, kQkCap>(
-            run_step, m_chunk, m_width, m_cols, m_ws, m_nruns, n, apply_col_bias);
+        res_run_groups<kRunStride, Sq_chunk_t>(
+            run_step, m_chunk, m_width, m_cols, m_ws, m_nruns, n, apply_col_bias, qk_group_cap);
     };
     // One K/V entry, after its last step (or untouched: streamed for another chain member only). kv_pos is the K/V
     // CBs' read position in entries, carried across ring iterations and passes: a pair must not wrap the CB end,
@@ -1407,7 +1437,7 @@ void sdpa_ring_resident(
         }
         if constexpr (local_n_mask_enabled) {
             if (k == local_n_mask_chunk_id) {
-                return Sk_chunk_t - local_n_padded_tiles;
+                return Sk_chunk_t - shard_padded_tiles;
             }
         }
         return Sk_chunk_t;
@@ -1417,22 +1447,22 @@ void sdpa_ring_resident(
     // the step's columns (piece p's tile t is column p * Sk_chunk_t + t; adjacent kept blocks of one piece merged
     // into one run, never across pieces), stepped up to the scratch capacity; then the entries popped.
     const auto step_pieces = [&](uint32_t head_mask, const uint8_t* ks, uint32_t np) SR_WH_UNPACK_LAMBDA_INLINE {
-    // The tiles holding each block's real tokens (block p * kBlocksPerPiece + j of the step), and the step column
+    // The tiles holding each block's real tokens (block p * blocks_per_piece + j of the step), and the step column
     // of every block's last tile when its real tokens end inside it (one key-bias tile each, in the reader's push
     // order).
 #if defined(SPARSE_RING_L1_TABLES)
-        uint8_t* const blk_tiles = sparse_ring_l1_scratch<uint8_t>(1600);
-        uint8_t* const bias_cols = sparse_ring_l1_scratch<uint8_t>(1632);
+        uint8_t* const blk_tiles = sparse_ring_l1_scratch<uint8_t>(1664);
+        uint8_t* const bias_cols = sparse_ring_l1_scratch<uint8_t>(1696);
 #else
         uint8_t blk_tiles[kRunStride];
         uint8_t bias_cols[kRunStride];
 #endif
         uint32_t n_bias = 0;
         for (uint32_t p = 0; p < np; ++p) {
-            for (uint32_t j = 0; j < kBlocksPerPiece; ++j) {
-                const uint32_t c = blk_count(ks[p] * kBlocksPerPiece + j);
+            for (uint32_t j = 0; j < blocks_per_piece; ++j) {
+                const uint32_t c = blk_count(ks[p] * blocks_per_piece + j);
                 const uint32_t tiles = (c + 31) / 32;
-                blk_tiles[p * kBlocksPerPiece + j] = static_cast<uint8_t>(tiles);
+                blk_tiles[p * blocks_per_piece + j] = static_cast<uint8_t>(tiles);
                 if (c % 32 != 0) {
                     bias_cols[n_bias++] = static_cast<uint8_t>(p * Sk_chunk_t + j * kBlockTiles + tiles - 1);
                 }
@@ -1448,9 +1478,9 @@ void sdpa_ring_resident(
             for (uint32_t p = 0; p < np; ++p) {
                 [[maybe_unused]] const uint32_t sk = active_sk(ks[p]);
                 bool prev_open = false;  // the previous block is kept and covers all its tiles: a run continues
-                for (uint32_t j = 0; j < kBlocksPerPiece; ++j) {
-                    const bool kept = block_kept(i, ks[p] * kBlocksPerPiece + j);
-                    const uint32_t tiles = blk_tiles[p * kBlocksPerPiece + j];
+                for (uint32_t j = 0; j < blocks_per_piece; ++j) {
+                    const bool kept = block_kept(i, ks[p] * blocks_per_piece + j);
+                    const uint32_t tiles = blk_tiles[p * blocks_per_piece + j];
                     if (kept) {
                         // The reader keeps only blocks with a real token; their tiles end inside the live part.
                         ASSERT(tiles > 0 && j * kBlockTiles + tiles <= sk);
@@ -1478,7 +1508,7 @@ void sdpa_ring_resident(
         // the CB front; the reader skipped to the base with dummy pages when they would have crossed the end.
         if constexpr (key_bias_tiles > 0) {
             if (n_bias > 0) {
-                ASSERT(n_bias <= kBlocksPerPiece);
+                ASSERT(n_bias <= blocks_per_piece);
                 if (kb_pos + n_bias > key_bias_tiles) {
                     CircularBuffer(cb_key_bias).wait_front(key_bias_tiles - kb_pos);
                     CircularBuffer(cb_key_bias).pop_front(key_bias_tiles - kb_pos);
@@ -1506,8 +1536,14 @@ void sdpa_ring_resident(
         }
     };
     const auto piece_live = [&](uint32_t k) -> bool {
-        return kv_chunk_starts_before_logical_end<false, false, local_padded_Nt, chunk_size_t, kv_region_Nt>(
-            ring_id, k * Sk_chunk_t, logical_nt);
+        if constexpr (dynamic_local_n) {
+            constexpr uint32_t kRingSize = chunk_size_t / kv_region_Nt;
+            return kv_chunk_starts_before_logical_end<false, false>(
+                ring_id, k * Sk_chunk_t, logical_nt, shard_Nt, shard_Nt * kRingSize, shard_Nt);
+        } else {
+            return kv_chunk_starts_before_logical_end<false, false, local_padded_Nt, chunk_size_t, kv_region_Nt>(
+                ring_id, k * Sk_chunk_t, logical_nt);
+        }
     };
 
     // Local pieces of shard ring_id. Heads are interleaved per k in head order, exactly as the reader streams them.
@@ -1519,7 +1555,7 @@ void sdpa_ring_resident(
         // One head, so the reader's entries are this head's streamed pieces in k order. Step them two at a time when
         // neither is a masked tail piece, the pair does not wrap the K/V CB end and at most one of the two has
         // key-bias tiles (a step holds one piece's, contiguous in the CB); otherwise one at a time.
-        constexpr uint32_t kMaxPieces = 64;  // the union words' range
+        constexpr uint32_t kMaxPieces = sparse_ring_k_chunk::kMaxPieces;  // the union words' range
 #if defined(SPARSE_RING_L1_TABLES)
         uint8_t* const ks = sparse_ring_l1_scratch<uint8_t>(1536);
 #else
@@ -1527,7 +1563,7 @@ void sdpa_ring_resident(
 #endif
         uint32_t n_ks = 0;
         for (uint32_t k = 0; k < num_local_k_chunks && n_ks < kMaxPieces; ++k) {
-            if (piece_live(k) && bit(union_lo(0), union_hi(0), k)) {
+            if (piece_live(k) && union_kept(0, k)) {
                 ks[n_ks++] = static_cast<uint8_t>(k);
             }
         }
@@ -1560,7 +1596,7 @@ void sdpa_ring_resident(
                     }
                 }
                 heads_done |= head_mask;
-                if (!bit(union_lo(i0), union_hi(i0), k)) {
+                if (!union_kept(i0, k)) {
                     continue;  // nobody on this head's chain needs the piece: nothing was pushed
                 }
                 const uint8_t k8 = static_cast<uint8_t>(k);
@@ -1597,7 +1633,7 @@ void sdpa_ring_resident(
                     ++n_p;
                 }
                 for (uint32_t pc = 0; pc < pooled_chunks; ++pc) {
-                    const uint32_t active_width = (pc + 1 == pooled_chunks) ? pooled_last_tiles : Sk_chunk_t;
+                    const uint32_t active_width = (pc + 1 == pooled_chunks) ? pooled_last_tiles : Sk_max_t;
                     for (uint32_t g = 0; g < n_p; ++g) {
                         m_width[g] = static_cast<uint8_t>(active_width);
                         m_ws[g * kRunStride] = static_cast<uint8_t>(active_width);
@@ -1635,7 +1671,7 @@ void sdpa_ring_resident(
             sdpa_cb_pop_front_out_of_line(cb_prev_out, (resident_slots - n_res) * out_tiles);
         }
         sdpa_cb_pop_front_out_of_line(cb_max_in, kStatsCap);
-        if constexpr (num_q_passes > 1) {
+        if constexpr (num_q_passes > 1 || dynamic_local_n) {
             // The reader fills cb_q_in to capacity every pass: pop it whole, so the next pass's Q starts at the base.
             CircularBuffer(cb_q_in).wait_front(resident_slots * q_chunk_tiles);
             sdpa_cb_pop_front_out_of_line(cb_q_in, resident_slots * q_chunk_tiles);
