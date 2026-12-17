@@ -278,6 +278,7 @@ def lofi_steps(
 FLASH_VOICE_OWN_LENGTH_ENV = "MINIMAX_H3_FLASH_VOICE_OWN_LENGTH"
 FLASH_AUDIO_LIMIT_ENV = "MINIMAX_H3_FLASH_AUDIO_LIMIT"
 FLASH_AUDIO_LIMIT_MODES = ("off", "scale")
+FLASH_AUDIO_LEVEL_ENV = "MINIMAX_H3_FLASH_AUDIO_LEVEL"
 
 
 def limit_waveform(waveform: torch.Tensor, mode: str) -> torch.Tensor:
@@ -288,6 +289,19 @@ def limit_waveform(waveform: torch.Tensor, mode: str) -> torch.Tensor:
         if peak > 1.0:
             waveform = waveform / peak
     return waveform.clamp(-1.0, 1.0)
+
+
+def level_waveform(waveform: torch.Tensor, level_db: float | None) -> torch.Tensor:
+    """`waveform` turned down to a mean-square level of `level_db` dB below full scale (all samples of all channels,
+    no weighting, no gate) when it is louder. A waveform at or under that level is returned as it is, bit for bit, and
+    so is every waveform when `level_db` is None."""
+    if level_db is None:
+        return waveform
+    power = waveform.double().square().mean()
+    target = 10.0 ** (level_db / 10.0)
+    if not power > target:  # a quieter clip, and one a bad sample made NaN, stay as they are
+        return waveform
+    return waveform * float((target / power).sqrt())
 
 
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
@@ -333,11 +347,28 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         with self._clamp_left_off():
             super()._capture_audio(trace_audio)
 
+    # The voice form comes out loud: the first + last clip with a voice of task 2073 at -12.5 dB mean square (-9.2
+    # LUFS) against -18.2 to -18.5 dB (-14.2 to -14.4 LUFS) for HyperFlow 8 and full H3, and the same clip without the
+    # voice at -19.7 dB. `MINIMAX_H3_FLASH_AUDIO_LEVEL=<dB, -60 to 0>` turns a louder clip down to that mean-square
+    # level after the limit; unset, the waveform is the limit's, bit for bit.
+    @property
+    def _audio_level(self) -> float | None:
+        raw = os.environ.get(FLASH_AUDIO_LEVEL_ENV, "").strip()
+        if not raw:
+            return None
+        try:
+            level = float(raw)
+        except ValueError:
+            level = float("nan")
+        if not -60.0 <= level <= 0.0:
+            raise ValueError(f"{FLASH_AUDIO_LEVEL_ENV} is a level in dB from -60 to 0, got {raw!r}")
+        return level
+
     def _decode_audio(self, audio_decoder, *args, **kwargs) -> torch.Tensor:
-        mode = self._audio_limit
+        mode, level = self._audio_limit, self._audio_level
         with self._clamp_left_off():
             waveform = super()._decode_audio(audio_decoder, *args, **kwargs)
-        return limit_waveform(waveform, mode)
+        return level_waveform(limit_waveform(waveform, mode), level)
 
     # On the 4x8 mesh a reference voice's encoder runs unsharded unless `MINIMAX_H3_AUDIO_T_SHARD=1`. An encoder a
     # pipeline built with the other split before `adopt` or `release` is built again at its next use.
