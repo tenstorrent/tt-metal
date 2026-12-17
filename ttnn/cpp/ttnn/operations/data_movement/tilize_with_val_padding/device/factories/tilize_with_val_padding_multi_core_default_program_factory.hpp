@@ -33,4 +33,8 @@ struct TilizeWithValPaddingMultiCoreDefaultFactory {
 bool tilize_with_val_padding_interleaved_is_shape_free(
     const TilizeWithValPaddingParams& operation_attributes, const Tensor& input_tensor);
 
+// Returns true if the input's alignment pads no dim except the last. A shape-free program then serves inputs of
+// the same row width with any alignment.
+bool tilize_with_val_padding_input_alignment_is_free(const Tensor& input_tensor);
+
 }  // namespace ttnn::prim
