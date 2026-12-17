@@ -253,7 +253,7 @@ def test_kernel_blockers_name_what_is_left(rows64):
     txt = "\n".join(b)
     assert (
         "GDN chunk kernel" in txt
-        and "MoE at 64 rows" in txt
+        and "QWEN4_MOE32=1" in txt
         and "gr_read" in txt
         and "words consumers" in txt
         and "walk op" not in txt  # D-796 K-E: the 64-word walk row serves B 8 K 7
