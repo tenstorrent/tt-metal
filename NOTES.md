@@ -12,22 +12,37 @@
 - Box: blx04 through its broker (lane yyz2-c21u08 has no ref2va weights or room). Ledger entry #11301 for /home/smarton/fasth3/data/t2049.
 - Update 8296.2 acked.
 
-## Running
-- Pair chain launched 21:35 PST: `ttp detach t2049-pair ... chain2049.sh pair D:52 S:52 D:42 S:42 D:43 S:43 D:44 S:44`
-  log/rc: tt-project/state/runs/8292/t2049-pair.{log,rc}; chain log /home/smarton/fasth3/data/t2049/chain.log;
-  outputs /home/smarton/fasth3/data/t2049/out-pair/{D,S}/s<seed>/{frames.yuv,audio.wav,audio.npy}, {D,S}/results.jsonl,
-  run-pair-*.log, done file out-pair/done-pair (failed: out-pair/failed; S warm clip rejected: S/failed).
-- Form: arm b of t1808/drive1808.py = start picture anchored "first" + voice, 10 s 1344x768. D = dense 6 forwards,
-  S = key + MINIMAX_H3_LOWRES_STEPS=1 + MINIMAX_H3_LOWRES_SIZE=736x416 + MINIMAX_H3_LOWRES_UPSCALE=learned.
+## Running / results so far (state at 21:40 PST 2026-12-16)
+- Pair job 302 on blx04 (broker, 21:30:53-21:35:20 PST, exit 0, 270 s booked): form = start picture anchored "first"
+  + voice (arm b of t1808/drive1808.py), 10 s 1344x768, seeds 52, 42, 43, 44. D = dense 6 forwards; S = key
+  MINIMAX_H3_FLASH_LOWRES_JOB=1 + MINIMAX_H3_LOWRES_STEPS=1 + MINIMAX_H3_LOWRES_SIZE=736x416 + ..._UPSCALE=learned.
+  All 8 clips kept: noise hashes equal per seed, no fall-back, hand-off 26x46 -> 48x84 at sigma 0.982656.
+  Outputs /home/smarton/fasth3/data/t2049/out-pair/{D,S}/s<seed>/{frames.yuv,audio.wav,audio.npy}, {D,S}/results.jsonl.
+- Single-clip seconds, NOT clean (1-min load 17-22 on 32 cores; arms alternated, not blocks):
+  D wall 15.618 / 15.395 / 15.393 / 15.369 (denoise 13.613 / 13.791 / 13.796 / 13.789, decode 1.42);
+  S wall 13.928 / 14.053 / 14.294 / 14.116 (denoise 12.331 / 12.456 / 12.688 / 12.508, of it upscale 0.37-0.39).
+  Seeds 42-44 mean: 15.386 against 14.154 = 1.23 s a clip (estimate 1.0-1.4 s, ceiling 2.370). D seed 52 carries 0.38 s
+  extra prompt encode. AICLK 1350 MHz before every clip; lowest chip after: D 1212-1243, S 1331-1350.
+- Reads launched 21:37 PST: `ttp detach t2049-reads -- bash tt-project/t2049/reads2049.sh` (log/rc
+  tt-project/state/runs/8292/t2049-reads.{log,rc}); it first waited on blx04's live stream (ttp occupancy). Parts:
+  after2049.sh bg -> read/bgstab.jsonl; after2049.sh pic -> read/rows-small1.jsonl, read/table-small1.md, sheets with
+  difference panes in /home/smarton/fasth3/private/flash-small-first; judge2049.py -> read/judge.txt (BAR lines for
+  bars 1, 2, 4, 7); after2049.sh voice -> read/voice.jsonl (bars 5, 6; quoting untested: on rc != 0 read
+  read/voice.log and rerun only that part). read/ = /home/smarton/fasth3/data/t2049/read.
+- Done besides: test proof (ttp checks --tests ... --base b4aecc31cfea: all three new tests "base fail, head pass",
+  tt-project/state/runs/8292/compare/tmpdl21g15t/checks-compare.json); ttp slop --diff clean; ponytail lane pass on
+  fe6eb6c56007 (tt-project/state/runs/8292/ponytail.json; notes: test line 966 uses 8 forwards, a count Flash refuses,
+  delete it; the first_stage stub at 978-980 repeats 586-588, share it). Ledger entry #11301 for the data folder.
 
 ## Next step
-1. When the chain ends: check results.jsonl rows (equal noise hashes, fell_back false), book seconds
-   (`bin/fasth3-box-hours add blx04 2049 <s> "Flash small-first pair"`), note the job ids.
-2. Read rows in PASSLINE order, stop at the first miss: (1) t2040/pic2040.py detail at frames 0, 8, 24, 120;
-   (2) t990/bgstab.py background ratio (bar x1.10); (3) t2011/analyze2011.py flicker; (4) luma; (5)-(7) words, likeness,
-   loudness (t2047/run2047.sh on yyz2-c31u02, t2037/metrics2037.py); (8) look with difference video under
-   /home/smarton/fasth3/private/flash-small-first/; (9) VBench via fasth3-score.
-3. Miss: nothing lands, no_push, dense 10-at-once row only if a job has room (cell flash6-voice-b10 else unrunnable).
-   Pass of 1-8: timing job (10 at once / 10, arms as blocks), then landing per the spec.
-4. Reply to ltx-rt-mac: `ttp note --reply 780c68b11037966f` (base b4aecc31cfea, head fe6eb6c56007, key, config, rows).
-5. Before hand-off: ttp checks --tests (prove), ponytail lane, ttp slop, ttp checks --target origin/ltx-rt, tp-commit --check, result.json.
+1. `grep -a "after2049\|reads2049\|^BAR" tt-project/state/runs/8292/t2049-reads.log`; `cat read/judge.txt`.
+   Read frame-0 detail (bar 1) and the background ratio (bar 2) first; stop rule: first missed bar closes the lever.
+2. Bars 1, 2 hold: bar 3 (t2011/analyze2011.py; needs boxes-s<seed>.json drawn from the dense sheet), voice rows
+   against PASSLINE bars 5-7, the look (sheets in the private folder), VBench via fasth3-score (bar 9).
+3. Miss: nothing lands, no_push; cell flash6-voice-b10: dense 10-at-once row only if blx04 has room (one FastH3 job at
+   a time; task 2052's pins pair goes there too, order o1125), else name it unrunnable. Pass of 1-8: timing job
+   (10 at once / 10, arms as blocks, first clip dropped), then the landing per the spec (land branch off origin/ltx-rt:
+   8147c9bed5a3, d6bd9cd803a3, b4aecc31cfea, b1ae88c7d595, fe6eb6c56007; apply the two ponytail notes first; sa3).
+4. `ttp note "ROWS ..."`; reply to ltx-rt-mac: `ttp note --reply 780c68b11037966f` (base b4aecc31cfea, head
+   fe6eb6c56007, key, config, rows; ends [Authored by AI]; under 4,000 chars).
+5. Hand-off: tp-commit --check, result.json with `message` for chat c3897f6 (plain words), self_check, cells.
