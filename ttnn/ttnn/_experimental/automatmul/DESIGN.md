@@ -10319,6 +10319,23 @@ the head's or 13.17 vs 13.23); the Galaxy prep cells keep PLN's picks (sub84 tt 
 notra_m1024 (+1.0 %) is HRV2's column-model move, forwarded. The Galaxy job (289931) found no 0x3ffb chip on
 bh-glx-110-a08u02 and ran nothing; rerun on any chip (planning is harvest-free).
 
+**FIT2 piece 8 (2026-12-17): the harvest margin (min-max over 5 / 6 / 7 west columns), tried offline, not landed.**
+On the die's real columns the planner already prices the blind sub-device read's loss on the 7-west die (sub86o prep
+on QB2 d0's columns: blind 2/8 16.01 us, near 12.98; measured 17.47 / 13.29, 289930): only HRV2's 6-west column model
+hides it. Trial (scratchpad/fit2/hmargin_trial.patch): in cost1d::choose every priced candidate takes the largest of
+its price on the column model and on the 5- and 7-west variants of the same die columns (X + 1 below w, then from 10 /
+11), the placement decided on the model and the routes on the variant (Geo::place_x, as the program places on the model
+and runs on the die; HRV2's harness hook). Offline (HRV2 column model): 5 + 6 picks move and every one is away from a
+config the device measured fast: QB2 il_q27_inproj_m128 prep 2/16 tt near -> 2/8 amm near (the 2/16 pick ran 57.55 us
+on the 7-west d0 under HRV2's model placement, 289930, against 60.99 priced on the 7-west variant), t5120_m128 prep (QB2
+and Galaxy) 1D 2/8 amm near (64.31 / 63.43-63.47 measured on d0 / d1-d2) -> BANDS 67.6 / 97.0, Galaxy il_q27_inproj
+prep, Galaxy sub86o prep 2/16 tt blind -> 2/8 tt near (the one move the device data supports). The 7-west variant alone
+moves the same il_q27 / t5120 cells: the model-placement / variant-route price over-states the full-die near layouts,
+so a min-max on it costs measured speed; not landed. The variant's east columns are not the dies' either (d0: 11, 12,
+13, 15, 16 against the variant's 11-14). What stays: pieces 2 / 3 reverted (piece 6), so no pick depends on the blind
+sub-device price. Open (with HRV2's column model): a variant price that reproduces 289930's d0 runs before any
+min-max over it.
+
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
 Branch `tcheda/automatmul-r2d`. Tools: `scratchpad/r2d/` (`h/`: FIT's harness copy with `nat=1`, an in-place weight
