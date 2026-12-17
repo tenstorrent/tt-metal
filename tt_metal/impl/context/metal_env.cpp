@@ -283,7 +283,18 @@ void MetalEnvImpl::initialize_base_objects() {
                                      : "they auto-enable on Blackhole with firmware >= 19.12.0.0";
     } else if (
         platform_arch == tt::ARCH::BLACKHOLE && cluster_->get_target_device_type() == tt::TargetDevice::Silicon) {
-        if (auto reason = hold_dram_core_seats(*this->cluster_, this->dram_core_seat_locks_)) {
+        const char* tp_x280 = std::getenv("TT_METAL_TP_X280_SERVICE");
+        const bool skip_seat_locks = (tp_x280 != nullptr && tp_x280[0] == '1' && tp_x280[1] == '\0');
+        if (skip_seat_locks) {
+#if !defined(TT_METAL_BUILD_X280)
+            TT_THROW("TT_METAL_TP_X280_SERVICE=1 requires a build with -DTT_METAL_BUILD_X280=ON");
+#else
+            log_info(
+                tt::LogMetal,
+                "TT_METAL_TP_X280_SERVICE=1 — skipping exclusive DRISC seat locks so drisc_service can serve "
+                "the X280 Tensor Prefetcher");
+#endif
+        } else if (auto reason = hold_dram_core_seats(*this->cluster_, this->dram_core_seat_locks_)) {
             TT_FATAL(
                 !dram_kernel_seats_named,
                 "TT_METAL_DRAM_KERNEL_SEATS is set, but {}, so metal cannot take the seats it names",
