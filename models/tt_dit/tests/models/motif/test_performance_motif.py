@@ -13,7 +13,10 @@ from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VAEParallelConfig
 from models.tt_dit.pipelines.events import profiler_event_callback
 from models.tt_dit.pipelines.motif.pipeline_motif import MotifPipeline, MotifPipelineConfig
-from models.tt_dit.utils.test import line_params_req_exact_devices
+from models.tt_dit.utils.test import REQ_EXACT
+
+MOTIF_2X4 = MotifPipeline.get_device_params((2, 4), **REQ_EXACT)
+MOTIF_4X8 = MotifPipeline.get_device_params((4, 8), **REQ_EXACT)
 
 
 # TODO: Factor out commonalities with motif pipeline
@@ -24,11 +27,12 @@ from models.tt_dit.utils.test import line_params_req_exact_devices
     ],
 )
 @pytest.mark.parametrize(
-    "mesh_device, cfg, sp, tp, encoder_tp, vae_tp, topology, num_links",
+    "mesh_device, device_params, cfg, sp, tp, encoder_tp, vae_tp, topology, num_links",
     [
-        # [(2, 4), (2, 1), (2, 0), (2, 1), (4, 1), (4, 1), ttnn.Topology.Linear, 1],
+        # [(2, 4), MOTIF_2X4, (2, 1), (2, 0), (2, 1), (4, 1), (4, 1), ttnn.Topology.Linear, 1],
         pytest.param(
             (2, 4),
+            MOTIF_2X4,
             (2, 0),
             (1, 0),
             (4, 1),
@@ -37,19 +41,13 @@ from models.tt_dit.utils.test import line_params_req_exact_devices
             ttnn.Topology.Linear,
             1,
         ),
-        [(4, 8), (2, 1), (4, 0), (4, 1), (4, 1), (4, 1), ttnn.Topology.Linear, 4],
+        [(4, 8), MOTIF_4X8, (2, 1), (4, 0), (4, 1), (4, 1), (4, 1), ttnn.Topology.Linear, 4],
     ],
     ids=[
         "2x4cfg0sp0tp1",
         "4x8cfg1sp0tp1",
     ],
-    indirect=["mesh_device"],
-)
-@pytest.mark.parametrize(
-    "device_params",
-    [{**line_params_req_exact_devices, "l1_small_size": 32768, "trace_region_size": 50000000}],
-    ids=["line"],
-    indirect=True,
+    indirect=["mesh_device", "device_params"],
 )
 def test_motif_pipeline_performance(
     *,
