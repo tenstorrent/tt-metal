@@ -60,8 +60,15 @@ ones this package applies (the ops' arguments):
                       instead of BLK's K strips (8 reads of ibw / 8 tiles per column and block; DESIGN.md 2.46)
   1D_ILSTV=0          C++: an in-place [N, K] weight's (trb) 1D read priced with DBK-1's barrier tail instead of
                       BLK-1b's share starvation (il_starve; DESIGN.md 2.46; A / B only)
+  1D_KGRID=1          C++: a 1D strip read's door factor between door_kresp's 0.1 GHz grid points from the grid point
+                      below, capped by the door time of the grid point above (non-increasing in cycles at every
+                      clock; held: DESIGN.md 2.54; A / B only)
   1D_HMARGIN=0|5|7    C++: a sub-device 1D candidate priced on the column model only (0), or with one west-count variant
                       (5 / 7) instead of the largest over the 5- and 7-west variants (DESIGN.md 2.48 FIT2 piece 9; A / B only)
+  1D_DUTY=0           C++: the 1D TDP activity before FIT2c: il plans at their FPU duty, every other plan at full activity
+                      x power_ratio (PR_LOFI_1x1) instead of clk::duty_k for every plan (DESIGN.md 2.48 FIT2 piece 10; A / B only)
+  2D_CBLK=1           C++: FASTBLK's per-block cost and the remainder switch at FIT2c's stamped 95 / 97 / 79 / 80 and 0
+                      instead of MEAS_cp s10's / the [NM] 60 (the default; DESIGN.md 2.48 FIT2 pieces 7 / 11; A / B only)
   PIN1=1              C++: the µs latencies and launch floors measured at 1.35 GHz priced at the call's clock (their
                       AICLK part scaled, a DRAM access's GDDR part fixed; DESIGN.md 2.48 PIN-1; held off)
   1D_SDDOOR=1         C++: a sub-device's interleaved 1D weight read priced through the door model (door_read_cycles)
@@ -75,6 +82,8 @@ ones this package applies (the ops' arguments):
                       further 1 KiB piece's issue, stateful), RD1_IL=1 (il cross-door tiles split on NoC1, else read
                       on NoC0), RD1_ILX=0 (RD1_IL without the split cross-door term), RD1_ILH=1 (RD1_IL in two
                       halves), RD1_IN0N0=1|2 (the 1D in0 pages on NoC0; 2: bound only)
+  CCL_TPP=2           C++: the gathers keep 2-tile packets for a bf8_b / bf4_b x (GCL3's 4-tile packets off; priced as
+                      such; DESIGN.md 2.55; A / B only)
   IL_DOORSLOT=1       C++ (KRN study): the 1D il door slots counted per door, not pooled per bank
   2D_RESP=1           C++: the 2D in1 block read also bounded by its busiest response link's flits on the die's
                       routes (DESIGN.md 2.45 PRV-2; held off until its pick moves are measured)
@@ -129,9 +138,9 @@ KNOWN = frozenset({"SP_FORCE", "ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
-                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_SDDOOR", "1D_FIT3", "PIN1", "1D_HMARGIN",
+                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_SDDOOR", "1D_FIT3", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
-                   "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0"})
+                   "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP"})
 
 
 def _check(names, where):
