@@ -19,6 +19,9 @@ FORWARDS = {
     "small03": "8 small dense at 736x416 + 3 full dense",
     "ssmall": "8 small (1-2 dense, 3-8 %s) at 896x512 + 3 full dense" % SOL,
     "scard": "8 small (1-2 dense, 3-8 %s) at 896x512 + 3 full %s" % (SOL, SOL),
+    "w73a": "7 small + 3 full, dense",
+    "w63a": "6 small + 3 full, dense",
+    "w82a": "8 small + 2 full, dense",
 }
 
 

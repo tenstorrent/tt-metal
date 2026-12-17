@@ -25,7 +25,8 @@ JOB=$1; shift
 PARTS=${AFTER_PARTS:-all}
 say() { echo "after2040 $JOB $(TZ=America/Los_Angeles date '+%H:%M:%S %Z'): $*"; }
 label() { case $1 in small03) echo "first pass 736x416";; ssmall) echo "Sol on small fwd 3-8";;
-  scard) echo "Sol on small 3-8 + 3 full fwd";; *) echo "$1";; esac; }
+  scard) echo "Sol on small 3-8 + 3 full fwd";; w73a) echo "7 + 3 forwards";; w63a) echo "6 + 3 forwards";;
+  w82a) echo "8 + 2 forwards";; *) echo "$1";; esac; }
 O=$D/out/$JOB
 [ -s $O/clips.jsonl ] || { say "no $O/clips.jsonl"; exit 1; }
 # one job an arm folder: ssmall is in j1 and in j3, and rows that exist are kept
