@@ -126,14 +126,8 @@ double C_ISS0_PG() { return noc::c_iss("in0_amm"); }
 // AMM_1D_NOC default 1: the strip request priced as 2D's (C_REQ1_ALONE + the in0 residual; N2, DESIGN §2.18)
 constexpr bool NOC1D = true;  // AMM_1D_NOC default 1
 
-// CH_MED: B per AICLK cycle per DRAM channel by request bytes, log-linear between points: tt-metal's interleaved
-// weight read without a die geometry (tt_cfg) or outside the il price (trb, L1, sub-device, 1D_ILQ=0). FITTED: MEAS_dm
-// s2 run A's median channel of placement-blind readers, assumed for this pattern [A] (not measured in it; DESIGN §2.29)
-const std::vector<std::pair<double, double>>& CH_MED() {
-    static const std::vector<std::pair<double, double>> v{{576, 34.0},   {1024, 36.4},  {1088, 36.75}, {2048, 40.5},
-                                                          {3072, 41.6},  {4096, 42.05}, {8192, 40.6},  {16384, 39.45}};
-    return v;
-}
+// (FIT2, DESIGN.md 2.48: CH_MED, the channel rate by request size from MEAS_dm s2 run A's placement-blind medians
+// (FITTED), removed: the interleaved / no-geometry read goes through the door model, ch_time_us.)
 // REQ_EFF: the GDDR channel's efficiency by request size (1 / 2 / >= 4 KB requests run at 0.93 / 0.99 / 1.0 of its
 // rate: 1.6 / 0.4 / 0 cycles per request at 1.35 GHz). Measured: MEAS_dm s10.6, DESIGN §1.4, §2.18 N14
 const std::vector<std::pair<double, double>>& REQ_EFF() {
@@ -419,7 +413,7 @@ Segs weight_segments(const WeightLayout& w) {
 }
 
 // ------------------------------------------------------------------------------------------------------- prices
-// log-linear interpolation of a (request bytes, value) table (CH_MED, REQ_EFF), clamped at both ends
+// log-linear interpolation of a (request bytes, value) table (REQ_EFF), clamped at both ends
 double ch_blind(double req_bytes, const std::vector<std::pair<double, double>>& pts) {
     if (req_bytes <= pts[0].first) {
         return pts[0].second;
@@ -533,18 +527,13 @@ In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb
 double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, double req_bytes, double occ, double f,
                   double act_b, bool lb) {
     const double fk = f * 1e3;
-    if (cfg.subdev && cfg.w_interleaved && cfg.geo && req_bytes > 0.0 && debug::get_or("1D_SDDOOR", "") == "1") {
-        // FIT-3 (DESIGN.md 2.48): a sub-device's interleaved read through the door model (as the 2D strip's
-        // in1_door_us): the busiest bank's reads at noc::door_read_cycles (the channel behind the column FIFO's
-        // head-of-line with all four doors of each column busy, the per-request floor, the flits), its activation
-        // pages at the channel rate, instead of CH_MED (FITTED). Debug hook 1D_SDDOOR (_debug.py): "1" opts in
-        // (A / B only; held until its pick moves are measured: Galaxy sub84 / sub86o in place ibw 8 -> 16, QB2
-        // sub86o in place and d1-d3 sub84 / sub86o in0 tt -> amm)
+    if (cfg.w_interleaved || !cfg.geo) {
+        // FIT2 (DESIGN.md 2.48; FIT-3's 1D_SDDOOR, now the only form): no die geometry or an interleaved weight (tt_cfg,
+        // trb tile reads, an L1 or sub-device weight, 1D_ILQ=0): the busiest bank's reads at noc::door_read_cycles (the
+        // channel behind the column FIFO's head-of-line with all four doors of each column busy, the per-request floor,
+        // the flits; as the 2D strip's in1_door_us), its activation pages at the channel rate. Replaces CH_MED (FITTED)
         const double chb = noc::ch_bclk(f);
-        return (occ / req_bytes * noc::door_read_cycles(req_bytes, f, 4) + act_b / chb) / fk;
-    }
-    if (cfg.w_interleaved || !cfg.geo) {  // no geometry / interleaved: the busiest bank at CH_MED (FITTED, see above)
-        return (occ + act_b) / (ch_blind(req_bytes, CH_MED()) * fk);
+        return (req_bytes > 0.0 ? occ / req_bytes * noc::door_read_cycles(req_bytes, f, 4) : occ / chb) / fk + act_b / chb / fk;
     }
     const auto lp = layout_ptr(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner);
     const Layout& lay = need_layout(lp);
@@ -711,7 +700,7 @@ std::tuple<double, double, int64_t> in1_block_us(
     if (cfg.l1b) {  // NAT-4: an L1 weight: no DRAM channel for it (the activation's DRAM pages still are), L1 banks
         const double req = req_us.value();  // (every caller passes the request time: cost2d in1_req_us or the bound's)
         const double core = std::max(double(s.link) / (C::LINK_B_CLK * fk), double(s.nreq_max) * req);
-        const double ch = std::max({act_b ? act_b / (ch_blind(double(w_tb), CH_MED()) * fk) : 0.0,
+        const double ch = std::max({act_b ? act_b / (noc::ch_bclk(f) * fk) : 0.0,
                                     l1_serve_us(cfg, Nt, ibw, w_tb, f), l1_resp_link_us(cfg, Nt, ibw, w_tb, f)});
         return {core, ch, s.nreq_max};
     }
@@ -1248,7 +1237,7 @@ constexpr int IL_BUF = 16, IL_GX = 17, IL_GY = 12;
 constexpr double IL_SKEW = 740.0;
 constexpr int64_t IL_NPH = 4;
 
-// Debug hook 1D_ILQ (_debug.py): "0" prices the il weight at CH_MED on one core's timeline (the pre-NTP price) instead
+// Debug hook 1D_ILQ (_debug.py): "0" prices the il weight through ch_time_us on one core's timeline (the pre-NTP price) instead
 // of the il read; default on (DESIGN §2.30)
 bool il_enabled() { return debug::get_or("1D_ILQ", "") != "0"; }
 

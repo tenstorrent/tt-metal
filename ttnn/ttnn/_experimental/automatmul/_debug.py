@@ -24,7 +24,7 @@ ones this package applies (the ops' arguments):
                       <= 1 KiB per command) also on one die or with fabric off (A / B only; it only adds splits)
   1D_DED=0            C++: under the fabric bit, the 1D dedicated in0 sender (in0d_rd.cpp / in0d_mc.cpp) not offered
                       (A / B only)
-  1D_ILQ=0            C++: the in-place interleaved weight's 1D read priced at CH_MED on one core's timeline (the price
+  1D_ILQ=0            C++: the in-place interleaved weight's 1D read priced through the door model on one core's timeline (the price
                       before NTP, DESIGN.md 2.30) instead of the row groups and the request-merge rule (A / B only)
   1D_ILR=0            C++: the 1D il candidates priced by the fluid il read only, not refined by the request-level
                       read and its branch and bound (DESIGN.md 2.33, §4 IBW-1 round 11) (A / B only)
@@ -62,8 +62,6 @@ ones this package applies (the ops' arguments):
                       BLK-1b's share starvation (il_starve; DESIGN.md 2.46; A / B only)
   PIN1=1              C++: the µs latencies and launch floors measured at 1.35 GHz priced at the call's clock (their
                       AICLK part scaled, a DRAM access's GDDR part fixed; DESIGN.md 2.48 PIN-1; held off)
-  1D_SDDOOR=1         C++: a sub-device's interleaved 1D weight read priced through the door model (door_read_cycles)
-                      instead of CH_MED (DESIGN.md 2.48 FIT-3; held off until its pick moves are measured)
   OUT_POSTED=0        C++ (offline audit only): the acked DRAM output writes of the tree before the KRN hang fix; the
                       launch check refuses every such program, so none reaches a device (DESIGN.md 2.41)
   RD1_SPLIT=1|2       C++ (KRN pricing study, DESIGN.md 2.41 item 4): every NoC1 DRAM read <= 1 KiB per command (1);
@@ -114,7 +112,7 @@ KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "KRESP", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
-                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_SDDOOR", "PIN1",
+                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "PIN1",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED"})
 

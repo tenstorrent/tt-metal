@@ -9660,7 +9660,7 @@ open (§4 NWT-3b).
 | IL_DT, IL_T_REF, IL_NPH, DOOR_HOL_N, KRESP_SAMPLES / PASSES, KRESP_F_STEP | numerics | M | | |
 | CH_SHARED_BCLK | 34.8 | F | median of 26 placement-blind configs (w2_rd1d) | removed (FIT2): the piece takes max(bytes at the channel, flits x the doors sharing its busiest response link) (D) |
 | DOOR_REF_BCLK, AXI_BURST | 47, 8192 | D / S | CH_GBPS / 1.35; the GDDR burst | |
-| CH_MED (cost1d) | 34.0-42.05 B/clk by request size | F | MEAS_dm s2 run A medians, placement-blind | open: still prices tt_cfg, L1, the sub-device il read (sub84, FIT-3; its busiest response link binds there) and 1D_ILQ=0 |
+| CH_MED (cost1d) | 34.0-42.05 B/clk by request size | F | MEAS_dm s2 run A medians, placement-blind | removed (FIT2 piece 3): every interleaved / no-geometry read through noc::door_read_cycles at k = 4 (FIT-3's 1D_SDDOOR, now the only form) |
 
 *1D (cost1d.cpp) and 2D (cost2d.cpp)*
 
@@ -10010,6 +10010,29 @@ Offline (against piece 1): picks move 2 of 332 and 6 of 498; prices 20 + 30.
 551-config accuracy: stamped -0.0076 / 0.0668 -> -0.0077 / 0.0669, solved +0.0048 / 0.0568 -> +0.0046 / 0.0569: the
 law lowers the 1D in0 multicast where the records are already under-priced (il_q27 m128 2 / 16, t5120 m128, q27_inproj
 p128 4 / 8: DBK-1 / C7's missing per-block mechanism); MC_2S at 160 was absorbing part of that miss.
+
+**FIT2 piece 3 (2026-12-17): CH_MED retired; FIT-3's held 1D_SDDOOR is the only form.** ch_time_us prices every
+interleaved or no-geometry read (tt_cfg, trb tile reads, L1 / sub-device weights, 1D_ILQ=0) through the door model:
+the busiest bank's reads at noc::door_read_cycles(request, f, 4) (the channel behind the column FIFO's head-of-line with
+the column's four doors busy, the per-request floor, the flits), its activation pages at the channel rate; an L1
+weight's activation pages at the channel rate. CH_MED (F) and the 1D_SDDOOR hook are removed.
+- **The block-depth loss (QB2 ibw 16 2.8 % slower than ibw 8) is priced already; it is the drain, not the read.** From
+  288011's zones (blk3 out_288011, QB2 p01t01 d0, sub84_m32 in place, pcn 4 ibw 8 vs 16, the last two profiled runs):
+  every reader keeps one block in flight (its next block issues ~100 cycles after its own landing), the read phase is
+  link-bound at the same rate for both depths (2.08 k cycles per 8 K rows; BRISC kernel end 19.36-19.82 k vs
+  19.51-19.54 k), and the difference is after the last landing: the last block's unpack / math / pack and the writer end
+  0.8-1.2 k cycles later at ibw 16 (TRISC_2 end 21.3-21.8 k vs 22.5 k; NCRISC 22.4-22.9 k vs 23.6-23.7 k). The price has
+  that drain (t_blk 1530 vs 2554 cycles at pcn 4) and the same order on QB2: pcn 4 ibw 8 / 16 16.215 / 16.219 us
+  (measured 17.21 / 17.56), pcn 2 16.60 / 16.98 (18.08 / 18.58). On the Galaxy the read is door-bound, not link-bound
+  (the sub-device's columns miss the row-11 link, FIT-3), and the door model prices pcn 2 ibw 8 at 13.82 (measured
+  13.9; was 14.43 on CH_MED) and ibw 16 at 13.49: at ibw 8 the in0 chain binds per block (cl1 1806 vs the strip's
+  1728 cycles; its per-block part, the in0 read's first response, the multicast's reservation, flag and credits, is
+  ~740 cycles), at ibw 16 the strip (3456 vs 2869): fewer blocks pay that part fewer times. This is the move to measure.
+Offline (against piece 2): picks move 3 of 332 and 6 of 498, all FIT-3's predicted moves: Galaxy sub84 / sub86o in
+place pcn 2 ibw 8 -> ibw 16 (14.43 -> 13.28 us priced), QB2 sub86o in place and QB2 d1-d3 sub84 / sub86o in place in0 tt
+-> amm (14.42 -> 13.27). 551-config accuracy: Galaxy sub84 in place pcn 2 ibw 8, its three records +0.031 / +0.038 /
++0.036 -> -0.052 / -0.005 / -0.007; the set stamped -0.0077 / 0.0669 -> -0.0080 / 0.0669, solved +0.0046 -> +0.0043 /
+0.0569. Device: the moved cells, Galaxy forced pcn 2 ibw 8 vs ibw 16 beside the picks.
 
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
