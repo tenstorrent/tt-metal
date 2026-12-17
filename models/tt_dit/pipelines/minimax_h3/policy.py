@@ -98,6 +98,10 @@ SOL_PRESETS = {
     "lightx2v": SolSchedule(),
     # LightX2V's 4-step reference adapter, which takes reference and text jobs on the ref2va task: the same.
     "lightx2v-ref": SolSchedule(),
+    # HyperFlow-Flash, 6 forwards on its 49 blocks: the first two forwards dense, and on the other four the first and
+    # the last four blocks dense. With all blocks sparse there, the still background of a 10 s reference clip flickered
+    # up to 1.13x its dense twin in frames 1-23.
+    "hyperflow-flash": SolSchedule(tau=1.25, dense_layers=0, dense_blocks=(0, 1, 2, 3, 45, 46, 47, 48)),
 }
 
 #: Presets whose model runs Sol-Attn with `H3_SOL_ATTN` unset, each with the longest clip (frames) it then runs sparse.
@@ -108,10 +112,11 @@ SOL_PRESETS = {
 #: LightX2V's two adapters are not listed: with Sol-Attn a 10 s start-frame clip of the fl2v adapter changes 0.26 and
 #: 0.30 grey levels from frame to frame in two windows of its still background, against 0.14 and 0.13 on tt-metal
 #: main, which has no Sol-Attn. `H3_SOL_ATTN=1` runs their presets.
+#: HyperFlow-Flash is not listed: its preset is not judged on every line of its default yet. `H3_SOL_ATTN=1` runs it.
 SOL_DEFAULT_ON = {"10eros-max": get_num_frames(10)}
 
 #: The task a preset was measured on, where that is not t2va (text and image jobs): it holds there only.
-SOL_PRESET_TASK = {"lightx2v-ref": "ref2va"}
+SOL_PRESET_TASK = {"lightx2v-ref": "ref2va", "hyperflow-flash": "ref2va"}
 
 # 10Eros-Max v1.0 Turbo with the MysticXXX LoRA fused in at 0.75, the file served as `v1tm`, named as the pipeline names
 # weights: the sha256 of the transformer file's safetensors header.

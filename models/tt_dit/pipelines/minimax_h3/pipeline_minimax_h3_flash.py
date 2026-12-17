@@ -20,6 +20,7 @@ from models.common.utility_functions import is_blackhole
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
 from .pipeline_minimax_h3 import _TRANSFORMER_FILE_ENV, AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from .pipeline_minimax_h3_turbo import _TIME_EMBEDDER_KEYS, HYPERFLOW_HOST_PREFIXES
+from .policy import SOL_PRESET_TASK
 from .scheduler import MiniMaxH3Scheduler
 from .weights_minimax_h3 import ALLOW_DOWNLOAD_ENV, WeightsNotFoundError
 
@@ -448,6 +449,10 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def _lowres_stage(self, *request: int) -> tuple[int, int, int] | str | None:
         # Only a text job of 4 forwards: with first + last pictures the smaller first forward made sign edges swim.
         return super()._lowres_stage(*request) if self._all_dense and self._text_job else None
+
+    def _sol_preset(self) -> str | None:
+        # Its preset is unmeasured on any task but its own, by `H3_SOL_ATTN=1` too.
+        return "hyperflow-flash" if self.task == SOL_PRESET_TASK["hyperflow-flash"] else None
 
     def _is_sol_dense_step(self, step: int, first_stage: bool = False, **kwargs) -> bool:
         if self._all_dense and self._sol_schedule is not None:

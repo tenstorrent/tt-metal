@@ -19,6 +19,7 @@ from ....models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3T
 from ....pipelines.minimax_h3 import pipeline_minimax_h3 as pm
 from ....pipelines.minimax_h3.packing import video_latent_num_frames
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import MiniMaxH3FlashPipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3TurboPipeline
 from ....pipelines.minimax_h3.policy import (
     EROS_MAX_V1_TURBO,
@@ -27,6 +28,7 @@ from ....pipelines.minimax_h3.policy import (
     SOL_DENSE_BLOCKS_ENV,
     SOL_DENSE_JOB_ENV,
     SOL_DENSE_STEPS_JOB_ENV,
+    SOL_PRESETS,
     SOL_SPARSE_STEPS_ENV,
     SOL_SPARSE_STEPS_JOB_ENV,
     SolSchedule,
@@ -554,6 +556,20 @@ def test_a_bad_dense_blocks_value_is_refused(monkeypatch, expect_error, value):
         _dense_blocks(monkeypatch, value)
     with expect_error(ValueError, "dense blocks .*49.*this transformer runs 49"):
         _dense_blocks(monkeypatch, "0,49")
+
+
+@pytest.mark.parametrize(
+    ("task", "env", "expected"),
+    [
+        ("ref2va", {}, None),  # not in `policy.SOL_DEFAULT_ON`
+        ("ref2va", {"H3_SOL_ATTN": "1"}, SOL_PRESETS["hyperflow-flash"]),
+        ("t2va", {"H3_SOL_ATTN": "1"}, SolSchedule()),  # its preset is the reference job's only
+    ],
+)
+def test_flash_runs_its_sol_preset_only_on_request(monkeypatch, task, env, expected):
+    pipeline = _pipeline(monkeypatch, env, MiniMaxH3FlashPipeline)
+    pipeline.task = task
+    assert pipeline._requested_sol_schedule() == expected
 
 
 _RULE = {"band": 1, "force_first_block": True, "dense_prefix_queries": True}
