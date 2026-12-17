@@ -25,6 +25,7 @@ from models.tt_dit.models.vae.vae import (
     VaeRmsNorm,
     VaeUpBlock,
     fold_quant_conv_mean,
+    warm_token_gather,
 )
 from models.tt_dit.parallel.config import VaeHWParallelConfig
 from models.tt_dit.parallel.manager import CCLManager
@@ -287,6 +288,11 @@ class WanVaeDecoder2D(Module):
 
         self._ctx = ctx
 
+        # Warm the mid block's token gather where the token rows per chip are not whole tiles, which
+        # a warm size such as 1024x1024 does not have.
+        if ctx.runtime_shape:
+            warm_token_gather(ctx, dims[0])
+
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         pop_substate(state, "encoder")
         pop_substate(state, "quant_conv")
@@ -323,7 +329,7 @@ class WanVaeDecoder2D(Module):
         z = ttnn.clamp(z, min=-1.0, max=1.0)
 
         # The host needs row-major data, and untilizing on the device is cheaper than on the host.
-        z = ttnn.to_layout(z, ttnn.ROW_MAJOR_LAYOUT)
+        z = ttnn.to_layout(z, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=self._ctx.runtime_shape)
 
         # A row-major page holds one row of the last dimension, and pages of only C elements make
         # the gather and the read to the host many times slower.
@@ -404,6 +410,10 @@ class WanVaeEncoder2D(Module):
         self.conv_out = VaeConv2d(dims[-1], z_dim, kernel_size=3, padding=1, ctx=ctx)
 
         self._z_dim = z_dim
+
+        # As in the decoder: the mid block's token gather at token rows that are not whole tiles.
+        if ctx.runtime_shape:
+            warm_token_gather(ctx, dims[-1])
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         pop_substate(state, "decoder")
@@ -652,6 +662,7 @@ def _vae_context(
         device=device,
         ccl_manager=ccl_manager,
         use_conv3d=True,
+        runtime_shape=True,
     )
 
 
