@@ -35,6 +35,50 @@
 #
 # For max allowed timeout refer to .github/time_budget.yaml
 
+- name: "EXAONE 4.5 33B built-in registration"
+  model: LGAI-EXAONE/EXAONE-4.5-33B
+  coherence-test: true
+  server-timeout: 50
+  benchmark-timeout: 10
+  mesh-device: P150x8
+  arch: arch-blackhole
+  tt-config: '{"fabric_config":"FABRIC_1D","trace_region_size":90000000}'
+  additional-server-args: "--max_num_seqs 1 --max_model_len 131072 --no-enable-prefix-caching"
+  extra-env: "HF_HUB_OFFLINE=0 CI=false"
+  multimodal: false
+  skus:
+    bh_loudbox:
+      timeout: 80
+      tier: 3
+  team: models
+  budget_type: vllm
+
+- name: "Granite 4.2 30B bundle registration"
+  model: ibm-granite/granite-4.2-30b
+  coherence-test: true
+  server-timeout: 35
+  benchmark-timeout: 10
+  mesh-device: P300x2
+  arch: arch-blackhole
+  tt-config: '{"fabric_config":"FABRIC_1D_RING","sample_on_device_mode":"all","trace_region_size":134217728}'
+  extra-env: >-
+    EXTRA_MODELS_DIR=/work/models/demos TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0
+    TT_MESH_GRAPH_DESC_PATH=/work/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto
+  additional-server-args: >-
+    --revision 9e668ce1c538387ef24d3644e9b0606647762636
+    --tokenizer-revision 9e668ce1c538387ef24d3644e9b0606647762636
+    --hf-overrides '{"architectures":["TTGraniteForCausalLM"]}'
+    --max_num_seqs 16 --block_size 32 --max_model_len 131072 --max-num-batched-tokens 1024
+    --enable-chunked-prefill --enable-prefix-caching --enable-prompt-tokens-details --async-scheduling
+    --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_xml
+  multimodal: false
+  skus:
+    bh_quietbox_2:
+      timeout: 65
+      tier: 3
+  team: models
+  budget_type: vllm
+
 # ── Gemma 3 ────────────────────────────────────────────────────────
 
 - name: "Gemma3-27B"

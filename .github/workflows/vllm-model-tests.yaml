@@ -12,6 +12,7 @@ on:
         type: choice
         options:
           - all
+          - "LGAI-EXAONE/EXAONE-4.5-33B,ibm-granite/granite-4.2-30b"
           - meta-llama/Llama-3.1-8B-Instruct
           - meta-llama/Llama-3.3-70B-Instruct
           - Qwen/Qwen3-32B
