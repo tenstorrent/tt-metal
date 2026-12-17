@@ -85,11 +85,8 @@ class MyModelMedia:
 - `close` frees what `load` built. The mesh is the service's: leave it open.
 
 `device_params` is how the service opens the mesh: it sets `fabric_config`, if present, with
-`ttnn.set_fabric_config`, then passes the remaining keys to `ttnn.open_mesh_device`. It drops `dispatch_core_axis`,
-`dispatch_core_type`, `fabric_tensix_config` and, for now, `fabric_router_config`. So Kimi's larger fabric packets
-(`ring_fabric_router_config`) apply in MoonViT's tests, whose fixture
-(`models/experimental/kimi_k3_moonvit_v2/tests/conftest.py`) passes them to
-`ttnn.set_fabric_config(..., router_config=...)`, but not yet in serving.
+`ttnn.set_fabric_config`, then passes the open arguments (`trace_region_size`, for example) to
+`ttnn.open_mesh_device`.
 
 Note: the module never computes the media key. The service keys a source by the SHA-256 of its bytes (the base64 text
 of a data URI, or the downloaded bytes of a URL). So preparing and `encode` must be deterministic in the source bytes
