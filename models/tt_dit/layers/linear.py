@@ -385,6 +385,7 @@ class ColParallelLinear(Module):
         num_workers_per_link=None,
         transpose_core_grid: bool | None = None,
         persistent_buffer_rows: int | None = None,
+        config_rows: int | None = None,
     ) -> ttnn.Tensor | list[ttnn.Tensor]:
         """
         Expects x to be replicated.
@@ -396,6 +397,10 @@ class ColParallelLinear(Module):
         gather on the buffer. The unfused gather returns its buffer as the activation, so it cannot take a
         larger one; there `persistent_buffer_rows` turns the persistent pair off instead of keeping one per row
         count.
+
+        `config_rows` picks the all-gather-matmul's blocking and core grid orientation for that many rows
+        instead of `x`'s, so every row count up to it runs the same program. It keeps the layer off the
+        strided op.
 
         `addcmul_a` / `addcmul_b` fuse a gated residual into the matmul epilogue, returning
         `addcmul_a + addcmul_scalar * matmul_result * addcmul_b`. Both must already be at the
@@ -439,8 +444,12 @@ class ColParallelLinear(Module):
         if parallel_config_tp > 1 and self.ccl_manager.topology == ttnn.Topology.Ring and needs_gather:
             if not use_persistent_buffer:
                 ttnn.synchronize_device(self.mesh_device)
-            M, K, N = x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1]
+            M = x.padded_shape[-2] if config_rows is None else config_rows
+            K, N = weight.padded_shape[-2], weight.padded_shape[-1]
             full_grid = self.mesh_device.compute_with_storage_grid_size()
+            if config_rows is not None and transpose_core_grid is None:
+                # The op would orient the grid by `x`'s rows; the grid below is resolved for `config_rows`.
+                transpose_core_grid = force_transpose or M > N
 
             # Fabric-bound path: known shapes route to the optimized strided all-gather-matmul op.
             # N is the weight width, so a fused-SwiGLU layer keys on its packed [gate|up] width.
@@ -457,6 +466,7 @@ class ColParallelLinear(Module):
                 and has_unit_batch
                 and addcmul_a is None
                 and persistent_buffer_rows is None
+                and config_rows is None
                 and fabric_keeps_dtype
             ):
                 return self._forward_fabric_agmm(
@@ -796,8 +806,12 @@ class RowParallelLinear(Module):
         dtype=None,
         use_persistent_buffer: bool = True,
         mmrs_config=None,
+        config_rows: int | None = None,
     ) -> ttnn.Tensor:
         """Fused RowParallel matmul + reduce-scatter + addcmul at the RS final write step.
+
+        `config_rows` picks the blocking and the matmul output window for that many rows instead of `x`'s,
+        so every row count up to it runs the same program.
 
         Needs a Ring reduce-scatter on the mesh axis and raises ValueError otherwise.
 
@@ -838,7 +852,8 @@ class RowParallelLinear(Module):
 
         # For fused concat the matmul K spans both halves = the weight's K; x is only the prefix half.
         K = weight.padded_shape[-2] if x_second is not None else x.padded_shape[-1]
-        M, N = x.padded_shape[-2], weight.padded_shape[-1]
+        M = x.padded_shape[-2] if config_rows is None else config_rows
+        N = weight.padded_shape[-1]
         core_grid = self.mesh_device.compute_with_storage_grid_size()
 
         needs_reshape = len(x.shape) <= 3
