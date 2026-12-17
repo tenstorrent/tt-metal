@@ -3005,7 +3005,9 @@ def _log_new_mode_phase2_rerun_command(
         syntax_name = (
             "rankfile"
             if rankfile_syntax == RankfileSyntax.RANKFILE
-            else "map-by" if rankfile_syntax == RankfileSyntax.MAP_BY_RANKFILE_FILE else "mca"
+            else "map-by"
+            if rankfile_syntax == RankfileSyntax.MAP_BY_RANKFILE_FILE
+            else "mca"
         )
         phase2_parts.extend(["--rankfile-syntax", syntax_name])
     phase2_parts.extend(transports.active.cli_args())
