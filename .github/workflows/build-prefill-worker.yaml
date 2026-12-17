@@ -27,7 +27,7 @@ jobs:
     runs-on: tt-ubuntu-2204-large-stable
     steps:
       - name: Checkout
-        uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
+        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@789ec8278160fa0da06b8f2c0a397e5dd6ca6462 # cachew checkout
         timeout-minutes: 20
 
       - name: Set up env variables
@@ -75,7 +75,7 @@ jobs:
             env.HTTPS_PROXY=${{ env.PROXY_HTTPS }}
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: https://ghcr.io
           username: ${{ github.actor }}

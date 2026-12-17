@@ -202,28 +202,42 @@ def test_multiply_keeps_binary_ng_elsewhere(device, case):
     _assert_pcc(ttnn.to_torch(out), golden, 0.99 if case == "mixed_operands" else 0.999)
 
 
-@pytest.mark.parametrize("parameter", [0.0, 1.0])
-def test_multiply_with_a_mode_parameter_runs_geglu_tanh(device, parameter):
+@pytest.mark.parametrize(
+    "activation",
+    [
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH, 0.0),
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH, 1.0),
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH, 1),
+        (ttnn.UnaryOpType.GELU_TANH, 0),
+    ],
+    ids=["float_0", "float_1", "int_1", "int_0_tuple"],
+)
+def test_multiply_with_a_mode_parameter_runs_geglu_tanh(device, activation):
     """GELU_TANH's parameter selects a mode of its one function, which the kernel computes as for the plain call: the
-    multiply is the same one GEGLU_TANH program, with the same bits."""
+    multiply is the same one GEGLU_TANH program, with the same bits, whether the parameter is a float or an int."""
     _skip_unless_routed(device)
     gate, up = _operands((1, 1, 64, 64)), _operands((1, 1, 64, 64)).flip(-1)
     g, u = _on_device(gate, device), _on_device(up, device)
     expected = ttnn.to_torch(
         ttnn.multiply(g, u, input_tensor_a_activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH)])
     )
-    call = lambda: ttnn.multiply(
-        g, u, input_tensor_a_activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH, parameter)]
-    )
+    call = lambda: ttnn.multiply(g, u, input_tensor_a_activations=[activation])
     out, operations, arguments = _device_operations(call)
     assert OP_TYPE in arguments and len(operations) == 1, f"launched {operations}, not one {OP_TYPE} program"
     assert torch.equal(ttnn.to_torch(out).view(torch.int16), expected.view(torch.int16))
 
 
-def test_multiply_with_another_parameter_keeps_binary_ng(device):
+@pytest.mark.parametrize(
+    "activation",
+    [
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH, 0.5),
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH, 2),
+    ],
+    ids=["float_0.5", "int_2"],
+)
+def test_multiply_with_another_parameter_keeps_binary_ng(device, activation):
     """A parameter value outside the modes the route lists launches no GEGLU_TANH program."""
     gate, up = _operands((1, 1, 64, 64)), _operands((1, 1, 64, 64))
     g, u = _on_device(gate, device), _on_device(up, device)
-    activation = ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH, 0.5)
     _, _, arguments = _device_operations(lambda: ttnn.multiply(g, u, input_tensor_a_activations=[activation]))
     assert OP_TYPE not in arguments

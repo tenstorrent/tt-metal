@@ -226,8 +226,8 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
         reader_named_compile_args.end(),
         {{"packets_per_slot", packets_per_slot}, {"cb0_id", cb0_id}, {"slot_bytes", slot_bytes}});
     std::vector<uint32_t> reader_compile_args;
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(reader_compile_args);
 
     // Writer: one connection per direction with hops. The E and W lines run along axis 1; the S and N spines run along
     // axis 0 and branch E and W at every hop, so on a 2D fabric they cover the rest of the mesh.
