@@ -315,8 +315,8 @@ class WanVaeDecoder2D(Module):
             z: Latent of shape (B, h, w, z_dim), spatially sharded.
 
         Returns:
-            The patchified image of shape (B, H, W * C), replicated, in row-major layout. H and W
-            are h and w times 8.
+            The patchified image of shape (B, H, W, C), spatially sharded, in row-major layout. H
+            and W are h and w times 8.
         """
         z = self.post_quant_conv.forward(z)
         z = self.conv_in.forward(z)
@@ -331,20 +331,9 @@ class WanVaeDecoder2D(Module):
         z = ttnn.clamp(z, min=-1.0, max=1.0)
 
         # The host needs row-major data, and untilizing on the device is cheaper than on the host.
-        z = ttnn.to_layout(z, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=self._ctx.runtime_shape)
-
-        # A row-major page holds one row of the last dimension, and pages of only C elements make
-        # the gather and the read to the host many times slower.
-        b, h, w, c = z.shape
-        z = ttnn.reshape(z, [b, h, w * c])
-
-        ctx = self._ctx
-        if ctx.h_factor > 1:
-            z = ctx.ccl_manager.all_gather(z, dim=1, mesh_axis=ctx.h_mesh_axis, use_hyperparams=True)
-        if ctx.w_factor > 1:
-            z = ctx.ccl_manager.all_gather(z, dim=2, mesh_axis=ctx.w_mesh_axis, use_hyperparams=True)
-
-        return z
+        # The host gathers the devices' parts (see WanVaeDecoder2DAdapter.decode). A gather on the
+        # device, and the reshape to wider pages it needs to be fast, build programs per size.
+        return ttnn.to_layout(z, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=self._ctx.runtime_shape)
 
 
 class WanVaeEncoder2D(Module):
@@ -548,9 +537,11 @@ class WanVaeDecoder2DAdapter:
             self._tracers[h, w] = Tracer(self._rescale_and_decode, device=self._device, clone_prep_inputs=False)
         tt_out = self._tracers[h, w](tt_latents, traced=traced)
 
-        torch_out = tensor.to_torch(tt_out)
-        b, out_h, _ = torch_out.shape
-        torch_out = torch_out.reshape(b, out_h, w * self.spatial_compression_ratio // self.patch_size, -1)
+        concat_dims: list[int | None] = [None, None]
+        for dim, parallel in ((1, self._parallel_config.height_parallel), (2, self._parallel_config.width_parallel)):
+            if parallel.factor > 1:
+                concat_dims[parallel.mesh_axis] = dim
+        torch_out = tensor.fast_device_to_host(tt_out, self._device, concat_dims, ccl_manager=self._ccl_manager)
         return _unpatchify(torch_out, patch_size=self.patch_size)
 
 
