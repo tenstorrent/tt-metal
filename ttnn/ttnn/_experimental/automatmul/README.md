@@ -76,7 +76,7 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
 
 | call | error | instead |
 |---|---|---|
-| `ttnn.sparse_matmul` | not served: there is no `amm.sparse_matmul` (AttributeError), so the fallback cannot route it either | `ttnn.sparse_matmul`; a native one is designed, not built (DESIGN §2.43 R1) |
+| `amm.sparse_matmul` with `core_grid` (ttnn.sparse_matmul refuses it with the program config it requires), `prefetcher_pipes`, or the indexed bias with input tiles below 32 rows (`global_cb` is accepted and ignored, as ttnn.sparse_matmul ignores it) | ValueError naming it (`fallback=True` runs `ttnn.sparse_matmul`) | `fallback=True`, or ttnn.sparse_matmul |
 | `core_grid` | ValueError: `automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. ...` | a rectangular `sub_device_id`, or ttnn.matmul |
 | `program_config` with `compute_with_storage_grid_size` smaller than the device's worker grid (tt_transformers' 8 x 8 on 11 x 10) | ValueError: `automatmul: program_config.compute_with_storage_grid_size (x, y) is smaller than the device's X x Y worker grid: ...` (not checked with a `sub_device_id`) | drop the config, give it the whole grid, or pass a `sub_device_id` |
 | `global_cb`; a non-empty `prefetcher_pipes` | ValueError: `automatmul: global_cb (the DRAM prefetcher's global circular buffer) is not supported; ...` / `automatmul: prefetcher_pipes (the DRAM prefetcher) is not supported; ...` | drop the prefetcher for this call |
@@ -194,6 +194,18 @@ o_partial = amm.matmul(attn, w_o)                              # then all-reduce
   `sub_device_id`. A whole-grid config's blocking fields are ignored; its `fused_activation` and `untilize_out` are
   used.
 * **Numerics** differ in the accumulation order and the activation code ("Numerics").
+* **sparse_matmul (MoE experts).** `amm.sparse_matmul(a, experts, sparsity=..., program_config=..., nnz=...,
+  is_input_a_sparse=..., is_input_b_sparse=..., indices=..., ...)` takes `ttnn.sparse_matmul`'s arguments: b-sparse,
+  a-sparse, both, indexed; the expanded output (inactive slots zero, written by the same program: no separate fill
+  op), the indexed output and the compact `[1, nnz, M, N]` output; the experts `[1, E, K, N]` read in place (DRAM
+  interleaved / height-sharded, L1 interleaved or sharded, natural or transposed 32x32 tiles); activations in any
+  th x 32 tiles (th 1 .. 32, the output in the same tiles); outputs in DRAM or L1, interleaved or sharded. Unlike
+  ttnn.sparse_matmul, a wrong `nnz` cannot hang (the item count comes from the mask on device). The required
+  `program_config` is a tuning field here: its grid (models pass 3 x 4 .. 11 x 8) is overridden, planned on the whole
+  grid or on a `sub_device_id`'s rectangle, and logged once per grid. The indexed mode's per-group `bias` is fused.
+  Default fidelity as ttnn.sparse_matmul's (a
+  program config is always given): LoFi, HiFi4 for float32 a and b. Refused (fallback=True runs ttnn.sparse_matmul):
+  see "Refused". DESIGN §2.43 R1.
 * **Hang safety** ("Hang safety").
 * **L1.** A persistent argument-table store of 16-64 KB per core ("L1 used by the op outside its programs" above);
   `amm.reserve` / `amm.release` / `amm.stats(device)`.
@@ -456,9 +468,10 @@ z = amm.matmul_reduce_scatter(x, w_rs, cluster_axis=0)
   reduce-scatter; bf16 / bf8_b / bf4_b / fp32, DRAM interleaved or DRAM width-sharded. No torch-side preparation. The
   torch-prepared weights (`prepare_ag_weight` / `prepare_rs_weight`) still work with `all_gather_matmul` /
   `matmul_reduce_scatter`.
-* **x**: [..., S, K'] per die (leading dims fold into M), S a multiple of 32, bf16 / bf8_b / bf4_b (gathered as they
-  are: a bf8 x halves the gathered bytes) or fp32 (gathered by ttnn.all_gather); any placement (DRAM interleaved is
-  read in place, others are copied there first).
+* **x**: [..., S, K'] per die (leading dims fold into M), S a multiple of 32, bf16 / bf8_b / bf4_b / fp32, gathered as
+  they are by automatmul's gather (bf16 2 tiles per fabric packet, bf8_b / bf4_b 4, fp32 1: a bf8 x halves the
+  gathered bytes and the packets; DESIGN 2.55); any placement (DRAM interleaved is read in place, others are copied
+  there first). Under a 2D fabric config x is gathered by ttnn.all_gather.
 * **Options**: `dtype` (default x's, as tt-metal), `memory_config` (DRAM / L1 interleaved native, sharded converted),
   `bias` / `bias_tensor` (per die [..., 1, N']; the reduce-scatter adds each die's to its partial, as tt-metal), a
   persistent output (written in place), the gather buffer (`persistent_output_buffer`), `fused_activation`,

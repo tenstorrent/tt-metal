@@ -81,6 +81,8 @@ public:
     uint64_t out_sg = 0;
     // R2D2 (DESIGN §2.54): the call's L1-sharded input's shard grid (cost2d::Io::in_sg; 0: none), set by l1s_choice
     uint64_t in_sg = 0;
+    // NWT R1: sparse_matmul (the weight [E, K, N]; cost2d::plan_sparse): nullopt where no configuration fits
+    std::optional<PlanC> plan_sparse(uint32_t M, const cost2d::SparseShape& sp, bool in_l1, bool out_l1);
 
 private:
     std::vector<PlanC> plan_others(uint32_t M, std::optional<uint32_t> th, bool in_l1, bool out_l1, double bound);
@@ -90,6 +92,7 @@ private:
     BandsPlanner bp_;
     std::map<std::tuple<uint32_t, bool, bool>, std::optional<PlanC>> plans2d_, plans1d_;
     std::map<std::tuple<uint32_t, bool, uint32_t, uint32_t>, std::optional<PlanC>> plans2d_sh_;
+    cost2d::CandKw cand_kw(bool tt_only) const;
     std::optional<PlanC> plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool tt_only,
                                    uint32_t in_mh, uint32_t in_kw);
 };

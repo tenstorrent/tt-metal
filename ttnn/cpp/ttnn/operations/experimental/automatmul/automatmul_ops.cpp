@@ -69,8 +69,8 @@ std::pair<Tensor, AutomatmulLayout> automatmul_prepare_weight_dies(
                                             n_half));
 }
 
-AutomatmulLayout automatmul_wrap_weight(const Tensor& weight, const std::string& fidelity, bool transposed) {
-    return std::const_pointer_cast<prim::WeightLayout>(amm::wrap_weight(weight, fid_of(fidelity), transposed));
+AutomatmulLayout automatmul_wrap_weight(const Tensor& weight, const std::string& fidelity, bool transposed, bool sparse) {
+    return std::const_pointer_cast<prim::WeightLayout>(amm::wrap_weight(weight, fid_of(fidelity), transposed, sparse));
 }
 
 Tensor automatmul_matmul(
@@ -89,6 +89,26 @@ Tensor automatmul_matmul(
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id) {
     return amm::matmul_io(a, w, layout, activation, dtype, memory_config, output_tensor, bias, transpose_a, plan,
                           kernel_dir, arg_tables, sub_device_id);
+}
+
+Tensor automatmul_sparse_matmul(
+    const Tensor& a,
+    const Tensor& b,
+    const AutomatmulLayout& layout,
+    const std::optional<Tensor>& sparsity,
+    const std::optional<Tensor>& indices,
+    std::optional<uint32_t> nnz,
+    bool is_input_a_sparse,
+    bool is_input_b_sparse,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor,
+    const std::string& kernel_dir,
+    bool arg_tables,
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id,
+    const std::optional<Tensor>& bias) {
+    return amm::sparse_matmul(a, b, layout, sparsity, indices, nnz, is_input_a_sparse, is_input_b_sparse, dtype,
+                              memory_config, output_tensor, kernel_dir, arg_tables, sub_device_id, bias);
 }
 
 Tensor automatmul_mlp_call(
