@@ -992,8 +992,6 @@ class DistributedGroupNorm(Module):
             persistent_output_buffer=persistent,
             compute_kernel_config=compute_kernel_config,
             activation=self.fused_activation,
-            # The op exchanges over the second axis with the second of the two
-            # semaphores.
             second_cluster_axis=self.second_cluster_axis,
         )
         out = out.reshape([batch_size, height, width, channels])
