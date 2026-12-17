@@ -425,9 +425,10 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
 @pytest.mark.timeout(5400)
 @pytest.mark.parametrize("n_images", [0, 2], ids=["t2v", "ref2vid"])
 def test_moe_chunks_latent(mesh_device, n_images, monkeypatch):
-    """The preview's latents (100 steps, full size, lossless) with the MoE layers on fixed row chunks vs on all rows at
-    once, same prompt, images and seed: logged (values bit-identical, max |diff|, PCC; s/step) and close. They differ
-    only by the MoE ring balancing's per-call plan (MultiHeadMoELayer.forward_chunks)."""
+    """The preview's latents (100 steps, full size, lossless) with the fixed row chunks (MoE layers, embedding,
+    PostAdapter) vs all rows at once, same prompt, images and seed: logged (values bit-identical, max |diff|, PCC;
+    s/step) and close. Differences: the MoE ring balancing's per-call plan (MultiHeadMoELayer.forward_chunks) and the
+    embedders' matmul programs (other row counts)."""
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
                          preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"))  # fmt: skip
     count_stage_programs(pipe, mesh_device, dram=True)
@@ -438,10 +439,11 @@ def test_moe_chunks_latent(mesh_device, n_images, monkeypatch):
     out = {}
     for c in (tm.MOE_CHUNK_ROWS, 0):
         block.moe_chunk_rows = c
+        pipe.transformer.split_embed = bool(c)
         pipe.timings = {}
         result = pipe(prompt, images=images, seed=SEED, refine=False, decode_audio=False)
         out[c] = (result["video_latent"], result["audio_latent"], pipe.timings["preview_s_per_step"])
-    block.moe_chunk_rows = tm.MOE_CHUNK_ROWS
+    block.moe_chunk_rows, pipe.transformer.split_embed = tm.MOE_CHUNK_ROWS, True
     for i, name in enumerate(("video", "audio")):
         a, b = out[tm.MOE_CHUNK_ROWS][i].float().flatten(), out[0][i].float().flatten()
         pcc = torch.corrcoef(torch.stack([a, b]))[0, 1].item()

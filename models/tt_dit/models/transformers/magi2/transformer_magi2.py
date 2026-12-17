@@ -727,6 +727,7 @@ class Magi2PreviewTransformer(Module):
         self.trace = False
         self._tracer, self._tracer_sig = None, None
         self._split_cache = None  # (sequence, its split embedding / PostAdapter row-chunk state)
+        self.split_embed = True  # False: the embedding and PostAdapter on all rows at once (comparisons)
         self._extras: dict[str, torch.Tensor] = {}
 
     def sequence(self, video_thw: tuple[int, int, int], n_audio: int, n_text: int, ref_hw=(),
@@ -942,7 +943,8 @@ class Magi2PreviewTransformer(Module):
         """Whether seq (a PreviewSequence or pair) runs on the row-split residual: then the embedding and the
         PostAdapter run on each device's rows in fixed row chunks (`prepare_split_text`, `_embed_split`)."""
         seqs = seq.seqs if isinstance(seq, PreviewSequencePair) else (seq,)
-        return self.layout.tp > 1 and sum(q.padded for q in seqs) // self.layout.sp >= BIG_ROWS
+        big = self.layout.tp > 1 and sum(q.padded for q in seqs) // self.layout.sp >= BIG_ROWS
+        return big and self.split_embed
 
     def prepare_run_text(self, seq, text_feats, ref_special=None):
         """The text rows a forward / forward_cfg of seq takes: `prepare_split_text` on the row-split residual, else
