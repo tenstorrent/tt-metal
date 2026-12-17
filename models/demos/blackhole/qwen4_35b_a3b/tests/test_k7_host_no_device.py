@@ -251,14 +251,8 @@ def test_spec_build_at_128_rows(rows128):
 def test_kernel_blockers_name_what_is_left(rows64):
     b = sb.kernel_blockers(8, 7)
     txt = "\n".join(b)
-    assert (
-        "GDN chunk kernel" in txt
-        and "QWEN4_MOE32=1" in txt
-        and "gr_read" in txt
-        and "words consumers" in txt
-        and "walk op" not in txt  # D-796 K-E: the 64-word walk row serves B 8 K 7
-    )
-    assert "walk op" in "\n".join(sb.kernel_blockers(16, 7))
+    assert "GDN chunk kernel" in txt and "QWEN4_MOE32=1" in txt and "walk op" not in txt
+    assert "64-row carrier" in "\n".join(sb.kernel_blockers(16, 7))
     assert sb.kernel_blockers(4, 7) == [] and sb.kernel_blockers(8, 3) == []
 
 

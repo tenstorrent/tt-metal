@@ -16,7 +16,7 @@
 # Cost [E] (at c = 4, AL ~3): warm boot ~26 min + GPQA ~30 min (AR B = 8: 1341 s; 27 of 198 rows run to 15400 tokens at ~125 tok/s) + tau ~20 min (AR 626 s) + image ~15 min (AR 730 s) + stop 3 min = ~1.7 h of 4 chips; a COLD boot adds 35-65 min.  CLAIM_MIN default 300.
 # env: STEPS ("gpqa tau image"), T, SPEC, TASK (qwen4-ss: the boot window's cache), CLAIM_MIN (300), RUN_TO (7200), GPQA_BUDGET_S (5400), TAU_BUDGET_S (9000), IMG_BUDGET_S (2700), LOAD_MAX (4), STRICT (1: a forbidden string stops the window).
 # Stop rule: FORBID guard every 2 s during a client step -> SIGTERM only, claim released by the trap, no reset tool.  exit: as serve_spec_lib_v2.sh (0 PASS | 1 a gate FAILED | 2 boot | 3 retryable | 6 | 7 | 8 | 9 HANG | 10 partial).  Do not edit while it runs (v3).
-: ${T:-/home/ttuser/ssinghal/wt/qwen4_k7_int}; export T
+: ${T:=/home/ttuser/ssinghal/wt/qwen4_k7_int}; export T
 [ "${SB:-}" = 8 ] && [ -z "${SPEC:-}" ] && export SK=${SK:-7} SPEC=/home/ttuser/ssinghal/qwen4_program/b7/b7-serving/s4/serve_spec/b8_1m_e4m3_tip_k7_vlm_l1s6144_qsarows_k7int.spec.json
 HERE=$(cd "$(dirname "$0")" && pwd); WIN=eval; CLAIM_MIN=${CLAIM_MIN:-300}; STRICT=${STRICT:-1}
 : ${SB:?SB=4|8|16}; case $SB in 4|8|16) ;; *) echo "SB=4|8|16"; exit 8;; esac

@@ -14,7 +14,7 @@
 #        stop 3 min: ~1.5-2 h of 4 chips.  CLAIM_MIN default 210.  A boot that times out (rc 2) is not lost: the JIT cache keeps what compiled.
 # env: T (default wt/qwen4_serve_spec), SPEC, TASK (qwen4-ss), CLAIM_MIN (210), RUN_TO (7200 s boot timeout), N (192 tokens per text request), STRICT (0), LOAD_MAX (4), REQ_S (600 s per request).
 # exit: 0 PASS | 1 a gate FAILED | 2 boot failed | 3 retryable (claim / preflight / load) | 6 server died / forbidden (STRICT=1) | 7 health | 8 client | 9 HANG.   Do not edit while it runs (fixes go in v2).
-: ${T:-/home/ttuser/ssinghal/wt/qwen4_k7_int}; export T
+: ${T:=/home/ttuser/ssinghal/wt/qwen4_k7_int}; export T
 [ "${SB:-}" = 8 ] && [ -z "${SPEC:-}" ] && export SK=${SK:-7} SPEC=/home/ttuser/ssinghal/qwen4_program/b7/b7-serving/s4/serve_spec/b8_1m_e4m3_tip_k7_vlm_l1s6144_qsarows_k7int.spec.json
 HERE=$(cd "$(dirname "$0")" && pwd); WIN=boot; CLAIM_MIN=${CLAIM_MIN:-210}; STRICT=${STRICT:-0}; N=${N:-192}
 : ${SB:?SB=4|8|16}; case $SB in 4|8|16) ;; *) echo "SB=4|8|16"; exit 8;; esac
