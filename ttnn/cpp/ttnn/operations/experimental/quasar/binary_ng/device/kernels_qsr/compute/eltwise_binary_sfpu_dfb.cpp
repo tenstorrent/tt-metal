@@ -158,12 +158,13 @@ using SfpuBinary = SfpuOp<BINARY_SFPU_OP_TAG, SfpuReg::Dest, Dest<dfb_bin_lhs_id
 
 #if BINARY_SFPU_SRCS
 // One batch on the SrcS route, one entry at a time. kernel_main holds a VALUE operand's entry.
+// dfb_pre_lhs and dfb_pre_rhs are unused here: kernel_main calls every route with the same arguments.
 template <typename DFBPreLhs, typename DFBPostLhs, typename DFBPreRhs, typename DFBPostRhs, typename DFBOut>
 FORCE_INLINE void process_sfpu_tiles(
     uint32_t n,
-    DFBPreLhs& dfb_pre_lhs,
+    [[maybe_unused]] DFBPreLhs& dfb_pre_lhs,
     DFBPostLhs& dfb_post_lhs,
-    DFBPreRhs& dfb_pre_rhs,
+    [[maybe_unused]] DFBPreRhs& dfb_pre_rhs,
     DFBPostRhs& dfb_post_rhs,
     DFBOut& dfb_out) {
     for (uint32_t i = 0; i < n; ++i) {
@@ -188,12 +189,13 @@ FORCE_INLINE void process_sfpu_tiles(
 }
 #elif BINARY_SFPU_MIXED
 // One batch on the mixed route, one tile at a time in DST slot 0.
+// dfb_pre_lhs and dfb_pre_rhs are unused here: kernel_main calls every route with the same arguments.
 template <typename DFBPreLhs, typename DFBPostLhs, typename DFBPreRhs, typename DFBPostRhs, typename DFBOut>
 FORCE_INLINE void process_sfpu_tiles(
     uint32_t n,
-    DFBPreLhs& dfb_pre_lhs,
+    [[maybe_unused]] DFBPreLhs& dfb_pre_lhs,
     DFBPostLhs& dfb_post_lhs,
-    DFBPreRhs& dfb_pre_rhs,
+    [[maybe_unused]] DFBPreRhs& dfb_pre_rhs,
     DFBPostRhs& dfb_post_rhs,
     DFBOut& dfb_out) {
 #if HAS_ACTIVATIONS(LHS)
@@ -224,9 +226,9 @@ FORCE_INLINE void process_sfpu_tiles(
         // The activation works on Dest from MATH, so it runs between the two loans.
         PROCESS_ACTIVATIONS(MIXED_DST_OPERAND, 0);
 
-        // The op's init runs inside the loan, after the chain's.
+        // The chain's init sets the SFPU config, so the SFPU part of the op's init runs inside the loan, after it.
         tile_regs_borrow<DstClient::MATH, DstClient::SFPU>();
-        SfpuBinary::init();
+        SfpuBinary::reinit();
         SfpuBinary::unpack(dfb_l1);
         SfpuBinary::pack(dfb_out);
         SfpuBinary::tile(0 /*idst*/);
@@ -439,7 +441,14 @@ void kernel_main() {
     pack_relu_config(ReluConfig::zero());
 #endif
 
-#if not(HAS_ACTIVATIONS(LHS) or HAS_ACTIVATIONS(RHS)) and not(HAS_ACTIVATIONS(POST))
+#if BINARY_SFPU_MIXED
+    // The mixed route always has a chain. Its one full init is here: no other init changes unpacker 2 and packer 1,
+    // and each tile repeats the SFPU part. The chain's inits set the SFPU config from MATH, so this one takes a loan.
+    tile_regs_acquire();
+    tile_regs_borrow<DstClient::MATH, DstClient::SFPU>();
+    SfpuBinary::init();
+    tile_regs_return<DstClient::MATH, DstClient::SFPU>();
+#elif not(HAS_ACTIVATIONS(LHS) or HAS_ACTIVATIONS(RHS)) and not(HAS_ACTIVATIONS(POST))
 #ifdef BINARY_SFPU_OP_TAG
     SfpuBinary::init();
 #else

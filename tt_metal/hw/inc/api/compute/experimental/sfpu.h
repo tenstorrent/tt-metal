@@ -254,8 +254,8 @@ template <sfpi::DataLayout LAYOUT, auto DFB_ID>
 inline constexpr bool sfpu_l1_out_packs_from = pack::is_quasar_pack_reconfig_pair_supported(
     static_cast<std::uint32_t>(sfpu::SrcsLayout<LAYOUT>::format), static_cast<std::uint32_t>(pack_dst_format[DFB_ID]));
 
-// Debug check of "call init() again after any other SFPU init": the op type whose SfpuOp::init() ran last on this
-// thread. Only LLK_ASSERT_BLOCK writes it and LLK_ASSERT reads it, like quant_assert_body_key, so without
+// Debug check of "call init() again after any other SFPU init": the op type whose SfpuOp::init() or reinit() ran last
+// on this thread. Only LLK_ASSERT_BLOCK writes it and LLK_ASSERT reads it, like quant_assert_body_key, so without
 // ENABLE_LLK_ASSERT it is declared, never defined, and no code is made for it.
 #ifdef ENABLE_LLK_ASSERT
 inline const void* sfpu_op_assert_last_init = nullptr;
@@ -273,7 +273,7 @@ template <typename OP_TYPE>
 ALWI void sfpu_op_check_init() {
     LLK_ASSERT(
         sfpu_op_assert_last_init == &sfpu_op_assert_key<OP_TYPE>,
-        "SfpuOp: init() of this op must be the last SfpuOp::init() before its tile()");
+        "SfpuOp: init() or reinit() of this op must be the last SfpuOp init before its tile()");
 }
 
 // Debug check: the DFB passed to unpack() or pack() is the one the alias names.
@@ -520,6 +520,17 @@ struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
     template <typename... VALUES>
     ALWI static void init([[maybe_unused]] VALUES... values) {
         SFPU((Op::init()));
+        SFPU((detail::sfpu_op_note_init<Op>()));
+        SFPU((detail::sfpu_op_init_program<sfpu::math_for_t<OP, layout>>(values...)));
+    }
+
+    // The SFPU part of init(): the SFPU setup and the init of the op, without unpacker 2 and packer 1. Once init() has
+    // run, call it in place of init() after an SFPU init that leaves those two as init() set them: that of an op on
+    // Dest, or a *_tile_init.
+    template <typename... VALUES>
+    ALWI static void reinit([[maybe_unused]] VALUES... values) {
+        SFPU((_llk_math_eltwise_sfpu_init_()));
+        SFPU((Op::init_op()));
         SFPU((detail::sfpu_op_note_init<Op>()));
         SFPU((detail::sfpu_op_init_program<sfpu::math_for_t<OP, layout>>(values...)));
     }
