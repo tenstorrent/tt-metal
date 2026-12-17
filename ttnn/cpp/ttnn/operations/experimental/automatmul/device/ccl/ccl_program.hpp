@@ -85,7 +85,11 @@ struct Spec {
     bool mc = false;  // GCL: the multicast gather (XAG_MC: FusedAG on a general group)
     // GCL2: G in natural K order (XAG_NAT: a weight read in place in its natural K order), the store-and-forward gather
     bool nat = false;
+    // GCL3 (DESIGN.md 2.51): tiles per packet (xag_common.h TPP; 4 = XAG_TPP, else the kernels' default 2)
+    uint32_t tpp = 2;
     void set_group(const RingGeo& g);
+    // GCL3: set tb and the tiles per packet (tpp_ if given: the plan's; else gather_tpp's choice), re-deriving segk
+    void set_tb(uint32_t tb_, std::optional<uint32_t> tpp_ = std::nullopt);
 
     Spec(uint32_t Mt, uint32_t Ktl, uint32_t L, uint32_t depth = 8, uint32_t nslot = 12, uint32_t mode = 1,
          std::vector<Core> cores = {}, std::vector<std::pair<uint32_t, uint32_t>> gate_cores = {},
@@ -104,10 +108,11 @@ struct AgPlan {  // FusedAG.__init__
     int noc = 1;  // X9: the gather workers' sender NoC (choose_workers with the XAG_* loops)
     double t_pkt = 0;
     std::vector<PlaceRow> place_table;
+    uint32_t tpp = 2;  // GCL3 (DESIGN.md 2.51): the gather's tiles per packet (gather_tpp)
 };
 AgPlan plan_fused_ag(
     const WeightLayout& w, const cost::CostEpi& epi, uint32_t kbw, uint32_t S, const RingGeo& ring,
-    const cost::Geometry& geo, bool out_l1 = false);
+    const cost::Geometry& geo, bool out_l1 = false, uint32_t ilv = 2);
 
 struct RsPlan {  // FusedRS / FusedRS1 / FusedRSD.__init__
     double t_step = 0;

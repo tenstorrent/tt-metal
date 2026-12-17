@@ -49,6 +49,23 @@ inline constexpr double T_WIRE_US = 4160.0 / 52.0e3;
 // X9: FusedAG's workers (gather mode) priced with the gather's own loops
 inline constexpr double XAG_SND_US = 0.161, XAG_RD_US = 0.21;
 inline constexpr std::array<double, 2> XAG_RET_US{0.0, 0.0};
+// GCL3 (DESIGN.md 2.51): 4-tile gather packets (xag_common.h XAG_TPP). FAB_PAYLOAD_B: the BH fabric's packet payload
+// (erisc_datamover_builder.hpp default_packet_payload_size_bytes) [S]; FAB_HDR_B: the 1D packet header
+// (LowLatencyPacketHeaderT<0>) [S]. The 4-tile loops are priced as the stamped 2-tile loops (XAG_SND_US / XAG_RD_US)
+// scaled by their typical per-packet path's instruction counts, counted from the disassembly of the two builds (K,
+// DESIGN 2.48; scratchpad gcl3/dis: riscv-tt-elf-g++ -O2 of xag_rd / xag_wr with the Galaxy gdn_out CT args):
+// reader, one read command per tile (the code XAG_RD_US was stamped on): 183 (2 tiles) / 245 (4 tiles, the header built
+// once per slot); a further 1 KiB command per tile of a NoC1 reader under the fabric bit (amm_rd1.h): 14; sender:
+// 153 / 204, plus the separate increment packet (93) once per CH = 8 packets.
+inline constexpr uint32_t FAB_PAYLOAD_B = 4352, FAB_HDR_B = 48;
+inline constexpr double XAG_RD_INS2 = 183, XAG4_RD_INS = 245, XAG_RD_CMD_INS = 14;
+inline constexpr double XAG_SND_INS2 = 153, XAG4_SND_INS = 204, XAG4_INC_INS = 93, XAG_CH = 8;
+// the gather's tiles per packet: 4 where 4 x-tiles fit the payload (bf8_b, bf4_b), every sub-block's tile count is a
+// multiple of 4 (each row chunk's rows x kbw) and the gather is store-and-forward (the multicast gather keeps 2: its
+// increments ride the fused 2-chunk header); else 2. Debug hook CCL_TPP=2 forces 2 (A / B).
+uint32_t gather_tpp(uint32_t tb, uint32_t Ktl, uint32_t kbw, const std::vector<uint32_t>& row_ends, bool mc);
+// the NoC flits of one gather packet (header + tpp tiles of tb bytes)
+int gather_pkt_flits(uint32_t tpp, uint32_t tb);
 // X9: the worker / fabric constants are cycles timed at F_LOOP_GHZ: at AICLK f each takes us x F_LOOP_GHZ / f; the call's
 // clock is the TDP contour's at the activity of its matmul (CLK_WINDOW "matmul")
 inline constexpr double F_LOOP_GHZ = 1.35;
@@ -138,6 +155,9 @@ struct LoopCosts {  // choose_workers' snd_us / rd_us / ret_us (defaults: the de
     std::array<double, 2> ret_us{XRD_RD_NOC0_US, XRD_RD_NOC1_US};
     static LoopCosts rs1() { return {XRS_SND_US, XRS_RD_US, XRS_RET_US}; }
     static LoopCosts ag() { return {XAG_SND_US, XAG_RD_US, XAG_RET_US}; }
+    // GCL3: the gather's loops at tpp tiles per packet of tb bytes (ret_us[k]: the reader on NoC k's added commands)
+    static LoopCosts ag(uint32_t tpp, uint32_t tb);
+    int pkt_flits = noc::ETH_PKT_FLITS;  // GCL3: a packet's flits on the sender's NoC route (eth_stream_times)
 };
 struct PlaceRow {
     std::string place;  // "row" | "rows"
@@ -173,6 +193,7 @@ struct Plan2DArgs {
     bool rem = true;
     uint32_t m_mult = 1;
     bool out_l1 = false;  // GCL2: an L1 interleaved output (the 2D writers' L1 pages)
+    bool one_chunk = false;  // GCL3: the one-chunk plan only (CandKw::one_chunk)
 };
 std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, uint32_t S, const Plan2DArgs& a);
 // _mm2d._cfg_out's rounded terms of a chunk (what the RS prices read)
@@ -182,9 +203,10 @@ struct RTerms {
 RTerms rounded_terms(const cost2d::Chunk& c);
 
 // prices
-uint32_t gather_stream_packets(uint32_t Mt, uint32_t Ktl, uint32_t L);
+uint32_t gather_stream_packets(uint32_t Mt, uint32_t Ktl, uint32_t L, uint32_t tpp = 2);
 std::vector<uint32_t> gate_arrivals(
-    uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t rows0, uint32_t L, std::optional<uint32_t> segk = std::nullopt);
+    uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t rows0, uint32_t L, std::optional<uint32_t> segk = std::nullopt,
+    uint32_t tpp = 2);
 double tt_rs_us(uint32_t S);
 double split_us(double t_amm, uint32_t S);
 std::pair<uint64_t, uint64_t> rs_phase_bytes(const WeightLayout& w, uint32_t Nb, uint32_t Mt, bool stash, uint32_t rs_reads = 3);
@@ -210,6 +232,10 @@ using AmmPlan = std::function<cost::PlanC(uint32_t S)>;
 struct AgPrice {
     double fused = INF, split = INF, amm_full = INF, amm_grid = INF, gather = 0, stall = 0, clk = 0;
     bool planned = false;  // a reduced-grid plan exists (else only fused / split / gather are set)
+    // GCL3 (DESIGN.md 2.51): the fused path's 2D plan (the cheaper fused price of the matmul-cheapest plan and the
+    // one-chunk plan) and its gather's tiles per packet; plan_fused_ag builds this plan
+    std::optional<Plan2D> plan;
+    uint32_t tpp = 2;
 };
 // ring nullptr: offline (T_PKT_US); else the FusedAG placement's packet time (choose_workers with the XAG_* loops)
 AgPrice price_ag(

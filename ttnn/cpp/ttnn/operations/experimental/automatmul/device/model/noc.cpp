@@ -1253,17 +1253,17 @@ XY eth_core(int ch) { return {ETH_X[ch], ETH_Y}; }
 
 // Each stream's cap is its RISC loop's rate in wire B/clk (pkt_bytes per loop_us, ETH_PKT_FLITS x FLIT on the wire);
 // max-min over the shared links; time per packet = wire bytes / rate, in us at f GHz. DESIGN §2.17.X3.
-std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, double f_ghz, double pkt_bytes) {
+std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, double f_ghz, double pkt_bytes, int pkt_flits) {
     Flows flows;
     for (const auto& s : streams) {
         const double cap =
-            s.loop_us != 0 ? pkt_bytes / (s.loop_us * 1e3 * f_ghz) * ETH_PKT_FLITS * FLIT / pkt_bytes : 1e9;
+            s.loop_us != 0 ? pkt_bytes / (s.loop_us * 1e3 * f_ghz) * pkt_flits * FLIT / pkt_bytes : 1e9;
         flows.push_back({route(s.noc, s.worker, eth_core(s.ch)), cap});
     }
     const auto rates = maxmin(flows);
     std::vector<double> out;
     for (size_t i = 0; i < streams.size(); ++i) {
-        out.push_back(ETH_PKT_FLITS * FLIT / std::max(rates[i], 1e-9) / (f_ghz * 1e3));
+        out.push_back(pkt_flits * FLIT / std::max(rates[i], 1e-9) / (f_ghz * 1e3));
     }
     return out;
 }

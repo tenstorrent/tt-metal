@@ -4906,7 +4906,7 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
     // Chunking (DESIGN §2.4): for 1-4 N chunks, the fewest even M chunks (up to 8) where every chunk has a config
     // that fits L1; each chunk is its own program, so a split's price is the SUM of its chunks' prices.
     std::vector<std::pair<int64_t, std::pair<Part, Part>>> fewest;
-    for (int64_t nn = 1; nn <= 4; ++nn) {
+    for (int64_t nn = 1; nn <= (kw.one_chunk ? 1 : 4); ++nn) {
         const int64_t Ntc = cdiv(Nt, nn);
         if (nn > 1 && cdiv(Nt, Ntc) != nn) {
             continue;
@@ -4914,7 +4914,7 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
         if (kw.pair && Ntc % 2) {
             continue;
         }
-        for (int64_t nm = 1; nm <= 8; ++nm) {
+        for (int64_t nm = 1; nm <= (kw.one_chunk ? 1 : 8); ++nm) {
             int64_t Mtc = cdiv(Mt, nm);
             Mtc = cdiv(Mtc, m_mult) * m_mult;
             if (nm > 1 && cdiv(Mt, Mtc) != nm) {
@@ -4939,6 +4939,9 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
             fewest.push_back({nn, {mch, nch}});
             try_split(mch, nch);
             break;
+        }
+        if (kw.one_chunk) {  // GCL3: the one-chunk plan only (nn = nm = 1), no uneven split
+            return best;
         }
     }
     // UNEVEN_SPLIT = 1 (AMM_2D_UNEVEN=M): two-way uneven M splits

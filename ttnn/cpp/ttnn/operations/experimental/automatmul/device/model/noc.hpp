@@ -380,6 +380,8 @@ struct EthStream {
     int ch = 0, noc = 0;
     double loop_us = 0;
 };
-std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, double f_ghz = 1.35, double pkt_bytes = 4096);
+// GCL3: pkt_flits = one packet's flits on the worker -> Ethernet-core route (ETH_PKT_FLITS: 4 KB + the header)
+std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, double f_ghz = 1.35, double pkt_bytes = 4096,
+                                     int pkt_flits = ETH_PKT_FLITS);
 
 }  // namespace ttnn::experimental::prim::automatmul::noc

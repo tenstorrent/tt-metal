@@ -72,12 +72,28 @@ constexpr bool LOCAL_COPY = (MODE & 1) != 0;
 constexpr bool GATES = (MODE & 2) != 0;
 constexpr bool PROBE = (MODE & 4) != 0;
 constexpr uint32_t T = Mt * Ktl;
-constexpr uint32_t PKT = 2 * TB;
-// Ring slot (X2): [local-copy pages (8 B) | pad | fabric packet header | payload (2 tiles)]: the reader builds each
-// packet's header in its slot, so the sender ships header and payload as one NoC write to the router's buffer slot
-// (header first: the router's layout). POFF: payload offset (64 B aligned for the DRAM reads into it).
-constexpr uint32_t POFF = 64;
+// GCL3 (DESIGN.md 2.51): tiles per packet. 2 (default, every path before GCL3); XAG_TPP 4 for an x of <= 1088 B tiles
+// (bf8_b / bf4_b: 4 x 1088 = 4352 B, the fabric's payload): the packet count, which the workers' and routers' per-packet
+// loops pay, halves with the bytes. The 4-tile packet is a plain 4-chunk scatter (the fused scatter + increment header
+// carries 2 chunks: NOC_SCATTER_WRITE_ATOMIC_INC_FUSED_WRITE_CHUNKS); its arrival increment, when due, follows as its own
+// flushed atomic-increment packet on the same channel (the sender ships it right after the data packet: the router
+// processes a channel's packets in order and flushes its writes before the increment, as for the fused header).
+#ifdef XAG_TPP
+constexpr uint32_t TPP = XAG_TPP;
+#else
+constexpr uint32_t TPP = 2;
+#endif
+static_assert(TPP == 2 || TPP == 4, "2- or 4-tile packets");
+static_assert(TPP == 2 || (!RS && !PROBE), "GCL3: the RS and probe modes keep 2-tile packets");
+constexpr uint32_t PKT = TPP * TB;
+// Ring slot (X2): [local-copy pages (4 TPP B) | destination pages (4 TPP B) | (TPP 4: the separate increment, 4 B) | pad
+// | fabric packet header | payload (TPP tiles)]: the reader builds each packet's header in its slot, so the sender ships
+// header and payload as one NoC write to the router's buffer slot (header first: the router's layout). POFF: payload
+// offset (64 B aligned for the DRAM reads into it).
+constexpr uint32_t POFF = TPP == 2 ? 64 : 128;
 constexpr uint32_t SLOT = POFF + PKT;
+constexpr uint32_t LC_DST = TPP;      // slot word of the first destination page
+constexpr uint32_t LC_INC = 2 * TPP;  // TPP 4: slot word of the separate increment (0: none)
 constexpr uint32_t BLK_OUT = DIR == 0 ? 1 : 2;  // own slice lands in this block at the neighbour
 constexpr uint32_t BLK_FWD_SRC = DIR == 0 ? 1 : 2;  // block forwarded from (this die)
 constexpr uint32_t BLK_FWD_DST = 3;
@@ -107,8 +123,8 @@ constexpr uint32_t SEM_WRITTEN = SEM_FREED + 1;
 constexpr uint32_t RS_OFF = get_compile_time_arg_val(32);
 constexpr uint32_t NSUB = RS ? NPH_RS : NCH * SEGK;
 constexpr uint32_t s_ch(uint32_t i) { return RS ? 0 : i / SEGK; }
-constexpr uint32_t s_np(uint32_t i) { return RS ? Mt * Ktl / 2 : (RE[s_ch(i) + 1] - RE[s_ch(i)]) * (Ktl / SEGK) / 2; }
-constexpr uint32_t s_p0(uint32_t i) { return RS ? 0 : RE[s_ch(i)] * Ktl / 2 + (i % SEGK) * s_np(i); }
+constexpr uint32_t s_np(uint32_t i) { return RS ? Mt * Ktl / 2 : (RE[s_ch(i) + 1] - RE[s_ch(i)]) * (Ktl / SEGK) / TPP; }
+constexpr uint32_t s_p0(uint32_t i) { return RS ? 0 : RE[s_ch(i)] * Ktl / TPP + (i % SEGK) * s_np(i); }
 constexpr uint32_t s_na(uint32_t i) { return link_count(s_p0(i) + s_np(i)) - link_count(s_p0(i)); }
 // received packets of sub-block i (in the A order) in its first half (forwarded by the forward worker)
 constexpr uint32_t s_nlow(uint32_t i) { return link_count(s_p0(i) + (s_np(i) + 1) / 2) - link_count(s_p0(i)); }
@@ -168,7 +184,7 @@ constexpr uint32_t EXPECT = PROBE ? PROBE_PKTS : r_seq0(NSUB);  // arrivals on t
 #endif
 constexpr uint32_t SEQ1 = PROBE ? PROBE_PKTS : s_seq0(SEGK);  // end of chunk 0's segments (gate B, ILV <= 1)
 constexpr uint32_t SEQ_PHB = PROBE ? PROBE_PKTS : s_na(0);  // first forwarded packet (profiler mark)
-constexpr uint32_t PPB0 = (RE[1] - RE[0]) * W / 2;  // chunk 0 packets per K block (Mt_0 W even)
+constexpr uint32_t PPB0 = (RE[1] - RE[0]) * W / TPP;  // chunk 0 packets per K block (Mt_0 W a multiple of TPP)
 // GCL: the gate events of a general worker, in its arrival order: chunk 0's received segments, per K block (SEGK =
 // NKB: sub-block i = K block i, its NSR segments in turn) or per segment (SEGK = 1: a full segment once per K block of
 // it, the half segment NKB times when it has landed whole). Event e completes when the arrival count reaches ev_thr(e).
@@ -202,6 +218,7 @@ constexpr uint32_t MC_SRC[] = {XAG_SRCR};
 constexpr uint32_t MC_CNT[] = {XAG_CNT};
 constexpr bool MC_FARHALF = XAG_FARHALF != 0;
 static_assert(NSS <= 1, "a multicast worker sends its own slice only");
+static_assert(TPP == 2, "GCL3: the multicast gather keeps 2-tile packets (fused increments)");
 // packets of source k (0-based, by distance) per sub-block i on this link, and cumulative through sub-block i
 constexpr uint32_t mc_cnt(uint32_t i, uint32_t k) { return (MC_FARHALF && k + 1 == NSR) ? s_nh(i) : s_na(i); }
 constexpr uint32_t mc_cum(uint32_t i, uint32_t k) { return (i == 0 ? 0 : mc_cum(i - 1, k)) + mc_cnt(i, k); }

@@ -40,13 +40,25 @@ void kernel_main() {
     uint32_t slot = ring;             // its ring slot
     const uint32_t ring_end = ring + NSLOT * SLOT;
     constexpr uint32_t HSZ = sizeof(PACKET_HEADER_TYPE);
-    static_assert(HSZ + 8 <= POFF, "header and local-copy words fit before the payload");
+    static_assert(HSZ + 4 * (2 * TPP + (TPP > 2 ? 1 : 0)) <= POFF, "header and slot words fit before the payload");
 #ifdef XAG_MC
     const uint64_t arr_noc = safe_get_noc_addr(my_x[0], my_y[0], MC_CNT[MC_RANK], FAB_NOC);  // this rank's counter
 #else
     const uint64_t arr_noc = safe_get_noc_addr(my_x[0], my_y[0], get_arg_val<uint32_t>(2), FAB_NOC);
 #endif
     uint32_t last_inc = 0;
+#ifdef XAG_TPP
+    // GCL3: every 4-tile data packet has the same header (1 hop, a 4-chunk scatter of PKT bytes; the sender patches the
+    // 4 destination addresses): built once per ring slot here, not per packet
+    for (uint32_t k = 0; k < NSLOT; ++k) {
+        volatile PACKET_HEADER_TYPE* h0 = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(ring + k * SLOT + POFF - HSZ);
+        h0->to_chip_unicast(1);
+        h0->to_noc_unicast_scatter_write(
+            tt::tt_fabric::NocUnicastScatterCommandHeader(
+                {0, 0, 0, 0}, {static_cast<uint16_t>(TB), static_cast<uint16_t>(TB), static_cast<uint16_t>(TB)}),
+            PKT);
+    }
+#endif
     auto retire_one = [&]() {
         noc_async_read_barrier_with_trid(rtrid);
         rtrid = rtrid == 15 ? 1 : rtrid + 1;
@@ -65,7 +77,7 @@ void kernel_main() {
         if (g.n == 0) {
             continue;
         }
-        cur.set(s_ch(si), 2 * g.p0);
+        cur.set(s_ch(si), TPP * g.p0);
         const uint32_t phoff = RS ? si * PHP + RS_OFF : 0;  // RS multi-phase: this phase's partial / R block
         if constexpr (RS) {
             if (NWR) {
@@ -104,6 +116,45 @@ void kernel_main() {
             if (rd_delay) {
                 riscv_wait(rd_delay);  // slack probe (runtime arg 3): RISC cycles added per packet
             }
+#ifdef XAG_TPP
+            // GCL3 (DESIGN.md 2.51): TPP tiles per packet, a plain TPP-chunk scatter; the increment (when due) is the
+            // sender's separate packet (slot word LC_INC). Destination pages in words LC_DST.., local-copy pages in 0..
+            {
+                static_assert(TPP == 4, "XAG_TPP is the 4-tile packet");
+                volatile tt_l1_ptr uint32_t* lc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot);
+                Cur ct = cur;
+                noc_async_read_set_trid(itrid);
+                for (uint32_t t = 0; t < TPP; ++t) {
+                    if (t) {
+                        ct.adv(1);
+                    }
+#ifdef XAG_NAT
+                    const uint32_t pg = fromx ? ct.xp() : ct.gn(nat_slice(sk));
+                    lc[LC_DST + t] = ct.gn(nat_slice(sk));
+                    if constexpr (LOCAL_COPY) {
+                        lc[t] = (t == 0 && !lcopy) ? 0xffffffffu : ct.gn(NAT_RANK);
+                    }
+                    (void)phoff;
+#else
+                    const uint32_t pg = (fromx ? ct.xp() : ct.gp(g.src)) + phoff;
+                    lc[LC_DST + t] = ct.gp(g.dst) + phoff;
+                    if constexpr (LOCAL_COPY) {
+                        lc[t] = (t == 0 && !lcopy) ? 0xffffffffu : ct.gp(0);
+                    }
+#endif
+                    amm_dram_read(page_noc(base, pg, noc_index), slot + POFF + t * TB, TB);
+                }
+                noc_async_read_set_trid(0);
+                itrid = itrid == 15 ? 1 : itrid + 1;
+                // (the slot's header was built before the loop)
+                if ((j + 1 - last_inc) >= CH || j + 1 == seg_end) {
+                    lc[LC_INC] = j + 1 - last_inc;
+                    last_inc = j + 1;
+                } else {
+                    lc[LC_INC] = 0;
+                }
+            }
+#else
             Cur c1 = cur;
             c1.adv(1);
 #ifdef XAG_NAT
@@ -169,11 +220,12 @@ void kernel_main() {
                 lc[1] = c1.gp(0);
 #endif
             }
+#endif  // XAG_TPP
             slot += SLOT;
             if (slot == ring_end) {
                 slot = ring;
             }
-            cur.adv(2 * L);
+            cur.adv(TPP * L);
             // retire the oldest when DEPTH packets are in flight
             if (j + 1 - retired >= DEPTH) {
                 retire_one();

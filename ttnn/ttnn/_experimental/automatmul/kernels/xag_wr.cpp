@@ -302,6 +302,39 @@ void kernel_main() {
             // the two destination pages (words 2 / 3 of the slot) -> the header's scatter addresses (offset 0 of the
             // command fields in both the plain and the fused-increment scatter headers)
             volatile tt_l1_ptr uint32_t* lc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot);
+#ifdef XAG_TPP
+            // GCL3 (DESIGN.md 2.51): TPP destination pages (words LC_DST..) -> the TPP-chunk scatter's addresses; the
+            // data packet, then (when the reader asked for one, word LC_INC) the arrival increment as its own flushed
+            // packet behind it on the same channel; the local copy of TPP tiles
+            {
+                volatile tt_l1_ptr uint32_t* na = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot + POFF - HSZ);
+                for (uint32_t t = 0; t < TPP; ++t) {
+                    const uint64_t a = fab_page_noc(g_addr, lc[LC_DST + t]);  // X7: NoC1 doors
+                    na[2 * t] = static_cast<uint32_t>(a);
+                    na[2 * t + 1] = static_cast<uint32_t>(a >> 32);
+                }
+            }
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_flush_non_blocking_from_address(slot + POFF - HSZ, HSZ + PKT);
+            if (const uint32_t inc = lc[LC_INC]) {
+                // two increment headers in turn (the ready header, sent and flushed before the loop, and hdr2): the
+                // one packet j uses was last sent with packet j - 2 or earlier, whose writes left L1 above
+                fabric_unicast_noc_unicast_atomic_inc(
+                    &conn, (j & 1) ? hdr2 : hdr, tt::tt_fabric::NocUnicastAtomicIncCommandHeader{arr_noc, inc, true}, 1);
+            }
+            if constexpr (LOCAL_COPY) {
+                if (lc[0] != 0xffffffffu) {
+                    for (uint32_t t = 0; t < TPP; ++t) {
+#ifdef AMM_OUT_POSTED
+                        amm_fence.write(slot + POFF + t * TB, page_noc(g_addr, lc[t], noc_index), TB, lc[t] & 7u,
+                                        NOC_UNICAST_WRITE_VC);
+#else
+                        noc_async_write(slot + POFF + t * TB, page_noc(g_addr, lc[t], noc_index), TB);
+#endif
+                    }
+                }
+            }
+#else
             {
                 const uint64_t a0 = fab_page_noc(g_addr, lc[2]), a1 = fab_page_noc(g_addr, lc[3]);  // X7: NoC1 doors
                 volatile tt_l1_ptr uint32_t* na = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot + POFF - HSZ);
@@ -324,6 +357,7 @@ void kernel_main() {
 #endif
                 }
             }
+#endif  // XAG_TPP
             sent_tgt[j & 3] = noc_nonposted_writes_num_issued[noc_index];
 #ifdef AMM_OUT_POSTED
             sent_tgtp[j & 3] = noc_posted_writes_num_issued[noc_index];

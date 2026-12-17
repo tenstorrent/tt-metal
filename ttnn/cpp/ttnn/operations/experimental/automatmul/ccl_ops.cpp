@@ -1058,7 +1058,7 @@ Tensor all_gather_matmul(
             tt::tt_metal::TensorLayout(odt_t, tt::tt_metal::PageConfig(Layout::TILE), place.mc));
         if (kind == "fused") {
             ent->program = "FusedAG";
-            ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring.geo, cost::geometry(L), out_l1);
+            ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring.geo, cost::geometry(L), out_l1, w.ilv);
         } else {
             ent->program = x32 ? "tt_all_gather" : "AllGather";
         }

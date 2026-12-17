@@ -179,7 +179,7 @@ std::vector<ProgramDescriptor> die_programs(
     const auto [arr, rdy] = env.sems(s.cores);
     const std::vector<uint32_t> cnt = s.mc ? env.sems_n(s.cores, env.ring.n) : std::vector<uint32_t>{};
     const auto crs = one_each(s.cores);
-    const uint32_t slot = 64 + 2 * s.tb;
+    const uint32_t slot = (s.tpp == 2 ? 64 : 128) + s.tpp * s.tb;  // xag_common.h SLOT (GCL3: POFF 128 for TPP 4)
     CBs wcbs{cb_bf16(s.nslot * slot, crs, uint8_t(s.ring_cb), slot)};
     Sems wsems;
     for (uint32_t i = 0; i < 3; ++i) {
@@ -215,6 +215,9 @@ std::vector<ProgramDescriptor> die_programs(
                     rd.back().defines.emplace_back("XAG_NAT", "1");
                     rd.back().defines.emplace_back("XAG_RANK", std::to_string(r));
                 }
+                if (s.tpp != 2) {  // GCL3: 4-tile packets (xag_common.h XAG_TPP)
+                    rd.back().defines.emplace_back("XAG_TPP", std::to_string(s.tpp));
+                }
                 std::vector<uint32_t> a{xa, ga, arr, s.delay, rdy, opp.first, opp.second};
                 a.insert(a.end(), gate_flat.begin(), gate_flat.end());
                 wr_args.push_back(a);
@@ -235,6 +238,9 @@ std::vector<ProgramDescriptor> die_programs(
                     if (s.nat) {
                         v.back().defines.emplace_back("XAG_NAT", "1");
                         v.back().defines.emplace_back("XAG_RANK", std::to_string(r));
+                    }
+                    if (s.tpp != 2) {
+                        v.back().defines.emplace_back("XAG_TPP", std::to_string(s.tpp));
                     }
                 }
             }
@@ -414,6 +420,12 @@ Spec::Spec(
     }
 }
 
+void Spec::set_tb(uint32_t tb_, std::optional<uint32_t> tpp_) {
+    tb = tb_;
+    tpp = (mode & (4 | 4096)) ? 2 : tpp_.value_or(gather_tpp(tb, Ktl, kbw, chunks, mc));
+    segk = (ilv != 2 || uint64_t(chunks[0]) * kbw / (tpp * L) >= SEGK_MIN_PKTS) ? 0 : 1;
+}
+
 void Spec::set_group(const RingGeo& g) {
     n = g.n;
     gen = ccl::gen(g);
@@ -484,16 +496,13 @@ void check_m_chunks(const std::vector<cost2d::Chunk>& chunks, uint32_t Nbt, uint
 
 AgPlan plan_fused_ag(
     const WeightLayout& w, const cost::CostEpi& epi, uint32_t kbw, uint32_t S, const RingGeo& ring,
-    const cost::Geometry& geo, bool out_l1) {
-    Plan2DArgs a;
-    a.grid = mm_grid(&ring);
-    a.out_l1 = out_l1;  // GCL2
-    for (uint32_t d : divisors(kbw)) {
-        if (kbw % d == 0) {
-            a.ibws.push_back(d);
-        }
-    }
-    const auto p = plan_2d(w, epi, S, a);
+    const cost::Geometry& geo, bool out_l1, uint32_t ilv) {
+    // GCL3 (DESIGN.md 2.51): the plan price_ag prices the fused path with (the matmul-cheapest 2D plan or the one-chunk
+    // plan, the cheaper fused price); its split part is not needed here
+    const auto pr = price_ag(
+        w, epi, w.Kt / ring.n, kbw, ilv, S, [](uint32_t) -> cost::PlanC { throw std::runtime_error("fused plan only"); },
+        &ring, &geo, out_l1);
+    const auto& p = pr.plan;
     if (!p) {
         throw std::invalid_argument("automatmul all_gather_matmul: no 2D plan on (11, 9) with ibw | kbw");
     }
@@ -520,6 +529,7 @@ AgPlan plan_fused_ag(
         ends.push_back(at);
     }
     out.row_chunks = (ok && !ends.empty() && at == Mt && ends.size() <= 4) ? ends : std::vector<uint32_t>{Mt};
+    out.tpp = pr.tpp;  // GCL3: the gather's packet size for these row chunks (price_ag's)
     return out;
 }
 
@@ -710,9 +720,9 @@ std::vector<CclLaunch> build_fused_ag(
             Spec spec(S / 32, Ktl, L, 8, 12, 2, plan.cores, vxy, std::nullopt, WORKER_SEM_BASE, kbw, ilv,
                       plan.row_chunks);
             spec.set_group(env.ring);
-            spec.tb = io.tb;    // GCL2: the activation's pages
             spec.nat = io.nat;  // GCL2: natural G (store-and-forward only)
             spec.mc = !io.nat && mc_ok(env.ring);  // GCL: FusedAG gathers by multicast on a general group
+            spec.set_tb(io.tb, plan.tpp);  // GCL2: the activation's pages; GCL3: the plan's (priced) packet size
             spec.swap = plan.noc == 0;  // X9: sender on NoC0 = xag_wr on NCRISC, xag_rd on BRISC
             const Other o{ks, prog.cbs, sems_};
             const RingGeo& g = env.ring;
@@ -1425,8 +1435,8 @@ CclLaunch build_all_gather(
     Spec s(S / 32, K / 32, L, 8, 12, 1, {}, {}, std::array<uint32_t, 3>{0, 0, 0}, 0, kbw, kbw ? ilv : 0);
     s.swap = true;  // X7: senders on NoC0
     s.set_group(env.ring);
-    s.tb = tb;    // GCL2: the activation's pages (2-tile packets: <= 2 x 2048 B, inside the 4352 B fabric payload)
     s.nat = nat;  // GCL2: natural G (the split's matmul reads it with the natural weight)
+    s.set_tb(tb);  // GCL2: the activation's pages; GCL3: 4-tile packets where 4 tiles fit the 4352 B payload
     CclLaunch ln;
     ln.dies = die_programs(s, env, x_addr, g_addr, [](uint32_t) { return Other{}; });
     ln.slots = worker_slots(0, s, 0, 1);
