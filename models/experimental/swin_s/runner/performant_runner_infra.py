@@ -10,12 +10,11 @@ from models.experimental.swin_s.tests.pcc.test_ttnn_swin_transformer import (
     create_custom_mesh_preprocessor,
     preprocess_attn_mask,
 )
-from models.experimental.swin_s.reference.swin_transformer import SwinTransformer
 from models.experimental.swin_s.tt.tt_swin_transformer import TtSwinTransformer
 from models.common.utility_functions import divup, is_wormhole_b0
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 from ttnn.model_preprocessing import preprocess_model_parameters
-from models.experimental.swin_s.common import load_torch_model, swin_s_depths
+from models.experimental.swin_s.common import load_torch_model
 from models.demos.utils.common_demo_utils import get_mesh_mappers
 
 
@@ -43,11 +42,8 @@ class SwinSPerformanceRunnerInfra:
         self.torch_input_tensor = torch_input_tensor
         self.num_devices = self.device.get_num_devices()
         self.mesh_mapper, self.weights_mesh_mapper, self.mesh_composer = get_mesh_mappers(self.device)
-        depths = swin_s_depths()
-        torch_model = SwinTransformer(
-            patch_size=[4, 4], embed_dim=96, depths=depths, num_heads=[3, 6, 12, 24], window_size=[7, 7]
-        )
-        self.torch_model = load_torch_model(torch_model=torch_model, model_location_generator=model_location_generator)
+        self.torch_model = load_torch_model(model_location_generator=model_location_generator)
+        depths = list(self.torch_model.config.depths)
 
         self.torch_input_tensor = (
             torch.randn(
@@ -78,7 +74,7 @@ class SwinSPerformanceRunnerInfra:
             attn_mask_tuple=attn_mask_tuple,
         )
 
-        self.torch_output_tensor = self.torch_model(self.torch_input_tensor)
+        self.torch_output_tensor = self.torch_model(self.torch_input_tensor).logits
 
     def _setup_l1_sharded_input(self, device, torch_input_tensor=None, channels=3, padded_channels=16):
         if is_wormhole_b0():
