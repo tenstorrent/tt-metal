@@ -71,6 +71,8 @@ PIPELINES = {
 ARCHITECTURES = {"wh": "wormhole", "bh": "blackhole"}
 # A verification job compares with main's latest scheduled runs, looking back at most this many.
 VERIFY_LOOKBACK_RUNS = 5
+# A dispatched verification run that has not shown up this long after the round started counts as not found.
+MISSING_RUN_MINUTES = 30
 JOB_FAILED = {"failure", "timed_out", "cancelled", "startup_failure"}
 # A verification run that ended like this produced nothing to judge.
 RUN_UNVERIFIABLE = {"cancelled", "skipped", "startup_failure", "stale"}
@@ -363,6 +365,14 @@ def stale_issue_body(stale: dict, run: Run, previous: Run) -> str:
 
 def parse_time(value: str) -> dt.datetime:
     return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def iso(value: dt.datetime) -> str:
+    return value.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
 
 
 PERF_NAME = "(Runtime) Performance Tests"
@@ -1406,7 +1416,7 @@ def cmd_verify_start(args) -> int:
         gh.dispatch_pipeline(step["workflow"], branch, step["inputs"])
     runs = find_dispatched_runs(gh, plan, branch, head, since)
     server = f"https://github.com/{gh.repo}/actions/runs"
-    lines = [f"<!-- runtime-perf-autofix-verify:{head} -->"]
+    lines = [f"<!-- runtime-perf-autofix-verify:{head} -->", f"<!-- runtime-perf-autofix-dispatched:{iso(since)} -->"]
     lines += [f"<!-- runtime-perf-autofix-run:{name}:{run_id} -->" for name, run_id in runs.items()]
     lines += [
         f"Verification round {len(rounds) + 1} of {limit} for `{head[:11]}`: the runtime pipelines this change could "
@@ -1422,6 +1432,35 @@ def cmd_verify_start(args) -> int:
     ]
     gh.comment(number, "\n".join(lines) + "\n")
     return 0
+
+
+def relocate_missing_runs(gh: GitHub, comment: dict, entries: list, branch: str, head: str, dry: bool) -> list:
+    """Look again for each run verify-start did not find (id 0); record any found in the verify comment."""
+    if all(int(run_id) for _, run_id in entries):
+        return entries
+    body = comment["body"]
+    since = parse_time(
+        next(iter(markers_in(body, "runtime-perf-autofix-dispatched")), None) or comment.get("created_at") or ""
+    )
+    taken = {int(run_id) for _, run_id in entries}
+    found = []
+    for name, run_id in entries:
+        if not int(run_id):
+            runs = [
+                r
+                for r in gh.dispatched_runs(PIPELINES[name], branch, head)
+                if parse_time(r["created_at"]) >= since and r["id"] not in taken
+            ]
+            if runs:
+                run_id = str(min(runs, key=lambda r: r["created_at"])["id"])
+                taken.add(int(run_id))
+                body = body.replace(
+                    f"<!-- runtime-perf-autofix-run:{name}:0 -->", f"<!-- runtime-perf-autofix-run:{name}:{run_id} -->"
+                )
+        found.append([name, run_id])
+    if body != comment["body"] and not dry:
+        gh.edit_comment(comment["id"], body)
+    return found
 
 
 def latest_main_evaluations(gh: GitHub, cache: Path, suites) -> dict[Key, Evaluation]:
@@ -1466,7 +1505,14 @@ def cmd_verify_collect(args) -> int:
     if any(head in markers_in(c["body"], "runtime-perf-autofix-judged") for c in bot_comments):
         write_summary(f"`{head[:11]}` on #{pr['number']} is already judged.")
         return 0
-    entries = [value.split(":", 1) for value in markers_in(started[-1]["body"], "runtime-perf-autofix-run")]
+    verify_comment = started[-1]
+    entries = [value.split(":", 1) for value in markers_in(verify_comment["body"], "runtime-perf-autofix-run")]
+    entries = relocate_missing_runs(gh, verify_comment, entries, pr["headRefName"], head, dry)
+    missing = [name for name, run_id in entries if not int(run_id)]
+    age = now() - parse_time(verify_comment.get("created_at") or "1970-01-01T00:00:00Z")
+    if missing and age < dt.timedelta(minutes=MISSING_RUN_MINUTES):
+        write_summary(f"Waiting for the {', '.join(missing)} run of `{head[:11]}` to show up before judging.")
+        return 0
     runs = [(name, gh.run_raw(int(run_id)) if int(run_id) else None) for name, run_id in entries]
     waiting = [name for name, run in runs if run and run.get("status") != "completed"]
     if waiting:

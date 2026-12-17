@@ -152,8 +152,9 @@ jobs:
           echo "/.autofix-input/" >> .git/info/exclude
           jq -r .body "$RUNNER_TEMP/issue.json" > "$INPUT_DIR/issue.md"
           git fetch --no-tags --depth=2 origin "$CULPRIT"
-          git show --no-color --format=fuller --stat --patch "$CULPRIT" | head -c 400000 > "$INPUT_DIR/culprit.diff"
-          read -r suite environment < <(sed -n 's/^<!-- runtime-perf:\([^:]*\):\([^ ]*\) -->$/\1 \2/p' "$INPUT_DIR/issue.md" | head -n 1)
+          git show --no-color --format=fuller --stat --patch "$CULPRIT" > "$RUNNER_TEMP/culprit.full"
+          head -c 400000 "$RUNNER_TEMP/culprit.full" > "$INPUT_DIR/culprit.diff"
+          read -r suite environment < <(sed -n 's/^<!-- runtime-perf:\([^:]*\):\([^ ]*\) -->$/\1 \2/p' "$INPUT_DIR/issue.md" | awk 'NR == 1')
           skills="https://raw.githubusercontent.com/tenstorrent/skills/${TT_SKILLS_SHA}/plugins/tt-autodebug/skills"
           curl -fsSL --max-time 30 "$skills/autodebug/references/AUTODEBUG_PROMPT.md" -o "$RUNNER_TEMP/autodebug.md"
           curl -fsSL --max-time 30 "$skills/autofix/SKILL.md" -o "$RUNNER_TEMP/autofix.md"
@@ -344,7 +345,8 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/clean.sh" <<'EOF'
           clean() {
-            jq -r ".$1 // \"\"" "$POST_DIR/decision.json" | head -c "$2" |
+            jq -r ".$1 // \"\"" "$POST_DIR/decision.json" > "$RUNNER_TEMP/field.txt"
+            head -c "$2" "$RUNNER_TEMP/field.txt" |
               sed -e 's/<!--/\&lt;!--/g' -e 's/@\([A-Za-z0-9]\)/@\&#8203;\1/g'
           }
           EOF
@@ -395,12 +397,16 @@ jobs:
             echo "changed=refused" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git diff --cached --summary | grep -qE 'mode (120000|160000)'; then
+          # Written to files first: grep -q exits at the first match, and a git diff still writing into the
+          # pipe would die of SIGPIPE and fail the pipeline, skipping the refusal exactly when it should apply.
+          git diff --cached --summary > "$RUNNER_TEMP/summary.txt"
+          git diff --cached > "$RUNNER_TEMP/staged.diff"
+          if grep -qE 'mode (120000|160000)' "$RUNNER_TEMP/summary.txt"; then
             echo "reason=it adds a symbolic link or a submodule change" >> "$GITHUB_OUTPUT"
             echo "changed=refused" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git diff --cached | grep -qE '(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-ant-[A-Za-z0-9_-]{20,})'; then
+          if grep -qE '(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-ant-[A-Za-z0-9_-]{20,})' "$RUNNER_TEMP/staged.diff"; then
             echo "reason=it looks like it holds a credential" >> "$GITHUB_OUTPUT"
             echo "changed=refused" >> "$GITHUB_OUTPUT"
             exit 0
@@ -449,7 +455,7 @@ jobs:
           . "$RUNNER_TEMP/clean.sh"
           d="$POST_DIR/decision.json"
           decision=$(jq -r .decision "$d")
-          title=$(clean title 200 | tr -d '\r' | head -n 1 | cut -c 1-100)
+          title=$(clean title 200 | tr -d '\r' | awk 'NR == 1' | cut -c 1-100)
           if [ "$decision" = "revert" ]; then title="Revert \"$(jq -r .culprit_subject "$d")\""; fi
           title="[autofix · needs human review] ${title}"
           suite=$(jq -r .suite "$d") environment=$(jq -r .environment "$d")

@@ -10,6 +10,7 @@ Run with: python3 -m pytest --noconftest .github/scripts/test_runtime_perf_watch
 import argparse
 import datetime as dt
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -848,6 +849,48 @@ def test_collect_dry_run_writes_nothing(monkeypatch, tmp_path):
     assert fake.writes == []
 
 
+def missing_run_fake(minutes_ago, found):
+    """A round whose unit run verify-start did not find; `found` is what a new lookup returns."""
+    started = watch.now() - dt.timedelta(minutes=minutes_ago)
+    body = (
+        f"<!-- runtime-perf-autofix-verify:{HEAD} -->\n<!-- runtime-perf-autofix-dispatched:{watch.iso(started)} -->\n"
+        "<!-- runtime-perf-autofix-run:unit:0 -->\n"
+    )
+    comment = {"id": 1, "user": BOT, "body": body, "created_at": watch.iso(started + dt.timedelta(minutes=5))}
+    fake = VerifyGitHub([], {21: [job("a", "success")], 900: [job("a", "success")]}, [[job("a", "success")]], [comment])
+    fake.dispatched_runs = lambda workflow, branch, sha: [
+        {"id": run_id, "created_at": watch.iso(started + dt.timedelta(minutes=offset))} for run_id, offset in found
+    ]
+    return fake
+
+
+def test_collect_finds_a_run_that_showed_up_late_and_records_it(monkeypatch, tmp_path):
+    # Run 20 was created before this round was dispatched, so it belongs to an earlier round.
+    fake = missing_run_fake(10, found=[(20, -3), (21, 7)])
+    fake.runs_state = {21: ("completed", "success")}
+    collect(monkeypatch, tmp_path, fake)
+    edit = fake.writes[0]
+    assert edit[:2] == ("edit_comment", 1) and "<!-- runtime-perf-autofix-run:unit:21 -->" in edit[2]
+    assert "ready" in [w[0] for w in fake.writes]
+
+
+def test_collect_waits_for_a_late_run_that_is_still_running(monkeypatch, tmp_path):
+    fake = missing_run_fake(10, found=[(21, 7)])
+    fake.runs_state = {21: ("in_progress", None)}
+    assert "Waiting for unit" in collect(monkeypatch, tmp_path, fake)
+    assert [w[0] for w in fake.writes] == ["edit_comment"]
+
+
+def test_collect_waits_for_a_missing_run_for_thirty_minutes_then_blocks(monkeypatch, tmp_path):
+    fake = missing_run_fake(10, found=[])
+    assert "to show up" in collect(monkeypatch, tmp_path, fake) and fake.writes == []
+    fake = missing_run_fake(40, found=[])
+    collect(monkeypatch, tmp_path, fake)
+    assert "ready" not in [w[0] for w in fake.writes]
+    assert ("set_labels", 5, ["autofix:needs-human"], ["autofix:verified"]) in fake.writes
+    assert "the run was not found" in [w for w in fake.writes if w[0] == "comment" and w[1] == 11][0][2]
+
+
 def test_verify_start_stops_at_the_round_limit(monkeypatch, tmp_path):
     comments = [{"id": i, "user": BOT, "body": f"<!-- runtime-perf-autofix-verify:{i:040x} -->"} for i in range(3)]
     fake = VerifyGitHub([], {}, [], comments=comments)
@@ -885,6 +928,30 @@ def test_verify_start_dispatches_the_plan_and_records_the_runs(monkeypatch, tmp_
     body = [w for w in fake.writes if w[0] == "comment"][0][2]
     assert watch.markers_in(body, "runtime-perf-autofix-verify") == [HEAD]
     assert watch.markers_in(body, "runtime-perf-autofix-run") == ["perf:77"]
+
+
+# ---------------------------------------------------------------- workflow lint
+
+AUTOFIX_WORKFLOWS = ["runtime-perf-watch.yaml", "runtime-perf-autofix-agent.yaml", "runtime-perf-autofix-verify.yaml"]
+
+
+def run_blocks(workflow):
+    import yaml
+
+    data = yaml.safe_load((watch.REPO_ROOT / ".github" / "workflows" / workflow).read_text())
+    return [
+        (name, step.get("name", ""), step["run"])
+        for name, job_ in data["jobs"].items()
+        for step in job_.get("steps", [])
+        if "run" in step
+    ]
+
+
+@pytest.mark.parametrize("workflow", AUTOFIX_WORKFLOWS)
+def test_no_check_pipes_into_a_command_that_exits_early(workflow):
+    # Under pipefail, `producer | grep -q` or `producer | head` can fail with SIGPIPE when the reader stops early.
+    for job_name, step, script in run_blocks(workflow):
+        assert not re.search(r"\|\s*(grep\s+-[A-Za-z]*q|head\b)", script), (job_name, step)
 
 
 # ---------------------------------------------------------------- pr-* labels
