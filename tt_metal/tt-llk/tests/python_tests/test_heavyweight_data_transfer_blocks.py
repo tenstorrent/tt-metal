@@ -896,6 +896,9 @@ def test_a_derived_integer_dest_is_checked_like_an_explicit_one(
         (DataFormat.UInt8, True, DataFormat.Int32),
         (DataFormat.Int16, False, DataFormat.Int16),
         (DataFormat.Int32, True, DataFormat.Int32),
+        # Int4 lands as Int8 in the src register, so Dest follows Int8.
+        (DataFormat.Int4, False, DataFormat.Int8),
+        (DataFormat.Int4, True, DataFormat.Int32),
     ],
     ids=lambda v: getattr(v, "name", str(v)),
 )

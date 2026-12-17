@@ -240,7 +240,7 @@ hardware does.
 
 | Input | `dest_acc=False` | `dest_acc=True` |
 |---|---|---|
-| integer | the input format | `Int32` |
+| integer | the src format it lands in, which is the input format except `Int8` for `Int4` | `Int32` |
 | float | the 16-bit member of the src family, so `Float16` if the src is `Float16` and `Float16_b` otherwise | `Float32` |
 | `Float32` and `Tf32` | **Raises.** The input alone does not decide the family. The device picks `Float16` or `Float16_b` from the *output* format (`infer_unpack_out`), and the two clip differently. Pass the `dest_format` the harness configured, or enable `dest_acc`. | `Float32` |
 

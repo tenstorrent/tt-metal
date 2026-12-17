@@ -959,19 +959,23 @@ def test_mxfp4_2x_refuses_what_the_2x_path_cannot_run():
         golden.run(tiny_images, DataFormat.MxFp4, DataFormat.Float16, layout=tiny)
 
 
+@pytest.mark.parametrize("int4_operand", [0, 1], ids=["Int4_A", "Int4_B"])
 @pytest.mark.parametrize("hint", [None, DataFormat.Int8_2x])
-def test_an_int8_by_int4_matmul_is_the_exact_integer_matmul(hint):
-    """Int8 activations by Int4 weights. Int4 widens to Int8 in the unpacker,
-    so the product is exact in Int32, with or without the 2x register format."""
+def test_an_int8_by_int4_matmul_is_the_exact_integer_matmul(hint, int4_operand):
+    """Int8 by Int4, with Int4 on either side. Int4 widens to Int8 in the
+    unpacker, so the product is exact in Int32, with or without the 2x register
+    format. Operand 0 decides Dest, so Int4 there must drive it as Int8."""
     torch.manual_seed(0)
     rt, ct, kt = 2, 3, 2
     layout = MatmulLayout(rt_dim=rt, ct_dim=ct, kt_dim=kt)
-    a = torch.randint(-127, 128, (rt * 32, kt * 32)).float()
-    b = torch.randint(-7, 8, (kt * 32, ct * 32)).float()
+    formats = [DataFormat.Int8, DataFormat.Int8]
+    formats[int4_operand] = DataFormat.Int4
+    a_max, b_max = (7 if fmt is DataFormat.Int4 else 127 for fmt in formats)
+    a = torch.randint(-a_max, a_max + 1, (rt * 32, kt * 32)).float()
+    b = torch.randint(-b_max, b_max + 1, (kt * 32, ct * 32)).float()
     golden = get_golden(
         MatmulSpec(MathFidelity.LoFi, register_format_hint=hint), QUASAR
     )
-    formats = [DataFormat.Int8, DataFormat.Int4]
     images = golden.pack_stimuli(
         [_tilize_grid(a), _tilize_grid(b)], formats, layout=layout
     )
