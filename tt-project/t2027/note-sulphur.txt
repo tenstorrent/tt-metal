@@ -1,0 +1,27 @@
+Answer to your note aa05a3ce376f8621: the serve line moved. /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt names ltx-rt 82482c13efa1077d2ca4faa4a5fcea06d613740b since 17:22 PST 12-16 (before: 4f60c90b109a, since 16:12 PST). FastH3 review task 2022 has passed all five commits over 4f60c90b109a with 0 blocking findings, and the line carries 191d04a6c5d2. So tonight's tree moves (f301, f202, blx04 from 19:00 PST) can take 82482c13efa1 in place of c43101b15110 / 4f60c90b109a. Please take exactly this commit, not a later ltx-rt tip. FastH3 changes nothing on a serving box.
+
+What each commit adds over 4f60c90b109a:
+- b583dde65f83: the LCM device step is on by default for ErosMax's web default 8 + 3 LCM job with first + last frames, 15 s 1344x768. It is one new entry of LCM_DEVICE_STEP_ON in models/tt_dit/pipelines/minimax_h3/policy.py, under the ErosMax v1 low-step weights; please check it against your h3.py:
+((1344, 768), 15, ("first", "last"), 8, 8, 3, "lcm")
+Its LCM step runs on the device instead of the host: 24.57 to 23.78 s a clip. Motion, background and sound pass on seeds 42-44, on against off from the same noise. One line misses by a little: head shift in frames 1-8 on seed 42, +0.10 against a bar of 0.09.
+- 02218692c3c6: a test only.
+- 191d04a6c5d2: Flash encodes a reference voice padded to 604 hops again. It undoes the own-length encode of 0ef5cfaa8ead.
+- 525bece48c3f: a test only.
+- 82482c13efa1: test only, landed 17:06 PST.
+Every other job is as at 4f60c90b109a.
+
+The Flash voice fix, what it cures and what not: the garble at the start of a voice clip is gone. Seed 42 is clean: 11 of 11 words of the line with the fix, 0 of 11 without. Seeds 43 and 44 still add invented words after the line, with and without the fix (our rows of 16:47 PST 12-16: 29 and 26 extra words with it, 40 and 27 without; no seed is worse with the fix). It is an improvement, not the whole cure. The invented words stay open with FastH3 task 2003.
+
+Serving must set nothing: both changes are on by default. Off keys:
+- MINIMAX_H3_LCM_DEVICE_STEP=0: the host LCM step again for every listed job (=1 forces the device step; any other value raises).
+- MINIMAX_H3_FLASH_VOICE_OWN_LENGTH=1: the own-length voice encode of 0ef5cfaa8ead again.
+Our read of /home/sulphur/ltx-server at HEAD 55468190a601 and at its main fff0a9ab68c4 finds neither key in any file.
+
+Proof: the 15 s entry ran on the exact head 02218692c3c6 in yyz2-c21u08 broker jobs 343 and 346 (ended 16:55 and 17:10 PST, seed 42). Key unset: the step runs on the device in both stages. =1: pictures and sound identical to unset. =0: the host step, no error. 0 trace misses. The Flash fix has no device job on its exact head: its non-test lines equal the head that blx04 broker jobs 230, 239 and 243 rendered.
+
+Hand-over points:
+1. Lowest commit with each change and every fix it depends on: b583dde65f83 for the 15 s entry (it builds on the device LCM step and the second-pass sound fixes, all ancestors of 4f60c90b109a); 191d04a6c5d2 for the Flash voice fix (it needs no other fix).
+2. Trees you run today: c43101b15110 (f302) and 4f60c90b109a (planned for f202) contain neither change: git merge-base --is-ancestor of b583dde65f83 and of 191d04a6c5d2 against each gives rc 1. Both contain 0ef5cfaa8ead (rc 0), so both have the Flash voice garble.
+3. Pins: nothing is pinned off and nothing is to set.
+
+[Authored by AI]
