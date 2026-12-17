@@ -69,3 +69,14 @@ Next step (the wake), in order:
 6. `ttp obligation receipt o1112 "<ROWS.md commit, note id>"` (due 21:00 PST 12-16).
 7. `tp-commit --check`; result.json: done, `message` for the chat (verdict, rows of both forms, PST, links, no AI tag),
    `cells` text-s42..44 and voice-s42..44, artifacts (ROWS.md, wav folder, lane job 373, blx04 job id, note id), `no_push`.
+
+## State 19:35 PST 12-16 (run 8265, woken by the coordinator's ledger update; handed off `waiting` again)
+- Update done: machine change 11265 (blx04 data folder /home/smarton/fasth3/data/t2037, undo `rm -rf`, ends 12-23 08:00 PST);
+  /tmp/t2037-rows-text.md and .err removed. No other file of this task lies outside the task folder, the data folder,
+  /home/smarton/fasth3/private/audio-flash/t2037-cue and the lane / reader folders of entries 11254 and 11259.
+- metrics2037.py here is a copy of the metric script the collect step calls (/tmp/t2003x/m.py, task 2003's: clipped samples,
+  LUFS), kept so the rows can be redone if /tmp is cleaned. If the collect step fails on a missing /tmp/t2003x/m.py, run
+  metrics2037.py by hand the same way (see collect-voice2037.sh line with `$M`).
+- Both detached jobs of run 8241 still run (pids 3663986 chain, 718955 collect); the chain submits at 19:45 PST.
+  Expected: clips and rows-all.md about 20:00 PST, at the latest 20:25 PST (3 tries only after exit 7).
+- Next step unchanged: the 7 steps of 'State 19:22 PST 12-16' above. Hand-off also: `tp-commit --check`, no /tmp scratch left.
