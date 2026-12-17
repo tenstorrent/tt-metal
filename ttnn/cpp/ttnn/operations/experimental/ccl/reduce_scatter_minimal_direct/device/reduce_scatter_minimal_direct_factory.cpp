@@ -21,6 +21,7 @@ using namespace ::ttnn::ccl;
 namespace {
 constexpr uint32_t direct_cb_send_id = tt::CBIndex::c_0;    // local input slices queued for the fabric
 constexpr uint32_t direct_cb_reduce_id = tt::CBIndex::c_1;  // num_devices blocks per chunk (own + arrivals)
+constexpr uint32_t direct_cb_invocation_id = tt::CBIndex::c_2;  // the reader's invocation count, for the reducer
 constexpr uint32_t direct_cb_out_id = tt::CBIndex::c_16;    // reduced result (compute -> writer)
 }  // namespace
 
@@ -199,16 +200,15 @@ tt::tt_metal::WorkloadDescriptor ReduceScatterMinimalDirectProgramFactory::creat
     }
     ttsl::SmallVector<tt::tt_metal::SubDeviceId> subdevices = {subdevice_id};
 
-    // One arrival counter per SOURCE device (so every counter has exactly one sender -- an absolute wait on
-    // it can never be satisfied by a different device that raced ahead), plus the reader's and writer's
-    // private invocation counters. Allocate in L1_SMALL when available.
+    // One arrival counter per invocation parity (a device can run at most one invocation ahead, so it counts
+    // into the other one), plus the reader's and writer's private invocation counters. Allocate in L1_SMALL
+    // when available.
     // Parked on the descriptor's `semaphores` slot, which keeps them alive for the cached workload's
-    // lifetime -- the kernels take their addresses as runtime args. Order is the contract in
-    // SemaphoreIndex: arrivals [0..N-1], then reader_gen, writer_gen, compute_gen, init_sync.
+    // lifetime -- the kernels take their addresses as runtime args. Order is the contract in SemaphoreIndex.
     const auto sem_buffer_type = ttnn::ccl::prefer_l1_small_buffer_type(*mesh_device);
     auto& sems = workload_descriptor.semaphores;
-    sems.reserve(SemaphoreIndex::count(operation_attributes.num_devices));
-    for (size_t s = 0; s < SemaphoreIndex::count(operation_attributes.num_devices); ++s) {
+    sems.reserve(SemaphoreIndex::count);
+    for (size_t s = 0; s < SemaphoreIndex::count; ++s) {
         sems.push_back(
             ttnn::global_semaphore::create_global_semaphore(mesh_device, available_cores, 0, sem_buffer_type));
     }
@@ -329,6 +329,17 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
                 .buffer_index = static_cast<uint8_t>(cb_id), .data_format = df, .page_size = cb_page_size}}},
         });
     }
+    // One word: the reducer reads it with read_tile_value and never unpacks it.
+    const uint32_t invocation_page_size =
+        tt::tt_metal::experimental::get_device_properties(*mesh_device).node_local_mem_alignment();
+    desc.cbs.push_back(tt::tt_metal::CBDescriptor{
+        .total_size = invocation_page_size,
+        .core_ranges = worker_core_range,
+        .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
+            .buffer_index = static_cast<uint8_t>(direct_cb_invocation_id),
+            .data_format = tt::DataFormat::UInt32,
+            .page_size = invocation_page_size}}},
+    });
 
     if (arrivals_in_cb) {
         TT_FATAL(
@@ -362,7 +373,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         direct_cb_send_id,
         direct_cb_reduce_id,
         (uint32_t)arrivals_in_cb,
-        parity_stride_tiles};
+        parity_stride_tiles,
+        direct_cb_invocation_id};
     tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_ct_args);  // tiled
     tt::tt_metal::TensorAccessorArgs(staging.mesh_tensor()).append_to(reader_ct_args);       // chunk-paged
 
@@ -382,7 +394,12 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
     tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_ct_args);  // tiled
 
     std::vector<uint32_t> compute_ct_args = {
-        tile_granularity, num_devices, direct_cb_reduce_id, direct_cb_out_id, parity_stride_tiles};
+        tile_granularity,
+        num_devices,
+        direct_cb_reduce_id,
+        direct_cb_out_id,
+        parity_stride_tiles,
+        direct_cb_invocation_id};
 
     constexpr const char* kernel_dir =
         "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_direct/device/kernels/";
@@ -540,11 +557,21 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
 
     // --- Runtime args ---
     const auto sender_fabric_node_id = mesh_device->get_fabric_node_id(sender_device_coord);
-    const auto& reader_gen_sem = sems[SemaphoreIndex::reader_gen(num_devices)];
-    const auto& writer_gen_sem = sems[SemaphoreIndex::writer_gen(num_devices)];
-    const auto& compute_gen_sem = sems[SemaphoreIndex::compute_gen(num_devices)];
-    const auto& init_sync_sem = sems[SemaphoreIndex::init_sync(num_devices)];
-    const auto& arrival_sems = sems;  // indexed by SOURCE device: SemaphoreIndex::arrival_base + s
+    const auto& reader_gen_sem = sems[SemaphoreIndex::reader_gen];
+    const auto& writer_gen_sem = sems[SemaphoreIndex::writer_gen];
+    const auto& init_sync_sem = sems[SemaphoreIndex::init_sync];
+    const uint32_t arrival_even_address = sems[SemaphoreIndex::arrival_even].address();
+    const uint32_t arrival_odd_address = sems[SemaphoreIndex::arrival_odd].address();
+    // On the aliased path a sender writes into the mirror core's staging shard, which has the same shard id.
+    std::vector<uint32_t> staging_shard_ids(num_links, 0u);
+    if (arrivals_in_cb) {
+        const auto& staging_shard_cores = staging.buffer()->buffer_distribution_spec()->cores();
+        for (uint32_t link = 0; link < num_links; ++link) {
+            const auto it = std::find(staging_shard_cores.begin(), staging_shard_cores.end(), worker_cores_vec[link]);
+            TT_FATAL(it != staging_shard_cores.end(), "worker core {} holds no staging shard", worker_cores_vec[link]);
+            staging_shard_ids[link] = static_cast<uint32_t>(std::distance(staging_shard_cores.begin(), it));
+        }
+    }
 
     for (uint32_t link = 0; link < num_links; ++link) {
         const CoreCoord core = worker_cores_vec[link];
@@ -563,12 +590,9 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
             chunk_count,
             tile_start,
             tile_count,
-            reader_gen_sem.address()};
-        for (uint32_t s = 0; s < num_devices; ++s) {
-            if (s != device_idx) {
-                reader_rt.push_back(arrival_sems[SemaphoreIndex::arrival_base + s].address());
-            }
-        }
+            reader_gen_sem.address(),
+            arrival_even_address,
+            arrival_odd_address};
         for (const auto& d : dests) {
             reader_rt.push_back(d.slice);
         }
@@ -581,8 +605,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         }
         desc.kernels[reader_kernel_id].emplace_runtime_args(core, reader_rt_args);
 
-        const std::vector<uint32_t> compute_rt = {chunk_count, tile_count, compute_gen_sem.address()};
-        desc.kernels[compute_kernel_id].emplace_runtime_args(core, {compute_rt[0], compute_rt[1], compute_rt[2]});
+        desc.kernels[compute_kernel_id].emplace_runtime_args(core, {chunk_count, tile_count});
 
         std::vector<uint32_t> writer_rt = {
             0u,  // staging base address -- replaced by a Buffer* binding below
@@ -593,10 +616,12 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
             tile_start,
             tile_count,
             writer_gen_sem.address(),
-            // our source slot's counter, same address on every peer
-            arrival_sems[SemaphoreIndex::arrival_base + device_idx].address(),
+            // the arrival counters, same addresses on every peer
+            arrival_even_address,
+            arrival_odd_address,
             (uint32_t)peer_core.x,
             (uint32_t)peer_core.y,
+            staging_shard_ids[link],
             num_connections,
             init_sync_sem.address(),  // same address on every peer's mirror core
             mcast_range[0],
