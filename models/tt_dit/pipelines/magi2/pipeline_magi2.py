@@ -486,7 +486,8 @@ class Magi2Pipeline:
         latent = torch.zeros(1, c.z_dim, t_len, h, w)
         # 8192 (prompts past 4,096 tokens) is left out for now: its warm step ran out of DRAM with every model
         # resident (job 289102, 4.0 GiB largest free block); such a prompt builds its refiner programs on its call
-        buckets = [b for b in TEXT_BUCKETS if b <= min(text_slots(c.text_max_length), self.refiner_config.warm_max_rows)]
+        top = min(text_slots(c.text_max_length), self.refiner_config.warm_max_rows)
+        buckets = [b for b in TEXT_BUCKETS if b <= top]
         for rows in buckets:
             self.refine(latent, torch.zeros(rows, self.null_text.shape[-1], dtype=torch.bfloat16), self.null_text,
                         seed=0, steps=1)  # fmt: skip
