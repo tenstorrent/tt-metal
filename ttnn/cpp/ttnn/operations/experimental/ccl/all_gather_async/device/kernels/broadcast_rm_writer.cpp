@@ -4,7 +4,8 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/core_local_mem.h"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
@@ -17,6 +18,7 @@
 #include <array>
 #include <type_traits>
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 using address_t = uint32_t;
 using namespace tt::tt_fabric::linear::experimental;
@@ -25,18 +27,15 @@ using namespace tt::tt_fabric::linear::experimental;
 // COMPILE TIME ARGS
 ///////////////////////////////////////////////////
 
-constexpr uint32_t cb0_id = get_compile_time_arg_val(0);
-constexpr uint32_t cb_page_size = get_compile_time_arg_val(1);
-constexpr uint32_t out_page_size = get_compile_time_arg_val(2);
-constexpr uint32_t packet_size = get_compile_time_arg_val(3);
-constexpr uint32_t num_targets_forward_direction = get_compile_time_arg_val(4);
-constexpr uint32_t num_targets_backward_direction = get_compile_time_arg_val(5);
-constexpr uint32_t start_distance_in_hops_forward = get_compile_time_arg_val(6);
-constexpr uint32_t range_hops_forward = get_compile_time_arg_val(7);
-constexpr uint32_t start_distance_in_hops_backward = get_compile_time_arg_val(8);
-constexpr uint32_t range_hops_backward = get_compile_time_arg_val(9);
-
-inline constexpr uint32_t sharded_args_start_idx = 10;
+constexpr uint32_t cb_page_size = get_arg(args::cb_page_size);
+constexpr uint32_t out_page_size = get_arg(args::out_page_size);
+constexpr uint32_t packet_size = get_arg(args::packet_size);
+constexpr uint32_t num_targets_forward_direction = get_arg(args::num_targets_forward_direction);
+constexpr uint32_t num_targets_backward_direction = get_arg(args::num_targets_backward_direction);
+constexpr uint32_t start_distance_in_hops_forward = get_arg(args::start_distance_in_hops_forward);
+constexpr uint32_t range_hops_forward = get_arg(args::range_hops_forward);
+constexpr uint32_t start_distance_in_hops_backward = get_arg(args::start_distance_in_hops_backward);
+constexpr uint32_t range_hops_backward = get_arg(args::range_hops_backward);
 
 constexpr uint32_t num_out_pages_per_packet = packet_size / out_page_size;
 constexpr uint32_t outputs_per_cb_page = cb_page_size / out_page_size;
@@ -148,29 +147,24 @@ void kernel_main() {
     // ARGS
     ///////////////////////////////////////////////////
 
-    size_t arg_idx = 0;
-    // Load the input tensor spec
-    address_t tensor_address0 = get_arg_val<address_t>(arg_idx++);
-    const address_t out_ready_sem_bank_addr = get_arg_val<uint32_t>(arg_idx++);
-    size_t barrier_sem = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t output_page_id_start = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t output_page_id_end = get_arg_val<uint32_t>(arg_idx++);
-    bool wait_output_semaphore = get_arg_val<uint32_t>(arg_idx++);
-    bool reset_global_semaphore = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t out_ready_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t out_ready_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t out_ready_sem_wait_value = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t barrier_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t barrier_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_connections = get_arg_val<uint32_t>(arg_idx++);
-    size_t arg_for_fab = arg_idx;
+    const address_t out_ready_sem_bank_addr = GlobalSemaphore(global_sem::out_ready).address();
+    size_t barrier_sem = GlobalSemaphore(global_sem::barrier).address();
+    uint32_t output_page_id_start = get_arg(args::output_page_id_start);
+    uint32_t output_page_id_end = get_arg(args::output_page_id_end);
+    bool wait_output_semaphore = get_arg(args::wait_output_semaphore);
+    bool reset_global_semaphore = get_arg(args::reset_global_semaphore);
+    const uint8_t out_ready_sem_noc0_x = get_arg(args::out_ready_sem_noc0_x);
+    const uint8_t out_ready_sem_noc0_y = get_arg(args::out_ready_sem_noc0_y);
+    uint32_t out_ready_sem_wait_value = get_arg(args::out_ready_sem_wait_value);
+    const uint8_t barrier_sem_noc0_x = get_arg(args::barrier_sem_noc0_x);
+    const uint8_t barrier_sem_noc0_y = get_arg(args::barrier_sem_noc0_y);
+    const uint32_t num_connections = get_arg(args::num_connections);
 
     auto sem_route_id = PacketHeaderPool::allocate_header_n(num_connections);
-    constexpr auto tensor0_args = TensorAccessorArgs<sharded_args_start_idx>();
-    auto tensor0_addrgen = TensorAccessor(tensor0_args, tensor_address0);
+    auto tensor0_addrgen = TensorAccessor(tensor::output);
 
     tt::tt_fabric::RoutingPlaneConnectionManager fabric_connection;
-    open_connections(fabric_connection, num_connections, arg_for_fab);
+    open_connections(fabric_connection, fabric::routes);
 
     std::array starts = {
         static_cast<uint8_t>(start_distance_in_hops_forward), static_cast<uint8_t>(start_distance_in_hops_backward)};
@@ -197,7 +191,7 @@ void kernel_main() {
         tt::tt_fabric::NocUnicastAtomicIncCommandHeader{barrier_sem_noc_addr_in_pkt, 0});
 
     Noc noc_obj;
-    CircularBuffer cb0(cb0_id);
+    DataflowBuffer dfb0(dfb::in0);
 
     uint32_t num_total_targets = num_targets_forward_direction + num_targets_backward_direction;
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), num_total_targets);
@@ -209,8 +203,8 @@ void kernel_main() {
     FabricWriter writer(fabric_connection, starts, ranges, num_connections);
 
     for (uint32_t page_id = output_page_id_start; page_id < output_page_id_end;) {
-        cb0.wait_front(1);
-        auto l1_read_addr = cb0.get_read_ptr();
+        dfb0.wait_front(1);
+        auto l1_read_addr = dfb0.get_read_ptr();
 
         for (uint32_t output = 0u; output < outputs_per_cb_page; output++) {
             if (page_id + output >= output_page_id_end) [[unlikely]] {
@@ -230,7 +224,7 @@ void kernel_main() {
         page_id += outputs_per_cb_page;
 
         noc_obj.async_writes_flushed();
-        cb0.pop_front(1);
+        dfb0.pop_front(1);
     }
 
     // 2. mcast output ready semaphore
