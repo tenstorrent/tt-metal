@@ -130,18 +130,21 @@ D2H and indices records keep their sizes.
 
 ## Integration steps
 
-1. **Encoder.** Port the vision tower and projector to ttnn, checked module by module against the Hugging Face
-   reference with seeded random weights, then whole against the checkpoint. Output: bf16 `[N, hidden]` rows, where
-   `hidden` is the language model's embedding width. Copy from `TtMiniMaxM3VisionEncoder`
-   (`models/demos/minimax_m3/multimodal/encoder.py`: `from_weights_path`, `forward`, `read_embeddings`) for a
-   one-chip encoder, or `TT_MoonViT_Vision_Model` (`models/experimental/kimi_k3_moonvit_v2/tt/vision_model.py`, with
-   `tt/trace.py` and `tt/device_input.py`) for a multi-chip encoder that pads every item to one shape and replays one
-   trace.
-2. **Preprocess.** Match the processor bit for bit: resize rule, interpolation, padding, size limits and what the
-   model does with non-RGB input. Put the size limits in `prepare_image` so an item the encoder cannot take is a
-   400, not a failed encode. Copy `KimiK3Media.prepare_image` and `resize_image`
+1. **Encoder.** Port the model's media encoder (for an image, the vision tower and projector) to ttnn, checked
+   module by module against the Hugging Face reference with seeded random weights, then whole against the
+   checkpoint. Output: bf16 `[N, hidden]` rows, where `hidden` is the language model's embedding width. Copy from
+   `TtMiniMaxM3VisionEncoder` (`models/demos/minimax_m3/multimodal/encoder.py`: `from_weights_path`, `forward`,
+   `read_embeddings`) for a one-chip encoder, or `TT_MoonViT_Vision_Model`
+   (`models/experimental/kimi_k3_moonvit_v2/tt/vision_model.py`, with `tt/trace.py` and `tt/device_input.py`) for a
+   multi-chip encoder that pads every item to one shape and replays one trace.
+2. **Preprocess.** For each media kind the model takes, match the Hugging Face processor bit for bit, size limits
+   included. Put the limits in the kind's prepare method (`prepare_image` for an image) so an item the encoder cannot
+   take is a 400, not a failed encode. Keep the item in the compact form the source arrives in and leave the float
+   work (normalization, patchify) to `encode`, so the item stays small. For an image, matching the processor means
+   the resize rule, interpolation, padding and what the model does with non-RGB input, and the item holds uint8
+   pixels: copy `KimiK3Media.prepare_image` and `resize_image`
    (`models/experimental/kimi_k3_moonvit_v2/tt/image_prep.py`), which resize the image in its own mode as the
-   processor does. Keep normalization and patchify in `encode` so the item stays small uint8.
+   processor does.
 3. **Expansion.** Reproduce the processor's prompt for one multimedia item and return it as runs with one placeholder
    block. The frontend renders one placeholder token per item, and `expansion` returns everything that replaces it,
    the processor's markers included. If that prompt depends on the item (Kimi states an image's width and height),
