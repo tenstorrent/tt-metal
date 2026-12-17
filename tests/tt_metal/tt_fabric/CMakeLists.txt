@@ -48,6 +48,114 @@ set_target_properties(
             ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
 )
 
+# The fabric visualizer's common code's tests. The code they test is its own libraries, so they link no tt_metal and
+# skip the shared test PCH.
+add_executable(fabric_visualizer_common_unit_tests ${FABRIC_VISUALIZER_COMMON_UNIT_TESTS_SRC})
+
+target_link_libraries(
+    fabric_visualizer_common_unit_tests
+    PRIVATE
+        fabric_visualizer_common
+        gmock_main
+)
+
+set_target_properties(
+    fabric_visualizer_common_unit_tests
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
+)
+
+# Fabric capture's device-free tests. test_common_libs gives them tt_metal's include directories, which the manifest's
+# model headers need.
+add_executable(fabric_capture_unit_tests ${FABRIC_CAPTURE_UNIT_TESTS_SRC})
+
+target_link_libraries(
+    fabric_capture_unit_tests
+    PRIVATE
+        fabric_capture_core
+        test_common_libs
+)
+
+set_target_properties(
+    fabric_capture_unit_tests
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
+)
+
+# Fabric decode's device-free tests. Like capture's, they take tt_metal's include directories from test_common_libs.
+add_executable(fabric_decode_unit_tests ${FABRIC_DECODE_UNIT_TESTS_SRC})
+
+target_link_libraries(
+    fabric_decode_unit_tests
+    PRIVATE
+        fabric_decode_core
+        test_common_libs
+)
+
+set_target_properties(
+    fabric_decode_unit_tests
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
+)
+
+add_executable(fabric_manifest_unit_tests ${FABRIC_MANIFEST_UNIT_TESTS_SRC})
+
+target_link_libraries(
+    fabric_manifest_unit_tests
+    PRIVATE
+        fabric_visualizer_common
+        tt_metal
+        test_common_libs
+)
+
+target_include_directories(
+    fabric_manifest_unit_tests
+    PRIVATE
+        ${UMD_HOME}
+        ${PROJECT_SOURCE_DIR}/tests
+        ${PROJECT_SOURCE_DIR}/tt_metal
+)
+
+set_target_properties(
+    fabric_manifest_unit_tests
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
+)
+
+# The fabric visualizer's device fixtures, in their own binary. They run on whatever cluster the process finds: the
+# visualizer's run script points them at mock clusters, and no hardware CI job runs this binary.
+add_executable(fabric_visualizer_device_tests ${FABRIC_VISUALIZER_DEVICE_TESTS_SRC})
+
+target_link_libraries(
+    fabric_visualizer_device_tests
+    PRIVATE
+        fabric_visualizer_common
+        tt_metal
+        test_common_libs
+        # Capture's checks run capture on each fixture's manifest, and find the chips through capture's UMD code.
+        fabric_capture_umd
+)
+
+target_include_directories(
+    fabric_visualizer_device_tests
+    PRIVATE
+        ${UMD_HOME}
+        ${PROJECT_SOURCE_DIR}/tests
+        ${PROJECT_SOURCE_DIR}/tt_metal
+        ${CMAKE_CURRENT_SOURCE_DIR}/common
+)
+
+set_target_properties(
+    fabric_visualizer_device_tests
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
+)
+
 add_executable(test_physical_discovery ${UNIT_TESTS_PHYSICAL_DISCOVERY_SRC})
 
 target_link_libraries(
@@ -150,6 +258,7 @@ set(TEST_TT_FABRIC_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/test_infra/tt_fabric_test_eth_readback.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_infra/tt_fabric_test_code_profiler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_infra/tt_fabric_telemetry_manager.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_infra/tt_fabric_test_host_rdma.cpp
 )
 
 add_executable(test_tt_fabric ${TEST_TT_FABRIC_SOURCES})
@@ -315,6 +424,8 @@ foreach(
     IN
     ITEMS
         fabric_unit_tests
+        fabric_manifest_unit_tests
+        fabric_visualizer_device_tests
         test_physical_discovery
         test_system_health_smoke
         test_fabric_smoke

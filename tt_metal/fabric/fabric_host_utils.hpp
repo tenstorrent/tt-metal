@@ -8,7 +8,7 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>  // FabricType
-#include <tt-metalium/experimental/fabric/physical_grouping_descriptor.hpp>
+#include "tt_metal/fabric/physical_grouping_descriptor.hpp"
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
 #include <tt-umd/types/core_coordinates.hpp>          // CoreType
 #include <llrt/tt_cluster.hpp>

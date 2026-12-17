@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "api/dataflow/noc.h"
+#include "api/debug/assert.h"
 #include "api/dataflow/prefetcher_pipe.h"
 
 // K-blocks the reader holds unacked: the one it publishes plus one compute may still be draining. The
@@ -29,9 +30,23 @@ FORCE_INLINE void publish_in1_block_from_pipe(
     const Noc& noc,
     uint32_t block,
     uint32_t in1_block_num_tiles) {
+#ifdef ARCH_QUASAR
+    // Quasar publishes one producer share per push: the relay may fan this producer out over several consumer
+    // tile counters, and an oversized push posts entries {0, C, ...} on the current counter while the pipe
+    // delivered {0, 1, ...}, so a consumer would read an unfilled slot. The block's tiles must be a whole number
+    // of shares.
+    const uint32_t share = in1_relay.get_producer_share();
+    ASSERT(share > 0 && in1_block_num_tiles % share == 0);
+    pipe.wait_front(block + 1 < kIn1PipeWindowBlocks ? block + 1 : kIn1PipeWindowBlocks);
+    for (uint32_t i = 0; i < in1_block_num_tiles; i += share) {
+        in1_relay.reserve_back(static_cast<uint16_t>(share));
+        in1_relay.push_back(static_cast<uint16_t>(share));
+    }
+#else
     in1_relay.reserve_back(static_cast<uint16_t>(in1_block_num_tiles));
     pipe.wait_front(block + 1 < kIn1PipeWindowBlocks ? block + 1 : kIn1PipeWindowBlocks);
     in1_relay.push_back(static_cast<uint16_t>(in1_block_num_tiles));
+#endif
     if (block + 1 >= kIn1PipeWindowBlocks) {
         // Waits for compute to pop that block's tiles before acking the sender.
         pipe.pop_front(1, noc);

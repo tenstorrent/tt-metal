@@ -5,6 +5,10 @@
 // operands of the two-pass recurrence (see ../fused_recurrent_gdn_cb.hpp for the plan). All CB tiles are fp32.
 // Device 2.0 API.
 //
+// The core runs one unit: V-slice s of head (b, hv), the V tile columns [s*Vs, s*Vs + Vs) of the head's Vt
+// (../fused_recurrent_gdn_units.hpp). It reads the head's whole q and k rows, the slice's part of the v row, g, beta,
+// and the slice's columns of the state.
+//
 // Source layout: the layer's own tensors, TILE, interleaved, 32x32 tiles of bf16 or fp32.
 //   q, k [B, T, H, K]: head kh's row of token (b, t) is row kh % 32 of tile row kh / 32; the page of its ki-th K
 //        tile is ((b*T + t) * ceil(H/32) + kh/32) * Kt + ki. Core (b, hv) reads key head kh = hv / (HV / H) (GQA).
@@ -19,12 +23,13 @@
 // the per-token reserve/push walks in a fixed order, so a padding is never overwritten (at T = 1 only the first slot
 // set is used and zeroed).
 //
-// Per token this is 4*Kt + 2*Vt + 2 NoC reads of 64 bytes (26 at Kt = Vt = 4) under one barrier. Token 0's rows go
+// Per token this is 4*Kt + 2*Vs + 2 NoC reads of 64 bytes (26 at Kt = Vs = 4) under one barrier. Token 0's rows go
 // out before the state's tiles, each group under its own NoC transaction id, so the token's column build and the
 // compute's constants pass overlap the state read, and the read pass starts on column 0 of the state while the other
 // columns are still landing (the state section below).
 //
-// Every runtime argument is common to the cores; the head index is the core's coordinates: h = x * grid_y + y.
+// Every runtime argument is common to the cores; the core index is the core's coordinates, c = x * grid_y + y, and
+// the unit map gives its unit.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -34,6 +39,7 @@
 #include "api/tensor/noc_traits.h"
 
 #include "../fused_recurrent_gdn_cb.hpp"
+#include "../fused_recurrent_gdn_units.hpp"
 
 namespace cb = gdn_decode_cb;
 
@@ -66,9 +72,11 @@ void kernel_main() {
     constexpr uint32_t b_bf16 = get_compile_time_arg_val(6);
     constexpr uint32_t H = get_compile_time_arg_val(7);
     constexpr uint32_t HV = get_compile_time_arg_val(8);
-    constexpr uint32_t G = get_compile_time_arg_val(9);  // HV / H
+    constexpr uint32_t G = get_compile_time_arg_val(9);    // HV / H
+    constexpr uint32_t NV = get_compile_time_arg_val(10);  // V-slices per head
+    constexpr uint32_t Vs = Vt / NV;                       // the unit's V tile columns
 
-    constexpr auto q_a = TensorAccessorArgs<10>();
+    constexpr auto q_a = TensorAccessorArgs<11>();
     constexpr auto k_a = TensorAccessorArgs<q_a.next_compile_time_args_offset()>();
     constexpr auto v_a = TensorAccessorArgs<k_a.next_compile_time_args_offset()>();
     constexpr auto g_a = TensorAccessorArgs<v_a.next_compile_time_args_offset()>();
@@ -83,9 +91,15 @@ void kernel_main() {
     const uint32_t g_addr = get_common_arg_val<uint32_t>(4);
     const uint32_t b_addr = get_common_arg_val<uint32_t>(5);
     const uint32_t s0_addr = get_common_arg_val<uint32_t>(6);
-    // 7 = block-index buffer address (0 when absent), 8 = its aligned page size, 9 = BH, 10 = the grid stride.
+    // 7 = block-index buffer address (0 when absent), 8 = its aligned page size, 9 = BH, 10 = the grid stride,
+    // 11 = N and 12 = C of the unit map.
     const uint32_t grid_y = get_common_arg_val<uint32_t>(10);
-    const uint32_t h = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
+    const uint32_t core = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
+    const auto units =
+        gdn_decode_units::core_units(get_common_arg_val<uint32_t>(11), get_common_arg_val<uint32_t>(12), core);
+    const auto unit = gdn_decode_units::unit_at(units.first, HV, NV);  // one unit per core in this build
+    const uint32_t h = unit.b * HV + unit.hv;
+    const uint32_t v_col0 = unit.s * Vs;  // the slice's first V tile column
 
     // Source tiles are 32x32 of the tensor's dtype; the state's are fp32. The CB tiles are the tiny ones of the plan.
     constexpr uint32_t in_e = in_bf16 ? 2u : 4u;
@@ -100,14 +114,15 @@ void kernel_main() {
     const auto b_acc = TensorAccessor(b_a, b_addr, 1024u * b_e);
     const auto s0_acc = TensorAccessor(s0_a, s0_addr, s_tb);
 
-    constexpr uint32_t kv = Kt * Vt;
+    constexpr uint32_t kv = Kt * Vt;                           // the head's state tiles: the page arithmetic
+    constexpr uint32_t kvs = Kt * Vs;                          // the unit's state tiles: the CBs
     constexpr uint32_t tb16 = cb::tile_bytes(cb::tile_16x32);  // 2048: also the 32x16 tile
     constexpr uint32_t tb32 = cb::tile_bytes(cb::tile_32x32);  // 4096
     constexpr uint32_t chunk = 64;                             // one DRAM-aligned read: a 16-element fp32 face row
 
-    // The head's coordinates in the layer tensors: core h is (b, hv); it reads key head kh.
-    const uint32_t b = h / HV;
-    const uint32_t hv = h % HV;
+    // The head's coordinates in the layer tensors: it is (b, hv) and reads key head kh.
+    const uint32_t b = unit.b;
+    const uint32_t hv = unit.hv;
     const uint32_t kh = hv / G;
     constexpr uint32_t H_t = (H + 31u) / 32u;
     constexpr uint32_t HV_t = (HV + 31u) / 32u;
@@ -123,7 +138,7 @@ void kernel_main() {
     // raw64: the bf16 landing zone (64-byte chunks), reader-private; slot s of a token is at s * chunk.
     constexpr bool any_bf16 = in_bf16 || g_bf16 || b_bf16;
     CircularBuffer cb_raw(cb::raw64);
-    constexpr uint32_t raw_k = 0, raw_q = 2 * Kt, raw_v = 4 * Kt, raw_g = 4 * Kt + 2 * Vt, raw_b = raw_g + 1;
+    constexpr uint32_t raw_k = 0, raw_q = 2 * Kt, raw_v = 4 * Kt, raw_g = 4 * Kt + 2 * Vs, raw_b = raw_g + 1;
     uint32_t raw_base = 0;
     if constexpr (any_bf16) {
         cb_raw.reserve_back(1);
@@ -157,7 +172,7 @@ void kernel_main() {
         zero_fill(cb_qk, nb * Kt, nb_used * Kt * tb16);
         zero_fill(cb_kT, nb * Kt, nb_used * Kt * tb16);
         zero_fill(cb_qc, nb * Kt, nb_used * Kt * tb32);
-        zero_fill(cb_v, nb * Vt, nb_used * Vt * tb16);
+        zero_fill(cb_v, nb * Vs, nb_used * Vs * tb16);
         zero_fill(cb_g, nb, nb_used * tb32);
         zero_fill(cb_b, nb, nb_used * tb16);
         // ones32: the RISC writes the first 8 rows (512 B), the NoC replicates them into the other 7 x 512 B.
@@ -207,11 +222,11 @@ void kernel_main() {
     auto issue_token_reads = [&](uint32_t t) {
         const uint32_t bt = b * T + t;
         const uint32_t qk_page0 = (bt * H_t + kpr) * Kt;
-        const uint32_t v_page0 = (bt * HV_t + vpr) * Vt;
+        const uint32_t v_page0 = (bt * HV_t + vpr) * Vt + v_col0;
         cb_qk.reserve_back(Kt);
         cb_kT.reserve_back(Kt);
         cb_qc.reserve_back(Kt);
-        cb_v.reserve_back(Vt);
+        cb_v.reserve_back(Vs);
         cb_g.reserve_back(1);
         cb_b.reserve_back(1);
         // qk16[ki]: row 0 = k (faces 0 and 1), row 2 = q.
@@ -223,8 +238,8 @@ void kernel_main() {
             read_row(q_acc, page, kr, 0, cb_qk, dst + cb::off_16x32(2, 0), raw_q + ki * 2);
             read_row(q_acc, page, kr, 1, cb_qk, dst + cb::off_16x32(2, 1), raw_q + ki * 2 + 1);
         }
-        // v16[j]: row 0 = v.
-        for (uint32_t j = 0; j < Vt; j++) {
+        // v16[j]: row 0 = v, the slice's columns.
+        for (uint32_t j = 0; j < Vs; j++) {
             const uint32_t page = v_page0 + j;
             const uint32_t dst = j * tb16;
             read_row(v_acc, page, vr, 0, cb_v, dst + cb::off_16x32(0, 0), raw_v + j * 2);
@@ -359,7 +374,7 @@ void kernel_main() {
         // Second group: v16 and kT16 (the k rows are read back from the pushed qk16 tiles, which nothing writes;
         // qk_base still addresses them, the CB's write pointer no longer does).
         if constexpr (in_bf16) {
-            for (uint32_t j = 0; j < Vt; j++) {
+            for (uint32_t j = 0; j < Vs; j++) {
                 tt_l1_ptr uint32_t* v = reinterpret_cast<tt_l1_ptr uint32_t*>(v_base + j * tb16);
                 widen_row(raw_v + j * 2, vr, v + cb::off_16x32(0, 0) / 4);
                 widen_row(raw_v + j * 2 + 1, vr, v + cb::off_16x32(0, 1) / 4);
@@ -379,12 +394,13 @@ void kernel_main() {
             }
         }
         compiler_fence();
-        cb_v.push_back(Vt);
+        cb_v.push_back(Vs);
         cb_kT.push_back(Kt);
     };
 
     // ---- initial state S (once) and token 0 ---------------------------------------------------------------------
-    // Token 0's rows go out first, then the state's kv tiles in column order (tile (i, j) at CB slot i*Vt + j), each
+    // Token 0's rows go out first, then the unit's kvs state tiles in column order (tile (i, j) of the slice at CB slot
+    // i*Vs + j, read from the head's tile (i, v_col0 + j)), each
     // group under its own NoC transaction id: on Blackhole the id register of the read command buffer is sticky, so
     // every read issued after noc_async_read_set_trid(id) carries that id, and a barrier on an id waits for that id's
     // reads only. The token's column tiles are built and pushed as soon as its rows land, and column j of the state is
@@ -398,7 +414,7 @@ void kernel_main() {
         if constexpr (!fill_overlaps) {
             fill_paddings();
         }
-        cb_S.reserve_back(kv);
+        cb_S.reserve_back(kvs);
         [[maybe_unused]] const uint32_t s_dst = cb_S.get_write_ptr();  // the zero state's landing
         [[maybe_unused]] uint32_t s0_block = h;
         if constexpr (has_state && use_blk_idx) {
@@ -417,17 +433,20 @@ void kernel_main() {
         noc_async_read_set_trid(tok_trid);
         issue_token_reads(0);
         if constexpr (has_state) {
-            for (uint32_t j = 0; j < Vt; j++) {
+            for (uint32_t j = 0; j < Vs; j++) {
                 noc_async_read_set_trid(col_trid(j));
                 for (uint32_t i = 0; i < Kt; i++) {
-                    const uint32_t tile = i * Vt + j;
                     noc.async_read(
-                        s0_acc, cb_S, s_tb, {.page_id = s0_block * kv + tile}, {.offset_bytes = tile * s_tb});
+                        s0_acc,
+                        cb_S,
+                        s_tb,
+                        {.page_id = s0_block * kv + i * Vt + v_col0 + j},
+                        {.offset_bytes = (i * Vs + j) * s_tb});
                 }
             }
         } else {
             noc_async_read_set_trid(col_trid(0));
-            for (uint32_t i = 0; i < kv; i++) {
+            for (uint32_t i = 0; i < kvs; i++) {
                 noc_async_read(zero_src, s_dst + i * tb32, tb32);
             }
         }
@@ -438,13 +457,13 @@ void kernel_main() {
         noc.async_read_barrier<NocOptions::TXN_ID>({.trid = tok_trid});
         finish_token(0);
         if constexpr (has_state) {
-            for (uint32_t j = 0; j < Vt; j++) {
+            for (uint32_t j = 0; j < Vs; j++) {
                 noc.async_read_barrier<NocOptions::TXN_ID>({.trid = col_trid(j)});
                 cb_S.push_back(Kt);
             }
         } else {
             noc.async_read_barrier<NocOptions::TXN_ID>({.trid = col_trid(0)});
-            cb_S.push_back(kv);
+            cb_S.push_back(kvs);
         }
     }
 
