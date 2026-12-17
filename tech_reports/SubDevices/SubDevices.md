@@ -108,6 +108,11 @@ For example, enqueue programs A1 to A4 on sub-device 1, then B1 to B4 on sub-dev
 * Interleave them on the command queue (A1 B1 A2 B2 ...). This works when the programs in each chain take about the same time.
 * Or enqueue each chain on its own command queue: open the device with `num_command_queues=2` and select a queue with `ttnn.command_queue(cq_id)`. Programs on different command queues are not ordered against each other, so where one chain depends on the other, use `ttnn.record_event` on one queue and `ttnn.wait_for_event` on the other. A device has at most two command queues.
 
+A sub-device belongs to one command queue at a time. Enqueuing a program on a sub-device gives that command queue ownership of it, and a program enqueued on the same sub-device from the other command queue fails with an error until the owning queue releases it. The owning queue releases a sub-device when:
+
+* The host synchronizes the owning queue on that sub-device (`ttnn.synchronize_device` with the owning queue's `cq_id`, or with no `cq_id` to synchronize every queue).
+* Or the other queue waits (`ttnn.wait_for_event`) for an event that the owning queue recorded on that sub-device (`ttnn.record_event` with that sub-device in `sub_device_ids`) after its last program there.
+
 ### 1.4 Synchronization
 
 In the default setup without sub-devices, all apis for reads/writes/running programs will stall until all previous programs have finished before executing the target instructions. With sub-devices, this behaviour remains the same in that calls to reads/writes will stall on all programs to finish across all sub-devices. To only stall on specific sub-devices, a user can manually set what the stall group should be using `set_sub_device_stall_group`. This is useful for example if we have a persistent program running on one sub-device, so when running programs on a different sub-device or issuing reads/writes while that persistent program is active, we remove it from the stall list since we aren't depending on that program to finish. This allows the user to specify for example a read to host instruction to wait for only the producer sub-devices to finish, and not other unrelated sub-devices.
