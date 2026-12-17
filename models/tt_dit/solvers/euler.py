@@ -57,7 +57,10 @@ class EulerSolver(Solver):
         self._scheduler.register_to_config(shift=value)
         self._schedule = Schedule.from_scheduler(self._scheduler, num_inference_steps, sigmas=sigmas, **kwargs)
 
-    def step(self, *, step: int, latent: ttnn.Tensor, velocity_pred: ttnn.Tensor) -> ttnn.Tensor:
+    def step(
+        self, *, step: int, latent: ttnn.Tensor, velocity_pred: ttnn.Tensor, persistent: bool = True
+    ) -> ttnn.Tensor:
+        del persistent  # stateless
         sigma_curr = self.sigmas[step]
         sigma_next = self.sigmas[step + 1]
 
