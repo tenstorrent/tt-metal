@@ -479,7 +479,7 @@ void run_single_core_sfpu_reduce(
         .num_threads = 1,
         .dfb_bindings = {ProducerOf(IN_DFB, "out")},
         .runtime_arg_schema = {.runtime_arg_names = {"src_addr", "src_bank_id", "num_tiles", "dram_page_stride"}},
-        .hw_config = DataMovementHardwareConfig{},
+        .hw_config = CreateReaderDataMovementConfig(),
     };
 
     KernelSpec writer_spec{
@@ -488,7 +488,7 @@ void run_single_core_sfpu_reduce(
         .num_threads = 1,
         .dfb_bindings = {ConsumerOf(OUT_DFB, "in")},
         .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "dst_bank_id", "num_tiles", "dram_page_stride"}},
-        .hw_config = DataMovementHardwareConfig{},
+        .hw_config = CreateWriterDataMovementConfig(),
     };
 
     KernelSpec::CompilerOptions::Defines defines{
