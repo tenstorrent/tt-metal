@@ -43,8 +43,8 @@ void DriscCore::load(const ll_api::ElfFile& image) const {
             constexpr uint32_t lo = MEM_DRISC_INIT_LOCAL_L1_BASE_SCRATCH;
             return Placement{(address & ~MEM_LOCAL_BASE) + lo, lo, lo + MEM_DRISC_INIT_LOCAL_L1_SCRATCH_SIZE};
         }
-        // metal's ELF reader holds text to the firmware window; the batch windows sit at its top.
-        return Placement{address, MEM_DRISC_FIRMWARE_BASE, l1::BATCH_WINDOWS_START};
+        // metal's ELF reader holds text to the firmware window; TP sidecar, stream state, and batch windows sit above.
+        return Placement{address, MEM_DRISC_FIRMWARE_BASE, l1::FIRMWARE_TEXT_END};
     };
     for (const auto& seg : image.GetSegments()) {
         const Placement p = place(seg.address);
