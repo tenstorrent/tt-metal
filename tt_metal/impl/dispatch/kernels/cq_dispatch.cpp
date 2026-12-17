@@ -12,6 +12,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "internal/dataflow/dataflow_api_addrgen.h"
+#include "internal/dataflow/bank_address.h"
 #include "api/debug/assert.h"
 #include "api/debug/dprint.h"
 #include "tt_metal/impl/dispatch/kernels/cq_commands.hpp"
@@ -612,7 +613,7 @@ __attribute__((noinline)) void process_write_paged() {
     volatile tt_l1_ptr CQDispatchCmd* cmd = reinterpret_cast<volatile tt_l1_ptr CQDispatchCmd*>(cmd_ptr);
 
     uint32_t page_id = load_aligned<uint16_t>(&cmd->write_paged.start_page);
-    uint32_t base_addr = load_aligned<uint32_t>(&cmd->write_paged.base_addr);
+    bank_address_t base_addr = load_aligned<uint32_t>(&cmd->write_paged.base_addr);
     uint32_t page_size = load_aligned<uint32_t>(&cmd->write_paged.page_size);
     uint32_t pages = load_aligned<uint32_t>(&cmd->write_paged.pages);
     uintptr_t data_ptr = cmd_ptr + sizeof(CQDispatchCmd);
@@ -634,7 +635,7 @@ __attribute__((noinline)) void process_write_paged() {
         align_power_of_2(page_size, interleaved_addr_gen::get_allocator_alignment<is_dram>());
     uint32_t walk_row = interleaved_addr_gen::get_bank_offset_index<is_dram>(page_id);
     uint32_t walk_bank = interleaved_addr_gen::get_bank_index<is_dram>(page_id, walk_row);
-    uint32_t walk_row_addr = base_addr + walk_row * aligned_page_size;
+    bank_address_t walk_row_addr = base_addr + static_cast<bank_address_t>(walk_row) * aligned_page_size;
 
     // DPRINT("process_write_paged - pages: {} page_size: {} dispatch_cb_page_size: {}\n", pages, page_size,
     // dispatch_cb_page_size);
@@ -1004,7 +1005,7 @@ void process_write_packed_large_unicast(uint32_t* l1_cache) {
     CQDispatchWritePackedLargeUnicastSubCmd* sub_cmd_ptr = (CQDispatchWritePackedLargeUnicastSubCmd*)l1_cache;
 
     while (count != 0) {
-        uint32_t dst_addr = sub_cmd_ptr->addr;
+        bank_address_t dst_addr = sub_cmd_ptr->addr;
         uint32_t length = sub_cmd_ptr->length;
         uint32_t pad_size = align_power_of_2(length, alignment) - length;
 

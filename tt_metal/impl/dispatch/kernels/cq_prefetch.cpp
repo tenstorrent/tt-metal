@@ -18,6 +18,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "internal/dataflow/dataflow_api_addrgen.h"
+#include "internal/dataflow/bank_address.h"
 #include "tt_metal/impl/dispatch/kernels/cq_commands.hpp"
 #include "tt_metal/impl/dispatch/kernels/cq_common.hpp"
 #include "tt_metal/impl/dispatch/kernels/cq_prefetch.hpp"
@@ -345,7 +346,7 @@ struct PrefetchExecBufState {
     static constexpr uint32_t READ_TRID = dispatch_noc_trids::kPrefetchExecBuf[0];
 
     uint32_t page_id;
-    uint32_t base_addr;
+    bank_address_t base_addr;
     uint32_t log_page_size;
     uint32_t pages;
     uint32_t length;
@@ -1083,7 +1084,7 @@ uint32_t process_relay_paged_cmd_large(
     uintptr_t cmd_ptr,
     uint32_t& downstream__data_ptr,
     uint32_t page_id,
-    uint32_t base_addr,
+    bank_address_t base_addr,
     uint32_t page_size,
     uint32_t pages,
     uint32_t length_adjust) {
@@ -1205,7 +1206,7 @@ public:
     // once from kernel_main into bank_offsets_uniform<is_dram>(), not per command -- the table is fixed once firmware
     // init writes it, so this only depends on the arch and its harvesting.
     static bool scan_offsets_uniform() {
-        const uint32_t first = interleaved_addr_gen::get_bank_offset<is_dram>(0);
+        const bank_address_t first = interleaved_addr_gen::get_bank_offset<is_dram>(0);
         for (uint32_t bank = 1; bank < num_banks; bank++) {
             if (interleaved_addr_gen::get_bank_offset<is_dram>(bank) != first) {
                 return false;
@@ -1217,14 +1218,14 @@ public:
     // fold_offset must be offsets_uniform(). Callers pass it as a template argument to local_addr() as well, so the
     // two always agree.
     FORCE_INLINE InterleavedBankWalker(
-        uint32_t page_id, uint32_t bank_base_address, uint32_t page_size, bool fold_offset) :
+        uint32_t page_id, bank_address_t bank_base_address, uint32_t page_size, bool fold_offset) :
         // A page occupies a whole allocator-aligned slot in its bank, so the row stride is the page size rounded up to
         // that alignment, not the page size itself. The two differ only for a command whose page size is not already
         // aligned, which no buffer read generates but the command permits.
         row_stride_(align_power_of_2(page_size, interleaved_addr_gen::get_allocator_alignment<is_dram>())) {
         const uint32_t row = interleaved_addr_gen::get_bank_offset_index<is_dram>(page_id);
         bank_ = interleaved_addr_gen::get_bank_index<is_dram>(page_id, row);
-        row_addr_ = bank_base_address + row * row_stride_;
+        row_addr_ = bank_base_address + static_cast<bank_address_t>(row) * row_stride_;
         if (fold_offset) {
             row_addr_ += interleaved_addr_gen::get_bank_offset<is_dram>(0);
         }
@@ -1236,7 +1237,7 @@ public:
     FORCE_INLINE uint32_t bank() const { return bank_; }
 
     template <bool folded>
-    FORCE_INLINE uint32_t local_addr() const {
+    FORCE_INLINE bank_address_t local_addr() const {
         if constexpr (folded) {
             return row_addr_;
         } else {
@@ -1293,7 +1294,7 @@ private:
     }
 
     uint32_t bank_ = 0;
-    uint32_t row_addr_ = 0;
+    bank_address_t row_addr_ = 0;
     uint32_t row_stride_ = 0;
 #if ASSERT_ENABLED
     uint32_t page_id_ = 0;
@@ -1318,7 +1319,7 @@ FORCE_INLINE void assert_walker_matches(
 // v2 answers ncrisc_noc_reads_flushed() from the hardware's outstanding-transaction count, so the barrier waits on
 // the responses themselves rather than on noc_reads_num_issued.
 template <enum CQNocFlags flags, bool is_dram>
-FORCE_INLINE void issue_page_read(uint32_t bank, uint32_t local_addr, uint32_t dst_addr, uint32_t page_size) {
+FORCE_INLINE void issue_page_read(uint32_t bank, bank_address_t local_addr, uint32_t dst_addr, uint32_t page_size) {
     // Keep the reads visible to watcher and to noc tracing, both of which noc_async_read would have done. Both
     // compile out of a release build.
     RECORD_NOC_EVENT_WITH_ADDR(
@@ -1368,7 +1369,7 @@ FORCE_INLINE uint32_t read_pages_into_scratch(
         uint32_t run_pages = walker.pages_until_row_end();
         uint32_t run_bytes = run_pages * page_size;
         while (run_bytes <= amt_to_read) {
-            const uint32_t local_addr = walker.template local_addr<true>();
+            const bank_address_t local_addr = walker.template local_addr<true>();
             assert_walker_matches<true>(walker, addr_gen);
             issue_page_read<CQ_NOC_SNDl, is_dram>(walker.bank(), local_addr, scratch_read_addr, page_size);
             walker.advance_within_row();
@@ -1389,7 +1390,7 @@ FORCE_INLINE uint32_t read_pages_into_scratch(
         // What is left is short of finishing the row, so it is still all one address and still needs it programmed
         // only once. It cannot reach the end of the row, so the walker needs no wrap.
         if (amt_to_read >= page_size) {
-            const uint32_t local_addr = walker.template local_addr<true>();
+            const bank_address_t local_addr = walker.template local_addr<true>();
             assert_walker_matches<true>(walker, addr_gen);
             issue_page_read<CQ_NOC_SNDl, is_dram>(walker.bank(), local_addr, scratch_read_addr, page_size);
             walker.advance_within_row();
@@ -1414,7 +1415,7 @@ FORCE_INLINE uint32_t read_pages_into_scratch(
     while (amt_to_read >= page_size) {
         assert_walker_matches<false>(walker, addr_gen);
         const uint32_t bank = walker.bank();
-        const uint32_t local_addr = walker.template local_addr<false>();
+        const bank_address_t local_addr = walker.template local_addr<false>();
         if constexpr (single_read) {
             issue_page_read<CQ_NOC_SNDl, is_dram>(bank, local_addr, scratch_read_addr, page_size);
         } else {
@@ -1488,7 +1489,7 @@ uint32_t process_relay_paged_cmd(uintptr_t cmd_ptr, uint32_t& downstream__data_p
     noc_async_writes_flushed();
 
     volatile CQPrefetchCmd tt_l1_ptr* cmd = reinterpret_cast<volatile CQPrefetchCmd tt_l1_ptr*>(cmd_ptr);
-    uint32_t base_addr = load_aligned<uint32_t>(&cmd->relay_paged.base_addr);
+    bank_address_t base_addr = load_aligned<uint32_t>(&cmd->relay_paged.base_addr);
     uint32_t page_size = load_aligned<uint32_t>(&cmd->relay_paged.page_size);
     uint32_t pages = load_aligned<uint32_t>(&cmd->relay_paged.pages);
     uint16_t length_adjust = load_aligned<uint16_t>(&cmd->relay_paged.is_dram_and_length_adjust) &
@@ -1644,7 +1645,7 @@ void process_relay_paged_packed_sub_cmds(uint32_t total_length, uint32_t* l1_cac
     while (read_length <= amt_to_read) {
         uint32_t page_id = sub_cmd->start_page;
         uint32_t log_page_size = sub_cmd->log_page_size;
-        uint32_t base_addr = sub_cmd->base_addr;
+        bank_address_t base_addr = sub_cmd->base_addr;
         sub_cmd++;
 
         uint32_t page_size = 1 << log_page_size;
@@ -1692,7 +1693,7 @@ void process_relay_paged_packed_sub_cmds(uint32_t total_length, uint32_t* l1_cac
         while (read_length <= amt_to_read) {
             uint32_t page_id = sub_cmd->start_page;
             uint32_t log_page_size = sub_cmd->log_page_size;
-            uint32_t base_addr = sub_cmd->base_addr;
+            bank_address_t base_addr = sub_cmd->base_addr;
             sub_cmd++;
 
             uint32_t page_size = 1 << log_page_size;
@@ -1914,7 +1915,7 @@ uint32_t process_stall(uintptr_t cmd_ptr) {
 // initialized to start using this function.
 void paged_read_into_cmddat_q(uintptr_t& cmd_ptr, PrefetchExecBufState& exec_buf_state) {
     uint32_t page_id = exec_buf_state.page_id;
-    uint32_t base_addr = exec_buf_state.base_addr;
+    bank_address_t base_addr = exec_buf_state.base_addr;
     uint32_t log_page_size = exec_buf_state.log_page_size;
     uint32_t page_size = 1 << log_page_size;
     uint32_t pages = exec_buf_state.pages;
@@ -2243,7 +2244,7 @@ uint32_t process_paged_to_ringbuffer_cmd(uintptr_t cmd_ptr, uint32_t& downstream
 
     volatile CQPrefetchCmd tt_l1_ptr* cmd = reinterpret_cast<volatile CQPrefetchCmd tt_l1_ptr*>(cmd_ptr);
     uint32_t start_page = cmd->paged_to_ringbuffer.start_page;
-    uint32_t base_addr = load_aligned<uint32_t>(&cmd->paged_to_ringbuffer.base_addr);
+    bank_address_t base_addr = load_aligned<uint32_t>(&cmd->paged_to_ringbuffer.base_addr);
     uint8_t log2_page_size = cmd->paged_to_ringbuffer.log2_page_size;
     uint32_t page_size = 1 << log2_page_size;
     uint32_t length = load_aligned<uint32_t>(&cmd->paged_to_ringbuffer.length);
