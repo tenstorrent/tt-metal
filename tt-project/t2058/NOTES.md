@@ -287,3 +287,27 @@ last 20 log lines of `$Q/out/<arm>/run-be-*.log`, first error line), then
 `python_env/bin/python tt-project/t2058/result8385.py $TTP_RUN_DIR/result.json` (`--final` if the wake's update says
 the answer of run 8385 is in the chat: then only the first + last rows go out), `ttp obligation receipt o1128` and
 `o1129`, tp-commit, `tp-commit --check`. Obligation progress last recorded 05:12 PST (next by 07:12 PST).
+
+## Run 8390 (05:29 PST 12-17 on): final hand-off, 15 cells, modes read
+
+All jobs are read, nothing runs, no device job is left. Job 405 (HyperFlow first + last, 10 at once; the driver lowered
+N to 9 an arm to fit the job's 570 s): as served 23.54 s a clip to device end / 23.62 s to the last file (single 23.25),
+his Sol settings 14.79 / 14.87 (single 14.56), frames equal 3 of 3.
+
+The hand-off hook needs all 15 cells of the spec's `cells:` line: the eight his / ours cells, card-sparse-baseline,
+pilot-hedgehog, pilot-text3, ours-console-settings, mode-fl2va, mode-ref2va, mode-fl-voice.
+`python_env/bin/python tt-project/t2058/final8390.py $TTP_RUN_DIR/result.json` (run after `result8385.py`) writes them,
+the box and W a chip per row (grouped by clip length, so the 4 s pilot rows do not mix in) and the answer-first message
+(9,060 chars: answers, one line per arm, the job 405 rows, 10 at once table, gap, modes, box and power, settings, pilot
+folders, open guard, renders).
+
+Modes, read from source (no run): FL2VA supported by the proxy and measured (every first + last row has its sound).
+Ref2VA supported by the proxy (picture, video, sound references; 5712 serves it for Flash with
+MINIMAX_H3_SOL_KEEP_REFERENCE_DENSE=0 MINIMAX_H3_DIT_FSDP=0), not measured beside ours: drive2058.py has no reference
+case and 5712's comment gives a 2812 s cold boot. First + last with a voice: unsupported in the proxy's tree (its
+pipeline refuses keyframes with references at pipeline_minimax_h3.py:1525 and 1720, and its references.py has no
+anchored reference picture; ours has, references.py:162-165). The two unmeasured modes are the `continue:` follow-up
+of result.json.
+
+Next step if this run dies before the hand-off: rerun `result8385.py --final` then `final8390.py` on the new run's
+result.json, `ttp obligation receipt o1128` and `o1129`, `tp-commit --check`.
