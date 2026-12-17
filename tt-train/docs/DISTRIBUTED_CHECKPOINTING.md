@@ -273,8 +273,8 @@ checks before any device work: a rank outside the list that shares a mesh would 
 load's device allocations. The directory must be on a filesystem every host sees.
 
 **Rank numbers in a group.** The coordinator numbers the ranks of a save or load by their position in the group: with
-`ranks=`, rank 0 is the first rank listed, and an error from such a group says so. Rank 0 is the one that merges and
-finalizes.
+`ranks=`, a rank's number is its place in the list, rank 0 the first rank listed, and an error from such a group says
+so. Rank 0 is the one that merges and finalizes.
 
 **Its own communicator.** The ranks of a save or load exchange their metadata on an MPI communicator of their own,
 which they make together on their first save or load and keep: every rank of the context duplicates the context's
@@ -494,9 +494,10 @@ whole world the two are equal.
 
 When `tt-run` splits a job into sub-contexts, for example a trainer and an evaluation server launched together, each
 sub-context saves to its own directory: a trainer at world ranks 4 to 7 writes `w004_...` to `w007_...` and stores its
-state under positions 0 to 3. So does a rank listed alone with `ranks=`: rank 5 stores its state under position 0. A
-load restores to each rank the state stored at its position, and the index lists every file by exact name, so
-a trainer resumes exactly on other world ranks, alone at 0 to 3 or beside rollout ranks placed elsewhere.
+state under positions 0 to 3. So do the ranks listed with `ranks=`, each at its place in the list: `ranks=[1, 2]` stores
+rank 1's state under position 0 and rank 2's under position 1, and rank 5 listed alone stores its own under position 0.
+A load restores to each rank the state stored at its position, and the index lists every file by exact name, so a
+trainer resumes exactly on other world ranks, alone at 0 to 3 or beside rollout ranks placed elsewhere.
 
 A group of another size than the saving one still loads every tensor, but a rank's per-rank state then comes from the
 rank that held its position under another layout. A smaller group leaves the state stored for the positions past its

@@ -83,9 +83,10 @@ def _mt19937_text_tokens() -> int:
 def capture_rng(position: int) -> dict:
     """The state of every generator this process draws from, as JSON, under the entry of ``position``, this rank's
     position in the saving group: ttml, python, numpy, ttml.init and torch when it is imported. A multi-rank save
-    merges every rank's entry into one block. ``save`` passes the position, which only the group knows: a rank of a
-    group of some ranks is at its place in ``ranks=``, not at its rank in the context. A negative ``position`` is a
-    ``ValueError``, one that is not an integer a ``TypeError``."""
+    merges every rank's entry into one block. ``save`` passes the position, which only the group knows: with
+    ``ranks=`` it is the rank's place in the list (rank 1 of ``ranks=[1, 2]`` is position 0), not its rank in the
+    context; without, it is the rank in the context. A negative ``position`` is a ``ValueError``, one that is not an
+    integer a ``TypeError``."""
     return {"format": RNG_FORMAT, "ranks": {str(_position(position)): capture_process_rng()}}
 
 
@@ -155,11 +156,12 @@ def _is_position(key) -> bool:
 
 
 def restore_rng(state: dict, position: int) -> list[str]:
-    """Restore the generators ``capture_rng`` recorded for ``position``, this rank's position in the loading group;
-    returns the names restored (``rng.ttml``, ``rng.python``, ``rng.numpy``,
-    ``rng.ttml_init``, ``rng.torch``). A position without an entry keeps its generators, with a warning; torch's is
-    restored only when torch is imported. A negative ``position`` is a ``ValueError``, one that is not an integer a
-    ``TypeError``."""
+    """Restore the generators ``capture_rng`` recorded for ``position``, this rank's position in the loading group: with
+    ``ranks=`` its place in the list (rank 1 of ``ranks=[1, 2]`` is position 0), not its rank in the context, which
+    would restore another rank's generators. ``load`` passes it. Returns the names restored (``rng.ttml``,
+    ``rng.python``, ``rng.numpy``, ``rng.ttml_init``, ``rng.torch``). A position without an entry keeps its generators,
+    with a warning; torch's is restored only when torch is imported. A negative ``position`` is a ``ValueError``, one
+    that is not an integer a ``TypeError``."""
     position = _position(position)
     _check_rng_format(state)
     entries = state["ranks"]
