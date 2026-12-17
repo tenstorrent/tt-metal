@@ -19,6 +19,10 @@ WANT = {  # arm: (dense per small forward, dense per full forward, first pass la
     "w73a": ([D] * 7, [D] * 3, "32x56", False),
     "w63a": ([D] * 6, [D] * 3, "32x56", False),
     "w82a": ([D] * 8, [D] * 2, "32x56", False),
+    # task 2055, job j1: the fast recipes (Euler), dense
+    "fast31a": ([D] * 3, [D] * 1, "32x56", False),
+    "fast32a": ([D] * 3, [D] * 2, "32x56", False),
+    "fast32r": ([D] * 3, [D] * 2, "32x56", False),
 }
 out, arms = Path(sys.argv[1]), ["srv"] + [a for a in sys.argv[2:] if a != "srv"]
 rows = [json.loads(l) for l in open(out / "clips.jsonl")]

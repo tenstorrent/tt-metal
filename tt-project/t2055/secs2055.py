@@ -15,13 +15,16 @@ def mean(v):
 # drive2055.py's _forwards for this task's arms. The job's own `cell` rows of clips.jsonl replace it when they are there.
 SOL = "Sol tau 1.13 every block"
 FORWARDS = {
-    "srv": "8 small dense at 896x512 + 3 full dense",
+    "srv": "8 + 3 (LCM) as served: 8 small dense at 896x512 + 3 full dense",
     "small03": "8 small dense at 736x416 + 3 full dense",
     "ssmall": "8 small (1-2 dense, 3-8 %s) at 896x512 + 3 full dense" % SOL,
     "scard": "8 small (1-2 dense, 3-8 %s) at 896x512 + 3 full %s" % (SOL, SOL),
     "w73a": "7 small + 3 full, dense",
     "w63a": "6 small + 3 full, dense",
     "w82a": "8 small + 2 full, dense",
+    "fast31a": "fast 3 + 1 (Euler): 3 small at 896x512 + 1 full, dense",
+    "fast32a": "3 + 2 (Euler) as the tree runs it: 3 small at 896x512 + 2 full, dense",
+    "fast32r": "3 + 2 (Euler) with the colour step and the refine pass's sound",
 }
 
 

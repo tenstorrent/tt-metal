@@ -19,14 +19,13 @@ CPU=$ROOT/tt-project/harness/bin/fasth3-cpu
 SCORE=$ROOT/tt-project/harness/bin/fasth3-score
 TTP=$ROOT/tt-project/harness/bin/ttp
 PIC=/home/smarton/fasth3/data/t1912/in/home.png
-SHEETS=/home/smarton/fasth3/private/web-default-beyond-list
-STAMP=${T2055_STAMP:-"yyz2-c21u08 12-16 d6bd9cd803a3"}   # box, render date (PST) and tree commit, on every pane (chain2055-box.sh's stamp)
+SHEETS=/home/smarton/fasth3/private/fast-recipes-table
+STAMP=${T2055_STAMP:-"blx04 12-16 0f426385c2fe"}   # box, render date (PST) and tree commit, on every pane
 JOB=$1; shift
 PARTS=${AFTER_PARTS:-all}
 say() { echo "after2055 $JOB $(TZ=America/Los_Angeles date '+%H:%M:%S %Z'): $*"; }
-label() { case $1 in small03) echo "first pass 736x416";; ssmall) echo "Sol on small fwd 3-8";;
-  scard) echo "Sol on small 3-8 + 3 full fwd";; w73a) echo "7 + 3 forwards";; w63a) echo "6 + 3 forwards";;
-  w82a) echo "8 + 2 forwards";; *) echo "$1";; esac; }
+label() { case $1 in fast31a) echo "fast 3 + 1 (Fast checkbox)";; fast32a) echo "3 + 2 as the tree runs it";;
+  fast32r) echo "3 + 2 + colour step + refine sound";; *) echo "$1";; esac; }
 O=$D/out/$JOB
 [ -s $O/clips.jsonl ] || { say "no $O/clips.jsonl"; exit 1; }
 # one job an arm folder: ssmall is in j1 and in j3, and rows that exist are kept
@@ -76,7 +75,7 @@ SP=$!
 
 # 2. per arm: clip rows + sheet, flicker (CPU reads on yyz2-c31u02), crops and background stability (here, fasth3-cpu)
 for ARM in "$@"; do
-  R=$D/read/$ARM; P=$R/pairs-srv-$ARM.tsv; LL="as served  $STAMP"; RL="$(label $ARM)  $STAMP"
+  R=$D/read/$ARM; P=$R/pairs-srv-$ARM.tsv; LL="8 + 3 as served  $STAMP"; RL="$(label $ARM)  $STAMP"
   [ -s "$P" ] || continue
   if [ $PARTS != local ] && [ ! -s $R/rows-$ARM.jsonl ]; then
     $TTP lock --cpu yyz2-c31u02 -- bash $T/stage-pic2055.sh $ARM "$P" $R $SHEETS/t2055-$ARM srv $ARM "$LL" "$RL" diff > $R/stage-pic.log 2>&1 \
