@@ -11,9 +11,15 @@
 #include "experimental/kernel_args.h"
 
 void kernel_main() {
-    auto num_sticks_per_core = get_arg(args::num_sticks_per_core);
+    const auto core_index = get_arg(args::core_index);
     auto num_sticks_per_barrier = get_arg(args::num_sticks_per_barrier);
-    auto start_page_id = get_arg(args::start_page_id);
+    // This core's sticks, split as in the reader.
+    const auto num_cores = get_arg(args::num_cores);
+    const auto total_sticks = get_arg(args::total_sticks);
+    const uint32_t sticks_per_core = total_sticks / num_cores;
+    const uint32_t extra_sticks = total_sticks % num_cores;
+    const uint32_t num_sticks_per_core = sticks_per_core + (core_index < extra_sticks ? 1 : 0);
+    const uint32_t first_stick = core_index * sticks_per_core + (core_index < extra_sticks ? core_index : extra_sticks);
 
     constexpr auto stick_size_bytes = get_arg(args::stick_size_bytes);
     constexpr auto stick_size_padded_aligned = get_arg(args::stick_size_padded_aligned);
@@ -23,6 +29,7 @@ void kernel_main() {
     Noc noc;
     DataflowBuffer dfb_out0_exp(dfb::out0);
 
+    const uint32_t start_page_id = first_stick * num_output_pages_in_row;
     uint32_t i_page = start_page_id;
     for (uint32_t iter = 0; iter < num_sticks_per_core;) {
         dfb_out0_exp.wait_front(num_sticks_per_barrier);
