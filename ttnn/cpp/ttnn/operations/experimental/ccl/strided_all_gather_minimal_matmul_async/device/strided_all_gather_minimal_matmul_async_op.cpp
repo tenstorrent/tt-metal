@@ -91,6 +91,9 @@ void StridedAllGatherMinimalMatmulAsync::validate_on_program_cache_miss(
         TT_FATAL(
             config.M_block_size > 0 && config.K_block_size > 0 && config.N_block_size > 0,
             "StridedAllGatherMinimalMatmulAsync requires block sizes > 0");
+        TT_FATAL(
+            config.subblock_h > 0 && config.subblock_w > 0,
+            "StridedAllGatherMinimalMatmulAsync requires subblock sizes > 0");
     }
 
     // SwiGLU packs gate/up tile-pairs along the weight's N, so the weight width must be an even
