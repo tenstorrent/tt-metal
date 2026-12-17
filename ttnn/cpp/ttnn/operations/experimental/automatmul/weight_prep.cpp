@@ -402,6 +402,7 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
         if (in_l1) {  // NWT R3: its L1 banks serve the reads (plan_batched prices them, kw.l1b)
             if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED) {
                 w->l1_banks = t.device()->allocator()->get_num_banks(BufferType::L1);
+                w->l1_il = true;
             } else {
                 const auto& ss = *mc.shard_spec();
                 if (transposed || ss.shape[1] < Np || ss.shape[0] % K) {
@@ -422,8 +423,11 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
             }
             w->out_perm = 0;
             probe_geometry(t.device(), *w);
-            if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED && w->ox == 0 && w->oy == 0) {
-                for (uint32_t b = 0; b < w->l1_banks; ++b) {  // NWT-3: the bank map (link loads, plan_batched)
+            // NWT-3: the die's L1 bank map (link loads, plan_batched). PV: for a batch-sharded weight too: the
+            // activation and the output are L1-interleaved over the same banks (P V's P rows, 286127)
+            if (w->ox == 0 && w->oy == 0) {
+                const uint32_t nl1 = t.device()->allocator()->get_num_banks(BufferType::L1);
+                for (uint32_t b = 0; b < nl1; ++b) {
                     const auto c = t.device()->allocator()->get_logical_core_from_bank_id(b);
                     w->l1_bank_core.push_back(uint16_t(c.y * w->gx + c.x));
                 }

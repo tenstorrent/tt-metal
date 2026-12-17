@@ -45,6 +45,12 @@ inline constexpr uint32_t BL1_TT2 = 1;      // L1 weight: tt-metal's in1 read (t
 inline constexpr uint32_t BL1_WFLUSH = 2;   // L1 output: each subblock flushed, one write barrier at the kernel end
 inline constexpr uint32_t BL1_SPLIT = 4;    // L1 weight: the NoC1 RISC reads the odd tiles of every block (with TT2)
 inline constexpr uint32_t BL1_INPLACE = 8;  // L1 weight sharded by batch: each core's shard is its in1 CB
+// PV (DESIGN 2.43 PV): the NoCs swapped, as tt-metal's reuse program places them: the in0 RISC (RISCV_1) reads on NoC0,
+// the in1 RISC (RISCV_0: weight reads, output writes) on NoC1. NoC0 routes X then Y, so a read's response reaches its
+// reader down the reader's own column; NoC1 routes Y then X, so the responses to readers that share a grid row share
+// that row's links (a row-shaped shard grid: P V's 8 heads on one row; exabox 286127 I0_READ 1572 cycles = the row
+// link's 1221 flits + latency). Priced per assignment (cost2d l1_link_flits).
+inline constexpr uint32_t BL1_N0 = 16;
 
 // One program of a 2D multicast call (_mm2d.program_2d; tt-metal's MatmulMultiCoreReuseMultiCastProgramConfig program
 // reading the weight from the strip layout). A call runs its chunks as consecutive programs into one output.

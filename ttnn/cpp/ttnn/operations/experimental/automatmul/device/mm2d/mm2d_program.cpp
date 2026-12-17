@@ -100,6 +100,10 @@ Mm2dProgram build_batched_program(
     const bool split = (c.bl1 & BL1_SPLIT) && w_l1 && !inplace;
     const bool tt2 = ((c.bl1 & BL1_TT2) || split) && w_l1 && !inplace;
     const bool wflush = (c.bl1 & BL1_WFLUSH) && io.out_l1 && !io.out_sharded;
+    // PV: the NoCs swapped (the in0 RISC on NoC0, the in1 RISC on NoC1; still one RISC per NoC). Every read and write of
+    // both kernels is addressed for its own noc_index (bank ids, TensorAccessor), so a DRAM activation / output takes
+    // the door of the NoC it travels on (KRN's audit reads the NoC from these descriptors)
+    const bool n0 = (c.bl1 & BL1_N0) && w_l1;
     if (inplace) {
         TT_FATAL(pcn == NF && q == w.l1_bps && G == w.l1_shard_cores.size() && !w.trb,
                  "automatmul batched: the in-place weight needs pcn = N, its batches per shard and its shard cores");
@@ -197,7 +201,7 @@ Mm2dProgram build_batched_program(
             k.defines.emplace_back("AMM_IL_SEM", std::to_string(SEM_SPLIT));
         }
         k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
-        k.config = dm(DataMovementProcessor::RISCV_1, NOC::NOC_1);
+        k.config = dm(DataMovementProcessor::RISCV_1, n0 ? NOC::NOC_0 : NOC::NOC_1);
         pd.kernels.push_back(std::move(k));
     }
     {
@@ -231,7 +235,7 @@ Mm2dProgram build_batched_program(
             k.defines.emplace_back("AMM_OUT_WFLUSH", "1");
         }
         k.named_compile_time_args = {{"cb_in1", 1}, {"cb_bias", 3}, {"cb_out", 4}, {"cb_sparsity", 7}, {"num_active", 0}};
-        k.config = dm(DataMovementProcessor::RISCV_0, NOC::NOC_0);
+        k.config = dm(DataMovementProcessor::RISCV_0, n0 ? NOC::NOC_1 : NOC::NOC_0);
         pd.kernels.push_back(std::move(k));
     }
     {

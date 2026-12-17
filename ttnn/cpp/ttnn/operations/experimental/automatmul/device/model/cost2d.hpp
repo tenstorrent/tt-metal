@@ -125,6 +125,9 @@ struct CandKw {
     const std::vector<uint16_t>* l1_bank_core = nullptr;  // NWT-3: WeightLayout::l1_bank_core (L1 bank map)
     const std::vector<int>* phys_x = nullptr;              // NWT-3: WeightLayout::phys_x (logical x -> NoC x)
     uint32_t gx = 0;                                       // NWT-3: the grid's columns (logical core index y gx + x)
+    // PV: WeightLayout::l1_shard_cores (INPLACE runs on them: their positions for the link loads)
+    const std::vector<std::pair<uint32_t, uint32_t>>* l1_cores = nullptr;
+    bool l1wil = false;  // PV: WeightLayout::l1_il (the weight's own pages on l1_bank_core; else sharded: not routed)
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: WeightLayout::l1_shr / l1_shc
     bool tra = false;         // NAT-4: transpose_a (C++ only)
 };
