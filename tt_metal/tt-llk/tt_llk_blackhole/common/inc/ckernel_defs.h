@@ -401,7 +401,54 @@ enum class BinaryOp : std::uint8_t
     DEQUANT_INT8              = 60,
     // _float_to_int32_positive_ on raw fp32 words (in0 -> out), the conversion inside the pow kernels.
     FLOAT_TO_INT32_POSITIVE = 61,
+    // Fused BF16 backward kernels (<op>_bw_tile): x in Dest tile idst, grad in idst + 1, result in place.
+    // Numbered from 100, clear of the out-of-order SILU_GLU (64) and GEGLU_TANH (63) above: an aliased
+    // value would make the harness dispatch that op as a backward kernel.
+    ABS_BW          = 100,
+    ACOS_BW         = 101,
+    ASIN_BW         = 102,
+    ASINH_BW        = 103,
+    ATANH_BW        = 104,
+    COSH_BW         = 105,
+    ELU_BW          = 106,
+    ERF_BW          = 107,
+    ERFINV_BW       = 108,
+    EXP2_BW         = 109,
+    EXPM1_BW        = 110,
+    HARDSHRINK_BW   = 111,
+    HARDSIGMOID_BW  = 112,
+    HARDSWISH_BW    = 113,
+    HARDTANH_BW     = 114,
+    LEAKY_RELU_BW   = 115,
+    LOG_BW          = 116,
+    LOG10_BW        = 117,
+    LOG1P_BW        = 118,
+    LOG2_BW         = 119,
+    LOG_SIGMOID_BW  = 120,
+    LOGIT_BW        = 121,
+    MULTIGAMMALN_BW = 122,
+    RECIPROCAL_BW   = 123,
+    RELU_BW         = 124,
+    RELU6_BW        = 125,
+    RSQRT_BW        = 126,
+    SELU_BW         = 127,
+    SIGMOID_BW      = 128,
+    SILU_BW         = 129,
+    SINH_BW         = 130,
+    SOFTPLUS_BW     = 131,
+    SOFTSHRINK_BW   = 132,
+    SQRT_BW         = 133,
+    SQUARE_BW       = 134,
+    TANH_BW         = 135,
 };
+
+static_assert(
+    static_cast<std::uint8_t>(BinaryOp::ABS_BW) > static_cast<std::uint8_t>(BinaryOp::SILU_GLU) &&
+        static_cast<std::uint8_t>(BinaryOp::ABS_BW) > static_cast<std::uint8_t>(BinaryOp::GEGLU_TANH) &&
+        static_cast<std::uint8_t>(BinaryOp::ABS_BW) > static_cast<std::uint8_t>(BinaryOp::FLOAT_TO_INT32_POSITIVE),
+    "The <op>_bw BinaryOp block must not overlap the other explicitly numbered entries");
+static_assert(
+    static_cast<std::uint8_t>(BinaryOp::TANH_BW) - static_cast<std::uint8_t>(BinaryOp::ABS_BW) == 35, "The <op>_bw BinaryOp block is contiguous (36 entries)");
 
 enum class PackMode : std::uint8_t
 {
