@@ -9924,6 +9924,21 @@ cached per plan). Per row (class of the replacement in brackets):
 Device: no BANDS / ROWS pick moves, so no ABBA cell; the moved P2 prices (q27_qkvg_p128, q27_inproj_p128,
 notra_m128_k4096, in place and prep, QB2 and Galaxy) are already in the accuracy records (13 samples above).
 
+**FIT2b, MC_RR_SPLIT_K's timeline (2026-12-17, not landed: the constant stays, F, inert).** MEAS_dm s10.5's case
+(`dm_lab.py suite_mcl`, "split stacked far 64K"): sender A at NoC0 (1, 2) multicasts each 64 KB chunk on NoC1 to (1-4,
+2-6) then (10-13, 2-6); sender B at (1, 7) to (1-4, 7-11) then (10-13, 7-11); 2929 cycles a chunk alone (one sender),
+3420 with both (x 1.17). Reconstructed with `reserved_links`: the four runs' routes leave their sender north along
+column 1 (A: 2 -> 6 wrapping through rows 1, 0, 11-7; B: 7 -> 11 through 6-0), so every run of A shares the column-1
+links 2->1, 1->0, 0->11 and 7->6 with every run of B (route-route: mc_resources' soft pairs); their trees share nothing.
+A per-packet timeline with round robin on those links (each run's 16 KB packets take 256 link cycles of its
+mc_linked_cyc 1589 per run: a 0.645 link duty; the two lockstep streams' runs overlap for the whole chunk) puts both
+streams' 4 x 2 x 256 = 4096 flit cycles a chunk on the shared links: x 1.40 (4096 / 2929), against x 1.17 measured;
+the same timeline with only the same-position runs overlapping gives x 1.20, but the routes say every pair overlaps.
+So the link-level timeline over-predicts by about 2.4 times the excess: the shared links do not carry both streams'
+packets back to back (candidates: the linked run's path reservation admitting the other stream's packets only between
+runs, the per-VC arbitration of the two static request VCs). Settling it needs the probe's own per-packet stamps (A and
+B, issue and the receivers' landings), a device job; MC_RR_SPLIT_K is inert on the release suite and the measured set.
+
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
 Branch `tcheda/automatmul-r2d`. Tools: `scratchpad/r2d/` (`h/`: FIT's harness copy with `nat=1`, an in-place weight
