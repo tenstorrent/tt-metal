@@ -38,7 +38,7 @@ from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import (
     sinkhorn_knopp,
 )
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import TtMHCHead, TtMHCWrap
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand as tt_mhc_expand
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
@@ -392,6 +392,10 @@ def _check_v41_handoff(device, cfg, x, pre, parameters, *, double_sublayer=False
     streams, carry = _up_x(device, x[None]), _up(device, pre[None, None])
     for step, (fn, base, scale) in parameters.items():
         wrap = TtMHCWrap(device, cfg, fn, base, scale)
+        if double_sublayer:
+            # Warm both programs with distinct buffers. Keep the outputs alive to expose stale writes.
+            warm = wrap.forward_with_pre(_up_x(device, -x[None]), _up(device, 1 - pre[None, None]), lambda h: h)
+            snapshots = [ttnn.to_torch(value) for value in warm]
         flat = x.flatten(1)
         logits = F.linear(flat, fn) * torch.rsqrt(flat.square().mean(-1, keepdim=True) + cfg.norm_eps)
         next_pre, post, comb = parametrize(logits, scale, base, cfg)
@@ -409,6 +413,9 @@ def _check_v41_handoff(device, cfg, x, pre, parameters, *, double_sublayer=False
         streams, carry = wrap.forward_with_pre(streams, carry, sublayer)
         _v41_check(f"{step}.streams", x, streams)
         _v41_check(f"{step}.carry", pre, carry)
+        if double_sublayer:
+            for name, saved, value in zip(("streams", "carry"), snapshots, warm, strict=True):
+                assert_equal(saved, ttnn.to_torch(value), name=f"{step}.previous_{name}")
 
 
 def test_v41_pre_handoff(device, expect_error):
