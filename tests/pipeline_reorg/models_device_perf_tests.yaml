@@ -22,6 +22,25 @@
         echo "== $arm $m"; grep -E "passed|failed|Timeout|TT_THROW" $out/llama8b_${arm}_$m.txt | tail -3
       done
     done
+    # Job 2 input: disassemble the math ELF of the SFPU-heavy kernels from the base arm cache.
+    # No device time; the container ships the sfpi objdump.
+    OBJ=/opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-objdump
+    dis=$out/elf; mkdir -p $dis
+    for k in layernorm_sharded sigmoid_gated_rms_norm eltwise_binary_sfpu_no_bcast eltwise_sfpu_metal2 compute; do
+      i=0
+      for e in $(find /tmp/cache_pk3_base -path "*/$k/*" -name "*trisc1*.elf" 2>/dev/null | head -3); do
+        i=$((i+1))
+        $OBJ -d "$e" > "$dis/${k}_$i.dis" 2>/dev/null || true
+      done
+      echo "elf $k: $i listing(s)"
+    done
+    # instruction histogram per listing, so the counts are readable without the full dump
+    for f in $dis/*.dis; do
+      echo "=== $(basename $f) $(grep -cE "^ +[0-9a-f]+:" $f) instructions"
+      grep -oE "\tSFP[A-Z_0-9]*|\tsfp[a-z_0-9]*" $f | sort | uniq -c | sort -rn | head -25
+    done > $dis/histogram.txt 2>&1 || true
+    tar -czf $out/elf.tgz -C $out elf || true
+    rm -rf $dis
     ls -R $out
   model: llk-null-smoke
   skus:
@@ -61,6 +80,25 @@
       grep -o "TT_LLK_NULL[A-Z_]*: [^/]*" $out/$arm/run.log | sort -u || true
       tail -3 $out/$arm/run.log
     done
+    # Job 2 input: disassemble the math ELF of the SFPU-heavy kernels from the base arm cache.
+    # No device time; the container ships the sfpi objdump.
+    OBJ=/opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-objdump
+    dis=$out/elf; mkdir -p $dis
+    for k in layernorm_sharded sigmoid_gated_rms_norm eltwise_binary_sfpu_no_bcast eltwise_sfpu_metal2 compute; do
+      i=0
+      for e in $(find /tmp/cache_pk3_base -path "*/$k/*" -name "*trisc1*.elf" 2>/dev/null | head -3); do
+        i=$((i+1))
+        $OBJ -d "$e" > "$dis/${k}_$i.dis" 2>/dev/null || true
+      done
+      echo "elf $k: $i listing(s)"
+    done
+    # instruction histogram per listing, so the counts are readable without the full dump
+    for f in $dis/*.dis; do
+      echo "=== $(basename $f) $(grep -cE "^ +[0-9a-f]+:" $f) instructions"
+      grep -oE "\tSFP[A-Z_0-9]*|\tsfp[a-z_0-9]*" $f | sort | uniq -c | sort -rn | head -25
+    done > $dis/histogram.txt 2>&1 || true
+    tar -czf $out/elf.tgz -C $out elf || true
+    rm -rf $dis
     ls -R $out
   model: llk-null
   skus:
