@@ -40,6 +40,13 @@
 #define AMM_OPAGE_R1(p, nf) (p)
 #endif
 
+// FIT-1b (DESIGN.md 2.48): with fence-early the writer runs once per program after the block loop; inlined, the compiler
+// spread its code (and the fence's) through the block loop's address range, and RISCV NC's 512 B instruction cache (no
+// prefetch on Blackhole) refetches the loop's lines every block. Out of line and cold (.text.unlikely), it adds nothing
+// to the loop's footprint. Only in AMM_FENCE_EARLY builds: the flush-first writers compile exactly as before.
+#ifdef AMM_FENCE_EARLY
+__attribute__((noinline, cold))
+#endif
 inline void amm_out_r1(uint32_t rt0) {
 #if defined(PROFILE_KERNEL)
     DeviceZoneScopedN("O1_OUT");
