@@ -1,0 +1,12 @@
+Picture against dense, same noise (PSNR-Y / PCC first pass only; our line, frozen before any arm was read: static-background motion at most x1.10 of dense in every window):
+M234 seed 42: 22.7 dB / 0.814, a different picture, x1.107: FAIL. Not rendered on held seeds.
+N: seed 42 27.8 / 0.943, x1.08 pass; seed 51 28.7 / 0.954, x0.99 pass; seed 52 29.3 / 0.955, x1.13 in frames 1-23 (0.298 against 0.264 grey a frame pair): FAIL (x1.03 whole clip).
+NE: seed 42 27.9 / 0.944, x1.06 pass; seed 51 28.8 / 0.954, x0.98 pass; seed 52 29.3 / 0.956, x1.11 in frames 1-23: FAIL.
+Seed 52's miss is +0.03 grey a frame pair on the dense clip's own bump; stills do not show it. Lamps: steady offsets, no switching (left lamp -18.8 grey M234; -4.5 / -4.0 N / NE seed 42; +2.2 / +2.9 seed 52). Blind look (seed 42 mine; 51, 52 a separate judge; keys opened after): no one-sided swimming or geometry change in any pair, arm not told from dense. Limit: seed 52's first second is in the blind set only as crops.
+VBench, arm minus dense: seed 42 imaging_quality -0.008 M234, -0.009 N, -0.006 NE; background, motion_smoothness, subject within 0.004. @VBHELD@
+Sound is a different take (wave cosine 0.45 M234, 0.71-0.81 N, NE), judged by itself: voice likeness above dense on every seed (0.56-0.70 against 0.52-0.67); wrong words lower on seeds 42 and 52, higher on 51. Lips unknown, no measure.
+Seconds (seed 52, warm): dense forward 2.257 s, sparse with the 4 blocks dense 1.517 (-0.740, -33%), all 49 sparse 1.457. Whole call D 15.42, N 12.44 (-2.98 s, -19%), NE 13.94 (-1.48 s, -10%); forwards + stages match the call within 0.03 s.
+Reading: sparse in the middle with nothing kept dense (M234) fails. With forwards 1-2 and the edge blocks dense the picture stays near dense, no visible swimming on 3 seeds, but both arms miss the 1.10 line on 1 of 3, so neither is proposed as a default. The dense end (NE) buys little for half the saving. Forward 2 dense and edge blocks dense are not separated.
+Open: full conformance of N, NE (sinks, our pre-pass); no tree key for per-block or tail-layer protection (driver override here); no noise band for the 1.10 line or VBench; M234 on one seed; lips.
+Files: /home/smarton/fasth3/private/flash-sparse-schedule/, INDEX.txt sha256 @IDX@
+[Authored by AI]

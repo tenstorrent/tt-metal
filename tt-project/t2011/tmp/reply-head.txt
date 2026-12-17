@@ -1,0 +1,13 @@
+Terminal result of the Flash schedule test you asked for (FastH3 task 2011).
+
+Ran: Flash voice form (task 1808 a2: ref2va, a voice + one picture reference), 6 forwards, raw sigmas [1, .825217, .471725, .147401, .049626, .015517, 0], shifts 12 / 3, CFG 1, 243 frames, 1344x768, the same hooked noise in every arm of a seed. Tree ltx-rt c24324150f4f, build 91b739f8f40b, driver sha256 c04127dfbd39. Box: blx04 through its broker (job 228 pilot, job 236 held-out). The voice form's weights and cache are only there (the yyz2-c21u08 lane holds only first + last; the f201 / f202 routes were refused), so the seconds are development figures, relative only, no qualification: our rule over your ask for TYO2 at 160 W.
+
+Arms (forwards from 1; tau 1.25, dense_steps 1, dense_layers 0, block 64, pooled, sinks on):
+D all dense (C = D: Flash runs dense unless asked).
+S6 not run: dense_steps 0 is not valid for a job.
+M234 sparse 2-4, all 49 blocks.
+N sparse 3-6, compact blocks 0, 1, 47, 48 dense: schedule-only, full conformance pending.
+NE sparse 3-4, same blocks dense: schedule-only, full conformance pending.
+A render counts only when its whole 6 x 49 dispatch table equals the expected one; all did.
+
+Mask without padding (padding 0.2%): density 0.255 at block 0 to 0.224 at block 48 (M234, forward 2); N forward 3: 0.248 / 0.230 / 0.214 at blocks 2 / 24 / 46. Of the kept cells: sink columns 17-19%, video-to-video 61-65%.

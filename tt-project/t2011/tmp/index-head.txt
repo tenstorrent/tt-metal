@@ -1,0 +1,19 @@
+Task 2011 (FastH3): Flash sparse schedule test for ltx-rt-mac's attention audit (note 301cc257529f9b3f, user msg 6773).
+Clip: Flash voice form of task 1808 (a2: ref2va, a voice + one picture reference), 6 forwards, 243 frames at 24 fps,
+1344x768, the same hooked start noise in every arm of a seed. Tree ltx-rt c24324150f4f, build 91b739f8f40b.
+Box blx04 through its broker (job 228 pilot seed 42, job 236 held-out seeds 51 and 52): development figures,
+relative only, no qualification.
+Arms (forwards from 1; tau 1.25, dense_steps 1, dense_layers 0, block 64, pooled, sinks on):
+  D     all dense
+  M234  sparse forwards 2-4, all 49 blocks
+  N     sparse forwards 3-6, compact blocks 0, 1, 47, 48 dense (schedule-only, full conformance pending)
+  NE    sparse forwards 3-4, the same blocks dense (schedule-only, full conformance pending)
+  S6    (all sparse) not run: dense_steps 0 is not valid for a job
+In every pair file dense is left and the arm is right. Lossless frames (frames.yuv per arm and seed, hashes in
+tables-s<seed>.txt) are in /home/smarton/fasth3/data/t2011/out/<arm>/s<seed>/; encodes/ holds the delivered encodes.
+Results (line frozen before any arm was read: static-background motion at most x1.10 of dense in every window):
+  M234  seed 42: FAIL (x1.107; PSNR-Y 22.7 dB, PCC 0.814, a different picture). Not rendered on seeds 51 and 52.
+  N     seed 42 pass (x1.084), seed 51 pass (x0.988), seed 52 FAIL in frames 1-23 (x1.132; x1.033 over the whole clip)
+  NE    seed 42 pass (x1.057), seed 51 pass (x0.977), seed 52 FAIL in frames 1-23 (x1.111)
+  Blind look: no one-sided swimming or geometry change in any pair (blind/judgement-s<seed>.txt).
+  Seconds, seed 52 warm: whole call D 15.423, N 12.441, NE 13.940; forward 2.257 dense, 1.517 sparse with 4 blocks dense.

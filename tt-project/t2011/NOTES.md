@@ -225,3 +225,17 @@ Sound of held seeds done (snd/t2011-held), encodes of held seeds done, tables-s{
 Running detached: vb2011held = fasth3-score --list /home/smarton/fasth3/data/t2011/vb/list-held.txt (12 rows).
 Next: when vb2011held ends: report2011.py, index2011.py tmp/index-head.txt, reply on thread 301cc257529f9b3f
 (tmp/reply-head.txt + results), `ttp obligation receipt o1081`, tp-commit, result.json in runs/8175.
+
+16:48 PST (run 8175; the 16:46 label above was 16:41 by the clock): everything is ready but the held VBench rows.
+Running detached since 16:42 PST: vb2011held (12 rows on yyz2-c31u02; logs fill at the end). Order 6901 (task 2003's)
+and order 6883 changed nothing here. EXACT NEXT STEPS once tt-project/state/runs/8175/vb2011held.rc exists:
+ 1. tt-project/t2011/finish2011.sh   -> vbench.txt, tmp/vbheld.txt (the held sentence), INDEX.txt (0 files without a
+    description), tmp/reply.txt; it prints the reply's length (must be under 4000) and the 16 held deltas. Read the
+    deltas: if an arm is clearly under dense on a held seed (more than about 0.01), say so in the Reading line of
+    tmp/reply-body.txt and in the message of tmp/result2011.py, then run finish2011.sh again.
+ 2. ttp note --reply 301cc257529f9b3f "$(cat tt-project/t2011/tmp/reply.txt)"   -> keep the id it prints.
+ 3. ttp obligation receipt o1081 "terminal reply <id> on thread 301cc257529f9b3f; files and INDEX.txt (sha256 ...) in
+    /home/smarton/fasth3/private/flash-sparse-schedule/"
+ 4. tp-commit this folder's changed files (trailer Co-Authored-By), tp-commit --check lists none of ours.
+ 5. python_env/bin/python tt-project/t2011/tmp/result2011.py <reply id> <commit>   -> result.json (status done) in
+    $TTP_RUN_DIR. No device job is left; 10 of 11 renders used; box hours filed for jobs 228 and 236.
