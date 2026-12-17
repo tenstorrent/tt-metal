@@ -20,6 +20,7 @@ from tests.ttnn.utils.docstring_support import (
     docstring_sharded_params,
     interleaved_memory_config,
 )
+from tests.ttnn.unit_tests.operations.conv.test_conv2d import _docstring_sharded_input_config
 
 
 def run_conv(
@@ -1171,20 +1172,6 @@ def test_conv1d_depthwise_bf16_with_fp32_accum_unchanged(device):
 # Docstring-driven tests: each one runs ttnn.conv1d on every case a table or Memory Support item of its docstring lists,
 # checks the output's dtype and layout, and compares the result with torch.
 _DOC_BATCH, _DOC_OUT_CHANNELS, _DOC_LENGTH = 1, 64, 64
-
-
-def _docstring_sharded_input_config(memory_layout, buffer_type, rows, channels):
-    """A two- or four-core shard spec over the flattened [1, 1, N * L, C] input."""
-    if memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
-        end, shard_shape = (1, 0), (rows // 2, channels)
-    elif memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED:
-        end, shard_shape = (1, 0), (rows, channels // 2)
-    else:
-        end, shard_shape = (1, 1), (rows // 2, channels // 2)
-    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*end))})
-    return ttnn.MemoryConfig(
-        memory_layout, buffer_type, ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
-    )
 
 
 def _docstring_conv1d(
