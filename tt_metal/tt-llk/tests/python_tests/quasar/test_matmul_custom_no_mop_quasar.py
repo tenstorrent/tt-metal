@@ -6,9 +6,9 @@
 Exercises _llk_math_matmul_init_no_mop_ / _llk_math_matmul_block_no_mop_. The MOP-based matmul
 programs BANK0 with [REPLAY(0, len), matmul_op] x FIDELITY_PHASES (matmul_op_last closing the
 last phase); the no-MOP path issues that identical stream from the RISC core so MOP BANK0 stays
-free for a fused op. Same replay image and addrmods, so the golden is the ordinary matmul golden,
-the heavyweight one wherever test_matmul_quasar uses it. Any mismatch means the hand-issued stream
-diverged from what the MOP expands to.
+free for a fused op. Same replay image and addrmods, so the golden is the heavyweight matmul
+golden test_matmul_quasar uses. Any mismatch means the hand-issued stream diverged from what the
+MOP expands to.
 
 Axes mirror the Blackhole/Wormhole no-MOP test (test_matmul_custom.py): fidelity x format x
 dest_acc x dimensions. Two things differ from that test, both forced by the arch:
@@ -91,8 +91,8 @@ NUM_FACES_PER_TILE = 4
 DEST_SYNC_MODE = DestSync.Half
 
 
-# Plain (non-2x) formats out of Quasar's matmul set. MX formats are covered by the 2x test below,
-# which needs the MX golden machinery anyway.
+# Plain (non-2x) formats out of Quasar's matmul set. MX runs in the MXFP4_2x test below instead,
+# because that variant issues a different stream: a shorter replay and other closing addrmods.
 MATMUL_FORMATS = input_output_formats([DataFormat.Float16_b])
 
 
