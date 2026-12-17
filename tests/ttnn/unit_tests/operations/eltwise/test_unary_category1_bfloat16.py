@@ -367,7 +367,18 @@ def test_erfinv_error_bound(device):
     ref = torch.erfinv(x.double())
     result = ttnn.to_torch(ttnn.erfinv(to_tt_tensor(x, device))).double()
     err = (result - ref).abs()
+    # The 0.02 floor covers tiny |x| (1e-3 to 1e-2), where calculated_value cancels toward 0.
     assert torch.all(err <= torch.clamp(0.06 * ref.abs(), min=0.02)), err.max()
+
+    if is_quasar():
+        # (0.95, 1): a = 1 - x^2 is small, the 16-bit Dest log reduction matters most and erfinv grows fastest.
+        near_one = torch.cat(
+            [generate_bfloat16_bits_in_range(0.95, 0.999), generate_bfloat16_bits_in_range(-0.999, -0.95)]
+        )
+        ref = torch.erfinv(near_one.double())
+        result = ttnn.to_torch(ttnn.erfinv(to_tt_tensor(near_one, device))).double()
+        rel = (result - ref).abs() / ref.abs()
+        assert torch.all(rel <= 2.0**-7), rel.max()
 
     edges = torch.tensor([[1.0, -1.0, float("nan"), -float("nan")] * 8], dtype=torch.bfloat16)
     edge_result = ttnn.to_torch(ttnn.erfinv(to_tt_tensor(edges, device)))
