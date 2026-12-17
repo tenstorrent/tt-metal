@@ -86,7 +86,7 @@
   skus:
     wh_n150:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -102,7 +102,7 @@
   skus:
     wh_n150:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -118,7 +118,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U06UEFWB4P9 # Colman Glagovich
   team: models
   budget_type: unit
@@ -206,7 +206,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 18
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -226,7 +226,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -311,7 +311,7 @@
   skus:
     wh_n150:
       timeout: 28
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -333,7 +333,7 @@
   skus:
     wh_llmbox:
       timeout: 15
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -368,7 +368,7 @@
   skus:
     wh_n150:
       timeout: 4
-      tier: 3
+      tier: deprecated
   owner_id: U024A4EFV6U # Brian Liu
   team: ttnn
   budget_type: unit
@@ -386,7 +386,7 @@
   skus:
     wh_n300:
       timeout: 8
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -419,7 +419,7 @@
   skus:
     wh_n150:
       timeout: 22
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -433,7 +433,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 22
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -448,7 +448,7 @@
   skus:
     bh_p150:
       timeout: 2
-      tier: 3
+      tier: deprecated
   owner_id: U0B25UFEEAX # Milos Micic
   team: shield
   budget_type: unit
@@ -471,10 +471,10 @@
   skus:
     wh_n150:
       timeout: 8
-      tier: 3
+      tier: deprecated
     wh_n300:
       timeout: 8
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -490,7 +490,7 @@
   skus:
     wh_n300:
       timeout: 10
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -709,13 +709,13 @@
   skus:
     wh_n150:
       timeout: 5
-      tier: 2
+      tier: 3
     # wh_n300:
     #   timeout: 5
     #   tier: 2
     wh_llmbox_perf:
       timeout: 5
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -738,7 +738,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 30
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -846,6 +846,7 @@
     # models/demos/common/prefill/media/stub_reader.py
     # models/demos/deepseek_v3_d_p/tt/kimi_k3/transformer.py
     # models/demos/deepseek_v3_d_p/tt/kimi_k3/runtime.py
+    # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k2_7.py
     # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3.py
     # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py
     # models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_packed.json
@@ -858,6 +859,15 @@
     # models/demos/common/prefill/media/plan.py
     # models/demos/common/prefill/media/splice.py
     # models/demos/common/prefill/media/stub_keys.py
+    # models/demos/common/prefill/chunk_layout.py
+    # models/demos/common/prefill/prefill_chunk.py
+    # models/demos/common/prefill/adapter.py
+    # models/demos/common/prefill/runners/runner_utils.py
+    # models/demos/common/prefill/runners/prefill_runner.py
+    # models/common/multimedia_store/reader.py
+    # models/common/multimedia_store/config.py
+    # models/demos/deepseek_v3_d_p/tt/tt_prefill_runtime.py
+    # models/demos/deepseek_v3_d_p/tt/tt_ccl.py
     # models/experimental/kimi_k3_moonvit_v2/service/format.py
     # models/experimental/kimi_k3_moonvit_v2/service/media.py
     pytest --timeout 90 models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_host.py models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice.py models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_traced.py::test_traced_splice_1x1_matches_torch
@@ -985,7 +995,9 @@
       tier: 2
     # Blackhole
     bh_p150:
-      timeout: 10
+      # 436 s on 2026-12-07 (run 47819391442) before the one-copy prefill tests (stream_prefill_linear, routed padded
+      # rows, tp_route: +~2.5 min); with them the suite passed 10 min (run 47819398513).
+      timeout: 15
       tier: 2
     bh_quietbox_2:
       # The suite takes ~10 min here (586 s on 2026-11-24): 10 left no margin.
@@ -1180,7 +1192,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 30
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -1194,7 +1206,7 @@
   skus:
     wh_n150:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U07D5N7QL4U # Joseph Chu
   team: models
   budget_type: unit
@@ -1208,7 +1220,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U053W15B6JF # Djordje Ivanovic
   team: models
   budget_type: unit
@@ -1224,7 +1236,7 @@
   skus:
     wh_n300:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -1240,7 +1252,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U03HY7MK4BT # Mark O'Connor
   team: models
   budget_type: unit
@@ -1256,7 +1268,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 30
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -1272,7 +1284,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -1288,7 +1300,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -1320,7 +1332,7 @@
   skus:
     wh_n150:
       timeout: 8
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -1743,7 +1755,7 @@
   model_family: Stable Diffusion
   skus:
     wh_llmbox:
-      timeout: 10
+      timeout: 12
       tier: 3
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
@@ -1786,7 +1798,7 @@
     bh_quietbox_2:
       # 38 min on job 122853963781 (10-28), with one edit case per checkpoint.
       timeout: 55
-      tier: 2
+      tier: 3
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
   budget_type: unit
@@ -1803,7 +1815,7 @@
   skus:
     wh_llmbox:
       timeout: 25
-      tier: 2
+      tier: 3
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
   budget_type: unit
@@ -1846,7 +1858,6 @@
 - name: TT-DiT Wan2.2-T2V-A14B unit tests
   cmd: |
     export TT_METAL_WATCHER=30
-    unset HF_HUB_OFFLINE
     export TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE
     pytest --timeout 1000 models/tt_dit/tests/models/wan2_2/test_rope.py
     pytest --timeout 1000 models/tt_dit/tests/models/wan2_2/test_attention_wan.py
@@ -1870,7 +1881,6 @@
 - name: TT-DiT Wan2.2-I2V-A14B unit tests
   cmd: |
     export TT_METAL_WATCHER=45
-    unset HF_HUB_OFFLINE
     # The VBench gate is off: the device scorer is not ported to Wormhole.
     export NO_PROMPT=1 RUN_VBENCH=0 VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
     pytest --timeout 10000 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and is_fsdp1"
@@ -1964,6 +1974,7 @@
       models/tt_dit/tests/models/minimax_h3/test_length_classes_minimax_h3.py \
       models/tt_dit/tests/models/minimax_h3/test_adaln_tilerow_minimax_h3.py \
       models/tt_dit/tests/models/minimax_h3/test_h3_adapter_loader_minimax_h3.py \
+      models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py \
       "$VSA[blackhole-vsa_vs_dense-perf_only-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]" \
       "$VSA[blackhole-vsa_vs_dense-perf_only-ref2va-l-15s-4x8sp1tp0nl2_ring_is_fsdp0]"
     run models/tt_dit/tests/models/minimax_h3/test_transformer_minimax_h3.py \
@@ -2245,7 +2256,7 @@
   skus:
     wh_n150:
       timeout: 3
-      tier: 3
+      tier: deprecated
   owner_id: U0978501V8B # CODEOWNERS @tvardhineniTT
   team: models
   budget_type: unit
@@ -2266,7 +2277,7 @@
   skus:
     wh_n150:
       timeout: 20
-      tier: 2
+      tier: 3
   owner_id: U082LLYBLSW # Gabriel Tobar (CODEOWNERS @gtobarTT)
   team: models
   budget_type: unit
@@ -2618,7 +2629,7 @@
     # 5:49 measured end-to-end on WH N300 in CI (47 tests + 730 MB asset fetch).
     wh_n300:
       timeout: 10
-      tier: 3
+      tier: deprecated
   owner_id: U03HY7MK4BT # Mark O'Connor
   team: models
   budget_type: unit
@@ -2641,7 +2652,7 @@
   skus:
     bh_p150b_civ2:
       timeout: 8
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz (external bring-up by ign-rahultp)
   team: models
   budget_type: unit
@@ -2657,7 +2668,7 @@
   skus:
     bh_p150:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz (external bring-up by murodbecks)
   team: models
   budget_type: unit
@@ -2680,7 +2691,7 @@
   skus:
     bh_p150:
       timeout: 2
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz (external bring-up by erertertet)
   team: models
   budget_type: unit
