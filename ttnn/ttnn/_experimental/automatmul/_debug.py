@@ -96,6 +96,10 @@ ones this package applies (the ops' arguments):
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
   TOUT=raw|reconf     C++: BANDS output slots unaligned / the packer reconfigured before the final pack (the
                       block-float tiny-output probe)
+  GCB_SWAP=1          C++ (GCB, DESIGN.md 2.50): the global_cb program's RISCs swapped (activation gather on NoC0, the
+                      global CB consumer on NoC1): the race test's second arm
+  GCB_PLANT=1         C++ (GCB): the planted race: every global CB page acked to the prefetcher before compute has read
+                      it (the race test must fail with it; never for use)
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / _*_DELAY / _DEPTH / _NSP / _DBG*, XRS_*, are refused as
 unknown since DESIGN.md §2.34.)
