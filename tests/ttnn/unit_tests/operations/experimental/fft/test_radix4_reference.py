@@ -264,8 +264,13 @@ def test_twiddle_generator_matches_butterfly_math():
             for k in range(S):
                 lo = g * group + k
                 a2, b2, c2, d2 = radix4_fused_butterfly(
-                    X[lo], X[lo + S], X[lo + 2 * S], X[lo + 3 * S],
-                    w_half[k], w_quarter[k], w_q_nj[k],
+                    X[lo],
+                    X[lo + S],
+                    X[lo + 2 * S],
+                    X[lo + 3 * S],
+                    w_half[k],
+                    w_quarter[k],
+                    w_q_nj[k],
                 )
                 X[lo] = a2
                 X[lo + S] = b2
