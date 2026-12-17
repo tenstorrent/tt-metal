@@ -612,25 +612,25 @@ def _write(
         try:
             for staged_file in staged_files:
                 target = resolved_out / staged_file.name
-                existed = target.exists() or target.is_symlink()
-                if existed:
+                if target.exists() or target.is_symlink():
                     backup = backup_path / staged_file.name
-                    os.replace(target, backup)
                     backed_up.append((backup, target))
-                os.replace(staged_file, target)
-                if not existed:
+                    os.replace(target, backup)
+                else:
                     installed.append(target)
+                os.replace(staged_file, target)
             for path in stale:
                 if path.name not in new_names and (path.exists() or path.is_symlink()):
                     backup = backup_path / path.name
-                    os.replace(path, backup)
                     backed_up.append((backup, path))
+                    os.replace(path, backup)
         except BaseException as install_err:
             try:
                 for target in reversed(installed):
                     target.unlink(missing_ok=True)
                 for backup, target in reversed(backed_up):
-                    os.replace(backup, target)
+                    if backup.exists() or backup.is_symlink():
+                        os.replace(backup, target)
             except BaseException as restore_err:
                 keep_staging = True
                 msg = (
@@ -640,6 +640,9 @@ def _write(
                 if not isinstance(restore_err, Exception):
                     warnings.warn(msg, RuntimeWarning, stacklevel=warn_stacklevel - 1)
                     raise
+                if not isinstance(install_err, Exception):
+                    warnings.warn(msg, RuntimeWarning, stacklevel=warn_stacklevel - 1)
+                    raise install_err from restore_err
                 raise RuntimeError(msg) from restore_err
             raise
     except BaseException:
@@ -679,18 +682,24 @@ def write(
     max_shard_size: int | str = "5GB",
     patch_hf_config: ConfigPatcher | None = None,
 ) -> Path:
-    """Write canonical *parameters*, ``(name, array)`` pairs, as a HuggingFace model directory according to *spec*.
+    """Write canonical *parameters*, ``(name, array)`` pairs (not a mapping; pass ``state_dict.items()``), as a
+    HuggingFace model directory according to *spec*.
 
     Every TTML parameter *spec* maps must come exactly once; each :class:`~ttml.formats.WeightRule` transforms its TTML
-    tensors into HF tensors (:func:`~ttml.formats.apply_to_target`) and writes them as *dtype*. Weights are laid out as
-    ``save_pretrained`` lays them out: one ``model.safetensors``, or shards of at most *max_shard_size* with
-    ``model.safetensors.index.json``, following *spec*'s rule order. A shard is written as soon as its tensors are in, so
-    host RAM holds about one shard when parameters arrive in rule order. Config and tokenizer files of *hf_source_dir*
-    are copied alongside with ``config.json`` updated to match *dtype* and patched by ``spec.patch_hf_config`` followed
-    by *patch_hf_config* (if both are omitted while *hf_source_dir* contains ``config.json``, a ``UserWarning`` is
-    emitted). Rank-0 / single-process only.
+    tensors into HF tensors (:func:`~ttml.formats.apply_to_target`) and writes them as *dtype*. Yielded arrays may be
+    retained without copying until their shard is flushed, so producers must not mutate or reuse an array buffer between
+    yields. Weights are laid out as ``save_pretrained`` lays them out: one ``model.safetensors``, or shards of at most
+    *max_shard_size* with ``model.safetensors.index.json``, following *spec*'s rule order. A shard is written as soon as
+    its tensors are in, so host RAM holds about one shard when parameters arrive in rule order. Config and tokenizer
+    files of *hf_source_dir* are copied alongside with ``config.json`` updated to match *dtype* and patched in place
+    (return values are ignored) by ``spec.patch_hf_config`` followed by *patch_hf_config* (if both are omitted while
+    *hf_source_dir* contains ``config.json``, a ``UserWarning`` is emitted). Rank-0 / single-process only.
     """
     _check_rank_zero("write")
+    if isinstance(parameters, Mapping):
+        raise TypeError(
+            "parameters must be an iterable of (name, array) pairs, not a Mapping (pass parameters.items())"
+        )
     return _write(
         parameters,
         spec,
@@ -716,13 +725,13 @@ def export(
 
     By default, resolves ``type(model).hf_spec(model.config, parameter_names)`` (fail-closed: raises ``TypeError`` if
     the model class does not define ``hf_spec``). Pass *spec* to override (an :class:`HfSpec`, a ``(ModelClass,
-    config)`` pair, or a callable ``parameter_names -> HfSpec``). An explicit *patch_hf_config* chains after the
-    resolved spec's own ``patch_hf_config`` (if neither is set when *hf_source_dir* contains ``config.json``, a
-    ``UserWarning`` is emitted). Each parameter is gathered to the host and put in canonical layout first
-    (:func:`~ttml.distributed_checkpointing.canonical_parameters`), so DP, FSDP, and TP models export identically to a
-    single-device model; FSDP modules left gathered raise :class:`~ttml.distributed_checkpointing.CheckpointError`.
-    Rank-0 / single-process only; for multi-host TP/FSDP jobs, save a DCP checkpoint and run
-    :func:`export_from_checkpoint` on rank 0 or offline.
+    config)`` pair, or a callable ``parameter_names -> HfSpec``). An explicit *patch_hf_config* mutates the copied
+    ``config.json`` dict in place (return value ignored) and chains after the resolved spec's own ``patch_hf_config``
+    (if neither is set when *hf_source_dir* contains ``config.json``, a ``UserWarning`` is emitted). Each parameter is
+    gathered to the host and put in canonical layout first (:func:`~ttml.distributed_checkpointing.canonical_parameters`),
+    so DP, FSDP, and TP models export identically to a single-device model; FSDP modules left gathered raise
+    :class:`~ttml.distributed_checkpointing.CheckpointError`. Rank-0 / single-process only; for multi-host TP/FSDP jobs,
+    save a DCP checkpoint and run :func:`export_from_checkpoint` on rank 0 or offline.
     """
     _check_rank_zero("export")
     check_spec_kind(model, spec)
@@ -759,9 +768,9 @@ def export_from_checkpoint(
     with no device: the offline counterpart of :func:`export`, for runs sharded over many devices or hosts.
 
     *spec* is an :class:`HfSpec`, a ``(ModelClass, config)`` pair where ``ModelClass`` defines ``hf_spec``, or a
-    callable ``parameter_names -> HfSpec``. An explicit *patch_hf_config* chains after the resolved spec's own
-    ``patch_hf_config`` (if neither is set when *hf_source_dir* contains ``config.json``, a ``UserWarning`` is emitted).
-    Rank-0 / single-process only.
+    callable ``parameter_names -> HfSpec``. An explicit *patch_hf_config* mutates the copied ``config.json`` dict in
+    place (return value ignored) and chains after the resolved spec's own ``patch_hf_config`` (if neither is set when
+    *hf_source_dir* contains ``config.json``, a ``UserWarning`` is emitted). Rank-0 / single-process only.
     """
     _check_rank_zero("export_from_checkpoint")
     check_spec_kind(None, spec)

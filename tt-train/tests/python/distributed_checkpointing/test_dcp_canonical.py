@@ -1005,6 +1005,10 @@ def test_iter_canonical_default_order_is_sorted_and_preserve_order_is_opt_in(tmp
     assert from_keys == requested
     with expect_error(TypeError, "iterable of role names"):
         dcp.inspect_model(object(), roles={"param": 1})
+    with expect_error(ValueError, "roles elements must be in"):
+        dcp.inspect_model(object(), roles=("optimizer_state",))
+    with expect_error(ValueError, "roles elements must be in"):
+        dcp.canonical_parameters(object(), roles=("optimizer_state",))
     with expect_error(TypeError, "Index or None"):
         dcp.iter_canonical("unused", index="bad")
 

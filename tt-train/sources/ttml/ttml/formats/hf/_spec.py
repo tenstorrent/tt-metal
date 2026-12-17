@@ -45,7 +45,8 @@ class HfSpec(FormatSpec):
 
     Model classes declare ``@classmethod def hf_spec(cls, config, parameter_names=None) -> HfSpec``; ``ttml.formats.hf``
     executes the spec's declarative :class:`~ttml.formats.WeightRule` entries and owns writing the safetensors
-    directory.
+    directory. When provided, ``patch_hf_config`` mutates a copied ``config.json`` dict in place (any return value is
+    ignored).
     """
 
     patch_hf_config: ConfigPatcher | None = None
@@ -104,22 +105,25 @@ def sync_tie_word_embeddings(tied: bool, hf_config: dict[str, Any], *, default: 
         hf_config["tie_word_embeddings"] = False
 
 
+def _llama3_fields(rs: Any) -> dict[str, Any]:
+    return {
+        "factor": rs.scaling_factor,
+        "high_freq_factor": rs.high_freq_factor,
+        "low_freq_factor": rs.low_freq_factor,
+        "original_max_position_embeddings": rs.original_context_length,
+    }
+
+
 def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
     """Keep RoPE fields (``rope_theta``, ``rope_parameters``, ``rope_scaling``) consistent with *config* across
     ``transformers`` v4 and v5 schemas."""
     rs = getattr(config, "rope_scaling", None)
     has_llama3 = rs is not None and rs.scaling_factor != 0.0 and rs.original_context_length != 0
+    llama3 = _llama3_fields(rs) if has_llama3 else None
     if isinstance(hf_config.get("rope_parameters"), dict):
         cur = hf_config["rope_parameters"]
-        if has_llama3:
-            expected = {
-                "rope_type": "llama3",
-                "rope_theta": config.rope_theta,
-                "factor": rs.scaling_factor,
-                "high_freq_factor": rs.high_freq_factor,
-                "low_freq_factor": rs.low_freq_factor,
-                "original_max_position_embeddings": rs.original_context_length,
-            }
+        if llama3 is not None:
+            expected = {"rope_type": "llama3", "rope_theta": config.rope_theta, **llama3}
             if any(cur.get(k) != v for k, v in expected.items()):
                 hf_config["rope_parameters"] = expected
         elif rs is not None:
@@ -138,21 +142,12 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
     if rs is None:
         return
     cur_scaling = hf_config.get("rope_scaling")
-    if has_llama3:
-        expected_scaling = {
-            "rope_type": "llama3",
-            "factor": rs.scaling_factor,
-            "high_freq_factor": rs.high_freq_factor,
-            "low_freq_factor": rs.low_freq_factor,
-            "original_max_position_embeddings": rs.original_context_length,
-        }
+    if llama3 is not None:
+        expected_scaling = {"rope_type": "llama3", **llama3}
         cur_is_matching = (
             isinstance(cur_scaling, dict)
             and cur_scaling.get("rope_type", cur_scaling.get("type")) == "llama3"
-            and cur_scaling.get("factor") == rs.scaling_factor
-            and cur_scaling.get("high_freq_factor") == rs.high_freq_factor
-            and cur_scaling.get("low_freq_factor") == rs.low_freq_factor
-            and cur_scaling.get("original_max_position_embeddings") == rs.original_context_length
+            and all(cur_scaling.get(k) == v for k, v in llama3.items())
         )
         if not cur_is_matching:
             hf_config["rope_scaling"] = expected_scaling
@@ -267,12 +262,13 @@ def resolve_rule_primaries(
 
 
 def check_fused_layout(rule: WeightRule, transform: Any, tp_split: Sequence[int]) -> None:
-    """Refuse a fused TTML parameter whose row/column order in DCP disagrees with the HF tensors *rule* cuts it into.
+    """Refuse a TP-sharded fused TTML parameter whose row/column layout in DCP disagrees with *rule*'s HF cuts.
 
-    Applies to ``1 TTML <-> N target`` rules with ``combine`` in ``("concat_rows", "concat_cols")``: DCP puts a fused
-    parameter back in canonical order using the layer's ``fused_segments``, and *rule* cuts those canonical segments
-    into HF tensors. If the two disagree on segment sizes, rows would be cut in the wrong places silently; comparing
-    the DCP ``transform`` against :func:`~ttml.distributed_checkpointing.fused_segments` catches any mismatch up front.
+    Applies to ``1 TTML <-> N target`` rules with ``combine`` in ``("concat_rows", "concat_cols")``: when the parameter
+    is TP-sharded along the fused axis, DCP puts it back in canonical order using the layer's ``fused_segments``, and
+    *rule* cuts those canonical segments into HF tensors. Comparing the DCP ``transform`` against
+    :func:`~ttml.distributed_checkpointing.fused_segments` catches segment-size mismatches under TP up front (at TP=1,
+    or when two equal-size segments are swapped, both sides produce the same transform).
     """
     if not isinstance(rule, WeightRule):
         raise TypeError(f"rule must be a WeightRule, got {type(rule).__name__}")

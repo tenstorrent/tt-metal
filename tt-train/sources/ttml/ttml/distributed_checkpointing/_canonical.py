@@ -95,15 +95,20 @@ class _DefaultRole:
 _DEFAULT_ROLE = _DefaultRole()
 
 
-def _validate_roles(roles: Iterable[str] | None) -> frozenset[str] | None:
+_LIVE_ROLES = frozenset({"param", "buffer"})
+
+
+def _validate_roles(
+    roles: Iterable[str] | None, *, valid_roles: frozenset[str] = _VALID_ROLES
+) -> frozenset[str] | None:
     if roles is None:
         return None
     if isinstance(roles, (str, bytes, bytearray, Mapping)) or not isinstance(roles, Iterable):
         raise TypeError(f"roles must be an iterable of role names or None, got {type(roles).__name__}")
     validated: set[str] = set()
     for role in roles:
-        if not isinstance(role, str) or role not in _VALID_ROLES:
-            raise ValueError(f"roles elements must be in {sorted(_VALID_ROLES)}, got {role!r}")
+        if not isinstance(role, str) or role not in valid_roles:
+            raise ValueError(f"roles elements must be in {sorted(valid_roles)}, got {role!r}")
         validated.add(role)
     if not validated:
         raise ValueError("roles must be non-empty or None")
@@ -129,12 +134,14 @@ def _validate_names(names: Iterable[str] | None, *, preserve_order: bool = False
 
 
 def inspect_model(model, *, roles: Iterable[str] | None = ("param",)) -> dict[str, TensorInfo]:
-    """Return ``{fqn: TensorInfo}`` for every tensor of the live ``model`` matching ``roles``, without reading any
-    tensor bytes. The live counterpart of :func:`read_index`'s ``entries``.
+    """Return ``{fqn: TensorInfo}`` for every tensor of the live ``model`` matching ``roles`` (``"param"`` and/or
+    ``"buffer"``), without reading any tensor bytes.
 
-    Pure read (any subset of ranks may call it); refuses still-gathered FSDP modules (``CheckpointError``) so callers
-    can validate shapes, dtypes, and layouts before streaming parameters."""
-    allowed = _validate_roles(roles)
+    The live counterpart of :func:`read_index`'s ``entries``, except returned keys omit the leading ``"model/"`` prefix
+    that ``entries`` keeps (each value's ``TensorInfo.key`` retains it). Pure read (any subset of ranks may call it);
+    refuses still-gathered FSDP modules (``CheckpointError``) so callers can validate shapes, dtypes, and layouts before
+    streaming parameters."""
+    allowed = _validate_roles(roles, valid_roles=_LIVE_ROLES)
     check_fsdp_resharded(model)
     return {
         live.key[len(MODEL_PREFIX) :]: live.info
@@ -299,7 +306,7 @@ def canonical_parameters(
     canonical order. One parameter is held on the host at a time. By default ``roles=("param",)`` skips buffers; pass
     ``roles=("param", "buffer")`` to include mapped buffers. This is a pure read (any subset of ranks may call it);
     FSDP modules left gathered must be resharded on every rank first."""
-    allowed = _validate_roles(roles)
+    allowed = _validate_roles(roles, valid_roles=_LIVE_ROLES)
     wanted = _validate_names(names, preserve_order=preserve_order)
     check_fsdp_resharded(model)
     live = [lt for lt in collect_model(model) if allowed is None or lt.info.role in allowed]

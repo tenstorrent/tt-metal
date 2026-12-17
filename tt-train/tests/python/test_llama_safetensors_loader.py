@@ -2731,6 +2731,191 @@ class TestWrite:
         assert got_off["tie_word_embeddings"] is True
         assert got_off["tag"] == ["model", "kwarg"]
 
+    def test_ctrl_c_after_replace_restores_all_files_and_preserves_interrupt_on_restore_failure(
+        self, tmp_path, monkeypatch, expect_error
+    ):
+        """A KeyboardInterrupt right after any os.replace must roll back cleanly, and an OSError during rollback
+        after KeyboardInterrupt must still re-raise KeyboardInterrupt (not RuntimeError)."""
+        spec = HfSpec(
+            rules=(
+                WeightRule.one_to_one("a", "w1.weight", (4, 4)),
+                WeightRule.one_to_one("b", "w2.weight", (4, 4)),
+            )
+        )
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "config.json").write_text(json.dumps({"model_type": "llama"}), encoding="utf-8")
+
+        out = tmp_path / "out"
+        orig_a = np.ones((4, 4), np.float32)
+        orig_b = np.full((4, 4), 2.0, np.float32)
+        hf_format.write(
+            [("a", orig_a), ("b", orig_b)],
+            spec,
+            out,
+            dtype=np.float32,
+            hf_source_dir=src,
+            max_shard_size=80,
+            patch_hf_config=lambda _c: None,
+        )
+        snapshot = {p.name: p.read_bytes() for p in sorted(out.iterdir())}
+        assert "model.safetensors.index.json" in snapshot
+
+        new_a = np.full((4, 4), 9.0, np.float32)
+        new_b = np.full((4, 4), 8.0, np.float32)
+        real_replace = os.replace
+
+        # Count how many os.replace calls a single-file export over the sharded export makes.
+        probe_out = tmp_path / "probe_out"
+        probe_out.mkdir()
+        for name, data in snapshot.items():
+            (probe_out / name).write_bytes(data)
+        total_replaces = 0
+
+        def counting_replace(src_p, dst_p):
+            nonlocal total_replaces
+            total_replaces += 1
+            return real_replace(src_p, dst_p)
+
+        monkeypatch.setattr(os, "replace", counting_replace)
+        hf_format.write(
+            [("a", new_a), ("b", new_b)],
+            spec,
+            probe_out,
+            dtype=np.float32,
+            hf_source_dir=src,
+            patch_hf_config=lambda _c: None,
+        )
+        assert total_replaces >= 5
+
+        # Interrupt immediately AFTER each os.replace returns (before the next Python statement): rollback must
+        # restore every single file byte-for-byte with no leftovers.
+        for fail_at in range(1, total_replaces + 1):
+            seen = 0
+            raised = False
+
+            def interrupt_after(src_p, dst_p, *, _target=fail_at):
+                nonlocal seen, raised
+                res = real_replace(src_p, dst_p)
+                if not raised:
+                    seen += 1
+                    if seen == _target:
+                        raised = True
+                        raise KeyboardInterrupt("ctrl-c right after rename")
+                return res
+
+            monkeypatch.setattr(os, "replace", interrupt_after)
+            with expect_error(KeyboardInterrupt, "ctrl-c right after rename"):
+                hf_format.write(
+                    [("a", new_a), ("b", new_b)],
+                    spec,
+                    out,
+                    dtype=np.float32,
+                    hf_source_dir=src,
+                    patch_hf_config=lambda _c: None,
+                )
+            monkeypatch.setattr(os, "replace", real_replace)
+            after = {p.name: p.read_bytes() for p in sorted(out.iterdir())}
+            assert after == snapshot, f"broken out_dir after interrupt at replace #{fail_at}"
+
+        # KeyboardInterrupt during install + OSError during restore must re-raise KeyboardInterrupt (not RuntimeError),
+        # warn, and keep the .backup staging directory intact regardless of iterdir() order.
+        backed_up_once = False
+        interrupted = False
+
+        def interrupt_then_restore_oserror(src_p, dst_p):
+            nonlocal backed_up_once, interrupted
+            if interrupted and ".backup" in str(src_p):
+                raise OSError("restore failed")
+            if backed_up_once and not interrupted:
+                interrupted = True
+                raise KeyboardInterrupt("ctrl-c during install")
+            res = real_replace(src_p, dst_p)
+            if ".backup" in str(dst_p):
+                backed_up_once = True
+            return res
+
+        monkeypatch.setattr(os, "replace", interrupt_then_restore_oserror)
+        with pytest.warns(RuntimeWarning, match="prior files are preserved"):
+            with expect_error(KeyboardInterrupt, "ctrl-c during install"):
+                hf_format.write(
+                    [("a", new_a), ("b", new_b)],
+                    spec,
+                    out,
+                    dtype=np.float32,
+                    hf_source_dir=src,
+                    patch_hf_config=lambda _c: None,
+                )
+        monkeypatch.setattr(os, "replace", real_replace)
+        kept = list(tmp_path.glob(f".hf_export_{out.name}_*"))
+        assert len(kept) == 1 and any((kept[0] / ".backup").iterdir())
+
+    def test_write_rejects_mapping_and_patch_hf_config_round_trips_through_from_hf(self, tmp_path, expect_error):
+        from ttml.models.llama import LlamaConfig, LlamaRopeScalingConfig, patch_hf_config
+
+        spec = HfSpec(rules=(WeightRule.one_to_one("a", "w.weight", (4, 2)),))
+        with expect_error(TypeError, "not a Mapping"):
+            hf_format.write({"a": np.zeros((4, 2), np.float32)}, spec, tmp_path / "out", dtype=np.float32)  # type: ignore[arg-type]
+
+        # Stale config.json patched by patch_hf_config must round-trip cleanly back through LlamaConfig.from_hf.
+        for label, rope_scaling, expect_factor in (
+            (
+                "llama3",
+                LlamaRopeScalingConfig(
+                    scaling_factor=8.0, high_freq_factor=4.0, low_freq_factor=1.0, original_context_length=8192
+                ),
+                8.0,
+            ),
+            ("unscaled", LlamaRopeScalingConfig(), 0.0),
+        ):
+            cfg = LlamaConfig(
+                hidden_size=128,
+                intermediate_size=256,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                vocab_size=128,
+                max_position_embeddings=64,
+                rope_theta=500000.0,
+                rms_norm_eps=1e-5,
+                rope_scaling=rope_scaling,
+                weight_tying=WeightTyingType.Enabled,
+            )
+            stale = {
+                "model_type": "llama",
+                "hidden_size": 512,
+                "intermediate_size": 1024,
+                "num_hidden_layers": 8,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 8,
+                "vocab_size": 512,
+                "rope_theta": 10000.0,
+                "rms_norm_eps": 1e-6,
+                "tie_word_embeddings": False,
+                "rope_scaling": {
+                    "rope_type": "llama3",
+                    "factor": 32.0,
+                    "high_freq_factor": 4.0,
+                    "low_freq_factor": 1.0,
+                    "original_max_position_embeddings": 8192,
+                },
+            }
+            patch_hf_config(cfg, stale)
+            cfg_dir = tmp_path / f"rt_{label}"
+            cfg_dir.mkdir()
+            (cfg_dir / "config.json").write_text(json.dumps(stale), encoding="utf-8")
+            reloaded = LlamaConfig.from_hf(cfg_dir, max_position_embeddings=64)
+            assert reloaded.hidden_size == 128
+            assert reloaded.intermediate_size == 256
+            assert reloaded.num_hidden_layers == 2
+            assert reloaded.num_attention_heads == 4
+            assert reloaded.num_key_value_heads == 2
+            assert reloaded.vocab_size == 128
+            assert reloaded.rope_theta == 500000.0
+            assert reloaded.rms_norm_eps == 1e-5
+            assert reloaded.weight_tying == WeightTyingType.Enabled
+            assert reloaded.rope_scaling.scaling_factor == expect_factor
+
 
 class TestExportFromCheckpointValidation:
     """Device-free: ``hf.export_from_checkpoint`` validates keys, shapes, and dtypes before touching out_dir."""
