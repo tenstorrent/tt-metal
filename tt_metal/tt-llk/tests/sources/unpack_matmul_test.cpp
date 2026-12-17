@@ -25,6 +25,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_STREAM_NARROW)
+#define MATMUL_UNPACK_INIT_TEMPLATE_ARGS 0 /*kernel_broadcast_a*/, 0 /*kernel_broadcast_b*/, false /*auto_ttsync*/, !is_fp32_dest_acc_en /*stream_narrow*/
+#else
+#define MATMUL_UNPACK_INIT_TEMPLATE_ARGS
+#endif
     _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
         formats.unpack_A_src,
         formats.unpack_B_src,
@@ -39,7 +44,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_unpack_configure_stoch_rnd_<STOCHASTIC_RND>();
     const ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(params.in0_tile_r_dim, params.in0_tile_c_dim);
     const ckernel::TensorShape in1_tensor_shape = ckernel::tensor_shape_from_tile_dims(params.in1_tile_r_dim, params.in1_tile_c_dim);
-    _llk_unpack_AB_matmul_init_<>(params.UNPACK_TRANSPOSE_FACES, params.CT_DIM, params.RT_DIM, params.KT_DIM, in0_tensor_shape, in1_tensor_shape);
+    _llk_unpack_AB_matmul_init_<MATMUL_UNPACK_INIT_TEMPLATE_ARGS>(
+        params.UNPACK_TRANSPOSE_FACES, params.CT_DIM, params.RT_DIM, params.KT_DIM, in0_tensor_shape, in1_tensor_shape);
     for (std::uint32_t j = 0; j < params.KT_DIM; j++)
     {
         _llk_unpack_AB_matmul_<>(
