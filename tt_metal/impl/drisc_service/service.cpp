@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
 #include <sys/mman.h>
 #include <thread>
 #include <tuple>
@@ -244,11 +245,13 @@ const tt::llrt::RunTimeOptions& runtime_options() {
 metal_SocDescriptor soc_descriptor(tt::umd::Cluster& cluster, ChipId chip) {
     const tt::umd::SocDescriptor& soc = cluster.get_soc_descriptor(chip);
     TT_FATAL(soc.arch == tt::ARCH::BLACKHOLE, "drisc_service: chip {} is not Blackhole", chip);
+    std::string dram_metadata_yaml_path =
+        get_soc_description_file(tt::ARCH::BLACKHOLE, tt::TargetDevice::Silicon, runtime_options());
     return metal_SocDescriptor(
         soc,
         tt::BoardType::UNKNOWN,
         read_mrisc_noc2axi_ports(cluster.get_tt_device(chip)),
-        get_soc_description_file(tt::ARCH::BLACKHOLE, tt::TargetDevice::Silicon, runtime_options()));
+        std::move(dram_metadata_yaml_path));
 }
 
 SeatClientImpl::SeatClientImpl(

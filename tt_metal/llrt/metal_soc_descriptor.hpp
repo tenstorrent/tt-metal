@@ -81,7 +81,6 @@ public:
         std::optional<std::string> dram_metadata_yaml_path = std::nullopt,
         std::optional<uint64_t> dram_view_size_limit = std::nullopt);
 
-    // The device descriptor YAML the DRAM views were read from.
     const std::string& get_dram_metadata_yaml_path() const { return dram_metadata_yaml_path_; }
 
     tt::tt_metal::CoreCoord get_preferred_worker_core_for_dram_view(int dram_view, uint8_t noc) const;
