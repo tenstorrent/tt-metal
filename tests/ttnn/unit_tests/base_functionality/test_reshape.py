@@ -14,6 +14,7 @@ from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
+    docstring_sharded_params,
     interleaved_memory_config,
 )
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
@@ -1615,8 +1616,9 @@ def _reshape_on_device_needs_l1_input(dtype, layout, input_last_dim, output_last
 @pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.reshape_on_device))
 def test_reshape_on_device_docstring_supported_inputs(dtype, layout, input_buffer_type, output_buffer_type, device):
     """Runs every dtype, layout and interleaved buffer type the ttnn.reshape_on_device docstring lists, keeping and
-    changing the last dim as its rules allow. A reshape that changes the last dim also runs into every interleaved
-    buffer type the docstring lists; one that keeps it gives a view of the input."""
+    changing the last dim as its rules allow, into every interleaved buffer type the docstring lists and with the
+    default memory_config. A reshape that keeps the last dim returns a view of the input when memory_config is None or
+    equal to the input's memory_config, and a copy using the provided memory_config otherwise."""
     check_readable(dtype, layout, input_buffer_type, output_buffer_type)
     cases = _RESHAPE_ON_DEVICE_CASES[layout]
     if dtype == ttnn.bfloat16 and layout == ttnn.ROW_MAJOR_LAYOUT:
@@ -1636,18 +1638,54 @@ def test_reshape_on_device_docstring_supported_inputs(dtype, layout, input_buffe
         )
         expected = ttnn.to_torch(input_tensor).reshape(output_shape)
         same_last_dim = output_last_dim == input_shape[-1]
-        output_memory_config = input_tensor.memory_config()
-        if not same_last_dim:
-            output_memory_config = interleaved_memory_config(output_buffer_type)
-        for memory_config in (output_memory_config, None):
+        for memory_config in (interleaved_memory_config(output_buffer_type), None):
             output = ttnn.reshape_on_device(input_tensor, *output_shape, memory_config=memory_config)
 
             assert output.dtype == dtype
             assert output.layout == layout
             assert output.memory_config() == (memory_config or input_tensor.memory_config())
-            if same_last_dim:
+            if same_last_dim and output.memory_config() == input_tensor.memory_config():
                 assert output.buffer_address() == input_tensor.buffer_address()
             assert_exact(expected, ttnn.to_torch(output))
+
+
+# A reshape that keeps the last dim, per layout, with the shard shape of each shard layout for its [rows, 64] output.
+_RESHAPE_ON_DEVICE_VIEW_CASES = {
+    ttnn.TILE_LAYOUT: ((1, 2, 64, 64), (1, 1, 128, 64)),
+    ttnn.ROW_MAJOR_LAYOUT: ((1, 2, 50, 64), (1, 1, 100, 64)),
+}
+_TWO_CORES = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+
+
+@pytest.mark.parametrize(
+    "memory_layout, buffer_type", docstring_sharded_params(ttnn.reshape_on_device, "Sharded output")
+)
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.reshape_on_device))
+def test_reshape_on_device_docstring_sharded_outputs(memory_layout, buffer_type, dtype, layout, device):
+    """Runs every dtype and layout the ttnn.reshape_on_device docstring lists, from a DRAM interleaved input, into each
+    shard layout and buffer type of its Sharded output item, with a reshape that keeps the last dim."""
+    check_readable(memory_layout, buffer_type, dtype, layout)
+    input_shape, output_shape = _RESHAPE_ON_DEVICE_VIEW_CASES[layout]
+    rows, width = math.prod(output_shape[:-1]), output_shape[-1]
+    shard_shape = (rows // 2, width) if memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED else (rows, width // 2)
+    memory_config = ttnn.MemoryConfig(
+        memory_layout, buffer_type, ttnn.ShardSpec(_TWO_CORES, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    )
+    input_tensor = ttnn.from_torch(
+        full_range_input(input_shape, dtype),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    expected = ttnn.to_torch(input_tensor).reshape(output_shape)
+
+    output = ttnn.reshape_on_device(input_tensor, *output_shape, memory_config=memory_config)
+
+    assert output.dtype == dtype
+    assert output.layout == layout
+    assert output.memory_config() == memory_config
+    assert_exact(expected, ttnn.to_torch(output))
 
 
 def test_reshape_on_device_rejects_unaligned_dram_rows(device, expect_error):
