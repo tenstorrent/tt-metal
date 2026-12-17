@@ -138,7 +138,11 @@ class Setup:
             self.out_mc.append(ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1,
                                                  ttnn.ShardSpec(self.ring_crs, [M, nps],
                                                                 ttnn.ShardOrientation.ROW_MAJOR)))
-            ibw = kps // 32
+            # in0_block_w as the Llama Galaxy model's matmul_1d_ring_config (K // ring // 32; tt-metal's gathered
+            # program uses the shard width, the config value only has to divide K's tiles)
+            ibw = max(1, K // R // 32)
+            if (K // 32) % ibw:
+                ibw = 1
             pcn = nps // 32
             sbw = max(d for d in range(1, 9) if pcn % d == 0)
             self.pcfg.append(ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
@@ -175,13 +179,20 @@ def run_stream(device, kind, rpb, shapes, wdts, num_layers, who, gcb_tensors=1.0
     s = Setup(device, kind, rpb, shapes, wdts, num_layers, gcb_tensors=gcb_tensors, perf_mode=perf_mode, odt=odt)
     try:
         s.prefetch()
-        outs, infos = [], []
+        outs, infos, errors = [], [], []
         i = 0
         for l in range(num_layers):
             for t in range(len(shapes)):
                 w = who if who != "mix" else ("amm" if i % 2 == 0 else "tt")
                 i += 1
-                y = s.call(w, t, l)
+                try:
+                    y = s.call(w, t, l)
+                except Exception as e:  # a refusal: consume the layer with automatmul so the prefetcher drains
+                    if w == "amm":
+                        raise
+                    errors.append(f"tt layer {l} tensor {t}: {str(e)[:200]}")
+                    w = "amm"
+                    y = s.call(w, t, l)
                 if w == "amm":
                     infos.append(amm.last_info(s.tt_w[l * len(shapes) + t]))
                 outs.append((w, t, l, ttnn.to_memory_config(y, ttnn.DRAM_MEMORY_CONFIG)))
@@ -199,6 +210,7 @@ def run_stream(device, kind, rpb, shapes, wdts, num_layers, who, gcb_tensors=1.0
                                     "pcc": [round(r[3], 6) for r in res], "by": [r[0] for r in res],
                                     "info": [{k: v for k, v in (x or {}).items() if k != "io"} for x in infos[:2]]})
                         + "\n")
+        assert not errors, f"tt-metal refused calls of the stream: {errors}"
         for w, t, l, p in res:
             floor = PCC_W[wdts[t]] if odt == "bf16" else 0.997
             assert p >= floor, f"{w} layer {l} tensor {t}: pcc {p:.6f} < {floor}"
@@ -219,8 +231,8 @@ DEVICE_PARAMS = [{"dispatch_core_axis": ttnn.DispatchCoreAxis.COL, "trace_region
         ("qb", 2, [(1024, 2048), (2048, 512)], ["bf8", "bf4"], 3),
         ("qb", 2, [(256 + 32, 512 + 224), (128, 128 + 64), (512 + 256, 224)], ["bf4", "bf8", "bf4"], 2),  # padding
         ("qb", 3, [(2048, 1536)], ["bf16"], 2),
-        ("glx", 3, [(2048, 3584)], ["bf8"], 2),  # Llama-70B TG FF1 per device
-        ("glx", 3, [(2048, 1280), (1024, 2048)], ["bf8", "bf8"], 2),
+        ("glx", 3, [(2304, 3840)], ["bf8"], 2),  # Llama-70B TG FF1 per device (model_config: padded K / N)
+        ("glx", 3, [(2304, 1536), (1280, 2304), (3584, 2304)], ["bf8", "bf8", "bf8"], 2),  # TG QKV, WO, FF2
         ("qb", 8, [(2048, 3072)], ["bf8"], 2),  # Llama-3.2-1B QKV, ring 64
     ],
 )
