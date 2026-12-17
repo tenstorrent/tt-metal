@@ -10468,9 +10468,18 @@ at S = 1 + 0.5 f of its data time, f the share of its time the other flow interl
   - w32_m1024 in place: 131.78 / 131.86 (+0.06 %).
   The recorded plans of old and new are the same on this chip, so none of the three Galaxy moves happens on this die,
   and they tie.
-- Device, QB2: exabox 290143 (pending). Its first attempt (289684) ran a tree without the hook.
-- Landing: 2D_RXLAW lands if every QB2 move measures new <= old (bs_cm / bs_rm_m256 prep, tra_m128_k4096 in place and
-  prep, w32_m1024 in place, ttt8_ff1_p512, q27_down_p4k). Each cell is already far below tt.
+- Device, QB2 (exabox 290143, qb2-120-p03t06 die 0, tree a4d1828ecbd; reset first, end reset served). Old / new,
+  a / b means:
+  - bs_cm_m256 prep: 21.12 / 21.11 us, the same plan (a tie);
+  - tra_m128_k4096: in place 23.12 / 23.13, prepared 23.03 / 23.03 (the same plans);
+  - ttt8_ff1_p512: 100.08 / 100.08 (in place and prepared);
+  - q27_down_p4k: every arm is on a limiter lock band (500.3-500.4 / 552.2 / 600.3-600.6 us), so it is not comparable.
+    The priced difference is 0.004 %.
+  - **w32_m1024 in place: old 4/6/8 1x2 89.57 us at 1.19 GHz, new 4/6/16 1x3 97.65 at 1.29 GHz: +9.0 % (+18 % in
+    cycles). Fails.** The law prices the ibw 16 config 0.5 % under ibw 8; the device has ibw 16 far slower: the 2D
+    block-depth loss again (R2D-2).
+- **Decision: 2D_RXLAW stays held.** Its form is first principles and accuracy-neutral, but its one QB2 pick move lands
+  on R2D-2's unpriced depth loss. It is retried with R2D-2's fill and tail terms.
 
 ## 3. Rejected or removed: do not retry
 
