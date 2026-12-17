@@ -345,12 +345,13 @@ __attribute__((noinline, cold)) void exchange_markers(uint32_t connection_id) {
     uint32_t request = inter_domain_request();
     if (inter_domain_command_of(request) == InterDomainCommand::DISCONNECT) {
         MarkerTimeout timeout(c->disconnect_timeout_ms);
-        const auto given_up = [c, &request, &timeout] {
-            const uint32_t now = inter_domain_request();
-            if (now != request && inter_domain_command_of(now) == InterDomainCommand::DISCONNECT) {
+        const auto abort_marker_exchange = [c, &request, &timeout] {
+            const uint32_t latest_request = inter_domain_request();
+            if (latest_request != request &&
+                inter_domain_command_of(latest_request) == InterDomainCommand::DISCONNECT) {
                 timeout = MarkerTimeout(c->disconnect_timeout_ms);
             }
-            request = now;
+            request = latest_request;
             return terminating() || forced(request) || timeout.expired();
         };
         ckernel::store_blocking(&c->marker[0], connection_id);
@@ -358,11 +359,12 @@ __attribute__((noinline, cold)) void exchange_markers(uint32_t connection_id) {
             reinterpret_cast<uint32_t>(&c->marker[0]),
             reinterpret_cast<uint32_t>(&c->peer_marker),
             PACKET_WORD_SIZE_BYTES,
-            given_up);
+            abort_marker_exchange);
         set_inter_domain_state(InterDomainState::WAIT_PEER_MARKER);
         // The peer's marker counts only when the router sees it before the timeout has expired.
-        const bool met = sent && wait_until([c, connection_id] { return c->peer_marker == connection_id; }, given_up) &&
-                         !timeout.expired();
+        const bool met =
+            sent && wait_until([c, connection_id] { return c->peer_marker == connection_id; }, abort_marker_exchange) &&
+            !timeout.expired();
         if (!met && !terminating() && !forced(request)) {
             set_inter_domain_state(InterDomainState::NOTIFY_HOST);
             uint32_t polls = 0;

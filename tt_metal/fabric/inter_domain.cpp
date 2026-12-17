@@ -106,9 +106,9 @@ bool request_pending(const InterDomainRouterControl& c) {
 template <typename Done>
 std::optional<InterDomainRouterControl> wait_for(const InterDomainPort& port, Clock::time_point deadline, Done done) {
     while (true) {
-        const auto c = get_inter_domain_control(port);
-        if (done(c)) {
-            return c;
+        const auto control = get_inter_domain_control(port);
+        if (done(control)) {
+            return control;
         }
         if (Clock::now() > deadline) {
             return std::nullopt;
@@ -266,9 +266,9 @@ InterDomainRouterControl get_inter_domain_control(const InterDomainPort& port) {
         "inter-domain: the HAL's control block is {} bytes, the router's {}",
         size,
         sizeof(InterDomainRouterControl));
-    InterDomainRouterControl c{};
-    fabric_context(port).get_cluster().read_core(&c, sizeof(c), router_core(port), addr);
-    return c;
+    InterDomainRouterControl control{};
+    fabric_context(port).get_cluster().read_core(&control, sizeof(control), router_core(port), addr);
+    return control;
 }
 
 uint32_t get_inter_domain_oversized_drops(const InterDomainPort& port) {
@@ -407,7 +407,7 @@ void connect_inter_domain(
     if (aborted) {
         const uint32_t abort = send_command(port, InterDomainCommand::ABORT, request);
         if (!wait_finished(port, abort, Clock::now() + kRouterAnswer, {})) {
-            const auto now = get_inter_domain_control(port);
+            const auto after = get_inter_domain_control(port);
             TT_THROW(
                 "inter-domain: {} eth channel {}: router did not answer: connect {:#x} and abort {:#x} unfinished "
                 "(finished {:#x}), state {}",
@@ -415,19 +415,19 @@ void connect_inter_domain(
                 port.eth_chan,
                 request,
                 abort,
-                now.command_ack,
-                enchantum::to_string(now.state));
+                after.command_ack,
+                enchantum::to_string(after.state));
         }
     }
-    const auto c = get_inter_domain_control(port);
-    if (c.state != InterDomainState::SERVICE_TRAFFIC) {
+    const auto after = get_inter_domain_control(port);
+    if (after.state != InterDomainState::SERVICE_TRAFFIC) {
         TT_FATAL(
-            c.state == InterDomainState::DRAIN,
+            after.state == InterDomainState::DRAIN,
             "inter-domain: {} eth channel {}: connect to domain {} left the router in {}",
             port.node,
             port.eth_chan,
             peer.domain_id,
-            enchantum::to_string(c.state));
+            enchantum::to_string(after.state));
         write_word(port, control_offset(port, ControlBlock::Field::peer_domain_id), before.peer_domain_id);
         TT_THROW(
             "inter-domain: {} eth channel {}: {}",
@@ -480,33 +480,33 @@ void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseco
             request,
             Clock::now() + timeout + kRouterAnswer,
             {InterDomainState::DRAIN, InterDomainState::NOTIFY_HOST})) {
-        const auto now = get_inter_domain_control(port);
+        const auto after = get_inter_domain_control(port);
         TT_THROW(
             "inter-domain: {} eth channel {}: router did not answer: disconnect {:#x} unfinished (finished {:#x}) {} "
             "s after its {} ms timeout, state {}",
             port.node,
             port.eth_chan,
             request,
-            now.command_ack,
+            after.command_ack,
             kRouterAnswer.count(),
             timeout.count(),
-            enchantum::to_string(now.state));
+            enchantum::to_string(after.state));
     }
-    const auto now = get_inter_domain_control(port);
-    if (now.state != InterDomainState::DRAIN) {
+    const auto after = get_inter_domain_control(port);
+    if (after.state != InterDomainState::DRAIN) {
         TT_FATAL(
-            now.state == InterDomainState::NOTIFY_HOST,
+            after.state == InterDomainState::NOTIFY_HOST,
             "inter-domain: {} eth channel {}: disconnect left the router in {}",
             port.node,
             port.eth_chan,
-            enchantum::to_string(now.state));
+            enchantum::to_string(after.state));
         TT_THROW(
             "inter-domain: {} eth channel {}: no disconnect marker from the peer: the router timed out waiting and is "
             "in NOTIFY_HOST until force_disconnect_inter_domain_peer resets it",
             port.node,
             port.eth_chan);
     }
-    warn_oversized_drops(port, now.oversized_drops);
+    warn_oversized_drops(port, after.oversized_drops);
 }
 
 std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
@@ -533,18 +533,18 @@ std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
         if (!port.has_router || !port.link_trained) {
             continue;
         }
-        const auto c = get_inter_domain_control(port);
-        if (c.peer_domain_id != peer_domain_id) {
+        const auto control = get_inter_domain_control(port);
+        if (control.peer_domain_id != peer_domain_id) {
             continue;
         }
-        const bool pending = wave_pending(port, c);
-        const bool unrecorded = wave_unrecorded(port, c);
-        if (drained(c) && !pending && !unrecorded && !drops_moved_since_confirmed(port, c)) {
+        const bool pending = wave_pending(port, control);
+        const bool unrecorded = wave_unrecorded(port, control);
+        if (drained(control) && !pending && !unrecorded && !drops_moved_since_confirmed(port, control)) {
             continue;
         }
         set_split(port, false);
         if (!pending && !unrecorded) {
-            if (drops_moved_since_confirmed(port, c)) {
+            if (drops_moved_since_confirmed(port, control)) {
                 log_info(
                     tt::LogFabric,
                     "inter-domain: {} eth channel {}: drain towards domain {}: its wave is complete ({} of {} markers) "
@@ -553,17 +553,17 @@ std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
                     port.node,
                     port.eth_chan,
                     peer_domain_id,
-                    c.marker_count,
-                    c.marker_target,
-                    c.sender_drained_packets,
-                    c.confirmed_sender_drained_packets,
-                    c.drained_packets,
-                    c.confirmed_drained_packets);
+                    control.marker_count,
+                    control.marker_target,
+                    control.sender_drained_packets,
+                    control.confirmed_sender_drained_packets,
+                    control.drained_packets,
+                    control.confirmed_drained_packets);
             }
             write_wave(port, 1, target);
         }
-        if (!drained(c)) {
-            const uint32_t request = send_command(port, InterDomainCommand::FORCE_DISCONNECT, c.command);
+        if (!drained(control)) {
+            const uint32_t request = send_command(port, InterDomainCommand::FORCE_DISCONNECT, control.command);
             TT_FATAL(
                 wait_finished(port, request, Clock::now() + timeout, {InterDomainState::DRAIN}),
                 "inter-domain: {} eth channel {}: forced router did not go back to DRAIN within {} ms",
@@ -578,26 +578,26 @@ std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
     const auto deadline = Clock::now() + timeout;
     std::string missing;
     for (const auto& port : wave) {
-        const auto c =
+        const auto complete =
             wait_for(port, deadline, [&](const InterDomainRouterControl& ctrl) { return !wave_pending(port, ctrl); });
-        if (!c) {
-            const auto now = get_inter_domain_control(port);
+        if (!complete) {
+            const auto control = get_inter_domain_control(port);
             missing += fmt::format(
                 " {} eth channel {} ({} of {} markers);",
                 port.node,
                 port.eth_chan,
-                now.marker_count,
-                now.marker_target);
+                control.marker_count,
+                control.marker_target);
             continue;
         }
         // The read that saw the wave complete read the drop counters before marker_count, so they are read again.
-        const auto now = get_inter_domain_control(port);
+        const auto control = get_inter_domain_control(port);
         // The counters go before the word, so an interrupted call leaves the wave for a retry to record.
         write_word(
             port,
             control_offset(port, ControlBlock::Field::confirmed_sender_drained_packets),
-            now.sender_drained_packets);
-        write_word(port, control_offset(port, ControlBlock::Field::confirmed_drained_packets), now.drained_packets);
+            control.sender_drained_packets);
+        write_word(port, control_offset(port, ControlBlock::Field::confirmed_drained_packets), control.drained_packets);
         write_word(port, control_offset(port, ControlBlock::Field::wave_drops_recorded), 1);
     }
     if (!missing.empty()) {
