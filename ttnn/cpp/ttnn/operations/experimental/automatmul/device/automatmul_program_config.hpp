@@ -78,19 +78,11 @@ inline uint32_t sparse_scratch_bytes(uint32_t pages, uint32_t page_bytes, uint32
     return (pages * sparse_stride(page_bytes) + T * (in1rw ? 6u : 4u) + 64 + 63) / 64 * 64;
 }
 inline uint32_t sparse_stride(const AutomatmulSparse& sp) { return sparse_stride(sp.page_bytes); }
-// SPM2: the in1 reader-writer's weight slots (amm_sp_in1rw.cpp issues up to slots - 1 blocks ahead): enough blocks of
-// blk_tiles tiles to keep SP_IN1_Q requests outstanding (= cost2d's Q_RD, the reads a reader keeps in flight before its
-// issue waits for landings, measured), at least 3, at most 15 (transaction ids) and the blocks a core reads; 1 when a core
-// reads a single block. QB2 289656: two blocks of 4 tiles in flight ran gemma4's decode experts at 234 GB/s where
-// ttnn.sparse_matmul's 11-tile blocks ran 332 GB/s (both one weight column per core).
-inline constexpr uint32_t SP_IN1_Q = 48;
-inline uint32_t sparse_in1_slots(uint32_t nblocks_total, uint32_t blk_tiles) {
-    if (nblocks_total <= 1) {
-        return 1;
-    }
-    const uint32_t want = (SP_IN1_Q + blk_tiles - 1) / std::max<uint32_t>(blk_tiles, 1) + 1;
-    return std::max<uint32_t>(3, std::min<uint32_t>({15u, want, nblocks_total}));
-}
+// SPM2: the in1 reader-writer's weight slots (amm_sp_in1rw.cpp keeps up to max(1, slots - 1) blocks in flight): 3 (one
+// block ahead), 1 when a core reads a single block. Deeper read-ahead (up to 15, AutomatmulSparse::in1_slots, debug
+// hook SP_FORCE) measured no gain on the decode cells it was meant for and up to +19 % on others (QB2 290513 vs 289656):
+// not the default.
+inline uint32_t sparse_in1_slots(uint32_t nblocks_total, uint32_t /*blk_tiles*/) { return nblocks_total <= 1 ? 1 : 3; }
 inline uint32_t sparse_scratch_bytes(const AutomatmulSparse& sp, bool in1rw) {
     return sparse_scratch_bytes(sp.pages, sp.page_bytes, sp.T, in1rw);
 }

@@ -5740,6 +5740,33 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     // block) and the next item of the same row replays the slots (no read). A core's items span at most
     // min(q, in0_rows) rows.
     const int res_max = sp.in0_rows ? 1 : 0;
+    // SPM2: debug hook SP_FORCE = "pcn:G:ibw:res:mc:s1" ("*" any): only the matching candidates (a device sweep's A / B;
+    // the minimax-regret rule then picks among them)
+    struct SpForce {
+        int64_t v[5] = {-1, -1, -1, -1, -1};
+        int64_t s1 = 0;
+        bool ok(int64_t pcn, int64_t G, int64_t ibw, int res, int mc) const {
+            const int64_t c[5] = {pcn, G, ibw, res, mc};
+            for (int i = 0; i < 5; ++i) {
+                if (v[i] >= 0 && v[i] != c[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    } spf;
+    if (const auto f = debug::get("SP_FORCE"); f && !f->empty()) {
+        size_t p = 0;
+        for (int i = 0; i < 6 && p <= f->size(); ++i) {
+            const size_t e = std::min(f->find(':', p), f->size());
+            const std::string t = f->substr(p, e - p);
+            if (!t.empty() && t != "*") {
+                (i < 5 ? spf.v[i] : spf.s1) = std::stoll(t);
+            }
+            p = e + 1;
+        }
+        spf.s1 = std::clamp<int64_t>(spf.s1, 0, 15);  // (the kernel's transaction ids)
+    }
     // nnz unknown (ttnn's nnz=None): the mask is runtime data, so the pick minimises the worst ratio to the best plan
     // over active counts from one per mask row (A_lo) to every item (T): each candidate is priced at A_lo, their
     // geometric mean and T, and the one whose largest price / best-price-at-that-count is smallest wins (a minimax-regret
@@ -5766,15 +5793,18 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     continue;
                 }
                 const int64_t nb = Kt / ibw;
-                // SPM2: the weight's read-ahead slots: sparse_in1_slots' Q_RD depth, else as many as the CBs leave
-                // (at least the old three; checked per candidate below)
-                const int64_t s1_want = sparse_in1_slots(uint32_t(nb * q), uint32_t(ibw * pcn));
+                // SPM2: the weight's read-ahead slots (sparse_in1_slots; SP_FORCE's s1 for a sweep), within the CBs
+                const int64_t s1_want = (spf.s1 > 0 && nb * q > 1) ? spf.s1
+                                                                  : sparse_in1_slots(uint32_t(nb * q), uint32_t(ibw * pcn));
                 // SPM2: the activation multicast (mc): each group's first core reads, the s - 1 others receive along
                 // its row segment (groups of s cores on rows of gx: G <= (gx / s) gy)
                 const int mc_max = (s > 1 && s <= int64_t(grid.first) &&
                                     G <= (int64_t(grid.first) / s) * int64_t(grid.second)) ? 1 : 0;
                 for (int mc = 0; mc <= mc_max; ++mc) {
                 for (int res = 0; res <= res_max; ++res) {
+                if (!spf.ok(pcn, G, ibw, res, mc)) {
+                    continue;
+                }
                 const int64_t s0 = res ? nb : (nb * q > 1 ? 3 : 1);  // (the in0 sender's slots)
                 for (int64_t sh = 1; sh <= int64_t(Mt); ++sh) {
                     if (Mt % sh) {
