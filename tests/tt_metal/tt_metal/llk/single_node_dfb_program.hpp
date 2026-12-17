@@ -48,6 +48,9 @@ struct Config {
     ComputeHardwareConfig hw_config;
 };
 
+// Name of the DFB that input i streams through, for ComputeHardwareConfig::unpack_modes.
+inline DFBSpecName input_dfb_name(std::size_t i) { return DFBSpecName{"in" + std::to_string(i) + "_dfb"}; }
+
 // Runs the program and returns the output DRAM buffer.
 inline std::vector<std::uint32_t> run(distributed::MeshDevice& mesh_device, const Config& p) {
     const NodeCoord node{0, 0};
@@ -77,7 +80,7 @@ inline std::vector<std::uint32_t> run(distributed::MeshDevice& mesh_device, cons
     std::vector<std::shared_ptr<distributed::MeshBuffer>> src_buffers;
     for (std::size_t i = 0; i < p.inputs.size(); i++) {
         const Input& in = p.inputs[i];
-        const DFBSpecName dfb{"in" + std::to_string(i) + "_dfb"};
+        const DFBSpecName dfb = input_dfb_name(i);
         const KernelSpecName reader{"reader" + std::to_string(i)};
         spec.dataflow_buffers.push_back({
             .unique_id = dfb,
