@@ -94,7 +94,7 @@ __attribute__((noinline, optimize("Os"))) inline void noc_boot(uint8_t noc2axi_n
     noc_init_stream_niu(noc_index);
     noc_local_state_init(noc_index);
 
-    // On NOC1 seats where NIU0 is also in stream mode (free_core), ready NIU0's write_reg/write_at cmd bufs
+    // On the free-tile seat (NoC1), where NIU0 is also in stream mode, ready NIU0's write_reg/write_at cmd bufs
     // so CMD_STREAM can opt into NIU0 (+X-first NOC0 routing) while host CMD_SINGLE/CMD_BATCH stay on NOC1.
     if constexpr (noc_index != 0) {
         if ((noc2axi_niu_mask & 1u) == 0u) {
