@@ -76,7 +76,7 @@ inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint3
  *                         unlike WH/BH, where the init width only sets the row stride, a narrower block won't work.
  * @param input_tile_index Starting tile index (encodes row offset via block_c_tiles stride).
  * @param dest_chunk_tiles With UnpackToDestEn: tiles to unpack in this call, 1 .. the DEST section capacity. Unused
- *                         otherwise.
+ *                         otherwise. Required in this form; the 2- and 3-argument form below is for SrcA only.
  * @param chunk_first_tile With UnpackToDestEn: first tile of the chunk within the row, added to the column of
  *                         input_tile_index; chunk_first_tile + dest_chunk_tiles must not exceed block_c_tiles. Unused
  *                         otherwise.
@@ -84,8 +84,8 @@ inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint3
 inline void llk_unpack_tilize_block(
     const std::uint32_t operand,
     const std::uint32_t block_c_tiles,
-    const std::uint32_t input_tile_index = 0,
-    [[maybe_unused]] const std::uint32_t dest_chunk_tiles = 1,
+    const std::uint32_t input_tile_index,
+    [[maybe_unused]] const std::uint32_t dest_chunk_tiles,
     [[maybe_unused]] const std::uint32_t chunk_first_tile = 0) {
     LLK_TDMA_GUARD_NOTE_TDMA(operand);  // TEN-4746: real unpack (UNPACR) disarms this dfb
     LLK_REINIT_GUARD_ASSERT_MATCHES(
@@ -136,6 +136,28 @@ inline void llk_unpack_tilize_block(
     } else {
         _llk_unpack_tilize_<p_unpacr::UNP_A>(l1_base_idx + offset, block_c_tiles, tensor_shape);
     }
+}
+
+/**
+ * @brief Tilizes one row of block_c_tiles tiles from L1 row-major layout into SrcA (2- and 3-argument form).
+ *
+ * Not available with UnpackToDestEn: a static_assert fails the build. On main this call under UnpackToDestEn unpacked
+ * the whole row and borrowed Dest once per tile; here the unpacker takes one chunk per call and the caller borrows, so
+ * pass dest_chunk_tiles (and chunk_first_tile) to the form above, as tilize_block does.
+ *
+ * @tparam kUnpackToDest Do not set; it only defers the static_assert to the call.
+ * @param operand          The input dataflow buffer identifier.
+ * @param block_c_tiles    Number of tiles in one block row. Must equal the init's full_ct_dim.
+ * @param input_tile_index Starting tile index (encodes row offset via block_c_tiles stride).
+ */
+template <bool kUnpackToDest = UnpackToDestEn>
+inline void llk_unpack_tilize_block(
+    const std::uint32_t operand, const std::uint32_t block_c_tiles, const std::uint32_t input_tile_index = 0) {
+    static_assert(
+        !kUnpackToDest,
+        "llk_unpack_tilize_block with UnpackToDestEn unpacks one chunk per call and does not borrow Dest: use the "
+        "form with dest_chunk_tiles (and chunk_first_tile), inside tile_regs_borrow / tile_regs_return");
+    llk_unpack_tilize_block(operand, block_c_tiles, input_tile_index, 1 /*dest_chunk_tiles, unused*/, 0);
 }
 
 /**
