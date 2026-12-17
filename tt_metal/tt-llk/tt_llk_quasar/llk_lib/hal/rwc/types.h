@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "../utils/helpers.h"
+#include "../utils/register_geometry.h"
 
 namespace hal::rwc
 {
@@ -15,7 +16,7 @@ namespace hal::rwc
 inline constexpr std::uint32_t SLOT_COUNT = 8u;
 
 /** @brief Maximum 10-bit counter value accepted by `SETRWC` (`0..1023`; instruction immediate is 12 bits, counters are 10 bits). */
-inline constexpr std::uint32_t SETRWC_VAL_MAX = 0x3ffu;
+inline constexpr std::uint32_t SETRWC_VAL_MAX = hal::register_geometry::DEST_COUNTER_MASK;
 
 /** @brief Maximum 5-bit `SrcA` / `SrcB` increment accepted by `INCRWC` (`0..31`). */
 inline constexpr std::uint32_t INCRWC_SRC_MAX = 0x1fu;
@@ -27,7 +28,7 @@ inline constexpr std::uint32_t INCRWC_DEST_MAX = 0xffu;
 inline constexpr std::uint32_t ADDR_MOD_SRC_INCR_MAX = 0x7fu;
 
 /** @brief Maximum 10-bit `Dest` increment in `AddrMod` (`0..1023`, wraps modulo 1024). */
-inline constexpr std::uint32_t ADDR_MOD_DEST_INCR_MAX = 0x3ffu;
+inline constexpr std::uint32_t ADDR_MOD_DEST_INCR_MAX = hal::register_geometry::DEST_COUNTER_MASK;
 
 /** @brief Maximum 2-bit fidelity phase increment in `AddrMod` (`0..3`, wraps modulo 4). */
 inline constexpr std::uint32_t ADDR_MOD_FIDELITY_INCR_MAX = 0x3u;
