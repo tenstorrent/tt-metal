@@ -173,3 +173,29 @@ This task gives rows and pairs only: no verdict here lands anything.
   in /home/smarton/fasth3/private/web-default-beyond-list/<arm>/ (stamp yyz2-c21u08 12-16 4f60c90b109a), then the
   'ROWS beyond-list arms' note and the chat message. Lane seconds are never set beside blx04 rows (13.63 s is blx04's).
 - When all rows are in: remove /mnt/raid/smarton/fasth3-c21u08/t1998 and close ledger #11218.
+
+### Run 8172, 16:25 PST 12-16: job 331's Sol arm was as served; job j4 patches the process; chain t1998-box3 running
+- Job 331 (j1-2, RC 0, 298 s): gate missed. Every cell logs only `attention: dense ring`; sol3's frames equal srv's on
+  seeds 42-44. Cause, from the tip's code (pipeline_minimax_h3.py at 4f60c90b109a): `_denoise_refine` (4711) calls
+  `_denoise(..., first_stage=True)`; `_set_sol_attention` (4644) arms no Sol request for a first stage and
+  `_is_sol_dense_step` (4574) returns True for one. So at the tip NO switch puts Sol on the 3 full forwards of a two-pass
+  recipe: H3_SOL_ATTN=1 H3_SOL_DENSE_STEPS=0 changes nothing there. A landing would need a tree change: a flag from
+  `_denoise_refine` that lets the two Sol calls treat the refine pass as a full-resolution stage (and a switch for it).
+- By-product of job 331: out/j1 holds as-served clips of seeds 42-44 twice over (srv and "sol3" are the same frames):
+  renders repeat exactly on this lane; its sol3/sol3r seconds are as-served seconds (the job's timing noise floor).
+- drive1998.py now has `_sol_on_refine(pipeline)` (commit 7b980bb31f7e): while the refine pass of a request with
+  H3_SOL_ATTN=1 runs, those two calls see first_stage=False; `_denoise` itself still gets first_stage=True (sampler
+  choice, prompt left in place, no step cache). Process patch only: tree untouched, nothing lands. Cell rows carry
+  `forwards` ("8 small dense + 3 full Sol tau 1.13 every block" | "... dense").
+- Job j4 = j1's cells with the patch (JOBS["j4"]). chain1998-box.sh now runs j4 -> gate -> j2 -> j3, lets jobs of tasks
+  2010, 2017 AND 2019 go first; after1998.sh's joined seconds line reads j4. Staged on the lane 16:17 PST (hashes equal,
+  collect-only check 1 test).
+- Chain: `ttp detach t1998-box3` (pid 3228953, tries 3 3 2), log/rc in tt-project/state/runs/8172/t1998-box3.{log,rc}.
+  j4-1 = broker job 336, sent 16:18 PST. State lines: /home/smarton/fasth3/data/t1998/box-chain.state.
+- Order 6883 (16:11 PST): the 0.3 s host/device overlap is built after this task's Sol rows and task 2005; no step here changes.
+- bf8 and small03 stay as written above (lines 53-58): no switch / no LOWRES_SCALE value reaches the card's shape.
+- Next (at the wake, t1998-box3.rc exists): box-chain.state (gate lines, rc), then per finished job
+  data/t1998/read/<arm>/judge-<arm>.txt, read/secs-j*.txt (secs-j4-joined.txt), the still-background flicker row of
+  each Sol arm (bgstab files of after1998.sh), pairs in /home/smarton/fasth3/private/web-default-beyond-list/<arm>/,
+  then `ttp note "ROWS beyond-list arms ..."`, result.json with `message`, remove the lane folder t1998, close ledger #11218.
+  The ROWS note must say: Sol rows come from a process patch, the tip has no switch for it.
