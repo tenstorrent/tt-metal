@@ -12,12 +12,21 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Sequence, Tuple
 
+import numpy as np
 import pytest
 import torch
 import ttml
 import ttnn
+from ttml.models import WeightTyingType
+from ttml.models.llama import Llama, LlamaConfig
 
-from ttml.trainers.grpo_trainer.dgen import kvm_weight_bridge, weight_table
+from ttml.trainers.grpo_trainer.dgen import (
+    dgen_rollout_batch_source,
+    http_client,
+    kvm_weight_bridge,
+    weight_table,
+)
+from ttml.trainers.grpo_trainer.grpo_ttml_model import weights_ref_hf_dict
 
 pytestmark = pytest.mark.requires_device
 
@@ -714,7 +723,6 @@ def test_kvm_weight_bridge_rejects_multi_device_meshes(fresh_device_mesh, tmp_pa
             manifest=manifest_1x1,
             pb_path=str(tmp_path / "multi_submesh.pb"),
         )
-
     with fresh_device_mesh((1, 2), ("dp", "tp"), what="kvm_bridge 1x2"):
         mesh_1x2 = _device()
         src, _ = _make_bf16_tensor(mesh_1x2, (1, 1, 64, 128), seed=601)
@@ -732,3 +740,364 @@ def test_kvm_weight_bridge_rejects_multi_device_meshes(fresh_device_mesh, tmp_pa
                 manifest=manifest,
                 pb_path=str(tmp_path / "rollout_1x2.pb"),
             )
+
+
+def _make_tiny_llama() -> Llama:
+    return Llama(
+        LlamaConfig(
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            vocab_size=64,
+            max_position_embeddings=64,
+            weight_tying=WeightTyingType.Enabled,
+        )
+    )
+
+
+def test_http_client_json_and_error_handling():
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return None
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            if self.path == "/ok":
+                raw = json.dumps({"echo": body}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            else:
+                raw = b"bad request"
+                self.send_response(400)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+    srv, thread, base = _serve_http(_Handler)
+    try:
+        assert http_client.http_json(f"{base}/ok", {"x": 1}) == {"echo": {"x": 1}}
+        with pytest.raises(RuntimeError, match="HTTP 400"):
+            http_client.http_json(f"{base}/bad", {})
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_dgen_rollout_batch_source_generate_and_score():
+    health_calls = {"n": 0}
+    seen_requests: List[Dict[str, Any]] = []
+    lock = threading.Lock()
+    version_by_first_token = {1: 3, 3: 2}
+
+    class _RolloutHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return None
+
+        def do_GET(self) -> None:  # noqa: N802
+            assert self.path == "/health"
+            health_calls["n"] += 1
+            if health_calls["n"] == 1:
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(b"starting")
+                return
+            raw = json.dumps({"status": "ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:  # noqa: N802
+            assert self.path == "/generate"
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            with lock:
+                seen_requests.append(body)
+            p0 = int(body["input_ids"][0])
+            out_ids = [p0 + 10 + i for i in range(4)]
+            wver = version_by_first_token[p0]
+            lps = [[-0.25 * (i + 1), tok] for i, tok in enumerate(out_ids)]
+            resp = {
+                "output_ids": out_ids,
+                "meta_info": {
+                    "prompt_tokens": len(body["input_ids"]),
+                    "completion_tokens": len(out_ids),
+                    "output_token_logprobs": lps,
+                    "weight_version": wver,
+                },
+            }
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    class _SimpleTokenizer:
+        def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str:
+            return ",".join(str(i) for i in ids)
+
+    srv, thread, base = _serve_http(_RolloutHandler)
+    try:
+        dgen_rollout_batch_source.wait_for_worker_ready(base, timeout_s=5.0, poll_interval_s=0.01)
+        assert health_calls["n"] == 2
+
+        src = dgen_rollout_batch_source.DGenRolloutBatchSource(
+            worker_url=base,
+            weight_sender=None,
+            prompts=[[1, 2], [3, 4]],
+            extra_columns={"target": ["a", "b"]},
+            batch_prompts=2,
+            tokenizer=_SimpleTokenizer(),
+            reward_funcs=[lambda completions, target: [float(len(c)) for c in completions]],
+            num_generations=2,
+            max_completion_length=6,
+            temperature=0.8,
+            top_k=16,
+            top_p=0.95,
+        )
+        batches = list(src)
+        assert len(batches) == 1
+        assert len(seen_requests) == 4
+        for req in seen_requests:
+            assert req["return_logprob"] is True
+            assert req["stream"] is False
+            assert req["sampling_params"] == {
+                "max_new_tokens": 6,
+                "temperature": 0.8,
+                "top_k": 16,
+                "top_p": 0.95,
+                "n": 1,
+            }
+
+        scored = batches[0]
+        # Must use minimum worker-reported meta_info.weight_version (min(3, 2) == 2), not local 0.
+        assert scored.rollout.weight_version == 2
+        assert len(scored.rollout.completions) == 4
+        assert scored.rollout.completions[0] == [11, 12, 13, 14]
+        assert scored.rollout.completions[2] == [13, 14, 15, 16]
+        assert scored.rollout.logprobs.shape == (4, 6)
+        assert scored.rollout.logprobs.dtype == np.float32
+        assert np.allclose(scored.rollout.logprobs[0, :4], [-0.25, -0.5, -0.75, -1.0])
+        assert np.all(scored.rollout.logprobs[:, 4:] == 0.0)
+        assert scored.rewards.shape == (4,)
+        assert np.all(scored.rewards > 0.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_dgen_rollout_batch_source_five_step_weight_sync_order(tmp_path):
+    device = _device()
+    model = _make_tiny_llama()
+    events: List[Tuple[str, Any]] = []
+    active_slot = {"val": 0}
+
+    def _make_recording_server(tag: str):
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return None
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0") or "0")
+                body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+                events.append((f"{tag}:{self.path}", body))
+                if self.path == "/pause_generation":
+                    resp = {"status": "ok", "landing_slot": 1 - active_slot["val"]}
+                elif self.path == "/commit_weights":
+                    active_slot["val"] = int(body["slot"])
+                    resp = {"status": "ok", "weight_version": int(body["weight_version"])}
+                elif self.path == "/migrate":
+                    resp = {"status": "SUCCESSFUL"}
+                else:
+                    resp = {"status": "ok"}
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        return _serve_http(_Handler)
+
+    worker_srv, worker_thread, worker_url = _make_recording_server("worker")
+    control_srv, control_thread, control_url = _make_recording_server("control")
+    kvm_srv, kvm_thread, kvm_url = _make_recording_server("kvm")
+    src = None
+    try:
+        sender = kvm_weight_bridge.KvmWeightSender(
+            mesh_device=device,
+            template_weights=weights_ref_hf_dict(model),
+            kvm_url=kvm_url,
+            pb_path=str(tmp_path / "sync_train.pb"),
+        )
+        src = dgen_rollout_batch_source.DGenRolloutBatchSource(
+            worker_url=worker_url,
+            control_url=control_url,
+            weight_sender=sender,
+            prompts=[[1]],
+            extra_columns={},
+            batch_prompts=1,
+            tokenizer=None,
+            reward_funcs=[],
+            num_generations=1,
+            max_completion_length=4,
+            weight_sync_every=2,
+        )
+
+        dt0 = src.update_weights(model=model, step=0)
+        assert dt0 > 0.0
+        assert [e[0] for e in events] == [
+            "control:/pause_generation",
+            "kvm:/migrate",
+            "control:/commit_weights",
+            "worker:/flush_cache",
+            "control:/resume_generation",
+        ]
+        assert events[1][1]["dst_slot"] == 1
+        assert events[2][1] == {"slot": 1, "weight_version": 0}
+
+        events.clear()
+        assert src.update_weights(model=model, step=1) == 0.0
+        assert events == []
+
+        dt2 = src.update_weights(model=model, step=2)
+        assert dt2 > 0.0
+        assert [e[0] for e in events] == [
+            "control:/pause_generation",
+            "kvm:/migrate",
+            "control:/commit_weights",
+            "worker:/flush_cache",
+            "control:/resume_generation",
+        ]
+        assert events[1][1]["dst_slot"] == 0
+        assert events[2][1] == {"slot": 0, "weight_version": 1}
+        assert [(s.version, s.dst_slot) for s in src.sync_history] == [(0, 1), (1, 0)]
+        assert src.sync_history[0].transfer.rpc_gbps > 0.0
+
+        src.close()
+        assert sender.send_pads == {}
+    finally:
+        if src is not None:
+            src.close()
+        for srv, th in ((worker_srv, worker_thread), (control_srv, control_thread), (kvm_srv, kvm_thread)):
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5.0)
+
+
+def test_dgen_rollout_batch_source_resumes_on_mid_sync_failure_and_advances_version(tmp_path):
+    device = _device()
+    model = _make_tiny_llama()
+    events: List[Tuple[str, Any]] = []
+    fail_on = {"path": "/commit_weights"}
+    paused = {"val": False}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return None
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            events.append((self.path, body))
+            if self.path == fail_on["path"]:
+                raw = b"injected failure"
+                self.send_response(500)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path == "/pause_generation":
+                paused["val"] = True
+                resp = {"status": "ok", "landing_slot": 0, "weight_version": 4}
+            elif self.path == "/resume_generation":
+                paused["val"] = False
+                resp = {"status": "ok"}
+            elif self.path == "/migrate":
+                resp = {"status": "SUCCESSFUL"}
+            else:
+                resp = {"status": "ok"}
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv, thread, base = _serve_http(_Handler)
+    src = None
+    try:
+        sender = kvm_weight_bridge.KvmWeightSender(
+            mesh_device=device,
+            template_weights=weights_ref_hf_dict(model),
+            kvm_url=base,
+            pb_path=str(tmp_path / "fail_train.pb"),
+        )
+        src = dgen_rollout_batch_source.DGenRolloutBatchSource(
+            worker_url=base,
+            weight_sender=sender,
+            prompts=[[1]],
+            extra_columns={},
+            batch_prompts=1,
+            tokenizer=None,
+            reward_funcs=[],
+            num_generations=1,
+            max_completion_length=4,
+        )
+
+        # Failure at /commit_weights must automatically call /resume_generation.
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            src.update_weights(model=model, step=0)
+        assert [e[0] for e in events] == [
+            "/pause_generation",
+            "/migrate",
+            "/commit_weights",
+            "/resume_generation",
+        ]
+        assert paused["val"] is False
+        assert src.sync_history == []
+
+        # Failure at /migrate must also automatically call /resume_generation.
+        events.clear()
+        fail_on["path"] = "/migrate"
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            src.update_weights(model=model, step=0)
+        assert [e[0] for e in events] == [
+            "/pause_generation",
+            "/migrate",
+            "/resume_generation",
+        ]
+        assert paused["val"] is False
+        assert src.sync_history == []
+
+        # Next attempt succeeds and advances past the worker's existing version (4 -> 5).
+        events.clear()
+        fail_on["path"] = None
+        src.update_weights(model=model, step=0)
+        assert [e[0] for e in events] == [
+            "/pause_generation",
+            "/migrate",
+            "/commit_weights",
+            "/flush_cache",
+            "/resume_generation",
+        ]
+        assert events[2][1] == {"slot": 0, "weight_version": 5}
+        assert paused["val"] is False
+        assert len(src.sync_history) == 1
+        assert src.sync_history[0].version == 5
+    finally:
+        if src is not None:
+            src.close()
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)

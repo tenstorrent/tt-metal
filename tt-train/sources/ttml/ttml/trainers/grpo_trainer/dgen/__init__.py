@@ -2,8 +2,10 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Disaggregated weight staging and chunk address table utilities for GRPO training."""
+"""Disaggregated weight staging, transfer bridge, and HTTP rollout source for GRPO training."""
 
+from .dgen_rollout_batch_source import DGenRolloutBatchSource, DGenSyncStats, wait_for_worker_ready
+from .http_client import http_json, wait_for_http_health
 from .kvm_weight_bridge import KvmWeightReceiver, KvmWeightSender, WeightTransferStats
 from .weight_table import (
     DEFAULT_MAX_CHUNK_BYTES,
@@ -16,11 +18,17 @@ from .weight_table import (
 
 __all__ = [
     "DEFAULT_MAX_CHUNK_BYTES",
+    "DGenRolloutBatchSource",
+    "DGenSyncStats",
     "KvmWeightReceiver",
     "KvmWeightSender",
+    "WeightTableSummary",
     "WeightTransferStats",
     "allocate_weight_pads",
     "build_weight_kv_chunk_table",
     "extract_weight_manifest",
+    "http_json",
     "validate_weight_tensor",
+    "wait_for_http_health",
+    "wait_for_worker_ready",
 ]

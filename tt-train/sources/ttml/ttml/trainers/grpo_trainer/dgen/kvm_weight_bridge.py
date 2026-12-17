@@ -28,16 +28,14 @@ Rollout side (:class:`KvmWeightReceiver`):
 
 from __future__ import annotations
 
-import json
 import logging
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import ttnn
 
+from .http_client import http_json, wait_for_http_health
 from .weight_table import (
     DEFAULT_MAX_CHUNK_BYTES,
     WeightTableSummary,
@@ -67,24 +65,11 @@ class WeightTransferStats:
 
 def wait_for_kvm_ready(kvm_url: str, *, timeout_s: float = 120.0, poll_interval_s: float = 0.25) -> Dict[str, Any]:
     """Poll ``GET {kvm_url}/health`` until HTTP 200."""
-    base = kvm_url.rstrip("/")
-    deadline = time.monotonic() + timeout_s
-    last_err: Optional[str] = None
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(f"{base}/health", timeout=5.0) as resp:
-                body = resp.read().decode("utf-8", errors="replace")
-                if resp.status == 200:
-                    try:
-                        return json.loads(body) if body.strip() else {"status": "ok"}
-                    except json.JSONDecodeError:
-                        return {"status": body.strip()}
-                last_err = f"HTTP {resp.status}: {body}"
-        except Exception as exc:  # noqa: BLE001
-            last_err = str(exc)
-        time.sleep(poll_interval_s)
-    raise TimeoutError(
-        f"Transfer service at {base} did not become healthy within {timeout_s}s (last error: {last_err})"
+    return wait_for_http_health(
+        kvm_url,
+        service_name="Transfer service",
+        timeout_s=timeout_s,
+        poll_interval_s=poll_interval_s,
     )
 
 
@@ -186,27 +171,13 @@ class KvmWeightSender:
         if self.receiver_kvm_id:
             payload["receiver"] = self.receiver_kvm_id
 
-        body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.kvm_url}/migrate",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         t_mig = time.perf_counter()
-        try:
-            with urllib.request.urlopen(req, timeout=self.http_timeout_s) as resp:
-                resp_text = resp.read().decode("utf-8", errors="replace")
-                http_status = resp.status
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"POST /migrate failed with HTTP {exc.code}: {err_body}") from exc
+        resp_json = http_json(f"{self.kvm_url}/migrate", payload, method="POST", timeout_s=self.http_timeout_s)
         migrate_rpc_s = time.perf_counter() - t_mig
         total_s = time.perf_counter() - t_start
 
-        resp_json = json.loads(resp_text) if resp_text.strip() else {}
-        if http_status != 200 or resp_json.get("status") != "SUCCESSFUL":
-            raise RuntimeError(f"Weight migration failed (HTTP {http_status}): {resp_json}")
+        if resp_json.get("status") != "SUCCESSFUL":
+            raise RuntimeError(f"Weight migration failed: {resp_json}")
 
         total_bytes = self.summary.total_bytes
         rpc_gbps = (total_bytes / 1e9) / migrate_rpc_s if migrate_rpc_s > 0 else 0.0
