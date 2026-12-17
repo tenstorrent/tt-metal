@@ -208,6 +208,7 @@ def test_rfft_device_perf(device, N, B):
 # the DC / Nyquist convention matches what we document).
 # ─────────────────────────────────────────────────────────────────────
 
+
 @pytest.mark.parametrize("N", [4096, 8192])
 @pytest.mark.parametrize("B", [16])
 def test_rfft_dc_and_nyquist_packing(device, N, B):
