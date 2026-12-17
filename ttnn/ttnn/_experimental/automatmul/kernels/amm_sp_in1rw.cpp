@@ -226,22 +226,8 @@ void kernel_main() {
     const uint32_t base = get_write_ptr(cb_in1);  // fresh program: the write pointer at the CB's base
     const uint32_t blk_bytes = blk_tiles * tb1;
     const uint32_t ntot = n * nb;
-    static_assert(NSLOT <= 15, "amm_sp_in1rw: at most 15 blocks in flight (transaction ids 1 .. 15)");
-    // SPM2 (QB2 289656: decode cells read at ~1.6 us per in-flight window with two blocks of ibw pcn tiles in flight):
-    // blocks are issued up to NSLOT - 1 ahead of the one being consumed, whenever their slots are free (the host sizes
-    // NSLOT to keep about Q_RD requests outstanding). Block g lands in slot g mod NSLOT under transaction id g mod 15 + 1.
-    uint32_t gi = 0, ji = 0, ki = 0;  // the next block to issue: its global index, item and K block
-    auto issue_ahead = [&](uint32_t gb) {
-        while (gi < ntot && gi - gb < NSLOT && cb_pages_reservable_at_back(cb_in1, (gi - gb + 1) * blk_tiles)) {
-            read_blk(ji, ki, base + (gi % NSLOT) * blk_bytes, gi);
-            ++gi;
-            if (++ki == nb) {
-                ki = 0;
-                ++ji;
-            }
-        }
-    };
-    uint32_t j = 0, kb = 0;
+    uint32_t slot = 0, j = 0, kb = 0;
+    bool pf = false;
     for (uint32_t gb = 0; gb < ntot; ++gb) {
 #ifdef AMM_SP_BIAS
         if (kb == 0) {
@@ -249,7 +235,18 @@ void kernel_main() {
         }
 #endif
         cb_reserve_back(cb_in1, blk_tiles);
-        issue_ahead(gb);  // (block gb itself first when it is not in flight yet: its slot is free now)
+        if (!pf) {
+            read_blk(j, kb, base + slot * blk_bytes, gb);
+        }
+        // the next block (this item's next K block, or the next item's first) when its slot is free now
+        const uint32_t jn = kb + 1 < nb ? j : j + 1, kn = kb + 1 < nb ? kb + 1 : 0;
+        pf = false;
+        if constexpr (NSLOT > 2) {
+            if (gb + 1 < ntot && cb_pages_reservable_at_back(cb_in1, 2 * blk_tiles)) {
+                read_blk(jn, kn, base + ((slot + 1) % NSLOT) * blk_bytes, gb + 1);
+                pf = true;
+            }
+        }
         {
             DeviceZoneScopedN("SP_RD");
             const uint32_t trid = (gb % 15) + 1;
@@ -260,13 +257,12 @@ void kernel_main() {
             invalidate_l1_cache();
         }
         cb_push_back(cb_in1, blk_tiles);
+        slot = (slot + 1) % NSLOT;
         if (kb == 0 && j > 0) {
             write_out(j - 1);  // the previous item's output: compute has this item's first block already
         }
-        if (++kb == nb) {
-            kb = 0;
-            ++j;
-        }
+        j = jn;
+        kb = kn;
     }
     if (n > 0) {
         write_out(n - 1);
