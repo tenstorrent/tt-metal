@@ -20,3 +20,15 @@ Next
    limiter's "words not worse than before" guard (voicepad/pad43/pad44 against cv42-44); the second-pass fix (task
    1990: side against mid against the authors' sound; its clips are ErosMax, not read here).
 4. `ttp note`, `tp-commit --check`, result.json (`message` for the chat, cells, no_push).
+
+## State 20:33 PST 12-16 (run 8284): finished
+- Full read ended 20:28 PST, rc 0: 40 of 40 clips, none missing (rows/read-t2003.jsonl 26, rows/read-t2003-long.jsonl 2,
+  rows/read-t2037.jsonl 12). The old columns of every clip equal the saved reads.
+- ROWS.md: the table and the reading below the head (head unchanged: its 46 lines hash the same as in 6308211635be).
+  Copy beside task 2003's rows: /home/smarton/fasth3/private/audio-flash/ROWS-2047.md, with a pointer line at the end of
+  ROWS.md there.
+- Result: 16 passing rows are NOT CLEAN by the rule (15 by the head's formula + vl43, which task 2003 itself had passed).
+  No passing row of task 2003 stays clean. Seed 42 clean falls on both forms. The failing rows stand. The limiter's
+  "words not worse" guard holds with the new columns (before, after and final head give the same rows). Task 1990's
+  second-pass fix does not rest on these rows; its ErosMax clips were not read here.
+- Nothing of this task runs. Box folder yyz2-c31u02:/mnt/raid/smarton/fasth3-t1735/t2047 stays (ledger 11278, ends 12-23).
