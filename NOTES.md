@@ -1,6 +1,7 @@
 # Task 2069: C2S on HyperFlow-Flash (first + last with a voice)
 
-State at 11:18 PST 12-17 (run 8431, after 4 compactions): design done, packet CPU check passed, no code yet.
+State at 11:24 PST 12-17 (run 8431, after 5 compactions): design done, packet CPU check passed, acceptance note sent
+(thread note id 5246e85dea245065), no code yet.
 
 ## Scene (coordinator update 10:58 PST)
 Hedgehog first + last + voice packet of task 1870: `/home/smarton/fasth3/data/flash-fl-voice-packet/`
@@ -41,7 +42,25 @@ Ride `sparse_ring_sdpa` with an own geometric mask (VSA path passes its own uint
 `sol_prepass.py` is 1-D raster). Keep >= 1 block per ring iteration per Q row. Add a per-forward dispatch log.
 
 ## Job form
-Copy `tt-project/t2058/job2058.sh`, `drive2058.py`, `blx04-submit.sh`; build `/home/smarton/fasth3/data/builds/91b739f8f40b`.
+`tt-project/t2058/drive2058.py` cannot be reused unchanged (no sound in the MP4, arms hard-coded, 16-hex noise hash).
+Write an own short driver in `tt-project/t2069/`:
+- build: `MiniMaxH3FlashPipeline.create_pipeline(mesh_device=, vae_output_type="yuv420", warmup=False, dit_fsdp=False,
+  weights_dir=..., task="ref2va", flash_path=$MINIMAX_H3_FLASH_PATH)` then the serve ladder (drive2058.py:234, :298-308).
+- request: `pipeline(prompt.strip(), on_event=, references=[Reference(image=first, anchor="first"), Reference(image=last,
+  anchor="last"), Reference(audio=wave, sample_rate=rate)], num_frames=243, height=768, width=1344,
+  num_inference_steps=7, seed=42)` (drive2058.py:199-210, :385-394; drive1842.py:239-248).
+- noise hashes: wrap `pm.draw_request_latents`; `sha256(t.detach().contiguous().numpy().tobytes()).hexdigest()[:20]`
+  of out[0] (cond_anchor), out[1] (video), out[2] (audio) (drive1842.py:70-102).
+- arms as blocks: per arm one untimed seed-41 warm clip, then the seed-42 clip; arm env `MINIMAX_H3_FLASH_C2S=coarse`.
+- job env as `job2058.sh` (build `/home/smarton/fasth3/data/builds/91b739f8f40b`, as-served keys, LOWRES_STEPS=0, SOL_ATTN=0).
+- submit: own `blx04-submit.sh` (copy of the template), spec with TIMEOUT=600, `chain_job`; FASTH3_BLX04_REASON, DUE=12:45.
+
+## Code plan details (decided)
+- One noise hook `_lowres_noise_rows(*args)` at the three call sites (pipeline L3186, L4856, L4951).
+- Flash `__call__`: `_c2s = off` while warming; key on and request not covered (no audio reference, an un-anchored
+  visual reference, forwards != 6) -> one log line with the reason, runs as with the key off.
+- Step-1 commit accepts off | coarse only; `full` is added with step 2 so it never runs as coarse.
 
 ## Next step
-Write the module, hooks, overrides and `tests/models/minimax_h3/test_c2s_minimax_h3.py`; commit; driver + job; submit.
+Write the module, hooks, overrides and `tests/models/minimax_h3/test_c2s_minimax_h3.py`; commit;
+`ttp obligation progress o1132`; driver + job; submit; FIRST note + thread note (b).
