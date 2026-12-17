@@ -186,9 +186,9 @@ def test_rfft2d_correctness(device, B, N1, N2):
 @pytest.mark.parametrize("B", [1])
 def test_rfft2d_perf_cryoem(device, B, N1, N2):
     """Cryo-EM 4096² baseline.  Compare 3 implementations:
-         1. torch.fft.rfft2 (CPU, multi-threaded)
-         2. Naive: two complex 1D ffts with transpose in between
-         3. rfft2d_proto (this PR)
+    1. torch.fft.rfft2 (CPU, multi-threaded)
+    2. Naive: two complex 1D ffts with transpose in between
+    3. rfft2d_proto (this PR)
     """
     n_iter = 30  # 4096² is big — 30 iters is plenty
     torch.manual_seed(0)
