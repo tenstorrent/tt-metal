@@ -34,15 +34,30 @@
   fe6eb6c56007 (tt-project/state/runs/8292/ponytail.json; notes: test line 966 uses 8 forwards, a count Flash refuses,
   delete it; the first_stage stub at 978-980 repeats 586-588, share it). Ledger entry #11301 for the data folder.
 
+## Verdict of pair job 302 (read 21:55-22:10 PST 12-16): MISS, and the arm's clips are broken renders
+- Job 302, blx04 broker, 21:30:53-21:35:20 PST, rc 0, 270 s booked. Seeds 52, 42, 43, 44. Load1 17-24 and arms
+  alternated: seconds not clean. trace_denoise False (denoise untraced on both arms; the one trace is the audio's).
+- Seconds single clip: D 15.618 / 15.395 / 15.393 / 15.369; S 13.928 / 14.053 / 14.294 / 14.116 (upscale 0.37-0.41 s).
+  Seeds 42-44: 15.386 vs 14.154 = 1.23 s saved (estimate 1.0-1.4 s). Gap to 8.0 s: dense 7.39 s, arm 6.15 s.
+- Missed bars 1, 2, 4, 7 (read/judge.txt): bg ratio 4.195 / 1.574 / 1.784 / 3.216 against 1.10; luma f120 s42 178.94,
+  s44 168.92; f8 lap s52 28.0 vs 32.2, s42 26.3 vs 32.9, s44 20.0 vs 25.9; LUFS s52 -17.53 vs -14.8, s42 -16.36 vs -14.31.
+  PSNR vs dense 14.72 / 6.15 / 17.02 / 9.17 dB. Bar 3, VBench and cell b10 not done (stop rule).
+- Every-frame map (tmp/corrupt_map.py -> read/corrupt_map.json): bad frames s52 51, s42 209, s43 27, s44 162 of 243.
+  Period 17 pixel frames = one VAE decode chunk (5 latent frames); bad pairs at chunk phases 3-4, 7-8, 11-12, 15-16
+  on every seed; starts mid-clip, grows with time, takes the rest of the clip on s42 and s44. Sound is finite.
+- Source read (hand-off math, scheduler windows, Flash endpoints, ref2va stage layout, stage-2 call): no fault found.
+  Open causes: (1) learned upscaler's device output out of range at 26x46 -> 48x84; (2) a full-size rung table held by
+  shape key overwritten between a dense clip and the arm's stage 2; (3) stage 1's own output bad at later frames.
+
+## Diagnostic job (stage "diag", one blx04 job, at most 600 s, behind task 2052 and the job of message id 7046)
+- Arms: S (first, no dense before it), D, S2 (same env as S: repeat after a dense clip), SB (MINIMAX_H3_LOWRES_UPSCALE
+  =bicubic, no device upscaler). Seed 42. drive2049.py `_small()` gains per-latent-frame abs max / std of the stage-1
+  rows and of the upscaled rows. Then tmp/corrupt_map.py against out-pair/D/s42.
+- Reading: S clean but S2 broken -> (2); SB clean, S broken -> (1); stage-1 stats bad at late frames -> (3);
+  S and S2 frames_sha differ -> nondeterministic memory corruption.
+
 ## Next step
-1. `grep -a "after2049\|reads2049\|^BAR" tt-project/state/runs/8292/t2049-reads.log`; `cat read/judge.txt`.
-   Read frame-0 detail (bar 1) and the background ratio (bar 2) first; stop rule: first missed bar closes the lever.
-2. Bars 1, 2 hold: bar 3 (t2011/analyze2011.py; needs boxes-s<seed>.json drawn from the dense sheet), voice rows
-   against PASSLINE bars 5-7, the look (sheets in the private folder), VBench via fasth3-score (bar 9).
-3. Miss: nothing lands, no_push; cell flash6-voice-b10: dense 10-at-once row only if blx04 has room (one FastH3 job at
-   a time; task 2052's pins pair goes there too, order o1125), else name it unrunnable. Pass of 1-8: timing job
-   (10 at once / 10, arms as blocks, first clip dropped), then the landing per the spec (land branch off origin/ltx-rt:
-   8147c9bed5a3, d6bd9cd803a3, b4aecc31cfea, b1ae88c7d595, fe6eb6c56007; apply the two ponytail notes first; sa3).
-4. `ttp note "ROWS ..."`; reply to ltx-rt-mac: `ttp note --reply 780c68b11037966f` (base b4aecc31cfea, head
-   fe6eb6c56007, key, config, rows; ends [Authored by AI]; under 4,000 chars).
-5. Hand-off: tp-commit --check, result.json with `message` for chat c3897f6 (plain words), self_check, cells.
+1. If the diag chain is launched: `cat $Q/out-diag/*/results.jsonl | wc -l`, the stats in results rows, corrupt_map.
+2. Sent or not: `ttp note "ROWS ..."`; `ttp note --reply 780c68b11037966f` (see `ttp note` log; do not send twice).
+3. Hand-off: miss, no_push, nothing lands; followups: the fix + one re-pair under the unchanged pass line (arms as
+   blocks) if the diag names a fault; cell flash6-voice-b10 not run. tp-commit --check; result.json with `message`.
