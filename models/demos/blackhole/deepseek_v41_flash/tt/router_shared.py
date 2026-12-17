@@ -43,8 +43,14 @@ def run(gate, sk, h, T):
     if not hasattr(gate, "fused2_program"):
         return None
     rc = router_cores(gate.fused2_s())
-    got = gate.fused2_program(h, rc)
+    from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
+
+    # DSV41_KF_TAIL_RPF: the attention-side call_post left the router weights in L1 (tt/kft_fpf.py)
+    rpf = kft_fpf.take(sk.md, "router", gate._mm_consts(gate.fused2_s())[0]) if kft_fpf.rpf_enabled() else None
+    got = gate.fused2_program(h, rc, rpf=rpf)
     if got is None:
+        if rpf is not None:
+            ttnn.deallocate(rpf)
         return None
     rprog, rio, routs = got
     taken = {(c.x, c.y) for c in rc}
@@ -66,7 +72,7 @@ def run(gate, sk, h, T):
         assert not taken & {(c.x, c.y) for c in cores}, "router cores overlap the bank cores"
         if seq:
             phys = [md.worker_core_from_logical_core(ttnn.CoreCoord(c.x, c.y)) for c in cores]
-            rp = gate.fused2_program(h, rc, signal=(phys, SEQ_SEM), outs=routs)[0]
+            rp = gate.fused2_program(h, rc, signal=(phys, SEQ_SEM), outs=routs, rpf=rpf)[0]
             sprog = sk._program(cores, h, MT, out, wait=(SEQ_SEM, nwait))
         else:
             rp, sprog = rprog, sk._program(cores, h, MT, out)
@@ -75,4 +81,6 @@ def run(gate, sk, h, T):
         return prog
 
     BP.generic_op(md, *CD.host(md, rio + [sk.w01, sk.w2, out], build))  # + a deferred mHC comb Sinkhorn
+    if rpf is not None:
+        ttnn.deallocate(rpf)  # (enqueued: the router reads it before any later program can reuse the space)
     return out, routs

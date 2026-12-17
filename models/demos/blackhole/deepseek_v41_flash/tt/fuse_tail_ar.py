@@ -474,12 +474,9 @@ class FuseTailAR:
                 cb(TA_FOLD, TPC, 2048, bf),
                 cb(TA_MID, TPC, 2048, bf),
             ]
-        fpf = px.get("fpf")  # DSV41_KF_TAIL_FPF: (weights, S, NW, L1 buffer) of the next mHC front
-        pidx = {}
-        if fpf is not None:
-            from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
-
-            pidx = {c: r for r, c in enumerate(kft_fpf.proj_cores(self.md, fpf[1]))}
+        pf = (
+            px.get("pf") or []
+        )  # DSV41_KF_TAIL_FPF / _RPF: prefetch jobs of the next programs (tt/kft_fpf.py), each with its L1 buffer
         rt_rd, rt_wr, rt_cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for k, (cx, cy) in enumerate(mcores):
             g = k // csl
@@ -492,8 +489,8 @@ class FuseTailAR:
             rt_rd[cx][cy] = [(k % csl) * gpc, g, role, px_, py_]
             rt_wr[cx][cy] = [(k % csl) * gpc, g]
             rt_cp[cx][cy] = []
-            if fpf is not None:
-                rt_rd[cx][cy].append(pidx.get((cx, cy), 0xFFFFFFFF))
+            for job in pf:
+                rt_rd[cx][cy].append(job["bases"].get((cx, cy), 0xFFFFFFFF))
             if tail is not None:
                 tj0 = (k % csl) * gpc + (k // csl) * TPC
                 rt_rd[cx][cy].append(tj0)
@@ -514,27 +511,31 @@ class FuseTailAR:
         c_ct = [CB_A, CB_B, CB_O, T, P, gpc]
         r_def = [("FT_ER_FAST", "1")] if os.environ.get("DSV41_FT_ER_FAST", "0") == "1" else []
         extra = []
-        if fpf is not None:
-            fwt, _, NW, fres = fpf
-            WT = 4096
-            r_ct += [NW, WT] + acc(fwt)
-            r_cm += [fwt.buffer_address(), fres.buffer_address()]
-            r_def += [("KFT_FPF", "1"), ("KFT_FPF_TRID", str(kft_fpf.TRID))]
-            rest = [
-                c for c in pidx if c not in set(mcores)
-            ]  # projection cores with no expand kernel (T <= 4: 40 expand cores)
-            if rest:
+        if pf:
+            from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
+
+            jct, jcm = [], []
+            for job in pf:
+                jct += [job["count"], job["page"], job["stride"]] + acc(job["src"])
+                jcm += [job["src"].buffer_address(), job["buf"].buffer_address()]
+            r_ct += jct
+            r_cm += jcm
+            r_def += [("KFT_PF", str(len(pf))), ("KFT_PF_TRID", str(kft_fpf.TRID))]
+            mc_set = set(mcores)
+            rest = sorted({c for job in pf for c in job["bases"] if c not in mc_set}, key=lambda c: (c[1], c[0]))
+            if rest:  # job cores with no expand kernel (T <= 4: 40 expand cores; router cores outside the expand grid)
                 rt_f = ttnn.RuntimeArgs()
                 for cx, cy in rest:
-                    rt_f[cx][cy] = [pidx[(cx, cy)]]
+                    rt_f[cx][cy] = [job["bases"].get((cx, cy), 0xFFFFFFFF) for job in pf]
                 extra.append(
                     ttnn.KernelDescriptor(
-                        kernel_source=f"{KDIR}/kft_fpf_only.cpp",
+                        kernel_source=f"{KDIR}/kft_pf_only.cpp",
                         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                         core_ranges=_cores(rest),
-                        compile_time_args=[NW, WT] + acc(fwt),
+                        compile_time_args=jct,
                         runtime_args=rt_f,
-                        common_runtime_args=[fwt.buffer_address(), fres.buffer_address()],
+                        common_runtime_args=jcm,
+                        defines=[("KFT_PF", str(len(pf)))],
                         config=ttnn.ReaderConfigDescriptor(),
                     )
                 )
@@ -550,6 +551,7 @@ class FuseTailAR:
                 f"{KDIR}/kft_tar_writer.cpp",
                 f"{KDIR}/kft_tar_compute.cpp",
             )
+            r_def += [("KFT_TAR", "1")]
             r_ct += [TA_RM, TA_S, TA_TMP, TA_FOLD, T, K, TPC, mesh_cols, K * 2, K * 2, map_page, int(cmb.shape[-1]) * 2]
             r_ct += acc(cmb) + acc(sc) + acc(ix) + acc(mp) + acc(col) + acc(fold)
             r_cm += [t.buffer_address() for t in (cmb, sc, ix, mp, col, fold)]
@@ -592,44 +594,50 @@ class FuseTailAR:
         ttnn.generic_op([part, self.recv, self.out], self._build(part, T=T))
         return self.out
 
-    def call_post(self, part, x, comb, post, out, tail=None, fpf=None):
+    def call_post(self, part, x, comb, post, out, tail=None, pf=None):
         """All-reduce + mHC post: out = post * allreduce(part) + comb^T x (the mhc_expand3 result, valid rows), x / comb / post / out as for mhc_expand3 (fp32 TILE, T in 5..16; T in 17..24 (24: k=5 at B=16) as two programs:
         tokens 0..15 (16-row compact tile) and tokens 16..T-1 (the 8-row variant reading the tile rows 16..23 = faces 2 / 3 of the partial: base address + 1024 B; x / out / comb / post
         base addresses moved by 16 tokens, see _rebase))."""
         T = int(x.shape[0])
         parts = [(0, T, 0)] if T <= 16 else [(0, 16, 0), (16, T - 16, 1024)]
         assert T <= 24, T
-        if fpf is not None and len(parts) != 1:
-            fpf = None  # (T > 16: two programs; not prefetched)
-        if fpf is not None:
+        # (T > 16: two programs, no prefetch; a job with a core that holds a reducer / comm kernel is dropped, e.g. the router at
+        # DSV41_ROUTER_LAYOUT=wide_lo: DSV41_KF_TAIL_RPF wants the rows 0..6 layout 'wide')
+        pf = [j for j in (pf or []) if j is not None and self._pf_cores_ok(j, T)] if len(parts) == 1 else []
+        if pf:
             from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
 
-            fpf = tuple(fpf) + (kft_fpf.new_buffer(self.md, fpf[1], fpf[2]),)
-        fio = [fpf[0], fpf[3]] if fpf is not None else []
+            pf = [dict(j, buf=kft_fpf.new_buffer(self.md, j)) for j in pf]
+        fio = [t for j in pf for t in (j["src"], j["buf"])]
         if tail is not None:
             # DSV41_KF_TAIL_TAILAR: ``part`` is written by the MoE tail inside this program (tail = the moe_tail inputs, see FusedTail)
             assert len(parts) == 1, T
             t = dict(tail, part=part)
-            mpd = self._build(part, dict(x=x, comb=comb, post=post, out=out, T=T, base=0, part_off=0, tail=t, fpf=fpf))
+            mpd = self._build(part, dict(x=x, comb=comb, post=post, out=out, T=T, base=0, part_off=0, tail=t, pf=pf))
             io = [t[k] for k in ("combine", "scores", "indices", "mapping", "col", "fold")]
             ttnn.generic_op([part, x, comb, post, out, self.recv, self.out] + io + fio, mpd)
-            self._armed(fpf)
+            self._armed(pf)
             return out
-        if fpf is not None:
-            mpd = self._build(part, dict(x=x, comb=comb, post=post, out=out, T=T, base=0, part_off=0, fpf=fpf))
+        if pf:
+            mpd = self._build(part, dict(x=x, comb=comb, post=post, out=out, T=T, base=0, part_off=0, pf=pf))
             ttnn.generic_op([part, x, comb, post, out, self.recv, self.out] + fio, mpd)
-            self._armed(fpf)
+            self._armed(pf)
             return out
         for base, n, off in parts:
             mpd = self._build(part, dict(x=x, comb=comb, post=post, out=out, T=n, base=base, part_off=off))
             ttnn.generic_op([part, x, comb, post, out, self.recv, self.out], mpd)
         return out
 
-    def _armed(self, fpf):
+    def _armed(self, pf):
         from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
 
-        if fpf is not None:
-            kft_fpf.arm(self.md, fpf[0], fpf[3])
+        for j in pf:
+            kft_fpf.arm(self.md, j, j["buf"])
+
+    def _pf_cores_ok(self, job, T):
+        """no prefetch job core may hold a reducer or comm kernel (they have no prefetch path)"""
+        busy = set(self.red_all[: variant(T)["NP"]]) | set(self.comm.values())
+        return not any(c in busy for c in job["bases"])
 
     # ------------------------------------------------------------------------------------------------
     @staticmethod

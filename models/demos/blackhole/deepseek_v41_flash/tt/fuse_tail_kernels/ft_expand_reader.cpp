@@ -13,6 +13,30 @@
 #include "api/dataflow/dataflow_api.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 
+#if defined(KFT_PF) || defined(KFT_TAR)
+// argument layout when kf_tail extensions ride on this reader: CT args = this reader's (0..10 + x accessor), then
+// KFT_PF prefetch jobs (count, page bytes, stride + accessor each), then the extension's own; runtime args 0..4, then
+// one base page per job; common args 0..2, then (source, destination) per job.
+namespace kft_args {
+constexpr uint32_t X_END = TensorAccessorArgs<11>().next_compile_time_args_offset();
+#ifdef KFT_PF
+constexpr uint32_t PF_J0_END = TensorAccessorArgs<X_END + 3>().next_compile_time_args_offset();
+#if KFT_PF > 1
+constexpr uint32_t PF_END = TensorAccessorArgs<PF_J0_END + 3>().next_compile_time_args_offset();
+#else
+constexpr uint32_t PF_END = PF_J0_END;
+#endif
+constexpr uint32_t NJ = KFT_PF;
+#else
+constexpr uint32_t PF_END = X_END;
+constexpr uint32_t NJ = 0;
+#endif
+constexpr uint32_t CT_END = PF_END;
+constexpr uint32_t RT_END = 5 + NJ;
+constexpr uint32_t CM_END = 3 + 2 * NJ;
+}  // namespace kft_args
+#endif
+
 void kernel_main() {
     constexpr uint32_t cb_b = get_compile_time_arg_val(0);
     constexpr uint32_t cb_s = get_compile_time_arg_val(1);
@@ -76,23 +100,40 @@ void kernel_main() {
         }
     }
     noc.async_read_barrier();
-#ifdef KFT_FPF
-    // DSV41_KF_TAIL_FPF: projection core r of the NEXT mHC front program streams its weight block (NW tiles) into the
-    // resident L1 buffer while this program waits for the all-reduce; transaction id KFT_FPF_TRID keeps the y read
-    // below independent of it
-    constexpr uint32_t FB = x_args.next_compile_time_args_offset();
-    constexpr uint32_t FPF_NW = get_compile_time_arg_val(FB);
-    constexpr uint32_t FPF_WT = get_compile_time_arg_val(FB + 1);
-    constexpr auto fw_args = TensorAccessorArgs<FB + 2>();
-    const uint32_t fpf_r = get_arg_val<uint32_t>(5);
-    if (fpf_r != 0xFFFFFFFFu) {
-        DeviceZoneScopedN("ER_FPF");
-        const auto fw = TensorAccessor(fw_args, get_common_arg_val<uint32_t>(3), FPF_WT);
-        const uint32_t res = get_common_arg_val<uint32_t>(4);
-        noc_async_read_set_trid(KFT_FPF_TRID);
-        for (uint32_t n = 0; n < FPF_NW; ++n) {
-            noc_async_read(fw.get_noc_addr(fpf_r * FPF_NW + n), res + n * FPF_WT, FPF_WT);
+#ifdef KFT_PF
+    // DSV41_KF_TAIL_FPF / _RPF: weight blocks of the NEXT programs (the mHC front's projection block, the router's K
+    // slice) stream into L1 buffers while this program waits for the all-reduce. Job j: count pages of `page` bytes at
+    // page ids base + n * stride (base per core, 0xFFFFFFFF = none) into the buffer at dst. Transaction id KFT_PF_TRID
+    // keeps the y read below independent of them.
+    {
+        DeviceZoneScopedN("ER_PF");
+        noc_async_read_set_trid(KFT_PF_TRID);
+        constexpr uint32_t J0 = kft_args::X_END;
+        constexpr auto a0 = TensorAccessorArgs<J0 + 3>();
+        const uint32_t b0 = get_arg_val<uint32_t>(5);
+        if (b0 != 0xFFFFFFFFu) {
+            constexpr uint32_t N0 = get_compile_time_arg_val(J0), P0 = get_compile_time_arg_val(J0 + 1),
+                               S0 = get_compile_time_arg_val(J0 + 2);
+            const auto acc0 = TensorAccessor(a0, get_common_arg_val<uint32_t>(3), P0);
+            const uint32_t d0 = get_common_arg_val<uint32_t>(4);
+            for (uint32_t n = 0; n < N0; ++n) {
+                noc_async_read(acc0.get_noc_addr(b0 + n * S0), d0 + n * P0, P0);
+            }
         }
+#if KFT_PF > 1
+        constexpr uint32_t J1 = a0.next_compile_time_args_offset();
+        constexpr auto a1 = TensorAccessorArgs<J1 + 3>();
+        const uint32_t b1 = get_arg_val<uint32_t>(6);
+        if (b1 != 0xFFFFFFFFu) {
+            constexpr uint32_t N1 = get_compile_time_arg_val(J1), P1 = get_compile_time_arg_val(J1 + 1),
+                               S1 = get_compile_time_arg_val(J1 + 2);
+            const auto acc1 = TensorAccessor(a1, get_common_arg_val<uint32_t>(5), P1);
+            const uint32_t d1 = get_common_arg_val<uint32_t>(6);
+            for (uint32_t n = 0; n < N1; ++n) {
+                noc_async_read(acc1.get_noc_addr(b1 + n * S1), d1 + n * P1, P1);
+            }
+        }
+#endif
         noc_async_read_set_trid(0);
     }
 #endif
@@ -114,11 +155,11 @@ void kernel_main() {
             noc_semaphore_wait_min(ps, 1);
             noc_semaphore_set(ps, 0);
             y_l1 = cbs.get_write_ptr();
-#ifdef KFT_FPF
-            noc_async_read_set_trid(KFT_FPF_TRID + 1);
+#ifdef KFT_PF
+            noc_async_read_set_trid(KFT_PF_TRID + 1);
             noc_async_read(get_noc_addr(partner_x, partner_y, land_base), y_l1, NG * YB);
             noc_async_read_set_trid(0);
-            noc_async_read_barrier_with_trid(KFT_FPF_TRID + 1);
+            noc_async_read_barrier_with_trid(KFT_PF_TRID + 1);
 #else
             noc_async_read(get_noc_addr(partner_x, partner_y, land_base), y_l1, NG * YB);
             noc_async_read_barrier();
@@ -189,9 +230,7 @@ void kernel_main() {
     // Atomics expect an ack on Blackhole (posted is forced off) and the next kernel snapshots the NIU ack counter at
     // its start: wait for the ack here.
     noc_async_atomic_barrier();
-#ifdef KFT_FPF
-    if (fpf_r != 0xFFFFFFFFu) {
-        noc_async_read_barrier_with_trid(KFT_FPF_TRID);
-    }
+#ifdef KFT_PF
+    noc_async_read_barrier_with_trid(KFT_PF_TRID);
 #endif
 }

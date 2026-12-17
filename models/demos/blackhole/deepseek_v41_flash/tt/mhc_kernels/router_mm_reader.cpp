@@ -103,13 +103,31 @@ void kernel_main() {
     noc_async_read_set_trid(0);
     noc.async_read_barrier();
 #else
+#ifdef KFT_RPF
+    // DSV41_KF_TAIL_RPF: the KS weight tiles of this core (pages j * NC + kw0, j = 0..KS-1) are already in the L1
+    // buffer at the last common arg, in j order: block b is a local copy of B tiles instead of B DRAM reads
+#ifdef SIGNAL_N
+    const uint32_t rpf_addr = get_common_arg_val<uint32_t>(2 + 2 * SIGNAL_N);
+#else
+    const uint32_t rpf_addr = get_common_arg_val<uint32_t>(2);
+#endif
+#endif
     for (uint32_t b = 0; b < KS / B; ++b) {
+#ifdef KFT_RPF
+        noc_async_read(
+            get_noc_addr(my_x[noc_index], my_y[noc_index], rpf_addr + b * B * WT), cbw.get_write_ptr(), B * WT);
+        for (uint32_t j = b * B; j < (b + 1) * B; ++j) {
+            noc.async_read(
+                x_acc, cbx, XB, {.page_id = kx0 + j, .offset_bytes = 0}, {.offset_bytes = (j - b * B) * TILE});
+        }
+#else
         for (uint32_t j = b * B; j < (b + 1) * B; ++j) {
             noc.async_read(
                 w_acc, cbw, WT, {.page_id = j * NC + kw0, .offset_bytes = 0}, {.offset_bytes = (j - b * B) * WT});
             noc.async_read(
                 x_acc, cbx, XB, {.page_id = kx0 + j, .offset_bytes = 0}, {.offset_bytes = (j - b * B) * TILE});
         }
+#endif
         noc.async_read_barrier();
         cbw.push_back(B);
         cbx.push_back(B);

@@ -104,7 +104,7 @@ def test_kft_fpf(mesh_device):
     torch.manual_seed(5)
     m = DSV41MHC(md, torch.randn(24, 4 * D) * 0.02, torch.randn(24) * 0.3, torch.tensor([0.4, 0.3, 0.5]))
     for T in (4, 8, 12, 16):
-        kft_fpf.target(m, T)  # the plans' weight uploads, outside any trace
+        kft_fpf.front_job(m, T)  # the plans' weight uploads, outside any trace
     rep = ttnn.ReplicateTensorToMesh(md)
     up = lambda t: ttnn.from_torch(  # noqa: E731
         t.contiguous(),
@@ -133,8 +133,8 @@ def test_kft_fpf(mesh_device):
         bufs = {a: mhc_stream_pool.get(md, T, D, "kft", a) for a in ("stock", "fpf")}
 
         def pair(arm):
-            fpf = kft_fpf.target(m, T) if arm == "fpf" else None
-            ar.call_post(part, x, cmix, post, bufs[arm], tail=tail, fpf=fpf)
+            pf = [kft_fpf.front_job(m, T)] if arm == "fpf" else None
+            ar.call_post(part, x, cmix, post, bufs[arm], tail=tail, pf=pf)
             o = m.mixes_collapse(bufs[arm], pre_in, w, 1e-20, emit_rm=True, defer=CD.enabled(T))
             CD.flush(md)
             return o

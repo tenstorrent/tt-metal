@@ -4,24 +4,19 @@
 // DSV41_KF_TAIL_TAILAR: the MoE tail's reader (moe_tail2_reader.cpp, tilize variant) for TPC column tiles of this core,
 // then the unchanged fused-tail expand reader (ft_expand_reader.cpp). The tail inputs do not depend on the all-reduce,
 // so they are read first; the x rows of the expand follow while the compute kernel runs the tail.
-// CT args: 0..10 + x accessor = ft_expand_reader's; then (at TB) cb_rm, cb_s, cb_tmp, cb_fold, T, K, TPC, mesh_cols,
+// CT args: ft_expand_reader's (+ prefetch jobs); then (at TB) cb_rm, cb_s, cb_tmp, cb_fold, T, K, TPC, mesh_cols,
 // sc_page, idx_page, map_page, row_page, accessors combine, scores, indices, mapping, col, fold.
-// Common args: 0..2 = ft_expand_reader's (+ 3..4 with KFT_FPF); then combine, scores, indices, mapping, col, fold
-// addresses. Runtime args: 0..4 = ft_expand_reader's (+ 5 with KFT_FPF); then the first tail column tile of this core.
+// Common args: ft_expand_reader's (+ 2 per prefetch job, kft_args); then combine, scores, indices, mapping, col, fold
+// addresses. Runtime args: ft_expand_reader's (+ 1 per prefetch job); then the first tail column tile of this core.
+// Built with the define KFT_TAR (the argument table kft_args of ft_expand_reader.cpp).
 
 #define kernel_main kft_ft_expand_reader_main
 #include "ft_expand_reader.cpp"
 #undef kernel_main
 
 void kernel_main() {
-#ifdef KFT_FPF  // (DSV41_KF_TAIL_FPF on too: its CT / common / runtime args come first)
-    constexpr uint32_t TB = TensorAccessorArgs<TensorAccessorArgs<11>().next_compile_time_args_offset() + 2>()
-                                .next_compile_time_args_offset();
-    constexpr uint32_t CA = 5, RA = 6;
-#else
-    constexpr uint32_t TB = TensorAccessorArgs<11>().next_compile_time_args_offset();
-    constexpr uint32_t CA = 3, RA = 5;
-#endif
+    constexpr uint32_t TB = kft_args::CT_END;  // (after the prefetch jobs' args when DSV41_KF_TAIL_FPF / _RPF are on)
+    constexpr uint32_t CA = kft_args::CM_END, RA = kft_args::RT_END;
     constexpr uint32_t cb_rm = get_compile_time_arg_val(TB + 0);
     constexpr uint32_t cb_sc = get_compile_time_arg_val(TB + 1);
     constexpr uint32_t cb_tmp = get_compile_time_arg_val(TB + 2);

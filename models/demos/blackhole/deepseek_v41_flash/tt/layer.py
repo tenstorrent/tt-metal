@@ -43,11 +43,17 @@ _X2LITE = (
 )  # default OFF: the attention-side expand writes only rows 0..3 of x2 (see mhc_expand2 lite)
 
 
-def _kft_fpf_target(mhc, x):
-    """DSV41_KF_TAIL_FPF: (weights, S, NW, resident) of the mHC front that follows this call_post, or None"""
+def _kft_front_job(mhc, x):
+    """DSV41_KF_TAIL_FPF: the prefetch job of the mHC front that follows this call_post, or None"""
     from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
 
-    return kft_fpf.target(mhc, int(x.shape[0])) if kft_fpf.enabled() else None
+    return kft_fpf.front_job(mhc, int(x.shape[0])) if kft_fpf.enabled() else None
+
+
+def _kft_release(md, kind):
+    from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
+
+    kft_fpf.release(md, kind)
 
 
 def _rnd_bf16(t):
@@ -181,6 +187,22 @@ class DSV41Layer:
             mv = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.L1)
             print(f"L1BUILD {tag:42s} allocated/bank {mv.total_bytes_allocated_per_bank:8d}", flush=True)
 
+    def _kft_router_job(self, T, forced_routing):
+        """DSV41_KF_TAIL_RPF: the prefetch job of this layer's router (router + shared expert as one program, see the MoE part of
+        ``forward``), or None when that program will not run"""
+        from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
+
+        if not kft_fpf.rpf_enabled() or forced_routing is not None:
+            return None
+        tp = getattr(self, "shared_tp", None)
+        if tp is None or getattr(self, "skin_sh", None) is None or not getattr(self.moe, "can_fold", lambda: False)():
+            return None
+        if os.environ.get("DSV41_SKINNY_SHARED") != "1" or os.environ.get("DSV41_SKINNY_HC") == "1":
+            return None
+        if T > (16 if os.environ.get("DSV41_SKINNY_SHARED_T16", "0") == "1" else 8):
+            return None
+        return kft_fpf.router_job(getattr(self.moe, "gate", None), T)
+
     def _norm(self, h32, w):
         """RMSNorm over the last dim, composed from small ops. The fused ``ttnn.rms_norm`` kernel statically
         reserves ~1 MB of L1 per core for a 5120-wide row; a persistent L1 buffer left in the middle of L1 by the
@@ -302,6 +324,7 @@ class DSV41Layer:
                 xp, prep, self.attn_norm_w, self.eps, defer=_CD.enabled(int(xp.shape[0]))
             )
             mark("mhc_attn_mixes+collapse+norm")
+            _kft_release(self.mesh_device, "front")
         else:
             attn_pre, attn_post, attn_comb = self.mhc_attn.mixes(xp)
             mark("mhc_attn_mixes")
@@ -334,7 +357,12 @@ class DSV41Layer:
             self.attention._ft_defer = False
             _buf = mhc_stream_pool.get(self.mesh_device, T, int(xp.shape[3]), self.mhc_pool_tag, "attn")
             x2 = _FT.shared(self.mesh_device).call_post(
-                a.part, xp, attn_comb, attn_post, _buf, fpf=_kft_fpf_target(self.mhc_ffn if fuse_pre else None, xp)
+                a.part,
+                xp,
+                attn_comb,
+                attn_post,
+                _buf,
+                pf=[_kft_front_job(self.mhc_ffn if fuse_pre else None, xp), self._kft_router_job(T, forced_routing)],
             )
             ttnn.deallocate(a.part)
             fused = None
@@ -379,6 +407,7 @@ class DSV41Layer:
             )  # h [1,1,Tp,D] bf16, h_tok [Tp,1,1,D] bf16 row-major
             h, h_tok = S2(h), S0(h_tok)
         mark("mhc_ffn_collapse+norm")
+        _kft_release(self.mesh_device, "front")
         _MC.WANT = False
         tp = getattr(self, "shared_tp", None)
         use_tp = tp is not None and getattr(self.moe, "can_fold", lambda: False)() and h.shape[2] < 32
@@ -427,6 +456,7 @@ class DSV41Layer:
             m = self.moe.forward(h, h_tok, forced_routing)  # [1,1,T,D/cols] per device
         # ffn_comb complete (a no-op when SkinnyShared / the router took the deferred Sinkhorn)
         _CD.flush(self.mesh_device)
+        _kft_release(self.mesh_device, "router")
         mark("moe")
         if isinstance(m, _FT.FusedPartial):
             pass
@@ -462,7 +492,7 @@ class DSV41Layer:
                 ffn_post,
                 _buf,
                 tail=m.tail,
-                fpf=_kft_fpf_target(getattr(self, "_kft_next_mhc", None) if fuse_pre else None, x2),
+                pf=[_kft_front_job(getattr(self, "_kft_next_mhc", None) if fuse_pre else None, x2)],
             )
             ttnn.deallocate(m.part)
             if m.tail is not None:

@@ -264,7 +264,7 @@ class DSV41MHC:
         from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
 
         res = (
-            kft_fpf.take(self.device, wt) if kft_fpf.enabled() else None
+            kft_fpf.take(self.device, "front", wt) if kft_fpf.enabled() else None
         )  # DSV41_KF_TAIL_FPF: weights prefetched into L1
         pre, post, comb, h, rm = mhc_mixes_cn(
             x,
