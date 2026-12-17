@@ -3,12 +3,13 @@
 
 #include "halo_scatter_program_factory.hpp"
 
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <algorithm>
 
 using namespace tt::tt_metal;
@@ -17,9 +18,13 @@ namespace ttnn::experimental::prim {
 
 // One writer kernel per core copies a contiguous range of padded-buffer sticks: interior sticks from the unpadded
 // activation, border sticks from the compact halo buffer.
-ProgramDescriptor NpHaloScatterProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts NpHaloScatterProgramFactory::create_program_artifacts(
     const NpHaloScatterParams& op, const NpHaloScatterInputs& tensor_args, Tensor& tensor_return_value) {
-    ProgramDescriptor desc;
+    const KernelSpecName WRITER{"writer"};
+    const TensorParamName X{"x"};
+    const TensorParamName COMPACT{"compact"};
+    const TensorParamName DST{"dst"};
+    const ScratchpadSpecName STAGING{"staging"};
 
     const auto& compact = tensor_args.compact_buffer.mesh_tensor();  // [total_sticks, C] (border source)
     const auto& dst = tensor_return_value.mesh_tensor();  // padded output (allocated) or in-place (border_only)
@@ -41,7 +46,6 @@ ProgramDescriptor NpHaloScatterProgramFactory::create_descriptor(
     const uint32_t Wp = Wd + 2 * pW;
 
     const uint32_t page_size = compact.mesh_buffer().aligned_page_size();
-    tt::DataFormat df = datatype_to_dataformat_converter(tensor_args.compact_buffer.dtype());
 
     // Every padded page is written once: interior (Hd*Wd) from x + border (2 H-sections pH*Wd + 2
     // W-sections Hp*pW) from compact, per frame.
@@ -58,44 +62,70 @@ ProgramDescriptor NpHaloScatterProgramFactory::create_descriptor(
     const CoreRangeSet all_cores = num_cores_to_corerangeset(num_cores, grid, /*row_wise=*/true);
     const uint32_t per_core = (work_count + num_cores - 1) / num_cores;  // ceil
 
-    constexpr uint32_t cb_id = tt::CBIndex::c_0;
-    constexpr uint32_t cb_pages = 8;  // sticks per barrier batch (in-flight reads/writes)
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = cb_pages * page_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{.buffer_index = cb_id, .data_format = df, .page_size = page_size}}},
-    });
+    constexpr uint32_t batch = 8;  // sticks per barrier batch (in-flight reads/writes)
 
-    KernelDescriptor writer;
-    writer.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/halo_scatter_writer.cpp";
-    writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer.core_ranges = all_cores;
-    writer.compile_time_args = {page_size, outer, Hp, Wp, Hd, Wd, pH, pW, cb_id, cb_pages};
-    TensorAccessorArgs(x_src).append_to(writer.compile_time_args);
-    TensorAccessorArgs(compact).append_to(writer.compile_time_args);
-    TensorAccessorArgs(dst).append_to(writer.compile_time_args);
-    writer.config = WriterConfigDescriptor{};
-
-    // Per-core [x_addr, compact_addr, dst_addr, stick_start, stick_count]; contiguous ranges row-wise
-    // over [work_start, total_sticks).
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    // Contiguous ranges row-wise over [work_start, total_sticks).
     uint32_t assigned = work_start;
     for (const auto& cr : all_cores.ranges()) {
         for (const auto& c : cr) {
             const uint32_t start = assigned;
             const uint32_t count = (start >= total_sticks) ? 0u : std::min(per_core, total_sticks - start);
-            KernelDescriptor::RTArgList args;
-            args.push_back(x_src);
-            args.push_back(compact);
-            args.push_back(dst);
-            args.push_back(start);
-            args.push_back(count);
-            writer.emplace_runtime_args(c, args);
+            AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values, c, {{"stick_start", start}, {"stick_count", count}});
             assigned += count;
         }
     }
-    desc.kernels.push_back(std::move(writer));
-    return desc;
+
+    ProgramSpec spec{
+        .name = "halo_scatter",
+        .kernels =
+            {
+                KernelSpec{
+                    .unique_id = WRITER,
+                    .source = "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/"
+                              "halo_scatter_writer.cpp",
+                    .scratchpad_bindings = {ScratchpadBinding{
+                        .scratchpad_spec_name = STAGING, .accessor_name = "staging"}},
+                    .tensor_bindings =
+                        {
+                            TensorBinding{.tensor_parameter_name = X, .accessor_name = "x"},
+                            TensorBinding{.tensor_parameter_name = COMPACT, .accessor_name = "compact"},
+                            TensorBinding{.tensor_parameter_name = DST, .accessor_name = "dst"},
+                        },
+                    .compile_time_args =
+                        {
+                            {"page_size", page_size},
+                            {"outer", outer},
+                            {"Hp", Hp},
+                            {"Wp", Wp},
+                            {"Hd", Hd},
+                            {"Wd", Wd},
+                            {"pH", pH},
+                            {"pW", pW},
+                            {"batch", batch},
+                        },
+                    .runtime_arg_schema = {.runtime_arg_names = {"stick_start", "stick_count"}},
+                    .hw_config = ttnn::create_writer_datamovement_config(),
+                },
+            },
+        .scratchpads = {ScratchpadSpec{.unique_id = STAGING, .size_per_node = batch * page_size}},
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = X, .spec = x_src.tensor_spec()},
+                TensorParameter{.unique_id = COMPACT, .spec = compact.tensor_spec()},
+                TensorParameter{.unique_id = DST, .spec = dst.tensor_spec()},
+            },
+        .work_units = {WorkUnitSpec{.name = "halo_scatter", .kernels = {WRITER}, .target_nodes = all_cores}},
+    };
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(writer_run_args)};
+    run_args.tensor_args.emplace(X, x_src);
+    run_args.tensor_args.emplace(COMPACT, compact);
+    run_args.tensor_args.emplace(DST, dst);
+
+    return {.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::experimental::prim
