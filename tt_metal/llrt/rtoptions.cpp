@@ -100,6 +100,7 @@ enum class EnvVarID {
     TT_METAL_KERNEL_MAP,                // Enable kernel build mapping
     TT_METAL_DISPATCH_DATA_COLLECTION,  // Enable dispatch debug data collection
     TT_METAL_HOST_TRANSFER_STATS,       // Report host <-> device transfer time and volume at teardown
+    TT_METAL_FABRIC_GENERATE_MANIFEST,  // Generate the fabric manifest
     TT_METAL_GTEST_ETH_DISPATCH,        // Use Ethernet cores for dispatch in tests
     TT_METAL_TENSIX_DISPATCH_CORES,     // Quasar: force interim Tensix dispatch cores from core descriptor YAML
     TT_METAL_DISABLE_FDS,               // Quasar: send dispatch-engine go/done over the NOC instead of FDS
@@ -119,6 +120,7 @@ enum class EnvVarID {
     TT_METAL_FABRIC_TRIMMING_PROFILE,                   // Path to channel trimming profile YAML for import
     TT_METAL_FABRIC_TRIMMING_OVERRIDE,                  // Path to channel trimming global override YAML
     TT_METAL_ENABLE_FABRIC_VC2,                         // Enable fabric VC2 (neighbour exchange)
+    TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS,             // Bypass the Ethernet RX FEC decoder on fabric links
     TT_METAL_ENABLE_FABRIC_HOST_RDMA,                   // Enable the host_rdma sender channel (host-injected traffic)
     TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH,           // Enable experimental VC1 inter-mesh pass-through
     TT_METAL_FABRIC_GRAPH_BUILDER,                      // Build fabric routers from the fabric graph
@@ -862,6 +864,12 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Usage: export TT_METAL_HOST_TRANSFER_STATS=1
         case EnvVarID::TT_METAL_HOST_TRANSFER_STATS: this->enable_host_transfer_stats = strcmp(value, "0") != 0; break;
 
+        // TT_METAL_FABRIC_GENERATE_MANIFEST
+        // Collects fabric router facts during the fabric build process and writes the fabric manifest.
+        // Default: false
+        // Usage: export TT_METAL_FABRIC_GENERATE_MANIFEST=1
+        case EnvVarID::TT_METAL_FABRIC_GENERATE_MANIFEST: this->generate_fabric_manifest = is_env_enabled(value); break;
+
         // TT_METAL_GTEST_ETH_DISPATCH
         // Use Ethernet cores for dispatch in tests.
         // Default: Worker cores (default dispatch type)
@@ -996,6 +1004,22 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Default: false
         // Usage: export TT_METAL_ENABLE_FABRIC_VC2=1
         case EnvVarID::TT_METAL_ENABLE_FABRIC_VC2: this->enable_fabric_vc2 = true; break;
+
+        // TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS
+        // EXPERIMENTAL (Blackhole): while the fabric runs, each router bypasses its Ethernet link's RX FEC decoder
+        // (about 110 ns less per link crossed) and shortens its TX queues' resend timeout so a frame the decoder no
+        // longer corrects is resent after ~3 us instead of ~30 us. The firmware's values are restored at fabric
+        // teardown. Errors are no longer corrected, only detected and resent; use on links known to be clean.
+        // Default: false
+        // Usage: export TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS=1
+        case EnvVarID::TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS:
+            // Exactly 0 or 1: a malformed value must not silently turn off link error correction.
+            TT_FATAL(
+                std::string_view(value) == "0" || std::string_view(value) == "1",
+                "TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS must be 0 or 1, got '{}'",
+                value);
+            this->fabric_eth_fec_decoder_bypass = std::string_view(value) == "1";
+            break;
 
         // TT_METAL_ENABLE_FABRIC_HOST_RDMA
         // Enables host-initiated RDMA over the fabric.
