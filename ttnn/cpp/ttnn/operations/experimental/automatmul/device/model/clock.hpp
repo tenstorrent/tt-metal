@@ -52,7 +52,7 @@ inline constexpr double F_CENSOR = 0.02;  // a probe point within 2 % of F_MIN i
 
 // CLK (DESIGN §2.47): a pinned AICLK. A model run with the clock forced (e.g. tt_umd arc_msg 0x33, prefill) runs at
 // that clock whatever its activity: the clock is flat, not the TDP contour. all: every die in use is pinned (clock()
-// returns f); else the slowest die sets the time (as merge_min): min(f, the contour's clock). CAL (§2.50): per
+// returns f); else the slowest die sets the time (as merge_min): min(f, the contour's clock). CAL (§2.54): per
 // MeshDevice, in its Model (die_contour.cpp: amm.set_clock, else AMM_AICLK_MHZ; the whole mesh, so all is true there);
 // set_pin sets the process default model's (outside any ModelScope). A new model has a new generation, so curve_cached
 // re-derives.
@@ -72,7 +72,7 @@ using Point = std::pair<double, double>;  // (AICLK GHz, G busy core-cycles / s)
 using Key = std::pair<std::string, std::string>;  // (dtype "bf16" | "bf8" | "bf4", fidelity)
 using Contour = std::map<Key, std::vector<Point>>;
 
-// CAL (DESIGN §2.50): the clock model of one MeshDevice. Every planning entry with a device (native_matmul, mlp, the
+// CAL (DESIGN §2.54): the clock model of one MeshDevice. Every planning entry with a device (native_matmul, mlp, the
 // collectives, plan_info) runs under a ModelScope of its device's model, so a plan depends only on its own device's
 // contour and pin: opening another device, or a submesh, never changes it. Outside any scope (offline tools, tests
 // without a device) the functions here read the process default model: the default contour, no pin, changed only by

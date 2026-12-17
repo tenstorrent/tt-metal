@@ -53,7 +53,7 @@ using CoreCoord = tt::tt_metal::CoreCoord;
 
 namespace {
 std::mutex g_die_mu;
-// CAL (DESIGN §2.50): one entry per MeshDevice seen, each with its own clock model (no process-wide minimum)
+// CAL (DESIGN §2.54): one entry per MeshDevice seen, each with its own clock model (no process-wide minimum)
 struct Seen {
     int mesh_id = -1;  // MeshDevice::id(): an entry whose address is reused by a later device is a new device
     std::optional<std::string> key;
@@ -242,7 +242,7 @@ std::vector<std::optional<double>> tdp_limits_w(tt::tt_metal::distributed::MeshD
     return out;
 }
 
-// CAL task 2 (DESIGN §2.50): the lowest cap over the mesh's dies (an SPMD program runs at its slowest die, and a lower
+// CAL task 2 (DESIGN §2.54): the lowest cap over the mesh's dies (an SPMD program runs at its slowest die, and a lower
 // cap gives a lower clock at every activity), or nullopt when no die's cap can be read
 std::optional<double> tdp_limit_w(tt::tt_metal::distributed::MeshDevice* device) {
     std::optional<double> m;
@@ -254,10 +254,10 @@ std::optional<double> tdp_limit_w(tt::tt_metal::distributed::MeshDevice* device)
     return m;
 }
 
-// CAL task 2 (DESIGN §2.50): the contour of a mesh with no cache entry, by its lowest chip TDP cap: the measured record
+// CAL task 2 (DESIGN §2.54): the contour of a mesh with no cache entry, by its lowest chip TDP cap: the measured record
 // with the largest cap at or below it (75 W: the Galaxy record; 125 W: the QB2 default, nullopt here), else the lowest
 // record. The model does not move a contour with the cap (the first-principles form P = P_idle(f) + c G V(f)^2 does not
-// carry between dies: §2.50), so a cap between records takes the lower one (margin: a lower clock at every activity),
+// carry between dies: §2.54), so a cap between records takes the lower one (margin: a lower clock at every activity),
 // and a cap above 125 W takes the 125 W record. nullopt: the default contour (no cap read, or a cap >= 124.5 W).
 std::optional<clk::Contour> default_contour(std::optional<double> tdp) {
     if (!tdp || *tdp >= 125.0 - 0.5) {
@@ -372,7 +372,7 @@ std::optional<double> env_pin() {
 }  // namespace
 
 namespace {
-// CAL task 4 (DESIGN §2.50): one SPMD program is built for every die of a mesh from the first die's tables: the
+// CAL task 4 (DESIGN §2.54): one SPMD program is built for every die of a mesh from the first die's tables: the
 // translated worker coordinates (kernel NoC coordinates, multicast rectangles) and the DRAM bank table (bank-id
 // addresses resolve on each die through its own dram_bank_to_noc_xy, but the planner's doors, placements and the
 // fabric's DRAM addresses (X7-3) are die 0's). Every die must have die 0's: else the program would address other cores
@@ -580,7 +580,7 @@ std::pair<std::optional<std::string>, bool> new_device(tt::tt_metal::distributed
                 // GLX: the BANDS first fill's door wait at busy fraction 1 (DESIGN.md 2.21; AMM_GLX_WLAT=0: off)
                 prim::cost::set_wlat_start(true);
             }
-            // CAL (DESIGN §2.50): no process-wide contour and no plan-cache clear: the new device's model is its own,
+            // CAL (DESIGN §2.54): no process-wide contour and no plan-cache clear: the new device's model is its own,
             // and every other device's plans stay as they were
             it = g_seen.emplace(device, std::move(e)).first;
         }

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// CAL (DESIGN §2.50, §4 NPY-1 / ISR-7c): amm.calibrate(device), the C++ port of the removed _clockcal.calibrate_clock.
+// CAL (DESIGN §2.54, §4 NPY-1 / ISR-7c): amm.calibrate(device), the C++ port of the removed _clockcal.calibrate_clock.
 // It measures the device's TDP contour (AICLK against busy core-cycles per second, per precision) with automatmul's own
 // L1-resident 2D compute probe (kernels clk_feed / clk_drain / clk_mm2d: operands resident in L1, randn inputs, sub 1x4,
 // pcm 4 x pcn 8 x ibw 8 x 8 K blocks) on 16 / 32 / 55 / 66 / 77 / 88 / 99 / 110 / 120 cores, telemetry-free: AICLK =

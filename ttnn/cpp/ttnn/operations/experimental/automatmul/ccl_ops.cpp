@@ -738,7 +738,7 @@ CollectiveWeightPtr prepare_rs_weight(
 // ------------------------------------------------------------------------------------------------ prices
 std::vector<std::pair<std::string, double>> ccl_prices(
     CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
-    // CAL (DESIGN §2.50): priced under the weight's mesh's clock model
+    // CAL (DESIGN §2.54): priced under the weight's mesh's clock model
     const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const auto& L = *w.layout;
     if (ring_of(w.mesh, w.axis, w.force_line).geo.L == 0) {  // GCL2: a 2D fabric config: tt-metal's collectives
@@ -989,7 +989,7 @@ Tensor all_gather_matmul(
                                     std::to_string(w.Ktl * 32));
     }
     MeshDevice* mesh = live_mesh(w, x);
-    // CAL (DESIGN §2.50): priced under the weight's mesh's clock model
+    // CAL (DESIGN §2.54): priced under the weight's mesh's clock model
     const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const Tensor& W = weight_of(w, o);
     const auto& L = *w.layout;
@@ -1195,7 +1195,7 @@ Tensor matmul_reduce_scatter(
     const Tensor& x = f.x;
     const uint32_t S = f.M;
     MeshDevice* mesh = live_mesh(w, x);
-    // CAL (DESIGN §2.50): priced under the weight's mesh's clock model
+    // CAL (DESIGN §2.54): priced under the weight's mesh's clock model
     const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const Tensor& W = weight_of(w, o);
     const auto& L = *w.layout;
@@ -1375,7 +1375,7 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
 
 // ------------------------------------------------------------------------------------------------ introspection
 std::string ccl_choose(CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
-    // CAL (DESIGN §2.50): priced under the weight's mesh's clock model
+    // CAL (DESIGN §2.54): priced under the weight's mesh's clock model
     const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const auto& L = *w.layout;
     auto& ring = ring_of(w.mesh, w.axis, w.force_line);

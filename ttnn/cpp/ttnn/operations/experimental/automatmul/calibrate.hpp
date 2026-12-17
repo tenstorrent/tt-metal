@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// CAL (DESIGN §2.50): amm.calibrate(device): the device's TDP contour measured with automatmul's own L1-resident
+// CAL (DESIGN §2.54): amm.calibrate(device): the device's TDP contour measured with automatmul's own L1-resident
 // compute probe (telemetry-free), written to the mesh's cache record and installed for this device (calibrate.cpp).
 
 #pragma once

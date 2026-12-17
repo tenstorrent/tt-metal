@@ -363,7 +363,7 @@ def _cfg(info):
 
 @pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
 def test_use_mesh_independent_plans(mesh_device):
-    """CAL (DESIGN.md §2.50): each MeshDevice has its own clock model. A model that splits its mesh into submeshes plans
+    """CAL (DESIGN.md §2.54): each MeshDevice has its own clock model. A model that splits its mesh into submeshes plans
     on the first; a second submesh appearing afterwards, pinned to another clock (amm.set_clock) and called, leaves the
     first one's plans as they were: no re-plan (the plan cache is not cleared when a new device appears), the same
     configurations, and its contour id and pin do not move. The submeshes' TDP caps are their own dies'. (Only the
@@ -408,7 +408,7 @@ def test_use_mesh_independent_plans(mesh_device):
 
 
 def test_use_calibrate(device, monkeypatch, tmp_path):
-    """CAL (DESIGN.md §2.50): amm.calibrate(device) measures the contour with the C++ probe (one precision, two core
+    """CAL (DESIGN.md §2.54): amm.calibrate(device) measures the contour with the C++ probe (one precision, two core
     counts here), writes the cache record under AMM_CACHE_DIR and installs it for the device (its plans re-derive);
     re-reading the sources with the cache present uses the record (same plans as right after calibrate); without it the
     plans are the ones from before calibrate (nothing else changed)."""
@@ -466,3 +466,23 @@ def test_use_calibrate(device, monkeypatch, tmp_path):
     finally:
         monkeypatch.setenv("AMM_CACHE_DIR", str(empty))
         amm._op().automatmul_reload_contour(device)
+
+
+# ---------------------------------------------------------------------------------------------- cache key (CALFIX)
+def test_use_contour_cache_path_long_key(tmp_path, monkeypatch):
+    """CALFIX: a Galaxy 8 x 4 mesh's contour cache key joins 32 chip ids (543 characters); as a file name it exceeded
+    the 255-byte limit and std::filesystem::exists threw ENAMETOOLONG in new_device on every 8 x 4 mesh call. A long key
+    names the file by die count + hash: <= 255 bytes, distinct per mesh, and the path can be looked up. No device."""
+    import os
+
+    monkeypatch.setenv("AMM_CACHE_DIR", str(tmp_path))
+    op = amm._op()
+    ids32 = [0x2E6FF5B76FC85B9F + 977 * i for i in range(32)]
+    p32 = op.automatmul_contour_cache_path(ids32)
+    name = os.path.basename(p32)
+    assert len(name.encode()) <= 255, name
+    assert name.startswith("contour_mesh32_") and name.endswith(".json"), name
+    assert not os.path.exists(p32)  # the lookup new_device does (no ENAMETOOLONG)
+    assert op.automatmul_contour_cache_path(ids32[::-1]) != p32  # another order (another mesh): another file
+    p4 = op.automatmul_contour_cache_path(ids32[:4])  # a QB2's 4 ids keep the readable name
+    assert os.path.basename(p4) == "contour_" + "+".join(f"{c:016x}" for c in ids32[:4]) + ".json", p4

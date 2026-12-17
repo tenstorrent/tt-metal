@@ -237,7 +237,7 @@ automatmul's programs are built to stay clear of the Blackhole DRAM hangs on rec
   tables and nothing is tuned per shape (~6 ms median per signature offline). Every constant in the cost model
   carries its provenance in the code (DESIGN.md §2.42); those still tagged FITTED are open items, not the target.
 * **The clock contour.** The planner needs the AICLK the die sustains at each busy-core count and precision under its
-  TDP. Each MeshDevice has its own clock model, chosen at its first sight (DESIGN.md §2.50):
+  TDP. Each MeshDevice has its own clock model, chosen at its first sight (DESIGN.md §2.54):
   1. the file named by `AMM_DIE_CONTOUR`, if set;
   2. else the mesh's cache record `$AMM_CACHE_DIR/contour_<chip ids>.json` (default `~/.cache/automatmul`), written by
      `amm.calibrate(device)` and used only when its firmware version matches and its TDP is within 0.5 W of the
@@ -246,7 +246,7 @@ automatmul's programs are built to stay clear of the Blackhole DRAM hangs on rec
      exist: the 75 W Galaxy chip (bh-glx-110-a08u02) and the 125 W QB2 die (qb2-120-p03t08, the default). A cap
      between them takes the 75 W record, a cap above 125 W (Galaxies at 130-190 W) the 125 W one: a record measured
      under a lower cap, so (on a like die) a lower clock than the die's own at every load (margin, not a model of the
-     cap: the power model does not carry a contour from one cap to another within a few %, §2.50).
+     cap: the power model does not carry a contour from one cap to another within a few %, §2.54).
 
   The cap is every die's hwmon `power1_max`, read once per device; the lowest over the mesh's dies is used (an SPMD
   program runs at its slowest die). Sustained times of TDP-limited calls also lock to the firmware's DVFS loop, which

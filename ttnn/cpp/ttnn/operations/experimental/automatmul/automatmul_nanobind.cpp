@@ -652,7 +652,7 @@ void bind_automatmul(nb::module_& mod) {
     mod.def(
         "automatmul_input_tile_height",
         [](const std::shared_ptr<prim::WeightLayout>& layout, uint32_t M) {
-            // CAL (DESIGN §2.50): the weight's device's clock model
+            // CAL (DESIGN §2.54): the weight's device's clock model
             const prim::clk::ModelScope clk_scope(layout->clock ? layout->clock->get() : nullptr);
             prim::cost::Planner pl(*layout, prim::cost::CostEpi{}, std::nullopt);
             return pl.plan(M, std::nullopt, prim::cost::Force{}, false, false).first.tile_h;
@@ -662,6 +662,11 @@ void bind_automatmul(nb::module_& mod) {
         "automatmul_new_device",
         [](tt::tt_metal::distributed::MeshDevice* device) { return amm::new_device(device); }, nb::arg("device"),
         R"doc(Per-device setup (the dies' clock contour, the table store): -> (contour key, measured contour in use).)doc");
+    mod.def(
+        "automatmul_contour_cache_path",
+        [](const std::vector<uint64_t>& chip_ids) { return prim::clk::cache_path(prim::clk::key_of(chip_ids)); },
+        nb::arg("chip_ids"),
+        R"doc(CALFIX: the contour cache file of a mesh with these chip ids (a long key is hashed into the name).)doc");
     mod.def(
         "automatmul_set_clock",
         [](tt::tt_metal::distributed::MeshDevice* device, std::optional<double> mhz) { amm::set_clock(device, mhz); },
@@ -675,7 +680,7 @@ void bind_automatmul(nb::module_& mod) {
             const auto c = amm::clock_info(device);
             out["pin_mhz"] = c.pin_mhz ? nb::cast(*c.pin_mhz) : nb::none();
             out["source"] = nb::cast(c.source);
-            // CAL (DESIGN §2.50): the device's own model (no process model any more): its pin covers every die
+            // CAL (DESIGN §2.54): the device's own model (no process model any more): its pin covers every die
             out["model_pin_mhz"] = c.pin_mhz ? nb::cast(*c.pin_mhz) : nb::none();
             out["model_all_pinned"] = nb::cast(c.pin_mhz.has_value());
             out["contour"] = nb::cast(c.contour);

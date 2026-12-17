@@ -72,7 +72,7 @@ const Contour& tdp_p03t08() {
     return c;
 }
 
-// CAL (DESIGN §2.50): the clock model in use. A ModelScope sets this thread's model (the planning entries: their
+// CAL (DESIGN §2.54): the clock model in use. A ModelScope sets this thread's model (the planning entries: their
 // device's); outside any scope the process default model, which use_contour / reset_contour / apply / set_pin replace
 // (offline tools and tests). Every model gets a new generation (curve_cached's key). The default's models are kept
 // alive for the process (readers hold a raw pointer; they are replaced only by those calls, a handful per process).
@@ -615,8 +615,9 @@ std::string cache_dir() {
 std::string cache_path(const std::string& key) {
     std::string k = std::regex_replace(key, std::regex("[^0-9A-Za-z_.+-]"), "_");
     if (k.size() > 160) {
-        // CAL: a mesh of many dies (a Galaxy's 32 chip ids: 543 characters) exceeds a file name's 255 bytes: the dies'
-        // count and a 64-bit FNV-1a hash of the key name the file (the record keeps the whole key and chip ids)
+        // CALFIX: a mesh of many dies (a Galaxy's 32 chip ids: 543 characters) exceeds a file name's 255 bytes
+        // (ENAMETOOLONG: std::filesystem::exists threw from new_device on every 8 x 4 mesh): the dies' count and a 64-bit
+        // FNV-1a hash of the key name the file
         uint64_t h = 1469598103934665603ULL;
         for (unsigned char c : key) {
             h = (h ^ c) * 1099511628211ULL;
