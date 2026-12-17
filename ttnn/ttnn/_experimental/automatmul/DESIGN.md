@@ -10367,7 +10367,32 @@ power model does with them.**
 **Validation.** Offline (pharn / krn_audit against the stub headers, scratchpad/cal/tools): the 830 cases and the 332
 release cases pick and price identically to 700f54c1fa4 (0 moves, every price ratio 1.0000; planning median 5.8 ms,
 p90 14.8, max 79.7 ms, as before); the DRAM door / response-VC audit is clean fabric off (858 programs, 0 exposed,
-legacy and relocated doors OK, identical to CLK's run) and with the fabric bit (0 / 830 exposed). Device: below.
+legacy and relocated doors OK, identical to CLK's run) and with the fabric bit (0 / 830 exposed). Merged with
+435b97704d4 (FIT / R2D / W32B): 0 of 830 and 0 of 332 picks move against it, every price 1.0000, planning median
+6.9 ms, max 80.6 ms (base 80.0); the merged tree eca9051fef6 builds (-Werror, the gate).
+
+**Device (template v2, reset first and last, end reset served; the device's clock and TDP untouched).**
+- QB2 exabox 289726, qb2-120-p01t01, tree fa02445971b: the log line and amm.clock on die 0 and on the 1x4 mesh (every
+  die 125 W, check_dies passes on the 4 dies; the three 1x1 submeshes each a model of their own, the mesh's contour id
+  unchanged); test_use_pinned_clock, test_use_mesh_independent_plans, test_use_calibrate: 3 passed (calibrate's two
+  points 4.7 s; the record installed, re-read from the cache with the same plans, the plans back to the pre-calibrate
+  ones without it); test_automatmul_io.py 610 passed, 2 skipped; test_automatmul.py -k mesh 15 passed; the full
+  calibrate (12 precisions x 7 core counts) 86.8 s, the record read by a new process. The earlier run (289364, tree
+  48841337cfc) found the submesh test's close order (tt-metal refuses to close a submesh after its parent's queue was
+  used: the test now runs on two submeshes only).
+- p01t01's own contour (fw 19.15) is far above the default: bf8 LoFi 110 cores 1.007 GHz against p03t08's 0.874, and
+  against this die's own November record (fw 19.6) 0.80: the firmware bundle in the cache key matters, and an
+  uncalibrated QB2 die is priced slow (margin), not fast.
+- Galaxy exabox 289365, bh-glx-110-a09u20, tree 48841337cfc: die 0 on the 75 W record (cap 75 W on every die),
+  check_dies passes on all 32 dies of the 8 x 4 mesh (2 ms); test_automatmul_io.py 610 passed, 2 skipped; the full
+  calibrate on chip 0 402 s (12 precisions x 9 core counts), read back by a new process. It found the 32-chip cache key
+  (543 characters) over the file-name limit: every 8 x 4 mesh call raised from std::filesystem::exists (CLK's merged
+  "record present but not used" check, on tcheda/automatmul since 5b6359f783e) -- fixed in fa02445971b (a long key
+  names the file by die count + hash; the check takes an error_code).
+- Galaxy exabox 289727, bh-glx-110-a08u20, tree fa02445971b: die 0 and the 8 x 4 mesh on the 75 W record (every die
+  75 W), check_dies passes on the 32 dies; the 3 CAL tests passed (calibrate's two points 10.2 s); test_automatmul_io.py
+  610 passed, 2 skipped; test_automatmul_glxmesh.py -k galaxy_mesh 30 passed (the 8 x 4 and 1 x 8 meshes); the full
+  calibrate on chip 0 397.6 s, read back by a new process.
 
 ## 3. Rejected or removed: do not retry
 
