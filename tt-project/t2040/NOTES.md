@@ -272,3 +272,11 @@ Readers `t2040-after3` ended 21:29:05 PST rc=0. Judge files `/home/smarton/fasth
 Next step: when the rescore ends, `judge2040.py <arm> --forwards --vb-left score/cpu-j3-srv-s%s.log --vb-right score/cpu-j3-<arm>-s%s.log
 > read/<arm>/judge-<arm>-cpu.txt` for the three arms, then `python3 build_result.py done cpu "$(cat checks-text.txt)" yes` in the run
 folder (it reads j3.json there), `tp-commit --check`, `ttp obligation receipt o1118`.
+
+### hand-off state (21:40 PST 12-16, run 8287): waiting on the CPU rescore only
+
+- Done: job j3 read and judged (7 + 3, 6 + 3, 8 + 2 all MISS; ROWS notes posted), order o1125 acked (task #2052's, nothing here changes).
+- Running detached: `t2040-cpuvb3` (fasth3-score --list `/home/smarton/fasth3/data/t2040/score/list-cpu-j3.txt`, 12 clips, started 21:28 PST, about 28 min). No verdict waits on it.
+- Run 8287's result.json is `waiting` on `ttp detach --check .../runs/8287/t2040-cpuvb3.rc`, light wake, with `on_pass_cmd` `bash tt-project/t2040/finish-j3.sh`.
+- `finish-j3.sh` (model-free): writes `read/<arm>/judge-<arm>-cpu.txt` for w73a, w63a, w82a and builds the final `done` hand-off as `/home/smarton/fasth3/data/t2040/handoff-build/result.json` (copies build_result.py, j3.json, checks-text.txt from run 8287; a failed rescore builds with the device-backend lines and says so). Tested with `T2040_FINISH_TEST=1`.
+- Exact next step for the wake: `cp /home/smarton/fasth3/data/t2040/handoff-build/result.json "$TTP_RUN_DIR/result.json"` (run the script first if the file is missing), `tt-project/harness/bin/tp-commit --check`, `ttp obligation receipt o1118 "<evidence>"` (due 23:15 PST). Nothing else is left; branch head b4aecc31cfea stays, `no_push`.
