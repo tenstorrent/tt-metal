@@ -12174,6 +12174,78 @@ platforms).**
 - Not priced here: a 2D il_starve (S overtaken by F's newer blocks until the slot window closes, per block in
   max-plus) for the stock and read-ahead in1 senders, and the same for the in0 senders over shards (R2D-1's transient).
 
+### 2.54 Conversion routes made native, and what is left (NAT5, 2026-12-17)
+
+Goal (release bar): every I/O tt-metal's matmul / linear accepts is read and written as given (no extra op). Each
+remaining conversion route was checked against tt-metal's own code (matmul.cpp bound_matmul, matmul_device_operation.cpp
+validate_*, matmul_utilities.hpp get_activation_type) and sorted into: tt-metal refuses it (served with one op, beyond
+tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it in place).
+- **ROWS fuses a row bias.** Before, a bias on a ROWS plan ran ttnn.add after the call and the planner charged
+  bias_add_us (assumed [A]) to ROWS, so it picked ROWS + add (qsa-like 4096 x 2560 x 256: 83.1 us priced QB2) or a
+  fused 2D (4096 x 2048 x 256: 70.9). Now compute.cpp's existing AMM_BIAS pass (bias_copy_out, the BANDS one: SrcA the
+  fp32 partials, SrcB the bias row, add_tiles_bcast_rows, then the epilogue) runs on every ROWS core, and the bias
+  tiles reach the cores with the weight: wdist's sender reads the bias's Nt pages after the NB weight blocks (only
+  after the last linked run has left: noc_async_writes_flushed, no reads inside an open linked multicast) and
+  multicasts them as one more block with count word NB + 1; every core pushes cb_bias at count NB + 1. Why not each
+  core's own astream_out read (as BANDS): ROWS cores all need all Nt bias tiles, so 110-120 cores x Nt pages (4096 x
+  2560 x 256: 110 x 8 x 2 KB = 1.8 MB, ~9 % on top of the 21 MB activation stream that bounds ROWS), against 2 x Nt pages
+  read once per rectangle. Price (cost_rows.cpp): the bias block after t_w (the first response's latency + Nt page
+  issues + the multicast's flits, MC_FIX + MC_HOP span per packet + the count word; FAB: pieces under the fabric bit),
+  and per core after all of K and the bias block the bias pass, BANDS's constants (Dst path: C_PACK_ACC + C_COPY +
+  C_BIAS_UNPACK per tile + C_COPY_PASS; spill path: C_BIAS_UNPACK per tile on top of its copy-out). Offline (pharn,
+  cases_rowsbias): 4096 x 2560 x 256 bias 83.07 -> 71.44 us QB2 (92.87 -> 83.05 Galaxy), 4096 x 2048 x 256 2D 70.86 ->
+  ROWS 65.40 (80.30 -> 71.86), 8192 x 2560 x 256 160.51 -> 138.34; no other pick of the 830 moves. The DRAM audit
+  models the new read (amm_dram_audit.hpp k_wdist): TensorAccessor pages on wdist's NoC (one door per NoC), no acked
+  DRAM writes, SAFE with and without the fabric bit.
+- **in0_column_offset read in place (every interleaved family).** ttnn.linear's wider-input read (GLM-5.3-flash /
+  DeepSeek KDA's decay projection) was one ttnn.slice. tt-metal reads it only in its 2D reuse-multicast config, through
+  the in0 reader's row stride. automatmul's readers all walk a's rows with a row stride, so the window is that stride
+  plus a start offset: Epilogue koff / ktf (offset tiles, a's padded width in tiles); 1D / 2D: compile arg 1 of every
+  in0 sender / reader (tt_mm2d_in0_sender, mm2d_in0_sender, in0d_rd) = ktf, the tt sender's next row block (CT 3) and
+  batch stride (CT 19) with it, start tile + koff; BANDS / ROWS: astream_out's Kt_in (compile arg 2) = ktf and
+  AMM_IN_KOFF = koff (natural K order only: a bank-major prepared weight, kt8 > 0, keeps the call on 1D / 2D). No price
+  changes: every reader issues the same requests (same pages per row, same page size); only the row base moves, and the
+  rows' start banks rotate as before. So the plan is the plain call's (pharn coff=1 = plain on every probed cell; the
+  sliced route paid the slice on top of the same plan). The window is in the plan key and the program hash.
+  Validation as tt-metal (tile-aligned window inside a, interleaved TILE a, no transpose_a) plus one weight matrix and
+  32-row tiles.
+- **float32 activations in 16x32 / 8x32 tiles: a correctness bug found; refused for now (open).** The route before
+  NAT5 was ttnn::typecast(a, bfloat16) and the tiny-tile plan on the bf16 tensor. nat5_diag / nat5_diag2 (QB2 290011,
+  Galaxy 290751): ttnn::typecast of fp32 16x32 tiles corrupts every tile row but the first (wrong rows 16.., fraction
+  (rows - 1) / rows; PCC 0.50 / 0.33 / 0.26 / 0.13 at 2 / 3 / 4 / 8 tile rows, NaNs at some widths), of 8x32 tiles
+  every row; 32x32 tiles are exact; bf8 targets the same. ttnn's untilize of fp32 16x32 tiles is wrong the same way
+  (and TT_FATALs at heights not a multiple of 32), so no device retile is correct either (an interim retile route,
+  42ad1d99aad, failed on Galaxy). The bf16 plan alone on correct bf16 tiles: 0.99997 everywhere; tt-metal's own
+  ttnn.matmul / linear on the fp32 tiny tiles: correct (0.99999) at every M, K = N = 2048 (8x32 with a bf8 weight it
+  refuses, #42927). The native read (a Float32 in0 CB of th x 32 tiles in the tiny-tile BANDS plans) passed every
+  K = N = 1024 cell but was wrong on some 2048 x 2048 plans (16x32 M 48: 0.83, M 256: 0.56; 8x32 M 32: 0.25). So a
+  float32 activation in tiny tiles is refused (ValueError naming 32x32 tiles and fallback=True, which runs
+  ttnn.matmul correctly) until the native read is fixed: nat5_diag3.py sweeps it per M / K / forced plan against bf16
+  on the same plan (AMM_DEBUG=FP32_TINY=native keeps the native read). The io suite missed the bug: its tiny-tile tests
+  use bf16 and its dtype tests 32x32 tiles; test_nat5_fp32_tiny_tiles now covers fp32 16x32 / 8x32, K 1024 / 2048.
+  Minimal typecast repro: scratchpad/nat5/tt_typecast_tiny_tiles.md (a possible upstream report).
+- **Measured (QB2 qb2-120-p01t01, exabox 289362, tree 5ba104e9667; nat5_cmp.py ABBA, traced, us per call).** ROWS
+  bias 4096 x 2560 x 256 bf8 in place: native ROWS 71.59 (priced 71.44) vs the old routes ROWS + ttnn.add 81.86 and
+  fused 2D 78.49, tt-metal's best 110.84 (2D ibw 8; default 141.37): 0.646 of tt. fp32 16x32-tile activation, 2048 x
+  2048 bf8: M 16 native 11.39 vs typecast route 14.03 vs tt's best 15.80 (1D in0 ibw 8): 0.721; M 64 native 19.81 vs
+  tt 26.68: 0.743, and the old typecast route returned wrong data there (PCC 0.25: ttnn.typecast of fp32 16x32 tiles
+  on BH). in0_column_offset 1024 x 128 x 4096 bf16 (KDA-like, offset 12288): 2D 31.54 vs slice route 34.09. Race
+  (p_race.py, 100 k producer calls, both consumer NoCs, planted check 1): rows_bias, rows_bias (planner's own ROWS
+  pick), coff2d, coff1d, rows: 0 mismatches. io 610 passed, epi 118 passed.
+- **Fused activations: nothing left.** tt-metal's matmul fuses exactly GELU, GELU_TANH, TANH, SILU, RELU6, SIGMOID,
+  HARDSIGMOID, HARDTANH, SELU, SOFTPLUS (+ RELU in the packer); any other program_config.fused_activation throws
+  (get_activation_type), and ttnn.linear's activation= runs ttnn::unary_chain after the call unless core_grid is given.
+  automatmul fuses all of those; its trailing unary_chain for other ops is tt-metal's own route.
+- **Left converted, tt-metal refuses them:** DRAM-sharded activations / outputs, ROW_MAJOR activations, an
+  output_tensor of another spec; **tt-metal converts them itself:** an ND / unusual L1 shard spec (bound_matmul moves A
+  to DRAM); **tt-metal's own path is wrong on BH:** untilize_out (PCC 0.07, NAT round 3).
+- **Open (tt-metal reads them in place; not native yet):** bf16 / fp32 16x32 tiles above 256 rows (needs the 1D / 2D
+  programs on 16-row tiles: CB tile descriptors, matmul_block on tiny in0 tiles, the writers' page size, pricing),
+  a batched interleaved transpose_a (the tt sender's batch loop with swapped strides), a full [M, N] bias (tt-metal
+  fuses it only with an explicit MatmulMultiCoreReuseProgramConfig; its default program adds it after, as automatmul),
+  the L1S conversion route above M = 256 where no native 2D plan fits, and block-float outputs in 8x32 tiles.
+  None of them has a call site in models/ (grep 2026-12-17).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
