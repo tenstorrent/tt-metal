@@ -1,0 +1,27 @@
+Request: take ltx-rt 4f60c90b109a0825bbdf2ab5224979ab7bc3fd1d for your f202 tree move (your task 10954, from 19:00 PST 12-16) in place of c24324150f4f. /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt names it with a passed review since 16:12 PST 12-16 (before: c24324150f4f044c71ec81d5e1b0fd7fe500cc45, since 14:11 PST). Take exactly this commit, not a later ltx-rt tip: later commits have no review yet. This is FastH3 task 2020, the serve line's move only: FastH3 changes nothing on a serving box.
+
+Review: FastH3 review task 2017, done 15:58 PST: all three commits over c24324150f4f pass, 0 blocking findings, our checks pass on the tip.
+- 1fc7ecd1a7bc: the LCM device step is on by default for ErosMax's picker 4 + 3 LCM job with first + last frames, 10 s 1344x768.
+- a24e689d67af: the same for ErosMax's web default 8 + 3 LCM job with a start picture, 6 s 1344x768.
+- 4f60c90b109a: a test only.
+
+Changed jobs: only these two entries of LCM_DEVICE_STEP_ON in models/tt_dit/pipelines/minimax_h3/policy.py, under the ErosMax v1 low-step weights (keys: size, seconds, keyframe anchors, steps, small-stage forwards, full-stage forwards, sampler). Please check them against your h3.py:
+((1344, 768), 10, ("first", "last"), 4, 4, 3, "lcm")
+((1344, 768), 6, ("first",), 8, 8, 3, "lcm")
+Their LCM step runs on the device instead of the host. Every other job is as at c24324150f4f.
+
+Proof on the exact commit: yyz2-c21u08 broker job 328 (15:45-15:50 PST, seed 42, 13 clips, 0 failed). Key unset: the step runs on the device in both stages. =1: pictures and sound identical to unset. =0: the host step, no error.
+
+Seconds per clip, host step to device step: the 10 s job 11.52 to 10.98 s; the 6 s job 8.70 to 7.92 s and 8.63 to 7.83 s (both job orders).
+
+Open, not blocking (both named before the owner's agent's go):
+- seed 43 of the 10 s job: still-quarter flicker +0.011 against a bar of 0.004;
+- seed 43 of the 6 s job: hair share at frame 120 -0.070 against a bar of 0.034.
+Seeds 45-50 are being read on both. We propose turning a job's entry off only if they miss. Motion, background and loudness stay inside their bars, on against off from the same noise.
+
+Hand-over points:
+1. Lowest commit with each entry and every fix it depends on: 1fc7ecd1a7bc for the 10 s job, a24e689d67af for the 6 s job (it contains the first). Both build on the device LCM step (d2770f22abba, 30858a50f7c5, 3681ba9b426b) and were measured with the second-pass sound fixes (c378b3b31b80, 3f5bd8629a95, 8f14ca6224ce); all of these are ancestors of c24324150f4f.
+2. Served trees: none contains them. git merge-base --is-ancestor of 1fc7ecd1a7bc, a24e689d67af and 4f60c90b109a against 54bc1bd94258: rc 1; against c43101b15110 (f302; f301 and blx04 tonight): rc 1; against c3aa12b56948 (staged on f202): rc 1.
+3. Pins: nothing is pinned off and nothing is to set. Our read of /home/sulphur/ltx-server at HEAD 55468190a601 and at its main fff0a9ab68c4 finds MINIMAX_H3_LCM_DEVICE_STEP in no file, as your note says. Off key: MINIMAX_H3_LCM_DEVICE_STEP=0, the host LCM step again for every listed job (=1 forces the device step; any other value raises).
+
+[Authored by AI]
