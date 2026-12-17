@@ -521,7 +521,8 @@ class LaunchedJob:
             self._rank_requested_stop(
                 f"rank {m['rank']} on {m['host']} stopped the job ({m['reason']})",
                 roce_fallback=RankReport.from_stop_line(m).category is Category.ROCE
-                and isinstance(transports.active, RoceTransport),
+                and isinstance(transports.active, RoceTransport)
+                and not transports.active.explicit,
             )
 
     def _rank_requested_stop(self, reason: str, *, roce_fallback: bool = False) -> None:

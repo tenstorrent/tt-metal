@@ -239,8 +239,7 @@ tt-run \
 ### Transport between hosts
 
 `tt-run --transport auto|roce|tcp` (default `auto`) picks how the ranks talk. tt-run puts the choice on the launch
-line, so an `OMPI_MCA_pml` or `OMPI_MCA_btl` in the environment cannot change it (tt-run drops them and says so);
-`--mpi-args` still wins.
+line, so an `OMPI_MCA_pml` or `OMPI_MCA_btl` in the environment cannot change it (tt-run drops them and says so).
 
 | `--transport` | Launch line | Each rank gets |
 |---|---|---|
@@ -248,19 +247,28 @@ line, so an `OMPI_MCA_pml` or `OMPI_MCA_btl` in the environment cannot change it
 | `roce` | `--mca pml ucx` | `UCX_TLS=rc,sm,self` |
 | `auto` | `roce` when this host can carry it (below); otherwise `tcp`, and the log says why | |
 
-`auto` takes RoCE when this host has an ACTIVE RDMA port with its verbs device (`/dev/infiniband`) and the launcher's
-Open MPI has the UCX PML; `roce` leaves both to every rank, which checks the Open MPI it loads (on SC4 the launcher's
-differs). Both modes use TCP for the whole job if `tt-run-rank` is unavailable or `--debug-gdbserver` bypasses it.
-Explicit `--transport roce` warns about this fallback before launching discovery or the workload.
-The wrapper can notify workloads about peer exits over PMIx on either transport. Each rank's tt-run-rank
-checks its own host before its program runs and compares every rank's result
-(`README_tt_run_rank.md`); a host without RDMA or UCX reports code 1xx (RoCE), no program starts, and tt-run, reading the
-reports from its guard, warns naming the host and runs the whole job again over TCP, since RoCE and TCP ranks cannot
-share a job. Communicator recovery requires ob1. An explicit ULFM request selects TCP, and tt-run omits
-`--mca mpi_ft_enable 1` for RoCE because ULFM crashes the UCX PML. The UCX PML comes from the installed Open MPI when it was
-built with UCX (`dockerfile/scripts/install-openmpi.sh`), or from a separate install: `--roce-home <dir>` (or
-`TT_RUN_ROCE_HOME`), a directory holding `ompi-ucx/` and `ucx/`, whose `mpirun` launches the job and whose libraries
-come first for every rank. `--bare` adds none of this.
+`tcp` and `roce` are strict: tt-run runs the job on that transport or stops before launching anything, naming the
+reason. `auto` is the only mode that falls back. The job cannot run RoCE when this host has no ACTIVE RDMA port with
+its verbs device (`/dev/infiniband`), the launcher's Open MPI has no UCX PML, ULFM is requested (communicator recovery
+needs ob1, and `--mca mpi_ft_enable 1` crashes the UCX PML, so tt-run omits it for RoCE), `tt-run-rank` is missing or
+built without PMIx (the ranks could not cross-check their host checks, so every multi-rank job would stop with E601),
+or `--debug-gdbserver` takes the wrapper's place. In `auto` each of these means TCP for the whole job, logged at INFO;
+in `roce` each is an error.
+
+`--mpi-args` is the low-level override. A `--mca pml` or `--mca btl` there is the job's own transport choice: `auto`
+leaves it alone and adds nothing (it neither picks RoCE nor reruns anything over TCP); `tcp` accepts `pml ob1` or a
+`btl` list and refuses any other PML; `roce` refuses both, because it sets the PML itself. Other `--mpi-args` are
+passed through on every transport.
+
+Each rank's tt-run-rank checks its own host before its program runs and compares every rank's result
+(`README_tt_run_rank.md`); a host without RDMA or UCX reports code 1xx (RoCE) and no program starts. Under `auto`
+tt-run, reading the reports from its guard, warns naming the host and runs the whole job again over TCP, since RoCE
+and TCP ranks cannot share a job; under `roce` it stops with that host's reason. `--job-timeout` is one deadline for
+the job: the TCP rerun gets what the RoCE attempt left of it, and when the attempt spent it tt-run stops instead of
+rerunning. The wrapper can notify workloads about peer exits over PMIx on either transport. The UCX PML comes from the
+installed Open MPI when it was built with UCX (`dockerfile/scripts/install-openmpi.sh`), or from a separate install:
+`--roce-home <dir>` (or `TT_RUN_ROCE_HOME`), a directory holding `ompi-ucx/` and `ucx/`, whose `mpirun` launches the
+job and whose libraries come first for every rank. `--bare` adds none of this.
 
 ---
 

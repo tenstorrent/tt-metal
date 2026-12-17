@@ -33,13 +33,13 @@ from pydantic import BaseModel, Field, ValidationError, ValidationInfo, field_va
 if __package__:
     from .tt_run import TT_RUN_PREFIX, launcher, log_once, prrte, transport as transports
     from .tt_run.guard import Category, CheckpointState, RankReport, ReportCode
-    from .tt_run.transport import RoceTransport, TcpTransport, Transport
+    from .tt_run.transport import RoceTransport, TcpTransport, Transport, TransportUnavailable
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
         from tt_run import TT_RUN_PREFIX, launcher, log_once, prrte, transport as transports
         from tt_run.guard import Category, CheckpointState, RankReport, ReportCode
-        from tt_run.transport import RoceTransport, TcpTransport, Transport
+        from tt_run.transport import RoceTransport, TcpTransport, Transport, TransportUnavailable
     finally:
         sys.path.pop(0)
 
@@ -3005,9 +3005,7 @@ def _log_new_mode_phase2_rerun_command(
         syntax_name = (
             "rankfile"
             if rankfile_syntax == RankfileSyntax.RANKFILE
-            else "map-by"
-            if rankfile_syntax == RankfileSyntax.MAP_BY_RANKFILE_FILE
-            else "mca"
+            else "map-by" if rankfile_syntax == RankfileSyntax.MAP_BY_RANKFILE_FILE else "mca"
         )
         phase2_parts.extend(["--rankfile-syntax", syntax_name])
     phase2_parts.extend(transports.active.cli_args())
@@ -3347,17 +3345,34 @@ def new_mode_flow(
     )
 
 
-def run_flow(flow: Callable[[], None], transport: Transport) -> None:
-    """Run a launch flow (Phase 1 and the job) on transport, which becomes transports.active. When a host turns out unable to
-    carry RoCE (its rank reports a RoCE code before any program starts: RoceTransport.Unusable), transports.active becomes TCP
-    and the whole flow runs again, with a warning; RoCE and TCP ranks cannot share a job."""
+def run_flow(
+    flow: Callable[[Optional[float]], None], transport: Transport, job_timeout: Optional[float] = None
+) -> None:
+    """Run a launch flow (Phase 1 and the job) on transport, which becomes transports.active, within one --job-timeout
+    budget: the flow gets what is left of it, and so does a retry. When a host turns out unable to carry RoCE (its rank
+    reports a RoCE code before any program starts: RoceTransport.Unusable) and auto chose RoCE, transports.active becomes
+    TCP and the whole flow runs again with the remaining budget, with a warning; RoCE and TCP ranks cannot share a job.
+    An explicit --transport roce stops instead, and so does a spent budget."""
+    deadline = None if job_timeout is None else time.monotonic() + job_timeout
+    remaining = lambda: None if deadline is None else deadline - time.monotonic()  # noqa: E731
     transports.active = transport
     try:
-        flow()
+        flow(job_timeout)
     except RoceTransport.Unusable as unusable:
+        if isinstance(transport, RoceTransport) and transport.explicit:
+            raise click.ClickException(
+                f"{TT_RUN_PREFIX} --transport roce cannot run this job: {unusable}. Resolve that, or pass "
+                "--transport tcp (or auto, which would have run it over TCP)"
+            )
+        left = remaining()
+        if left is not None and left <= 1.0:
+            raise click.ClickException(
+                f"{TT_RUN_PREFIX} RoCE failed its host checks ({unusable}) with the --job-timeout of {job_timeout:g} s "
+                "spent: not run again over TCP"
+            )
         RoceTransport.warn_fallback(str(unusable))
         transports.active = TcpTransport()
-        flow()
+        flow(left)
 
 
 @click.command(
@@ -3627,16 +3642,21 @@ def main(
     if job_timeout is not None and not math.isfinite(job_timeout):
         raise click.BadParameter("must be a finite number of seconds", param_hint="--job-timeout")
 
-    chosen = (
-        TcpTransport()
-        if bare
-        else Transport.resolve(
-            transport,
-            roce_home,
-            mpi_args,
-            preflight_problem=RoceTransport.preflight_problem(launcher.find_tt_run_rank_executable(), debug_gdbserver),
+    try:
+        chosen = (
+            TcpTransport()
+            if bare
+            else Transport.resolve(
+                transport,
+                roce_home,
+                mpi_args,
+                preflight_problem=RoceTransport.preflight_problem(
+                    launcher.find_tt_run_rank_executable(), debug_gdbserver
+                ),
+            )
         )
-    )
+    except TransportUnavailable as e:
+        raise click.ClickException(f"{TT_RUN_PREFIX} {e}")
 
     if rank_binding is not None and rank_bindings_mapping is not None:
         raise click.ClickException("Specify at most one of --rank-binding and --rank-bindings-mapping (not both).")
@@ -3693,7 +3713,7 @@ def main(
                 f"{TT_RUN_PREFIX} --hosts is ignored in legacy mode (--rank-binding). " "Use -m/-M to enable new mode."
             )
         run_flow(
-            lambda: legacy_flow(
+            lambda budget: legacy_flow(
                 ctx,
                 rank_binding=rank_binding,
                 rank_bindings_mapping=rank_bindings_mapping,
@@ -3710,10 +3730,11 @@ def main(
                 tracy_args=tracy_args,
                 rank_cpu_binding=rank_cpu_binding,
                 factory_system_descriptor=factory_system_descriptor,
-                job_timeout=job_timeout,
+                job_timeout=budget,
                 launch_timeout=launch_timeout or None,
             ),
             chosen,
+            job_timeout,
         )
         return
 
@@ -3732,7 +3753,7 @@ def main(
             )
 
         run_flow(
-            lambda: new_mode_flow(
+            lambda budget: new_mode_flow(
                 ctx,
                 mesh_input,
                 mgd_is_mapping_yaml=mg_new_is_mapping,
@@ -3753,10 +3774,11 @@ def main(
                 rank_cpu_exclude=rank_cpu_exclude,
                 factory_system_descriptor=factory_system_descriptor,
                 offline=offline,
-                job_timeout=job_timeout,
+                job_timeout=budget,
                 launch_timeout=launch_timeout or None,
             ),
             chosen,
+            job_timeout,
         )
         return
 
