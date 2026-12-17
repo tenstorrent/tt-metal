@@ -1167,6 +1167,31 @@ def test_prompt_batches_needs_whole_groups_per_generation_batch(per_device, grad
     assert len(prompts) == 2 * batch_prompts
 
 
+@pytest.mark.parametrize(
+    "multi_turn, max_seq_len, ok",
+    [
+        (None, 6, True),
+        (None, 5, False),
+        (MultiTurnConfig(max_turns=2, tool_call_format="qwen3"), 10, True),
+        (MultiTurnConfig(max_turns=2, tool_call_format="qwen3"), 9, False),
+    ],
+)
+def test_prompt_batches_checks_the_rollout_max_seq_len(expect_error, multi_turn, max_seq_len, ok):
+    trainer = object.__new__(GRPOTrainer)
+    trainer.config = _remote_grpo_config(
+        remote_rollout=RemoteRolloutConfig(mesh_shape=[1, 1], max_batch_size=1, max_seq_len=max_seq_len),
+        multi_turn=multi_turn,
+    )
+    trainer.tools = []
+    dataset = Dataset.from_dict({"prompt": ["q0", "q1"]})
+    tokenizer = SimpleNamespace(encode=lambda text, add_special_tokens=False: [1, 2])
+    if ok:
+        trainer._prompt_batches(dataset, tokenizer, 1)
+    else:
+        with expect_error(ValueError, "must be >="):
+            trainer._prompt_batches(dataset, tokenizer, 1)
+
+
 def test_prompt_batches_rejects_a_group_cut_by_the_generation_batch(expect_error):
     trainer = object.__new__(GRPOTrainer)
     trainer.config = GRPOConfig(

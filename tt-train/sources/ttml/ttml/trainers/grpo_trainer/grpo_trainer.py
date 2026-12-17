@@ -1660,6 +1660,15 @@ class GRPOTrainer:
                 "break micro-batch sharding"
             )
         prompts, extra_columns = tokenize_prompts(dataset, tokenizer, total_prompts, tools=self.tools)
+        remote = grpo_cfg.remote_rollout
+        if remote is not None:
+            # With multi_turn, each turn decodes all rows for the largest row limit.
+            needed = max(map(len, prompts)) + grpo_cfg.max_completion_length * (2 if grpo_cfg.multi_turn else 1)
+            if needed > remote.max_seq_len:
+                raise ValueError(
+                    f"remote_rollout_config.max_seq_len ({remote.max_seq_len}) must be >= {needed}: the longest "
+                    f"prompt + {'2 x ' if grpo_cfg.multi_turn else ''}max_completion_length."
+                )
         return prompts, extra_columns, generation_batch_prompts
 
     # -- phase helpers -------------------------------------------------------
