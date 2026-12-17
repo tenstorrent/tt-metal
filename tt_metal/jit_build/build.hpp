@@ -306,7 +306,6 @@ KernelBuildOnce jit_build_kernel_once(
     bool no_wait = false);
 
 // Clear the JIT build cache so that subsequent jit_build_once() calls re-execute.
-// The queue of kernel_build_job.hpp forgets the hashes it has built, failed or dropped; listed jobs stay listed.
 void jit_build_cache_clear();
 
 }  // namespace tt::tt_metal
