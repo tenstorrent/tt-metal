@@ -76,8 +76,8 @@ struct DitFusedDistributedGroupnormInputs {
 // (64 on Blackhole) because each master NoC-reads its own sub-stick at DRAM offset slot*stick_bytes,
 // and non-64-aligned offsets read back as zero on BH. A single forwarder coalesces all masters'
 // sub-sticks into one packet (num_groups*4 B ≤ one fabric packet), so num_chunks_per_device = 1,
-// total_pages = ring_size, and the DRAM page = num_masters * stick_bytes. With two gathers, the
-// second's forwarder lands its sticks in the pages after the first's.
+// total_pages = ring_size, and the DRAM page = num_masters * stick_bytes. With two gathers,
+// gather 1's forwarder lands its sticks in the pages after gather 0's.
 struct DitFusedDistributedGroupnormSizing {
     bool is_local = false;
     uint32_t num_groups = 0;
