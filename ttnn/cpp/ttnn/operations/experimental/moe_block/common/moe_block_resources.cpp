@@ -176,6 +176,13 @@ MoEBlockResources::MoEBlockResources(
         config_.pad_tokens = (unit - rows % unit) % unit * plan_.topo.R;
         config_.check();  // (again: the padding changes plan_tokens, which chunk_splits must divide)
     }
+    if (config_.sp_traffic_only) {
+        TT_FATAL(plan_.topo.R > 1, "moe_block: sp_traffic_only needs at least two chips along the SP axis");
+        for (auto& [chip, ports] : plan_.chips) {
+            ports[static_cast<size_t>(Dir::XPlus)].reset();
+            ports[static_cast<size_t>(Dir::XMinus)].reset();
+        }
+    }
     first_hops_ = fabric_first_hops(mesh_device, plan_.topo);
     luts_ = moe_block::port_luts(plan_);
     plan_key_ = make_plan_key();

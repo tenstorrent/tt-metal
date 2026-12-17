@@ -432,7 +432,7 @@ class MultichipDecoder(OptimizedDecoder):
             config=self._prefill_matmul_config(),
             compute_kernel_config=self.role_compute["mlp"],
             dtype=getattr(self, "matmul_output_dtype", ttnn.bfloat16),
-            fuse_swiglu=True,
+            swiglu_mode=ttnn.experimental.SwigluMode.Silu,
         )
 
     def _mlp(self, normed, rows, decode):

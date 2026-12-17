@@ -187,7 +187,7 @@ def test_linear_split_swiglu(device, chunks, use_bias):
         bias_tensor=tt_bias,
         compute_kernel_config=compute_config,
         config=matmul_config,
-        fuse_swiglu=True,
+        swiglu_mode=ttnn.experimental.SwigluMode.Silu,
     )
 
     assert len(tt_chunks) == chunks

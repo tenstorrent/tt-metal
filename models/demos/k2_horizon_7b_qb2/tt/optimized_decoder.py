@@ -421,7 +421,7 @@ class OptimizedDecoder(LightweightModule):
                 config=self._prefill_matmul_config(),
                 compute_kernel_config=self.role_compute["mlp"],
                 dtype=getattr(self, "matmul_output_dtype", ttnn.bfloat16),
-                fuse_swiglu=True,
+                swiglu_mode=ttnn.experimental.SwigluMode.Silu,
             )
             return ttnn.add(residual, self._linear(mlp, self.wdown))
         if x.shape[2] <= 32 and self.policy.packed_mlp:

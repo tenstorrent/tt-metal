@@ -6087,10 +6087,6 @@ OPT_IN_REFUSALS = {
         {"x0": 4, "chunked": True},
         "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
     ),
-    "ccl_row_sink": (
-        {"x0": 4, "sink": True},
-        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
-    ),
     "ccl_row_causal": ({"x0": 4, "is_causal": True}, "ccl_row_sdpa_start_x supports non-causal, unbalanced attention"),
     "ccl_row_balanced": (
         {"x0": 4, "is_balanced": True},
@@ -8377,16 +8373,19 @@ def run_ring_joint_non_causal(
     k_chunk_size,
     kv_dtype=ttnn.bfloat16,
     use_attention_sink=False,
+    sink_range=(-4.0, 12.0),
     program_config_kwargs=None,
     inputs=None,
     check_rows=None,
     timed_iterations=0,
+    ccl_row=False,
 ):
-    """Runs non-causal ring SDPA (the last pad_rows rows are padding), checks it, returns (real-row output, ms/call)."""
+    """Runs non-causal ring SDPA (the last pad_rows rows are padding), checks it, returns (real-row output, ms/call).
+    ccl_row: the all-gather runs row-major on the last core row below a full-width SDPA grid, not on the CCL column."""
     sp, tp = mesh_config.sp_size, mesh_config.tp_size
     nh, sq = heads_per_chip * tp, local_seq * sp
     logical_n = sq - pad_rows
-    head_dim = 128
+    head_dim = 128 if inputs is None else inputs[0].shape[-1]
     mesh_device = runtime.mesh_device
     torch.manual_seed(1234)
     if inputs is None:
@@ -8394,7 +8393,8 @@ def run_ring_joint_non_causal(
     Q, K, V = inputs
     sink = None
     if use_attention_sink:
-        sink = torch.linspace(-4.0, 12.0, nh).reshape(1, nh, 1, 1) / head_dim**-0.5  # the op takes sink / scale
+        sink = torch.linspace(*sink_range, nh).reshape(1, nh, 1, 1) / head_dim**-0.5  # the op takes sink / scale
+        sink = sink.bfloat16().float()
 
     tp_dim = 1 if tp > 1 else None
 
@@ -8414,8 +8414,12 @@ def run_ring_joint_non_causal(
     gather_k, gather_v = (to_device(torch.zeros(1, nh, sq, head_dim), kv_dtype, None) for _ in range(2))
     fence_persistent_buffers(mesh_device)
     tt_sink = to_device(sink, ttnn.bfloat16, None) if sink is not None else None
+    sdpa_grid, ccl_core_grid_offset = runtime.sdpa_compute_grid, None
+    if ccl_row:
+        full_grid = mesh_device.compute_with_storage_grid_size()
+        sdpa_grid, ccl_core_grid_offset = (full_grid.x, full_grid.y - 1), (0, full_grid.y - 1)
     program_config = ttnn.SDPAProgramConfig(
-        compute_with_storage_grid_size=runtime.sdpa_compute_grid,
+        compute_with_storage_grid_size=sdpa_grid,
         q_chunk_size=q_chunk_size,
         k_chunk_size=k_chunk_size,
         exp_approx_mode=False,
@@ -8442,6 +8446,7 @@ def run_ring_joint_non_causal(
             worker_sub_device_id=runtime.worker_sub_device_id,
             ccl_column=runtime.ccl_column,
             attention_sink=tt_sink,
+            ccl_core_grid_offset=ccl_core_grid_offset,
         )
 
     tt_out = run()
@@ -8456,7 +8461,10 @@ def run_ring_joint_non_causal(
     dims = [-1, -1]
     dims[runtime.tp_axis], dims[runtime.sp_axis] = 1, 2
     composer = ttnn.create_mesh_composer(mesh_device, ttnn.MeshComposerConfig(*dims))
-    out = ttnn.to_torch(tt_out, mesh_composer=composer)[:, :, :logical_n].float()
+    out = ttnn.to_torch(tt_out, mesh_composer=composer).float()
+    if "score_bound" in (program_config_kwargs or {}):  # the pad rows sharing tiles with real rows stay finite
+        assert out[:, :, : -(-logical_n // 32) * 32].isfinite().all()
+    out = out[:, :, :logical_n]
 
     rows = torch.arange(logical_n) if check_rows is None else torch.randperm(logical_n)[:check_rows].sort().values
     kv_ref = [t[:, :, :logical_n] for t in (K, V)]
@@ -8516,6 +8524,182 @@ def test_ring_joint_attention_non_causal_sink_and_bf8_kv_accuracy(
             kv_dtype=kv_dtype,
             use_attention_sink=use_attention_sink,
         )
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+def score_bound(q, k):
+    """scale * max|q| * max|k| over the bf16 rows: no scaled score q.k * scale exceeds it (Cauchy-Schwarz)."""
+    norms = [t.bfloat16().float().norm(dim=-1).amax().item() for t in (q, k)]
+    return norms[0] * norms[1] * q.shape[-1] ** -0.5
+
+
+@pytest.mark.parametrize(
+    "bound, kv_dtype, use_attention_sink, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases(
+        [
+            {"tight": (None,), "max": (40.0,)},
+            {"bf16": (ttnn.bfloat16, False), "bf16_sink": (ttnn.bfloat16, True), "bf8_kv_sink": (ttnn.bfloat8_b, True)},
+            NON_CAUSAL_SHAPE_AXIS,
+        ],
+        {"tight-bf16-aligned", "tight-bf8_kv_sink-padded"},
+    ),
+)
+def test_ring_joint_attention_score_bound_accuracy(
+    local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype, use_attention_sink, bound, expect_error
+):
+    nh, sq = 4 * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
+    torch.manual_seed(1234)
+    # Gaussian inputs: the bound is ~2x the largest score (fa_rand's outlier rows would push it past the range).
+    inputs = tuple(torch.randn(1, nh, sq, 128) for _ in range(3))
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        case = dict(
+            heads_per_chip=4,
+            local_seq=local_seq,
+            pad_rows=pad_rows,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            kv_dtype=kv_dtype,
+            use_attention_sink=use_attention_sink,
+            inputs=inputs,
+        )
+        bound = bound or float(math.ceil(score_bound(*inputs[:2])))
+        run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"score_bound": bound}, **case)
+        for bad in (40.5, 0.0, float("nan")):
+            with expect_error(RuntimeError, "must be in"):
+                run_ring_joint_non_causal(runtime, MESH_CONFIG, program_config_kwargs={"score_bound": bad}, **case)
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+def score_bound_edge_inputs(case, nh, sq):
+    """(q, k, v, score_bound, sink_range). q, k = +-2 in their first 112 (q) or n (k) elements: the raw scores 4 n are
+    exact in bf16, and the scaled ones +-0.354 n reach +-39.6."""
+    d, width = 128, 112
+    v = torch.randn(1, nh, sq, d)
+
+    def rows(n):
+        return 2.0 * (torch.arange(d) < n).float()
+
+    def sign():
+        return torch.randint(0, 2, (1, nh, sq, 1)).float() * 2 - 1
+
+    u = rows(width).expand(1, nh, sq, d).contiguous()
+    if case == "at_bound":  # every score is +B or -B
+        return sign() * u, sign() * u, v, 4 * width * d**-0.5, (-4.0, 12.0)
+    if case.startswith("near_minus_bound"):  # B = 40; the -u rows' scores are all in [-39.6, -35.4], exp inputs to -80
+        sink_range = (-34.0, -26.0) if case.endswith("sink") else None  # comparable to those rows' sums
+        return sign() * u, rows(torch.randint(100, width + 1, (1, nh, sq, 1))), v, 40.0, sink_range
+    if case == "sink_above_bound":  # every score is 39.6 and scale * sink = 49 > B: the sink and the keys weigh alike
+        return u, u, torch.randn(1, nh, 1, d).expand_as(v).contiguous(), 40.0, (49.0, 49.0)
+    q, k, v = (torch.randn(1, nh, sq, 192) for _ in range(3))
+    return q, k, v, float(math.ceil(score_bound(q, k))), (-4.0, 12.0)
+
+
+@pytest.mark.parametrize(
+    "case, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases(
+        [
+            {c: (c,) for c in ("d192", "at_bound", "near_minus_bound", "near_minus_bound_sink", "sink_above_bound")},
+            NON_CAUSAL_SHAPE_AXIS,
+        ],
+        {"at_bound-padded", "near_minus_bound_sink-padded"},
+    ),
+)
+def test_ring_joint_attention_score_bound_edge_cases(case, local_seq, pad_rows, q_chunk_size, k_chunk_size):
+    nh, sq = 4 * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
+    torch.manual_seed(1234)
+    q, k, v, bound, sink_range = score_bound_edge_inputs(case, nh, sq)
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        run_ring_joint_non_causal(
+            runtime,
+            MESH_CONFIG,
+            heads_per_chip=4,
+            local_seq=local_seq,
+            pad_rows=pad_rows,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            use_attention_sink=sink_range is not None,
+            sink_range=sink_range or (0.0, 0.0),
+            program_config_kwargs={"score_bound": bound},
+            inputs=(q, k, v),
+        )
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
+@pytest.mark.parametrize(
+    "heads_per_chip, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    [(6, 7232, 244, 192, 512), (10, 9472, 0, 256, 512)],
+    ids=["h6_n7232", "h10_n9472"],
+)
+@pytest.mark.parametrize("kv_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["kv_bf16", "kv_bf8"])
+def test_ring_joint_attention_score_bound_perf(
+    heads_per_chip, local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype
+):
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        nh, sq = heads_per_chip * MESH_CONFIG.tp_size, local_seq * MESH_CONFIG.sp_size
+        torch.manual_seed(1234)
+        inputs = tuple(torch.randn(1, nh, sq, 128) for _ in range(3))
+        bound = float(math.ceil(score_bound(*inputs[:2])))
+        variants = {"online": None, f"score_bound {bound:g}": {"score_bound": bound}}
+        times = {name: [] for name in variants}
+        for _ in range(2):
+            for name, kwargs in variants.items():
+                _, ms = run_ring_joint_non_causal(
+                    runtime,
+                    MESH_CONFIG,
+                    heads_per_chip=heads_per_chip,
+                    local_seq=local_seq,
+                    pad_rows=pad_rows,
+                    q_chunk_size=q_chunk_size,
+                    k_chunk_size=k_chunk_size,
+                    kv_dtype=kv_dtype,
+                    use_attention_sink=True,
+                    program_config_kwargs=kwargs,
+                    inputs=inputs,
+                    check_rows=256,
+                    timed_iterations=10,
+                )
+                times[name].append(round(ms, 3))
+        logger.info(f"score_bound perf {nh} heads x {sq - pad_rows} rows kv {kv_dtype}: ms per call {times}")
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+
+@pytest.mark.parametrize(
+    "kv_dtype, local_seq, pad_rows, q_chunk_size, k_chunk_size",
+    ci_cases(
+        [{"sink": (ttnn.bfloat16,), "bf8_kv_sink": (ttnn.bfloat8_b,)}, NON_CAUSAL_SHAPE_AXIS], {"bf8_kv_sink-padded"}
+    ),
+)
+def test_ring_joint_attention_ccl_row_cores_sink_and_bf8_kv(local_seq, pad_rows, q_chunk_size, k_chunk_size, kv_dtype):
+    """ccl_row_sdpa_start_x with an attention sink and bf16 or bf8 K / V: every SDPA core, the CCL row's included, gets
+    Q chunks, and the output equals the rectangle's byte for byte."""
+    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
+    try:
+        grid = runtime.mesh_device.compute_with_storage_grid_size()
+        start_x = 2 * runtime.num_links  # the all-gather takes 2 cores per link
+        workers = grid.x * (grid.y - 1) + grid.x - start_x
+        case = dict(
+            heads_per_chip=math.ceil(workers / math.ceil(local_seq / q_chunk_size)),
+            local_seq=local_seq,
+            pad_rows=pad_rows,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            kv_dtype=kv_dtype,
+            use_attention_sink=True,
+            ccl_row=True,
+        )
+        rectangle, _ = run_ring_joint_non_causal(runtime, MESH_CONFIG, **case)
+        with_ccl_row, _ = run_ring_joint_non_causal(
+            runtime, MESH_CONFIG, program_config_kwargs={"ccl_row_sdpa_start_x": start_x}, **case
+        )
+        assert torch.equal(rectangle, with_ccl_row), "the CCL row's cores changed the output"
     finally:
         close_ring_joint_sdpa_runtime(runtime)
 

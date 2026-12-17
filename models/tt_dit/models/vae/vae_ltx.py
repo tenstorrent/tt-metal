@@ -208,6 +208,9 @@ class LTXCausalConv3d(Module):
         self._pad_offset_cache: dict[tuple, ttnn.Tensor] = {}
         # Persistent-padded path (default on): neighbor_pad_halo -> compact -> halo_scatter into a padded buffer ->
         self._persist_pad = os.environ.get("TT_LTX_NO_PERSIST_PAD") is None
+        # conv3d's own padding mode on the persist-padded and plain paths ("replicate" lets a subclass move a
+        # replicate time pad into the conv: conv3d clamps the time index; spatial padding must then be external)
+        self.conv_padding_mode = "zeros"
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         # LTX-2 stores weights under "conv.weight" and "conv.bias"
@@ -368,7 +371,7 @@ class LTXCausalConv3d(Module):
                     kernel_size=self.kernel_size,
                     stride=self.stride,
                     padding=(self.internal_padding[0], 0, 0),
-                    padding_mode="zeros",
+                    padding_mode=self.conv_padding_mode,
                     dtype=self.dtype,
                     compute_kernel_config=self.compute_kernel_config,
                     logical_h_mask=pp_logical_h,
@@ -415,7 +418,7 @@ class LTXCausalConv3d(Module):
             kernel_size=self.kernel_size,
             stride=self.stride,
             padding=conv_padding,
-            padding_mode="zeros",
+            padding_mode=self.conv_padding_mode if halo_buffer is None else "zeros",
             dtype=self.dtype,
             compute_kernel_config=self.compute_kernel_config,
             halo_buffer=halo_buffer,

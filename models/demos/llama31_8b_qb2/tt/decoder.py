@@ -539,7 +539,7 @@ class LlamaDecoder(LightweightModule):
                 normalized,
                 self.prefill_weights["gate_up"],
                 dtype=self.activation_output_dtype,
-                fuse_swiglu=True,
+                swiglu_mode=ttnn.experimental.SwigluMode.Silu,
                 config=config,
                 compute_kernel_config=self.prefill_computes["gate_up"],
                 memory_config=ttnn.L1_MEMORY_CONFIG if rows <= 256 else ttnn.DRAM_MEMORY_CONFIG,

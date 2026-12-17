@@ -44,6 +44,9 @@ constexpr uint32_t PSL = get_named_compile_time_arg_val(combine_names::kLandingS
 constexpr uint32_t A = get_named_compile_time_arg_val(combine_names::kAccumulatorCount);
 constexpr uint32_t AP = (A + 3) / 4 * 4;
 constexpr uint32_t NT = get_named_compile_time_arg_val(combine_names::kRowTiles);
+constexpr uint32_t rows_per_tile = get_named_compile_time_arg_val(combine_names::kRowsPerTile);
+constexpr bool narrow_rows = rows_per_tile > 1;
+constexpr uint32_t kMaxRowPages = 8;  // row_depth: 2, or kPoolRows on the flat expert cores
 constexpr uint32_t N = get_named_compile_time_arg_val(combine_names::kChipCount);
 constexpr uint32_t L = get_named_compile_time_arg_val(combine_names::kFabricLinks);
 constexpr uint32_t RET = get_named_compile_time_arg_val(combine_names::kCreditsToReturnOffset),
@@ -121,6 +124,35 @@ void kernel_main() {
     // are set)
     const uint32_t call = rec::next_call(bar, BAR_SLOT);
     rec::zero_l1(area, RINGS);
+    // narrow rows: row-CB pages start zero; slice[p] is the slice page p last took a row in
+    constexpr uint8_t kNoSlice = 0xFF;
+    [[maybe_unused]] uint8_t slice[kMaxRowPages];
+    [[maybe_unused]] const uint32_t row_cb_base =
+        get_local_cb_interface(cb_row).fifo_limit - get_local_cb_interface(cb_row).fifo_size;
+    if constexpr (narrow_rows) {
+        rec::zero_l1(row_cb_base, get_local_cb_interface(cb_row).fifo_size);
+        for (uint32_t p = 0; p < kMaxRowPages; ++p) {
+            slice[p] = kNoSlice;
+        }
+    }
+    // narrow rows: clear the page's previous slice (these stores precede the page's push)
+    auto row_dst = [&](uint32_t rp, uint32_t token) -> uint32_t {
+        if constexpr (!narrow_rows) {
+            return rp;
+        } else {
+            const uint32_t p = (rp - row_cb_base) / get_local_cb_interface(cb_row).fifo_page_size;
+            const uint32_t q = token % rows_per_tile;
+            if (slice[p] != kNoSlice && slice[p] != q) {
+                volatile tt_l1_ptr uint32_t* old =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rp + slice[p] * row_bytes);
+                for (uint32_t w = 0; w < row_bytes / 4; ++w) {
+                    old[w] = 0;
+                }
+            }
+            slice[p] = static_cast<uint8_t>(q);
+            return rp + q * row_bytes;
+        }
+    };
     const uint32_t pool_a = 7 + 2 * N;  // (landing on the flat expert cores: the pool's args, after the ports' x, y)
     auto pool_noc = [&](uint32_t i) -> uint64_t {  // my ring slot i's NoC address on its flat expert core
         return rec_pool_noc(pool_a, area, SLOT, me * PSL + i);
@@ -324,8 +356,9 @@ void kernel_main() {
         cb_push_back(cb_w, 1);
         cb_reserve_back(cb_row, NT);
         cb_reserve_back(cb_meta, 1);
-        noc_async_read(get_noc_addr(slot), get_write_ptr(cb_row), row_bytes);
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = local_token(tr);
+        const uint32_t token = local_token(tr);
+        noc_async_read(get_noc_addr(slot), row_dst(get_write_ptr(cb_row), token), row_bytes);
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = token;
         noc_async_read_barrier();
         cb_push_back(cb_row, NT);
         cb_push_back(cb_meta, 1);
@@ -416,9 +449,10 @@ void kernel_main() {
         if (mp >= get_local_cb_interface(cb_meta).fifo_limit) {
             mp -= get_local_cb_interface(cb_meta).fifo_size;
         }
-        noc_async_read(sn, rp, row_bytes);  // the row
-        mark_remote_slot_empty(sn);         // (the caller waits for both before the slot can be written again)
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mp)[0] = local_token(tr);
+        const uint32_t token = local_token(tr);
+        noc_async_read(sn, row_dst(rp, token), row_bytes);  // the row
+        mark_remote_slot_empty(sn);  // (the caller waits for both before the slot can be written again)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mp)[0] = token;
         taken[k] = tk + 1;
         --want[k];
         ++done;
@@ -445,9 +479,10 @@ void kernel_main() {
         if (mp >= get_local_cb_interface(cb_meta).fifo_limit) {
             mp -= get_local_cb_interface(cb_meta).fifo_size;
         }
-        noc_async_read(sn, rp, row_bytes);  // the row
-        mark_remote_slot_empty(sn);         // (the caller waits for both before the slot can be written again)
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mp)[0] = local_token(tr);
+        const uint32_t token = local_token(tr);
+        noc_async_read(sn, row_dst(rp, token), row_bytes);  // the row
+        mark_remote_slot_empty(sn);  // (the caller waits for both before the slot can be written again)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mp)[0] = token;
         own[i] = 0xFF;
         fstack[nfree++] = static_cast<uint16_t>(i);
         taken[k] = taken[k] + 1;

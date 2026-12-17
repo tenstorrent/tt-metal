@@ -23,7 +23,7 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
     ttnn::bind_function<"experimental.all_gather_minimal_matmul_async">(
         mod,
         R"doc(
-        all_gather_minimal_matmul_async(input_tensor, weight_tensor, bias_tensor=None, *, fused_activation=None, config=None, memory_config=None, dtype=None, compute_kernel_config=None, fuse_swiglu=False, situ_beta=None, situ_linear_beta=None)
+        all_gather_minimal_matmul_async(input_tensor, weight_tensor, bias_tensor=None, *, fused_activation=None, config=None, memory_config=None, dtype=None, compute_kernel_config=None, fuse_swiglu=False, situ_beta=None, situ_linear_beta=None, swiglu_mode=SwigluMode.Off)
 
         Experimental, high-performance matrix multiply (A @ B [+ bias]) with optional fused activation.
         This op expects TILE layout tensors on device and operates in tile units internally. It is designed
@@ -86,6 +86,13 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
             ``ttnn.situ_glu``), on the same tile-pair-interleaved [gate|up] weight:
             situ_beta * tanh(gate / situ_beta) * sigmoid(gate) * situ_linear_beta * tanh(up / situ_linear_beta).
             Both positive; compile-time constants of the compute kernel (a program per pair). Blackhole only.
+
+        swiglu_mode : ttnn.experimental.SwigluMode, default: SwigluMode.Off
+            As minimal_matmul's: Silu or Oai applies SwiGLU fused into the matmul on the tile-pair-interleaved
+            [gate|up] weight (see fuse_swiglu; the output is N/2 wide).
+            - Silu: silu(gate) * up, the same as fuse_swiglu=True.
+            - Oai: the clamped SwiGLU of gpt-oss: g = min(gate, 7), u = clamp(up, -7, 7),
+              output = g * sigmoid(1.702 * g) * (u + 1). Not with fuse_swiglu or situ_beta / situ_linear_beta.
 
         config : Optional[MinimalMatmulConfig], default: None
             Execution configuration in tile units. If omitted, reasonable defaults are selected based on tensor
@@ -295,7 +302,8 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
             nb::arg("transpose_b") = false,
             nb::arg("swiglu_last_chunk") = false,
             nb::arg("situ_beta") = nb::none(),
-            nb::arg("situ_linear_beta") = nb::none()});
+            nb::arg("situ_linear_beta") = nb::none(),
+            nb::arg("swiglu_mode") = ttnn::experimental::prim::SwigluMode::Off});
 }
 
 }  // namespace ttnn::operations::experimental::ccl

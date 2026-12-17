@@ -360,7 +360,7 @@ class QwenImageDiT:
             compute_kernel_config=self.ck_mm,
             dtype=dtype or self.prec.act_dtype,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            fuse_swiglu=fuse_swiglu,
+            swiglu_mode=ttnn.experimental.SwigluMode.Silu if fuse_swiglu else ttnn.experimental.SwigluMode.Off,
         )
 
     def _mm_gated_residual(

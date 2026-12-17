@@ -1,0 +1,69 @@
+# global_caption
+
+core_caption:Ocean waves crashing against rocks below a white lighthouse on a cliff at sunset, cinematic.
+format_and_structure:A short, continuous live-action coastal shot with a slow, steady push-in camera and no cuts.
+narrative_and_emotional_design:Dramatic but calm. Waves roll in against a rocky shore below a lone lighthouse; the mood is contemplative.
+visual_design:Photorealistic landscape cinematography. A white lighthouse with a red lantern room stands on a dark rocky cliff above the sea. Large waves break against the rocks below, throwing up white spray. Natural, true-to-life colours, moderate contrast.
+audio_design:Natural ambience only: crashing waves, wind over the cliff, a few distant gull calls. No music, no dialogue.
+
+continuity_requirements:Keep the lighthouse's shape, colours and position constant. | Keep the lighting direction and the time of day constant. | Keep the coastline layout constant.
+
+# reference_bank
+
+## reference_bank1
+
+reference_identifier:lighthouse
+reference_type:setting
+label:Cliff Lighthouse
+role:The landmark the camera approaches.
+description:A tall white lighthouse on a rocky cliff above the sea.
+appearance_or_design:White cylindrical tower, red lantern room with a black railing.
+
+## reference_bank2
+
+reference_identifier:rocky_shore
+reference_type:setting
+label:Rocky Shore
+role:The water and rocks in the foreground.
+description:A rugged shoreline of dark rocks below the cliff.
+appearance_or_design:Wet black rocks, white foam and spray from breaking waves, deep blue-green water further out.
+
+# shot_timeline
+
+## shot_timeline1
+
+shot_identifier:shot_01_waves
+
+time_range_seconds:0.0 | 1.0
+scene_reference_identifier:rocky_shore
+shot_caption:Waves crash against the rocks below a white lighthouse on a cliff in warm sunset light.
+camera_lighting_and_composition:Wide shot from the shore; the camera pushes in slowly towards the cliff.
+motion_and_physical_logic:Waves roll in, break on the rocks and throw up spray that falls back. The lighthouse and cliff stay still.
+
+reference_identifiers:lighthouse | rocky_shore
+
+audio_event_identifiers:sfx_waves | amb_wind
+
+# audio_event_timeline
+
+## audio_event_timeline1
+
+audio_event_identifier:sfx_waves
+event_type:sound effect
+
+time_range_seconds:0.0 | 1.0
+source_reference_identifier:rocky_shore
+audio_caption:Deep rumble and crash of waves breaking on rocks.
+synchronization_note:Sync with each wave breaking.
+
+## audio_event_timeline2
+
+audio_event_identifier:amb_wind
+event_type:ambience
+
+time_range_seconds:0.0 | 1.0
+source_reference_identifier:lighthouse
+audio_caption:Steady wind over the cliff and faint distant gull calls.
+synchronization_note:Continuous under the whole shot.
+
+generation_requirements:Photorealistic, natural colours, no text, no watermark.
