@@ -46,7 +46,6 @@ enum class SfpuOpFormat {
     Int8,          // sign-magnitude bytes
     Int32,         // two's-complement words: the I32 layout once in a 32-bit Dest
     Int32SignMag,  // sign-magnitude words: the SM32 layout in a 32-bit Dest and in SrcS
-    UInt16,        //
 };
 
 struct SfpuOpData {
@@ -99,16 +98,14 @@ struct SfpuOpDfbCase {
 };
 
 bool is_integer(SfpuOpFormat format) {
-    return format == SfpuOpFormat::Int8 || format == SfpuOpFormat::Int32 || format == SfpuOpFormat::Int32SignMag ||
-           format == SfpuOpFormat::UInt16;
+    return format == SfpuOpFormat::Int8 || format == SfpuOpFormat::Int32 || format == SfpuOpFormat::Int32SignMag;
 }
 
 uint32_t element_bits(SfpuOpFormat format) {
     switch (format) {
         case SfpuOpFormat::Int8: return 8;
         case SfpuOpFormat::Bfloat16:
-        case SfpuOpFormat::Float16:
-        case SfpuOpFormat::UInt16: return 16;
+        case SfpuOpFormat::Float16: return 16;
         default: return 32;
     }
 }
@@ -119,7 +116,6 @@ tt::DataFormat data_format(SfpuOpFormat format) {
         case SfpuOpFormat::Float16: return tt::DataFormat::Float16;
         case SfpuOpFormat::Float32: return tt::DataFormat::Float32;
         case SfpuOpFormat::Int8: return tt::DataFormat::Int8;
-        case SfpuOpFormat::UInt16: return tt::DataFormat::UInt16;
         default: return tt::DataFormat::Int32;
     }
 }
@@ -131,8 +127,7 @@ const char* format_name(SfpuOpFormat format) {
         case SfpuOpFormat::Float32: return "Float32";
         case SfpuOpFormat::Int8: return "Int8";
         case SfpuOpFormat::Int32: return "Int32";
-        case SfpuOpFormat::Int32SignMag: return "Int32SignMag";
-        default: return "UInt16";
+        default: return "Int32SignMag";
     }
 }
 
@@ -180,12 +175,11 @@ uint32_t to_element(SfpuOpFormat format, double value) {
             return v < 0 ? (0x80u | static_cast<uint32_t>(-v)) : static_cast<uint32_t>(v);
         }
         case SfpuOpFormat::Int32: return static_cast<uint32_t>(static_cast<int64_t>(value));
-        case SfpuOpFormat::Int32SignMag: {
+        default: {
             // Sign-magnitude has no -2^31: the SFPU stores it as the largest negative magnitude.
             const int32_t v = static_cast<int32_t>(value);
             return v == std::numeric_limits<int32_t>::min() ? 0xFFFFFFFFu : tt::test_utils::int32_to_sign_mag_word(v);
         }
-        default: return static_cast<uint32_t>(static_cast<int64_t>(value)) & 0xFFFFu;
     }
 }
 
@@ -196,11 +190,10 @@ double from_element(SfpuOpFormat format, uint32_t element) {
         case SfpuOpFormat::Float32: return std::bit_cast<float>(element);
         case SfpuOpFormat::Int8: return tt::test_utils::sign_mag_byte_to_int8(static_cast<uint8_t>(element));
         case SfpuOpFormat::Int32: return static_cast<int32_t>(element);
-        case SfpuOpFormat::Int32SignMag: {
+        default: {
             const double magnitude = element & 0x7FFFFFFFu;
             return (element >> 31) != 0 ? -magnitude : magnitude;
         }
-        default: return element;
     }
 }
 
@@ -563,7 +556,7 @@ SFPU_OP_DFB_TEST(
 namespace {
 
 // The layout of the tiles the op runs on (sfpi::DataLayout).
-enum class SfpuOpLayout { F16b, F16a, F32, SM32, I32, U16 };
+enum class SfpuOpLayout { F16b, F16a, F32, SM32, I32 };
 
 const char* layout_name(SfpuOpLayout layout) {
     switch (layout) {
@@ -571,14 +564,11 @@ const char* layout_name(SfpuOpLayout layout) {
         case SfpuOpLayout::F16a: return "F16a";
         case SfpuOpLayout::F32: return "F32";
         case SfpuOpLayout::SM32: return "SM32";
-        case SfpuOpLayout::I32: return "I32";
-        default: return "U16";
+        default: return "I32";
     }
 }
 
-bool is_integer(SfpuOpLayout layout) {
-    return layout == SfpuOpLayout::SM32 || layout == SfpuOpLayout::I32 || layout == SfpuOpLayout::U16;
-}
+bool is_integer(SfpuOpLayout layout) { return layout == SfpuOpLayout::SM32 || layout == SfpuOpLayout::I32; }
 
 // Where the op runs and where its inputs come from.
 enum class SfpuOpPlace {
@@ -611,7 +601,6 @@ struct SfpuOpTagSpec {
     bool is_variant = false;    // another template argument of a tag that has a row already: Dest only, once
     bool is_dest_only = false;  // the tag has no SrcS op type
     bool is_sm32_only = false;  // an integer tag with no I32 math
-    bool takes_u16 = false;     // an integer tag that also takes U16 tiles
     bool is_wide = false;       // sign-magnitude Dest tiles from Int32 tiles: magnitudes an Int8 tile cannot hold
 
     SfpuOpTagSpec values(std::string text) && {
@@ -695,10 +684,6 @@ struct SfpuOpTagSpec {
     }
     SfpuOpTagSpec wide() && {
         is_wide = true;
-        return std::move(*this);
-    }
-    SfpuOpTagSpec u16() && {
-        takes_u16 = true;
         return std::move(*this);
     }
 };
@@ -791,9 +776,6 @@ SfpuOpTagCase make_tag_case(
                     : SfpuOpData::Int8ToInt32;
             break;
         case SfpuOpLayout::I32: run.data = {SfpuOpFormat::Int32, SfpuOpFormat::Int32, SfpuOpFormat::Int32, true}; break;
-        case SfpuOpLayout::U16:
-            run.data = {SfpuOpFormat::UInt16, SfpuOpFormat::UInt16, SfpuOpFormat::UInt16, false};
-            break;
     }
     if (spec.data) {
         run.data = *spec.data;
@@ -820,14 +802,11 @@ SfpuOpTagCase make_tag_case(
         run.defines.emplace_back("SFPU_TEST_TILE_VALUES", spec.tile_values);
     }
 
-    // Floats in [-4, 4] and integers in [-127, 127] unless the op needs another range; U16 tiles hold no negatives.
+    // Floats in [-4, 4] and integers in [-127, 127] unless the op needs another range.
     const SfpuOpInput default_range = is_integer(layout) ? SfpuOpInput{-127.0, 127.0} : SfpuOpInput{-4.0, 4.0};
     const auto range_of = [&](const std::optional<SfpuOpInput>& stated) {
         SfpuOpInput range = stated.value_or(default_range);
         range.step = spec.grid_step;
-        if (layout == SfpuOpLayout::U16) {
-            range.lo = std::max(range.lo, 0.0);
-        }
         return range;
     };
     run.in = range_of(spec.in_range);
@@ -1215,14 +1194,14 @@ std::vector<SfpuOpTagSpec> int_tag_specs() {
         Spec{"op::DivInt32", 2, GOLDEN(x / y)}.in1(-20, 20, 1).out(SfpuOpFormat::Float32),
         Spec{"op::DivInt32Floor", 2, INT_GOLDEN(floor_div(a, b))}.in1(-20, 20, 1),
         Spec{"op::DivInt32Trunc", 2, INT_GOLDEN(trunc_div(a, b))}.in1(-20, 20, 1),
-        Spec{"op::RsubInt", 2, INT_GOLDEN(b - a)}.u16(),
+        Spec{"op::RsubInt", 2, INT_GOLDEN(b - a)},
         Spec{"op::RsubScalarInt", 1, INT_GOLDEN(1000 - a)}.values("1000"),
         Spec{"op::Gcd", 2, INT_GOLDEN(std::gcd(a, b))},
         Spec{"op::Lcm<>", 2, INT_GOLDEN(std::lcm(a, b))},
-        Spec{"op::BinaryBitwise<sfpu::BinaryBitwiseOp::AND>", 2, INT_GOLDEN(a & b)}.u16(),
+        Spec{"op::BinaryBitwise<sfpu::BinaryBitwiseOp::AND>", 2, INT_GOLDEN(a & b)},
         Spec{"op::BinaryBitwise<sfpu::BinaryBitwiseOp::OR>", 2, INT_GOLDEN(a | b)}.variant(),
         Spec{"op::BinaryBitwise<sfpu::BinaryBitwiseOp::XOR>", 2, INT_GOLDEN(a ^ b)}.variant(),
-        Spec{"op::UnaryBitwise<sfpu::UnaryBitwiseOp::AND>", 1, INT_GOLDEN(a & 0x70FF00F5)}.values("0x70FF00F5u").u16(),
+        Spec{"op::UnaryBitwise<sfpu::UnaryBitwiseOp::AND>", 1, INT_GOLDEN(a & 0x70FF00F5)}.values("0x70FF00F5u"),
         Spec{"op::UnaryBitwise<sfpu::UnaryBitwiseOp::OR>", 1, INT_GOLDEN(a | 0x70FF00F5)}
             .values("0x70FF00F5u")
             .variant(),
@@ -1230,14 +1209,13 @@ std::vector<SfpuOpTagSpec> int_tag_specs() {
             .values("0x70FF00F5u")
             .variant(),
         Spec{"op::BitwiseNot", 1, INT_GOLDEN(~a)},
-        Spec{"op::LeftShift", 1, INT_GOLDEN(wrap32(a << 3))}.values("3u").u16(),
-        Spec{"op::RightShift", 1, INT_GOLDEN(a >> 3)}.values("3u").u16(),
+        Spec{"op::LeftShift", 1, INT_GOLDEN(wrap32(a << 3))}.values("3u"),
+        Spec{"op::RightShift", 1, INT_GOLDEN(a >> 3)}.values("3u"),
         // Shift amounts on both sides of [0, 32).
-        Spec{"op::BinaryLeftShift", 2, INT_GOLDEN(shift_in_range(b) ? wrap32(a << b) : 0)}.in1(-2, 34).u16(),
-        Spec{"op::BinaryRightShift", 2, INT_GOLDEN(shift_in_range(b) ? (a >> b) : 0)}.in1(-2, 34).u16(),
-        Spec{"op::LogicalRightShift", 2, INT_GOLDEN(shift_in_range(b) ? wrap32(static_cast<uint32_t>(a) >> b) : 0)}
-            .in1(-2, 34)
-            .u16(),
+        Spec{"op::BinaryLeftShift", 2, INT_GOLDEN(shift_in_range(b) ? wrap32(a << b) : 0)}.in1(-2, 34),
+        Spec{"op::BinaryRightShift", 2, INT_GOLDEN(shift_in_range(b) ? (a >> b) : 0)}.in1(-2, 34),
+        Spec{"op::LogicalRightShift", 2, INT_GOLDEN(shift_in_range(b) ? wrap32(static_cast<uint32_t>(a) >> b) : 0)}.in1(
+            -2, 34),
         Spec{
             "op::ClampedLogicalRightShift",
             2,
@@ -1268,14 +1246,14 @@ std::vector<SfpuOpTagSpec> int_tag_specs() {
         Spec{"op::CompIntZero<SfpuType::greater_than_zero>", 1, INT_GOLDEN(a > 0)}.in(-3, 3).variant(),
         Spec{"op::CompIntZero<SfpuType::less_than_equal_zero>", 1, INT_GOLDEN(a <= 0)}.in(-3, 3).variant(),
         Spec{"op::CompIntZero<SfpuType::greater_than_equal_zero>", 1, INT_GOLDEN(a >= 0)}.in(-3, 3).variant(),
-        Spec{"op::LogicalNot", 1, INT_GOLDEN(a == 0)}.in(-3, 3).u16(),
-        Spec{"op::Signbit", 1, INT_GOLDEN(a < 0)}.u16(),
+        Spec{"op::LogicalNot", 1, INT_GOLDEN(a == 0)}.in(-3, 3),
+        Spec{"op::Signbit", 1, INT_GOLDEN(a < 0)},
         Spec{"op::BinaryMax", 2, INT_GOLDEN(std::max(a, b))}.sm32_only(),
         Spec{"op::BinaryMin", 2, INT_GOLDEN(std::min(a, b))}.sm32_only(),
         Spec{"op::UnaryMax", 1, INT_GOLDEN(std::max<int64_t>(a, 10))}.values("10"),
         Spec{"op::UnaryMin", 1, INT_GOLDEN(std::min<int64_t>(a, -10))}.values("-10"),
-        Spec{"op::Fill", 0, INT_GOLDEN(77)}.values("77").u16().dest_only(),
-        Spec{"op::CopyDestValue", 1, INT_GOLDEN(a)}.u16(),
+        Spec{"op::Fill", 0, INT_GOLDEN(77)}.values("77").dest_only(),
+        Spec{"op::CopyDestValue", 1, INT_GOLDEN(a)},
         // The mask in1 is zero for one element in three; on Dest the result tile is that of in.
         Spec{"op::Mask", 2, INT_GOLDEN(b != 0 ? a : 0)}.in1(-1, 1).result_tile("0"),
     };
@@ -1317,16 +1295,14 @@ SfpuOpTagSpec dequant_spec(SfpuOpFormat int32) {
         .dest_only();
 }
 
-// op::Typecast<TO> from the format of the input tile; a float becomes an integer rounded to nearest even, saturated.
+// op::Typecast<TO> from the format of the input tile; a float becomes an integer rounded to nearest even.
 SfpuOpTagSpec typecast_spec(const std::string& to, SfpuOpFormat from, SfpuOpFormat out, bool dest_32bit) {
     SfpuOpGolden expected = GOLDEN(x);
-    if (out == SfpuOpFormat::UInt16) {
-        expected = GOLDEN(std::clamp(std::nearbyint(x), 0.0, 65535.0));
-    } else if (is_integer(out)) {
+    if (is_integer(out)) {
         expected = GOLDEN(std::nearbyint(x));
     }
     SfpuOpTagSpec spec{"op::Typecast<sfpi::DataLayout::" + to + ">", 1, expected};
-    spec.in_range = from == SfpuOpFormat::UInt16 ? SfpuOpInput{0.0, 1000.0} : SfpuOpInput{-100.0, 1000.0};
+    spec.in_range = SfpuOpInput{-100.0, 1000.0};
     spec.data = SfpuOpData{from, from, out, dest_32bit};
     return spec;
 }
@@ -1336,7 +1312,7 @@ SfpuOpTagSpec typecast_spec(const std::string& to, SfpuOpFormat from, SfpuOpForm
 //   b   every tag with a SrcS op type on SrcS, every input from L1
 //   c   every two-input float tag on SrcS with a Dest tile as input 0
 //   d1  the float tags on a 32-bit Dest (F32)          d2  the float tags on Float16 tiles (F16a)
-//   d3  the integer tags on two's-complement Int32 (I32) and UInt16 (U16) tiles
+//   d3  the integer tags on two's-complement Int32 (I32) tiles
 //   d4  typecasts, the quant family on its other layout, and SrcS on F32 and F16a tiles
 std::vector<SfpuOpTagCase> sfpu_op_tag_cases() {
     using Place = SfpuOpPlace;
@@ -1398,18 +1374,10 @@ std::vector<SfpuOpTagCase> sfpu_op_tag_cases() {
             add("d3", spec, Place::Dest, Layout::I32);
         }
     }
-    for (const auto& spec : int_specs) {
-        if (spec.takes_u16) {
-            add("d3", spec, Place::Dest, Layout::U16);
-        }
-    }
 
-    add("d4", typecast_spec("U16", Format::Bfloat16, Format::UInt16, false), Place::Dest, Layout::F16b);
     add("d4", typecast_spec("SM32", Format::Float32, Format::Int32SignMag, true), Place::Dest, Layout::F32);
-    add("d4", typecast_spec("U16", Format::Float32, Format::UInt16, true), Place::Dest, Layout::F32);
     add("d4", typecast_spec("F32", Format::Int32, Format::Float32, true), Place::Dest, Layout::I32);
     add("d4", typecast_spec("F32", Format::Int32SignMag, Format::Float32, true), Place::Dest, Layout::SM32);
-    add("d4", typecast_spec("F16b", Format::UInt16, Format::Bfloat16, false), Place::Dest, Layout::U16);
     // A bfloat16 result on a 32-bit Dest is stored as fp32; the packer converts it.
     add("d4", typecast_spec("F16b", Format::Float32, Format::Bfloat16, true), Place::Dest, Layout::F32);
     add("d4", typecast_spec("F16b", Format::Int32, Format::Bfloat16, true), Place::Dest, Layout::I32);
@@ -1451,10 +1419,6 @@ protected:
 }  // namespace
 
 TEST_P(SfpuOpTag, Run) {
-    const SfpuOpData& data = GetParam().run.data;
-    if (data.in == SfpuOpFormat::UInt16 || data.in1 == SfpuOpFormat::UInt16 || data.out == SfpuOpFormat::UInt16) {
-        GTEST_SKIP() << "the host takes no UInt16 DFB on Quasar";
-    }
     try {
         run_sfpu_op_dfb_case(*devices_.front(), GetParam().run);
     } catch (const std::exception& e) {
