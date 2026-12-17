@@ -16,4 +16,4 @@ Pass lines: tt-project/t2055/PASS-LINES.md (committed before any clip; commit ti
 - Kit: task 2040's driver and readers copied with names changed (2040 -> 2055); only the job list and the submit differ.
 
 ## State (append only)
-- 22:22 PST 12-16: pass lines and look rule written; no clip exists, no job sent.
+- 22:11 PST 12-16: pass lines and look rule written and committed (72637aba0cbb, 22:11:14 PST); no clip exists, no job sent.

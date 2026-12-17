@@ -1,6 +1,6 @@
 # Task 2055 pass lines: ErosMax fast 3 + 1 and 3 + 2 against the web default 8 + 3 (same noise, seeds 42-44)
 
-Written 22:22 PST 12-16, before any clip of this task exists and before any job was sent. Never rewritten after a clip is open.
+Written 22:11 PST 12-16, before any clip of this task exists and before any job was sent. Never rewritten after a clip is open.
 Order: message id 7046 ('Use the same noise, seeds 42-44, the same start-picture case and the same picture, background and
 sound lines against 8+3.'). The lines and bars below are task 2040's, copied unchanged from tt-project/t2040/NOTES.md lines
 7-42 (its Rule of 19:29 PST 12-16), with only the sides renamed. What this task adds is marked "added".
