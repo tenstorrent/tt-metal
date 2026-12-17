@@ -14,11 +14,6 @@
 wormhole_b0:
   # Job-level timeouts -- can be cut down still
   - tests/ttnn/unit_tests/operations/conv/test_conv2d.py
-  - tests/ttnn/unit_tests/operations/pool/test_maxpool2d.py
-  - tests/ttnn/unit_tests/operations/pool/test_mpwi.py
-  - tests/ttnn/unit_tests/operations/reduce/test_argmax.py
-  - tests/ttnn/unit_tests/operations/reduce/test_cumsum.py
-  - tests/ttnn/unit_tests/operations/reduce/test_topk.py
 
   # ttsim: UnpredictableValue noc_check_self_overlap. conv3d's reader shifts retained W
   # columns with one NOC read whose source and destination overlap in the same L1.
@@ -36,11 +31,6 @@ wormhole_b0:
 blackhole:
   # Job-level timeouts
   - tests/ttnn/unit_tests/operations/conv/test_conv2d.py
-  - tests/ttnn/unit_tests/operations/pool/test_maxpool2d.py
-  - tests/ttnn/unit_tests/operations/pool/test_mpwi.py
-  - tests/ttnn/unit_tests/operations/reduce/test_argmax.py
-  - tests/ttnn/unit_tests/operations/reduce/test_cumsum.py
-  - tests/ttnn/unit_tests/operations/reduce/test_topk.py
 
   # ttsim: UnpredictableValue noc_check_self_overlap. conv3d's reader shifts retained W
   # columns with one NOC read whose source and destination overlap in the same L1.
