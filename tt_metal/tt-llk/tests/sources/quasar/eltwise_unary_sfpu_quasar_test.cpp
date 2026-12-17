@@ -8,11 +8,13 @@
 #include "counters.h"
 #include "llk_defs.h"
 #include "llk_memory_checks.h"
-#include "params.h"
 #include "perf.h"
 #include "profiler.h"
 #include "quasar_test_common.h"
 #include "sfpu_stub.h"
+
+// Must stay last: build.h uses types declared above.
+#include "params.h"
 
 // ema_tile writes its result to dst + EMA_OUTPUT_TILE_DELTA (1), so each Ema input tile takes two Dest tiles and the
 // output tile is the one packed.
