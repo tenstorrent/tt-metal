@@ -158,3 +158,14 @@ def test_kft_fpf(mesh_device):
     json.dump(res, open(os.path.join(OUT, f"kft_fpf{'_tar' if tar else ''}.json"), "w"), indent=1)
     print("KFTFPF_DONE ok=" + str(ok), flush=True)
     assert ok
+
+
+@pytest.mark.timeout(3000)
+@torch.no_grad()
+def test_kft_fpf_tar(mesh_device):
+    """the same with the MoE tail inside the call_post (TAR + FPF, the MoE-side form)"""
+    os.environ["KFT_TAR"] = "1"
+    try:
+        test_kft_fpf(mesh_device)
+    finally:
+        os.environ.pop("KFT_TAR", None)
