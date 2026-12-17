@@ -1,0 +1,3 @@
+PYTHON_ENV_DIR: /home/smarton/fasth3/tt-metal/python_env
+HF_HUB_OFFLINE: "1"
+TT_METAL_HOME: /home/smarton/fasth3/data/builds/eead2da1685c
