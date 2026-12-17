@@ -398,24 +398,34 @@ def sol_dense_blocks(env: Mapping[str, str], default: tuple[int, ...] = ()) -> t
     return tuple(sorted({int(index) for index in value.split(",")}))
 
 
+#: `H3_SOL_SINKS=1` keeps the rows in front of the target video exact for every query and `0` leaves them to the
+#: routing rule (`SolSchedule.sinks`), whatever the preset says. It is a field of the schedule, so a worker that
+#: changes it recaptures. Unset or empty changes nothing; any other value is refused.
+SOL_SINKS_ENV = "H3_SOL_SINKS"
+
+
 def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_on: bool = True) -> SolSchedule | None:
     """The Sol-Attn schedule `env` asks for, or None for dense ring attention.
 
     `H3_SOL_ATTN=1` turns it on for every clip length and any other value is the off switch; unset, it is on only for
     a pipeline whose `preset` is in `SOL_DEFAULT_ON` (and only with `default_on`), up to that entry's clip length.
     The schedule is the `SOL_PRESETS` entry of `preset`, the model the pipeline reads from its files; `H3_SOL_TAU`,
-    `H3_SOL_DENSE_STEPS`, `H3_SOL_DENSE_LAYERS` (0: Sol-Attn on every block) and `H3_SOL_DENSE_BLOCKS` override their
-    field and `H3_SOL_POOLED=0` drops the pooled term.
+    `H3_SOL_DENSE_STEPS`, `H3_SOL_DENSE_LAYERS` (0: Sol-Attn on every block), `H3_SOL_DENSE_BLOCKS` and `H3_SOL_SINKS`
+    override their field and `H3_SOL_POOLED=0` drops the pooled term.
     """
     by_default = default_on and "H3_SOL_ATTN" not in env and preset in SOL_DEFAULT_ON
     if not by_default and env.get("H3_SOL_ATTN") != "1":
         return None
     base = SOL_PRESETS[preset] if preset else SolSchedule()
+    sinks = env.get(SOL_SINKS_ENV)
+    if sinks not in (None, "", "0", "1"):
+        raise ValueError(f"{SOL_SINKS_ENV}={sinks!r}: expected 0 or 1")
     return replace(
         base,
         tau=float(env.get("H3_SOL_TAU", base.tau)),
         dense_steps=int(env.get("H3_SOL_DENSE_STEPS", base.dense_steps)),
         dense_layers=int(env.get("H3_SOL_DENSE_LAYERS", base.dense_layers)),
+        sinks=sinks == "1" if sinks else base.sinks,
         max_frames=SOL_DEFAULT_ON[preset] if by_default else None,
         pooled=env["H3_SOL_POOLED"] != "0" if "H3_SOL_POOLED" in env else base.pooled,
         dense_blocks=sol_dense_blocks(env, base.dense_blocks),

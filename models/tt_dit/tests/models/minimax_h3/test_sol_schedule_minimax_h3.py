@@ -27,6 +27,7 @@ from ....pipelines.minimax_h3.policy import (
     SOL_DENSE_BLOCKS_ENV,
     SOL_DENSE_JOB_ENV,
     SOL_DENSE_STEPS_JOB_ENV,
+    SOL_SINKS_ENV,
     SOL_SPARSE_STEPS_ENV,
     SOL_SPARSE_STEPS_JOB_ENV,
     SolSchedule,
@@ -42,6 +43,7 @@ _SOL_ENV = (
     SOL_DENSE_BLOCKS_ENV,
     SOL_DENSE_JOB_ENV,
     SOL_DENSE_STEPS_JOB_ENV,
+    SOL_SINKS_ENV,
     SOL_SPARSE_STEPS_ENV,
     SOL_SPARSE_STEPS_JOB_ENV,
 )
@@ -554,6 +556,29 @@ def test_only_the_named_blocks_stay_dense(monkeypatch, expect_error):
 def test_a_bad_dense_blocks_value_is_refused(monkeypatch, expect_error, value):
     with expect_error(ValueError, f"{SOL_DENSE_BLOCKS_ENV}=.*expected block indices"):
         _dense_blocks(monkeypatch, value)
+
+
+def _sink(monkeypatch, value, hyperflow):
+    """The sink the route gets of a 512-row prefix under `H3_SOL_SINKS=value`, on HyperFlow's preset or (None) the
+    plain schedule."""
+    env = {"H3_SOL_ATTN": "1"} if value is None else {"H3_SOL_ATTN": "1", SOL_SINKS_ENV: value}
+    pipeline = _pipeline(monkeypatch, env, MiniMaxH3TurboPipeline)
+    pipeline.hyperflow, pipeline.lora_path = hyperflow, Path("/adapters/other.safetensors")
+    pipeline.sp_factor, pipeline._buckets, pipeline._request_state = 1, {}, SimpleNamespace(warm=False)
+    pipeline._sol_key, pipeline._log, pipeline._release_denoise_traces = None, lambda message: None, lambda: None
+    requests = []
+    transformer = SimpleNamespace(set_sol_request=lambda request, **_: requests.append(request))
+    pipeline._set_sol_attention(transformer, 8, 4096, 512)
+    return requests[0][2]
+
+
+@pytest.mark.parametrize(("hyperflow", "preset"), [(object(), 0), (None, 512)])  # HyperFlow's preset has no sinks
+def test_the_sinks_key_overrides_the_presets_value(monkeypatch, expect_error, hyperflow, preset):
+    assert _sink(monkeypatch, None, hyperflow) == _sink(monkeypatch, "", hyperflow) == preset  # unset or empty
+    assert (_sink(monkeypatch, "0", hyperflow), _sink(monkeypatch, "1", hyperflow)) == (0, 512)
+    for value in ("2", "true", " 1"):
+        with expect_error(ValueError, f"{SOL_SINKS_ENV}=.*expected 0 or 1"):
+            _sink(monkeypatch, value, hyperflow)
 
 
 _RULE = {"band": 1, "force_first_block": True, "dense_prefix_queries": True}
