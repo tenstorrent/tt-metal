@@ -227,6 +227,7 @@ static std::vector<int> probe_phys_x(distributed::MeshDevice* device, uint32_t g
 }
 
 void probe_geometry(distributed::MeshDevice* device, prim::WeightLayout& w) {
+    w.clock = model_slot(device);  // CAL (DESIGN §2.48): the device's clock model (its plans are priced under it)
     const auto g = device->compute_with_storage_grid_size();
     w.gx = g.x;
     w.gy = g.y;

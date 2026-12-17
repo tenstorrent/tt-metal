@@ -32,6 +32,7 @@
 #include "native_matmul.hpp"
 #include "ccl_ops.hpp"
 #include "die_contour.hpp"
+#include "calibrate.hpp"
 #include "device/model/planner.hpp"
 #include "weight_prep.hpp"
 #include "device/model/call_path.hpp"
@@ -649,6 +650,8 @@ void bind_automatmul(nb::module_& mod) {
     mod.def(
         "automatmul_input_tile_height",
         [](const std::shared_ptr<prim::WeightLayout>& layout, uint32_t M) {
+            // CAL (DESIGN §2.48): the weight's device's clock model
+            const prim::clk::ModelScope clk_scope(layout->clock ? layout->clock->get() : nullptr);
             prim::cost::Planner pl(*layout, prim::cost::CostEpi{}, std::nullopt);
             return pl.plan(M, std::nullopt, prim::cost::Force{}, false, false).first.tile_h;
         },
@@ -667,17 +670,56 @@ void bind_automatmul(nb::module_& mod) {
         "automatmul_clock",
         [](tt::tt_metal::distributed::MeshDevice* device) -> std::map<std::string, nb::object> {
             std::map<std::string, nb::object> out;
-            const auto p = amm::clock_pin(device);
-            out["pin_mhz"] = p ? nb::cast(p->first) : nb::none();
-            out["source"] = nb::cast(p ? p->second : std::string("contour"));
-            const auto g = prim::clk::pin();
-            out["model_pin_mhz"] = g ? nb::cast(g->f * 1e3) : nb::none();
-            out["model_all_pinned"] = nb::cast(g ? g->all : false);
+            const auto c = amm::clock_info(device);
+            out["pin_mhz"] = c.pin_mhz ? nb::cast(*c.pin_mhz) : nb::none();
+            out["source"] = nb::cast(c.source);
+            // CAL (DESIGN §2.48): the device's own model (no process model any more): its pin covers every die
+            out["model_pin_mhz"] = c.pin_mhz ? nb::cast(*c.pin_mhz) : nb::none();
+            out["model_all_pinned"] = nb::cast(c.pin_mhz.has_value());
+            out["contour"] = nb::cast(c.contour);
+            out["measured"] = nb::cast(c.measured);
+            out["tdp_w"] = c.tdp_w ? nb::cast(*c.tdp_w) : nb::none();
+            nb::list tdps;
+            for (const auto& v : c.tdps_w) {
+                tdps.append(v ? nb::cast(*v) : nb::none());
+            }
+            out["tdps_w"] = tdps;
+            out["key"] = c.key ? nb::cast(*c.key) : nb::none();
+            out["contour_id"] = nb::cast(c.contour_id);
             return out;
         },
         nb::arg("device"),
-        R"doc(CLK: the device's pin (pin_mhz, source) and the process model's (model_pin_mhz: the lowest pin;
-        model_all_pinned: every seen device pinned, else the pin caps the contour).)doc");
+        R"doc(CLK / CAL: the device's clock model: pin_mhz and source ("amm.set_clock" | "AMM_AICLK_MHZ" | "contour"),
+        contour (where it came from), measured, tdp_w (the lowest chip TDP cap over the dies) and tdps_w (every die's),
+        key (the cache key), contour_id; model_pin_mhz / model_all_pinned as pin_mhz (the model is per device).)doc");
+    mod.def(
+        "automatmul_calibrate",
+        [](tt::tt_metal::distributed::MeshDevice* device, const std::string& kernel_dir,
+           const std::vector<std::pair<std::string, std::string>>& precisions, const std::vector<int>& cores, bool write,
+           bool merge, bool install, double warm_s, bool verbose) {
+            amm::CalibrateOptions o;
+            o.precisions = precisions;
+            o.cores = cores;
+            o.write = write;
+            o.merge = merge;
+            o.install = install;
+            o.warm_s = warm_s;
+            o.verbose = verbose;
+            o.kernel_dir = kernel_dir;
+            return amm::calibrate(device, o);
+        },
+        nb::arg("device"), nb::arg("kernel_dir"), nb::arg("precisions") = std::vector<std::pair<std::string, std::string>>{},
+        nb::arg("cores") = std::vector<int>{}, nb::arg("write") = true, nb::arg("merge") = true, nb::arg("install") = true,
+        nb::arg("warm_s") = 2.0, nb::arg("verbose") = false, nb::call_guard<nb::gil_scoped_release>(),
+        R"doc(CAL: measure the device's TDP contour (amm.calibrate); -> the cache record as JSON text.)doc");
+    mod.def(
+        "automatmul_reload_contour",
+        [](tt::tt_metal::distributed::MeshDevice* device) { amm::reload_contour(device); }, nb::arg("device"),
+        R"doc(CAL: re-read the device's contour from its sources (AMM_DIE_CONTOUR, the cache, the TDP record).)doc");
+    mod.def(
+        "automatmul_check_dies", [](tt::tt_metal::distributed::MeshDevice* device) { amm::check_dies(device); },
+        nb::arg("device"),
+        R"doc(CAL: ValueError unless every die has die 0's grid, translated worker map and DRAM bank table.)doc");
     mod.def(
         "automatmul_ccl_prices",
         [](amm::CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {

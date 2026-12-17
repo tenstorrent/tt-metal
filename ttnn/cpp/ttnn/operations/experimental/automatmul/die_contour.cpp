@@ -14,6 +14,7 @@
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 #include <tt-logger/tt-logger.hpp>
 
@@ -48,37 +49,23 @@ namespace ttnn::experimental::automatmul {
 
 namespace prim = ttnn::experimental::prim::automatmul;
 namespace clk = prim::clk;
+using CoreCoord = tt::tt_metal::CoreCoord;
 
 namespace {
 std::mutex g_die_mu;
+// CAL (DESIGN §2.48): one entry per MeshDevice seen, each with its own clock model (no process-wide minimum)
 struct Seen {
+    int mesh_id = -1;  // MeshDevice::id(): an entry whose address is reused by a later device is a new device
     std::optional<std::string> key;
-    std::optional<clk::Contour> contour;
+    std::optional<clk::Contour> contour;     // the device's own contour (nullopt: the default)
     std::optional<double> api_pin, env_pin;  // CLK: GHz (amm.set_clock; AMM_AICLK_MHZ read on first sight)
+    std::optional<double> tdp;               // CAL: the lowest chip TDP limit over the mesh's dies (W)
+    std::vector<std::optional<double>> tdps;  // every die's (logical device id order)
+    std::string src;                          // where the contour came from (the log line, amm.clock)
+    uint64_t cid = 0;                         // the contour's identity (clk::Model::cid)
+    std::shared_ptr<clk::ModelSlot> slot;
 };
 std::map<const tt::tt_metal::distributed::MeshDevice*, Seen> g_seen;
-
-// CLK: the process's pin from every seen device's (set_clock first, then AMM_AICLK_MHZ): none pinned -> the contour;
-// all pinned -> flat at the lowest; some -> the lowest pin caps the contour (the slowest die). -> changed (g_die_mu held)
-bool update_pin() {
-    std::optional<double> f;
-    bool all = true;
-    for (const auto& [d, e] : g_seen) {
-        const auto p = e.api_pin ? e.api_pin : e.env_pin;
-        if (p) {
-            f = f ? std::min(*f, *p) : *p;
-        } else {
-            all = false;
-        }
-    }
-    const auto old = clk::pin();
-    const std::optional<clk::Pin> now = f ? std::optional<clk::Pin>(clk::Pin{*f, all}) : std::nullopt;
-    if (old.has_value() == now.has_value() && (!old || (old->f == now->f && old->all == now->all))) {
-        return false;
-    }
-    clk::set_pin(now);
-    return true;
-}
 
 std::string mhz_str(double ghz) {
     std::ostringstream o;
@@ -86,18 +73,27 @@ std::string mhz_str(double ghz) {
     return o.str();
 }
 
+// the cluster descriptor's text (UMD YAML), read once per process (it does not change while the process runs)
 std::optional<std::string> cluster_descriptor() {
+    static std::mutex mu;
+    static std::optional<std::string> text;
+    static bool done = false;
+    std::lock_guard<std::mutex> lock(mu);
+    if (done) {
+        return text;
+    }
     try {
         std::ifstream f(ttnn::cluster::serialize_cluster_descriptor());
-        if (!f) {
-            return std::nullopt;
+        if (f) {
+            std::stringstream ss;
+            ss << f.rdbuf();
+            text = ss.str();
         }
-        std::stringstream ss;
-        ss << f.rdbuf();
-        return ss.str();
     } catch (const std::exception&) {
-        return std::nullopt;
+        text.reset();
     }
+    done = true;
+    return text;
 }
 
 // 'name:\n  0: 1234\n  1: 0x..' (UMD cluster descriptor YAML) -> {int: str} (_clockcal._parse_map)
@@ -159,8 +155,9 @@ std::optional<std::vector<uint64_t>> chip_ids(tt::tt_metal::distributed::MeshDev
 }
 
 namespace {
-// sysfs PCI directories of the first die (by its bus id in the cluster descriptor) (_clockcal._pci_dirs)
-std::vector<std::filesystem::path> pci_dirs(tt::tt_metal::distributed::MeshDevice* device) {
+// sysfs PCI directories of the mesh's i-th die (logical device id order; by its bus id in the cluster descriptor)
+// (_clockcal._pci_dirs, CAL: any die, not only the first)
+std::vector<std::filesystem::path> pci_dirs(tt::tt_metal::distributed::MeshDevice* device, size_t i) {
     std::vector<std::filesystem::path> out;
     const auto text = cluster_descriptor();
     if (!text) {
@@ -168,7 +165,7 @@ std::vector<std::filesystem::path> pci_dirs(tt::tt_metal::distributed::MeshDevic
     }
     try {
         const auto bus = parse_map(*text, "chip_to_bus_id");
-        auto it = bus.find(device_ids(device).at(0));
+        auto it = bus.find(device_ids(device).at(i));
         if (it == bus.end()) {
             return out;
         }
@@ -185,6 +182,30 @@ std::vector<std::filesystem::path> pci_dirs(tt::tt_metal::distributed::MeshDevic
         out.clear();
     }
     return out;
+}
+
+// one die's chip (vcore) TDP limit in W from tt-kmd's hwmon power1_max (a static attribute: read once per device,
+// before any kernel; not telemetry polling), or nullopt
+std::optional<double> die_tdp_w(tt::tt_metal::distributed::MeshDevice* device, size_t i) {
+    try {
+        for (const auto& d : pci_dirs(device, i)) {
+            const auto hw = d / "hwmon";
+            if (!std::filesystem::exists(hw)) {
+                continue;
+            }
+            for (const auto& h : std::filesystem::directory_iterator(hw)) {
+                std::ifstream f(h.path() / "power1_max");
+                double v = 0;
+                if (f >> v) {
+                    v /= 1e6;
+                    return v > 0 ? std::optional<double>(v) : std::nullopt;
+                }
+            }
+        }
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 // GLX (2026-11-27): measured Galaxy contour records by chip TDP limit (W), the default for a Galaxy chip with no cache
@@ -212,67 +233,70 @@ bool is_galaxy() {
 
 bool galaxy() { return is_galaxy(); }
 
-// the first die's chip (vcore) TDP limit in W from tt-kmd's hwmon power1_max (read once per device, before any
-// kernel), or nullopt (_clockcal.tdp_limit_w)
+std::vector<std::optional<double>> tdp_limits_w(tt::tt_metal::distributed::MeshDevice* device) {
+    std::vector<std::optional<double>> out;
+    const size_t n = device_ids(device).size();
+    for (size_t i = 0; i < n; ++i) {
+        out.push_back(die_tdp_w(device, i));
+    }
+    return out;
+}
+
+// CAL task 2 (DESIGN §2.48): the lowest cap over the mesh's dies (an SPMD program runs at its slowest die, and a lower
+// cap gives a lower clock at every activity), or nullopt when no die's cap can be read
 std::optional<double> tdp_limit_w(tt::tt_metal::distributed::MeshDevice* device) {
-    try {
-        for (const auto& d : pci_dirs(device)) {
-            const auto hw = d / "hwmon";
-            if (!std::filesystem::exists(hw)) {
-                continue;
-            }
-            for (const auto& h : std::filesystem::directory_iterator(hw)) {
-                std::ifstream f(h.path() / "power1_max");
-                double v = 0;
-                if (f >> v) {
-                    v /= 1e6;
-                    return v > 0 ? std::optional<double>(v) : std::nullopt;
-                }
-            }
+    std::optional<double> m;
+    for (const auto& v : tdp_limits_w(device)) {
+        if (v) {
+            m = m ? std::min(*m, *v) : *v;
         }
-    } catch (const std::exception&) {
+    }
+    return m;
+}
+
+// CAL task 2 (DESIGN §2.48): the contour of a mesh with no cache entry, by its lowest chip TDP cap: the measured record
+// with the largest cap at or below it (75 W: the Galaxy record; 125 W: the QB2 default, nullopt here), else the lowest
+// record. The model does not move a contour with the cap (the first-principles form P = P_idle(f) + c G V(f)^2 does not
+// carry between dies: §2.48), so a cap between records takes the lower one (margin: a lower clock at every activity),
+// and a cap above 125 W takes the 125 W record. nullopt: the default contour (no cap read, or a cap >= 124.5 W).
+std::optional<clk::Contour> default_contour(std::optional<double> tdp) {
+    if (!tdp || *tdp >= 125.0 - 0.5) {
         return std::nullopt;
+    }
+    for (const auto& [cap, rec] : glx_default()) {  // (75 W only: every cap below 124.5 W takes it)
+        (void)cap;
+        auto c = clk::contour_from_record_json(rec);
+        return c.empty() ? std::nullopt : std::optional<clk::Contour>(c);
     }
     return std::nullopt;
 }
 
-// the contour of a die with no cache entry: a Galaxy chip under a cap with a measured record (_clockcal.default_contour)
-std::optional<clk::Contour> default_contour(std::optional<double> tdp) {
-    if (!tdp || !is_galaxy()) {
-        return std::nullopt;
+namespace {
+// the record default_contour picks, said in the log line and amm.clock
+std::string default_src(std::optional<double> tdp) {
+    if (!tdp) {
+        return "the default contour (QB2 die qb2-120-p03t08 at 125 W; no chip TDP limit read)";
     }
-    for (const auto& [cap, rec] : glx_default()) {
-        if (std::abs(cap - *tdp) <= 0.5) {
-            auto c = clk::contour_from_record_json(rec);
-            return c.empty() ? std::nullopt : std::optional<clk::Contour>(c);
-        }
+    if (*tdp >= 125.0 - 0.5) {
+        return *tdp > 125.0 + 0.5 ? "the default contour (QB2 die qb2-120-p03t08 at 125 W: no record above 125 W, a lower "
+                                    "bound on the clock at this cap)"
+                                  : "the default contour (QB2 die qb2-120-p03t08 at 125 W)";
     }
-    return std::nullopt;
+    if (*tdp >= 75.0 - 0.5) {
+        return std::abs(*tdp - 75.0) <= 0.5 ? "the measured Galaxy record (bh-glx-110-a08u02 chip 0 at 75 W)"
+                                           : "the measured Galaxy record (bh-glx-110-a08u02 chip 0 at 75 W: the largest "
+                                             "record at or below the cap, a lower bound on the clock)";
+    }
+    return "the measured Galaxy record (bh-glx-110-a08u02 chip 0 at 75 W: no record below 75 W, it over-states the clock "
+           "at this cap)";
 }
+}  // namespace
 
 std::optional<std::string> firmware_version(tt::tt_metal::distributed::MeshDevice* device) {
-    const auto text = cluster_descriptor();
-    if (!text) {
-        return std::nullopt;
-    }
     try {
-        const auto bus = parse_map(*text, "chip_to_bus_id");
-        auto it = bus.find(device_ids(device).at(0));
-        if (it == bus.end()) {
-            return std::nullopt;
-        }
-        const int b = std::stoi(it->second, nullptr, 0);
         namespace fs = std::filesystem;
-        for (const auto& d : fs::directory_iterator("/sys/bus/pci/devices")) {
-            const std::string bdf = d.path().filename().string();
-            const auto p1 = bdf.find(':'), p2 = bdf.find(':', p1 + 1);
-            if (p1 == std::string::npos || p2 == std::string::npos) {
-                continue;
-            }
-            if (std::stoi(bdf.substr(p1 + 1, p2 - p1 - 1), nullptr, 16) != b) {
-                continue;
-            }
-            const fs::path tt = d.path() / "tenstorrent";
+        for (const auto& d : pci_dirs(device, 0)) {
+            const fs::path tt = d / "tenstorrent";
             if (!fs::exists(tt)) {
                 continue;
             }
@@ -347,103 +371,262 @@ std::optional<double> env_pin() {
 }
 }  // namespace
 
+namespace {
+// CAL task 4 (DESIGN §2.48): one SPMD program is built for every die of a mesh from the first die's tables: the
+// translated worker coordinates (kernel NoC coordinates, multicast rectangles) and the DRAM bank table (bank-id
+// addresses resolve on each die through its own dram_bank_to_noc_xy, but the planner's doors, placements and the
+// fabric's DRAM addresses (X7-3) are die 0's). Every die must have die 0's: else the program would address other cores
+// or doors there (a hang or wrong data, not a price error). Checked once per MeshDevice, before anything is set up.
+std::string xy(const CoreCoord& c) { return "(" + std::to_string(c.x) + ", " + std::to_string(c.y) + ")"; }
+
+struct DieTables {
+    CoreCoord grid;
+    std::vector<CoreCoord> workers;  // translated coordinates of logical (x, y), row-major over the mesh's grid
+    int banks = 0;
+    std::vector<std::vector<CoreCoord>> dram;  // [bank][endpoint]: tt-metal's role-ordered DRAM endpoints
+};
+
+DieTables tables_of(tt::tt_metal::IDevice* d, const CoreCoord& g) {
+    DieTables t;
+    t.grid = d->compute_with_storage_grid_size();
+    for (uint32_t y = 0; y < g.y; ++y) {
+        for (uint32_t x = 0; x < g.x; ++x) {
+            t.workers.push_back(d->worker_core_from_logical_core(CoreCoord{x, y}));
+        }
+    }
+    t.banks = d->num_dram_channels();
+    for (int b = 0; b < t.banks; ++b) {
+        std::vector<CoreCoord> eps;
+        // endpoint 0: the bank's NoC0 worker endpoint, 1: its NoC1 one, 2: the third subchannel (metal_SocDescriptor
+        // dram_bank_endpoint_coords: the relocated table moves them, tt-metal #56272)
+        for (uint32_t e = 0; e < 3; ++e) {
+            eps.push_back(d->virtual_core_from_logical_core(CoreCoord{uint32_t(b), e}, tt::CoreType::DRAM));
+        }
+        t.dram.push_back(eps);
+    }
+    return t;
+}
+}  // namespace
+
+void check_dies(tt::tt_metal::distributed::MeshDevice* device) {
+    std::vector<tt::tt_metal::IDevice*> devs;
+    try {
+        devs = device->get_devices();
+    } catch (const std::exception&) {
+        return;
+    }
+    if (devs.size() < 2) {
+        return;
+    }
+    const auto g = device->compute_with_storage_grid_size();
+    const DieTables t0 = tables_of(devs[0], g);
+    auto fail = [&](size_t i, const std::string& what) {
+        throw std::invalid_argument(
+            "automatmul: die " + std::to_string(i) + " (device id " + std::to_string(devs[i]->id()) +
+            ") of this mesh has a different " + what + " than die 0 (device id " + std::to_string(devs[0]->id()) +
+            "). automatmul builds one program for every die of a mesh from die 0's tables, which would address other "
+            "cores or DRAM doors on that die. Open the dies as separate MeshDevices (submeshes), or use ttnn.matmul / "
+            "ttnn.linear on this mesh");
+    };
+    for (size_t i = 1; i < devs.size(); ++i) {
+        const DieTables t = tables_of(devs[i], g);
+        if (t.grid != t0.grid) {
+            fail(i, "worker grid: " + xy(t.grid) + " vs " + xy(t0.grid));
+        }
+        for (size_t k = 0; k < t0.workers.size(); ++k) {
+            if (t.workers[k] != t0.workers[k]) {
+                const CoreCoord l{uint32_t(k % g.x), uint32_t(k / g.x)};
+                fail(i, "translated worker map: logical " + xy(l) + " is " + xy(t.workers[k]) + " there, " +
+                            xy(t0.workers[k]) + " on die 0");
+            }
+        }
+        if (t.banks != t0.banks) {
+            fail(i, "DRAM bank count: " + std::to_string(t.banks) + " vs " + std::to_string(t0.banks));
+        }
+        for (int b = 0; b < t0.banks; ++b) {
+            for (size_t e = 0; e < t0.dram[b].size(); ++e) {
+                if (t.dram[b][e] != t0.dram[b][e]) {
+                    fail(i, "DRAM bank table (relocated vs pre-relocation endpoints, X7-3): bank " + std::to_string(b) +
+                                " endpoint " + std::to_string(e) + " is " + xy(t.dram[b][e]) + " there, " +
+                                xy(t0.dram[b][e]) + " on die 0");
+                }
+            }
+        }
+    }
+}
+
+namespace {
+// g_die_mu held: the device's model from its entry (CAL: its own contour and pin; the pin covers every die of the mesh)
+void rebuild(Seen& e) {
+    const auto p = e.api_pin ? e.api_pin : e.env_pin;
+    auto m = clk::make_model(e.contour, p ? std::optional<clk::Pin>(clk::Pin{*p, true}) : std::nullopt, e.cid);
+    if (e.slot) {
+        e.slot->set(std::move(m));
+    } else {
+        e.slot = std::make_shared<clk::ModelSlot>(std::move(m));
+    }
+}
+
+std::string who(const Seen& e, const tt::tt_metal::distributed::MeshDevice* d) {
+    return e.key ? *e.key : "mesh " + std::to_string(d->id());
+}
+
+std::string tdp_str(const Seen& e) {
+    if (!e.tdp) {
+        return "not read";
+    }
+    std::ostringstream o;
+    o << *e.tdp << " W";
+    bool differ = false;
+    size_t unread = 0;
+    for (const auto& v : e.tdps) {
+        differ = differ || (v && std::abs(*v - *e.tdp) > 0.5);
+        unread += v ? 0 : 1;
+    }
+    if (differ) {
+        o << " (the lowest over the mesh's dies:";
+        for (const auto& v : e.tdps) {
+            if (v) {
+                o << " " << *v;
+            } else {
+                o << " ?";
+            }
+        }
+        o << " W)";
+    } else if (e.tdps.size() > 1) {
+        o << " (every die" << (unread ? ", " + std::to_string(unread) + " not read" : std::string()) << ")";
+    }
+    return o.str();
+}
+
+// g_die_mu held: the device's contour from its sources, in order: AMM_DIE_CONTOUR, the mesh's cache record (checked
+// against the firmware bundle and the TDP cap), the record for its lowest TDP cap (default_contour)
+void resolve_contour(Seen& e, tt::tt_metal::distributed::MeshDevice* device) {
+    const char* ov = std::getenv("AMM_DIE_CONTOUR");
+    const bool env = ov && *ov;
+    const auto ids = env ? std::nullopt : chip_ids(device);
+    e.key = ids ? std::optional<std::string>(clk::key_of(*ids)) : std::nullopt;
+    const auto fw = e.key ? firmware_version(device) : std::nullopt;
+    e.tdps = tdp_limits_w(device);
+    e.tdp.reset();
+    for (const auto& v : e.tdps) {
+        if (v) {
+            e.tdp = e.tdp ? std::min(*e.tdp, *v) : *v;
+        }
+    }
+    auto c = clk::resolve(e.key, fw, env ? std::nullopt : e.tdp);
+    if (env) {
+        e.src = std::string("AMM_DIE_CONTOUR=") + ov;
+    } else if (c) {
+        e.src = "the mesh's cache record " + clk::cache_path(*e.key);
+    } else {
+        const bool rejected = e.key && std::filesystem::exists(clk::cache_path(*e.key));
+        c = default_contour(e.tdp);
+        e.src = default_src(e.tdp);
+        if (rejected) {
+            e.src += " (cache record " + clk::cache_path(*e.key) +
+                     " not used: unreadable, or measured under another firmware bundle or TDP limit)";
+        }
+    }
+    e.contour = c;
+    e.cid = clk::new_contour_id();
+}
+
+void log_model(const Seen& e, const tt::tt_metal::distributed::MeshDevice* device, const std::string& why) {
+    if (e.api_pin) {
+        log_info(tt::LogOp, "automatmul: device {} clock: pinned at {} MHz (amm.set_clock{}); chip TDP limit {}", who(e, device),
+                 mhz_str(*e.api_pin), why, tdp_str(e));
+    } else if (e.env_pin) {
+        log_info(tt::LogOp,
+                 "automatmul: device {} clock: pinned at {} MHz (AMM_AICLK_MHZ{}; the contour, {}, is not used); chip TDP "
+                 "limit {}",
+                 who(e, device), mhz_str(*e.env_pin), why, e.src, tdp_str(e));
+    } else {
+        log_info(tt::LogOp, "automatmul: device {} clock: {}{}; chip TDP limit {}", who(e, device), e.src, why, tdp_str(e));
+    }
+}
+
+// g_die_mu held: the entry of device, or end() (a freed MeshDevice's address reused by a new one is not its entry)
+std::map<const tt::tt_metal::distributed::MeshDevice*, Seen>::iterator find_seen(
+    tt::tt_metal::distributed::MeshDevice* device) {
+    auto it = g_seen.find(device);
+    if (it != g_seen.end() && it->second.mesh_id != device->id()) {
+        g_seen.erase(it);
+        return g_seen.end();
+    }
+    return it;
+}
+}  // namespace
+
 std::pair<std::optional<std::string>, bool> new_device(tt::tt_metal::distributed::MeshDevice* device, uint32_t store_kb) {
-    bool installed = false;
     std::pair<std::optional<std::string>, bool> out;
     {
         std::lock_guard<std::mutex> lock(g_die_mu);
-        auto it = g_seen.find(device);
+        auto it = find_seen(device);
         if (it == g_seen.end()) {
-            check_supported(device);  // USE: refused before anything is set up on the device
+            check_supported(device);      // USE: refused before anything is set up on the device
+            check_dies(device);           // CAL task 4: every die has die 0's worker map and DRAM bank table
             const auto epin = env_pin();  // CLK: a bad AMM_AICLK_MHZ is refused before anything is set up
-            const char* ov = std::getenv("AMM_DIE_CONTOUR");
-            const auto ids = (ov && *ov) ? std::nullopt : chip_ids(device);
-            std::optional<std::string> key;
-            if (ids) {
-                key = clk::key_of(*ids);
-            }
-            const auto fw = key ? firmware_version(device) : std::nullopt;
-            const auto tdp = (ov && *ov) ? std::nullopt : tdp_limit_w(device);
-            auto c = clk::resolve(key, fw, tdp);
-            // DROPIN_AUDIT 17: the contour's source, said once per device below
-            std::string src;
-            if (ov && *ov) {
-                src = std::string("AMM_DIE_CONTOUR=") + ov;
-            } else if (c) {
-                src = "the die's cache record " + clk::cache_path(*key);
-            } else {
-                const bool rejected = key && std::filesystem::exists(clk::cache_path(*key));
-                c = default_contour(tdp);  // GLX: a Galaxy chip's site cap
-                src = c ? "the measured Galaxy default for its TDP" : "the default contour (die qb2-120-p03t08)";
-                if (rejected) {
-                    src += " (cache record " + clk::cache_path(*key) +
-                           " not used: unreadable, or measured under another firmware bundle or TDP limit)";
-                }
-            }
-            it = g_seen.emplace(device, Seen{key, c, std::nullopt, epin}).first;
-            const std::string who = key ? *key : "mesh " + std::to_string(device->id());
-            std::ostringstream tdps;
-            if (tdp) {
-                tdps << *tdp << " W";
-            } else {
-                tdps << "not read";
-            }
-            if (epin) {
-                log_info(tt::LogOp, "automatmul: device {} clock: pinned at {} MHz (AMM_AICLK_MHZ; the contour, {}, is not used); chip TDP limit {}",
-                         who, mhz_str(*epin), src, tdps.str());
-            } else {
-                log_info(tt::LogOp, "automatmul: device {} clock: {}; chip TDP limit {}", who, src, tdps.str());
-            }
+            Seen e;
+            e.mesh_id = device->id();
+            e.env_pin = epin;
+            resolve_contour(e, device);
+            rebuild(e);
+            log_model(e, device, "");
             const char* wl = std::getenv("AMM_GLX_WLAT");
             if (is_galaxy() && !(wl && std::string(wl) == "0")) {
                 // GLX: the BANDS first fill's door wait at busy fraction 1 (DESIGN.md 2.21; AMM_GLX_WLAT=0: off)
                 prim::cost::set_wlat_start(true);
             }
-            std::vector<clk::Contour> cs;
-            for (const auto& [d, kc] : g_seen) {
-                if (kc.contour) {
-                    cs.push_back(*kc.contour);
-                }
-            }
-            clk::apply(cs);
-            update_pin();  // CLK: the new device's pin (or its absence) joins the process's
-            installed = true;
+            // CAL (DESIGN §2.48): no process-wide contour and no plan-cache clear: the new device's model is its own,
+            // and every other device's plans stay as they were
+            it = g_seen.emplace(device, std::move(e)).first;
         }
         out = {it->second.key, it->second.contour.has_value()};
-    }
-    if (installed) {  // a contour installed for a new die changes later plans: no cached call plan survives it
-        bump_generation();
-        clear_plans();
     }
     prim::argtab::Store::of(device).reserve(store_kb);
     return out;
 }
 
+std::shared_ptr<clk::ModelSlot> model_slot(tt::tt_metal::distributed::MeshDevice* device) {
+    {
+        std::lock_guard<std::mutex> lock(g_die_mu);
+        auto it = find_seen(device);
+        if (it != g_seen.end()) {
+            return it->second.slot;
+        }
+    }
+    new_device(device);
+    std::lock_guard<std::mutex> lock(g_die_mu);
+    return g_seen.at(device).slot;
+}
+
+clk::ModelPtr model_of(tt::tt_metal::distributed::MeshDevice* device) {
+    return device ? model_slot(device)->get() : nullptr;
+}
+
 void set_clock(tt::tt_metal::distributed::MeshDevice* device, std::optional<double> mhz) {
     const std::optional<double> g = mhz ? std::optional<double>(pin_ghz(*mhz, "set_clock")) : std::nullopt;
     new_device(device);  // the device's contour and its AMM_AICLK_MHZ first (logged once there)
-    {
-        std::lock_guard<std::mutex> lock(g_die_mu);
-        auto& e = g_seen.at(device);
-        e.api_pin = g;
-        // the pin is in the plan-cache keys (native_matmul Key, ccl call_key): plans of the new pin are derived on their
-        // next call, and those of an earlier pin stay cached for a switch back (no new generation)
-        update_pin();
-        if (g) {
-            log_info(tt::LogOp, "automatmul: device {} clock: pinned at {} MHz (amm.set_clock)", (e.key ? *e.key : "mesh " + std::to_string(device->id())),
-                     mhz_str(*g));
-        } else if (e.env_pin) {
-            log_info(tt::LogOp, "automatmul: device {} clock: amm.set_clock pin cleared; pinned at {} MHz (AMM_AICLK_MHZ)",
-                     (e.key ? *e.key : "mesh " + std::to_string(device->id())), mhz_str(*e.env_pin));
-        } else {
-            log_info(tt::LogOp, "automatmul: device {} clock: amm.set_clock pin cleared; the contour", (e.key ? *e.key : "mesh " + std::to_string(device->id())));
-        }
+    std::lock_guard<std::mutex> lock(g_die_mu);
+    auto& e = g_seen.at(device);
+    e.api_pin = g;
+    // CAL: this device's model only. The pin is in the plan-cache keys (native_matmul Key, ccl call_key): plans of the
+    // new pin are derived on their next call, and those of an earlier pin stay cached for a switch back
+    rebuild(e);
+    if (g) {
+        log_info(tt::LogOp, "automatmul: device {} clock: pinned at {} MHz (amm.set_clock)", who(e, device), mhz_str(*g));
+    } else if (e.env_pin) {
+        log_info(tt::LogOp, "automatmul: device {} clock: amm.set_clock pin cleared; pinned at {} MHz (AMM_AICLK_MHZ)",
+                 who(e, device), mhz_str(*e.env_pin));
+    } else {
+        log_info(tt::LogOp, "automatmul: device {} clock: amm.set_clock pin cleared; {}", who(e, device), e.src);
     }
 }
 
 std::optional<std::pair<double, std::string>> clock_pin(tt::tt_metal::distributed::MeshDevice* device) {
     std::lock_guard<std::mutex> lock(g_die_mu);
-    auto it = g_seen.find(device);
+    auto it = find_seen(device);
     if (it == g_seen.end()) {
         return std::nullopt;
     }
@@ -454,6 +637,47 @@ std::optional<std::pair<double, std::string>> clock_pin(tt::tt_metal::distribute
         return std::make_pair(*it->second.env_pin * 1e3, std::string("AMM_AICLK_MHZ"));
     }
     return std::nullopt;
+}
+
+ClockInfo clock_info(tt::tt_metal::distributed::MeshDevice* device) {
+    new_device(device);
+    std::lock_guard<std::mutex> lock(g_die_mu);
+    const auto& e = g_seen.at(device);
+    ClockInfo c;
+    const auto p = e.api_pin ? e.api_pin : e.env_pin;
+    if (p) {
+        c.pin_mhz = *p * 1e3;
+    }
+    c.source = e.api_pin ? "amm.set_clock" : (e.env_pin ? "AMM_AICLK_MHZ" : "contour");
+    c.contour = e.src;
+    c.measured = e.contour.has_value();
+    c.tdp_w = e.tdp;
+    c.tdps_w = e.tdps;
+    c.key = e.key;
+    c.contour_id = e.cid;
+    return c;
+}
+
+void install_contour(tt::tt_metal::distributed::MeshDevice* device, const std::optional<std::string>& key,
+                     const clk::Contour& c, const std::string& src) {
+    new_device(device);
+    std::lock_guard<std::mutex> lock(g_die_mu);
+    auto& e = g_seen.at(device);
+    e.key = key ? key : e.key;
+    e.contour = c;
+    e.src = src;
+    e.cid = clk::new_contour_id();  // a new contour: its plans are new (the contour id is in the plan-cache keys)
+    rebuild(e);
+    log_model(e, device, "");
+}
+
+void reload_contour(tt::tt_metal::distributed::MeshDevice* device) {
+    new_device(device);
+    std::lock_guard<std::mutex> lock(g_die_mu);
+    auto& e = g_seen.at(device);
+    resolve_contour(e, device);
+    rebuild(e);
+    log_model(e, device, "");
 }
 
 }  // namespace ttnn::experimental::automatmul

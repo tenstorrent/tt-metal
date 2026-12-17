@@ -32,6 +32,8 @@
 #include <optional>
 #include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -50,15 +52,16 @@ inline constexpr double F_CENSOR = 0.02;  // a probe point within 2 % of F_MIN i
 
 // CLK (DESIGN §2.47): a pinned AICLK. A model run with the clock forced (e.g. tt_umd arc_msg 0x33, prefill) runs at
 // that clock whatever its activity: the clock is flat, not the TDP contour. all: every die in use is pinned (clock()
-// returns f); else the slowest die sets the time (as merge_min): min(f, the contour's clock). Process-wide, as the
-// contour; set by the op (die_contour.cpp: amm.set_clock per device, else AMM_AICLK_MHZ). set_pin bumps
-// contour_generation, so curve_cached re-derives.
+// returns f); else the slowest die sets the time (as merge_min): min(f, the contour's clock). CAL (§2.48): per
+// MeshDevice, in its Model (die_contour.cpp: amm.set_clock, else AMM_AICLK_MHZ; the whole mesh, so all is true there);
+// set_pin sets the process default model's (outside any ModelScope). A new model has a new generation, so curve_cached
+// re-derives.
 struct Pin {
     double f = 0.0;  // GHz, F_MIN <= f <= F_MAX
     bool all = true;
 };
 void set_pin(std::optional<Pin> p);
-std::optional<Pin> pin();
+std::optional<Pin> pin();  // the pin of the model in use (model())
 // the pinned clock when every die in use is pinned (the clock is that constant), else nullopt
 std::optional<double> flat_pin();
 // the clock a price without a clock solve takes (plan_batched / plan_sparse): the pinned clock, else F_MAX (a pinned
@@ -69,12 +72,62 @@ using Point = std::pair<double, double>;  // (AICLK GHz, G busy core-cycles / s)
 using Key = std::pair<std::string, std::string>;  // (dtype "bf16" | "bf8" | "bf4", fidelity)
 using Contour = std::map<Key, std::vector<Point>>;
 
+// CAL (DESIGN §2.48): the clock model of one MeshDevice. Every planning entry with a device (native_matmul, mlp, the
+// collectives, plan_info) runs under a ModelScope of its device's model, so a plan depends only on its own device's
+// contour and pin: opening another device, or a submesh, never changes it. Outside any scope (offline tools, tests
+// without a device) the functions here read the process default model: the default contour, no pin, changed only by
+// use_contour / reset_contour / apply / set_pin.
+struct Model {
+    Contour contour;         // the default contour overlaid with the device's own (cache record, Galaxy record)
+    std::optional<Pin> pin;  // the device's pinned clock (amm.set_clock, AMM_AICLK_MHZ): every die of the mesh
+    uint64_t cid = 0;        // the contour's identity: changes when the device's contour does (plan-cache keys)
+    uint64_t gen = 0;        // unique per model (curve_cached)
+};
+using ModelPtr = std::shared_ptr<const Model>;
+// own: the device's contour (nullopt: the default); cid: new_contour_id() when own changes, else the old model's
+ModelPtr make_model(const std::optional<Contour>& own, std::optional<Pin> pin, uint64_t cid);
+uint64_t new_contour_id();
+// one device's current model, shared by the device's weight layouts (WeightLayout::clock): set_clock / calibrate
+// replace the model in place
+class ModelSlot {
+public:
+    explicit ModelSlot(ModelPtr m) : m_(std::move(m)) {}
+    ModelPtr get() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return m_;
+    }
+    void set(ModelPtr m) {
+        std::lock_guard<std::mutex> lock(mu_);
+        m_ = std::move(m);
+    }
+
+private:
+    mutable std::mutex mu_;
+    ModelPtr m_;
+};
+// the model the clock functions read on this thread: the innermost ModelScope's, else the process default
+const Model& model();
+ModelPtr model_ptr();  // the same, owned
+class ModelScope {
+public:
+    explicit ModelScope(ModelPtr m);  // nullptr: no change (the enclosing model stays)
+    ~ModelScope();
+    ModelScope(const ModelScope&) = delete;
+    ModelScope& operator=(const ModelScope&) = delete;
+
+private:
+    ModelPtr m_;
+    const Model* prev_ = nullptr;
+    bool set_ = false;
+};
+
 // {(dtype, fid): ((cores, TFLOPS), ...)} and cycles per tile pair -> contour (_cost2d.contour_from_probe)
 // G = TFLOPS x 1e3 x cycles per pair / 65536 (a 32x32x32 tile pair is 65536 flops); f = G / cores (each core busy).
 Contour contour_from_probe(
     const std::map<Key, std::vector<std::pair<int, double>>>& tflops, const std::map<Key, double>& cyc);
 const Contour& tdp_p03t08();
-// the contour in use (process-wide, as _cost2d.TDP); use_contour merges a die's points over it
+// the contour of the model in use (CAL: the ModelScope's device's, else the process default); use_contour merges a
+// die's points over the default's
 const Contour& tdp();
 void use_contour(const Contour& c);
 void reset_contour();  // back to tdp_p03t08()
@@ -117,7 +170,8 @@ std::optional<Contour> resolve(const std::optional<std::string>& key, const std:
                                std::optional<double> tdp = std::nullopt);
 // Pointwise minimum over dies: the slowest die sets an SPMD program's time. DESIGN §2.10 "Mesh".
 Contour merge_min(const std::vector<Contour>& contours);
-// the default contour overlaid with the pointwise minimum of the given per-device contours (_clockcal.apply)
+// the process default model's contour: the default overlaid with the pointwise minimum of the given contours
+// (_clockcal.apply; CAL: offline tools only, the op keeps one model per MeshDevice)
 void apply(const std::vector<Contour>& contours);
 
 // PSF step 4 (DESIGN.md 2.36): the contour of one (dtype, fid, dst16) as linear pieces f = a + b G on [g0, g1],
@@ -142,8 +196,8 @@ struct Curve {
     }
 };
 Curve curve(const std::string& dtype, const std::string& fid, bool dst16 = false);
-// the same, kept per thread until the contour in use changes (contour_generation: bumped by use_contour / reset /
-// apply); the reference is valid until the next call
+// the same, kept per thread until the model in use changes (contour_generation: the model's generation, unique per
+// model); the reference is valid until the next call
 const Curve& curve_cached(const std::string& dtype, const std::string& fid, bool dst16 = false);
 uint64_t contour_generation();
 

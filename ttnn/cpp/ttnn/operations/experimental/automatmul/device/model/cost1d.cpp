@@ -3334,8 +3334,10 @@ void par_for(size_t count, unsigned n, F&& body) {
     std::exception_ptr err;
     std::mutex mu;
     const bool fab = fabric_bit();  // FAB: the caller's fabric bit (thread-local) on every worker
+    const auto mdl = clk::model_ptr();  // CAL: the caller's clock model (thread-local) on every worker
     auto wk = [&] {
         const FabricScope fab_scope(fab);
+        const clk::ModelScope clk_scope(mdl);
         for (;;) {
             const size_t j = nx.fetch_add(1);
             if (j >= count) {

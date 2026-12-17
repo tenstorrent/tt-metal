@@ -59,7 +59,8 @@ if _N is not None and _debug._CUR:
 
 __all__ = ["prepare_weight", "matmul", "linear", "AutoMatmulWeight", "input_tile_height", "prepare_mlp", "mlp",
            "MLPWeight", "prepare_ag_weight", "prepare_rs_weight", "all_gather_matmul", "matmul_reduce_scatter",
-           "CollectiveWeight", "warmup", "reserve", "release", "stats", "last_info", "set_clock", "clock"]
+           "CollectiveWeight", "warmup", "reserve", "release", "stats", "last_info", "set_clock", "clock",
+           "calibrate"]
 
 KDIR = os.environ.get("AMM_KERNEL_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 _DTYPES = (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b)
@@ -958,16 +959,36 @@ def set_clock(device, mhz):
     pin. For a model run with the clock forced (e.g. prefill under tt_umd's arc_msg 0x33): the planner prices every
     candidate at that clock instead of the TDP contour's (DESIGN.md §2.47). Precedence: this call, then the
     AMM_AICLK_MHZ environment variable (read when the device is first seen), then the contour. Plans re-derive (the pin
-    is part of the plan-cache key). It does not change the device's clock."""
+    is part of the plan-cache key). CAL (§2.48): this device's plans only (every die of the mesh), never another
+    device's. It does not change the device's clock."""
     _op().automatmul_set_clock(device, None if mhz is None else float(mhz))
 
 
 def clock(device):
-    """CLK: the clock the planner uses for this device: {"pin_mhz": MHz or None, "source": "amm.set_clock" |
-    "AMM_AICLK_MHZ" | "contour", "model_pin_mhz": the process model's pin (the lowest over the devices seen),
-    "model_all_pinned": every seen device pinned (else the pin caps the contour: the slowest die)}."""
+    """CLK / CAL: the clock model the planner uses for this device (each MeshDevice has its own, DESIGN.md §2.48):
+    {"pin_mhz": MHz or None, "source": "amm.set_clock" | "AMM_AICLK_MHZ" | "contour", "contour": where the contour came
+    from (AMM_DIE_CONTOUR, the mesh's cache record, or the measured record for its TDP cap), "measured": a measured
+    contour (not the 125 W default), "tdp_w": the lowest chip TDP cap over the mesh's dies (W, hwmon power1_max; None
+    if not read), "tdps_w": every die's, "key": the cache key (the dies' chip ids), "contour_id",
+    "model_pin_mhz" / "model_all_pinned": as pin_mhz (kept from CLK)}."""
     _op().automatmul_new_device(device)
     return dict(_op().automatmul_clock(device))
+
+
+def calibrate(device, *, precisions=None, cores=None, write=True, install=True, verbose=False):
+    """CAL (DESIGN.md §2.48): measure this device's TDP contour (AICLK against activity, per precision) with
+    automatmul's own L1-resident compute probe, telemetry-free, and write it to the mesh's cache record
+    (~/.cache/automatmul/contour_<chip ids>.json, or AMM_CACHE_DIR), which later processes read for this mesh (checked
+    against the firmware bundle and the TDP cap). install=True also prices this device's later plans on it (no other
+    device's). Opt-in and never run on its own: run it with the device otherwise idle (~1 s per point on a QB2, ~4 s on
+    a Galaxy chip; 12 precisions x up to 9 core counts by default). precisions: [(dtype, fidelity)], dtype "bf16" |
+    "bf8" | "bf4", fidelity "LoFi" | "HiFi2" | "HiFi4" (+ "|d16" for the bf16-Dst probe); cores: a subset of
+    16, 32, 55, 66, 77, 88, 99, 110, 120. A later call merges its precisions into the record. -> the record (dict)."""
+    import json
+
+    rec = _op().automatmul_calibrate(device, KDIR, [tuple(p) for p in (precisions or [])], list(cores or []),
+                                     bool(write), True, bool(install), 2.0, bool(verbose))
+    return json.loads(rec)
 
 
 # ------------------------------------------------------------------------------------------------ fused decode MLP
