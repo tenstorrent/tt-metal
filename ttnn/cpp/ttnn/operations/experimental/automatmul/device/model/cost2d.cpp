@@ -5359,7 +5359,88 @@ static double batched_period(double span_cyc, double fk, uint32_t cores, uint32_
 
 struct L1Links {
     double rd = 0.0, wr = 0.0, all = 0.0;  // the busiest link: the reads alone, the output writes alone, both
+    double wh = -1.0;  // L1SAT: the wormhole occupancy bound of every stream together (cycles; l1_wormhole), lazily
+    struct Flow {
+        int noc, sx, sy, dx, dy, fl;
+        double c;
+    };
+    std::vector<Flow> flows;  // L1SAT: every (noc, source, destination, packet flits) with its packets
 };
+// L1SAT (DESIGN 2.43 L1SAT): the response VC buffer of a router input, in flits. Spec: ttsim-private noc_perf.h (16
+// flits per VC, as ttsim models the RTL; noc.hpp REQ_VC_BUF, N10 P16's request plateau of 16).
+constexpr int RESP_VC_BUF_FLITS = 16;
+// L1SAT: the wormhole occupancy bound of a set of packet flows on the die's two NoCs (replaces the fitted L1_SAT).
+// Wormhole switching: a packet of F flits that waits at a router holds every link its worm spans, ceil(F / buf) links
+// upstream of the wait (each router input buffers buf flits per VC); so a link is busy for each packet's flits plus the
+// waits at the next ceil(F / buf) links of that packet's route (the ejection port included). A wait at link k is the
+// M/D/1 residual of the packets that use k: rho_k / (1 - rho_k) x (k's mean packet flits) / 2, rho_k = k's occupancy /
+// T. The program can be no shorter than its busiest link's occupancy: T = max_l occ_l(T), the fixed point from the
+// plain link load up. flows: (noc, src, dst, flits) -> packets. Offline (DESIGN 2.43 L1SAT): within 0.68-0.80 of the
+// measured span on the 13 probe points of 286127 / 289046 / 289292 that bind on the links, ranking them as measured
+// except the in-flight term (ibw 8, 0.86-0.92).
+static double l1_wormhole(const std::vector<L1Links::Flow>& flows) {
+    constexpr int NX = noc::GX, NY = noc::GY;
+    auto lid = [](int nc, int kind, int x, int y) { return ((nc * 4 + kind) * NY + y) * NX + x; };
+    const size_t NL = size_t(2 * 4 * NX * NY);
+    std::vector<int> pl;           // every flow's links, concatenated
+    std::vector<size_t> po{0};     // per flow: its first link in pl
+    std::vector<double> pc, pf;    // per flow: packets, flits per packet
+    std::vector<double> load(NL, 0.0), npk(NL, 0.0);
+    pl.reserve(flows.size() * 16);
+    for (const auto& fw : flows) {
+        const int nc = fw.noc, sx = fw.sx, sy = fw.sy, dx = fw.dx, dy = fw.dy, fl = fw.fl;
+        const double c = fw.c;
+        int x = sx, y = sy;
+        pl.push_back(lid(nc, 2, x, y));
+        if (nc == 0) {
+            while (x != dx) { pl.push_back(lid(0, 0, x, y)); x = (x + 1) % NX; }
+            while (y != dy) { pl.push_back(lid(0, 1, x, y)); y = (y + 1) % NY; }
+        } else {
+            while (y != dy) { pl.push_back(lid(1, 1, x, y)); y = (y + NY - 1) % NY; }
+            while (x != dx) { pl.push_back(lid(1, 0, x, y)); x = (x + NX - 1) % NX; }
+        }
+        pl.push_back(lid(nc, 3, x, y));
+        for (size_t j = po.back(); j < pl.size(); ++j) {
+            load[size_t(pl[j])] += c * fl;
+            npk[size_t(pl[j])] += c;
+        }
+        po.push_back(pl.size());
+        pc.push_back(c);
+        pf.push_back(double(fl));
+    }
+    double T = *std::max_element(load.begin(), load.end());
+    if (T <= 0.0) {
+        return 0.0;
+    }
+    std::vector<double> occ(NL), w(NL);
+    for (int it = 0; it < 40; ++it) {
+        for (size_t l = 0; l < NL; ++l) {
+            const double rho = std::min(0.98, load[l] / T);
+            w[l] = npk[l] > 0.0 ? rho / (1.0 - rho) * (load[l] / npk[l]) / 2.0 : 0.0;
+        }
+        std::fill(occ.begin(), occ.end(), 0.0);
+        for (size_t f = 0; f + 1 < po.size(); ++f) {
+            const size_t a = po[f], e = po[f + 1];
+            const size_t span = size_t((int64_t(pf[f]) + RESP_VC_BUF_FLITS - 1) / RESP_VC_BUF_FLITS);
+            // the waits of the next span links, a sliding window from the route's end back
+            double win = 0.0;
+            for (size_t j = e; j-- > a;) {
+                occ[size_t(pl[j])] += pc[f] * (pf[f] + win);
+                win += w[size_t(pl[j])];
+                if (j + span < e) {
+                    win -= w[size_t(pl[j + span])];
+                }
+            }
+        }
+        const double Tn = *std::max_element(occ.begin(), occ.end());
+        if (std::abs(Tn - T) < 2e-3 * T) {  // (0.2 %: well inside the bound's own accuracy)
+            T = Tn;
+            break;
+        }
+        T = 0.5 * T + 0.5 * Tn;
+    }
+    return T;
+}
 static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t Nt, int64_t B, int64_t pcn, int64_t G,
                      int64_t ibw, bool w_l1i, bool in_l1i, bool out_l1i, bool split, bool trb, double w_tb, double atb,
                      double ocb, int n0, bool on_shards, int64_t gy = 0, bool diag = false, bool strd = false) {
@@ -5385,6 +5466,13 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
     auto at = [&](int noc, int kind, int x, int y) -> double& {
         return (*cur)[size_t(((noc * 4 + kind) * NY + y) * NX + x)];
     };
+    // L1SAT: packets per (stream class: weight / activation / output, NoC, source node, destination node); the routes
+    // are walked once per distinct flow below
+    constexpr int NXY = NX * NY;
+    static thread_local std::vector<double> cnt;  // (all zero between calls: the touched entries are reset below)
+    cnt.resize(size_t(3 * 2 * NXY * NXY), 0.0);
+    std::vector<uint32_t> touched;
+    int cls = 0;
     auto xy = [&](int64_t core) { return std::pair<int, int>{px[size_t(core % gx)], int(core / gx) + 2}; };
     const int n1 = 1 - n0;
     const auto* shc = (on_shards && kw.l1_cores && !kw.l1_cores->empty()) ? kw.l1_cores : nullptr;
@@ -5403,7 +5491,18 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
         }
         return xy(i);
     };
-    auto add = [&](int noc, std::pair<int, int> a, std::pair<int, int> b, double fl) {
+    const double fw = double(noc::flits(w_tb)), fa = double(noc::flits(atb)), fo = double(noc::wr_flits(ocb));
+    const bool same_wa = fw == fa;
+    auto add = [&](int noc, std::pair<int, int> a, std::pair<int, int> b, double) {
+        // (a weight and an activation page on one route with equal flits are one flow: class 0)
+        const int ck = (cls == 1 && same_wa) ? 0 : cls;
+        const size_t ci = size_t(((ck * 2 + noc) * NXY + a.second * NX + a.first) * NXY + b.second * NX + b.first);
+        if (cnt[ci] == 0.0) {
+            touched.push_back(uint32_t(ci));
+        }
+        cnt[ci] += 1.0;
+    };
+    auto walk = [&](int noc, std::pair<int, int> a, std::pair<int, int> b, double fl) {
         auto [x, y] = a;
         at(noc, 2, x, y) += fl;
         if (noc == 0) {
@@ -5415,7 +5514,6 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
         }
         at(noc, 3, x, y) += fl;
     };
-    const double fw = double(noc::flits(w_tb)), fa = double(noc::flits(atb)), fo = double(noc::wr_flits(ocb));
     for (int64_t i = 0; i < s * G; ++i) {
         const int64_t x = i % s, g = i / s;
         const auto me = at_core(i);
@@ -5428,6 +5526,7 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
                         // PV: a weight sharded by whole batches serves batch b from its shard core (WeightLayout::
                         // l1_shard_cores[b / l1_bps]); interleaved: page p's bank
                         const bool shw = !kw.l1wil && kw.l1bps && kw.l1_cores && size_t(b / kw.l1bps) < kw.l1_cores->size();
+                        cls = 0;
                         if (shw) {
                             const auto& c = (*kw.l1_cores)[size_t(b / kw.l1bps)];
                             add(noc, {px[size_t(c.first) % px.size()], int(c.second) + 2}, me, fw);
@@ -5438,22 +5537,32 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
                 }
             }
             if (in_l1i) {
+                cls = 1;
                 for (int64_t r = 0; r < Mt * Kt; ++r) {
                     add(n0, xy(bank[size_t((b * Mt * Kt + r) % nbk)]), me, fa);
                 }
             }
             if (out_l1i) {
-                cur = &lw;
+                cls = 2;
                 for (int64_t m = 0; m < Mt; ++m) {
                     for (int64_t n = x * pcn; n < (x + 1) * pcn; ++n) {
                         add(n1, me, xy(bank[size_t(((b * Mt + m) * Nt + n) % nbk)]), fo);
                     }
                 }
-                cur = &ld;
             }
         }
     }
     L1Links r;
+    const double fcls[3] = {fw, fa, fo};
+    std::sort(touched.begin(), touched.end());  // (the order of the flows: deterministic, as the dense scan)
+    for (const uint32_t ti : touched) {
+        const size_t i = ti;
+        const int d = int(i % NXY), sn = int((i / NXY) % NXY), nc = int((i / NXY / NXY) % 2), k = int(i / NXY / NXY / 2);
+        cur = k == 2 ? &lw : &ld;
+        walk(nc, {sn % NX, sn / NX}, {d % NX, d / NX}, cnt[i] * fcls[k]);
+        r.flows.push_back({nc, sn % NX, sn / NX, d % NX, d / NX, int(fcls[k]), cnt[i]});
+        cnt[i] = 0.0;
+    }
     for (size_t i = 0; i < ld.size(); ++i) {
         r.rd = std::max(r.rd, ld[i]);
         r.wr = std::max(r.wr, lw[i]);
@@ -5622,9 +5731,12 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         const double serve = v_in ? 0.0
                                                   : lat + double(B) * Kt * Nt / double(std::max<uint32_t>(1, kw.l1b)) *
                                                               (double(noc::T_SVC_L1) + fw) + tail;
-                        double tc = std::max({core, dram_c, sat, serve});
+                        double tc = std::max({core, dram_c, serve});
+                        (void)sat;
                         if (!best || batched_period(tc, fk, uint32_t(cores), 4) < best->first * (1 - TIE)) {
-                            const auto key = std::make_tuple(pcn, G, v_split ? ibw : 0, v_split, v_in, v_n0, v_dg, v_st);
+                            // (SPLIT's odd tiles, (k mod ibw) pcn + n odd, depend on ibw only when pcn and ibw are both odd)
+                            const auto key = std::make_tuple(pcn, G, (v_split && pcn % 2 && ibw % 2) ? ibw : 0, v_split, v_in,
+                                                             v_n0, v_dg, v_st);
                             auto it = link_cache.find(key);
                             if (it == link_cache.end()) {
                                 // (PV: a batch-sharded weight read by TT2 / SPLIT is routed from its shard cores)
@@ -5640,22 +5752,37 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             // the last block under it: two slots), the last block's compute, then a write phase (its
                             // share of the writes' busiest link): the in1 RISC writes the batch before it reads the
                             // next one, so the two phases do not overlap
-                            const L1Links& lk = it->second;
+                            L1Links& lk = it->second;
                             const double ph = lat + double(q) * (std::max(lk.rd / double(q), double(nb - 1) * comp) +
                                                                  comp + rl + lk.wr / double(q));
                             tc = std::max(tc, ph);
+                            // L1SAT: the streams' wormhole occupancy (l1_wormhole), the first read's latency ahead of
+                            // it and the last block's compute after it (it replaces the fitted L1_SAT stream rate)
+                            // (lazily: only while it can still win; the plain link load is its floor)
+                            if (lk.wh < 0.0 && (!best || batched_period(std::max(tc, lat + lk.all + comp), fk,
+                                                                        uint32_t(cores), 4) < best->first * (1 - TIE))) {
+                                lk.wh = l1_wormhole(lk.flows);
+                            }
+                            tc = std::max(tc, lat + std::max(lk.wh, lk.all) + comp);
                         }
                         return batched_period(tc, fk, uint32_t(cores), 4);  // in0, in1, out, partials
                     };
                     // NWT-3: an L1 weight is priced per variant (BL1_*): AMM_BL1 forces one; else every variant its
                     // layout admits (INPLACE only for a batch-sharded weight on its shard cores). A DRAM weight keeps
                     // its price and variant 0 (its paths are not touched).
-                    uint32_t vs[4] = {bl1, 0, 0, 0};
+                    uint32_t vs[8] = {bl1, 0, 0, 0, 0, 0, 0, 0};
                     int nv = 1;
                     if (kw.l1b && f_bl1 < 0) {
                         if (kw.l1bps && pcn == int64_t(Nt) && q == int64_t(kw.l1bps)) {
                             vs[0] = BL1_INPLACE | BL1_WFLUSH;
                             nv = 1;
+                        } else if (kw.l1bps && !kw.l1wil && int64_t(B) % int64_t(kw.l1bps) == 0 &&
+                                   int64_t(B) / int64_t(kw.l1bps) <= ncores) {
+                            // L1SAT: a batch-sharded weight is read in place (INPLACE) wherever that runs; reading it
+                            // from its shard cores over the NoC measured 1.4-4.5x tt-metal (PV round 1, exabox 288959:
+                            // pcn 1 on 32 cores 4.15 / 6.29 us vs 2.92) by a mechanism neither the links nor the
+                            // wormhole bound price (L1SAT, DESIGN 2.43): not a candidate then
+                            continue;
                         } else {
                             // (no read-ahead pipe for an L1 weight: two blocks in flight per core measured 1.52x slower
                             // than one on B384, 59.2 vs 38.9 us, 286127; tt-metal's two-slot read instead)
@@ -5668,6 +5795,13 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             vs[nv + i] = vs[i] | BL1_N0;
                         }
                         nv *= 2;
+                        // L1SAT: the weight-reading variants also on strided cores (BL1_STRIDE), priced by their routes
+                        if (!(vs[0] & BL1_INPLACE)) {
+                            for (int i = 0; i < nv; ++i) {
+                                vs[nv + i] = vs[i] | BL1_STRIDE;
+                            }
+                            nv *= 2;
+                        }
                     }
                     for (int vi = 0; vi < nv; ++vi) {
                     const uint32_t v = vs[vi];
