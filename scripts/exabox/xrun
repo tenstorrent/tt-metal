@@ -13,6 +13,7 @@
 #   anywhere else (IRD container, a dev box, a device node, inside a job): runs ./build_metal.sh /
 #       scripts/run_safe_pytest.sh / the command directly, with nothing from env.sh.
 # Overrides: XRUN_MODE=login|local   XRUN_DRY_RUN=1 (print, do not run)   NODE_JOB=<jobid>
+#            XRUN_PREFERRED_HOST_PREFIX (check matching hosts for a free region first, then all others)
 #            XRUN_BUILDER=node (default: build on the reserved node, XRUN_NODE_JOBS jobs, default 24)
 #                       | buildnode (a build node: tt-sbatch if installed, else build_tt_metal.sbatch) | sbatch (plain
 #                       build_tt_metal.sbatch on a build node); see env.sh. Never on the login node.
@@ -65,8 +66,15 @@ pick_region() {
     n=${#avail[@]}
     if [ "$n" -gt 0 ]; then
       start=$(( $$ % n ))
+      # Rotate within each class. Never wait for a preferred host when another eligible region is free.
+      local prefix="${XRUN_PREFERRED_HOST_PREFIX:-}"
+      local -a first=() rest=()
       for ((i = 0; i < n; i++)); do
         line="${avail[$(( (start + i) % n ))]}"
+        IFS=$'\t' read -r name host job <<< "$line"
+        if [[ "$host" == "$prefix"* ]]; then first+=("$line"); else rest+=("$line"); fi
+      done
+      for line in "${first[@]}" "${rest[@]}"; do
         IFS=$'\t' read -r name host job <<< "$line"
         exec 7>"$dir/$key.$name.lock"
         if flock -n 7; then
