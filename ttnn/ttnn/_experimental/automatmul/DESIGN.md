@@ -7944,6 +7944,23 @@ get_noc_addr); price: every slot is written each call (zeros included), so the b
 Audit (krn_audit, 13 new cases: th 1 / 4 / 8 / 16 incl. bf8 tiny, transposed tiles, L1 width / block-sharded experts,
 DRAM-sharded output on QB2 / Galaxy geometry) clean fabric off and FABRIC_BIT=1; regular picks unchanged.
 
+*SPM2 round 2: the weight read-ahead and the activation multicast.* (1) QB2 289656 / Galaxy 289675: gemma4's decode
+gate_up (b-sparse and indexed, 8 of 32 / 128 experts, K 2816, N 1408 bf8) and kolibri's (6 of 384, bf4) ran at 1.23-1.51
+of tt-metal. Both programs read one weight column per core down K. tt-metal keeps one 11-22 tile block in flight per
+core; amm_sp_in1rw kept two 4-5 tile blocks: 234 GB/s against tt's 332 GB/s on the same 33.7 MB. Little's law then
+puts the loaded round trip at ~1.6 us for both. The in1 reader-writer now issues blocks up to NSLOT - 1 ahead, whenever
+their slots are free. NSLOT = sparse_in1_slots, enough to keep Q_RD (48, the measured reads a reader keeps
+outstanding) requests in flight, between 3 and 15 (transaction ids). plan_sparse sizes it within the CB budget
+(AutomatmulSparse::in1_slots, at least the old 3). The price is unchanged: the model already priced the reader as
+streaming, and the deeper pipe makes that so. (2) Galaxy 289675: gemma4's dense prefill chunk (M 512, 32 experts, DRAM
+activation) was DRAM-bound by the activation copies, one per column part (s x 2.8 MB per item), at 1.016 of tt.
+AutomatmulSparse::mc multicasts the activation: each group's s column parts sit on one row segment (gx / s groups per
+row). The group's first core reads with mm2d_in0_sender (AMM_SPARSE without SKIP_MCAST: the row multicast, its
+link / prefetch rules unchanged). The other s - 1 run amm_sp_in0r.cpp: the same item list, tt-metal's receiver
+handshake, and the same replay rule for the resident activation. In plan_sparse it is a candidate for s > 1. Price: the
+activation's DRAM bytes / s; the sender's block max(read, loop + row multicast: C_LOOP0 + MC_COL_A + MC_COL_PKT per 16
+KB, measured). The audit is clean with the receivers (mask rows only); regular picks are unchanged.
+
 *tt-metal hang (SPM2, exabox 289366):* ttnn.sparse_matmul with indices and a's outer batches > 1 (e.g. a [1, 2, 32, K],
 3 ids) hangs: its in0 sender multicasts batchA x k batches, its compute loops num_active = k (sparse factory
 num_batch_compute). automatmul serves that mode (every outer batch takes the k slots); its tests compare it with torch
