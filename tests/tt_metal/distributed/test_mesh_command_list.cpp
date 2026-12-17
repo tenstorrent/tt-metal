@@ -2823,9 +2823,11 @@ TEST_F(CommandListTest, CheckedReplayReportsSubDeviceManagerMismatchBeforeOverla
     // Run on core (1, 0) (sub-device 1 in manager_a, which does not exist in manager_b) so that checking footprints
     // before active-sub-device-manager validation would fail with an out-of-bounds sub-device error instead.
     auto workload = make_l1_write_workload(*mesh_device_, kAddressA, kValueA, "sdm_mismatch_order", CoreCoord{1, 0});
-    CommandListBuilder builder(*mesh_device_);
-    builder.add(cq, workload);
-    auto command_list = builder.build(cq);
+    auto command_list = [&] {
+        CommandListBuilder builder(*mesh_device_);
+        builder.add(cq, workload);
+        return builder.build(cq);
+    }();
 
     // Switch to a different sub-device manager: checked replay must fail with the sub-device-manager mismatch error
     // rather than inspecting the wrong manager's allocators first.
