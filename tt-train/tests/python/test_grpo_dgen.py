@@ -16,13 +16,20 @@ import io
 import json
 import math
 import re
+import socket
+import struct
 import sys
+import tempfile
+import threading
 import types
 import urllib.error
+import urllib.request
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
 import pytest
 
 _TTML_SRC = Path(__file__).resolve().parents[2] / "sources" / "ttml"
@@ -64,12 +71,58 @@ def _ensure_host_stubs() -> None:
         ttnn_mod.Layout = _Layout
         ttnn_mod.FabricConfig = _FabricConfig
         ttnn_mod.experimental = types.SimpleNamespace(disaggregation=types.SimpleNamespace())
+        ttnn_mod.distributed_context_is_initialized = lambda: False
+        ttnn_mod.distributed_context_get_size = lambda: 1
+        ttnn_mod.distributed_context_get_rank = lambda: 0
+        ttnn_mod.init_distributed_context = lambda: None
+        ttnn_mod.set_fabric_config = lambda cfg: None
         sys.modules["ttnn"] = ttnn_mod
+
+    if "torch" not in sys.modules:
+        torch_mod = types.ModuleType("torch")
+        torch_mod.Tensor = object
+        sys.modules["torch"] = torch_mod
 
     if "ttml" not in sys.modules:
         ttml_pkg = types.ModuleType("ttml")
         ttml_pkg.__path__ = [str(_TTML_SRC / "ttml")]
+        ttml_pkg.core = types.SimpleNamespace(
+            validate_precision_config=lambda cfg: None,
+            apply_precision_config=lambda cfg, params: None,
+        )
+        ttml_pkg.autograd = types.SimpleNamespace(Tensor=object)
+        ttml_pkg.modules = types.SimpleNamespace(
+            RunMode=types.SimpleNamespace(TRAIN="TRAIN", EVAL="EVAL"),
+            AbstractModuleBase=object,
+        )
+        ttml_pkg.checkpointing = types.SimpleNamespace(load_checkpoint=lambda *a, **kw: None)
+        ttml_pkg.fsdp = types.SimpleNamespace(_compile_replicate_patterns=lambda *a, **kw: ())
         sys.modules["ttml"] = ttml_pkg
+        sys.modules["ttml.autograd"] = ttml_pkg.autograd
+        sys.modules["ttml.modules"] = ttml_pkg.modules
+        sys.modules["ttml.checkpointing"] = ttml_pkg.checkpointing
+        sys.modules["ttml.fsdp"] = ttml_pkg.fsdp
+
+        models_pkg = types.ModuleType("ttml.models")
+        models_pkg.RunnerType = object
+        models_pkg.WeightTyingType = object
+        sys.modules["ttml.models"] = models_pkg
+
+        llama_mod = types.ModuleType("ttml.models.llama")
+        llama_mod.Llama = object
+        llama_mod.LlamaConfig = object
+        llama_mod.compute_swiglu_intermediate_size = lambda *a, **kw: 0
+        llama_mod.load_from_safetensors = lambda *a, **kw: None
+        sys.modules["ttml.models.llama"] = llama_mod
+
+        qwen3_pkg = types.ModuleType("ttml.models.qwen3")
+        qwen3_pkg.Qwen3 = object
+        qwen3_pkg.create_qwen3_config_from_hf = lambda *a, **kw: None
+        sys.modules["ttml.models.qwen3"] = qwen3_pkg
+
+        qwen3_w = types.ModuleType("ttml.models.qwen3.weights")
+        qwen3_w.load_weights_from_hf = lambda *a, **kw: None
+        sys.modules["ttml.models.qwen3.weights"] = qwen3_w
 
         trainers_pkg = types.ModuleType("ttml.trainers")
         trainers_pkg.__path__ = [str(_TTML_SRC / "ttml" / "trainers")]
@@ -79,11 +132,35 @@ def _ensure_host_stubs() -> None:
         grpo_pkg.__path__ = [str(_TTML_SRC / "ttml" / "trainers" / "grpo_trainer")]
         sys.modules["ttml.trainers.grpo_trainer"] = grpo_pkg
 
+        remote_pkg = types.ModuleType("ttml.trainers.grpo_trainer.remote_rollout")
+        remote_pkg.__path__ = [str(_TTML_SRC / "ttml" / "trainers" / "grpo_trainer" / "remote_rollout")]
+        sys.modules["ttml.trainers.grpo_trainer.remote_rollout"] = remote_pkg
+
+        wb_mod = types.ModuleType("ttml.trainers.grpo_trainer.remote_rollout.weight_bridge")
+        wb_mod.TTML_RANK = 0
+        wb_mod.TTT_RANK = 1
+        sys.modules["ttml.trainers.grpo_trainer.remote_rollout.weight_bridge"] = wb_mod
+
+        presets_mod = types.ModuleType("ttml.trainers.grpo_trainer.remote_rollout.ttt_presets")
+        presets_mod.bf16_attn_bfp8_mlp_optimizations = lambda *a, **kw: None
+        presets_mod.stop_and_pad = lambda model_source: ([128001, 128009], 128001)
+        sys.modules["ttml.trainers.grpo_trainer.remote_rollout.ttt_presets"] = presets_mod
+
+        sampler_mod = types.ModuleType("ttml.trainers.grpo_trainer.remote_rollout.ttt_rollout_sampler")
+        sampler_mod.TTTRolloutSampler = object
+        sys.modules["ttml.trainers.grpo_trainer.remote_rollout.ttt_rollout_sampler"] = sampler_mod
+
 
 _ensure_host_stubs()
 
 import ttml.trainers.grpo_trainer.dgen as dgen_pkg  # noqa: E402
-from ttml.trainers.grpo_trainer.dgen import kvm_weight_bridge, weight_table  # noqa: E402
+from ttml.trainers.grpo_trainer.dgen import (  # noqa: E402
+    dgen_rollout_batch_source,
+    kvm_weight_bridge,
+    ttt_dgen_worker,
+    weight_table,
+)
+from ttml.trainers.grpo_trainer.grpo_trainer import RolloutBatch  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -738,3 +815,308 @@ def test_kvm_weight_receiver_ping_pong_slot_alternation(monkeypatch, tmp_path, e
         {"model.w": receiver.slot_pads[0]["model.w"][0]},
         {"model.w": receiver.slot_pads[0]["model.w"][1]},
     ]
+
+
+# ---------------------------------------------------------------------------
+# Commit 3 tests: dgen_rollout_batch_source.py + ttt_dgen_worker.py
+# ---------------------------------------------------------------------------
+
+
+def _make_mock_ttt_runtime(monkeypatch, tmp_path):
+    """Build a real ``TTTDGenRuntime`` backed by fake in-memory sampler & receiver."""
+    fake_ttnn = _make_fake_ttnn()
+    monkeypatch.setattr(weight_table, "ttnn", fake_ttnn)
+    monkeypatch.setattr(kvm_weight_bridge, "ttnn", fake_ttnn)
+    monkeypatch.setattr(ttt_dgen_worker, "stop_and_pad", lambda _src: ([99], 0))
+
+    batch_sizes: List[int] = []
+
+    class _FakeTTTSampler:
+        def __init__(self, **kwargs: Any) -> None:
+            self.submeshes = [_FakeMeshDevice(chip_ids=[1])]
+            self.weight_version = 0
+            self.max_completion_length = int(kwargs["max_completion_length"])
+            self.closed = False
+
+        def generate(self, prompts: List[List[int]]) -> RolloutBatch:
+            batch_sizes.append(len(prompts))
+            comps = [[(p[0] + 10 + i) for i in range(4)] for p in prompts]
+            lps = np.zeros((len(prompts), self.max_completion_length), dtype=np.float32)
+            for r, c in enumerate(comps):
+                for i in range(len(c)):
+                    lps[r, i] = -0.25 * (i + 1) - 0.01 * self.weight_version
+            return RolloutBatch(
+                prompts=[list(p) for p in prompts],
+                completions=comps,
+                logprobs=lps,
+                weight_version=self.weight_version,
+            )
+
+        def update_weights(self, per_submesh: Any, version: int) -> None:
+            self.weight_version = int(version)
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(ttt_dgen_worker, "TTTRolloutSampler", _FakeTTTSampler)
+
+    runtime = ttt_dgen_worker.TTTDGenRuntime(
+        mesh_device=_FakeMeshDevice(chip_ids=[1]),
+        model_source="fake/model",
+        manifest=[{"key": "model.w", "shape": [1, 1, 32, 32]}],
+        max_batch_size=8,
+        max_seq_len=64,
+        max_completion_length=8,
+        pb_path=str(tmp_path / "worker.pb"),
+        coalesce_ms=20.0,
+    )
+    return runtime, batch_sizes
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        assert chunk, "unexpected EOF on IPC socket"
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def test_ttt_dgen_worker_http_generate_and_control_endpoints(monkeypatch, tmp_path):
+    runtime, _ = _make_mock_ttt_runtime(monkeypatch, tmp_path)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ttt_dgen_worker._make_handler(runtime))
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # GET /health
+        dgen_rollout_batch_source.wait_for_worker_ready(base, timeout_s=5.0)
+        with urllib.request.urlopen(f"{base}/health", timeout=5.0) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+        assert health == {"status": "ok", "weight_version": 0, "active_slot": 0}
+
+        # POST /generate with return_logprob=True and max_new_tokens=3 truncation
+        gen_resp = dgen_rollout_batch_source._http_json(
+            f"{base}/generate",
+            {
+                "input_ids": [5, 6],
+                "sampling_params": {"max_new_tokens": 3, "temperature": 1.0},
+                "return_logprob": True,
+                "stream": False,
+            },
+        )
+        assert gen_resp["output_ids"] == [15, 16, 17]
+        meta = gen_resp["meta_info"]
+        assert meta["weight_version"] == 0
+        assert meta["prompt_tokens"] == 2
+        assert meta["completion_tokens"] == 3
+        assert len(meta["output_token_logprobs"]) == 3
+        assert [pair[1] for pair in meta["output_token_logprobs"]] == [15, 16, 17]
+        assert np.allclose([pair[0] for pair in meta["output_token_logprobs"]], [-0.25, -0.5, -0.75])
+
+        # Control endpoints: pause -> commit -> flush -> resume
+        pause_resp = dgen_rollout_batch_source._http_json(f"{base}/pause_generation", {})
+        assert pause_resp["landing_slot"] == 1
+        commit_resp = dgen_rollout_batch_source._http_json(f"{base}/commit_weights", {"slot": 1, "weight_version": 7})
+        assert commit_resp["weight_version"] == 7
+        assert dgen_rollout_batch_source._http_json(f"{base}/flush_cache", {})["status"] == "ok"
+        assert dgen_rollout_batch_source._http_json(f"{base}/resume_generation", {})["status"] == "ok"
+
+        # Subsequent /generate carries updated weight_version=7
+        gen_resp2 = dgen_rollout_batch_source._http_json(
+            f"{base}/generate",
+            {"input_ids": [2], "sampling_params": {"max_new_tokens": 4}, "return_logprob": True},
+        )
+        assert gen_resp2["meta_info"]["weight_version"] == 7
+    finally:
+        server.shutdown()
+        server.server_close()
+        runtime.close()
+
+
+def test_ttt_dgen_worker_unix_ipc_roundtrip(monkeypatch, tmp_path):
+    runtime, _ = _make_mock_ttt_runtime(monkeypatch, tmp_path)
+    with tempfile.TemporaryDirectory(prefix="dgen_ipc_", dir="/tmp") as sock_dir:
+        sock_path = str(Path(sock_dir) / "ipc.sock")
+        ttt_dgen_worker._start_ipc_server(runtime, sock_path)
+        try:
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.settimeout(5.0)
+            client.connect(sock_path)
+            try:
+                reqs = [
+                    {"request_id": 101, "input_ids": [1, 2], "max_new_tokens": 3},
+                    {"request_id": 102, "input_ids": [4, 5], "max_new_tokens": 4},
+                ]
+                for r in reqs:
+                    payload = json.dumps(r).encode("utf-8")
+                    client.sendall(struct.pack("<I", len(payload)) + payload)
+
+                responses: Dict[int, Dict[str, Any]] = {}
+                for _ in reqs:
+                    (resp_len,) = struct.unpack("<I", _recv_exact(client, 4))
+                    msg = json.loads(_recv_exact(client, resp_len).decode("utf-8"))
+                    responses[int(msg["request_id"])] = msg
+
+                assert responses[101]["output_ids"] == [11, 12, 13]
+                assert len(responses[101]["logprobs"]) == 3
+                assert np.allclose(responses[101]["logprobs"], [-0.25, -0.5, -0.75])
+                assert responses[101]["weight_version"] == 0
+
+                assert responses[102]["output_ids"] == [14, 15, 16, 17]
+                assert len(responses[102]["logprobs"]) == 4
+                assert responses[102]["weight_version"] == 0
+            finally:
+                client.close()
+        finally:
+            runtime.close()
+
+
+def test_dgen_rollout_batch_source_generate_and_score(monkeypatch, tmp_path):
+    runtime, _ = _make_mock_ttt_runtime(monkeypatch, tmp_path)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ttt_dgen_worker._make_handler(runtime))
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}"
+
+    class _FakeTokenizer:
+        def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str:
+            return ",".join(str(i) for i in ids)
+
+    try:
+        src = dgen_rollout_batch_source.DGenRolloutBatchSource(
+            worker_url=base,
+            weight_sender=types.SimpleNamespace(),
+            prompts=[[1, 2], [3, 4]],
+            extra_columns={"target": ["a", "b"]},
+            batch_prompts=2,
+            tokenizer=_FakeTokenizer(),
+            reward_funcs=[lambda completions, target: [float(len(c)) for c in completions]],
+            num_generations=2,
+            max_completion_length=6,
+            temperature=0.8,
+        )
+        batches = list(src)
+        assert len(batches) == 1
+        scored = batches[0]
+        assert scored.rollout.weight_version == 0
+        assert len(scored.rollout.completions) == 4
+        assert scored.rollout.completions[0] == [11, 12, 13, 14]
+        assert scored.rollout.completions[2] == [13, 14, 15, 16]
+        assert scored.rollout.logprobs.shape == (4, 6)
+        assert scored.rollout.logprobs.dtype == np.float32
+        assert np.allclose(scored.rollout.logprobs[0, :4], [-0.25, -0.5, -0.75, -1.0])
+        assert np.all(scored.rollout.logprobs[:, 4:] == 0.0)
+        assert scored.rewards.shape == (4,)
+        assert np.all(scored.rewards > 0.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+        runtime.close()
+
+
+def test_dgen_rollout_batch_source_five_step_weight_sync_order(monkeypatch):
+    events: List[Tuple[str, Any]] = []
+    active_slot = {"val": 0}
+
+    def _make_recording_server(tag: str):
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return None
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0") or "0")
+                body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+                events.append((f"{tag}:{self.path}", body))
+                if self.path == "/pause_generation":
+                    resp = {"status": "ok", "landing_slot": 1 - active_slot["val"]}
+                elif self.path == "/commit_weights":
+                    active_slot["val"] = int(body["slot"])
+                    resp = {"status": "ok", "weight_version": int(body["weight_version"])}
+                else:
+                    resp = {"status": "ok"}
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+    worker_srv, worker_url = _make_recording_server("worker")
+    control_srv, control_url = _make_recording_server("control")
+
+    class _RecordingSender:
+        def send_weights(self, weights: Any, *, dst_slot: int) -> kvm_weight_bridge.WeightTransferStats:
+            events.append(("kvm:/migrate", {"dst_slot": dst_slot, "keys": sorted(weights.keys())}))
+            return kvm_weight_bridge.WeightTransferStats(
+                migration_id=42,
+                dst_slot=dst_slot,
+                total_bytes=4096,
+                num_chunks=2,
+                pad_copy_s=0.001,
+                migrate_rpc_s=0.002,
+                total_s=0.003,
+                wire_gbps=2.0,
+                effective_gbps=1.3,
+                kvm_response={"status": "SUCCESSFUL"},
+            )
+
+    monkeypatch.setattr(dgen_rollout_batch_source, "weights_ref_hf_dict", lambda _m: {"w0": "T0"})
+
+    try:
+        src = dgen_rollout_batch_source.DGenRolloutBatchSource(
+            worker_url=worker_url,
+            control_url=control_url,
+            weight_sender=_RecordingSender(),
+            prompts=[[1]],
+            extra_columns={},
+            batch_prompts=1,
+            tokenizer=None,
+            reward_funcs=[],
+            num_generations=1,
+            max_completion_length=4,
+            weight_sync_every=2,
+        )
+
+        # Initial push (before training): weight_version=0, dst_slot=1
+        dt0 = src.update_weights(model=object(), step=0)
+        assert dt0 > 0.0
+        assert [e[0] for e in events] == [
+            "control:/pause_generation",
+            "kvm:/migrate",
+            "control:/commit_weights",
+            "worker:/flush_cache",
+            "control:/resume_generation",
+        ]
+        assert events[1][1] == {"dst_slot": 1, "keys": ["w0"]}
+        assert events[2][1] == {"slot": 1, "weight_version": 0}
+
+        # Step 1 skipped because weight_sync_every == 2
+        events.clear()
+        assert src.update_weights(model=object(), step=1) == 0.0
+        assert events == []
+
+        # Step 2 pushes weight_version=1 into ping-pong slot 0
+        dt2 = src.update_weights(model=object(), step=2)
+        assert dt2 > 0.0
+        assert [e[0] for e in events] == [
+            "control:/pause_generation",
+            "kvm:/migrate",
+            "control:/commit_weights",
+            "worker:/flush_cache",
+            "control:/resume_generation",
+        ]
+        assert events[1][1] == {"dst_slot": 0, "keys": ["w0"]}
+        assert events[2][1] == {"slot": 0, "weight_version": 1}
+        assert len(src.sync_history) == 2
+        assert [(s.version, s.dst_slot) for s in src.sync_history] == [(0, 1), (1, 0)]
+    finally:
+        worker_srv.shutdown()
+        worker_srv.server_close()
+        control_srv.shutdown()
+        control_srv.server_close()
