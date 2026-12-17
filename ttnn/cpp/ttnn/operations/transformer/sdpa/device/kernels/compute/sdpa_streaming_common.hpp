@@ -125,10 +125,6 @@ __attribute__((noinline, noclone)) static void sdpa_pack_tile_ooo(uint32_t dst, 
 ALWI void sdpa_pack_tile_ooo(uint32_t, uint32_t, uint32_t) {}
 #endif
 
-static __attribute__((noinline, noclone)) void sdpa_cb_pop_front_out_of_line(uint32_t cb_id, uint32_t num_tiles) {
-    CircularBuffer(cb_id).pop_front(num_tiles);
-}
-
 /**
  * Push tiles to make them visible for UNPACK reads, but rewind wr_ptr so
  * subsequent pack_tile<true> offsets remain relative to a stable base.
