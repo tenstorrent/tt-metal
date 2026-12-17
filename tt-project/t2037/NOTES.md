@@ -81,7 +81,7 @@ Next step (the wake), in order:
   Expected: clips and rows-all.md about 20:00 PST, at the latest 20:25 PST (3 tries only after exit 7).
 - Next step unchanged: the 7 steps of 'State 19:22 PST 12-16' above. Hand-off also: `tp-commit --check`, no /tmp scratch left.
 
-## State 20:15 PST 12-16 (run 8275): finished, verdict MISS
+## State 20:03 PST 12-16 (run 8275): finished, verdict MISS
 - Voice form ran: blx04 broker job 266, exit 0, 242 s from submit to end (ended 19:49 PST); collect wrote rows-all.md.
 - Verdict by PASSLINE.md: MISS on both forms. Text: seeds 43 and 44 with the cue outside the line (7 and 8 invented words,
   understood 0.36 / 0.27). Voice: likeness with the cue 0.471 / 0.465 / 0.479 (bar 0.52); words inside the line by the reader
