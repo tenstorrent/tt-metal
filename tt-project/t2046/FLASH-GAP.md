@@ -67,7 +67,7 @@ T text, FL first + last, V voice. Seconds are per 10 s clip at 6 forwards unless
 
 | cut | seconds saved | measured? | quality verdict | status | task |
 |---|---|---|---|---|---|
-| block-table floor | FL 15.28 against 16.32; V 16.98 to 16.01 | yes | byte-equal | on ltx-rt a3d221d5324c, default on | [task 1713](http://127.0.0.1:18701/#task=1713), [task 1809](http://127.0.0.1:18701/#task=1809) |
+| block-table floor | FL 15.28 against 16.32; V 16.98 to 16.01 | yes | not byte-equal (another picture, PSNR 26.1-28.6 dB; landed on quality rows) | on ltx-rt a3d221d5324c, default on | [task 1713](http://127.0.0.1:18701/#task=1713), [task 1809](http://127.0.0.1:18701/#task=1809) |
 | balanced pins | FL 0.48 (15.39 to 14.91); T 0.35 | yes | FL holds on 3 seeds; T missed | on ltx-rt a3bcb6465a02 for the one FL shape | [task 1633](http://127.0.0.1:18701/#task=1633) |
 | reference set-up (8,192 condition rows) | about 0.10 | yes | byte-equal | on ltx-rt dc803793a692 | [task 1842](http://127.0.0.1:18701/#task=1842) |
 | RoPE and index tables kept | 0.05-0.07 FL | yes | byte-equal | on ltx-rt 0030bbca542e | [task 1850](http://127.0.0.1:18701/#task=1850) |
@@ -100,7 +100,7 @@ T text, FL first + last, V voice. Seconds are per 10 s clip at 6 forwards unless
 | 2 | sparse on forward 4 only | *est* about 0.78 | one sparse forward saves 0.74 ([task 2011](http://127.0.0.1:18701/#task=2011)) | yes | the sparse campaign is ended; not to be reopened here |
 | 3 | clean rows as queries dropped | *est* up to 0.7 FL | [task 1698](http://127.0.0.1:18701/#task=1698) sizing | yes | unknown |
 | 4 | factored to_out / ff2, all 102 layers | *est* about 0.7 at 4F | paper estimate ([task 1911](http://127.0.0.1:18701/#task=1911)) | yes | its sibling missed every picture line |
-| 5 | reference pins for the voice form | *est* 0.42-0.44 | [task 1809](http://127.0.0.1:18701/#task=1809), approximate | no (placement) | low; T missed with balanced pins |
+| 5 | reference pins for the voice form | *est* 0.42-0.44 | [task 1809](http://127.0.0.1:18701/#task=1809), approximate | yes: the pins are not exact (pair PSNR 25.5-30.1 dB) | low; T missed with balanced pins |
 | 6 | chip power 160 to 190 W | *est* 0.3-0.6 | [task 1832](http://127.0.0.1:18701/#task=1832) | no | not ours; refused once (message 3771) |
 | 7 | LoFi on forward 5, or 5 and 6 | *est* up to 0.3 | forward 6 measured 0.18-0.22 | yes | closed by order (message 5386) |
 | 8 | K chunk 1,024, bf8 K/V | *est* up to 0.2 | [task 1683](http://127.0.0.1:18701/#task=1683); [task 2041](http://127.0.0.1:18701/#task=2041) sized bf8 at about 0.05 for ErosMax, not Flash | yes | ltx-rt-mac dropped bf8 for Flash (note 780c68b11037966f) |
@@ -118,7 +118,7 @@ byte-equal (task 1809 job 5: pair PSNR 25.5-30.1 dB with the pins on the voice f
 about 0.15-0.4 s, not 0.5-1.0 s; the lines below are 0.3-0.6 s too kind.
 
 gap: 15.40 s against 8.0 s = 7.40 s. Every byte-equal lever together (rows 5, 9-13): about 0.5-1.0 s. With the
-small first forward on top (*est* 1.0-1.4 s): about 13.0-13.9 s on the voice form. **Gap left: 5.0-5.9 s.**
+small first forward on top (*est* 1.0-1.4 s): about 13.0-13.9 s on the voice form. **Gap left: 5.6-6.25 s** (corrected by task 2050: 7.0-7.25 s on exact cuts alone; 5.6-6.25 s with the small first forward).
 
 ## 5. The floor, and whether any route reaches 8.0 s
 
