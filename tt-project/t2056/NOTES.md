@@ -1,7 +1,24 @@
 # Task 2056 notes (decode tile overlap 32 on Flash voice + picture, LightX2V h3-fast, HyperFlow)
 
-## State 2026-12-16 23:52 PST (run 8338)
-Done: recon only. PASSLINE.md written before any clip. No job sent, no device seconds used.
+## State 2026-12-16 23:57 PST (run 8338)
+Done: PASSLINE.md (before any clip, commit a2e13c5176e7). Flash kit for blx04 written: drive2056.py (one process,
+both arms, key set in os.environ per clip, kept prompt and keyframe encodes forgotten before EVERY clip, seeds 42-44
+alternated, 2 warm rounds per overlap on seed 41, resumes per seed), job2056.sh (exit 0 done / 6 failed / 7 cut),
+chain2056.sh (chain_job on blx04, up to 3 sends), blx04-submit.sh (template, names only), env2056.yaml, fasth3_ab.py.
+Staged on blx04 (not in git): /home/smarton/fasth3/data/t2056/{tree-0f426385c2fe (git archive of the ltx-rt tip,
+COMMIT file), job, cwd, tmp, out/flash, in/flash (2052's voice inputs)}; build 91b739f8f40b.
+No job sent yet, no device seconds used.
+
+Coordinator update 23:51 PST: forget the kept encodes before every timed clip in both arms (done in the driver);
+judge by decode-stage seconds, whole-clip saving only with each arm's encode rows; stop device scoring after a
+deciding miss; a reader that cannot read a clip is an error row; no CPU work on yyz2-c31u02 from 01:00 PST 12-17;
+yyz2-d26u08 cpu lock: wait at most 5 min, then nice 19 with a note.
+
+Launch: `ttp detach flash2056 --idle-ok "waits on the blx04 broker" -- bash tt-project/t2056/chain2056.sh`
+Result files: /home/smarton/fasth3/data/t2056/out/flash/{rows.jsonl, clip-<arm>-s<seed>.mp4, complete|failed},
+chain log /home/smarton/fasth3/data/t2056/chain-steps.log.
+Lane plan (lx, hf): tree-d6bd9cd803a3 on yyz2-c21u08 (2054's head; its diff to the tip touches no tile overlap code)
+with MINIMAX_H3_LOWRES_STEPS=0; files run2056-box.sh, stage2056-box.sh, chain2056-box.sh to write from 2054's.
 
 Facts read (read only):
 - ltx-rt tip 0f426385c2fe: `policy.vae_tile_overlap` returns int(H3_VAE_TILE_OVERLAP) for every job when the key is
@@ -26,4 +43,4 @@ Kits to copy from (never edit there): tt-project/worktrees/t2054/tt-project/t205
 tt-project/worktrees/t2052/tt-project/t2052 (blx04 Flash voice job), tt-project/t2010 (HyperFlow on the lane),
 tt-project/t2055 (10 at once).
 
-Next step: write drive2056.py + job scripts, post the `scale:` note, send the Flash job (blx04 broker) detached.
+Next step: post the `scale:` note, launch the Flash chain, then write and stage the lane kit and the readers.
