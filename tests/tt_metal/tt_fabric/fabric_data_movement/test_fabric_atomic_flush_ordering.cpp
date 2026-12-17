@@ -79,6 +79,7 @@
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 
@@ -400,8 +401,6 @@ ObserverResult read_observer_result(
     return result;
 }
 
-uint32_t align_up(uint32_t value, uint32_t alignment) { return (value + alignment - 1u) & ~(alignment - 1u); }
-
 uint32_t choose_payload_size_bytes() {
     const uint32_t max_payload = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
     constexpr uint32_t kMaxPatternPayloadBytes =
@@ -435,11 +434,11 @@ DestinationLayout build_destination_layout(
     chan_id_t rx_eth_chan,
     const TestCaseConfig& cfg,
     uint32_t payload_size_bytes) {
-    const uint32_t dst_l1_base =
-        align_up(dst_device.allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1) + 32 * 1024, 64);
+    const uint32_t dst_l1_base = static_cast<uint32_t>(
+        tt::align(dst_device.allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1) + 32 * 1024, 64u));
     const uint32_t dst_sem_addr = dst_l1_base;
-    const uint32_t result_addr = align_up(dst_sem_addr + 64, 64);
-    const uint32_t after_result_addr = align_up(result_addr + sizeof(ObserverResult), 64);
+    const uint32_t result_addr = tt::align(dst_sem_addr + 64u, 64u);
+    const uint32_t after_result_addr = static_cast<uint32_t>(tt::align(result_addr + sizeof(ObserverResult), 64u));
 
     switch (cfg.placement) {
         case TargetPlacement::SplitL1: {
@@ -460,7 +459,7 @@ DestinationLayout build_destination_layout(
             const uint32_t payload0_addr = after_result_addr;
             // For same-core scatter, place chunk 1 in a distinct non-contiguous L1 region separated by a 4 KB gap.
             const uint32_t payload1_addr = cfg.send_mode == SendMode::ScatterWriteAtomicInc
-                                               ? align_up(payload0_addr + (payload_size_bytes / 2u) + 4096u, 64)
+                                               ? tt::align(payload0_addr + (payload_size_bytes / 2u) + 4096u, 64u)
                                                : payload0_addr;
             return DestinationLayout{
                 .observer_logical = core,
@@ -506,10 +505,10 @@ ObserverResult run_atomic_flush_ordering_test(BaseFabricFixture* fixture, const 
     const uint32_t payload_buf_bytes = payload_slots * payload_size_bytes;
 
     // Carve non-overlapping, 64B-aligned L1 regions above the allocator base on each core.
-    const uint32_t src_l1_base =
-        align_up(src_device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1) + 32 * 1024, 64);
+    const uint32_t src_l1_base = static_cast<uint32_t>(
+        tt::align(src_device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1) + 32 * 1024, 64u));
     const uint32_t credit_sem_addr = src_l1_base;
-    const uint32_t src_base_addr = align_up(credit_sem_addr + 64, 64);
+    const uint32_t src_base_addr = tt::align(credit_sem_addr + 64u, 64u);
 
     const DestinationLayout dst =
         build_destination_layout(*dst_device, pair.dst_chip, pair.rx_eth_chan, cfg, payload_size_bytes);
