@@ -15,6 +15,7 @@
 #include "api/dataflow/dfb_binding_token.h"
 #endif
 #if (defined(KERNEL_BUILD) || defined(FW_BUILD)) && !defined(COMPILE_FOR_TRISC)
+#include "api/tensor/local_tensor_accessor.h"
 #include "api/tensor/tensor_accessor.h"
 #endif
 
@@ -118,31 +119,26 @@ constexpr DFBBindingToken<> out_seq_b{GN_UNBOUND};  // -> reader
 namespace groupnorm_kernel_args {
 
 #if (defined(KERNEL_BUILD) || defined(FW_BUILD)) && !defined(COMPILE_FOR_TRISC)
-// A tensor binding's accessor at the page size the kernel is given (the tensor's buffer page size, not the binding's
-// aligned page size), and its base address word. An optional binding is passed as tensor::get_token_if_present's
-// pointer: an absent one (a null NullTensorBindingToken pointer) builds an accessor that is never used, without
-// dereferencing it.
-template <uint32_t CTA_OFFSET, uint32_t ADDR_CRTA_OFFSET>
-FORCE_INLINE auto tensor_accessor_of(
-    tensor_accessor::TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET>, uint32_t page_bytes) {
-    return TensorAccessor(
-        TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>{},
-        static_cast<size_t>(get_common_arg_val<uint32_t>(ADDR_CRTA_OFFSET / sizeof(uint32_t))),
-        page_bytes);
+// The accessor of an optional binding, passed as tensor::get_token_if_present's pointer. An absent binding (a null
+// NullTensorBindingToken pointer) builds an accessor that is never used, so that overload does not dereference it.
+template <typename Token>
+FORCE_INLINE auto optional_tensor_accessor(const Token* token) {
+    return TensorAccessor(*token);
 }
-template <uint32_t CTA_OFFSET, uint32_t ADDR_CRTA_OFFSET>
-FORCE_INLINE auto tensor_accessor_of(
-    const tensor_accessor::TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET>* token, uint32_t page_bytes) {
-    return tensor_accessor_of(*token, page_bytes);
-}
-FORCE_INLINE auto tensor_accessor_of(const tensor_accessor::NullTensorBindingToken*, uint32_t /*page_bytes*/) {
+FORCE_INLINE auto optional_tensor_accessor(const tensor_accessor::NullTensorBindingToken*) {
     return TensorAccessor<tensor_accessor::NullDSpec>(size_t{0}, uint32_t{0});
 }
-template <uint32_t CTA_OFFSET, uint32_t ADDR_CRTA_OFFSET>
-FORCE_INLINE uint32_t tensor_base_address(tensor_accessor::TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET>) {
-    return get_common_arg_val<uint32_t>(ADDR_CRTA_OFFSET / sizeof(uint32_t));
+
+// A bound tensor's node-local L1 base (a shard's base, the same on every core of the shard grid). A DRAM binding has
+// no local region: 0, which only interleaved plans see and they never read it.
+template <typename Token>
+FORCE_INLINE uint32_t local_base_address(Token token) {
+    if constexpr (Token::args_t::is_dram) {
+        return 0;
+    } else {
+        return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&LocalTensorAccessor<uint32_t>(token)[0]));
+    }
 }
-FORCE_INLINE uint32_t tensor_base_address(const tensor_accessor::NullTensorBindingToken&) { return 0; }
 #endif
 
 // Sequence word closing a block's output share.

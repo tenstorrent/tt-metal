@@ -229,7 +229,6 @@ void kernel_main() {
     constexpr uint32_t IN_TILE_BYTES = get_arg(args::in_tile_bytes);
     constexpr uint32_t AFF_ELEM = get_arg(args::aff_elem);
     constexpr bool AFF_TILE = get_arg(args::aff_tile) != 0;
-    constexpr uint32_t AFF_PAGE_BYTES = get_arg(args::aff_page_bytes);
     // An image's true row count (RM stick paging). HT = ceil(HW / 32) tile rows per image.
     constexpr uint32_t HW = get_arg(args::hw);
     // c_non_aligned, interleaved: valid channels of the last column slice (P when C % 32 == 0). That
@@ -295,11 +294,7 @@ void kernel_main() {
     // TILE: row 0 of faces 0 / 1 of each of the slice's W channel tiles, 64 B each (+ bfloat8_b's exponents).
     constexpr uint32_t AFFINE_STAGE_BYTES = gn_args::affine_stage_bytes(AFF_TILE, W, AFF_TILE_STAGE, P, AFF_ELEM);
 
-#ifdef GN_ADDR_RTA
-    const uint32_t in_addr = get_arg(args::in_addr);
-#else
-    const uint32_t in_addr = gn_args::tensor_base_address(tensor::in);
-#endif
+    const uint32_t in_addr = gn_args::local_base_address(tensor::in);
     const uint32_t unit_start = get_arg(args::unit_start);
     const uint32_t num_blocks = get_arg(args::num_blocks);
     const uint32_t row_start = get_arg(args::row_start);
@@ -320,27 +315,12 @@ void kernel_main() {
     const uint32_t n_staged = get_arg(args::n_staged);  // RM staged rows: (shard stick, position, sticks)
     [[maybe_unused]] const auto staged_rows = get_arg(args::staged_rows);
 
-    // The page sizes are the buffers' own (the tensor bindings' aligned page size can differ). Gamma / beta bind
-    // only when given.
-#ifdef GN_ADDR_RTA
-    // Compile-time varargs: the accessor layouts of input, output, gamma, beta (an absent gamma / beta: two zero
-    // words, never read).
-    constexpr auto in_args = TensorAccessorArgs<0>();
-    constexpr auto out_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
-    constexpr auto gamma_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
-    constexpr auto beta_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
-    const auto in_acc = TensorAccessor(in_args, in_addr, IN_PAGE_BYTES);
-    [[maybe_unused]] const auto out_acc = TensorAccessor(out_args, get_arg(args::out_addr), OUT_PAGE_BYTES);
-    [[maybe_unused]] const auto gamma_acc = TensorAccessor(gamma_args, get_arg(args::gamma_addr), AFF_PAGE_BYTES);
-    [[maybe_unused]] const auto beta_acc = TensorAccessor(beta_args, get_arg(args::beta_addr), AFF_PAGE_BYTES);
-#else
-    const auto in_acc = gn_args::tensor_accessor_of(tensor::in, IN_PAGE_BYTES);
-    [[maybe_unused]] const auto out_acc = gn_args::tensor_accessor_of(tensor::out, OUT_PAGE_BYTES);
-    [[maybe_unused]] const auto gamma_acc =
-        gn_args::tensor_accessor_of(tensor::get_token_if_present<"gamma">(), AFF_PAGE_BYTES);
-    [[maybe_unused]] const auto beta_acc =
-        gn_args::tensor_accessor_of(tensor::get_token_if_present<"beta">(), AFF_PAGE_BYTES);
-#endif
+    // Whole-page transfers pass the buffers' own page sizes (IN_PAGE_BYTES, OUT_PAGE_BYTES): a binding's aligned page
+    // size can exceed them (ROW_MAJOR sticks). Gamma / beta bind only when given.
+    const auto in_acc = TensorAccessor(tensor::in);
+    [[maybe_unused]] const auto out_acc = TensorAccessor(tensor::out);
+    [[maybe_unused]] const auto gamma_acc = gn_args::optional_tensor_accessor(tensor::get_token_if_present<"gamma">());
+    [[maybe_unused]] const auto beta_acc = gn_args::optional_tensor_accessor(tensor::get_token_if_present<"beta">());
     Noc noc;
 
     const uint32_t num_chunks = (rows_core + CHUNK_HT - 1) / CHUNK_HT;
@@ -384,8 +364,7 @@ void kernel_main() {
             const uint32_t tile0 = (row0g + r) * WT_TOTAL + wt0;
             uint32_t src = src0 + r * W * OUT_PAGE_BYTES;
             for (uint32_t wt = 0; wt < w_blk; ++wt) {
-                noc.async_write(
-                    CoreLocalMem<uint32_t>(src), out_acc, out_acc.get_aligned_page_size(), {}, {.page_id = tile0 + wt});
+                noc.async_write(CoreLocalMem<uint32_t>(src), out_acc, OUT_PAGE_BYTES, {}, {.page_id = tile0 + wt});
                 src += OUT_PAGE_BYTES;
             }
         }
@@ -1237,12 +1216,7 @@ void kernel_main() {
                     const uint32_t tile0 = (n * HT + row0 + r) * WT_TOTAL + wt0;
                     uint32_t dst = chunk_base + r * W * IN_TILE_BYTES;
                     for (uint32_t wt = 0; wt < w_blk; ++wt) {
-                        noc.async_read(
-                            in_acc,
-                            CoreLocalMem<uint32_t>(dst),
-                            in_acc.get_aligned_page_size(),
-                            {.page_id = tile0 + wt},
-                            {});
+                        noc.async_read(in_acc, CoreLocalMem<uint32_t>(dst), IN_PAGE_BYTES, {.page_id = tile0 + wt}, {});
                         dst += IN_TILE_BYTES;
                     }
                 }
