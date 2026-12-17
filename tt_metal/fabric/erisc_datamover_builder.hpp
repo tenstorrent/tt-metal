@@ -231,9 +231,12 @@ struct FabricEriscDatamoverConfig {
 
     // Channel Allocations
     std::size_t max_l1_loading_size = 0;
-    // One past the last byte the router places below max_l1_loading_size.
-    std::size_t allocated_l1_end_address = 0;
+    // One past the last byte of this router's bottom-up channel buffers.
+    std::size_t channel_buffers_end_address = 0;
     std::vector<MemoryRegion> available_buffer_memory_regions;
+
+    // The unused L1 between the channel buffers and max_l1_loading_size (size 0 when none).
+    MemoryRegion get_unallocated_l1_region() const;
 
     FabricEriscDatamoverConfig(
         const FabricContext& fabric_context,
@@ -524,8 +527,8 @@ public:
 
     size_t get_configured_risc_count() const;
 
-    // One past the last byte the router places below config.max_l1_loading_size.
-    size_t get_allocated_l1_end_address() const { return config.allocated_l1_end_address; }
+    // The unused L1 between this router's channel buffers and config.max_l1_loading_size (size 0 when none).
+    MemoryRegion get_unallocated_l1_region() const { return config.get_unallocated_l1_region(); }
 
     // This router's channel buffers, as its link peer and the routers feeding it address them.
     RouterChannelLayout get_channel_layout() const;
@@ -548,6 +551,9 @@ public:
     // Ethernet TX queue keepalive period in cycles (ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT), set by the router while it
     // runs. 0 leaves the firmware's value.
     void set_eth_txq_seq_update_timeout(uint32_t cycles);
+    // EXPERIMENTAL (Blackhole): bypass the link's RX FEC decoder while the router runs, and set the TX queues' resend
+    // timeout (ETH_TXQ_REMOTE_SEQ_TIMEOUT); both restored at teardown. 0 keeps the firmware's timeout.
+    void set_eth_fec_decoder_bypass(bool bypass, uint32_t txq_resend_timeout_cycles);
     void set_wait_for_host_signal(bool wait_for_host_signal);
 
     bool is_first_level_ack_enabled() const { return this->enable_first_level_ack; }
@@ -555,6 +561,8 @@ public:
     const std::optional<ChannelTrimmingOverrides>& get_channel_trimming_overrides() const {
         return channel_trimming_overrides_;
     }
+    // Whether the fabric's Tensix mux carries sender channel `channel` (its flat index) instead of this router.
+    bool is_sender_channel_carried_by_mux(size_t channel) const;
 
     //    protected:
     const FabricContext& fabric_context_;
@@ -617,6 +625,8 @@ public:
     size_t firmware_context_switch_interval = default_firmware_context_switch_interval;
     FabricEriscDatamoverContextSwitchType firmware_context_switch_type = default_firmware_context_switch_type;
     uint32_t eth_txq_seq_update_timeout = 0;
+    bool eth_fec_decoder_bypass = false;
+    uint32_t eth_txq_resend_timeout = 0;
     bool fuse_receiver_flush_and_completion_ptr = true;
     bool wait_for_host_signal = false;
     bool has_tensix_extension = false;
@@ -631,6 +641,9 @@ private:
     // Per-RISC channel servicing flags [risc_id][channel_id]
     std::array<std::array<bool, builder_config::num_max_sender_channels>, builder_config::MAX_NUM_VCS> is_sender_channel_serviced_{};
     std::array<std::array<bool, builder_config::num_max_receiver_channels>, builder_config::MAX_NUM_VCS> is_receiver_channel_serviced_{};
+
+    // Whether the router runs in Tensix mux mode: the fabric's mux feeds its worker channel and takes its forwards.
+    bool is_mux_mode() const;
 
     // Apply channel trimming overrides: disables unused sender/receiver channels
     // and stores overrides for compile-time arg generation (RX forwarding disable flags).
