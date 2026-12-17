@@ -508,3 +508,59 @@ def test_ref_image_capacity(mesh_device, monkeypatch):
         logger.info(f"REF CAPACITY {n} images: rows {padded}, step {times}, peak in the step {probe.peak:.2f} GiB, after "
                     f"it {peak[0]:.2f} GiB used, largest free {peak[1]:.2f}")  # fmt: skip
     logger.info(f"REF CAPACITY max {fits} images of {side} x {side}")
+
+
+# (cond prompt tokens, its reserved text rows (None: the text bucket), K chunk of the cond sequence's window attention
+# (None: the smallest that fits)); the uncond is the 429-token negative prompt in its own bucket.
+REFINER_TEXT_CASES = [
+    (18, None, None),
+    (18, None, 512),
+    (766, None, None),
+    (2048, 2048, None),
+    (2048, 2048, 512),
+    (2525, 2560, None),
+    (2525, 4096, None),
+    (2525, 8192, None),
+    (7000, 8192, None),
+]
+
+
+@MESH_PRODUCTION
+@pytest.mark.timeout(3600)
+def test_refiner_text_cost(mesh_device):
+    """The refiner CFG pass (lossless) by prompt length, reserved text blocks and K chunk: what a long prompt costs
+    (the text queries attend every key; the reserve pads them) and what the 512-row K chunk costs. The first pass of
+    each new shape is its program build (kernels from the disk cache)."""
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir())
+    pipe.load_refiner(os.environ.get("MAGI2_REFINER_CACHE"))
+    model, cfg = pipe.refiner, pipe.config
+    (t_len, _, _), _ = pipe.latent_shape(cfg.seconds, cfg.width, cfg.height)
+    thw = pipe.refiner_latent_shape(t_len)
+    gen = torch.Generator().manual_seed(SEED)
+    tv = torch.randn(thw[0] * thw[1] * thw[2], cfg.z_dim, generator=gen)
+    results = []
+    for n_text, text_rows, k_chunk in REFINER_TEXT_CASES:
+        texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in (n_text, 429)]
+        with pipe.layout.ccl_manager.transient_ping_pong_buffers():
+            seqs = [model.sequence(thw, n_text, text_rows), model.sequence(thw, 429)]
+            if k_chunk:
+                assert k_chunk >= seqs[0].k_chunk
+                seqs[0].k_chunk = k_chunk
+            rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
+            times = []
+            for _ in range(3):
+                t0 = time.time()
+                dev = [model.velocity(s, r, tv) for s, r in zip(seqs, rows)]
+                for s, o in zip(seqs, dev):
+                    s.download_video(o, cfg.z_dim)
+                    ttnn.deallocate(o)
+                times.append(time.time() - t0)
+            case = {"n_text": n_text, "text_blocks": len(seqs[0].rows.side_local), "k_chunk": seqs[0].k_chunk,
+                    "rows_per_shard": seqs[0].rows.rows_per_shard, "first_s": round(times[0], 2),
+                    "pass_s": round(min(times[1:]), 3)}  # fmt: skip
+            del rows, seqs
+            ttnn.synchronize_device(mesh_device)
+        release_pool(pipe.layout.ccl_manager)
+        results.append(case)
+        logger.info(f"REFINER TEXT {json.dumps(case)}")
+    logger.info(f"REFINER TEXT ALL {json.dumps(results)}")
