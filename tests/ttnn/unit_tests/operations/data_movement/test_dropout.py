@@ -3,10 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import math
+
 import torch
 import pytest
 import ttnn
 import numpy as np
+from tt_py_test_utils_common.utility_functions import run_for_blackhole
 
 
 def test_dopout(device):
@@ -230,3 +233,40 @@ def test_dropout_per_device_seed_on_mesh(mesh_device, tiles):
         for seed, outputs in per_device.items():
             reference = shards(seed + device_id, False)[d]
             assert torch.equal(outputs[d], reference), f"device {d} (id {device_id}), seed {seed}"
+
+
+@run_for_blackhole("Wormhole's dropout still thresholds the raw SFPU PRNG")
+def test_dropout_mask_is_uncorrelated(device):
+    """Guard against the raw SFPU PRNG leaking into the mask.
+
+    Each lane's hardware PRNG shifts in one new bit per draw and all lanes share one seed, offset by two steps per
+    lane, so raw draws are bit-shifted copies of one another (tt-isa-documentation, VectorUnit.md#prng). Thresholded
+    directly, that gave 94 distinct decisions per tile, side-by-side columns with correlation ~0.24 at p = 0.1,
+    and per-tile drop rates ~6x more spread than independent draws.
+    """
+    prob = 0.1
+    t = torch.ones((1024, 1024))
+    tensor = ttnn.from_torch(t, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    out = ttnn.experimental.dropout(tensor, probability=prob, scale=1.0, seed=42)
+    dropped = (ttnn.to_torch(out).float() == 0).float()
+    tiles = dropped.unfold(0, 32, 32).unfold(1, 32, 32).reshape(-1, 32, 32)
+
+    tile_rate_std = tiles.mean(dim=(1, 2)).std(unbiased=False).item()
+    iid_std = math.sqrt(prob * (1 - prob) / (32 * 32))
+    assert 0.75 * iid_std < tile_rate_std < 1.25 * iid_std, (
+        f"per-tile drop-rate std {tile_rate_std:.5f} is not close to the IID expectation {iid_std:.5f}; "
+        "drop decisions may be correlated within tiles"
+    )
+
+    adjacent_column_correlations = torch.stack(
+        [
+            torch.corrcoef(torch.stack((tiles[:, :, col].flatten(), tiles[:, :, col + 1].flatten())))[0, 1]
+            for col in range(31)
+        ]
+    )
+    worst = adjacent_column_correlations.abs().max().item()
+    assert worst < 0.05, f"worst adjacent-column correlation {worst:.4f} exceeds 0.05"
+
+    per_position = tiles.reshape(tiles.shape[0], -1).T  # (1024 positions, tiles)
+    distinct = torch.unique(per_position, dim=0).shape[0]
+    assert distinct == 32 * 32, f"only {distinct} of 1024 tile positions have distinct masks across tiles"
