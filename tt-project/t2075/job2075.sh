@@ -11,7 +11,7 @@ START=$(date +%s)
 PHASE=${1:?phase}; BUDGET=${2:?budget}
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "job2075: budget 150..570, got $BUDGET"; exit 2; }
 case $PHASE in
-  dec1) ARMS=v6-asrun,au-asrun,v6-ov32,v6-shift1,v6-hifi4,v6-gather,v6-neighbor;;
+  dec1) ARMS=v6-asrun,t6-asrun,au-asrun,v6-ov32,v6-shift1,v6-hifi4,v6-gather,v6-neighbor;;
   float1) ARMS=v6-float;;
   *) echo "job2075: unknown phase $PHASE"; exit 2;;
 esac

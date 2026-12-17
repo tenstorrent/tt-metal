@@ -3,6 +3,8 @@
 Arms (T2075_ARMS, comma list), each one decode of a latent file already on disk:
   v6-asrun     v6's latents (first + last + voice, task 1870) decoded as job 432 ran: yuv420 on the device,
                tile overlap 64 (the constructor default), attention at HiFi4, strips exchange, join beside the decode
+  t6-asrun     t6's latents (the twin without the voice: first + last pictures, fl2va_bf16, same job chain as v6),
+               same decoder and settings
   au-asrun     the authors' no-voice latents (CPU run, 32 latent frames) through the same decoder and settings
   v6-ov32      v6, tile overlap 32
   v6-hifi4     v6, every decoder matmul at HiFi4
@@ -39,6 +41,7 @@ DEADLINE = float(os.environ["T2075_DEADLINE"])
 JOB = os.environ.get("T2075_JOB", "nojob")
 MP = os.environ["MINIMAX_H3_MODEL_PATH"]
 V6 = "/home/smarton/fasth3/data/flash-fl-voice-packet/v6/dump/vae-latent.npy"
+T6 = "/home/smarton/fasth3/data/flash-fl-voice-packet/t6/dump/vae-latent.npy"
 AU = "/home/smarton/fasth3/data/flash-authors-ref/relay/ref-fl-s42-f4/final-latents.pt"
 REGIONS = {"rail": (1190, 1326, 219, 261), "reel": (620, 681, 428, 462)}  # x0, x1, y0, y1
 MARGIN = 24
@@ -82,8 +85,8 @@ def _latents(name):
         z = torch.load(AU, map_location="cpu", weights_only=False).float()
         path = AU
     else:
-        z = torch.from_numpy(np.load(V6)).float()
-        path = V6
+        path = {"v6": V6, "t6": T6}[name]
+        z = torch.from_numpy(np.load(path)).float()
     return z, {"latents": path, "latents_sha256": _sha(z.numpy()), "latents_shape": list(z.shape)}
 
 

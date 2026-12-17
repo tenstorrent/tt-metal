@@ -98,3 +98,28 @@ reference); rows by 15:30 PST (`--milestone flicker-device-rows`).
   (5) PSNR of au-asrun against the authors' export; (6) crops to the private folder + SHA256SUMS; (7) rows note in
   chat, `ttp obligation receipt o1133 "<evidence>" --milestone flicker-device-rows` (due 15:30 PST).
 - Authors' VAE on yyz2-d26u08 still running (probe in the section above).
+
+## State at 13:48 PST (chain waits its turn on blx04; t6 arm and the read script added)
+
+- The chain `chain2075` (run 8447, `ttp detach`) is still refused at submit: task 2073's job 449 waits on
+  blx04 (one FastH3 job at a time). It retries every 90 s for 90 min. Nothing to fix.
+- New arm `t6-asrun` in dec1 (second in the order): t6's latents
+  (`/home/smarton/fasth3/data/flash-fl-voice-packet/t6/dump/vae-latent.npy`, the twin WITHOUT the voice,
+  first + last pictures, `fl2va_bf16`, same job chain as v6) through the same decoder and settings.
+  With v6-asrun and au-asrun it gives the cheapest split: same decoder, three latent sets
+  (voice form on ref2va_bf16; no-voice twin on fl2va_bf16; the authors' CPU latents).
+- `tt-project/t2075/read2075.sh` (copy at `/home/smarton/fasth3/data/t2075/kit/read2075.sh`, measure
+  scripts at `kit/scratch/`): all host reads in one call, each through fasth3-cpu, each kept in
+  `/home/smarton/fasth3/data/t2075/out/reads/<read>.txt`, skipped when there; the rows are joined in
+  `/home/smarton/fasth3/data/t2075/out/rows2075.txt`; crops of v6-asrun, t6-asrun, au-asrun, v6-ov32,
+  v6-float go to `/home/smarton/fasth3/private/t2075-phase17/` and SHA256SUMS is rewritten.
+  Next wake: run it (again, it only does what is missing), read rows2075.txt, LOOK at the crops,
+  then the rows note and `ttp obligation receipt o1133 "<evidence>" --milestone flicker-device-rows`
+  (due 15:30 PST).
+- d26u08: the authors' VAE on v6's latents, 4 windows, ends about 14:18 PST; then pull
+  `out/v6/regions.npz`, `scratch/cmp2075.py <regions.npz> /home/smarton/fasth3/data/t2075/out/dec1/v6-asrun.yuv`,
+  remove `in/` and `out/` there.
+- How to read the three asrun arms: if t6-asrun and au-asrun are steady (rail d2 other about 0.1-0.3 raw)
+  and v6-asrun repeats job 432 (rail 1.03 / 1.95 at 17k), the decoder is cleared and the level comes with
+  the latents of the voice form. Then the open split is ref2va_bf16 weights against the voice rows: a
+  ref2va_bf16 render with no reference, latents kept (a pipeline job; not in the packet).
