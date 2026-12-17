@@ -680,7 +680,7 @@ def test_refiner_memory_after_preview(mesh_device):
                          preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
                          refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"))  # fmt: skip
     pipe.config.num_inference_steps = 2
-    pipe.refiner_config.num_inference_steps = 1
+    pipe.refiner_config.num_inference_steps = 2
     pipe.load(refine=True, images=True)
     log_dram(mesh_device, "after load")
     prompt, images = ref2vid_inputs(2, 1)  # the reference sample 1: 2,525 tokens with the hint
@@ -738,14 +738,15 @@ def test_refiner_memory_after_preview(mesh_device):
             return out
 
         setattr(tr, name, wrapped)
-    for n, force512 in ((2048, False), (2049, False)):
+    for n, force512 in ((2048, False), (2049, False), (2525, False), (7000, False)):
         txt = (torch.randn(n, 5120, generator=gen) * 0.5).bfloat16()
         tr.window_k_chunk = (lambda rows, k: 512) if force512 else k_chunk
         name = f"{n} tokens{' K 512' if force512 else ''}"
         try:
             pipe.refine(latent, txt, null_text, seed=SEED)
             logger.info(f"REFINER MEMORY refine with {name}: ok, rows {pipe.run_info.get('refiner_rows')}, "
-                        f"K {pipe.run_info.get('refiner_k_chunk')}")  # fmt: skip
+                        f"K {pipe.run_info.get('refiner_k_chunk')}, first step {pipe.timings['refiner_first_step_s']:.2f} "
+                        f"s, {pipe.timings['refiner_s_per_step']:.2f} s/step")  # fmt: skip
         except Exception as e:  # noqa: BLE001
             logger.info(f"REFINER MEMORY refine with {name}: {str(e).splitlines()[0][:300]}")
             logger.info("REFINER MEMORY traceback: " + " | ".join(

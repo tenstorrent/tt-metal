@@ -479,10 +479,18 @@ class Magi2Pipeline:
             set_flow_timesteps(sched, steps, rc.shift)
             z = self.config.z_dim
             t0 = time.time()
+            # A prompt past 2,048 tokens gives the conditional sequence larger shards than the negative prompt's: their
+            # attention's gathered K / V buffers (about 1 GiB per chip a set) differ in shape, and both sets do not fit
+            # beside the resident models. Then each forward's set is freed after it (a device sync between them).
+            one_set = seqs[0].rows.rows_per_shard == seqs[1].rows.rows_per_shard
             for i, t in enumerate(sched.timesteps):
                 tokens = x[0].permute(1, 2, 3, 0).reshape(-1, z)
                 # both forwards queued before the first download: no host round trip between them on the device
-                outs = [model.velocity(s, r, tokens) for s, r in zip(seqs, text_rows)]
+                outs = []
+                for s, r in zip(seqs, text_rows):
+                    outs.append(model.velocity(s, r, tokens))
+                    if not one_set:
+                        release_pool(self.layout.ccl_manager)
                 vc, vu = (s.download_video(o, z) for s, o in zip(seqs, outs))
                 for o in outs:
                     ttnn.deallocate(o)
