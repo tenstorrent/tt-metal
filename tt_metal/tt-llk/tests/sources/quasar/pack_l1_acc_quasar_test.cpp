@@ -240,6 +240,34 @@ inline bool l1_acc_on_block(const int l1_acc, const std::uint32_t block)
     return l1_acc != 0 && block != 0;
 }
 
+constexpr bool same_tile = L1_ACC_DST == PackL1AccDst::SameTile;
+
+// PerTile: Dest tile t of every block packs into L1 tile t. SameTile is SDPA's reduce sequence: block b's
+// first Dest tile overwrites L1 tile b and its other tiles accumulate into it, whatever L1_ACC says.
+inline void pack_l1_acc_block(const int l1_acc, const std::uint32_t block, const std::uint32_t tiles_in_block)
+{
+    if constexpr (same_tile)
+    {
+        _llk_pack_set_l1_acc_<p_pacr::PACK0>(false /*l1_acc_en*/);
+        for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
+        {
+            if (tile == 1)
+            {
+                _llk_pack_set_l1_acc_<p_pacr::PACK0>(true /*l1_acc_en*/);
+            }
+            _llk_pack_(tile, block, ckernel::DEFAULT_TENSOR_SHAPE);
+        }
+    }
+    else
+    {
+        _llk_pack_set_l1_acc_<p_pacr::PACK0>(l1_acc_on_block(l1_acc, block) /*l1_acc_en*/);
+        for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
+        {
+            _llk_pack_(tile, tile, ckernel::DEFAULT_TENSOR_SHAPE);
+        }
+    }
+}
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -299,11 +327,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < output_num_blocks; block++)
                 {
-                    _llk_pack_set_l1_acc_<p_pacr::PACK0>(l1_acc_on_block(L1_ACC, block) /*l1_acc_en*/);
-                    for (std::uint32_t tile = 0; tile < output_tiles_in_block; tile++)
-                    {
-                        _llk_pack_(tile, tile, ckernel::DEFAULT_TENSOR_SHAPE);
-                    }
+                    pack_l1_acc_block(L1_ACC, block, output_tiles_in_block);
                 }
             }
         }
@@ -313,11 +337,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < output_num_blocks; block++)
                 {
-                    _llk_pack_set_l1_acc_<p_pacr::PACK0>(l1_acc_on_block(L1_ACC, block) /*l1_acc_en*/);
-                    for (std::uint32_t tile = 0; tile < output_tiles_in_block; tile++)
-                    {
-                        _llk_pack_(tile, tile, ckernel::DEFAULT_TENSOR_SHAPE);
-                    }
+                    pack_l1_acc_block(L1_ACC, block, output_tiles_in_block);
                     _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
             }

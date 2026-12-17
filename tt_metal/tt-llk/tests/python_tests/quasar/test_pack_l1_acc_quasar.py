@@ -4,6 +4,7 @@
 from typing import List
 
 import pytest
+import torch
 from helpers.constraints import is_valid_quasar_dest_mode_conversion
 from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat, FormatConfig
@@ -15,6 +16,7 @@ from helpers.golden_generators import (
 from helpers.llk_params import (
     DestAccumulation,
     L1Accumulation,
+    PackL1AccDst,
     PerfRunType,
     ReluConfig,
 )
@@ -35,6 +37,7 @@ from helpers.test_config import BootMode
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     L1_ACC,
+    L1_ACC_DST,
     LOOP_FACTOR,
     NUM_BLOCKS,
     NUM_FACES,
@@ -120,9 +123,18 @@ ALL_PACK_L1_ACC_COMBINATIONS = generate_qsr_pack_l1_acc_combinations(
 # block overwrites, so the output holds the last block. Shared with the perf module.
 L1_ACC_MODES = [L1Accumulation.No, L1Accumulation.Yes]
 
+# Reduce into one tile, as SDPA's streaming max/sum reduce does: every Dest tile of a block packs into
+# that block's one L1 tile. Accumulation is the point, so l1_acc is Yes only. The sizes and axis
+# values match the Wormhole/Blackhole same-tile sweep; shared with the perf module.
+SAME_TILE_INPUT_DIMENSIONS = [[128, 64], [512, 64]]
+SAME_TILE_AXES = {
+    "l1_acc": [L1Accumulation.Yes],
+    "l1_acc_dst": [PackL1AccDst.SameTile],
+}
 
-def narrowing_int_spec(formats: FormatConfig, num_blocks: int):
-    """Int32 stimuli for an 8-bit integer output whose sum over *num_blocks* still fits it.
+
+def narrowing_int_spec(formats: FormatConfig, num_partials: int):
+    """Int32 stimuli for an 8-bit integer output whose sum of *num_partials* partials still fits it.
 
     The default Int32 range saturates every packed 8-bit value, which makes the l1_acc=No
     golden equal to the accumulated one. With every partial and the running sum in range,
@@ -132,10 +144,10 @@ def narrowing_int_spec(formats: FormatConfig, num_blocks: int):
     if formats.input_format != DataFormat.Int32:
         return None
     if formats.output_format == DataFormat.Int8:
-        bound = 127 // num_blocks  # sign-magnitude Int8 holds [-127, 127]
+        bound = 127 // num_partials  # sign-magnitude Int8 holds [-127, 127]
         return StimuliSpec.uniform(low=-bound, high=bound)
     if formats.output_format == DataFormat.UInt8:
-        return StimuliSpec.uniform(low=0, high=255 // num_blocks)
+        return StimuliSpec.uniform(low=0, high=255 // num_partials)
     return None
 
 
@@ -160,6 +172,7 @@ def test_pack_l1_acc_quasar(
     *,
     is_perf=False,
     perf_report=None,
+    l1_acc_dst=PackL1AccDst.PerTile,
 ):
     tile_rows, tile_cols = TILE_DIMENSIONS
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(
@@ -179,7 +192,10 @@ def test_pack_l1_acc_quasar(
         BlocksCalculationAlgorithm.Standard,
     )
 
-    stimuli_spec = narrowing_int_spec(formats, output_num_blocks)
+    same_tile = l1_acc_dst == PackL1AccDst.SameTile
+    stimuli_spec = narrowing_int_spec(
+        formats, output_tiles_in_block if same_tile else output_num_blocks
+    )
     src_A, _, src_B, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_dimensions,
@@ -210,18 +226,39 @@ def test_pack_l1_acc_quasar(
             face_r_dim=face_r_dim,
         )
 
-        # This test accumulates the results of each block on top of each other
-        # Slice the full golden into per-block partials and accumulate
-        elements_per_block = output_tiles_in_block * num_faces * face_r_dim * FACE_C_DIM
-        partials = [
-            full_golden[block * elements_per_block : (block + 1) * elements_per_block]
-            for block in range(output_num_blocks)
-        ]
-        if l1_acc == L1Accumulation.No:
-            partials = partials[-1:]
-        golden_tensor = generate_golden.accumulate_l1(
-            partials, data_format=formats.output_format
-        )
+        elements_per_tile = num_faces * face_r_dim * FACE_C_DIM
+        elements_per_block = output_tiles_in_block * elements_per_tile
+        if same_tile:
+            # L1 tile b holds block b's tiles summed in pack order.
+            golden_tensor = torch.cat(
+                [
+                    generate_golden.accumulate_l1(
+                        [
+                            full_golden[start : start + elements_per_tile]
+                            for start in range(
+                                block * elements_per_block,
+                                (block + 1) * elements_per_block,
+                                elements_per_tile,
+                            )
+                        ],
+                        data_format=formats.output_format,
+                    )
+                    for block in range(output_num_blocks)
+                ]
+            )
+        else:
+            # Block b's tiles accumulate onto the same output tiles as every other block.
+            partials = [
+                full_golden[
+                    block * elements_per_block : (block + 1) * elements_per_block
+                ]
+                for block in range(output_num_blocks)
+            ]
+            if l1_acc == L1Accumulation.No:
+                partials = partials[-1:]
+            golden_tensor = generate_golden.accumulate_l1(
+                partials, data_format=formats.output_format
+            )
 
     unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
 
@@ -234,6 +271,7 @@ def test_pack_l1_acc_quasar(
         "templates": [
             LOOP_FACTOR(loop_factor),
             DEST_SYNC(dest_sync),
+            L1_ACC_DST(l1_acc_dst),
         ],
         "runtimes": [
             generate_input_dim(input_dimensions, input_dimensions),
@@ -261,7 +299,7 @@ def test_pack_l1_acc_quasar(
             formats.output_format,
             tile_count_A=tile_cnt,
             tile_count_B=tile_cnt,
-            tile_count_res=output_tiles_in_block,
+            tile_count_res=output_num_blocks if same_tile else output_tiles_in_block,
             num_faces=num_faces,
             face_r_dim=face_r_dim,
             tile_dimensions=TILE_DIMENSIONS,
@@ -292,3 +330,30 @@ def test_pack_l1_acc_quasar(
     )
 
     assert test_passed, "Assert against golden failed"
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(PACK_L1_ACC_FLAT_NAMES, ALL_PACK_L1_ACC_COMBINATIONS),
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+    **SAME_TILE_AXES,
+    input_dimensions=runtime(SAME_TILE_INPUT_DIMENSIONS),
+)
+def test_pack_l1_acc_same_tile_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    l1_acc,
+    l1_acc_dst,
+    input_dimensions,
+):
+    test_pack_l1_acc_quasar(
+        formats,
+        dest_acc,
+        dest_sync,
+        l1_acc,
+        input_dimensions,
+        run_types=[PerfRunType.L1_TO_L1],
+        loop_factor=1,
+        l1_acc_dst=l1_acc_dst,
+    )
