@@ -10,7 +10,12 @@ parameters that their function bodies do not consume only obscures that contract
 import re
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).parents[4]
+import pytest
+
+# tests/hardware_free -> tests -> tt-llk -> tt_metal -> repository root
+TT_LLK = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[4]
+ARCHITECTURES = ("blackhole", "wormhole_b0")
 
 SFPU_TARGETS = {
     "ckernel_sfpu_abs.h": {"calculate_abs": ("APPROXIMATION_MODE",)},
@@ -164,32 +169,51 @@ def _check_targets(root, targets):
     return failures
 
 
-def test_unused_template_parameters_are_unnamed():
-    failures = []
-    for architecture, llk_architecture in (
-        ("blackhole", "blackhole"),
-        ("wormhole_b0", "wormhole_b0"),
-    ):
-        sfpu_root = (
-            REPO_ROOT / "tt_metal/hw/ckernels" / architecture / "metal/llk_api/llk_sfpu"
-        )
-        targets = {name: dict(functions) for name, functions in SFPU_TARGETS.items()}
-        if architecture == "blackhole":
-            targets["ckernel_sfpu_topk.h"] = {
-                **targets["ckernel_sfpu_topk.h"],
-                "_bitonic_topk_phases_steps": ("APPROXIMATION_MODE",),
-            }
-        else:
-            targets["ckernel_sfpu_recip.h"] = {
-                "_calculate_reciprocal_internal_": ("ITERATIONS",)
-            }
-        failures.extend(_check_targets(sfpu_root, targets))
-
-        llk_root = REPO_ROOT / "tt_metal/tt-llk" / f"tt_llk_{llk_architecture}"
-        failures.extend(_check_targets(llk_root, LLK_TARGETS))
-
+def _assert_no_failures(failures):
     assert (
         not failures
     ), f"{len(failures)} unused template parameters are still named:\n" + "\n".join(
         failures
     )
+
+
+@pytest.mark.parametrize("architecture", ARCHITECTURES)
+def test_unused_llk_template_parameters_are_unnamed(architecture):
+    targets = {name: dict(functions) for name, functions in LLK_TARGETS.items()}
+    if architecture == "blackhole":
+        # The Blackhole body is entirely commented out, so no parameter is used.
+        targets["common/inc/cpack_common.h"] = {
+            "program_packer_untilized_destination": (
+                "block_ct_dim",
+                "full_ct_dim",
+                "diagonal",
+            )
+        }
+    _assert_no_failures(_check_targets(TT_LLK / f"tt_llk_{architecture}", targets))
+
+
+@pytest.mark.parametrize("architecture", ARCHITECTURES)
+def test_unused_sfpu_template_parameters_are_unnamed(architecture):
+    sfpu_root = (
+        REPO_ROOT / "tt_metal/hw/ckernels" / architecture / "metal/llk_api/llk_sfpu"
+    )
+    if not sfpu_root.is_dir():
+        pytest.skip("standalone tt-llk checkout: no tt-metal llk_sfpu headers to check")
+    targets = {name: dict(functions) for name, functions in SFPU_TARGETS.items()}
+    if architecture == "blackhole":
+        targets["ckernel_sfpu_topk.h"] = {
+            **targets["ckernel_sfpu_topk.h"],
+            "_bitonic_topk_phases_steps": ("APPROXIMATION_MODE",),
+        }
+    else:
+        targets["ckernel_sfpu_recip.h"] = {
+            "_calculate_reciprocal_internal_": ("ITERATIONS",)
+        }
+        # None of the Wormhole quant init bodies use SIGN_MAGNITUDE_FORMAT.
+        targets["ckernel_sfpu_quant.h"] = {
+            **targets["ckernel_sfpu_quant.h"],
+            "quant_init": ("APPROXIMATION_MODE", "SIGN_MAGNITUDE_FORMAT"),
+            "requant_init": ("APPROXIMATION_MODE", "SIGN_MAGNITUDE_FORMAT"),
+            "dequant_init": ("APPROXIMATION_MODE", "SIGN_MAGNITUDE_FORMAT"),
+        }
+    _assert_no_failures(_check_targets(sfpu_root, targets))

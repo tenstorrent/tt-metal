@@ -70,7 +70,7 @@ inline void _llk_math_hw_configure_(const std::uint32_t srca_data_format, const 
 /**
  * @brief Block the math thread until the destination register is available for writing.
  *
- * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
+ * @tparam Dst: Unused; kept for API compatibility. Destination sync mode, values = <SyncHalf/SyncFull>
  */
 template <DstSync /*Dst*/>
 inline void _llk_math_wait_for_dest_available_()
@@ -87,7 +87,7 @@ inline void _llk_math_wait_for_dest_available_()
  * the just-finished half while math proceeds in the other.
  *
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
- * @tparam is_fp32_dest_acc_en: Whether FP32 accumulation in the destination register is enabled.
+ * @tparam is_fp32_dest_acc_en: Unused; kept for API compatibility. Whether FP32 accumulation in the destination register is enabled.
  */
 template <DstSync Dst, bool /*is_fp32_dest_acc_en*/>
 inline void _llk_math_dest_section_done_()
@@ -107,7 +107,7 @@ inline void _llk_math_dest_section_done_()
  * SyncHalf double-buffering) and resets the DEST offset and section base.
  *
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
- * @tparam is_fp32_dest_acc_en: Whether FP32 accumulation in the destination register is enabled.
+ * @tparam is_fp32_dest_acc_en: Unused; kept for API compatibility. Whether FP32 accumulation in the destination register is enabled.
  */
 template <DstSync Dst, bool /*is_fp32_dest_acc_en*/>
 inline void _llk_math_pack_sync_init_()

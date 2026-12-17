@@ -38,7 +38,7 @@ inline bool eltwise_unary_b2d_uses_movb2d(const std::uint32_t dst_format)
  * (Issue #449) and an extra zero-flag clear (budabackend#2730); otherwise runs the preconfigured datacopy MOP.
  *
  * @tparam type: Datacopy direction, values = <A2D/B2D>
- * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
+ * @tparam Dst: Unused; kept for API compatibility. Destination sync mode, values = <SyncHalf/SyncFull>
  * @tparam is_fp32_dest_acc_en: Enable FP32 accumulation in the destination register.
  * @tparam src_b_bcast_type: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
  * @tparam unpack_to_dest: Unpack writes directly to dest (vs. via source registers).

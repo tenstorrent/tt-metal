@@ -166,7 +166,7 @@ inline void _llk_init_packer_dest_offset_registers_(const std::uint32_t face_r_d
  * @note Pair with @ref _llk_math_pack_sync_init_ on the math thread, which re-seeds the MATH_PACK handshake.
  *
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
- * @tparam is_fp32_dest_acc_en: True if the destination register accumulates in FP32.
+ * @tparam is_fp32_dest_acc_en: Unused; kept for API compatibility. True if the destination register accumulates in FP32.
  * @tparam pack_mode: Packing layout, values = <Default/Untilize>
  * @param face_r_dim: Number of rows per face.
  * @param narrow_tile: True if the tile occupies fewer than the full set of packer interfaces.

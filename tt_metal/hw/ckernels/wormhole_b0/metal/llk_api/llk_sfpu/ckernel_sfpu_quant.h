@@ -406,7 +406,7 @@ inline void _int8_out_xor_row_pair_() {
 // values [-128, 127] in an int32 container, UInt8 [0, 255], and Int8 packs the 2's complement byte.
 template <
     bool /*APPROXIMATION_MODE*/,
-    bool SIGN_MAGNITUDE_FORMAT /*unused*/ = false,
+    bool /*SIGN_MAGNITUDE_FORMAT*/ = false,
     DataFormat OUTPUT_FORMAT = DataFormat::Int32>
 void quant_init(const std::uint32_t zero_point) {
     static_assert(
@@ -436,7 +436,7 @@ void quant_init(const std::uint32_t zero_point) {
 
 template <
     bool /*APPROXIMATION_MODE*/,
-    bool SIGN_MAGNITUDE_FORMAT /*unused*/ = false,
+    bool /*SIGN_MAGNITUDE_FORMAT*/ = false,
     DataFormat OUTPUT_FORMAT = DataFormat::Int32,
     bool INT8_INPUT = false>
 void requant_init(const uint zero_point, const uint out_zero_point = 0) {
@@ -471,7 +471,7 @@ void requant_init(const uint zero_point, const uint out_zero_point = 0) {
     }
 }
 
-template <bool /*APPROXIMATION_MODE*/, bool SIGN_MAGNITUDE_FORMAT /*unused*/ = false, bool INT8_INPUT = false>
+template <bool /*APPROXIMATION_MODE*/, bool /*SIGN_MAGNITUDE_FORMAT*/ = false, bool INT8_INPUT = false>
 void dequant_init(const std::uint32_t zero_point) {
     // One-time setup for calculate_dequant_int32; see quant_init for the
     // record/replay rationale. The caller passes -zero_point (so the

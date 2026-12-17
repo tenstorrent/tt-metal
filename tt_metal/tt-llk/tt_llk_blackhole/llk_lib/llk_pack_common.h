@@ -128,7 +128,7 @@ inline void _llk_init_packer_dest_offset_registers_()
  * @note Pair with @ref _llk_math_pack_sync_init_ on the math thread, which re-seeds the MATH_PACK handshake.
  *
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
- * @tparam is_fp32_dest_acc_en: True if the destination register accumulates in FP32.
+ * @tparam is_fp32_dest_acc_en: Unused; kept for API compatibility. True if the destination register accumulates in FP32.
  * @ref _llk_init_packer_dest_offset_registers_ performs the dest-offset register setup.
  */
 template <DstSync Dst, bool /*is_fp32_dest_acc_en*/>

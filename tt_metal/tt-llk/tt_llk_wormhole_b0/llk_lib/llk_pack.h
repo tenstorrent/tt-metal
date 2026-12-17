@@ -426,8 +426,8 @@ inline void _llk_pack_uninit_()
  * Selects the source dest tile, programs the L1 destination address, and runs the packer MOP.
  * Untilize mode emits a closing PACR, and the multi-tile path runs the multi-tile pack sequence.
  *
- * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
- * @tparam is_fp32_dest_acc_en: True if the destination register accumulates in FP32.
+ * @tparam Dst: Unused; kept for API compatibility. Destination sync mode, values = <SyncHalf/SyncFull>
+ * @tparam is_fp32_dest_acc_en: Unused; kept for API compatibility. True if the destination register accumulates in FP32.
  * @tparam pack_mode: Packing layout, values = <Default/Untilize> (Tilize not supported here)
  * @param tile_index: Index of the source tile in the destination register.
  * @param address: L1 destination address for the packed tile.
