@@ -49,6 +49,19 @@ def test_device_config_fsdp_fused_linear_needs_fsdp(expect_error):
         DeviceConfig({"device_config": {"fsdp_fused_linear": True}})
 
 
+def test_device_config_sp_fused_linear_defaults_to_off():
+    assert DeviceConfig({"device_config": {"enable_sp": True}}).sp_fused_linear is False
+
+
+def test_device_config_sp_fused_linear_parsed():
+    assert DeviceConfig({"device_config": {"enable_sp": True, "sp_fused_linear": True}}).sp_fused_linear is True
+
+
+def test_device_config_sp_fused_linear_needs_sp(expect_error):
+    with expect_error(ValueError, "sp_fused_linear needs enable_sp"):
+        DeviceConfig({"device_config": {"sp_fused_linear": True}})
+
+
 def test_device_config_fsdp_replicate_params_parsed():
     cfg = DeviceConfig({"device_config": {"fsdp_replicate_params": ["q_norm.weight", "k_norm.weight"]}})
     assert cfg.fsdp_replicate_params == ["q_norm.weight", "k_norm.weight"]
