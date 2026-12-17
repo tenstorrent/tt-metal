@@ -8090,6 +8090,10 @@ changed, warm planning max 90 ms; the sweep cells plan in 0.1-20 ms).**
   - Q K^T, K^T batch-sharded: 0.591-0.978; 8 heads S 4096 d 128 and 32 heads S 4096 d 128: tt-metal rejects every config
     (L1), automatmul runs (45.2 / 91.4 us).
   - Q K^T, K interleaved (transpose_b): 0.266-0.951 (32 heads S 4096: tt rejects).
+- Galaxy (289370, bh-glx-110-a09u14 die 0, tree a76449f20ae): `-k batched` 19 passed; races 5 x 100k (out L1 / DRAM, 32
+  heads, K^T-sharded N 1024, V BLOCK_SHARDED column), 0 mismatches; P V 2.835 vs 2.911 (0.974); GDN B4 5.13 vs 6.60, B384
+  27.83 vs 42.92; 17 attention cells 0.37-0.989 of tt except PV-1's P V 32 heads S 1024 d 128 V interleaved, 16.92 vs
+  15.02 (1.127).
 
 **The attention sweep** (QB2; M 32; S 128 / 256 / 1024 / 4096; heads 8 / 32; d 64 / 128; Q K^T and P V; the second
 operand L1 interleaved, or batch-sharded one head per core as tt-metal's reuse config takes it: V [S, d] shards, K^T
