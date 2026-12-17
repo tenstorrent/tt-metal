@@ -200,8 +200,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             }
             else
             {
-                // Stand-in lender: unpack takes each section's DEST bank through the loan, as in production.
-                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
+                // Stand-in lender: unpack takes each result tile's DEST section through the loan, as in production.
+                for (std::uint32_t pass = 0; pass < LOOP_FACTOR * TILE_CNT; ++pass)
                 {
                     _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
                     _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
