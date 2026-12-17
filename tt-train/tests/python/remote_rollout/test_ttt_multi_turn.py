@@ -370,7 +370,7 @@ def _record_prefill(monkeypatch, sampler):
 def test_append_to_previous_matches_full_prefill(sampler, monkeypatch):
     tok = sampler.tokenizer
     prompts = [_task_ids(tok, NUMBERS), _task_ids(tok, OTHER_NUMBERS)]
-    first, _ = sampler.generate_and_get_log_probs(prompts, [16, 24])
+    first, _ = sampler.generate_and_get_log_probs(prompts, [1, 1])  # prefill only: the cached K/V come from prefill
     response = tok.encode(Qwen3ToolCallParser(tok).tool_response_text(["391"]), add_special_tokens=False)
     appended = [response, response]
     start_pos = [len(p) + len(c) - 1 for p, c in zip(prompts, first)]
@@ -389,7 +389,7 @@ def test_append_to_previous_matches_full_prefill(sampler, monkeypatch):
     without_cache, _ = sampler.generate_and_get_log_probs(appended, [32, 32], append_to_previous=True)
     assert without_cache != infill
 
-    # Greedy tokens can differ at near-ties (cached K/V come from decode), so compare up to the first difference.
+    # Greedy tokens can differ at near-ties, so compare up to the first difference.
     full, full_lp = sampler.generate_and_get_log_probs(
         [p + c + a for p, c, a in zip(prompts, first, appended)], [32, 32]
     )
