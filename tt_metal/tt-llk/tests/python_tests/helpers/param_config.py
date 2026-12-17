@@ -1165,13 +1165,15 @@ PERF_INPUT_DIMENSIONS = (
     [32, 512],
 )
 
-# One representative per HW tile MOP class. Intersect with each test's functional
+# One representative per HW tile MOP class, plus (2, 32) because production Quasar
+# models run 2 x 32 tiles. Intersect with each test's functional
 # tile-size set via ``select_perf_tile_sizes`` instead of pinning a single shape.
 PERF_TILE_SIZES = (
     (32, 32),  # 4-face standard
     (16, 16),  # 1-face
     (32, 16),  # 2-face narrow
-    (1, 32),  # tiny-tile MOP (shared with 2/4/8 x 32)
+    (1, 32),  # tiny-tile MOP (shared with 4/8 x 32)
+    (2, 32),  # tiny-tile MOP, model shape
 )
 
 
