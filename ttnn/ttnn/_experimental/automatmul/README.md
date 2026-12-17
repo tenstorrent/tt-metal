@@ -48,12 +48,12 @@ The full matrix, with the serving mode, the conversion cost and the test of each
 
 | | native |
 |---|---|
-| activation `a` | `[..., M, K]` bf16 / bf8 / bf4 / fp32 in 32x32 tiles (bf16 / bf8 / bf4 also in 16x32 tiles up to 256 rows, bf16 in 8x32 tiles at M <= 32); DRAM or L1 interleaved; L1 width / height / block sharded at any M (any grid, ROW_MAJOR or COL_MAJOR, uneven last shard); leading dims folded into M as a view; `transpose_a` for an interleaved 32x32-tile input of one batch with an interleaved output |
+| activation `a` | `[..., M, K]` bf16 / bf8 / bf4 / fp32 in 32x32 tiles (bf16 / bf8 / bf4 / fp32 also in 16x32 tiles up to 256 rows, bf16 / fp32 in 8x32 tiles at M <= 32; fp32 tiny tiles NAT5); DRAM or L1 interleaved; L1 width / height / block sharded at any M (any grid, ROW_MAJOR or COL_MAJOR, uneven last shard); leading dims folded into M as a view; `transpose_a` for an interleaved 32x32-tile input of one batch with an interleaved output; `in0_column_offset` (a tile-aligned K-column window of a wider interleaved TILE input, ttnn.linear's argument: read in place by the 1D / 2D programs, NAT5) |
 | weight, a ttnn tensor read in place | DRAM interleaved (any N), DRAM WIDTH_SHARDED (a partial last shard too), `[N, K]` with `transpose_b=True`, 32x32 tiles stored transposed (`ttnn.Tile((32, 32), transpose_tile=True)`), L1 interleaved / WIDTH_SHARDED / BLOCK_SHARDED, bf16 / bf8 / bf4 / fp32, K not a multiple of 32 (computed on the zero-padded tile, as tt-metal) |
 | batched second operand `[..., B, K, N]` | DRAM interleaved, DRAM HEIGHT_SHARDED by batch, L1 interleaved (a GDN state, attention's K); a runtime operand re-allocated every call is wrapped and planned once per tensor spec, not per address |
 | weight, prepared | `prepare_weight(device, torch_w)`: the strip layout, still the fastest for bf4, small weights and mid M (see "Weight layout") |
 | output | bf16 / fp32 / bf8 / bf4 (block-float in 32x32 and 16x32 tiles), tiles of the input's height; DRAM (default) or L1 interleaved; L1 sharded with a spec (ROW_MAJOR or COL_MAJOR) or `L1_WIDTH_SHARDED_MEMORY_CONFIG`; a preallocated output of that spec; `dtype=None` gives the input's dtype, as `ttnn.matmul` |
-| epilogue | fused activation: relu, silu, gelu, gelu_approx, gelu_tanh, tanh, sigmoid, sigmoid_approx, relu6, hardsigmoid, hardtanh, selu, softplus (strings, `ttnn.UnaryOpType` or `ttnn.UnaryWithParam`, or `program_config.fused_activation`); SwiGLU on a paired weight; a row bias (`[N]`, `[1, N]`, `[1, 1, 1, N]`) fused as `act(a W + b)` in BANDS / GATHER / 2D / 1D |
+| epilogue | fused activation: relu, silu, gelu, gelu_approx, gelu_tanh, tanh, sigmoid, sigmoid_approx, relu6, hardsigmoid, hardtanh, selu, softplus (strings, `ttnn.UnaryOpType` or `ttnn.UnaryWithParam`, or `program_config.fused_activation`); SwiGLU on a paired weight; a row bias (`[N]`, `[1, N]`, `[1, 1, 1, N]`) fused as `act(a W + b)` in BANDS / GATHER / 2D / 1D / ROWS (NAT5: wdist distributes it with the weight) |
 | arguments | `compute_kernel_config` (fidelity; `fp32_dest_acc_en`), `program_config` on the whole grid (see below), `sub_device_id` on a rectangular sub-device, `output_tile` = the output's tile, an empty `prefetcher_pipes`, trace capture of warmed signatures, the program cache |
 | devices | Blackhole dies with 8 DRAM banks and an 11 x 10 (QB2 / p300c) or 12 x 10 (Galaxy) worker grid; one die or a mesh (one program on every die; weights replicated or split per device) |
 
@@ -63,14 +63,22 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
 
 ### Converted (one extra op each)
 
-* activation: fp32 in 8x32 / 16x32 tiles (typecast to bf16), ROW_MAJOR (tilize), bf16 / fp32 in 16x32 tiles above 256
-  rows (retile), DRAM sharded or an ND / unusual L1 shard spec (to interleaved), sharded / tiny-tile / batched `transpose_a`
-  (ttnn.transpose), `in0_column_offset` (one ttnn.slice of the K columns);
-* output: bf8 / bf4 in 8x32 tiles or with a bias added after the call (typecast), DRAM sharded (to_memory_config), a
-  preallocated output of another dtype / placement / layout (copy), `untilize_out` (to_layout);
-* epilogue: a full `[M, N]` bias or a ROWS plan's bias (ttnn.add after the call, the activation after it); an
+* activation: ROW_MAJOR (tilize; tt-metal refuses it), bf16 / fp32 in 16x32 tiles above 256 rows or with no tiny-tile
+  plan at that M (retile; tt-metal reads them in place: open, NAT5), DRAM sharded (to interleaved; tt-metal refuses it)
+  or an ND / unusual L1 shard spec (to interleaved; tt-metal moves it to DRAM itself), sharded / tiny-tile / batched
+  `transpose_a` (ttnn.transpose; tt-metal refuses tiny-tile and multi-tile sharded transpose_a, reads a batched
+  interleaved one in place: open, NAT5);
+* output: bf8 / bf4 in 8x32 tiles or with a bias added after the call (typecast), DRAM sharded (to_memory_config;
+  tt-metal refuses it), a preallocated output of another dtype / placement / layout (copy; tt-metal refuses it),
+  `untilize_out` (to_layout; tt-metal's own untilize_out returns wrong data on BH);
+* epilogue: a full `[M, N]` bias or a SwiGLU pair's bias (ttnn.add after the call, the activation after it; tt-metal
+  adds a full bias after its default program too, and fuses it only in an explicit reuse program config: open, NAT5); an
   activation outside the fused list (`exp`, `sqrt`, `mish`, ...: one ttnn.unary_chain after the call and its bias, as
-  ttnn.linear runs an activation it cannot fuse).
+  ttnn.linear runs an activation it cannot fuse: tt-metal's matmul fuses exactly the fused list above,
+  matmul_utilities.hpp get_activation_type, and throws on any other program_config.fused_activation).
+
+Every conversion left is one of: a configuration tt-metal's matmul refuses (served here with one op, beyond tt-metal),
+one where tt-metal runs the same extra op itself, or one marked "open" (tt-metal reads it in place; not yet native).
 
 ### Refused
 
@@ -145,7 +153,7 @@ o_partial = amm.matmul(attn, w_o)                              # then all-reduce
   emit tiny tiles.
 * **Outputs:** DRAM interleaved by default, in the input's dtype; `memory_config=ttnn.L1_MEMORY_CONFIG` for L1, or an
   L1 sharded config. `activation=` fuses an activation; `bias=` is fused into the kernels (`act(a W + b)`, as
-  ttnn.linear) except for a full `[M, N]` bias or a ROWS plan, where `ttnn.add` runs after the call.
+  ttnn.linear) except for a full `[M, N]` bias (or a SwiGLU pair), where `ttnn.add` runs after the call.
 * **Host cost and tracing:** the first call of a call signature (weight, whole input tiles Mt and tile height, input /
   output placement, activation, dtypes, bias) plans it (~6 ms median, ~79 ms max offline; DESIGN.md §2.39-2.40),
   places its argument tables (one blocking L1 write per new table) and builds its programs (kernels compile once and

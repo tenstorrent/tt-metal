@@ -866,8 +866,8 @@ void bind_automatmul(nb::module_& mod) {
         "KEY:op:p0:p1:p2"; dtype: None / bfloat16 / float32 / bfloat8_b / bfloat4_b; plan: None, "2D", "BANDS", "1D", "ROWS",
         "P<P>c<cs>k<ks>", a band count, or "gather[:P=..,cs=..,ks=..,S=..]". Inputs and outputs the kernels do not read or
         write as given are converted (one ttnn op each) or refused: SUPPORT_MATRIX.md. dtype None = the input's dtype;
-        bias: act(a @ W + bias) as ttnn.linear, fused into the kernels (BANDS, GATHER, 2D, 1D; NAT), added by one ttnn
-        op after the call otherwise (ROWS, SwiGLU, a full [M, N] bias); transpose_a: read in place (1D / 2D) for an
+        bias: act(a @ W + bias) as ttnn.linear, fused into the kernels (BANDS, GATHER, 2D, 1D, ROWS; NAT / NAT5), added by
+        one ttnn op after the call otherwise (SwiGLU, a full [M, N] bias); transpose_a: read in place (1D / 2D) for an
         interleaved 32x32-tile input of one batch with an interleaved output, else transposed first; sub_device_id: the
         plan and programs on that sub-device's worker rectangle (NAT-4); in0_column_offset: a's K columns start at this
         tile-aligned column of a wider interleaved TILE a (ttnn.linear's argument), read in place by 1D / 2D (NAT5). A call signature first seen inside a trace

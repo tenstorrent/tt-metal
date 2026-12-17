@@ -476,6 +476,15 @@ inline void k_wdist(const KCtx& c) {  // wdist.cpp
             c.read(rd1_if(c.k, c.noc, a[7 + 5 * j + 2] * tb), uint8_t(1u << (a[7 + 5 * j] & 7)),
                    "strip rows (line 67; FAB: amm_read)");
         }
+        // NAT5 AMM_BIAS: the bias's NT pages through its TensorAccessor (compile-time args 9..), after the last block's
+        // linked run (wdist.cpp AMM_BIAS block; FAB: amm_read_page)
+        if (has_def(c.k, "AMM_BIAS")) {
+            const Acc ab = acc_at(c.k, 9);
+            if (ab.dram) {
+                c.read(rd1_if(c.k, c.noc, ab.page ? ab.page : cb_page(c.pd, def_u(c.k, "AMM_BIAS", 0))), ALL_BANKS,
+                       "bias (wdist.cpp AMM_BIAS block; FAB: amm_read_page)");
+            }
+        }
     }
 }
 

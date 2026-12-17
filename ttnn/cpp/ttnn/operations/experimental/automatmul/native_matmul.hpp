@@ -79,8 +79,8 @@ void share_last(const ttnn::experimental::prim::automatmul::WeightLayout& from,
 //      tiles); block-float in tiny tiles or with a bias: bf16, then typecast.
 //   memory_config / output: as matmul(); DRAM-sharded or L1 shard specs the writers do not address are converted from
 //      an interleaved result; a preallocated output of another dtype / placement / layout is filled by a copy.
-//   bias: act(a W + b), as ttnn.linear: fused into the kernels (BANDS, GATHER, 2D, 1D; NAT), else added after the
-//      call by ttnn::add with the activation after it (ROWS, SwiGLU, a full [M, N] bias).
+//   bias: act(a W + b), as ttnn.linear: fused into the kernels (BANDS, GATHER, 2D, 1D, ROWS; NAT / NAT5), else added
+//      after the call by ttnn::add with the activation after it (SwiGLU, a full [M, N] bias).
 //   transpose_a: NAT-4: read in place (1D / 2D) for an interleaved [K, M] input in 32x32 tiles of one batch with an
 //      interleaved output; otherwise a's last two dims are transposed first (ttnn::transpose).
 //   sub_device_id: NAT-4: planned and run on that sub-device's worker rectangle (1D / 2D plans; a view of the weight

@@ -198,7 +198,8 @@ def test_use_fallback(device, monkeypatch):
 
 
 def test_use_linear_arguments(device):
-    """ttnn.linear's in0_column_offset (converted: one slice) and prefetcher_pipes (empty: accepted) are no TypeError;
+    """ttnn.linear's in0_column_offset (NAT5: read in place by 1D / 2D, nothing converted) and prefetcher_pipes (empty:
+    accepted) are no TypeError;
     a non-empty prefetcher_pipes is refused like global_cb"""
     w_t, w = weight(device, seed=6)
     torch.manual_seed(7)
@@ -207,7 +208,7 @@ def test_use_linear_arguments(device):
     wq = ttnn.to_torch(wide).float()
     y = amm.linear(wide, w, in0_column_offset=96)
     assert pcc(ttnn.to_torch(y).float(), wq[..., 96:96 + K0] @ w_t) >= 0.998
-    assert any("in0_column_offset" in s for s in w.last_info["io"]), w.last_info
+    assert w.last_info["mode"] in ("1D", "2D") and w.last_info["io"] == [], w.last_info
     with pytest.raises(ValueError, match="in0_column_offset"):
         amm.linear(wide, w, in0_column_offset=16)  # not tile-aligned
     a, a_q = act(device, 32)
