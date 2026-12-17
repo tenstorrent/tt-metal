@@ -19,7 +19,6 @@ from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.ideogram4.pipeline_ideogram4 import Ideogram4Pipeline
-from ....utils.test import line_params, ring_params
 
 # The pipeline needs the gated fp8 checkpoint (create_pipeline raises ValueError without it);
 # skip (don't error) when it isn't configured, matching the component tests.
@@ -29,8 +28,8 @@ _NEEDS_WEIGHTS = pytest.mark.skipif(
 
 PROMPT = "a watercolor painting of a red panda reading a book under a cherry tree, soft morning light"
 
-_LINE_PIPE = {**line_params, "l1_small_size": 32768, "trace_region_size": 60000000}
-_RING_PIPE = {**ring_params, "l1_small_size": 32768, "trace_region_size": 60000000}
+_LINE_PIPE = {**Ideogram4Pipeline.get_device_params((2, 4)), "trace_region_size": 60000000}
+_RING_PIPE = {**Ideogram4Pipeline.get_device_params((4, 8)), "trace_region_size": 60000000}
 
 # Conservative upper-bound targets (seconds), program-cache warm, 512px V4_TURBO_12. Generous
 # placeholders that catch a gross (>~2x) regression without flaking; tighten once stable CI

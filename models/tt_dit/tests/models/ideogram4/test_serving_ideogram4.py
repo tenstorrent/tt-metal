@@ -32,16 +32,15 @@ from loguru import logger
 import ttnn
 
 from ....pipelines.events import SectionTimer
-from ....pipelines.ideogram4.pipeline_ideogram4 import MAX_TEXT_TOKENS, Ideogram4Pipeline, required_trace_region_size
+from ....pipelines.ideogram4.pipeline_ideogram4 import MAX_TEXT_TOKENS, Ideogram4Pipeline
 from ....pipelines.ideogram4.sampler import PRESETS
-from ....utils.test import ring_params
 from ....utils.tracing import Tracer
 
 _NEEDS_WEIGHTS = pytest.mark.skipif(
     not os.environ.get("IDEOGRAM4_WEIGHTS"), reason="IDEOGRAM4_WEIGHTS not set (gated fp8 checkpoint)"
 )
 # The trace region the pipeline publishes for its four 2K serving sizes; the test reports the measured use.
-_SERVE_PIPE = {**ring_params, "l1_small_size": 32768, "trace_region_size": required_trace_region_size((4, 8))}
+_SERVE_PIPE = Ideogram4Pipeline.get_device_params((4, 8))
 
 DEFAULT_SIZES = "2048x2048,2048x1152,1152x2048,1360x2048"
 SEED = 123

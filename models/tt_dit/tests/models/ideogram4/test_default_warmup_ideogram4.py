@@ -32,16 +32,15 @@ from ....pipelines.ideogram4.pipeline_ideogram4 import (
     Ideogram4PipelineConfig,
     required_trace_region_size,
 )
-from ....utils.test import ring_params
 from ....utils.tracing import Tracer
 
 _NEEDS_WEIGHTS = pytest.mark.skipif(
     not os.environ.get("IDEOGRAM4_WEIGHTS"), reason="IDEOGRAM4_WEIGHTS not set (gated fp8 checkpoint)"
 )
 # The trace region a server must open the mesh with for the default warmup, as published.
-_SERVE_PIPE = {**ring_params, "l1_small_size": 32768, "trace_region_size": required_trace_region_size((4, 8))}
+_SERVE_PIPE = Ideogram4Pipeline.get_device_params((4, 8))
 # What test_pipeline_class opens the mesh with: too small for the default warmup's kept traces.
-_SMALL_TRACE_PIPE = {**ring_params, "l1_small_size": 32768, "trace_region_size": 60000000}
+_SMALL_TRACE_PIPE = {**_SERVE_PIPE, "trace_region_size": 60000000}
 
 PROMPT = "A red apple on a wooden table."
 SEED = 123

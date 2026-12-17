@@ -366,6 +366,16 @@ class Ideogram4Pipeline(PipelineAPIMixin):
     sequentially, and CFG is blended on-device (cfg_blend) rather than across submeshes.
     """
 
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **variant) -> dict:
+        ring = _preset(mesh_shape)["topology"] == ttnn.Topology.Ring
+        return {
+            "fabric_config": ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D,
+            # Only the VAE conv draws from L1_SMALL; 64 KB made the SP4 x TP2 ring buffers clash with the matmul CBs.
+            "l1_small_size": 32768,
+            "trace_region_size": required_trace_region_size(mesh_shape),
+        }
+
     def __init__(self, *, device: ttnn.MeshDevice, config: Ideogram4PipelineConfig, run_warmup: bool = True) -> None:
         if run_warmup and config.resolutions:
             # Before loading the weights, so a server with too small a trace region fails fast.

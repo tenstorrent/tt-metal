@@ -16,7 +16,6 @@ import pytest
 from loguru import logger
 
 from ....pipelines.ideogram4.pipeline_ideogram4 import Ideogram4Pipeline
-from ....utils.test import line_params, ring_params
 
 # The pipeline needs the gated fp8 checkpoint (create_pipeline raises ValueError without it);
 # skip (don't error) when it isn't configured, matching the component tests.
@@ -90,13 +89,10 @@ PROMPT = _typography_prompt_json()
 
 # Trace region for the per-branch transformer-forward traces (cond + uncond).
 # 60MB headroom; bump if "trace region" OOM at higher resolution.
-# l1_small_size=32KB: only the VAE conv draws from L1_SMALL (proven sufficient in the VAE tests);
-# the denoiser matmuls use none, so 64KB over-reserved the shared L1 region and made the SP4xTP2
-# path's resident ring/all-gather buffers clash with the matmul circular buffers.
 # These tests run untraced (traced=False, run_warmup=False), so the trace region is unused. Serving
 # warms and keeps traces: open the mesh with required_trace_region_size(mesh_shape) for that.
-_LINE_PIPE = {**line_params, "l1_small_size": 32768, "trace_region_size": 60000000}
-_RING_PIPE = {**ring_params, "l1_small_size": 32768, "trace_region_size": 60000000}
+_LINE_PIPE = {**Ideogram4Pipeline.get_device_params((2, 4)), "trace_region_size": 60000000}
+_RING_PIPE = {**Ideogram4Pipeline.get_device_params((4, 8)), "trace_region_size": 60000000}
 
 
 # Pipeline mesh configs: the parallel config (tp/sp/num_links/topology) is DISCOVERED from the
