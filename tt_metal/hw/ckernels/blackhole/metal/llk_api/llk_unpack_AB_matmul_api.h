@@ -184,6 +184,22 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
         get_operand_tensor_shape(operandA_id));  // in1 -> SrcA
 }
 
+// Takes the reserved lever parameters, none read; forwards to the init above. auto_ttsync is a mode, not a flag: 0
+// (LLK_UNPACK_AUTO_TTSYNC_OFF) is Auto TTSync off: the unpack polls for a free context.
+template <
+    std::uint32_t auto_ttsync = LLK_UNPACK_AUTO_TTSYNC_OFF,
+    std::uint32_t stream_z = 0,
+    std::uint32_t reuse_dir = 0>
+__attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
+    const std::uint32_t operandA,
+    const std::uint32_t operandB,
+    const std::uint32_t transpose = 0,
+    const std::uint32_t ct_dim = 1,
+    const std::uint32_t rt_dim = 1,
+    const std::uint32_t kt_dim = 1) {
+    llk_unpack_AB_matmul_init(operandA, operandB, transpose, ct_dim, rt_dim, kt_dim);
+}
+
 inline void llk_unpack_AB_matmul(
     const std::uint32_t operandA,
     const std::uint32_t operandB,
@@ -247,4 +263,25 @@ inline void llk_unpack_AB_matmul(
         ct_dim,
         rt_dim,
         kt_dim);
+}
+
+// Takes the reserved lever parameters, none read; forwards to the call above.
+template <
+    std::uint32_t auto_ttsync = LLK_UNPACK_AUTO_TTSYNC_OFF,
+    std::uint32_t kt_per_section = 0,
+    DataFormat out_format = DataFormat::Invalid,
+    std::uint32_t stream_z = 0,
+    std::uint32_t reuse_dir = 0,
+    bool unkeyed_hoist = true,
+    bool one_tile_key = false,
+    bool unhoist = false>
+inline void llk_unpack_AB_matmul(
+    const std::uint32_t operandA,
+    const std::uint32_t operandB,
+    const std::uint32_t tile_index_a,
+    const std::uint32_t tile_index_b,
+    const std::uint32_t ct_dim = 1,
+    const std::uint32_t rt_dim = 1,
+    const std::uint32_t kt_dim = 1) {
+    llk_unpack_AB_matmul(operandA, operandB, tile_index_a, tile_index_b, ct_dim, rt_dim, kt_dim);
 }
