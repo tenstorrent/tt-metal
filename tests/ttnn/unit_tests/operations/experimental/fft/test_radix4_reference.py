@@ -154,7 +154,7 @@ def radix4_dit(x_bitrev: np.ndarray) -> np.ndarray:
 
     # ── Radix-2 cleanup (only when log2_N is odd) ─────────────────────
     if has_r2_cleanup:
-        stride = 1 << (2 * num_r4)     # = N / 2
+        stride = 1 << (2 * num_r4)  # = N / 2
         for k in range(stride):
             lo = k
             hi = lo + stride
