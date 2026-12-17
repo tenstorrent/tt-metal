@@ -10842,6 +10842,26 @@ audit needed).
   under it (487 / 519 / 583): the two errors cancel in part. Re-derive both once the cold fetch is counted (the
   round trip at the core's own hops to each door, + the fixed part).
 
+**FIT2 piece 9 hotfix (2026-12-17, branch `tcheda/automatmul-fit2-margin`): the harvest margin on sub-device views.**
+With HRV2's column model (6 west columns) and PLN's door factor the planner picks sub86o_m32 prep pcn 2 ibw 16 tt blind on
+every QB2 die; exabox 289930 (qb2-120-p03t06) measured that layout at 17.94 us on the 7-west die 0 (2/8 tt near 13.29,
+tt-metal 14.70: 1.22 of tt, a release-bar break) and 13.23 on the 6-west die 1: the blind sub-device readers' rate depends
+on the die's west column count, which harvest-free planning must not read. On the die's own columns the price has the
+loss (QB2 d0 columns: blind 2/8 16.01 us, near 12.98). cost1d::choose now prices a sub-device candidate (Cfg::subdev) on
+the column model and on its 5- and 7-west variants of the same die columns (X + 1 below w, then from 10 / 11; placed on
+the model, Geo::place_x, routed on the variant, as the program places on the model and runs on the die) and keeps the
+largest. Scope: where the loss was measured, a sub-device candidate reading prepared strips (!w_interleaved) in a
+placement other than Near (blind or rows); Near layouts measured the same on both die kinds, and interleaved sub-device
+reads and full-die candidates keep the model price (the 7-west variant over-prices full-die near layouts: il_q27_inproj
+m128 prep 2/16 tt near ran 57.55 us on d0, the variant prices ~61; on the head the variant also moved sub84 prep 2/8 ->
+2/16 near and Galaxy sub84 in place 2/8 -> 3/8 1 x 1, both unmeasured, hence the narrow scope). Debug hook 1D_HMARGIN
+(0 off; 5 / 7 one variant). Offline (FIT2's harness on HRV2's column model, against cccb3843987): 2 of 332 and 3 of 498
+picks move, all sub86o_m32 prep: QB2 (every die) 2/16 tt blind -> 2/8 tt near (12.72 -> 12.83 priced; 289930 measured
+13.29 / 13.17 / 13.02 / 13.02 us on dies 0-3, tt 14.33-14.70, against 17.94 / 13.23 for 2/16 tt blind on d0 / d1),
+Galaxy 2/16 tt blind -> 2/8 amm near (12.76 -> 12.92; PLN's 289412: 13.153 vs 13.374, the head's earlier pick). krn
+audit 830 runs / 858 programs clean, fabric off and FABRIC_BIT=1; picks identical over three runs (14 / 3 threads);
+warm planning max 70 ms. plan_json serializes Geo::place_x (unset in a plan).
+
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
 Branch `tcheda/automatmul-r2d`. Tools: `scratchpad/r2d/` (`h/`: FIT's harness copy with `nat=1`, an in-place weight

@@ -60,6 +60,8 @@ ones this package applies (the ops' arguments):
                       instead of BLK's K strips (8 reads of ibw / 8 tiles per column and block; DESIGN.md 2.46)
   1D_ILSTV=0          C++: an in-place [N, K] weight's (trb) 1D read priced with DBK-1's barrier tail instead of
                       BLK-1b's share starvation (il_starve; DESIGN.md 2.46; A / B only)
+  1D_HMARGIN=0|5|7    C++: a sub-device 1D candidate priced on the column model only (0), or with one west-count variant
+                      (5 / 7) instead of the largest over the 5- and 7-west variants (DESIGN.md 2.48 FIT2 piece 9; A / B only)
   PIN1=1              C++: the µs latencies and launch floors measured at 1.35 GHz priced at the call's clock (their
                       AICLK part scaled, a DRAM access's GDDR part fixed; DESIGN.md 2.48 PIN-1; held off)
   1D_SDDOOR=1         C++: a sub-device's interleaved 1D weight read priced through the door model (door_read_cycles)
@@ -127,7 +129,7 @@ KNOWN = frozenset({"SP_FORCE", "ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
-                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_SDDOOR", "1D_FIT3", "PIN1",
+                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_SDDOOR", "1D_FIT3", "PIN1", "1D_HMARGIN",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0"})
 
