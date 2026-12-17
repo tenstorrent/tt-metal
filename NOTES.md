@@ -140,3 +140,55 @@ reference); rows by 15:30 PST (`--milestone flicker-device-rows`).
   fl2va passes `keep_color` and `step_cache_default`; fl2va stretches the first picture, ref2va crops
   it to fill. So the steady no-voice clips of ours were decoded with overlap 32 and job 432 with 64:
   arm `v6-ov32` against `v6-asrun` tests exactly that, `t6-asrun` tests t6's latents at 64.
+
+## State at 14:35 PST (run 8466): decoder cleared, the export decides what reaches the file
+
+Rows are `peaks on 17k of 14, lag-17, d2 at 17k / elsewhere`, rail | reel, `phase17.py --brief`.
+Raw frames and mp4-decoded frames are not comparable: say which one a row is.
+
+- Device jobs done: blx04 453 (14:00-14:02 PST; v6, t6, au as run, ov32, hifi4, gather, neighbor, shift1)
+  and 456 (14:04-14:05 PST; float). Box seconds recorded (120 + 90).
+- Decoder cleared. Raw: v6-asrun 14, 0.949, 1.945/1.034 | 12, 0.853, 3.766/1.701 (byte-equal to job 432's
+  control-s42.yuv); t6-asrun 14, 0.963, 1.341/0.708 | 9, 0.570, 1.725/1.019; au-asrun (107 f) 6, 0.924,
+  1.433/0.788 | 6, 0.933, 2.473/1.145; the authors' own lossless frames of the same latents
+  (`relay/ref-fl-s42-f4/frames/*.png`) 6, 0.934, 1.438/0.792 | 6, 0.886, 2.362/1.145; our device decode
+  against those frames: luma PSNR mean 51.55 dB, min 50.70 dB. No decoder setting moves it (ov32, hifi4,
+  gather, neighbor, float; host re-joins under 5%). `v6-shift1` breaks the decode (77.3 / 84.4): not an arm.
+- Correction of the FIRST note: "the authors' CPU Flash clip is steady (0.067 | 0.068)" was its mp4 (crf 17,
+  medium-like). Its lossless frames carry the step (1.438 / 0.792 on the rail).
+- Latents (`scratch/lat2075.py`): the step into latent frame 5i is about 2x the other phases in all three
+  sets (v6 2.15 rail / 1.98 reel; t6 2.00 / 1.84; authors' 2.01 / 1.77): the model's group layout.
+- Other forms, raw, same picture: LightX2V 4 (t1460, reel only, its rail moves) reel 12, 0.889, 3.164/1.495;
+  Flash start-only (t1445) 13, 0.950, 1.222/0.717 | 9, 0.393, 1.743/1.031. The voice form is 1.45x (rail)
+  and 2.2x (reel) its no-voice twin at 17k.
+- Export (`scratch/enc2075.sh`, ffmpeg libx264 on the raw frames; `out/enc/*.txt`), v6:
+  ultrafast crf 20 (tree default) 12, 0.810, 1.121/0.432 | 8, 0.811, 2.820/1.127 (= the delivered mp4);
+  veryfast + zerolatency crf 17 (the settings found in served clips: bframes 0, mbtree 0) 10, 0.804,
+  0.826/0.363 | 10, 0.805, 2.609/1.068; same with nr=300 or nr=1000: unchanged (rejected);
+  superfast crf 20 9, 0.468, 0.518/0.232 | 9, 0.697, 2.162/0.746; veryfast crf 17 5, 0.168, 0.290/0.203 |
+  5, 0.379, 1.451/0.614; veryfast crf 20 2, 0.260, 0.110/0.112 | 2, -0.153, 0.528/0.376; veryfast crf 23
+  1, 0.322, 0.045/0.068 | 2, -0.150, 0.201/0.217; medium crf 23 4, 0.218, 0.195/0.155 | 1, 0.420, 0.949/0.538.
+  So the lookahead with mbtree (plain veryfast and slower) drops the small step on still areas; the
+  zero-latency forms pass it whatever the preset.
+  t6: ultrafast crf 20 11, 0.751, 0.529/0.139 | 7, 0.249, 0.721/0.348 (= its delivered mp4); veryfast +
+  zerolatency crf 17 8, 0.636, 0.291/0.098 | 4, 0.038, 0.469/0.274; veryfast crf 23 0, -0.050, 0.008/0.024 |
+  1, -0.059, 0.030/0.047. LightX2V 4 raw: ultrafast crf 20 reel 9, 0.822, 2.398/0.957; veryfast +
+  zerolatency crf 17 reel 8, 0.735, 2.117/0.890; veryfast crf 23 reel 3, -0.088, 0.337/0.211.
+- Before / after with the tree's own export (`scratch/export2075.py`: `export_video_audio_yuv` on
+  v6-asrun.yuv + job 432's sound; `out/exp/v6-export.txt`, `v6-export-crf17.txt`, mp4s beside them):
+  default (ultrafast crf 20, 6.09 MB) 13, 0.834, 1.136/0.435 | 10, 0.837, 2.861/1.136, luma PSNR to raw
+  46.01 dB; `LTX_EXPORT_PRESET=veryfast` (crf 23, 1.02 MB) 1, 0.185, 0.048/0.067 | 3, -0.128, 0.234/0.223,
+  41.86 dB; + `LTX_EXPORT_CRF=20` (1.64 MB) 2, 0.197, 0.107/0.110 | 4, 0.049, 0.650/0.386, 43.54 dB;
+  + `LTX_EXPORT_CRF=17` (2.74 MB) 5, 0.218, 0.286/0.199 | 5, 0.265, 1.498/0.625, 45.12 dB.
+  Sound packets sha256 1509ce0930d56607ba04060cf7697307d1805efd48769ca4d355a65dc4a863a0 in all four
+  (decoded sound 92f5aba6495301c6...): the sound is byte-equal.
+  The key exists on ltx-rt and is off by default; `test_ltx_export_latency.py` pins it (4 passed, run with
+  `--noconftest`; the repo conftest needs a ttnn the shared build lacks: `ttnn.comparison`).
+  So no code change and no device job for the fix: the frames are byte-equal to job 432's.
+- Look (crops `export-{default,veryfast23,veryfast17}-{rail,reel}.png`): default shows block-shaped speckle
+  along the rail's edges at f17, f18, f34, f35 and almost nothing at f15, f16; veryfast 23 is nearly black in
+  all difference pictures; veryfast 17 still shows bright line-shaped changes on the reel at f17.
+- Not known: whether serving encodes with the tree's export or its own (served files: x264 core 163,
+  veryfast-like, zero latency, crf 17; the tree's export writes core 165); HyperFlow 8 raw frames on this
+  picture (its served clip reads 3, 0.225, 0.158/0.137 | 4, 0.332, 0.814/0.470 after serving's encoder);
+  why the voice form's latents step more than the twin's. No export time measured (not allowed here).
