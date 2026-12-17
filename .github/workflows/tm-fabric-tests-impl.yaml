@@ -58,6 +58,28 @@ jobs:
       build-artifact-name: ${{ inputs.build-artifact-name }}
       wheel-artifact-name: ${{ inputs.wheel-artifact-name }}
 
+  mpi-roce-interface:
+    name: MPI data transfer over a RoCE interface (one host)
+    if: ${{ inputs.run-fabric-cpu-only-unit-tests && vars.TM_FABRIC_ROCE_RUNNER != '' }}
+    runs-on: ${{ vars.TM_FABRIC_ROCE_RUNNER }}
+    timeout-minutes: 15
+    container:
+      image: ${{ inputs.docker-image }}
+      options: --device /dev/infiniband --ulimit memlock=-1:-1
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/scripts/multihost
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.build-artifact-name }}
+          digest-mismatch: error
+      - name: Verify data transfer over Ethernet RC verbs
+        run: |
+          tar --zstd -xf ttm_any.tar.zst build/test/tt_metal/multihost/mpi_transport_raw_tests
+          bash tests/scripts/multihost/run_mpi_transport_tests.sh --case raw_mpi_roce
+
   mpi-docker-teardown:
     name: MPI Docker teardown (single-host CPU)
     if: ${{ inputs.run-fabric-cpu-only-unit-tests }}
@@ -74,6 +96,7 @@ jobs:
           sparse-checkout: |
             tests/scripts/multihost
             tools/scaleout/exabox
+            tests/tt_metal/distributed/config
             ttnn/ttnn/distributed
             tests/tt_metal/distributed/multiprocess/teardown_sanity
             tt_metal/fabric/mesh_graph_descriptors
