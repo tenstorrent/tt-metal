@@ -63,6 +63,10 @@ on:
         required: false
         type: string
         default: ""
+  # TEMPORARY: lets the workflow run (and register with GitHub) before it exists on main.
+  # Remove before merging.
+  push:
+    branches: ["bbradel-70228_qsr_ci"]
   schedule:
     # Nightly at 4AM UTC.
     - cron: "0 4 * * *"
