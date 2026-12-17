@@ -266,3 +266,11 @@ row is split by forward. Chain chain2058c ended 04:46 PST with every arm and bot
 - Next: read bh:bt, bf:be, bh:be as the chain ends them (`b10rows2058.py <bh|bf> <bt|be>`; the chain posts ROWS
   itself), then write result.json (message structure: section "Planned message" of the run summary: answers first,
   rows newer than 04:27 PST, line list, settings differences, gap to 8.0 s, guard follow-up).
+
+05:12 PST (run 8385, after the 4th compaction): the hand-off builder is `tt-project/t2058/result8385.py <result.json>
+[--status done|waiting]`: the whole chat message, the cells, the follow-ups; the 10 at once lines come from
+`b10rows2058.py <arm> <phase> --json`, a missing cell is named "not in". Dry run passes (message 8219 chars, Flash text
+rows in). Chain `chain2058d`: job 403 (bh:bt) submitted 05:05 PST, then bf:be, bh:be. Next: when the chain's rc file is
+there (`ttp detach --check tt-project/state/runs/8385/chain2058d.rc`), run the builder into `$TTP_RUN_DIR/result.json`,
+check each 10 at once line against `grep -a T2058 $Q/out/<arm>/run-<phase>-*.log` (HyperFlow hissol arm: sinks=False),
+the rows reply to ltx-rt-mac (`ttp note --reply 66b2e2f9d47efc9b`), obligation receipts o1128 and o1129, tp-commit.
