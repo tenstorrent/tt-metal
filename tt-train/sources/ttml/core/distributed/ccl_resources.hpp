@@ -4,6 +4,8 @@
 #pragma once
 
 #include <core/ttnn_all_includes.hpp>
+#include <optional>
+#include <vector>
 
 namespace ttml::core::distributed {
 
@@ -24,6 +26,16 @@ public:
 
     std::vector<tt::tt_metal::GlobalSemaphore> get_all_reduce_barrier_semaphores();
 
+    // The fused matmuls' semaphores for this cluster axis. Behind the barrier semaphore the senders of a call start
+    // only once the device they write to has entered it, so every call takes a buffer of its own.
+    const std::vector<tt::tt_metal::GlobalSemaphore>& get_all_gather_matmul_semaphores(uint32_t cluster_axis);
+
+    const tt::tt_metal::GlobalSemaphore& get_all_gather_matmul_barrier_semaphore();
+
+    const std::vector<tt::tt_metal::GlobalSemaphore>& get_matmul_reduce_scatter_semaphores();
+
+    const tt::tt_metal::GlobalSemaphore& get_matmul_reduce_scatter_barrier_semaphore();
+
 private:
     static constexpr uint32_t kNumSemaphoresPairs = 2U;
     static constexpr uint32_t kNumSemaphoresPerAllGather = 2U;
@@ -39,6 +51,12 @@ private:
     std::vector<tt::tt_metal::GlobalSemaphore> all_gather_semaphores;
     std::vector<tt::tt_metal::GlobalSemaphore> reduce_scatter_semaphores;
     std::vector<tt::tt_metal::GlobalSemaphore> all_reduce_barrier_semaphores;
+
+    std::vector<tt::tt_metal::GlobalSemaphore> all_gather_matmul_semaphores;
+    std::optional<tt::tt_metal::GlobalSemaphore> all_gather_matmul_barrier_semaphore;
+
+    std::vector<tt::tt_metal::GlobalSemaphore> matmul_reduce_scatter_semaphores;
+    std::optional<tt::tt_metal::GlobalSemaphore> matmul_reduce_scatter_barrier_semaphore;
 };
 
 }  // namespace ttml::core::distributed

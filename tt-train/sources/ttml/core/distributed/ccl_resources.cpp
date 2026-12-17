@@ -7,15 +7,40 @@
 
 namespace ttml::core::distributed {
 
+namespace {
+
+tt::tt_metal::CoreRangeSet all_compute_cores(const ttnn::distributed::MeshDevice& device) {
+    const auto grid = device.compute_with_storage_grid_size();
+    return tt::tt_metal::CoreRangeSet(
+        tt::tt_metal::CoreRange{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{grid.x - 1U, grid.y - 1U}});
+}
+
+const std::vector<tt::tt_metal::GlobalSemaphore>& ensure_semaphores(
+    std::vector<tt::tt_metal::GlobalSemaphore>& semaphores, uint32_t count) {
+    if (semaphores.empty()) {
+        auto& device = ttml::autograd::ctx().get_device();
+        const auto cores = all_compute_cores(device);
+        semaphores.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            semaphores.push_back(tt::tt_metal::GlobalSemaphore(device, cores, /* initial_value */ 0));
+        }
+    }
+    return semaphores;
+}
+
+const tt::tt_metal::GlobalSemaphore& ensure_semaphore(std::optional<tt::tt_metal::GlobalSemaphore>& semaphore) {
+    if (!semaphore.has_value()) {
+        auto& device = ttml::autograd::ctx().get_device();
+        semaphore.emplace(device, all_compute_cores(device), /* initial_value */ 0);
+    }
+    return *semaphore;
+}
+
+}  // namespace
+
 CCLResources::CCLResources() {
     auto& device = ttml::autograd::ctx().get_device();
-
-    auto compute_with_storage_grid_size = device.compute_with_storage_grid_size();
-    uint32_t num_cores_x = compute_with_storage_grid_size.x;
-    uint32_t num_cores_y = compute_with_storage_grid_size.y;
-
-    auto core_range_set = tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange{
-        tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{num_cores_x - 1U, num_cores_y - 1U}});
+    auto core_range_set = all_compute_cores(device);
 
     barrier_semaphores.reserve(kNumSemaphoresPairs);
     all_gather_semaphores.reserve(kNumSemaphoresPairs * kNumSemaphoresPerAllGather);
@@ -77,6 +102,24 @@ std::vector<tt::tt_metal::GlobalSemaphore> CCLResources::get_all_reduce_barrier_
     all_reduce_barrier_semaphore_index = (all_reduce_barrier_semaphore_index + kNumSemaphoresPerAllReduceBarrierCall) %
                                          (kNumSemaphoresPairs * kNumSemaphoresPerAllReduceBarrierCall);
     return semaphores;
+}
+
+const std::vector<tt::tt_metal::GlobalSemaphore>& CCLResources::get_all_gather_matmul_semaphores(
+    uint32_t cluster_axis) {
+    const uint32_t ring_size = ttml::autograd::ctx().get_device().shape()[cluster_axis];
+    return ensure_semaphores(all_gather_matmul_semaphores, ring_size);
+}
+
+const tt::tt_metal::GlobalSemaphore& CCLResources::get_all_gather_matmul_barrier_semaphore() {
+    return ensure_semaphore(all_gather_matmul_barrier_semaphore);
+}
+
+const std::vector<tt::tt_metal::GlobalSemaphore>& CCLResources::get_matmul_reduce_scatter_semaphores() {
+    return ensure_semaphores(matmul_reduce_scatter_semaphores, /* one per ring direction */ 2U);
+}
+
+const tt::tt_metal::GlobalSemaphore& CCLResources::get_matmul_reduce_scatter_barrier_semaphore() {
+    return ensure_semaphore(matmul_reduce_scatter_barrier_semaphore);
 }
 
 }  // namespace ttml::core::distributed
