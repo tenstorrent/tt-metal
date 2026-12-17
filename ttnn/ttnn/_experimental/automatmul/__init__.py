@@ -783,8 +783,9 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
     dst_fp32, act_exact = True, False
     if compute_kernel_config is not None:  # ISR-7: the caller's Dst accumulation format
         dst_fp32 = bool(getattr(compute_kernel_config, "fp32_dest_acc_en", True))
-        # CLK task 2: math_approx_mode=False -> tt-metal's fp32-accurate activation forms (form H otherwise)
-        act_exact = not bool(getattr(compute_kernel_config, "math_approx_mode", True))
+        # CLK task 2: math_approx_mode=False -> tt-metal's fp32-accurate activation forms (form H otherwise); only a
+        # call with a fused activation gets its own layout copy (without one the programs are the same)
+        act_exact = activation is not None and not bool(getattr(compute_kernel_config, "math_approx_mode", True))
     raw = isinstance(w, ttnn.Tensor)
     t_raw = w
     if raw:
