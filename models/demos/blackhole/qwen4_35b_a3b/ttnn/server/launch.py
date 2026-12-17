@@ -149,7 +149,7 @@ def serve_argv(
         raise ValueError(f"B={B}: served tiers are {ADMITTED_B}")
     if dfl_k is not None and not 1 <= dfl_k <= wide.k_max(B):
         raise ValueError(
-            f"dfl_k={dfl_k}: B={B} x (1 + K) rows must fit the {wide.TILE_ROWS}-row tile (K <= {wide.k_max(B)})"
+            f"dfl_k={dfl_k}: B={B} x (1 + K) rows must fit the {wide.rows_limit()}-row tile limit (K <= {wide.k_max(B)})"
         )
     spec = (
         SPECULATIVE_CONFIG if dfl_k is None else SPECULATIVE_CONFIG | {"num_speculative_tokens": dfl_k}

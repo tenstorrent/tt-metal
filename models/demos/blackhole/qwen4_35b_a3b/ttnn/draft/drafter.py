@@ -42,7 +42,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import run_lockste
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.ring_lane import RingLaneCopy, alloc_record
 
 
-def cat_taps(taps, cfg):
+def cat_taps(taps, cfg, rows: int = 32):
     """``taps`` -> the feature concat [1, 1, 32, 5 hidden] the draft appends. Two forms: the stacked tensor bf16 TILE [5, 1, 32, hidden] (``ttnn.experimental.view``: its tile order IS the concat, no program) or the
     five slot tensors [1, 1, 32, hidden] of K-G's ``hc_taps.Taps.slots`` (the persistent TAPS of the verify round: ONE ``ttnn.concat``, one program).
     """
@@ -51,13 +51,15 @@ def cat_taps(taps, cfg):
         if len(taps) != cfg.ntaps:
             raise ValueError(f"{len(taps)} tap slots, expected {cfg.ntaps}")
         for t in taps:
-            if tuple(t.shape) != (1, 1, 32, h) or t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT:
-                raise ValueError(f"tap slot: {t.dtype} {t.layout} {tuple(t.shape)}, expected bf16 TILE (1, 1, 32, {h})")
+            if tuple(t.shape) != (1, 1, rows, h) or t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT:
+                raise ValueError(
+                    f"tap slot: {t.dtype} {t.layout} {tuple(t.shape)}, expected bf16 TILE (1, 1, {rows}, {h})"
+                )
         return ttnn.concat(list(taps), dim=3)
-    want = (cfg.ntaps, 1, 32, h)
+    want = (cfg.ntaps, 1, rows, h)
     if tuple(taps.shape) != want or taps.dtype != ttnn.bfloat16 or taps.layout != ttnn.TILE_LAYOUT:
         raise ValueError(f"taps: {taps.dtype} {taps.layout} {tuple(taps.shape)}, expected bf16 TILE {want}")
-    return ttnn.experimental.view(taps, (1, 1, 32, cfg.ntaps * h))
+    return ttnn.experimental.view(taps, (1, 1, rows, cfg.ntaps * h))
 
 
 @dataclass(frozen=True)
@@ -153,9 +155,9 @@ class LockstepDrafter(Drafter):
         """``ranks``: the tp ``DraftFused`` ranks of ONE device (rank r = the shard of chip r; each its own weights, ring and codebook shard)."""
         r0 = ranks[0]
         R = getattr(r0, "R", LANE_ROWS)  # block rows per lane (D-759: 8 = B 4, 4 = B 8, 2 = B 16)
-        if r0.lanes * R > 32 or not getattr(r0.o, "ring", False):
+        if r0.lanes * R > iface.max_rows() or not getattr(r0.o, "ring", False):
             raise ValueError(
-                f"LockstepDrafter: B = {r0.lanes} x {R} block rows do not fit the 32-row tile (or ranks without DraftFused(ring=True))"
+                f"LockstepDrafter: B = {r0.lanes} x {R} block rows do not fit the {iface.max_rows()}-row limit (or ranks without DraftFused(ring=True))"
             )
         W = min(W, R)  # the verify width of one lane = its block rows
         self.ranks, self.cfg, self.B, self.dev, self.W, self.R = ranks, r0.cfg, r0.lanes, r0.dev, W, R
@@ -215,7 +217,7 @@ class LockstepDrafter(Drafter):
             raise ValueError(f"lane {u}: prefill rows at {p0} but DLEN = {self.dlen[u]}")
         if not 1 <= n_real <= 32:
             raise ValueError(f"n_real {n_real} outside [1, 32]")
-        cat = cat_taps(taps, self.cfg)
+        cat = cat_taps(taps, self.cfg)  # a prefill chunk is always one 32-row tile of one lane
         for r in self.ranks:
             r.prefill(cat, u, int(p0))
         self.dlen[u] = p0 + n_real
@@ -229,7 +231,7 @@ class LockstepDrafter(Drafter):
             if getattr(r.o, "stage_pack", False):
                 r.unpack_round()  # D-749 R-T1: the packed round tables -> the persistent tensors (inside the capture when traced)
         if taps is not None:
-            cat = cat_taps(taps, self.cfg)
+            cat = cat_taps(taps, self.cfg, self.B * self.R)
             for r in self.ranks:
                 r.append(cat, None)
         return run_lockstep(self.ranks, None, None)

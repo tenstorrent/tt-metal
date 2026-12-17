@@ -29,7 +29,12 @@ def lane_rows(B: int) -> int:
 
     if "lane_rows" not in inspect.signature(build_mesh_drafter).parameters:
         return 8
-    return 8 if int(B) <= 4 else 32 // int(B)
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.config import default_lane_rows
+
+    return default_lane_rows(
+        B, iface.max_rows()
+    )  # 32 rows: 8 at B <= 4, else 32 // B; QWEN4_WIDE_ROWS64=1 (D-796): B 8 -> 8
 
 
 def check_config(B: int, K: int) -> None:
@@ -39,15 +44,48 @@ def check_config(B: int, K: int) -> None:
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface
 
     B, K = int(B), int(K)
-    if (B, K) not in iface.SERVED:
+    if (B, K) not in iface.served():
         raise ValueError(
-            f"B = {B}, QWEN4_DFL_K={K}: not a compiled verify geometry; served (B, K): {iface.SERVED} (K-H: iface.SERVED; B x (K + 1) <= {iface.TILE_ROWS} rows)"
+            f"B = {B}, QWEN4_DFL_K={K}: not a compiled verify geometry; served (B, K): {iface.served()} (K-H: iface.SERVED; B x (K + 1) <= {iface.max_rows()} rows; (8, 7) needs {iface.ENV_ROWS64}=1, (16, 7) {iface.ENV_ROWS128}=1)"
         )
     rows = lane_rows(B)
-    if B * rows > iface.TILE_ROWS or K > rows - 1:
+    if B * rows > iface.max_rows() or K > rows - 1:
         raise ValueError(
-            f"B = {B}, K = {K}: the drafter builds {rows} block rows per lane = {B * rows} rows (tile {iface.TILE_ROWS}) and serves K <= {rows - 1} (K-E D-760: build_mesh_drafter(lane_rows=) = 32 // B; today's drafter has no lane_rows: B <= 4)"
+            f"B = {B}, K = {K}: the drafter builds {rows} block rows per lane = {B * rows} rows (limit {iface.max_rows()}) and serves K <= {rows - 1} (K-E D-760: build_mesh_drafter(lane_rows=) = 32 // B; today's drafter has no lane_rows: B <= 4)"
         )
+
+
+def kernel_blockers(B: int, K: int) -> list[str]:
+    """D-796: what the multi-tile geometry (B x (K + 1) > 32 rows) still lacks in the device kernels, read from the live constants of each kernel's own guard (empty = nothing known blocks; a boot cell is the proof).
+    The flag-off geometries return [].  Informational: ``check_config`` does not call it (the host plumbing is accepted, the first kernel guard that trips is the loud failure).
+    """
+    B, K = int(B), int(K)
+    if B * (K + 1) <= 32:
+        return []
+    out = []
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import chunk_plan
+
+    try:
+        chunk_plan.check_shape(B, K + 1)
+    except ValueError as e:
+        out.append(f"GDN chunk kernel (K-A wt/qwen4_k7_gdn): {e}")
+    try:
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import draft_walk
+
+        if B * K > draft_walk.OUT_WORDS:
+            out.append(
+                f"drafter walk op (K-E): B*K = {B * K} > OUT_WORDS {draft_walk.OUT_WORDS} (one core, one 32-word output)"
+            )
+    except ImportError:
+        out.append("drafter walk op: not importable here, check fused/draft_walk.OUT_WORDS by hand")
+    out.append(
+        "row ops that take one 32-row tile (K-H wt/qwen4_k7_rows): gr_read / gr_write / hc_program, moe_front, greedy_tail, verdict_advance, wide_ple_batch ROWS, QSA lane tiles"
+    )
+    out.append(
+        "drafter device ops at n = B*R rows (K-E): draft_ring (B*lane_rows <= 32 guard), dyn_conv, head_shuffle, top-k / R2 at 64 rows"
+    )
+    out.append("MoE at 64 rows (K-M): RG-32 per tile or weight-reuse path")
+    return out
 
 
 def check_boot(B: int, K: int, env=None) -> None:

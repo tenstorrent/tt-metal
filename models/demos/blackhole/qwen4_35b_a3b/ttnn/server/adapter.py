@@ -308,7 +308,7 @@ class Qwen4MTPForCausalLM:
         supported = tuple(range(1, wide.k_max(B) + 1))
         if k > wide.k_max(B):
             return sd.SpecReject(
-                reason=f"{wide.ENV}={k}: {B} users x {1 + k} rows = {B * (1 + k)} > the {wide.TILE_ROWS}-row tile",
+                reason=f"{wide.ENV}={k}: {B} users x {1 + k} rows = {B * (1 + k)} > the {wide.rows_limit()}-row tile limit",
                 supported_k=supported,
             )
         if int(requested_k) < k:

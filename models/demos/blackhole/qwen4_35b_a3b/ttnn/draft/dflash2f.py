@@ -78,9 +78,14 @@ class FusedOpts:
         return (cls.v0 if base == "v0" else cls)(**kw)
 
 
+def pk_rows(nid: int) -> int:
+    """Rows of the packed int tensor: p_ctx | p_blk | ``nid`` id rows (n / POS_WORDS), 8 up to 6 id rows."""
+    return max(8, 2 + int(nid))
+
+
 def pack_round_host(T: RoundTables, ids, lanes: int, qh: int, hd: int, qs: float = 1.0, rows: int = LANE_ROWS):
     """The host side of ``DraftFused.stage_round_packed`` (pure torch): (a [4 n, hd] = ctx_cos | ctx_sin | blk_cos | blk_sin rows, q [lanes, 1, 2 rows, hd] = per lane the q rope cos rows | sin rows (the lane's rows block
-    rows repeated for every head, x ``qs``), ints [1, 1, 8, POS_WORDS] int32 = p_ctx | p_blk | ids rows). ``unpack_round`` slices these back into the per-round tables of ``stage_round``.
+    rows repeated for every head, x ``qs``), ints [1, 1, pk_rows, POS_WORDS] int32 (8 at n <= 96) = p_ctx | p_blk | ids rows). ``unpack_round`` slices these back into the per-round tables of ``stage_round``.
     """
     dt = T.blk_cos.dtype
     rep = (
@@ -90,11 +95,12 @@ def pack_round_host(T: RoundTables, ids, lanes: int, qh: int, hd: int, qs: float
     )  # noqa: E731
     a = torch.cat([T.ctx_cos, T.ctx_sin, T.blk_cos, T.blk_sin], 0)
     q = torch.cat([rep(T.blk_cos), rep(T.blk_sin)], 2)
-    ints = torch.zeros(8, POS_WORDS, dtype=torch.int32)
+    nid = torch.as_tensor(ids).numel() // POS_WORDS  # id rows: 2 at 32 block rows, 4 at 64 (D-796)
+    ints = torch.zeros(pk_rows(nid), POS_WORDS, dtype=torch.int32)
     ints[0, : len(T.p_ctx)] = torch.as_tensor([int(x) for x in T.p_ctx], dtype=torch.int32)
     ints[1, : len(T.p_blk)] = torch.as_tensor([int(x) for x in T.p_blk], dtype=torch.int32)
-    ints[2:4] = torch.as_tensor(ids).to(torch.int32).reshape(2, POS_WORDS)
-    return a, q, ints.reshape(1, 1, 8, POS_WORDS)
+    ints[2 : 2 + nid] = torch.as_tensor(ids).to(torch.int32).reshape(nid, POS_WORDS)
+    return a, q, ints.reshape(1, 1, ints.shape[0], POS_WORDS)
 
 
 class DraftFused(DraftTT):
@@ -119,8 +125,10 @@ class DraftFused(DraftTT):
             self._persistent_tables()
         self.PK = None
         if self.o.stage_pack:
-            if not (self.o.ring and self.o.attn) or self.n != 2 * POS_WORDS:
-                raise ValueError(f"stage_pack needs ring + attn and {2 * POS_WORDS} block rows (got n = {self.n})")
+            if not (self.o.ring and self.o.attn) or self.n % POS_WORDS or self.n < 2 * POS_WORDS:
+                raise ValueError(
+                    f"stage_pack needs ring + attn and a multiple of {POS_WORDS} block rows >= {2 * POS_WORDS} (got n = {self.n})"
+                )
             self._pack_tables()
         if self.o.attn:
             qd = self.qd
@@ -273,7 +281,9 @@ class DraftFused(DraftTT):
         self.PK = dict(
             a=self._t(torch.zeros(1, 1, 4 * n, hd)),
             q=self._t(torch.zeros(B, 1, 2 * rows, hd)),
-            i=self.place.put(torch.zeros(1, 1, 8, POS_WORDS, dtype=torch.int32), ttnn.uint32, RM),
+            i=self.place.put(
+                torch.zeros(1, 1, pk_rows(self.n // POS_WORDS), POS_WORDS, dtype=torch.int32), ttnn.uint32, RM
+            ),
         )
 
     def stage_round_packed(self, T: RoundTables, ids, anchors=None):
@@ -304,7 +314,7 @@ class DraftFused(DraftTT):
         ttnn.slice(self.PK["q"], (0, 0, rows, 0), (B, 1, 2 * rows, hd), output_tensor=self.P["sinq"])
         ttnn.slice(self.PK["i"], (0, 0, 0, 0), (1, 1, 1, POS_WORDS), output_tensor=self.pos_ctx)
         ttnn.slice(self.PK["i"], (0, 0, 1, 0), (1, 1, 2, POS_WORDS), output_tensor=self.pos_blk)
-        ids2 = ttnn.slice(self.PK["i"], (0, 0, 2, 0), (1, 1, 4, POS_WORDS))
+        ids2 = ttnn.slice(self.PK["i"], (0, 0, 2, 0), (1, 1, 2 + n // POS_WORDS, POS_WORDS))
         ttnn.copy(ttnn.reshape(ids2, tuple(self.P["ids"].shape)), self.P["ids"])
         ttnn.deallocate(ids2)
 

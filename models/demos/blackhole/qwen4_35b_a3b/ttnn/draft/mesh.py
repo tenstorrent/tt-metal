@@ -284,7 +284,7 @@ class MeshDrafter(LockstepDrafter):
         if taps is not None:
             from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.drafter import cat_taps
 
-            cat = cat_taps(taps, self.cfg)
+            cat = cat_taps(taps, self.cfg, self.ranks[0].n)
             for r in self.ranks:
                 r.append(cat, None)
         return run_lockstep(self.ranks, None, None, self.reduce)
@@ -471,10 +471,15 @@ def build_mesh_drafter(
     stack = stack_ranks([shard_weights(raw, cfg, tp, r) for r in range(tp)])
     heads = PerRank([head[r * per : (r + 1) * per] for r in range(tp)])
     opts = opts or FusedOpts()
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface
+
+    cap = iface.max_rows()  # 32 unless QWEN4_WIDE_ROWS64 / ROWS128 (D-796: B 8 = 8 block rows per lane = 64 rows)
     if lane_rows is None:  # D-759: B 4 = 8 block rows per lane (today); B 8 = 4 (K <= 3), B 16 = 2 (K = 1): B * R = 32
-        lane_rows = 8 if B <= 4 else 32 // B
-    if B * lane_rows > 32:
-        raise ValueError(f"B = {B} x {lane_rows} block rows do not fit the 32-row tile")
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.config import default_lane_rows
+
+        lane_rows = default_lane_rows(B, cap)
+    if B * lane_rows > cap:
+        raise ValueError(f"B = {B} x {lane_rows} block rows do not fit the {cap}-row limit")
     if lane_rows < 8:
         kw.setdefault("ks", tuple(range(1, lane_rows)))  # the proposals per lane: K <= R - 1
     if spmd:
