@@ -58,4 +58,4 @@ device_config:
 remote_rollout_config:
   mesh_shape: [1, 1]
   max_batch_size: 32
-  max_seq_len: 2048
+  max_seq_len: 4096

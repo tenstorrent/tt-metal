@@ -42,7 +42,9 @@ def main() -> None:
     ap.add_argument("--max-new-tokens", type=int, default=1024, help="All turns and tool responses of one sample.")
     ap.add_argument("--max-turns", type=int, default=16, help="Assistant turns of one sample.")
     ap.add_argument("--max-batch-size", type=int, default=32, help="Per-device tt-transformers batch size.")
-    ap.add_argument("--max-seq-len", type=int, default=2048, help="Must cover the longest prompt + --max-new-tokens.")
+    ap.add_argument(
+        "--max-seq-len", type=int, default=4096, help="Must cover the longest prompt + 2 x --max-new-tokens."
+    )
     ap.add_argument("--mesh-shape", type=int, nargs=2, default=[1, 4], help="Mesh rows and columns.")
     args = ap.parse_args()
 

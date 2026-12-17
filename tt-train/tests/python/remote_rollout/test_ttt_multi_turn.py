@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import operator
 import re
+import types
 
 import pytest
 from transformers import AutoTokenizer
@@ -238,6 +239,34 @@ def test_tokenize_prompts_writes_tool_schemas(qwen3_tokenizer):
     plain = Dataset.from_list([{"prompt": "plain text", "answer": 1}])
     prompts, _ = tokenize_prompts(plain, qwen3_tokenizer, 1, tools=[CalculatorTool()])
     assert prompts == [qwen3_tokenizer.encode("plain text", add_special_tokens=False)]
+
+
+def test_every_row_reserves_the_largest_limit(expect_error):
+    from ttml.trainers.grpo_trainer.remote_rollout.ttt_rollout_sampler import TTTRolloutSampler
+
+    sampler = types.SimpleNamespace(
+        model_args=[types.SimpleNamespace(max_seq_len=1344)],
+        _paged_cache_max_seq_len=1344,
+        _slots_per_call=2,
+        _data_parallel=1,
+        _max_batch_size_per_dp=2,
+        _pad_token_id=0,
+        _sampling_warmed_up=True,
+        _sampling_params=None,
+        _seed_rng=None,
+    )
+    sampler._prepare_prompt_batch = lambda *args: TTTRolloutSampler._prepare_prompt_batch(sampler, *args)
+    # Decode runs every row for the largest limit, so row 0 needs 1000 + 400 positions, not 1000 + 10.
+    with expect_error(ValueError, "longer than 944 tokens"):
+        TTTRolloutSampler._generate_impl(
+            sampler,
+            [[1] * 1000, [1] * 10],
+            max_new_tokens=400,
+            enable_trace=True,
+            stop_at_eos=True,
+            collect_logprobs=True,
+            row_max_new_tokens=[10, 400],
+        )
 
 
 # ---------------------------------------------------------------- device tests (one Blackhole chip)

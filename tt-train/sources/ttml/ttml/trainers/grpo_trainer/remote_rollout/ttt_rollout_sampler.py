@@ -374,9 +374,7 @@ class TTTRolloutSampler(RolloutSampler):
             sampling_params = dataclasses.replace(sampling_params, seed=seeds)
 
         finished = [p is None for p in prompts]
-        prompts, prompt_lens, active_batch_size = self._prepare_prompt_batch(
-            prompts, max_new_tokens, row_max_new_tokens
-        )
+        prompts, prompt_lens, active_batch_size = self._prepare_prompt_batch(prompts, max_new_tokens)
         batch_size = len(prompts)  # == self._slots_per_call
         pad_slots = [0] * (batch_size - active_batch_size)
         limits = list(row_max_new_tokens or [max_new_tokens] * active_batch_size) + pad_slots
@@ -581,7 +579,7 @@ class TTTRolloutSampler(RolloutSampler):
         self.generator.prev_page_table = None
 
     def _prepare_prompt_batch(
-        self, prompts: List[Optional[List[int]]], max_new_tokens: int, row_max_new_tokens: Optional[List[int]] = None
+        self, prompts: List[Optional[List[int]]], max_new_tokens: int
     ) -> tuple[List[List[int]], List[int], int]:
         """Check one call's prompts and pad the batch to slots_per_call with 1-token pad prompts.
         A ``None`` prompt also becomes a 1-token pad prompt.
@@ -609,18 +607,16 @@ class TTTRolloutSampler(RolloutSampler):
         max_prompt_len = max_seq_len - max_new_tokens
         if max_prompt_len <= 0:
             raise ValueError(f"max_new_tokens ({max_new_tokens}) must be smaller than max_seq_len ({max_seq_len})")
-        limits = row_max_new_tokens or [max_new_tokens] * len(prompt_lens)
-        too_long = [i for i, (n, m) in enumerate(zip(prompt_lens, limits)) if n > max_seq_len - m]
+        too_long = [i for i, n in enumerate(prompt_lens) if n > max_prompt_len]
         if too_long:
             raise ValueError(
-                f"{len(too_long)} prompt(s) longer than max_seq_len - max_new_tokens, "
-                f"first at index {too_long[0]} with {prompt_lens[too_long[0]]} + {limits[too_long[0]]} tokens"
+                f"{len(too_long)} prompt(s) longer than {max_prompt_len} tokens (max_seq_len - max_new_tokens), "
+                f"first at index {too_long[0]} with {prompt_lens[too_long[0]]} tokens"
             )
 
-        longest = max(n + m for n, m in zip(prompt_lens, limits))
-        if longest > self._paged_cache_max_seq_len:
+        if max(prompt_lens) + max_new_tokens > self._paged_cache_max_seq_len:
             raise ValueError(
-                f"prompt prefill tokens + decode tokens ({longest}) "
+                f"prompt prefill tokens ({max(prompt_lens)}) + decode tokens ({max_new_tokens}) "
                 f"must be <= paged-cache capacity ({self._paged_cache_max_seq_len})"
             )
 

@@ -225,7 +225,8 @@ Rules and limitations of `ttt_remote_sync`:
   them; tt-train recomputes nothing. It samples from the top 32 tokens but
   reports the full-vocab log-prob of the sampled token.
 - **Prompts are never truncated**: a prompt longer than
-  `max_seq_len - max_completion_length` raises `ValueError` on rank 1.
+  `max_seq_len - max_completion_length` raises `ValueError` on rank 1. With `multi_turn`, each turn decodes all
+  rows for the largest row limit, so `max_seq_len` must hold the longest prompt + 2 × `max_completion_length`.
 - **A failure on either rank ends the job.** An exception in rank 1's
   `generate` or `update_weights` is raised on rank 0 with rank 1's traceback.
   Rank 0 sends rank 1 the shutdown request when training ends or rank 0's setup
