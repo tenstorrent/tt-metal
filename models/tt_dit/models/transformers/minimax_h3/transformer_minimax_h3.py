@@ -20,8 +20,11 @@ from ....utils.matmul import get_matmul_config, get_matmul_core_grid
 from ....utils.tensor import from_torch, pad_single
 from ....utils.tracing import StateTensor, traced_function
 from .agmm_config import AgmmMode
+from .sol_attn import MiniMaxH3SolConfig
+from .sol_prepass import SolGeometry
 from .token_refiner_minimax_h3 import MiniMaxH3TokenRefiner
 from .transformer_block_minimax_h3 import MODALITY_NUM, MiniMaxH3TransformerBlock, onehot_identity
+from .vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 
 # shift, scale -- the order `norm_out.linear` emits them in.
 NUM_OUT_MODULATION_PARAMS = 2
@@ -211,6 +214,7 @@ class MiniMaxH3Transformer3DModel(Module):
         freq_dim: int = 256,
         time_embed_hidden_dim: int = 5376,
         time_embed_dim: int = 2688,
+        temb_from_host: bool = False,
         # `rope_freq_dim` sets how many of each head's channels rotate: the reference builds cos/sin
         # of width 2 * 3 * rope_freq_dim and passes the rest of the head through. The tables
         # themselves are still the caller's job (see `prepare_rope_tables`), but attention needs the
@@ -228,10 +232,16 @@ class MiniMaxH3Transformer3DModel(Module):
         use_persistent_ccl_buffers: bool = True,
         dynamic_length: bool = False,
         agmm_mode: AgmmMode | str | None = None,
+        ff1_output_dtype: ttnn.DataType | None = None,
+        # VSA: when set, bind a geometry's pre-pass with `set_vsa_prepass` and feed the sequence in its tile order.
+        vsa_config: MiniMaxH3VSAConfig | None = None,
+        # Sol-Attn: every block's attention runs block-sparse; call `set_sol_request` before each request.
+        sol_config: MiniMaxH3SolConfig | None = None,
     ) -> None:
         """`dynamic_length`: every length-keyed program choice is frozen at construction and the fused norms
         are sized for `kv_gather_capacity / sp` rows per device. Defaults to the legacy, length-keyed behaviour.
-        `agmm_mode` picks that path's all-gather matmul pins (`resolve_agmm_mode`)."""
+        `agmm_mode` picks that path's all-gather matmul pins (`resolve_agmm_mode`). `ff1_output_dtype` is the
+        blocks' feed-forward intermediate dtype (None: bfloat16)."""
         super().__init__()
 
         self.hidden_size = hidden_size
@@ -299,6 +309,7 @@ class MiniMaxH3Transformer3DModel(Module):
             mesh_device=mesh_device,
         )
         self.two_time: MiniMaxH3TwoTime | None = None
+        self.temb_from_host = temb_from_host
 
         # 3. Text stream refiner. It runs before the packed sequence is fractured, so its text stream
         # is replicated on SP and attention is local.
@@ -319,6 +330,16 @@ class MiniMaxH3Transformer3DModel(Module):
         )
 
         # 4. The block stack.
+        # Sol-Attn: one routing pre-pass for every block (its constants depend on the request, not the layer).
+        self.sol_config = sol_config
+        self.sol_prepass = None
+        self._sol_scale = attention_head_dim**-0.5
+        if sol_config is not None:
+            if self.sp_factor <= 1:
+                raise ValueError("Sol-Attn needs sequence parallelism: the sparse op is a ring op")
+            self.sol_prepass = sol_config.make_prepass(
+                mesh_device=mesh_device, ccl_manager=ccl_manager, sp_axis=self.sp_mesh_axis
+            )
         self.transformer_blocks = ModuleList(
             [
                 MiniMaxH3TransformerBlock(
@@ -339,6 +360,10 @@ class MiniMaxH3Transformer3DModel(Module):
                     dynamic_length=dynamic_length,
                     norm_row_capacity=norm_row_capacity,
                     agmm_mode=agmm_mode,
+                    ff1_output_dtype=ff1_output_dtype,
+                    vsa_config=vsa_config,
+                    sol_config=sol_config,
+                    sol_prepass=self.sol_prepass,
                 )
                 for _ in range(num_layers)
             ]
@@ -366,6 +391,15 @@ class MiniMaxH3Transformer3DModel(Module):
             grid = get_matmul_core_grid(mesh_device)
             for name, width in (("video", video_patch_dim), ("audio", audio_in_channels)):
                 self._head_configs[name] = get_matmul_config(_HEAD_CONFIG_ROWS, hidden_size, width, grid)
+        # A plain tuple, not child modules, so the per-step heads stay out of the weight cache.
+        self._output_projections: tuple[Linear, Linear] | None = None
+
+    def set_output_projections(self, projections: tuple[Linear, Linear] | None) -> None:
+        """Run the next forwards with these `(proj_out, audio_proj_out)`; None restores the loaded ones.
+
+        Outside the traced `run_blocks`, so a swap between steps needs no recapture.
+        """
+        self._output_projections = projections
 
     def prepare_static_sources(
         self,
@@ -470,7 +504,8 @@ class MiniMaxH3Transformer3DModel(Module):
         assembly_indices: [1, 1, 1, pad_to] integers, the source-table row of each packed row.
         video_out_indices / audio_out_indices: [1, 1, 1, V_cap] / [1, 1, 1, A_cap] integers, the
             packed row of each target row.
-        timestep: [1, 1, num_slots, 1] float32, replicated. Unscaled, in [0, 1].
+        timestep: [1, 1, num_slots, 1] float32, replicated. Unscaled, in [0, 1]. With `temb_from_host`, the
+            [1, 1, num_slots, time_embed_dim] temb instead.
         endpoint_timestep: like `timestep`, each slot's step endpoint `r`. Required when `two_time` is set.
         adaln_indices: [1, 1, 1, S_padded_local] integers, `timestep_indices * 3 + token_tags`, built
             for the padded global sequence and sharded on SP
@@ -596,8 +631,9 @@ class MiniMaxH3Transformer3DModel(Module):
                 hidden, dim=3, mesh_axis=self.tp_mesh_axis, use_hyperparams=False, **ag_kwargs
             )
 
-        video_all = self.proj_out(hidden, matmul_config=self._head_configs.get("video"))
-        audio_all = self.audio_proj_out(hidden, matmul_config=self._head_configs.get("audio"))
+        proj_out, audio_proj_out = self._output_projections or (self.proj_out, self.audio_proj_out)
+        video_all = proj_out(hidden, matmul_config=self._head_configs.get("video"))
+        audio_all = audio_proj_out(hidden, matmul_config=self._head_configs.get("audio"))
         if self.sp_factor > 1:
             video_all = self.ccl_manager.all_gather(
                 video_all, dim=2, mesh_axis=self.sp_mesh_axis, use_hyperparams=False, **ag_kwargs
@@ -617,6 +653,10 @@ class MiniMaxH3Transformer3DModel(Module):
         return select(video_all, video_out_indices), select(audio_all, audio_out_indices)
 
     def _temb(self, timestep: ttnn.Tensor, endpoint_timestep: ttnn.Tensor | None) -> ttnn.Tensor:
+        if self.temb_from_host:
+            assert self.two_time is None and endpoint_timestep is None, "temb_from_host folds the endpoint on host"
+            # Cloned so prepare_modulation can deallocate the result without freeing the caller's timestep.
+            return ttnn.clone(timestep)
         temb = self.time_embedder(self.time_proj(timestep))
         if self.two_time is not None:
             if endpoint_timestep is None:
@@ -628,7 +668,7 @@ class MiniMaxH3Transformer3DModel(Module):
     def prepare_modulation(self, timesteps: ttnn.Tensor, endpoint_timesteps: ttnn.Tensor | None = None) -> None:
         """Project every block's adaLN tables for a whole denoise at once (see the block's `prepare_modulation`).
 
-        timesteps / endpoint_timesteps: [1, 1, rows, 1] float32, replicated: the `timestep` (and
+        timesteps / endpoint_timesteps: [1, 1, rows, width] float32, replicated: the `timestep` (and
         `endpoint_timestep`) forward inputs of every step stacked, plus any padding rows. A forward then passes
         the row numbers of its step as `modulation_row_indices`. Release with `release_modulation`.
         """
@@ -638,8 +678,12 @@ class MiniMaxH3Transformer3DModel(Module):
         chunks = []
         for r in range(0, timesteps.shape[2], tile):
             end = min(r + tile, timesteps.shape[2])
-            ts = ttnn.slice(timesteps, [0, 0, r, 0], [1, 1, end, 1])
-            ep = None if endpoint_timesteps is None else ttnn.slice(endpoint_timesteps, [0, 0, r, 0], [1, 1, end, 1])
+            ts = ttnn.slice(timesteps, [0, 0, r, 0], [1, 1, end, timesteps.shape[3]])
+            ep = (
+                None
+                if endpoint_timesteps is None
+                else ttnn.slice(endpoint_timesteps, [0, 0, r, 0], [1, 1, end, endpoint_timesteps.shape[3]])
+            )
             chunks.append(self._temb(ts, ep))
         temb = ttnn.concat(chunks, dim=2) if len(chunks) > 1 else chunks[0]
         try:
@@ -688,10 +732,23 @@ class MiniMaxH3Transformer3DModel(Module):
             ttnn.deallocate(tilerow[1])
         return hidden
 
-    def release_traces(self) -> None:
-        """Release every captured `run_blocks` trace, across all `tracer_trace_key` buckets."""
-        run_blocks = type(self).run_blocks
-        tracers = [run_blocks._tracers.get(self), *run_blocks._tracers_keyed.get(self, {}).values()]
-        for tracer in tracers:
-            if tracer is not None:
-                tracer.release_trace()
+    def set_sol_request(
+        self,
+        *,
+        padded_length: int,
+        logical_n: int,
+        sink_tokens: int,
+        sink_ranges: tuple[tuple[int, int], ...] | None = None,
+    ) -> None:
+        """Prepare the Sol-Attn pre-pass for the request about to denoise: its padded and packed lengths and its
+        prefix length (rows before the video rows). Without `sol_config.keep_video_reference_dense` the exact sink is
+        `sink_ranges` (the text and audio rows) when given. A no-op while all of them are unchanged."""
+        assert self.sol_prepass is not None, "set_sol_request needs a transformer built with sol_config"
+        geo = SolGeometry(shards=self.sp_factor, rows=padded_length // self.sp_factor, logical_n=logical_n)
+        use_ranges = not self.sol_config.keep_video_reference_dense and sink_ranges is not None
+        self.sol_prepass.prepare(geo, sink_ranges if use_ranges else sink_tokens, self._sol_scale)
+
+    def set_vsa_prepass(self, prepass: VSAPrepass | None) -> None:
+        """Bind one geometry's VSA pre-pass to every block (its constants are shared across layers); None is dense."""
+        for block in self.transformer_blocks:
+            block.attn.set_vsa_prepass(prepass)

@@ -27,9 +27,12 @@
 #include "nb_export_enum.hpp"
 #include "nb_fwd.hpp"
 #include "ops/binary_ops.hpp"
+#include "ops/chunk_gated_delta_rule_composite.hpp"
+#include "ops/concat_slice_op.hpp"
 #include "ops/conv3d_op.hpp"
 #include "ops/distributed/comm_ops.hpp"
 #include "ops/distributed/losses.hpp"
+#include "ops/distributed/ring_attention_sdpa.hpp"
 #include "ops/dropout_op.hpp"
 #include "ops/embedding_op.hpp"
 #include "ops/layernorm_op.hpp"
@@ -62,6 +65,7 @@ void py_module_types(nb::module_& m) {
     ttml::nanobind::util::export_enum<ReduceType>(m);
 
     m.def_submodule("binary");
+    m.def_submodule("chunk_gated_delta_rule");
     m.def_submodule("conv");
     m.def_submodule("distributed");
     m.def_submodule("dropout");
@@ -227,16 +231,29 @@ void py_module(nb::module_& m) {
             nb::arg("targets"),
             nb::arg("cluster_axis") = nb::none(),
             nb::arg("reduce") = ReduceType::MEAN);
+        py_distributed.def(
+            "ring_attention_sdpa",
+            [](const autograd::TensorPtr& query,
+               const autograd::TensorPtr& key,
+               const autograd::TensorPtr& value,
+               const std::optional<autograd::TensorPtr>& mask,
+               std::optional<bool> reuse_forward_kv) {
+                return ttml::ops::distributed::ring_attention_sdpa(
+                    query, key, value, mask, ttml::metal::AttentionMaskType::Causal, reuse_forward_kv);
+            },
+            nb::arg("query"),
+            nb::arg("key"),
+            nb::arg("value"),
+            nb::arg("mask") = nb::none(),
+            nb::arg("reuse_forward_kv") = nb::none(),
+            "Causal attention over (B, H, S_local, D) shards of the sequence on the CP axis, K/V going around the "
+            "ring. Without CP it is scaled_dot_product_attention(query, key, value, mask). Under CP the mask must be "
+            "None; the sharding comes from the parallelism context and reuse_forward_kv defaults to its setting.");
     }
 
     {
         auto py_dropout = static_cast<nb::module_>(m.attr("dropout"));
-        py_dropout.def(
-            "dropout",
-            &ttml::ops::dropout,
-            nb::arg("tensor"),
-            nb::arg("probability"),
-            nb::arg("use_per_device_seed") = false);
+        py_dropout.def("dropout", &ttml::ops::dropout, nb::arg("tensor"), nb::arg("probability"));
     }
 
     {
@@ -476,7 +493,9 @@ void py_module(nb::module_& m) {
                 &ttml::ops::rope),
             nb::arg("input"),
             nb::arg("rope_params"),
-            nb::arg("token_position") = 0);
+            nb::arg("token_position") = 0,
+            "RoPE for input rows at positions token_position, token_position + 1, ... "
+            "Throws if any of them is >= rope_params.sequence_length.");
         py_rope.def(
             "rope",
             nb::overload_cast<
@@ -513,7 +532,10 @@ void py_module(nb::module_& m) {
             nb::arg("sequence_length"),
             nb::arg("head_dim"),
             nb::arg("theta") = 10000.0F,
-            nb::arg("rope_scaling_params") = RopeScalingParams{});
+            nb::arg("rope_scaling_params") = RopeScalingParams{},
+            nb::arg("rotary_dim") = nb::none(),
+            "Builds the RoPE tables for positions [0, sequence_length). rotary_dim: the number of leading channels of "
+            "each head that rotate (default head_dim); the other channels pass through unchanged.");
         py_rope.def(
             "validate_rope_input_and_params",
             &ttml::ops::validate_rope_input_and_params,
@@ -540,6 +562,7 @@ void py_module(nb::module_& m) {
             py_rotary_embedding_params.def_rw("trans_mat", &ttml::ops::RotaryEmbeddingParams::trans_mat);
             py_rotary_embedding_params.def_rw("sequence_length", &ttml::ops::RotaryEmbeddingParams::sequence_length);
             py_rotary_embedding_params.def_rw("head_dim", &ttml::ops::RotaryEmbeddingParams::head_dim);
+            py_rotary_embedding_params.def_rw("rotary_dim", &ttml::ops::RotaryEmbeddingParams::rotary_dim);
             py_rotary_embedding_params.def_rw("theta", &ttml::ops::RotaryEmbeddingParams::theta);
             py_rotary_embedding_params.def_rw(
                 "rope_scaling_params", &ttml::ops::RotaryEmbeddingParams::rope_scaling_params);
@@ -565,8 +588,85 @@ void py_module(nb::module_& m) {
             },
             nb::arg("tensor"),
             nb::arg("shape"));
+        py_reshape.def(
+            "concat",
+            &ttml::ops::concat,
+            nb::arg("tensors"),
+            nb::arg("dim"),
+            "Concatenate tensors of matching rank (>= 1) along dim (negative dim counts from the end); backward "
+            "slices the gradient back to each input that requires grad. On a device mesh, concat works per shard: a "
+            "Shard(dim) result keeps its Shard(dim) label, so gathering yields per-shard interleaving "
+            "([A_0|B_0|A_1|B_1...]); gather first for a global concat along a sharded dim.");
+        py_reshape.def(
+            "slice",
+            &ttml::ops::slice,
+            nb::arg("tensor"),
+            nb::arg("dim"),
+            nb::arg("start"),
+            nb::arg("end"),
+            "Elements [start, end) of a tensor (rank >= 1) along dim (negative dim counts from the end; negative "
+            "start/end are not supported and raise ValueError); backward zero-pads the gradient back to the input's "
+            "shape. On a device mesh, slice works per shard: a Shard(dim) result keeps its Shard(dim) label, so "
+            "gathering yields per-shard interleaving; gather first for a global slice along a sharded dim.");
+        py_reshape.def(
+            "split",
+            &ttml::ops::split,
+            nb::arg("tensor"),
+            nb::arg("sizes"),
+            nb::arg("dim") = 0,
+            "Split a tensor (rank >= 1) into contiguous chunks of positive `sizes` along `dim` (negative dim counts "
+            "from the end; sizes must sum to shape[dim], raising ValueError otherwise). Backward reconstructs the "
+            "input gradient with a single concat (filling zeros for any unused chunk). On a device mesh, split works "
+            "per shard and keeps the Shard(dim) label; gather first for a global split along a sharded dim.");
     }
 
+    {
+        auto py_cgdr = static_cast<nb::module_>(m.attr("chunk_gated_delta_rule"));
+        py_cgdr.def(
+            "chunk_gated_delta_rule_fw_composite",
+            [](const ttnn::Tensor& q,
+               const ttnn::Tensor& k,
+               const ttnn::Tensor& v,
+               const ttnn::Tensor& g,
+               const ttnn::Tensor& beta,
+               uint32_t key_head_dim,
+               const std::optional<ttnn::Tensor>& initial_state,
+               uint32_t chunk_size,
+               std::optional<float> scale,
+               tt::tt_metal::DataType output_dtype,
+               bool return_intermediates) {
+                auto r = ttml::ops::chunk_gated_delta_rule_fw_composite(
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    key_head_dim,
+                    initial_state,
+                    chunk_size,
+                    scale,
+                    output_dtype,
+                    return_intermediates);
+                return std::make_tuple(r.output, r.final_state, r.h, r.v_new, r.a);
+            },
+            nb::arg("q"),
+            nb::arg("k"),
+            nb::arg("v"),
+            nb::arg("g"),
+            nb::arg("beta"),
+            nb::arg("key_head_dim"),
+            nb::arg("initial_state") = nb::none(),
+            nb::arg("chunk_size") = 64U,
+            nb::arg("scale") = nb::none(),
+            nb::arg("output_dtype") = tt::tt_metal::DataType::FLOAT32,
+            nb::arg("return_intermediates") = true,
+            "Chunked gated delta rule forward from existing ttnn ops, with the intermediates the backward needs.\n"
+            "q, k [B,1,T,HK*K] bf16 (L2-normalized along K); v [B,1,T,HV*V] bf16; g, beta [B,1,T,HV];\n"
+            "initial_state [B,HV,K,V] fp32 (optional).\n"
+            "Returns (o [B*HV,1,T,V], final_state [B,HV,K,V], h [B*HV,NC,K,V], v_new [B*HV,1,T,V],\n"
+            "A [B*HV,1,T,C]).  All fp32 except o, which is output_dtype (float32 or bfloat16).\n"
+            "With return_intermediates=False the h, v_new and A entries are None.");
+    }
     {
         auto py_rmsnorm = static_cast<nb::module_>(m.attr("rmsnorm"));
         py_rmsnorm.def("rmsnorm", &ttml::ops::rmsnorm, nb::arg("tensor"), nb::arg("gamma"), nb::arg("epsilon"));
@@ -668,8 +768,7 @@ void py_module(nb::module_& m) {
             nb::arg("w1"),
             nb::arg("w2"),
             nb::arg("w3"),
-            nb::arg("dropout_prob") = 0.0F,
-            nb::arg("use_per_device_seed") = true);
+            nb::arg("dropout_prob") = 0.0F);
     }
 
     {
@@ -693,7 +792,7 @@ void py_module(nb::module_& m) {
             nb::arg("variant") = GeluVariant::ACCURATE,
             "GELU activation. `variant` takes a ttnn.GeluVariant. Unlike ttnn, the FastLut variant is\n"
             "not supported.");
-        py_unary.def("silu", &ttml::ops::silu, nb::arg("tensor"), nb::arg("use_composite_bw") = false);
+        py_unary.def("silu", &ttml::ops::silu, nb::arg("tensor"));
         py_unary.def("exp", &ttml::ops::exp, nb::arg("tensor"));
         py_unary.def("clip", &ttml::ops::clip, nb::arg("tensor"), nb::arg("lo"), nb::arg("hi"));
         py_unary.def(
@@ -790,14 +889,24 @@ void py_module(nb::module_& m) {
             "a head-major input [B*H,1,T,V] and a head-merged gate [B,1,T,H*V], which the output takes.");
         py_metal.def(
             "rmsnorm_bw",
-            &ttml::metal::rmsnorm_bw,
+            [](const ttnn::Tensor& input,
+               const ttnn::Tensor& gamma,
+               const ttnn::Tensor& rms,
+               const ttnn::Tensor& dL_dout,
+               bool compute_dgamma,
+               const std::optional<ttnn::Tensor>& gate,
+               bool compute_da) {
+                return ttml::metal::rmsnorm_bw(
+                    input, gamma, rms, dL_dout, gate, {.input = compute_da, .gamma = compute_dgamma});
+            },
             nb::arg("input"),
             nb::arg("gamma"),
             nb::arg("rms"),
             nb::arg("dL_dout"),
             nb::arg("compute_dgamma") = true,
             nb::arg("gate") = nb::none(),
-            "Backward of rmsnorm_fw -> [dL/dinput, dL/dgamma [1,1,1,V] or None, dL/dgate or None].");
+            nb::arg("compute_da") = true,
+            "Backward of rmsnorm_fw -> [dL/dinput or None, dL/dgamma [1,1,1,V] or None, dL/dgate or None].");
     }
 }
 

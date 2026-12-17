@@ -230,7 +230,7 @@ def test_sparse_sdpa_golden_honors_masked_index_and_attention_sink():
     logits = torch.tensor([1.0, -1.0, 0.25])
     weights = torch.softmax(logits, dim=0)[:2]
     expected = (weights * torch.tensor([1.0, -1.0])).sum().reshape(1, 1, 1, 1)
-    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual, expected.to(torch.bfloat16))
 
 
 @pytest.mark.parametrize(
@@ -248,8 +248,8 @@ def test_sparse_sdpa_golden_supports_mixed_query_and_kv_dtypes(query_dtype, kv_d
     golden = ttnn.get_golden_function(ttnn.transformer.sparse_sdpa)
     actual = golden(query, kv, indices, 4, kv_format=None, scale=0.5)
 
-    expected = sparse_mla(query.float(), kv[0, 0].float(), indices, 0.5, 4).to(query_dtype)
-    assert actual.dtype == query_dtype
+    expected = sparse_mla(query.float(), kv[0, 0].float(), indices, 0.5, 4).to(torch.bfloat16)
+    assert actual.dtype == torch.bfloat16
     torch.testing.assert_close(actual, expected)
 
 
@@ -409,7 +409,7 @@ def test_sparse_sdpa_golden_remaps_natural_indices_for_block_cyclic_cache(
         _ttnn_sparse_sdpa_mesh_shape=mesh_shape,
     )
 
-    torch.testing.assert_close(actual, torch.tensor([[[[32.0]]]]))
+    torch.testing.assert_close(actual, torch.tensor([[[[32.0]]]], dtype=torch.bfloat16))
 
 
 def test_ring_distributed_golden_returns_rank_query_chunks():
@@ -605,6 +605,26 @@ def test_ring_joint_golden_cross_attention_uses_only_logical_keys():
         value[..., :3, :].repeat_interleave(2, dim=1),
     )
     torch.testing.assert_close(output, expected)
+
+
+def test_ring_joint_golden_concat_heads_and_v_in_row_layouts():
+    torch.manual_seed(11)
+    query = torch.randn(1, 2, 5, 4)
+    key = torch.randn(1, 2, 5, 4)
+    value = torch.randn(1, 2, 5, 3)
+
+    golden = ttnn.get_golden_function(ttnn.transformer.ring_joint_scaled_dot_product_attention)
+    expected, _, _ = golden(query, key, value, is_causal=False)
+    output, _, _ = golden(
+        query,
+        key,
+        value.transpose(1, 2).reshape(1, 1, 5, 6),
+        is_causal=False,
+        output_concat_heads=True,
+        v_heads_in_row=True,
+    )
+
+    torch.testing.assert_close(output, expected.transpose(1, 2).reshape(1, 1, 5, 6))
 
 
 def test_sdpa_decode_golden_uses_padded_per_head_sink():

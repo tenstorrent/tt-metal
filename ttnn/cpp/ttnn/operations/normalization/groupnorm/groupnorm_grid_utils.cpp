@@ -6,10 +6,9 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::operations::normalization {
 
@@ -145,6 +144,21 @@ GroupNormShardedConfigAndGridSize determine_expected_group_norm_sharded_config_a
 }
 
 uint32_t compute_num_virtual_cols(uint32_t grid_x, int num_groups, uint32_t num_channels) {
+    if (grid_x == 0 || num_groups <= 0 || num_channels == 0 || num_channels % static_cast<uint32_t>(num_groups) != 0) {
+        return 0;
+    }
+    // Non-tile-aligned C: split only when every slice of the padded width is whole tiles and whole groups
+    // (C=40, 5 groups of 8: 2 slices of 32). A group straddling a tile (C=120, groups of 15) stays on one column.
+    if (num_channels % ttnn::types::TILE_SIZE != 0) {
+        const uint32_t tile = ttnn::types::TILE_SIZE;
+        const uint32_t padded = ((num_channels + tile - 1) / tile) * tile;
+        const uint32_t group_size = num_channels / static_cast<uint32_t>(num_groups);
+        uint32_t nvc = std::min<uint32_t>(grid_x, num_groups);
+        while (nvc > 1 && (padded % nvc != 0 || (padded / nvc) % tile != 0 || (padded / nvc) % group_size != 0)) {
+            nvc -= 1;
+        }
+        return nvc;
+    }
     uint32_t nvc = std::min<uint32_t>(grid_x, num_groups);
     while (nvc > 0 && ((num_channels / nvc) % ttnn::types::TILE_SIZE != 0 || (num_groups % nvc) != 0)) {
         nvc -= 1;
@@ -155,7 +169,8 @@ uint32_t compute_num_virtual_cols(uint32_t grid_x, int num_groups, uint32_t num_
 std::optional<ttnn::CoreGrid> find_expected_dram_grid(
     uint32_t max_x, uint32_t max_y, uint32_t num_channels, int num_groups, uint32_t input_nhw, uint32_t num_batches) {
     TT_FATAL(num_batches >= 1, "find_expected_dram_grid: num_batches must be >= 1, got {}", num_batches);
-    uint32_t Ht = static_cast<uint32_t>(std::ceil(static_cast<double>(input_nhw) / ttnn::types::TILE_SIZE));
+    // Each batch's H*W is padded to whole tiles on device, so round up per batch, as group_norm does.
+    uint32_t Ht = num_batches * tt::div_up(tt::div_up(input_nhw, num_batches), ttnn::types::TILE_SIZE);
 
     // Prefer gx values where all x-columns are fully utilized (gx % nvc == 0),
     // falling back to grids with unused columns only if no fully-utilized grid exists.

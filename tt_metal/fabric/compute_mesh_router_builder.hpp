@@ -72,6 +72,9 @@ public:
 
     std::optional<RouterChannelLayout> get_channel_layout() const override;
 
+    manifest::Router describe_for_manifest(
+        const ChipRoutingFacts& chip_facts, const manifest::FabricManifestContext& manifest_context) const override;
+
     // ============ Compute-Mesh Specific Methods ============
 
     /**
@@ -89,6 +92,24 @@ public:
      * wire routers itself.
      */
     void connect_to_downstream_channel(ComputeMeshRouterBuilder& downstream, uint32_t vc, uint32_t channel);
+
+    /**
+     * This inter-domain router's link is down: relay everything it sends into `target`'s VC0 sender
+     * channel `channel` (a same-side router on another plane) over the NoC.
+     */
+    void connect_inter_domain_relay(ComputeMeshRouterBuilder& target, uint32_t channel, bool split = false);
+
+    /**
+     * This inter-domain router's VC2 receiver also lands traffic on its scatter partner's plane: connect it to
+     * `downstream`'s VC2 sender channel `channel` (a router on the partner plane), as its scatter bank.
+     */
+    void connect_inter_domain_scatter(ComputeMeshRouterBuilder& downstream, uint32_t channel);
+
+    /**
+     * This inter-domain router is an aux router (scenario 4): its VC2 receiver hands everything it takes to `owner`'s
+     * receive relay (a same-side router owning a plane), which lands and forwards it on that plane.
+     */
+    void connect_inter_domain_receive_relay(ComputeMeshRouterBuilder& owner);
 
     /**
      * Settings two routers on one chip share for their link pairing: the NoC VC both use, and the
@@ -124,6 +145,12 @@ public:
 
     FabricEriscDatamoverBuilder& get_erisc_builder() { return *erisc_builder_; }
     const FabricEriscDatamoverBuilder& get_erisc_builder() const { return *erisc_builder_; }
+
+    const RouterVcShape& get_vc_shape() const { return vc_shape_; }
+    // What create_kernel built each RISC's kernel with. Empty until create_kernel has run.
+    const std::vector<KernelInputs>& get_kernel_inputs_by_erisc() const { return kernel_inputs_by_erisc_; }
+    // Every connection between the chip's routers, or null when FabricBuilder records none (the manifest is off).
+    const ConnectionRegistry* get_connection_registry() const { return connection_registry_.get(); }
 
     bool has_tensix_builder() const { return tensix_builder_.has_value(); }
     FabricTensixDatamoverBuilder& get_tensix_builder() {
@@ -204,6 +231,8 @@ private:
     bool downstream_is_tensix_builder_ = false;
     std::shared_ptr<ConnectionRegistry> connection_registry_;
     bool is_inter_mesh_;  // True if this router connects different meshes
+    // What create_kernel built each ERISC's kernel with.
+    std::vector<KernelInputs> kernel_inputs_by_erisc_;
 };
 
 }  // namespace tt::tt_fabric

@@ -76,10 +76,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
 #endif
-    const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(false /* tilize_en */, NUM_DST_TILES, TILE_NUM_FACES);
+    constexpr std::uint32_t src_handshake_iters = LOOP_FACTOR * NUM_DST_TILES * TILE_NUM_FACES;
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
@@ -101,12 +100,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE && unpack_to_dest)
         {
             // Stand in for direct unpack: service math's mailbox/semaphore handshake without moving data.
-            for (std::uint32_t tile = 0; tile < LOOP_FACTOR * NUM_DST_TILES; ++tile)
-            {
-                (void)mailbox_read(ThreadId::MathThreadId);
-                wait_for_dest_available();
-                t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
-            }
+            _perf_unpack_to_dest_handshakes(LOOP_FACTOR * NUM_DST_TILES);
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
@@ -207,9 +201,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
-    const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(false /* tilize_en */, NUM_DST_TILES, TILE_NUM_FACES);
+    constexpr std::uint32_t src_handshake_iters = LOOP_FACTOR * NUM_DST_TILES * TILE_NUM_FACES;
     {
         START_PERF_MEASURE("INIT")
         _llk_math_eltwise_unary_datacopy_init_wrapper_<
@@ -284,7 +277,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
     {

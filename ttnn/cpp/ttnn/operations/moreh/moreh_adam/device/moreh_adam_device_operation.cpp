@@ -133,6 +133,7 @@ ttnn::operations::moreh::moreh_adam::MorehAdamOperation::tensor_return_value_t m
     const std::optional<ttnn::MemoryConfig>& memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_adam::MorehAdamOperation;
+    operations::check_tensor_on_device(param_in, "moreh_adam", "param_in");
     auto operation_attributes = OperationType::operation_attributes_t{
         lr.value_or(0.001f),
         beta1.value_or(0.9f),

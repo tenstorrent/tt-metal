@@ -5,10 +5,10 @@
 
 #include <algorithm>
 #include <span>
-#include <tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/buffers/semaphore.hpp"
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <map>
 #include <string>
 #include <variant>
@@ -17,11 +17,11 @@
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "dispatch/command_queue_common.hpp"
-#include "device.hpp"
+#include "tt-metalium/mesh/legacy/device.hpp"
 #include "dispatch.hpp"
 #include "fd_kernel.hpp"
 #include "dispatch/dispatch_settings.hpp"
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "prefetch.hpp"
 #include "context/context_descriptor.hpp"
 #include "debug/inspector/inspector.hpp"
@@ -121,7 +121,8 @@ DispatchSKernel::DispatchSKernel(
     this->kernel_type_ = FDKernelType::DISPATCH;
     // Log dispatch_s core info based on virtual core to inspector
     auto virtual_core = this->GetVirtualCore();
-    Inspector::set_dispatch_s_core_info(virtual_core, DISPATCH_S, cq_id, device_id, servicing_device_id);
+    Inspector::set_dispatch_s_core_info(
+        descriptor_.metal_context(), virtual_core, DISPATCH_S, cq_id, device_id, servicing_device_id);
 }
 
 void DispatchSKernel::GenerateStaticConfigs() {

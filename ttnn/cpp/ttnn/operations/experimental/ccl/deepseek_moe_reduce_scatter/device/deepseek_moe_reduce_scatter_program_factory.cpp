@@ -8,12 +8,12 @@
 #include <optional>
 #include <vector>
 
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 #include "ttnn/operations/experimental/ccl/deepseek_moe_reduce_scatter/device/deepseek_moe_reduce_scatter_device_operation_types.hpp"
 #include "ttnn/operations/experimental/ccl/deepseek_moe_reduce_scatter/device/deepseek_moe_reduce_scatter_program_factory.hpp"
@@ -258,10 +258,10 @@ ProgramDescriptor build_program_descriptor(
             intermediate_slice_tensors.at(slice).is_allocated(),
             "deepseek_moe_reduce_scatter intermediate slice {} must have a buffer",
             slice);
-        TensorAccessorArgs(intermediate_slice_tensors.at(slice).buffer()).append_to(writer_ct_args);
+        TensorAccessorArgs(intermediate_slice_tensors.at(slice).mesh_tensor()).append_to(writer_ct_args);
     }
     TT_FATAL(output_tensor.is_allocated(), "deepseek_moe_reduce_scatter output tensor must have a buffer");
-    TensorAccessorArgs(output_tensor.buffer()).append_to(writer_ct_args);
+    TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_ct_args);
 
     std::vector<uint32_t> reduce_ct_args = {
         ring_index,
@@ -376,9 +376,9 @@ ProgramDescriptor build_program_descriptor(
 
             KernelDescriptor::RTArgList writer_rt_args;
             for (uint32_t slice = 0; slice < kRingSize; ++slice) {
-                writer_rt_args.push_back(intermediate_slice_tensors.at(slice).buffer());
+                writer_rt_args.push_back(intermediate_slice_tensors.at(slice).mesh_tensor());
             }
-            writer_rt_args.push_back(output_tensor.buffer());
+            writer_rt_args.push_back(output_tensor.mesh_tensor());
             writer_rt_args.append(writer_fabric_args);
             desc.kernels[kWriterKernelIdx].emplace_runtime_args(core, writer_rt_args);
 
@@ -443,6 +443,13 @@ tt::tt_metal::WorkloadDescriptor DeepseekMoEReduceScatterMeshWorkloadFactory::cr
 
         uint32_t device_index = ttnn::ccl::get_linearized_index_from_physical_coord(
             tensor_args.input_tensors.at(0), coord, operation_attributes.cluster_axis);
+        // The writer switch only sets NoC addresses for slices 0..7. A chip id outside that range wraps
+        // once and then indexes a case that does not exist, leaving the scatter addresses uninitialized.
+        TT_FATAL(
+            device_index < kRingSize,
+            "deepseek_moe_reduce_scatter: device index {} is outside the writer slice switch (0..{})",
+            device_index,
+            kRingSize - 1);
         log_debug(tt::LogOp, "Device index for {} is {}", coord, device_index);
 
         workload_descriptor.programs.push_back(

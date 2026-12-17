@@ -33,7 +33,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
     const Operand& buffer_A         = params.buffer_A;
 #endif
@@ -92,7 +91,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     static_assert(ROPE_WT == 1 || ROPE_WT == 2, "rope: Wt must be 1 or 2 (decode rotary head_dim <= 64)");
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
 #endif
     {
@@ -108,7 +106,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
             PackMode::Default>(ckernel::DEFAULT_TENSOR_SHAPE, formats.math);
 
         _llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>();
-        sfpu::sfpu_rope_configure_addrmod();
         PROFILER_SYNC();
     }
     {
@@ -195,7 +192,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif

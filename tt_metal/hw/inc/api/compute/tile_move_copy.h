@@ -26,7 +26,10 @@ namespace ckernel {
  * at the very top of the kernel - by compute_kernel_hw_startup(icb, ocb), which performs the one-time
  * hardware configuration. copy_init() then reconfigures the unpacker/math pipeline for the copy op and
  * is the function to call before copy_tile() (including when switching to copy from another op). It
- * does not reconfigure the unpacker data types. Eltwise-unary / SFPU kernels use this same init:
+ * does not reconfigure the unpacker data types, with one exception on Quasar: in a kernel that unpacks
+ * to a 32-bit DEST, a copy through SrcA sets unpacker 1 to the copied operand's format, because the
+ * 32-bit DEST datacopy retags SrcB through unpacker 1. The next init that unpacks an operand into
+ * SrcB sets unpacker 1 back. Eltwise-unary / SFPU kernels use this same init:
  * compute_kernel_hw_startup(icb, ocb) once, then copy_init(icb).
  *
  * Numerics: the copy preserves bf16 -0.0 and denormal inputs (it keeps the Src zero-substitution flag
@@ -114,6 +117,8 @@ ALWI void dummy_unpack(std::uint32_t cb_id) { UNPACK((llk_unpack_dummy(cb_id)));
  * up to index n-1 (in a FIFO order). The DST register buffer must be in acquired state via
  * acquire_dst call. This call is blocking and is only available on the compute
  * engine.
+ * On Quasar with UnpackToDestEn, call tile_regs_borrow<FROM, DstClient::UNPACK>() before copying
+ * and tile_regs_return<FROM, DstClient::UNPACK>() afterward. FROM must own the Dest section.
  *
  * Return value: None
  *
@@ -144,6 +149,7 @@ ALWI void copy_tile(std::uint32_t in_cb_id, std::uint32_t in_tile_index, std::ui
  * state via *acquire_dst* call, and `cb_wait_front(n)` must have made at least
  * `start_in_tile_index + ntiles` tiles available in the input CB. This call is blocking and is only
  * available on the compute engine.
+ * On Quasar, unpacking directly to Dest requires a loan, just like copy_tile.
  *
  * NOTE: In the future the blocking must be folded further into a hardware MOP / REPLAY buffer (as
  * is being done for Quasar) inside llk-lib, so the whole block issues as a single packed op, without

@@ -140,7 +140,7 @@ MorehMatmulOperation::spec_return_value_t MorehMatmulOperation::compute_output_s
     // batch dims
     for (int i = 0; i < output_rank - 2; ++i) {
         int idx = output_rank - 1 - i;
-        TT_ASSERT(idx >= 0);
+        TT_FATAL(idx >= 0, "idx ({}) should be non-negative but isn't", idx);
         const uint32_t max_dim = std::max(input_dim[idx], other_dim[idx]);
         output_dim[i] = max_dim;
     }
@@ -174,6 +174,8 @@ ttnn::operations::moreh::moreh_matmul::MorehMatmulOperation::tensor_return_value
     const std::optional<MemoryConfig>& output_memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_matmul::MorehMatmulOperation;
+    operations::check_tensor_on_device(input, "moreh_matmul", "input");
+    operations::check_tensor_on_device(other, "moreh_matmul", "other");
     auto operation_attributes = OperationType::operation_attributes_t{
         transpose_input,
         transpose_other,

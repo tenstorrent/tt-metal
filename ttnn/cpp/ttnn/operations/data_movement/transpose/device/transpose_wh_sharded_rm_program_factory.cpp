@@ -7,8 +7,9 @@
 #include "ttnn/operations/data_movement/common/common.hpp"
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
 
 #include <algorithm>
@@ -24,7 +25,6 @@ namespace {
 // Nested so the names cannot collide with the sibling factories' in the unity build (this op's
 // factories share one translation unit).
 namespace wh_sharded_rm {
-const DFBSpecName IN0{"in0"};
 const DFBSpecName OUT{"out"};
 const DFBSpecName IN{"in"};
 const DFBSpecName TILIZE{"tilize"};
@@ -38,6 +38,32 @@ const KernelSpecName COMPUTE{"compute"};
 
 }  // namespace
 
+// The narrow-row pack_untilize packs H % 32 datums per output row straight into the output shard. It reads one
+// face per row, so it is used only for a single tile column at most one face wide, with rows that fill the
+// output shard's row pitch and whole 32-row tile columns. Every other shape that isn't tile-aligned, and every
+// block taller than 8 tiles, packs full tile rows into a staging buffer, and the writer copies the H datums of
+// each row into the shard at its row pitch. Quasar has no narrow-row pack, so it always stages and the writer
+// drops each row's padding.
+// Blocks taller than this many tiles always pack through the staging buffer.
+constexpr uint32_t MAX_UNSTAGED_HT = 8;
+
+TransposeWHShardedRMProgramFactory::OutputPath TransposeWHShardedRMProgramFactory::select_output_path(
+    const Tensor& input_tensor, uint32_t output_element_size) {
+    const uint32_t W = input_tensor.logical_shape()[3], H = input_tensor.logical_shape()[2];
+    const uint32_t ht = (H + TILE_HEIGHT - 1) / TILE_HEIGHT;
+    const bool is_quasar = input_tensor.device()->arch() == tt::ARCH::QUASAR;
+    const uint32_t output_row_bytes = H * output_element_size;
+    // This also runs before the output exists (transpose's L1 preflight), so it takes the output's L1 page
+    // alignment from the allocator: the alignment Buffer::aligned_page_size rounds an L1 page to.
+    const uint32_t l1_page_alignment = input_tensor.device()->allocator()->get_alignment(BufferType::L1);
+    const uint32_t h_remainder = H % TILE_HEIGHT;
+    const bool use_narrow_row = !is_quasar && h_remainder != 0 && ht == 1 && h_remainder <= FACE_WIDTH &&
+                                output_row_bytes == tt::align(output_row_bytes, l1_page_alignment) &&
+                                W % TILE_WIDTH == 0;
+    const bool use_out_staging = is_quasar || ht > MAX_UNSTAGED_HT || W % TILE_WIDTH != 0 || (h_remainder != 0 && !use_narrow_row);
+    return {.use_narrow_row = use_narrow_row, .use_out_staging = use_out_staging};
+}
+
 ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::create_program_artifacts(
     const TransposeParams& /*operation_attributes*/, const TransposeInputs& tensor_args, Tensor& output_tensor) {
     using namespace wh_sharded_rm;
@@ -49,9 +75,12 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     TT_ASSERT(input_tensor.storage_type() == StorageType::DEVICE, "Operand to transpose_wh needs to be on device!");
     TT_ASSERT(input_tensor.is_allocated(), "Operand to transpose_wh needs to be allocated in a buffer on device!");
 
-    tt::DataFormat src0_dfb_data_format = datatype_to_dataformat_converter(input_tensor.dtype());
+    const tt::ARCH arch = input_tensor.device()->arch();
+    tt::DataFormat src0_dfb_data_format =
+        ttnn::operations::data_movement::bit_exact_compute_format(cb_dataformat_for(input_tensor.dtype()), arch);
     uint32_t src0_single_tile_size = tt::tile_size(src0_dfb_data_format);
-    tt::DataFormat dst_dfb_data_format = datatype_to_dataformat_converter(output_tensor.dtype());
+    tt::DataFormat dst_dfb_data_format =
+        ttnn::operations::data_movement::bit_exact_compute_format(cb_dataformat_for(output_tensor.dtype()), arch);
     uint32_t dst_single_tile_size = tt::tile_size(dst_dfb_data_format);
 
     uint32_t W = input_tensor.logical_shape()[3], H = input_tensor.logical_shape()[2];
@@ -111,44 +140,45 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     log_debug(tt::LogOp, "all_cores: {}", all_cores);
     log_debug(tt::LogOp, "num_cores: {}", num_cores);
 
-    // Temporary fix until pack_untilize is fully fixed: for taller blocks the packer untilizes into
-    // a staging buffer and the writer copies each column into the output shard, instead of the
-    // packer writing the shard directly. The compute and writer kernels select that path on the
-    // OUT_STAGING define, which is emitted exactly when the staging buffer is bound.
-    const bool use_out_staging = ht > 8;
+    // See select_output_path. The compute and writer kernels select the staging path on the OUT_STAGING define,
+    // which is emitted exactly when the staging buffer is bound.
+    const OutputPath output_path = select_output_path(input_tensor, output_tensor.element_size());
+    const bool use_narrow_row = output_path.use_narrow_row;
+    const bool use_out_staging = output_path.use_out_staging;
+    const uint32_t output_row_bytes = H * output_tensor.element_size();
+    const uint32_t output_row_pitch = static_cast<uint32_t>(output_tensor.mesh_buffer().aligned_page_size());
+    TT_FATAL(
+        !use_narrow_row || output_row_pitch == output_row_bytes,
+        "transpose_wh sharded RM: narrow-row pack needs output rows of {} B to be dense, but the output pitch is {} B",
+        output_row_bytes,
+        output_row_pitch);
 
     ProgramSpec spec{.name = "transpose_wh_sharded_rm"};
 
     spec.tensor_parameters.push_back(TensorParameter{.unique_id = INPUT, .spec = input_tensor.tensor_spec()});
     spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = output_tensor.tensor_spec()});
 
-    // Both io buffers are built on the tensors' own sharded L1 memory rather than on
-    // Program-lifetime storage; override_runtime_arguments re-points them on a cache hit.
-    // in0: the reader only peeks its base pointer and reads the shard back through the NoC.
-    spec.dataflow_buffers.push_back(DataflowBufferSpec{
-        .unique_id = IN0,
-        .entry_size = stick_size_bytes,
-        .num_entries = shard_height,
-        .data_format_metadata = src0_dfb_data_format,
-        .borrowed_from = INPUT,
-    });
-
-    // out: paged by output_page_size over the whole output shard. The buffer's page count is derived
-    // from its total size, which must therefore be a whole number of pages (the legacy circular
-    // buffer configuration enforced the same divisibility).
-    const uint32_t output_total_bytes = stick_size_bytes * shard_height;
-    TT_FATAL(
-        output_total_bytes % output_page_size == 0,
-        "transpose_wh sharded RM: output shard size {} B must be divisible by output page size {} B",
-        output_total_bytes,
-        output_page_size);
-    spec.dataflow_buffers.push_back(DataflowBufferSpec{
-        .unique_id = OUT,
-        .entry_size = output_page_size,
-        .num_entries = output_total_bytes / output_page_size,
-        .data_format_metadata = dst_dfb_data_format,
-        .borrowed_from = OUTPUT,
-    });
+    // The data-movement kernels reach the resident shards through their tensor accessors: Quasar
+    // rejects a buffer that one data-movement kernel both produces and consumes.
+    // out: without staging, compute packs straight into the output shard, so it is built on the
+    // tensor's own sharded L1 memory; override_runtime_arguments re-points it on a cache hit. It is
+    // paged by output_page_size over the whole shard, so the shard must be a whole number of pages
+    // (the legacy circular buffer configuration enforced the same divisibility).
+    if (!use_out_staging) {
+        const uint32_t output_total_bytes = stick_size_bytes * shard_height;
+        TT_FATAL(
+            output_total_bytes % output_page_size == 0,
+            "transpose_wh sharded RM: output shard size {} B must be divisible by output page size {} B",
+            output_total_bytes,
+            output_page_size);
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = OUT,
+            .entry_size = output_page_size,
+            .num_entries = output_total_bytes / output_page_size,
+            .data_format_metadata = dst_dfb_data_format,
+            .borrowed_from = OUTPUT,
+        });
+    }
 
     // in (double-buffered intermediate): reader-filled sticks the compute kernel tilizes.
     uint32_t num_in_tiles = wt * 2;  // double buffer
@@ -169,9 +199,8 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
         .data_format_metadata = src0_dfb_data_format,
     });
 
-    // Output staging buffer (only when ht > 8): compute packs each transposed column here and the
-    // writer copies it into the output shard. The legacy factory also allocated an "untilize"
-    // intermediate (c_26) on this path that no kernel referenced; it is not re-created here.
+    // Output staging buffer (only on the staging path, which Quasar always takes): compute packs each
+    // transposed column here and the writer copies it into the output shard.
     if (use_out_staging) {
         uint32_t num_out_tiles = ht * 2;  // double buffer
         spec.dataflow_buffers.push_back(DataflowBufferSpec{
@@ -192,24 +221,12 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
         .unique_id = READER,
         .source = "ttnn/cpp/ttnn/operations/data_movement/transpose/device/kernels/dataflow/"
                   "reader_unary_transpose_wh_sharded_rm.cpp",
-        .dfb_bindings =
-            {// Self-loop: the reader is the only kernel that touches the input shard (base-pointer
-             // peek, no FIFO ops).
-             DFBBinding{
-                 .dfb_spec_name = IN0,
-                 .accessor_name = "in0",
-                 .endpoint_type = DFBEndpointType::PRODUCER,
-             },
-             DFBBinding{
-                 .dfb_spec_name = IN0,
-                 .accessor_name = "in0",
-                 .endpoint_type = DFBEndpointType::CONSUMER,
-             },
-             DFBBinding{
-                 .dfb_spec_name = IN,
-                 .accessor_name = "in",
-                 .endpoint_type = DFBEndpointType::PRODUCER,
-             }},
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = IN,
+            .accessor_name = "in",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        }},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"}},
         .compile_time_args =
             {{"num_hw_blocks_per_core", num_hw_blocks_per_core},
              {"Ht", ht},
@@ -222,29 +239,18 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     });
 
     // ---- writer ----
-    // The writer always constructs the output-shard handle (and peeks its base pointer); it drains
-    // the staging buffer into it only on the OUT_STAGING path. With staging, nothing else touches the
-    // output shard, so it is self-looped onto the writer; without, the compute kernel packs into it
-    // directly and the writer is its (role-free) consumer.
+    // The writer drains the staging buffer into the output shard only on the OUT_STAGING path.
+    // Without staging, the compute kernel packs into the shard directly and the writer is its
+    // (role-free) consumer.
     Group<DFBBinding> writer_dfb_bindings;
+    Group<TensorBinding> writer_tensor_bindings;
     if (use_out_staging) {
-        writer_dfb_bindings = {
-            DFBBinding{
-                .dfb_spec_name = OUT,
-                .accessor_name = "out",
-                .endpoint_type = DFBEndpointType::PRODUCER,
-            },
-            DFBBinding{
-                .dfb_spec_name = OUT,
-                .accessor_name = "out",
-                .endpoint_type = DFBEndpointType::CONSUMER,
-            },
-            DFBBinding{
-                .dfb_spec_name = OUT_STAGING,
-                .accessor_name = "out_staging",
-                .endpoint_type = DFBEndpointType::CONSUMER,
-            },
-        };
+        writer_dfb_bindings = {DFBBinding{
+            .dfb_spec_name = OUT_STAGING,
+            .accessor_name = "out_staging",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        }};
+        writer_tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}};
     } else {
         writer_dfb_bindings = {DFBBinding{
             .dfb_spec_name = OUT,
@@ -258,13 +264,15 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
                   "writer_unary_transpose_wh_sharded_rm.cpp",
         .compiler_options = {.defines = out_staging_defines},
         .dfb_bindings = std::move(writer_dfb_bindings),
+        .tensor_bindings = std::move(writer_tensor_bindings),
         .compile_time_args =
             {{"num_hw_blocks_per_core", num_hw_blocks_per_core},
              {"Ht", ht},
              {"Wt", wt},
              {"W_per_tile", W > TILE_WIDTH ? TILE_WIDTH : W % TILE_WIDTH},
              {"W_per_tile_last", W % TILE_WIDTH == 0 ? TILE_WIDTH : W % TILE_WIDTH},
-             {"H_size_bytes", H * output_tensor.element_size()},
+             {"H_size_bytes", output_row_bytes},
+             {"output_row_pitch_bytes", output_row_pitch},
              {"l1_read_offset_bytes", ht * output_tensor.element_size() * TILE_HEIGHT}},
         .hw_config = create_writer_datamovement_config(),
     });
@@ -334,6 +342,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
              {"HtWt", ht * wt},
              {"num_hw_blocks_per_core", num_hw_blocks_per_core},
              {"last_output_row_num_datums", H % TILE_HEIGHT == 0 ? TILE_HEIGHT : H % TILE_HEIGHT},
+             {"use_narrow_row", static_cast<uint32_t>(use_narrow_row)},
              {"pack_num_pages", pack_num_pages},
              {"pack_num_pages_last_col", pack_num_pages_last_col},
              {"pack_num_pages_last_row", pack_num_pages_last_row},
@@ -348,8 +357,8 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     });
 
     // ---- run args ----
-    // All three kernels take compile-time args only, so the buffer addresses are the whole
-    // per-dispatch state; they ride on the two borrowed buffers.
+    // All three kernels take compile-time args only, so the shard addresses are the whole
+    // per-dispatch state; they ride on the two tensor arguments.
     ProgramRunArgs run_args;
     run_args.tensor_args.emplace(INPUT, input);
     run_args.tensor_args.emplace(OUTPUT, output);
@@ -363,9 +372,9 @@ ProgramRunArgs TransposeWHShardedRMProgramFactory::override_runtime_arguments(
     Tensor& output_tensor,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
     using namespace wh_sharded_rm;
-    // All three kernels take compile-time args only, so the buffer addresses are the whole per-dispatch
-    // state; both ride on the borrowed buffers (in0, out), which re-resolve their L1 address from these
-    // tensor arguments.
+    // All three kernels take compile-time args only, so the shard addresses are the whole per-dispatch
+    // state; they ride on these tensor arguments (the borrowed out buffer re-resolves its L1 address
+    // from them).
     ProgramRunArgs run_args;
     run_args.tensor_args.emplace(INPUT, tensor_args.input.mesh_tensor());
     run_args.tensor_args.emplace(OUTPUT, output_tensor.mesh_tensor());

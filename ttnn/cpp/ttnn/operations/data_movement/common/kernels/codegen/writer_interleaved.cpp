@@ -3,56 +3,41 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Sequential page writer for interleaved tensors (TILE and RM).
-// Supports optional batching via BATCH compile-time arg.
-// When BATCH > 1: pipelined — overlaps NOC DMA of batch N with compute
-// delivering batch N+1. Requires cb_out depth >= 2 * BATCH.
+// Supports optional batching via the "batch" compile-time arg.
+// When batch > 1: pipelined — overlaps NOC DMA of batch N with compute
+// delivering batch N+1. Requires the input DFB depth >= 2 * batch.
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
-#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    uint32_t num_tiles = get_arg_val<uint32_t>(1);
-    uint32_t start_id = get_arg_val<uint32_t>(2);
+    const uint32_t num_tiles = get_arg(args::num_pages);
+    const uint32_t start_id = get_arg(args::start_id);
 
-    constexpr uint32_t cb_out = get_compile_time_arg_val(0);
-    constexpr uint32_t REQUESTED_WRITE_SIZE = get_compile_time_arg_val(1);
-    constexpr uint32_t BATCH = get_compile_time_arg_val(2);
-    constexpr auto dst_args = TensorAccessorArgs<3>();
+    constexpr uint32_t REQUESTED_WRITE_SIZE = get_arg(args::write_size);
+    constexpr uint32_t BATCH = get_arg(args::batch);
 
-    // TensorAccessorArgs owns the destination's physical address pitch. The
-    // caller's historical CT[1] is only the requested bytes copied per page;
-    // it may be a compact payload or a placement-specific aligned size.
-    const uint32_t destination_page_size = dst_args.get_aligned_page_size();
-    const auto d = TensorAccessor(dst_args, dst_addr, destination_page_size);
+    // The accessor owns the destination's physical page pitch; write_size is only the requested bytes per page.
+    const auto d = TensorAccessor(tensor::dst);
+    const uint32_t destination_page_size = d.get_aligned_page_size();
 
-    // Source-CB stride and destination transport pitch are independent. Most
-    // paths configure the CB at the destination page size, but RM concat can
-    // read a 16-byte BF16 stick from a 32-byte-aligned DRAM source and write it
-    // to a 16-byte interleaved-L1 page.  Its CB must retain the larger 32-byte
-    // source page; deriving the read stride from destination pitch then
-    // consumes source padding as every other output stick.  The CB descriptor is
-    // the authority for its L1 page stride. Convert the CB field to bytes
-    // explicitly; cb_addr_shift is zero on dataflow RISCs but
-    // keeping it here prevents this generic writer from depending on that fact.
-    const uint32_t l1_page_stride = get_local_cb_interface(cb_out).fifo_page_size << cb_addr_shift;
-    // Never read beyond the staging slot or write beyond the destination page.
-    // The minimum preserves placement-specific or nonstandard page layouts and
-    // is unchanged for ordinary equal-pitch cases.
+    Noc noc;
+    DataflowBuffer cb(dfb::in);
+
+    // The DFB entry is the L1 page stride, independent of the destination pitch: RM concat can stage a 32-byte
+    // source page and write a 16-byte interleaved-L1 page. Never read past the entry or write past the page.
+    const uint32_t l1_page_stride = cb.get_entry_size();
     const uint32_t write_size_dst =
         REQUESTED_WRITE_SIZE < destination_page_size ? REQUESTED_WRITE_SIZE : destination_page_size;
     const uint32_t write_size = write_size_dst < l1_page_stride ? write_size_dst : l1_page_stride;
-
-    Noc noc;
-    CircularBuffer cb(cb_out);
 
     uint32_t tile_id = start_id;
 
     if constexpr (BATCH > 1) {
         // Pipelined batched writer: overlap NOC DMA of batch N with compute
         // delivering batch N+1. While we wait for the new batch to arrive
-        // (cb_wait_front), the NOC finishes reading the previous batch from L1,
+        // (wait_front), the NOC finishes reading the previous batch from L1,
         // so the subsequent flush is nearly free.
         uint32_t tiles_left = num_tiles;
 
@@ -70,7 +55,7 @@ void kernel_main() {
 
         // Steady state: wait for old + new tiles, then flush/pop old, issue new.
         // We must wait for prev_batch + batch because prev_batch tiles haven't
-        // been popped yet and are still counted as "available" by cb_wait_front.
+        // been popped yet and are still counted as "available" by wait_front.
         while (tiles_left > 0) {
             batch = (tiles_left < BATCH) ? tiles_left : BATCH;
             cb.wait_front(prev_batch + batch);  // wait for NEW batch to arrive

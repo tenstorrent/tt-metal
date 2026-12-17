@@ -126,9 +126,12 @@ ALWI void transpose_with_pack_untilize(uint32_t cb_tilize, DFB& cb_out_buf) {
             // Self-loop (ht<=8): wait for, then pop, the column this kernel just pushed.
             release_out_column(cb_out_buf, Ht);
         } else {
+#ifndef ARCH_QUASAR
             // Producer-side barrier on the just-pushed column (reads the received-tiles counter this
-            // kernel bumped; returns immediately).
+            // kernel bumped; returns immediately). Quasar binds compute as producer only of the staging
+            // DFB, so it skips this.
             cb_out_buf.wait_front(Ht);
+#endif
         }
         tile_idx = tile_idx - HtWt + 1;
     }
@@ -144,17 +147,11 @@ void kernel_main() {
     constexpr uint32_t pack_num_pages_last_col = get_arg(args::pack_num_pages_last_col);
     constexpr uint32_t pack_num_pages_last_row_col = get_arg(args::pack_num_pages_last_row_col);
 
-    // In order to support full_ct_dim > block_ct_dim, we would need to change use_narrow_row and row_size conditions to
-    // be:
-    //
-    //     constexpr bool use_narrow_row = last_output_row_num_datums < FACE_WIDTH ? true : false;
-    //     constexpr uint32_t row_size = last_output_row_num_datums < FACE_WIDTH ? last_output_row_num_datums :
-    //     TILE_WIDTH;
-    //
-    // However, changing these conditions makes yolov4 and transpose tests fail with a PCC error. For the error to be
-    // present in BH, it needs to be run in the full model sweep, but for WH_B0 it can be seen in isolation.
-    constexpr bool use_narrow_row = last_output_row_num_datums < TILE_WIDTH ? true : false;
-    constexpr uint32_t row_size = last_output_row_num_datums < TILE_WIDTH ? last_output_row_num_datums : TILE_WIDTH;
+    // The host selects the narrow-row pack only for a single tile column at most one face wide, and never
+    // on Quasar, which has no narrow-row pack; every other shape packs full tile rows (into the staging DFB
+    // when the row needs trimming).
+    constexpr bool use_narrow_row = get_arg(args::use_narrow_row) != 0;
+    constexpr uint32_t row_size = use_narrow_row ? last_output_row_num_datums : TILE_WIDTH;
 
     DataflowBuffer cb_in_buf(dfb::cb_in);
     DataflowBuffer cb_tilize_buf(dfb::cb_tilize);

@@ -11,7 +11,7 @@
 
 #include "groupnorm_device_operation_types.hpp"
 #include "ttnn/types.hpp"
-#include <tt-metalium/program_descriptors.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::prim {
 
@@ -20,6 +20,10 @@ namespace ttnn::prim {
 struct GroupNormInterleavedPlan {
     bool replay_group_1 = false;
     bool replay_group_2 = false;
+    // num_out_blocks the plan is sized for; empty when no plan applies (sharded or not Welford).
+    std::optional<std::uint32_t> num_out_blocks;
+    // Whether normalize uses the FP32 row_affine DFB (Blackhole); off when the DFBs would not fit in L1 with it.
+    bool row_affine = false;
 };
 
 struct GroupNormDeviceOperation {
@@ -29,21 +33,21 @@ struct GroupNormDeviceOperation {
     using tensor_return_value_t = Tensor;
 
     struct GroupNormShardedProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value);
     };
 
     struct GroupNormNoMcastProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value);
     };
 
     struct GroupNormMcastProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value);
@@ -77,6 +81,8 @@ Tensor group_norm(
     std::optional<Tensor> beta,
     std::optional<Tensor> input_mask,
     std::optional<Tensor> negative_mask,
-    bool synthesize_negative_mask = false);
+    bool synthesize_negative_mask = false,
+    std::optional<Tensor> mean = std::nullopt,
+    std::optional<Tensor> rstd = std::nullopt);
 
 }  // namespace ttnn::prim

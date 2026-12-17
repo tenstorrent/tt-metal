@@ -4,10 +4,13 @@
 
 #include "risc_firmware_initializer.hpp"
 
+#include "impl/emulation/emule_hooks.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <chrono>
 #include <future>
+#include <map>
 #include <set>
 #include <thread>
 
@@ -18,9 +21,10 @@
 
 #include "context/metal_context.hpp"
 #include "debug/l1_ecc_halt.hpp"
+#include "device/device_event_listener.hpp"
 #include "impl/context/context_descriptor.hpp"
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "allocator/l1_banking_allocator.hpp"
 #include "debug/noc_logging.hpp"
 #include "dispatch/dispatch_core_manager.hpp"
@@ -34,11 +38,11 @@
 #include "jit_build/jit_device_config.hpp"
 #include "llrt/llrt.hpp"
 #include "common/executor.hpp"
-#include <experimental/fabric/control_plane.hpp>
-#include <experimental/fabric/fabric_types.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include "fabric/fabric_context.hpp"
 #include "hostdevcommon/common_values.hpp"
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-umd/types/blackhole_eth.hpp>
 #include <tt-umd/types/xy_pair.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
@@ -46,20 +50,6 @@
 namespace tt::tt_metal {
 
 namespace {
-
-// Mock devices reuse the on-disk firmware sources of a real arch's package.
-// We only ship sources for Wormhole and Blackhole today; Quasar mock has
-// no `tt-2xx/trisc.cc` etc. installed at the expected path, so calling
-// build_firmware() against a Quasar mock blows up in cc1plus with
-// "No such file or directory". Real silicon devices always have sources
-// available and bypass this check.
-bool mock_firmware_sources_available_for(tt::ARCH arch) {
-    switch (arch) {
-        case tt::ARCH::WORMHOLE_B0:
-        case tt::ARCH::BLACKHOLE: return true;
-        default: return false;
-    }
-}
 
 int firmware_wait_timeout_ms(const llrt::RunTimeOptions& rtoptions) {
     // Default timeout for real silicon.
@@ -79,6 +69,16 @@ int firmware_wait_timeout_ms(const llrt::RunTimeOptions& rtoptions) {
         return kFunctionalSimTimeoutMs;
     }
     return kDefaultTimeoutMs;
+}
+
+// The handler of every device event type tt-metal handles. A new type adds its handler here; see
+// tech_reports/Blackhole/DeviceEvents.md.
+std::vector<internal::DeviceEventHandler> device_event_handlers(MetalContext& ctx) {
+    std::vector<internal::DeviceEventHandler> handlers;
+    if (auto handler = internal::l1_ecc_halt_event_handler(ctx)) {
+        handlers.push_back(std::move(*handler));
+    }
+    return handlers;
 }
 
 }  // namespace
@@ -200,16 +200,9 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
             // resulting ELFs export symbols (e.g. __fw_export_text_end) that kernel linker scripts
             // depend on -- without them, JIT-compiling kernels on a mock device fails with
             // "non constant or forward reference address expression". So we run it for mock as
-            // well as real devices, with two exceptions:
-            //   1. Mock devices whose arch has no firmware sources packaged (currently Quasar).
-            //      cc1plus would fatal on missing source files; mock kernel JIT on Quasar is not
-            //      yet supported and would require a separate sources fix.
-            //   2. Emule devices on any arch. Emule's kernel JIT uses an x86 toolchain, so the
-            //      riscv firmware ELFs are never linked or consumed.
-            const bool skip_fw_build = cluster_.get_target_device_type() == tt::TargetDevice::Emule ||
-                                       (cluster_.get_target_device_type() == tt::TargetDevice::Mock &&
-                                        !mock_firmware_sources_available_for(cluster_.arch()));
-            if (!skip_fw_build) {
+            // well as real devices. Emule is the exception: its kernel JIT uses an x86 toolchain, so
+            // the riscv firmware ELFs are never linked or consumed.
+            if (cluster_.get_target_device_type() != tt::TargetDevice::Emule) {
                 build_env_manager.build_firmware(device_id);
             }
             if (!cluster_.is_mock_or_emulated()) {
@@ -235,6 +228,9 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
     if (!cluster_.is_mock_or_emulated()) {
         terminate_active_ethernet_cores_on_all_chips();
 
+        // Before any firmware starts, since a reader sees only the events that arrive after it.
+        device_events_ = std::make_unique<internal::DeviceEventListener>(
+            *cluster_.get_driver(), device_ids, device_event_handlers(descriptor_->metal_context()));
         for (tt::ChipId device_id : device_ids) {
             ClearNocData(descriptor_->env_impl(), device_id);
             // Wait for base FW to finish its eth_init() on all idle ETH cores before
@@ -266,6 +262,10 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
                 throw;
             }
         }
+    } else if (cluster_.get_target_device_type() == tt::TargetDevice::Emule) {
+        for (tt::ChipId device_id : device_ids) {
+            initialize_emulated_firmware_state(device_id);
+        }
     }
     initialized_ = true;
 }
@@ -293,6 +293,7 @@ void RiscFirmwareInitializer::teardown_simulator_ethernet_cores() {
 }
 
 void RiscFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& /*init_done*/) {
+    device_events_.reset();
     auto all_devices = cluster_.all_chip_ids();
 
     if (!cluster_.is_mock_or_emulated()) {
@@ -326,6 +327,18 @@ void RiscFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& /*ini
             }
         }
     }
+
+#ifdef TT_METAL_USE_EMULE
+    if (cluster_.get_target_device_type() == tt::TargetDevice::Emule) {
+        // Resets the emulated cores, stopping the firmware boot_core_firmware started. Teardown must not throw
+        // (see above): a run left parked on a wait nothing feeds makes the drain throw, so log and move on.
+        try {
+            emule::reset_core_firmware(std::vector<int>(all_devices.begin(), all_devices.end()));
+        } catch (const std::exception& e) {
+            log_warning(tt::LogMetal, "Skipping emulated core reset during teardown: {}", e.what());
+        }
+    }
+#endif
 
     // Keep simulator routing firmware alive until all cleanup that may access remote chips is done.
     teardown_simulator_ethernet_cores();
@@ -1499,6 +1512,36 @@ void RiscFirmwareInitializer::initialize_firmware(
             TT_THROW(
                 "Unsupported programable core type {} to initialize build states", enchantum::to_string(core_type));
     }
+}
+
+void RiscFirmwareInitializer::initialize_emulated_firmware_state(tt::ChipId device_id) {
+    // Each core's core_info message and the reset jump word at the firmware launch address, as
+    // initialize_and_launch_firmware writes them; the watcher and kernels read both. As there, core_info is built
+    // once per core type and only the coordinates change per core.
+    std::map<HalProgrammableCoreType, dev_msgs::core_info_msg_t> core_infos;
+    auto write_core_state = [&](HalProgrammableCoreType core_type,
+                                const CoreCoord& logical_core,
+                                const CoreCoord& virtual_core) {
+        auto it = core_infos.find(core_type);
+        if (it == core_infos.end()) {
+            it = core_infos.emplace(core_type, populate_core_info_msg(device_id, core_type)).first;
+        }
+        auto& core_info = it->second;
+        core_info.view().absolute_logical_x() = logical_core.x;
+        core_info.view().absolute_logical_y() = logical_core.y;
+        cluster_.write_core_immediate(
+            core_info.data(),
+            core_info.size(),
+            {static_cast<size_t>(device_id), virtual_core},
+            hal_.get_dev_addr(core_type, HalL1MemAddrType::CORE_INFO));
+        const auto jit_build_config = hal_.get_jit_build_config(hal_.get_programmable_core_type_index(core_type), 0, 0);
+        cluster_.write_core_immediate(
+            &jit_build_config.fw_launch_addr_value,
+            sizeof(uint32_t),
+            {static_cast<size_t>(device_id), virtual_core},
+            jit_build_config.fw_launch_addr);
+    };
+    emule::initialize_firmware_state(device_id, *descriptor_->metal_context().get_context_id(), write_core_state);
 }
 
 void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_id) {

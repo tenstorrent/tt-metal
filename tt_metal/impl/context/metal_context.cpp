@@ -17,17 +17,17 @@
 #include "context_types.hpp"
 #include <internal/service/service_core_manager.hpp>
 #include "context/metal_env_accessor.hpp"
-#include <tt-metalium/experimental/context/metal_env.hpp>
-#include <tt-metalium/dispatch_core_common.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
+#include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include "impl/dispatch/dispatch_engine_cores.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "metal_env_impl.hpp"
 #include "context_descriptor.hpp"
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "device/firmware/risc_firmware_initializer.hpp"
 #include "dispatch/dispatch_settings.hpp"
 #include "jit_build/build_env_manager.hpp"
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "fabric/fabric_host_utils.hpp"
 #include "fabric/fabric_tensix_builder.hpp"
 #include "llrt/core_descriptor.hpp"
@@ -39,20 +39,21 @@
 #include "debug/noc_debugging.hpp"
 #include "dispatch/topology.hpp"
 #include "dispatch/dispatch_core_common.hpp"
+#include "profiler/host_capture.hpp"
 #include "profiler/profiler_state_manager.hpp"
-#include <experimental/fabric/control_plane.hpp>
-#include <experimental/mock_device/mock_device.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include <tt-metalium/experimental/mock_device/mock_device.hpp>
 #include "device/device_manager.hpp"
-#include <distributed_context.hpp>
-#include <experimental/fabric/fabric.hpp>
-#include <system_mesh.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
 
-#include <tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-umd/types/arch.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include "dispatch/data_collector.hpp"
 #include "dispatch/host_transfer_stats.hpp"
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 #include <dispatch/dispatch_query_manager.hpp>
 #include <dispatch/dispatch_core_manager.hpp>
@@ -66,9 +67,19 @@ std::array<std::atomic<MetalContext*>, MAX_CONTEXT_COUNT> g_instances{};
 std::atomic<MetalEnv*> g_default_env =
     nullptr;  // used for implicit creation of the default context -- legacy behaviour
 std::mutex g_instance_mutex;
-bool registered_handlers = false;
 
 namespace {
+
+bool registered_handlers = false;
+bool teardown_registered_after_silicon_open = false;
+
+void register_exit_teardown() {
+    std::atexit([]() {
+        // Exit closes any devices still open instead of throwing.
+        MetalContext::destroy_all_instances(false);
+    });
+    install_simulator_exit_guard();
+}
 
 void check_context_id(ContextId context_id) {
     TT_FATAL(context_id.get() >= 0, "context_id {} is invalid.", context_id);
@@ -145,8 +156,8 @@ void MetalContext::initialize(
     if (MetalEnvAccessor(*env_).impl().consume_force_reinit()) {
         force_reinit_ = true;
     }
-    // After an L1 ECC halt, tear down so the dispatch cores stuck on the halted worker are reset.
-    if (l1_ecc_halt_detected()) {
+    // After a device error, tear down so the dispatch cores stuck on the failed worker are reset.
+    if (device_error_detected()) {
         force_reinit_ = true;
     }
 
@@ -192,7 +203,7 @@ void MetalContext::initialize(
         }
     }
     // run_launch_phase below releases any BRISC still halted and zeroes every halt record.
-    set_l1_ecc_halt_detected(false);
+    clear_device_error();
 
     initialized_ = true;
 
@@ -217,9 +228,8 @@ void MetalContext::initialize(
                 rank = *world_context->rank();
             }
         }
-        inspector_data_ = Inspector::initialize(rank, get_context_id());
-        // Set fw_compile_hash for Inspector RPC build environment info
-        Inspector::set_build_env_fw_compile_hash(fw_compile_hash);
+        // The fw_compile_hash is reported by the Inspector RPC build environment info
+        inspector_data_ = Inspector::initialize(*this, rank, fw_compile_hash);
     }
     // Reset timeout detection state
     dispatch_timeout_detection_processed_ = false;
@@ -250,11 +260,7 @@ void MetalContext::initialize(
         TT_FATAL(!rtoptions().get_profiler_enabled(), "Both DPRINT and Profiler cannot be enabled at the same time.");
         dprint_server_ = std::make_unique<DPrintServer>(this, *this->env_, num_hw_cqs, dispatch_core_config_);
     }
-    // Emulated devices have no firmware for the watcher to poll; skip it. A null
-    // watcher is handled downstream (kernel registration, teardown).
-    if (get_cluster().get_target_device_type() != tt::TargetDevice::Emule) {
-        watcher_server_ = std::make_unique<WatcherServer>(*this->env_);
-    }
+    watcher_server_ = std::make_unique<WatcherServer>(*this->env_);
     noc_debug_state_ = std::make_unique<NOCDebugState>();
 
     if (rtoptions().get_experimental_noc_debug_dump_enabled()) {
@@ -356,13 +362,13 @@ void MetalContext::teardown() {
     }
 
     if (dprint_server_) {
-        if (!get_cluster().is_mock_or_emulated()) {
+        if (get_cluster().get_target_device_type() != tt::TargetDevice::Mock) {
             dprint_server_->detach_devices();
         }
         dprint_server_.reset();
     }
 
-    if (!get_cluster().is_mock_or_emulated()) {
+    if (watcher_server_) {
         watcher_server_->detach_devices();
     }
     watcher_server_.reset();
@@ -376,12 +382,12 @@ void MetalContext::teardown() {
     if (profiler_state_manager_) {
         profiler_state_manager_.reset();
     }
+    host_capture::release(*this);
 
     teardown_dispatch_state();
 
-    // Clear dispatch, dispatch_s and prefetcher core info in inspector data
-    Inspector::clear_all_core_info();
-    // Destroy inspector before cluster to prevent RPC handlers from accessing destroyed cluster
+    // Destroy inspector before cluster to prevent RPC handlers from accessing destroyed cluster. This also drops the
+    // dispatch, dispatch_s and prefetcher core info it holds.
     inspector_data_.reset();
 
     noc_debug_state_.reset();
@@ -429,8 +435,8 @@ MetalContext& MetalContext::instance(ContextId context_id) {
             }
         }
         create_default_instance_implicit_locked();
-        register_handlers_locked();
         instance = g_instances[DEFAULT_CONTEXT_ID.get()].load(std::memory_order_acquire);
+        register_handlers_locked(/*silicon_cluster_open=*/!instance->rtoptions().get_mock_enabled());
     }
     return *instance;
 }
@@ -456,10 +462,11 @@ ContextId MetalContext::create_default_instance_implicit_locked() {
 
 ContextId MetalContext::create_instance(MetalEnv& env_to_use) {
     std::lock_guard lock(g_instance_mutex);
-    register_handlers_locked();
+    const bool silicon = !MetalEnvAccessor(env_to_use).impl().get_rtoptions().get_mock_enabled();
+    register_handlers_locked(/*silicon_cluster_open=*/silicon);
 
     // Allow only one instance connected to a silicon cluster
-    if (!MetalEnvAccessor(env_to_use).impl().get_rtoptions().get_mock_enabled()) {
+    if (silicon) {
         if (g_instances[DEFAULT_CONTEXT_ID.get()].load(std::memory_order_acquire) != nullptr) {
             TT_THROW("Only one silicon MetalContext instance may exist; context_id 0 is already in use.");
         }
@@ -499,20 +506,17 @@ void MetalContext::destroy_all_instances(bool check_device_count) {
     }
 }
 
-void MetalContext::register_handlers_locked() {
+void MetalContext::register_handlers_locked(bool silicon_cluster_open) {
     if (!registered_handlers) {
         // Registered first so it runs after destroy_all_instances.
         install_simulator_termination_handler();
-        std::atexit([]() {
-            // Don't check device count because the destruction order is complicated and we can't guarantee that the
-            // client isn't holding onto devices on process exit.
-            MetalContext::destroy_all_instances(false);
-        });
-        // Registered last so it runs before destroy_all_instances, and a signal arriving during that
-        // teardown bounds it instead of starting a second exit.
-        install_simulator_exit_guard();
+        register_exit_teardown();
         registered_handlers = true;
+    } else if (silicon_cluster_open && !teardown_registered_after_silicon_open) {
+        // Re-register: the statics ~Cluster uses (UMD's TLB tables) were built after the first registration.
+        register_exit_teardown();
     }
+    teardown_registered_after_silicon_open = teardown_registered_after_silicon_open || silicon_cluster_open;
 }
 
 void MetalContext::teardown_dispatch_state() {
@@ -814,6 +818,26 @@ bool MetalContext::is_coord_in_range(CoreCoord coord, CoreType core_type) {
            get_cluster().is_dram_core(virtual_coord, id) || get_cluster().is_dispatch_core(virtual_coord, id);
 }
 
+void MetalContext::report_device_error(const std::string& message) {
+    log_error(tt::LogMetal, "{}", message);
+    std::lock_guard<std::mutex> lock(device_error_mutex_);
+    if (!device_error_detected_.load(std::memory_order_relaxed)) {
+        device_error_message_ = message;
+        device_error_detected_.store(true, std::memory_order_release);
+    }
+}
+
+std::string MetalContext::device_error_message() const {
+    std::lock_guard<std::mutex> lock(device_error_mutex_);
+    return device_error_message_;
+}
+
+void MetalContext::clear_device_error() {
+    std::lock_guard<std::mutex> lock(device_error_mutex_);
+    device_error_message_.clear();
+    device_error_detected_.store(false, std::memory_order_release);
+}
+
 void MetalContext::on_dispatch_timeout_detected() {
     std::lock_guard<std::mutex> lock(dispatch_timeout_detection_mutex_);
 
@@ -823,7 +847,7 @@ void MetalContext::on_dispatch_timeout_detected() {
         // Serialize Inspector RPC data if enabled
         if (rtoptions().get_serialize_inspector_on_dispatch_timeout()) {
             log_info(tt::LogMetal, "Serializing Inspector RPC data");
-            Inspector::serialize_rpc();
+            Inspector::serialize_rpc(*this);
         }
 
         // Execute command if specified (mostly used to call tt-triage when a timeout occurs)

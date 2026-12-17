@@ -6,29 +6,29 @@
 
 #include "program_command_sequence.hpp"
 
-#include "tt-metalium/buffer.hpp"
-#include "tt-metalium/circular_buffer.hpp"
-#include "tt-metalium/circular_buffer_constants.h"
-#include "tt-metalium/circular_buffer_config.hpp"
+#include "tt-metalium/memory/buffer/buffer.hpp"
+#include "tt-metalium/workload/legacy/circular_buffer.hpp"
+#include "tt-metalium/workload/legacy/circular_buffer_constants.h"
+#include "tt-metalium/workload/legacy/circular_buffer_config.hpp"
 #include <tt_stl/assert.hpp>
 #include <tt_stl/optional_reference.hpp>
-#include "tt-metalium/core_coord.hpp"
-#include "tt-metalium/hal_types.hpp"     // HalProgrammableCoreType
-#include "tt-metalium/kernel_types.hpp"  // KernelHandle
-#include "tt-metalium/program.hpp"       // KernelGroup
-#include "tt-metalium/mesh_workload.hpp"
+#include "tt-metalium/vocabulary/core_coord.hpp"
+#include "tt-metalium/vocabulary/hal_types.hpp"          // HalProgrammableCoreType
+#include "tt-metalium/workload/legacy/kernel_types.hpp"  // KernelHandle
+#include "tt-metalium/workload/program.hpp"              // KernelGroup
+#include "tt-metalium/workload/mesh_workload.hpp"
 #include "hostdev/remote_dfb_constants.h"  // REMOTE_DFB_OFFSET_NONE
 #include "program_device_map.hpp"          // ProgramTransferInfo
 #include "program_allocation_support.hpp"
 #include "impl/buffers/semaphore.hpp"
 #include "impl/metal2_host_api/sram_arena_support.hpp"
-#include "tt-metalium/sub_device_types.hpp"
-#include "tt-metalium/tensor/spec/tensor_spec.hpp"                               // Metal 2.0 TensorParameter registry
+#include "tt-metalium/mesh/sub_device_types.hpp"
+#include "tt-metalium/memory/tensor/spec/tensor_spec.hpp"                  // Metal 2.0 TensorParameter registry
 #include "tt-metalium/workload/specification/tensor_spec_relaxations.hpp"  // Metal 2.0 TensorParameter relaxations
 #include "tt-metalium/experimental/sram_arena/sram_arena_properties.hpp"
 #include "tt-metalium/experimental/metal2_host_api/sram_arena_parameter.hpp"
 #include "tt-metalium/workload/specification/tensor_parameter.hpp"
-#include "tt-metalium/experimental/prefetcher_pipe.hpp"                          // PrefetcherPipeIdentity
+#include "tt-metalium/experimental/prefetcher_pipe.hpp"  // PrefetcherPipeIdentity
 #include "tt_metal/impl/dataflow_buffer/dataflow_buffer_impl.hpp"
 #include <impl/context/context_types.hpp>
 
@@ -75,6 +75,7 @@ namespace experimental {
 class GlobalCircularBuffer;
 class CrossNodeDFB;
 class PrefetcherPipeImpl;
+class KernelConfigBufferImpl;
 }  // namespace experimental
 
 namespace program_dispatch {
@@ -142,6 +143,10 @@ struct ProgramConfig {
     uint32_t kernel_text_offset;  // offset of first kernel bin
     uint32_t kernel_text_size;    // max size of all kernel bins across all kernel groups
 };
+
+// Bytes of `kernel_group`'s packed kernel text, from the start of the program's text section: what a
+// core of the group needs in a kernel config buffer.
+uint32_t kernel_text_footprint(const KernelGroup& kernel_group, const ProgramConfig& program_config);
 
 // Represents the status of Program Kernel Binaries in Device DRAM with respect to the dispatcher
 enum class ProgramBinaryStatus : uint8_t {
@@ -251,6 +256,7 @@ public:
     ProgramId get_id() const;
     std::size_t num_kernels() const;
     std::span<const std::shared_ptr<CircularBufferImpl>> circular_buffers() const;
+    void check_circular_buffers_bound();
     const std::vector<Semaphore>& semaphores() const;
     const std::vector<std::shared_ptr<tt::tt_metal::experimental::dfb::detail::DataflowBufferImpl>>& dataflow_buffers()
         const;
@@ -272,6 +278,7 @@ public:
     void init_semaphores(
         const IDevice& device, const CoreCoord& logical_core, uint32_t programmable_core_type_index) const;
     std::vector<std::vector<CoreCoord>> logical_cores() const;
+    CoreRangeSet tensix_kernel_cores() const;
     /// Compiles all kernels in the program for `device`. Binaries are written to
     /// `<cache root>/<build key>/kernels/<kernel name>/<kernel hash>/`, where the cache root is TT_METAL_CACHE
     /// (default ~/.cache/tt-metal-cache/).
@@ -301,14 +308,7 @@ public:
     bool is_finalized() const;
     bool is_compiled() const { return !compiled_.empty(); }
     void set_finalized();
-    void allocate_kernel_bin_buf_on_device(IDevice* device);
     bool is_cached() const { return this->cached_device_hash_.has_value(); }
-    ProgramBinaryStatus get_program_binary_status(ChipId device_id) const {
-        if (auto it = this->binaries_on_device_.find(device_id); it != this->binaries_on_device_.end()) {
-            return it->second;
-        }
-        return ProgramBinaryStatus::NotSent;
-    }
     void set_cached(uint64_t device_hash) { this->cached_device_hash_ = device_hash; }
     void set_reload_table(uint32_t addr, const CoreRangeSet& cores) {
         this->reload_table_addr_ = addr;
@@ -331,11 +331,13 @@ public:
         return *this->reload_table_addr_;
     }
     const std::optional<uint64_t>& get_cached() const { return this->cached_device_hash_; }
-    void set_program_binary_status(ChipId device_id, ProgramBinaryStatus status);
     std::shared_ptr<Kernel> get_kernel(KernelHandle kernel_id) const;
     ProgramConfig& get_program_config(uint32_t programmable_core_type_index);
     const ProgramConfig& get_program_config(uint32_t programmable_core_type_index) const;
+    // The sub-devices whose cores hold the program's kernels, or objects that fast dispatch writes to their cores.
     const std::vector<SubDeviceId>& determine_sub_device_ids(const IDevice* device);
+    // What puts the program on a sub-device, for an error message. Empty if nothing does.
+    std::string describe_on_sub_device(const IDevice* device, SubDeviceId sub_device_id);
 
     void generate_trace_dispatch_commands(distributed::MeshDevice* mesh_device, bool use_prefetcher_cache);
     std::unordered_map<uint64_t, ProgramCommandSequence>& get_trace_cached_program_command_sequences() noexcept;
@@ -348,7 +350,7 @@ public:
     void set_last_used_command_queue_for_testing(HWCommandQueue* queue);
     HWCommandQueue* get_last_used_command_queue() const;
 
-    void set_kernels_bin_buffer(const std::shared_ptr<Buffer>& buffer);
+    void set_kernels_bin_buffer(const distributed::MeshDevice& mesh_device, const std::shared_ptr<Buffer>& buffer);
 
     // Runtime binary reload: see internal::ReloadTable (ProgramDescriptor::reload_table).
     std::optional<uint32_t> reload_table_addr_;
@@ -356,11 +358,25 @@ public:
 
     void populate_dispatch_data(IDevice* device);
 
+    // Lays out the program's kernel-config block. Checks no size limit: where the block runs is only
+    // known at launch, which checks it with check_kernel_config_fits.
     void finalize_offsets(IDevice* device);
 
-    // Helper function to finalize program offsets with custom getters. Returns the maximum kernel binaries size among
-    // all the programs, to determine whether the mesh workload can fit in the prefetcher cache all of the programs in
-    // it.
+    // Lays out the kernel-config block of `programs` for each programmable core type, in core-type
+    // index order. Writes each kernel group's offsets (RTAs, kernel text) into the group and returns
+    // the program-level offsets and size; checks no size limit and stores nothing on the programs.
+    static std::vector<ProgramOffsetsState> compute_program_offsets_and_size(
+        ContextId context_id,
+        IDevice* device,
+        const KernelsGetter& kernels_getter,
+        const KernelGroupsGetter& kernel_groups_getter,
+        const SemaphoresGetter& semaphores_getter,
+        ttsl::Span<ProgramImpl*> programs);
+
+    // Helper function to finalize program offsets with custom getters: lays out the block and stores it
+    // on the programs, checking no size limit. Returns the maximum kernel binaries size among all the
+    // programs, to determine whether the mesh workload can fit in the prefetcher cache all of the
+    // programs in it.
     // context_id is which context the program and device belong to
     static uint32_t finalize_program_offsets(
         ContextId context_id,
@@ -369,6 +385,32 @@ public:
         const KernelGroupsGetter& kernel_groups_getter,
         const SemaphoresGetter& semaphores_getter,
         ttsl::Span<ProgramImpl*> programs);
+
+    // Throws if this program's kernel-config block does not fit where it runs on `device`: its core
+    // type's KERNEL_CONFIG window, except the Tensix kernel binaries, which go in `kernel_config_buffer`
+    // when one is given. Does nothing for a program that is not finalized.
+    void check_kernel_config_fits(
+        IDevice* device, const experimental::KernelConfigBufferImpl* kernel_config_buffer = nullptr);
+
+    // Whether `program`'s whole kernel-config block, kernel binaries included, fits each core type's KERNEL_CONFIG
+    // window on `device`: what check_kernel_config_fits checks with no kernel config buffer, without throwing.
+    static bool fits_kernel_config_window(ContextId context_id, IDevice* device, const ProgramImpl& program);
+
+    // Marks a fast-dispatch kernels' program. Its Tensix KERNEL_CONFIG window ends at DEFAULT_UNRESERVED, where the
+    // dispatch kernels' own L1 starts, rather than at the allocator's l1_unreserved_base, which a large
+    // worker_l1_size pulls below it.
+    void set_runs_on_dispatch_cores() { runs_on_dispatch_cores_ = true; }
+
+    // The same check for programs laid out together, as a MeshWorkload's are: `program` is any of them,
+    // since they share one layout, and the getters name the kernels of all of them, for the error's
+    // breakdown.
+    static void check_kernel_config_fits(
+        ContextId context_id,
+        IDevice* device,
+        const KernelsGetter& kernels_getter,
+        const KernelGroupsGetter& kernel_groups_getter,
+        const ProgramImpl& program,
+        const experimental::KernelConfigBufferImpl* kernel_config_buffer);
 
     std::vector<uint32_t>& get_program_config_sizes() noexcept { return program_config_sizes_; }
 
@@ -543,6 +585,9 @@ public:
         uint32_t ring_size = 0;
         uint32_t num_credit_lanes = 1;
         bool operator==(const PrefetcherPipeBindingKey&) const = default;
+        // Equal but for config_address and buffer_address: a program bound to a pipe with one key runs a pipe with
+        // the other once those two addresses are rewritten in its commands.
+        bool same_geometry(const PrefetcherPipeBindingKey& other) const;
     };
     static PrefetcherPipeBindingKey prefetcher_pipe_binding_key(
         const experimental::PrefetcherPipeImpl& prefetcher_pipe);
@@ -713,6 +758,22 @@ public:
     // Returns nullptr if name is not registered (caller validates).
     const distributed::MeshDevice* get_global_semaphore_parameter_device(const std::string& name) const;
     std::vector<std::string> get_registered_global_semaphore_parameter_names() const;
+    // Metal 2.0: MeshSocketParameters, with the mesh and the device range the program was built for (a bound
+    // MeshSocket must live on that mesh and have an endpoint core on each device of the range).
+    // A MeshSocketParameter as the Program was built for it.
+    struct RegisteredMeshSocketParameter {
+        const distributed::MeshDevice* device = nullptr;
+        distributed::MeshCoordinateRange devices;
+    };
+    // Records the MeshSocketParameter `name` with the mesh and the device range that the Program was built for.
+    // side-effect: get_mesh_socket_parameter(name) returns this record.
+    void register_mesh_socket_parameter(
+        const std::string& name,
+        const distributed::MeshDevice& device,
+        const distributed::MeshCoordinateRange& devices);
+    // Returns nullptr if name is not registered (caller validates).
+    const RegisteredMeshSocketParameter* get_mesh_socket_parameter(const std::string& name) const;
+    std::vector<std::string> get_registered_mesh_socket_parameter_names() const;
     // Footprint of the tensor most recently bound to a registered parameter. The setter ignores unregistered names;
     // the getter returns nullptr if no tensor has been bound.
     void set_bound_tensor_footprint(const std::string& name, const BoundTensorFootprint& footprint);
@@ -777,6 +838,21 @@ public:
     // Metal 2.0: Pre-size RTA/CRTA host buffers from the registered schema + CRTA layout so
     // finalize_offsets can compute dispatch sizes before Program::set_program_run_args fills values.
     void reserve_runtime_arg_buffers();
+
+    // Metal 2.0: a run of a kernel's runtime args words on one core whose values differ per device of the MeshDevice
+    // that the Program was built on (for example the args of a fabric connection).
+    struct DeviceSpecificRuntimeArgs {
+        KernelHandle kernel = 0;
+        CoreCoord core;
+        uint32_t first_word = 0;
+        uint32_t num_words = 0;
+        std::vector<uint32_t> values_in_range_order;  // [device index in the range][num_words]
+    };
+    // Metal 2.0: the runs of runtime args words whose values on some device of `range` differ from the Program's own
+    // runtime args, with the values of each device of `range`.
+    // precondition: the Program was built to run on each device of `range`.
+    std::vector<DeviceSpecificRuntimeArgs> device_specific_runtime_args(
+        const distributed::MeshCoordinateRange& range) const;
 
     bool program_run_args_initialized() const { return program_run_args_initialized_; }
     void mark_program_run_args_initialized() { program_run_args_initialized_ = true; }
@@ -851,17 +927,22 @@ public:
     // (the program was moved out of it) does not apply to it, and the earlier entry is no longer the owner.
     void reset_per_device_run_arg_drops(uint64_t owner) { per_device_run_arg_drops_ = {.owner = owner}; }
 
+    // Set data format and tile metadata in `build_options` for every dataflow buffer intersecting `crs` (the
+    // compile's prep, and emulation's copy of a kernel's generated descriptors).
+    void set_dfb_data_fmt_and_tile(const std::vector<CoreRange>& crs, JitBuildOptions& build_options) const;
+
 private:
     HWCommandQueue* last_used_command_queue_for_testing = nullptr;
 
     // Buffers temporarily owned by the program
     std::vector<std::shared_ptr<Buffer>> owned_buffer_pool;
 
-    // The buffer that holds the kernel/binaries/etc for this program
-    std::unordered_map<ChipId, std::shared_ptr<Buffer>> kernels_buffer_;
+    // The buffer that holds the kernel/binaries/etc for this program, by MeshDevice::id() of the mesh it was loaded on
+    std::unordered_map<int, std::shared_ptr<Buffer>> kernels_buffer_;
     ProgramTransferInfo program_transfer_info;
 
     bool finalized_{false};
+    bool runs_on_dispatch_cores_{false};
     bool program_run_args_initialized_{false};
     PerDeviceRunArgDrops per_device_run_arg_drops_;
     // Used only when devices do not have virtualization enabled and used to check that programs are only rerun on
@@ -875,7 +956,7 @@ private:
     ContextId context_id_{DEFAULT_CONTEXT_ID};
     uint32_t programmable_core_count_;
     uint32_t max_dfbs_;  // Architecture-specific max DFBs
-    uint64_t id;        // Need to make non-const due to move constructor
+    uint64_t id;         // Need to make non-const due to move constructor
     uint64_t runtime_id{0};
     static std::atomic<uint64_t> program_counter;
     // Programmable core type index -> KernelHandle -> Kernel
@@ -888,7 +969,6 @@ private:
     std::unordered_map<CoreCoord, std::bitset<NUM_CIRCULAR_BUFFERS>> per_core_cb_indices_;
     std::unordered_map<CoreCoord, std::bitset<NUM_CIRCULAR_BUFFERS>> per_core_local_cb_indices_;
     std::unordered_map<CoreCoord, std::bitset<NUM_CIRCULAR_BUFFERS>> per_core_remote_cb_indices_;
-    std::unordered_map<ChipId, ProgramBinaryStatus> binaries_on_device_;
     EphemeralAllocationMetadata cb_allocation_metadata_;
     // Tracks which devices this program has CBs allocated on (for CB memory reporting)
     std::unordered_set<const IDevice*> cb_devices_;
@@ -936,6 +1016,7 @@ private:
         std::unordered_map<std::string, RegisteredTensorParameter> tensor_parameter_layouts;
         std::unordered_map<std::string, RegisteredSRAMArenaParameter> sram_arena_parameters;
         std::unordered_map<std::string, const distributed::MeshDevice*> global_semaphore_parameters;
+        std::unordered_map<std::string, RegisteredMeshSocketParameter> mesh_socket_parameters;
 
         std::vector<DFBStorageBinding> dfb_storage_bindings;
     };
@@ -960,6 +1041,8 @@ private:
     // invalidate_*_allocation hooks and the CB/DFB creation paths set this back to true. Recorded
     // per device, since the layout steps also register the program against the device.
     bool compile_and_allocate_needed_{true};
+    // Set once a check finds every CB bound.
+    bool circular_buffers_bound_{false};
     const IDevice* compile_and_allocate_device_{nullptr};
     // For lockstep allocation, a single live L1 frontier check covers every static CB and DFB
     // region validated during layout. Service-core claims only add checks for CB regions that sit
@@ -1015,9 +1098,6 @@ private:
     // intersecting `crs`.
     void set_cb_data_fmt_and_tile(const std::vector<CoreRange>& crs, JitBuildOptions& build_options) const;
 
-    // Same as `set_cb_data_fmt_and_tile`, but for dataflow buffers.
-    void set_dfb_data_fmt_and_tile(const std::vector<CoreRange>& crs, JitBuildOptions& build_options) const;
-
     void update_kernel_groups(uint32_t programmable_core_type_index);
 
     uint32_t& get_program_config_size(uint32_t programmable_core_type_index);
@@ -1028,7 +1108,7 @@ private:
     void set_program_attrs_across_core_types(IDevice* device);
 
     const ProgramTransferInfo& get_program_transfer_info() const noexcept;
-    std::shared_ptr<Buffer> get_kernels_buffer(IDevice* device) const noexcept;
+    std::shared_ptr<Buffer> get_kernels_buffer(const distributed::MeshDevice& mesh_device) const noexcept;
 
     friend void program_dispatch::assemble_device_commands(
         ProgramCommandSequence& program_command_sequence,

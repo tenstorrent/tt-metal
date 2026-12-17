@@ -31,6 +31,13 @@ static constexpr std::uint32_t FABRIC_KERNEL_HEARTBEAT_MAGIC = 0xDCBA0000;
 static constexpr std::uint32_t FABRIC_KERNEL_HEARTBEAT_MAGIC_MASK = 0xFFFF0000;
 static constexpr std::uint32_t FABRIC_KERNEL_HEARTBEAT_PERIOD_ITERS = 64;
 
+// Whether an ERISC writes `statistic` in its router's FabricTelemetry: its telemetry is on, and the statistic's bit is
+// in its stats mask.
+constexpr bool is_telemetry_statistic_written(
+    bool telemetry_enabled, std::uint8_t stats_mask, DynamicStatistics statistic) {
+    return telemetry_enabled && (stats_mask & static_cast<std::uint8_t>(statistic)) != 0;
+}
+
 // Constants for fabric mesh configuration
 static constexpr std::uint32_t MAX_MESH_SIZE = 256;
 static constexpr std::uint32_t MAX_NUM_MESHES = 1024;
@@ -50,23 +57,6 @@ constexpr std::uint8_t USE_DYNAMIC_CREDIT_ADDR = 255;
 
 static constexpr std::size_t MAX_CHANNEL_BUFFER_SLOTS = UINT8_MAX / 2;
 
-// Read and write stream scratch register store values as uint32_t.
-enum class CoordinatedEriscContextSwitchState : std::uint32_t {
-    // Initially set by the master (erisc0) in entrance of kernel_main() and is the default state. erisc1 polls for this
-    // state at the end of the handshake
-    NORMAL_EXECUTION = 0,
-    // Set by master to signal intent on beginning handshake. Checked by erisc1 before it begins handshake
-    RETRAIN_INTENT = 1,
-    // Set by erisc1 to indicate it's cooperation. Polled by master before it runs the retrain to ensure that it has
-    // erisc1's cooperation
-    INTENT_ACK = 2,
-    // Set by erisc0 to indicate completion of retrain. Polled by erisc1
-    RETRAIN_COMPLETE = 3,
-    // Set by erisc1 to indicate it has seen the completion of retrain. Polled by erisc0 before it sets register back to
-    // NORMAL_EXECUTION
-    COMPLETE_ACK = 4,
-};
-
 // Magic values for ethernet channel directions
 enum eth_chan_magic_values : std::uint8_t {
     INVALID_DIRECTION = 0xDD,
@@ -83,10 +73,101 @@ enum eth_chan_directions : std::uint8_t {
     COUNT = 5,
 };
 
+// ============================================================================
+// Fabric Router Stream Registers
+// ============================================================================
+// The router's stream-register tables and the packed words that go with them. The builder emits a table's named args
+// for every index below its size, and the kernel reads them by the same size.
+
+// An Ethernet core's NoC overlay stream registers (ETH_NOC_NUM_STREAMS in noc_overlay_parameters.h, which is
+// architecture-private): 32 on Wormhole, Blackhole and Quasar. Tensix cores have 64.
+constexpr uint32_t num_eth_stream_registers = 32;
+
 // Marks a consumer absent from the current configuration: the host writes it into the named CT args,
 // and the kernel skips initialising any entry reading it. Out of the 0..31 register range, so it can
 // never collide with a real register.
 static constexpr uint32_t k_unused_stream_id = 32;
+static_assert(k_unused_stream_id >= num_eth_stream_registers, "k_unused_stream_id must be outside the register range");
+
+// # of unique TO_RECEIVER_<c>_PKTS_SENT_ID names: one per receiver channel position.
+constexpr uint32_t num_receiver_pkts_sent_names = 3;
+// # of unique TO_SENDER_<p>_PKTS_ACKED_ID names, by the link peer's sender position: VC0's senders (including an
+// inter-domain fabric's sixth VC0 relay sender; VC1 and VC2 never have first-level acks).
+constexpr uint32_t num_pkts_acked_names = 6;
+// # of unique TO_SENDER_<p>_PKTS_COMPLETED_ID names, by the link peer's sender position: positions 0..8. Position 9 is
+// VC2's worker-type sender, with no router completion; positions 10..13 are a forwarding VC2's senders, which use
+// counters.
+constexpr uint32_t num_pkts_completed_names = 9;
+// # of unique VC<v>_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_<e>_STREAM_ID names: one per direction a downstream router can be
+// in, named from 1.
+constexpr uint32_t num_downstream_free_slots_names_per_vc = 4;
+
+// DOWNSTREAM_VC<v>_SENDER_POSITIONS: for each downstream entry, the fabric position of the sender channel there that
+// takes this router's traffic, in a field of this many bits, entry 0 lowest.
+constexpr uint32_t downstream_sender_position_bits = 4;
+static_assert(
+    num_downstream_free_slots_names_per_vc * downstream_sender_position_bits <= 32,
+    "a VC's downstream sender positions must fit in one word");
+
+// The count in a stream credit register (packets received, free slots). A count never exceeds its channel's slot
+// count, and every channel static_asserts its slot count against this mask, so the low 11 bits hold it.
+inline constexpr std::uint32_t stream_count_mask = 0x7FF;
+
+// ERISC sync. The phases a router's ERISCs pass together, in order. At each, the teardown master writes START with the
+// phase into the ERISC sync stream register (MULTI_RISC_TEARDOWN_SYNC_STREAM_ID), the other ERISC answers with ANSWER
+// and the phase, and the master clears the register to IDLE. A single-ERISC router never writes it.
+enum class EriscSyncPhase : std::uint32_t {
+    STREAMS_SET = 1,       // stream registers initialized
+    SETUP_DONE = 2,        // channels and connections set up locally
+    HANDSHAKE_DONE = 3,    // Ethernet and local-router handshakes done
+    DOWNSTREAMS_OPEN = 4,  // downstream connections opened
+    CMD_BUFS_SET = 5,      // forwarding command buffers programmed
+    CONNECTED = 6,         // static upstream connections in
+    TEARDOWN_START = 7,
+    TRANSACTIONS_DONE = 8,
+    TEARDOWN_DONE = 9,
+    DRAINED = 10,
+    PEER_CONNECTED = 11,
+    SERVICE_DONE = 12,
+    MARKERS_EXCHANGED = 13,
+};
+
+// Where the ERISCs are in a sync.
+enum class EriscSyncStep : std::uint32_t {
+    // Between syncs: the master cleared the register.
+    IDLE = 0,
+    // The teardown master started the phase, and waits for the other ERISC's answer.
+    START = 0x0A00,
+    // The other ERISC answered the phase; the master hasn't cleared the register yet.
+    ANSWER = 0x0B00,
+};
+
+// The bits of the ERISC sync register the ERISCs compare.
+inline constexpr std::uint32_t k_erisc_sync_mask = 0x1FFF;
+
+// The value the ERISC sync register holds at `step` of `phase`. IDLE holds 0, whatever the phase.
+constexpr std::uint32_t make_erisc_sync_value(EriscSyncStep step, EriscSyncPhase phase) {
+    if (step == EriscSyncStep::IDLE) {
+        return 0;
+    }
+    return static_cast<std::uint32_t>(step) | static_cast<std::uint32_t>(phase);
+}
+
+// Context switch. The state in the retrain sync stream register (ETH_RETRAIN_LINK_SYNC_STREAM_ID), through which the
+// context-switch master (the ERISC with enable_context_switch) parks the router's other ERISC while it hands the core
+// to the base firmware. Read and written as a whole word.
+enum class CoordinatedEriscContextSwitchState : std::uint32_t {
+    // Set by the master at init; the default.
+    NORMAL_EXECUTION = 0,
+    // Set by the master: about to switch. The other ERISC checks for it each round.
+    RETRAIN_INTENT = 1,
+    // Set by the other ERISC: parked. The master waits for it before switching.
+    INTENT_ACK = 2,
+    // Set by the master: switch done. The other ERISC waits for it.
+    RETRAIN_COMPLETE = 3,
+    // Set by the other ERISC: resuming. The master waits for it, then sets NORMAL_EXECUTION.
+    COMPLETE_ACK = 4,
+};
 
 // Three-bit encodings for the packed first-hop direction tables. These are independent of the
 // destination-major 2D action maps below.
@@ -251,13 +332,15 @@ struct Routing2DCodec {
     // One-hot per output port; bits 0..4 intentionally match eth_chan_directions so the action bit
     // for a direction is (1 << direction). Bit 5 requests local delivery at the current chip.
     // Bits 6..7 are reserved and remain zero in codec-generated maps.
-    static constexpr uint8_t ACTION_EAST = 0b00000001;
-    static constexpr uint8_t ACTION_WEST = 0b00000010;
-    static constexpr uint8_t ACTION_NORTH = 0b00000100;
-    static constexpr uint8_t ACTION_SOUTH = 0b00001000;
-    static constexpr uint8_t ACTION_Z = 0b00010000;
-    static constexpr uint8_t ACTION_LOCAL_DELIVER = 0b00100000;
-    static constexpr uint8_t ACTION_ETH_MASK = 0b00011111;
+    enum ActionBit : uint8_t {
+        ACTION_EAST = 0b00000001,
+        ACTION_WEST = 0b00000010,
+        ACTION_NORTH = 0b00000100,
+        ACTION_SOUTH = 0b00001000,
+        ACTION_Z = 0b00010000,
+        ACTION_LOCAL_DELIVER = 0b00100000,
+    };
+    static constexpr uint8_t ACTION_ETH_MASK = ACTION_EAST | ACTION_WEST | ACTION_NORTH | ACTION_SOUTH | ACTION_Z;
 
     static constexpr uint8_t action_bit(eth_chan_directions dir) { return static_cast<uint8_t>(1u << dir); }
 
@@ -466,6 +549,13 @@ struct Routing2DCodec {
         }
     }
 
+    // ---- Router outputs -----------------------------------------------------------
+    // The compact entry of direction `dir` (dir != facing) on a router facing `facing`: its index in fwd_dirs, which
+    // lists the other directions in enum order, skipping the facing.
+    static constexpr uint32_t compact_index_on(eth_chan_directions facing, eth_chan_directions dir) {
+        return dir < facing ? static_cast<uint32_t>(dir) : static_cast<uint32_t>(dir) - 1;
+    }
+
     // The live downstreams of a 2D router facing MY_DIR on one VC, as a mask with bit d set for direction d (an
     // action bit). `entry_count` is the size of its downstream array on that VC (the first entries of fwd_dirs). Every
     // entry is live except, on an E/W-facing router that does not turn packets, the N and S ones. A router turns
@@ -487,6 +577,32 @@ struct Routing2DCodec {
             }
         }
         return live;
+    }
+
+    // live_downstreams<FACING>, for code that knows the facing only at run time (host-side)
+    static constexpr uint32_t live_downstreams(
+        eth_chan_directions facing,
+        size_t downstream_count,
+        bool is_intermesh_router,
+        bool is_intramesh_router_on_edge) {
+        switch (facing) {
+            case eth_chan_directions::EAST:
+                return live_downstreams<eth_chan_directions::EAST>(
+                    downstream_count, is_intermesh_router, is_intramesh_router_on_edge);
+            case eth_chan_directions::WEST:
+                return live_downstreams<eth_chan_directions::WEST>(
+                    downstream_count, is_intermesh_router, is_intramesh_router_on_edge);
+            case eth_chan_directions::NORTH:
+                return live_downstreams<eth_chan_directions::NORTH>(
+                    downstream_count, is_intermesh_router, is_intramesh_router_on_edge);
+            case eth_chan_directions::SOUTH:
+                return live_downstreams<eth_chan_directions::SOUTH>(
+                    downstream_count, is_intermesh_router, is_intramesh_router_on_edge);
+            case eth_chan_directions::Z:
+                return live_downstreams<eth_chan_directions::Z>(
+                    downstream_count, is_intermesh_router, is_intramesh_router_on_edge);
+            default: return 0;
+        }
     }
 
     // This chip is the mesh's exit when the maps say deliver here but the final mesh is elsewhere.
@@ -1118,6 +1234,15 @@ struct RouterStateManager {
     }
 };
 
+// An inter-domain router's control block and its command and state codes: defined in the HAL codegen schema
+// (fabric_telemetry_msgs.h), through which the host reads and writes the block.
+using ::InterDomainCommand;
+using ::InterDomainRouterControl;
+using ::InterDomainState;
+static_assert(sizeof(InterDomainRouterControl) == 80);
+static_assert(offsetof(InterDomainRouterControl, peer_marker) % 16 == 0);
+static_assert(offsetof(InterDomainRouterControl, marker) % 16 == 0);
+
 // Destination-major 2D routing state. Shares its L1 offset with the 1D routing-path table because a
 // fabric build uses exactly one routing mode. Regions are fixed-size; rows within action_vectors use
 // the live mesh shape [Y,X]:
@@ -1243,6 +1368,16 @@ static_assert(sizeof(fabric_connection_sync_t) == 8, "fabric_connection_sync_t m
 static constexpr uint32_t FABRIC_CONNECTION_OBJECT_OFFSET = 8;
 // Size reserved for WorkerToFabricEdmSender object (verified by static_assert in tt_fabric_udm_impl.hpp)
 static constexpr uint32_t FABRIC_CONNECTION_OBJECT_SIZE = 128;
+
+// ============================================================================
+// Virtual channels
+// ============================================================================
+
+// The VC that a router's receiver channel on `vc` forwards to.
+constexpr std::size_t receiver_channel_forwards_on_vc(std::size_t vc, bool crosses_over_to_vc1) {
+    constexpr std::size_t intermesh_vc = 1;
+    return crosses_over_to_vc1 ? intermesh_vc : vc;
+}
 
 }  // namespace tt::tt_fabric
 

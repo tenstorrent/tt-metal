@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "moreh_mean_device_operation.hpp"
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/moreh/moreh_helper_functions.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
@@ -61,6 +61,8 @@ ttnn::device_operation::ProgramArtifacts MorehMeanOperation::MorehMeanNCFactory:
 
     auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         get_compute_kernel_config_args(device->arch(), compute_kernel_config);
+    // With fp32_dest_acc_en the kernel keeps the running sum in DEST and packs it once, as Float32.
+    const auto intermed_data_format = fp32_dest_acc_en ? tt::DataFormat::Float32 : cb_data_format;
 
     // ---- Program-scope resource names (drive the generated dfb:: / tensor:: tokens) ----
     // Declared function-local: the three moreh_mean factory .cpp files land in the same
@@ -101,9 +103,9 @@ ttnn::device_operation::ProgramArtifacts MorehMeanOperation::MorehMeanNCFactory:
     });
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
         .unique_id = INTERMED0_DFB,
-        .entry_size = tile_size(cb_data_format),
+        .entry_size = tile_size(intermed_data_format),
         .num_entries = 1,
-        .data_format_metadata = cb_data_format,
+        .data_format_metadata = intermed_data_format,
     });
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
         .unique_id = OUT_DFB,
@@ -164,10 +166,12 @@ ttnn::device_operation::ProgramArtifacts MorehMeanOperation::MorehMeanNCFactory:
     if (fp32_dest_acc_en) {
         compute_defines.emplace("FP32_DEST_ACC_EN", "1");
     }
-    // No unpack_modes entry: this factory never widens the intermediate DFB to Float32, so no DFB the
-    // compute kernel consumes carries a 32-bit format. Legacy left unpack_to_dest_mode all-Default,
-    // which is exactly an empty table.
     auto compute_hw = ttnn::to_compute_hardware_config(compute_kernel_config);
+    if (fp32_dest_acc_en) {
+        // The Float32 intermed0 is read once, through SrcA by the final multiply; the running sum itself stays in
+        // the 32-bit DEST while it accumulates.
+        compute_hw.unpack_modes = ComputeHardwareConfig::ComputeUnpackModes{{INTERMED0_DFB, UnpackMode::UnpackToSrc}};
+    }
 
     auto make_compute = [&](const KernelSpecName& unique_id, uint32_t units_per_core) {
         return KernelSpec{

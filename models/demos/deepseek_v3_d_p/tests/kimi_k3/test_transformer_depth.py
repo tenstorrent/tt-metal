@@ -41,7 +41,7 @@ from models.demos.deepseek_v3_d_p.reference.kimi_k3.attn_res.attn_res import fol
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config, kimi_k3_hf_config
 from models.demos.deepseek_v3_d_p.tests.attn_res.checkpoint_utils import load_attn_res_state_dict
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_x_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.kda.checkpoint_utils import resolve_model_root
 from models.demos.deepseek_v3_d_p.tests.kimi_k3 import k31_stage
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.golden import (
@@ -63,6 +63,7 @@ from models.demos.deepseek_v3_d_p.tt.kimi_k3.residual import TtAttnResResidual
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import cache_root
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params
 from models.demos.deepseek_v3_d_p.tt.runners.input_prep import prepare_prefill_input_tensor
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import allocate_mla_kvpe_cache
 from models.demos.deepseek_v3_d_p.utils.test_utils import cache_half_pccs, gather_cache_tp0, unrotate_cache_layer
@@ -103,34 +104,43 @@ DEEP_TRACE_FROM = 12
 # exists for full-depth bf8_b drift), so hold the tighter one and let a real regression show.
 KV_CACHE_PCC = 0.96
 
+# K3's MoE, the MoE block (tt/moe_impl.py), runs on the XY torus (on the 2D mesh fabric its first call hangs) with a
+# fabric payload of one combine row (moe_block_device_params).
 PLACEMENTS = [
     pytest.param(
         (8, 4),
-        fabric2d_device_params(
-            fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE, l1_small_size=KimiK3Config.L1_SMALL_SIZE
+        moe_block_device_params(
+            KimiK3Config,
+            {"fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "l1_small_size": KimiK3Config.L1_SMALL_SIZE},
         ),
         0,
         1,
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-        id="fabric2d-8x4",
+        id="torus-xy-8x4",
     ),
-    # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-1 ring, TP=4 on the axis-0 line.
+    # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-0 line, TP=4 on the axis-1 ring.
     # L12 here is exactly one stage of the 8-stage layout. Needs the Galaxy narrowed to one tray half
     # (TT_VISIBLE_DEVICES and the 4x4 descriptor, set by tests/run_4x4_stage_tests.sh); unnarrowed, the
     # system mesh is 8x4 and requires_mesh_topology skips it.
     pytest.param(
         (4, 4),
-        torus_x_device_params(
-            fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE, l1_small_size=KimiK3Config.L1_SMALL_SIZE
-        ),
-        1,
+        moe_block_device_params(KimiK3Config, torus_x_device_params(l1_small_size=KimiK3Config.L1_SMALL_SIZE)),
         0,
+        1,
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        id="4x4-sp1",
+        id="4x4",
+    ),
+    pytest.param(
+        (4, 4),
+        torus_xy_device_params(l1_small_size=KimiK3Config.L1_SMALL_SIZE),
+        0,
+        1,
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+        id="xy4",
     ),
 ]
 # The full-Galaxy row alone, for the tests that reuse this file's helpers on 8x4 only.
-PLACEMENTS_8X4 = [p for p in PLACEMENTS if p.id == "fabric2d-8x4"]
+PLACEMENTS_8X4 = [p for p in PLACEMENTS if p.values[0] == (8, 4)]
 
 
 def _model_state_dict(checkpoint: Path, num_layers: int, root: str, cache: Path | None = None) -> dict:
@@ -417,13 +427,13 @@ def test_depth_ladder_matches_golden(mesh_device, device_params, sp_axis, tp_axi
 #   key cache, the K3 manifest's knobs), run eager so the tap can read every layer. The model is too large for
 #   one galaxy, so the ladder covers layers 0-23 as the layout deploys them (`K31_DEPTH`):
 #   - 8x4: PP4 rank 0, one stage.
-#   - 4x4-sp1: 4x4 stages 0 and 1, two runtimes on one tray half. Per chunk, rank 0's output activation
+#   - 4x4: 4x4 stages 0 and 1, two runtimes on one tray half. Per chunk, rank 0's output activation
 #     (eager, the tensor the runner sends over D2D) goes straight into rank 1, as a lossless bf16 handoff.
 #     This is the K3.1 pipeline split on real weights. The cut at layer 12 is the runner's stage boundary,
 #     and the oracle is the trace. Layers 12-23 read the sealed block that crossed the cut, so a split ladder
 #     also holds K3's split check (test_transformer_pipeline_split.py): layers RECOVERY_FROM+ recover to
 #     RECOVERY_PCC on 5120-row windows, which an inherited set that never arrived would not.
-#   - 4x4-sp1-undivided: layers 0-23 as one 4x4 stack on one tray half (not a deployed stage; K3 keeps the
+#   - 4x4-undivided: layers 0-23 as one 4x4 stack on one tray half (not a deployed stage; K3 keeps the
 #     same row), the baseline that tells the cut's effect from 4x4 numerics.
 # * The prompt is the trace's 8192 prompt ids then its 2048 decoded ids, teacher-forced: two 5120-token chunks
 #   on 8x4 and four 2560-token chunks on 4x4. Each chunk's DSA layers read the earlier chunks' KV, and its KDA
@@ -434,7 +444,8 @@ def test_depth_ladder_matches_golden(mesh_device, device_params, sp_axis, tp_axi
 # The bar is K3's, per layer by depth: SHALLOW_LAYER_PCC through layer 11, DEEP_LAYER_PCC through layer 23 (K3's
 # depth-24 bar, set for the second seal). KV: KV_CACHE_PCC at every DSA layer. Measured at 10K:
 # worst 0.9966 (layers 0-11), 0.9869 (12-23).
-# Re-measured on 4x4-sp1, stages 0 and 1 on one tray half, at the same bars (a Blackhole Galaxy, 2026-11-18, 8x4
+# Re-measured on 4x4 with SP on mesh axis 1, before the stage moved SP to axis 0 (stages 0 and 1 on one tray half, at
+# the same bars; a Blackhole Galaxy, 2026-11-18, 8x4
 # alongside it, indexer scores at HiFi2, before they returned to LoFi): 10K worst 0.99661 (layer 3) / 0.98533 (layer 23,
 # chunk 3: prompt rows 7680-8191), 8x4 0.99665 / 0.98708 (layer 19); 128K worst 0.99623 (layer 4) / 0.98630 (layer 19),
 # 8x4 0.99633 / 0.98652. Every other layer is within 0.0006 of 8x4, except layer 23 (10K 0.98533 vs 0.99170; 128K
@@ -460,8 +471,8 @@ def test_depth_ladder_matches_golden(mesh_device, device_params, sp_axis, tp_axi
 #     scripts/run_safe_pytest.sh \
 #         "models/demos/deepseek_v3_d_p/tests/kimi_k3/test_transformer_depth.py::test_k31_depth_ladder_matches_golden[blackhole-torus-xy-8x4]"
 #     models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- \
-#         "models/demos/deepseek_v3_d_p/tests/kimi_k3/test_transformer_depth.py::test_k31_depth_ladder_matches_golden[blackhole-4x4-sp1]"
-#     (and [blackhole-4x4-sp1-undivided])
+#         "models/demos/deepseek_v3_d_p/tests/kimi_k3/test_transformer_depth.py::test_k31_depth_ladder_matches_golden[blackhole-4x4]"
+#     (and [blackhole-4x4-undivided])
 #
 # The ladder's depth: K3 sets per-layer bars through layer 23 only.
 K31_DEPTH = 2 * KimiK3Config.ATTN_RES_BLOCK_SIZE
