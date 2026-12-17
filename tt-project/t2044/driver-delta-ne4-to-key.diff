@@ -1,0 +1,18 @@
+60a61,63
+>     # K: N-E4's table through the tree's key H3_SOL_DENSE_BLOCKS, with no driver override (drive2029k.py only)
+>     "K": ({**SPARSE, "H3_SOL_SPARSE_STEPS_JOB": "3-6", "H3_SOL_DENSE_BLOCKS": "0,1,2,3,45,46,47,48"}, False,
+>           (2, 3, 4, 5)),
+65c68
+<             "H3_SOL_PRESET")
+---
+>             "H3_SOL_PRESET", "H3_SOL_DENSE_BLOCKS")
+75c78,79
+<             "T2011_CELLS", "T2011_STAGE", "T2011_LOAD_SOL")
+---
+>             "T2011_CELLS", "T2011_STAGE", "T2011_LOAD_SOL", "MINIMAX_H3_FLASH_VOICE_OWN_LENGTH",
+>             "MINIMAX_H3_FLASH_AUDIO_LIMIT")
+320c324,325
+<     keep = set(_edge_blocks(n, arm)) if edges else set()
+---
+>     named = {int(i) for i in ARMS[arm][0].get("H3_SOL_DENSE_BLOCKS", "").split(",") if i}
+>     keep = set(_edge_blocks(n, arm)) if edges else named

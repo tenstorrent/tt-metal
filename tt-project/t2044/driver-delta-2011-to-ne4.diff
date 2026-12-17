@@ -1,0 +1,29 @@
+59a60
+>     "NE4": ({**SPARSE, "H3_SOL_SPARSE_STEPS_JOB": "3-6"}, True, (2, 3, 4, 5)),
+60a62
+> EDGE_WIDTH = {"NE4": 4}  # dense blocks kept at each end of the stack; an arm not named here keeps 2
+76c78
+< CUR = {"edges": False, "fwd": None, "block": None, "calls": {}, "sparse": {}, "idx": {}, "n": None, "tdense": {},
+---
+> CUR = {"edges": False, "arm": None, "fwd": None, "block": None, "calls": {}, "sparse": {}, "idx": {}, "n": None, "tdense": {},
+80,81c82,84
+< def _edge_blocks(n):
+<     return (0, 1, n - 2, n - 1)
+---
+> def _edge_blocks(n, arm=None):
+>     w = EDGE_WIDTH.get(arm, 2)
+>     return tuple(range(w)) + tuple(range(n - w, n))
+98c101
+<         for i in _edge_blocks(n):
+---
+>         for i in _edge_blocks(n, CUR["arm"]):
+317c320
+<     keep = set(_edge_blocks(n)) if edges else set()
+---
+>     keep = set(_edge_blocks(n, arm)) if edges else set()
+354a358
+>     CUR["arm"] = arm
+497c501
+<                "edge_blocks": list(_edge_blocks(CUR["n"])) if ARMS[arm][1] and CUR["n"] else [],
+---
+>                "edge_blocks": list(_edge_blocks(CUR["n"], arm)) if ARMS[arm][1] and CUR["n"] else [],
