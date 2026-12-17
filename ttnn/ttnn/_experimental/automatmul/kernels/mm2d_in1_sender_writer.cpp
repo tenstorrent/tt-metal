@@ -97,7 +97,9 @@ inline void xrs_signal_written() {
     noc.async_write(dfb_out, s, output_single_tile_size_bytes, {.offset_bytes = out_read_offset}, {.page_id = (pid)})
 #endif
 
+#include "amm_icpf.h"  // ICACHE: the kernel-scoped I$ prefetcher experiment (off unless AMM_IC_PREFETCH)
 void kernel_main() {
+    AMM_IC_PREFETCH_SCOPE;
     // READER
     uint32_t rt_args_idx = 0;
     // in1 tensor args
