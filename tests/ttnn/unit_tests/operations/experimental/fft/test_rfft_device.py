@@ -119,9 +119,7 @@ def test_rfft_vs_spl_inner(device, N, B):
     # fft_dispatch — fft_dispatch would route to fft_two_pass at N>1024.
     try:
         for _ in range(3):
-            ttnn._ttnn.operations.experimental.fft.prim.fft(
-                tr, False, ti, "precise", True
-            )
+            ttnn._ttnn.operations.experimental.fft.prim.fft(tr, False, ti, "precise", True)
     except Exception as e:
         pytest.skip(f"prim.fft direct call unavailable: {e}")
     ttnn.synchronize_device(device)
