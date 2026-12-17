@@ -4,6 +4,7 @@
 
 """Disaggregated weight staging and chunk address table utilities for GRPO training."""
 
+from .kvm_weight_bridge import KvmWeightReceiver, KvmWeightSender, WeightTransferStats
 from .weight_table import (
     DEFAULT_MAX_CHUNK_BYTES,
     WeightTableSummary,
@@ -15,7 +16,9 @@ from .weight_table import (
 
 __all__ = [
     "DEFAULT_MAX_CHUNK_BYTES",
-    "WeightTableSummary",
+    "KvmWeightReceiver",
+    "KvmWeightSender",
+    "WeightTransferStats",
     "allocate_weight_pads",
     "build_weight_kv_chunk_table",
     "extract_weight_manifest",

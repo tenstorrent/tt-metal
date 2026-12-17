@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Dict, Sequence, Tuple
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Sequence, Tuple
 
 import pytest
 import torch
 import ttml
 import ttnn
 
-from ttml.trainers.grpo_trainer.dgen import weight_table
+from ttml.trainers.grpo_trainer.dgen import kvm_weight_bridge, weight_table
 
 pytestmark = pytest.mark.requires_device
 
@@ -361,3 +363,372 @@ def test_replicated_multi_chip_mesh_and_sharded_rejection(fresh_device_mesh):
             num_banks=weight_table._num_dram_banks(device),
         )
         assert torch.equal(reconstructed["w"], expected)
+
+
+def _serve_http(handler_cls: type[BaseHTTPRequestHandler]):
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    return srv, thread, f"http://127.0.0.1:{srv.server_port}"
+
+
+def test_wait_for_kvm_ready_retries_on_503_and_parses_health():
+    calls = {"n": 0}
+
+    class _HealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(b"not ready")
+                return
+            body = json.dumps({"status": "healthy", "peers": 1}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv, thread, base_url = _serve_http(_HealthHandler)
+    try:
+        health = kvm_weight_bridge.wait_for_kvm_ready(base_url, timeout_s=5.0, poll_interval_s=0.01)
+        assert health == {"status": "healthy", "peers": 1}
+        assert calls["n"] == 3
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+    class _Always503Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(503)
+            self.end_headers()
+            self.wfile.write(b"still down")
+
+        def log_message(self, format, *args):
+            pass
+
+    srv2, thread2, base_url2 = _serve_http(_Always503Handler)
+    try:
+        with pytest.raises(TimeoutError, match="did not become healthy"):
+            kvm_weight_bridge.wait_for_kvm_ready(base_url2, timeout_s=0.05, poll_interval_s=0.01)
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+        thread2.join(timeout=5.0)
+
+
+def test_kvm_weight_sender_copies_into_device_pads_and_migrates(monkeypatch, tmp_path):
+    device = _device()
+    template = {
+        "layer0.w": _make_bf16_tensor(device, (1, 1, 64, 128), seed=101)[0],
+        "layer1.w": _make_bf16_tensor(device, (1, 1, 32, 64), seed=102)[0],
+    }
+    step1_w0, step1_exp0 = _make_bf16_tensor(device, (1, 1, 64, 128), seed=201)
+    step1_w1, step1_exp1 = _make_bf16_tensor(device, (1, 1, 32, 64), seed=202)
+    step2_w0, step2_exp0 = _make_bf16_tensor(device, (1, 1, 64, 128), seed=301)
+    step2_w1, step2_exp1 = _make_bf16_tensor(device, (1, 1, 32, 64), seed=302)
+
+    events: List[str] = []
+    orig_copy = ttnn.copy
+    orig_sync = ttnn.synchronize_device
+
+    def _recording_copy(src, dst, *args, **kwargs):
+        events.append("copy")
+        return orig_copy(src, dst, *args, **kwargs)
+
+    def _recording_sync(dev, *args, **kwargs):
+        events.append("sync")
+        return orig_sync(dev, *args, **kwargs)
+
+    monkeypatch.setattr(ttnn, "copy", _recording_copy)
+    monkeypatch.setattr(ttnn, "synchronize_device", _recording_sync)
+
+    captured_payloads: List[Dict[str, Any]] = []
+
+    class _MigrateHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            events.append("migrate")
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            captured_payloads.append(payload)
+            assert self.path == "/migrate"
+            body = json.dumps({"status": "SUCCESSFUL", "duration_ms": 1.25}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv, thread, base_url = _serve_http(_MigrateHandler)
+    try:
+        pb_path = str(tmp_path / "train.pb")
+        sender = kvm_weight_bridge.KvmWeightSender(
+            mesh_device=device,
+            template_weights=template,
+            kvm_url=base_url,
+            host_name="prefill-0",
+            receiver_kvm_id="decode-0",
+            pb_path=pb_path,
+        )
+        events.clear()
+
+        stats = sender.send_weights({"layer0.w": step1_w0, "layer1.w": step1_w1}, dst_slot=1)
+        assert events == ["copy", "copy", "sync", "migrate"]
+        assert stats.dst_slot == 1
+        assert stats.total_bytes == sender.summary.total_bytes
+        assert stats.num_chunks == sender.summary.num_chunks
+        assert stats.rpc_gbps == pytest.approx((stats.total_bytes / 1e9) / stats.migrate_rpc_s)
+        assert stats.effective_gbps == pytest.approx((stats.total_bytes / 1e9) / stats.total_s)
+        assert stats.kvm_response == {"status": "SUCCESSFUL", "duration_ms": 1.25}
+
+        payload = captured_payloads[0]
+        assert payload["v"] == 1
+        assert payload["src_slot"] == 0
+        assert payload["dst_slot"] == 1
+        assert payload["layer_begin"] == 0 and payload["layer_end"] == 1
+        assert payload["src_position_begin"] == 0 and payload["src_position_end"] == 1
+        assert payload["dst_position_begin"] == 0 and payload["dst_position_end"] == 1
+        assert payload["receiver"] == "decode-0"
+        assert payload["migration_id"] == stats.migration_id
+
+        restored = ttnn.experimental.disaggregation.import_from_protobuf_file(pb_path)
+        readback1 = _reassemble_slot_tensors_from_table(
+            restored,
+            sender.send_pads,
+            slot=0,
+            num_banks=weight_table._num_dram_banks(device),
+        )
+        assert torch.equal(readback1["layer0.w"], step1_exp0)
+        assert torch.equal(readback1["layer1.w"], step1_exp1)
+
+        stats2 = sender.send_weights({"layer0.w": step2_w0, "layer1.w": step2_w1}, dst_slot=0)
+        assert stats2.migration_id > stats.migration_id
+        assert captured_payloads[1]["dst_slot"] == 0
+        readback2 = _reassemble_slot_tensors_from_table(
+            restored,
+            sender.send_pads,
+            slot=0,
+            num_banks=weight_table._num_dram_banks(device),
+        )
+        assert torch.equal(readback2["layer0.w"], step2_exp0)
+        assert torch.equal(readback2["layer1.w"], step2_exp1)
+
+        sender.close()
+        sender.close()
+        assert sender.send_pads == {}
+        with pytest.raises(RuntimeError, match="closed"):
+            sender.send_weights({"layer0.w": step1_w0, "layer1.w": step1_w1}, dst_slot=0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_kvm_weight_sender_raises_on_migration_error(tmp_path):
+    device = _device()
+    w, _ = _make_bf16_tensor(device, (1, 1, 32, 32), seed=401)
+    mode = {"val": "failed_json"}
+
+    class _ErrHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if mode["val"] == "failed_json":
+                body = json.dumps({"status": "FAILED", "reason": "peer down"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                body = b"boom"
+                self.send_response(500)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv, thread, base_url = _serve_http(_ErrHandler)
+    sender = None
+    try:
+        sender = kvm_weight_bridge.KvmWeightSender(
+            mesh_device=device,
+            template_weights={"w": w},
+            kvm_url=base_url,
+            pb_path=str(tmp_path / "train.pb"),
+        )
+        with pytest.raises(RuntimeError, match="peer down"):
+            sender.send_weights({"w": w}, dst_slot=0)
+
+        mode["val"] = "http_500"
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            sender.send_weights({"w": w}, dst_slot=0)
+    finally:
+        if sender is not None:
+            sender.close()
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_kvm_weight_receiver_single_slot_default_and_close(monkeypatch, tmp_path):
+    device = _device()
+    src_s0, exp_s0 = _make_bf16_tensor(device, (1, 1, 64, 64), seed=501)
+    manifest = weight_table.extract_weight_manifest({"w": src_s0})
+
+    with pytest.raises(ValueError, match="num_slots >= 1"):
+        kvm_weight_bridge.KvmWeightReceiver(
+            submeshes=[device],
+            manifest=manifest,
+            pb_path=str(tmp_path / "bad.pb"),
+            num_slots=0,
+        )
+
+    pb_path = str(tmp_path / "rollout_1slot.pb")
+    receiver = kvm_weight_bridge.KvmWeightReceiver(
+        submeshes=[device],
+        manifest=manifest,
+        host_name="decode-0",
+        mesh_id_override=None,
+        pb_path=pb_path,
+    )
+    assert receiver.num_slots == 1
+    assert receiver.active_slot == 0
+    assert receiver.next_landing_slot() == 0
+
+    ttnn.copy(src_s0, receiver.slot_pads[0]["w"][0])
+    ttnn.synchronize_device(device)
+
+    reconstructed = _reassemble_slot_tensors_from_table(
+        receiver.table,
+        {"w": receiver.slot_pads[0]["w"][0]},
+        slot=0,
+        num_banks=weight_table._num_dram_banks(device),
+    )
+    assert torch.equal(reconstructed["w"], exp_s0)
+
+    events: List[str] = []
+    orig_sync = ttnn.synchronize_device
+
+    def _recording_sync(dev, *args, **kwargs):
+        events.append("sync")
+        return orig_sync(dev, *args, **kwargs)
+
+    monkeypatch.setattr(ttnn, "synchronize_device", _recording_sync)
+
+    committed: List[Tuple[int, torch.Tensor]] = []
+
+    class _RecordingSampler:
+        def update_weights(self, per_submesh_dicts, version):
+            events.append(f"update:{version}")
+            assert len(per_submesh_dicts) == 1
+            committed.append((version, ttnn.to_torch(per_submesh_dicts[0]["w"]).clone()))
+
+    sampler = _RecordingSampler()
+    receiver.commit_slot(0, sampler=sampler, version=1)
+    assert events == ["update:1", "sync"]
+    assert receiver.active_slot == 0
+    assert receiver.next_landing_slot() == 0
+    assert torch.equal(committed[0][1], exp_s0)
+
+    receiver.close()
+    receiver.close()
+    assert receiver.slot_pads == []
+    with pytest.raises(RuntimeError, match="closed"):
+        receiver.commit_slot(0, sampler=sampler, version=2)
+
+
+def test_kvm_weight_receiver_ping_pong_slots_and_commit(monkeypatch, tmp_path):
+    device = _device()
+    src_s0, exp_s0 = _make_bf16_tensor(device, (1, 1, 64, 64), seed=511)
+    src_s1, exp_s1 = _make_bf16_tensor(device, (1, 1, 64, 64), seed=512)
+    manifest = weight_table.extract_weight_manifest({"w": src_s0})
+
+    pb_path = str(tmp_path / "rollout.pb")
+    receiver = kvm_weight_bridge.KvmWeightReceiver(
+        submeshes=[device],
+        manifest=manifest,
+        host_name="decode-0",
+        pb_path=pb_path,
+        num_slots=2,
+    )
+    try:
+        assert receiver.active_slot == 0
+        assert receiver.next_landing_slot() == 1
+
+        ttnn.copy(src_s0, receiver.slot_pads[0]["w"][0])
+        ttnn.copy(src_s1, receiver.slot_pads[1]["w"][0])
+        ttnn.synchronize_device(device)
+
+        events: List[str] = []
+        orig_sync = ttnn.synchronize_device
+
+        def _recording_sync(dev, *args, **kwargs):
+            events.append("sync")
+            return orig_sync(dev, *args, **kwargs)
+
+        monkeypatch.setattr(ttnn, "synchronize_device", _recording_sync)
+
+        committed: List[Tuple[int, torch.Tensor]] = []
+
+        class _RecordingSampler:
+            def update_weights(self, per_submesh_dicts, version):
+                events.append(f"update:{version}")
+                assert len(per_submesh_dicts) == 1
+                committed.append((version, ttnn.to_torch(per_submesh_dicts[0]["w"]).clone()))
+
+        sampler = _RecordingSampler()
+        receiver.commit_slot(1, sampler=sampler, version=1)
+        assert events == ["update:1", "sync"]
+        assert receiver.active_slot == 1
+        assert receiver.next_landing_slot() == 0
+        assert torch.equal(committed[0][1], exp_s1)
+
+        events.clear()
+        receiver.commit_slot(0, sampler=sampler, version=2)
+        assert events == ["update:2", "sync"]
+        assert receiver.active_slot == 0
+        assert receiver.next_landing_slot() == 1
+        assert torch.equal(committed[1][1], exp_s0)
+    finally:
+        receiver.close()
+
+
+def test_kvm_weight_bridge_rejects_multi_device_meshes(fresh_device_mesh, tmp_path):
+    device = _device()
+    src_1x1, _ = _make_bf16_tensor(device, (1, 1, 32, 32), seed=600)
+    manifest_1x1 = weight_table.extract_weight_manifest({"w": src_1x1})
+    with pytest.raises(NotImplementedError, match="#70992"):
+        kvm_weight_bridge.KvmWeightReceiver(
+            submeshes=[device, device],
+            manifest=manifest_1x1,
+            pb_path=str(tmp_path / "multi_submesh.pb"),
+        )
+
+    with fresh_device_mesh((1, 2), ("dp", "tp"), what="kvm_bridge 1x2"):
+        mesh_1x2 = _device()
+        src, _ = _make_bf16_tensor(mesh_1x2, (1, 1, 64, 128), seed=601)
+        manifest = weight_table.extract_weight_manifest({"w": src})
+        with pytest.raises(NotImplementedError, match="#70992"):
+            kvm_weight_bridge.KvmWeightSender(
+                mesh_device=mesh_1x2,
+                template_weights={"w": src},
+                kvm_url="http://127.0.0.1:1",
+                pb_path=str(tmp_path / "train_1x2.pb"),
+            )
+        with pytest.raises(NotImplementedError, match="#70992"):
+            kvm_weight_bridge.KvmWeightReceiver(
+                submeshes=[mesh_1x2],
+                manifest=manifest,
+                pb_path=str(tmp_path / "rollout_1x2.pb"),
+            )
