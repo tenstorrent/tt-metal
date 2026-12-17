@@ -40,12 +40,15 @@ def _unique_index(input_shape, index_shape, dim, seed=0):
     return torch.rand(keys_shape, generator=generator).argsort(dim=dim).narrow(dim, 0, index_shape[dim])
 
 
+_FLOAT_DTYPES = (ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b)
+
+
 def _small_values(shape, dtype, seed):
     """Small integers in ``dtype``: every sum and product of a few of them is exact, whatever the order."""
     generator = torch.Generator().manual_seed(seed)
     low = 0 if dtype in (ttnn.uint32, ttnn.uint16, ttnn.uint8) else -2
     values = torch.randint(low, 3, shape, generator=generator)
-    if dtype in (ttnn.bfloat16, ttnn.float32):
+    if dtype in _FLOAT_DTYPES:
         return values.to(torch.float32 if dtype == ttnn.float32 else torch.bfloat16)
     return values.to(torch.int32)
 
@@ -60,13 +63,43 @@ def _docstring_reductions():
 
 def _docstring_nan_and_signed_zero_rule(op):
     """The (dtype, layout) pairs that the op's docstring says must not hold NaN and whose -0.0 can come out as 0.0, in
-    a sentence like "``BFLOAT16`` input and source values in TILE layout must not be NaN, and ``-0.0`` can come out
-    as ``0.0``"."""
-    pairs = re.findall(
-        r"``(\w+)`` input(?: and source)? values in (\w+) layout must not be NaN, and ``-0\.0`` can come out as ``0\.0``",
-        op.__doc__,
+    a sentence like "``BFLOAT16`` and ``BFLOAT8_B`` input and source values in TILE layout must not be NaN, and
+    ``-0.0`` can come out as ``0.0``"."""
+    doc = " ".join(op.__doc__.split())
+    matches = re.findall(
+        r"``(\w+)``(?: and ``(\w+)``)? input(?: and source)? values in (\w+) layout must not be NaN, and ``-0\.0`` can "
+        r"come out as ``0\.0``",
+        doc,
     )
-    return {(getattr(ttnn.DataType, dtype), getattr(ttnn.Layout, layout)) for dtype, layout in pairs}
+    return {
+        (getattr(ttnn.DataType, dtype), getattr(ttnn.Layout, layout))
+        for first, second, layout in matches
+        for dtype in (first, second)
+        if dtype
+    }
+
+
+def _docstring_output_dtype(dtype):
+    """The output dtype the ttnn.scatter docstring gives for an input in ``dtype``: the input's, except where its
+    Returns line says "except that the dtype is ``BFLOAT16`` for a ``BFLOAT8_B`` input"."""
+    doc = " ".join(ttnn.scatter.__doc__.split())
+    for output, source in re.findall(r"the dtype is ``(\w+)`` for a ``(\w+)`` input", doc):
+        if dtype == getattr(ttnn.DataType, source):
+            return getattr(ttnn.DataType, output)
+    return dtype
+
+
+def _docstring_mixed_source_dtypes():
+    """The (source dtype, input dtype) pairs the ttnn.scatter docstring allows besides a source in the input's dtype,
+    from its `src` line, such as "or ``BFLOAT8_B`` with a ``BFLOAT16`` input"."""
+    line = re.search(r"src \(ttnn\.Tensor\):[^\n]*", ttnn.scatter.__doc__)
+    if not line:
+        return [UnreadableDocstring("no `src` line in the ttnn.scatter docstring")]
+    pairs = re.findall(r"``(\w+)`` with a ``(\w+)`` input", line.group(0))
+    return [
+        pytest.param(getattr(ttnn.DataType, src), getattr(ttnn.DataType, inp), id=f"{src}-source-{inp}-input")
+        for src, inp in pairs
+    ]
 
 
 def _to_device(torch_tensor, dtype, layout, device, memory_config=None):
@@ -94,7 +127,7 @@ def test_scatter_docstring_supported_inputs(dtype, layout, buffer_type, device):
 
         output = ttnn.scatter(input_tensor, dim, index_tensor, source, memory_config=memory_config)
 
-        assert output.dtype == dtype
+        assert output.dtype == _docstring_output_dtype(dtype)
         assert output.layout == layout
         assert output.memory_config().buffer_type == buffer_type
         expected = ttnn.to_torch(input_tensor).double().scatter(dim, index, ttnn.to_torch(source).double())
@@ -141,7 +174,7 @@ def test_scatter_docstring_reductions(dtype, layout, reduce, device):
     check_readable(dtype, layout, reduce)
     exact = (dtype, layout) not in _docstring_nan_and_signed_zero_rule(ttnn.scatter)
     # Integers multiply to integers: no -0.0, which a float64 product of 0 and a negative value would give.
-    reference_dtype = torch.float64 if dtype in (ttnn.bfloat16, ttnn.float32) else torch.int64
+    reference_dtype = torch.float64 if dtype in _FLOAT_DTYPES else torch.int64
     for case, (input_shape, index_shape, dim) in enumerate(_CASES):
         index = torch.randint(0, input_shape[dim], index_shape, generator=torch.Generator().manual_seed(case))
         input_tensor = _to_device(_small_values(input_shape, dtype, seed=case), dtype, layout, device)
@@ -150,7 +183,7 @@ def test_scatter_docstring_reductions(dtype, layout, reduce, device):
 
         output = ttnn.scatter(input_tensor, dim, index_tensor, source, reduce=reduce)
 
-        assert output.dtype == dtype
+        assert output.dtype == _docstring_output_dtype(dtype)
         assert output.layout == layout
         expected = (
             ttnn.to_torch(input_tensor)
@@ -159,4 +192,28 @@ def test_scatter_docstring_reductions(dtype, layout, reduce, device):
                 dim, index, ttnn.to_torch(source).to(reference_dtype), {"add": "sum", "multiply": "prod"}[reduce]
             )
         )
+        assert_exact(expected, ttnn.to_torch(output), signed_zeros=exact)
+
+
+@pytest.mark.parametrize("source_dtype, input_dtype", _docstring_mixed_source_dtypes())
+def test_scatter_docstring_mixed_source_dtypes(source_dtype, input_dtype, device):
+    """Runs each source and input dtype pair the ttnn.scatter docstring allows besides a source in the input's dtype,
+    in TILE layout, the one layout both dtypes take, and checks the output dtype its Returns line gives."""
+    check_readable(source_dtype, input_dtype)
+    layout = ttnn.TILE_LAYOUT
+    rule = _docstring_nan_and_signed_zero_rule(ttnn.scatter)
+    exact = (input_dtype, layout) not in rule and (source_dtype, layout) not in rule
+    for case, (input_shape, index_shape, dim) in enumerate(_CASES):
+        index = _unique_index(input_shape, index_shape, dim, seed=case)
+        input_tensor = _to_device(
+            full_range_input(input_shape, input_dtype, seed=case, nan=exact), input_dtype, layout, device
+        )
+        source = _to_device(
+            full_range_input(index_shape, source_dtype, seed=case + 100, nan=exact), source_dtype, layout, device
+        )
+        index_tensor = _to_device(index.to(torch.int32), ttnn.uint32, layout, device)
+        output = ttnn.scatter(input_tensor, dim, index_tensor, source)
+        assert output.dtype == _docstring_output_dtype(input_dtype)
+        assert output.layout == layout
+        expected = ttnn.to_torch(input_tensor).double().scatter(dim, index, ttnn.to_torch(source).double())
         assert_exact(expected, ttnn.to_torch(output), signed_zeros=exact)
