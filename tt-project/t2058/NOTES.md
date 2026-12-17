@@ -408,3 +408,25 @@ Next step: when `chain2064b.rc` exists: `python_env/bin/python tt-project/t2058/
 (and `--json`), check them against `grep -a "^T2058" $Q/out/bf/run-br-*.log` / `run-bw-*.log`, then the hand-off
 (message = the full answer; no_push; `ttp obligation receipt o1130`). A failed step: last 20 lines and first error line
 of its run log first.
+
+### Task 2064, 08:10 PST 12-17 (run 8410): the two 10 at once jobs read; hand-off
+
+Chain `chain2064b` ended rc 0 at 08:08 PST (jobs 427 and 428, one try each, exit 0, 10 requests an arm, seeds 42-51,
+both arms on one model load, blx04, 1350 MHz). `b10rows2058.py bf br` / `bf bw` print the rows; they match the jobs'
+own `T2058 BATCH` lines. W a chip = median of the 10 clips' `power_denoise.w_chip_mean` in `$Q/out/bf/batch.jsonl`.
+
+| mode | arm | job | s a clip to device end | to last file | single clip (job) | gap: text + picture encode + denoise + between calls | s a forward | W a chip | load |
+|---|---|---|---|---|---|---|---|---|---|
+| picture references | as served | 427 | 17.61 | 17.69 | 17.25 (413) | +0.36: +0.15 -0.05 +0.05 +0.21 | 2.493 | 156.6 | 56 |
+| picture references | proxy's Sol | 427 | 13.77 | 13.85 | 13.46 (410) | +0.31: +0.12 -0.04 +0.02 +0.21 | 1.855 | 139.9 | 47 |
+| first + last with a voice | as served | 428 | 17.50 | 17.58 | 17.19 (415) | +0.31: +0.10 -0.04 +0.06 +0.21 | 2.371 | 159.5 | 51 |
+| first + last with a voice | proxy's Sol | 428 | 13.32 | 13.41 | 12.98 (414) | +0.34: +0.16 -0.05 +0.03 +0.21 | 1.665 | 154.1 | 46 |
+
+- The reader's single clip is the mean of the three clips (17.25, 13.46, 17.19, 12.98); the tables above give the
+  median (17.27, 13.47, 17.18, 12.99).
+- Frames equal to the single clips of the same seeds: 3 of 3 on all four rows. `sol` is None on the served arm and
+  SolSchedule(tau=1.25, dense_steps=0, dense_layers=0, sinks=True) on the other.
+- The proxy at 10 at once: not measured (its runner is a one-clip test).
+- ab-check: task 2058's 10 at once on Flash text (job 401) had +0.34 / +0.31 s over the single clip, +0.20 between
+  calls; here +0.36 / +0.31 and +0.31 / +0.34, +0.21 between calls. They agree.
+- Nothing is left to run. The answer is the `message` of run 8410's result.json.
