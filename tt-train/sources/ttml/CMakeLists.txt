@@ -229,7 +229,7 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/polynorm_bw/device/polynorm_bw_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/polynorm_bw/device/polynorm_bw_program_factory.cpp
     # QKV causal conv1d + SiLU backward
-    # Grouped Dynamic Conv (DFlash 2 fused forward & backward)
+    # Grouped dynamic causal conv (fused forward & backward)
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/grouped_dynamic_conv/grouped_dynamic_conv.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/grouped_dynamic_conv/device/grouped_dynamic_conv_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/grouped_dynamic_conv/device/grouped_dynamic_conv_program_factory.cpp

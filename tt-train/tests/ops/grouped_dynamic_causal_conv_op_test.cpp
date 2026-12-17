@@ -58,7 +58,7 @@ struct Reference {
     xt::xarray<float> out, grad_input, grad_dynamic_kernel, grad_base_kernel;
 };
 
-// z-lab `_grouped_dynamic_convolve` and its gradients over flattened rows; row t's block starts at t - t % block.
+// The op's definition and its gradients over flattened rows; row t's block starts at t - t % block.
 Reference reference(const Case& c, const Problem& p) {
     const size_t N = c.rows(), C = c.channels, K = c.kernel_size, G = ((c.groups() + 31U) / 32U) * 32U, L = c.block,
                  gs = c.group;
@@ -130,7 +130,7 @@ protected:
     }
 };
 
-// DFlash 2 drafters: kernel 2, group 16, blocks of 8.
+// The shapes training uses: kernel 2, group 16, blocks of 8.
 TEST_F(GroupedDynamicCausalConvTest, FlatRows) {
     run({1, 64, 512, 2, 8, 16});
 }
@@ -152,7 +152,7 @@ TEST_F(GroupedDynamicCausalConvTest, BlocksCrossTileBoundaries) {
     run({2, 96, 512, 3, 48, 16});
 }
 
-// 512 blocks of 8 at the GLM-5.3 / MiniMax-M3.1 DFlash 2 width.
+// 512 blocks of 8 at hidden size 6144.
 TEST_F(GroupedDynamicCausalConvTest, Batch512Hidden6144) {
     run({1, 512 * 8, 6144, 2, 8, 16});
 }

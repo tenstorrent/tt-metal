@@ -170,8 +170,8 @@ void py_module(nb::module_& m) {
             nb::arg("base_kernel"),
             nb::arg("block_size"),
             nb::arg("group_size"),
-            "DFlash 2 grouped dynamic causal convolution (z-lab `_grouped_dynamic_convolve`) with autograd for all\n"
-            "inputs, causal inside independent blocks of block_size rows.\n"
+            "Grouped dynamic causal convolution with autograd for all inputs, causal inside independent blocks of\n"
+            "block_size rows.\n"
             "input:   [B, 1, S, C] TILE, S a multiple of block_size ([1, 1, blocks * block_size, C] avoids tile "
             "padding).\n"
             "dynamic_kernel: [B, 1, S, K * G], G = C / group_size a multiple of 32; column o * G + g is offset o, "

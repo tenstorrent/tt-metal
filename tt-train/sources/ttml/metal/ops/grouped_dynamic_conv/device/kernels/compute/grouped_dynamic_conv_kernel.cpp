@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// DFlash 2's grouped dynamic causal convolution in tile layout. With x[t] the row t of a 32-row tile, blocks of
+// Grouped dynamic causal convolution in tile layout. With x[t] the row t of a 32-row tile, blocks of
 // `block_size` rows inside the tile, and K offsets:
 //   out[t, c] = sum_o k_o[t, c] * x[t - o, c]   (x[t - o] = 0 before t's block)
 //   k_o[t, c] = base[o, c] + dynamic[t, o * Gp + c / G]
