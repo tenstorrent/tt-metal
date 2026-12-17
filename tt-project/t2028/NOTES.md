@@ -100,3 +100,19 @@ Next:
   `bash tt-project/t2028/after2028.sh /home/smarton/fasth3/data/t2028/chain.done 3/n "c-old10eros-4 f-h3-full-50" 60`
   (for a lane arm use its own marker file and name; arms.tsv row f gets yyz2-c21u08 / 4f60c90b109a only by hand:
   after2028.sh maps rows d, e, h only).
+
+## State at 18:13 PST by the clock (the section above was written at 18:08 PST; its note went out at 18:08 PST too)
+- Update of 18:09 PST: another task copies about 30 G to the lane first; about 37 G above the 200 G floor is ours; full
+  H3 50 first if only one fits; the 18:25 PST condition stands. Acked.
+- With 37 G of room neither entry fits (63 GiB; 39 GiB + the 37.5 GiB file), and the lane build of the base cache in
+  the section above would write the same 63 GiB: it is out too. Not tried: a load of the base weights on the lane with
+  no cache written (time unknown, likely over one 570 s job with the 230 s first clip).
+- So both arms stay on the blx04 chain (t2028-chain), users first. Nothing was copied to the lane; the 147 MiB rate
+  test file is removed.
+- Order o1107 (message id 6956) is about HyperFlow arms of task 2019: nothing changed here.
+- Hand-off: `waiting`; the wake comes when runs/8199/t2028-chain.rc exists or at 20:00 PST. Its model-free step is
+  `bash tt-project/t2028/wake2028.sh` (delivers through after2028.sh only if chain.done exists).
+- Next run: if the two clips are delivered, read ROWS.txt and INDEX.txt, judge the rows, write the chat message (only
+  with the full set), `ttp obligation receipt o1099`, ledger entries #11233, #11236, #11240, hand off done with no_push.
+  If the chain is still held at 20:00 PST: `ttp obligation progress o1099`, read the lane's free space and the
+  coordinator's newest update, and wait again on the chain.
