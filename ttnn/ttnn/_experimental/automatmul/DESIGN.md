@@ -12767,6 +12767,24 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   FABRIC_1D_RING falls back per topology_mapper and the op runs whatever `_ccl.topology` reports (a line runs the line
   schedules, validated here under FABRIC_1D).
 
+- **GCL3-1 (§2.54): the in-place RS weight, GCL-3 and GCL-4 stay open; none of them is on the drop-in path.** tt-metal's
+  RS signatures (minimal_matmul_strided_reduce_scatter_async, matmul_reduce_scatter_async) return [mm, rs] with a real
+  mm, so automatmul runs them split whatever the weight or topology (§2.52); the split measured at or below tt-metal at
+  every QB2 / Galaxy RS bench point (289176, 289179: 0.49-0.91). The fused RS paths serve only
+  automatmul.matmul_reduce_scatter. What each needs: (a) a ttnn (il) weight in FusedRS1 / FusedRSD: per-phase column
+  runs on the il in1 read (today only the strip read carries XRS_NPH's per-phase segment lists, mm2d_in1_sender_writer
+  IN1_STRIPS), their price, a race; (b) GCL-3 as written above; (c) GCL-4: a lane rule for Nb / 32 % 8 != 0, and even
+  then FusedRS1 at n = 8 prices above the split (eighth-N phases).
+- **GCL3-2 (§2.54): the 2-tile NoC1 gather reader's KRN split is unpriced.** XAG_RD_US (0.21) was stamped before KRN
+  split NoC1 DRAM reads to 1 KiB; the 2-tile reader on NoC1 now runs 213 counted instructions against 163. The
+  289179 split l70_ff2 S 512 (Galaxy ring 4, NoC1 readers) implies ~0.18 us per packet, under XAG_RD_US, so the
+  stamp is not the loop's issue rate (it was near the X3 4-stream cap, 0.227). Needs a zone stamp of the 2-tile and
+  4-tile loops on both NoCs (the GCL3 device job's CCL_TPP=2 arm gives the end-to-end A / B).
+- **GCL3-3 (§2.54): the Galaxy ring-8 gather's per-packet time.** 289179's q_gdn_out S 2048 fused gather ran ~0.28
+  (bf16) / ~0.31 (bf8) us per 2-tile packet at 1.32 GHz against 0.21 priced; the ring-4 split above ran ~0.18. The
+  ring-8 store-and-forward (3.5 segments per worker, forward waits per K block) and the axis-0 links are the
+  candidates; not isolated.
+
 - **ISR-1 (resolved by the per-program VC map, §2.25 "ISR-1 decision"; the text below is the first round's state)**
   **bank 0 / bank 4 request coupling on row 11 (BSM-3, BSM2-1).** With
   the issue loop fixed (§2.25) the bank queues are deep and g31_qkv_sl P1c1k1 runs bank 0 (door (0,11)) 3-4 us behind the
