@@ -48,24 +48,6 @@ void advance(uint32_t& offset, uint32_t request_bytes, uint32_t ring_bytes) {
     }
 }
 
-// The first DRAM core metal takes on `chip` whose NIU is in stream mode on the NoC the fabric routers credit the
-// service on.
-tt_metal::CoreCoord service_core(ChipId chip) {
-    auto& context = tt_metal::MetalContext::instance();
-    const auto& soc_desc = context.get_cluster().get_soc_desc(chip);
-    const auto& router_config =
-        context.get_control_plane().get_fabric_context().get_builder_context().get_fabric_router_config();
-    const uint32_t credit_noc = router_config.requires_forced_assignment_to_noc1() ? 1 : 0;
-    for (const tt_metal::CoreCoord& logical : soc_desc.get_metal_dram_cores(tt::CoordSystem::LOGICAL)) {
-        const uint8_t noc2axi_nius =
-            soc_desc.get_dram_endpoint_noc_mask(soc_desc.get_physical_dram_core_from_logical(logical));
-        if (((noc2axi_nius >> credit_noc) & 1u) == 0) {
-            return logical;
-        }
-    }
-    TT_THROW("Chip {} has no DRAM core for the host_rdma service on NOC{}", chip, credit_noc);
-}
-
 }  // namespace
 
 std::optional<std::string> host_rdma_unsupported_reason(
@@ -97,21 +79,19 @@ HostRdmaDriver::HostRdmaDriver() = default;
 HostRdmaDriver::~HostRdmaDriver() = default;
 
 void HostRdmaDriver::start_services(tt_metal::distributed::MeshDevice& mesh_device) {
-    auto start = [&](ChipId chip, const tt_metal::distributed::MeshCoordinate& coord) {
-        if (services_.contains(chip)) {
-            return;
+    if (services_.empty()) {
+        for (auto& [chip, service] : host_rdma::HostRdmaService::create(mesh_device.shared_from_this())) {
+            log_info(tt::LogTest, "host_rdma: started {}", service->describe());
+            services_.emplace(chip, Service{.service = std::move(service)});
         }
-        Service entry;
-        entry.submesh = mesh_device.create_submesh(tt_metal::distributed::MeshShape(1, 1), coord);
-        entry.service =
-            host_rdma::HostRdmaService::create(entry.submesh, service_core(chip), host_rdma::ServiceCore::Dram);
-        log_info(tt::LogTest, "host_rdma: started {}", entry.service->describe());
-        services_.emplace(chip, std::move(entry));
-    };
+    }
     std::map<ChipId, uint32_t> flows_into;
     for (HostRdmaFlow& flow : flows_) {
-        start(flow.src_chip, flow.src_coord);
-        start(flow.dst_chip, flow.dst_coord);
+        TT_FATAL(
+            services_.contains(flow.src_chip) && services_.contains(flow.dst_chip),
+            "host_rdma flow {} -> {} has a chip this process does not hold",
+            flow.src_chip,
+            flow.dst_chip);
         uint32_t& next = flows_into[flow.dst_chip];
         TT_FATAL(
             next < host_rdma::FLOWS_PER_DOMAIN,
@@ -122,14 +102,7 @@ void HostRdmaDriver::start_services(tt_metal::distributed::MeshDevice& mesh_devi
     }
 }
 
-void HostRdmaDriver::stop_services() {
-    for (auto& [chip, entry] : services_) {
-        // The service goes before the submesh it runs on.
-        entry.service.reset();
-        entry.submesh.reset();
-    }
-    services_.clear();
-}
+void HostRdmaDriver::stop_services() { services_.clear(); }
 
 void HostRdmaDriver::reset() {
     stop_services();

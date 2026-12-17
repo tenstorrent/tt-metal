@@ -9,9 +9,8 @@ Off unless TT_METAL_HOST_RDMA_MAP_DIR is set. On, it needs TT_METAL_ENABLE_FABRI
 host_rdma channel) and DRAM programmable cores (Blackhole). It launches one service per local chip and writes the
 "chips" half of the KV manager's KV_MANAGER_FABRIC_RDMA_MAP to <dir>/fabric_rdma.<host>[.r<rank>].json. Construct right
 after the mesh opens and before the model allocates; leave (or stop()) before the mesh closes, once every KV manager
-posting into the services has stopped. Each service runs on a unit submesh, whose creation and close are collective
-over the mesh's ranks: every rank of a multi-process mesh must construct and stop one at the same point, with the
-same TT_METAL_HOST_RDMA_MAP_DIR setting.
+posting into the services has stopped. Each rank starts the services on its own chips, with no collective call on
+the mesh.
 
 Each service owns its chip's completion counters: one row per source-domain slot, one 32-bit counter per flow, at the
 same core and address on every chip (the map's "completions" block). TT_METAL_HOST_RDMA_DOMAIN (default 0) names the
@@ -105,8 +104,7 @@ class HostRdmaServices:
         try:
             _write_atomically(path, fabric_rdma_map(handle.chips()))
         except BaseException:
-            # No map, so no client can reach the services: stop them rather than leave them running. Stopping is
-            # collective over the mesh's ranks, like starting.
+            # No map, so no client can reach the services: stop them rather than leave them running.
             handle.stop()
             raise
         self._handle = handle

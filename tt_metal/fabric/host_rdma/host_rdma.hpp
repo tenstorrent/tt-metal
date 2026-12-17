@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -26,6 +27,7 @@ class Cluster;
 }
 
 namespace tt::tt_metal {
+class IDevice;
 class MetalContext;
 namespace distributed {
 class CoreWriter;
@@ -45,16 +47,19 @@ enum class ServiceCore { Tensix, Dram };
 // The running service kernel, as launched on either kind of core.
 struct ServiceKernel;
 
-// Launches the service on one core of a chip and opens its channels; owns that core's L1 from the unreserved base.
-// Posting goes through a HostRdmaClient, its own (write, drain) or one another process attaches with info().
-// One per chip; not thread safe.
+// The service on one core of a chip, with its channels; owns that core's L1 from the unreserved base. Posting goes
+// through a HostRdmaClient, its own (write, drain) or one another process attaches with info(). Not thread safe.
 class HostRdmaService : public std::enable_shared_from_this<HostRdmaService> {
 public:
-    static std::shared_ptr<HostRdmaService> create(
-        std::shared_ptr<tt_metal::distributed::MeshDevice> mesh_device,
-        tt_metal::CoreCoord logical_core,
+    // Launches the service on every chip of `mesh_device` this process holds, one per chip, keyed by chip. On a DRAM
+    // core it takes the first one metal takes whose NIU is in stream mode on the NoC the fabric routers credit the
+    // service on (see TT_METAL_DRAM_KERNEL_SEATS); on Tensix, `tensix_core`. Make no other collective call on the mesh
+    // while they run: none is needed, as each launches on its own chip.
+    static std::map<ChipId, std::shared_ptr<HostRdmaService>> create(
+        const std::shared_ptr<tt_metal::distributed::MeshDevice>& mesh_device,
         ServiceCore core = ServiceCore::Dram,
-        DomainId domain = 0);
+        DomainId domain = 0,
+        tt_metal::CoreCoord tensix_core = {0, 0});
     // Does not wait for posted requests: drain() first.
     ~HostRdmaService() noexcept;
 
@@ -99,6 +104,7 @@ private:
 
     HostRdmaService(
         std::shared_ptr<tt_metal::distributed::MeshDevice> mesh_device,
+        tt_metal::IDevice* device,
         tt_metal::CoreCoord logical_core,
         ServiceCore core,
         DomainId domain);
@@ -112,7 +118,9 @@ private:
     uint32_t read_word(uint32_t addr) const;
     void publish_word(uint32_t addr, uint32_t value);
 
+    // The mesh the service was launched from, and the chip of it the service runs on.
     std::shared_ptr<tt_metal::distributed::MeshDevice> mesh_device_;
+    tt_metal::IDevice* device_ = nullptr;
     tt::tt_metal::MetalContext& context_;
     std::unique_ptr<tt_metal::distributed::CoreWriter> writer_;
     const tt::Cluster& cluster_;

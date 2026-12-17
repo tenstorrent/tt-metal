@@ -100,7 +100,6 @@ public:
 
 private:
     struct Service {
-        std::shared_ptr<tt_metal::distributed::MeshDevice> submesh;
         std::shared_ptr<host_rdma::HostRdmaService> service;
     };
 

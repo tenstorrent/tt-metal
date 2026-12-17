@@ -49,7 +49,10 @@ namespace {
 namespace sabi = tt::tt_fabric::host_rdma::service_abi;
 
 std::unique_ptr<tt_metal::distributed::MeshWorkload> launch_on_tensix(
-    tt_metal::distributed::MeshDevice& mesh_device, tt_metal::CoreCoord logical_core, uint32_t layout_addr) {
+    tt_metal::distributed::MeshDevice& mesh_device,
+    tt_metal::IDevice& device,
+    tt_metal::CoreCoord logical_core,
+    uint32_t layout_addr) {
     tt_metal::Program program = tt_metal::CreateProgram();
     const auto kernel = tt_metal::CreateKernel(
         program,
@@ -59,13 +62,15 @@ std::unique_ptr<tt_metal::distributed::MeshWorkload> launch_on_tensix(
             .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
     tt_metal::SetRuntimeArgs(program, kernel, logical_core, {layout_addr});
     auto workload = std::make_unique<tt_metal::distributed::MeshWorkload>();
-    workload->add_program(tt_metal::distributed::MeshCoordinateRange(mesh_device.shape()), std::move(program));
+    const tt_metal::distributed::MeshCoordinate coord = mesh_device.get_view().find_device(device.id());
+    workload->add_program(tt_metal::distributed::MeshCoordinateRange(coord, coord), std::move(program));
     tt_metal::distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(0), *workload, /*blocking=*/false);
     return workload;
 }
 
 std::unique_ptr<tt_metal::Program> launch_on_dram(
     tt_metal::distributed::MeshDevice& mesh_device,
+    tt_metal::IDevice& device,
     tt_metal::CoreCoord logical_core,
     tt_metal::NOC noc,
     uint32_t layout_addr) {
@@ -80,15 +85,15 @@ std::unique_ptr<tt_metal::Program> launch_on_dram(
             .defines = mesh_device.impl().metal_context().get_control_plane().get_fabric_kernel_defines(),
             .opt_level = tt_metal::KernelBuildOptLevel::O2});
     tt_metal::SetRuntimeArgs(*program, kernel, logical_core, {layout_addr});
-    auto* device = mesh_device.get_devices().front();
-    program->impl().compile(device, /*force_slow_dispatch=*/true);
-    tt_metal::slow_dispatch::WriteRuntimeArgsToDevice(*device, *program, /*force_slow_dispatch=*/true);
-    tt_metal::slow_dispatch::LaunchProgramAsync(*device, *program, /*force_slow_dispatch=*/true);
+    program->impl().compile(&device, /*force_slow_dispatch=*/true);
+    tt_metal::slow_dispatch::WriteRuntimeArgsToDevice(device, *program, /*force_slow_dispatch=*/true);
+    tt_metal::slow_dispatch::LaunchProgramAsync(device, *program, /*force_slow_dispatch=*/true);
     return program;
 }
 
 std::unique_ptr<ServiceKernel> launch_service_kernel(
     tt_metal::distributed::MeshDevice& mesh_device,
+    tt_metal::IDevice& device,
     tt_metal::CoreCoord logical_core,
     ServiceCore core,
     tt_metal::NOC dram_noc,
@@ -96,20 +101,41 @@ std::unique_ptr<ServiceKernel> launch_service_kernel(
     auto kernel = std::make_unique<ServiceKernel>();
     kernel->core = core;
     if (core == ServiceCore::Dram) {
-        kernel->program = launch_on_dram(mesh_device, logical_core, dram_noc, layout_addr);
+        kernel->program = launch_on_dram(mesh_device, device, logical_core, dram_noc, layout_addr);
     } else {
-        kernel->workload = launch_on_tensix(mesh_device, logical_core, layout_addr);
+        kernel->workload = launch_on_tensix(mesh_device, device, logical_core, layout_addr);
     }
     return kernel;
 }
 
 // Waits for the service kernel to exit. The caller has told it to terminate.
-void finish_service_kernel(tt_metal::distributed::MeshDevice& mesh_device, const ServiceKernel& kernel) {
+void finish_service_kernel(
+    tt_metal::distributed::MeshDevice& mesh_device, tt_metal::IDevice& device, const ServiceKernel& kernel) {
     if (kernel.core == ServiceCore::Dram) {
-        tt_metal::slow_dispatch::WaitProgramDone(*mesh_device.get_devices().front(), *kernel.program);
+        tt_metal::slow_dispatch::WaitProgramDone(device, *kernel.program);
     } else {
         tt_metal::distributed::Finish(mesh_device.mesh_command_queue(0));
     }
+}
+
+// The first DRAM core metal takes on `chip` whose NIU is in stream mode on the NoC the fabric routers credit the
+// service on. Under TT_METAL_DRAM_KERNEL_SEATS, metal takes only the seats that names.
+tt_metal::CoreCoord dram_service_core(tt::tt_metal::MetalContext& context, ChipId chip) {
+    const auto& soc_desc = context.get_cluster().get_soc_desc(chip);
+    const auto& router_config =
+        context.get_control_plane().get_fabric_context().get_builder_context().get_fabric_router_config();
+    const uint32_t credit_noc = router_config.requires_forced_assignment_to_noc1() ? 1 : 0;
+    for (const tt_metal::CoreCoord& logical : soc_desc.get_metal_dram_cores(tt::CoordSystem::LOGICAL)) {
+        const uint8_t noc2axi_nius =
+            soc_desc.get_dram_endpoint_noc_mask(soc_desc.get_physical_dram_core_from_logical(logical));
+        if (((noc2axi_nius >> credit_noc) & 1u) == 0) {
+            return logical;
+        }
+    }
+    TT_THROW(
+        "Chip {} has no DRAM core for the host_rdma service on NOC{} (see TT_METAL_DRAM_KERNEL_SEATS)",
+        chip,
+        credit_noc);
 }
 
 std::vector<tt_metal::CoreCoord> dram_cores(const tt::Cluster& cluster, ChipId chip) {
@@ -166,28 +192,38 @@ private:
 
 }  // namespace
 
-std::shared_ptr<HostRdmaService> HostRdmaService::create(
-    std::shared_ptr<tt_metal::distributed::MeshDevice> mesh_device,
-    tt_metal::CoreCoord logical_core,
+std::map<ChipId, std::shared_ptr<HostRdmaService>> HostRdmaService::create(
+    const std::shared_ptr<tt_metal::distributed::MeshDevice>& mesh_device,
     ServiceCore core,
-    DomainId domain) {
+    DomainId domain,
+    tt_metal::CoreCoord tensix_core) {
     TT_FATAL(mesh_device != nullptr, "The host_rdma service needs a mesh device");
-    return std::shared_ptr<HostRdmaService>(new HostRdmaService(std::move(mesh_device), logical_core, core, domain));
+    tt::tt_metal::MetalContext& context = mesh_device->impl().metal_context();
+    std::map<ChipId, std::shared_ptr<HostRdmaService>> services;
+    for (tt_metal::IDevice* device : mesh_device->get_devices()) {
+        const tt_metal::CoreCoord logical_core =
+            core == ServiceCore::Dram ? dram_service_core(context, device->id()) : tensix_core;
+        services.emplace(
+            device->id(),
+            std::shared_ptr<HostRdmaService>(new HostRdmaService(mesh_device, device, logical_core, core, domain)));
+    }
+    return services;
 }
 
 HostRdmaService::HostRdmaService(
     std::shared_ptr<tt_metal::distributed::MeshDevice> mesh_device,
+    tt_metal::IDevice* device,
     tt_metal::CoreCoord logical_core,
     ServiceCore core,
     DomainId domain) :
     mesh_device_(std::move(mesh_device)),
+    device_(device),
     context_(mesh_device_->impl().metal_context()),
     cluster_(context_.get_cluster()),
+    chip_(device_->id()),
     core_(core) {
     const auto& hal = context_.hal();
     const auto& fabric_context = context_.get_control_plane().get_fabric_context();
-    TT_FATAL(mesh_device_->get_devices().size() == 1, "The host_rdma service runs on a unit mesh (one chip)");
-    chip_ = mesh_device_->get_devices().front()->id();
     node_ = context_.get_control_plane().get_fabric_node_id_from_physical_chip_id(chip_);
     const bool on_dram = core_ == ServiceCore::Dram;
     const auto hal_core =
@@ -199,7 +235,7 @@ HostRdmaService::HostRdmaService(
         TT_FATAL(
             hal.has_programmable_core_type(hal_core),
             "The host_rdma service on a DRAM core needs DRAM programmable cores");
-        virtual_core_ = mesh_device_->virtual_core_from_logical_core(logical_core, CoreType::DRAM);
+        virtual_core_ = device_->virtual_core_from_logical_core(logical_core, CoreType::DRAM);
         // Metal runs firmware on, and holds the seat of, only the DRAM cores it takes.
         const auto metal_cores = cluster_.get_soc_desc(chip_).get_metal_dram_cores(tt::CoordSystem::TRANSLATED);
         TT_FATAL(
@@ -219,7 +255,7 @@ HostRdmaService::HostRdmaService(
             chip_,
             static_cast<uint32_t>(dram_noc));
     } else {
-        virtual_core_ = mesh_device_->worker_core_from_logical_core(logical_core);
+        virtual_core_ = device_->worker_core_from_logical_core(logical_core);
     }
     l1_noc_offset_ = hal.get_l1_noc_offset(hal_core);
 
@@ -267,7 +303,7 @@ HostRdmaService::HostRdmaService(
     layout->header.staging_addr = staging_addr;
     layout->header.staging_bytes = staging_bytes_;
     if (on_dram) {
-        const auto routing_table_source = mesh_device_->worker_core_from_logical_core(tt_metal::CoreCoord{0, 0});
+        const auto routing_table_source = device_->worker_core_from_logical_core(tt_metal::CoreCoord{0, 0});
         layout->header.routing_table_addr = routing_table_addr;
         layout->header.routing_table_src_x = static_cast<uint32_t>(routing_table_source.x);
         layout->header.routing_table_src_y = static_cast<uint32_t>(routing_table_source.y);
@@ -278,7 +314,7 @@ HostRdmaService::HostRdmaService(
     tt_driver_atomics::sfence();
     barrier_service_core();
 
-    kernel_ = launch_service_kernel(*mesh_device_, logical_core, core_, dram_noc, layout_addr_);
+    kernel_ = launch_service_kernel(*mesh_device_, *device_, logical_core, core_, dram_noc, layout_addr_);
     client_ = std::make_unique<HostRdmaClient>(
         std::make_unique<OwnerServiceL1>(*writer_, cluster_, chip_, virtual_core_, l1_noc_offset_), info);
 }
@@ -294,7 +330,7 @@ void HostRdmaService::barrier_service_core() const {
 HostRdmaService::~HostRdmaService() noexcept {
     try {
         publish_word(layout_addr_ + offsetof(sabi::Header, terminate), 1);
-        finish_service_kernel(*mesh_device_, *kernel_);
+        finish_service_kernel(*mesh_device_, *device_, *kernel_);
     } catch (const std::exception& e) {
         log_warning(tt::LogFabric, "host_rdma: stopping the service on chip {} failed: {}", chip_, e.what());
     } catch (...) {

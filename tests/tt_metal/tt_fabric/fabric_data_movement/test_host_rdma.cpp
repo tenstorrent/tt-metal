@@ -108,32 +108,14 @@ protected:
         return router_config.requires_forced_assignment_to_noc1() ? 1 : 0;
     }
 
-    // The first DRAM core metal takes on `chip` whose NIU is in stream mode on the NoC the fabric routers credit the
-    // service on. Under TT_METAL_DRAM_KERNEL_SEATS, metal takes only the seats that names.
-    tt::tt_metal::CoreCoord service_core(const Chip& chip) {
-        auto& context = tt::tt_metal::MetalContext::instance();
-        const auto& soc_desc = context.get_cluster().get_soc_desc(chip.chip);
-        const uint32_t credit_noc = service_noc();
-        for (const tt::tt_metal::CoreCoord& logical : soc_desc.get_metal_dram_cores(tt::CoordSystem::LOGICAL)) {
-            const uint8_t noc2axi_nius =
-                soc_desc.get_dram_endpoint_noc_mask(soc_desc.get_physical_dram_core_from_logical(logical));
-            if (((noc2axi_nius >> credit_noc) & 1u) == 0) {
-                return logical;
-            }
-        }
-        TT_THROW("Chip {} has no DRAM core for the host_rdma service on NOC{}", chip.chip, credit_noc);
-    }
-
     tt::tt_fabric::host_rdma::HostRdmaService& service(const Chip& chip) {
         auto it = services_.find(chip.chip);
         if (it == services_.end()) {
+            // The fixture's mesh for the chip holds only that chip, so this starts one service.
             it = services_
                      .emplace(
                          chip.chip,
-                         tt::tt_fabric::host_rdma::HostRdmaService::create(
-                             devices_map_.at(chip.chip),
-                             service_core(chip),
-                             tt::tt_fabric::host_rdma::ServiceCore::Dram))
+                         tt::tt_fabric::host_rdma::HostRdmaService::create(devices_map_.at(chip.chip)).at(chip.chip))
                      .first;
         }
         return *it->second;

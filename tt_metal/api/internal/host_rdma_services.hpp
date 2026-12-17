@@ -71,9 +71,8 @@ struct HostRdmaChipService {
 // Tensix core and no Tensix L1 from the model.
 //
 // Start it after the mesh opens and before the model allocates; stop it (or destroy it) before the mesh closes, and
-// after every client has stopped posting. Each service runs on a unit submesh of `mesh_device`, and making or closing
-// a submesh is collective over the mesh's ranks: on a mesh several processes drive, every one of them starts and stops
-// its services at the same point. Not thread safe.
+// after every client has stopped posting. Each process starts the services on its own chips, with no collective call
+// on the mesh. Not thread safe.
 class HostRdmaServices {
 public:
     // `domain`: the fabric domain the mesh's chips are in.
