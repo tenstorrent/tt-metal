@@ -267,16 +267,22 @@ def sample_image(name: str) -> str:
     return os.path.join(code_dir(), "assets", name)
 
 
-def ref2vid_inputs(clip: int, n_images: int, square: bool = False) -> tuple[str, dict]:
+def ref2vid_inputs(clip: int, n_images: int, square: bool = False, fits=None) -> tuple[str, dict]:
     """(prompt, images) of a reference-image clip: clip 1 the reference repo's sample 0 (its prompt, its image as
     <Figure 1>), clip 2 its sample 1; with more images the other sample (and repeats) as <Figure 2>, ... named in the
     prompt. Both samples are 16:9: every image gives the same latent size at either ref_image_type. `square`: 896 x 896
-    crops instead (PIL images; each image another crop position), the largest "original" reference image."""
+    crops instead (PIL images; each image another crop position), the largest "original" reference image. `fits`
+    (prompt -> bool): the sample prompt's last lines dropped until the prompt fits."""
     names = ["sample_000", "sample_001"] if clip == 1 else ["sample_001", "sample_000"]
-    prompt = sample_prompt(f"{names[0]}.txt")
+    lines = sample_prompt(f"{names[0]}.txt").splitlines()
+    suffix = ""
     if n_images > 1:
         others = ", ".join(f"<Figure {i}>" for i in range(2, n_images + 1))
-        prompt += f" The scene also shows the characters and places of {others}."
+        suffix = f" The scene also shows the characters and places of {others}."
+    prompt = "\n".join(lines) + suffix
+    while fits is not None and not fits(prompt) and len(lines) > 1:
+        lines = lines[:-1]
+        prompt = "\n".join(lines).rstrip() + suffix
     paths = [sample_image(f"{names[i % 2]}.jpeg") for i in range(n_images)]
     if square:
         crops = []

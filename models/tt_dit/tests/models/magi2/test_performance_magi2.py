@@ -25,6 +25,7 @@ from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SI
 from models.tt_dit.models.transformers.magi2 import transformer_magi2 as tm
 from models.tt_dit.models.transformers.magi2.ops_magi2 import release_pool
 from models.tt_dit.models.transformers.magi2.transformer_magi2 import PreviewSequencePair
+from models.tt_dit.pipelines.magi2.conditioning_magi2 import ensure_figure_tokens, normalize_prompt
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Config, Magi2Pipeline
 from models.tt_dit.tests.models.magi2.common import FULL_SIZE, checkpoint_dir
 from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
@@ -242,6 +243,7 @@ def test_pipeline_full_size(mesh_device, low_precision, tmp_path):
 # refmax: the supported maximum of 896 x 896 "original" images (the most tokens per image): 4 fit the preview at full
 # size with every model resident, 5 do not (test_ref_image_capacity, job 288199); Magi2Config.ref_max_tokens.
 REFMAX_IMAGES = 4
+MAX_REFINED_TEXT = 2048  # prompt tokens the refiner fits after the preview (more: 512-row K chunks, out of DRAM)
 FULL_MODES = {"t2v": 0, "i2v": 1, "ref2vid": 2, "ref4": 4, "refmax": REFMAX_IMAGES}
 FULL_CONFIGS = [
     (mode, kind, precision, refine)
@@ -325,7 +327,15 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
     results_path = os.path.join(os.environ.get("MAGI2_OUTPUT") or str(tmp_path), "results.jsonl")
     failures, clip_timings = [], {}
     if n_images:
-        prompt, images = ref2vid_inputs(1, n_images, square=mode == "refmax")
+        # prompts of at most MAX_REFINED_TEXT tokens (with the reference hint): the refiner does not fit longer ones
+        # after the preview (512-row K chunks); the sample prompt's last lines are dropped to fit
+        def fits(p):
+            n = pipe._tokenizer()([normalize_prompt(ensure_figure_tokens(p))])["input_ids"][0]
+            return len(n) <= MAX_REFINED_TEXT
+
+        prompt, images = ref2vid_inputs(1, n_images, square=mode == "refmax", fits=fits)
+        logger.info(f"prompt: {len(pipe._tokenizer()([normalize_prompt(ensure_figure_tokens(prompt))])['input_ids'][0])} "
+                    f"tokens with the hint")  # fmt: skip
     else:
         prompt, images = PROMPT, None
     for clip in (1, 2):
