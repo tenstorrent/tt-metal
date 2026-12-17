@@ -330,6 +330,16 @@ Mode1DProgram build_1d_program(
         in0_s_ct[2] = ibw * Mt;
         in0_s_ct[3] = Mt;
     }
+    // NAT5 in0_column_offset: a is [.., M, ktf tiles]: tile (m, k) is page m ktf + koff + k (the tt sender's row stride,
+    // next row block, batch stride; start tile koff)
+    const uint32_t koff = epi.ktf ? epi.koff : 0;
+    TT_FATAL(!epi.ktf || (!cfg.in0_amm && !tra && koff + Kt <= epi.ktf),
+             "automatmul 1D: in0_column_offset needs the tt in0 sender");
+    if (epi.ktf) {
+        in0_s_ct[1] = epi.ktf;
+        in0_s_ct[3] = Mt * epi.ktf;
+        in0_s_ct[19] = Mt * epi.ktf;
+    }
     const std::vector<uint32_t> in0_r_ct{ibw * Mt, nb, 1, 1, SEM_IN0_S, SEM_IN0_R, 1, 0};
     std::vector<uint32_t> in1_ct{1,      NF,      ibw * NF, pcn,      pcn,       ibw, pcn * ibw, nb,       1,  1,
                                  SEM_IN1_S, SEM_IN1_R, 0,  0,        Kt * NF,   1,   1,         0,        0,  1,
@@ -475,7 +485,7 @@ Mode1DProgram build_1d_program(
     std::map<Core, std::vector<uint32_t>> rt_s, rt_r, rt_1;
     const auto st = noc0({gx - 1, gy - 1}), en = noc0({0, 0});
     const Core msnd = ded ? dsnd : snd;  // the multicasting core
-    rt_s[msnd] = {ded ? 0u : io.a_addr, 0, st[0], st[1], en[0], en[1], Mt, 0};
+    rt_s[msnd] = {ded ? 0u : io.a_addr, koff, st[0], st[1], en[0], en[1], Mt, 0};
     if (!ded) {
         out.io_slots.push_back({0, snd, 0, 0, 0});
     }
@@ -518,7 +528,7 @@ Mode1DProgram build_1d_program(
                                            wpad[5],     wpad[6],  wpad[7], wpad[8]};
             if (!ded && c == snd) {
                 auto& r = rt_s[c];
-                r = {io.a_addr, 0, st[0], st[1], en[0], en[1], Mt, 0};
+                r = {io.a_addr, koff, st[0], st[1], en[0], en[1], Mt, 0};
                 r.insert(r.end(), wa.begin(), wa.end());
                 out.io_slots.push_back({0, c, 8, 2, 0});
             } else {
@@ -695,7 +705,7 @@ Mode1DProgram build_1d_program(
         k.compile_time_args = in0_s_ct;
         k.compile_time_args.push_back(1);  // IN0_DRAM (ct 28)
         std::map<Core, std::vector<uint32_t>> rt_d;
-        rt_d[dsnd] = {io.a_addr, 0, st[0], st[1], en[0], en[1], Mt, 0};
+        rt_d[dsnd] = {io.a_addr, koff, st[0], st[1], en[0], en[1], Mt, 0};
         k.runtime_args = to_rt(rt_d);
         k.defines = {{"IN0_NSLOT", std::to_string(nslot0)}, {"AMM_DED_SEM", std::to_string(ded_sem)}};
         k.named_compile_time_args = {{"cb_in0", 0}};

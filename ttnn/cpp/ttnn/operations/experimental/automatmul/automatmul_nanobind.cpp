@@ -869,14 +869,16 @@ void bind_automatmul(nb::module_& mod) {
         bias: act(a @ W + bias) as ttnn.linear, fused into the kernels (BANDS, GATHER, 2D, 1D; NAT), added by one ttnn
         op after the call otherwise (ROWS, SwiGLU, a full [M, N] bias); transpose_a: read in place (1D / 2D) for an
         interleaved 32x32-tile input of one batch with an interleaved output, else transposed first; sub_device_id: the
-        plan and programs on that sub-device's worker rectangle (NAT-4). A call signature first seen inside a trace
+        plan and programs on that sub-device's worker rectangle (NAT-4); in0_column_offset: a's K columns start at this
+        tile-aligned column of a wider interleaved TILE a (ttnn.linear's argument), read in place by 1D / 2D (NAT5). A call signature first seen inside a trace
         capture raises ValueError (warm it up first: tt-metal cannot load a new program while capturing; USE). The
         plan is cached per weight on whole input tiles (M 33 and M 64 share one), at most PLAN_CACHE_MAX signatures
         per weight (least recently used dropped).)doc",
         &ops::automatmul_matmul, nb::arg("a"), nb::arg("w"), nb::arg("layout"), nb::arg("activation") = nb::none(),
         nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
         nb::arg("plan") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("arg_tables") = true,
-        nb::arg("bias") = nb::none(), nb::arg("transpose_a") = false, nb::arg("sub_device_id") = nb::none());
+        nb::arg("bias") = nb::none(), nb::arg("transpose_a") = false, nb::arg("sub_device_id") = nb::none(),
+        nb::arg("in0_column_offset") = nb::none());
     ttnn::bind_function<"automatmul_mlp_call", "ttnn.experimental.">(
         mod, R"doc(The decode MLP: the fused program with plan="fused", else the split pair (SwiGLU into L1, then down).)doc",
         &ops::automatmul_mlp_call, nb::arg("a"), nb::arg("w_gu"), nb::arg("layout_gu"), nb::arg("w_dn"),

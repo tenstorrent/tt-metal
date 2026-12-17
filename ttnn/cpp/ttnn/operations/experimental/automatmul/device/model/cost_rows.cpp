@@ -62,7 +62,13 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
     e.act = epi.act;
     e.odt = epi.odt;
     e.idt = epi.idt;
+    e.bias = epi.bias;  // NAT5: ROWS fuses a row bias (its CBs count in the shape's L1)
+    e.bdt = epi.bdt;
     const auto sh = rows::shape(w, e, M, cb_room);
+    // NAT5: the fused bias (not with SwiGLU): wdist's sender reads its Nt tiles after the weight and multicasts them as
+    // one more block; every core adds it to its partials after all of K (compute.cpp bias_copy_out)
+    const bool fbias = epi.bias && !hw::is_pair(epi.act);
+    const int64_t bias_tb = hw::dt_tile_bytes(epi.bdt, 32);
     if (!sh) {
         return std::nullopt;
     }
@@ -244,6 +250,23 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
             t_w = std::max(t_w, wl + us(wdist_cycles(ns, kb, NB, double(wb) / double(NB),
                                                      int64_t(r.cores.size()) - 1, span, in_l1) + w_x));
         }
+        // NAT5: the bias block after the weight (wdist.cpp AMM_BIAS): Nt page reads (the first response's latency + a
+        // page issue each, as the activation pages; FAB: <= 1 KiB pieces under the fabric bit), then its multicast (the
+        // flits + MC_FIX + MC_HOP span per packet) and the count word (one flit + MC_FIX + MC_HOP span)
+        double t_wb = t_w;
+        if (fbias) {
+            const double bx = (rd1_split() && rd1_ws() >= 0.0)
+                                  ? double(Nt) * (double(rd1_pieces(double(bias_tb))) - 1.0) * rd1_ws() : 0.0;
+            for (const auto& r : rects) {
+                const XY a = die.ph(r.cores.back()), b = die.ph(r.cores.front());
+                const double span = std::abs((a.first - b.first) + (a.second - b.second));
+                const double bb = double(Nt * bias_tb);
+                const int64_t np = std::max<int64_t>(1, (int64_t(bb) + C::PKT - 1) / C::PKT);
+                t_wb = std::max(t_wb, t_w + us(wlat_cyc.at(r.cores.back()) + double(Nt) * C::C_PG_ISSUE_DRAM + bx +
+                                               bb / 64.0 + double(np) * (C::MC_FIX + C::MC_HOP * span) + 1 +
+                                               C::MC_FIX + C::MC_HOP * span));
+            }
+        }
         const double agg_b = agg;
         std::map<Core, int64_t> burst, tot_b;
         int64_t sburst = 0;
@@ -301,6 +324,16 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
                 t = std::max(std::max(act_end[cc], t_w) + us(cyc) * (double(sh->KCB * kb) / double(Kt)),
                              std::max(t_b, w_first) + us(cyc));
             }
+            if (fbias) {
+                // NAT5: the bias pass after all of K and the bias block (bias_copy_out): the Dst path first packs Dst
+                // to the fp32 partials (C_PACK_ACC per tile); then per tile the copy-out (C_COPY) and the bias tile's
+                // unpack (C_BIAS_UNPACK), + one pass (C_COPY_PASS), as BANDS (cost_bands_sim)
+                const double bc = double(n * Nt) * ((spill ? 0.0 : C::C_PACK_ACC) + (spill ? 0.0 : C::C_COPY) +
+                                                    C::C_BIAS_UNPACK) +
+                                  (spill ? 0.0 : C::C_COPY_PASS);
+                busy += bc;
+                t = std::max(t, t_wb) + us(bc);
+            }
             ends.emplace_back(cc, std::max(t, us(cyc)));
             tot_out += double(n * Nt * 2048) * hw::out_scale(epi.act, epi.odt);
         }
@@ -325,8 +358,9 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
         const double T = C::ROWS_FIXED_US + end;
         RowsDetail d;
         d.busy_cyc = busy;
-        d.dram_bytes = double(in_l1 ? 0 : tot_act) + double(wb) + (out_l1 ? 0.0 : tot_out);
-        d.noc_bytes = double(wb * int64_t(rects.size()) + (in_l1 ? tot_act : 0));
+        const double bias_b = fbias ? double(Nt * bias_tb * int64_t(rects.size())) : 0.0;  // NAT5
+        d.dram_bytes = double(in_l1 ? 0 : tot_act) + double(wb) + (out_l1 ? 0.0 : tot_out) + bias_b;
+        d.noc_bytes = double(wb * int64_t(rects.size()) + (in_l1 ? tot_act : 0)) + bias_b;
         d.act_max = *std::max_element(act_vals.begin(), act_vals.end());
         std::vector<double> sv = act_vals;
         std::sort(sv.begin(), sv.end());

@@ -141,6 +141,9 @@ struct Epilogue {
     // NAT-4: transpose_a: the activation tensor is [K, M]; the 1D / 2D in0 reads swap the tile strides and compute
     // transposes each in0 tile (tt-metal's transpose_tile_block) before the matmul
     bool tra = false;
+    // NAT5: in0_column_offset (ttnn.linear's wider-input read): the activation is [.., M, ktf tiles] and its K columns
+    // start at tile koff (the 1D / 2D tt in0 sender's row stride ktf, start tile + koff); ktf 0: a is [.., M, K]
+    uint32_t koff = 0, ktf = 0;
     bool fp32_out() const { return odt == Dt::FP32; }
 };
 

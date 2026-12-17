@@ -178,7 +178,9 @@ Tensor automatmul_2d(
     const std::optional<Tensor>& output,
     bool arg_tables,
     const std::optional<Tensor>& bias,
-    bool transpose_a) {
+    bool transpose_a,
+    uint32_t koff,
+    uint32_t ktf) {
     namespace prim = ttnn::experimental::prim::automatmul;
     TT_FATAL(!chunks.empty(), "automatmul 2D: no chunks");
     prim::NativeLaunch L;
@@ -190,6 +192,8 @@ Tensor automatmul_2d(
     L.epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
     L.epi.tra = transpose_a;  // NAT-4
+    L.epi.koff = koff;        // NAT5: in0_column_offset
+    L.epi.ktf = ktf;
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
@@ -260,7 +264,9 @@ Tensor automatmul_1d(
     const std::optional<Tensor>& output,
     bool arg_tables,
     const std::optional<Tensor>& bias,
-    bool transpose_a) {
+    bool transpose_a,
+    uint32_t koff,
+    uint32_t ktf) {
     namespace prim = ttnn::experimental::prim::automatmul;
     prim::NativeLaunch L;
     L.config = config;
@@ -272,6 +278,8 @@ Tensor automatmul_1d(
     L.epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     L.epi.act = prim::hw::act_variant(prim::hw::act_key(activation), odt);
     L.epi.tra = transpose_a;  // NAT-4
+    L.epi.koff = koff;        // NAT5: in0_column_offset
+    L.epi.ktf = ktf;
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
@@ -295,10 +303,13 @@ Tensor automatmul_rows(
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
     const std::optional<Tensor>& output,
-    bool arg_tables) {
+    bool arg_tables,
+    const std::optional<Tensor>& bias) {
     namespace prim = ttnn::experimental::prim::automatmul;
     prim::NativeLaunch L;
     L.config = config;
+    L.epi.bias = bias.has_value();  // NAT5: ROWS fuses a row bias
+    L.epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     L.weight = layout;
     L.weight_hash = layout->content_hash();
     L.epi.odt = odt;
@@ -311,7 +322,7 @@ Tensor automatmul_rows(
     Tensor out = output.has_value()
                      ? *output
                      : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, 32, out_buffer), a.device());
-    return ttnn::prim::automatmul_native_launch(a, w, out, L);
+    return ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias);
 }
 
 Tensor automatmul_gather(

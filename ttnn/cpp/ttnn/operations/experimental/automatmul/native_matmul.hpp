@@ -60,7 +60,8 @@ Tensor matmul(
     const std::string& kernel_dir,
     bool arg_tables = true,
     const std::optional<Tensor>& bias = std::nullopt,
-    bool transpose_a = false);  // NAT-4: a is [..., K, M], read transposed by the 1D / 2D programs
+    bool transpose_a = false,  // NAT-4: a is [..., K, M], read transposed by the 1D / 2D programs
+    std::optional<uint32_t> in0_column_offset = std::nullopt);  // NAT5: a's K columns from this one (1D / 2D)
 // NAT: whether the weight's last matmul() fused its bias (BANDS / GATHER: added in the kernels before the activation).
 // false: the call ran without the bias and without the activation; the caller adds both after (matmul_io).
 bool last_bias_fused(const ttnn::experimental::prim::automatmul::WeightLayout& w);
@@ -97,7 +98,8 @@ Tensor matmul_io(
     const std::optional<std::string>& force,
     const std::string& kernel_dir,
     bool arg_tables = true,
-    std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt);
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt,
+    std::optional<uint32_t> in0_column_offset = std::nullopt);  // NAT5: read in place (1D / 2D)
 
 // records the conversions matmul_io ran on the weight's last call (last_info().io)
 void set_last_io(

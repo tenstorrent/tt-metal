@@ -681,8 +681,8 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
     sub_device_id: planned and run on that sub-device's worker rectangle (1D / 2D programs; NAT-4).
     global_cb, prefetcher_pipes: refused (the DRAM prefetcher; tt-metal refuses a worker-sender global CB on Blackhole;
        automatmul reads the weight itself). An empty prefetcher_pipes (ttnn's default) is accepted.
-    in0_column_offset (USE): a's K columns start at this tile-aligned column of a wider interleaved a (ttnn.linear's
-       argument): converted, one ttnn.slice of those columns before the call (last_info io says so).
+    in0_column_offset (USE; NAT5): a's K columns start at this tile-aligned column of a wider interleaved TILE a
+       (ttnn.linear's argument): read in place by the 1D / 2D programs (the tt in0 sender's row stride), no copy.
     fallback (USE, DESIGN.md §2.40): True runs a call automatmul refuses (ValueError / TypeError / NotImplementedError,
        an unknown keyword argument included) as ttnn.linear (with a bias, in0_column_offset, or from amm.linear) or
        ttnn.matmul with the same arguments; last_info then reads {"mode": "ttnn.linear" | "ttnn.matmul", "fallback":
@@ -788,7 +788,6 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
     if not dst_fp32:
         w = w.with_dst(False)
     py_io = []
-    a_in, sliced = a, None
     try:
         act = _act_arg(activation)
         if _is_swiglu(act) and not w.pairs:
@@ -802,18 +801,15 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
             if list(output_tile.tile_shape) != [th, 32]:
                 raise ValueError(f"output_tile {list(output_tile.tile_shape)} unsupported: the output takes the "
                                  f"input's tile height ([{th}, 32])")
-        if in0_column_offset is not None:  # USE: ttnn.linear's wider-input read, converted by one slice
-            off = int(in0_column_offset)
+        coff = None
+        if in0_column_offset is not None:  # NAT5: ttnn.linear's wider-input read, read in place by 1D / 2D
+            coff = int(in0_column_offset)
             mc = a.memory_config()
-            if (transpose_a or off % 32 or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED or
-                    a.layout != ttnn.TILE_LAYOUT or off + w.K > a.shape[-1]):
+            if (transpose_a or coff < 0 or coff % 32 or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED or
+                    a.layout != ttnn.TILE_LAYOUT or coff + w.K > a.padded_shape[-1]):
                 raise ValueError(f"in0_column_offset={in0_column_offset} needs a tile-aligned offset into an "
-                                 f"interleaved TILE input of width >= offset + K ({off} + {w.K}) and no transpose_a "
+                                 f"interleaved TILE input of width >= offset + K ({coff} + {w.K}) and no transpose_a "
                                  "(as ttnn.linear)")
-            shp = list(a.shape)
-            sliced = ttnn.slice(a, [0] * (len(shp) - 1) + [off], shp[:-1] + [off + w.K])
-            a = sliced
-            py_io.append(f"in0_column_offset: a's columns [{off}, {off + w.K}) by ttnn.slice (converted)")
         out_mm = output_tensor if trail is None else None
         if trail is not None:
             py_io.append(f"activation {trail} after the call by ttnn.unary_chain (not fused, as ttnn.linear)")
@@ -821,14 +817,13 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         y = _op().automatmul_matmul(a, w.W, w.layout, activation=act, dtype=dtype, memory_config=memory_config,
                                     output_tensor=out_mm, plan=None if plan is None else str(plan),
                                     kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0", bias=bias,
-                                    transpose_a=bool(transpose_a), sub_device_id=sub_device_id)
+                                    transpose_a=bool(transpose_a), sub_device_id=sub_device_id,
+                                    in0_column_offset=coff)
         if trail is not None:
             z = ttnn.unary_chain(y, [trail], memory_config=y.memory_config(), output_tensor=output_tensor)
             ttnn.deallocate(y)
             y = z
     finally:
-        if sliced is not None:
-            ttnn.deallocate(sliced)
         if raw:
             w.W = w0.W = None  # the cache does not keep the caller's tensor alive
             _note_raw(t_raw, w0)

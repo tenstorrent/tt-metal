@@ -28,6 +28,7 @@ constexpr uint32_t W_SENDERS = 2;
 constexpr uint32_t SEM_AV0 = 3, SEM_AC = 2, SEM_W0 = 8, S_MAX_AST = 4;
 constexpr uint32_t ROWS_N1 = 2;
 constexpr uint32_t cb_in0 = 0, cb_in1 = 1, cb_out = 16, cb_part = 24, cb_recv = 25, cb_cnt = 30;
+constexpr uint32_t cb_bias = 5;  // NAT5: the fused row bias (Nt tiles, every computing core; as BANDS's)
 
 }  // namespace
 
@@ -128,7 +129,10 @@ std::optional<RowsShape> shape(const WeightLayout& w, const Epilogue& epi, uint3
     const bool spill = mr * Nt > 8;
     const uint32_t w_b = Kt * Nt * w.tb;
     const uint32_t out_b = static_cast<uint32_t>(mr * Nt * th * 64 * hw::out_scale(epi.act, epi.odt));
-    const uint32_t part_b = (spill ? mr * Nt : 1) * th * 128;
+    // NAT5: a fused bias adds the partials (every output tile of the core) to the bias row after all of K, as BANDS
+    const bool bias = epi.bias && !hw::is_pair(epi.act);
+    const uint32_t part_b = ((spill || bias) ? mr * Nt : 1) * th * 128;
+    const uint32_t bias_b = bias ? Nt * hw::dt_tile_bytes(epi.bdt, 32) + 16 : 0;  // (+ its count word)
     std::vector<uint32_t> depths{NB};
     for (uint32_t d : {8u, 6u, 4u, 3u}) {
         if (d < NB) {
@@ -145,7 +149,7 @@ std::optional<RowsShape> shape(const WeightLayout& w, const Epilogue& epi, uint3
                 }
             }
         }
-        const uint32_t need = w_b + Da * kb * mr * act_tb + out_b + part_b + NB * 16;
+        const uint32_t need = w_b + Da * kb * mr * act_tb + out_b + part_b + bias_b + NB * 16;
         if (need <= budget) {
             if (Da < NB) {
                 return std::nullopt;  // resident activation only
@@ -212,8 +216,14 @@ RowsProgram build_rows_program(
                         hw::dt_format(epi.odt), otb, th));
     const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7: the partials in the Dst's format
     const uint32_t ptb = hw::part_tile_bytes(th, d32);
-    pd.cbs.push_back(cb((sh.spill ? mr * Nt : 1) * ptb, everyone, cb_part,
+    const bool bias = epi.bias;
+    TT_FATAL(!(bias && pair), "automatmul ROWS: a fused bias needs no SwiGLU");
+    pd.cbs.push_back(cb(((sh.spill || bias) ? mr * Nt : 1) * ptb, everyone, cb_part,
                         d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, ptb, th));
+    if (bias) {  // NAT5: the bias tiles of every output column, distributed with the weight (wdist.cpp AMM_BIAS)
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);
+        pd.cbs.push_back(cb(Nt * btb, everyone, cb_bias, hw::dt_format(epi.bdt), btb, th));
+    }
     pd.cbs.push_back(cb(Kt * Nt * w.tb, everyone, cb_in1, weight_format(w.wdtype), w.tb, std::nullopt));
     auto xy = [&](const Core& c) {
         const auto& v = w.co.at(c);
@@ -305,9 +315,13 @@ RowsProgram build_rows_program(
             a.insert(a.end(), 5, 0);
         }
         a.insert(a.end(), st_args.begin(), st_args.end());
+        if (bias) {
+            a.push_back(snd ? io.bias_addr : 0u);  // NAT5: wdist.cpp runtime arg 7 + 5 NS (the sender reads the bias)
+        }
         w_rt[c] = a;
     }
-    pd.cbs.push_back(cb(NB * 16, everyone, cb_cnt, tt::DataFormat::UInt32, 16, std::nullopt));
+    // (NAT5: one more count word, the bias's, after the NB blocks')
+    pd.cbs.push_back(cb((NB + (bias ? 1 : 0)) * 16, everyone, cb_cnt, tt::DataFormat::UInt32, 16, std::nullopt));
     const std::string kdir = io.kernel_dir;
     auto subset = [](const std::map<Core, std::vector<uint32_t>>& m, const std::set<Core>& cs) {
         KernelDescriptor::RuntimeArgs r;
@@ -323,6 +337,14 @@ RowsProgram build_rows_program(
         k.core_ranges = hw::rects_crs(sorted_cores(p.cores));
         k.compile_time_args = {cb_in1, w.tb, Nt, kb, NB, SEM_W0, static_cast<uint32_t>(strips.size()), cb_cnt,
                                cfg.wdist_ra};
+        if (bias) {  // NAT5: the bias's TensorAccessor (compile args 9..); its pages through the output permutation
+            k.compile_time_args.insert(k.compile_time_args.end(), io.bias_accessor_ct.begin(),
+                                       io.bias_accessor_ct.end());
+            k.defines.emplace_back("AMM_BIAS", std::to_string(cb_bias));
+            if (w.out_perm) {
+                k.defines.emplace_back("AMM_OUT_PERM_WB", std::to_string(w.out_perm));
+            }
+        }
         k.runtime_args = subset(w_rt, p.cores);
         k.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = p.wnoc};
         pd.kernels.push_back(std::move(k));
@@ -358,7 +380,7 @@ RowsProgram build_rows_program(
     if (d32) {
         cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
     }
-    if (epi.fp32_out()) {
+    if (epi.fp32_out() && !bias) {  // (a fused bias unpacks the partials to SrcA for the add, as BANDS)
         cc.unpack_to_dest_mode[cb_part] = UnpackToDestMode::UnpackToDestFp32;
     }
     for (const auto& [n, cs] : groups) {
@@ -391,6 +413,9 @@ RowsProgram build_rows_program(
         k.defines = w.tr_tiles() ? hw::Defines{{"AMM_IN1_TR", "1"}} : hw::fast_mm_defines(th);
         const auto ad = hw::act_defines(epi.act, 0);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
+        if (bias) {
+            k.defines.emplace_back("AMM_BIAS", std::to_string(cb_bias));
+        }
         for (const auto& c : cs) {
             k.runtime_args.emplace_back(CoreCoord{c.first, c.second}, std::vector<uint32_t>{1, 0, 0, 0});
         }
@@ -411,6 +436,9 @@ RowsProgram build_rows_program(
             out.io_slots.push_back(IoSlot{static_cast<uint32_t>(parts.size() + pi), c, 2, 2, 0});
             for (uint32_t s = 0; s < strips.size(); ++s) {
                 out.io_slots.push_back(IoSlot{pi, c, 7 + 5 * s + 1, 1, strips[s].off_tiles * w.tb});
+            }
+            if (bias && senders.at(side_of.at(c)) == c) {  // NAT5: the sender's bias address (io 3)
+                out.io_slots.push_back(IoSlot{pi, c, static_cast<uint32_t>(7 + 5 * strips.size()), 3, 0});
             }
         }
     }

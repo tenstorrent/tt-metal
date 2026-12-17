@@ -112,7 +112,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             kw.ocb = uint32_t(2048 * osc);
         }
         kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
-        kw.tt_only = tt_only;
+        kw.tt_only = tt_only || epi_.coff;  // NAT5: in0_column_offset: the tt in0 sender's row stride
         kw.bias = epi_.bias && !hw::is_pair(epi_.act);  // NAT: 2D fuses a bias
         kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32);
         kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
@@ -241,18 +241,18 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
             out.push_back(*p1);
         }
     }
-    if ((!th || *th == 32) && !(w_.il || epi_.tra || w_.subdev)) {  // (NAT-4: not with transpose_a / a sub-device)
+    if ((!th || *th == 32) && !(w_.il || epi_.tra || epi_.coff || w_.subdev)) {  // (NAT-4: not with transpose_a / a sub-device)
         auto pr = rows(M, in_l1, out_l1);
         if (pr) {
             out.push_back(*pr);
         }
     }
     // bias_add_us: the separate add priced as a conversion of the output's bytes; assumed [A] (DESIGN §2.24 NAT).
-    if (epi_.bias) {  // NAT: ROWS adds a bias after the call (BANDS / GATHER / 2D / 1D fuse it; not with SwiGLU)
+    if (epi_.bias) {  // NAT: every family fuses a row bias (NAT5: ROWS too) except with SwiGLU, where it is added after
         const uint32_t out_N = hw::is_pair(epi_.act) ? w_.n_half : w_.N;
         const bool fuses = !hw::is_pair(epi_.act);
         for (auto& p : out) {
-            if (!((p.mode == "2D" || p.mode == "1D") && fuses)) {
+            if (!((p.mode == "2D" || p.mode == "1D" || p.mode == "ROWS") && fuses)) {
                 p.t_us += bias_add_us(M, out_N, epi_.odt);
             }
         }
@@ -267,10 +267,10 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     const bool fnone = std::holds_alternative<std::monostate>(force);
     // NAT: a weight read tile by tile (w.il: interleaved with ceil(N / 32) % 8 != 0, or [N, K]) has no strips: 1D / 2D.
     // NAT-4: so do transpose_a (the tt in0 sender's swapped strides) and a sub-device (no bank-anchored placement)
-    const bool tiles_only = w_.il || epi_.tra || w_.subdev;
+    const bool tiles_only = w_.il || epi_.tra || epi_.coff || w_.subdev;  // (NAT5: in0_column_offset: 1D / 2D)
     if (tiles_only && (fP || (fs && *fs != "1D" && *fs != "2D"))) {
         throw std::invalid_argument(w_.il ? "this weight is read tile by tile in place (1D / 2D plans only)"
-                                          : "transpose_a / a sub-device: 1D / 2D plans only");
+                                          : "transpose_a / in0_column_offset / a sub-device: 1D / 2D plans only");
     }
     if (tiles_only && th && *th != 32) {
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");

@@ -246,6 +246,10 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
     if (L.fabric) {
         combine(h, 0xFAB1ULL);
     }
+    // NAT5: in0_column_offset's window (none adds nothing: the default key is unchanged)
+    if (L.epi.ktf) {
+        combine(h, (uint64_t(L.epi.koff) << 32) | L.epi.ktf);
+    }
     if (L.epi.act.has_value()) {
         combine(h, std::hash<std::string>{}(L.epi.act->op));
         combine(h, L.epi.act->p0);

@@ -3766,7 +3766,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     kw.l1b = w.l1_banks;     // NAT-4
     kw.l1shr = w.l1_shr;
     kw.l1shc = w.l1_shc;
-    if (kw.tra) {
+    if (kw.tra || epi.coff) {  // (NAT5: in0_column_offset: the tt in0 sender's row stride)
         kw.in0s = {false};
     }
     const double osc = hw::out_scale(epi.act, epi.odt);

@@ -413,6 +413,16 @@ Mm2dProgram build_mm2d_program(
         in0_s_ct[2] = ibw * MtF;
         in0_s_ct[3] = pcm;
     }
+    // NAT5 in0_column_offset: a is [.., M, ktf tiles]: tile (m, k) is page m ktf + koff + k (the tt sender's row stride,
+    // next row block, batch stride; the start tile below)
+    const uint32_t ktf = epi.ktf ? epi.ktf : Kt, koff = epi.ktf ? epi.koff : 0;
+    TT_FATAL(!epi.ktf || (!c.in0_amm && !io.in_sharded && !tra && koff + Kt <= ktf),
+             "automatmul 2D: in0_column_offset needs the tt in0 sender on an interleaved input");
+    if (epi.ktf) {
+        in0_s_ct[1] = ktf;
+        in0_s_ct[3] = pcm * ktf;
+        in0_s_ct[19] = Mt * ktf;
+    }
     std::vector<uint32_t> in0_s_ct_full = in0_s_ct;
     in0_s_ct_full.insert(in0_s_ct_full.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
     in0_s_ct_full.insert(in0_s_ct_full.end(), {0, 0, 0});
@@ -583,7 +593,7 @@ Mm2dProgram build_mm2d_program(
                 const auto st = tr ? noc0(y, std::min<int64_t>(1, xe)) : noc0(xe, y);
                 const auto en = tr ? noc0(y, xe) : noc0(std::min<int64_t>(1, xe), y);
                 slots.push_back({"in0_s", pc, 0, 0, 0});
-                rt_in0_s[pc] = {io.a_addr, (mt0 + nob * pcm * y) * (tra ? 1 : Kt), st[0], st[1], en[0], en[1],
+                rt_in0_s[pc] = {io.a_addr, (mt0 + nob * pcm * y) * (tra ? 1 : ktf) + koff, st[0], st[1], en[0], en[1],
                                 y == ye ? rows_last : nob * pcm, 0};
             } else {
                 const Core sp = P(sx, y);
