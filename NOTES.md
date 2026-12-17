@@ -78,3 +78,16 @@ Next (at the wake):
 2. Checks: read run 8397's checks2065.log / .rc; rerun `ttp checks --target origin/ltx-rt` if it died.
 3. `ttp note "ROWS ..."` (full), land (`-land` branch at 11f4a10239ba in a nested worktree, `ttp push --detach`),
    `ttp note "landed: ..."`, final result.json with the chat message.
+
+## State 07:45 PST (run 8406)
+
+- All device work is done on head 11f4a10239ba: jobs 416 (st), 419 (se), 421 (bt), 423 (be), each exit 0, box hours booked
+  by the submit script. Rows: `$Q/out/rows-se.txt`, `measures-{st,se}.jsonl`, `bg-{st,se}.jsonl`, `bgrows-se.txt`,
+  `b10rows-bt.txt`, `b10rows-be.txt` (`b10rows2065.py <bt|be> [--json]`; after2065.sh called it without the phase, so
+  `b10rows.txt` there is a traceback: ignore it).
+- Key cost: text +0.17 s a clip (1.400 -> 1.419 s a forward), first + last +1.27 s (1.524 -> 1.691): the exact front rows
+  are 910 on text and 5,114 on first + last.
+- Full ROWS note sent 07:42 PST (text in run 8406's `rows-note.txt`).
+- Checks passed on 4429b7ddc1c6 (run 8397's checks.json); ponytail pass on 11f4a10239ba (run 8397's ponytail.json).
+- Next: land branch `ttp/t2065-hyperflow-under-sol-a-request-key-for-th-land` at 11f4a10239ba (its parent is the ltx-rt
+  tip 0f426385c2fe) in `tmp/land`, `ttp push --detach` there, `ttp note "landed: ..."`, result.json with the chat message.
