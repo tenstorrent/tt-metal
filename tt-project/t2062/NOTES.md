@@ -126,24 +126,21 @@ drive2062.py (cells, single clips), b10_2062.py (10 at once), run2062-box.sh (th
   yyz2-c21u08) and the words reader (faster-whisper on yyz2-c31u02) have no route: say so on the rows.
 - Box-hours: the chain books each job itself; job 376 is booked twice (once by the chain, once by hand in run 8367).
 
+## State added 04:10 PST 12-17 (run 8375: task finished)
+- j3 = blx04 broker job 381, 03:48:57-03:52:58 PST, exit 0: fast 3 + 1 at once again 6.861 s (j2: 6.860 s), 3 + 1 by
+  key at once 6.877 s. Chain c3 ended rc 0. Box-hours: jobs 380 and 381 booked once by the chain; job 376 is booked
+  twice (303 s each: the chain's line and a by-hand line of run 8367).
+- Reads on the project host (localreads2062.sh, 03:53-03:58 PST, after j3): rows, flicker and judge lines of e41, e51,
+  e31cs, fast31a in /home/smarton/fasth3/data/t2062/read/<arm>/; all lines side by side in read/lines-j1.txt.
+  e31cs clips are byte-equal to fast31a's (sha256), so their rows are the same.
+- Invented background per seed read by eye on the stills (8 + 3 has lit lamps on every seed too): in reply-rows.txt.
+- Not read: VBench and the words (yyz2-c21u08 and yyz2-c31u02 do not answer: route down since about 03:10 PST).
+- Second reply to note 66b2e2f9d47efc9b sent 04:08 PST as note 68ebe60af68497df (text: read/reply-note.txt); the full
+  rows text for chat is read/reply-rows.txt (result.json `message`). Receipts filed for o1128 and o1129.
+- Nothing of this task runs or waits on a box.
+
 ## Next step
-0. Reads on j1 now (the local parts): they run 4 threads at nice 19 on cores 16-23 through fasth3-cpu. First look at
-   `tail -n 3 /home/smarton/fasth3/data/t2062/chain.log`: if a job of this task runs on the device, wait for its
-   `out/<job>/done`. 5 + 1 at once is expected near 8.0 s, so if j2 starts while our reads run, say so on its row;
-   j3 times fast 3 + 1 at once again, which shows the effect.
-1. When j1 is done (`/home/smarton/fasth3/data/t2062/out/j1/done`): `python3 tt-project/t2062/gate2062.py
-   /home/smarton/fasth3/data/t2062/out/j1 fast31a e41 e51 e31cs`; pairs first:
-   `bash tt-project/t2062/localpairs2062.sh j1 fast31a e41 e51 e31cs` (12 pairs, 3-4 min: run it detached or two arms a
-   call) into /home/smarton/fasth3/private/t2062/pairs/t2062-<arm>/ (raw clips' sha256 in SHA256-raw-clips.txt there);
-   look at one still of a pair, then `ttp note "FIRST: ..."`.
-2. Reads: `T2062_STAMP="blx04 12-17 0f426385c2fe" AFTER_PARTS=local bash tt-project/t2062/after2062.sh j1 fast31a e41
-   e51 e31cs` (the remote parts need yyz2-c31u02's route; if it stays down those CPU reads go one at a time through
-   harness/bin/fasth3-cpu here; no CPU job on yyz2-d26u08 03:45-08:15 PST). VBench: `fasth3-score --device --list`
-   (exit 75: no scoring route now, say so on the rows). Per seed: does the 8 + 3 clip have the invented background too.
-3. After j2 and j3: batch rows with tt-project/t2021/read2021.py (10 at once, e2e/10), secs2062.py, chip clock and
-   load1 from each run log, box named on each seconds row; run-to-run figure from the two 3 + 1 blocks with the same
-   settings (fast31a, e31cs); reconcile and gap lines (8.0 s target, message id 3131).
-4. Second reply to note 66b2e2f9d47efc9b with the rows, the pairs folder and the result paths; receipts for o1128 and
-   o1129; result.json with `message`, `cells`, `no_push`.
-- A landing of 4 + 1 or 5 + 1 would need REFINE_SOUND_ON rows (4,4,1,"euler") / (5,5,1,"euler") and a colour row or
-  the key MINIMAX_H3_REFINE_COLOR=const (a follow-up, not part of this task).
+None in this task. Follow-ups handed off: (a) VBench device rows and the words rows of j1 once a scoring route answers
+(list /home/smarton/fasth3/data/t2062/score/list-j1.txt, words2062.sh; nothing to yyz2-c21u08 13:00-21:00 PST 12-17);
+(b) if ltx-rt-mac picks 4 + 1 or 5 + 1: REFINE_SOUND_ON rows (4,4,1,"euler") / (5,5,1,"euler") and a colour row (or the
+key MINIMAX_H3_REFINE_COLOR=const) on ltx-rt.
