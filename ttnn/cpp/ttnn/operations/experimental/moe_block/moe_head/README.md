@@ -219,15 +219,9 @@ It prefers the wider layout when both fit, their predicted costs tie, each origi
 packet, both layouts retain X for every pass, and the gather segments and router chunks cover the
 same K tiles. A single chunk on a TP line keeps the smaller step for earlier relays.
 
-On a balanced ring the last activation shard comes from the opposite chip. With row reduce-scatter,
-that same chip needs the first output rows sent over two hops. The gather can finish those rows first
-when the final K segment has two separately signaled steps and each engine row has two tile rows.
-The host rounds the destination up to a whole stripe of links. This schedule requires one row chunk,
-complete stripes and at least one stripe remaining.
-
-The watcher waits for all incoming lanes at each boundary before releasing both step owners. The packet
-count, total increments and per-row K order stay fixed. Padding advances the same counters. Direct transfers
-and intermediate relays keep their original step order.
+The gather uses the same row order for every shard. For each group the watcher waits for all incoming
+lanes, notifies any relaying ports and releases the first K-step owner on each engine row. Padding advances
+the same counters.
 
 The router, gate/up projections and H gather share the row multicast flags. For a reused X slot, each
 receiver reserves buffer space and credits the step owner. The owner waits for the whole row and resets

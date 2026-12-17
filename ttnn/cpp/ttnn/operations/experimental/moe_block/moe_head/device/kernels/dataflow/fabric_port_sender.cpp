@@ -402,19 +402,6 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
                         const bool carries_increment = ++packets_sent == next_release;
                         if (carries_increment) {
                             next_release += packets_per_release;
-                            if constexpr (x_priority_rows) {
-                                // Each link carries one row tile per assigned engine row.
-                                // Keep two increments, now at the ends of the two row ranges.
-                                if (args.entries.part(entry) &&
-                                    packets_sent >= packets_per_chunk - 2 * packets_per_release) {
-                                    constexpr uint32_t prefix_packets =
-                                        2 * (x_priority_rows / gather_links) *
-                                        ((k_step_tiles + tiles_per_packet - 1) / tiles_per_packet);
-                                    next_release = packets_sent == packets_per_chunk - 2 * packets_per_release
-                                                       ? packets_sent + prefix_packets
-                                                       : packets_per_chunk;
-                                }
-                            }
                         }
                         if ((real_row_tiles >> (row_tile - chunk * chunk_row_tiles)) & 1) {
                             const XGatherDestination destination = args.destination_tables.destination(

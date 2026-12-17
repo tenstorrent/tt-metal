@@ -246,11 +246,6 @@ FORCE_INLINE bool x_gather_block_real(uint32_t chunk, uint32_t core, uint32_t bl
 
 // Both port processors walk the same entries. Entry zero is local.
 constexpr uint32_t groups_per_shard = k_steps_per_shard / x_gather_steps;
-constexpr uint32_t x_priority_rows = get_named_compile_time_arg_val(x_gather_names::kXPriorityRows);
-static_assert(
-    !x_priority_rows || (row_chunks == 1 && row_tiles_per_core == 2 && x_gather_steps == 1 && x_segment_steps == 2 &&
-                         groups_per_shard > 2 && x_priority_rows < engine_rows && x_priority_rows % gather_links == 0 &&
-                         engine_rows % gather_links == 0));
 struct XGatherEntries {
     volatile tt_l1_ptr uint32_t* words;
     uint32_t shard(uint32_t entry) const { return words[3 * entry]; }
@@ -266,37 +261,15 @@ template <typename Visit, typename BeforeGroup>
 FORCE_INLINE void x_gather_walk(
     uint32_t chunk, uint32_t shard, uint32_t part, uint32_t link, Visit&& visit, BeforeGroup&& before_group) {
     for (uint32_t group = 0; group < groups_per_shard; ++group) {
-        uint32_t start = chunk * chunk_row_tiles, stop = (chunk + 1) * chunk_row_tiles;
-        uint32_t first_step = group * x_gather_steps, steps = x_gather_steps;
-        if (x_priority_rows && part && group + 2 >= groups_per_shard) {
-            // The last relay brings the opposite chip's shard. Finish both
-            // steps for its output rows before moving on to the other rows.
-            // Wait for both inputs before staging the first range.
-            const uint32_t first = shard * (chunk_row_tiles / tp_size) / row_tiles_per_core * row_tiles_per_core;
-            const uint32_t split = first + x_priority_rows * row_tiles_per_core;
-            if (group + 2 == groups_per_shard) {
-                before_group();
-                before_group();
-                start = first;
-                stop = split;
-            } else {
-                start = split;
-                stop = first + chunk_row_tiles;
-            }
-            first_step = k_steps_per_shard - x_segment_steps;
-            steps = x_segment_steps;
-        } else {
-            before_group();
-        }
-        for (uint32_t index = start; index < stop; ++index) {
-            const uint32_t row_tile = x_priority_rows ? index % chunk_row_tiles : index;
-            const uint32_t chunk_row_tile = row_tile - chunk * chunk_row_tiles;
+        before_group();
+        for (uint32_t chunk_row_tile = 0; chunk_row_tile < chunk_row_tiles; ++chunk_row_tile) {
+            const uint32_t row_tile = chunk * chunk_row_tiles + chunk_row_tile;
             if ((chunk_row_tile / 2) % gather_links != link) {
                 continue;
             }
             if (part == 0 || (chunk_row_tile & 1) == part - 1) {
-                for (uint32_t group_step = 0; group_step < steps; ++group_step) {
-                    const uint32_t step = first_step + group_step;
+                for (uint32_t group_step = 0; group_step < x_gather_steps; ++group_step) {
+                    const uint32_t step = group * x_gather_steps + group_step;
                     for (uint32_t step_tile = 0; step_tile < k_step_tiles; step_tile += tiles_per_packet) {
                         visit(
                             row_tile,

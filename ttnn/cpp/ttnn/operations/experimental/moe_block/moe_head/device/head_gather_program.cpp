@@ -322,22 +322,7 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
     // kernel's only positional ones)
     namespace names = moe_head_named_args;
     const uint32_t num_passes = reduce_scatter.pass_major ? reduce_scatter.num_passes : 1;
-    // A split ring relay brings the opposite shard last. For a row scatter the
-    // opposite chip also owns the first down-projection rows we need to send.
-    // Finish both steps of the last segment on those rows first. Round to a
-    // full link stripe so both directions reach the same row boundary.
-    uint32_t priority_rows = 0;
-    if (reduce_scatter.kind == ReduceScatterKind::RingBalanced && reduce_scatter.scatter == -2 &&
-        sizing.row_tiles_per_core == 2 && sizing.row_chunks == 1 && model.x_segments_per_shard > 1 &&
-        model.x_segment_steps == 2 && model.x_gather_steps() == 1 && sizing.engine_rows % model.gather_links == 0) {
-        const uint32_t rows = head_math::ceil_div(reduce_scatter.block_row_tiles, sizing.row_tiles_per_core);
-        const uint32_t stripe = head_math::ceil_div(rows, model.gather_links) * model.gather_links;
-        if (stripe < sizing.engine_rows) {
-            priority_rows = stripe;
-        }
-    }
     const std::vector<std::pair<const char*, int64_t>> port_named_args = {
-        {names::kXPriorityRows, priority_rows},
         {names::kKStepTiles, sizing.k_step_tiles},
         {names::kRowTilesPerCore, sizing.row_tiles_per_core},
         {names::kKStepsPerShard, model.k_steps_per_shard},
@@ -484,12 +469,8 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         add(rank_stream_args, relays);
         // The first multicast releases the row. All later owners see it
         // before they can read their own steps from this group.
-        // Each of the two final arrivals releases both owners for its own rows.
-        const bool paired = priority_rows && group + 2 >= num_groups;
-        for (uint32_t step = paired ? num_groups - 2 : group; step < (paired ? num_groups : group + 1); ++step) {
-            const uint32_t owner = std::get<0>(sizing.owner(step * group_steps));
-            rank_stream_args.push_back(u32(model.engine_virtual_core(owner, 0).x));
-        }
+        const uint32_t owner = std::get<0>(sizing.owner(group * group_steps));
+        rank_stream_args.push_back(u32(model.engine_virtual_core(owner, 0).x));
     }
     for (XDirection direction : {XDirection::Forward, XDirection::Backward}) {
         const auto& upstream = direction == XDirection::Forward ? gather_ring.previous : gather_ring.next;
@@ -513,11 +494,8 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         add(watcher_args, Args{counter, count});
     }
     // List row coordinates once, then the stream counters and first owner per group.
-    const uint32_t first_row = priority_rows ? (segment_order.back() / model.x_segments_per_shard) *
-                                                   reduce_scatter.block_row_tiles / sizing.row_tiles_per_core
-                                             : 0;
     for (uint32_t row = 0; row < sizing.engine_rows; ++row) {
-        watcher_args.push_back(u32(model.engine_virtual_core(0, (first_row + row) % sizing.engine_rows).y));
+        watcher_args.push_back(u32(model.engine_virtual_core(0, row).y));
     }
     add(watcher_args, rank_stream_args);
     auto watcher = kernel(
@@ -538,7 +516,6 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         define(watcher, "WATCHER_ROUTING_ARGS_OFFSET", integer_literal(watcher_args.size()));
         add(watcher_args, y_keys.size() >= 2 ? y_args(y_keys[1], model.watcher, false) : Args{0u, 0u});
     }
-    named_arg(watcher, names::kXPriorityRows, priority_rows);
     set_runtime_args(watcher, model.watcher, watcher_args);
     const std::optional<uint32_t> live_args_at = skip_padding() ? std::optional<uint32_t>(0) : std::nullopt;
     skip_padding_args(watcher, live_args_at);
