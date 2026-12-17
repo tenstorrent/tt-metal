@@ -33,6 +33,7 @@ set(UNIT_TESTS_DEBUG_TOOLS_SRC
     watcher/test_sanitize_multicast_node_set.cpp
     watcher/test_sanitize_shared_noc.cpp
     watcher/test_pause.cpp
+    watcher/test_quasar_trisc_instrn_cache.cpp
     watcher/test_ringbuf.cpp
     watcher/test_stack_usage.cpp
     watcher/test_waypoint.cpp

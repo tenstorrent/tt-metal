@@ -346,6 +346,24 @@ inline __attribute__((always_inline)) void configure_gathering() {
 #endif
 }
 
+// Turns the TRISC instruction cache off for the kernel about to run. Call at kernel entry: a kernel can turn the
+// cache back on (the LLK runtime-length replay load does). No effect when ENABLE_GATHERING is defined.
+inline __attribute__((always_inline)) void disable_trisc_instrn_cache() {
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_TRISC) && !defined(ENABLE_GATHERING)
+    // AIHWE-8776: the TRISC instruction cache can store a stale bundle after a dropped write and then gives Tensix
+    // the wrong instruction. CSR_CFG bit 18 (cfgDisTriscCache) turns the cache off.
+    asm(R"ASM(
+        .option push
+        fence
+        li   t1, 0x1
+        slli t1, t1, 18
+        csrrs zero, 0x7c0, t1
+        .option pop
+         )ASM" ::
+            : "t1");
+#endif
+}
+
 inline __attribute__((always_inline)) void configure_l1_data_cache() {
 #if defined(ARCH_BLACKHOLE) || (defined(ARCH_QUASAR) && defined(COMPILE_FOR_TRISC))
     // Blackhole's L1 cache can be disabled by setting bit 3 and enabled by clearing it. Grayskull and Wormhole do not
