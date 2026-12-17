@@ -27,7 +27,7 @@ from ttnn.experimental.moe_compute_utils import auto_output_width_shard_dim
 
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
-from models.demos.blackhole.deepseek_v41_flash.tt import host1, hostopt
+from models.demos.blackhole.deepseek_v41_flash.tt import engram_native, host1, hostopt
 from models.demos.blackhole.deepseek_v41_flash.tt import spec2_stageb as S2
 from models.demos.blackhole.deepseek_v41_flash.tt.attention import HEAD_DIM, PAD_HEADS
 from models.demos.blackhole.deepseek_v41_flash.tt.indexer import pos_buckets  # noqa: F401 (re-exported)
@@ -405,9 +405,11 @@ class SpecRunner:
 
     def _fast_rows_l(self, lid):
         fr = self.__dict__.setdefault("_frl", {})
-        if lid not in fr:
-            fr[lid] = hostopt.FastRows(self.m.host_rows, [lid])
-        return fr[lid]
+        # (DSV41_ENGRAM_NATIVE is read per call: the round A/B harness switches it per arm)
+        key = (lid, engram_native.on())
+        if key not in fr:
+            fr[key] = engram_native.rows(self.m.host_rows, [lid])
+        return fr[key]
 
     def _feed_layer(self, lid):
         """Engram rows of layer ``lid`` for the block of the last ``_feed_ctrl`` -> its buffer. The first call of a round runs the n-gram hash (with its
@@ -452,19 +454,24 @@ class SpecRunner:
         t0 = time.perf_counter()
         ttnn.execute_trace(self.md, tids[0], cq_id=0, blocking=False)
         t1 = time.perf_counter()
+        t2 = None
         for lid, tid in zip(self.cut_ids, tids[1:]):
             self._feed_layer(lid)
             ttnn.execute_trace(self.md, tid, cq_id=0, blocking=False)
+            t2 = time.perf_counter() if t2 is None else t2
         st = self.parts_st
         st["n"] += 1
         st["ctrl"] += t1 - t0
         st["rows"] += time.perf_counter() - t1
+        st["cut1"] = st.get("cut1", 0.0) + ((t2 or t1) - t1)
         if st["n"] % 1024 == 0:
+            # cut 1 = part 0 enqueued -> part 1 enqueued (hash + the first Engram layer's rows + upload): on the device's path where it
+            # outlasts part 0 (embedding + layer 0)
             self.log(
                 f"HOST1 split A (k={self.k}, {len(tids)} parts): host under the device per round {1e3 * st['rows'] / st['n']:.2f} ms (hash + rows + uploads), "
-                f"first enqueue {1e3 * st['ctrl'] / st['n']:.3f} ms, over {st['n']} rounds"
+                f"first enqueue {1e3 * st['ctrl'] / st['n']:.3f} ms, first cut {1e3 * st['cut1'] / st['n']:.3f} ms, over {st['n']} rounds"
             )
-            st.update(n=0, ctrl=0.0, rows=0.0)
+            st.update(n=0, ctrl=0.0, rows=0.0, cut1=0.0)
 
     def _capture_parts(self, staged):
         """Captures the generator ``staged`` as consecutive traces, cut at each of its yields -> the list of trace ids."""
@@ -524,14 +531,18 @@ class SpecRunner:
         self._dev_prev = (np.array(ids_h).copy(), cat_h, base.clone(), X.clone())
 
     def _fast_hash(self):
-        if getattr(self, "_fh", None) is None:
-            self._fh = hostopt.FastNgramHash(self.m.host_rows.engram.hash)
-        return self._fh
+        fh = self.__dict__.setdefault("_fhs", {})
+        on = engram_native.on()
+        if on not in fh:
+            fh[on] = engram_native.ngram_hash(self.m.host_rows.engram.hash)
+        return fh[on]
 
     def _fast_rows(self):
-        if getattr(self, "_fr", None) is None:
-            self._fr = hostopt.FastRows(self.m.host_rows, self.m.engram_ids)
-        return self._fr
+        fr = self.__dict__.setdefault("_frs", {})
+        on = engram_native.on()
+        if on not in fr:
+            fr[on] = engram_native.rows(self.m.host_rows, self.m.engram_ids)
+        return fr[on]
 
     def _readback(self, pack=None):
         U, n, rows, cols = self.U, self.n, self.rows, self.cols
