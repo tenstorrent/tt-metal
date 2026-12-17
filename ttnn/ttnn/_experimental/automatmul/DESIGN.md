@@ -11857,8 +11857,8 @@ Branch `tcheda/automatmul-r2d2` (R2D's successor). Tools: `scratchpad/r2d2/` (`h
 r2d1_zones; `zcol.py` / `zrows.py` / `zovl.py` / `ztail.py`: per column / row block timelines, read overlaps, the last
 RISC; `in0hyp.py`: route hypotheses for the in0 shard reads; `dev/r2d2m.sh`: the device check). Device jobs (template
 v2, slot names, reset first, end reset served, host reset on exit rc 0): 290798 (Galaxy a08u20 die 10, tree
-a4d1828ecbd) and 290799 (QB2 p03t06 d0) zone the tt in0 sender (R2D's); 290919 (Galaxy a09u14 die 0) and 290920 (QB2,
-pending at this writing) run every pick the hook set moves, old (default) vs new (`AMM_DEBUG=2D_OWL1=1,2D_NATW=1,
+a4d1828ecbd) and 290799 (QB2 p03t06 d0) zone the tt in0 sender (R2D's); 290919 (Galaxy a09u14 die 0) and 290920 (QB2 p03t06
+d0) run every pick the hook set moves, old (default) vs new (`AMM_DEBUG=2D_OWL1=1,2D_NATW=1,
 2D_RXLAW=1`), plus forced depth / orientation arms, on 5ae5e0daca8.
 
 **The hook set's moves (830 runs, on 5ae5e0daca8 and on 9e26fd386bd with FIT2) and their device verdicts.**
@@ -11878,6 +11878,19 @@ pending at this writing) run every pick the hook set moves, old (default) vs new
   | bs_cm_m256 prep, GATHER (forced) | 29.54 (2D ibw 8) | 32.792 | 1.110 |
   | bs_rm_m1024 prep 4/6/16 (forced) | 85.75 (4/6/8) | 85.908 / 85.924 | 1.002; transposed 81.16 (290798) |
 
+- QB2 290920 (p03t06 d0, a / b; the device's own planner put the new bs_cm_m256 arm on 2D ibw 16, not the harness's
+  GATHER):
+
+  | cell | old | new | new / old |
+  |---|---|---|---|
+  | ws_p512 in place (natw) | 39.254 / 39.257 (1.34 GHz) | 33.903 / 33.930 (1.23) | **0.864** pass |
+  | ws_p512 prep (1x3 pad -> 1x2) | 33.357 / 33.633 | 33.361 / 33.626 | 1.000 tie |
+  | bs_cm_m1024 prep (ibw 8 -> 16) | 60.657 / 60.666 | 58.575 / 58.673 | **0.966** pass |
+  | bs_cm_m256 prep (ibw 8 -> 16) | 21.048 / 21.071 | 22.217 / 22.225 | 1.055 fail |
+  | bs_cm_m256 prep, GATHER (forced) | 21.14 (2D ibw 8) | 23.431 | 1.108 |
+  | bs_rm_m1024 prep 4/6/16 (forced) | 61.366 / 61.378 (4/6/8) | 60.794 / 60.816 | 0.991; transposed 60.97 (290799) |
+  | bs_cm_m1024 4/6/8 vs tr 3/7/16 (forced) | prep 60.69 / in place 59.76 | tr 59.76 / 61.22 | |
+
 - bs_rm_m1024 (290798 Galaxy, 290799 QB2; forced, a / b): Galaxy prep tr 3/7/16 81.168 / 81.157 vs untransposed 4/6/8
   85.755 / 85.757 (+5.7 %), in place 81.445 / 81.471 vs 93.702 / 93.706 (+15.0 %); QB2 prep 60.886 / 61.06 (1.07 GHz) vs
   61.312 / 61.577 (1.12), in place 61.563 / 61.574 vs **64.641 / 64.613 (+5.0 %): QB2's pick today (4/6/8) is the
@@ -11890,7 +11903,7 @@ pending at this writing) run every pick the hook set moves, old (default) vs new
 - **Decision: 2D_NATW, 2D_OWL1 and 2D_RXLAW stay default off.** NATW's move passes on both platforms (QB2 0.815, §2.49;
   Galaxy 0.948 here), but it is reachable only through OWL1's output-link term, and OWL1 brings failing moves that it does
   not cause (its term moves the touched arms toward the device, §2.49): bs_rm_m1024 Galaxy (R2D-1 below), bs_cm_m256 /
-  bs_rm_m256 Galaxy prep (the clock solve, below), QB2 bs_cm_m256 -> GATHER (QB2 verdict in 290920). RXLAW's three
+  bs_rm_m256 Galaxy prep (the clock solve, below), QB2 bs_cm_m256 prep (ibw 16 on the device, +5.5 %). RXLAW's three
   remaining moves all fail (bs_rm_m256 prep, tra_m128 prep on Galaxy; w32 +8.8 % where it still applies): held.
 
 **R2D-1: the untransposed tt in0 senders over a block-sharded input (zones 290798 / 290799, identical in cycles on both
@@ -13975,9 +13988,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **R2D2-3 (§2.56): bs_cm_m256 / bs_rm_m256 Galaxy prep, the depth flip is the clock.** Cycles ordered right (zones), the
   solved clocks 0.887 / 0.964 GHz against 0.932 / 0.980 measured; with OWL1 (or RXLAW) the ibw 16 pick (or GATHER after
   FIT2) measures 1.2-1.7 % (11 %) slower. CAL's activity-to-clock map; OWL1 cannot land before it.
-- **R2D2-4: 290920 (QB2, the hook set's moves + bs_cm_m256 / m1024 depth zones + bs_cm_m1024 u / t + bs_rm_m1024
-  4/6/16) was pending at the end of R2D2.** Fetch `/data/tcheda/ibwx/out_290920` (scripts `scratchpad/r2d2/tab.py`,
-  `zcol.py`, `zin0.py`); then delete `/data/tcheda/dbkx/r2d2_5ae5e0daca8`.
+- **R2D2-4 (§2.56): QB2 bs_cm_m256 prep moves to ibw 16 with OWL1 too (+5.5 %, 290920)**, as on the Galaxy (R2D2-3):
+  its zones (`/data/tcheda/ibwx/out_290920/f_k256`, not analysed yet) next to 290919's.
 
 - **PIN-1 (2026-12-17, §2.47): microsecond latencies with an AICLK mechanism.** L_L1_US, L_PAGE_DRAM(_US), L_PAGE_L1,
   L_RD_IN1, L_WR_US, L_NOC_US, ROWS_FIXED_US, the launch floors (DISP_E / DISP_CB, FLOOR_A / B, OVH_A / B),
