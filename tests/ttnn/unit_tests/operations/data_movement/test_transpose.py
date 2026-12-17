@@ -118,6 +118,26 @@ def test_transpose_hc_integer_pad_value(device, op, dtype, pad_value, expected_p
     assert torch.all(with_padding[:, :, 3:, :] == expected_pad)
 
 
+@pytest.mark.parametrize("dtype", [ttnn.int32, ttnn.uint32], ids=["int32", "uint32"])
+@pytest.mark.parametrize("dims", [(2, 0, 1, 3), (2, 3, 0, 1)], ids=["tile_row_invariant", "tiled_generic"])
+def test_permute_tiled_integer_pad_value(device, dims, dtype):
+    """Permute's own tiled factories (one tile dim moved: MultiCoreTileRowInvariant; both: MultiCoreTiledGeneric) fill
+    integer padding with the numeric pad value."""
+    torch_input = torch.arange(3 * 64 * 32, dtype=torch.int32).reshape(1, 3, 64, 32)
+    input_tensor = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    result = ttnn.permute(input_tensor, dims, pad_value=5.0)
+
+    expected = torch_input.permute(dims).to(torch.int64)
+    assert list(result.shape) == list(expected.shape)
+    with_padding = ttnn.from_device(result).to_torch_with_padded_shape().to(torch.int64)
+    logical = tuple(slice(0, d) for d in expected.shape)
+    assert torch.equal(with_padding[logical], expected)
+    padding = torch.ones(with_padding.shape, dtype=torch.bool)
+    padding[logical] = False
+    assert padding.any() and torch.all(with_padding[padding] == 5)
+
+
 # A specless DRAM-sharded output makes transpose synthesize the shard grid; it must stay on DRAM
 # banks for every sharding kind, else allocation hits a "no DRAM bank" fatal (only block fails pre-fix).
 @pytest.mark.parametrize(
