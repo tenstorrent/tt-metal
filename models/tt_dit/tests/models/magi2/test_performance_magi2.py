@@ -831,21 +831,24 @@ def test_refiner_uncond_layouts(mesh_device):
             pipe.refiner_config.equal_layouts = equal
             pipe.timings = {}
             pipe.refine(latent, txt, null_text, seed=SEED)
+            t = pipe.timings
+            steady = (t["refiner_denoise_s"] - t["refiner_first_step_s"]) / 2
             logger.info(f"UNCOND LAYOUT {n} tokens, equal layouts {equal}: rows {pipe.run_info['refiner_rows']}, K "
-                        f"{pipe.run_info['refiner_k_chunk']}, first step {pipe.timings['refiner_first_step_s']:.2f} s, "
-                        f"{pipe.timings['refiner_s_per_step']:.3f} s/step (3 steps)")  # fmt: skip
+                        f"{pipe.run_info['refiner_k_chunk']}, first step {t['refiner_first_step_s']:.2f} s, steady "
+                        f"{steady:.3f} s/step (steps 2-3)")  # fmt: skip
             log_dram(mesh_device, f"after refine ({n} tokens, equal layouts {equal})")
         # the uncond velocity in its own layout and in the cond's
         tokens = torch.randn(thw[0] * thw[1] * thw[2], cfg.z_dim, generator=gen)
         outs = []
-        with pipe.layout.ccl_manager.transient_ping_pong_buffers():
-            for text_rows in (None, text_slots(n)):
+        for text_rows in (None, text_slots(n)):  # one layout's buffers at a time
+            with pipe.layout.ccl_manager.transient_ping_pong_buffers():
                 seq = model.sequence(thw, null_text.shape[0], text_rows)
                 v = model.velocity(seq, model.prepare_text(seq, null_text), tokens)
                 outs.append(seq.download_video(v, cfg.z_dim))
                 ttnn.deallocate(v)
                 ttnn.synchronize_device(mesh_device)
-                release_pool(pipe.layout.ccl_manager)
+                del seq
+            release_pool(pipe.layout.ccl_manager)
         a, b = outs
         pcc = torch.corrcoef(torch.stack([a.flatten(), b.flatten()]))[0, 1].item()
         logger.info(f"UNCOND LAYOUT {n} tokens: uncond velocity own vs cond layout: PCC {pcc:.7f}, max diff "
