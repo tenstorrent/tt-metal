@@ -11635,6 +11635,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the banks per block, alternating (pcn 14 ibw 4 1 x 2: 50.70 measured, 41.25 priced; Galaxy pcn 3 ibw 4 55.13 vs
   40.40): the door bound per block is max over banks of that block's reads, summed over blocks, not the busiest bank's
   total over blocks. Not landed (door pricing is PLN's; no release pick or accuracy record is at ibw < 8 tile reads).
+  Tried (offline, not landed): BLK-1b's il_starve in place of DBK-1's tail on the [K, N] il read wherever edge (a)
+  holds (the same condition as trb). 1D-il accuracy worsens from +0.031 / 0.102 to +0.072 / 0.155 (33 of 83 records
+  move; il_head m32 at ibw 1 and pcn 42-81 go from -0.00..-0.06 to +0.26..+0.35, il_q27_inproj_m32 3 / 5 from -0.07 to
+  +0.31): with many shallow blocks the starvation regime test fires on every block, which the device does not show.
+  il_starve stays trb-only; DBK-1's replacement for [K, N] needs the run-ahead window measured per regime (zones of
+  il_head at ibw 1 and q27 at ibw 5), not this form.
 - **FIT-3 (2026-12-17, §2.47): the sub-device il read (sub84).** Priced on CH_MED (F) with NAT-4's busiest response
   link (L1W). Part 1 landed: the link counts flits (header included), see §2.47 FIT-3. Open: the remaining ~1 us
   (QB2 -6 %), the Galaxy's +6 % (pcn 2 ibw 8, 13.9 us measured, 14.76 priced; no Galaxy zones), and the term's
