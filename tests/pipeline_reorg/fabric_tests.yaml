@@ -227,6 +227,10 @@
     PAYLOAD_B=1088 ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0 1
     PAYLOAD_A=1088 FUSED=1 ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0 1
     PAYLOAD_B=1088 ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0:1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto
+    # a short final piece: 4352 B of payload as 4336 B and 16 B, the fused increment after it
+    PAYLOAD_A=4336 FUSED=1 ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0 1
+    # pieces of a payload smaller than the header: 80 B as 32, 32 and 16 B
+    PAYLOAD_A=80 PAYLOAD_B=32 ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0 1
   skus:
     bh_quietbox_2:
       timeout: 10
