@@ -155,3 +155,16 @@ Next step (the wake): read `judge-<arm>.txt` per arm and seed against the Rule; 
 - No arm holds its lines: no 10-at-once job (step 6), nothing lands (step 7), `no_push`.
 - Review (ponytail lane, opus, fresh context): one block finding, the `MINIMAX_H3_LOWRES_SIZE` comment said no table lists a job at a named size while `REFINE_SOUND_ON` still does. Fixed in commit b4aecc31cfea (comment says so, a policy test pins it; no behaviour change: the device rows were measured with the refine pass's sound). Branch head b4aecc31cfea on 0f426385c2fe.
 - CPU rescore of the near VBench lines (background_consistency, motion_smoothness; 12 clips): `t2040-cpuvb` detached at 20:35 PST, rc file `tt-project/state/runs/8287/t2040-cpuvb.rc`; first host yyz2-d26u08 turned unusable after 349 s, moved to yyz2-c21u08's CPUs. Read with `judge2040.py <arm> --vb-left '.../score/cpu-j1-srv-s%s.log' --vb-right '.../score/cpu-j1-<arm>-s%s.log'` (scard: left `cpu-j2-srv`? no: the list has j1's srv only; j1 and j2 srv clips are the same bytes).
+
+### State 20:52 PST 12-16 (run 8287: checks, the hand-off)
+- Checks on head b4aecc31cfea: `ttp checks` 4 of 4 passed (on yyz2-c31u02; log `tt-project/state/runs/8287/checks.log`). Base proof: the 4 new tests of
+  test_lowres_steps_minimax_h3.py and the changed policy test fail on origin/ltx-rt 0f426385c2fe and pass on the head (logs `t2040-baseproof.log`,
+  `t2040-checks2.log` in the run folder). Added lines against origin/ltx-rt: 111 in 4 files.
+- The branch is published under its own name with `ttp push --own-branch` (marker `tt-project/state/pushes/t2040-20261217-045112-2464932.json`);
+  nothing goes to ltx-rt (`no_push`: all arms miss).
+- The hand-off is built by `tt-project/state/runs/8287/build_result.py <status> <device|cpu> "<checks text>" <published yes|no>` from the judge
+  tables and the seconds rows.
+- Open: the CPU rescore of the 12 clips (`fasth3-score --list /home/smarton/fasth3/data/t2040/score/list-cpu.txt`, detached as t2040-cpuvb; it moved
+  itself from yyz2-d26u08 to yyz2-c21u08's CPUs). When its rc file exists: for each arm
+  `python3 tt-project/t2040/judge2040.py <arm> --vb-left '/home/smarton/fasth3/data/t2040/score/cpu-j1-srv-s%s.log' --vb-right '<cpu logs of the arm, %s = seed>'`
+  (scard's logs are `cpu-j2-scard-s%s.log`), saved as `read/<arm>/judge-<arm>-cpu.txt`; the verdicts do not depend on it (every arm misses other lines).
