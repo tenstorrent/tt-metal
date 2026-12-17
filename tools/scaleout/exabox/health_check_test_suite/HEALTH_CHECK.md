@@ -774,11 +774,17 @@ Unless `--no-telemetry-record` is given, every run records tt-telemetry into
 - **Polling.** `/metrics` is polled once per collection cycle, half a cycle after
   the collector says the last one ended, and only what changed is kept.
 - **Markers.** Phase, reset, snapshot and test boundaries go to `markers.jsonl`.
+- **Chip locks.** UMD coordinates the processes on a host that open its chips
+  through `/dev/shm`. `run_diag_docker.sh` mounts the host's while recording, so
+  the collector sees the suite holding a chip; a launcher that gives the suite a
+  private `/dev/shm` leaves the collector reading chips the suite holds, at the
+  leased interval.
 
-Only the raw recording is kept, about 85 MB for an hour-long run.
-`run_health_check.py` keeps it off the JIRA ticket and, with `--cleanup` (its
-default), deletes it with the rest of the results. The CSVs, per-phase summaries
-and reset gaps are built on demand, with a `README.md` describing each file:
+Only the raw recording is kept, about 60 MB an hour at 100 ms.
+`run_health_check.py` keeps it off the JIRA ticket. It stays with the rest of the
+results, which `--cleanup` deletes only when they are inside the log directory.
+The CSVs, per-phase summaries and reset gaps are built on demand, with a
+`README.md` describing each file:
 
 ```bash
 cd tools/scaleout/exabox/health_check_test_suite
