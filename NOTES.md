@@ -56,3 +56,25 @@ Next (same as above): when complete-se: rows2065.py se; `ttp detach post-se --st
 (after post-st ends). When bt / be complete: b10rows2065.py. Then ROWS note, ttp checks --target origin/ltx-rt, land branch
 (cherry-pick 11f4a10239ba onto origin/ltx-rt), ttp push --detach, landed note, tp-commit --check, result.json.
 If the broker still waits at about 07:28 PST: hand off waiting, retry_when `test -e /home/smarton/fasth3/data/t2065/chain.done`.
+
+## State 06:40 PST (run 8397, before the waiting hand-off)
+
+- Text single pair: done (job 416), measures, background rows and pairs done (`post-st.done`); pairs in
+  `/home/smarton/fasth3/private/t2065/pairs/st1-n243-t-s4{2,3,4}` (manifest.json each).
+- First + last single pair (`se`), text 10 at once (`bt`), first + last 10 at once (`be`): not run yet. Every submit
+  since 06:25:37 PST is refused by the users-first check ("blx04 held by a live stream"; `ttp occupancy blx04 --step
+  test` exits 75, source line: cs04's router DB unread, recorded outage). The chain (`chain2065`, detached) retries
+  every 30 s and bypasses nothing; `$Q/chain.done` marks its end.
+- `after2065` (detached, model-free): after `complete-se` runs `post2065.sh se`, writes `$Q/out/rows-se.txt`,
+  `bgrows-se.txt`; after `chain.done` writes `$Q/out/b10state.txt`, `b10rows.txt`, `b10rows.json`; then `$Q/after.done`.
+- `checks2065` (detached `ttp checks --target origin/ltx-rt`): waits on the same hold (log and rc in run 8397's folder).
+- Not landed yet: the landing follows the first + last pair on the head (spec step 5). Land branch = 11f4a10239ba
+  (origin/ltx-rt was still 0f426385c2fe at 06:34 PST); ponytail verdict pass on that head (run 8397's ponytail.json).
+
+Next (at the wake):
+1. Read `$Q/out/rows-se.txt`, `measures-se.jsonl`, `bgrows-se.txt`, `b10rows.txt`; nosink first + last frames must equal
+   task 2058's ohc (356884271197, 008cf1918f87, b64efb5a84e3). `b10rows2065.py` is untested: fix it against
+   t2058/b10rows2058.py if it fails. A failed job: last 20 log lines and first error line.
+2. Checks: read run 8397's checks2065.log / .rc; rerun `ttp checks --target origin/ltx-rt` if it died.
+3. `ttp note "ROWS ..."` (full), land (`-land` branch at 11f4a10239ba in a nested worktree, `ttp push --detach`),
+   `ttp note "landed: ..."`, final result.json with the chat message.
