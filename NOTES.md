@@ -340,3 +340,20 @@ Next steps, in order:
   table line 688 (`CircularBuffer(cb_exp_max_diff).wait_front(stats_cap);`, rewritten by 5cb1f0c2f2ef): one
   table line to re-pick. 840 ran on exabox through `exa840.sh`; a blx04 wrapper is needed. One profiled case
   cold about 229 s, unprofiled about 200 s.
+
+## 14:52 PST 12-17 (run 8469, after the 4th compaction)
+
+- Landing: `ttp push --detach` of land head e4d923188bac started 14:47 PST. Marker
+  `/home/smarton/fasth3/tt-metal/tt-project/state/pushes/t2069-20261217-224712-1939977.json`; probe
+  `ttp push --result <marker>`. When landed: `ttp note "landed: <commit link> ..."` at once, then
+  `ttp obligation receipt o1132 "<evidence>"`.
+- Step 2d code: worktree `/home/smarton/fasth3/data/t2069/land2d`, branch `ttp/t2069-c2s-sound-hold-land`
+  (from e4d923188bac). Key `MINIMAX_H3_FLASH_C2S_SOUND_HOLD` (0/1, off unset): `c2s_sound_hold()` in
+  c2s_minimax_h3.py, `_denoise_lowres` override in pipeline_minimax_h3_flash.py (coarse stage unchanged, its sound
+  rows dropped, the start rows go on, fresh audio scheduler on `contract(full forwards)` sigmas), dead even-size
+  check gone from `coarse_size`. Uncommitted at this point: tests still to write in test_c2s_minimax_h3.py.
+- Next: tests, commit (SKIP=check-models-do-not-import-tests), `ttp checks --target origin/ltx-rt --detach`,
+  review, stage the tree (`stage-tree.sh`), driver arm `hold` (full + key), one blx04 job (control, full, hold,
+  seeds 42-44; `blx04 due: 17:30`), rows, looks, listening copies under /home/smarton/fasth3/private/t2069/,
+  ROWS note + reply on ltx-rt-mac thread d78e3f3d5f85a3c6, receipt o1132 milestone sound-hold-wavs by 17:30 PST,
+  own small landing, drop follow-ups 25394 and 25391. Then step 2c (task 840's tool, one table line re-picked).
