@@ -9701,7 +9701,42 @@ columns a planning input; §2.26's per-die data and the probe itself stay.
   kept the die's readers, so it built them with ILNOC1). Now `WeightLayout::bank_row` (the die's anchor row per bank)
   survives the view and the pair is the die's. With banks 0 / 4 crossing on NoC1 the link counts become 768 (7 west) /
   512 (6 west), harvest-independent in rank. The price is unchanged (a sub-device stays outside the il closed form,
-  §2.46 BLK-1), so no pick moves; the device result is below.
+  §2.46 BLK-1), so no pick moves.
+- **Device check 2 (tree 20c473f8887 = this branch merged with 5b6359f783e, vs ed7043f203c vs tt; `hrv2_dev2.sh`;
+  exabox 289343 QB2 qb2-120-p01t01 dies 0-3: 0x35ff 1-7, 10, 13-15 (7 west), 0x3fd7 1-7, 10-13 (7), 0x2bff 1-5, 10-15
+  (5), 0x17ff 1-7, 12-15 (7); reset first, end reset served, host reset on exit rc 0, container removed).** io: 610
+  passed, 2 skipped. Race on the new path (`p_race_sub.py`: the op on a loaded sub-device, the consumer on the
+  rectangle's cores, references and counters through host writes; sub84 and sub86o in place, ILNOC1 on): 100 k
+  producer calls each, both consumer NoCs, comparator check 1, 0 bad words, PCC 0.99997. ABBA as check 1, us (new /
+  old / tt per die d0 d1 d2 d3):
+
+  | cell | new | old | tt | new / tt |
+  |---|---|---|---|---|
+  | sub84_m32 in place | 14.61 14.61 13.05 14.63 | 17.49 17.50 14.06 17.52 | 17.69 17.70 14.17 17.73 | **0.826 0.825 0.921 0.825** |
+  | sub84_m32 prep | 14.31 14.31 13.08 14.20 | 15.83 15.83 13.03 15.92 | (as above) | 0.809 0.809 0.923 0.801 |
+  | sub86o_m32 in place | 13.57 13.62 14.06 13.50 | 14.11 14.19 14.92 14.09 | 14.73 14.62 14.91 14.66 | 0.921 0.932 0.944 0.920 |
+  | sub86o_m32 prep | 13.24 13.28 13.14 13.28 | 12.97 13.24 13.35 13.17 | (as above) | 0.899 0.908 0.882 0.906 |
+  | sub84_m1024 in place / prep | 114.7-115.3 | 114.7-115.4 | 128.2-129.6 | 0.885-0.899 |
+  | sub86o_m1024 in place / prep | 82.3-85.4 | 82.3-85.4 | 95.7-96.0 | 0.858-0.889 |
+
+  sub84_m32 in place on the 7-west dies goes from 1.036 / 1.043 of tt (check 1: QB2 p03t06 d0, Galaxy c2) to 0.825,
+  -16.5 % against the old program (17.49 -> 14.61), and on the 5-west die 0.921 (-7.2 %): the cross reads take the
+  row-11 link off on every die, so the pcn 2 read now runs at its 6-west level or better whatever the harvest. sub86o
+  in place -4 to -6 %. The M = 1024 cells (2D) are unchanged (1.000 +- 0.002). The other cells of check 1 do not build
+  a sub-device program, so the sub-device fix leaves them as check 1 measured them; what the merge brings (FAB's
+  fabric-off token-identical kernels, CLK's pin and math_approx_mode) is FAB's and CLK's own device checks.
+  - Galaxy (exabox 289344, bh-glx-110-a09u14 chips 0 = 0x3ffb harvest 2, 6 west, and 1 = 0x1fff harvest 10, 7 west;
+    the same protocol, resets rc 0, container removed): io 610 passed, 2 skipped; race_sub 100 k each, 0 bad words,
+    comparator check 1. new / tt (c0, c1): sub84_m32 in place **0.922, 0.824** (old 14.10 / 17.51 -> new 13.10 / 14.63
+    us), prep 0.907 / 0.821; sub86o_m32 in place 0.953 / 0.925, prep 0.919 / 0.909; sub84_m1024 0.917-0.929;
+    sub86o_m1024 0.902-0.914.
+- **Result against the bar.** Every pick at or under tt-metal's best on every die tested: QB2 p03t06 d0-d3 (7 / 6 / 6 / 6
+  west) and p01t01 d0-d3 (7 / 7 / 5 / 7), Galaxy a09u20 chips 0 / 2 (6 / 7) and a09u14 chips 0 / 1 (6 / 7). The closest
+  cells: sub86o_m32 in place 0.920-0.953, l70_wo_p1k in place 0.957-0.968, sub84_m32 in place on 5 / 6-west dies
+  0.921-0.922 (check 1: 0.979-0.982 before the sub-device fix).
+- **Open (HRV2-1).** The sub-device il read is still priced on the fluid CH_MED path (no ILNOC1 term, §2.46 BLK-1): the
+  model puts sub84_m32's pcn 2 at 14.4-15.8 us where the device now runs 13.0-14.6 (7 west) with the cross reads. The
+  row-11 link count above is the closed-form term to add when the sub-device joins the il closed form.
 
 - **Gates (offline; the tree merged with 5b6359f783e: FAB and CLK).** krn audit (`tools/krn_audit_h.cpp` = FAB's
   krn_audit with the geometry of probe_geometry: the model's phys_x and readers, the die's bank rows, the die's columns
