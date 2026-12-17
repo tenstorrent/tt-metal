@@ -96,6 +96,7 @@ from ...models.transformers.minimax_h3.adaln_tilerow import DEFAULT_MAX_MIXED_TI
 from ...models.transformers.minimax_h3.agmm_config import AgmmMode, resolve_agmm_mode
 from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables
 from ...models.transformers.minimax_h3.length_classes import uncovered_class_lengths
+from ...models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
 from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
@@ -393,6 +394,15 @@ def select_bucket(seq_len: int, ladder: tuple[int, ...]) -> int:
         f"packed sequence length {seq_len} exceeds the top bucket {ladder[-1]} "
         f"(ladder {ladder}); shorten the request or deploy with a taller ladder"
     )
+
+
+def _row_runs(rows: torch.Tensor) -> tuple[tuple[int, int], ...]:
+    """Half-open `(start, stop)` runs of consecutive row indices."""
+    rows = torch.unique(rows)
+    breaks = torch.nonzero(rows[1:] != rows[:-1] + 1).flatten() + 1
+    starts = torch.cat([rows[:1], rows[breaks]])
+    stops = torch.cat([rows[breaks - 1], rows[-1:]]) + 1
+    return tuple(zip(starts.tolist(), stops.tolist()))
 
 
 class SeqLen(NamedTuple):
@@ -905,6 +915,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         vsa_config: MiniMaxH3VSAConfig | None = None,
         lora_side_path: str | os.PathLike | None = None,
         lora_side_strength: float = 1.0,
+        sol_config: MiniMaxH3SolConfig | None = None,
     ) -> None:
         """`dynamic_length` serves every packed length up to `max_sequence_length` with one program set per
         length class (eager only). It is the 4x8 presets' default on both architectures; `_resolve_denoise_path` has
@@ -928,6 +939,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # VSA (video sparse attention): None leaves the dense path untouched; a config runs the
         # whole packed sequence in VSA tile order. t2va / fl2va layouts only.
         self.vsa_config = vsa_config
+        # Sol-Attn: every DiT attention runs block-sparse; eager bucketed denoise path only.
+        self.sol_config = sol_config
         self.weights_dir = Path(weights_dir)
         self.video_shift = VIDEO_SHIFT if video_shift is None else float(video_shift)
         self.audio_shift = AUDIO_SHIFT if audio_shift is None else float(audio_shift)
@@ -962,6 +975,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             raise ValueError(
                 "VSA with trace_denoise needs the bucketed path; dynamic_length re-captures per length "
                 "and would replay a stale routing plan (see tracked follow-up)"
+            )
+        if sol_config is not None and (self.dynamic_length or self.trace_denoise):
+            raise ValueError(
+                f"Sol-Attn needs the eager bucketed denoise path, got {path.name}: its routing pre-pass uploads the "
+                f"request's length as host constants. Set {_DYNAMIC_LENGTH_ENV}=0 and trace_denoise=False"
             )
         self.agmm_mode = resolve_agmm_mode(agmm_mode)
         self.precompute_adaln_modulation = precompute_adaln_modulation
@@ -1820,6 +1838,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             ff1_output_dtype=self.ff1_output_dtype,
             vsa_config=self.vsa_config,
             lora_rank=self.lora_side_rank,
+            sol_config=self.sol_config,
         )
 
     @property
@@ -2659,6 +2678,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Each step's video and audio endpoint `r` for two-time conditioning; None for single-time."""
         return None
+
+    def _timestep_rows(
+        self, timestep: torch.Tensor, endpoint: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Per-step `[slots, width]` rows for `timestep` and `endpoint`; a None endpoint means the subclass folded it in."""
+        return timestep.reshape(-1, 1), None if endpoint is None else endpoint.reshape(-1, 1)
 
     def _before_step(self, transformer: MiniMaxH3Transformer3DModel, step: int) -> None:
         """Per-step model state a subclass swaps in ahead of forward `step`; nothing by default."""
@@ -3503,6 +3528,17 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._tt_logical_n.update(self._logical_length(logical_n), traced=traced)
         audio_start = l_len + num_cond + num_cond_audio
         video_start = audio_start + a_target
+        if self.sol_config is not None:
+            # ref2va interleaves reference media between the text and audio rows, so its text + audio sink is no prefix.
+            sink_ranges = (
+                _row_runs(torch.cat([layout.text_indices, layout.audio_indices])) if self.task == "ref2va" else None
+            )
+            transformer.set_sol_request(
+                padded_length=rung,
+                logical_n=layout.sequence_length,
+                sink_tokens=video_start,
+                sink_ranges=sink_ranges,
+            )
         self._tt_video_out_idx.update(
             self._output_indices(video_start, v_target, caps.video_rows, vsa_geometry), traced=traced
         )
@@ -3543,17 +3579,18 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             }
             return slot_levels(slot_roles, **level_kwargs), slot_levels(slot_roles, **endpoint_kwargs)
 
-        def upload_levels(levels: tuple[torch.Tensor, torch.Tensor | None]) -> None:
-            timestep, endpoint = levels
+        def upload_levels(levels: tuple[torch.Tensor, torch.Tensor | None]) -> bool:
+            timestep, endpoint = self._timestep_rows(*levels)
             self._tt_timestep.update(
-                timestep.reshape(1, 1, -1, 1), traced=traced, dtype=ttnn.float32, device=self.mesh_device
+                timestep.reshape(1, 1, *timestep.shape), traced=traced, dtype=ttnn.float32, device=self.mesh_device
             )
             if endpoint is not None:
                 self._tt_endpoint_timestep.update(
-                    endpoint.reshape(1, 1, -1, 1), traced=traced, dtype=ttnn.float32, device=self.mesh_device
+                    endpoint.reshape(1, 1, *endpoint.shape), traced=traced, dtype=ttnn.float32, device=self.mesh_device
                 )
+            return endpoint is not None
 
-        upload_levels(step_levels(0))
+        has_endpoint = upload_levels(step_levels(0))
         # Every step's adaLN tables in one projection a block (one FSDP gather of its weight a denoise, not a step);
         # each forward then picks its step's rows by an embedding lookup. The stacked rows are padded to
         # ADALN_PREPARED_ROWS so the programs do not depend on the step count (the warmup compiles them). The
@@ -3570,10 +3607,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     f"{ADALN_PREPARED_ROWS // num_slots} steps or precompute_adaln_modulation=False"
                 )
 
+            step_rows = [self._timestep_rows(*lv) for lv in levels]
+
             def stacked(k: int) -> ttnn.Tensor:
-                rows = torch.cat([lv[k].reshape(-1) for lv in levels])
-                rows = torch.nn.functional.pad(rows, (0, ADALN_PREPARED_ROWS - rows.numel()))
-                return from_torch(rows.reshape(1, 1, -1, 1), device=self.mesh_device, dtype=ttnn.float32)
+                rows = torch.cat([sr[k] for sr in step_rows])
+                rows = torch.nn.functional.pad(rows, (0, 0, 0, ADALN_PREPARED_ROWS - rows.shape[0]))
+                return from_torch(rows.reshape(1, 1, *rows.shape), device=self.mesh_device, dtype=ttnn.float32)
 
             def modulation_row_indices(i: int) -> dict:
                 rows = torch.arange(i * num_slots, (i + 1) * num_slots, dtype=torch.int32)
@@ -3595,7 +3634,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     # Inside the scope, so the FSDP gather pair of the projection is freed with the steps' pairs;
                     # inside the try, so a failed prepare releases the tables already built.
                     stacked_ts = stacked(0)
-                    stacked_ep = None if endpoints is None else stacked(1)
+                    stacked_ep = stacked(1) if has_endpoint else None
                     transformer.prepare_modulation(stacked_ts, stacked_ep)
                     ttnn.deallocate(stacked_ts)
                     if stacked_ep is not None:
@@ -3627,7 +3666,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                             pad_to=rung,
                             traced=traced,
                             **tilerow_kwargs,
-                            **({} if endpoints is None else {"endpoint_timestep": self._tt_endpoint_timestep.value}),
+                            **({"endpoint_timestep": self._tt_endpoint_timestep.value} if has_endpoint else {}),
                             **(modulation_row_indices(i) if precompute_adaln_modulation else {}),
                         )
                     except RuntimeError as err:

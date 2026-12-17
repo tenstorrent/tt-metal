@@ -28,6 +28,7 @@
 #include "nb_fwd.hpp"
 #include "ops/binary_ops.hpp"
 #include "ops/chunk_gated_delta_rule_composite.hpp"
+#include "ops/concat_slice_op.hpp"
 #include "ops/conv3d_op.hpp"
 #include "ops/distributed/comm_ops.hpp"
 #include "ops/distributed/losses.hpp"
@@ -492,7 +493,9 @@ void py_module(nb::module_& m) {
                 &ttml::ops::rope),
             nb::arg("input"),
             nb::arg("rope_params"),
-            nb::arg("token_position") = 0);
+            nb::arg("token_position") = 0,
+            "RoPE for input rows at positions token_position, token_position + 1, ... "
+            "Throws if any of them is >= rope_params.sequence_length.");
         py_rope.def(
             "rope",
             nb::overload_cast<
@@ -529,7 +532,10 @@ void py_module(nb::module_& m) {
             nb::arg("sequence_length"),
             nb::arg("head_dim"),
             nb::arg("theta") = 10000.0F,
-            nb::arg("rope_scaling_params") = RopeScalingParams{});
+            nb::arg("rope_scaling_params") = RopeScalingParams{},
+            nb::arg("rotary_dim") = nb::none(),
+            "Builds the RoPE tables for positions [0, sequence_length). rotary_dim: the number of leading channels of "
+            "each head that rotate (default head_dim); the other channels pass through unchanged.");
         py_rope.def(
             "validate_rope_input_and_params",
             &ttml::ops::validate_rope_input_and_params,
@@ -556,6 +562,7 @@ void py_module(nb::module_& m) {
             py_rotary_embedding_params.def_rw("trans_mat", &ttml::ops::RotaryEmbeddingParams::trans_mat);
             py_rotary_embedding_params.def_rw("sequence_length", &ttml::ops::RotaryEmbeddingParams::sequence_length);
             py_rotary_embedding_params.def_rw("head_dim", &ttml::ops::RotaryEmbeddingParams::head_dim);
+            py_rotary_embedding_params.def_rw("rotary_dim", &ttml::ops::RotaryEmbeddingParams::rotary_dim);
             py_rotary_embedding_params.def_rw("theta", &ttml::ops::RotaryEmbeddingParams::theta);
             py_rotary_embedding_params.def_rw(
                 "rope_scaling_params", &ttml::ops::RotaryEmbeddingParams::rope_scaling_params);
@@ -581,6 +588,36 @@ void py_module(nb::module_& m) {
             },
             nb::arg("tensor"),
             nb::arg("shape"));
+        py_reshape.def(
+            "concat",
+            &ttml::ops::concat,
+            nb::arg("tensors"),
+            nb::arg("dim"),
+            "Concatenate tensors of matching rank (>= 1) along dim (negative dim counts from the end); backward "
+            "slices the gradient back to each input that requires grad. On a device mesh, concat works per shard: a "
+            "Shard(dim) result keeps its Shard(dim) label, so gathering yields per-shard interleaving "
+            "([A_0|B_0|A_1|B_1...]); gather first for a global concat along a sharded dim.");
+        py_reshape.def(
+            "slice",
+            &ttml::ops::slice,
+            nb::arg("tensor"),
+            nb::arg("dim"),
+            nb::arg("start"),
+            nb::arg("end"),
+            "Elements [start, end) of a tensor (rank >= 1) along dim (negative dim counts from the end; negative "
+            "start/end are not supported and raise ValueError); backward zero-pads the gradient back to the input's "
+            "shape. On a device mesh, slice works per shard: a Shard(dim) result keeps its Shard(dim) label, so "
+            "gathering yields per-shard interleaving; gather first for a global slice along a sharded dim.");
+        py_reshape.def(
+            "split",
+            &ttml::ops::split,
+            nb::arg("tensor"),
+            nb::arg("sizes"),
+            nb::arg("dim") = 0,
+            "Split a tensor (rank >= 1) into contiguous chunks of positive `sizes` along `dim` (negative dim counts "
+            "from the end; sizes must sum to shape[dim], raising ValueError otherwise). Backward reconstructs the "
+            "input gradient with a single concat (filling zeros for any unused chunk). On a device mesh, split works "
+            "per shard and keeps the Shard(dim) label; gather first for a global split along a sharded dim.");
     }
 
     {

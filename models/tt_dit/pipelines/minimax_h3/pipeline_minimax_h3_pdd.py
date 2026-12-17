@@ -50,6 +50,10 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
     def __init__(self, *, pdd_export_dir: str | Path, task: str = "ref2va", **kwargs) -> None:
         if task != "ref2va":
             raise ValueError(f"a PDD export is a ref2va student, got task {task!r}")
+        if kwargs.get("lora_side_path") is not None:
+            raise ValueError(
+                "the LoRA side branch is not supported with a PDD export (its transformer replaces the base checkpoint)"
+            )
         self.pdd_export_dir = Path(pdd_export_dir)
         if not (self.pdd_export_dir / "transformer_ref" / _INDEX_FILE).is_file():
             raise WeightsNotFoundError(f"PDD export at {self.pdd_export_dir} is missing transformer_ref/{_INDEX_FILE}")

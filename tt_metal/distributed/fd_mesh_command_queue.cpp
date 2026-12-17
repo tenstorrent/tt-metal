@@ -21,8 +21,8 @@
 #include <utility>
 
 #include <tt_stl/assert.hpp>
-#include "tt-metalium/memory/buffer/buffer.hpp"
-#include "tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "impl/device/device_impl.hpp"
 #include "llrt.hpp"
 #include "impl/context/metal_context.hpp"
@@ -32,13 +32,13 @@
 #include "dispatch/device_command_calculator.hpp"
 #include "event/dispatch.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include "tt-metalium/mesh/mesh_config.hpp"
-#include "tt-metalium/vocabulary/mesh_coord.hpp"
+#include <tt-metalium/mesh/mesh_config.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include "mesh_coord_utils.hpp"
-#include "tt-metalium/workload/mesh_workload.hpp"
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include "mesh_workload_impl.hpp"
 #include "sub_device/sub_device_manager_tracker.hpp"
-#include "tt-metalium/workload/program.hpp"
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/strong_type.hpp>
 #include "dispatch/host_cq.hpp"
 #include "trace/trace_buffer.hpp"
@@ -235,9 +235,8 @@ FDMeshCommandQueue::~FDMeshCommandQueue() {
         // Destroyed mid-capture: the trace is dropped, so this CQ no longer blocks the others.
         cq_shared_state_->num_cqs_capturing_trace.fetch_sub(1, std::memory_order_relaxed);
     }
-    // Mock/emulated devices don't have actual completion queues, skip validation
-    auto target_type = this->get_target_device_type();
-    bool is_mock = target_type == tt::TargetDevice::Mock || target_type == tt::TargetDevice::Emule;
+    // Devices without dispatch firmware (mock, emulated slow dispatch) have no completion queues, skip validation
+    const bool no_dispatch_firmware = !this->runs_dispatch_firmware();
 
     // After a device error the dispatcher waits forever on the failed worker, so this would never complete.
     if (in_use_ && !thread_exception_state_.load(std::memory_order_acquire) &&
@@ -254,7 +253,7 @@ FDMeshCommandQueue::~FDMeshCommandQueue() {
     // Log warnings instead of aborting - destructors should never throw or abort.
     // Only observe reader-owned state here: the completion reader thread may still
     // pop completion_queue_reads_ and update num_outstanding_reads_ until join().
-    if (!is_mock) {
+    if (!no_dispatch_firmware) {
         if (!completion_queue_reads_.empty()) {
             log_warning(
                 LogMetal,
@@ -303,8 +302,7 @@ void FDMeshCommandQueue::populate_read_descriptor_queue() {
 }
 
 void FDMeshCommandQueue::populate_virtual_program_dispatch_core() {
-    if (this->get_target_device_type() == tt::TargetDevice::Mock ||
-        this->get_target_device_type() == tt::TargetDevice::Emule) {
+    if (!this->runs_dispatch_firmware()) {
         this->dispatch_core_ = CoreCoord{0, 0};
         return;
     }
@@ -369,8 +367,7 @@ void FDMeshCommandQueue::wait_for_outstanding_reads(std::unique_lock<std::mutex>
 }
 
 void FDMeshCommandQueue::clear_expected_num_workers_completed() {
-    if (this->get_target_device_type() == tt::TargetDevice::Mock ||
-        this->get_target_device_type() == tt::TargetDevice::Emule) {
+    if (!this->runs_dispatch_firmware()) {
         return;
     }
 
@@ -708,8 +705,7 @@ void FDMeshCommandQueue::enqueue_write_dram_core_counter(
     // the MeshDevice api lock across this write and the sequence it is part of, and that lock is
     // non-recursive, so re-locking would self-deadlock. See the declaration's contract.
 
-    if (this->get_target_device_type() == tt::TargetDevice::Mock ||
-        this->get_target_device_type() == tt::TargetDevice::Emule) {
+    if (!this->runs_dispatch_firmware()) {
         return;
     }
 
@@ -752,8 +748,7 @@ void FDMeshCommandQueue::enqueue_read_shard_from_core(
     TTZoneScopedD(DISPATCH);
     auto lock = lock_api_function_();
 
-    if (this->get_target_device_type() == tt::TargetDevice::Mock ||
-        this->get_target_device_type() == tt::TargetDevice::Emule) {
+    if (!this->runs_dispatch_firmware()) {
         return;
     }
 
@@ -805,9 +800,7 @@ void FDMeshCommandQueue::begin_transfer_stats(
     HostTransferCategory category,
     const std::optional<MeshCoordinateRange>& device_range,
     ttsl::Span<const SubDeviceId> sub_device_ids) {
-    const auto target = this->get_target_device_type();
-    transfer_stats_events_ =
-        target != tt::TargetDevice::Mock && target != tt::TargetDevice::Emule && !trace_id_.has_value();
+    transfer_stats_events_ = this->runs_dispatch_firmware() && !trace_id_.has_value();
     if (!transfer_stats_events_) {
         return;
     }
@@ -851,8 +844,7 @@ void FDMeshCommandQueue::throw_if_reader_failed() {
 void FDMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId> sub_device_ids) {
     ZoneScopedN("FDMeshCommandQueue::finish_nolock");
 
-    if (this->get_target_device_type() == tt::TargetDevice::Mock ||
-        this->get_target_device_type() == tt::TargetDevice::Emule) {
+    if (!this->runs_dispatch_firmware()) {
         return;
     }
 
@@ -912,9 +904,9 @@ bool FDMeshCommandQueue::write_shard_to_device(
     const std::optional<BufferRegion>& region,
     ttsl::Span<const SubDeviceId> sub_device_ids,
     std::shared_ptr<experimental::PinnedMemory> pinned_memory,
-    const tt::tt_metal::CoreRangeSet* logical_core_filter) {
-    if (this->get_target_device_type() == tt::TargetDevice::Mock ||
-        this->get_target_device_type() == tt::TargetDevice::Emule) {
+    const tt::tt_metal::CoreRangeSet* logical_core_filter,
+    uint64_t host_page_stride) {
+    if (!this->runs_dispatch_firmware()) {
         return false;
     }
     if (!mesh_device_->impl().is_local(device_coord)) {
@@ -940,7 +932,8 @@ bool FDMeshCommandQueue::write_shard_to_device(
         .cq_idle = !in_use_.load(std::memory_order_acquire),
         .rtoptions = &mesh_device_->impl().metal_env().get_rtoptions(),
     };
-    if (tt_sim::try_direct_write(tt_sim_direct_write_guard, *shard_view, src, region_value, logical_core_filter)) {
+    if (host_page_stride == 0 &&
+        tt_sim::try_direct_write(tt_sim_direct_write_guard, *shard_view, src, region_value, logical_core_filter)) {
         return false;
     }
 #endif
@@ -955,7 +948,8 @@ bool FDMeshCommandQueue::write_shard_to_device(
         this->dispatch_core_type(),
         sub_device_ids,
         pinned_memory,
-        logical_core_filter);
+        logical_core_filter,
+        host_page_stride);
 }
 
 void FDMeshCommandQueue::read_shard_from_device(
@@ -1075,8 +1069,7 @@ MeshEvent FDMeshCommandQueue::enqueue_record_event_helper(
     bool notify_host,
     const std::optional<MeshCoordinateRange>& device_range,
     ThreadPool::AfterFanOut after) {
-    if (this->get_target_device_type() == tt::TargetDevice::Mock ||
-        this->get_target_device_type() == tt::TargetDevice::Emule) {
+    if (!this->runs_dispatch_firmware()) {
         // Return a dummy event for mock devices
         return MeshEvent(0, *this, device_range.value_or(MeshCoordinateRange(mesh_device_->shape())));
     }
@@ -1171,8 +1164,7 @@ void FDMeshCommandQueue::enqueue_wait_for_event(const MeshEvent& sync_event) {
 }
 
 void FDMeshCommandQueue::read_completion_queue() {
-    if (this->get_target_device_type() == tt::TargetDevice::Mock ||
-        this->get_target_device_type() == tt::TargetDevice::Emule) {
+    if (!this->runs_dispatch_firmware()) {
         return;
     }
 
@@ -1374,8 +1366,7 @@ void FDMeshCommandQueue::write_program_commands_to_devices(
     bool stall_first,
     bool stall_before_program) {
     if (host_transfer_stats_->enabled() && !devices.empty()) {
-        const auto target = this->get_target_device_type();
-        if (target != tt::TargetDevice::Mock && target != tt::TargetDevice::Emule) {
+        if (this->runs_dispatch_firmware()) {
             host_transfer_stats_->add_bytes(
                 HostTransferCategory::ProgramConfigFastDispatch,
                 devices.size() * program_cmd_seq.get_one_shot_fetch_size(stall_first, stall_before_program, true));
@@ -1545,8 +1536,7 @@ void FDMeshCommandQueue::write_program_commands_to_devices(
     }
     const auto size = program_cmd_seq.get_one_shot_fetch_size(stall_first, stall_before_program, true);
     if (host_transfer_stats_->enabled()) {
-        const auto target = this->get_target_device_type();
-        if (target != tt::TargetDevice::Mock && target != tt::TargetDevice::Emule) {
+        if (this->runs_dispatch_firmware()) {
             host_transfer_stats_->add_bytes(
                 HostTransferCategory::ProgramConfigFastDispatch, local_devices.size() * size);
         }
@@ -1663,8 +1653,7 @@ void FDMeshCommandQueue::enqueue_command_list_patch(
     TTZoneScopedD(DISPATCH);
     auto lock = lock_api_function_();
     TT_FATAL(!trace_id_.has_value(), "Command-list patches are not supported during trace capture.");
-    if (this->get_target_device_type() == tt::TargetDevice::Mock ||
-        this->get_target_device_type() == tt::TargetDevice::Emule) {
+    if (!this->runs_dispatch_firmware()) {
         return;
     }
 

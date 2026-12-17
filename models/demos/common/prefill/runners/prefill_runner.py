@@ -316,8 +316,18 @@ if MTP_LEVELS:
 USE_TRACE = os.environ.get("PREFILL_USE_TRACE", "0") == "1"
 # Hybrid page pool v2: the engine finds each rank's D2D receiver from the exported pipeline descriptor.
 HYBRID_PAGE_POOL_V2 = os.environ.get("PREFILL_HYBRID_PAGE_POOL_V2", "0") == "1"
-# GLM KVPE cache: scaled FP8 unless PREFILL_SCALED_FP8_KV_CACHE=0 (bf16). Dense-MLA models get None.
-SCALED_FP8_KV_CACHE = os.environ.get("PREFILL_SCALED_FP8_KV_CACHE", "1") == "1"
+
+# Migration copies native index keys. Configure the same cache format on every rank and on decode.
+INDEXER_CACHE_DTYPE = None
+if "PREFILL_INDEXER_CACHE_DTYPE" in os.environ:
+    _indexer_dtype_name = os.environ["PREFILL_INDEXER_CACHE_DTYPE"]
+    INDEXER_CACHE_DTYPE = ADAPTER.indexer_cache_dtypes.get(_indexer_dtype_name)
+    if INDEXER_CACHE_DTYPE is None:
+        raise ValueError(
+            f"{ADAPTER.name} does not support PREFILL_INDEXER_CACHE_DTYPE={_indexer_dtype_name!r}. "
+            f"Supported overrides: {list(ADAPTER.indexer_cache_dtypes)}"
+        )
+
 # PREFILL_D2D_TIMING=1: every pipeline rank logs one D2D_TIMING line per chunk (run_request_loop) with the host clock's
 # view of three device points: its previous chunk's work done (post), this chunk's receive done (recv), and its
 # boundary links free again (free); see _D2DStageClock for what each costs. The CI summary (ci/summarize_ci_run.py)
@@ -326,9 +336,12 @@ D2D_TIMING = os.environ.get("PREFILL_D2D_TIMING", "0") == "1"
 
 
 def _sparse_kv_cache_format():
+    """A sparse-MLA model's KVPE cache format: scaled FP8 unless PREFILL_SCALED_FP8_KV_CACHE=0 (bf16 row-major; for
+    Mistral Large 4 the fallback, exported as stored: test_kv_chunk_table.py). Dense-MLA models get None."""
     if ADAPTER.default_sparse_kv_cache_format is None:
         return None
-    return MlaKvCacheFormat.SCALED_FP8 if SCALED_FP8_KV_CACHE else MlaKvCacheFormat.BF16_RM
+    scaled_fp8 = os.environ.get("PREFILL_SCALED_FP8_KV_CACHE", "1") == "1"
+    return MlaKvCacheFormat.SCALED_FP8 if scaled_fp8 else MlaKvCacheFormat.BF16_RM
 
 
 _TRACE_REGION_SIZE = int(os.environ.get("PREFILL_TRACE_REGION_SIZE", 256 * 1024 * 1024)) if USE_TRACE else 0
@@ -1554,6 +1567,7 @@ def _print_config() -> None:
         ("PREFILL_MEDIA_MAX_REFS", f"{MEDIA_MAX_REFS} (H2D metadata {H2D_METADATA_SIZE_BYTES} B)"),
         ("PREFILL_USE_TRACE", f"{USE_TRACE} (trace_region={_TRACE_REGION_SIZE >> 20} MB)"),
         ("PREFILL_TP_SHARD_KV", str(TP_SHARD_KV)),
+        ("PREFILL_INDEXER_CACHE_DTYPE", str(INDEXER_CACHE_DTYPE) if INDEXER_CACHE_DTYPE is not None else "default"),
         ("PREFILL_HYBRID_PAGE_POOL_V2", str(int(HYBRID_PAGE_POOL_V2))),
         ("PREFILL_LAYER_ACK_D2H", os.environ.get("PREFILL_LAYER_ACK_D2H", "0")),
         ("PREFILL_D2D_TIMING", str(int(D2D_TIMING))),
@@ -1622,6 +1636,7 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
         "mtp_levels": MTP_LEVELS,
         "mtp_decode_levels": MTP_DECODE_LEVELS,
         "sparse_kv_cache_format": _sparse_kv_cache_format(),
+        "indexer_cache_dtype": INDEXER_CACHE_DTYPE,
         "PREFILL_ENABLE_MIGRATION": migration_publish_enabled(),
         "PREFILL_MIGRATION_EXPORT_TO_FILE": migration_file_export_enabled(),
         "PREFILL_HYBRID_PAGE_POOL_V2": HYBRID_PAGE_POOL_V2,
@@ -1705,7 +1720,12 @@ def main() -> None:
         kv_only_last_layer = kv_only_last_layer and first_layer_idx + num_my_layers == MODEL_POSITIONS
     loop_passes = None
     positions = ""
+    acks = ""
     if PASS_SCHEDULE is not None:
+        # The ids its trunk positions ack under, in run order (pass_schedule.loop_ack_id): a later loop pass acks
+        # past the model's layers, so the CI summary times this rank's stage by these, not by its layers.
+        ack_runs = PASS_SCHEDULE.ack_ranges(first_layer_idx, num_my_layers)
+        acks = "acks=" + "+".join(f"[{lo}, {hi})" for lo, hi in ack_runs) + " "
         # The rank's pass positions -> the blocks it builds and the loop passes it runs them in.
         first_pos, num_pos = first_layer_idx, num_my_layers
         rank_slice = PASS_SCHEDULE.rank_slice(first_pos, num_pos)
@@ -1718,7 +1738,7 @@ def main() -> None:
     print(
         f"[pp rank {rank}/{num_ranks}] stage={stage}/{num_stages} host_rank={layout.host_rank_of(rank)} "
         f"mesh={GLOBAL_MESH_SHAPE} {positions}layers=[{first_layer_idx}, "
-        f"{first_layer_idx + num_my_layers}) is_first={is_first_rank} is_last={is_last_rank} "
+        f"{first_layer_idx + num_my_layers}) {acks}is_first={is_first_rank} is_last={is_last_rank} "
         f"chunk_size={CHUNK_SIZE} forward_chunks={FORWARD_CHUNKS} max_seq_len={MAX_SEQ_LEN} num_users={NUM_USERS} "
         f"sp={_sp} tp={_tp} sp_axis={SP_AXIS} traced={int(USE_TRACE)}",
         flush=True,
@@ -1759,6 +1779,7 @@ def main() -> None:
         sp_axis=SP_AXIS,
         tp_axis=TP_AXIS,
         sparse_kv_cache_format=_sparse_kv_cache_format(),
+        indexer_cache_dtype=INDEXER_CACHE_DTYPE,
         use_trace=USE_TRACE,
         overlap_shared_expert_with_dispatch=os.environ.get("PREFILL_OVERLAP_SHARED_EXPERT", "1") == "1",
         loop_passes=loop_passes,
