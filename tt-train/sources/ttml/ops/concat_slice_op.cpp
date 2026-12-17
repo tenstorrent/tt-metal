@@ -5,18 +5,22 @@
 #include "ops/concat_slice_op.hpp"
 
 #include <fmt/core.h>
+#include <fmt/ranges.h>
 
 #include <array>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 #include "autograd/graph_utils.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/concat/concat.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
+#include "ttnn/operations/data_movement/split/split.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 
 namespace ttml::ops {
@@ -45,11 +49,17 @@ ttnn::Tensor slice_dim(const ttnn::Tensor& t, uint32_t dim, uint32_t start, uint
     return ttnn::slice(t, begins, ends, step);
 }
 
-// Zeros of `shape` laid out like `like` (dtype, layout, memory config, mesh placement), allocated and filled on its
-// device. Used only for TILE front padding (`start > 0`), which `ttnn::pad` does not support on device.
-ttnn::Tensor zeros_like_layout(const ttnn::Tensor& like, const ttnn::Shape& shape) {
-    const auto& memory_config = like.memory_config();
-    auto zeros = ttnn::empty(shape, like.dtype(), like.layout(), like.device(), memory_config);
+// Zeros of `shape` laid out like `like` (layout, mesh placement) in `dtype` and `memory_config` (default: `like`'s),
+// allocated and filled on its device. Only `like`'s metadata is read, not its data. Used for TILE front padding in
+// slice backward (`start > 0`, which `ttnn::pad` does not support on device) and for the chunks without a gradient in
+// split backward.
+ttnn::Tensor zeros_like_layout(
+    const ttnn::Tensor& like,
+    const ttnn::Shape& shape,
+    std::optional<ttnn::DataType> dtype = std::nullopt,
+    const std::optional<ttnn::MemoryConfig>& memory_config_override = std::nullopt) {
+    const auto memory_config = memory_config_override.value_or(like.memory_config());
+    auto zeros = ttnn::empty(shape, dtype.value_or(like.dtype()), like.layout(), like.device(), memory_config);
     zeros = ttnn::fill(zeros, 0.0F, memory_config, zeros);
     zeros.update_tensor_topology(like.tensor_topology());
     return zeros;
@@ -195,6 +205,143 @@ autograd::TensorPtr slice(const autograd::TensorPtr& tensor, int32_t dim, int32_
     };
     out->set_node(autograd::add_backward_node(std::move(grad), out, tensor));
     return out;
+}
+
+std::vector<autograd::TensorPtr> split(
+    const autograd::TensorPtr& tensor, const std::vector<int32_t>& sizes, int32_t dim) {
+    const auto shape = tensor->get_value().logical_shape();
+    const uint32_t d = normalize_dim(dim, shape.rank(), "split");
+    if (sizes.empty()) {
+        throw std::invalid_argument("split: sizes must not be empty");
+    }
+
+    ttsl::SmallVector<int64_t> split_sizes;
+    split_sizes.reserve(sizes.size());
+    uint32_t remaining = shape[d];
+    for (const int32_t s : sizes) {
+        if (s <= 0) {
+            throw std::invalid_argument(
+                fmt::format("split: every size must be positive, got sizes [{}]", fmt::join(sizes, ", ")));
+        }
+        const auto s_u = static_cast<uint32_t>(s);
+        if (s_u > remaining) {
+            throw std::invalid_argument(fmt::format(
+                "split: sizes [{}] exceed extent {} of dim {} for shape {}",
+                fmt::join(sizes, ", "),
+                shape[d],
+                d,
+                shape));
+        }
+        remaining -= s_u;
+        split_sizes.push_back(static_cast<int64_t>(s_u));
+    }
+    if (remaining != 0U) {
+        throw std::invalid_argument(fmt::format(
+            "split: sizes [{}] must sum to extent {} of dim {} for shape {} (short by {})",
+            fmt::join(sizes, ", "),
+            shape[d],
+            d,
+            shape,
+            remaining));
+    }
+
+    std::vector<autograd::TensorPtr> outs;
+    outs.reserve(sizes.size());
+    if (sizes.size() == 1U) {
+        outs.push_back(autograd::create_tensor(tensor->get_value()));
+    } else {
+        auto chunks = ttnn::split(tensor->get_value(), split_sizes, static_cast<int64_t>(d));
+        for (auto& chunk : chunks) {
+            outs.push_back(autograd::create_tensor(std::move(chunk)));
+        }
+    }
+
+    autograd::GradFunction grad = [tensor, outs, shape, split_sizes, d]() {
+        if (!tensor->get_requires_grad()) {
+            return;
+        }
+        if (outs.size() == 1U) {
+            if (outs[0]->is_grad_initialized()) {
+                tensor->add_grad(outs[0]->get_grad());
+            }
+            return;
+        }
+
+        const ttnn::Tensor* ref_grad = nullptr;
+        bool any_sharded = false;
+        bool any_fp32 = false;
+        for (size_t i = 0; i < outs.size(); ++i) {
+            if (outs[i]->is_grad_initialized()) {
+                const auto& g = outs[i]->get_grad();
+                if (ref_grad == nullptr) {
+                    ref_grad = &g;
+                }
+                if (g.memory_config().is_sharded()) {
+                    any_sharded = true;
+                }
+                if (g.dtype() == ttnn::DataType::FLOAT32) {
+                    any_fp32 = true;
+                } else if (g.dtype() != ttnn::DataType::BFLOAT16) {
+                    throw std::invalid_argument(fmt::format(
+                        "split: backward concatenates BFLOAT16 or FLOAT32 chunk gradients, got {} for chunk {}",
+                        g.dtype(),
+                        i));
+                }
+            }
+        }
+        if (ref_grad == nullptr) {
+            return;
+        }
+
+        // A sharded memory config is sized for one chunk, not the concatenated full shape: fall back to DRAM
+        // interleaved if any chunk's gradient is sharded. Promote mixed BF16/FP32 chunk grads to FP32 so concat sees
+        // one uniform dtype without losing precision.
+        const auto memory_config = any_sharded ? ttnn::DRAM_MEMORY_CONFIG : ref_grad->memory_config();
+        const auto target_dtype = any_fp32 ? ttnn::DataType::FLOAT32 : ttnn::DataType::BFLOAT16;
+        const auto target_layout = ref_grad->layout();
+
+        std::vector<ttnn::Tensor> parts;
+        parts.reserve(outs.size());
+        for (size_t i = 0; i < outs.size(); ++i) {
+            if (outs[i]->is_grad_initialized()) {
+                ttnn::Tensor g = outs[i]->get_grad();
+                if (g.memory_config() != memory_config) {
+                    g = ttnn::to_memory_config(g, memory_config);
+                }
+                if (g.layout() != target_layout) {
+                    g = ttnn::to_layout(g, target_layout);
+                }
+                if (g.dtype() != target_dtype) {
+                    g = ttnn::typecast(g, target_dtype);
+                }
+                parts.push_back(std::move(g));
+            } else {
+                ttsl::SmallVector<uint32_t> dims(shape.cbegin(), shape.cend());
+                dims[d] = static_cast<uint32_t>(split_sizes[i]);
+                parts.push_back(zeros_like_layout(*ref_grad, ttnn::Shape(dims), target_dtype, memory_config));
+            }
+        }
+        tensor->add_grad(ttnn::concat(parts, static_cast<int>(d), memory_config));
+    };
+
+    auto primary_node = autograd::add_backward_node(std::move(grad), outs[0], tensor);
+    if (primary_node.has_value()) {
+        outs[0]->set_node(primary_node);
+        // Sync nodes on outs[1..] ensure every chunk's gradient is populated before outs[0]'s grad lambda runs, and
+        // keep outs[0]'s backward reachable even when only a subset of chunks contributes to the loss.
+        for (size_t i = 1; i < outs.size(); ++i) {
+            outs[i]->set_node(autograd::add_backward_node_always([]() {}, outs[i], tensor, outs[0]));
+        }
+    } else {
+        // Under GradMode::DISABLED, add_backward_node returns nullopt while leaving outs[0] with the input's
+        // requires_grad flag; mirror outs[0] so every chunk agrees.
+        const bool sibling_requires_grad = outs[0]->get_requires_grad();
+        for (size_t i = 1; i < outs.size(); ++i) {
+            outs[i]->set_requires_grad(sibling_requires_grad);
+        }
+    }
+
+    return outs;
 }
 
 }  // namespace ttml::ops

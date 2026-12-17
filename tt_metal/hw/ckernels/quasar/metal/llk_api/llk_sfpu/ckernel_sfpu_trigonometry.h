@@ -47,9 +47,30 @@ sfpi_inline sfpi::vFloat _sfpu_sqrt_endpoint_(sfpi::vFloat x) {
     return e * (0.5f * xy) + xy;
 }
 
-// Both dest modes route through the fp32 bodies, whose endpoint sqrt (_sfpu_sqrt_endpoint_) reads
-// its seed/refinement constants from vConstIntPrgm0 / vConstFloatPrgm1 / vConstFloatPrgm2. The
-// dest-acc template parameter is unused, kept for the signature.
+constexpr float ASIN_ACOS_RECIP_ZERO_GUARD = 0x1p-30f;
+
+// 16-bit Dest endpoint root: hardware sqrt plus one Newton step, y += (x - y*y) / (2y), on the hardware
+// reciprocal. ASIN_ACOS_RECIP_ZERO_GUARD keeps x = 0 at 0 and is below the reciprocal's input precision for
+// x >= 2^-9.
+sfpi_inline sfpi::vFloat _sfpu_sqrt_endpoint_bf16_(sfpi::vFloat x) {
+    sfpi::vFloat y = sfpi::approx_sqrt(x);
+    return (x - y * y) * sfpi::approx_recip(y + y + ASIN_ACOS_RECIP_ZERO_GUARD) + y;
+}
+
+// HW_SQRT selects the 16-bit Dest endpoint root (_sfpu_sqrt_endpoint_bf16_) over the fp32 one (_sfpu_sqrt_endpoint_).
+template <bool HW_SQRT>
+sfpi_inline sfpi::vFloat _sfpu_endpoint_sqrt_(sfpi::vFloat x) {
+    if constexpr (HW_SQRT) {
+        return _sfpu_sqrt_endpoint_bf16_(x);
+    } else {
+        return _sfpu_sqrt_endpoint_(x);
+    }
+}
+
+// Both dest modes route through the fp32 bodies. For a 32-bit Dest their endpoint sqrt
+// (_sfpu_sqrt_endpoint_) reads its seed/refinement constants from vConstIntPrgm0 / vConstFloatPrgm1 /
+// vConstFloatPrgm2; a 16-bit Dest uses _sfpu_sqrt_endpoint_bf16_. The dest-acc template parameter is
+// unused, kept for the signature.
 template <bool is_fp32_dest_acc_en>
 void asin_acos_init() {
     sfpi::vConstIntPrgm0 = 0x5f1110a0;
@@ -451,6 +472,8 @@ inline void calculate_atan() {
     }
 }
 
+// HW_SQRT: take the 16-bit Dest endpoint root, see _sfpu_endpoint_sqrt_.
+template <bool HW_SQRT = false>
 sfpi_inline sfpi::vFloat sfpu_asin_fp32(sfpi::vFloat x) {
     sfpi::lreg_pressure _;
 
@@ -462,7 +485,7 @@ sfpi_inline sfpi::vFloat sfpu_asin_fp32(sfpi::vFloat x) {
     sfpi::vFloat t = ax - cutoff;
 
     // Reduce the endpoint region using asin(|x|) = pi/2 - 2*asin(sqrt((1 - |x|)/2)).
-    sfpi::vFloat z = _sfpu_sqrt_endpoint_(half_d);
+    sfpi::vFloat z = _sfpu_endpoint_sqrt_<HW_SQRT>(half_d);
 
     v_if(t < 0.0f) { z = ax; }
     v_endif;
@@ -496,6 +519,8 @@ sfpi_inline sfpi::vFloat sfpu_asin_fp32(sfpi::vFloat x) {
     return r;
 }
 
+// HW_SQRT: take the 16-bit Dest endpoint root, see _sfpu_endpoint_sqrt_.
+template <bool HW_SQRT = false>
 sfpi_inline sfpi::vFloat sfpu_acos_fp32(sfpi::vFloat x) {
     sfpi::vFloat r;
     sfpi::vFloat ax = sfpi::abs(x);
@@ -506,7 +531,7 @@ sfpi_inline sfpi::vFloat sfpu_acos_fp32(sfpi::vFloat x) {
 
     // Reduce the endpoint region with sqrt((1 - |x|)/2); the sign mapping below
     // reconstructs acos(x) for both signs of x.
-    sfpi::vFloat z = _sfpu_sqrt_endpoint_(half_d);
+    sfpi::vFloat z = _sfpu_endpoint_sqrt_<HW_SQRT>(half_d);
 
     v_if(t < 0.0f) { z = ax; }
     v_endif;
@@ -557,10 +582,9 @@ inline void calculate_asin() {
         sfpi::vFloat in = sfpi::dst_reg[0];
         sfpi::vFloat result;
 
-        // The fp32 body is both faster and more accurate than the former bf16-only path
-        // (sfpu_sqrt_custom, fp32 coefficient pairs): run it for every dest mode and round once
-        // for a 16-bit Dest.
-        result = sfpu_asin_fp32(in);
+        // One body for both dest modes, in fp32 arithmetic; a 16-bit Dest takes the hardware-sqrt endpoint
+        // (_sfpu_sqrt_endpoint_bf16_) and rounds once to bf16.
+        result = sfpu_asin_fp32<!is_fp32_dest_acc_en /*HW_SQRT*/>(in);
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
@@ -570,8 +594,8 @@ inline void calculate_asin() {
     }
 }
 
-// asin/acos route through the endpoint sqrt in both dest modes, so the bare inits prime its
-// program registers as well (asin_acos_init ignores its template parameter).
+// The bare inits do not know the dest mode, so they prime the 32-bit Dest endpoint sqrt's program
+// registers as well (asin_acos_init ignores its template parameter).
 inline void asin_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     asin_acos_init<false /* is_fp32_dest_acc_en, unused */>();
@@ -591,10 +615,9 @@ inline void calculate_acos() {
         sfpi::vFloat in = sfpi::dst_reg[0];
         sfpi::vFloat result;
 
-        // The fp32 body is both faster and more accurate than the former bf16-only path
-        // (sfpu_sqrt_custom, fp32 coefficient pairs): run it for every dest mode and round once
-        // for a 16-bit Dest.
-        result = sfpu_acos_fp32(in);
+        // One body for both dest modes, in fp32 arithmetic; a 16-bit Dest takes the hardware-sqrt endpoint
+        // (_sfpu_sqrt_endpoint_bf16_) and rounds once to bf16.
+        result = sfpu_acos_fp32<!is_fp32_dest_acc_en /*HW_SQRT*/>(in);
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }

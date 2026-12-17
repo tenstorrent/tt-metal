@@ -927,8 +927,11 @@ void bind_sdpa(nb::module_& mod) {
             persistent_output_buffer_k (ttnn.Tensor): gathered K buffer.
             persistent_output_buffer_v (ttnn.Tensor): gathered V buffer.
             logical_n (int): logical (unpadded) global sequence length.
-            program_config (ttnn.SDPAProgramConfig): q_chunk_size must equal block_size; k_chunk_size sets the K/V
-                piece size and must be a multiple of block_size.
+            program_config (ttnn.SDPAProgramConfig): q_chunk_size must be 64 (the compute block); k_chunk_size sets
+                the K/V piece size and must be a multiple of 64. k_chunk_size None (the default, unset): the op
+                derives it, the smallest multiple of 64 that fits the per-device rows in 128 pieces, at least
+                256 rows. With logical_n_tensor it is derived per call on device from the call's rows, under a ceiling
+                derived from the gathered capacity (which sizes the buffers); requires kept blocks only.
             scale (float, optional): defaults to D to the power of -0.5.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional).
             dim (int): all-gather dimension; must be the sequence dimension (2 or -2).
@@ -936,22 +939,32 @@ void bind_sdpa(nb::module_& mod) {
             num_links (int), cluster_axis (int), mesh_device (ttnn.MeshDevice), topology (ttnn.Topology),
             subdevice_id (optional), ccl_core_grid_offset (ttnn.CoreCoord), use_column_major_ccl (bool):
                 as ring_joint_scaled_dot_product_attention.
-            block_size (int): mask block size in tokens (square blocks). Only 64 is supported.
-                nb_pad = round_up(ceil(N/ring_size / block_size), 32). Defaults to 64.
+            block_size (int): rows per block_mask entry along each axis: 64, 128 or 256 (128 and 256 for VSA's
+                128- / 256-token tiles). The kernels compute in 64-row blocks and nb_pad = round_up(ceil(N/ring_size
+                / 64), 32) counts those; with F = block_size / 64 each entry covers F x F of them, F consecutive local
+                Q blocks by F consecutive K blocks of one shard, and block_mask is [1, H, nqb_pad / F, ring_size *
+                nb_pad / F]: entry [0, h, qb // F, s * nb_pad / F + b // F]. block_size > 64 is kept blocks only:
+                pooled_k / pooled_v must be omitted. Defaults to 64.
             q_blocks_per_pass (int, optional): at most this many Q blocks per core per pass (1 to 32). Every core
                 keeps its Q blocks and their softmax state in L1; when they do not fit, each core's blocks are split
                 into the same number of passes and each pass replays the ring over the K/V gathered once. Defaults
                 to None: the most blocks whose buffers fit L1. The pass count may not exceed the smallest number of
                 blocks a working core holds.
             block_counts (ttnn.Tensor, optional): [1, 1, 1, ring_size * nb_pad] uint32 ROW_MAJOR, replicated: the
-                real tokens of each global block (0 to block_size, real tokens first), for padding inside the
-                sequence (e.g. VSA's ragged 4x4x4 tiles). Tokens past a block's count are never attended; a block of
-                count 0 is never computed or pooled. Defaults to None: full blocks except the shard and logical_n
-                tails.
+                real tokens of each global block, per 64-row block (0 to 64, real tokens first) at any block_size,
+                for padding inside the sequence (e.g. VSA's ragged 4x4x4 tiles). Tokens past a block's count are never
+                attended; a block of count 0 is never computed or pooled. Defaults to None: full blocks except the
+                shard and logical_n tails.
             logical_n_tensor (ttnn.Tensor, optional): [1, 1, 1, 1] uint32 in DRAM, replicated: the logical length,
                 read on device at every call (and trace replay), so the host may rewrite it in place
-                (ttnn.copy_host_to_device_tensor) between calls. logical_n is then only a placeholder and leaves the
-                program cache key: one program serves every length of the padded shape. Defaults to None.
+                (ttnn.copy_host_to_device_tensor) between calls. logical_n is then only a placeholder. The per-device
+                rows N/ring_size are then a runtime quantity too: neither the length nor the rows are in the program
+                cache key, so one program serves every length and every row count whose K/V fits the gathered
+                buffers (their capacity); a cache hit at a new row count rewrites the row-derived runtime args.
+                Requires interleaved Q/K/V with no padding past their rows (a multiple of 32), more than one head
+                per device, a gathered capacity of ring_size x a multiple of 32 rows, at most 128 K pieces per shard,
+                and block_mask, block_counts and pooled K/V laid out at one nb_pad for every row count (the
+                capacity's): blocks of a shard at or past its runtime block count are padding. Defaults to None.
 
         Returns:
             ttnn.Tensor: [1, H, N/ring_size, D], same layout as input_tensor_q.

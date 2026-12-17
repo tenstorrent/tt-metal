@@ -84,11 +84,7 @@ ALWI void sfpu_mul_bcast_col_init() { sfpu_bcast_col_init(); }
  * `vector_mode` selects the rows: `VectorMode::RC` (the default) is the whole
  * tile, `VectorMode::R` is rows 0..15 only (faces 0 and 1), after which rows
  * 16..31 of the data tile are untouched and rows 16..31 of the column tile are
- * never read. Other modes are rejected (LLK_ASSERT). `VectorMode::R` is not
- * supported on Quasar: a kernel that uses it fails to build. On Quasar
- * `vector_mode` must also be a compile-time constant: the unsupported R path
- * is dropped only when the compiler can fold the mode check, so a run-time
- * value fails to build there even when it is `VectorMode::RC`.
+ * never read. Other modes are rejected (LLK_ASSERT).
  *
  * Return value: None
  *
@@ -203,7 +199,6 @@ ALWI void sfpu_mul_bcast_col(uint32_t dst_data_idx, uint32_t dst_col_vec_idx, Ve
  *
  * The DST register buffer must be in acquired state via *acquire_dst* call.
  * Requires a prior call to `sfpu_bcast_col_init` (or the op-specific init).
- * Not supported on Quasar: a kernel that calls it fails to build.
  *
  * Return value: None
  *
@@ -277,8 +272,6 @@ ALWI void sfpu_mul_bcast_col_band(
  * been called since any other SFPU op that rewrites the SFPU replay slots or
  * LREG6 (ROW or scalar broadcasts, reduce, ...), as for the BCAST_COL add.
  *
- * Not supported on Quasar: a kernel that calls it fails to build.
- *
  * Return value: None
  *
  * | Argument            | Description                                              | Type     | Valid Range                                           | Required |
@@ -310,8 +303,6 @@ ALWI void sfpu_normalize_bcast_col(uint32_t dst_data_idx, uint32_t dst_mean_col_
  * DST must be acquired, and `sfpu_bcast_col_init()` must have been called
  * since any other SFPU op that rewrites the SFPU replay slots or LREG6 (ROW or
  * scalar broadcasts, reduce, ...), as for the BCAST_COL add.
- *
- * Not supported on Quasar: a kernel that calls it fails to build.
  *
  * Return value: None
  *
@@ -350,8 +341,6 @@ ALWI void sfpu_normalize_bcast_col_two_tiles(
  * been called since any other SFPU op that rewrites the SFPU replay slots or
  * LREG6 (ROW or scalar broadcasts, reduce, ...), as for the BCAST_COL add.
  *
- * Not supported on Quasar: a kernel that calls it fails to build.
- *
  * Return value: None
  *
  * | Argument            | Description                                              | Type     | Valid Range                                           | Required |
@@ -385,8 +374,10 @@ ALWI void sfpu_residual_normalize_bcast_col(
  * `sfpu_normalize_bcast_scalar()` and again if an intervening operation changes
  * the shared SFPU configuration or zero-stride address modifier.
  *
- * On Quasar `sfpu_normalize_bcast_scalar()` is not supported, so this init
- * has nothing to set up.
+ * On Quasar `sfpu_normalize_bcast_scalar()` broadcasts both statistics itself,
+ * so this init sets up no lane mask or replay state. It still programs the shared
+ * SFPU configuration and the zero-stride ADDR_MOD_7 that every SFPLOAD and SFPSTORE
+ * of the scalar kernel uses, so it is still required.
  *
  * Return value: None
  */
@@ -410,9 +401,8 @@ ALWI void sfpu_normalize_bcast_scalar_init() {
  * column-broadcast operation, or any SFPU operation that consumes that constant
  * or records a replay program in its init and relies on it per tile (e.g.
  * `sfpu_reduce`, `cumsum`, fast-approximation `exp`), must run its init again
- * after this call.
- *
- * Not supported on Quasar: a kernel that calls it fails to build.
+ * after this call. On Quasar it clobbers no constant register, and every
+ * column-broadcast call rebuilds the mask for itself.
  *
  * Return value: None
  *
