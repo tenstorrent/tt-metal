@@ -1,0 +1,15 @@
+{
+ "vo": {
+  "video_prompt": "A man in a black leather jacket and a gold chain stands in a dimly lit studio with purple and blue LED strips, in a medium close shot. He looks straight into the camera and says clearly, in a calm voice: \"The quick delivery arrives on Tuesday morning before the market opens.\" He keeps still while he speaks, and the room is quiet, with no music.",
+  "chars": 346,
+  "sha256": "39ad1fcb825266e91580cbfdd7b9c44c2c0ffe62e6df698a8a99bad39cb72bbc",
+  "from": "/home/smarton/fasth3/data/flash-voice-authors/in/voice/prompt.txt (the voice set of tasks 1808 and 2003; its spoken line is 11 words)",
+  "pictures": {
+   "first.png": "12f72f2657463a25a900cd55dc4194bb9ab6a07801cad703b2d08d07c6cec520",
+   "last.png": "7df3e3b195044b19151d871c4c97a07f4f670b8cc05faf123e70c2ec867f49ad"
+  },
+  "voice": {
+   "voice.wav": "e5c8efda351bf96d154e3ef7dff513881b8185b7f60feb370e7ab3ff3bded888"
+  }
+ }
+}

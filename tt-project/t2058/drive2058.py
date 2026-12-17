@@ -40,6 +40,7 @@ from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 
 STACK = os.environ.get("T2058_STACK", "his")
 MODEL = os.environ.get("T2058_MODEL", "flash")
+TASK = os.environ.get("T2058_TASK", "t2va")  # ref2va (task 2064): the reference weights, kinds r and v
 ROOT = Path(os.environ.get("T2058_ROOT", "t2058-out"))
 KEEP = Path(os.environ.get("T2058_KEEP") or ROOT)
 LABEL = os.environ.get("T2058_LABEL", "x")
@@ -189,9 +190,30 @@ def _switches():
     return {k: os.environ[k] for k in NAMES if k in os.environ}
 
 
+# r: picture references (the first and the last picture as plain references); v: first + last with a voice (the
+# two pictures anchored and a sound reference: our tree only, the proxy has no anchored reference picture)
+KINDS = {"t": "text", "i": "start picture", "e": "first+last", "r": "picture references",
+         "v": "first+last with a voice"}
+
+
+def _refs(kind, pictures):
+    from models.tt_dit.pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference, decode_reference_audio
+
+    first, last = pictures["image"], pictures["last_image"]
+    if kind == "r":
+        return [MiniMaxH3Reference(image=first), MiniMaxH3Reference(image=last)]
+    wave_, rate = decode_reference_audio(os.environ["T2058_VOICE"])  # (channels, samples), the file's own rate
+    return [
+        MiniMaxH3Reference(image=first, anchor="first"),
+        MiniMaxH3Reference(image=last, anchor="last"),
+        MiniMaxH3Reference(audio=wave_, sample_rate=rate),
+    ]
+
+
 def _parse(token):
     case, frames, kind, seed = token.split("-")
-    assert frames[0] == "n" and kind in ("t", "i", "e") and seed[0] == "s", token
+    assert frames[0] == "n" and kind in KINDS and seed[0] == "s", token
+    assert (kind in "rv") == (TASK == "ref2va"), (token, TASK)
     return case, int(frames[1:]), kind, int(seed[1:])
 
 
@@ -232,7 +254,7 @@ def _build(mesh_device):
             from models.tt_dit.pipelines.minimax_h3.weights_minimax_h3 import resolve_snapshot
             from models.tt_dit.tests.models.minimax_h3.common_av import sol_kwargs_from_env
 
-            flash_dir = resolve_snapshot(FLASH_REPO_ID, FLASH_SUBFOLDERS["t2va"], **FLASH_SNAPSHOT)
+            flash_dir = resolve_snapshot(FLASH_REPO_ID, FLASH_SUBFOLDERS[TASK], **FLASH_SNAPSHOT)
             sol_kwargs = sol_kwargs_from_env()
             info = {
                 "flash_dir": str(flash_dir),
@@ -243,8 +265,8 @@ def _build(mesh_device):
                 mesh_device=mesh_device,
                 weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
                 flash_path=flash_dir,
-                task="t2va",
-                dit_fsdp=False,
+                task=TASK,
+                dit_fsdp=None if TASK == "ref2va" else False,  # as his bench test builds it
                 vae_output_type="yuv420",
                 warmup=False,
                 **sol_kwargs,
@@ -280,7 +302,7 @@ def _build(mesh_device):
         pipeline = pf.MiniMaxH3FlashPipeline.create_pipeline(
             **common,
             weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
-            task="t2va",
+            task=TASK,
             flash_path=os.environ["T2058_FLASH"],
         )
         info["ladder"] = _serve_ladder(pipeline)
@@ -440,7 +462,10 @@ def _clip(pipeline, token, cases, pictures, state):
         _say(f"clip {name}: on disk, skipped")
         return
     prompt = cases[case_id]["video_prompt"]
-    pics = {} if kind == "t" else {"image": pictures["image"]}
+    if kind in "rv":
+        pics = {"references": _refs(kind, pictures)}
+    else:
+        pics = {} if kind == "t" else {"image": pictures["image"]}
     if kind == "e":
         pics["last_image"] = pictures["last_image"]
     shape = (frames, kind)
@@ -489,7 +514,8 @@ def _clip(pipeline, token, cases, pictures, state):
         "token": token,
         "case": case_id,
         "frames": frames,
-        "kind": {"t": "text", "i": "start picture", "e": "first+last"}[kind],
+        "kind": KINDS[kind],
+        "task": TASK,
         "seed": seed,
         "forwards": FORWARDS,
         "timed": timed,
@@ -595,6 +621,7 @@ def _run_batch(mesh_device, cases, pictures):
             "batch": tag,
             "stack": STACK,
             "model": MODEL,
+            "task": TASK,
             "load_s": load_s,
             **info,
             "switches": _switches(),
@@ -663,7 +690,7 @@ def _run_batch(mesh_device, cases, pictures):
             "arm": arm,
             "job": JOB,
             "model": MODEL,
-            "kind": {"t": "text", "i": "start picture", "e": "first+last"}[kind],
+            "kind": KINDS[kind],
             "frames": frames,
             "requests": n,
             "seeds": [first, first + n - 1],
@@ -714,6 +741,7 @@ def _run(mesh_device):
             "label": LABEL,
             "stack": STACK,
             "model": MODEL,
+            "task": TASK,
             "load_s": load_s,
             **info,
             "switches": _switches(),

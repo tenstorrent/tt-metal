@@ -14,6 +14,8 @@ Q=/home/smarton/fasth3/data/t2058; D=$Q/job; O=$Q/out/$ARM
 PYBIN=/home/smarton/fasth3/tt-metal/python_env/bin; MP=/home/smarton/models/minimax-h3; F=/home/smarton/fasth3/data/flash
 AD=/home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors
 CASES=$D/cases1762t.json; PIC=/home/smarton/fasth3/data/exabox/stage-b03u08-1210T085607
+FRAME=$PIC/ex4-first.png; END=$PIC/ex4-last.png; VOICE=; TASK=t2va
+VO=/home/smarton/fasth3/data/flash-voice-authors/in/voice   # task 2064: first.png, last.png, voice.wav, prompt.txt
 case $ARM in
   hfs) STACK=his; MODEL=flash; SOL=his;;
   hfd) STACK=his; MODEL=flash; SOL=none;;
@@ -30,8 +32,15 @@ case $ARM in
   # 10 at once (update of 04:34 PST): ours, loaded as served; the driver sets the arm's Sol keys per request
   bh) STACK=ours; MODEL=hf; SOL=none;;
   bf) STACK=ours; MODEL=flash; SOL=none;;
+  # task 2064 (the modes left of task 2058), the voice scene: hvs his tree with server change 5712's six switches,
+  # ovd ours as served, ovc ours with his Sol settings
+  hvs) STACK=his; MODEL=flash; SOL=his;;
+  ovd) STACK=ours; MODEL=flash; SOL=none;;
+  ovc) STACK=ours; MODEL=flash; SOL=console;;
   *) echo "job2058: unknown arm $ARM"; exit 2;;
 esac
+case $ARM:$PHASE in ?v?:v?) ;; ?v?:*|*:v?) echo "job2058: arm $ARM and phase $PHASE do not go together"; exit 2;; esac
+[ $ARM:$PHASE = hvs:vv ] && { echo "job2058: unsupported: the proxy's tree has no anchored reference picture and refuses keyframes with references"; exit 2; }
 case $ARM:$PHASE in b?:b?) ;; b*|*:b?) echo "job2058: arm $ARM and phase $PHASE do not go together"; exit 2;; esac
 case $PHASE in
   # p4 = ltx-rt-mac's contract of 02:22 PST: (a) hedgehog ex4 start picture seed 44, then (b) cafe, library, doorstep text seed 42
@@ -45,23 +54,33 @@ case $PHASE in
   # bt / be = 10 requests at once, text / first + last: as served, then with his Sol settings, one model load
   bt) PLAN="st1-n243-t-s42"; BATCH=10; [ $MODEL = hf ] && EST=19.9,13.2 || EST=14.2,9.5;;
   be) PLAN="ex4-n243-e-s42"; BATCH=10; [ $MODEL = hf ] && EST=23.3,14.6 || EST=15.2,11.2;;
+  # task 2064, 10 s on the voice scene, seed 41 untimed: vr = picture references (ref2va weights), vv = first + last
+  # with a voice (ref2va weights, ours only), vt = the text twin, vb = the text twin and the first + last twin
+  vr) PLAN="vo-n243-r-s41,vo-n243-r-s42,vo-n243-r-s43,vo-n243-r-s44"; TASK=ref2va;;
+  vv) PLAN="vo-n243-v-s41,vo-n243-v-s42,vo-n243-v-s43,vo-n243-v-s44"; TASK=ref2va; VOICE=$VO/voice.wav;;
+  vt) PLAN="vo-n243-t-s41,vo-n243-t-s42,vo-n243-t-s43,vo-n243-t-s44";;
+  vb) PLAN="vo-n243-t-s41,vo-n243-t-s42,vo-n243-t-s43,vo-n243-t-s44,vo-n243-e-s41,vo-n243-e-s42,vo-n243-e-s43,vo-n243-e-s44";;
   *) echo "job2058: unknown phase $PHASE"; exit 2;;
 esac
+case $PHASE in v?) CASES=$D/cases2064.json; FRAME=$VO/first.png; END=$VO/last.png;; esac
+MAXT=4; MAXTO=3; [ $ARM = hvs ] && { MAXT=10; MAXTO=10; }   # hvs: a cold ref2va build over several jobs of 570 s (5712: 2812 s cold boot)
 if [ $STACK = his ]; then
   W=$Q/tree-a1a797985f28; B=/home/smarton/fasth3/data/builds/1494da6f215e; CACHE=$Q/dit_his; SHA=a1a797985f28
 else
   W=$Q/tree-0f426385c2fe; B=/home/smarton/fasth3/data/builds/91b739f8f40b; CACHE=$Q/dit_ours; SHA=0f426385c2fe
 fi
 DRV=$D/drive2058.py
-for f in $W/pytest.ini $B/build_Release/lib $CACHE/minimax-h3 $DRV $CASES $PIC/ex4-first.png $PIC/ex4-last.png $MP $F/fl2va_bf16 $AD; do
+for f in $W/pytest.ini $B/build_Release/lib $CACHE/minimax-h3 $DRV $CASES $FRAME $END $MP $F/fl2va_bf16 $AD ${VOICE:+$VOICE}; do
   [ -e $f ] || { echo "job2058: missing $f"; exit 3; }
 done
+[ $TASK = t2va ] || [ -e $F/ref2va_bf16 ] || { echo "job2058: missing $F/ref2va_bf16"; exit 3; }
 JOB=${BROKER_JOB_TAG:-${TT_DEVICE_MCP_JOB_TAG:-nojob}}; JOB=${JOB%%-*}
 source $PYBIN/activate
 source /home/smarton/fasth3/data/t2029/unset.inc
 unset MINIMAX_H3_SOL_ATTN MINIMAX_H3_SOL_TAU MINIMAX_H3_SOL_SINK MINIMAX_H3_SOL_PREFIX MINIMAX_H3_SOL_LENGTH_TENSOR \
   MINIMAX_H3_SOL_K_CHUNK MINIMAX_H3_SOL_KEEP_REFERENCE_DENSE MINIMAX_H3_DYNAMIC_LENGTH LTX_TRACED H3_SOL_DENSE_BLOCKS \
-  TT_METAL_OPERATION_TIMEOUT_SECONDS MINIMAX_H3_AUDIO_T_SHARD TT_DIT_HOST_WEIGHT_CACHE MINIMAX_H3_WARMUP_SKIP_DECODE_WARM
+  TT_METAL_OPERATION_TIMEOUT_SECONDS MINIMAX_H3_AUDIO_T_SHARD TT_DIT_HOST_WEIGHT_CACHE MINIMAX_H3_WARMUP_SKIP_DECODE_WARM \
+  MINIMAX_H3_DIT_FSDP
 export LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B PYTHONDONTWRITEBYTECODE=1 TMPDIR=$Q/tmp HF_HUB_OFFLINE=1
 export PYTHONPATH=$W:$B/ttnn:$B/tools MINIMAX_H3_MODEL_PATH=$MP TT_DIT_CACHE_DIR=$CACHE MINIMAX_H3_FLASH_PATH=$F
 LEAF_NOTE=
@@ -69,6 +88,8 @@ if [ $STACK = his ]; then
   # as his server change 5712 sets it (Flash runner): ring, Sol on, tau 1.25, length tensor; dense = Sol keys unset
   export MINIMAX_H3_TOPOLOGY=ring
   [ $SOL = his ] && export MINIMAX_H3_SOL_ATTN=1 MINIMAX_H3_SOL_TAU=1.25 MINIMAX_H3_SOL_LENGTH_TENSOR=1
+  # the other two keys 5712 sets for its Flash runner (they bear on reference jobs)
+  [ $ARM = hvs ] && export MINIMAX_H3_SOL_KEEP_REFERENCE_DENSE=0 MINIMAX_H3_DIT_FSDP=0
 else
   # as served on today's tip (task 2056's job env), then the arm's Sol keys
   export MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=60
@@ -88,8 +109,8 @@ if [ $STACK = his ] && [ $MODEL = hf ] && [ $TRIES -gt 2 ] && [ ! -s $O/setup.js
   cp -al /home/smarton/fasth3/data/t2028/dit_cache/minimax-h3/$LEAF $CACHE/minimax-h3/ && echo "try $TRIES of $ARM" > $Q/hh-leaf-borrowed
 fi
 [ -e $Q/hh-leaf-borrowed ] && [ $STACK = his ] && [ $MODEL = hf ] && LEAF_NOTE="HyperFlow leaf borrowed from our tree's cache, unverified"
-if [ $TRIES -gt 4 ] && [ ! -s $O/setup.jsonl ]; then
-  echo "the pipeline of $ARM was not built in 4 jobs of 570 s (cold weight or kernel build does not fit)" > $O/failed-$PHASE
+if [ $TRIES -gt $MAXT ] && [ ! -s $O/setup.jsonl ]; then
+  echo "the pipeline of $ARM was not built in $MAXT jobs of 570 s (cold weight or kernel build does not fit)" > $O/failed-$PHASE
   cat $O/failed-$PHASE; exit 6
 fi
 JDL=$((START + BUDGET - 30))
@@ -104,7 +125,8 @@ RUNLOG=$O/run-$PHASE-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
   cd $Q/cwd
   export T2058_STACK=$STACK T2058_MODEL=$MODEL T2058_LABEL=$ARM T2058_JOB=$JOB T2058_PLAN=$PLAN T2058_ROOT=$O
   export T2058_KEEP=/home/smarton/fasth3/private/t2058/$ARM T2058_DEADLINE=$JDL T2058_STOP_FILE=$O/stop T2058_CASES=$CASES
-  export T2058_FRAME=$PIC/ex4-first.png T2058_END=$PIC/ex4-last.png T2058_ADAPTER=$AD T2058_FLASH=$F T2058_SHA=$SHA
+  export T2058_TASK=$TASK T2058_VOICE=$VOICE
+  export T2058_FRAME=$FRAME T2058_END=$END T2058_ADAPTER=$AD T2058_FLASH=$F T2058_SHA=$SHA
   export T2058_NO_LEAF=0 T2058_LEAF_NOTE="$LEAF_NOTE"
   export T2058_BATCH=${BATCH:-0} T2058_BATCH_ARMS=served,hissol T2058_BATCH_EST=${EST:-0,0}
   exec nice -n 5 timeout --foreground -k 10 $((left + 25)) $PYBIN/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W \
@@ -129,8 +151,8 @@ echo "---- last 20 lines of $RUNLOG"; tail -n 20 $RUNLOG | cut -c1-400
 if [ -e $O/stopped ] && [ $rc = 0 ]; then exit 7; fi
 if grep -q -E "Failed: Timeout \(>" $RUNLOG; then   # a cold clip that did not fit (kernels now on disk): send again, at most 3 times
   TO=$(( $(cat $O/timeouts-$PHASE 2>/dev/null || echo 0) + 1 )); echo $TO > $O/timeouts-$PHASE
-  [ $TO -lt 3 ] && exit 7
-  echo "three jobs ran into the job's time limit inside one clip (cold build of $ARM does not fit in 570 s)" > $O/failed-$PHASE
+  [ $TO -lt $MAXTO ] && exit 7
+  echo "$MAXTO jobs ran into the job's time limit inside one clip (cold build of $ARM does not fit in 570 s)" > $O/failed-$PHASE
   exit 6
 fi
 ERRS=$(( $(cat $O/errors-$PHASE 2>/dev/null || echo 0) + 1 )); echo $ERRS > $O/errors-$PHASE

@@ -311,3 +311,29 @@ of result.json.
 
 Next step if this run dies before the hand-off: rerun `result8385.py --final` then `final8390.py` on the new run's
 result.json, `ttp obligation receipt o1128` and `o1129`, `tp-commit --check`.
+
+## Task 2064 (continues the modes part: Flash references and first + last with a voice), started 05:47 PST 12-17
+
+State at 06:10 PST: kit written, nothing sent to the device yet.
+- Arms (out dirs `$Q/out/<arm>`): `hvs` = the proxy with server change 5712's six switches (ring, SOL_ATTN=1, TAU=1.25,
+  LENGTH_TENSOR=1, KEEP_REFERENCE_DENSE=0, DIT_FSDP=0), `ovc` = ours with H3_SOL_ATTN=1 H3_SOL_TAU=1.25
+  H3_SOL_DENSE_STEPS=0 H3_SOL_DENSE_LAYERS=0, `ovd` = ours as served.
+- Phases of job2058.sh: `vr` picture references (ref2va weights, kind r: first.png and last.png as two plain picture
+  references), `vv` first + last with a voice (ours only; kind v: both pictures anchored plus voice.wav), `vt` the text
+  twin (t2va weights), `vb` the text twin and the first + last twin. `hvs vv` is refused with the word "unsupported".
+- Scene `vo`: /home/smarton/fasth3/data/flash-voice-authors/in/voice (first.png, last.png, voice.wav, prompt.txt; the
+  voice set of tasks 1808 and 2003), cases2064.json. Tokens `vo-n243-<kind>-s41..44`, seed 41 untimed.
+- drive2058.py: T2058_TASK (t2va or ref2va) picks the weights subfolder and the pipeline task; kinds r and v pass
+  `references=`; T2058_VOICE names the wav.
+- chain2064.sh: steps `ovc:vr ovd:vr ovc:vv ovd:vv hvs:vr hvs:vt ovc:vb ovd:vb`, ours up to 6 jobs a step, the proxy up
+  to 14 (cold ref2va build, 2812 s by change 5712's comment), each job 570 s in a 600 s broker limit. State
+  `$Q/chain2064.state`, steps `$Q/chain2064-steps.log`, done marker `$Q/chain2064.done`, pid `$Q/chain2064.pid`.
+- rows2064.py: `--arm ARM`, `--table`, `--json` (split: forwards + denoise set-up + encodes + decodes + residue; the cost
+  over the plain twin; start noise the same across arms or not; the proxy's first + last with a voice = unsupported).
+- Correction to the paths above: there is no `$Q/jit_his` folder; the kernel cache is in the default place and persists.
+
+Next step: no-device check of both trees for `references=`; `cp -al` t2003's ref2va leaf into `$Q/dit_ours/minimax-h3/`
+if the key matches; `ttp detach chain2064 --idle-ok "waits on the blx04 broker" -- bash tt-project/t2058/chain2064.sh`;
+then hand off waiting on `$Q/chain2064.done`. The wake reads `rows2064.py --table`, checks the sparse log lines of the
+`ovc` reference rows, makes the pair folders (the chain does) and writes the answer. Obligation o1130: progress with the
+commit, receipt only when the rows exist and are checked.
