@@ -13,8 +13,9 @@ name: "Runtime perf auto-fix: verify"
 #     pr-risk:low and it does not conflict with main, it marks the PR ready with the Vault PR token, so that
 #     PR Gate (which skips drafts) and the static checks run.
 #   * checks: PR Gate or the static checks finishing on the PR starts it. When both passed, it labels the PR
-#     autofix:verified and requests review from the culprit's author; when one failed, it turns the PR back
-#     into a draft. Nothing merges here.
+#     autofix:verified and requests review from the culprit's author. A failed check is rerun once, with no
+#     code change, when it also fails on main or failed before it ran; otherwise the PR goes back to draft
+#     and the agent is started in repair mode, until a stop rule leaves it to a person. Nothing merges here.
 #
 # The scripts always come from main, never from the PR branch. Until the repository variable
 # RUNTIME_PERF_WATCH_LIVE is "true", every job only writes what it would do to the job summary.
@@ -123,7 +124,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      actions: read # the check workflows' runs and jobs
+      actions: write # read the checks' runs and logs, rerun a job once, start the agent in repair mode
       issues: write # comment on the PR and the regression issue
       pull-requests: write # labels and review request
       id-token: write # OSPO Vault sign-in for the PR token
