@@ -825,6 +825,7 @@ class PerfConfig(TestConfig):
         requires_vector_ext: bool = False,
         kernel_flags: list = None,
         include_dirs: list = None,
+        uses_pack_api_shim: bool = False,
     ):
 
         # Initialize passed templates and runtimes here so we don't get variant hash issues
@@ -865,6 +866,7 @@ class PerfConfig(TestConfig):
             requires_vector_ext=requires_vector_ext,
             kernel_flags=kernel_flags,
             include_dirs=include_dirs,
+            uses_pack_api_shim=uses_pack_api_shim,
         )
 
     @staticmethod

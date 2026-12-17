@@ -238,6 +238,7 @@ def test_matmul(
         ),
         dest_acc=dest_acc,
         boot_mode=boot_mode,
+        uses_pack_api_shim=True,
     )
 
     res_from_L1 = configuration.run().result
@@ -653,6 +654,7 @@ def run_math_matmul(
                 * num_blocks,
             ),
             dest_acc=matmul_config.dest_acc,
+            uses_pack_api_shim=True,
         )
 
     configuration = make_config(row_mop)
