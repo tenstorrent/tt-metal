@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""automatmul's planning is deterministic (PLN, DESIGN.md 2.48): the same weight and call plan to the same mode and
+"""automatmul's planning is deterministic (PLN, DESIGN.md 2.49): the same weight and call plan to the same mode and
 configuration at a bit-identical price, whatever was planned before, in whichever order, and on whichever thread. Every
 price is a closed form (no sampling, no seeded draws, no simulation); the planner's memos are per thread, so a fresh
 thread plans with every memo cold and must land on the same bits as a warm one.

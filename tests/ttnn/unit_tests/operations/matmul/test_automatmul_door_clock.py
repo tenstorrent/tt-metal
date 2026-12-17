@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""automatmul's 1D strip door time is non-increasing in AICLK cycles as the clock falls (PLN, DESIGN.md 2.48; FIT's
+"""automatmul's 1D strip door time is non-increasing in AICLK cycles as the clock falls (PLN, DESIGN.md 2.49; FIT's
 trace 2026-12-17). The NoC links carry LINK_B per AICLK cycle at every clock and a DRAM channel serves more bytes per
 AICLK cycle at a lower clock, so a strip read whose coupled doors bind (door_kresp) can only take as many cycles or
 fewer at a lower clock. Before the fix the door factor rose faster than the clock fell (a door-bound 1D config's price
