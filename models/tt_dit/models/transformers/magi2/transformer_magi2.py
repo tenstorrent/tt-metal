@@ -791,17 +791,19 @@ class Magi2PreviewTransformer(Module):
         for rows in first.values():
             shape = [1, layers[0].local_heads, rows * lay.sp, HEAD_DIM]
             host = torch.zeros(shape, dtype=torch.bfloat16)
-            q = tensor.from_torch(host, device=dev, dtype=ttnn.bfloat16, mesh_axes=[None, None, lay.sp_axis, None])
+            # three distinct tensors: a program built from one buffer in several slots cannot be hit later
+            q, k0, v0 = (tensor.from_torch(host, device=dev, dtype=ttnn.bfloat16,
+                                           mesh_axes=[None, None, lay.sp_axis, None]) for _ in range(3))  # fmt: skip
             n = replicated(torch.tensor([[[[rows * lay.sp]]]], dtype=torch.int32), dev, ttnn.uint32,
                            ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
             for att in layers:
-                k, v = att._kv(q, q) if not att.kv_bf8 else att._kv(ttnn.clone(q), ttnn.clone(q))
+                k, v = att._kv(ttnn.clone(k0), ttnn.clone(v0)) if att.kv_bf8 else (k0, v0)
                 ttnn.deallocate(att._ring(q, k, v, n))
                 if att.kv_bf8:
                     ttnn.deallocate(k)
                     ttnn.deallocate(v)
-            ttnn.deallocate(q)
-            ttnn.deallocate(n)
+            for t in (q, k0, v0, n):
+                ttnn.deallocate(t)
         ttnn.synchronize_device(dev)
         return len(first)
 
