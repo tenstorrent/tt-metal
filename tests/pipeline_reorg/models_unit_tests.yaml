@@ -240,7 +240,7 @@
     pytest --timeout 90 models/demos/blackhole/qwen36/tests/test_gdn_tp.py -k "not test_gdn_tp_prefill"
     pytest --timeout 60 models/demos/blackhole/qwen36/tests/test_mlp_tp.py
     pytest --timeout 300 models/demos/blackhole/qwen36/tests/test_model_tp.py -k "not test_model_tp_decode_batched and not test_model_tp_long_prefill_traced"
-    # test_all_buckets_fit_trace_region is deselected here and runs last on its own budget (see below);
+    # The two device tests for sampling trace replay and capacity run together at the end of this leg.
     # the tests kept here are host-only (monkeypatched, no device), so 120 s is ample.
     pytest --timeout 120 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_bucket_warmup_compiles_all_widths_before_capture or test_bucket_trace_teardown_releases_all_stores or test_condense_remaps_gdn_before_decode_in_both_sampling_modes or test_decode_warmup_stages_every_width_before_capture or test_decode_warmup_restages_when_num_blocks_changes or test_prefill_warmup_prepares_eagerly_and_only_records_when_traced or test_prefill_prepare_is_idempotent_and_record_requires_it"
     TT_METAL_TRACE_ALLOC_TRACKING=1 pytest --timeout 900 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_vllm_warmup_leaves_no_late_allocations"
@@ -259,11 +259,11 @@
     pytest --timeout 120 models/demos/blackhole/qwen36/tests/test_patch_merger.py
     pytest --timeout 300 models/demos/blackhole/qwen36/tests/test_vision_block.py
     pytest --timeout 300 models/demos/blackhole/qwen36/tests/test_wrapped_model.py
-    # Last on purpose: this test builds the full 64-layer 27B model from /mnt/MLPerf (the trace-region
+    # Last on purpose: test_all_buckets_fit_trace_region builds all 64 layers from /mnt/MLPerf (the trace-region
     # property it proves needs full depth). Passing CI runs took 58-251 s, and the layer load alone
     # ranges 44 s (warm page cache) to >5 min (cold NAS), so 300 s sat below the median. Give it its
     # own budget so a slow load does not also take out the seven files that used to follow it.
-    pytest --timeout 1800 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_all_buckets_fit_trace_region"
+    pytest --timeout 1800 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_bucketed_on_device_sampling_traces or test_all_buckets_fit_trace_region"
   model: qwen3.6-27b
   model_family: Qwen
   skus:
