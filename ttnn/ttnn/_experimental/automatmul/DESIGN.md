@@ -9745,6 +9745,17 @@ natural-weight AG +0.4-2.4 %); audit clean (doors, 0 lock exposures with the EDM
   bytes per bank subtracted; the call key carries it), less the 2D writers' 128 B fence CB: plan_2d's budget, the RS
   stash checks (stash_fits, stash_bytes) take ccl_cb_budget() = min(1400 KB, room - 128 B). Offline (no device: the
   full budget) unchanged. Device recheck: below.
+- **Recheck of the CB-room fix (tree 676a699cd04).** Exabox Galaxy 289421 (bh-glx-110-a09u14; resets rc 0):
+  test_automatmul_glxmesh.py's ring RS and traced CCL cases **17 / 17 passed**, rsd S 4096 on both axes included.
+  Exabox QB2 289422 (qb2-120-p01t01; resets rc 0): test_automatmul_ccl_io.py 75 passed / 4 skipped, 0 failed;
+  test_automatmul_ccl.py 49 / 49.
+- **Final merge (62809fc7a4f = tcheda/automatmul b10086ad493 + GCL2; FIT took 2.48, this section is 2.50).** Offline:
+  830 runs against b10086ad493: 0 pick changes, every price identical; the 34 collective audit cases (the coverage
+  set, GCL2's, the rsd 4096 call): programs identical to the pre-merge tree's, doors clean under both tables, 0 lock
+  exposures with the EDM writes, fence check clean (11 planner refusals: the known GCL split cases).
+  Fresh-clone sandbox build of 62809fc7a4f (gcl2_build.sh through the build gate; clang-20 Release, -Werror):
+  BUILD_OK, 0 warnings in automatmul (3 third-party). The device checks above ran on 32a1696fff9 / 676a699cd04; since
+  then only the derived dram_bw (prices only, 0 path changes on 45 calls) and the merges of other agents' branches.
 - **ccl_model's DRAM rate derived (FIT2's request, 2026-12-17).** dram_bw() was 8 x 54.5 GB/s (cost2d's fitted
   CH_PG_GBPS); now 8 x noc::CH_GBPS x req_eff(2048) = 8 x 63.3 x 0.99 = 501 GB/s (the collectives' DRAM traffic is
   2 KiB pages: partials, received blocks, outputs). It enters the fused RS prices (dram_us: FusedRS1 phases, FusedRSD
