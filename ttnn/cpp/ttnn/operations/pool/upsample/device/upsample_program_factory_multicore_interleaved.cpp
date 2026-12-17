@@ -46,34 +46,29 @@ metal2::ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& o
     const auto& output_shape = output.padded_shape();
     const auto grid = output.device()->compute_with_storage_grid_size();
     const std::uint32_t num_cores_y = grid.y;
-    std::uint32_t input_cb_required_pages = 1;
+    std::uint32_t pages_per_block = 1;
     std::uint32_t work_units_to_split = input.physical_volume() / input.padded_shape()[-1];
     if (is_tiled_layout) {
         const auto& tile_shape = input.tensor_spec().tile().get_tile_shape();
-        input_cb_required_pages = input.padded_shape()[-1] / tile_shape[1];
+        pages_per_block = input.padded_shape()[-1] / tile_shape[1];
         work_units_to_split /= tile_shape[0];
     }
     // The cores in core_group_1 each take work_per_core_group_1 blocks. The
     // cores in core_group_2 each take work_per_core_group_2 blocks, one fewer.
+    // split_work_to_cores numbers the cores down each column, core_group_1
+    // first, so the first cores in that order are core_group_1.
     const auto [num_cores, all_cores, core_group_1, core_group_2, work_per_core_group_1, work_per_core_group_2] =
         split_work_to_cores(grid, work_units_to_split);
+    const std::uint32_t num_cores_group_1 = core_group_1.num_cores();
 
     metal2::KernelRunArgs reader_run_args{.kernel = READER};
     metal2::KernelRunArgs writer_run_args{.kernel = WRITER};
     metal2::KernelRunArgs compute_run_args{.kernel = COMPUTE};
     for (std::uint32_t i = 0, blocks_processed = 0; i < num_cores; i++) {
         const CoreCoord core = {i / num_cores_y, i % num_cores_y};
-        std::uint32_t blocks_per_core = 0;
-        if (core_group_1.contains(core)) {
-            blocks_per_core = work_per_core_group_1;
-        } else if (core_group_2.contains(core)) {
-            blocks_per_core = work_per_core_group_2;
-        } else {
-            TT_ASSERT(false, "Core not in specified core ranges");
-        }
-
-        const std::uint32_t reader_units = blocks_per_core * input_cb_required_pages;
-        const std::uint32_t reader_start = blocks_processed * input_cb_required_pages;
+        const std::uint32_t blocks_per_core = i < num_cores_group_1 ? work_per_core_group_1 : work_per_core_group_2;
+        const std::uint32_t reader_units = blocks_per_core * pages_per_block;
+        const std::uint32_t reader_start = blocks_processed * pages_per_block;
 
         metal2::AddRuntimeArgsForNode(
             reader_run_args.runtime_arg_values, core, {{"num_pages", reader_units}, {"start_page_id", reader_start}});
