@@ -1159,6 +1159,15 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                     c.atb = kw.atb;
                                 }
                                 c.bias = kw.bias;
+                                // FAB: the dedicated in0 sender's variant of a blind / near corner amm config (one free die
+                                // row below the box for the sender core)
+                                const bool ded_ok = kw.ded && in0 && place != Place::Rows && lay.ok && !kw.subdev &&
+                                                    !kw.tra && int64_t(lay.by) + 1 <= int64_t(kw.geo.gy);
+                                if (ded_ok) {
+                                    Cfg d = c;
+                                    d.ded = true;
+                                    out.push_back(std::move(d));
+                                }
                                 out.push_back(std::move(c));
                             }
                         }
@@ -1306,7 +1315,9 @@ bool il0_enabled() { return debug::get_or("1D_IL0", "") != "0"; }
 // KRN RD1_SPLIT: the cross-door tiles (1088 B and up) would be NoC1 reads over 1 KiB: every il bank read on NoC0
 // KRN RD1_IL=1 (pricing study, with RD1_SPLIT): ILNOC1 kept, each cross-door tile read on NoC1 as a 1024 B piece and
 // the rest (w_tb - 1024 B, 64 B for bf8) as a second command (il_load: both pieces' requests, flits and door slots)
-bool rd1_il_split() { return rd1_split() && debug::get_or("RD1_IL", "0") == "1"; }
+// FAB (DESIGN.md 2.41 item 4): under the fabric bit ILNOC1 is kept and its cross tiles split (the kernel's amm_dram_read,
+// in0r_il.cpp AMM_RD1); RD1_IL=0 (study) drops ILNOC1 instead
+bool rd1_il_split() { return rd1_split() && debug::get_or("RD1_IL", fabric_bit() ? "1" : "0") == "1"; }
 bool il_noc1_enabled() { return debug::get_or("1D_ILNOC1", "1") != "0" && (!rd1_split() || rd1_il_split()); }
 // KRN item 4 pricing study (DESIGN.md 2.41), both with RD1_SPLIT and default off:
 // RD1_ILH=1 (with RD1_IL): each cross-door tile read on NoC1 as two halves (544 + 544 B for bf8) instead of 1024 + 64 B
@@ -1363,9 +1374,11 @@ struct IlLoad {
 };
 
 const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, bool noc1, const IlMap& m) {
-    using K = std::tuple<Geo, int64_t, int64_t, int64_t, int64_t, bool, std::pair<int64_t, int64_t>>;
+    using K = std::tuple<Geo, int64_t, int64_t, int64_t, int64_t, bool, std::pair<int64_t, int64_t>, int>;
     thread_local std::map<K, IlLoad> memo;
-    const K key{geo, Nt, pcn, w_tb, Kt, noc1, m.key()};
+    // FAB: the cross tiles' split (rd1_il_split / rd1_il_half / RD1_ILX) is part of the load
+    const int sp = (rd1_il_split() ? 1 : 0) | (rd1_il_half() ? 2 : 0) | (debug::get_or("RD1_ILX", "1") != "0" ? 4 : 0);
+    const K key{geo, Nt, pcn, w_tb, Kt, noc1, m.key(), sp};
     const auto it = memo.find(key);
     if (it != memo.end()) {
         return it->second;
@@ -2517,7 +2530,9 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const int64_t n0 = Mt * ibw;
     const int64_t atb = cfg.atbv();  // activation bytes per page (NAT: the input's dtype)
     const int64_t B0 = n0 * atb;
-    const double k0 = (din && rd1_split() && !rd1_in0n0()) ? double(rd1_pieces(double(atb))) : 1.0;  // KRN RD1_SPLIT
+    // KRN RD1_SPLIT; FAB: the dedicated sender (cfg.ded) reads its pages whole on NoC0
+    const bool ded = cfg.ded && din;
+    const double k0 = (din && rd1_split() && !rd1_in0n0() && !ded) ? double(rd1_pieces(double(atb))) : 1.0;
     const double effr0 = k0 > 1.0 ? req_eff(std::min<double>(double(atb), RD1_MAX)) / req_eff(double(atb)) : 1.0;
     double r0, L0;
     if (din) {
@@ -2535,19 +2550,25 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     }
     const double rd0 = double(B0) / (r0 * 1e3);  // the block's in0 read after its first response (us)
     // hops the multicast reserves: the box's span from the SE corner (translated columns, MEAS_dm s3), else H_WRONG
-    const double H = cfg.corner ? double(span_hops(gx, gy)) : C::H_WRONG;
+    // FAB: the dedicated sender sits one row below the SE corner: one hop more, every box core a destination and
+    // every slice core a receiver (n credits)
+    const double H = ded ? double(span_hops(gx, gy) + 1) : (cfg.corner ? double(span_hops(gx, gy)) : C::H_WRONG);
+    const int64_t nmc = ded ? nbox : nbox - 1, nrx = ded ? n : n - 1;
     const int64_t B1 = ibw * pcn * w_tb;
     const double x2s = C::MC_2S * std::min(1.0, double(B1) / double(B0)) * std::min(1.0, double(n) / double(nbox));
     // multicast into the box's nbox - 1 receivers, and the flag after it (cost2d mcast_us / flag_us: NoC link and
     // path-reservation terms, DESIGN §2.4 / §2.18)
-    const double mc0 = c2::mcast_us(double(B0), nbox - 1, H, f, x2s);
+    const double mc0 = c2::mcast_us(double(B0), nmc, H, f, x2s);
     const double fl0 = c2::flag_us(H, f);
     // the receivers' credit chain: n - 1 atomic increments serialized at the sender, when the last lands, less the
     // flag's own trip (noc::credit_chain, ATOM_TGT 10.3 each; N14 stamps 1.07 k priced vs 1.15 k, DESIGN §2.18 N14)
-    const double cred = (noc::credit_chain(double(std::max<int64_t>(0, n - 1)), H) - noc::lat_oneway(H)) / fk;
+    const double cred = (noc::credit_chain(double(std::max<int64_t>(0, nrx)), H) - noc::lat_oneway(H)) / fk;
     const double q_frac = std::min(1.0, C::Q_RD / double(std::max<int64_t>(1, n0)));
     // the sender RISC's issue per block: C_ISS0_BLK + pages x C_ISS0_PG (MEAS_dm s16 form 106 + 34 / page)
+    // FAB (ded): RISCV_0's issue (the same per-block and per-page loop, in0d_rd.cpp); its multicasting RISCV_1 sees each
+    // landed block after one poll of the landed count (C_ISS_FLOOR, in the chain below)
     double iss0 = (C::C_ISS0_BLK + double(n0) * rd1_iss(k0, C::C_ISS0_PG()) * C::C_ISS0_PG()) / fk;
+    const double ded_h = ded ? noc::C_ISS_FLOOR / fk : 0.0;
     const bool own = C::IN0_OWNSLOT;
 
     // ---- in1: every core reads its own pcn columns (one request per K row per segment), barrier per block (NoC0)
@@ -2575,7 +2596,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         steal = rd1ch * readahead_steal(*cfg.geo, Nt, pcn, w_tb, segs, cfg.place, cfg.corner);
     }
     const double iss1 = (C::C_ISS1_BLK + double(nreq1) * C::C_ISS1_REQ) / fk;  // the strip reader's issue per block
-    if (din && rd1_in0n0()) {
+    if (din && rd1_in0n0() && !ded) {
         // KRN RD1_IN0N0: the in0 pages' issuing RISC also issues the sender core's in1 block (il: IL_ISS0 + IL_ISS per
         // request of its pcn columns; else the strip reader's iss1), and RISCV_1 sees the pushed block after one CB poll
         // (a loop at the poll floor, C_ISS_FLOOR)
@@ -2695,15 +2716,17 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // round trip); a second lower bound on the read end (round 13)
         double chain = double(nb) * (IL_ISS0 + IL_ISS * double(rq_blk) + IL_RT);
         // KRN study hook IL_DOORSLOT=1: DOOR_RD slots per door (each NIU its own), not pooled per bank
-        const bool per_door = debug::get_or("IL_DOORSLOT", "0") == "1";
-        if (rd1_il_split() || per_door) {
+        // FAB: under the fabric bit per door (each door's NIU holds its own DOOR_RD read slots: the split cross tiles
+        // load the NoC1 door's slots, not the bank's NoC0 door's)
+        const bool per_door = debug::get_or("IL_DOORSLOT", fabric_bit() ? "1" : "0") == "1";
+        if (rd1_il_split() || per_door || ded) {
             // KRN RD1_IL: the same three bounds over the split requests (the busiest link in flits; per bank its
             // channel time plus REQ_A_RD per extra request; its door slots, each request held door_lat + its own
             // flits) and the reader chain with its split pieces (each further piece at RD1_WS cycles when set, else a
             // full IL_ISS)
             double slot = 0.0, ch = 0.0;
             // KRN RD1_IN0N0: the in0 pages now reach every bank's NoC0 door (the busiest bank's share of Mt x Kt pages)
-            const double q0 = (din && rd1_in0n0())
+            const double q0 = (din && (rd1_in0n0() || ded))  // (FAB ded: its pages at the NoC0 doors)
                                   ? double(Mt * Kt) / (8.0 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) : 0.0;
             const double q0f = q0 * double(atb / 64 + 1);
             // the cross tile's two pieces (RD1_IL), for the measured door floor
@@ -2804,7 +2827,8 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // N15: the strip reads' channel windows per block (in0 pages wait behind them) and the receivers' credit atomics
     // at the sender's NIU per block
     std::vector<std::pair<double, double>> win, crw;
-    const double a_cred = double(std::max<int64_t>(0, n - 1)) * noc::ATOM_TGT / fk;
+    // (FAB ded: the credits land at the multicasting RISC's NoC1 NIU, the pages at RISCV_0's NoC0 NIU: apart)
+    const double a_cred = ded ? 0.0 : double(std::max<int64_t>(0, n - 1)) * noc::ATOM_TGT / fk;
     const double r_land = double(n0 * noc::flits(double(atb))) / fk;
     // L1W: contended L1-weight responses slow the box's NoC1 landings (l1_land_contended); the slices' in1 block windows
     // are computed ahead (block j needs C_end[j - nslot1] only; an interleaved read has nslot1 <= 2: block k + 1's
@@ -2906,6 +2930,13 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             slots.clear();
             // ---- in0 sender
             cl[1] = std::max(Rs, cred + mz + fl0);  // the read stream (the NIU); the receivers' credits after the flag
+            if (ded) {
+                // FAB: two RISCs: RISCV_0 issues and lands (iss0; L0 + R0 per block, nslot0 blocks in flight), RISCV_1
+                // polls the landed count and multicasts (C_ISS_FLOOR + mz); a slot frees when its multicast has left
+                cl[1] = std::max({cl[1], iss0, ded_h + mz});
+                slots.emplace_back((t_blk + cred + mz + fl0) / ns0, ns0);
+                slots.emplace_back((iss0 + L0 + R0 + ded_h + mz) / ns0, ns0);
+            } else {
             if (pf) {
                 cl[1] = std::max({cl[1], iss0 + mz, L0 + R0 - q_frac * rd0 + mz, 0.5 * (L0 + R0 + mz)});
             } else {
@@ -2915,6 +2946,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             // multicast; with IN0_OWNSLOT its own compute does not wait for the flag)
             slots.emplace_back((t_blk + cred + mz + fl0) / ns0, ns0);
             slots.emplace_back((t_blk + L0 + R0 + mz + (own ? 0.0 : fl0)) / ns0, ns0);
+            }
             // ---- strip read: the stream, its slot (read-ahead: the next block's issue before the push)
             cl[2] = W1;
             if (ra) {
@@ -2985,12 +3017,12 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             const double done0 = in0_read(t, 0.0);
             t = std::max(t + iss0, done0 - q_frac * rd0);
             double slow = 1.0;
-            if (pf) {  // the prefetch of block 1
+            if (pf && !ded) {  // the prefetch of block 1 (FAB ded: on RISCV_0, beside the multicast)
                 const double done1 = in0_read(t, done0);
                 t = std::max(t + iss0, done1 - q_frac * rd0);
                 slow = C::MC_RESP_SLOW;
             }
-            t = std::max({t, done0, cred});
+            t = std::max({t, done0 + ded_h, cred});
             t = l1_cont ? land_end(t + mc_fix, mc0 - mc_fix, mc_slow, w1) : t + mc0 * slow;
             A0 = t + fl0;
         }
@@ -3068,7 +3100,9 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
                 // in0: own slot (its read, multicast and flag), the receivers' slots (credits, multicast, flag)
                 if (j + nslot0 <= nb - 1) {
                     const int64_t i = j + int64_t(nslot0);
-                    v = std::max(v, in0_to_end((own ? cs : ce) + L0 + R0 + mz + fl0, i));
+                    if (!ded) {  // (FAB ded: the sender core computes nothing; its slot frees after the multicast)
+                        v = std::max(v, in0_to_end((own ? cs : ce) + L0 + R0 + mz + fl0, i));
+                    }
                     v = std::max(v, in0_to_end(ce + cred + mz + fl0, i));
                     if (ila && i <= nb - 2) {  // DBK (a): the last in1 block one reader block after in0 block nb - 2
                         v = std::max(v, ce + cred + mz + fl0 + double(nb - 2 - i) * cl[1] + il_T1);
@@ -3219,7 +3253,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     busy += C::NOC_CYC_PER_B * (double(A_b + (din ? 0 : A_b) + W_noc) + (dout ? 0.0 : O_b));
     Terms tm;
     tm.f = f;
-    tm.cores = uint32_t(n);
+    tm.cores = uint32_t(ded ? n + 1 : n);  // (FAB: + the dedicated sender core)
     tm.nb = uint32_t(nb);
     tm.fill = std::max(A0, B0_);
     tm.compute = double(nb) * t_blk;
@@ -3299,7 +3333,9 @@ void par_for(size_t count, unsigned n, F&& body) {
     std::atomic<size_t> nx{0};
     std::exception_ptr err;
     std::mutex mu;
+    const bool fab = fabric_bit();  // FAB: the caller's fabric bit (thread-local) on every worker
     auto wk = [&] {
+        const FabricScope fab_scope(fab);
         for (;;) {
             const size_t j = nx.fetch_add(1);
             if (j >= count) {
@@ -3742,6 +3778,9 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     kw.atb = hw::dt_tile_bytes(epi.idt, 32);  // the activation's bytes per page (NAT)
     kw.bias = epi.bias && !hw::is_pair(epi.act);  // NAT: 1D fuses a bias (not with SwiGLU)
     kw.bias_tb = hw::dt_tile_bytes(epi.bdt, 32);
+    // FAB (DESIGN.md 2.41 item 4): under the fabric bit, with a DRAM activation, the dedicated in0 sender is offered
+    // (debug hook 1D_DED=0: not offered, A / B only)
+    kw.ded = fabric_bit() && !in_l1 && debug::get_or("1D_DED", "1") != "0";
     const uint32_t budget = cb_room ? std::min(L1_CB_BUDGET, *cb_room) : L1_CB_BUDGET;  // cb_budget2d
     return choose(Mt, w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), Io{!in_l1, !out_l1},
                   {w.gx, w.gy}, budget, w.tb, bound, hw::act_cycles(epi.act, 0), kw);

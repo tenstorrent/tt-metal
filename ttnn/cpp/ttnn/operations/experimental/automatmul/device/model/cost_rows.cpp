@@ -181,6 +181,17 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
     for (const auto& cc : cores) {
         tot_act += rows[cc] * Kt * page;
     }
+    // FAB: the wdist sender of the NoC0-activation part reads its strip rows on NoC1: under the fabric bit each row
+    // (rq bytes) in <= 1 KiB commands, each further piece its plain issue, per block ns x kb rows
+    double w_x = 0.0;
+    if (rd1_split() && top.size() < cores.size() && rd1_ws() >= 0.0) {
+        int64_t nsr = 0;
+        for (const auto& st : w.live()) {
+            nsr += st.w > 0 ? 1 : 0;
+        }
+        const int64_t rq = std::max<int64_t>(64, wb / std::max<int64_t>(1, NB * std::max<int64_t>(1, nsr) * kb));
+        w_x = double(NB * std::max<int64_t>(1, nsr) * kb) * (double(rd1_pieces(double(rq))) - 1.0) * rd1_ws();
+    }
     int64_t ns = 0;
     for (const auto& st : w.live()) {
         ns += st.w > 0 ? 1 : 0;
@@ -202,8 +213,12 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
         std::map<Core, double> act_end;
         std::vector<double> act_vals;
         for (const auto& cc : cores) {
+            // FAB (DESIGN.md 2.41 item 4): under the fabric bit a NoC1 core's DRAM pages in <= 1 KiB commands, each
+            // further piece its plain issue (RD1_WS_PLAIN)
+            const double x_iss = (rd1_split() && !in_l1 && top.contains(cc) && rd1_ws() >= 0.0)
+                                     ? double(rows[cc] * Kt) * (double(rd1_pieces(double(page))) - 1.0) * rd1_ws() : 0.0;
             const double t_issue = us(double(rows[cc] * Kt) * (in_l1 ? C::C_PG_ISSUE_L1 : C::C_PG_ISSUE_DRAM) +
-                                      double(rows[cc] * NB) * C::C_ROW_ISSUE);
+                                      double(rows[cc] * NB) * C::C_ROW_ISSUE + x_iss);
             double t_link = 0;
             bool first = true;
             for (const auto& l : routes[cc]) {
@@ -227,7 +242,7 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
                                         NB * (1 + C::MC_FIX + C::MC_HOP * span)));
             // WDIST_RD (QKV: wdist_cycles; L1 input: C_WDIST_RD_L1 reads + the linked multicast)
             t_w = std::max(t_w, wl + us(wdist_cycles(ns, kb, NB, double(wb) / double(NB),
-                                                     int64_t(r.cores.size()) - 1, span, in_l1)));
+                                                     int64_t(r.cores.size()) - 1, span, in_l1) + w_x));
         }
         const double agg_b = agg;
         std::map<Core, int64_t> burst, tot_b;
