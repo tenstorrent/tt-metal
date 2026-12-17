@@ -10123,8 +10123,44 @@ over the cache.
   in0 senders 650-1100 B on NC, mm2d_compute's TRISC1 loops 1.1-2 KB), whose layout this change shifted.
 - BANDS prepared calls are layout-sensitive by up to 0.5-0.7 % on both platforms (old and new alike), the in-place BANDS
   calls with the same wstream / compute binaries are not: the kernels that differ are astream_out's variant and wstream's
-  runtime path (the piece loop for strips, the fast-row loop in place). Attribution job QB2 291143 (one nop per RISC
-  group: NC / B / TRISCs) pending.
+  runtime path (the piece loop for strips, the fast-row loop in place).
+
+**Attribution (QB2 291143: the new kernels with one `nop` in one RISC group's kernel_main only, ratio to new):**
+
+| cell / variant | NC nop | B nop | TRISC nop |
+|---|---|---|---|
+| th16_bf4_m16 prep (BANDS) | **1.0022** | 1.0004 | 1.0001 |
+| th16_bf8_m32 prep | **1.0010** | 1.0000 | 1.0001 |
+| l70_wo in place | **1.0018** | 0.9998 | 1.0000 |
+| qsa_kv_m4096 prep (ROWS) | 0.9996 | **1.0033** | 0.9996 |
+| tra_m32 in place (1D) | 1.0002 | **1.0021** | 1.0001 |
+| sub86o_m32 in place (1D) | 1.0000 | **1.0010** | 1.0001 |
+| wl1ws in place, tra / sub86o / wl1ws prep, th16 in place, qsa in place | 0.9996-1.0005 | 0.9996-1.0005 | 0.9996-1.0004 |
+
+- TRISC code (the LLK-inlined compute loops, 0.8-2 KB on T1) does not move any cell: measured-stable.
+- BANDS: wstream (NC, 2.1 KB loop). ROWS: astream_out (B, 1.97-2.3 KB against 2 KiB).
+- 1D: the B kernel mm2d_in1_sender_writer moves tra / sub86o by 0.1-0.2 % although its per-block loop is 300-400 B
+  against B's 2 KiB cache. That part is not loop overflow: the firmware invalidates every I$ at each launch and, with the
+  prefetcher off, each kernel's code is fetched cold line by line (>= 8 cycles a 16 B line, 2-4 KB of text a RISC); a
+  4 B shift changes how many lines the critical path's first pass touches (20-40 cycles a call here). Fitting loops
+  removes the per-iteration refetch (tra in place: all-kernel nop +0.43 % on the head, +0.03 % here), not the per-launch
+  cold fetch. The systemic fix for both is the I$ prefetcher.
+
+**The prefetcher (findings 2026-12-17; not run: a device configuration change, needs the user's approval).**
+RISC_PREFETCH_CTRL = Tensix backend config word 208 (BH cfg_defines.h: Enable_Trisc bits 0-2, Enable_Brisc 3,
+Enable_NocRisc 4, Max_Req_Count 5-12, BH uses its low 4 bits; limit addresses *_END_PC words 207 and before, 0 = none);
+one register per core for its five RISCs; resets to 0. tt-metal sets it for Wormhole only (tt-metal #64093,
+2fbf9526995: BRISC firmware writes the HAL's default_risc_prefetch_ctrl() = 0x8F once at boot; BH returns nullopt, so it
+stays off; skipped under ttsim; WH pgm_dispatch -2.3 / -2.7 %). The documented hazard is the invalidation order
+(speculative fetches can refill stale lines if new code is written to L1 after the invalidate); the firmware's per-launch
+invalidate follows the kernel load. RISCV NC cannot reach the backend configuration; RISCV B can. Staged, off by
+default: `kernels/amm_icpf.h` (every B kernel: RISC_PREFETCH_CTRL = AMM_IC_PREFETCH at kernel_main entry, 0 at exit;
+compiled only when an A / B arm's kernel dir defines AMM_IC_PREFETCH; the default build's instruction streams are
+unchanged, 78 mock ELFs). Job prepared (`/data/tcheda/ibwx/scripts_ic3`: new, new + prefetch 0x9F, and the +nop probe of
+each; race, io, ABBA), not submitted.
+
+**Status: held (not a strict improvement).** Options: the prefetch A / B (approval), or restructuring wstream and
+astream_out below their caches, which leaves the cold-fetch part (§4 ICACHE-1).
 
 ## 3. Rejected or removed: do not retry
 
@@ -12075,6 +12111,11 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   doors and pipeline, so the floor is max(link, nreq x C_ISS1_REQ, the reader's busiest door share). Changing it moves
   the default strip price (needs its own 830 diff and device A / B). Q_RD's derivation (2D_QPATH) is retried on top.
 
+- **ICACHE-1 (§2.51): the instruction-cache layout effect.** Loops over their RISC's cache: the 1D in0 senders (NC,
+  650-1100 B), the writer subblock loop (NC, ~600 B), in0r_il under the fabric bit (NC, 530-610 B), wstream (NC, 2.1 KB),
+  wdist (NC, 830 B), mm2d_in0_sender 2D (NC, 1.8 KB), astream_out (B, 2.0-2.3 KB). Measured movers with a 4 B shift:
+  wstream (BANDS prep up to +0.5 %), astream_out (ROWS +0.35 %), mm2d_in1_sender_writer (1D, +0.1-0.2 %, cold fetch). The
+  systemic fix is the I$ prefetcher (kernel-scoped hook staged, user approval pending).
 - **PIN-1 (2026-12-17, §2.47): microsecond latencies with an AICLK mechanism.** L_L1_US, L_PAGE_DRAM(_US), L_PAGE_L1,
   L_RD_IN1, L_WR_US, L_NOC_US, ROWS_FIXED_US, the launch floors (DISP_E / DISP_CB, FLOOR_A / B, OVH_A / B),
   XRD_LOOP_US, CONV_FIXED_US were measured at ~1.35 GHz and are priced as fixed times; NoC hops, L1 access, the
