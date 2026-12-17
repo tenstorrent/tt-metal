@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Multi-turn tool calling on Qwen3-1.7B.
+"""Multi-turn tool calling on Qwen3-0.6B.
 
 The tests up to the device section need only the tokenizer. The device tests need one Blackhole chip:
     cd tt-train/tests/python/remote_rollout
@@ -24,7 +24,7 @@ from ttml.trainers.grpo_trainer.tool_calling import (
     run_tool_calls,
 )
 
-MODEL_ID = "Qwen/Qwen3-1.7B"
+MODEL_ID = "Qwen/Qwen3-0.6B"
 _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
 
 
