@@ -64,6 +64,7 @@ import ttnn
 # The op itself — pure Python composition of existing device kernels.
 # ─────────────────────────────────────────────────────────────────────
 
+
 def rfft2d_proto_device(tx: "ttnn.Tensor") -> "tuple[ttnn.Tensor, ttnn.Tensor]":
     """
     2D rfft by composition.  Takes an on-device real tensor of shape
