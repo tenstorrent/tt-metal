@@ -4,46 +4,38 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include <cstdint>
 #include <utility>
 #include "api/tensor/noc_traits.h"
-
-using address_t = uint32_t;
+#include "experimental/kernel_args.h"
 
 ///////////////////////////////////////////////////
 // COMPILE TIME ARGS
 ///////////////////////////////////////////////////
 
-constexpr uint32_t my_ring_id = get_compile_time_arg_val(0);
-constexpr uint32_t ring_size = get_compile_time_arg_val(1);
-constexpr uint32_t cb0_id = get_compile_time_arg_val(2);
-constexpr uint32_t packet_size_in_pages = get_compile_time_arg_val(3);
-constexpr uint32_t tensor0_page_size = get_compile_time_arg_val(4);
-constexpr uint32_t num_targets_forward_direction = get_compile_time_arg_val(5);
-constexpr uint32_t num_targets_backward_direction = get_compile_time_arg_val(6);
+constexpr uint32_t my_ring_id = get_arg(args::my_ring_id);
+constexpr uint32_t ring_size = get_arg(args::ring_size);
+constexpr uint32_t packet_size_in_pages = get_arg(args::packet_size_in_pages);
+constexpr uint32_t tensor0_page_size = get_arg(args::tensor0_page_size);
+constexpr uint32_t num_targets_forward_direction = get_arg(args::num_targets_forward_direction);
+constexpr uint32_t num_targets_backward_direction = get_arg(args::num_targets_backward_direction);
 
 void kernel_main() {
     ///////////////////////////////////////////////////
     // ARGS
     ///////////////////////////////////////////////////
 
-    size_t arg_idx = 0;
-    address_t tensor_address0 = get_arg_val<address_t>(arg_idx++);
-    uint32_t in_row_tiles = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t in_col_tiles = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t input_row_device_stride = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t input_col_device_stride = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t input_shard_row_tiles = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t input_shard_col_tiles = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t out_row_offset = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t out_col_offset = get_arg_val<uint32_t>(arg_idx++);
+    uint32_t in_col_tiles = get_arg(args::in_col_tiles);
+    uint32_t input_row_device_stride = get_arg(args::input_row_device_stride);
+    uint32_t input_col_device_stride = get_arg(args::input_col_device_stride);
+    uint32_t input_shard_row_tiles = get_arg(args::input_shard_row_tiles);
+    uint32_t input_shard_col_tiles = get_arg(args::input_shard_col_tiles);
 
-    constexpr auto tensor0_args = TensorAccessorArgs<7>();
-    auto tensor0_addrgen = TensorAccessor(tensor0_args, tensor_address0);
+    auto tensor0_addrgen = TensorAccessor(tensor::input);
 
     Noc noc_obj;
-    CircularBuffer cb0(cb0_id);
+    DataflowBuffer cb0(dfb::data);
 
     bool cur_is_forward = num_targets_forward_direction > num_targets_backward_direction;
     uint32_t forward_hops = 1;
