@@ -719,14 +719,14 @@ def test_dest_to_l1_applies_relu_then_packs():
 
 def test_packing_an_int32_dest_to_uint8_saturates_instead_of_wrapping():
     """The L1 codec's uint8 cast would keep the low byte, so 1000 would land
-    as 232."""
+    as 232. A negative keeps its magnitude, as on the simulator."""
     dest = QUASAR.src_to_dest(
         torch.tensor([1000, -5, 7] + [0] * (TILE - 3), dtype=torch.int32),
         DataFormat.Int32,
     )
     l1 = QUASAR.dest_to_l1(dest, DataFormat.UInt8, DataFormat.Int32)
     back = QUASAR.unpack_from_l1(l1, DataFormat.UInt8)
-    assert back[:3].tolist() == [255, 0, 7]
+    assert back[:3].tolist() == [255, 5, 7]
 
 
 def test_stochastic_rounding_warns_rather_than_pretending_to_reproduce_it():
