@@ -107,3 +107,10 @@ cell; a miss lands nothing and the coordinator decides.
   tree-d6bd9cd803a3` on the lane, rsync of the 7 files that differ, new COMMIT, hash check. Nothing on the lane yet, no
   job sent. Next: edit chain2040-box.sh's tail (j1, gate, j2, gate; stamp d6bd9cd803a3), bash -n + killscan, run the
   stage under `ttp lock --cpu yyz2-c21u08`, ledger entries, `ttp detach t2040-box ... chain2040-box.sh`, hand off waiting.
+- 20:01 PST: staged on the lane (job files + tree-d6bd9cd803a3, hashes equal, collect check 1 test; ledger #11271 lane,
+  #11272 project host data folder). Chain launched 20:00 PST: `ttp detach t2040-box` (rc file
+  tt-project/state/runs/8259/t2040-box.rc; state /home/smarton/fasth3/data/t2040/box-chain.state). j1-1 = broker job 381
+  (srv, small03, ssmall). Order in the chain: j1 -> gate per arm (gate-j1-<arm>.ok files in the data folder) -> j3
+  (srv + ssmall) only if j1 failed -> j2 (srv + scard) -> gate. The readers are NOT run by the chain: after2040.sh and
+  the *2040.py readers are t1998's copies and must be checked against the Rule above first. Next: when the chain's rc
+  file exists, read box-chain.state, the gates, clips.jsonl of each job; box-hours rows; then the readers per arm.
