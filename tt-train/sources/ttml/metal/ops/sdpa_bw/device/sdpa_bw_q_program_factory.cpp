@@ -5,6 +5,7 @@
 #include "sdpa_bw_q_program_factory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <tt-metalium/discovery/hal.hpp>
@@ -128,7 +129,9 @@ struct QCb {
     uint32_t tiles;
 };
 
-std::vector<QCb> q_cb_plan(
+constexpr size_t kNumQCbs = 19U;
+
+std::array<QCb, kNumQCbs> q_cb_plan(
     const QFlags& f,
     bool has_gate,
     ttml::metal::AttentionMaskType mask_type,
@@ -141,7 +144,7 @@ std::vector<QCb> q_cb_plan(
     const uint32_t d = heads_per_item;
     const auto if_ = [](bool cond, uint32_t tiles) { return cond ? tiles : 0U; };
     const bool q = f.grad_query;
-    return {
+    return {{
         {kGradOutputCbIndex, bf16, 2U * (f.keep_grad_output ? d : 1U) * vWt},
         {kAttnOutputCbIndex, bf16, if_(f.read_attn_output, 2U * vWt)},
         {kQueryCbIndex, bf16, if_(q, 2U * d * qWt)},
@@ -164,10 +167,10 @@ std::vector<QCb> q_cb_plan(
         {kGatedGradOutputCbIndex, bf16, if_(has_gate && f.gated_grad_output, 2U * vWt)},
         // Gated dO as the dP operand, so only for grad_Q.
         {kGatedGradOutputLocalCbIndex, bf16, if_(has_gate && q, d * vWt)},
-    };
+    }};
 }
 
-uint64_t l1_bytes(const std::vector<QCb>& plan) {
+uint64_t l1_bytes(const std::array<QCb, kNumQCbs>& plan) {
     uint64_t bytes = 0U;
     for (const QCb& cb : plan) {
         bytes += static_cast<uint64_t>(cb.tiles) * tt::tile_size(cb.format);
@@ -185,7 +188,7 @@ struct QLayout {
     bool balanced = false;
     uint32_t heads_per_item = 1U;
     uint32_t num_cores = 0U;
-    std::vector<QCb> cbs;
+    std::array<QCb, kNumQCbs> cbs{};
 };
 
 QLayout plan_q(

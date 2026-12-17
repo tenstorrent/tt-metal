@@ -5,6 +5,7 @@
 #include "sdpa_bw_kv_program_factory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <tt-metalium/discovery/hal.hpp>
@@ -85,7 +86,9 @@ struct KVCb {
     uint32_t tiles;
 };
 
-std::vector<KVCb> kv_cb_plan(
+constexpr size_t kNumKVCbs = 15U;
+
+std::array<KVCb, kNumKVCbs> kv_cb_plan(
     bool grad_key,
     bool grad_value,
     ttml::metal::AttentionMaskType mask_type,
@@ -97,7 +100,7 @@ std::vector<KVCb> kv_cb_plan(
     constexpr auto fp32 = tt::DataFormat::Float32;
     const uint32_t r = kv_rows_per_item;
     const auto if_ = [](bool cond, uint32_t tiles) { return cond ? tiles : 0U; };
-    return {
+    return {{
         {kGradOutputCbIndex, bf16, 2U * vWt},
         {kQueryCbIndex, bf16, 2U * qWt},
         {kKeyCbIndex, bf16, 2U * r * kWt},
@@ -117,10 +120,10 @@ std::vector<KVCb> kv_cb_plan(
         // Output gradient buffers (grad_query is computed by Q kernel, not KV kernel)
         {kGradKeyCbIndex, bf16, if_(grad_key, 2U * kWt)},
         {kGradValueCbIndex, bf16, if_(grad_value, 2U * vWt)},
-    };
+    }};
 }
 
-uint64_t l1_bytes(const std::vector<KVCb>& plan) {
+uint64_t l1_bytes(const std::array<KVCb, kNumKVCbs>& plan) {
     uint64_t bytes = 0U;
     for (const KVCb& cb : plan) {
         bytes += static_cast<uint64_t>(cb.tiles) * tt::tile_size(cb.format);
@@ -136,7 +139,7 @@ struct KVLayout {
     bool balanced = false;
     uint32_t kv_rows_per_item = 1U;
     uint32_t num_cores = 0U;
-    std::vector<KVCb> cbs;
+    std::array<KVCb, kNumKVCbs> cbs{};
 };
 
 KVLayout plan_kv(

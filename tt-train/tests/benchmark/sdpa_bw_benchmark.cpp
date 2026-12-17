@@ -8,6 +8,23 @@
 // loop sits between two device syncs) and the speedup over one head and one row. main's own kernels are not timed
 // here: build this file on the merge-base with run() calling sdpa_bw without the program config to compare.
 //
+// Measured on Blackhole p300c (QuietBox 2, one chip, 110-core grid), warmup 2, measured 10 (5 for the sweeps),
+// us per call. "main" is main's own build of the sdpa_bw files; "1,1" is this kernel at main's layout; "pick" is
+// the default:
+//
+//   scenario                          main       1,1      pick   picked   vs main
+//   qwen3_8_tp4_h6kv1d256_s2k       3225.8    3113.9    2678.3      2,1     1.20x
+//   qwen3_8_tp4_h6kv1d256_s4k      10893.5   10792.2    8516.4      6,1     1.28x
+//   qwen3_8_tp4_h6kv1d256_s8k      42701.6   41535.5   22804.7      3,2     1.87x
+//   qwen3_8_tp4_h6kv1d256_s16k    158309.1  155673.8   74914.7      6,4     2.11x
+//   llama3_8b_tp4_h8kv2d128_s8k    30857.0   29922.6   17798.4      4,4     1.73x
+//   llama70b_tp8_h8kv1d128_s8k     33757.9   32149.0   17971.7      4,2     1.88x
+//
+// The best forced config was within 3% of the pick everywhere except qwen 2k (3,1: 2552) and 4k (6,2: 7657), where
+// the dK/dV model keeps one row. Training: TinyLlama 1.1B (32 / 4 heads, D=64, 22 blocks, recompute) on
+// shakespeare char at batch 1, S = 8192, AdamW, seed 5489, steps 3-12 of a 12-step train.py run: main 2.87 s a step,
+// this kernel 2.40 / 2.42 s (two runs around main's), so 16% off the step with identical losses.
+//
 // Usage: sdpa_bw_benchmark [scenario-name-substring] [dq] [heads_per_item,kv_rows_per_item ...]
 //        dq: time the dQ kernel alone (grad_Q only); subtract from the full backward to get dK/dV.
 // Env:   TTML_SDPA_BW_BENCH_WARMUP (default 2), TTML_SDPA_BW_BENCH_MEASURE (default 10)
