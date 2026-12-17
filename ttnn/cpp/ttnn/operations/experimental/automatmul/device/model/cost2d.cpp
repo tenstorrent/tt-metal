@@ -1539,6 +1539,7 @@ struct Blk {
     double fence = 0;  // KRN: the posted output's fence after the writer's last page (us at f; 0: acked or L1 output)
     R1Conc r1;  // W32B I1CONC: rd1 at a read concurrency (untransposed strips; else full = rd1)
     double ra0 = 0;  // W32B RA0: the read-ahead block 0's extra read (us at f; 0 for the stock sender)
+    double bias_lat = 0;  // PLN2 (PLN-2): the in1 sender's bias read, credits, multicast and flag after its K loop (us)
 };
 
 // P6: blk_consts split into its AICLK-independent part (BlkPre: the shapes, the cycle counts, the in1 strip shape and
@@ -1550,6 +1551,7 @@ struct BlkPre {
     double bal = 0, cap = 0, B0 = 0, mc0c = 0, mccol0 = 0, fl0c = 0, mc1c = 0, mccol1 = 0, fl1c = 0, npk1 = 0;
     double tb_c = 0, blk_cyc = 0, wc = 0, odc = 0, resc = 0, pgc = 0, fencec = 0, k0 = 1, effr = 1;
     double bias_x = 0, bias_xb = 0;  // PLN: the bias read's split per K block (cycles; channel bytes-equivalent)
+    double bias_rdc = -1, bias_mcc = 0, bias_nrd = 1;  // PLN2 (PLN-2): the bias read's issue and multicast (cycles)
     int64_t ovb = 0, ovr = 0;
     bool resp = false;
     std::shared_ptr<const In1Pre> in1;  // P7: the per-thread In1Pre (in1_pre_shared), not a fresh one per configuration
@@ -1612,7 +1614,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     // each further piece its plain issue (RD1_WS_PLAIN) and its header flit on the link, and the tile's channel time at
     // the smaller request's efficiency (req_eff). That increment holds the in1 chain once per read: priced in the in1
     // RISC's issue spread over the K blocks of the reads it follows (nob x nb per core). Untransposed 2D and 1D read the
-    // bias on NoC0 (whole). The bias read itself is not priced with or without the bit (§4 PLN-2).
+    // bias on NoC0 (whole). The bias read itself: PLN2 (DESIGN.md 2.51, bias_rdc below).
     if (cfg.bias && tr && fabric_bit() && rd1_ws() >= 0.0 && double(cfg.bias_tb) > double(RD1_MAX)) {
         const double btb = double(cfg.bias_tb), pc = double(rd1_pieces(btb));
         const double nrd = nobw > 1 ? double(nob) : 1.0;            // reads per core
@@ -1668,6 +1670,17 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     } else {  // MC_COL
         p.mc1c = mcast_col_us(B1, nby - 1, 1e-3);
         p.fl1c = 0.0;
+    }
+    // PLN2 (DESIGN.md 2.51, PLN-2): the fused bias read itself. After its K loop the in1 sender reads its pcn bias tiles
+    // (pcn page issues, C_ISS1_REQ each, and one lone DRAM page's round trip), holds its RISC on their barrier, waits
+    // for the receivers' bias credits (sent when their last in1 block landed: one semaphore packet) and multicasts the
+    // pcn tiles with their flag (as an in1 block's mc1 / fl1); the receivers' compute waits for them at the last
+    // block's first bias pass, the writers (the in1 sender's RISC, the receivers' writer) start after them
+    if (cfg.bias) {
+        const double bb = double(pcn) * double(cfg.bias_tb);
+        p.bias_rdc = double(pcn) * C::C_ISS1_REQ;
+        p.bias_mcc = tr ? mcast_us(bb, nby - 1, C::H_WRONG, 1e-3) : mcast_col_us(bb, nby - 1, 1e-3);
+        p.bias_nrd = nobw > 1 ? double(nob) : 1.0;  // reads per core (FUSE_BIAS: per output block when nobw > 1)
     }
     p.npk1 = B1 / 16384;
     p.mccol1 = -1.0;
@@ -1798,6 +1811,14 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     }
     b.mc1 = mc1;
     b.fl1 = p.fl1c / fk;
+    if (p.bias_rdc >= 0.0) {  // PLN2 (PLN-2): the bias read's chain on the in1 sender (blk_pre); every read but the last
+        // holds the in1 chain before the next output block's K loop (spread over the K blocks, as PLN's split)
+        b.bias_lat = std::max(p.bias_rdc / fk + noc::at_clock_us(C::L_PAGE_DRAM, noc::G_DOOR_NS, f), b.sem) +
+                     p.bias_mcc / fk + b.fl1;
+        if (p.bias_nrd > 1.0) {
+            b.iss1 += b.bias_lat * (p.bias_nrd - 1.0) / double(b.nob * b.nb);
+        }
+    }
     b.resp1 = 0.0;
     b.ovP = 0.0;
     if (p.resp) {  // PF4: the overlapping response bytes' link time (resp1, ovL) and the per-packet cap (ovP)
@@ -2982,12 +3003,13 @@ std::pair<double, Terms> simulate(
     const double t_first = std::max(A0, B0_);
     const double last_start = C_end.back() - t_blk - reload;
     const double per_sub = (t_blk + reload) / double(nsub);
-    double wr = std::max(risc1, last_start);
+    const double b_rdy = cfg.bias ? risc1 + bk.bias_lat : -std::numeric_limits<double>::infinity();  // PLN2 (PLN-2)
+    double wr = std::max({risc1, b_rdy, last_start});
     const double p_act = tiles * act_cyc / fk;
     const double p_bias = cfg.bias ? bias_sub_cycles(tiles) / fk : 0.0;  // NAT: each subblock's bias pass
     double avail = last_start;
     for (int64_t j = 0; j < nsub; ++j) {
-        avail = std::max(avail, last_start + double(j + 1) * per_sub) + p_act + p_bias;
+        avail = std::max({avail, last_start + double(j + 1) * per_sub, j == 0 ? b_rdy : avail}) + p_act + p_bias;
         wr = std::max(wr, avail) + w;
     }
     double span = std::max({wr, C_end.back(), avail});
@@ -3074,8 +3096,13 @@ std::pair<double, Terms> sched(
     const double p_act = b.tiles * act_cyc / b.fk;
     const double p_bias = cfg.bias ? bias_sub_cycles(b.tiles) / b.fk : 0.0;  // NAT: each subblock's bias pass
     const double pa = p_act + p_bias, ns = double(b.nsub);
-    auto avail = [&](double j) { return last_start + std::max(per_sub + (j + 1) * pa, (j + 1) * per_sub + pa); };
-    const double wr = std::max({std::max(s.risc1, last_start) + ns * b.w, avail(0) + ns * b.w, avail(ns - 1) + b.w});
+    // PLN2 (PLN-2): the bias tiles reach the receivers bias_lat after the in1 sender's last block (s.risc1)
+    const double b_rdy = cfg.bias ? s.risc1 + b.bias_lat : -std::numeric_limits<double>::infinity();
+    auto avail = [&](double j) {
+        return std::max(last_start + std::max(per_sub + (j + 1) * pa, (j + 1) * per_sub + pa), b_rdy + (j + 1) * pa);
+    };
+    const double wr =
+        std::max({std::max({s.risc1, b_rdy, last_start}) + ns * b.w, avail(0) + ns * b.w, avail(ns - 1) + b.w});
     double span = std::max({wr, ce_last, avail(ns - 1)});
     if (b.out_door > 0.0) {  // ISR-7: the busiest door or link paces the writes (out_write_cycles, ISR-7d)
         span = std::max(span, last_start + per_sub + p_act + b.out_door);
@@ -3394,8 +3421,19 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     const double last_start = c_last - tb - b.reload;
     const double ns = double(b.nsub), per_sub = (tb + b.reload) / ns;
     const double pa = b.tiles * act_cyc / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0);
-    auto avail = [&](double j) { return last_start + std::max((j + 1) * per_sub + pa, per_sub + (j + 1) * pa); };
-    double wr = last_start + ns * b.w;
+    // PLN2 (DESIGN.md 2.51, PLN-2): the bias tiles reach the cores bias_lat (blk_at) after the in1 sender's last block:
+    // that block's delivery on the in1 chain, or after its slot frees (block nbt - 1 - nslot1 computed: at most
+    // last_start - (nslot1 - 1) t_blk) and one read, multicast and flag; not after the last block's compute starts
+    double b_rdy = -std::numeric_limits<double>::infinity();
+    if (cfg.bias) {
+        const double chain1 = nbt > 1 ? B0 + (nbt - 2.0) * cl[2] + cl_last[2] : B0;
+        const double gated = last_start - (double(b.nslot1) - 1.0) * tb + b.sem + x_m + x_w1 + b.fl1;
+        b_rdy = std::min(last_start, std::max(chain1, gated)) + b.bias_lat;
+    }
+    auto avail = [&](double j) {
+        return std::max(last_start + std::max((j + 1) * per_sub + pa, per_sub + (j + 1) * pa), b_rdy + (j + 1) * pa);
+    };
+    double wr = std::max(last_start, b_rdy) + ns * b.w;
     wr = std::max(wr, avail(0) + ns * b.w);
     wr = std::max(wr, avail(ns - 1) + b.w);
     double span = std::max({wr, c_last, avail(ns - 1)});

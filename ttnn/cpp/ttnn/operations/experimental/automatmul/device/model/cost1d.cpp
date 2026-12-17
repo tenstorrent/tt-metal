@@ -2677,6 +2677,13 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double w = wdc.first / fk, door_cyc = wdc.second;
     const double p_act = double(sh * sw) * act_cyc / fk +
                          (cfg.bias ? cost2d::bias_sub_cycles(double(sh * sw)) / fk : 0.0);  // NAT: + the bias pass
+    // PLN2 (DESIGN.md 2.51, PLN-2): the fused bias read. mm2d_in1_sender_writer (SKIP_MCAST) reads the core's pcn bias
+    // tiles after its K loop, on the in1 RISC that then writes the output: pcn page issues (C_ISS1_REQ) and one lone
+    // DRAM page's round trip (L_PAGE_DRAM, its fixed part at the clock as L0), from the core's last in1 landing. The
+    // compute's first bias pass (mm2d_compute: cb_wait_front(bias) at the last block's first subblock) waits for it, and
+    // the writer starts after it
+    const double bias_lat =
+        cfg.bias ? double(pcn) * C::C_ISS1_REQ / fk + noc::at_clock_us(C::L_PAGE_DRAM, noc::G_DOOR_NS, f) : 0.0;
     // KRN (DESIGN.md 2.41): a DRAM output goes posted; the writer's closing step is the fence in place of the last
     // subblock's ack round trip. KRN7 (DESIGN.md 2.41 "fence-early, priced"): the writer's fence is priced both ways and
     // the cheaper is the program's (Terms::fence_early; the debug hook FENCE_EARLY forces one). Flush-first: after the
@@ -2705,11 +2712,12 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const bool e = fe_arm.value_or(fe);
         const double last_start = C_last - t_blk - reload;
         const double per_sub = (t_blk + reload) / double(nsub);
-        double wr = std::max(r1v, last_start);
+        const double b_rdy = cfg.bias ? r1v + bias_lat : NEG;  // PLN2 (PLN-2): the bias tiles landed
+        double wr = std::max({r1v, b_rdy, last_start});
         double avail = last_start;
         std::optional<double> first;
         for (int64_t j = 0; j < nsub; ++j) {
-            avail = std::max(avail, last_start + double(j + 1) * per_sub) + p_act;
+            avail = std::max({avail, last_start + double(j + 1) * per_sub, j == 0 ? b_rdy : NEG}) + p_act;
             if (!first) {
                 first = avail;
             }
@@ -2995,7 +3003,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // and slots, with no strip read (the il read is ILCF2's bound): C_last is the later of the two
     const bool closed = !ilq && !sim_1d();
     const bool il_in0 = ilq && il_cf_enabled() && il0_enabled();
-    double C_last_c = 0.0;
+    double C_last_c = 0.0, r1_last_c = 0.0;
     if (closed || il_in0) {
         const bool pf = nslot0 > 2 && nb > 1, ra = !ilq && nslot1 > 2 && nb > 1;
         const bool ila = il_in0 && il_T1 >= 0.0;  // DBK (a)
@@ -3141,6 +3149,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double fill = std::max(A0, B0_);
         if (nb == 1) {
             C_last_c = fill + t_blk + reload;
+            r1_last_c = std::min(B0_, fill);  // PLN2 (PLN-2): the one in1 block's landing
         } else {
             const double nbd = double(nb);
             // the in0 chain's last interval: its last iteration issues no read (prefetched) and no prefetch
@@ -3234,6 +3243,10 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             }
             const double c_last = c_end + reload;
             C_last_c = c_last;
+            // PLN2 (PLN-2): the core's last in1 landing, for the bias read: block nb - 1 delivered on the strip chain
+            // (S1), or after its slot frees (block nb - 1 - nslot1 computed: at most c_end - nslot1 t_blk) and one
+            // strip block (W1); not after the last block's compute starts
+            r1_last_c = std::min(c_end - t_blk, std::max(S1(nb - 1), c_end - double(ns1i) * t_blk + W1));
             const double wait = (nbd - 2.0) * std::max(0.0, std::max(cl[1], cl[2]) - t_blk);
             if (cl[1] >= cl[2]) {
                 exp0 = wait;
@@ -3317,10 +3330,15 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     auto span_closed = [&](double C_last, bool e) {
         const double last_start = C_last - t_blk - reload;
         const double ns = double(nsub), per_sub = (t_blk + reload) / ns;
-        auto avail = [&](double j) { return last_start + std::max((j + 1.0) * per_sub + p_act, per_sub + (j + 1.0) * p_act); };
+        // PLN2 (PLN-2): the bias tiles land bias_lat after the core's last in1 landing (as span_of)
+        const double b_rdy = cfg.bias ? r1_last_c + bias_lat : NEG;
+        auto avail = [&](double j) {
+            return std::max(last_start + std::max((j + 1.0) * per_sub + p_act, per_sub + (j + 1.0) * p_act),
+                            b_rdy + (j + 1.0) * p_act);
+        };
         const double a0 = avail(0.0), an = avail(ns - 1.0);
         const double er = e ? fe_round / fk : 0.0;
-        double wr = std::max({last_start + ns * w + er, a0 + ns * w + er, an + w});
+        double wr = std::max({std::max(last_start, b_rdy) + ns * w + er, a0 + ns * w + er, an + w});
         if (door_cyc != 0.0) {
             wr = std::max(wr, a0 + door_cyc / fk);
         }

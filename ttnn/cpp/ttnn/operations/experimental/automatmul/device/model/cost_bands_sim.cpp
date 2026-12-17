@@ -278,6 +278,7 @@ struct Sim {
     std::optional<uint32_t> ring_c;
     uint32_t kt8 = 0, kr = 0;
     std::map<Core, std::array<double, 3>> pg_terms;
+    std::map<std::pair<bool, double>, std::map<Core, std::array<double, 3>>> pg_terms_x;  // PLN2: page_terms_at
     double mc_bytes = 0;
     double busy = 0;
 
@@ -338,17 +339,20 @@ struct Sim {
         }
         return double(kb) * (split ? rd1_iss(double(rd1_pieces(double(act_tb))), cpg) : 1.0);
     }
-    std::array<double, 3> page_terms(const Core& s) {
-        auto it = pg_terms.find(s);
-        if (it != pg_terms.end()) {
+    // PLN2 (DESIGN.md 2.51, PLN-2): page_terms of a DRAM page of pgb bytes (l1 false) for any page kind: the bias read
+    // of an L1-input program (GATHER) is a DRAM read though its activation is not
+    std::array<double, 3> page_terms(const Core& s) { return page_terms_at(s, pl.in_l1, double(act_tb)); }
+    std::array<double, 3> page_terms_at(const Core& s, bool l1, double pgb) {
+        auto& memo = (l1 == pl.in_l1 && pgb == double(act_tb)) ? pg_terms : pg_terms_x[std::make_pair(l1, pgb)];
+        auto it = memo.find(s);
+        if (it != memo.end()) {
             return it->second;
         }
         const int noc = pl.noc_a;
         const XY src = die.ph(s);
-        const double pgb = act_tb;
         // KRN RD1_SPLIT: a DRAM page on NoC1 lands as rd1_pieces(pgb) responses (a header flit each), and holds its
         // channel at the smaller request's efficiency
-        const bool sp1 = rd1_split() && noc == 1 && !pl.in_l1 && pgb > RD1_MAX;
+        const bool sp1 = rd1_split() && noc == 1 && !l1 && pgb > RD1_MAX;
         const double flit = sp1 ? double(rd1_pieces(pgb)) * double(noc::flits(RD1_MAX)) : double(noc::flits(pgb));
         const double effp = sp1 ? req_eff(RD1_MAX) / req_eff(pgb) : 1.0;
         double own = 0.0;
@@ -363,13 +367,13 @@ struct Sim {
         // ejection: the page's flits at the port's rate left over by the own weight landing
         const double ej = flit * C::EP_B_PER_CLK / (C::EP_B_PER_CLK - own);
         // L1 input: pages from every core's L1 bank: the mean lone read over the die's cores (no channel)
-        if (pl.in_l1) {
+        if (l1) {
             double sum = 0;
             for (const auto& [c, d] : die.phys_order) {
                 sum += noc::lat_read(noc, src, d, pgb, false, cpg);
             }
             const std::array<double, 3> r{ej, us(sum / double(die.phys_order.size())), 0.0};
-            pg_terms[s] = r;
+            memo[s] = r;
             return r;
         }
         const auto& doors = noc == 0 ? noc::EP_NOC0 : noc::EP_NOC1;
@@ -458,7 +462,7 @@ struct Sim {
         }
         // landing per page = max(ejection, slowest bank / 8); first page = the mean over the 8 banks
         const std::array<double, 3> r{std::max(ej, mtb / 8), us(sl / 8), us(xmax)};
-        pg_terms[s] = r;
+        memo[s] = r;
         return r;
     }
 
@@ -1346,23 +1350,25 @@ void Sim::closed() {
         // PRV-5 (DESIGN §2.42): a fused bias. astream_out reads an output core's w bias tiles (one 2 KB page each,
         // from DRAM through the bias's TensorAccessor) and waits on their barrier before its stream: the sender's first
         // issue waits for w page issues, the first response under the weight load and the rest landing (PAGE_NOC's
-        // terms; DRAM input only: with L1 input page_terms gives the L1 banks' latency, so the bias read stays unpriced
-        // there)
-        if (epi.bias && !pl.in_l1) {
+        // terms). PLN2 (DESIGN.md 2.51, PLN-2): with an L1 input (GATHER: l1s_astream.cpp reads its bias pages the
+        // same way, before its stream) the bias pages are still DRAM pages: PAGE_NOC's DRAM terms for a page of the
+        // bias tile's bytes (page_terms_at), where PRV-5 left them unpriced
+        if (epi.bias) {
             auto mw = pl.member_w.find(s0);
             if (mw != pl.member_w.end() && !(pl.ks > 1 && pl.member_of.at(s0).second > 0)) {
-                const auto t3 = page_terms(s0);
+                const double btb = double(hw::dt_tile_bytes(epi.bdt, 32));
+                const auto t3 = pl.in_l1 ? page_terms_at(s0, false, btb) : page_terms(s0);
                 const double wb = double(mw->second);
                 double iss = C::C_PG_ISSUE_DRAM, per = t3[0];
                 // PLN (DESIGN §2.50; FAB's open item, §2.41 item 4): under the fabric bit the stream's NoC1 bias pages
                 // split (astream_out amm_read_page): each page rd1_pieces(bias tile) <= 1 KiB commands, each further
                 // piece its plain issue (RD1_WS_PLAIN); where t3's activation page is not split itself, each page also
-                // lands as that many responses (a header flit each) at the smaller request's channel efficiency
-                const double btb = double(hw::dt_tile_bytes(epi.bdt, 32));
+                // lands as that many responses (a header flit each) at the smaller request's channel efficiency (PLN2:
+                // with an L1 input t3 is the bias page's own terms, split already)
                 if (rd1_split() && pl.noc_a == 1 && rd1_ws() >= 0.0 && btb > double(RD1_MAX)) {
                     const double pc = double(rd1_pieces(btb));
                     iss += (pc - 1.0) * rd1_ws();
-                    if (act_tb <= double(RD1_MAX)) {
+                    if (!pl.in_l1 && act_tb <= double(RD1_MAX)) {
                         per += (pc - 1.0) * double(noc::FLIT) / noc::LINK_B +
                                btb / noc::ch_bclk(fk / 1e3) * (1.0 / req_eff(double(RD1_MAX)) - 1.0 / req_eff(btb));
                     }
