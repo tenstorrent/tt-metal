@@ -31,3 +31,16 @@ State at 13:25 PST 12-17 (run 8454).
   look/spec-console-momo-s42.png, to say whether the VAD misses voice or the scene has other sound; put one line in look.json.
 - look.json (quality-predictor and loudness-noise lines) is written; add "lip-sync" and "speaker-similarity" lines after the crop sheet.
 - Chat reply rule: the message answers in its first sentence (replies over 800 characters are checked for it).
+
+## State at 13:24 PST (run 8454)
+
+- The first lip-sync run (t2077-sync) ended at 14 rows: it skipped the 40 calibration rows, whose inventory lines had the mp4 in the audio
+  column and "-" as video. inv-sync.tsv is fixed (video = the mp4) and now has 57 rows: 6 t2058 voice, 2 extra, 6 t2058 refpic (all done),
+  then 43 calibration: momo 10, t2062 srv 3, hedgehog 10, mallow 10, coffee 10.
+- Second run: `ttp detach t2077-sync2` (pid 2806924), log state/runs/8454/t2077-sync2.log, rc file state/runs/8454/t2077-sync2.rc,
+  about 80 s a clip, expected end about 14:20 PST. Check: `ttp detach --check .../8454/t2077-sync2.rc`.
+- Face-crop sheet of the 14 done rows read (look/sync-crops-14.png): the 12 t2058 clips track a human man, the 2 extras have no track.
+  look.json has the lip-sync and speaker-similarity lines for these; add the calibration lines after the second run.
+- At the wake: rows-sync.jsonl must have 57 rows (a failed clip: remove its sync-work/<label> folder, rerun run-sync.sh under the cap);
+  `fasth3-cpu $V -I looksync2077.py look/sync-crops.png` and read it (which calibration scenes have a human face track); the VAD check on
+  master-console-momo-s42; finish look.json; table2077.py; ROWS note; note to ltx-rt-mac; o1134 receipt; result.json (message, cells, no_push).

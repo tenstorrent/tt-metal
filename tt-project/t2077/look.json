@@ -9,5 +9,14 @@
  "loudness-noise": [
   "The two extra rows reproduce the FFmpeg R128 read of job 432: raw sound -9.2 (control) and -9.0 LUFS (coarse); FFmpeg ebur128 on the mp4 files -9.3 and -9.1; master-console-hedgehog-s42 -17.1 (read by the owner's agent: -9.2, -9.1, -17.0).",
   "flrq (level of the stretches the VAD calls non-speech) is not a hiss floor where the scene has other sound between the words (momo, streamer, coffee: -18 to -46 dBFS); the 10th-percentile floor is the steadier number."
+ ],
+ "lip-sync": [
+  "Face crops seen (private sheet look/sync-crops-14.png): the 12 Flash clips of task 2058 (6 with the voice, 6 with picture references) each give one S3FD track over the whole clip (254 frames at 25 fps), a human man facing the camera, the crop holds the whole face with the mouth in view.",
+  "The two extra clips of job 432 (hedgehog scene, 3D cartoon animals): S3FD finds no face track, so they have no lip-sync row; nothing was forced."
+ ],
+ "speaker-similarity": [
+  "Anchors on this voice file: its first half against its second half 0.765; three other speakers 0.108 to 0.186; clips that were not given the voice -0.17 to 0.17.",
+  "The 6 Flash voice clips of task 2058 read 0.486 to 0.657; the two extra clips of job 432 read 0.015 and 0.047, and each of their speech stretches alone reads 0.02 to 0.06, the range of clips that were not given the voice. Their scene has two cartoon speakers and the reference is a man's voice.",
+  "Cosine is over the speech that Silero VAD keeps, at 16 kHz; a clip with under 1 s of kept speech has no value."
  ]
 }
