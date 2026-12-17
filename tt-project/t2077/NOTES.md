@@ -65,3 +65,15 @@ State at 13:25 PST 12-17 (run 8454).
   look.json lip-sync line for the 19 new rows; `table2077.py`; `deliver2077.py`; tp-commit; `ttp note "$(cat out/rows-note.txt)"`;
   `ttp note --to ltx-rt-mac "$(cat out/mac-note.txt)"`; `ttp obligation receipt o1134`; `handoff2077.py`.
 - Coordinator update 14:13 PST (inv-sync.tsv and run-sync.sh uncommitted): both were already committed (0bb6b07036e6); acked.
+
+## State at 14:25 PST (run 8464, after its 3rd compaction)
+
+- `t2077-sync3` ended rc 0 at 14:18 PST: rows-sync.jsonl has 76 rows (49 with a face track). The 19 new rows all track; crop sheet
+  `/home/smarton/fasth3/data/t2077/look/sync-crops.png` read; look.json has their line.
+- Table rebuilt (`table2077.py`): /home/smarton/fasth3/private/t2077-sound-scores/ table.txt, table.csv, table.json, summary.json,
+  SHA256SUMS (`sha256sum -c` all OK).
+- Delivery texts rebuilt (`deliver2077.py`) in /home/smarton/fasth3/data/t2077/out/: message.txt (10073 chars, `@MACNOTE@` placeholder),
+  rows-note.txt (6961), mac-note.txt (3345).
+- Left, in order: `ttp note "$(cat out/rows-note.txt)"`; `ttp note --to ltx-rt-mac "$(cat out/mac-note.txt)"` (keep the id it prints);
+  `ttp obligation receipt o1134 "<paths, sha256, note ids>"`; `handoff2077.py <run dir>/result.json <mac note id> sent`;
+  `tp-commit --check`.

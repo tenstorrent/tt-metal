@@ -16,7 +16,8 @@
   "The two extra clips of job 432 (hedgehog scene, 3D cartoon animals): S3FD finds no face track, so they have no lip-sync row; nothing was forced.",
   "Calibration clips: only the momo scene (a human-looking woman facing the camera, speaking) gives a face track with speech, on every model: the crop holds her whole face, mouth in view. ErosMax web LSE-D 6.3-6.6 / LSE-C 4.2-4.7, TT Console 7.1-8.6 / 3.6-4.0, task 2062 srv (the same served recipe, another render) 6.3-6.7 / 4.4-5.0.",
   "Coffee on ErosMax web: S3FD tracks the barista (close shot, looking down, mouth shut, no speech in the sound): LSE-C 0.05-0.18. That is what a tracked face with no speech reads here. Coffee on TT Console is a wide shot, the face is under the detector's 100 px minimum: no track.",
-  "Hedgehog (3D cartoon animals) and mallow (2D anime girl): no face track on either model, so no lip-sync row; nothing was forced."
+  "Hedgehog (3D cartoon animals) and mallow (2D anime girl): no face track on either model, so no lip-sync row; nothing was forced.",
+  "The 19 other clips of the scenes with a human speaker (ErosMax fast momo s42-46, Mystic momo s42-46, and the 3+1, 4+1 and 5+1 Euler arms of task 2062 on the streamer scene, s42-44): each has one track of 254 or 255 frames with a face half size of 111 to 115 px; the crop sheet (look/sync-crops.png, read 14:19 PST 12-17) shows the same woman's face centred with the mouth in the crop on all 19. LSE-D 5.88 to 8.17, LSE-C 3.07 to 4.39, inside or next to the range of the calibration rows of these scenes (ErosMax web momo, Console momo, served 8+3 streamer: LSE-D 6.27 to 8.57, LSE-C 3.58 to 4.96)."
  ],
  "speaker-similarity": [
   "Anchors on this voice file: its first half against its second half 0.765; three other speakers 0.108 to 0.186; clips that were not given the voice -0.17 to 0.17.",
