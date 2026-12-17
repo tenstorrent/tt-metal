@@ -126,8 +126,9 @@ D2H and indices records keep their sizes.
   positions). A ref names the whole item even when only part of it falls in the chunk, so an item that spans several
   chunks has a ref in each, and the runtime replaces only the positions inside its own chunk.
 - **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, together with
-  `PREFILL_MTP_LEVELS > 0`, and above what one H2D socket page holds. With `PREFILL_USE_TRACE=1` it also needs
-  `supports_traced_media` (step 6 below).
+  `PREFILL_MTP_LEVELS > 0`, above what one H2D socket page holds, and with a first stage on more than one host
+  (`PREFILL_STAGE_HOSTS`): each host of that stage would decide on its own which chunks' media failed (#68209). With
+  `PREFILL_USE_TRACE=1` it also needs `supports_traced_media` (step 6 below).
 
 ## Integration steps
 
