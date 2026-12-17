@@ -363,60 +363,48 @@ def _cfg(info):
 
 @pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
 def test_use_mesh_independent_plans(mesh_device):
-    """CAL (DESIGN.md §2.48): each MeshDevice has its own clock model. Submeshes created after a mesh has planned, a
-    pin on one of them (amm.set_clock) and calls on them leave the mesh's plans as they were: no re-plan (the plan
-    cache is not cleared when a new device appears) and the same configurations; the mesh's contour id and pin do not
-    move. The mesh's TDP cap is the lowest over its dies, and every die passes the worker-map / DRAM-table check."""
+    """CAL (DESIGN.md §2.48): each MeshDevice has its own clock model. A model that splits its mesh into submeshes plans
+    on the first; a second submesh appearing afterwards, pinned to another clock (amm.set_clock) and called, leaves the
+    first one's plans as they were: no re-plan (the plan cache is not cleared when a new device appears), the same
+    configurations, and its contour id and pin do not move. The submeshes' TDP caps are their own dies'. (Only the
+    submeshes run: tt-metal refuses to close a submesh once its parent's command queue has been used.)"""
     K = N = 2048
     torch.manual_seed(0)
     w_t = torch.randn(K, N) / math.sqrt(K)
-    w = amm.prepare_weight(mesh_device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
     Ms = (32, 128, 512, 2048)
 
     def call(dev, wt, M):
-        torch.manual_seed(1)
-        a_t = torch.randn(1, 1, M, K) * 0.5
-        a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
-                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                            mesh_mapper=ttnn.ReplicateTensorToMesh(dev) if dev.get_num_devices() > 1 else None)
+        a, a_q = act(dev, M, K)
         y = amm.matmul(a, wt)
-        got = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMeshToTensor(dev, dim=0) if dev.get_num_devices() > 1 else None)
-        got = got.float().reshape(-1, M, N)[0]
-        assert pcc(got, a_t.reshape(M, K) @ w_t) >= 0.99
+        assert pcc(ttnn.to_torch(y).float().reshape(M, N), a_q.reshape(M, K) @ w_t) >= 0.99
         ttnn.deallocate(y)
         ttnn.deallocate(a)
-        return dict(wt.last_info)
+        return _cfg(dict(wt.last_info))
 
-    c0 = amm.clock(mesh_device)
-    nd = mesh_device.get_num_devices()
-    assert len(c0["tdps_w"]) == nd, c0
-    read = [t for t in c0["tdps_w"] if t is not None]
-    if read:
-        assert c0["tdp_w"] == min(read), c0
-    amm._op().automatmul_check_dies(mesh_device)
-    print(f"CAL mesh clock: {c0}")
-    base = {M: _cfg(call(mesh_device, w, M)) for M in Ms}
+    s0, s1 = mesh_device.create_submeshes(ttnn.MeshShape(1, 1))[:2]
+    w0 = amm.prepare_weight(s0, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    c0 = amm.clock(s0)
+    assert len(c0["tdps_w"]) == 1, c0
+    print(f"CAL submesh 0 clock: {c0}")
+    base = {M: call(s0, w0, M) for M in Ms}
     n0 = planned()
-    subs = mesh_device.create_submeshes(ttnn.MeshShape(1, 1))
     try:
-        for i, sub in enumerate(subs[:2]):
-            cs = amm.clock(sub)
-            assert cs["contour_id"] != c0["contour_id"], (cs, c0)  # a model of its own
-            if i == 0:
-                amm.set_clock(sub, 800)  # (before CAL: the process model, so every device's plans moved)
-            w_s = amm.prepare_weight(sub, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
-            for M in (128, 2048):
-                call(sub, w_s, M)
-        assert amm.clock(subs[0])["pin_mhz"] == 800
+        c1 = amm.clock(s1)  # the second device's first sight
+        assert c1["contour_id"] != c0["contour_id"], (c1, c0)  # a model of its own
+        amm.set_clock(s1, 800)  # (before CAL: the process model, so every device's plans moved)
+        w1 = amm.prepare_weight(s1, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+        for M in (128, 2048):
+            call(s1, w1, M)
+        assert amm.clock(s1)["pin_mhz"] == 800
         n1 = planned()
-        again = {M: _cfg(call(mesh_device, w, M)) for M in Ms}
-        assert planned() == n1, "the mesh re-planned after submeshes appeared (the plan cache was cleared)"
+        assert n1 > n0  # (the second submesh planned for itself)
+        again = {M: call(s0, w0, M) for M in Ms}
+        assert planned() == n1, "submesh 0 re-planned after submesh 1 appeared (the plan cache was cleared)"
         assert again == base, (again, base)
-        c1 = amm.clock(mesh_device)
-        assert c1["contour_id"] == c0["contour_id"] and c1["pin_mhz"] is None, (c1, c0)
-        assert n1 > n0  # (the submesh calls planned for themselves)
+        c2 = amm.clock(s0)
+        assert c2["contour_id"] == c0["contour_id"] and c2["pin_mhz"] is None, (c2, c0)
     finally:
-        amm.set_clock(subs[0], None)
+        amm.set_clock(s1, None)
 
 
 def test_use_calibrate(device, monkeypatch, tmp_path):

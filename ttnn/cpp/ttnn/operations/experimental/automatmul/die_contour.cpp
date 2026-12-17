@@ -520,7 +520,8 @@ void resolve_contour(Seen& e, tt::tt_metal::distributed::MeshDevice* device) {
     } else if (c) {
         e.src = "the mesh's cache record " + clk::cache_path(*e.key);
     } else {
-        const bool rejected = e.key && std::filesystem::exists(clk::cache_path(*e.key));
+        std::error_code ec;
+        const bool rejected = e.key && std::filesystem::exists(clk::cache_path(*e.key), ec);
         c = default_contour(e.tdp);
         e.src = default_src(e.tdp);
         if (rejected) {

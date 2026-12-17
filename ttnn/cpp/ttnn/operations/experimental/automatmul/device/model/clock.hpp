@@ -163,7 +163,7 @@ Contour contour_from_record_json(const std::string& json_text);
 std::optional<Contour> read_cache(const std::string& path, const std::optional<std::string>& fw = std::nullopt,
                                   std::optional<double> tdp = std::nullopt);
 std::string cache_dir();                      // AMM_CACHE_DIR or ~/.cache/automatmul
-std::string cache_path(const std::string& key);  // contour_<key>.json
+std::string cache_path(const std::string& key);  // contour_<key>.json (a key over 160 characters: contour_mesh<n>_<hash>.json)
 std::string key_of(const std::vector<uint64_t>& chip_ids);  // "+".join("%016x")
 // AMM_DIE_CONTOUR, else the cache of key, else nullopt (_clockcal.resolve)
 std::optional<Contour> resolve(const std::optional<std::string>& key, const std::optional<std::string>& fw = std::nullopt,
