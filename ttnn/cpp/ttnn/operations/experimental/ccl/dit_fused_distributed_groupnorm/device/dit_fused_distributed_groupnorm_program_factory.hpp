@@ -14,6 +14,18 @@
 
 namespace ttnn::experimental::prim {
 
+// The reduction grid is num_virtual_cols group columns of num_virtual_rows
+// cores each, laid out as (num_virtual_cols * col_replication) x
+// num_actual_rows cores. It depends on the input only through the channel count
+// and, for inputs with fewer tile rows than the grid has rows, the tile row
+// count.
+struct DitFusedDistributedGroupnormGrid {
+    uint32_t num_virtual_cols = 1;
+    uint32_t num_virtual_rows = 1;
+    uint32_t num_actual_rows = 1;
+    uint32_t col_replication = 1;
+};
+
 struct DitFusedDistributedGroupnormSharedVariables {
     // reader_kernel_ids = {sender (mcast-group master), receiver}. Multi-core mcast layout:
     // sender cores run the master reader (intra-device combine + fabric + mcast-back), receiver
@@ -36,25 +48,10 @@ struct DitFusedDistributedGroupnormSharedVariables {
     std::vector<tt::tt_metal::CoreCoord> virtual_cores;
     std::vector<tt::tt_metal::CoreCoord> sender_virtual_cores;
     std::vector<tt::tt_metal::CoreCoord> receiver_virtual_cores;
-    uint32_t num_virtual_rows = 1;
     uint32_t per_core_Nt = 1;
-    // The rest of the grid the program was built on (gn_choose_grid), checked
-    // on every cache hit.
-    uint32_t num_virtual_cols = 1;
-    uint32_t num_actual_rows = 1;
-    uint32_t col_replication = 1;
-};
-
-// The reduction grid is num_virtual_cols group columns of num_virtual_rows
-// cores each, laid out as (num_virtual_cols * col_replication) x
-// num_actual_rows cores. It depends on the input only through the channel count
-// and, for inputs with fewer tile rows than the grid has rows, the tile row
-// count.
-struct DitFusedDistributedGroupnormGrid {
-    uint32_t num_virtual_cols = 1;
-    uint32_t num_virtual_rows = 1;
-    uint32_t num_actual_rows = 1;
-    uint32_t col_replication = 1;
+    // The grid the program was built on (gn_choose_grid), checked on every
+    // cache hit.
+    DitFusedDistributedGroupnormGrid grid;
 };
 
 DitFusedDistributedGroupnormGrid gn_choose_grid(const DitFusedDistributedGroupnormParams& args, const Tensor& input);
