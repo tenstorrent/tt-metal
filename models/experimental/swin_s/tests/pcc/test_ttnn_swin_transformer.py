@@ -17,7 +17,7 @@ from models.experimental.swin_s.tests.pcc.test_ttnn_swin_transformer_block impor
 from models.experimental.swin_s.tests.pcc.test_ttnn_patchmerging import (
     create_custom_mesh_preprocessor as create_custom_mesh_preprocessor_patch_merging,
 )
-from models.experimental.swin_s.common import load_torch_model, SWIN_S_L1_SMALL_SIZE
+from models.experimental.swin_s.common import load_torch_model, swin_s_depths, SWIN_S_L1_SMALL_SIZE
 from models.experimental.swin_s.tt.common import (
     input_memory_config,
     preprocess_layernorm_parameter,
@@ -91,9 +91,9 @@ def custom_preprocessor(torch_model, name, mesh_mapper=None):
 
         tranformer_block_preprocessor = create_custom_mesh_preprocessor_transformer_block(mesh_mapper)
         patch_merging_preprocessor = create_custom_mesh_preprocessor_patch_merging(mesh_mapper)
-        depths_list = [2, 2, 18, 2]
+        index_list = [1, 3, 5, 7]
+        depths_list = [len(torch_model.features[index]) for index in index_list]
         for i_stage in range(len(depths_list)):
-            index_list = [1, 3, 5, 7]
             parameters["features"][index_list[i_stage]] = {}
             for i_layer in range(depths_list[i_stage]):
                 parameters["features"][index_list[i_stage]][i_layer] = {}
@@ -144,8 +144,9 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
     ],
 )
 def test_swin_s_transformer(device, use_pretrained_weight, reset_seeds, model_location_generator):
+    depths = swin_s_depths()
     torch_model = SwinTransformer(
-        patch_size=[4, 4], embed_dim=96, depths=[2, 2, 18, 2], num_heads=[3, 6, 12, 24], window_size=[7, 7]
+        patch_size=[4, 4], embed_dim=96, depths=depths, num_heads=[3, 6, 12, 24], window_size=[7, 7]
     )
 
     if use_pretrained_weight:
@@ -173,7 +174,7 @@ def test_swin_s_transformer(device, use_pretrained_weight, reset_seeds, model_lo
         parameters,
         patch_size=[4, 4],
         embed_dim=96,
-        depths=[2, 2, 18, 2],
+        depths=depths,
         num_heads=[3, 6, 12, 24],
         window_size=[7, 7],
         attn_mask_tuple=attn_mask_tuple,
