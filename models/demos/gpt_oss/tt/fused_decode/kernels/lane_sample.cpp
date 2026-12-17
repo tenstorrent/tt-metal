@@ -17,12 +17,20 @@
 // (never d). The device acceptance (batched.py _next_inputs: d == out) is unchanged.
 // ENC_IN (DFLASH_SAMPLE_ENCIN, with LEV): no enc tensor; arg 7 is d_tok and arg 8 look ([1, 1, ROWS, 1] FP32 tiles):
 // enc[x] = d_tok[x] | (look[x] >= 0) << 20 for this core's draft rows only (the 7 small ops that built enc, gone).
-// MERGE (DFLASH_SAMPLE_MERGE): vals / idx (and the drafter's) are one tensor each (see build_lists); NCT counts devices.
+// MERGE (DFLASH_SAMPLE_MERGE): vals / idx (and the drafter's) are one tensor each (see build_lists); NCT counts
+// devices.
+//
+// TREE_DRAFT (DFLASH_LANE_TREE, the drafter's draws; lane_tree.hpp): rows of steps 1 .. 3 also write a sibling drawn
+// without the row's token in column 1 (b, a2', a3'; -1: none), step 1 the tree gate in column 2 (1: q's top weight
+// below TREE_GATE / 65536 of its kept mass), step 2 a second draw b2 in column 2. The output is [ROWS, 32].
+// LANE_TREE (with LEV, not ENC_IN; common arg 8: the block attention's user-major positions, LT_FLAG on a tree user's
+// first word): a tree user's rows are tree nodes (pos: their logical positions): a node with two children takes
+// rrs2x over them (q: the drafter list of its depth + 1), with one child lev_row, a leaf a plain draw.
 //
 // runtime args: [rt, r_lo, r_hi] (this core's rows r_lo .. r_hi - 1 of output row tile rt: several cores per tile,
-// each writing only its rows' face rows of the output tile); common runtime args: [vals, idx, pos_rows, params, out (, drafter vals, drafter idx, enc)]
-// compile-time args: [NCT, U, PER_DEV, VOCAB, ROWS, K, cb, B, ROW0, DROW0, LROWS, DLROWS, accessors (vals, idx,
-// pos_rows, params, out (, drafter vals, drafter idx, enc))]
+// each writing only its rows' face rows of the output tile); common runtime args: [vals, idx, pos_rows, params, out (,
+// drafter vals, drafter idx, enc)] compile-time args: [NCT, U, PER_DEV, VOCAB, ROWS, K, cb, B, ROW0, DROW0, LROWS,
+// DLROWS, accessors (vals, idx, pos_rows, params, out (, drafter vals, drafter idx, enc))]
 
 #include <stdint.h>
 
@@ -55,6 +63,9 @@ inline int32_t order_key(uint32_t bits) {
 }  // namespace
 
 #include "sample_row.hpp"
+#if defined(TREE_DRAFT) || defined(LANE_TREE)
+#include "lane_tree.hpp"
+#endif
 
 #ifndef SEED_SALT
 #define SEED_SALT 0u
@@ -248,7 +259,85 @@ void kernel_main() {
         for (uint32_t r = 0; r < 32; ++r) {
             dcnt[r] = 0;
         }
+#ifdef LANE_TREE
+#ifdef ENC_IN
+#error "LANE_TREE: the enc tensor form only"
+#endif
+        // the tree flags: the block attention's user-major positions (LT_FLAG on a tree user's first word)
+        const uint32_t fl_addr = get_common_arg_val<uint32_t>(8);
+        constexpr auto f_args = TensorAccessorArgs<e_args.next_compile_time_args_offset()>();
+        const uint32_t fb = qtb + 384 + 256 + 512;  // (after pk, qh)
+        noc_async_read(TensorAccessor(f_args, fl_addr, ROWS * 4).get_noc_addr(0), fb, ROWS * 4);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        const volatile tt_l1_ptr uint32_t* fl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fb);
+        auto tflag = [&](uint32_t uu) -> bool { return (fl[8 * uu] & LT_FLAG) != 0; };
+        // each row's drafter list row (-1: none): a chain row's next row (a drafter-sampled draft), a tree node's
+        // children's step (depth + 1); rows sharing one are built once (owner) and copied
+        int32_t dsl[32];
+        uint32_t own[32];
+        int32_t dmin = 0x7FFFFFFF, dmax = -1;
+        for (uint32_t r = 0; r < 32; ++r) {
+            dsl[r] = -1;
+            own[r] = r;
+            const uint32_t row = rt * 32 + r;
+            if (r < r_lo || r >= r_hi || row >= ROWS) {
+                continue;
+            }
+            const uint32_t uu = row % U, ss = row / U;
+            int32_t d = -1;
+            if (tflag(uu) && ss < 8) {
+                d = LT_C1[ss] == 0xFF ? -1 : static_cast<int32_t>((LT_DEPTH[ss] + 1) * U + uu);
+            } else if (ss < B - 1 && ((enc[row + U] >> 20) & 1) == 0) {
+                d = static_cast<int32_t>(row + U);
+            }
+            if (d < static_cast<int32_t>(DROW0) || d >= static_cast<int32_t>(DROW0 + DLROWS)) {
+                d = -1;
+            }
+            dsl[r] = d;
+            if (d >= 0) {
+                for (uint32_t r2 = r_lo; r2 < r; ++r2) {
+                    if (dsl[r2] == d) {
+                        own[r] = r2;
+                        break;
+                    }
+                }
+                dmin = d < dmin ? d : dmin;
+                dmax = d > dmax ? d : dmax;
+            }
+        }
+        if (dmax >= 0) {
+            for (uint32_t t = (dmin - DROW0) / 32; t <= (dmax - DROW0) / 32; ++t) {
+                bool any = false;
+                for (uint32_t r = r_lo; r < r_hi; ++r) {
+                    any = any || (dsl[r] >= 0 && (static_cast<uint32_t>(dsl[r]) - DROW0) / 32 == t);
+                }
+                if (!any) {
+                    continue;
+                }
+                build_lists(s_dv, s_di, t, NCT, K, PER_DEV, VOCAB, vb, ib, dl, dcnt, [&](uint32_t rr) -> int32_t {
+                    const int32_t orow = static_cast<int32_t>(DROW0 + t * 32 + rr);
+                    for (uint32_t r = r_lo; r < r_hi; ++r) {
+                        if (dsl[r] == orow && own[r] == r) {
+                            return static_cast<int32_t>(r);
+                        }
+                    }
+                    return -1;
+                });
+            }
+            for (uint32_t r = r_lo; r < r_hi; ++r) {
+                if (dsl[r] >= 0 && own[r] != r) {
+                    for (uint32_t w = 0; w < 64; ++w) {
+                        dl[r * 64 + w] = dl[own[r] * 64 + w];
+                    }
+                    dcnt[r] = dcnt[own[r]];
+                }
+            }
+        }
+        if (false) {
+#else
         if (d_hi >= DROW0) {
+#endif
             const uint32_t t0 = d_lo < DROW0 ? 0 : (d_lo - DROW0) / 32, t1 = (d_hi - DROW0) / 32;
             for (uint32_t t = t0; t <= t1 && t * 32 < DLROWS; ++t) {
                 build_lists(s_dv, s_di, t, NCT, K, PER_DEV, VOCAB, vb, ib, dl, dcnt, [&](uint32_t r) -> int32_t {
@@ -284,7 +373,36 @@ void kernel_main() {
                 tok = pick(tid, tw, keep, total, draw_u(seed, pos[row]));
             }
 #ifdef LEV
-            if (lev) {
+#ifdef LANE_TREE
+            const uint32_t tu = row % U, ts = row / U;
+            if (tflag(tu) && ts < 8) {  // (a tree node: its own rule, no chain LEV)
+                if (keep <= 1) {
+                } else if (LT_C1[ts] != 0xFF && dcnt[r] > 0) {
+                    uint32_t qtot = 0;
+                    const uint32_t qk = row_weights(
+                        dl + r * 64, dcnt[r], LEVQ_INV(prm[u + 1]), prm[u + 2], prm[u + 3], qkey, qid, qw, qtot, pk);
+                    const uint32_t c1 = enc[LT_C1[ts] * U + tu] & 0xFFFFFu;
+                    tok = LT_C2[ts] == 0xFF ? lev_row(tid, tw, keep, total, qid, qw, qk, qtot, c1, seed, pos[row], qh)
+                                            : rrs2x(
+                                                  tid,
+                                                  tw,
+                                                  keep,
+                                                  total,
+                                                  qid,
+                                                  qw,
+                                                  qk,
+                                                  qtot,
+                                                  c1,
+                                                  enc[LT_C2[ts] * U + tu] & 0xFFFFFu,
+                                                  seed,
+                                                  pos[row],
+                                                  qh);
+                } else if (lev) {  // (a leaf: a plain draw; with !lev it was drawn above)
+                    tok = pick(tid, tw, keep, total, draw_u(seed, pos[row]));
+                }
+            } else
+#endif
+                if (lev) {
                 uint32_t qtot = 0;
                 const uint32_t qk =
                     row_weights(dl + r * 64, dcnt[r], LEVQ_INV(prm[u + 1]), prm[u + 2], prm[u + 3], qkey, qid, qw, qtot, pk);
@@ -292,6 +410,26 @@ void kernel_main() {
             }
 #endif
             of[(r / 16) * 512 + (r % 16) * 16] = static_cast<float>(tok);
+#ifdef TREE_DRAFT
+            {
+                const uint32_t ts = row / U;
+                float c1 = -1.0f, c2 = 0.0f;
+                if (ts >= 1 && ts <= 3 && keep > 1) {
+                    const uint32_t sib = pick_excl(tid, tw, keep, total, tok, draw_u(seed ^ LT_SIB_SALT, pos[row]));
+                    c1 = sib == 0xFFFFFFFFu ? -1.0f : static_cast<float>(sib);
+                    if (ts == 1) {
+                        c2 = (static_cast<uint64_t>(tw[0]) << 16) < static_cast<uint64_t>(TREE_GATE) * total ? 1.0f
+                                                                                                             : 0.0f;
+                    } else if (ts == 2) {
+                        c2 = static_cast<float>(pick(tid, tw, keep, total, draw_u(seed ^ LT_B2_SALT, pos[row])));
+                    }
+                } else if (ts == 2) {
+                    c2 = static_cast<float>(tok);  // (one kept token: b2 is it)
+                }
+                of[(r / 16) * 512 + (r % 16) * 16 + 1] = c1;
+                of[(r / 16) * 512 + (r % 16) * 16 + 2] = c2;
+            }
+#endif
         }
     }
     for (uint32_t r = r_lo; r < r_hi; ++r) {

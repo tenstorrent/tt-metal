@@ -433,6 +433,8 @@ class BlockAttention:
             defines += [("BA_SKIP_KV", os.environ["BA_SKIP_KV"])]
         if self.spec_tree:
             defines.append(("BA_SPEC_TREE", "1"))
+        if getattr(self, "lane_tree", False):  # (DFLASH_LANE_TREE: flagged users' tree masks, dflash/batched.py)
+            defines.append(("BA_LANE_TREE", "1"))
         defines += [("BA_TQ", str(self.Tt)), ("BA_GX", str(gx)), ("BA_NKV", str(self.nkv))]
         if self.tq2:
             defines.append(("BA_TQC", "2"))  # (readers / writers: both Q tiles on each core, no leader / partner)

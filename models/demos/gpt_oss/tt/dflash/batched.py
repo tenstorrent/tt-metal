@@ -62,6 +62,12 @@ TWO_RISC = os.environ.get("DFLASH_SAMPLE_2RISC", "0") == "1"
 # DFLASH_SAMPLE_SEG=S: the fold's y written segment-major [S R, H / S] (ttnn.topk is cheaper on taller, narrower
 # rows); the fetch merges each row's S x 32 segment winners (lane_fold_fetch.cpp SEG)
 SEG = int(os.environ.get("DFLASH_SAMPLE_SEG", "0") or 0)
+# DFLASH_LANE_TREE (with DFLASH_SAMPLE_LEV, DFLASH_LANE_KCAP, not ENCIN): block-8 lanes verify an 8-row draft tree
+# [t0, a, a2, a3, a3', a2', b, b2] (fused_decode/kernels/lane_tree.hpp) in place of the 7-draft chain for users whose
+# drafter's depth-1 top weight is below DFLASH_LANE_TREE_GATE (default 0.95) of its kept mass; exact (recursive
+# rejection over siblings drawn without replacement). _lane_tree_* below.
+LANE_TREE = os.environ.get("DFLASH_LANE_TREE", "0") == "1"
+LANE_TREE_GATE = float(os.environ.get("DFLASH_LANE_TREE_GATE", "0.95"))
 
 
 def _risc_split(units, allc, mk_kernel, mk_cb):
@@ -1475,11 +1481,14 @@ class _LaneSample:
 
     DRAFT_SALT = 0x2545F491  # (the drafter's draws: a stream of their own)
 
-    def sample(self, g, mesh, pos_rows, params, users, rows=None, row0=0, salt=0, lev=None):
+    def sample(self, g, mesh, pos_rows, params, users, rows=None, row0=0, salt=0, lev=None, tree=None):
         """g: gather()'s lists for output rows row0 .. row0 + R - 1 -> [1, 1, rows, 1] FLOAT32 draws (rows below row0:
         0). lev (DFLASH_SAMPLE_LEV): (the drafter's gathered lists for output rows drow0 .., drow0, enc [1, rows]
         UINT32: each row's proposed draft | 1 << 20 for a lookup draft): rows verifying drafter-sampled drafts take
-        Leviathan's accept / residual (kernels/lane_sample.cpp LEV)."""
+        Leviathan's accept / residual (kernels/lane_sample.cpp LEV). tree (DFLASH_LANE_TREE): "draft" (the drafter's
+        draws: TREE_DRAFT, a [1, 1, rows, 32] output with the siblings / gate in columns 1, 2), or with lev the block
+        attention's user-major positions carrying the tree flags (LANE_TREE: tree users' rows verified as tree nodes;
+        pos_rows: the logical positions)."""
         from ..fused_decode.boundary import KERNEL_DIR
 
         lrows, width = g[0].shape[-2], g[0].shape[-1]
@@ -1491,8 +1500,10 @@ class _LaneSample:
         if merged:
             assert K == TILE, width
             g = (g[0], g[0])
-        tok = ttnn.empty([1, 1, rows, 1], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
-                         memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        tree_draft = isinstance(tree, str)
+        assert not tree_draft or (tree == "draft" and lev is None)
+        tok = ttnn.empty([1, 1, rows, TILE if tree_draft else 1], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                         device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         grid = mesh.compute_with_storage_grid_size()
         # rows per core: the RISC-bound per-row work (list merge, weights, draw: ~38 us a row) over as many cores as
         # the grid has (DFLASH_SAMPLE_RPC caps it; 32: one core per row tile)
@@ -1510,12 +1521,17 @@ class _LaneSample:
             dg = lev[0]
             assert (len(dg) == 1) == merged and dg[0].shape[-1] == width
             io += [dg[0], dg[-1]] + list(lev[2:])
+        if tree is not None and not tree_draft:  # (LANE_TREE: the flags, common arg 8)
+            assert lev is not None and not encin, "lane tree verify: LEV with the enc tensor"
+            io.append(tree)
         for t in io:
             ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         al = lambda n: (n + 63) // 64 * 64
         size = 64 + 2 * 4096 + al(rows * 4) + al(users * 16) + 4096 + 32 * 32 * 8 + 384 + 256  # (+ packed words)
         if lev is not None:
             size += al(rows * 4) + 32 * 32 * 8 + 384 + 512  # (+ lev_row's q table)
+        if tree is not None and not tree_draft:
+            size += al(rows * 4) + 64  # (+ the tree flags)
         defines = [("SEED_SALT", f"{salt}u")] if salt else []
         if lev is not None:
             defines.append(("LEV", "1"))
@@ -1523,6 +1539,10 @@ class _LaneSample:
             defines.append(("ENC_IN", "1"))
         if merged:
             defines.append(("MERGE", "1"))
+        if tree_draft:
+            defines += [("TREE_DRAFT", "1"), ("TREE_GATE", f"{int(round(LANE_TREE_GATE * 65536))}ull")]
+        elif tree is not None:
+            defines.append(("LANE_TREE", "1"))
         from .argmax import LEV_QSCALE  # (DFLASH_LEV_QTEMP: the drafter's draws and the verify's q, same scale)
 
         if LEV_QSCALE and salt == self.DRAFT_SALT:
@@ -2651,7 +2671,9 @@ class BatchedVerify:
         v0.deallocate(True)
         v1.deallocate(True)
         ba = self.swin_attn if cfg.sliding_window else self.block_attn
-        out = ba(qk2, k_cache, v_cache, pos[self.block], pt, self.sinks[li], cfg.scaling, q_heads=nh)
+        pba = getattr(self, "pos_ba", None)  # (DFLASH_LANE_TREE: the positions with the tree flags)
+        out = ba(qk2, k_cache, v_cache, pos[self.block] if pba is None else pba, pt, self.sinks[li], cfg.scaling,
+                 q_heads=nh)  # fmt: skip
         qk2.deallocate(True)
         return out
 
@@ -2870,6 +2892,88 @@ def _tail_accept(r, pk, d_tok):
     return v_tok
 
 
+def _lane_tree_prog(r, kernel, io, ct, cargs, size, ncores=1, rargs=None, acc=None):
+    """One generic_op of a DFLASH_LANE_TREE kernel: `ncores` cores (rargs: per-core runtime args), one CB of size bytes;
+    acc: the tensors whose accessor args follow ct (default io)."""
+    from ..fused_decode.boundary import KERNEL_DIR
+
+    grid = r.mesh.compute_with_storage_grid_size()
+    cl = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)][:ncores]
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cl])
+    ra = ttnn.RuntimeArgs()
+    for i, c in enumerate(cl):
+        ra[c.x][c.y] = list(rargs[i]) if rargs is not None else []
+    for t in io if acc is None else acc:
+        ct = ct + ttnn.TensorAccessorArgs(t).get_compile_time_args()
+    k = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / kernel), core_ranges=cores, compile_time_args=ct,
+                              runtime_args=ra, common_runtime_args=cargs,
+                              config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
+                                                                       noc=ttnn.NOC.NOC_0))  # fmt: skip
+    c = ttnn.CBDescriptor(total_size=size, core_ranges=cores, format_descriptors=[
+        ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.float32, page_size=size)])  # fmt: skip
+    uniq = []
+    for t in io:
+        if not any(t is x for x in uniq):
+            uniq.append(t)
+    ttnn.generic_op(uniq, ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[c]))
+
+
+def _lane_tree_glue(r, d_samp):
+    """(DFLASH_LANE_TREE) the drafter's tree draws [1, 1, rows, 32] -> the drafts [1, 1, rows, 1] FLOAT32 (tree users:
+    slots 4 .. 7 = a3', a2', b, b2), r.vpos_rows (logical positions) and r.pos_ba (flagged user-major positions)
+    (kernels/lane_tree_glue.cpp)."""
+    out = ttnn.empty([1, 1, r.rows, 1], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=r.mesh,
+                     memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    io = [d_samp, r.look, r.kcap, r.pos_rows, r.pos[r.block], out, r.vpos_rows, r.pos_ba]
+    nrt = r.rows // TILE
+    al = lambda n: (n + 63) // 64 * 64
+    size = 64 + 2 * nrt * 4096 + 4096 + 2 * al(r.rows * 4)
+    _lane_tree_prog(r, "lane_tree_glue.cpp", io, [r.users, r.rows, 0], [t.buffer_address() for t in io], size)
+    return out
+
+
+def _lane_tree_walk(r, d_tok, v_tok):
+    """(DFLASH_LANE_TREE) tree users' accepted paths rewritten as chains in d_tok / v_tok (in place); r.tree_mv: the K / V
+    moves (kernels/lane_tree_walk.cpp)."""
+    io = [r.pos_ba, d_tok, v_tok, r.tree_mv]
+    nrt = r.rows // TILE
+    al = lambda n: (n + 63) // 64 * 64
+    size = 64 + al(r.rows * 4) + al(r.users * 64) + 2 * nrt * 4096
+    _lane_tree_prog(r, "lane_tree_walk.cpp", io, [r.users, r.rows, 0], [t.buffer_address() for t in io], size)
+
+
+def _lane_kv_move(r):
+    """(DFLASH_LANE_TREE) the moves r.tree_mv applied to every target and drafter layer's K / V caches
+    (kernels/lane_kv_move.cpp; units (layer, user) over the grid)."""
+    v = r.verify
+    tc = [v.kv_cache[li] for li in range(len(r.model.layers))]
+    dc = list(r.draft.caches)
+    assert all(k.dtype == ttnn.bfloat8_b for k, _ in tc) and all(k.dtype == ttnn.bfloat16 for k, _ in dc)
+    swa = 0
+    for li, layer in enumerate(r.model.layers):
+        if layer.self_attn.config.sliding_window:
+            swa |= 1 << li
+    nt, nd, U = len(tc), len(dc), r.users
+    assert nt <= 32
+    grid = r.mesh.compute_with_storage_grid_size()
+    units = (nt + nd) * U
+    ncores = min(units, grid.x * grid.y)
+    rargs = [(c * units // ncores, (c + 1) * units // ncores) for c in range(ncores)]
+    bt, bd = tc[0][0].shape[2], dc[0][0].shape[2]
+    nkv_t, nkv_d = v.local_kv_heads, r.draft.nkv
+    pt, ps, pd = v.page_table, v.swa_page_table, r.draft.page_table
+    io = [r.tree_mv, tc[0][0], pt, dc[0][0], pd]
+    cargs = [r.tree_mv.buffer_address(), pt.buffer_address(), ps.buffer_address(), pd.buffer_address(), swa]
+    for k, vv in tc + dc:
+        cargs += [k.buffer_address(), vv.buffer_address()]
+    ct = [U, nt, nd, nkv_t, nkv_d, bt, bd, pt.shape[-1] * 4, pd.shape[-1] * 4, 0]
+    size = 64 + (U * 64 + 63) // 64 * 64 + 64 + 2 * 2 * max(nkv_t, nkv_d) * 2 * 2048
+    # (every cache is an input: the program's buffers; the same accessor layout for each layer's)
+    _lane_tree_prog(
+        r, "lane_kv_move.cpp", io + [ps] + [t for kv in tc + dc for t in kv], ct, cargs, size, ncores, rargs, acc=io
+    )
+
+
 class _Lane:
     """One lane's persistent per-round state (BatchedDFlashRunner: 32 users per lane)."""
 
@@ -3004,6 +3108,11 @@ class BatchedDFlashRunner:
             )
             lane.samp_w = None
             lane.round_out = None
+            if LANE_TREE and B == 8 and SAMPLE_LEV and LANE_KCAP and not ENCIN:
+                # (DFLASH_LANE_TREE) the round's logical positions, the block attention's flagged positions, the moves
+                lane.vpos_rows = _replicate(mesh, torch.zeros(1, self.rows, dtype=torch.int32), ttnn.uint32)
+                lane.pos_ba = _replicate(mesh, torch.zeros(self.rows, dtype=torch.int32), ttnn.int32)
+                lane.tree_mv = _replicate(mesh, torch.zeros(1, 16 * U, dtype=torch.int32), ttnn.int32)
             self.lanes.append(lane)
         # the next round's inputs are computed on device at the end of a round (acceptance on device): every traced
         # round is queued before the previous round's result is read
@@ -3016,6 +3125,17 @@ class BatchedDFlashRunner:
             device=mesh,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
+        self.lane_tree = getattr(self.lanes[0], "pos_ba", None) is not None
+        if self.lane_tree:
+            if self.rows % TILE:
+                self.lane_tree = False
+                for lane in self.lanes:
+                    del lane.vpos_rows, lane.pos_ba, lane.tree_mv
+            else:
+                for ba in (self.verify.block_attn, self.verify.swin_attn):
+                    for inst in ba.inst.values():
+                        inst.lane_tree = True  # (BA_LANE_TREE: a no-op for chain users)
+                logger.info(f"DFLASH_LANE_TREE: {users}-user lanes, gate {LANE_TREE_GATE}")
         for lane in self.lanes:  # (DFLASH_TAIL_FUSE where its shapes fit)
             self._use(lane)
             lane.tail_ok = TAIL_FUSE and not SAMPLE and _tail_supported(self)
@@ -3041,6 +3161,8 @@ class BatchedDFlashRunner:
         ):
             setattr(self, k, getattr(lane, k))
         self.kcap = getattr(lane, "kcap", None)
+        for k in ("vpos_rows", "pos_ba", "tree_mv"):  # (DFLASH_LANE_TREE)
+            setattr(self, k, getattr(lane, k, None))
         self.page_table = lane.page_table
         self.verify.page_table = lane.page_table
         self.swa_page_table = lane.swa_page_table
@@ -3121,7 +3243,14 @@ class BatchedDFlashRunner:
         _lp("draft", self.mesh)
         d_tok, v_tokens = self._draft_tail(d_out)
         _lp("draft_combine_glue", self.mesh)
+        tree = getattr(self, "lane_tree", False)
+        if tree:  # (DFLASH_LANE_TREE: the verify rows at their logical positions, the tree's masks)
+            for t in rot:
+                t.deallocate(True)
+            rot = self.draft.rows_cos_sin(self.vpos_rows)
+            self.verify.pos_ba = self.pos_ba
         out, features = self.verify.forward(v_tokens, self.pos, rot)
+        self.verify.pos_ba = None
         v_tokens.deallocate(True)
         self.draft.context(features, self.pos, rot)
         features.deallocate(True)
@@ -3142,7 +3271,11 @@ class BatchedDFlashRunner:
                                                    ttnn.ROW_MAJOR_LAYOUT), [1, self.rows])  # fmt: skip
                 enc.deallocate(True)
                 lev = (self._dg, self._dg_row0, encr)
-            v_tok = self.verify.sampler.sample(g, self.mesh, self.pos_rows, self.samp, self.users, lev=lev)
+            if tree:
+                v_tok = self.verify.sampler.sample(g, self.mesh, self.vpos_rows, self.samp, self.users, lev=lev,
+                                                   tree=self.pos_ba)  # fmt: skip
+            else:
+                v_tok = self.verify.sampler.sample(g, self.mesh, self.pos_rows, self.samp, self.users, lev=lev)
             for t in g:
                 t.deallocate(True)
             if lev is not None:
@@ -3156,6 +3289,10 @@ class BatchedDFlashRunner:
         for t in out:
             t.deallocate(True)
         _lp("verify_argmax_combine", self.mesh)
+        if tree:  # (DFLASH_LANE_TREE: the accepted path as a chain, its K / V to the logical positions)
+            _lane_tree_walk(self, d_tok, v_tok)
+            _lane_kv_move(self)
+            _lp("tree_walk_move", self.mesh)
         self._next_inputs(d_tok, v_tok)
         if dl:  # (DFLASH_DEV_LOOK: the emitted tokens (sampled or argmax) into the history, the gate EMAs)
             _devlook.end(self, d_tok, v_tok, self.kcap if LANE_KCAP else None)
@@ -3169,8 +3306,14 @@ class BatchedDFlashRunner:
         if self.draft.sampler is not None:  # (DFLASH_SAMPLE_LEV) the drafts drawn from the drafter's top-32
             dg = self.draft.sampler.gather(d_out)
             row0 = (self.users // TILE) * TILE  # (the drafter's LM head skips the first row tile)
+            tree = getattr(self, "lane_tree", False)
             d_dr = self.draft.sampler.sample(dg, self.mesh, self.pos_rows, self.samp, self.users, rows=self.rows,
-                                             row0=row0, salt=_LaneSample.DRAFT_SALT)  # fmt: skip
+                                             row0=row0, salt=_LaneSample.DRAFT_SALT,
+                                             tree="draft" if tree else None)  # fmt: skip
+            if tree:  # (DFLASH_LANE_TREE: the gate, the tree's slots 4 .. 7, logical / flagged positions)
+                d_samp = d_dr
+                d_dr = _lane_tree_glue(self, d_samp)
+                d_samp.deallocate(True)
             self._dg, self._dg_row0 = dg, row0
         else:
             d_dr = self.draft.argmax.combine(d_out, self.mesh)

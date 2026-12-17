@@ -35,6 +35,9 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "ba_common.hpp"
+#ifdef BA_LANE_TREE
+#include "lane_tree.hpp"
+#endif
 
 #ifdef BA_PHASES  // (diagnosis: phase timestamps for the device profiler)
 #include "api/debug/kernel_profiler.hpp"
@@ -171,6 +174,18 @@ void kernel_main() {
 #endif
 #else
     const uint32_t pt_row = user;
+#endif
+#ifdef BA_LANE_TREE
+    // (DFLASH_LANE_TREE) a tree user's first position word carries LT_FLAG (lane_tree.hpp): cleared here (before the
+    // writer's copy and every use); its rows' masks drop the non-ancestor slots below, the windows start at the depth
+#if defined(BA_TT_USERS) || defined(BA_UNIFORM)
+#error "BA_LANE_TREE: the lanes' 8-row verify blocks only"
+#endif
+    static_assert(M == 8, "BA_LANE_TREE: 8-row blocks");
+    const bool ltree = (static_cast<uint32_t>(pos[0]) & LT_FLAG) != 0;
+    if (ltree) {
+        pos[0] = static_cast<int32_t>(static_cast<uint32_t>(pos[0]) & ~LT_FLAG);
+    }
 #endif
     {
         // the positions to this core's writer (BA_CB_POS): one DRAM read of them per core, not two
@@ -337,7 +352,13 @@ void kernel_main() {
         const uint32_t keep32[4] = {32, 32, 32, 32};
         uint32_t from[4];
         for (uint32_t i = 0; i < 4; ++i) {
+#ifdef BA_LANE_TREE
+            // (a tree row's window starts below its logical position start + depth)
+            const int32_t lo_i = (ltree ? pos[0] + static_cast<int32_t>(LT_DEPTH[(4 * t + i) & 7]) : rowp(i)) + 1 -
+                                 static_cast<int32_t>(BA_SWIN);
+#else
             const int32_t lo_i = rowp(i) + 1 - static_cast<int32_t>(BA_SWIN);
+#endif
             const int32_t a = lo_i - static_cast<int32_t>(c * 32);
             from[i] = a < 0 ? 0 : (a > 32 ? 32 : static_cast<uint32_t>(a));
         }
@@ -349,6 +370,33 @@ void kernel_main() {
         mask(1 + NMT, keep1);
     }
     noc_async_read_barrier();  // the zero fill / sink / masks
+#ifdef BA_LANE_TREE
+    if (ltree) {
+        // block row r = 4 (t + tq) + i must not see the slots LT_EXCL[r] (positions p0 + x): -1e30 in their columns of
+        // the block chunks' causal mask tiles (8 query-head rows x 1 column each, BF16)
+        for (uint32_t tq = 0; tq < TQC; ++tq) {
+            for (uint32_t i = 0; i < 4; ++i) {
+                const uint32_t r = 4 * (t + tq) + i;
+                const uint32_t ex = r < 8 ? LT_EXCL[r] : 0u;
+                for (uint32_t x = 0; x < 8; ++x) {
+                    if (((ex >> x) & 1u) == 0) {
+                        continue;
+                    }
+                    const uint32_t P = p0 + x, c = P / 32;
+                    if (c < sl.c_lo || c >= sl.c_hi || c < sl.c_block || c >= sl.c_block + 2) {
+                        continue;
+                    }
+                    const uint32_t col = P % 32;
+                    const uint32_t b_ =
+                        aux + (1 + NM * tq + (c - sl.c_block)) * tile + rows8(i, col / 16) + (col % 16) * 2;
+                    for (uint32_t k = 0; k < 8; ++k) {
+                        *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(b_ + k * 32) = 0xF14Au;
+                    }
+                }
+            }
+        }
+    }
+#endif
 #ifdef BA_SPEC_TREE
     if (tree_) {
         // row group 3 (block row 3) of the mask of chunk S / 32 (a block chunk: S <= pos[0] + 3): columns of slots

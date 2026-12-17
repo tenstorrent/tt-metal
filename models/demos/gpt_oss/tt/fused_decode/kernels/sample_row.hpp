@@ -313,3 +313,110 @@ inline uint32_t sample_row(volatile tt_l1_ptr uint32_t* cand, uint32_t n, uint32
     }
     return pick(tid, tw, keep, total, draw_u(seed, pos));
 }
+
+#if defined(TREE_DRAFT) || defined(LANE_TREE)
+constexpr uint32_t LT_SIB_SALT = 0x68e31da4u;   // (DFLASH_LANE_TREE draft: a sibling drawn without the chain's token)
+constexpr uint32_t LT_B2_SALT = 0x1b873593u;    // (the second branch's depth-2 draw b2)
+constexpr uint32_t LT_ACC2_SALT = 0x27d4eb2fu;  // (the verify's second-candidate accept test)
+
+// a draw from the kept list without token x (weights renormalized): 0xFFFFFFFF when nothing else has weight
+inline uint32_t pick_excl(
+    volatile tt_l1_ptr uint32_t* tid,
+    volatile tt_l1_ptr uint32_t* tw,
+    uint32_t keep,
+    uint32_t total,
+    uint32_t x,
+    uint32_t u) {
+    const uint32_t tot = total - find_w(tid, tw, keep, x);
+    if (tot == 0) {
+        return 0xFFFFFFFFu;
+    }
+    const uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(tot) * u) >> 32);  // in [0, tot)
+    uint32_t cum = 0, last = 0xFFFFFFFFu;
+    for (uint32_t j = 0; j < keep; ++j) {
+        if (tid[j] == x || tw[j] == 0) {
+            continue;
+        }
+        last = tid[j];
+        cum += tw[j];
+        if (cum > t) {
+            return tid[j];
+        }
+    }
+    return last;
+}
+
+// (DFLASH_LANE_TREE verify) recursive rejection over two drafter candidates drawn without replacement: a ~ q, b ~ q2 =
+// q without a. p = (tid, tw, keep, total) (the target's row_weights), q = (qid, qw, qk, qtot). Accept a iff
+// u1 < p(a) / q(a); else the residual r = max(0, p - q) (lev_row's); accept b iff u2 < r(b) / q2(b); else a draw from
+// max(0, r - q2) (over p's kept tokens: never a or b). As argmax_merge.cpp tree_rrs2 with q2 = q minus a (no second
+// list). Overwrites tw. keep >= 2.
+inline uint32_t rrs2x(
+    volatile tt_l1_ptr uint32_t* tid,
+    volatile tt_l1_ptr uint32_t* tw,
+    uint32_t keep,
+    uint32_t total,
+    volatile tt_l1_ptr uint32_t* qid,
+    volatile tt_l1_ptr uint32_t* qw,
+    uint32_t qk,
+    uint32_t qtot,
+    uint32_t a,
+    uint32_t b,
+    uint32_t seed,
+    int32_t pos,
+    tt_l1_ptr uint32_t* QH) {
+    qh_build(QH, qid, qw, qk);
+    const uint32_t wq = qh_find(QH, a), wp = find_w(tid, tw, keep, a);
+    if (wq == 0 || qtot == 0) {  // (not reached: a was drawn from q)
+        return pick(tid, tw, keep, total, draw_u(seed, pos));
+    }
+    const uint32_t u1 = draw_u(seed ^ LEV_ACC_SALT, pos);
+    if (accept_below(u1, wq, total, static_cast<uint64_t>(wp) * qtot)) {
+        return a;
+    }
+    // r_j = max(p_j qtot - q_j total, 0) >> 22 (< 2^31: weights <= 2^24, qtot <= 2^29), r(b)
+    uint64_t rtot = 0;
+    uint32_t rb = 0;
+    for (uint32_t j = 0; j < keep; ++j) {
+        const uint64_t x = static_cast<uint64_t>(tw[j]) * qtot;
+        const uint64_t y = static_cast<uint64_t>(qh_find(QH, tid[j])) * total;
+        const uint32_t rj = x > y ? static_cast<uint32_t>((x - y) >> 22) : 0u;
+        tw[j] = rj;
+        rtot += rj;
+        rb = tid[j] == b ? rj : rb;
+    }
+    if (rtot == 0) {
+        return tid[keep - 1];  // (rounding only: as lev_row)
+    }
+    // accept b iff u2 < r(b) / q2(b) = (r_b q2tot) / (w2b rtot), exactly
+    const uint32_t q2tot = qtot - wq;
+    const uint32_t w2b = b == a ? 0u : qh_find(QH, b);
+    const uint32_t u2 = draw_u(seed ^ LT_ACC2_SALT, pos);
+    if (w2b > 0 && q2tot > 0 && accept_below(u2, w2b, rtot, static_cast<uint64_t>(rb) * q2tot)) {
+        return b;
+    }
+    // r'_j = max(r_j q2tot - q2_j rtot, 0) >> 29 (< 2^32), q2_j = q_j except q2_a = 0
+    uint64_t r2 = 0;
+    for (uint32_t j = 0; j < keep; ++j) {
+        const uint64_t x = static_cast<uint64_t>(tw[j]) * q2tot;
+        const uint64_t y = tid[j] == a ? 0ull : static_cast<uint64_t>(qh_find(QH, tid[j])) * rtot;
+        const uint32_t rj = x > y ? static_cast<uint32_t>((x - y) >> 29) : 0u;
+        tw[j] = rj;
+        r2 += rj;
+    }
+    const uint32_t uu = draw_u(seed, pos);
+    uint32_t tok = tid[keep - 1];
+    if (r2 > 0) {
+        const uint64_t t = (r2 >> 32) * uu + ((static_cast<uint64_t>(r2 & 0xFFFFFFFFu) * uu) >> 32);
+        uint64_t cum = 0;
+        for (uint32_t j = 0; j < keep; ++j) {
+            cum += tw[j];
+            if (cum > t && tw[j] > 0) {
+                tok = tid[j];
+                break;
+            }
+        }
+    }
+    return tok;
+}
+#endif
