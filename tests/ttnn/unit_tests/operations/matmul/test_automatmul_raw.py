@@ -100,7 +100,7 @@ def last_info(t, dst_fp32=True):
             return {}
         t = ent[-1]
     if not dst_fp32:
-        t = t.__dict__.get("_dst_copies", {}).get(False, t)
+        t = next((c for k, c in t.__dict__.get("_dst_copies", {}).items() if not k[0]), t)  # (dst_fp32, act_exact) copies
     return dict(t.last_info or {})
 
 

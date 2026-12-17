@@ -5401,11 +5401,12 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
 // block); per batch the last block's compute, the activation and the output write; the cores together against the
 // DRAM channels (8 x CH_PG_GBPS: weights, DRAM activations and outputs); one first read latency per core
 // (L_PAGE_DRAM / L_RD_IN1); period() for the launch.
-// Note: priced at F_MAX with no clock solve (f below). DESIGN §2.24 (NAT round 3, NAT-14, NAT-15).
+// Note: priced at F_MAX with no clock solve (f below; CLK: at the pinned clock when one is set, clk::price_clock).
+// DESIGN §2.24 (NAT round 3, NAT-14, NAT-15), §2.47.
 std::optional<std::pair<double, Chunk>> plan_batched(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, uint32_t B, const std::string& dtype, const std::string& fid, Io io,
     std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw) {
-    const double f = C::F_MAX, fk = f * 1e3;
+    const double f = clk::price_clock(), fk = f * 1e3;  // CLK: F_MAX unless pinned
     const int64_t ncores = int64_t(grid.first) * grid.second;
     const double atb = double(kw.atb), ocb = double(kw.ocb);
     std::optional<std::pair<double, Chunk>> best;
@@ -5675,7 +5676,7 @@ constexpr double SP_SCAN = 8.0;
 std::optional<std::pair<double, Chunk>> plan_sparse(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const SparseShape& sp, const std::string& dtype, const std::string& fid,
     Io io, std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw) {
-    const double f = C::F_MAX, fk = f * 1e3;
+    const double f = clk::price_clock(), fk = f * 1e3;  // CLK: F_MAX unless pinned
     const int64_t ncores = int64_t(grid.first) * grid.second;
     const double atb = double(kw.atb), ocb = double(kw.ocb);
     const int64_t T = sp.items, A = std::max<int64_t>(1, std::min<int64_t>(sp.nnz ? sp.nnz : sp.items, T));

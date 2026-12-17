@@ -48,6 +48,23 @@ inline constexpr double F_MIN = 0.800;    // GHz firmware floor (asic_fmin)
 // (Measured: p01t01 110-core points 0.806-0.815; a deeply clamped load reads 0.800, MEAS_cp s12). DESIGN §1.8, §2.10.
 inline constexpr double F_CENSOR = 0.02;  // a probe point within 2 % of F_MIN is on the clamp
 
+// CLK (DESIGN §2.47): a pinned AICLK. A model run with the clock forced (e.g. tt_umd arc_msg 0x33, prefill) runs at
+// that clock whatever its activity: the clock is flat, not the TDP contour. all: every die in use is pinned (clock()
+// returns f); else the slowest die sets the time (as merge_min): min(f, the contour's clock). Process-wide, as the
+// contour; set by the op (die_contour.cpp: amm.set_clock per device, else AMM_AICLK_MHZ). set_pin bumps
+// contour_generation, so curve_cached re-derives.
+struct Pin {
+    double f = 0.0;  // GHz, F_MIN <= f <= F_MAX
+    bool all = true;
+};
+void set_pin(std::optional<Pin> p);
+std::optional<Pin> pin();
+// the pinned clock when every die in use is pinned (the clock is that constant), else nullopt
+std::optional<double> flat_pin();
+// the clock a price without a clock solve takes (plan_batched / plan_sparse): the pinned clock, else F_MAX (a pinned
+// clock is also an upper bound on the clock of a die that is not pinned)
+double price_clock();
+
 using Point = std::pair<double, double>;  // (AICLK GHz, G busy core-cycles / s)
 using Key = std::pair<std::string, std::string>;  // (dtype "bf16" | "bf8" | "bf4", fidelity)
 using Contour = std::map<Key, std::vector<Point>>;
@@ -139,6 +156,9 @@ uint64_t contour_generation();
 // handful of times. -> (f, T(f))
 template <typename TF>
 std::pair<double, double> fixed_clock(TF T, double busy, const Curve& c) {
+    if (c.pieces.size() == 1 && c.pieces[0].b == 0.0 && !c.pieces[0].lo) {  // CLK: a pinned clock, flat: f is that
+        return {c.pieces[0].a, T(c.pieces[0].a)};
+    }
     auto act = [&](double t) { return c.at(busy / (t * 1e3)); };
     double fh = F_MAX, Th = T(fh);
     if (act(Th) >= fh) {
@@ -230,6 +250,9 @@ struct SolveResult {
 template <typename State, typename Run, typename Act>
 SolveResult<State> solve_clock(Run run, Act act, double f_max = F_MAX, double tol = 5e-4, int iters = 10,
                                double f_lo = 0.0) {
+    // CLK: a pinned clock needs no case here: act() returns the pin p, so below F_MAX the bracket's low end is p itself
+    // (g(p) = 0: two runs, F_MAX then p, the same path as a contour flat at p; BANDS / ROWS carry state from one run to
+    // the next, DESIGN §2.38) and at F_MAX one run (every caller passes f_lo 0 <= p)
     const double fh0 = f_max;
     double fh = fh0;
     auto [Th, sh] = run(fh);
