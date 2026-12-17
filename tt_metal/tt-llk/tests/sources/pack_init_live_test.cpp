@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Default pack inits through the compute API's path (pack_api_shim.h) between packs of two outputs of different format
-// and width (Blackhole): the address modes, strides and X counter hw_configure left live, and pack_strides_width.
+// and width (Blackhole): the address modes, strides, X counter and MOP hw_configure left live, pack_strides_width and
+// pack_mop_dirty.
 
 #include <algorithm>
 #include <cstdint>
@@ -204,6 +205,41 @@ static_assert(
     init_mode != 'R' || !unpack_to_dest || pack_api_shim::pack_reconfig_table_ok<is_fp32_dest_acc_en, false>(),
     "the one-tile wait form of mode R must have a profile table: this kernel would not run it");
 static_assert(PERF_RUN_TYPE == PerfRunType::L1_TO_L1, "pack_init_live_test.cpp has no isolate run types: the pack loop waits for math");
+static_assert(
+    ckernel::packer::llk_pack_mop_live<is_fp32_dest_acc_en, DST_SYNC_MODE>(pack_src_format, pack_dst_format, pack_tile_face_r_dim, pack_tile_num_faces),
+    "the live MOP path must be taken by this kernel: the z and m modes would otherwise rewrite the MOP on every init");
+
+// llk_pack_mop_live counts the default tile an absent output (an unused CB slot, hw_startup's default CB on a core without one) configures:
+// four faces of FACE_R_DIM rows. A kernel whose present CBs are two faces must not keep hw_configure's MOP live; these are compile time
+// checks (they run in every build of this test, hardware free). Two present CBs, two unused slots.
+namespace pack_mop_live_check
+{
+constexpr unsigned char f16b      = static_cast<unsigned char>(DataFormat::Float16_b);
+constexpr unsigned char inv       = static_cast<unsigned char>(DataFormat::Invalid);
+constexpr unsigned char fmt[4]    = {f16b, inv, f16b, inv};
+constexpr unsigned char rows[4]   = {16, 16, 16, 16};
+constexpr unsigned char faces4[4] = {4, 4, 4, 4};
+constexpr unsigned char faces2[4] = {2, 4, 2, 4}; // the unused slots keep the default tile
+constexpr unsigned char faces1[4] = {1, 4, 1, 4};
+static_assert(ckernel::packer::llk_pack_mop_live<is_fp32_dest_acc_en, DST_SYNC_MODE>(fmt, fmt, rows, faces4), "four face CBs keep the one-tile MOP live");
+static_assert(!ckernel::packer::llk_pack_mop_live<is_fp32_dest_acc_en, DST_SYNC_MODE>(fmt, fmt, rows, faces2), "two face CBs next to an absent output must not");
+static_assert(!ckernel::packer::llk_pack_mop_live<is_fp32_dest_acc_en, DST_SYNC_MODE>(fmt, fmt, rows, faces1), "one face CBs next to an absent output must not");
+// hw_configure of an absent output writes the one-tile MOP of the default tile. Present CBs of another geometry, whatever the unused
+// slots hold, must not keep that MOP live: the later one-tile inits write theirs.
+constexpr unsigned char rows8[4]        = {8, 16, 8, 16}; // eight row faces next to unused slots of the default tile
+constexpr unsigned char rows8_all[4]    = {8, 8, 8, 8};   // the unused slots carry the present CBs' geometry
+constexpr unsigned char faces2_all[4]   = {2, 2, 2, 2};
+constexpr unsigned char rows_default[4] = {16, 16, 16, 16};
+constexpr unsigned char faces4_slot[4]  = {4, 2, 4, 2}; // default present CBs, unused slots of another geometry: still the default tile
+static_assert(!ckernel::packer::llk_pack_mop_live<is_fp32_dest_acc_en, DST_SYNC_MODE>(fmt, fmt, rows8, faces4), "eight row CBs next to an absent output must not");
+static_assert(!ckernel::packer::llk_pack_mop_live<is_fp32_dest_acc_en, DST_SYNC_MODE>(fmt, fmt, rows8_all, faces4), "eight row CBs next to an absent output must not");
+static_assert(!ckernel::packer::llk_pack_mop_live<is_fp32_dest_acc_en, DST_SYNC_MODE>(fmt, fmt, rows8, faces2), "eight row, two face CBs next to an absent output must not");
+static_assert(!ckernel::packer::llk_pack_mop_live<is_fp32_dest_acc_en, DST_SYNC_MODE>(fmt, fmt, rows_default, faces2_all), "two face CBs next to an absent output must not");
+static_assert(ckernel::packer::llk_pack_mop_live<is_fp32_dest_acc_en, DST_SYNC_MODE>(fmt, fmt, rows_default, faces4_slot), "default CBs keep the MOP live whatever the unused slots hold");
+// With no absent output the present CBs' own geometry is what hw_configure and every init write: a shared tiny tile stays live.
+constexpr unsigned char fmt_all[4] = {f16b, f16b, f16b, f16b};
+static_assert(ckernel::packer::llk_pack_mop_live<is_fp32_dest_acc_en, DST_SYNC_MODE>(fmt_all, fmt_all, rows8_all, faces2_all), "no absent output: a shared geometry is live");
+} // namespace pack_mop_live_check
 
 // The compute API's default pack inits between packs of two outputs of different widths, after hw_configure kept the
 // default program live: init_mode 'n' none, 'l' the one-tile init, 'c' a counted init of one tile, 's' a counted init that
@@ -211,6 +247,8 @@ static_assert(PERF_RUN_TYPE == PerfRunType::L1_TO_L1, "pack_init_live_test.cpp h
 // untilize address modes, strides and a short X counter (what a pack_rows or untilize op before it leaves), and hw_configure must
 // restore the default program's, because the live inits no longer do. 'w' the one-tile init after the strides of the other output's
 // width were left live (the reconfigure's own stride write is overwritten): the init alone must write the strides of its output.
+// 'z' a zero-output init then the one-tile init, 'm' a two-tile init then the one-tile init (both leave pack_mop_dirty set),
+// 'x' llk_pack_init_mutex_ADC's init of two tiles (the LLK call, _llk_pack_init_ with mutex_ADC) then the one-tile init: it must mark the MOP dirty too.
 // 'r' and 'R' the compute API's reconfigure itself (a constant and a run-time output), with no init.
 #if defined(ARCH_BLACKHOLE) && PACK_API_SHIM_PR
 // one 32x32 tile of each output format, as the python side reads them (PAGE in test_pack_init_live.py)
@@ -234,6 +272,22 @@ inline void live_init(const std::uint32_t cb)
     else if constexpr (init_mode == 'c')
     {
         pack_api_shim::pack_init(cb, 1);
+    }
+    else if constexpr (init_mode == 'z')
+    {
+        pack_api_shim::pack_init<PackMode::Default, true>(cb);
+        pack_api_shim::pack_init(cb);
+    }
+    else if constexpr (init_mode == 'm')
+    {
+        pack_api_shim::pack_init(cb, 2);
+        pack_api_shim::pack_init(cb);
+    }
+    else if constexpr (init_mode == 'x')
+    {
+        _llk_pack_init_<PackMode::Default, false /*zero_output*/, false /*skip_addrmod_config*/, false /*skip_packer_strides*/, true /*mutex_ADC*/>(
+            pack_src_format[cb], FACE_R_DIM, TILE_C_DIM, 4 /*num_faces*/, 2 /*num_tiles*/, false /*skip_bh_tilize_workaround*/);
+        pack_api_shim::pack_init(cb);
     }
     else if constexpr (init_mode == 's')
     {
