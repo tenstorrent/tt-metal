@@ -99,8 +99,8 @@ SOL_PRESETS = {
     # LightX2V's 4-step reference adapter, which takes reference and text jobs on the ref2va task: the same.
     "lightx2v-ref": SolSchedule(),
     # HyperFlow-Flash, 6 forwards on its 49 blocks: the first two forwards dense, and on the other four the first and
-    # the last four blocks dense. With all blocks sparse there, the still background of a 10 s reference clip flickered
-    # up to 1.13x its dense twin in frames 1-23.
+    # the last four blocks dense. With only the first and the last two dense there, the still background of a 10 s
+    # reference clip flickered up to 1.13x its dense twin in frames 1-23.
     "hyperflow-flash": SolSchedule(tau=1.25, dense_layers=0, dense_blocks=(0, 1, 2, 3, 45, 46, 47, 48)),
 }
 
