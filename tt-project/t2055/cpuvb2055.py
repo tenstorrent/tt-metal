@@ -14,6 +14,23 @@ a = ap.parse_args()
 DIMS = ("background_consistency", "motion_smoothness")
 
 
+def exact(arm, dim):
+    """8 + 3's mean and seed SD and the arm's mean of a dimension, unrounded, from the CPU score logs."""
+    import json
+    import statistics
+    def vals(side):
+        out = []
+        for seed in (42, 43, 44):
+            for l in (Path(a.data) / "score" / ("cpu-j1-%s-s%d.log" % (side, seed))).read_text().splitlines():
+                if l.startswith("VB {") and dim in json.loads(l[3:]):
+                    v = json.loads(l[3:])[dim]
+            out.append(v)
+        return out
+    s = vals("srv")
+    return statistics.mean(s), statistics.stdev(s), statistics.mean(vals(arm))
+
+
+
 def vb(path):
     out = {}
     for x in path.read_text().splitlines():
@@ -53,9 +70,11 @@ for spec in a.arms:
                          "against bar %s). The written rule keeps the device verdict; the two backends disagree here." % (
                              label, dim, dev[dim]["verdict"], cpu[dim]["verdict"], cpu[dim]["arm"], cpu[dim]["bar"]))
         if near and cpu[dim]["near"]:
-            notes.append("%s, %s: still within 0.002 of its bar on CPU (recipe mean %s, bar %s): %s by %.4f." % (
-                label, dim, cpu[dim]["arm"], cpu[dim]["bar"], "missed" if final == "MISS" else "passes",
-                abs(float(cpu[dim]["arm"]) - float(cpu[dim]["bar"]))))
+            m, sd, v = exact(arm, dim)
+            notes.append("%s, %s: still within 0.002 of its bar on CPU: recipe mean %.5f against 8 + 3's %.5f (seed SD "
+                         "%.5f, bar %.5f), %.2f of the seed SD below 8 + 3: %s by %.5f." % (
+                             label, dim, v, m, sd, m - sd, (m - v) / sd, "missed" if final == "MISS" else "passes",
+                             abs(v - (m - sd))))
 print()
 for n in notes:
     print("- " + n)

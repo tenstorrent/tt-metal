@@ -29,7 +29,6 @@ r = {
         "person's."),
     "message": table,
     "no_push": "measurement, drivers, clips and notes only",
-    "outcome": "kept",
     "cells": {
         "same-noise-job": JOB1 + ": 8 + 3, fast 3 + 1, 3 + 2 and 3 + 2 + colour step + refine sound on seeds 42-44 from the "
                           "same noise; single clip 13.66 / 6.48 / 8.34 / 8.29 s",
@@ -40,7 +39,7 @@ r = {
                        "seed 43 -0.76 dB; words 10 of 10",
         "rows-fast32": "MISS: detail and hair at frames 0, 8, 24, 120 (about half of 3 + 1's loss at frames 0 and 8), "
                        "last-frame PSNR -1.29 / -1.32 / -1.25 dB (bar 0.5), VBench background_consistency 0.9711 against a "
-                       "bar of 0.9741, loudness seed 43 +1.57 and seed 44 +3.42 LU, still-quarter flicker seed 44 (3.58x), "
+                       "bar of 0.9741 (device backend; 0.9711 on CPU too), loudness seed 43 +1.57 and seed 44 +3.42 LU, still-quarter flicker seed 44 (3.58x), "
                        "sound floor seed 44 +3.05 dB; with the colour step and the refine pass's sound: last-frame lines "
                        "pass, but head shift on seeds 42 and 43, background ratio seed 44 1.256, sound floor seed 43 +3.01 "
                        "and seed 44 +7.06 dB; words 10 of 10",
@@ -53,7 +52,8 @@ r = {
                              "1-minute load 63",
         "b10-fast32": JOB2 + ": 8.66 s a clip to the end of device work, 8.73 s to the finished video, 0.66 s over 8.0 s; "
                              "1-minute load 68",
-        "table": "tt-project/t2055/TABLE.md, built from the records by mktable2055.sh; a copy in " + P,
+        "table": "tt-project/t2055/TABLE.md, built from the records by mktable2055.sh --cpu (271 lines, with the CPU rescore "
+                 "of the near VBench lines); a copy in " + P,
     },
     "artifacts": [
         "/home/smarton/fasth3/tt-metal/tt-project/t2055/TABLE.md",
@@ -88,6 +88,8 @@ r = {
          "spec": "Fast 3 + 1 stands at 6.73 s a clip 10 at once on blx04 (task #2055, tt-project/t2055/TABLE.md), 1.27 s under "
                  "8.0 s, and misses detail and hair against the start picture by 14 to 22 at frames 0 and 8. Its room is "
                  "worth one more small forward (4 + 1, about 7.4 s, estimate) or two (5 + 1, about 8.05 s, estimate). "
+                 "Neither is likely to hold every written line (3 + 2 only halves 3 + 1's detail loss with a whole extra full "
+                 "forward): the two rows only give the user more points to choose from, so drop this if he has chosen. "
                  "Render both from the same noise as task #2055's job 313 (seeds 42-44, the same request and keys, "
                  "MINIMAX_H3_LOWRES_STEPS=4 or 5, REFINE_STEPS=1, Euler) against 8 + 3 with the kit in tt-project/t2055/ "
                  "(run2055.sh, after2055.sh, judge2055.py, PASS-LINES.md unchanged), time each 10 at once, and add the two "

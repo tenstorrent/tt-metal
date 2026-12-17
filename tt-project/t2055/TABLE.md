@@ -24,7 +24,7 @@ misses the most; 3 + 2 misses less but is 0.66 s over 8.0 s.
 Words of the spoken line understood: 10 of 10 on every seed in every arm, nothing invented (line holds everywhere).
 First-pass numbers against 8 + 3 (PSNR 20.8-23.4 dB, PCC 0.86-0.92, audio cosine about 0) only say the fast clips are
 different clips from the same noise; they count for nothing here.
-VBench rows are from the scorer's device backend; the two lines that pass within 0.002 of their bar (background_consistency on fast 3 + 1, motion_smoothness on all three) are being rescored on CPU, and no verdict here rests on them.
+VBench rows are from the scorer's device backend. The lines that passed within 0.002 of their bar there (background_consistency on fast 3 + 1, motion_smoothness on all three) were scored again on CPU and pass there too, motion_smoothness on 3 + 2 by 0.00001 (0.95 of the seed SD below 8 + 3, the bar being 1.0); see 'VBench on CPU' below.
 The look was read by a model on stills, 2x crops and frame sheets, not by a person watching the clips; the pairs are in
 `/home/smarton/fasth3/private/fast-recipes-table/` for that.
 
@@ -78,7 +78,7 @@ any seed, or a look miss on any seed, is a miss whatever the other lines say. "l
 against the start picture, "hair share" the hair-scale part of it, "luma distance" the absolute brightness difference to the
 picture in grey levels; f0, f8, f24, f120 are frame numbers. Differences are arm minus 8 + 3 from the same noise.
 
-### fast 3 + 1: missed lines (from `judge-fast31a.txt`)
+### fast 3 + 1: missed lines (from `judge-fast31a.txt, the near VBench lines from judge-fast31a-cpu.txt`)
 
 | line | 8 + 3, seeds 42 / 43 / 44 | fast 3 + 1 | difference | bar | misses, times the bar |
 |---|---|---|---|---|---|
@@ -100,13 +100,11 @@ picture in grey levels; f0, f8, f24, f120 are frame numbers. Differences are arm
 | loudness LUFS | -17.32 / -16.96 / -18.13 | -15.81 / -15.18 / -15.56 | +1.51 / +1.78 / +2.57 | 1.00 (1 LU) | s42 1.51x its bar, s43 1.78x its bar, s44 2.57x its bar |
 | sound floor dBFS | -67.14 / -68.17 / -70.93 | -67.08 / -66.17 / -66.16 | +0.06 / +2.00 / +4.77 | 1.96 dB (8 + 3's seed SD), never 3 dB or more | s43 1.02x its bar, s44 2.43x its bar (3 dB or more) |
 
-Lines that pass: VBench subject_consistency, VBench background_consistency (near its bar), VBench motion_smoothness (near its bar), VBench dynamic_degree, flicker h3 (own mask), luma distance to the start picture f120, head shift f1-8, clipping share.
+Lines that pass: VBench subject_consistency, VBench background_consistency (near its bar on the device backend and on CPU; passes on CPU), VBench motion_smoothness (near its bar on the device backend and on CPU; passes on CPU), VBench dynamic_degree, flicker h3 (own mask), luma distance to the start picture f120, head shift f1-8, clipping share.
 
-- NOT FINAL: VBench background_consistency within 0.002 of its bar on the device backend: CPU rescore
-- NOT FINAL: VBench motion_smoothness within 0.002 of its bar on the device backend: CPU rescore
 - first pass: PSNR 22.12 / 20.76 / 23.35 (worst frame 84 / 72 / 42) | PCC 0.9051 / 0.8660 / 0.9186 | audio cosine -0.00 / 0.02 / -0.01 (first pass only: these never count as a drop)
 
-### 3 + 2 (as the tree runs it): missed lines (from `judge-fast32a.txt`)
+### 3 + 2 (as the tree runs it): missed lines (from `judge-fast32a.txt, the near VBench lines from judge-fast32a-cpu.txt`)
 
 | line | 8 + 3, seeds 42 / 43 / 44 | 3 + 2 (as the tree runs it) | difference | bar | misses, times the bar |
 |---|---|---|---|---|---|
@@ -128,12 +126,11 @@ Lines that pass: VBench subject_consistency, VBench background_consistency (near
 | loudness LUFS | -17.32 / -16.96 / -18.13 | -16.51 / -15.39 / -14.71 | +0.81 / +1.57 / +3.42 | 1.00 (1 LU) | s43 1.57x its bar, s44 3.42x its bar |
 | sound floor dBFS | -67.14 / -68.17 / -70.93 | -66.82 / -66.62 / -67.88 | +0.32 / +1.55 / +3.05 | 1.96 dB (8 + 3's seed SD), never 3 dB or more | s44 1.56x its bar (3 dB or more) |
 
-Lines that pass: VBench subject_consistency, VBench motion_smoothness (near its bar), VBench dynamic_degree, background ratio (arm's swim over 8 + 3's), flicker h3 (own mask), luma distance to the start picture f120, head shift f1-8, clipping share.
+Lines that pass: VBench subject_consistency, VBench motion_smoothness (near its bar on the device backend and on CPU; passes on CPU), VBench dynamic_degree, background ratio (arm's swim over 8 + 3's), flicker h3 (own mask), luma distance to the start picture f120, head shift f1-8, clipping share.
 
-- NOT FINAL: VBench motion_smoothness within 0.002 of its bar on the device backend: CPU rescore
 - first pass: PSNR 22.01 / 20.79 / 23.41 (worst frame 84 / 66 / 42) | PCC 0.9033 / 0.8646 / 0.9177 | audio cosine -0.00 / -0.00 / -0.02 (first pass only: these never count as a drop)
 
-### 3 + 2 + colour step + refine sound: missed lines (from `judge-fast32r.txt`)
+### 3 + 2 + colour step + refine sound: missed lines (from `judge-fast32r.txt, the near VBench lines from judge-fast32r-cpu.txt`)
 
 | line | 8 + 3, seeds 42 / 43 / 44 | 3 + 2 + colour step + refine sound | difference | bar | misses, times the bar |
 |---|---|---|---|---|---|
@@ -154,9 +151,8 @@ Lines that pass: VBench subject_consistency, VBench motion_smoothness (near its 
 | loudness LUFS | -17.32 / -16.96 / -18.13 | -15.29 / -15.27 / -16.38 | +2.03 / +1.69 / +1.75 | 1.00 (1 LU) | s42 2.03x its bar, s43 1.69x its bar, s44 1.75x its bar |
 | sound floor dBFS | -67.14 / -68.17 / -70.93 | -66.56 / -65.16 / -63.87 | +0.58 / +3.01 / +7.06 | 1.96 dB (8 + 3's seed SD), never 3 dB or more | s43 1.54x its bar (3 dB or more), s44 3.60x its bar (3 dB or more) |
 
-Lines that pass: VBench subject_consistency, VBench motion_smoothness (near its bar), VBench dynamic_degree, flicker h3 (own mask), luma distance to the start picture f24, luma distance to the start picture f120, luma distance to the last picture, last frame, last frame PSNR, clipping share.
+Lines that pass: VBench subject_consistency, VBench motion_smoothness (near its bar on the device backend and on CPU; passes on CPU), VBench dynamic_degree, flicker h3 (own mask), luma distance to the start picture f24, luma distance to the start picture f120, luma distance to the last picture, last frame, last frame PSNR, clipping share.
 
-- NOT FINAL: VBench motion_smoothness within 0.002 of its bar on the device backend: CPU rescore
 - first pass: PSNR 22.09 / 20.85 / 23.58 (worst frame 84 / 66 / 42) | PCC 0.9040 / 0.8656 / 0.9182 | audio cosine 0.01 / 0.04 / -0.00 (first pass only: these never count as a drop)
 
 The fast tracks are louder than 8 + 3's by 0.8 to 3.4 LU, so part of each sound floor rise follows the level.
@@ -203,6 +199,30 @@ Verdict by the rule (a counted finding on any seed is a miss): fast 3 + 1 misses
 and 44, hands clear on seed 43); 3 + 2 misses (hands clear on seed 44); 3 + 2 with the colour step misses (background
 clear on seed 42, hands clear on seed 44). In words: all three are mildly worse than 8 + 3 in fast hand gestures; 3 + 1
 also invents background lights and objects more than 8 + 3 does.
+
+## VBench on CPU
+
+The device backend put background_consistency or motion_smoothness within 0.002 of its bar on some recipes, so both dimensions were scored again on CPU for all 12 clips (Beanfield host yyz2-d26u08, CPUs only). A line that was near takes the CPU row's verdict; a line that was not near keeps its device verdict, with the CPU row beside it.
+
+| recipe | dimension | backend | 8 + 3 mean (seed SD) | recipe mean | recipe minus 8 + 3 | bar | row says | the verdict |
+|---|---|---|---|---|---|---|---|---|
+| fast 3 + 1 | background_consistency | device | 0.9761 (0.0019) | 0.9759 | -0.0002 | 0.9741 | pass, within 0.002 of the bar |  |
+| fast 3 + 1 | background_consistency | CPU | 0.9761 (0.0021) | 0.9761 | +0.0000 | 0.9741 | pass, within 0.002 of the bar | **passes** |
+| fast 3 + 1 | motion_smoothness | device | 0.9936 (0.0003) | 0.9935 | -0.0001 | 0.9933 | pass, within 0.002 of the bar |  |
+| fast 3 + 1 | motion_smoothness | CPU | 0.9936 (0.0003) | 0.9935 | -0.0001 | 0.9933 | pass, within 0.002 of the bar | **passes** |
+| 3 + 2 (as the tree runs it) | background_consistency | device | 0.9761 (0.0019) | 0.9711 | -0.0050 | 0.9741 | MISS | **MISSED** |
+| 3 + 2 (as the tree runs it) | background_consistency | CPU | 0.9761 (0.0021) | 0.9711 | -0.0050 | 0.9741 | MISS |  |
+| 3 + 2 (as the tree runs it) | motion_smoothness | device | 0.9936 (0.0003) | 0.9933 | -0.0003 | 0.9933 | pass, within 0.002 of the bar |  |
+| 3 + 2 (as the tree runs it) | motion_smoothness | CPU | 0.9936 (0.0003) | 0.9933 | -0.0003 | 0.9933 | pass, within 0.002 of the bar | **passes** |
+| 3 + 2 + colour step + refine sound | background_consistency | device | 0.9761 (0.0019) | 0.9708 | -0.0053 | 0.9741 | MISS | **MISSED** |
+| 3 + 2 + colour step + refine sound | background_consistency | CPU | 0.9761 (0.0021) | 0.9714 | -0.0047 | 0.9741 | MISS |  |
+| 3 + 2 + colour step + refine sound | motion_smoothness | device | 0.9936 (0.0003) | 0.9934 | -0.0002 | 0.9933 | pass, within 0.002 of the bar |  |
+| 3 + 2 + colour step + refine sound | motion_smoothness | CPU | 0.9936 (0.0003) | 0.9934 | -0.0002 | 0.9933 | pass, within 0.002 of the bar | **passes** |
+
+- fast 3 + 1, background_consistency: still within 0.002 of its bar on CPU: recipe mean 0.97606 against 8 + 3's 0.97613 (seed SD 0.00205, bar 0.97408), 0.04 of the seed SD below 8 + 3: passes by 0.00198.
+- fast 3 + 1, motion_smoothness: still within 0.002 of its bar on CPU: recipe mean 0.99350 against 8 + 3's 0.99359 (seed SD 0.00031, bar 0.99328), 0.31 of the seed SD below 8 + 3: passes by 0.00021.
+- 3 + 2 (as the tree runs it), motion_smoothness: still within 0.002 of its bar on CPU: recipe mean 0.99330 against 8 + 3's 0.99359 (seed SD 0.00031, bar 0.99328), 0.95 of the seed SD below 8 + 3: passes by 0.00001.
+- 3 + 2 + colour step + refine sound, motion_smoothness: still within 0.002 of its bar on CPU: recipe mean 0.99338 against 8 + 3's 0.99359 (seed SD 0.00031, bar 0.99328), 0.70 of the seed SD below 8 + 3: passes by 0.00009.
 
 ## The card's settings beside each recipe
 

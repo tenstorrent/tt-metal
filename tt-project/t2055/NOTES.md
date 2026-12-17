@@ -168,7 +168,15 @@ Rescore not done when the rest is ready: hand off `waiting` on the rc file, the 
   `mktable2055.sh --cpu`, the index, the copy of TABLE.md to the pairs folder), `handoff2055.py RUN_DIR --cpu-line
   "<what the rescore said>" [--waiting]` (writes result.json; `message` is TABLE.md's text).
   `misses2055.py --cpu` takes only the NEAR VBench lines from the CPU judge file.
-- CPU rescore `t2055-cpuvb`: 22 of 24 parts done at 23:19 PST; the rc file is `tt-project/state/runs/8327/t2055-cpuvb.rc`.
+- CPU rescore `t2055-cpuvb`: ended rc 0 at 23:20 PST (12 scored, 0 failed, 1332 s on yyz2-d26u08); the rc file is `tt-project/state/runs/8327/t2055-cpuvb.rc`.
 - Next: rc 0 -> `tt-project/t2055/finish2055.sh` from the project root; read its VB lines; a near line that misses on
   CPU goes into that recipe's hand-written cell in `mktable2055.sh` (rerun with `--cpu`, copy to the pairs folder);
   tp-commit; `tp-commit --check`; `ttp obligation receipt o1126`; `handoff2055.py`.
+
+## State 23:27 PST 12-16 (run 8327): table final
+
+- `finish2055.sh` ran: the near VBench lines pass on CPU too (background_consistency on fast 3 + 1 by 0.00198;
+  motion_smoothness: fast 3 + 1 by 0.00021, 3 + 2 by 0.00001, the extra arm by 0.00009); background_consistency on
+  3 + 2 and on the extra arm misses on both backends (CPU 0.9711 and 0.9714 against a bar of 0.9741). The verdict is
+  unchanged: no recipe holds every written line. TABLE.md (271 lines) is final, a copy is in the pairs folder.
+- Left: tp-commit, `tp-commit --check`, the obligation receipt, `handoff2055.py $TTP_RUN_DIR --cpu-line "..."`.

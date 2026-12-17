@@ -60,7 +60,8 @@ for spec in a.arms:
             name = "VBench " + vb.group(1)
         if "MISS" not in p[-1]:
             if "row, not a line" not in p[-1]:
-                passed.append(name + (" (near its bar)" if "NEAR" in p[-1] else ""))
+                passed.append(name + ((" (near its bar on the device backend and on CPU; passes on CPU)" if a.cpu else
+                                              " (near its bar)") if "NEAR" in p[-1] else ""))
             continue
         if vb:
             am = float(p[1].split("mean ")[1])

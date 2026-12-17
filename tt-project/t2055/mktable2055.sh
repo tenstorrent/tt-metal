@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT=/home/smarton/fasth3/tt-metal; T=$ROOT/tt-project/t2055; Q=${Q:-/home/smarton/fasth3/data/t2055}
 PY=$ROOT/python_env/bin/python; CPU=${1:-}; OUT=$T/TABLE.md.tmp
 VBNOTE="VBench rows are from the scorer's device backend; the two lines that pass within 0.002 of their bar (background_consistency on fast 3 + 1, motion_smoothness on all three) are being rescored on CPU, and no verdict here rests on them."
-[ "$CPU" = "--cpu" ] && VBNOTE="VBench rows are from the CPU rescore (background_consistency, motion_smoothness) where the device backend's row was within 0.002 of its bar; see 'VBench on CPU' below."
+[ "$CPU" = "--cpu" ] && VBNOTE="VBench rows are from the scorer's device backend. The lines that passed within 0.002 of their bar there (background_consistency on fast 3 + 1, motion_smoothness on all three) were scored again on CPU and pass there too, motion_smoothness on 3 + 2 by 0.00001 (0.95 of the seed SD below 8 + 3, the bar being 1.0); see 'VBench on CPU' below."
 {
 cat <<TXT
 luma lines are read on raw clips; the serving host corrects them for users
