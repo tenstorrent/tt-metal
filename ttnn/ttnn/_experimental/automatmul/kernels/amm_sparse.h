@@ -2,29 +2,30 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// NWT R1 (DESIGN.md §2.43 R1): sparse_matmul's item list, built on a data-movement RISC of every core of the sparse
-// batched program. Both readers of a core (the in0 sender and the in1 reader-writer) build the same list from the same
+// NWT R1 / SPM (DESIGN.md §2.43 R1): sparse_matmul's item list, built on a data-movement RISC of every core of the
+// sparse program. Both readers of a core (the in0 sender and the in1 reader-writer) build the same list from the same
 // bytes, so no core-to-core or RISC-to-RISC exchange is needed; the in1 reader-writer (RISCV_0) tells the compute
 // threads the count through their BRISC mailboxes (mailbox_write), as tt-metal's sparse factory's in0 sender on RISCV_0.
 //
-// Item space (host side: cost2d::SparseShape): T items t = 0 .. T-1 over the flattened mask (ttnn's sparsity tensor,
-// ROW_MAJOR bfloat16, its pages are rows of E entries: b-sparse [A, B, 1, E] -> t = ab E + e; a-sparse [1, 1, A, E] ->
-// t = a E + e; a and b sparse [1, 1, 1, E] -> t = e). Item t is active when its mask entry is non-zero. Its operands:
-//   in0 batch = t / D0 (D0 = E for b-sparse: one activation row block shared by the E experts; 1 otherwise),
-//   expert     = t % E,
-//   out slot   = t (the expanded output [A, B, 1, E, M, N] / [A, E, M, N]).
-// Indexed mode (ttnn's indices=, UINT16, one row of k ids): every slot j < k is active, expert = ids[j], out slot = j,
-// in0 batch = j (a-sparse) or 0 (b-sparse, the activation broadcast).
+// Item space (host side: sparse_matmul.cpp, cost2d::SparseShape): T items t = 0 .. T-1.
+//   Mask mode: the flattened mask (ttnn's sparsity tensor, ROW_MAJOR bfloat16; its pages are rows of E entries). Row r,
+//     column e: t = r E + e. b-sparse (mask [A.., 1, E]): in0 batch r (the activation row block shared by the E
+//     experts), expert e; a-sparse (mask over a's batches [A, E]) and a and b sparse (mask [E]): in0 batch t, expert e.
+//     Item t is active when its mask entry is non-zero (any bit pattern, as tt-metal's in0 sender).
+//   Indexed mode (ttnn's indices=, UINT16, one row of k ids): every item active; t = a k + j: expert ids[j], in0 batch a
+//     (b-sparse: the outer batch's row block, every slot of it) or t (a and b sparse: one batch per slot).
+//   Out slot t (the expanded / indexed output, Mt x Nt tiles per slot), or rank g + j G (a compact [1, nnz, M, N]).
+// The scan stores per item its slot t and one operand index (`aux`: the expert for the in1 reader-writer, the in0 batch
+// for the in0 sender), so the per-block address needs no division (the data-movement RISCs have no fast divide).
 //
 // Distribution: core group g of G takes the active items of rank r = g (mod G), in order: ceil(nnz / G) items whatever
 // the mask (cost2d::plan_sparse prices exactly that). With zero fill (an expanded output, ttnn's zero_fill_on_matmul_cores
 // semantics) the inactive items are ranked the same way and group g writes zeros to its share of them.
 //
-// DRAM rules (AGENT_RULES): the mask / index pages are read by bank id through their TensorAccessor built for this RISC's
-// noc_index (the bank's door for this NoC, static VC). Response-VC lock (AGENT_RULES 2026-12-16: posted output writes
-// with a read-back fence, every DRAM read over 1 KiB on NoC0, every NoC1 DRAM read <= 1024 B per command, since
-// tt-metal's fabric router writes DRAM acked on NoC1): a read issued on NoC1 is split to <= 1024 B commands; on NoC0 to
-// AMM_SP_RD_MAX (KRN's scheme constant once merged; default the NoC burst). A mask row is E x 2 B, 128 B for E = 64.
+// DRAM rules (AGENT_RULES): the mask / index pages are read by page id through their TensorAccessor built for this
+// RISC's noc_index (the bank's door for this NoC, static VC). Response-VC lock (posted output writes with a read-back
+// fence; every NoC1 DRAM read <= 1024 B per command under the fabric bit): a read issued on NoC1 is split to <= 1024 B
+// commands whatever the scheme; on NoC0 to AMM_SP_RD_MAX (default the NoC burst). A mask row is E x 2 B, 128 B for E 64.
 #pragma once
 
 #include <stdint.h>
@@ -55,7 +56,7 @@ inline void read_page(uint64_t src, uint32_t dst, uint32_t bytes) {
 }
 
 // Reads `pages` pages of `page_bytes` (the ROW_MAJOR rows of the mask or the index row) to `scratch`, page p at
-// scratch + p * stride (stride: page_bytes rounded up to the L1 alignment by the host), and waits for them.
+// scratch + p * stride (stride: page_bytes rounded up to 64 B by the host), and waits for them.
 template <typename Acc>
 inline void read_rows(const Acc& acc, uint32_t pages, uint32_t page_bytes, uint32_t stride, uint32_t scratch) {
     for (uint32_t p = 0; p < pages; ++p) {
@@ -64,36 +65,58 @@ inline void read_rows(const Acc& acc, uint32_t pages, uint32_t page_bytes, uint3
     noc_async_read_barrier();
 }
 
-// The mask's items for group g of G: active items of rank g (mod G) to items[], returned count; with zitems != nullptr
-// the inactive ones of rank g (mod G) to zitems[], their count in *nz. The mask: T bfloat16 entries, `per_row` per page
-// row at scratch + row * stride. No division in the loop (the data-movement RISCs have no fast divide; ISR's wstream
-// divide loop): counters wrap at G and at per_row.
+// The mask's items for group g of G (see the item space above): the active items of rank g (mod G) to slot[] / aux[]
+// (aux: the expert when AUX_EXPERT, else the in0 batch: t when d0_one, else the row), returned count; with ZF the
+// inactive ones of rank g (mod G) to zslot[], their count in *nz. The rows: `rows` rows of `per_row` bfloat16 entries at
+// scratch + r * stride (stride a multiple of 64 B, so every row starts word aligned). Read a word (two entries) at a
+// time; without zero fill a zero word (two inactive entries, the common case of a sparse routing mask) costs one load,
+// one branch and the counter update.
+template <bool AUX_EXPERT, bool ZF>
 inline uint32_t mask_items(
-    uint32_t scratch, uint32_t stride, uint32_t per_row, uint32_t T, uint32_t g, uint32_t G, volatile uint16_t* items,
-    volatile uint16_t* zitems, uint32_t* nz) {
-    uint32_t n = 0, z = 0, ca = 0, cz = 0, col = 0;
+    uint32_t scratch, uint32_t stride, uint32_t per_row, uint32_t rows, bool d0_one, uint32_t g, uint32_t G,
+    volatile tt_l1_ptr uint16_t* slot, volatile tt_l1_ptr uint16_t* aux, volatile tt_l1_ptr uint16_t* zslot,
+    uint32_t* nz) {
+    uint32_t n = 0, z = 0, ca = 0, cz = 0, t = 0;
+    const uint32_t pairs = per_row >> 1;
     uint32_t row_addr = scratch;
-    for (uint32_t t = 0; t < T; ++t) {
-        const uint16_t v = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(row_addr)[col];
-        if (v != 0) {  // any non-zero bit pattern, as tt-metal's in0 sender (a -0.0 entry counts as active there too)
-            if (ca == g) {
-                items[n++] = uint16_t(t);
+    for (uint32_t r = 0; r < rows; ++r) {
+        volatile tt_l1_ptr uint32_t* wd = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row_addr);
+        auto visit = [&](uint32_t v, uint32_t col) {
+            if (v != 0) {
+                if (ca == g) {
+                    slot[n] = uint16_t(t);
+                    aux[n] = uint16_t(AUX_EXPERT ? col : (d0_one ? t : r));
+                    ++n;
+                }
+                if (++ca == G) {
+                    ca = 0;
+                }
+            } else if constexpr (ZF) {
+                if (cz == g) {
+                    zslot[z++] = uint16_t(t);
+                }
+                if (++cz == G) {
+                    cz = 0;
+                }
             }
-            if (++ca == G) {
-                ca = 0;
+            ++t;
+        };
+        uint32_t col = 0;
+        for (uint32_t i = 0; i < pairs; ++i, col += 2) {
+            const uint32_t w = wd[i];
+            if constexpr (!ZF) {
+                if (w == 0) {
+                    t += 2;
+                    continue;
+                }
             }
-        } else if (zitems) {
-            if (cz == g) {
-                zitems[z++] = uint16_t(t);
-            }
-            if (++cz == G) {
-                cz = 0;
-            }
+            visit(w & 0xFFFFu, col);  // entry col: the lower address (little endian)
+            visit(w >> 16, col + 1);
         }
-        if (++col == per_row) {
-            col = 0;
-            row_addr += stride;
+        if (per_row & 1) {
+            visit(wd[pairs] & 0xFFFFu, col);
         }
+        row_addr += stride;
     }
     if (nz) {
         *nz = z;
@@ -101,32 +124,70 @@ inline uint32_t mask_items(
     return n;
 }
 
-// Indexed mode: slots j = g, g + G, ... < k (all active); the expert of slot j is ids[j] (read by the caller from the
-// index row in scratch)
-inline uint32_t index_items(uint32_t k, uint32_t g, uint32_t G, volatile uint16_t* items) {
-    uint32_t n = 0;
-    for (uint32_t j = g; j < k; j += G) {
-        items[n++] = uint16_t(j);
+// Indexed mode: T = rows x k items, all active; group g takes t = g, g + G, ... (rank t). ids: the index row (k
+// UINT16). aux: the expert ids[j] (AUX_EXPERT) or the in0 batch (t when d0_one, else the outer batch a).
+template <bool AUX_EXPERT>
+inline uint32_t index_items(
+    volatile tt_l1_ptr uint16_t* ids, uint32_t k, uint32_t T, bool d0_one, uint32_t g, uint32_t G,
+    volatile tt_l1_ptr uint16_t* slot, volatile tt_l1_ptr uint16_t* aux) {
+    uint32_t n = 0, a = 0, j = g;
+    while (j >= k) {
+        j -= k;
+        ++a;
+    }
+    for (uint32_t t = g; t < T; t += G) {
+        slot[n] = uint16_t(t);
+        aux[n] = uint16_t(AUX_EXPERT ? uint32_t(ids[j]) : (d0_one ? t : a));
+        ++n;
+        j += G;
+        while (j >= k) {
+            j -= k;
+            ++a;
+        }
     }
     return n;
 }
 
-// An item's operands. D0: E (b-sparse) or 1; E: experts; idx: the index row (indexed mode) or nullptr; a_sparse: the
-// activation has one batch per slot (indexed a-sparse) rather than one shared row block (indexed b-sparse).
-struct Item {
-    uint32_t in0, expert, out;
+// A compact output of `cap` slots (ttnn's nnz with a [1, nnz, M, N] output): group g's item j goes to slot g + j G, so
+// only its first ceil((cap - g) / G) items have a slot. A mask with more active entries than nnz (tt-metal hangs then)
+// writes nothing out of bounds here: the extra items are dropped (the in0 sender and the in1 reader-writer agree).
+inline uint32_t cap_items(uint32_t n, uint32_t g, uint32_t G, uint32_t cap) {
+    uint32_t m = 0;
+    for (uint32_t s = g; s < cap && m < n; s += G) {
+        ++m;
+    }
+    return m;
+}
+
+// This core's item list (both readers): the mask or the index row read to `scratch`, then slot[] / aux[] after the
+// rows, with ZF the inactive slots zslot[] after aux[]. Template arguments: the named compile-time args of
+// build_sparse_program (sp_T, sp_E: entries per row, E or k; sp_pages, sp_page_bytes, sp_stride, sp_idx: indexed,
+// sp_d0one, sp_G, sp_cap).
+struct List {
+    volatile tt_l1_ptr uint16_t* slot;
+    volatile tt_l1_ptr uint16_t* aux;
+    volatile tt_l1_ptr uint16_t* zslot;
+    uint32_t n, nz;
 };
-inline Item item_of(uint32_t t, uint32_t D0, uint32_t E, volatile tt_l1_ptr uint16_t* idx, bool a_sparse) {
-    if (idx) {
-        return Item{a_sparse ? t : 0u, uint32_t(idx[t]), t};
+template <bool AUX_EXPERT, bool ZF, uint32_t T, uint32_t E, uint32_t PAGES, uint32_t PB, uint32_t STRIDE, uint32_t IDX,
+          uint32_t D0ONE, uint32_t G, uint32_t CAP, typename Acc>
+inline List build_list(const Acc& acc, uint32_t scratch, uint32_t g) {
+    List l;
+    l.slot = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch + PAGES * STRIDE);
+    l.aux = l.slot + T;
+    l.zslot = l.aux + T;
+    l.nz = 0;
+    read_rows(acc, PAGES, PB, STRIDE, scratch);
+    if constexpr (IDX != 0) {
+        l.n = index_items<AUX_EXPERT>(reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch), E, T, D0ONE != 0, g, G,
+                                      l.slot, l.aux);
+    } else {
+        l.n = mask_items<AUX_EXPERT, ZF>(scratch, STRIDE, E, PAGES, D0ONE != 0, g, G, l.slot, l.aux, l.zslot, &l.nz);
     }
-    // t / D0 and t % E without a divide: D0 is 1 or E, so one quotient serves both
-    uint32_t q = 0, r = t;
-    while (r >= E) {
-        r -= E;
-        ++q;
+    if constexpr (CAP > 0) {
+        l.n = cap_items(l.n, g, G, CAP);
     }
-    return Item{D0 == 1 ? t : q, r, t};
+    return l;
 }
 
 }  // namespace amm_sp

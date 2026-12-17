@@ -62,7 +62,9 @@ MathFidelity fidelity(Fidelity f) {
     return MathFidelity::LoFi;
 }
 
-CBDescriptor cb(uint32_t total, const CoreRangeSet& cores, uint8_t index, tt::DataFormat fmt, uint32_t page) {
+// (SPM2: tile_h: the CB's tiles are tile_h x 32, tt-metal's tiny tiles, as bands_program.cpp's cb)
+CBDescriptor cb(uint32_t total, const CoreRangeSet& cores, uint8_t index, tt::DataFormat fmt, uint32_t page,
+                std::optional<uint32_t> tile_h = std::nullopt) {
     CBDescriptor d;
     d.total_size = total;
     d.core_ranges = cores;
@@ -70,6 +72,9 @@ CBDescriptor cb(uint32_t total, const CoreRangeSet& cores, uint8_t index, tt::Da
     f.buffer_index = index;
     f.data_format = fmt;
     f.page_size = page;
+    if (tile_h.has_value()) {
+        f.tile = TileDescriptor(*tile_h, 32, false);
+    }
     d.format_descriptors.push_back(f);
     return d;
 }
@@ -100,6 +105,13 @@ Mm2dProgram build_batched_program(
     const bool split = (c.bl1 & BL1_SPLIT) && w_l1 && !inplace;
     const bool tt2 = ((c.bl1 & BL1_TT2) || split) && w_l1 && !inplace;
     const bool wflush = (c.bl1 & BL1_WFLUSH) && io.out_l1 && !io.out_sharded;
+    // PV: the NoCs swapped (the in0 RISC on NoC0, the in1 RISC on NoC1; still one RISC per NoC). Every read and write of
+    // both kernels is addressed for its own noc_index (bank ids, TensorAccessor), so a DRAM activation / output takes
+    // the door of the NoC it travels on (KRN's audit reads the NoC from these descriptors)
+    const bool n0 = (c.bl1 & BL1_N0) && w_l1;
+    const bool diag = (c.bl1 & BL1_DIAG) && w_l1;
+    const bool strd = (c.bl1 & BL1_STRIDE) && w_l1 && !diag;
+    const uint32_t st = std::max<uint32_t>(1u, w.gy / std::max<uint32_t>(1u, (s * G + w.gx - 1) / w.gx));
     if (inplace) {
         TT_FATAL(pcn == NF && q == w.l1_bps && G == w.l1_shard_cores.size() && !w.trb,
                  "automatmul batched: the in-place weight needs pcn = N, its batches per shard and its shard cores");
@@ -116,7 +128,11 @@ Mm2dProgram build_batched_program(
     const uint32_t nsw = pcn / sw;
     std::vector<Core> cores;
     for (uint32_t i = 0; i < s * G; ++i) {
-        cores.push_back(inplace ? w.l1_shard_cores[i] : Core{i % w.gx, i / w.gx});  // NWT-3: on the shard cores
+        // NWT-3: on the shard cores; L1SAT BL1_DIAG: on the grid's diagonals (automatmul_program_config.hpp)
+        cores.push_back(inplace ? w.l1_shard_cores[i]
+                        : diag  ? Core{(i % w.gy + i / w.gy) % w.gx, i % w.gy}
+                        : strd  ? Core{i % w.gx, (st * (i / w.gx) + i % w.gx) % w.gy}
+                                : Core{i % w.gx, i / w.gx});
     }
     const CoreRangeSet all = hw::rects_crs(cores);
     // in0: automatmul's own sender with SKIP_MCAST and AMM_NOB = bq (block j's rows start j Mt Kt pages on: batch j);
@@ -197,7 +213,7 @@ Mm2dProgram build_batched_program(
             k.defines.emplace_back("AMM_IL_SEM", std::to_string(SEM_SPLIT));
         }
         k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
-        k.config = dm(DataMovementProcessor::RISCV_1, NOC::NOC_1);
+        k.config = dm(DataMovementProcessor::RISCV_1, n0 ? NOC::NOC_0 : NOC::NOC_1);
         pd.kernels.push_back(std::move(k));
     }
     {
@@ -231,7 +247,7 @@ Mm2dProgram build_batched_program(
             k.defines.emplace_back("AMM_OUT_WFLUSH", "1");
         }
         k.named_compile_time_args = {{"cb_in1", 1}, {"cb_bias", 3}, {"cb_out", 4}, {"cb_sparsity", 7}, {"num_active", 0}};
-        k.config = dm(DataMovementProcessor::RISCV_0, NOC::NOC_0);
+        k.config = dm(DataMovementProcessor::RISCV_0, n0 ? NOC::NOC_1 : NOC::NOC_0);
         pd.kernels.push_back(std::move(k));
     }
     {
@@ -291,6 +307,225 @@ Mm2dProgram build_batched_program(
     return out;
 }
 
+// NWT R1 (DESIGN.md 2.43 R1): sparse_matmul on the batched mode's program shape. Core i = g s + x (s = Nt / pcn column
+// parts, G = bg groups): output columns [x pcn, (x + 1) pcn) of the items of rank g (mod G) (kernels/amm_sparse.h). Per
+// core: the in0 sender (mm2d_in0_sender, SKIP_MCAST + AMM_SPARSE: the item list from the mask, per item its activation
+// row block, NoC1), the in1 reader-writer (amm_sp_in1rw.cpp on RISCV_0 / NoC0: the item list, the item count to the
+// compute threads' BRISC mailboxes, each item's expert's weight tiles one block ahead, the output and the zero fill,
+// posted DRAM writes with the fence), mm2d_compute with AMM_SPARSE (the phase count from the mailbox). No multicast,
+// no semaphore. io: a 0, weight 1, output 2, mask / index 4.
+static Mm2dProgram build_sparse_program(
+    const WeightLayout& w, const Epilogue& epi, const CallIo& io, const std::vector<uint32_t>& w_accessor_ct,
+    const Automatmul2DChunk& c) {
+    const AutomatmulSparse& sp = *c.sparse;
+    const uint32_t Mt = c.Mt, Kt = w.Kt, NF = w.Nt, pcn = c.pcn, ibw = c.ibw, sh = c.sub_h, sw = c.sub_w;
+    const uint32_t G = c.bg, s = NF / pcn, qmax = std::max<uint32_t>(c.bq, 1);
+    TT_FATAL(!hw::is_pair(epi.act), "automatmul sparse: no SwiGLU");
+    // SPM: the indexed mode's per-group bias (tile row ids[j] per item, read by the in1 reader-writer, popped per phase)
+    const bool bias = epi.bias;
+    TT_FATAL(!bias || (sp.k && !io.bias_accessor_ct.empty()), "automatmul sparse: a per-group bias in indexed mode only");
+    // SPM2: natural or transposed 32x32 tiles (ttr: the compute transposes them back, AMM_IN1_TR); never [N, K] storage
+    TT_FATAL(!w.trb, "automatmul sparse: an [E, K, N] weight");
+    TT_FATAL(NF % pcn == 0 && pcn % sw == 0 && Mt % sh == 0 && Kt % ibw == 0 && G >= 1,
+             "automatmul sparse: inconsistent blocking");
+    TT_FATAL(s * G <= w.gx * w.gy, "automatmul sparse: {} cores > the grid", s * G);
+    // SPM: a sharded activation is read through its TensorAccessor (AMM_IN0_ACC, as the batched mode's NAT-13); a
+    // sharded output through the writer's accessor (SPM2: DRAM-sharded too, its fence banks from the accessor's page
+    // map, AMM_OUT_DSH)
+    TT_FATAL(!io.in_sharded || !io.a_accessor_ct.empty(), "automatmul sparse: a sharded activation needs its accessor");
+    TT_FATAL(!io.sp_accessor_ct.empty(), "automatmul sparse: no mask / index tensor");
+    TT_FATAL(sp.T >= 1 && sp.T < 65536 && sp.E >= 1 && (sp.k ? sp.T % sp.k == 0 : sp.T == sp.pages * sp.E),
+             "automatmul sparse: item space {} (E {}, k {}, pages {})", sp.T, sp.E, sp.k, sp.pages);
+    const uint32_t nb = Kt / ibw, pcm = Mt;
+    const uint32_t dbuf = nb * qmax > 1 ? 3 : 1;
+    // SPM: the resident activation: the in0 CB is the row block (one slot per K block), same-row items replay it
+    TT_FATAL(!sp.res || sp.D0 != 1, "automatmul sparse: a resident activation needs items that share a row block");
+    const uint32_t dbuf0 = sp.res ? nb : dbuf;
+    const bool l1acc_en = c.l1acc && nb > 2;
+    // SPM2: th-row activation and output tiles (tt-metal's tiny tiles: io.in_tile_h; the output in th x 32 tiles as
+    // tt-metal's sparse factory). CB slots are 64 B-aligned pages (a block-float th-row tile, e.g. bf8 16 x 32 = 544 B,
+    // sits at the buffer's aligned page size in DRAM and at the same stride in the CB, as tt-metal's aligned tile size):
+    // the readers / writer then move whole aligned pages (AMM_IN0_TB / AMM_OUT_TB)
+    const uint32_t th = io.in_tile_h;
+    TT_FATAL(th == 1 || th == 2 || th == 4 || th == 8 || th == 16 || th == 32, "automatmul sparse: tile height {}", th);
+    TT_FATAL(th == 32 || !epi.bias, "automatmul sparse: the per-group bias needs 32-row tiles");
+    const uint32_t in0_raw = hw::dt_tile_bytes(epi.idt, th), out_raw = hw::out_tile_bytes(th, epi.odt);
+    const uint32_t in0_tb = (in0_raw + 63) / 64 * 64, out_tb = (out_raw + 63) / 64 * 64, in1_tb = w.tb;
+    const uint32_t part_tb = th * 32 * 4;
+    const std::optional<uint32_t> tdesc = th == 32 ? std::nullopt : std::optional<uint32_t>(th);
+    const uint32_t nsw = pcn / sw;
+    // the mask rows at a 64 B stride (DRAM reads land at the source's alignment), then the item lists (amm_sparse.h
+    // build_list: slot and aux, 2 B each per item; the in1 reader-writer also the inactive slots), and 64 B of slack for
+    // the fence's aligned scratch
+    const uint32_t stride = sparse_stride(sp);
+    const uint32_t sp_cb0 = sparse_scratch_bytes(sp, false);
+    const uint32_t sp_cb1 = sparse_scratch_bytes(sp, true);
+    std::vector<Core> cores;
+    for (uint32_t i = 0; i < s * G; ++i) {
+        cores.emplace_back(i % w.gx, i / w.gx);
+    }
+    const CoreRangeSet all = hw::rects_crs(cores);
+    // amm_sparse.h build_list's arguments: entries per row (E, or k for the index row), indexed, in0 batch = t
+    const std::vector<std::pair<std::string, uint32_t>> sp_named{
+        {"sp_T", sp.T},          {"sp_E", sp.k ? sp.k : sp.E},     {"sp_pages", sp.pages},
+        {"sp_page_bytes", sp.page_bytes}, {"sp_stride", stride}, {"sp_idx", sp.k ? 1u : 0u},
+        {"sp_d0one", sp.D0 == 1 ? 1u : 0u}, {"sp_G", G},        {"sp_cap", sp.cap}};
+    // the mask's reads on NoC1 (the in0 sender) are <= 1024 B by amm_sparse.h; under the NoC-split scheme every read
+    const std::string sp_rd = LOCK_RD_SPLIT ? "1024" : "16384";
+    // in0: as the batched mode's (ct 0-27 tt-metal's layout, IN0_DRAM at 28), then the mask accessor
+    std::vector<uint32_t> in0_ct{1, Kt, ibw, pcm * Kt, ibw, pcm, pcm * ibw, 0, 0, 0, 0, 0, nb, 1, 1, SEM_IN0_S, SEM_IN0_R,
+                                 0, 0, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
+    in0_ct.push_back(io.in_l1 ? 0 : 1);  // IN0_DRAM
+    if (io.in_sharded) {  // SPM: AMM_IN0_ACC's accessor args at ct 29
+        in0_ct.insert(in0_ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
+    }
+    const uint32_t sp_acc_off = uint32_t(in0_ct.size());
+    in0_ct.insert(in0_ct.end(), io.sp_accessor_ct.begin(), io.sp_accessor_ct.end());
+    // in1 reader-writer: the weight, mask and output accessors from ct 0
+    std::vector<uint32_t> in1_ct = w_accessor_ct;
+    in1_ct.insert(in1_ct.end(), io.sp_accessor_ct.begin(), io.sp_accessor_ct.end());
+    in1_ct.insert(in1_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
+    if (bias) {  // SPM: the bias accessor after the output's
+        in1_ct.insert(in1_ct.end(), io.bias_accessor_ct.begin(), io.bias_accessor_ct.end());
+    }
+    std::vector<uint32_t> comp_ct{ibw, pcm / sh, pcm * ibw, sh * ibw, nsw, pcn * ibw, pcn, nb, 1,
+                                  1,   sh,       sw,        sh * sw,  1,   pcm * pcn, 0,   0,  0};
+    using RT = std::map<Core, std::vector<uint32_t>>;
+    RT rt0, rt1;
+    Mm2dProgram out;
+    for (uint32_t i = 0; i < s * G; ++i) {
+        const uint32_t x = i % s, g = i / s;
+        const Core cc = cores[i];
+        rt0[cc] = {io.a_addr, 0, 0, 0, 0, 0, Mt, io.sp_addr, g};
+        rt1[cc] = {io.w_addr, x * pcn, io.out_addr, x * pcn, io.sp_addr, g};
+        if (bias) {
+            rt1[cc].push_back(io.bias_addr);
+            out.io_slots.push_back(IoSlot{1, cc, 6, 3, 0});
+        }
+        out.io_slots.push_back(IoSlot{0, cc, 0, 0, 0});
+        out.io_slots.push_back(IoSlot{0, cc, 7, 4, 0});
+        out.io_slots.push_back(IoSlot{1, cc, 0, 1, 0});
+        out.io_slots.push_back(IoSlot{1, cc, 2, 2, 0});
+        out.io_slots.push_back(IoSlot{1, cc, 4, 4, 0});
+    }
+    auto to_rt = [](const RT& m) {
+        KernelDescriptor::RuntimeArgs r;
+        for (const auto& [cc, v] : m) {
+            r.emplace_back(CoreCoord{cc.first, cc.second}, v);
+        }
+        return r;
+    };
+    auto dm = [](DataMovementProcessor p, NOC n) { return DataMovementConfigDescriptor{.processor = p, .noc = n}; };
+    const std::string kdir = io.kernel_dir;
+    auto& pd = out.program;
+    {
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/mm2d_in0_sender.cpp";
+        k.core_ranges = all;
+        k.compile_time_args = in0_ct;
+        k.runtime_args = to_rt(rt0);
+        k.defines = {{"SKIP_MCAST", "1"}, {"IN0_NSLOT", std::to_string(dbuf0)}, {"IN0_PFCAP", "32"}, {"IN0_PFMIN", "48"},
+                     {"AMM_SPARSE", "1"}, {"AMM_SP_ACC_OFF", std::to_string(sp_acc_off)}, {"AMM_SP_RD_MAX", sp_rd}};
+        if (sp.res) {
+            k.defines.emplace_back("AMM_SP_RES", "1");
+        }
+        if (LOCK_RD_SPLIT) {
+            k.defines.emplace_back("AMM_RD1", "1");
+        }
+        if (io.in_sharded) {
+            k.defines.emplace_back("AMM_IN0_ACC", "1");
+        }
+        if (in0_tb != in0_raw) {  // SPM2: block-float tiny tiles: whole 64 B-aligned pages
+            k.defines.emplace_back("AMM_IN0_TB", std::to_string(in0_tb));
+        }
+        k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
+        k.named_compile_time_args.insert(k.named_compile_time_args.end(), sp_named.begin(), sp_named.end());
+        k.config = dm(DataMovementProcessor::RISCV_1, NOC::NOC_1);
+        pd.kernels.push_back(std::move(k));
+    }
+    {
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/amm_sp_in1rw.cpp";
+        k.core_ranges = all;
+        k.compile_time_args = in1_ct;
+        k.runtime_args = to_rt(rt1);
+        k.defines = {{"AMM_SP_RD_MAX", sp_rd}};
+        if (bias) {
+            k.defines.emplace_back("AMM_SP_BIAS", "1");
+        }
+        if (!io.out_l1 && out_posted()) {  // KRN: posted DRAM output pages, the writer's own fence
+            k.defines.emplace_back("AMM_OUT_POSTED", "1");
+            if (io.out_sharded) {  // SPM2: a DRAM-sharded output: each page's bank from the accessor's page map
+                k.defines.emplace_back("AMM_OUT_DSH", "1");
+            }
+        }
+        if (out_tb != out_raw) {  // SPM2: block-float tiny output tiles: whole 64 B-aligned pages
+            k.defines.emplace_back("AMM_OUT_TB", std::to_string(out_tb));
+        }
+        k.named_compile_time_args = {{"Kt", Kt},          {"NF", NF},           {"Mt", Mt},
+                                     {"ibw", ibw},        {"pcn", pcn},         {"sh", sh},
+                                     {"sw", sw},          {"in1_nslot", dbuf},  {"w_experts", w.batch},
+                                     {"sp_zero", sp.zero_fill ? 1u : 0u},     {"cb_in1", 1},
+                                     {"cb_out", 4},       {"cb_sparsity", 7},   {"cb_zero", 8},
+                                     {"cb_bias", 3}};
+        k.named_compile_time_args.insert(k.named_compile_time_args.end(), sp_named.begin(), sp_named.end());
+        k.config = dm(DataMovementProcessor::RISCV_0, NOC::NOC_0);
+        pd.kernels.push_back(std::move(k));
+    }
+    {
+        ComputeConfigDescriptor cc;
+        cc.math_fidelity = fidelity(w.fidelity);
+        cc.fp32_dest_acc_en = true;
+        cc.dst_full_sync_en = false;
+        cc.math_approx_mode = false;
+        cc.unpack_to_dest_mode.assign(NUM_CBS, UnpackToDestMode::Default);
+        cc.unpack_to_dest_mode[5] = UnpackToDestMode::UnpackToDestFp32;
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/mm2d_compute.cpp";
+        k.core_ranges = all;
+        k.compile_time_args = comp_ct;
+        k.defines = {{"FP32_DEST_ACC_EN", "1"}, {"AMM_SPARSE", "1"}, {"AMM_FASTBLK", "1"}};
+        if (w.tr_tiles()) {  // SPM2: transposed-tile experts: matmul_block transposes each in1 tile (no row loop)
+            k.defines.emplace_back("AMM_IN1_TR", "1");
+        } else if (th == 32) {  // the row loop (mm_fast.h) takes 32-row activation tiles only (hw::fast_mm_defines)
+            k.defines.emplace_back("AMM_FAST_MM", "1");
+        }
+        if (bias) {  // SPM: the bias pass (scratch CB 9), its bias popped per phase (one bias row per item)
+            k.defines.emplace_back("AMM_BIAS", "9");
+            k.defines.emplace_back("AMM_BIAS_PH", "1");
+        }
+        if (l1acc_en) {
+            k.defines.emplace_back("PACKER_L1_ACC", "1");
+        }
+        const auto ad = hw::act_defines(epi.act, 0);
+        k.defines.insert(k.defines.end(), ad.begin(), ad.end());
+        k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
+                                     {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
+        k.config = cc;
+        pd.kernels.push_back(std::move(k));
+    }
+    pd.cbs.push_back(cb(pcm * ibw * dbuf0 * in0_tb, all, 0, hw::dt_format(epi.idt), in0_tb, tdesc));
+    pd.cbs.push_back(cb(pcn * ibw * dbuf * in1_tb, all, 1, weight_format(w.wdtype), in1_tb));
+    pd.cbs.push_back(cb(pcm * pcn * out_tb, all, 4, hw::dt_format(epi.odt), out_tb, tdesc));
+    pd.cbs.push_back(cb(pcm * pcn * part_tb, all, 5, tt::DataFormat::Float32, part_tb, tdesc));
+    pd.cbs.push_back(cb(sp_cb0, all, 6, tt::DataFormat::UInt32, sp_cb0));
+    pd.cbs.push_back(cb(sp_cb1, all, 7, tt::DataFormat::UInt32, sp_cb1));
+    if (sp.zero_fill) {
+        pd.cbs.push_back(cb(out_tb, all, 8, hw::dt_format(epi.odt), out_tb, tdesc));
+    }
+    if (bias) {  // SPM: two items' bias rows (the next item's read while this one's is in use), the pass's fp32 scratch
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);
+        pd.cbs.push_back(cb(2 * pcn * btb, all, 3, hw::dt_format(epi.bdt), btb));
+        pd.cbs.push_back(cb(sh * sw * 4096, all, 9, tt::DataFormat::Float32, 4096));
+    }
+    for (const auto& c2 : pd.cbs) {
+        out.cb_bytes += c2.total_size;
+    }
+    out.nbx = s;
+    out.nby = G;
+    return out;
+}
+
 Mm2dProgram build_mm2d_program(
     const WeightLayout& w,
     const Epilogue& epi,
@@ -298,6 +533,9 @@ Mm2dProgram build_mm2d_program(
     const std::vector<uint32_t>& w_accessor_ct,
     const Automatmul2DChunk& c,
     const Mm2dExtra& extra) {
+    if (c.sparse.has_value()) {  // NWT R1: sparse_matmul
+        return build_sparse_program(w, epi, io, w_accessor_ct, c);
+    }
     if (c.bq) {  // NAT round 3: the batched mode
         return build_batched_program(w, epi, io, w_accessor_ct, c);
     }

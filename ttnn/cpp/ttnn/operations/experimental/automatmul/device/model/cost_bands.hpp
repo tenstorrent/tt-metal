@@ -71,7 +71,7 @@ std::vector<int> phys_columns(int east_anchor, int gx, const std::map<Core, std:
 int east_anchor_of(const WeightLayout& w);
 Geometry geometry(const WeightLayout& w);
 const Geometry& geometry_ref(const WeightLayout& w);  // P7: per-thread memo of geometry(w)
-// HRV2 (DESIGN.md 2.50): the geometries the K5 / K6 / K7 broadcast guard checks (amm_guard.hpp: the planner's BANDS
+// HRV2 (DESIGN.md 2.53): the geometries the K5 / K6 / K7 broadcast guard checks (amm_guard.hpp: the planner's BANDS
 // filter and every launch check). A broadcast tree's links and hops are physical, so hang safety is checked per die like
 // the DRAM door tables: the column model's geometry (geometry(w), the plan's own) and each probed die's
 // (WeightLayout::die_phys_x) that differs from it. Per-thread memo

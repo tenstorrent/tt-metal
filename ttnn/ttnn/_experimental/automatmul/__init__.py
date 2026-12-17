@@ -14,6 +14,9 @@
     y = amm.matmul(a, w_ttnn)                              # a ttnn weight on device, read in place (README)
     y = amm.linear(x, w_ttnn, fallback=True)               # calls automatmul refuses run ttnn.linear (last_info says why)
     amm.warmup(w, [32, 128, 1024])                         # plan and build signatures before a trace capture
+    amm.export_plans("plans.json", device)                 # ... and save the plans; a deployment then loads them:
+    amm.import_plans("plans.json", device)                 # first calls skip planning (same tree / firmware / setup)
+    amm.stats(device), amm.last_info(w)["terms"]           # counters, store size; the last plan's price terms
     y = amm.linear(x, w, bias=b, dtype=ttnn.bfloat8_b, memory_config=mc, program_config=pc, compute_kernel_config=ckc)
                                                            # ttnn.linear's arguments (SUPPORT_MATRIX.md)
     wm = amm.prepare_mlp(device, w_gate, w_up, w_down); y = amm.mlp(a, wm)
@@ -59,7 +62,8 @@ if _N is not None and _debug._CUR:
 
 __all__ = ["prepare_weight", "matmul", "linear", "AutoMatmulWeight", "input_tile_height", "prepare_mlp", "mlp",
            "MLPWeight", "prepare_ag_weight", "prepare_rs_weight", "all_gather_matmul", "matmul_reduce_scatter",
-           "CollectiveWeight", "warmup", "reserve", "release", "stats", "last_info", "set_clock", "clock"]
+           "CollectiveWeight", "warmup", "reserve", "release", "stats", "last_info", "set_clock", "clock",
+           "export_plans", "import_plans", "sparse_matmul"]
 
 KDIR = os.environ.get("AMM_KERNEL_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 _DTYPES = (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b)
@@ -238,7 +242,9 @@ class AutoMatmulWeight:
     def last_info(self):
         """What the last call on this weight ran (mode, P / cs / ks, wslot, the 1D config, ...), or None. USE: after a
         fallback, {"mode": "ttnn.linear" | "ttnn.matmul", "fallback": the refusal}; the package's own conversions
-        (in0_column_offset, a following activation) lead its "io" list."""
+        (in0_column_offset, a following activation) lead its "io" list. USE2: "terms", the plan's price terms as its
+        model reports them ({name: value}, us unless noted; README "Logging, stats and last_info"), and "t_us", the
+        price."""
         extra = self.__dict__.get("_py_last")
         if extra is not None and extra.get("fallback"):
             return dict(extra)
@@ -313,9 +319,13 @@ def _pair_columns(g, u):
     return torch.stack([gp.reshape(K, n32 // 32, 32), up.reshape(K, n32 // 32, 32)], dim=2).reshape(K, 2 * n32)
 
 
-def _wrap_checks(t, transposed=False):
+def _wrap_checks(t, transposed=False, sparse=False):
     mc = t.memory_config()
     batched = any(d != 1 for d in list(t.shape)[:-2])  # NAT round 3: [..., B, K, N] (per head / per expert)
+    if (sparse and batched and mc.buffer_type == ttnn.BufferType.L1 and t.layout == ttnn.TILE_LAYOUT and
+            list(t.tile.tile_shape) == [32, 32]):
+        # SPM2: sparse_matmul's experts in L1, interleaved or sharded in any layout (the C++ wrap checks the rest)
+        return "batched"
     # NAT-4: an L1 weight (interleaved or sharded) and a float32 weight are read in place tile by tile (1D / 2D,
     # through the weight's TensorAccessor), as tt-metal's 1D / 2D programs read them
     if (not batched and t.layout == ttnn.TILE_LAYOUT and list(t.tile.tile_shape) == [32, 32] and
@@ -328,14 +338,12 @@ def _wrap_checks(t, transposed=False):
             raise ValueError("an L1 HEIGHT_SHARDED weight is not supported (tt-metal refuses it too); use L1 "
                              "interleaved, WIDTH or BLOCK_SHARDED, or ttnn.experimental.automatmul.prepare_weight(device, w)")
         return "l1_tiles" if mc.buffer_type == ttnn.BufferType.L1 else "interleaved_tiles"
-    if (batched and mc.buffer_type == ttnn.BufferType.L1 and mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
-            and os.environ.get("AMM_NWT3", "0") != "1"):  # NWT-3: only the batch-sharded layout stays refused
-        raise ValueError("a batched second operand L1-sharded by batch ([..., B, K, N], e.g. attention's V HEIGHT_SHARDED) is refused for now (NWT-3, DESIGN 2.43: 1.36x tt-metal's reuse program on P V, exabox 286156); keep it L1 interleaved or in DRAM, or use ttnn.matmul")
     if batched and t.layout == ttnn.TILE_LAYOUT and list(t.tile.tile_shape) == [32, 32] and (
             t.dtype in _DTYPES or t.dtype == ttnn.float32) and (
-            mc.memory_layout in (ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.HEIGHT_SHARDED)):
+            (mc.memory_layout in (ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.HEIGHT_SHARDED) or
+             (mc.buffer_type == ttnn.BufferType.L1 and mc.memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED))):
         # NAT round 3: a batched weight [..., B, K, N] (per head / per expert) in DRAM, any float dtype: read in place
-        # by the batched mode (L1: NWT-3, refused above)
+        # by the batched mode (L1 interleaved or sharded by batch: NWT-3 / PV)
         return "batched"
     if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout not in (
             ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.WIDTH_SHARDED) + (
@@ -519,24 +527,25 @@ _RAW_MAX = 1024
 RAW_DEFAULT_FIDELITY = "HiFi2"  # ttnn.linear's default for a bf16 activation without a program config
 
 
-def _raw_key(t, fid, transposed=False):
-    """_RAW's key of a raw weight tensor (see above). fid: the fidelity name."""
+def _raw_key(t, fid, transposed=False, sparse=False):
+    """_RAW's key of a raw weight tensor (see above). fid: the fidelity name. sparse: sparse_matmul's wrap (SPM2)."""
     mc = t.memory_config()
     ss = mc.shard_spec
     return (id(t.device()), tuple(t.padded_shape), tuple(t.shape), t.dtype, mc.memory_layout,
             mc.buffer_type, tuple(ss.shape) if ss is not None else None, fid, bool(transposed), t.layout,
-            tuple(t.tile.tile_shape), bool(t.tile.transpose_within_face), str(mc))
+            tuple(t.tile.tile_shape), bool(t.tile.transpose_within_face), str(mc), bool(sparse))
 
 
-def _raw_weight(t, fidelity, transposed=False):
+def _raw_weight(t, fidelity, transposed=False, sparse=False):
     fid = _fid_name(fidelity if fidelity is not None else RAW_DEFAULT_FIDELITY)
     dev = t.device()
-    key = _raw_key(t, fid, transposed)
+    key = _raw_key(t, fid, transposed, sparse)
     w = _RAW.get(key)
     if w is None:
-        kind = _wrap_checks(t, transposed)
-        w = AutoMatmulWeight(dev, t, _op().automatmul_wrap_weight(t, fid, bool(transposed)), fid, t.dtype, kind,
-                             transposed=bool(transposed))
+        kind = _wrap_checks(t, transposed, sparse)
+        lay = (_op().automatmul_wrap_weight(t, fid, bool(transposed), sparse=True) if sparse else
+               _op().automatmul_wrap_weight(t, fid, bool(transposed)))
+        w = AutoMatmulWeight(dev, t, lay, fid, t.dtype, kind, transposed=bool(transposed))
         _RAW[key] = w
         if len(_RAW) > _RAW_MAX:
             _RAW.popitem(last=False)
@@ -544,6 +553,23 @@ def _raw_weight(t, fidelity, transposed=False):
         _RAW.move_to_end(key)
     w.W = t
     return w
+
+
+_IO_LOGGED = set()  # USE2: the package's own conversions, logged once per kind
+
+
+def _log_io(entries):
+    """USE2 (DESIGN.md §2.51): a conversion the package ran around the call (a slice, an activation after it), logged once
+    per kind (the C++ op logs its own); last_info()["io"] lists every call's."""
+    for e in entries:
+        kind = e.split(" by ")[0].split("=")[0] if e.startswith("in0_column_offset") else e
+        if kind in _IO_LOGGED or len(_IO_LOGGED) > 512:
+            continue
+        _IO_LOGGED.add(kind)
+        from loguru import logger
+
+        logger.info(f"automatmul: a converted call (one ttnn op): {e} (logged once per kind; last_info()['io'] lists "
+                    "each call's)")
 
 
 def _ckc_fidelity(ckc):
@@ -831,6 +857,8 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         if trail is not None:
             py_io.append(f"activation {trail} after the call by ttnn.unary_chain (not fused, as ttnn.linear)")
         w._py_last = w0._py_last = {"io": py_io} if py_io else None
+        if py_io:
+            _log_io(py_io)
         y = _op().automatmul_matmul(a, w.W, w.layout, activation=act, dtype=dtype, memory_config=memory_config,
                                     output_tensor=out_mm, plan=None if plan is None else str(plan),
                                     kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0", bias=bias,
@@ -858,6 +886,149 @@ def linear(input_tensor_a, input_tensor_b, *, bias=None, **kwargs):
     """ttnn.linear's signature: matmul(input_tensor_a, input_tensor_b, bias=bias, ...); with fallback, a refused call
     runs ttnn.linear."""
     return matmul(input_tensor_a, input_tensor_b, bias=bias, _linear=True, **kwargs)
+
+
+_SP_GRID_LOGGED = set()  # SPM: config grids already logged as overridden
+
+
+def _sp_note_once(key, msg):
+    """SPM2: a log_info once per key (an accepted-and-ignored sparse_matmul argument)"""
+    if key in _SP_GRID_LOGGED:
+        return
+    _SP_GRID_LOGGED.add(key)
+    from loguru import logger
+
+    logger.info(msg)
+
+
+def _sp_grid_note(a, program_config, sub_device_id):
+    """SPM (DESIGN.md §2.43 R1, coordinator 2026-12-17): ttnn.sparse_matmul requires a program_config, and the models
+    pass small grids (3x4, 8x4, 11x4, ...). Its grid is a tuning field here: automatmul plans on the whole grid (or on
+    the sub-device's rectangle with sub_device_id). Logged once per grid the first time a smaller one is overridden."""
+    if program_config is None or sub_device_id is not None:
+        return
+    g = _grid_xy(getattr(program_config, "compute_with_storage_grid_size", None))
+    if g is None:
+        return
+    d = a.device().compute_with_storage_grid_size()
+    if (g[0] < d.x or g[1] < d.y) and g not in _SP_GRID_LOGGED:
+        _SP_GRID_LOGGED.add(g)
+        from loguru import logger
+
+        logger.info(f"automatmul sparse_matmul: program_config grid {g} is a tuning field here: planned on the device's "
+                    f"{d.x} x {d.y} worker grid (pass sub_device_id to keep it on a sub-device's cores; logged once)")
+
+
+def _sp_to_ttnn(err, input_tensor_a, input_tensor_b, kw):
+    """SPM: the fallback of a refused sparse_matmul: ttnn.sparse_matmul with the caller's own arguments (logged once
+    per refusal and shapes; last_info(input_tensor_b) says why)."""
+    reason = f"{type(err).__name__}: {err}"
+    tkw = {k: v for k, v in kw.items() if v is not None}
+    if not tkw.get("prefetcher_pipes"):
+        tkw.pop("prefetcher_pipes", None)
+    y = ttnn.sparse_matmul(input_tensor_a, input_tensor_b, **tkw)
+    _note_raw(input_tensor_b, {"mode": "ttnn.sparse_matmul", "fallback": reason, "io": []})
+    sig = (reason, tuple(input_tensor_a.shape), tuple(input_tensor_b.shape))
+    if sig not in _FB_LOGGED:
+        if len(_FB_LOGGED) > 4096:
+            _FB_LOGGED.clear()
+        _FB_LOGGED.add(sig)
+        from loguru import logger
+
+        logger.warning(f"automatmul: fallback to ttnn.sparse_matmul for a {list(input_tensor_a.shape)} x "
+                       f"{list(input_tensor_b.shape)} call: {reason}")
+    return y
+
+
+def sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity=None, program_config=None, nnz=None,
+                  is_input_a_sparse=False, is_input_b_sparse=True, memory_config=None, dtype=None,
+                  compute_kernel_config=None, core_grid=None, output_tile=None, optional_output_tensor=None,
+                  global_cb=None, sub_device_id=None, indices=None, bias=None, prefetcher_pipes=None,
+                  math_fidelity=None, fallback=None):
+    """NWT R1 / SPM (DESIGN.md §2.43 R1): ttnn.sparse_matmul's arguments, planned and run natively (no conversion).
+
+    input_tensor_b: the experts [1, E, K, N] (TILE 32x32, natural or transposed tiles, bf16 / bf8 / bf4 / fp32; DRAM
+       interleaved, DRAM HEIGHT_SHARDED by expert, or L1 interleaved or sharded), read in place as a batched weight. Modes as ttnn.sparse_matmul:
+       b-sparse (a [A.., M, K], sparsity [A.., 1, E], output [A.., 1, E, M, N]), a-sparse (a [A.., M, K] with
+       A.. = A' x E batches, sparsity over them, output [A.., M, N]), both (a [1, E, M, K], sparsity [1, 1, 1, E], output
+       [1, E, M, N]), indexed (indices: one ROW_MAJOR UINT16 stick of k ids; sparsity checked, not read; output with
+       the expert axis k). input_tensor_a: TILE in th x 32 tiles (th 1 .. 32; the output in the same tiles, as
+       ttnn.sparse_matmul), any float dtype, interleaved or sharded. The output: DRAM / L1, interleaved or sharded.
+       The expanded output's inactive slots are written as zeros by the same program (tt-metal runs a fill op first);
+       optional_output_tensor may be the compact [1, nnz, M, N] with nnz. nnz: the active count (exact pricing; None:
+       priced at every item). Unlike tt-metal a wrong nnz does not hang (a compact output drops the extra items).
+    program_config: required by ttnn.sparse_matmul; here a tuning field (coordinator, 2026-12-17): automatmul plans
+       the grid and blocking itself on the whole device grid, or on the sub-device's worker rectangle with
+       sub_device_id. A config grid smaller than the device's is overridden and logged once (log_info).
+    compute_kernel_config.math_fidelity / math_fidelity: the experts' fidelity; default as ttnn.sparse_matmul (a
+       program config is always given): LoFi, HiFi4 for float32 a and b. fp32_dest_acc_en, packer_l1_acc,
+       math_approx_mode: accepted; the program accumulates in an fp32 Dst (as accurate or more).
+    bias: the indexed mode's per-group bias (TILE bf16 interleaved, padded [E, 32, N]; tile row ids[j] added to slot j),
+       fused as ttnn.sparse_matmul's.
+    output_tile: None or [th, 32] (the input's tile height). core_grid (ttnn.sparse_matmul refuses it with the program
+       config it requires), prefetcher_pipes and the per-group bias with tiles below 32 rows are refused (ValueError).
+    global_cb: accepted and ignored, as by ttnn.sparse_matmul (its program never reads it; logged once).
+    fallback: True runs a refused call (ValueError / TypeError / NotImplementedError) as ttnn.sparse_matmul with the
+       same arguments (last_info(input_tensor_b) says why; logged once). None: the AMM_FALLBACK environment switch."""
+    kw = dict(sparsity=sparsity, program_config=program_config, nnz=nnz, is_input_a_sparse=is_input_a_sparse,
+              is_input_b_sparse=is_input_b_sparse, memory_config=memory_config, dtype=dtype,
+              compute_kernel_config=compute_kernel_config, core_grid=core_grid, output_tile=output_tile,
+              optional_output_tensor=optional_output_tensor, global_cb=global_cb, sub_device_id=sub_device_id,
+              indices=indices, bias=bias, prefetcher_pipes=prefetcher_pipes)
+    try:
+        return _sparse_matmul(input_tensor_a, input_tensor_b, math_fidelity=math_fidelity, **kw)
+    except (ValueError, TypeError, NotImplementedError) as e:
+        if not _fallback_on(fallback) or "trace capture" in str(e):
+            raise
+        if math_fidelity is not None and compute_kernel_config is None:  # (automatmul's own argument)
+            kw["compute_kernel_config"] = ttnn.init_device_compute_kernel_config(
+                input_tensor_a.device().arch(), math_fidelity=getattr(ttnn.MathFidelity, _fid_name(math_fidelity)),
+                fp32_dest_acc_en=True)
+        return _sp_to_ttnn(e, input_tensor_a, input_tensor_b, kw)
+
+
+def _sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity, program_config, nnz, is_input_a_sparse,
+                   is_input_b_sparse, memory_config, dtype, compute_kernel_config, core_grid, output_tile,
+                   optional_output_tensor, global_cb, sub_device_id, indices, bias, prefetcher_pipes, math_fidelity):
+    if core_grid is not None:
+        raise ValueError("automatmul sparse_matmul: core_grid is not supported (automatmul plans its own grid; a "
+                         "rectangular sub_device_id keeps it on a rectangle of cores)")
+    if prefetcher_pipes:
+        raise ValueError("automatmul sparse_matmul: prefetcher_pipes (the DRAM prefetcher) is not supported; "
+                         "automatmul reads the experts from DRAM itself")
+    if global_cb is not None:
+        # SPM2 (GCB's inventory, 2026-12-17): ttnn.sparse_matmul validates global_cb against prefetcher_pipes (at most
+        # one) and otherwise never reads it (its program factory has no global CB); accepted and ignored, as there
+        _sp_note_once("global_cb", "automatmul sparse_matmul: global_cb is accepted and ignored (as by "
+                                   "ttnn.sparse_matmul, whose program never reads it); logged once")
+    th = list(input_tensor_a.tile.tile_shape)[0] if isinstance(input_tensor_a, ttnn.Tensor) else 32
+    if output_tile is not None and list(output_tile.tile_shape) != [th, 32]:
+        # (tt-metal's sparse factory writes {a's tile height, 32} tiles whatever output_tile says; SPM2)
+        raise ValueError(f"automatmul sparse_matmul: output_tile {list(output_tile.tile_shape)} unsupported (the "
+                         f"input's tile height x 32: [{th}, 32])")
+    if sparsity is None:
+        raise TypeError("automatmul sparse_matmul: sparsity is required (as ttnn.sparse_matmul)")
+    if not isinstance(input_tensor_b, ttnn.Tensor) or not isinstance(input_tensor_a, ttnn.Tensor):
+        raise TypeError("automatmul sparse_matmul: input_tensor_a / input_tensor_b must be ttnn device tensors")
+    ckc_fid = _ckc_fidelity(compute_kernel_config)
+    if math_fidelity is not None and ckc_fid is not None and _fid_name(math_fidelity) != ckc_fid:
+        raise ValueError(f"math_fidelity={math_fidelity} and compute_kernel_config.math_fidelity={ckc_fid} differ")
+    fidelity = math_fidelity if math_fidelity is not None else ckc_fid
+    if fidelity is None:  # ttnn.sparse_matmul's default (a program config is always given): LoFi, HiFi4 for fp32 a, b
+        fidelity = "HiFi4" if (input_tensor_a.dtype == ttnn.float32 and input_tensor_b.dtype == ttnn.float32) else "LoFi"
+    _sp_grid_note(input_tensor_a, program_config, sub_device_id)
+    w = _raw_weight(input_tensor_b, fidelity, sparse=True)
+    try:
+        y = _op().automatmul_sparse_matmul(
+            input_tensor_a, input_tensor_b, w.layout, sparsity=sparsity, indices=indices,
+            nnz=None if nnz is None else int(nnz), is_input_a_sparse=bool(is_input_a_sparse),
+            is_input_b_sparse=bool(is_input_b_sparse), dtype=dtype, memory_config=memory_config,
+            output_tensor=optional_output_tensor, kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0",
+            sub_device_id=sub_device_id, bias=bias)
+        _note_raw(input_tensor_b, {"mode": "sparse_matmul", "fallback": None, "io": []})
+        return y
+    finally:
+        w.W = None  # the cache does not keep the caller's tensor alive
 
 
 def last_info(w=None):
@@ -936,20 +1107,28 @@ def reserve(device, kb=16):
 
 def release(device):
     """USE: free the device's argument-table store (16-64 KB of L1 per core) when the model is done with automatmul.
-    Programs built before are never launched again (they are rebuilt, with new tables, on their next call); release
-    every trace that holds an automatmul call first. Refused (ValueError) inside a trace capture and on a device that
-    ran a fused collective. -> bytes per core freed."""
+    Programs built before are never launched again (the release epoch is in their program-cache key: they are rebuilt,
+    with new tables, on their next call). A captured trace replays its programs as they were, table addresses
+    included: release (ttnn.release_trace) every trace that holds an automatmul call before release(device), and
+    capture again after it (warm the signatures first: the rebuilt programs place new tables). Refused (ValueError)
+    inside a trace capture and on a device that ran a fused collective. -> bytes per core freed."""
     return _op().automatmul_argtab_release(device)
 
 
-def stats(device=None):
-    """USE: the op's counters: calls, planned, replanned, plan_ns / plan_max_ns (host planning time), evicted (plan
-    cache LRU), plan_cache_max; with a device, its argument-table store too (store_* keys: bytes_per_core held,
-    used_bytes_per_core, max_bytes_per_core, chunks, writes, write_ns, refused_n13 / refused_full, converted /
-    kept_store / kept_unwrappable kernels, release_epoch)."""
+def stats(device=None, w=None):
+    """USE: the op's counters: calls, planned, replanned (a call planned again because the caller's L1 tensors grew
+    into its CB room; logged as a warning), imported (USE2: signatures served by import_plans' plans, not planned),
+    plan_ns / plan_max_ns (host planning time), evicted (plan cache LRU), plan_cache_max (signatures kept per weight).
+    With a device, its argument-table store too (store_* keys: bytes_per_core held on every worker core,
+    l1_bytes_total over the device's cores and dies, used_bytes_per_core, max_bytes_per_core, chunks, writes, write_ns,
+    refused_n13 / refused_full, converted / kept_store / kept_unwrappable kernels, release_epoch). USE2: with a weight w
+    (an AutoMatmulWeight, or a ttnn weight tensor passed to matmul), "last": last_info(w), the last plan with its price
+    "terms"."""
     s = dict(_op().automatmul_matmul_stats())
     if device is not None:
         s.update({f"store_{k}": v for k, v in _op().automatmul_argtab_stats(device).items()})
+    if w is not None:
+        s["last"] = last_info(w)
     return s
 
 
@@ -968,6 +1147,41 @@ def clock(device):
     "model_all_pinned": every seen device pinned (else the pin caps the contour: the slowest die)}."""
     _op().automatmul_new_device(device)
     return dict(_op().automatmul_clock(device))
+
+
+def export_plans(path, device):
+    """USE2 (DESIGN.md §2.51): write every call signature planned in this process (this generation) to `path` as JSON,
+    with the planning identity of this process on `device`: the tree it was built from, the firmware bundle, the grid
+    and Galaxy settings, the clock contour's fingerprint, the debug hooks and the AMM_* switches. Plans are keyed by the
+    weight layout's fingerprint and the call key (M in whole tiles, tile, placements, activation, dtypes, bias, ...), so
+    one file serves every weight of the same layout. Run the model's calls (or warmup(w, Ms, ...)) first.
+    -> plans written.
+
+        for w in weights: amm.warmup(w, Ms, **call_kwargs)       # once, on a machine like the deployment's
+        amm.export_plans("plans.json", device)
+        # deployment, after opening the device and before the first call:
+        amm.import_plans("plans.json", device)"""
+    import json
+
+    text = _op().automatmul_export_plans(device)
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+    return len(json.loads(text)["plans"])
+
+
+def import_plans(path, device):
+    """USE2 (DESIGN.md §2.51): read a file export_plans wrote. Its call signatures then skip planning on their first
+    calls (stats()["imported"] counts them); the programs are still built (their kernels compiled, disk-cached) on the
+    first call, so warm up before a trace capture as usual. ValueError, reading nothing, when the file's format version
+    or any identity field (tree, firmware, grid, Galaxy settings, clock contour, debug hooks, AMM_* switches) differs
+    from this process's on `device`: plans made under another identity are not this process's plans. Import after
+    opening every device the model uses: a debug hook, a newly seen die or a pinned clock afterwards drops the imported
+    plans (planned again). Signatures not in the file are planned as usual. -> plans read."""
+    with open(path) as f:
+        text = f.read()
+    return _op().automatmul_import_plans(device, text)
 
 
 # ------------------------------------------------------------------------------------------------ fused decode MLP
@@ -998,8 +1212,11 @@ def prepare_mlp(device, w_gate, w_up, w_down, *, dtype=ttnn.bfloat8_b, down_dtyp
 
 
 def mlp(a, wm, *, memory_config=None, plan=None):
-    """y = (silu(a @ W_gate) * (a @ W_up)) @ W_down. a: [1, 1, M, K] bf16 TILE, DRAM or L1 interleaved. memory_config:
-    output placement (interleaved; default DRAM). plan: None (priced), "fused" or "split" (experiments)."""
+    """y = (silu(a @ W_gate) * (a @ W_up)) @ W_down, bfloat16. a: [..., M, K], anything matmul takes (USE2: the input
+    goes through matmul's checks and conversions; last_info io lists them). memory_config: the output placement
+    (default DRAM interleaved; anything matmul takes). plan: None or "split" (the pair: SwiGLU into L1, then down, each
+    one matmul call), "fused" (the fused decode program, for a bf16 TILE interleaved [1, 1, M, K] input with an
+    interleaved output where it fits; otherwise the pair)."""
     if not isinstance(wm, MLPWeight):
         raise TypeError("wm must come from automatmul.prepare_mlp")
     return _op().automatmul_mlp_call(a, wm.gu.W, wm.gu.layout, wm.dn.W, wm.dn.layout, memory_config=memory_config,
@@ -1062,24 +1279,241 @@ def prepare_rs_weight(mesh, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi
                                               _fid_name(math_fidelity), cluster_axis=axis)
 
 
-def all_gather_matmul(x, w, *, activation=None, path=None):
-    """y_r = act(gather(x) @ W_r) on every die of the weight's groups (any group of either mesh axis, QB2 (1, 4) or a
-    Galaxy 8 x 4; ring or line as the 1D fabric connects it): x [1, 1, S, K / n] per die (sharded on dim 3), bfloat16
-    TILE 32x32 (ValueError otherwise), S a multiple of 32 (RuntimeError otherwise). The output is DRAM interleaved
-    bf16; no memory_config / dtype / bias. w from prepare_ag_weight (torch weights). Not tt-metal's
-    all_gather_minimal_matmul_async signature. path: None (priced), "fused" or "split"."""
-    return _op().automatmul_all_gather_matmul(x, w, activation=_act_arg(activation),
-                                              path=path if path is not None else _debug.get("AG_PATH"),
-                                              kernel_dir=KDIR)
+# GCL2 (DESIGN.md 2.52): a ttnn weight read in place by the collectives (its natural K order; no torch-side
+# preparation): the wrapped layout per (tensor spec, fidelity, kind, axis, kbw, swiglu), as _RAW for matmul. The object
+# keeps no tensor: each call passes it (w_tensor).
+_CCL_RAW = collections.OrderedDict()
 
 
-def matmul_reduce_scatter(x, w, *, path=None):
-    """out_r = columns [r N/n, (r+1) N/n) of sum_q x_q @ W_q over the die's group (any group of either mesh axis; on a
-    line only the split path runs): x [1, 1, S, K_r] per die, bfloat16 TILE 32x32, S a multiple of 32. The output is
-    DRAM interleaved bf16; no memory_config / dtype / bias. w from prepare_rs_weight (torch weights). Not tt-metal's
-    matmul_reduce_scatter_async signature. path: None (priced), "decoupled", "fused" or "split"."""
-    return _op().automatmul_matmul_reduce_scatter(x, w, path=path if path is not None else _debug.get("RS_PATH"),
-                                                  kernel_dir=KDIR)
+def _ccl_weight(w, kind, *, math_fidelity=None, cluster_axis=None, kbw=None, swiglu=False):
+    """(CollectiveWeight, the ttnn tensor of this call or None) for a prepared weight or a ttnn weight read in place."""
+    if CollectiveWeight is not None and isinstance(w, CollectiveWeight):
+        if w.kind != kind:
+            raise ValueError(f"this collective weight is a {w.kind!r} weight, the call needs {kind!r}")
+        return w, None
+    if not isinstance(w, ttnn.Tensor):
+        raise TypeError("w must come from prepare_ag_weight / prepare_rs_weight or be a ttnn weight tensor on the mesh")
+    from ._ccl import _mesh_check
+
+    mesh = w.device()
+    _mesh_check(mesh)
+    axis, _ = _group_size(mesh, cluster_axis)
+    fid = _fid_name(math_fidelity if math_fidelity is not None else RAW_DEFAULT_FIDELITY)
+    key = (_raw_key(w, fid), kind, axis, int(kbw or 0), bool(swiglu))
+    cw = _CCL_RAW.get(key)
+    if cw is None:
+        if kind == "ag":
+            cw = _op().automatmul_wrap_ag_weight(w, fid, kbw=int(kbw or 0), cluster_axis=axis, swiglu=bool(swiglu))
+        else:
+            cw = _op().automatmul_wrap_rs_weight(w, fid, cluster_axis=axis)
+        _CCL_RAW[key] = cw
+        if len(_CCL_RAW) > _RAW_MAX:
+            _CCL_RAW.popitem(last=False)
+    else:
+        _CCL_RAW.move_to_end(key)
+    return cw, w
+
+
+def all_gather_matmul(x, w, *, activation=None, path=None, dtype=None, memory_config=None, bias=None,
+                      output_tensor=None, gather_buffer=None, cluster_axis=None, math_fidelity=None, swiglu=False):
+    """y_r = act(gather(x) @ W_r + bias_r) on every die of the weight's groups: x [..., S, K / n] per die (sharded on its
+    last dim; leading dims fold into M), bf16 / bf8_b / bf4_b (gathered as they are) or float32 (gathered by
+    ttnn.all_gather, the split path).
+    w: prepare_ag_weight's weight, or a ttnn mesh tensor [K, N'] per die read in place (bf16 / bf8_b / bf4_b / fp32,
+       DRAM interleaved or DRAM width-sharded; swiglu=True: tt-metal's fuse_swiglu gate / up tile pairs); a ttnn
+       weight takes cluster_axis, math_fidelity (default HiFi2) and swiglu.
+    dtype: output dtype (default: x's, as tt-metal). memory_config: DRAM / L1 interleaved native, sharded converted.
+    bias: per die [..., 1, N'] (fused). output_tensor: written in place. gather_buffer: the gathered x [.., >= M, K] in
+    x's dtype, DRAM interleaved (tt-metal's persistent_output_buffer; default: the op's own).
+    path: None (priced), "fused" or "split"."""
+    cw, wt = _ccl_weight(w, "ag", math_fidelity=math_fidelity, cluster_axis=cluster_axis, swiglu=swiglu)
+    return _op().automatmul_all_gather_matmul(
+        x, cw, activation=_act_arg(activation), path=path if path is not None else _debug.get("AG_PATH"),
+        kernel_dir=KDIR, dtype=dtype, memory_config=memory_config, bias=bias, output_tensor=output_tensor,
+        gather_buffer=gather_buffer, w_tensor=wt)
+
+
+def matmul_reduce_scatter(x, w, *, path=None, dtype=None, memory_config=None, bias=None, output_tensor=None,
+                          cluster_axis=None, math_fidelity=None):
+    """out_r = columns [r N/n, (r+1) N/n) of sum_q (x_q @ W_q + bias_q) over the die's group: x [..., S, K_r] per die.
+    w: prepare_rs_weight's weight or a ttnn mesh tensor [K_r, N] per die read in place. dtype (default x's),
+    memory_config, bias (per die [..., 1, N], added to the die's partial, as tt-metal's fused RS ops), output_tensor.
+    The fused paths serve bf16 x and output, DRAM interleaved, a prepared weight and no bias; other calls run the
+    split path. path: None (priced), "decoupled", "fused" or "split"."""
+    cw, wt = _ccl_weight(w, "rs", math_fidelity=math_fidelity, cluster_axis=cluster_axis)
+    return _op().automatmul_matmul_reduce_scatter(
+        x, cw, path=path if path is not None else _debug.get("RS_PATH"), kernel_dir=KDIR, dtype=dtype,
+        memory_config=memory_config, bias=bias, output_tensor=output_tensor, w_tensor=wt)
+
+
+# ------------------------------------------------------------------------------------------------ tt-metal signatures
+# GCL2 (user decision 2026-12-17): the fused collectives take tt-metal's own signatures, so a model swaps the call
+# (ttnn.experimental.X -> automatmul.X). The transport and tuning arguments (semaphores, links, workers, buffers,
+# grids, core offsets, configs, topology) are accepted and ignored: automatmul places its own workers and plans its own
+# grid on the fabric the mesh has. What automatmul does not serve raises ValueError.
+def _ckc_fid(ckc):
+    f = _ckc_fidelity(ckc)
+    return f if f is not None else "HiFi2"  # tt-metal's fused ops: HiFi2 by default
+
+
+def _no_fsdp(fsdp_cluster_axis, fsdp_multi_device_global_semaphore, persistent_weight_buffer, fsdp_topology):
+    if fsdp_cluster_axis is not None or fsdp_multi_device_global_semaphore or persistent_weight_buffer is not None \
+            or fsdp_topology is not None:
+        raise ValueError("automatmul: the FSDP weight gather (fsdp_cluster_axis, persistent_weight_buffer) is not "
+                         "served; use ttnn.experimental.all_gather_minimal_matmul_async")
+
+
+def _chunked(y, chunks, chunk_sizes, memory_config):
+    """tt-metal's chunks / chunk_sizes: the output split along N (converted: one ttnn.slice per chunk)."""
+    sizes = list(chunk_sizes or [])
+    if not sizes and int(chunks or 1) <= 1:
+        return [y]
+    n = y.shape[-1]
+    if not sizes:
+        c = int(chunks)
+        if n % c or (n // c) % 32:
+            raise ValueError(f"automatmul: chunks={c} must split N = {n} into tile-aligned parts")
+        sizes = [n // c] * c
+    if sum(sizes) != n or any(v % 32 for v in sizes):
+        raise ValueError(f"automatmul: chunk_sizes {sizes} must be tile-aligned and sum to N = {n}")
+    out, at, shp = [], 0, list(y.shape)
+    for v in sizes:
+        out.append(ttnn.slice(y, [0] * (len(shp) - 1) + [at], shp[:-1] + [at + v], memory_config=memory_config))
+        at += v
+    ttnn.deallocate(y)
+    return out
+
+
+def _addcmul(y, scalar, t1, t2):
+    """tt-metal's fused ternary: out = t1 + scalar * mm * t2 (converted: one ttnn.addcmul after the matmul)."""
+    if t1 is None and t2 is None:
+        return y
+    if t1 is None or t2 is None:
+        raise ValueError("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together")
+    z = ttnn.addcmul(t1, y, t2, value=1.0 if scalar is None else float(scalar), memory_config=y.memory_config())
+    ttnn.deallocate(y)
+    return z
+
+
+def all_gather_minimal_matmul_async(input_tensor, weight_tensor, *, bias_tensor=None, scalar=None,
+                                    addcmul_input_tensor1=None, addcmul_input_tensor2=None, fused_activation=None,
+                                    config=None, multi_device_global_semaphore=None, topology=None, memory_config=None,
+                                    dtype=None, compute_kernel_config=None, persistent_output_buffer=None,
+                                    num_links=1, cluster_axis=None, barrier_semaphore=None, force_transpose=True,
+                                    num_workers_per_link=1, num_buffers_per_channel=1, chunks=1, dim=-1,
+                                    fsdp_cluster_axis=None, fsdp_multi_device_global_semaphore=None,
+                                    persistent_weight_buffer=None, fsdp_topology=None, fuse_swiglu=False,
+                                    chunk_sizes=None, transpose_core_grid=None, use_mcast=False):
+    """ttnn.experimental.all_gather_minimal_matmul_async's signature -> [output] (or the N chunks). Served: bias_tensor,
+    fused_activation, fuse_swiglu, dtype, memory_config, compute_kernel_config (math_fidelity), persistent_output_buffer
+    (the gathered x), cluster_axis, chunks / chunk_sizes and the addcmul ternary (converted after the matmul)."""
+    _no_fsdp(fsdp_cluster_axis, fsdp_multi_device_global_semaphore, persistent_weight_buffer, fsdp_topology)
+    if dim not in (-1, 3):
+        raise ValueError(f"automatmul: dim={dim}: the gather runs on the last dim (as tt-metal's -1)")
+    if fuse_swiglu and fused_activation is not None:
+        raise ValueError("automatmul: fuse_swiglu and fused_activation exclude each other (as tt-metal)")
+    y = all_gather_matmul(input_tensor, weight_tensor, activation="swiglu" if fuse_swiglu else fused_activation,
+                          dtype=dtype, memory_config=memory_config, bias=bias_tensor,
+                          gather_buffer=persistent_output_buffer, cluster_axis=cluster_axis,
+                          math_fidelity=_ckc_fid(compute_kernel_config), swiglu=bool(fuse_swiglu))
+    y = _addcmul(y, scalar, addcmul_input_tensor1, addcmul_input_tensor2)
+    return _chunked(y, chunks, chunk_sizes, memory_config)
+
+
+def all_gather_matmul_async(input_tensor, weight_tensor, persistent_output_buffer=None, dim=3,
+                            multi_device_global_semaphore=None, all_gather_core_grid_offset=None, *, bias=None,
+                            num_links=1, memory_config_ag=None, topology=None, barrier_semaphore=None,
+                            subdevice_id=None, memory_config_mm=None, transpose_a=False, transpose_b=False, dtype=None,
+                            program_config=None, activation=None, compute_kernel_config=None, core_grid=None,
+                            chunks_per_sync=None, num_workers_per_link=None, num_buffers_per_channel=None):
+    """ttnn.experimental.all_gather_matmul_async's signature -> [ag_out, mm_out] (the whole mesh's group, as tt-metal's
+    cluster_axis None). The gathered x is returned: the split path materializes it (into persistent_output_buffer when
+    given; memory_config_ag applied by a conversion)."""
+    if dim != 3:
+        raise ValueError(f"automatmul: dim={dim}: the gather runs on dim 3 (as tt-metal)")
+    if transpose_a or transpose_b:
+        raise ValueError("automatmul: transpose_a / transpose_b are not served by the fused all-gather")
+    if subdevice_id is not None or core_grid is not None:
+        raise ValueError("automatmul: subdevice_id / core_grid are not served: automatmul plans its own grid")
+    if activation is None and program_config is not None:
+        activation = getattr(program_config, "fused_activation", None)
+    if not isinstance(weight_tensor, ttnn.Tensor):
+        raise ValueError("automatmul: all_gather_matmul_async returns the gathered x in natural K order: pass the "
+                         "weight as a ttnn tensor (read in place)")
+    mesh = input_tensor.device()
+    gb = persistent_output_buffer
+    if gb is None:
+        shp = list(input_tensor.shape)
+        _, n = _group_size(mesh, None)
+        gb = ttnn.empty(shp[:-1] + [shp[-1] * n], input_tensor.dtype, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+    y = all_gather_matmul(input_tensor, weight_tensor, activation=activation, path="split", dtype=dtype,
+                          memory_config=memory_config_mm, bias=bias, gather_buffer=gb,
+                          math_fidelity=_ckc_fid(compute_kernel_config))
+    ag = gb
+    if memory_config_ag is not None and memory_config_ag != gb.memory_config():
+        ag = ttnn.to_memory_config(gb, memory_config_ag)
+    return [ag, y]
+
+
+def _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, mm_mc, rs_mc, compute_kernel_config,
+               rs_out, intermediate=None, fused_activation=None):
+    if dim not in (3, -1):
+        raise ValueError(f"automatmul: dim={dim}: the reduce-scatter runs on the last dim (3)")
+    if fused_activation is not None:
+        raise ValueError("automatmul: a fused activation before the reduction is not served")
+    if isinstance(input_tensor, (list, tuple)):
+        raise ValueError("automatmul: a two-tensor input (concatenated over K) is not served")
+    cw, wt = _ccl_weight(weight_tensor, "rs", math_fidelity=_ckc_fid(compute_kernel_config), cluster_axis=cluster_axis)
+    # the matmul's output (tt-metal returns it): materialized by the split path (automatmul's matmul, then the RS)
+    mm = matmul(input_tensor, wt if wt is not None else _rs_as_matmul_weight(cw), bias=bias, dtype=dtype,
+                memory_config=mm_mc, output_tensor=intermediate, compute_kernel_config=compute_kernel_config)
+    y = _op().automatmul_ccl_tt_rs(mm, cw, memory_config=rs_mc, output_tensor=rs_out)
+    return [mm, y]
+
+
+def _rs_as_matmul_weight(cw):
+    raise ValueError("automatmul: tt-metal's fused RS signatures take a ttnn weight (read in place); a prepared weight "
+                     "goes through automatmul.matmul_reduce_scatter")
+
+
+def minimal_matmul_strided_reduce_scatter_async(input_tensor, weight_tensor, dim, multi_device_global_semaphore=None,
+                                                reduce_scatter_core_grid_offset=None, *, compute_kernel_config=None,
+                                                num_links=1, memory_config_mm=None, rs_output_mem_config=None,
+                                                rs_intermediate_mem_config=None, topology=None, cluster_axis=None,
+                                                bias=None, fused_activation=None, config=None, barrier_semaphore=None,
+                                                using_persistent_buffers=False, sub_device_id=None,
+                                                num_workers_per_link=None, num_buffers_per_channel=None,
+                                                chunk_width_in_mm_blocks=None, optional_rs_output_tensor=None,
+                                                fused_ternary_scalar=None, addcmul_input_tensor1=None,
+                                                addcmul_input_tensor2=None, dtype=None, mm_progress_counters=None,
+                                                mm_window_blocks=None, mm_credit_counters=None):
+    """ttnn.experimental.minimal_matmul_strided_reduce_scatter_async's signature -> [mm_out, rs_out]: automatmul's
+    matmul (bias, dtype, memory_config_mm), then the reduce-scatter (rs_output_mem_config, optional_rs_output_tensor);
+    the addcmul ternary on the RS output (converted)."""
+    if sub_device_id is not None:
+        raise ValueError("automatmul: sub_device_id is not served by the fused reduce-scatter")
+    mm, y = _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, memory_config_mm,
+                       rs_output_mem_config, compute_kernel_config, optional_rs_output_tensor,
+                       fused_activation=fused_activation)
+    return [mm, _addcmul(y, fused_ternary_scalar, addcmul_input_tensor1, addcmul_input_tensor2)]
+
+
+def matmul_reduce_scatter_async(input_tensor, weight_tensor, persistent_intermediate_buffer=None,
+                                persistent_output_buffer=None, dim=3, multi_device_global_semaphore=None,
+                                reduce_scatter_core_grid_offset=None, *, barrier_semaphore=None, bias=None,
+                                num_links=None, memory_config_rs=None, intermediate_memory_config_rs=None,
+                                topology=None, subdevice_id=None, memory_config_mm=None, transpose_a=False,
+                                transpose_b=False, dtype=None, program_config=None, activation=None,
+                                compute_kernel_config=None, core_grid=None):
+    """ttnn.experimental.matmul_reduce_scatter_async's signature -> [mm_out, rs_out] (the whole mesh's group, as
+    tt-metal): mm_out into persistent_intermediate_buffer, rs_out into persistent_output_buffer when given."""
+    if transpose_a or transpose_b or subdevice_id is not None or core_grid is not None:
+        raise ValueError("automatmul: transpose_a / transpose_b / subdevice_id / core_grid are not served")
+    if activation is None and program_config is not None:
+        activation = getattr(program_config, "fused_activation", None)
+    return _rs_common(input_tensor, weight_tensor, dim, None, bias, dtype, memory_config_mm, memory_config_rs,
+                      compute_kernel_config, persistent_output_buffer, intermediate=persistent_intermediate_buffer,
+                      fused_activation=activation)
 
 
 def __getattr__(name):

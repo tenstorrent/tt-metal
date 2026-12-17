@@ -46,6 +46,9 @@ std::vector<uint32_t> io_addresses(const AutomatmulInputs& t, const Tensor& outp
         TT_FATAL(t.hidden.has_value(), "automatmul: a fused MLP launch needs its hidden tensor");
         return {ad(t.a), ad(t.w), ad(*t.w2), ad(*t.hidden), ad(output)};
     }
+    if (t.sparsity.has_value()) {  // NWT R1: io 4 (io 3 the bias slot, 0 without one)
+        return {ad(t.a), ad(t.w), ad(output), t.bias.has_value() ? ad(*t.bias) : 0u, ad(*t.sparsity)};
+    }
     if (t.bias.has_value()) {  // NAT: io 3
         return {ad(t.a), ad(t.w), ad(output), ad(*t.bias)};
     }
@@ -170,6 +173,10 @@ NativeDescriptor native_descriptor(const NativeLaunch& L, const AutomatmulInputs
     if (tensor_args.bias.has_value()) {
         io.bias_addr = addr[3];
         io.bias_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.bias->buffer()).get_compile_time_args();
+    }
+    if (tensor_args.sparsity.has_value()) {  // NWT R1
+        io.sp_addr = addr[4];
+        io.sp_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.sparsity->buffer()).get_compile_time_args();
     }
     // as ttnn.TensorAccessorArgs(tensor) does (the device buffer, not the mesh buffer): the same compile-time args as
     // the Python builders'

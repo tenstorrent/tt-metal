@@ -8,7 +8,7 @@
 // What this file holds: the BANDS model's static parts, priced once per plan or per clock, which cost_bands_sim.cpp's
 // pass reads (DESIGN §2.3 Cost model):
 // - Geometry: each logical core's NoC position (WeightLayout::phys_x: the column model, the same on every die, DESIGN
-//   §2.50 HRV2; else inferred from the east anchor) and the dimension-order routes on the 17 x 12 torus (§1.3, §1.9).
+//   §2.53 HRV2; else inferred from the east anchor) and the dimension-order routes on the 17 x 12 torus (§1.3, §1.9).
 // - build: the program as program5 builds it (readers, members, activation groups, rings; DESIGN §2.3).
 // - Multicast resources and conflict sets (mc_resources / mc_sets: route / tree crossings, MC_RR_SPLIT_K;
 //   serial conflicts at factor 1, FIT2b; DESIGN §2.3, §2.18 N7) and mc_hops (MC_WRONG_H).

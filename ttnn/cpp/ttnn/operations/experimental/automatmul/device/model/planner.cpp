@@ -11,6 +11,7 @@
 #pragma STDC FP_CONTRACT OFF
 
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 #include <regex>
 #include <stdexcept>
@@ -56,6 +57,12 @@ PlanC from_bands(const BandsCand& c) {
     p.cs = c.cs;
     p.ks = c.ks;
     p.variant = c.v;
+    // USE2: estimate_plan's detail (us unless noted; clk GHz, busy_cyc busy core-cycles, *_bytes bytes)
+    const auto& d = c.det;
+    p.terms = {{"clk", d.clk},          {"t_bank", d.t_bank},     {"t_link", d.t_link},         {"act_end", d.act_end},
+               {"w_end", d.w_end},      {"comp_end", d.comp_end}, {"t_w", d.t_w},               {"wr_delay", d.wr_delay},
+               {"end", d.end},          {"busy_cyc", d.busy_cyc}, {"cores", double(d.cores)},   {"dram_bytes", d.dram_bytes},
+               {"noc_bytes", d.noc_bytes}};
     return p;
 }
 
@@ -71,6 +78,29 @@ bool same_plan(const PlanC& a, const PlanC& b) {
     return true;
 }
 }  // namespace
+
+void add_terms(std::vector<std::pair<std::string, double>>& out, const cost2d::Terms& t, const std::string& prefix) {
+    for (const auto& [n, v] : std::initializer_list<std::pair<const char*, double>>{
+             {"f", t.f}, {"rho", t.rho}, {"fill", t.fill}, {"compute", t.compute}, {"exp_in0", t.exp_in0},
+             {"exp_in1", t.exp_in1}, {"out_tail", t.out_tail}, {"busy", t.busy}, {"period", t.period},
+             {"cores", double(t.cores)}, {"nb", double(t.nb)}, {"disp", t.disp.disp}, {"replay10", t.disp.replay10}}) {
+        out.emplace_back(prefix + n, v);
+    }
+}
+
+void add_terms(std::vector<std::pair<std::string, double>>& out, const cost1d::Terms& t) {
+    for (const auto& [n, v] : std::initializer_list<std::pair<const char*, double>>{
+             {"f", t.f}, {"fill", t.fill}, {"compute", t.compute}, {"reload", t.reload}, {"blk_c", t.blk_c},
+             {"blk_in0_rd", t.blk_in0_rd}, {"blk_in0_mc", t.blk_in0_mc}, {"blk_in1_rd", t.blk_in1_rd},
+             {"exp_in0", t.exp_in0}, {"exp_in1", t.exp_in1}, {"out_w", t.out_w}, {"out_tail", t.out_tail},
+             {"cyc", t.cyc}, {"busy", t.busy}, {"cores", double(t.cores)}, {"nb", double(t.nb)}}) {
+        out.emplace_back(n, v);
+    }
+    if (t.disp) {
+        out.emplace_back("disp", t.disp->disp);
+        out.emplace_back("replay10", t.disp->replay10);
+    }
+}
 
 Planner::Planner(const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room) :
     w_(w), epi_(epi), cb_room_(cb_room), bp_(w, epi, cb_room) {}
@@ -101,44 +131,82 @@ std::optional<PlanC> Planner::plan2d_sharded(uint32_t M, bool out_l1, uint32_t i
     return it->second;
 }
 
+// _mm2d._cand_kw() + AutoMatmulWeight.epi_kw: the 2D families' candidate filters and output pricing for this weight and
+// epilogue (plan2d_kw and NWT R1's plan_sparse)
+cost2d::CandKw Planner::cand_kw(bool tt_only) const {
+    cost2d::CandKw kw;  // _mm2d._cand_kw(): both orientations, up to 2 output blocks per core
+    // KRN RD1_SPLIT (study): the transposed program reads its weight on NoC1: not offered. FAB (DESIGN.md 2.41 item 4):
+    // under the fabric bit it is offered with its weight reads split to <= 1 KiB (priced in cost2d In1Pre)
+    kw.tr = !rd1_split() || rd1_tr_reorient() || fabric_bit();
+    kw.nob = 1;  // _mm2d.NOB_MAX / NOBW_MAX (1: off since exabox 237696; DESIGN §2.4 PF "Off by default")
+    kw.nobw = 1;
+    {  // ISR-7: the DRAM output's write routes need the die's columns and the output column permutation
+        const auto g = cost::geometry(w_);
+        kw.out_px.assign(g.phys_x.begin(), g.phys_x.begin() + std::min<size_t>(g.phys_x.size(), w_.gx));
+        kw.out_perm = w_.out_perm;
+        kw.dst16 = !hw::dst_fp32(w_.dst_fp32, epi_.fp32_out());
+    }
+    const double osc = hw::out_scale(epi_.act, epi_.odt);  // AutoMatmulWeight.epi_kw
+    if (hw::is_pair(epi_.act) || osc != 1.0) {
+        kw.pair = hw::is_pair(epi_.act);
+        kw.oscale = osc;
+        kw.ocb = uint32_t(2048 * osc);
+    }
+    kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
+    kw.tt_only = tt_only;
+    kw.bias = epi_.bias && !hw::is_pair(epi_.act);  // NAT: 2D fuses a bias
+    kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32);
+    kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
+    kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
+    kw.mmb = w_.ttr && w_.tr_tiles();  // NWT R2: transposed-tile storage: matmul_block, whole subblocks
+    kw.bpb = w_.bpb;  // NAT-14
+    kw.l1b = w_.l1_banks;  // NAT-4: an L1 weight (its banks' serving)
+    kw.l1bps = w_.l1_shard_cores.empty() ? 0 : w_.l1_bps;  // NWT-3: the in-place batched weight
+    kw.l1_bank_core = &w_.l1_bank_core;  // NWT-3: the L1 streams' link loads
+    kw.phys_x = &w_.phys_x;
+    kw.gx = w_.gx;
+    kw.l1_cores = &w_.l1_shard_cores;  // PV: the INPLACE cores' positions
+    kw.l1wil = w_.l1_il;
+    kw.l1shr = w_.l1_shr;
+    kw.l1shc = w_.l1_shc;
+    kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
+    return kw;
+}
+
+// NWT R1 (DESIGN.md 2.43 R1): sparse_matmul's plan on the batched mode's program shape (cost2d::plan_sparse). The weight
+// is [E, K, N] (w_.batch = E). nullopt where no configuration fits.
+std::optional<PlanC> Planner::plan_sparse(uint32_t M, const cost2d::SparseShape& sp, bool in_l1, bool out_l1) {
+    const uint32_t th = sp.th ? sp.th : 32;  // SPM2: tt-metal's tiny tiles (the activation's tile height)
+    const uint32_t Mt = (M + th - 1) / th;
+    cost2d::CandKw kw = cand_kw(false);
+    kw.dst16 = false;  // SPM: build_sparse_program's compute always accumulates in an fp32 Dst
+    if (th != 32) {    // SPM2: th-row activation and output pages (64 B-aligned CB slots, build_sparse_program)
+        kw.atb = (hw::dt_tile_bytes(epi_.idt, th) + 63) / 64 * 64;
+        kw.ocb = (hw::out_tile_bytes(th, epi_.odt) + 63) / 64 * 64;
+    }
+    const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
+    const auto b = cost2d::plan_sparse(Mt, w_.Kt, w_.Nt, sp, dtype_name(w_), fid_name(w_.fidelity),
+                                       cost2d::Io{!in_l1, !out_l1, 0, 0}, {w_.gx, w_.gy}, budget, w_.tb,
+                                       hw::act_cycles(epi_.act, 0), kw);
+    if (!b) {
+        return std::nullopt;
+    }
+    PlanC q;
+    q.mode = "2D";
+    q.t_us = b->first;
+    q.tile_h = th;
+    q.Mt = Mt;
+    q.blocks = 1;
+    q.P = 0;
+    q.chunks = {b->second};
+    return q;
+}
+
 std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool tt_only,
                                         uint32_t in_mh, uint32_t in_kw) {
     {
         const uint32_t Mt = (M + 31) / 32;
-        cost2d::CandKw kw;  // _mm2d._cand_kw(): both orientations, up to 2 output blocks per core
-        // KRN RD1_SPLIT (study): the transposed program reads its weight on NoC1: not offered. FAB (DESIGN.md 2.41 item 4):
-        // under the fabric bit it is offered with its weight reads split to <= 1 KiB (priced in cost2d In1Pre)
-        kw.tr = !rd1_split() || rd1_tr_reorient() || fabric_bit();
-        kw.nob = 1;  // _mm2d.NOB_MAX / NOBW_MAX (1: off since exabox 237696; DESIGN §2.4 PF "Off by default")
-        kw.nobw = 1;
-        {  // ISR-7: the DRAM output's write routes need the die's columns and the output column permutation
-            const auto g = cost::geometry(w_);
-            kw.out_px.assign(g.phys_x.begin(), g.phys_x.begin() + std::min<size_t>(g.phys_x.size(), w_.gx));
-            kw.out_perm = w_.out_perm;
-            kw.dst16 = !hw::dst_fp32(w_.dst_fp32, epi_.fp32_out());
-        }
-        const double osc = hw::out_scale(epi_.act, epi_.odt);  // AutoMatmulWeight.epi_kw
-        if (hw::is_pair(epi_.act) || osc != 1.0) {
-            kw.pair = hw::is_pair(epi_.act);
-            kw.oscale = osc;
-            kw.ocb = uint32_t(2048 * osc);
-        }
-        kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
-        kw.tt_only = tt_only;
-        kw.bias = epi_.bias && !hw::is_pair(epi_.act);  // NAT: 2D fuses a bias
-        kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32);
-        kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
-        kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
-        kw.mmb = w_.ttr && w_.tr_tiles();  // NWT R2: transposed-tile storage: matmul_block, whole subblocks
-        kw.bpb = w_.bpb;  // NAT-14
-        kw.l1b = w_.l1_banks;  // NAT-4: an L1 weight (its banks' serving)
-        kw.l1bps = w_.l1_shard_cores.empty() ? 0 : w_.l1_bps;  // NWT-3: the in-place batched weight
-        kw.l1_bank_core = &w_.l1_bank_core;  // NWT-3: the L1 streams' link loads
-        kw.phys_x = &w_.phys_x;
-        kw.gx = w_.gx;
-        kw.l1shr = w_.l1_shr;
-        kw.l1shc = w_.l1_shc;
-        kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
+        cost2d::CandKw kw = cand_kw(tt_only);
         const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
         const std::string dt = dtype_name(w_), fid = fid_name(w_.fidelity);
         if (w_.batch > 1) {  // NAT round 3: a batched weight [B, K, N]: the batched mode (every core its own sender)
@@ -155,6 +223,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             q.blocks = 1;
             q.P = 0;
             q.chunks = {b->second};
+            add_terms(q.terms, b->second.terms);  // USE2
             return q;
         }
         auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg},
@@ -187,6 +256,9 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             q.blocks = r->second.size();
             q.P = 0;
             q.chunks = r->second;
+            for (size_t i = 0; i < q.chunks.size(); ++i) {  // USE2: each chunk's terms
+                add_terms(q.terms, q.chunks[i].terms, q.chunks.size() == 1 ? "" : "chunk" + std::to_string(i) + ".");
+            }
             p = q;
         }
         return p;
@@ -216,6 +288,7 @@ std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::o
             q.P = 0;
             q.cfg1d = r->cfg;
             q.cfg1d->fence_early = r->terms.fence_early;  // KRN7: the fence pick (DESIGN.md 2.41)
+            add_terms(q.terms, r->terms);  // USE2
             p = q;
         }
         it = plans1d_.emplace(key, p).first;
@@ -249,6 +322,10 @@ std::optional<PlanC> Planner::rows(uint32_t M, bool in_l1, bool out_l1) {
     p.Mt = sh->Mt;
     p.blocks = sh->NB;
     p.P = 0;
+    const auto& d = r->second;  // USE2: rows_estimate's detail (us unless noted)
+    p.terms = {{"clk", d.clk},         {"busy_cyc", d.busy_cyc}, {"dram_bytes", d.dram_bytes}, {"noc_bytes", d.noc_bytes},
+               {"act_max", d.act_max}, {"act_med", d.act_med},   {"t_w", d.t_w},               {"t_ch", d.t_ch},
+               {"comp_max", d.comp_max}, {"t_out", d.t_out}};
     return p;
 }
 
@@ -457,6 +534,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         const auto& [t, det, v, sh] = st.at(key);
         BandsCand c;
         c.t_us = t;
+        c.det = det;  // USE2: the reported terms (from_bands; never read by the walk)
         c.v = v;
         c.th = sh.th;
         c.Mt = sh.Mt;

@@ -55,45 +55,38 @@ void kernel_main() {
 #define AMM_NOBW 1  // PF: of them along N (the same activation rows for each)
 #endif
 
+#ifdef AMM_IN0_TB
+    // SPM2 (sparse, tt-metal's tiny tiles): a block-float th-row tile is read as its whole 64 B-aligned page (the
+    // buffer's page stride and the CB slot)
+    const uint32_t tb = AMM_IN0_TB;
+#else
     const uint32_t tb = get_tile_size(cb_in0);
+#endif
 #ifdef AMM_IN0_ACC
     // NAT-13 (the batched mode): a sharded activation read in place through its TensorAccessor (args from ct 29)
     constexpr auto in0_acc_args = TensorAccessorArgs<29>();
     const auto s0 = TensorAccessor(in0_acc_args, in0_addr);
 #endif
 #ifdef AMM_SPARSE
-    // NWT R1 (sparse_matmul, DESIGN 2.43 R1): this core's items from the mask (or the index row), built here and, from
-    // the same bytes, by the core's in1 reader-writer. Block j's activation rows start at the item's in0 batch (bh rows
-    // per batch). The core's in1 reader-writer (RISCV_0, BRISC: the compute threads read the BRISC mailbox, as in
-    // tt-metal's sparse factory) sends the same count to the compute threads. Mask / index
-    // accessor args from ct AMM_SP_ACC_OFF; scratch: cb_sparsity (the rows, then the item list).
-    constexpr uint32_t sp_T = get_named_compile_time_arg_val("sp_T");          // items (mask entries, or k)
-    constexpr uint32_t sp_E = get_named_compile_time_arg_val("sp_E");          // experts per mask row
-    constexpr uint32_t sp_D0 = get_named_compile_time_arg_val("sp_D0");        // E (b-sparse) or 1
-    constexpr uint32_t sp_pages = get_named_compile_time_arg_val("sp_pages");  // mask rows (1 for the index row)
-    constexpr uint32_t sp_pb = get_named_compile_time_arg_val("sp_page_bytes");
-    constexpr uint32_t sp_stride = get_named_compile_time_arg_val("sp_stride");  // a row's slot in the scratch
-    constexpr uint32_t sp_k = get_named_compile_time_arg_val("sp_k");          // indexed: k ids (0: mask mode)
-    constexpr uint32_t sp_G = get_named_compile_time_arg_val("sp_G");          // core groups
-    constexpr uint32_t cb_sp = get_named_compile_time_arg_val("cb_sparsity");
+    // NWT R1 / SPM (sparse_matmul, DESIGN 2.43 R1): this core's items from the mask (or the index row), built here and,
+    // from the same bytes, by the core's in1 reader-writer (kernels/amm_sparse.h). Item j's activation rows start at its
+    // in0 batch (bh rows per batch), stored by the scan (no division per block). The core's in1 reader-writer (RISCV_0,
+    // BRISC: the compute threads read the BRISC mailbox, as in tt-metal's sparse factory) sends the same count to the
+    // compute threads. Mask / index accessor args from ct AMM_SP_ACC_OFF; scratch: cb_sparsity (the rows, the lists).
     constexpr auto sp_args = TensorAccessorArgs<AMM_SP_ACC_OFF>();
     const uint32_t sp_addr = get_arg_val<uint32_t>(7), sp_g = get_arg_val<uint32_t>(8);
-    const uint32_t sp_scratch = get_write_ptr(cb_sp);
-    volatile tt_l1_ptr uint16_t* sp_items =
-        reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sp_scratch + sp_pages * sp_stride);
-    amm_sp::read_rows(TensorAccessor(sp_args, sp_addr), sp_pages, sp_pb, sp_stride, sp_scratch);
-    const uint32_t sp_n = sp_k ? amm_sp::index_items(sp_k, sp_g, sp_G, sp_items)
-                               : amm_sp::mask_items(sp_scratch, sp_stride, sp_E, sp_T, sp_g, sp_G, sp_items, nullptr,
-                                                    nullptr);
-    // in0 batch of item slot j (indexed b-sparse: the one shared row block; indexed a-sparse: slot j)
-    auto sp_in0_of = [&](uint32_t j) -> uint32_t {
-        const uint32_t t = sp_items[j];
-        if constexpr (sp_k > 0) {
-            return sp_D0 == 1 ? t : 0u;
-        } else {
-            return amm_sp::item_of(t, sp_D0, sp_E, nullptr, false).in0;
-        }
-    };
+    const amm_sp::List sp_list = amm_sp::build_list<false, false, get_named_compile_time_arg_val("sp_T"),
+                                                    get_named_compile_time_arg_val("sp_E"),
+                                                    get_named_compile_time_arg_val("sp_pages"),
+                                                    get_named_compile_time_arg_val("sp_page_bytes"),
+                                                    get_named_compile_time_arg_val("sp_stride"),
+                                                    get_named_compile_time_arg_val("sp_idx"),
+                                                    get_named_compile_time_arg_val("sp_d0one"),
+                                                    get_named_compile_time_arg_val("sp_G"),
+                                                    get_named_compile_time_arg_val("sp_cap")>(
+        TensorAccessor(sp_args, sp_addr), get_write_ptr(get_named_compile_time_arg_val("cb_sparsity")), sp_g);
+    const uint32_t sp_n = sp_list.n;
+    auto sp_in0_of = [&](uint32_t j) -> uint32_t { return sp_list.aux[j]; };
 #endif
     const uint32_t block_bytes = block_tiles * tb;
     const uint32_t sem_s_addr = get_semaphore(sem_s_id);
@@ -226,7 +219,31 @@ void kernel_main() {
 #else
     constexpr uint32_t ntot = AMM_NOB * nblocks;
 #endif
+#ifdef AMM_SP_RES
+    // SPM (DESIGN 2.43 R1): the resident activation: the CB has one slot per K block (IN0_NSLOT = nblocks), so block k
+    // of every item lands in slot k; an item whose in0 batch is the previous item's replays the slots (reserve, push:
+    // the data is still there), no read. sp_j: the item of block blk + 1 (counted, no division).
+    uint32_t sp_j = 0, sp_kb = 0;
+    auto sp_rep = [&](uint32_t j) -> bool { return j > 0 && sp_list.aux[j] == sp_list.aux[j - 1]; };
+#define AMM_SP_PF_OK &&!sp_rep(sp_j)
+#else
+#define AMM_SP_PF_OK
+#endif
     for (uint32_t blk = 0; blk < ntot; ++blk) {  // blk: global K block (AMM_NOB output blocks x nblocks)
+#ifdef AMM_SP_RES
+        const bool sp_this_rep = sp_rep(sp_j);
+        if (++sp_kb == nblocks) {
+            sp_kb = 0;
+            ++sp_j;
+        }
+        if (sp_this_rep) {
+            cb_reserve_back(cb_in0, block_tiles);
+            cb_push_back(cb_in0, block_tiles);
+            slot = (slot + 1) % IN0_NSLOT;
+            prefetched = false;
+            continue;
+        }
+#endif
         cb_reserve_back(cb_in0, block_tiles);
         const uint32_t l1 = cb_base + slot * block_bytes;
         const uint32_t npages = npages_of(blk);
@@ -243,7 +260,7 @@ void kernel_main() {
         // the prefetch of block blk + 1 if the own slot is free now (and not issued yet in this iteration)
         auto try_pf = [&]() {
             if constexpr (IN0_NSLOT > 2) {
-                if (!prefetched && blk + 1 < ntot && cb_pages_reservable_at_back(cb_in0, 2 * block_tiles)) {
+                if (!prefetched && blk + 1 < ntot AMM_SP_PF_OK && cb_pages_reservable_at_back(cb_in0, 2 * block_tiles)) {
                     noc_async_writes_flushed();  // that slot's earlier multicast has left
                     next_l1 = cb_base + ((slot + 1) % IN0_NSLOT) * block_bytes;
                     const uint32_t np1 = npages_of(blk + 1);
@@ -284,7 +301,7 @@ void kernel_main() {
         if constexpr (IN0_NSLOT > 2) {
             // only if the next slot is already free (the sender's own compute has released block blk + 1 - IN0_NSLOT):
             // waiting for it here would hold block blk's multicast, which the whole row waits for, on this core
-            if (blk + 1 < ntot && cb_pages_reservable_at_back(cb_in0, 2 * block_tiles)) {
+            if (blk + 1 < ntot AMM_SP_PF_OK && cb_pages_reservable_at_back(cb_in0, 2 * block_tiles)) {
                 noc_async_writes_flushed();  // that slot's earlier multicast has left
                 next_l1 = cb_base + ((slot + 1) % IN0_NSLOT) * block_bytes;
                 const uint32_t np1 = npages_of(blk + 1);

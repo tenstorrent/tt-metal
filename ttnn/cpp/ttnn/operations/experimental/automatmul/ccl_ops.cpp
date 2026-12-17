@@ -27,15 +27,21 @@
 #include "device/amm_debug.hpp"
 #include "device/amm_guard.hpp"
 #include "device/amm_dram_audit.hpp"
+#include "device/amm_lock_scheme.hpp"  // GCL2: FabricScope
 #include "device/arg_tables.hpp"
 #include "device/automatmul_device_operation.hpp"
 #include "device/ccl/ccl_program.hpp"
 #include "device/model/clock.hpp"
+#include "device/model/call_path.hpp"  // GCL2: cb_room_from_allocator
 #include "device/model/planner.hpp"
 #include "native_matmul.hpp"
 #include "ttnn/global_semaphore.hpp"
+#include "ttnn/operations/ccl/all_gather/all_gather.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/reduce_scatter_minimal_async.hpp"
+#include "ttnn/operations/experimental/reshape/view.hpp"
 #include "weight_prep.hpp"
 
 namespace ttnn::experimental::automatmul {
@@ -84,6 +90,21 @@ std::optional<int> eth_dir(const M& mesh, const F& src, const F& dst) {
         }
     }
     return out;
+}
+
+// GCL2 (DESIGN.md 2.52, GCL-6): a 2D fabric config (FABRIC_2D, the 2D tori). The fused kernels use the 1D fabric API
+// (LowLatency 1D headers, 1-hop unicasts), so under a 2D config the collectives run the split paths with tt-metal's own
+// collectives (ttnn::all_gather, reduce_scatter_minimal_async: they take any fabric config) and automatmul's matmul
+template <typename M>
+bool fabric_2d_of(const M& mesh) {
+    tt::tt_fabric::FabricConfig c{};
+    if constexpr (requires { tt::tt_fabric::GetFabricConfig(mesh); }) {
+        c = tt::tt_fabric::GetFabricConfig(mesh);
+    } else {
+        c = tt::tt_fabric::GetFabricConfig();
+    }
+    return c == tt::tt_fabric::FabricConfig::FABRIC_2D || c == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_X ||
+           c == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_Y || c == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY;
 }
 
 // _ccl.Ring + eth_channels, GCL (2026-12-01): the groups of one mesh axis (axis 1: each mesh row, axis 0: each column),
@@ -180,6 +201,17 @@ MeshRing& ring_of(MeshDevice* mesh, uint32_t axis, bool force_line = false) {
     }
     r_->geo.n = n;
     r_->geo.ring = ring;
+    if (fabric_2d_of(*mesh)) {  // GCL2: no 1D fabric connections to probe; geo.L = 0 marks the tt-collective split paths
+        r_->geo.ring = false;
+        r_->geo.L = 0;
+        const auto g = mesh->compute_with_storage_grid_size();
+        r_->geo.fx = g.x;
+        r_->geo.fy = g.y;
+        r_->geo.groups = r_->groups;
+        r_->geo.galaxy = galaxy();
+        p = std::move(r_);
+        return *p;
+    }
     uint32_t L = 1000;
     for (uint32_t gi = 0; gi < r_->groups; ++gi) {
         std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> lk;
@@ -268,14 +300,17 @@ std::vector<uint32_t> sems_n_of(MeshDevice* mesh, const std::vector<prim::Core>&
     return out;
 }
 
-Tensor buf(MeshDevice* mesh, const std::string& key, const std::vector<uint32_t>& shape) {
+// GCL2: dtype other than bf16 is part of the name (the gathered pages of a bf8 / bf4 x: "G/<dtype>")
+Tensor buf(MeshDevice* mesh, const std::string& key, const std::vector<uint32_t>& shape,
+           tt::tt_metal::DataType dtype = tt::tt_metal::DataType::BFLOAT16) {
     std::lock_guard<std::mutex> lock(g_ccl_mu);
-    const auto k = std::make_tuple(mesh->id(), key, shape);
+    const std::string name = dtype == tt::tt_metal::DataType::BFLOAT16 ? key : key + "/" + std::to_string(int(dtype));
+    const auto k = std::make_tuple(mesh->id(), name, shape);
     auto it = g_bufs.find(k);
     if (it == g_bufs.end()) {
         const tt::tt_metal::TensorSpec spec(
             ttnn::Shape({shape[0], shape[1], shape[2], shape[3]}),
-            tt::tt_metal::TensorLayout(tt::tt_metal::DataType::BFLOAT16, tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
+            tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
                                        tt::tt_metal::MemoryConfig{}));
         it = g_bufs.emplace(k, ttnn::create_device_tensor(spec, mesh)).first;
     }
@@ -289,7 +324,7 @@ std::vector<uint32_t> accessor_ct(const Tensor& t) {
 }
 
 ccl::CclEnv env_of(MeshDevice* mesh, MeshRing& ring, uint32_t gi, const std::string& kernel_dir, const Tensor& a,
-                   const Tensor& out, const Tensor& w) {
+                   const Tensor& out, const Tensor& w, const std::optional<Tensor>& bias = std::nullopt) {
     ccl::CclEnv e;
     e.ring = ring.geo;
     e.link_index = [&ring, gi](uint32_t r, uint32_t o, uint32_t link) { return ring.links.at(gi).at({r, o}).at(link); };
@@ -307,6 +342,9 @@ ccl::CclEnv env_of(MeshDevice* mesh, MeshRing& ring, uint32_t gi, const std::str
     e.a_accessor_ct = accessor_ct(a);
     e.out_accessor_ct = accessor_ct(out);
     e.w_accessor_ct = accessor_ct(w);
+    if (bias) {
+        e.bias_accessor_ct = accessor_ct(*bias);  // GCL2: the fused bias
+    }
     return e;
 }
 
@@ -314,10 +352,11 @@ ccl::CclEnv env_of(MeshDevice* mesh, MeshRing& ring, uint32_t gi, const std::str
 // at the dies' row-major mesh indices
 template <typename B>
 std::vector<ccl::CclLaunch> per_group(MeshDevice* mesh, MeshRing& ring, const std::string& kernel_dir, const Tensor& a,
-                                      const Tensor& out, const Tensor& w, const B& build) {
+                                      const Tensor& out, const Tensor& w, const B& build,
+                                      const std::optional<Tensor>& bias = std::nullopt) {
     std::vector<ccl::CclLaunch> all;
     for (uint32_t gi = 0; gi < ring.groups; ++gi) {
-        auto ls = build(env_of(mesh, ring, gi, kernel_dir, a, out, w));
+        auto ls = build(env_of(mesh, ring, gi, kernel_dir, a, out, w, bias));
         if (all.empty()) {
             all = ls;
             for (auto& ln : all) {
@@ -445,19 +484,72 @@ std::string call_key(const std::string& kind, uint32_t S, const std::optional<st
     return key_of(kind, S, act) + ":" + path.value_or("") + ":" + x_sig(x) + ":" + prim::debug::key() + pk;
 }
 
-uint32_t rows_of(const Tensor& x) {
+// GCL2 (DESIGN.md 2.52): x [..., S, K'] per die, bf16 / bf8_b / bf4_b / fp32 in TILE 32x32, S a multiple of 32: the
+// leading dims fold into M as a zero-copy [1, 1, M, K'] view (each batch whole tile rows), the output unfolds back.
+// User-input refusals are ValueError (std::invalid_argument).
+struct XFold {
+    Tensor x;                        // the [1, 1, M, K'] view (x itself when already so)
+    std::vector<uint32_t> lead;      // the leading dims ([..]) of x
+    uint32_t M = 0, K = 0;
+};
+XFold fold_x(const Tensor& x) {
     const auto& s = x.logical_shape();
-    TT_FATAL(s.rank() == 4 && s[0] == 1 && s[1] == 1 && s[2] % 32 == 0,
-             "automatmul: x must be [1, 1, S, K'] per die with S a multiple of 32");
-    const auto tile = x.tensor_spec().tile();
-    if (!(x.dtype() == tt::tt_metal::DataType::BFLOAT16 && x.layout() == tt::tt_metal::Layout::TILE &&
-          tile.get_height() == 32 && tile.get_width() == 32)) {
-        throw std::invalid_argument("automatmul: x must be bfloat16 in TILE layout with 32x32 tiles");
+    if (s.rank() < 2) {
+        throw std::invalid_argument("automatmul: x must be [..., S, K'] per die (rank >= 2)");
     }
-    return s[2];
+    const auto tile = x.tensor_spec().tile();
+    const auto dt = x.dtype();
+    if (!(x.layout() == tt::tt_metal::Layout::TILE && tile.get_height() == 32 && tile.get_width() == 32) ||
+        !(dt == tt::tt_metal::DataType::BFLOAT16 || dt == tt::tt_metal::DataType::BFLOAT8_B ||
+          dt == tt::tt_metal::DataType::BFLOAT4_B || dt == tt::tt_metal::DataType::FLOAT32)) {
+        throw std::invalid_argument(
+            "automatmul: x must be bfloat16 / bfloat8_b / bfloat4_b / float32 in TILE layout with 32x32 tiles");
+    }
+    XFold f;
+    const uint32_t S = s[-2];
+    f.K = s[-1];
+    if (S % 32 || f.K % 32) {
+        throw std::invalid_argument("automatmul: x [..., S, K'] needs S and K' multiples of 32 (got S = " +
+                                    std::to_string(S) + ", K' = " + std::to_string(f.K) + ")");
+    }
+    uint64_t M = S;
+    for (size_t i = 0; i + 2 < s.rank(); ++i) {
+        f.lead.push_back(s[i]);
+        M *= s[i];
+    }
+    if (M == 0 || M > (1u << 24)) {
+        throw std::invalid_argument("automatmul: x has " + std::to_string(M) + " rows");
+    }
+    f.M = uint32_t(M);
+    const bool flat = s.rank() == 4 && s[0] == 1 && s[1] == 1;
+    f.x = flat ? x : ttnn::experimental::view(x, ttnn::Shape({1, 1, f.M, f.K}));
+    return f;
+}
+// the output [.., S, N] of a folded call (y is [1, 1, M, N])
+Tensor unfold(const Tensor& y, const XFold& f) {
+    if (f.lead.size() == 2 && f.lead[0] == 1 && f.lead[1] == 1) {
+        return y;
+    }
+    ttsl::SmallVector<uint32_t> d(f.lead.begin(), f.lead.end());
+    uint64_t lead = 1;
+    for (auto v : f.lead) {
+        lead *= v;
+    }
+    d.push_back(uint32_t(f.M / lead));
+    d.push_back(y.logical_shape()[-1]);
+    return ttnn::experimental::view(y, ttnn::Shape(d));
 }
 
+// GCL2 (DESIGN.md 2.52): the CB room of the mesh's L1 for a collective's fused programs (as native_matmul's cb_room;
+// out_pb: an L1 output about to be allocated, its bytes per bank); nullopt: the full budget
+std::optional<uint32_t> ccl_room(MeshDevice* mesh, uint32_t out_pb = 0) {
+    return cost::call_cb_room(cost::cb_room_from_allocator(mesh, out_pb));
+}
+std::string room_sig(std::optional<uint32_t> r) { return r ? std::to_string(*r) : std::string("-"); }
+
 cost::PlanC amm_plan(const prim::WeightLayout& w, const cost::CostEpi& epi, uint32_t S) {
+    // GCL2: the split path's matmul runs on the fabric-enabled mesh, under the fabric bit (native_matmul's FabricScope)
+    const prim::FabricScope fab_scope(true);
     cost::Planner pl(w, epi, std::nullopt);
     return pl.plan(S, std::nullopt, cost::Force{}, false, false).first;
 }
@@ -645,6 +737,10 @@ CollectiveWeightPtr prepare_rs_weight(
 std::vector<std::pair<std::string, double>> ccl_prices(
     CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
     const auto& L = *w.layout;
+    if (ring_of(w.mesh, w.axis, w.force_line).geo.L == 0) {  // GCL2: a 2D fabric config: tt-metal's collectives
+        return {{"split", 0.0}};
+    }
+    const ccl::CclRoomScope room_scope(ccl_room(w.mesh));
     if (w.kind == "ag") {
         const auto epi = ccl::ccl_epi(activation);
         auto& ring = ring_of(w.mesh, w.axis, w.force_line);
@@ -688,45 +784,285 @@ MeshDevice* live_mesh(const CollectiveWeight& w, const Tensor& x) {
     return m;
 }
 
+// ------------------------------------------------------------------------------------------------ GCL2: call I/O
+namespace {
+using tt::tt_metal::BufferType;
+using tt::tt_metal::DataType;
+using tt::tt_metal::Layout;
+using tt::tt_metal::MemoryConfig;
+using tt::tt_metal::TensorMemoryLayout;
+
+bool is_interleaved(const MemoryConfig& mc) { return mc.memory_layout() == TensorMemoryLayout::INTERLEAVED; }
+bool tile32(const Tensor& t) {
+    const auto tl = t.tensor_spec().tile();
+    return t.layout() == Layout::TILE && tl.get_height() == 32 && tl.get_width() == 32;
+}
+std::string dtype_name(DataType d) { return prim::hw::dt_name(dt_of(d)); }
+
+// the weight tensor of this call: a natural weight's caller tensor (CclOpts::w_tensor; its spec is the wrapped one's),
+// else the prepared one
+const Tensor& weight_of(const CollectiveWeight& w, const CclOpts& o) {
+    if (!w.natural) {
+        if (o.w_tensor) {
+            throw std::invalid_argument("automatmul: a prepared collective weight takes no w_tensor");
+        }
+        return w.W;
+    }
+    if (!o.w_tensor) {
+        throw std::invalid_argument("automatmul: this collective weight wraps a ttnn weight: pass the tensor (w_tensor)");
+    }
+    const auto& t = *o.w_tensor;
+    const auto& L = *w.layout;
+    const auto& ps = t.padded_shape();
+    if (ps.rank() < 2 || ps[-2] != L.Kt * 32 || ps[-1] != L.Nt * 32 || !tile32(t)) {
+        throw std::invalid_argument("automatmul: w_tensor's spec differs from the wrapped weight's");
+    }
+    return t;
+}
+
+// the output's placement: DRAM / L1 interleaved native, any other memory_config converted from DRAM interleaved
+struct OutPlace {
+    MemoryConfig mc{};
+    std::optional<MemoryConfig> convert_to;
+};
+OutPlace out_place(const CclOpts& o) {
+    OutPlace p;
+    if (o.memory_config) {
+        if (is_interleaved(*o.memory_config)) {
+            p.mc = *o.memory_config;
+        } else {
+            p.convert_to = *o.memory_config;
+        }
+    }
+    return p;
+}
+std::string mc_sig(const MemoryConfig& mc) {
+    return std::to_string(int(mc.buffer_type())) + "/" + std::to_string(int(mc.memory_layout()));
+}
+
+// a persistent output: [..., M, N] in the call's dtype, TILE 32x32, interleaved: written in place through a
+// [1, 1, M, N] view of its buffer
+std::optional<Tensor> out_view(const CclOpts& o, uint32_t M, uint32_t N, DataType odt) {
+    if (!o.output) {
+        return std::nullopt;
+    }
+    const auto& t = *o.output;
+    const auto& s = t.logical_shape();
+    uint64_t rows = 1;
+    for (size_t i = 0; i + 1 < s.rank(); ++i) {
+        rows *= s[i];
+    }
+    if (s.rank() < 2 || s[-1] != N || rows != M || s[-2] % 32 || t.dtype() != odt || !tile32(t) ||
+        !is_interleaved(t.memory_config())) {
+        throw std::invalid_argument("automatmul: the persistent output must be [..., " + std::to_string(M) + ", " +
+                                    std::to_string(N) + "] " + dtype_name(odt) +
+                                    " in TILE 32x32, DRAM or L1 interleaved (the call's output spec)");
+    }
+    const bool flat = s.rank() == 4 && s[0] == 1 && s[1] == 1;
+    return flat ? t : ttnn::experimental::view(t, ttnn::Shape({1, 1, M, N}));
+}
+
+// a fused bias: [..., 1, N] (every dim but the last 1), TILE 32x32, bf16 / bf8_b / bf4_b / fp32, interleaved
+void check_bias(const Tensor& b, uint32_t N) {
+    const auto& s = b.logical_shape();
+    uint64_t other = 1;
+    for (size_t i = 0; i + 1 < s.rank(); ++i) {
+        other *= s[i];
+    }
+    const auto dt = b.dtype();
+    if (s.rank() < 1 || s[-1] != N || other != 1 || !tile32(b) || !is_interleaved(b.memory_config()) ||
+        !(dt == DataType::BFLOAT16 || dt == DataType::BFLOAT8_B || dt == DataType::BFLOAT4_B ||
+          dt == DataType::FLOAT32)) {
+        throw std::invalid_argument("automatmul: bias must be [..., 1, " + std::to_string(N) +
+                                    "] per die (every other dim 1), bfloat16 / bfloat8_b / bfloat4_b / float32 in "
+                                    "TILE 32x32, interleaved");
+    }
+}
+
+// the gather buffer a caller passes (tt-metal's persistent_output_buffer): [..., >= M rows, n K'] in x's dtype, TILE,
+// DRAM interleaved (the gather writes DRAM bank pages)
+void check_gbuf(const Tensor& g, uint32_t M, uint32_t width, DataType dt) {
+    const auto& s = g.logical_shape();
+    uint64_t rows = 1;
+    for (size_t i = 0; i + 1 < s.rank(); ++i) {
+        rows *= s[i];
+    }
+    const auto mc = g.memory_config();
+    if (s.rank() < 2 || s[-1] != width || rows < M || s[-2] % 32 || g.dtype() != dt || !tile32(g) ||
+        mc.buffer_type() != BufferType::DRAM || !is_interleaved(mc)) {
+        throw std::invalid_argument("automatmul: the persistent gather buffer must be [..., >= " + std::to_string(M) +
+                                    ", " + std::to_string(width) + "] " + dtype_name(dt) +
+                                    " in TILE 32x32, DRAM interleaved");
+    }
+}
+}  // namespace
+
+// ------------------------------------------------------------------------------------------------ GCL2: wrapped weights
+CollectiveWeightPtr wrap_ag_weight(const Tensor& t, prim::Fidelity fid, uint32_t kbw, std::optional<uint32_t> axis,
+                                   bool swiglu) {
+    MeshDevice* mesh = t.device();
+    if (mesh == nullptr) {
+        throw std::invalid_argument("automatmul: the weight must be a device tensor on the mesh");
+    }
+    auto& ring = mesh_check(mesh, axis);
+    if (t.logical_shape().rank() > 2) {
+        for (size_t i = 0; i + 2 < t.logical_shape().rank(); ++i) {
+            if (t.logical_shape()[i] != 1) {
+                throw std::invalid_argument("automatmul: an all-gather weight is [K, N'] per die (leading dims 1)");
+            }
+        }
+    }
+    auto base = wrap_weight(t, fid, false);
+    if (base->batch > 1 || base->l1_banks || base->trb) {
+        throw std::invalid_argument("automatmul: an all-gather weight is a DRAM [K, N'] matrix per die");
+    }
+    auto lay = std::make_shared<prim::WeightLayout>(*base);
+    lay->cached_hash_ = 0;
+    lay->call_cache.reset();
+    if (swiglu) {  // tt-metal's fuse_swiglu weight: gate / up tile pairs [g0, u0, g1, u1, ...] per die
+        if (lay->N % 64) {
+            throw std::invalid_argument("automatmul: a SwiGLU weight's N' must be a multiple of 64 (tile pairs)");
+        }
+        lay->pairs = true;
+        lay->n_half = lay->N / 2;
+    }
+    const uint32_t Ktl = ag_slice(ring, lay->K, 2);
+    prim::argtab::Store::of(mesh).reserve(ARENA_CCL_KB);
+    auto cw = std::make_shared<CollectiveWeight>();
+    cw->kind = "ag";
+    cw->layout = lay;
+    cw->mesh = mesh;
+    cw->mesh_id = mesh->id();
+    cw->Ktl = Ktl;
+    cw->kbw = ag_kbw(Ktl, kbw);
+    cw->ilv = 2;
+    cw->axis = ring.axis;
+    cw->force_line = line_hook();
+    cw->natural = true;
+    return cw;
+}
+
+CollectiveWeightPtr wrap_rs_weight(const Tensor& t, prim::Fidelity fid, std::optional<uint32_t> axis) {
+    MeshDevice* mesh = t.device();
+    if (mesh == nullptr) {
+        throw std::invalid_argument("automatmul: the weight must be a device tensor on the mesh");
+    }
+    auto& ring = mesh_check(mesh, axis);
+    auto lay = wrap_weight(t, fid, false);
+    if (lay->batch > 1 || lay->l1_banks || lay->trb) {
+        throw std::invalid_argument("automatmul: a reduce-scatter weight is a DRAM [K_r, N] matrix per die");
+    }
+    if (lay->N % (32 * ring.n)) {
+        throw std::invalid_argument("automatmul: N = " + std::to_string(lay->N) + " must split into " +
+                                    std::to_string(ring.n) + " whole-tile blocks");
+    }
+    prim::argtab::Store::of(mesh).reserve(ARENA_CCL_KB);
+    auto cw = std::make_shared<CollectiveWeight>();
+    cw->kind = "rs";
+    cw->layout = lay;
+    cw->mesh = mesh;
+    cw->mesh_id = mesh->id();
+    cw->Nb = lay->N / ring.n;
+    cw->axis = ring.axis;
+    cw->force_line = line_hook();
+    cw->natural = true;
+    return cw;
+}
+
 // ------------------------------------------------------------------------------------------------ all_gather_matmul
 Tensor all_gather_matmul(
-    const Tensor& x, CollectiveWeight& w, const std::optional<std::string>& activation,
-    const std::optional<std::string>& path, const std::string& kernel_dir) {
-    TT_FATAL(w.kind == "ag", "automatmul: all_gather_matmul needs prepare_ag_weight's weight");
-    const uint32_t S = rows_of(x);
-    TT_FATAL(x.logical_shape()[3] == w.Ktl * 32, "automatmul: x K = {} does not match the weight's slice {}",
-             x.logical_shape()[3], w.Ktl * 32);
+    const Tensor& x_in, CollectiveWeight& w, const std::optional<std::string>& activation,
+    const std::optional<std::string>& path, const std::string& kernel_dir, const CclOpts& o) {
+    if (w.kind != "ag") {
+        throw std::invalid_argument("automatmul: all_gather_matmul needs an all-gather weight (prepare_ag_weight / "
+                                    "wrap_ag_weight)");
+    }
+    const XFold f = fold_x(x_in);
+    const Tensor& x = f.x;
+    const uint32_t S = f.M;
+    if (f.K != w.Ktl * 32) {
+        throw std::invalid_argument("automatmul: x K' = " + std::to_string(f.K) + " does not match the weight's slice " +
+                                    std::to_string(w.Ktl * 32));
+    }
     MeshDevice* mesh = live_mesh(w, x);
+    const Tensor& W = weight_of(w, o);
     const auto& L = *w.layout;
-    const auto key = call_key("ag", S, activation, path, x);
+    auto& ring = ring_of(mesh, w.axis, w.force_line);
+    const prim::Dt idt = dt_of(x.dtype());
+    const DataType odt_t = o.dtype.value_or(x.dtype());  // tt-metal: dtype, else the input's
+    const prim::Dt odt = dt_of(odt_t);
+    const bool pair = prim::hw::is_pair(ccl::ccl_epi(activation).act);
+    if (pair && !L.pairs) {
+        throw std::invalid_argument("automatmul: SwiGLU needs a paired weight (swiglu=True at prep / wrap)");
+    }
+    const uint32_t outN = pair ? L.N / 2 : L.N;
+    if (o.bias) {
+        if (pair) {
+            throw std::invalid_argument("automatmul: a bias with the SwiGLU epilogue is not served (the 2D program "
+                                        "fuses a bias before a plain activation only)");
+        }
+        check_bias(*o.bias, L.N);
+    }
+    // fp32 x: two fp32 tiles (8 KiB) exceed the fabric's 4352 B packet payload of the gather's 2-tile packets; a 2D
+    // fabric config (GCL-6): the gather kernels use the 1D fabric API. Both: tt-metal's all_gather (natural K order),
+    // then automatmul's matmul (DESIGN.md 2.52)
+    const bool x32 = idt == prim::Dt::FP32 || ring.geo.L == 0;
+    if (x32 && !w.natural) {
+        throw std::invalid_argument(std::string("automatmul: ") +
+                                    (ring.geo.L == 0 ? "under a 2D fabric config" : "a float32 x") +
+                                    " is gathered by ttnn.all_gather in natural K order: pass the weight as a ttnn "
+                                    "tensor (read in place), not prepare_ag_weight's K-permuted copy");
+    }
+    if (x32 && path && *path == "fused") {
+        throw std::invalid_argument("automatmul: a float32 x or a 2D fabric config runs the split path only");
+    }
+    const uint32_t gw = ring.n * w.Ktl * 32;  // the gathered width
+    if (o.gather_buffer) {
+        check_gbuf(*o.gather_buffer, S, gw, x.dtype());
+    }
+    const auto place = out_place(o);
+    const bool out_l1 = place.mc.buffer_type() == BufferType::L1;
+    const auto epi = ccl::ccl_epi(activation, idt, odt, o.bias.has_value(),
+                                  o.bias ? dt_of(o.bias->dtype()) : prim::Dt::BF16);
+    uint32_t out_pb = 0;  // an L1 interleaved output about to be allocated lowers every bank
+    if (out_l1 && !o.output) {
+        const uint32_t banks = mesh->allocator()->get_num_banks(BufferType::L1);
+        out_pb = ((S / 32) * (outN / 32) + banks - 1) / banks * prim::hw::out_tile_bytes(32, odt);
+    }
+    const auto room = ccl_room(mesh, out_pb);
+    const ccl::CclRoomScope room_scope(room);
+    // the call key: shape, forced path, hooks, x placement, then GCL2's dtypes, bias, output placement and the
+    // caller's gather buffer (its address is baked into the fused programs)
+    const auto key = call_key("ag", S, activation, path, x) + ":" + std::to_string(int(x.dtype())) + "/" +
+                     std::to_string(int(odt_t)) + "/" + mc_sig(place.mc) + "/" +
+                     (o.bias ? std::to_string(addr_of(*o.bias)) + "." + std::to_string(int(o.bias->dtype())) : "-") +
+                     "/" + (o.gather_buffer ? std::to_string(addr_of(*o.gather_buffer)) : "-") + "/" + room_sig(room);
     std::shared_ptr<CclCall> ent;
     if (auto it = w.calls.find(key); it != w.calls.end()) {
         ent = it->second;
     } else {  // planned into a local entry: a refused plan (forced path that cannot run) leaves no entry behind
         ent = std::make_shared<CclCall>();
-        const auto epi = ccl::ccl_epi(activation);
         std::string kind = path.value_or("");
-        if (kind.empty()) {
+        if (x32) {
+            kind = "split";
+        } else if (kind.empty()) {
             const auto geo = cost::geometry(L);
             kind = ccl::choose_ag(ccl::price_ag(L, epi, w.Ktl, w.kbw, w.ilv, S,
-                                                [&](uint32_t M) { return amm_plan(L, epi, M); }, &ring_of(mesh, w.axis, w.force_line).geo,
-                                                &geo));
+                                                [&](uint32_t M) { return amm_plan(L, epi, M); }, &ring.geo, &geo,
+                                                out_l1));
         }
         ent->path = kind;
-        const uint32_t outN = prim::hw::is_pair(epi.act) ? L.N / 2 : L.N;
         ent->out_spec = tt::tt_metal::TensorSpec(
             ttnn::Shape({1, 1, S, outN}),
-            tt::tt_metal::TensorLayout(tt::tt_metal::DataType::BFLOAT16, tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
-                                       tt::tt_metal::MemoryConfig{}));
+            tt::tt_metal::TensorLayout(odt_t, tt::tt_metal::PageConfig(Layout::TILE), place.mc));
         if (kind == "fused") {
             ent->program = "FusedAG";
-            ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring_of(mesh, w.axis, w.force_line).geo, cost::geometry(L));
+            ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring.geo, cost::geometry(L), out_l1);
         } else {
-            ent->program = "AllGather";
+            ent->program = x32 ? "tt_all_gather" : "AllGather";
         }
         w.calls[key] = ent;
     }
-    const Tensor G = buf(mesh, "G", {1, 1, S, ring_of(mesh, w.axis, w.force_line).n * w.Ktl * 32});
     const Tensor xd = x_dram(x);  // FIX-1: the kernels read DRAM interleaved pages (a copy is freed after the launch)
     struct Free {
         const Tensor& t;
@@ -737,45 +1073,89 @@ Tensor all_gather_matmul(
             }
         }
     } free_xd{xd, !x_is_dram(x)};
+    const auto user_out = out_view(o, S, outN, odt_t);
+    auto finish = [&](Tensor y) -> Tensor {  // a non-interleaved memory_config: converted; then the caller's shape
+        if (o.output) {
+            return *o.output;
+        }
+        if (place.convert_to) {
+            Tensor z = ttnn::to_memory_config(y, *place.convert_to);
+            y.deallocate(true);
+            y = z;
+        }
+        return unfold(y, f);
+    };
     if (ent->path == "fused") {
-        Tensor out = ttnn::create_device_tensor(ent->out_spec, mesh);
-        const std::vector<uint32_t> addrs{addr_of(xd), addr_of(w.W), addr_of(out)};
+        const Tensor G = o.gather_buffer ? *o.gather_buffer : buf(mesh, "G", {1, 1, S, gw}, x.dtype());
+        Tensor out = user_out ? *user_out : ttnn::create_device_tensor(ent->out_spec, mesh);
+        const std::vector<uint32_t> addrs{addr_of(xd), addr_of(W), addr_of(out)};
         if (ent->launches.empty()) {
             prim::Epilogue e;
-            e.act = ccl::ccl_epi(activation).act;
-            e.odt = prim::Dt::BF16;
-            const auto ls = per_group(mesh, ring_of(mesh, w.axis, w.force_line), kernel_dir, G, out, w.W, [&](const ccl::CclEnv& env) {
-                return ccl::build_fused_ag(L, e, w.Ktl, w.kbw, w.ilv, S, *ent->ag, env,
-                                           ccl::AgIo{addrs[0], addrs[1], addrs[2], addr_of(G)});
-            });
+            e.act = epi.act;
+            e.odt = odt;
+            e.idt = idt;  // GCL2: the gathered pages' dtype (the in0 CB)
+            e.bias = o.bias.has_value();
+            e.bdt = epi.bdt;
+            ccl::AgIo io{addrs[0], addrs[1], addrs[2], addr_of(G)};
+            io.tb = prim::hw::dt_tile_bytes(idt, 32);
+            io.nat = w.natural;
+            io.bias = o.bias ? addr_of(*o.bias) : 0;
+            io.out_l1 = out_l1;
+            const auto ls = per_group(
+                mesh, ring, kernel_dir, G, out, W,
+                [&](const ccl::CclEnv& env) { return ccl::build_fused_ag(L, e, w.Ktl, w.kbw, w.ilv, S, *ent->ag, env, io); },
+                o.bias);
             for (const auto& ln : ls) {
                 ent->launches.push_back(convert(mesh, ln, addrs, kernel_dir));
             }
         }
         for (const auto& ln : ent->launches) {
-            run(ln, xd, w.W, out);
+            run(ln, xd, W, out);
         }
-        return out;
+        return finish(out);
     }
-    // split: own gather into G, then automatmul on the full grid
-    if (ent->launches.empty()) {
-        auto& ring = ring_of(mesh, w.axis, w.force_line);
-        auto ln = per_group(mesh, ring, kernel_dir, xd, G, xd, [&](const ccl::CclEnv& env) {
-            return std::vector<ccl::CclLaunch>{
-                ccl::build_all_gather(S, w.Ktl * 32, w.kbw, w.ilv, ring.geo.L, env, addr_of(xd), addr_of(G))};
-        })[0];
-        for (auto& s : ln.slots) {
-            s.io = s.io == 1 ? 2 : s.io;  // io [x, g] -> (x, -, g): g is the launch's output
+    // split: the gather into G (own kernels; fp32 x: tt-metal's all_gather), then automatmul on the full grid
+    // the caller's gather buffer when it holds exactly the call's rows (a [1, 1, M, n K'] view of it); else the op's own
+    std::optional<Tensor> g_user;
+    if (o.gather_buffer && o.gather_buffer->logical_shape().volume() == uint64_t(S) * gw) {
+        const auto& gs = o.gather_buffer->logical_shape();
+        const bool flat = gs.rank() == 4 && gs[0] == 1 && gs[1] == 1;
+        g_user = flat ? *o.gather_buffer : ttnn::experimental::view(*o.gather_buffer, ttnn::Shape({1, 1, S, gw}));
+    }
+    Tensor G;
+    bool own_g = false;
+    if (x32) {
+        G = ttnn::all_gather(xd, 3, ring.axis, ttnn::DRAM_MEMORY_CONFIG, g_user);
+        own_g = !g_user.has_value();
+    } else {
+        G = g_user ? *g_user : buf(mesh, "G", {1, 1, S, gw}, x.dtype());
+        if (ent->launches.empty()) {
+            auto ln = per_group(mesh, ring, kernel_dir, xd, G, xd, [&](const ccl::CclEnv& env) {
+                return std::vector<ccl::CclLaunch>{ccl::build_all_gather(S, w.Ktl * 32, w.kbw, w.ilv, ring.geo.L, env,
+                                                                         addr_of(xd), addr_of(G),
+                                                                         prim::hw::dt_tile_bytes(idt, 32), w.natural)};
+            })[0];
+            for (auto& s : ln.slots) {
+                s.io = s.io == 1 ? 2 : s.io;  // io [x, g] -> (x, -, g): g is the launch's output
+            }
+            ent->launches.push_back(convert(mesh, ln, {addr_of(xd), addr_of(xd), addr_of(G)}, kernel_dir));
         }
-        ent->launches.push_back(convert(mesh, ln, {addr_of(xd), addr_of(xd), addr_of(G)}, kernel_dir));
+        run(ent->launches[0], xd, xd, G);
     }
-    run(ent->launches[0], xd, xd, G);
-    return matmul(G, w.W, w.layout, activation, prim::Dt::BF16, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true);
+    Tensor y = matmul(G, W, w.layout, activation, odt, o.memory_config, user_out, std::nullopt, kernel_dir, true, o.bias);
+    if (own_g) {
+        G.deallocate(true);
+    }
+    if (o.output) {
+        return *o.output;
+    }
+    return unfold(y, f);
 }
 
 // ------------------------------------------------------------------------------------------------ matmul_reduce_scatter
 namespace {
-Tensor tt_reduce_scatter(const Tensor& p, MeshDevice* mesh, uint32_t L, uint32_t axis, bool ring) {
+Tensor tt_reduce_scatter(const Tensor& p, MeshDevice* mesh, uint32_t L, uint32_t axis, bool ring,
+                         const tt::tt_metal::MemoryConfig& out_mc = tt::tt_metal::MemoryConfig{}) {
     auto& st = g_rs_sems[mesh->id()];
     if (st.rs.empty()) {  // two sets, alternating per call (tt_transformers' TT_CCL); made on the first call
         const auto g = mesh->compute_with_storage_grid_size();
@@ -793,23 +1173,70 @@ Tensor tt_reduce_scatter(const Tensor& p, MeshDevice* mesh, uint32_t L, uint32_t
     st.i ^= 1;
     const tt::tt_metal::MemoryConfig dram{};
     return ttnn::experimental::reduce_scatter_minimal_async(
-        p, std::nullopt, 3, st.rs[i], st.bar[i], L, dram, dram, ring ? ttnn::ccl::Topology::Ring : ttnn::ccl::Topology::Linear,
+        p, std::nullopt, 3, st.rs[i], st.bar[i], std::max<uint32_t>(L, 1), out_mc, dram, ring ? ttnn::ccl::Topology::Ring : ttnn::ccl::Topology::Linear,
         std::nullopt, axis, 10, 8, 8);
 }
 }  // namespace
 
 Tensor matmul_reduce_scatter(
-    const Tensor& x, CollectiveWeight& w, const std::optional<std::string>& path, const std::string& kernel_dir) {
-    TT_FATAL(w.kind == "rs", "automatmul: matmul_reduce_scatter needs prepare_rs_weight's weight");
-    const uint32_t S = rows_of(x);
+    const Tensor& x_in, CollectiveWeight& w, const std::optional<std::string>& path_in, const std::string& kernel_dir,
+    const CclOpts& o) {
+    if (w.kind != "rs") {
+        throw std::invalid_argument("automatmul: matmul_reduce_scatter needs a reduce-scatter weight (prepare_rs_weight "
+                                    "/ wrap_rs_weight)");
+    }
+    const XFold f = fold_x(x_in);
+    const Tensor& x = f.x;
+    const uint32_t S = f.M;
     MeshDevice* mesh = live_mesh(w, x);
+    const Tensor& W = weight_of(w, o);
     const auto& L = *w.layout;
-    if (x.logical_shape()[3] != L.K) {
-        throw std::invalid_argument("automatmul: x K = " + std::to_string(x.logical_shape()[3]) +
-                                    " does not match the weight's per-die K " + std::to_string(L.K));
+    if (f.K != L.K) {
+        throw std::invalid_argument("automatmul: x K = " + std::to_string(f.K) + " does not match the weight's per-die K " +
+                                    std::to_string(L.K));
     }
     auto& ring = ring_of(mesh, w.axis, w.force_line);
-    const auto key = call_key("rs", S, std::nullopt, path, x);
+    const DataType odt_t = o.dtype.value_or(x.dtype());  // tt-metal: the matmul's dtype, else the input's
+    if (o.bias) {
+        check_bias(*o.bias, L.N);
+    }
+    const auto place = out_place(o);
+    const auto user_out = out_view(o, S, w.Nb, odt_t);
+    // GCL2 (DESIGN.md 2.52): the fused RS programs serve X8's call (bf16 x and output, DRAM interleaved, a prepared
+    // weight, no bias); any other option runs the split path (automatmul's matmul with the option, tt-metal's RS)
+    const bool plain = x.dtype() == DataType::BFLOAT16 && odt_t == DataType::BFLOAT16 && !o.bias && !w.natural &&
+                       !o.memory_config.has_value() && ring.geo.L > 0;  // GCL2: L 0 = a 2D fabric config (GCL-6)
+    if (!plain && path_in && *path_in != "split") {
+        throw std::invalid_argument("automatmul matmul_reduce_scatter: the " + *path_in +
+                                    " path serves bf16 x and output, DRAM interleaved, a prepared weight and no bias");
+    }
+    const std::optional<std::string> path = plain ? path_in : std::optional<std::string>("split");
+    if (!plain) {  // split: partials in bf16 (fp32 for an fp32 output), tt-metal's RS, then the output's dtype
+        const prim::Dt pdt = odt_t == DataType::FLOAT32 ? prim::Dt::FP32 : prim::Dt::BF16;
+        Tensor p = matmul(x, W, w.layout, std::nullopt, pdt, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true,
+                          o.bias);
+        Tensor y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.mc);
+        p.deallocate(true);
+        if (y.dtype() != odt_t) {
+            Tensor z = ttnn::typecast(y, odt_t);  // bf8_b / bf4_b outputs: converted (one ttnn op)
+            y.deallocate(true);
+            y = z;
+        }
+        if (place.convert_to) {
+            Tensor z = ttnn::to_memory_config(y, *place.convert_to);
+            y.deallocate(true);
+            y = z;
+        }
+        if (user_out) {
+            ttnn::copy(y, *user_out);
+            y.deallocate(true);
+            return *o.output;
+        }
+        return unfold(y, f);
+    }
+    const auto room = ccl_room(mesh);
+    const ccl::CclRoomScope room_scope(room);
+    const auto key = call_key("rs", S, std::nullopt, path, x) + "/" + room_sig(room);
     std::shared_ptr<CclCall> ent;
     if (auto it = w.calls.find(key); it != w.calls.end()) {
         ent = it->second;
@@ -847,7 +1274,12 @@ Tensor matmul_reduce_scatter(
         Tensor p = matmul(x, w.W, w.layout, std::nullopt, prim::Dt::BF16, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true);
         Tensor y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring);
         p.deallocate(true);
-        return y;
+        if (user_out) {
+            ttnn::copy(y, *user_out);
+            y.deallocate(true);
+            return *o.output;
+        }
+        return unfold(y, f);
     }
     const Tensor xd = x_dram(x);  // FIX-1: program_2d's in0 sender bakes the DRAM bank table (copy freed after)
     struct Free {
@@ -859,7 +1291,7 @@ Tensor matmul_reduce_scatter(
             }
         }
     } free_xd{xd, !x_is_dram(x)};
-    Tensor out = ttnn::create_device_tensor(ent->out_spec, mesh);
+    Tensor out = user_out ? *user_out : ttnn::create_device_tensor(ent->out_spec, mesh);
     const std::vector<uint32_t> addrs{addr_of(xd), addr_of(w.W), addr_of(out)};
     if (ent->launches.empty()) {
         ccl::RsIo io;
@@ -897,13 +1329,50 @@ Tensor matmul_reduce_scatter(
     for (const auto& ln : ent->launches) {
         run(ln, xd, w.W, out);
     }
-    return out;
+    return o.output ? *o.output : unfold(out, f);
+}
+
+// GCL2: tt-metal's reduce-scatter (reduce_scatter_minimal_async, the split path's) of a matmul output p [..., S, N] over
+// the weight's groups: the tt-metal fused RS signatures' second half (automatmul's matmul is the first)
+Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+                 const std::optional<Tensor>& output) {
+    if (w.kind != "rs") {
+        throw std::invalid_argument("automatmul: ccl_tt_rs needs a reduce-scatter weight");
+    }
+    const XFold f = fold_x(p_in);
+    MeshDevice* mesh = live_mesh(w, f.x);
+    auto& ring = ring_of(mesh, w.axis, w.force_line);
+    if (f.K % (32 * ring.n)) {
+        throw std::invalid_argument("automatmul: N = " + std::to_string(f.K) + " must split into " +
+                                    std::to_string(ring.n) + " whole-tile blocks");
+    }
+    CclOpts o;
+    o.memory_config = memory_config;
+    o.output = output;
+    const auto place = out_place(o);
+    const auto user_out = out_view(o, f.M, f.K / ring.n, p_in.dtype());
+    Tensor y = tt_reduce_scatter(f.x, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.mc);
+    if (place.convert_to) {
+        Tensor z = ttnn::to_memory_config(y, *place.convert_to);
+        y.deallocate(true);
+        y = z;
+    }
+    if (user_out) {
+        ttnn::copy(y, *user_out);
+        y.deallocate(true);
+        return *output;
+    }
+    return unfold(y, f);
 }
 
 // ------------------------------------------------------------------------------------------------ introspection
 std::string ccl_choose(CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
     const auto& L = *w.layout;
     auto& ring = ring_of(w.mesh, w.axis, w.force_line);
+    if (ring.geo.L == 0) {  // GCL2: a 2D fabric config
+        return "split";
+    }
+    const ccl::CclRoomScope room_scope(ccl_room(w.mesh));
     const auto geo = cost::geometry(L);
     if (w.kind == "ag") {
         const auto epi = ccl::ccl_epi(activation);

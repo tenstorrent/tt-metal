@@ -31,6 +31,8 @@ struct MatmulStats {
     // USE (DESIGN §2.40): host time spent planning new call signatures (sum and largest, ns), and plan-cache entries
     // dropped by the per-weight LRU bound (PLAN_CACHE_MAX)
     uint64_t plan_ns = 0, plan_max_ns = 0, evicted = 0;
+    // USE2 (DESIGN §2.51): call signatures served by a plan read with import_plans (not planned)
+    uint64_t imported = 0;
 };
 // USE (DESIGN §2.40): call signatures kept per weight layout (least recently used dropped past it; a dropped one is
 // planned again on its next call: host time only, the same plan)
@@ -117,7 +119,41 @@ Tensor mlp(
     const std::string& kernel_dir,
     bool arg_tables = true);
 
+// NWT R1 (DESIGN.md §2.43 R1): ttnn.sparse_matmul's semantics, native. b: [..., E, K, N] (layout: its batched wrap,
+// batch E). Modes as ttnn: b-sparse (a [..., M, K] batches x E experts, sparsity [..., E] per a batch), a-sparse
+// (a [..., E, M, K], sparsity over its batches), both (a [1, E, M, K], sparsity [E]), indexed (indices: one UINT16
+// stick of k expert ids; a one batch, or k batches with is_input_a_sparse). Output: the expanded shape as ttnn (the
+// inactive slots zero, written by the program itself), the indexed shape, or a caller's compact [1, nnz, M, N] (with
+// nnz). nnz: the active count when known (priced exactly; None: priced at every item). Throws std::invalid_argument
+// for what it does not take.
+Tensor sparse_matmul(
+    const Tensor& a,
+    const Tensor& b,
+    const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
+    const std::optional<Tensor>& sparsity,
+    const std::optional<Tensor>& indices,
+    std::optional<uint32_t> nnz,
+    bool is_input_a_sparse,
+    bool is_input_b_sparse,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    const std::string& kernel_dir,
+    bool arg_tables = true,
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt,  // SPM: the sub-device's rectangle
+    const std::optional<Tensor>& bias = std::nullopt);                      // SPM: the indexed mode's per-group bias
+
 MatmulStats matmul_stats();
+
+// USE2 (DESIGN §2.51): every call signature planned in this generation (and every plan imported and not used yet) as
+// JSON text: {"format": "automatmul-plans", "version", "identity" (tree, firmware, grid, Galaxy settings, clock-contour
+// fingerprint, debug hooks, AMM_* switches: of this process with `device`), "plans": [{"layout" (the weight layout's
+// fingerprint), "key" (the call key), "cb_room", "l1s", "call", "l1s_choice"}]}.
+std::string export_plans(tt::tt_metal::distributed::MeshDevice* device);
+// reads a file export_plans wrote; std::invalid_argument when its format version or any identity field differs from
+// this process's on `device` (nothing is read then). The plans serve their signatures' first calls in this generation
+// (a debug hook, a new die or a pinned clock afterwards: planned again). -> the number of plans read.
+size_t import_plans(tt::tt_metal::distributed::MeshDevice* device, const std::string& text);
 void clear_plans();  // drops every cached call plan (new contour, debug switch): a new generation
 
 // What the last call on a weight ran (the Python op's w.last_info): the mode and its configuration.
@@ -130,6 +166,9 @@ struct CallInfo {
     std::optional<std::string> fence;  // KRN7: 1D DRAM output's fence, "early" | "flush" (the planner's pick)
     std::optional<std::pair<uint32_t, uint32_t>> sub;
     std::vector<std::string> io;  // the conversions matmul_io ran around the call (empty: all native)
+    // USE2 (DESIGN §2.51): the plan's price terms as its model reports them (cost::PlanC::terms; empty for GATHER, the
+    // fused MLP and a conversion route's outer call)
+    std::vector<std::pair<std::string, double>> terms;
 };
 std::optional<CallInfo> last_info(const ttnn::experimental::prim::automatmul::WeightLayout& w);
 
