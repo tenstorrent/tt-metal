@@ -4,7 +4,9 @@
 #pragma once
 
 #include <core/ttnn_all_includes.hpp>
+#include <deque>
 #include <map>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -30,6 +32,13 @@ public:
     const std::vector<tt::tt_metal::GlobalSemaphore>& get_all_gather_matmul_semaphores(uint32_t cluster_axis);
 
     ttnn::Tensor get_all_gather_matmul_buffer(const ttnn::Shape& gathered_shape, uint32_t cluster_axis);
+
+    // Gather buffer of that op for a tensor gathered along its rows (gather_in0), lent out: it is the caller's until
+    // the last copy of the returned pointer goes away, so what the op leaves in it (the whole gathered tensor with
+    // copy_local_stripe) can be read until then. A buffer that came back is lent again only after another call on
+    // the axis, which is what the op asks of back-to-back calls.
+    std::shared_ptr<const ttnn::Tensor> lend_all_gather_rows_buffer(
+        const ttnn::Shape& gathered_shape, uint32_t cluster_axis);
 
     const std::vector<tt::tt_metal::GlobalSemaphore>& get_matmul_reduce_scatter_semaphores(uint32_t cluster_axis);
 
@@ -65,6 +74,19 @@ private:
     std::map<std::pair<uint32_t, std::vector<uint32_t>>, std::vector<ttnn::Tensor>> fused_matmul_buffers;
 
     std::map<uint32_t, LastBuffer> last_fused_matmul_buffer;
+
+    struct LentBuffers {
+        struct Returned {
+            ttnn::Tensor buffer;
+            uint64_t call = 0U;  // the last call on the axis when it came back
+        };
+        std::map<std::pair<uint32_t, std::vector<uint32_t>>, std::deque<Returned>> returned;
+        std::map<uint32_t, uint64_t> calls;  // per axis
+    };
+    // Calls on an axis after which a returned buffer that nobody took again is freed.
+    static constexpr uint64_t kStaleReturnedCalls = 1024U;
+    // Shared with the lent pointers, which outlive these resources when a graph is dropped after them.
+    std::shared_ptr<LentBuffers> all_gather_rows_buffers = std::make_shared<LentBuffers>();
 
     std::map<uint32_t, std::vector<tt::tt_metal::GlobalSemaphore>> matmul_reduce_scatter_semaphores;
 };

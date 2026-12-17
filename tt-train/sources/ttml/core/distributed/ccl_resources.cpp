@@ -128,6 +128,39 @@ ttnn::Tensor CCLResources::get_all_gather_matmul_buffer(const ttnn::Shape& gathe
     return next_fused_matmul_buffer(gathered_shape, cluster_axis);
 }
 
+std::shared_ptr<const ttnn::Tensor> CCLResources::lend_all_gather_rows_buffer(
+    const ttnn::Shape& gathered_shape, uint32_t cluster_axis) {
+    const std::pair<uint32_t, std::vector<uint32_t>> key{
+        cluster_axis, std::vector<uint32_t>(gathered_shape.cbegin(), gathered_shape.cend())};
+    const uint64_t call = ++all_gather_rows_buffers->calls[cluster_axis];
+    // A buffer nobody took for kStaleReturnedCalls calls on its axis belongs to a shape that is no longer in use
+    // (another batch or sequence length): it is freed, so the pool does not keep a set for every shape it has seen.
+    for (auto& [other, buffers] : all_gather_rows_buffers->returned) {
+        while (other.first == cluster_axis && !buffers.empty() && buffers.front().call + kStaleReturnedCalls <= call) {
+            buffers.pop_front();
+        }
+    }
+    auto& returned = all_gather_rows_buffers->returned[key];
+    ttnn::Tensor buffer;
+    // A neighbour writes into a call's buffer from the start of that call and can be one call ahead of a device that
+    // is still reading the buffer it had before. So a buffer that came back during the previous call has to wait.
+    if (!returned.empty() && returned.front().call + 2U <= call) {
+        buffer = std::move(returned.front().buffer);
+        returned.pop_front();
+    } else {
+        // Not filled: the op reads only what a call has written, and a neighbour may already be writing into it.
+        buffer = core::empty(gathered_shape, &ttml::autograd::ctx().get_device(), ttnn::DRAM_MEMORY_CONFIG);
+    }
+    const std::weak_ptr<LentBuffers> pool = all_gather_rows_buffers;
+    return std::shared_ptr<const ttnn::Tensor>(
+        new ttnn::Tensor(std::move(buffer)), [pool, key](const ttnn::Tensor* lent) {
+            if (const auto alive = pool.lock()) {
+                alive->returned[key].push_back({*lent, alive->calls[key.first]});
+            }
+            delete lent;
+        });
+}
+
 const std::vector<tt::tt_metal::GlobalSemaphore>& CCLResources::get_matmul_reduce_scatter_semaphores(
     uint32_t cluster_axis) {
     return semaphores_for(matmul_reduce_scatter_semaphores, cluster_axis, /* one per ring direction */ 2U);
