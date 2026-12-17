@@ -774,6 +774,125 @@ def test_traced_runtime_stages_every_forward_and_hands_no_refs_on(monkeypatch, e
         runtime.prefill_forward(object(), object(), chunks, metadata_msg=SimpleNamespace(shape=(1, 1, 1, 40)))
 
 
+def test_traced_runtime_stages_every_single_chunk_forward(monkeypatch, expect_error):
+    """One chunk per forward, traced: prefill_chunk stages the chunk's refs (or clears) before the shared replay,
+    hands no refs on, and passes the received metadata through whatever its width."""
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    staged, seen = [], []
+
+    class Traced:
+        hidden = 8
+
+        def stage(self, chunks, refs, rows_of):
+            staged.append((chunks, tuple(refs)))
+
+    runtime = object.__new__(TtKimiK3Runtime)
+    runtime.model = SimpleNamespace(
+        media_refs_hook=None, traced_media=Traced(), chunk_failure_sink=None, media_failures=Counter()
+    )
+    runtime.media_embedding_reader = StubEmbeddingReader(service_format, 8)
+    runtime.config = SimpleNamespace(
+        is_first_rank=True, use_trace=True, chunk_size=32, forward_chunks=1, num_users=2, max_seq_len=64
+    )
+
+    def shared(self, input_tensor, kv_caches, slot_id, actual_start, actual_end, metadata_msg=None):
+        assert self.model.media_refs_hook is None
+        seen.append(metadata_msg)
+        return "ok"
+
+    monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", shared)
+    ref = MediaRef(0, 32, 36, stub_media_key(4, 0))
+    received = SimpleNamespace(shape=(1, 1, 1, 40))
+    bounds = dict(slot_id=1, actual_start=32, actual_end=64)
+    assert runtime.prefill_chunk(object(), object(), **bounds, metadata_msg=received, media_refs=(ref,)) == "ok"
+    assert runtime.prefill_chunk(object(), object(), **bounds, metadata_msg=received) == "ok"
+    assert runtime.prefill_chunk(object(), object(), None, None, None, metadata_msg=received) == "ok"
+    assert staged == [([PrefillChunk(1, 32, 64)], (ref,)), (None, ()), (None, ())]
+    assert seen == [received] * 3
+    with expect_error(ValueError, "host slot and bounds"):
+        runtime.prefill_chunk(object(), object(), None, None, None, metadata_msg=received, media_refs=(ref,))
+    with expect_error(ValueError, "does not overlap"):
+        runtime.prefill_chunk(object(), object(), **bounds, media_refs=(MediaRef(0, 80, 88, stub_media_key(8, 0)),))
+    assert len(staged) == 3
+
+
+def test_single_chunk_media_failure_requires_and_reports_the_host_slot(monkeypatch, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    runtime = object.__new__(TtKimiK3Runtime)
+    runtime.config = SimpleNamespace(is_first_rank=True, use_trace=True)
+    runtime.media_embedding_reader = Mock(wraps=StubEmbeddingReader(service_format, 8))
+    sink, splice = Mock(), Mock(hidden=8)
+    runtime.model = SimpleNamespace(traced_media=splice, chunk_failure_sink=sink, media_failures=Counter())
+    replay = []
+
+    def shared(self, input_tensor, kv_caches, slot_id, actual_start, actual_end, metadata_msg):
+        replay.append(metadata_msg)
+
+    monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", shared)
+    received = object()
+    media = dict(metadata_msg=received, media_refs=(MediaRef(0, 32, 36, b"m" * 32),))
+    with expect_error(ValueError, "host slot and bounds"):
+        runtime.prefill_chunk(object(), object(), None, 32, 64, **media)
+    runtime.media_embedding_reader.fetch_batch.assert_not_called()
+    splice.stage.assert_not_called()
+    sink.chunk_failed.assert_not_called()
+    assert not replay
+
+    # A missing media item fails exactly the named request, including when slot zero is legitimate.
+    for slot in (7, 0):
+        runtime.prefill_chunk(object(), object(), slot, 32, 64, **media)
+    assert sink.chunk_failed.call_args_list == [call(7, 32, 64), call(0, 32, 64)]
+    assert replay == [received, received]
+
+
+def test_traced_metadata_copy_takes_the_leading_chunk_record(monkeypatch, expect_error):
+    """A traced first rank at one chunk per forward receives its chunk record followed by the media refs: the copy
+    into the persistent record takes the leading words through one slice, freed after, and a message already the
+    record's width is copied as it is. A message of any other width, or a wide one on a rank without media refs, is
+    refused before any device op. The warm message is as wide as the received one, so the slice compiles before the
+    capture."""
+    from models.demos.common.prefill.prefill_chunk import metadata_size_bytes
+    from models.demos.deepseek_v3_d_p.tt import tt_prefill_runtime as shared
+
+    ops = []
+
+    def slice_(t, begin, end):
+        ops.append(("slice", t.shape[-1], end[-1] - begin[-1]))
+        return SimpleNamespace(shape=(1, 1, 1, end[-1] - begin[-1]), of=t)
+
+    monkeypatch.setattr(shared.ttnn, "slice", slice_)
+    monkeypatch.setattr(shared.ttnn, "copy", lambda src, dst: ops.append(("copy", src.shape[-1])))
+    monkeypatch.setattr(shared.ttnn, "deallocate", lambda t: ops.append(("free", t.shape[-1])))
+    runtime = object.__new__(shared.TtPrefillRuntime)
+    runtime._trace_metadata_msg = SimpleNamespace(shape=(1, 1, 1, 3))
+    runtime._trace_metadata = SimpleNamespace(scalars=())
+    wide = metadata_size_bytes(1, 4) // 4
+    runtime.config = SimpleNamespace(is_first_rank=True, media_max_refs=4)
+    runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, wide)))
+    assert ops == [("slice", wide, 3), ("copy", 3), ("free", 3)]
+    del ops[:]
+    runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, 3)))
+    assert ops == [("copy", 3)]
+    del ops[:]
+    with expect_error(ValueError, f"metadata message of {wide + 1} words: the traced record holds 3"):
+        runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, wide + 1)))
+    for first, refs in ((False, 4), (True, 0)):
+        runtime.config = SimpleNamespace(is_first_rank=first, media_max_refs=refs)
+        with expect_error(ValueError, f"metadata message of {wide} words: the traced record holds 3"):
+            runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, wide)))
+    assert ops == []
+
+    made = []
+    monkeypatch.setattr(shared.TtPrefillRuntime, "_meta_words_dev", lambda self, vals: made.append(vals) or vals)
+    for first, refs, want in ((True, 4, wide), (True, 0, 3), (False, 4, 3)):
+        runtime.config = SimpleNamespace(is_first_rank=first, media_max_refs=refs)
+        assert runtime._warm_metadata_msg((0, 0, 32)) == (0, 0, 32) + (0,) * (want - 3)
+
+
 def test_traced_media_is_allocated_before_the_shared_compile(monkeypatch, expect_error):
     from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
     from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
@@ -798,10 +917,11 @@ def test_traced_media_is_allocated_before_the_shared_compile(monkeypatch, expect
     runtime.config = SimpleNamespace(is_first_rank=True, use_trace=True, chunk_size=32, forward_chunks=2, sp_factor=SP)
     runtime.compile(SimpleNamespace(kda_states=None))
     assert order == [("enable", 64), ("compile", None)]
-    # Single-chunk traced runners stage the media-bearing H2D metadata into a fixed record: refused.
+    # One chunk per forward: the same buffers, one chunk long.
+    order.clear()
     runtime.config = SimpleNamespace(is_first_rank=True, use_trace=True, chunk_size=32, forward_chunks=1, sp_factor=SP)
-    with expect_error(ValueError, "packed forwards"):
-        runtime.compile(SimpleNamespace(kda_states=None))
+    runtime.compile(SimpleNamespace(kda_states=None))
+    assert order == [("enable", 32), ("compile", None)]
     # Eager, or off the first rank: nothing allocated. Eager warms the splice once, after the shared compile.
     order.clear()
     for cfg in (
@@ -1109,7 +1229,8 @@ def _runner_gate(name):
         ("kimi_k3_1", 4, True, 4, "1", True),  # kimi_k3_1_media.json
         ("kimi_k3_1", 4, False, 4, "0", True),  # eager media
         ("kimi_k3_1", 0, True, 1, "0", True),  # traced text
-        ("kimi_k3_1", 4, True, 1, "1", False),  # one chunk per forward: the H2D record with refs is staged whole
+        ("kimi_k3_1", 4, True, 1, "1", True),  # one chunk per forward: the runtime copies the leading chunk record
+        ("kimi_k3_1", 4, True, 1, "0", False),  # one chunk per forward without D2H acks: refused as packed is
         ("kimi_k3_1", 4, True, 4, "0", False),  # no D2H acks: refused (the gate requires them)
         ("kimi_k3", 4, True, 4, "1", False),  # K3: no runner-driven packed trace
         ("kimi_k2_7", 4, True, 4, "1", False),  # no traced splice at all
@@ -1126,6 +1247,12 @@ def test_runner_refuses_traced_media_misconfigs_at_import(model, media, trace, f
         "os": SimpleNamespace(environ={"PREFILL_LAYER_ACK_D2H": d2h}),
     }
     assert bool(eval(_runner_gate("supports_traced_media"), env)) is passes
+
+
+@pytest.mark.parametrize("media, dflash, passes", [(4, False, True), (0, True, True), (4, True, False)])
+def test_runner_refuses_media_with_the_dflash_drafter_at_import(media, dflash, passes):
+    env = {"MEDIA_MAX_REFS": media, "DFLASH_ENABLED": dflash}
+    assert bool(eval(_runner_gate("MEDIA_MAX_REFS and DFLASH_ENABLED"), env)) is passes
 
 
 def test_a_traced_first_rank_refills_its_preallocated_ack_record(monkeypatch):
@@ -1156,6 +1283,31 @@ def test_a_traced_first_rank_refills_its_preallocated_ack_record(monkeypatch):
     assert len(filled) == 3
     eager = runner.SocketBuffers(metadata="received record with refs")
     assert runner._ack_metadata(first, eager, {"chunks": chunks}, d2h_service=object()) == "received record with refs"
+
+
+def test_a_traced_single_chunk_first_rank_passes_the_received_metadata(monkeypatch):
+    """Traced at one chunk per forward with media: the runtime copies the received metadata's leading chunk record
+    itself, so the runner hands it over as received and allocates or fills no record after the capture. Eager, the
+    first rank still acks with its chunks-only record."""
+    from models.demos.common.prefill.runners import prefill_runner as runner
+
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 4)
+    monkeypatch.setattr(runner, "FORWARD_CHUNKS", 1)
+    monkeypatch.setattr(runner, "USE_TRACE", True)
+
+    def no_device_work(*a, **k):
+        raise AssertionError("touched a device record after the capture")
+
+    monkeypatch.setattr(runner, "_device_record", no_device_work)
+    monkeypatch.setattr(runner, "_fill_record", no_device_work)
+    sockets = runner.SocketBuffers(metadata="received record with refs")
+    first = SimpleNamespace(config=SimpleNamespace(is_first_rank=True), mesh_device=None)
+    meta = {"chunks": [PrefillChunk(0, 0, 2560)]}
+    assert runner._ack_metadata(first, sockets, meta, d2h_service=object()) == "received record with refs"
+    assert sockets.ack_record is None
+    monkeypatch.setattr(runner, "USE_TRACE", False)
+    monkeypatch.setattr(runner, "_device_record", lambda words, device: "chunks-only record")
+    assert runner._ack_metadata(first, sockets, meta, d2h_service=object()) == "chunks-only record"
 
 
 # --- A chunk whose media can't be served fails alone (the chunk failure sink) ---

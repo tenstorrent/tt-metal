@@ -11,7 +11,7 @@ import ttnn
 from tt_py_test_utils_common.utility_functions import skip_for_slow_dispatch
 
 from tests.ttnn.utils_for_testing import assert_allclose, assert_equal
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,

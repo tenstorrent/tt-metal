@@ -7,6 +7,7 @@
 #include <ckernel_proj_params.h>
 
 #include <cstdint>
+#include <limits>
 
 #include "ckernel.h"
 #include "ckernel_addrmod.h"
@@ -100,9 +101,9 @@ tile_counter_u volatile* const tile_counters = reinterpret_cast<tile_counter_u v
 
 // Destination register offset, offset = 0 -> targets dest bank 0, offset = 512 for 16bit dest, 256 for 32bit dest -> targets dest bank 1
 #ifdef ENV_LLK_INFRA
-static std::uint32_t dest_register_offset = 0;
+static std::uint16_t dest_register_offset = 0;
 #else
-extern thread_local std::uint32_t dest_register_offset;
+extern thread_local std::uint16_t dest_register_offset;
 #endif
 
 // Tile-shape index (log2 Dest rows per tile) recorded by the last math init (_set_tile_shape_idx_gpr_) and read by the
@@ -111,10 +112,14 @@ extern thread_local std::uint32_t dest_register_offset;
 // dest_register_offset (tt-llk#1678): ENV_LLK_INFRA uses a plain static; the metal build defines it in
 // tt_metal/hw/firmware/src/tt-2xx/trisc.cc.
 #ifdef ENV_LLK_INFRA
-static std::uint32_t dest_tile_shape_idx = 0;
+static std::uint16_t dest_tile_shape_idx = 0;
 #else
-extern thread_local std::uint32_t dest_tile_shape_idx;
+extern thread_local std::uint16_t dest_tile_shape_idx;
 #endif
+
+static_assert(
+    DEST_REGISTER_FULL_SIZE <= std::numeric_limits<std::uint16_t>::max(),
+    "every dest_register_offset value (0, DEST_REGISTER_HALF_SIZE >> 1 or DEST_REGISTER_HALF_SIZE) must fit in 16 bits");
 
 /**
 * @brief Check divisibility by power of 2
@@ -294,7 +299,7 @@ template <bool EN_32BIT_DEST>
 inline void _update_dest_register_offset_()
 {
     constexpr std::uint32_t dest_bank1_offset = EN_32BIT_DEST ? DEST_REGISTER_HALF_SIZE >> 1 : DEST_REGISTER_HALF_SIZE;
-    dest_register_offset                      = (dest_register_offset == 0) ? dest_bank1_offset : 0;
+    dest_register_offset                      = static_cast<std::uint16_t>((dest_register_offset == 0) ? dest_bank1_offset : 0);
 }
 
 // Semaphores mapping and trisc space -> tensix space conversion

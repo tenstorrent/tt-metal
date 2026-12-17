@@ -18,6 +18,8 @@
 #     its MGD, or TT_INTER_DOMAIN_ROUTING_PLANES_<domain 0 or 1>=<planes>.
 #   VC1 pass-through is selected by the fabric builder when an MGD's meshes are more than one inter-mesh hop apart
 #     (the quad descriptors). Export TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH to force it on a shorter graph.
+# PAYLOAD_A, PAYLOAD_B: a domain's packet payload in bytes (the fabric's default otherwise), e.g. PAYLOAD_B=1088 for
+# domain 0's packets split into domain 1's. FUSED=1: each packet's write fused with a semaphore increment.
 set -u
 usage="usage: $0 [--hosts <host,...>] <devices A> <devices B> [MGD A] [MGD B]"
 HOSTS=""
@@ -61,6 +63,12 @@ export TT_METAL_FABRIC_INTER_DOMAIN=${INTER_DOMAIN:-1}
 export TT_INTER_DOMAIN_FABRIC=${TT_INTER_DOMAIN_FABRIC:-FABRIC_2D}
 export TT_INTER_DOMAIN_ROUNDS=${TT_INTER_DOMAIN_ROUNDS:-2}
 export TT_INTER_DOMAIN_DEADLINE_S=${TT_INTER_DOMAIN_DEADLINE_S:-30}
+# ranks compile their router kernels independently, so on a cold JIT cache one mesh's routers can start well after its
+# neighbours' (12-20 s seen with a 2x4 mesh next to 1x4 meshes), past the default 10 s router sync timeout
+export TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=${TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS:-30000}
+export TT_INTER_DOMAIN_FUSED=${FUSED:-0}
+[[ -n ${PAYLOAD_A:-} ]] && export TT_INTER_DOMAIN_PAYLOAD_BYTES_0=$PAYLOAD_A
+[[ -n ${PAYLOAD_B:-} ]] && export TT_INTER_DOMAIN_PAYLOAD_BYTES_1=$PAYLOAD_B
 # a JIT cache per rank: two processes building into one race on its generated files
 CACHE_ROOT=${TT_METAL_CACHE:-$HOME/.cache/tt-metal-cache}
 

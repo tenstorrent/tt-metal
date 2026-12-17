@@ -59,23 +59,30 @@ def validate_questions(questions: dict) -> None:
     if not questions:
         raise ValueError("at least one question is required")
     for name, spec in questions.items():
+        if not isinstance(spec, dict):
+            raise ValueError(f"question {name!r}: must be an object")
         kind = resolve_kind(spec)
-        if kind not in HEADERS:
+        if not isinstance(kind, str) or kind not in HEADERS:
             raise ValueError(f"question {name!r}: unknown type {kind!r}")
         if "instructions" not in spec:
             raise ValueError(f"question {name!r}: instructions required")
+        # instructions and choice / noul descriptions may be any JSON content (render_content); score levels are text.
         criteria = spec.get("criteria")
         if kind == "noul":
-            if criteria is not None and not set(criteria).issubset({"true", "false"}):
-                raise ValueError("noul criteria keys must be a subset of {'true', 'false'}")
+            if criteria is not None and (not isinstance(criteria, dict) or not set(criteria) <= {"true", "false"}):
+                raise ValueError(f"question {name!r}: noul criteria must be an object with keys 'true' and/or 'false'")
         elif kind == "choice":
             if not isinstance(criteria, dict) or len(criteria) < 2:
-                raise ValueError("choice requires at least 2 options")
+                raise ValueError(f"question {name!r}: choice requires at least 2 options")
             if len(criteria) > MAX_CHOICE_OPTIONS:
-                raise ValueError(f"choice allows at most {MAX_CHOICE_OPTIONS} options")
+                raise ValueError(f"question {name!r}: choice allows at most {MAX_CHOICE_OPTIONS} options")
         else:
             if not isinstance(criteria, list) or not (MIN_SCORE_LEVELS <= len(criteria) <= MAX_SCORE_LEVELS):
-                raise ValueError(f"score requires between {MIN_SCORE_LEVELS} and {MAX_SCORE_LEVELS} levels")
+                raise ValueError(
+                    f"question {name!r}: score requires between {MIN_SCORE_LEVELS} and {MAX_SCORE_LEVELS} levels"
+                )
+            if not all(level is None or isinstance(level, str) for level in criteria):
+                raise ValueError(f"question {name!r}: score levels must be strings")
 
 
 def render_state(state) -> str:
