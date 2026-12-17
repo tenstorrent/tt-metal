@@ -3269,7 +3269,7 @@ def _dit_stats_buffer(ctx, args, kwargs):
     None); that helper returns None where the op needs none."""
     kind = ctx.op_name.rsplit("_", 1)[-1]
     create = getattr(ttnn.experimental, f"dit_fused_distributed_{kind}_create_stats_buffer")
-    names = ("input_tensor", "num_groups", "cluster_axis") if kind == "groupnorm" else ("input_tensor", "cluster_axis")
+    names = ("input_tensor", "num_groups", "cluster_axes") if kind == "groupnorm" else ("input_tensor", "cluster_axis")
     vals = [args[i] if i < len(args) else kwargs.get(n) for i, n in enumerate(names)]
     if kind == "groupnorm":
         return create(*vals, ctx.mesh_device)
@@ -3373,6 +3373,17 @@ def _adapt_case(op_name, case):
         for name, value in (params.get("fields") or {}).items():
             if name not in _CFG_NOTE_FIELDS:
                 case["kwargs"].setdefault(name, {"k": "lit", "v": value})
+    if op_name.startswith("ttnn.experimental.dit_fused_distributed_groupnorm"):
+        # The group norm and its stats buffer take cluster_axes, the axes of the stats gathers in order. The
+        # records come from callers that gathered over one axis and spell it as the scalar cluster_axis.
+        if op_name.endswith("_create_stats_buffer"):
+            if len(args) > 2 and args[2].get("k") == "lit" and isinstance(args[2].get("v"), int):
+                case = copy.deepcopy(case)
+                case["args"][2] = {"k": "lit", "v": [args[2]["v"]]}
+        elif "cluster_axis" in kwargs:
+            case = copy.deepcopy(case)
+            axis = case["kwargs"].pop("cluster_axis")
+            case["kwargs"]["cluster_axes"] = {"k": "lit", "v": [axis["v"]]}
     return case
 
 
