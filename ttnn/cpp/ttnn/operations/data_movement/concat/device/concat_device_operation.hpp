@@ -14,6 +14,7 @@
 #include "concat_block_sharded_program_factory.hpp"
 #include "concat_tiled_unaligned_program_factory.hpp"
 #include "concat_tiled_row_shift_program_factory.hpp"
+#include "concat_rm_flat_program_factory.hpp"
 
 #include "concat_device_operation_types.hpp"
 #include "ttnn/types.hpp"
@@ -34,7 +35,8 @@ struct ConcatDeviceOperation {
         ConcatS2SMultiProgramFactory,
         ConcatBlockShardedProgramFactory,
         ConcatTiledUnalignedProgramFactory,
-        ConcatTiledRowShiftProgramFactory>;
+        ConcatTiledRowShiftProgramFactory,
+        ConcatRowMajorFlatProgramFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 
