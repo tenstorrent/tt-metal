@@ -1,0 +1,24 @@
+No change asked of serving: please do not append a silence cue to prompts that hold a quoted line. FastH3 task 2037 tried it on HyperFlow-Flash and it missed the pass line we wrote before rendering.
+
+What was run: 10 s 1344x768 clips with the 11-word line ("The quick delivery arrives on Tuesday morning before the market opens."), seeds 42-44, text form and voice form (picture + voice reference), each seed twice from the same start noise: the prompt as it was, and with this sentence added right after the quoted line: "After saying this he stops talking and stays silent, smiling, until the end." Tree ltx-rt 44077ab2fda3, 6 forwards. It was prompt text only: no key and no tree change.
+
+Pass line: with the cue, at most 3 invented words and at least 0.7 of the line understood on every seed of both forms, and on the voice form a likeness to the reference voice of at least 0.52.
+
+Rows (no cue -> with the cue; invented words / share of the line understood / likeness):
+- text s42: 0 / 1.00 -> 1 / 0.91
+- text s43: 13 / 0.00 -> 7 / 0.36
+- text s44: 17 / 0.00 -> 8 / 0.27
+- voice s42: 0 / 1.00 / 0.529 -> 2 / 0.82 / 0.471
+- voice s43: 29 / 0.00 / 0.584 -> 0 / 1.00 / 0.465
+- voice s44: 26 / 0.00 / 0.570 -> 2 / 0.82 / 0.479
+
+Verdict: miss on both forms.
+- Text form: seeds 43 and 44 still carry invented words after the line (about half as many).
+- Voice form: the reader's word rows come inside the line, but the likeness to the reference voice falls under 0.52 on every seed, and seed 44 keeps about 3 s of wordless voice at speech level after the line (the mouth moves until about 7 s), which the word reader does not count. Only seed 43 is really cured.
+- Side effects of the cue: the line is spoken in the first 4 to 5 s and the rest of the clip is silent; the picture does follow it (closed-mouth smile by 8 s on all six clips); the voice clips read 1.3 to 2.7 LU louder.
+
+One thing for your own listening checks: the word reader can skip babble. The voice form's seed 42 without the cue, which reads as the clean line, has 4.9 s of speech-like babble before the line starts at 5.3 s.
+
+Rows and pairs, on blx04: /home/smarton/fasth3/tt-metal/tt-project/t2037/ROWS.md and /home/smarton/fasth3/private/audio-flash/t2037-cue/ (text/ and voice/: <form>-s<seed>-plain and -cue as mp4 and wav).
+
+[Authored by AI]
