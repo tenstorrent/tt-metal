@@ -52,7 +52,7 @@ bool scalar_fits_integer_dtype(float value, tt::tt_metal::DataType dtype) {
 }
 
 bool is_8bit_wrapping_op(BinaryOpType op, tt::tt_metal::DataType input_dtype) {
-    return (op == BinaryOpType::SUB || op == BinaryOpType::MUL) &&
+    return (op == BinaryOpType::ADD || op == BinaryOpType::SUB || op == BinaryOpType::MUL) &&
            (input_dtype == tt::tt_metal::DataType::UINT8 || input_dtype == tt::tt_metal::DataType::INT8);
 }
 

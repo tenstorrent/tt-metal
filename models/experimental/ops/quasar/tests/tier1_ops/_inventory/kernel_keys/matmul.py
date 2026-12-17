@@ -9,7 +9,7 @@ same kernel sources and the same code-path defines; numeric compile-time args (b
 ``shrink(record)`` returns a smaller record with the same key: it searches a small parameter space per factory (tile
 counts, shard grids, program-config numbers), rebuilds the record and keeps the cheapest candidate whose key matches.
 
-Modelled device: Quasar on tt-sim -- compute grid 8x4, 2 DRAM banks (tt_metal/soc_descriptors/quasar_32_arch_ttsim.yaml)
+Modelled device: Quasar on tt-sim -- compute grid 8x4, 2 DRAM banks (tt_metal/soc_descriptors/quasar_32_arch.yaml)
 and 3+ MB of L1 (so the auto picker's per-core factor is always 16). Selection logic is cited in matmul.md.
 """
 
@@ -24,7 +24,7 @@ import math
 # --------------------------------------------------------------------------------------------------------------------
 DEVICE_GRID = (8, 4)  # tt-sim Quasar compute_with_storage_grid_size (x cols, y rows)
 MAX_X, MAX_Y = 8, 4
-NUM_DRAM_BANKS = 2  # quasar_32_arch_ttsim.yaml: two DRAM channels
+NUM_DRAM_BANKS = 2  # quasar_32_arch.yaml: two DRAM channels
 PER_CORE_FACTOR = 16  # get_per_core_factor(): 16x16 tiles always fit Quasar L1 (matmul_program_config.cpp:47)
 TILE = 32
 BLOCK_FLOATS = ("BFLOAT8_B", "BFLOAT4_B")
@@ -1612,7 +1612,9 @@ def _min_shrink(record, two_node):
             bt = _tensor(record, "bias_tensor")
             if bt is not None:
                 nb = copy.deepcopy(bt)
-                nb["shape"] = list(bt["shape"][:-1]) + [n_out]
+                # the bias spans the weight's N (minimal_matmul_device_operation.cpp: b_logical[-1] == N), which
+                # with fuse_swiglu is the gate/up width, twice the output's
+                nb["shape"] = list(bt["shape"][:-1]) + [Nn if bt["shape"][-1] == w["shape"][-1] else n_out]
                 _set(rec, "bias_tensor", nb)
             if op.endswith("addcmul_fused"):
                 for nm in ("addcmul_input_tensor1", "addcmul_input_tensor2"):
@@ -1628,7 +1630,9 @@ def _min_shrink(record, two_node):
                 "fields": {
                     "M_block_size": 1,
                     "K_block_size": kb,
-                    "N_block_size": 1,
+                    # fuse_swiglu: an N block must hold whole gate/up tile pairs (minimal_matmul_program_descriptor.cpp
+                    # "N_block_tiles ... all even")
+                    "N_block_size": 2 if swiglu else 1,
                     "subblock_h": 1,
                     "subblock_w": 1,
                     "compute_with_storage_grid_size": [gx, gy],
@@ -1729,6 +1733,24 @@ def _note(rec, msg):
     return rec
 
 
+def _default_out_mem(rec):
+    """matmul / linear without memory_config write DRAM interleaved (matmul.cpp: memory_config.value_or(
+    DRAM_MEMORY_CONFIG)); a recorded out placement inferred from the inputs is stale."""
+    if rec.get("op") not in (
+        "ttnn.matmul",
+        "ttnn.linear",
+        "ttnn.experimental.quasar.matmul",
+        "ttnn.experimental.quasar.linear",
+    ):
+        return
+    if _raw(rec, "memory_config") is not None or _raw(rec, "optional_output_tensor") is not None:
+        return
+    for o in rec.get("outs") or []:
+        if isinstance(o, dict) and o.get("mem") and o["mem"] != _INTERLEAVED_DRAM:
+            o["mem"] = dict(_INTERLEAVED_DRAM)
+            _note(rec, "out placement -> DRAM interleaved (no memory_config: op default)")
+
+
 def shrink(record, two_node=False) -> dict:
     """Smallest record with the same kernel_key (<= 8x4 grid, shard grids from (0,0)).
 
@@ -1740,6 +1762,7 @@ def shrink(record, two_node=False) -> dict:
     matmul / minimal_matmul can be squeezed onto 2 cores for the two-node emulator, at the cost of one receiver role.
     """
     out = _shrink_inner(record, two_node)
+    _default_out_mem(out)
     had_bfp = any(
         x in repr(record.get("args")) + repr(record.get("kwargs")) + repr(record.get("outs")) for x in BLOCK_FLOATS
     )
