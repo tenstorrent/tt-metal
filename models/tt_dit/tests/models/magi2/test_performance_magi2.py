@@ -527,8 +527,9 @@ def test_preview_step_layouts(mesh_device):
 @pytest.mark.timeout(5400)
 def test_ref_image_capacity(mesh_device, monkeypatch):
     """The most 896 x 896 "original" reference images (56 x 56 latent, 3,137 rows each) whose preview step fits at full
-    size, lossless, with every model resident (the pipeline's load, refiner included), prompt rows 4,096: one CFG step
-    per count, from 4 up until a step fails (out of memory or an op limit), DRAM per count."""
+    size, lossless, with every model resident (the pipeline's load, refiner included), prompt rows 4,096, the
+    pipeline's layout (equal layouts, row-split text): two CFG steps per count, from 4 up in steps of 2 until a step
+    fails (out of memory or an op limit), DRAM per count (at the probes and after: the slope per row)."""
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
                          preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
                          refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"))  # fmt: skip
@@ -544,16 +545,17 @@ def test_ref_image_capacity(mesh_device, monkeypatch):
     gib = lambda v: v * 1.0 / 2**30  # noqa: E731
     probe = DramPeak(mesh_device, monkeypatch)
     fits = 0
-    for n in range(4, 17):
+    for n in range(4, 41, 2):
         refs = [torch.randn(side * side, cfg.z_dim, generator=gen) for _ in range(n)]
         special = torch.randn(n, 5120, generator=gen).bfloat16()
         peak = [0.0, 1e9]
         try:
             with pipe.layout.ccl_manager.transient_ping_pong_buffers():
                 seqs = model.cfg_sequences((t_len, h, w), n_audio, (2525, 429), [(side, side)] * n,
-                                           text_rows=(4096, None), ref_rows=n * (1 + side * side))  # fmt: skip
-                pair = PreviewSequencePair(*seqs)
-                rows = model.pair_text_rows([model.prepare_text(s, x, special) for s, x in zip(seqs, texts)])
+                                           text_rows=(4096, None), ref_rows=n * (1 + side * side),
+                                           equal_layouts=True)  # fmt: skip
+                pair = PreviewSequencePair(*seqs, release_parts=True)
+                rows = model.prepare_run_text(pair, texts, special)
                 times = []
                 probe.start()
                 for _ in range(2):
@@ -567,6 +569,8 @@ def test_ref_image_capacity(mesh_device, monkeypatch):
                         min(peak[1], gib(view.largest_contiguous_bytes_free_per_bank * view.num_banks)),
                     ]
                 padded = [s.padded for s in seqs]
+                if hasattr(rows, "release"):
+                    rows.release()
                 del pair, rows, seqs
                 ttnn.synchronize_device(mesh_device)
         except Exception as e:  # out of memory or an op limit: the count before is the maximum

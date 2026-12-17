@@ -37,6 +37,8 @@ from .layers_magi2 import (
     BIG_ROWS,
     TILE,
     MagiLinear,
+    concat_chunks,
+    row_chunk_starts,
     MeshLayout,
     ModalityMasks,
     MultiModalityRMSNorm,
@@ -462,33 +464,6 @@ class PostAdapter(Module):
         v = self.final_linear_video(self.final_norm_video.exact(x), dtype=ttnn.float32)
         a = self.final_linear_audio(self.final_norm_audio.exact(x), dtype=ttnn.float32)
         return select_rows([v, a], masks[:2])
-
-
-def row_chunk_starts(rows: int, c: int) -> tuple[int, list[int]]:
-    """(chunk rows, first rows) of fixed chunks of c rows over `rows` rows: the last one ends at `rows` (it overlaps the
-    one before); one chunk of all rows when they are c or fewer."""
-    if rows <= c:
-        return rows, [0]
-    return c, list(range(0, rows - c, c)) + [rows - c]
-
-
-def concat_chunks(outs: list[ttnn.Tensor], starts: list[int], c: int) -> ttnn.Tensor:
-    """The rows of per-chunk outputs [1, 1, c, C] (chunks at `starts`, the last overlapping) as one [1, 1, rows, C];
-    frees the parts."""
-    parts, done = [], 0
-    for start, y in zip(starts, outs):
-        if start < done:
-            tail = ttnn.slice(y, [0, 0, done - start, 0], [1, 1, c, y.shape[-1]])
-            ttnn.deallocate(y)
-            y = tail
-        parts.append(y)
-        done = start + c
-    if len(parts) == 1:
-        return parts[0]
-    out = ttnn.concat(parts, dim=2)
-    for t in parts:
-        ttnn.deallocate(t)
-    return out
 
 
 class SplitText:

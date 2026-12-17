@@ -212,6 +212,33 @@ def all_gather(ccl, x: ttnn.Tensor, *, dim: int, mesh_axis: int, use_hyperparams
     return ccl.all_gather(x, dim=dim, mesh_axis=mesh_axis, use_hyperparams=use_hyperparams)
 
 
+def row_chunk_starts(rows: int, c: int) -> tuple[int, list[int]]:
+    """(chunk rows, first rows) of fixed chunks of c rows over `rows` rows: the last one ends at `rows` (it overlaps the
+    one before); one chunk of all rows when they are c or fewer."""
+    if rows <= c:
+        return rows, [0]
+    return c, list(range(0, rows - c, c)) + [rows - c]
+
+
+def concat_chunks(outs: list[ttnn.Tensor], starts: list[int], c: int) -> ttnn.Tensor:
+    """The rows of per-chunk outputs [1, 1, c, C] (chunks at `starts`, the last overlapping) as one [1, 1, rows, C];
+    frees the parts."""
+    parts, done = [], 0
+    for start, y in zip(starts, outs):
+        if start < done:
+            tail = ttnn.slice(y, [0, 0, done - start, 0], [1, 1, c, y.shape[-1]])
+            ttnn.deallocate(y)
+            y = tail
+        parts.append(y)
+        done = start + c
+    if len(parts) == 1:
+        return parts[0]
+    out = ttnn.concat(parts, dim=2)
+    for t in parts:
+        ttnn.deallocate(t)
+    return out
+
+
 class MeshLayout:
     """Mesh axes and collectives for one DiT. `sp` / `tp` are the extents of `sp_axis` / `tp_axis`.
     `rs_rows`: set while a sublayer runs on the row-split residual; `all_reduce` then stops after the reduce-scatter
@@ -222,6 +249,7 @@ class MeshLayout:
         self.mesh_device, self.ccl_manager, self.sp_axis, self.tp_axis = mesh_device, ccl_manager, sp_axis, tp_axis
         self.rs_rows = False
         self.cfg_rows: int | None = None
+        self.ag_chunk_rows = 0  # rows_full_mm's fused all-gather matmul on fixed row chunks of this many rows (0: all)
         self._gathered: dict = {}
         # the fused matmul + reduce-scatter's permanent L1 counter arrays, made while L1 holds nothing else: made at
         # first use they would sit below whatever L1 buffers are live then and cap later ops' circular buffers
@@ -298,25 +326,37 @@ class MeshLayout:
             outs.append(self.tp_all_to_all(gl, 3, 2))  # [1, 1, R, N_local]
             ttnn.deallocate(gl)
         xc = self.tp_all_to_all(xn, 3, 2)  # [1, 1, R, C / tp]
-        y = self.ag_matmul(xc, w, lin.compute)
+        rows = xc.padded_shape[-2]
+        c, starts = row_chunk_starts(rows, self.ag_chunk_rows or rows)
+        if len(starts) == 1:
+            y = self.ag_matmul(xc, w, lin.compute)
+        else:  # fixed row chunks: the gathered K buffers sized by the chunk; the whole input's blocking
+            ys = []
+            for a in starts:
+                part = ttnn.slice(xc, [0, 0, a, 0], [1, 1, a + c, xc.shape[-1]])
+                ys.append(self.ag_matmul(part, w, lin.compute, cfg_rows=rows))
+                ttnn.deallocate(part)
+            y = concat_chunks(ys, starts, c)
         lin._gathered = (xc, y)
         for s, o in zip(small, outs):
             s._gathered = (xc, o)
         return xc
 
     def ag_matmul(self, xc: ttnn.Tensor, w: ttnn.Tensor, compute, mux_buffers: int = 24,
-                  chunk_sizes: list[int] | None = None,
-                  swiglu_mode=ttnn.experimental.SwigluMode.Off) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
+                  chunk_sizes: list[int] | None = None, swiglu_mode=ttnn.experimental.SwigluMode.Off,
+                  cfg_rows: int | None = None) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
         """x @ w for x split along its columns over TP (xc [1, 1, R, K / tp]) and w [K, N] (bf16 out): the fused
         all-gather matmul. `mux_buffers`: fabric buffers per channel of its muxes (their cores' L1 grows with it).
         `chunk_sizes`: the output's columns as separate tensors of these widths (a list). `swiglu_mode`: a SwiGLU of
-        w's tile-pair-interleaved [gate | up] columns fused (output N / 2 wide)."""
+        w's tile-pair-interleaved [gate | up] columns fused (output N / 2 wide). `cfg_rows`: xc is a row chunk of
+        that many rows: their config (blocking)."""
         from ....utils.matmul import get_agmm_config
 
         ccl = self.ccl_manager
         m, k, n = xc.padded_shape[-2], w.padded_shape[-2], w.padded_shape[-1]
         glu = swiglu_mode != ttnn.experimental.SwigluMode.Off
-        _, cfg, workers = get_agmm_config(m, k, n, full_grid=self.mesh_device.compute_with_storage_grid_size(),
+        grid = self.mesh_device.compute_with_storage_grid_size()
+        _, cfg, workers = get_agmm_config(cfg_rows or m, k, n, full_grid=grid,
                                           cluster_size=self.tp, num_links=ccl.num_links, fuse_swiglu=glu,
                                           force_transpose=True)  # fmt: skip
         buf = ccl.get_ag_ping_pong_buffer(xc.shape, -1, self.tp_axis, dtype=xc.dtype)

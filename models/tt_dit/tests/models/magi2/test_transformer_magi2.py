@@ -497,6 +497,31 @@ def test_split_embed_post(mesh_device):
 
 @GALAXY
 @pytest.mark.timeout(900)
+def test_ag_matmul_chunks(mesh_device):
+    """MeshLayout.rows_full_mm's fused all-gather matmul on fixed row chunks (ag_chunk_rows) vs on all rows: the qkv
+    linear's output on the row-split residual's rows, logged (bit-identical fraction) and close."""
+    gen = torch.Generator().manual_seed(79)
+    layout = mesh_layout(mesh_device)
+    lin = lm.MagiLinear(tm.HIDDEN, 3 * tm.HIDDEN, layout=layout, mode="col", segments=[tm.HIDDEN] * 3)
+    lin.load_torch_state_dict({"weight": torch.randn(3 * tm.HIDDEN, tm.HIDDEN, generator=gen) * 0.02})
+    rows = 8704  # a CFG pair's rows per SP device past BIG_ROWS
+    xn = tensor.from_torch(torch.randn(layout.tp, 1, layout.sp * rows // layout.tp, tm.HIDDEN, generator=gen),
+                           device=mesh_device, dtype=ttnn.bfloat16,
+                           mesh_axes=[layout.tp_axis, None, layout.sp_axis, None])  # fmt: skip
+    outs = []
+    for c in (0, 2048):
+        layout.ag_chunk_rows = c
+        xc = layout.rows_full_mm(xn, lin)
+        y = lin(xc)
+        outs.append(tensor.to_torch(y, mesh_axes=[layout.tp_axis, None, layout.sp_axis, None]).float())
+    layout.ag_chunk_rows = 0
+    a, b = outs
+    logger.info(f"AG CHUNKS bit-identical {(a == b).float().mean().item():.6f}, max |diff| {(a - b).abs().max():.3g}")
+    assert_quality(a, b, **BF16)
+
+
+@GALAXY
+@pytest.mark.timeout(900)
 def test_preview_adapters(mesh_device):
     P, _ = shim.load()
     gen = torch.Generator().manual_seed(50)
