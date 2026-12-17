@@ -77,3 +77,17 @@
 - Final hand-off also says: the box-hours tally of 12-16 counts job 305 twice (392 s and 390 s), not edited by me;
   for order 7046 I changed only the due time (01:30 PST, behind task 2055).
 - Next: when the chain ends, read_diag.py, judge by the reading rules above, then (a) or (c) of the bounds.
+
+## FINAL (22:55 PST 2026-12-16): MISS, lever closed, nothing landed, no further job
+- Diagnostic job 310 (blx04 broker, 22:27:46-22:31:29 PST, exit 0, 250 s booked) named the cause: the learned upscaler's
+  output goes out of range on the one-forward estimate (input abs max about 10, output up to 185.62 at latent frame 8 on
+  s42, 191.72 on s41). Stage 1 sane; S and S2 byte-equal (deterministic); D s42 byte-equal to job 302's.
+- Bicubic hand-off (SB) renders clean (0 bad frames on s42 and s44), about 1.6 s under dense single clip (15.30 ->
+  13.69-13.70 s, not clean, load 21-28). Background (t990/bgstab.py) against dense from the same noise: s42 0.721,
+  **s44 1.257** against 1.10 -> miss. A re-pair would reproduce s44 byte for byte, so none was sent (bound (b)).
+- No gate fix was written, no 10-at-once job, no first + last, no VBench, no voice rows on the bicubic clips.
+- Records: tt-project/t2049/RESULT.md, t2046/FLASH-GAP.md, t2050/EXACT-CUTS.md at 4980cfb251e2 (fasth3-opt);
+  table copy /home/smarton/fasth3/private/flash-small-first/TABLE.md; reads in /home/smarton/fasth3/data/t2049/read
+  (diag.txt, bgstab-sb.jsonl, sb-quick.txt).
+- Branch stays local (no_push). Code b1ae88c7d595 + tests fe6eb6c56007 are unlanded.
+- Nothing is left to do on this task. Reopening (trilinear hand-off, another size) is the coordinator's call.
