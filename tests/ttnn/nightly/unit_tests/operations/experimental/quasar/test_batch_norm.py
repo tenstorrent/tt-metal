@@ -99,7 +99,7 @@ def test_quasar_batch_norm_work_split(device, shape, affine):
 def test_quasar_batch_norm_dest_width(device, monkeypatch, affine, fp32_dest_acc_en):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
-    monkeypatch.setenv("TTNN_QSR_BATCHNORM_THREADS", "1,1,1")
+    monkeypatch.setenv("TTNN_QSR_BATCH_NORM_THREADS", "1,1,1")
     torch.manual_seed(0)
     grid = device.compute_with_storage_grid_size()
     config = ttnn.init_device_compute_kernel_config(
