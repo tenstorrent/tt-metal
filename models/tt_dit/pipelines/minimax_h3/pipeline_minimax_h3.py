@@ -4677,14 +4677,19 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             transformer.set_sol_request(None)
         else:
             transformer.set_sol_request(
-                sol, tau=schedule.tau, dense_layers=schedule.dense_layers, pooled=schedule.pooled
+                sol,
+                tau=schedule.tau,
+                dense_layers=schedule.dense_layers,
+                pooled=schedule.pooled,
+                dense_blocks=schedule.dense_blocks,
             )
         if (sol, schedule) != (self._sol_key, self._sol_schedule):
             self._log(
                 "attention: dense ring"
                 if sol is None
                 else f"attention: Sol-Attn (tau {schedule.tau}, dense steps {schedule.dense_steps}, dense layers "
-                f"{schedule.dense_layers}, {sol[0]} rows/device, logical {sol[1]}, sink {sol[2]}"
+                f"{schedule.dense_layers}{f', dense blocks {schedule.dense_blocks}' if schedule.dense_blocks else ''}, "
+                f"{sol[0]} rows/device, logical {sol[1]}, sink {sol[2]}"
                 f"{'' if schedule.pooled else ', no pooled term'})"
             )
         self._sol_key, self._sol_schedule = sol, schedule

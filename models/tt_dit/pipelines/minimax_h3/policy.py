@@ -68,8 +68,8 @@ MINIMAX_H3_MAX_NUM_FRAMES = get_num_frames(MINIMAX_H3_DURATIONS_S[-1])
 
 @dataclass(frozen=True)
 class SolSchedule:
-    """Where one generation's ring attention runs Sol-Attn: the first `dense_steps` denoise steps and the first
-    `dense_layers` blocks stay dense, the rest route with threshold `tau`. `sinks` keeps the prefix in front of the
+    """Where one generation's ring attention runs Sol-Attn: the first `dense_steps` denoise steps, the first
+    `dense_layers` blocks and the blocks `dense_blocks` names stay dense, the rest route with threshold `tau`. `sinks` keeps the prefix in front of the
     target video (text, condition and audio rows) exact for every query; without it only the routing rule decides.
     A clip of more than `max_frames` frames runs every step dense.
     `pooled` folds the blocks a query does not keep into its softmax through their mean K/V (Sol's pooled term);
@@ -82,6 +82,7 @@ class SolSchedule:
     sinks: bool = True
     max_frames: int | None = None
     pooled: bool = True
+    dense_blocks: tuple[int, ...] = ()
 
     def is_dense_step(self, step: int) -> bool:
         return step < self.dense_steps
@@ -379,14 +380,31 @@ def sol_sparse_steps(env: Mapping[str, str]) -> range | None:
     return range(int(first) - 1, int(last))
 
 
+#: `H3_SOL_DENSE_BLOCKS=<i>,<i>,...` names blocks that stay dense on every forward, beside the first
+#: `H3_SOL_DENSE_LAYERS`: indices from 0 over the blocks the loaded transformer runs (HyperFlow-Flash, built without
+#: one block, runs 49). The engine's reference names its dense layers the same way (`vsa_dense_layers`). It is a field
+#: of the schedule, so a worker that changes it recaptures. Unset or empty changes nothing; any other value is refused.
+SOL_DENSE_BLOCKS_ENV = "H3_SOL_DENSE_BLOCKS"
+
+
+def sol_dense_blocks(env: Mapping[str, str], default: tuple[int, ...] = ()) -> tuple[int, ...]:
+    """The blocks `H3_SOL_DENSE_BLOCKS` keeps dense. `default`: unset or empty."""
+    value = env.get(SOL_DENSE_BLOCKS_ENV)
+    if not value:
+        return default
+    if not all(index.isdecimal() for index in value.split(",")):
+        raise ValueError(f"{SOL_DENSE_BLOCKS_ENV}={value!r}: expected block indices from 0, such as 0,1,47,48")
+    return tuple(sorted({int(index) for index in value.split(",")}))
+
+
 def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_on: bool = True) -> SolSchedule | None:
     """The Sol-Attn schedule `env` asks for, or None for dense ring attention.
 
     `H3_SOL_ATTN=1` turns it on for every clip length and any other value is the off switch; unset, it is on only for
     a pipeline whose `preset` is in `SOL_DEFAULT_ON` (and only with `default_on`), up to that entry's clip length.
     The schedule is the `SOL_PRESETS` entry of `preset`, the model the pipeline reads from its files; `H3_SOL_TAU`,
-    `H3_SOL_DENSE_STEPS` and `H3_SOL_DENSE_LAYERS` (0: Sol-Attn on every block) override their field and
-    `H3_SOL_POOLED=0` drops the pooled term.
+    `H3_SOL_DENSE_STEPS`, `H3_SOL_DENSE_LAYERS` (0: Sol-Attn on every block) and `H3_SOL_DENSE_BLOCKS` override their
+    field and `H3_SOL_POOLED=0` drops the pooled term.
     """
     by_default = default_on and "H3_SOL_ATTN" not in env and preset in SOL_DEFAULT_ON
     if not by_default and env.get("H3_SOL_ATTN") != "1":
@@ -399,6 +417,7 @@ def sol_schedule(env: Mapping[str, str], preset: str | None = None, *, default_o
         dense_layers=int(env.get("H3_SOL_DENSE_LAYERS", base.dense_layers)),
         max_frames=SOL_DEFAULT_ON[preset] if by_default else None,
         pooled=env["H3_SOL_POOLED"] != "0" if "H3_SOL_POOLED" in env else base.pooled,
+        dense_blocks=sol_dense_blocks(env, base.dense_blocks),
     )
 
 

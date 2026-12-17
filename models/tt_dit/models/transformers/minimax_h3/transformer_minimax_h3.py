@@ -965,19 +965,27 @@ class MiniMaxH3Transformer3DModel(Module):
             ttnn.deallocate(temb)
 
     def set_sol_request(
-        self, request: tuple[int, int, int] | None, *, tau: float = 1.0, dense_layers: int = 0, pooled: bool = True
+        self,
+        request: tuple[int, int, int] | None,
+        *,
+        tau: float = 1.0,
+        dense_layers: int = 0,
+        pooled: bool = True,
+        dense_blocks: tuple[int, ...] = (),
     ) -> None:
         """Run the blocks' ring attention through Sol-Attn for this request shape, or (None) dense again.
 
-        The first `dense_layers` blocks stay dense. See `MiniMaxH3Attention.set_sol_request`. A new packed length or
-        sink moves the shared route constants in place, so captured `block_stack` traces stay valid; the caller
-        releases them only when tau, `dense_layers` or `pooled` changes.
+        The first `dense_layers` blocks and the blocks `dense_blocks` indexes stay dense. See
+        `MiniMaxH3Attention.set_sol_request`. A new packed length or sink moves the shared route constants in place,
+        so captured `block_stack` traces stay valid; the caller releases them only when tau, `dense_layers`,
+        `dense_blocks` or `pooled` changes.
         """
+        if dense_blocks and max(dense_blocks) >= len(self.transformer_blocks):
+            raise ValueError(f"dense blocks {dense_blocks}: this transformer runs {len(self.transformer_blocks)}")
         constants = None if request is None else self._sol_route_constants(request)
         for index, block in enumerate(self.transformer_blocks):
-            block.attn.set_sol_request(
-                None if index < dense_layers else request, tau=tau, constants=constants, pooled=pooled
-            )
+            dense = index < dense_layers or index in dense_blocks
+            block.attn.set_sol_request(None if dense else request, tau=tau, constants=constants, pooled=pooled)
 
     def _sol_route_constants(self, request: tuple[int, int, int]) -> SolRouteConstants | None:
         """The route constants every block shares for this padded length, set to the request."""
