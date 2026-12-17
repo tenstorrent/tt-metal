@@ -9658,7 +9658,7 @@ open (§4 NWT-3b).
 | DELIVER, NIU_Q, HOP (il_req) | 14, 20, 9 | S (ttsim, RTL-level) | noc_perf.h | A / B only |
 | IL_SKEW | 740 | H | first-stamp spread 267265 / 267045 | fluid path only |
 | IL_DT, IL_T_REF, IL_NPH, DOOR_HOL_N, KRESP_SAMPLES / PASSES, KRESP_F_STEP | numerics | M | | |
-| CH_SHARED_BCLK | 34.8 | F | median of 26 placement-blind configs (w2_rd1d) | open: strip_hol_cyc's piece time on a shared response link (the link's flits, as il_load does) |
+| CH_SHARED_BCLK | 34.8 | F | median of 26 placement-blind configs (w2_rd1d) | removed (FIT2): the piece takes max(bytes at the channel, flits x the doors sharing its busiest response link) (D) |
 | DOOR_REF_BCLK, AXI_BURST | 47, 8192 | D / S | CH_GBPS / 1.35; the GDDR burst | |
 | CH_MED (cost1d) | 34.0-42.05 B/clk by request size | F | MEAS_dm s2 run A medians, placement-blind | open: still prices tt_cfg, L1, the sub-device il read (sub84, FIT-3; its busiest response link binds there) and 1D_ILQ=0 |
 
@@ -9670,16 +9670,16 @@ open (§4 NWT-3b).
 | L_PAGE_DRAM | 0.43 us | H | MEAS_dm s4 / s10.6 lone page | a time in us, not cycles |
 | L_PAGE_L1 | 0.37 us | F | intercept of 500 + 34 x pages (MEAS_dm s10D) | open: lat_read's pieces at the page's hops (as fence_cyc) |
 | C_PG_L1, C_PG_L1_TT, C_ISS0_BLK, C_ISS1_BLK, C_ISS1_REQ, C_LOOP0 | 34, 44.7, 106, 270, 30, 200 | K (stamped) | N14, W4d2, MEAS_dm s10B / s16 | the s10B stamps include 20-40 cycles of zone cost each |
-| CH_PG_GBPS | 54.5 | F | MEAS_dm s2 run A median channel | open: the in0 page read through the door model (door_read_floor at 2 KB, the busiest door) |
+| CH_PG_GBPS | 54.5 | F | MEAS_dm s2 run A median channel | replaced (FIT2): noc::CH_GBPS x REQ_EFF(2 KB) 0.99 = 62.7 (D; the door floor binds only below 576 B); ccl_model's dram_bw copy is GCL2's |
 | L_RD_IN1 | 0.32 us | F | MEAS_dm s2 run B intercept | open: lat_read + the block's last request's service |
 | C_REQ_IN1 | 66 | F | W4d in situ (fallback only: never read while IN1_CH_SHARE is on) | removed (FIT2) |
-| C_REQ1_ALONE | 52.8 | F | W8 in situ ((I1_RD + I1_BAR - L) / 64) | open: the door's per-read time at the strip request size + the reader's issue |
-| RD1_GBPS | 30 GB/s | F | MEAS_dm s2B / s10C in situ | open: the reader's own issue chain (C_ISS) and round trip, as IL0's reader chain |
+| C_REQ1_ALONE | 52.8 | F | W8 in situ ((I1_RD + I1_BAR - L) / 64) | cost1d's lower bound: C_ISS1_REQ (K, FIT2). cost2d's copy (in1_req_us, the 2D strips) open: W32B / R2D |
+| RD1_GBPS | 30 GB/s | F | MEAS_dm s2B / s10C in situ | removed (FIT2): the reader's issue chain C_ISS1_BLK + requests x C_ISS1_REQ (K) |
 | CH0_GBPS, REQ_A_NS | 65.6, 5 ns | H / F | MEAS_dm s2B; s2A affine intercept | REQ_A_NS removed (FIT2): a request holds its bank max(bytes / CH0_GBPS, door_read_floor / F_MAX) (door_req_ns, D) |
 | H_WRONG, MC_WRONG_H | 27 | D | torus ring 16 + 11; MEAS_dm s3 | |
 | Q_RD | 48 | F | MEAS_dm s10A | the derivation exists behind 2D_QPATH=1 (PRVB), held: its moves fail on QB2 / Galaxy through rd1_own's serial chain at C_REQ1_ALONE (§2.49, §4 R2D-3) |
 | MC_RESP_SLOW | 1.0 | H (neutral) | MEAS_dm s10B | |
-| MC_2S (1D) | 160 | F | MEAS_dm s10B ratio form | open: the receivers' NIU port shared by the multicast and the strip stream (the port's flits, a link load) |
+| MC_2S (1D) | 160 | F | MEAS_dm s10B ratio form | replaced (FIT2): the receiver-port law 0.5 x 256 x min(1, B1 / B0) per 16 KB packet, n >= 2 (H law, D overlap; see FIT2 piece 2) |
 | MC_RX_S (2D) | 0.13 | F | median in-situ ratio (W4 zones) | open: the same NIU-port mechanism (R2D's; takes FIT2's form for MC_2S, §2.49) |
 | MC_COL_A, MC_COL_PKT, MC_COL_RX | 265, 270, 18 | K / H / F | W5, NOC-21, W4d | MC_COL_RX: as MC_RX_S |
 | C1_BCLK, C1_BCLK_8 | 180, 164 B/clk | F | MEAS_dm s5 lumped cap of the column-0 NoC1 readers | open: their busiest link / door at the readers' placement |
@@ -9977,6 +9977,39 @@ below 576 B). CH_GBPS: one copy (noc::CH_GBPS 63.3; BANDS and call_path had 63.4
 merged FIT2b + FIT2c tree b25a6bc6e0e): 0 picks move of 830; 118 + 178 prices move, all BANDS / ROWS by the 63.4 -> 63.3
 channel (+0.16 %); 551-config accuracy stamped -0.0080 / 0.0670 -> -0.0076 / 0.0668, solved +0.0044 / 0.0569 ->
 +0.0048 / 0.0568. No device cell (no pick moves).
+
+**FIT2 piece 2 (2026-12-17): the 1D strip read's fitted rates.**
+- **MC_2S 160 (F) -> the receiver-port law.** A multicast whose receivers also take a link-shared read-response stream
+  lands its data at S = 1 + 0.5 f of its unloaded time, f the share of its time during which a response packet
+  interleaves at the receiver's NIU (N6-N8: probes P5h / P5i, 1.43-1.53 at full overlap for 2-4 contended flows, 4-16 KB
+  packets; any single uncontended flow 1.00; posted and non-posted alike; the trigger is two flows' packets interleaved on
+  one link). In the 1D price the in0 multicast's extra per 16 KB packet is 0.5 x 256 x f with f = min(1, B1 / B0) (the
+  block's strip bytes against the multicast's, both landing on the receivers' port in the same block) whenever two or
+  more readers share the doors' response links (n >= 2); the old n / nbox scaling had no mechanism (the slowest
+  receiver gates a linked multicast). MEAS_dm s10B's +150 per 16 KB (418-459 vs 268-305) at full overlap vs the law's
+  +128. Class: the 0.5 is a measured law from isolated probes (H), f is derived (D). N8 found the law over-prices
+  BANDS' resident multicasts in situ (+7 % measured vs +20 %): there the response bursts are door-paced; the 1D strip
+  stream is continuous, as in the probes. For R2D (MC_RX_S / MC_COL_RX, 2D): the same law, f = the in1 column
+  multicast's (or the strip stream's) duty over the in0 multicast's time at the receivers.
+- **CH_PG_GBPS 54.5 (F, cost1d and cost2d) -> 62.7 = noc::CH_GBPS x REQ_EFF(2 KB) (D):** a 2 KB page holds its channel
+  for its bytes (PRV-10's floor binds only below 576 B; REQ_EFF's 0.99 at 2 KB, MEAS_dm s10.6). ccl_model.cpp's
+  dram_bw() copy (8 x 54.5) is GCL2's file: forwarded.
+- **RD1_GBPS 30 (F) -> the reader's issue chain** C_ISS1_BLK + requests x C_ISS1_REQ (K), beside its response link and
+  its requests x the request time.
+- **CH_SHARED_BCLK 34.8 (F) -> strip_hol_cyc's piece time from its mechanism:** the larger of the piece's bytes at the
+  channel (noc::ch_bclk at F_MAX; the N10 waits are cycles at the reference clock) and its flits x s, s the most doors
+  whose NoC0 responses cross one link of this door's routes (per-packet round robin).
+- **C_REQ1_ALONE (cost1d's lower bound) -> C_ISS1_REQ** (K): a bound on any request time. cost2d's copy (in1_req_us,
+  the 2D strip request) stays for W32B / R2D.
+Offline (against piece 1): picks move 2 of 332 and 6 of 498; prices 20 + 30.
+- QB2 sub84_m32 in place: pcn 4 ibw 16 -> ibw 8 (16.219 -> 16.215; CH_PG_GBPS: the activation pages' share of the
+  door). Measured before (286847 / 288011): ibw 8 17.21 < ibw 16 17.56 / 17.55: the move is toward the faster config.
+- sub86o_m32 prep, Galaxy and QB2 d1-d3: pcn 2 ibw 8 Near in0 tt -> blind in0 amm (12.19 -> 12.00, 12.26 / 12.12 /
+  12.12 -> 12.00): RD1_GBPS and CH_SHARED_BCLK both capped the Near candidate's reader; to measure.
+- QB2 q27_qkvg_p2k prep d1-d3: a 2D split (264.535 -> 264.495, 0.015 %): a tie; to measure.
+551-config accuracy: stamped -0.0076 / 0.0668 -> -0.0077 / 0.0669, solved +0.0048 / 0.0568 -> +0.0046 / 0.0569: the
+law lowers the 1D in0 multicast where the records are already under-priced (il_q27 m128 2 / 16, t5120 m128, q27_inproj
+p128 4 / 8: DBK-1 / C7's missing per-block mechanism); MC_2S at 160 was absorbing part of that miss.
 
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 

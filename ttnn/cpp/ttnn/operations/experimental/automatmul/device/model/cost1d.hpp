@@ -52,10 +52,8 @@ inline int64_t mt_min(const WeightLayout& w) { return w.il ? 1 : MT_MIN; }
 inline int64_t mt_min(const WeightLayout& w, bool no_bands) { return (w.il || no_bands || w.subdev) ? 1 : MT_MIN; }
 // the CBs' L1 budget per core (as the 2D default; the caller's cb_room lowers it): a software choice (DESIGN §2.5)
 inline constexpr uint32_t L1_CB_BUDGET = 1400 * 1024;
-// CH_SHARED_BCLK: B per AICLK cycle of a channel whose responses share a physical link with another's. FITTED: the
-// median (28-42) of 26 placement-blind / near configurations (w2_rd1d, NOC-27 ~32; register class COMP). Since N14 only
-// strip_hol_cyc's piece time reads it (DESIGN §2.18 N14 "Landed together").
-inline constexpr double CH_SHARED_BCLK = 34.8;
+// (FIT2, DESIGN §2.48: CH_SHARED_BCLK 34.8, FITTED, removed: strip_hol_cyc's piece time is now its channel bytes or
+// its flits on its busiest shared response link.)
 // tt-metal's in0 sender, cycles per L1 page (TensorAccessor divide over 110 L1 banks). Measured: N14 stamps on p04t03
 // (lmh_odd M=256 L1 tt: 3.31 k = L_PAGE_L1 + 64 x 44.7), DESIGN §2.18 N14
 inline constexpr double C_PG_L1_TT = 44.7;

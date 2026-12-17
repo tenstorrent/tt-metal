@@ -77,15 +77,18 @@ constexpr double F_MAX = 1.35;  // GHz: the AICLK cap (= clk::F_MAX). Spec: CAT 
 // L_PAGE_DRAM: first response of a lone 2 KB DRAM page, us (the in0 block's latency L0). Measured: DM s4 (576-625
 // cycles), s10.6 (MECH). L_PAGE_L1: first response + barrier of an L1 page block, us (the 500-cycle intercept of
 // 500 + 34 x pages). FITTED: DM s10D intercept (COMP). C_PG_L1: the amm sender's L1 page issue loop, cycles per page.
-// Measured: DM s10D (MECH). CH_PG_GBPS: in0 bank-balance cap per channel (8 x 54.5 x balance). FITTED: DM s2 run A,
-// median channel of placement-blind readers (COMP). DESIGN §2.0, §2.18 N14
-constexpr double L_PAGE_DRAM = 0.43, L_PAGE_L1 = 0.37, C_PG_L1 = 34.0, CH_PG_GBPS = 54.5;
+// Measured: DM s10D (MECH). CH_PG_GBPS: in0 bank-balance cap per channel (8 x CH_PG_GBPS x balance): a 2 KB page's
+// channel rate, noc::CH_GBPS x REQ_EFF's 2 KB point 0.99 (D; FIT2, DESIGN §2.48: was 54.5, FITTED: DM s2 run A's median
+// channel of placement-blind readers). DESIGN §2.0, §2.18 N14
+constexpr double L_PAGE_DRAM = 0.43, L_PAGE_L1 = 0.37, C_PG_L1 = 34.0, CH_PG_GBPS = noc::CH_GBPS * 0.99;
 // L_RD_IN1: first response + barrier of a strip block, us (L1 below). FITTED: DM s2 run B intercept, 328-482 cycles
 // (COMP). (FIT2, DESIGN §2.48: C_REQ_IN1 66, a strip request under the in0 burst, FITTED in situ, removed: it was only
 // the fallback when no request time is passed, and NOC1D / IN1_CH_SHARE always pass cost2d's in1_req_us.) C_REQ1_ALONE: a strip
-// request with no in0 DRAM stream, cycles (lower_bound's request time). FITTED: W8 job 221532 (COMP). RD1_GBPS: the
-// per-reader strip cap (a core's block bytes / 30 GB/s). FITTED: DM s2B / s10C in situ, 20-24 B/clk (COMP)
-constexpr double L_RD_IN1 = 0.32, C_REQ1_ALONE = 52.8, RD1_GBPS = 30.0;
+// request with no in0 DRAM stream, cycles: FITTED (W8 job 221532), no longer read here (FIT2, DESIGN §2.48: the lower
+// bound takes the reader's issue per request, C_ISS1_REQ (K); cost2d keeps its own copy in in1_req_us). RD1_GBPS 30
+// GB/s, the per-reader strip cap (FITTED in situ, DM s2B / s10C) removed by FIT2: a reader's own floor is its issue
+// chain per block, C_ISS1_BLK + requests x C_ISS1_REQ (K, MEAS_dm s10B), beside its response link and its requests
+constexpr double L_RD_IN1 = 0.32;
 constexpr double LINK_B_CLK = noc::LINK_B;  // B per AICLK cycle on one NoC link (64: one flit per cycle). Spec: NOC-1
 // H_WRONG: hops a multicast reserves from the wrong corner: the whole 17 x 12 ring, 16 + 11. Derived: NoC geometry;
 // measured DM s3 (705-714 cycles per 16 KB). Used when the sender is not at the box's SE corner
@@ -97,10 +100,9 @@ constexpr double H_WRONG = 27;
 // C_ISS1_BLK / C_ISS1_REQ: strip reader RISC cycles per block / per request. Measured: DM s10B zones, which include
 // ~20-40 cycles of zone overhead each (register note 8)
 constexpr double Q_RD = 48, MC_RESP_SLOW = 1.0, C_ISS0_BLK = 106.0, C_ISS1_BLK = 270.0, C_ISS1_REQ = 30.0;
-// MC_2S: extra cycles per 16 KB of in0 multicast while the receivers also take their strip stream (their NIU port is
-// shared): x2s = MC_2S x min(1, B1 / B0) x min(1, n / nbox). FITTED: DM s10B (418-459 vs 268-305), s4; the scaling is
-// the register's COMP form (p04t03 attn_70b profile 383 vs 391). 2D replaced it (MC_RX_S, DESIGN §2.4); 1D keeps it
-constexpr double MC_2S = 160.0;
+// (FIT2, DESIGN §2.48: MC_2S 160, FITTED, replaced by the receiver-port law where the in0 multicast is priced: 0.5 x a
+// packet's 256 data cycles x the strip stream's overlap. MEAS_dm s10B's 418-459 vs 268-305 per 16 KB is +150 at full
+// overlap; the law gives +128.)
 // IN0_OWNSLOT: the sender's in0 slots are freed by its own core's compute (it does not wait for the others). Measured:
 // DM s12. IN1_CH_SHARE: the strip request = C_REQ1_ALONE + the in0 page's mean residual service (cost2d in1_req_us),
 // W11. Both are model switches at their defaults
@@ -699,7 +701,7 @@ double land_end(double t0, double work, double slow, const std::vector<std::pair
 }  // namespace
 
 // One strip block (us): core = max(busiest core's bytes / LINK_B (its response link), its requests x the request time,
-// its bytes / RD1_GBPS (FITTED per-reader cap, see C)); ch = ch_time_us (or, for an L1 weight, the L1 banks' service
+// its issue chain (FIT2: C_ISS1_BLK + requests x C_ISS1_REQ, replacing RD1_GBPS)); ch = ch_time_us (or, for an L1 weight, the L1 banks' service
 // and the busiest response link). The caller maxes core (+ L_RD_IN1) and ch: both bound the same block
 std::tuple<double, double, int64_t> in1_block_us(
     const Cfg& cfg, int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, double f,
@@ -713,7 +715,7 @@ std::tuple<double, double, int64_t> in1_block_us(
                                     l1_serve_us(cfg, Nt, ibw, w_tb, f), l1_resp_link_us(cfg, Nt, ibw, w_tb, f)});
         return {core, ch, s.nreq_max};
     }
-    const double per = double(s.link) / (C::RD1_GBPS * 1e3);
+    const double per = (C::C_ISS1_BLK + double(s.nreq_max) * C::C_ISS1_REQ) / fk;  // FIT2: the reader's issue chain
     const double req = req_us.value();
     const double core = std::max({double(s.link) / (C::LINK_B_CLK * fk), double(s.nreq_max) * req, per});
     const double ch = ch_time_us(cfg, ibw, w_tb, segs, s.rsz, s.occ, f, act_b, lb);
@@ -936,7 +938,7 @@ uint32_t strip_vcmap() {
 }
 
 // Request head-of-line wait (cycles per K block) of the slowest strip reader on its path under strip_vcs
-// (noc::hol_waits, N9 / N10: outstanding = ibw per flow, the piece time at CH_SHARED_BCLK, merge = true). 0 on every
+// (noc::hol_waits, N9 / N10: outstanding = ibw per flow, the piece time below, merge = true). 0 on every
 // measured shape under bank & 3. DESIGN §2.18 N10 "Priced"; the clock is not an input (N15)
 double strip_hol_cyc(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
                      int64_t ibw) {
@@ -965,10 +967,33 @@ double strip_hol_cyc(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, cons
                     out.push_back(double(ibw));
                     core_of.push_back(i);
                     auto it = piece.find(d);
-                    const double v = double((hi - lo) * w_tb) / CH_SHARED_BCLK;
+                    const double v = double((hi - lo) * w_tb);  // the piece's bytes (its time: below)
                     piece[d] = std::max(it != piece.end() ? it->second : 0.0, v);
                 }
             }
+        }
+        // FIT2 (DESIGN §2.48, replaces CH_SHARED_BCLK 34.8, FITTED): a door's piece takes the larger of its bytes at the
+        // GDDR channel (noc::ch_bclk at F_MAX: the N10 waits are in cycles at the reference clock) and its response's
+        // flits on the busiest response link of its flows, shared by s doors' pieces (s = the most doors whose NoC0
+        // responses cross one link of this door's routes; per-packet round robin, one packet of each in turn)
+        std::map<noc::Link, std::set<XY>> lk_doors;
+        for (const auto& [rd, d] : flows) {
+            for (const auto& l : noc::route(0, d, rd)) {
+                if (l.kind == noc::Link::Hop) {
+                    lk_doors[l].insert(d);
+                }
+            }
+        }
+        std::map<XY, int> share;
+        for (const auto& [rd, d] : flows) {
+            for (const auto& l : noc::route(0, d, rd)) {
+                if (l.kind == noc::Link::Hop) {
+                    share[d] = std::max(share[d], int(lk_doors[l].size()));
+                }
+            }
+        }
+        for (auto& [d, by] : piece) {
+            by = std::max(by / noc::ch_bclk(C::F_MAX), double(noc::flits(by)) * double(std::max(1, share[d])));
         }
         const auto hw = noc::hol_waits(0, flows, vcs, out, piece, noc::REQ_DOOR_ACC, false, true);
         std::map<size_t, double> per_core;
@@ -2535,7 +2560,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     double r0, L0;
     if (din) {
         // the sender's page rate: its issue loop (one page per in0_page_cyc cycles), capped by the 8 channels at
-        // CH_PG_GBPS x the block's bank balance (FITTED cap, see C)
+        // CH_PG_GBPS x the block's bank balance (see C)
         const double bal = c2::in0_bank_balance(Mt, Kt, ibw, nb);
         // KRN RD1_SPLIT: the in0 sender reads on NoC1: a page in rd1_pieces(atb) <= 1 KiB commands (issue each, the
         // channel at the smaller request's efficiency)
@@ -2553,7 +2578,12 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double H = ded ? double(span_hops(gx, gy) + 1) : (cfg.corner ? double(span_hops(gx, gy)) : C::H_WRONG);
     const int64_t nmc = ded ? nbox : nbox - 1, nrx = ded ? n : n - 1;
     const int64_t B1 = ibw * pcn * w_tb;
-    const double x2s = C::MC_2S * std::min(1.0, double(B1) / double(B0)) * std::min(1.0, double(n) / double(nbox));
+    // FIT2 (DESIGN §2.48): the receiver-port law (N6-N8 probes P5h / P5i: a multicast whose receivers take a
+    // link-shared read-response stream lands at S = 1 + 0.5 f of its data time, f the share of its time the stream's
+    // packets interleave; 1.43-1.53 at full overlap, single uncontended flows 1.00): per 16 KB packet 0.5 x its 256 data
+    // flit cycles x f, f = min(1, B1 / B0) (the block's strip bytes against the multicast's, both landing at one port),
+    // when two or more readers share the doors' response links (n >= 2)
+    const double x2s = n >= 2 ? 0.5 * (16384.0 / C::LINK_B_CLK) * std::min(1.0, double(B1) / double(B0)) : 0.0;
     // multicast into the box's nbox - 1 receivers, and the flag after it (cost2d mcast_us / flag_us: NoC link and
     // path-reservation terms, DESIGN §2.4 / §2.18)
     const double mc0 = c2::mcast_us(double(B0), nmc, H, f, x2s);
@@ -3502,7 +3532,7 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
     s0 = std::max(s0, double(nb) * mc0);
     std::optional<double> req;
     if (NOC1D && C::IN1_CH_SHARE) {  // the request alone (no in0 residual): a lower bound on in1_req_us
-        req = C::C_REQ1_ALONE / (f * 1e3);
+        req = C::C_ISS1_REQ / (f * 1e3);  // FIT2: the reader's issue per request (K), a bound on any request time
     }
     const auto [rd1c, rd1ch, nr] = in1_block_us(cfg, pcn, n, Nt, ibw, w_tb, segs, f, 0.0, req, true);
     (void)nr;
