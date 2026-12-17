@@ -6,6 +6,9 @@
 
 #include <cstdint>
 #include "llk_defs.h"
+#if defined(TRISC_MATH) || defined(LLK_TRISC_MATH)
+#include "cmath_common.h"  // ckernel::math::src_zero_flag_srcb_fmt
+#endif
 
 // Helper function for _sfpu_binary_power_
 // This function is based on _float32_to_int32_, but expects a positive input, which simplifies the code
@@ -60,23 +63,39 @@ sfpi_inline sfpi::vFloat round_to_dest(sfpi::vFloat result) {
     }
 }
 
-// Round-to-nearest-even variant. A 32-bit or Float16 Dest is left to the store. Invalid asks the
-// compute API to infer the Dest format, so its default cannot silently round a Float16 Dest to BF16.
+// Whether a 16-bit Dest holds BF16 data: Float16_b or a block format sharing its 8-bit exponent.
+constexpr bool is_bf16_dest_format(DataFormat format) {
+    return format == DataFormat::Float16_b || format == DataFormat::Bfp8_b || format == DataFormat::Bfp4_b ||
+           format == DataFormat::Bfp2_b;
+}
+
+// Reads the math thread's cached SrcB format, which is the format the SFPU sees a 16-bit Dest in. Only the math
+// thread tracks it; elsewhere the answer is false. A loop calls this once, before its rows, and runs a body
+// instantiated for Float16_b or Float16.
+inline bool dest_holds_bf16() {
+#if defined(TRISC_MATH) || defined(LLK_TRISC_MATH)
+    return is_bf16_dest_format(static_cast<DataFormat>(ckernel::math::src_zero_flag_srcb_fmt));
+#else
+    return false;
+#endif
+}
+
+// Round-to-nearest-even variant. A 32-bit Dest, or a Float16 one, is left to the store. The compute API's
+// default, Invalid, does not name a format: the op resolves it at runtime with dest_holds_bf16(), once per
+// call, and runs its row loop instantiated with Float16_b or Float16. Its Invalid loop stays in the source
+// after that dispatch's return but never runs.
 template <bool is_fp32_dest_acc_en, DataFormat DEST_16BIT_FORMAT>
 sfpi_inline sfpi::vFloat round_to_dest_rne(sfpi::vFloat result) {
     if constexpr (is_fp32_dest_acc_en) {
         return result;
-    } else if constexpr (DEST_16BIT_FORMAT == DataFormat::Float16_b) {
+    } else if constexpr (is_bf16_dest_format(DEST_16BIT_FORMAT)) {
         return float32_to_bf16_rne(result);
     } else if constexpr (DEST_16BIT_FORMAT == DataFormat::Invalid) {
-        const std::uint32_t format = ckernel::math::src_zero_flag_srcb_fmt;
-        if (
-            format == ckernel::to_underlying(DataFormat::Float16_b) || format == ckernel::to_underlying(DataFormat::Bfp8_b) ||
-            format == ckernel::to_underlying(DataFormat::Bfp4_b) || format == ckernel::to_underlying(DataFormat::Bfp2_b)) {
-            return float32_to_bf16_rne(result);
-        }
         return result;
     } else {
+        static_assert(
+            DEST_16BIT_FORMAT == DataFormat::Float16,
+            "a 16-bit Dest is BF16 (Float16_b, Bfp8_b, Bfp4_b, Bfp2_b) or Float16");
         return result;
     }
 }

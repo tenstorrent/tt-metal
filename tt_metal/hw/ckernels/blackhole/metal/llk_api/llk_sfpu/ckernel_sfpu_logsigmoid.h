@@ -18,12 +18,23 @@ template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = 8,
     bool is_fp32_dest_acc_en = true,
-    DataFormat DEST_16BIT_FORMAT = DataFormat::Float16_b>
+    DataFormat DEST_16BIT_FORMAT = DataFormat::Invalid>
 inline void calculate_logsigmoid(
     const uint dst_index_in0,  // Index for input (x)
     const uint dst_index_in1,  // Index for exp(-x)
     const uint dst_index_out)  // Index for output
 {
+    if constexpr (!is_fp32_dest_acc_en && DEST_16BIT_FORMAT == DataFormat::Invalid) {
+        // Resolve the Dest format once per call, not on every row.
+        if (dest_holds_bf16()) {
+            calculate_logsigmoid<APPROXIMATION_MODE, ITERATIONS, false, DataFormat::Float16_b>(
+                dst_index_in0, dst_index_in1, dst_index_out);
+        } else {
+            calculate_logsigmoid<APPROXIMATION_MODE, ITERATIONS, false, DataFormat::Float16>(
+                dst_index_in0, dst_index_in1, dst_index_out);
+        }
+        return;
+    }
     // The four highest polynomial coefficients, loaded once and kept in the four LRegs the row leaves free
     // (sfpi (through 7.89.0) never lifts a literal out of a loop by itself, so each otherwise costs an SFPLOADI pair
     // per row). LRegs only, no programmable constants: the Blackhole logsigmoid_init is empty, and the fast

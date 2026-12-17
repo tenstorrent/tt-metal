@@ -67,8 +67,17 @@ template <
     bool APPROXIMATION_MODE,
     int ITERATIONS,
     bool is_fp32_dest_acc_en = true,
-    DataFormat DEST_16BIT_FORMAT = DataFormat::Float16_b>
+    DataFormat DEST_16BIT_FORMAT = DataFormat::Invalid>
 inline void calculate_softsign() {
+    if constexpr (!is_fp32_dest_acc_en && DEST_16BIT_FORMAT == DataFormat::Invalid) {
+        // Resolve the Dest format once per call, not on every row.
+        if (dest_holds_bf16()) {
+            calculate_softsign<APPROXIMATION_MODE, ITERATIONS, false, DataFormat::Float16_b>();
+        } else {
+            calculate_softsign<APPROXIMATION_MODE, ITERATIONS, false, DataFormat::Float16>();
+        }
+        return;
+    }
     static_assert(ITERATIONS % 2 == 0, "calculate_softsign processes two rows per iteration");
 #pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS / 2; d++) {

@@ -42,11 +42,17 @@ sfpi_inline void calculate_erfinv_body(sfpi::vFloat x, sfpi::vFloat& p, sfpi::vF
     t = t * u + 0x1.93939cp-1f;
 }
 
-template <
-    bool APPROXIMATION_MODE,
-    bool is_fp32_dest_acc_en = true,
-    DataFormat DEST_16BIT_FORMAT = DataFormat::Float16_b>
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = true, DataFormat DEST_16BIT_FORMAT = DataFormat::Invalid>
 inline void calculate_erfinv() {
+    if constexpr (!is_fp32_dest_acc_en && DEST_16BIT_FORMAT == DataFormat::Invalid) {
+        // Resolve the Dest format once per call, not on every row.
+        if (dest_holds_bf16()) {
+            calculate_erfinv<APPROXIMATION_MODE, false, DataFormat::Float16_b>();
+        } else {
+            calculate_erfinv<APPROXIMATION_MODE, false, DataFormat::Float16>();
+        }
+        return;
+    }
     constexpr int ITERATIONS = 8;
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat p, t, u_plus_7;

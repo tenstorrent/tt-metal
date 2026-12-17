@@ -114,16 +114,23 @@ inline constexpr bool erfc_bf16_whole_tile = true;
 // The ORDER below is deliberate. BH waits in hardware when an instruction needs the result of the one before it.
 // This kernel has long chains of dependent multiply-adds, so independent chains are interleaved to fill those waits.
 // Regrouping the statements keeps the instruction count and the results but adds stall cycles.
-template <
-    int ITERATIONS = 8,
-    bool is_fp32_dest_acc_en = true,
-    DataFormat DEST_16BIT_FORMAT = DataFormat::Float16_b>
+template <int ITERATIONS = 8, bool is_fp32_dest_acc_en = true, DataFormat DEST_16BIT_FORMAT = DataFormat::Invalid>
 inline void calculate_erfc() {
     if constexpr (!is_fp32_dest_acc_en && ITERATIONS == 32) {
         if (bf16_dest_erfc()) {
             calculate_erfc_bf16<ITERATIONS>();
             return;
         }
+    }
+    if constexpr (!is_fp32_dest_acc_en && DEST_16BIT_FORMAT == DataFormat::Invalid) {
+        // Resolve the Dest format once per call, not on every row. With 32 iterations a BF16 Dest
+        // already took the whole-tile kernel above.
+        if (ITERATIONS != 32 && dest_holds_bf16()) {
+            calculate_erfc<ITERATIONS, false, DataFormat::Float16_b>();
+        } else {
+            calculate_erfc<ITERATIONS, false, DataFormat::Float16>();
+        }
+        return;
     }
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x0 = sfpi::dst_reg[0];

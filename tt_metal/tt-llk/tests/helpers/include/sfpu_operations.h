@@ -848,17 +848,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::add1)
     {
-#ifdef ARCH_QUASAR
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_add1, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
-#else
-        SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_add1,
-            (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid),
-            dst_index,
-            vector_mode);
-#endif
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_add1, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::cast_fp32_to_fp16a)
     {
@@ -1314,17 +1304,8 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::softsign)
     {
-#ifdef ARCH_QUASAR
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_softsign, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
-#else
         SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_softsign,
-            (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid),
-            dst_index,
-            vector_mode);
-#endif
+            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_softsign, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::sigmoid)
     {
@@ -1349,17 +1330,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::i0)
     {
-#ifdef ARCH_QUASAR
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_i0, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
-#else
-        SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_i0,
-            (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid),
-            dst_index,
-            vector_mode);
-#endif
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_i0, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid), dst_index, vector_mode);
     }
 #ifdef ARCH_BLACKHOLE
     else if constexpr (OPERATION == SfpuType::quick_gelu)
@@ -1437,46 +1408,16 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::erfinv)
     {
-#ifdef ARCH_QUASAR
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfinv, (APPROX_MODE), dst_index, VectorMode::RC);
-#else
-        SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_erfinv,
-            (APPROX_MODE, DST_ACCUM_MODE, DataFormat::Invalid),
-            dst_index,
-            VectorMode::RC);
-#endif
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfinv, (APPROX_MODE, DST_ACCUM_MODE, DataFormat::Invalid), dst_index, VectorMode::RC);
     }
     else if constexpr (OPERATION == SfpuType::erf)
     {
-#ifdef ARCH_QUASAR
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erf, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE), dst_index, vector_mode);
-#else
         // Match the compute API's default: resolve BF16 versus Float16 Dest at runtime.
-        SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_erf,
-            (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid),
-            dst_index,
-            vector_mode);
-#endif
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erf, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::erfc)
     {
-#ifdef ARCH_QUASAR
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfc, (ITERATIONS, DST_ACCUM_MODE), dst_index, vector_mode);
-#else
-        SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_erfc,
-            (ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid),
-            dst_index,
-            vector_mode);
-#endif
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfc, (ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::expm1)
     {
@@ -1523,17 +1464,8 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::digamma)
     {
-#ifdef ARCH_QUASAR
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_digamma, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
-#else
         SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_digamma,
-            (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid),
-            dst_index,
-            vector_mode);
-#endif
+            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_digamma, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::identity)
     {
@@ -2536,17 +2468,6 @@ void call_binary_sfpu_operation(
         // logsigmoid(x) = -softplus(-x), with x = in0 and exp(-x) = in1 (the compute
         // kernel is expected to supply exp(-x) as the second operand; the test bakes
         // it into the paired stimuli). Init: baseline add1 init + logsigmoid_init.
-#ifdef ARCH_QUASAR
-        SFPU_BINARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_logsigmoid,
-            (APPROXIMATION_MODE, PER_FACE_ITERATIONS),
-            dst_index_in0,
-            dst_index_in1,
-            dst_index_out,
-            vector_mode);
-#else
         SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
@@ -2556,7 +2477,6 @@ void call_binary_sfpu_operation(
             dst_index_in1,
             dst_index_out,
             vector_mode);
-#endif
     }
 #ifdef ARCH_BLACKHOLE
     else if constexpr (BINOP == BinaryOp::SILU_GLU)

@@ -34,12 +34,23 @@ template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = 8,
     bool is_fp32_dest_acc_en = true,
-    DataFormat DEST_16BIT_FORMAT = DataFormat::Float16_b>
+    DataFormat DEST_16BIT_FORMAT = DataFormat::Invalid>
 inline void calculate_logsigmoid(
     const std::uint32_t dst_index_in0,  // Index for input (x)
     const std::uint32_t dst_index_in1,  // Index for exp(-x)
     const std::uint32_t dst_index_out)  // Index for output
 {
+    if constexpr (!is_fp32_dest_acc_en && DEST_16BIT_FORMAT == DataFormat::Invalid) {
+        // Resolve the Dest format once per call, not on every row.
+        if (dest_holds_bf16()) {
+            calculate_logsigmoid<APPROXIMATION_MODE, ITERATIONS, false, DataFormat::Float16_b>(
+                dst_index_in0, dst_index_in1, dst_index_out);
+        } else {
+            calculate_logsigmoid<APPROXIMATION_MODE, ITERATIONS, false, DataFormat::Float16>(
+                dst_index_in0, dst_index_in1, dst_index_out);
+        }
+        return;
+    }
     // d2..d5 stay in the four LRegs the row leaves free: sfpi re-emits a literal's SFPLOADI pair on
     // every row. d0 and d1 stay literals, since one more live value no longer fits in the LRegs.
     const sfpi::vFloat d2 = LOGSIGMOID_D2;

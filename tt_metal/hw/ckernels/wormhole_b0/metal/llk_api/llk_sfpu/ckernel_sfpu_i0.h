@@ -56,8 +56,17 @@ template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = 8,
     bool is_fp32_dest_acc_en = true,
-    DataFormat DEST_16BIT_FORMAT = DataFormat::Float16_b>
+    DataFormat DEST_16BIT_FORMAT = DataFormat::Invalid>
 inline void calculate_i0() {
+    if constexpr (!is_fp32_dest_acc_en && DEST_16BIT_FORMAT == DataFormat::Invalid) {
+        // Resolve the Dest format once per call, not on every row.
+        if (dest_holds_bf16()) {
+            calculate_i0<APPROXIMATION_MODE, ITERATIONS, false, DataFormat::Float16_b>();
+        } else {
+            calculate_i0<APPROXIMATION_MODE, ITERATIONS, false, DataFormat::Float16>();
+        }
+        return;
+    }
     static_assert(ITERATIONS % 2 == 0, "calculate_i0 processes two rows per trip");
     // The paired store's advance: dest += 2 rows through ADDR_MOD_6, restored below.
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2 * SFP_DESTREG_STRIDE}}.set(ADDR_MOD_6);

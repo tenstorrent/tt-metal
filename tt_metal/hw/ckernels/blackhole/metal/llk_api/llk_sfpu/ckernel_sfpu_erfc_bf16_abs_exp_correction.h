@@ -5,6 +5,7 @@
 #include <limits>
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_conversions.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_erfc_bf16_min_max.h"

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import contextlib
 import math
 import re
 import struct
@@ -70,7 +71,7 @@ from helpers.stimuli_generator import (
     calculate_tile_and_face_counts,
     generate_stimuli,
 )
-from helpers.test_config import TestConfig
+from helpers.test_config import BuildMode, TestConfig
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     CLAMP_NEGATIVE,
@@ -330,6 +331,27 @@ def _skip_bh_unless_fp32(formats, dest_acc):
         pytest.skip(reason=reason)
 
 
+def _run_each(*runs):
+    """Call each device run in turn and return their results as a list.
+
+    Under --compile-producer a run builds its ELFs and then skips, which would leave
+    every later run unbuilt for the consumer session. There each later run is still
+    called, to build its ELFs, before the skip is raised.
+    """
+    results = []
+    for index, run in enumerate(runs):
+        try:
+            results.append(run())
+        except pytest.skip.Exception:
+            if TestConfig.BUILD_MODE != BuildMode.PRODUCE:
+                raise
+            for later in runs[index + 1 :]:
+                with contextlib.suppress(pytest.skip.Exception):
+                    later()
+            raise
+    return results
+
+
 def _check_unary_dest_rounding(mathop: MathOperation, dest_format: DataFormat):
     """BF16 Dest gets RNE; Float16 Dest keeps its full 10-bit mantissa."""
     if dest_format == DataFormat.Float16:
@@ -369,13 +391,15 @@ def _check_unary_dest_rounding(mathop: MathOperation, dest_format: DataFormat):
         )
         return result_tensor(result, formats.output_format)
 
-    reference = run(
-        InputOutputFormat(dest_format, DataFormat.Float32),
-        DestAccumulation.Yes,
-    )
-    result = run(
-        InputOutputFormat(dest_format, dest_format),
-        DestAccumulation.No,
+    reference, result = _run_each(
+        lambda: run(
+            InputOutputFormat(dest_format, DataFormat.Float32),
+            DestAccumulation.Yes,
+        ),
+        lambda: run(
+            InputOutputFormat(dest_format, dest_format),
+            DestAccumulation.No,
+        ),
     )
     expected = reference.to(torch_format)
     if dest_format == DataFormat.Float16_b:

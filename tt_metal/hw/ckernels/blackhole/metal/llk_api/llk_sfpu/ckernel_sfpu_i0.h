@@ -30,8 +30,17 @@ template <
     bool APPROXIMATION_MODE,
     int ITERATIONS = 8,
     bool is_fp32_dest_acc_en = true,
-    DataFormat DEST_16BIT_FORMAT = DataFormat::Float16_b>
+    DataFormat DEST_16BIT_FORMAT = DataFormat::Invalid>
 inline void calculate_i0() {
+    if constexpr (!is_fp32_dest_acc_en && DEST_16BIT_FORMAT == DataFormat::Invalid) {
+        // Resolve the Dest format once per call, not on every row.
+        if (dest_holds_bf16()) {
+            calculate_i0<APPROXIMATION_MODE, ITERATIONS, false, DataFormat::Float16_b>();
+        } else {
+            calculate_i0<APPROXIMATION_MODE, ITERATIONS, false, DataFormat::Float16>();
+        }
+        return;
+    }
 #pragma GCC unroll 0
 
     for (int d = 0; d < ITERATIONS; d++) {
