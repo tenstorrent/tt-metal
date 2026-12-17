@@ -1,0 +1,49 @@
+#!/bin/bash
+# Task 2037: bash job2037.sh <budget s> <voice|text>   (the blx04 body, from task 2003's job2003.sh with the names changed)
+# One Flash form, one process, one model load: per arm (the prompt as task 2003 used it, then the same prompt with the
+# silence cue) a warm clip (seed 41, not kept) and seeds 42-44 from the same start noise, the sound kept (drive2037.py).
+# Exit: 0 done, 7 stopped or out of time (send again: it goes on from its done files), 6 failed, 3 file missing, 2 usage.
+set -uo pipefail
+START=$(date +%s); BUDGET=${1:?budget s}; FORM=${2:?form}
+Q=/home/smarton/fasth3/data/t2037; Q3=/home/smarton/fasth3/data/t2003; B=/home/smarton/fasth3/data/builds/91b739f8f40b
+W=$Q/tree-44077ab2fda3; IN=/home/smarton/fasth3/data/flash-voice-authors/in/voice; F=/home/smarton/fasth3/data/flash
+MP=/home/smarton/models/minimax-h3; PYBIN=/home/smarton/fasth3/tt-metal/python_env/bin; KILL="timeout --foreground -k 10"
+DRV=$Q/job/drive2037.py
+{ [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "T2037: budget $BUDGET outside 150..570"; exit 2; }
+case $FORM in
+  voice) TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q3/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T2003_SEEDS=42,43,44 T2003_LEAN=1 T2003_RAW=1" ;;
+  text) TASK=t2va; ARMS=at; FW=6; CACHE=$Q3/dit_cache_fl; extra="T2003_SEEDS=42,43,44 T2003_LEAN=1 T2003_RAW=1" ;;
+  *) echo "T2037: form $FORM unknown"; exit 2 ;;
+esac
+for f in $DRV $Q/job/drive2003.py $Q/job/drive1808.py $W/pytest.ini $W/COMMIT $B/build_Release/lib $IN/first.png $IN/prompt.txt $IN/voice.wav \
+    $PYBIN/python $CACHE/minimax-h3/text_encoder $MP/transformer $F/fl2va_bf16 $F/ref2va_bf16 $Q/unset.inc; do
+  [ -e $f ] || { echo "T2037: missing $f"; exit 3; }
+done
+JOB=${BROKER_JOB_TAG:-${TT_DEVICE_MCP_JOB_TAG:-nojob}}; JOB=${JOB%%-*}
+mkdir -p $Q/cwd $Q/tmp
+source $PYBIN/activate
+source $Q/unset.inc
+export LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B PYTHONDONTWRITEBYTECODE=1 TMPDIR=$Q/tmp HF_HUB_OFFLINE=1
+export MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=60
+export PYTHONPATH=$W:$B/ttnn:$B/tools MINIMAX_H3_MODEL_PATH=$MP TT_DIT_CACHE_DIR=$CACHE
+for kv in $extra; do export "$kv"; done
+export MINIMAX_H3_FLASH_PATH=$F T1808_FLASH=$F T1808_ARMS=$ARMS T1808_TASK=$TASK T1808_IN_VOICE=$IN T1808_IN_PICS=$IN
+export T2003_DIR=$Q/job T2003_FORWARDS=$FW T1808_SHA=$(cut -c1-12 $W/COMMIT) T1808_BUILD=91b739f8f40b
+JDL=$((START + BUDGET - 30)); [ -z "${BROKER_JOB_DEADLINE:-}" ] || [ $((BROKER_JOB_DEADLINE - 30)) -ge $JDL ] || JDL=$((BROKER_JOB_DEADLINE - 30))
+O=$Q/out/$FORM; mkdir -p $O; rm -f $O/stop $O/failed
+export T1808_ROOT=$O T1808_DEADLINE=$JDL
+STOP=0; trap 'STOP=1; touch $O/stop 2>/dev/null' TERM INT
+left=$((JDL - $(date +%s)))
+[ $left -ge 120 ] || { echo "T2037 $FORM: $left s left, nothing started"; exit 7; }
+PYT="$PYBIN/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $DRV -k test_t2037"
+echo "T2037 $FORM: task $TASK arms $ARMS fw $FW tree $T1808_SHA job $JOB $left s load $(cut -d' ' -f1 /proc/loadavg) $(TZ=America/Los_Angeles date '+%H:%M:%S PST')"
+RUNLOG=$O/run-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
+( cd $Q/cwd && exec $KILL $((left + 25)) $PYT --timeout=$((left + 20)) > $RUNLOG 2>&1 ) &
+PID=$!; wait $PID; r=$?
+[ $STOP = 1 ] && { wait $PID; r=$?; }
+echo "T2037 $FORM: pytest rc $r, done=$([ -e $O/done ] && echo yes || echo no), log $RUNLOG"
+grep -n -m 3 -E "Error|FAILED|Traceback|refus" $RUNLOG | cut -c1-300
+grep -e "T1808 ROW" -e "T1808 loaded" -e "T1808 stops" -e "T1808 FAILED" -e "T1808 leaf" -e "T2003" -e "T2037" $RUNLOG | cut -c1-400 | head -n 24
+tail -n 6 $RUNLOG | cut -c1-300
+echo "T2037 end after $(($(date +%s) - START)) s"
+if [ -e $O/done ]; then exit 0; elif [ -e $O/failed ]; then exit 6; else exit 7; fi
