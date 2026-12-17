@@ -12,3 +12,15 @@ Coordinator update 20:14 PST: reply goes on note 780c68b11037966f (both notes); 
 
 Next: read pipeline_minimax_h3_flash.py 482-498, 569-584 and pipeline_minimax_h3.py 4805-4991 at the tip; task 2040's
 branch head (key MINIMAX_H3_LOWRES_SIZE); write FLASH-GAP.md here; send the reply; result.json.
+
+## State 20:30 PST 12-16 (run 8280, after 4 compactions)
+Done: records read (stage split, cuts table, floors), K1 from source (one row: ceiling 0.15 s, unbuilt), small first forward
+on Flash read at ltx-rt 0f426385c2fe: gate flash.py:496-498 (4 forwards + text only); hand-off generic
+(parent `_denoise_lowres` 4884-4991, Flash `_step_endpoints` 579-584); low-res layouts exist for first + last and for
+ref2va voice + anchored pictures (parent 3265-3272, 3395-3413; refused otherwise 4859-4877); per-axis size only on
+task 2040's branch ttp/t2040-erosmax-web-default-the-card-s-0-3-mp-fi (code 8147c9bed5a3, tests d6bd9cd803a3; key
+MINIMAX_H3_LOWRES_SIZE=<width>x<height> px, only with MINIMAX_H3_LOWRES_STEPS; px / VAE ratio per axis, must be smaller
+on both axes and on the patch grid; learned upscaler needs chip_shapes(frames, low, full, mesh) to pass; else one pass
+with a log line). Coordinator update 20:14 PST: reply goes on note 780c68b11037966f, K1 a row only.
+Next: (1) write tt-project/t2046/FLASH-GAP.md, commit; (2) `ttp note --reply 780c68b11037966f` (<4,000 chars,
+`status: done`, ends [Authored by AI]); (3) result.json in $TTP_RUN_DIR with `message`, no_push.
