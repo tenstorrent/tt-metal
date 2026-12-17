@@ -9835,6 +9835,39 @@ rewrite.
   holds to within the stamps; FE_ROUND_CYC stays the stamp (class K) because the line-fill time is documented only as
   a lower bound (>= 8) and issue()'s own ELF needs the FENCE_EARLY=all build. Tools: scratchpad/fit/mockjit.py,
   mockrun.sh (a mock device JIT-builds every kernel of a call, useful for any code-count derivation).
+- **wl1_m32 in place +0.25 % under fence-early: the in0 kernel's code layout, the same cold-fetch mechanism (FIT-1b,
+  evidence offline, not device-checked).** Mock-JIT builds of wl1_m32's 1D program (pcn 2 ibw 16 1 x 2 amm, the NCRISC
+  kernels in0r_il.cpp / in0s_wr.cpp, which inline amm_out_r1.h's writer) with and without fence-early (FENCE_EARLY=0):
+  fence-early adds 460-480 B of NCRISC text (in0r_il 2576 -> 3036 B; in0s_wr 2724 -> 3204 B), 71 more writer
+  instructions (amm_out_r1.h + amm_ow_fence.h: 144 -> 215), and the compiler places writer code inside the block loops'
+  address range (in0r_il.cpp lines 131-216 span 1448 -> 1572 B, +8 16-byte lines; writer code at 0x68ec-0x6efc /
+  0x692c-0x7084 overlaps it). RISCV NC's instruction cache is 512 B (tt-isa-documentation InstructionCache.md, WH and
+  BH) and Blackhole runs it with the prefetcher off, so the block loop (1.1-1.8 KB) is refetched from L1 line by line on
+  every block (>= 8 cycles a line): any line the loop's executed path gains costs >= 8 cycles a block. The measured
+  +0.25 % (~44 cycles over wl1_m32's 8 blocks) is under one line a block, and the zone build (another layout) showed
+  the opposite sign (288412: fence-early's span 88 cycles shorter), as a layout effect would. Not priced: the price
+  cannot know the compiler's layout. The kernel fix that removes it: keep the writer's once-per-program code out of the
+  block loop's lines (amm_out_r1 / AmmOwFence::issue and close outlined, `__attribute__((noinline, cold))`, or the
+  writer in its own function after the loop), then re-measure wl1_m32 (an A / B; a kernel change, krn rules). Tools:
+  scratchpad/fit/mock_wl1.sh / mock_wl1.py (both arms' ELFs).
+**FIT-3, the rest of sub84's miss, decomposed (288011 zones, pcn 4 ibw 8 in place; price at 1.35 GHz; cycles).** The
+price is 16.26 us = 21.95 k (span 14.73 us + OVH 1.53 us); measured 17.21 us sustained (23.2 k), kernel span in the zone
+build 22.4-22.9 k. Against the price's own timeline (fill 1.59 us, eight blocks gated by the read at 2.0 k each,
+last compute end 14.16 us = 19.1 k, writer tail 0.57 us):
+- block 0 lands at 2.9 k median (3.3 k max) against the priced 2.15 k: +0.75 k. The readers' first request leaves
+  ~0.6 k after the kernel start (zl `iss`: 0.3-0.9 k), which the 1D price does not have (BANDS has T_PRE_W_CYC 330
+  for wstream; the 1D reader's preamble is not stamped or counted);
+- the blocks land every 2.16 k (median rows) against 2.0-2.16 k priced (the flits fix took most of it), and the
+  slowest core lands its last block ~1 k after the median core (19.3-19.7 k against 18.3 k): the busiest link's
+  service order among the rows (the price takes the link's mean block);
+- the last compute (1.9-2.0 k after the last landing: t_blk + reload, as priced) and the writer tail 1.1 k after the
+  compute (priced 0.77 k: +0.3 k);
+- against those +2.8 k, OVH_A + OVH_B (1.53 us = 2.07 k) sits ~1.4 k above what the device shows between the zone
+  span and the sustained period (~0.3-0.6 k; the profiled span is the slower one, so this is an upper bound on the
+  true gap). The miss is the sum of two misses of opposite sign, not one term.
+Next (FIT-3, not landed): the 1D reader's preamble (count it from the in0r_il / in1 reader ELFs, mock JIT, as FIT-1's
+fence: cold code once per program) and the slowest row's share of the busiest link per block; OVH is PIN-1's question.
+
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
   release early round with two or more reads is hidden by the writer's wait for its last subblock); 551-config
@@ -11798,8 +11831,32 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   The only unknown is g (and g_w): the GDDR-clock share of the door latency, 0 <= g <= 144 cycles at 1.35 GHz. PIN-2's
   two-clock measurement of the one-reader DRAM vs L1 round trip (PRV-10's probe at 800 and 1350 MHz) gives it
   directly: the L1 round trip scales as 1 / f, the DRAM one as (RT_L1 cycles + (144 - g)) / f + g / 1.35. Until then,
-  every term above is exactly convertible except g, and g = 144 (all of the door latency fixed in time) is the bound
-  that under-prices least at low clocks.
+  every term above is exactly convertible except g; g = 144 (all of the door latency fixed in time) moves prices least
+  at clocks below 1.35, g = 0 most.
+  **Implemented, held behind debug hook PIN1=1 (FIT, 2026-12-17).** noc::at_clock_us(us_meas, fixed_ns, f) = (us_meas -
+  fixed) x 1.35 / f + fixed (= us_meas at 1.35 GHz), G_DOOR_NS = DOOR_LAT_CYC / 1.35 = 106.7 ns (g at its upper bound,
+  a named constant until PIN-2). Applied at: cost2d period(span, cores, f) (FLOOR_A / B, OVH_A / B; every caller passes
+  its clock, F_MAX in the unclocked bounds), blk_at (L0 = L_PAGE_DRAM / L_PAGE_L1, L1 = L_RD_IN1 at f; blk_pre and the
+  2D bounds keep the 1.35 GHz values, the minimum over f <= 1.35, so they stay bounds), plan_batched / plan_sparse
+  (L_PAGE_*, L_RD_IN1); cost1d simulate (L0, L1, r1_ahead) and lb_at (at the bound's f: the minimum over clocks <= f);
+  BANDS Sim (L_NOC_US x 11 sites, lat = L_L1_US / L_PAGE_DRAM_US, the write barrier L_L1_US / L_WR_US), launch_floor(pl,
+  f) (DISP_E / DISP_CB; the estimate passes its solved clock, the bound F_MAX); ROWS (L_NOC_US, L_WR_US,
+  ROWS_FIXED_US). Not converted: CONV_FIXED_US (another ttnn op) and XRD_LOOP_US (ccl_model, GCL2's).
+  Default (hook off): 830 runs bit-identical; warm planning max 83 ms.
+  With PIN1=1 (830 runs): 545 of 830 prices move, all by the clock below 1.35 (332: 1.0000-1.0277, median +0.22 %;
+  498: 0.992-1.009; the falls are the clock fixed point re-solved), and 14 picks move, all near-ties: Galaxy
+  bs_cm_m256 / bs_rm_m256 prep 2D 1 x 2 -> 1 x 3 pad (29.86 -> 30.44), Galaxy il_q27_inproj_m128 prep 1D ibw 16 -> 20,
+  Galaxy l70_wo_p1k in place 2D ibw 8 1 x 2 -> ibw 16 1 x 3 pad amm (47.94 -> 48.59), QB2 q27_qkvg_p2k prep two chunks
+  -> one tr chunk (+0.2 %), QB2 sub84_m1024 in place (and d1-d3) 8 / 8 -> 4 / 16 tr amm (+0.06 %), QB2 w32_m1024 in
+  place ibw 8 1 x 2 -> ibw 16 1 x 3 pad (+0.2 %), QB2 d1-d3 q27_gateup_p4k in place chunk split 70 / 58 -> 60 / 68,
+  QB2 d3 t5120_m128 prep ibw 8 -> 10. Each comes from the per-op overhead and the first-response latencies growing by
+  1.35 / f on these cells' contour clocks (0.8-1.2 GHz), which favours fewer, deeper blocks.
+  551-config accuracy: stamped -0.007 / 0.067 -> -0.002 / 0.067, solved +0.006 / 0.057 -> +0.010 / 0.058; the moves are
+  2D Galaxy (stamped +0.002 -> +0.014, solved +0.012 / 0.039 -> +0.022 / 0.042) and 2D QB2 (-0.004 -> +0.001);
+  1D and BANDS move by <= 0.003. On the Galaxy 2D cells, at 0.8-1.1 GHz under the 75 W cap, the all-AICLK form adds
+  0.4-1.0 us of overhead the device does not show: the per-op overhead (OVH, MEAS_dm s6, busy-spin kernels at 1.35)
+  is not all AICLK, or the Galaxy 2D price is already over elsewhere. Held: it lands with PIN-2's two-clock
+  measurement (OVH and the door latency at 800 / 1350 MHz) and device checks of its moved picks.
 - **PIN-2 (2026-12-17, §2.47): no measurement at a pinned clock yet.** The CLK device check ran at the default clock (the
   user had not approved clock changes): the pinned plan at the cell's stamped clock against the measured time. Pinned
   800 / 1000 / 1350 against measured needs a job that forces AICLK (arc_msg 0x33) and releases it, with the user's OK.
