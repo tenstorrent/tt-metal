@@ -56,7 +56,7 @@ ones this package applies (the ops' arguments):
                       (285773: per-read floor, DOOR_LAT 144; default since PRVA, DESIGN.md 2.42 PRV-10, 2.44; A / B only)
   1D_ILLATE=0         C++: DBK (a)'s in1 block = one unloaded reader block (T1) instead of the later of T1 and the latest
                       row's landing behind the busiest door's block (DESIGN.md 2.44; A / B only)
-  TINY_SPILL=16|refuse  C++ (TINY, DESIGN.md 2.55): BANDS shapes of 8-row input tiles that spill or split K: 16 builds
+  TINY_SPILL=16|refuse  C++ (TINY, DESIGN.md 2.57): BANDS shapes of 8-row input tiles that spill or split K: 16 builds
                       the old 16-row program over the 8-row pages (the wrong-result reproduction), refuse drops them;
                       default: the input's own 8-row tiles (A / B only)
   1D_TRB8=0           C++: an in-place [N, K] weight (transpose_b) read tile by tile in 1D (the earlier program and price)
