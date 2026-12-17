@@ -190,10 +190,26 @@ An explicitly named phase microbenchmark is the only exception and remains a
 separate published family, not the operation's perf coverage. Include
 `counters.h`, `perf.h` and `profiler.h`. Open the setup scope with
 `START_PERF_MEASURE("INIT")` and the repeated work with
-`START_PERF_MEASURE("TILE_LOOP")`, each ending with `PROFILER_SYNC()`. The
-macro opens the profiler zone and, in counter builds, the counter window; a
-bare `ZONE_SCOPED` loses the counters. Branch with
-`if constexpr (PERF_RUN_TYPE == ...)`.
+`START_PERF_MEASURE("TILE_LOOP")`. The macro opens the profiler zone and, in
+counter builds, the counter window; a bare `ZONE_SCOPED` loses the counters.
+Branch with `if constexpr (PERF_RUN_TYPE == ...)`.
+
+**Zone rules.** They apply to every zone the kernel opens, `UNINIT` included:
+- End every zone with `PROFILER_SYNC()`. A zone's end timestamp is read when
+  the RISC finishes issuing, not when the coprocessor finishes. Math and pack
+  mostly issue `SEMWAIT` and MOPs, so without the sync their queued work falls
+  out of the zone and into the next one: the zone reads low and the next
+  zone absorbs the backlog.
+- Run no op code outside a zone. Every init call goes in `INIT` or
+  `TILE_LOOP`, and every uninit call goes in `UNINIT`, mocked and idle
+  threads included. A harness stand-in for a preceding op is not op code
+  and stays outside the zones.
+- Open each zone on every thread in every run type, with the same name on
+  every thread. `L1_TO_L1` pairs unpack's zone start with pack's zone end.
+- Never leave a zone empty on every thread. Its `L1_TO_L1` then times only
+  skew, and it can come out negative, which the runner rejects. If a template
+  moves the uninit into `TILE_LOOP`, leave the last iteration's uninit in
+  `UNINIT`.
 
 **INIT.** One INIT sequence for every run type: the functional order, the
 functional `PackMode`, the same runtime values, and no prefill. An isolate
@@ -245,8 +261,9 @@ skips the Dest clear and always packs bank 0, so part of the gap to
 - Idle branches are empty and fall through to `PROFILER_SYNC()`; no early
   `return` inside the zone. Keep the same `if constexpr` chain shape in every
   thread.
-- Uninit calls (`_llk_unpack_tilize_uninit_...`) go after the `TILE_LOOP`
-  zone, for every run type.
+- Uninit calls (`_llk_unpack_tilize_uninit_...`) go in an `UNINIT` zone
+  after `TILE_LOOP` (`ZONE_SCOPED("UNINIT")` ... `PROFILER_SYNC()`), on every
+  thread, for every run type. See the zone rules above.
 - Options such as tilize work in every run type. A `static_assert` that a
   feature is functional-only is drift.
 
