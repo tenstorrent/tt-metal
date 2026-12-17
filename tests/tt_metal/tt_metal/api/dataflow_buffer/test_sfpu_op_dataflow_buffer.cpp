@@ -1313,7 +1313,8 @@ SfpuOpTagSpec typecast_spec(const std::string& to, SfpuOpFormat from, SfpuOpForm
 //   c   every two-input float tag on SrcS with a Dest tile as input 0
 //   d1  the float tags on a 32-bit Dest (F32)          d2  the float tags on Float16 tiles (F16a)
 //   d3  the integer tags on two's-complement Int32 (I32) tiles
-//   d4  typecasts, the quant family on its other layout, and SrcS on F32 and F16a tiles
+//   d4  typecasts, the quant family on its other layout, SrcS on F32 and F16a tiles, and the mask tags on Dest with
+//       the result in another tile than the data
 std::vector<SfpuOpTagCase> sfpu_op_tag_cases() {
     using Place = SfpuOpPlace;
     using Layout = SfpuOpLayout;
@@ -1392,6 +1393,18 @@ std::vector<SfpuOpTagCase> sfpu_op_tag_cases() {
         add("d4", float_specs[3], Place::Srcs, layout);  // op::Add<>
         add("d4", float_specs[3], Place::DestSrcs, layout);
     }
+    // op::Mask and op::MaskPosinf state the result tile of in, which is the in-place branch of their Dest op type.
+    // Once more with the default result tile, another tile than that of in: the copying branch.
+    const auto add_default_result_tile = [&](const std::vector<SfpuOpTagSpec>& specs, Layout layout) {
+        for (auto spec : specs) {
+            if (!spec.out_tile.empty()) {
+                spec.out_tile.clear();
+                add("d4", spec, Place::Dest, layout);
+            }
+        }
+    };
+    add_default_result_tile(float_specs, Layout::F16b);
+    add_default_result_tile(int_specs, Layout::I32);
     return cases;
 }
 
