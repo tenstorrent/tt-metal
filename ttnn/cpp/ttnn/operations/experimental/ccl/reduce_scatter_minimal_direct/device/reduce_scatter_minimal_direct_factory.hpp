@@ -73,12 +73,12 @@ struct ReduceScatterMinimalDirectProgramFactory {
     // Layout of WorkloadDescriptor::semaphores. Kept next to the factory so the producer and every
     // consumer index it the same way.
     struct SemaphoreIndex {
-        static constexpr size_t arrival_base = 0;  // + source device index
-        static size_t reader_gen(uint32_t num_devices) { return num_devices; }
-        static size_t writer_gen(uint32_t num_devices) { return num_devices + 1; }
-        static size_t compute_gen(uint32_t num_devices) { return num_devices + 2; }
-        static size_t init_sync(uint32_t num_devices) { return num_devices + 3; }
-        static size_t count(uint32_t num_devices) { return num_devices + 4; }
+        static constexpr size_t arrival_even = 0;  // arrivals of even invocations
+        static constexpr size_t arrival_odd = 1;   // arrivals of odd invocations
+        static constexpr size_t reader_gen = 2;
+        static constexpr size_t writer_gen = 3;
+        static constexpr size_t init_sync = 4;
+        static constexpr size_t count = 5;
     };
 
     static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(

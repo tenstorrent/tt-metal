@@ -19,8 +19,8 @@ using address_t = uint32_t;
 //      first), read this core's tile range of local input slice j into cb_send. The writer drains it
 //      straight onto the fabric as a multi-hop unicast into device j's staging.
 //   2. REDUCE phase: wait until every other device's contribution to OUR slice has landed (one atomic
-//      inc per source, fused onto that source's last payload packet -- per-source counters, so an
-//      absolute wait cannot be satisfied by a neighbour that has raced ahead), then feed the reducer
+//      inc per source, fused onto that source's last payload packet, into the counter of the invocation's
+//      parity -- a neighbour that has raced ahead counts into the other one), then feed the reducer
 //      num_devices blocks per chunk: block 0 = our own local slice read from the input tensor,
 //      blocks 1..N-1 = the other devices' contributions read out of staging (one coalesced read each).
 //
@@ -28,7 +28,7 @@ using address_t = uint32_t;
 // into the other half, so it cannot clobber data we have not reduced yet. Two invocations ahead is
 // impossible (it would require our previous program to have completed). Parity comes from this core's
 // private invocation counter (`gen`), which this reader owns and bumps at the end; the writer keeps its
-// own identical counter, so the two kernels always agree without any cross-kernel handshake.
+// own identical counter, and the reducer gets the reader's value through cb_invocation.
 void kernel_main() {
     constexpr uint32_t tile_bytes = get_compile_time_arg_val(0);        // single tile bytes (real dtype)
     constexpr uint32_t tile_granularity = get_compile_time_arg_val(1);  // tiles per chunk
@@ -47,7 +47,8 @@ void kernel_main() {
     // whole staging readback below disappears -- see the factory's CB comment.
     constexpr bool arrivals_in_cb = get_compile_time_arg_val(9) != 0;
     constexpr uint32_t half_stride_tiles = get_compile_time_arg_val(10);  // tiles in one parity half
-    constexpr auto input_args = TensorAccessorArgs<11>();
+    constexpr uint32_t cb_invocation_id = get_compile_time_arg_val(11);
+    constexpr auto input_args = TensorAccessorArgs<12>();
     constexpr auto staging_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t num_dests = num_devices - 1;  // remote destinations == remote sources
@@ -63,10 +64,10 @@ void kernel_main() {
     const uint32_t tile_start = get_arg_val<uint32_t>(ai++);
     const uint32_t tile_count = get_arg_val<uint32_t>(ai++);
     const address_t gen_addr = get_arg_val<uint32_t>(ai++);  // this core's private invocation counter
-    // Arrival counters, one per remote source (never reset -- see the parity note above). Followed by
+    // Arrival counters of even and odd invocations (never reset -- see the parity note above). Followed by
     // the send-order destination slice list, shared with the writer.
-    const size_t arrival_sems = ai;
-    ai += num_dests;
+    const address_t arrival_sems[2] = {get_arg_val<uint32_t>(ai), get_arg_val<uint32_t>(ai + 1)};
+    ai += 2;
     const size_t dest_slices = ai;
     ai += num_dests;
 
@@ -75,9 +76,13 @@ void kernel_main() {
     Noc noc;
     CircularBuffer cb_send(cb_send_id);
     CircularBuffer cb_reduce(cb_reduce_id);
+    CircularBuffer cb_invocation(cb_invocation_id);
 
     auto* gen_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gen_addr);
     const uint32_t invocation = *gen_ptr;
+    cb_invocation.reserve_back(1);
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_invocation.get_write_ptr()) = invocation;
+    cb_invocation.push_back(1);
     // Staging half for this invocation (see the parity note above), in whichever unit the path needs:
     // interleaved staging indexes by page, the aliased CB by a constant tile-index offset.
     const uint32_t staging_half = (invocation & 1u) * (num_devices * chunks_per_slice);
@@ -138,13 +143,12 @@ void kernel_main() {
             read_local_chunk(device_idx, run_off, page_in_run, base, tiles_in_chunk);
 
             if (k == 0) {
-                // Every remote contribution to our own slice has landed (whole tile range, all chunks).
+                // Every remote contribution to our own slice has landed (whole tile range, all chunks): the
+                // parity's counter holds num_dests per invocation of that parity up to this one.
                 // Free function because these arrive as GlobalSemaphore addresses; Semaphore<> takes a
                 // program-scoped id. Allocating these program-scoped instead would allow the typed API.
-                for (uint32_t s = 0; s < num_dests; ++s) {
-                    auto* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(arrival_sems + s));
-                    noc_semaphore_wait_min(sem, invocation + 1);
-                }
+                auto* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrival_sems[invocation & 1u]);
+                noc_semaphore_wait_min(sem, ((invocation >> 1) + 1) * num_dests);
             }
 
             // blocks 1..N-1: the remote contributions. On the aliased path the senders already wrote them
