@@ -49,3 +49,20 @@ Findings:
 Next: word-window panels (win2073.py) opened with Read; FIRST note (due 13:45 PST) + `ttp obligation receipt o1133
 ... --milestone sound-first-rows`; then cause ranking, one blx04 job (control, own-length voice, limiter off, the
 candidate: a level step behind an off key), the fix + CPU test, ROWS note, review, landing.
+
+## State 13:15 PST 12-17 (5th compaction)
+
+- FIRST note sent 13:10 PST (text: /home/smarton/fasth3/private/t2073-flash-sound/FIRST.md); receipt for milestone
+  sound-first-rows of o1133 recorded. Open milestone: sound-fix-pair, due 17:00 PST.
+- `MINIMAX_H3_FLASH_STEPS_JOB` takes 4 or 6 only: no "more forwards" arm from a key.
+- Plan: the fix is a level step in the Flash sound path behind a key that is off by default (beside `limit_waveform`
+  in pipeline_minimax_h3_flash.py; test beside the limiter tests in
+  models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py). It addresses the 8 LU level, not the word endings
+  (those come with the Flash weights: the authors' CPU clip has them too).
+- One blx04 broker job from job 432's noise (seed 42, fixture inputs): control with every key unset (must equal job
+  432's control: wav sha 89566dea..., frames_sha256 3531904d...), own-length voice, the voice tied to a speaker in
+  the prompt, the level key. Build for my head: /home/smarton/fasth3/data/builds/eead2da1685c (key of HEAD).
+  Kit to copy: /home/smarton/fasth3/data/t2069/kit/ (drive2069.py, env2069.yaml).
+- Still to copy from yyz2-c31u02: /mnt/raid/smarton/fasth3-t1735/t2073/wordtimes.jsonl and wordtimes2.jsonl.
+- Next: write the key and its test, commit, stage the tree, device-lint, submit, hand off `waiting` on the job if it
+  is not back in the run; then ROWS note, review lane, checks, push from a -land branch.
