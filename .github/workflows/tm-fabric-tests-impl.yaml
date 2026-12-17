@@ -34,12 +34,12 @@ on:
         required: false
         type: boolean
         default: true
+        description: "Run the hardware fabric matrix from fabric_tests.yaml"
       run-mpi-roce-sc4:
-        description: "Run the MPI transport tests over RoCE on an SC4 quad of the RoCE pool (opt-in: it takes a quad)"
         required: false
         type: boolean
         default: false
-        description: "Run the hardware fabric matrix from fabric_tests.yaml"
+        description: "Run the MPI transport tests over RoCE on an SC4 quad of the RoCE pool (opt-in: it takes a quad)"
       enabled-skus:
         required: false
         type: string
