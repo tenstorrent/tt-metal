@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import time
 
@@ -564,3 +565,66 @@ def test_refiner_text_cost(mesh_device):
         results.append(case)
         logger.info(f"REFINER TEXT {json.dumps(case)}")
     logger.info(f"REFINER TEXT ALL {json.dumps(results)}")
+
+
+def _live_device_tensors() -> dict[int, tuple]:
+    """id -> (shape, dtype, bytes per device) of the live ttnn tensors with device storage (Python-visible ones)."""
+    import gc
+
+    out = {}
+    for o in gc.get_objects():
+        if isinstance(o, ttnn.Tensor):
+            try:
+                if o.storage_type() != ttnn.StorageType.DEVICE or not o.is_allocated():
+                    continue
+                dev = ttnn.get_device_tensors(o)[0]
+                size = {ttnn.float32: 4, ttnn.uint32: 4, ttnn.int32: 4, ttnn.bfloat8_b: 1.0625}.get(o.dtype, 2)
+                out[id(o)] = (tuple(o.shape), str(o.dtype), int(math.prod(dev.padded_shape) * size))
+            except Exception:  # noqa: BLE001  (a tensor without a buffer)
+                continue
+    return out
+
+
+@MESH_PRODUCTION
+@pytest.mark.timeout(3600)
+def test_refiner_memory_after_preview(mesh_device):
+    """What the preview leaves on device for the refiner (live Python tensors made during sample, DRAM), and whether
+    the long-prompt refiner (2,525 tokens: 32 text blocks, 512-row K chunks) fits after it. Two preview steps."""
+    import gc
+
+    from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import ref2vid_inputs
+
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
+                         preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
+                         refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"))  # fmt: skip
+    pipe.config.num_inference_steps = 2
+    pipe.refiner_config.num_inference_steps = 1
+    pipe.load(refine=True, images=True)
+    log_dram(mesh_device, "after load")
+    prompt, images = ref2vid_inputs(2, 1)  # the reference sample 1: 2,525 tokens with the hint
+    refs = pipe.encode_images(images)
+    from models.tt_dit.pipelines.magi2.conditioning_magi2 import ensure_figure_tokens, special_tokens
+
+    prompt = ensure_figure_tokens(prompt)
+    text, null_text = pipe.encode_prompts([prompt, NEGATIVE_PROMPT])
+    refs.special = special_tokens(pipe._tokenizer(), prompt, refs.figure_ids, text, pipe.config.text_max_length)
+    gc.collect()
+    before = _live_device_tensors()
+    log_dram(mesh_device, "before sample")
+    latent, _ = pipe.sample(text, null_text, seed=SEED, refs=refs)
+    gc.collect()
+    log_dram(mesh_device, "after sample")
+    new = {k: v for k, v in _live_device_tensors().items() if k not in before}
+    total = sum(v[2] for v in new.values())
+    logger.info(f"REFINER MEMORY live tensors made in sample: {len(new)}, {total / 2**30:.3f} GiB per device")
+    for v in sorted(new.values(), key=lambda v: -v[2])[:20]:
+        logger.info(f"REFINER MEMORY   {v}")
+    for text_rows in (None, 4096):
+        try:
+            pipe.refine(latent, text, null_text, seed=SEED, text_rows=text_rows)
+            logger.info(f"REFINER MEMORY refine with text rows {text_rows}: ok")
+        except Exception as e:  # noqa: BLE001
+            logger.info(f"REFINER MEMORY refine with text rows {text_rows}: {str(e).splitlines()[0][:400]}")
+        release_pool(pipe.layout.ccl_manager)
+        gc.collect()
+        log_dram(mesh_device, f"after refine (text rows {text_rows})")
