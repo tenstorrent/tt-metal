@@ -13,7 +13,6 @@ from .grpo_trainer import (
     RolloutSampler,
     build_rollout_sampler,
     compute_advantages_host,
-    compute_mis_mask_and_diagnostics,
     dispatch_reward,
     get_grpo_config,
     iter_micro_batch,

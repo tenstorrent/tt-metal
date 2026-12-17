@@ -23,7 +23,7 @@ class ScoredRolloutBatch:
     generation_time_s: float
     reward_time_s: float
     rollouts_dropped: int = 0
-    extra_metrics: Optional[Dict[str, float]] = None
+    extra_metrics: Optional[Dict[str, Any]] = None
 
 
 class RolloutBatchSource(ABC):

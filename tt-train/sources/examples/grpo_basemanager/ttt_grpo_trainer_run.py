@@ -2,19 +2,20 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Single-chip Tenstorrent LoRA GRPO runner driving `ttml.trainers.GRPOTrainer` over `RLBridgeManager`.
+"""Single-chip Tenstorrent LoRA GRPO runner driving `ExternalLoRAGRPOTrainer` over `RLBridgeManager`.
 
-GRPOTrainer-backed counterpart to `ttt_lora_grpo.py` for a single Blackhole chip
-(32 GB DRAM, e.g. P150 / single P300 chip) training `Qwen/Qwen3-4B-Instruct-2507` LoRA
-(`r=32`, `alpha=64`, all 7 projections) with `RunnerType.MemoryEfficient`.
+Runs on a single Blackhole chip (32 GB DRAM, e.g. P150 / single P300 chip) training
+`Qwen/Qwen3-4B-Instruct-2507` LoRA (`r=32`, `alpha=64`, all 7 projections) with
+`RunnerType.MemoryEfficient`.
 
 Wires together:
-  - `ttml.models.from_hf(..., lora=HfLora(...))` -> passed directly as pre-built `model` to `GRPOTrainer`
+  - `ttml.models.from_hf(..., lora=HfLora(...))` -> passed directly as pre-built `model` to `ExternalLoRAGRPOTrainer`
   - `BaseManagerRolloutBatchSource` (subclassing `RolloutBatchSource`) over `RLBridgeClient`
-  - `GRPOTrainer` with multi-turn `loss_mask`, pre-computed `advantages`, Masked Importance Sampling
-    (`[0.5, is_clip_max]`), optional Schulman k3 KL-to-base via `LoraModel.disable_adapter()`,
-    and post-step `weight_sync_hook` exporting PEFT adapters + publishing over BaseManager
-    (`--upload-lora-over-bridge` -> `publish_lora_bytes`, or shared-FS `publish_lora`).
+  - `ExternalLoRAGRPOTrainer` (subclassing `ttml.trainers.GRPOTrainer`) with multi-turn `loss_mask`,
+    pre-computed `advantages`, Masked Importance Sampling (`[0.5, is_clip_max]`), optional Schulman
+    k3 KL-to-base via `LoraModel.disable_adapter()`, and post-step `weight_sync_hook` exporting PEFT
+    adapters + publishing over BaseManager (`--upload-lora-over-bridge` -> `publish_lora_bytes`, or
+    shared-FS `publish_lora`).
 """
 
 from __future__ import annotations
@@ -178,7 +179,12 @@ def main(argv: list[str] | None = None) -> None:
     import ttml
     from transformers import AutoTokenizer
     from ttml.common.utils import round_up_to_tile, set_seed
-    from ttml.trainers import GRPOConfig, GRPOTrainer
+    from ttml.trainers import GRPOConfig
+
+    try:
+        from .external_lora_grpo_trainer import ExternalLoRAGRPOTrainer
+    except ImportError:
+        from external_lora_grpo_trainer import ExternalLoRAGRPOTrainer
 
     out_dir = Path(args.output_dir)
     adapters_dir = out_dir / "adapters"
@@ -263,18 +269,14 @@ def main(argv: list[str] | None = None) -> None:
             max_completion_length=int(args.max_seq_len),
             num_generations=1,
             warmup_steps=0,
-            rollout_backend="external",
+            rollout_backend="ttml_in_process_sync",
             lr_scheduler_type="constant",
             use_clip_grad_norm=True,
             clip_grad_norm_max_norm=float(args.max_grad_norm),
             report_to=args.report_to,
             run_name=args.run_name,
-            weight_sync_every=int(args.sync_interval),
             max_staleness=int(args.max_staleness),
             precision=precision,
-            is_clip_max=float(args.is_clip_max),
-            is_clip_min=0.5,
-            kl_beta=float(args.kl_beta),
         )
 
         metrics_cb = JsonlMetricsCallback(
@@ -283,19 +285,22 @@ def main(argv: list[str] | None = None) -> None:
             total_steps=args.steps,
         )
 
-        trainer = GRPOTrainer(
-            model_source=base_model_name,
+        trainer = ExternalLoRAGRPOTrainer(
+            model=built.model,
+            tokenizer=tokenizer,
+            rollout_batch_source=source,
             config=grpo_cfg,
             optimizer_dict={
                 "type": "AdamW",
                 "lr": float(args.lr),
                 "weight_decay": 0.0,
             },
-            callbacks=[metrics_cb],
-            model=built.model,
-            tokenizer=tokenizer,
-            rollout_batch_source=source,
             weight_sync_hook=weight_sync_hook,
+            is_clip_min=0.5,
+            is_clip_max=float(args.is_clip_max),
+            kl_beta=float(args.kl_beta),
+            callbacks=[metrics_cb],
+            model_source=base_model_name,
         )
         trainer.train()
     finally:

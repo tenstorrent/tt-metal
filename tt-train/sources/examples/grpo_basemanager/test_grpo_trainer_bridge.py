@@ -520,7 +520,11 @@ def _install_mock_ttml_environment() -> tuple[dict[str, Any], Any, Any, Any, Any
         "basemanager_source",
         _THIS_DIR / "basemanager_source.py",
     )
-    return saved_modules, state, grpo_trainer_mod, rollout_source_mod, basemanager_source_mod
+    external_trainer_mod = _load_real(
+        "external_lora_grpo_trainer",
+        _THIS_DIR / "external_lora_grpo_trainer.py",
+    )
+    return saved_modules, state, grpo_trainer_mod, rollout_source_mod, basemanager_source_mod, external_trainer_mod
 
 
 def _restore_sys_modules(saved: dict[str, Any]) -> None:
@@ -689,7 +693,7 @@ def _base_grpo_cfg_kwargs(**overrides: Any) -> dict[str, Any]:
         max_completion_length=64,
         num_generations=1,
         warmup_steps=0,
-        rollout_backend="external",
+        rollout_backend="ttml_in_process_sync",
         lr_scheduler_type="constant",
         disable_default_monitor=True,
     )
@@ -708,10 +712,11 @@ class TestGRPOTrainerExtensionsAndBridge(unittest.TestCase):
     gt: Any
     rbs: Any
     bms: Any
+    ext: Any
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.saved_modules, cls.state, cls.gt, cls.rbs, cls.bms = _install_mock_ttml_environment()
+        cls.saved_modules, cls.state, cls.gt, cls.rbs, cls.bms, cls.ext = _install_mock_ttml_environment()
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -729,36 +734,63 @@ class TestGRPOTrainerExtensionsAndBridge(unittest.TestCase):
         GRPOConfig = self.gt.GRPOConfig
         layout_microbatch = self.gt.layout_microbatch
 
-        # Unknown rollout backend rejected.
+        # Base GRPOConfig remains untouched: unknown backends (including "external") are rejected.
+        self.assertNotIn("external", self.gt.ROLLOUT_BACKENDS)
         with self.assertRaisesRegex(ValueError, "'rollout_backend' must be one of"):
-            GRPOConfig(**_base_grpo_cfg_kwargs(rollout_backend="vllm"))
+            GRPOConfig(**_base_grpo_cfg_kwargs(rollout_backend="external"))
 
-        # weight_sync_every != 1 still rejected for ttml_in_process_sync, allowed for external.
+        # weight_sync_every != 1 still rejected for ttml_in_process_sync.
         with self.assertRaisesRegex(ValueError, "'weight_sync_every' does not apply to rollout_backend='ttml_in_process_sync'"):
             GRPOConfig(**_base_grpo_cfg_kwargs(rollout_backend="ttml_in_process_sync", weight_sync_every=2))
 
-        ext_cfg = GRPOConfig(**_base_grpo_cfg_kwargs(rollout_backend="external", weight_sync_every=3))
-        self.assertEqual(ext_cfg.weight_sync_every, 3)
+        cfg = GRPOConfig(**_base_grpo_cfg_kwargs())
+        model = _FakeLoraModel()
+        tokenizer = _FakeTokenizer()
 
-        # Invalid MIS / KL params rejected.
+        class _DummySource(self.rbs.RolloutBatchSource):
+            def __iter__(self):
+                return iter([])
+
+            def update_weights(self, m, step):
+                return 0.0
+
+        # Invalid MIS / KL params rejected on ExternalLoRAGRPOTrainer.
         with self.assertRaisesRegex(ValueError, "'kl_beta' must be >= 0"):
-            GRPOConfig(**_base_grpo_cfg_kwargs(kl_beta=-0.01))
+            self.ext.ExternalLoRAGRPOTrainer(
+                model=model,
+                tokenizer=tokenizer,
+                rollout_batch_source=_DummySource(),
+                config=cfg,
+                optimizer_dict={"type": "AdamW"},
+                kl_beta=-0.01,
+            )
         with self.assertRaisesRegex(ValueError, "'is_clip_max'"):
-            GRPOConfig(**_base_grpo_cfg_kwargs(is_clip_min=0.5, is_clip_max=0.2))
+            self.ext.ExternalLoRAGRPOTrainer(
+                model=model,
+                tokenizer=tokenizer,
+                rollout_batch_source=_DummySource(),
+                config=cfg,
+                optimizer_dict={"type": "AdamW"},
+                is_clip_min=0.5,
+                is_clip_max=0.2,
+            )
 
         # layout_microbatch without loss_mask preserves "Prompt is too short" for len(p) < 2.
         with self.assertRaisesRegex(ValueError, "Prompt is too short"):
             layout_microbatch([[1]], [[2, 3]], pad_token=0)
 
-        # Standard GRPOTrainer constructor without external source still requires dataset_func & reward_func.
+        # layout_microbatch with loss_mask rejects too-short loss_mask row.
+        with self.assertRaisesRegex(ValueError, "loss_mask row 0 length"):
+            layout_microbatch([[1]], [[2, 3, 4]], pad_token=0, loss_mask=np.ones((1, 2), dtype=np.float32))
+
+        # Standard GRPOTrainer constructor remains intact and still requires dataset_func.
         with self.assertRaisesRegex(TypeError, "'dataset_func'"):
             self.gt.GRPOTrainer(
-                config=GRPOConfig(**_base_grpo_cfg_kwargs(rollout_backend="ttml_in_process_sync")),
-                optimizer_dict={"type": "AdamW"},
-            )
-        with self.assertRaisesRegex(ValueError, "rollout_backend='external' requires a 'rollout_batch_source'"):
-            self.gt.GRPOTrainer(
-                config=ext_cfg,
+                transformer_config=None,
+                device_config=None,
+                model_source="Qwen/Qwen3-4B",
+                dataset_func=None,
+                config=cfg,
                 optimizer_dict={"type": "AdamW"},
             )
 
@@ -807,14 +839,15 @@ class TestGRPOTrainerExtensionsAndBridge(unittest.TestCase):
                 precision={"master_dtype": "float32"},
             )
         )
-        trainer = self.gt.GRPOTrainer(
-            config=cfg,
-            optimizer_dict={"type": "AdamW", "lr": 2e-5, "weight_decay": 0.0},
+        trainer = self.ext.ExternalLoRAGRPOTrainer(
             model=model,
             tokenizer=tokenizer,
             rollout_batch_source=_EmptySource(),
+            config=cfg,
+            optimizer_dict={"type": "AdamW", "lr": 2e-5, "weight_decay": 0.0},
         )
 
+        self.assertIsInstance(trainer, self.gt.GRPOTrainer)
         self.assertEqual(self.state["setup_ttml_model_calls"], 0)
         self.assertEqual(model.train_called, 1)
         self.assertEqual(self.state["applied_precisions"], [{"master_dtype": "float32"}])
@@ -827,12 +860,12 @@ class TestGRPOTrainerExtensionsAndBridge(unittest.TestCase):
         # Reject a pre-built model where all parameters are frozen.
         frozen_model = _FakeLoraModel(trainable_lora=False)
         with self.assertRaisesRegex(ValueError, "no trainable parameters"):
-            self.gt.GRPOTrainer(
-                config=cfg,
-                optimizer_dict={"type": "AdamW", "lr": 2e-5},
+            self.ext.ExternalLoRAGRPOTrainer(
                 model=frozen_model,
                 tokenizer=tokenizer,
                 rollout_batch_source=_EmptySource(),
+                config=cfg,
+                optimizer_dict={"type": "AdamW", "lr": 2e-5},
             )
 
     def test_mis_and_schulman_k3_kl_numerical_parity_and_forward_order(self) -> None:
@@ -861,19 +894,19 @@ class TestGRPOTrainerExtensionsAndBridge(unittest.TestCase):
                 epsilon=clip_eps,
                 gradient_accumulation_steps=1,
                 prompts_to_train=1,
-                is_clip_max=is_clip_max,
-                is_clip_min=0.5,
-                kl_beta=kl_beta,
                 use_clip_grad_norm=True,
                 clip_grad_norm_max_norm=1.0,
             )
         )
-        trainer = self.gt.GRPOTrainer(
-            config=cfg,
-            optimizer_dict={"type": "AdamW", "lr": 0.1},
+        trainer = self.ext.ExternalLoRAGRPOTrainer(
             model=model,
             tokenizer=tokenizer,
             rollout_batch_source=_OneBatchSource(),
+            config=cfg,
+            optimizer_dict={"type": "AdamW", "lr": 0.1},
+            is_clip_min=0.5,
+            is_clip_max=is_clip_max,
+            kl_beta=kl_beta,
         )
 
         # Build deterministic ref/new negative log-probs coupled to model.lora_a so backprop updates lora_a!
@@ -962,16 +995,16 @@ class TestGRPOTrainerExtensionsAndBridge(unittest.TestCase):
             **_base_grpo_cfg_kwargs(
                 gradient_accumulation_steps=1,
                 prompts_to_train=1,
-                is_clip_max=2.0,
-                kl_beta=0.0,
             )
         )
-        trainer = self.gt.GRPOTrainer(
-            config=cfg,
-            optimizer_dict={"type": "AdamW", "lr": 1e-4},
+        trainer = self.ext.ExternalLoRAGRPOTrainer(
             model=model,
             tokenizer=tokenizer,
             rollout_batch_source=_OneBatchSource(),
+            config=cfg,
+            optimizer_dict={"type": "AdamW", "lr": 1e-4},
+            is_clip_max=2.0,
+            kl_beta=0.0,
         )
         # old_nlog is around +1.0, setting new_nlog = -4.0 gives log_ratio = +5.0 -> ratio = exp(5) >> 2.0
         trainer._compute_policy_nlog_probs = lambda inp, tgt: _FakeTensor(np.full(inp.shape, -4.0, np.float32), requires_grad=True)  # type: ignore[method-assign]
@@ -988,26 +1021,20 @@ class TestGRPOTrainerExtensionsAndBridge(unittest.TestCase):
             train=lambda: None,
             get_run_mode=lambda: "TRAIN",
         )
-        kl_cfg = self.gt.GRPOConfig(
-            **_base_grpo_cfg_kwargs(
-                gradient_accumulation_steps=1,
-                prompts_to_train=1,
-                is_clip_max=2.0,
-                kl_beta=0.02,
-            )
-        )
-        kl_trainer = self.gt.GRPOTrainer(
-            config=kl_cfg,
-            optimizer_dict={"type": "AdamW", "lr": 1e-4},
+        kl_trainer = self.ext.ExternalLoRAGRPOTrainer(
             model=plain_model,
             tokenizer=tokenizer,
             rollout_batch_source=_OneBatchSource(),
+            config=cfg,
+            optimizer_dict={"type": "AdamW", "lr": 1e-4},
+            is_clip_max=2.0,
+            kl_beta=0.02,
         )
         with self.assertRaisesRegex(RuntimeError, "disable_adapter"):
             kl_trainer.train()
 
-    def test_builtin_backend_preserves_5arg_loss_hook_and_skips_last_batch_weight_sync(self) -> None:
-        """Existing monkeypatch contracts in `test_grpo_trainer.py` remain intact."""
+    def test_base_grpo_trainer_preserves_5arg_loss_hook_and_skips_last_batch_weight_sync(self) -> None:
+        """Base GRPOTrainer monkeypatch contracts in `test_grpo_trainer.py` remain completely untouched."""
         model = _FakeLoraModel()
         tokenizer = _FakeTokenizer()
         sync_steps: list[int] = []
@@ -1048,20 +1075,34 @@ class TestGRPOTrainerExtensionsAndBridge(unittest.TestCase):
                 num_iterations=2,
                 gradient_accumulation_steps=1,
                 num_generations=2,
-                is_clip_max=None,
-                kl_beta=0.0,
             )
         )
-        trainer = self.gt.GRPOTrainer(
-            config=cfg,
-            optimizer_dict={"type": "AdamW", "lr": 1e-4},
-            model=model,
-            tokenizer=tokenizer,
-            rollout_batch_source=src,
-            reward_funcs=[lambda completions, **_: [0.0] * len(completions)],
-        )
+        trainer = object.__new__(self.gt.GRPOTrainer)
+        trainer.config = cfg
+        trainer.optimizer_dict = {"type": "AdamW", "lr": 1e-4}
+        trainer.callbacks = []
+        trainer.model_source = "Qwen/Qwen3-4B"
+        trainer.reward_funcs = [lambda completions, **_: [0.0] * len(completions)]
+        trainer.reward_func = trainer.reward_funcs[0]
+        trainer._reward_func_names = ["reward"]
+        trainer.model = model
+        trainer.tokenizer = tokenizer
+        trainer.rollout_sampler = None
+        trainer.metrics = {}
+        trainer.global_step = 0
+        trainer._step_start_time = 0.0
+        trainer._weight_sync_time_s = 0.0
+        trainer._train_called = False
+        trainer._pad_token = 0
+        trainer._optimizer = sys.modules["ttml.common.utils"].create_optimizer(model, trainer.optimizer_dict)
+        trainer._lr_scheduler = None
+        trainer._monitor_cb = None
+        trainer._batch_layout = sys.modules["ttml.trainers.grpo_trainer.distributed"].resolve_batch_layout()
+        trainer._completions_per_microbatch = 2
+        trainer._num_generation_batches = 2
+        trainer.rollout_batch_source = src
         trainer._compute_policy_nlog_probs = lambda inp, tgt: _FakeTensor(np.zeros(inp.shape, np.float32))  # type: ignore[method-assign]
-        # Exact 5-argument lambda matching test_grpo_trainer.py line 1160!
+        # Exact 5-argument lambda matching test_grpo_trainer.py!
         trainer._compute_loss_and_backward = lambda nlog_new, m, old, adv, n: loss_calls.append((nlog_new, m, old, adv, n))  # type: ignore[method-assign]
 
         trainer.train()
@@ -1159,8 +1200,6 @@ class TestGRPOTrainerExtensionsAndBridge(unittest.TestCase):
                         output_dir=str(out_dir),
                         gradient_accumulation_steps=2,
                         prompts_to_train=2,
-                        is_clip_max=2.0,
-                        kl_beta=0.02,
                         use_clip_grad_norm=True,
                         clip_grad_norm_max_norm=1.0,
                         disable_default_monitor=False,
@@ -1171,15 +1210,18 @@ class TestGRPOTrainerExtensionsAndBridge(unittest.TestCase):
                     client=client,
                     total_steps=2,
                 )
-                trainer = self.gt.GRPOTrainer(
-                    model_source="Qwen/Qwen3-4B-Instruct-2507",
-                    config=cfg,
-                    optimizer_dict={"type": "AdamW", "lr": 2e-5, "weight_decay": 0.0},
-                    callbacks=[cb],
+                trainer = self.ext.ExternalLoRAGRPOTrainer(
                     model=model,
                     tokenizer=tokenizer,
                     rollout_batch_source=source,
+                    config=cfg,
+                    optimizer_dict={"type": "AdamW", "lr": 2e-5, "weight_decay": 0.0},
                     weight_sync_hook=weight_sync_hook,
+                    is_clip_min=0.5,
+                    is_clip_max=2.0,
+                    kl_beta=0.02,
+                    callbacks=[cb],
+                    model_source="Qwen/Qwen3-4B-Instruct-2507",
                 )
 
                 def _fake_policy_nlog_probs(inp: np.ndarray, tgt: np.ndarray) -> _FakeTensor:
