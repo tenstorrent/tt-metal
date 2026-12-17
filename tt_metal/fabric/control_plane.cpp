@@ -799,10 +799,12 @@ void ControlPlane::validate_fabric_config_compatibility() {
         }
     }
 
-    // vc2 / mesh pass-through come from rtoptions, not FabricSettings; bit 0 = vc2, bit 1 = pass-through.
+    // vc2 / mesh pass-through / the Ethernet FEC decoder bypass come from rtoptions, not FabricSettings; bit 0 = vc2,
+    // bit 1 = pass-through, bit 2 = FEC decoder bypass (the two ends of a link must agree on the resend policy).
     const auto& rtoptions = this->rtoptions_.get();
-    uint8_t local_channel_flags =
-        (rtoptions.get_enable_fabric_vc2() ? 1u : 0u) | (rtoptions.get_enable_fabric_mesh_pass_through() ? 2u : 0u);
+    uint8_t local_channel_flags = (rtoptions.get_enable_fabric_vc2() ? 1u : 0u) |
+                                  (rtoptions.get_enable_fabric_mesh_pass_through() ? 2u : 0u) |
+                                  (rtoptions.get_fabric_eth_fec_decoder_bypass() ? 4u : 0u);
     std::vector<uint8_t> channel_flags(world_size);
     distributed_context.all_gather(
         ttsl::as_writable_bytes(ttsl::Span<uint8_t>{&local_channel_flags, 1}),
@@ -921,6 +923,11 @@ void ControlPlane::validate_fabric_config_compatibility() {
             (flags & 2u) == (ref_flags & 2u),
             flag_str(flags, 2u),
             flag_str(ref_flags, 2u));
+        check(
+            "fabric_eth_fec_decoder_bypass",
+            (flags & 4u) == (ref_flags & 4u),
+            flag_str(flags, 4u),
+            flag_str(ref_flags, 4u));
         TT_FATAL(
             mismatches.empty(),
             "Fabric settings other than fabric_config, mesh_id and host_rank must be identical on every rank, but "
@@ -3610,8 +3617,12 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_host_rdma_connection_i
         builder_context.requires_host_rdma(),
         "The fabric was built without host_rdma channels: set TT_METAL_ENABLE_FABRIC_HOST_RDMA=1 before fabric init");
     const auto& layout = builder_context.get_router_channel_layout(fabric_node_id, eth_chan);
-    TT_FATAL(!layout.senders[0].empty(), "Router {} eth chan {} has no VC0 senders", fabric_node_id, eth_chan);
-    const auto sender_channel = static_cast<uint32_t>(layout.senders[0].size() - 1);
+    TT_FATAL(
+        layout.host_rdma_sender.has_value(),
+        "Router {} eth chan {} has no host_rdma channel",
+        fabric_node_id,
+        eth_chan);
+    const uint32_t sender_channel = *layout.host_rdma_sender;
     TT_FATAL(
         sender_channel != get_worker_connected_sender_channel(),
         "Router {} eth chan {}: the host_rdma channel must not be the worker channel ({})",
