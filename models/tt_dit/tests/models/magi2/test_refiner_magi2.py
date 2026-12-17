@@ -11,6 +11,7 @@ model. MAGI2_FULL_SIZE=1 adds the window attention at the production size.
 from __future__ import annotations
 
 import math
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -28,6 +29,7 @@ from models.tt_dit.models.transformers.magi2.window_attention_magi2 import (
     BLOCK,
     RefinerWindowLayout,
     refiner_window_attention,
+    window_k_chunk,
 )
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.tests.models.magi2 import reference_shim_magi2 as shim
@@ -62,6 +64,8 @@ LATENT, N_TEXT = (16, 16, 24), 100
     [
         pytest.param(LATENT, N_TEXT, id="test-size"),
         pytest.param((63, 68, 120), 512, id="1088x1920", marks=FULL_SIZE),
+        # a prompt past 2,048 tokens (the reference repo's sample 1 with the image hint): 512-row K chunks
+        pytest.param((63, 68, 120), 2525, id="1088x1920-text2525", marks=FULL_SIZE),
     ],
 )
 def test_window_attention(mesh_device, latent, n_text, inputs):
@@ -72,14 +76,16 @@ def test_window_attention(mesh_device, latent, n_text, inputs):
     name = f"{latent}+{n_text},{inputs}"
     geometry = ref.RefinerWindowGeometry(latent, tr.BLOCK_SIZES, tr.RADIUS, n_text)
     layout = RefinerWindowLayout(geometry, sp, parts=4)
+    k_chunk = window_k_chunk(layout.rows_per_shard, tr.K_CHUNK)
     logger.info(f"{geometry.n_video} video + {n_text} text tokens, {geometry.n_windows} windows {geometry.grid}, "
-                f"{layout.rows_per_shard} rows per device, text blocks {layout.side_local} on shard {layout.side_shard}")  # fmt: skip
+                f"{layout.rows_per_shard} rows per device (K chunk {k_chunk}), text blocks {layout.side_local} on "
+                f"shard {layout.side_shard}")  # fmt: skip
     gen = torch.Generator().manual_seed(5)
     q, k, v = attention_inputs(inputs, hq, hkv, geometry.n_tokens, gen)
     axes = [SP_AXIS, None, None, None]
     tq, tk, tv = (tensor.from_torch(layout.to_rows(t), device=mesh_device, mesh_axes=axes) for t in (q, k, v))
     routing = layout.upload(mesh_device, hq, SP_AXIS)
-    program_config, compute, offset = sdpa_setup(mesh_device, q_chunk=BLOCK, k_chunk=tr.K_CHUNK, reserve="column",
+    program_config, compute, offset = sdpa_setup(mesh_device, q_chunk=BLOCK, k_chunk=k_chunk, reserve="column",
                                                  worker=tr.WORKER_GRID)  # fmt: skip
     ccl_manager = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Ring)
 
@@ -89,7 +95,13 @@ def test_window_attention(mesh_device, latent, n_text, inputs):
                                        ccl_core_grid_offset=offset)  # fmt: skip
         return layout.from_rows(tensor.to_torch(out, mesh_axes=axes).float())
 
-    out, again = run(), run()
+    t0 = time.time()
+    out = run()
+    ttnn.synchronize_device(mesh_device)
+    t1 = time.time()
+    again = run()
+    ttnn.synchronize_device(mesh_device)
+    logger.info(f"window attention {name}: {t1 - t0:.4f} s first, {time.time() - t1:.4f} s second (host clock)")
     assert torch.equal(out, again), "a second call gave another output"
 
     nw = geometry.n_windows
@@ -102,6 +114,15 @@ def test_window_attention(mesh_device, latent, n_text, inputs):
               rmse=BF16_RMSE, asserted=False)  # fmt: skip
     check(f"refiner_window_attention[{name}]", out[:, rows], expected, pcc=FLOOR_PCC, rmse=FLOOR_RMSE,
           asserted=inputs == "structured", windows=len(windows), sp=sp, lowered=True)  # fmt: skip
+
+
+def test_window_k_chunk():
+    """Full size: 256-row K chunks up to 2,048 text tokens (the text bucket's blocks), 512-row ones past that."""
+    for n_text, k_chunk in ((429, 256), (2029, 256), (2048, 256), (2049, 512), (2525, 512), (7000, 512)):
+        g = ref.RefinerWindowGeometry((63, 68, 120), tr.BLOCK_SIZES, tr.RADIUS, n_text)
+        lay = RefinerWindowLayout(g, 8, parts=4, text_blocks=-(-tr.text_slots(n_text) // BLOCK))
+        got = window_k_chunk(lay.rows_per_shard, tr.K_CHUNK)
+        assert got == k_chunk and lay.rows_per_shard // got <= 256, (n_text, lay.rows_per_shard, got)
 
 
 def test_window_layout():

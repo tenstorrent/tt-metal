@@ -125,7 +125,8 @@ def test_preview_step_time(mesh_device, low_precision):
 @MESH_PRODUCTION
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("low_precision", [False, True], ids=["lossless", "low_precision"])
-def test_refiner_pass_time(mesh_device, low_precision):
+@pytest.mark.parametrize("text_tokens", [TEXT_TOKENS, (2525, 429)], ids=["t2v-text", "long-text"])
+def test_refiner_pass_time(mesh_device, low_precision, text_tokens):
     tag = "low_precision" if low_precision else "lossless"
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), low_precision=low_precision)
     pipe.load_refiner(os.environ.get("MAGI2_REFINER_CACHE"))
@@ -133,11 +134,11 @@ def test_refiner_pass_time(mesh_device, low_precision):
     (t_len, _, _), _ = pipe.latent_shape(cfg.seconds, cfg.width, cfg.height)
     thw = pipe.refiner_latent_shape(t_len)
     gen = torch.Generator().manual_seed(SEED)
-    texts = _text_features(gen)
+    texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in text_tokens]
     tv = torch.randn(thw[0] * thw[1] * thw[2], cfg.z_dim, generator=gen)
-    seqs = [model.sequence(thw, n) for n in TEXT_TOKENS]
+    seqs = [model.sequence(thw, n) for n in text_tokens]
     rows = [model.prepare_text(s, x) for s, x in zip(seqs, texts)]
-    logger.info(f"refiner full size: latent {thw}, tokens {[s.n for s in seqs]}")
+    logger.info(f"refiner full size: latent {thw}, tokens {[s.n for s in seqs]}, K chunks {[s.k_chunk for s in seqs]}")
 
     def cfg_pass():
         """As the pipeline's refiner step: both forwards queued, then both downloaded (host output: synchronous)."""

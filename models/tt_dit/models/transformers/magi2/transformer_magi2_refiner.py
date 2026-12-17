@@ -48,7 +48,7 @@ from .layers_magi2 import (
 from .reference_magi2 import RefinerWindowGeometry
 from .rf_kernels import add_sumsq, sum_parts
 from .transformer_magi2 import Magi2PreviewTransformer, PostAdapter, PreAdapter, _safetensors_weight_map, get_coords
-from .window_attention_magi2 import BLOCK, RefinerWindowLayout, refiner_window_attention
+from .window_attention_magi2 import BLOCK, RefinerWindowLayout, refiner_window_attention, window_k_chunk
 
 HIDDEN, HEAD_DIM, Q_HEADS, KV_HEADS = 4096, 128, 32, 8
 INTERMEDIATE = int(HIDDEN * 4 * 2 / 3) // 4 * 4  # 10920
@@ -57,7 +57,7 @@ VIDEO, TEXT = 0, 2  # modality ids (no audio tokens in the refiner)
 NUM_LAYERS = 30
 # configs/magi2_refiner.json attn_config: 8x4x4 window blocks, grid mode, radius 2 on each axis.
 BLOCK_SIZES, RADIUS = (8, 4, 4), (2, 2, 2)
-K_CHUNK = 256
+K_CHUNK = 256  # the window attention's K chunk (larger only where a shard would need more than 256: window_k_chunk)
 # Fabric buffers per channel of the all-gather matmuls' muxes (the last core row): 16 keeps their circular buffers
 # (6 channels x 16 x 8 KB) below the window attention's L1 semaphores on that row; 24 reaches past them.
 AG_MUX_BUFFERS = 16
@@ -250,6 +250,7 @@ class RefinerAttention(Module):
         self.program_config, self.sdpa_compute, self.ccl_offset = sdpa_setup(
             dev, q_chunk=BLOCK, k_chunk=K_CHUNK, reserve="column", worker=WORKER_GRID
         )
+        self._program_configs = {K_CHUNK: self.program_config}  # K chunk -> program config
         self.kv8 = False  # K / V in bfloat8_b (low precision)
 
     def qkv_gate_weight(self) -> ttnn.Tensor:
@@ -285,8 +286,11 @@ class RefinerAttention(Module):
             ttnn.deallocate(k)
             ttnn.deallocate(v)
             k, v = k8, v8
+        if seq.k_chunk not in self._program_configs:
+            self._program_configs[seq.k_chunk] = sdpa_setup(self.layout.mesh_device, q_chunk=BLOCK, k_chunk=seq.k_chunk,
+                                                            reserve="column", worker=WORKER_GRID)[0]  # fmt: skip
         out = refiner_window_attention(q, k, v, seq.routing, ccl_manager=self.layout.ccl_manager,
-                                       sp_axis=self.layout.sp_axis, program_config=self.program_config,
+                                       sp_axis=self.layout.sp_axis, program_config=self._program_configs[seq.k_chunk],
                                        compute_kernel_config=self.sdpa_compute, ccl_core_grid_offset=self.ccl_offset)  # fmt: skip
         for t in (q, k, v):
             ttnn.deallocate(t)
@@ -423,6 +427,7 @@ class RefinerSequence:
         g = RefinerWindowGeometry(self.video_thw, BLOCK_SIZES, RADIUS, n_text)
         self.geometry = g
         self.rows = RefinerWindowLayout(g, layout.sp, parts=layout.tp, text_blocks=-(-text_slots(n_text) // BLOCK))
+        self.k_chunk = window_k_chunk(self.rows.rows_per_shard, K_CHUNK)  # 256 up to 2,048 text tokens at full size
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
         tor = self.rows.token_of_row

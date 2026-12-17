@@ -32,6 +32,19 @@ BLOCK = 128  # tokens per sparse block (the op's block_size and Q chunk): one 8x
 BAND = 2  # window rows per band of the window order
 
 
+MAX_K_PIECES = 256  # sparse_ring_sdpa: K chunks per shard
+
+
+def window_k_chunk(rows_per_shard: int, k_chunk: int) -> int:
+    """The K chunk for a shard of `rows_per_shard` rows: `k_chunk`, doubled while the shard would take more than
+    MAX_K_PIECES chunks. At full size (1088x1920, 63 latent frames) the 4,080 window blocks take 510 blocks per shard,
+    and 256 chunks of 256 rows hold 512: a prompt of more than 2,048 text tokens (17+ text blocks) needs 512-row
+    chunks."""
+    while -(-rows_per_shard // k_chunk) > MAX_K_PIECES:
+        k_chunk *= 2
+    return k_chunk
+
+
 @dataclass
 class WindowRouting:
     """A layout's device tensors: the block mask and counts, and the text blocks' page table."""
