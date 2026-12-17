@@ -228,4 +228,20 @@ def build_rollout_batch_source(
                 weight_sync_every=config.weight_sync_every,
                 **common,
             )
+        case "dgen_async":
+            from .dgen.dgen_async_rollout_batch_source import DGenAsyncRolloutBatchSource
+
+            dg = config.dgen_rollout
+            return DGenAsyncRolloutBatchSource(
+                worker_url=dg.worker_url,
+                control_url=dg.control_url,
+                weight_sender=client,
+                temperature=config.temperature,
+                top_k=config.top_k,
+                top_p=config.top_p,
+                weight_sync_every=config.weight_sync_every,
+                max_staleness=config.max_staleness,
+                rollout_queue_capacity=config.rollout_queue_capacity,
+                **common,
+            )
     raise ValueError(f"unsupported rollout_backend {config.rollout_backend!r}")

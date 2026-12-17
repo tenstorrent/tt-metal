@@ -104,20 +104,47 @@ class RolloutBackend:
     in_process: bool
     weight_push_before_training: bool
     transport: Literal["in_process", "mpi", "http"]
+    async_rollout: bool
     num_command_queues: int = 1
 
 
 ROLLOUT_BACKENDS = {
     "ttml_in_process_sync": RolloutBackend(
-        sampler="ttml", in_process=True, weight_push_before_training=False, transport="in_process"
+        sampler="ttml",
+        in_process=True,
+        weight_push_before_training=False,
+        transport="in_process",
+        async_rollout=False,
     ),
     "ttt_remote_sync": RolloutBackend(
-        sampler="ttt", in_process=False, weight_push_before_training=True, transport="mpi"
+        sampler="ttt",
+        in_process=False,
+        weight_push_before_training=True,
+        transport="mpi",
+        async_rollout=False,
     ),
     "ttt_remote_async": RolloutBackend(
-        sampler="ttt", in_process=False, weight_push_before_training=True, transport="mpi", num_command_queues=2
+        sampler="ttt",
+        in_process=False,
+        weight_push_before_training=True,
+        transport="mpi",
+        async_rollout=True,
+        num_command_queues=2,
     ),
-    "dgen_sync": RolloutBackend(sampler="dgen", in_process=False, weight_push_before_training=True, transport="http"),
+    "dgen_sync": RolloutBackend(
+        sampler="dgen",
+        in_process=False,
+        weight_push_before_training=True,
+        transport="http",
+        async_rollout=False,
+    ),
+    "dgen_async": RolloutBackend(
+        sampler="dgen",
+        in_process=False,
+        weight_push_before_training=True,
+        transport="http",
+        async_rollout=True,
+    ),
 }
 
 
@@ -182,13 +209,11 @@ class RemoteRolloutConfig:
     max_seq_len: int
     top_k: int = 32
     top_p: float = 1.0
-    # ttt_remote_async: scored batches buffered on each rank.
-    rollout_queue_capacity: int = 2
 
 
 @dataclass
 class DGenRolloutConfig:
-    """Disaggregated HTTP rollout settings for rollout_backend="dgen_sync"."""
+    """Disaggregated HTTP rollout settings for ``dgen_sync`` and ``dgen_async``."""
 
     worker_url: str
     sender_kvm_url: str
@@ -271,9 +296,11 @@ class GRPOConfig:
     dgen_rollout: Optional[DGenRolloutConfig] = None
     top_k: int = 32
     top_p: float = 1.0
-    # ttt_remote_async: drop a batch generated with weights more than max_staleness optimizer steps older than
+    # Async rollout backends: drop a batch generated with weights more than max_staleness optimizer steps older than
     # the policy. None means weight_sync_every.
     max_staleness: Optional[int] = None
+    # Async rollout backends: scored batches buffered between the rollout producer and trainer.
+    rollout_queue_capacity: int = 2
     # The YAML's training_config.precision block (master_dtype, reduce_dtype) as a dict; get_grpo_config reads it from
     # there. The trainer applies it once, right after the model is built and before its weights or a trainer
     # checkpoint load, so fp32 master weights resume unrounded and the optimizer state follows the stored dtype.
@@ -362,17 +389,19 @@ class GRPOConfig:
             self.max_staleness = self.weight_sync_every
         if self.max_staleness < 0:
             raise ValueError(f"grpo_config: 'max_staleness' must be >= 0 (got {self.max_staleness}).")
-        if self.rollout_backend == "ttt_remote_async":
+        if self.rollout_queue_capacity < 1:
+            raise ValueError(f"grpo_config: 'rollout_queue_capacity' must be >= 1 (got {self.rollout_queue_capacity}).")
+        if self.backend.async_rollout:
             if self.weight_sync_every % self.num_iterations != 0:
                 raise ValueError(
-                    "grpo_config: rollout_backend='ttt_remote_async' needs 'weight_sync_every' to be a multiple of "
-                    f"'num_iterations' (got {self.weight_sync_every} and {self.num_iterations}), because the "
-                    "trainer pushes weights only between generation batches."
+                    f"grpo_config: rollout_backend={self.rollout_backend!r} needs 'weight_sync_every' to be a "
+                    f"multiple of 'num_iterations' (got {self.weight_sync_every} and {self.num_iterations}), because "
+                    "the trainer pushes weights only between generation batches."
                 )
             if self.max_staleness < self.weight_sync_every - self.num_iterations:
                 raise ValueError(
                     f"grpo_config: max_staleness={self.max_staleness} < weight_sync_every - num_iterations="
-                    f"{self.weight_sync_every - self.num_iterations} locks rollout_backend='ttt_remote_async': "
+                    f"{self.weight_sync_every - self.num_iterations} locks rollout_backend={self.rollout_backend!r}: "
                     "training waits for a fresh batch from inference, and inference waits for new weights from "
                     "training, forever. 'max_staleness' >= 'weight_sync_every' - 'num_iterations' is required."
                 )
@@ -1347,11 +1376,11 @@ class GRPOTrainer:
                     bridge=ThreadedWeightBridge.sender(peer_rank=TTT_RANK, mesh_device=mesh_device),
                     queue=RolloutQueue.consumer(
                         peer_rank=TTT_RANK,
-                        capacity=cfg.remote_rollout.rollout_queue_capacity,
+                        capacity=cfg.rollout_queue_capacity,
                         num_generations=cfg.num_generations,
                     ),
                 )
-            case "dgen_sync":
+            case "dgen_sync" | "dgen_async":
                 from .dgen.dgen_rollout_batch_source import wait_for_worker_ready
                 from .dgen.kvm_weight_bridge import KvmWeightSender
                 from .grpo_ttml_model import weights_ref_hf_dict
@@ -1436,7 +1465,7 @@ class GRPOTrainer:
                     bridge=ThreadedWeightBridge.receiver(peer_rank=TTML_RANK, submeshes=self.rollout_sampler.submeshes),
                     queue=RolloutQueue.producer(
                         peer_rank=TTML_RANK,
-                        capacity=cfg.remote_rollout.rollout_queue_capacity,
+                        capacity=cfg.rollout_queue_capacity,
                         num_generations=cfg.num_generations,
                     ),
                     rollout_batch_source=InProcessRolloutBatchSource(

@@ -2,8 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Disaggregated weight staging, transfer bridge, and HTTP rollout source for GRPO training."""
+"""Disaggregated weight staging, transfer bridge, and HTTP rollout sources for GRPO training."""
 
+from .dgen_async_rollout_batch_source import DGenAsyncRolloutBatchSource, DGenAsyncSyncStats
 from .dgen_rollout_batch_source import DGenRolloutBatchSource, DGenSyncStats, wait_for_worker_ready
 from .http_client import http_json, wait_for_http_health
 from .kvm_weight_bridge import KvmWeightReceiver, KvmWeightSender, WeightTransferStats
@@ -18,6 +19,8 @@ from .weight_table import (
 
 __all__ = [
     "DEFAULT_MAX_CHUNK_BYTES",
+    "DGenAsyncRolloutBatchSource",
+    "DGenAsyncSyncStats",
     "DGenRolloutBatchSource",
     "DGenSyncStats",
     "KvmWeightReceiver",

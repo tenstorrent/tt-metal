@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+import time as _time
 import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Sequence, Tuple
@@ -23,6 +24,7 @@ from ttml.models.llama import Llama, LlamaConfig
 
 from ttml.trainers.grpo_trainer import distributed, grpo_trainer, rollout_batch_source
 from ttml.trainers.grpo_trainer.dgen import (
+    dgen_async_rollout_batch_source,
     dgen_rollout_batch_source,
     http_client,
     kvm_weight_bridge,
@@ -1378,6 +1380,482 @@ def test_build_rollout_batch_source_wires_dgen_sync_on_device(tmp_path):
     finally:
         if src is not None:
             src.close()
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_dgen_async_config_and_rollout_batch_source_wiring():
+    assert "dgen_async" in ROLLOUT_BACKENDS
+    backend = ROLLOUT_BACKENDS["dgen_async"]
+    assert backend.sampler == "dgen"
+    assert backend.in_process is False
+    assert backend.weight_push_before_training is True
+    assert backend.transport == "http"
+    assert backend.async_rollout is True
+    assert ROLLOUT_BACKENDS["dgen_sync"].async_rollout is False
+    assert ROLLOUT_BACKENDS["ttt_remote_async"].async_rollout is True
+
+    cfg = get_grpo_config(
+        {
+            "training_config": {
+                "grpo_config": {
+                    **_BASE_GRPO_YAML_FIELDS,
+                    "rollout_backend": "dgen_async",
+                    "weight_sync_every": 2,
+                    "max_staleness": 5,
+                    "rollout_queue_capacity": 4,
+                    "top_k": 16,
+                    "top_p": 0.9,
+                }
+            },
+            "dgen_rollout_config": {
+                "worker_url": "http://127.0.0.1:30000/",
+                "control_url": "http://127.0.0.1:30001/",
+                "sender_kvm_url": "http://127.0.0.1:8080",
+                "train_pb_path": "/tmp/train.pb",
+            },
+        }
+    )
+    assert cfg.rollout_queue_capacity == 4
+    assert cfg.max_staleness == 5
+    src = rollout_batch_source.build_rollout_batch_source(
+        cfg,
+        sampler=None,
+        client=None,
+        prompts=[[1, 2], [3, 4]],
+        extra_columns={},
+        batch_prompts=1,
+        tokenizer=None,
+        reward_funcs=[],
+    )
+    assert isinstance(src, dgen_async_rollout_batch_source.DGenAsyncRolloutBatchSource)
+    assert src._max_staleness == 5
+    assert src._queue.maxsize == 4
+    assert src._top_k == 16
+    assert src._top_p == 0.9
+
+    with pytest.raises(TypeError):
+        dgen_async_rollout_batch_source.DGenAsyncRolloutBatchSource(  # type: ignore[call-arg]
+            worker_url="http://127.0.0.1:30000",
+            weight_sender=None,  # type: ignore[arg-type]
+            prompts=[[1, 2]],
+            extra_columns={},
+            batch_prompts=1,
+            tokenizer=None,
+            reward_funcs=[],
+            num_generations=1,
+            max_completion_length=4,
+        )
+
+    with pytest.raises(ValueError, match="needs a top-level 'dgen_rollout_config' section"):
+        get_grpo_config(
+            {"training_config": {"grpo_config": {**_BASE_GRPO_YAML_FIELDS, "rollout_backend": "dgen_async"}}}
+        )
+
+    with pytest.raises(ValueError, match="locks rollout_backend='dgen_async'"):
+        get_grpo_config(
+            {
+                "training_config": {
+                    "grpo_config": {
+                        **_BASE_GRPO_YAML_FIELDS,
+                        "rollout_backend": "dgen_async",
+                        "weight_sync_every": 3,
+                        "max_staleness": 1,
+                    }
+                },
+                "dgen_rollout_config": {
+                    "worker_url": "http://127.0.0.1:30000",
+                    "sender_kvm_url": "http://127.0.0.1:8080",
+                    "train_pb_path": "/tmp/train.pb",
+                },
+            }
+        )
+
+
+def test_kvm_sender_pack_and_migrate_packed_split_on_device(monkeypatch, tmp_path):
+    device = _device()
+    template_w, _ = _make_bf16_tensor(device, (1, 1, 64, 64), seed=701)
+    updated_w, expected_w = _make_bf16_tensor(device, (1, 1, 64, 64), seed=702)
+
+    received: List[Dict[str, Any]] = []
+    copy_calls = {"n": 0}
+    orig_copy = ttnn.copy
+
+    def _counting_copy(src, dst, *args, **kwargs):
+        copy_calls["n"] += 1
+        return orig_copy(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(ttnn, "copy", _counting_copy)
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            received.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            raw = json.dumps({"status": "SUCCESSFUL"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv, thread, base_url = _serve_http(_Handler)
+    sender = None
+    try:
+        sender = kvm_weight_bridge.KvmWeightSender(
+            mesh_device=device,
+            template_weights={"layer0.weight": template_w},
+            kvm_url=base_url,
+            receiver_kvm_id="decode-0",
+            pb_path=str(tmp_path / "split.pb"),
+        )
+        copy_calls["n"] = 0
+
+        pad_s = sender.pack_weights({"layer0.weight": updated_w})
+        assert pad_s > 0.0
+        assert copy_calls["n"] == 1
+        assert received == []
+
+        readback = _reassemble_slot_tensors_from_table(
+            sender.table,
+            sender.send_pads,
+            slot=0,
+            num_banks=weight_table._num_dram_banks(device),
+        )
+        assert torch.equal(readback["layer0.weight"], expected_w)
+
+        stats = sender.migrate_packed(dst_slot=0, pad_copy_s=pad_s)
+        assert copy_calls["n"] == 1
+        assert stats.dst_slot == 0
+        assert stats.pad_copy_s == pad_s
+        assert stats.rpc_gbps >= 0.0
+        assert len(received) == 1
+        assert received[0]["dst_slot"] == 0
+        assert received[0]["receiver"] == "decode-0"
+    finally:
+        if sender is not None:
+            sender.close()
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_dgen_async_overlaps_kvm_migration_with_live_rollouts_on_device(monkeypatch, tmp_path):
+    device = _device()
+    model = _make_tiny_llama()
+    state: Dict[str, Any] = {
+        "weight_version": 0,
+        "paused": False,
+        "generate_during_migrate": 0,
+        "migrate_started": threading.Event(),
+        "allow_migrate_finish": threading.Event(),
+        "block_next_migrate": False,
+        "fail_commit_version": None,
+        "events": [],
+    }
+    lock = threading.Lock()
+
+    class _WorkerAndKvmHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _reply(self, code, obj):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            if self.path == "/migrate":
+                dst_slot = int(body["dst_slot"])
+                with lock:
+                    should_block = state["block_next_migrate"]
+                    state["block_next_migrate"] = False
+                    state["events"].append(f"migrate_start:s{dst_slot}")
+                if should_block:
+                    state["migrate_started"].set()
+                    state["allow_migrate_finish"].wait(timeout=5.0)
+                with lock:
+                    state["events"].append(f"migrate_done:s{dst_slot}")
+                self._reply(200, {"status": "SUCCESSFUL"})
+            elif self.path == "/generate":
+                with lock:
+                    if state["migrate_started"].is_set() and not state["allow_migrate_finish"].is_set():
+                        state["generate_during_migrate"] += 1
+                    wver = state["weight_version"]
+                _time.sleep(0.01)
+                self._reply(
+                    200,
+                    {
+                        "output_ids": [10, 11],
+                        "meta_info": {
+                            "output_token_logprobs": [[-0.2, 10], [-0.3, 11]],
+                            "weight_version": wver,
+                        },
+                    },
+                )
+            elif self.path == "/pause_generation":
+                with lock:
+                    state["paused"] = True
+                    state["events"].append("pause")
+                self._reply(200, {"status": "ok"})
+            elif self.path == "/commit_weights":
+                with lock:
+                    if not state["paused"]:
+                        self._reply(409, {"error": "worker is not paused"})
+                        return
+                    ver = int(body["weight_version"])
+                    if state["fail_commit_version"] == ver:
+                        state["events"].append(f"commit_fail:v{ver}")
+                        self._reply(500, {"error": f"injected commit failure v={ver}"})
+                        return
+                    state["weight_version"] = ver
+                    state["events"].append(f"commit:v{ver}:s{body['slot']}")
+                self._reply(200, {"status": "ok", "weight_version": ver})
+            elif self.path == "/flush_cache":
+                with lock:
+                    if not state["paused"]:
+                        self._reply(409, {"error": "worker is not paused"})
+                        return
+                    state["events"].append("flush")
+                self._reply(200, {"status": "ok"})
+            elif self.path == "/resume_generation":
+                with lock:
+                    state["paused"] = False
+                    state["events"].append("resume")
+                self._reply(200, {"status": "ok"})
+            else:
+                self._reply(404, {})
+
+    srv, thread, url = _serve_http(_WorkerAndKvmHandler)
+    sender = kvm_weight_bridge.KvmWeightSender(
+        mesh_device=device,
+        template_weights=weights_ref_hf_dict(model),
+        kvm_url=url,
+        pb_path=str(tmp_path / "async_train.pb"),
+    )
+    orig_pack = sender.pack_weights
+
+    def _recording_pack(weights):
+        with lock:
+            state["events"].append("pack")
+        return orig_pack(weights)
+
+    monkeypatch.setattr(sender, "pack_weights", _recording_pack)
+    tok = types.SimpleNamespace(decode=lambda ids, **kw: " ".join(str(x) for x in ids))
+    src = dgen_async_rollout_batch_source.DGenAsyncRolloutBatchSource(
+        worker_url=url,
+        weight_sender=sender,
+        prompts=[[1, 2], [3, 4], [5, 6]],
+        extra_columns={},
+        batch_prompts=1,
+        tokenizer=tok,
+        reward_funcs=[lambda completions, **kw: [1.0] * len(completions)],
+        num_generations=2,
+        max_completion_length=4,
+        weight_sync_every=1,
+        max_staleness=2,
+        rollout_queue_capacity=2,
+    )
+    try:
+        # Step 0: synchronous initial push.
+        src.update_weights(model, step=0)
+        assert state["weight_version"] == 0
+        assert state["paused"] is False
+
+        it = iter(src)
+        b0 = next(it)
+        assert b0.rollout.weight_version == 0
+
+        # Step 1: overlapped background push while live /generate runs concurrently.
+        with lock:
+            state["block_next_migrate"] = True
+        block_s = src.update_weights(model, step=1)
+        assert block_s < 1.0
+        assert state["migrate_started"].wait(timeout=2.0)
+
+        b1 = next(it)
+        assert b1.rollout.weight_version == 0
+        deadline = _time.monotonic() + 2.0
+        while state["generate_during_migrate"] == 0 and _time.monotonic() < deadline:
+            _time.sleep(0.01)
+        assert state["generate_during_migrate"] > 0
+
+        # Step 2: must join v=1 background thread (including commit+resume) before repacking slot 0.
+        def _release_soon():
+            _time.sleep(0.15)
+            state["allow_migrate_finish"].set()
+
+        releaser = threading.Thread(target=_release_soon, daemon=True)
+        releaser.start()
+        src.update_weights(model, step=2)
+        releaser.join(timeout=2.0)
+
+        # Step 3: inject commit failure; verify /resume_generation still runs in finally and error surfaces.
+        with lock:
+            state["fail_commit_version"] = 3
+        src.update_weights(model, step=3)
+        src.close()
+
+        assert state["paused"] is False
+        assert state["weight_version"] == 2
+        with pytest.raises(RuntimeError, match="background weight sync failed"):
+            src._raise_if_background_error()
+
+        ev = state["events"]
+        pack_indices = [i for i, e in enumerate(ev) if e == "pack"]
+        assert len(pack_indices) == 4
+        # Verify v1 pause -> commit -> flush -> resume ordering and join-before-repack for v2.
+        v1_commit = ev.index("commit:v1:s0")
+        v1_pause = ev.index("pause", pack_indices[1])
+        v1_flush = ev.index("flush", v1_commit)
+        v1_resume = ev.index("resume", v1_flush)
+        assert pack_indices[1] < v1_pause < v1_commit < v1_flush < v1_resume < pack_indices[2]
+        # Verify v3 failed commit still ran resume afterwards.
+        v3_fail = ev.index("commit_fail:v3")
+        assert "resume" in ev[v3_fail + 1 :]
+    finally:
+        src.close()
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_dgen_async_staleness_filter_drops_stale_batches(monkeypatch):
+    versions = iter([0, 1, 2, 3])
+    tok = types.SimpleNamespace(decode=lambda ids, **kw: "ok")
+
+    src = dgen_async_rollout_batch_source.DGenAsyncRolloutBatchSource(
+        worker_url="http://127.0.0.1:1",
+        weight_sender=None,  # type: ignore[arg-type]
+        prompts=[[1, 2], [3, 4]],
+        extra_columns={},
+        batch_prompts=1,
+        tokenizer=tok,
+        reward_funcs=[lambda completions, **kw: [1.0] * len(completions)],
+        num_generations=2,
+        max_completion_length=4,
+        weight_sync_every=1,
+        max_staleness=1,
+        rollout_queue_capacity=4,
+    )
+
+    def _fake_generate_batch(prompts, extra):
+        v = next(versions, 3)
+        repeated = [list(p) for p in prompts for _ in range(2)]
+        return grpo_trainer.RolloutBatch(
+            weight_version=v,
+            prompts=repeated,
+            completions=[[7, 8] for _ in repeated],
+            logprobs=np.full((len(repeated), 4), -0.5, dtype=np.float32),
+        )
+
+    monkeypatch.setattr(src, "_generate_batch", _fake_generate_batch)
+    try:
+        # At step=3 and max_staleness=1:
+        #   v=0 (age 3) -> dropped
+        #   v=1 (age 2 == max_staleness + 1) -> dropped
+        #   v=2 (age 1 == max_staleness) -> kept with rollouts_dropped == 2
+        #   v=3 (age 0) -> kept with rollouts_dropped == 0
+        src._step = 3
+        src._pushed_version = 3
+        batches = list(src)
+        assert len(batches) == 2
+        assert batches[0].rollout.weight_version == 2
+        assert batches[0].rollouts_dropped == 2
+        assert batches[1].rollout.weight_version == 3
+        assert batches[1].rollouts_dropped == 0
+    finally:
+        src.close()
+
+
+def test_dgen_async_producer_respects_queue_capacity_without_overgenerating(monkeypatch):
+    generated = {"count": 0}
+    lock = threading.Lock()
+    tok = types.SimpleNamespace(decode=lambda ids, **kw: "ok")
+
+    src = dgen_async_rollout_batch_source.DGenAsyncRolloutBatchSource(
+        worker_url="http://127.0.0.1:1",
+        weight_sender=None,  # type: ignore[arg-type]
+        prompts=[[1, 2], [3, 4], [5, 6]],
+        extra_columns={},
+        batch_prompts=1,
+        tokenizer=tok,
+        reward_funcs=[lambda completions, **kw: [1.0] * len(completions)],
+        num_generations=1,
+        max_completion_length=4,
+        weight_sync_every=1,
+        max_staleness=2,
+        rollout_queue_capacity=2,
+    )
+
+    def _counting_generate(prompts, extra):
+        with lock:
+            generated["count"] += 1
+        repeated = [list(p) for p in prompts]
+        return grpo_trainer.RolloutBatch(
+            weight_version=0,
+            prompts=repeated,
+            completions=[[7, 8] for _ in repeated],
+            logprobs=np.full((len(repeated), 4), -0.5, dtype=np.float32),
+        )
+
+    monkeypatch.setattr(src, "_generate_batch", _counting_generate)
+    try:
+        src._start_producer_if_needed()
+        _time.sleep(0.35)
+        with lock:
+            assert generated["count"] == 2
+    finally:
+        src.close()
+
+
+def test_dgen_async_missing_weight_version_raises():
+    class _MissingVersionHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            raw = json.dumps(
+                {
+                    "output_ids": [10, 11],
+                    "meta_info": {"output_token_logprobs": [[-0.2, 10], [-0.3, 11]]},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv, thread, url = _serve_http(_MissingVersionHandler)
+    tok = types.SimpleNamespace(decode=lambda ids, **kw: "ok")
+    src = dgen_async_rollout_batch_source.DGenAsyncRolloutBatchSource(
+        worker_url=url,
+        weight_sender=None,  # type: ignore[arg-type]
+        prompts=[[1, 2]],
+        extra_columns={},
+        batch_prompts=1,
+        tokenizer=tok,
+        reward_funcs=[lambda completions, **kw: [1.0] * len(completions)],
+        num_generations=1,
+        max_completion_length=4,
+        weight_sync_every=1,
+        max_staleness=1,
+        rollout_queue_capacity=1,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="missing meta_info.weight_version"):
+            next(iter(src))
+    finally:
+        src.close()
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=5.0)
