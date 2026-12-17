@@ -10241,6 +10241,26 @@ place pcn 2 ibw 8 in0 tt -> in0 amm (14.43 -> 13.28 us priced), QB2 sub86o in pl
 +0.036 -> -0.052 / -0.005 / -0.007; the set stamped -0.0077 / 0.0669 -> -0.0080 / 0.0669, solved +0.0046 -> +0.0043 /
 0.0569. Device: the moved cells, Galaxy forced pcn 2 ibw 8 vs ibw 16 beside the picks.
 
+**FIT2 piece 4 (2026-12-17): on PLN's closed form and HRV2's column model; the sub-device read's ILNOC1 term
+(HRV2-1).** The branch merges tcheda/automatmul-pln (db3f2740460) and tcheda/automatmul-hrv2 (d8e517c2e9f). With
+HRV2's WeightLayout::bank_row a sub-device view keeps the die's ILNOC1 pair, so mode1d_program.cpp gives every reader of
+the rectangle but the sender a cross bank read on NoC1 (west cores, phys x < 9, the east bank; east cores the west
+bank). l1_resp_link_row_bytes (NAT-4's busiest response link of the sub-device read, the bound the door model is maxed
+with) now routes those responses on NoC1 (Y then X from the bank's NoC1 door, noc::EP_NOC1) and the rest on NoC0 (X
+then Y from EP_NOC0), each tile at its flits; the bound is the busiest link of either NoC (the pair from the legacy
+door table's shared row, banks 0 / 4, as il_tail_frac; on HRV2's column model). The m32 sub-device picks on the column
+model (FIT2's harness with HRV2's geometry: model columns, the die's bank rows), the same on every die: in place pcn 2
+ibw 8 amm blind (13.16 us priced; the head's tt blind 14.44-14.76), sub84 prep pcn 2 ibw 8 tt near (QB2 12.79, Galaxy
+13.01), sub86o prep pcn 2 ibw 8 amm blind (12.00).
+- **PLN-5 (FIT2 owns it): open until the device ABBA.** On the prep cells PLN's door factor makes the tt and amm in0
+  senders tie (the strip door binds both: Galaxy sub84 prep near 2 / 8: strip period 1661 cycles, the in0 chain 1535 tt
+  / 1271 amm) and the tie order (§2.0) takes tt; PLN measured amm near 0.9 % faster there (289412). The same structure
+  (in0 chain at 92 % / 77 % of the strip period) on il_q27_inproj_m128 prep measured the other way (tt 4.8 % faster,
+  289411), so the tie order is not changed on this evidence. The near layout prices 4 % over blind on sub86o prep
+  (amm 12.48 / 12.00): the coupling term (door_kresp: doors whose responses share links) charges the near layout's
+  converging responses; the ABBA measures near / blind x tt / amm at 2 / 8 (and PLN's 2 / 16 tt blind) on QB2 d0-d1 and
+  the Galaxy against the head's picks on every die.
+
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
 Branch `tcheda/automatmul-r2d`. Tools: `scratchpad/r2d/` (`h/`: FIT's harness copy with `nat=1`, an in-place weight
