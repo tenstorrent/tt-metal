@@ -28,3 +28,19 @@ Inputs: ex4 picture /home/smarton/fasth3/data/t1444/frames/ex4-first.png, prompt
   through `fasth3-score --device --list`; verdict; then the code change for the arm that holds.
 - Not yet done: `ttp machines change add blx04 ...` for `/home/smarton/fasth3/data/t2019`; delete
   `/home/smarton/fasth3/data/t2019/tmp-synth/`.
+
+## State 17:02 PST 12-16 (run 8159)
+
+- J2 = broker job 344 on yyz2-c21u08 (send tag `j2b`, runner label `j2`; the first send `t2019-j2` failed at staging, nothing ran).
+  rc file of the send: `tt-project/state/runs/8159/t2019-j2b.rc`.
+- J1's copy runs detached as `t2019-pull1b` (rc file `tt-project/state/runs/8159/t2019-pull1b.rc`); arm A's folder is here
+  (`/home/smarton/fasth3/data/t2019/out/j1/A`, 6 clips + rows.jsonl), arm B's is on its way.
+- The chain `tt-project/t2019/chain2019.sh` runs detached as `t2019-chain` (log and rc in the run folder): after J1's copy it
+  reads arm B (`post2019.sh B`), scores A and B on the VBench device backend, waits for J2, sends it once more as `j2r` if it
+  ran out of time, copies `out/j2`, reads C and C2, scores them, makes the tables again and removes the copied folders from
+  the box. State: `/home/smarton/fasth3/data/t2019/chain/`. Wake check:
+  `tt-project/harness/bin/ttp detach --check tt-project/state/runs/8159/t2019-chain.rc`.
+- Next step for the wake: read `read/FIRST-B.txt`, `TABLE-<arm>.txt` (flicker and background first), view the sheets and 2x
+  crops in `/home/smarton/fasth3/private/t2019-hyperflow-matmul/<arm>/`, write `read/look-<arm>.tsv`, run
+  `post2019.sh <arm>` again for the verdict, post the rows; then the code change for the best arm that holds (B, else C2,
+  else C), its test and its device proof. No push.
