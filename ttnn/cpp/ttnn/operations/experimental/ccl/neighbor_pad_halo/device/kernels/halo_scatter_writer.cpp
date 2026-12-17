@@ -4,35 +4,28 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
-#include "api/core_local_mem.h"
+#include "api/scratchpad.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 // Repack into a persistent padded buffer [outer, Hp, Wp, C]: fill the INTERIOR from the unpadded activation `x`
 void kernel_main() {
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);        // interior source (unpadded activation)
-    const uint32_t compact_addr = get_arg_val<uint32_t>(1);  // border source (compact halo buffer)
-    const uint32_t dst_addr = get_arg_val<uint32_t>(2);      // padded output
-    const uint32_t stick_start = get_arg_val<uint32_t>(3);
-    const uint32_t stick_count = get_arg_val<uint32_t>(4);
+    const uint32_t stick_start = get_arg(args::stick_start);
+    const uint32_t stick_count = get_arg(args::stick_count);
 
-    constexpr uint32_t page_size = get_compile_time_arg_val(0);
-    constexpr uint32_t outer = get_compile_time_arg_val(1);  // B*T frames
-    constexpr uint32_t Hp = get_compile_time_arg_val(2);     // padded H = Hd + 2*pH
-    constexpr uint32_t Wp = get_compile_time_arg_val(3);     // padded W = Wd + 2*pW
-    constexpr uint32_t Hd = get_compile_time_arg_val(4);
-    constexpr uint32_t Wd = get_compile_time_arg_val(5);
-    constexpr uint32_t pH = get_compile_time_arg_val(6);
-    constexpr uint32_t pW = get_compile_time_arg_val(7);
-    constexpr uint32_t cb_id = get_compile_time_arg_val(8);
-    constexpr uint32_t batch = get_compile_time_arg_val(9);  // sticks per barrier batch (= cb pages)
+    constexpr uint32_t page_size = get_arg(args::page_size);
+    constexpr uint32_t outer = get_arg(args::outer);  // B*T frames
+    constexpr uint32_t Hp = get_arg(args::Hp);        // padded H = Hd + 2*pH
+    constexpr uint32_t Wp = get_arg(args::Wp);        // padded W = Wd + 2*pW
+    constexpr uint32_t Hd = get_arg(args::Hd);
+    constexpr uint32_t Wd = get_arg(args::Wd);
+    constexpr uint32_t pH = get_arg(args::pH);
+    constexpr uint32_t pW = get_arg(args::pW);
+    constexpr uint32_t batch = get_arg(args::batch);  // sticks per barrier batch (= staging entries)
 
-    constexpr auto x_args = TensorAccessorArgs<10>();
-    constexpr auto compact_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
-    constexpr auto dst_args = TensorAccessorArgs<compact_args.next_compile_time_args_offset()>();
-    const auto x_src = TensorAccessor(x_args, x_addr, page_size);
-    const auto compact = TensorAccessor(compact_args, compact_addr, page_size);
-    const auto dst = TensorAccessor(dst_args, dst_addr, page_size);
+    const auto x_src = TensorAccessor(tensor::x);
+    const auto compact = TensorAccessor(tensor::compact);
+    const auto dst = TensorAccessor(tensor::dst);
 
     constexpr uint32_t frame_stride = Hp * Wp;
     constexpr uint32_t n_int = outer * Hd * Wd;  // interior sticks
@@ -43,8 +36,7 @@ void kernel_main() {
     constexpr uint32_t bb3 = bb2 + w_sec;        // end of W-left
 
     Noc noc;
-    CircularBuffer staging(cb_id);
-    const uint32_t l1_base = staging.get_write_ptr();
+    Scratchpad<uint8_t> staging(scratch::staging);
     const uint32_t end = stick_start + stick_count;
 
     // Map a global stick index to its padded-buffer page. Border sticks sit in the compact buffer in global order,
@@ -91,18 +83,17 @@ void kernel_main() {
         const uint32_t n = (end - gi < batch) ? (end - gi) : batch;
         // Batch of reads: src -> staging entries, one barrier.
         for (uint32_t k = 0; k < n; k++) {
-            const CoreLocalMem<uint8_t> entry(l1_base + k * page_size);
             if (gi + k < n_int) {
-                noc.async_read(x_src, entry, page_size, {.page_id = gi + k}, {});
+                noc.async_read(x_src, staging, page_size, {.page_id = gi + k}, {.offset_bytes = k * page_size});
             } else {
-                noc.async_read(compact, entry, page_size, {.page_id = gi + k - n_int}, {});
+                noc.async_read(
+                    compact, staging, page_size, {.page_id = gi + k - n_int}, {.offset_bytes = k * page_size});
             }
         }
         noc.async_read_barrier();
         // Batch of writes: staging entries -> padded pages, one barrier.
         for (uint32_t k = 0; k < n; k++) {
-            noc.async_write(
-                CoreLocalMem<uint8_t>(l1_base + k * page_size), dst, page_size, {}, {.page_id = dst_page(gi + k)});
+            noc.async_write(staging, dst, page_size, {.offset_bytes = k * page_size}, {.page_id = dst_page(gi + k)});
         }
         noc.async_write_barrier();
     }
