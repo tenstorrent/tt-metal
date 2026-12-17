@@ -386,15 +386,19 @@ tt::tt_metal::TensorSpec Conv3dDeviceOperation::compute_output_specs(
     W_out += 2 * args.output_pad_w;
 
     ttnn::Shape output_shape({N, T_out, H_out, W_out, C_out});
-    ttnn::Shape padded_output_shape({N, T_out, H_out, W_out, padded_C_out});
 
     const auto& memory_config = args.output_mem_config;
     auto dtype = args.dtype;
 
+    // Only the channels are padded, to whole tiles. An alignment on the last dim says so; one reverse-engineered
+    // from the padded shape would also pin W_out, and with it every program keyed by the output's row width.
     return tt::tt_metal::TensorSpec(
         output_shape,
-        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
-            dtype, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), memory_config, output_shape, padded_output_shape));
+        tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
+            dtype,
+            tt::tt_metal::PageConfig(Layout::ROW_MAJOR),
+            memory_config,
+            tt::tt_metal::Alignment({padded_C_out})));
 }
 
 Tensor Conv3dDeviceOperation::create_output_tensors(
