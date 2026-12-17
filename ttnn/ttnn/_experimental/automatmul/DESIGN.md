@@ -9933,7 +9933,23 @@ stamped clock per hook; `tools/clkan.py` / `tools/clkdbg.py`: solved vs stamped 
   - Where it does not help: bs_* m256 (the il read costs 28.5 vs 21.2 us at M 256) and bs_rm / bs_cm m1024. There the
     untransposed write link is not the busiest term (out_l1_link_cycles 6864 natural vs 8448 permuted against a
     16896-flit transposed alternative).
-- Device (QB2 / Galaxy, below): DEVICE_RESULTS.
+- **Device, QB2 (exabox 289684, qb2-120-p03t06 die 0, tree 0c6052e7798; reset first, end reset served, host reset on
+  exit rc=0).** ws_p512, every arm its own process, AMM_CKC=1, the AICLK stamped, sustained us (a / b):
+
+  | arm | in place | prepared |
+  |---|---|---|
+  | old (default: strips, 2/6/16 1x3 pad) | 41.641 / 41.653 at 1.344 GHz | 33.937 / 34.052 |
+  | owl (2D_OWL1: strips 1x2) | 41.044 / 41.037 | 33.945 / 34.185 |
+  | **natw (2D_NATW + 2D_OWL1: il read, 1x2)** | **33.891 / 33.977 at 1.22 GHz** | 33.955 / 34.226 (unchanged plan) |
+  | tt (ds r3 ci8 ibw4 acc1) | 99.771 / 99.758 | |
+
+  - natw in place is 0.815 of old and 0.340 of tt, and equals the prepared weight. PCC 0.999969, the same as old.
+  - Zones (prvb2_zones.py, zcap, the last profiled call): the kernel span is 40.8k / 40.9k cycles natw vs 57.0k / 56.3k
+    old (prepared 40.2-40.5k in 286144). The busiest writer's W_WR is 10.4k vs 21.7k. The read and the multicast are
+    unchanged.
+  - Mechanism confirmed. The 2D_NATW move passes on QB2.
+  - The die runs the natural-order program at 1.22 GHz, against 1.344 for the scattered one (§2.49 C7: the idle
+    write phase lowers its power).
 
 **2D_RESP / 2D_QPATH / 2D_OWL1 against 286143 (Galaxy) and 286144 / 286188 (QB2): held, and why.** Each arm was priced
 forced at its own stamped clock (priced / measured; `tools/arms.py`, `arms_286143.txt`, `arms_qb2.txt`):
@@ -9968,8 +9984,19 @@ forced at its own stamped clock (priced / measured; `tools/arms.py`, `arms_28614
      16896 transposed, the opposite of the device's order. The candidates are on the read side: the in0 senders of a
      block-sharded input reading two senders per shard row (in0_shard_cap prices the shard core's port only, not the
      routes), and the K-row bank pattern of pcm 4 / pcn 6. Not found here (§4 R2D-1).
-  2. **The 2D block-depth loss.** ibw 16 vs 8 measured +5.8 % (dt_dn tr), +1.9 % (bs_cm_m256 prep, Galaxy) and -2.9 %
+  2. **The 2D block-depth loss.** ibw 16 vs 8 measured +5.8 % (dt_dn tr), +1.9 % (bs_cm_m256 prep, Galaxy) and -3.2 %
      (bs_cm_m1024 prep, QB2). Both directions occur and the price has neither (as 1D's BLK-1, §2.46) (§4 R2D-2).
+     - QB2 zones (289684, dt_dn_bf16_bf4_m1024 in place, tr 3/7 1x4 amm, forced; kernel span 100.6k / 101.5k cycles at
+       ibw 8 vs 109.9k / 111.0k at ibw 16, the same +9 % in cycles as the Galaxy):
+       - The steady block period per K tile is the same at both depths: 5.47k per 8 tiles = 684, and 10.85k per 16 =
+         678. Both run at about 32.5 cycles per pair, the HiFi2 MVMUL floor.
+       - The ibw 16 loss is the fill and the tail. Block 0's compute starts at 11.4k vs 6.0k (its in1 read and
+         multicast scale with ibw: R_BAR k0 ends at 12.3k vs 5.7k). The kernel's tail after the last write is 9.1k vs
+         6.8k.
+       - The price gets the fill growth about right (+4.4k vs +5.4k). It loses the order through its per-block period:
+         5844 / 11237 cycles a block against the device's 5.47k / 10.85k. That is ~380 cycles a block over-priced at
+         both depths, so the price saves 8 x 380 by halving the blocks, which the device does not. The over-price sits
+         in the pair cycles (34.8 / 33.4 priced vs 32.5 measured): mm_pair_cycles' fitted per-call terms (§4 PRV-4).
   3. **QPATH is wrong as derived.** Unlike RESP and OWL1, it moves the arms it touches away from the device: Galaxy
      q27_o_p512 prep ibw 12 goes 1.010 -> 1.033 (its q1 adds 1.2 us at 0.819 GHz, with ibw 8 unchanged), and QB2
      tra_m128 prep 1x3 pad goes 1.036 -> 1.043. The per-path Q (NIU_Q + (DOOR_RD + REQ_VC_BUF x hops) / senders) is
