@@ -217,7 +217,7 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
                            uint64_t(c1->sub_w), uint64_t(c1->nslot0), uint64_t(c1->nslot1), uint64_t(c1->in0_amm),
                            uint64_t(c1->corner), uint64_t(c1->place), uint64_t(int64_t(c1->east_anchor)),
                            uint64_t(c1->geo_gx), uint64_t(c1->geo_gy), uint64_t(c1->w_interleaved),
-                           uint64_t(c1->fence_early)}) {
+                           uint64_t(c1->fence_early), uint64_t(c1->ded)}) {
             combine(h, v);
         }
         for (int x : c1->phys_x) {
@@ -240,6 +240,11 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
                        uint64_t(L.epi.idt), uint64_t(L.epi.bias), uint64_t(L.epi.bdt), uint64_t(L.arg_tables),
                        uint64_t(L.epi.tra)}) {
         combine(h, v);
+    }
+    // FAB (DESIGN.md 2.41 item 4): a program built without the fabric bit is never reused with it (and back); off adds
+    // nothing, so the default key is unchanged
+    if (L.fabric) {
+        combine(h, 0xFAB1ULL);
     }
     if (L.epi.act.has_value()) {
         combine(h, std::hash<std::string>{}(L.epi.act->op));

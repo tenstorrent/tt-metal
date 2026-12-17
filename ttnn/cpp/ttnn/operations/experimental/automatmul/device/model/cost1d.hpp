@@ -117,6 +117,12 @@ struct Cfg {
     // KRN7: the plan's fence pick (an output of pricing, Terms::fence_early, set by the planner on the chosen cfg; never
     // an input of the price)
     bool fence_early = false;
+    // FAB (DESIGN.md 2.41 item 4, under the fabric bit only): the dedicated in0 sender. The slices keep the blind corner
+    // layout (the SE corner core is a receiver like the others); one extra core one row below the box's SE corner
+    // reads the activation pages whole on NoC0 (RISCV_0, the MRISC doors: no 1 KiB split) and multicasts them into
+    // the box on NoC1 (RISCV_1); no compute, no weight columns, no output (mode1d_program.cpp, kernels in0d_rd.cpp /
+    // in0d_mc.cpp)
+    bool ded = false;
 };
 
 struct Terms {
@@ -154,6 +160,7 @@ struct CandKw {
     Geo geo;
     std::optional<Segs> segs;
     bool dst16 = false;  // ISR-7
+    bool ded = false;    // FAB: offer the dedicated in0 sender (Cfg::ded): the fabric bit with a DRAM activation
 };
 
 // ---- geometry

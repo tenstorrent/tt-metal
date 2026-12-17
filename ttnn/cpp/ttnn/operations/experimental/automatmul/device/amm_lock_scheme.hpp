@@ -54,21 +54,54 @@ inline bool fence_early_astream() { return fence_early_mode() == FenceEarly::All
 
 // Every DRAM read on NoC1 at most RD1_MAX bytes per command (GLM QB2 hang session, 2026-12-16: the fabric routers'
 // local writes are acked on NoC1, so NoC1 carries acks whatever automatmul does; reads above 1 KiB stay on NoC0).
-// Pricing study first (debug hook RD1_SPLIT=1, KRN 2026-12-16): NoC1 activation / il reads split, the transposed 2D
-// (weight strips on NoC1) and the swapped BANDS variant (weight on NoC1) not offered.
 inline constexpr uint32_t RD1_MAX = 1024;
-inline bool rd1_split() { const auto v = debug::get_or("RD1_SPLIT", "0"); return v == "1" || v == "2"; }
-// RD1_SPLIT=2 (pricing study): the transposed 2D re-oriented (weight strips on NoC0, the in0 pages on NoC1 split),
+
+// The fabric bit (FAB, DESIGN.md 2.41 item 4; coordinator 2026-12-16: scoped). Set while a call on a mesh of more than
+// one device with fabric enabled (tt::tt_fabric::GetFabricConfig(mesh) != DISABLED) is planned and its programs are
+// built: every NoC1 DRAM read of the program is then at most RD1_MAX bytes per command (kernels/amm_rd1.h, the kernels'
+// AMM_RD1), larger reads only on NoC0, and the planner prices the split reads and offers only programs that can obey it
+// (no transposed 2D: its weight strips are NoC1 reads; no swapped BANDS: its weight stream is on NoC1). The bit is in
+// the plan key and the program-cache key (NativeLaunch::fabric). Single die, or fabric off: no bit, nothing changes.
+// A thread-local scope: the planner's memos that depend on it are banked per bit.
+namespace lock_detail {
+inline thread_local bool t_fabric = false;
+}  // namespace lock_detail
+inline bool fabric_bit() { return lock_detail::t_fabric; }
+struct FabricScope {
+    bool old;
+    explicit FabricScope(bool on) : old(lock_detail::t_fabric) { lock_detail::t_fabric = on; }
+    ~FabricScope() { lock_detail::t_fabric = old; }
+    FabricScope(const FabricScope&) = delete;
+    FabricScope& operator=(const FabricScope&) = delete;
+};
+
+// The split reads' price applies under the bit, or under the pricing-study hook RD1_SPLIT=1 / 2 (KRN 2026-12-16;
+// offline only: 1 the transposed 2D and the swapped BANDS not offered, 2 the transposed 2D re-oriented)
+inline bool rd1_split() {
+    if (fabric_bit()) {
+        return true;
+    }
+    const auto v = debug::get_or("RD1_SPLIT", "0");
+    return v == "1" || v == "2";
+}
+// RD1_SPLIT=2 (pricing study only): the transposed 2D re-oriented (weight strips on NoC0, the in0 pages on NoC1 split),
 // priced with the transposed geometry's other terms unchanged (its multicast routes are the transposed program's)
-inline bool rd1_tr_reorient() { return debug::get_or("RD1_SPLIT", "0") == "2"; }
+inline bool rd1_tr_reorient() { return !fabric_bit() && debug::get_or("RD1_SPLIT", "0") == "2"; }
 inline uint32_t rd1_pieces(double bytes) { return bytes <= RD1_MAX ? 1u : uint32_t((bytes + RD1_MAX - 1) / RD1_MAX); }
-// RD1_WS (pricing study, RISC cycles; unset: the plain split, every piece a full request at its kernel's issue cost):
-// the stateful 1 KiB issue (set_state once per bank, then one with_state per piece, as wstream) costs each further
-// piece of a split read RD1_WS cycles. -> the read's issue in full requests of c_full cycles.
+// The issue of each further <= 1 KiB piece of a split read, RISC cycles. amm_dram_read issues every piece as a plain
+// noc_async_read: Measured 34.4 cycles a command (RDP probe, exabox 285845, QB2 p01t01 die 0, 1.35 GHz: one core, an
+// 8 KiB run cut into 1 KiB plain reads with no per-page address arithmetic; DESIGN.md 2.41 "RDP probe results"). The
+// first piece is the kernel's own per-page issue. Pricing-study hook RD1_WS overrides it (unset outside the bit: the
+// plain split, every piece a full request at its kernel's issue cost).
+inline constexpr double RD1_WS_PLAIN = 34.4;
 inline double rd1_ws() {
     const auto v = debug::get_or("RD1_WS", "");
-    return v.empty() ? -1.0 : std::stod(v);
+    if (!v.empty()) {
+        return std::stod(v);
+    }
+    return fabric_bit() ? RD1_WS_PLAIN : -1.0;
 }
+// -> the issue of a read of `pieces` commands, in full requests of c_full cycles
 inline double rd1_iss(double pieces, double c_full) {
     const double ws = rd1_ws();
     return (pieces <= 1.0 || ws < 0.0) ? pieces : 1.0 + (pieces - 1.0) * ws / c_full;

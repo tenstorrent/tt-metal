@@ -29,6 +29,9 @@
 // semaphores start at 0 every launch. A member without an output (K-split partial sender) posts an empty last batch.
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#ifdef AMM_RD1
+#include "amm_rd1.h"  // FAB: amm_read / amm_read_page under AMM_RD1
+#endif
 #include "api/debug/kernel_profiler.hpp"
 #ifdef AMM_OUT_PERM_WB
 #define AMM_OCOL(c) ((((c) % AMM_OUT_PERM_WB) << 3) + (c) / AMM_OUT_PERM_WB)
@@ -118,7 +121,11 @@ void kernel_main() {
         cb_reserve_back(cb_bias, w);
         const uint32_t l1b = get_write_ptr(cb_bias);
         for (uint32_t n = 0; n < w; ++n) {
+#ifdef AMM_RD1
+            amm_read_page(AMM_OCOL(c0 + n), s_bias, l1b + n * btb);  // FAB
+#else
             noc_async_read_page(AMM_OCOL(c0 + n), s_bias, l1b + n * btb);
+#endif
         }
         noc_async_read_barrier();
         cb_push_back(cb_bias, w);
@@ -200,7 +207,11 @@ void kernel_main() {
                             const uint32_t dbank = r % 8, j = (r / 8) * KR + t;
                             const uint32_t nt = left < KR - t ? left : KR - t;  // tiles k, k+8, ... of this run
                             if constexpr (IN_MODE == 1 && NUM_DRAM_BANKS == 8) {
+#ifdef AMM_RD1
+                                amm_read<true>(  // FAB
+#else
                                 noc_async_read(
+#endif
                                     get_noc_addr_from_bank_id<true>(dbank, in_addr + (row * KT8 + j) * act_tb),
                                     l1,
                                     nt * act_tb);
@@ -214,7 +225,11 @@ void kernel_main() {
                                 const uint32_t page0 = row * Kt_in + 8 * j + dbank;
                                 uint32_t bank = page0 % IN_NBANKS, off = in_addr + (page0 / IN_NBANKS) * act_tb;
                                 for (uint32_t i = 0; i < nt; ++i) {
+#ifdef AMM_RD1
+                                    amm_read<IS_DRAM>(get_noc_addr_from_bank_id<IS_DRAM>(bank, off), l1, act_tb);
+#else
                                     noc_async_read(get_noc_addr_from_bank_id<IS_DRAM>(bank, off), l1, act_tb);
+#endif
                                     l1 += act_tb;
                                     bank += 8;
                                     while (bank >= IN_NBANKS) {
@@ -241,7 +256,11 @@ void kernel_main() {
                         uint32_t bank = page % IN_NBANKS;
                         uint32_t off = in_addr + (page / IN_NBANKS) * act_tb;
                         for (uint32_t k = 0; k < kb; ++k) {
+#ifdef AMM_RD1
+                            amm_read<IS_DRAM>(get_noc_addr_from_bank_id<IS_DRAM>(bank, off), l1, act_tb);
+#else
                             noc_async_read(get_noc_addr_from_bank_id<IS_DRAM>(bank, off), l1, act_tb);
+#endif
                             l1 += act_tb;
                             if (++bank == IN_NBANKS) {
                                 bank = 0;

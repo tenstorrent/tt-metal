@@ -178,6 +178,7 @@ NativeDescriptor native_descriptor(const NativeLaunch& L, const AutomatmulInputs
     io.cb_room = L.cb_room;
     io.kernel_dir = L.kernel_dir;
     io.w_buffer = tensor_args.w.buffer();  // NWT-3 (the in-place in1 CB)
+    io.fabric = L.fabric;  // FAB
     tt::tt_metal::ProgramDescriptor pd;
     std::vector<bands::IoSlot> io_slots;
     if (const auto* bc = std::get_if<AutomatmulBandsProgramConfig>(&L.config)) {
@@ -240,6 +241,9 @@ NativeDescriptor native_descriptor(const NativeLaunch& L, const AutomatmulInputs
         pd = std::move(mp.program);
         io_slots = std::move(mp.io_slots);
     }
+    if (L.fabric) {  // FAB (DESIGN.md 2.41 item 4): AMM_RD1 on every NoC1 kernel
+        guard::dram::apply_fabric_bit(pd);
+    }
     return NativeDescriptor{std::move(pd), std::move(io_slots)};
 }
 
@@ -255,7 +259,9 @@ NativeCachedProgram native_create(
     guard::check_program(pd, cost::geometry(*L.weight));  // GRD: K5 / K6 / K7 before launch (DESIGN.md §1.2 K6)
     // KRN: DRAM doors, the response-VC lock and the posted writes' fence before launch (DESIGN.md 2.41); a program is
     // built once per call signature, so the check never runs on a cached call
-    guard::dram::check_program(pd);
+    // FAB (DESIGN.md 2.41 item 4): the real fabric bit (under it the routers' acked NoC1 DRAM writes count: every NoC1
+    // DRAM read must be <= 1 KiB), the door rules under both door tables (the die's is one of them)
+    guard::dram::check_program_all_tables(pd, "program", L.fabric);
     if (L.weight->ox || L.weight->oy) {  // NAT-4: built on a sub-device view (local cores): to the die's cores
         to_sub_device(pd, io_slots, L.weight->ox, L.weight->oy);
     }

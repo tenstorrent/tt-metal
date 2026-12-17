@@ -20,6 +20,10 @@ ones this package applies (the ops' arguments):
   CCL_LINE=1          C++ (GCL): a collective weight prepared under it runs its axis' groups as lines even where the
                       fabric closes them into rings (the line schedule's test on a torus-cabled Galaxy)
   CCL_MC=1            C++ (GCL): FusedAG on a Galaxy group gathers by fabric multicast instead of store-and-forward
+  FABRIC_BIT=1        C++: plan and build every call under the fabric bit (DESIGN.md 2.41 item 4: NoC1 DRAM reads
+                      <= 1 KiB per command) also on one die or with fabric off (A / B only; it only adds splits)
+  1D_DED=0            C++: under the fabric bit, the 1D dedicated in0 sender (in0d_rd.cpp / in0d_mc.cpp) not offered
+                      (A / B only)
   1D_ILQ=0            C++: the in-place interleaved weight's 1D read priced at CH_MED on one core's timeline (the price
                       before NTP, DESIGN.md 2.30) instead of the row groups and the request-merge rule (A / B only)
   1D_ILR=0            C++: the 1D il candidates priced by the fluid il read only, not refined by the request-level
@@ -95,7 +99,8 @@ KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "KRESP", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
-                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV"})
+                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV",
+                   "FABRIC_BIT", "1D_DED"})
 
 
 def _check(names, where):
