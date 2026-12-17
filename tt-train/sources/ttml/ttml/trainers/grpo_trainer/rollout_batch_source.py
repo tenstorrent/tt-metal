@@ -66,6 +66,8 @@ def validate_rollout_batch(
         if len(c) > max_completion_length:
             raise RuntimeError(f"row {r}: completion length {len(c)} > max_completion_length {max_completion_length}")
         valid = lp[r, : len(c)]
+        if mask is not None:
+            valid = valid[mask[r, : len(c)] > 0]
         if not np.all(np.isfinite(valid)) or np.any(valid > 1e-3):
             raise RuntimeError(f"row {r}: invalid behavior log-probs (non-finite or > 0)")
 
