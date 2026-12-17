@@ -16,6 +16,25 @@
 #include "api/core_local_mem.h"
 #include "ttnn/operations/matmul/device/kernels/gather_in0_shard_k.hpp"
 
+#ifdef IN0_UNALIGNED_K
+#include "api/dataflow/dataflow_api.h"
+#include "ttnn/operations/kernel_helper_functions/pad_tile.hpp"
+
+// pad_last_ktile drains stores before compute or the ring can read the shard.
+template <uint32_t in0, uint32_t shard_width>
+FORCE_INLINE void pad_in0_ring_shard(uint32_t addr, uint32_t ring_idx, uint32_t shard_height) {
+    constexpr uint32_t last_tile = IN0_UNALIGNED_K / tt::constants::TILE_WIDTH;
+    constexpr uint32_t last_w = IN0_UNALIGNED_K % tt::constants::TILE_WIDTH;
+    constexpr uint32_t tile_height = get_tile_hw(in0) / tt::constants::TILE_WIDTH;
+    if (ring_idx == last_tile / shard_width) {
+        for (uint32_t row = 0; row < shard_height; ++row) {
+            const uint32_t tile = row * shard_width + last_tile % shard_width;
+            pad_last_ktile<get_dataformat(in0), last_w, tile_height>(addr + tile * get_tile_size(in0));
+        }
+    }
+}
+#endif
+
 // Writes the shard at `addr` to the same address on the next core, unless it is empty, then signals that
 // core's ring semaphore. The next core counts shards by the semaphore, so an empty shard is still
 // signalled; nothing reads its slot.

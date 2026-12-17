@@ -54,6 +54,9 @@ void kernel_main() {
     // publishing it to compute moves no data.
     dfb_in0.reserve_back(shard_size_in_tiles);
     const uint32_t local_shard_read_addr = dfb_in0.get_write_ptr();
+#ifdef IN0_UNALIGNED_K
+    pad_in0_ring_shard<dfb::in0, shard_width_in_tiles>(local_shard_read_addr, ring_idx, shard_height_in_tiles);
+#endif
     dfb_in0.push_back(shard_size_in_tiles);
 
     // in2 holds the other ring_size - 1 shards in arrival order. Every ring core runs the same
