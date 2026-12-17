@@ -10015,6 +10015,117 @@ is priced here. The candidate that was left (K_RESP with 120-flit packets) was r
 row multicast and the in1 column multicast share. FIT2 derives it for MC_2S / MC_RECV_SLOW, and the 2D terms take the
 same form when it is forwarded. Not changed here.
 
+### 2.51 The instruction cache: per-block loops against RISCV NC's 512 B I$ (ICACHE, 2026-12-17)
+
+Branch `tcheda/automatmul-icache`. Tools: `scratchpad/icache/` (`icloops.py`: natural loops of a kernel ELF and their
+I$ working set; `mock/`: mock-device JIT of the KRN7 cells, `mock_cmp.py` = cmp4r.py's case building without timing;
+`dev/`: the device job `ic.sbatch` / `icab.sh`, arms new / old / new+nop / old+nop; `tools/ab_ic.py`).
+
+**Mechanism (FIT-1b, §2.48).** Instruction cache per RISC (tt-isa-documentation InstructionCache.md, WH and BH):
+RISCV B 2 KiB, T0 2 KiB, **T1 512 B**, T2 2 KiB, **NC 512 B**. Blackhole has no NCRISC IRAM (bh_hal.cpp) and the
+prefetcher is off (tt-metal sets RISC_PREFETCH_CTRL for Wormhole only; not changed here: a device setting). A loop whose
+executed code exceeds its RISC's cache is refetched from L1 every iteration (>= 8 cycles a 16 B line), and how many lines
+miss depends on where the compiler puts them: the +-0.4 % layout lottery of FIT-1b.
+
+**Measure.** `icloops.py` builds the CFG of each mock-JIT ELF (`objdump -dl`), takes every natural loop (back edge
+u -> h: the blocks reachable from h that reach u without passing h), and counts the distinct 16 B lines of its body
+plus the lines of every function it calls (cold callees and their call stubs excluded: functions named *cold* or in
+.text.unlikely). Every conditional path inside the loop counts, so it is an upper bound on the executed path per
+iteration. Fits = working set <= the RISC's cache.
+
+**Inventory, head b10086ad493 (16 KRN7 cells x in place / prepared, fabric off; largest loop per ELF, bytes):**
+
+| kernel | RISC (I$) | head | this branch |
+|---|---|---|---|
+| in0r_il (1D il receiver) block loop | NC (512) | 540-608 | 460-500 |
+| amm_out_r1 subblock loop (every 1D writer) | NC (512) | 1184-1280 | 592-624 |
+| in0r_wr / tt_mm2d_in0_receiver block loop | NC (512) | 148-160 | unchanged |
+| in0s_wr (amm in0 sender; mm2d_in0_sender.cpp) | NC (512) | 864-1120 a block | unchanged |
+| in0s_tt_wr (tt in0 sender) | NC (512) | 636-672 a block | unchanged |
+| mm2d_in0_sender (2D) | NC (512) | 1808 | unchanged |
+| wstream (BANDS) | NC (512) | 2112 | unchanged |
+| wdist (ROWS) | NC (512) | 832 | unchanged |
+| compute.cpp (BANDS / ROWS) | T1 (512) | 768-848 | unchanged |
+| mm2d_compute (1D / 2D) | T1 (512) | 1104-2064 | unchanged |
+| mm2d_compute | T0 (2048) | 1664-2864 | unchanged |
+| astream_out (BANDS / ROWS) | B (2048) | 1968-2320 | unchanged |
+| mm2d_in1_sender_writer, mm2d_in1_receiver_writer, in0d_rd | B (2048) | <= 1056 | fits |
+| compute.cpp T0 / T2, mm2d_compute T2 | 2048 | <= 1808 | fits |
+
+Under the fabric bit (AMM_DEBUG FABRIC_BIT=1, the AMM_RD1 kernels): the 1D senders become in0d_mc (304-336, fits) /
+in0d_rd (B, fits); in0r_il's loop is 500-608 (DRAM weights 528-608: two read commands per bf8 tile and the accessor's
+bank math; an L1 weight 500); the rest as above.
+
+**Changes (kernels only; the same NoC calls, VCs, doors and order).**
+- in0r_il.cpp: the receiver loop is its own out-of-line function (the writer is no longer inlined into the same
+  function and its code no longer sits between the loop's lines); order 0 is one loop per role (a core with a cross bank
+  runs the reads; a core without one has no per-block test); the TRB8 cross read visits only the matching r (no test per
+  r); the cross read's L1 destination by increments. Under AMM_RD1 an L1 weight's cross reads go whole
+  (`amm_read<false>`: they are not DRAM reads); DRAM reads stay split (amm_dram_read).
+- amm_out_r1.h: out of line (noinline); the fence-early issue (last subblock) and the padded pops are cold helpers;
+  one flat subblock loop (row-major, the same waits / writes / fences / flushes / pops in the same order as the two nested
+  loops: every core has nsbw >= 1, mode1d_program's cdiv(last_bw, sw)).
+- amm_rd1.h amm_dram_read: one noc_async_read call site (the same <= AMM_RD1_MAX commands in the same order).
+- Tried and rejected (mock ELFs): -Os on the 1D kernels (NoC helpers outlined, working sets grow: in0s_wr 864 -> 944);
+  the writer's page writes in a noinline helper (592 -> 784: prologue + spills); the cross read in a noinline lambda
+  (464 -> 560-720); bank / offset counters in the writer (592 -> 656); the DRAM cross-tile address by a stride from the
+  accessor (fabric on 592 -> 552, fabric off 464 -> 480; dropped).
+
+**What does not fit, and why.**
+- The in0 senders. Per block they issue the activation pages (per-page bank lookup and a read command), a 2-packet
+  linked multicast write, a flag multicast and the CB handshakes, all inline NoC command sequences: 650-1100 B. The
+  stateful API (*_set_state / *_with_state, approved 2026-12-17) has no multicast form (its writes are unicast), so the
+  multicast write and flag cannot use it, and raw command-buffer writes are not allowed. Held unless the probe shows
+  them moving.
+- The writer subblock loop (592-624 B): the inline posted write, its fence bookkeeping (last / land / vc / mask per
+  page), the CB wait / pop and spills; the restructures above made it larger. It runs once per output subblock (decode:
+  1-2 times per call), not per K block.
+- in0r_il under the fabric bit (DRAM weights 528-608 B).
+- BANDS / ROWS / 2D NCRISC, BRISC astream_out, TRISC compute (LLK-inlined math / unpack code): scoped by evidence (the
+  probe below): restructure the ones whose timing moves with layout.
+
+**Offline gates.** krn audit (fp_model/krn build.sh + summ.py) over the 830 runs: fabric off 858 programs, fabric=1 857;
+doors OK in both, 0 exposed, 0 build failures (kernel-only change: the program descriptors are unchanged). Mock-JIT
+builds of every KRN7 cell, both variants, fabric off and on, compile (-Werror). 830 / 332 pick diff and the 551 / 547
+accuracy: unchanged (no C++ change).
+
+**Device (template v2, one tree b10086ad493, kernels per arm through AMM_KERNEL_DIR): QB2 290779, Galaxy 290780.**
+Race on new (bands d1 il d2 rows, 100 k producer calls each, both consumer NoCs, planted check), again under the fabric
+bit; io on new; ABBA over n0 (new) / b0 (head) / n4 (new + one `nop` at every kernel_main's top) / b4 (head + nop),
+tags a, c in that order and b, d reversed, every KRN7 cell in place and prepared. Pass: n0 / b0 not slower beyond noise,
+n4 / n0 within noise (the layout lottery gone where the loops fit); b4 / b0 per mode is the probe of the kernels left
+over the cache.
+**Results (2026-12-17).** Safety, both platforms: race 0 bad words (5 cases x 100 k, both consumer NoCs, planted check
+1), also under FABRIC_BIT=1; io 610 passed, 2 skipped; resets served. Ratios: mean over tags a-d (per-tag in
+`out_290779/`, `out_290780/` via tools/ab_ic.py); noise reference (289399) 0.9994-1.0008.
+
+| cell / variant | QB2 new/old | QB2 new+nop/new | QB2 old+nop/old | Galaxy new/old | Galaxy new+nop/new | Galaxy old+nop/old |
+|---|---|---|---|---|---|---|
+| tra_m32 in place | **0.9960** | 1.0003 | **1.0043** | 1.0009 | 0.9982 (noisy) | 0.9971 (noisy) |
+| wl1_m32 in place | **0.9978** | 1.0003 | 1.0005 | **1.0030** | 0.9999 | 1.0008 |
+| il_q27_inproj_m128 in place | 0.9988 | 1.0007 | 0.9993 | 0.9995 | 1.0005 | 0.9995 |
+| sub84_m32 in place | 0.9992 | 1.0004 | 1.0002 | 0.9996 | 1.0002 | 1.0003 |
+| sub86o_m32 in place | **1.0014** | **1.0015** | 1.0003 | **1.0021** | **1.0011** | 1.0005 |
+| wl1ws_m32 in place | **1.0031** (noisy) | 1.0022 (noisy) | 1.0014 | 0.9992 (noisy) | 0.9992 | 0.9985 (noisy) |
+| tra_m32 prep | 1.0025 (noisy) | 0.9990 | 0.9995 | 0.9990 (noisy) | 1.0017 | 0.9990 |
+| th16_bf8_m32 prep (BANDS) | 0.9999 | **1.0057** | **1.0061** | 1.0004 | **1.0054** | **1.0052** |
+| th16_bf4_m16 prep | 1.0002 | **1.0053** | **1.0067** | 1.0000 | **1.0052** | **1.0044** |
+| th16_bf16_m16 prep | 1.0001 | **1.0035** | **1.0033** | 0.9998 | **1.0041** | **1.0046** |
+| l70_wo prep | 1.0001 | **1.0011** | **1.0014** | 0.9996 | **1.0013** | **1.0010** |
+| wl1_m32 prep (BANDS) | 1.0000 | **1.0012** | **1.0012** | 0.9996 | **1.0011** | 1.0008 |
+| qsa_kv_m4096 prep (ROWS) | 0.9997 | **1.0036** | **1.0035** | 0.9999 | 1.0001 | 0.9999 |
+| every other cell / variant (BANDS in place, l70_qkv, l70_ff1, dt_up, trb, dt_dn m1024 2D, il_q27 prep, sub84 prep, sub86o prep) | 0.9992-1.0005 | 0.9981-1.0008 | 0.9986-1.0009 | 0.9993-1.0003 | 0.9981-1.0006 | 0.9985-1.0003 |
+
+- The fitted loops remove tra_m32 in place's lottery (QB2 old +0.43 % with a nop, new +0.03 %) and FIT-1b's wl1_m32
+  +0.25 % on QB2.
+- **Not landed:** it fails "no cell slower". sub86o in place is slower on both platforms (+0.14 % / +0.21 %) and still
+  moves with a nop; wl1_m32 in place is +0.30 % on the Galaxy. The 1D programs keep loops over their caches (the tt / amm
+  in0 senders 650-1100 B on NC, mm2d_compute's TRISC1 loops 1.1-2 KB), whose layout this change shifted.
+- BANDS prepared calls are layout-sensitive by up to 0.5-0.7 % on both platforms (old and new alike), the in-place BANDS
+  calls with the same wstream / compute binaries are not: the kernels that differ are astream_out's variant and wstream's
+  runtime path (the piece loop for strips, the fast-row loop in place). Attribution job QB2 291143 (one nop per RISC
+  group: NC / B / TRISCs) pending.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
