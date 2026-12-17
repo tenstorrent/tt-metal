@@ -39,21 +39,6 @@ seed 123 and guidance 1.0, and its first edit image (1536x1024) as the input ima
 medians vary by up to 15% between runs: its denoising time is steady, but the image encoder and the
 gaps between the stages are not.
 
-First request at a new size, 4 steps, untraced, after the pipeline's warm-up at 1024x1024 with and
-without an input image, with an empty kernel cache. The input image is 1536x1152.
-
-| Size                    | T3K (2x4 WH) main | stack  | QuietBox 2 (2x2 BH) main | stack  | Galaxy (4x8 BH) main | stack  |
-| ----------------------- | ----------------- | ------ | ------------------------ | ------ | -------------------- | ------ |
-| 1184x1024               | —                 | 1.59 s | 39.1 s                   | 1.06 s | fails                | 0.65 s |
-| 1536x1536               | —                 | 2.78 s | 36.6 s                   | 1.88 s | 55.5 s               | 0.67 s |
-| 1024x2048               | —                 | 2.47 s | 23.7 s                   | 1.76 s | 40.0 s               | 0.85 s |
-| 768x768, 1 input image  | —                 | 1.52 s | 30.3 s                   | 0.90 s | 51.2 s               | 0.70 s |
-| 1024x512, 1 input image | —                 | 1.35 s | 28.8 s                   | 0.80 s | 50.9 s               | 0.78 s |
-
-Main compiles 106–207 programs per new size. The stack compiles none, except 2 programs without new
-kernels for the Galaxy's two edits below 1 MP. Main fails in its warm-up on the T3K, and at 1184x1024
-on the Galaxy.
-
 ## Sizes and editing
 
 `resolutions` (by default 1024x1024 and 2048x2048) are chosen per call with `width` and `height`.

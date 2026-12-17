@@ -601,7 +601,7 @@ def test_distributed_group_norm(
     tt_model = DistributedGroupNorm.from_torch(
         torch_ref=torch_model,
         mesh_device=mesh_device,
-        cluster_axis=cluster_axis,
+        cluster_axes=[cluster_axis],
         mesh_axis=None,
         ccl_manager=ccl_manager,
         activation_fn=activation_fn,
@@ -683,8 +683,7 @@ def test_distributed_group_norm_2d(
     tt_model = DistributedGroupNorm.from_torch(
         torch_ref=torch_model,
         mesh_device=mesh_device,
-        cluster_axis=h_axis,
-        second_cluster_axis=w_axis,
+        cluster_axes=[h_axis, w_axis],
         mesh_axis=None,
         ccl_manager=ccl_manager,
         activation_fn=activation_fn,
@@ -791,7 +790,7 @@ def test_distributed_group_norm_fused_vs_unfused_silu(
         return DistributedGroupNorm.from_torch(
             torch_ref=torch_model,
             mesh_device=mesh_device,
-            cluster_axis=cluster_axis,
+            cluster_axes=[cluster_axis],
             mesh_axis=None,
             ccl_manager=ccl_manager,
             activation_fn=activation_fn,
@@ -868,7 +867,7 @@ def test_distributed_group_norm_program_cache_hit(
     tt_model = DistributedGroupNorm.from_torch(
         torch_ref=torch_model,
         mesh_device=mesh_device,
-        cluster_axis=cluster_axis,
+        cluster_axes=[cluster_axis],
         mesh_axis=None,
         ccl_manager=ccl_manager,
     )
@@ -1035,8 +1034,7 @@ def test_distributed_group_norm_sizes_one_program(
     tt_model = DistributedGroupNorm.from_torch(
         torch_ref=torch_model,
         mesh_device=mesh_device,
-        cluster_axis=h_axis,
-        second_cluster_axis=w_axis if two_axes else None,
+        cluster_axes=[h_axis, w_axis] if two_axes else [h_axis],
         mesh_axis=None,
         ccl_manager=ccl_manager,
         activation_fn="silu",
@@ -1117,8 +1115,7 @@ def test_distributed_group_norm_image_padding(*, mesh_device: ttnn.MeshDevice, h
     tt_model = DistributedGroupNorm.from_torch(
         torch_ref=torch_model,
         mesh_device=mesh_device,
-        cluster_axis=h_axis,
-        second_cluster_axis=w_axis if two_axes else None,
+        cluster_axes=[h_axis, w_axis] if two_axes else [h_axis],
         mesh_axis=None,
         ccl_manager=ccl_manager,
         activation_fn="silu",

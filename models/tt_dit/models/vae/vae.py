@@ -1026,8 +1026,7 @@ class _VaeSpatialGroupNorm(Module):
             eps=eps,
             mesh_axis=ctx.tp_axis,
             mesh_device=ctx.device,
-            cluster_axis=cluster_axis,
-            second_cluster_axis=ctx.w_mesh_axis if h_sp and w_sp else None,
+            cluster_axes=[cluster_axis, ctx.w_mesh_axis] if h_sp and w_sp else [cluster_axis],
             ccl_manager=ctx.ccl_manager,
             activation_fn=activation_fn,
         )

@@ -10,17 +10,16 @@
 namespace ttnn::experimental::prim {
 
 // Single-program fused distributed GroupNorm for spatially sharded activations:
-//   PRE per-group Welford (mean, var)  →  fabric AG of stats sticks on
-//   cluster_axis  →  Chan merge  →  with second_cluster_axis, the same AG and
-//   merge on that axis  →  POST (x-μ)*rsqrt(σ²+eps)*γ+β.
+//   PRE per-group Welford (mean, var)  →  per gather, fabric AG of stats
+//   sticks over its axis and Chan merge  →  POST (x-μ)*rsqrt(σ²+eps)*γ+β.
 //
-// ring_size==1: local PRE+POST only (no fabric). ring_size>1: one fabric
-// forwarder per exchanged axis, max_rounds=1.
+// No gathers: local PRE+POST only (no fabric). Otherwise one fabric forwarder
+// per gather, max_rounds=1.
 struct DitFusedDistributedGroupnormDeviceOperation {
     using operation_attributes_t = DitFusedDistributedGroupnormParams;
     using tensor_args_t = DitFusedDistributedGroupnormInputs;
     // [0] = user-visible output.
-    // [1] = persistent stats DRAM scratch (only when ring_size > 1).
+    // [1] = persistent stats DRAM scratch (only when there are gathers).
     using spec_return_value_t = std::vector<tt::tt_metal::TensorSpec>;
     using tensor_return_value_t = std::vector<Tensor>;
     using program_factory_t = std::variant<DitFusedDistributedGroupnormMeshWorkloadFactory>;
@@ -43,7 +42,7 @@ Tensor dit_fused_distributed_groupnorm(
     const Tensor& input_tensor,
     int num_groups,
     float epsilon,
-    uint32_t cluster_axis,
+    const std::vector<uint32_t>& cluster_axes,
     const MeshDevice& mesh_device,
     const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
     ttnn::ccl::Topology topology,
@@ -55,7 +54,6 @@ Tensor dit_fused_distributed_groupnorm(
     const std::optional<Tensor>& persistent_output_buffer,
     std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
     const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation,
-    std::optional<uint32_t> second_cluster_axis = std::nullopt,
     float padded_to_real_ratio = 1.0f);
 
 }  // namespace ttnn::prim
