@@ -677,8 +677,8 @@ def _dest_acc_for_float_formats(formats):
     return dest_accs
 
 
-# Every _FLOAT_VARIANTS route; shared with perf_eltwise_binary_sfpu_quasar.py by the logsigmoid,
-# fmod and mask families.
+# Every _FLOAT_VARIANTS route; shared with perf_eltwise_binary_sfpu_quasar.py by the fmod and
+# mask families.
 FLOAT_VARIANT_SWEEP = dict(
     formats=[variant.formats for variant in _FLOAT_VARIANTS],
     dest_acc=_dest_acc_for_float_formats,
