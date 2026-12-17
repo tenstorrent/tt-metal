@@ -194,8 +194,14 @@ std::shared_ptr<const prim::WeightLayout> sub_view(const std::shared_ptr<const p
             v->co[{x, y}] = base->co.at({x + x0, y + y0});
         }
     }
-    if (base->phys_x.size() >= size_t(x1 + 1)) {  // HRV: the rectangle's physical columns
+    if (base->phys_x.size() >= size_t(x1 + 1)) {  // HRV2: the rectangle's columns of the column model
         v->phys_x.assign(base->phys_x.begin() + x0, base->phys_x.begin() + x1 + 1);
+    }
+    v->die_phys_x.clear();  // HRV2: and of every die (the broadcast guard's)
+    for (const auto& px : base->die_phys_x) {
+        if (px.size() >= size_t(x1 + 1)) {
+            v->die_phys_x.emplace_back(px.begin() + x0, px.begin() + x1 + 1);
+        }
     }
     v->readers.clear();  // (bank anchors: BANDS / ROWS only, not planned on a sub-device)
     for (const auto& r : base->readers) {

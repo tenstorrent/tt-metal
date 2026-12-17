@@ -986,18 +986,26 @@ def test_io_batched_dram_sharded_io(device, B, M, K, N):
 
 
 def test_io_die_columns(device):
-    """HRV: a weight wrapped on a live die carries the die's probed physical columns (WeightLayout.phys_x, from tt-metal's
-    harvest-aware NoC hop distances): one per logical column, ascending, all Tensix columns (1-7, 10-16), and as many west
-    of the DRAM column (x < 9) as tt-metal's east DRAM anchor says. An empty list is the silent fallback to the anchor
-    rule: a failure on a live device."""
+    """HRV2 (DESIGN.md 2.53): planning does not depend on the die's harvest. A weight wrapped on a live die is planned on
+    the column model (WeightLayout.phys_x: Tensix columns 1-6, 10, 11, ..., the same on every die), its east banks'
+    readers start at column 7 (east of the DRAM column on every die) and their rows are tt-metal's anchors'. The die's
+    own columns (die_phys_x[0], from tt-metal's harvest-aware NoC hop distances; the broadcast guard's) are one per
+    logical column, ascending, all Tensix columns (1-7, 10-16) and as many west of the DRAM column (x < 9) as tt-metal's
+    east DRAM anchor says."""
     W = ttnn.from_torch(torch.randn(K0, N0), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
     lay = amm._raw_weight(W, "HiFi2").layout
-    px = list(lay.phys_x)
+    west = max(6, lay.gx - 7)
+    model = (list(range(1, west + 1)) + list(range(10, 17)))[: lay.gx]
+    assert list(lay.phys_x) == model, list(lay.phys_x)
+    anchors = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    for x, y, b, j in lay.readers:
+        assert y == anchors[b].y and x == (0 if anchors[b].x == 0 else 7) + j, (x, y, b, j, anchors[b])
+    assert len(lay.die_phys_x) >= 1, lay.die_phys_x
+    px = list(lay.die_phys_x[0])
     assert len(px) == lay.gx, px
     assert all(a < b for a, b in zip(px, px[1:])), px
     assert all(1 <= c <= 7 or 10 <= c <= 16 for c in px), px
-    east = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)[4].x
-    assert sum(1 for c in px if c < 9) == east, (px, east)
+    assert sum(1 for c in px if c < 9) == anchors[4].x, (px, anchors[4].x)
 
 
 # ---------------------------------------------------------------------------------------------- refusals
