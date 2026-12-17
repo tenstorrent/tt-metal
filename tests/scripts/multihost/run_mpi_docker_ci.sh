@@ -27,11 +27,13 @@ trap 'exit 143' TERM
 
 if [[ -n $archive ]]; then
     tar --zstd -xf "$archive" -C "$work" \
-        build/tools/scaleout/tt-run-rank build/tools/scaleout/tt-run-guard build/test/tt_metal/distributed/teardown_mpi_probe
+        build/tools/scaleout/tt-run-rank build/tools/scaleout/tt-run-guard build/test/tt_metal/distributed/teardown_mpi_probe \
+        build/test/tt_metal/distributed/teardown_rank_probe --wildcards 'build/lib/lib*.so*'
     docker build -q -t "$test_image" --build-arg "DEV_IMAGE=$image" -f - "$work" <<'DOCKERFILE'
 ARG DEV_IMAGE
 FROM ${DEV_IMAGE}
 COPY build /opt/tt/build
+ENV LD_LIBRARY_PATH=/opt/tt/build/lib:${LD_LIBRARY_PATH}
 WORKDIR /opt/tt
 RUN ln -s /checkout/tests /checkout/ttnn /checkout/tt_metal .
 DOCKERFILE
