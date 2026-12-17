@@ -20,6 +20,7 @@ for t in 1 2 3; do
   chain_job $M.$t $D/blx04-submit.sh $Q/job-$M-$t.spec || true
   ok=${CHAIN_JOB_EXIT:-6}
   echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') $M try $t: job ${CHAIN_JOB_ID:-none} exit $ok" | tee -a $Q/chain-steps.log
+  $TTP progress report result --key "$M-$t" "$M job ${CHAIN_JOB_ID:-none} on blx04 rc $ok, $(ls $Q/out/$M/*/s*/done 2>/dev/null | wc -l) clips done" >/dev/null 2>&1 || true
   $TTP note "t2037: $M job ${CHAIN_JOB_ID:-none} on blx04 ended with rc $ok (try $t); files in $Q/out/$M"
   [ "$ok" = 7 ] && [ ! -e $Q/out/$M/done ] || break
 done
