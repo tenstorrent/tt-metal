@@ -249,20 +249,32 @@ def format_value(value: float | None) -> str:
     return "-" if value is None else f"{value:.4g}"
 
 
-def grace_hours() -> int:
+def grace_hours(priority: str = "p2") -> int:
+    """Working hours the culprit's author has before fix mode starts; shorter for a p1 issue."""
+    if priority == "p1":
+        return int(os.environ.get("RUNTIME_PERF_AUTOFIX_GRACE_HOURS_P1") or 8)
     return int(os.environ.get("RUNTIME_PERF_AUTOFIX_GRACE_HOURS") or 48)
+
+
+def issue_priority(body: str) -> str | None:
+    """The priority the watcher wrote in an issue body, or None for an issue opened before it wrote one."""
+    found = markers_in(body, "runtime-perf-priority")
+    return found[-1] if found and found[-1] in ("p1", "p2") else None
 
 
 def issue_title(suite: str, environment: str) -> str:
     return f"Runtime perf regression: {suite} on {environment}"
 
 
-def issue_body(regression: dict, run: Run, previous: Run, first_red: str, bisects: list[str], rng) -> str:
+def issue_body(
+    regression: dict, run: Run, previous: Run, first_red: str, bisects: list[str], rng, priority: str = "p2"
+) -> str:
     suite, environment = regression["suite"], regression["environment"]
     repo = os.environ.get("GITHUB_REPOSITORY", "tenstorrent/tt-metal")
     lines = [
         marker(suite, environment),
         f"<!-- runtime-perf-cases:{cases_hash(regression['cases'])} -->",
+        f"<!-- runtime-perf-priority:{priority} -->",
         f"<!-- runtime-perf-first-red:{first_red} -->",
         *[f"<!-- runtime-perf-bisect:{b} -->" for b in bisects],
         "",
@@ -293,9 +305,9 @@ def issue_body(regression: dict, run: Run, previous: Run, first_red: str, bisect
         "### What to do",
         "- Once the bisect finds the culprit commit, its author is assigned to this issue and is expected to fix or "
         "revert it.",
-        f"- If nobody comments here or links a pull request within {grace_hours()} working hours "
-        "(Monday to Friday) of the bisect result, an AI agent drafts a fix or revert PR for review. Label "
-        "`autofix:skip` to opt out, or `autofix:now` to skip the wait.",
+        f"- Priority **{priority}** ({priority_reason(priority)}). If nobody comments here or links a pull "
+        f"request within {grace_hours(priority)} working hours (Monday to Friday) of the bisect result, an AI agent "
+        "drafts a fix or revert PR for review. Label `autofix:skip` to opt out, or `autofix:now` to skip the wait.",
         "- If the slowdown is a real regression, fix or revert the culprit commit. To investigate locally, the "
         "`autodebug` and `autofix` skills of [tenstorrent/skills](https://github.com/tenstorrent/skills) take "
         "this issue's cases and the culprit as input.",
@@ -523,6 +535,19 @@ def pr_risk(
 def pr_priority(environments: int, changes_pct: list[float], p1_pct: float) -> str:
     """p1 when the suite regressed on two or more environments or any case by more than p1_pct percent."""
     return "p1" if environments >= 2 or any(change > p1_pct for change in changes_pct) else "p2"
+
+
+def regression_priority(regression: dict, environments: set[str], pct: float) -> str:
+    """Priority of a regression issue from what is known when it opens or updates: ``environments`` are the
+    others where the same suite has an open regression issue."""
+    changes = [row["change_pct"] for row in regression["cases"] if row["change_pct"] is not None]
+    return pr_priority(len(environments | {regression["environment"]}), changes, pct)
+
+
+def priority_reason(priority: str) -> str:
+    if priority == "p1":
+        return "the suite regressed on two or more environments, or a case by more than the p1 threshold"
+    return "one environment, every case within the p1 threshold"
 
 
 def label_changes(current: set[str], group: str, value: str) -> tuple[list[str], list[str]]:
@@ -1129,10 +1154,20 @@ def cmd_act(args) -> int:
         gh.ensure_label(ISSUE_LABEL)
         gh.ensure_label(STALE_LABEL)
     runs = None
+    # Suite -> environments with an open regression issue or regressed in this run, for the priority.
+    regressed: dict[str, set[str]] = {}
+    for value in open_issues:
+        regressed.setdefault(value.split(":", 1)[0], set()).add(value.split(":", 1)[1])
+    for regression in decision["regressions"]:
+        regressed.setdefault(regression["suite"], set()).add(regression["environment"])
+    recovered = {f"{suite}:{environment}" for suite, environment in decision["recovered"]}
+    for suite in regressed:
+        regressed[suite] -= {env for env in set(regressed[suite]) if f"{suite}:{env}" in recovered}
     for regression in decision["regressions"]:
         suite, environment = regression["suite"], regression["environment"]
         key = f"{suite}:{environment}"
         issue = open_issues.get(key)
+        priority = regression_priority(regression, regressed[suite], p1_pct())
         if issue is None:
             if runs is None:
                 runs = history(gh, run, cache, suites)
@@ -1141,8 +1176,8 @@ def cmd_act(args) -> int:
             first_red = rng[2].created_at if rng else previous.created_at
             runner_label = BISECT_RUNNERS.get(environment)
             bisects = [f"{rng[0]}..{rng[1]}"] if rng and runner_label else []
-            body = issue_body(regression, run, previous, first_red, bisects, rng)
-            actions.append(f"open an issue for `{suite}` on `{environment}` ({len(cases)} cases)")
+            body = issue_body(regression, run, previous, first_red, bisects, rng, priority)
+            actions.append(f"open a {priority} issue for `{suite}` on `{environment}` ({len(cases)} cases)")
             bodies.append((issue_title(suite, environment), body))
             number = 0 if dry else gh.create_issue(issue_title(suite, environment), body)
             if bisects:
@@ -1154,7 +1189,9 @@ def cmd_act(args) -> int:
                 slack(f"Runtime perf regression: `{suite}` on `{environment}`, {len(cases)} cases. {issue_url(number)}")
             continue
         old_hash = next(iter(markers_in(issue["body"], "runtime-perf-cases")), None)
-        if old_hash == cases_hash(regression["cases"]):
+        cases_changed = old_hash != cases_hash(regression["cases"])
+        old_priority = issue_priority(issue["body"])
+        if not cases_changed and old_priority == priority:
             continue
         first_red = next(iter(markers_in(issue["body"], "runtime-perf-first-red")), previous.created_at)
         bisects = markers_in(issue["body"], "runtime-perf-bisect")
@@ -1162,12 +1199,17 @@ def cmd_act(args) -> int:
         if bisects:
             good, bad = bisects[-1].split("..")
             rng = (good, bad, None)
-        body = issue_body(regression, run, previous, first_red, bisects, rng)
-        actions.append(f"update #{issue['number']}: the regressed cases of `{suite}` on `{environment}` changed")
+        body = issue_body(regression, run, previous, first_red, bisects, rng, priority)
+        what = []
+        if cases_changed:
+            what.append("the regressed cases changed; see the table")
+        if old_priority != priority:
+            what.append(f"priority is now {priority} (was {old_priority or 'not set'})")
+        actions.append(f"update #{issue['number']} (`{suite}` on `{environment}`): {'; '.join(what)}")
         bodies.append((issue_title(suite, environment), body))
         if not dry:
             gh.edit_issue(issue["number"], body)
-            gh.comment(issue["number"], f"The regressed cases changed in [run {run.id}]({run.url}); see the table.")
+            gh.comment(issue["number"], f"In [run {run.id}]({run.url}): {'; '.join(what)}.")
     closed = set()
     for suite, environment in decision["recovered"]:
         issue = open_issues.get(f"{suite}:{environment}")
@@ -1220,7 +1262,8 @@ def cmd_act(args) -> int:
             print(f"could not read the timeline of #{issue['number']} in dry run: {error}")
             continue
         labels = {label["name"] for label in issue.get("labels", [])}
-        state, reason, culprit, hours = autofix_state(labels, timeline, now, grace_hours())
+        priority = issue_priority(issue["body"]) or "p2"
+        state, reason, culprit, hours = autofix_state(labels, timeline, now, grace_hours(priority))
         if state != "start":
             continue
         actions.append(f"start autofix for #{issue['number']} at `{culprit[:11]}`: {reason}")
@@ -1305,19 +1348,23 @@ def cmd_autofix_labels(args) -> int:
     decision = json.loads(Path(args.decision).read_text())
     complexity = pr_complexity(decision.get("decision", ""), args.lines, args.files, max_lines(), max_files())
     body = gh.issue_body(args.issue)
-    suite = next(iter(markers_in(body, "runtime-perf")), ":").split(":", 1)[0]
-    environments = {
-        value
-        for issue in gh.open_issues(ISSUE_LABEL)
-        for value in markers_in(issue["body"], "runtime-perf")
-        if value.split(":", 1)[0] == suite
-    }
-    priority = pr_priority(max(len(environments), 1), issue_changes(body), p1_pct())
+    priority, source = issue_priority(body), "from the issue"
+    if priority is None:
+        # Issues opened before the watcher wrote a priority.
+        suite = next(iter(markers_in(body, "runtime-perf")), ":").split(":", 1)[0]
+        environments = {
+            value
+            for issue in gh.open_issues(ISSUE_LABEL)
+            for value in markers_in(issue["body"], "runtime-perf")
+            if value.split(":", 1)[0] == suite
+        }
+        priority = pr_priority(max(len(environments), 1), issue_changes(body), p1_pct())
+        source = f"{len(environments)} environments regressed"
     labels = {label["name"] for label in gh.pr(args.pr).get("labels", [])}
     apply_label(gh, args.pr, labels, "pr-complexity", complexity)
     apply_label(gh, args.pr, labels, "pr-priority", priority)
     write_outputs(complexity=complexity, priority=priority)
-    print(f"pr-complexity:{complexity} pr-priority:{priority} ({len(environments)} environments regressed)")
+    print(f"pr-complexity:{complexity} pr-priority:{priority} ({source})")
     return 0
 
 

@@ -38,8 +38,12 @@ permissions:
 
 env:
   ALERT_SLACK_OWNERS: U099A7FMKL2
-  # Working hours (Monday to Friday) the culprit's author has before an AI-drafted fix is started.
+  # Working hours (Monday to Friday) the culprit's author has before an AI-drafted fix is started: p1 issues
+  # (the issue body says which) get the shorter wait.
   RUNTIME_PERF_AUTOFIX_GRACE_HOURS: ${{ vars.RUNTIME_PERF_AUTOFIX_GRACE_HOURS || '48' }}
+  RUNTIME_PERF_AUTOFIX_GRACE_HOURS_P1: ${{ vars.RUNTIME_PERF_AUTOFIX_GRACE_HOURS_P1 || '8' }}
+  # Slowdown in percent above which a regression issue is p1.
+  RUNTIME_PERF_AUTOFIX_P1_PCT: ${{ vars.RUNTIME_PERF_AUTOFIX_P1_PCT || '10' }}
   DRY_RUN: ${{ vars.RUNTIME_PERF_WATCH_LIVE != 'true' && '--dry-run' || '' }}
 
 jobs:

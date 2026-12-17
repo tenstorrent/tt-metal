@@ -254,7 +254,7 @@ def test_dry_run_shows_each_issue_body_and_writes_nothing(monkeypatch, tmp_path)
     fake = FakeGitHub()
     summary = act(monkeypatch, tmp_path, {"regressions": [regression], "stale": [STALE]}, fake, dry_run=True)
     assert fake.writes == []
-    assert "- open an issue for `pgm_dispatch` on `wh_n300_perf` (1 cases)" in summary
+    assert "- open a p1 issue for `pgm_dispatch` on `wh_n300_perf` (1 cases)" in summary
     assert "- open a STALE issue for `pgm_dispatch` on `wh_n300_perf` (1 cases)" in summary
     assert f"<details><summary>Issue: {watch.issue_title(*KEY)}</summary>" in summary
     assert f"<details><summary>Issue: {watch.stale_issue_title(*KEY)}</summary>" in summary
@@ -524,6 +524,73 @@ def test_act_starts_the_autofix_after_the_grace_period(monkeypatch, tmp_path):
     dispatch, comment = fake.writes[2:]
     assert dispatch[:3] == ("dispatch_autofix", 11, CULPRIT)
     assert comment[:2] == ("comment", 11) and f"<!-- runtime-perf-autofix:{CULPRIT} -->" in comment[2]
+
+
+def test_p1_issues_wait_a_shorter_grace_period(monkeypatch):
+    monkeypatch.delenv("RUNTIME_PERF_AUTOFIX_GRACE_HOURS", raising=False)
+    monkeypatch.delenv("RUNTIME_PERF_AUTOFIX_GRACE_HOURS_P1", raising=False)
+    assert (watch.grace_hours("p1"), watch.grace_hours("p2")) == (8, 48)
+    monkeypatch.setenv("RUNTIME_PERF_AUTOFIX_GRACE_HOURS_P1", "4")
+    assert watch.grace_hours("p1") == 4
+    # Friday 12:00 to 20:00 is 8 working hours.
+    assert state([culprit_comment()], now="2026-12-04T20:00:00Z", grace=watch.grace_hours("p1"))[0] == "start"
+    assert state([culprit_comment()], now="2026-12-04T20:00:00Z", grace=watch.grace_hours("p2"))[0] == "wait"
+
+
+def test_act_uses_each_issue_priority_for_the_wait(monkeypatch, tmp_path):
+    monkeypatch.setattr(watch, "working_hours", lambda start, end: 10)
+    p1 = regression_issue(11)
+    p1["body"] += "\n<!-- runtime-perf-priority:p1 -->"
+    p2 = regression_issue(12)
+    p2["body"] = watch.marker(KEY[0], "bh_p150_perf") + "\n<!-- runtime-perf-priority:p2 -->"
+    fake = FakeGitHub({watch.ISSUE_LABEL: [p1, p2]})
+    fake.timelines = {11: [culprit_comment()], 12: [culprit_comment()]}
+    summary = act(monkeypatch, tmp_path, {}, fake, dry_run=True)
+    assert "- start autofix for #11" in summary and "#12" not in summary
+
+
+def perf_regression(environment=KEY[1], change=5.0):
+    row = {"case": "a", "metric": "t", "golden": 1.0, "actual": 1.05, "change_pct": change, "previous_actual": 1.05}
+    return {"suite": KEY[0], "environment": environment, "cases": [row]}
+
+
+def test_regression_priority_is_p1_on_two_environments_or_a_big_slowdown():
+    assert watch.regression_priority(perf_regression(), set(), 10) == "p2"
+    assert watch.regression_priority(perf_regression(change=10.5), set(), 10) == "p1"
+    assert watch.regression_priority(perf_regression(), {KEY[1]}, 10) == "p2"
+    assert watch.regression_priority(perf_regression(), {"bh_p150_perf"}, 10) == "p1"
+
+
+def test_a_new_issue_records_its_priority_and_counts_open_issues_on_other_environments(monkeypatch, tmp_path):
+    fake = FakeGitHub()
+    act(monkeypatch, tmp_path, {"regressions": [perf_regression()]}, fake, dry_run=False)
+    body = [w for w in fake.writes if w[0] == "create_issue"][0][2]
+    assert watch.issue_priority(body) == "p2" and "within 48 working hours" in body
+    other = regression_issue(12)
+    other["body"] = watch.marker(KEY[0], "bh_p150_perf")
+    fake = FakeGitHub({watch.ISSUE_LABEL: [other]})
+    act(monkeypatch, tmp_path, {"regressions": [perf_regression()]}, fake, dry_run=False)
+    body = [w for w in fake.writes if w[0] == "create_issue"][0][2]
+    assert watch.issue_priority(body) == "p1" and "within 8 working hours" in body
+
+
+def test_an_issue_is_updated_when_its_priority_changes(monkeypatch, tmp_path):
+    regression = perf_regression()
+    issue = regression_issue(11)
+    issue["body"] = watch.issue_body(regression, run(3), run(2), "x", [], None, "p2")
+    fake = FakeGitHub({watch.ISSUE_LABEL: [issue]})
+    act(monkeypatch, tmp_path, {"regressions": [regression]}, fake, dry_run=False)
+    assert [w[0] for w in fake.writes if w[0] in ("edit_issue", "comment")] == []
+    # The same suite now also regressed on Blackhole in this run: both issues become p1.
+    second = perf_regression("bh_p150_perf")
+    fake = FakeGitHub({watch.ISSUE_LABEL: [issue]})
+    act(monkeypatch, tmp_path, {"regressions": [regression, second]}, fake, dry_run=False)
+    edit = [w for w in fake.writes if w[0] == "edit_issue"][0]
+    assert edit[1] == 11 and watch.issue_priority(edit[2]) == "p1"
+    comment = [w for w in fake.writes if w[0] == "comment" and w[1] == 11][0]
+    assert "priority is now p1 (was p2)" in comment[2] and "cases changed" not in comment[2]
+    created = [w for w in fake.writes if w[0] == "create_issue"][0]
+    assert watch.issue_priority(created[2]) == "p1"
 
 
 def test_act_does_not_start_the_autofix_on_an_issue_it_closes(monkeypatch, tmp_path):
@@ -1051,3 +1118,8 @@ def test_autofix_labels_count_the_suite_environments_with_open_issues(monkeypatc
     args = argparse.Namespace(repo="o/r", pr=5, issue=11, decision=str(decision), lines=30, files=2)
     assert watch.cmd_autofix_labels(args) == 0
     assert fake.writes == [(5, ["pr-complexity:medium"], []), (5, ["pr-priority:p1"], ["pr-priority:p3"])]
+    # An issue with a recorded priority keeps it, whatever the other open issues say.
+    fake.writes.clear()
+    fake.issue_body = lambda number: f"{watch.marker(*KEY)}\n<!-- runtime-perf-priority:p2 -->\n"
+    assert watch.cmd_autofix_labels(args) == 0
+    assert fake.writes[1] == (5, ["pr-priority:p2"], ["pr-priority:p3"])
