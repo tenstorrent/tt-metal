@@ -51,13 +51,12 @@ DitFusedDistributedGroupnormGrid gn_choose_grid(const DitFusedDistributedGroupno
     const uint32_t col_rep_max = grid_size.x / grid.num_virtual_cols;  // ≥ 1
 
     // Spatial-row split. Unlike stock GroupNorm — which fills the whole grid.y and FATALs when the
-    // input is too short — the per-device shard height Ht may be small (H is sharded across the
-    // cluster). Pick the largest num_virtual_rows that (a) factors as col_replication ×
-    // num_actual_rows within the grid (col_replication ≤ grid.x/num_virtual_cols, num_actual_rows
-    // ≤ grid.y), (b) leaves a core free for each fabric forwarder and (c) gives every core at
-    // least one tile row. The rows need not divide evenly. The first Ht % num_virtual_rows cores
-    // of each column take one more. So the grid follows the input size only below grid-many tile
-    // rows. vr==1 is always feasible.
+    // input is too short — the per-device tile row count Ht may be small. Pick the largest
+    // num_virtual_rows that (a) factors as col_replication × num_actual_rows within the grid
+    // (col_replication ≤ grid.x/num_virtual_cols, num_actual_rows ≤ grid.y), (b) leaves a core free
+    // for each fabric forwarder and (c) gives every core at least one tile row. The rows need not
+    // divide evenly. The first Ht % num_virtual_rows cores of each column take one more. So the grid
+    // follows the input size only below grid-many tile rows. vr==1 is always feasible.
     const uint32_t reduction_core_budget = grid_size.x * grid_size.y - num_forwarders;
     for (uint32_t cr = 1; cr <= col_rep_max; ++cr) {
         for (uint32_t nr = 1; nr <= grid_size.y; ++nr) {
