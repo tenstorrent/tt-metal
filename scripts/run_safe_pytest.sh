@@ -2,9 +2,20 @@
 # Slurm login node: this machine has no devices; route to the reserved node (see scripts/exabox/README.md).
 _XR="$(dirname "$0")/exabox/xrun"
 if [ -z "${XRUN_BYPASS:-}" ] && [ -x "$_XR" ] && [ "$("$_XR" mode)" = login ]; then
+    if [[ -n "${EVAL_MRS_POOL_WORKERS:-}" && -n "${TT_DEVICE_REGIONS:-}" ]]; then
+        _repo="$(cd "$(dirname "$0")/.." && pwd)"
+        exec python3 "$_repo/eval/perf_pool.py" "$_repo" "$@"
+    fi
     exec "$_XR" test "$@"
 fi
 unset _XR
+# Each xrun lease has exclusive use of its region. Separate its JIT artifacts
+# from concurrent workers compiling the same firmware and kernels over NFS.
+if [[ -n "${MRS_POOL_REPORT:-}" && -n "${TT_DEVICE_REGION:-}" ]]; then
+    _cache_key="$(printf %s "${TT_METAL_HOME:-$PWD}" | sha1sum | cut -c1-12)"
+    export TT_METAL_CACHE="/tmp/$USER/mrs-perf-pool/$_cache_key/$TT_DEVICE_REGION"
+    unset _cache_key
+fi
 # run_safe_pytest.sh - Cooperative device-aware test runner
 #
 # Uses flock to serialize device access across multiple agents/terminals.
