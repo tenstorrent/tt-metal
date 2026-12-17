@@ -466,8 +466,7 @@ jobs:
             */lib/python3*/test/*
             */site-packages/*/tests/*
             # CMake (apt and upstream) ships a sample Windows_TemporaryKey.pfx in its Templates dir
-            usr/share/cmake-*/Templates/*
-            usr/local/share/cmake-*/Templates/*
+            */share/cmake*/Templates/*
 
   # Build ManyLinux image (runs in parallel with Ubuntu)
   manylinux:
@@ -563,8 +562,7 @@ jobs:
             */lib/python3*/test/*
             */site-packages/*/tests/*
             # CMake (apt and upstream) ships a sample Windows_TemporaryKey.pfx in its Templates dir
-            usr/share/cmake-*/Templates/*
-            usr/local/share/cmake-*/Templates/*
+            */share/cmake*/Templates/*
 
   build-llk-images:
     name: "🐳️ Build LLK Docker images"

@@ -361,8 +361,7 @@ jobs:
             */lib/python3*/test/*
             */site-packages/*/tests/*
             # CMake (apt and upstream) ships a sample Windows_TemporaryKey.pfx in its Templates dir
-            usr/share/cmake-*/Templates/*
-            usr/local/share/cmake-*/Templates/*
+            */share/cmake*/Templates/*
 
       # Runs only if the push succeeded, so a failed build yields an empty ref
       # and the consumer falls back to the artifact path instead of pulling a
