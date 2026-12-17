@@ -9408,7 +9408,8 @@ TRB8 = tile read exactly (0.999969 in place; the accumulation order is unchanged
   pad: in place 88.79 / 88.86, prep 88.34 / 88.45; ibw 4: 88.85 / 88.83, prep 88.64 / 88.65; in0 tt 89.30; ibw 16
   98.5-99.1 (clock 1.26: a different power state); tt 88.34 / 88.41 (burst 86.4 / 85.8, ours 86.3-87.2). Best in place
   1.005, prep 1.000: inside the 1 % band; tt's 2 x 2 matmul_block subblock is outside our candidate set (sh = 1 at
-  pcn > 1). Open (BLK-2).
+  pcn > 1). Open (BLK-2). (W32 below: the subblocks measured, none under tt; the read-ahead in1 sender at pcm 4 puts the
+  cell at 0.925 / 0.823 of tt.)
 
 **l70_ff2_p4k: not a loss.** Both sides' sustained times sit at 4 x 83.4 us (ours 333.63, tt 333.56: the die's DVFS loop
 step, §0.1 item 6, locked), so burst decides: 292.6 vs 312.2 us (0.937), an automatmul win (both TDP-bound, 0.97 / 1.05
@@ -9571,6 +9572,203 @@ Priced 98.0 (10 % over the device); the forced 2D neighbours are priced within 0
   (pcn 14 ibw 4 1 x 2 50.70 measured vs 41.25 priced; Galaxy pcn 3 ibw 4 55.13 vs 40.40): with q 0 at ibw < 8 each
   block reads only half the banks (K rows k0..k0 + 3 sit in banks 0-3 or 4-7), so the per-block door load is twice
   Rb / nb on alternating door halves, a mechanism neither price has.
+
+**W32 (2026-12-17): w32_m1024 through the read-ahead in1 sender at pcm > 2; BLK-2's taller subblocks measured, not
+landed; sub84_m32 and l70_ff2_p4k re-measured.** Branch tcheda/automatmul-w32 (head ed7043f203c + this).
+- **w32_m1024's bound is the in1 sender's stock loop, not compute.** The fp32 weight is DRAM interleaved with Nt % 8 == 0,
+  so it is read in place as strips (out_perm; IN1_STRIPS, as prepared strips). Zones (exabox 288779, QB2 p01t01 d0;
+  blk_cap under the device profiler, the stock compute zones): every K block's in1 lands one stock period after the last
+  (read, barrier, multicast, flush, flag: ~10-11 k cycles a block at ibw 8), the compute waits ~3 k of it (C_WAIT1), the
+  in0 side never binds. The price agreed (rd1 7.26 + mc1 3.10 + iss1 0.62 us a block in series, period 10.68 us at 1.20
+  GHz, TDP-bound). The read-ahead in1 sender (IN1_NSLOT 3, AMM_IN1_EARLY: block k + 1's strips issued before block k's
+  multicast, K2) removes the series, but was a candidate only at pcm <= 2 (a candidate-space choice ported from
+  _cost2d.candidates, CONSTANTS_REGISTER "candidate space", no measurement behind it). w32_m1024 has pcm 4.
+- **Change (cost2d.cpp grid_cfgs):** the read-ahead in1 sender is a candidate at any pcm (pcn > 1, Mt >= 4, untransposed,
+  one output block, not il, as before; the CB budget check unchanged). Debug hook `2D_RAPCM=0`: pcm <= 2 as before
+  (A / B only). No kernel or program change: the strips read-ahead path and its slot rule run as at pcm <= 2; the price
+  is the existing read-ahead price (slots, early issue, slot loops; no new constant). **Ties (pref):** the stock in1
+  sender over the read-ahead one (after the in0 sender's measured preference, before fewer cores): Galaxy l8_qkv_p1k's
+  tie flip to the read-ahead sender (the same price to 1e-9) measured +0.5 % in place / +1.3 % prepared (288858). Debug
+  `AMM_2D_FORCE` takes a tenth field, the read-ahead sender (0 | 1).
+- **Offline.** 332 cases: 8 picks move, w32_m1024 and l8_down_p1k on both platforms and layouts: QB2 w32 in place 2D
+  4/6 ibw 8 1x2 -> ibw 4 1x3 pad read-ahead (98.40 -> 81.37 us priced), Galaxy w32 in place ibw 8 1x3 -> ibw 4 1x2
+  (133.97 -> 107.02); the harness's prepared rows (strips: QB2 98.37 -> 82.22, Galaxy 134.19 -> 110.28 at 5/6 11x7) are
+  not the device's fp32 prepare, which keeps the in-place layout and plan (cmp4r's prep arms below run the in-place pick);
+  l8_down_p1k QB2 4/12 ibw 16 -> ibw 14 read-ahead (in place 124.83 -> 123.47, prep 126.03 -> 124.64), Galaxy in place
+  ibw 16 -> ibw 16 read-ahead (144.58 -> 138.38), prep ibw 16 -> 14 (152.22 -> 147.31). Per-die sets (498, d1-d3): only
+  the same two cells (QB2). Accuracy set (551 configs): +0.006 / 0.057 -> +0.003 / 0.056. Warm planning <= 87 ms. DRAM
+  audit (830 runs): 0 exposed, doors OK; w32's audited program is IN1_NSLOT 3 + AMM_IN1_EARLY.
+- **Device (exabox 288857, QB2 p03t06 d0; 288858, Galaxy bh-glx-110-a09u20 die 1 = the 0x3ffb chip, 75 W site TDP,
+  AICLK 0.80; tree w32_8925171a1b0 = this change before the tie rule, fresh clone, -Werror; template v2, reset first, end
+  reset served, host reset on exit rc 0).** io (test_automatmul_io.py, the whole file): 610 passed, 2 skipped on both.
+  Race (p_race.py + case w32 = w32_m1024's new pick, 2D pcm 4 pcn 6 ibw 4 with the read-ahead sender): 100 k producer
+  calls, both consumer NoCs, comparator check 1, 0 bad words, both platforms. PCC 0.999993 on every w32 arm. Sustained us
+  (cmp4r / cmp7r, ABBA a / b; new = default, old = 2D_RAPCM=0; AICLK stamped):
+
+  | cell | new | old (the head's pick) | tt | new / tt | priced new |
+  |---|---|---|---|---|---|
+  | QB2 w32_m1024 in place | 82.452 / 82.755 (1.085 GHz) | 89.433 / 89.605 (1.193) | 89.091 / 89.506 (1.178) | **0.925** | 81.37 |
+  | QB2 w32_m1024 prep | 82.638 / 82.930 | 89.146 / 89.577 | | 0.927 | 81.37 |
+  | Galaxy w32_m1024 in place | 106.389 / 106.373 | 120.967 / 120.976 | 129.082 / 129.324 | **0.823** | 107.02 |
+  | Galaxy w32_m1024 prep | 106.453 / 106.425 | 120.881 / 120.745 | | 0.823 | 107.02 |
+  | QB2 l8_down_p1k in place | 114.302 / 114.275 | 116.093 / 116.178 | 128.547 / 128.394 | 0.890 | 123.47 |
+  | QB2 l8_down_p1k prep | 114.317 / 114.265 (**+1.4 %**) | 112.761 / 112.744 | | 0.890 | 124.64 |
+  | Galaxy l8_down_p1k in place | 136.259 / 136.286 (**+2.1 %**) | 133.476 / 133.461 | 182.367 / 182.313 | 0.747 | 138.38 |
+  | Galaxy l8_down_p1k prep | 141.051 / 141.070 (**+1.9 %**) | 138.451 / 138.463 | | 0.774 | 147.31 |
+
+  w32_m1024 is under tt on both platforms (it was 1.003-1.010 on QB2) and the price is now within 1.3 % of the device
+  (the stock pick was priced +10 %): the series the read-ahead removes was the cell's bound, the TDP clock falls with the
+  higher compute duty (1.19 -> 1.08 GHz) as priced (1.08-1.10). The 8925171a1b0 tree also moved Galaxy l8_qkv_p1k (the
+  tie above, reverted by the tie rule, so its pick is the head's again).
+- **Open: l8_down_p1k regresses 1.4-2.1 % in 3 of its 4 moves (still 0.75-0.89 of tt).** Zones (exabox 288894, QB2
+  p03t06 d0, l8_down prep / in place at ibw 16 / 14 x read-ahead 0 / 1, forced): after block 0 every configuration waits
+  ~40 cycles a block for in1 (C_WAIT1), i.e. the stock loop is already compute-bound there; the read-ahead only delays
+  block 0 (in1 lands at 15.7 k -> 21.2 k cycles at ibw 16 prep, 13.3 k -> 16.0 k at ibw 14; in place 15.1 -> 18.4 k,
+  13.3 -> 15.3 k: block 1's early strips share the doors with the slower senders' block 0). The price instead gives the
+  stock loop a 4.0 us in1 exposure (rd1 9.38 + mc1 3.98 + iss1 1.73 + L1 0.32 = 15.4 us a block against a 12.9 us block
+  of compute at 0.99 GHz): the stock strips chain is priced >= 20 % long (w32's zones: ~11 k cycles a block measured
+  against 13.6 k priced at 1.2 GHz; the row-0 aggregate R0_BCLK is the 2 KB-page one, 240 B/clk at 11 readers, and the
+  offline _noc.Sim gives 250-262 B/clk for these strips too, so the miss is not the request size alone), and its
+  read-ahead fill under-priced (+2.7 k cycles priced, +2.0-5.5 k measured). Timed (blk_cap, a / b): prep ibw 16
+  111.66 / 112.19, ibw 14 112.15 / 112.48, ibw 14 read-ahead 112.82 / 112.88, ibw 16 read-ahead 113.29 / 113.30; in place
+  115.31 / 115.08, 114.48 / 114.46, 113.24 / 113.36, 113.55 / 113.86 (in place the read-ahead is faster, prep slower).
+  Next: the stock strips loop's per-block series (the multicast and the next block's reads overlap on the device) and the
+  read-ahead's block-0 share of the doors, then re-pick.
+- **BLK-2, taller subblocks (debug hook `2D_SHN=1`, default off; grid_subs: sh x sw <= 4 at pcn > 1, sw < sh on
+  matmul_block with the weight tile reused down the rows).** Forced on w32_m1024 (288779, QB2 p01t01, in place a / b):
+  1x2 (the head's pick) 89.152 / 89.172, 1x3 pad 88.676 / 88.659, **4x1 88.060 / 88.280** (AICLK 1.223 against 1.197:
+  the lower compute power, the same in1 series), 2x1 89.391 / 89.481, 2x2 (row loop) 89.216 / 89.224; tt 88.148 /
+  88.351. None is under tt by more than the noise; the gain the read-ahead gives (-7.5 %) is the cell's bound. The math
+  thread's cycles per pair (TRISC_1 C_MM, fp32 weight, HiFi2): row loop 1x2 33.0, 1x3 45.1, 2x2 44.3; matmul_block 2x1
+  34.2, 4x1 52.3 (priced 36 by p5's form): matmul_block's per-tile cost at rt 4 is not p5's fit; open (PRV-4), not on any
+  pick (no candidate has sh > 1 at pcn > 1 by default).
+- **Re-measured on this head (288779, QB2 p01t01 d0).** sub84_m32 in place 17.513 / 17.515 / 17.513 against tt 17.692 /
+  17.691 / 17.695 (**0.990**; prep 15.83, 0.895); Galaxy (288858) 14.111 / 14.099 against 14.214 / 14.208 (0.993).
+  l70_ff2_p4k: QB2 in place 322.18 / 333.58, prep 333.57 / 333.52 against tt 333.58 / 333.56 (the DVFS loop's step, 4 x
+  83.4 us), burst 288.7-296.6 against 311.5-312.3 (0.93-0.95); Galaxy in place 400.54 / 400.53 against 434.47 / 434.31
+  (0.922), prep 409.89 / 409.93 (0.944).
+
+**W32B (2026-12-17): the stock in1 strips chain priced at its read concurrency (I1CONC); the read-ahead block 0
+(RA0) measured and held.** Branch tcheda/automatmul-w32 (head 81f523e31b1 + this; merged with tcheda/automatmul
+491ebfadc3f, the fabric bit).
+- **Zones on the in1 sender itself (exabox 289020, QB2 p03t06 d0, tree w32b_81f523e31b1; w32bz_zones.py on the
+  container's JIT kernels: I1_RSV slot wait, I1_ISS / I1_ERD / I1_LRD strip issue, I1_BAR read barrier, I1_SEM
+  receivers' semaphore, I1_MC multicast + flush, I1_FLG flag + push; AICLK stamped before and after every profiled
+  arm: 1.350 on all 16).** w32_m1024's stock pick (2D 4/6 ibw 8 1x2, 11 senders), steady blocks (medians over the 11
+  senders, cycles): read 6.56 k (issue start to barrier end), semaphore 42, multicast + flush 3.54 k (priced 3.72 k),
+  flag 53, issue 0.92 k (inside the read), period 10.46 k (wo2, the same arm last: 10.53 k). Priced before: 12.84 k
+  (rd1 8.73 k at all 11 readers' 240 B/clk + mc1 3.72 k + L1 0.38 k). **The missing mechanism: the senders do not read
+  at the same time.** Each sender's read takes rho = read / period of its period (its read duty); while one multicasts
+  the others read, and the time-average number of senders reading during a sender's read is 7.40 (wo2 7.11), not 11.
+  Block 0 alone (every sender starts at once) reads at 10.3 of 11. The other cells: l8_down_p1k stock (compute-bound)
+  6.2-7.1 of 11, l8_qkv_p1k (10 senders) 8.7, w32 forced 8x8 / 6x8 / 4x8 grids 5.4 of 8 / 4.0 of 6 / 2.6 of 4; the
+  read-ahead sender reads ~11 of 11 (its read stream is back to back).
+- **Price (cost2d.cpp `R1Conc`, I1CONC).** rd1 (In1Pre::eval) is the max of terms shared by the readers reading at
+  once (the row-0 aggregate's bytes, the busiest door's and response link's work of every reader's block) and the
+  reader's own (its column link, its requests in series). With c of the nbx readers reading at once, a reader shares
+  the row-0 aggregate with c - 1 others (R0_BCLK at c readers, linear between its entries: the same _noc.Sim table) and
+  the busiest door / response link carries c / nbx of their block's work while it reads; its own terms are unchanged:
+  rd(c) = max(own, tot (c / nbx) / R0(c), occ c / nbx, rl c / nbx), rd(nbx) = rd1. c = 1 + (nbx - 1) rho, rho = rd /
+  lam: IN0_CONC's form for the in0 rows (W7), now for the in1 columns. In simple_span every in1 loop (stock chain 15,
+  its slot loop 16, the read-ahead stream 10 and pacing 12, its last interval) takes rd at the loop's trial period lam
+  (`at_lam`, non-increasing in lam: Lam keeps one root); the fill (block 0) keeps rd1 (all read at once). The fixed
+  point rho = rd(rho) / lam is solved in closed form (`sup_c`: the largest rho with F(rho) >= rho is the largest of each
+  term's, each a quadratic in c per R0_BCLK segment); no constant added. Bounds: simple_lb takes each in1 read at one
+  reader (c = 1) and adds the period's floor (lam >= t_blk and the stock chain's own root, `chain_root`, lam = max(iss1,
+  L1 + rd(lam)) + mc1; read-ahead: rd1): min(A0, B0) + (nbt - 2) lam + 2 t_blk or the slot form fill + (j0 + 1) t_blk +
+  (nbt - 1 - j0) lam, whichever is smaller; the grid bound (lb_span) the same with (nbt - nslot) lam + nslot t_blk.
+  Untransposed strips only (not il, not generic L1 reads); the transposed program and its fabric-bit NoC1 split are
+  unchanged (one door pass gives eval's value and the parts: `R1Conc::of`). Debug hook `2D_I1CONC=0`: as before.
+- **Model against the zones (cycles).** w32 stock: concurrency 7.1 (measured 7.4 / 7.1), read 6.6 k (6.56 k), period
+  10.6 k (10.46-10.53 k; per sender 9.9-12.0 k: the west end x 1 reads slowest, 8.1 k a block, open below). Timed
+  (288857, sustained): w32 stock QB2 89.43 us measured, priced 98.40 -> **89.15**; Galaxy 120.97, 133.97 -> **124.83**;
+  l8_down_p1k QB2 prep stock 112.76 / read-ahead (ibw 14) 114.32: priced 126.03 / 124.64 -> **123.30 / 124.64** (the
+  order now right), Galaxy in place 133.47 / 136.27: 144.58 / 138.38 -> **135.65 / 138.38**, prep 138.45 / 141.06:
+  152.22 / 147.31 -> **143.29 / 147.31**. The read-ahead minus stock difference is now priced as measured (QB2 prep ibw
+  16: +1.47 priced, +1.4 measured; Galaxy in place +2.73 / +2.8 us). Not reproduced: QB2 in place, where the stock
+  sender is the slower one on the device (115.2 vs 113.3-113.7, job 288894) and still priced the faster; the pick
+  there stays the stock one (the head's, not a move). Small grids (forced, w32): 8x8 period priced 12.0 k against 12.7 k,
+  6x8 7.4 k against 8.7 k, 4x8 10.4 k against 12.1 k: at 2.6-5.4 readers reading, each reader moves 38-41 B / clk
+  where R0_BCLK's few-reader entries give 46-51 (open, no pick there: every 2D strips pick has 10-12 senders).
+- **The read-ahead block 0 (RA0).** Its block-0 read end per sender (same job): QB2 l8_down prep ibw 16 the west
+  senders x 1-5 land 6.9-10.5 k later than with the stock sender (x 1: 23.7 k against 13.2 k), the east ones (x 7, 12,
+  13, 15) not later; ibw 14 +4.5 k at most; in place +1.2 k / +3.7 k at most; w32 ibw 4 +1.2 k. Mechanism (BLK-1b's): the
+  read-ahead issues block 1 right after block 0, the row-0 NoC0 requests merge along row 0 toward each door column and
+  each merge's round robin serves its own reader as much as everything before it, so a reader's block 0 is overtaken by
+  the block 1 of the readers between it and the column, less the column's first-in-first-out queue (4 DOOR_RD +
+  REQ_VC_BUF per hop to the door row). Priced as `In1Pre::ra0_frac` (per sender and door column, the downstream block-1
+  bytes less the queue, over the column's block bytes, x rd1) on the read-ahead fill, behind debug hook `2D_RA0=1`,
+  **default off**: on, it adds 3-6 us (QB2) / 10 us (Galaxy) to l8_down's read-ahead prices where the device shows the
+  read-ahead within -1.9 .. +2.8 us of the stock sender, and the accuracy set's read-ahead records move from +0.045 to
+  +0.054 mean |log error| (42 configs); bs_cm_m256 prep would move to GATHER. The block-0 lateness does not reach the
+  span one for one: the stock sender's slowest (west) reader lags every block by the same merge mechanism (8.1 k against
+  6.6 k), a term the one-chain price does not carry either; both are to be priced together (open, W32B-1).
+- **Offline (harness, 332 cases; base = tcheda/automatmul 491ebfadc3f).** Moves: w32_m1024 to the read-ahead pick (as
+  W32: QB2 81.37, Galaxy 107.02 priced; the stock one now 89.15 / 124.83); **l8_down_p1k keeps the head's pick on both
+  platforms and layouts** (2D 4/12 (QB2) / 4/11 (Galaxy) ibw 16 1x4 stock: QB2 122.19 / 123.30, Galaxy 135.65 /
+  143.29); new moves, read-ahead -> stock at pcm 2 (the read-ahead sender's earlier domain): q27_o_p512 QB2 2/15 ibw 12
+  -> ibw 16 (38.62 / 39.79), Galaxy 2/14 ibw 12 -> 16 (49.91; prep from 10x8 2/16 ibw 12: 54.31), ttt8_ff1_p512 Galaxy
+  2/10 ibw 8 -> 16 (125.67), ws_p512 2/6 ibw 16 (QB2 33.51, Galaxy 45.17), q27_qkvg_p2k QB2 in place chunk 0 2/11 ibw 16
+  (265.12). Price-only: ttt8_ff1_p512 QB2 (109.07 -> 107.45, the same stock pick). The old picks are reproduced
+  bit-identically by `AMM_DEBUG=2D_I1CONC=0,2D_RAPCM=0` (332 cases: 0 changed), the device's old arm. Per-die sets (498,
+  d1-d3): the same cells only. Warm planning <= 80 ms (2 parallel; the head 75). DRAM audit (830 runs): 0 exposed,
+  doors OK. Accuracy set (551 configs): **mean |log error| 0.0385 -> 0.0374, rms 0.0570 -> 0.0558**; the 16 configs it
+  changes 0.069 -> 0.032 (w32 stock QB2 +0.10 -> 0.00, Galaxy +0.11 -> +0.04 / +0.07, l8_down +0.02..+0.09 ->
+  -0.02..+0.05); the one worse, w32 ibw 16 1x3 stock QB2 +0.009 -> -0.064. The set's 2D records now pin the in1 sender
+  (AMM_2D_FORCE's tenth field: 0 at pcm > 2, every record ran before W32; at pcm <= 2 the pre-W32 planner's choice):
+  without the pin the reprice let the W32 planner swap in the read-ahead sender (w32 4/6/8 1x2 priced 82.27 against its
+  stock 98.40), which hid the stock chain's +10 % (the W32 accuracy line above is unpinned).
+- **Galaxy zones (exabox 289027, bh-glx-110-a09u20 die 1, the same tree and arms with Galaxy's picks; short calls, so
+  AICLK 1.350 here too).** w32 stock (12 readers): concurrency 7.35, read 6.24 k, multicast 3.60 k, period 10.30 k
+  (QB2 10.46 k); the forced small grids alike (5.75 / 3.52 / 3.02 readers reading). l8_down: read-ahead block 0 up to
+  +9.3 k (prep, x 4) / +9.9 k (in place, x 10) later than the stock sender's.
+- **Merged with tcheda/automatmul 5b6359f783e (CLK's pinned clock) at 16972ff34fa.** Harness (AMM_FIXF pins the clock
+  through clk::set_pin, FIT's patch): 332 cases against 5b6359f783e the same moves as above; `AMM_DEBUG=2D_I1CONC=0,
+  2D_RAPCM=0` reproduces 5b6359f783e's 332 picks bit-identically; per-die sets (498) the same cells; accuracy set (551,
+  stamped column at each record's measured clock, the in1 sender pinned) mean |log error| 0.0424 -> **0.0410**, rms
+  0.0670 -> **0.0648** (the 15 configs it changes 0.094 -> 0.042); warm planning <= 76 ms (5b6359f783e: 75, 2
+  parallel); DRAM audit (FAB's krn_audit with the AMM_IN1_EARLY defines, 830 runs, fabric off and fabric=1): 0 exposed,
+  doors OK both. Fresh clone, -Werror, through the build gate: W32B_BUILD_OK (staged w32b_16972ff34fa).
+- **Device (exabox 289385, QB2 p03t06 d0; 289386, Galaxy bh-glx-110-a09u20 die 1 = the 0x3ffb chip, 75 W site TDP;
+  tree w32b_16972ff34fa; template v2, reset first, end reset served, host reset on exit rc 0 both).** io
+  (test_automatmul_io.py, the whole file): 610 passed, 2 skipped on both. Race (p_race.py case w32 = w32_m1024's pick
+  on that die, 2D pcm 4 pcn 6 ibw 4 with the read-ahead sender): 100 k producer calls, both consumer NoCs, comparator
+  check 1, 0 bad words, both platforms. Sustained us (cmp4r / cmp7r ABBA a / b; new = default, old = `AMM_DEBUG=
+  2D_I1CONC=0,2D_RAPCM=0`, tcheda/automatmul's pick; AICLK stamped):
+
+  | cell | new | old | tt | new / old | new / tt |
+  |---|---|---|---|---|---|
+  | QB2 w32_m1024 in place | 82.616 / 82.853 (1.08 GHz) | 89.424 / 89.513 (1.19) | 89.30 / 89.47 | 0.925 | **0.925** |
+  | QB2 w32_m1024 prep | 82.772 / 82.990 | 89.115 / 89.387 | | 0.929 | 0.928 |
+  | QB2 ws_p512 in place | 39.236 / 39.237 | 41.629 / 41.632 | 99.78 / 99.77 | **0.943** | 0.393 |
+  | QB2 ws_p512 prep | 33.775 / 33.830 | 33.944 / 33.976 | | 0.996 | 0.339 |
+  | QB2 l8_down_p1k in place (same pick) | 115.979 / 116.148 | 116.044 / 116.085 | 128.59 / 128.68 | 1.000 | 0.902 |
+  | QB2 l8_down_p1k prep (same pick) | 112.789 / 112.761 | 112.785 / 112.753 | | 1.000 | 0.877 |
+  | QB2 q27_o_p512 in place | 36.843 / 36.858 | 37.974 / 37.978 | 50.03 / 50.03 | **0.970** | 0.737 |
+  | QB2 q27_o_p512 prep | 36.841 / 36.801 | 37.223 / 37.213 | | 0.989 | 0.736 |
+  | QB2 q27_qkvg_p2k in place | 250.190 / 250.213 | 250.230 / 250.189 | 318.09 / 316.25 | 1.000 | 0.789 |
+  | QB2 ttt8_ff1_p512 (same pick, price only) | 100.073 / 100.088; prep 100.075 / 101.377 | 100.069 / 100.088; 100.086 / 100.073 | 111.25 / 111.23 | 1.000 / 1.006 | 0.900 |
+  | Galaxy w32_m1024 in place | 106.405 / 106.387 (0.80) | 121.119 / 121.262 | 129.22 / 129.33 | 0.878 | **0.823** |
+  | Galaxy w32_m1024 prep | 106.422 / 106.395 | 121.083 / 120.922 | | 0.879 | 0.823 |
+  | Galaxy ws_p512 in place | 51.627 / 51.939 | 52.601 / 52.357 | 106.06 / 105.95 | 0.985 | 0.489 |
+  | Galaxy ws_p512 prep | 50.711 / 50.036 | 50.776 / 50.818 | | 0.993 | 0.475 |
+  | Galaxy l8_down_p1k in place (same pick) | 133.469 / 133.444 | 133.439 / 133.448 | 182.41 / 182.36 | 1.000 | 0.732 |
+  | Galaxy l8_down_p1k prep (same pick) | 138.508 / 138.484 | 138.484 / 138.482 | | 1.000 | 0.759 |
+  | Galaxy q27_o_p512 in place | 52.356 / 52.218 | 53.512 / 53.508 | 61.00 / 61.07 | **0.977** | 0.857 |
+  | Galaxy q27_o_p512 prep | 52.337 / 52.372 (0.80) | **50.806 / 50.807 (0.96-0.97)** | | **1.030** | 0.858 |
+  | Galaxy ttt8_ff1_p512 in place | 124.144 / 124.169 | 125.413 / 125.425 | 147.37 / 147.37 | 0.990 | 0.842 |
+  | Galaxy ttt8_ff1_p512 prep | 126.128 / 126.170 | 126.259 / 126.245 | | 0.999 | 0.856 |
+
+  l8_down_p1k keeps the head's pick on both platforms and layouts (the W32 regressions are gone: Galaxy in place
+  133.45 against W32's read-ahead 136.27, prep 138.50 against 141.06; QB2 prep 112.78 against 114.32); w32_m1024 moves
+  to the read-ahead pick as in W32 (0.925 / 0.823 of tt). Every move is faster or equal except **Galaxy q27_o_p512
+  prep, +3.0 %**: the old pick is 10x8 2/16 ibw 12 read-ahead (80 cores), the new 12x8 2/14 ibw 16 stock (96 cores);
+  the old one runs at 0.96-0.97 GHz under the 75 W limit and is priced at 0.862, the new at the 0.80 floor, priced
+  0.80. Priced at the measured clocks the order is the device's (old 49.22 against 50.81 measured, new 54.31 against
+  52.35): the miss is the 75 W contour's clock for the smaller grid (CAL's domain), not the strips chain; I1CONC lowered
+  the new config's price (55.85 -> 54.31 at the solved clock) across the old one's (54.85). Open (W32B-2, coordinator's
+  call): hold this cell's move or land it. The one ttt8 prep arm at 101.38 is the same program as old (noise; its
+  other arm 100.08).
 
 ### 2.47 A pinned clock; math_approx_mode honoured (CLK / PIN, 2026-12-17)
 
