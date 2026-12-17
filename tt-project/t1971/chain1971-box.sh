@@ -2,10 +2,14 @@
 # Task 1971: the chain for the ErosMax lane on yyz2-c21u08 (update of 15:32 PST 12-16: the unsent jobs of chain c9 go
 # there, not to blx04). Run under `ttp detach t1971-c21 --step none --idle-ok "waits on the yyz2-c21u08 broker"`:
 #   chain1971-box.sh j17:5 j19:7        <job>:<tries>, in this order
+# j20 (update of 16:03 and 16:08 PST 12-16): seeds 45-50 of fl10p4 and st6, behind the jobs of task 2019 as well; its
+# cells done: after-j20.sh (the CPU read on yyz2-c31u02 and the written lines into c21-j20.verdict.txt), no sound rows.
+# Before each submit the broker's queue is read into the state file: the broker runs jobs in the order they came, so
+# a job that waits there is ahead of this one.
 # One job at a time, each through tt-buddy's broker with templates/broker-box/send.sh (device-lint.sh and
 # `ttp occupancy` are in it), 570 s a job. A try's tag is <job>-c<try>; a tag with a broker record is adopted, never
 # sent twice. Before a submit: the box's room (202 GiB free), 32 chips, the ErosMax leaf, no HOLD file, no broker hold;
-# and the jobs of tasks 2010 and 2017 go first (one of theirs sent or being sent: 30 s, so it is in the queue ahead of
+# and the jobs of tasks 2010, 2017 and 2019 go first (one of theirs sent or being sent: 30 s, so it is in the queue ahead of
 # this one; one of their jobs ended in the last 2 minutes: up to 90 s for their next one), read from their senders'
 # state files (tt-project/t<task>/broker or /home/smarton/fasth3/data/t<task>/broker).
 # After every job: clips, picture keys and sound tracks are moved to /home/smarton/fasth3/data/t1971/out/c21-<job>/
@@ -21,8 +25,8 @@ SSH="ssh -o BatchMode=yes -o ConnectTimeout=30"
 LEAF=$L/cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln
 ST=$D/c21.state GIB=1073741824 MIB=1048576
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
-# where the senders of tasks 2010 and 2017 keep their state (BROKER_BOX_STATE or the default)
-THEIR="tt-project/t2010/broker tt-project/t2017/broker /home/smarton/fasth3/data/t2010/broker /home/smarton/fasth3/data/t2017/broker"
+# where the senders of tasks 2010, 2017 and 2019 keep their state (BROKER_BOX_STATE or the default)
+THEIR="tt-project/t2010/broker tt-project/t2017/broker tt-project/t2019/broker /home/smarton/fasth3/data/t2010/broker /home/smarton/fasth3/data/t2017/broker /home/smarton/fasth3/data/t2019/broker"
 say() { echo "$(TZ=America/Los_Angeles date '+%H:%M PST') $*" | tee -a $ST; }
 code() { sed -n '1s/^RC \([0-9]*\) .*/\1/p' $T/broker/$1.rec 2> /dev/null; }
 box() { # one read of the box, one retry; prints: avail chips leaf staging holdfiles held load1
@@ -39,7 +43,7 @@ pre() { # pre <tag>: 0 a job may go, 75 not now, 3 the lane is not as staged
   [ "$leaf" -ge 1 ] && [ "$stag" = 0 ] || { say "$1: the ErosMax leaf is not there or a staging folder is left: nothing sent"; return 3; }
   [ "$a" -ge $((202 * GIB)) ] || { say "$1: under 202 GiB free: nothing sent"; return 75; }
 }
-theirs() { # a job of task 2010 or 2017 that is sent or being sent and has not ended (their senders' state files, read only)
+theirs() { # a job of task 2010, 2017 or 2019 that is sent or being sent and has not ended (their senders' state files, read only)
   local f t
   for f in $(ls -d $THEIR 2> /dev/null | sed 's#$#/*.job#') $(ls -d $THEIR 2> /dev/null | sed 's#$#/*.submit#'); do
     [ -e "$f" ] || continue
@@ -51,7 +55,7 @@ theirs() { # a job of task 2010 or 2017 that is sent or being sent and has not e
 justended() { # a job of theirs ended in the last 2 minutes: their chain may be about to send its next one
   [ -n "$(find $THEIR -maxdepth 1 -name '*.rec' -mmin -2 2> /dev/null | head -n 1)" ]
 }
-giveway() { # giveway <tag>: the jobs of tasks 2010 and 2017 go first (nothing of theirs is touched)
+giveway() { # giveway <tag>: the jobs of tasks 2010, 2017 and 2019 go first (nothing of theirs is touched)
   local i t
   if ! theirs > /dev/null && justended; then
     for i in 1 2 3 4 5 6; do sleep 15; theirs > /dev/null && break; done
@@ -60,6 +64,12 @@ giveway() { # giveway <tag>: the jobs of tasks 2010 and 2017 go first (nothing o
     say "$1: $t is sent or being sent: 30 s, so it is in the broker's queue first"
     sleep 30
   fi
+}
+queue() { # queue <tag>: the broker's queue right before the submit (read only): what runs, how many wait, task 2019's among them
+  local s w
+  s=$($SSH -n $B "tt-device-mcp status 2>&1 | sed -n '/^RUNNING/,/^RECENT/p'" 2> /dev/null) || s=
+  w=$(echo "$s" | sed -n '/^QUEUED/,$p')
+  say "$1 queue: running $(echo "$s" | sed -n '/^RUNNING/,/^QUEUED/p' | grep -o -E '/t[0-9]+/job.sh|ttp-bench-[a-z]+' | tr '\n' ' '); waiting $(echo "$w" | grep -c -E '^ +[0-9]+ '), of task 2019: $(echo "$w" | grep -c '/t2019/') (a waiting job runs before this one)"
 }
 back() { # back <job>: exports moved off the box, the rest copied; then the box's room
   local J=$1 O=$D/out/c21-$1 i ok=1 a
@@ -76,7 +86,7 @@ mkdir -p $D/out || exit 2
 [ $# -ge 1 ] || { echo "usage: chain1971-box.sh <job>:<tries> ..."; exit 2; }
 for spec in "$@"; do
   J=${spec%%:*}; MAX=${spec##*:}; O=$D/out/c21-$J
-  case "$J" in j17 | j19) ;; *) echo "job $J is not j17 or j19"; exit 2 ;; esac
+  case "$J" in j17 | j19) WHAT="LCM device step sound cells $J" ;; j20) WHAT="LCM device step seeds 45-50 fl10p4 st6" ;; *) echo "job $J is not j17, j19 or j20"; exit 2 ;; esac
   mkdir -p $O || exit 2
   if [ -e $O/done ]; then say "$J: done already"; continue; fi
   try=1
@@ -89,9 +99,10 @@ for spec in "$@"; do
       if [ ! -s $T/broker/$tag.job ]; then
         pre $tag || exit $?
         giveway $tag
+        queue $tag
       fi
       fresh=1
-      $SEND run $B 1971 $tag 570 "LCM device step sound cells $J" -- bash $Q/job/run1971-box.sh 570 $tag >> $D/c21-chain-$tag.log 2>&1
+      $SEND run $B 1971 $tag 570 "$WHAT" -- bash $Q/job/run1971-box.sh 570 $tag >> $D/c21-chain-$tag.log 2>&1
       c=$?; r=$(code $tag); c=${r:-$c}
       say "$tag: code $c ($(sed -n '1p' $T/broker/$tag.rec 2> /dev/null), broker job $(cat $T/broker/$tag.job 2> /dev/null | tr '\n' ' '))"
     fi
@@ -107,6 +118,11 @@ for spec in "$@"; do
   if [ ! -e $O/done ]; then
     back $J > /dev/null
     [ -e $O/done ] || { say "$J: $MAX tries used up, cells done $(ls $O | grep -c '^done-')"; exit 7; }
+  fi
+  if [ $J = j20 ]; then
+    bash $T/after-j20.sh > $D/c21-j20.after.log 2>&1
+    say "$J: all cells done, read rc $? (log $D/c21-j20.after.log, lines in $D/c21-j20.verdict.txt)"
+    continue
   fi
   tt-project/harness/bin/fasth3-cpu $PY $T/sound1971.py c21-$J > $D/c21-$J.sound.txt 2>&1
   say "$J: all cells done, sound rows rc $? in $D/c21-$J.sound.txt"

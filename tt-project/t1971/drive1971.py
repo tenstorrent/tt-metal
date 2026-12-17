@@ -77,6 +77,10 @@ LOAD_S, COLD_S, EXPORT_S = 60, 35, 2  # rough seconds: the load, a shape's first
 # T1971_COLD1_S more seconds are counted for a cell's first block's first clip there, half of it for a later block's,
 # until that block's first clip has ended once on the box (file warm-<block> in the output folder). 0 (blx04): off.
 COLD1_S = float(os.environ.get("T1971_COLD1_S") or 0)
+# T1971_COLD1_PLAN_S: what the cut before a cell counts instead (job 332 of 16:00 PST 12-16: the 10 s 8 + 3 shape was
+# warm on the lane, its first clip ended 38 s after the load, and the 130 s count sent the next cell to a job of its
+# own). The check before a block's first clip keeps COLD1_S, so a block that is really cold is never started late.
+COLD1_PLAN_S = float(os.environ.get("T1971_COLD1_PLAN_S") or COLD1_S)
 KEEP = (
     "packed sequence",
     "low-res first stage",
@@ -250,8 +254,16 @@ JOBS = {
         _cell("st10p4s", 10, "l43", "st", "1", seeds=NINE),
         _cell("tx10p4s", 10, "l43", "tx", "1", seeds=NINE),
     ],
+    # updates of 16:03 and 16:08 PST (review task 2017; message ids 6722, 6880): six more seeds on the two seed-43
+    # lines of the cells that went on by default (fl10p4's still-quarter flicker, st6's hair share at frame 120).
+    # The on arm leaves the switch unset (ON_UNSET: the tree's own table turns the cell on), the off arm sends 0.
+    "j20": [
+        _cell("fl10p4x", 10, "l43", "fl", "1", seeds=(45, 46, 47, 48, 49, 50)),
+        _cell("st6x", 6, "l83", "st", "0", seeds=(45, 46, 47, 48, 49, 50)),
+    ],
 }
-OFF_ZERO = JOB in ("j17", "j18", "j19")  # the off arm sets the switch to 0, the off switch of the default-on table
+OFF_ZERO = JOB in ("j17", "j18", "j19", "j20")  # the off arm sets the switch to 0, the off switch of the default-on table
+ON_UNSET = JOB == "j20"  # the on arm is the tree's default: the switch stays unset
 
 
 def request_env(cell):
@@ -308,15 +320,17 @@ def clip_s(cell):
 def cell_s(cell, first, shapes):
     """Rough seconds of a cell in a process that has run `shapes`."""
     clips = order(cell, first)
-    cold = (0 if shape_of(cell) in shapes else COLD_S) + sum(cold1(cell, b) for b in {c["arm"] for c in clips})
+    cold = (0 if shape_of(cell) in shapes else COLD_S) + sum(cold1(cell, b, COLD1_PLAN_S) for b in {c["arm"] for c in clips})
     return len(clips) * clip_s(cell) + cold + EXPORT_S * sum(c["export"] for c in clips)
 
 
-def cold1(cell, block):
-    """Seconds more for a block's first clip on a box that has not run the block yet (COLD1_S above)."""
-    if not COLD1_S or (ROOT / f"warm-{block}").exists():
+def cold1(cell, block, count=None):
+    """Seconds more for a block's first clip on a box that has not run the block yet (COLD1_S above; `count`: the
+    cut before a cell passes COLD1_PLAN_S)."""
+    count = COLD1_S if count is None else count
+    if not count or (ROOT / f"warm-{block}").exists():
         return 0
-    return COLD1_S if block in (cell["name"], f"{cell['name']}-{cell['sides'][0]}") else COLD1_S / 2
+    return count if block in (cell["name"], f"{cell['name']}-{cell['sides'][0]}") else count / 2
 
 
 def cell_need(cell, shapes):
@@ -443,10 +457,12 @@ def _forget(pipeline):
 
 
 def _side(name):
-    """off (and a single block): the switch unset (j17: 0), the host LCM step. on: MINIMAX_H3_LCM_DEVICE_STEP=1."""
+    """off (and a single block): the switch unset (j17 to j20: 0), the host LCM step. on: MINIMAX_H3_LCM_DEVICE_STEP=1
+    (j20: unset, so the tree's default-on table decides)."""
     os.environ.pop(DEVICE_STEP, None)
     if name == "on":
-        os.environ[DEVICE_STEP] = "1"
+        if not ON_UNSET:
+            os.environ[DEVICE_STEP] = "1"
     elif OFF_ZERO:
         os.environ[DEVICE_STEP] = "0"
 
@@ -483,6 +499,16 @@ def _clip(pipeline, prompt, pictures, cell, clip):
         given["last_image"] = pictures[1]
     before = _host()
     handle = logger.add(sink, level="INFO")
+    on_device = []  # what the tree's own lookup said for this clip's LCM steps (empty: it was not asked)
+    lookup = getattr(pme, "lcm_device_step", None)
+
+    def spy(*args, **kwargs):
+        said = lookup(*args, **kwargs)
+        on_device.append(bool(said))
+        return said
+
+    if lookup is not None:
+        pme.lcm_device_step = spy
     try:
         t0 = time.perf_counter()
         result = pipeline(
@@ -498,6 +524,8 @@ def _clip(pipeline, prompt, pictures, cell, clip):
         wall = time.perf_counter() - t0
     finally:
         logger.remove(handle)
+        if lookup is not None:
+            pme.lcm_device_step = lookup
     frames = np.asarray(result.video)
     audio = result.audio[0]
     audio = audio.detach().cpu().float().numpy() if hasattr(audio, "detach") else np.asarray(audio, dtype=np.float32)
@@ -520,6 +548,7 @@ def _clip(pipeline, prompt, pictures, cell, clip):
         "round": clip["round"],
         "shift": clip["shift"],
         "env": sent,
+        "lcm_on_device": on_device,
         "num_inference_steps": recipe["steps"],
         "wall_s": round(wall, 3),
         "sections_s": sections,
