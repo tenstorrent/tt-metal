@@ -173,8 +173,12 @@ void kernel_main() {
     constexpr uint32_t act_mcast_tile_size_bytes = get_arg(args::act_mcast_tile_size_bytes);
     constexpr bool transpose_mcast = get_arg(args::transpose_mcast) == 1;
     constexpr bool needs_act_block_zero_out = get_arg(args::needs_act_block_zero_out) == 1;
+#ifndef SKIP_MCAST
+    // With the act mcast skipped the factory binds neither ACT nor ACT_TILIZED here: compute matmuls the
+    // tilized block itself.
     constexpr uint32_t cb_id_act = dfb::act;
     constexpr uint32_t tilized_in0_cb_id = dfb::act_tilized;
+#endif
     constexpr uint32_t cb_id_act_row_major_bfloat16 = dfb::act_row_major;
     constexpr bool split_reader_enabled = get_arg(args::split_reader_enabled);
 
@@ -182,9 +186,11 @@ void kernel_main() {
     Noc noc;
     Semaphore act_mcast_sender_sem(sem::act_mcast_sender);
     Semaphore act_mcast_receiver_sem(sem::act_mcast_receiver);
+#ifndef SKIP_MCAST
     DataflowBuffer cb_act_obj(cb_id_act);
-    DataflowBuffer cb_act_rm_obj(cb_id_act_row_major_bfloat16);
     DataflowBuffer cb_tilized_in0_obj(tilized_in0_cb_id);
+#endif
+    DataflowBuffer cb_act_rm_obj(cb_id_act_row_major_bfloat16);
 
     if constexpr (needs_act_block_zero_out) {
         zero_out_tiles<cb_id_act_row_major_bfloat16>(noc, cb_act_rm_obj);

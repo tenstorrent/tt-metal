@@ -6,6 +6,7 @@
 #include <tt-metalium/experimental/allocation_context.hpp>
 #include <tt-metalium/experimental/mesh_workload_runtime_args.hpp>
 #include <tt-metalium/experimental/program_preparation.hpp>
+#include <fmt/ranges.h>
 #include <tt_stl/fmt.hpp>
 #include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
@@ -23,6 +24,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -123,6 +125,8 @@ void MeshWorkloadImpl::set_finalized(uint32_t max_program_kernels_sizeB, int mes
         }
     }
     finalized_metadata_ = std::move(metadata);
+    // Drop sub-device lookups made before the programs were final.
+    sub_device_ids_by_mesh_and_manager_.clear();
 }
 
 void MeshWorkloadImpl::add_program(const MeshCoordinateRange& device_range, Program&& program) {
@@ -703,12 +707,7 @@ const PerDeviceRuntimeArgs* MeshWorkloadImpl::per_device_runtime_args(const Mesh
 }
 
 namespace {
-// Emulated devices launch each program through the slow-dispatch path (tt-emule's queue), as slow dispatch does,
-// so their workloads carry per-program configs rather than the FD workload finalization.
-bool uses_fd_program_configs(MetalEnvImpl& env) {
-    return env.get_rtoptions().get_fast_dispatch() &&
-           env.get_cluster().get_target_device_type() != tt::TargetDevice::Emule;
-}
+bool uses_fd_program_configs(MetalEnvImpl& env) { return env.get_rtoptions().get_fast_dispatch(); }
 }  // namespace
 
 void MeshWorkloadImpl::compile_program(const MeshCoordinateRange& device_range, MeshDevice* mesh_device) {
@@ -748,7 +747,18 @@ void MeshWorkloadImpl::compile(MeshDevice* mesh_device) {
         }
         mesh_device->wait_for_thread_pool();
     }
-    finalize_offsets(mesh_device);
+    if (uses_fd_program_configs(mesh_device->impl().metal_env())) {
+        finalize_offsets(mesh_device);
+    } else {
+        // Slow dispatch lays out and launches each program on its own and finds its kernels by their own handles, so
+        // the workload-wide layout, which tags each program's kernel groups with its device range, is fast dispatch's.
+        fits_kernel_config_window_ = true;
+        for (auto& [_, program] : programs_) {
+            program.impl().finalize_offsets(mesh_device);
+            fits_kernel_config_window_ &= tt::tt_metal::detail::ProgramImpl::fits_kernel_config_window(
+                mesh_device->impl().get_context_id(), mesh_device, program.impl());
+        }
+    }
     for (auto& [device_range, program] : programs_) {
         if (!device_specific_runtime_args_.contains(device_range)) {
             install_device_specific_runtime_args(device_range, program, *mesh_device);
@@ -829,6 +839,9 @@ void MeshWorkloadImpl::load_binaries(MeshCommandQueue& mesh_cq) {
             kernel_bin_buf_ =
                 MeshBuffer::create(global_kernel_bin_buf_config, device_local_kernel_bin_buf_config, mesh_device);
             MeshCommandQueueBase::ScopedProgramBinaryUpload program_binary_upload;
+            // Dispatch reads only a kernel binary view's address and page layout, the same on every device, so build
+            // the views on any local device. Allocating kernel_bin_buf_ above already required one.
+            Device* view_device = mesh_device->impl().get_devices().front();
             // Iterate over the sub-grids and EnqueueWriteMeshBuffer to each sub-grid that runs an individual program
             for (auto& [device_range, program] : this->programs_) {
                 std::size_t kernel_bin_size =
@@ -847,14 +860,14 @@ void MeshWorkloadImpl::load_binaries(MeshCommandQueue& mesh_cq) {
                     false);
 
                 std::shared_ptr<Buffer> buffer_view = BufferImpl::create(
-                    mesh_device,
+                    view_device,
                     kernel_bin_buf_->address(),
                     kernel_bin_size,
                     HostMemDeviceCommand::PROGRAM_PAGE_SIZE,
                     BufferType::DRAM,
                     std::nullopt,
                     false);
-                program.impl().set_kernels_bin_buffer(buffer_view);
+                program.impl().set_kernels_bin_buffer(*mesh_device, buffer_view);
             }
         }
         set_program_binary_status(mesh_device->id(), ProgramBinaryStatus::InFlight);
@@ -877,6 +890,8 @@ std::shared_ptr<MeshBuffer> MeshWorkloadImpl::prepare_for_command_list(MeshComma
 
     compile(mesh_device);
     check_circular_buffers_bound();
+    // Before any binaries are written, as when enqueued.
+    check_single_sub_device(mesh_device);
 
     const ProgramBinaryStatus binary_status = get_program_binary_status(mesh_device->id());
     TT_FATAL(
@@ -980,15 +995,43 @@ const std::vector<uint64_t>& MeshWorkloadImpl::get_cross_node_program_ids() {
 
 const std::unordered_set<SubDeviceId>& MeshWorkloadImpl::determine_sub_device_ids(MeshDevice* mesh_device) {
     auto& sub_device_ids_by_manager = sub_device_ids_by_mesh_and_manager_[mesh_device->id()];
-    auto [entry, inserted] = sub_device_ids_by_manager.try_emplace(*mesh_device->get_active_sub_device_manager_id());
-    auto& sub_device_ids = entry->second;
-    if (inserted) {
-        for (auto& [device_range, program] : programs_) {
-            auto sub_devices_for_program = program.impl().determine_sub_device_ids(mesh_device);
-            sub_device_ids.insert(sub_devices_for_program.begin(), sub_devices_for_program.end());
+    const auto manager_id = *mesh_device->get_active_sub_device_manager_id();
+    // Programs and kernels can still be added until the workload is finalized, so only then is the cache used.
+    if (is_finalized()) {
+        if (const auto found = sub_device_ids_by_manager.find(manager_id); found != sub_device_ids_by_manager.end()) {
+            return found->second;
         }
     }
-    return sub_device_ids;
+    // Derive all programs before caching, so a refusal leaves no entry.
+    std::unordered_set<SubDeviceId> sub_device_ids;
+    for (auto& [device_range, program] : programs_) {
+        const auto& sub_devices_for_program = program.impl().determine_sub_device_ids(mesh_device);
+        sub_device_ids.insert(sub_devices_for_program.begin(), sub_devices_for_program.end());
+    }
+    return sub_device_ids_by_manager.insert_or_assign(manager_id, std::move(sub_device_ids)).first->second;
+}
+
+void MeshWorkloadImpl::check_single_sub_device(MeshDevice* mesh_device) {
+    TT_FATAL(
+        determine_sub_device_ids(mesh_device).size() == 1,
+        "Programs must be executed on a single sub-device, but this workload is on {}",
+        [&] {  // evaluated only on failure
+            std::vector<std::string> sub_devices;
+            for (size_t i = 0; i < mesh_device->num_sub_devices(); ++i) {
+                std::vector<std::string> programs;
+                for (auto& [device_range, program] : programs_) {
+                    const std::string placed =
+                        program.impl().describe_on_sub_device(mesh_device, SubDeviceId{static_cast<unsigned char>(i)});
+                    if (!placed.empty()) {
+                        programs.push_back(fmt::format("program {}: {}", program.impl().get_id(), placed));
+                    }
+                }
+                if (!programs.empty()) {
+                    sub_devices.push_back(fmt::format("sub-device {} ({})", i, fmt::join(programs, "; ")));
+                }
+            }
+            return sub_devices.empty() ? std::string("none") : fmt::format("{}", fmt::join(sub_devices, " and "));
+        }());
 }
 
 ProgramCommandSequence& MeshWorkloadImpl::get_dispatch_cmds_for_program(Program& program, uint64_t command_hash) {
@@ -1121,6 +1164,13 @@ void MeshWorkloadImpl::throw_kernel_config_window_overflow(MeshDevice* mesh_devi
     // finalize_offsets records an empty workload as fitting, so callers that checked the block does not fit have
     // programs.
     TT_ASSERT(!programs_.empty(), "An empty MeshWorkload fits the KERNEL_CONFIG window");
+    if (!is_finalized()) {
+        // Slow dispatch laid out each program on its own (see compile).
+        for (auto& [_, program] : programs_) {
+            program.impl().check_kernel_config_fits(mesh_device, /*kernel_config_buffer=*/nullptr);
+        }
+        TT_THROW("throw_kernel_config_window_overflow called for a MeshWorkload that fits the KERNEL_CONFIG window");
+    }
     tt::tt_metal::detail::KernelsGetter kernels_getter =
         [this](uint32_t index) -> std::unordered_map<KernelHandle, std::shared_ptr<Kernel>>& {
         return this->get_kernels(index);
@@ -1164,8 +1214,11 @@ void SetRuntimeArgsPerDevice(
 }
 
 bool ArePerDeviceRuntimeArgsSupported(MeshDevice& mesh_device, const MeshCoordinateRange& program_range) {
+    // An emulated chip in slow dispatch launches one program per device itself; in fast dispatch it runs metal's
+    // per-device runtime-arg commands like silicon.
+    const auto& cluster = mesh_device.impl().metal_env().get_cluster();
     return !program_range.wraparound_shape().has_value() && !LightMetalCaptureContext::get().is_tracing() &&
-           mesh_device.impl().metal_env().get_cluster().get_target_device_type() != tt::TargetDevice::Emule;
+           (cluster.get_target_device_type() != tt::TargetDevice::Emule || cluster.runs_dispatch_firmware());
 }
 
 const std::unordered_map<MeshCoordinateRange, Program>& MeshWorkload::get_programs() const {
@@ -1226,17 +1279,17 @@ void compile(distributed::MeshDevice& mesh_device, distributed::MeshWorkload& wo
     // Slow dispatch launches each program on its own (slow_dispatch::LaunchProgramAsync), compiling and laying it out
     // on the first device it runs on and reusing that on the others. Do the same on the first local device.
     for (auto& [device_range, program] : workload.get_programs()) {
-        IDevice* first_device = nullptr;
         for (const auto& coord : device_range) {
             if (mesh_device.is_local(coord)) {
-                first_device = mesh_device.impl().get_device(coord);
+                mesh_device.enqueue_to_thread_pool(
+                    [device = mesh_device.impl().get_device(coord), program = &program]() {
+                        slow_dispatch::PrepareProgram(*device, *program);
+                    });
                 break;
             }
         }
-        if (first_device != nullptr) {
-            slow_dispatch::PrepareProgram(*first_device, program);
-        }
     }
+    mesh_device.wait_for_thread_pool();
 }
 
 }  // namespace tt::tt_metal::experimental::program_preparation
@@ -1259,7 +1312,7 @@ ResolvedNamedArgs resolve_named_args(const Program& program, const ProgramRunArg
         "programs use distributed::SetRuntimeArgsPerDevice");
     TT_FATAL(
         args.tensor_args.empty() && args.dfb_run_overrides.empty() && args.advanced_options.sram_arena_args.empty() &&
-            args.advanced_options.prefetcher_pipe_args.empty(),
+            args.advanced_options.prefetcher_pipe_args.empty() && args.advanced_options.mesh_socket_args.empty(),
         "Per-device run args hold named kernel run args only (no tensor args, DFB overrides or advanced program "
         "args)");
     ResolvedNamedArgs out;
