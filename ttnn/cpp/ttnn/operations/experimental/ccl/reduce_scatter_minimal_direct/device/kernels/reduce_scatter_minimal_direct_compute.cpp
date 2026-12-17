@@ -7,7 +7,8 @@
 #include "api/compute/common.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/eltwise_binary.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 // Direct (one-shot) reduce-scatter reduce kernel: one N-way sum per chunk, where the N blocks of
 // cb_reduce are this device's own slice (block 0) plus the N-1 contributions the other devices unicast
@@ -19,38 +20,35 @@
 // The parity picks which half of cb_reduce holds this invocation's data, and is needed only on the
 // aliased path, where cb_reduce is this core's staging shard and remote senders write into it with no
 // flow control (half_stride_tiles is 0 otherwise, making the offset vanish). The invocation count comes from
-// the reader through cb_invocation.
+// the reader through dfb::invocation.
 
 void kernel_main() {
-    constexpr uint32_t tile_granularity = get_compile_time_arg_val(0);
-    constexpr uint32_t num_devices = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_reduce_id = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_out_id = get_compile_time_arg_val(3);
-    constexpr uint32_t half_stride_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t cb_invocation_id = get_compile_time_arg_val(5);
+    constexpr uint32_t tile_granularity = get_arg(args::tile_granularity);
+    constexpr uint32_t num_devices = get_arg(args::num_devices);
+    constexpr uint32_t half_stride_tiles = get_arg(args::half_stride_tiles);
 
     constexpr uint32_t block_stride = tile_granularity;
     constexpr uint32_t group_pages = num_devices * tile_granularity;
 
-    // Up first: its args are all compile-time, so no runtime-state access need precede it.
+    DataflowBuffer reduce_dfb(dfb::reduce);
+    DataflowBuffer out_dfb(dfb::out);
+    DataflowBuffer invocation_dfb(dfb::invocation);
+    constexpr uint32_t cb_reduce_id = dfb::reduce;
+    constexpr uint32_t cb_out_id = dfb::out;
+
     compute_kernel_hw_startup(cb_reduce_id, cb_reduce_id, cb_out_id);
 
-    uint32_t arg_idx = 0;
     // This core's partition of every slice: chunk_count chunks / tile_count tiles.
-    const uint32_t chunk_count = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t tile_count = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t chunk_count = get_arg(args::chunk_count);
+    const uint32_t tile_count = get_arg(args::tile_count);
 
-    CircularBuffer cb_invocation(cb_invocation_id);
-    cb_invocation.wait_front(1);
-    const uint32_t invocation = read_tile_value(cb_invocation_id, 0, 0);
-    cb_invocation.pop_front(1);
+    invocation_dfb.wait_front(1);
+    const uint32_t invocation = invocation_dfb.read_tile_value(0, 0);
+    invocation_dfb.pop_front(1);
     // Constant tile-index offset into the parity half. The CB read pointer still walks half 0 one group
     // per chunk (the reader pushes there), so this offset alone reaches the right half -- indices stay
     // inside the CB because chunk_count <= chunks_per_slice.
     const uint32_t half_off = (invocation & 1u) * half_stride_tiles;
-
-    CircularBuffer cb_reduce(cb_reduce_id);
-    CircularBuffer cb_out(cb_out_id);
 
     if constexpr (num_devices % 2 == 0) {
         add_init(cb_reduce_id, cb_reduce_id, true);
@@ -62,7 +60,7 @@ void kernel_main() {
         // full group so the reader's coalesced reads stay aligned.
         const uint32_t n = std::min(tile_granularity, tile_count - tiles_done);
 
-        cb_reduce.wait_front(group_pages);
+        reduce_dfb.wait_front(group_pages);
         tile_regs_acquire();
 
         uint32_t block = 0;
@@ -83,15 +81,15 @@ void kernel_main() {
             }
         }
         tile_regs_commit();
-        cb_reduce.pop_front(group_pages);
+        reduce_dfb.pop_front(group_pages);
 
-        cb_out.reserve_back(tile_granularity);
+        out_dfb.reserve_back(tile_granularity);
         tile_regs_wait();
         for (uint32_t t = 0; t < n; ++t) {
             pack_tile(t, cb_out_id, t);
         }
         tile_regs_release();
-        cb_out.push_back(tile_granularity);
+        out_dfb.push_back(tile_granularity);
 
         tiles_done += n;
     }
