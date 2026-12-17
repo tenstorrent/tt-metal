@@ -73,7 +73,7 @@ def test_rfft_device_correctness(device, N, B):
     # Device rfft.
     tx = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     tt_re, tt_im = ttnn.experimental.rfft(tx)
-    out_re = ttnn.to_torch(tt_re).to(torch.float32)   # (B, N/2)
+    out_re = ttnn.to_torch(tt_re).to(torch.float32)  # (B, N/2)
     out_im = ttnn.to_torch(tt_im).to(torch.float32)
 
     assert out_re.shape == (B, N // 2), f"shape mismatch: got {tuple(out_re.shape)}"
