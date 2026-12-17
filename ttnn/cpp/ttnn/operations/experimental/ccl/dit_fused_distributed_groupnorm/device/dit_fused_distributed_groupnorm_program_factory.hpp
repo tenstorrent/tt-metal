@@ -40,7 +40,7 @@ struct DitFusedDistributedGroupnormSharedVariables {
     std::vector<tt::tt_metal::CoreCoord> receiver_cores;  // non-master cores (receiver reader)
     // Index of the stats DRAM scratch address inside each master reader's runtime-args vector,
     // parallel to sender_cores. The index varies per core because the preceding mcast sub-group
-    // blocks are optional. Empty on the is_local (ring_size==1) path.
+    // blocks are optional. Empty on the is_local (no gathers) path.
     std::vector<size_t> stats_dram_addr_reader_arg_idx;
     // Virtual (group column, tile-row slot) coordinates, parallel to cores,
     // sender_cores and receiver_cores. The size-dependent runtime args are
