@@ -621,7 +621,7 @@ Opens with a **status summary** grouped Prereqs / Feature Support / TTNN Readine
   | Caller GlobalSemaphore not re-applied on a cache hit | RED / N/A | routed to the op owner |
   | Fabric mux | RED / N/A | a mux-or-direct factory is RED whole |
   | RPCM with per-route or auto-selected links | RED / N/A | |
-  | MeshSocket | RED / N/A | |
+  | H2D / D2H socket | RED / N/A | |
   | Fused CCL op signalers | RED / N/A | |
 
 - **CB endpoints (GATE-free):** <every CB is either legal (1 producer, 1 consumer) or carries a port-time disposition — **self-loop** (one toucher: single-ended / sync-free, legal on Gen1 for compute *and* DM), **1P+1C assignment** (two touchers, e.g. a dual-instance work-split — bind one PRODUCER, one CONSUMER, no flag) with its `(CB, config)` list, **multi-binding advanced-option flag** (genuine ≥2 of a role the census can't relabel — ≥3 touchers or FIFO-doubling; hidden-2nd-writer or multi-reader face) with its `(CB, config)` list, a **dead-CB drop** (zero endpoints in *every* config) @ `file:line`, or a **conditional DFB** (zero endpoints in some configs, live in others — name both). Nothing here blocks a Gen1 port. **Deferred** (re-evaluate post–Device 2.0) if the Device 2.0 gate is RED.>
@@ -869,15 +869,17 @@ If you find no concrete non-zero usage in the op being ported, this rule is gree
 
 **Action**: STOP at ProgramFactory granularity.
 
-### MeshSocket — UNSUPPORTED
+### H2D / D2H socket — UNSUPPORTED
 
-**Status**: Not yet supported. A socket's config buffer address reaches the kernel as a runtime arg, and Metal 2.0 has no parameter type for a socket.
+**Status**: Not yet supported. An `H2DSocket` streams data from the host to one device core over PCIe, and a `D2HSocket` streams data from one device core to the host. The socket's config buffer address reaches the kernel as a runtime arg, and Metal 2.0 has no parameter type for these sockets.
 
-**Recognition — definitely this feature**: `MeshSocket` (or an H2D / D2H socket) in the factory or attributes, `get_config_buffer()` / `get_config_buffer_address()`; kernel-side `SocketSenderInterface`, `SocketReceiverInterface`, `create_sender_socket_interface`.
+**Recognition — definitely this feature**: `H2DSocket` or `D2HSocket` in the factory or attributes, and its `get_config_buffer_address()` in a kernel arg; kernel-side `create_receiver_socket_interface` (H2D) or `create_sender_socket_interface` (D2H) on that address.
+
+**Recognition — false-positive guard**: a device-to-device `MeshSocket` is not this feature. Its kernels call the same socket functions, but it ports through a `MeshSocketParameter` binding ([Porting CCL ops](../shared/ccl_port.md#meshsockets)).
 
 **Action**: STOP at ProgramFactory granularity.
 
-**Examples in the wild**: `experimental/ccl/send_recv_async/` (all six send/recv ops, including `recv_async_h2d` and `send_async_d2h`).
+**Examples in the wild**: `experimental/ccl/send_recv_async/recv_async_h2d/`, `experimental/ccl/send_recv_async/send_async_d2h/`.
 
 ### Fused CCL op signalers — UNSUPPORTED
 
