@@ -3466,6 +3466,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         return timestep.reshape(-1, 1), None if endpoint is None else endpoint.reshape(-1, 1)
 
+    def _tile_layout(self) -> bool:
+        """Whether a full-grid stage lays its rows out in VSA's 4x4x4 tiles though VSA is off."""
+        return False
+
+    def _tile_stage(self, transformer, geometry, traced: bool) -> None:
+        """Called once per denoising stage, before its forwards, with its tile geometry (None: the packed order)."""
+
     def _before_denoise(self, rung: int, canvas: tuple[int, int] | None, steps: int) -> None:
         """Per-stage state a subclass keeps for `_before_step`: the request's rung, its latent canvas (None on a
         low-res stage) and its number of forwards; nothing by default."""
@@ -3563,7 +3570,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             self._bind_kv_gather_pair(transformer)
         dram_probe.report("after transformer load, before denoise")
         vsa_grid = None
-        if self.vsa_config is not None:
+        if self.vsa_config is not None or self._tile_layout():
             p_t, p_h, p_w = self.patch_size
             vsa_grid = (num_latent_frames // p_t, latent_height // p_h, latent_width // p_w)
         with self._track_cache_misses(on_event, "denoising"):
@@ -5349,7 +5356,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if self.trace_denoise and not warm:
             self._release_traces_for_recapture()
 
-        if vsa_geometry is not None:
+        self._tile_stage(transformer, vsa_geometry, traced)
+        if vsa_geometry is not None and self.vsa_config is not None:
             if state.vsa_prepass is None or state.vsa_prepass.rung != rung:
                 state.vsa_prepass = VSAPrepass(
                     rung=rung,

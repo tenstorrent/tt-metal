@@ -14,11 +14,14 @@ and the return to the full grid undoes the gain.
 
 from __future__ import annotations
 
+import hashlib
+import math
 from typing import TYPE_CHECKING
 
 import torch
 
 from .packing import patchify_video_latents, unpatchify_video_tokens
+from .vsa_geometry import VSA_TILE_SHAPE
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -26,7 +29,7 @@ if TYPE_CHECKING:
     from .scheduler import MiniMaxH3Scheduler
 
 C2S_ENV = "MINIMAX_H3_FLASH_C2S"
-C2S_MODES = ("off", "coarse")
+C2S_MODES = ("off", "coarse", "full")
 #: Forwards on the coarse grid, and the full grid's size as (numerator, denominator) of the coarse grid's.
 C2S_COARSE_FORWARDS = 2
 C2S_RATIO = (3, 2)
@@ -148,3 +151,80 @@ __all__ = [
     "coarse_size",
     "fourier_resize",
 ]
+
+
+def local_radius(video_grid: tuple[int, int, int], ratio: tuple[int, int] = C2S_RATIO) -> tuple[int, int]:
+    """Tile radius (rows, columns) of the late local window of mode `full`.
+
+    The window is the method's floor: around the query tile it holds the coarse grid's extent in each spatial axis,
+    rounded up to whole tiles, and every frame. The method's per-forward window formula is not applied.
+    """
+    return tuple(math.ceil(n * ratio[1] / (ratio[0] * 2 * tile)) for n, tile in zip(video_grid[1:], VSA_TILE_SHAPE[1:]))
+
+
+def local_block_mask(geometry, radius: tuple[int, int]) -> torch.Tensor:
+    """`[n_blocks, n_blocks]` bool, `[q, k]`: Q block `q` computes K block `k`.
+
+    A video tile attends the video tiles within `radius` tiles of it in rows and columns, in every frame. Every pair
+    with a prefix block (text, picture anchors, audio, the voice reference) on either side is kept, so conditioning
+    stays dense both ways. A pad block keeps nothing and is kept by nothing.
+    """
+    t, h, w = geometry.video_grid
+    real = geometry.valid_counts > 0
+    video = geometry.is_candidate & real
+    # A tile's valid rows come first in its block, in frame-major order: the first one is the tile's origin.
+    first = geometry.gather_index[geometry.block_starts]
+    row = (first - (geometry.seq_len - t * h * w)).clamp(min=0)
+    tile_h = torch.div(row // w % h, VSA_TILE_SHAPE[1], rounding_mode="floor")
+    tile_w = torch.div(row % w, VSA_TILE_SHAPE[2], rounding_mode="floor")
+    near = ((tile_h[:, None] - tile_h[None, :]).abs() <= radius[0]) & (
+        (tile_w[:, None] - tile_w[None, :]).abs() <= radius[1]
+    )
+    keep = ~(video[:, None] & video[None, :]) | near
+    return keep & real[:, None] & real[None, :]
+
+
+def local_device_tensors(
+    mask: torch.Tensor, valid_counts: torch.Tensor, sp_factor: int, num_heads: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`local_block_mask` and the blocks' valid row counts in `sparse_ring_sdpa`'s layout.
+
+    The mask is `[S, heads, nb_pad, S * nb_pad]` (dim 0 is the Q block's shard, one copy per head) and the counts are
+    `[1, 1, 1, S * nb_pad]`, each shard's blocks padded to a multiple of 32 with blocks that keep nothing.
+    """
+    bps = mask.shape[0] // sp_factor
+    nb_pad = -(-bps // 32) * 32
+    out = torch.zeros(sp_factor, nb_pad, sp_factor, nb_pad, dtype=torch.int32)
+    out[:, :bps, :, :bps] = mask.reshape(sp_factor, bps, sp_factor, bps)
+    counts = torch.zeros(sp_factor, nb_pad, dtype=torch.int32)
+    counts[:, :bps] = valid_counts.reshape(sp_factor, bps)
+    return (
+        out.reshape(sp_factor, 1, nb_pad, sp_factor * nb_pad).expand(-1, num_heads, -1, -1).contiguous(),
+        counts.reshape(1, 1, 1, sp_factor * nb_pad),
+    )
+
+
+def local_mask_stats(geometry, mask: torch.Tensor) -> dict:
+    """What `local_block_mask` keeps, for the log: blocks, video tile pairs, exact row pairs and the mask's hash."""
+    counts = geometry.valid_counts.double()
+    real = counts > 0
+    video = geometry.is_candidate & real
+    shard = torch.arange(mask.shape[0]) // (mask.shape[0] // geometry.sp_factor)
+    # K blocks a shard computes with that live on another shard (the op's own transfer count is not read back).
+    remote = sum(int(mask[shard == s].any(0)[shard != s].sum()) for s in range(geometry.sp_factor))
+    return {
+        "blocks": int(mask.shape[0]),
+        "real_blocks": int(real.sum()),
+        "pad_blocks": int((~real).sum()),
+        "prefix_blocks": int((real & ~video).sum()),
+        "video_tiles": int(video.sum()),
+        "video_tile_pairs_kept": int(mask[video][:, video].sum()),
+        "video_tile_pairs": int(video.sum()) ** 2,
+        "block_pairs_kept": int(mask.sum()),
+        "block_pairs": int(real.sum()) ** 2,
+        "row_pairs_kept": int(counts @ mask.double() @ counts),
+        "row_pairs": int(counts.sum()) ** 2,
+        "remote_blocks_needed": remote,
+        "remote_blocks": int(real.sum()) * (geometry.sp_factor - 1),
+        "mask_sha256": hashlib.sha256(mask.to(torch.uint8).numpy().tobytes()).hexdigest(),
+    }

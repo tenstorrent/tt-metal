@@ -64,6 +64,11 @@ FLOOR_RUNG_SDPA_EXTRA_CORES_FLAG = "MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES"
 VSA_K_CHUNK = 256
 
 
+# Mode `full` of C2S turns this into a list: every call that runs in Python (untraced, or a trace's capture) appends
+# the name of the spatial self-attention it dispatched to. None: nothing is recorded.
+dispatch_record: list[str] | None = None
+
+
 def vsa_k_chunk_size(rows_per_device: int) -> int:
     return max(VSA_K_CHUNK, math.ceil(math.ceil(rows_per_device / 64) / VSA_TILE_TOKENS) * VSA_TILE_TOKENS)
 
@@ -247,6 +252,8 @@ class MiniMaxH3Attention(Module):
         # (`set_vsa_prepass`). The sequence must then be in that geometry's tile order.
         self.vsa_config = vsa_config
         self.vsa_prepass: VSAPrepass | None = None
+        # C2S's late local attention: a fixed block mask and the block counts for the sparse op; None is off.
+        self.local_routing: dict | None = None
         if vsa_config is not None:
             # Column fracturing hands device d heads [d*n_local, (d+1)*n_local), the heads of its V shard.
             self.to_gate_compress = ColParallelLinear(
@@ -866,11 +873,27 @@ class MiniMaxH3Attention(Module):
             and not self._sol["dense_step"]
         )
         exp_program_config = None if use_sol else self._exp_sdpa_program_config(q_BHNE.shape[2])
+        if dispatch_record is not None:
+            dispatch_record.append(
+                "vsa sparse"
+                if self.vsa_prepass is not None
+                else "local sparse"
+                if self.local_routing is not None
+                else "sol"
+                if use_sol
+                else "dense exp ring"
+                if exp_program_config is not None
+                else "dense ring"
+                if self.use_ring
+                else "dense joint"
+            )
         if self.vsa_prepass is not None:
             routing = self.vsa_prepass(q_BHNE, k_BHNE, v_BHNE)
             spatial_BHNE = self._sparse_attention(q_BHNE, k_BHNE, v_BHNE, routing)
             coarse_1BND = routing["coarse_out"]
             ttnn.deallocate(routing["block_mask"])
+        elif self.local_routing is not None:
+            spatial_BHNE = self._sparse_attention(q_BHNE, k_BHNE, v_BHNE, self.local_routing)
         elif use_sol:
             spatial_BHNE = self._sol_attention(q_BHNE, k_BHNE, v_BHNE, sol_prepass, logical_n)
         elif exp_program_config is not None:
