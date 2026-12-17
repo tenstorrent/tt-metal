@@ -101,8 +101,15 @@ constexpr uint32_t cb_rk = 35, cb_ru = 36, cb_decay = 19, cb_cm = 38;
 constexpr uint32_t cb_gam = 60, cb_tab = 61;
 static_assert(
     !GDN_CHUNK_REAL || chunk_prep, "GDN_CHUNK_REAL needs GDN_CHUNK_OPT & 3 == 3 (the writer builds the replay inputs)");
+// K7 half-tile layout (reader.cpp, QWEN4_GDN_TILE_LANES = TL, default 0 = off): lane u of half h = u / TL is row j TL +
+// u % TL of out tile h; state / records / the commit table keep the global lane
+#ifndef GDN_TILE_LANES
+#define GDN_TILE_LANES 0
+#endif
+constexpr uint32_t tile_lanes = GDN_TILE_LANES ? GDN_TILE_LANES : get_compile_time_arg_val(0);
+static_assert(!GDN_TILE_LANES || GDN_CHUNK_REAL, "GDN_TILE_LANES needs the real chunked round");
 constexpr uint32_t carrier_row(uint32_t lane, uint32_t j) {
-    return GDN_CHUNK_REAL ? j * get_compile_time_arg_val(0) + lane : lane * pr_rows + j;
+    return GDN_CHUNK_REAL ? j * tile_lanes + lane % tile_lanes : lane * pr_rows + j;
 }
 inline void fill_words(uint32_t l1_addr, uint32_t words, uint32_t value) {  // words: a multiple of 16
     volatile uint32_t* dst = reinterpret_cast<volatile uint32_t*>(l1_addr);
@@ -563,7 +570,10 @@ void kernel_main() {
                 const uint32_t row = carrier_row(lane, j);
                 const uint32_t row_offset = ((row >> 4) * 2) * face_bytes + (row & 15) * half_row_bytes;
                 for (uint32_t c = 0; c < head_tiles; ++c) {
-                    const uint32_t page = head * head_tiles + c, tile_offset = c * bf16_tile_bytes;
+                    // (half-tile layout: the item's out tile h is value_heads * head_tiles pages further per half)
+                    const uint32_t page = (GDN_TILE_LANES ? lane / tile_lanes * value_heads * head_tiles : 0) +
+                                          head * head_tiles + c,
+                                   tile_offset = c * bf16_tile_bytes;
                     noc.async_write(
                         CircularBuffer(cb_outg),
                         out,

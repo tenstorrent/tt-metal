@@ -42,6 +42,9 @@ BF16_TILE = 2048
 L1_BUDGET = (
     882688 - 112576
 )  # gdn_step2.MODEL_L1_BUDGET: the L1 the 40-layer model leaves the static CBs of a GDN program (a test pins the equality; gdn_step2 imports ttnn)
+L1_BUDGET_MEASURED = (
+    872192 - 112576
+)  # D-795 (boot14, B = 16 items 2, l1_small 6144): the lowest persistent L1 buffer sat at 872,192 B, the static CBs started at 112,576: 759,616 B, 10,496 B under L1_BUDGET.  The half-tile (K7) build is checked against THIS
 
 # The kernel's environment contract.  REQUIRED: the value the chunked stub needs (gdn_step.check_rows_stub: one item per core, one-deep state CBs; the 786 KB of the plain taps do not fit the model's L1, the packed taps do);
 # an explicit other value is refused, an unset one is set by ``apply_env``.  DEFAULTS: setdefault only (a measured configuration, G-A0c: OPT 127 = the cut of the fixed chunk overhead, F1 = the reader fill unroll, OUTLINE >= 1
@@ -149,10 +152,30 @@ def items_max(env=None) -> int:
     return n
 
 
+ENV_TILE_LANES = "QWEN4_GDN_TILE_LANES"  # gdn_step.TILE_LANES_ENV (D-796): the K7 half-tile layout, default 0 = off
+
+
+def tile_lanes(env=None) -> int:
+    """K7 (D-796): lanes per 32-row tile of the half-tile layout (0 = off: the one-tile layout, B W <= 32).  A divisor of 16 (a lane's history rows stay in one tile face)."""
+    n = int((os.environ if env is None else env).get(ENV_TILE_LANES, "0"))
+    if n and (n < 1 or n > 16 or 16 % n):
+        raise ValueError(f"{ENV_TILE_LANES} must be 0 (off) or a divisor of 16, got {n}")
+    return n
+
+
 def check_shape(B: int, W: int, env=None) -> None:
     """The chunked kernel's shape: one item per core (B 8 <= 110 cores; B = 16 needs ``QWEN4_GDN_CHUNK_ITEMS=2``: 128 items, 2 on some cores) and the B W rows of the round in one projection tile (the stub's lane x row blocks;
-    B W > 32 is a different kernel layout, see KA_B8_B16_GDN.md)."""
+    B W > 32 is a different kernel layout, see KA_B8_B16_GDN.md).  ``QWEN4_GDN_TILE_LANES=TL`` (K7, D-796) is that layout: B / TL tiles of TL lanes (B = 8 W = 8 = 64 rows = 2 tiles of 4 lanes on 64 cores), ONE item per core.
+    """
     I.check_w(W)
+    tl = tile_lanes(env)
+    if tl:
+        if W < 2 or B < 1 or B % tl or tl * W > TILE_ROWS or B * HEADS > GRID_CORES or items_max(env) != 1:
+            raise ValueError(
+                f"the half-tile chunked GDN round ({ENV_TILE_LANES} = {tl}) needs 2 <= W <= {I.MAX_W}, B a multiple of {tl}, {tl} W <= {TILE_ROWS} and B 8 <= {GRID_CORES} items on ONE item per core "
+                f"({ENV_ITEMS} = {items_max(env)}), got B = {B}, W = {W}"
+            )
+        return
     cap = GRID_CORES * items_max(env)
     if W < 2 or B < 1 or B * W > TILE_ROWS or B * HEADS > cap:
         raise ValueError(
@@ -248,6 +271,32 @@ def ring_write_roles(n_cores: int, rank: int, W: int) -> int:
     return sum(1 << m for m in range(W) if m % n_cores == rank)
 
 
+# ---- the K7 half-tile layout (B W > 32): row maps -------------------------------------------------------------------------------------------------------------------
+def half_row(B: int, W: int, u: int, j: int, tl: int) -> int:
+    """The tile row of (user u, round row j) in the half-tile layout (kernels: ``carrier_row`` + the page shift ``u // TL`` tiles): row ``j TL + u % TL`` of tile ``u // TL`` = ``32 (u // TL) + j TL + u % TL``."""
+    return (u // tl) * TILE_ROWS + j * tl + u % tl
+
+
+def half_row_perm(B: int, W: int, tl: int) -> np.ndarray:
+    """int64 [32 B / TL]: the carrier row ``j B + u`` each half-tile row takes (``-1`` = an unused row of a half tile).  ``P @ carrier`` = the kernel's projection, ``P^T`` brings the out rows back."""
+    check_shape(B, W, {ENV_TILE_LANES: str(tl)})
+    perm = np.full(TILE_ROWS * (B // tl), -1, np.int64)
+    for u in range(B):
+        for j in range(W):
+            perm[half_row(B, W, u, j, tl)] = compact_row(B, u, j)
+    return perm
+
+
+def half_perm_matrix(B: int, W: int, tl: int) -> np.ndarray:
+    """float32 [32 B / TL, 32 ceil(B W / 32)] 0/1, ``P[half row, carrier row] = 1`` (B = 8 W = 8: [64, 64]: the M = 64 projection's rows in, the gated rows out through ``P^T``)."""
+    perm = half_row_perm(B, W, tl)
+    P = np.zeros((perm.size, -(-B * W // TILE_ROWS) * TILE_ROWS), np.float32)
+    for r, c in enumerate(perm):
+        if c >= 0:
+            P[r, c] = 1.0
+    return P
+
+
 # ---- the build check -------------------------------------------------------------------------------------------------------------------------------------------
 def check_build(gs, B: int, W: int, env=None) -> dict:
     """Facts + refusals of the chunked build against the ``gdn_step`` module ``gs``: its import-time constants must be the contract's (``apply_env`` ran before the import), the static CBs of one core must fit the model's L1
@@ -268,4 +317,14 @@ def check_build(gs, B: int, W: int, env=None) -> dict:
         raise ValueError(
             f"the chunked round's static CBs need {need} B per core, over the model's L1 budget {L1_BUDGET} B by {need - L1_BUDGET} B"
         )
-    return {"cb_bytes": need, "budget": L1_BUDGET, "margin": L1_BUDGET - need, "kernel_real": bool(gs.KERNEL_REAL)}
+    out = {"cb_bytes": need, "budget": L1_BUDGET, "margin": L1_BUDGET - need, "kernel_real": bool(gs.KERNEL_REAL)}
+    tl = tile_lanes(env)
+    if (
+        tl
+    ):  # K7: ONE item per core, the CB set of the B = 4 W = 8 build that boots; refused against the MEASURED budget (D-795), not the model count that missed it by 8,448 B
+        if need > L1_BUDGET_MEASURED:
+            raise ValueError(
+                f"the half-tile chunked round's static CBs need {need} B per core, over the measured L1 budget {L1_BUDGET_MEASURED} B (D-795) by {need - L1_BUDGET_MEASURED} B"
+            )
+        out |= {"tile_lanes": tl, "budget_measured": L1_BUDGET_MEASURED, "margin_measured": L1_BUDGET_MEASURED - need}
+    return out
