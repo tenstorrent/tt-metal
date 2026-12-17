@@ -173,7 +173,13 @@ def bench_rfft(device, N=4096, B=16, n_iter=100):
     rfft_us = (time.perf_counter() - t0) / n_iter * 1e6
 
     print(f"\nbench  N={N}  B={B}  ({n_iter} iters)")
-    print(f"  torch.fft.rfft (CPU threaded)                      {cpu_rfft_us:8.1f} us/call   {cpu_rfft_us*1000/(B*N):5.2f} ns/pt")
-    print(f"  ttnn.experimental.fft    (complex, baseline)       {ttnn_fft_us:8.1f} us/call   {ttnn_fft_us*1000/(B*N):5.2f} ns/pt")
-    print(f"  rfft_python_prototype    (host pack + half FFT)    {rfft_us:8.1f} us/call   {rfft_us*1000/(B*N):5.2f} ns/pt")
+    print(
+        f"  torch.fft.rfft (CPU threaded)                      {cpu_rfft_us:8.1f} us/call   {cpu_rfft_us*1000/(B*N):5.2f} ns/pt"
+    )
+    print(
+        f"  ttnn.experimental.fft    (complex, baseline)       {ttnn_fft_us:8.1f} us/call   {ttnn_fft_us*1000/(B*N):5.2f} ns/pt"
+    )
+    print(
+        f"  rfft_python_prototype    (host pack + half FFT)    {rfft_us:8.1f} us/call   {rfft_us*1000/(B*N):5.2f} ns/pt"
+    )
     print(f"  speedup (rfft vs complex fft):  {ttnn_fft_us/rfft_us:.2f}x")
