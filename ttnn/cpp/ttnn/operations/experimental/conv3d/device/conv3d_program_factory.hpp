@@ -77,6 +77,15 @@ Conv3dL1Plan select_l1_plan(const Conv3dParams& operation_attributes, const Conv
 struct Conv3dProgramFactory {
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const Conv3dParams& operation_attributes, const Conv3dInputs& tensor_args, Tensor& tensor_return_value);
+
+    // On a program-cache hit: the buffer addresses, and with runtime_shape the spatial sizes and every
+    // core's output ranges.
+    static void override_runtime_arguments(
+        tt::tt_metal::Program& program,
+        const Conv3dParams& operation_attributes,
+        const Conv3dInputs& tensor_args,
+        Tensor& tensor_return_value,
+        const std::optional<ttnn::MeshCoordinate>& mesh_coordinate);
 };
 
 }  // namespace ttnn::experimental::prim
