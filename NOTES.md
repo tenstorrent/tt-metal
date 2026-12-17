@@ -240,7 +240,7 @@ candidate: a level step behind an off key), the fix + CPU test, ROWS note, revie
 - Box hours recorded. Reader: detached read-f8 (rc file in the run dir; rows to $P/rows-words-f8.jsonl).
 - Next: f8rows.py words, win2073.py pictures, look, ROWS-f8.md note, receipt flash-8fwd-rows, result.json.
 
-## 14:50 PST 12-17 (run 8461): step 4 sent, task handed off done
-- ROWS-f8.md sent as a note (14:48 PST), receipt flash-8fwd-rows recorded. Reader rows: $P/rows-words-f8.jsonl; windows $P/f8/rows-windows.json; pictures $P/frames-f8.png, $P/f8/win-f8-{make,carrots,instantly}.png; 15 listening copies in $P/listen/.
+## 14:44 PST 12-17 (run 8461): step 4 sent, task handed off done
+- ROWS-f8.md sent as a note (14:43 PST), receipt flash-8fwd-rows recorded. Reader rows: $P/rows-words-f8.jsonl; windows $P/f8/rows-windows.json; pictures $P/frames-f8.png, $P/f8/win-f8-{make,carrots,instantly}.png; 15 listening copies in $P/listen/.
 - Result: 8 forwards do not bring the voice (likeness 0.04 on seeds 42-44; 0.02 at 6 forwards; -0.00 no-voice twin). "instantly" read by both recognizers on all seeds at 8; "carrots" by both only on seed 43. No listen done.
 - Stage folders removed. Nothing left running. Proposals (b) and (c) stay with the owner's agent.
