@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
-import os
 
 import torch
 
@@ -533,8 +532,6 @@ class ColParallelLinear(Module):
                 output = outputs[0]
         else:
             M, K, N = x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1]
-            # Scratch A/B: TT_DIT_SPLIT_K_LOOKUP=1 looks the split matmul's config up at the K before the gather.
-            k_lookup = x.padded_shape[-1] if os.environ.get("TT_DIT_SPLIT_K_LOOKUP") else K
             core_grid = get_matmul_core_grid(self.mesh_device)
 
             # Gather if needed here. Helps cleanup upstream code
@@ -551,7 +548,7 @@ class ColParallelLinear(Module):
             if self.chunks is not None:
                 matmul_config = matmul_config or get_matmul_config(
                     M,
-                    k_lookup,
+                    K,
                     N,
                     core_grid,
                     default_block_size,

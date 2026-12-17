@@ -794,7 +794,8 @@ class DistributedGroupNorm(Module):
         assert num_channels % num_groups == 0, "num_channels must be divisible by num_groups"
         assert num_channels % 32 == 0, "num_channels must be divisible by tile size (fused v1)"
         fused = cluster_axes is not None
-        cluster_axes = list(cluster_axes or [])
+        cluster_axes = list(cluster_axes) if cluster_axes is not None else []
+        assert all(axis in (0, 1) for axis in cluster_axes), "cluster_axes holds mesh axes, 0 or 1"
         assert len(set(cluster_axes)) == len(cluster_axes) <= 2, "cluster_axes holds at most two different axes"
         assert (
             mesh_axis not in cluster_axes
