@@ -135,8 +135,12 @@ async def run_examples(client, args):
         print(f"saved {args.save}")
 
 
-async def load_worker(req, load, concurrency, rate, seed, url, timeout):
-    """One load generator: send `load` requests; returns raw latencies (ms), error counts and wall start/end."""
+async def load_worker(req, load, concurrency, rate, seed, url, timeout, transport=None):
+    """One load generator: send `load` requests; returns raw latencies (ms), error counts and wall start/end.
+
+    Open loop (rate > 0): latency runs from each request's scheduled arrival, so time queued behind the concurrency
+    cap (or behind a late generator) counts. Closed loop: from when the request is sent.
+    transport: an httpx transport in place of the network (tests)."""
     latencies, errors = [], {}
     sem = asyncio.Semaphore(concurrency)
     limits = httpx.Limits(
@@ -146,10 +150,10 @@ async def load_worker(req, load, concurrency, rate, seed, url, timeout):
     def fail(key):
         errors[key] = errors.get(key, 0) + 1
 
-    async with httpx.AsyncClient(base_url=url, timeout=timeout, limits=limits) as client:
+    async with httpx.AsyncClient(base_url=url, timeout=timeout, limits=limits, transport=transport) as client:
 
-        async def one():
-            t = time.perf_counter()
+        async def one(t_arrival=None):
+            t = time.perf_counter() if t_arrival is None else t_arrival
             try:
                 r = await client.post("/v1/systemone", json=req)
             except Exception as e:
@@ -160,9 +164,9 @@ async def load_worker(req, load, concurrency, rate, seed, url, timeout):
             else:
                 fail(f"http {r.status_code}")
 
-        async def guarded():
+        async def guarded(t_arrival=None):
             async with sem:
-                await one()
+                await one(t_arrival)
 
         t_start = time.time()
         t0 = time.perf_counter()
@@ -174,7 +178,7 @@ async def load_worker(req, load, concurrency, rate, seed, url, timeout):
                 delay = t0 + due - time.perf_counter()
                 if delay > 0:
                     await asyncio.sleep(delay)
-                tasks.append(asyncio.create_task(guarded()))
+                tasks.append(asyncio.create_task(guarded(t0 + due)))
             await asyncio.gather(*tasks)
         else:
             await asyncio.gather(*(guarded() for _ in range(load)))

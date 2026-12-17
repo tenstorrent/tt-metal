@@ -73,6 +73,26 @@ def test_batch_sizes_counted_once_per_batch(server):
     assert rt.last_batch_id == 3  # the only dedup state, however many batches run
 
 
+def test_open_loop_latency_counts_time_queued_behind_the_concurrency_cap():
+    httpx = pytest.importorskip("httpx")
+    from models.demos.strands_agent.serve.client import load_worker
+
+    async def slow_server(request):
+        await asyncio.sleep(0.02)
+        return httpx.Response(200, json={})
+
+    def mean_latency(rate):
+        # 10 requests, one in flight: at 1000 arrivals/s nearly all of them queue behind the cap.
+        args = ({}, 10, 1, rate, 0, "http://test", 5.0, httpx.MockTransport(slow_server))
+        result = asyncio.run(load_worker(*args))
+        assert len(result["latencies"]) == 10 and not result["errors"]
+        return sum(result["latencies"]) / 10
+
+    closed, open_loop = mean_latency(0), mean_latency(1000)
+    assert closed < 60  # each request alone: ~20 ms
+    assert open_loop > 3 * closed  # ~110 ms: request k waits for the k-1 before it
+
+
 def _decider(traced_buckets_only):
     d = SimpleNamespace(trace=True, traced_buckets_only=traced_buckets_only, max_batch=32, max_batch_tokens=8192)
     d._bucket = lambda n: StrandsDecider._bucket(d, n)
