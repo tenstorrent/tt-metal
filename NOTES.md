@@ -44,3 +44,27 @@ Inputs: ex4 picture /home/smarton/fasth3/data/t1444/frames/ex4-first.png, prompt
   crops in `/home/smarton/fasth3/private/t2019-hyperflow-matmul/<arm>/`, write `read/look-<arm>.tsv`, run
   `post2019.sh <arm>` again for the verdict, post the rows; then the code change for the best arm that holds (B, else C2,
   else C), its test and its device proof. No push.
+
+## Seconds so far (J1 = job 334; its QUIET row says clean: no, host load 6-11 during the clips)
+
+- Arm A, clips n >= 3: 2.27-2.29 s a forward, denoising 18.35-18.44 s, clip 19.86-20.27 s (1350 MHz). Not a clean row:
+  quote [task 2010](job 325, clean): A 2.195 s a forward, clip 19.02 s; B 1.716 s, clip 15.21 s; 3.81 s a clip.
+- A clean seconds row of the landed default comes with the device proof on the head (default against the off key in one
+  job, `BROKER_BOX_QUIET=1`).
+
+## Plan of the code change (read 17:05 PST, nothing written yet)
+
+- Today: `transformer_block_minimax_h3.py:107` `pruned = adaln_curve and pruned_speed_defaults` drives all three:
+  `resolve_agmm_mode(..., pruned=pruned)` (balanced pins, `agmm_config.py:104`), `lofi_default` (FF up and to_qkv at
+  LoFi, line 115) and `sdpa_matmul_fidelity=LoFi if pruned` (line 177). Env keys win over each.
+  The pipeline passes `pruned_speed_defaults` in `_build_transformer` (`pipeline_minimax_h3.py:2243`, table
+  `PRUNED_SPEED_DEFAULTS_OFF` in `policy.py:139`).
+- HyperFlow is known before the transformer is built: `pipeline_minimax_h3_turbo.py:129` sets `self.hyperflow` (None for
+  LightX2V) ahead of `super().__init__`. Flash is `MiniMaxH3FlashPipeline(MiniMaxH3Pipeline)`, a class of its own: a hook
+  on the Turbo class leaves Flash, LightX2V (hyperflow None), full H3 and the pruned checkpoints as they are.
+- Change: a small record of the passing arm in `policy.py` (balanced pins / FF up LoFi / SDPA LoFi, each a field; arm B
+  keeps to_qkv at HiFi2), an off key `MINIMAX_H3_HYPERFLOW_MM_DEFAULTS=0`, a pipeline hook the Turbo class answers when
+  `self.hyperflow` is set, passed through `MiniMaxH3Transformer3DModel` to the blocks beside `pruned_speed_defaults`.
+  The env keys still win. Test in `models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py` (and `..._agmm_pins.py`).
+- The settings are fixed at model build, so the default cannot be limited to the judged cell (10 s, 1344x768, start
+  picture): before the landing one more short job per arm for the other served cells (5 s text, 5 s first+last, portrait).
