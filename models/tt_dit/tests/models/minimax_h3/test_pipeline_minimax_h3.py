@@ -286,6 +286,25 @@ def test_quad_preset_bucket_ladder_is_aligned(task):
     validate_bucket_ladder(_PRESETS_BH[(4, 32)]["bucket_ladder"][task], 32 * ttnn.TILE_SIZE)
 
 
+@pytest.mark.parametrize("task", ["t2va", "ref2va"])
+def test_qb2_preset(task):
+    """QuietBox 2: TP=2 / SP=2 on a line, the DiT FSDP-sharded, no task coresident, dynamic length by default."""
+    preset = _PRESETS_BH[(2, 2)]
+    mesh_shape = (2, 2)
+    tp, sp = mesh_shape[preset["tp_axis"]], mesh_shape[preset["sp_axis"]]
+    assert preset["tp_axis"] != preset["sp_axis"] and (tp, sp) == (2, 2)
+    assert 56 % tp == 0 and 5376 % (ttnn.TILE_SIZE * tp) == 0  # heads and norm channels split evenly
+    validate_bucket_ladder(preset["bucket_ladder"][task], sp * ttnn.TILE_SIZE)
+    assert preset["topology"] == ttnn.Topology.Linear
+    assert preset["residency"].coresident_tasks == ()
+    assert preset["dynamic_length"] and not preset.get("trace_denoise") and not preset.get("trace_audio")
+    path = _resolve_denoise_path(
+        preset, trace_denoise=None, bucket_denoise=None, bucket_ladder=None, dynamic_length=None, coresident=False
+    )
+    assert path.dynamic_length and not path.trace_denoise
+    assert _resolve_dit_fsdp(preset, dit_fsdp=None, task=task, dynamic_length=True) == (True, "preset")
+
+
 def test_presets_never_trace_a_dynamic_length():
     for presets in (_PRESETS_BH, _PRESETS_WH):
         for shape, preset in presets.items():

@@ -507,6 +507,27 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "audio_t_factor": 32,
         "trace_audio": True,
     },
+    # QuietBox 2: four Blackhole chips on a line fabric, the mesh Wan's (2, 2) preset runs on. Bring-up
+    # settings, not yet measured. TP=2 / SP=2 on the Galaxy's axes (28 heads and 2688 channels per device).
+    # Memory decides the rest: the DiT is ~62 GB and the text encoder ~50 GB, so on 4 chips they cost
+    # ~15.5 GB and ~12.6 GB per device even sharded over both axes, too much to keep both loaded beside the
+    # activations. So the DiT is FSDP-sharded over SP, no task is coresident (each stage evicts before the next
+    # loads), and the K/V gather pair is allocated per request, as on the 12 GB Wormhole chip. The 4x8 ladders
+    # are multiples of 256 and so also of this mesh's SP x TILE = 64; their top rung stays the admission cap.
+    (2, 2): {
+        "tp_axis": 0,
+        "sp_axis": 1,
+        "num_links": 2,
+        "topology": ttnn.Topology.Linear,
+        "residency": MiniMaxH3Residency(coresident_tasks=()),
+        "dit_fsdp": True,
+        "dynamic_length": True,
+        "encoder_dynamic_length": True,
+        "resident_kv_gather_pair": False,
+        "bucket_denoise": True,
+        "use_persistent_ccl_buffers": False,
+        "bucket_ladder": {"t2va": MINIMAX_H3_BUCKET_LADDER_4X8, "ref2va": MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8},
+    },
 }
 
 # Wormhole Galaxy. Same axes as Blackhole -- the shape arguments for TP=4 are architectural, not

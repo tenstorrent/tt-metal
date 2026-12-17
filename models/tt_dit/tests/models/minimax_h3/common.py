@@ -141,6 +141,11 @@ MESH_4X8_RING_WH = pytest.param((4, 8), _ring_4k, id="4x8_WH", marks=_WH_ONLY)
 
 GALAXY_MESHES = [MESH_4X8_RING, MESH_4X8_LINE, MESH_4X32_RING_TRACED, MESH_4X8_RING_WH]
 
+# QuietBox 2: four Blackhole chips on a line fabric (Wan's (2, 2) mesh). A line, not a ring, so it opens
+# FABRIC_1D and the pipeline's `_PRESETS_BH[(2, 2)]` runs Linear CCLs. Bring-up row: kept out of
+# `GALAXY_MESHES` so the long Galaxy sweeps do not collect it; tests opt in to it one by one.
+MESH_2X2_LINE = pytest.param((2, 2), _line_8k, id="2x2_line", marks=_BH_ONLY)
+
 
 def fabric_topology(mesh_device) -> ttnn.Topology:
     """CCL topology for the open fabric: a ring collective on a `FABRIC_1D` line has no forwarding direction."""
@@ -201,11 +206,26 @@ GALAXY_RING = pytest.mark.parametrize(
     indirect=["mesh_device", "device_params"],
 )
 
-# The ring rows plus the opt-in line-fabric row.
+# The QuietBox 2 row in `GALAXY_RING`'s argument order: TP=2 on axis 0, SP=2 on axis 1, line fabric, and the
+# DiT FSDP-sharded as `_PRESETS_BH[(2, 2)]` runs it (unsharded weights do not fit beside the text encoder).
+QB2_LINE_ROW = pytest.param(
+    (2, 2), 1, 0, 2, _line_8k, ttnn.Topology.Linear, True, id="2x2sp1tp0nl2_line_is_fsdp1", marks=_BH_ONLY
+)
+
+# The Galaxy ring rows plus QuietBox 2, for the correctness tests the 2x2 bring-up runs. Perf tests stay
+# on `GALAXY_RING`: their blockings and expectations are Galaxy measurements.
+GALAXY_RING_AND_QB2 = pytest.mark.parametrize(
+    GALAXY_RING.args[0],
+    [*GALAXY_RING.args[1], QB2_LINE_ROW],
+    indirect=["mesh_device", "device_params"],
+)
+
+# The ring rows plus the opt-in line-fabric row, and QuietBox 2 (a line mesh).
 GALAXY_RING_AND_LINE = pytest.mark.parametrize(
     GALAXY_RING.args[0],
     [
         *GALAXY_RING.args[1],
+        QB2_LINE_ROW,
         pytest.param(
             (4, 8),
             1,

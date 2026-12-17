@@ -47,6 +47,8 @@ def _reference_lm(path: str):
     ("mesh_device", "submesh_shape", "tp_axis", "num_links"),
     [
         pytest.param((4, 8), (4, 8), 1, 2, id="tp8_axis1"),
+        # QuietBox 2: TP=2, the stack replicated over the other axis (~23.4 GiB of weights per chip)
+        pytest.param((2, 2), (2, 2), 1, 2, id="qb2_tp2_axis1"),
     ],
     indirect=["mesh_device"],
 )

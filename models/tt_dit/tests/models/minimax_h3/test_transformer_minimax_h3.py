@@ -51,6 +51,7 @@ from ....utils.test import skip_if_unsupported_num_links
 from .common import (
     GALAXY_RING,
     GALAXY_RING_AND_LINE,
+    GALAXY_RING_AND_QB2,
     REAL_BLOCK_CONFIG,
     ROPE_FREQ_DIM,
     ROPE_THETA,
@@ -376,7 +377,7 @@ def _prepare_tt_inputs(
     )
 
 
-@GALAXY_RING
+@GALAXY_RING_AND_QB2
 @pytest.mark.parametrize(
     ("num_text", "num_audio", "num_video", "grid", "cond_spec", "weights", "prompt_cap", "index_dtype"),
     [
@@ -650,7 +651,7 @@ def _truncated_depth_state_dict(directory: Path, num_layers: int) -> dict[str, t
 
 
 @pytest.mark.timeout(5400)  # 62 GB checkpoint + full-depth forwards exceed the 300 s default
-@GALAXY_RING
+@GALAXY_RING_AND_QB2
 @pytest.mark.parametrize(
     ("num_text", "num_audio", "num_video", "grid", "cond_spec"),
     [
@@ -781,7 +782,7 @@ def _packed_position_ids(T: int, H: int, W: int) -> torch.Tensor:
     return torch.stack([c.reshape(-1) for c in coords], dim=-1)
 
 
-@GALAXY_RING
+@GALAXY_RING_AND_QB2
 @pytest.mark.parametrize(
     ("T", "H", "W"),
     [
@@ -1013,7 +1014,7 @@ def _block_setup(
     )
 
 
-@GALAXY_RING
+@GALAXY_RING_AND_QB2
 @pytest.mark.parametrize(
     ("num_text", "num_audio", "num_video"),
     [
@@ -1593,7 +1594,7 @@ def test_minimax_h3_transformer_block_vsa_perf(
 # ---- the token refiner ----
 
 
-@GALAXY_RING
+@GALAXY_RING_AND_QB2
 @pytest.mark.parametrize(
     "prompt_seq_len",
     [

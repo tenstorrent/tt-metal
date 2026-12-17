@@ -507,6 +507,16 @@ MESH = [
         },
         id="mesh1x32",
     ),
+    # QuietBox 2: the pipeline's (2, 2) preset supplies the line CCLs.
+    pytest.param(
+        (2, 2),
+        {
+            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
+            "require_exact_physical_num_devices": True,
+            "l1_small_size": 65536,
+        },
+        id="mesh2x2",
+    ),
 ]
 # (t_factor, mesh_axis) per mesh shape. The factor must equal the length of the axis it shards: factor=2
 # or 4 on an 8-wide axis dies in `_partition_t` ("height begin index aligned to tiles"), because the
@@ -514,7 +524,7 @@ MESH = [
 #
 # KNOWN_BROKEN must stay empty -- an entry silences the per-factor PSNR assert, the only guard against a
 # fast wrong answer. Short clips work via `Vocoder._upload_BCT`'s per-shard tile-floor.
-FACTORS_BY_MESH = {(4, 8): [(1, 1), (4, 0), (8, 1)], (1, 32): [(1, 1), (32, 1)]}
+FACTORS_BY_MESH = {(4, 8): [(1, 1), (4, 0), (8, 1)], (1, 32): [(1, 1), (32, 1)], (2, 2): [(1, 1), (2, 1)]}
 KNOWN_BROKEN: set[tuple[int, int]] = set()
 # 207 is the production short clip. 192 (T mod 32 == 0) puts the last real row on the final row of its
 # shard with no pad buffer before the next shard: the layout where a fully-padded shard's garbage tail
@@ -803,7 +813,8 @@ def test_audio_encode_t_parallel(mesh_device):
     torch.manual_seed(2)
     waveform = torch.randn(2, 1, NUM_LATENT_FRAMES * HOP_LENGTH) * 0.1
 
-    encode_factors = [(1, 1), (8, 1)]
+    # 8 over axis 1 as on the Galaxy rows; a 2x2's axis 1 holds only 2.
+    encode_factors = [(1, 1), (min(8, mesh_device.shape[1]), 1)]
 
     baseline = None
     baseline_s = None

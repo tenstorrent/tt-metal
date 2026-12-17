@@ -39,6 +39,7 @@ FABRIC = {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_
 # Full h4w8 only: exercises halo exchange and edge correction on both axes, subsuming h4 / w8.
 SHARDINGS = [
     pytest.param((4, 8), 4, 8, FABRIC, id="h4w8"),
+    pytest.param((2, 2), 2, 2, FABRIC, id="h2w2"),
 ]
 
 
@@ -212,20 +213,28 @@ def test_encoder_sharded_matches_unsharded(mesh_device, h_factor, w_factor):
 
 # No CCL in the encoder, so no fabric: a ring with no traffic still costs the ethernet
 # handshake at open time.
-MESH_4X8 = [
+DP_MESHES = [
     pytest.param(
         (4, 8),
         {"fabric_config": None, "require_exact_physical_num_devices": True},
         id="mesh4x8",
-    )
+    ),
+    pytest.param(
+        (2, 2),
+        {"fabric_config": None, "require_exact_physical_num_devices": True},
+        id="mesh2x2",
+    ),
 ]
 
-PROBE_UNITS = (0, 7, 31)  # first, last, one interior device
+
+def _probe_units(num_devices: int) -> tuple[int, ...]:
+    """First, one interior and last device: (0, 7, 31) on a 4x8, (0, 1, 3) on a 2x2."""
+    return tuple(sorted({0, min(7, num_devices // 2 - 1), num_devices - 1}))
 
 
 def _assert_unit_independence(module, units, out_dp, mesh_device, *, dtype, layout, label="unit"):
     """Re-run each probe unit replicated across the mesh and hold the data-parallel run to it."""
-    for unit in PROBE_UNITS:
+    for unit in _probe_units(mesh_device.get_num_devices()):
         x_rep = ttnn.from_torch(
             units[unit],
             dtype=dtype,
@@ -245,7 +254,7 @@ def _assert_unit_independence(module, units, out_dp, mesh_device, *, dtype, layo
         assert_quality(out_rep[0], out_dp[unit], pcc=0.999_999)
 
 
-@pytest.mark.parametrize(("mesh_device", "device_params"), MESH_4X8, indirect=["mesh_device", "device_params"])
+@pytest.mark.parametrize(("mesh_device", "device_params"), DP_MESHES, indirect=["mesh_device", "device_params"])
 def test_encoder_data_parallel_independence(mesh_device):
     weights_dir = weights_subdir("vae")
     if weights_dir is None:
@@ -284,7 +293,7 @@ def test_encoder_data_parallel_independence(mesh_device):
 DECODER_PROBE_LAYERS = 2  # two layers exercise every op; 36-layer residency is a perf question
 
 
-@pytest.mark.parametrize(("mesh_device", "device_params"), MESH_4X8, indirect=["mesh_device", "device_params"])
+@pytest.mark.parametrize(("mesh_device", "device_params"), DP_MESHES, indirect=["mesh_device", "device_params"])
 def test_decoder_data_parallel_independence(mesh_device):
     """Same independence gate for the ViT decoder: each (chunk, tile) unit is its own decode."""
     weights_dir = weights_subdir("vae")
