@@ -13,10 +13,63 @@
 #include "ckernel_template.h"
 #include "cmath_common.h"
 #include "experimental/llk_custom_mm_common.h"
+#include "hal/cfg.h"
+#include "hal/counters/rwc.h"
+#include "hal/fpu.h"
+#include "hal/mop.h"
+#include "hal/replay.h"
+#include "hal/sync.h"
+#include "hal/tensix_registers.h"
 #include "llk_assert.h"
+#include "llk_math_common.h"
 
 using namespace ckernel;
 using namespace ckernel::math;
+
+namespace hal_lib
+{
+
+template <hal::AddressModifier AddrMode, hal::fpu::SourceRelease Release = hal::fpu::SourceRelease::None>
+inline constexpr std::uint32_t custom_mm_mvmul_op =
+    hal::fpu::MatrixUnit.operation().matmul<hal::fpu::Matmul {.address_modifier = AddrMode, .release = Release}>();
+
+template <hal::AddressModifier AddrMode, hal::fpu::SourceRelease Release = hal::fpu::SourceRelease::None>
+inline __attribute__((always_inline)) void custom_mm_mvmul()
+{
+    hal::fpu::MatrixUnit.matmul<hal::fpu::Matmul {.address_modifier = AddrMode, .release = Release}>();
+}
+
+template <hal::AddressModifier AddrMode, hal::fpu::SourceRelease Release>
+inline __attribute__((always_inline)) void custom_mm_elwadd_acc()
+{
+    constexpr hal::fpu::Eltwise op {
+        .operation        = hal::fpu::EltwiseOperation::Add,
+        .broadcast        = hal::fpu::SrcBBroadcast::None,
+        .dest_write       = hal::fpu::DestWriteMode::Accumulate,
+        .address_modifier = AddrMode,
+        .release          = Release};
+    hal::fpu::MatrixUnit.eltwise<op>();
+}
+
+// Split partials (Dest rows 8..15 of faces 0 and 1) into the lower half of SrcB for finalization, four rows per move.
+inline constexpr hal::move::Transfer<hal::move::Dst, hal::move::SrcB> custom_mm_f0_split_partial_to_srcb {
+    .from_row = 0 + 8, .to_row = 32, .number_of_rows = hal::move::rows::Four, .address_modifier = hal::AddressModifier::AddrMod5};
+inline constexpr hal::move::Transfer<hal::move::Dst, hal::move::SrcB> custom_mm_f1_split_partial_to_srcb {
+    .from_row = 16 + 8, .to_row = 16, .number_of_rows = hal::move::rows::Four, .address_modifier = hal::AddressModifier::AddrMod7};
+// The lower four rows of each split partial, for 8-row faces.
+inline constexpr hal::move::Transfer<hal::move::Dst, hal::move::SrcB> custom_mm_f0_split_partial_lower_to_srcb {
+    .from_row = 0 + 8 + 4, .to_row = 0 + 4, .number_of_rows = hal::move::rows::Four, .address_modifier = hal::AddressModifier::AddrMod7};
+inline constexpr hal::move::Transfer<hal::move::Dst, hal::move::SrcB> custom_mm_f1_split_partial_lower_to_srcb {
+    .from_row = 16 + 8 + 4, .to_row = 16 + 4, .number_of_rows = hal::move::rows::Four, .address_modifier = hal::AddressModifier::AddrMod7};
+
+// Zero the math-side current SrcA bank.
+inline __attribute__((always_inline)) void custom_mm_zero_srca()
+{
+    constexpr hal::Operation op = hal::tensix_registers::SrcA.operation().zero_out();
+    hal::run(op);
+}
+
+} // namespace hal_lib
 
 // CUSTOM_MM
 // Custom version of matmul that performs a full matrix multiplication more optimally but has the following limitations:
@@ -57,50 +110,28 @@ inline void custom_mm_configure_addrmod()
     constexpr std::uint16_t ADDR_MOD_1_DEST_INCR = (split_acc || compact) ? (1024 - 8) : (1024 - 16);
     constexpr std::uint8_t ADDR_MOD_2_DEST_INCR  = custom_mm_tile_rows(layout);
 
-    addr_mod_t {
-        .srca = {.incr = ADDR_MOD_0_SRCA_INCR, .clr = 0, .cr = 0},
-        .srcb = {.incr = 0, .clr = 0, .cr = 0},
-        .dest = {.incr = ADDR_MOD_0_DEST_INCR, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_0); // Move to the next face in width dimension, if transpose that is face 2 instead of face 1,
-                          // if Compact output face 1 starts at row 8 instead of 16
+    namespace addr_mod = hal_lib::addr_mod;
 
-    addr_mod_t {
-        .srca = {.incr = ADDR_MOD_1_SRCA_INCR, .clr = 0, .cr = 0},
-        .srcb = {.incr = 16, .clr = 0, .cr = 0},
-        .dest = {.incr = ADDR_MOD_1_DEST_INCR, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_1); // Move to the next face in inner dimension, if transpose that is face 1 instead of face 2,
-                          // if split_acc next inner dim is stored at rows 8 and 24 instead of 0 and 16
-
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 1, .cr = 0},
-        .srcb = {.incr = 0, .clr = 1, .cr = 0},
-        .dest = {.incr = ADDR_MOD_2_DEST_INCR, .clr = 0, .cr = 1},
-    }
-        .set(ADDR_MOD_2); // Move to the next tile in width dimension, custom_mm_tile_rows down
-
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 1, .cr = 0},
-        .srcb = {.incr = 0, .clr = 1, .cr = 0},
-        .dest = {.incr = 0, .clr = 1, .cr = 0},
-    }
-        .set(ADDR_MOD_3); // Move to the next inner dimension, resets everything
-
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 1, .cr = 0},
-        .srcb = {.incr = 0, .clr = 1, .cr = 0},
-        .dest = {.incr = 0, .clr = 0, .cr = 1},
-    }
-        .set(ADDR_MOD_4); // Last MVMUL if finalization enabled, resets SrcA and SrcB,
-                          // moves Dest to the beginning of the just multiplied tile
-
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 0, .cr = 0},
-        .srcb = {.incr = 32, .clr = 0, .cr = 0},
-        .dest = {.incr = 0, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_5); // Move SrcB to 32 in preparation for finalization ELWADD
+    // Move to the next face in width dimension, if transpose that is face 2 instead of face 1,
+    // if Compact output face 1 starts at row 8 instead of 16
+    constexpr addr_mod::Math next_width_face {.srca = {.incr = ADDR_MOD_0_SRCA_INCR}, .dest = {.incr = ADDR_MOD_0_DEST_INCR}};
+    addr_mod::set<hal::AddressModifier::AddrMod0, next_width_face>();
+    // Move to the next face in inner dimension, if transpose that is face 1 instead of face 2,
+    // if split_acc next inner dim is stored at rows 8 and 24 instead of 0 and 16
+    constexpr addr_mod::Math next_inner_face {.srca = {.incr = ADDR_MOD_1_SRCA_INCR}, .srcb = {.incr = 16}, .dest = {.incr = ADDR_MOD_1_DEST_INCR}};
+    addr_mod::set<hal::AddressModifier::AddrMod1, next_inner_face>();
+    // Move to the next tile in width dimension, custom_mm_tile_rows down
+    constexpr addr_mod::Math next_width_tile {.srca = {.clr = 1}, .srcb = {.clr = 1}, .dest = {.incr = ADDR_MOD_2_DEST_INCR, .cr = 1}};
+    addr_mod::set<hal::AddressModifier::AddrMod2, next_width_tile>();
+    // Move to the next inner dimension, resets everything
+    constexpr addr_mod::Math next_inner_dim {.srca = {.clr = 1}, .srcb = {.clr = 1}, .dest = {.clr = 1}};
+    addr_mod::set<hal::AddressModifier::AddrMod3, next_inner_dim>();
+    // Last MVMUL if finalization enabled, resets SrcA and SrcB, moves Dest to the beginning of the just multiplied tile
+    constexpr addr_mod::Math finalize_rewind_dest {.srca = {.clr = 1}, .srcb = {.clr = 1}, .dest = {.cr = 1}};
+    addr_mod::set<hal::AddressModifier::AddrMod4, finalize_rewind_dest>();
+    // Move SrcB to 32 in preparation for finalization ELWADD
+    constexpr addr_mod::Math srcb_to_finalize_rows {.srcb = {.incr = 32}};
+    addr_mod::set<hal::AddressModifier::AddrMod5, srcb_to_finalize_rows>();
 }
 
 // Narrow in1: each MVMUL steps to the next k-face in SrcA and SrcB, accumulating onto the same output rows (+8 if
@@ -110,69 +141,61 @@ inline void custom_mm_configure_narrow_addrmod()
 {
     constexpr std::uint8_t ADDR_MOD_0_DEST_INCR = custom_mm_split_acc(layout) ? 8 : 0;
 
-    addr_mod_t {
-        .srca = {.incr = 16, .clr = 0, .cr = 0},
-        .srcb = {.incr = 16, .clr = 0, .cr = 0},
-        .dest = {.incr = ADDR_MOD_0_DEST_INCR, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_0); // Move to the next face in inner dimension, F1 of in1 with or without transpose
+    // Move to the next face in inner dimension, F1 of in1 with or without transpose
+    constexpr hal_lib::addr_mod::Math next_inner_face {.srca = {.incr = 16}, .srcb = {.incr = 16}, .dest = {.incr = ADDR_MOD_0_DEST_INCR}};
+    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, next_inner_face>();
 }
 
 inline void custom_mm_configure_narrow_mop(const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
 {
-    load_replay_buf(
-        ckernel::math::replay_buf_offset,
-        custom_mm_replay_buf_len(operandB_face_r_dim, CUSTOM_MM_NARROW_IN1_NUM_FACES),
+    hal::replay::record(
+        hal::replay::BufferRange {ckernel::math::replay_buf_offset, custom_mm_replay_buf_len(operandB_face_r_dim, CUSTOM_MM_NARROW_IN1_NUM_FACES)},
         [operandB_face_r_dim]
         {
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ADDR_MOD_0, 0 /*dst*/); // F0 @ F0 => 0
+            hal_lib::custom_mm_mvmul<hal::AddressModifier::AddrMod0>(); // F0 @ F0 => 0
 
             // Finalization phase, as in custom_mm_configure_mop but with a single output face
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0 /*instr_mod19*/, ADDR_MOD_4, 0 /*dst*/); // F1 @ F1 => 0 (8 if split_acc)
+            hal_lib::custom_mm_mvmul<hal::AddressModifier::AddrMod4>(); // F1 @ F1 => 0 (8 if split_acc)
 
             // Move the 4 rows of the split partial to rows 32+ of SrcB for finalization
-            TTI_MOVD2B(0 /*dest_32b_lo*/, 32 /*src*/, ADDR_MOD_5, p_movd2a::MOV_4_ROWS, 0 + 8 /*dst*/);
+            hal::fpu::MatrixUnit.transfer<hal_lib::custom_mm_f0_split_partial_to_srcb>();
 
             // Move lower 4 rows if they exist (SrcB is now at row 32)
             if (operandB_face_r_dim == 8)
             {
-                TTI_MOVD2B(0 /*dest_32b_lo*/, 0 + 4 /*src*/, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0 + 8 + 4 /*dst*/);
+                hal::fpu::MatrixUnit.transfer<hal_lib::custom_mm_f0_split_partial_lower_to_srcb>();
             }
 
             // Zero SrcA as it is not reused and we need to add zero to the split partial in SrcB
-            TTI_ZEROSRC(0 /*zero_val*/, 1 /*write_mode*/, 0 /*bank_mask*/, 1 /*src_mask*/);
+            hal_lib::custom_mm_zero_srca();
 
             // Partial in dest + split partial in SrcB (row 32) => final output face in dest (clear only SrcA as B is reused)
-            TTI_ELWADD(1 /*clear_dvalid*/, 1 /*dest_accum_en*/, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0 /*dst*/);
+            hal_lib::custom_mm_elwadd_acc<hal::AddressModifier::AddrMod2, hal::fpu::SourceRelease::SrcA>();
         });
 
     // The single top MVMUL from the replay buffer, then the end of tile or block MVMULs as in custom_mm_configure_mop
-    const std::uint32_t mvmul_base      = TT_OP_REPLAY(ckernel::math::replay_buf_offset + 0, 1 /*length*/, 0, 0);
-    const std::uint32_t mvmul_end_tile  = TT_OP_MVMUL(p_setrwc::CLR_A, 0 /*instr_mod19*/, ADDR_MOD_2, 0 /*dst*/);
-    const std::uint32_t mvmul_end_block = TT_OP_MVMUL(p_setrwc::CLR_AB, 0 /*instr_mod19*/, ADDR_MOD_3, 0 /*dst*/);
+    constexpr std::uint32_t mvmul_base      = hal::replay::get_operation<hal::replay::BufferRange {ckernel::math::replay_buf_offset + 0, 1 /*count*/}>();
+    constexpr std::uint32_t mvmul_end_tile  = hal_lib::custom_mm_mvmul_op<hal::AddressModifier::AddrMod2, hal::fpu::SourceRelease::SrcA>;
+    constexpr std::uint32_t mvmul_end_block = hal_lib::custom_mm_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::Both>;
 
-    ckernel_template tmp = ckernel_template(1 /*outer_loop_len*/, ct_dim, mvmul_base, mvmul_end_tile);
-    tmp.set_last_inner_loop_instr(mvmul_end_block);
-    tmp.set_last_outer_loop_instr(mvmul_end_block);
-
-    tmp.program();
+    // last_inner is not patched: with an outer count of 1 the expander never issues it.
+    hal::mop::program(hal::mop::loop(1 /*outer*/, hal::mop::loop(ct_dim, mvmul_base, mvmul_end_tile)).patch(hal::mop::last_outer, mvmul_end_block));
 }
 
 template <bool split_acc>
 inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
 {
-    load_replay_buf(
-        ckernel::math::replay_buf_offset,
-        custom_mm_replay_buf_len(operandB_face_r_dim, TILE_NUM_FACES),
+    hal::replay::record(
+        hal::replay::BufferRange {ckernel::math::replay_buf_offset, custom_mm_replay_buf_len(operandB_face_r_dim, TILE_NUM_FACES)},
         [operandB_face_r_dim]
         {
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F0 @ F0 => 0
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // F0 @ F1 (F2 if transpose) => 16
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F1 @ F2 (F1 if transpose) => 0 (8 if split_acc)
+            hal_lib::custom_mm_mvmul<hal::AddressModifier::AddrMod0>(); // F0 @ F0 => 0
+            hal_lib::custom_mm_mvmul<hal::AddressModifier::AddrMod1>(); // F0 @ F1 (F2 if transpose) => 16
+            hal_lib::custom_mm_mvmul<hal::AddressModifier::AddrMod0>(); // F1 @ F2 (F1 if transpose) => 0 (8 if split_acc)
 
             // Finalization phase
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // F1 @ F3 => 16 (24 if split_acc) (clear none,
-                                                             // as both SrcA and SrcB banks are required for finalization)
+            hal_lib::custom_mm_mvmul<hal::AddressModifier::AddrMod4>(); // F1 @ F3 => 16 (24 if split_acc) (clear none,
+                                                                        // as both SrcA and SrcB banks are required for finalization)
 
             // We will exploit AddDst for finalization to calculate:
             // Dst = partial (in dest) + (split partial (moved to SrcB) + 0 (zeroed SrcA))
@@ -183,32 +206,32 @@ inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, con
             // we have to move partials in lower half of SrcB as upper half contains inputs that are being reused
 
             // Move the 4 rows of the F0 split partial to rows 32+ of SrcB for finalization
-            TTI_MOVD2B(0, 32, ADDR_MOD_5, p_movd2a::MOV_4_ROWS, 0 + 8);
+            hal::fpu::MatrixUnit.transfer<hal_lib::custom_mm_f0_split_partial_to_srcb>();
             // Move the 4 rows of the F1 split partial to rows 48+ of SrcB for finalization
-            TTI_MOVD2B(0, 16, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8);
+            hal::fpu::MatrixUnit.transfer<hal_lib::custom_mm_f1_split_partial_to_srcb>();
 
             // Move lower 4 rows if they exist
             if (operandB_face_r_dim == 8)
             {
-                TTI_MOVD2B(0, 0 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0 + 8 + 4);
-                TTI_MOVD2B(0, 16 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8 + 4);
+                hal::fpu::MatrixUnit.transfer<hal_lib::custom_mm_f0_split_partial_lower_to_srcb>();
+                hal::fpu::MatrixUnit.transfer<hal_lib::custom_mm_f1_split_partial_lower_to_srcb>();
             }
 
             // Zero SrcA as it is not reused and we need to add zero to split partials in SrcB
-            TTI_ZEROSRC(0, 1, 0, 1);
+            hal_lib::custom_mm_zero_srca();
 
             // F0 partial in dest + F0 split partial in SrcB (row 32) => final F0 in dest
-            TTI_ELWADD(0, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_6, 0);
+            hal_lib::custom_mm_elwadd_acc<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::None>();
             // F1 partial in dest + F1 split partial in SrcB (row 48) => final F1 in dest (clear only SrcA as B is reused)
-            TTI_ELWADD(1, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0);
+            hal_lib::custom_mm_elwadd_acc<hal::AddressModifier::AddrMod2, hal::fpu::SourceRelease::SrcA>();
         });
 
     // Top 3 MVMUL instructions from the replay buffer
-    const std::uint32_t mvmul_base = TT_OP_REPLAY(ckernel::math::replay_buf_offset + 0, 3, 0, 0);
+    constexpr std::uint32_t mvmul_base = hal::replay::get_operation<hal::replay::BufferRange {ckernel::math::replay_buf_offset + 0, 3 /*count*/}>();
     // F1 @ F3 => 16 (24 if split_acc) (clear only SrcA as SrcB is reused)
-    const std::uint32_t mvmul_end_tile = TT_OP_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
+    constexpr std::uint32_t mvmul_end_tile = hal_lib::custom_mm_mvmul_op<hal::AddressModifier::AddrMod2, hal::fpu::SourceRelease::SrcA>;
     // F1 @ F3 => 16 (24 if split_acc) (clear both SrcA and SrcB as this is the end if the block)
-    const std::uint32_t mvmul_end_block = TT_OP_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
+    constexpr std::uint32_t mvmul_end_block = hal_lib::custom_mm_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::Both>;
 
     // Mop runs a single inner dim, perform ct_dim tile multiplications while reusing a single SrcB bank
     // For all ct_dim iterations except the last we run 4 MVMULs from mvmul_base and mvmul_end_tile
@@ -216,11 +239,8 @@ inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, con
     // For the last ct_dim iteration we run 4 MVMULs from mvmul_base and mvmul_end_block
     // (clearing both SrcA and SrcB and moving back to the beginning of Dest for next inner dim)
 
-    ckernel_template tmp = ckernel_template(1, ct_dim, mvmul_base, mvmul_end_tile);
-    tmp.set_last_inner_loop_instr(mvmul_end_block);
-    tmp.set_last_outer_loop_instr(mvmul_end_block);
-
-    tmp.program();
+    // last_inner is not patched: with an outer count of 1 the expander never issues it.
+    hal::mop::program(hal::mop::loop(1 /*outer*/, hal::mop::loop(ct_dim, mvmul_base, mvmul_end_tile)).patch(hal::mop::last_outer, mvmul_end_block));
 }
 
 /**
@@ -260,14 +280,16 @@ inline void _llk_math_custom_mm_init_(
     {
         // Give back the SrcB bank that the unpack init's first clear handed over.
         // MATH first, so the previous op's last SrcB flip has landed before SRCB_VLD is tested.
-        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCB_VLD);
-        TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD);
+        hal::sync::wait::stall<hal::sync::StallTarget::Math, hal::sync::StallCondition::MathIdle | hal::sync::StallCondition::SrcBValid>();
+        namespace rwc = hal::counters::rwc;
+        rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::B}>();
     }
 
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    // math::reset_counters(p_setrwc::SET_ABD_F)
+    hal_lib::reset_counters_abd_f();
 
     // A preceding datacopy leaves the Src zero flag at keep; MVMUL needs the operand-driven value.
-    math::_configure_default_zero_flag_state_();
+    ckernel::math::_configure_default_zero_flag_state_();
 }
 
 /**
@@ -306,38 +328,35 @@ inline void _llk_math_custom_mm_(
     static_assert(!finalize || custom_mm_split_acc(layout), "custom_mm: finalize merges split partials, so it needs a SplitAcc layout");
     constexpr std::uint32_t tile_rows     = custom_mm_tile_rows(layout);
     constexpr DstTileShape dst_tile_shape = tile_rows == 16 ? DstTileShape::Tile16x16 : (tile_rows == 32 ? DstTileShape::Tile32x16 : DstTileShape::Tile32x32);
-    math::set_dst_write_addr<dst_tile_shape, UnpackDestination::SrcRegs>(dst_index);
+    hal_lib::set_dst_write_addr<dst_tile_shape, UnpackDestination::SrcRegs>(dst_index);
 
     // Run mop kt_dim - 1 times, the last inner dim is handled separately to choose whether to run finalization or not
     for (std::uint32_t i = 0; i < kt_dim - 1; i++)
     {
-        TTI_MOP(1, 0, 0);
+        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
     }
 
     if constexpr (finalize)
     {
-        addr_mod_t {
-            .srca = {.incr = 16, .clr = 0, .cr = 0},
-            .srcb = {.incr = 16, .clr = 0, .cr = 0},
-            .dest = {.incr = 16, .clr = 0, .cr = 0},
-        }
-            .set(ADDR_MOD_6); // Move to next face in all three regs, used for final accumulation
+        // Move to next face in all three regs, used for final accumulation
+        constexpr hal_lib::addr_mod::Math next_face_all {.srca = {.incr = 16}, .srcb = {.incr = 16}, .dest = {.incr = 16}};
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod6, next_face_all>();
 
         // Run the full replay ct_dim - 1 times as it has the full finalization sequence for cases where SrcB is reused
         for (std::uint32_t i = 0; i < ct_dim - 1; i++)
         {
-            TT_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len, 0, 0);
+            hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
         }
         // Run the full replay - the last ELWADD as it differs on the last ct_dim iteration and is issued directly after
-        TT_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len - 1, 0, 0);
-        TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+        hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len - 1});
+        hal_lib::custom_mm_elwadd_acc<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::Both>();
 
         // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
-        addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+        hal_lib::addr_mod::restore_addr_mod6();
     }
     else
     {
         // Just run another mop iteration if not finalizing
-        TTI_MOP(1, 0, 0);
+        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
     }
 }
