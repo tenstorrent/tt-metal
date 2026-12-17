@@ -73,7 +73,7 @@ def main() -> None:
                 max_batch_size=args.max_batch_size,
                 max_seq_len=args.max_seq_len,
                 mesh_shape=args.mesh_shape,
-                multi_turn=MultiTurnConfig(max_turns=args.max_turns, tool_call_format="qwen3"),
+                multi_turn=MultiTurnConfig(max_turns=args.max_turns),
                 tools=[tool],
             )
             texts = [[tokenizer.decode(s, skip_special_tokens=False) for s in q] for q in completions]

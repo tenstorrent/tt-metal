@@ -31,7 +31,7 @@ from ttml.common.utils import repeat_interleave
 
 from ..grpo_trainer import MultiTurnConfig, RolloutBatch, RolloutSampler
 from ..rollout_batch_source import pad_logprobs, validate_rollout_batch
-from ..tool_calling import TOOL_CALL_PARSERS, Tool, generate_tool_turns
+from ..tool_calling import Qwen3ToolCallParser, Tool, generate_tool_turns
 
 OptimizationsFn = Callable[[int, str], Any]
 
@@ -86,9 +86,7 @@ class TTTRolloutSampler(RolloutSampler):
         self._multi_turn = multi_turn
         self._tools: Dict[str, Tool] = {tool.name: tool for tool in tools}
         self._tool_call_parser = (
-            TOOL_CALL_PARSERS[multi_turn.tool_call_format](AutoTokenizer.from_pretrained(model_source))
-            if multi_turn is not None
-            else None
+            Qwen3ToolCallParser(AutoTokenizer.from_pretrained(model_source)) if multi_turn is not None else None
         )
 
         # one [1,1] submesh per device of the parent mesh
@@ -156,6 +154,10 @@ class TTTRolloutSampler(RolloutSampler):
             self.model_args.append(model_args)
             self.models.append(model)
             self.tt_kv_cache.append([layer.attention.layer_past for layer in model.layers])
+        if multi_turn is not None and self.model_args[0].model_type != "qwen3":
+            raise ValueError(
+                f"TTTRolloutSampler: multi_turn supports Qwen3 models only, got model_type={self.model_args[0].model_type!r}."
+            )
 
         # tokenizer=None: unused here (stop/pad IDs live on this class)
         self.generator = Generator(

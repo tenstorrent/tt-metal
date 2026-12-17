@@ -317,7 +317,7 @@ def sampler():
         model_source=MODEL_ID,
         max_batch_size=2,
         max_seq_len=4096,
-        multi_turn=MultiTurnConfig(max_turns=8, tool_call_format="qwen3"),
+        multi_turn=MultiTurnConfig(max_turns=8),
         tools=[CalculatorTool()],
     ) as s:
         yield s

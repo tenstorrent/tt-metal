@@ -11,7 +11,7 @@ import json
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Tuple, Type
+from typing import Any, List, Mapping, Optional, Tuple
 
 
 class Tool(ABC):
@@ -86,20 +86,6 @@ class Qwen3ToolCallParser(ToolCallParser):
     def tool_response_text(self, results: List[str]) -> str:
         body = "".join(f"\n<tool_response>\n{result}\n</tool_response>" for result in results)
         return f"\n<|im_start|>user{body}<|im_end|>\n<|im_start|>assistant\n"
-
-
-TOOL_CALL_PARSERS: Dict[str, Type[ToolCallParser]] = {"qwen3": Qwen3ToolCallParser}
-_MODEL_TYPE_TOOL_CALL_FORMATS: Dict[str, str] = {"qwen3": "qwen3"}
-
-
-def default_tool_call_format(model_type: str) -> str:
-    """The tool_call_format of a HuggingFace model_type, for a config that does not set one."""
-    if model_type not in _MODEL_TYPE_TOOL_CALL_FORMATS:
-        raise ValueError(
-            f"no default tool_call_format for model_type {model_type!r}; "
-            f"set grpo_config.multi_turn.tool_call_format to one of {list(TOOL_CALL_PARSERS)}"
-        )
-    return _MODEL_TYPE_TOOL_CALL_FORMATS[model_type]
 
 
 def run_tool_calls(calls: List[ToolCall], tools: Mapping[str, Tool], max_chars: int) -> List[str]:

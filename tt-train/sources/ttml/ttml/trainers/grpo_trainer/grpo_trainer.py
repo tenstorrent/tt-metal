@@ -44,7 +44,7 @@ from ttml.modules import RunMode
 from ..callback import TrainerCallback
 from .distributed import BatchLayout, exit_on_error, init_distributed_training, is_rollout_rank, resolve_batch_layout
 from .grpo_ttml_model import CHECKPOINT_FILE, setup_ttml_model
-from .tool_calling import TOOL_CALL_PARSERS, Tool, default_tool_call_format
+from .tool_calling import Tool
 
 if TYPE_CHECKING:
     from .rollout_batch_source import RolloutBatchSource, ScoredRolloutBatch
@@ -211,15 +211,9 @@ class MultiTurnConfig:
     """Multi-turn tool-calling rollouts, from the grpo_config.multi_turn yaml section."""
 
     max_turns: int
-    tool_call_format: str
     max_tool_response_chars: int = 2048
 
     def __post_init__(self) -> None:
-        if not isinstance(self.tool_call_format, str) or self.tool_call_format not in TOOL_CALL_PARSERS:
-            raise ValueError(
-                f"grpo_config.multi_turn: 'tool_call_format' must be one of {list(TOOL_CALL_PARSERS)} "
-                f"(got {self.tool_call_format!r}); remove the key to use the model_type of model_source."
-            )
         if self.max_turns < 1:
             raise ValueError(f"grpo_config.multi_turn: 'max_turns' must be >= 1 (got {self.max_turns}).")
         if self.max_tool_response_chars < 1:
@@ -537,16 +531,6 @@ def get_grpo_config(yaml_config: dict) -> GRPOConfig:
         multi_turn = fields.pop("multi_turn")
         if not isinstance(multi_turn, dict):
             raise ValueError("grpo_config: 'multi_turn' must be a section; remove it for single-turn rollouts.")
-        multi_turn = dict(multi_turn)
-        if "tool_call_format" not in multi_turn:
-            from transformers import AutoConfig
-
-            model_source = tc.get("model_source")
-            if model_source is None:
-                raise ValueError("grpo_config.multi_turn: set 'tool_call_format' or training_config.model_source.")
-            multi_turn["tool_call_format"] = default_tool_call_format(
-                AutoConfig.from_pretrained(model_source).model_type
-            )
         fields["multi_turn"] = MultiTurnConfig(**multi_turn)
 
     return GRPOConfig(**fields)
@@ -1206,6 +1190,11 @@ def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_
     if config.backend.sampler == "ttt" and transformer_config.model_type not in ("llama", "qwen3"):
         raise ValueError(
             f"GRPOTrainer: rollout_backend={config.rollout_backend!r} supports Llama and Qwen3 models only, "
+            f"got model_type={transformer_config.model_type!r}."
+        )
+    if config.multi_turn is not None and transformer_config.model_type != "qwen3":
+        raise ValueError(
+            "GRPOTrainer: grpo_config.multi_turn supports Qwen3 models only, "
             f"got model_type={transformer_config.model_type!r}."
         )
     if config.backend.in_process:

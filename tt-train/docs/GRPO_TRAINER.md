@@ -512,9 +512,10 @@ With `grpo_config.multi_turn` and `GRPOTrainer(tools=...)`, a rollout can call t
 grpo_config:
   multi_turn:
     max_turns: 16                  # assistant turns per rollout
-    tool_call_format: "qwen3"      # optional; default from the model_type of model_source
     max_tool_response_chars: 2048  # optional; each tool response is cut to this length
 ```
+
+Only Qwen3 models support `multi_turn`.
 
 ```python
 from ttml.trainers import Tool

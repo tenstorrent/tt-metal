@@ -865,19 +865,14 @@ def _multi_turn_yaml(multi_turn):
     }
 
 
-def test_get_grpo_config_takes_tool_call_format_from_model_type():
+def test_get_grpo_config_reads_multi_turn():
     cfg = get_grpo_config(_multi_turn_yaml({"max_turns": 4}))
-    assert cfg.multi_turn == MultiTurnConfig(max_turns=4, tool_call_format="qwen3")
-
-
-def test_get_grpo_config_keeps_explicit_tool_call_format():
-    cfg = get_grpo_config(_multi_turn_yaml({"max_turns": 4, "tool_call_format": "qwen3"}))
-    assert cfg.multi_turn.tool_call_format == "qwen3"
+    assert cfg.multi_turn == MultiTurnConfig(max_turns=4)
 
 
 @pytest.mark.parametrize("training_seed", [5, None])
 def test_get_grpo_config_takes_rollout_seed_from_training_seed(training_seed):
-    yaml_config = _multi_turn_yaml({"max_turns": 4, "tool_call_format": "qwen3"})
+    yaml_config = _multi_turn_yaml({"max_turns": 4})
     if training_seed is not None:
         yaml_config["training_config"]["seed"] = training_seed
     assert get_grpo_config(yaml_config).remote_rollout.seed == TrainingConfig(yaml_config).seed
@@ -885,7 +880,7 @@ def test_get_grpo_config_takes_rollout_seed_from_training_seed(training_seed):
 
 @pytest.mark.parametrize("seed", [9, None])
 def test_get_grpo_config_keeps_explicit_rollout_seed(seed):
-    yaml_config = _multi_turn_yaml({"max_turns": 4, "tool_call_format": "qwen3"})
+    yaml_config = _multi_turn_yaml({"max_turns": 4})
     yaml_config["training_config"]["seed"] = 5
     yaml_config["remote_rollout_config"]["seed"] = seed
     assert get_grpo_config(yaml_config).remote_rollout.seed == seed
@@ -908,19 +903,6 @@ def test_build_rollout_sampler_passes_the_rollout_seed(monkeypatch):
     assert kwargs["seed"] == 3
 
 
-@pytest.mark.parametrize("value", [None, "hermes"])
-def test_multi_turn_rejects_bad_tool_call_format(expect_error, value):
-    with expect_error(ValueError, "'tool_call_format' must be one of"):
-        get_grpo_config(_multi_turn_yaml({"max_turns": 4, "tool_call_format": value}))
-
-
-def test_get_grpo_config_needs_tool_call_format_for_other_models(expect_error):
-    yaml_config = _multi_turn_yaml({"max_turns": 4})
-    yaml_config["training_config"]["model_source"] = "unsloth/Llama-3.2-1B-Instruct"
-    with expect_error(ValueError, "no default tool_call_format for model_type 'llama'"):
-        get_grpo_config(yaml_config)
-
-
 def test_get_grpo_config_rejects_null_multi_turn(expect_error):
     with expect_error(ValueError, "'multi_turn' must be a section"):
         get_grpo_config(_multi_turn_yaml(None))
@@ -928,7 +910,7 @@ def test_get_grpo_config_rejects_null_multi_turn(expect_error):
 
 def test_grpo_config_rejects_multi_turn_in_process(expect_error):
     with expect_error(ValueError, "'multi_turn' needs a ttt_remote_"):
-        GRPOConfig(**_HOST_GRPO_CONFIG, multi_turn=MultiTurnConfig(max_turns=2, tool_call_format="qwen3"))
+        GRPOConfig(**_HOST_GRPO_CONFIG, multi_turn=MultiTurnConfig(max_turns=2))
 
 
 class _NamedTool(Tool):
@@ -955,7 +937,7 @@ def test_grpo_trainer_checks_tools(expect_error, with_multi_turn, tool_names, me
         **_GRPO_CONFIG_FIELDS,
         rollout_backend="ttt_remote_sync",
         remote_rollout=RemoteRolloutConfig(mesh_shape=[1, 1], max_batch_size=1, max_seq_len=128),
-        multi_turn=MultiTurnConfig(max_turns=2, tool_call_format="qwen3") if with_multi_turn else None,
+        multi_turn=MultiTurnConfig(max_turns=2) if with_multi_turn else None,
     )
     with expect_error(ValueError, message):
         GRPOTrainer(
@@ -1172,8 +1154,8 @@ def test_prompt_batches_needs_whole_groups_per_generation_batch(per_device, grad
     [
         (None, 6, True),
         (None, 5, False),
-        (MultiTurnConfig(max_turns=2, tool_call_format="qwen3"), 10, True),
-        (MultiTurnConfig(max_turns=2, tool_call_format="qwen3"), 9, False),
+        (MultiTurnConfig(max_turns=2), 10, True),
+        (MultiTurnConfig(max_turns=2), 9, False),
     ],
 )
 def test_prompt_batches_checks_the_rollout_max_seq_len(expect_error, multi_turn, max_seq_len, ok):
@@ -1995,17 +1977,20 @@ def test_serve_rollouts_closes_the_sampler_and_the_mesh(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "model_type, enable_fsdp, local_source, message",
+    "model_type, enable_fsdp, local_source, multi_turn, message",
     [
-        ("mistral", False, False, "supports Llama and Qwen3 models only"),
-        ("qwen3", True, False, "does not support FSDP"),
-        ("llama", False, True, "needs a HuggingFace Hub model id"),
+        ("mistral", False, False, None, "supports Llama and Qwen3 models only"),
+        ("qwen3", True, False, None, "does not support FSDP"),
+        ("llama", False, True, None, "needs a HuggingFace Hub model id"),
+        ("llama", False, False, MultiTurnConfig(max_turns=2), "multi_turn supports Qwen3 models only"),
     ],
 )
-def test_validate_remote_inputs_rejects(tmp_path, expect_error, model_type, enable_fsdp, local_source, message):
+def test_validate_remote_inputs_rejects(
+    tmp_path, expect_error, model_type, enable_fsdp, local_source, multi_turn, message
+):
     with expect_error(ValueError, message):
         grpo_trainer_module._validate_remote_inputs(
-            _remote_grpo_config(),
+            _remote_grpo_config(multi_turn=multi_turn),
             SimpleNamespace(model_type=model_type),
             SimpleNamespace(enable_fsdp=enable_fsdp),
             str(tmp_path) if local_source else HF_MODEL_ID,
