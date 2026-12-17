@@ -162,6 +162,7 @@ struct CallIo {
     std::optional<uint32_t> cb_room;                       // L1 left for CBs (None: the full budgets)
     tt::tt_metal::Buffer* w_buffer = nullptr;              // NWT-3: the weight's buffer (an in-place in1 CB)
     std::string kernel_dir;                                // where automatmul's kernels live
+    bool fabric = false;  // FAB (DESIGN.md 2.41 item 4): the fabric bit (NativeLaunch::fabric)
 };
 
 }  // namespace ttnn::experimental::prim::automatmul

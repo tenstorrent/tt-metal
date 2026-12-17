@@ -28,6 +28,7 @@
 
 #include "automatmul.hpp"
 #include "device/amm_hw.hpp"
+#include "device/amm_lock_scheme.hpp"
 #include "device/bands/bands_program.hpp"
 #include "device/model/call_path.hpp"
 #include "device/model/clock.hpp"
@@ -51,7 +52,7 @@ struct Entry {
 // the L1-sharded output's geometry (ISR-5))
 // (+ NAT-4: transpose_a; + CLK: the pinned clock in GHz, 0 when none, and whether every die is pinned)
 using Key = std::tuple<uint32_t, uint32_t, uint32_t, bool, bool, bool, bool, std::string, uint8_t, std::string, std::string,
-                       uint8_t, bool, uint8_t, std::string, bool, double, bool>;
+                       uint8_t, bool, uint8_t, std::string, bool, bool, double, bool>;  // (FAB: the fabric bit; CLK: the pin)
 struct Last {
     std::shared_ptr<const Entry> e;
     uint32_t M = 0, th = 32;
@@ -423,6 +424,7 @@ Tensor launch(
         k.corner = c.corner;
         k.w_interleaved = c.w_interleaved;
         k.fence_early = c.fence_early;
+        k.ded = c.ded;  // FAB
         k.place = c.place == prim::cost1d::Place::Rows
                       ? prim::Placement1D::Rows
                       : (c.place == prim::cost1d::Place::Near ? prim::Placement1D::Near : prim::Placement1D::Blind);
@@ -564,10 +566,14 @@ Tensor matmul(
     // USE (DESIGN §2.40): planned and keyed on whole input tiles (plan_rows), not the exact M: M 33 and M 64 share
     // one plan (the programs, keyed on the exact shape, still build per M)
     const uint32_t Mp = plan_rows(M, th);
+    // FAB (DESIGN.md 2.41 item 4): the fabric bit, planned and built under it (prim::FabricScope: the split reads' prices,
+    // no transposed 2D / swapped BANDS) and part of the plan key
+    const bool fab = fabric_enabled(a.device());
+    const prim::FabricScope fab_scope(fab);
     // CLK (DESIGN §2.47): the pinned clock the plan is priced at (amm.set_clock / AMM_AICLK_MHZ): a new pin re-plans
     const auto pin = prim::clk::pin();
     const Key key{Mp, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), uint8_t(odt),
-                  force.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig, tra,
+                  force.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig, tra, fab,
                   pin ? pin->f : 0.0, pin ? pin->all : true};
     auto plan_timed = [&]() {
         const auto t0 = std::chrono::steady_clock::now();
@@ -666,6 +672,7 @@ Tensor mlp(
     const bool in_l1 = a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
     const bool out_l1 = omc.buffer_type() == tt::tt_metal::BufferType::L1;
     const bool fused = plan.has_value() && *plan == "fused";  // FUSED_AUTO off
+    const prim::FabricScope fab_scope(fabric_enabled(a.device()));  // FAB: mlp_price under the fabric bit
     if (fused && !sharded(a.memory_config()) && !sharded(omc)) {
         // the CB room the caller leaves (_cb_room(a, dn, M, th, omc, None): an L1 output about to be allocated)
         uint32_t out_pb = 0;
@@ -821,7 +828,7 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
         }
     } else if (p.mode == "1D" && p.cfg1d) {
         const auto& c = *p.cfg1d;
-        ci.in0 = c.in0_amm ? "amm" : "tt";
+        ci.in0 = c.ded ? "ded" : (c.in0_amm ? "amm" : "tt");  // (FAB: the dedicated in0 sender)
         ci.corner = c.corner;
         ci.place = c.place == prim::cost1d::Place::Rows ? "rows"
                                                         : (c.place == prim::cost1d::Place::Near ? "near" : "blind");

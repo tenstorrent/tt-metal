@@ -212,18 +212,20 @@ automatmul's programs are built to stay clear of the Blackhole DRAM hangs on rec
   consumer on the other NoC reading it at once, 100 k calls per path on QB2 and Galaxy) found no stale word.
 * **The launch check.** Every program automatmul builds (matmul / linear, mlp, the fused collectives) is checked before
   its first launch: the DRAM doors per (bank, NoC), any response-VC lock exposure, and the fence on every posted
-  writer, next to the K5-K7 multicast rules. A program that fails is refused with a RuntimeError and never reaches the
+  writer (with the fabric routers' writes counted under the fabric bit), the door rules under both of tt-metal's door
+  tables, next to the K5-K7 multicast rules. A program that fails is refused with a RuntimeError and never reaches the
   device. The check runs once per built program, never on a cached call.
 * **The DRAM door rule (BH-76 / BH-100).** Every DRAM access uses tt-metal's bank-id addressing for the issuing RISC's
   own NoC: NoC0 enters a bank through its MRISC door, NoC1 through tt-metal's worker endpoint, the third door is never
   used, NoC0 and NoC1 never share a door, and DRAM requests stay on static VCs. The offline audit found every built
   program clean under both of tt-metal's door tables (legacy and firmware-relocated).
-* **Fabric-enabled meshes: in progress.** tt-metal's fabric routers write incoming payloads to local DRAM with acked
-  writes on NoC1, outside automatmul's control. So with fabric enabled on a multi-device mesh, every NoC1 DRAM read
-  must be at most 1 KiB per command. The fused collectives already follow this (audited offline; the device check is
-  not on record yet). Plain matmul / linear programs do not yet: some read more than 1 KiB per command on NoC1 (the 1D
-  activation pages, the in-place interleaved weight's cross-door reads, the batched mode's activation). The split,
-  scoped to fabric-enabled meshes (a bit in the program-cache key), is being priced (DESIGN.md §2.41 item 4).
+* **Fabric-enabled meshes.** tt-metal's fabric routers write incoming payloads to local DRAM with acked writes on
+  NoC1, outside automatmul's control. So with fabric enabled on a mesh of more than one device (tt-metal's
+  `GetFabricConfig(mesh) != DISABLED`), every automatmul call is planned and built under the "fabric bit": every NoC1
+  DRAM read is at most 1 KiB per command (larger reads only on NoC0), the planner prices the split reads and picks
+  accordingly (the 1D path may then use a dedicated in0 sender core that reads the activation on NoC0), and the launch
+  check counts the routers' NoC1 writes. The bit is part of the plan and program-cache keys; one die, or fabric off,
+  plans and builds exactly as before. The fused collectives always run under it. DESIGN.md §2.41 item 4.
 * **Outside automatmul.** tt-metal's fast-dispatch dispatcher writes host data to DRAM acked on NoC0; with two command
   queues those writes can run next to any program's large DRAM reads (tt-metal's own matmuls included). Nothing in
   automatmul covers that case.

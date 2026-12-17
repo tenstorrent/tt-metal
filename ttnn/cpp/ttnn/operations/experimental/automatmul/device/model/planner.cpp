@@ -94,7 +94,9 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
     {
         const uint32_t Mt = (M + 31) / 32;
         cost2d::CandKw kw;  // _mm2d._cand_kw(): both orientations, up to 2 output blocks per core
-        kw.tr = !rd1_split() || rd1_tr_reorient();  // KRN RD1_SPLIT: the transposed program reads its weight on NoC1
+        // KRN RD1_SPLIT (study): the transposed program reads its weight on NoC1: not offered. FAB (DESIGN.md 2.41 item 4):
+        // under the fabric bit it is offered with its weight reads split to <= 1 KiB (priced in cost2d In1Pre)
+        kw.tr = !rd1_split() || rd1_tr_reorient() || fabric_bit();
         kw.nob = 1;  // _mm2d.NOB_MAX / NOBW_MAX (1: off since exabox 237696; DESIGN §2.4 PF "Off by default")
         kw.nobw = 1;
         {  // ISR-7: the DRAM output's write routes need the die's columns and the output column permutation

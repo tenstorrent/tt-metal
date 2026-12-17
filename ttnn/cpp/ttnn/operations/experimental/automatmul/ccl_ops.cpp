@@ -356,7 +356,7 @@ Launch convert(MeshDevice* mesh, ccl::CclLaunch ln, const std::vector<uint32_t>&
     // before launch, as native_create does for the matmul programs (always on; once per call signature, never on a
     // cached launch). fabric: the routers' acked NoC1 DRAM writes count, so every NoC1 DRAM read must be <= 1 KiB
     for (const auto& pd : ln.dies) {
-        prim::guard::dram::check_program(pd, prim::guard::dram::legacy_doors(), "collective program", /*fabric=*/true);
+        prim::guard::dram::check_program_all_tables(pd, "collective program", /*fabric=*/true);  // FAB: both door tables
     }
     std::vector<prim::argtab::AddrSlot> slots;
     for (const auto& s : ln.slots) {

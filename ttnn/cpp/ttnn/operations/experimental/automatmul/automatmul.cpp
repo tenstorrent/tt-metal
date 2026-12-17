@@ -9,7 +9,10 @@
 
 #include <tt_stl/assert.hpp>
 
+#include <tt-metalium/experimental/fabric/fabric.hpp>
+
 #include "ttnn/tensor/tensor_ops.hpp"
+#include "device/amm_debug.hpp"
 #include "device/amm_hw.hpp"
 #include "device/l1s/l1s_geometry.hpp"
 
@@ -21,6 +24,16 @@ std::atomic<uint64_t> g_generation{1};
 
 uint64_t generation() { return g_generation.load(std::memory_order_relaxed); }
 void bump_generation() { g_generation.fetch_add(1, std::memory_order_relaxed); }
+
+bool fabric_enabled(const ttnn::MeshDevice* d) {
+    if (ttnn::experimental::prim::automatmul::debug::get_or("FABRIC_BIT", "") == "1") {
+        return true;
+    }
+    if (d == nullptr || d->num_devices() <= 1) {
+        return false;
+    }
+    return tt::tt_fabric::GetFabricConfig(*d) != tt::tt_fabric::FabricConfig::DISABLED;
+}
 
 ttnn::experimental::prim::automatmul::Dt dt_of(tt::tt_metal::DataType d) {
     using ttnn::experimental::prim::automatmul::Dt;
@@ -145,6 +158,7 @@ Tensor automatmul_bands(
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
+    L.fabric = fabric_enabled(a.device());  // FAB: the fabric bit (DESIGN.md 2.41 item 4)
     Tensor out = output.has_value()
                      ? *output
                      : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, config.tile_h, out_buffer), a.device());
@@ -179,6 +193,7 @@ Tensor automatmul_2d(
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
+    L.fabric = fabric_enabled(a.device());  // FAB: the fabric bit (DESIGN.md 2.41 item 4)
     Tensor out = output.has_value()
                      ? *output
                      : ttnn::create_device_tensor(transpose_a ? tra_output_spec(a, *layout, L.epi, out_buffer)
@@ -212,6 +227,7 @@ Tensor automatmul_mlp(
     L.weight2_hash = layout_dn->content_hash();
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
+    L.fabric = fabric_enabled(a.device());  // FAB: the fabric bit (DESIGN.md 2.41 item 4)
     const uint32_t th = a.tensor_spec().tile().get_height();
     ttnn::Shape hshape = a.logical_shape();
     hshape[hshape.rank() - 1] = layout_gu->n_half;
@@ -259,6 +275,7 @@ Tensor automatmul_1d(
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
+    L.fabric = fabric_enabled(a.device());  // FAB: the fabric bit (DESIGN.md 2.41 item 4)
     Tensor out = output.has_value()
                      ? *output
                      : ttnn::create_device_tensor(transpose_a ? tra_output_spec(a, *layout, L.epi, out_buffer)
@@ -290,6 +307,7 @@ Tensor automatmul_rows(
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
+    L.fabric = fabric_enabled(a.device());  // FAB: the fabric bit (DESIGN.md 2.41 item 4)
     Tensor out = output.has_value()
                      ? *output
                      : ttnn::create_device_tensor(bands_output_spec(a, *layout, L.epi, 32, out_buffer), a.device());
@@ -322,6 +340,7 @@ Tensor automatmul_gather(
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
+    L.fabric = fabric_enabled(a.device());  // FAB: the fabric bit (DESIGN.md 2.41 item 4)
     Tensor out = [&]() {
         if (output.has_value()) {
             return *output;

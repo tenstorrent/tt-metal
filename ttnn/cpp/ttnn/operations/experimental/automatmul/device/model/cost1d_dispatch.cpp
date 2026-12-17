@@ -97,6 +97,12 @@ std::optional<dispatch::Terms> dispatch_terms(const Cfg& cfg, int64_t Nt, int64_
     if (!cfg.geo) {
         return std::nullopt;  // tt_cfg: tt-metal's own program
     }
+    if (cfg.ded) {  // FAB: the dedicated sender core (its two kernels) + the slices' rectangles, all receivers
+        std::optional<Layout> keep;
+        const auto& lay = need(*cfg.geo, Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner, keep);
+        const int64_t n_kg = 1 + n_rects(lay.holder);
+        return dispatch::terms(n_kg + 1, n_kg, f);
+    }
     const auto [n_cfg, n_kg] = dispatch_rects(*cfg.geo, Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner);
     return dispatch::terms(n_cfg, n_kg, f);
 }

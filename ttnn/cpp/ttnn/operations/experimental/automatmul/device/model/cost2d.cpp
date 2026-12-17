@@ -933,6 +933,14 @@ struct In1Pre {
     std::array<std::vector<double>, 8> req_fl;  // P7: door_read_cycles' flit floor of each request (f-independent)
     In1Paths paths{};  // PRV-2 / PRV-3: the response links and request paths (set with a die geometry)
     bool has_paths = false;
+    // FAB (DESIGN.md 2.41 item 4): the transposed program under the fabric bit reads its weight on NoC1 in <= 1 KiB
+    // commands (mm2d_in1_sender_writer.cpp AMM_RD1). Per reader (column-0 sender) its requests and the pieces beyond
+    // one per request (each a plain command: RD1_WS_PLAIN cycles of issue and a header flit); each door request is its
+    // pieces, each at the channel's efficiency for its size relative to the whole request's (req_eff)
+    bool sp = false;
+    std::vector<std::pair<double, double>> rx;  // per reader: (requests, extra pieces) per K block
+    std::array<std::vector<double>, 8> req_ef;  // per door request: its channel efficiency factor (1: unsplit)
+    double occ_sp = 0.0;                        // il: the busiest bank's occupancy with the pieces
     In1Pre(int64_t pcn_, int64_t nbx_, int64_t nt0_, int64_t Nt_, int64_t Nt_full_, int64_t ibw_, int64_t w_tb_,
            bool il_, bool trb_, int64_t Kt_, uint32_t l1b_, uint32_t shr_, uint32_t shc_, uint32_t perm_,
            bool tr_ = false, const std::vector<int>* px_ = nullptr)
@@ -944,6 +952,50 @@ struct In1Pre {
         }
         s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, 1.0, shr, shc, perm);
         door = cmo_enabled() && !il;
+        sp = tr_ && fabric_bit();  // FAB: the transposed weight read on NoC1 under the fabric bit
+        if (sp) {
+            // per reader: its requests per K block and the extra pieces (strips: one request per K row and segment;
+            // il: one per tile); the link bytes gain a header flit per extra piece
+            double link_sp = 0.0;
+            std::array<double, 8> occ{};
+            const auto& segs = segments_2d(Nt_full, perm);
+            for (int64_t x = 0; x < nbx; ++x) {
+                const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
+                double nreq = 0.0, extra = 0.0, b = 0.0;
+                if (il) {
+                    const double p = double(rd1_pieces(double(w_tb)));
+                    for (int64_t n = n0; n < n1; ++n) {
+                        for (int64_t k = 0; k < ibw; ++k) {
+                            double o = 0.0;
+                            for (double left = double(w_tb); left > 0.0; left -= RD1_MAX) {
+                                const double pc = std::min<double>(left, RD1_MAX);
+                                o += C::REQ_A_NS + pc / (C::CH0_GBPS * req_eff(pc) / req_eff(double(w_tb)));
+                            }
+                            occ[(trb ? n * Kt + k : k * Nt_full + n) % 8] += o * 1e-3;
+                        }
+                    }
+                    nreq = double((n1 - n0) * ibw);
+                    extra = nreq * (p - 1.0);
+                    b = double((n1 - n0) * ibw * w_tb);
+                } else {
+                    for (const auto& [c0, w, bank] : segs) {
+                        const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + w);
+                        if (lo < hi) {
+                            const double sz = double((hi - lo) * w_tb);
+                            nreq += double(ibw);
+                            extra += double(ibw) * (double(rd1_pieces(sz)) - 1.0);
+                            b += double(ibw) * sz;
+                        }
+                    }
+                }
+                rx.emplace_back(nreq, extra);
+                link_sp = std::max(link_sp, b + extra * noc::FLIT);
+            }
+            s.link = link_sp;
+            if (il) {
+                occ_sp = *std::max_element(occ.begin(), occ.end());
+            }
+        }
         if (door) {  // (in1_door_us' request lists)
             const auto& segs = segments_2d(Nt_full, perm);
             for (int64_t x = 0; x < nbx; ++x) {
@@ -951,8 +1003,19 @@ struct In1Pre {
                 for (const auto& [c0, w, bank] : segs) {
                     const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + w);
                     if (lo < hi) {
-                        reqs[bank].push_back((hi - lo) * w_tb);
-                        req_fl[bank].push_back(double(noc::flits(double((hi - lo) * w_tb))) * noc::FLIT / noc::LINK_B);
+                        const int64_t sz = (hi - lo) * w_tb;
+                        if (sp && sz > int64_t(RD1_MAX)) {  // FAB: the request's <= 1 KiB pieces
+                            for (int64_t left = sz; left > 0; left -= int64_t(RD1_MAX)) {
+                                const int64_t pc = std::min<int64_t>(left, int64_t(RD1_MAX));
+                                reqs[bank].push_back(pc);
+                                req_fl[bank].push_back(double(noc::flits(double(pc))) * noc::FLIT / noc::LINK_B);
+                                req_ef[bank].push_back(req_eff(double(pc)) / req_eff(double(sz)));
+                            }
+                            continue;
+                        }
+                        reqs[bank].push_back(sz);
+                        req_fl[bank].push_back(double(noc::flits(double(sz))) * noc::FLIT / noc::LINK_B);
+                        req_ef[bank].push_back(1.0);
                     }
                 }
             }
@@ -990,8 +1053,9 @@ struct In1Pre {
                     double sm = 0.0;
                     const auto& rq = reqs[b];
                     const auto& fl = req_fl[b];
+                    const auto& ef = req_ef[b];  // (FAB: 1 unless split)
                     for (size_t i = 0; i < rq.size(); ++i) {
-                        sm += std::max({double(rq[i]) / den, noc::T_REQ_MIN, fl[i]});
+                        sm += std::max({double(rq[i]) / (den * ef[i]), noc::T_REQ_MIN, fl[i]});
                     }
                     t = std::max(t, double(ibw) * sm);
                 }
@@ -999,8 +1063,35 @@ struct In1Pre {
             occ = t / (f * 1e3);
         }
         const double rl = (resp && has_paths && resp_enabled()) ? paths.resp_fl / (f * 1e3) : 0.0;  // PRV-2
-        return std::max({s.link / (C::LINK_B_CLK * f * 1e3), double(s.nreq_max) * req_us,
-                         agg ? s.tot / (agg * 1e3) : 0.0, occ, per, rl});
+        if (sp && il) {
+            occ = occ_sp;
+        }
+        return std::max({s.link / (C::LINK_B_CLK * f * 1e3), chain_us(f, req_us), agg ? s.tot / (agg * 1e3) : 0.0,
+                         occ, per, rl});
+    }
+    // the widest reader's requests one after another (req_us each); FAB: each extra piece its plain issue
+    // (RD1_WS_PLAIN) and the channel residual req_us carries beyond C_REQ1_ALONE
+    double chain_us(double f, double req_us) const {
+        if (!sp) {
+            return double(s.nreq_max) * req_us;
+        }
+        const double xp = std::max(0.0, req_us - C::C_REQ1_ALONE / (f * 1e3)) + rd1_ws() / (f * 1e3);
+        double t = 0.0;
+        for (const auto& [nr, ex] : rx) {
+            t = std::max(t, nr * req_us + ex * xp);
+        }
+        return t;
+    }
+    // the in1 sender RISC's issue per block (C_ISS1_BLK + C_ISS1_REQ per request; FAB: RD1_WS_PLAIN per extra piece)
+    double iss_cyc() const {
+        if (!sp) {
+            return C::C_ISS1_BLK + double(s.nreq_max) * C::C_ISS1_REQ;
+        }
+        double t = 0.0;
+        for (const auto& [nr, ex] : rx) {
+            t = std::max(t, C::C_ISS1_BLK + nr * C::C_ISS1_REQ + ex * rd1_ws());
+        }
+        return t;
     }
 };
 
@@ -1022,8 +1113,9 @@ std::shared_ptr<const In1Pre> in1_pre_shared(int64_t pcn, int64_t nbx, int64_t n
         }
     };
     thread_local std::unordered_map<Key, std::shared_ptr<const In1Pre>, H> memo;
-    Key k{pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, int64_t(il) | (int64_t(trb) << 1) | (int64_t(cmo_enabled()) << 2),
-                Kt, l1b, shr, shc, perm, 0, 0};
+    Key k{pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb,
+          int64_t(il) | (int64_t(trb) << 1) | (int64_t(cmo_enabled()) << 2) | (int64_t(tr && fabric_bit()) << 3),
+          Kt, l1b, shr, shc, perm, 0, 0};  // (FAB: the transposed split read under the fabric bit)
     if (px) {  // PRV-2 / PRV-3: the die's columns (each < 32: 5 bits; 12 in slot 13, the rest and tr in slot 14)
         int64_t a0 = 0, a1 = 1;
         for (size_t i = 0; i < px->size(); ++i) {
@@ -1397,7 +1489,8 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
                                                q.l1b, f, q.shr, q.shc, q.perm)
                                    : p.shp;
     // PF4: the reader's own floor (its column link, its requests one after another), without the shared caps
-    b.rd1_own = std::max(double(shp.link) / (C::LINK_B_CLK * f * 1e3), double(shp.nreq_max) * req1);
+    b.rd1_own = std::max(double(shp.link) / (C::LINK_B_CLK * f * 1e3),
+                         q.generic ? double(shp.nreq_max) * req1 : q.chain_us(f, req1));  // (FAB: split pieces)
     const int64_t nreq1 = shp.nreq_max;
     // IN1_PACED: a read-ahead issue waits until all but Q_RD of its requests have landed (the fraction q1 of the block
     // still in flight when it may go on). [A]: CP s6's in0 queue mechanism carried over to in1 (register SW, DESIGN
@@ -1406,7 +1499,7 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     if (q.has_paths && qpath_enabled()) {  // PRV-3 (DESIGN §2.45): per request path, not the lumped Q_RD
         b.q1 = q.paths.q_frac;
     }
-    b.iss1 = (C::C_ISS1_BLK + double(nreq1) * C::C_ISS1_REQ) / fk;
+    b.iss1 = (q.generic ? C::C_ISS1_BLK + double(nreq1) * C::C_ISS1_REQ : q.iss_cyc()) / fk;  // (FAB: split pieces)
     b.sem = C::PKT_CYC / fk;
     double mc1 = p.mc1c / fk;
     if (p.mccol1 >= 0) {
@@ -5072,8 +5165,11 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         const double fw = double(noc::flits(double(w_tb)));
                         const double fo = noc::wr_flits(ocb);
                         const double nreq = double(ibw * pcn), nin0 = double(Mt * ibw);
+                        // (FAB: a DRAM activation's further pieces under the fabric bit, as below)
+                        const double in0_x = (io.din && rd1_split() && rd1_ws() >= 0.0)
+                                                 ? nin0 * (double(rd1_pieces(atb)) - 1.0) * rd1_ws() : 0.0;
                         const double in0_l1 = !io.din ? std::max(C::C_ISS0_BLK + nin0 * C::C_PG_L1, nin0 * atb / RD1_L1_B_CLK)
-                                                      : std::max(C::C_ISS0_BLK + nin0 * C::C_PG_L1,
+                                                      : std::max(C::C_ISS0_BLK + nin0 * C::C_PG_L1 + in0_x,
                                                                  nin0 * atb / C::LINK_B_CLK);
                         double in1 = 0.0, in0 = in0_l1, lat_first = lat;
                         if (v_split) {
@@ -5172,7 +5268,11 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         // page read, issued as the in0 sender's L1 pages (C_PG_L1); in DRAM the 2D model's in1 request
                         const double in1_us = std::max(C::C_ISS1_BLK + nreq1 * (kw.l1b ? C::C_PG_L1 : C::C_REQ1_ALONE),
                                                        nreq1 * double(w_tb) / C::LINK_B_CLK) / fk;
-                        const double in0_us = (io.din ? std::max(C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1,
+                        // FAB (DESIGN.md 2.41 item 4): under the fabric bit the in0 sender (NoC1) reads each DRAM page in
+                        // rd1_pieces(atb) commands: each further piece its plain issue (RD1_WS_PLAIN)
+                        const double in0_x = (io.din && rd1_split() && rd1_ws() >= 0.0)
+                                                 ? double(Mt * ibw) * (double(rd1_pieces(atb)) - 1.0) * rd1_ws() : 0.0;
+                        const double in0_us = (io.din ? std::max(C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1 + in0_x,
                                                                  double(Mt * ibw) * atb / C::LINK_B_CLK)
                                                       : C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1) / fk;
                         const double cyc =

@@ -799,6 +799,11 @@ void bind_automatmul(nb::module_& mod) {
         R"doc(The program a C++ factory builds for these tensors (before the arg-table conversion): its compile-time
         args, defines and CBs, for inspection.)doc");
 
+    mod.def(
+        "automatmul_fabric_bit",
+        [](tt::tt_metal::distributed::MeshDevice* device) { return amm::fabric_enabled(device); }, nb::arg("device"),
+        R"doc(FAB (DESIGN.md 2.41 item 4): whether calls on this device plan and build under the fabric bit (fabric
+        enabled on a mesh of more than one device, or the debug hook FABRIC_BIT=1).)doc");
     mod.def("automatmul_generation", &amm::generation);
     mod.def("automatmul_bump_generation", &amm::bump_generation);
 

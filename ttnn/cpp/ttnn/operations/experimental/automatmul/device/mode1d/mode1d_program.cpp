@@ -278,6 +278,13 @@ Mode1DProgram build_1d_program(
     const auto& holder = plc->holder;
     const Core snd = plc->sender;
     const uint32_t gx = plc->bx, gy = plc->by;
+    // FAB (DESIGN.md 2.41 item 4): the dedicated in0 sender: one core one row below the box's SE corner (outside the
+    // box, not a slice); every slice core, the SE corner's too, is a receiver. Its RISCV_0 reads the activation whole on
+    // NoC0 (in0d_rd.cpp), its RISCV_1 multicasts it into the box (in0d_mc.cpp): no NoC1 DRAM read on it
+    const bool ded = cfg.ded;
+    TT_FATAL(!ded || (cfg.in0_amm && !io.in_l1 && snd == Core(gx - 1, gy - 1) && gy < w.gy && cfg.place != Placement1D::Rows),
+             "automatmul 1D: the dedicated in0 sender needs the amm sender, a DRAM activation, the SE corner and a free row");
+    const Core dsnd{gx - 1, gy};
     std::vector<Core> work = holder;
     std::stable_sort(work.begin(), work.end(), [](const Core& a, const Core& b) {
         return std::make_pair(a.second, a.first) < std::make_pair(b.second, b.first);
@@ -293,11 +300,14 @@ Mode1DProgram build_1d_program(
             box_cores.emplace_back(x, y);
         }
     }
+    if (ded) {  // FAB: the CBs and semaphores on the dedicated sender too (the same L1 layout as the box's cores)
+        box_cores.push_back(dsnd);
+    }
     const CoreRangeSet box = hw::rects_crs(box_cores);
     const CoreRangeSet work_crs = hw::rects_crs(work);
     std::vector<Core> recv;
     for (const auto& c : work) {
-        if (c != snd) {
+        if (ded || c != snd) {
             recv.push_back(c);
         }
     }
@@ -307,8 +317,9 @@ Mode1DProgram build_1d_program(
     const uint32_t skip_sub_addr = otb * (sw - last_sb_w) / q;
     const uint32_t skip_w = (sw * sh) * (pcn / sw - last_nz_sb_w) / q;
 
+    // (FAB ded: n receivers, every box core a destination: the sender is outside the box)
     std::vector<uint32_t> in0_s_ct{1, Kt, ibw, Mt * Kt, ibw, Mt, Mt * ibw, 0, 0, 0, 0, 0, nb, 1, 1, SEM_IN0_S, SEM_IN0_R,
-                                   n - 1, gx * gy - 1, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
+                                   ded ? n : n - 1, ded ? gx * gy : gx * gy - 1, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
     // NAT-4 transpose_a: the activation is [K, M]: tile (m, k) at page k Mt + m (the tt sender's strides swap; compute
     // transposes each tile, AMM_IN0_TR)
     const bool tra = epi.tra;
@@ -453,6 +464,8 @@ Mode1DProgram build_1d_program(
         return px_il.at(c.first) < 9 ? xpair->second : xpair->first;
     };
     constexpr uint32_t IL_SEM = 4;  // 3 semaphores: the block count, the block address (RISCV_0), the NoC1 count
+    // FAB: the dedicated sender's two L1 counters (blocks landed, blocks sent) after the program's other semaphores
+    const uint32_t ded_sem = xpair ? IL_SEM + 3 : 4u;
     if (xpair) {
         in1_def.emplace_back("AMM_IL_NOC1", "1");
         in1_def.emplace_back("AMM_IL_SEM", std::to_string(IL_SEM));
@@ -461,9 +474,12 @@ Mode1DProgram build_1d_program(
     Mode1DProgram out;
     std::map<Core, std::vector<uint32_t>> rt_s, rt_r, rt_1;
     const auto st = noc0({gx - 1, gy - 1}), en = noc0({0, 0});
-    rt_s[snd] = {io.a_addr, 0, st[0], st[1], en[0], en[1], Mt, 0};
-    out.io_slots.push_back({0, snd, 0, 0, 0});
-    const auto sn = noc0(snd);
+    const Core msnd = ded ? dsnd : snd;  // the multicasting core
+    rt_s[msnd] = {ded ? 0u : io.a_addr, 0, st[0], st[1], en[0], en[1], Mt, 0};
+    if (!ded) {
+        out.io_slots.push_back({0, snd, 0, 0, 0});
+    }
+    const auto sn = noc0(msnd);
     for (const auto& c : recv) {
         rt_r[c] = {sn[0], sn[1]};
     }
@@ -500,7 +516,7 @@ Mode1DProgram build_1d_program(
         if (wr_r1) {
             const std::vector<uint32_t> wa{io.out_addr, pcno * i, wpad[1], wpad[2], wpad[3],
                                            wpad[5],     wpad[6],  wpad[7], wpad[8]};
-            if (c == snd) {
+            if (!ded && c == snd) {
                 auto& r = rt_s[c];
                 r = {io.a_addr, 0, st[0], st[1], en[0], en[1], Mt, 0};
                 r.insert(r.end(), wa.begin(), wa.end());
@@ -518,7 +534,7 @@ Mode1DProgram build_1d_program(
         in1_def.emplace_back("AMM_IL_ARG", std::to_string(il_arg1));
         for (uint32_t i = 0; i < n; ++i) {
             const Core c = holder[i];
-            if (c == snd) {
+            if (!ded && c == snd) {
                 continue;
             }
             auto& r = rt_r[c];
@@ -539,9 +555,10 @@ Mode1DProgram build_1d_program(
     auto& pd = out.program;
     {
         KernelDescriptor k;
-        k.kernel_source = kdir + (cfg.in0_amm ? (wr_r1 ? "/in0s_wr.cpp" : "/mm2d_in0_sender.cpp")
-                                              : (wr_r1 ? "/in0s_tt_wr.cpp" : "/tt_mm2d_in0_sender.cpp"));
-        k.core_ranges = hw::rects_crs({snd});
+        k.kernel_source = kdir + (ded ? "/in0d_mc.cpp"
+                                  : cfg.in0_amm ? (wr_r1 ? "/in0s_wr.cpp" : "/mm2d_in0_sender.cpp")
+                                                : (wr_r1 ? "/in0s_tt_wr.cpp" : "/tt_mm2d_in0_sender.cpp"));
+        k.core_ranges = hw::rects_crs({msnd});
         k.compile_time_args = in0_s_ct;
         if (cfg.in0_amm) {
             k.compile_time_args.push_back(io.in_l1 ? 0 : 1);
@@ -551,9 +568,13 @@ Mode1DProgram build_1d_program(
         }
         k.runtime_args = to_rt(rt_s);
         k.defines = {{"IN0_NSLOT", std::to_string(nslot0)}};
-        k.defines.insert(k.defines.end(), ow_def.begin(), ow_def.end());
+        if (ded) {  // FAB: the multicaster writes no output
+            k.defines.emplace_back("AMM_DED_SEM", std::to_string(ded_sem));
+        } else {
+            k.defines.insert(k.defines.end(), ow_def.begin(), ow_def.end());
+        }
         k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
-        if (wr_r1) {
+        if (wr_r1 && !ded) {
             k.named_compile_time_args.emplace_back("cb_out", 4);
         }
         k.config = dm(DataMovementProcessor::RISCV_1, NOC::NOC_1);
@@ -667,7 +688,22 @@ Mode1DProgram build_1d_program(
         pd.cbs.push_back(cb(pcn * btb, box, CB_BIAS, hw::dt_format(epi.bdt), btb));
         pd.cbs.push_back(cb(sh * sw * ptb, box, CB_BTMP, pfmt, ptb));
     }
-    for (uint32_t i = 0; i < (xpair ? IL_SEM + 3 : 4u); ++i) {
+    if (ded) {  // FAB: the dedicated sender's reader (RISCV_0, NoC0), kernel index 4
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/in0d_rd.cpp";
+        k.core_ranges = hw::rects_crs({dsnd});
+        k.compile_time_args = in0_s_ct;
+        k.compile_time_args.push_back(1);  // IN0_DRAM (ct 28)
+        std::map<Core, std::vector<uint32_t>> rt_d;
+        rt_d[dsnd] = {io.a_addr, 0, st[0], st[1], en[0], en[1], Mt, 0};
+        k.runtime_args = to_rt(rt_d);
+        k.defines = {{"IN0_NSLOT", std::to_string(nslot0)}, {"AMM_DED_SEM", std::to_string(ded_sem)}};
+        k.named_compile_time_args = {{"cb_in0", 0}};
+        k.config = dm(DataMovementProcessor::RISCV_0, NOC::NOC_0);
+        out.io_slots.push_back({uint32_t(pd.kernels.size()), dsnd, 0, 0, 0});
+        pd.kernels.push_back(std::move(k));
+    }
+    for (uint32_t i = 0; i < ded_sem + (ded ? 2u : 0u); ++i) {
         SemaphoreDescriptor s;
         s.id = i;
         s.core_ranges = box;
