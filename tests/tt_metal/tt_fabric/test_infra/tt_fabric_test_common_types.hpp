@@ -175,6 +175,9 @@ struct HostRdmaSchedule {
     uint32_t phases = 1;
     // The service's core: unset = a DRAM core (as in tt-d-gen); set = this Tensix logical core, in the test's program.
     std::optional<std::pair<uint32_t, uint32_t>> service_core;
+    // fabric_domains_perf exp 103: false = keep the poster on its own clock even when paced stream senders share its
+    // source chip (a backlogged flow that runs before, during and after a model block); true = follow their beacon.
+    bool beacon = true;
     bool posts_in(uint32_t lap) const {
         return lap % burst_period == 0 && (gate_block == 0 || ((lap / gate_block) & 1u) != 0);
     }

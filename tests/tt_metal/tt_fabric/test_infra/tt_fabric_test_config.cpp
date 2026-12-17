@@ -186,7 +186,8 @@ ParsedTrafficPatternConfig YamlConfigParser::parse_traffic_pattern_config(const 
     // Experiment 09: a scheduled host RDMA flow. Its request count follows from the schedule.
     if (pattern_yaml["schedule"]) {
         const YAML::Node& node = pattern_yaml["schedule"];
-        TT_FATAL(node.IsMap(), "'schedule' is a map of poster, laps, lap_period, burst, burst_period, gate_block");
+        TT_FATAL(
+            node.IsMap(), "'schedule' is a map of poster, laps, lap_period, burst, burst_period, gate_block, beacon");
         HostRdmaSchedule schedule;
         for (const auto& field : node) {
             const auto key = field.first.as<std::string>();
@@ -206,6 +207,8 @@ ParsedTrafficPatternConfig YamlConfigParser::parse_traffic_pattern_config(const 
                 schedule.gate_block = parse_scalar<uint32_t>(field.second);
             } else if (key == "phases") {
                 schedule.phases = parse_scalar<uint32_t>(field.second);
+            } else if (key == "beacon") {
+                schedule.beacon = field.second.as<bool>();
             } else if (key == "service_core") {
                 const auto xy = field.second.as<std::vector<uint32_t>>();
                 TT_FATAL(xy.size() == 2, "'schedule.service_core' is a Tensix logical core [x, y]");
@@ -218,6 +221,9 @@ ParsedTrafficPatternConfig YamlConfigParser::parse_traffic_pattern_config(const 
             schedule.laps > 0 && schedule.lap_period > 0 && schedule.burst > 0 && schedule.burst_period > 0,
             "'schedule' needs laps, lap_period, burst and burst_period of at least 1");
         TT_FATAL(schedule.bursts() > 0, "'schedule' posts no burst in its {} laps", schedule.laps);
+        TT_FATAL(
+            schedule.beacon || schedule.gate_block == 0,
+            "'schedule.beacon: false' with a gate: the gate's blocks follow the model's laps (exp 09), set beacon");
         TT_FATAL(
             schedule.phases >= 1 && schedule.phases <= schedule.lap_period,
             "'schedule.phases' is between 1 and lap_period, got {}",

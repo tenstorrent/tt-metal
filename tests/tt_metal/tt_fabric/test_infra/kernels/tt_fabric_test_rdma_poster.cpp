@@ -125,19 +125,31 @@ void kernel_main() {
             invalidate_l1_cache();
         }
     }
+    // The lap grid runs on a 64-bit clock extended from the 32-bit wall clock (fabric_domains_perf exp 103): a
+    // backlogged poster falls behind its grid by (burst time - lap_period) every lap, and once that passed 2^31 cycles
+    // (1.59 s) a 32-bit signed comparison read "late" as "early" and the poster waited ~1.6 s. Read at least once per
+    // 2^32 cycles (3.2 s): every lap and every wait loop does.
+    uint64_t clock = 0;
+    uint32_t clock_last = get_timestamp_32b();
+    const auto now64 = [&]() {
+        const uint32_t t = get_timestamp_32b();
+        clock += static_cast<uint32_t>(t - clock_last);
+        clock_last = t;
+        return clock;
+    };
     // Lap grid origin: lap 0's start (with a beacon, when it first shows lap 0 started; the read adds well under 1 us).
-    uint32_t grid_origin = get_timestamp_32b();
+    uint64_t grid_origin = now64();
     for (uint32_t lap = 0; lap < laps; lap++) {
         // Lap `lap` begins once the beacon sender has started its lap `lap` (its laps-started count exceeds `lap`;
         // lap 0 included, so nothing is posted before the model runs), or at its point on the kernel's own grid.
         if (beacon_addr != 0) {
             while (read_remote(beacon_noc) <= lap) {
-                const uint32_t t = get_timestamp_32b();
-                while (get_timestamp_32b() - t < 256) {
+                const uint64_t t = now64();
+                while (now64() - t < 256) {
                 }
             }
             if (lap == 0) {
-                grid_origin = get_timestamp_32b();
+                grid_origin = now64();
             }
         }
         if (lap % burst_period != 0 || (gate_block != 0 && ((lap / gate_block) & 1u) == 0)) {
@@ -155,9 +167,10 @@ void kernel_main() {
             markers++;
             continue;
         }
-        // Due at the lap's start on the grid plus its phase offset (32-bit wrap-safe: a run is < 2^31 cycles).
-        const uint32_t due = grid_origin + lap * lap_period + (lap % phases) * phase_step;
-        while (static_cast<int32_t>(get_timestamp_32b() - due) < 0) {
+        // Due at the lap's start on the grid plus its phase offset, on the 64-bit clock (no length limit).
+        const uint64_t due =
+            grid_origin + static_cast<uint64_t>(lap) * lap_period + static_cast<uint64_t>(lap % phases) * phase_step;
+        while (now64() < due) {
         }
         const uint32_t post_time = get_timestamp_32b();
         post_requests(scratch_address, burst);

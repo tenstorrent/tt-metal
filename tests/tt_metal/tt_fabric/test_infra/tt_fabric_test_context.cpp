@@ -1577,10 +1577,11 @@ void TestContext::start_host_traffic_services() {
         // Matches the receiver kernel compile_programs has just built.
         pending.flow.receiver_checks = !skip_packet_validation_;
         if (pending.flow.schedule.has_value()) {
-            // exp 09: the beacon is the paced stream sender with the lowest core on the source chip, if any.
+            // exp 09: the beacon is the paced stream sender with the lowest core on the source chip, if any (exp 103:
+            // unless the schedule turns it off; the poster then keeps its own clock).
             std::optional<CoreCoord> beacon;
             for (const auto& [core, sender] : test_devices_.at(pending.flow.src_coord).get_senders()) {
-                if (sender.stream_.has_value() && sender.stream_->lap_period > 0 &&
+                if (pending.flow.schedule->beacon && sender.stream_.has_value() && sender.stream_->lap_period > 0 &&
                     (!beacon.has_value() || core < beacon.value())) {
                     beacon = core;
                 }
