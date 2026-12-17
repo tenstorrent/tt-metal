@@ -22,7 +22,12 @@ from models.tt_dit.parallel.config import DiTParallelConfig, MochiVAEParallelCon
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.events import PipelineEventCallback, SectionEnd, SectionStart, null_callback
 from models.tt_dit.pipelines.mochi.text_encoder import TextEncoder
-from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin
+from models.tt_dit.pipelines.pipeline_api import (
+    PipelineAPIMixin,
+    base_device_params,
+    finish_device_params,
+    lookup_preset,
+)
 from models.tt_dit.solvers import EulerSolver
 from models.tt_dit.utils import cache
 from models.tt_dit.utils.mesh import reshape_device
@@ -175,6 +180,13 @@ class MochiPipeline(PipelineAPIMixin):
 
     Reference: https://github.com/genmoai/models
     """
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        lookup_preset(mesh_shape, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="Mochi")
+        params = base_device_params()
+        params["fabric_config"] = ttnn.FabricConfig.FABRIC_1D
+        return finish_device_params(params, overrides)
 
     @classmethod
     def create_pipeline(

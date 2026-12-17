@@ -8,7 +8,13 @@ from loguru import logger
 
 import ttnn
 
-from ....utils.test import line_params_req_exact_devices, skip_if_unsupported_num_links
+from ....pipelines.mochi.pipeline_mochi import MochiPipeline as TTMochiPipeline
+from ....pipelines.mochi.pipeline_mochi import MochiPipelineConfig
+from ....utils.test import REQ_EXACT, skip_if_unsupported_num_links
+
+MOCHI_2X2 = TTMochiPipeline.get_device_params((2, 2), **REQ_EXACT)
+MOCHI_2X4 = TTMochiPipeline.get_device_params((2, 4), **REQ_EXACT)
+MOCHI_4X8 = TTMochiPipeline.get_device_params((4, 8), **REQ_EXACT)
 
 
 def test_mochi_diffusers_pipeline():
@@ -119,15 +125,15 @@ def test_mochi_diffusers_pipeline():
     ],
 )
 @pytest.mark.parametrize(
-    "mesh_device, sp_axis, tp_axis, vae_mesh_shape, vae_sp_axis, vae_tp_axis, num_links",
+    "mesh_device, device_params, sp_axis, tp_axis, vae_mesh_shape, vae_sp_axis, vae_tp_axis, num_links",
     [
-        [(2, 2), 0, 1, (1, 4), 0, 1, 2],  # VAE mesh shape = (1, 4) is more memory efficient.
+        [(2, 2), MOCHI_2X2, 0, 1, (1, 4), 0, 1, 2],  # VAE mesh shape = (1, 4) is more memory efficient.
         # DiT 1x8sp1tp0 currently not supported as the all_gather_async op requires num_devices > 1 on each line
         # This config only puts 1 device on each line. TODO: Investigate if this needs to be supported/fixed.
         # [(1, 8), 1, 0, (1, 8), 0, 1, 1],
-        [(2, 4), 0, 1, (1, 8), 0, 1, 1],  # VAE mesh shape = (1, 8) is more memory efficient.
-        [(4, 8), 1, 0, (4, 8), 0, 1, 4],  # note sp <-> tp switch for VAE for memory efficiency.
-        [(4, 8), 1, 0, (4, 8), 0, 1, 2],
+        [(2, 4), MOCHI_2X4, 0, 1, (1, 8), 0, 1, 1],  # VAE mesh shape = (1, 8) is more memory efficient.
+        [(4, 8), MOCHI_4X8, 1, 0, (4, 8), 0, 1, 4],  # note sp <-> tp switch for VAE for memory efficiency.
+        [(4, 8), MOCHI_4X8, 1, 0, (4, 8), 0, 1, 2],
     ],
     ids=[
         "dit_2x2sp0tp1_vae_1x4sp0tp1nl2",
@@ -136,13 +142,7 @@ def test_mochi_diffusers_pipeline():
         "dit_4x8sp1tp0_vae_4x8sp0tp1nl4",
         "dit_4x8sp1tp0_vae_4x8sp0tp1nl2",
     ],
-    indirect=["mesh_device"],
-)
-@pytest.mark.parametrize(
-    "device_params",
-    [{**line_params_req_exact_devices, "trace_region_size": 26000000}],
-    ids=["line"],
-    indirect=True,
+    indirect=["mesh_device", "device_params"],
 )
 def test_tt_mochi_pipeline(
     *,
@@ -168,8 +168,6 @@ def test_tt_mochi_pipeline(
 
     try:
         from ....parallel.config import DiTParallelConfig, MochiVAEParallelConfig
-        from ....pipelines.mochi.pipeline_mochi import MochiPipeline as TTMochiPipeline
-        from ....pipelines.mochi.pipeline_mochi import MochiPipelineConfig
     except ImportError as e:
         pytest.skip(f"Required TT modules not available: {e}")
 
