@@ -2,24 +2,24 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Grouped (sparse) MoE for the batch-32 DFlash verify (256 rows per device, TP experts: every device holds all 32
-experts, 720 intermediate columns each, in the batched decode's dense layout [hidden, 32 x 720]).
+experts, 720 intermediate columns each zero padded to 736 (23 whole tiles), in the batched decode's dense layout
+[hidden, 32 x 736], experts/dense_layout.py).
 
 The dense verify MoE computes every expert for every row (8x the routed work: 256 rows x 32 experts vs 256 x 4). Here
 each expert's routed rows are grouped into 32-row slots and only those are computed:
 
   route   (fused_decode/kernels/gmoe_route.cpp): from the router's logits (dflash/batched.py _ResNorm), every row's
           routed experts (top-4, the 5th on a BF16 tie at the 4th logit, as the dense router), their softmax weights,
-          and the plan: expert e's rows fill slots base[e] .. base[e] + ceil(count_e / 32) - 1 (at most 72 slots);
-          writes P1T [72 x 32, 256] (one-hot gather), Pw [256, 72 x 32] (the routing weights, the combine; its last
-          slot the down bias's) and the slot table [tiles[E], base[E]]; copies the layer's down bias rows into Y_g's
-          last slot;
+          and the plan: expert e's rows fill slots base[e] .. base[e] + ceil(count_e / 32) - 1 (at most S slots,
+          max_slots: 72 up to 256 rows); writes P1T [S x 32, rows] (one-hot gather), Pw [rows, S x 32] (the routing
+          weights, the combine; its last slot the down bias's) and the slot table [tiles[E], base[E]]; copies the
+          layer's down bias rows into Y_g's last slot;
   gather  X_g = P1T x  (a matmul; one-hot at HiFi2 is an exact copy), block sharded as the gate|up reader loads it;
   gate_up (gmoe_gu_*.cpp): per (expert, column tile) the expert's slots x its gate / up columns + bias + SwiGLU ->
-          A_g [72 x 32, 23 x 32] (the expert's 23 local column tiles; its 720 columns are 22.5 tiles of the dense
-          layout, so the tile it shares with a neighbour carries the neighbour's columns too);
+          A_g [S x 32, 23 x 32] (the expert's 23 local column tiles; its 16 padded columns are 0: zero weights and
+          bias, and the SwiGLU of 0 is 0);
   down    (gmoe_down_*.cpp): per (expert, output column tile) A_g's slots x the expert's 23 down K tiles -> Y_g
-          [72 x 32, hidden] BFP8; the shared K tile has the neighbour's rows zeroed, so the neighbour columns of A_g
-          add nothing;
+          [S x 32, hidden] BFP8 (the padded K rows are zero);
   combine out = Pw Y_g (each row's 4-5 expert outputs, weighted, plus the weighted down biases; a matmul).
 
 The grouped matmuls read the slot table and spread their (expert, column) units over the cores by cost (weight read +
@@ -40,14 +40,26 @@ MAXS = 8  # slots per expert (256 rows); the down's A_g block (an expert with mo
 
 def max_slots(rows):
     """The slots of a rows-row pass: rows x 5 / 32 + 31 at most routed (each expert's last slot partly full) + the bias
-    slot, a multiple of 8 (X_g's 8 core rows); 72 up to 256 rows, 112 at 512, 192 at 1024."""
-    return max(MAX_SLOTS, -(-(rows * 5 // TILE + 32) // 8) * 8)
+    slot, rounded up to a multiple of 8 (the combine's 8-tile K blocks; X_g's 8 core rows) and, for more than 256 rows,
+    of 40 (also X_g's 10 core rows there, xg_rows); 72 up to 256 rows, 120 at 512, 200 at 1024."""
+    m = 8 if rows <= 256 else 40
+    return max(MAX_SLOTS, -(-(rows * 5 // TILE + 32) // m) * m)
 
 
-GROUP = 4  # gate|up in0 block (slots)
+def xg_rows(slots):
+    """X_g's (the gather's output) core rows: 10 (a 10 x 10 gather, 100 cores) when the slots divide by 10 (512 /
+    1024-row passes: batched DFlash 29.03 -> 28.91 ms per round at 128 users, 31.00 -> 30.89 at 256), else 8 (72 slots
+    up to 256 rows: the route op's one slot per core)."""
+    return 10 if slots % 10 == 0 else 8
+
+
+GROUP = 4  # gate|up in0 block (slots; gmoe::GROUP, static_asserted in gmoe_gu_reader.cpp)
 # Timed with the routing tables of all 24 layers of a real run injected: fewer outstanding DRAM reads are faster
-# (congestion): gate|up 1 unit in flight (vs 3: 240 -> 224 us per layer at 3 pages), down 2 (vs 6: 92 -> 86 us)
-GU_DEPTH, DN_DEPTH = 1, 2
+# (congestion): gate|up 1 unit in flight (vs 3: 240 -> 224 us per layer at 3 pages), down 2 (vs 6: 92 -> 86 us);
+# gate|up buffers 2 units (its compute overlaps the next unit's reads, still 1 in flight: 243 -> 237 us at 512 rows; 3
+# units do not fit in L1)
+GU_DEPTH, DN_DEPTH = 2, 2
+GU_INFLIGHT, DN_INFLIGHT = 1, 2
 # gate|up unit pages (consecutive pages in consecutive DRAM banks): weights-only reads with odd splits 3 / 5 / 9 / 15
 # took 158-169 us, even 2 / 4 / 6 / 10 / 12 / 20 192-198 us; the full op 217 (3 pages) vs 268 us (10)
 GU_SPLIT = 3
@@ -73,13 +85,15 @@ def _pc2d(gx, gy, bw, pm, pn, sw=1):
 
 class GroupedMoE:
     def __init__(self, mesh, moe, hidden, rows=256, share=None):
-        """moe: per layer dict(gate, up [hidden, E x 720] BFP4, down [E x 720, hidden] BFP4, gate_bias / up_bias
-        [1, E x 720], down_bias [E, hidden]) on DRAM (BatchedVerify.moe); gate / up / down are only read here.
-        rows: the routed pass's rows (32 .. 256, a multiple of 32). share: another GroupedMoE whose relaid weights and
+        """moe: per layer dict(gate, up [hidden, E x 736] BFP4, down [E x 736, hidden] BFP4, gate_bias / up_bias
+        [1, E x 736], down_bias [E, hidden], optional tile_transposed: gate / up / down in transposed tiles,
+        DenseDecodeExpertWeights.tile_transposed) on DRAM (BatchedVerify.moe); gate / up / down are only read here.
+        rows: the routed pass's rows (32 .. 1024, a multiple of 32). share: another GroupedMoE whose relaid weights and
         rows-independent buffers (table, A_g, Y_g) this one uses (passes of different row counts, run one at a time)."""
         assert rows % TILE == 0 and TILE <= rows <= 1024
         self.mesh, self.hidden, self.rows = mesh, hidden, rows
         self.S = max_slots(rows)
+        self.xr = xg_rows(self.S)
         self.gu_split = GU_SPLIT
         grid = mesh.compute_with_storage_grid_size()
         self.gx = grid.x
@@ -88,9 +102,14 @@ class GroupedMoE:
         )
         self.nc = grid.x * grid.y
         self.kt = hidden // TILE
-        self.nt = share.nt if share is not None else moe[0]["gate"].shape[-1] // TILE  # 720 column tiles
-        self.ku = 23  # local column tiles per expert
+        self.nt = share.nt if share is not None else moe[0]["gate"].shape[-1] // TILE  # E x 23 column tiles
+        assert self.nt % E == 0, f"dense layout of {self.nt} column tiles is not whole tiles per expert"
+        self.ku = self.nt // E  # local column tiles per expert (23: gmoe_common.hpp NU_EXPERT)
+        assert self.ku == 23, f"{self.ku} column tiles per expert; the gmoe kernels are built for 23"
         self.nu_down = hidden // TILE
+        # the weight tiles are stored transposed (GPTQ experts): the gate|up and down matmuls transpose them back
+        self.w_transposed = share.w_transposed if share is not None else bool(moe[0].get("tile_transposed", False))
+        self.w_defines = [("GMOE_W_TRANSPOSED", "1")] if self.w_transposed else []
         rep = ttnn.ReplicateTensorToMesh(mesh)
 
         def zeros(shape, dtype, mc):
@@ -120,13 +139,7 @@ class GroupedMoE:
                                      layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                      mesh_mapper=rep)  # fmt: skip
         self._slot_buffers(zeros)
-        # per layer: 32-row bias tiles, and the down K tile each expert shares with a neighbour, the neighbour's rows
-        # zeroed (row tile e of edge)
-        keep = torch.zeros(E, 1, 1, TILE, 1)
-        keep[0::2, ..., :16, :] = 1  # e even: its columns are the first 16 of its last tile
-        keep[1::2, ..., 16:, :] = 1  # e odd: the last 16 of its first tile
-        keep_t = [ttnn.from_torch(keep[e], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)
-                  for e in range(E)]  # fmt: skip
+        # per layer: 32-row bias tiles and the relaid weights
         self.layers = []
         for W in moe:
 
@@ -134,18 +147,8 @@ class GroupedMoE:
                 rm = ttnn.to_layout(ttnn.slice(b, [0, 0, 0, 0], [1, 1, 1, b.shape[-1]]), ttnn.ROW_MAJOR_LAYOUT)
                 return ttnn.to_layout(ttnn.repeat(rm, ttnn.Shape([1, 1, TILE, 1])), ttnn.TILE_LAYOUT)
 
-            edges = []
-            for e in range(E):
-                kt = self.g0(e) + (0 if e % 2 else self.ku - 1)
-                part = ttnn.slice(W["down"], [0, 0, kt * TILE, 0], [1, 1, kt * TILE + TILE, hidden])
-                edges.append(ttnn.multiply(part, keep_t[e], dtype=ttnn.bfloat4_b))
-                part.deallocate(True)
-            edge = ttnn.concat(edges, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            for t in edges:
-                t.deallocate(True)
             gu = self._relayout(W["gate"], W["up"], E * self.ku, 2 * self.kt * 576, down=False, split=GU_SPLIT)
-            dn = self._relayout(W["down"], edge, E * self.nu_down, self.ku * 576, down=True)
-            edge.deallocate(True)
+            dn = self._relayout(W["down"], W["down"], E * self.nu_down, self.ku * 576, down=True)
             assert W["down_bias"].shape[-2] == E
             self.layers.append(
                 dict(
@@ -156,8 +159,6 @@ class GroupedMoE:
                     down_bias8=ttnn.typecast(W["down_bias"], ttnn.bfloat8_b, memory_config=ttnn.DRAM_MEMORY_CONFIG),
                 )
             )
-        for t in keep_t:
-            t.deallocate(True)
         self.ck_hifi2 = ttnn.init_device_compute_kernel_config(
             mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False,
             packer_l1_acc=True,
@@ -183,30 +184,30 @@ class GroupedMoE:
         # layer's down bias rows (copied by the route op) and Pw's columns of it the routing weights: the down bias
         # through the combine, no bias matmul and add per layer
         self.yg = zeros([1, 1, S, self.hidden], ttnn.bfloat8_b, ttnn.L1_MEMORY_CONFIG)
-        # X_g block sharded as the gather's 10 x 8 output blocks: a slot's row is 10 contiguous 9-tile runs, the gate|up
-        # reader loads it in 10 reads instead of 90 single-tile ones
+        # X_g block sharded as the gather's 10 x xr output blocks: a slot's row is 10 contiguous 9-tile runs, the
+        # gate|up reader loads it in 10 reads instead of 90 single-tile ones
         self.xg_mc = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1,
-            ttnn.ShardSpec(ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(9, 7))]),
-                           [self.S // 8 * TILE, self.kt // 10 * TILE], ttnn.ShardOrientation.ROW_MAJOR),
+            ttnn.ShardSpec(ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(9, self.xr - 1))]),
+                           [self.S // self.xr * TILE, self.kt // 10 * TILE], ttnn.ShardOrientation.ROW_MAJOR),
         )  # fmt: skip
         self.xg_noc = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(j, 0)).x for j in range(10)]
-        self.xg_noc += [mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, i)).y for i in range(8)]
+        self.xg_noc += [mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, i)).y for i in range(self.xr)]
 
     def _pass_configs(self, rows):
-        """The row-count-dependent matmul configs: gather [S x 32, rows] x [rows, hidden]: 10 x 8 cores, S / 8 x 9 output
-        tiles each; combine [rows, S x 32] x [S x 32, hidden]: 10 x gy cores (gy = rows / 32 up to 8), rows / 32 / gy x
-        9 output tiles each, 8-tile K blocks."""
-        kt_r, pm = rows // TILE, self.S // 8
+        """The row-count-dependent matmul configs: gather [S x 32, rows] x [rows, hidden]: 10 x xr cores, S / xr x 9
+        output tiles each; combine [rows, S x 32] x [S x 32, hidden]: 10 x gy cores (gy = rows / 32 up to 8),
+        rows / 32 / gy x 9 output tiles each, 8-tile K blocks."""
+        kt_r, pm = rows // TILE, self.S // self.xr
         # the gather's K blocks: all the rows up to 256; more rows: blocks small enough for the double-buffered in0
         bw = kt_r if kt_r <= 8 else max(d for d in range(1, 9) if kt_r % d == 0 and pm * d <= 56)
-        self.gather_pc = _pc2d(10, 8, bw, pm, self.kt // 10, 3)
+        self.gather_pc = _pc2d(10, self.xr, bw, pm, self.kt // 10, 3)
         gy = min(kt_r, 8)
         self.combine_pc = _pc2d(10, gy, 8, kt_r // gy, self.kt // 10, 3)
 
     def _relayout(self, src0, src1, units, page, down, split=1):
         """Every unit's weight tiles into one contiguous page (fused_decode/kernels/gmoe_relayout.cpp): a [units, page]
-        row-major DRAM tensor (BFP4 bytes); split: as [units x split, page / split]."""
+        row-major DRAM tensor (BFP4 bytes); split: as [units x split, page / split]. down: src1 is not read."""
         dst = ttnn.empty([1, 1, units * split, page // 4 // split], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                          device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         cores = self.cores_all
@@ -221,12 +222,9 @@ class GroupedMoE:
             defines=([("GMOE_RELAYOUT_DOWN", "1")] if down else []) + ([("GMOE_RELAYOUT_SPLIT", str(split))] if split > 1 else []),
         )  # fmt: skip
         cbs = [self._cb(0, ttnn.uint32, page, 1, cores)]
-        ttnn.generic_op([src0, src1, dst], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))
+        io = [src0, dst] if src1 is src0 else [src0, src1, dst]  # (down: src1 is src0)
+        ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))
         return dst
-
-    @staticmethod
-    def g0(e):
-        return (45 * e) // 2
 
     def _first_cores(self, n):
         """The first n cores of the grid in row-major order (x fastest: core index y * gx + x)."""
@@ -268,7 +266,8 @@ class GroupedMoE:
             kernel_source=str(KERNEL_DIR / "gmoe_route.cpp"), core_ranges=cores, compile_time_args=ct,
             runtime_args=[], common_runtime_args=addr[:4] + [a_.x, a_.y, a_.x, a_.y, b_.x, b_.y] + addr[4:],
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
-            defines=[("GMOE_KTH", str(self.kt)), ("GMOE_ROWS", str(self.rows)), ("GMOE_RPC", str(rpc))]
+            defines=[("GMOE_KTH", str(self.kt)), ("GMOE_ROWS", str(self.rows)), ("GMOE_RPC", str(rpc)),
+                     ("GMOE_XG_R", str(self.xr))]
             + ([("GMOE_CNT16", "1")] if self.rows >= 1024 else []),
         )  # fmt: skip
         scr = (self.rows * 32 + 64 + rpc * 32 + 2048 + rpc * 64 + 2 * (self.rows // TILE) * 2048 + 8 * E + 12 * 1088
@@ -279,7 +278,7 @@ class GroupedMoE:
         ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[k], semaphores=sems, cbs=cbs))
 
     def gather(self, x8):
-        """x8: [1, 1, rows, hidden] BFP8 -> X_g [1, 1, 72 x 32, hidden] BFP8 (L1, block sharded)."""
+        """x8: [1, 1, rows, hidden] BFP8 -> X_g [1, 1, S x 32, hidden] BFP8 (L1, block sharded)."""
         return ttnn.matmul(self.p1t, x8, program_config=self.gather_pc, compute_kernel_config=self.ck_hifi2,
                            dtype=ttnn.bfloat8_b, memory_config=self.xg_mc)  # fmt: skip
 
@@ -301,27 +300,37 @@ class GroupedMoE:
         rca = [t.buffer_address() for t in io]
         xg_arg = len(rca)
         rca += self.xg_noc
-        # (512 / 1024-row passes: an expert with more than GROUP slots in groups of GROUP, each with its units' weights,
-        # instead of its rows of X_g reloaded per unit: gate|up 4.1 -> 8.1 ms per pass at 512 rows otherwise)
+        phys_arg = len(rca)
+        rca += self._grid_nocs()
+        # (512 / 1024-row passes: units of one GROUP-slot group of an expert x one column tile, balanced over the cores
+        # by cost (gmoe_common.hpp fine units), each group's rows of X_g loaded once per core instead of an expert's
+        # rows reloaded per unit: gate|up 4.1 -> 8.1 ms per pass at 512 rows otherwise)
         gmajor = [("GMOE_GU_GMAJOR", "1")] if self.rows > 256 else []
+        # each run of cores starting in the same slot group (expert units: the same small expert) gets its in0 block
+        # multicast by the run's first core instead of every core reading it from X_g (gmoe_gu_reader.cpp
+        # GMOE_GU_MCAST): batched DFlash per round 19.64 -> 19.28 / 19.30 -> 18.89 / 29.59 -> 29.02 / 31.55 -> 31.02 ms
+        # at 32 / 64 / 128 / 256 users
+        mcast = [("GMOE_GU_MCAST", "1"), ("GMOE_PHYS_ARG", str(phys_arg))]
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "gmoe_gu_reader.cpp"), core_ranges=cores, compile_time_args=rct,
                 runtime_args=[], common_runtime_args=rca,
-                defines=[("GMOE_DEPTH", str(GU_DEPTH)), ("GMOE_SPLIT", str(GU_SPLIT)), ("GMOE_XG_ARG", str(xg_arg)),
-                         ("GMOE_XG_SX", "10"), ("GMOE_XG_RS", str(self.S // 8))] + gmajor,
+                defines=[("GMOE_DEPTH", str(GU_DEPTH)), ("GMOE_INFLIGHT", str(GU_INFLIGHT)), ("GMOE_GROUP", str(GROUP)),
+                         ("GMOE_SPLIT", str(GU_SPLIT)), ("GMOE_XG_ARG", str(xg_arg)), ("GMOE_XG_SX", "10"),
+                         ("GMOE_XG_RS", str(self.S // self.xr)), ("GMOE_XG_R", str(self.xr))]
+                + gmajor + mcast,
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0, noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "gmoe_writer.cpp"), core_ranges=cores, compile_time_args=wct,
                 runtime_args=[], common_runtime_args=[self.ag.buffer_address()],
-                defines=[("GMOE_CAP", str(GROUP))] if gmajor else [],
+                defines=[("GMOE_FINE", "1")] if gmajor else [],
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1, noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "gmoe_gu_compute.cpp"), core_ranges=cores, compile_time_args=cct,
-                runtime_args=[], defines=gmajor,
+                runtime_args=[], defines=gmajor + self.w_defines,
                 config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True,
                                                     math_approx_mode=False),
             ),
@@ -334,7 +343,15 @@ class GroupedMoE:
             self._cb(cb_b, ttnn.bfloat16, 2048, GU_DEPTH * 2, cores),
             self._cb(cb_out, ttnn.bfloat8_b, 1088, 4, cores),
         ]
-        ttnn.generic_op(io + [self.ag], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+        sems = [ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, cores, 0)]  # (the multicast's, gmoe_mcast.hpp)
+        ttnn.generic_op(io + [self.ag], ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
+
+    def _grid_nocs(self):
+        """The core grid's NOC x per column, then NOC y per row (the readers' multicast, gmoe_mcast.hpp)."""
+        g = self.mesh.compute_with_storage_grid_size()
+        return [self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, 0)).x for x in range(g.x)] + [
+            self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, y)).y for y in range(g.y)
+        ]
 
     def down(self, li):
         """Y_g = A_g's slots x their expert's down rows (self.yg; its last slot the route op's down bias rows)."""
@@ -353,7 +370,7 @@ class GroupedMoE:
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "gmoe_down_reader.cpp"), core_ranges=cores, compile_time_args=rct,
                 runtime_args=[], common_runtime_args=[t.buffer_address() for t in io],
-                defines=[("GMOE_DEPTH", str(DN_DEPTH))],
+                defines=[("GMOE_DEPTH", str(DN_DEPTH)), ("GMOE_INFLIGHT", str(DN_INFLIGHT))],
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0, noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC),
             ),
             ttnn.KernelDescriptor(
@@ -363,7 +380,7 @@ class GroupedMoE:
             ),
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "gmoe_down_compute.cpp"), core_ranges=cores, compile_time_args=cct,
-                runtime_args=[],
+                runtime_args=[], defines=self.w_defines,
                 config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True,
                                                     math_approx_mode=False),
             ),
@@ -375,6 +392,8 @@ class GroupedMoE:
             self._cb(cb_w, ttnn.bfloat4_b, 576, DN_DEPTH * self.ku, cores),
             self._cb(cb_out, ttnn.bfloat8_b, 1088, 8, cores),
         ]
+        # (the gate|up's in0 multicast for the down's A_g blocks: 29.03 -> 29.09 ms per round at 128 users; its blocks
+        # are small, the leader's write barrier costs more than the contention it saves)
         ttnn.generic_op(io + [yg], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
 
     def combine(self):

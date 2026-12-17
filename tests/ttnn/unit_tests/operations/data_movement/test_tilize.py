@@ -2,7 +2,6 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-import os
 import pytest
 import re
 import torch
@@ -447,11 +446,6 @@ def test_deepseek_v3_mla_tilize_trace_mode(
       - INTERLEAVED: no sharding
       - WIDTH_SHARDED: width-wise sharding configuration as defined by the test's shard_spec
     """
-    # Both variants are failing in CI:
-    #   interleaved  — TT_FATAL: trace buffers (4112384B) exceed trace_region_size (1671168B)
-    #   width_sharded — TT_FATAL: not on_dispatch_core (program.cpp:146)
-    # Tracked in: https://github.com/tenstorrent/tt-metal/issues/50679
-    pytest.skip(f"Skipping {memory_config_type} variant: known CI failure — #50679")
     torch.manual_seed(2003)
 
     # Create random tensor for input
@@ -467,11 +461,12 @@ def test_deepseek_v3_mla_tilize_trace_mode(
 
     # Configure memory config based on type
     if memory_config_type == "width_sharded":
-        # WIDTH_SHARDED: grid=[{x:1,y:0}-{x:4,y:1}], shape=[32, 2048], ROW_MAJOR
-        # Avoid column 0 which contains dispatch cores when dispatch_core_axis=COL
-        # 8 cores (4x2 grid), each processes 16384/8 = 2048 width
+        # WIDTH_SHARDED, ROW_MAJOR. Core grids are derived from the device (row-wise from the
+        # compute grid) so harvested devices (e.g. BH p100/p150 with COL dispatch) work too.
+        # Input: 8 cores, each processes 16384/8 = 2048 width -> shard [32, 2048]
+        grid_size = device.compute_with_storage_grid_size()
         shard_spec = ttnn.ShardSpec(
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(1, 0), ttnn.CoreCoord(4, 1))}),
+            ttnn.num_cores_to_corerangeset(8, grid_size, row_wise=True),
             [32, 2048],
             ttnn.ShardOrientation.ROW_MAJOR,
         )
@@ -480,8 +475,9 @@ def test_deepseek_v3_mla_tilize_trace_mode(
             ttnn.BufferType.L1,
             shard_spec,
         )
+        # Output: 16 cores, each 1024 wide -> shard [32, 1024]
         shard_spec = ttnn.ShardSpec(
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 1))}),
+            ttnn.num_cores_to_corerangeset(16, grid_size, row_wise=True),
             [32, 1024],
             ttnn.ShardOrientation.ROW_MAJOR,
         )
@@ -1583,8 +1579,6 @@ def test_tilize_docstring_dtype_conversions(input_dtype, output_dtype, device):
     check_readable(input_dtype, output_dtype)
     if is_quasar() and output_dtype not in (ttnn.bfloat16, ttnn.float32, ttnn.int32):
         pytest.xfail("the docstring lists only BFLOAT16, FLOAT32 and INT32 outputs on Quasar")
-    if is_quasar() and os.getenv("TT_METAL_SIMULATOR") and (input_dtype, output_dtype) == (ttnn.bfloat16, ttnn.float32):
-        pytest.skip("Quasar ttsim does not model the BFLOAT16 to FLOAT32 packer conversion")
     shape = (2, 3, 64, 96)
     input_tensor = ttnn.from_torch(
         convertible_input(shape, input_dtype, output_dtype),
@@ -1775,3 +1769,44 @@ def test_tilize_retile_padded_shard_to_interleaved(
     tt_output = ttnn.tilize(tt_input, tile=ttnn.Tile([output_tile_height, 32]), memory_config=ttnn.L1_MEMORY_CONFIG)
     assert tt_output.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
     assert_equal(torch_input, ttnn.to_torch(tt_output))
+
+
+# One case per tilize program factory: (shape, use_multicore, HEIGHT_SHARDED input). The block case is one row of 768
+# tiles, whose BFLOAT16 and FLOAT32 tiles (4.5 MiB) don't fit in L1 on any arch, so tilize splits the row into blocks.
+# The sharded case has (64, 64) shards in L1 on cores (0, 0) and (1, 0).
+_BFLOAT16_TO_FLOAT32_FACTORY_CASES = {
+    "default": ((2, 3, 64, 96), True, False),
+    "single_core": ((2, 3, 64, 96), False, False),
+    "block": ((1, 1, 32, 24576), True, False),
+    "sharded": ((1, 1, 128, 64), True, True),
+}
+
+
+@pytest.mark.parametrize("case", list(_BFLOAT16_TO_FLOAT32_FACTORY_CASES))
+def test_tilize_bfloat16_to_float32_each_factory(case, device):
+    """A BFLOAT16 input tilized to FLOAT32 through each program factory. On Quasar the packer can't write a 16-bit Dest
+    into a Float32 tile, so a FLOAT32 output needs a 32-bit Dest (#68925)."""
+    shape, use_multicore, sharded = _BFLOAT16_TO_FLOAT32_FACTORY_CASES[case]
+    memory_config = ttnn.DRAM_MEMORY_CONFIG
+    if sharded:
+        memory_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))}),
+                (64, 64),
+                ttnn.ShardOrientation.ROW_MAJOR,
+            ),
+        )
+    input_tensor = ttnn.from_torch(
+        convertible_input(shape, ttnn.bfloat16, ttnn.float32),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=memory_config,
+    )
+    output = ttnn.tilize(input_tensor, dtype=ttnn.float32, use_multicore=use_multicore)
+
+    assert output.dtype == ttnn.float32
+    assert output.layout == ttnn.TILE_LAYOUT
+    assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output))
