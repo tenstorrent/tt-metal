@@ -88,20 +88,13 @@ struct DitFusedDistributedGroupnormInputs {
 struct DitFusedDistributedGroupnormSizing {
     bool is_local = false;
     uint32_t num_groups = 0;
-    // Mcast-group senders per device, = num_virtual_cols.
-    uint32_t num_masters = 1;
-    // Groups owned by each master.
-    uint32_t num_groups_per_core = 0;
-    // One coalescing forwarder per exchanged axis.
-    uint32_t num_forwarders = 0;
-    // Pages per device per axis (max_rounds == 1).
-    uint32_t num_chunks_per_device = 0;
-    // Per master, 64 B-aligned.
-    uint32_t stick_bytes = 0;
-    // = ring_size + second_ring_size (if > 1).
-    uint32_t total_pages = 0;
-    // = num_masters * stick_bytes.
-    uint32_t page_size_bytes = 0;
+    uint32_t num_masters = 1;            // mcast-group senders per device = num_virtual_cols
+    uint32_t num_groups_per_core = 0;    // groups owned by each master
+    uint32_t num_forwarders = 0;         // one coalescing forwarder per exchanged axis
+    uint32_t num_chunks_per_device = 0;  // pages per device per axis (max_rounds == 1)
+    uint32_t stick_bytes = 0;            // per-master, 64 B-aligned
+    uint32_t total_pages = 0;            // = ring_size + second_ring_size (if > 1)
+    uint32_t page_size_bytes = 0;        // = num_masters * stick_bytes
 };
 
 // Single source of truth for the stats-buffer geometry. Used by create_stats_buffer (host
