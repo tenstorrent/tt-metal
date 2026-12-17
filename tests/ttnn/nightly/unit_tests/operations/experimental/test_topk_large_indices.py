@@ -2253,3 +2253,54 @@ def test_oracle_rejects_a_wrong_answer(expect_error, indices, message):
     row = torch.tensor([1.0, 3.0, 3.0, float("-inf"), 2.0, 3.0], dtype=torch.bfloat16)
     with expect_error(AssertionError, message):
         assert_topk_exact(row, indices, 6, k=len(indices))
+
+
+# Per-row valid_length_tensor: one UINT32 length per input row, shape [1, 1, 1, rows], row r uses element r.
+def _make_per_row_length_metadata(device, lengths: list[int]) -> ttnn.Tensor:
+    tensor = torch.tensor(lengths, dtype=torch.int64).reshape(1, 1, 1, len(lengths))
+    return ttnn.from_torch(
+        tensor, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+
+
+@pytest.mark.parametrize("offset", [0, 32], ids=["off0", "off32"])
+@pytest.mark.parametrize("num_rows", [2, 8, 32])
+@pytest.mark.parametrize("k", [512])
+def test_topk_large_indices_per_row_valid_length_matches_torch(device, k, num_rows, offset):
+    n = 32768
+    generator = torch.Generator().manual_seed(1234 + num_rows + offset)
+    torch_input = torch.randn((num_rows, n), generator=generator).to(torch.bfloat16)
+    # The tensor holds len, the op searches [0, len + offset); len + offset stays within the row.
+    lengths = torch.randint(k, n - 32 + 1, (num_rows,), generator=generator).tolist()
+
+    tt_indices = ttnn.experimental.topk_large_indices(
+        _to_device(torch_input, device),
+        k=k,
+        valid_length_tensor=_make_per_row_length_metadata(device, lengths),
+        valid_length_offset=offset,
+    )
+    _assert_index_metadata(tt_indices, [num_rows, k])
+    indices = ttnn.to_torch(tt_indices, dtype=torch.uint32).to(torch.int64).reshape(num_rows, k)
+    # Random data has ties, so compare the values gathered by the returned indices, not the indices.
+    for row, length in enumerate(lengths):
+        bound = length + offset
+        row_indices = indices[row]
+        assert row_indices.min() >= 0
+        assert row_indices.max() < bound, f"row {row} returned an index outside its valid prefix [0, {bound})"
+        assert row_indices.unique().numel() == k
+        prefix = torch_input[row, :bound].float()
+        ref_values, _ = torch.topk(prefix, k, dim=-1, largest=True, sorted=True)
+        actual_values = torch.gather(prefix, dim=-1, index=row_indices)
+        assert_equal(actual_values, ref_values)
+
+
+def test_topk_large_indices_per_row_valid_length_rejects_block_max_tensor(device, expect_error):
+    num_rows, n = 2, 32768
+    torch_input = torch.randn((num_rows, n)).to(torch.bfloat16)
+    with expect_error(RuntimeError, "single-level path only"):
+        ttnn.experimental.topk_large_indices(
+            _dev(torch_input.reshape(1, 1, num_rows, n), device),
+            k=512,
+            valid_length_tensor=_make_per_row_length_metadata(device, [1024, 2048]),
+            block_max_tensor=_maxima(device, torch_input),
+        )
