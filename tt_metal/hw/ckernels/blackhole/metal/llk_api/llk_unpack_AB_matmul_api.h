@@ -90,7 +90,7 @@ inline void llk_unpack_AB_matmul_init_impl(
         transpose, ct_dim, rt_dim, kt_dim, in0_tensor_shape, in1_tensor_shape, matmul_held_a_arg<lib_dir>(held_a));
 }
 
-// kt_per_section, out_format, unkeyed_hoist, one_tile_key and unhoist: reserved, not read by any kernel in this change.
+// kt_per_section, out_format, unkeyed_hoist and unhoist choose hoist_rows below; one_tile_key is reserved, not read by any kernel in this change.
 template <
     std::uint32_t auto_ttsync = false,
     std::uint32_t kt_per_section = 0,
@@ -128,7 +128,15 @@ inline void llk_unpack_AB_matmul_impl(
         0,
         auto_ttsync,
         get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>(),
-        false,
+        // hoist_rows (the row invariants once per call, not an offset multiply per row on the unpack thread): never for an
+        // unhoist cell; for an unkeyed call (kt_per_section 0, a run-time block) that the front end does not exclude
+        // (unkeyed_hoist), outside size mode (the hoisted body costs program size in a kernel bound by the kernel config
+        // buffer) and at LoFi or with a 16-bit DEST (above LoFi with a 32-bit DEST it measured slower: HiFi2 blocks of 2x2
+        // and 1x2 tiles); for a keyed call where the form table picks a hoisting form (unpack_AB_matmul_hoist_rows)
+        !unhoist &&
+            ((unkeyed_hoist && kt_per_section == 0 && !LLK_SIZE_MODE &&
+              (MATH_FIDELITY == MathFidelity::LoFi || !DST_ACCUM_MODE)) ||
+             unpack_AB_matmul_hoist_rows<MATH_FIDELITY, DST_SYNC_MODE, DST_ACCUM_MODE, kt_per_section, out_format>()),
         // max_row_tiles: the DEST capacity, so a row of 9 to 16 tiles gets the full context 1 mask
         get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>(),
         stream_z,

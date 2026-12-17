@@ -641,6 +641,10 @@ constexpr bool unpack_AB_matmul_hoist_rows()
  * @tparam auto_ttsync: The value passed to @ref _llk_unpack_AB_matmul_init_.
  * @tparam dest_max_tiles: The 32x32 tiles DEST holds in the kernel's sync and accumulation mode (get_dest_max_tiles), which
  *                         bounds the tiles of a row.
+ * @tparam hoist_rows: Compute the row invariants once per call on the poll path; see @ref unpack_AB_matmul_hoist_rows. The default is false, the
+ *                     per-row offset multiply of the unhoisted body, which is right in every cell. The compute API passes the choice per call:
+ *                     true for the keyed cells whose form table hoists and for an unkeyed call at LoFi or with a 16-bit DEST (above LoFi with a
+ *                     32-bit DEST, HiFi2 blocks of 2x2 and 1x2 tiles measured slower hoisted); a test that runs the hoisted body passes true.
  * @tparam max_row_tiles: The most tiles a row of the call can have; 8 or fewer needs only the low byte of the context 1 zmask.
  * @param base_address_a: L1 base address of operand A's tile buffer.
  * @param base_address_b: L1 base address of operand B's tile buffer.
@@ -653,7 +657,7 @@ constexpr bool unpack_AB_matmul_hoist_rows()
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
  * @param kt_dim: Number of tiles along the contraction (K) dimension.
- * @tparam hoist_rows, one_tile_calls: Reserved, not read by any kernel in this change.
+ * @tparam one_tile_calls: Reserved, not read by any kernel in this change.
  * @tparam stream_z: The value passed to @ref _llk_unpack_AB_matmul_init_.
  * @tparam reuse_dir: The value passed to @ref _llk_unpack_AB_matmul_init_; the call's held operand follows it (matmul_call_reuse_a).
  * @param held_a: The held operand of a reuse_dir 3 call: 1 holds in0, 0 holds in1, matmul_held_a_init the one the init
@@ -669,7 +673,7 @@ template <
     std::uint32_t kernel_broadcast_b = 0,
     std::uint32_t auto_ttsync        = LLK_UNPACK_AUTO_TTSYNC_OFF,
     std::uint32_t dest_max_tiles     = DEST_NUM_TILES_FP16,
-    bool hoist_rows                  = true,
+    bool hoist_rows                  = false,
     std::uint32_t max_row_tiles      = dest_max_tiles,
     std::uint32_t stream_z           = 0,
     std::uint32_t reuse_dir          = 0,
@@ -739,6 +743,15 @@ inline void _llk_unpack_AB_matmul_(
         // In0 step = tile size * kt_dim
         hal::scalar::multiply_low_u16(hal::gpr<p_gpr_unpack::TMP_LO>(), hal::gpr<p_gpr_unpack::KT_DIM>(), hal::gpr<p_gpr_unpack::TILE_SIZE_B>());
     }
+
+    // The poll path computes its row invariants once: on short rows the unpack thread waits on its RISC's instruction count
+    constexpr bool hoisted     = hoist_rows && !auto_ttsync && kernel_broadcast_a == 0 && kernel_broadcast_b == 0;
+    std::uint32_t address_a    = base_address_a + tile_size_a * tile_index_a;
+    std::uint32_t address_b    = base_address_b + tile_size_b * tile_index_b;
+    // The row's MOP instruction of each config context (the high mask bits are preset, as for the per-row run). Raw words issued with
+    // TT_INSN: built with Runner::operation() and issued with hal::run, the word is reloaded from the stack on every row.
+    const std::uint32_t mop_0 = TT_OP_MOP(0, (reuse_a ? ct_dim : rt_dim) - 1, 0);
+    const std::uint32_t mop_1 = mop_0 | context_1_zmask;
 
     if constexpr (matmul_two_row<reuse_dir>())
     {
@@ -814,19 +827,23 @@ inline void _llk_unpack_AB_matmul_(
 
     for (std::uint32_t t = 0; t < t_dim; t++)
     {
-        std::uint32_t offset_address_a = tile_size_a * (tile_index_a + (reuse_a ? (t * kt_dim) : (0)));
-        std::uint32_t offset_address_b = tile_size_b * (tile_index_b + (reuse_a ? (0) : (t)));
-        if constexpr (kernel_broadcast_a > 0)
+        if constexpr (!hoisted)
         {
-            offset_address_a = tile_size_a * ((tile_index_a + (reuse_a ? ((t * kt_dim)) : (0))) % kernel_broadcast_a);
-        }
-        if constexpr (kernel_broadcast_b > 0)
-        {
-            offset_address_b = tile_size_b * ((tile_index_b + (reuse_a ? (0) : (t))) % kernel_broadcast_b);
+            std::uint32_t offset_address_a = tile_size_a * (tile_index_a + (reuse_a ? (t * kt_dim) : (0)));
+            std::uint32_t offset_address_b = tile_size_b * (tile_index_b + (reuse_a ? (0) : (t)));
+            if constexpr (kernel_broadcast_a > 0)
+            {
+                offset_address_a = tile_size_a * ((tile_index_a + (reuse_a ? ((t * kt_dim)) : (0))) % kernel_broadcast_a);
+            }
+            if constexpr (kernel_broadcast_b > 0)
+            {
+                offset_address_b = tile_size_b * ((tile_index_b + (reuse_a ? (0) : (t))) % kernel_broadcast_b);
+            }
+
+            address_a = base_address_a + offset_address_a;
+            address_b = base_address_b + offset_address_b;
         }
 
-        std::uint32_t address_a = base_address_a + offset_address_a;
-        std::uint32_t address_b = base_address_b + offset_address_b;
         if constexpr (auto_ttsync)
         {
             LLK_ASSERT(is_valid_L1_address(address_a), "L1 address_a must be in valid L1 memory region");
@@ -916,7 +933,14 @@ inline void _llk_unpack_AB_matmul_(
         }
 
         // Run the MOP.
-        hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>((reuse_a ? ct_dim : rt_dim), unp_cfg_context == 0 ? 0 : context_1_zmask);
+        if constexpr (hoisted)
+        {
+            TT_INSN(unp_cfg_context == 0 ? mop_0 : mop_1);
+        }
+        else
+        {
+            hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>((reuse_a ? ct_dim : rt_dim), unp_cfg_context == 0 ? 0 : context_1_zmask);
+        }
 
         if constexpr (stream_z != 0 && kernel_broadcast_b != 1)
         {
@@ -934,5 +958,15 @@ inline void _llk_unpack_AB_matmul_(
 
         // Switch unpacker config context
         hal_lib::switch_config_context(unp_cfg_context);
+
+        // the next row's addresses only where one follows: a one-row call runs no more than the per-row body
+        if constexpr (hoisted)
+        {
+            if (t + 1 < t_dim)
+            {
+                address_a += reuse_a ? tile_size_a * kt_dim : 0;
+                address_b += reuse_a ? 0 : tile_size_b;
+            }
+        }
     }
 }
