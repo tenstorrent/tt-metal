@@ -11,7 +11,7 @@ from tests.ttnn.utils_for_testing import assert_with_pcc
 QUASAR_ONLY = "Quasar-native kernels (DFB implicit sync, multi-hart DM / NEO threading)"
 
 
-def _run_batch_norm(device, shape, affine, eps=1e-5):
+def _run_batch_norm(device, shape, affine, eps=1e-5, compute_kernel_config=None, atol=0.02):
     N, C, H, W = shape
     x = torch.randn(shape, dtype=torch.bfloat16)
     mean = torch.randn((1, C, 1, 1), dtype=torch.bfloat16)
@@ -31,12 +31,18 @@ def _run_batch_norm(device, shape, affine, eps=1e-5):
 
     to_dev = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=device) if t is not None else None
     out = ttnn.experimental.quasar.batch_norm(
-        to_dev(x), running_mean=to_dev(mean), running_var=to_dev(var), eps=eps, weight=to_dev(weight), bias=to_dev(bias)
+        to_dev(x),
+        running_mean=to_dev(mean),
+        running_var=to_dev(var),
+        eps=eps,
+        weight=to_dev(weight),
+        bias=to_dev(bias),
+        compute_kernel_config=compute_kernel_config,
     )
     out = ttnn.to_torch(out).float()
     assert_with_pcc(ref, out, 0.999)
     # PCC is blind to a uniform scale (e.g. a wrong eps fold), so also bound the error.
-    torch.testing.assert_close(out, ref, rtol=0.02, atol=0.02)
+    torch.testing.assert_close(out, ref, rtol=0.02, atol=atol)
 
 
 # The op deals tiles, not planes: every node gets a multiple of its compute units, each unit a run of
@@ -86,6 +92,29 @@ def test_quasar_batch_norm_work_split(device, shape, affine):
 # Several folds per compute unit on any grid: five planes per node, so the per-plane parameter fetch, the reuse
 # of the scale / shift rings and the eps tile retention across folds are all exercised (each plane has its own
 # channel statistics).
+# Both DEST widths. With fp32_dest_acc_en=False the intermediates stay bf16 (16-bit DEST, bf16 rings); the
+# shape gives every compute unit full blocks, a window that wraps and several folds, on one unit per node.
+@pytest.mark.parametrize("fp32_dest_acc_en", [True, False])
+@pytest.mark.parametrize("affine", ["none", "weight_bias"])
+def test_quasar_batch_norm_dest_width(device, monkeypatch, affine, fp32_dest_acc_en):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    monkeypatch.setenv("TTNN_QSR_BATCHNORM_THREADS", "1,1,1")
+    torch.manual_seed(0)
+    grid = device.compute_with_storage_grid_size()
+    config = ttnn.init_device_compute_kernel_config(
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=fp32_dest_acc_en
+    )
+    # 16-bit DEST rounds the intermediates to bf16 before the scale, so its absolute band is wider.
+    _run_batch_norm(
+        device,
+        (1, 2 * grid.x * grid.y, 96, 160),
+        affine,
+        compute_kernel_config=config,
+        atol=0.02 if fp32_dest_acc_en else 0.05,
+    )
+
+
 @pytest.mark.parametrize("affine", ["none", "weight_bias"])
 def test_quasar_batch_norm_multiple_rounds(device, affine):
     if device.arch() != ttnn.device.Arch.QUASAR:
