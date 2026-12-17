@@ -135,3 +135,11 @@ Write the module, hooks, overrides and `tests/models/minimax_h3/test_c2s_minimax
      small geometry against brute force, device tensor shapes, stats, default path untouched), 10-at-once job, default
      path proof clip (key unset, frames_sha256 3531904d... of the control), checks, slop, ponytail lane, land branch
      from origin/ltx-rt, `ttp push --detach`, `ttp note "landed: ..."`, obligation receipt o1132.
+- 12:55 PST: job 439 started 12:53:41 PST (log `/home/smarton/fasth3/data/t2069/out/full1/run-full1-1217-125341.log`),
+  loading weights when this run ended. CPU tests for mode full are committed: 2f10532ba3e1 (7 new:
+  full_key_accepts_full, local_radius_of_the_clip_grid, local_mask_on_a_small_geometry, local_device_tensors_layout,
+  local_mask_stats, local_clip_size_plan, full_default_path_is_untouched; 35 of 35 in the file pass). They were run
+  with `--noconftest` and a stub plugin for `ttnn.comparison` (/tmp/t2069/stub/stubplug.py, not committed), because
+  `python3` with python_env's ttnn is older than the tree: before the landing run them once through
+  `ttp checks --tests models/tt_dit/tests/models/minimax_h3/test_c2s_minimax_h3.py --base origin/ltx-rt`.
+  Step 7's test part is done; the rest of the list stands.
