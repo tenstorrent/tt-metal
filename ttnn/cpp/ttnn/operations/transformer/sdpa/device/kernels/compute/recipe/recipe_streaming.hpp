@@ -93,8 +93,98 @@ ALWI void recipe_pack_to_unpack_barrier() {
 static bool recipe_mm_reuse_a = true;  // FAST only
 // Wormhole FAST: its LoFi image also depends on whether the reused operand serves more than one output row.
 static bool recipe_mm_multi_row = false;
+// The UNPACK half of the recipe matmuls' init and execute. Blackhole: every recipe matmul operand is a full 32x32
+// tile, so the LLK calls take their constant default tile shapes, which fold. The CB-id API (llk_unpack_AB_matmul_init,
+// llk_unpack_AB_matmul) builds each operand's shape from its descriptors through an out-of-line call per matmul and
+// re-derives the face handling from it at run time (main's TensorShape matmul API, #61665): on the per-inner-tile
+// execute that costs UNPACK enough to bound small subblocks (Kimi K3.1 sparse_sdpa H96 S160: 641 -> 718 us).
+// Wormhole keeps the API calls.
+ALWI void recipe_unpack_mm_init(uint32_t in0, uint32_t in1, bool transpose, uint32_t ct, uint32_t rt, uint32_t kt) {
+    if constexpr (recipe::wormhole) {
+        UNPACK((llk_unpack_AB_matmul_init(in0, in1, transpose, ct, rt, kt)));
+    } else {
+        UNPACK((_llk_unpack_AB_matmul_init_(transpose, ct, rt, kt)));
+    }
+}
+ALWI void recipe_unpack_mm(
+    uint32_t in0, uint32_t in1, uint32_t in0_index, uint32_t in1_index, uint32_t ct, uint32_t rt, uint32_t kt) {
+    if constexpr (recipe::wormhole) {
+        UNPACK((llk_unpack_AB_matmul(in0, in1, in0_index, in1_index, ct, rt, kt)));
+    } else {
+        UNPACK(({
+            const auto& a = get_local_cb_interface(get_operand_id(in0));
+            const auto& b = get_local_cb_interface(get_operand_id(in1));
+            _llk_unpack_AB_matmul_(
+                a.fifo_rd_ptr - 1,
+                b.fifo_rd_ptr - 1,
+                in0_index,
+                in1_index,
+                a.fifo_page_size,
+                b.fifo_page_size,
+                ckernel::DEFAULT_TENSOR_SHAPE,
+                ckernel::DEFAULT_TENSOR_SHAPE,
+                ct,
+                rt,
+                kt);
+        }));
+    }
+}
+// Blackhole: k_steps inner tiles of recipe_unpack_mm (in0 one tile apart, in1 in1_step apart) in one call, the LLK
+// execute inlined into the loop: its per-call setup (operand addresses and sizes, the cfg pointer, the reuse side)
+// is UNPACK's cost on the narrow QK and PV subblocks. The callers' MATH loops issue the matching matmuls.
+constexpr bool kRecipeUnpackK = !recipe::wormhole;
+__attribute__((flatten, noinline)) inline void recipe_unpack_mm_k(
+    uint32_t in0,
+    uint32_t in1,
+    uint32_t in0_index,
+    uint32_t in1_index,
+    uint32_t ct,
+    uint32_t rt,
+    uint32_t kt,
+    uint32_t k_steps,
+    uint32_t in1_step) {
+    UNPACK(({
+        const auto& a = get_local_cb_interface(get_operand_id(in0));
+        const auto& b = get_local_cb_interface(get_operand_id(in1));
+        const uint32_t base_a = a.fifo_rd_ptr - 1, base_b = b.fifo_rd_ptr - 1;
+        const uint32_t size_a = a.fifo_page_size, size_b = b.fifo_page_size;
+        for (uint32_t k = 0; k < k_steps; ++k) {
+            _llk_unpack_AB_matmul_(
+                base_a,
+                base_b,
+                in0_index + k,
+                in1_index + k * in1_step,
+                size_a,
+                size_b,
+                ckernel::DEFAULT_TENSOR_SHAPE,
+                ckernel::DEFAULT_TENSOR_SHAPE,
+                ct,
+                rt,
+                kt);
+        }
+    }));
+}
+// matmul_block_no_mop with the recipe's UNPACK half.
+ALWI void recipe_matmul_block_no_mop(
+    uint32_t in0,
+    uint32_t in1,
+    uint32_t in0_index,
+    uint32_t in1_index,
+    uint32_t idst,
+    bool transpose,
+    uint32_t ct,
+    uint32_t rt,
+    uint32_t kt) {
+    if constexpr (recipe::wormhole) {
+        matmul_block_no_mop(in0, in1, in0_index, in1_index, idst, transpose, ct, rt, kt);
+    } else {
+        recipe_unpack_mm(in0, in1, in0_index, in1_index, ct, rt, kt);
+        MATH((llk_math_matmul_no_mop<MATH_FIDELITY, MM_THROTTLE>(in0, in1, idst, ct, rt)));
+    }
+}
 ALWI void recipe_mm_init(uint32_t in0, uint32_t in1, bool transpose, uint32_t ct, uint32_t rt, uint32_t kt) {
-    mm_no_mop_init_short(in0, in1, transpose, ct, rt, kt);
+    recipe_unpack_mm_init(in0, in1, transpose, ct, rt, kt);
+    MATH((llk_math_matmul_init_no_mop<MATH_FIDELITY, MM_THROTTLE>(in0, in1, transpose, ct, rt)));
     if constexpr (recipe::lofi) {
         recipe_mm_reuse_a = ct >= rt;
         if constexpr (recipe::wormhole) {
@@ -116,7 +206,8 @@ ALWI void recipe_mm_reinit(uint32_t in0, uint32_t in1, bool transpose, uint32_t 
                 return;
             }
         }
-        mm_no_mop_reinit_short(in0, in1, transpose, ct, rt, kt);
+        recipe_unpack_mm_init(in0, in1, transpose, ct, rt, kt);
+        MATH((llk_math_matmul_reinit_no_mop<MATH_FIDELITY, MM_THROTTLE>(in0, in1, transpose, ct, rt)));
     }
 }
 
@@ -344,7 +435,7 @@ ALWI void blocked_matmul_and_pack_body(
         const bool l1_acc = (false || ... || pv_l1_acc);
         for (uint32_t inner = 0; inner < inner_dim; ++inner) {
             tile_regs_acquire();
-            matmul_block_no_mop(
+            recipe_matmul_block_no_mop(
                 in0_cb,
                 in1_cb,
                 in0_index_start + inner,
@@ -375,12 +466,18 @@ ALWI void blocked_matmul_and_pack_body(
     uint32_t dst_index = 0;
     uint32_t in0_index = in0_index_start;
     uint32_t in1_index = in1_index_start;
+    if constexpr (kRecipeUnpackK) {
+        recipe_unpack_mm_k(
+            in0_cb, in1_cb, in0_index, in1_index, subblock_w, subblock_h, matmul_stride, inner_dim, in1_stride);
+    }
     for (uint32_t inner = 0; inner < inner_dim; ++inner) {
         if constexpr (kBalancedQk && transpose && recipe::qk_short_srca_tiles > 0) {
             // The short-srcA inner tiles: phases 0 and 2 of the HiFi3 image (ADDR_MOD_5's fidelity step 2), then the
             // rest at all three phases.
             static_assert(!recipe::wormhole, "short-srcA QK: the Blackhole no-MOP matmul's ADDR_MOD_5");
-            UNPACK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_index, in1_index, subblock_w, subblock_h, matmul_stride)));
+            if constexpr (!kRecipeUnpackK) {
+                recipe_unpack_mm(in0_cb, in1_cb, in0_index, in1_index, subblock_w, subblock_h, matmul_stride);
+            }
             if (inner == 0) {
                 recipe_mm_fidelity_step<2>();
             }
@@ -395,17 +492,24 @@ ALWI void blocked_matmul_and_pack_body(
                     in0_cb, in1_cb, dst_index, subblock_w, subblock_h)));
             }
         } else if constexpr (kBalancedQk && transpose) {
-            UNPACK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_index, in1_index, subblock_w, subblock_h, matmul_stride)));
+            if constexpr (!kRecipeUnpackK) {
+                recipe_unpack_mm(in0_cb, in1_cb, in0_index, in1_index, subblock_w, subblock_h, matmul_stride);
+            }
             MATH((llk_math_matmul_no_mop<kBalancedQkFidelity, MM_THROTTLE>(
                 in0_cb, in1_cb, dst_index, subblock_w, subblock_h)));
         } else if constexpr (recipe::pv_short_srca && !transpose) {
             // V without low mantissa bits: phase 0 of the HiFi2 image is the whole product.
             static_assert(!recipe::accurate && !recipe::wormhole, "short-srcA PV: a two-phase (HiFi2) PV");
-            UNPACK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_index, in1_index, subblock_w, subblock_h, matmul_stride)));
+            if constexpr (!kRecipeUnpackK) {
+                recipe_unpack_mm(in0_cb, in1_cb, in0_index, in1_index, subblock_w, subblock_h, matmul_stride);
+            }
             MATH((llk_math_matmul_no_mop<MATH_FIDELITY, MM_THROTTLE, 1>(
                 in0_cb, in1_cb, dst_index, subblock_w, subblock_h)));
+        } else if constexpr (kRecipeUnpackK) {
+            MATH((
+                llk_math_matmul_no_mop<MATH_FIDELITY, MM_THROTTLE>(in0_cb, in1_cb, dst_index, subblock_w, subblock_h)));
         } else {
-            matmul_block_no_mop(
+            recipe_matmul_block_no_mop(
                 in0_cb, in1_cb, in0_index, in1_index, dst_index, transpose, subblock_w, subblock_h, matmul_stride);
         }
         in0_index++;
