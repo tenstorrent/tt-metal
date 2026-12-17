@@ -139,17 +139,23 @@ class KvmWeightSender:
         ttnn.synchronize_device(self.mesh_device)
         return time.perf_counter() - t0
 
-    def send_weights(
+    def pack_weights(self, weights: Mapping[str, "ttnn.Tensor"]) -> float:
+        """Copy live ``weights`` into the fixed trainer publish pad and synchronize."""
+        return self._copy_to_pads(weights)
+
+    def migrate_packed(
         self,
-        weights: Mapping[str, "ttnn.Tensor"],
         *,
         dst_slot: int,
+        pad_copy_s: float = 0.0,
+        receiver_kvm_id: Optional[str] = None,
         report_timings: bool = True,
     ) -> WeightTransferStats:
-        """Copy ``weights`` into the fixed publish pad and trigger ``POST /migrate``."""
-        t_start = time.perf_counter()
-        pad_copy_s = self._copy_to_pads(weights)
+        """Trigger ``POST /migrate`` for weights already packed into ``slot 0``.
 
+        Pure HTTP RPC — safe to execute on a background thread while the trainer
+        runs forward/backward and the rollout worker generates from its active slot.
+        """
         self._seq += 1
         cmd_id = self._session_id + self._seq
         # Every tier config uses KvChunkTensorType.Snapshot, so kv_manager expands
@@ -169,8 +175,9 @@ class KvmWeightSender:
             "dst_position_end": 1,
             "report_timings": bool(report_timings),
         }
-        if self.receiver_kvm_id:
-            payload["receiver"] = self.receiver_kvm_id
+        target_receiver = receiver_kvm_id if receiver_kvm_id is not None else self.receiver_kvm_id
+        if target_receiver:
+            payload["receiver"] = target_receiver
 
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
@@ -188,7 +195,7 @@ class KvmWeightSender:
             err_body = exc.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"kv_manager POST /migrate failed with HTTP {exc.code}: {err_body}") from exc
         migrate_rpc_s = time.perf_counter() - t_mig
-        total_s = time.perf_counter() - t_start
+        total_s = float(pad_copy_s) + migrate_rpc_s
 
         resp_json = json.loads(resp_text) if resp_text.strip() else {}
         if http_status != 200 or resp_json.get("status") != "SUCCESSFUL":
@@ -202,12 +209,29 @@ class KvmWeightSender:
             dst_slot=int(dst_slot),
             total_bytes=total_bytes,
             num_chunks=self.summary.num_chunks,
-            pad_copy_s=pad_copy_s,
+            pad_copy_s=float(pad_copy_s),
             migrate_rpc_s=migrate_rpc_s,
             total_s=total_s,
             wire_gbps=wire_gbps,
             effective_gbps=effective_gbps,
             kvm_response=resp_json,
+        )
+
+    def send_weights(
+        self,
+        weights: Mapping[str, "ttnn.Tensor"],
+        *,
+        dst_slot: int,
+        receiver_kvm_id: Optional[str] = None,
+        report_timings: bool = True,
+    ) -> WeightTransferStats:
+        """Copy ``weights`` into the fixed publish pad and trigger ``POST /migrate``."""
+        pad_copy_s = self.pack_weights(weights)
+        return self.migrate_packed(
+            dst_slot=dst_slot,
+            pad_copy_s=pad_copy_s,
+            receiver_kvm_id=receiver_kvm_id,
+            report_timings=report_timings,
         )
 
 

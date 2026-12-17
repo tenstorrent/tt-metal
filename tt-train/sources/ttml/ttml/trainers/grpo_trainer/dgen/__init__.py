@@ -15,6 +15,8 @@
   for token IDs + scalar behavior logprobs and ``KvmWeightSender`` for weights.
 """
 
+from .dgen_async_rollout_batch_source import DGenAsyncRolloutBatchSource, DGenAsyncSyncStats
+from .dgen_rollout_batch_source import DGenRolloutBatchSource, DGenSyncStats
 from .kvm_weight_bridge import KvmWeightReceiver, KvmWeightSender, WeightTransferStats
 from .weight_table import (
     DEFAULT_MAX_CHUNK_BYTES,
@@ -27,6 +29,10 @@ from .weight_table import (
 
 __all__ = [
     "DEFAULT_MAX_CHUNK_BYTES",
+    "DGenAsyncRolloutBatchSource",
+    "DGenAsyncSyncStats",
+    "DGenRolloutBatchSource",
+    "DGenSyncStats",
     "KvmWeightReceiver",
     "KvmWeightSender",
     "WeightTableSummary",

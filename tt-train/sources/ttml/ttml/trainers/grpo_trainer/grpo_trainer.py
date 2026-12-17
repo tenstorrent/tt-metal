@@ -118,6 +118,7 @@ ROLLOUT_BACKENDS = {
         sampler="ttt", in_process=False, weight_push_before_training=True, num_command_queues=2, uses_mpi=True
     ),
     "dgen_sync": RolloutBackend(sampler="dgen", in_process=False, weight_push_before_training=True, uses_mpi=False),
+    "dgen_async": RolloutBackend(sampler="dgen", in_process=False, weight_push_before_training=True, uses_mpi=False),
 }
 
 
@@ -188,7 +189,7 @@ class RemoteRolloutConfig:
 
 @dataclass
 class DGenRolloutConfig:
-    """TT-D-Gen rollout settings for rollout_backend="dgen_sync" (zero MPI)."""
+    """TT-D-Gen rollout settings for rollout_backend="dgen_sync" and "dgen_async" (zero MPI)."""
 
     worker_url: str
     sender_kvm_url: str
@@ -202,6 +203,7 @@ class DGenRolloutConfig:
     top_k: int = 32
     top_p: float = 1.0
     ready_timeout_s: float = 180.0
+    rollout_queue_capacity: int = 2
 
 
 @dataclass
@@ -362,17 +364,17 @@ class GRPOConfig:
             self.max_staleness = self.weight_sync_every
         if self.max_staleness < 0:
             raise ValueError(f"grpo_config: 'max_staleness' must be >= 0 (got {self.max_staleness}).")
-        if self.rollout_backend == "ttt_remote_async":
+        if self.rollout_backend in ("ttt_remote_async", "dgen_async"):
             if self.weight_sync_every % self.num_iterations != 0:
                 raise ValueError(
-                    "grpo_config: rollout_backend='ttt_remote_async' needs 'weight_sync_every' to be a multiple of "
-                    f"'num_iterations' (got {self.weight_sync_every} and {self.num_iterations}), because the "
-                    "trainer pushes weights only between generation batches."
+                    f"grpo_config: rollout_backend={self.rollout_backend!r} needs 'weight_sync_every' to be a "
+                    f"multiple of 'num_iterations' (got {self.weight_sync_every} and {self.num_iterations}), because "
+                    "the trainer pushes weights only between generation batches."
                 )
             if self.max_staleness < self.weight_sync_every - self.num_iterations:
                 raise ValueError(
                     f"grpo_config: max_staleness={self.max_staleness} < weight_sync_every - num_iterations="
-                    f"{self.weight_sync_every - self.num_iterations} locks rollout_backend='ttt_remote_async': "
+                    f"{self.weight_sync_every - self.num_iterations} locks rollout_backend={self.rollout_backend!r}: "
                     "training waits for a fresh batch from inference, and inference waits for new weights from "
                     "training, forever. 'max_staleness' >= 'weight_sync_every' - 'num_iterations' is required."
                 )
@@ -381,9 +383,10 @@ class GRPOConfig:
                 f"grpo_config: rollout_backend={self.rollout_backend!r} needs a top-level "
                 "'remote_rollout_config' section."
             )
-        if self.rollout_backend == "dgen_sync" and self.dgen_rollout is None:
+        if self.rollout_backend in ("dgen_sync", "dgen_async") and self.dgen_rollout is None:
             raise ValueError(
-                "grpo_config: rollout_backend='dgen_sync' needs a top-level 'dgen_rollout_config' section."
+                f"grpo_config: rollout_backend={self.rollout_backend!r} needs a top-level "
+                "'dgen_rollout_config' section."
             )
 
         # ``report_to`` is intentionally a plain string in this framework
@@ -1266,7 +1269,7 @@ class GRPOTrainer:
                 completions_per_prompt=cfg.num_generations,
             )
             self._setup(dataset_func())
-        elif cfg.rollout_backend == "dgen_sync":
+        elif cfg.rollout_backend in ("dgen_sync", "dgen_async"):
             from .dgen.dgen_rollout_batch_source import wait_for_worker_ready
             from .dgen.kvm_weight_bridge import KvmWeightSender
             from .grpo_ttml_model import weights_ref_hf_dict
