@@ -187,6 +187,7 @@ if not ALL:
                      "15 CPU rows are in), then one ttp note with the CPU lines of "
                      "/home/smarton/fasth3/data/t1998/read/cpu-lines.txt, and tp-commit --check",
     })
+    res.pop("followups", None)   # the follow-up goes with the done hand-off only, so it is filed once
     if ENDED:   # the rescore ended short of its rows: a standard run reads its log and reruns the missing rows
         res["waiting_for"] = ("the CPU rescore ended with %d of 15 rows (detached job t1998-cpu2 of run 8207): its missing rows "
                               "are to be rerun" % HAVE)
