@@ -380,3 +380,48 @@ Next steps, in order:
   `ttp obligation receipt o1132 "<evidence>" --milestone sound-hold-wavs` (due 17:30 PST), push of a1a289ce44fa,
   `landed:` note, `ttp task FastH3 drop-followup 25394 ...` and 25391.
 - **Step 2c** (kernel-zone profile of `sparse_ring_sdpa`, forward 4 of mode full): not started; its job goes after 2d's.
+
+## 15:25 PST 12-17 (run 8469, after the 6th compaction): waiting on blx04's live stream; everything after the job is model-free
+
+State: the hold1 chain (`chain2069d`, run 8469) still waits at `ttp detach`'s own users-first check (a live stream of the
+serving project holds blx04 since about 14:53 PST). Nothing of step 2d has run on the device yet. Head a1a289ce44fa
+(land2d) is checked and reviewed (run 8469 ponytail.json), not pushed: it waits for the key-unset proof.
+
+Detached, model-free, all from run 8469 (`ttp detach --list`):
+- `chain2069d`: the hold1 job (hold, full, control x seeds 42-44) -> `/home/smarton/fasth3/data/t2069/out/hold1`,
+  touches `/home/smarton/fasth3/data/t2069/chain2069.done` at its end.
+- `after2d` (`tt-project/t2069/after2d.sh`): waits for chain2069.done; if `out/hold1/complete-hold1` exists it copies the
+  nine MP4s and raw wavs to `/home/smarton/fasth3/private/t2069/hold/`, runs `post2d.py` (log
+  `/home/smarton/fasth3/data/t2069/post2d.log`; rows `out/hold1/rows2d.txt` and `rows2d.json`; pictures
+  `/home/smarton/fasth3/private/t2069/hold-look/s<seed>-{stills,diffs,words}.png`; listening copies
+  `/home/smarton/fasth3/private/t2069/hold-listen/s<seed>-<arm>-4.20-8.65s.wav`), touches
+  `/home/smarton/fasth3/data/t2069/post2d.done`, then sends the step 2c job (`kz2c-job.sh 570`, chain state
+  `/home/smarton/fasth3/data/t2069/chain-kz2c.state`, out `/home/smarton/fasth3/data/t2069/out/kz2c`, up to 4 tries) and
+  reduces it (`out/kz2c/prof/table.txt`, `table.json`), then touches `/home/smarton/fasth3/data/t2069/after2d.done`.
+- `slip2d-c` (`tt-project/t2069/slip2d.sh`, `--step none`): one `ttp note` at 16:15 PST and one at 17:15 PST if
+  post2d.done is not there.
+
+post2d.py (dry run on out/full1 matched the earlier rows: swim ratio 0.816, control frames_sha256 equal to full1 and
+coarse1): sound rows reuse wav2076.py's `db()` and pyin parameters, Y-PSNR deep2076.py's `yframe()`/`psnr()`, swim
+`models/tt_dit/tests/models/ltx/tools/h3_bg_stability.py` (control as the dense clip), flicker look2069.py's two places
+(rail, reel). The key-unset proof is its last line: seed 42 control frames_sha256 against full1 and coarse1.
+
+Step 2c kit (`tt-project/t2069/kz2c-*`, `kz2c-README.txt`): task 840's tool with one table line re-picked (688 dropped,
+748 closes slot 22), forward 4's plan rebuilt on CPU (`/home/smarton/fasth3/data/t2069/tmp/kz2c/kz2c-mask.npz`, hash equal
+to full1's logged mask hash), bench case `kept-hifi:sol:<npz>` with 10240 rows, logical N 81920, block_counts added.
+Not verified before the job: the marked kernels compile; 14 heads; the bench's core grid and block size against the
+pipeline's. Buckets: compute, ring K/V (reader slot 16 wait), mask pass, sync waits, rest; profiler cost = profiled
+minus plain op_ms. The call under the bench must come out near 27.33 ms unprofiled: if not, say so in the note.
+
+Next wake (probe: post2d.done exists, or after2d ended):
+1. `tail -5 /home/smarton/fasth3/data/t2069/chain2069-steps.log`; a failed job: last 20 lines and first error line of
+   `out/hold1/run-hold1-*.log`. `bin/fasth3-box-hours add blx04 2069 <seconds> "step 2d hold1"` (and for kz2c).
+2. Read `out/hold1/rows2d.txt`; look at the nine pictures in hold-look (stills, diffs, words) myself.
+3. ROWS note (answer first; lines verdict / baseline / look / background / open condition; no verdict of ours, no word
+   judged by a recognizer, no arm called failed); thread note `ttp note --to ltx-rt-mac "..." --reply d78e3f3d5f85a3c6`
+   (ends `[Authored by AI]`); `ttp obligation receipt o1141 "<evidence>" --milestone sound-hold-wavs`.
+4. Push: copy run 8469's ponytail.json into the new run dir if origin/ltx-rt is still e4d923188bac (else rebase, checks,
+   review again); `cd /home/smarton/fasth3/data/t2069/land2d && ttp push --detach`; `ttp note "landed: ..."`;
+   `ttp task FastH3 drop-followup 25394 "taken up as step 2d of task 2069"`, the same for 25391.
+5. Step 2c: read `out/kz2c/prof/table.txt`, `fasth3-reconcile bucket` against task 840 (compute 7.56, mask pass 2.34,
+   waits 2.92 of 13.21 ms a call), ROWS 4 note + thread note, `ttp obligation receipt o1141`.
