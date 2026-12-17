@@ -61,21 +61,28 @@
     # Round 3: math-only null. Unpack and pack still move their tiles, so every counter and hand-off
     # stays intact; only the FPU and SFPU work goes. chunk_gdn_prep hangs two cores under the full
     # null, so this is the way to get a number for it, and it splits the LLK time of the other ops in two.
-    for arm in base gdn_prep_math conv1d_math topk_math; do
+    # Arm order matters: a hung card poisons every later arm with the same timeout on the same cores,
+    # and tt-smi -r does not always clear it. The arm that is known to work under the full null goes
+    # first and validates the math-only path; the kernel that hangs goes last. Two failures in a row
+    # stop the run, so a dead card cannot burn the whole timeout budget.
+    fails=0
+    for arm in base conv1d_math topk_math gdn_prep_math; do
+      if [ $fails -ge 2 ]; then echo "SKIPPING $arm: two arms failed in a row, the card is not healthy"; continue; fi
       unset TT_LLK_NULL TT_LLK_NULL_MATH TT_LLK_NULL_SKIP
       case $arm in
         base) ;;
-        gdn_prep_math) export TT_LLK_NULL_MATH=chunk_gdn_prep ;;
         conv1d_math)   export TT_LLK_NULL_MATH=qkv_causal_conv1d_silu ;;
         topk_math)     export TT_LLK_NULL_MATH="^compute/" ;;
+        gdn_prep_math) export TT_LLK_NULL_MATH=chunk_gdn_prep ;;
       esac
-      mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true
-      TT_METAL_CACHE=/tmp/cache_pk3_$arm timeout -k 30 900 python -m tracy -r -p -v -o $out/$arm/profiler models/demos/qwen38_27b_qb2/demo/text_demo.py --profile --length 128 --generate 4 --output $out/$arm/demo.json > $out/$arm/run.log 2>&1 || echo "ARM $arm DID NOT FINISH" >> $out/$arm/run.log
+      mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true; sleep 5
+      TT_METAL_CACHE=/tmp/cache_pk3_$arm timeout -k 30 900 python -m tracy -r -p -v -o $out/$arm/profiler models/demos/qwen38_27b_qb2/demo/text_demo.py --profile --length 128 --generate 4 --output $out/$arm/demo.json > $out/$arm/run.log 2>&1 || { echo "ARM $arm DID NOT FINISH" >> $out/$arm/run.log; fails=$((fails+1)); tt-smi -r > /dev/null 2>&1 || true; sleep 20; tt-smi -r > /dev/null 2>&1 || true; }
       find $out/$arm/profiler -name "ops_perf_results_*.csv" -exec cp {} $out/$arm/ \; || true
       # Tracy post-processing asserts when one op has no device data; keep the raw device log so the arm is still readable.
       find generated/profiler $out/$arm/profiler -name "profile_log_device.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
       find generated/profiler $out/$arm/profiler -name "*device_perf_report*.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
       rm -rf $out/$arm/profiler
+      grep -q "DID NOT FINISH" $out/$arm/run.log || fails=0
       echo "=== arm $arm nulled kernels: $(grep -c "TT_LLK_NULL" $out/$arm/run.log || true)"
       grep -o "TT_LLK_NULL[A-Z_]*: [^/]*" $out/$arm/run.log | sort -u || true
       tail -3 $out/$arm/run.log
