@@ -1,6 +1,6 @@
 # Task 2020: move the serve line to 4f60c90b109a
 
-State of 16:13 PST 12-16: the line is moved and the note is sent. Left: nothing but the delivery check of the note.
+State of 16:13 PST 12-16: done. The line is moved and sulphur's daemon read the note (`ttp note --status`: delivered, rc 0).
 
 ## What was done
 - Checks (after `git fetch origin ltx-rt`, 16:10 PST): origin/ltx-rt = 4f60c90b109a0825bbdf2ab5224979ab7bc3fd1d;
@@ -12,7 +12,7 @@ State of 16:13 PST 12-16: the line is moved and the note is sent. Left: nothing 
   serve line is folded into `before:` as the file does at every move. `tt-project/harness/bin/fasth3-serve-stale`
   prints nothing, rc 0.
 - Note to sulphur: `ttp note --reply ea9ad42af009498d`, id 814730439a797c93 (note-sulphur.txt, note-sulphur.out),
-  on the urgent allowance. `ttp note --status 814730439a797c93`: filed-local at 16:13 PST.
+  on the urgent allowance. `ttp note --status 814730439a797c93`: filed-local at 16:13 PST, delivered at 16:14 PST.
 
 ## Facts behind the texts
 - Review task 2017 (done 15:58 PST 12-16): all three commits pass; proof yyz2-c21u08 broker job 328.
@@ -29,4 +29,4 @@ State of 16:13 PST 12-16: the line is moved and the note is sent. Left: nothing 
   full-resolution row job is dropped, the seed 45-50 reads go on. Both texts say so.
 
 ## Next step
-None. If the note still reads filed-local: `ttp note --status 814730439a797c93`.
+None.
