@@ -12,6 +12,7 @@
 // tensors at any M are native (no op here; DESIGN.md §2.24).
 
 #include "native_matmul.hpp"
+#include "automatmul.hpp"  // dt_of (GCB: the unity batches moved; it was found through a sibling)
 
 #include <cctype>
 #include <cstring>

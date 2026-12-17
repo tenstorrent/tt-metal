@@ -41,7 +41,7 @@ uint32_t largest_divisor_le(uint32_t x, uint32_t cap) {
     return best;
 }
 
-CBFormatDescriptor fmt(uint32_t index, tt::DataFormat f, uint32_t page) {
+CBFormatDescriptor cbfmt(uint32_t index, tt::DataFormat f, uint32_t page) {
     CBFormatDescriptor d;
     d.buffer_index = static_cast<uint8_t>(index);
     d.data_format = f;
@@ -153,7 +153,7 @@ ProgramDescriptor build_gcb_program(const GcbShape& s, const GcbPlan& p, const G
         CBDescriptor d;
         d.total_size = s.R * shard_tiles * s.a_tb;
         d.core_ranges = ring;
-        d.format_descriptors.push_back(fmt(kCbIn0, io.a_fmt, s.a_tb));
+        d.format_descriptors.push_back(cbfmt(kCbIn0, io.a_fmt, s.a_tb));
         pd.cbs.push_back(std::move(d));
     }
     // in1: the GCB ring (local tiles + the remote CB of K-block pages), as tt-metal's gathered program creates it
@@ -161,8 +161,8 @@ ProgramDescriptor build_gcb_program(const GcbShape& s, const GcbPlan& p, const G
         CBDescriptor d;
         d.total_size = s.gcb_pages * block_bytes;
         d.core_ranges = ring;
-        d.format_descriptors.push_back(fmt(kCbIn1, io.w_fmt, s.w_tb));
-        d.remote_format_descriptors.push_back(fmt(kCbRemote, io.w_fmt, block_bytes));
+        d.format_descriptors.push_back(cbfmt(kCbIn1, io.w_fmt, s.w_tb));
+        d.remote_format_descriptors.push_back(cbfmt(kCbRemote, io.w_fmt, block_bytes));
         d.global_circular_buffer = io.gcb;
         pd.cbs.push_back(std::move(d));
     }
@@ -171,7 +171,7 @@ ProgramDescriptor build_gcb_program(const GcbShape& s, const GcbPlan& p, const G
         CBDescriptor d;
         d.total_size = s.MR * s.W * s.o_tb;
         d.core_ranges = ring;
-        d.format_descriptors.push_back(fmt(kCbOut, io.o_fmt, s.o_tb));
+        d.format_descriptors.push_back(cbfmt(kCbOut, io.o_fmt, s.o_tb));
         d.buffer = io.out_buffer;
         pd.cbs.push_back(std::move(d));
     }
@@ -181,7 +181,7 @@ ProgramDescriptor build_gcb_program(const GcbShape& s, const GcbPlan& p, const G
         const uint32_t ptb = hw::part_tile_bytes(32, d32);
         d.total_size = s.MR * s.W * ptb;
         d.core_ranges = ring;
-        d.format_descriptors.push_back(fmt(kCbPart, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, ptb));
+        d.format_descriptors.push_back(cbfmt(kCbPart, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, ptb));
         pd.cbs.push_back(std::move(d));
     }
 
