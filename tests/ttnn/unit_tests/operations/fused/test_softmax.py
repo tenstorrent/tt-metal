@@ -1699,7 +1699,7 @@ def test_softmax_large_kernel_mask_padded(device, shape, dim):
         ("softmax_dim_-2", (1, 1, 4001, 45)),  # too tall for L1: the large dim=-2 kernel
         ("softmax_in_place", (1, 1, 33, 45)),
         ("scale_mask_softmax", (1, 1, 33, 45)),
-        ("softmax_large_kernel", (1, 1, 33, 6800)),
+        ("softmax_large_kernel", (1, 1, 33, 32001)),
         ("sharded_softmax_in_place", (1, 1, 64, 45)),
         ("sharded_scale_mask_softmax_in_place", (1, 1, 64, 45)),
     ],
