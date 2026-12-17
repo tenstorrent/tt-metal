@@ -12,7 +12,7 @@ placeholder positions of the prompt with those rows, and decode only reads the K
 multimedia.
 
 1. **Expand.** The encoder service decodes the multimedia item and calls the model's media module
-   (`prepare_image` or `prepare`, then `expansion`). The adapter replaces the item's one placeholder token in the
+   (`prepare_image`, then `expansion`). The adapter replaces the item's one placeholder token in the
    prompt with the returned token runs, so the engine budgets, bills and hashes the expanded length.
 2. **Encode.** On a prefill worker, the service calls `encode` on the device and writes the item's stored value
    (a header, then N bf16 rows) into the media embedding store (Mooncake), under a 32-byte media key.
@@ -44,9 +44,7 @@ class MyModelMedia:
         # weights_path is passed only if the constructor declares it (needed to find a tokenizer, for example)
 
     # Thread-safe, no device, no ttnn import. Called on the service's prepare threads.
-    # Implement one of the two prepares; prepare is called only when the module has no prepare_image.
     def prepare_image(self, image: PIL.Image.Image) -> Item: ...        # the decoded image, alpha included
-    def prepare(self, kind: str, media: np.ndarray) -> Item: ...        # the image converted to uint8 RGB [h, w, 3]
     def expansion(self, item: Item) -> list[tuple[int, int]]: ...       # (token_id, count) runs for the placeholder
     def stored_nbytes(self, item: Item) -> int: ...                     # size of the value encode writes
     def stored_row_layout(self, item: Item) -> tuple[int, int]: ...     # optional: (header_bytes, row_bytes)
@@ -57,14 +55,12 @@ class MyModelMedia:
     def close(self) -> None: ...
 ```
 
-- `prepare_image` and `prepare` check and resize one image exactly as the Hugging Face processor does, and return an
-  item that holds what `encode` needs (resized uint8 pixels and the token grid, as `M3Image` and `K3Image` do).
-  `prepare_image` gets the PIL image in its decoded mode, alpha included, so it can match the processor for every
-  mode (Kimi composites alpha onto a chessboard); the service closes the image when `prepare_image` returns, so copy
-  anything the item needs. `prepare` gets the image already converted to RGB, which has lost alpha. A new model
-  should implement `prepare_image`; MiniMax-M3 has only `prepare`, and Kimi has both. The item must pickle, since the
-  front process sends it to an encode worker over a Unix socket. A `ValueError` from either is a 400 for that
-  request.
+- `prepare_image` checks and resizes one image exactly as the Hugging Face processor does, and returns an item that
+  holds what `encode` needs (resized uint8 pixels and the token grid, as `K3Image` does). It gets the PIL image in its
+  decoded mode, alpha included, so it can match the processor for every mode (Kimi composites alpha onto a
+  chessboard); the service closes the image when `prepare_image` returns, so copy anything the item needs. The item
+  must pickle, since the front process sends it to an encode worker over a Unix socket. A `ValueError` is a 400 for
+  that request.
 - `expansion` returns the runs that replace the item's placeholder in the prompt. The general rule is: embedding rows
   sit on the placeholder token, one row per position. Each maximal block of the placeholder token
   (`placeholder_token_ids["image"]` for an image) in the runs carries rows; every other token (begin and end markers,
@@ -140,12 +136,10 @@ D2H and indices records keep their sizes.
    `tt/trace.py` and `tt/device_input.py`) for a multi-chip encoder that pads every item to one shape and replays one
    trace.
 2. **Preprocess.** Match the processor bit for bit: resize rule, interpolation, padding, size limits and what the
-   model does with non-RGB input. Put the size limits in the prepare method so an item the encoder cannot take is a
+   model does with non-RGB input. Put the size limits in `prepare_image` so an item the encoder cannot take is a
    400, not a failed encode. Copy `KimiK3Media.prepare_image` and `resize_image`
    (`models/experimental/kimi_k3_moonvit_v2/tt/image_prep.py`), which resize the image in its own mode as the
-   processor does. `MiniMaxM3Media.prepare` and `smart_resize` (`models/demos/minimax_m3/multimodal/media.py`, limits
-   in `models/demos/minimax_m3/tt/vision/preprocess.py`) show a simpler resize rule on RGB input. Keep normalization
-   and patchify in `encode` so the item stays small uint8.
+   processor does. Keep normalization and patchify in `encode` so the item stays small uint8.
 3. **Expansion.** Reproduce the processor's prompt for one multimedia item and return it as runs with one placeholder
    block. The frontend renders one placeholder token per item, and `expansion` returns everything that replaces it,
    the processor's markers included. If that prompt depends on the item (Kimi states an image's width and height),
@@ -155,7 +149,7 @@ D2H and indices records keep their sizes.
 4. **Media module.** Wrap steps 1 to 3 in the class above, with `format.py` beside it. Copy `MiniMaxM3Media` or
    `KimiK3Media` whole: their `load`, `encode` and `close` already handle the slot checks, the stub option, a second
    `load`, and freeing device tensors on failure (`_clear_frames`). Import ttnn only in `load`, `encode` and
-   `device_params`: the service's front process runs the prepares and `expansion` without it.
+   `device_params`: the service's front process runs `prepare_image` and `expansion` without it.
 5. **Prefill splice.** On the prefill adapter (`models/demos/common/prefill/docs/ADDING_A_PREFILL_MODEL.md` covers
    the rest of the adapter), set `supports_media = True` and open the reader in `build_runtime` on
    the first rank when `params.media_max_refs > 0`: `MooncakeEmbeddingReader.open` when
@@ -216,7 +210,7 @@ choice; K = 0 turns media off.
 
 | Model | How it differs | Notes |
 |---|---|---|
-| MiniMax-M3 | Encoder on one chip (`1x1`), no fabric, no trace; a new token count compiles on first use, so `load` warms `warmup_sizes` (default 672x672 and 560x756). Resize is `smart_resize` (bicubic, antialiased) on RGB input; no `prepare_image`. Expansion: image start, N x `image_token_index`, image end. Prefill embedding is 2D (vocab sharded over SP, `by_position=False`); `M3_EMBED_SHARD_VOCAB=0` switches to 1D. | `hidden` 6144; at most 576 tokens (6.75 MiB stored) per image. No traced splice (`supports_traced_media` unset), so media runs need `PREFILL_USE_TRACE=0`. |
+| MiniMax-M3 | Encoder on one chip (`1x1`), no fabric, no trace; a new token count compiles on first use, so `load` warms `warmup_sizes` (default 672x672 and 560x756). Resize is `smart_resize` (bicubic, antialiased). It predates `prepare_image` and implements the older `prepare(kind, rgb)`, which takes the image already converted to RGB; a new model should not. Expansion: image start, N x `image_token_index`, image end. Prefill embedding is 2D (vocab sharded over SP, `by_position=False`); `M3_EMBED_SHARD_VOCAB=0` switches to 1D. | `hidden` 6144; at most 576 tokens (6.75 MiB stored) per image. No traced splice (`supports_traced_media` unset), so media runs need `PREFILL_USE_TRACE=0`. |
 | Kimi K3 / K3.1 | MoonViT-V2 on a `1x4` Blackhole ring with ring attention; every image is padded to 67,584 patch rows so one trace serves every size. Resize is the processor's own (not `smart_resize`), black padding to a multiple of 28, alpha composited onto a chessboard in `prepare_image`. Expansion tokenizes the processor's image prompt, which states the image's width and height before the resize, with N `<\|media_pad\|>` in place of its one pad; the placeholder is `media_placeholder_token_id`. The constructor needs the tokenizer files from `weights_path` or `$KIMI_K3_HF_MODEL`. Prefill embedding is 1D (`by_position=True`). | `hidden` 7168; up to 16,830 tokens (230 MiB stored) per image. K3 and K3.1 share the media module and the splice; only K3.1 splices under trace. |
 
 ## Testing
