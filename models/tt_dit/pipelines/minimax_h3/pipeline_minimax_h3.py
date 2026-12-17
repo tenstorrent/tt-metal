@@ -4773,7 +4773,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         `keep_color` is `policy.refine_color` of the request.
         """
         video_noise, audio_noise = noise
+        t2021 = [time.perf_counter()]  # task 2021 measurement only (never landed)
         first_pass_sound, audio_rows = audio_rows, audio_rows.clone()
+        t2021.append(time.perf_counter())
         target, channels = layout.num_condition_video_rows, self.vae_config.latent_channels
         if keep_color:
             before = frame_color(video_rows[target:], num_latent_frames, channels)
@@ -4782,6 +4784,19 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             (audio_rows, layout.num_condition_audio_rows, audio_scheduler, audio_noise),
         ):
             rows[first:] = schedule.scale_noise(rows[first:], schedule.timesteps[0], noise)
+        t2021.append(time.perf_counter())
+        if os.environ.get("MINIMAX_H3_STEP_PARTS"):
+            self._log(
+                "[parts] "
+                + json.dumps(
+                    {
+                        "tag": "refine_pre",
+                        "enter_pc": round(t2021[0], 4),
+                        "clone_s": round(t2021[1] - t2021[0], 4),
+                        "scale_noise_s": round(t2021[2] - t2021[1], 4),
+                    }
+                )
+            )
         if self._pdd is not None:
             nodes = self._pdd_refine_nodes()
             self._pdd_active = ({"video": nodes, "audio": nodes}, self._pdd_active[1])
@@ -5013,6 +5028,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         )
         if pdd is not None:
             self._pdd_active = ({modality: nodes[steps:] for modality, nodes in indices.items()}, weights)
+        t2021 = time.perf_counter()  # task 2021 measurement only (never landed)
         handoff = lowres_handoff_rows(
             lowres_rows[lowres_layout.num_condition_video_rows :],
             video_rows[num_cond:],
@@ -5022,6 +5038,18 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             upscaler=self._learned_upscale,
         )
         video_rows = torch.cat([video_rows[:num_cond], handoff])
+        if os.environ.get("MINIMAX_H3_STEP_PARTS"):
+            self._log(
+                "[parts] "
+                + json.dumps(
+                    {
+                        "tag": "handoff",
+                        "enter_pc": round(t2021, 4),
+                        "handoff_s": round(time.perf_counter() - t2021, 4),
+                        "end_pc": round(time.perf_counter(), 4),
+                    }
+                )
+            )
         return video_rows, audio_rows, scheduler.window(steps, total), audio_scheduler.window(steps, total)
 
     def _step_cache_serves(self) -> bool:
@@ -5263,7 +5291,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # write mask matters, nothing re-imposes the anchors, and an overwritten anchor still denoises
         # into a plausible video that merely ignores the keyframe -- so no output metric would catch it.
         # `ref2va` needs the same guarantee on the audio rows, which it is the first task to have.
-        parts = _StepParts(self.mesh_device)
+        parts = _StepParts(getattr(self, "mesh_device", None))
         t_preamble = time.time()
         anchor_rows = video_rows[:num_cond].clone() if num_cond else None
         anchor_audio_rows = audio_rows[:num_cond_audio].clone() if num_cond_audio else None
