@@ -9547,6 +9547,9 @@ output; Galaxy fake groups: ring 8, line 8, line 4, ring 4 with natural weights 
 under both tables, 0 lock exposures with the fabric EDM writes, fence check clean. The 55 coverage cases (every
 collective builder included) produce byte-identical program dumps against ed7043f203c (their op lists, excluding the
 harness's define summary). Non-collective model sources unchanged: the 830-run prices are identical by construction.
+On 32a1696fff9 against 491ebfadc3f (pharn, 830 runs, `scratchpad/gcl2/tools/krn/out_p/p830_*`): 0 of 830 picks
+change, every price identical (2D 380, BANDS 315, native 50, 1D 85: new / old 1.0000); the files differ only in the
+planning-time stamp.
 Fresh-clone sandbox build of 289d1638572 (gcl2_build.sh: clang-20 Release, -Werror, 1480 / 1480 steps): 0 warnings in
 automatmul (3 third-party: tracy, emscripten); staged /data/tcheda/dbkx/gcl2_289d1638572/krn_tree.tar.
 
@@ -9586,6 +9589,36 @@ natural-weight AG +0.4-2.4 %); audit clean (doors, 0 lock exposures with the EDM
   paths (natural fused, strips and tile by tile; natural split; bf8 / bf4 x fused; bias; bf8 output) x **100 k producer
   calls**: 0 mismatching words on both consumer NoCs, warm pass 0, comparator check >= 1 every path, PCC >= 0.99997.
   Reset first and last rc 0.
+- **Exabox QB2 289176** (qb2-120-p03t06, gcl2.sbatch, template v2, reset first / end / exit rc 0; tree 32a1696fff9;
+  `scratchpad/gcl2/exa/out_289176`): test_automatmul_ccl_io.py 75 passed / 4 skipped (as above), 0 failed;
+  test_automatmul_ccl.py (the regression suite, X8 / GCL paths on prepared weights) **49 / 49 passed**; the 100 k
+  consumer race on the 7 new paths: 0 mismatching words on both NoCs, warm 0, comparator check >= 1, PCC >= 0.99997;
+  the word-compare smoke (9 paths x 5000): 0 changed words; the drop-in bench (as the TTOP pre-check, rounds a / b
+  each side): **50 / 50 points at or below tt-metal's strongest candidate, geomean 0.676**:
+
+  | op (per die, TP4) | x | S 128 | 512 | 1024 | 2048 | 4096 |
+  |---|---|---|---|---|---|---|
+  | gdn_in 5120 -> 4160 | bf16 | 0.568 s | 0.809 | 0.819 | 0.832 | 0.860 |
+  | attn_qkv 5120 -> 4096 | bf16 | 0.552 s | 0.787 | 0.814 | 0.829 | 0.839 |
+  | gdn_out 6144 -> 1280 | bf16 | 0.532 | 0.720 | 0.726 | 0.744 | 0.899 |
+  | mlp_gu SwiGLU 5120 -> 2 x 4352 (bf4_b) | bf16 | 0.209 s | 0.436 | 0.645 | 0.786 | 0.878 |
+  | gdn_in | bf8 | 0.593 s | 0.773 | 0.820 | 0.818 | 0.822 |
+  | attn_qkv | bf8 | 0.553 s | 0.775 | 0.819 | 0.816 | 0.816 |
+  | gdn_out | bf8 | 0.539 | 0.740 | 0.757 | 0.776 | 0.935 |
+  | mlp_gu | bf8 | 0.200 s | 0.413 | 0.654 | 0.833 | 0.831 |
+  | down 4352 -> 5120 (RS) | bf16 | 0.558 | 0.671 | 0.732 | 0.667 | 0.722 |
+  | wo 1536 -> 5120 (RS) | bf16 | 0.620 | 0.641 | 0.643 | 0.628 | 0.616 |
+
+  amm / tt, sustained 10-call us, each side the mean of its two rounds; "s" = the priced pick is the split (else the
+  fused AG; the RS signature always splits). tt's strongest per point: tt_fused (AGMM, the Qwen port's config) except
+  gdn_out / qkv at S 128 (tt_split) and the RS rows (tt_split / tt_split_mm). tt's MMRS candidate did not run on QB2
+  (the H3 core offset (0, 8): TT_FATAL ccl_common.cpp:495 "selection.all_placeable"); not re-tuned for QB2's grid.
+  Stamped AICLK amm / tt mostly 1.05-1.35 / 1.08-1.35 GHz.
+- **Exabox Galaxy 289177** (bh-glx-110-a09u02, 75 W site cap; reset first / end / exit rc 0; tree 32a1696fff9):
+  test_automatmul_ccl_io.py's Galaxy subset (glx_sel.py: ring both axes for every test but the in-place sweep, the line
+  on axis 1 for the fused paths, signatures, refusals and RS options, the 2D fabric test): **128 passed, 8 skipped,
+  0 failed**. Skips: matmul_reduce_scatter_async (whole-mesh semantics, two axes on a Galaxy) and a prepared weight
+  with an fp32 x (refused by design). test_fabric_2d (GCL-6, FABRIC_2D, both axes): passed.
 
 ## 3. Rejected or removed: do not retry
 
