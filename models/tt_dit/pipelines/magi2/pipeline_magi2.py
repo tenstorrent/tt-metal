@@ -217,13 +217,14 @@ class Magi2Pipeline:
     def __init__(self, mesh_device: ttnn.MeshDevice, checkpoint_dir: str, *, config: Magi2Config | None = None,
                  refiner_config: Magi2RefinerConfig | None = None, text_encoder_dir: str | None = None,
                  preview_cache_dir: str | None = None, refiner_cache_dir: str | None = None,
-                 low_precision: bool = False, trace: bool = False):  # fmt: skip
+                 low_precision: bool = False, trace: bool = False, warm_up: bool = True):  # fmt: skip
         """`mesh_device`: the 4x8 Galaxy mesh (FABRIC_1D_RING). The text encoder runs on it too (tensor-parallel along
         axis 1, the rows replicas). `text_encoder_dir` overrides `<checkpoint_dir>/text_encoder` (qwen36 derives the
         model name from the directory name).
         `preview_cache_dir` / `refiner_cache_dir`: the DiTs' tensor caches (see load_transformer / load_refiner).
         `low_precision`: the DiTs' and the decoders' lossy configuration (bf8 weights, lower math fidelity). `trace`:
-        the preview DiT's layers run as a captured trace."""
+        the preview DiT's layers run as a captured trace. `warm_up`: loading a model also builds every program a
+        later request can need from it (the text encoder: each prompt-length bucket), so requests build none."""
         self.mesh_device = mesh_device
         self.checkpoint_dir = checkpoint_dir
         self.config = config or Magi2Config()
@@ -231,7 +232,8 @@ class Magi2Pipeline:
         self.text_encoder_dir = text_encoder_dir or os.path.join(checkpoint_dir, "text_encoder")
         self.low_precision = low_precision
         self.trace = trace
-        ccl = CCLManager(mesh_device=mesh_device, num_links=2, topology=ttnn.Topology.Ring)
+        self.warm_up = warm_up
+        ccl =CCLManager(mesh_device=mesh_device, num_links=2, topology=ttnn.Topology.Ring)
         self.layout = MeshLayout(mesh_device, ccl, sp_axis=1, tp_axis=0)
         self.preview_cache_dir, self.refiner_cache_dir = preview_cache_dir, refiner_cache_dir
         self.text_encoder = None
@@ -281,7 +283,13 @@ class Magi2Pipeline:
                 del os.environ["HF_MODEL"]
             else:
                 os.environ["HF_MODEL"] = hf_model
+        t1 = time.time()
+        if self.warm_up:  # every prompt-length bucket's programs now: no prompt builds any later
+            self.text_encoder.warm_up()
+        self.timings["text_encoder_warmup_s"] = time.time() - t1
         self.timings["text_encoder_load_s"] = time.time() - t0
+        logger.info(f"text encoder loaded in {self.timings['text_encoder_load_s']:.0f} s (warm-up of buckets "
+                    f"{self.text_encoder.buckets}: {self.timings['text_encoder_warmup_s']:.0f} s)")  # fmt: skip
 
     def encode_prompts(self, prompts: list[str], *, warm_runs: int = 0) -> list[torch.Tensor]:
         """Each prompt (structured JSON prompts normalised as the reference encoder does) -> [T, 5120] bf16

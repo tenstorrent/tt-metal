@@ -143,6 +143,16 @@ class Qwen35TextEncoderMagi2:
             if getattr(layer.attention, "_out_colpar_prefill", False):
                 ttnn.deallocate(layer.attention.tw["out"])
 
+    @property
+    def buckets(self) -> list[int]:
+        return list(self._buckets)
+
+    def warm_up(self) -> None:
+        """One encode per bucket (pad tokens), so every bucket's programs and RoPE tables are made at load and no
+        later prompt builds anything."""
+        for b in self._buckets:
+            self.encode(torch.zeros(1, b, dtype=torch.int64))
+
     def _bucket(self, token_count: int) -> int:
         buckets = [b for b in self._buckets if b >= token_count]
         if not buckets:
