@@ -391,6 +391,25 @@ bool out_noc1(bool dout) { return dout; }        // debug hook 1D_WNOC unset: No
 //     round trip. sub84 (4 pages, 4 banks): 292 + 210 + 455 = 957 against ~965 stamped (288412 fence-early less its
 //     zones) and 775 before.
 bool fit3_enabled() { return debug::get_or("1D_FIT3", "1") != "0"; }
+
+// FIT2c (DESIGN.md 2.48): the 1D TDP activity of every plan at its FPU duty (clk::duty_k, the il table). Debug hook 1D_DUTY
+// (_debug.py): "0" prices the form before FIT2c, il at its duty and every other plan at full activity x power_ratio
+// (PR_LOFI_1x1, FITTED: MEAS_cp s2's LoFi 1 x 1 ratio, bf8 0.75 / bf4 0.91); A / B only.
+bool duty1d_enabled() { return debug::get_or("1D_DUTY", "1") != "0"; }
+double power_ratio(const std::string& dtype, const std::string& fid, int64_t sh, int64_t sw) {
+    if (sh * sw == 1 && fid == "LoFi") {
+        return dtype == "bf8" ? 0.75 : (dtype == "bf4" ? 0.91 : 1.0);
+    }
+    return 1.0;
+}
+// busy core-cycles of n cores at per_core cycles each with d16 MVMUL cycles per core (16 per pair per phase)
+double busy_1d(const std::string& dtype, const std::string& fid, bool il, int64_t sh, int64_t sw, int64_t n, double per_core,
+               double d16) {
+    if (il || duty1d_enabled()) {
+        return double(n) * per_core * clk::duty_k(dtype, fid, d16 / per_core, true);
+    }
+    return double(n) * per_core * power_ratio(dtype, fid, sh, sw);
+}
 constexpr double PRE_1D_LINES = 25.0, L1_LINE_CYC = 8.0, NOC_REG_POLL_CYC = 7.0;
 double pre_1d_cyc() { return fit3_enabled() ? PRE_1D_LINES * L1_LINE_CYC + NOC_REG_POLL_CYC : 0.0; }
 // a posted page's issue on the writer's chain: the issue floor + the packet's flits (the command buffer takes the next
@@ -3370,7 +3389,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     double busy;
     {  // NTP: power per busy cycle by FPU duty, with ACT's points below the 2D range (_mode1d); FIT2c: every 1D plan
         const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
-        busy = double(n) * per_core * clk::duty_k(dtype, fid, double(16 * c2::phases(fid) * Mt * pcn * Kt) / per_core, true);
+        busy = busy_1d(dtype, fid, ilq, sh, sw, n, per_core, double(16 * c2::phases(fid) * Mt * pcn * Kt));
     }
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * osc;
@@ -3674,7 +3693,7 @@ bool lb_above(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, cons
     // busy here would give a lower clock and a bound above the estimate (INT4: il candidates pruned below thr)
     const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
     double busy;
-    busy = double(n) * per_core * clk::duty_k(dt, fid, double(16 * c2::phases(fid) * Mt * pcn * Kt) / per_core, true);
+    busy = busy_1d(dt, fid, il_applies(cfg), sh, sw, n, per_core, double(16 * c2::phases(fid) * Mt * pcn * Kt));
     const int64_t atb = cfg.atbv();
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * cfg.osc();

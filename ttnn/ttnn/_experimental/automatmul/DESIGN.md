@@ -11115,6 +11115,30 @@ Galaxy 2/16 tt blind -> 2/8 amm near (12.76 -> 12.92; PLN's 289412: 13.153 vs 13
 audit 830 runs / 858 programs clean, fabric off and FABRIC_BIT=1; picks identical over three runs (14 / 3 threads);
 warm planning max 70 ms. plan_json serializes Geo::place_x (unset in a plan).
 
+**FIT2 landing check, Galaxy (exabox 290747, bh-glx-110-a09u02 chip 6, mask 0x3ffb, tree 46ef12f78ee; cmp4r ABBA new /
+old = the head's pick forced / tt; io 11 / 11).** Every pick is under tt-metal. Sustained us, new / old / tt:
+wl1_m32 in place 9.883 / 10.096 / 13.327 (0.979 of old), wl1ws_m32 in place 10.865 / 11.957 / 38.504 (0.909),
+sub86o_m32 prep 2/8 tt near 13.087 / 2/8 amm near 13.153 / 14.401 (0.995), sub86o / sub84 in place unchanged (1.000),
+sub84_m32 prep 2/8 tt near 13.063 / 2/8 amm near 12.942 / 14.236 (1.009: PLN's tie, PLN-5, owned by PLN3),
+tra_m32 prep 2/8 1 x 2 tt near 13.784 / 1/16 1 x 1 tt near 13.633 / 14.265 (1.011), il_q27_inproj_m128 prep ibw 16 /
+ibw 20 67.93 / 67.61 / 82.87 (the TDP-limited sustained window, E 2.7-4.7 against 0.1-0.5; burst 61.43 / 61.45, the
+40-call window +0.1 %: a tie, as 290057 measured it), tra_m128_k4096 prep the same config both arms (+0.37 %, noise).
+- **The Galaxy sub86o_m32 prep near pick is a margin over-price.** On chip 6 the blind arms ran 2/8 amm 12.676 and 2/8
+  tt 12.784 against the near pick's 13.087 (2/16 tt blind 13.319): blind amm is ~3 % faster on the Galaxy, while the
+  margin (piece 9) prices every blind sub-device candidate at its 7-west variant, which the Galaxy's 12-column dies do
+  not have. Kept (QB2's 7-west d0 is the release-bar case); recorded open (§4 FIT2-3).
+
+**FIT2 piece 10 (2026-12-17): FIT2c's 1D duty form behind debug hook 1D_DUTY.** FIT2c prices every 1D plan's TDP
+activity at its FPU duty (clk::duty_k, the il table) instead of full activity x power_ratio. Against 1D_DUTY=0 (the
+earlier form, restored exactly) 5 of 830 picks move, all on the Galaxy at 75 W and none from FIT2c's mm_pair / C_BLK
+terms: wl1 / wl1ws in place ibw 32 tt -> ibw 16 amm (measured -2.1 / -9.1 %), sub86o prep amm near -> tt near
+(-0.5 %), il_q27_inproj prep ibw 20 -> 16 (a tie), tra_m32 prep pcn 1 ibw 16 1 x 1 -> pcn 2 ibw 8 1 x 2 (+1.1 %). The
+duty form is right on the clock: 290747 ran both tra_m32 arms at 1.346-1.348 GHz and 12.8 W, where the earlier form
+throttled pcn 1 ibw 16 to 1.325 and pcn 2 ibw 8 to 1.303 GHz, so the head's pick was right by that error. At the measured
+clock pcn 2 ibw 8 is priced 13.75 us (measured 13.78) and pcn 1 ibw 16 13.82 (13.63, +1.4 %: its exposed in1 wait and
+fill). The pair is a cross-platform near-tie (QB2 d0 measured pcn 1 ibw 16 1.0 % slower, §2.33 NTQ-1); no stamp reaches
+the 0.2 us. Default "1" (the duty form; coordinator, 2026-12-17: the measured clock over the head's accidental pick); "0" for A / B. Open: §4 FIT2-4.
+
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
 Branch `tcheda/automatmul-r2d`. Tools: `scratchpad/r2d/` (`h/`: FIT's harness copy with `nat=1`, an in-place weight
@@ -13681,6 +13705,17 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     the doors with the credit window as the slot count (a closed form in the window, not a queue test).
 - **FIT2-2 (2026-12-17, §2.48 FIT2 piece 5): C_REM_SWITCH -> 0 and C_BLK_FB from 289682.** Measured; 48 + 66 and 33 +
   39 pick moves offline: land with their own device ABBA.
+- **FIT2-3 (2026-12-17, §2.48 290747): the harvest margin over-prices the Galaxy's blind sub-device reads.** sub86o_m32
+  prep on chip 6: blind 2/8 amm 12.676 / tt 12.784 us, the near pick 13.087 (about 3 % behind). The 7-west variant the
+  margin charges does not exist on the Galaxy's dies; a per-platform variant set would be planning by platform (the
+  Galaxy's column model is known harvest-free); open, not release-blocking (0.909 of tt).
+- **FIT2-4 (2026-12-17, §2.48 FIT2 piece 10): Galaxy tra_m32 prep, the 1D in1 wait / fill over-price of pcn 1 ibw 16.**
+  With the duty form's (measured) clock the pick is pcn 2 ibw 8 1 x 2 tt near, priced 13.75 us, measured 13.78; the
+  head's pcn 1 ibw 16 1 x 1 is priced 13.82 and measured 13.63 (+1.4 % over; its exposed in1 wait 2.17 us and fill
+  2.49 us in the price), so the pick runs +1.1 % slower than the head's (0.966 of tt). On QB2 d0 the same pair measured
+  the other way (pcn 1 ibw 16 1.0 % slower, §2.33 NTQ-1), priced 13.75 / 13.55. Next (FIT2): zone stamps of both
+  configs on QB2 d0 and the Galaxy (the reader's per-block issue and landing, the compute's in1 waits, the first block's
+  fill) to find which 1D cycle term flips with the platform.
 - **FIT2c-1 (2026-12-17, §2.48): the compute rows no stamp or count reaches yet; one CMO-style probe job closes
   them** (cmo_mm.cpp / cmo_feed.cpp, one core, operands resident, per-thread stamps; no device setting changes):
   (a) C_REM_SWITCH: AMM_REM_W r = 1-3 on a 1 x 4 row loop, kd 1 / 2 / 4 / 8, LoFi and HiFi2; per subblock row the
