@@ -24,29 +24,20 @@
 #include "quasar_test_common.h"
 #include "tensor_shape.h"
 
-#ifdef LLK_TRISC_ISOLATE_SFPU
+// The idle SFPU TRISC also opens this kernel's UNINIT zone.
+#define SFPU_STUB_UNINIT_ZONE
+#include "sfpu_stub.h"
 
-// The SFPU TRISC is idle, as in sfpu_stub.h, but every zone is a four-thread rendezvous, so it also
-// opens this kernel's UNINIT zone.
+// build.h (params.h) names p_unpacr unqualified.
 using namespace ckernel;
-
 #include "params.h"
 
-void run_kernel(RUNTIME_PARAMETERS params)
-{
-    (void)params;
-    {
-        START_PERF_MEASURE("INIT")
-    }
-    {
-        START_PERF_MEASURE("TILE_LOOP")
-    }
-    {
-        ZONE_SCOPED("UNINIT")
-    }
-}
-
-#endif
+// Math and pack use the block index as the DEST tile index, and neither the reduce LLKs nor _llk_pack_
+// bounds-check it. Keep all of a section's reduces inside one Dest section.
+static_assert(
+    REDUCE_ROWS_PER_DEST >= 1 &&
+        REDUCE_ROWS_PER_DEST <= ckernel::trisc::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, ckernel::trisc::DstTileShape::Tile32x32>(),
+    "REDUCE_ROWS_PER_DEST must fit in one dest section");
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -62,7 +53,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR         = params.LOOP_FACTOR;
     const std::uint32_t REDUCE_BLOCK_CT_DIM = params.REDUCE_BLOCK_CT_DIM;
     const std::uint32_t TILE_CNT            = params.TILE_CNT;
     const Operand& buffer_A                 = params.buffer_A;
@@ -131,11 +121,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // uninit cleared the bit.
         if (num_faces == NUM_FACES || num_faces == 1)
         {
-            _llk_unpack_unary_operand_mop_config_<p_unpacr::UNP_A, false /*EN_32BIT_DEST*/>(bfd_a, 1 /*num_tiles*/);
+            _llk_unpack_unary_operand_mop_config_<p_unpacr::UNP_A, is_fp32_dest_acc_en>(bfd_a, 1 /*num_tiles*/);
         }
         else
         {
-            _llk_unpack_unary_operand_variable_tile_size_mop_config_<p_unpacr::UNP_A, false /*EN_32BIT_DEST*/>(bfd_a, 1 /*num_tiles*/, tensor_shape_A);
+            _llk_unpack_unary_operand_variable_tile_size_mop_config_<p_unpacr::UNP_A, is_fp32_dest_acc_en>(bfd_a, 1 /*num_tiles*/, tensor_shape_A);
         }
         _llk_unpack_unary_operand_<p_unpacr::UNP_A>(TILE_CNT /*l1_tile_idx*/, tensor_shape_A);
     }
@@ -158,7 +148,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR         = params.LOOP_FACTOR;
     const std::uint32_t REDUCE_BLOCK_CT_DIM = params.REDUCE_BLOCK_CT_DIM;
     const std::uint32_t NUM_BLOCKS          = params.NUM_BLOCKS;
 #endif
@@ -243,7 +232,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_Res       = params.buffer_Res;
     const std::uint32_t NUM_BLOCKS  = params.NUM_BLOCKS;
 #endif

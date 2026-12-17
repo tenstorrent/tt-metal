@@ -52,13 +52,14 @@ TILE_DIMENSIONS = [(32, 32), (16, 32), (8, 32), (4, 32)]
 
 # Block reduces per Dest section. The Quasar SDPA reduce_c reduces REDUCE_GRANULARITY rows of a
 # Q chunk into DEST[0..granularity) per acquire: the largest divisor of Sq_chunk_t up to
-# dst_size / 2 = 4 (bf16 Dest), so 1, 2 or 4.
+# dst_size / 2 = 4 (bf16 Dest), so 1, 2 or 4. The main sweep crosses the ends with every block width
+# and tile shape; the dest-depth test runs all three over several sections.
 ROWS_PER_DEST = [1, 2, 4]
 
 
 def rows_per_dest_for(formats):
-    """rows_per_dest values for one format: SDPA's Float16_b sweeps them all, Float32 input stays at 1."""
-    return ROWS_PER_DEST if formats.input_format == DataFormat.Float16_b else [1]
+    """Main-sweep rows_per_dest: SDPA's Float16_b runs 1 and 4, Float32 input stays at 1."""
+    return [1, 4] if formats.input_format == DataFormat.Float16_b else [1]
 
 
 def _follow_on_tile(tile_size):
@@ -147,6 +148,7 @@ def test_reduce_block_max_runtime_quasar(
             UNPACKER_ENGINE_SEL(),
             DEST_SYNC(dest_sync),
             REDUCE_ROWS_PER_DEST(rows_per_dest),
+            LOOP_FACTOR(loop_factor),
         ],
         runtimes=[
             REDUCE_BLOCK_CT_DIM(block_ct_dim),
@@ -157,7 +159,6 @@ def test_reduce_block_max_runtime_quasar(
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
             NUM_FACES(tile_shape.total_num_faces()),
-            LOOP_FACTOR(loop_factor),
         ],
         variant_stimuli=StimuliConfig(
             src_A,
@@ -219,21 +220,23 @@ def test_reduce_block_max_runtime_quasar(
     formats=input_output_formats([DataFormat.Float16_b]),
     block_ct_dim=runtime([3, 8]),
     num_rows=runtime(list(DEST_DEPTH_BLOCK_COUNTS)),
+    rows_per_dest=ROWS_PER_DEST,
     dest_sync=[DestSync.Half, DestSync.Full],
 )
 def test_reduce_block_max_runtime_dest_depth_quasar(
     formats,
     block_ct_dim,
     num_rows,
+    rows_per_dest,
     dest_sync,
 ):
-    """4 and 8 rows, one Dest section each."""
+    """4 and 8 Dest sections of rows_per_dest blocks: block r of a later section reduces into DEST[r]."""
     test_reduce_block_max_runtime_quasar(
         formats,
         block_ct_dim,
         (32, 32),
-        1,
-        dest_sync,
-        DestAccumulation.No,
+        rows_per_dest=rows_per_dest,
+        dest_sync=dest_sync,
+        dest_acc=DestAccumulation.No,
         num_rows=num_rows,
     )
