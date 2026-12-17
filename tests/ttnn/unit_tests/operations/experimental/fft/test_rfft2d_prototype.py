@@ -435,7 +435,9 @@ def test_rfft2d_profile_cryoem(device, B, N1, N2):
     ffts_ms = (acc["row_rfft"] + acc["col_fft"]) / n_iter * 1e3
     other_ms = total_ms - corner_turn_ms - ffts_ms
     print(f"\n  ── ROI for item 4 (eliminate corner-turn) ──")
-    print(f"  corner-turn (2× transpose steps):  {corner_turn_ms:7.2f} ms  ({100*corner_turn_ms/total_ms:.1f}% of total)")
+    print(
+        f"  corner-turn (2× transpose steps):  {corner_turn_ms:7.2f} ms  ({100*corner_turn_ms/total_ms:.1f}% of total)"
+    )
     print(f"  FFT compute  (row_rfft + col_fft):  {ffts_ms:7.2f} ms  ({100*ffts_ms/total_ms:.1f}% of total)")
     print(f"  other        (reshape + sync):      {other_ms:7.2f} ms  ({100*other_ms/total_ms:.1f}% of total)")
     print(f"  →  max possible speedup from killing corner-turn: {total_ms/(total_ms-corner_turn_ms):.2f}x")
