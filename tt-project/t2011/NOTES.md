@@ -18,6 +18,11 @@
   `t2011-held` = chain2011.sh held D:51 N:51 NE:51 D:52 N:52 NE:52 (T2011_DUE=18:00; waits for blx04's FastH3 slot;
   no mask reads on these seeds, so their seconds are clean; D:52, N:52, NE:52 are warm clips).
   N and NE were picked for the held stage before the VBench rows were in (the device was free, due 18:00 PST).
+- 16:31 PST: report2011.py (no arguments) writes sound.txt and vbench.txt in the private folder; sound.txt is written,
+  vbench.txt waits for the rows (the vb/*.log files stay empty until the scorer copies them back; its VB json shape
+  is not yet checked against the parser). The held chain is refused while another owner's job waits on blx04
+  (it retries every 30 s by itself). ab-check: no earlier A/B of a sparse forward on the Flash voice form found
+  (tasks 1882 and 1890 are on first + last forms: look at 1882's seconds per sparse forward before the hand-off).
 - New scripts: tables2011.py <seeds> (tables-s<seed>.txt), index2011.py [head file] (INDEX.txt).
 - Left: read VBench rows; per held seed: sheet -> boxes (dense only) -> masks -> rows, side, stills, blind for N and NE,
   snd2011.sh t2011-held D:51 N:51 NE:51 D:52 N:52 NE:52, encodes + fasth3-score; box hours for the held job; a later
