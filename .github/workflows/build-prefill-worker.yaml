@@ -169,6 +169,9 @@ jobs:
           retries: "2"
           retry-delay-seconds: "15"
           harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
+          # release-models clones tt-metal into /tt-metal, so the misconfig scanner checks every
+          # Dockerfile in the tree. Reviewed, path-scoped exceptions (see the file).
+          trivy-ignorefile: .github/trivy/release-models-source-tree.trivyignore.yaml
           # CPython's test suite (lib/python3.X/test/) and Python packages
           # (future, tornado, ...) ship TLS test fixtures that the crypto scan
           # reports as private keys. The first glob covers both, since * also
