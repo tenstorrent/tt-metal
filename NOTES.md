@@ -143,3 +143,23 @@ Write the module, hooks, overrides and `tests/models/minimax_h3/test_c2s_minimax
   `python3` with python_env's ttnn is older than the tree: before the landing run them once through
   `ttp checks --tests models/tt_dit/tests/models/minimax_h3/test_c2s_minimax_h3.py --base origin/ltx-rt`.
   Step 7's test part is done; the rest of the list stands.
+
+## Run 8451 state (13:08 PST 12-17)
+- Jobs 439 and 440 (full pair, tries 1 and 2) failed on a kit bug: job2069.sh had the tree commit 2e7c94ca15d4 fixed in
+  it, so the job loaded the coarse-only tree (`ValueError: MINIMAX_H3_FLASH_C2S='full': expected one of off, coarse`).
+  Fixed: chain2069.sh passes the staged tree's commit (237ff7bee8f8) as the job's third argument; phase full1 runs
+  `full,control` (full arm first). Old out dir set aside as out/full1-oldtree-job439 (its control has frames_sha256
+  3531904d..., equal to job 432's control). Nothing of mode full had run on the device before job 442.
+- Full pair relaunched 12:59 PST: chain `chain2069c` (run 8451), broker job 442, out dir
+  /home/smarton/fasth3/data/t2069/out/full1. retry_when:
+  `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/8451/chain2069c.rc`
+- Box hours of 439 (136 s) and 440 (45 s) still to record with the new job's.
+- New: tt-project/t2069/look2069.py <out dir> <arm> <private dir> (through fasth3-cpu): luma PNGs of frames 14-20 and
+  31-37, look sheets (still and |f - f-1| x8 at the price rail and the hose reel, control and arm), flicker rows of
+  the two places, sound signal rows, raw wav excerpts 4.20-8.65 s. Tested on the coarse pair (job 432): the change into
+  frames 17/18 and 34/35 is about 3x the other frames in both arms (rail: control 1.21/1.27 against 0.4; coarse
+  1.34/1.43 against 0.44), which is the known 17-frame defect of the baseline.
+- After the pair: steps 3-7 of "Step 2 state" above, with the 12:23, 12:40 and 12:55 PST updates of the spec (look at
+  frames before ROWS; still-region flicker rows; dense control = local control only; sound labels; live kept-pair
+  counts beside the estimate 44.9% video pairs / 52.54% row pairs; then one full-arm-only job for the late forward's
+  split and the ranked cuts as a second ROWS note).
