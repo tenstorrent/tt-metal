@@ -9,6 +9,8 @@
 #include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/execution/distributed.hpp>
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -212,7 +214,9 @@ int main(int argc, char** argv) {
     // We're reading from a shard allocated on Device Coordinate 0, 0, since this is a 1x1
     //  When the MeshDevice is 2 dimensional, this API can be used to target specific physical devices
     distributed::EnqueueReadMeshBuffer(cq, c_data, c, true);
-    // The result comes back in the tiled layout. Convert it back to row-major to line it up with a_data and b_data.
+    // The result comes back in the tiled layout. Keep it to check below, and convert it back to row-major to line it up
+    // with a_data and b_data.
+    const std::vector<bfloat16> c_tiled = c_data;
     c_data = untilize_nfaces(c_data, n_rows, n_cols);
 
     // Print partial results so we can see the output is correct (plus or minus some error due to BFP16 precision)
@@ -224,7 +228,29 @@ int main(int argc, char** argv) {
     }
     std::cout << std::flush;
 
+    // Check every sum. The bfloat16 inputs and output allow an error of about 1% of the sum.
+    auto is_close = [](float expected, float result) {
+        return std::abs(expected - result) <= 1e-2f * std::max(1.0f, std::abs(expected));
+    };
+    size_t n_mismatches = 0;
+    for (size_t i = 0; i < c_data.size(); ++i) {
+        if (!is_close(static_cast<float>(a_data[i]) + static_cast<float>(b_data[i]), static_cast<float>(c_data[i]))) {
+            n_mismatches++;
+        }
+    }
+    // Addition gives the right sums even if the data never enters the tiled layout, so also check one value of the
+    // tiled result: row 0, column 16 is at offset 256 there (the first row of the second 16x16 face), and at offset 16
+    // in row-major order.
+    const bool tiled_value_ok =
+        is_close(static_cast<float>(a_data[16]) + static_cast<float>(b_data[16]), static_cast<float>(c_tiled[256]));
+
     // Finally, we close the device.
     mesh_device->close();
+    if (n_mismatches > 0 || !tiled_value_ok) {
+        std::cout << "Test Failed: " << n_mismatches << " of " << c_data.size() << " sums are wrong, and the tiled "
+                  << "result at offset 256 is " << (tiled_value_ok ? "right" : "wrong") << std::endl;
+        return 1;
+    }
+    std::cout << "Test Passed" << std::endl;
     return 0;
 }
