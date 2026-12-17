@@ -164,6 +164,12 @@ __attribute__((flatten, noinline)) inline void recipe_unpack_mm_k(
         }
     }));
 }
+// The split K's srcA switch inside one QK (recipe::k_rope_cb: BFP8 latent <-> BF16 RoPE field): the unpacker's format
+// only. Blackhole infers the FPU's srcA format, and both are float formats with the same int8 and zero-flag state, so
+// the math half of reconfig_data_format_srca (an FPU drain per switch) is left out.
+ALWI void recipe_k_field_srca(uint32_t new_cb) {
+    UNPACK((llk_unpack_reconfig_data_format_srca<DST_ACCUM_MODE, p_dim_stride_target::IGNORE, true>(new_cb)));
+}
 // matmul_block_no_mop with the recipe's UNPACK half.
 ALWI void recipe_matmul_block_no_mop(
     uint32_t in0,
@@ -466,11 +472,15 @@ ALWI void blocked_matmul_and_pack_body(
     uint32_t dst_index = 0;
     uint32_t in0_index = in0_index_start;
     uint32_t in1_index = in1_index_start;
+    // A QK on the split K (recipe::k_rope_cb): K's CB holds the first k_rope_d0 inner tiles, the RoPE CB the rest.
+    constexpr bool k_split = transpose && recipe::k_rope_cb != 0;
+    static_assert(!k_split || !kBalancedQk, "the split K: the BF16-state recipes");
+    const uint32_t k_inner = k_split ? recipe::k_rope_d0 : inner_dim;
     if constexpr (kRecipeUnpackK) {
         recipe_unpack_mm_k(
-            in0_cb, in1_cb, in0_index, in1_index, subblock_w, subblock_h, matmul_stride, inner_dim, in1_stride);
+            in0_cb, in1_cb, in0_index, in1_index, subblock_w, subblock_h, matmul_stride, k_inner, in1_stride);
     }
-    for (uint32_t inner = 0; inner < inner_dim; ++inner) {
+    for (uint32_t inner = 0; inner < k_inner; ++inner) {
         if constexpr (kBalancedQk && transpose && recipe::qk_short_srca_tiles > 0) {
             // The short-srcA inner tiles: phases 0 and 2 of the HiFi3 image (ADDR_MOD_5's fidelity step 2), then the
             // rest at all three phases.
@@ -514,6 +524,24 @@ ALWI void blocked_matmul_and_pack_body(
         }
         in0_index++;
         in1_index += in1_stride;
+    }
+    if constexpr (k_split) {
+        recipe_k_field_srca(recipe::k_rope_cb);
+        recipe_unpack_mm_k(
+            in0_cb,
+            recipe::k_rope_cb,
+            in0_index,
+            in1_index_start,
+            subblock_w,
+            subblock_h,
+            matmul_stride,
+            inner_dim - k_inner,
+            in1_stride);
+        for (uint32_t inner = k_inner; inner < inner_dim; ++inner) {
+            MATH((llk_math_matmul_no_mop<MATH_FIDELITY, MM_THROTTLE>(
+                in0_cb, recipe::k_rope_cb, dst_index, subblock_w, subblock_h)));
+        }
+        recipe_k_field_srca(in1_cb);
     }
     if constexpr (kBalancedQk && transpose && recipe::qk_short_srca_tiles > 0) {
         if (inner_dim <= recipe::qk_short_srca_tiles) {

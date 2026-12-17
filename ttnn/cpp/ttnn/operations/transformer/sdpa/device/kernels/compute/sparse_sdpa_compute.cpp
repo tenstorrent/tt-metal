@@ -81,6 +81,13 @@ constexpr uint32_t k_chunk_keys = gather_tiles * tt::constants::TILE_WIDTH;  // 
 constexpr uint32_t group = k_tiles / gather_tiles;                           // gathered chunks per step
 static_assert(k_tiles % gather_tiles == 0);
 constexpr uint32_t rope_tiles = d_tiles - vd_tiles;
+// Split K (recipe::k_rope_cb, the scaled-FP8 STANDARD / FAST recipes): K's CB holds the latent's vd tile rows of K^T in
+// BFP8 (also V), the RoPE field's tile rows go to their own BF16 CB at (d - vd) * k_tiles + kt.
+constexpr bool k_split = recipe::k_rope_cb != 0;
+static_assert(!k_split || (scaled_kv && v_in_k && recipe::k_rope_d0 == vd_tiles), "the split K: scaled FP8, V in K");
+constexpr uint32_t k_rope = k_split ? recipe::k_rope_cb : k;        // the RoPE field's tiles
+constexpr uint32_t k_rope_base = k_split ? 0 : vd_tiles * k_tiles;  // its first tile row there
+constexpr uint32_t k_cb_tiles = recipe::k_cb_d(d_tiles) * k_tiles;  // one step in K's CB
 using sparse_recipe::restore_state;
 
 // Tilize `tiles` tiles of the fronted 32-row slab of row-major cb_rm (from tile column first_in) into tiles out0 +
@@ -139,12 +146,20 @@ SPARSE_COLD void zero_k_rows(uint32_t rows) {
     tile_regs_commit();
     tile_regs_wait();
     for (uint32_t row_tile = rows; row_tile < k_tiles; ++row_tile) {
-        for (uint32_t d = 0; d < d_tiles; ++d) {
+        for (uint32_t d = 0; d < recipe::k_cb_d(d_tiles); ++d) {
             pack_tile<true>(0, k, d * k_tiles + row_tile);
         }
         if constexpr (!v_in_k) {
             for (uint32_t c = 0; c < vd_tiles; ++c) {
                 pack_tile<true>(0, v, row_tile * vd_tiles + c);
+            }
+        }
+    }
+    if constexpr (k_split) {
+        pack_reconfig_data_format(k, k_rope);
+        for (uint32_t row_tile = rows; row_tile < k_tiles; ++row_tile) {
+            for (uint32_t d = 0; d < rope_tiles; ++d) {
+                pack_tile<true>(0, k_rope, d * k_tiles + row_tile);
             }
         }
     }
@@ -154,7 +169,7 @@ SPARSE_COLD void zero_k_rows(uint32_t rows) {
 // One step's gathered chunks (`rows` tile rows) into the K CB in the K^T layout (tile (d, kt) at d * k_tiles + kt), and
 // V in the V CB when it is not read in place; tile rows past `rows` are zero.
 SPARSE_STAGE void produce_k_chunk(uint32_t rows) {
-    CircularBuffer(k).reserve_back(k_tiles * d_tiles);
+    CircularBuffer(k).reserve_back(k_cb_tiles);
     if constexpr (!v_in_k) {
         CircularBuffer(v).reserve_back(k_tiles * vd_tiles);
     }
@@ -193,17 +208,17 @@ SPARSE_STAGE void produce_k_chunk(uint32_t rows) {
                 // The group's RoPE fields with one tilize init: cb::k_rope_rm is a format-only BF16 view of the packed
                 // slabs whose UNPACK read pointer is derived from the owner's per slab.
                 reconfig_data_format_srca(cb::k_rope_rm);
-                pack_reconfig_data_format(k);
-                tilize_init(cb::k_rope_rm, rope_physical_ct, k);
+                pack_reconfig_data_format(k_rope);
+                tilize_init(cb::k_rope_rm, rope_physical_ct, k_rope);
                 for (uint32_t slab = 0; slab < dq_slab_group; ++slab) {
                     UNPACK(get_local_cb_interface(cb::k_rope_rm).fifo_rd_ptr =
                                get_local_cb_interface(cb::k_rm).fifo_rd_ptr + slab * rope_slab_units +
                                rope_offset_16b;);
-                    tilize_slab_strided<cb::k_rope_rm, k>(rope_tiles, 0, vd_tiles * k_tiles + row_tile + slab, k_tiles);
+                    tilize_slab_strided<cb::k_rope_rm, k_rope>(rope_tiles, 0, k_rope_base + row_tile + slab, k_tiles);
                 }
                 UNPACK(get_local_cb_interface(cb::k_rope_rm).fifo_rd_ptr =
                            get_local_cb_interface(cb::k_rm).fifo_rd_ptr;);
-                tilize_uninit(cb::k_rope_rm, k);
+                tilize_uninit(cb::k_rope_rm, k_rope);
                 CircularBuffer(cb::k_rm).pop_front(dq_slab_group * tt::constants::TILE_HEIGHT);
             }
         } else {
@@ -242,17 +257,17 @@ SPARSE_STAGE void produce_k_chunk(uint32_t rows) {
                 UNPACK(get_local_cb_interface(cb::k_rope_rm).fifo_rd_ptr =
                            get_local_cb_interface(cb::k_rm).fifo_rd_ptr;);
                 reconfig_data_format_srca(cb::k_rope_rm);
-                pack_reconfig_data_format(k);
-                tilize_init(cb::k_rope_rm, rope_physical_ct, k);
+                pack_reconfig_data_format(k_rope);
+                tilize_init(cb::k_rope_rm, rope_physical_ct, k_rope);
                 uint32_t saved_rd_ptr = 0;
                 UNPACK({
                     auto& iface = get_local_cb_interface(cb::k_rope_rm);
                     saved_rd_ptr = iface.fifo_rd_ptr;
                     iface.fifo_rd_ptr = saved_rd_ptr + rope_offset_16b;
                 });
-                tilize_slab_strided<cb::k_rope_rm, k>(rope_tiles, 0, vd_tiles * k_tiles + row_tile, k_tiles);
+                tilize_slab_strided<cb::k_rope_rm, k_rope>(rope_tiles, 0, k_rope_base + row_tile, k_tiles);
                 UNPACK(get_local_cb_interface(cb::k_rope_rm).fifo_rd_ptr = saved_rd_ptr;);
-                tilize_uninit(cb::k_rope_rm, k);
+                tilize_uninit(cb::k_rope_rm, k_rope);
                 CircularBuffer(cb::k_rm).pop_front(tt::constants::TILE_HEIGHT);
             }
         }
@@ -281,7 +296,7 @@ SPARSE_STAGE void produce_k_chunk(uint32_t rows) {
             zero_k_rows(rows);
         }
     }
-    CircularBuffer(k).push_back(k_tiles * d_tiles);
+    CircularBuffer(k).push_back(k_cb_tiles);
     if constexpr (!v_in_k) {
         CircularBuffer(v).push_back(k_tiles * vd_tiles);
     }

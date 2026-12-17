@@ -1085,7 +1085,7 @@ static SDPA_RECIPE_COLD bool sdpa_inner_loop_step(
     // ========== PHASE 1: Q@KT directly into cb_qkt_im ==========
     // All matmul output goes to cb_qkt_im at absolute offsets via pack_tile<true>.
     // cb_push_back_hold_wr_ptr makes each row visible to UNPACK without advancing wr_ptr.
-    CircularBuffer(cb_kt_in).wait_front(DHt * KT_stride);
+    CircularBuffer(cb_kt_in).wait_front(recipe::k_cb_d(DHt) * KT_stride);
 
     for (uint32_t q_subblock = 0; q_subblock < q_num_subblocks; q_subblock++) {
         const uint32_t cur_qk_h = qk_rows(q_subblock);
@@ -1235,7 +1235,7 @@ static SDPA_RECIPE_COLD bool sdpa_inner_loop_step(
     }
 
     if constexpr (!v_in_k && !recipe::kv_hold) {
-        CircularBuffer(cb_kt_in).pop_front(DHt * KT_stride);  // in-place V: after the PV
+        CircularBuffer(cb_kt_in).pop_front(recipe::k_cb_d(DHt) * KT_stride);  // in-place V: after the PV
     }
 
     // Release after the last local use, independently of final normalization
@@ -1991,7 +1991,8 @@ static SDPA_RECIPE_COLD bool sdpa_inner_loop_step(
         }
 
         if constexpr (!recipe::kv_hold) {
-            CircularBuffer(cb_v_in).pop_front(KT_stride * (v_in_k ? DHt : vDHt));  // in-place V: the K^T chunk
+            // In-place V: the K^T chunk.
+            CircularBuffer(cb_v_in).pop_front(KT_stride * (v_in_k ? recipe::k_cb_d(DHt) : vDHt));
         }
         CircularBuffer(cb_qkt_im).pop_front(Sq_chunk_t * KT_stride);
     }
