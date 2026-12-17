@@ -627,7 +627,7 @@ void bind_automatmul(nb::module_& mod) {
             return prim::cost::cb_room_from_allocator(device, extra);
         },
         nb::arg("device"), nb::arg("extra_per_bank") = 0);
-    // ---- the fused collectives (all_gather_matmul / matmul_reduce_scatter on the (1, 4) ring)
+    // ---- the fused collectives (all_gather_matmul / matmul_reduce_scatter on either axis of a 2D mesh)
     nb::class_<amm::CollectiveWeight>(mod, "AutomatmulCollectiveWeight",
                                       R"doc(A per-die weight prepared for a fused collective (kind "ag" or "rs").)doc")
         .def_ro("kind", &amm::CollectiveWeight::kind)
@@ -777,6 +777,11 @@ void bind_automatmul(nb::module_& mod) {
         R"doc(The program a C++ factory builds for these tensors (before the arg-table conversion): its compile-time
         args, defines and CBs, for inspection.)doc");
 
+    mod.def(
+        "automatmul_fabric_bit",
+        [](tt::tt_metal::distributed::MeshDevice* device) { return amm::fabric_enabled(device); }, nb::arg("device"),
+        R"doc(FAB (DESIGN.md 2.41 item 4): whether calls on this device plan and build under the fabric bit (fabric
+        enabled on a mesh of more than one device, or the debug hook FABRIC_BIT=1).)doc");
     mod.def("automatmul_generation", &amm::generation);
     mod.def("automatmul_bump_generation", &amm::bump_generation);
 
@@ -839,7 +844,7 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("fidelity") = "LoFi", nb::arg("pairs") = false, nb::arg("n_half") = 0);
     ttnn::bind_function<"automatmul_wrap_weight", "ttnn.experimental.">(
         mod,
-        R"doc(The layout of a ttnn weight read in place (DRAM WIDTH_SHARDED, or DRAM interleaved with N a multiple of 256).)doc",
+        R"doc(The layout of a ttnn weight read in place (DRAM interleaved or WIDTH_SHARDED, [N, K] with transposed=True, transposed 32x32 tiles, L1 interleaved / WIDTH / BLOCK_SHARDED, fp32, batched DRAM or L1-interleaved; README "Inputs and outputs").)doc",
         &ops::automatmul_wrap_weight, nb::arg("weight"), nb::arg("fidelity") = "HiFi2", nb::arg("transposed") = false);
     mod.def(
         "automatmul_layout_dst",
@@ -858,7 +863,7 @@ void bind_automatmul(nb::module_& mod) {
         mod,
         R"doc(y = act(a @ W), planned by the C++ planner (cost models, the clock contour, CB room from the allocator) and
         run by the C++ program factories; the plan of a call signature is cached on the weight. activation: a name or
-        "KEY:op:p0:p1:p2"; dtype: None / bfloat16 / float32; plan: None, "2D", "BANDS", "1D", "ROWS",
+        "KEY:op:p0:p1:p2"; dtype: None / bfloat16 / float32 / bfloat8_b / bfloat4_b; plan: None, "2D", "BANDS", "1D", "ROWS",
         "P<P>c<cs>k<ks>", a band count, or "gather[:P=..,cs=..,ks=..,S=..]". Inputs and outputs the kernels do not read or
         write as given are converted (one ttnn op each) or refused: SUPPORT_MATRIX.md. dtype None = the input's dtype;
         bias: act(a @ W + bias) as ttnn.linear, fused into the kernels (BANDS, GATHER, 2D, 1D; NAT), added by one ttnn
@@ -890,12 +895,12 @@ void bind_automatmul(nb::module_& mod) {
         &ops::automatmul_prepare_rs_weight, nb::arg("mesh"), nb::arg("per_die"), nb::arg("dtype"),
         nb::arg("fidelity") = "LoFi", nb::arg("cluster_axis") = nb::none());
     ttnn::bind_function<"automatmul_all_gather_matmul", "ttnn.experimental.">(
-        mod, R"doc(y_r = act(gather(x) @ W_r) on the (1, 4) ring; path: None (priced), "fused" or "split".)doc",
+        mod, R"doc(y_r = act(gather(x) @ W_r) on every group of the weight's mesh axis (QB2 (1, 4), or either axis of a Galaxy 8 x 4; ring or line); x bf16 TILE [1, 1, S, K / n], S % 32 == 0; path: None (priced), "fused" or "split".)doc",
         &ops::automatmul_all_gather_matmul, nb::arg("x"), nb::arg("w"), nb::arg("activation") = nb::none(),
         nb::arg("path") = nb::none(), nb::arg("kernel_dir") = "");
     ttnn::bind_function<"automatmul_matmul_reduce_scatter", "ttnn.experimental.">(
         mod,
-        R"doc(out_r = columns r of sum_q x_q @ W_q on the (1, 4) ring; path: None (priced), "decoupled", "fused" or "split".)doc",
+        R"doc(out_r = columns r of sum_q x_q @ W_q on every group of the weight's mesh axis (QB2 (1, 4), or either axis of a Galaxy 8 x 4); x bf16 TILE [1, 1, S, K_r], S % 32 == 0; path: None (priced), "decoupled", "fused" or "split".)doc",
         &ops::automatmul_matmul_reduce_scatter, nb::arg("x"), nb::arg("w"), nb::arg("path") = nb::none(),
         nb::arg("kernel_dir") = "");
 

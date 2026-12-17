@@ -137,14 +137,17 @@ struct Automatmul1DProgramConfig {
     // KRN7 (DESIGN.md 2.41): a DRAM output's fence: early (AMM_FENCE_EARLY: the banks written before the last subblock
     // fenced before its wait, no flush wait, one read barrier at exit) or flush-first; the planner's pick by price
     bool fence_early = false;
+    // FAB (DESIGN.md 2.41 item 4; planned under the fabric bit only): the dedicated in0 sender core one row below the
+    // box's SE corner (in0d_rd.cpp reads the activation on NoC0, in0d_mc.cpp multicasts it on NoC1)
+    bool ded = false;
 
     static constexpr auto attribute_names = std::forward_as_tuple(
         "Mt", "pcn", "ibw", "sub_h", "sub_w", "nslot0", "nslot1", "in0_amm", "corner", "place", "east_anchor",
-        "geo_gx", "geo_gy", "phys_x", "w_interleaved", "fence_early");
+        "geo_gx", "geo_gy", "phys_x", "w_interleaved", "fence_early", "ded");
     auto attribute_values() const {
         return std::forward_as_tuple(
             Mt, pcn, ibw, sub_h, sub_w, nslot0, nslot1, in0_amm, corner, place, east_anchor, geo_gx, geo_gy, phys_x,
-            w_interleaved, fence_early);
+            w_interleaved, fence_early, ded);
     }
 };
 

@@ -56,6 +56,9 @@ ttnn::experimental::prim::automatmul::Dt dt_of(tt::tt_metal::DataType d);
 ttnn::experimental::prim::automatmul::Dt odt_of(const std::optional<tt::tt_metal::DataType>& d);
 tt::tt_metal::DataType data_type_of(ttnn::experimental::prim::automatmul::Dt d);
 void bump_generation();
+// FAB (DESIGN.md 2.41 item 4): the fabric bit of a call on `d`: fabric enabled (GetFabricConfig != DISABLED) on a mesh of
+// more than one device; debug hook FABRIC_BIT=1 forces it on (offline audit, A / B on one die: the safe direction)
+bool fabric_enabled(const ttnn::MeshDevice* d);
 
 // Run a planned call: allocate the output (unless preallocated) and launch each program into it.
 Tensor launch(
