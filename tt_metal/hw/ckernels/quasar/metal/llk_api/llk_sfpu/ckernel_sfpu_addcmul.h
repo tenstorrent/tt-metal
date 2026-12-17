@@ -25,7 +25,7 @@ inline void calculate_addcmul(
     static_assert(ITERATIONS % 2 == 0, "calculate_addcmul() processes dest rows in interleaved pairs.");
 
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
-    const sfpi::vFloat value_float = Converter::as_float(value);
+    const sfpi::vFloat value_float = load_fp32_scalar(value);
 
     const std::uint32_t off_in0 = dst_index_in0 * dst_tile_size_sfpi;
     const std::uint32_t off_in1 = dst_index_in1 * dst_tile_size_sfpi;

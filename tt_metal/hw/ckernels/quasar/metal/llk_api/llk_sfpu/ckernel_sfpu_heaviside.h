@@ -35,7 +35,7 @@ inline void heaviside_init() {
  */
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_heaviside(const std::uint32_t value) {
-    const sfpi::vFloat s = Converter::as_float(value);
+    const sfpi::vFloat s = load_fp32_scalar(value);
     const sfpi::vFloat neg_zero = -0.0f;
 
 #pragma GCC unroll 8

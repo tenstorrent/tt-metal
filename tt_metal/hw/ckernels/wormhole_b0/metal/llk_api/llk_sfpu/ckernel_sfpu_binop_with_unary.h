@@ -25,7 +25,7 @@ enum {
 
 template <bool APPROXIMATION_MODE, int BINOP_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
 void calculate_binop_with_scalar(std::uint32_t param) {
-    const sfpi::vFloat parameter = Converter::as_float(param);
+    const sfpi::vFloat parameter = load_fp32_scalar(param);
     // RSUB's RNE constants bound once per face, not re-materialised on every row.
     // Unassigned unless round_to_bf16_rne, which also gates their use.
     constexpr bool round_to_bf16_rne = BINOP_MODE == RSUB && !is_fp32_dest_acc_en;

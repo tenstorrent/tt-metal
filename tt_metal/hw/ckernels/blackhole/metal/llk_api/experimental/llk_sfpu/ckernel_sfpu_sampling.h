@@ -77,10 +77,10 @@ inline void calculate_sampling_recip_scalar() {
  * Lanes at or below the bound are left untouched, so a value that is already in range keeps its
  * exact bits.
  *
- * @param param: Upper bound as a raw fp32 bit pattern (decoded by Converter::as_float).
+ * @param param: Upper bound as a raw fp32 bit pattern (decoded by load_fp32_scalar).
  */
 inline void calculate_sampling_clamp_max_scalar(const std::uint32_t param) {
-    const sfpi::vFloat max_val = ckernel::sfpu::Converter::as_float(param);
+    const sfpi::vFloat max_val = ckernel::sfpu::load_fp32_scalar(param);
     sfpi::vFloat in = sfpi::dst_reg[0];
     v_if(in > max_val) { sfpi::dst_reg[0] = max_val; }
     v_endif;
@@ -128,10 +128,10 @@ inline void calculate_sampling_binary_comp_first_column(
 /**
  * @brief Scale column 0 of DEST rows 0-15 of face 0 by a scalar, in place.
  *
- * @param param: Multiplier as a raw fp32 bit pattern (decoded by Converter::as_float).
+ * @param param: Multiplier as a raw fp32 bit pattern (decoded by load_fp32_scalar).
  */
 inline void calculate_sampling_mul_unary_scalar_first_column(const std::uint32_t param) {
-    const sfpi::vFloat parameter = ckernel::sfpu::Converter::as_float(param);
+    const sfpi::vFloat parameter = ckernel::sfpu::load_fp32_scalar(param);
 
     for (int d = 0; d < ITERATIONS_FIRST_COLUMN; d++) {
         sfpi::vFloat val = sfpi::dst_reg[0];

@@ -36,8 +36,8 @@ inline void calculate_sfpu_isclose(
     // quiet/signaling bit). One comparison classifies both special cases.
     constexpr int32_t inf_bits = 0x7F800000;
 
-    const sfpi::vFloat atol = Converter::as_float(atol_bits);
-    const sfpi::vFloat rtol = Converter::as_float(rtol_bits);
+    const sfpi::vFloat atol = load_fp32_scalar(atol_bits);
+    const sfpi::vFloat rtol = load_fp32_scalar(rtol_bits);
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {

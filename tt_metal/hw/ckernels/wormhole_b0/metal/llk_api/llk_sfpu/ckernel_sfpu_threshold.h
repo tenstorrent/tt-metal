@@ -36,13 +36,8 @@ inline void _calculate_threshold_(T threshold, T value) {
     _sfpu_row_pair_enter_();
     sfpi::vFloat v_threshold;
     sfpi::vFloat v_value;
-    if constexpr (std::is_same_v<T, float>) {
-        v_threshold = threshold;
-        v_value = value;
-    } else if constexpr (std::is_same_v<T, std::uint32_t>) {
-        v_threshold = Converter::as_float(threshold);
-        v_value = Converter::as_float(value);
-    }
+    v_threshold = load_fp32_scalar(threshold);
+    v_value = load_fp32_scalar(value);
     // Two rows per body: the second row's store carries the Dest increment (see ckernel_sfpu_row_pair.h).
     // `in <= t` is tested as d = -1 * in + t >= 0: that is the SFPMAD
     // the compiler emits for the compare, with the constant -1 as the first multiplicand. Forming both

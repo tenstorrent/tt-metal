@@ -37,7 +37,7 @@ inline void calculate_elu(uint slope) {
             return;
         }
     }
-    sfpi::vFloat alpha = Converter::as_float(slope);
+    sfpi::vFloat alpha = load_fp32_scalar(slope);
     // expm1's two top Horner coefficients, loaded once and held in LRegs for the whole loop (the three
     // Cody-Waite constants come from Prgm0/1/2, see the init above; sfpi (as of 7.93.0) never hoists a literal out
     // of a loop by itself).

@@ -174,7 +174,7 @@ sfpi_inline sfpi::vFloat softplus_bf16_eval(sfpi::vFloat t, const float beta_rec
     // softplus(t) = max(t, 0) + f(|t|)
     sp = u * q + sp;
 
-    sfpi::vFloat result = beta_reciprocal * sp;
+    sfpi::vFloat result = load_fp32_scalar(beta_reciprocal) * sp;
     // Round-to-nearest for bf16 destination (SFPSTORE defaults to truncation)
     if constexpr (!is_fp32_dest_acc_en) {
         result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
@@ -218,11 +218,11 @@ inline void softplus_init() {
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void calculate_softplus_body(const float beta, const float beta_reciprocal, const float threshold) {
     sfpi::vFloat val = sfpi::dst_reg[0];
-    sfpi::vFloat t = beta * val;
+    sfpi::vFloat t = load_fp32_scalar(beta) * val;
 
     // Everything sits under the threshold predicate: t is dead after the max()
     // swap (no copy needed) and the predicated store keeps the identity lanes.
-    v_if(t <= threshold) {
+    v_if(t <= load_fp32_scalar(threshold)) {
 #ifdef INP_FLOAT32
         // SFPSWAP orders -NaN below every finite value, so max(t, 0) and the exp
         // clamp would both return a finite result. Hand the NaN back first.
@@ -253,7 +253,7 @@ inline void calculate_softplus_body(const float beta, const float beta_reciproca
             // t >= 0: softplus(t) = t + f(t). t < 0: softplus(t) = f(|t|).
             sp = sp + residual;
 
-            sfpi::vFloat result = beta_reciprocal * sp;
+            sfpi::vFloat result = load_fp32_scalar(beta_reciprocal) * sp;
             // Round-to-nearest for bf16 destination (SFPSTORE defaults to truncation)
             if constexpr (!is_fp32_dest_acc_en) {
                 result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
@@ -358,7 +358,7 @@ sfpi_inline void softplus_body_bf16_x2(
     // its input, and the predicates below re-read it once more). beta_reciprocal is
     // materialised once and shared by both vectors.
     if constexpr (!unit_beta) {
-        sfpi::vFloat cRecip = beta_reciprocal;
+        sfpi::vFloat cRecip = load_fp32_scalar(beta_reciprocal);
         h0 = h0 * cRecip;
         h1 = h1 * cRecip;
     }
@@ -379,7 +379,7 @@ sfpi_inline void softplus_body_bf16_x2(
         r1 = sfpi::convert<sfpi::vFloat16b>(r1, sfpi::RoundMode::Nearest);
     }
     if constexpr (threshold_pred) {
-        sfpi::vFloat thr = threshold;
+        sfpi::vFloat thr = load_fp32_scalar(threshold);
         v_if(softplus_scale_bf16<unit_beta>(beta, sfpi::dst_reg[0]) <= thr) { sfpi::dst_reg[0] = r0; }
         v_endif;
         v_if(softplus_scale_bf16<unit_beta>(beta, sfpi::dst_reg[1]) <= thr) { sfpi::dst_reg[1] = r1; }
@@ -405,7 +405,7 @@ sfpi_inline void softplus_loop_bf16_x2(const float beta, const float beta_recipr
             sfpi::dst_reg += SOFTPLUS_VECTORS_PER_ITER;
         }
     } else {
-        const sfpi::vFloat beta_v = beta;
+        const sfpi::vFloat beta_v = load_fp32_scalar(beta);
         for (int d = 0; d < ITERATIONS / SOFTPLUS_VECTORS_PER_ITER; d++) {
             softplus_body_bf16_x2<is_fp32_dest_acc_en, positive_beta, false, true>(beta_v, beta_reciprocal, threshold);
             sfpi::dst_reg += SOFTPLUS_VECTORS_PER_ITER;

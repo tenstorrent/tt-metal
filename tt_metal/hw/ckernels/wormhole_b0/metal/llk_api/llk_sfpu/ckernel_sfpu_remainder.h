@@ -17,8 +17,8 @@ namespace sfpu {
 template <bool APPROXIMATION_MODE>
 inline void init_remainder(const uint value, const uint recip) {
     math::reset_counters(p_setrwc::SET_ABD_F);
-    sfpi::vConstFloatPrgm0 = Converter::as_float(value);
-    sfpi::vConstFloatPrgm1 = Converter::as_float(recip);
+    sfpi::vConstFloatPrgm0 = load_fp32_scalar(value);
+    sfpi::vConstFloatPrgm1 = load_fp32_scalar(recip);
 }
 
 // Exact unsigned remainder for operands known to be in [0, 2^31) with b < 2^11. The divisor is a

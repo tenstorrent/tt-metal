@@ -9,9 +9,11 @@
 #include "ckernel_defs.h"
 #include "llk_math_eltwise_unary_sfpu.h"
 #include "sfpi.h"
+#include "sfpu/ckernel_sfpu_converter.h"
 
 namespace ckernel::sfpu {
-sfpi_inline void load_value_param_float(uint value) { sfpi::vConstIntPrgm0 = value; }
+// vConstFloatPrgm0 and vConstIntPrgm0 are both LREG12, which the body reads as raw bits.
+sfpi_inline void load_value_param_float(uint value) { sfpi::vConstFloatPrgm0 = load_fp32_scalar(value); }
 
 template <bool IS_MAX_OP>
 sfpi_inline void calculate_unary_max_min_float_body() {

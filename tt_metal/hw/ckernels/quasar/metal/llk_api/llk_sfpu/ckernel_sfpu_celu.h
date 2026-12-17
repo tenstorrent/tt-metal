@@ -18,8 +18,8 @@ inline void celu_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_celu(std::uint32_t param0, std::uint32_t param1) {
-    sfpi::vFloat alpha = Converter::as_float(param0);
-    sfpi::vFloat alpha_recip = Converter::as_float(param1);
+    sfpi::vFloat alpha = load_fp32_scalar(param0);
+    sfpi::vFloat alpha_recip = load_fp32_scalar(param1);
 // unroll 2: with expm1_cw_clamped inlined the loop body is large enough that
 // partial unroll outperforms both full (unroll 8) and no-unroll (~0.8us on WH)
 #pragma GCC unroll 2

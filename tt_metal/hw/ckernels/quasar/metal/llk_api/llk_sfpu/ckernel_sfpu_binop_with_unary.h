@@ -9,6 +9,7 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_conversions.h"
+#include "ckernel_sfpu_converter.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
@@ -33,7 +34,7 @@ enum {
  */
 template <bool APPROXIMATION_MODE, int BINOP_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
 void calculate_binop_with_scalar(std::uint32_t param) {
-    const sfpi::vFloat parameter = __builtin_bit_cast(float, param);
+    const sfpi::vFloat parameter = load_fp32_scalar(param);
     // SFPSTORE truncates to bf16 and logit's log amplifies that, so RSUB rounds to nearest even as torch does.
     constexpr bool round_to_bf16_rne = BINOP_MODE == RSUB && !is_fp32_dest_acc_en;
     for (int d = 0; d < ITERATIONS; d++) {

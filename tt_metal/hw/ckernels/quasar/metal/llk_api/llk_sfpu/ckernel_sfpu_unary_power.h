@@ -346,7 +346,7 @@ template <int ITERATIONS>
 inline void _sfpu_unary_power_bf16_(const uint32_t exponent) {
     // Convert exponent to float
     const float pow_scalar = Converter::as_float(exponent);
-    const sfpi::vFloat pow = pow_scalar;
+    const sfpi::vFloat pow = load_fp32_scalar(pow_scalar);
 
     if (pow_scalar >= 0.0f) {
 #pragma GCC unroll 8
@@ -369,7 +369,7 @@ template <int ITERATIONS>
 inline void _sfpu_unary_power_fp32_(const uint32_t exponent) {
     // Convert exponent to float
     const float pow_scalar = Converter::as_float(exponent);
-    const sfpi::vFloat pow = pow_scalar;
+    const sfpi::vFloat pow = load_fp32_scalar(pow_scalar);
 
     if (pow_scalar >= 0.0f) {
 #pragma GCC unroll 8

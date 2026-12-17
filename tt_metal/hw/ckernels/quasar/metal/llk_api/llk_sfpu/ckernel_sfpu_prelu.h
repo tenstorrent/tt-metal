@@ -19,7 +19,7 @@ inline void prelu_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_prelu(const uint value) {
     // SFPU microcode
-    vFloat init = Converter::as_float(value);
+    vFloat init = load_fp32_scalar(value);
 
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d++) {

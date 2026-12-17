@@ -90,16 +90,16 @@ sfpi_inline sfpi::vFloat softplus_bf16_eval(sfpi::vFloat t, const float beta_rec
     sfpi::vFloat q = u * h + 1.0f;
     sp = u * q + sp;
     // SFPSTORE defaults to truncation.
-    return sfpi::convert<sfpi::vFloat16b>(beta_reciprocal * sp, sfpi::RoundMode::Nearest);
+    return sfpi::convert<sfpi::vFloat16b>(load_fp32_scalar(beta_reciprocal) * sp, sfpi::RoundMode::Nearest);
 }
 
 template <bool is_fp32_dest_acc_en>
 sfpi_inline void _calculate_softplus_body_(const float beta, const float beta_reciprocal, const float threshold) {
     sfpi::vFloat val = sfpi::dst_reg[0];
-    sfpi::vFloat t = beta * val;
+    sfpi::vFloat t = load_fp32_scalar(beta) * val;
 
     // `t <= threshold` relies on vConstNeg1/LREG11 == -1.0 (re-established per launch by _init_sfpu_config_reg_).
-    v_if(t <= threshold) {
+    v_if(t <= load_fp32_scalar(threshold)) {
         if constexpr (is_fp32_dest_acc_en) {
             sfpi::vFloat a = sfpi::setsgn(t, 0);
             sfpi::vFloat residual = PolynomialEvaluator::eval(
@@ -122,7 +122,7 @@ sfpi_inline void _calculate_softplus_body_(const float beta, const float beta_re
             v_endif;
 
             t = sfpi::max(t, 0.0f);
-            sfpi::dst_reg[0] = beta_reciprocal * (t + residual);
+            sfpi::dst_reg[0] = load_fp32_scalar(beta_reciprocal) * (t + residual);
         } else {
             // Tail-preserving bf16 path. Rounding to bf16 is inside the helper.
             sfpi::dst_reg[0] = softplus_bf16_eval(t, beta_reciprocal);
