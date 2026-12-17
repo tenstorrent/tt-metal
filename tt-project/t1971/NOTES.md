@@ -1144,7 +1144,7 @@ one job of about 426 s on yyz2-c21u08, behind j20 and the jobs of tasks 2010, 20
 - A chain's exit: 7 = tries used up (start it again with more tries), 75 = nothing sent (room or a hold; start again
   when the pre-check passes), 6 = a job failed (quote its first error line and last 20 log lines, fix, restage).
 
-## State, run 8173 (17:13 PST 12-16, read from the clock): rows made on the box, new chain
+## State, run 8173 (17:12 PST 12-16, read from the clock): rows made on the box, new chain
 
 Update of 17:02 PST taken (the copy back of about 300 MB took 15-20 min a job):
 - `boxsound1971.py` (staged with `pic1971.py` in the lane's `t1971/job/`) makes a sound job's rows on the box's host
