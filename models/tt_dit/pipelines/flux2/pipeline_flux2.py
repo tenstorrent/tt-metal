@@ -29,7 +29,7 @@ from ...utils import cache
 from ...utils.padding import PaddingConfig
 from ...utils.tensor import fast_device_to_host, float_to_uint8, from_torch, to_torch
 from ...utils.tracing import StateTensor, Tracer
-from ..pipeline_api import PipelineAPIMixin
+from ..pipeline_api import PipelineAPIMixin, base_device_params, finish_device_params, lookup_preset
 from .prompt_encoder import PromptEncoder
 
 if TYPE_CHECKING:
@@ -99,9 +99,6 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
 
 # The VAE's conv2d needs L1_SMALL buffers.
 _L1_SMALL_SIZE = 65536
-# Klein with its default resolutions, with and without a reference image: one denoising trace per size and reference,
-# plus the VAE traces. They take 42.2 MB on BH 2x2.
-_EVERY_SIZE_TRACE_REGION_SIZE = 50_000_000
 
 
 class Flux2TransformerState:
@@ -133,22 +130,14 @@ class _DenoiseState:
 
 class Flux2Pipeline(PipelineAPIMixin):
     @classmethod
-    def get_device_params(cls, mesh_shape: tuple[int, ...], *, trace_every_size: bool = False, **variant) -> dict:
-        """The fabric of the mesh's preset (this architecture's, else the other's), and L1_SMALL for the VAE; with
-        ``trace_every_size``, a trace region for every default size with and without a reference image."""
-        shape = tuple(mesh_shape)
-        own, other = (_PRESETS_BH, _PRESETS_WH) if ttnn.device.is_blackhole() else (_PRESETS_WH, _PRESETS_BH)
-        preset = own.get(shape) or other.get(shape)
-        if preset is None:
-            known = ", ".join(map(str, sorted({*_PRESETS_BH, *_PRESETS_WH})))
-            msg = f"no FLUX.2 preset for mesh shape {shape}; known: {known}"
-            raise ValueError(msg)
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """The fabric of the mesh's preset and L1_SMALL for the VAE."""
+        preset = lookup_preset(mesh_shape, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="FLUX.2")
+        params = base_device_params()
         ring = preset["topology"] == ttnn.Topology.Ring
-        fabric_config = ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D
-        params = {"fabric_config": fabric_config, "l1_small_size": _L1_SMALL_SIZE}
-        if trace_every_size:
-            params["trace_region_size"] = _EVERY_SIZE_TRACE_REGION_SIZE
-        return params
+        params["fabric_config"] = ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D
+        params["l1_small_size"] = _L1_SMALL_SIZE
+        return finish_device_params(params, overrides)
 
     def __init__(
         self,

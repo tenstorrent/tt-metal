@@ -10,8 +10,10 @@ dicts here, built on the fabric/topology base dicts in ``models/tt_dit/utils/tes
 L1_SMALL region for the VAE conv2d and a trace region for the transformer denoising loop.
 """
 
+import ttnn
+
 from ....pipelines.flux2.pipeline_flux2 import Flux2Pipeline
-from ....utils.test import REQ_EXACT, line_params_8k, line_params_req_exact_devices, ring_params_8k
+from ....utils.test import REQ_EXACT, create_fabric_router_config, line_params_req_exact_devices, ring_params_8k
 
 # The Flux2 VAE uses conv2d, which needs L1_SMALL buffers on every mesh.
 L1_SMALL_SIZE = 65536
@@ -44,13 +46,17 @@ single_device_params_flux2 = {"l1_small_size": L1_SMALL_SIZE}
 # line_params_req_exact_devices; aliased here so all Flux2 device params have one home.
 prompt_encoder_params_flux2 = line_params_req_exact_devices
 
-FLUX2_1X8 = {**Flux2Pipeline.get_device_params((1, 8)), **REQ_EXACT}
-FLUX2_2X2 = {**Flux2Pipeline.get_device_params((2, 2)), **REQ_EXACT}
-FLUX2_2X4 = {**Flux2Pipeline.get_device_params((2, 4)), **REQ_EXACT}
-FLUX2_4X8 = {**Flux2Pipeline.get_device_params((4, 8)), **REQ_EXACT}
-FLUX2_4X8_LINE_8K = {**FLUX2_4X8, **line_params_8k}  # the Galaxy performance rows send 8 KB packets
-FLUX2_4X8_RING_8K = {**FLUX2_4X8, **ring_params_8k}
-# test_pipeline_sizes_and_editing traces every default size, with and without a reference image.
-FLUX2_2X2_SIZES = {**Flux2Pipeline.get_device_params((2, 2), trace_every_size=True), **REQ_EXACT}
-FLUX2_2X4_SIZES = {**Flux2Pipeline.get_device_params((2, 4), trace_every_size=True), **REQ_EXACT}
-FLUX2_4X8_SIZES = {**Flux2Pipeline.get_device_params((4, 8), trace_every_size=True), **REQ_EXACT}
+FLUX2_1X8 = Flux2Pipeline.get_device_params((1, 8), **REQ_EXACT)
+FLUX2_2X2 = Flux2Pipeline.get_device_params((2, 2), **REQ_EXACT)
+FLUX2_2X4 = Flux2Pipeline.get_device_params((2, 4), **REQ_EXACT)
+FLUX2_4X8 = Flux2Pipeline.get_device_params((4, 8), **REQ_EXACT)
+# The Galaxy performance rows send 8 KB packets, on a line or a ring.
+ROUTER_8K = create_fabric_router_config()
+FLUX2_4X8_LINE_8K = Flux2Pipeline.get_device_params((4, 8), fabric_router_config=ROUTER_8K, **REQ_EXACT)
+FLUX2_4X8_RING_8K = Flux2Pipeline.get_device_params(
+    (4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D_RING, fabric_router_config=ROUTER_8K, **REQ_EXACT
+)
+# test_pipeline_sizes_and_editing traces every default size, with and without a reference image (42.2 MB on BH 2x2).
+FLUX2_2X2_SIZES = Flux2Pipeline.get_device_params((2, 2), trace_region_size=50_000_000, **REQ_EXACT)
+FLUX2_2X4_SIZES = Flux2Pipeline.get_device_params((2, 4), trace_region_size=50_000_000, **REQ_EXACT)
+FLUX2_4X8_SIZES = Flux2Pipeline.get_device_params((4, 8), trace_region_size=50_000_000, **REQ_EXACT)
