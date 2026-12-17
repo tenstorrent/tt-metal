@@ -125,9 +125,7 @@ def test_rfft_vs_spl_inner(device, N, B):
     ttnn.synchronize_device(device)
     t0 = time.perf_counter()
     for _ in range(n_iter):
-        ttnn._ttnn.operations.experimental.fft.prim.fft(
-            tr, False, ti, "precise", True
-        )
+        ttnn._ttnn.operations.experimental.fft.prim.fft(tr, False, ti, "precise", True)
     ttnn.synchronize_device(device)
     spl_us = (time.perf_counter() - t0) / n_iter * 1e6
 
