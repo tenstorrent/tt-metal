@@ -159,7 +159,24 @@ class DGenRolloutBatchSource(RolloutBatchSource):
         self._request_timeout_s = float(request_timeout_s)
         self._weight_version: int = 0
         self._pushed_once: bool = False
+        self._next_batch_idx: int = 0
         self.sync_history: List[DGenSyncStats] = []
+
+    def get_state_dict(self) -> Dict[str, Any]:
+        return {
+            "next_batch_idx": int(self._next_batch_idx),
+            "weight_version": int(self._weight_version),
+        }
+
+    def set_state_dict(self, state: Dict[str, Any]) -> None:
+        idx = int(state["next_batch_idx"])
+        total_batches = len(self._prompts) // self._batch_prompts
+        if not (0 <= idx <= total_batches):
+            raise ValueError(f"DGenRolloutBatchSource: next_batch_idx {idx} out of range [0, {total_batches}]")
+        self._next_batch_idx = idx
+        self._weight_version = int(state.get("weight_version", 0))
+        # Always push restored weights to a fresh remote rollout worker on resume.
+        self._pushed_once = False
 
     def _generate_one(self, prompt_ids: List[int]) -> Tuple[List[int], List[float], int, Optional[List[float]]]:
         if self.agent_orchestrator_url is not None:
@@ -235,7 +252,9 @@ class DGenRolloutBatchSource(RolloutBatchSource):
 
     def __iter__(self) -> Iterator[ScoredRolloutBatch]:
         n = self._batch_prompts
-        for start in range(0, len(self._prompts), n):
+        total_batches = len(self._prompts) // n
+        for batch_idx in range(self._next_batch_idx, total_batches):
+            start = batch_idx * n
             prompts = [list(p) for p in self._prompts[start : start + n]]
             extra = {k: list(col[start : start + n]) for k, col in self._extra_columns.items()}
             t0 = time.perf_counter()
@@ -247,6 +266,7 @@ class DGenRolloutBatchSource(RolloutBatchSource):
                 num_generations=self._num_generations,
                 max_completion_length=self._max_completion_length,
             )
+            self._next_batch_idx = batch_idx + 1
             yield score_rollout(
                 rollout,
                 prompts,
@@ -262,7 +282,7 @@ class DGenRolloutBatchSource(RolloutBatchSource):
             return 0.0
 
         t_all = time.perf_counter()
-        next_version = 0 if not self._pushed_once else self._weight_version + 1
+        next_version = int(step) if not self._pushed_once else self._weight_version + 1
 
         # 1. Pause active episodes (if multi-turn) & pause generation on rollout worker
         t0 = time.perf_counter()
