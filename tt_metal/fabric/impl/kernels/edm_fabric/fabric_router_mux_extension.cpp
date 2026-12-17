@@ -27,8 +27,7 @@ constexpr size_t NUM_FULL_SIZE_CHANNELS_ITERS = get_compile_time_arg_val(6);
 constexpr size_t NUM_ITERS_BETWEEN_TEARDOWN_CHECKS = get_compile_time_arg_val(7);
 constexpr ProgrammableCoreType CORE_TYPE = static_cast<ProgrammableCoreType>(get_compile_time_arg_val(8));
 constexpr bool wait_for_fabric_endpoint = get_compile_time_arg_val(9) == 1;
-constexpr uint32_t NUM_DOWNSTREAM_MUX_CONNECTIONS = get_compile_time_arg_val(10);
-constexpr uint32_t NUM_CHANNEL_TYPES = get_compile_time_arg_val(11);
+constexpr uint32_t NUM_CHANNEL_TYPES = get_compile_time_arg_val(10);
 
 static_assert(NUM_EDM_BUFFERS < 256, "NUM_EDM_BUFFERS too big, maybe CT args are misconfigured");
 static_assert(
@@ -38,8 +37,8 @@ static_assert(
     "NUM_ITERS_BETWEEN_TEARDOWN_CHECKS too big, maybe CT args are misconfigured");
 
 // ========== Per-channel-type arrays (7 arrays × NUM_CHANNEL_TYPES entries) ==========
-// Legacy MUX mode has 2 channel types: WORKER_CHANNEL and ROUTER_CHANNEL
-constexpr uint32_t NUM_CHANNELS_ARRAY_START_IDX = 12;
+// 2 channel types: WORKER_CHANNEL and ROUTER_CHANNEL
+constexpr uint32_t NUM_CHANNELS_ARRAY_START_IDX = 11;
 constexpr uint32_t NUM_BUFFERS_ARRAY_START_IDX = NUM_CHANNELS_ARRAY_START_IDX + NUM_CHANNEL_TYPES;
 constexpr uint32_t BUFFER_SIZE_ARRAY_START_IDX = NUM_BUFFERS_ARRAY_START_IDX + NUM_CHANNEL_TYPES;
 constexpr uint32_t CONNECTION_INFO_BASE_ADDR_ARRAY_START_IDX = BUFFER_SIZE_ARRAY_START_IDX + NUM_CHANNEL_TYPES;
@@ -51,7 +50,7 @@ constexpr uint32_t CHANNEL_BUFFER_BASE_ADDR_ARRAY_START_IDX =
     FLOW_CONTROL_BASE_ADDR_ARRAY_START_IDX + NUM_CHANNEL_TYPES;
 
 // ========== Extract per-channel-type configuration ==========
-// In Legacy MUX mode, we have 2 channel types:
+// 2 channel types:
 // [0] = WORKER_CHANNEL
 // [1] = ROUTER_CHANNEL
 constexpr std::array<uint32_t, NUM_CHANNEL_TYPES> num_channels_per_type =
@@ -69,20 +68,16 @@ constexpr std::array<size_t, NUM_CHANNEL_TYPES> flow_control_base_addrs =
 constexpr std::array<size_t, NUM_CHANNEL_TYPES> channel_buffer_base_addrs =
     fill_array_with_next_n_args<size_t, CHANNEL_BUFFER_BASE_ADDR_ARRAY_START_IDX, NUM_CHANNEL_TYPES>();
 
-// ========== Downstream mux connection arrays (11 arrays from MuxConfig) ==========
-// Note: Legacy MUX mode has NUM_DOWNSTREAM_MUX_CONNECTIONS = 0, so these arrays are empty
-constexpr uint32_t DOWNSTREAM_MUX_ARRAYS_START_IDX = CHANNEL_BUFFER_BASE_ADDR_ARRAY_START_IDX + NUM_CHANNEL_TYPES;
-
 // A channel is a "traffic injection channel" if it is a sender channel that is adding *new*
 // traffic to this dimension/ring. Examples include channels service worker traffic and
 // sender channels that receive traffic from a "turn" (e.g. an EAST channel receiving traffic from NORTH)
 // This attribute is necessary to support bubble flow control.
-constexpr uint32_t BUBBLE_FLOW_CONTROL_START_IDX = DOWNSTREAM_MUX_ARRAYS_START_IDX + (NUM_DOWNSTREAM_MUX_CONNECTIONS * 11);
+constexpr uint32_t BUBBLE_FLOW_CONTROL_START_IDX = CHANNEL_BUFFER_BASE_ADDR_ARRAY_START_IDX + NUM_CHANNEL_TYPES;
 constexpr bool enable_bubble_flow_control = get_compile_time_arg_val(BUBBLE_FLOW_CONTROL_START_IDX) != 0;
 constexpr size_t BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS = 2;
 
 // ========== Builder-added args (from MuxBuilder::get_compile_time_args) ==========
-// Upstream routers and sync address follow after downstream mux arrays
+// Upstream routers and sync address follow the bubble flow control flag
 constexpr size_t NUM_UPSTREAM_ROUTERS_IDX = BUBBLE_FLOW_CONTROL_START_IDX + 1;
 constexpr size_t num_upstream_routers = get_compile_time_arg_val(NUM_UPSTREAM_ROUTERS_IDX);
 constexpr size_t fabric_router_sync_address = get_compile_time_arg_val(NUM_UPSTREAM_ROUTERS_IDX + 1);
@@ -92,7 +87,6 @@ constexpr size_t CHANNEL_STREAM_IDS_START_IDX = NUM_UPSTREAM_ROUTERS_IDX + 2;
 constexpr size_t NOC_ALIGN_PADDING_BYTES = 12;
 
 // ========== Channel type indices (must match ChannelTypes enum order in host) ==========
-// In Legacy MUX mode:
 constexpr uint32_t WORKER_CHANNEL_TYPE_IDX = 0;  // WORKER_CHANNEL
 constexpr uint32_t ROUTER_CHANNEL_TYPE_IDX = 1;  // ROUTER_CHANNEL
 

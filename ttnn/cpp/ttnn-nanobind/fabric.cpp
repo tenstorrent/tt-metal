@@ -18,6 +18,7 @@
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <internal/fabric.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
+#include "ttnn-nanobind/deprecation.hpp"
 
 namespace ttnn::fabric {
 
@@ -99,22 +100,29 @@ void bind_fabric_api(nb::module_& mod) {
         .value("RELAXED_INIT", tt::tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE)
         .value("DYNAMIC_RECONFIG", tt::tt_fabric::FabricReliabilityMode::DYNAMIC_RECONFIGURATION_SETUP_MODE);
 
-    // custom mapping here for interface stability
+    // custom mapping here for interface stability. Deprecated: ttnn.FabricTensixConfig warns on access
+    // (ttnn/__init__.py).
     nb::enum_<tt::tt_fabric::FabricTensixConfig>(mod, "FabricTensixConfig", R"(
         Specifies the fabric tensix configuration mode for mux functionality. Enabling a FabricTensixConfig will result in fabric permanently reserving additional worker cores for the duration of the workload.
         Values:
             DISABLED: Fabric tensix mux functionality is disabled (default).
             MUX: Enable fabric tensix mux mode for worker → mux → fabric router routing.
+
+        .. deprecated:: 0.85
+           The fabric's Tensix extension is going away. Call ttnn.set_fabric_config without fabric_tensix_config.
         )")
         .value("DISABLED", tt::tt_fabric::FabricTensixConfig::DISABLED)
         .value("MUX", tt::tt_fabric::FabricTensixConfig::MUX);
 
-    // custom mapping here for interface stability
+    // custom mapping here for interface stability. Deprecated: ttnn.FabricUDMMode warns on access (ttnn/__init__.py).
     nb::enum_<tt::tt_fabric::FabricUDMMode>(mod, "FabricUDMMode", R"(
-        Specifies the Unified Datamovement mode for configuring fabric with different parameters.
+        Unified Datamovement mode has been removed; only DISABLED is accepted.
         Values:
             DISABLED: UDM mode is disabled (default).
-            ENABLED: UDM mode is enabled.
+            ENABLED: Removed; rejected.
+
+        .. deprecated:: 0.85
+           Unified Datamovement mode has been removed. Call ttnn.set_fabric_config without fabric_udm_mode.
         )")
         .value("DISABLED", tt::tt_fabric::FabricUDMMode::DISABLED)
         .value("ENABLED", tt::tt_fabric::FabricUDMMode::ENABLED);
@@ -145,14 +153,57 @@ void bind_fabric_api(nb::module_& mod) {
 
     mod.def(
         "set_fabric_config",
-        &tt::tt_fabric::SetFabricConfig,
+        nb::overload_cast<
+            tt::tt_fabric::FabricConfig,
+            tt::tt_fabric::FabricReliabilityMode,
+            std::optional<uint8_t>,
+            tt::tt_fabric::FabricManagerMode,
+            tt::tt_fabric::FabricRouterConfig>(&tt::tt_fabric::SetFabricConfig),
+        nb::arg("config"),
+        nb::arg("reliability_mode") = nb::cast(tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE),
+        nb::arg("num_planes") = nb::none(),
+        nb::arg("fabric_manager_mode") = nb::cast(tt::tt_fabric::FabricManagerMode::DEFAULT),
+        nb::arg("router_config") = nb::cast(tt::tt_fabric::FabricRouterConfig{}));
+
+    // Deprecated overload: the old signature, with fabric_tensix_config and fabric_udm_mode in their old positions.
+    // nanobind tries it only when the overload above doesn't match: a FabricTensixConfig in the fourth position, or
+    // either argument by keyword. FabricTensixConfig.MUX keeps working; FabricUDMMode.ENABLED fails.
+    mod.def(
+        "set_fabric_config",
+        [](tt::tt_fabric::FabricConfig config,
+           tt::tt_fabric::FabricReliabilityMode reliability_mode,
+           std::optional<uint8_t> num_planes,
+           tt::tt_fabric::FabricTensixConfig fabric_tensix_config,
+           tt::tt_fabric::FabricUDMMode fabric_udm_mode,
+           tt::tt_fabric::FabricManagerMode fabric_manager_mode,
+           tt::tt_fabric::FabricRouterConfig router_config) {
+            ttnn::warn_deprecated(
+                "the fabric_tensix_config and fabric_udm_mode arguments of ttnn.set_fabric_config",
+                "a call without them");
+            tt::tt_fabric::SetFabricConfig(
+                config,
+                reliability_mode,
+                num_planes,
+                fabric_tensix_config,
+                fabric_udm_mode,
+                fabric_manager_mode,
+                router_config);
+        },
         nb::arg("config"),
         nb::arg("reliability_mode") = nb::cast(tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE),
         nb::arg("num_planes") = nb::none(),
         nb::arg("fabric_tensix_config") = nb::cast(tt::tt_fabric::FabricTensixConfig::DISABLED),
         nb::arg("fabric_udm_mode") = nb::cast(tt::tt_fabric::FabricUDMMode::DISABLED),
         nb::arg("fabric_manager_mode") = nb::cast(tt::tt_fabric::FabricManagerMode::DEFAULT),
-        nb::arg("router_config") = nb::cast(tt::tt_fabric::FabricRouterConfig{}));
+        nb::arg("router_config") = nb::cast(tt::tt_fabric::FabricRouterConfig{}),
+        R"doc(
+        Deprecated overload of set_fabric_config with the fabric_tensix_config and fabric_udm_mode arguments.
+        FabricTensixConfig.MUX still enables the fabric's Tensix mux; FabricUDMMode.ENABLED fails (UDM mode has been
+        removed).
+
+        .. deprecated:: 0.85
+           Call ttnn.set_fabric_config without fabric_tensix_config and fabric_udm_mode.
+        )doc");
 
     mod.def(
         "get_fabric_config",

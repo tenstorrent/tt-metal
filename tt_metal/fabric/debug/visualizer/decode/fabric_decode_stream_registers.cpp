@@ -126,8 +126,7 @@ StreamCount decode_stream_count(
             break;
         case StreamRole::SENDER_PKTS_ACKED:
         case StreamRole::SENDER_PKTS_COMPLETED:
-        case StreamRole::VC2_RECEIVER_FREE_SLOTS:
-        case StreamRole::TENSIX_RELAY_FREE_SLOTS: break;
+        case StreamRole::VC2_RECEIVER_FREE_SLOTS: break;
     }
     return StreamCount{
         .raw = raw,

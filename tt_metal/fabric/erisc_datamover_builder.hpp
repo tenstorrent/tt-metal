@@ -219,9 +219,8 @@ struct FabricEriscDatamoverConfig {
     size_t sender_channels_bookkeeping_start = 0;
     size_t sender_channels_bookkeeping_end = 0;
 
-    // ----------- Local Tensix Relay Connection (UDM mode only)
-    // Connection buffer index for the local tensix relay interface
-    size_t tensix_relay_connection_buffer_index_id = 0;
+    // The teardown word of a relaying inter-domain router's connection into its relay target
+    size_t inter_domain_relay_teardown_word_address = 0;
 
     size_t datapath_usage_l1_address = 0;
     size_t datapath_usage_buffer_size = 0;
@@ -416,7 +415,7 @@ public:
     //
     // Where:
     //   - Max NoC packet size: Wormhole = 8192 bytes, Blackhole = 16384 bytes
-    //   - Max packet header size: 144 bytes (UDMHybridMeshPacketHeader)
+    //   - Max packet header size: 144 bytes (PACKET_HEADER_MAX_SIZE, the L1 reservation)
     //   - Tile size (Bfp8_b): 1088 bytes
     //
     // Payload is rounded down to tile boundaries for efficient tile-aligned transfers.
@@ -632,8 +631,6 @@ public:
     bool wait_for_host_signal = false;
     bool has_tensix_extension = false;
     uint32_t num_downstream_tensix_connections = 0;
-    bool udm_mode = false;                        // UDM mode: router connects to local tensix relay
-    uint32_t local_tensix_relay_num_buffers = 0;  // Number of buffers in the local relay channel
 
 private:
     // The number of sender channels this router has on a VC (its actual counts, else the config's).

@@ -178,14 +178,13 @@ TEST(ManifestRouterArgs, PaddingIsClaimedWithoutReading) {
 }
 
 // The compile-time args that size the runtime-arg walk: `max_sender_channels` sender channels' worth of semaphores,
-// `downstreams_vc0` downstreams on VC0 and one on each other VC, VC1's block when `has_vc1`, VC2's when `vc2_forwards`,
-// and the relay block when `udm_mode`.
+// `downstreams_vc0` downstreams on VC0 and one on each other VC, VC1's block when `has_vc1` and VC2's when
+// `vc2_forwards`.
 struct RuntimeArgShape {
     uint32_t max_sender_channels = 2;
     uint32_t downstreams_vc0 = 1;
     bool has_vc1 = false;
     bool vc2_forwards = false;
-    bool udm_mode = false;
     RouterRoles roles{};
 };
 
@@ -197,7 +196,6 @@ KernelInputs make_runtime_args_inputs(RuntimeArgShape shape, std::vector<uint32_
         {"NUM_DOWNSTREAM_SENDERS_VC0", shape.downstreams_vc0},
         {"NUM_DOWNSTREAM_SENDERS_VC1", 1},
         {"ACTUAL_VC1_SENDER_CHANNELS", shape.has_vc1 ? 1 : 0},
-        {"UDM_MODE", shape.udm_mode ? 1 : 0},
     };
     for (uint32_t i = 0; i < shape.max_sender_channels; ++i) {
         named_args.emplace(fmt::format("IS_SENDER_CHANNEL_{}_SERVICED", i), (i == 0 && shape.roles.sender) ? 1u : 0u);
@@ -245,7 +243,6 @@ TEST(ManifestRuntimeArgs, FormatsEachWalkLabel) {
     EXPECT_EQ(
         format_runtime_arg_label(RouterRuntimeArg::TEARDOWN_SEMAPHORE, 1, 2),
         "VC1_DOWNSTREAM_EDGE_2_TEARDOWN_SEMAPHORE_ID");
-    EXPECT_EQ(format_runtime_arg_label(RouterRuntimeArg::RELAY_TEARDOWN_WORD, 0, 0), "RELAY_TEARDOWN_WORD");
 }
 
 // Each value is labelled by the part it belongs to: a sender channel's by its index, a downstream word and a teardown
@@ -348,30 +345,6 @@ TEST(ManifestRuntimeArgs, MarksTeardownSlotsNoEdgeTakesAsPadding) {
     EXPECT_EQ(args.read_runtime_arg(0, "VC0_DOWNSTREAM_EDGE_1_TEARDOWN_SEMAPHORE_ID"), 30);
 }
 
-// In UDM mode the relay block ends the words: its present flag, then the relay's 7 words only when it is set.
-TEST(ManifestRuntimeArgs, LabelsTheRelayBlockByItsPresentFlag) {
-    const auto base = concatenate({{10, 11}, {20, 21}, make_downstream_block(1, 100), {30, 31}});
-
-    const std::vector<KernelInputs> absent = {make_runtime_args_inputs({.udm_mode = true}, concatenate({base, {0}}))};
-    RouterArgs absent_args(absent);
-    const auto absent_labelled = parse_runtime_args(absent_args, 0);
-    ASSERT_FALSE(absent_labelled.words.empty());
-    EXPECT_EQ(absent_labelled.words.back(), LabelledWord("RELAY_PRESENT", 0));
-
-    const std::vector<KernelInputs> present = {
-        make_runtime_args_inputs({.udm_mode = true}, concatenate({base, {1, 40, 41, 42, 43, 44, 45, 46}}))};
-    RouterArgs present_args(present);
-    label_erisc0(present_args);
-    EXPECT_EQ(present_args.read_runtime_arg(0, "RELAY_BUFFER_BASE"), 40);
-    EXPECT_EQ(present_args.read_runtime_arg(0, "RELAY_TEARDOWN_WORD"), 46);
-
-    // A present flag with the relay's words left out runs the words out.
-    const std::vector<KernelInputs> truncated = {
-        make_runtime_args_inputs({.udm_mode = true}, concatenate({base, {1}}))};
-    RouterArgs truncated_args(truncated);
-    EXPECT_THROW(parse_runtime_args(truncated_args, 0), std::exception);
-}
-
 // The kernel reads VC1's block only with VC1 sender channels, so a host that packs it anyway leaves words over, and one
 // that leaves it out runs the words out.
 TEST(ManifestRuntimeArgs, FailsWhenTheHostAndTheKernelDisagreeOnTheLayout) {
@@ -410,7 +383,7 @@ TEST(ManifestRuntimeArgs, UnreadWordsFail) {
     EXPECT_THROW(unlabelled.fail_on_unclaimed(), std::exception);
 
     RouterArgs args(kernel_inputs_by_erisc);
-    // Labelling reads the walk's counts, UDM_MODE among them. Teardown slot 1, VC1's with no VC1 block, is padding.
+    // Labelling reads the walk's counts. Teardown slot 1, VC1's with no VC1 block, is padding.
     label_erisc0(args);
     for (const char* label :
          {"SENDER_CH_0_CONNECTION_SEMAPHORE_ID",
@@ -455,8 +428,7 @@ TEST(ManifestRuntimeArgs, LabelsOnlyEachRolesBlocks) {
     // Receiver-only ERISC: downstream blocks and teardown semaphores only, no sender semaphores.
     {
         const std::vector<KernelInputs> inputs = {make_runtime_args_inputs(
-            {.roles = {.sender = false, .receiver = true}},
-            concatenate({make_downstream_block(1, 100), {30, 31}}))};
+            {.roles = {.sender = false, .receiver = true}}, concatenate({make_downstream_block(1, 100), {30, 31}}))};
         RouterArgs args(inputs);
         const LabelledRuntimeArgs labelled = parse_runtime_args(args, 0);
         EXPECT_FALSE(labelled.roles.sender);

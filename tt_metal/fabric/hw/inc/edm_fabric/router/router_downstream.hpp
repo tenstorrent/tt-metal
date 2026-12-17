@@ -17,8 +17,7 @@
 // downstream; its entry is its index in the host's compact order, which the tables keep (downstream_entry maps a name
 // to its entry); its dense index is its index among the entries the runtime args list.
 //
-// UDM: packets for this chip go to the fabric's relay, a Tensix kernel that does their NoC work on this chip; to the
-// receiver it is one more downstream (Relay). How forwards use their command buffers: "Forward command buffers" below.
+// How forwards use their command buffers: "Forward command buffers" below.
 
 #include "hostdevcommon/fabric_router_runtime_args.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/adapters/fabric_adapter_utils.hpp"
@@ -389,39 +388,6 @@ using ForwardCommands = std::conditional_t<
     StatelessForwards<VC>,
     std::conditional_t<DownstreamTraits<VC>::one_destination, FullPresetForwards<VC>, PartialPresetForwards<VC>>>;
 
-// UDM's relay: a ring of LOCAL_RELAY_NUM_BUFFERS slots in the relay's L1 that takes the whole packet, and a free-slots
-// register the relay increments as it frees slots, of which this router keeps a local copy. Its forwards are stateless,
-// on its VC's forward command buffer.
-struct Relay {
-    static constexpr size_t vc = 0;  // UDM routers have VC0 only
-    static constexpr uint32_t num_slots = LOCAL_RELAY_NUM_BUFFERS;
-    static constexpr uint32_t last_slot_offset = (num_slots - 1) * channel_buffer_size;
-    static constexpr uint32_t local_credit_stream = tensix_relay_local_free_slots_stream_id;
-
-    DownstreamLink link;  // set at init
-    DownstreamSenderChannelProgress progress;
-
-    // The relay has a free slot. Its known count is tested first; its local credit register is re-read only when that
-    // is used up.
-    FORCE_INLINE bool admit() {
-        if (progress.free_slots == 0) {
-            progress.free_slots = read_stream_count<local_credit_stream>();
-        }
-        return progress.free_slots != 0;
-    }
-
-    // The whole packet into the relay's next slot, tagged with `trid` (the slot's completion waits for it), then its
-    // credits.
-    FORCE_INLINE void forward(uint32_t src_addr, uint32_t size_bytes, uint8_t trid) {
-        using Traits = DownstreamTraits<vc>;
-        const uint32_t dst = progress.next_slot_addr;
-        forward_stateless<Traits::noc, Traits::data_cmd_buf>(link, dst, src_addr, size_bytes, trid);
-        progress.next_slot_addr = slot_after(dst, link.first_slot_addr, last_slot_offset);
-        progress.free_slots--;
-        increment_local_update_ptr_val<local_credit_stream>(-1);
-    }
-};
-
 // The downstream connections of one VC as the receiver loop uses them: each downstream sender channel's progress, and
 // the links set at init. Holding the links by value puts a forward's slot bounds at a fixed offset from its progress,
 // one load away. CREDIT_VC: DownstreamTraits'.
@@ -564,13 +530,12 @@ __attribute__((noinline)) void scatter_forward_all(
 }
 
 // The receiver's downstream connections: the downstream routers of each VC a receiver channel here forwards on
-// (any_forwards_on_vc: VC0's, VC1's, VC2's), and UDM's relay, each where this router has it. In memory (the receiver
+// (any_forwards_on_vc: VC0's, VC1's, VC2's), each where this router has it. In memory (the receiver
 // loop takes them by reference): only forwards touch them, so they stay out of the registers every packet needs.
 struct DownstreamConnections {
     [[no_unique_address]] Present<any_forwards_on_vc(0), Downstreams<0>, 0> vc0;
     [[no_unique_address]] Present<any_forwards_on_vc(1), Downstreams<1>, 1> vc1;
     [[no_unique_address]] Present<any_forwards_on_vc(2), Downstreams<2>, 3> vc2;
-    [[no_unique_address]] Present<udm_mode, Relay, 2> relay;
     // An inter-domain router's scatter bank: VC2's downstream routers on the partner plane (is_inter_domain_scatter).
     [[no_unique_address]] Present<is_inter_domain_scatter && any_forwards_on_vc(2), Downstreams<2, 0>, 4> vc2_scatter;
 
@@ -644,44 +609,6 @@ __attribute__((noinline)) void open_downstreams(const DownstreamArgs& args) {
             dense++;
         }
     });
-}
-
-// UDM: the relay connection as the runtime args give it (hostdevcommon/fabric_router_runtime_args.h).
-using RelayArgs = tt::tt_fabric::RouterRelay;
-using NoRelayArgs = tt::tt_fabric::RouterNoRelay;
-
-// UDM, before the Ethernet handshake: this router's copy of the relay's free slots set to its ring size, the link and
-// its progress set. Nothing on other routers (the types are then absent, NoRelayArgs).
-template <typename RelayT, typename Args>
-__attribute__((noinline)) void init_relay(RelayT& relay, const Args& args) {
-    if constexpr (udm_mode) {
-        ASSERT(args.present);
-        init_ptr_val<Relay::local_credit_stream>(Relay::num_slots);
-        relay.link.first_slot_addr = args.first_slot_addr;
-        relay.link.noc_coord = static_cast<uint32_t>(get_noc_addr(args.noc_x, args.noc_y, 0) >> NOC_ADDR_COORD_SHIFT);
-        relay.link.credit_noc_addr = get_noc_addr(
-            args.noc_x,
-            args.noc_y,
-            get_stream_reg_write_addr(args.free_slots_stream),
-            tt::tt_fabric::edm_to_downstream_noc);
-        relay.progress = {/*free_slots=*/0, /*next_slot_addr=*/relay.link.first_slot_addr};
-    }
-}
-
-// UDM, after the downstream routers: open the relay connection (persistent; never closed), as a router's is opened.
-template <typename Args>
-__attribute__((noinline)) void open_relay(const Args& args) {
-    if constexpr (udm_mode) {
-        constexpr bool posted = !is_blackhole_arch;
-        tt::tt_fabric::connection::open_start</*SEND_CREDIT_ADDR=*/false, posted, tt::tt_fabric::worker_handshake_noc>(
-            args.location_info,
-            get_stream_reg_write_addr(Relay::local_credit_stream),
-            args.teardown_word,
-            args.noc_x,
-            args.noc_y);
-        tt::tt_fabric::connection::open_finish<posted, tt::tt_fabric::worker_handshake_noc>(
-            args.registration, reinterpret_cast<volatile uint32_t*>(args.teardown_word), args.noc_x, args.noc_y);
-    }
 }
 
 }  // namespace fabric_router

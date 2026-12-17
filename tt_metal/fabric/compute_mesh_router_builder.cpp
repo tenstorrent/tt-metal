@@ -287,15 +287,12 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
 
     // Determine tensix config
     auto fabric_tensix_config = fabric_context.get_fabric_tensix_config();
-    bool fabric_tensix_extension_enabled = fabric_tensix_config != FabricTensixConfig::DISABLED;
     bool fabric_tensix_extension_mux_mode = fabric_tensix_config == FabricTensixConfig::MUX;
-    bool fabric_tensix_extension_udm_mode = fabric_tensix_config == FabricTensixConfig::UDM;
 
     // Determine if tensix builder will be created (reusable condition). This is the one link-scope
     // input to the channel layout: a dispatch link never gets a tensix builder downstream, so in
     // MUX mode two same-facing routers can differ here even though every other fact is shared.
-    bool will_create_tensix_builder = fabric_tensix_extension_enabled && !location.is_dispatch_link;
-    bool downstream_is_tensix_builder = will_create_tensix_builder && fabric_tensix_extension_mux_mode;
+    bool downstream_is_tensix_builder = fabric_tensix_extension_mux_mode && !location.is_dispatch_link;
 
     // {express, MUX} is an unsupported combination: the tensix path was never widened for the
     // five-wide express VC0 (its sender count is still the 2D constant, and the tensix builder's
@@ -307,7 +304,7 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         "widened for the express VC0");
 
     // Get the appropriate EDM config from builder context
-    auto tensix_config_for_lookup = will_create_tensix_builder ? fabric_tensix_config : FabricTensixConfig::DISABLED;
+    auto tensix_config_for_lookup = downstream_is_tensix_builder ? fabric_tensix_config : FabricTensixConfig::DISABLED;
     const auto& edm_config = builder_context.get_fabric_router_config(tensix_config_for_lookup, eth_direction);
 
     // The facts behind this router's mappings are resolved once, each at its own scope: topology
@@ -469,7 +466,7 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
     // Resolve the exact peer router on this physical link. Its row and ours together decide the
     // link-level protocol choices (deadlock avoidance / first-level ack, speedy receiver), and its
     // captured sender packet size controls this router's receiver-credit cadence. The terminal
-    // speedy-RX decision is separately constrained to the existing non-UDM Fabric2D configuration.
+    // speedy-RX decision is separately constrained to the existing Fabric2D configuration.
     auto resolve_peer_vc0_fast_path_info = [&]() -> std::optional<Vc0TrimFastPathInfo> {
         const auto connected_peer = control_plane.try_get_connected_mesh_chip_chan_ids(local_node, location.eth_chan);
         if (!connected_peer.has_value()) {
@@ -543,7 +540,7 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
             actual_sender_channels_per_vc[0],
             base_deadlock_avoidance,
             fabric_context.is_2D_routing_enabled() && local_node.mesh_id == location.remote_node.mesh_id &&
-                !fabric_tensix_extension_udm_mode && !location.is_dispatch_link);
+                !location.is_dispatch_link);
         *local_vc0_fast_path_info = resolution.info;
 
         const bool speedy = resolution.speedy;
@@ -618,7 +615,7 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
 
     // Create tensix builder if needed
     std::optional<FabricTensixDatamoverBuilder> tensix_builder_opt;
-    if (will_create_tensix_builder) {
+    if (downstream_is_tensix_builder) {
         tensix_builder_opt = FabricTensixDatamoverBuilder::build(
             fabric_context,
             device,
@@ -641,11 +638,6 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         std::move(archetype.turns),
         downstream_is_tensix_builder,
         std::move(connection_registry)));
-
-    // Setup the local relay kernel connection if in UDM mode
-    if (fabric_tensix_extension_udm_mode && router_builder->has_tensix_builder()) {
-        router_builder->connect_to_local_tensix_builder(router_builder->get_tensix_builder());
-    }
 
     return router_builder;
 }
@@ -732,33 +724,6 @@ std::vector<std::optional<size_t>> ComputeMeshRouterBuilder::get_variant_to_rout
     }
 
     return variant_to_router_channel_map;
-}
-
-void ComputeMeshRouterBuilder::connect_to_local_tensix_builder(FabricTensixDatamoverBuilder& tensix_builder) {
-    const bool is_2D_routing = fabric_context_.is_2D_routing_enabled();
-    TT_FATAL(is_2D_routing, "connect_to_local_tensix_builder requires 2D routing");
-
-    // In UDM mode, router receiver connects to local relay on the tensix core
-    // Get connection specs from relay builder to set up receiver-to-relay connection
-    // Relay only has one channel (ROUTER_CHANNEL = 0) for upstream fabric router traffic
-    eth_chan_directions local_tensix_dir = tensix_builder.get_direction();
-    auto adapter_spec = tensix_builder.build_connection_to_relay_channel();
-
-    // Enable UDM mode and store relay buffer count
-    erisc_builder_->udm_mode = true;
-    erisc_builder_->local_tensix_relay_num_buffers = adapter_spec.num_buffers_per_channel;
-
-    // Only one local relay connection (we can consider the local relay connection as one ds tensix connection)
-    erisc_builder_->num_downstream_tensix_connections = 1;
-
-    auto* adapter_ptr = erisc_builder_->receiver_channel_to_downstream_adapter.get();
-    const auto tensix_noc_x = tensix_builder.get_noc_x();
-    const auto tensix_noc_y = tensix_builder.get_noc_y();
-    adapter_ptr->add_local_tensix_connection(
-        adapter_spec, local_tensix_dir, tt::tt_metal::CoreCoord(tensix_noc_x, tensix_noc_y));
-
-    // Provide router NOC coordinates to relay kernel for sending packets back to router
-    tensix_builder.append_relay_router_noc_xy(erisc_builder_->get_noc_x(), erisc_builder_->get_noc_y());
 }
 
 void ComputeMeshRouterBuilder::connect_to_downstream_channel(

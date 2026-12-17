@@ -108,8 +108,8 @@ std::optional<NocCommand> decode_noc_command(
     switch (noc_send_type) {
         case NOC_UNICAST_WRITE:
             return UnicastCommand{.noc = decode_noc_address(command_fields.unicast_write.noc_address, layout)};
-        case NOC_UNICAST_READ:
-            return UnicastCommand{.noc = decode_noc_address(command_fields.unicast_read.noc_address, layout)};
+        // Reserved: no fabric mode builds unicast reads, so the header carries no command fields for it.
+        case NOC_UNICAST_READ: return std::nullopt;
         case NOC_UNICAST_INLINE_WRITE: {
             const NocUnicastInlineWriteCommandHeader& inline_write = command_fields.unicast_inline_write;
             return UnicastInlineWriteCommand{

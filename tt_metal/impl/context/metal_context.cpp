@@ -657,20 +657,13 @@ void MetalContext::set_fabric_config(
     tt_fabric::FabricReliabilityMode reliability_mode,
     std::optional<uint8_t> num_routing_planes,
     tt_fabric::FabricTensixConfig fabric_tensix_config,
-    tt_fabric::FabricUDMMode fabric_udm_mode,
     tt_fabric::FabricManagerMode fabric_manager,
     tt_fabric::FabricRouterConfig router_config) {
     TT_FATAL(env_ != nullptr, "Missing MetalEnv for this MetalContext");
     // This env pointer was provided to both descriptors so they
     // will see the updated config as well
     MetalEnvAccessor(*env_).impl().set_fabric_config(
-        fabric_config,
-        reliability_mode,
-        num_routing_planes,
-        fabric_tensix_config,
-        fabric_udm_mode,
-        fabric_manager,
-        router_config);
+        fabric_config, reliability_mode, num_routing_planes, fabric_tensix_config, fabric_manager, router_config);
 }
 
 void MetalContext::initialize_fabric_config() {
@@ -719,11 +712,6 @@ const tt_fabric::FabricRouterConfig& MetalContext::get_fabric_router_config() co
 tt_fabric::FabricTensixConfig MetalContext::get_fabric_tensix_config() const {
     TT_FATAL(env_ != nullptr, "Missing MetalEnv for this MetalContext");
     return MetalEnvAccessor(*env_).impl().get_fabric_tensix_config();
-}
-
-tt_fabric::FabricUDMMode MetalContext::get_fabric_udm_mode() const {
-    TT_FATAL(env_ != nullptr, "Missing MetalEnv for this MetalContext");
-    return MetalEnvAccessor(*env_).impl().get_fabric_udm_mode();
 }
 
 tt_fabric::FabricManagerMode MetalContext::get_fabric_manager() const {

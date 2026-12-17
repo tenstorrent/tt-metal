@@ -23,44 +23,27 @@ namespace {
 // The placement inputs are the fabric's family maxima; single-family fabrics keep their own count.
 StreamPlacementInputs legacy_2d_placement() {
     return StreamPlacementInputs{
-        .max_sender_counts = {4, 3, 0},
-        .max_receiver_counts = {1, 1, 0},
-        .vc2_present = false,
-        .tensix_relay_present = false};
+        .max_sender_counts = {4, 3, 0}, .max_receiver_counts = {1, 1, 0}, .vc2_present = false};
 }
 
 // A legacy fabric with an intermesh boundary: the boundary family's five-wide VC0 is the fabric max.
 StreamPlacementInputs legacy_with_boundary_placement() {
     return StreamPlacementInputs{
-        .max_sender_counts = {5, 4, 0},
-        .max_receiver_counts = {1, 1, 0},
-        .vc2_present = false,
-        .tensix_relay_present = false};
+        .max_sender_counts = {5, 4, 0}, .max_receiver_counts = {1, 1, 0}, .vc2_present = false};
 }
 
 StreamPlacementInputs express_full_placement() {
-    return StreamPlacementInputs{
-        .max_sender_counts = {5, 4, 1},
-        .max_receiver_counts = {1, 1, 1},
-        .vc2_present = true,
-        .tensix_relay_present = false};
+    return StreamPlacementInputs{.max_sender_counts = {5, 4, 1}, .max_receiver_counts = {1, 1, 1}, .vc2_present = true};
 }
 
 // The shape a 2D mesh with VC2 and no intermesh actually builds: VC2 present, VC1 entirely absent.
 StreamPlacementInputs vc2_without_vc1_placement() {
-    return StreamPlacementInputs{
-        .max_sender_counts = {4, 0, 1},
-        .max_receiver_counts = {1, 0, 1},
-        .vc2_present = true,
-        .tensix_relay_present = false};
+    return StreamPlacementInputs{.max_sender_counts = {4, 0, 1}, .max_receiver_counts = {1, 0, 1}, .vc2_present = true};
 }
 
 StreamPlacementInputs express_vc1_absent_placement() {
     return StreamPlacementInputs{
-        .max_sender_counts = {5, 0, 0},
-        .max_receiver_counts = {1, 0, 0},
-        .vc2_present = false,
-        .tensix_relay_present = false};
+        .max_sender_counts = {5, 0, 0}, .max_receiver_counts = {1, 0, 0}, .vc2_present = false};
 }
 
 std::set<std::string> emitted_names(const StreamAssignment& a) {
@@ -188,19 +171,10 @@ TEST(StreamAssignmentTest, ExpressVc1AbsentFits) {
     EXPECT_FALSE(a.has(StreamRole::DOWNSTREAM_FREE_SLOTS, 1, 0));
 }
 
-TEST(StreamAssignmentTest, PinnedIdThirtyHasAtMostOneLiveConsumer) {
-    CreditTransportPlan plan{};
-    plan.vc1_uses_counters = true;
-    plan.vc2_uses_counters = true;
-    auto need = stream_requirements(express_full_placement(), plan);  // vc2_present == true
-    need.tensix_relay_present = true;
-    EXPECT_ANY_THROW(make_stream_assignment(need));
-}
-
 TEST(StreamAssignmentTest, EmittedNameSetIsExactlyTheKernelSet) {
     const auto a = make_stream_assignment(stream_requirements(legacy_2d_placement(), CreditTransportPlan{}));
     const auto names = emitted_names(a);
-    // 3 receiver + 5 acked + 9 completed + 8 downstream + 10 sender-free + 2 pinned + 2 scratch,
+    // 3 receiver + 6 acked + 9 completed + 8 downstream + 10 sender-free + 1 pinned + 2 scratch,
     // derived from the declared extents rather than pinned as a count.
     EXPECT_EQ(names.size(), num_stream_register_names);
     EXPECT_TRUE(names.contains("TO_RECEIVER_0_PKTS_SENT_ID"));
@@ -208,7 +182,6 @@ TEST(StreamAssignmentTest, EmittedNameSetIsExactlyTheKernelSet) {
     EXPECT_TRUE(names.contains("TO_SENDER_8_PKTS_COMPLETED_ID"));
     EXPECT_TRUE(names.contains("SENDER_CHANNEL_9_FREE_SLOTS_STREAM_ID"));
     EXPECT_TRUE(names.contains("VC2_RECEIVER_FREE_SLOTS_STREAM_ID"));
-    EXPECT_TRUE(names.contains("TENSIX_RELAY_LOCAL_FREE_SLOTS_STREAM_ID"));
     EXPECT_TRUE(names.contains("MULTI_RISC_TEARDOWN_SYNC_STREAM_ID"));
     EXPECT_TRUE(names.contains("ETH_RETRAIN_LINK_SYNC_STREAM_ID"));
 }
@@ -262,7 +235,6 @@ TEST(StreamAssignmentTest, InactiveConsumersEmitTheSentinel) {
     EXPECT_EQ(values["VC1_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_1_STREAM_ID"], k_unused_stream_id);
     EXPECT_EQ(values["SENDER_CHANNEL_5_FREE_SLOTS_STREAM_ID"], k_unused_stream_id);
     EXPECT_EQ(values["VC2_RECEIVER_FREE_SLOTS_STREAM_ID"], k_unused_stream_id);
-    EXPECT_EQ(values["TENSIX_RELAY_LOCAL_FREE_SLOTS_STREAM_ID"], k_unused_stream_id);
     // Scratch always emits the pinned ids.
     EXPECT_EQ(values["ETH_RETRAIN_LINK_SYNC_STREAM_ID"], 30u);
     EXPECT_EQ(values["MULTI_RISC_TEARDOWN_SYNC_STREAM_ID"], 31u);

@@ -27,7 +27,7 @@ enum ConnectionValue : uint32_t {
 // k_unused_stream_id), so the pinned base can sit at the bottom of the file.
 static constexpr uint32_t sender_channel_0_free_slots_stream_id = 0;
 
-// VC2 worker sender flow control stream ID (dual-use with tensix_relay; VC2 and UDM/mux are mutually exclusive)
+// VC2 worker sender flow control stream ID
 static constexpr uint32_t vc2_sender_free_slots_stream_id = 30;
 
 };  // namespace tt::tt_fabric::connection_interface

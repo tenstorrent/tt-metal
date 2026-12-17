@@ -277,15 +277,14 @@ using InterDomainReceiveRelayArgs = tt::tt_fabric::RouterInterDomainReceiveRelay
 // each block only on an ERISC whose role reads it: for the sender role, the sender-channel connection semaphores and
 // producer-cursor blocks; for the receiver role, per VC the downstream connections (see DownstreamArgs; VC1's only on
 // VC1 routers, VC2's only where it forwards), then the downstream teardown semaphores (VC0's connections, then VC1's,
-// then VC2's), then the UDM relay block; then for the sender role (a relaying or splitting inter-domain router's) the
+// then VC2's); then for the sender role (a relaying or splitting inter-domain router's) the
 // inter-domain relay block; then for the receiver role (an aux router's or its owner's) the receive relay block. A
 // field of a role this ERISC doesn't have is left unset.
 struct RuntimeArgs : tt::tt_fabric::RouterRuntimeArgStorage<
                          MAX_NUM_SENDER_CHANNELS,
                          NUM_DOWNSTREAM_SENDERS_VC0,
                          NUM_DOWNSTREAM_SENDERS_VC1,
-                         NUM_DOWNSTREAM_SENDERS_VC2,
-                         udm_mode> {
+                         NUM_DOWNSTREAM_SENDERS_VC2> {
     DownstreamArgs vc0() const { return of(vc0_args, 0); }
     DownstreamArgs vc1() const { return of(vc1_args, NUM_DOWNSTREAM_SENDERS_VC0); }
     DownstreamArgs vc2() const { return of(vc2_args, NUM_DOWNSTREAM_SENDERS_VC0 + NUM_DOWNSTREAM_SENDERS_VC1); }

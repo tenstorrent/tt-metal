@@ -87,7 +87,6 @@ public:
         return env_impl().get_fabric_reliability_mode();
     }
     tt_fabric::FabricTensixConfig fabric_tensix_config() const { return env_impl().get_fabric_tensix_config(); }
-    tt_fabric::FabricUDMMode fabric_udm_mode() const { return env_impl().get_fabric_udm_mode(); }
     tt_fabric::FabricManagerMode fabric_manager() const { return env_impl().get_fabric_manager(); }
     const tt::tt_fabric::FabricRouterConfig& fabric_router_config() const {
         return env_impl().get_fabric_router_config();

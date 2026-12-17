@@ -47,11 +47,7 @@ protected:
             hal.get_dev_size(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED) +
             std::max(hal.get_alignment(HalMemType::DRAM), hal.get_alignment(HalMemType::L1));
         BaseFabricFixture::DoSetUpTestSuite(
-            FabricConfig::FABRIC_1D,
-            std::nullopt,
-            FabricTensixConfig::DISABLED,
-            FabricUDMMode::DISABLED,
-            worker_l1_size);
+            FabricConfig::FABRIC_1D, std::nullopt, FabricTensixConfig::DISABLED, worker_l1_size);
     }
     static void TearDownTestSuite() { BaseFabricFixture::DoTearDownTestSuite(); }
 };

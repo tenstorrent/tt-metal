@@ -137,8 +137,6 @@ struct ReceiverChannel {
         receiver_channel_is_intermesh_ingress[KEY == kReceiveRelayKey ? receiver_channel_of(2) : rx];
     // The VC of the downstream routers the channel forwards to: its own, or VC1 where it crosses over.
     static constexpr size_t forwards_on_vc = forwards_on_vc_of(vc);
-    // UDM: packets for this chip go to the fabric's relay, admitted with the forwards.
-    static constexpr bool delivers_through_relay = udm_mode;
 #if defined(FABRIC_2D)
     using Routing = Routing2D<forwards_on_vc, intermesh_ingress>;
 #else
@@ -486,11 +484,6 @@ FORCE_INLINE bool handle(
         if (route.forwards() && !partner && !routers.admit(route.forward_to())) {
             return false;
         }
-        if constexpr (ReceiverChannel<VC>::delivers_through_relay) {
-            if (route.delivers() && !downstreams.relay.admit()) {
-                return false;
-            }
-        }
         const uint8_t trid = ReceiverChannel<VC>::CompletionTrids::of_slot(progress.next_index);
         const uint32_t size = packet.payload_size_bytes + sizeof(PACKET_HEADER_TYPE);
         note_received<VC>(size);
@@ -522,11 +515,7 @@ FORCE_INLINE bool handle(
                 record_forwarded<VC>(route.forward_to());
             }
             if (route.delivers()) {
-                if constexpr (ReceiverChannel<VC>::delivers_through_relay) {
-                    downstreams.relay.forward(progress.next_slot_addr, size, trid);
-                } else {
-                    deliver<ReceiverChannel<VC>::rx>(header, packet.payload_size_bytes, packet.noc_send_type, trid);
-                }
+                deliver<ReceiverChannel<VC>::rx>(header, packet.payload_size_bytes, packet.noc_send_type, trid);
             }
         }
     } else {
@@ -952,9 +941,6 @@ FORCE_INLINE Connections set_up_channels(const RuntimeArgs& args) {
                 scatter_preset_args = args.of_vc<lowest_bit(CommandBuffers::vcs_on_forward_pair(2))>();
             }
         }
-        if constexpr (udm_mode) {
-            init_relay(downstreams.relay, args.relay);
-        }
         auto receiver_channels =
             ReceiverChannelBuffersFromAllocs<PACKET_HEADER_TYPE, channel_allocs, RECEIVER_TO_ENTRY_IDX>::make();
         receiver_channels.init<channel_allocs>(channel_buffer_size, sizeof(PACKET_HEADER_TYPE));
@@ -972,7 +958,7 @@ FORCE_INLINE Connections set_up_channels(const RuntimeArgs& args) {
     return downstreams;
 }
 
-// Tensix mux mode (each direction's mux) and UDM (the relay): each counts itself into this router's sync word once set
+// Tensix mux mode: each direction's mux counts itself into this router's sync word once set
 // up (the host clears it before launch). Wait for all before opening, so no open lands on one still setting up.
 FORCE_INLINE void wait_for_downstream_muxes() {
     if constexpr (num_ds_or_local_tensix_connections != 0) {
@@ -983,7 +969,6 @@ FORCE_INLINE void wait_for_downstream_muxes() {
 
 // After the Ethernet handshake, by the host's open gates (rules: fabric_erisc_router_ct_args.hpp). VC0's are opened
 // even on an intermesh router whose VC0 crosses over, where no packet uses them: the downstream routers wait for them.
-// UDM's relay after the downstream routers.
 FORCE_INLINE void open_connections(const RuntimeArgs& args) {
     wait_for_downstream_muxes();
     if constexpr (open_downstream_vc0_connections) {
@@ -1000,9 +985,6 @@ FORCE_INLINE void open_connections(const RuntimeArgs& args) {
         if constexpr (is_inter_domain_scatter) {
             open_downstreams<2, 0>(args.vc0());
         }
-    }
-    if constexpr (udm_mode) {
-        open_relay(args.relay);
     }
 }
 

@@ -211,7 +211,6 @@ public:
             tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
         std::optional<uint8_t> num_routing_planes = std::nullopt,
         tt_fabric::FabricTensixConfig fabric_tensix_config = tt_fabric::FabricTensixConfig::DISABLED,
-        tt_fabric::FabricUDMMode fabric_udm_mode = tt_fabric::FabricUDMMode::DISABLED,
         tt_fabric::FabricManagerMode fabric_manager = tt_fabric::FabricManagerMode::DEFAULT,
         tt_fabric::FabricRouterConfig router_config = tt_fabric::FabricRouterConfig{});
     void initialize_fabric_config();
@@ -221,8 +220,6 @@ public:
     const tt_fabric::FabricRouterConfig& get_fabric_router_config() const;
 
     tt_fabric::FabricTensixConfig get_fabric_tensix_config() const;
-
-    tt_fabric::FabricUDMMode get_fabric_udm_mode() const;
 
     tt_fabric::FabricManagerMode get_fabric_manager() const;
 

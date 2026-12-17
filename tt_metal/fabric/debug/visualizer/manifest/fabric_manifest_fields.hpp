@@ -779,16 +779,19 @@ struct SourceTable<DownstreamEdgeFields> {
             {
                 .member = "teardown_sem",
                 // get_runtime_args pushes -1 for a semaphore the builder has not set.
-                .source = RuntimeArg{
-                    "VC{}_DOWNSTREAM_EDGE_{}_TEARDOWN_SEMAPHORE_ID", ArgIndex::VC_AND_EDGE, RuntimeArgRole::RECEIVER},
+                .source =
+                    RuntimeArg{
+                        "VC{}_DOWNSTREAM_EDGE_{}_TEARDOWN_SEMAPHORE_ID",
+                        ArgIndex::VC_AND_EDGE,
+                        RuntimeArgRole::RECEIVER},
                 .category = CONTROL_INFO,
             },
             // The downstream wiring: where the landing channel is, which the router forwards into and opens its
             // connection to. Each word should be the landing channel's own (validate_manifest checks it).
             {
                 .member = "landing_ring_buffer_base",
-                .source = RuntimeArg{
-                    "VC{}_DOWNSTREAM_EDGE_{}_BUFFER_BASE", ArgIndex::VC_AND_EDGE, RuntimeArgRole::RECEIVER},
+                .source =
+                    RuntimeArg{"VC{}_DOWNSTREAM_EDGE_{}_BUFFER_BASE", ArgIndex::VC_AND_EDGE, RuntimeArgRole::RECEIVER},
                 .category = CONTROL_INFO,
             },
             {
@@ -803,14 +806,16 @@ struct SourceTable<DownstreamEdgeFields> {
             },
             {
                 .member = "landing_connection",
-                .source = RuntimeArg{
-                    "VC{}_DOWNSTREAM_EDGE_{}_REGISTRATION_ADDR", ArgIndex::VC_AND_EDGE, RuntimeArgRole::RECEIVER},
+                .source =
+                    RuntimeArg{
+                        "VC{}_DOWNSTREAM_EDGE_{}_REGISTRATION_ADDR", ArgIndex::VC_AND_EDGE, RuntimeArgRole::RECEIVER},
                 .category = CONTROL_INFO,
             },
             {
                 .member = "landing_conn_info",
-                .source = RuntimeArg{
-                    "VC{}_DOWNSTREAM_EDGE_{}_LOCATION_INFO_ADDR", ArgIndex::VC_AND_EDGE, RuntimeArgRole::RECEIVER},
+                .source =
+                    RuntimeArg{
+                        "VC{}_DOWNSTREAM_EDGE_{}_LOCATION_INFO_ADDR", ArgIndex::VC_AND_EDGE, RuntimeArgRole::RECEIVER},
                 .category = CONTROL_INFO,
             },
         });
@@ -1020,8 +1025,6 @@ inline constexpr auto k_unrecorded_compile_time_args = std::to_array<Unrecorded>
     // Not yet described
     {"MY_ETH_CHANNEL", k_not_yet_described},
     {"NUM_DS_OR_LOCAL_TENSIX_CONNECTIONS", k_not_yet_described},
-    {"LOCAL_RELAY_NUM_BUFFERS", k_not_yet_described},
-    {"TENSIX_RELAY_LOCAL_FREE_SLOTS_STREAM_ID", k_not_yet_described},
 
     // Experimental Ethernet link settings
     {"ETH_FEC_DECODER_BYPASS", k_eth_fec_decoder_bypass},
@@ -1039,7 +1042,6 @@ inline constexpr std::string_view k_fabric_wide_define =
 inline constexpr auto k_unrecorded_defines = std::to_array<Unrecorded>({
     {"FABRIC_2D", "The same fact as IS_2D_FABRIC: both come from is_2D_routing_enabled."},
     {"ROUTING_MODE", k_fabric_wide_define},
-    {"UDM_MODE", k_fabric_wide_define},
     {"FABRIC_1D_PKT_HDR_EXTENSION_WORDS", k_fabric_wide_define},
     {"FABRIC_2D_PKT_HDR_ROUTE_BUFFER_SIZE", k_fabric_wide_define},
     {"FABRIC_EXPRESS_ENABLED", k_fabric_wide_define},
@@ -1047,22 +1049,8 @@ inline constexpr auto k_unrecorded_defines = std::to_array<Unrecorded>({
     {"FORCE_WATCHER_OFF", "CreateEthernetKernel adds it when watcher is disabled on Ethernet cores."},
 });
 
-inline constexpr std::string_view k_udm_relay =
-    "The UDM relay connection (walk_router_relay_block). Not yet described.";
-
 // The runtime argument words the manifest leaves out, by the label parse_runtime_args gives them, and why.
-inline constexpr auto k_unrecorded_runtime_args = std::to_array<Unrecorded>({
-    {"RELAY_PRESENT",
-     "Whether the UDM router has a relay connection; the relay's words follow only when it does "
-     "(walk_router_relay_block). Not yet described."},
-    {"RELAY_BUFFER_BASE", k_udm_relay},
-    {"RELAY_NOC_X", k_udm_relay},
-    {"RELAY_NOC_Y", k_udm_relay},
-    {"RELAY_REGISTRATION_ADDR", k_udm_relay},
-    {"RELAY_LOCATION_INFO_ADDR", k_udm_relay},
-    {"RELAY_FREE_SLOTS_STREAM_ID", k_udm_relay},
-    {"RELAY_TEARDOWN_WORD", k_udm_relay},
-});
+inline constexpr std::array<Unrecorded, 0> k_unrecorded_runtime_args{};
 
 // Whether a source table reads a `SourceArg` (CompileTimeArg or RuntimeArg) whose name `match`es.
 template <typename SourceArg>

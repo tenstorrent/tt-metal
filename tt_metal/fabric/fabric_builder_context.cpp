@@ -118,7 +118,6 @@ StreamAssignment FabricBuilderContext::compute_stream_assignment([[maybe_unused]
         .max_sender_counts = max_senders,
         .max_receiver_counts = max_receivers,
         .vc2_present = intermesh_vc_config_.requires_vc2,
-        .tensix_relay_present = fabric_context_.get_fabric_tensix_config() == tt::tt_fabric::FabricTensixConfig::UDM,
         .vc2_forwards = intermesh_vc_config_.vc2_forwards};
     return make_stream_assignment(stream_requirements(placement, plan));
 }
@@ -318,10 +317,10 @@ std::unique_ptr<FabricEriscDatamoverConfig> FabricBuilderContext::create_edm_con
         .vc2_forwards = intermesh_vc_config_.vc2_forwards,
     };
 
-    // MUX/UDM modes are mutually exclusive with VC2 — zero out VC2 channels
+    // MUX mode is mutually exclusive with VC2 — zero out VC2 channels
     auto sender_channels = max_sender_channels_per_vc_;
     auto receiver_channels = max_receiver_channels_per_vc_;
-    if (fabric_tensix_config == FabricTensixConfig::MUX || fabric_tensix_config == FabricTensixConfig::UDM) {
+    if (fabric_tensix_config == FabricTensixConfig::MUX) {
         sender_channels[2] = 0;
         receiver_channels[2] = 0;
     }
@@ -339,7 +338,6 @@ FabricEriscDatamoverConfig& FabricBuilderContext::get_fabric_router_config(
     FabricTensixConfig fabric_tensix_config, eth_chan_directions direction) const {
     switch (fabric_tensix_config) {
         case FabricTensixConfig::DISABLED:
-        case FabricTensixConfig::UDM:
             TT_FATAL(router_config_ != nullptr, "Error, fabric router config is uninitialized");
             return *router_config_;
         case FabricTensixConfig::MUX:
@@ -495,19 +493,18 @@ IntermeshVCConfig FabricBuilderContext::compute_intermesh_vc_config() const {
         }
     }
 
-    // VC2 is independent of VC1 — only requires: RT option + Blackhole + no UDM/mux + 2D topology
+    // VC2 is independent of VC1 — only requires: RT option + Blackhole + no mux + 2D topology
     // (2D topology check happens in initialize_vc2_mappings, not here)
     if (fabric_context_.get_rtoptions().get_enable_fabric_vc2() ||
         fabric_context_.get_rtoptions().get_fabric_inter_domain()) {
         auto arch = fabric_context_.get_hal().get_arch();
         auto tensix_config = fabric_context_.get_fabric_tensix_config();
         bool is_blackhole = (arch == tt::ARCH::BLACKHOLE);
-        bool is_udm_mode = (tensix_config == FabricTensixConfig::UDM);
         bool is_mux_extension = (tensix_config == FabricTensixConfig::MUX);
-        config.requires_vc2 = is_blackhole && !is_udm_mode && !is_mux_extension;
+        config.requires_vc2 = is_blackhole && !is_mux_extension;
     }
     if (fabric_context_.get_rtoptions().get_fabric_inter_domain()) {
-        TT_FATAL(config.requires_vc2, "inter-domain fabric needs VC2: Blackhole, no UDM or mux");
+        TT_FATAL(config.requires_vc2, "inter-domain fabric needs VC2: Blackhole, no mux");
         config.vc2_forwards = true;
     }
 
@@ -521,20 +518,17 @@ IntermeshVCConfig FabricBuilderContext::compute_intermesh_vc_config() const {
         TT_FATAL(
             !fabric_context_.get_rtoptions().get_fabric_graph_builder(),
             "TT_METAL_ENABLE_FABRIC_HOST_RDMA is not supported with TT_METAL_FABRIC_GRAPH_BUILDER");
-        const auto tensix_config = fabric_context_.get_fabric_tensix_config();
         TT_FATAL(
-            tensix_config == FabricTensixConfig::DISABLED,
-            "TT_METAL_ENABLE_FABRIC_HOST_RDMA is not supported with the Tensix {} extension",
-            tensix_config == FabricTensixConfig::UDM ? "UDM" : "mux");
+            fabric_context_.get_fabric_tensix_config() == FabricTensixConfig::DISABLED,
+            "TT_METAL_ENABLE_FABRIC_HOST_RDMA is not supported with the Tensix mux extension");
         config.requires_host_rdma = true;
     }
 
-    // The fabric router runs neither Tensix extension (mux, UDM) with an inter-mesh VC.
-    const auto tensix_config = fabric_context_.get_fabric_tensix_config();
+    // The fabric router does not run the Tensix mux extension with an inter-mesh VC.
     TT_FATAL(
-        !config.requires_vc1 || tensix_config == FabricTensixConfig::DISABLED,
-        "The fabric router does not support the Tensix {} extension on a multi-mesh fabric with an inter-mesh VC (VC1)",
-        tensix_config == FabricTensixConfig::UDM ? "UDM" : "mux");
+        !config.requires_vc1 || fabric_context_.get_fabric_tensix_config() == FabricTensixConfig::DISABLED,
+        "The fabric router does not support the Tensix mux extension on a multi-mesh fabric with an inter-mesh VC "
+        "(VC1)");
 
     return config;
 }

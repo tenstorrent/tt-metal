@@ -25,7 +25,7 @@ enum NocPacketType : uint8_t {
     NOC_UNICAST_SCATTER_WRITE = 4,
     NOC_MULTICAST_WRITE = 5,       // mcast has bug
     NOC_MULTICAST_ATOMIC_INC = 6,  // mcast has bug
-    NOC_UNICAST_READ = 7,          // read wont be supported without UDM mode
+    NOC_UNICAST_READ = 7,          // reserved: the fabric does not support reads
     NOC_FUSED_UNICAST_SCATTER_WRITE_ATOMIC_INC = 8,
     NOC_PACKET_TYPE_COUNT = NOC_FUSED_UNICAST_SCATTER_WRITE_ATOMIC_INC + 1
 };

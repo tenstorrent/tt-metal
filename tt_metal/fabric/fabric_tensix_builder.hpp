@@ -24,10 +24,9 @@ class Device;
 
 namespace tt::tt_fabric {
 
-// Core type enum for fabric tensix datamover (identifies MUX vs RELAY cores)
+// Core type enum for fabric tensix datamover
 enum class FabricTensixCoreType : uint32_t {
-    MUX = 0,   // BRISC - runs MUX kernel
-    RELAY = 1  // NCRISC - runs Relay kernel (UDM mode only)
+    MUX = 0,  // BRISC - runs MUX kernel
 };
 
 }  // namespace tt::tt_fabric
@@ -99,7 +98,6 @@ public:
     }
 
     // Wrapper APIs for config access - takes channel_id and core_id
-    // Callers must explicitly specify which core type (MUX or RELAY) they want to access
     size_t get_local_flow_control_semaphore_address(uint32_t channel_id, FabricTensixCoreType core_id) const;
 
     size_t get_connection_semaphore_address(uint32_t channel_id, FabricTensixCoreType core_id) const;
@@ -111,47 +109,6 @@ public:
     size_t get_channel_credits_stream_id(uint32_t channel_id, FabricTensixCoreType core_id) const;
 
     std::pair<uint32_t, uint32_t> get_termination_address_and_signal(FabricTensixCoreType core_id) const;
-
-    // Get tensix NOC coordinates for a specific fabric node, routing plane, and direction
-    // Returns pointer to pair (noc_x, noc_y) if tensix exists, nullptr otherwise
-    // This includes both active directions (from eth channels) and missing directions (UDM mode)
-    const std::pair<uint32_t, uint32_t>* get_tensix_noc_coords(
-        const FabricNodeId& fabric_node_id, routing_plane_id_t routing_plane_id, eth_chan_directions direction) const;
-
-    // Get tensix NOC coordinates for active directions only (directions with eth channels)
-    // Returns pointer to pair (noc_x, noc_y) if active tensix exists, nullptr otherwise
-    const std::pair<uint32_t, uint32_t>* get_active_tensix_noc_coords(
-        const FabricNodeId& fabric_node_id, routing_plane_id_t routing_plane_id, eth_chan_directions direction) const;
-
-    // Get the set of missing (routing_plane_id, direction) pairs for a device
-    // Only applicable in UDM mode - returns empty set in MUX mode or if all directions have channels
-    // Each pair represents a routing plane that doesn't have a tensix builder in that direction
-    std::set<std::pair<routing_plane_id_t, eth_chan_directions>> get_missing_directions(ChipId device_id) const;
-
-    // Check if a device has any missing directions
-    bool has_missing_directions(ChipId device_id) const;
-
-    // Get core index for a (routing_plane_id, direction) pair on a device
-    // Used for missing direction tensix builders where there's no eth channel
-    size_t get_core_index_for_direction(
-        ChipId device_id, routing_plane_id_t routing_plane_id, eth_chan_directions direction) const;
-
-    // Get core for a (routing_plane_id, direction) pair on a device
-    tt::tt_metal::CoreCoord get_core_for_direction(
-        ChipId device_id, routing_plane_id_t routing_plane_id, eth_chan_directions direction) const;
-
-    // Get NOC coordinates for a (routing_plane_id, direction) pair on a device
-    std::pair<uint32_t, uint32_t> get_noc_xy_for_direction(
-        tt::tt_metal::IDevice* device, routing_plane_id_t routing_plane_id, eth_chan_directions direction) const;
-
-    // UDM mode: Worker assignment info
-    struct WorkerTensixInfo {
-        tt::tt_metal::CoreCoord tensix_core;     // The tensix mux core assigned to this worker (virtual coordinate)
-        uint32_t channel_index{};  // The channel index on that tensix mux core
-    };
-
-    // Get worker assignment info (tensix core + channel index) for a specific worker (UDM mode only)
-    WorkerTensixInfo get_worker_tensix_info(ChipId device_id, const tt::tt_metal::CoreCoord& worker_coord) const;
 
 private:
     const FabricContext& fabric_context_;
@@ -182,23 +139,7 @@ private:
     std::unordered_map<ChipId, std::unordered_map<size_t, FabricTensixCoreType>> eth_chan_to_core_id_;
 
     // Configs per core type, [core type] -> [config] mapping
-    // In MUX mode: only MUX has config
-    // In UDM mode: both MUX and RELAY have configs
     std::unordered_map<FabricTensixCoreType, std::shared_ptr<FabricTensixDatamoverBaseConfig>> configs_;
-
-    // Mapping: [fabric_node_id] -> [routing_plane_id] -> [direction (E/W/N/S)] -> (noc_x, noc_y)
-    // Contains ALL directions (active + missing in UDM mode)
-    std::unordered_map<
-        FabricNodeId,
-        std::unordered_map<routing_plane_id_t, std::unordered_map<eth_chan_directions, std::pair<uint32_t, uint32_t>>>>
-        fabric_tensix_noc_coords_map_;
-
-    // Mapping for ACTIVE directions only (directions with eth channels)
-    // [fabric_node_id] -> [routing_plane_id] -> [direction (E/W/N/S)] -> (noc_x, noc_y)
-    std::unordered_map<
-        FabricNodeId,
-        std::unordered_map<routing_plane_id_t, std::unordered_map<eth_chan_directions, std::pair<uint32_t, uint32_t>>>>
-        fabric_active_tensix_noc_coords_map_;
 
     // Channel type configuration maps (sorted by ChannelTypes enum)
     // [channel type] -> [number of channels of that type]
@@ -216,22 +157,6 @@ private:
 
     // Number of non-dispatch routing planes (excluding dispatch link if present)
     size_t num_non_dispatch_routing_planes_ = 0;
-
-    // Per-device missing (routing_plane_id, direction) pairs without active eth channels
-    // Only populated in UDM mode - for edge devices that don't have neighbors in all 4 directions
-    // Each pair represents a routing plane that needs a tensix builder in that direction
-    std::unordered_map<ChipId, std::set<std::pair<routing_plane_id_t, eth_chan_directions>>>
-        missing_directions_per_device_;
-
-    // [device_id][routing_plane_id][direction] -> core_index mapping for ALL directions (active + missing)
-    // This is the authoritative lookup for (routing_plane_id, direction) -> core_index
-    // Populated for both active directions (from eth channels) and missing directions (UDM mode)
-    std::unordered_map<ChipId, std::unordered_map<routing_plane_id_t, std::unordered_map<eth_chan_directions, size_t>>>
-        direction_to_core_index_;
-
-    // [device_id][worker coord] -> [WorkerTensixInfo] mapping for UDM mode
-    // Maps each worker to its assigned tensix mux core and channel index
-    std::unordered_map<ChipId, std::map<tt::tt_metal::CoreCoord, WorkerTensixInfo>> worker_to_tensix_info_map_;
 
     // Helper methods for initialization
 
@@ -258,57 +183,20 @@ private:
      */
     void build_per_device_channel_mappings(const std::vector<tt_metal::Device*>& all_active_devices);
 
-    /**
-     * Builds the fabric_router_noc_coords_map_ to track which routers/tensix exist in each direction
-     * for each fabric node and routing plane (link index).
-     *
-     * For each active device and its ethernet channels, this function records the tensix NOC
-     * coordinates in the map, keyed by fabric node ID, routing plane ID, and direction.
-     */
-    void build_fabric_tensix_noc_coords_map(const std::vector<tt_metal::Device*>& all_active_devices);
-
     bool initialize_channel_mappings(const FabricTensixSessionInputs& inputs);
-    void calculate_buffer_allocations(const std::vector<tt_metal::Device*>& all_active_devices);
-    void create_configs();  // Creates mode-aware configs based on FabricTensixConfig
-
-    // Helper to track missing directions for UDM mode
-    // For edge devices that don't have neighbors in all 4 directions, tracks which (routing_plane_id, direction)
-    // pairs are missing and assigns core indices for the missing direction tensix builders
-    // Also populates fabric_tensix_noc_coords_map_ for the missing directions
-    void track_missing_directions_for_udm(
-        tt::tt_metal::Device* device,
-        const FabricNodeId& fabric_node_id,
-        const std::set<std::pair<chan_id_t, eth_chan_directions>>& active_channels,
-        size_t& channel_index);
+    void calculate_buffer_allocations();
+    void create_configs();
 
     // Helper methods for config creation
     std::shared_ptr<FabricTensixDatamoverMuxConfig> create_mux_config(FabricTensixCoreType core_id);
-    std::shared_ptr<FabricTensixDatamoverRelayConfig> create_relay_config(FabricTensixCoreType core_id);
 
-    // Helper to calculate number of channels for mux (handles both UDM and Legacy modes)
-    // Also builds worker_to_tensix_core_map_ in UDM mode
-    std::map<ChannelTypes, uint32_t> calculate_mux_channel_counts(
-        const std::vector<tt_metal::Device*>& all_active_devices);
-
-    // UDM mode helper: builds list of workers sorted by column (y first, then x)
-    std::vector<tt::tt_metal::CoreCoord> build_workers_by_column(tt::tt_metal::Device* device) const;
-
-    // UDM mode helper: gets unique tensix cores for worker assignment (excludes dispatch routing plane)
-    std::vector<tt::tt_metal::CoreCoord> get_tensix_cores_for_workers(tt::tt_metal::Device* device) const;
-
-    // UDM mode helper: assigns workers to tensix cores in contiguous chunks
-    void assign_workers_to_tensix_cores(
-        ChipId device_id,
-        const std::vector<tt::tt_metal::CoreCoord>& workers_by_column,
-        const std::vector<tt::tt_metal::CoreCoord>& tensix_cores_for_workers,
-        uint32_t num_worker_channels);
+    // The mux's channel counts: the topology's router channels and one worker channel
+    std::map<ChannelTypes, uint32_t> calculate_mux_channel_counts() const;
 };
 
 /**
  * FabricTensixDatamoverBuilder
- * - Top-level builder that orchestrates mux and relay builders based on FabricTensixConfig mode
- * - MUX mode: creates only mux builder
- * - UDM mode: creates both mux and relay builders
+ * - Top-level builder for the fabric's tensix mux (FabricTensixConfig::MUX)
  */
 class FabricTensixDatamoverBuilder : public FabricDatamoverBuilderBase {
 public:
@@ -323,26 +211,11 @@ public:
         eth_chan_directions direction,
         std::vector<bool>&& sender_channel_injection_flags);
 
-    // Static builder method for missing directions (UDM mode only)
-    // Creates a tensix builder for a direction that doesn't have an active eth channel
-    // This is used for edge devices that need tensix builders in all 4 directions for inter-mux communication
-    // routing_plane_id specifies which routing plane (link index) this tensix builder belongs to
-    static FabricTensixDatamoverBuilder build_for_missing_direction(
-        const FabricContext& fabric_context,
-        tt::tt_metal::IDevice* device,
-        tt::tt_metal::Program& program,
-        tt::tt_fabric::FabricNodeId local_fabric_node_id,
-        routing_plane_id_t routing_plane_id,
-        eth_chan_directions direction);
-
-    // Create and compile the kernel(s) based on mode
+    // Create and compile the mux kernel
     void create_and_compile(tt::tt_metal::Program& program);
 
     // Build connection to fabric channel - returns connection specs for EDMs to connect to this mux
     tt::tt_fabric::SenderWorkerAdapterSpec build_connection_to_fabric_channel(uint32_t channel_id) const override;
-
-    // Build connection to relay channel - returns connection specs for router to connect to relay (UDM mode only)
-    tt::tt_fabric::SenderWorkerAdapterSpec build_connection_to_relay_channel() const;
 
     // Getters - delegate to mux builder (primary builder)
     uint32_t get_noc_x() const;
@@ -350,7 +223,6 @@ public:
     eth_chan_directions get_direction() const;
 
     void append_upstream_routers_noc_xy(uint32_t noc_x, uint32_t noc_y);
-    void append_relay_router_noc_xy(uint32_t noc_x, uint32_t noc_y);
 
 private:
     // Set injection channel flags for bubble flow control (takes ownership via move)
@@ -359,7 +231,6 @@ private:
     // Private constructor - use build() factory method
     FabricTensixDatamoverBuilder(
         std::unique_ptr<FabricTensixDatamoverMuxBuilder> mux_builder,
-        std::unique_ptr<FabricTensixDatamoverRelayBuilder> relay_builder,
         const tt::tt_metal::CoreCoord& logical_core,
         tt::tt_fabric::FabricNodeId local_fabric_node_id,
         tt::tt_fabric::FabricNodeId remote_fabric_node_id,
@@ -367,26 +238,9 @@ private:
         uint32_t noc_y,
         eth_chan_directions direction);
 
-    // Helper function to create builders based on core type
-    template <typename BuilderType, typename ConfigType>
-    static std::unique_ptr<BuilderType> create_builder(
-        FabricTensixCoreType core_type,
-        const FabricTensixDatamoverConfig& tensix_config,
-        const tt::tt_metal::CoreCoord& my_core_logical,
-        tt::tt_fabric::FabricNodeId local_fabric_node_id,
-        tt::tt_fabric::FabricNodeId remote_fabric_node_id,
-        uint32_t ethernet_channel_id,
-        uint32_t link_idx,
-        uint32_t noc_x,
-        uint32_t noc_y,
-        eth_chan_directions direction,
-        bool has_fabric_router);
+    std::unique_ptr<FabricTensixDatamoverMuxBuilder> mux_builder_;
 
-    // Sub-builders based on mode
-    std::unique_ptr<FabricTensixDatamoverMuxBuilder> mux_builder_;      // Always created
-    std::unique_ptr<FabricTensixDatamoverRelayBuilder> relay_builder_;  // Only in UDM mode
-
-    // Common properties shared by both mux and relay builders
+    // Builder properties
     tt::tt_metal::CoreCoord logical_core_;
     tt::tt_fabric::FabricNodeId local_fabric_node_id_;
     tt::tt_fabric::FabricNodeId remote_fabric_node_id_;

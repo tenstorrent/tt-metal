@@ -317,7 +317,7 @@ void dispatch_core_manager::reset_dispatch_core_manager(
         // (dispatch consumes from the front). Skipped when:
         //   - chip is not MMIO-capable (RT profiler is gated to MMIO chips upstream);
         //   - dispatch core type is ETH (pool holds ethernet cores, not tensixes);
-        //   - fabric tensix datamover (MUX or UDM) is enabled (it claims dispatch-pool slots
+        //   - fabric tensix datamover (MUX) is enabled (it claims dispatch-pool slots
         //     at fabric-init time and shrinking the pool further can starve fabric_mux_core);
         //   - chip is Quasar (FD kernels are placed on the same core, a significant architectural
         //     change from WH/BH, so the RT profiler isn't currently supported on Quasar).

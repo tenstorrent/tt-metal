@@ -172,7 +172,8 @@ TEST_F(MockDeviceAPIFixture, FabricProgramIsCompiledOnMock) {
     tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::DISABLED);
 }
 
-// Same with the tensix mux, which additionally needs the control plane's tensix datamover config.
+// Same with the tensix mux, which additionally needs the control plane's tensix datamover config. Compatibility test:
+// it goes through the deprecated SetFabricConfig overload, the only public way to enable the mux; deleted with it.
 TEST_F(MockDeviceAPIFixture, FabricProgramIsCompiledOnMockWithTensixMux) {
     if (mock_fabric_compile_is_disabled()) {
         GTEST_SKIP() << "erisc IRAM disabled; mock fabric compile is skipped";

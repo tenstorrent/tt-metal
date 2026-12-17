@@ -113,7 +113,6 @@ void FabricTensixDatamoverConfig::find_min_max_eth_channels(const std::vector<tt
 void FabricTensixDatamoverConfig::build_per_device_channel_mappings(
     const std::vector<tt_metal::Device*>& all_active_devices) {
     const auto& control_plane = fabric_context_.get_control_plane();
-    const auto fabric_tensix_config = fabric_context_.get_fabric_tensix_config();
 
     // Create per-device channel mappings using real ethernet channel IDs
     for (const auto& device : all_active_devices) {
@@ -132,52 +131,11 @@ void FabricTensixDatamoverConfig::build_per_device_channel_mappings(
         for (auto [eth_chan_id, eth_chan_dir] : active_channels) {
             routing_plane_id_t routing_plane_id = control_plane.get_routing_plane_id(fabric_node_id, eth_chan_id);
             eth_chan_to_core_index_[dev_id][eth_chan_id] = channel_index;
-
-            // Also populate direction_to_core_index_ for active directions
-            direction_to_core_index_[dev_id][routing_plane_id][eth_chan_dir] = channel_index;
-
-            // Determine core type: In both MUX and UDM modes, all worker channels go to MUX (core type 0)
-            // The RELAY (core type 1) in UDM mode handles fabric-to-fabric routing, not worker channels
-            FabricTensixCoreType core_id = FabricTensixCoreType::MUX;  // Always assign to MUX
-            eth_chan_to_core_id_[dev_id][eth_chan_id] = core_id;
+            eth_chan_to_core_id_[dev_id][eth_chan_id] = FabricTensixCoreType::MUX;
 
             if (!(has_dispatch_tunnel_ && routing_plane_id == dispatch_link_idx_)) {
                 channel_index++;
             }
-        }
-
-        // In UDM mode, track missing directions for inter-mux communication
-        if (fabric_tensix_config == tt::tt_fabric::FabricTensixConfig::UDM) {
-            track_missing_directions_for_udm(device, fabric_node_id, active_channels, channel_index);
-        }
-    }
-}
-
-void FabricTensixDatamoverConfig::build_fabric_tensix_noc_coords_map(
-    const std::vector<tt_metal::Device*>& all_active_devices) {
-    const auto& control_plane = fabric_context_.get_control_plane();
-
-    // Build the fabric_router_noc_coords_map_ to track which routers/tensix exist in each direction
-    // for each fabric node and routing plane (link index)
-    for (const auto& device : all_active_devices) {
-        auto dev_id = device->id();
-        auto fabric_node_id = control_plane.get_fabric_node_id_from_physical_chip_id(dev_id);
-
-        // Get all active ethernet channels for this device
-        auto active_channels = control_plane.get_active_fabric_eth_channels(fabric_node_id);
-
-        // For each active ethernet channel, record its direction info in the map
-        // By looping through all channels, we naturally cover all directions that have active routers
-        for (auto [eth_chan_id, eth_chan_dir] : active_channels) {
-            routing_plane_id_t routing_plane_id = control_plane.get_routing_plane_id(fabric_node_id, eth_chan_id);
-
-            // Get the tensix NOC coordinates for this channel
-            auto [noc_x, noc_y] = get_noc_xy(device, eth_chan_id);
-
-            // Record in both maps - fabric_tensix_noc_coords_map_ (all) and fabric_active_tensix_noc_coords_map_
-            // (active only)
-            fabric_tensix_noc_coords_map_[fabric_node_id][routing_plane_id][eth_chan_dir] = {noc_x, noc_y};
-            fabric_active_tensix_noc_coords_map_[fabric_node_id][routing_plane_id][eth_chan_dir] = {noc_x, noc_y};
         }
     }
 }
@@ -189,110 +147,8 @@ FabricTensixDatamoverConfig::FabricTensixDatamoverConfig(
     if (!initialize_channel_mappings(inputs)) {
         return;
     }
-    calculate_buffer_allocations(inputs.active_devices);
+    calculate_buffer_allocations();
     create_configs();  // Mode-aware config creation
-}
-
-void FabricTensixDatamoverConfig::track_missing_directions_for_udm(
-    tt_metal::Device* device,
-    const FabricNodeId& fabric_node_id,
-    const std::set<std::pair<chan_id_t, eth_chan_directions>>& active_channels,
-    size_t& channel_index) {
-    const auto& control_plane = fabric_context_.get_control_plane();
-    ChipId dev_id = device->id();
-
-    // Collect all active (routing_plane_id, direction) pairs from active_channels
-    // Skip dispatch routing planes (using pre-calculated dispatch link info)
-    std::set<std::pair<routing_plane_id_t, eth_chan_directions>> active_plane_directions;
-    std::set<routing_plane_id_t> active_routing_planes;
-    for (const auto& [eth_chan_id, eth_chan_dir] : active_channels) {
-        routing_plane_id_t routing_plane_id = control_plane.get_routing_plane_id(fabric_node_id, eth_chan_id);
-
-        // Skip dispatch routing plane
-        if (has_dispatch_tunnel_ && routing_plane_id == dispatch_link_idx_) {
-            continue;
-        }
-
-        active_plane_directions.insert({routing_plane_id, eth_chan_dir});
-        active_routing_planes.insert(routing_plane_id);
-    }
-
-    // For each active routing plane, check which of the 4 directions (E, W, N, S) are missing
-    // Skip Z direction - it's for 3D routing and not relevant for missing directions on a chip
-    std::set<std::pair<routing_plane_id_t, eth_chan_directions>> missing_plane_dirs;
-    for (auto routing_plane_id : active_routing_planes) {
-        for (uint8_t dir_idx = 0; dir_idx < eth_chan_directions::Z; dir_idx++) {
-            auto dir = static_cast<eth_chan_directions>(dir_idx);
-            if (!active_plane_directions.contains({routing_plane_id, dir})) {
-                missing_plane_dirs.insert({routing_plane_id, dir});
-            }
-        }
-    }
-
-    if (!missing_plane_dirs.empty()) {
-        // Calculate how many cores are remaining
-        // channel_index represents the number of active directions already assigned
-        size_t total_cores = logical_fabric_mux_cores_.size();
-        size_t cores_used = channel_index;
-        size_t cores_remaining = (cores_used < total_cores) ? (total_cores - cores_used) : 0;
-
-        // Only add as many missing directions as we have remaining cores
-        size_t missing_dirs_to_add = std::min(missing_plane_dirs.size(), cores_remaining);
-
-        if (missing_dirs_to_add == 0) {
-            // Expected outcome of UDM's core-budget fallback (not all missing directions can be
-            // backfilled when the mux cores are exhausted) -- routine per-device setup info, not
-            // an error condition, so this stays at debug rather than warning.
-            log_debug(
-                tt::LogMetal,
-                "Device {}: No remaining cores for missing directions. "
-                "Total cores: {}, cores used by active channels: {}, missing directions: {}",
-                dev_id,
-                total_cores,
-                cores_used,
-                missing_plane_dirs.size());
-            return;
-        }
-
-        if (missing_dirs_to_add < missing_plane_dirs.size()) {
-            // Same rationale as above: partial backfill is an expected UDM fallback, not a fault.
-            log_debug(
-                tt::LogMetal,
-                "Device {}: Not enough cores for all missing directions. "
-                "Adding {} out of {} missing directions. Total cores: {}, cores used: {}",
-                dev_id,
-                missing_dirs_to_add,
-                missing_plane_dirs.size(),
-                total_cores,
-                cores_used);
-        }
-
-        // Only store the missing directions we're actually adding
-        std::set<std::pair<routing_plane_id_t, eth_chan_directions>> added_missing_dirs;
-        size_t added_count = 0;
-
-        for (const auto& [routing_plane_id, missing_dir] : missing_plane_dirs) {
-            if (added_count >= missing_dirs_to_add) {
-                break;
-            }
-
-            size_t core_index = channel_index;
-            direction_to_core_index_[dev_id][routing_plane_id][missing_dir] = core_index;
-
-            // Also populate fabric_tensix_noc_coords_map_ for missing directions
-            tt::tt_metal::CoreCoord logical_core = logical_fabric_mux_cores_[core_index];
-            tt::tt_metal::CoreCoord translated_core = device->worker_core_from_logical_core(logical_core);
-            fabric_tensix_noc_coords_map_[fabric_node_id][routing_plane_id][missing_dir] = {
-                translated_core.x, translated_core.y};
-
-            added_missing_dirs.insert({routing_plane_id, missing_dir});
-            channel_index++;
-            added_count++;
-        }
-
-        // Store only the missing directions that were actually added
-        missing_directions_per_device_[dev_id] = added_missing_dirs;
-    }
 }
 
 bool FabricTensixDatamoverConfig::initialize_channel_mappings(const FabricTensixSessionInputs& inputs) {
@@ -342,160 +198,27 @@ bool FabricTensixDatamoverConfig::initialize_channel_mappings(const FabricTensix
         "Expected 1 config per core (one eth channel per core), but got {} configs per core",
         num_configs_per_core_);
 
-    // Set num_used_riscs_per_tensix based on mode
-    // This determines how many core types we use on each tensix core
-    auto fabric_tensix_config = fabric_context_.get_fabric_tensix_config();
-    switch (fabric_tensix_config) {
-        case tt::tt_fabric::FabricTensixConfig::MUX:
-            // MUX mode: only 1 core type (MUX on BRISC) is used per tensix core
-            num_used_riscs_per_tensix_ = 1;
-            break;
-        case tt::tt_fabric::FabricTensixConfig::UDM:
-            // UDM mode: 2 core types (MUX on BRISC + RELAY on NCRISC) per tensix core
-            num_used_riscs_per_tensix_ = 2;
-            break;
-        case tt::tt_fabric::FabricTensixConfig::DISABLED: num_used_riscs_per_tensix_ = 0; break;
-        default: TT_THROW("Unsupported FabricTensixConfig mode: {}", static_cast<int>(fabric_tensix_config));
-    }
+    // One core type (the mux, on BRISC) per tensix core
+    num_used_riscs_per_tensix_ =
+        fabric_context_.get_fabric_tensix_config() == tt::tt_fabric::FabricTensixConfig::MUX ? 1 : 0;
 
     // Second pass: create per-device channel mappings
     build_per_device_channel_mappings(all_active_devices);
 
-    // Third pass: Build the fabric_router_noc_coords_map_
-    build_fabric_tensix_noc_coords_map(all_active_devices);
-
     return true;
 }
 
-// UDM mode helper: builds list of workers sorted by column (x first, then y within each column)
-std::vector<tt::tt_metal::CoreCoord> FabricTensixDatamoverConfig::build_workers_by_column(
-    tt_metal::Device* device) const {
-    auto compute_grid = device->compute_with_storage_grid_size();
-    uint32_t total_workers = compute_grid.x * compute_grid.y;
-
-    std::vector<tt::tt_metal::CoreCoord> workers_by_column(total_workers);
-
-    // Sort by column: x first (outer loop), then y within each column (inner loop)
-    // This ensures workers in the same column are contiguous and get assigned to the same tensix
-    size_t idx = 0;
-    for (uint32_t x = 0; x < compute_grid.x; x++) {
-        for (uint32_t y = 0; y < compute_grid.y; y++) {
-            tt::tt_metal::CoreCoord logical_worker(x, y);
-            tt::tt_metal::CoreCoord translated_worker = device->worker_core_from_logical_core(logical_worker);
-            workers_by_column[idx++] = translated_worker;
-        }
-    }
-
-    return workers_by_column;
-}
-
-// UDM mode helper: gets unique tensix cores for worker assignment
-std::vector<tt::tt_metal::CoreCoord> FabricTensixDatamoverConfig::get_tensix_cores_for_workers(
-    tt_metal::Device* device) const {
-    const auto& control_plane = fabric_context_.get_control_plane();
-    auto fabric_node_id = control_plane.get_fabric_node_id_from_physical_chip_id(device->id());
-
-    const auto& node_map = fabric_tensix_noc_coords_map_.at(fabric_node_id);
-
-    // Collect unique tensix cores across all routing planes and directions
-    std::set<tt::tt_metal::CoreCoord> unique_tensix_cores;
-    for (const auto& [routing_plane_id, direction_map] : node_map) {
-        for (const auto& [direction, noc_coords] : direction_map) {
-            const auto& [noc_x, noc_y] = noc_coords;
-            unique_tensix_cores.insert(tt::tt_metal::CoreCoord(noc_x, noc_y));
-        }
-    }
-
-    // Convert set to vector (maintains sorted order)
-    return std::vector<tt::tt_metal::CoreCoord>(unique_tensix_cores.begin(), unique_tensix_cores.end());
-}
-
-// UDM mode helper: assigns workers to tensix cores in contiguous chunks
-void FabricTensixDatamoverConfig::assign_workers_to_tensix_cores(
-    ChipId device_id,
-    const std::vector<tt::tt_metal::CoreCoord>& workers_by_column,
-    const std::vector<tt::tt_metal::CoreCoord>& tensix_cores_for_workers,
-    uint32_t num_worker_channels) {
-    auto& info_map = worker_to_tensix_info_map_[device_id];
-    info_map.clear();
-
-    for (size_t i = 0; i < workers_by_column.size(); i++) {
-        size_t tensix_idx = i / num_worker_channels;
-        TT_FATAL(
-            tensix_idx < tensix_cores_for_workers.size(),
-            "tensix_idx {} exceeds tensix_cores_for_workers size {}",
-            tensix_idx,
-            tensix_cores_for_workers.size());
-        tt::tt_metal::CoreCoord tensix_core = tensix_cores_for_workers[tensix_idx];
-        uint32_t channel_index = i % num_worker_channels;
-        // Store tensix core and channel index together
-        info_map[workers_by_column[i]] = WorkerTensixInfo{tensix_core, channel_index};
-    }
-}
-
-// Helper to calculate number of channels for mux (handles both UDM and Legacy modes)
-// Also builds worker_to_tensix_info_map_ in UDM mode
-std::map<ChannelTypes, uint32_t> FabricTensixDatamoverConfig::calculate_mux_channel_counts(
-    const std::vector<tt_metal::Device*>& all_active_devices) {
+// The mux's channel counts: the topology's router channels and one worker channel
+std::map<ChannelTypes, uint32_t> FabricTensixDatamoverConfig::calculate_mux_channel_counts() const {
     std::map<ChannelTypes, uint32_t> channel_counts;
-
-    auto fabric_tensix_config = fabric_context_.get_fabric_tensix_config();
-
-    if (fabric_tensix_config == tt::tt_fabric::FabricTensixConfig::UDM) {
-        // UDM mode: calculate channels based on compute grid
-        // UDM has WORKER_CHANNEL, RELAY_TO_MUX_CHANNEL, MUX_TO_MUX_CHANNEL (NO ROUTER_CHANNEL)
-
-        // Calculate num_worker_channels using first device (all devices have same configuration)
-        auto* first_device = all_active_devices.front();
-        auto workers_by_column = build_workers_by_column(first_device);
-        auto tensix_cores_for_workers = get_tensix_cores_for_workers(first_device);
-
-        uint32_t total_workers = workers_by_column.size();
-        uint32_t num_worker_channels = static_cast<uint32_t>(
-            (total_workers + tensix_cores_for_workers.size() - 1) / tensix_cores_for_workers.size());
-
-        log_debug(
-            tt::LogMetal,
-            "UDM mode: total_workers={}, tensix_cores={}, num_worker_channels={}",
-            total_workers,
-            tensix_cores_for_workers.size(),
-            num_worker_channels);
-
-        // Build per-device worker-to-tensix maps
-        // fabric_tensix_noc_coords_map_ is indexed by fabric_node_id, so process each device
-        for (auto* device : all_active_devices) {
-            auto device_workers = build_workers_by_column(device);
-            auto device_tensix_cores = get_tensix_cores_for_workers(device);
-
-            // Assign workers to tensix cores in contiguous chunks for this device
-            assign_workers_to_tensix_cores(device->id(), device_workers, device_tensix_cores, num_worker_channels);
-        }
-
-        channel_counts[ChannelTypes::WORKER_CHANNEL] = num_worker_channels;
-
-        // Relay channels: 3 channels (LOCAL_RELAY, EAST_OR_NORTH_RELAY, WEST_OR_SOUTH_RELAY)
-        channel_counts[ChannelTypes::RELAY_TO_MUX_CHANNEL] =
-            static_cast<uint32_t>(UdmMuxRelayToMuxChannelId::NUM_CHANNELS);
-
-        // Inter-mux forwarding channels: 3 channels (EAST_OR_WEST, WEST_OR_NORTH, NORTH_OR_SOUTH)
-        channel_counts[ChannelTypes::MUX_TO_MUX_CHANNEL] = static_cast<uint32_t>(UdmMuxInterMuxChannelId::NUM_CHANNELS);
-
-        // UDM mode does NOT have ROUTER_CHANNEL
-    } else {
-        // Legacy MUX mode: use topology-based channel count
-        // Legacy has ROUTER_CHANNEL and WORKER_CHANNEL
-        bool is_2D_routing = fabric_context_.is_2D_routing_enabled();
-
-        // Router channel count: 1 for 1D topologies, 3 for 2D topologies
-        channel_counts[ChannelTypes::ROUTER_CHANNEL] = builder_config::get_vc0_downstream_edm_count(is_2D_routing);
-        channel_counts[ChannelTypes::WORKER_CHANNEL] = 1;  // Always 1 worker channel in legacy mode
-    }
-
+    // Router channel count: 1 for 1D topologies, 3 for 2D topologies
+    channel_counts[ChannelTypes::ROUTER_CHANNEL] =
+        builder_config::get_vc0_downstream_edm_count(fabric_context_.is_2D_routing_enabled());
+    channel_counts[ChannelTypes::WORKER_CHANNEL] = 1;
     return channel_counts;
 }
 
-void FabricTensixDatamoverConfig::calculate_buffer_allocations(
-    const std::vector<tt_metal::Device*>& all_active_devices) {
+void FabricTensixDatamoverConfig::calculate_buffer_allocations() {
     const auto& hal = fabric_context_.get_hal();
 
     // Guard against division by zero
@@ -518,13 +241,10 @@ void FabricTensixDatamoverConfig::calculate_buffer_allocations(
     size_t l1_alignment = hal.get_alignment(tt_metal::HalMemType::L1);
 
     // Reserve space for both core types with proper alignment
-    space_per_risc_ = l1_size / num_used_riscs_per_tensix_;             // Split between MUX and RELAY
+    space_per_risc_ = l1_size / num_used_riscs_per_tensix_;
     space_per_risc_ = (space_per_risc_ / l1_alignment) * l1_alignment;  // Align down to L1 alignment
 
-    // Determine num_channels_for_mux and build channel type maps based on mode
-    // The helper function handles both UDM and Legacy modes internally
-    // Also builds worker_to_tensix_core_map_ in UDM mode
-    mux_channel_counts_ = calculate_mux_channel_counts(all_active_devices);
+    mux_channel_counts_ = calculate_mux_channel_counts();
 
     // Calculate total number of mux channels
     num_channels_for_mux_ = 0;
@@ -564,7 +284,6 @@ std::shared_ptr<FabricTensixDatamoverMuxConfig> FabricTensixDatamoverConfig::cre
     // Calculate the end address for this core's allocated L1 space
     size_t l1_end_address = base_l1_addresses_[core_id] + space_per_risc_;
 
-    // Both UDM and Legacy MUX modes use channel type maps now
     std::map<ChannelTypes, ChannelTypeConfig> channel_type_configs;
     for (const auto& [type, count] : mux_channel_counts_) {
         uint32_t num_buffers = mux_channel_buffer_counts_[type];
@@ -580,44 +299,9 @@ std::shared_ptr<FabricTensixDatamoverMuxConfig> FabricTensixDatamoverConfig::cre
     );
 }
 
-std::shared_ptr<FabricTensixDatamoverRelayConfig> FabricTensixDatamoverConfig::create_relay_config(
-    FabricTensixCoreType core_id) {
-    // Calculate the end address for this core's allocated L1 space
-    size_t l1_end_address = base_l1_addresses_[core_id] + space_per_risc_;
-
-    // Relay has only one channel type: ROUTER_CHANNEL
-    std::map<ChannelTypes, ChannelTypeConfig> channel_type_configs;
-    channel_type_configs[ChannelTypes::ROUTER_CHANNEL] = ChannelTypeConfig(
-        static_cast<size_t>(UdmRelayChannelId::NUM_CHANNELS),  // num_channels (relay has 1 channel)
-        num_buffers_per_channel_,                              // num_buffers_per_channel
-        buffer_size_bytes_full_size_channel_                   // buffer_size_bytes
-    );
-
-    return std::make_shared<FabricTensixDatamoverRelayConfig>(
-        fabric_context_,
-        *this,
-        channel_type_configs,         // channel_type_configs map (already sorted)
-        base_l1_addresses_[core_id],  // base_l1_address
-        l1_end_address                // l1_end_address
-    );
-}
-
 void FabricTensixDatamoverConfig::create_configs() {
-    // Get the fabric tensix config mode
-    auto fabric_tensix_config = fabric_context_.get_fabric_tensix_config();
-
-    switch (fabric_tensix_config) {
-        case tt::tt_fabric::FabricTensixConfig::MUX:
-            // MUX mode: only create mux config for MUX core type
-            configs_[FabricTensixCoreType::MUX] = create_mux_config(FabricTensixCoreType::MUX);
-            break;
-        case tt::tt_fabric::FabricTensixConfig::UDM:
-            // UDM mode: create mux config for MUX core type and relay config for RELAY core type
-            configs_[FabricTensixCoreType::MUX] = create_mux_config(FabricTensixCoreType::MUX);
-            configs_[FabricTensixCoreType::RELAY] = create_relay_config(FabricTensixCoreType::RELAY);
-            break;
-        case tt::tt_fabric::FabricTensixConfig::DISABLED:
-        default: break;
+    if (fabric_context_.get_fabric_tensix_config() == tt::tt_fabric::FabricTensixConfig::MUX) {
+        configs_[FabricTensixCoreType::MUX] = create_mux_config(FabricTensixCoreType::MUX);
     }
 }
 
@@ -753,157 +437,10 @@ std::pair<uint32_t, uint32_t> FabricTensixDatamoverConfig::get_termination_addre
         config->get_termination_signal_address(), tt::tt_fabric::TerminationSignal::IMMEDIATELY_TERMINATE);
 }
 
-const std::pair<uint32_t, uint32_t>* FabricTensixDatamoverConfig::get_tensix_noc_coords(
-    const FabricNodeId& fabric_node_id, routing_plane_id_t routing_plane_id, eth_chan_directions direction) const {
-    auto node_it = fabric_tensix_noc_coords_map_.find(fabric_node_id);
-    if (node_it == fabric_tensix_noc_coords_map_.end()) {
-        return nullptr;
-    }
-
-    auto plane_it = node_it->second.find(routing_plane_id);
-    if (plane_it == node_it->second.end()) {
-        return nullptr;
-    }
-
-    auto dir_it = plane_it->second.find(direction);
-    if (dir_it == plane_it->second.end()) {
-        return nullptr;
-    }
-
-    return &(dir_it->second);
-}
-
-const std::pair<uint32_t, uint32_t>* FabricTensixDatamoverConfig::get_active_tensix_noc_coords(
-    const FabricNodeId& fabric_node_id, routing_plane_id_t routing_plane_id, eth_chan_directions direction) const {
-    auto node_it = fabric_active_tensix_noc_coords_map_.find(fabric_node_id);
-    if (node_it == fabric_active_tensix_noc_coords_map_.end()) {
-        return nullptr;
-    }
-
-    auto plane_it = node_it->second.find(routing_plane_id);
-    if (plane_it == node_it->second.end()) {
-        return nullptr;
-    }
-
-    auto dir_it = plane_it->second.find(direction);
-    if (dir_it == plane_it->second.end()) {
-        return nullptr;
-    }
-
-    return &(dir_it->second);
-}
-
-std::set<std::pair<routing_plane_id_t, eth_chan_directions>> FabricTensixDatamoverConfig::get_missing_directions(
-    ChipId device_id) const {
-    auto it = missing_directions_per_device_.find(device_id);
-    if (it == missing_directions_per_device_.end()) {
-        return {};
-    }
-    return it->second;
-}
-
-bool FabricTensixDatamoverConfig::has_missing_directions(ChipId device_id) const {
-    auto it = missing_directions_per_device_.find(device_id);
-    return it != missing_directions_per_device_.end() && !it->second.empty();
-}
-
-size_t FabricTensixDatamoverConfig::get_core_index_for_direction(
-    ChipId device_id, routing_plane_id_t routing_plane_id, eth_chan_directions direction) const {
-    auto dev_it = direction_to_core_index_.find(device_id);
-    TT_FATAL(dev_it != direction_to_core_index_.end(), "Device {} not found in direction_to_core_index_", device_id);
-
-    auto plane_it = dev_it->second.find(routing_plane_id);
-    TT_FATAL(
-        plane_it != dev_it->second.end(),
-        "Routing plane {} not found for device {} in direction_to_core_index_",
-        routing_plane_id,
-        device_id);
-
-    auto dir_it = plane_it->second.find(direction);
-    TT_FATAL(
-        dir_it != plane_it->second.end(),
-        "Direction {} not found for device {}, routing plane {} in direction_to_core_index_",
-        static_cast<uint32_t>(direction),
-        device_id,
-        routing_plane_id);
-
-    return dir_it->second;
-}
-
-tt::tt_metal::CoreCoord FabricTensixDatamoverConfig::get_core_for_direction(
-    ChipId device_id, routing_plane_id_t routing_plane_id, eth_chan_directions direction) const {
-    size_t core_index = get_core_index_for_direction(device_id, routing_plane_id, direction);
-    TT_FATAL(
-        core_index < logical_fabric_mux_cores_.size(),
-        "Core index {} out of bounds for logical_fabric_mux_cores_ (size {})",
-        core_index,
-        logical_fabric_mux_cores_.size());
-    return logical_fabric_mux_cores_[core_index];
-}
-
-std::pair<uint32_t, uint32_t> FabricTensixDatamoverConfig::get_noc_xy_for_direction(
-    tt_metal::IDevice* device, routing_plane_id_t routing_plane_id, eth_chan_directions direction) const {
-    tt::tt_metal::CoreCoord logical_core = get_core_for_direction(device->id(), routing_plane_id, direction);
-    tt::tt_metal::CoreCoord translated_core = device->worker_core_from_logical_core(logical_core);
-    return {translated_core.x, translated_core.y};
-}
-
-FabricTensixDatamoverConfig::WorkerTensixInfo FabricTensixDatamoverConfig::get_worker_tensix_info(
-    ChipId device_id, const tt::tt_metal::CoreCoord& worker_coord) const {
-    auto device_it = worker_to_tensix_info_map_.find(device_id);
-    TT_FATAL(device_it != worker_to_tensix_info_map_.end(), "Device {} not found in worker tensix info map", device_id);
-    auto worker_it = device_it->second.find(worker_coord);
-    TT_FATAL(
-        worker_it != device_it->second.end(),
-        "Worker {} not found in tensix info map for device {}",
-        worker_coord,
-        device_id);
-    return worker_it->second;
-}
-
 // FabricTensixDatamoverBuilder implementation
-
-template <typename BuilderType, typename ConfigType>
-std::unique_ptr<BuilderType> FabricTensixDatamoverBuilder::create_builder(
-    FabricTensixCoreType core_type,
-    const FabricTensixDatamoverConfig& tensix_config,
-    const tt::tt_metal::CoreCoord& my_core_logical,
-    tt::tt_fabric::FabricNodeId local_fabric_node_id,
-    tt::tt_fabric::FabricNodeId remote_fabric_node_id,
-    uint32_t ethernet_channel_id,
-    uint32_t link_idx,
-    uint32_t noc_x,
-    uint32_t noc_y,
-    eth_chan_directions direction,
-    bool has_fabric_router) {
-    // Check if the core type is active (for relay, may return nullptr)
-    if (!tensix_config.is_core_id_active(core_type)) {
-        return nullptr;
-    }
-
-    // Get and cast the config to the appropriate type
-    auto config_base = tensix_config.get_config(core_type);
-    auto config = std::dynamic_pointer_cast<ConfigType>(config_base);
-    TT_FATAL(config != nullptr, "Expected config for core type {}", static_cast<int>(core_type));
-
-    // Create and return the builder
-    return std::make_unique<BuilderType>(
-        my_core_logical,
-        local_fabric_node_id,
-        remote_fabric_node_id,
-        ethernet_channel_id,
-        link_idx,
-        core_type,
-        noc_x,
-        noc_y,
-        config,
-        direction,
-        has_fabric_router);
-}
 
 FabricTensixDatamoverBuilder::FabricTensixDatamoverBuilder(
     std::unique_ptr<FabricTensixDatamoverMuxBuilder> mux_builder,
-    std::unique_ptr<FabricTensixDatamoverRelayBuilder> relay_builder,
     const tt::tt_metal::CoreCoord& logical_core,
     tt::tt_fabric::FabricNodeId local_fabric_node_id,
     tt::tt_fabric::FabricNodeId remote_fabric_node_id,
@@ -912,7 +449,6 @@ FabricTensixDatamoverBuilder::FabricTensixDatamoverBuilder(
     eth_chan_directions direction) :
     FabricDatamoverBuilderBase(noc_x, noc_y, direction),
     mux_builder_(std::move(mux_builder)),
-    relay_builder_(std::move(relay_builder)),
     logical_core_(logical_core),
     local_fabric_node_id_(local_fabric_node_id),
     remote_fabric_node_id_(remote_fabric_node_id) {
@@ -930,7 +466,6 @@ FabricTensixDatamoverBuilder FabricTensixDatamoverBuilder::build(
     std::vector<bool>&& sender_channel_injection_flags) {
     const auto& control_plane = fabric_context.get_control_plane();
     const auto& tensix_config = fabric_context.get_builder_context().get_tensix_config();
-    auto fabric_tensix_config = fabric_context.get_fabric_tensix_config();
 
     // Get core for this ethernet channel
     tt::tt_metal::CoreCoord my_core_logical = tensix_config.get_core_for_channel(device->id(), ethernet_channel_id);
@@ -941,148 +476,37 @@ FabricTensixDatamoverBuilder FabricTensixDatamoverBuilder::build(
     // Get link index (routing plane ID) from control plane using channel ID
     uint32_t link_idx = control_plane.get_routing_plane_id(local_fabric_node_id, ethernet_channel_id);
 
-    // Create mux builder (always needed in both MUX and UDM modes)
-    // has_fabric_router = true because this is a normal build with an actual eth channel/router
-    auto mux_builder = create_builder<FabricTensixDatamoverMuxBuilder, FabricTensixDatamoverMuxConfig>(
-        FabricTensixCoreType::MUX,
-        tensix_config,
+    TT_FATAL(tensix_config.is_core_id_active(FabricTensixCoreType::MUX), "The fabric tensix mux has no config");
+    auto mux_config =
+        std::dynamic_pointer_cast<FabricTensixDatamoverMuxConfig>(tensix_config.get_config(FabricTensixCoreType::MUX));
+    TT_FATAL(mux_config != nullptr, "Expected a mux config for the fabric tensix mux");
+    auto mux_builder = std::make_unique<FabricTensixDatamoverMuxBuilder>(
         my_core_logical,
         local_fabric_node_id,
         remote_fabric_node_id,
         ethernet_channel_id,
         link_idx,
+        FabricTensixCoreType::MUX,
         noc_x,
         noc_y,
-        direction,
-        true /* has_fabric_router */);
-
-    // Create relay builder (only in UDM mode if relay core is active)
-    std::unique_ptr<FabricTensixDatamoverRelayBuilder> relay_builder = nullptr;
-    if (fabric_tensix_config == tt::tt_fabric::FabricTensixConfig::UDM) {
-        relay_builder = create_builder<FabricTensixDatamoverRelayBuilder, FabricTensixDatamoverRelayConfig>(
-            FabricTensixCoreType::RELAY,
-            tensix_config,
-            my_core_logical,
-            local_fabric_node_id,
-            remote_fabric_node_id,
-            ethernet_channel_id,
-            link_idx,
-            noc_x,
-            noc_y,
-            direction,
-            true /* has_fabric_router - not used for relay*/);
-    }
-
-    auto builder = FabricTensixDatamoverBuilder(
-        std::move(mux_builder),
-        std::move(relay_builder),
-        my_core_logical,
-        local_fabric_node_id,
-        remote_fabric_node_id,
-        noc_x,
-        noc_y,
+        mux_config,
         direction);
 
-    // Set injection flags on the builder's configs
-    if (fabric_tensix_config == tt::tt_fabric::FabricTensixConfig::MUX) {
-        builder.set_sender_channel_injection_flags_from_vector(std::move(sender_channel_injection_flags));
-    }
-
+    auto builder = FabricTensixDatamoverBuilder(
+        std::move(mux_builder), my_core_logical, local_fabric_node_id, remote_fabric_node_id, noc_x, noc_y, direction);
+    builder.set_sender_channel_injection_flags_from_vector(std::move(sender_channel_injection_flags));
     return builder;
 }
 
-FabricTensixDatamoverBuilder FabricTensixDatamoverBuilder::build_for_missing_direction(
-    const FabricContext& fabric_context,
-    tt_metal::IDevice* device,
-    tt_metal::Program& /*program*/,
-    tt::tt_fabric::FabricNodeId local_fabric_node_id,
-    routing_plane_id_t routing_plane_id,
-    eth_chan_directions direction) {
-    const auto& control_plane = fabric_context.get_control_plane();
-    const auto& tensix_config = fabric_context.get_builder_context().get_tensix_config();
-    auto fabric_tensix_config = fabric_context.get_fabric_tensix_config();
-
-    // This method is only valid for UDM mode
-    TT_FATAL(
-        fabric_tensix_config == tt::tt_fabric::FabricTensixConfig::UDM,
-        "build_for_missing_direction is only valid in UDM mode");
-
-    // Get core for this (routing_plane_id, direction) pair (assigned in initialize_channel_mappings)
-    tt::tt_metal::CoreCoord my_core_logical = tensix_config.get_core_for_direction(device->id(), routing_plane_id, direction);
-
-    // Get NOC coordinates for this (routing_plane_id, direction) pair
-    auto [noc_x, noc_y] = tensix_config.get_noc_xy_for_direction(device, routing_plane_id, direction);
-
-    // Use the routing_plane_id as the link_idx
-    uint32_t link_idx = routing_plane_id;
-
-    // For missing directions, get remote_fabric_node_id from any valid neighbor direction
-    // We need a valid remote_fabric_node_id even for missing directions
-    FabricNodeId remote_fabric_node_id = local_fabric_node_id;
-    for (const auto& routing_dir : tt::tt_fabric::FabricContext::routing_directions) {
-        auto neighbors = control_plane.get_chip_neighbors(local_fabric_node_id, routing_dir);
-        if (!neighbors.empty()) {
-            remote_fabric_node_id = FabricNodeId(neighbors.begin()->first, neighbors.begin()->second[0]);
-            break;
-        }
-    }
-
-    // For missing directions, we don't have a real eth channel
-    // Use 0 as a placeholder - it's not used for anything meaningful in this case
-    uint32_t ethernet_channel_id = 0;
-
-    // Create mux builder only (no relay for missing directions since there's no router)
-    // has_fabric_router = false because this is a missing direction with no actual router
-    auto mux_builder = create_builder<FabricTensixDatamoverMuxBuilder, FabricTensixDatamoverMuxConfig>(
-        FabricTensixCoreType::MUX,
-        tensix_config,
-        my_core_logical,
-        local_fabric_node_id,
-        remote_fabric_node_id,
-        ethernet_channel_id,
-        link_idx,
-        noc_x,
-        noc_y,
-        direction,
-        false /* has_fabric_router */);
-
-    // No relay builder for missing directions - these are purely for inter-mux forwarding
-    std::unique_ptr<FabricTensixDatamoverRelayBuilder> relay_builder = nullptr;
-
-    return FabricTensixDatamoverBuilder(
-        std::move(mux_builder),
-        std::move(relay_builder),
-        my_core_logical,
-        local_fabric_node_id,
-        remote_fabric_node_id,
-        noc_x,
-        noc_y,
-        direction);
-}
-
 void FabricTensixDatamoverBuilder::create_and_compile(tt_metal::Program& program) {
-    // Always create and compile mux builder
     TT_FATAL(mux_builder_ != nullptr, "Mux builder must not be null");
     mux_builder_->create_and_compile(program);
-
-    // In UDM mode, also create and compile relay builder
-    if (relay_builder_ != nullptr) {
-        relay_builder_->create_and_compile(program);
-    }
 }
 
 tt::tt_fabric::SenderWorkerAdapterSpec FabricTensixDatamoverBuilder::build_connection_to_fabric_channel(
     uint32_t channel_id) const {
-    // This method connects to mux channels (for worker traffic, inter-mux forwarding, etc.)
     TT_FATAL(mux_builder_ != nullptr, "Mux builder must not be null");
     return mux_builder_->build_connection_to_fabric_channel(channel_id);
-}
-
-tt::tt_fabric::SenderWorkerAdapterSpec FabricTensixDatamoverBuilder::build_connection_to_relay_channel() const {
-    // This method connects to relay's channel (for router-to-relay traffic in UDM mode)
-    TT_FATAL(relay_builder_ != nullptr, "Relay builder must not be null in UDM mode");
-    constexpr uint32_t relay_channel_id = static_cast<uint32_t>(UdmRelayChannelId::ROUTER_CHANNEL);
-    return relay_builder_->build_connection_to_fabric_channel(relay_channel_id);
 }
 
 uint32_t FabricTensixDatamoverBuilder::get_noc_x() const { return FabricDatamoverBuilderBase::get_noc_x(); }
@@ -1096,11 +520,6 @@ eth_chan_directions FabricTensixDatamoverBuilder::get_direction() const {
 void FabricTensixDatamoverBuilder::append_upstream_routers_noc_xy(uint32_t noc_x, uint32_t noc_y) {
     TT_FATAL(mux_builder_ != nullptr, "Mux builder must not be null");
     mux_builder_->append_upstream_routers_noc_xy(noc_x, noc_y);
-}
-
-void FabricTensixDatamoverBuilder::append_relay_router_noc_xy(uint32_t noc_x, uint32_t noc_y) {
-    TT_FATAL(relay_builder_ != nullptr, "Relay builder must not be null in UDM mode");
-    relay_builder_->append_router_noc_xy(noc_x, noc_y);
 }
 
 void FabricTensixDatamoverBuilder::set_sender_channel_injection_flags_from_vector(std::vector<bool>&& flags) {

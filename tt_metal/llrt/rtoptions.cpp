@@ -1000,7 +1000,7 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
 
         // TT_METAL_ENABLE_FABRIC_VC2
         // Enables the third virtual channel (VC2) for single-hop neighbour exchange traffic.
-        // Only effective when intermesh VC is also enabled (2D + multi-mesh + Blackhole + no UDM/mux).
+        // Only effective when intermesh VC is also enabled (2D + multi-mesh + Blackhole + no mux).
         // Default: false
         // Usage: export TT_METAL_ENABLE_FABRIC_VC2=1
         case EnvVarID::TT_METAL_ENABLE_FABRIC_VC2: this->enable_fabric_vc2 = true; break;
@@ -1042,7 +1042,7 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
 
         // TT_METAL_FABRIC_GRAPH_BUILDER
         // EXPERIMENTAL: Builds fabric routers from the fabric graph (tt_metal/fabric/graph) instead of the
-        // stock builder. Tensix mux/UDM fabrics still use the stock builder.
+        // stock builder. Tensix mux fabrics still use the stock builder.
         // Default: false
         // Usage: export TT_METAL_FABRIC_GRAPH_BUILDER=1
         case EnvVarID::TT_METAL_FABRIC_GRAPH_BUILDER: this->fabric_graph_builder = true; break;

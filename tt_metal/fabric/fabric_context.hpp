@@ -100,7 +100,7 @@ public:
     // ============ Tensix Config Query ============
     // Read from the ControlPlane at construction
     tt::tt_fabric::FabricTensixConfig get_fabric_tensix_config() const { return fabric_tensix_config_; }
-    // Returns true if tensix is enabled (MUX or UDM mode)
+    // Returns true if the tensix mux extension is enabled
     bool is_tensix_enabled() const { return fabric_tensix_config_ != tt::tt_fabric::FabricTensixConfig::DISABLED; }
 
     // ============ Packet Specs ============
@@ -159,7 +159,7 @@ private:
 
     // ============ Private Implementation ============
     std::unordered_map<MeshId, bool> check_for_wrap_around_mesh(const ControlPlane& control_plane) const;
-    size_t compute_packet_header_size_bytes(const ControlPlane& control_plane) const;
+    size_t compute_packet_header_size_bytes() const;
     size_t compute_max_payload_size_bytes(const tt_metal::Hal& hal, tt::ARCH arch) const;
     size_t validate_and_apply_packet_size(const tt_metal::Hal& hal, tt::ARCH arch, size_t requested_size) const;
 

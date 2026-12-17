@@ -187,6 +187,23 @@
       "introduced_by_pr": 65577,
       "grace": "4w",
       "owners": ["ezaiakinTT"]
+    },
+    {
+      "id": "fabric-tensix-udm-config",
+      "description": "The fabric's Tensix-extension knob (FabricTensixConfig) and the Unified Datamovement knob (FabricUDMMode) are deprecated (tt-metal#69239). UDM mode itself was removed in that PR: FabricUDMMode::ENABLED is rejected. FabricTensixConfig::MUX keeps working for the grace period. Deprecated: the SetFabricConfig overload that takes the two knobs, FabricSettings::fabric_tensix_config / fabric_udm_mode, ttnn::device::create_cluster_aware_dispatch_config(type, axis, FabricTensixConfig), and in Python ttnn.FabricTensixConfig, ttnn.FabricUDMMode, the fabric_tensix_config / fabric_udm_mode arguments of ttnn.set_fabric_config and the fabric_tensix_config argument of ttnn.DispatchCoreConfig and ttnn._ttnn.device.create_dispatch_core_config. The SetFabricConfig and create_cluster_aware_dispatch_config overloads are [[deprecated]]. The FabricSettings fields carry no attribute: configure_fabric logs a deprecation warning when given FabricTensixConfig::MUX and fails on FabricUDMMode::ENABLED. Replacement: drop the arguments. The cleanup PR deletes these, the fabric's Tensix mux extension (fabric_tensix_builder*, fabric_router_mux_extension.cpp, the router's mux mode, the *_fabric_mux.yaml core descriptors) and their compatibility tests.",
+      "files": [
+        "tt_metal/api/tt-metalium/experimental/fabric/fabric_types.hpp",
+        "tt_metal/api/tt-metalium/experimental/fabric/fabric.hpp",
+        "ttnn/api/ttnn/device.hpp",
+        "ttnn/cpp/ttnn-nanobind/fabric.cpp",
+        "ttnn/cpp/ttnn-nanobind/device.cpp",
+        "ttnn/ttnn/device.py",
+        "ttnn/ttnn/__init__.py"
+      ],
+      "introduced_by_pr": 69239,
+      "deprecated_in": "0.85",
+      "grace": "4w",
+      "owners": ["SeanNijjar"]
     }
   ]
 }

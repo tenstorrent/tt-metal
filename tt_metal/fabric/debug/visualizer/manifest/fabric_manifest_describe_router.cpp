@@ -391,8 +391,7 @@ uint32_t get_assigned_stream_id(
                         return get_assigned_id(stream_role, index.vc, index.edge - 1);
                     case StreamRole::SENDER_PKTS_ACKED:
                     case StreamRole::SENDER_PKTS_COMPLETED:
-                    case StreamRole::VC2_RECEIVER_FREE_SLOTS:
-                    case StreamRole::TENSIX_RELAY_FREE_SLOTS: break;
+                    case StreamRole::VC2_RECEIVER_FREE_SLOTS: break;
                 }
                 TT_THROW(
                     "Fabric manifest: no source table describes a {} stream register",
