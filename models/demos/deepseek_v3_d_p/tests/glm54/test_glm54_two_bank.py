@@ -544,10 +544,13 @@ class _Stage:
             sets.append(ttnn.clone(idx))
         return sets
 
-    def pass2_forward(self, layer, slot, start, end, sets, hidden=None, metadata=None, *, consecutive=False):
+    def pass2_forward(
+        self, layer, slot, start, end, sets, hidden=None, metadata=None, *, consecutive=False, presend=False
+    ):
         mla = self.pass2[layer]
         scheduled = consecutive and self.window is not None and self.window.lookahead
-        index_set = pass1_index_set(self.config, layer)
+        # For the pre-send case the second layer reuses the first layer's top-k.
+        index_set = 0 if presend else pass1_index_set(self.config, layer)
         return mla.forward(
             hidden if hidden is not None else self.to_device(_chunk_rows(slot, layer, 2, start, end), start),
             self.rope,
@@ -557,6 +560,7 @@ class _Stage:
             actual_start=None if metadata is not None else start,
             actual_end=None if metadata is not None else end,
             indexer_indices=sets[index_set],
+            next_step=PresendStep(layer_offset=1) if presend and layer == LOOP_LAYERS[0] else None,
             metadata=metadata,
             attention=functools.partial(
                 mla.pass2_attention,
@@ -770,7 +774,33 @@ def test_two_bank_traced(mesh_device, window_format):
     chunk, the whole cache (both slots' bank A and window rings) equals the cache the eager pass left. Both passes start
     with every ring row set to a sentinel (NaN bytes), so a replay that skips a ring write leaves the sentinel and
     differs from eager, and a row that reads a ring row its chunk did not write turns NaN and fails the comparison."""
+    _check_two_bank_trace(mesh_device, window_format, presend=False)
+
+
+@pytest.mark.parametrize("window_format", FORMATS)
+@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.skipif(not is_blackhole(), reason="DSA ops are Blackhole-only")
+@pytest.mark.timeout(600)
+def test_three_way_traced(mesh_device, window_format, monkeypatch):
+    """Replay SDPA, bank A dispatch and chip-local history on disjoint workers."""
+    for flag in (
+        "EXPERIMENTAL_SHARED_WINDOW",
+        "WINDOW_LOCAL_HISTORY",
+        "WINDOW_FUSE",
+        "WINDOW_OVERLAP",
+        "WINDOW_THREE_WAY",
+    ):
+        monkeypatch.setenv("TT_GLM54_" + flag, "1")
+    _check_two_bank_trace(mesh_device, window_format, presend=True)
+
+
+def _check_two_bank_trace(mesh_device, window_format, *, presend: bool) -> None:
     stage = _Stage(mesh_device, window_format)
+    if presend:
+        sender = stage.pass2[LOOP_LAYERS[0]]
+        assert sender._history_core == ttnn.CoreCoord(8, 9)
+        assert sender._three_way_manager != sender._dispatch_prefetch_manager
+        sender._dispatch.presend = True
     # Keep the standalone capture for the ring and serial paths. Capture
     # the producer and its actual consumer together for a scheduled window.
     paired = stage.window is not None and stage.window.lookahead
@@ -782,7 +812,7 @@ def test_two_bank_traced(mesh_device, window_format):
 
     def forward(sets, hidden, metadata):
         return [
-            stage.pass2_forward(layer, None, None, None, sets, x, metadata, consecutive=paired)
+            stage.pass2_forward(layer, None, None, None, sets, x, metadata, consecutive=paired, presend=presend)
             for layer, x in zip(layers, hidden, strict=True)
         ]
 
@@ -809,7 +839,12 @@ def test_two_bank_traced(mesh_device, window_format):
     with TracedStep(
         mesh_device, lambda: forward(p_sets, p_hidden, p_meta), attach=attach, detach=lambda: attach(None)
     ) as trace:
+        if presend:
+            before = sender._dispatch.dispatches.copy()
         trace.capture()
+        if presend:
+            # TracedStep runs once for compilation and once for capture.
+            assert (sender._dispatch.dispatches - before) == {"ALL": 2, "PREFIX": 2, "REST": 2}
         stage.fill_rings(RING_SENTINEL_BYTE)
         filled = _byte_rows(stage.persistent_cache())
         assert (filled[:, :, ring] == RING_SENTINEL_BYTE).all(), "the ring rows were not reset to the sentinel"

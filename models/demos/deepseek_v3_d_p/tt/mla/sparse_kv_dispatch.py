@@ -157,7 +157,7 @@ class SparseKvDispatchPlanner:
         self._inbox = {}
         self._replay = {}
         self._buffers = {}
-        self._managers = {}  # query rows for prefix sends, or "history" for the history-only split
+        self._managers = {}  # Cached by the complete sub-device partition.
         self._join_tile = None  # see join_dispatch
         # layer index -> (plan, buffer parity): the plan whose prefix rows the previous attention step already sent,
         # beside its attention, into that buffer (None: the dense gather buffer)
@@ -253,15 +253,20 @@ class SparseKvDispatchPlanner:
         """(attention, dispatch) core grids for sparse_sdpa beside the next layer's prefix dispatch (dispatch_grids)."""
         return dispatch_grids(self.mesh_device.compute_with_storage_grid_size(), query_rows)
 
-    def prefetch_manager(self, query_rows: int):
+    def prefetch_manager(self, query_rows: int, *, history_core=None):
         """Sub-device manager that runs attention (sub-device 0, whose cores sparse_sdpa takes by default) beside the
         next layer's prefix dispatch (sub-device 1), on grids(query_rows). Created at init, outside any trace capture.
         """
-        if query_rows not in self._managers:
+        key = (query_rows, None if history_core is None else (history_core.x, history_core.y))
+        if key not in self._managers:
             attention, dispatch = self.grids(query_rows)
-            self._managers[query_rows] = self.mesh_device.create_sub_device_manager(
-                [ttnn.SubDevice([attention]), ttnn.SubDevice([dispatch])], 0
-            )
+            devices = [ttnn.SubDevice([attention]), ttnn.SubDevice([dispatch])]
+            if history_core is not None:
+                if attention.contains(history_core) or dispatch.contains(history_core):
+                    raise ValueError("History worker must be outside attention and dispatch")
+                worker = ttnn.CoreRange(history_core, history_core)
+                devices.append(ttnn.SubDevice([ttnn.CoreRangeSet([worker])]))
+            self._managers[key] = self.mesh_device.create_sub_device_manager(devices, 0)
         if self._join_tile is None:
             self._join_tile = ttnn.from_torch(
                 torch.zeros(1, 1, ttnn.TILE_SIZE, ttnn.TILE_SIZE),
@@ -271,7 +276,7 @@ class SparseKvDispatchPlanner:
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
             )
-        return self._managers[query_rows]
+        return self._managers[key]
 
     def history_prefetch_manager(self):
         """On the 12x10 grid a history-only transfer needs just the top row.

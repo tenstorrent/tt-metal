@@ -12,6 +12,7 @@ In the opt-in shared layout the planner alone sees a two-chunk suffix beyond the
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -34,9 +35,10 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache
 class _HistoryPrefetch:
     save_and_restore: Callable
     prefix: Callable | None
+    manager: ttnn.SubDeviceManagerId | None
 
     def __call__(self) -> None:
-        # History and the optional bank A send run in order on the same communication sub-device.
+        # Preserve enqueue order. A dedicated history worker can run independently of PREFIX.
         self.save_and_restore()
         if self.prefix is not None:
             self.prefix()
@@ -49,6 +51,7 @@ class TtGlm54LoopMLA(ttMLA):
         super().__init__(*args, **kwargs)
         self._two_bank = self._build_two_bank_index()
         self._window = None
+        self._history_core = None
         if self._two_bank.shared:
             # A separate history per transformer, even if two stages share a mesh.
             # Standalone MLA fixtures use the mesh's serial layer group.
@@ -67,6 +70,17 @@ class TtGlm54LoopMLA(ttMLA):
                 self._window = window_factory(self)
             if self._window.overlap:
                 self._history_manager = self._dispatch.history_prefetch_manager()
+                rows = self.indexer_indices_shape()[2]
+                if (
+                    os.getenv("TT_GLM54_WINDOW_THREE_WAY") == "1"
+                    and self._window.layout.local_history
+                    and self._window.fuse
+                    and rows == 160
+                ):
+                    # Overlap requires 12x10. Dispatch owns rows 0–2 and the
+                    # 80 SDPA workers end at (7,9). Keep both grids intact.
+                    self._history_core = ttnn.CoreCoord(8, 9)
+                    self._three_way_manager = self._dispatch.prefetch_manager(rows, history_core=self._history_core)
 
     def _pass2_distinct_rows(self) -> int:
         """Each pass-2 query can select its window in addition to the pass-1 top-k."""
@@ -149,8 +163,8 @@ class TtGlm54LoopMLA(ttMLA):
         return super()._kv_send(storage, output, plan, part, slot)
 
     def _beside_prefetch(self, prefetch, attention):
-        if isinstance(prefetch, _HistoryPrefetch) and prefetch.prefix is None:
-            with self._sub_device_manager(self._history_manager):
+        if isinstance(prefetch, _HistoryPrefetch) and prefetch.manager is not None:
+            with self._sub_device_manager(prefetch.manager):
                 out = attention()
                 prefetch()
                 return out
@@ -270,7 +284,13 @@ class TtGlm54LoopMLA(ttMLA):
         # first restore, last save and standalone calls stay serial.
         overlap = prepare_next and self._window.overlap
         if overlap:
-            prefetch = _HistoryPrefetch(lambda: self._window.save(metadata, local_layer, True), prefetch)
+            core = self._history_core if prefetch is not None and self._window.fuse else None
+            manager = self._history_manager if prefetch is None else None
+            if core is not None:
+                manager = self._three_way_manager
+            prefetch = _HistoryPrefetch(
+                lambda: self._window.save(metadata, local_layer, True, local_core=core), prefetch, manager
+            )
         out = self._finish_sparse_chunked_attn(
             tt_q=tt_q,
             kvpe_dev=MlaKvCache(format=kvpe_cache.format, storage=compact, geometry=kvpe_cache.geometry),

@@ -26,7 +26,8 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
         "Restore or save a 128-row pass-2 history across a 32-chip mesh. "
         "SAVE_RESTORE saves layer and restores layer + 1. RESTORE clears the selected history at start zero. All peers "
         "must provide identical metadata. Fixed owners require a dedicated persistent gather semaphore initialized "
-        "to zero. With local_history, omit the semaphore and reserve 128 rows per slot and layer on each chip.",
+        "to zero. With local_history, omit the semaphore and reserve 128 rows per slot and layer on each chip. "
+        "local_core optionally selects a worker for local SAVE_RESTORE alongside bank A dispatch.",
         &window_history_transfer,
         nb::arg("workspace"),
         nb::arg("history"),
@@ -40,7 +41,8 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
         nb::arg("slots"),
         nb::arg("sp_axis"),
         nb::arg("semaphore") = nb::none(),
-        nb::arg("local_history") = false);
+        nb::arg("local_history") = false,
+        nb::arg("local_core") = nb::none());
 
     nb::enum_<SparseKvDispatchPart>(
         mod,

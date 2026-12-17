@@ -18,12 +18,13 @@ namespace history {
 using namespace tt::tt_metal;
 constexpr uint32_t chips = 32;
 constexpr uint32_t window = 128;
-const CoreCoord core{0, 0};
+const CoreCoord default_core{0, 0};
 
 struct Params {
     WindowTransfer mode;
     uint32_t layer, layers, slots, sp_axis;
     bool local_history;
+    CoreCoord core;
     std::optional<GlobalSemaphore> semaphore;
 };
 struct Inputs {
@@ -40,6 +41,7 @@ struct Factory {
 
     static ProgramDescriptor descriptor(const Params& p, const Inputs& t, const MeshCoordinate& coord) {
         auto& mesh = *t.workspace.device();
+        const auto& core = p.core;
         ProgramDescriptor desc;
         KernelDescriptor k;
         k.kernel_source = p.local_history ? "ttnn/cpp/ttnn/operations/experimental/sparse_kv_dispatch/dispatch/device/"
@@ -179,6 +181,8 @@ struct Operation {
         return operation::hash_operation<Operation>(
             p.mode,
             p.local_history,
+            p.core.x,
+            p.core.y,
             p.layers,
             p.slots,
             p.sp_axis,
@@ -192,12 +196,18 @@ struct Operation {
         auto* mesh = t.workspace.device();
         TT_FATAL(p.layer < p.layers, "Invalid history layer");
         TT_FATAL(p.mode != WindowTransfer::SAVE_RESTORE || p.layer + 1 < p.layers, "Missing successor history");
+        if (p.core != default_core) {
+            TT_FATAL(
+                p.local_history && p.mode == WindowTransfer::SAVE_RESTORE, "Only local pairs can use a dedicated core");
+            const auto grid = mesh->compute_with_storage_grid_size();
+            TT_FATAL(p.core.x < grid.x && p.core.y < grid.y, "History worker is outside the compute grid");
+        }
         if (p.local_history) {
             TT_FATAL(!p.semaphore, "Chip-local history does not use a fabric semaphore");
         } else {
             TT_FATAL(
                 p.semaphore && p.semaphore->device() == mesh &&
-                    std::get<0>(p.semaphore->attribute_values()).contains(core),
+                    std::get<0>(p.semaphore->attribute_values()).contains(default_core),
                 "Expected a persistent history semaphore on core (0,0)");
         }
         std::vector<const Buffer*> buffers;
@@ -293,9 +303,11 @@ Tensor window_history_transfer(
     uint32_t slots,
     uint32_t sp_axis,
     const std::optional<GlobalSemaphore>& semaphore,
-    bool local_history) {
+    bool local_history,
+    const std::optional<CoreCoord>& local_core) {
     return ttnn::device_operation::launch<history::Operation>(
-        history::Params{mode, layer, layers, slots, sp_axis, local_history, semaphore},
+        history::Params{
+            mode, layer, layers, slots, sp_axis, local_history, local_core.value_or(history::default_core), semaphore},
         history::Inputs{workspace, history, slot, start, end});
 }
 }  // namespace ttnn::operations::experimental::sparse_kv_dispatch

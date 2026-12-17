@@ -12,6 +12,8 @@ With shared storage, TT_GLM54_WINDOW_OVERLAP=1 and TT_GLM54_WINDOW_FUSE=1
 independently schedule history alongside SDPA and pair consecutive transfers.
 TT_GLM54_WINDOW_LOCAL_HISTORY=1 reserves each entry on every chip and
 copies only the rows owned by that chip. Unset it for fixed-owner history.
+TT_GLM54_WINDOW_THREE_WAY=1 lets a fused chip-local transfer run beside
+bank A pre-send on a spare worker when overlap uses 160 query rows per chip.
 TT_GLM54_WINDOW_METRICS=1 prints allocator snapshots around capture.
 """
 
@@ -112,10 +114,10 @@ class SharedWindow:
     def lookahead(self) -> bool:
         return self.fuse or self.overlap
 
-    def save(self, metadata, layer: int, prepare_next: bool) -> None:
+    def save(self, metadata, layer: int, prepare_next: bool, *, local_core: ttnn.CoreCoord | None = None) -> None:
         mode = ttnn.experimental.WindowTransfer
         if prepare_next and self.fuse:
-            self.transfer(metadata, layer, mode.SAVE_RESTORE)
+            self.transfer(metadata, layer, mode.SAVE_RESTORE, local_core=local_core)
         else:
             self.transfer(metadata, layer, mode.SAVE)
             if prepare_next:
@@ -130,7 +132,7 @@ class SharedWindow:
             stride=self.history.buffer_aligned_page_size(),
         )
 
-    def transfer(self, metadata, layer, mode):
+    def transfer(self, metadata, layer, mode, *, local_core: ttnn.CoreCoord | None = None) -> None:
         ttnn.experimental.window_history_transfer(
             self.workspace,
             self.history,
@@ -142,6 +144,7 @@ class SharedWindow:
             sp_axis=self.sp_axis,
             semaphore=self.semaphore,
             local_history=self.layout.local_history,
+            local_core=local_core,
         )
 
     def write(self, values, metadata, tp_axis):
