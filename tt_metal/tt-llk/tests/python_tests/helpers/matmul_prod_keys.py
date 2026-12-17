@@ -569,9 +569,42 @@ def end_fold_off_cell(
     return key is not None and key in _END_FOLD_OFF
 
 
-# Half sync cells whose DEST flip drops the base write that the keep rule keeps for Bfp8_b outputs at LoFi and HiFi2. A table of this module only at this head:
-# llk_matmul_forms.h has no counterpart, and the production kernels do not read it; it selects the harness variants of a sweep.
-_KEEP_FLIP_OFF_ROWS = (("LoFi", True, False, "F16b", "B4", "B8", 2, 4, 8, 2, False, 1),)
+# The harness-only cell tables of matmul_harness_forms.h (tests/helpers/include), parsed here: the header is the source of truth. A row is
+# (fidelity, half sync, accumulate, in1, in0, output, rt, ct, k steps, throttle, packer L1 accumulate, inner blocks), as _GRID_MAIN_ROWS.
+_HARNESS_HEADER = (
+    Path(__file__).resolve().parents[2] / "helpers/include/matmul_harness_forms.h"
+).read_text()
+
+
+def _harness_cell_rows(table: str) -> tuple:
+    body = _HARNESS_HEADER.partition(table + "[] = {")[2].split("};")[0]
+    cells = re.findall(
+        r"\{MathFidelity::(\w+), (true|false), (true|false), DataFormat::(\w+), DataFormat::(\w+), DataFormat::(\w+), "
+        r"(\d+), (\d+), (\d+), (\d+), (true|false), (\d+)\}",
+        body,
+    )
+    assert cells, f"{table} not found in matmul_harness_forms.h"
+    return tuple(
+        (
+            fid,
+            sync == "true",
+            acc == "true",
+            _SHORT[DataFormat[i1]],
+            _SHORT[DataFormat[i0]],
+            _SHORT[DataFormat[o]],
+            int(rt),
+            int(ct),
+            int(kt),
+            int(thr),
+            l1 == "true",
+            int(nb),
+        )
+        for fid, sync, acc, i1, i0, o, rt, ct, kt, thr, l1, nb in cells
+    )
+
+
+# Half sync cells whose DEST flip drops the base write that the keep rule keeps for Bfp8_b outputs at LoFi and HiFi2: matmul_keep_flip_off_cells of matmul_harness_forms.h
+_KEEP_FLIP_OFF_ROWS = _harness_cell_rows("matmul_keep_flip_off_cells")
 _KEEP_FLIP_OFF = frozenset(_KEEP_FLIP_OFF_ROWS)
 
 

@@ -50,6 +50,27 @@ constexpr std::uint32_t matmul_kt_key = ckernel::matmul_form_k<
 #else
 constexpr std::uint32_t matmul_kt_key = MATMUL_KT_PER_SECTION;
 #endif
+#ifdef MATMUL_BLOCK
+// the python mirror (matmul_prod_keys.keep_flip_write) defines MATMUL_KEEP_FLIP_WRITE exactly for the blocks matmul_keep_flip_write gives
+constexpr bool matmul_keep_flip_block = ckernel::matmul_keep_flip_write(
+    MATH_FIDELITY,
+    dest_sync == ckernel::DstSync::SyncHalf,
+    MATMUL_BLOCK_ACC,
+    MATMUL_KEY_IN1,
+    MATMUL_KEY_IN0,
+    MATMUL_OUT_FORMAT,
+    MATMUL_BLOCK_RT,
+    MATMUL_BLOCK_CT,
+    MATMUL_BLOCK_KT,
+    MATMUL_BLOCK_THROTTLE,
+    MATMUL_BLOCK_L1_ACC,
+    MATMUL_BLOCK_NB);
+#ifdef MATMUL_KEEP_FLIP_WRITE
+static_assert(matmul_keep_flip_block, "MATMUL_KEEP_FLIP_WRITE is defined for a block that matmul_keep_flip_write does not keep the flip write for");
+#else
+static_assert(!matmul_keep_flip_block, "MATMUL_KEEP_FLIP_WRITE is not defined for a block that matmul_keep_flip_write keeps the flip write for");
+#endif
+#endif
 // main's form writes the address mods exactly as main does (the bias register too); the other forms skip that write
 constexpr bool matmul_bias_write = matmul_kt_key == 0;
 #ifdef MATMUL_FORCE_FORM_CHAR
@@ -208,14 +229,20 @@ constexpr bool matmul_dd_main_end = ckernel::matmul_main_section_end_class(
 #else
 constexpr bool matmul_dd_main_end = false;
 #endif
+// MATMUL_UNFUSED_POST (the cells MATMUL_FORM_KEYS.for_block marks unfused_post): main's separate post, the section end the cell is measured against
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_UNFUSED_POST)
+constexpr bool matmul_dd_section_end = true;
+#else
+constexpr bool matmul_dd_section_end = matmul_dd_main_end;
+#endif
 #ifdef ARCH_BLACKHOLE
 #ifdef MATMUL_ONE_STALL_END
 // the half sync section end of the matmul_block kernels (perf_matmul one-stall ids): one stall for the post and the DEST half flip
 #define MATMUL_DEST_DONE_ARGS    dest_sync, is_fp32_dest_acc_en, false /*next_op_sets_base*/, false /*main_section_end*/
 #define MATMUL_RM_DEST_DONE_ARGS MATMUL_DEST_DONE_ARGS
 #else
-#define MATMUL_DEST_DONE_ARGS    dest_sync, is_fp32_dest_acc_en, next_op_sets_base, matmul_dd_main_end
-#define MATMUL_RM_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en, false, matmul_dd_main_end
+#define MATMUL_DEST_DONE_ARGS    dest_sync, is_fp32_dest_acc_en, next_op_sets_base, matmul_dd_section_end
+#define MATMUL_RM_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en, false, matmul_dd_section_end
 #endif
 #else
 #define MATMUL_DEST_DONE_ARGS    dest_sync, is_fp32_dest_acc_en
@@ -378,14 +405,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_math_eltwise_unary_sfpu_params_(negate_on_sfpu_invariants, DST_INDEX + sfpu_tile, VectorMode::RC, 8 /* iterations */);
                     }
 #endif
-#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS)
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS) && !defined(MATMUL_UNFUSED_POST)
                     // main's form ends its section as main does: the fused post and the skipped base write are for the cells the table gives another form
                     [[maybe_unused]] constexpr bool matmul_main_math_form =
                         ckernel::matmul_default_form<MATH_FIDELITY, dest_sync, is_fp32_dest_acc_en, matmul_kt_key, MATMUL_OUT_FORMAT>() == '.';
 #else
                     [[maybe_unused]] constexpr bool matmul_main_math_form = false;
 #endif
+// MATMUL_UNFUSED_POST cells end the section as main does (post, then flip with the base write), also with a 16-bit DEST
+#if defined(MATMUL_KEEP_FLIP_WRITE) || defined(MATMUL_UNFUSED_POST)
+                    [[maybe_unused]] constexpr bool next_op_sets_base = false;
+#else
                     [[maybe_unused]] constexpr bool next_op_sets_base = !is_fp32_dest_acc_en && !matmul_main_math_form;
+#endif
                     // Without the Dest section (MATH_ISOLATE) no pack thread takes it over
                     if constexpr (PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE)
                     {
@@ -544,7 +576,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 205
         START_PERF_MEASURE("INIT")
-#line 480
+#line 484
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
             formats.pack_src,
             formats.pack_dst,
@@ -574,7 +606,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 220
         START_PERF_MEASURE("TILE_LOOP")
-#line 510
+#line 514
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
         }

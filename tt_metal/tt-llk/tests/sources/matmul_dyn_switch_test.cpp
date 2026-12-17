@@ -59,6 +59,27 @@ constexpr std::uint32_t matmul_kt_key = ckernel::matmul_form_k<
 #else
 constexpr std::uint32_t matmul_kt_key = MATMUL_KT_PER_SECTION;
 #endif
+#ifdef MATMUL_BLOCK
+// the python mirror (matmul_prod_keys.keep_flip_write) defines MATMUL_KEEP_FLIP_WRITE exactly for the blocks matmul_keep_flip_write gives
+constexpr bool matmul_keep_flip_block = ckernel::matmul_keep_flip_write(
+    MATH_FIDELITY,
+    dest_sync == ckernel::DstSync::SyncHalf,
+    MATMUL_BLOCK_ACC,
+    MATMUL_KEY_IN1,
+    MATMUL_KEY_IN0,
+    MATMUL_OUT_FORMAT,
+    MATMUL_BLOCK_RT,
+    MATMUL_BLOCK_CT,
+    MATMUL_BLOCK_KT,
+    MATMUL_BLOCK_THROTTLE,
+    MATMUL_BLOCK_L1_ACC,
+    MATMUL_BLOCK_NB);
+#ifdef MATMUL_KEEP_FLIP_WRITE
+static_assert(matmul_keep_flip_block, "MATMUL_KEEP_FLIP_WRITE is defined for a block that matmul_keep_flip_write does not keep the flip write for");
+#else
+static_assert(!matmul_keep_flip_block, "MATMUL_KEEP_FLIP_WRITE is not defined for a block that matmul_keep_flip_write keeps the flip write for");
+#endif
+#endif
 #ifdef MATMUL_FORCE_FORM_CHAR
 // a forced form does not apply to a block that keeps main's form
 constexpr bool matmul_force_form = !(matmul_kt_key == 0 && MATMUL_KT_PER_SECTION != 0);
@@ -346,8 +367,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     DYN_MATMUL(j);
                 }
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_FORM_KEYS) && defined(MATMUL_BLOCK)
+                // the cells that keep main's base write of the DEST flip (matmul_harness_forms.h); the section end stays the single stall end (main_section_end false)
+                [[maybe_unused]] constexpr bool matmul_main_flip_cell = ckernel::matmul_main_flip(
+                    MATH_FIDELITY, dest_sync == ckernel::DstSync::SyncHalf, MATMUL_BLOCK_ACC, MATMUL_KEY_IN1, MATMUL_KEY_IN0, MATMUL_OUT_FORMAT, MATMUL_BLOCK_RT, MATMUL_BLOCK_CT,
+                    MATMUL_BLOCK_KT, MATMUL_BLOCK_THROTTLE, MATMUL_BLOCK_L1_ACC, MATMUL_BLOCK_NB);
+#else
+                [[maybe_unused]] constexpr bool matmul_main_flip_cell = false;
+#endif
                 // the flag follows the DEST width: a 16 bit DEST skips the base write (the next section's matmul writes the offset per tile), a 32 bit one keeps it
-                [[maybe_unused]] constexpr bool next_op_sets_base = !is_fp32_dest_acc_en;
+#if defined(MATMUL_KEEP_FLIP_WRITE)
+                    [[maybe_unused]] constexpr bool next_op_sets_base = false;
+#else
+                    [[maybe_unused]] constexpr bool next_op_sets_base = !is_fp32_dest_acc_en && !matmul_main_flip_cell;
+#endif
                 _llk_math_dest_section_done_<MATMUL_DEST_DONE_ARGS>();
             }
         }
