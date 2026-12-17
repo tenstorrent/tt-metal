@@ -118,7 +118,8 @@ inline void _calculate_reciprocal_internal_(const int iterations) {
             out = sfpu_reciprocal_iter<0>(in);
         } else if constexpr (is_fp32_dest_acc_en) {
             // Approximate mode deliberately matches precise mode for FP32 Dest: one
-            // Newton step from the seed leaves up to 1711 ULP in FP32, two leave at most 1.
+            // Newton step from the seed leaves up to 1711 ULP in FP32, two leave at most 1
+            // for normal results (see the max_iter = 2 note above; subnormal results flush to ±0).
             out = sfpu_reciprocal_iter<2>(in);
         } else {
             out = sfpu_reciprocal_iter<1 /*max_iter*/, true /*round_to_bf16*/>(in);
