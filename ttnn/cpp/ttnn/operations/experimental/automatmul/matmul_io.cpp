@@ -12,6 +12,7 @@
 // tensors at any M are native (no op here; DESIGN.md §2.24).
 
 #include "native_matmul.hpp"
+#include "automatmul.hpp"  // dt_of (SPM2: was reached through the unity build's batch only)
 
 #include <cctype>
 #include <cstring>
@@ -195,8 +196,14 @@ std::shared_ptr<const prim::WeightLayout> sub_view(const std::shared_ptr<const p
             v->co[{x, y}] = base->co.at({x + x0, y + y0});
         }
     }
-    if (base->phys_x.size() >= size_t(x1 + 1)) {  // HRV: the rectangle's physical columns
+    if (base->phys_x.size() >= size_t(x1 + 1)) {  // HRV2: the rectangle's columns of the column model
         v->phys_x.assign(base->phys_x.begin() + x0, base->phys_x.begin() + x1 + 1);
+    }
+    v->die_phys_x.clear();  // HRV2: and of every die (the broadcast guard's)
+    for (const auto& px : base->die_phys_x) {
+        if (px.size() >= size_t(x1 + 1)) {
+            v->die_phys_x.emplace_back(px.begin() + x0, px.begin() + x1 + 1);
+        }
     }
     v->readers.clear();  // (bank anchors: BANDS / ROWS only, not planned on a sub-device)
     for (const auto& r : base->readers) {
@@ -239,6 +246,18 @@ Tensor io_impl(
     };
     if (!a_in.is_allocated() || a_in.storage_type() != StorageType::DEVICE) {
         refuse("the input must be a tensor allocated on the device");
+    }
+    // USE2 (DESIGN.md 2.51): operands on another device are user input (the device operation's TT_FATAL before)
+    if (w.storage_type() == StorageType::DEVICE && a_in.device() != w.device()) {
+        refuse("the input and the weight are on different devices");
+    }
+    if (output.has_value() && (!output->is_allocated() || output->storage_type() != StorageType::DEVICE ||
+                               output->device() != a_in.device())) {
+        refuse("output_tensor must be allocated on the input's device");
+    }
+    if (bias.has_value() && (!bias->is_allocated() || bias->storage_type() != StorageType::DEVICE ||
+                             bias->device() != a_in.device())) {
+        refuse("bias must be a tensor allocated on the input's device");
     }
     if (a_in.logical_shape().rank() < 2) {
         refuse("input must be [..., M, K] (rank >= 2), got rank " + std::to_string(a_in.logical_shape().rank()));
@@ -321,7 +340,7 @@ Tensor io_impl(
     }
     // NAT-4 (NAT-5): block-float activations in 16x32 tiles are read as they are by the tiny-tile BANDS plans (the
     // pages at the buffer's aligned page size).
-    // NAT5 (DESIGN 2.50): fp32 tiny tiles are refused until the native read is right. The route before NAT5
+    // NAT5 (DESIGN 2.54): fp32 tiny tiles are refused until the native read is right. The route before NAT5
     // (ttnn::typecast to bf16) is wrong on Blackhole: typecast of fp32 16x32 / 8x32 tiles corrupts every tile row but
     // the first (8x32: all of them); ttnn's untilize of fp32 16x32 tiles too (no retile is correct); and the tiny-tile
     // plans' native fp32 read was wrong on some plans (QB2 290011, 2048 x 2048: M 48 / 256 16x32, M 32 8x32).
@@ -330,7 +349,7 @@ Tensor io_impl(
     if (a.dtype() == DataType::FLOAT32 && a.tensor_spec().tile().get_height() != 32 &&
         prim::debug::get_or("FP32_TINY", "") != "native") {
         refuse("a float32 activation in " + std::to_string(a.tensor_spec().tile().get_height()) +
-               "x32 tiles is not served yet (open, DESIGN 2.50: ttnn's typecast / untilize of these tiles is wrong on "
+               "x32 tiles is not served yet (open, DESIGN 2.54: ttnn's typecast / untilize of these tiles is wrong on "
                "Blackhole, and the native read is not validated); pass 32x32 tiles, or fallback=True (ttnn.matmul "
                "reads them correctly)");
     }

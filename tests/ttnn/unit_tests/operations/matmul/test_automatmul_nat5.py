@@ -188,7 +188,7 @@ def test_nat5_in0_column_offset_refused(device):
 @pytest.mark.parametrize("tile, M", [((16, 32), 16), ((16, 32), 32), ((16, 32), 48), ((16, 32), 64), ((16, 32), 128),
                                      ((16, 32), 256), ((8, 32), 8), ((8, 32), 32)])
 def test_nat5_fp32_tiny_tiles(device, tile, M, K):
-    """float32 activations in 16x32 / 8x32 tiles: refused (open, DESIGN 2.50), and fallback=True gives the right result
+    """float32 activations in 16x32 / 8x32 tiles: refused (open, DESIGN 2.54), and fallback=True gives the right result
     (ttnn.matmul reads them correctly). Regression (NAT5): the route before NAT5 typecast the input to bf16, and
     ttnn.typecast of fp32 tiny tiles is wrong on BH from the second tile row on (8x32: every row); no io test had fp32 in
     tiny tiles. A bf16 weight: tt-metal refuses a block-float weight with 8-row tiles on its multicast configs."""

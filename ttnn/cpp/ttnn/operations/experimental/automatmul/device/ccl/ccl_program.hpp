@@ -52,6 +52,7 @@ struct CclEnv {
     std::function<std::vector<uint32_t>(const std::vector<Core>&, uint32_t k)> sems_n;
     std::string kernel_dir;
     std::vector<uint32_t> a_accessor_ct{0, 0}, out_accessor_ct{0, 0}, w_accessor_ct{0, 0};
+    std::vector<uint32_t> bias_accessor_ct;  // GCL2: the fused bias's TensorAccessorArgs (empty: no bias)
 };
 
 // One _dispatch.MeshLauncher: the per-die descriptors (index = die), the per-core io-address args (the same on every
@@ -82,6 +83,8 @@ struct Spec {
     uint32_t n = N;
     bool gen = false;
     bool mc = false;  // GCL: the multicast gather (XAG_MC: FusedAG on a general group)
+    // GCL2: G in natural K order (XAG_NAT: a weight read in place in its natural K order), the store-and-forward gather
+    bool nat = false;
     void set_group(const RingGeo& g);
 
     Spec(uint32_t Mt, uint32_t Ktl, uint32_t L, uint32_t depth = 8, uint32_t nslot = 12, uint32_t mode = 1,
@@ -104,7 +107,7 @@ struct AgPlan {  // FusedAG.__init__
 };
 AgPlan plan_fused_ag(
     const WeightLayout& w, const cost::CostEpi& epi, uint32_t kbw, uint32_t S, const RingGeo& ring,
-    const cost::Geometry& geo);
+    const cost::Geometry& geo, bool out_l1 = false);
 
 struct RsPlan {  // FusedRS / FusedRS1 / FusedRSD.__init__
     double t_step = 0;
@@ -122,6 +125,10 @@ RsPlan plan_fused_rsd(const WeightLayout& w, uint32_t Nb, uint32_t S, const Ring
 // ------------------------------------------------------------------------------------------------ builders
 struct AgIo {
     uint32_t x = 0, w = 0, out = 0, g = 0;  // the activation, weight, output and gathered buffer addresses
+    uint32_t tb = 2048;  // GCL2: the activation's tile bytes (bf16 2048, bf8 1088, bf4 576): the gathered pages
+    bool nat = false;    // GCL2: natural G and a natural-K weight (XAG_NAT, AMM_KMAP)
+    uint32_t bias = 0;   // GCL2: the fused bias's address (Epilogue::bias; CclEnv::bias_accessor_ct)
+    bool out_l1 = false; // GCL2: an L1 interleaved output
 };
 std::vector<CclLaunch> build_fused_ag(
     const WeightLayout& w, const Epilogue& epi, uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t S,
@@ -145,6 +152,6 @@ std::vector<CclLaunch> build_fused_rsd(
 // the standalone gather: io [x, g] as (x -> io 0, g -> io 2)
 CclLaunch build_all_gather(
     uint32_t S, uint32_t K, uint32_t kbw, uint32_t ilv, uint32_t L, const CclEnv& env, uint32_t x_addr,
-    uint32_t g_addr);
+    uint32_t g_addr, uint32_t tb = 2048, bool nat = false);
 
 }  // namespace ttnn::experimental::prim::automatmul::ccl

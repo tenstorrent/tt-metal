@@ -106,8 +106,14 @@ void kernel_main() {
             }
             Cur c1 = cur;
             c1.adv(1);
+#ifdef XAG_NAT
+            const uint32_t pg0 = fromx ? cur.xp() : cur.gn(nat_slice(sk));  // GCL2: natural G (RS is never natural)
+            const uint32_t pg1 = fromx ? c1.xp() : c1.gn(nat_slice(sk));
+            (void)phoff;
+#else
             const uint32_t pg0 = (fromx ? cur.xp() : cur.gp(g.src)) + phoff;
             const uint32_t pg1 = (fromx ? c1.xp() : c1.gp(g.src)) + phoff;
+#endif
             noc_async_read_set_trid(itrid);
             amm_dram_read(page_noc(base, pg0, noc_index), slot + POFF, TB);
             amm_dram_read(page_noc(base, pg1, noc_index), slot + POFF + TB, TB);
@@ -130,6 +136,11 @@ void kernel_main() {
             h->to_chip_multicast(
                 tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(first ? MC_RA : MC_RB)});
             const bool brk = MC_RA != MC_RB && i + 1 == nlow;
+#elif defined(XAG_NAT)
+            lc[2] = cur.gn(nat_slice(sk));  // GCL2: the neighbour's natural G holds this slice at the same pages
+            lc[3] = c1.gn(nat_slice(sk));
+            h->to_chip_unicast(1);
+            constexpr bool brk = false;
 #else
             lc[2] = cur.gp(g.dst) + phoff;
             lc[3] = c1.gp(g.dst) + phoff;
@@ -150,6 +161,9 @@ void kernel_main() {
 #ifdef XAG_MC
                 lc[0] = lcopy ? cur.ga(MC_RANK) : 0xffffffffu;
                 lc[1] = c1.ga(MC_RANK);
+#elif defined(XAG_NAT)
+                lc[0] = lcopy ? cur.gn(NAT_RANK) : 0xffffffffu;  // GCL2: the own slice at its natural columns
+                lc[1] = c1.gn(NAT_RANK);
 #else
                 lc[0] = lcopy ? cur.gp(0) : 0xffffffffu;
                 lc[1] = c1.gp(0);

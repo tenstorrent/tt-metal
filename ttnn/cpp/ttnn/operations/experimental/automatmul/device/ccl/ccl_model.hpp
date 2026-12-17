@@ -57,6 +57,18 @@ inline constexpr double WR_DOOR_CYC = 45.8;  // _mode1d.WR_DOOR_CYC (a DRAM door
 inline constexpr std::array<uint32_t, 3> XRD_CBS{24, 25, 26};
 inline constexpr uint32_t XRD_NSP = 24, XRD_DEPTH = 8, XRD_NSO = 8;
 inline constexpr uint32_t L1_CB_BUDGET_2D = 1400 * 1024;
+// GCL2 (DESIGN.md 2.52): the CB room of the device a collective is planned for (ccl_ops sets it from the allocator,
+// as native_matmul's cb_room: the L1 below the lowest occupied address, e.g. the argument-table store), less the 2D
+// writers' fence CB (FENCE_CB, 128 B on every core, added by program_2d). The fused programs' CB budget (plan_2d, the
+// RS stash) is min(L1_CB_BUDGET_2D, this); unset (offline): L1_CB_BUDGET_2D, as before
+uint32_t ccl_cb_budget();
+struct CclRoomScope {
+    std::optional<uint32_t> old;
+    explicit CclRoomScope(std::optional<uint32_t> room);
+    ~CclRoomScope();
+    CclRoomScope(const CclRoomScope&) = delete;
+    CclRoomScope& operator=(const CclRoomScope&) = delete;
+};
 inline constexpr double INF = std::numeric_limits<double>::infinity();
 inline constexpr std::pair<uint32_t, uint32_t> GRID{11, 9};  // the fused programs' matmul grid (row 9 left free)
 
@@ -160,6 +172,7 @@ struct Plan2DArgs {
     std::optional<uint32_t> Nt;
     bool rem = true;
     uint32_t m_mult = 1;
+    bool out_l1 = false;  // GCL2: an L1 interleaved output (the 2D writers' L1 pages)
 };
 std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, uint32_t S, const Plan2DArgs& a);
 // _mm2d._cfg_out's rounded terms of a chunk (what the RS prices read)
@@ -201,7 +214,7 @@ struct AgPrice {
 // ring nullptr: offline (T_PKT_US); else the FusedAG placement's packet time (choose_workers with the XAG_* loops)
 AgPrice price_ag(
     const WeightLayout& w, const cost::CostEpi& epi, uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t S,
-    const AmmPlan& amm, const RingGeo* ring = nullptr, const cost::Geometry* geo = nullptr);
+    const AmmPlan& amm, const RingGeo* ring = nullptr, const cost::Geometry* geo = nullptr, bool out_l1 = false);
 std::string choose_ag(const AgPrice& p);
 
 struct RsPhase {
@@ -259,6 +272,8 @@ std::vector<std::pair<uint32_t, uint32_t>> step_runs(
 std::vector<std::pair<uint32_t, uint32_t>> rsd_runs(uint32_t r, uint32_t k, uint32_t Nbt, uint32_t n = N);
 
 // The epilogue the fused programs run with: act_variant(act_key(act), "bf16"), bf16 output.
-cost::CostEpi ccl_epi(const std::optional<std::string>& act);
+// GCL2: the activation (gathered) dtype, the output dtype and a fused bias (2D epilogue); defaults: X8's bf16 call
+cost::CostEpi ccl_epi(const std::optional<std::string>& act, Dt idt = Dt::BF16, Dt odt = Dt::BF16, bool bias = false,
+                      Dt bdt = Dt::BF16);
 
 }  // namespace ttnn::experimental::prim::automatmul::ccl

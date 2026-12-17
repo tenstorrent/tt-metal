@@ -11,7 +11,7 @@
 // What it prices: no whole program, only the data-movement pieces the cost models (cost1d, cost2d, cost_bands*,
 // ccl_model) assemble: the latency of one lone read or packet (lat_read, lat_oneway, mc_packet, credit_chain), the
 // time one DRAM door spends per read or write (door_read_cycles, wr_door_cyc), the share of a door or link a flow gets
-// when several contend (rr_shares, door_share, hol_waits, maxmin, maxmin_fill, rule_r, portfair), and routes / trees
+// when several contend (rr_shares, door_share, hol_waits, maxmin, maxmin_fill, rule_r), and routes / trees
 // (route, mc_tree) the callers feed to those solvers.
 // Structure: latencies are sums along the path (issue + NIU in / out + hops + service + flits: the pieces happen one
 // after the other). Rates are minima over the resources a flow crosses (a flow is no faster than its slowest link,
@@ -105,8 +105,7 @@ inline double door_read_floor(double nbytes) {
 inline constexpr double DOOR_LAT_CYC = 144.0;
 // DOOR_RD: reads one DRAM door holds accepted, each held until its response's tail leaves the door's NIU. Measured:
 // NTP 266622 (72 requests queue below row 7 = 8 door reads + 4 x 16 flits). DESIGN §2.30, §2.32 CMO round 4, §2.33.
-// DOOR_HOL_N: reads door_hol_frac simulates per (k, cap); a numerical sample size, not a hardware value.
-inline constexpr int DOOR_RD = 8, DOOR_HOL_N = 20000;
+inline constexpr int DOOR_RD = 8;
 // RISC cycles to issue one read at the poll floor: one CMD_CTRL poll (a NoC register load of >= 7 cycles, ~6 stall)
 // + 5 register writes + ~13 loop instructions; loops under ~24 instructions sit at 32. Measured: N1 disassembly
 // (fp_model/n1/isa_loops) and zones. DESIGN §2.18 N1 "Issue cost per request", §2.25 ISR.
@@ -300,12 +299,17 @@ Route mc_tree(int noc, XY src, const std::array<int, 4>& rect, const std::vector
 
 // Flits on the wire: one header per <= PKT_MAX packet + ceil(bytes / 64) data flits. Spec: ISA NoC/README.md.
 int64_t flits(double nbytes);
-// a door column's request FIFO head-of-line: the fraction of the door rate each of k busy doors delivers. The four
-// doors of a column take reads from one request FIFO in order, each only while it holds < cap accepted reads; the
-// readers' door order is random (a fixed LCG), each door serves one read per slot. Computed by a small deterministic
-// simulation of n reads, memoized per (k, cap, n): a modelling choice (random bank order) checked against Measured NTP
-// 266622 (1 / 0.945 / 0.913 / 0.900 at 1-4 doors). DESIGN §2.33 round 6, §2.32 CMO round 4.
-double door_hol_frac(int k, int cap = DOOR_RD, int n = DOOR_HOL_N);
+// a door column's request FIFO head-of-line: the fraction of the door rate each of k busy doors delivers (k <= 4: a
+// column has four doors). The column's doors take reads from one request FIFO in order, each only while it holds
+// < DOOR_RD accepted reads; the readers' door order is random (uniform over the k busy doors: a modelling choice),
+// each door serves one read per slot. Derived (PLN, DESIGN §2.50): the exact stationary value of that slotted chain
+// (states: the doors' outstanding counts when the FIFO head blocks; per slot every busy door serves one, the blocked
+// read joins its door, further reads join while their door has room; the fraction = E[busy doors] / k): k = 2
+// (2 cap + 1) / (2 cap + 2) = 17 / 18, k = 3 1029108784107784169 / 1125253248977475313, k = 4 0.894347065741728 (a
+// 91-digit rational), solved exactly over the 9 / 45 / 165 reachable states. It replaces the 20 000-read LCG run of the
+// same chain (0.945 / 0.913 / 0.900, sampling noise up to 0.006). Measured NTP 266622 round 5: 0.976 / 0.94 /
+// 0.86-0.87 at 2-4 doors. DESIGN §2.33 round 6, §2.32 CMO round 4.
+double door_hol_frac(int k);
 // AICLK cycles one door spends on one read of nbytes with k doors of its column busy: the max of three resources, any
 // of which can bind: the channel's bytes behind the column FIFO (nbytes / (ch_bclk(f) x door_hol_frac(k))), the
 // per-request floor T_REQ_MIN, and the response's flits on the door's one link. Gives 576 / 1088 / 2048 B one door
@@ -336,14 +340,11 @@ using Flows = std::vector<std::pair<Route, double>>;
 std::vector<double> maxmin(const Flows& flows, const Caps& cap = {});
 // water-fill cap over demands (in the caller's order) -> shares in that order
 std::vector<double> fill(double cap, const std::vector<double>& demands);
-// Rates under round robin between a router output's input ports, then between the flows of one port: a damped fixed
-// point (0.5 old + 0.5 offered per iteration, at most iters, stops below 1e-3 B/clk change). DESIGN §2.18, §2.36 PSF.
-std::vector<double> portfair(const Flows& flows, const Caps& cap = {}, int iters = 40);
 // PSF step 3 (DESIGN.md 2.36): max-min rates by progressive filling, exactly: every unfrozen flow's rate rises
 // together; a link that fills freezes its unfrozen flows, a flow also freezes at its demand. At most one step per
 // link. At a link that fills, every port is within its port-fair share of the rates it then carries (the ports'
 // totals sum to the capacity), so the port-fair rule freezes the same flows; portfair's damped iteration instead
-// settles on one point of a continuum of port-fair fixed points (DESIGN.md 2.36).
+// settled on one point of a continuum of port-fair fixed points (DESIGN.md 2.36; removed by PLN, §2.47).
 std::vector<double> maxmin_fill(const Flows& flows, const Caps& cap = {});
 // PSF step 3 (rule R, DESIGN.md 2.36 / 2.33): the measured merge rule. Every router output serves its active input
 // ports by flit-level round robin: a link's capacity is water-filled over its input ports (a port gets at most what
@@ -366,10 +367,6 @@ RulePrep rule_prep(const Flows& flows);
 std::vector<double> rule_run(const RulePrep& p, const Caps& cap = {});
 // The share one flow asking for everything gets when it water-fills cap with flows asking others_sorted.
 double level(double cap, const std::vector<double>& others_sorted);
-// portfair's rates recomputed each time a flow lands (a fluid event loop over the flows' sizes).
-// paths / sizes in the caller's order -> (time the last flow lands, landing time per flow; -1 for flows of 0 bytes)
-std::pair<double, std::vector<double>> portfair_finish(
-    const std::vector<Route>& paths, const std::vector<double>& sizes, const Caps& cap, int iters = 40, double tol = 1e-3);
 
 // Fabric streams (N7, DESIGN §2.17.X3: the per-die "Ethernet cap" is NoC links): each stream a flow worker -> its
 // Ethernet core, max-min on 64 B/clk links, no faster than its RISC loop (loop_us). -> us per packet. Open: the shared

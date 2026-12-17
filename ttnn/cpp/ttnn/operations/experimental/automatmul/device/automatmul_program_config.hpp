@@ -45,6 +45,55 @@ inline constexpr uint32_t BL1_TT2 = 1;      // L1 weight: tt-metal's in1 read (t
 inline constexpr uint32_t BL1_WFLUSH = 2;   // L1 output: each subblock flushed, one write barrier at the kernel end
 inline constexpr uint32_t BL1_SPLIT = 4;    // L1 weight: the NoC1 RISC reads the odd tiles of every block (with TT2)
 inline constexpr uint32_t BL1_INPLACE = 8;  // L1 weight sharded by batch: each core's shard is its in1 CB
+// NWT R1 / SPM (DESIGN.md 2.43 R1): sparse_matmul on the batched mode's program shape (Automatmul2DChunk::sparse). The
+// item space of kernels/amm_sparse.h: T items over the mask's pages (rows of E bf16 entries; t = r E + e; in0 batch r
+// when D0 = E (b-sparse), t when D0 = 1 (a-sparse, both)), or the index row's k ids over the outer batches (indexed:
+// T = rows x k, expert ids[t mod k], in0 batch t / k (D0 = k) or t (D0 = 1)).
+struct AutomatmulSparse {
+    uint32_t T = 0;           // items
+    uint32_t E = 1;           // entries per mask row (the weight's experts)
+    uint32_t D0 = 1;          // 1: in0 batch = t; else in0 batch = the row (mask) / t / k (indexed)
+    uint32_t pages = 1;       // mask rows (1: the index row)
+    uint32_t page_bytes = 0;  // bytes of a mask row / the index row
+    uint32_t k = 0;           // indexed: ids (0: mask mode)
+    bool a_sparse = false;    // (informational: the call's is_input_a_sparse)
+    bool zero_fill = false;   // an expanded output: the inactive slots written as zeros
+    uint32_t cap = 0;         // a compact output [1, nnz, M, N]: nnz slots, item j of group g at slot g + j G
+    bool res = false;         // SPM: the resident activation (the in0 CB holds the row block; same-row items replay)
+
+    static constexpr auto attribute_names =
+        std::forward_as_tuple("T", "E", "D0", "pages", "page_bytes", "k", "a_sparse", "zero_fill", "cap", "res");
+    auto attribute_values() const {
+        return std::forward_as_tuple(T, E, D0, pages, page_bytes, k, a_sparse, zero_fill, cap, res);
+    }
+};
+// the scratch layout of kernels/amm_sparse.h build_list (build_sparse_program's CBs 6 / 7, cost2d::plan_sparse's L1):
+// the rows at a 64 B stride, the lists (slot and aux, 2 B each per item; the in1 reader-writer also the inactive slots),
+// 64 B for the fence's aligned scratch
+inline uint32_t sparse_stride(uint32_t page_bytes) { return (page_bytes + 63) / 64 * 64; }
+inline uint32_t sparse_scratch_bytes(uint32_t pages, uint32_t page_bytes, uint32_t T, bool in1rw) {
+    return (pages * sparse_stride(page_bytes) + T * (in1rw ? 6u : 4u) + 64 + 63) / 64 * 64;
+}
+inline uint32_t sparse_stride(const AutomatmulSparse& sp) { return sparse_stride(sp.page_bytes); }
+inline uint32_t sparse_scratch_bytes(const AutomatmulSparse& sp, bool in1rw) {
+    return sparse_scratch_bytes(sp.pages, sp.page_bytes, sp.T, in1rw);
+}
+// PV (DESIGN 2.43 PV): the NoCs swapped, as tt-metal's reuse program places them: the in0 RISC (RISCV_1) reads on NoC0,
+// the in1 RISC (RISCV_0: weight reads, output writes) on NoC1. NoC0 routes X then Y, so a read's response reaches its
+// reader down the reader's own column; NoC1 routes Y then X, so the responses to readers that share a grid row share
+// that row's links (a row-shaped shard grid: P V's 8 heads on one row; exabox 286127 I0_READ 1572 cycles = the row
+// link's 1221 flits + latency). Priced per assignment (cost2d l1_link_flits).
+inline constexpr uint32_t BL1_N0 = 16;
+// L1SAT (DESIGN 2.43 L1SAT): the batched program's cores on the grid's diagonals instead of row-major: core i at
+// (x, y) = ((i mod gy + i / gy) mod gx, i mod gy), a bijection onto the gx x gy grid, so n cores take at most
+// ceil(n / gy) cores of a row and about n / gx of a column. The L1-to-L1 streams converge on the readers' rows (NoC1:
+// Y then X) or columns (NoC0: X then Y); row-major placement packs 32 readers into three rows. Not with INPLACE (the
+// shard cores). Priced per placement (cost2d l1_link_flits).
+inline constexpr uint32_t BL1_DIAG = 32;
+// L1SAT: the batched program's cores strided over the rows: core i = j gx + x at (x, (st j + x) mod gy), st =
+// gy / ceil(n / gx) for n cores, so a column's readers sit st rows apart (NoC0 brings responses down the reader's
+// column) and a row's readers spread over the columns (NoC1 along the reader's row). Not with INPLACE.
+inline constexpr uint32_t BL1_STRIDE = 64;
 
 // One program of a 2D multicast call (_mm2d.program_2d; tt-metal's MatmulMultiCoreReuseMultiCastProgramConfig program
 // reading the weight from the strip layout). A call runs its chunks as consecutive programs into one output.
@@ -65,6 +114,7 @@ struct Automatmul2DChunk {
     uint32_t bq = 0;            // NAT round 3: the batched mode: batches per core (0: not batched)
     uint32_t bg = 1;            // ... batch groups (cores: Nt / pcn columns x bg groups)
     uint32_t bl1 = 0;           // NWT-3: the batched mode's L1 variant flags (mm2d_program.hpp BL1_*; 0: none)
+    std::optional<AutomatmulSparse> sparse;  // NWT R1: sparse_matmul (bq: the most items a group can get)
     // R2D (DESIGN 2.49): an in-place interleaved weight (WeightLayout::out_perm) read in natural column order, tile by
     // tile through its TensorAccessor (the il read), so each writer's columns are consecutive output columns (no
     // AMM_OUT_PERM_WB scatter over an L1-sharded output's shard cores). Only with out_perm; planned behind 2D_NATW.
@@ -72,11 +122,11 @@ struct Automatmul2DChunk {
 
     static constexpr auto attribute_names = std::forward_as_tuple(
         "Mt", "Nt", "mt0", "nt0", "ibw", "sub_h", "sub_w", "rem", "pcm", "pcn", "l1acc", "read_ahead", "cb_budget",
-        "in0_amm", "tr", "nob", "nobw", "bq", "bg", "bl1", "natw");
+        "in0_amm", "tr", "nob", "nobw", "bq", "bg", "bl1", "sparse", "natw");
     auto attribute_values() const {
         return std::forward_as_tuple(
             Mt, Nt, mt0, nt0, ibw, sub_h, sub_w, rem, pcm, pcn, l1acc, read_ahead, cb_budget, in0_amm, tr, nob, nobw,
-            bq, bg, bl1, natw);
+            bq, bg, bl1, sparse, natw);
     }
 };
 
