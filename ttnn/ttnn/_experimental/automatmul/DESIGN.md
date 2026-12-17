@@ -10331,7 +10331,7 @@ F = the fast readers, S = the slowest, the busiest door's FIFO):
   |---|---|---|---|
   | qb2 sub86o_m32 prep d1 / d2 / d3 | 2/16 tt blind (12.383) | 2/8 tt near (12.347 / 12.379 / 12.379) | 290745 ABBA new / old: 13.164 / 13.161 vs 13.223 / 13.230 (d1), 13.016 / 13.015 vs 13.253 / 13.250 (d2), 13.019 / 13.020 vs 13.255 / 13.250 (d3): **0.995 / 0.982 / 0.982** (as 289411); tt-metal 14.36 (d1): 0.917 |
   | qb2 sub86o_m32 prep, fabric on | 2/8 tt near (13.271) | 2/8 amm near (13.024) | 290745 d0 under FABRIC_BIT=1: amm 13.308 / 13.313 vs tt 13.372 / 13.375 us: **0.995** (tt-metal 14.67: 0.907) |
-  | glx il_q27_inproj_m128 prep, fabric on | 2/32 amm near (72.267) | 2/16 amm near (72.502) | Galaxy ABBA queued (290746, below) |
+  | glx il_q27_inproj_m128 prep, fabric on | 2/32 amm near (72.267) | 2/16 amm near (72.502) | 290746 (bh-glx-110-a09u02 die 6) under FABRIC_BIT=1: ibw 16 71.024 / 70.869 vs ibw 32 72.434 / 72.429 us: **0.979** (at 1.02 vs 1.07 GHz solved: the 75 W cap); tt-metal 82.72 / 83.01: 0.857 |
 
   Prices only: qb2 sub84 prep -2.9 % (d1-d3 -1.4 %), glx sub84 prep +1.1 %, qb2 sub86o prep -1.9 %, qb2 t5120 prep
   +0.5 %, qb2 il_q27_inproj fabric +0.1 %. Accuracy (551): stamped -0.00922 / 0.06465 -> -0.00925 / 0.06460 (glx
@@ -10364,8 +10364,11 @@ span_closed: FIT-3's posted-output tail beside PLN2's bias wait, both kept); thi
 (USE2 2.51, GCL2 2.52, HRV2 2.53). Offline against 5ae5e0daca8: 332 runs 1 pick / 8 prices, 498 per-die 3 / 9 (qb2
 sub86o d1-d3, measured above), fabric on 3 / 7 (glx il_q27_inproj, qb2 sub86o (measured above), glx tra_m32). The one
 move the base's changes add: **glx tra_m32 prep pcn 1 ibw 16 -> pcn 2 ibw 16 1x2** (both tt near; 13.865 -> 13.819, the
-door factor between grid points at the 75 W Galaxy's solved clock; FIT3 measured the pair a tie, §2.48); its forced
-ABBA is in the Galaxy job (290746). Accuracy (551): stamped -0.00744 / 0.06446 -> -0.00747 / 0.06438 (glx
+door factor between grid points at the 75 W Galaxy's solved clock; FIT3 measured the pair a tie, §2.48); 290746 (forced ABBA, die 6): pcn 2 1x2 13.701 / 13.692 vs pcn 1 13.522 / 13.520 us: **the move is 1.3 % slower** (both
+under tt-metal's 16.02: 0.855). The door factor between grid points prices pcn 2 0.3 % under pcn 1 where the device
+runs it 1.3 % over: the sub-device-like coupled near layout at pcn 2 1x2 (12 x 3 box) is the light side PLN-5 names. Not
+separable from the door-factor fix (one mechanism, whose other four moves measure 0.5-2.1 % faster); the coordinator
+decides (held / landed: see the report). Accuracy (551): stamped -0.00744 / 0.06446 -> -0.00747 / 0.06438 (glx
 il_q27_inproj +0.026 / +0.011, glx sub84 -0.015, glx tra_m32 -0.008 closer), solved +0.00617 / 0.05576 -> +0.00612 /
 0.05584. krn audit fabric off 830 / 858 clean, on 830 / 857 clean, batched 192 clean both, coverage clean but the 12
 GCL refusals; determinism bit-identical (reps, fresh threads, fabric on, per-die); planning max 68 ms (cold).
@@ -10404,8 +10407,10 @@ build, -Werror; template v2 (pln2_ibw15w.sbatch = PLN's), reset first, end reset
 scripts `scratchpad/pln2/job/scripts`, outputs `scratchpad/pln2/dev/out_290745`).** test_automatmul_door_clock 9
 passed (6 door configs at 25 MHz steps + 3 trb in place), test_automatmul_plan_determinism 1 passed. ABBA (cmp4r, prep):
 the table above (every moved QB2 pick faster than the pick it replaces and under tt-metal's best). PCC 0.999965 every
-arm. No kernel changed: no race run. Galaxy 290746 (il_q27_inproj_m128 under FABRIC_BIT ABBA, the tests, pcn 3 ibw 4 /
-8 zones) queued at report time.
+arm. No kernel changed: no race run. Galaxy 290746 (bh-glx-110-a09u02 die 6 (0x3ffb), same tree, template v2, reset first,
+end reset served, host reset on exit rc 0; `scratchpad/pln2/dev/out_290746`): door_clock 9 passed, determinism 1 passed;
+the il_q27_inproj fabric move 0.979 and the tra_m32 move 1.013 (tables above); the tile read pcn 3 ibw 4 54.921 / 54.932
+/ 54.963 us (288114: 55.13), pcn 3 ibw 8 42.678 / 42.679 / 42.684 (zones in prof_g3_4 / prof_g3_8 for PLN-4).
 
 
 ### 2.48 Every price constant classified; what counts as a first-principles input (FIT, 2026-12-17)
