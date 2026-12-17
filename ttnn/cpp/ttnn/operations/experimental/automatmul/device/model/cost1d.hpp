@@ -80,6 +80,9 @@ struct Geo {
     int gx = 11, gy = 10;
     std::optional<std::vector<int>> phys_x;
     int oy = 0;  // NAT-4: a sub-device view's first die row (its logical row y is die row y + oy)
+    // FIT2 (DESIGN.md 2.48 piece 8): the columns the 1D placement is decided on when they differ from phys_x (the harvest
+    // margin prices a placement made on the column model with the routes of a 5- or 7-west die)
+    std::optional<std::vector<int>> place_x;
     auto operator<=>(const Geo&) const = default;
     XY phys(const Core& c) const;  // _geometry(geo).phys[c]
 };
@@ -201,6 +204,8 @@ std::vector<std::pair<int, double>> door_kresp(
 inline constexpr double KRESP_F_STEP = 0.1;  // GHz (N15)
 // the clock door_kresp is evaluated at: f on a KRESP_F_STEP grid within [F_MIN, F_MAX] (N15 kresp_clock)
 double kresp_clock(double f);
+// PLN2: the grid point at or below (up false) / at or above (up true) f (ch_time_us's door factor between grid points)
+double kresp_grid(double f, bool up);
 // TRC: the dispatch terms of program_1d (cost1d_dispatch.cpp; the price is max(period, in-replay dispatch))
 int64_t n_rects(const std::vector<Core>& cores);
 int64_t kernel_ranges(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner);

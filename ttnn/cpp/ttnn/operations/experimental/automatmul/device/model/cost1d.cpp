@@ -39,6 +39,7 @@
 #include <cmath>
 #include <deque>
 #include <cstdlib>
+#include <functional>
 #include <exception>
 #include <limits>
 #include <map>
@@ -203,6 +204,9 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
     }
     const auto px = phys_cols(geo);
     auto phys = [&](const Core& c) { return XY{px[c.first], int(c.second) + 2}; };
+    // FIT2 piece 8: the placement's own columns (the model's under the harvest margin), the routes on px
+    const std::vector<int> pxp = geo.place_x && int(geo.place_x->size()) >= geo.gx ? *geo.place_x : px;
+    auto phys_pl = [&](const Core& c) { return XY{pxp[c.first], int(c.second) + 2}; };
     std::vector<std::vector<std::pair<int, int64_t>>> sl(n);  // (bank, width) per slice
     for (int64_t i = 0; i < n; ++i) {
         const int64_t n0 = i * pcn, n1 = std::min(Nt, (i + 1) * pcn);
@@ -238,12 +242,12 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
             std::vector<Core> cores;
             for (int64_t x = 0; x < gxg; ++x) {
                 const Core c{uint32_t(x), uint32_t(row)};
-                if ((phys(c).first < 9) == (ex == 0)) {
+                if ((phys_pl(c).first < 9) == (ex == 0)) {
                     cores.push_back(c);
                 }
             }
             std::stable_sort(cores.begin(), cores.end(),
-                             [&](const Core& a, const Core& c) { return -phys(a).first < -phys(c).first; });
+                             [&](const Core& a, const Core& c) { return -phys_pl(a).first < -phys_pl(c).first; });
             std::vector<int64_t> mine;
             for (int64_t i = 0; i < n; ++i) {
                 if (major[i] == b) {
@@ -283,7 +287,7 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
             std::vector<std::tuple<int, int64_t, int64_t>> pairs;
             for (int64_t i = 0; i < n; ++i) {
                 for (size_t k = 0; k < cl.work.size(); ++k) {
-                    pairs.emplace_back(cost::Geometry::hops0(noc::EP_NOC0[major[i]], phys(cl.work[k])), i, int64_t(k));
+                    pairs.emplace_back(cost::Geometry::hops0(noc::EP_NOC0[major[i]], phys_pl(cl.work[k])), i, int64_t(k));
                 }
             }
             std::sort(pairs.begin(), pairs.end());
@@ -357,6 +361,39 @@ const Layout& need_layout(const std::shared_ptr<const std::optional<Layout>>& p)
 // Python-era debug hooks fixed at their defaults (the C++ op does not read them; _debug.py refuses them, DESIGN §2.19):
 bool out_wflush() { return true; }               // OUT_WFLUSH_DEFAULT "1" (debug hook 1D_WFLUSH unset)
 bool out_noc1(bool dout) { return dout; }        // debug hook 1D_WNOC unset: NoC1 for a DRAM output (CLK, DESIGN §2.18)
+
+// FIT-3 (DESIGN.md 2.48): three mechanisms of the 1D kernel span that the price did not have, read from sub84's zones
+// in each core's own clock (288011; BSM: per-tile wall clocks are offset by position, so cross-core raw stamps carry
+// up to ~1 k cycles of offset). Debug hook 1D_FIT3 (_debug.py): "0" prices without them (A / B only); default on.
+// (1) PRE_1D_CYC: the in1 reader's preamble, kernel start -> its first request (mm2d_in1_sender_writer.cpp, BRISC):
+//     COUNTED (class K) from the mock-device JIT ELF (sub84-shaped il read, pcn 4 ibw 8): after wait_for_go, 25 16 B
+//     lines run cold (the arg-table init, the args, the accessor, cb_reserve_back, the first column's address, the
+//     read's command-buffer poll and register writes; Blackhole: instruction prefetcher off, I$ invalidated at launch,
+//     a line from L1 >= 8 cycles, ISA InstructionCache.md) + one NOC_CMD_CTRL poll (a NoC register load >= 7 cycles):
+//     25 x 8 + 7 = 207. Stamped: 148 + 50 (kernel start -> I1_RSV -> end, two zones of ~20 each) + the 10 lines after
+//     the reserve: ~240. The strip branch shares the prologue up to the read loop.
+// (2) the last-served reader on a binding response link (resp_link_priced, where that link, not the channel term, is
+//     the block's shared bound): every reader's block crosses the same
+//     link, which the other readers keep busy across block boundaries, so the reader whose responses that link serves
+//     last cannot overlap its next block's issue with the link: its block k + 1 is in the link's queue only its re-issue
+//     (barrier -> push -> reserve -> first request: IL_ISS0) and the request's one-way trip after its block k landed.
+//     Block 0 (all readers issue together): the first response and barrier (L_RD_IN1) + the link's block; later blocks:
+//     the link's block + the re-issue. 288011 (pcn 4 ibw 8, own clocks): the slow half of the readers lands every
+//     2.24-2.26 k, the fast half 2.08-2.09 k; priced 2.02 k + 249 = 2.27 k (was 2.15 k for every reader).
+// (3) the writer's tail is serial (amm_out_r1.h): the last subblock's posted writes, each holding the write command
+//     buffer while its packet streams out (C_ISS_FLOOR + its flits: 65 cycles a 2 KB page; stamped 72-77, 288412),
+//     then the fence round from cold (FIT-1's once-per-program round, noc::fence_early_round_cyc: fence-early's closing
+//     issue() over the last subblock's banks, flush-first's finish() over every bank written) and the last fence read's
+//     round trip (noc::fence_cyc(0)); where the doors' write pace binds, the door's last write + that read's service and
+//     return (the round trip less the request's one-way trip). The price took the larger of the writes and the fence
+//     round trip. sub84 (4 pages, 4 banks): 292 + 210 + 455 = 957 against ~965 stamped (288412 fence-early less its
+//     zones) and 775 before.
+bool fit3_enabled() { return debug::get_or("1D_FIT3", "1") != "0"; }
+constexpr double PRE_1D_LINES = 25.0, L1_LINE_CYC = 8.0, NOC_REG_POLL_CYC = 7.0;
+double pre_1d_cyc() { return fit3_enabled() ? PRE_1D_LINES * L1_LINE_CYC + NOC_REG_POLL_CYC : 0.0; }
+// a posted page's issue on the writer's chain: the issue floor + the packet's flits (the command buffer takes the next
+// write when the previous packet has left)
+double posted_page_cyc(double page_bytes) { return noc::C_ISS_FLOOR + noc::wr_flits(page_bytes); }
 
 // The 1D TDP activity's power per busy cycle of a LoFi 1x1 subblock vs 1x4 (PR_LOFI_1x1: bf8 0.75, bf4 0.91; 1.0
 // otherwise). FITTED: a lumped ratio measured in MEAS_cp s2 (s9 gives bf4 0.86; register class COMP). The duty form
@@ -562,10 +599,34 @@ double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, d
     const auto lp = layout_ptr(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner);
     const Layout& lay = need_layout(lp);
     const double chb = noc::ch_bclk(f);
-    std::vector<std::pair<int, double>> slow;
+    // PLN2 (DESIGN.md 2.54): the door factor between kresp_clock's grid points. door_kresp's door time T(g) (cycles) is
+    // made non-increasing on the grid (§2.50); between grid points the factor of the grid point below, s(g_dn), scales
+    // with the channel time at f, capped by T(g_up), the door's time at the grid point above (its schedule is feasible
+    // at f < g_up). The door time in cycles is then non-increasing as f falls everywhere, not only on the grid:
+    // rounding f to the nearest grid point applied the factor of g_dn to the channel time at f > g_dn, a saw of up to
+    // +7 % in cycles at each half step as the clock fell (sub84 prep forced pcn 3 ibw 8 near: 17102 -> 16741 -> 16381
+    // -> 16020 -> 16993 cycles at 1.075 / 1.05 / 1.025 / 1.0 / 0.975 GHz). HELD (coordinator, 2026-12-17): one of its
+    // moves measured slower (Galaxy tra_m32 prep pcn 1 -> pcn 2 1x2, +1.3 %, 290746): debug hook 1D_KGRID=1 opts in
+    // (A / B only); the default is the nearest grid point's factor, as before
+    const bool kgrid = debug::get_or("1D_KGRID", "") == "1";
+    std::vector<std::pair<int, double>> slow_dn, slow_up;
+    const double g_up = kresp_grid(f, true), chb_up = noc::ch_bclk(g_up);
     if (!lb) {
-        slow = door_kresp(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner, kresp_clock(f));
+        slow_dn = door_kresp(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner,
+                             kgrid ? kresp_grid(f, false) : kresp_clock(f));
+        if (kgrid) {
+            slow_up = door_kresp(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner, g_up);
+        }
     }
+    const auto factor = [](const std::vector<std::pair<int, double>>& sl, int b) {
+        double s = 1.0;
+        for (const auto& [bk, v] : sl) {
+            if (bk == b) {
+                s = v;
+            }
+        }
+        return s;
+    };
     bool any = false;
     double ch = 0.0;
     for (int b = 0; b < 8; ++b) {
@@ -573,14 +634,14 @@ double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, d
         if (!rb) {
             continue;
         }
-        double s = 1.0;
-        for (const auto& [bk, v] : slow) {
-            if (bk == b) {
-                s = v;
-            }
-        }
-        const double v = s * double(ibw) * (double(rb) / chb + double(rq) * req_occ(double(rb) / double(rq), chb)) +
-                         act_b / chb + act_b / cfg.atbv() * req_occ(cfg.atbv(), chb);
+        const auto row = [&](double cb) {
+            return double(ibw) * (double(rb) / cb + double(rq) * req_occ(double(rb) / double(rq), cb));
+        };
+        const double door =
+            kgrid ? std::min(factor(slow_dn, b) * row(chb), factor(slow_up, b) * row(chb_up))
+                  : factor(slow_dn, b) * double(ibw) *
+                        (double(rb) / chb + double(rq) * req_occ(double(rb) / double(rq), chb));
+        const double v = door + act_b / chb + act_b / cfg.atbv() * req_occ(cfg.atbv(), chb);
         if (!any || v > ch) {
             ch = v;
             any = true;
@@ -866,7 +927,9 @@ std::pair<double, double> out_writer(int64_t Mt, int64_t Nt, double st, double o
             // writer RISC cycles per flushed subblock of st pages: (st + 1) x the issue floor, one per page and one per
             // subblock. Derived: noc::C_ISS_FLOOR (32, DESIGN §2.25); the form is N14's "writer issue per flushed
             // subblock" (§2.18), the per-subblock floor's own derivation is not recorded
-            return {st * noc::C_ISS_FLOOR + noc::C_ISS_FLOOR, door};
+            // FIT-3 (3): a posted page holds the command buffer while it streams (C_ISS_FLOOR + its flits)
+            const double pg = (fit3_enabled() && out_posted()) ? posted_page_cyc(2048.0 * osc) : noc::C_ISS_FLOOR;
+            return {st * pg + noc::C_ISS_FLOOR, door};
         }
         return {c2::writer_cycles("dram", st, "max", n), door};
     }
@@ -1658,6 +1721,16 @@ double il_tail_frac(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64
 // fitted barrier tail. Debug hook 1D_ILSTV (_debug.py): "0" prices trb with DBK-1's tail as before (A / B only);
 // default on
 bool il_stv_enabled() { return debug::get_or("1D_ILSTV", "") != "0"; }
+// PLN2 (DESIGN.md 2.54, PLN-3): il_starve's clock grid (its feasibility envelope, in the price below). A numerical
+// resolution, not a fitted value: a price between grid points is il_starve's at the grid point above (an upper bound in
+// cycles: the door terms of up to one step more)
+constexpr double STV_F_STEP = 0.025;
+// the grid point at or above f (exact in integer MHz), at most F_MAX
+double stv_grid_up(double f) {
+    const double step_mhz = STV_F_STEP * 1e3;
+    const double g = std::ceil(std::nearbyint(f * 1e6) / (step_mhz * 1e3)) * step_mhz / 1e3;
+    return std::min(g, clk::F_MAX);
+}
 // a door column's four doors (banks 0-3 at x 0, 4-7 at x 9) share one request queue (request VC 1, §2.30)
 constexpr int IL_COL_DOORS = 4;
 
@@ -2651,6 +2724,13 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double w = wdc.first / fk, door_cyc = wdc.second;
     const double p_act = double(sh * sw) * act_cyc / fk +
                          (cfg.bias ? cost2d::bias_sub_cycles(double(sh * sw)) / fk : 0.0);  // NAT: + the bias pass
+    // PLN2 (DESIGN.md 2.54, PLN-2): the fused bias read. mm2d_in1_sender_writer (SKIP_MCAST) reads the core's pcn bias
+    // tiles after its K loop, on the in1 RISC that then writes the output: pcn page issues (C_ISS1_REQ) and one lone
+    // DRAM page's round trip (L_PAGE_DRAM, its fixed part at the clock as L0), from the core's last in1 landing. The
+    // compute's first bias pass (mm2d_compute: cb_wait_front(bias) at the last block's first subblock) waits for it,
+    // and the writer starts after it
+    const double bias_lat =
+        cfg.bias ? double(pcn) * C::C_ISS1_REQ / fk + noc::at_clock_us(C::L_PAGE_DRAM, noc::G_DOOR_NS, f) : 0.0;
     // KRN (DESIGN.md 2.41): a DRAM output goes posted; the writer's closing step is the fence in place of the last
     // subblock's ack round trip. KRN7 (DESIGN.md 2.41 "fence-early, priced"): the writer's fence is priced both ways and
     // the cheaper is the program's (Terms::fence_early; the debug hook FENCE_EARLY forces one). Flush-first: after the
@@ -2670,6 +2750,19 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // the arm the sub-prices use before the pick (the il T_of closure): forced, else fence-early (the usual pick)
     bool fe = fe_any && fe_mode != FenceEarly::Off;
     auto rtt_of = [&](bool e) { return e ? rtt_fe : rtt_ff; };
+    // FIT-3 (3): a posted DRAM output's closing step after the last subblock's writes, in series with them: the fence
+    // round from cold (fence-early: the closing issue() over the last subblock's banks; flush-first: finish() over every
+    // bank written; FIT-1: the same once-per-program round, noc::fence_early_round_cyc) and the last read's round trip
+    const bool f3w = fit3_enabled() && fe_any;
+    auto f3_tail = [&](bool e) {
+        return e ? noc::fence_early_round_cyc(int(std::min<int64_t>(8, std::max<int64_t>(1, l_h * l_w)))) +
+                       noc::fence_cyc(0)
+                 : noc::fence_early_round_cyc(int(std::min<int64_t>(8, Mt * pcn))) + noc::fence_cyc(0);
+    };
+    // when the doors' write pace binds, the last fence read waits at its door behind the writes: the fence ends that
+    // read's service and its response's trip after the door's last write (the round trip less the request's one-way
+    // trip, half the torus round trip)
+    const double f3_door_back = noc::fence_cyc(0) - noc::lat_oneway(double(noc::FENCE_RT_HOPS) / 2.0);
     // the kernel span from the last block's compute end: each subblock of the last block is packed at its share of the
     // block (+ the epilogue p_act) and written one at a time (w each); the DRAM doors' paced phase from the first
     // packed subblock; the closing ack one write round trip after the last subblock (rtt + C_WPG per page). Summed
@@ -2679,11 +2772,12 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const bool e = fe_arm.value_or(fe);
         const double last_start = C_last - t_blk - reload;
         const double per_sub = (t_blk + reload) / double(nsub);
-        double wr = std::max(r1v, last_start);
+        const double b_rdy = cfg.bias ? r1v + bias_lat : NEG;  // PLN2 (PLN-2): the bias tiles landed
+        double wr = std::max({r1v, b_rdy, last_start});
         double avail = last_start;
         std::optional<double> first;
         for (int64_t j = 0; j < nsub; ++j) {
-            avail = std::max(avail, last_start + double(j + 1) * per_sub) + p_act;
+            avail = std::max({avail, last_start + double(j + 1) * per_sub, j == 0 ? b_rdy : NEG}) + p_act;
             if (!first) {
                 first = avail;
             }
@@ -2691,6 +2785,13 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
                 wr += fe_round / fk;
             }
             wr = std::max(wr, avail) + w;
+        }
+        if (f3w) {  // FIT-3 (3)
+            wr += f3_tail(e) / fk;
+            if (door_cyc != 0.0) {
+                wr = std::max(wr, *first + (door_cyc + f3_door_back) / fk);
+            }
+            return std::max({wr, C_last, avail});
         }
         if (door_cyc != 0.0) {  // the DRAM doors' write service from the first packed subblock on
             wr = std::max(wr, *first + door_cyc / fk);
@@ -2706,7 +2807,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     if (ilq && t_ilr) {  // IBW round 11: T from the last block's compute end (the last landing at 0: a lower bound)
         IlReqCtx* q = t_ilr;
         q->T_of = [&, q](double C_last) {
-            const double per = cost2d::period(span_of(C_last, 0.0), uint32_t(n), f);
+            const double per = cost2d::period(span_of(C_last, 0.0) + pre_1d_cyc() / fk, uint32_t(n), f);  // FIT-3 (1)
             return q->disp_bin > per ? q->disp_bin : per;
         };
     }
@@ -2722,8 +2823,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const IlLoad& ld = il_load(*cfg.geo, Nt, pcn, w_tb, Kt, xnoc1, im);
         const int64_t rd_b = im.q ? im.q * w_tb : w_tb;              // bytes per read
         const int64_t rq_blk = im.q ? 8 * ld.ncmax : ibw * ld.ncmax;  // the widest reader's reads per block
-        // the door channel's time per read: rd_b bytes at CH_GBPS (fixed in ns: CH_GBPS / f B per cycle)
-        const double door_cyc = double(rd_b) / (noc::CH_GBPS / f);
+        // (the door channel's time per read: rd_b bytes at CH_GBPS / g B per cycle, in rb_at / stv_at below)
         const double FLc = double(rd_b / 64 + 1);  // flits per response packet (64 B flits + the header)
         const double nbmax = *std::max_element(ld.bank.begin(), ld.bank.end());
         // R: three hard bounds on the read, maxed: the busiest response link's packets x FL cycles each; the busiest
@@ -2736,7 +2836,12 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double door_lat = IL_RT - 29.0 * il_req::HOP - il_req::DELIVER;
         const double third = il_door_measured() ? nbmax * noc::door_read_floor(double(rd_b))
                                                 : nbmax * (door_lat + FLc) / double(noc::DOOR_RD);
-        double Rb = std::max({ld.link * FLc, nbmax * door_cyc, third});  // (KRN RD1_IL / IL_DOORSLOT reprice it below)
+        // (KRN RD1_IL / IL_DOORSLOT reprice it below; rb_at: the same bounds at a clock g, for il_starve's envelope)
+        const auto rb_plain = [&](double g) {
+            return std::max({ld.link * FLc, nbmax * (double(rd_b) / (noc::CH_GBPS / g)), third});
+        };
+        double Rb = rb_plain(f);
+        std::function<double(double)> rb_at = rb_plain;
         // each reader's own chain: nb blocks of (block issue IL_ISS0 + IL_ISS per request of the widest reader + one
         // round trip); a second lower bound on the read end (round 13)
         double chain = double(nb) * (IL_ISS0 + IL_ISS * double(rq_blk) + IL_RT);
@@ -2749,33 +2854,38 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             // channel time plus REQ_A_RD per extra request; its door slots, each request held door_lat + its own
             // flits) and the reader chain with its split pieces (each further piece at RD1_WS cycles when set, else a
             // full IL_ISS)
-            double slot = 0.0, ch = 0.0;
-            // KRN RD1_IN0N0: the in0 pages now reach every bank's NoC0 door (the busiest bank's share of Mt x Kt pages)
-            const double q0 = (din && (rd1_in0n0() || ded))  // (FAB ded: its pages at the NoC0 doors)
-                                  ? double(Mt * Kt) / (8.0 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) : 0.0;
-            const double q0f = q0 * double(atb / 64 + 1);
-            // the cross tile's two pieces (RD1_IL), for the measured door floor
-            const bool xh = rd1_il_split() && w_tb > int64_t(RD1_MAX) && debug::get_or("RD1_ILX", "1") != "0";
-            const double xp1 = rd1_il_half() ? double(w_tb / 2) : double(RD1_MAX), xp2 = double(w_tb) - xp1;
-            // a door's time per read of p bytes: the measured floor (PRV-10), or its bytes at the channel rate
-            const auto dr = [&](double p) { return std::max(noc::door_read_floor(p), p / (noc::CH_GBPS / f)); };
-            for (size_t b = 0; b < 8; ++b) {
-                if (per_door && il_door_measured()) {
-                    // 1D_ILDOOR=1 with IL_DOORSLOT: per door its reads at the measured floor by size (PRV-10)
-                    const double t0 = ld.nreq[b] - ld.nreq1[b], t1 = xh ? ld.nreq1[b] / 2.0 : ld.nreq1[b];
-                    slot = std::max({slot, t0 * dr(double(w_tb)) + q0 * dr(double(atb)),
-                                     xh ? t1 * (dr(xp1) + dr(xp2)) : t1 * dr(double(w_tb))});
-                } else if (per_door) {
-                    const double r0 = ld.nreq[b] - ld.nreq1[b] + q0, f0 = ld.nfl[b] - ld.nfl1[b] + q0f;
-                    slot = std::max({slot, (r0 * door_lat + f0) / double(noc::DOOR_RD),
-                                     (ld.nreq1[b] * door_lat + ld.nfl1[b]) / double(noc::DOOR_RD)});
-                } else {
-                    slot = std::max(slot, ((ld.nreq[b] + q0) * door_lat + ld.nfl[b] + q0f) / double(noc::DOOR_RD));
+            rb_at = [&](double g) {
+                double slot = 0.0, ch = 0.0;
+                // KRN RD1_IN0N0: the in0 pages now reach every bank's NoC0 door (the busiest bank's share of Mt x Kt
+                // pages)
+                const double q0 = (din && (rd1_in0n0() || ded))  // (FAB ded: its pages at the NoC0 doors)
+                                      ? double(Mt * Kt) / (8.0 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) : 0.0;
+                const double q0f = q0 * double(atb / 64 + 1);
+                // the cross tile's two pieces (RD1_IL), for the measured door floor
+                const bool xh = rd1_il_split() && w_tb > int64_t(RD1_MAX) && debug::get_or("RD1_ILX", "1") != "0";
+                const double xp1 = rd1_il_half() ? double(w_tb / 2) : double(RD1_MAX), xp2 = double(w_tb) - xp1;
+                // a door's time per read of p bytes: the measured floor (PRV-10), or its bytes at the channel rate
+                const auto dr = [&](double p) { return std::max(noc::door_read_floor(p), p / (noc::CH_GBPS / g)); };
+                for (size_t b = 0; b < 8; ++b) {
+                    if (per_door && il_door_measured()) {
+                        // 1D_ILDOOR=1 with IL_DOORSLOT: per door its reads at the measured floor by size (PRV-10)
+                        const double t0 = ld.nreq[b] - ld.nreq1[b], t1 = xh ? ld.nreq1[b] / 2.0 : ld.nreq1[b];
+                        slot = std::max({slot, t0 * dr(double(w_tb)) + q0 * dr(double(atb)),
+                                         xh ? t1 * (dr(xp1) + dr(xp2)) : t1 * dr(double(w_tb))});
+                    } else if (per_door) {
+                        const double r0 = ld.nreq[b] - ld.nreq1[b] + q0, f0 = ld.nfl[b] - ld.nfl1[b] + q0f;
+                        slot = std::max({slot, (r0 * door_lat + f0) / double(noc::DOOR_RD),
+                                         (ld.nreq1[b] * door_lat + ld.nfl1[b]) / double(noc::DOOR_RD)});
+                    } else {
+                        slot = std::max(slot, ((ld.nreq[b] + q0) * door_lat + ld.nfl[b] + q0f) / double(noc::DOOR_RD));
+                    }
+                    // REQ_A_RD 0.5 per extra request (MEAS_dm s10.6, §2.25)
+                    ch = std::max(ch, ld.bank[b] * (double(rd_b) / (noc::CH_GBPS / g)) +
+                                          (ld.nreq[b] - ld.bank[b]) * 0.5);
                 }
-                // REQ_A_RD 0.5 per extra request (MEAS_dm s10.6, §2.25)
-                ch = std::max(ch, ld.bank[b] * door_cyc + (ld.nreq[b] - ld.bank[b]) * 0.5);
-            }
-            Rb = std::max({ld.link_fl, ch, slot});
+                return std::max({ld.link_fl, ch, slot});
+            };
+            Rb = rb_at(f);
             const double ws = rd1_ws() >= 0.0 ? rd1_ws() : IL_ISS;
             double row = 0.0;
             for (const auto& [cols, xs] : ld.rrow) {
@@ -2817,16 +2927,62 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // the bounds above, which hold at every clock <= f
         double c_stv = 0.0;
         if (stv && !t_il_lb) {
-            const double D = Rb / double(nb);
-            const double DF = D - D / double(n);  // the busiest door's block less the slowest reader's share
-            // the in0 block's bytes on the busiest bank (act_b) at the channel rate
-            const double D0w = din ? act_b / (noc::CH_GBPS / f) : 0.0;
-            const double Cw =
-                double(il_fifo_cap(*cfg.geo, Nt, pcn, w_tb, Kt, xnoc1, ibw, im)) * door_cyc / double(IL_COL_DOORS);
-            const IlStv s = il_starve(nb, nslot0, nslot1, ea, DF, D0w, din, Cw, door_cyc, double(rq_blk), t_blk * fk,
-                                      reload * fk, cred * fk, mc0 * fk, fl0 * fk, L0 * fk, rd0 * fk);
-            read_end = std::max(read_end, s.read_end);
-            c_stv = s.c_last;
+            // PLN2 (DESIGN.md 2.54, PLN-3): il_starve's inputs at a clock g, in AICLK cycles. Every one is
+            // non-increasing in cycles as g falls (the door, channel and in0 read terms are bytes at CH_GBPS / g or a
+            // ns part; the link, issue, round trip, credit, multicast and compute terms are cycles), so il_starve's
+            // schedule at g is feasible at every clock below g (PLN's argument, §2.50). Its admission test (S enters
+            // the column queue when the backlog falls to C; an F block that arrives first is served first) is a race,
+            // not monotone: a few cycles decide whether S waits behind whole F blocks (trb_m32 pcn 1 ibw 32: in0 block
+            // 4's delivery 7 cycles earlier at 0.825 than at 0.85 GHz admits F's block 5 ahead of S, +2.5 k cycles).
+            // The price takes the feasibility bound: il_starve on the STV_F_STEP grid from the grid point at or above f
+            // up to F_MAX, the least in cycles (each grid point's schedule is feasible at f). Piecewise constant in
+            // cycles, so the price in cycles cannot rise as the clock falls
+            const int64_t cap_q = il_fifo_cap(*cfg.geo, Nt, pcn, w_tb, Kt, xnoc1, ibw, im);
+            const double atb_d = double(atb);
+            const auto stv_at = [&](double g) {
+                const double gk = g * 1e3;
+                const double dc = double(rd_b) / (noc::CH_GBPS / g);
+                const double Rg = rb_at(g);
+                const double D = Rg / double(nb);
+                const double DF = D - D / double(n);  // the busiest door's block less the slowest reader's share
+                // the in0 block's bytes on the busiest bank (act_b) at the channel rate
+                const double D0w = din ? act_b / (noc::CH_GBPS / g) : 0.0;
+                // PLN2 (PLN-3): the column queue drains at the busiest door's served rate, one read per Rg / nbmax
+                // cycles (the bound that sets D and DF: the response link, the channel or the door floor), not the
+                // channel's dc alone: with the link binding, dc shrank with the clock while DF did not, so the queue's
+                // capacity counted fewer of DF's reads at a lower clock
+                const double rd_cyc = nbmax > 0.0 ? std::max(dc, Rg / nbmax) : dc;
+                const double Cw = double(cap_q) * rd_cyc / double(IL_COL_DOORS);
+                // the in0 read at g (as r0 / rd0 / L0 above)
+                const double r0g =
+                    din ? std::min(atb_d * g / (in0_page_cyc(cfg) * rd1_iss(k0, in0_page_cyc(cfg))),
+                                   8 * C::CH_PG_GBPS * c2::in0_bank_balance(Mt, Kt, ibw, nb) * effr0)
+                        : atb_d * g / in0_l1_page_cyc(cfg);
+                const double L0g = din ? noc::at_clock_us(C::L_PAGE_DRAM, noc::G_DOOR_NS, g)
+                                       : noc::at_clock_us(C::L_PAGE_L1, 0.0, g);
+                return il_starve(nb, nslot0, nslot1, ea, DF, D0w, din, Cw, dc, double(rq_blk), t_blk * fk,
+                                 reload * fk, cred * fk, c2::mcast_us(double(B0), nmc, H, g, x2s) * gk,
+                                 c2::flag_us(H, g) * gk, L0g * gk, double(B0) / (r0g * 1e3) * gk);
+            };
+            IlStv s{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
+            for (double g = stv_grid_up(f);; g = stv_grid_up(g + STV_F_STEP / 2)) {
+                const IlStv sg = stv_at(g);
+                if (!(sg.c_last > 0.0)) {  // (il_starve's unreachable empty result: no bound from this point)
+                    if (g >= clk::F_MAX) {
+                        break;
+                    }
+                    continue;
+                }
+                s.read_end = std::min(s.read_end, sg.read_end);
+                s.c_last = std::min(s.c_last, sg.c_last);
+                if (g >= clk::F_MAX) {
+                    break;
+                }
+            }
+            if (std::isfinite(s.c_last)) {
+                read_end = std::max(read_end, s.read_end);
+                c_stv = s.c_last;
+            }
         }
         IlOut o;
         // then the last block's compute (+ reload), or the compute chain alone (nb blocks back to back): the later
@@ -2913,11 +3069,19 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // and slots, with no strip read (the il read is ILCF2's bound): C_last is the later of the two
     const bool closed = !ilq && !sim_1d();
     const bool il_in0 = ilq && il_cf_enabled() && il0_enabled();
-    double C_last_c = 0.0;
+    double C_last_c = 0.0, r1_last_c = 0.0;
     if (closed || il_in0) {
         const bool pf = nslot0 > 2 && nb > 1, ra = !ilq && nslot1 > 2 && nb > 1;
         const bool ila = il_in0 && il_T1 >= 0.0;  // DBK (a)
-        const double W1 = ilq ? 0.0 : std::max({L1 + rd1c, rd1ch, iss1});  // a core's strip block, back to back
+        // FIT-3 (2): on a binding response link (resp_link_priced) the last-served reader's block is the link's block
+        // + its re-issue (IL_ISS0 + the request's one-way trip, half the fence's torus round trip); block 0 the first
+        // response and barrier + the link's block
+        // (only where that link is the block's binding shared bound: rd1ch = max(channel, link) = link; a channel bound
+        // (CH_MED, an in-situ rate) keeps its form)
+        const double lk0 = (!ilq && fit3_enabled()) ? l1_resp_link_us(cfg, Nt, ibw, w_tb, f) : 0.0;
+        const double lk = (lk0 > 0.0 && lk0 >= rd1ch * (1.0 - 1e-12)) ? lk0 : 0.0;
+        const double reiss = lk > 0.0 ? (IL_ISS0 + noc::lat_oneway(double(noc::FENCE_RT_HOPS) / 2.0)) / fk : 0.0;
+        const double W1 = ilq ? 0.0 : std::max({L1 + rd1c, rd1ch, iss1, lk + reiss});  // a core's strip block, back to back
         const double Wwin = ilq ? 0.0 : std::max(L1 + rd1c, rd1ch);        // the block's strip window on the doors
         const double ns0 = double(nslot0), ns1 = double(nslot1);
         // the in0 read and multicast at a trial period
@@ -3051,7 +3215,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             t = l1_cont ? land_end(t + mc_fix, mc0 - mc_fix, mc_slow, w1) : t + mc0 * slow;
             A0 = t + fl0;
         }
-        const double r1_0 = W1;
+        const double r1_0 = lk > 0.0 ? std::max({L1 + rd1c, rd1ch, iss1, L1 + lk}) : W1;  // FIT-3 (2): block 0
         B0_ = (ra ? r1_0 + iss1 : r1_0);
         if (ila) {
             B0_ = std::max(B0_, il_T1);  // DBK (a): block 0's in1 from t = 0
@@ -3059,6 +3223,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double fill = std::max(A0, B0_);
         if (nb == 1) {
             C_last_c = fill + t_blk + reload;
+            r1_last_c = std::min(B0_, fill);  // PLN2 (PLN-2): the one in1 block's landing
         } else {
             const double nbd = double(nb);
             // the in0 chain's last interval: its last iteration issues no read (prefetched) and no prefetch
@@ -3152,6 +3317,10 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             }
             const double c_last = c_end + reload;
             C_last_c = c_last;
+            // PLN2 (PLN-2): the core's last in1 landing, for the bias read: block nb - 1 delivered on the strip chain
+            // (S1), or after its slot frees (block nb - 1 - nslot1 computed: at most c_end - nslot1 t_blk) and one
+            // strip block (W1); not after the last block's compute starts
+            r1_last_c = std::min(c_end - t_blk, std::max(S1(nb - 1), c_end - double(ns1i) * t_blk + W1));
             const double wait = (nbd - 2.0) * std::max(0.0, std::max(cl[1], cl[2]) - t_blk);
             if (cl[1] >= cl[2]) {
                 exp0 = wait;
@@ -3235,10 +3404,22 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     auto span_closed = [&](double C_last, bool e) {
         const double last_start = C_last - t_blk - reload;
         const double ns = double(nsub), per_sub = (t_blk + reload) / ns;
-        auto avail = [&](double j) { return last_start + std::max((j + 1.0) * per_sub + p_act, per_sub + (j + 1.0) * p_act); };
+        // PLN2 (PLN-2): the bias tiles land bias_lat after the core's last in1 landing (as span_of)
+        const double b_rdy = cfg.bias ? r1_last_c + bias_lat : NEG;
+        auto avail = [&](double j) {
+            return std::max(last_start + std::max((j + 1.0) * per_sub + p_act, per_sub + (j + 1.0) * p_act),
+                            b_rdy + (j + 1.0) * p_act);
+        };
         const double a0 = avail(0.0), an = avail(ns - 1.0);
         const double er = e ? fe_round / fk : 0.0;
-        double wr = std::max({last_start + ns * w + er, a0 + ns * w + er, an + w});
+        double wr = std::max({std::max(last_start, b_rdy) + ns * w + er, a0 + ns * w + er, an + w});
+        if (f3w) {  // FIT-3 (3)
+            wr += f3_tail(e) / fk;
+            if (door_cyc != 0.0) {
+                wr = std::max(wr, a0 + (door_cyc + f3_door_back) / fk);
+            }
+            return std::max({wr, C_last, an});
+        }
         if (door_cyc != 0.0) {
             wr = std::max(wr, a0 + door_cyc / fk);
         }
@@ -3253,7 +3434,8 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     if (fe_any && fe_mode == FenceEarly::Priced) {
         fe = span_arm(true) <= span_arm(false);
     }
-    const double span = span_arm(fe);
+    // FIT-3 (1): the reader's preamble before its first request (the timeline above starts at that request)
+    const double span0 = span_arm(fe), span = span0 + pre_1d_cyc() / fk;
     const double c_last_v = closed ? C_last_c : C_end.back();
 
     // ---- TDP activity: compute busy cycles + DRAM bytes + NoC-only bytes
@@ -3290,7 +3472,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     tm.exp_in0 = exp0;
     tm.exp_in1 = exp1;
     tm.out_w = w;
-    tm.out_tail = span - c_last_v;
+    tm.out_tail = span0 - c_last_v;
     tm.cyc = cyc;
     tm.busy = busy;
     tm.fence_early = fe;
@@ -3603,6 +3785,35 @@ std::tuple<bool, bool, int64_t, int64_t> pref(const Cfg& c, int64_t w_tb, const 
     return {!c.in0_amm, c.nslot1 == 2, -int64_t(std::nearbyint(door)), -int64_t(c.n)};
 }
 
+// FIT2 (DESIGN.md 2.48 piece 9): HRV2's column model puts die column X at physical X + 1 below 6 and X + 4 from 6 (6
+// west columns, then 10, 11, ...). A die's harvest leaves 5, 6 or 7 west columns; the variants re-map the view's
+// columns to 5 west (X + 1 below 5, X + 5 from 5) and 7 west (X + 1 below 7, X + 4 from 7), the same die columns X
+static bool hmargin_enabled() { return debug::get_or("1D_HMARGIN", "1") != "0"; }
+static std::vector<int> hmargin_wests() {
+    const auto v = debug::get_or("1D_HMARGIN", "57");
+    std::vector<int> w;
+    for (char ch : v) {
+        if (ch == '5' || ch == '7') {
+            w.push_back(ch - '0');
+        }
+    }
+    return w;
+}
+static std::vector<std::vector<int>> west_variants(const std::vector<int>& px) {
+    std::vector<std::vector<int>> out;
+    for (const int west : hmargin_wests()) {
+        std::vector<int> v;
+        for (const int p : px) {
+            const int X = p <= 6 ? p - 1 : p - 4;  // the die column on the 6-west model
+            v.push_back(X < west ? X + 1 : X + (west == 5 ? 5 : 4));
+        }
+        if (v.back() <= 16 && v != px) {
+            out.push_back(std::move(v));
+        }
+    }
+    return out;
+}
+
 std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, const std::string& fid,
                              Io io, std::pair<uint32_t, uint32_t> grid, int64_t budget, int64_t w_tb,
                              std::optional<double> bound, double act_cyc, const CandKw& kw_in) {
@@ -3667,7 +3878,21 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
         if (lb_above(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, best ? best->t * tie : lim)) {
             continue;  // P8: priced above the threshold at any clock it can run at
         }
-        const auto [t, tm] = estimate(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, 0.0, act_cyc);
+        auto [t, tm] = estimate(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, 0.0, act_cyc);
+        // FIT2 (DESIGN.md 2.48 piece 9): the harvest margin where its loss was measured: a sub-device candidate reading
+        // prepared strips in a placement other than Near (289930: sub86o prep blind 31 % slower on the 7-west die, 3 %
+        // faster on 6-west; Near the same on both). Its price on HRV2's column model (6 west columns) and on its 5- and
+        // 7-west variants (placed on the model, routed on the variant), the largest; planning stays harvest-free; the
+        // model price's terms are kept. Full-die candidates keep the model (the variant over-prices full-die near
+        // layouts, piece 8). Debug hook 1D_HMARGIN=0: off; =5 / =7: one variant (A / B only)
+        if (c.subdev && !c.w_interleaved && c.place != Place::Near && c.geo && c.geo->phys_x && hmargin_enabled()) {
+            for (const auto& px : west_variants(*c.geo->phys_x)) {
+                Cfg cv = c;
+                cv.geo->place_x = cv.geo->phys_x;  // placed on the model, routed on the variant
+                cv.geo->phys_x = px;
+                t = std::max(t, estimate(Mt, Kt, Nt, dtype, fid, cv, io, w_tb, segs, 0.0, act_cyc).first);
+            }
+        }
         if (!best || t < best->t / tie || (t <= best->t * tie && prefer(c, best->cfg))) {
             best = Choice{t, c, tm};
         }

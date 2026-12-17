@@ -900,8 +900,9 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("fidelity") = "LoFi", nb::arg("pairs") = false, nb::arg("n_half") = 0);
     ttnn::bind_function<"automatmul_wrap_weight", "ttnn.experimental.">(
         mod,
-        R"doc(The layout of a ttnn weight read in place (DRAM interleaved or WIDTH_SHARDED, [N, K] with transposed=True, transposed 32x32 tiles, L1 interleaved / WIDTH / BLOCK_SHARDED, fp32, batched DRAM or L1-interleaved; README "Inputs and outputs").)doc",
-        &ops::automatmul_wrap_weight, nb::arg("weight"), nb::arg("fidelity") = "HiFi2", nb::arg("transposed") = false);
+        R"doc(The layout of a ttnn weight read in place (DRAM interleaved or WIDTH_SHARDED, [N, K] with transposed=True, transposed 32x32 tiles, L1 interleaved / WIDTH / BLOCK_SHARDED, fp32, batched DRAM or L1-interleaved; sparse=True: sparse_matmul's experts [1, E, K, N], also L1-sharded in any layout; README "Inputs and outputs").)doc",
+        &ops::automatmul_wrap_weight, nb::arg("weight"), nb::arg("fidelity") = "HiFi2", nb::arg("transposed") = false,
+        nb::arg("sparse") = false);
     mod.def(
         "automatmul_layout_dst",
         [](const std::shared_ptr<const prim::WeightLayout>& layout, bool dst_fp32) {
@@ -949,6 +950,17 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
         nb::arg("plan") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("arg_tables") = true,
         nb::arg("bias") = nb::none(), nb::arg("transpose_a") = false, nb::arg("sub_device_id") = nb::none());
+    ttnn::bind_function<"automatmul_sparse_matmul", "ttnn.experimental.">(
+        mod,
+        R"doc(NWT R1 / SPM: ttnn.sparse_matmul's semantics, native (b-sparse, a-sparse, both, indexed; the expanded
+        output's inactive slots written as zeros by the program; a compact [1, nnz, M, N] output_tensor with nnz). b is
+        read in place through its batched layout (automatmul_wrap_weight of a [1, E, K, N] weight). sub_device_id:
+        planned and run on that sub-device's worker rectangle; bias: the indexed mode's per-group bias [E, 32, N].)doc",
+        &ops::automatmul_sparse_matmul, nb::arg("a"), nb::arg("b"), nb::arg("layout"),
+        nb::arg("sparsity") = nb::none(), nb::arg("indices") = nb::none(), nb::arg("nnz") = nb::none(),
+        nb::arg("is_input_a_sparse") = false, nb::arg("is_input_b_sparse") = true, nb::arg("dtype") = nb::none(),
+        nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(), nb::arg("kernel_dir") = "",
+        nb::arg("arg_tables") = true, nb::arg("sub_device_id") = nb::none(), nb::arg("bias") = nb::none());
     ttnn::bind_function<"automatmul_mlp_call", "ttnn.experimental.">(
         mod, R"doc(The decode MLP: the fused program with plan="fused", else the split pair (SwiGLU into L1, then down).)doc",
         &ops::automatmul_mlp_call, nb::arg("a"), nb::arg("w_gu"), nb::arg("layout_gu"), nb::arg("w_dn"),
@@ -1079,7 +1091,7 @@ void bind_automatmul(nb::module_& mod) {
             return amm::ccl_choose(w, S, activation);
         },
         nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
-    // GCB (DESIGN.md 2.54): tt-metal's gather_in0 + global_cb call (the DRAM prefetcher's weight), automatmul's program
+    // GCB (DESIGN.md 2.55): tt-metal's gather_in0 + global_cb call (the DRAM prefetcher's weight), automatmul's program
     mod.def(
         "automatmul_gcb_matmul",
         [](const Tensor& a, const Tensor& w, const tt::tt_metal::experimental::GlobalCircularBuffer& global_cb,
@@ -1119,7 +1131,7 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("kernel_dir") = "", nb::arg("sub_device_id") = nb::none(),
         R"doc(y = act(a @ W) for tt-metal's gather_in0 + global_cb call: the activation L1 width-sharded on the ring
         cores (the global CB's receivers), the weight delivered into the global CB by ttnn.dram_prefetcher, the output L1
-        width-sharded on the ring. -> (y, info): the plan and its price (DESIGN.md 2.54).)doc");
+        width-sharded on the ring. -> (y, info): the plan and its price (DESIGN.md 2.55).)doc");
     mod.def("automatmul_ccl_bufs", &amm::ccl_bufs, R"doc([(mesh, name, shape, tensor)]: the collectives' buffers.)doc");
     mod.def("automatmul_ccl_drop_buf", &amm::ccl_drop_buf, nb::arg("mesh"), nb::arg("name"), nb::arg("shape"));
 }

@@ -63,7 +63,7 @@ if _N is not None and _debug._CUR:
 __all__ = ["prepare_weight", "matmul", "linear", "AutoMatmulWeight", "input_tile_height", "prepare_mlp", "mlp",
            "MLPWeight", "prepare_ag_weight", "prepare_rs_weight", "all_gather_matmul", "matmul_reduce_scatter",
            "CollectiveWeight", "warmup", "reserve", "release", "stats", "last_info", "set_clock", "clock",
-           "export_plans", "import_plans"]
+           "export_plans", "import_plans", "sparse_matmul"]
 
 KDIR = os.environ.get("AMM_KERNEL_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 _DTYPES = (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b)
@@ -319,9 +319,13 @@ def _pair_columns(g, u):
     return torch.stack([gp.reshape(K, n32 // 32, 32), up.reshape(K, n32 // 32, 32)], dim=2).reshape(K, 2 * n32)
 
 
-def _wrap_checks(t, transposed=False):
+def _wrap_checks(t, transposed=False, sparse=False):
     mc = t.memory_config()
     batched = any(d != 1 for d in list(t.shape)[:-2])  # NAT round 3: [..., B, K, N] (per head / per expert)
+    if (sparse and batched and mc.buffer_type == ttnn.BufferType.L1 and t.layout == ttnn.TILE_LAYOUT and
+            list(t.tile.tile_shape) == [32, 32]):
+        # SPM2: sparse_matmul's experts in L1, interleaved or sharded in any layout (the C++ wrap checks the rest)
+        return "batched"
     # NAT-4: an L1 weight (interleaved or sharded) and a float32 weight are read in place tile by tile (1D / 2D,
     # through the weight's TensorAccessor), as tt-metal's 1D / 2D programs read them
     if (not batched and t.layout == ttnn.TILE_LAYOUT and list(t.tile.tile_shape) == [32, 32] and
@@ -523,24 +527,25 @@ _RAW_MAX = 1024
 RAW_DEFAULT_FIDELITY = "HiFi2"  # ttnn.linear's default for a bf16 activation without a program config
 
 
-def _raw_key(t, fid, transposed=False):
-    """_RAW's key of a raw weight tensor (see above). fid: the fidelity name."""
+def _raw_key(t, fid, transposed=False, sparse=False):
+    """_RAW's key of a raw weight tensor (see above). fid: the fidelity name. sparse: sparse_matmul's wrap (SPM2)."""
     mc = t.memory_config()
     ss = mc.shard_spec
     return (id(t.device()), tuple(t.padded_shape), tuple(t.shape), t.dtype, mc.memory_layout,
             mc.buffer_type, tuple(ss.shape) if ss is not None else None, fid, bool(transposed), t.layout,
-            tuple(t.tile.tile_shape), bool(t.tile.transpose_within_face), str(mc))
+            tuple(t.tile.tile_shape), bool(t.tile.transpose_within_face), str(mc), bool(sparse))
 
 
-def _raw_weight(t, fidelity, transposed=False):
+def _raw_weight(t, fidelity, transposed=False, sparse=False):
     fid = _fid_name(fidelity if fidelity is not None else RAW_DEFAULT_FIDELITY)
     dev = t.device()
-    key = _raw_key(t, fid, transposed)
+    key = _raw_key(t, fid, transposed, sparse)
     w = _RAW.get(key)
     if w is None:
-        kind = _wrap_checks(t, transposed)
-        w = AutoMatmulWeight(dev, t, _op().automatmul_wrap_weight(t, fid, bool(transposed)), fid, t.dtype, kind,
-                             transposed=bool(transposed))
+        kind = _wrap_checks(t, transposed, sparse)
+        lay = (_op().automatmul_wrap_weight(t, fid, bool(transposed), sparse=True) if sparse else
+               _op().automatmul_wrap_weight(t, fid, bool(transposed)))
+        w = AutoMatmulWeight(dev, t, lay, fid, t.dtype, kind, transposed=bool(transposed))
         _RAW[key] = w
         if len(_RAW) > _RAW_MAX:
             _RAW.popitem(last=False)
@@ -710,7 +715,7 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
        plans its own grid; a rectangular sub_device_id keeps it on a rectangle, ttnn.matmul runs on a given grid.
        output_tile: must be the output's tile (the input's tile height x 32) or None.
     sub_device_id: planned and run on that sub-device's worker rectangle (1D / 2D programs; NAT-4).
-    global_cb (GCB, DESIGN.md 2.54): tt-metal's DRAM-prefetcher call, served natively: w is the prefetcher's DRAM
+    global_cb (GCB, DESIGN.md 2.55): tt-metal's DRAM-prefetcher call, served natively: w is the prefetcher's DRAM
        weight (shape and dtype; its data arrives through global_cb from ttnn.dram_prefetcher), a is L1 width-sharded on
        the ring (global_cb's receivers, shard i = K block i), memory_config L1 width-sharded on the ring (tt-metal's
        gather_in0 contract); program_config's blocking is ignored as everywhere. automatmul's program reads the global
@@ -809,7 +814,7 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         # CLK task 2: math_approx_mode=False -> tt-metal's fp32-accurate activation forms (form H otherwise); only a
         # call with a fused activation gets its own layout copy (without one the programs are the same)
         act_exact = activation is not None and not bool(getattr(compute_kernel_config, "math_approx_mode", True))
-    if global_cb is not None:  # GCB (DESIGN.md 2.54): the weight arrives through tt-metal's prefetcher
+    if global_cb is not None:  # GCB (DESIGN.md 2.55): the weight arrives through tt-metal's prefetcher
         return _gcb_matmul(a, w, global_cb, activation=activation, trail=trail, fidelity=fidelity, dst_fp32=dst_fp32,
                            act_exact=act_exact, dtype=dtype, bias=bias, transpose_a=transpose_a,
                            transpose_b=transpose_b, memory_config=memory_config, output_tensor=output_tensor,
@@ -887,7 +892,7 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
 
 def _gcb_matmul(a, w, global_cb, *, activation, trail, fidelity, dst_fp32, act_exact, dtype, bias, transpose_a,
                 transpose_b, memory_config, output_tensor, sub_device_id, in0_column_offset, untilize_out, output_tile):
-    """GCB (DESIGN.md 2.54): tt-metal's gather_in0 + global_cb call. The weight w is the prefetcher's DRAM tensor (its
+    """GCB (DESIGN.md 2.55): tt-metal's gather_in0 + global_cb call. The weight w is the prefetcher's DRAM tensor (its
     shape and dtype only: the data arrives through global_cb from ttnn.dram_prefetcher); the activation is L1
     width-sharded on the ring cores (global_cb's receivers), the output L1 width-sharded on the ring. What tt-metal's
     gather_in0 refuses (a bias, transpose_a / transpose_b) is refused; a prepared AutoMatmulWeight is refused (the data
@@ -936,6 +941,149 @@ def linear(input_tensor_a, input_tensor_b, *, bias=None, **kwargs):
     """ttnn.linear's signature: matmul(input_tensor_a, input_tensor_b, bias=bias, ...); with fallback, a refused call
     runs ttnn.linear."""
     return matmul(input_tensor_a, input_tensor_b, bias=bias, _linear=True, **kwargs)
+
+
+_SP_GRID_LOGGED = set()  # SPM: config grids already logged as overridden
+
+
+def _sp_note_once(key, msg):
+    """SPM2: a log_info once per key (an accepted-and-ignored sparse_matmul argument)"""
+    if key in _SP_GRID_LOGGED:
+        return
+    _SP_GRID_LOGGED.add(key)
+    from loguru import logger
+
+    logger.info(msg)
+
+
+def _sp_grid_note(a, program_config, sub_device_id):
+    """SPM (DESIGN.md §2.43 R1, coordinator 2026-12-17): ttnn.sparse_matmul requires a program_config, and the models
+    pass small grids (3x4, 8x4, 11x4, ...). Its grid is a tuning field here: automatmul plans on the whole grid (or on
+    the sub-device's rectangle with sub_device_id). Logged once per grid the first time a smaller one is overridden."""
+    if program_config is None or sub_device_id is not None:
+        return
+    g = _grid_xy(getattr(program_config, "compute_with_storage_grid_size", None))
+    if g is None:
+        return
+    d = a.device().compute_with_storage_grid_size()
+    if (g[0] < d.x or g[1] < d.y) and g not in _SP_GRID_LOGGED:
+        _SP_GRID_LOGGED.add(g)
+        from loguru import logger
+
+        logger.info(f"automatmul sparse_matmul: program_config grid {g} is a tuning field here: planned on the device's "
+                    f"{d.x} x {d.y} worker grid (pass sub_device_id to keep it on a sub-device's cores; logged once)")
+
+
+def _sp_to_ttnn(err, input_tensor_a, input_tensor_b, kw):
+    """SPM: the fallback of a refused sparse_matmul: ttnn.sparse_matmul with the caller's own arguments (logged once
+    per refusal and shapes; last_info(input_tensor_b) says why)."""
+    reason = f"{type(err).__name__}: {err}"
+    tkw = {k: v for k, v in kw.items() if v is not None}
+    if not tkw.get("prefetcher_pipes"):
+        tkw.pop("prefetcher_pipes", None)
+    y = ttnn.sparse_matmul(input_tensor_a, input_tensor_b, **tkw)
+    _note_raw(input_tensor_b, {"mode": "ttnn.sparse_matmul", "fallback": reason, "io": []})
+    sig = (reason, tuple(input_tensor_a.shape), tuple(input_tensor_b.shape))
+    if sig not in _FB_LOGGED:
+        if len(_FB_LOGGED) > 4096:
+            _FB_LOGGED.clear()
+        _FB_LOGGED.add(sig)
+        from loguru import logger
+
+        logger.warning(f"automatmul: fallback to ttnn.sparse_matmul for a {list(input_tensor_a.shape)} x "
+                       f"{list(input_tensor_b.shape)} call: {reason}")
+    return y
+
+
+def sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity=None, program_config=None, nnz=None,
+                  is_input_a_sparse=False, is_input_b_sparse=True, memory_config=None, dtype=None,
+                  compute_kernel_config=None, core_grid=None, output_tile=None, optional_output_tensor=None,
+                  global_cb=None, sub_device_id=None, indices=None, bias=None, prefetcher_pipes=None,
+                  math_fidelity=None, fallback=None):
+    """NWT R1 / SPM (DESIGN.md §2.43 R1): ttnn.sparse_matmul's arguments, planned and run natively (no conversion).
+
+    input_tensor_b: the experts [1, E, K, N] (TILE 32x32, natural or transposed tiles, bf16 / bf8 / bf4 / fp32; DRAM
+       interleaved, DRAM HEIGHT_SHARDED by expert, or L1 interleaved or sharded), read in place as a batched weight. Modes as ttnn.sparse_matmul:
+       b-sparse (a [A.., M, K], sparsity [A.., 1, E], output [A.., 1, E, M, N]), a-sparse (a [A.., M, K] with
+       A.. = A' x E batches, sparsity over them, output [A.., M, N]), both (a [1, E, M, K], sparsity [1, 1, 1, E], output
+       [1, E, M, N]), indexed (indices: one ROW_MAJOR UINT16 stick of k ids; sparsity checked, not read; output with
+       the expert axis k). input_tensor_a: TILE in th x 32 tiles (th 1 .. 32; the output in the same tiles, as
+       ttnn.sparse_matmul), any float dtype, interleaved or sharded. The output: DRAM / L1, interleaved or sharded.
+       The expanded output's inactive slots are written as zeros by the same program (tt-metal runs a fill op first);
+       optional_output_tensor may be the compact [1, nnz, M, N] with nnz. nnz: the active count (exact pricing; None:
+       priced at every item). Unlike tt-metal a wrong nnz does not hang (a compact output drops the extra items).
+    program_config: required by ttnn.sparse_matmul; here a tuning field (coordinator, 2026-12-17): automatmul plans
+       the grid and blocking itself on the whole device grid, or on the sub-device's worker rectangle with
+       sub_device_id. A config grid smaller than the device's is overridden and logged once (log_info).
+    compute_kernel_config.math_fidelity / math_fidelity: the experts' fidelity; default as ttnn.sparse_matmul (a
+       program config is always given): LoFi, HiFi4 for float32 a and b. fp32_dest_acc_en, packer_l1_acc,
+       math_approx_mode: accepted; the program accumulates in an fp32 Dst (as accurate or more).
+    bias: the indexed mode's per-group bias (TILE bf16 interleaved, padded [E, 32, N]; tile row ids[j] added to slot j),
+       fused as ttnn.sparse_matmul's.
+    output_tile: None or [th, 32] (the input's tile height). core_grid (ttnn.sparse_matmul refuses it with the program
+       config it requires), prefetcher_pipes and the per-group bias with tiles below 32 rows are refused (ValueError).
+    global_cb: accepted and ignored, as by ttnn.sparse_matmul (its program never reads it; logged once).
+    fallback: True runs a refused call (ValueError / TypeError / NotImplementedError) as ttnn.sparse_matmul with the
+       same arguments (last_info(input_tensor_b) says why; logged once). None: the AMM_FALLBACK environment switch."""
+    kw = dict(sparsity=sparsity, program_config=program_config, nnz=nnz, is_input_a_sparse=is_input_a_sparse,
+              is_input_b_sparse=is_input_b_sparse, memory_config=memory_config, dtype=dtype,
+              compute_kernel_config=compute_kernel_config, core_grid=core_grid, output_tile=output_tile,
+              optional_output_tensor=optional_output_tensor, global_cb=global_cb, sub_device_id=sub_device_id,
+              indices=indices, bias=bias, prefetcher_pipes=prefetcher_pipes)
+    try:
+        return _sparse_matmul(input_tensor_a, input_tensor_b, math_fidelity=math_fidelity, **kw)
+    except (ValueError, TypeError, NotImplementedError) as e:
+        if not _fallback_on(fallback) or "trace capture" in str(e):
+            raise
+        if math_fidelity is not None and compute_kernel_config is None:  # (automatmul's own argument)
+            kw["compute_kernel_config"] = ttnn.init_device_compute_kernel_config(
+                input_tensor_a.device().arch(), math_fidelity=getattr(ttnn.MathFidelity, _fid_name(math_fidelity)),
+                fp32_dest_acc_en=True)
+        return _sp_to_ttnn(e, input_tensor_a, input_tensor_b, kw)
+
+
+def _sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity, program_config, nnz, is_input_a_sparse,
+                   is_input_b_sparse, memory_config, dtype, compute_kernel_config, core_grid, output_tile,
+                   optional_output_tensor, global_cb, sub_device_id, indices, bias, prefetcher_pipes, math_fidelity):
+    if core_grid is not None:
+        raise ValueError("automatmul sparse_matmul: core_grid is not supported (automatmul plans its own grid; a "
+                         "rectangular sub_device_id keeps it on a rectangle of cores)")
+    if prefetcher_pipes:
+        raise ValueError("automatmul sparse_matmul: prefetcher_pipes (the DRAM prefetcher) is not supported; "
+                         "automatmul reads the experts from DRAM itself")
+    if global_cb is not None:
+        # SPM2 (GCB's inventory, 2026-12-17): ttnn.sparse_matmul validates global_cb against prefetcher_pipes (at most
+        # one) and otherwise never reads it (its program factory has no global CB); accepted and ignored, as there
+        _sp_note_once("global_cb", "automatmul sparse_matmul: global_cb is accepted and ignored (as by "
+                                   "ttnn.sparse_matmul, whose program never reads it); logged once")
+    th = list(input_tensor_a.tile.tile_shape)[0] if isinstance(input_tensor_a, ttnn.Tensor) else 32
+    if output_tile is not None and list(output_tile.tile_shape) != [th, 32]:
+        # (tt-metal's sparse factory writes {a's tile height, 32} tiles whatever output_tile says; SPM2)
+        raise ValueError(f"automatmul sparse_matmul: output_tile {list(output_tile.tile_shape)} unsupported (the "
+                         f"input's tile height x 32: [{th}, 32])")
+    if sparsity is None:
+        raise TypeError("automatmul sparse_matmul: sparsity is required (as ttnn.sparse_matmul)")
+    if not isinstance(input_tensor_b, ttnn.Tensor) or not isinstance(input_tensor_a, ttnn.Tensor):
+        raise TypeError("automatmul sparse_matmul: input_tensor_a / input_tensor_b must be ttnn device tensors")
+    ckc_fid = _ckc_fidelity(compute_kernel_config)
+    if math_fidelity is not None and ckc_fid is not None and _fid_name(math_fidelity) != ckc_fid:
+        raise ValueError(f"math_fidelity={math_fidelity} and compute_kernel_config.math_fidelity={ckc_fid} differ")
+    fidelity = math_fidelity if math_fidelity is not None else ckc_fid
+    if fidelity is None:  # ttnn.sparse_matmul's default (a program config is always given): LoFi, HiFi4 for fp32 a, b
+        fidelity = "HiFi4" if (input_tensor_a.dtype == ttnn.float32 and input_tensor_b.dtype == ttnn.float32) else "LoFi"
+    _sp_grid_note(input_tensor_a, program_config, sub_device_id)
+    w = _raw_weight(input_tensor_b, fidelity, sparse=True)
+    try:
+        y = _op().automatmul_sparse_matmul(
+            input_tensor_a, input_tensor_b, w.layout, sparsity=sparsity, indices=indices,
+            nnz=None if nnz is None else int(nnz), is_input_a_sparse=bool(is_input_a_sparse),
+            is_input_b_sparse=bool(is_input_b_sparse), dtype=dtype, memory_config=memory_config,
+            output_tensor=optional_output_tensor, kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0",
+            sub_device_id=sub_device_id, bias=bias)
+        _note_raw(input_tensor_b, {"mode": "sparse_matmul", "fallback": None, "io": []})
+        return y
+    finally:
+        w.W = None  # the cache does not keep the caller's tensor alive
 
 
 def last_info(w=None):

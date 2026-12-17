@@ -97,7 +97,7 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 | in0_column_offset (a wider interleaved in0) | read in place (2D reuse config only) | converted: one ttnn.slice of the K columns (USE) |
 | prefetcher_pipes | the DRAM prefetcher (DRAM-sender pipes) | empty (ttnn's default): accepted; otherwise refused (no model passes them; USE) |
 | activation outside the fusable list (exp, sqrt, mish, ...) | ttnn::unary_chain after the matmul | converted the same way: one ttnn.unary_chain after the call and its bias (USE) |
-| global_cb / sub_device_id (prefetcher) | sub_device_id: accepted on BH (1D / 2D anchored at the sub-device's start; the default config TT_FATALs on a sub-device) [M NAT-4]; global_cb: taken by the 1D gather_in0 config (ttnn.dram_prefetcher's worker-sender GCB; mcast_in0 + global_cb needs a DRAM sender: refused) | sub_device_id: **native** (1D / 2D planned on and translated to the sub-device's rectangle; NAT-4); global_cb: **native** (GCB, DESIGN.md 2.54: automatmul's program on the ring reads the GCB in place) |
+| global_cb / sub_device_id (prefetcher) | sub_device_id: accepted on BH (1D / 2D anchored at the sub-device's start; the default config TT_FATALs on a sub-device) [M NAT-4]; global_cb: taken by the 1D gather_in0 config (ttnn.dram_prefetcher's worker-sender GCB; mcast_in0 + global_cb needs a DRAM sender: refused) | sub_device_id: **native** (1D / 2D planned on and translated to the sub-device's rectangle; NAT-4); global_cb: **native** (GCB, DESIGN.md 2.55: automatmul's program on the ring reads the GCB in place) |
 
 ## Validation
 
@@ -190,7 +190,7 @@ Cells where tt-metal's best beats automatmul (in place or strips): GLX trb_m32 (
 | untilize_out (row-major output) | 2 | ignored | converted (to_layout); tt-metal's untilize_out returns wrong data on BH |
 | batched weight (per head / per expert) | ~14 | refused | NAT round 3: native (batched mode); QB2 vs tt on the same I/O: experts 0.55-0.79, DeepSeek wkv_b 0.90-0.91 interleaved, 0.61-0.99 on tt's batched DRAM-sharded I/O (Galaxy re-run owed) |
 | runtime second operand (attention, GDN state, MoE combine) | ~31 | refused (L1), re-planned per address (DRAM) | NWT: wrapped and planned once per tensor spec, not per address; L1 interleaved native (NWT-3); L1-sharded by batch native (PV) |
-| global_cb / sub_device_id (prefetcher) | ~12 | refused | sub_device_id: native (NAT-4); global_cb: native (GCB, DESIGN.md 2.54) |
+| global_cb / sub_device_id (prefetcher) | ~12 | refused | sub_device_id: native (NAT-4); global_cb: native (GCB, DESIGN.md 2.55) |
 | fused collective matmuls (all_gather_matmul, matmul_reduce_scatter, llama_rs_matmul) | ~10 | other entry points | GCL agent (cells below) |
 
 Every static-weight configuration the surveyed models pass to ttnn.linear / ttnn.matmul is accepted with no tuning,
@@ -469,7 +469,7 @@ The conversion ops alone (traced, us):
 
 | configuration | why |
 |---|---|
-| sparse_matmul | no automatmul entry point (no `amm.sparse_matmul`, so the fallback cannot route it); the native design and its price exist offline, the kernels are not built (NWT R1, DESIGN §2.43) |
+| sparse_matmul with core_grid, prefetcher_pipes, or the indexed bias with input tiles below 32 rows | ValueError (`fallback=True` runs ttnn.sparse_matmul). core_grid: tt-metal refuses it with the required program config; prefetcher: agent GCB; global_cb is accepted and ignored, as by ttnn.sparse_matmul (its program never reads it). Every other sparse_matmul call is native, incl. tiny input tiles, transposed-tile / L1-sharded experts and DRAM-sharded outputs (SPM2, DESIGN §2.43 R1) |
 | core_grid | automatmul plans its own grid (USE); a rectangular sub_device_id or ttnn.matmul |
 | a plain ttnn weight not readable in place (L1 HEIGHT_SHARDED, row-major, height-sharded / ND in DRAM, another tile) | no hidden weight copy (DESIGN §2.2 / §2.22): `prepare_weight(device, w)` converts it once, the message says so; an L1 HEIGHT_SHARDED weight is refused by tt-metal too (and its tile read gave wrong data) |
 | K % 32 != 0 at prepare_weight from torch | the strip layout is whole K tiles (a ttnn weight with such a K is native: whole tiles, as tt-metal) |
@@ -520,11 +520,12 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
    in0_column_offset (a slice) and activations outside the fused list (a unary_chain after). bf8 / fp32 inputs, bf8
    outputs and row biases are native (NAT).
 5. **Second operands automatmul does not serve yet.** (A batched second operand L1-sharded by batch, attention P·V's
-   V, is native since PV, DESIGN §2.43 PV.) `sparse_matmul` (17 production model files on main) has no automatmul entry point (NWT R1: designed and priced
-   offline, kernels not built). Batched L1-interleaved operands (GDN state, attention's K) are native, and runtime
+   V, is native since PV, DESIGN §2.43 PV.) `sparse_matmul` is served natively by `amm.sparse_matmul` (ttnn.sparse_matmul's
+   signature; SPM, DESIGN §2.43 R1: every mode, mask, nnz and output form the models use; the few refused arguments fall
+   back with `fallback=True`). Batched L1-interleaved operands (GDN state, attention's K) are native, and runtime
    operands re-allocated every call are wrapped and planned once per tensor spec (NWT R3). The opt-in fallback
    (`fallback=True` / `AMM_FALLBACK=1`, off by default) routes a refused matmul / linear call site to ttnn without
-   editing it; it is a bring-up aid, and it cannot route sparse_matmul. `in0_column_offset` and `prefetcher_pipes` are
+   editing it; it is a bring-up aid (`amm.sparse_matmul(..., fallback=True)` routes to ttnn.sparse_matmul). `in0_column_offset` and `prefetcher_pipes` are
    accepted (USE; item 4, and refused like global_cb when non-empty).
 6. **Results depend on the plan.** fp32_dest_acc_en=False is honoured (bf16 Dst and partials, ISR-7 / DESIGN §2.33
    round 16); math_approx_mode=False runs tt-metal's fp32-accurate activation code (CLK, DESIGN §2.47), otherwise bf16
@@ -534,7 +535,7 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
    depends on the die, the contour (TDP) and the L1 state at first call, and a different plan (K split, K blocking
    under a bf16 Dst) rounds differently.
 7. **Prefetcher.** sub_device_id is native on a rectangular sub-device (NAT-4); global_cb (~10 rows, the DRAM
-   prefetcher's gather_in0 calls) is native (GCB, DESIGN.md 2.54); a non-empty prefetcher_pipes (no model) is refused.
+   prefetcher's gather_in0 calls) is native (GCB, DESIGN.md 2.55); a non-empty prefetcher_pipes (no model) is refused.
 8. **Fused collective matmuls.** Any group of either axis of a 2D mesh, the Galaxy 8 x 4 included, ring or line (GCL).
    GCL2 (DESIGN §2.52): tt-metal's signatures, ttnn weights in place, every x dtype, batch-folded x, output dtype /
    memory_config, bias, persistent output and gather buffer; 2D fabric configs by composition (GCL-6). Still open: a

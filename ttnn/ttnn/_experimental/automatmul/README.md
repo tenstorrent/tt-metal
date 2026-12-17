@@ -54,7 +54,7 @@ The full matrix, with the serving mode, the conversion cost and the test of each
 | weight, prepared | `prepare_weight(device, torch_w)`: the strip layout, still the fastest for bf4, small weights and mid M (see "Weight layout") |
 | output | bf16 / fp32 / bf8 / bf4 (block-float in 32x32 and 16x32 tiles), tiles of the input's height; DRAM (default) or L1 interleaved; L1 sharded with a spec (ROW_MAJOR or COL_MAJOR) or `L1_WIDTH_SHARDED_MEMORY_CONFIG`; a preallocated output of that spec; `dtype=None` gives the input's dtype, as `ttnn.matmul` |
 | epilogue | fused activation: relu, silu, gelu, gelu_approx, gelu_tanh, tanh, sigmoid, sigmoid_approx, relu6, hardsigmoid, hardtanh, selu, softplus (strings, `ttnn.UnaryOpType` or `ttnn.UnaryWithParam`, or `program_config.fused_activation`); SwiGLU on a paired weight; a row bias (`[N]`, `[1, N]`, `[1, 1, 1, N]`) fused as `act(a W + b)` in BANDS / GATHER / 2D / 1D |
-| arguments | `compute_kernel_config` (fidelity; `fp32_dest_acc_en`), `program_config` on the whole grid (see below), `sub_device_id` on a rectangular sub-device, `global_cb` (the DRAM prefetcher: `ttnn.dram_prefetcher` feeds the weight, activation and output L1 width-sharded on the global CB's receivers as tt-metal's gather_in0; DESIGN.md 2.54), `output_tile` = the output's tile, an empty `prefetcher_pipes`, trace capture of warmed signatures, the program cache |
+| arguments | `compute_kernel_config` (fidelity; `fp32_dest_acc_en`), `program_config` on the whole grid (see below), `sub_device_id` on a rectangular sub-device, `global_cb` (the DRAM prefetcher: `ttnn.dram_prefetcher` feeds the weight, activation and output L1 width-sharded on the global CB's receivers as tt-metal's gather_in0; DESIGN.md 2.55), `output_tile` = the output's tile, an empty `prefetcher_pipes`, trace capture of warmed signatures, the program cache |
 | devices | Blackhole dies with 8 DRAM banks and an 11 x 10 (QB2 / p300c) or 12 x 10 (Galaxy) worker grid; one die or a mesh (one program on every die; weights replicated or split per device) |
 
 `program_config`: on the whole grid it is accepted; its `fused_activation` and `untilize_out` are used, and its
@@ -76,7 +76,7 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
 
 | call | error | instead |
 |---|---|---|
-| `ttnn.sparse_matmul` | not served: there is no `amm.sparse_matmul` (AttributeError), so the fallback cannot route it either | `ttnn.sparse_matmul`; a native one is designed, not built (DESIGN §2.43 R1) |
+| `amm.sparse_matmul` with `core_grid` (ttnn.sparse_matmul refuses it with the program config it requires), `prefetcher_pipes`, or the indexed bias with input tiles below 32 rows (`global_cb` is accepted and ignored, as ttnn.sparse_matmul ignores it) | ValueError naming it (`fallback=True` runs `ttnn.sparse_matmul`) | `fallback=True`, or ttnn.sparse_matmul |
 | `core_grid` | ValueError: `automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. ...` | a rectangular `sub_device_id`, or ttnn.matmul |
 | `program_config` with `compute_with_storage_grid_size` smaller than the device's worker grid (tt_transformers' 8 x 8 on 11 x 10) | ValueError: `automatmul: program_config.compute_with_storage_grid_size (x, y) is smaller than the device's X x Y worker grid: ...` (not checked with a `sub_device_id`) | drop the config, give it the whole grid, or pass a `sub_device_id` |
 | a non-empty `prefetcher_pipes` | ValueError: `automatmul: prefetcher_pipes (the DRAM prefetcher) is not supported; ...` | drop the pipes for this call (no model passes them) |
@@ -194,6 +194,18 @@ o_partial = amm.matmul(attn, w_o)                              # then all-reduce
   `sub_device_id`. A whole-grid config's blocking fields are ignored; its `fused_activation` and `untilize_out` are
   used.
 * **Numerics** differ in the accumulation order and the activation code ("Numerics").
+* **sparse_matmul (MoE experts).** `amm.sparse_matmul(a, experts, sparsity=..., program_config=..., nnz=...,
+  is_input_a_sparse=..., is_input_b_sparse=..., indices=..., ...)` takes `ttnn.sparse_matmul`'s arguments: b-sparse,
+  a-sparse, both, indexed; the expanded output (inactive slots zero, written by the same program: no separate fill
+  op), the indexed output and the compact `[1, nnz, M, N]` output; the experts `[1, E, K, N]` read in place (DRAM
+  interleaved / height-sharded, L1 interleaved or sharded, natural or transposed 32x32 tiles); activations in any
+  th x 32 tiles (th 1 .. 32, the output in the same tiles); outputs in DRAM or L1, interleaved or sharded. Unlike
+  ttnn.sparse_matmul, a wrong `nnz` cannot hang (the item count comes from the mask on device). The required
+  `program_config` is a tuning field here: its grid (models pass 3 x 4 .. 11 x 8) is overridden, planned on the whole
+  grid or on a `sub_device_id`'s rectangle, and logged once per grid. The indexed mode's per-group `bias` is fused.
+  Default fidelity as ttnn.sparse_matmul's (a
+  program config is always given): LoFi, HiFi4 for float32 a and b. Refused (fallback=True runs ttnn.sparse_matmul):
+  see "Refused". DESIGN §2.43 R1.
 * **Hang safety** ("Hang safety").
 * **L1.** A persistent argument-table store of 16-64 KB per core ("L1 used by the op outside its programs" above);
   `amm.reserve` / `amm.release` / `amm.stats(device)`.
