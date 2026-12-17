@@ -5,6 +5,7 @@
 #include "dit_fused_distributed_groupnorm.hpp"
 
 #include <algorithm>
+#include <numeric>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 
@@ -31,7 +32,7 @@ ttnn::Tensor dit_fused_distributed_groupnorm(
     const ttnn::Tensor& input_tensor,
     int num_groups,
     float epsilon,
-    uint32_t cluster_axis,
+    const std::vector<uint32_t>& cluster_axes,
     const MeshDevice& mesh_device,
     const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
     ttnn::ccl::Topology topology,
@@ -42,15 +43,14 @@ ttnn::Tensor dit_fused_distributed_groupnorm(
     std::optional<DeviceComputeKernelConfig> compute_kernel_config,
     const std::optional<ttnn::Tensor>& persistent_output_buffer,
     std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
-    const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation,
-    std::optional<uint32_t> second_cluster_axis) {
+    const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation) {
     // Always launch the fused device op. Width-1 runs local PRE+POST (no fabric);
     // width>1 runs PRE → fabric AG → POST. Packed RM γ/β + input_mask (same as ttnn.group_norm).
     return ttnn::prim::dit_fused_distributed_groupnorm(
         input_tensor,
         num_groups,
         epsilon,
-        cluster_axis,
+        cluster_axes,
         mesh_device,
         multi_device_global_semaphore,
         topology,
@@ -61,32 +61,28 @@ ttnn::Tensor dit_fused_distributed_groupnorm(
         compute_kernel_config,
         persistent_output_buffer,
         subdevice_id,
-        fused_activation,
-        second_cluster_axis);
+        fused_activation);
 }
 
 std::optional<ttnn::Tensor> dit_fused_distributed_groupnorm_create_stats_buffer(
     const ttnn::Tensor& input_tensor,
     const uint32_t num_groups,
-    const uint32_t cluster_axis,
-    const MeshDevice& mesh_device,
-    std::optional<uint32_t> second_cluster_axis) {
+    const std::vector<uint32_t>& cluster_axes,
+    const MeshDevice& mesh_device) {
     TT_FATAL(num_groups >= 1, "num_groups must be >= 1, got {}", num_groups);
-    TT_FATAL(cluster_axis < 2, "cluster_axis must be 0 or 1, got {}", cluster_axis);
-    TT_FATAL(
-        !second_cluster_axis.has_value() || (*second_cluster_axis < 2 && *second_cluster_axis != cluster_axis),
-        "second_cluster_axis must be the other mesh axis than cluster_axis ({})",
-        cluster_axis);
     const auto& in_shape = input_tensor.logical_shape();
     TT_FATAL(in_shape.rank() == 4, "input rank must be 4 ([N, 1, H*W, C]), got {}", in_shape.rank());
     const uint32_t channels = in_shape[3];
     TT_FATAL(channels % TILE_WIDTH == 0, "C ({}) must be divisible by TILE_WIDTH ({})", channels, TILE_WIDTH);
     TT_FATAL(channels % num_groups == 0, "C ({}) must be divisible by num_groups ({})", channels, num_groups);
-    const uint32_t ring_size = cluster_width(mesh_device, cluster_axis);
-    const uint32_t second_ring_size =
-        second_cluster_axis.has_value() ? cluster_width(mesh_device, *second_cluster_axis) : 1u;
+    std::vector<uint32_t> ring_sizes;
+    // The topology does not change the buffer's size.
+    for (const auto& gather :
+         ttnn::experimental::prim::gn_make_gathers(input_tensor, cluster_axes, ttnn::ccl::Topology::Linear)) {
+        ring_sizes.push_back(gather.ring_size);
+    }
     const uint32_t grid_x = mesh_device.compute_with_storage_grid_size().x;
-    auto sizing = ttnn::experimental::prim::gn_make_sizing(num_groups, ring_size, channels, grid_x, second_ring_size);
+    auto sizing = ttnn::experimental::prim::gn_make_sizing(num_groups, ring_sizes, channels, grid_x);
     if (sizing.is_local) {
         return std::nullopt;
     }
@@ -99,17 +95,33 @@ std::optional<ttnn::Tensor> dit_fused_distributed_groupnorm_create_stats_buffer(
 
 namespace ttnn::experimental::prim {
 
+std::vector<DitFusedDistributedGroupnormGather> gn_make_gathers(
+    const Tensor& input_tensor, const std::vector<uint32_t>& cluster_axes, ttnn::ccl::Topology topology) {
+    const auto& mesh_device = *input_tensor.device();
+    TT_FATAL(cluster_axes.size() <= 2, "at most two cluster axes, got {}", cluster_axes.size());
+    std::vector<DitFusedDistributedGroupnormGather> gathers;
+    for (size_t i = 0; i < cluster_axes.size(); ++i) {
+        const uint32_t axis = cluster_axes[i];
+        TT_FATAL(axis < 2, "cluster axes must be 0 or 1, got {}", axis);
+        TT_FATAL(i == 0 || axis != cluster_axes[0], "cluster axis {} is given twice", axis);
+        const uint32_t ring_size = cluster_width(mesh_device, axis);
+        // An axis of width 1 has nothing to gather.
+        if (ring_size <= 1) {
+            continue;
+        }
+        gathers.push_back(
+            {.cluster_axis = axis,
+             .ring_size = ring_size,
+             .topology = ::ttnn::ccl::get_usable_topology(input_tensor, topology, axis)});
+    }
+    return gathers;
+}
+
 DitFusedDistributedGroupnormSizing gn_make_sizing(
-    uint32_t num_groups, uint32_t ring_size, uint32_t channels, uint32_t grid_x, uint32_t second_ring_size) {
-    TT_FATAL(
-        second_ring_size <= 1 || ring_size > 1,
-        "a second cluster axis of width {} needs a first cluster axis wider than 1 (got {})",
-        second_ring_size,
-        ring_size);
-    const bool two_axes = second_ring_size > 1;
+    uint32_t num_groups, const std::vector<uint32_t>& ring_sizes, uint32_t channels, uint32_t grid_x) {
     DitFusedDistributedGroupnormSizing s;
     s.num_groups = num_groups;
-    s.is_local = (ring_size <= 1);
+    s.is_local = ring_sizes.empty();
     // Multi-core mcast layout: masters = num_virtual_cols; each owns num_groups/cols groups.
     s.num_masters =
         ttnn::operations::normalization::compute_num_virtual_cols(grid_x, static_cast<int>(num_groups), channels);
@@ -121,12 +133,11 @@ DitFusedDistributedGroupnormSizing gn_make_sizing(
     s.stick_bytes = ((s.num_groups_per_core * 4u + 63u) / 64u) * 64u;
     // A single forwarder coalesces all masters' sub-sticks into one packet (whole device stat is
     // num_groups*4 B ≤ one fabric packet), so there is one DRAM chunk per device.
-    // With a second axis, a second forwarder exchanges the merged stats over
-    // that axis.
-    s.num_forwarders = s.is_local ? 0u : (two_axes ? 2u : 1u);
-    // Per axis, max_rounds == 1.
+    // Each gather has its own forwarder.
+    s.num_forwarders = static_cast<uint32_t>(ring_sizes.size());
+    // Per gather, max_rounds == 1.
     s.num_chunks_per_device = s.is_local ? 0u : 1u;
-    s.total_pages = s.is_local ? 0u : ring_size + (two_axes ? second_ring_size : 0u);
+    s.total_pages = std::accumulate(ring_sizes.begin(), ring_sizes.end(), 0u);
     s.page_size_bytes = s.num_masters * s.stick_bytes;
     return s;
 }
@@ -134,7 +145,11 @@ DitFusedDistributedGroupnormSizing gn_make_sizing(
 DitFusedDistributedGroupnormSizing compute_sizing(const DitFusedDistributedGroupnormParams& args, const Tensor& input) {
     const uint32_t channels = input.logical_shape()[3];
     const uint32_t grid_x = input.device()->compute_with_storage_grid_size().x;
-    return gn_make_sizing(args.num_groups, args.ring_size, channels, grid_x, args.second_ring_size);
+    std::vector<uint32_t> ring_sizes;
+    for (const auto& gather : args.gathers) {
+        ring_sizes.push_back(gather.ring_size);
+    }
+    return gn_make_sizing(args.num_groups, ring_sizes, channels, grid_x);
 }
 
 tt::tt_metal::TensorSpec make_stats_tensor_spec(const DitFusedDistributedGroupnormSizing& sizing) {
