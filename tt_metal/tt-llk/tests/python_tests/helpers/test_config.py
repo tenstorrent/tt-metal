@@ -1358,8 +1358,8 @@ class TestConfig:
             templates, runtimes = TestConfig._matmul_test_params(templates, runtimes)
         elif os.path.basename(str(test_name)) == "matmul_dyn_switch_test.cpp":
             # this kernel reads the same parameters from the run-time struct, as matmul_test.cpp did before it took them as templates
+            # LOOP_FACTOR is template-only: it stays a template here
             names = (
-                "LOOP_FACTOR",
                 "UNPACK_TRANS_FACES",
                 "NUM_FACES",
                 "DEST_INDEX",

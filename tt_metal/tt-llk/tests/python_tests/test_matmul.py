@@ -6,7 +6,7 @@ from typing import List
 
 import pytest
 import torch
-from conftest import skip_for_wormhole
+from conftest import blackhole_only, skip_for_wormhole
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.device import BootMode
 from helpers.format_config import DataFormat, FormatConfig, is_dest_acc_needed
@@ -54,6 +54,7 @@ from helpers.param_config import (
     input_output_formats,
     max_dest_tiles,
     parametrize,
+    parametrize_smoke,
 )
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import (
@@ -71,6 +72,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATMUL_IN1_ALT,
+    MATMUL_LLK_ROW,
     MATMUL_ROW_MOP,
     MATMUL_TINY_ROWS,
     NUM_BLOCKS,
@@ -153,6 +155,10 @@ def test_matmul(
     rt_dim,
     kt_dim,
     boot_mode=BootMode.DEFAULT,
+    row_mop=False,
+    dest_sync=DestSync.Half,
+    source="sources/matmul_test.cpp",
+    llk_row=False,
 ):
     torch_format = format_dict[formats.output_format]
 
@@ -204,13 +210,14 @@ def test_matmul(
 
     # Parameters with one value per variant are templates.
     configuration = TestConfig(
-        "sources/matmul_test.cpp",
+        source,
         formats,
         templates=[
             MATH_FIDELITY(math_fidelity),
-            DEST_SYNC(DestSync.Half),
+            DEST_SYNC(dest_sync),
             THROTTLE_LEVEL(),
-            MATMUL_ROW_MOP(),
+            *([MATMUL_ROW_MOP()] if row_mop else []),
+            *([MATMUL_LLK_ROW()] if llk_row else []),
             LOOP_FACTOR(1),
             UNPACK_TRANS_FACES(Transpose.No),
             NUM_FACES(),
@@ -392,6 +399,129 @@ def _run_matmul_full_sync(math_fidelity, formats, dims, dest_acc):
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
+
+
+# A dynamic throttle change between k steps (matmul_dyn_switch_test.cpp: even steps run the form of the init, odd ones the
+# throttled tile MOP), re-initialised by the full init, against the golden, on the tile and
+# the row form, at both DEST syncs.
+DYN_SWITCH_FORMATS = input_output_formats(
+    [DataFormat.Float16_b, DataFormat.Bfp8_b], same=True
+)
+DYN_SWITCH_BLOCKS = [
+    ((rt * 32, kt * 32), (kt * 32, ct * 32))
+    for rt, ct, kt in [(1, 1, 5), (2, 2, 4), (1, 4, 3), (4, 1, 3), (2, 4, 4), (1, 8, 3)]
+]
+
+
+DYN_SWITCH_SMOKE_BLOCKS = [DYN_SWITCH_BLOCKS[1], DYN_SWITCH_BLOCKS[5]]
+
+
+# Smoke pairs LoFi with Float16_b and HiFi2 with Bfp8_b and each block with both syncs and both forms, the nightly runs the rest.
+def _dyn_switch_smoke(math_fidelity, formats, dims, dest_sync, row_mop):
+    return (math_fidelity == MathFidelity.LoFi) == (
+        formats == DYN_SWITCH_FORMATS[0]
+    ) and DYN_SWITCH_SMOKE_BLOCKS.index(dims) == (
+        (dest_sync == DestSync.Full) != row_mop
+    )
+
+
+@blackhole_only
+@parametrize_smoke(
+    _dyn_switch_smoke,
+    math_fidelity=[MathFidelity.LoFi, MathFidelity.HiFi2],
+    formats=DYN_SWITCH_FORMATS,
+    dims=DYN_SWITCH_SMOKE_BLOCKS,
+    dest_sync=[DestSync.Half, DestSync.Full],
+    row_mop=[False, True],
+)
+def test_matmul_dyn_switch(math_fidelity, formats, dims, dest_sync, row_mop):
+    _dyn_switch(math_fidelity, formats, dims, dest_sync, row_mop)
+
+
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    math_fidelity=[MathFidelity.LoFi, MathFidelity.HiFi2],
+    formats=DYN_SWITCH_FORMATS,
+    dims=[d for d in DYN_SWITCH_BLOCKS if d not in DYN_SWITCH_SMOKE_BLOCKS],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    row_mop=[False, True],
+)
+def test_matmul_dyn_switch_rest(math_fidelity, formats, dims, dest_sync, row_mop):
+    _dyn_switch(math_fidelity, formats, dims, dest_sync, row_mop)
+
+
+# Nightly: the cells the sweep above leaves out. HiFi4 (the fidelity state of ADDR_MOD_5) on the smoke blocks, the fp32 DEST (the half sync
+# tiny-16-rows rule, which only blocks of up to 4 tiles fit at half sync) on two blocks, and the LLK row form (the rows MOP matmul_block runs
+# for longer LoFi blocks) as a third form besides the tile and the row MOP.
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    math_fidelity=[MathFidelity.HiFi4],
+    formats=DYN_SWITCH_FORMATS,
+    dims=DYN_SWITCH_SMOKE_BLOCKS,
+    dest_sync=[DestSync.Half, DestSync.Full],
+    row_mop=[False, True],
+)
+def test_matmul_dyn_switch_hifi4(math_fidelity, formats, dims, dest_sync, row_mop):
+    _dyn_switch(math_fidelity, formats, dims, dest_sync, row_mop)
+
+
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    math_fidelity=[MathFidelity.LoFi, MathFidelity.HiFi2],
+    formats=DYN_SWITCH_FORMATS,
+    dims=[DYN_SWITCH_BLOCKS[1], DYN_SWITCH_BLOCKS[2]],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    row_mop=[False, True],
+)
+def test_matmul_dyn_switch_fp32_dest(math_fidelity, formats, dims, dest_sync, row_mop):
+    _dyn_switch(
+        math_fidelity,
+        formats,
+        dims,
+        dest_sync,
+        row_mop,
+        dest_acc=DestAccumulation.Yes,
+    )
+
+
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    math_fidelity=[MathFidelity.LoFi],
+    formats=DYN_SWITCH_FORMATS,
+    dims=DYN_SWITCH_BLOCKS,
+    dest_sync=[DestSync.Half, DestSync.Full],
+)
+def test_matmul_dyn_switch_llk_row(math_fidelity, formats, dims, dest_sync):
+    _dyn_switch(math_fidelity, formats, dims, dest_sync, False, llk_row=True)
+
+
+def _dyn_switch(
+    math_fidelity,
+    formats,
+    dims,
+    dest_sync,
+    row_mop,
+    dest_acc=DestAccumulation.No,
+    llk_row=False,
+):
+    rt_dim, kt_dim = (d // TILE_DIM for d in dims[0])
+    ct_dim = dims[1][1] // TILE_DIM
+    test_matmul(
+        math_fidelity,
+        formats,
+        dest_acc,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        row_mop=row_mop,
+        dest_sync=dest_sync,
+        source="sources/matmul_dyn_switch_test.cpp",
+        llk_row=llk_row,
+    )
 
 
 # ---------------------------------------------------------------------------
