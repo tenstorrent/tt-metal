@@ -287,6 +287,18 @@ class RUN_TWICE(TemplateParameter):
 
 
 @dataclass
+class REUSE_DEST_AFTER_PACKED_SRCB(TemplateParameter):
+    """``#define REUSE_DEST_AFTER_PACKED_SRCB``: the Quasar reuse-Dest kernel writes SrcB packed before its own work.
+
+    Two MxFp4 tiles go through Unpacker1 with the MxFp4_2x_B output format, one per SrcB bank, so both banks keep that packed format. The Dest-reuse
+    Elwadd with DEST_TO_SRCB on a 16-bit Dest that follows adds a SrcB the unpack zeroed, which has to read as zero whatever the bank held before.
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define REUSE_DEST_AFTER_PACKED_SRCB"
+
+
+@dataclass
 class REINIT_LOFI_BETWEEN_RUNS(TemplateParameter):
     """``#define REINIT_LOFI_BETWEEN_RUNS``: the plain eltwise binary kernel runs every tile three times: a HiFi multiply, a LoFi init and a LoFi multiply, the HiFi init again and a HiFi multiply.
 

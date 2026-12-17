@@ -5,6 +5,7 @@
 # Test for eltwise binary operations with reuse_dest on Quasar.
 import pytest
 import torch
+from helpers.chip_architecture import is_4row_arch
 from helpers.constraints import (
     REUSE_DEST_MATH_OPS,
     get_valid_math_fidelities,
@@ -35,6 +36,7 @@ from helpers.param_config import (
     quasar_mx_smoke,
     runtime,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
@@ -52,6 +54,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
     OUTPUT_TILE_CNT,
+    REUSE_DEST_AFTER_PACKED_SRCB,
     REUSE_DEST_TYPE,
     TEST_FACE_DIMS,
     TILE_COUNT,
@@ -190,6 +193,7 @@ def test_eltwise_binary_reuse_dest_quasar(
     is_perf=False,
     perf_report=None,
     dest_acc=DestAccumulation.No,
+    packed_srcb_write_first=False,
 ):
 
     tile_rows, tile_cols = tile_dimensions
@@ -352,6 +356,12 @@ def test_eltwise_binary_reuse_dest_quasar(
         "unpack_to_dest": False,
         "dest_acc": dest_acc,
     }
+
+    if packed_srcb_write_first:
+        # Appended, not listed above: compile-only, so it adds no perf column, and the perf column gate cannot read a conditional entry in that list.
+        test_config_kwargs["templates"].append(
+            compile_only(REUSE_DEST_AFTER_PACKED_SRCB())
+        )
 
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
@@ -587,4 +597,45 @@ def test_eltwise_binary_reuse_dest_run_twice_quasar(
         [PerfRunType.L1_TO_L1],
         2,
         dest_acc=dest_acc,
+    )
+
+
+# Two MxFp4 tiles are unpacked into SrcB as MxFp4_2x_B first (one per bank), a packed register format that a clear does not undo: a Src bank keeps the format of
+# its last write, so the zero-cleared SrcB of the move-free Elwadd with DEST_TO_SRCB on a 16-bit Dest decodes as packed and reads non-zero unless the unpack
+# retags it. The golden is the one of the plain ids. MxFp4 input is the only format whose L1 data can be unpacked that way.
+@pytest.mark.quasar
+@parametrize(
+    formats=quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b),
+    mathop=[MathOperation.Elwadd],
+    math_fidelity=[MathFidelity.LoFi],
+    reuse_dest_type=[EltwiseBinaryReuseDestType.DEST_TO_SRCB],
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    input_dimensions=runtime(reuse_dest_input_dimensions),
+    output_dimensions=runtime(valid_output_dimensions),
+)
+def test_eltwise_binary_reuse_dest_after_packed_srcb_quasar(
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+):
+    if is_4row_arch():
+        pytest.skip("MxFp4_2x_B is an 8-row format")
+    test_eltwise_binary_reuse_dest_quasar(
+        formats,
+        mathop,
+        reuse_dest_type,
+        math_fidelity,
+        dest_sync,
+        tile_dimensions,
+        input_dimensions,
+        output_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        packed_srcb_write_first=True,
     )

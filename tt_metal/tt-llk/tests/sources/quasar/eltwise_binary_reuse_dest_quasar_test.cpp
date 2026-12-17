@@ -54,6 +54,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // Setup data valid scheme
         set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
 
+#ifdef REUSE_DEST_AFTER_PACKED_SRCB
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            // Phase 0 writes SrcB as MxFp4_2x_B, a packed register format, in both of its banks: two MxFp4 tiles go through Unpacker1 with that output
+            // format, each with its dvalid. The math thread releases both. No Dest or pack work is involved.
+            constexpr std::uint32_t PACKED_SRCB_WRITES = 2;
+            ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(tensor_shape, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
+            _llk_unpack_hw_configure_<p_unpacr::UNP_B>(DataFormat::MxFp4_2x_B);
+            _llk_unpack_unary_operand_init_<p_unpacr::UNP_B, false /*TRANSPOSE_EN*/, false /*EN_32BIT_DEST*/>(
+                ckernel::trisc::BFD_ID_UNP1, tensor_shape, 1 /*num_tiles_per_unpack*/);
+            for (std::uint32_t k = 0; k < PACKED_SRCB_WRITES; k++)
+            {
+                _llk_unpack_unary_operand_<p_unpacr::UNP_B>(k, tensor_shape);
+            }
+        }
+#endif
+
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
             static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst));
 
@@ -143,6 +160,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
         }
+
+#ifdef REUSE_DEST_AFTER_PACKED_SRCB
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            // Phase 0: release the two SrcB writes of the unpack thread (one dvalid each).
+            _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(2);
+        }
+#endif
 
         DataFormat src_format = static_cast<DataFormat>(formats.math);
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
