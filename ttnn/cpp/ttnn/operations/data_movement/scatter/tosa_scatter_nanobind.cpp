@@ -21,7 +21,8 @@ void bind_tosa_scatter(nb::module_& mod) {
         R"doc(
             Writes the rows of `src` into a copy of `input` along its second dimension. For every batch ``n`` and index
             ``w``, the output row ``output[n, index[n, w], :]`` is the source row ``src[n, w, :]``; the other rows keep the
-            input's values.
+            input's values. If `input` or `index` has no elements, returns `input` itself, without copying it or applying
+            `memory_config`.
 
             Args:
                 input (ttnn.Tensor): the values to write into, in ``[N, K, C]`` format, on device.
@@ -60,6 +61,7 @@ void bind_tosa_scatter(nb::module_& mod) {
                       - ROW_MAJOR
 
                 ``BFLOAT16`` input and source values in TILE layout must not be NaN, and ``-0.0`` can come out as ``0.0``.
+                Input and source tensors in TILE layout must use 32x32 tiles.
 
             Memory Support:
                 - Interleaved: DRAM and L1
