@@ -57,3 +57,45 @@ Run 8204, started 17:19 PST 12-16. Times PST.
 ## Task 2011's call ledger (renders.jsonl, 10 full renders)
 pilot job 228: D:42 49.24 s (cold), M234:42 38.15, N:42 27.75, NE:42 13.82; held job 236: D:51 43.91 (cold),
 N:51 13.19, NE:51 13.87, D:52 15.42, N:52 12.44, NE:52 13.94.
+
+## State at 18:22 PST (run 8204 hands off here; 8 compactions)
+- Step 1 DONE: blx04 broker job 257 (18:12-18:15 PST), cells D:52 NE4:52 x3. **N-E4 seed 52 MISSES**: static_bg frames
+  1-23 x1.132 (line 1.10; N x1.128, NE x1.110), 1-242 x1.028*, 24-242 x1.010*, last48 x0.973* (* floor). Lamps 1-23
+  x1.283 / x1.200, detail last48 x1.26, luma +0.27 grey, PSNR-Y 29.39. Warm seconds: D 15.399 / 15.418, NE4 12.730 /
+  12.744 (2.67 s saved); cold D 43.89, first-sparse NE4 13.53; aiclk 1350 start, 1231-1268 end; load1 56-68.
+  Table observed = planned (all 6 renders accepted); D frames_sha 6861e59100e75c7e = job 236's D:52; NE4
+  d78d2048912a5a60 (same on 3 renders). Rows: `/home/smarton/fasth3/private/flash-sparse-schedule/ne4/rows-NE4-s52.json`
+  (frozen masks copied in, npz sha c3cdc3524494be35). Data: `/home/smarton/fasth3/data/t2029/out-ne4/`.
+- ROWS note posted 18:16 PST; box hours added; obligation o1100 progress recorded.
+- Step 5 DONE: reply to ltx-rt-mac filed as note **59b10e368e60e452** (`--reply c1160b8b60610d7d`, status: done, a miss;
+  text in run folder 8204 `reply-ne4.txt`). It says one seed-52 job through the key is still to come.
+- Lane (18:09 order, withdrawn 18:14): my weights copy stopped by pid, `.part` folder removed, nothing left there.
+  Lane would need weights 26.0 GiB + ref2va leaf 37.3 GiB; copy rate about 1 MB/s.
+- Kit fault fixed: scripts in `tt-project/t2029/` are executable (root commit 4a4f6fe170c2).
+- Code head f543bd5433b5 (comment fix of the preset). Ponytail lane: verdict pass on f543bd5433b5
+  (`state/runs/8204/ponytail.json`), three nits open:
+  1. test_sol_schedule_minimax_h3.py:557-558: the out-of-range check (`"0,49"`) sits in a test that runs 5 times:
+     move the two lines into `test_only_the_named_blocks_stay_dense` (key commit).
+  2. policy.py:72: a docstring line of 151 characters: wrap after "the rest route with threshold `tau`." (key commit).
+  3. policy.py:104: write `dense_steps=2` in the `hyperflow-flash` preset as `10eros-max` does (preset commit).
+- `ttp checks --tests ... --base origin/ltx-rt` cannot run this test file (checks env lacks the build's PYTHONPATH:
+  "NOT proven", base fail, head fail). Prove by hand: head's test file on a tree at 82482c13efa1 fails the two new
+  tests; on the head 399 pass (build 91b739f8f40b).
+- Orders 6938 (st10p4 hold) and 6956 (HyperFlow 8 arms, task 2019/2032): nothing changed here for them.
+
+## Left (the `continue:` follow-up)
+1. Pairs of seed 52 for the miss (dense left, N-E4 right, labelled, about 1280 px) and stills of frames 1-23 into
+   `/home/smarton/fasth3/private/flash-sparse-schedule/ne4/`: `T2011_OUT=/home/smarton/fasth3/data/t2029/out-ne4
+   T2011_PRIV=<that folder> fasth3-cpu python_env/bin/python tt-project/t2011/analyze2011.py side|stills ...` (read its
+   usage first). Optional: imaging quality of D and NE4 seed 52 through `fasth3-score`.
+2. Fix nits 1-2 on the key commit (a new small commit), nit 3 on the preset.
+3. Key stage on blx04 (one job): frozen worktree at the key head `/home/smarton/fasth3/data/t2029/tree-key`, build
+   91b739f8f40b, `MINIMAX_H3_FLASH_VOICE_OWN_LENGTH=1`, driver `drive2029k.py` = drive2029.py + arm
+   `"K": ({**SPARSE, "H3_SOL_SPARSE_STEPS_JOB": "3-6", "H3_SOL_DENSE_BLOCKS": "0,1,2,3,45,46,47,48"}, False, (2,3,4,5))`
+   with the key in SOL_KEYS and no driver override; cells `D:52 N:52 K:52`. Pass: D and N frames_sha = job 236's
+   (6861e59100e75c7e, 213c4a7522cb1a37) and tables equal (unset changes nothing); K table = NE4's table of job 257
+   (and K frames_sha should equal d78d2048912a5a60). job2029.sh needs a per-stage W, DRV and extra env.
+4. Land the key alone (e862a0d7cc22 + nit fix) via a `-land` branch from origin/ltx-rt and `ttp push --detach`;
+   `ttp note "landed: <sha> ..."`. The preset (cdcdbb73a174, f543bd5433b5) does NOT land: the arm misses.
+5. `CELL flash-ne4: misses static background frames 1-23 on seed 52 (x1.132 against 1.10)`; plain `ttp checks
+   --target origin/ltx-rt`; `tp-commit --check`; obligation o1100 receipt.
