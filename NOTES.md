@@ -425,3 +425,33 @@ Next wake (probe: post2d.done exists, or after2d ended):
    `ttp task FastH3 drop-followup 25394 "taken up as step 2d of task 2069"`, the same for 25391.
 5. Step 2c: read `out/kz2c/prof/table.txt`, `fasth3-reconcile bucket` against task 840 (compute 7.56, mask pass 2.34,
    waits 2.92 of 13.21 ms a call), ROWS 4 note + thread note, `ttp obligation receipt o1141`.
+
+## 15:50 PST 12-17 (run 8483): steps 2d and 2c delivered, sound-hold key landed; nothing left but the hand-off
+
+Done in this run:
+- Step 2d (blx04 job 471, 15:25-15:30 PST, 295 s): rows read (`/home/smarton/fasth3/data/t2069/out/hold1/rows2d.txt`),
+  the nine pictures under `/home/smarton/fasth3/private/t2069/hold-look` looked at, ROWS 5a (sound) and ROWS 5b
+  (picture, seconds, gap, key-unset proof, hashes) sent by `ttp note`; the same on ltx-rt-mac's thread
+  (`--reply d78e3f3d5f85a3c6`, no `--to`; inbox id 65a096d838aeabf0). Texts: `tmp/rows5a.txt`, `tmp/rows5b.txt`,
+  `tmp/thread5.txt` (tmp/ is not tracked).
+  First pass, no verdict of ours: on seed 42 the key brings 'make' from -29.97 dBFS unvoiced (full) to -11.66 dBFS
+  voiced at 265 Hz (control -12.48, 258 Hz); seeds 43 and 44 had it in full already; on seed 44 hold moves word
+  timing. hold minus full: -0.08, +0.03, +0.14 s a clip (12.95-13.11 s; control 17.21-17.26 s).
+- Sound-hold key landed: ltx-rt a1a289ce44fa (`ttp push` from land2d, 15:39-15:44 PST), `landed:` note sent.
+  Follow-ups 25394 (of task 2076) and 25391 (of task 2069) dropped as taken up.
+- Step 2c (blx04 job 473, 15:32-15:35 PST, 185 s): `out/kz2c/prof/table.txt` read, ROWS 4 sent by `ttp note` and on
+  ltx-rt-mac's thread (inbox id 1487ec2efa907f20). Text: `tmp/rows4.txt`.
+  ms a call without the profiler (26.431): compute 18.985, ring 0.001, mask pass 2.521 (pre-pass 1.493, read + plan
+  0.243, member tables 0.785), sync waits 3.916 (K/Q 1.342, K/V pops 0.064, V 0.018, last core 1.388, slowest chip
+  1.103), rest 1.008; profiler 1.045 (27.476 profiled). Pipeline's forward 4: 27.33 ms a call, 0.90 not in the bench.
+  Cut 1's 9.5 ms a call: waits 3.92, mask pass 2.52, compute above its share 1.14, rest 1.01, not in the bench 0.90.
+  fasth3-reconcile: mask pass against task 840's 2.34 passes; sync waits against 840's 2.92 flagged (+48.8 ms a
+  step; read: larger work per core, not isolated by a test); mask pass against task 773's A/B flagged, settled by
+  task 872 (host pre-pass against the op's own planning).
+  Gap: 12.996 s against 8.0 s; open cuts (estimates) held plan + K/Q overlap 0.75 s, third coarse forward 1.07 s
+  after it, set-up up to 0.52 s: about 10.7 s, 2.7 s still open.
+- Receipts on o1141: milestone `sound-hold-wavs` (15:45 PST) and the whole obligation (15:47 PST).
+- Box hours recorded for jobs 471 and 473.
+
+Open, not ours to close: the owner's agent's listen on seeds 42-44 and ltx-rt-mac's read. C2S and the sound-hold key
+stay off by default. No job of ours is running or queued.
