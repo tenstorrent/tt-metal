@@ -17,7 +17,7 @@
 #include "context_types.hpp"
 #include <internal/service/service_core_manager.hpp>
 #include "context/metal_env_accessor.hpp"
-#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include "impl/dispatch/dispatch_engine_cores.hpp"
 #include "distributed/mesh_device_impl.hpp"
@@ -42,10 +42,10 @@
 #include "profiler/host_capture.hpp"
 #include "profiler/profiler_state_manager.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
-#include <experimental/mock_device/mock_device.hpp>
+#include <tt-metalium/experimental/mock_device/mock_device.hpp>
 #include "device/device_manager.hpp"
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
-#include <experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -228,9 +228,8 @@ void MetalContext::initialize(
                 rank = *world_context->rank();
             }
         }
-        inspector_data_ = Inspector::initialize(rank, get_context_id());
-        // Set fw_compile_hash for Inspector RPC build environment info
-        Inspector::set_build_env_fw_compile_hash(fw_compile_hash);
+        // The fw_compile_hash is reported by the Inspector RPC build environment info
+        inspector_data_ = Inspector::initialize(*this, rank, fw_compile_hash);
     }
     // Reset timeout detection state
     dispatch_timeout_detection_processed_ = false;
@@ -261,11 +260,7 @@ void MetalContext::initialize(
         TT_FATAL(!rtoptions().get_profiler_enabled(), "Both DPRINT and Profiler cannot be enabled at the same time.");
         dprint_server_ = std::make_unique<DPrintServer>(this, *this->env_, num_hw_cqs, dispatch_core_config_);
     }
-    // Emulated devices have no firmware for the watcher to poll; skip it. A null
-    // watcher is handled downstream (kernel registration, teardown).
-    if (get_cluster().get_target_device_type() != tt::TargetDevice::Emule) {
-        watcher_server_ = std::make_unique<WatcherServer>(*this->env_);
-    }
+    watcher_server_ = std::make_unique<WatcherServer>(*this->env_);
     noc_debug_state_ = std::make_unique<NOCDebugState>();
 
     if (rtoptions().get_experimental_noc_debug_dump_enabled()) {
@@ -367,7 +362,7 @@ void MetalContext::teardown() {
     }
 
     if (dprint_server_) {
-        if (!get_cluster().is_mock_or_emulated()) {
+        if (get_cluster().get_target_device_type() != tt::TargetDevice::Mock) {
             dprint_server_->detach_devices();
         }
         dprint_server_.reset();
@@ -391,9 +386,8 @@ void MetalContext::teardown() {
 
     teardown_dispatch_state();
 
-    // Clear dispatch, dispatch_s and prefetcher core info in inspector data
-    Inspector::clear_all_core_info();
-    // Destroy inspector before cluster to prevent RPC handlers from accessing destroyed cluster
+    // Destroy inspector before cluster to prevent RPC handlers from accessing destroyed cluster. This also drops the
+    // dispatch, dispatch_s and prefetcher core info it holds.
     inspector_data_.reset();
 
     noc_debug_state_.reset();
@@ -853,7 +847,7 @@ void MetalContext::on_dispatch_timeout_detected() {
         // Serialize Inspector RPC data if enabled
         if (rtoptions().get_serialize_inspector_on_dispatch_timeout()) {
             log_info(tt::LogMetal, "Serializing Inspector RPC data");
-            Inspector::serialize_rpc();
+            Inspector::serialize_rpc(*this);
         }
 
         // Execute command if specified (mostly used to call tt-triage when a timeout occurs)

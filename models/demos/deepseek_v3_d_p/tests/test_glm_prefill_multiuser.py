@@ -1269,7 +1269,7 @@ def test_glm_packed_traced_matches_eager(
     seq_cache = N_CHUNKS * chunk
     config = _test_config(config_only, indexer_types)
     config.max_seq_len = seq_cache
-    # The model's cutoff, before it is built: it decides which layers take the gated path.
+    # The model's cutoff, before it is built: it decides which layers dispatch from it.
     config.sparse_kv_full_layers_from = chunk if full_layers == "dispatch_from_chunk_1" else None
     sp_axis = SP_AXIS
     rt_config = TtPrefillRuntimeConfig(

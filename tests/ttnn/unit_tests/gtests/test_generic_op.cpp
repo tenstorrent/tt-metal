@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gmock/gmock.h>
-#include <tt_metal/api/tt-metalium/vocabulary/core_coord.hpp>
-#include <tt_metal/api/tt-metalium/utils/work_split.hpp>
-#include <tt_metal/api/tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt_metal/impl/buffers/semaphore.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -18,7 +18,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include "hostdevcommon/fabric_common.h"
 #include "ttnn_test_fixtures.hpp"
-#include "tt_metal/api/tt-metalium/discovery/cluster.hpp"
+#include <tt-metalium/discovery/cluster.hpp>
 #include "tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/types.hpp"

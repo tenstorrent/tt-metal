@@ -183,7 +183,10 @@
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kda_migration_stages.py \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_transformer_depth.py::test_topk_recall_counts_each_trace_key_once \
           models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py::test_kimi_k31_index_and_kda_share_one_table \
+          models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py::test_dflash_latent_forwards_non_default_chunk_size_global \
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_index_key_basis_follows_the_model_config \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_chunked_reference_cache \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_indexer_precision_rejects_bf16_compute_with_bfp_keys \
           models/demos/deepseek_v3_d_p/tests/test_chunked_trace_helpers.py::test_single_file_read_past_the_end_raises \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kda_golden.py \
           models/demos/common/prefill/long_context_accuracy/tests \
@@ -664,14 +667,13 @@
   sp_config: sc1
 
 - name: "(Kimi-K3-2.8T) DSpark drafter accuracy 5k + 55k vs GPU trace, and K3 taps L25"
+  fabric_profile: torus_xy
   # The DFlash drafter tests of the Kimi-K2.7 components suite, on RadixArk's Kimi-K3-DSpark checkpoint,
   # plus the golden check that feeds the drafter the GPU taps, and the K3 side of those taps.
   cmd: |
     # Stops at the first failure, as the suites above.
     k3_dspark_drafter() (
       export MESH_DEVICE=TG
-      export TT_MESH_GRAPH_DESC_PATH=/home/user/tt-metal/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto
-      export PREFILL_TORUS_XY_CERTIFIED=1
       export DFLASH_HF_MODEL=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-DSpark
       export PREFILL_DFLASH_GOLDEN_KV_DIR=/mnt/models/deepseek-prefill-cache/golden/structured_traces/k3_dspark_trace_55k/structured_kv
       export PREFILL_DFLASH_GOLDEN_TAPS_DIR=/mnt/models/deepseek-prefill-cache/golden/structured_traces/k3_dspark_trace_55k/taps
@@ -682,6 +684,14 @@
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash.py::test_dflash_multiturn_pcc -k "torus-xy-8x4 and pretrained and (aligned_min or midchip_straddle or lastchip or rot_partial)" -vvv --tb=short
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_trace.py -vvv --tb=short
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash.py::test_dflash_golden_pcc -vvv --tb=short
+        # DFlash2 (MLA) latent context cache: synthetic weights, so no checkpoint or golden is needed.
+        python3 -m pytest \
+          models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla_host.py \
+          models/demos/common/prefill/tests/test_prefill_producer_dflash_pcc.py \
+          models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py::test_dflash_latent_forwards_non_default_chunk_size_global \
+          models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py::test_k31_dflash_snapshot_addresses -vvv --tb=short
+        python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla.py -k "torus-xy-8x4" -vvv --tb=short --timeout=600
+        python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla_trace.py -k "torus-xy-8x4" -vvv --tb=short --timeout=600
       '
     )
 
@@ -692,7 +702,6 @@
       export KIMI_K3_HF_MODEL=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-mxfp4-2496450e
       export KIMI_K3_CKPT=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-dequantized
       export TT_KIMI_K3_PREFILL_TTNN_CACHE=/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3-Cache/Kimi-K3-Cache-prefill
-      export TT_MESH_GRAPH_DESC_PATH=$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto
       export PREFILL_DFLASH_GOLDEN_TAPS_DIR=/mnt/models/deepseek-prefill-cache/golden/structured_traces/k3_dspark_trace_55k/taps
       timeout -k 2m 60m mpirun --bind-to none --pernode --tag-output bash -lc '
         export OMP_NUM_THREADS=$(nproc)
@@ -700,17 +709,37 @@
       '
     )
 
-    echo "===== [1/2] (Kimi-K3-2.8T) DSpark drafter accuracy 5k + 55k vs GPU trace ====="
+    k31_dflash2_4x4() (
+      export DFLASH_HF_MODEL=/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3.1-Dflash2-Preview
+      # The binding generator also needs torch from the runner's Python environment.
+      timeout -k 2m 15m mpirun --bind-to none --pernode --tag-output bash -lc '
+        export OMP_NUM_THREADS=$(nproc)
+        for file in config.json model.safetensors; do
+          [[ -r "$DFLASH_HF_MODEL/$file" ]] || { echo "Cannot read $DFLASH_HF_MODEL/$file" >&2; exit 1; }
+        done
+        exec models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- \
+          models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla.py \
+          models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla_trace.py \
+          models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_sliding_window_snapshot.py \
+          -k "torus-x-4x4" -vvv --tb=short --timeout=600
+      '
+    )
+
+    echo "===== [1/3] (Kimi-K3-2.8T) DSpark drafter accuracy 5k + 55k vs GPU trace ====="
     k3_dspark_drafter || exit $?
-    echo "===== [2/2] (Kimi-K3-2.8T) DSpark taps L25 vs GPU trace ====="
+    echo "===== [2/3] (Kimi-K3-2.8T) DSpark taps L25 vs GPU trace ====="
     k3_dspark_taps || exit $?
-    echo "===== both sections passed ====="
+    echo "===== [3/3] (Kimi-K3.1) DFlash2 4x4 real-weight PCC + trace + 2560/5120/10240 perf ====="
+    k31_dflash2_4x4 || exit $?
+    echo "===== all three sections passed ====="
   test_type: k3_dspark_suite
-  test_tags: [kimi_k3, dflash, dspark]
+  test_tags: [kimi_k3, kimi_k3_1, dflash, dspark]
   test_group: module
   skus:
     bh_sc1:
-      timeout: 20
+      # DSpark baseline on main runs 13-29 min end to end; 8x4 DFlash2 synthetic PCC/trace + 4x4 K3.1
+      # real-weight PCC/trace/2560/5120/10240 perf add ~5-7 min (~3-4 min warm on bh-glx-120-c01u02, ~2x cold JIT).
+      timeout: 45
       tier: 2
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
@@ -1015,6 +1044,7 @@
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-scaled_fp8-two_slots]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_traced[blackhole-8x4-torus-xy-scaled_fp8]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_presend_matches_inline_dispatch[blackhole-8x4-torus-xy]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_dispatch.py::test_glm54_two_bank_dispatch_matches_dense_gather" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_stack_free_running_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_device.py::test_glm54_stages_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/test_glm54_loop_handoff.py::test_glm54_loop_handoff[blackhole-fabric2d-8x4]" \
@@ -1059,6 +1089,38 @@
   test_group: module
   skus:
     bh_sc1:
+      timeout: 20
+      tier: 2
+      release_ready: false
+  owner_id: U0AC4LTJH1P # Jaksa Jovicic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
+
+# GLM-5.4 loop pass 2 on a 14 kW Galaxy. Time MLA for both full roles and shared layers
+# with and without a pre-send. GLM-5.3 supplies weights and captures (L58 median, L42 max)
+# at 64K-512K and staged 1M top-k (L14, L62) for dispatch. Decoder block timing stays local.
+- name: "(GLM-5.4-744B) two-bank MLA perf 5k@50k, 5k@500k, real 64k-512k + joint list perf + two-bank dispatch perf 1M + damp gate perf 5k"
+  fabric_profile: torus_xy
+  cmd: |
+    export MESH_DEVICE=TG
+    export LOGURU_LEVEL=ERROR
+    export GLM53_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.3-fp8-aca966e4
+    export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/vllm-glm53-indexer-kcache-55k
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      export OMP_NUM_THREADS=$(nproc)
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_mla_perf.py -vvv --tb=short || exit $?
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_index_perf.py models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate_perf.py -vvv --tb=short || exit $?
+      # (the staged 1M top-k must be there: both layers must run, none skip)
+      set -o pipefail  # (pytest | tee keeps the pytest status)
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_dispatch.py::test_glm54_two_bank_dispatch_perf -q -s -rs 2>&1 | tee /tmp/glm54_dispatch_perf.out || exit 1
+      grep -qE "(^|[^0-9])2 passed" /tmp/glm54_dispatch_perf.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/glm54_dispatch_perf.out || exit 1
+    '
+  test_type: glm54_perf_suite
+  test_tags: [glm_5_4, mla, sparse_kv_dispatch]
+  test_group: module
+  skus:
+    bh_sc1_high_power:
       timeout: 20
       tier: 2
       release_ready: false
@@ -1817,7 +1879,7 @@
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
     echo "===== both runs passed ====="
   test_type: prefill_runner_kv_pcc
-  test_tags: [glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed]
+  test_tags: [glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed, glm53_sc1_runner]
   test_group: disagg_prefill
   skus:
     bh_sc1_high_power:
@@ -1826,6 +1888,58 @@
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
   team: shield
+  budget_type: demo
+  sp_config: sc1
+
+
+# Mistral Large 4 on one Galaxy, 35 + 37 layers. Each job can start with a cold 593 GB
+# weight cache on Weka. Only the 1M job uses the 14 kW performance baselines.
+- name: "(Mistral-Large-4) disaggregated prefill 2x[4,4] KV accuracy 7.5k@2.5k, batch 1, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export TABLE_WAIT_SECS=1500
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 40 * 60 ))
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh mistral_large_4 sc1_4x4
+  test_type: ml4_prefill_runner
+  test_tags: [mistral_large_4, runner, kv_cache]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1:
+      timeout: 40
+      tier: 1
+      release_ready: false
+  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
+- name: "(Mistral-Large-4) disaggregated prefill 2x[4,4] perf 1M@2.5k, batch 1, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export TABLE_WAIT_SECS=1500
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 40 * 60 ))
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh mistral_large_4 sc1_4x4_perf
+  test_type: ml4_prefill_runner
+  test_tags: [mistral_large_4, runner, kv_cache]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      timeout: 40
+      tier: 1
+      release_ready: false
+  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
+  team: models
   budget_type: demo
   sp_config: sc1
 
@@ -1912,25 +2026,28 @@
       cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
     fi
     cd "${TT_METAL_HOME}"
-    # Below the job timeout, as for the SC1 legs; the job deadline caps it further for the second launch.
+    # Below the job timeout, as for the SC1 legs; the job deadline caps it further for the later launches.
     export TABLE_WAIT_SECS=2400 PREFILL_STALL_SECS=600
-    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 90 * 60 ))  # the bh_sc4 timeout below
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 120 * 60 ))  # the bh_sc4 timeout below
     export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
-    echo "===== [1/2] (Kimi-K3.1) [RING,RING] prefill KV accuracy 8k@2.5k + perf 1M@2.5k, one chunk per forward ====="
+    echo "===== [1/3] (Kimi-K3.1) [RING,RING] prefill KV accuracy 8k@2.5k + perf 1M@2.5k, one chunk per forward ====="
     bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr || exit $?
-    echo "===== [2/2] (Kimi-K3.1) [RING,RING] packed prefill KV accuracy 8k@2.5k + perf 1M@2.5k, four chunks per forward ====="
+    echo "===== [2/3] (Kimi-K3.1) [RING,RING] packed prefill KV accuracy 8k@2.5k + perf 1M@2.5k, four chunks per forward ====="
     bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr --variant packed || exit $?
+    echo "===== [3/3] (Kimi-K3.1) [RING,RING] DFlash2 prefill KV accuracy 8k@2.5k + perf 1M@2.5k, one chunk per forward ====="
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr --variant dflash || exit $?
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
-    echo "===== both runs passed ====="
+    echo "===== all three runs passed ====="
   test_type: k31_prefill_runner_93l
-  test_tags: [kimi_k3_1, k31_runner, runner, kv_cache, k31_packed]
+  test_tags: [kimi_k3_1, k31_runner, runner, kv_cache, k31_packed, dflash]
   test_group: disagg_prefill
   skus:
     bh_sc4:
-      # On tray halves [1/2] took 12 min warm, the packed run about as long; 90 leaves room for a
-      # cold Weka cache of the weights (both runs read the TP-axis-0 cache).
-      # shield/demo bh_sc4 is a SUM over the team's legs on that SKU: 90 (GLM-5.3) + 25 (DSpark) + 90 of 380.
-      timeout: 90
+      # On tray halves [1/3] took ~12 min warm, packed [2/3] about as long, and DFlash2 [3/3] ~14 min warm
+      # (plus cold drafter weight cache on miss); 120 leaves room for all three runs including a cold Weka cache
+      # of the verifier and drafter weights (all three read the TP-axis-0 cache).
+      # shield/demo bh_sc4 is a SUM over the team's legs on that SKU: 90 (GLM-5.3) + 62 (K3) + 120 (K3.1) = 272 of 380.
+      timeout: 120
       tier: 1
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
@@ -1976,8 +2093,7 @@
   sp_config: sc1
 
 
-# Kimi-K3.1, as Kimi-K3 above: PCCs its golden's 8192-token prompt, batch 1 at kimi_k3_1.json's 100 slots, batch 4 at
-# kimi_k3_1_packed.json's 90 (stage 6 of the full pipeline runs out of DRAM at 95).
+# Kimi-K3.1 checks its 8192-token golden prompt at the SC4 slot counts from the plain and packed manifests.
 - name: "(Kimi-K3.1) disaggregated prefill L24 2x[4,4] KV accuracy 8k@2.5k + perf 1M@2.5k, batch 1 + batch 4, SC1"
   cmd: |
     set -euo pipefail
