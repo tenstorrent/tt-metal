@@ -158,7 +158,7 @@ inline void build(
         for (uint32_t pick = 0; pick < top_k; ++pick) {
             weights[pick] = (bad_ids >> pick) & 1 ? 0 : score_bits(scores_l1, expert_ids[pick], column);
             if (weights[pick] >> 31) {
-                weights[pick] = 0;  // (sigmoid and sqrt(softplus) scores are >= 0)
+                weights[pick] = 0;  // (sigmoid, sqrt(softplus) and exp scores are >= 0)
             }
             const int32_t exponent = fp32_exponent(weights[pick]);
             if (exponent > max_exponent) {

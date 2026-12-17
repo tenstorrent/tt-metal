@@ -1865,6 +1865,11 @@ void QuasarComputeKernel::process_defines(
     // Since Quasar will only have one NOC, should we keep this define or update the kernel to not need this define?
     // If we keep this define here, is it hardcoded to DM_DEDICATED_NOC?
     callback("NOC_MODE", std::to_string(NOC_MODE::DM_DEDICATED_NOC));
+    // Opts TRISC3 into the DFB producer and consumer code (dataflow_buffer_config.h); every other
+    // kernel's TRISC3 image then carries no DFB ops, like math. Issue #69923.
+    if (this->config_.uses_sfpu_pipeline_dfbs) {
+        callback("DFB_SFPU_PIPELINE", "1");
+    }
 }
 
 bool QuasarComputeKernel::configure(
@@ -1920,6 +1925,10 @@ std::string QuasarComputeKernel::config_hash() const {
     // the RVV knob are unchanged.
     if (config_.enable_trisc0_rvv) {
         hash += "_rvv";
+    }
+    // Changes what the TRISC3 image compiles, so the two shapes must not share a cached binary.
+    if (config_.uses_sfpu_pipeline_dfbs) {
+        hash += "_sfpupipe";
     }
     return hash;
 }
