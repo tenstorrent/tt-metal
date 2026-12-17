@@ -146,9 +146,7 @@ def radix4_dit(x_bitrev: np.ndarray) -> np.ndarray:
                 )
                 w_q_nj = w_quarter * complex(0.0, -1.0)
 
-                a2, b2, c2, d2 = radix4_fused_butterfly(
-                    a, b, c, d, w_half, w_quarter, w_q_nj
-                )
+                a2, b2, c2, d2 = radix4_fused_butterfly(a, b, c, d, w_half, w_quarter, w_q_nj)
                 X[lo] = a2
                 X[lo + S] = b2
                 X[lo + 2 * S] = c2
