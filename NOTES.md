@@ -35,8 +35,21 @@ Review only, no push. Tip of origin/ltx-rt at 16:51 PST: 525bece48c3f.
   data/t2022/judge-lane-r4.txt, lane-r4.state, state/runs/8180/t2022-lane3.rc. judge2022b.py reads its rows.
 - Tip re-fetched 17:03 PST: 525bece48c3f, four commits after the serve line.
 
+## State at 17:16 PST 12-16 (final)
+- Job 346 (yyz2-c21u08, tag p1, 178 s, ended 17:10 PST, RC 0): unset and =1 give the same picture (7b51d81ce9) and
+  sound (a58df9e78c) bytes, both stepped on the device in both stages, timed misses 0 (data/t2022/judge-lane-r4.txt).
+  With job 343's =0 row the three-way gate of the 16:48 PST update reads clean.
+- Box cleaned 17:10 PST: t2022 and tree-02218692c3c6 removed from /mnt/raid/smarton/fasth3-c21u08; 201.41 GiB free;
+  ledger 11226 closed. Ledger 11227 (blx04 data/t2022) stays open until 12-23.
+- Verdict notes 1 and 2 posted 17:08 PST: serve line may move to 02218692c3c6: yes; to 525bece48c3f: yes.
+- Fifth commit 82482c13efa1 (task 2024, test only, pushed 17:06 PST): two negative cases pin the lengths of the
+  3 + 3 + 2 first+last entry and of both text-only 8 + 3 entries. Mutation (data/t2022/mut3-all.sh): each of the
+  three entries at any length fails its test; 525bece48c3f's test passed all three. Checks record
+  state/pushes/t2024-20261217-005640-2511381 (213, 126, 993 passed). Cuts, none blocking: 3 lines of tuple reflow,
+  2 lines for the `off` variable, one removed comment. Verdict 3 posted 17:15 PST: pass; serve line may move to
+  82482c13efa1077d2ca4faa4a5fcea06d613740b: yes.
+- Tip re-fetched 17:15 PST: 82482c13efa1, five commits after the serve line, all reviewed.
+
 ## Next
-1. Read job 346's result (above files); on a refusal or failure end with the verdict of job 343 and name it owed.
-2. `ttp note` the two lines: 'serve line may move to 02218692c3c6...: yes', '... 525bece48c3f...: yes'.
-3. Re-fetch tip; remove t2022 + tree-02218692c3c6 from the box, close ledger 11226; tp-commit --check; result.json
-   (message for chat c3897f6, no_push, metrics.reviewed_head 525bece48c3f).
+1. result.json through state/runs/8180/mkresult.py (message for chat c3897f6, no_push, metrics.reviewed_head
+   82482c13efa1). Nothing else is owed; a commit that lands after 17:15 PST gets the next review.
