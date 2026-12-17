@@ -1030,8 +1030,9 @@ inline uint64_t debug_att_cmd_buf_src(uint8_t noc_id, uint32_t cmd_buf) {
 #define DEBUG_SANITIZE_STATE_LOCAL_ADDR(noc_id, cmd_buf, upper_word_reg, noc_a_lower) \
     NOC_LOCAL_ADDR_OFFSET((uint64_t)(noc_a_lower))
 #else
+// The transfer writes only the low word of the address; the upper word is what the state left in the register.
 #define DEBUG_SANITIZE_STATE_LOCAL_ADDR(noc_id, cmd_buf, upper_word_reg, noc_a_lower) \
-    (((uint64_t)NOC_CMD_BUF_READ_REG(noc_id, cmd_buf, upper_word_reg) << 32) | noc_a_lower)
+    (((uint64_t)NOC_CMD_BUF_READ_REG(noc_id, cmd_buf, upper_word_reg) << 32) | (uint32_t)(noc_a_lower))
 #endif
 // _WITH_ADDR_STATE macros read coordinates from cmd buf registers. We wait for
 // the cmd buf to be ready before reading registers, ensuring coordinate

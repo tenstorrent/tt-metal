@@ -7,10 +7,11 @@
 // Legacy XY NoC address backend: addresses carry raw (x, y) coordinates in the
 // bits above NOC_ADDR_COORD_SHIFT. Each function expands to exactly the
 // expression it replaced at its call sites (verified by object-code
-// comparison). Include through the arch-selected "noc_address_backend.h"
-// wrapper (internal/tt-1xx/ or internal/tt-2xx/quasar/), which sets the
-// backend-neutral noc_address_backend alias call sites use; never include or
-// name this namespace directly.
+// comparison), apart from a Watcher assert on Quasar that the local address
+// stays below the coordinate bits. Include through the arch-selected
+// "noc_address_backend.h" wrapper (internal/tt-1xx/ or internal/tt-2xx/quasar/),
+// which sets the backend-neutral noc_address_backend alias call sites use;
+// never include or name this namespace directly.
 //
 // No defaulted noc parameter here on purpose: callers always pass it, and a
 // noc_index default would break translation units where the global is not
@@ -18,9 +19,15 @@
 
 #include <cstdint>
 
+#include "api/debug/assert.h"
+#include "internal/dataflow/bank_address.h"
+
 namespace noc_address_backend_xy {
 
-FORCE_INLINE uint64_t worker_address(uint32_t x, uint32_t y, uint32_t local_address, uint8_t noc) {
+FORCE_INLINE uint64_t worker_address(uint32_t x, uint32_t y, bank_address_t local_address, uint8_t noc) {
+    if constexpr (sizeof(bank_address_t) > sizeof(uint32_t)) {
+        ASSERT((static_cast<uint64_t>(local_address) >> NOC_ADDR_COORD_SHIFT) == 0);
+    }
     return NOC_XY_ADDR(DYNAMIC_NOC_X(noc, x), DYNAMIC_NOC_Y(noc, y), local_address);
 }
 
@@ -28,7 +35,10 @@ FORCE_INLINE uint64_t self_address(uint32_t local_address, uint8_t noc) {
     return NOC_XY_ADDR(my_x[noc], my_y[noc], local_address);
 }
 
-FORCE_INLINE uint64_t packed_worker_address(uint32_t packed_xy, uint32_t local_address) {
+FORCE_INLINE uint64_t packed_worker_address(uint32_t packed_xy, bank_address_t local_address) {
+    if constexpr (sizeof(bank_address_t) > sizeof(uint32_t)) {
+        ASSERT((static_cast<uint64_t>(local_address) >> NOC_ADDR_COORD_SHIFT) == 0);
+    }
     return ((uint64_t)(packed_xy) << NOC_ADDR_COORD_SHIFT) | local_address;
 }
 
@@ -48,7 +58,7 @@ FORCE_INLINE uint64_t multicast_descriptor(
 }
 
 template <bool DRAM>
-FORCE_INLINE uint64_t bank_address(uint32_t bank_index, uint32_t local_address, uint8_t noc) {
+FORCE_INLINE uint64_t bank_address(uint32_t bank_index, bank_address_t local_address, uint8_t noc) {
     uint32_t packed_xy;
     if constexpr (DRAM) {
         packed_xy = dram_bank_to_noc_xy[noc][bank_index];
