@@ -166,6 +166,8 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         kw.l1_bank_core = &w_.l1_bank_core;  // NWT-3: the L1 streams' link loads
         kw.phys_x = &w_.phys_x;
         kw.gx = w_.gx;
+        kw.l1_cores = &w_.l1_shard_cores;  // PV: the INPLACE cores' positions
+        kw.l1wil = w_.l1_il;
         kw.l1shr = w_.l1_shr;
         kw.l1shc = w_.l1_shc;
         kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
