@@ -6,7 +6,12 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
+#include "api/core_local_mem.h"
+#include "api/tensor/local_tensor_accessor.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/linear/addrgen_api.h"
 #include "tt_metal/fabric/hw/inc/linear/api.h"
@@ -15,117 +20,44 @@
 
 using namespace tt::tt_fabric::linear::experimental;
 
-constexpr uint32_t my_chip_id = get_compile_time_arg_val(0);
-constexpr uint32_t ring_size = get_compile_time_arg_val(1);
-constexpr uint32_t page_size = get_compile_time_arg_val(2);
-constexpr uint32_t tile_granularity = get_compile_time_arg_val(3);
-constexpr uint32_t input_slice_0_cb_id = get_compile_time_arg_val(4);
-constexpr uint32_t input_slice_1_cb_id = get_compile_time_arg_val(5);
-constexpr uint32_t input_slice_2_cb_id = get_compile_time_arg_val(6);
-constexpr uint32_t input_slice_3_cb_id = get_compile_time_arg_val(7);
-constexpr uint32_t input_slice_4_cb_id = get_compile_time_arg_val(8);
-constexpr uint32_t input_slice_5_cb_id = get_compile_time_arg_val(9);
-constexpr uint32_t input_slice_6_cb_id = get_compile_time_arg_val(10);
-constexpr uint32_t input_slice_7_cb_id = get_compile_time_arg_val(11);
-constexpr uint32_t compute_cb_id = get_compile_time_arg_val(12);
-
-constexpr uint32_t initial_ct_idx = 13;
-
-// NOTE: hardcoded for ring size of 8
-constexpr uint32_t input_slice_cb_ids[8] = {
-    input_slice_0_cb_id,
-    input_slice_1_cb_id,
-    input_slice_2_cb_id,
-    input_slice_3_cb_id,
-    input_slice_4_cb_id,
-    input_slice_5_cb_id,
-    input_slice_6_cb_id,
-    input_slice_7_cb_id};
+constexpr uint32_t my_chip_id = get_arg(args::my_chip_id);
+constexpr uint32_t ring_size = get_arg(args::ring_size);
+constexpr uint32_t page_size = get_arg(args::page_size);
+constexpr uint32_t tile_granularity = get_arg(args::tile_granularity);
+constexpr bool direction = get_arg(args::direction);  // 1 is forward, 0 is backward
 
 void kernel_main() {
-    uint32_t arg_idx = 0;
+    const uint8_t op_semaphore_noc0_x = get_arg(args::op_semaphore_noc0_x);
+    const uint8_t op_semaphore_noc0_y = get_arg(args::op_semaphore_noc0_y);
+    size_t op_semaphore = GlobalSemaphore(global_sem::op_semaphore).address();
 
-    uint32_t intermediate_slice_0_address = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t intermediate_slice_1_address = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t intermediate_slice_2_address = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t intermediate_slice_3_address = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t intermediate_slice_4_address = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t intermediate_slice_5_address = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t intermediate_slice_6_address = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t intermediate_slice_7_address = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t output_address = get_arg_val<uint32_t>(arg_idx++);
+    const uint8_t pre_op_barrier_semaphore_noc0_x = get_arg(args::pre_op_barrier_semaphore_noc0_x);
+    const uint8_t pre_op_barrier_semaphore_noc0_y = get_arg(args::pre_op_barrier_semaphore_noc0_y);
+    size_t pre_op_barrier_semaphore = GlobalSemaphore(global_sem::pre_op_barrier_semaphore).address();
 
-    const uint8_t op_semaphore_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t op_semaphore_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-    size_t op_semaphore = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t start_tiles_read = get_arg(args::start_tiles_read);
+    const uint32_t start_tiles_to_read = get_arg(args::start_tiles_to_read);
 
-    const uint8_t pre_op_barrier_semaphore_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t pre_op_barrier_semaphore_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-    size_t pre_op_barrier_semaphore = get_arg_val<uint32_t>(arg_idx++);
+    const auto intermediate_slice_0_tensor_accesor = TensorAccessor(tensor::intermediate_0);
+    const auto intermediate_slice_1_tensor_accesor = TensorAccessor(tensor::intermediate_1);
+    const auto intermediate_slice_2_tensor_accesor = TensorAccessor(tensor::intermediate_2);
+    const auto intermediate_slice_3_tensor_accesor = TensorAccessor(tensor::intermediate_3);
+    const auto intermediate_slice_4_tensor_accesor = TensorAccessor(tensor::intermediate_4);
+    const auto intermediate_slice_5_tensor_accesor = TensorAccessor(tensor::intermediate_5);
+    const auto intermediate_slice_6_tensor_accesor = TensorAccessor(tensor::intermediate_6);
+    const auto intermediate_slice_7_tensor_accesor = TensorAccessor(tensor::intermediate_7);
+    auto output_tensor_accessor = TensorAccessor(tensor::output);
+    // This core's shard of the first slice of the walk: it is sent as is, without a reduction.
+    const LocalTensorAccessor<uint32_t> first_slice(tensor::first_slice);
+    uint32_t first_slice_l1_read_addr =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(first_slice.local_mem()));
 
-    const bool direction = get_arg_val<uint32_t>(arg_idx++);  // 1 is forward, 0 is backward
-    const uint32_t start_tiles_read = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t start_tiles_to_read = get_arg_val<uint32_t>(arg_idx++);
-
-    // intermediate TensorAccessor
-    constexpr uint32_t intermediate_slice_0_ct_val = initial_ct_idx;
-    constexpr auto intermediate_slice_0_tensor_args = TensorAccessorArgs<intermediate_slice_0_ct_val>();
-    constexpr uint32_t intermediate_slice_0_ct_offset = intermediate_slice_0_tensor_args.num_compile_time_args();
-    const auto intermediate_slice_0_tensor_accesor =
-        TensorAccessor(intermediate_slice_0_tensor_args, intermediate_slice_0_address);
-
-    constexpr uint32_t intermediate_slice_1_ct_val = intermediate_slice_0_ct_val + intermediate_slice_0_ct_offset;
-    constexpr auto intermediate_slice_1_tensor_args = TensorAccessorArgs<intermediate_slice_1_ct_val>();
-    constexpr uint32_t intermediate_slice_1_ct_offset = intermediate_slice_1_tensor_args.num_compile_time_args();
-    const auto intermediate_slice_1_tensor_accesor =
-        TensorAccessor(intermediate_slice_1_tensor_args, intermediate_slice_1_address);
-
-    constexpr uint32_t intermediate_slice_2_ct_val = intermediate_slice_1_ct_val + intermediate_slice_1_ct_offset;
-    constexpr auto intermediate_slice_2_tensor_args = TensorAccessorArgs<intermediate_slice_2_ct_val>();
-    constexpr uint32_t intermediate_slice_2_ct_offset = intermediate_slice_2_tensor_args.num_compile_time_args();
-    const auto intermediate_slice_2_tensor_accesor =
-        TensorAccessor(intermediate_slice_2_tensor_args, intermediate_slice_2_address);
-
-    constexpr uint32_t intermediate_slice_3_ct_val = intermediate_slice_2_ct_val + intermediate_slice_2_ct_offset;
-    constexpr auto intermediate_slice_3_tensor_args = TensorAccessorArgs<intermediate_slice_3_ct_val>();
-    constexpr uint32_t intermediate_slice_3_ct_offset = intermediate_slice_3_tensor_args.num_compile_time_args();
-    const auto intermediate_slice_3_tensor_accesor =
-        TensorAccessor(intermediate_slice_3_tensor_args, intermediate_slice_3_address);
-
-    constexpr uint32_t intermediate_slice_4_ct_val = intermediate_slice_3_ct_val + intermediate_slice_3_ct_offset;
-    constexpr auto intermediate_slice_4_tensor_args = TensorAccessorArgs<intermediate_slice_4_ct_val>();
-    constexpr uint32_t intermediate_slice_4_ct_offset = intermediate_slice_4_tensor_args.num_compile_time_args();
-    const auto intermediate_slice_4_tensor_accesor =
-        TensorAccessor(intermediate_slice_4_tensor_args, intermediate_slice_4_address);
-
-    constexpr uint32_t intermediate_slice_5_ct_val = intermediate_slice_4_ct_val + intermediate_slice_4_ct_offset;
-    constexpr auto intermediate_slice_5_tensor_args = TensorAccessorArgs<intermediate_slice_5_ct_val>();
-    constexpr uint32_t intermediate_slice_5_ct_offset = intermediate_slice_5_tensor_args.num_compile_time_args();
-    const auto intermediate_slice_5_tensor_accesor =
-        TensorAccessor(intermediate_slice_5_tensor_args, intermediate_slice_5_address);
-
-    constexpr uint32_t intermediate_slice_6_ct_val = intermediate_slice_5_ct_val + intermediate_slice_5_ct_offset;
-    constexpr auto intermediate_slice_6_tensor_args = TensorAccessorArgs<intermediate_slice_6_ct_val>();
-    constexpr uint32_t intermediate_slice_6_ct_offset = intermediate_slice_6_tensor_args.num_compile_time_args();
-    const auto intermediate_slice_6_tensor_accesor =
-        TensorAccessor(intermediate_slice_6_tensor_args, intermediate_slice_6_address);
-
-    constexpr uint32_t intermediate_slice_7_ct_val = intermediate_slice_6_ct_val + intermediate_slice_6_ct_offset;
-    constexpr auto intermediate_slice_7_tensor_args = TensorAccessorArgs<intermediate_slice_7_ct_val>();
-    constexpr uint32_t intermediate_slice_7_ct_offset = intermediate_slice_7_tensor_args.num_compile_time_args();
-    const auto intermediate_slice_7_tensor_accesor =
-        TensorAccessor(intermediate_slice_7_tensor_args, intermediate_slice_7_address);
-
-    // output TensorAccessor
-    constexpr uint32_t output_ct_val = intermediate_slice_7_ct_val + intermediate_slice_7_ct_offset;
-    constexpr auto output_tensor_args = TensorAccessorArgs<output_ct_val>();
-    auto output_tensor_accessor = TensorAccessor(output_tensor_args, output_address);
+    DataflowBuffer compute_dfb(dfb::compute);
 
     // connect to fabric
-    size_t arg_for_fab = arg_idx;
     tt::tt_fabric::RoutingPlaneConnectionManager fabric_connection;
     constexpr uint32_t num_connections = 1;
-    open_connections(fabric_connection, num_connections, arg_for_fab);
+    open_connections(fabric_connection, fabric::route);
 
     // pre-populate packet headers
     auto unicast_scatter_write_route_id = PacketHeaderPool::allocate_header_n(num_connections);
@@ -166,9 +98,6 @@ void kernel_main() {
         } else {
             actual_slice_idx = slice_idx >= (int)ring_size ? (uint32_t)slice_idx - ring_size : (uint32_t)slice_idx;
         }
-
-        uint32_t reduced_cb_id = i == 0 ? input_slice_cb_ids[actual_slice_idx] : compute_cb_id;
-        CircularBuffer cb_reduced(reduced_cb_id);
 
         uint32_t tiles_read = start_tiles_read;
         uint32_t tiles_to_read = start_tiles_to_read;
@@ -228,8 +157,11 @@ void kernel_main() {
                 }
 
                 // op hardcoded for each worker handling even multiple of 2 tiles, so always use scatter_write
-                cb_reduced.wait_front(tile_granularity);
-                uint32_t intermediate_slice_l1_read_addr = cb_reduced.get_read_ptr();
+                if (i != 0) {
+                    compute_dfb.wait_front(tile_granularity);
+                }
+                uint32_t intermediate_slice_l1_read_addr =
+                    i == 0 ? first_slice_l1_read_addr : compute_dfb.get_read_ptr();
                 fabric_unicast_noc_fused_scatter_write_atomic_inc_with_state<
                     UnicastFusedScatterWriteAtomicIncUpdateMask::WriteDstAddrs>(
                     fabric_connection,
@@ -243,22 +175,29 @@ void kernel_main() {
                         true));
 
                 noc_obj.async_writes_flushed();
-                cb_reduced.pop_front(tile_granularity);
+                if (i != 0) {
+                    compute_dfb.pop_front(tile_granularity);
+                } else {
+                    first_slice_l1_read_addr += tile_granularity * page_size;
+                }
             }
         } else {
             while (tiles_read < tiles_to_read) {
-                cb_reduced.wait_front(tile_granularity);
-                uint32_t output_l1_read_addr = cb_reduced.get_read_ptr();
+                compute_dfb.wait_front(tile_granularity);
+                uint32_t output_l1_read_addr = compute_dfb.get_read_ptr();
                 for (uint32_t j = 0; j < tile_granularity; ++j) {
-                    // Device 2.0 migration: legacy primitive retained — no endpoint today for "raw local L1
-                    // address as NoC write source." TODO(#45845): migrate to a LocalL1 endpoint once available.
-                    noc_async_write_page(tiles_read, output_tensor_accessor, output_l1_read_addr);
+                    noc_obj.async_write(
+                        CoreLocalMem<uint32_t>(output_l1_read_addr),
+                        output_tensor_accessor,
+                        page_size,
+                        {},
+                        {.page_id = tiles_read});
                     output_l1_read_addr += page_size;
                     tiles_read++;
                 }
 
                 noc_obj.async_writes_flushed();
-                cb_reduced.pop_front(tile_granularity);
+                compute_dfb.pop_front(tile_granularity);
             }
         }
 
