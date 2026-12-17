@@ -151,6 +151,7 @@ def scipy2d_to_torch_rfft2(out_re: torch.Tensor, out_im: torch.Tensor) -> torch.
 # Correctness — Phase 2d v0.1 scope: N1=N2 ∈ {4096, 8192}, B ∈ {1, 2}
 # ─────────────────────────────────────────────────────────────────────
 
+
 @pytest.mark.parametrize("N1,N2", [(4096, 4096), (4096, 8192), (8192, 8192)])
 @pytest.mark.parametrize("B", [1, 2])
 def test_rfft2d_correctness(device, B, N1, N2):
