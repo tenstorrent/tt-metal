@@ -96,6 +96,7 @@ def test_perf_eltwise_binary_sfpu_float_quasar(
     perf_report,
     formats,
     dest_acc,
+    unpack_to_dest,
     mathop,
     approx_mode,
     run_types,
@@ -105,6 +106,7 @@ def test_perf_eltwise_binary_sfpu_float_quasar(
     _func.test_eltwise_binary_sfpu_float_quasar(
         formats,
         dest_acc,
+        unpack_to_dest,
         mathop,
         approx_mode,
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
@@ -121,12 +123,14 @@ def test_perf_eltwise_binary_sfpu_float_quasar(
 def test_perf_eltwise_binary_sfpu_bf16_rne_quasar(
     perf_report,
     mathop,
+    unpack_to_dest,
     run_types,
     loop_factor,
     is_perf,
 ):
     _func.test_eltwise_binary_sfpu_bf16_rne_quasar(
         mathop,
+        unpack_to_dest,
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )
@@ -147,8 +151,9 @@ def test_perf_eltwise_binary_sfpu_bcast_quasar(
     perf_report,
     formats,
     dest_acc,
+    unpack_to_dest,
     mathop,
-    broadcast_type,
+    sfpu_bcast_dim,
     run_types,
     loop_factor,
     is_perf,
@@ -156,8 +161,29 @@ def test_perf_eltwise_binary_sfpu_bcast_quasar(
     _func.test_eltwise_binary_sfpu_bcast_quasar(
         formats,
         dest_acc,
+        unpack_to_dest,
         mathop,
-        broadcast_type,
+        sfpu_bcast_dim,
+        _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
+        **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
+    )
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    data_format=_func.ADD_TOP_ROW_FORMATS,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_add_top_row_quasar(
+    perf_report,
+    data_format,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_add_top_row_quasar(
+        data_format,
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )
@@ -175,6 +201,8 @@ def test_perf_eltwise_binary_sfpu_max_min_float_quasar(
     dest_acc,
     mathop,
     input_dimensions,
+    unpack_to_dest,
+    vector_mode,
     run_types,
     loop_factor,
     is_perf,
@@ -184,6 +212,8 @@ def test_perf_eltwise_binary_sfpu_max_min_float_quasar(
         dest_acc,
         mathop,
         input_dimensions,
+        unpack_to_dest,
+        vector_mode,
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )
@@ -233,5 +263,72 @@ def test_perf_eltwise_binary_sfpu_quant_quasar(
         mathop,
         sign_magnitude,
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
+        **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
+    )
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    **_func.FLOAT_VARIANT_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_fmod_quasar(
+    perf_report,
+    formats,
+    dest_acc,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_fmod_quasar(
+        formats,
+        dest_acc,
+        _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
+        **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
+    )
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    **_func.FLOAT_VARIANT_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_logsigmoid_quasar(
+    perf_report,
+    formats,
+    dest_acc,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_logsigmoid_quasar(
+        formats,
+        dest_acc,
+        _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
+        **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
+    )
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    **_func.MASK_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_mask_quasar(
+    perf_report,
+    formats,
+    dest_acc,
+    mathop,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_mask_quasar(
+        formats,
+        dest_acc,
+        mathop,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )

@@ -166,6 +166,7 @@ def test_k3_pp8_first_stage_forwards_zero_partial(monkeypatch):
     hidden = object()
     rt.model_built = True
     rt.model = SimpleNamespace(receives_indexer_indices=False, forward=lambda *args, **kwargs: hidden)
+    rt._ssmax_table = None
     rt.mtp_predictor = rt._on_layer_complete = rt._on_layer_hidden = rt._layer_completion_sink = None
     rt._trace_d2h_service = (
         rt._trace_metadata_msg
@@ -732,7 +733,16 @@ def test_separate_segment_zero_copy_d2d_handoff_and_in_place_finalize(monkeypatc
     assert rt.trace_send_segments == [hidden_out, partial_out]
 
     # Staging when both input and extra partial are caller-filled performs ZERO copies and ZERO deallocates.
-    rt._stage_trace_inputs(hidden_buf, metadata_msg=None, dflash_partial=partial_in)
+    rt._trace_metadata = SimpleNamespace(llama4_scale=None)
+    rt._stage_chunk(
+        hidden_buf,
+        metadata_msg=None,
+        mtp_tokens=None,
+        mtp_id_segments=(),
+        indexer_indices=None,
+        actual_start=0,
+        dflash_partial=partial_in,
+    )
     assert copied == []
     assert deallocated == []
 

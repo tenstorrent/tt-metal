@@ -8,13 +8,16 @@
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 #include "tt_metal/fabric/builder/fabric_edge_capability.hpp"
 #include "tt_metal/fabric/channel_trimming_import.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_describe_chip.hpp"
 #include "tt_metal/fabric/channel_trimming_io.hpp"
 #include "tt_metal/fabric/channel_trimming_report.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "tt_metal/llrt/hal.hpp"
 #include "tt_metal/llrt/rtoptions.hpp"
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
+#include <cstdint>
+#include <vector>
 
 namespace tt::tt_fabric {
 
@@ -39,17 +42,71 @@ bool fabric_has_intermesh_z_edge(const MeshGraph& mesh_graph) {
     return false;
 }
 
+const char* intermesh_vc_mode_name(IntermeshVCMode mode) {
+    switch (mode) {
+        case IntermeshVCMode::DISABLED: return "DISABLED";
+        case IntermeshVCMode::EDGE_ONLY: return "EDGE_ONLY";
+        case IntermeshVCMode::FULL_MESH: return "FULL_MESH";
+        case IntermeshVCMode::FULL_MESH_WITH_PASS_THROUGH: return "FULL_MESH_WITH_PASS_THROUGH";
+    }
+    return "unknown";
+}
+
 }  // namespace
 
-StreamAssignment FabricBuilderContext::compute_stream_assignment([[maybe_unused]] MeshId mesh_id) const {
+bool intermesh_graph_exceeds_one_hop(const InterMeshConnectivity& connectivity) {
+    const auto mesh_count = static_cast<uint32_t>(connectivity.size());
+    std::vector<std::vector<uint32_t>> neighbors(mesh_count);
+    for (uint32_t src = 0; src < mesh_count; ++src) {
+        for (const auto& chip_connections : connectivity[src]) {
+            for (const auto& [dst_mesh_id, _] : chip_connections) {
+                const auto dst = static_cast<uint32_t>(*dst_mesh_id);
+                if (dst < mesh_count && dst != src) {
+                    neighbors[src].push_back(dst);
+                    neighbors[dst].push_back(src);
+                }
+            }
+        }
+    }
+    for (uint32_t src = 0; src < mesh_count; ++src) {
+        std::vector<uint8_t> visited(mesh_count, 0);
+        visited[src] = 1;
+        struct Hop {
+            uint32_t mesh = 0;
+            uint32_t distance = 0;
+        };
+        std::vector<Hop> pending{{src, 0}};
+        for (size_t i = 0; i < pending.size(); ++i) {
+            const Hop hop = pending[i];
+            for (uint32_t next : neighbors[hop.mesh]) {
+                if (visited[next] != 0) {
+                    continue;
+                }
+                const uint32_t distance = hop.distance + 1;
+                if (distance > 1) {
+                    return true;
+                }
+                visited[next] = 1;
+                pending.push_back(Hop{next, distance});
+            }
+        }
+    }
+    return false;
+}
+
+CreditTransportPlan FabricBuilderContext::get_credit_transport_plan() const {
     // The router takes the credits of every VC through L1 counters, on two TX queues or on a single-ERISC router's one
     // (it zeroes the counter blocks itself there), so the credit plan is the same for every mesh.
-    const CreditTransportPlan plan{
+    return CreditTransportPlan{
         .vc0_uses_counters = true,
         .vc1_uses_counters = true,
         // VC2 has no completion register to fall back on -- the completed table stops at flat
         // position 8 and VC2's sender is position 9 -- so it rides counters wherever it exists.
         .vc2_uses_counters = intermesh_vc_config_.requires_vc2};
+}
+
+StreamAssignment FabricBuilderContext::compute_stream_assignment([[maybe_unused]] MeshId mesh_id) const {
+    const CreditTransportPlan plan = get_credit_transport_plan();
 
     std::array<uint32_t, builder_config::MAX_NUM_VCS> max_senders{};
     std::array<uint32_t, builder_config::MAX_NUM_VCS> max_receivers{};
@@ -166,9 +223,9 @@ void FabricBuilderContext::compute_max_channel_counts() {
         }
     }
 
-    // An inter-domain router that takes a relay (a down link on its side) has one more VC0 sender, its relay sender.
-    // This is the fabric's capacity only: each router is laid out from its own channels (the graph's counts), so a
-    // router without a relay sender has no slots for one.
+    // An inter-domain router that takes a relay (a down link on its side, scenario 1) or a split (an aux router,
+    // scenario 3) has one more VC0 sender, its relay sender. This is the fabric's capacity only: each router is laid
+    // out from its own channels (the graph's counts), so a router without a relay sender has no slots for one.
     if (fabric_context_.get_rtoptions().get_fabric_inter_domain() &&
         is_2D_topology(fabric_context_.get_fabric_topology())) {
         max_sender_channels_per_vc_[0] =
@@ -247,7 +304,10 @@ FabricBuilderContext::FabricBuilderContext(const FabricContext& fabric_context) 
     }
     master_router_chans_.resize(num_devices_, UNINITIALIZED_MASTER_ROUTER_CHAN);
     num_initialized_routers_.resize(num_devices_, UNINITIALIZED_ROUTERS);
+    manifest_chips_ = std::make_unique<manifest::PublishedChips>(num_devices_);
 }
+
+FabricBuilderContext::~FabricBuilderContext() = default;
 
 std::unique_ptr<FabricEriscDatamoverConfig> FabricBuilderContext::create_edm_config(
     FabricTensixConfig fabric_tensix_config, eth_chan_directions direction) const {
@@ -328,6 +388,10 @@ chan_id_t FabricBuilderContext::get_fabric_master_router_chan(ChipId chip_id) co
     return master_router_chans_[chip_id];
 }
 
+manifest::PublishedChips& FabricBuilderContext::get_manifest_chips() { return *manifest_chips_; }
+
+const manifest::PublishedChips& FabricBuilderContext::get_manifest_chips() const { return *manifest_chips_; }
+
 std::vector<size_t> FabricBuilderContext::get_fabric_router_addresses_to_clear() const {
     std::vector<size_t> addresses_to_clear = {
         router_config_->edm_local_sync_address,
@@ -395,15 +459,14 @@ IntermeshVCConfig FabricBuilderContext::compute_intermesh_vc_config() const {
         }
 
         if (total_intermesh_connections > 0) {
-            // Default to FULL_MESH when intermesh exists
-            // TODO: Implement detection logic for:
-            //   - EDGE_ONLY: Check if workload only needs edge nodes (optimization)
-            //   - FULL_MESH_WITH_PASS_THROUGH: Auto-detect when a mesh forwards traffic between other meshes
-            //
-            // EXPERIMENTAL: pass-through (A->B->C inter-mesh routing) is currently opt-in via env var.
-            // It reuses VC1 for both in-mesh delivery and cross-mesh pass-through and is NOT guaranteed
-            // deadlock-free (a fully deadlock-free implementation requires a dedicated pass-through VC).
-            const bool needs_mesh_pass_through = fabric_context_.get_rtoptions().get_enable_fabric_mesh_pass_through();
+            // Pass-through (A->B->C) reuses VC1 for in-mesh delivery and for leaving the mesh again, and is
+            // not deadlock-free in general. The env var forces it. Inter-domain also selects it when some
+            // mesh is more than one hop from another: VC1 then only carries packets toward a cable that
+            // sinks into the peer domain's VC2. Two-mesh domains stay on FULL_MESH.
+            const bool env_mesh_pass_through = fabric_context_.get_rtoptions().get_enable_fabric_mesh_pass_through();
+            const bool inter_domain_spans_meshes = fabric_context_.get_rtoptions().get_fabric_inter_domain() &&
+                                                   intermesh_graph_exceeds_one_hop(inter_mesh_connectivity);
+            const bool needs_mesh_pass_through = env_mesh_pass_through || inter_domain_spans_meshes;
 
             config = needs_mesh_pass_through ? IntermeshVCConfig::full_mesh_with_pass_through()
                                              : IntermeshVCConfig::full_mesh();
@@ -419,6 +482,16 @@ IntermeshVCConfig FabricBuilderContext::compute_intermesh_vc_config() const {
                     tt::LogFabric,
                     "Intermesh VC disabled (TT_METAL_FABRIC_DISABLE_INTERMESH_VC): inter-mesh traffic lands on VC0");
             }
+            if (inter_domain_spans_meshes && !env_mesh_pass_through) {
+                log_info(
+                    tt::LogFabric,
+                    "Inter-domain mesh graph spans more than one inter-mesh hop: VC1 pass-through is enabled");
+            }
+            log_info(
+                tt::LogFabric,
+                "Intermesh VC mode: {}{}",
+                intermesh_vc_mode_name(config.mode),
+                config.intermesh_vc_disabled ? " (inter-mesh VC disabled)" : "");
         }
     }
 

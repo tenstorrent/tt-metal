@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <array>
 #include <cstddef>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -36,6 +38,7 @@
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "tests/tt_metal/tt_metal/dispatch/sub_device_test_utils.hpp"
+#include "tt_metal/distributed/mesh_workload_impl.hpp"
 #include "impl/sub_device/sub_device_impl.hpp"
 #include <tt-metalium/data_formats/data_format.hpp>
 
@@ -104,7 +107,7 @@ TEST(SubDeviceSetupBatchTest, ResetAndFirstSetupFetchBoundary) {
 TEST_F(MeshSubDeviceTestSuite, SetupCacheEvictsLeastRecentlyUsedConfiguration) {
     using Accessor = SubDeviceSetupCacheTestAccessor;
     std::vector<SubDeviceManagerId> managers;
-    auto& cq = mesh_device_->mesh_command_queue();
+    auto& cq = mesh_device_->mesh_command_queue(0);
     const auto capacity = Accessor::capacity();
     // Distinct single-core partitions also exercise changing mailbox mappings with identical counts.
     for (size_t i = 0; i < capacity; ++i) {
@@ -164,13 +167,13 @@ TEST_F(MeshSubDeviceTestSuite, SyncWorkloadsOnSubDevice) {
     syncer_mesh_workload.add_program(devices, std::move(syncer_program));
     incrementer_mesh_workload.add_program(devices, std::move(incrementer_program));
     for (uint32_t i = 0; i < num_iters; i++) {
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), waiter_mesh_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), waiter_mesh_workload, false);
         mesh_device_->set_sub_device_stall_group({{SubDeviceId{0}}});
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), syncer_mesh_workload, true);
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), incrementer_mesh_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), syncer_mesh_workload, true);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), incrementer_mesh_workload, false);
         mesh_device_->reset_sub_device_stall_group();
     }
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
 }
 
 TEST_F(MeshSubDeviceTestSuite, DataCopyOnSubDevices) {
@@ -237,15 +240,15 @@ TEST_F(MeshSubDeviceTestSuite, DataCopyOnSubDevices) {
 
     for (int i = 0; i < 50; i++) {
         mesh_device_->set_sub_device_stall_group({{SubDeviceId{2}}});
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), syncer_mesh_workload, false);
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), datacopy_mesh_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), syncer_mesh_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), datacopy_mesh_workload, false);
 
         std::vector<uint32_t> src_vec(input_buf->size() / sizeof(uint32_t));
         std::iota(src_vec.begin(), src_vec.end(), i);
         // Block after this write on host, since the global semaphore update starting the
         // program goes through an independent path (UMD) and can go out of order wrt the
         // buffer data
-        EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(), input_buf, src_vec, true);
+        EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(0), input_buf, src_vec, true);
 
         for (auto device_id : mesh_device_->get_device_ids()) {
             MetalContext::instance().get_cluster().write_core(
@@ -256,7 +259,7 @@ TEST_F(MeshSubDeviceTestSuite, DataCopyOnSubDevices) {
             for (std::size_t logical_y = 0; logical_y < output_buf->device()->num_rows(); logical_y++) {
                 std::vector<uint32_t> dst_vec;
                 ReadShard(
-                    mesh_device_->mesh_command_queue(), dst_vec, output_buf, MeshCoordinate(logical_y, logical_x));
+                    mesh_device_->mesh_command_queue(0), dst_vec, output_buf, MeshCoordinate(logical_y, logical_x));
                 EXPECT_EQ(dst_vec, src_vec);
             }
         }
@@ -302,20 +305,20 @@ TEST_F(MeshSubDeviceTestSuite, SubDeviceSwitching) {
     // Load SubDevice configs, run corresponding workloads, reset ... repeat
     for (uint32_t i = 0; i < num_iters; i++) {
         mesh_device_->load_sub_device_manager(sub_device_manager_0);
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), waiter_mesh_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), waiter_mesh_workload, false);
         mesh_device_->set_sub_device_stall_group({{SubDeviceId{0}}});
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), syncer_mesh_workload, true);
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), incrementer_mesh_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), syncer_mesh_workload, true);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), incrementer_mesh_workload, false);
         mesh_device_->reset_sub_device_stall_group();
 
         mesh_device_->load_sub_device_manager(sub_device_manager_1);
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), waiter_mesh_workload_1, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), waiter_mesh_workload_1, false);
         mesh_device_->set_sub_device_stall_group({{SubDeviceId{0}}});
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), syncer_mesh_workload_1, true);
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), incrementer_mesh_workload_1, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), syncer_mesh_workload_1, true);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), incrementer_mesh_workload_1, false);
         mesh_device_->reset_sub_device_stall_group();
     }
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
 }
 
 // Switching sub device managers resets the worker GO mailboxes and remaps each core's go message index,
@@ -373,6 +376,130 @@ TEST_F(MeshSubDeviceMultiCQTraceTestSuite, SubDeviceSwitchingWhileOtherCQReplays
     mesh_device_->release_mesh_trace(trace_id);
 }
 
+// One program's stray semaphore refuses the whole workload, every time.
+TEST_F(MeshSubDeviceTestSuite, AProgramWhoseSemaphoreReachesAnotherSubDeviceRefusesItsWorkload) {
+    if (mesh_device_->arch() == ::tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Quasar rejects the legacy kernels this test builds its programs from";
+    }
+    if (mesh_device_->num_devices() < 2) {
+        GTEST_SKIP() << "Needs a program per device on two devices";
+    }
+    const MeshCoordinateRange devices(mesh_device_->shape());
+    const MeshCoordinate first_device = *devices.begin();
+    const MeshCoordinate second_device = *std::next(devices.begin());
+    SubDevice sub_device_1(std::array{CoreRangeSet(CoreRange({0, 0}, {2, 2}))});
+    SubDevice sub_device_2(std::array{CoreRangeSet(CoreRange({3, 3}, {4, 4}))});
+    auto sub_device_manager = mesh_device_->create_sub_device_manager({sub_device_1, sub_device_2}, 3200);
+    mesh_device_->load_sub_device_manager(sub_device_manager);
+    const auto program_with_semaphore_on = [this](const CoreRangeSet& semaphore_cores) {
+        Program program = CreateProgram(*mesh_device_);
+        CreateKernel(
+            program,
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+            CoreRange({0, 0}, {0, 0}),
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        CreateSemaphore(program, semaphore_cores, 0);
+        return program;
+    };
+    MeshWorkload workload;
+    workload.add_program(
+        MeshCoordinateRange(first_device), program_with_semaphore_on(CoreRangeSet(CoreRange({0, 0}, {0, 0}))));
+    workload.add_program(
+        MeshCoordinateRange(second_device),
+        program_with_semaphore_on(CoreRangeSet(std::vector{CoreRange({0, 0}, {0, 0}), CoreRange({3, 3}, {3, 3})})));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_THAT(
+            [&] { EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), workload, false); },
+            ::testing::ThrowsMessage<std::runtime_error>(::testing::AllOf(
+                ::testing::HasSubstr("Programs must be executed on a single sub-device"),
+                ::testing::HasSubstr(": semaphore 0 on {[3-3 - 3-3]})"))));
+    }
+    Finish(mesh_device_->mesh_command_queue(0));
+    mesh_device_->clear_loaded_sub_device_manager();
+    mesh_device_->remove_sub_device_manager(sub_device_manager);
+}
+
+// A sub-device lookup made before the last program was added must not stick, or the workload would be dispatched on
+// one sub-device while it also runs on another.
+TEST_F(MeshSubDeviceTestSuite, AProgramAddedAfterAnEarlyLookupStillCountsTowardsTheWorkloadsSubDevices) {
+    if (mesh_device_->arch() == ::tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Quasar rejects the legacy kernels this test builds its programs from";
+    }
+    if (mesh_device_->num_devices() < 2) {
+        GTEST_SKIP() << "Needs a program per device on two devices";
+    }
+    const MeshCoordinateRange devices(mesh_device_->shape());
+    const MeshCoordinate first_device = *devices.begin();
+    const MeshCoordinate second_device = *std::next(devices.begin());
+    SubDevice sub_device_1(std::array{CoreRangeSet(CoreRange({0, 0}, {2, 2}))});
+    SubDevice sub_device_2(std::array{CoreRangeSet(CoreRange({3, 3}, {4, 4}))});
+    auto sub_device_manager = mesh_device_->create_sub_device_manager({sub_device_1, sub_device_2}, 3200);
+    mesh_device_->load_sub_device_manager(sub_device_manager);
+    const auto program_on = [this](const CoreCoord& core) {
+        Program program = CreateProgram(*mesh_device_);
+        CreateKernel(
+            program,
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+            CoreRange(core, core),
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        return program;
+    };
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const auto add_programs_around_a_lookup = [&](MeshWorkload& workload) {
+        workload.add_program(MeshCoordinateRange(first_device), program_on({0, 0}));
+        // Looks up sub-device 0 only, then refuses the uncompiled workload.
+        EXPECT_THAT(
+            [&] { cq.enqueue_mesh_workload(workload, false); },
+            ::testing::ThrowsMessage<std::runtime_error>(
+                ::testing::HasSubstr("Expected program binaries to be written")));
+        workload.add_program(MeshCoordinateRange(second_device), program_on({3, 3}));
+    };
+    // Before compiling, the lookup is redone.
+    MeshWorkload uncompiled;
+    add_programs_around_a_lookup(uncompiled);
+    EXPECT_EQ(uncompiled.impl().determine_sub_device_ids(mesh_device_.get()).size(), 2);
+    // Compiling drops the stale lookup. ASSERT, so a stale one stops the test before anything is dispatched.
+    MeshWorkload workload;
+    add_programs_around_a_lookup(workload);
+    workload.impl().compile(mesh_device_.get());
+    ASSERT_EQ(workload.impl().determine_sub_device_ids(mesh_device_.get()).size(), 2);
+    EXPECT_THAT(
+        [&] { EnqueueMeshWorkload(cq, workload, false); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("Programs must be executed on a single sub-device")));
+    Finish(cq);
+    mesh_device_->clear_loaded_sub_device_manager();
+    mesh_device_->remove_sub_device_manager(sub_device_manager);
+}
+
+// Refused before its binaries are written, the workload can still run once the manager is cleared.
+TEST_F(MeshSubDeviceTestSuite, AWorkloadRefusedForSpanningSubDevicesRunsOnceTheManagerIsCleared) {
+    if (mesh_device_->arch() == ::tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Quasar rejects the legacy kernel this test builds its program from";
+    }
+    SubDevice sub_device_1(std::array{CoreRangeSet(CoreRange({0, 0}, {2, 2}))});
+    SubDevice sub_device_2(std::array{CoreRangeSet(CoreRange({3, 3}, {4, 4}))});
+    auto sub_device_manager = mesh_device_->create_sub_device_manager({sub_device_1, sub_device_2}, 3200);
+    mesh_device_->load_sub_device_manager(sub_device_manager);
+    Program program = CreateProgram(*mesh_device_);
+    CreateKernel(
+        program,
+        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+        CoreRangeSet(std::vector{CoreRange({0, 0}, {0, 0}), CoreRange({3, 3}, {3, 3})}),
+        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+    MeshWorkload workload;
+    workload.add_program(MeshCoordinateRange(mesh_device_->shape()), std::move(program));
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    EXPECT_THAT(
+        [&] { EnqueueMeshWorkload(cq, workload, false); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("Programs must be executed on a single sub-device")));
+    mesh_device_->clear_loaded_sub_device_manager();
+    EnqueueMeshWorkload(cq, workload, false);
+    Finish(cq);
+    mesh_device_->remove_sub_device_manager(sub_device_manager);
+}
+
 TEST_F(MeshSubDeviceTestSuite, SubDeviceBasicProgramsReuse) {
     constexpr uint32_t k_num_iters = 5;
     constexpr uint32_t k_local_l1_size = 3200;
@@ -399,24 +526,24 @@ TEST_F(MeshSubDeviceTestSuite, SubDeviceBasicProgramsReuse) {
 
     // Run programs on sub-device manager 1
     for (uint32_t i = 0; i < k_num_iters; i++) {
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), waiter_mesh_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), waiter_mesh_workload, false);
         mesh_device_->set_sub_device_stall_group({{SubDeviceId{0}}});
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), syncer_mesh_workload, true);
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), incrementer_mesh_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), syncer_mesh_workload, true);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), incrementer_mesh_workload, false);
         mesh_device_->reset_sub_device_stall_group();
     }
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
 
     // Rerun programs on sub-device manager 2
     mesh_device_->load_sub_device_manager(sub_device_manager_2);
     for (uint32_t i = 0; i < k_num_iters; i++) {
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), waiter_mesh_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), waiter_mesh_workload, false);
         mesh_device_->set_sub_device_stall_group({{SubDeviceId{1}}});
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), syncer_mesh_workload, true);
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), incrementer_mesh_workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), syncer_mesh_workload, true);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), incrementer_mesh_workload, false);
         mesh_device_->reset_sub_device_stall_group();
     }
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
 }
 }  // namespace tt::tt_metal
 }  // namespace

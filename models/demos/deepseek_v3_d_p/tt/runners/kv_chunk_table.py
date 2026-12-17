@@ -41,7 +41,8 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 )
 
 # A KV chunk is one DRAM bank's worth of tokens (NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK=32) x head_dim.
-_TILE_DIM = 32  # bfp8 is tiled 32x32
+_TILE_DIM = 32
+_BFP4_TILE_BYTES = 576  # one 32x32 bfp4 tile: 512 data + 64 exponent bytes
 _BFP8_TILE_BYTES = 1088  # one 32x32 bfp8 tile: 1024 data + 64 exponent bytes
 
 
@@ -131,17 +132,18 @@ KDA_TABLE_KINDS = ("kda_recurrent", "kda_convolution")
 
 def _dram_chunk_size_bytes(cache) -> int:
     """Bytes of one 32-token DRAM-bank chunk ([.., 32, head_dim]) of `cache`, from its dtype:
-      * bfp8_b  (block-float, TILE):  (head_dim / 32) tiles x 1088 B/tile (1024 data + 64 exponent).
+      * block-float (TILE): head_dim / 32 tiles, each 1088 bytes for BFP8 or 576 bytes for BFP4.
       * bfloat16/fp8_e4m3 (ROW_MAJOR): 32 native row pages, including any DRAM page alignment.
     Derived from the tensor so dense tiled-bfp8 KVPE, sparse BF16 or packed scaled-FP8 KVPE, and the
-    tiled-bfp8 index cache each size themselves from their physical representation."""
+    tiled index cache each size themselves from their physical representation."""
     head_dim = cache.shape[-1]
-    if cache.dtype == ttnn.bfloat8_b:
-        # bfp8 is tiled 32x32, so head_dim must be a whole number of tiles — otherwise integer division
+    if cache.dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+        # Block-float is tiled 32x32, so head_dim must be a whole number of tiles — otherwise integer division
         # would silently undersize the chunk and corrupt the address table.
         if head_dim % _TILE_DIM != 0:
-            raise ValueError(f"bfloat8_b KV cache head_dim {head_dim} must be a multiple of {_TILE_DIM} (tiled)")
-        return (head_dim // _TILE_DIM) * _BFP8_TILE_BYTES
+            raise ValueError(f"{cache.dtype} KV cache head_dim {head_dim} must be a multiple of {_TILE_DIM} (tiled)")
+        tile_bytes = _BFP4_TILE_BYTES if cache.dtype == ttnn.bfloat4_b else _BFP8_TILE_BYTES
+        return (head_dim // _TILE_DIM) * tile_bytes
     if cache.dtype in (ttnn.bfloat16, ttnn.fp8_e4m3):
         # Each token is one native row-major buffer page. Use its physical aligned size rather than
         # head_dim * element_size: the migration worker copies raw DRAM bytes and must include padding.

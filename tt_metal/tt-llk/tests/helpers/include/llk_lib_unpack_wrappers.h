@@ -55,11 +55,12 @@ inline void _llk_unpack_tilizeA_B_init_wrapper_(
     const std::uint32_t unpack_src_format,
     const std::uint32_t unpack_dst_format,
     const std::uint32_t ct_dim,
-    const std::uint32_t num_faces  = 4,
-    const std::uint32_t face_r_dim = FACE_R_DIM)
+    const std::uint32_t num_faces       = 4,
+    const std::uint32_t face_r_dim      = FACE_R_DIM,
+    const std::uint32_t unpB_face_r_dim = FACE_R_DIM)
 {
     _llk_unpack_tilizeA_B_init_<neginf_srcA, reload_srcB, zero_srcA, zero_srcA_reduce>(
-        unpack_src_format, unpack_dst_format, false /* narrow_tile */, ct_dim, num_faces, face_r_dim, face_r_dim);
+        unpack_src_format, unpack_dst_format, false /* narrow_tile */, ct_dim, num_faces, face_r_dim, unpB_face_r_dim);
 }
 
 // Wormhole bakes neginf_srcA / reload_srcB / zero_srcA_reduce into the MOP at init; only zero_srcA is an execute template.
@@ -126,10 +127,13 @@ inline void _llk_unpack_tilizeA_B_init_wrapper_(
     const std::uint32_t unpack_src_format,
     const std::uint32_t unpack_dst_format,
     const std::uint32_t ct_dim,
-    const std::uint32_t num_faces  = 4,
-    const std::uint32_t face_r_dim = ckernel::FACE_R_DIM)
+    const std::uint32_t num_faces                   = 4,
+    [[maybe_unused]] const std::uint32_t face_r_dim = ckernel::FACE_R_DIM,
+    const std::uint32_t unpB_face_r_dim             = ckernel::FACE_R_DIM)
 {
-    _llk_unpack_tilizeA_B_init_<neginf_srcA, reload_srcB, zero_srcA, zero_srcA_reduce>(unpack_src_format, unpack_dst_format, ct_dim, num_faces, face_r_dim);
+    // Blackhole tilizes SrcA one row at a time, so it takes no operand A face height.
+    _llk_unpack_tilizeA_B_init_<neginf_srcA, reload_srcB, zero_srcA, zero_srcA_reduce>(
+        unpack_src_format, unpack_dst_format, ct_dim, num_faces, unpB_face_r_dim);
 }
 
 template <bool neginf_srcA = false, std::uint32_t reload_srcB = false, bool zero_srcA = false, bool zero_srcA_reduce = false>
