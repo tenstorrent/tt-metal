@@ -178,6 +178,9 @@ struct HostRdmaSchedule {
     // fabric_domains_perf exp 103: false = keep the poster on its own clock even when paced stream senders share its
     // source chip (a backlogged flow that runs before, during and after a model block); true = follow their beacon.
     bool beacon = true;
+    // fabric_domains_perf exp 105: the receiver stamps every `stamp_every`-th burst's completion (its 4088 stamps then
+    // cover stamp_every times as many bursts: a smoothly paced flow of many small bursts).
+    uint32_t stamp_every = 1;
     bool posts_in(uint32_t lap) const {
         return lap % burst_period == 0 && (gate_block == 0 || ((lap / gate_block) & 1u) != 0);
     }

@@ -1469,7 +1469,9 @@ void TestContext::add_host_rdma_traffic_config(
     // exp 09: a scheduled flow's receiver stamps each burst's completion (its counter reaching the burst's target).
     const auto& schedule = traffic_config.rdma_schedule;
     if (schedule.has_value()) {
-        receiver_config.monitor = tt::tt_fabric::fabric_tests::DeliveryMonitor{.laps = schedule->bursts()};
+        // exp 105: every stamp_every-th burst (the per-stamp increment follows from num_packets / laps)
+        receiver_config.monitor =
+            tt::tt_fabric::fabric_tests::DeliveryMonitor{.laps = schedule->bursts() / schedule->stamp_every};
     }
 
     const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
