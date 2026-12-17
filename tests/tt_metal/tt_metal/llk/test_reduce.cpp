@@ -1191,20 +1191,26 @@ TEST_F(LLKMeshDeviceSingleCardFixture, TensixComputeReduceWTinyTiles) {
     tt_metal::Tile tile_shape = tt_metal::Tile({TILE_HEIGHT / 2, TILE_WIDTH});
     std::vector<std::uint32_t> shape = {1, 1, 1 * tile_shape.get_tile_shape()[0], 13 * tile_shape.get_tile_shape()[1]};
     std::vector<std::uint32_t> result_shape = {shape[0], shape[1], shape[2], tile_shape.get_tile_shape()[1]};
-    if (this->arch_ == tt::ARCH::QUASAR) {
-        // Tiny tiles not yet supported on Quasar
-        GTEST_SKIP();
-    }
     for (std::uint8_t math_fid = std::uint8_t(MathFidelity::LoFi); math_fid <= std::uint8_t(MathFidelity::HiFi4);
          math_fid++) {
         // MathFidelity : {0, 2, 3, 4}; so skip value 1
         if (math_fid == 1) {
             continue;
         }
+        // Quasar's first fidelity phase covers Float16_b in full
+        if (this->arch_ == tt::ARCH::QUASAR && math_fid != std::uint8_t(MathFidelity::LoFi)) {
+            continue;
+        }
         for (std::uint8_t reduce_type = std::uint8_t(ReduceType::SUM); reduce_type <= std::uint8_t(ReduceType::MAX);
              reduce_type++) {
             for (bool fp32_dest_acc_en : {true, false}) {
                 for (bool dst_full_sync_en : {true, false}) {
+                    if (this->arch_ == tt::ARCH::QUASAR &&
+                        !(!fp32_dest_acc_en && !dst_full_sync_en && reduce_type == ReduceType::AVG &&
+                          math_fid == std::uint8_t(MathFidelity::LoFi))) {
+                        // TODO (#38092): Remove when we can run back to back tests on Quasar
+                        continue;
+                    }
                     ReduceConfig test_config = {
                         .tile_shape = tile_shape,
                         .shape = shape,

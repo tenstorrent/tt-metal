@@ -37,10 +37,11 @@ constexpr uint32_t first_row_tile_of(uint32_t item, uint32_t q_num_chunks, uint3
     return chunk_of(item, q_num_chunks) * Sq_chunk_t;
 }
 
-// K/V steps (Sk_chunk_t tiles each) a chunk attends to: causal up to its last diagonal tile, else all.
+// K/V steps (Sk_chunk_t tiles each) a chunk attends to: causal up to its last diagonal tile, else all Kt key tiles
+// (causal needs as many key tiles as query tiles, so the diagonal is in range).
 constexpr uint32_t num_kv_steps_of_chunk(
-    bool causal, uint32_t Ht, uint32_t Sq_chunk_t, uint32_t Sk_chunk_t, uint32_t first_row_tile) {
-    return causal ? (first_row_tile + Sq_chunk_t + Sk_chunk_t - 1U) / Sk_chunk_t : Ht / Sk_chunk_t;
+    bool causal, uint32_t Kt, uint32_t Sq_chunk_t, uint32_t Sk_chunk_t, uint32_t first_row_tile) {
+    return causal ? (first_row_tile + Sq_chunk_t + Sk_chunk_t - 1U) / Sk_chunk_t : Kt / Sk_chunk_t;
 }
 
 struct ItemCoords {

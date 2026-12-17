@@ -79,6 +79,7 @@ moreh_bias_add_backward(
     const std::optional<ttnn::MemoryConfig>& bias_grad_memory_config,
     const ttnn::DeviceComputeKernelConfig compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_linear_backward::MorehBiasAddBackwardOperation;
+    operations::check_tensor_on_device(output_grad, "moreh_linear_backward", "output_grad");
 
     auto operation_attributes = OperationType::operation_attributes_t{
         bias_grad_memory_config.value_or(output_grad.memory_config()),
