@@ -106,14 +106,18 @@ class RolloutBackend:
     in_process: bool
     weight_push_before_training: bool
     num_command_queues: int = 1
+    uses_mpi: bool = False
 
 
 ROLLOUT_BACKENDS = {
-    "ttml_in_process_sync": RolloutBackend(sampler="ttml", in_process=True, weight_push_before_training=False),
-    "ttt_remote_sync": RolloutBackend(sampler="ttt", in_process=False, weight_push_before_training=True),
-    "ttt_remote_async": RolloutBackend(
-        sampler="ttt", in_process=False, weight_push_before_training=True, num_command_queues=2
+    "ttml_in_process_sync": RolloutBackend(
+        sampler="ttml", in_process=True, weight_push_before_training=False, uses_mpi=False
     ),
+    "ttt_remote_sync": RolloutBackend(sampler="ttt", in_process=False, weight_push_before_training=True, uses_mpi=True),
+    "ttt_remote_async": RolloutBackend(
+        sampler="ttt", in_process=False, weight_push_before_training=True, num_command_queues=2, uses_mpi=True
+    ),
+    "dgen_sync": RolloutBackend(sampler="dgen", in_process=False, weight_push_before_training=True, uses_mpi=False),
 }
 
 
@@ -183,6 +187,24 @@ class RemoteRolloutConfig:
 
 
 @dataclass
+class DGenRolloutConfig:
+    """TT-D-Gen rollout settings for rollout_backend="dgen_sync" (zero MPI)."""
+
+    worker_url: str
+    sender_kvm_url: str
+    train_pb_path: str
+    control_url: Optional[str] = None
+    manifest_path: Optional[str] = None
+    kvm_host_name: str = "prefill-0"
+    receiver_kvm_id: Optional[str] = None
+    mesh_id: int = 0
+    max_chunk_bytes: int = 256 * 1024
+    top_k: int = 32
+    top_p: float = 1.0
+    ready_timeout_s: float = 180.0
+
+
+@dataclass
 class GRPOConfig:
     epsilon: float
     # Number of completions resident on a single device within one micro-batch.
@@ -248,6 +270,7 @@ class GRPOConfig:
     # ttt_remote_sync and ttt_remote_async: rollout rank settings, from the top-level
     # remote_rollout_config yaml section.
     remote_rollout: Optional[RemoteRolloutConfig] = None
+    dgen_rollout: Optional[DGenRolloutConfig] = None
     # ttt_remote_async: drop a batch generated with weights more than max_staleness optimizer steps older than
     # the policy. None means weight_sync_every.
     max_staleness: Optional[int] = None
@@ -353,10 +376,14 @@ class GRPOConfig:
                     "training waits for a fresh batch from inference, and inference waits for new weights from "
                     "training, forever. 'max_staleness' >= 'weight_sync_every' - 'num_iterations' is required."
                 )
-        if not self.backend.in_process and self.remote_rollout is None:
+        if self.backend.uses_mpi and self.remote_rollout is None:
             raise ValueError(
                 f"grpo_config: rollout_backend={self.rollout_backend!r} needs a top-level "
                 "'remote_rollout_config' section."
+            )
+        if self.rollout_backend == "dgen_sync" and self.dgen_rollout is None:
+            raise ValueError(
+                "grpo_config: rollout_backend='dgen_sync' needs a top-level 'dgen_rollout_config' section."
             )
 
         # ``report_to`` is intentionally a plain string in this framework
@@ -445,6 +472,10 @@ def get_grpo_config(yaml_config: dict, output_dir: str = "") -> GRPOConfig:
     remote_section = yaml_config.get("remote_rollout_config")
     if remote_section is not None:
         fields.setdefault("remote_rollout", RemoteRolloutConfig(**remote_section))
+
+    dgen_section = yaml_config.get("dgen_rollout_config")
+    if dgen_section is not None:
+        fields.setdefault("dgen_rollout", DGenRolloutConfig(**dgen_section))
 
     return GRPOConfig(**fields)
 
@@ -1094,7 +1125,7 @@ def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_
             f"GRPOTrainer: rollout_backend={config.rollout_backend!r} does not support FSDP: "
             "the weight push needs replicated parameters."
         )
-    if os.path.exists(model_source):
+    if config.backend.uses_mpi and os.path.exists(model_source):
         raise ValueError(
             f"GRPOTrainer: rollout_backend={config.rollout_backend!r} needs a HuggingFace Hub model id, "
             f"got local path {model_source!r}."
@@ -1234,6 +1265,38 @@ class GRPOTrainer:
                 temperature=cfg.temperature,
                 completions_per_prompt=cfg.num_generations,
             )
+            self._setup(dataset_func())
+        elif cfg.rollout_backend == "dgen_sync":
+            from .dgen.dgen_rollout_batch_source import wait_for_worker_ready
+            from .dgen.kvm_weight_bridge import KvmWeightSender
+            from .grpo_ttml_model import weights_ref_hf_dict
+
+            dg = cfg.dgen_rollout
+            self.model, self.tokenizer = setup_ttml_model(
+                transformer_config, device_config, self.model_source, precision=self.config.precision
+            )
+            self._batch_layout = resolve_batch_layout()
+            autograd_ctx = ttml.autograd.AutoContext.get_instance()
+            template_weights = weights_ref_hf_dict(self.model)
+            sender = KvmWeightSender(
+                mesh_device=autograd_ctx.get_device(),
+                template_weights=template_weights,
+                kvm_url=dg.sender_kvm_url,
+                host_name=dg.kvm_host_name,
+                receiver_kvm_id=dg.receiver_kvm_id,
+                mesh_id_override=dg.mesh_id,
+                max_chunk_bytes=dg.max_chunk_bytes,
+                pb_path=dg.train_pb_path,
+            )
+            if dg.manifest_path:
+                os.makedirs(os.path.dirname(os.path.abspath(dg.manifest_path)), exist_ok=True)
+                with open(dg.manifest_path, "w", encoding="utf-8") as mf:
+                    json.dump(sender.manifest, mf)
+            sender.wait_ready(timeout_s=dg.ready_timeout_s)
+            wait_for_worker_ready(dg.worker_url, timeout_s=dg.ready_timeout_s)
+            if dg.control_url and dg.control_url != dg.worker_url:
+                wait_for_worker_ready(dg.control_url, timeout_s=dg.ready_timeout_s)
+            self._rollout_client = sender
             self._setup(dataset_func())
         else:
             # Rank 1 is blocked waiting for the handshake, terminating processes on a failure before handshake.

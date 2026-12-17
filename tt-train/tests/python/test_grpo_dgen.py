@@ -160,7 +160,14 @@ from ttml.trainers.grpo_trainer.dgen import (  # noqa: E402
     ttt_dgen_worker,
     weight_table,
 )
-from ttml.trainers.grpo_trainer.grpo_trainer import RolloutBatch  # noqa: E402
+from ttml.trainers.grpo_trainer import distributed, grpo_trainer, rollout_batch_source  # noqa: E402
+from ttml.trainers.grpo_trainer.grpo_trainer import (  # noqa: E402
+    ROLLOUT_BACKENDS,
+    DGenRolloutConfig,
+    GRPOConfig,
+    RolloutBatch,
+    get_grpo_config,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1120,3 +1127,169 @@ def test_dgen_rollout_batch_source_five_step_weight_sync_order(monkeypatch):
         worker_srv.server_close()
         control_srv.shutdown()
         control_srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Commit 4 tests: grpo_trainer.py, distributed.py, rollout_batch_source.py
+# ---------------------------------------------------------------------------
+
+
+_BASE_GRPO_YAML_FIELDS = {
+    "epsilon": 0.2,
+    "per_device_train_batch_size": 4,
+    "num_iterations": 1,
+    "gradient_accumulation_steps": 1,
+    "logging_steps": 1,
+    "checkpointing": False,
+    "checkpoint_interval": 100,
+    "prompts_to_train": 4,
+    "temperature": 1.0,
+    "max_completion_length": 64,
+    "num_generations": 4,
+    "warmup_steps": 1,
+    "rollout_backend": "dgen_sync",
+    "weight_sync_every": 1,
+}
+
+
+def test_rollout_backends_registry_dgen_sync_is_zero_mpi():
+    assert "dgen_sync" in ROLLOUT_BACKENDS
+    backend = ROLLOUT_BACKENDS["dgen_sync"]
+    assert backend.sampler == "dgen"
+    assert backend.in_process is False
+    assert backend.weight_push_before_training is True
+    assert backend.uses_mpi is False
+
+    assert ROLLOUT_BACKENDS["ttml_in_process_sync"].uses_mpi is False
+    assert ROLLOUT_BACKENDS["ttt_remote_sync"].uses_mpi is True
+    assert ROLLOUT_BACKENDS["ttt_remote_async"].uses_mpi is True
+
+
+def test_get_grpo_config_parses_dgen_rollout_config_and_validates(expect_error):
+    yaml_cfg = {
+        "training_config": {"grpo_config": dict(_BASE_GRPO_YAML_FIELDS)},
+        "dgen_rollout_config": {
+            "worker_url": "http://127.0.0.1:30000",
+            "control_url": "http://127.0.0.1:30001",
+            "sender_kvm_url": "http://127.0.0.1:8080",
+            "train_pb_path": "/tmp/train_weights.pb",
+            "manifest_path": "/tmp/manifest.json",
+            "receiver_kvm_id": "decode-0",
+            "top_k": 16,
+            "top_p": 0.95,
+        },
+    }
+    cfg = get_grpo_config(yaml_cfg, output_dir="/tmp/grpo_out")
+    assert isinstance(cfg, GRPOConfig)
+    assert cfg.rollout_backend == "dgen_sync"
+    assert cfg.backend.uses_mpi is False
+    assert cfg.remote_rollout is None
+    assert isinstance(cfg.dgen_rollout, DGenRolloutConfig)
+    assert cfg.dgen_rollout.worker_url == "http://127.0.0.1:30000"
+    assert cfg.dgen_rollout.control_url == "http://127.0.0.1:30001"
+    assert cfg.dgen_rollout.sender_kvm_url == "http://127.0.0.1:8080"
+    assert cfg.dgen_rollout.train_pb_path == "/tmp/train_weights.pb"
+    assert cfg.dgen_rollout.manifest_path == "/tmp/manifest.json"
+    assert cfg.dgen_rollout.kvm_host_name == "prefill-0"
+    assert cfg.dgen_rollout.receiver_kvm_id == "decode-0"
+    assert cfg.dgen_rollout.mesh_id == 0
+    assert cfg.dgen_rollout.max_chunk_bytes == 256 * 1024
+    assert cfg.dgen_rollout.top_k == 16
+    assert cfg.dgen_rollout.top_p == 0.95
+
+    with expect_error(ValueError, "needs a top-level 'dgen_rollout_config' section"):
+        get_grpo_config({"training_config": {"grpo_config": dict(_BASE_GRPO_YAML_FIELDS)}})
+
+
+def test_distributed_dgen_sync_skips_mpi_and_is_not_rollout_rank(monkeypatch, expect_error):
+    cfg = get_grpo_config(
+        {
+            "training_config": {"grpo_config": dict(_BASE_GRPO_YAML_FIELDS)},
+            "dgen_rollout_config": {
+                "worker_url": "http://127.0.0.1:30000",
+                "sender_kvm_url": "http://127.0.0.1:8080",
+                "train_pb_path": "/tmp/train.pb",
+            },
+        }
+    )
+
+    init_called = []
+    fabric_called = []
+    monkeypatch.setattr(distributed.ttnn, "distributed_context_is_initialized", lambda: False)
+    monkeypatch.setattr(distributed.ttnn, "init_distributed_context", lambda: init_called.append(True))
+    monkeypatch.setattr(distributed.ttnn, "set_fabric_config", fabric_called.append)
+
+    distributed.init_distributed_training(cfg, types.SimpleNamespace(total_devices=lambda: 1))
+    assert init_called == []
+    assert fabric_called == []
+    assert distributed.is_rollout_rank(cfg) is False
+
+    # Even if distributed context happens to report rank 1, non-MPI dgen_sync is never a rollout rank
+    # and rejects world_size != 1.
+    monkeypatch.setattr(distributed.ttnn, "distributed_context_is_initialized", lambda: True)
+    monkeypatch.setattr(distributed.ttnn, "distributed_context_get_size", lambda: 2)
+    monkeypatch.setattr(distributed.ttnn, "distributed_context_get_rank", lambda: 1)
+    assert distributed.is_rollout_rank(cfg) is False
+    with expect_error(ValueError, "runs in a single process, got world size 2"):
+        distributed.init_distributed_training(cfg, types.SimpleNamespace(total_devices=lambda: 1))
+
+
+def test_validate_remote_inputs_for_dgen_sync(tmp_path, expect_error):
+    cfg = get_grpo_config(
+        {
+            "training_config": {"grpo_config": dict(_BASE_GRPO_YAML_FIELDS)},
+            "dgen_rollout_config": {
+                "worker_url": "http://127.0.0.1:30000",
+                "sender_kvm_url": "http://127.0.0.1:8080",
+                "train_pb_path": "/tmp/train.pb",
+            },
+        }
+    )
+    # Local checkpoint directory is allowed for dgen_sync (no MPI rollout rank), while FSDP is rejected.
+    grpo_trainer._validate_remote_inputs(
+        cfg,
+        types.SimpleNamespace(model_type="llama"),
+        types.SimpleNamespace(enable_fsdp=False),
+        str(tmp_path),
+    )
+    with expect_error(ValueError, "does not support FSDP"):
+        grpo_trainer._validate_remote_inputs(
+            cfg,
+            types.SimpleNamespace(model_type="llama"),
+            types.SimpleNamespace(enable_fsdp=True),
+            str(tmp_path),
+        )
+
+
+def test_build_rollout_batch_source_wires_dgen_sync():
+    cfg = get_grpo_config(
+        {
+            "training_config": {"grpo_config": {**_BASE_GRPO_YAML_FIELDS, "weight_sync_every": 3}},
+            "dgen_rollout_config": {
+                "worker_url": "http://127.0.0.1:30000/",
+                "control_url": "http://127.0.0.1:30001/",
+                "sender_kvm_url": "http://127.0.0.1:8080",
+                "train_pb_path": "/tmp/train.pb",
+                "top_k": 24,
+                "top_p": 0.9,
+            },
+        }
+    )
+    fake_sender = object()
+    src = rollout_batch_source.build_rollout_batch_source(
+        cfg,
+        sampler=None,
+        client=fake_sender,
+        prompts=[[1, 2]],
+        extra_columns={},
+        batch_prompts=1,
+        tokenizer=None,
+        reward_funcs=[],
+    )
+    assert isinstance(src, dgen_rollout_batch_source.DGenRolloutBatchSource)
+    assert src.worker_url == "http://127.0.0.1:30000"
+    assert src.control_url == "http://127.0.0.1:30001"
+    assert src.weight_sender is fake_sender
+    assert src._top_k == 24
+    assert src._top_p == 0.9
+    assert src._weight_sync_every == 3
