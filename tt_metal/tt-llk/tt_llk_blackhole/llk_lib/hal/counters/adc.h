@@ -382,13 +382,9 @@ inline __attribute__((always_inline)) constexpr std::uint32_t set_group(const st
 {
     if (single_bit(group.mask()))
     {
-        for (std::size_t i = 0; i < 4; ++i)
-        {
-            if (group.is_selected(i))
-            {
-                return single(clients, zw, i, group.value(i));
-            }
-        }
+        // single_bit() guarantees a non-zero mask, which __builtin_ctz requires.
+        const auto index = static_cast<std::size_t>(__builtin_ctz(group.mask()));
+        return single(clients, zw, index, group.value(index));
     }
     return packed(clients, zw, Action::Set, group);
 }

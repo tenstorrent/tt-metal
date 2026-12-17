@@ -1,21 +1,56 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// The cpack_common.h helpers live in namespace hal_lib (hal_lib/pack_common.h) under their ckernel::packer
+// names; the ckernel::packer versions stay visible for the headers that still call them.
+
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <utility>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
-#include "ckernel_mutex_guard.h"
+#include "ckernel_globals.h"
+#include "ckernel_mutex_guard.h" // not used here: kept for headers that include llk_pack_common.h and use the mutex guard
 #include "ckernel_ops.h"
-#include "cpack_common.h"
+#include "cpack_common.h" // types, constants and pure helpers only; none of its instruction-issuing helpers is called
+#include "hal/cfg.h"
+#include "hal/counters/adc.h"
+#include "hal/nop.h"
+#include "hal/scalar.h"
+#include "hal/sync.h"
+#include "hal/tensix_registers.h"
+#include "hal_lib/addr_mod.h"
+#include "hal_lib/pack_common.h"
+#include "llk_assert.h"
 #include "llk_defs.h"
 #include "tensor_shape.h"
 
 using namespace ckernel;
 using namespace ckernel::packer;
+
+/**
+ * @brief Select which destination-register tile the packer reads from.
+ *
+ * Sets the packer CH0 W counter to tile_index, which addresses the tile within the destination
+ * register that subsequent PACR instructions pack out.
+ *
+ * @tparam mutex_ADC: When true, serialize the SETADC issue against mutex::THREAD2_ADC. Needed only when
+ *         another thread borrows the pack thread's ADCs; forwarded from @ref _llk_pack_.
+ * @param tile_index: Index of the source tile in the destination register.
+ */
+template <bool mutex_ADC = false>
+inline void set_dst_write_addr(const std::uint32_t tile_index)
+{
+    namespace adc = hal::counters::adc;
+
+    hal_lib::AdcMutexGuard<mutex_ADC> guard;
+    adc::set(adc::AddrCounter {.channel0 = {.w = tile_index}}.for_clients<adc::Client::Packers>());
+}
 
 /**
  * @brief Stall the packer until the math thread has produced data to pack.
@@ -30,7 +65,8 @@ inline void _llk_packer_wait_for_math_done_()
     // mutex::THREAD2_ADC, the SETADC behind it blocks head-of-line, and the ATRELM is stranded behind that. The packer
     // then waits on MATH_PACK holding the mutex the unpack thread needs every iteration: deadlock. Naming the Sync
     // class costs nothing when unmutexed.
-    TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_SYNC, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
+    hal::sync::wait::
+        semaphore<hal::sync::StallTarget::Tdma | hal::sync::StallTarget::Sync, hal::sync::SemaphoreCondition::WhileZero, hal::sync::Semaphore::S1>();
 }
 
 /**
@@ -44,7 +80,11 @@ inline void _llk_packer_wait_for_math_done_()
 template <std::uint32_t WaitRes = p_stall::NONE>
 inline void _llk_packer_set_math_semaphore_()
 {
-    t6_semaphore_get<WaitRes>(semaphore::MATH_PACK); // Indicate that packer is done and header is written into L1
+    if constexpr (WaitRes != p_stall::NONE)
+    {
+        hal::sync::wait::stall<hal::sync::StallTarget::Sync, static_cast<hal::sync::StallCondition>(WaitRes)>();
+    }
+    hal::sync::semaphore::get<hal::sync::Semaphore::S1>(); // Indicate that packer is done and header is written into L1
 }
 
 /**
@@ -65,18 +105,25 @@ inline void _llk_packer_set_math_semaphore_()
 template <DstSync Dst, bool is_fp32_dest_acc_en, bool clear_dest = true>
 inline void _llk_pack_dest_section_done_()
 {
+    namespace tr   = hal::tensix_registers;
+    namespace sync = hal::sync;
+
+    constexpr tr::DestWidth width = is_fp32_dest_acc_en ? tr::DestWidth::Bits32 : tr::DestWidth::Bits16;
+
     if constexpr (clear_dest)
     {
-        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::PACK); // wait for pack to finish
+        sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::PackerIdle>(); // wait for pack to finish
 
         if constexpr (Dst == DstSync::SyncFull)
         {
-            TTI_ZEROACC(p_zeroacc::CLR_ALL, is_fp32_dest_acc_en, 0, ADDR_MOD_1, 0);
+            // ADDR_MOD_1: the hardware applies ZEROACC's ADDR_MOD in every mode
+            tr::Dst.mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::All, .width = width, .address_modifier = hal::AddressModifier::AddrMod1}>();
         }
         else
         {
             static_assert(Dst == DstSync::SyncHalf);
-            TT_ZEROACC(p_zeroacc::CLR_HALF, is_fp32_dest_acc_en, 0, ADDR_MOD_1, dest_offset_id % 2);
+            tr::Dst.mark_invalid(tr::DstMarkInvalid {
+                .scope = tr::ZeroScope::Half, .index = dest_offset_id % 2, .width = width, .address_modifier = hal::AddressModifier::AddrMod1});
         }
 
         // Tell math that it can write again
@@ -90,8 +137,8 @@ inline void _llk_pack_dest_section_done_()
 
     if constexpr (Dst == DstSync::SyncHalf)
     {
-        flip_packer_dest_offset_id();
-        select_packer_dest_registers<Dst>();
+        hal_lib::flip_packer_dest_offset_id();
+        hal_lib::select_packer_dest_registers<Dst>();
     }
 }
 
@@ -106,14 +153,16 @@ inline void _llk_pack_dest_section_done_()
 template <DstSync Dst>
 inline void _llk_init_packer_dest_offset_registers_()
 {
-    TTI_STALLWAIT(p_stall::STALL_TDMA | p_stall::STALL_THCON, p_stall::PACK); // wait for pack to finish
+    namespace sync = hal::sync;
+
+    sync::wait::stall<sync::StallTarget::Tdma | sync::StallTarget::Thcon, sync::StallCondition::PackerIdle>(); // wait for pack to finish
 
     // RowMajor order
-    TTI_SETDMAREG(0, 0x00, 0, LO_16(p_gpr_pack::DEST_OFFSET_LO + 0));
-    TTI_SETDMAREG(0, DEST_REGISTER_HALF_SIZE + 0x00, 0, LO_16(p_gpr_pack::DEST_OFFSET_HI + 0));
+    hal::scalar::set_low<0 /*Value*/>(hal::gpr<p_gpr_pack::DEST_OFFSET_LO>());
+    hal::scalar::set_low<DEST_REGISTER_HALF_SIZE>(hal::gpr<p_gpr_pack::DEST_OFFSET_HI>());
 
-    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
-    select_packer_dest_registers<Dst>();
+    sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
+    hal_lib::select_packer_dest_registers<Dst>();
 }
 
 /**
@@ -123,7 +172,7 @@ inline void _llk_init_packer_dest_offset_registers_()
  * counter, and resets the tile dest pointer. Everything it issues is a Tensix instruction ordered behind
  * the packer by the in-stream wait in @ref _llk_init_packer_dest_offset_registers_.
  *
- * @note Does not drain this RISC (no tensix_sync). A RISC MMIO packer-config write that must follow a
+ * @note Does not drain this RISC (no thread_idle). A RISC MMIO packer-config write that must follow a
  *       pack still in flight needs its own drain; @ref _llk_pack_hw_configure_ provides one.
  * @note Pair with @ref _llk_math_pack_sync_init_ on the math thread, which re-seeds the MATH_PACK handshake.
  *
@@ -134,27 +183,10 @@ inline void _llk_init_packer_dest_offset_registers_()
 template <DstSync Dst, bool is_fp32_dest_acc_en>
 inline void _llk_pack_dest_init_()
 {
-    reset_dest_offset_id();
+    hal_lib::reset_dest_offset_id();
     _llk_init_packer_dest_offset_registers_<Dst>();
-    packer_addr_counter_init();
+    hal_lib::packer_addr_counter_init();
     pack_sync_tile_dst_ptr = 0;
-}
-
-/**
- * @brief Select which destination-register tile the packer reads from.
- *
- * Sets the packer CH0 W counter to tile_index, which addresses the tile within the destination
- * register that subsequent PACR instructions pack out.
- *
- * @tparam mutex_ADC: When true, serialize the SETADC issue against mutex::THREAD2_ADC. Needed only when
- *         another thread borrows the pack thread's ADCs; forwarded from @ref _llk_pack_.
- * @param tile_index: Index of the source tile in the destination register.
- */
-template <bool mutex_ADC = false>
-inline void set_dst_write_addr(const std::uint32_t tile_index)
-{
-    T6MutexLockGuard<mutex_ADC> guard(mutex::THREAD2_ADC);
-    TT_SETADC(p_setadc::PAC, p_setadc::CH_0, p_setadc::SET_W, tile_index);
 }
 
 /**
@@ -166,21 +198,22 @@ inline void set_dst_write_addr(const std::uint32_t tile_index)
  */
 TT_ALWAYS_INLINE void _llk_pack_relu_config_(const ckernel::ReluConfig& relu_config)
 {
+    namespace cfg  = hal::cfg;
+    namespace sync = hal::sync;
+
     const std::uint32_t mode = static_cast<std::uint32_t>(relu_config.get_mode());
-    const std::uint32_t val  = (relu_config.get_threshold() << STACC_RELU_ReluThreshold_SHAMT) | (mode << STACC_RELU_ApplyRelu_SHAMT);
 
     // STACC_RELU shares this cfg word with ALU_ACC_CTRL_Zero_Flag_disabled_src/dst (bits 0-1, owned by the
     // MATH/UNPACK threads). A whole-word WRCFG_32b would clobber those bits, so use a masked RMW under
     // mutex::REG_RMW -- matching how configure_pack programs relu.
-    static_assert(STACC_RELU_ApplyRelu_ADDR32 == STACC_RELU_ReluThreshold_ADDR32, "STACC_RELU ApplyRelu and ReluThreshold must share ADDR32 for combined RMW");
-    constexpr std::uint32_t hw_relu_mask = STACC_RELU_ApplyRelu_MASK | STACC_RELU_ReluThreshold_MASK;
-
     // Only the packer needs draining: RMWCIB takes the data as an immediate (no GPR), so there is no
     // SETDMAREG->WRCFG producer to fence -- the THCON wait the old whole-word path used is no longer needed.
-    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
-    t6_mutex_acquire(mutex::REG_RMW);
-    cfg_reg_rmw_tensix<STACC_RELU_ApplyRelu_ADDR32, 0, hw_relu_mask>(val);
-    t6_mutex_release(mutex::REG_RMW);
+    sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::PackerIdle>();
+    sync::mutex::acquire<sync::Mutex::M0>(); // mutex::REG_RMW
+    // ApplyRelu and ReluThreshold share one CFG word: one grouped RMW.
+    cfg::write<cfg::Access::TensixCfgUnit>(
+        cfg::set<cfg::StaccRelu::ApplyRelu, cfg::Sec::S0>(mode), cfg::set<cfg::StaccRelu::ReluThreshold, cfg::Sec::S0>(relu_config.get_threshold()));
+    sync::mutex::release<sync::Mutex::M0>(); // mutex::REG_RMW
 }
 
 /**
@@ -190,7 +223,7 @@ TT_ALWAYS_INLINE void _llk_pack_relu_config_(const ckernel::ReluConfig& relu_con
  */
 inline void _llk_pack_reconfig_l1_acc_(const std::uint32_t enable)
 {
-    reconfigure_packer_l1_acc(enable);
+    hal_lib::reconfigure_packer_l1_acc(enable);
 }
 
 /**
@@ -211,119 +244,135 @@ inline void _llk_pack_reconfig_l1_acc_(const std::uint32_t enable)
 template <ReduceDim dim, PackMode pack_mode = PackMode::Default>
 inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape = DEFAULT_TENSOR_SHAPE)
 {
-    ckernel::packer::pck_edge_offset_u pack_edge_offset = {.val = 0};
+    namespace cfg  = hal::cfg;
+    namespace sync = hal::sync;
 
-    // We initialize PCK_EDGE_OFFSET_SEC0 mask to clear out all the datums in the row
-    pack_edge_offset.f.mask             = 0x0;
-    std::uint32_t row_set_mapping_1     = 0;
-    std::uint32_t edge_offset_sec1_mask = 0;
+    // PCK_EDGE_OFFSET_SEC0: mask clears out all the datums in the row; the direct selector (used when face
+    // lookup is disabled, Untilize) selects TILE_ROW_SET_MAPPING_1 for packer 0 (tile_row_set_select_pack0 = 1).
+    constexpr std::uint32_t pack_edge_offset = hal_lib::place<cfg::PckEdgeOffsetSec0::mask>(0x0) | hal_lib::place<cfg::PckEdgeTileRowSetSelect::select>(1);
 
-    // The direct selector is used when face lookup is disabled (Untilize).
-    pack_edge_offset.f.tile_row_set_select_pack0 = 1;
-
-    if constexpr (dim == ReduceDim::REDUCE_ROW)
+    constexpr std::uint32_t edge_offset_sec1_mask = []
     {
-        // PCK_EDGE_OFFSET_SEC1 mask will clear out all the datums in the row except the first one
-        edge_offset_sec1_mask = 0x0001;
-        if constexpr (pack_mode == PackMode::Untilize)
+        if constexpr (dim == ReduceDim::REDUCE_COL)
         {
-            row_set_mapping_1 = 0x11111111; // each packer packs 1x32 row
+            // PCK_EDGE_OFFSET_SEC1 mask will pass through all the datums in the row as they are
+            return 0xffffu;
+        }
+        else if constexpr (dim == ReduceDim::REDUCE_ROW || dim == ReduceDim::REDUCE_SCALAR)
+        {
+            // PCK_EDGE_OFFSET_SEC1 mask will clear out all the datums in the row except the first one
+            return 0x0001u;
         }
         else
         {
-            // TILE_ROW_SET_MAPPING_1 configuration sets all rows to use PCK_EDGE_OFFSET_SEC1 mask
-            row_set_mapping_1 = 0x55555555; // each packer packs 1x16 row
+            return 0u;
         }
-    }
-    else if constexpr (dim == ReduceDim::REDUCE_COL)
-    {
-        // PCK_EDGE_OFFSET_SEC1 mask will pass through all the datums in the row as they are
-        edge_offset_sec1_mask = 0xffff;
+    }();
 
-        if constexpr (pack_mode == PackMode::Untilize)
+    constexpr std::uint32_t row_set_mapping_1 = []
+    {
+        if constexpr (dim == ReduceDim::REDUCE_ROW)
         {
-            row_set_mapping_1 = 0x00000005; // each packer packs 1x32 row
+            // Untilize: each packer packs 1x32 row; Default: all rows use PCK_EDGE_OFFSET_SEC1 mask (1x16 rows)
+            return pack_mode == PackMode::Untilize ? 0x11111111u : 0x55555555u;
         }
-        else
+        else if constexpr (dim == ReduceDim::REDUCE_COL)
+        {
+            // Untilize: each packer packs 1x32 row; Default: only the first row uses PCK_EDGE_OFFSET_SEC1 mask
+            return pack_mode == PackMode::Untilize ? 0x00000005u : 0x00000001u;
+        }
+        else if constexpr (dim == ReduceDim::REDUCE_SCALAR)
         {
             // TILE_ROW_SET_MAPPING_1 configuration sets only first row to use PCK_EDGE_OFFSET_SEC1 mask
-            row_set_mapping_1 = 0x00000001; // each packer packs 1x16 row
+            return 0x00000001u;
         }
-    }
-    else if constexpr (dim == ReduceDim::REDUCE_SCALAR)
-    {
-        // PCK_EDGE_OFFSET_SEC1 mask will clear out all the datums in the row except the first one
-        edge_offset_sec1_mask = 0x0001;
-        // TILE_ROW_SET_MAPPING_1 configuration sets only first row to use PCK_EDGE_OFFSET_SEC1 mask
-        row_set_mapping_1 = 0x00000001;
-    }
+        else
+        {
+            return 0u;
+        }
+    }();
 
     // Initialize TMP registers with values we need to write in CFG registers
-    TTI_SETDMAREG(0, LOWER_HALFWORD(pack_edge_offset.val), 0, LO_16(p_gpr_pack::TMP0));
-    TTI_SETDMAREG(0, UPPER_HALFWORD(pack_edge_offset.val), 0, HI_16(p_gpr_pack::TMP0));
-    TTI_SETDMAREG(0, LOWER_HALFWORD(edge_offset_sec1_mask), 0, LO_16(p_gpr_pack::TMP_LO));
-    TTI_SETDMAREG(0, LOWER_HALFWORD(row_set_mapping_1), 0, LO_16(p_gpr_pack::TMP1));
-    TTI_SETDMAREG(0, UPPER_HALFWORD(row_set_mapping_1), 0, HI_16(p_gpr_pack::TMP1));
+    hal::scalar::set_low<LOWER_HALFWORD(pack_edge_offset)>(hal::gpr<p_gpr_pack::TMP0>());
+    hal::scalar::set_high<UPPER_HALFWORD(pack_edge_offset)>(hal::gpr<p_gpr_pack::TMP0>());
+    hal::scalar::set_low<LOWER_HALFWORD(edge_offset_sec1_mask)>(hal::gpr<p_gpr_pack::TMP_LO>());
+    hal::scalar::set_low<LOWER_HALFWORD(row_set_mapping_1)>(hal::gpr<p_gpr_pack::TMP1>());
+    hal::scalar::set_high<UPPER_HALFWORD(row_set_mapping_1)>(hal::gpr<p_gpr_pack::TMP1>());
 
     // Wait for packer to finish to avoid breaking its current configuration
-    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
+    sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::PackerIdle>();
 
-    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC0_pack_reads_per_xy_plane_RMW>(tensor_shape.face_r_dim);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::PackCounters::pack_reads_per_xy_plane, cfg::Sec::S0>(tensor_shape.face_r_dim);
 
     // Configure packer
-    TTI_WRCFG(p_gpr_pack::TMP0, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC0_mask_ADDR32);
-    TTI_WRCFG(p_gpr_pack::TMP_LO, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC1_mask_ADDR32);
-    TTI_WRCFG(p_gpr_pack::TMP1, p_cfg::WRCFG_32b, TILE_ROW_SET_MAPPING_1_row_set_mapping_0_ADDR32);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::PckEdgeOffsetSec0::mask, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+        hal::gpr<p_gpr_pack::TMP0>());
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::PckEdgeOffsetSec1::mask, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+        hal::gpr<p_gpr_pack::TMP_LO>());
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::TileRowSetMapping[1][0], cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+        hal::gpr<p_gpr_pack::TMP1>());
 
     if constexpr (pack_mode == PackMode::Default)
     {
-        // The constants repeat 2-bit row-table selectors across all 16 face-table entries:
-        // 0x55555555 = [1], 0x11111111 = [1,0], 0x05050505 = [1,1,0,0], 0x01010101 = [1,0,0,0].
-        // Row-table 1 applies the reduction mask; row-table 0 masks the entire face.
-        const std::uint32_t face_set_mapping = [&tensor_shape]
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::TileRowSetMapping[0][0], cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+            hal::gpr<p_gpr::ZERO>());
+        // Row-set table per face, repeating over the 16 entries: [1] (0x55555555), [1,0] (0x11111111),
+        // [1,1,0,0] (0x05050505) or [1,0,0,0] (0x01010101).
+        static_assert(dim == ReduceDim::REDUCE_ROW || dim == ReduceDim::REDUCE_COL || dim == ReduceDim::REDUCE_SCALAR, "Invalid reduction dimension");
+        constexpr auto faces = std::make_index_sequence<16> {};
+        if (tensor_shape.num_faces_r_dim == 1 && tensor_shape.num_faces_c_dim == 1)
         {
-            static_assert(dim == ReduceDim::REDUCE_ROW || dim == ReduceDim::REDUCE_COL || dim == ReduceDim::REDUCE_SCALAR, "Invalid reduction dimension");
-            if (tensor_shape.num_faces_r_dim == 1 && tensor_shape.num_faces_c_dim == 1)
+            hal_lib::select_row_set_tables<1 /*Period*/, 1 /*ReducedFaces*/>(faces);
+        }
+        else if (tensor_shape.num_faces_r_dim == 1 && tensor_shape.num_faces_c_dim == 2)
+        {
+            if constexpr (dim == ReduceDim::REDUCE_COL)
             {
-                return 0x55555555;
-            }
-            else if (tensor_shape.num_faces_r_dim == 1 && tensor_shape.num_faces_c_dim == 2)
-            {
-                return dim == ReduceDim::REDUCE_COL ? 0x55555555 : 0x11111111;
-            }
-            else if (tensor_shape.num_faces_r_dim == 2 && tensor_shape.num_faces_c_dim == 1)
-            {
-                return dim == ReduceDim::REDUCE_ROW ? 0x55555555 : 0x11111111;
+                hal_lib::select_row_set_tables<1 /*Period*/, 1 /*ReducedFaces*/>(faces);
             }
             else
             {
-                LLK_ASSERT(tensor_shape.num_faces_r_dim == 2 && tensor_shape.num_faces_c_dim == 2, "Invalid tensor shape face grid");
-                if constexpr (dim == ReduceDim::REDUCE_ROW)
-                {
-                    return 0x11111111;
-                }
-                else if constexpr (dim == ReduceDim::REDUCE_COL)
-                {
-                    return 0x05050505;
-                }
-                else
-                {
-                    return 0x01010101;
-                }
+                hal_lib::select_row_set_tables<2 /*Period*/, 1 /*ReducedFaces*/>(faces);
             }
-        }();
-        TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, TILE_ROW_SET_MAPPING_0_row_set_mapping_0_ADDR32);
-        cfg_reg_rmw_tensix<TILE_FACE_SET_MAPPING_0_face_set_mapping_0_ADDR32, 0, 0xffffffff>(face_set_mapping);
+        }
+        else if (tensor_shape.num_faces_r_dim == 2 && tensor_shape.num_faces_c_dim == 1)
+        {
+            if constexpr (dim == ReduceDim::REDUCE_ROW)
+            {
+                hal_lib::select_row_set_tables<1 /*Period*/, 1 /*ReducedFaces*/>(faces);
+            }
+            else
+            {
+                hal_lib::select_row_set_tables<2 /*Period*/, 1 /*ReducedFaces*/>(faces);
+            }
+        }
+        else
+        {
+            LLK_ASSERT(tensor_shape.num_faces_r_dim == 2 && tensor_shape.num_faces_c_dim == 2, "Invalid tensor shape face grid");
+            if constexpr (dim == ReduceDim::REDUCE_ROW)
+            {
+                hal_lib::select_row_set_tables<2 /*Period*/, 1 /*ReducedFaces*/>(faces);
+            }
+            else if constexpr (dim == ReduceDim::REDUCE_COL)
+            {
+                hal_lib::select_row_set_tables<4 /*Period*/, 2 /*ReducedFaces*/>(faces);
+            }
+            else
+            {
+                hal_lib::select_row_set_tables<4 /*Period*/, 1 /*ReducedFaces*/>(faces);
+            }
+        }
         // Select face table 0 for packer 0 and enable the face -> row -> column-mask lookup.
-        cfg_reg_rmw_tensix<PCK_EDGE_TILE_FACE_SET_SELECT_select_ADDR32, 0, 0x1ff>(0x100);
+        cfg::write<cfg::Access::TensixCfgUnit>(
+            cfg::set<cfg::PckEdgeTileFaceSetSelect::select, cfg::Sec::S0, 0>(), cfg::set<cfg::PckEdgeTileFaceSetSelect::enable, cfg::Sec::S0, 1>());
     }
     else
     {
-        cfg_reg_rmw_tensix<PCK_EDGE_TILE_FACE_SET_SELECT_enable_RMW>(0);
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::PckEdgeTileFaceSetSelect::enable, cfg::Sec::S0, 0>();
     }
 
-    TTI_NOP;
-    TTI_NOP;
+    hal::nop::thread();
+    hal::nop::thread();
 }
 
 /**
@@ -336,29 +385,35 @@ inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape = DEFA
  */
 inline void _llk_pack_reduce_mask_clear_()
 {
+    namespace cfg  = hal::cfg;
+    namespace sync = hal::sync;
+
     // By default, all packers are set to use TILE_ROW_SET_MAPPING_0 and
     // mask is configured to pass through all the datums
-    pck_edge_offset_u pack_edge_offset = {.val = 0};
-    pack_edge_offset.f.mask            = 0xffff;
+    constexpr std::uint32_t pack_edge_offset = hal_lib::place<cfg::PckEdgeOffsetSec0::mask>(0xffff);
 
     // Initialize TMP registers with values we need to write in CFG registers
-    TTI_SETDMAREG(0, LOWER_HALFWORD(pack_edge_offset.val), 0, LO_16(p_gpr_pack::TMP0));
-    TTI_SETDMAREG(0, UPPER_HALFWORD(pack_edge_offset.val), 0, HI_16(p_gpr_pack::TMP0));
+    hal::scalar::set_low<LOWER_HALFWORD(pack_edge_offset)>(hal::gpr<p_gpr_pack::TMP0>());
+    hal::scalar::set_high<UPPER_HALFWORD(pack_edge_offset)>(hal::gpr<p_gpr_pack::TMP0>());
 
     // Wait for packer to finish to avoid breaking its current configuration
-    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
+    sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::PackerIdle>();
 
-    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC0_pack_reads_per_xy_plane_RMW>(1);
-    cfg_reg_rmw_tensix<PCK_EDGE_TILE_FACE_SET_SELECT_enable_RMW>(0);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::PackCounters::pack_reads_per_xy_plane, cfg::Sec::S0, 1>();
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::PckEdgeTileFaceSetSelect::enable, cfg::Sec::S0, 0>();
 
     // Clear out packer configuration for reduce
-    TTI_WRCFG(p_gpr_pack::TMP0, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC0_mask_ADDR32);
-    TTI_WRCFG(p_gpr_pack::TMP0, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC1_mask_ADDR32);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::PckEdgeOffsetSec0::mask, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+        hal::gpr<p_gpr_pack::TMP0>());
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::PckEdgeOffsetSec1::mask, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+        hal::gpr<p_gpr_pack::TMP0>());
 
     // All mappings point to PCK_EDGE_OFFSET_SEC0_mask_ADDR32
-    TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, TILE_ROW_SET_MAPPING_0_row_set_mapping_0_ADDR32);
-    TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, TILE_ROW_SET_MAPPING_1_row_set_mapping_0_ADDR32);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::TileRowSetMapping[0][0], cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+        hal::gpr<p_gpr::ZERO>());
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::TileRowSetMapping[1][0], cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+        hal::gpr<p_gpr::ZERO>());
 
-    TTI_NOP;
-    TTI_NOP;
+    hal::nop::thread();
+    hal::nop::thread();
 }

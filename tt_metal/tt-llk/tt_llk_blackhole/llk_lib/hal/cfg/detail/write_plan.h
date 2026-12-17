@@ -18,7 +18,7 @@ namespace hal::cfg::detail
  * @brief Describe one write operand using only information available from its type.
  *
  * Runtime field values and GPR identities remain in the original operands.
- * Constant field values are encoded here for use by @ref build_write_plan.
+ * Constant field values are positioned here for use by @ref build_write_plan.
  */
 struct WriteOperandMeta
 {
@@ -29,38 +29,56 @@ struct WriteOperandMeta
     bool is_gpr;         ///< Whether this operand transfers GPR contents instead of a field value.
     bool is_constant;    ///< Whether data contains a compile-time field value.
     std::uint32_t data;  ///< Positioned constant field value, or zero for other operands.
+    std::uint32_t shift; ///< Left shift that positions a field value. Zero for GPR transfers.
 };
 
 /**
- * @brief Extract destination metadata and any constant field data from a write operand type.
+ * @brief Destination metadata and any constant field data of a write operand type.
+ *
+ * A class template rather than a function, so planning a batch instantiates no
+ * function per operand type. The specializations below define `value`.
  *
  * @tparam Operation: FieldAssignment, ConstantFieldAssignment, or GprWrite specialization.
- * @return Metadata used to group fields and detect overlapping destination bits or spans.
  */
 template <typename Operation>
-inline constexpr WriteOperandMeta write_operand_meta()
+struct WriteOperandMetaOf
 {
     static_assert(is_write_operation_v<Operation>, "CFG write planning requires set() or from_gpr() operands");
+};
 
-    if constexpr (is_gpr_write_v<Operation>)
-    {
-        return {Operation::scope, Operation::addr, 0xffffffffu, Operation::words, true, false, 0u};
-    }
-    else
-    {
-        constexpr std::uint32_t word_count = cfg_word_count(Operation::scope);
-        static_assert(Operation::addr < word_count, "CFG write destination lies outside its register scope");
+/**
+ * @brief Check that a field assignment's destination word lies inside its register scope.
+ *
+ * @tparam Operation: FieldAssignment or ConstantFieldAssignment specialization.
+ */
+template <typename Operation>
+struct FieldDestinationCheck
+{
+    static_assert(Operation::addr < cfg_word_count(Operation::scope), "CFG write destination lies outside its register scope");
+};
 
-        if constexpr (is_constant_field_assignment_v<Operation>)
-        {
-            return {Operation::scope, Operation::addr, Operation::mask, 1u, false, true, encode<Operation::mask>(Operation {})};
-        }
-        else
-        {
-            return {Operation::scope, Operation::addr, Operation::mask, 1u, false, false, 0u};
-        }
-    }
-}
+template <const Field& F, Sec S>
+struct WriteOperandMetaOf<FieldAssignment<F, S>> : FieldDestinationCheck<FieldAssignment<F, S>>
+{
+    using Operation = FieldAssignment<F, S>;
+    static constexpr WriteOperandMeta value {Operation::scope, Operation::addr, Operation::mask, 1u, false, false, 0u, Operation::shift};
+};
+
+template <const Field& F, Sec S, std::uint32_t Value>
+struct WriteOperandMetaOf<ConstantFieldAssignment<F, S, Value>> : FieldDestinationCheck<ConstantFieldAssignment<F, S, Value>>
+{
+    using Operation = ConstantFieldAssignment<F, S, Value>;
+    // The value fits the field, so the shifted value is already confined to the field's mask.
+    static constexpr WriteOperandMeta value {
+        Operation::scope, Operation::addr, Operation::mask, 1u, false, true, Operation::value << Operation::shift, Operation::shift};
+};
+
+template <const Field& F, Sec S, std::uint32_t GprIndex, GprTransferSize Size, WrcfgCompletion Completion>
+struct WriteOperandMetaOf<GprWrite<F, S, GprIndex, Size, Completion>>
+{
+    using Operation = GprWrite<F, S, GprIndex, Size, Completion>;
+    static constexpr WriteOperandMeta value {Operation::scope, Operation::addr, 0xffffffffu, Operation::words, true, false, 0u, 0u};
+};
 
 /**
  * @brief Plan one group of field assignments to a word, or one standalone GPR transfer.
@@ -70,14 +88,16 @@ inline constexpr WriteOperandMeta write_operand_meta()
  */
 struct WriteGroup
 {
-    RegisterScope scope {};            ///< Destination register space.
-    std::uint32_t addr         = 0;    ///< Destination word address, or first word of a GPR transfer.
-    std::uint32_t mask         = 0;    ///< Union of destination bits written by the group's operands.
-    std::uint32_t data         = 0;    ///< OR of already positioned constant field values.
-    std::uint32_t runtime_mask = 0;    ///< Runtime field bits. GPR entries use the full word mask.
-    bool all_constant          = true; ///< True only when every operand is a constant field assignment.
-    std::size_t first          = 0;    ///< Input operand index at which this group emits.
-    std::size_t count          = 0;    ///< Number of input operands assigned to this group.
+    RegisterScope scope {};             ///< Destination register space.
+    std::uint32_t addr         = 0;     ///< Destination word address, or first word of a GPR transfer.
+    std::uint32_t mask         = 0;     ///< Union of destination bits written by the group's operands.
+    std::uint32_t data         = 0;     ///< OR of already positioned constant field values.
+    std::uint32_t runtime_mask = 0;     ///< Runtime field bits. GPR entries use the full word mask.
+    std::uint32_t shift        = 0;     ///< Field shift of the first operand. Used only by single-field groups.
+    bool all_constant          = true;  ///< True only when every operand is a constant field assignment.
+    bool is_gpr                = false; ///< Whether this entry is a standalone GPR transfer.
+    std::size_t first          = 0;     ///< Input operand index at which this group emits.
+    std::size_t count          = 0;     ///< Number of input operands assigned to this group.
 };
 
 /**
@@ -88,10 +108,12 @@ struct WriteGroup
 template <std::size_t Count>
 struct WritePlan
 {
-    std::array<WriteGroup, Count> groups {};    ///< Field groups and standalone GPR transfers in first-occurrence order.
-    std::array<std::size_t, Count> group_of {}; ///< Group index for each input operand.
-    std::size_t group_count = 0;                ///< Number of populated entries in groups.
-    bool disjoint           = true;             ///< False if any operands write overlapping bits in the same register space.
+    std::array<WriteGroup, Count> groups {};            ///< Field groups and standalone GPR transfers in first-occurrence order.
+    std::array<std::size_t, Count> group_of {};         ///< Group index for each input operand.
+    std::size_t group_count = 0;                        ///< Number of populated entries in groups.
+    std::array<std::size_t, Count> runtime_operands {}; ///< Positions of operands that carry runtime data, in call order.
+    std::size_t runtime_count = 0;                      ///< Number of populated entries in runtime_operands.
+    bool disjoint             = true;                   ///< False if any operands write overlapping bits in the same register space.
 };
 
 /**
@@ -154,8 +176,10 @@ inline constexpr WritePlan<Count> build_write_plan(const std::array<WriteOperand
         std::size_t group = 0;
         if (operand.is_gpr || slot.group == 0)
         {
-            group                    = plan.group_count++;
-            plan.groups[group].first = i;
+            group                     = plan.group_count++;
+            plan.groups[group].first  = i;
+            plan.groups[group].shift  = operand.shift;
+            plan.groups[group].is_gpr = operand.is_gpr;
             if (!operand.is_gpr)
             {
                 slot.group = group + 1u;
@@ -175,6 +199,7 @@ inline constexpr WritePlan<Count> build_write_plan(const std::array<WriteOperand
         if (!operand.is_constant)
         {
             destination.runtime_mask |= operand.mask;
+            plan.runtime_operands[plan.runtime_count++] = i;
         }
         destination.all_constant &= operand.is_constant;
         ++destination.count;
@@ -188,6 +213,6 @@ inline constexpr WritePlan<Count> build_write_plan(const std::array<WriteOperand
  * @tparam Operations: Field-assignment and GPR-transfer types in call order.
  */
 template <typename... Operations>
-inline constexpr auto write_plan_v = build_write_plan(std::array<WriteOperandMeta, sizeof...(Operations)> {{write_operand_meta<Operations>()...}});
+inline constexpr auto write_plan_v = build_write_plan(std::array<WriteOperandMeta, sizeof...(Operations)> {{WriteOperandMetaOf<Operations>::value...}});
 
 } // namespace hal::cfg::detail

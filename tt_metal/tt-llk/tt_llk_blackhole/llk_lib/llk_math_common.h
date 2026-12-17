@@ -1,15 +1,25 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <utility>
 
 #include "ckernel_defs.h"
 #include "ckernel_include.h"
 #include "ckernel_ops.h"
-#include "cmath_common.h"
+#include "cmath_common.h" // ckernel::math globals (src_zero_flag_*) and pure helpers only
+#include "hal/cfg.h"
+#include "hal/counters/rwc.h"
+#include "hal/fpu.h"
+#include "hal/sync.h"
+#include "hal/tensix_registers.h"
+#include "hal_lib/addr_mod.h"
+#include "hal_lib/math_common.h"
+#include "hal_lib/move.h"
 
 using namespace ckernel::math;
 
@@ -17,8 +27,7 @@ using namespace ckernel::math;
  * @brief Configure the math (FPU) thread's ALU control registers for the given source data formats.
  *
  * Sets ZEROACC bank auto-detect, enables INT8 math when either source is Int8/Int32, and programs FP32 dest
- * accumulation mode. Applies HW-bug workarounds (disables debug feature bit 11) for INT8 math and for the
- * UInt16-with-FP32-dest combination.
+ * accumulation mode.
  *
  * @tparam is_fp32_dest_acc_en: Enable FP32 accumulation in the destination register.
  * @param srca_data_format: Data format of source A (DataFormat enum underlying value).
@@ -32,22 +41,23 @@ using namespace ckernel::math;
 template <bool is_fp32_dest_acc_en = false>
 inline void _llk_math_hw_configure_(const std::uint32_t srca_data_format, const std::uint32_t srcb_data_format)
 {
+    namespace cfg  = hal::cfg;
+    namespace sync = hal::sync;
+
     // SFPU_Fp32_enabled (written below) is read by SFPLOAD/SFPSTORE (MOD0_FMT_SRCB), so the SFPU must drain too.
-    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH | p_stall::WAIT_SFPU);
-
-    // ADDR_MOD_7 is invariant state: zero advance, so it behaves like a NOOP.
-    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
-    // ADDR_MOD_6 is invariant state: dest += 2, so it behaves like dst_reg++.
-    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
-
+    sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::MathIdle | sync::StallCondition::SfpuIdle>();
     // Configure ZEROACC to auto-detect destination bank (non-legacy mode).
-    cfg_reg_rmw_tensix<DEST_ACCESS_CFG_zeroacc_absolute_tile_mode_RMW>(0);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::DestAccessCfg::zeroacc_absolute_tile_mode, cfg::Sec::S0, 0>();
     std::uint32_t int8_math_enabled = is_int8_or_int32_format(srca_data_format) || is_int8_or_int32_format(srcb_data_format);
-    cfg_reg_rmw_tensix<ALU_ACC_CTRL_INT8_math_enabled_RMW>(int8_math_enabled);
-
-    cfg_reg_rmw_tensix<ALU_ACC_CTRL_Fp32_enabled_RMW>(is_fp32_dest_acc_en);
-    cfg_reg_rmw_tensix<ALU_ACC_CTRL_SFPU_Fp32_enabled_RMW>(is_fp32_dest_acc_en);
+    // Kept as three RMWs: writing Fp32_enabled and SFPU_Fp32_enabled with one RMW, alone or folded into the INT8 write,
+    // costs the math thread 6 cycles on Blackhole (sdpa_weighted_reduce MATH_ISOLATE +2.6%, measured with matched code
+    // addresses, so not code placement).
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::INT8_math_enabled, cfg::Sec::S0>(int8_math_enabled);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::Fp32_enabled, cfg::Sec::S0, is_fp32_dest_acc_en ? 1 : 0>();
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::SFPU_Fp32_enabled, cfg::Sec::S0, is_fp32_dest_acc_en ? 1 : 0>();
     LLK_ASSERT_BLOCK(llk_assert_fp32_dest_acc_en = is_fp32_dest_acc_en);
+
+    hal_lib::addr_mod::set_invariants();
 
     // Establish the no-override baseline for the SrcA/SrcB ALU format-select fields (ADDR32=0),
     // consumed by the FPU (SrcA) and SFPU (SrcB) on this thread: clear SrcA_val/override and
@@ -55,16 +65,18 @@ inline void _llk_math_hw_configure_(const std::uint32_t srca_data_format, const 
     // Dstacc override fields in the same word are owned by the pack thread (configure_pack); the two
     // writers touch disjoint bits and rely on per-byte RMWCIB atomicity, so no cross-thread mutex is
     // needed.
-    constexpr std::uint32_t src_fmt_override_mask =
-        ALU_FORMAT_SPEC_REG_SrcA_val_MASK | ALU_FORMAT_SPEC_REG_SrcA_override_MASK | ALU_FORMAT_SPEC_REG_SrcB_val_MASK | ALU_FORMAT_SPEC_REG_SrcB_override_MASK;
-    cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_ADDR32, 0, src_fmt_override_mask>(0);
+    cfg::write<cfg::Access::TensixCfgUnit>(
+        cfg::set<cfg::AluFormatSpecReg::SrcA_val, cfg::Sec::S0, 0>(),
+        cfg::set<cfg::AluFormatSpecReg::SrcA_override, cfg::Sec::S0, 0>(),
+        cfg::set<cfg::AluFormatSpecReg::SrcB_val, cfg::Sec::S0, 0>(),
+        cfg::set<cfg::AluFormatSpecReg::SrcB_override, cfg::Sec::S0, 0>());
 
     // Establish the operand-driven baseline for the Src zero-substitution flag. This is a SrcA+SrcB format
     // change, so refresh both format caches before applying (the no-arg configurator and the compute-op
     // asserts read them; refreshing here is what keeps them from ever going stale).
-    src_zero_flag_srca_fmt = srca_data_format;
-    src_zero_flag_srcb_fmt = srcb_data_format;
-    _configure_default_zero_flag_state_();
+    ckernel::math::src_zero_flag_srca_fmt = srca_data_format;
+    ckernel::math::src_zero_flag_srcb_fmt = srcb_data_format;
+    ckernel::math::_configure_default_zero_flag_state_();
 }
 
 /**
@@ -77,17 +89,20 @@ inline void _llk_math_hw_configure_(const std::uint32_t srca_data_format, const 
  */
 inline void _llk_math_reconfig_remap_(const bool remap_enable)
 {
+    namespace cfg  = hal::cfg;
+    namespace sync = hal::sync;
+
     // Need to wait for all DEST accesses to be finished before changing
     // remap_addrs and swizzle_32b bits
-    tensix_sync();
-    while (semaphore_read(semaphore::MATH_PACK) > 0)
+    sync::wait::thread_idle();
+    while (sync::semaphore::read<hal_lib::MATH_PACK_SEM>() > 0)
     {
     } // Wait for previous packs to finish before claiming all dest
 
     // Untilize mode needs dest read access with a stride of 16
-    // Following bits are needed for enabling stride of 16
-    cfg_reg_rmw_tensix<DEST_ACCESS_CFG_remap_addrs_RMW>(remap_enable);
-    cfg_reg_rmw_tensix<DEST_ACCESS_CFG_swizzle_32b_RMW>(remap_enable);
+    // remap_addrs and swizzle_32b share DEST_ACCESS_CFG byte 0: one grouped RMW.
+    cfg::write<cfg::Access::TensixCfgUnit>(
+        cfg::set<cfg::DestAccessCfg::remap_addrs, cfg::Sec::S0>(remap_enable), cfg::set<cfg::DestAccessCfg::swizzle_32b, cfg::Sec::S0>(remap_enable));
 }
 
 /**
@@ -100,7 +115,7 @@ inline void _llk_math_wait_for_dest_available_()
 {
     // These lightweight functions for sync with packer imply
     // no mode change - entire epoch is either double buffer or single buffer
-    math_dest_wait();
+    hal_lib::math_dest_wait();
 }
 
 /**
@@ -115,11 +130,11 @@ inline void _llk_math_wait_for_dest_available_()
 template <DstSync Dst, bool is_fp32_dest_acc_en>
 inline void _llk_math_dest_section_done_()
 {
-    set_math_semaphores();
+    hal_lib::set_math_semaphores();
     if constexpr (Dst == DstSync::SyncHalf)
     {
         math_sync_tile_dst_index = 0;
-        dest_section_flip();
+        hal_lib::dest_section_flip();
     }
 }
 
@@ -133,18 +148,24 @@ inline void _llk_math_dest_section_done_()
 template <DstSync Dst, bool is_fp32_dest_acc_en>
 inline void _llk_math_clear_dest_section_()
 {
+    namespace tr   = hal::tensix_registers;
+    namespace sync = hal::sync;
+
+    constexpr tr::DestWidth width = is_fp32_dest_acc_en ? tr::DestWidth::Bits32 : tr::DestWidth::Bits16;
     // Startup or the preceding commit has already drained this thread's DST writes.
     if constexpr (Dst == DstSync::SyncFull)
     {
-        TTI_ZEROACC(p_zeroacc::CLR_ALL, is_fp32_dest_acc_en, 0, ADDR_MOD_1, 0);
+        tr::Dst
+            .mark_invalid<tr::DstMarkInvalid {.scope = tr::ZeroScope::All, .index = 0, .width = width, .address_modifier = hal::AddressModifier::AddrMod1}>();
     }
     else
     {
         static_assert(Dst == DstSync::SyncHalf);
-        TT_ZEROACC(p_zeroacc::CLR_HALF, is_fp32_dest_acc_en, 0, ADDR_MOD_1, dest_offset_id % 2);
+        tr::Dst.mark_invalid(
+            tr::DstMarkInvalid {.scope = tr::ZeroScope::Half, .index = dest_offset_id % 2, .width = width, .address_modifier = hal::AddressModifier::AddrMod1});
     }
     // Do not let SFPU writes or an unpack-to-DST ready signal overtake the clear.
-    TTI_STALLWAIT(p_stall::STALL_SFPU | p_stall::STALL_SYNC, p_stall::MATH);
+    sync::wait::stall<sync::StallTarget::Sfpu | sync::StallTarget::Sync, sync::StallCondition::MathIdle>();
 }
 
 /**
@@ -159,27 +180,30 @@ inline void _llk_math_clear_dest_section_()
 template <DstSync Dst, bool is_fp32_dest_acc_en>
 inline void _llk_math_pack_sync_init_()
 {
-    tensix_sync();
-    while (semaphore_read(semaphore::MATH_PACK) > 0)
+    namespace sync = hal::sync;
+
+    sync::wait::thread_idle();
+    while (sync::semaphore::read<hal_lib::MATH_PACK_SEM>() > 0)
     {
     } // Wait for previous packs to finish before claiming all dest
     if constexpr (Dst == DstSync::SyncFull)
     {
-        TTI_SEMINIT(1, 0, p_stall::SEMAPHORE_1);
-        reset_dest_offset_id();
-        set_dest_section_base<DstStart::StartZero>();
+        sync::semaphore::init<0 /*Initial*/, 1 /*Maximum*/, hal_lib::MATH_PACK_SEM>();
+        ckernel::reset_dest_offset_id();
+        hal_lib::set_dest_section_base<DstStart::StartZero>();
     }
     else
     {
         static_assert(Dst == DstSync::SyncHalf);
-        TTI_SEMINIT(2, 0, p_stall::SEMAPHORE_1);
-        reset_dest_offset_id();
-        set_dest_section_base<DstStart::StartZero>();
+        sync::semaphore::init<0 /*Initial*/, 2 /*Maximum*/, hal_lib::MATH_PACK_SEM>();
+        ckernel::reset_dest_offset_id();
+        hal_lib::set_dest_section_base<DstStart::StartZero>();
     }
 }
 
 // Following functions do not need to program ALU_FORMAT_SPEC_REG0_SrcA/ALU_FORMAT_SPEC_REG1_SrcB
 // for blackhole since ALU format is inferred
+
 /**
  * @brief Reconfigure the math thread for a new source A data format.
  *
@@ -197,21 +221,16 @@ inline void _llk_math_reconfig_data_format_srca_(const std::uint32_t srca_data_f
     if constexpr (!skip_int8)
     {
         LLK_ASSERT(
-            is_fp32_dest_acc_en || !is_int8_or_int32_format(srca_data_format),
+            is_fp32_dest_acc_en || !(is_int8_or_int32_format(srca_data_format)),
             "Reconfiguring math to/from Int8/UInt8/Int32 formats requires FP32 Dest mode enabled");
-        // Only INT8_math_enabled is written here; it is FPU-only (the SFPU never reads it, and on Blackhole SrcB
-        // format is inferred rather than rewritten here), so draining the FPU (MATH) suffices -- no WAIT_SFPU.
-        // (Wormhole's twin uses WAIT_SFPU because there the reconfig also rewrites the SFPU-read SrcB format.)
-        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
-        std::uint32_t int8_math_enabled = is_int8_or_int32_format(srca_data_format);
-        cfg_reg_rmw_tensix<ALU_ACC_CTRL_INT8_math_enabled_RMW>(int8_math_enabled);
+        hal_lib::reconfig_int8_math_enabled(is_int8_or_int32_format(srca_data_format));
     }
 
     // Re-establish the operand-driven baseline for the new SrcA format. This reconfig is the only place the
     // SrcA format changes, so refresh its cache here -- unconditionally, even when the flag value is
     // unchanged -- which is what keeps the cache coherent for the no-arg configurator and the compute asserts.
-    src_zero_flag_srca_fmt = srca_data_format;
-    _configure_default_zero_flag_state_();
+    ckernel::math::src_zero_flag_srca_fmt = srca_data_format;
+    ckernel::math::_configure_default_zero_flag_state_();
 }
 
 /**
@@ -231,21 +250,16 @@ inline void _llk_math_reconfig_data_format_srcb_(const std::uint32_t srcb_data_f
     if constexpr (!skip_int8)
     {
         LLK_ASSERT(
-            is_fp32_dest_acc_en || !is_int8_or_int32_format(srcb_data_format),
+            is_fp32_dest_acc_en || !(is_int8_or_int32_format(srcb_data_format)),
             "Reconfiguring math to/from Int8/UInt8/Int32 formats requires FP32 Dest mode enabled");
-        // Only INT8_math_enabled is written here; it is FPU-only (the SFPU never reads it, and on Blackhole SrcB
-        // format is inferred rather than rewritten here), so draining the FPU (MATH) suffices -- no WAIT_SFPU.
-        // (Wormhole's twin uses WAIT_SFPU because there the reconfig also rewrites the SFPU-read SrcB format.)
-        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
-        std::uint32_t int8_math_enabled = is_int8_or_int32_format(srcb_data_format);
-        cfg_reg_rmw_tensix<ALU_ACC_CTRL_INT8_math_enabled_RMW>(int8_math_enabled);
+        hal_lib::reconfig_int8_math_enabled(is_int8_or_int32_format(srcb_data_format));
     }
 
     // Re-establish the operand-driven baseline for the new SrcB format. This reconfig is the only place the
     // SrcB format changes, so refresh its cache here -- unconditionally, even when the flag value is
     // unchanged -- which is what keeps the cache coherent for the no-arg configurator and the compute asserts.
-    src_zero_flag_srcb_fmt = srcb_data_format;
-    _configure_default_zero_flag_state_();
+    ckernel::math::src_zero_flag_srcb_fmt = srcb_data_format;
+    ckernel::math::_configure_default_zero_flag_state_();
 }
 
 /**
@@ -268,20 +282,15 @@ inline void _llk_math_reconfig_data_format_(const std::uint32_t srca_data_format
         LLK_ASSERT(
             is_fp32_dest_acc_en || !(is_int8_or_int32_format(srca_data_format) || is_int8_or_int32_format(srcb_data_format)),
             "Reconfiguring math to/from Int8/UInt8/Int32 formats requires FP32 Dest mode enabled");
-        // Only INT8_math_enabled is written here; it is FPU-only (the SFPU never reads it, and on Blackhole SrcB
-        // format is inferred rather than rewritten here), so draining the FPU (MATH) suffices -- no WAIT_SFPU.
-        // (Wormhole's twin uses WAIT_SFPU because there the reconfig also rewrites the SFPU-read SrcB format.)
-        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
-        std::uint32_t int8_math_enabled = is_int8_or_int32_format(srca_data_format) || is_int8_or_int32_format(srcb_data_format);
-        cfg_reg_rmw_tensix<ALU_ACC_CTRL_INT8_math_enabled_RMW>(int8_math_enabled);
+        hal_lib::reconfig_int8_math_enabled(is_int8_or_int32_format(srca_data_format) || is_int8_or_int32_format(srcb_data_format));
     }
 
     // Re-establish the operand-driven baseline for the new formats. This reconfig changes both SrcA and
     // SrcB, so refresh both caches here (unconditionally) to keep them coherent for the no-arg configurator
     // and the compute asserts.
-    src_zero_flag_srca_fmt = srca_data_format;
-    src_zero_flag_srcb_fmt = srcb_data_format;
-    _configure_default_zero_flag_state_();
+    ckernel::math::src_zero_flag_srca_fmt = srca_data_format;
+    ckernel::math::src_zero_flag_srcb_fmt = srcb_data_format;
+    ckernel::math::_configure_default_zero_flag_state_();
 }
 
 /**
@@ -291,7 +300,7 @@ inline void _llk_math_reconfig_data_format_(const std::uint32_t srca_data_format
  */
 inline std::uint32_t _llk_math_get_compute_special_value_flags_()
 {
-    return reg_read(RISCV_DEBUG_REG_FPU_STICKY_BITS);
+    return hal::fpu::MatrixUnit.special_value_flags();
 }
 
 /**
@@ -301,5 +310,5 @@ inline std::uint32_t _llk_math_get_compute_special_value_flags_()
  */
 inline void _llk_math_clear_compute_special_value_flags_()
 {
-    reg_write(RISCV_DEBUG_REG_FPU_STICKY_BITS, 0);
+    hal::fpu::MatrixUnit.clear_special_value_flags();
 }

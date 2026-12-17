@@ -5,7 +5,10 @@
 // offsets source: tt_metal/hw/inc/internal/tt-1xx/blackhole/cfg_defines.h
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <utility>
 
 #include "../utils/helpers.h"
 #include "detail/for_each.h"
@@ -23,6 +26,63 @@ inline constexpr std::uint32_t PackerCount                 = 1;
 inline constexpr std::uint32_t PackerRegisterCount         = 2;
 inline constexpr std::uint32_t TileSetMappingRegisterCount = 4;
 inline constexpr std::uint32_t TileSetMappingEntryCount    = 16;
+inline constexpr std::uint32_t TileRowSetMappingBase       = 20; ///< First Tensix CFG word of the tile row-set mappings.
+inline constexpr std::uint32_t TileFaceSetMappingBase      = 36; ///< First Tensix CFG word of the tile face-set mappings.
+
+/**
+ * @brief Two-bit set-index field of one tile set-mapping register.
+ *
+ * Row-set and face-set mappings each use four registers of sixteen 2-bit entries.
+ * Entry SetIndex of register MappingIndex sits at word Base + MappingIndex with shift 2 * SetIndex.
+ *
+ * @tparam Base: First CFG word of the mapping registers.
+ * @tparam MappingIndex: Mapping register, in [0, 3].
+ * @tparam SetIndex: Entry within the register, in [0, 15].
+ */
+template <std::uint32_t Base, std::uint32_t MappingIndex, std::uint32_t SetIndex>
+inline constexpr Field tile_set_mapping_field {RegisterScope::State, 32, Base + MappingIndex, 0, 2 * SetIndex, 2, 1, 0};
+
+/**
+ * @brief Build the field table of @ref tile_set_mapping_table.
+ *
+ * @tparam Base: First CFG word of the mapping registers.
+ * @tparam Entries: Flat entry positions, MappingIndex * TileSetMappingEntryCount + SetIndex.
+ * @return One pointer per entry, in position order.
+ */
+template <std::uint32_t Base, std::size_t... Entries>
+inline constexpr std::array<const Field*, sizeof...(Entries)> make_tile_set_mapping_table(std::index_sequence<Entries...>)
+{
+    return {{&tile_set_mapping_field<Base, Entries / TileSetMappingEntryCount, Entries % TileSetMappingEntryCount>...}};
+}
+
+/**
+ * @brief Every field of one group of tile set-mapping registers, indexed by MappingIndex * TileSetMappingEntryCount + SetIndex.
+ *
+ * Index lookups read this table instead of a chain of function templates, so
+ * including the header instantiates no lookup functions. Each entry points at a
+ * complete object, so a looked-up field stays usable as a template argument.
+ *
+ * @tparam Base: First CFG word of the mapping registers.
+ */
+template <std::uint32_t Base>
+inline constexpr auto tile_set_mapping_table =
+    make_tile_set_mapping_table<Base>(std::make_index_sequence<TileSetMappingRegisterCount * TileSetMappingEntryCount> {});
+
+/**
+ * @brief Look up one tile set-mapping field, trapping on an invalid index.
+ *
+ * @tparam Base: First CFG word of the mapping registers.
+ * @param mapping_index: Mapping register.
+ * @param set_index: Entry within the register.
+ * @return The field, or a trap for indices outside [0, 3] x [0, 15].
+ */
+template <std::uint32_t Base>
+inline constexpr const Field& tile_set_mapping_lookup(const std::uint32_t mapping_index, const std::uint32_t set_index)
+{
+    return mapping_index < TileSetMappingRegisterCount && set_index < TileSetMappingEntryCount
+               ? *tile_set_mapping_table<Base>[mapping_index * TileSetMappingEntryCount + set_index]
+               : invalid_index<const Field&>();
+}
 
 } // namespace detail
 
@@ -248,50 +308,16 @@ class TileRowSetMappingRow
 public:
     std::uint32_t mapping_index;
 
-private:
-    template <std::uint32_t MappingIndex, std::uint32_t SetIndex>
-    class Fields
-    {
-    public:
-        static_assert(MappingIndex < detail::TileSetMappingRegisterCount, "tile row-set mapping index out of range");
-        static_assert(SetIndex < detail::TileSetMappingEntryCount, "tile row-set set index out of range");
-
-        // Field {scope, word_size, base, word, shamt0, width, count, sec_bits}
-        static constexpr Field Value {RegisterScope::State, 32, 20 + MappingIndex, 0, 2 * SetIndex, 2, 1, 0}; // Two Bit Mask Set Index (2b)
-    };
-
-    template <std::uint32_t MappingIndex, std::uint32_t SetIndex = 0>
-    static constexpr const Field& select(std::uint32_t set_index)
-    {
-        if constexpr (SetIndex < detail::TileSetMappingEntryCount)
-        {
-            return set_index == SetIndex ? Fields<MappingIndex, SetIndex>::Value : select<MappingIndex, SetIndex + 1>(set_index);
-        }
-        else
-        {
-            return detail::invalid_index<const Field&>();
-        }
-    }
-
-public:
     template <std::uint32_t SetIndex>
     constexpr const Field& operator[](detail::CompileTimeIndex<SetIndex>) const
     {
         static_assert(SetIndex < detail::TileSetMappingEntryCount, "tile row-set set index out of range");
-        return mapping_index == 0   ? Fields<0 /*MappingIndex*/, SetIndex>::Value
-               : mapping_index == 1 ? Fields<1 /*MappingIndex*/, SetIndex>::Value
-               : mapping_index == 2 ? Fields<2 /*MappingIndex*/, SetIndex>::Value
-               : mapping_index == 3 ? Fields<3 /*MappingIndex*/, SetIndex>::Value
-                                    : detail::invalid_index<const Field&>();
+        return detail::tile_set_mapping_lookup<detail::TileRowSetMappingBase>(mapping_index, SetIndex);
     }
 
     constexpr const Field& operator[](std::uint32_t set_index) const
     {
-        return mapping_index == 0   ? select<0 /*MappingIndex*/>(set_index)
-               : mapping_index == 1 ? select<1 /*MappingIndex*/>(set_index)
-               : mapping_index == 2 ? select<2 /*MappingIndex*/>(set_index)
-               : mapping_index == 3 ? select<3 /*MappingIndex*/>(set_index)
-                                    : detail::invalid_index<const Field&>();
+        return detail::tile_set_mapping_lookup<detail::TileRowSetMappingBase>(mapping_index, set_index);
     }
 
     template <typename Function>
@@ -417,50 +443,16 @@ class TileFaceSetMappingRow
 public:
     std::uint32_t mapping_index;
 
-private:
-    template <std::uint32_t MappingIndex, std::uint32_t SetIndex>
-    class Fields
-    {
-    public:
-        static_assert(MappingIndex < detail::TileSetMappingRegisterCount, "tile face-set mapping index out of range");
-        static_assert(SetIndex < detail::TileSetMappingEntryCount, "tile face-set set index out of range");
-
-        // Field {scope, word_size, base, word, shamt0, width, count, sec_bits}
-        static constexpr Field Value {RegisterScope::State, 32, 36 + MappingIndex, 0, 2 * SetIndex, 2, 1, 0}; // Two Bit Face Mask Set Index (2b)
-    };
-
-    template <std::uint32_t MappingIndex, std::uint32_t SetIndex = 0>
-    static constexpr const Field& select(std::uint32_t set_index)
-    {
-        if constexpr (SetIndex < detail::TileSetMappingEntryCount)
-        {
-            return set_index == SetIndex ? Fields<MappingIndex, SetIndex>::Value : select<MappingIndex, SetIndex + 1>(set_index);
-        }
-        else
-        {
-            return detail::invalid_index<const Field&>();
-        }
-    }
-
-public:
     template <std::uint32_t SetIndex>
     constexpr const Field& operator[](detail::CompileTimeIndex<SetIndex>) const
     {
         static_assert(SetIndex < detail::TileSetMappingEntryCount, "tile face-set set index out of range");
-        return mapping_index == 0   ? Fields<0 /*MappingIndex*/, SetIndex>::Value
-               : mapping_index == 1 ? Fields<1 /*MappingIndex*/, SetIndex>::Value
-               : mapping_index == 2 ? Fields<2 /*MappingIndex*/, SetIndex>::Value
-               : mapping_index == 3 ? Fields<3 /*MappingIndex*/, SetIndex>::Value
-                                    : detail::invalid_index<const Field&>();
+        return detail::tile_set_mapping_lookup<detail::TileFaceSetMappingBase>(mapping_index, SetIndex);
     }
 
     constexpr const Field& operator[](std::uint32_t set_index) const
     {
-        return mapping_index == 0   ? select<0 /*MappingIndex*/>(set_index)
-               : mapping_index == 1 ? select<1 /*MappingIndex*/>(set_index)
-               : mapping_index == 2 ? select<2 /*MappingIndex*/>(set_index)
-               : mapping_index == 3 ? select<3 /*MappingIndex*/>(set_index)
-                                    : detail::invalid_index<const Field&>();
+        return detail::tile_set_mapping_lookup<detail::TileFaceSetMappingBase>(mapping_index, set_index);
     }
 
     template <typename Function>

@@ -280,7 +280,8 @@ inline __attribute__((always_inline)) void write()
  * With Access::TensixCfgUnit, state-CFG groups use TTI instructions for bytes
  * containing only compile-time values and TT instructions for bytes containing runtime values.
  * Thread-CFG groups use TTI instructions only when all assignments are compile-time constants.
- * Use separate calls when hardware programming order matters.
+ * Overlapping destination bits or GPR spans fail compilation. Use separate calls
+ * when hardware programming order matters.
  *
  * @note Combining assignments saves instructions only when they share a register
  *       word; assignments to different words gain nothing from sharing one call.
@@ -305,7 +306,28 @@ template <
     std::enable_if_t<detail::is_write_operation_v<First> && (detail::is_write_operation_v<Rest> && ...), int> = 0>
 inline __attribute__((always_inline)) void write(const First& first, const Rest&... rest)
 {
-    detail::write_operations<A>(first, rest...);
+    // Validate and plan here rather than in a helper: each batch-level function is named after every operand type.
+    constexpr auto& plan = detail::write_plan_v<First, Rest...>;
+    if constexpr (detail::is_field_assignment_v<First> && (detail::is_field_assignment_v<Rest> && ...))
+    {
+        static_assert(A == Access::MMIO || A == Access::TensixCfgUnit, "field-assignment CFG writes require Access::MMIO or Access::TensixCfgUnit");
+        static_assert(plan.disjoint, "overlapping CFG field assignments in one physical word");
+    }
+    else
+    {
+        static_assert(A == Access::TensixCfgUnit, "heterogeneous cfg::write supports Access::TensixCfgUnit only");
+        static_assert(plan.disjoint, "overlapping field assignments or GPR destination spans in cfg::write");
+    }
+
+    volatile std::uint32_t* tt_reg_ptr cfg = nullptr;
+    if constexpr (A == Access::MMIO)
+    {
+        static_assert(
+            (First::scope == RegisterScope::State) && ((Rest::scope == RegisterScope::State) && ...), "Access::MMIO cannot write thread CFG assignments");
+        cfg = detail::state_cfg_bank();
+    }
+    detail::write_planned_operations<A, plan>(
+        cfg, std::make_index_sequence<plan.runtime_count> {}, std::make_index_sequence<plan.group_count> {}, first, rest...);
 }
 
 /**
@@ -416,9 +438,7 @@ constexpr bool is_evenly_spaced(const std::array<std::uint32_t, N>& words)
  * }
  * @endcode
  *
- * When the context is a runtime value and the per-context registers are evenly spaced copies of one register, use
- * @ref write_indexed instead of the branch: it stores without branching, which keeps the address computation out
- * of tile loops.
+ * @ref write_indexed is the same branch for a runtime context, written once for evenly spaced copies of one register.
  *
  * @note The bank follows ckernel::cfg_state_id when @ref state_bank is called; take it again after changing the state ID.
  */
@@ -456,17 +476,16 @@ public:
      * bank.write_indexed<Sec::S0, Unpacker[0].Cntx[0].Base, Unpacker[0].Cntx[1].Base>(unp_cfg_context, address);
      * @endcode
      *
-     * It issues one store, at the first field's word plus index times the spacing between the fields, with no branch.
-     * Production writes these registers the same way (`cfg[context == 0 ? reg0 : reg1] = value`). Inside a tile
-     * loop this keeps the bank lookup and the address computation out of the loop, which a branch between two
-     * @ref write calls does not: the branch costs code size in every kernel that inlines the loop.
+     * It branches on index to a constant-address store per field, as production does
+     * (`if (context == 0) cfg[reg0] = value; else cfg[reg1] = value;`). In a tile loop that alternates the context,
+     * GCC then splits the loop into one straight-line copy per context; a branchless indexed store keeps the loop
+     * whole and adds RISC instructions and taken branches on every tile (+6 cycles a tile in unpack tilize).
      *
      * When to use which form:
      * - The field is known at compile time: @ref write.
      * - One of a few fields is chosen at run time and they are evenly spaced copies of one register (per-context
      *   base addresses): write_indexed.
-     * - The candidates are not evenly spaced or not the same shape: branch between @ref write calls. That case
-     *   fails to compile here rather than silently writing the wrong word.
+     * - The candidates are not evenly spaced or not the same shape: branch between @ref write calls.
      * - A compile-time index: @ref write with that field; write_indexed would only add the runtime check.
      *
      * @tparam S: Register section, the same for every field; must be within each field's count.
@@ -488,19 +507,13 @@ public:
         constexpr std::array<std::uint32_t, count> words {Fields.addr32(S)...};
         constexpr std::array<std::uint32_t, count> shifts {Fields.shamt(S)...};
         constexpr std::array<std::uint32_t, count> widths {Fields.width...};
-        constexpr std::array<std::uint32_t, count> masks {Fields.mask(S)...};
         static_assert(detail::all_equal(shifts) && detail::all_equal(widths), "write_indexed fields must have the same width and bit position");
         static_assert(detail::is_evenly_spaced(words), "write_indexed fields must be evenly spaced, increasing words; branch between write calls otherwise");
 
-        constexpr std::uint32_t stride = words[1] - words[0];
         LLK_ASSERT(index < count, "write_indexed index out of range");
         LLK_ASSERT(value <= detail::max_field_value(widths[0]), "value exceeds field width");
 
-        // Offset the bank as an integer, then store at the first field's constant word: GCC can then keep the bank and
-        // offset computation out of a caller's loop, which an indexed pointer store (words_[words[0] + index * stride]) prevents.
-        volatile std::uint32_t tt_reg_ptr* selected =
-            reinterpret_cast<volatile std::uint32_t tt_reg_ptr*>(reinterpret_cast<std::uintptr_t>(words_) + index * stride * sizeof(std::uint32_t));
-        detail::write_word<Access::MMIO, RegisterScope::State, words[0], shifts[0], masks[0]>(value, selected);
+        write_selected<S, 0, Fields...>(index, value);
     }
 
     /**
@@ -518,6 +531,24 @@ public:
     }
 
 private:
+    // The last field takes every index the earlier ones did not match: write_indexed checks index < count.
+    template <Sec S, std::uint32_t Index, const Field& F, const Field&... Rest>
+    inline __attribute__((always_inline)) void write_selected(const std::uint32_t index, const std::uint32_t value) const
+    {
+        if constexpr (sizeof...(Rest) == 0)
+        {
+            write<F, S>(value);
+        }
+        else if (index == Index)
+        {
+            write<F, S>(value);
+        }
+        else
+        {
+            write_selected<S, Index + 1, Rest...>(index, value);
+        }
+    }
+
     explicit StateBank(volatile std::uint32_t tt_reg_ptr* words) : words_(words)
     {
     }
