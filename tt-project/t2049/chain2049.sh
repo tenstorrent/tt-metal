@@ -30,7 +30,7 @@ chmod +x $D/blx04-submit.sh $D/job2049.sh
 rm -f $Q/chain-$STAGE.done
 echo $$ > $Q/chain-$STAGE.pid
 CHAIN_STATE=$Q/$STAGE.state
-for t in 1 2 3 4; do
+for t in $(seq 1 ${T2049_MAX_JOBS:-4}); do  # T2049_MAX_JOBS=1: a job cut short is not followed by another (the coordinator caps the device jobs)
   [ -e $Q/out-$STAGE/done-$STAGE ] && break
   SPEC=$D/job-$STAGE-$t.spec
   printf '%s\n' "ID=flashsmall-t2049-$STAGE-$t" TASK=t2049 "CONFIG=flashsmall-t2049-$STAGE-$t" TIMEOUT=600 WORKDIR=$Q \
