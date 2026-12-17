@@ -233,6 +233,10 @@ class Pack:
             else:
                 values = truncated
         if l1_format in INT_FORMAT_RANGE:
+            if l1_format is DataFormat.UInt8 and not values.is_floating_point():
+                # Packing a signed integer to UInt8 drops the sign and keeps
+                # the magnitude, so -5 lands as 5, not 0.
+                values = values.to(torch.int64).abs()
             # The packer saturates a narrowing integer, where the L1 codec's
             # cast would wrap: an Int32 Dest of 1000 lands as 255 in UInt8.
             values = saturate_to_integer(values, values.dtype, l1_format)
