@@ -2720,6 +2720,23 @@ def run_eltwise_unary_sfpu_quasar(
             res_tensor.to(torch.float32)[tail][kept] > 0
         ), "softplus flushed the negative tail to 0"
 
+    if (
+        mathop == MathOperation.Softplus
+        and softplus_params is not None
+        and formats.output_format == DataFormat.Float32
+    ):
+        # torch keeps subnormal goldens that the kernel flushes to 0: budget the normal ones.
+        want = golden_tensor.flatten().to(torch.float32)
+        normal = want.abs() >= torch.finfo(torch.float32).tiny
+        worst = int(
+            ulp_distance(
+                want[normal], res_tensor.flatten().to(torch.float32)[normal]
+            ).max()
+        )
+        assert (
+            worst <= SOFTPLUS_FP32_MAX_ULP
+        ), f"fp32 softplus with beta, threshold {softplus_params} is {worst} ULP from the golden (budget {SOFTPLUS_FP32_MAX_ULP})"
+
 
 def _untouched_by_iterations(numel: int, sfpu_iterations: int) -> torch.Tensor:
     """Elements that *sfpu_iterations* SFPU steps per face leave alone. Step t covers face rows
@@ -3952,7 +3969,7 @@ def _reshuffle_mask_buffer(mask: List[int]) -> torch.Tensor:
 )
 def test_reshuffle_rows_quasar(reshuffle_variant_mask):
     """Accumulators must match exactly and input tiles must come back unchanged."""
-    (format_variant, mask_name) = reshuffle_variant_mask[0]
+    format_variant, mask_name = reshuffle_variant_mask[0]
     formats = format_variant.formats
     dest_acc = format_variant.dest_acc
     mask = RESHUFFLE_MASKS[mask_name]
