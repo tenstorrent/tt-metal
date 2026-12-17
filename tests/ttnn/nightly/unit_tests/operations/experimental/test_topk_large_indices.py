@@ -270,8 +270,8 @@ TOPK_LARGE_INDICES_PERF_MARGIN = 0.01
 # regressions and unexpected speedups that should trigger baseline review.
 TOPK_LARGE_INDICES_PRODUCTION_PERF_CONFIGS = [
     # (case_id, num_rows, allocated_length, valid_length, k, metadata_length, expected_duration_ns)
-    ("glm_indexer", 160, 524288, None, 2048, False, 2_311_000),
-    ("prefill", 640, 51200, None, 1536, False, 896_000),
+    ("glm_indexer", 160, 524288, None, 2048, False, 2_277_000),
+    ("prefill", 640, 51200, None, 1536, False, 886_000),
     # bounded_cache rows are split across a core pair; joining the two halves fused (#63408) takes ~1.1 us
     # off both bounded_cache cases (p150b, median of 15: 111.5 -> 110.4 us and 112.9 -> 111.7 us).
     # The topk_xl SFPU cleanup brought them to ~109.0 us and ~110.1 us.
