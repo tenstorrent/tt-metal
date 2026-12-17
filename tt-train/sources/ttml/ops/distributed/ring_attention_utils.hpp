@@ -12,10 +12,6 @@
 
 namespace ttml::ops::distributed {
 
-// Expands a (B, H, S, 1) FP32 logsumexp tensor into the (B, H, S, 32) intermediates layout
-// sdpa_fw writes: lse in every column.
-ttnn::Tensor lse_to_intermediates_layout(const ttnn::Tensor& lse);
-
 ttnn::Tensor make_intermediates(const ttnn::Tensor& query, uint32_t seq_len);
 
 // Intermediates whose logsumexp is -inf: merged as a step that contributes nothing, since exp(-inf) = 0.
@@ -40,10 +36,11 @@ SeqHalves ring_shift_halves(
  * Online-softmax merge of one ring step's partial attention result.
  *
  * @param output_accum (B, H, S, D) FP32 accumulator, replaced by the merged result
- * @param running_lse (B, H, S, 1) FP32 running logsumexp (-inf = nothing merged yet), replaced by the merged one
+ * @param running_lse (B, H, S, 32) FP32 running logsumexp in every column, the intermediates layout sdpa_fw writes and
+ *             sdpa_bw reads (-inf = nothing merged yet), replaced by the merged one
  * @param step_output (B, H, S, D) this step's normalized attention output, BFLOAT16. Must be finite in
  *             every row, including rows whose lse is -inf (they are weighted by 0, and 0 * inf = NaN)
- * @param step_intermediates (B, H, S, 32) FP32 SDPA intermediates, logsumexp in column 0
+ * @param step_intermediates (B, H, S, 32) FP32 SDPA intermediates, logsumexp in every column
  *             (-inf = the step contributes nothing)
  *
  * Either lse may be -inf in a row, but not both: logaddexp(-inf, -inf) is -inf, so the step weight

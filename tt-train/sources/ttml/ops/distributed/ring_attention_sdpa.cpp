@@ -45,7 +45,7 @@ struct RingTensors {
     autograd::TensorPtr out;
 };
 
-// FP32 running output and logsumexp.
+// FP32 running output, and running logsumexp in the (B, H, S, 32) intermediates layout.
 struct ForwardAccum {
     ttnn::Tensor output;
     ttnn::Tensor lse;
@@ -77,9 +77,7 @@ ForwardAccum forward_step0(
         /*step=*/0U,
         mask_type,
         kRingFwDirection);
-    return {
-        .output = ttnn::typecast(output, kFp32),
-        .lse = slice_seq(intermediates, 0U, query.logical_shape()[2], /*width=*/1U)};
+    return {.output = ttnn::typecast(output, kFp32), .lse = slice_seq(intermediates, 0U, query.logical_shape()[2])};
 }
 
 // Step 0 runs over the full local sequence, so it writes every grad row on every device.
@@ -194,9 +192,8 @@ void contiguous_backward(const ContiguousSaved& saved) {
     // u = rowsum(dO * O_global) is the global softmax-backward correction. Per-chunk contributions then sum to the
     // exact dQ/dK/dV. Feeding per-chunk O/lse here would bias dQ/dK (per-chunk u instead of global) — only dV would
     // come out right.
-    const ttnn::Tensor global_intermediates = lse_to_intermediates_layout(saved.lse);
-    const RingGrads accum = contiguous_backward_ring_steps(saved, global_intermediates);
-    const RingGrads step0 = ring_backward_step0(saved.tensors, global_intermediates, saved.ring, saved.mask_type);
+    const RingGrads accum = contiguous_backward_ring_steps(saved, saved.lse);
+    const RingGrads step0 = ring_backward_step0(saved.tensors, saved.lse, saved.ring, saved.mask_type);
     apply_ring_grads(saved.tensors, accum, step0);
 }
 
@@ -271,7 +268,7 @@ autograd::TensorPtr ring_attention_sdpa_contiguous(
     return out;
 }
 
-// FP32 running output and logsumexp of each sequence half.
+// FP32 running output and (B, H, S, 32) running logsumexp of each sequence half.
 struct ZigZagForwardAccum {
     SeqHalves output;
     SeqHalves lse;
@@ -509,7 +506,7 @@ void accumulate_zigzag_grads(const ZigZagGradBuffers& buffers, ZigZagGradAccum& 
 
 void zigzag_backward(const ZigZagSaved& saved) {
     using ttnn_fixed::distributed::RingShiftDirection;
-    const ttnn::Tensor global_intermediates = lse_to_intermediates_layout(concat_seq(saved.lse));
+    const ttnn::Tensor global_intermediates = concat_seq(saved.lse);
     const ZigZagBackwardInputs in{
         .query = split_seq(saved.tensors.query->get_value()),
         .attn_output = split_seq(saved.tensors.out->get_value()),
