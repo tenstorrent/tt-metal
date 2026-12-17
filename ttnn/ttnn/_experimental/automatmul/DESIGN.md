@@ -8042,6 +8042,13 @@ one-column core grows with the tiles it reads from one bank per block (Nt = 32: 
 Nt = 44: in two). That points at the GDDR side: row activations serialised in one bank, invisible to the channel-rate
 DRAM term. Pricing it needs the controller's address map (the Rambus GDDR6 controller documents), not done. The picks
 stay res-first, and the price is unchanged.
+**Open (2026-12-18; a separate agent builds the GDDR bank-level model, which affects every DRAM price):** the 4 x 8 gap
+(2-20 % below the picks, all cells already <= tt) and the bank / row-serialisation hypothesis. Evidence, per sweep row:
+the most tiles a core reads from one bank within a K block (the interleaved page (e Kt + k) Nt + n sits in bank page mod
+8; scratchpad spm/res/bank_per_block.txt). Kolibri (Nt 32: a column in one bank), res 1, Galaxy, pcn 1: 2 / 5 / 10 / 16
+tiles a bank -> 39.5 / 43.1 / 63.2 / 71.9 us; pcn 4 -> 35.3 / 36.2 / 44.9 / 52.8. gemma4 decode (Nt 44: a column over
+two banks), pcn 1 / 2 / 4 at 2 tiles a bank: 102.3 / 96.0 / 93.5 us; at 6: 122.5 / 122.6 / 97.9. QB2 orders the same.
+Zones and sweeps: exabox out_290861 (prof_<label>, zcap.jsonl, sweep.jsonl) and out_290514 (sweep.jsonl).
 
 *tt-metal hang (SPM2, exabox 289366):* ttnn.sparse_matmul with indices and a's outer batches > 1 (e.g. a [1, 2, 32, K],
 3 ids) hangs: its in0 sender multicasts batchA x k batches, its compute loops num_active = k (sparse factory
