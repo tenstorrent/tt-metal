@@ -1143,8 +1143,9 @@ KvChains build_kv_chains(
     return result;
 }
 
-// The sequence lengths and the counts that follow from them. create_descriptor and a runtime_seq_len cache hit
-// (SDPARuntimeSeqLenFactory::override_runtime_arguments) both compute them here.
+// The sequence lengths and the counts that follow from them. create_descriptor and a
+// runtime_seq_len cache hit (SDPARuntimeSeqLenFactory::override_runtime_arguments) both compute
+// them here.
 struct SdpaSeqDims {
     uint32_t padded_Sq = 0;     // rows, Sq rounded up to the Q chunk
     uint32_t padded_Sk = 0;     // rows, Sk rounded up to the K chunk
@@ -1312,8 +1313,8 @@ SdpaQSplit sdpa_q_split(const SdpaQScheduleInputs& in) {
     return s;
 }
 
-// The split of the Q chunks over the cores and the K/V chains between them. It extends the Q split, which the program
-// hash also uses.
+// The split of the Q chunks over the cores and the K/V chains between them. It extends the Q
+// split, which the program hash also uses.
 struct SdpaQSchedule : SdpaQSplit {
     uint32_t first_extra_core = 0;
     uint32_t kv_retain = 0;
@@ -1514,14 +1515,14 @@ void sdpa_core_args(
     writer(static_cast<uint32_t>(a.flexible_chunked ? 1 : 0));  // 2
     writer(a.chunked_q_chunk_offset);                           // 3: phase_1
     writer(a.write_offset);                                     // 4
-    writer(0u);                                                 // 5: phase_2 chunk_start (unused, num_phases==1)
-    writer(0u);                                                 // 6: phase_2 write_offset (unused, num_phases==1)
+    writer(0u);                                                 // 5: phase_2 chunk_start (unused)
+    writer(0u);                                                 // 6: phase_2 write_offset (unused)
     writer(global_q_start);                                     // 7
     writer(global_q_count);                                     // 8
-    writer(a.cu_window);                                        // 9: windowed mask src (nullptr if unused)
+    writer(a.cu_window);                                        // 9: windowed mask src, or nullptr
     writer(a.cu_window_seqlens_eles);                           // 10: window count + 1
-    writer(a.windowed_q_token_offset);                          // 11: global origin of this Q shard (scalar)
-    writer(a.windowed_q_offset);                                // 12: same, per-device (nullptr => use 11)
+    writer(a.windowed_q_token_offset);                          // 11: global origin of this Q shard
+    writer(a.windowed_q_offset);                                // 12: same, per device, or nullptr
     // Causal chain tail, parsed by the writer at 13..15.
     if (s.kv_chain_mode >= 2) {
         writer(static_cast<uint32_t>(chain.participates));
@@ -1532,7 +1533,7 @@ void sdpa_core_args(
     compute(a.num_phases);                                       // 0
     compute(static_cast<uint32_t>(a.flexible_chunked ? 1 : 0));  // 1
     compute(a.chunked_q_chunk_offset);                           // 2: phase_1
-    compute(0u);                                                 // 3: phase_2 chunked offset (unused, num_phases==1)
+    compute(0u);                                                 // 3: phase_2 chunk offset (unused)
     compute(global_q_start);                                     // 4
     compute(global_q_count);                                     // 5
 }
