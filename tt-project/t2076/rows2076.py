@@ -5,6 +5,9 @@
 Arms: control (dense, c0-f00..f05), coarse (c0-f00..f01 on the coarse grid, c1-f00..f03 on the full grid), audio4
 (candidate: sound rows held in the coarse forwards, c1-f00..f03 only). xa = [510 voice rows | 810 target rows] x 32,
 va = 810 x 32; one target row = 12.5 ms. Convention: next x = x + (sigma_i - sigma_i+1) * v; x0 estimate = x + sigma_i * v.
+
+WRONG word rows: the 810 target rows are [left 405 | right 405], 25 ms a row, not 810 frames of 12.5 ms. The word columns
+this script prints are void; words2076.py has the right mapping. The all-rows, input and hand-off reads stand.
 """
 import hashlib
 import json

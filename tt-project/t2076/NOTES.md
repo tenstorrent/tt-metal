@@ -1,82 +1,60 @@
 # t2076 notes (C2S coarse-only speech against dense, HyperFlow-Flash, hedgehog seed 42)
 
-State at 13:15 PST 12-17 (run 8448, after the 3rd compaction).
+## Final state, 14:20 PST 12-17 (run 8463): all steps done, nothing running
+- FIRST note sent about 13:10 PST (saved files of job 432). ROWS note sent 14:11 PST (per-forward table, cause, candidate).
+- Device: one blx04 broker job, 451 (13:56:26-13:59:27 PST, exit 0, about 181 s; arms control, coarse, audio4; traced).
+  Box hours recorded (`tt-project/harness/bin/fasth3-box-hours`), obligation o1132 progress recorded (not a receipt: the
+  order belongs to the C2S code task #2069). No code of this task goes to ltx-rt (`no_push`).
+- All rows are signal reads, one seed, not a listen. A recognizer's text judges no word. C2S stays off by default.
 
-## Done
-- FIRST note sent about 13:10 PST (signal reads of job 432's saved wavs; a recognizer's text judges no word).
-  - coarse against dense wav (mid): correlation 0.265; differ from the first audio frames; agree late (0.97 at 9.0-9.5 s).
-  - "make": dense voiced 6.36-6.50 s (260-270 Hz, -13..-7 dBFS); coarse -49..-57 dBFS there, no pitch.
-  - "instantly" 7.26-7.94 s: both arms near identical, so that defect is dense's own.
-  - "carrots": correction for ROWS: dense also has weak noise before the vowel (0.10 s; coarse 0.14 s, word starts 0.12 s earlier).
-  - R128 -9.2 LUFS dense / -9.0 coarse; floor dense(task 1870) against dense(job 432): corr 1.0000, 8% gain.
-- Listening copies and pictures: /home/smarton/fasth3/private/t2076-c2s-speech/ (SHA256SUMS).
-- Saved reads: /home/smarton/fasth3/data/t2076/saved/.
-- Found from task 1870's meta: audio sigmas [1.0, 0.934, 0.728, 0.3415, 0.1354, 0.0451, 0]; video [1.0, 0.9827, 0.9146, 0.6748, 0.3852, 0.1591, 0].
-  The 2 coarse forwards take the audio to sigma 0.728 (27% of its way) while the video is at 0.915. Coarse video sigmas [1.0, 0.9742, 0.8772].
+## Layout of the sound rows (found late; corrects the earlier word rows)
+- 1320 sound rows = voice reference [left 255 | right 255] + target [left 405 | right 405], channel-major stereo
+  (packing_ref2va.py `_fill_audio_positions`, packing.py `unpack_audio_tokens`). One row = 25 ms; row k of each half =
+  clip time k x 0.025 s.
+- WRONG before: rows2076.py took the 810 target rows as 810 frames of 12.5 ms (make 504-526, carrots 526-554,
+  instantly 581-635: those are the right channel at 2.5-5.75 s). Its word columns are void; its all-rows, input and
+  hand-off reads stand (analyze2076.py reads the waveform in 12.5 ms frames, which is right).
+  words2076.py has the right mapping: rows(t0, t1) = [a:b] + [405+a:405+b], a = t0/0.025.
+  Words: make 6.30-6.58 s, carrots 6.58-6.93 s, instantly 7.26-7.94 s; first speaker 0-4.0 s; rabbit line 4.2-8.65 s.
 
-## Next step
-1. Write drive2076.py (my copy of drive2069.py as module + the dump hooks of drive1870.py), job2076.sh, blx04-submit.sh, env2076.yaml, chain2076.sh.
-2. `ttp note "scale: ..."`, device-lint, `ttp detach chain2076 --idle-ok "waits on the blx04 broker" -- bash tt-project/t2076/chain2076.sh`.
-3. rows2076.py: reads (a)-(e) on /home/smarton/fasth3/data/t2076/out/dump1/dump/<arm>/, floor = task 1870's dump (/home/smarton/fasth3/data/flash-fl-voice-packet/v6/dump).
-4. `ttp note "ROWS: ..."`, box-hours, obligation receipt o1132, result.json (cells: saved-files, inputs-forward1, per-forward-distance, earliest-divergence, cause).
+## Results (coarse against dense, same start noise; floor of two dense renders = 0)
+- Validity: job 451's control and coarse wavs are byte-identical to job 432's; noise hashes equal; metas errors 0.
+- (a) forward-1 sound inputs bit-identical across arms (start audio, audio input, prompt embeds, voice rows, timestep).
+- (e) the return to the full grid leaves the sound rows untouched (max diff 0.0); full-stage layout equals control.
+- Per forward: sound level | v rel all / 0-4 s / make / carrots / instantly | x0 corr make / carrots / instantly
+  1 | 1.000 | 0.20 / 0.22 / 0.14 / 0.15 / 0.18 | 0.96 0.96 0.97
+  2 | 0.934 | 0.52 / 0.75 / 0.14 / 0.21 / 0.21 | 0.97 0.96 0.95
+  3 | 0.729 | 0.74 / 0.94 / 0.95 / 0.77 / 0.49 | -0.01 0.58 0.82
+  4 | 0.342 | 0.69 / 0.80 / 0.95 / 0.80 / 0.52 | 0.07 0.51 0.84
+  5 | 0.136 | 0.73 / 0.86 / 0.95 / 0.83 / 0.59 | 0.10 0.55 0.85
+  6 | 0.045 | 0.75 / 0.91 / 0.97 / 0.84 / 0.61 | 0.11 0.56 0.85
+- Earliest divergence: forward 1 (first coarse forward, 20% of the velocity, even over the clip). The first speaker's
+  line (0-4 s) parts in forward 2. The rabbit's "make" and "carrots" part in forward 3, the first full-size forward.
+- Width pin of the right-channel rows (36.158 dense, 35.654 coarse) excluded: forward 1 v rel left rows 0.2000, right
+  rows 0.2000; forward 2 0.5150 against 0.5157.
+- Forward 3: picture input differs 5.0% (corr 0.999, even over time), sound input over "make" 4.3%; dense puts the
+  "make" syllable there in that forward, coarse keeps the pause. Not separated: picture after the return or changed sound.
+- Cause: the sound rows are stepped in the two coarse forwards (level 1.0 to 0.729, 27% of the way) while attending to
+  the coarse picture; nothing on the audio side is different or touched.
+- Candidate audio4 (my driver's hook only): sound rows held in the 2 coarse forwards, stepped in the 4 full forwards on a
+  4-forward grid (1.0, 0.8654, 0.4362, 0.1020). Wav reads: make -12.8 dBFS voiced, f0 257 Hz (coarse -29.8 dBFS
+  unvoiced; control -12.5 dBFS, 258 Hz). Final latent corr with dense: make 0.48 (coarse 0.11), carrots 0.82 (0.56),
+  instantly 0.94 (0.85), all 0.59 (0.56). Limits: a different render; last 2 s 0.72 where coarse has 0.96; the sound
+  gets 4 forwards; picture Y-PSNR against coarse 24-48 dB; needs the owner's agent's listen and seeds 43-44.
+- Baseline defects: dense's own speech is poor ("instantly" the same in all arms), peak 1.000 in all three wavs, sign
+  text garbled in all three arms.
 
-## State at 13:27 PST 12-17 (5th compaction)
-Done: FIRST note sent about 13:10 PST (saved-file reads, baseline block). Device kit written and checked (bash -n, killscan,
-CPU import of the driver against tree 2e7c94ca15d4): drive2076.py (per-forward dumps, files `cN-fNN-{x,xa,v,va}.npy`,
-`cN-start-audio.npy`, `cN-final-audio.npy`, `cN-layout-*.npy`, `dump/<arm>/meta.json` with level_calls; arms control, coarse and
-the candidate arm audio4 = sound rows held in the coarse forwards and stepped only in the 4 full forwards on the 4-forward audio
-grid), job2076.sh (phases dump1 traced / dump0 untraced), blx04-submit.sh (template copy), env2076.yaml, chain2076.sh.
-Lint: call it with host `g15blx04` (not `blx04`: that name does not resolve here); the submit script does it itself.
-Not yet done: launch `ttp detach chain2076 --idle-ok "waits on the blx04 broker" -- bash tt-project/t2076/chain2076.sh`;
-output at /home/smarton/fasth3/data/t2076/out/dump1/ ({arm}-s42.{json,mp4,wav}, dump/<arm>/); done marker
-/home/smarton/fasth3/data/t2076/chain2076.done.
-Next: rows2076.py (reads a-e: forward-1 inputs across arms; per-forward distance of va/xa, overall and over word frames
-make 504-526, carrots 526-554, instantly 581-635; floor = control dump vs task 1870's dump
-/home/smarton/fasth3/data/flash-fl-voice-packet/v6/dump/; picture side levels/positions; c0-final-audio vs c1-start-audio),
-then `ttp note "ROWS: ..."`, box-hours, obligation receipt o1132, result.json (cells saved-files, inputs-forward1,
-per-forward-distance, earliest-divergence, cause; no_push; C2S stays off by default, no default-on follow-up).
-Hypothesis to prove: audio sigmas (shift 3) run ahead of video's (shift 12): after the 2 coarse forwards audio is at 0.728,
-video at 0.915 dense / 0.877 coarse; coarse forward 2 video level 0.9742 vs dense 0.9827.
-Correction for ROWS: "carrots" in dense also has weak noise before the vowel (0.10 s; coarse 0.14 s and 0.12 s earlier).
+## Files
+- Job output: /home/smarton/fasth3/data/t2076/out/dump1/ ({control,coarse,audio4}-s42.{json,mp4,wav}, dump/<arm>/).
+- Saved reads: /home/smarton/fasth3/data/t2076/saved/ (words2076.txt and .json = the corrected word reads; rows2076.txt
+  starts with a NOTE that its word columns are wrong; wav2076.txt; dump1.sha256).
+- Listening copies and pictures: /home/smarton/fasth3/private/t2076-c2s-speech/ (SHA256SUMS, 24 files).
+- Scripts here: drive2076.py, job2076.sh, chain2076.sh, blx04-submit.sh, env2076.yaml (device job); post2076.sh,
+  rows2076.py, wav2076.py (post-job reads); words2076.py (corrected word reads), deep2076.py (time profile, positions,
+  3-arm spectrogram, frames), pin2076.py (which rows carry the width pin); first2076.py, analyze2076.py, asr2076.py,
+  remote2076.sh (saved-file reads of step 1).
 
-## State at 13:34 PST 12-17: the dump job's chain is launched, waits its turn on the blx04 broker
-- Chain: `ttp detach chain2076` from run 8448 (rc file tt-project/state/runs/8448/chain2076.rc, log
-  /home/smarton/fasth3/data/t2076/chain2076.log, done marker /home/smarton/fasth3/data/t2076/chain2076.done). At 13:31 PST the
-  lint let task 2069's chain go first (its rows are promised 14:15, ours 14:30); the chain retries its submit every 30 s.
-  Job: `job2076.sh dump1 570` (arms control, coarse, audio4; traced), TIMEOUT 600, preemptable. Exit 7 = sent again (max 4).
-- After the chain ends: `bash tt-project/t2076/post2076.sh` (CPU, about 1 min; also set as on_pass_cmd) writes
-  /home/smarton/fasth3/data/t2076/saved/{rows2076.txt,rows2076.json,rows2076.log,wav2076.txt,dump1.sha256,
-  v-rel-per-frame-coarse-control.npy}, listening copies `dump1-<arm>-{full,5.8-8.2s}.wav` in
-  /home/smarton/fasth3/private/t2076-c2s-speech/ and regenerates its SHA256SUMS. Both scripts dry-ran clean on saved files.
-- Then judge and write: (1) each meta's errors (rows2076.txt, "metas" block); if the traced dump has errors or no forward files,
-  rerun with `T2076_CONFIGS=dump0 ttp detach chain2076b --idle-ok "waits on the blx04 broker" -- bash tt-project/t2076/chain2076.sh`
-  (check first that chain2076.sh's state/pid files allow a second launch) and `post2076.sh dump0`; (2) wav2076.txt: this job's
-  control and coarse wavs against job 432's (same sha256 or corr about 1; rows' `noise_matches_v6` in
-  out/dump1/<arm>-s42.json); (3) the table (b, c), the earliest forward over 3x the floor, (a) inputs, (e) the hand-off,
-  the "x0 to final" block; (4) audio4: valid only if its call 1 level_calls show the 4-forward audio grid from t=0 and its
-  start noise was held (rows2076.txt says); judge it on its own signal reads (wav2076.txt: level, voiced share in the
-  windows, the 6.2-7.0 s grid), one seed, a recognizer may only locate words (asr2076.py), never judge them.
-- Then: `ttp note "ROWS: ..."` (per-forward table, earliest divergence, cause, candidate fix, wav and dump paths with
-  hashes, the carrots-onset correction, one seed, signal reads not a listen, C2S stays off by default);
-  `bin/fasth3-box-hours add blx04 2076 <device seconds from the chain log> "per-forward sound dump, 3 arms"`;
-  `ttp obligation receipt o1132 "<evidence>"`; `tp-commit --check`; result.json (cells saved-files, inputs-forward1,
-  per-forward-distance, earliest-divergence, cause; `message` = the chat deliverable; no_push "drivers, dumps and notes only";
-  follow-up: the candidate fix for the C2S code task #2069; no default-on follow-up).
-
-## Findings that need no device (for the ROWS note)
-- Dense dump of task 1870 (same noise): corr of the x0 estimate after forward i with the final sound latent:
-  make 0.55 0.83 0.95 1.00 1.00 1.00; carrots 0.33 0.63 0.94 1.00 1.00 1.00; instantly 0.51 0.73 0.93 0.99 1.00 1.00;
-  all 810 frames 0.49 0.70 0.94 1.00 1.00 1.00. So the words are laid out in forwards 1-3 (audio sigma 1.0, 0.934, 0.728);
-  forwards 4-6 only refine. Audio sigmas from the data: 1.0000 0.9343 0.7285 0.3418 0.1357 0.0453 (fit error 0.002).
-- Code read of tree 2e7c94ca15d4 (read only): one packed sequence with full self-attention, no cross-attention
-  (attention_minimax_h3.py:111), so every sound row attends to every picture token. Coarse stage: the sound rows are
-  stepped by `audio_scheduler.window(0, steps)` (pipeline_minimax_h3.py:4999), the first points of the same 6-forward grid;
-  the picture's levels are mapped by sigma / (1.5 - 0.5 sigma) (c2s_minimax_h3.py:55-64): 1.0, 0.9742, 0.8772 against
-  dense 1.0, 0.9827, 0.9146. `_lowres_handoff` touches only picture rows (Fourier zero-extension, re-noise to sigma 0.9146 with
-  the request's own start noise; pipeline_minimax_h3.py:5012-5018, c2s_minimax_h3.py:133-135); the sound continues from 0.728.
-  Positions: picture rows are normalised (packing.py:232-239), coarse and full cover the same range, time positions are the
-  same; the sound rows' width pin `width_grid[-1]` (packing_ref2va.py:266-270) moves a little with the coarse width grid.
-  No existing key scales coarse positions or holds the sound rows in the coarse stage (so the candidate arm is in my driver only).
-- So by construction 2 of the 3 forwards that lay out the words run against 32x56 picture tokens at a different picture level,
-  and the third (first full forward) against a picture that was just rebuilt from the coarse one. The dumps must show how much
-  of the final difference is already there after forward 1 and 2 (x0 corr between arms per word).
+## Left for others
+- Candidate fix for the C2S code task #2069 (coordinator hands it over): an off-by-default option that holds the sound
+  rows through the coarse forwards; renders on seeds 42-44 for the listen.
+- Optional isolation arm: coarse picture path with dense's forward-3 sound input, and the mirror.
