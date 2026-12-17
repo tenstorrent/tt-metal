@@ -3,10 +3,12 @@
 
 """Scratch diagnostic only. Use the same fixture and read back both results after each group."""
 
+import hashlib
 import json
 import time
 
 import pytest
+import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
@@ -26,6 +28,9 @@ def test_dispatch(device, handoff, request, capsys):
     _, out = time_untraced(step, sync)
     expected = [ttnn.to_torch(t) for t in out]
     free(out)
+
+    with capsys.disabled():
+        print("DIGEST", [hashlib.sha256(t.contiguous().numpy().tobytes()).hexdigest() for t in expected])
 
     def check(output):
         for name, ref, t in zip(("streams", "carry"), expected, output, strict=True):
@@ -143,3 +148,37 @@ def test_host_groups(device, handoff, request, capsys, monkeypatch):
     free(out)
     with capsys.disabled():
         print("PROBE groups", json.dumps(samples), flush=True)
+
+
+def test_one_ternary(device, request, capsys):
+    """Warm FP32 stream update with a single coefficient per row. No output reuse."""
+    clock = hold_full_cpu_clock()
+    request.addfinalizer(clock.restore)
+    rng = torch.Generator().manual_seed(41)
+    host = [torch.rand(1, 1, 160, n, generator=rng) for n in (5120, 5120, 1)]
+    args = [ttnn.from_torch(x, device=device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT) for x in host]
+    sync = lambda: ttnn.synchronize_device(device)
+    step = lambda: ttnn.addcmul(*args)
+    _, output = time_untraced(step, sync)
+    expected = ttnn.to_torch(output)
+    torch.testing.assert_close(expected, torch.addcmul(*host), rtol=1e-5, atol=1e-6)
+    samples = []
+    for _ in range(100):
+        free(output)
+        start = time.perf_counter_ns()
+        output = step()
+        issued = time.perf_counter_ns()
+        sync()
+        samples.append([issued - start, time.perf_counter_ns() - start])
+    assert_equal(expected, ttnn.to_torch(output), name="eager")
+    free(output)
+    with TracedStep(device, step) as traced:
+        traced.capture()
+        replay = []
+        for _ in range(100):
+            start = time.perf_counter_ns()
+            traced.replay()
+            replay.append(time.perf_counter_ns() - start)
+        assert_equal(expected, ttnn.to_torch(traced.output), name="replay")
+    with capsys.disabled():
+        print("PROBE ternary", json.dumps([samples, replay]), flush=True)
