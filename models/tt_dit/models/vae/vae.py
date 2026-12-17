@@ -802,7 +802,7 @@ class _VaeSpatialGroupNorm(Module):
             eps=eps,
             mesh_axis=ctx.tp_axis,
             mesh_device=ctx.device,
-            cluster_axis=cluster_axis,
+            cluster_axes=[cluster_axis],
             ccl_manager=ctx.ccl_manager,
             activation_fn=activation_fn,
         )
