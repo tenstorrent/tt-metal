@@ -39,6 +39,7 @@
 #include <tt-umd/soc_descriptor.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 
+#include "verification.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
 #include "tt_metal/fabric/host_rdma/host_rdma_client.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/host_rdma_service_abi.hpp"
@@ -52,6 +53,7 @@ namespace fs = std::filesystem;
 namespace host_rdma = tt::tt_fabric::host_rdma;
 namespace sabi = tt::tt_fabric::host_rdma::service_abi;
 namespace kv = tt::tt_metal::internal::disaggregation;
+using host_rdma::driver::ExpectedWrites;
 using tt::ChipId;
 using tt::tt_fabric::FabricNodeId;
 using tt::tt_fabric::MeshId;
@@ -91,11 +93,6 @@ struct Chunk {
     size_t chip = 0;  // index into the attached chips
     host_rdma::DeviceEndpoint at;
     uint32_t bytes = 0;
-};
-
-struct ExpectedWrites {
-    uint32_t before = 0;
-    uint32_t count = 0;
 };
 
 int failures = 0;
@@ -240,8 +237,7 @@ public:
             const host_rdma::CompletionRegion region{
                 .virtual_core = {counters.at("x").get<uint32_t>(), counters.at("y").get<uint32_t>()},
                 .addr = counters.at("addr").get<uint32_t>()};
-            const auto it = regions.try_emplace(info.domain, region).first;
-            if (region != info.completions() || region != it->second) {
+            if (!host_rdma::driver::register_completion_region(regions, info, region)) {
                 throw std::runtime_error(fmt::format(
                     "inconsistent host_rdma completion placement for ASIC {} in domain {}", asic_text, info.domain));
             }
@@ -701,16 +697,15 @@ private:
         chips_[src.chip].client->write_batch(std::span<const host_rdma::WriteRequest>(&request, 1));
     }
 
-    // Unsigned subtraction handles a wrapping 32-bit counter. An extra completion is also a failure.
     bool wait_for_writes(const Chip& dst, uint32_t flow, ExpectedWrites expected, const std::string& what) {
         const auto deadline = std::chrono::steady_clock::now() + o_.timeout;
-        uint32_t landed = counter(dst, flow) - expected.before;
-        while (landed < expected.count && std::chrono::steady_clock::now() < deadline) {
+        uint32_t current = counter(dst, flow);
+        while (expected.landed(current) < expected.count && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::microseconds(20));
-            landed = counter(dst, flow) - expected.before;
+            current = counter(dst, flow);
         }
-        if (landed != expected.count) {
-            fail(fmt::format("{}: {} completions, expected {}", what, landed, expected.count));
+        if (!expected.matches(current)) {
+            fail(fmt::format("{}: {} completions, expected {}", what, expected.landed(current), expected.count));
             return false;
         }
         return true;

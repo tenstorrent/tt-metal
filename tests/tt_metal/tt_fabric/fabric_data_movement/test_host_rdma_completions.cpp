@@ -6,14 +6,38 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <vector>
 
 #include <gtest/gtest.h>
 
 #include "tt_metal/fabric/host_rdma/host_rdma_completions.hpp"
+#include "tt_metal/tt_fabric/host_rdma_driver/verification.hpp"
 
 namespace tt::tt_fabric::host_rdma {
 namespace {
+
+TEST(HostRdmaCompletions, DriverRequiresExactCountAcrossWrap) {
+    const driver::ExpectedWrites expected{.before = UINT32_MAX, .count = 1};
+    EXPECT_FALSE(expected.matches(UINT32_MAX));
+    EXPECT_TRUE(expected.matches(0));
+    EXPECT_FALSE(expected.matches(1));
+}
+
+TEST(HostRdmaCompletions, DriverRejectsInconsistentPlacementWithinDomain) {
+    std::map<DomainId, CompletionRegion> regions;
+    const ServiceInfo local{.domain = 3, .virtual_core = {17, 12}, .layout_addr = 0x1000};
+    ASSERT_TRUE(driver::register_completion_region(regions, local, local.completions()));
+    ServiceInfo remote = local;
+    remote.node.chip_id = 1;
+    EXPECT_TRUE(driver::register_completion_region(regions, remote, remote.completions()));
+    remote.virtual_core = {17, 23};
+    EXPECT_FALSE(driver::register_completion_region(regions, remote, local.completions()));
+    // The remote chip's map is internally consistent, but its seat differs from the source's.
+    EXPECT_FALSE(driver::register_completion_region(regions, remote, remote.completions()));
+    remote.domain = 4;
+    EXPECT_TRUE(driver::register_completion_region(regions, remote, remote.completions()));
+}
 
 TEST(HostRdmaCompletions, SlotsKeepOwnDomainAtZero) {
     CompletionSlots slots(/*own=*/7);
