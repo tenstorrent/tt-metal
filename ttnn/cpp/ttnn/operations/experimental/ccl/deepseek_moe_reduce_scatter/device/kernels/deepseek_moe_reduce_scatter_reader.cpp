@@ -5,56 +5,25 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
+#include "experimental/kernel_args.h"
 
-constexpr uint32_t my_chip_id = get_compile_time_arg_val(0);
-constexpr uint32_t ring_size = get_compile_time_arg_val(1);
-constexpr uint32_t tile_granularity = get_compile_time_arg_val(2);
-constexpr uint32_t input_slice_0_cb_id = get_compile_time_arg_val(3);
-constexpr uint32_t input_slice_1_cb_id = get_compile_time_arg_val(4);
-constexpr uint32_t input_slice_2_cb_id = get_compile_time_arg_val(5);
-constexpr uint32_t input_slice_3_cb_id = get_compile_time_arg_val(6);
-constexpr uint32_t input_slice_4_cb_id = get_compile_time_arg_val(7);
-constexpr uint32_t input_slice_5_cb_id = get_compile_time_arg_val(8);
-constexpr uint32_t input_slice_6_cb_id = get_compile_time_arg_val(9);
-constexpr uint32_t input_slice_7_cb_id = get_compile_time_arg_val(10);
-constexpr uint32_t intermediate_slice_0_cb_id = get_compile_time_arg_val(11);
-constexpr uint32_t intermediate_slice_1_cb_id = get_compile_time_arg_val(12);
-constexpr uint32_t intermediate_slice_2_cb_id = get_compile_time_arg_val(13);
-constexpr uint32_t intermediate_slice_3_cb_id = get_compile_time_arg_val(14);
-constexpr uint32_t intermediate_slice_4_cb_id = get_compile_time_arg_val(15);
-constexpr uint32_t intermediate_slice_5_cb_id = get_compile_time_arg_val(16);
-constexpr uint32_t intermediate_slice_6_cb_id = get_compile_time_arg_val(17);
-constexpr uint32_t intermediate_slice_7_cb_id = get_compile_time_arg_val(18);
-
-// NOTE: hardcoded for ring size of 8
-constexpr uint32_t input_slice_cb_ids[8] = {
-    input_slice_0_cb_id,
-    input_slice_1_cb_id,
-    input_slice_2_cb_id,
-    input_slice_3_cb_id,
-    input_slice_4_cb_id,
-    input_slice_5_cb_id,
-    input_slice_6_cb_id,
-    input_slice_7_cb_id};
-
-// NOTE: hardcoded for ring size of 8
-constexpr uint32_t intermediate_slice_cb_ids[8] = {
-    intermediate_slice_0_cb_id,
-    intermediate_slice_1_cb_id,
-    intermediate_slice_2_cb_id,
-    intermediate_slice_3_cb_id,
-    intermediate_slice_4_cb_id,
-    intermediate_slice_5_cb_id,
-    intermediate_slice_6_cb_id,
-    intermediate_slice_7_cb_id};
+constexpr uint32_t my_chip_id = get_arg(args::my_chip_id);
+constexpr uint32_t ring_size = get_arg(args::ring_size);
+constexpr uint32_t tile_granularity = get_arg(args::tile_granularity);
 
 void kernel_main() {
-    uint32_t arg_idx = 0;
-    size_t op_semaphore = get_arg_val<uint32_t>(arg_idx++);
-    const bool direction = get_arg_val<uint32_t>(arg_idx++);  // 1 is forward, 0 is backward
-    const int32_t start_tiles_read = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t start_tiles_to_read = get_arg_val<uint32_t>(arg_idx++);
+    size_t op_semaphore = GlobalSemaphore(global_sem::op_semaphore).address();
+    const bool direction = get_arg(args::direction);  // 1 is forward, 0 is backward
+    const int32_t start_tiles_read = get_arg(args::start_tiles_read);
+    const uint32_t start_tiles_to_read = get_arg(args::start_tiles_to_read);
+
+    // NOTE: hardcoded for ring size of 8
+    DataflowBufferAnyPattern input_slices[8] = {
+        dfb::in_s0, dfb::in_s1, dfb::in_s2, dfb::in_s3, dfb::in_s4, dfb::in_s5, dfb::in_s6, dfb::in_s7};
+    DataflowBufferAnyPattern intermediate_slices[8] = {
+        dfb::int_s0, dfb::int_s1, dfb::int_s2, dfb::int_s3, dfb::int_s4, dfb::int_s5, dfb::int_s6, dfb::int_s7};
 
     uint32_t semaphore_target_val = 0;
     int slice_idx = direction ? my_chip_id - 1 : my_chip_id + 1;
@@ -66,11 +35,10 @@ void kernel_main() {
             actual_slice_idx = slice_idx >= (int)ring_size ? (uint32_t)slice_idx - ring_size : (uint32_t)slice_idx;
         }
 
+        // The writer sends the first slice straight from the input tensor, so only reduced slices are pushed.
         bool do_reduce = i != 0;
-        uint32_t input_slice_cb_id = input_slice_cb_ids[actual_slice_idx];
-        uint32_t intermediate_slice_cb_id = intermediate_slice_cb_ids[actual_slice_idx];
-        CircularBuffer cb_input_slice(input_slice_cb_id);
-        CircularBuffer cb_intermediate_slice(intermediate_slice_cb_id);
+        DataflowBufferAnyPattern& input_slice = input_slices[actual_slice_idx];
+        DataflowBufferAnyPattern& intermediate_slice = intermediate_slices[actual_slice_idx];
 
         uint32_t tiles_read = start_tiles_read;
         uint32_t tiles_to_read = start_tiles_to_read;
@@ -82,10 +50,10 @@ void kernel_main() {
             }
 
             if (do_reduce) {
-                cb_intermediate_slice.push_back(tile_granularity);
+                intermediate_slice.push_back(tile_granularity);
+                input_slice.push_back(tile_granularity);
             }
 
-            cb_input_slice.push_back(tile_granularity);
             tiles_read += tile_granularity;
         }
 
