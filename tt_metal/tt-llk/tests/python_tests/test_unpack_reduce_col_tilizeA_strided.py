@@ -38,6 +38,7 @@ from helpers.utils import passed_test, result_tensor
 SUM_AVG_RTOL = 0.005
 UNPACK_REDUCE_COL_TILIZEA_STRIDED_FORMATS = [
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
 ]
@@ -59,8 +60,9 @@ UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_DIMENSIONS = [
 
 
 def unpack_reduce_col_tilizeA_strided_dest_acc(formats):
-    """Sweep Float32 input only with a 32-bit dest. That is a coverage choice; bf16 runs both modes."""
-    if formats.input_format == DataFormat.Float32:
+    """Sweep Float32 input or output only with a 32-bit dest, a coverage choice (a Float32 output
+    keeps its precision only in a 32-bit dest). bf16 to bf16 runs both modes."""
+    if DataFormat.Float32 in (formats.input_format, formats.output_format):
         return [DestAccumulation.Yes]
     return [DestAccumulation.No, DestAccumulation.Yes]
 
