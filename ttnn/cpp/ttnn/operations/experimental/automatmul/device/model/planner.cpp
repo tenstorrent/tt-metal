@@ -17,6 +17,7 @@
 
 #include <tt_stl/assert.hpp>
 
+#include "../amm_debug.hpp"
 #include "../amm_guard.hpp"
 #include "../amm_hw.hpp"
 #include "../amm_lock_scheme.hpp"
@@ -29,6 +30,17 @@ namespace ttnn::experimental::prim::automatmul::cost {
 
 namespace {
 constexpr double INF = std::numeric_limits<double>::infinity();
+// R2D (DESIGN 2.49): debug hook 2D_NATW ("1": plan an in-place interleaved weight's natural-order read beside its
+// strips for an L1-sharded output; default off). Read once per debug::set generation, per thread.
+bool natw_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_NATW", "") == "1";
+        gen = g;
+    }
+    return on;
+}
 // L1 bytes the 2D / 1D / ROWS circular buffers may use per core (the call's free CB room caps it further). Measured:
 // CAT L1-3, CB integrity verified at 512-1400 KB on all 110 cores. DESIGN §1.5, §2.3 "Budget 1400 KB".
 constexpr uint32_t L1_CB_BUDGET_2D = 1400 * 1024;
@@ -181,8 +193,26 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             q.chunks = {b->second};
             return q;
         }
-        const auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg},
-                                    {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cycles(epi_.act, 0), 1, kw);
+        auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg},
+                              {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cycles(epi_.act, 0), 1, kw);
+        // R2D (DESIGN 2.49): debug hook 2D_NATW=1: an in-place interleaved weight (out_perm) with an L1-sharded output
+        // is also planned read in natural column order (the il read: one request per tile over the 8 banks, no
+        // permutation, so a writer's columns are consecutive output columns on one or two shard cores); the cheaper
+        // plan wins, a tie keeps the strips
+        if (out_sg && w_.out_perm && !w_.il && !w_.trb && natw_enabled()) {
+            cost2d::CandKw kn = kw;
+            kn.il = true;
+            kn.out_perm = 0;
+            auto rn = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid,
+                                   cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg}, {w_.gx, w_.gy}, budget, w_.tb,
+                                   bound, hw::act_cycles(epi_.act, 0), 1, kn);
+            if (rn && (!r || rn->first < r->first * (1.0 - TIE))) {
+                for (auto& ch : rn->second) {
+                    ch.cfg.natw = true;
+                }
+                r = std::move(rn);
+            }
+        }
         std::optional<PlanC> p;
         if (r) {
             PlanC q;

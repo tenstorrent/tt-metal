@@ -675,8 +675,13 @@ Mm2dProgram build_mm2d_program(
         in1_s_def.emplace_back("SKIP_MCAST", "1");
     }
     // NAT: a weight read tile by tile (w.il: interleaved with ceil(N / 32) % 8 != 0, or [N, K]) takes the kernel's
-    // stock TensorAccessor read (tt-metal's): no strips, natural column order; [N, K] with swapped tile strides
-    const bool il = w.il;
+    // stock TensorAccessor read (tt-metal's): no strips, natural column order; [N, K] with swapped tile strides.
+    // R2D (DESIGN 2.49): c.natw reads an in-place interleaved weight (out_perm) the same way, so the output columns
+    // are natural (no AMM_OUT_PERM_WB): the buffer is tt-metal's interleaved one, which the accessor addresses as is
+    TT_FATAL(!c.natw || (w.out_perm && !w.il && !w.trb && !c.read_ahead && !c.bq),
+             "automatmul 2D: natural-order reads need an in-place interleaved weight and no read-ahead");
+    const bool natw = c.natw;
+    const bool il = w.il || natw;
     if (!il) {
         in1_s_def.emplace_back("IN1_STRIPS", "1");
     } else if (w.trb) {
@@ -762,7 +767,7 @@ Mm2dProgram build_mm2d_program(
         in1_s_def.emplace_back("IN1_NSLOT", std::to_string(nslot1));
     }
     hw::Defines perm_def;
-    if (w.out_perm) {
+    if (w.out_perm && !natw) {
         perm_def.emplace_back("AMM_OUT_PERM_WB", std::to_string(w.out_perm));
     }
     if (!io.out_l1) {  // ISR-7: DRAM output pages of banks 4-7 on static VC 3 where a writer writes on NoC1 (DESIGN 2.24)
@@ -781,7 +786,7 @@ Mm2dProgram build_mm2d_program(
     const std::string kdir = io.kernel_dir;
     // (KRN: posted writes need the automatmul copy; tt-metal's stays byte-identical to upstream)
     std::string in1_r_src =
-        kdir + ((w.out_perm || posted) ? "/mm2d_in1_receiver_writer.cpp" : "/tt_mm2d_in1_receiver_writer.cpp");
+        kdir + (((w.out_perm && !natw) || posted) ? "/mm2d_in1_receiver_writer.cpp" : "/tt_mm2d_in1_receiver_writer.cpp");
     hw::Defines nob_def;
     if (nobt > 1) {  // interleaved writers (amm_ob_wr.h)
         const uint32_t nsub = (pcm / sh) * nsw;
