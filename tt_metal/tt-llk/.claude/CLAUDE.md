@@ -117,10 +117,10 @@ Only reset for runtime failures (TIMEOUT, runtime ASSERTION). Never reset for co
 Do not change:
 - The fuser framework: the `.py` files directly in `fuser/` (`config_parser`, `validator`, `sweep`, `kernel_generator`, `pipeline_plan`, `golden_check`, `operand`, `base_*`, `*_node`, ...)
 - `fuser/golden/`, the reference results
-- The case-id grammar: every swept value except `tile_dims` adds a `<label>_<value>` token (`unpack_to_dest_True` included); swept tile shapes add `tiles_RxC` or `<operand>_RxC`, nothing when all are 32x32
+- The case-id grammar: every swept value except `tile_dims` adds a `<label>_<value>` token (`unpack_to_dest_True` included); swept tile shapes add `tiles_RxC` or `<operand>_RxC`, nothing when all are 32x32; a `variants` entry `<name>` (an overlay of the shared YAML, operands keyed by name) appends `_<name>` to the YAML name
 - Validation rules in `fuser/<arch>/parser.py` (allowed tile shapes and formats, `reject(...)` and `require_*` rules) and existing op entries
 - Existing op generators in `fuser/<arch>/{fpu,sfpu,packer,unpacker}/`
-- Existing YAML configs in `fuser/tests/`: no edits, deletions or looser `atol`/`rtol`, except adding an architecture to `supported_archs` or a reason to `excluded_archs`
+- Existing YAML configs in `fuser/tests/`: no edits, deletions or looser `atol`/`rtol`, except adding an architecture to `supported_archs` or a reason to `excluded_archs`, or merging files into `variants` of one YAML when every expanded case name and config stays identical
 - The harness entry points `test_fused.py`, `quasar/test_fused_quasar.py`, `perf_fused.py` and `quasar/perf_fused_quasar.py`: add no tests there; fuser cases come from YAML configs
 
 Allowed:
