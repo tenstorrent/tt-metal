@@ -159,13 +159,17 @@ ttsl::hash::hash_t NeighborPadAsyncDeviceOperation::compute_program_hash(
         return ttsl::hash::hash_objects_with_default_seed(
             ttsl::hash::type_hash<NeighborPadAsyncDeviceOperation>, args, tensor_args);
     }
-    // The sizes of the padded dims and of the dims between them only reach the
-    // kernels as runtime args. The dims before the padded one set the fabric
-    // cores' split, and the row width sets the page size, so those stay in.
-    // logical_h stays in through the attributes, though the kernels take it at
-    // run time too, so a caller that masks with a logical_h that follows the
-    // size gets a program per logical_h.
+    // The sizes of the padded dims, of the dims between them and of the dims
+    // before them only reach the kernels as runtime args, and the row width sets
+    // the page size, so only the row width stays in. The dims before the padded
+    // one decide how many fabric links get work, which sets the fabric cores, so
+    // the hash keeps their product only up to the link count.
+    // logical_h is also a runtime arg, and the kernels decide at run time whether
+    // to mask, so the hash leaves it out. A caller whose logical_h changes with the
+    // size, or is 0 at some sizes, then shares one program.
     const auto& input = tensor_args.input_tensor;
+    NeighborPadAsyncParams key_args = args;
+    key_args.logical_h = 0;
     const auto& shape = input.padded_shape();
     uint32_t outer_dim_size = 1;
     for (uint32_t d = 0; d < args.dim; d++) {
@@ -181,9 +185,12 @@ ttsl::hash::hash_t NeighborPadAsyncDeviceOperation::compute_program_hash(
         }
         corner_sticks_per_row = std::min(args.pad2_left + args.pad2_right, num_sticks_per_halo_dim);
     }
+    // Every link gets work once outer_dim_size reaches the link count. The builder
+    // can only lower the link count from num_links, so capping at num_links keeps
+    // every value that changes the fabric cores.
     return tt::tt_metal::operation::hash_operation<NeighborPadAsyncDeviceOperation>(
-        args,
-        outer_dim_size,
+        key_args,
+        std::min(outer_dim_size, args.num_links),
         corner_sticks_per_row,
         tensor_args.preallocated_output.has_value(),
         ttnn::operations::common::hash_spec_row_width(input));
