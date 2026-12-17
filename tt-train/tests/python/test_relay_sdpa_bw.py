@@ -48,7 +48,10 @@ def test_sdpa_backward_relay_matches_default_and_rejects_mask():
         out.set_grad(dout.get_value())
         out.backward(False)
         ttnn.synchronize_device(ttml.autograd.AutoContext.get_instance().get_device())
-        res = tuple(t.to_numpy().astype(np.float64) for t in (out, q.get_grad_tensor(), k.get_grad_tensor(), v.get_grad_tensor()))
+        res = tuple(
+            t.to_numpy().astype(np.float64)
+            for t in (out, q.get_grad_tensor(), k.get_grad_tensor(), v.get_grad_tensor())
+        )
         ttml.autograd.AutoContext.get_instance().reset_graph()
         return res
 
@@ -64,25 +67,43 @@ def test_sdpa_backward_relay_matches_default_and_rejects_mask():
     mask_ag = _to_ag(np.tril(np.ones((1, 1, 256, 256), dtype=np.float32)))
     for mask_arg in (mask_ag, mask_ag.get_value()):
         with pytest.raises(RuntimeError, match="explicit attention mask"):
-            ttml.ops.attention.scaled_dot_product_attention(q, k, v, mask=mask_arg, backward=ttml.ops.attention.SDPABackward.Relay)
+            ttml.ops.attention.scaled_dot_product_attention(
+                q, k, v, mask=mask_arg, backward=ttml.ops.attention.SDPABackward.Relay
+            )
 
 
 def test_llama_config_sdpa_backward_relay_matches_default():
     from ttml.models.llama import Llama, LlamaConfig
 
-    base_kw = dict(hidden_size=128, intermediate_size=256, num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1, vocab_size=64, max_position_embeddings=256)
+    base_kw = dict(
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        vocab_size=64,
+        max_position_embeddings=256,
+    )
 
     def _run_llama(mode):
         ttml.manual_seed(123)
         model = Llama(LlamaConfig(**base_kw, sdpa_backward=mode))
-        tokens = ttml.autograd.Tensor.from_numpy((np.arange(256, dtype=np.uint32) % 64).reshape(1, 1, 1, 256), layout=ttnn.ROW_MAJOR_LAYOUT, new_type=ttnn.uint32)
+        tokens = ttml.autograd.Tensor.from_numpy(
+            (np.arange(256, dtype=np.uint32) % 64).reshape(1, 1, 1, 256),
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            new_type=ttnn.uint32,
+        )
         logits = model(tokens, None)
         dlogits = _to_ag(np.linspace(-0.5, 0.5, int(np.prod(logits.shape())), dtype=np.float32).reshape(logits.shape()))
         logits.set_grad(dlogits.get_value())
         logits.backward(False)
         ttnn.synchronize_device(ttml.autograd.AutoContext.get_instance().get_device())
         out = logits.to_numpy().astype(np.float64)
-        grads = {n: p.get_grad_tensor().to_numpy().astype(np.float64) for n, p in model.parameters().items() if p.is_grad_initialized()}
+        grads = {
+            n: p.get_grad_tensor().to_numpy().astype(np.float64)
+            for n, p in model.parameters().items()
+            if p.is_grad_initialized()
+        }
         ttml.autograd.AutoContext.get_instance().reset_graph()
         return out, grads
 

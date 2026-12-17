@@ -229,9 +229,7 @@ def test_parse_model_config_sdpa_backward_and_example_yaml():
     assert isinstance(default_cfg.spec, LlamaSpec)
     assert default_cfg.spec.sdpa_backward == ttml.ops.attention.SDPABackward.Default
 
-    relay_yaml_path = (
-        Path(__file__).resolve().parents[2] / "configs" / "model_configs" / "tinyllama_char_relay.yaml"
-    )
+    relay_yaml_path = Path(__file__).resolve().parents[2] / "configs" / "model_configs" / "tinyllama_char_relay.yaml"
     with open(relay_yaml_path, "r") as f:
         relay_cfg = parse_model_config(yaml.safe_load(f))
     assert isinstance(relay_cfg.spec, LlamaSpec)

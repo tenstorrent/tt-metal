@@ -148,7 +148,8 @@ TEST_F(SdpaRelayAutogradTest, AccumulatesGradientsAcrossRetainedGraphBackward) {
 
 TEST_F(SdpaRelayAutogradTest, RejectsExplicitMaskAndDropout) {
     const Inputs in = make_inputs(1U, 1U, 256U, 64U);
-    const auto mask = ttml::core::from_xtensor(xt::ones<float>({1U, 1U, 256U, 256U}), &ttml::autograd::ctx().get_device());
+    const auto mask = ttml::core::from_xtensor(
+        xt::xarray<float>(xt::ones<float>({1U, 1U, 256U, 256U})), &ttml::autograd::ctx().get_device());
     EXPECT_THAT(
         [&] { (void)autograd_grads_with_trace(in, SDPABackward::Relay, mask); },
         ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("explicit attention mask")));
