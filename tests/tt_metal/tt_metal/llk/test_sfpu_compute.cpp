@@ -3524,7 +3524,7 @@ bool run_sfpu_exp_nonpositive(distributed::MeshDevice& mesh_device, const SfpuCo
             {{"SFPU_UNARY_OP", "1"}, {"SFPU_OP_EXP_INCLUDE", "1"}, {"SFPU_OP_CHAIN_0", chain}},
             packed_input);
     };
-    const auto got = run("exp_tile_init<false>(); exp_nonpositive_tile(0);");
+    const auto got = run("exp_nonpositive_tile_init(); exp_nonpositive_tile(0);");
     const auto want = run("exp_tile_init<false>(); exp_tile<false>(0);");
     if (got.size() != want.size()) {
         return false;

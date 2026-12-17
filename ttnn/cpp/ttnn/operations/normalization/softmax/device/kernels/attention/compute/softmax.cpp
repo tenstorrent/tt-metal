@@ -101,7 +101,7 @@ void calc_numeric_stable(
         copy_init(dfb_max);
         copy_tile(dfb_max, 0, max_dst);
         apply_col<ColOp::Sub>(n, max_dst, full);
-        exp_tile_init<EXP_APPROX>();
+        exp_sub_max_tile_init();
         for (std::uint32_t i = 0; i < n; ++i) {
             exp_sub_max_tile(i);
         }

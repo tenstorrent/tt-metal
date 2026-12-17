@@ -16,6 +16,14 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 
 // exp of x - max(x), which is <= 0 or NaN: exp_nonpositive_tile gives exp_tile<false>'s result there, faster.
+ALWI void exp_sub_max_tile_init() {
+    if constexpr (EXP_APPROX) {
+        exp_tile_init<true>();
+    } else {
+        exp_nonpositive_tile_init();
+    }
+}
+
 ALWI void exp_sub_max_tile(std::uint32_t idst) {
     if constexpr (EXP_APPROX) {
         exp_tile<true>(idst);
@@ -26,13 +34,18 @@ ALWI void exp_sub_max_tile(std::uint32_t idst) {
 
 // exp_sub_max_tile as an eltwise_chain op.
 struct ExpSubMax : compute_kernel_lib::UnaryOp<ExpSubMax, compute_kernel_lib::Dst::D0> {
-    static ALWI void init() { exp_tile_init<EXP_APPROX>(); }
+    static ALWI void init() { exp_sub_max_tile_init(); }
     static ALWI void exec_impl(uint32_t slot_offset) { exp_sub_max_tile(slot_offset); }
 };
 
 // Whether a row's max and 1/sum are spread across a full tile once, so each tile takes a plain elementwise SFPU op.
-// With one tile per row that extra pass costs more than it saves, and each tile takes a column-broadcast op instead.
-constexpr bool bcast_full_tile(std::uint32_t row_tiles) { return row_tiles > 1; }
+// Below this many tiles per row that extra pass costs more than it saves, and each tile takes a column-broadcast op.
+#ifdef ARCH_BLACKHOLE
+constexpr std::uint32_t BCAST_FULL_TILE_MIN_TILES = 3;
+#else
+constexpr std::uint32_t BCAST_FULL_TILE_MIN_TILES = 2;
+#endif
+constexpr bool bcast_full_tile(std::uint32_t row_tiles) { return row_tiles >= BCAST_FULL_TILE_MIN_TILES; }
 
 // Column 0 of Dest tile `col_dst` spread across all 32 columns of Dest tile `out_dst` (0 + bcast_col(col)).
 ALWI void broadcast_col_to_full(std::uint32_t out_dst, std::uint32_t col_dst) {

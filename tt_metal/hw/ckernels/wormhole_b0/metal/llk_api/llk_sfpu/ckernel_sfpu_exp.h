@@ -1114,5 +1114,11 @@ inline __attribute__((always_inline)) void exp_init() {
     }
 }
 
+// exp_init for calculate_exponential_nonpositive, which reads the constants exp_init<false> programs.
+template <bool is_fp32_dest_acc_en>
+inline __attribute__((always_inline)) void exp_nonpositive_init() {
+    exp_init<false, 0x3F800000, true, is_fp32_dest_acc_en>();
+}
+
 }  // namespace sfpu
 }  // namespace ckernel

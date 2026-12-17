@@ -94,7 +94,7 @@ void exp_sum_row_pass(
         }
         copy_to_aux(dfb_max_obj, 0);
         apply_col<ColOp::Sub>(n, aux_dst, full);
-        exp_tile_init<EXP_APPROX>();
+        exp_sub_max_tile_init();
         for (std::uint32_t i = 0; i < n; ++i) {
             exp_sub_max_tile(i);
         }
@@ -326,7 +326,7 @@ void kernel_main() {
         reconfig_data_format(dfb::in0, dfb::max);
         pack_reconfig_data_format(dfb::exps);
         sub_bcast_cols_init(dfb::in0, dfb::max);
-        exp_tile_init<EXP_APPROX>();
+        exp_sub_max_tile_init();
         dfb_exps_obj.reserve_back(block_w * shk);
         for (std::uint32_t j = 0; j < shk; ++j) {
             for (std::uint32_t b = 0; b < block_w_unpadded; b += sbw) {
@@ -516,7 +516,7 @@ void kernel_main() {
         sfpu_row_pass(dfb_src_obj, dfb_exps_obj, block_w, [&](std::uint32_t n, std::uint32_t) {
             copy_to_aux(dfb_max_obj, 0);
             apply_col<ColOp::Sub>(n, aux_dst, full);
-            exp_tile_init<EXP_APPROX>();
+            exp_sub_max_tile_init();
             for (std::uint32_t j = 0; j < n; ++j) {
                 exp_sub_max_tile(j);
             }

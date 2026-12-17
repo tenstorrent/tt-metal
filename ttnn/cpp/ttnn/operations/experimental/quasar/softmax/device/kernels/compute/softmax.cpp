@@ -218,7 +218,7 @@ void kernel_main() {
             for (uint32_t i = 0; i < nb; ++i) {
                 sub_binary_tile(i, max_dst, i);
             }
-            exp_tile_init();
+            exp_nonpositive_tile_init();
             for (uint32_t i = 0; i < nb; ++i) {
                 exp_nonpositive_tile(i);
             }
@@ -390,7 +390,11 @@ void kernel_main() {
                 copy_through_src(dfb_in, in, i);
             }
         }
-        exp_tile_init();
+        if constexpr (stable) {
+            exp_nonpositive_tile_init();
+        } else {
+            exp_tile_init();
+        }
         for (uint32_t i = 0; i < nb; ++i) {
             if constexpr (stable) {
                 exp_nonpositive_tile(i);

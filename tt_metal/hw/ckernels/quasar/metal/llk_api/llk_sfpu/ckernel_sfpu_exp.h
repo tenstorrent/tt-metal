@@ -369,8 +369,8 @@ void calculate_exponential([[maybe_unused]] const std::uint32_t exp_base_scale_f
 }
 
 // Accurate exp for inputs <= 0, -inf or NaN, such as x - max(x): equal to calculate_exponential<false, ...> on those
-// inputs. With a 32-bit DEST, log2(e), -ln2 and C3 come from the programmable constants exp_init sets, and P1, C2 and
-// C4 are loaded once per call, not on every row.
+// inputs. With a 32-bit DEST, log2(e), -ln2 and C3 come from the programmable constants exp_nonpositive_init sets, and
+// P1, C2 and C4 are loaded once per call, not on every row.
 template <bool EN_32BIT_DEST, int ITERATIONS = SFPU_ITERATIONS>
 void calculate_exponential_nonpositive() {
     if constexpr (!EN_32BIT_DEST) {
@@ -405,8 +405,13 @@ void exp_init() {
     static_assert(scale == 0x3F800000, "Non-default scale not supported in Quasar exp");
     static_assert(CLAMP_NEGATIVE == true, "Non-default CLAMP_NEGATIVE not supported in Quasar exp");
     llk_math_eltwise_unary_sfpu_init<SfpuType::exponential>();
-    if constexpr (!APPROXIMATION_MODE && EN_32BIT_DEST) {
-        // Read by calculate_exponential_nonpositive only.
+}
+
+// exp_init for calculate_exponential_nonpositive: with a 32-bit DEST it also programs the constants that reads.
+template <bool EN_32BIT_DEST>
+void exp_nonpositive_init() {
+    exp_init<false, 0x3F800000, true, EN_32BIT_DEST>();
+    if constexpr (EN_32BIT_DEST) {
         sfpi::vConstFloatPrgm0 = EXP_FP32_LOG2E;
         sfpi::vConstFloatPrgm1 = EXP_FP32_NEG_LN2_HI;
         sfpi::vConstFloatPrgm2 = EXP_FP32_NEG_LN2_LO;

@@ -192,14 +192,17 @@ ALWI void sub_max_exp([[maybe_unused]] std::uint32_t dfb_max, std::uint32_t n) {
         sub_binary_tile(i, aux_dst, i);
     }
 #endif
+#ifdef NUMERIC_STABLE
+    exp_sub_max_tile_init();
+    for (std::uint32_t i = 0; i < n; ++i) {
+        exp_sub_max_tile(i);
+    }
+#else
     exp_tile_init<EXP_APPROX>();
     for (std::uint32_t i = 0; i < n; ++i) {
-#ifdef NUMERIC_STABLE
-        exp_sub_max_tile(i);
-#else
         exp_tile<EXP_APPROX>(i);
-#endif
     }
+#endif
 }
 
 // Sum pass: exp(x - max) of one pass of the row, summed in Dest without writing the exps out. The elementwise sum
@@ -522,7 +525,11 @@ void exp_cb(InDFB& dfb_in_obj, OutDFB& dfb_out_obj, std::uint32_t dfb_max, const
 #else
     copy_init(dfb_in);  // need to copy from CB to DST to be able to run sfpu math
 #endif
+#ifdef NUMERIC_STABLE
+    exp_sub_max_tile_init();
+#else
     exp_tile_init<EXP_APPROX>();
+#endif
     for (std::uint32_t cur_blk = 0; cur_blk < dfb_length_t; cur_blk += blk) {
         const std::uint32_t rem = (cur_blk + blk > dfb_length_t) ? (dfb_length_t - cur_blk) : blk;
         dfb_in_obj.wait_front(static_cast<uint16_t>(rem));
