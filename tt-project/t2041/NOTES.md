@@ -1,6 +1,6 @@
 # Task 2041: bf8 Linear weights on the ErosMax web default
 
-State 19:50 PST 2026-12-16. Step 1 (stop condition, from code and records, no device job) is done.
+State 19:40 PST 2026-12-16. Step 1 (stop condition, from code and records, no device job) is done.
 Result: the list is worth about 0.05 s a clip (0.20 s at most), under the 0.3 s bar. By the spec the task stops
 here: no switch built, no cache, no device job, no clip opened, no pass lines written, nothing on the lane box.
 
