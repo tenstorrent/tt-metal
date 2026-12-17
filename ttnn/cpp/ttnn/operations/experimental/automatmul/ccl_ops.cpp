@@ -27,6 +27,7 @@
 #include "device/amm_debug.hpp"
 #include "device/amm_guard.hpp"
 #include "device/amm_dram_audit.hpp"
+#include "device/amm_lock_scheme.hpp"  // GCL2: FabricScope
 #include "device/arg_tables.hpp"
 #include "device/automatmul_device_operation.hpp"
 #include "device/ccl/ccl_program.hpp"
@@ -536,6 +537,8 @@ Tensor unfold(const Tensor& y, const XFold& f) {
 }
 
 cost::PlanC amm_plan(const prim::WeightLayout& w, const cost::CostEpi& epi, uint32_t S) {
+    // GCL2: the split path's matmul runs on the fabric-enabled mesh, under the fabric bit (native_matmul's FabricScope)
+    const prim::FabricScope fab_scope(true);
     cost::Planner pl(w, epi, std::nullopt);
     return pl.plan(S, std::nullopt, cost::Force{}, false, false).first;
 }

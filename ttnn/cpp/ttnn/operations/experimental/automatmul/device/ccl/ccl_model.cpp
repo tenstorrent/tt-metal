@@ -16,6 +16,7 @@
 
 #include "../amm_hw.hpp"
 #include "../amm_debug.hpp"
+#include "../amm_lock_scheme.hpp"  // FabricScope
 #include "../model/plan_bands.hpp"  // py_round
 #include "../model/clock.hpp"
 
@@ -360,6 +361,10 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
     }
     std::optional<Plan2D> best;
     const std::string dt = cost::dtype_name(w), fid = cost::fid_name(w.fidelity);
+    // GCL2 (FAB's open item, DESIGN.md 2.47): a collective always runs with fabric enabled, and its 2D programs' NoC1
+    // in0 reads are split to <= 1 KiB (xfu_in0_sender's amm_dram_read; program_2d's AMM_RD1 on mm2d_in0_sender): price
+    // them under the fabric bit, as cost2d prices the split reads of any program built under it
+    const FabricScope fab_scope(true);
     for (uint32_t ibw : a.ibws) {
         if (w.Kt / ibw < a.min_blocks) {
             continue;

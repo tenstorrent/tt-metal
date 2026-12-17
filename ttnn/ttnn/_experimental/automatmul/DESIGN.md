@@ -9550,6 +9550,16 @@ harness's define summary). Non-collective model sources unchanged: the 830-run p
 Fresh-clone sandbox build of 289d1638572 (gcl2_build.sh: clang-20 Release, -Werror, 1480 / 1480 steps): 0 warnings in
 automatmul (3 third-party: tracy, emscripten); staged /data/tcheda/dbkx/gcl2_289d1638572/krn_tree.tar.
 
+**Merged tcheda/automatmul 491ebfadc3f (FAB: the fabric bit).** Conflicts only in docs and the Python layer (GCL2's
+collective calls kept; the README's two collective sections made one). FAB's open pricing item taken (coordinator,
+2026-12-17): ccl_model priced the collectives' 2D in0 reads unsplit though their kernels split them on NoC1
+(xfu_in0_sender's amm_dram_read, program_2d's AMM_RD1 on mm2d_in0_sender). plan_2d now prices under the fabric bit
+(prim::FabricScope(true): a collective always runs with fabric), and so does the split path's amm_plan (its matmul runs
+under native_matmul's fabric bit). Offline (33 collective cases, the coverage set plus GCL2's): every program identical
+(no pick changes); 2D prices +0.00-4.2 % (QB2 AG <= +0.05 %, QB2 RS <= +0.05 %; Galaxy FusedRS1 8-ring +2.9 / +4.2 %,
+natural-weight AG +0.4-2.4 %); audit clean (doors, 0 lock exposures with the EDM writes, fence). The bias read split
+(FAB's other open item) is not in the collectives' 2D programs' price either; not taken here.
+
 **Device checks.**
 - TTOP QB2 qb2-120-p04t01 (one-shot run, reset first and last rc 0), tree 289d1638572: test_automatmul_ccl_io.py one
   process per case: **75 passed, 4 skipped** (the Galaxy-only 2D fabric cases and a prepared weight with an fp32 x,
