@@ -196,7 +196,8 @@ Cells where tt-metal's best beats automatmul (in place or strips): GLX trb_m32 (
 Every static-weight configuration the surveyed models pass to ttnn.linear / ttnn.matmul is accepted with no tuning,
 batched DRAM weights (interleaved, or height-sharded by batch), batched L1-interleaved operands and sub_device_id
 included, except: core_grid (refused, see Arguments), global_cb / a non-empty prefetcher_pipes (the prefetcher), and the
-call sites listed under "Not yet a drop-in" (a second operand L1-sharded by batch, sparse_matmul). The fused
+call sites listed under "Not yet a drop-in" (a second operand L1-sharded by batch and sparse_matmul are native since
+PV / SPM: see items below). The fused
 collectives have their own entry points.
 `test_io_model_calls` replays 12 of them through `amm.linear` with ttnn.linear's arguments (the core_grid case through
 the fallback).
@@ -562,11 +563,12 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
 12. **Documentation and discoverability.** automatmul is ttnn.experimental.automatmul with its own README /
     SUPPORT_MATRIX, not in the ttnn docs site; ttnn.linear does not dispatch to it, so each call site is edited
     (amm.linear has ttnn.linear's signature). README "Migrating from ttnn.linear" is the bring-up guide (USE).
-13. **Hang safety on fabric-enabled meshes (in progress).** Every automatmul DRAM write is posted with a read-back
-    fence and every built program passes the launch check (doors, response-VC lock, fence; KRN, DESIGN §2.41), so a
-    single die or a mesh with fabric off is safe by construction. With fabric enabled, tt-metal's routers write DRAM
-    acked on NoC1, so every NoC1 DRAM read must be <= 1 KiB: the collectives do this; plain matmul / linear programs
-    do not yet (the scoped split is being priced, DESIGN §2.41 item 4).
+13. **Hang safety on fabric-enabled meshes.** Every automatmul DRAM write is posted with a read-back fence and every
+    built program passes the launch check (doors, response-VC lock, fence; KRN, DESIGN §2.41), so a single die or a
+    mesh with fabric off is safe by construction. With fabric enabled, tt-metal's routers write DRAM acked on NoC1, so
+    every NoC1 DRAM read is <= 1 KiB per command: the collectives and, under the fabric bit (in the plan and program
+    keys), plain matmul / linear / sparse_matmul programs (FAB, DESIGN §2.41 item 4). Not covered: tt-metal's own
+    dispatcher writes with two command queues (DESIGN §4 REL-1).
 14. **Clock model coverage.** The contour comes from AMM_DIE_CONTOUR, else the mesh's cache record (written by
     `amm.calibrate(device)`, CAL), else the measured record with the largest cap at or below the lowest chip TDP cap of
     the mesh's dies (75 W Galaxy, 125 W QB2). Galaxies at 130-190 W are priced on the 125 W record and a QB2 under a

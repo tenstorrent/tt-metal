@@ -142,9 +142,9 @@ o_partial = amm.matmul(attn, w_o)                              # then all-reduce
 * **Mesh:** `prepare_weight` on a `MeshDevice` with `mesh_shard_dim=1` gives device d columns
   `[d·N/D, (d+1)·N/D)`, the same split as `ttnn.ShardTensorToMesh(mesh, dim=-1)` on `[1, 1, K, N]`.
   `mesh_shard_dim=0` splits K, and `None` replicates; you can also pass a list of per-device `[K', N']` tensors.
-  One program runs on every device (SPMD), planned and priced on die 0's harvested columns ("Performance model"); the
-  kernels address cores through translated coordinates, so dies with other harvested columns run correctly. There is
-  no per-die check of the core map or the DRAM bank table.
+  One program runs on every device (SPMD), planned and priced on a fixed column model that does not depend on any
+  die's harvest (HRV2, DESIGN.md §2.53); the kernels address cores through translated coordinates, so every die runs
+  it correctly. The broadcast guard (K5-K7) checks each die's true columns.
 * **Memory:** the converted weight takes the same DRAM bytes as the tiled weight (columns padded to whole tiles
   only). Drop the torch copy after conversion.
 * **Activations:** DRAM or L1 interleaved, or the previous op's L1-sharded tensor as it is (see "Sharded L1
@@ -283,8 +283,9 @@ automatmul's programs are built to stay clear of the Blackhole DRAM hangs on rec
   the planner price every candidate at that clock instead of the contour's (precedence: `set_clock`, then the
   environment variable, then the contour chain above). The pin is part of the plan-cache key, so a change re-plans;
   `amm.clock(device)` says which applies. It does not set the device's clock (DESIGN.md §2.47).
-* **Mesh.** A mesh runs one program, SPMD, on every die. It is planned and priced on die 0's harvested columns; dies
-  that harvest other columns run it correctly through translated coordinates, possibly a little off their own best.
+* **Mesh.** A mesh runs one program, SPMD, on every die. It is planned and priced on the harvest-free column model
+  (DESIGN.md §2.53), the same on every die; each die runs it through translated coordinates, possibly a little off its
+  own best.
   Every die must have die 0's translated worker map and DRAM bank table (checked at the mesh's first sight: a
   ValueError otherwise). Each MeshDevice has its own clock model and plans: opening another device or a submesh, or
   pinning its clock, changes no other device's plans.
@@ -356,7 +357,8 @@ Logged (a warning, once):
 * an argument table that could not be placed (growth refused below the caller's L1 tensors, or the store full): once
   per store, naming `reserve()`;
 * a die whose physical (harvested) columns could not be inferred from the NoC hop distances (no distances, or none or
-  several layouts fit): the planner then infers them from the DRAM anchor.
+  several layouts fit): the per-die broadcast guard then infers them from the DRAM anchor (planning does not use
+  them: DESIGN.md §2.53).
 
 Not logged (still silent):
 
@@ -373,7 +375,7 @@ Not logged (still silent):
   bound per weight;
 * log_info once per kind and process, when a conversion route runs (one ttnn op before or after the call: a retile,
   a typecast, a sharded-to-interleaved copy, a bias added after the call, a slice for `in0_column_offset`, an
-  activation run after the call); `last_info()["io"]` lists every call's;
+  activation run after the call); `amm.last_info(w)["io"]` lists every call's;
 * log_warning when a call is planned again because the caller's L1 tensors grew into the circular-buffer room it was
   planned in (`amm.stats()["replanned"]`).
 
@@ -493,11 +495,13 @@ z = amm.matmul_reduce_scatter(x, w_rs, cluster_axis=0)
   there first). Under a 2D fabric config x is gathered by ttnn.all_gather.
 * **Options**: `dtype` (default x's, as tt-metal), `memory_config` (DRAM / L1 interleaved native, sharded converted),
   `bias` / `bias_tensor` (per die [..., 1, N']; the reduce-scatter adds each die's to its partial, as tt-metal), a
-  persistent output (written in place), the gather buffer (`persistent_output_buffer`), `fused_activation`,
-  `fuse_swiglu`, `chunks` / `chunk_sizes` and the addcmul ternary (the last two converted: one ttnn op after).
+  persistent output (written in place), the gather buffer (`persistent_output_buffer` in tt-metal's signatures,
+  `gather_buffer` in `all_gather_matmul`), `fused_activation` (the all-gathers only; the reduce-scatters refuse it
+  with ValueError, see Refused), `fuse_swiglu`, `chunks` / `chunk_sizes` and the addcmul ternary (the last two converted: one ttnn op after).
 * **Ignored** (automatmul places its own workers on the fabric the mesh has): semaphores, links, workers, buffers per
   channel, core offsets, configs, topology, force_transpose. **Refused** (ValueError): FSDP weight gathers,
-  transpose_a / b, sub-devices and core grids, SwiGLU with a bias, a two-tensor reduce-scatter input.
+  transpose_a / b, sub-devices and core grids, SwiGLU with a bias, a two-tensor reduce-scatter input, a fused
+  activation before the reduce-scatter's reduction.
 * **Paths**: the all-gather prices its fused program against the split (its own gather, then automatmul on the full
   grid) per call shape. The reduce-scatter's fused programs serve bf16 x and output, DRAM interleaved, a prepared
   weight, no bias; any other call runs automatmul's matmul then tt-metal's reduce_scatter_minimal_async (the tt-metal
@@ -511,15 +515,15 @@ Nothing needs setting. The user-relevant switches:
 
 | switch | effect |
 |---|---|
-| `AMM_FALLBACK=1` | calls that do not pass `fallback` fall back to ttnn.linear / ttnn.matmul when refused ("Inputs and outputs") |
+| `AMM_FALLBACK=1` | calls that do not pass `fallback` fall back to ttnn.linear / ttnn.matmul when refused ("Inputs and outputs"); a boolean: 1 / true / yes / on enable it, 0 / false / no / off or empty disable it (any case), any other value raises ValueError |
 | `AMM_DIE_CONTOUR=<file>` | use this contour file for every device instead of the cache and the defaults ("Performance model"); read at a device's first sight; an unreadable file raises RuntimeError |
 | `AMM_CACHE_DIR=<dir>` | where the per-mesh contour cache is looked up and `amm.calibrate` writes it (default `~/.cache/automatmul`) |
 | `AMM_AICLK_MHZ=<mhz>` | price every device's plans at this pinned AICLK (800-1350) instead of the contour, for a model run with the clock forced; `amm.set_clock(device, mhz)` overrides it per device; read at a device's first sight; a bad value raises ValueError ("Performance model") |
 | `AMM_KERNEL_DIR=<dir>` | read the kernel sources from this directory instead of the package's `kernels/` (part of every program-cache key); read at import |
 | `AMM_DEBUG="NAME=value,..."` | experiment hooks (`_debug.py`); never needed for speed or correctness; read at import |
+| `AMM_GLX_WLAT=0` | Galaxy only: price the BANDS first fill's door wait the pre-11-27 way (`WLAT_START` off; DESIGN.md §2.21). `0` turns it off; unset or any other value leaves it on (the default); read at a device's first sight |
 
-The other `AMM_*` switches (`AMM_1D*`, `AMM_2D_FORCE`, `AMM_2D_OUT_LINKS`, `AMM_BATCHED`, `AMM_BL1`,
-`AMM_GLX_WLAT`) are experiment switches: they force or exclude choices the planner already prices. They are described where they are read (`_debug.py`, DESIGN.md). Those read when a signature is planned
+The other `AMM_*` switches (`AMM_1D*`, `AMM_2D_FORCE`, `AMM_2D_OUT_LINKS`, `AMM_BATCHED`, `AMM_BL1`) are experiment switches: they force or exclude choices the planner already prices. They are described where they are read (`_debug.py`, DESIGN.md). Those read when a signature is planned
 need `amm._debug.reset_caches()` after a change inside a running process.
 ## Weight layout: strips or tt-metal's DRAM-sharded weight
 
@@ -613,7 +617,7 @@ DESIGN.md §2.40): median 5.65 ms, p90 14.8 ms, max 78.7 ms. (The Python planner
 | choice | options | how it is decided |
 |---|---|---|
 | which kernel gets NoC0 | the weight (activation on NoC1) or the activation | priced: weight reads on NoC1 at the endpoint-row / path-bound channel rates, the activation multicast from its start corner or the wrong one |
-| activation senders per band | **one crossing rectangle**: one sender group multicasting a single rectangle across the middle DRAM column; or **a sender per side rectangle**, both multicasting at once | priced: MEAS_dm s7 measured 666-740 cycles per 16 KB chunk for the crossing rectangle, 540-608 for two senders at once, 1101-1275 for the two side rectangles in turn from one sender (the old default, now `AMM_ONERECT=0`). On p03t06 (auto plans) the crossing rectangle was never slower than the side rectangles in turn and all PCC unchanged: router M=1 10.66 -> 10.43 us, k512 M=64 / 128 9.01 -> 8.72 / 13.30 -> 12.51, gdn_out M=64 13.41 -> 12.97, gdn_inproj bf8 M=128 37.97 -> 31.81, lm_head M=128 66.44 -> 65.20, sq4k M=128 53.66 -> 52.14, ff1_8b M=128 164.43 -> 158.24 (equal at decode for large weights). Model ties go to the crossing rectangle. |
+| activation senders per band | **one crossing rectangle**: one sender group multicasting a single rectangle across the middle DRAM column; or **a sender per side rectangle**, both multicasting at once | priced: MEAS_dm s7 measured 666-740 cycles per 16 KB chunk for the crossing rectangle, 540-608 for two senders at once, 1101-1275 for the two side rectangles in turn from one sender (the old default; `AMM_ONERECT` was removed: the choice is priced). On p03t06 (auto plans) the crossing rectangle was never slower than the side rectangles in turn and all PCC unchanged: router M=1 10.66 -> 10.43 us, k512 M=64 / 128 9.01 -> 8.72 / 13.30 -> 12.51, gdn_out M=64 13.41 -> 12.97, gdn_inproj bf8 M=128 37.97 -> 31.81, lm_head M=128 66.44 -> 65.20, sq4k M=128 53.66 -> 52.14, ff1_8b M=128 164.43 -> 158.24 (equal at decode for large weights). Model ties go to the crossing rectangle. |
 | decode layout | strip cores next to their banks, or one compact block (4 NoC columns west of the middle DRAM column) | priced: one small rectangle with no idle cores against the weight responses funnelled down the block's columns (busiest-link bound) |
 | both streams on NoC0 (dynamic NoC mode) | never | the activation multicasts and the weight's DRAM responses then share NoC0's links: 30-60 % slower everywhere measured (k16k M=64 63.5 -> 84.5 us, M=96 75.5 -> 114.5, decode M=1 +25-45 %). (It also needs unlinked multicasts: a linked one stalls the other RISC's reads on the same NoC.) |
 | L1-interleaved activation at decode | BANDS like a DRAM activation (the pull-relay rule was removed 2026-11-18: it never measured faster than the noswap BANDS variants, MEAS_dm s10.12-10.18; 5120x1024 HiFi4 M=8 15.65 vs 14.27 us on one die, 42 vs 15 us on the 27B 1x4 mesh) | priced |
@@ -1050,8 +1054,8 @@ and then fans out. From the start corner a 16 KB packet costs 256 + 14 + 16.06 x
 not interfere; from the far corner the reservation runs around the whole torus (~710 cycles) and two such senders at
 once take 2.05-2.3x each (MEAS_dm s3, s9A). The BANDS activation senders on NoC1 sat at the far (NW) corner.
 
-* `AMM_ACT_CORNER=start` (default `start`, set by the W1 A/B below: -4..-34 % on noswap BANDS, never slower than
-  +0.3 %; `far` restores the old senders): every BANDS activation group (onerect, aside, split, P > 1 bands, the
+* `AMM_ACT_CORNER=start` (historical switch, removed: the start-corner senders are the only form; set by the W1 A/B
+  below: -4..-34 % on noswap BANDS, never slower than +0.3 %): every BANDS activation group (onerect, aside, split, P > 1 bands, the
   L1-sharded GATHER senders and the L1 pull-relays) takes as senders its members with the shortest NoC route to the
   start corners of the rectangles they multicast to (`_bands.start_corner_order`; the start corner itself first, a
   member on every recorded layout). Only the sender choice changes: rectangles, ack counts and semaphores as before.
@@ -1064,7 +1068,7 @@ raw lines in `qwen38-mm-bw/fp_model/results/w1_ab*.log`): start corner -4..-34 %
 64.6 -> 50.8 us, bf16_hifi2 M=256 67.4 -> 51.9, L1 router M=1 pull-relay 14.3 -> 9.3), no point slower than +0.3 %;
 2D east -1..-6 % on narrow N (qsa_kv, shared_fused, mtp_fc M = 128-2048) but slower on wide-N prefill (tiny M=2048
 +6.5 %, gdn_out M=2048 +1.6 %), so it needs pricing per config before it is turned on.
-* ROWS start corner (W1's `AMM_ROWS_CORNER=start`, the only placement since 2026-11-25: -0.4..-2.4 %, never slower
+* ROWS start corner (W1's `AMM_ROWS_CORNER=start`, a removed switch; the only placement since 2026-11-25: -0.4..-2.4 %, never slower
   than the mid-rectangle sender): ROWS' weight sender (`wdist.cpp`, NoC1) of each grid rectangle at its SE
   start corner instead of mid-rectangle. Measured: qsa_kv M=4096 L1 87.2-87.5 -> 85.2 us (two runs), shared_fused
   M=4096 DRAM 97.4 -> 95.7, qsa_kv M=4096 / 8192 DRAM unchanged (81.5, 126.0 -> 125.5); never slower.
@@ -1074,8 +1078,8 @@ raw lines in `qwen38-mm-bw/fp_model/results/w1_ab*.log`): start corner -4..-34 %
   (its NoC1 DRAM reads; not isolated). No variant wins everywhere (east + both: qsa_kv M=1024 +0.3 % vs east).
 
 ## W4 switches (2D compute and in0 placement pricing, 2026-11-17)
-* `AMM_2D_FASTBLK=1` (default 1, set by the A/B in this bullet: no loss anywhere; shipped in release 2026-11-18;
-  `0` restores the per-block handshake): `kernels/mm2d_compute.cpp` without the per-K-block partials wait / pop on the
+* `AMM_2D_FASTBLK=1` (historical switch, removed: the fast block is always built; set by the A/B in this bullet: no
+  loss anywhere; shipped in release 2026-11-18): `kernels/mm2d_compute.cpp` without the per-K-block partials wait / pop on the
   L1-accumulation path (nb > 2): the partials are reserved once, packed out of order to fixed offsets, pushed once after
   block nb - 2. Measured (p03t06, same session, PCC unchanged): compute-bound prefill -0.5..-2.1 % (qkv4k M=2048 -2.1 %,
   k512 M=512 -1.7 %, ff2_8b M=1024 -1.4 %), sender-bound points +-0.4 %, no loss; one core -3..-20 % per pass
@@ -1113,7 +1117,8 @@ has 12 x 10 = 120 workers (p300c 11 x 10); the planner uses the grid the device 
 * **Fused collectives (GCL, 2026-12-01).** `all_gather_matmul` / `matmul_reduce_scatter` run on the 8 x 4 mesh on
   either axis: pass `cluster_axis` to `prepare_ag_weight` / `prepare_rs_weight` (0: the four 8-die columns, the TP8
   axis; 1: the eight 4-die rows). Weights: one per rank (the same on every group) or one per mesh die (row-major); x
-  per die [1, 1, S, K / n] (gather) or [1, 1, S, K_r] (reduce-scatter). Every group of the axis runs at once, as a ring
+  per die [..., S, K'] with leading dims folded into M (gather: K' = K / n; reduce-scatter: K' = K_r; "Fused
+  collectives" above). Every group of the axis runs at once, as a ring
   where the fabric connects its ends (FABRIC_1D_RING on a torus-cabled Galaxy) or as a line (FABRIC_1D); the kernels
   use the 1D fabric, so open the mesh with FABRIC_1D or FABRIC_1D_RING (under a 2D config: tt-metal's collectives
   around automatmul's matmul). `_ccl.topology(mesh, axis)` says which. On a line the reduce-scatter runs the split

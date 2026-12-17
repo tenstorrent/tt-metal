@@ -63,7 +63,10 @@ if _N is not None and _debug._CUR:
 __all__ = ["prepare_weight", "matmul", "linear", "AutoMatmulWeight", "input_tile_height", "prepare_mlp", "mlp",
            "MLPWeight", "prepare_ag_weight", "prepare_rs_weight", "all_gather_matmul", "matmul_reduce_scatter",
            "CollectiveWeight", "warmup", "reserve", "release", "stats", "last_info", "set_clock", "clock",
-           "calibrate", "export_plans", "import_plans", "sparse_matmul"]
+           "calibrate", "export_plans", "import_plans", "sparse_matmul",
+           # GCL2 (DESIGN.md §2.52): the fused collectives at tt-metal's signatures (REL: were missing from __all__)
+           "all_gather_minimal_matmul_async", "all_gather_matmul_async", "minimal_matmul_strided_reduce_scatter_async",
+           "matmul_reduce_scatter_async"]
 
 KDIR = os.environ.get("AMM_KERNEL_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 _DTYPES = (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b)
@@ -584,9 +587,28 @@ _FB_LOGGED = set()  # (reason, shapes) logged once
 _LAST_RAW = collections.OrderedDict()  # raw weight (device, address) -> what its last call ran (last_info(tensor))
 
 
+_ENV_FALSE = ("", "0", "false", "no", "off")
+_ENV_TRUE = ("1", "true", "yes", "on")
+
+
+def _env_bool(name, default=False):
+    """REL (DESIGN.md §2.40): a boolean environment switch. Unset: default; "", 0, false, no, off (any case): False;
+    1, true, yes, on: True; anything else raises ValueError naming the variable (AMM_FALLBACK=false used to turn the
+    fallback on: every value but "" / "0" did)."""
+    v = os.environ.get(name)
+    if v is None:
+        return default
+    t = v.strip().lower()
+    if t in _ENV_FALSE:
+        return False
+    if t in _ENV_TRUE:
+        return True
+    raise ValueError(f"automatmul: {name}={v!r} is not a boolean (use 1 / true / yes / on or 0 / false / no / off)")
+
+
 def _fallback_on(fallback):
     if fallback is None:
-        return os.environ.get(FALLBACK_ENV, "0") not in ("", "0")
+        return _env_bool(FALLBACK_ENV)
     return bool(fallback)
 
 
