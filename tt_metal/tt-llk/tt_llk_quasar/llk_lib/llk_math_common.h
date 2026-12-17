@@ -132,6 +132,7 @@ inline void _build_alu_words_(const DataFormat srca, const DataFormat srcb, alu_
     {
         // The SFPU reads the implied format of the Dest bank its dvalid bank id selects, which the semaphore sync
         // scheme leaves at bank 0 while it works on either half: pin the 16-bit float format Dest follows SrcA in.
+        // Other SrcA formats are not pinned, so an SFPU op in the default format still reads bank 0's format for them.
         if (srca == DataFormat::Float16 || srca == DataFormat::Float16_b)
         {
             words.f.ALU_FORMAT_SPEC_REG_Dstacc_val      = SRCA_FORMAT_MASKED;
