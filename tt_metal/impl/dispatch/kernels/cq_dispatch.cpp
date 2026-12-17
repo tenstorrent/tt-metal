@@ -352,8 +352,7 @@ void process_write_host_h() {
         last_event = reinterpret_cast<volatile uint32_t tt_l1_ptr*>(data_ptr + sizeof(CQDispatchCmd))[0];
     }
     while (wlength != 0) {
-        uint32_t length = (wlength > max_batch_size) ? max_batch_size : static_cast<uint32_t>(wlength);
-        wlength -= length;
+        transfer_length_t length = take_transfer_length(wlength, max_batch_size);
         while (length != 0) {
             // Get a page if needed
             uint32_t available_data = dispatch_cb_reader.wait_for_available_data_and_release_old_pages(data_ptr);
@@ -451,8 +450,7 @@ void relay_to_next_cb(uintptr_t data_ptr, uint64_t wlength) {
 
     constexpr uint32_t max_batch_size = ~(dispatch_cb_page_size - 1);
     while (wlength != 0) {
-        uint32_t length = (wlength > max_batch_size) ? max_batch_size : static_cast<uint32_t>(wlength);
-        wlength -= length;
+        transfer_length_t length = take_transfer_length(wlength, max_batch_size);
         while (length > 0) {
             ASSERT(downstream_cb_end > downstream_cb_data_ptr);
 
@@ -1629,7 +1627,7 @@ void kernel_main() {
 #endif
     }
 
-    uint32_t l1_cache[l1_cache_elements_rounded];
+    alignas(uintptr_t) uint32_t l1_cache[l1_cache_elements_rounded];
 
     // Reset RT profiler mailbox fields on every dispatch core startup.
     // L1 is not guaranteed to be zero-initialized, and stale values here can

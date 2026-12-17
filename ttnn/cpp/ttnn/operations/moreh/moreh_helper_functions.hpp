@@ -7,7 +7,10 @@
 #pragma once
 
 #include <optional>
+#include <string_view>
 #include <variant>
+
+#include <tt_stl/fmt.hpp>
 
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
@@ -57,6 +60,17 @@ inline bool is_same_shape(const Tensor& tensor_a, const Tensor& tensor_b) {
     return (tensor_a_shape == tensor_b_shape);
 }
 
+// Moreh ops deref `tensor.device()->arch()` while building op attributes, before the device op validates.
+inline void check_tensor_on_device(const Tensor& tensor, std::string_view op_name, std::string_view tensor_name) {
+    TT_FATAL(
+        tensor.storage_type() == StorageType::DEVICE,
+        "{}: {} must be on device, got storage type: {}",
+        op_name,
+        tensor_name,
+        tensor.storage_type());
+    TT_FATAL(tensor.is_allocated(), "{}: {} is not allocated", op_name, tensor_name);
+}
+
 std::tuple<CoreRangeSet, CoreRangeSet, CoreRangeSet> add_core_offset(
     const CoreRangeSet& all_cores,
     const CoreRangeSet& core_group_1,
@@ -69,6 +83,7 @@ std::tuple<uint32_t, CoreRangeSet, CoreRangeSet, CoreRangeSet, uint32_t, uint32_
 
 [[maybe_unused]] KernelHandle CreateReadKernel(
     Program& program,
+    tt::ARCH arch,
     const std::string& file_name,
     const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
     const std::vector<uint32_t>& compile_args = {},
@@ -76,6 +91,7 @@ std::tuple<uint32_t, CoreRangeSet, CoreRangeSet, CoreRangeSet, uint32_t, uint32_
 
 [[maybe_unused]] KernelHandle CreateWriteKernel(
     Program& program,
+    tt::ARCH arch,
     const std::string& file_name,
     const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
     const std::vector<uint32_t>& compile_args = {},

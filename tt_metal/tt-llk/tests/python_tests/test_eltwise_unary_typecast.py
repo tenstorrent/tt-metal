@@ -16,9 +16,7 @@ import struct
 import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import (
-    BLACKHOLE_DATA_FORMAT_ENUM_VALUES,
-    QUASAR_DATA_FORMAT_ENUM_VALUES,
-    WORMHOLE_DATA_FORMAT_ENUM_VALUES,
+    ARCH_DATA_FORMAT_ENUM_VALUES,
     DataFormat,
     InputOutputFormat,
 )
@@ -79,11 +77,7 @@ _EXCLUDED_PAIRS = {
 # Formats the current architecture's data-format enum actually supports. Used to
 # drop unsupported pairs at collection time so we never generate tests we would
 # otherwise have to skip in the test body.
-_ARCH_SUPPORTED_FORMATS = {
-    ChipArchitecture.WORMHOLE: WORMHOLE_DATA_FORMAT_ENUM_VALUES,
-    ChipArchitecture.BLACKHOLE: BLACKHOLE_DATA_FORMAT_ENUM_VALUES,
-    ChipArchitecture.QUASAR: QUASAR_DATA_FORMAT_ENUM_VALUES,
-}[get_chip_architecture()]
+_ARCH_SUPPORTED_FORMATS = ARCH_DATA_FORMAT_ENUM_VALUES[get_chip_architecture()]
 
 # Every directed pair ttnn.typecast exercises end-to-end, restricted to pairs
 # whose input and output formats are both supported on the current architecture.
@@ -637,6 +631,7 @@ def _build_typecast_config(
     )
 
     templates = [
+        LOOP_FACTOR(loop_factor),
         APPROX_MODE(approx_mode),
         # Emits SFPU_UNARY_OPERATION = SfpuType::typecast so the kernel goes
         # through the shared unary-SFPU dispatch; TYPECAST_FORMATS supplies the
@@ -650,7 +645,6 @@ def _build_typecast_config(
     ]
     runtimes = [
         TILE_COUNT(tile_cnt_A),
-        LOOP_FACTOR(loop_factor),
         NUM_FACES(num_faces=faces_to_generate),
         UNPACK_TRANS_FACES(Transpose.No),
         UNPACK_TRANS_WITHIN_FACE(Transpose.No),

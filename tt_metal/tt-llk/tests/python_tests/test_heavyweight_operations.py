@@ -338,7 +338,7 @@ def test_get_golden_takes_the_run_time_architecture_handle():
 def test_an_operation_with_no_validation_row_is_refused_everywhere(monkeypatch):
     """The table is an allowlist. A new operation starts refused rather than
     claiming it has been checked on three architectures nobody ran it on."""
-    monkeypatch.setattr(arch_module, "_VALIDATED_ON", {})
+    monkeypatch.setattr(arch_module, "_MODELLED_ON", {})
     with pytest.raises(  # allow-pytest.raises: host-only test
         ValueError, match="modelled for nothing yet"
     ):  # allow-pytest.raises: host-only test
@@ -709,7 +709,7 @@ def test_matmul_fidelity_changes_the_answer():
 )
 def test_datacopy_round_trips_its_input(arch):
     """The only test that runs DataCopyGolden's own chain, so the architectures
-    `_VALIDATED_ON` claims for it are the ones this is parametrized over."""
+    `_MODELLED_ON` claims for it are the ones this is parametrized over."""
     golden = DataCopyGolden(arch=arch)
     out = golden.run(
         [torch.full((TILE,), 1.5)], DataFormat.Float16_b, DataFormat.Float16_b

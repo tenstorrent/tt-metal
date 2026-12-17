@@ -12,6 +12,8 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
@@ -40,7 +42,9 @@ bool pack_first_op_scalars(
             }
             break;
         case UnaryOpType::LOGIT: {
-            const auto eps = *op.get_param_if<float>(0);
+            const auto eps_param = op.get_param_as<float>(0);
+            TT_FATAL(eps_param.has_value(), "Unary: LOGIT requires an eps parameter");
+            const float eps = *eps_param;
             if (eps >= 0.0f) {
                 // Ensure correct clamp bounds [min(eps, 1-eps), max(eps, 1-eps)]
                 auto lo = std::min(eps, 1.0f - eps);
@@ -159,7 +163,8 @@ std::vector<std::pair<std::string, uint32_t>> dram_read_args(
 }
 
 // Core-invariant ROW_MAJOR-interleaved chunk constants, passed as the reader/writer args
-// chunks_per_row, chunk_size, last_chunk_size, rows_per_tile and total_rows. All shape-derived.
+// chunks_per_row, chunk_size, last_chunk_size, rows_per_tile, total_rows, units_per_page and unit_bytes. All
+// shape-derived.
 // make_run_args writes them on every dispatch.
 struct RmChunkConstants {
     uint32_t chunks_per_row = 1;
@@ -169,6 +174,10 @@ struct RmChunkConstants {
     uint32_t output_last_chunk_size = 0;
     uint32_t rows_per_tile = 1;
     uint32_t total_rows = 0;
+    uint32_t input_units_per_page = 1;
+    uint32_t output_units_per_page = 1;
+    uint32_t input_unit_bytes = 0;
+    uint32_t output_unit_bytes = 0;
 };
 
 // Enumerates the per-core work split for the current tensors. create_program_artifacts and
@@ -188,7 +197,10 @@ void enumerate_core_rt_args(
 
     const auto& input = tensor_args.input;
     const bool is_row_major = input.layout() == Layout::ROW_MAJOR;
-    const auto shard_specs = get_shard_specs(input.tensor_spec(), output.tensor_spec());
+    const auto shard_specs = get_shard_specs(
+        input.tensor_spec(),
+        output.tensor_spec(),
+        tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment());
     const bool has_sharding = shard_specs.has_value();
     const bool rm_interleaved = is_row_major && !has_sharding;
     const auto& all_device_cores = operation_attributes.worker_grid;
@@ -226,9 +238,23 @@ void enumerate_core_rt_args(
     const uint32_t input_tile_bytes = tile_size(input_df);
     const uint32_t output_tile_bytes = tile_size(output_df);
 
-    const uint32_t input_page_bytes = rm_interleaved ? static_cast<uint32_t>(input.mesh_buffer().page_size()) : 0;
-    const uint32_t output_page_bytes = rm_interleaved ? static_cast<uint32_t>(output.mesh_buffer().page_size()) : 0;
+    const auto units = rm_interleaved ? get_rm_page_units(input.tensor_spec(), output.tensor_spec()) : RmPageUnits{};
+    const bool split_pages = units.input_units_per_page > 1 || units.output_units_per_page > 1;
+    const uint32_t input_page_bytes =
+        !rm_interleaved
+            ? 0
+            : (split_pages ? units.input_unit_bytes : static_cast<uint32_t>(input.mesh_buffer().page_size()));
+    const uint32_t output_page_bytes =
+        !rm_interleaved
+            ? 0
+            : (split_pages ? units.output_unit_bytes : static_cast<uint32_t>(output.mesh_buffer().page_size()));
     RmChunkConstants k;
+    if (split_pages) {
+        k.input_units_per_page = units.input_units_per_page;
+        k.output_units_per_page = units.output_units_per_page;
+        k.input_unit_bytes = units.input_unit_bytes;
+        k.output_unit_bytes = units.output_unit_bytes;
+    }
     k.chunks_per_row = rm_interleaved ? (input_page_bytes + input_tile_bytes - 1) / input_tile_bytes : 1;
     k.input_chunk_size = input_tile_bytes;
     k.input_last_chunk_size =
@@ -236,12 +262,15 @@ void enumerate_core_rt_args(
     k.output_chunk_size = output_tile_bytes;
     k.output_last_chunk_size =
         rm_interleaved ? output_page_bytes - ((k.chunks_per_row - 1) * output_tile_bytes) : output_tile_bytes;
-    k.total_rows = rm_interleaved ? output.mesh_buffer().num_pages() : 0;
+    k.total_rows = rm_interleaved ? output.mesh_buffer().num_pages() * k.output_units_per_page : 0;
     if (rm_interleaved && input_page_bytes > 0 && input_page_bytes < input_tile_bytes) {
         const uint32_t input_element_size = datum_size(input_df);
         const uint32_t row_width_elements = input_page_bytes / input_element_size;
-        const uint32_t aligned_page_size = static_cast<uint32_t>(input.mesh_buffer().aligned_page_size());
-        if (input_page_bytes == aligned_page_size && row_width_elements > 0) {
+        const uint32_t l1_alignment = hal::get_l1_alignment();
+        const bool unpadded = split_pages
+                                  ? input_page_bytes % l1_alignment == 0 && output_page_bytes % l1_alignment == 0
+                                  : input_page_bytes == static_cast<uint32_t>(input.mesh_buffer().aligned_page_size());
+        if (unpadded && row_width_elements > 0) {
             k.rows_per_tile = tile_hw / row_width_elements;
         }
     }
@@ -404,7 +433,10 @@ tt::tt_metal::ProgramRunArgs make_run_args(
     using namespace CMAKE_UNIQUE_NAMESPACE;
 
     const auto& input = tensor_args.input;
-    const auto shard_specs = get_shard_specs(input.tensor_spec(), output.tensor_spec());
+    const auto shard_specs = get_shard_specs(
+        input.tensor_spec(),
+        output.tensor_spec(),
+        tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment());
     const bool has_sharding = shard_specs.has_value();
     const bool rm_interleaved = input.layout() == Layout::ROW_MAJOR && !has_sharding;
     const auto plan = get_dram_read_plan(
@@ -433,15 +465,27 @@ tt::tt_metal::ProgramRunArgs make_run_args(
             AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, w.core, {{"num_tiles", w.compute_units}});
         });
     if (!has_sharding) {
-        for (auto [kra, chunk_size, last_chunk_size] :
-             {std::tuple{&reader_run_args, chunks.input_chunk_size, chunks.input_last_chunk_size},
-              std::tuple{&writer_run_args, chunks.output_chunk_size, chunks.output_last_chunk_size}}) {
+        for (auto [kra, chunk_size, last_chunk_size, units_per_page, unit_bytes] :
+             {std::tuple{
+                  &reader_run_args,
+                  chunks.input_chunk_size,
+                  chunks.input_last_chunk_size,
+                  chunks.input_units_per_page,
+                  chunks.input_unit_bytes},
+              std::tuple{
+                  &writer_run_args,
+                  chunks.output_chunk_size,
+                  chunks.output_last_chunk_size,
+                  chunks.output_units_per_page,
+                  chunks.output_unit_bytes}}) {
             auto& common = kra->common_runtime_arg_values;
             common["chunks_per_row"] = rm_interleaved ? chunks.chunks_per_row : 0;
             common["chunk_size"] = rm_interleaved ? chunk_size : 0;
             common["last_chunk_size"] = rm_interleaved ? last_chunk_size : 0;
             common["rows_per_tile"] = rm_interleaved ? chunks.rows_per_tile : 0;
             common["total_rows"] = rm_interleaved ? chunks.total_rows : 0;
+            common["units_per_page"] = rm_interleaved ? units_per_page : 0;
+            common["unit_bytes"] = rm_interleaved ? unit_bytes : 0;
         }
     }
     compute_run_args.common_runtime_arg_values["packed_scalar1"] = packed_scalar1;
@@ -495,7 +539,10 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     DataFormat dfb_data_format_output = cb_dataformat_for(output.dtype());
     uint32_t single_tile_size_output = tile_size(dfb_data_format_output);
 
-    const auto shard_specs = get_shard_specs(input.tensor_spec(), output.tensor_spec());
+    const auto shard_specs = get_shard_specs(
+        input.tensor_spec(),
+        output.tensor_spec(),
+        tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment());
     const bool has_sharding = shard_specs.has_value();
     const bool src_sharded = has_sharding && input.is_sharded();
     const bool dst_sharded = has_sharding && output.is_sharded();
@@ -571,13 +618,40 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     }
     const bool logit_clamp_enabled = pack_first_op_scalars(ops_chain[0], input.dtype(), packed_scalar1, packed_scalar2);
 
+    const bool generic_chain_kernel =
+        bf16_kernel_defines || !uses_dedicated_compute_kernel(ops_chain[0].type(), input.dtype());
     const std::string compute_path = fmt::format(
         "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/compute/{}",
-        bf16_kernel_defines ? std::string_view{"eltwise_sfpu_metal2.cpp"}
-                            : get_compute_kernel_path(ops_chain[0].type(), input.dtype()));
+        generic_chain_kernel ? std::string_view{"eltwise_sfpu_metal2.cpp"}
+                             : get_compute_kernel_path(ops_chain[0].type(), input.dtype()));
+    // The generic chain and identity kernels split their tiles by thread id, so they alone may run on several compute
+    // threads.
+    const bool thread_split_kernel = generic_chain_kernel || ops_chain[0].type() == unary::UnaryOpType::IDENTITY;
 
     DataFormat dfb_data_format_for_input =
         (ops_chain[0].type() == unary::UnaryOpType::BITCAST) ? dfb_data_format_output : dfb_data_format;
+
+    const auto arch = input.device()->arch();
+
+    // Quasar threads: R reader harts feed C NEOs, which feed W writer harts, on STRIDED rings. Thread t of N on a
+    // STRIDED ring takes entries t, t + N, ... in ring order, and every ring carries the core's tiles in order, so
+    // reader, compute and writer thread t each handle tiles start + t, start + t + N, ... The kernels rely only on
+    // that, which holds whenever R and W divide C (static_assert below). Only the thread-splitting kernels and the
+    // plain interleaved TILE walk are threaded: the kernels' sharded, ROW_MAJOR and DRAM-flow branches walk every
+    // page on each thread, so those programs (and temporary-buffer ones) keep one thread each.
+    constexpr uint32_t kReaderThreads = 4;
+    constexpr uint32_t kComputeThreads = 4;
+    constexpr uint32_t kWriterThreads = 2;
+    static_assert(kComputeThreads % kReaderThreads == 0 && kComputeThreads % kWriterThreads == 0);
+    const bool threaded = arch == tt::ARCH::QUASAR && thread_split_kernel && !has_sharding && !rm_interleaved &&
+                          !dram_flow && !needs_tmp0;
+    const uint32_t reader_threads = threaded ? kReaderThreads : 1;
+    const uint32_t compute_threads = threaded ? kComputeThreads : 1;
+    const uint32_t writer_threads = threaded ? kWriterThreads : 1;
+    // A ring's depth is per thread: num_entries = entries per thread * max(producers, consumers). Two entries per
+    // thread keep the next tile in flight while the last is worked on.
+    const uint32_t in_ring_threads = std::max(reader_threads, compute_threads);
+    const uint32_t out_ring_threads = std::max(compute_threads, writer_threads);
 
     // --- Dataflow Buffers ---
     // On the native-sharded path the input / output DFBs are built on the tensors' own L1 shards.
@@ -586,7 +660,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         .unique_id = IN_DFB,
         .entry_size = input_dfb_page_size,
         // Two bursts, so the next burst moves while compute works on the last one.
-        .num_entries = src_num_tiles_per_shard.value_or(2 * read_burst(plan.flow)),
+        .num_entries = src_num_tiles_per_shard.value_or(2 * read_burst(plan.flow) * in_ring_threads),
         .data_format_metadata = dfb_data_format_for_input,
         .tile_format_metadata = input_dfb_tile,
         .borrowed_from = src_sharded ? std::optional<TensorParamName>(INPUT) : std::nullopt,
@@ -605,7 +679,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     dataflow_buffers.push_back(DataflowBufferSpec{
         .unique_id = OUT_DFB,
         .entry_size = output_dfb_page_size,
-        .num_entries = dst_num_tiles_per_shard.value_or(2 * write_burst(plan.flow)),
+        .num_entries = dst_num_tiles_per_shard.value_or(2 * write_burst(plan.flow) * out_ring_threads),
         .data_format_metadata = dfb_data_format_output,
         .tile_format_metadata = output_dfb_tile,
         .borrowed_from = dst_sharded ? std::optional<TensorParamName>(OUTPUT) : std::nullopt,
@@ -644,29 +718,36 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     const TensorParameter output_param{.unique_id = OUTPUT, .spec = output.tensor_spec(), .relaxations = shape_dynamic};
 
     // --- Reader Kernel ---
-    // Readers and writers take {num_pages, start_id} per node; interleaved ones also take the five chunk fields, the
+    // Readers and writers take {num_pages, start_id} per node; interleaved ones also take the seven chunk fields, the
     // same on every node, as common args.
     Group<std::string> dm_runtime_arg_names = {"num_pages", "start_id"};
     Group<std::string> dm_common_runtime_arg_names;
     if (!has_sharding) {
         dm_common_runtime_arg_names.insert(
             dm_common_runtime_arg_names.end(),
-            {"chunks_per_row", "chunk_size", "last_chunk_size", "rows_per_tile", "total_rows"});
+            {"chunks_per_row",
+             "chunk_size",
+             "last_chunk_size",
+             "rows_per_tile",
+             "total_rows",
+             "units_per_page",
+             "unit_bytes"});
     }
     for (const auto& [name, value] : dram_read_args(plan, input, all_device_cores)) {  // values are set per dispatch
         dm_common_runtime_arg_names.push_back(name);
     }
 
-    const auto arch = input.device()->arch();
-
+    const auto rm_units = rm_interleaved ? get_rm_page_units(input.tensor_spec(), output.tensor_spec()) : RmPageUnits{};
     KernelSpec reader{
         .unique_id = READER,
         .source = "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/reader_unary.cpp",
+        .num_threads = reader_threads,
         .compiler_options =
             {.defines =
                  {
                      {"SRC_SHARDED", src_sharded ? "1" : "0"},
                      {"RM_INTERLEAVED", rm_interleaved ? "1" : "0"},
+                     {"SPLIT_PAGES", rm_units.input_units_per_page > 1 ? "1" : "0"},
                      {"READ_BURST", std::to_string(read_burst(plan.flow))},
                      {"DRAM_FLOW", dram_flow ? "1" : "0"},
                      {"WORK_QUEUE", work_queue ? "1" : "0"},
@@ -689,11 +770,13 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     KernelSpec writer{
         .unique_id = WRITER,
         .source = "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/writer_unary.cpp",
+        .num_threads = writer_threads,
         .compiler_options =
             {.defines =
                  {
                      {"DST_SHARDED", dst_sharded ? "1" : "0"},
                      {"RM_INTERLEAVED", rm_interleaved ? "1" : "0"},
+                     {"SPLIT_PAGES", rm_units.output_units_per_page > 1 ? "1" : "0"},
                      {"WRITE_BURST", std::to_string(write_burst(plan.flow))},
                      {"DRAM_FLOW", dram_flow ? "1" : "0"},
                      {"WORK_QUEUE", work_queue ? "1" : "0"},
@@ -782,11 +865,13 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     // UnpackToDest also requires fp32_dest_acc_en since the validator rejects UnpackToDest into a
     // 16-bit Dest. ttnn::unary already implies one from the other. A caller that breaks that gets
     // legacy's silent UnpackToSrc instead of a TT_FATAL.
+    // On Quasar an Int32 input must also unpack to Dest: SrcA cannot carry a 32-bit integer.
     ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
     auto set_unpack_mode = [&](const DFBSpecName& dfb, DataFormat df) {
         const bool bitcast_to_float32 = ops_chain[0].type() == unary::UnaryOpType::BITCAST && df == DataFormat::Float32;
+        const bool quasar_int32 = arch == tt::ARCH::QUASAR && df == DataFormat::Int32;
         if (operation_attributes.fp32_dest_acc_en &&
-            (operation_attributes.preserve_fp32_precision || bitcast_to_float32)) {
+            (operation_attributes.preserve_fp32_precision || bitcast_to_float32 || quasar_int32)) {
             unpack_modes.emplace(dfb, UnpackMode::UnpackToDest);
         } else if (operation_attributes.fp32_dest_acc_en && df == DataFormat::Float32) {
             unpack_modes.emplace(dfb, UnpackMode::UnpackToSrc);
@@ -824,6 +909,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     const KernelSpec compute{
         .unique_id = COMPUTE,
         .source = compute_path,
+        .num_threads = compute_threads,
         .compiler_options =
             {
                 .defines = Table<std::string, std::string>(unary_defines),
