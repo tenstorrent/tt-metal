@@ -1178,31 +1178,24 @@ static_assert(
     offsetof(InterDomainRouterControl, peer_flag) == offsetof(InterDomainRouterControl, peer_flag_reserved) + 4);
 static_assert(offsetof(InterDomainRouterControl, split_enabled) == 96);
 
-// The domain-to-exit table of a core that issues requests into other domains. The host writes `entries`; the
-// core's request handler writes the two counters and nothing else. The entries and the counters are in separate
-// 16-byte lines; the table starts on one.
-inline constexpr std::uint32_t INTER_DOMAIN_EXIT_ENTRIES = 6;
-// The packet header's InterDomainExit word (fabric_edm_packet_header.hpp) as a plain word: the exit chip's mesh in bits
-// 15..0, its chip in bits 23..16, the cable's direction bit on that chip (the action) in bits 31..24.
-constexpr std::uint32_t inter_domain_exit_word(std::uint32_t mesh, std::uint32_t chip, std::uint32_t action) {
-    return mesh | (chip << 16) | (action << 24);
-}
-// Whether an exit word names an exit: its action is nonzero.
-constexpr bool inter_domain_exit_open(std::uint32_t exit) { return (exit >> 24) != 0; }
-struct InterDomainExitEntry {
+// The request gate of a core that issues requests into other domains: per destination domain, whether its request
+// handler accepts a new request. The host writes `entries`; the handler writes the two counters and nothing else.
+// The entries and the counters are in separate 16-byte lines; the gate starts on one.
+inline constexpr std::uint32_t INTER_DOMAIN_GATE_ENTRIES = 6;
+struct InterDomainRequestGateEntry {
     std::uint32_t domain_id;
-    // The exit toward `domain_id`, as the packet header's InterDomainExit word: mesh | chip << 16 | action << 24.
-    // Action 0: no exit, the handler rejects the request. The host stores `domain_id` before a nonzero `exit`.
-    std::uint32_t exit;
+    // Nonzero: the handler accepts a request toward `domain_id`. 0: it rejects it, and the entry is free. The host
+    // stores `domain_id` before a nonzero `open`.
+    std::uint32_t open;
 };
-struct InterDomainExitTable {
-    InterDomainExitEntry entries[INTER_DOMAIN_EXIT_ENTRIES];
-    std::uint32_t accepted;  // requests the handler took an exit for
-    std::uint32_t rejected;  // requests it found no exit for
+struct InterDomainRequestGate {
+    InterDomainRequestGateEntry entries[INTER_DOMAIN_GATE_ENTRIES];
+    std::uint32_t accepted;  // requests the handler accepted
+    std::uint32_t rejected;  // requests it rejected
     std::uint32_t padding[2];
 };
-static_assert(sizeof(InterDomainExitEntry) == 8 && sizeof(InterDomainExitTable) == 64);
-static_assert(offsetof(InterDomainExitTable, accepted) % 16 == 0);
+static_assert(sizeof(InterDomainRequestGateEntry) == 8 && sizeof(InterDomainRequestGate) == 64);
+static_assert(offsetof(InterDomainRequestGate, accepted) % 16 == 0);
 
 // Destination-major 2D routing state. Shares its L1 offset with the 1D routing-path table because a
 // fabric build uses exactly one routing mode. Regions are fixed-size; rows within action_vectors use

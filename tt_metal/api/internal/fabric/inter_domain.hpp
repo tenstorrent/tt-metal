@@ -90,39 +90,38 @@ void connect_inter_domain(
 void disconnect_inter_domain(
     const InterDomainPort& port, bool force = false, std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
-// A core that runs the inter-domain request handler, and its InterDomainExitTable.
+// A core that runs the inter-domain request handler, and its InterDomainRequestGate.
 struct InterDomainRequestHandler {
     FabricNodeId node{MeshId{0}, 0};
     tt::tt_metal::CoreCoord virtual_core;
-    // Where the host reads and writes the table on that core: 16-byte aligned, any NoC offset of the core included.
-    // The caller zeroes the table before the handler first runs and keeps it allocated while a call can name it.
-    uint64_t table_addr = 0;
+    // Where the host reads and writes the gate on that core: 16-byte aligned, any NoC offset of the core included.
+    // The caller zeroes the gate before the handler first runs and keeps it allocated while a call can name it.
+    uint64_t gate_addr = 0;
 };
 
-// The handler's table, in one L1 read: its entries and its counts of accepted and rejected requests. The counts
+// The handler's gate, in one L1 read: its entries and its counts of accepted and rejected requests. The counts
 // can move during the read. Throws std::runtime_error when inter-domain fabric is off.
-InterDomainExitTable get_inter_domain_exit_table(
+InterDomainRequestGate get_inter_domain_request_gate(
     const tt::tt_metal::distributed::MeshDevice& mesh_device, const InterDomainRequestHandler& handler);
 
-// Opens `port` as the exit toward its connected domain on each of `handlers`: a request the handler looks up after
-// the call is accepted and leaves by `port`. Loads the entry, or reopens it after a stop; an entry the handler
-// already holds for that domain is replaced. First it closes, as stop_inter_domain_requests does, every other open
-// entry whose exit is `port` (its chip and cable direction), so a request for a domain the port served before is
-// rejected. A sender that already holds a connection to another port's router keeps
-// sending on that connection, so replace an entry only while no such sender runs. Call it once both hosts have
-// confirmed the connect.
-// Requires a live router in SERVICE_TRAFFIC with no unfinished request, and a free entry in every table; a failed
-// precondition throws std::runtime_error with no table written. One block read, then one table read, one flushed
-// write per entry closed and at most two more flushed writes per handler; does not wait on a handler. Serialize the
-// calls that name one handler.
-void set_inter_domain_exit(const InterDomainPort& port, std::span<const InterDomainRequestHandler> handlers);
+// Allows new requests toward `peer_domain_id` on each of `handlers`: a request the handler looks up after the call
+// is accepted. Opens the entry the handler holds for that domain, else its first free one. A handler already open
+// toward that domain is left untouched, so a repeated call writes nothing. Call it once both hosts have confirmed
+// the connect.
+// Requires a free entry in every gate; a full gate throws std::runtime_error with no gate written. One gate read
+// and at most two flushed 4-byte writes per handler; does not wait on a handler. Throws std::runtime_error when
+// inter-domain fabric is off. Serialize the calls that name one handler.
+void allow_inter_domain_requests(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    uint32_t peer_domain_id,
+    std::span<const InterDomainRequestHandler> handlers);
 
-// Stops new requests toward `peer_domain_id` on each of `handlers`: clears its exit for that domain, so the next
+// Stops new requests toward `peer_domain_id` on each of `handlers`: closes its entry for that domain, so the next
 // request it looks up is rejected and counted. A request already past its lookup is sent whole; the call does not
-// wait for it. A handler with no exit for that domain is left untouched, so a repeated call writes nothing.
-// A handler not named keeps its exit. One table read and one flushed 4-byte write per open entry for that domain
-// (one, when only set_inter_domain_exit loads the table). Throws std::runtime_error when inter-domain fabric is off.
-// Serialize the calls that name one handler.
+// wait for it. A handler not open toward that domain is left untouched, so a repeated call writes nothing.
+// A handler not named stays open. One gate read and one flushed 4-byte write per open entry for that domain
+// (one, when only allow_inter_domain_requests opens the gate). Throws std::runtime_error when inter-domain fabric is
+// off. Serialize the calls that name one handler.
 void stop_inter_domain_requests(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
     uint32_t peer_domain_id,

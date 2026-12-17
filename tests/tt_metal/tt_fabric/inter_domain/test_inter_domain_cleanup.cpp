@@ -48,9 +48,9 @@ constexpr uint32_t kPacketSize = 1024;
 constexpr uint32_t kPacketsPerSender = 64;
 constexpr uint32_t kSenderBytes = kPacketsPerSender * kPacketSize;
 constexpr uint32_t kHeaderOffset = 0;
-constexpr uint32_t kTableOffset = 1024;  // a sender core's InterDomainExitTable, past its packet header
-// The sender's test hooks (Requests::progress, Requests::hold), past its exit table
-constexpr uint32_t kProgressOffset = kTableOffset + sizeof(InterDomainExitTable);
+constexpr uint32_t kGateOffset = 1024;  // a sender core's InterDomainRequestGate, past its packet header
+// The sender's test hooks (Requests::progress, Requests::hold), past its request gate
+constexpr uint32_t kProgressOffset = kGateOffset + sizeof(InterDomainRequestGate);
 constexpr uint32_t kHoldOffset = kProgressOffset + 16;
 constexpr uint32_t kSrcOffset = 4096;
 constexpr uint32_t kDstOffset = 4096;
@@ -83,7 +83,7 @@ struct RxRecord {
 struct Requests {
     uint32_t count = 1;         // destinations per sender: regions first_region onward
     uint32_t first_region = 0;  // a region is a kSenderBytes slot per sending chip at the peer's receive address
-    bool open_exit = true;      // open the cable's exit (Domain::open_exit) before the run
+    bool open_gate = true;      // allow requests toward the peer (Domain::open_gate) before the run
     bool progress = false;      // each sender counts the packets it published (Domain::published_when_still)
     bool hold = false;          // each sender holds between requests and before its close (Domain::held, release)
 };
@@ -100,7 +100,7 @@ public:
     std::vector<InterDomainPort> ports;
     std::vector<PortRecord> mine, theirs;
     std::vector<RxRecord> my_rx, peer_rx;
-    std::map<uint64_t, InterDomainRequestHandler> handler_of;  // kTxCore's exit table on each chip
+    std::map<uint64_t, InterDomainRequestHandler> handler_of;  // kTxCore's request gate on each chip
 
     bool single_process = true;
     std::shared_future<void> finish;
@@ -172,11 +172,11 @@ public:
             }
         }
         for (const auto& [asic, dev] : device_of) {
-            const uint32_t table = dev->allocator()->get_base_allocator_addr(HalMemType::L1) + kTableOffset;
-            std::vector<uint32_t> zeros(sizeof(InterDomainExitTable) / sizeof(uint32_t), 0);
-            tt::tt_metal::detail::WriteToDeviceL1(dev, kTxCore, table, zeros);
+            const uint32_t gate = dev->allocator()->get_base_allocator_addr(HalMemType::L1) + kGateOffset;
+            std::vector<uint32_t> zeros(sizeof(InterDomainRequestGate) / sizeof(uint32_t), 0);
+            tt::tt_metal::detail::WriteToDeviceL1(dev, kTxCore, gate, zeros);
             handler_of.emplace(
-                asic, InterDomainRequestHandler{node_of.at(asic), dev->worker_core_from_logical_core(kTxCore), table});
+                asic, InterDomainRequestHandler{node_of.at(asic), dev->worker_core_from_logical_core(kTxCore), gate});
         }
         for (const auto& [asic, dev] : device_of) {
             const auto core = dev->worker_core_from_logical_core(kRxCore);
@@ -363,7 +363,7 @@ public:
         }
     }
 
-    // The initialized per-chip request tables on this mesh, in ASIC id order.
+    // The initialized per-chip request gates on this mesh, in ASIC id order.
     std::vector<InterDomainRequestHandler> handlers() const {
         std::vector<InterDomainRequestHandler> out;
         for (const auto& [_, handler] : handler_of) {
@@ -372,9 +372,8 @@ public:
         return out;
     }
 
-    // Opens `cable`'s port as the exit toward the peer in every chip's exit table (set_inter_domain_exit), which
-    // throws unless its router is in service with no unfinished request.
-    void open_exit(size_t cable) const { set_inter_domain_exit(ports[cable], handlers()); }
+    // Allows requests toward the peer on every chip's request gate (allow_inter_domain_requests).
+    void open_gate() const { allow_inter_domain_requests(*mesh, peer, handlers()); }
 
     // The exit chip uses the worker channel. Other chips exercise the forwarding channels.
     // Enqueues sender work and returns its packet count, including packets that do not land.
@@ -383,8 +382,10 @@ public:
         const auto& port = ports[cable];
         const uint64_t exit_asic = mine[cable].asic;
         const RxRecord& to = peer_rx.front();
-        if (requests.open_exit) {
-            open_exit(cable);
+        const auto& control_plane = MetalContext::instance().get_control_plane();
+        const uint32_t out_cable = 1u << control_plane.routing_direction_to_eth_direction(port.direction);
+        if (requests.open_gate) {
+            open_gate();
         }
         distributed::MeshWorkload workload;
         uint32_t started = 0;
@@ -420,7 +421,10 @@ public:
                 kPacketsPerSender,
                 kPacketSize,
                 on_exit_chip ? 0u : 1u,
-                static_cast<uint32_t>(handler_of.at(asic).table_addr),
+                port.node.chip_id,
+                *port.node.mesh_id,
+                out_cable,
+                static_cast<uint32_t>(handler_of.at(asic).gate_addr),
                 peer};
             args.insert(
                 args.end(), {requests.progress ? base + kProgressOffset : 0u, requests.hold ? base + kHoldOffset : 0u});
@@ -632,7 +636,7 @@ TEST(InterDomainCleanup, CleanupAfterReceiverStall) {
             << get_inter_domain_control(port).sender_drained_packets - drained_before << " of " << sent;
 
         const uint32_t before = get_inter_domain_control(port).sender_drained_packets;
-        const uint32_t late = d.start_senders(cable, 1, false, {.open_exit = false});
+        const uint32_t late = d.start_senders(cable, 1);
         ASSERT_TRUE(d.finished_within(kFinishDeadline)) << "forwarded traffic into DRAIN never finished";
         const auto counted = d.control_when(port, [expected = before + late](const auto& c) {
             return c.sender_drained_packets == expected;
@@ -663,8 +667,8 @@ TEST(InterDomainCleanup, CleanupAfterReceiverStall) {
     d.done(cables);
 }
 
-// Each request looks up its exit at the start. A stop rejects and counts the next request without sending
-// any packets. A new run can send after its exit reopens.
+// Each request looks up its gate at the start. A stop rejects and counts the next request without sending
+// any packets. A new run can send after its gate reopens.
 TEST(InterDomainCleanup, RequestsStopAtTheGate) {
     constexpr uint32_t kRequests = 2;
     START_OR_SKIP(d);
@@ -673,19 +677,19 @@ TEST(InterDomainCleanup, RequestsStopAtTheGate) {
     const auto& handler = d.handler_of.at(d.mine[cable].asic);
     if (!d.is_failed()) {
         const auto was = get_inter_domain_control(d.ports[cable]);
-        d.open_exit(cable);
-        const auto start = get_inter_domain_exit_table(*d.mesh, handler);
-        d.start_senders(cable, 0, true, {.count = kRequests, .open_exit = false, .hold = true});
+        d.open_gate();
+        const auto start = get_inter_domain_request_gate(*d.mesh, handler);
+        d.start_senders(cable, 0, true, {.count = kRequests, .open_gate = false, .hold = true});
         ASSERT_TRUE(d.held(cable, 1)) << "the first request never finished";
-        auto t = get_inter_domain_exit_table(*d.mesh, handler);
-        EXPECT_EQ(t.accepted, start.accepted + 1) << "the request while the exit is open";
+        auto t = get_inter_domain_request_gate(*d.mesh, handler);
+        EXPECT_EQ(t.accepted, start.accepted + 1) << "the request while the gate is open";
         EXPECT_EQ(t.rejected, start.rejected);
         stop_inter_domain_requests(*d.mesh, d.peer, d.handlers());
         d.release(cable, kRequests);
         ASSERT_TRUE(d.finished_within(kFinishDeadline)) << "a rejected request did not end the run";
-        t = get_inter_domain_exit_table(*d.mesh, handler);
+        t = get_inter_domain_request_gate(*d.mesh, handler);
         EXPECT_EQ(t.accepted, start.accepted + 1) << "a request after the stop was accepted";
-        EXPECT_EQ(t.rejected, start.rejected + 1) << "the stopped exit was not consulted";
+        EXPECT_EQ(t.rejected, start.rejected + 1) << "the stopped gate was not consulted";
         const auto c = get_inter_domain_control(d.ports[cable]);
         EXPECT_EQ(c.state, InterDomainState::SERVICE_TRAFFIC);
         EXPECT_EQ(c.sender_drained_packets, was.sender_drained_packets);
@@ -703,10 +707,10 @@ TEST(InterDomainCleanup, RequestsStopAtTheGate) {
     d.step("reconnected");
     uint32_t sent = 0;
     if (!d.is_failed()) {
-        const auto start = get_inter_domain_exit_table(*d.mesh, handler);
+        const auto start = get_inter_domain_request_gate(*d.mesh, handler);
         sent = d.start_senders(cable, 2, true, {.first_region = kRequests});
-        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "a request after the exit reopened never finished";
-        EXPECT_EQ(get_inter_domain_exit_table(*d.mesh, handler).accepted, start.accepted + 1);
+        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "a request after the gate reopened never finished";
+        EXPECT_EQ(get_inter_domain_request_gate(*d.mesh, handler).accepted, start.accepted + 1);
     }
     d.step("resent");
     const uint32_t landed = d.landed_at_failed("landed", 2, kRequests);
