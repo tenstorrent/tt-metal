@@ -50,7 +50,7 @@ alignas(16) uint16_t krow_scatter_xy[MAX_INFLIGHT_TRANSACTIONS][abi::STREAM_MAX_
 // The seat's bank, from the header the host wrote before boot.
 uint64_t bank_size;
 uint16_t bank_noc_xy_addr[abi::BANK_ENDPOINTS];
-// True when NIU0 is in stream mode (always true on NOC0 seats and on NOC1 free_core seats).
+// True when NIU0 is in stream mode (always true on the NoC1-endpoint-tile seat and on the free-tile seat).
 bool niu0_stream_enabled;
 
 // The GDDR DMA engine can read `bytes` at `src`: inside the seat's bank, in 16 B units. SeatClient::validate() mirrors
@@ -1638,8 +1638,8 @@ FORCE_INLINE void issue_writes(
     }
 }
 
-// Managed GDDR6 MC MPFE ports (1..3 = subchannel + 1, indexed by NoC [0..1]; {0, 0} on NoC0 seat so only the bank's
-// free NoC1 seat accesses MC registers, avoiding SYSIP-400 APB arbiter contention).
+// Managed GDDR6 MC MPFE ports (1..3), in MPFE slot order (free, NoC1-endpoint, NoC0-endpoint tile). {0, 0, 0} on the
+// NoC1-endpoint-tile seat, so only the free-tile seat accesses MC registers (SYSIP-400 APB arbiter contention).
 uint8_t mpfe_ports[abi::MPFE_NUM_PORTS] = {};
 uint8_t mpfe_cur_weight[abi::MPFE_NUM_PORTS] = {};
 uint32_t mpfe_status_word[abi::MPFE_NUM_PORTS] = {};
@@ -1680,7 +1680,8 @@ __attribute__((noinline, optimize("Os"))) void mpfe_apply_weight(uint32_t idx, u
 }
 
 // Read-check managed MPFE ports at boot; write 0 only if hardware is non-zero (e.g. after a crashed/hung prior run).
-// Seats with mpfe_ports == {0, 0} (NoC0) perform zero MC accesses and leave header.mpfe_status zero.
+// A seat with mpfe_ports == {0, 0, 0} (the NoC1-endpoint-tile seat) makes no MC access and leaves header.mpfe_status
+// zero.
 __attribute__((noinline, optimize("Os"))) void mpfe_boot_check() {
     for (uint32_t idx = 0; idx < abi::MPFE_NUM_PORTS; ++idx) {
         const uint8_t port = command_block->header.mpfe_ports[idx];
@@ -1836,7 +1837,7 @@ __attribute__((noinline, optimize("Os"))) void service_boot() {
     for (uint32_t i = 0; i < abi::BANK_ENDPOINTS; i++) {
         bank_noc_xy_addr[i] = command_block->header.bank_noc_xy_addr[i];
     }
-    // Read-check managed MPFE ports (NoC1 seat only); resets to 0 if left non-zero by a prior crash.
+    // Read-check managed MPFE ports (free-tile seat only); resets to 0 if left non-zero by a prior crash.
     mpfe_boot_check();
     command_block->header.build.magic = build_block.magic;
     command_block->header.build.abi_version = build_block.abi_version;

@@ -19,20 +19,22 @@ namespace tt::tt_metal::internal::drisc_service::abi {
 inline constexpr uint32_t ABI_VERSION = 14;
 
 // GDDR6 MC MPFE round-robin weight: 0 = hardware default, 1..7 = extra round-robin slots.
-// Only the bank's free seat (NoC1) accesses MC registers (SYSIP-400 single-writer rule), managing all 3 bank ports:
-//   [0] NoC0 seat (worker_endpoint[1] / noc1_sender)
-//   [1] NoC1 seat (free_sender)
-//   [2] ordinary  (worker_endpoint[0])
+// Only the bank's free-tile seat accesses MC registers (SYSIP-400 single-writer rule). It manages the MPFE ports of
+// all 3 tiles of the bank, in this order:
+//   [0] free tile
+//   [1] NoC1-endpoint tile (worker_endpoint[1])
+//   [2] NoC0-endpoint tile (worker_endpoint[0], ordinary traffic)
 inline constexpr uint32_t MPFE_NUM_PORTS = 3;
 inline constexpr uint32_t MPFE_MAX_WEIGHT = 7;
 inline constexpr uint32_t MPFE_MAX_RETRIES = 3;
 
-constexpr uint32_t pack_mpfe_weights(uint32_t noc0_weight, uint32_t noc1_weight, uint32_t ordinary_weight = 0) {
-    return (noc0_weight & 0xFu) | ((noc1_weight & 0xFu) << 4) | ((ordinary_weight & 0xFu) << 8);
+constexpr uint32_t pack_mpfe_weights(
+    uint32_t free_weight, uint32_t noc1_endpoint_weight, uint32_t ordinary_weight = 0) {
+    return (free_weight & 0xFu) | ((noc1_endpoint_weight & 0xFu) << 4) | ((ordinary_weight & 0xFu) << 8);
 }
 constexpr uint32_t unpack_mpfe_weight(uint32_t packed, uint32_t idx) { return (packed >> (4u * idx)) & 0xFu; }
 
-// ServiceHeader::mpfe_status[idx] layout (written only by the bank's single-writer NoC1 seat; 0 on NoC0 seat):
+// ServiceHeader::mpfe_status[idx] layout (written only by the free-tile seat; 0 on the NoC1-endpoint-tile seat):
 //   [2:0]   observed weight after the last read/write (0..7)
 //   [6:4]   expected weight of the last read/write (0..7)
 //   [10:8]  MPFE port (1..3); 0 means this seat never accessed MC registers
@@ -225,11 +227,11 @@ struct ServiceHeader {
     // Host, before boot: bit N set keeps NIU N in NOC2AXI mode, as tt-metal's DRISC firmware leaves it
     // (metal_SocDescriptor::get_dram_endpoint_noc_mask). The kernel sets both NIUs to it at boot.
     uint8_t noc2axi_niu_mask;
-    // Host, before boot: GDDR6 MC MPFE ports (1..3, mirrored on channels 4..7) managed by this seat:
-    // [0] NoC0 seat, [1] NoC1 seat, [2] ordinary (worker_endpoint[0]).
-    // Only the bank's free seat (NoC1) gets non-zero ports (SYSIP-400 single-writer rule); NoC0 seat gets {0, 0, 0}.
+    // Host, before boot: GDDR6 MC MPFE ports (1..3, mirrored on channels 4..7) managed by this seat, in MPFE slot order
+    // (free, NoC1-endpoint, NoC0-endpoint tile). Only the free-tile seat gets non-zero ports (SYSIP-400 single-writer
+    // rule); the NoC1-endpoint-tile seat gets {0, 0, 0}.
     uint8_t mpfe_ports[MPFE_NUM_PORTS];
-    // Kernel: MPFE_STATUS_* per port [0..2] on the writer seat; zero on seats with mpfe_ports == {0, 0, 0}.
+    // Kernel: MPFE_STATUS_* per port [0..2] on the free-tile seat; zero on seats with mpfe_ports == {0, 0, 0}.
     uint32_t mpfe_status[MPFE_NUM_PORTS];
 };
 static_assert(offsetof(ServiceHeader, bank_size) == 24);
@@ -241,7 +243,7 @@ static_assert(sizeof(ServiceHeader) <= NOC_ALIGNMENT);
 // One client's slot. The host fills control_page, mpfe_weights and doorbell, then writes
 // request = ATTACH|gen. The kernel attaches when request is an ATTACH whose
 // gen differs from ack's and exit_mailbox holds no DETACH of that gen, applies
-// any needed MPFE weight changes (on the bank's NoC1 writer seat), and answers
+// any needed MPFE weight changes (on the bank's free-tile seat), and answers
 // ack = request. A client leaving cleanly writes exit_mailbox = DETACH|gen; when
 // its ExitWrite fd closes, on a clean exit or a crash, the KMD writes the same.
 // The kernel then stops carving the client's commands, lets its started reads and
@@ -256,7 +258,7 @@ struct ClientSlot {
     uint32_t ack;                             // kernel
     uint32_t doorbell;                        // host: commands submitted
     NocEndpoint control_page;                 // host: {host IOVA, PCIe tile coord}
-    uint32_t mpfe_weights;                    // host: pack_mpfe_weights(noc0, noc1) on writer seat; 0 otherwise
+    uint32_t mpfe_weights;                    // host: pack_mpfe_weights() on the free-tile seat; 0 otherwise
     alignas(NOC_ALIGNMENT) KernelCommand command_queue[CLIENT_QUEUE_CAPACITY];
 };
 static_assert(offsetof(ClientSlot, control_page) == 16);
@@ -288,9 +290,9 @@ struct L1CommandBlockLayout {
         base_addr + offsetof(L1CommandBlock, header) + offsetof(ServiceHeader, heartbeat);
     static constexpr uint32_t free_pull_trid_count_addr =
         base_addr + offsetof(L1CommandBlock, header) + offsetof(ServiceHeader, free_pull_trid_count);
-    static constexpr uint32_t mpfe_status_addr(uint32_t noc) {
+    static constexpr uint32_t mpfe_status_addr(uint32_t idx) {
         return base_addr + offsetof(L1CommandBlock, header) + offsetof(ServiceHeader, mpfe_status) +
-               noc * sizeof(uint32_t);
+               idx * sizeof(uint32_t);
     }
     static constexpr uint32_t slot_addr(uint32_t slot) {
         return base_addr + offsetof(L1CommandBlock, slots) + slot * sizeof(ClientSlot);

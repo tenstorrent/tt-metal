@@ -240,12 +240,11 @@ std::array<Seat, num_nocs> bank_seats(
     for (uint32_t noc = 0; noc < seats.size(); noc++) {
         seats[noc] = place_seat(soc, bank_fields, noc, logical.at(1 - noc));
     }
-    // Single writer per bank (SYSIP-400): only the free seat (NoC1) accesses GDDR MC registers, managing all 3 ports:
-    // [0] NoC0 seat (noc1_sender), [1] NoC1 seat (free_sender), [2] ordinary (worker_endpoint[0]).
+    // Single writer per bank (SYSIP-400): only the free-tile seat accesses GDDR MC registers, for all 3 tiles.
     seats[0].mpfe_ports = {0, 0, 0};
     seats[1].mpfe_ports = {
-        static_cast<uint8_t>(soc.get_gddr_mpfe_port(logical.at(1))),
         static_cast<uint8_t>(soc.get_gddr_mpfe_port(logical.at(0))),
+        static_cast<uint8_t>(soc.get_gddr_mpfe_port(logical.at(1))),
         static_cast<uint8_t>(soc.get_gddr_mpfe_port(CoreCoord{bank, 0}))};
     return seats;
 }
