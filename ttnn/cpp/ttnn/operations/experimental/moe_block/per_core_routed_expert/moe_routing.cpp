@@ -215,8 +215,7 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor>
     uint32_t experts_per_device,
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel,
-    uint32_t row_capacity) {
+    std::optional<uint32_t> num_buffers_per_channel) {
     auto out = ttnn::prim::moe_routing_index_all_gather(
         indices,
         global_expert_idx_table,
@@ -232,8 +231,7 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor>
         topology,
         chunks_per_sync,
         num_workers_per_link,
-        num_buffers_per_channel,
-        row_capacity);
+        num_buffers_per_channel);
     return {out[0], out[1], out[2], out[3], out[4]};
 }
 

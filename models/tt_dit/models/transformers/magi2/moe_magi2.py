@@ -99,9 +99,6 @@ class CoreMultiHeadMoE(Module):
         self._fused_sems: tuple | None = None
         self.last_routing: ttnn.Tensor | None = None  # the last call's routing [1, hl, R, 3k] uint16, keep_routing
         self.skip_padding = True  # padding rows to no expert (False: routed like any row; for comparisons)
-        # the most rows per device a call takes: the routing ops then build one program for every row count up to it;
-        # None: one per row count
-        self.capacity_rows: int | None = None
         # False: no ring balancing, every expert on its own SP device only (the previous group's copies unused; for
         # comparisons: the per-call plan then never moves an expert)
         self.ring_balance = True
@@ -275,7 +272,6 @@ class CoreMultiHeadMoE(Module):
             num_links=ccl.num_links, topology=ccl.topology, ring_size=lay.sp if self.ring_balance else 1,
             experts_per_device=self.local_experts,
             **ccl.get_ag_hyperparams(x_b.shape),
-            row_capacity=hl * self.capacity_rows * lay.sp if self.capacity_rows else 0,
         )  # fmt: skip
         ttnn.deallocate(x_b)
         gate, up, down = self._experts
