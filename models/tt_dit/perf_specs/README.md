@@ -98,7 +98,7 @@ spec's own `name`.
 | `model_component` | `{"name": "pipeline"}`, `{"name": "transformer_block"}`, ...; `overrides` are rejected until a model exposes them. |
 | `accuracy_mode` | A dict of the model's precision and speed settings, spelled out; `{}` is the model's defaults. An optional `name` labels it in ids. Each runner lists the keys it accepts. |
 | `machine_spec` | A name from `machines.json` (or an inline object). A Tenstorrent arch runs the tt model, any other arch the torch model. |
-| `input_spec` | The model's inputs plus `case`. `{"file": path}` values are read from a file. Wan2.2 takes `prompt`, or `prompts` (a list of `{"text", "id", "vbench"}`, inline or a JSON file such as `wan2_2/prompts/*.json`) for one clip per prompt and seed. |
+| `input_spec` | The model's inputs plus `case`. `{"file": path}` values are read from a file. Wan2.2 takes `prompt`, or `prompts` (a list of `{"text", "id", "vbench", "text_targets"}`, inline or a JSON file such as `wan2_2/prompts/*.json`) for one clip per prompt and seed. |
 | `output_spec` | `kind`, `metrics` (patterns such as `sanity.*`, `quality.vbench.*`), `timing` (`warmup_runs`, `timed_runs`), `save`. |
 | `perf_spec` | Metric name -> `{"low", "high", "baseline", "gate": "hard" or "report", "unit", "note"}`. |
 

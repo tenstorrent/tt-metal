@@ -7,8 +7,10 @@
 Names are `<group>.<name>`. Groups: `time` (seconds, always collected), `sanity` (cheap checks that a
 video is not blank, frozen or stuck), `quality` (CLIP, VBench, colour statistics; against a reference,
 drift: PSNR, SSIM, LPIPS), `artifact` (detectors for flicker, softening and seams; see `video_metrics`),
-`acc` (tensor accuracy against a reference). Video metrics are computed per clip (one clip per seed)
-and averaged; a `_worst` metric is the worst frame of any clip.
+`acc` (tensor accuracy against a reference). `quality.text.*` scores the text a clip renders against the
+words its prompt asks for (`text_fidelity`; only clips whose prompt has `text_targets`). Video metrics
+are computed per clip (one clip per seed) and averaged; a `_worst` metric is the worst frame of any clip
+(for `quality.text.*`, the worst clip).
 
 Every metric is timed (`EvalTimer`); the harness reports the seconds in result.json as
 `eval_timings_s`, so a metric that makes evaluation slow is visible.
@@ -36,6 +38,7 @@ import numpy as np
 
 from models.tt_dit.utils import video_checks
 
+from . import text_fidelity as tf
 from . import video_metrics as vm
 from .output import Output
 from .spec import ReferenceFreeModelPerfSpec
@@ -205,6 +208,29 @@ def _first_frame_pcc(output: Output, ctx: dict) -> float | None:
     return float(np.mean([video_checks.first_frame_pcc(clip, seed_image) for clip in output.clips]))
 
 
+def text_scores(clips: list[Any], targets: list[list[str] | None], fps: float) -> list[dict[str, Any] | None]:
+    """`text_fidelity.score_clip` of every clip with text targets; None for the others."""
+    return [tf.score_clip(_frames(clip), t, fps) if t else None for clip, t in zip(clips, targets)]
+
+
+def _text_scores(output: Output, ctx: dict) -> list[dict[str, Any] | None]:
+    """Text fidelity of every clip, computed once per output (OCR is the cost) and shared below."""
+    if "text" not in ctx:
+        with ctx["timer"]("quality.text (OCR)"):
+            ctx["text"] = text_scores(output.clips, output.clip_text_targets(), output.fps)
+    return ctx["text"]
+
+
+def _text_metric(key: str, reduce: Callable[[list[float]], Any] = np.mean) -> Callable[[Output, dict], float | None]:
+    def metric(output: Output, ctx: dict) -> float | None:
+        if not any(output.clip_text_targets()):
+            return None
+        values = [s[key] for s in _text_scores(output, ctx) if s is not None]
+        return float(reduce(values)) if values else None
+
+    return metric
+
+
 REFERENCE_FREE: dict[str, Callable[[Output, dict], float | None]] = {
     # The statistics the Wan2.2 tests assert on (tests/models/wan2_2/common.py).
     "sanity.std": _per_clip(video_checks.frame_std),
@@ -220,6 +246,13 @@ REFERENCE_FREE: dict[str, Callable[[Output, dict], float | None]] = {
     "artifact.sharpness": _per_luma(vm.sharpness),
     "artifact.spatial_seam": _per_luma(vm.spatial_seam),
     "artifact.temporal_seam": _per_luma(vm.temporal_seam),
+    # Rendered text, 0 to 100 (`text_fidelity`): case ignored, and with case; `_worst` is the lowest clip.
+    "quality.text.score": _text_metric("score"),
+    "quality.text.score_worst": _text_metric("score", np.min),
+    "quality.text.score_case": _text_metric("score_case"),
+    "quality.text.spatial": _text_metric("spatial"),
+    "quality.text.temporal": _text_metric("temporal"),
+    "quality.text.extra": _text_metric("extra"),  # share of OCR'd text that is no target; lower is better
 }
 
 
@@ -356,11 +389,12 @@ def reference_free(
     output: Output,
     timer: EvalTimer | None = None,
     skip: Iterable[str] = (),
+    info: dict[str, Any] | None = None,
 ) -> dict[str, float]:
     """Timing plus every host metric `output_spec["metrics"]` asks for, except those in `skip`; the
     scored metrics come from `score`. Wildcards such as `sanity.*` expand to the registered metrics that
     apply to this output; a metric named exactly but not applicable is left out, so a bound on it
-    reports `missing`."""
+    reports `missing`. When text fidelity ran, `info["text_per_clip"]` gets each clip's scores and reads."""
     values = timing_metrics(output.timings)
     requested = list(spec.output_spec.get("metrics", []))
     ctx: dict[str, Any] = {"timer": timer or EvalTimer()}
@@ -371,8 +405,20 @@ def reference_free(
                 value = fn(output, ctx)
             if value is not None:
                 values[name] = value
+    if info is not None and ctx.get("text"):
+        info["text_per_clip"] = text_per_clip(ctx["text"], output.clip_text_targets())
     check_requested(spec)
     return values
+
+
+def text_per_clip(scores: list[dict[str, Any] | None], targets: list[list[str] | None]) -> list[dict[str, Any]]:
+    """For result.json: each scored clip's targets, what it wrote for each, and its scores."""
+    out = []
+    for index, (s, t) in enumerate(zip(scores, targets)):
+        if s is not None:
+            row = {k: round(v, 4) for k, v in s.items() if k != "reads"}
+            out.append({"clip": index, "targets": t, "reads": s["reads"], **row})
+    return out
 
 
 def check_requested(spec: ReferenceFreeModelPerfSpec) -> None:
@@ -493,15 +539,38 @@ def speedups(reference_timings: dict[str, float], test_timings: dict[str, float]
     return out
 
 
+# Text fidelity of the test clip minus its reference twin's, scored against the test's text targets:
+# what an optimization cost in rendered text. Computed only when `requested` names one (OCR of both
+# sides costs ~2 s per clip). Negative is worse; `_worst` is the clip that lost most.
+TEXT_DELTA = ("quality.text.score_delta", "quality.text.score_delta_worst")
+
+
+def text_delta(reference: Output, test: Output, timer: EvalTimer | None = None) -> dict[str, float]:
+    timer = timer or EvalTimer()
+    targets = test.clip_text_targets()
+    if not any(targets):
+        return {}
+    if len(reference.clips) != len(test.clips):
+        raise MetricError(f"reference has {len(reference.clips)} clips, test has {len(test.clips)}")
+    with timer("quality.text_delta (OCR)"):
+        ref, tst = text_scores(reference.clips, targets, test.fps), text_scores(test.clips, targets, test.fps)
+    deltas = [t["score"] - r["score"] for r, t in zip(ref, tst) if t is not None]
+    return {"quality.text.score_delta": float(np.mean(deltas)), "quality.text.score_delta_worst": float(min(deltas))}
+
+
 def comparison(
     reference: Output, test: Output, requested: Iterable[str] = (), timer: EvalTimer | None = None
 ) -> dict[str, float]:
-    """Speedups plus tensor accuracy or paired video metrics; see `clip_comparison` for `requested`."""
+    """Speedups plus tensor accuracy or paired video metrics; see `clip_comparison` and `TEXT_DELTA`
+    for `requested`."""
     timer = timer or EvalTimer()
+    requested = list(requested)
     values = speedups(reference.timings, test.timings)
     if test.kind == "tensor":
         with timer("acc"):
             values.update(tensor_comparison(reference.tensor, test.tensor))
     else:
         values.update(clip_comparison(reference.clips, test.clips, requested, timer))
+        if any(_wanted(name, requested) for name in TEXT_DELTA):
+            values.update(text_delta(reference, test, timer))
     return values

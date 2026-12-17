@@ -238,7 +238,8 @@ def _section_means(profiler, iterations: list[int]) -> dict[str, float]:
 
 
 def _prompt_entries(inputs: dict[str, Any]) -> list[dict[str, Any]]:
-    """A multi-prompt config's prompts: `{"text", "id"?, "vbench"?}` entries, inline or from a JSON file."""
+    """A multi-prompt config's prompts: `{"text", "id"?, "vbench"?, "text_targets"?}` entries, inline or
+    from a JSON file. `text_targets` lists the words the prompt asks to see written (`text_fidelity`)."""
     return resolve_json(inputs["prompts"])
 
 
@@ -284,6 +285,12 @@ class Wan22PipelineRunner(Runner):
             prompts = _prompt_entries(inputs)
             if not prompts or not all(isinstance(p, dict) and isinstance(p.get("text"), str) for p in prompts):
                 raise SpecError(f"{where}: prompts must be a non-empty list of {{'text': ..., 'vbench'?: ...}}")
+            for p in prompts:
+                targets = p.get("text_targets")
+                if targets is not None and not (
+                    isinstance(targets, list) and targets and all(isinstance(t, str) and t.strip() for t in targets)
+                ):
+                    raise SpecError(f"{where}: text_targets must be a non-empty list of non-empty strings")
         if inputs["task"] not in TASKS:
             raise SpecError(f"{where}: task must be one of {list(TASKS)}")
         if (inputs["task"] == "i2v") != ("image" in inputs):
@@ -411,6 +418,7 @@ class Wan22PipelineRunner(Runner):
             seeds=list(inputs["seeds"]),
             prompts=[e["text"] for e in clip_entries] if "prompts" in inputs else [],
             vbench_info=[e.get("vbench") for e in clip_entries] if "prompts" in inputs else [],
+            text_targets=[e.get("text_targets") for e in clip_entries] if "prompts" in inputs else [],
             extra=extra,
         )
 

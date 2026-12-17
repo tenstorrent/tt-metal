@@ -1,0 +1,36 @@
+{
+  "note": "t2v_480p_text: bf16 without DBCache on the same machine, prompts and seeds",
+  "model_name": "wan2.2",
+  "model_component": {
+    "name": "pipeline"
+  },
+  "accuracy_mode": {
+    "name": "nocache",
+    "dbcache": null
+  },
+  "machine_spec": "bh-qb-2x2",
+  "input_spec": {
+    "case": "t2v-480p-text6",
+    "task": "t2v",
+    "prompts": {
+      "file": "wan2_2/prompts/text_suite6.json"
+    },
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "width": 832,
+    "height": 480,
+    "num_frames": 81,
+    "num_inference_steps": 40
+  },
+  "output_spec": {
+    "kind": "video",
+    "save": true,
+    "metrics": [
+      "sanity.*"
+    ]
+  },
+  "perf_spec": {}
+}

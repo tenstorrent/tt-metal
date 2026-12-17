@@ -1,0 +1,83 @@
+{
+  "note": "Rendered text (quality.text.*): the six text_suite6 prompts (two short pieces of text each) at three seeds on the QuietBox 2x2, bf16 without DBCache. Text scores are report-only until their seed-to-seed spread is known.",
+  "model_name": "wan2.2",
+  "model_component": {
+    "name": "pipeline"
+  },
+  "accuracy_mode": {
+    "name": "nocache",
+    "dbcache": null
+  },
+  "machine_spec": "bh-qb-2x2",
+  "input_spec": {
+    "case": "t2v-480p-text6",
+    "task": "t2v",
+    "prompts": {
+      "file": "wan2_2/prompts/text_suite6.json"
+    },
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "width": 832,
+    "height": 480,
+    "num_frames": 81,
+    "num_inference_steps": 40
+  },
+  "output_spec": {
+    "kind": "video",
+    "save": true,
+    "metrics": [
+      "sanity.*",
+      "quality.text.*"
+    ]
+  },
+  "perf_spec": {
+    "time.total_s": {
+      "low": 270.0,
+      "high": 530.0,
+      "unit": "s",
+      "note": "common.py TIMING_LIMITS (t2v, 2x2, 480, bh), applied to the mean over seeds as for the gate clips today",
+      "baseline": 303.928155
+    },
+    "sanity.shape_ok": {
+      "low": 1,
+      "baseline": 1.0
+    },
+    "sanity.std": {
+      "low": 1.0,
+      "baseline": 72.20588
+    },
+    "quality.text.score": {
+      "gate": "report",
+      "note": "rendered text vs the prompt's text_targets, 0-100, case ignored (perf/text_fidelity.py)",
+      "baseline": 58.001112
+    },
+    "quality.text.score_worst": {
+      "gate": "report",
+      "note": "lowest clip",
+      "baseline": 6.675143
+    },
+    "quality.text.score_case": {
+      "gate": "report",
+      "note": "as quality.text.score, case kept (as TextVBench scores)",
+      "baseline": 51.357085
+    },
+    "quality.text.spatial": {
+      "gate": "report",
+      "note": "mean target similarity over sampled frames",
+      "baseline": 0.54074
+    },
+    "quality.text.temporal": {
+      "gate": "report",
+      "note": "similarity of a target's text between consecutive frames",
+      "baseline": 0.635476
+    },
+    "quality.text.extra": {
+      "gate": "report",
+      "note": "share of OCR'd text that is no target; lower is better",
+      "baseline": 0.106764
+    }
+  }
+}

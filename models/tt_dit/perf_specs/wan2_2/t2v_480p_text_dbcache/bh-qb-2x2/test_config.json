@@ -1,0 +1,106 @@
+{
+  "note": "text_suite6 (see t2v_480p_text) with DBCache step caching, the T2V quality recipe of t2v_480p_vbench_dbcache.",
+  "model_name": "wan2.2",
+  "model_component": {
+    "name": "pipeline"
+  },
+  "accuracy_mode": {
+    "name": "dbcache_t2v_quality",
+    "dbcache": {
+      "high_noise": {
+        "Fn_compute_blocks": 1,
+        "Bn_compute_blocks": 0,
+        "residual_diff_threshold": 0.06,
+        "max_continuous_cached_steps": 2,
+        "warmup_interval": 1,
+        "taylorseer_order": 0,
+        "cfg_diff_compute_separate": true,
+        "max_warmup_steps": 4,
+        "max_cached_steps": 8
+      },
+      "low_noise": {
+        "Fn_compute_blocks": 1,
+        "Bn_compute_blocks": 0,
+        "residual_diff_threshold": 0.06,
+        "max_continuous_cached_steps": 2,
+        "warmup_interval": 1,
+        "taylorseer_order": 0,
+        "cfg_diff_compute_separate": true,
+        "max_warmup_steps": 2,
+        "max_cached_steps": 20
+      }
+    }
+  },
+  "machine_spec": "bh-qb-2x2",
+  "input_spec": {
+    "case": "t2v-480p-text6",
+    "task": "t2v",
+    "prompts": {
+      "file": "wan2_2/prompts/text_suite6.json"
+    },
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "width": 832,
+    "height": 480,
+    "num_frames": 81,
+    "num_inference_steps": 40
+  },
+  "output_spec": {
+    "kind": "video",
+    "save": true,
+    "metrics": [
+      "sanity.*",
+      "quality.text.*"
+    ]
+  },
+  "perf_spec": {
+    "time.total_s": {
+      "low": 60.0,
+      "high": 530.0,
+      "unit": "s",
+      "note": "common.py TIMING_LIMITS (t2v, 2x2, 480, bh), applied to the mean over seeds as for the gate clips today",
+      "baseline": 224.097836
+    },
+    "sanity.shape_ok": {
+      "low": 1,
+      "baseline": 1.0
+    },
+    "sanity.std": {
+      "low": 1.0,
+      "baseline": 72.269138
+    },
+    "quality.text.score": {
+      "gate": "report",
+      "note": "rendered text vs the prompt's text_targets, 0-100, case ignored (perf/text_fidelity.py)",
+      "baseline": 58.000247
+    },
+    "quality.text.score_worst": {
+      "gate": "report",
+      "note": "lowest clip",
+      "baseline": 7.012987
+    },
+    "quality.text.score_case": {
+      "gate": "report",
+      "note": "as quality.text.score, case kept (as TextVBench scores)",
+      "baseline": 51.323408
+    },
+    "quality.text.spatial": {
+      "gate": "report",
+      "note": "mean target similarity over sampled frames",
+      "baseline": 0.548062
+    },
+    "quality.text.temporal": {
+      "gate": "report",
+      "note": "similarity of a target's text between consecutive frames",
+      "baseline": 0.627685
+    },
+    "quality.text.extra": {
+      "gate": "report",
+      "note": "share of OCR'd text that is no target; lower is better",
+      "baseline": 0.102598
+    }
+  }
+}

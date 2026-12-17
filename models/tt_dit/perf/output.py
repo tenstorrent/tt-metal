@@ -30,6 +30,8 @@ class Output:
     # auxiliary_info) or None. Empty when every clip comes from `prompt`.
     prompts: list[str] = field(default_factory=list)
     vbench_info: list[dict[str, Any] | None] = field(default_factory=list)
+    # Each clip's `text_targets`, the words its prompt asks to see written (see `text_fidelity`), or None.
+    text_targets: list[list[str] | None] = field(default_factory=list)
     # Runner-specific values a metric may use, e.g. "expected_shape" or "seed_image".
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -40,3 +42,7 @@ class Output:
     def clip_vbench_info(self) -> list[dict[str, Any] | None]:
         """Each clip's VBench prompt-suite entry, or None."""
         return list(self.vbench_info) if self.vbench_info else [None] * len(self.clips)
+
+    def clip_text_targets(self) -> list[list[str] | None]:
+        """Each clip's text targets, or None."""
+        return list(self.text_targets) if self.text_targets else [None] * len(self.clips)
