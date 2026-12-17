@@ -27,9 +27,11 @@ namespace ttnn::experimental {
 using IndexerFusedPosition = std::variant<Tensor, uint32_t>;
 
 // The fused DSA indexer stem. Per device (s, t), D = 128, r = S / G:
-//   k       = layer_norm(sum_t' hidden @ wk, eps) * k_norm_weight + k_norm_bias -> index_kv_cache (bf8)
+//   k       = layer_norm(sum_t' hidden @ wk, eps) * k_norm_weight + k_norm_bias -> index_kv_cache (bf8 or bf4)
 //   weights = (sum_t' hidden @ weights_proj)[t * r : (t + 1) * r]               (1, 1, r, H) bf16
 //   q       = heads(qr @ wq_b)                                                  (1, H, r, 128) bf8
+// With projected_q, qr and wq_b are the two-column position terms and two-row SSMax coefficients.
+// The Q cores form heads(projected_q * (qr @ wq_b)) before rotation and bf8 packing.
 // rope_hadamard (rope_tensors {cos_matrix, sin_matrix, trans_matrix} + rotation): interleaved RoPE then @ rotation.
 //
 // ready_semaphore: the op's one counter kept across calls (the TP neighbours' ready handshake): a GlobalSemaphore of
@@ -66,6 +68,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
     std::optional<int32_t> num_links = std::nullopt,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config = std::nullopt,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors = std::nullopt,
-    std::optional<int32_t> row_blocks = std::nullopt);
+    std::optional<int32_t> row_blocks = std::nullopt,
+    const std::optional<Tensor>& projected_q = std::nullopt);
 
 }  // namespace ttnn::experimental

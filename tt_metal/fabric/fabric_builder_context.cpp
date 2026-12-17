@@ -8,6 +8,7 @@
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 #include "tt_metal/fabric/builder/fabric_edge_capability.hpp"
 #include "tt_metal/fabric/channel_trimming_import.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_describe_chip.hpp"
 #include "tt_metal/fabric/channel_trimming_io.hpp"
 #include "tt_metal/fabric/channel_trimming_report.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
@@ -93,15 +94,19 @@ bool intermesh_graph_exceeds_one_hop(const InterMeshConnectivity& connectivity) 
     return false;
 }
 
-StreamAssignment FabricBuilderContext::compute_stream_assignment([[maybe_unused]] MeshId mesh_id) const {
+CreditTransportPlan FabricBuilderContext::get_credit_transport_plan() const {
     // The router takes the credits of every VC through L1 counters, on two TX queues or on a single-ERISC router's one
     // (it zeroes the counter blocks itself there), so the credit plan is the same for every mesh.
-    const CreditTransportPlan plan{
+    return CreditTransportPlan{
         .vc0_uses_counters = true,
         .vc1_uses_counters = true,
         // VC2 has no completion register to fall back on -- the completed table stops at flat
         // position 8 and VC2's sender is position 9 -- so it rides counters wherever it exists.
         .vc2_uses_counters = intermesh_vc_config_.requires_vc2};
+}
+
+StreamAssignment FabricBuilderContext::compute_stream_assignment([[maybe_unused]] MeshId mesh_id) const {
+    const CreditTransportPlan plan = get_credit_transport_plan();
 
     std::array<uint32_t, builder_config::MAX_NUM_VCS> max_senders{};
     std::array<uint32_t, builder_config::MAX_NUM_VCS> max_receivers{};
@@ -299,7 +304,10 @@ FabricBuilderContext::FabricBuilderContext(const FabricContext& fabric_context) 
     }
     master_router_chans_.resize(num_devices_, UNINITIALIZED_MASTER_ROUTER_CHAN);
     num_initialized_routers_.resize(num_devices_, UNINITIALIZED_ROUTERS);
+    manifest_chips_ = std::make_unique<manifest::PublishedChips>(num_devices_);
 }
+
+FabricBuilderContext::~FabricBuilderContext() = default;
 
 std::unique_ptr<FabricEriscDatamoverConfig> FabricBuilderContext::create_edm_config(
     FabricTensixConfig fabric_tensix_config, eth_chan_directions direction) const {
@@ -379,6 +387,10 @@ chan_id_t FabricBuilderContext::get_fabric_master_router_chan(ChipId chip_id) co
         chip_id);
     return master_router_chans_[chip_id];
 }
+
+manifest::PublishedChips& FabricBuilderContext::get_manifest_chips() { return *manifest_chips_; }
+
+const manifest::PublishedChips& FabricBuilderContext::get_manifest_chips() const { return *manifest_chips_; }
 
 std::vector<size_t> FabricBuilderContext::get_fabric_router_addresses_to_clear() const {
     std::vector<size_t> addresses_to_clear = {
