@@ -100,6 +100,13 @@ Mm2dProgram build_batched_program(
     const bool split = (c.bl1 & BL1_SPLIT) && w_l1 && !inplace;
     const bool tt2 = ((c.bl1 & BL1_TT2) || split) && w_l1 && !inplace;
     const bool wflush = (c.bl1 & BL1_WFLUSH) && io.out_l1 && !io.out_sharded;
+    // PV: the NoCs swapped (the in0 RISC on NoC0, the in1 RISC on NoC1; still one RISC per NoC). Every read and write of
+    // both kernels is addressed for its own noc_index (bank ids, TensorAccessor), so a DRAM activation / output takes
+    // the door of the NoC it travels on (KRN's audit reads the NoC from these descriptors)
+    const bool n0 = (c.bl1 & BL1_N0) && w_l1;
+    const bool diag = (c.bl1 & BL1_DIAG) && w_l1;
+    const bool strd = (c.bl1 & BL1_STRIDE) && w_l1 && !diag;
+    const uint32_t st = std::max<uint32_t>(1u, w.gy / std::max<uint32_t>(1u, (s * G + w.gx - 1) / w.gx));
     if (inplace) {
         TT_FATAL(pcn == NF && q == w.l1_bps && G == w.l1_shard_cores.size() && !w.trb,
                  "automatmul batched: the in-place weight needs pcn = N, its batches per shard and its shard cores");
@@ -116,7 +123,11 @@ Mm2dProgram build_batched_program(
     const uint32_t nsw = pcn / sw;
     std::vector<Core> cores;
     for (uint32_t i = 0; i < s * G; ++i) {
-        cores.push_back(inplace ? w.l1_shard_cores[i] : Core{i % w.gx, i / w.gx});  // NWT-3: on the shard cores
+        // NWT-3: on the shard cores; L1SAT BL1_DIAG: on the grid's diagonals (automatmul_program_config.hpp)
+        cores.push_back(inplace ? w.l1_shard_cores[i]
+                        : diag  ? Core{(i % w.gy + i / w.gy) % w.gx, i % w.gy}
+                        : strd  ? Core{i % w.gx, (st * (i / w.gx) + i % w.gx) % w.gy}
+                                : Core{i % w.gx, i / w.gx});
     }
     const CoreRangeSet all = hw::rects_crs(cores);
     // in0: automatmul's own sender with SKIP_MCAST and AMM_NOB = bq (block j's rows start j Mt Kt pages on: batch j);
@@ -197,7 +208,7 @@ Mm2dProgram build_batched_program(
             k.defines.emplace_back("AMM_IL_SEM", std::to_string(SEM_SPLIT));
         }
         k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
-        k.config = dm(DataMovementProcessor::RISCV_1, NOC::NOC_1);
+        k.config = dm(DataMovementProcessor::RISCV_1, n0 ? NOC::NOC_0 : NOC::NOC_1);
         pd.kernels.push_back(std::move(k));
     }
     {
@@ -231,7 +242,7 @@ Mm2dProgram build_batched_program(
             k.defines.emplace_back("AMM_OUT_WFLUSH", "1");
         }
         k.named_compile_time_args = {{"cb_in1", 1}, {"cb_bias", 3}, {"cb_out", 4}, {"cb_sparsity", 7}, {"num_active", 0}};
-        k.config = dm(DataMovementProcessor::RISCV_0, NOC::NOC_0);
+        k.config = dm(DataMovementProcessor::RISCV_0, n0 ? NOC::NOC_1 : NOC::NOC_0);
         pd.kernels.push_back(std::move(k));
     }
     {

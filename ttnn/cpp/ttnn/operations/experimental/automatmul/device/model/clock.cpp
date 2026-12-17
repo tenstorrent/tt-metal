@@ -17,6 +17,7 @@
 #include <deque>
 #include <limits>
 #include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -85,11 +86,34 @@ std::deque<ModelPtr>& def_store() {
     static std::deque<ModelPtr> s;
     return s;
 }
-ModelPtr build(Contour c, std::optional<Pin> p, uint64_t cid) {
+// the contour's content hash (FNV-1a over every key and point's bits): the same contour has the same id in every
+// process, so plan-cache keys (and USE2's exported plans) carry it
+uint64_t contour_hash(const Contour& c) {
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h = (h ^ ((v >> (8 * i)) & 0xff)) * 1099511628211ULL;
+        }
+    };
+    for (const auto& [k, pts] : c) {
+        for (char ch : k.first + "|" + k.second) {
+            mix(uint64_t(uint8_t(ch)));
+        }
+        for (const auto& [f, g] : pts) {
+            uint64_t bf = 0, bg = 0;
+            std::memcpy(&bf, &f, sizeof f);
+            std::memcpy(&bg, &g, sizeof g);
+            mix(bf);
+            mix(bg);
+        }
+    }
+    return h;
+}
+ModelPtr build(Contour c, std::optional<Pin> p, uint64_t /*cid: the content hash below*/) {
     auto m = std::make_shared<Model>();
     m->contour = std::move(c);
     m->pin = p;
-    m->cid = cid;
+    m->cid = contour_hash(m->contour);
     m->gen = g_gen.fetch_add(1) + 1;
     return m;
 }

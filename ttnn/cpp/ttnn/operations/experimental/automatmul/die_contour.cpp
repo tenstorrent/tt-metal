@@ -62,7 +62,7 @@ struct Seen {
     std::optional<double> tdp;               // CAL: the lowest chip TDP limit over the mesh's dies (W)
     std::vector<std::optional<double>> tdps;  // every die's (logical device id order)
     std::string src;                          // where the contour came from (the log line, amm.clock)
-    uint64_t cid = 0;                         // the contour's identity (clk::Model::cid)
+    uint64_t cid = 0;                         // the contour's content hash (clk::Model::cid)
     std::shared_ptr<clk::ModelSlot> slot;
 };
 std::map<const tt::tt_metal::distributed::MeshDevice*, Seen> g_seen;
@@ -460,6 +460,7 @@ namespace {
 void rebuild(Seen& e) {
     const auto p = e.api_pin ? e.api_pin : e.env_pin;
     auto m = clk::make_model(e.contour, p ? std::optional<clk::Pin>(clk::Pin{*p, true}) : std::nullopt, e.cid);
+    e.cid = m->cid;  // the contour's content hash
     if (e.slot) {
         e.slot->set(std::move(m));
     } else {

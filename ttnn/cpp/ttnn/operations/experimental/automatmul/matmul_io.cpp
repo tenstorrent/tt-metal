@@ -238,6 +238,18 @@ Tensor io_impl(
     if (!a_in.is_allocated() || a_in.storage_type() != StorageType::DEVICE) {
         refuse("the input must be a tensor allocated on the device");
     }
+    // USE2 (DESIGN.md 2.51): operands on another device are user input (the device operation's TT_FATAL before)
+    if (w.storage_type() == StorageType::DEVICE && a_in.device() != w.device()) {
+        refuse("the input and the weight are on different devices");
+    }
+    if (output.has_value() && (!output->is_allocated() || output->storage_type() != StorageType::DEVICE ||
+                               output->device() != a_in.device())) {
+        refuse("output_tensor must be allocated on the input's device");
+    }
+    if (bias.has_value() && (!bias->is_allocated() || bias->storage_type() != StorageType::DEVICE ||
+                             bias->device() != a_in.device())) {
+        refuse("bias must be a tensor allocated on the input's device");
+    }
     if (a_in.logical_shape().rank() < 2) {
         refuse("input must be [..., M, K] (rank >= 2), got rank " + std::to_string(a_in.logical_shape().rank()));
     }

@@ -36,6 +36,7 @@ set(TTNN_OP_EXPERIMENTAL_AUTOMATMUL_API_HEADERS
     device/model/planner.hpp
     device/model/dispatch.hpp
     device/model/call_path.hpp
+    device/model/plan_json.hpp
     device/mode1d/mode1d_program.hpp
     device/ccl/ccl_model.hpp
     device/ccl/ccl_program.hpp
@@ -66,6 +67,7 @@ set(TTNN_OP_EXPERIMENTAL_AUTOMATMUL_SRCS
     device/model/dispatch.cpp
     device/model/planner.cpp
     device/model/call_path.cpp
+    device/model/plan_json.cpp
     device/mode1d/mode1d_program.cpp
     device/ccl/ccl_model.cpp
     device/ccl/ccl_program.cpp

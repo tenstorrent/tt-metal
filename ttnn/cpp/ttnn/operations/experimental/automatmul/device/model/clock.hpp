@@ -80,11 +80,11 @@ using Contour = std::map<Key, std::vector<Point>>;
 struct Model {
     Contour contour;         // the default contour overlaid with the device's own (cache record, Galaxy record)
     std::optional<Pin> pin;  // the device's pinned clock (amm.set_clock, AMM_AICLK_MHZ): every die of the mesh
-    uint64_t cid = 0;        // the contour's identity: changes when the device's contour does (plan-cache keys)
+    uint64_t cid = 0;        // the contour's content hash: the same in every process for one contour (plan-cache keys)
     uint64_t gen = 0;        // unique per model (curve_cached)
 };
 using ModelPtr = std::shared_ptr<const Model>;
-// own: the device's contour (nullopt: the default); cid: new_contour_id() when own changes, else the old model's
+// own: the device's contour (nullopt: the default); cid: ignored (Model::cid is the contour's content hash)
 ModelPtr make_model(const std::optional<Contour>& own, std::optional<Pin> pin, uint64_t cid);
 uint64_t new_contour_id();
 // one device's current model, shared by the device's weight layouts (WeightLayout::clock): set_clock / calibrate

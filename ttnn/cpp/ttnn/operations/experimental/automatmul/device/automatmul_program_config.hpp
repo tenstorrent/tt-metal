@@ -45,6 +45,22 @@ inline constexpr uint32_t BL1_TT2 = 1;      // L1 weight: tt-metal's in1 read (t
 inline constexpr uint32_t BL1_WFLUSH = 2;   // L1 output: each subblock flushed, one write barrier at the kernel end
 inline constexpr uint32_t BL1_SPLIT = 4;    // L1 weight: the NoC1 RISC reads the odd tiles of every block (with TT2)
 inline constexpr uint32_t BL1_INPLACE = 8;  // L1 weight sharded by batch: each core's shard is its in1 CB
+// PV (DESIGN 2.43 PV): the NoCs swapped, as tt-metal's reuse program places them: the in0 RISC (RISCV_1) reads on NoC0,
+// the in1 RISC (RISCV_0: weight reads, output writes) on NoC1. NoC0 routes X then Y, so a read's response reaches its
+// reader down the reader's own column; NoC1 routes Y then X, so the responses to readers that share a grid row share
+// that row's links (a row-shaped shard grid: P V's 8 heads on one row; exabox 286127 I0_READ 1572 cycles = the row
+// link's 1221 flits + latency). Priced per assignment (cost2d l1_link_flits).
+inline constexpr uint32_t BL1_N0 = 16;
+// L1SAT (DESIGN 2.43 L1SAT): the batched program's cores on the grid's diagonals instead of row-major: core i at
+// (x, y) = ((i mod gy + i / gy) mod gx, i mod gy), a bijection onto the gx x gy grid, so n cores take at most
+// ceil(n / gy) cores of a row and about n / gx of a column. The L1-to-L1 streams converge on the readers' rows (NoC1:
+// Y then X) or columns (NoC0: X then Y); row-major placement packs 32 readers into three rows. Not with INPLACE (the
+// shard cores). Priced per placement (cost2d l1_link_flits).
+inline constexpr uint32_t BL1_DIAG = 32;
+// L1SAT: the batched program's cores strided over the rows: core i = j gx + x at (x, (st j + x) mod gy), st =
+// gy / ceil(n / gx) for n cores, so a column's readers sit st rows apart (NoC0 brings responses down the reader's
+// column) and a row's readers spread over the columns (NoC1 along the reader's row). Not with INPLACE.
+inline constexpr uint32_t BL1_STRIDE = 64;
 
 // One program of a 2D multicast call (_mm2d.program_2d; tt-metal's MatmulMultiCoreReuseMultiCastProgramConfig program
 // reading the weight from the strip layout). A call runs its chunks as consecutive programs into one output.

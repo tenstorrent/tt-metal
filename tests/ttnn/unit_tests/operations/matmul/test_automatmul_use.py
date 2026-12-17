@@ -389,8 +389,8 @@ def test_use_mesh_independent_plans(mesh_device):
     base = {M: call(s0, w0, M) for M in Ms}
     n0 = planned()
     try:
-        c1 = amm.clock(s1)  # the second device's first sight
-        assert c1["contour_id"] != c0["contour_id"], (c1, c0)  # a model of its own
+        c1 = amm.clock(s1)  # the second device's first sight (a model of its own; the same contour has the same id)
+        assert c1["pin_mhz"] is None, c1
         amm.set_clock(s1, 800)  # (before CAL: the process model, so every device's plans moved)
         w1 = amm.prepare_weight(s1, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
         for M in (128, 2048):
