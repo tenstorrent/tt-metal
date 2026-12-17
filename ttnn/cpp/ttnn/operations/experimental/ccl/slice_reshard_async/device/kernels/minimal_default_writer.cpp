@@ -4,69 +4,56 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
 #include "api/dataflow/noc_semaphore.h"
-#include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
-#include "api/buffer_types.hpp"
+#include "experimental/kernel_args.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_routing_utils.hpp"
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_sync_utils.hpp"
 #include "cpp/ttnn/operations/ccl/ccl_host_types.hpp"
-#include "cpp/ttnn/operations/ccl/kernel_common/sharding_addrgen.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_status.h"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "cpp/ttnn/operations/ccl/common/kernels/minimal_ccl_common.hpp"
 #include <cstdint>
 #include <utility>
 
-using address_t = uint32_t;
-using tt::tt_metal::BufferType;
-using ttnn::ccl::Topology;
-
-constexpr bool is_first_chip = get_compile_time_arg_val(0);
-constexpr bool is_last_chip = get_compile_time_arg_val(1);
-constexpr uint32_t cb_output_id = get_compile_time_arg_val(2);
-constexpr bool direction = get_compile_time_arg_val(3);
+constexpr bool is_first_chip = get_arg(args::is_first_chip);
+constexpr bool is_last_chip = get_arg(args::is_last_chip);
+constexpr bool direction = get_arg(args::direction);
+constexpr uint32_t stick_size = get_arg(args::stick_size);
 
 void kernel_main() {
     ///////////////////////////////////////////////////
     // ARGS
     ///////////////////////////////////////////////////
-    uint32_t arg_idx = 0;
-    // Load the input tensor spec
-    const address_t input_tensor_address = get_arg_val<address_t>(arg_idx++);
-    const address_t output_tensor_address = get_arg_val<address_t>(arg_idx++);
-    const uint32_t stick_size = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t stick_start_id = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_sticks_to_read = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t output_outer_dim_size = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t outer_dims_to_forward = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t outer_dims_to_keep_start = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t outer_dims_to_keep_end = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t outer_dims_to_receive = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t outer_dims_from_forward = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_sticks_per_outer_dim = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t out_ready_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t out_ready_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-    size_t out_ready_sem = get_arg_val<uint32_t>(arg_idx++);
-    bool use_barrier_sem = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t barrier_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t barrier_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-    size_t barrier_sem = get_arg_val<uint32_t>(arg_idx++);
-    size_t arg_for_fab = arg_idx;
-    auto fabric_connection = FabricConnectionManager::build_from_args(arg_for_fab);
+    const uint32_t stick_start_id = get_arg(args::stick_start_id);
+    const uint32_t num_sticks_to_read = get_arg(args::num_sticks_to_read);
+    const uint32_t output_outer_dim_size = get_arg(args::output_outer_dim_size);
+    const uint32_t outer_dims_to_forward = get_arg(args::outer_dims_to_forward);
+    const uint32_t outer_dims_to_keep_start = get_arg(args::outer_dims_to_keep_start);
+    const uint32_t outer_dims_to_keep_end = get_arg(args::outer_dims_to_keep_end);
+    const uint32_t outer_dims_to_receive = get_arg(args::outer_dims_to_receive);
+    const uint32_t outer_dims_from_forward = get_arg(args::outer_dims_from_forward);
+    const uint32_t num_sticks_per_outer_dim = get_arg(args::num_sticks_per_outer_dim);
+    const uint8_t out_ready_sem_noc0_x = get_arg(args::out_ready_sem_noc0_x);
+    const uint8_t out_ready_sem_noc0_y = get_arg(args::out_ready_sem_noc0_y);
+    size_t out_ready_sem = GlobalSemaphore(global_sem::out_ready_sem).address();
+    bool use_barrier_sem = get_arg(args::use_barrier_sem);
+    const uint8_t barrier_sem_noc0_x = get_arg(args::barrier_sem_noc0_x);
+    const uint8_t barrier_sem_noc0_y = get_arg(args::barrier_sem_noc0_y);
+    size_t barrier_sem = GlobalSemaphore(global_sem::barrier_sem).address();
+    // Direction 1 sends forward, direction 0 backward; the program binds the side whose neighbour exists.
+    auto fabric_connection = FabricConnectionManager::build_from_optional_bindings(
+        fabric::get_token_if_present<"fwd">(), fabric::get_token_if_present<"bwd">());
 
-    constexpr auto dst_args = TensorAccessorArgs<4>();
-    uint32_t read_size = stick_size;
-    // Third argument page_size from runtime args overrides TensorAccessorArgs::AlignedPageSize, which may be stale on
-    // program cache hits.
-    const auto dst_accessor = TensorAccessor(dst_args, output_tensor_address, stick_size);
+    const auto dst_accessor = TensorAccessor(tensor::output);
 
     Noc noc_obj;
-    CircularBuffer cb_output(cb_output_id);
+    DataflowBuffer cb_output(dfb::out);
 
     // pre-populate packet headers
     auto pkt_hdr = PacketHeaderPool::allocate_header();
@@ -104,7 +91,6 @@ void kernel_main() {
             }
             noc_obj.async_writes_flushed();
         }
-        // Device 2.0 migration: legacy primitive retained, barrier_sem is the address of a GlobalSemaphore.
         if (!is_last_chip) {
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), 1);
         }
