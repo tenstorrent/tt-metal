@@ -605,7 +605,8 @@ void CqBacking::set_layout(Layout layout) {
 std::unique_ptr<CqBacking> CqBacking::create(
     MetalEnvImpl& env, MetalContext& ctx, ChipId device_id, uint8_t num_hw_cqs) {
     std::unique_ptr<CqBacking> backing;
-    if (env.get_cluster().is_mock_or_emulated()) {
+    // An emulated device runs metal's own dispatch firmware on emulated cores, so it needs real CQ memory.
+    if (!env.get_cluster().runs_dispatch_firmware()) {
         backing = std::make_unique<MockCqBacking>(env, ctx, device_id, num_hw_cqs);
     } else if (env.get_rtoptions().get_dram_backed_cq()) {
         backing = std::make_unique<DramCqBacking>(env, ctx, device_id, num_hw_cqs);

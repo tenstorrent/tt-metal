@@ -23,7 +23,6 @@
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "tt_metal/fabric/hw/inc/linear/addrgen_api.h"
 #include "tt_metal/fabric/hw/inc/mesh/api.h"
-#include "dispatch_active.hpp"
 #include "dispatch_common.hpp"
 
 #include <cstdint>
@@ -47,8 +46,6 @@ constexpr uint32_t max_payload = get_named_compile_time_arg_val("max_payload") &
 constexpr uint32_t owner_blocks_max = get_named_compile_time_arg_val("owner_blocks_max");
 constexpr uint32_t cb_ctrl = get_named_compile_time_arg_val("cb_ctrl");
 constexpr uint32_t cb_send = get_named_compile_time_arg_val("cb_send");
-constexpr uint32_t active_from = get_named_compile_time_arg_val("active_from");  // (dispatch_active.hpp)
-constexpr uint32_t chunk_start_cb = get_named_compile_time_arg_val("chunk_start_cb");
 constexpr uint32_t sem_go =
     get_named_compile_time_arg_val("sem_go");  // the reader's release, ring counters, its done flag
 constexpr uint32_t sem_filled = get_named_compile_time_arg_val("sem_filled");
@@ -365,9 +362,6 @@ struct PortSender {
 };
 
 void kernel_main() {
-    if (dispatch_inactive<active_from, chunk_start_cb>(0)) {
-        return;
-    }
     initialize_port();
     size_t fabric_arg = PortSenderRuntimeArgs::fabric_connection;
     auto connection = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(fabric_arg);
