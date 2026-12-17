@@ -14,7 +14,7 @@
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 
-#include "tt-metalium/execution/slow_dispatch.hpp"
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "tt_metal/impl/dispatch/kernels/cq_commands.hpp"
 #include "tt_metal/impl/dispatch/command_queue_common.hpp"
 
@@ -1034,7 +1034,7 @@ static_assert(
 
 inline bool is_quasar_sim() {
     const auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
-    return rtoptions.get_simulator_enabled() &&
+    return rtoptions.is_simulator_or_emulated() &&
            tt::tt_metal::MetalContext::instance().hal().get_arch() == tt::ARCH::QUASAR;
 }
 
