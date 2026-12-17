@@ -7943,6 +7943,11 @@ get_noc_addr); price: every slot is written each call (zeros included), so the b
 Audit (krn_audit, 13 new cases: th 1 / 4 / 8 / 16 incl. bf8 tiny, transposed tiles, L1 width / block-sharded experts,
 DRAM-sharded output on QB2 / Galaxy geometry) clean fabric off and FABRIC_BIT=1; regular picks unchanged.
 
+*tt-metal hang (SPM2, exabox 289366):* ttnn.sparse_matmul with indices and a's outer batches > 1 (e.g. a [1, 2, 32, K],
+3 ids) hangs: its in0 sender multicasts batchA x k batches, its compute loops num_active = k (sparse factory
+num_batch_compute). automatmul serves that mode (every outer batch takes the k slots); its tests compare it with torch
+only and the ABBA marks it "tt hangs". Not filed upstream (write-up for the user: scratchpad/spm/tt_sparse_hang.md).
+
 *Tests* (`test_automatmul_sparse.py`): b-sparse every mask (top-k, all-zero, all-active, one, -0.0) with and without
 nnz; decode bf16 / bf8 / bf4 weights, DRAM / L1 output; a-sparse [1, 8] / [2, 8] batches; a and b sparse; indexed (b, b
 over 2 outer batches, a and b); compact output; dtypes (bf8 / fp32 / bf4 activation, bf8 / fp32 output); L1 activation,
