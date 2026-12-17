@@ -2,15 +2,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""``ttml.ops.conv.grouped_dynamic_causal_conv`` against z-lab DFlash 2's convolution, in the shapes post-training uses.
+"""``ttml.ops.conv.grouped_dynamic_causal_conv`` against a torch reference, in the shapes training uses.
 
-The torch reference is upstream's ``_grouped_dynamic_convolve`` and ``GroupedDynamicCausalConv``
-(https://github.com/z-lab/dflash/blob/07ebd93db9f472af339b644bb70221ad8428328a/dflash/model.py, MIT), run per
-block: a DFlash 2 drafter convolves each draft block on its own, so training puts one block per batch row and
-ttml takes the same rows flattened, ``[1, 1, blocks * block_size, C]``.
+The convolution is causal within each block of rows: no output row reads a row of another block. The torch
+reference takes one block per batch row, ``[blocks, block_size, C]``, and ttml takes the same rows flattened,
+``[1, 1, blocks * block_size, C]``.
 
-The tests go from the op alone, to upstream's module (``kernel_projection`` + ``prepare`` + ``finish``), to a DFlash 2
-decoder layer with attention swapped for its output projection, to a few AdamW steps on that layer.
+The tests go from the op alone, to a module that pairs two convolutions around a linear (a projection that produces
+both dynamic kernels, ``prepare`` and ``finish``), to a decoder layer with attention swapped for its output
+projection, to a few AdamW steps on that layer.
 """
 
 import numpy as np
@@ -44,21 +44,24 @@ def _reset_graph():
     ttml.autograd.AutoContext.get_instance().reset_graph()
 
 
-# --- torch reference (upstream, formatting only) -------------------------------------------------------------------
+# --- torch reference -------------------------------------------------------------------------------------------------
 
 
-def _grouped_dynamic_convolve(hidden, dynamic, base, group_size):
-    batch, length, hidden_size = hidden.shape
-    groups = hidden_size // group_size
-    blocks = hidden.view(batch, length, groups, group_size)
-    dynamic = dynamic.view(batch, length, base.shape[0], groups, 1)
-    output = torch.zeros_like(blocks)
-    for offset in range(base.shape[0]):
-        values = blocks if offset == 0 else F.pad(blocks[:, :-offset], (0, 0, 0, 0, offset, 0))
-        kernel = base[offset].view(1, 1, groups, group_size).to(hidden.dtype)
-        output = output + kernel * values
-        output = torch.addcmul(output, dynamic[:, :, offset], values)
-    return output.view_as(hidden)
+def _reference_conv(x, dynamic, base, group_size):
+    """The op's definition, one tap at a time. With x [rows, T, C] (one block per row), dynamic [rows, T, K * groups]
+    (tap k of group g at column k * groups + g) and base [K, C]:
+
+        out[r, t, c] = sum_{k < K} (base[k, c] + dynamic[r, t, k, c // group_size]) * x[r, t - k, c]
+
+    where x[r, t - k] is zero for t < k."""
+    rows, length, channels = x.shape
+    taps = base.shape[0]
+    per_channel = dynamic.reshape(rows, length, taps, channels // group_size).repeat_interleave(group_size, dim=-1)
+    out = torch.zeros_like(x)
+    for k in range(taps):
+        delayed = torch.cat([x.new_zeros(rows, k, channels), x[:, : length - k]], dim=1)
+        out = out + (base[k] + per_channel[:, :, k]) * delayed
+    return out
 
 
 def _rmsnorm(x, gamma):
@@ -118,7 +121,7 @@ def _conv(x, dynamic, base):
     [(64, 512), (512, 6144)],
     ids=["64x512", "b512x6144"],
 )
-def test_op_matches_upstream(blocks, hidden):
+def test_op_matches_reference(blocks, hidden):
     g = torch.Generator().manual_seed(0)
     groups = hidden // GROUP
     x = _bf16((blocks, BLOCK, hidden), generator=g).requires_grad_()
@@ -126,7 +129,7 @@ def test_op_matches_upstream(blocks, hidden):
     base = _bf16((KERNEL, hidden), generator=g).requires_grad_()
     grad_out = _bf16((blocks, BLOCK, hidden), generator=g)
 
-    out = _grouped_dynamic_convolve(x, dyn, base, GROUP)
+    out = _reference_conv(x, dyn, base, GROUP)
     out.backward(grad_out)
 
     x_t, dyn_t, base_t = _ttml(x), _ttml(dyn), _ttml(base.view(1, 1, KERNEL, hidden))
@@ -154,7 +157,7 @@ def test_op_with_padded_groups(blocks, hidden):
     dyn = _bf16((blocks, BLOCK, KERNEL * groups), generator=g).requires_grad_()
     base = _bf16((KERNEL, hidden), generator=g).requires_grad_()
     grad_out = _bf16((blocks, BLOCK, hidden), generator=g)
-    out = _grouped_dynamic_convolve(x, dyn, base, GROUP)
+    out = _reference_conv(x, dyn, base, GROUP)
     out.backward(grad_out)
 
     dyn_padded = torch.zeros(blocks, BLOCK, KERNEL, padded)
@@ -174,40 +177,37 @@ def test_op_with_padded_groups(blocks, hidden):
     _assert_close(_grad(base_t, base.shape), base.grad, "grad base kernel")
 
 
-# --- upstream's module: kernel_projection, prepare, finish -----------------------------------------------------------
+# --- two convolutions around a linear: kernel_projection, prepare, finish --------------------------------------------
 
 
 class TorchConv(torch.nn.Module):
-    """Upstream ``GroupedDynamicCausalConv``."""
+    """Two convolutions that share one projection. ``kernel_projection`` (no bias) maps the input to both dynamic
+    kernels at once, ``2 * K * groups`` columns; ``prepare`` convolves the input with the first one and
+    ``base_kernel[0]`` and hands back the second, which ``finish`` applies with ``base_kernel[1]`` to whatever the
+    caller computed in between."""
 
     def __init__(self, hidden, g):
         super().__init__()
-        groups = hidden // GROUP
         self.base_kernel = torch.nn.Parameter(_bf16((2, KERNEL, hidden), 0.5, generator=g))
-        self.kernel_projection = torch.nn.Linear(hidden, 2 * KERNEL * groups, bias=False)
-        with torch.no_grad():
-            self.kernel_projection.weight.copy_(_bf16(self.kernel_projection.weight.shape, hidden**-0.5, generator=g))
+        projection = _bf16((2 * KERNEL * (hidden // GROUP), hidden), hidden**-0.5, generator=g)
+        self.kernel_projection = torch.nn.Parameter(projection)
 
-    def prepare(self, hidden):
-        groups = hidden.shape[-1] // GROUP
-        dynamic = self.kernel_projection(hidden).view(*hidden.shape[:-1], 2, KERNEL, groups)
-        return (
-            _grouped_dynamic_convolve(hidden, dynamic[..., 0, :, :], self.base_kernel[0], GROUP),
-            dynamic[..., 1, :, :],
-        )
+    def prepare(self, x):
+        first, second = (x @ self.kernel_projection.T).chunk(2, dim=-1)
+        return _reference_conv(x, first, self.base_kernel[0], GROUP), second
 
-    def finish(self, hidden, dynamic):
-        return _grouped_dynamic_convolve(hidden, dynamic, self.base_kernel[1], GROUP)
+    def finish(self, x, dynamic):
+        return _reference_conv(x, dynamic, self.base_kernel[1], GROUP)
 
 
 class TtmlConv:
     """The same module on ttml. ``kernel_projection`` is held as its prepare and finish halves (rows ``[:K*G]`` and
-    ``[K*G:]`` of upstream's weight), each a linear, so no autograd slice is needed between them."""
+    ``[K*G:]`` of the torch weight), each a linear, so no autograd slice is needed between them."""
 
     def __init__(self, ref: TorchConv):
         hidden = ref.base_kernel.shape[-1]
-        half = ref.kernel_projection.weight.shape[0] // 2
-        w = ref.kernel_projection.weight.detach()
+        half = ref.kernel_projection.shape[0] // 2
+        w = ref.kernel_projection.detach()
         self.projection = [_ttml(w[:half].view(1, 1, half, hidden)), _ttml(w[half:].view(1, 1, half, hidden))]
         b = ref.base_kernel.detach()
         self.base = [_ttml(b[0].view(1, 1, KERNEL, hidden)), _ttml(b[1].view(1, 1, KERNEL, hidden))]
@@ -221,15 +221,15 @@ class TtmlConv:
 
     def check_grads(self, ref: TorchConv, what):
         hidden = ref.base_kernel.shape[-1]
-        half = ref.kernel_projection.weight.shape[0] // 2
-        grad_w = ref.kernel_projection.weight.grad
+        half = ref.kernel_projection.shape[0] // 2
+        grad_w = ref.kernel_projection.grad
         for i, (w, rows) in enumerate(zip(self.projection, (slice(0, half), slice(half, None)))):
             _assert_close(_grad(w, (half, hidden)), grad_w[rows], f"{what} kernel_projection half {i}")
         for i, b in enumerate(self.base):
             _assert_close(_grad(b, (KERNEL, hidden)), ref.base_kernel.grad[i], f"{what} base_kernel[{i}]")
 
 
-def test_module_prepare_finish_matches_upstream():
+def test_module_prepare_finish_matches_reference():
     blocks, hidden = 64, 512
     g = torch.Generator().manual_seed(1)
     ref = TorchConv(hidden, g)
@@ -252,11 +252,11 @@ def test_module_prepare_finish_matches_upstream():
     conv.check_grads(ref, "conv")
 
 
-# --- a DFlash 2 decoder layer, attention replaced by its output projection -------------------------------------------
+# --- a decoder layer, attention replaced by its output projection ----------------------------------------------------
 
 
 class TorchLayer(torch.nn.Module):
-    """Upstream's decoder layer order around the convolutions (``dflash/model.py``), with ``o_proj`` in place of
+    """A pre-norm decoder layer with a convolution pair around each of its two sublayers, and ``o_proj`` in place of
     attention: attention has its own fused fw/bw ops in ttml and does not touch the convolution's gradients."""
 
     def __init__(self, hidden, intermediate, g):
