@@ -49,3 +49,28 @@ cell; a miss lands nothing and the coordinator decides.
   (height, width). 736x416 = latent 26x46 = 13x23 patches a frame; 48-26 and 84-46 are even, so the low-frequency noise crop
   holds. Tables keyed on the first pass (LCM device step, chroma ramp trim at 896x512) do not list the new size: the arm
   sends MINIMAX_H3_LCM_DEVICE_STEP=1, and the driver lists the chroma cell for its own process.
+- 19:42 PST 12-16: switch code on branch ttp/t2040-erosmax-web-default-the-card-s-0-3-mp-fi, commit 8147c9bed5a3 (policy.py
+  LOWRES_SIZE_ENV + _lists False at a named size; pipeline _lowres_stage reads the size). CPU tests not written yet. No clip
+  exists, no job sent.
+- Sol placement of the card (order 7006), read from files, no device job:
+  - Card README `/home/smarton/fasth3/data/t1030/card/README.md:25`: "Samples LCM/simple, 8-12 steps with 10% VSA sparsity or
+    13% SLA sparsity on all blocks with start at 0.2. ... First pass MP resolution around 0.4-0.6 will produce better
+    quality." (736x416 is 0.31 MP, under the card's own advice; 896x512 is 0.46 MP.)
+  - Card workflows (`.../card/workflow/SampleWorkFlowTwoPassOptimized/Newer Ref2va ErosMax/*.json`, node 100
+    BlockSparseAttention): `['sla', 13, 0.2, 1, '', ...]` = keep 13 %, start 0.2, end 1, all blocks; the node sits on the
+    model that feeds BOTH passes (pass 1 lcm/simple 8 steps; pass 2 linear_quadratic 3 steps, denoise 0.3).
+  - Authors' node `/home/smarton/fasth3/data/t1125/comfyui/comfy_extras/nodes_sparse_attention.py:94`: dense while
+    `sigma > sigma_start`; `:354-355` sigma_start = percent_to_sigma(0.2) = 0.9796 at shift 12 (t803/NOTES.md:69-74).
+  - Our 8 small forwards run at sigma 1.0, 0.988, 0.973, 0.952, 0.923, 0.878, 0.800, 0.632: small 1-2 dense, 3-8 sparse.
+    The 3 full forwards (0.813, 0.618, 0.347) are below 0.9796 too: under the card's wiring all 3 are sparse as well.
+  - Keys: H3_SOL_ATTN=1 + H3_SOL_DENSE_STEPS=2 (preset tau 1.13, all blocks). What the tree cannot express: (1) no key
+    puts Sol on a first-stage pass (`_is_sol_dense_step` returns dense for first_stage before any key; `_set_sol_attention`
+    sets Sol only when not first_stage), so ssmall runs through a process patch in the driver (as t1998's _sol_on_refine);
+    (2) the node keeps a fixed top 13 % (top-k); the tree's tau 1.13 is a threshold that keeps about 12.9 % on average.
+  - Arm ssmall as ordered = small 3-8 sparse, small 1-2 dense, full 1-3 dense. The card's whole wiring = ssmall + Sol on
+    the 3 full forwards; that half is task 1998's arm sol3 (still-quarter flicker miss on all three seeds).
+- Addendum to the arms (before any clip): if a 600 s job holds it, arm scard = the card's whole wiring (small 3-8 and full
+  1-3 sparse) is rendered beside ssmall under the same lines and counting as above. It is reported, not a landing arm
+  of its own order.
+- Next: CPU tests for the switch (test_lowres_steps_minimax_h3.py), then copy the t1998 kit here (arms srv, small03,
+  ssmall[, scard]), stage on yyz2-c21u08, device-lint, send.
