@@ -1324,11 +1324,12 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_topk_xl": {
-        "version": 2,
+        "version": 3,
         "columns": [
             "blaze_compat",
             "chunk_base",
             "chunk_base_mode",
+            "copy_only",
             "core_id",
             "dest_acc",
             "dest_sync",
@@ -1361,6 +1362,8 @@ PERF_TEST_SCHEMAS = {
         ],
         "aliases": {},
         "test_name_aliases": {"perf_topk_xl": "perf_topk_xl"},
+        # Before the copy-only mode every row ran the full topk program.
+        "column_defaults": {"copy_only": False},
     },
     "perf_topk_xl_split": {
         "version": 2,
