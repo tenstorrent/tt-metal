@@ -546,6 +546,16 @@ In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb
 double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, double req_bytes, double occ, double f,
                   double act_b, bool lb) {
     const double fk = f * 1e3;
+    if (cfg.subdev && cfg.w_interleaved && cfg.geo && req_bytes > 0.0 && debug::get_or("1D_SDDOOR", "") == "1") {
+        // FIT-3 (DESIGN.md 2.47): a sub-device's interleaved read through the door model (as the 2D strip's
+        // in1_door_us): the busiest bank's reads at noc::door_read_cycles (the channel behind the column FIFO's
+        // head-of-line with all four doors of each column busy, the per-request floor, the flits), its activation
+        // pages at the channel rate, instead of CH_MED (FITTED). Debug hook 1D_SDDOOR (_debug.py): "1" opts in
+        // (A / B only; held until its pick moves are measured: Galaxy sub84 / sub86o in place ibw 8 -> 16, QB2
+        // sub86o in place and d1-d3 sub84 / sub86o in0 tt -> amm)
+        const double chb = noc::ch_bclk(f);
+        return (occ / req_bytes * noc::door_read_cycles(req_bytes, f, 4) + act_b / chb) / fk;
+    }
     if (cfg.w_interleaved || !cfg.geo) {  // no geometry / interleaved: the busiest bank at CH_MED (FITTED, see above)
         return (occ + act_b) / (ch_blind(req_bytes, CH_MED()) * fk);
     }

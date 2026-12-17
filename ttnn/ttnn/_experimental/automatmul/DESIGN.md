@@ -9685,6 +9685,19 @@ pcn 4 ibw 8 16.26 (17.21), pcn 4 ibw 16 16.22 (17.56), pcn 2 ibw 8 15.85 -> 16.6
 whole set unchanged at three decimals (+0.006 / 0.057). The remaining ~1 us is in the fill (first request ~0.6 k after
 the kernel starts) and the tail (~4-5 k from the last landing to the end): FIT-3 in §4.
 
+The same link explains the Galaxy: its sub-device rectangle (logical x 0-7) sits on physical columns 1, 3-7, 10, 11, so
+the bank-4 columns read by the cores at x = 10 do not cross the row-11 link: 12 columns a block instead of QB2's 15-16
+(1.73 k against 2.3 k cycles), and the Galaxy runs pcn 2 ibw 8 in 13.9 us against QB2's 18.08. The price had it at
+14.76 (+6 %) because CH_MED (36.75 B/clk at 1088 B: 1.9 k a block) binds there before the link. **Held (debug hook
+1D_SDDOOR=1): the sub-device's interleaved read through the door model** (ch_time_us: the busiest bank's reads x
+noc::door_read_cycles at the read size with the four doors of a column busy, + the activation pages at the channel;
+the 2D strip's in1_door_us form) in place of CH_MED (F). Galaxy pcn 2 ibw 8 14.76 -> 14.16 (13.9 measured; accuracy
++0.06 -> +0.02 / -0.02 on its three records); QB2 unchanged (the link binds). It moves 3 of 332 picks and 6 of 498:
+Galaxy sub84 / sub86o in place pcn 2 ibw 8 -> ibw 16 (14.76 -> 13.57 priced, unmeasured; on QB2 ibw 16 measured 2.8 %
+slower than ibw 8: the block-depth loss, §2.46 BLK-1, which no 1D price outside trb has), QB2 sub86o in place and QB2
+d1-d3 sub84 / sub86o in place in0 tt -> amm (14.44 -> 13.29). Not landed until those moves are measured (Galaxy and
+QB2 arms; the ibw 16 move is expected to fail until the depth loss is priced).
+
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
   release early round with two or more reads is hidden by the writer's wait for its last subblock); 551-config
@@ -11642,8 +11655,9 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   il_starve stays trb-only; DBK-1's replacement for [K, N] needs the run-ahead window measured per regime (zones of
   il_head at ibw 1 and q27 at ibw 5), not this form.
 - **FIT-3 (2026-12-17, §2.47): the sub-device il read (sub84).** Priced on CH_MED (F) with NAT-4's busiest response
-  link (L1W). Part 1 landed: the link counts flits (header included), see §2.47 FIT-3. Open: the remaining ~1 us
-  (QB2 -6 %), the Galaxy's +6 % (pcn 2 ibw 8, 13.9 us measured, 14.76 priced; no Galaxy zones), and the term's
+  link (L1W). Part 1 landed: the link counts flits (header included), see §2.47 FIT-3. Part 2 held (1D_SDDOOR=1, the
+  door model in place of CH_MED: Galaxy +6 % -> +2 %; 3 + 6 pick moves to measure). Open: the remaining ~1 us
+  (QB2 -6 %: fill and tail), the block-depth loss that makes ibw 16 look cheaper than ibw 8, and the term's
   dependence on the readers' physical columns (east or west of the x = 9 doors), which the harvest-free planning
   (HRV2) may have to replace by a bound.
 
