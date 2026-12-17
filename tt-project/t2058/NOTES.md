@@ -199,3 +199,30 @@ Next step (the wake)
 4. Book box hours per job (`tt-project/harness/bin/fasth3-box-hours add blx04 2058 <s> <what>`), obligation progress every 2 h.
 5. Final message once `$Q/chain.done`: stage split (`fasth3_ab.py table`), settings table (`setup.jsonl`: switches, pins, sol_config; the
    cards; 5712), reconcile lines, gap to 8.0 s, the plain answers. Not in the chain: a card set-up arm for Flash, the 10-at-once rows, p4x.
+
+## Run 8379 (04:05-04:20 PST 12-17): pair rows, table script, guard pattern, Console clips beside the pairs
+- `table2058.py [arm ...]`: one line per arm and case over the timed clips (mean a clip with the per-clip values, forwards x
+  s/forward, text + denoise (set-up) + decode + audio, residue, export, load, AICLK, jobs, gap to 8.0 s). rows2058.py gives
+  the median; the rows in the user's chat at 03:34 PST were medians. Say which one a number is.
+- New rows (single clips, blx04, AICLK 1350, 10 s 1344x768, seeds 42/43/44):
+  - same-submit pair, job 384, HyperFlow 8 forwards text: his Sol (phs1) 13.62/13.65/13.95 s, 8 x 1.385, text 0.19 + denoise
+    11.40 (set-up 0.32) + decode 2.02 + audio 0.07, load 27-30; ours with his Sol settings (poc1) 13.12/13.12/13.17 s,
+    8 x 1.402, text 0.22 + denoise 11.41 (set-up 0.19) + decode 1.43 + audio 0.07, load 44. Denoise equal; 0.5 s in decode.
+  - ohc (job 383): text 13.14/13.15/13.14 s; first + last 14.61/14.55/14.52 s, 8 x 1.526, denoise 12.42, decode 1.43.
+  - hfs text (job 386): 10.25/10.38/10.30 s, 6 x 1.298, denoise 8.09 (set-up 0.30), decode 1.89; tracker 12.1.
+- His guard on first + last with Sol: job 374 (hhs, `578 of 2016 video conditioning rows changed during denoising; the
+  loop's write mask is wrong and the conditioning is not being honoured`) and job 386 (hfs, 615 of 2016; log
+  out/hfs/run-p10-1217-040523.log line 1290). Both: four text clips of n243 ran before in the same process, s41 first + last
+  passed, s42 tripped. Job 377 (hhs resend: text on disk, so the process ran only first + last: warm-up s41, s42, s43, s44)
+  passed. His dense arm with text before passed (job 371); ours with his Sol settings with text before passed (job 383).
+  Cause not established. The pair's `pe` phase renders only first + last in each process (the order of job 377), so its
+  plan was left as it is. hfs.p10.2 is job 388 (submitted 04:11 PST after a live stream held blx04 for 2 min).
+- Console captured clips (LightX2V, another model, own noise) copied into pairs/same-submit-st1-n243-t-s42..44 as
+  `console-captured-lightx2v-<token>.mp4`, with an `arms["console-captured"]` entry and a `files` entry in each manifest.
+- Box hours booked: jobs 383 (272 s), 384 (363 s), 386 (212 s). Not booked yet: 388 and later.
+- Notes: ROWS note 04:13 PST; obligation progress o1128, o1129 at 04:13 PST (next due by 06:13 PST); reply to ltx-rt-mac
+  filed as 68ca68e30f95fd50. Chat `message` of this run's hand-off holds only the new rows.
+- Next (the wake after `$Q/chain.done` or a failed step): `python_env/bin/python tt-project/t2058/table2058.py`; book box
+  hours of jobs 388+ from chain-steps.log; make pairs for the 10 s arms that came in (pair2058.py); the final message with
+  the settings table (setup.jsonl of each arm, the cards, server change 5712), reconcile lines, gap to 8.0 s, one line per
+  arm, plain answers; obligation receipts. Not in the chain: 10-at-once rows (the driver calls the pipelines directly).
