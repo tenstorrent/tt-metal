@@ -1,0 +1,19 @@
+#!/bin/bash
+# Task 2040: put the job's own files on the ErosMax lane of yyz2-c21u08 (CPU only, no device, no weights, no tree):
+#   bash stage2040-box.sh
+# job/ (driver, fasth3_ab.py, body), in/ (home.png, prompt.txt: about 0.9 MB), job.env (the lane's build as TT_METAL_HOME).
+# Then reads back: hashes against the local files, the body's syntax, the collect-only check, the free room.
+set -uo pipefail
+cd /home/smarton/fasth3/tt-metal || exit 2
+BOX=yyz2-c21u08; T=/mnt/raid/smarton/fasth3-c21u08; Q=$T/t2040; H=tt-project/t2040; IN=/home/smarton/fasth3/data/t1912/in
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=30"
+F="$H/drive2040.py $H/fasth3_ab.py $H/run2040-box.sh"
+for f in $F $IN/home.png $IN/prompt.txt; do [ -s $f ] || { echo "stage2040: missing $f"; exit 3; }; done
+$SSH $BOX "mkdir -p $Q/job $Q/in $Q/cwd $Q/tmp $Q/out && cat $T/t2003/job.env > $Q/job.env.new && grep -q '^TT_METAL_HOME=$T/build-91b739f8f40b' $Q/job.env.new && mv $Q/job.env.new $Q/job.env" || { echo "stage2040: folders or job.env failed"; exit 7; }
+scp -q -o BatchMode=yes -o ConnectTimeout=30 $F $BOX:$Q/job/ || { echo "stage2040: scp job failed"; exit 7; }
+scp -q -o BatchMode=yes -o ConnectTimeout=30 $IN/home.png $IN/prompt.txt $BOX:$Q/in/ || { echo "stage2040: scp in failed"; exit 7; }
+LOCAL=$(sha256sum $F $IN/home.png $IN/prompt.txt | cut -c1-16 | tr '\n' ' ')
+REMOTE=$($SSH $BOX "cd $Q && sha256sum job/drive2040.py job/fasth3_ab.py job/run2040-box.sh in/home.png in/prompt.txt | cut -c1-16 | tr '\n' ' '")
+[ "$LOCAL" = "$REMOTE" ] || { echo "stage2040: hashes differ: local $LOCAL remote $REMOTE"; exit 6; }
+echo "stage2040: 5 files on $BOX:$Q, hashes equal ($LOCAL)"
+$SSH $BOX "cd $Q && bash -n job/run2040-box.sh && echo 'body syntax ok'; cut -c1-120 job.env; nice -n 19 timeout 240 bash job/run2040-box.sh 570 j4-0 check 2>&1 | tail -n 4 | cut -c1-240; rm -rf $Q/out/j4/check; df --output=avail -BM /mnt/raid | tail -n 1"

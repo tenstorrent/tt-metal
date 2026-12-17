@@ -84,3 +84,16 @@ cell; a miss lands nothing and the coordinator decides.
   H3_SOL_ATTN=1 H3_SOL_DENSE_STEPS=2 and a process patch around the low-res denoise so its Sol calls see
   first_stage=False; scard if a job holds it), check the plan against 570 s, stage on the lane, device-lint, send
   through the yyz2-c21u08 broker (job A = srv + small03, job B = srv + ssmall), detached chain, hand off waiting.
+- 19:53 PST: whole-file CPU run of the two test files: 424 passed, 0 failed (/tmp/t2040-files.log). Kit copied from
+  tt-project/t1998 (names 1998 -> 2040), not yet edited: drive2040.py, run2040-box.sh, stage2040-box.sh,
+  chain2040-box.sh and the readers (after/rows/pairs/pic/flk/gate/judge/secs/index/crop/handoff/finish). The readers
+  still carry task 1998's arm names and bars: check each against the Rule above before its output is used.
+  The lane's build-91b739f8f40b fits head d6bd9cd803a3 (build inputs equal to tree 4f60c90b109a's); the head needs its
+  own tree on the lane (tree-d6bd9cd803a3, staged with --link-dest against tree-44077ab2fda3).
+  The chroma trim table covers job kind "image" only (start picture only): the first + last cell does not take it, so
+  small03 needs no patch of it. REFINE_COLOR_CONST lists only the 3 + 1 Euler form: not this cell either.
+  Job plan: j1 = srv + small03 (MINIMAX_H3_LOWRES_SIZE=736x416), j2 = srv + ssmall (H3_SOL_ATTN=1,
+  H3_SOL_DENSE_STEPS=2, driver patch that lets the small stage run under the Sol schedule: small 1-2 dense, 3-8
+  sparse, full forwards dense), j3 = srv + scard (the card's whole wiring, full forwards sparse too; not a landing
+  arm). Each one broker job of at most 600 s with BROKER_BOX_QUIET=1.
+  Next: edit the driver and the three scripts, stage on the lane, ledger entries, launch the chain detached.
