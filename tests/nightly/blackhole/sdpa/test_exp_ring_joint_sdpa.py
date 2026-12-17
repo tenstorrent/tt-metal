@@ -216,9 +216,7 @@ def run_exp_ring_joint_sdpa_nightly(
             fabric_config,
             ttnn.FabricReliabilityMode.STRICT_INIT,
             None,
-            ttnn.FabricTensixConfig.DISABLED,
-            ttnn.FabricUDMMode.DISABLED,
-            ttnn.FabricManagerMode.DEFAULT,
+            fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT,
             router_config=create_fabric_router_config(max_payload_size),
         )
         mesh_device = ttnn.open_mesh_device(mesh_shape=mesh_shape)
@@ -951,9 +949,7 @@ def test_exp_ring_joint_attention_perf_check(ring_size_expected, max_payload_siz
         ttnn.FabricConfig.FABRIC_1D_RING,
         ttnn.FabricReliabilityMode.STRICT_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
+        fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT,
         router_config=create_fabric_router_config(max_payload_size),
     )
 
