@@ -51,7 +51,7 @@ void bind_fill_pad_op(nb::module_& mod) {
 
         Memory Support:
             - Interleaved: DRAM and L1
-            - Sharded: HEIGHT_SHARDED and WIDTH_SHARDED in L1, and BLOCK_SHARDED in L1 with a ROW_MAJOR shard orientation, for a tensor whose dimensions other than the last two are all 1
+            - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1, for a tensor whose dimensions other than the last two are all 1
     )doc";
 
     ttnn::bind_function<"fill_implicit_tile_padding">(
