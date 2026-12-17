@@ -98,27 +98,43 @@ def runs_tile_shape_paths(
     Full 32x32 tiles without direct indexing keep the complete matrix. The tile-shape and
     direct-indexing paths depend on dest width, LoFi vs HiFi phases and accumulation, so a
     representative slice of the matrix covers them.
+
+    Perf times partial tiles on the rows WH/BH perf also times: Float16_b add, and the
+    same-format Float16_b multiply, Float32 add and Float32 HiFi4 multiply. Direct indexing
+    stays on the Float16_b add row.
     """
-    if is_perf:
-        return (
-            formats.input_format == DataFormat.Float16_b
-            and mathop == MathOperation.Elwadd
-            and math_fidelity == MathFidelity.LoFi
-        )
     if dest_sync != DestSync.Half:
         return False
+    input_format = formats.input_format
+    if is_perf:
+        if (
+            input_format == DataFormat.Float16_b
+            and mathop == MathOperation.Elwadd
+            and math_fidelity == MathFidelity.LoFi
+        ):
+            return True
+        # The wider rows: same-format only, as the mixed pairs' functional test runs full tiles.
+        if enable_direct_indexing or formats.output_format != input_format:
+            return False
     if math_fidelity == MathFidelity.HiFi4:
         # Float32 is the only swept input format that keeps HiFi fidelities on Quasar.
-        return (
-            mathop == MathOperation.Elwmul
-            and formats.input_format == DataFormat.Float32
+        return mathop == MathOperation.Elwmul and input_format == DataFormat.Float32
+    if math_fidelity != MathFidelity.LoFi:
+        return False
+    if input_format == DataFormat.Float32:
+        # The 32-bit Dest add, without direct indexing.
+        return mathop == MathOperation.Elwadd and not enable_direct_indexing
+    if is_perf:
+        return input_format == DataFormat.Float16_b and mathop in (
+            MathOperation.Elwadd,
+            MathOperation.Elwmul,
         )
     lofi_formats = (
         (DataFormat.Float16_b,)
         if enable_direct_indexing
         else (DataFormat.Float16_b, DataFormat.Int8)
     )
-    return math_fidelity == MathFidelity.LoFi and formats.input_format in lofi_formats
+    return input_format in lofi_formats
 
 
 def eltwise_binary_direct_indexing(
