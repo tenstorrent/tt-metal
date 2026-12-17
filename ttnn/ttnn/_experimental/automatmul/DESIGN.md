@@ -12006,10 +12006,18 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   bs_rm in place 0.821 / prep 0.900, bs_cm in place 0.945, notra (DRAM) 0.969 of the device, against 0.97-1.00 for the
   transposed 3/7/16. The loss is present prepared and with a DRAM output, so it is not the write scatter. It blocks
   2D_RESP's and 2D_OWL1's Galaxy moves. Candidates: block-sharded in0 read routes (two senders per shard row:
-  in0_shard_cap has the port, not the links); pcm 4's K-row bank pattern. Next: zones of bs_rm_m1024 4/6/8 vs tr
-  3/7/16, prepared, one Galaxy chip.
+  in0_shard_cap has the port, not the links); pcm 4's K-row bank pattern. **Zoned (289685, §2.49):**
+  - the untransposed loss is on the in0 side: the slowest core's block-0 in0 lands at 10.1k cycles against a priced
+    fill of 4.4k, a 2.2-2.6k row skew persists in every block, and the steady period is +3-6 %;
+  - transposed is priced right.
+  Next: price the tt in0 sender's block-sharded reads (two senders per shard row, the shard core also an in0 sender in
+  column 0) per row, then land 2D_RESP / 2D_OWL1 / 2D_NATW.
 - **R2D-2 (§2.49): the 2D block-depth loss.** ibw 16 vs 8: dt_dn_bf16_bf4 tr +5.8 %, bs_cm_m256 prep +1.9 % (Galaxy);
   bs_cm_m1024 prep -3.2 % (QB2). No 2D term separates them (the 1D analogue is §2.46 BLK-1).
+  **Zoned (289684 QB2; 289685 Galaxy, the same +9 % in cycles):** the steady per-K-tile period does not depend on the
+  depth. The loss is the fill (+5.4k) and the tail. The price over-prices its per-block period by ~380 cycles. Next:
+  re-check against FIT2c's matmul_block pair price (16 per subblock call + 2.2 per pair, tall unpack 16 + 9 / sh) once
+  FIT2 lands, before changing anything. The fill and the tail as their own terms.
 - **R2D-3 (§2.49): 2D_QPATH's Q per path is too small.** Its q1 over-paces the read-ahead sender (Galaxy q27_o_p512
   prep ibw 12 priced 1.010 -> 1.033 of the device, QB2 tra_m128 prep 1.036 -> 1.043). The in-flight limit the device
   shows is larger than NIU_Q + (DOOR_RD + REQ_VC_BUF x hops) / senders. Next: zone the read-ahead sender's issue and
