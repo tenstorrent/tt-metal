@@ -118,7 +118,7 @@ void bind_conv1d(nb::module_& mod) {
         Memory Support:
             - Interleaved: DRAM and L1
             - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1
-            - Output: L1 sharded when the convolution runs in L1, DRAM interleaved otherwise; `memory_config` sets it when the convolution runs in L1 or as a matmul
+            - Output: L1 sharded when the convolution runs in L1, and DRAM interleaved when it slices through DRAM. As a matmul, L1 sharded when the input is sharded or `conv_config.shard_layout` is set, and DRAM interleaved otherwise. `memory_config` sets it when the convolution runs in L1 or as a matmul
         )doc";
 
     ttnn::bind_function<"conv1d">(
