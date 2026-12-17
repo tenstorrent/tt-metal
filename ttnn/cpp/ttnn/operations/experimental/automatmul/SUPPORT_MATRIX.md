@@ -308,7 +308,9 @@ the fallback).
 |---|---|---|---|---|---|---|---|
 | all_gather_matmul / matmul_reduce_scatter: x [1, 1, S, K'] bf16 TILE 32x32, S % 32 == 0 | **native** | x not DRAM interleaved is copied to DRAM (FIX-1) | FusedAG / FusedRS / split | - | native | 10 | `test_automatmul_ccl.py` |
 | collectives on a Galaxy (any group of either axis of the 8 x 4 mesh, ring or line; GCL, DESIGN §2.23) | **native** | own signatures and torch-prepared weights | FusedAG / FusedRS / split | - | refused | 10 | `test_automatmul_glxmesh.py` |
-| collectives: bf8 / fp32 x, batch-folded x, S % 32 != 0, output memory_config / dtype / bias args, a persistent output; 2D fabric (GCL-6) | **refused** | RuntimeError (TT_FATAL) for the x checks, ValueError otherwise; GCL owns these entry points | - | - | refused | 10 | `test_automatmul_ccl.py` |
+| collectives (GCL2, DESIGN §2.47): tt-metal's signatures (all_gather_minimal_matmul_async, all_gather_matmul_async, minimal_matmul_strided_reduce_scatter_async, matmul_reduce_scatter_async); ttnn weights read in place (bf16 / bf8_b / bf4_b / fp32, DRAM interleaved or width-sharded, fuse_swiglu tile pairs); bf8 / bf4 x gathered natively; batch-folded x; output dtype; DRAM / L1 interleaved output; bias; persistent output; the gather buffer | **native** | AG: natural G + the in1 K map (fused), natural G + matmul (split); RS: split for any non-X8 call | FusedAG / split | - | refused | 10 | `test_automatmul_ccl_io.py` |
+| collectives: fp32 x; a 2D fabric config (GCL-6); a sharded output memory_config; chunks / chunk_sizes; addcmul | **converted** | fp32 x / 2D fabric: ttnn.all_gather then automatmul's matmul (a ttnn weight); sharded output: one to_memory_config; chunks: one ttnn.slice each; addcmul: one ttnn.addcmul | split | one ttnn op | refused | - | `test_automatmul_ccl_io.py` |
+| collectives: S % 32 != 0 (tt-metal refuses it too), FSDP, transpose_a / b, sub-devices, SwiGLU with a bias, a two-tensor RS input | **refused** | ValueError | - | - | refused | - | `test_automatmul_ccl_io.py` |
 
 #### Serving mode by placement, M = 32 (1024 x 1024 bf8 HiFi2; +conv: converted by matmul_io; NAT tree 8a333705693, QB2 qb2-120-p04t03, 2026-12-04)
 
@@ -470,7 +472,8 @@ The conversion ops alone (traced, us):
 
 ## Collective entry points (owned by the GCL agent)
 
-`all_gather_matmul` / `matmul_reduce_scatter`: x `[1, 1, S, K']` bf16 TILE 32x32 with S % 32 == 0 (x not DRAM
+GCL2 (2026-12-17, DESIGN §2.47): tt-metal's fused ops' signatures and I/O (table above); the text below is GCL's
+earlier state, kept for the open items. `all_gather_matmul` / `matmul_reduce_scatter`: x `[1, 1, S, K']` bf16 TILE 32x32 with S % 32 == 0 (x not DRAM
 interleaved is copied to DRAM, FIX-1); output DRAM interleaved bf16; no memory_config / dtype / bias arguments. Any
 group of either axis of a 2D mesh, the Galaxy 8 x 4 included, ring or line as the fabric connects it (GCL, DESIGN
 §2.23); open: a line reduce-scatter runs the split path only (GCL-3), FusedRSD misses the Qwen TP8 widths (GCL-4), 1D
@@ -516,9 +519,9 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
 7. **Prefetcher.** sub_device_id is native on a rectangular sub-device (NAT-4); global_cb (~10 rows) and a non-empty
    prefetcher_pipes are refused.
 8. **Fused collective matmuls.** Any group of either axis of a 2D mesh, the Galaxy 8 x 4 included, ring or line (GCL).
-   Still bf16 TILE `[1, 1, S, K']` with S % 32 == 0, own signatures and torch-prepared weights, no dtype /
-   memory_config / bias / bf8 x / batch-folded x; a line reduce-scatter is split only (GCL-3); FusedRSD misses the Qwen
-   TP8 widths (GCL-4); no 2D fabric (GCL-6).
+   GCL2 (DESIGN §2.47): tt-metal's signatures, ttnn weights in place, every x dtype, batch-folded x, output dtype /
+   memory_config, bias, persistent output and gather buffer; 2D fabric configs by composition (GCL-6). Still open: a
+   line reduce-scatter is split only (GCL-3); FusedRSD misses the Qwen TP8 widths (GCL-4).
 9. **Mesh semantics.** L1 and fp32 weights are read in place now; only conversions of row-major / height-sharded / ND /
    odd-tile device weights are single-device. A mesh is planned on its first die's geometry and has no per-die map or
    DRAM-table check (audit item 14).
