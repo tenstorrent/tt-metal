@@ -6,6 +6,7 @@
 
 #include <fmt/base.h>
 #include <gtest/gtest.h>
+#include <array>
 #include <cstdint>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <map>
@@ -163,8 +164,10 @@ static void test_sems_across_core_types(
 
 namespace {
 
-Program make_local_memory_program(distributed::MeshDevice& mesh_device, const NodeCoord& node) {
+// |variant| selects one of two builds of the kernel, which differ in every initial value and constant.
+Program make_local_memory_program(distributed::MeshDevice& mesh_device, const NodeCoord& node, uint32_t variant) {
     const std::string kernel_path = "tests/tt_metal/tt_metal/test_kernels/misc/local_mem.cpp";
+    const KernelSpec::CompilerOptions compiler_options{.defines = {{"LOCAL_MEM_VARIANT", std::to_string(variant)}}};
     const KernelSpecName first_data_movement_kernel{"first_data_movement"};
     const KernelSpecName second_data_movement_kernel{"second_data_movement"};
     const KernelSpecName compute_kernel{"compute"};
@@ -174,6 +177,7 @@ Program make_local_memory_program(distributed::MeshDevice& mesh_device, const No
             {KernelSpec{
                  .unique_id = first_data_movement_kernel,
                  .source = kernel_path,
+                 .compiler_options = compiler_options,
                  .hw_config =
                      DataMovementHardwareConfig{
                          .config_1xx =
@@ -182,12 +186,17 @@ Program make_local_memory_program(distributed::MeshDevice& mesh_device, const No
              KernelSpec{
                  .unique_id = second_data_movement_kernel,
                  .source = kernel_path,
+                 .compiler_options = compiler_options,
                  .hw_config =
                      DataMovementHardwareConfig{
                          .config_1xx =
                              DataMovementHardwareConfig::DataMovement1XXConfig{
                                  .processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default}}},
-             KernelSpec{.unique_id = compute_kernel, .source = kernel_path, .hw_config = ComputeHardwareConfig{}}},
+             KernelSpec{
+                 .unique_id = compute_kernel,
+                 .source = kernel_path,
+                 .compiler_options = compiler_options,
+                 .hw_config = ComputeHardwareConfig{}}},
         .work_units = {WorkUnitSpec{
             .name = "work_unit",
             .kernels = {first_data_movement_kernel, second_data_movement_kernel, compute_kernel},
@@ -274,12 +283,19 @@ TEST_F(MeshDispatchFixture, TensixTestInitLocalMemory) {
     // This test will hang/assert if there is a failure
 
     auto mesh_device = devices_[0];
-    distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     CoreCoord core = {0, 0};
-    workload.add_program(device_range, make_local_memory_program(*mesh_device, core));
-    this->RunProgram(mesh_device, workload);
+    // Two builds of the kernel, with different data, run in turn. The kernel spoils its variables at
+    // the end of a run, and the other build's data is in the same memory in between: a run passes
+    // only if its data is set up afresh before it.
+    std::array<distributed::MeshWorkload, 2> workloads;
+    for (uint32_t variant = 0; variant < workloads.size(); variant++) {
+        workloads[variant].add_program(device_range, make_local_memory_program(*mesh_device, core, variant));
+    }
+    for (uint32_t run = 0; run < 2 * workloads.size(); run++) {
+        this->RunProgram(mesh_device, workloads[run % workloads.size()]);
+    }
 }
 
 TEST_F(MeshDispatchFixture, TensixTestHostTransferStatsCountProgramLoads) {
@@ -383,6 +399,8 @@ TEST_F(MeshDispatchFixture, EthTestInitLocalMemory) {
                 .processor = dm_processor});
 
         workload.add_program(device_range, std::move(program));
+        // Twice: the kernel spoils its variables at the end of a run.
+        this->RunProgram(mesh_device, workload);
         this->RunProgram(mesh_device, workload);
     }
 }
