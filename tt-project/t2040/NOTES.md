@@ -222,3 +222,18 @@ miss on all seeds, background ratio 1.106 / 1.023 / 1.215, softer at 2x: miss. T
 Also done 21:03 PST: the CPU rescore of j1/j2 ended (rc 0); `read/<arm>/judge-<arm>-cpu.txt` written for small03, ssmall,
 scard. No near line flips: small03 background_consistency 0.9738 under 0.9741 (miss, as on the device), scard
 motion_smoothness 0.9931 under 0.9933 (miss, as on the device), ssmall both pass.
+
+### j3 state (21:12 PST 12-16)
+
+- Driver arm names: `w73a` (7 + 3), `w63a` (6 + 3), `w82a` (8 + 2), not a73 / a63 / a82 as written above: the driver
+  exports no clip of an arm whose name ends in "2" (task 1994 named its arm `w82a` for the same reason). Cells unchanged.
+- Sound: the driver adds the rows (7,7,3,lcm), (6,6,3,lcm), (8,8,2,lcm) to `REFINE_SOUND_ON` in its own process, so each
+  arm returns the refine pass's sound like as served; every clip row carries `sound_listed`, and the gate fails an arm
+  whose row is not listed. A pass would therefore be request keys plus one table row on ltx-rt (not a key alone).
+- Kit committed as 165694d6d772 (drive2040.py, gate2040.py, chain2040-box.sh, stage-job2040.sh). Job files are on the
+  lane (hashes equal, collect check of j3 passes, tree-d6bd9cd803a3 unchanged).
+- Plan: 17 clips (5 untimed, 12 timed and exported), about 440 s planned, one job of 570 s, one try.
+- Next step: `ttp detach t2040-j3 --step none --idle-ok "waits on the yyz2-c21u08 broker" -- env T2040_ONLY=j3 bash
+  tt-project/t2040/chain2040-box.sh 4 3 1`; then box-hours, ledger, `after2040.sh j3 w73a w63a w82a` detached,
+  `secs2040.py .../out/j3/clips.jsonl srv <arm>`, `judge2040.py <arm> --forwards`, one ROWS note per arm, the hand-off
+  (build_result.py needs its j3 section; cells small03, ssmall, srv-83, arm-73, arm-63, arm-82).
