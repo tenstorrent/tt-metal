@@ -42,7 +42,7 @@ DitFusedDistributedGroupnormGrid gn_choose_grid(const DitFusedDistributedGroupno
     const auto& shape = input.padded_shape();
     const uint32_t W = shape[-1];
     const uint32_t Ht = static_cast<uint32_t>(shape.volume() / W / TILE_HEIGHT);
-    const uint32_t num_forwarders = (args.ring_size <= 1) ? 0u : (args.second_ring_size > 1 ? 2u : 1u);
+    const auto num_forwarders = static_cast<uint32_t>(args.gathers.size());
 
     DitFusedDistributedGroupnormGrid grid;
     grid.num_virtual_cols =
@@ -200,12 +200,12 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     auto* mesh_device = input_tensor.device();
     Program program = CreateProgram(*device);
 
-    const bool is_local = (args.ring_size <= 1);
+    const bool is_local = args.gathers.empty();
     const bool use_mux = !is_local;
-    // For input sharded on both mesh axes, a second forwarder exchanges the
-    // merged stats over the second axis.
-    const bool two_axes = use_mux && args.second_ring_size > 1;
-    const uint32_t num_forwarders = use_mux ? (two_axes ? 2u : 1u) : 0u;
+    // With two gathers, the second forwarder exchanges the stats already
+    // merged over the first gather's axis.
+    const bool two_axes = args.gathers.size() == 2;
+    const auto num_forwarders = static_cast<uint32_t>(args.gathers.size());
 
     TT_FATAL(input_mask.has_value(), "dit_fused_distributed_groupnorm requires an input_mask (welford GroupNorm)");
 
@@ -324,9 +324,8 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     const uint32_t groupnorm_mode = static_cast<uint32_t>(ttnn::prim::GroupNormMode::TWO_PASS);
 
     // ------------------------------------------------------------------------
-    // There is one exchange per mesh axis, each with its own topology (ring or
-    // linear). Forwarder 0 exchanges over cluster_axis, forwarder 1 (two_axes
-    // only) over second_cluster_axis.
+    // There is one exchange per gather, each with its own topology (ring or
+    // linear). Forwarder i runs gathers[i].
     // ------------------------------------------------------------------------
     struct AxisExchange {
         uint32_t cluster_axis = 0;
@@ -345,16 +344,14 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         uint32_t page_offset = 0;
     };
     std::vector<AxisExchange> exchanges;
-    if (use_mux) {
+    uint32_t page_offset = 0;
+    for (const auto& gather : args.gathers) {
         exchanges.push_back(
-            {.cluster_axis = args.cluster_axis, .ring_size = args.ring_size, .topology = args.topology});
-    }
-    if (two_axes) {
-        exchanges.push_back(
-            {.cluster_axis = args.second_cluster_axis,
-             .ring_size = args.second_ring_size,
-             .topology = args.second_topology,
-             .page_offset = args.ring_size});
+            {.cluster_axis = gather.cluster_axis,
+             .ring_size = gather.ring_size,
+             .topology = gather.topology,
+             .page_offset = page_offset});
+        page_offset += gather.ring_size;
     }
     for (auto& ex : exchanges) {
         ex.forward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
@@ -481,7 +478,7 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
 
     TT_FATAL(
         !use_mux || stats_dram_tensor != nullptr,
-        "create_at requires stats DRAM scratch at tensor_return_value[1] when ring_size > 1");
+        "create_at requires stats DRAM scratch at tensor_return_value[1] when there are gathers");
     tt::tt_metal::Buffer* stats_dram_buffer = use_mux ? stats_dram_tensor->buffer() : nullptr;
 
     if (use_mux) {
@@ -575,7 +572,7 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         create_cb(stats_local_cb_id, program, mcast_sender_cores, stick_bytes, 2, fp32_df);
         // The second exchange's sticks follow the first's, as a reserve cannot
         // wrap, so the CB holds both back to back.
-        const uint32_t gathered_pages = args.ring_size + (two_axes ? args.second_ring_size : 0u);
+        const uint32_t gathered_pages = sizing.total_pages;
         create_cb(stats_gathered_cb_id, program, mcast_sender_cores, stick_bytes, gathered_pages, fp32_df);
         // One coalesced packet = num_masters sub-sticks; ping-ponged (depth 2). Created on the whole
         // grid so masters and the forwarders see the same L1 base address.
@@ -659,7 +656,7 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     if (has_beta) {
         reader_defines["FUSE_BETA"] = "1";
     }
-    // Only the cross-device path enables the fabric AG + batched handshake. ring_size == 1 leaves
+    // Only the cross-device path enables the fabric AG + batched handshake. No gathers leaves
     // the stock per-group lock-step untouched.
     if (use_mux) {
         reader_defines["GN_DISTRIBUTED_AG"] = "1";
@@ -697,7 +694,7 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     // Master / sender reader (fabric AG when distributed).
     std::unordered_map<std::string, uint32_t> sender_reader_named_ct = reader_named_ct;
     if (use_mux) {
-        sender_reader_named_ct.emplace("ring_size", args.ring_size);
+        sender_reader_named_ct.emplace("ring_size", args.gathers[0].ring_size);
         sender_reader_named_ct.emplace("stick_bytes", stick_bytes);
         sender_reader_named_ct.emplace("num_chunks_per_device", num_chunks_per_device);
         sender_reader_named_ct.emplace("fwd_arrival_sem_id", arrival_sem_id);
@@ -710,7 +707,7 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     std::map<std::string, std::string> sender_reader_defines = reader_defines;
     if (two_axes) {
         sender_reader_defines["GN_DISTRIBUTED_AG_2D"] = "1";
-        sender_reader_named_ct.emplace("second_ring_size", args.second_ring_size);
+        sender_reader_named_ct.emplace("second_ring_size", args.gathers[1].ring_size);
         sender_reader_named_ct.emplace("second_arrival_sem_id", arrival_sem_ids[1]);
         sender_reader_named_ct.emplace("second_go_sem_id", go_sem_ids[1]);
     }
