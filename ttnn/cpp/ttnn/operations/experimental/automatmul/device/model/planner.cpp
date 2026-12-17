@@ -415,7 +415,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     std::smatch m;
     if (fs && std::regex_match(*fs, m, exact)) {
         auto p = bp_.estimate5(M, std::stoul(m[1]), th, std::stoul(m[2]), std::stoul(m[3]), in_l1, out_l1);
-        if (!p) {
+        if (!p || (th && p->th != *th)) {  // (TINY: the input's tile height, as the unforced walk below)
             throw std::invalid_argument("no such BANDS plan");
         }
         return {from_bands(*p), {from_bands(*p)}};

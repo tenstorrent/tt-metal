@@ -56,6 +56,9 @@ ones this package applies (the ops' arguments):
                       (285773: per-read floor, DOOR_LAT 144; default since PRVA, DESIGN.md 2.42 PRV-10, 2.44; A / B only)
   1D_ILLATE=0         C++: DBK (a)'s in1 block = one unloaded reader block (T1) instead of the later of T1 and the latest
                       row's landing behind the busiest door's block (DESIGN.md 2.44; A / B only)
+  TINY_SPILL=16|refuse  C++ (TINY, DESIGN.md 2.55): BANDS shapes of 8-row input tiles that spill or split K: 16 builds
+                      the old 16-row program over the 8-row pages (the wrong-result reproduction), refuse drops them;
+                      default: the input's own 8-row tiles (A / B only)
   1D_TRB8=0           C++: an in-place [N, K] weight (transpose_b) read tile by tile in 1D (the earlier program and price)
                       instead of BLK's K strips (8 reads of ibw / 8 tiles per column and block; DESIGN.md 2.46)
   1D_ILSTV=0          C++: an in-place [N, K] weight's (trb) 1D read priced with DBK-1's barrier tail instead of
@@ -144,7 +147,7 @@ KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_SDDOOR", "1D_FIT3", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
-                   "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP"})
+                   "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP", "TINY_SPILL"})
 
 
 def _check(names, where):
