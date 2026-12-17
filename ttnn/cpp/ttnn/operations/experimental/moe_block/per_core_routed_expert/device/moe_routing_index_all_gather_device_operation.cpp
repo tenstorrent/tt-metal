@@ -14,6 +14,7 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
+#include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 #include "ttnn/operations/experimental/ccl/all_gather_async/device/all_gather_async_default_program_factory.hpp"
 
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
@@ -101,10 +102,19 @@ AllGatherPart all_gather_part_descriptor(
     return part;
 }
 
-void apply_all_gather_part_semaphores(
-    tt::tt_metal::Program& program, const ttnn::experimental::prim::AllGatherAsyncParams& ag) {
-    ttnn::apply_all_gather_async_minimal_default_semaphore_args(
-        program, kAllGatherKernels, ag.barrier_semaphore, ag.semaphore);
+void apply_all_gather_part_runtime_args(
+    tt::tt_metal::Program& program,
+    const ttnn::experimental::prim::AllGatherAsyncParams& ag,
+    const Tensor& x,
+    size_t kernel_offset) {
+    const ttnn::AllGatherDescriptorArtifacts kernels{
+        .reader_kernel_index = kAllGatherKernels.reader_kernel_index + kernel_offset,
+        .writer_kernel_index = kAllGatherKernels.writer_kernel_index + kernel_offset};
+    ttnn::apply_all_gather_async_minimal_default_semaphore_args(program, kernels, ag.barrier_semaphore, ag.semaphore);
+    const uint32_t input_Ht = ttnn::experimental::prim::all_gather_input_Ht(x);
+    for (const size_t k : {kernels.reader_kernel_index, kernels.writer_kernel_index}) {
+        tt::tt_metal::GetCommonRuntimeArgs(program, k)[ttnn::ccl::AllGatherCommonArgs::input_Ht] = input_Ht;
+    }
 }
 
 std::tuple<ttnn::experimental::prim::AllGatherAsyncParams, ttnn::experimental::prim::AllGatherAsyncInputs>
@@ -171,7 +181,7 @@ void MoeRoutingIndexAllGatherMeshWorkloadFactory::override_runtime_arguments(
     MoeRoutingIndexAllGatherResult& out) {
     descriptor_adapter_t::apply_descriptor(cached_workload, op, t, out);
     for (auto& [range, program] : cached_workload.workload.get_programs()) {
-        apply_all_gather_part_semaphores(program, op.all_gather);
+        apply_all_gather_part_runtime_args(program, op.all_gather, op.all_gather_inputs.input_tensor);
     }
 }
 

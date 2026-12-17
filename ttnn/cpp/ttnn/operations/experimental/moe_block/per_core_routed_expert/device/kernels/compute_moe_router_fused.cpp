@@ -44,8 +44,9 @@ constexpr uint32_t cb_weights = get_named_compile_time_arg_val("cb_weights");
 constexpr uint32_t DT = get_named_compile_time_arg_val("d_tiles");
 constexpr uint32_t ET = get_named_compile_time_arg_val("expert_tiles");
 constexpr uint32_t SG = get_named_compile_time_arg_val("sub_tiles");
-constexpr uint32_t RT = get_named_compile_time_arg_val("row_tiles");
-constexpr uint32_t num_units = get_named_compile_time_arg_val("num_units");
+// the row-derived words (common args rows_arg ..: tile rows per head, rows per head, units), set first in kernel_main
+constexpr uint32_t rows_arg = get_named_compile_time_arg_val("rows_arg");
+uint32_t RT, num_units;
 constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
 constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
 constexpr uint32_t top_k = get_named_compile_time_arg_val("top_k");
@@ -110,11 +111,13 @@ FORCE_INLINE void weights() {
 }  // namespace
 
 void kernel_main() {
+    RT = get_common_arg_val<uint32_t>(rows_arg);
+    num_units = get_common_arg_val<uint32_t>(rows_arg + 2);
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_pieces, cb_gate, cb_scores);
     clear_dest();
 
     const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
-    constexpr uint32_t BASE = num_units / num_cores, REM = num_units % num_cores;
+    const uint32_t BASE = num_units / num_cores, REM = num_units % num_cores;
     const uint32_t count = BASE + (me < REM ? 1 : 0);
     const uint32_t start = me * BASE + (me < REM ? me : REM);
 

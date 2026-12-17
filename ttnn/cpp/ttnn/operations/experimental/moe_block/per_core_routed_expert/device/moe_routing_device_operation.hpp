@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <tuple>
@@ -49,6 +50,10 @@ struct MoeRouterScoresDeviceOperation {
 };
 
 // The router scores' program on the cores [0, grid_size.x) x [0, grid_size.y) (the rest stay free, e.g. for a CCL).
+// The fused router's row words (common runtime args of its kernels): tile rows per head, rows per head (logical),
+// work units (heads x tile rows). x [heads, rows, d].
+std::array<uint32_t, 3> router_row_words(const Tensor& x);
+
 tt::tt_metal::ProgramDescriptor router_scores_descriptor(
     const MoeRouterScoresDeviceOperation::operation_attributes_t& op,
     const MoeRouterScoresDeviceOperation::tensor_args_t& t,
