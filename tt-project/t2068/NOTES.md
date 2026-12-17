@@ -8,3 +8,27 @@ Read back: vo-n243-v-s44 (voice), vo-n243-r-s43 (references, proxy+ours), vo-n24
 Side find: raw sound sha of 2065 `nosink` (ex4 e s42) equals task 2058 `ohc` and same-submit `poc1` (prefix 670a1493f1): sinks off is bit-identical to the older tree.
 
 ## Next: parts B, C, D, then final ROWS line, ttp note --reply d891bd55d1ee8778, result.json
+
+## Part B (follow-up 25230): the 0.91 s reference-encode bucket of first+last with a voice (records only)
+
+Tree 0f426385c2fe (task 2058, jobs 414 Sol ovc, 415 dense ovd; 10 requests at once NOT used here: single-clip rows, warm clips seeds 42-44, seed 41 is the cold clip and is dropped).
+Bucket = row `sections.vae_encode` = log line `ref2va: reference encode` (whole `encode_references` call + keyframe rows).
+
+| clip kind (single-clip, warm, s42/43/44) | dense ovd (job 415) | Sol ovc (job 414) |
+|---|---|---|
+| first+last with a voice, bucket | 0.928 / 0.901 / 0.915 (mean 0.915) | 0.909 / 0.923 / 0.912 (mean 0.915) |
+| first+last, no voice twin (same job) | 0.175 / 0.186 / 0.191 (mean 0.184) | 0.188 / 0.190 / 0.187 (mean 0.188) |
+| difference voice - twin (ceiling for voice work) | 0.731 | 0.727 |
+
+Split (all in seconds; "by difference" = not timed by a line of its own):
+| part | dense | Sol | source |
+|---|---|---|---|
+| picture encode (2 pictures, key hash, one batch, host posterior + keyframe rows) | 0.184 | 0.188 | no-voice twin of the same job (same pictures, same code path minus the voice) |
+| voice load (wav read) + pad to 604 hops + media key hash | <= 0.007 | <= 0.007 | task 1722's host preparation, 7 ms, other tree (cross-job) |
+| voice encode (device forward, 2 channels as batch) + `.cpu()` transfer + normalise | 0.724 | 0.720 | by difference; bounds from STAGE-TABLE-1707.md: audio 0.683 (tree 2714361fe8e8, job 683/688) and task 1722's forward 0.741 of 0.748 |
+| cache hits | 0 | 0 | by construction: the driver forgets `_reference_rows`, `_keyframe_reuse`, `_prompt_reuse` each clip (row field `forgot`); `cache_misses` 0 in all warm rows (no compile) |
+| sum | 0.915 | 0.915 | bucket mean 0.915: residue 0.000 by construction (the voice-encode line is the remainder) |
+
+Reading: the sum within 0.02 s holds only because the voice encode/transfer/normalise line is taken by difference. The three of voice encode, device-to-host transfer and normalise are not separated in any log. The 0.72 s over the 0.19 s twin is a ceiling for all voice work (it also holds any picture-side difference between the two kinds); it sits inside the cross-job range 0.683-0.741 s for the audio encoder forward alone, so the forward is the bulk and transfer + normalise are under about 0.04 s together (upper bound from 0.741 vs 0.72: not resolvable).
+Missing timer lines (none exist in the tree at 0f426385c2fe; `encode_references` references.py:244 logs only the whole call): picture key hash + picture `encode_clips`; `reference_media_key` of the waveform; wav load + pad; `encode_audio` device call (synchronised); `.float().cpu()` transfer; normalise; per-part cache hit/miss.
+One device job that would give them (NOT run): same tree 0f426385c2fe with timers added in `encode_references`, ovc and ovd voice form, seeds 42-44, one clip each after a dropped cold clip, one job on blx04 through the broker, about 5 min device time (cold clip 40 s + 6 clips x 0.6 min incl. decode); both arms in one job.
