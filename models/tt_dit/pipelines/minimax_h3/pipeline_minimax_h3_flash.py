@@ -85,6 +85,10 @@ FLASH_SIGMA_GRIDS: dict[int, tuple[float, ...]] = {
 FLASH_DEFAULT_FORWARDS = 6
 # A job sends "4" (the card's 4-step grid) or "6": its forwards, whatever step count the request passes.
 FLASH_STEPS_JOB_ENV = "MINIMAX_H3_FLASH_STEPS_JOB"
+# A job sends "1" to take the low-res first stage when it has FLASH_DEFAULT_FORWARDS forwards and pictures or
+# references: its first forward at the size MINIMAX_H3_LOWRES_SIZE names, with MINIMAX_H3_LOWRES_STEPS=1. Off by
+# default. This small first forward is our own arm: the model card describes no low-res pass.
+FLASH_LOWRES_JOB_ENV = "MINIMAX_H3_FLASH_LOWRES_JOB"
 # A request of this many forwards runs each of them dense, as `H3_SOL_DENSE_JOB=1` does, whatever sparse forwards the
 # worker's or the job's keys name: with forwards 2-4 sparse, still text flickered 11.7-15.7x the 6-forward dense clip.
 FLASH_DENSE_FORWARDS = 4
@@ -495,7 +499,13 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
 
     def _lowres_stage(self, *request: int) -> tuple[int, int, int] | str | None:
         # Only a text job of 4 forwards: with first + last pictures the smaller first forward made sign edges swim.
-        return super()._lowres_stage(*request) if self._all_dense and self._text_job else None
+        # A job with pictures or references takes it at FLASH_DEFAULT_FORWARDS forwards, the first number of its
+        # `request`, and only when it sends FLASH_LOWRES_JOB_ENV.
+        if self._text_job:
+            takes = self._all_dense
+        else:
+            takes = request[0] == FLASH_DEFAULT_FORWARDS and os.environ.get(FLASH_LOWRES_JOB_ENV) == "1"
+        return super()._lowres_stage(*request) if takes else None
 
     def _is_sol_dense_step(self, step: int, first_stage: bool = False, **kwargs) -> bool:
         if self._all_dense and self._sol_schedule is not None:
@@ -586,6 +596,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
 
 __all__ = [
     "FLASH_DEFAULT_FORWARDS",
+    "FLASH_LOWRES_JOB_ENV",
     "FLASH_PATH_ENV",
     "FLASH_SIGMA_GRIDS",
     "FLASH_STEPS_JOB_ENV",
