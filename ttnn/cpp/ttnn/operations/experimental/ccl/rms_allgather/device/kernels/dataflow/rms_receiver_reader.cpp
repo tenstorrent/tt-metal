@@ -9,46 +9,39 @@
 #include "api/dataflow/endpoints.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "hostdevcommon/common_values.hpp"
+#include "experimental/kernel_args.h"
 
 // split REDUCE across cores
 void kernel_main() {
-    constexpr uint32_t reduce_receiver_semaphore_id = get_compile_time_arg_val(0);
-    constexpr uint32_t reduce_sender_semaphore_id = get_compile_time_arg_val(1);
-    constexpr uint32_t num_blocks = get_compile_time_arg_val(2);
-    constexpr bool is_all_to_all_worker = get_compile_time_arg_val(3) == 1;
-    constexpr uint32_t num_x = get_compile_time_arg_val(4);
-    constexpr uint32_t num_y = get_compile_time_arg_val(5);
-    constexpr bool use_two_stage_reduce = (bool)get_compile_time_arg_val(6);
-    constexpr uint32_t num_blocks_first_stage = get_compile_time_arg_val(7);
-    constexpr uint32_t num_blocks_second_stage = get_compile_time_arg_val(8);
-    constexpr uint32_t reduce_second_stage_semaphore_id = get_compile_time_arg_val(9);
-    constexpr uint32_t single_tile_size_bytes = get_compile_time_arg_val(10);
-    constexpr uint32_t cb_ex_partial2 = get_compile_time_arg_val(11);  // E[(x-E[x])^2] partial reduce
-    constexpr uint32_t cb_ex2 = get_compile_time_arg_val(12);          // E[(x-E[x])^2] global reduce
-    constexpr uint32_t cb_ex_external2 = get_compile_time_arg_val(13);
-    constexpr uint32_t post_semaphore_id = get_compile_time_arg_val(14);
-    constexpr uint32_t cb_ex_global = get_compile_time_arg_val(15);  // [E[x], E[X^2]] global to all cores
+    constexpr uint32_t num_blocks = get_arg(args::num_blocks);
+    constexpr bool is_all_to_all_worker = get_arg(args::is_all_to_all_worker) == 1;
+    constexpr uint32_t num_x = get_arg(args::num_x);
+    constexpr uint32_t num_y = get_arg(args::num_y);
+    constexpr bool use_two_stage_reduce = get_arg(args::use_two_stage_reduce);
+    constexpr uint32_t num_blocks_first_stage = get_arg(args::num_blocks_first_stage);
+    constexpr uint32_t num_blocks_second_stage = get_arg(args::num_blocks_second_stage);
+    constexpr uint32_t single_tile_size_bytes = get_arg(args::single_tile_size_bytes);
 
     Noc noc_obj;
     UnicastEndpoint remote_ep;
-    DataflowBuffer cb_ex_partial2_obj(cb_ex_partial2);
-    DataflowBuffer cb_ex2_obj(cb_ex2);
-    DataflowBuffer cb_ex_external2_obj(cb_ex_external2);
-    DataflowBuffer cb_ex_global_obj(cb_ex_global);
+    DataflowBuffer cb_ex_partial2_obj(dfb::ex_partial2);  // E[(x-E[x])^2] partial reduce
+    DataflowBuffer cb_ex2_obj(dfb::ex2);                  // E[(x-E[x])^2] global reduce
+    DataflowBuffer cb_ex_external2_obj(dfb::ex_external2);
+    DataflowBuffer cb_ex_global_obj(dfb::ex_global);  // [E[x], E[X^2]] global to all cores
 
-    Semaphore<> post_reduce_sender_sem(post_semaphore_id);
-    Semaphore<> reduce_second_stage_sem(reduce_second_stage_semaphore_id);
-    Semaphore<> reduce_receiver_sem(reduce_receiver_semaphore_id);
-    Semaphore<> reduce_sender_sem(reduce_sender_semaphore_id);
+    Semaphore<> post_reduce_sender_sem(sem::post_reduce_sender);
+    Semaphore<> reduce_second_stage_sem(sem::reduce_second_stage);
+    Semaphore<> reduce_receiver_sem(sem::reduce_receiver);
+    Semaphore<> reduce_sender_sem(sem::reduce_sender);
 
     post_reduce_sender_sem.set(INVALID);
 
-    const uint32_t all_to_all_tile_offset_bytes = get_arg_val<uint32_t>(0);
-    const bool is_second_stage_reader = get_arg_val<uint32_t>(1);
-    const uint32_t start_x = get_arg_val<uint32_t>(2);
-    const uint32_t start_y = get_arg_val<uint32_t>(3);
-    volatile tt_l1_ptr uint32_t* in0_remote_noc_x = (volatile tt_l1_ptr uint32_t*)(get_arg_addr(4));
-    volatile tt_l1_ptr uint32_t* in0_remote_noc_y = (volatile tt_l1_ptr uint32_t*)(get_arg_addr(4 + num_x));
+    const uint32_t all_to_all_tile_offset_bytes = get_arg(args::all_to_all_tile_offset_bytes);
+    const bool is_second_stage_reader = get_arg(args::is_second_stage_reader);
+    const uint32_t start_x = get_arg(args::start_x);
+    const uint32_t start_y = get_arg(args::start_y);
+    const auto in0_remote_noc_x = get_arg(args::mcast_noc_x);
+    const auto in0_remote_noc_y = get_arg(args::mcast_noc_y);
 
     constexpr uint32_t num_first_stage_addrs = is_all_to_all_worker ? num_blocks_first_stage : 1;
     constexpr uint32_t num_second_stage_addrs = is_all_to_all_worker ? num_blocks_second_stage : 1;

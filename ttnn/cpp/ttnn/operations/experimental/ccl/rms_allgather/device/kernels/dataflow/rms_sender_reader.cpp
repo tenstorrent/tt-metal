@@ -9,53 +9,45 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/endpoints.h"
 #include "hostdevcommon/common_values.hpp"
+#include "experimental/kernel_args.h"
 
 // split REDUCE across cores
 void kernel_main() {
-    constexpr uint32_t reduce_receiver_semaphore_id = get_compile_time_arg_val(0);
-    constexpr uint32_t reduce_sender_semaphore_id = get_compile_time_arg_val(1);
-    constexpr uint32_t num_blocks = get_compile_time_arg_val(2);
-    constexpr uint32_t num_x = get_compile_time_arg_val(3);
-    constexpr uint32_t num_y = get_compile_time_arg_val(4);
-    constexpr bool use_two_stage_reduce = (bool)get_compile_time_arg_val(5);
-    constexpr uint32_t num_blocks_first_stage = get_compile_time_arg_val(6);
-    constexpr uint32_t num_blocks_second_stage = get_compile_time_arg_val(7);
-    constexpr uint32_t reduce_second_stage_semaphore_id = get_compile_time_arg_val(8);
-    constexpr uint32_t single_tile_size_bytes = get_compile_time_arg_val(9);
-    constexpr uint32_t cb_ex_partial2 = get_compile_time_arg_val(10);
-    constexpr uint32_t cb_ex2 = get_compile_time_arg_val(11);
-    constexpr uint32_t cb_ex_external2 = get_compile_time_arg_val(12);
-    constexpr uint32_t post_reduce_sender_semaphore_id = get_compile_time_arg_val(13);
-    constexpr uint32_t cb_stats_reduced = get_compile_time_arg_val(14);  // [E[x], E[x^2]] local to sender
-    constexpr uint32_t cb_ex_global = get_compile_time_arg_val(15);      // [E[x], E[X^2]] global to all cores
+    constexpr uint32_t num_blocks = get_arg(args::num_blocks);
+    constexpr uint32_t num_x = get_arg(args::num_x);
+    constexpr uint32_t num_y = get_arg(args::num_y);
+    constexpr bool use_two_stage_reduce = get_arg(args::use_two_stage_reduce);
+    constexpr uint32_t num_blocks_first_stage = get_arg(args::num_blocks_first_stage);
+    constexpr uint32_t num_blocks_second_stage = get_arg(args::num_blocks_second_stage);
+    constexpr uint32_t single_tile_size_bytes = get_arg(args::single_tile_size_bytes);
     // num_mcast_dests = num_x * num_y, the cell count of the multicast bounding
     // box. For non-rectangular shard grids this differs from num_blocks (the
     // worker count). The NoC ack counter must be credited against the
     // rectangle size or noc_async_write_barrier() will wait forever.
-    constexpr uint32_t num_mcast_dests = get_compile_time_arg_val(16);
+    constexpr uint32_t num_mcast_dests = get_arg(args::num_mcast_dests);
 
     Noc noc_obj;
     UnicastEndpoint remote_ep;
-    DataflowBuffer cb_ex_partial2_obj(cb_ex_partial2);
-    DataflowBuffer cb_ex2_obj(cb_ex2);
-    DataflowBuffer cb_ex_external2_obj(cb_ex_external2);
-    DataflowBuffer cb_stats_reduced_obj(cb_stats_reduced);
-    DataflowBuffer cb_ex_global_obj(cb_ex_global);
+    DataflowBuffer cb_ex_partial2_obj(dfb::ex_partial2);
+    DataflowBuffer cb_ex2_obj(dfb::ex2);
+    DataflowBuffer cb_ex_external2_obj(dfb::ex_external2);
+    DataflowBuffer cb_stats_reduced_obj(dfb::stats_reduced);  // [E[x], E[x^2]] local to sender
+    DataflowBuffer cb_ex_global_obj(dfb::ex_global);          // [E[x], E[X^2]] global to all cores
 
-    Semaphore<> post_reduce_sender_sem(post_reduce_sender_semaphore_id);
-    Semaphore<> reduce_receiver_sem(reduce_receiver_semaphore_id);
-    Semaphore<> reduce_sender_sem(reduce_sender_semaphore_id);
-    Semaphore<> reduce_second_stage_sem(reduce_second_stage_semaphore_id);
+    Semaphore<> post_reduce_sender_sem(sem::post_reduce_sender);
+    Semaphore<> reduce_receiver_sem(sem::reduce_receiver);
+    Semaphore<> reduce_sender_sem(sem::reduce_sender);
+    Semaphore<> reduce_second_stage_sem(sem::reduce_second_stage);
 
-    const uint32_t mcast_dest_noc_start_x = get_arg_val<uint32_t>(0);
-    const uint32_t mcast_dest_noc_start_y = get_arg_val<uint32_t>(1);
-    const uint32_t mcast_dest_noc_end_x = get_arg_val<uint32_t>(2);
-    const uint32_t mcast_dest_noc_end_y = get_arg_val<uint32_t>(3);
-    const uint32_t start_x = get_arg_val<uint32_t>(4);
-    const uint32_t start_y = get_arg_val<uint32_t>(5);
+    const uint32_t mcast_dest_noc_start_x = get_arg(args::mcast_dest_noc_start_x);
+    const uint32_t mcast_dest_noc_start_y = get_arg(args::mcast_dest_noc_start_y);
+    const uint32_t mcast_dest_noc_end_x = get_arg(args::mcast_dest_noc_end_x);
+    const uint32_t mcast_dest_noc_end_y = get_arg(args::mcast_dest_noc_end_y);
+    const uint32_t start_x = get_arg(args::start_x);
+    const uint32_t start_y = get_arg(args::start_y);
 
-    tt_l1_ptr uint32_t* in0_remote_noc_x = (tt_l1_ptr uint32_t*)(get_arg_addr(6));
-    tt_l1_ptr uint32_t* in0_remote_noc_y = (tt_l1_ptr uint32_t*)(get_arg_addr(6 + num_x));
+    const auto in0_remote_noc_x = get_arg(args::mcast_noc_x);
+    const auto in0_remote_noc_y = get_arg(args::mcast_noc_y);
 
     uint32_t remote_noc_x[num_blocks];
     uint32_t remote_noc_y[num_blocks];
@@ -74,9 +66,9 @@ void kernel_main() {
         }
     }
 
-    const auto& global_reduce_sender = [&](DataflowBuffer& cb_partial,
-                                           DataflowBuffer& cb_external,
-                                           DataflowBuffer& cb_reduce_first_stage) __attribute__((always_inline)) {
+    const auto& global_reduce_sender = [&](auto& cb_partial,
+                                           auto& cb_external,
+                                           auto& cb_reduce_first_stage) __attribute__((always_inline)) {
         // global reduce
         // wait for local data ready
         cb_partial.wait_front(1);  // TODO test for layernorm
@@ -162,7 +154,7 @@ void kernel_main() {
         noc_obj.async_write_barrier();
     };
 
-    const auto& post_global_reduce_sender = [&](DataflowBuffer& cb_ex, DataflowBuffer& cb_ex_global_arg)
+    const auto& post_global_reduce_sender = [&](auto& cb_ex, auto& cb_ex_global_arg)
                                                 __attribute__((always_inline)) {
                                                     // num_dests counts the multicast bounding-box cells
                                                     // (loopback includes self), not the worker count.

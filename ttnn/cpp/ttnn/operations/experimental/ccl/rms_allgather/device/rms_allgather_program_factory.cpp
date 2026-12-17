@@ -6,31 +6,20 @@
 
 #include <algorithm>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer.hpp>
-#include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include "ttnn/operations/ccl/ccl_common.hpp"
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
+#include <tt-metalium/experimental/fabric/pipeline_builder.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include "ttnn/operations/ccl/common/types/ccl_types_args_emitters.hpp"
-#include "ttnn/operations/ccl/common/host/ccl_command_stream_builders.hpp"
-#include "ttnn/operations/ccl/common/uops/command_lowering.hpp"
-#include "ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
-#include "ttnn/operations/ccl/common/host/command_backend_runtime_args_overrider.hpp"
-#include <map>
 #include <string>
-#include <type_traits>
 #include <ranges>
 #include <optional>
-#include <variant>
 #include <vector>
 #include <bit>
 
@@ -43,8 +32,94 @@ namespace ttnn::experimental::prim {
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
-// Core split derived from the input shard spec. Shared by the descriptor builder and the cache-hit override so the
-// writer kernel set (and therefore kernel indices) cannot drift between the two.
+namespace m2 = tt::tt_metal;
+
+const m2::KernelSpecName READER_SENDER{"reader_sender"};
+const m2::KernelSpecName READER_RECEIVER_ALL_TO_ALL{"reader_receiver_all_to_all"};
+const m2::KernelSpecName READER_RECEIVER{"reader_receiver"};
+const m2::KernelSpecName WRITER_SENDER{"writer_sender"};
+const m2::KernelSpecName WRITER_ALL_TO_ALL{"writer_all_to_all"};
+const m2::KernelSpecName WRITER_NOT_ALL_TO_ALL{"writer_not_all_to_all"};
+const m2::KernelSpecName COMPUTE_SENDER{"compute_sender"};
+const m2::KernelSpecName COMPUTE_ALL_TO_ALL{"compute_all_to_all"};
+const m2::KernelSpecName COMPUTE_NOT_ALL_TO_ALL{"compute_not_all_to_all"};
+
+const m2::DFBSpecName SCALER{"scaler"};
+const m2::DFBSpecName SCALER_GLOBAL{"scaler_global"};
+const m2::DFBSpecName EX_PARTIAL2{"ex_partial2"};
+const m2::DFBSpecName EX2{"ex2"};
+const m2::DFBSpecName EX_EXTERNAL2{"ex_external2"};
+const m2::DFBSpecName PRE_IN0{"pre_in0"};
+const m2::DFBSpecName X2{"x2"};
+const m2::DFBSpecName TO_ALLGATHER{"to_allgather"};
+const m2::DFBSpecName ORIGINAL_INPUT{"original_input"};
+const m2::DFBSpecName UPDATED_RESIDUAL{"updated_residual"};
+const m2::DFBSpecName IN0{"in0"};
+const m2::DFBSpecName EX_GLOBAL{"ex_global"};
+const m2::DFBSpecName OUT{"out"};
+const m2::DFBSpecName GAMMA{"gamma"};
+const m2::DFBSpecName EPS{"eps"};
+const m2::DFBSpecName POST_SCALER_GLOBAL{"post_scaler_global"};
+const m2::DFBSpecName IM{"im"};
+const m2::DFBSpecName VAR{"var"};
+const m2::DFBSpecName STATS_REDUCED{"stats_reduced"};
+const m2::DFBSpecName STATS{"stats"};
+const m2::DFBSpecName SIGNALING{"signaling"};
+
+const m2::TensorParamName INPUT{"input"};
+const m2::TensorParamName RESIDUAL{"residual"};
+const m2::TensorParamName GAMMA_T{"gamma"};
+const m2::TensorParamName STATS_T{"stats"};
+const m2::TensorParamName OUTPUT{"output"};
+
+const m2::SemaphoreSpecName REDUCE_SENDER{"reduce_sender"};
+const m2::SemaphoreSpecName REDUCE_RECEIVER{"reduce_receiver"};
+const m2::SemaphoreSpecName REDUCE_SECOND_STAGE{"reduce_second_stage"};
+const m2::SemaphoreSpecName POST_REDUCE_SENDER{"post_reduce_sender"};
+const m2::SemaphoreSpecName STATS_FILLED{"stats_filled"};
+const m2::GlobalSemaphoreParamName OUT_READY{"out_ready"};
+const m2::experimental::FabricConnectionsSpecName FORWARD{"forward"};
+const m2::experimental::FabricConnectionsSpecName BACKWARD{"backward"};
+
+// The fabric target of the route to `peer`. Same resolution as legacy append_fabric_connection_rt_args
+// (tt_metal/fabric/fabric.cpp): on a 2D fabric the peer itself; on a 1D fabric the first direction, in the order
+// N, S, E, W, Z, in which the peer is an immediate neighbour.
+m2::experimental::FabricTargets fabric_target(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    tt::tt_fabric::FabricNodeId self,
+    tt::tt_fabric::FabricNodeId peer) {
+    using tt::tt_fabric::RoutingDirection;
+    if (tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(mesh_device))) {
+        return m2::experimental::Fabric2DTargets{peer};
+    }
+    for (const auto direction :
+         {RoutingDirection::N, RoutingDirection::S, RoutingDirection::E, RoutingDirection::W, RoutingDirection::Z}) {
+        const auto neighbours = tt::tt_fabric::pipeline_get_chip_neighbors(mesh_device, self, direction);
+        const auto it = neighbours.find(*peer.mesh_id);
+        if (it != neighbours.end() && std::ranges::find(it->second, peer.chip_id) != it->second.end()) {
+            return m2::experimental::Fabric1DTargets{direction};
+        }
+    }
+    TT_THROW("Could not find any forwarding direction from {} to {}", self, peer);
+}
+
+// Every tensor by role and the caller's GlobalSemaphore (excluded from the program hash). Cache hits rebind these
+// too: tensor arguments may share a buffer (a residual aliasing the input), so identity-resolved bindings can be stale.
+m2::ProgramRunArgs rebind_run_args(
+    const RMSAllGatherParams& operation_attributes, const RMSAllGatherInputs& tensor_args, const Tensor& output) {
+    m2::ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(INPUT, tensor_args.input.mesh_tensor());
+    if (tensor_args.residual_input_tensor.has_value()) {
+        run_args.tensor_args.emplace(RESIDUAL, tensor_args.residual_input_tensor->mesh_tensor());
+    }
+    run_args.tensor_args.emplace(GAMMA_T, tensor_args.weight->mesh_tensor());
+    run_args.tensor_args.emplace(STATS_T, tensor_args.stats->mesh_tensor());
+    run_args.tensor_args.emplace(OUTPUT, output.mesh_tensor());
+    run_args.global_semaphore_args.emplace(OUT_READY, std::cref(operation_attributes.semaphore));
+    return run_args;
+}
+
+// Core split derived from the input shard spec.
 struct RMSAllGatherCoreLayout {
     CoreRange bbox;
     CoreCoord grid_size;
@@ -77,7 +152,7 @@ RMSAllGatherCoreLayout compute_core_layout(const ShardSpec& shard_spec, const Co
     return layout;
 }
 
-ProgramDescriptor build_rms_allgather_program_descriptor(
+ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_rms_allgather_program_at(
     const RMSAllGatherParams& operation_attributes,
     const ttnn::MeshCoordinate& mesh_coord,
     const RMSAllGatherInputs& tensor_args,
@@ -117,23 +192,11 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
     const auto& stats = tensor_args.stats;
     auto& output = tensor_return_value;
 
-    Buffer* const a_buffer = a.buffer();
-    TT_FATAL(a_buffer != nullptr, "rms_allgather input tensor buffer is null");
-    Buffer* const output_buffer = output.buffer();
-    TT_FATAL(output_buffer != nullptr, "rms_allgather output tensor buffer is null");
-    TT_FATAL(stats.has_value(), "rms_allgather requires a stats tensor");
-    Buffer* const stats_buffer = stats.value().buffer();
-    TT_FATAL(stats_buffer != nullptr, "rms_allgather stats tensor buffer is null");
-    Buffer* b_buffer = nullptr;
-    if (b) {
-        b_buffer = b.value().buffer();
-        TT_FATAL(b_buffer != nullptr, "rms_allgather residual_input_tensor buffer is null");
-    }
-    Buffer* gamma_buffer = nullptr;
-    if (gamma.has_value()) {
-        gamma_buffer = gamma.value().buffer();
-        TT_FATAL(gamma_buffer != nullptr, "rms_allgather weight (gamma) tensor buffer is null");
-    }
+    TT_FATAL(a.is_allocated(), "rms_allgather input tensor buffer is null");
+    TT_FATAL(output.is_allocated(), "rms_allgather output tensor buffer is null");
+    TT_FATAL(stats.has_value() && stats->is_allocated(), "rms_allgather requires an allocated stats tensor");
+    TT_FATAL(!b.has_value() || b->is_allocated(), "rms_allgather residual_input_tensor buffer is null");
+    TT_FATAL(gamma.has_value() && gamma->is_allocated(), "rms_allgather requires an allocated weight (gamma) tensor");
 
     // Program creation logic (previously in frmsnorm_multi_core_sharded)
     float eps = operation_attributes.eps;
@@ -143,7 +206,6 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
     uint32_t num_links = operation_attributes.num_links;
     uint32_t ring_size = operation_attributes.ring_size;
     ::ttnn::ccl::Topology topology = operation_attributes.topology;
-    const GlobalSemaphore& semaphore = operation_attributes.semaphore;
     bool use_noc1_only = operation_attributes.use_noc1_only;
     uint32_t block_wt_resharded = output.shard_spec().value().shape[1] / TILE_WIDTH;
     bool skip_write_back = output.shard_spec().value() == a.shard_spec().value();
@@ -151,8 +213,6 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
     ////////////////////////////////////////////////////////////////////////////
     //                            Device Setup
     ////////////////////////////////////////////////////////////////////////////
-    ProgramDescriptor desc;
-    uint32_t output_page_size = 0;
     uint32_t stats_page_size;
     tt::DataFormat in_data_format = tt::tt_metal::datatype_to_dataformat_converter(a.dtype());
     tt::DataFormat out_data_format = tt::tt_metal::datatype_to_dataformat_converter(output.dtype());
@@ -161,15 +221,10 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
     if (b) {
         residual_data_format = tt::tt_metal::datatype_to_dataformat_converter(b.value().dtype());
     }
-    if (output.layout() == Layout::TILE) {
-        output_page_size = output.tensor_spec().tile().get_tile_size(out_data_format);
-    } else {
-        output_page_size = output_buffer->page_size();
-    }
     if (stats.value().layout() == Layout::TILE) {
         stats_page_size = stats.value().tensor_spec().tile().get_tile_size(stats_data_format);
     } else {
-        stats_page_size = stats_buffer->page_size();
+        stats_page_size = stats.value().buffer()->page_size();
     }
 
     size_t num_targets_forward = 0;
@@ -192,20 +247,11 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
     const auto& cores = corerange_to_cores(all_cores, all_cores.num_cores(), true);
 
     // Tensor Info
-    const auto output_tensor_cores = output.memory_config().shard_spec()->grid;
     const auto stats_tensor_cores = stats.value().memory_config().shard_spec()->grid;
     const auto stats_tensor_shard_shape = stats.value().memory_config().shard_spec()->shape;
     const auto stats_tensor_shard_num_pages = stats_tensor_shard_shape[0] * stats_tensor_shard_shape[1] / TILE_HW;
 
-    // L1 Scratch CB Creation
-    const size_t packet_size_bytes = tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes(*mesh_device);
-    uint32_t l1_scratch_cb_page_size_bytes = output_page_size;
-    uint32_t num_pages_per_packet = packet_size_bytes / l1_scratch_cb_page_size_bytes;
-
-    static constexpr auto num_packet_headers_storable = 8;
-    auto packet_header_size_bytes = tt::tt_fabric::get_tt_fabric_packet_header_size_bytes();
-
-    // packer_l1_acc is not consumed: ComputeConfigDescriptor has no field for it and this op's kernels ignore it.
+    // packer_l1_acc is not consumed: this op's kernels ignore it.
     [[maybe_unused]] auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         get_compute_kernel_config_args(mesh_device->arch(), compute_kernel_config);
 
@@ -235,9 +281,7 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
         }
     }
     tt::DataFormat cb_data_format = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    tt::DataFormat gamma_cb_data_format = gamma.has_value()
-                                              ? tt::tt_metal::datatype_to_dataformat_converter(gamma.value().dtype())
-                                              : tt::DataFormat::Float16_b;
+    tt::DataFormat gamma_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(gamma.value().dtype());
     // tile sizes
     uint32_t in_single_tile_size = tt::tile_size(in_data_format);
     uint32_t residual_single_tile_size = tt::tile_size(residual_data_format);
@@ -273,24 +317,19 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
     // Get all storage cores
     ShardSpec output_shard_spec = output.shard_spec().value();
     CoreRangeSet all_storage_cores = output_shard_spec.grid;
-    CoreRangeSet all_worker_and_storage_cores = all_storage_cores.merge(a.shard_spec().value().grid);
-    std::vector<uint32_t> storage_core_noc_x;
-    std::vector<uint32_t> storage_core_noc_y;
-    std::vector<CoreCoord> storage_core_coords =
-        corerange_to_cores(all_storage_cores, all_storage_cores.num_cores(), true);
-    storage_core_noc_x.reserve(storage_core_coords.size());
-    storage_core_noc_y.reserve(storage_core_coords.size());
-    for (auto core : storage_core_coords) {
-        storage_core_noc_x.push_back((std::uint32_t)mesh_device->worker_core_from_logical_core(core).x);
-        storage_core_noc_y.push_back((std::uint32_t)mesh_device->worker_core_from_logical_core(core).y);
-
-        log_debug(
-            tt::LogOp,
-            "Storage core: ({}, {}), physical coords: ({}, {})",
-            core.x,
-            core.y,
-            storage_core_noc_x.back(),
-            storage_core_noc_y.back());
+    if (!skip_write_back) {
+        // The writer names each storage core by the output shard it holds (ShardView): storage core i, in row-major
+        // order, must hold output shard i.
+        const auto storage_core_coords = corerange_to_cores(all_storage_cores, all_storage_cores.num_cores(), true);
+        const auto output_bds = output.tensor_spec().compute_buffer_sharding_args().buffer_distribution_spec();
+        TT_FATAL(
+            output_bds.has_value() && output_bds->num_shards() <= output_bds->cores().size() &&
+                output_bds->num_shards() <= storage_core_coords.size() &&
+                std::equal(
+                    storage_core_coords.begin(),
+                    storage_core_coords.begin() + output_bds->num_shards(),
+                    output_bds->cores().begin()),
+            "rms_allgather write-back needs output shard i on storage core i, at most one shard per core");
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -299,12 +338,8 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
     // block size for in0 (tensor a)
     uint32_t in0_block_tiles = block_wt;
     // post_all_gather_stats_block_tiles
-    uint32_t post_all_gather_stats_block_tiles = 1;
-    uint32_t num_distributed_devices = 1;
-    if (stats.has_value()) {
-        post_all_gather_stats_block_tiles = stats.value().padded_shape()[-1] / TILE_WIDTH;
-        num_distributed_devices = post_all_gather_stats_block_tiles;
-    }
+    uint32_t post_all_gather_stats_block_tiles = stats.value().padded_shape()[-1] / TILE_WIDTH;
+    uint32_t num_distributed_devices = post_all_gather_stats_block_tiles;
 
     uint32_t in0_CB_size = in0_block_tiles * in_single_tile_size;
     // block size for in1 (tensor b)
@@ -324,12 +359,7 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
     uint32_t stats_cb_size = post_all_gather_stats_block_tiles * single_tile_size;
     uint32_t stats_reduced_cb_size = single_tile_size;
     // output buffer size
-    uint32_t out_CB_size;
-    out_CB_size = in0_block_tiles * out_single_tile_size;
-    uint32_t out_reshard_CB_size = out_CB_size;
-    if (!skip_write_back) {
-        out_reshard_CB_size = block_wt_resharded * out_single_tile_size;
-    }
+    uint32_t out_CB_size = in0_block_tiles * out_single_tile_size;
     ////////////////////////////////////////////////////////////////////////////
     //                      Application Setup
     ////////////////////////////////////////////////////////////////////////////
@@ -431,264 +461,77 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
         // (Both operands are already in absolute coords here.)
         not_all_to_all_workers = all_cores.subtract(all_to_all_cores);
     }
-    // Mcast args. Program-local semaphores take ids 0..4 before the fabric connection helper appends its own.
-    const auto add_semaphore = [&desc, &all_cores]() -> uint32_t {
-        const auto id = static_cast<uint32_t>(desc.semaphores.size());
-        desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = all_cores, .initial_value = INVALID});
-        return id;
-    };
-    const uint32_t reduce_sender_semaphore_id = add_semaphore();
-    const uint32_t reduce_receiver_semaphore_id = add_semaphore();
-    const uint32_t reduce_second_stage_semaphore_id = add_semaphore();
-    const uint32_t post_reduce_sender_semaphore_id = add_semaphore();
-    const uint32_t stats_filled_semaphore = add_semaphore();
+    const bool has_all_to_all_receivers = use_mcast && !all_to_all_workers_except_sender.empty();
+    const bool has_not_all_to_all_workers = num_none_all_to_all_workers > 0;
 
-    // reader defines
-    std::map<std::string, std::string> reader_mcast_sender_defines;
-    std::map<std::string, std::string> reader_mcast_receiver_defines;
-    if (gamma.has_value()) {
-        reader_mcast_sender_defines["FUSE_GAMMA"] = "1";
-        reader_mcast_receiver_defines["FUSE_GAMMA"] = "1";
-    }
-
-    // compute defines
-    // reader defines
-    std::map<std::string, std::string> compute_defines;
-    if (b.has_value()) {
-        compute_defines["FUSE_PRE_ADD"] = "1";
-    }
-
-    // CBs are allocated in push order; keep this order stable.
-    const auto add_cb = [&desc](
-                            uint32_t total_size,
-                            const CoreRangeSet& core_ranges,
-                            uint32_t cb_index,
-                            tt::DataFormat data_format,
-                            uint32_t page_size,
-                            Buffer* buffer = nullptr) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = total_size,
-            .core_ranges = core_ranges,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_index),
-                .data_format = data_format,
-                .page_size = page_size,
-            }}},
-            .buffer = buffer,
+    ////////////////////////////////////////////////////////////////////////////
+    //                      Dataflow buffers and tensors
+    ////////////////////////////////////////////////////////////////////////////
+    m2::ProgramSpec spec{.name = "rms_allgather"};
+    const auto add_dfb = [&spec](
+                             const m2::DFBSpecName& name,
+                             uint32_t total_size,
+                             uint32_t entry_size,
+                             tt::DataFormat data_format,
+                             std::optional<m2::TensorParamName> borrowed_from = std::nullopt) {
+        spec.dataflow_buffers.push_back(m2::DataflowBufferSpec{
+            .unique_id = name,
+            .entry_size = entry_size,
+            .num_entries = total_size / entry_size,
+            .data_format_metadata = data_format,
+            .borrowed_from = std::move(borrowed_from),
         });
     };
-
-    // Create pre circular buffers
-
-    // in1 sharded
-
-    // in2 scaler
-    uint32_t in2_cb_index = tt::CBIndex::c_0;
-    add_cb(in2_CB_size, all_cores, in2_cb_index, tt::DataFormat::Float16_b, bfloat16_tile_size);
-    // in4 scaler-c
-    uint32_t pre_in4_cb_index = tt::CBIndex::c_1;
-    add_cb(in2_CB_size, all_cores, pre_in4_cb_index, tt::DataFormat::Float16_b, bfloat16_tile_size);
-    // ex_partial2
-    uint32_t ex_cb_partial2_index = tt::CBIndex::c_2;
-    add_cb(ex_partial_CB_size, all_cores, ex_cb_partial2_index, cb_data_format, single_tile_size);
-    // ex2
-    uint32_t ex2_cb_index = tt::CBIndex::c_3;
-    add_cb(ex_CB_size, all_cores, ex2_cb_index, cb_data_format, single_tile_size);
-
-    // ex_external2
-    uint32_t ex_cb_external2_index = tt::CBIndex::c_4;
-    add_cb(ex_external_CB_size, all_cores, ex_cb_external2_index, cb_data_format, single_tile_size);
-
-    // x
-    uint32_t pre_x_cb_index = tt::CBIndex::c_6;
-    add_cb(x_CB_size, all_cores, pre_x_cb_index, cb_data_format, single_tile_size);
-
-    // out
-    uint32_t cb_to_allgather_writer = tt::CBIndex::c_7;
-    add_cb(stats_single_tile_size, all_cores, cb_to_allgather_writer, stats_data_format, stats_single_tile_size);
-
-    // Set aside a buffer we can use for storing packet headers in (particularly for atomic incs)
-    const auto reserved_packet_header_CB_index = tt::CBIndex::c_8;
-    add_cb(
-        static_cast<uint32_t>(num_packet_headers_storable * packet_header_size_bytes * 2),
-        all_cores,
-        reserved_packet_header_CB_index,
-        tt::DataFormat::RawUInt32,
-        static_cast<uint32_t>(packet_header_size_bytes));
-
-    uint32_t updated_residual_index = rms_allgather_dynamic::kUpdatedResidualCbIndex;
-    uint32_t original_input_index = rms_allgather_dynamic::kOriginalInputCbIndex;
-    // All of these take either residual or input as input, one for pre, one for post
-    uint32_t in0_cb_index = rms_allgather_dynamic::kIn0CbIndex;
-    uint32_t pre_in0_cb_index = rms_allgather_dynamic::kPreIn0CbIndex;
-
+    add_dfb(SCALER, in2_CB_size, bfloat16_tile_size, tt::DataFormat::Float16_b);
+    add_dfb(SCALER_GLOBAL, in2_CB_size, bfloat16_tile_size, tt::DataFormat::Float16_b);
+    add_dfb(EX_PARTIAL2, ex_partial_CB_size, single_tile_size, cb_data_format);
+    add_dfb(EX2, ex_CB_size, single_tile_size, cb_data_format);
+    add_dfb(EX_EXTERNAL2, ex_external_CB_size, single_tile_size, cb_data_format);
+    add_dfb(X2, x_CB_size, single_tile_size, cb_data_format);
+    add_dfb(TO_ALLGATHER, stats_single_tile_size, stats_single_tile_size, stats_data_format);
     if (b) {
-        // Tensors that do the b fusing
-        add_cb(in0_CB_size, all_cores, original_input_index, in_data_format, in_single_tile_size, a_buffer);
-        add_cb(
-            in1_CB_size, all_cores, updated_residual_index, residual_data_format, residual_single_tile_size, b_buffer);
-
-        // Other CBs should use the now updated b as an input
-        add_cb(in1_CB_size, all_cores, in0_cb_index, residual_data_format, residual_single_tile_size, b_buffer);
-        add_cb(in1_CB_size, all_cores, pre_in0_cb_index, residual_data_format, residual_single_tile_size, b_buffer);
+        // The pre-add reads the input and the residual, and overwrites the residual with their sum; the rest of the
+        // op reads the sum.
+        add_dfb(ORIGINAL_INPUT, in0_CB_size, in_single_tile_size, in_data_format, INPUT);
+        add_dfb(UPDATED_RESIDUAL, in1_CB_size, residual_single_tile_size, residual_data_format, RESIDUAL);
+        add_dfb(IN0, in1_CB_size, residual_single_tile_size, residual_data_format, RESIDUAL);
+        add_dfb(PRE_IN0, in1_CB_size, residual_single_tile_size, residual_data_format, RESIDUAL);
     } else {
-        // There is no b so just use a as the input
-        add_cb(in0_CB_size, all_cores, in0_cb_index, in_data_format, in_single_tile_size, a_buffer);
-        add_cb(in0_CB_size, all_cores, pre_in0_cb_index, in_data_format, in_single_tile_size, a_buffer);
+        add_dfb(IN0, in0_CB_size, in_single_tile_size, in_data_format, INPUT);
+        add_dfb(PRE_IN0, in0_CB_size, in_single_tile_size, in_data_format, INPUT);
     }
-    // Create post circular buffers
-
-    // ex_global
-    uint32_t ex_global_cb_index = tt::CBIndex::c_9;
-    add_cb(ex_global_CB_size, all_cores, ex_global_cb_index, cb_data_format, single_tile_size);
-
-    // out
-    uint32_t output_cb_index = rms_allgather_dynamic::kOutputCbIndex;
-    add_cb(
+    add_dfb(EX_GLOBAL, ex_global_CB_size, single_tile_size, cb_data_format);
+    add_dfb(
+        OUT,
         out_CB_size,
-        all_cores,
-        output_cb_index,
-        out_data_format,
         out_single_tile_size,
-        skip_write_back ? output_buffer : nullptr);
+        out_data_format,
+        skip_write_back ? std::optional<m2::TensorParamName>(OUTPUT) : std::nullopt);
+    add_dfb(GAMMA, in5_CB_size, gamma_single_tile_size, gamma_cb_data_format);
+    add_dfb(EPS, in3_CB_size, bfloat16_tile_size, tt::DataFormat::Float16_b);
+    add_dfb(POST_SCALER_GLOBAL, in2_CB_size, bfloat16_tile_size, tt::DataFormat::Float16_b);
+    add_dfb(IM, x_CB_size, single_tile_size, cb_data_format);
+    // The gathered statistics are reduced on the sender core alone, so these exist only there.
+    add_dfb(VAR, ex_global_CB_size, single_tile_size, cb_data_format);
+    add_dfb(STATS_REDUCED, stats_reduced_cb_size, single_tile_size, cb_data_format);
+    add_dfb(STATS, stats_cb_size, single_tile_size, cb_data_format, STATS_T);
+    add_dfb(SIGNALING, 2, 2, tt::DataFormat::Float16_b);
 
-    // gamma
-    uint32_t in5_cb_index = tt::CBIndex::c_11;
-    if (gamma.has_value()) {
-        add_cb(in5_CB_size, all_cores, in5_cb_index, gamma_cb_data_format, gamma_single_tile_size);
+    spec.tensor_parameters.push_back(m2::TensorParameter{.unique_id = INPUT, .spec = a.tensor_spec()});
+    if (b) {
+        spec.tensor_parameters.push_back(m2::TensorParameter{.unique_id = RESIDUAL, .spec = b.value().tensor_spec()});
+    }
+    spec.tensor_parameters.push_back(m2::TensorParameter{.unique_id = GAMMA_T, .spec = gamma.value().tensor_spec()});
+    spec.tensor_parameters.push_back(m2::TensorParameter{.unique_id = STATS_T, .spec = stats.value().tensor_spec()});
+    spec.tensor_parameters.push_back(m2::TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()});
+    spec.global_semaphore_parameters.push_back(m2::GlobalSemaphoreParameter{.unique_id = OUT_READY});
+    for (const auto& name : {REDUCE_SENDER, REDUCE_RECEIVER, REDUCE_SECOND_STAGE, POST_REDUCE_SENDER, STATS_FILLED}) {
+        spec.semaphores.push_back(m2::SemaphoreSpec{.unique_id = name, .target_nodes = all_cores});
     }
 
-    // in3 eps
-    uint32_t in3_cb_index = tt::CBIndex::c_13;
-    add_cb(in3_CB_size, all_cores, in3_cb_index, tt::DataFormat::Float16_b, bfloat16_tile_size);
-
-    // in4 scaler-c
-    uint32_t in4_cb_index = tt::CBIndex::c_14;
-    add_cb(in2_CB_size, all_cores, in4_cb_index, tt::DataFormat::Float16_b, bfloat16_tile_size);
-
-    // x
-    uint32_t x_cb_index = tt::CBIndex::c_15;
-    add_cb(x_CB_size, all_cores, x_cb_index, cb_data_format, single_tile_size);
-
-    uint32_t output_reshard_cb_index = rms_allgather_dynamic::kOutputReshardCbIndex;
-    if (!skip_write_back) {
-        add_cb(
-            out_reshard_CB_size,
-            all_cores,
-            output_reshard_cb_index,
-            out_data_format,
-            out_single_tile_size,
-            output_buffer);
-    }
-
-    // cb_var
-    uint32_t cb_var_index = tt::CBIndex::c_17;
-    add_cb(ex_global_CB_size, CoreRangeSet(sender_cores), cb_var_index, cb_data_format, single_tile_size);
-
-    // cb_stats_reduced
-    uint32_t cb_stats_reduced_index = tt::CBIndex::c_18;
-    add_cb(stats_reduced_cb_size, CoreRangeSet(sender_cores), cb_stats_reduced_index, cb_data_format, single_tile_size);
-
-    // cb_stats
-    uint32_t cb_stats_index = rms_allgather_dynamic::kStatsCbIndex;
-    add_cb(stats_cb_size, CoreRangeSet(sender_cores), cb_stats_index, cb_data_format, single_tile_size, stats_buffer);
-    uint32_t signaling_cb = tt::CBIndex::c_20;
-    add_cb(2, all_cores, signaling_cb, tt::DataFormat::Float16_b, 2);
-
-    // reader compile time args
-    std::vector<uint32_t> reader_mcast_sender_compile_time_args = {
-        (std::uint32_t)reduce_receiver_semaphore_id,
-        (std::uint32_t)reduce_sender_semaphore_id,
-        (std::uint32_t)num_blocks,
-        (std::uint32_t)num_cores_x_mcast,
-        (std::uint32_t)num_cores_y_mcast,
-        (std::uint32_t)use_two_stage_reduce,
-        (std::uint32_t)num_blocks_first_stage,
-        (std::uint32_t)num_blocks_second_stage,
-        (std::uint32_t)reduce_second_stage_semaphore_id,
-        (std::uint32_t)single_tile_size,
-        (std::uint32_t)ex_cb_partial2_index,
-        (std::uint32_t)ex2_cb_index,
-        (std::uint32_t)ex_cb_external2_index,
-        (std::uint32_t)post_reduce_sender_semaphore_id,
-        (std::uint32_t)cb_stats_reduced_index,
-        (std::uint32_t)ex_global_cb_index,
-        (std::uint32_t)num_mcast_dests};
-    std::vector<uint32_t> reader_mcast_receiver_all_to_all_compile_time_args = {
-        (std::uint32_t)reduce_receiver_semaphore_id,
-        (std::uint32_t)reduce_sender_semaphore_id,
-        (std::uint32_t)num_blocks,
-        (std::uint32_t)1,
-        (std::uint32_t)num_cores_x_mcast,
-        (std::uint32_t)num_cores_y_mcast,
-        (std::uint32_t)use_two_stage_reduce,
-        (std::uint32_t)num_blocks_first_stage,
-        (std::uint32_t)num_blocks_second_stage,
-        (std::uint32_t)reduce_second_stage_semaphore_id,
-        (std::uint32_t)single_tile_size,
-        (std::uint32_t)ex_cb_partial2_index,
-        (std::uint32_t)ex2_cb_index,
-        (std::uint32_t)ex_cb_external2_index,
-        (std::uint32_t)post_reduce_sender_semaphore_id,
-        (std::uint32_t)ex_global_cb_index};
-    std::vector<uint32_t> reader_mcast_receiver_compile_time_args = {
-        (std::uint32_t)reduce_receiver_semaphore_id,
-        (std::uint32_t)reduce_sender_semaphore_id,
-        (std::uint32_t)num_blocks,
-        (std::uint32_t)0,
-        (std::uint32_t)1,
-        (std::uint32_t)1,
-        (std::uint32_t)0,
-        (std::uint32_t)0,
-        (std::uint32_t)0,
-        (std::uint32_t)reduce_second_stage_semaphore_id,
-        (std::uint32_t)single_tile_size,
-        (std::uint32_t)ex_cb_partial2_index,
-        (std::uint32_t)ex2_cb_index,
-        (std::uint32_t)ex_cb_external2_index,
-        (std::uint32_t)post_reduce_sender_semaphore_id,
-        (std::uint32_t)ex_global_cb_index};
-
-    std::vector<uint32_t> writer_compile_time_args = {
-        1,  // Gets overwritten in not all to all workers
-        in2_cb_index,
-        pre_in4_cb_index,
-        cb_to_allgather_writer,
-        // all gather parameters
-        reserved_packet_header_CB_index,  // reserved_packet_header_cb_id
-        num_pages_per_packet,             // packet_size_in_pages
-        stats_page_size,                  // tensor0_page_size
-        num_targets_forward,              // num_targets_forward_direction
-        num_targets_backward,             // num_targets_backward_direction
-        num_links,
-        (std::uint32_t)gamma.has_value(),
-        (std::uint32_t)block_wt,
-        output_reshard_cb_index,
-        output_cb_index,
-        in3_cb_index,
-        in4_cb_index,
-        in5_cb_index};
-    if (gamma.has_value() and gamma.value().layout() == Layout::ROW_MAJOR) {
-        auto gamma_stick_size = gamma.value().padded_shape()[-1] * gamma.value().element_size();
-        writer_compile_time_args.push_back(gamma_stick_size);
-    } else {
-        writer_compile_time_args.push_back(0);
-    }
-
-    writer_compile_time_args.push_back(gamma_cb_data_format == tt::DataFormat::Float32);
-
-    // write back compile time args
-    writer_compile_time_args.push_back(block_wt * out_single_tile_size);  // out_tensor_stride_w_bytes
-    writer_compile_time_args.push_back(
-        block_wt_resharded * out_single_tile_size);  // out_reshard_tensor_stride_w_bytes: how many bytes to skip to get
-                                                     // to the next data chunk
-    writer_compile_time_args.push_back(stats_filled_semaphore);
-    writer_compile_time_args.push_back(signaling_cb);
-    writer_compile_time_args.push_back(num_blocks);
-    writer_compile_time_args.push_back(num_mcast_dests);
-    tt::tt_metal::TensorAccessorArgs(gamma_buffer).append_to(writer_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(stats_buffer).append_to(writer_compile_time_args);
-
+    ////////////////////////////////////////////////////////////////////////////
+    //                      Kernels
+    ////////////////////////////////////////////////////////////////////////////
     tt::tt_metal::NOC reader_noc = NOC::NOC_1;
     tt::tt_metal::NOC writer_noc = NOC::NOC_1;
     if (!use_noc1_only) {
@@ -700,171 +543,29 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
             writer_noc = NOC::NOC_1;
         }
     }
-
-    // compute kernel compile time args
-    std::vector<uint32_t> compute_compile_time_args = {
-        num_blocks_first_stage,
-        block_wt,
-        subblock_wt,
-        num_subblocks_w,
-        1,  // To be overwritten if not an all to all worker
-        block_wt,
-        fp32_dest_acc_en,
-        num_blocks_second_stage,
-        in2_cb_index,
-        pre_in4_cb_index,
-        ex_cb_partial2_index,
-        ex2_cb_index,
-        updated_residual_index,
-        ex_cb_external2_index,
-        cb_to_allgather_writer,
-        pre_x_cb_index,
-        original_input_index,
-        pre_in0_cb_index,
-        output_cb_index,
-        cb_stats_index,
-        in0_cb_index,
-        in3_cb_index,
-        in4_cb_index,
-        cb_var_index,
-        x_cb_index,
-        in5_cb_index,
-        cb_stats_reduced_index,
-        ex_global_cb_index,
-        signaling_cb};
-
-    // reader kernel
-
-    std::string sender_reader_kernel_file =
-        "ttnn/cpp/ttnn/operations/experimental/ccl/rms_allgather/device/kernels/dataflow/rms_sender_reader.cpp";
-    std::string receiver_reader_kernel_file =
-        "ttnn/cpp/ttnn/operations/experimental/ccl/rms_allgather/device/kernels/dataflow/rms_receiver_reader.cpp";
-
-    std::map<std::string, std::string> writer_defines;
-    if (skip_write_back) {
-        writer_defines["SKIP_WRITE_BACK"] = "1";
-    }
-
-    // The same kernel sources run on both RISC cores with explicit NOC / NOC mode choices, so the data-movement
-    // config is spelled out instead of using the Reader/Writer config shorthands.
     const NOC_MODE noc_mode = use_noc1_only ? NOC_MODE::DM_DYNAMIC_NOC : NOC_MODE::DM_DEDICATED_NOC;
-    const auto make_data_movement_kernel = [noc_mode](
-                                               const std::string& kernel_source,
-                                               const CoreRangeSet& core_ranges,
-                                               DataMovementProcessor processor,
-                                               NOC noc,
-                                               const std::vector<uint32_t>& compile_time_args,
-                                               const std::map<std::string, std::string>& defines) {
-        KernelDescriptor kernel;
-        kernel.kernel_source = kernel_source;
-        kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        kernel.core_ranges = core_ranges;
-        kernel.compile_time_args = compile_time_args;
-        kernel.defines = KernelDescriptor::Defines(defines.begin(), defines.end());
-        kernel.config = DataMovementConfigDescriptor{.processor = processor, .noc = noc, .noc_mode = noc_mode};
-        return kernel;
+    const auto dm_hw_config = [noc_mode](DataMovementProcessor processor, NOC noc) {
+        return m2::DataMovementHardwareConfig{
+            .config_1xx = m2::DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = processor, .noc = noc, .noc_mode = noc_mode}};
     };
 
-    KernelDescriptor reader_mcast_sender_kernel = make_data_movement_kernel(
-        sender_reader_kernel_file,
-        CoreRangeSet(sender_cores),
-        DataMovementProcessor::RISCV_0,
-        reader_noc,
-        reader_mcast_sender_compile_time_args,
-        reader_mcast_sender_defines);
-    KernelDescriptor reader_mcast_receiver_all_to_all_kernel;
-    if (use_mcast) {
-        reader_mcast_receiver_all_to_all_kernel = make_data_movement_kernel(
-            receiver_reader_kernel_file,
-            all_to_all_workers_except_sender,
-            DataMovementProcessor::RISCV_0,
-            reader_noc,
-            reader_mcast_receiver_all_to_all_compile_time_args,
-            reader_mcast_receiver_defines);
-    }
-    KernelDescriptor reader_mcast_receiver_kernel;
-    if (num_none_all_to_all_workers > 0) {
-        reader_mcast_receiver_kernel = make_data_movement_kernel(
-            receiver_reader_kernel_file,
-            not_all_to_all_workers,
-            DataMovementProcessor::RISCV_0,
-            reader_noc,
-            reader_mcast_receiver_compile_time_args,
-            reader_mcast_receiver_defines);
-    }
-
-    // writer kernel + all gather kernel
-    std::string writer_kernel =
-        "ttnn/cpp/ttnn/operations/experimental/ccl/rms_allgather/device/kernels/dataflow/rms_writer.cpp";
-    KernelDescriptor writer_mcast_sender_kernel = make_data_movement_kernel(
-        writer_kernel,
-        all_to_all_cores,
-        DataMovementProcessor::RISCV_1,
-        writer_noc,
-        writer_compile_time_args,
-        writer_defines);
-    KernelDescriptor writer_mcast_receiver_kernel;
-    if (num_none_all_to_all_workers > 0) {
-        writer_compile_time_args.at(0) = 0;
-        writer_mcast_receiver_kernel = make_data_movement_kernel(
-            writer_kernel,
-            not_all_to_all_workers,
-            DataMovementProcessor::RISCV_1,
-            writer_noc,
-            writer_compile_time_args,
-            writer_defines);
-    }
-
-    // compute kernel
-    std::string compute_kernel_file;
-    compute_kernel_file =
-        "ttnn/cpp/ttnn/operations/experimental/ccl/rms_allgather/device/kernels/compute/"
-        "rms_compute.cpp";
-    const auto make_compute_kernel = [&](const CoreRangeSet& core_ranges,
-                                         const std::vector<uint32_t>& compile_time_args) {
-        KernelDescriptor kernel;
-        kernel.kernel_source = compute_kernel_file;
-        kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        kernel.core_ranges = core_ranges;
-        kernel.compile_time_args = compile_time_args;
-        kernel.defines = KernelDescriptor::Defines(compute_defines.begin(), compute_defines.end());
-        kernel.config = ComputeConfigDescriptor{
-            .math_fidelity = math_fidelity,
-            .fp32_dest_acc_en = fp32_dest_acc_en,
-            .math_approx_mode = math_approx_mode,
-        };
-        return kernel;
+    // The multicast rectangle of the shard grid, ordered for the NoC that sends the multicast.
+    CoreCoord top_left_core_physical = mesh_device->worker_core_from_logical_core(start_core);
+    CoreCoord bottom_right_core_physical = mesh_device->worker_core_from_logical_core(
+        {(std::size_t)start_core.x + num_cores_x - 1, (std::size_t)start_core.y + num_cores_y - 1});
+    const auto mcast_rect_args = [&](NOC noc) -> std::vector<std::pair<std::string, uint32_t>> {
+        CoreCoord mcast_start = top_left_core_physical;
+        CoreCoord mcast_end = bottom_right_core_physical;
+        if (noc == NOC::NOC_1) {
+            std::swap(mcast_start, mcast_end);
+        }
+        return {
+            {"mcast_dest_noc_start_x", mcast_start.x},
+            {"mcast_dest_noc_start_y", mcast_start.y},
+            {"mcast_dest_noc_end_x", mcast_end.x},
+            {"mcast_dest_noc_end_y", mcast_end.y}};
     };
-    KernelDescriptor compute_all_to_all_kernel = make_compute_kernel(all_to_all_cores, compute_compile_time_args);
-    KernelDescriptor compute_kernel;
-    if (num_none_all_to_all_workers > 0) {
-        compute_compile_time_args.at(4) = 0;
-        compute_kernel = make_compute_kernel(not_all_to_all_workers, compute_compile_time_args);
-    }
-
-    // Writer args carry the stats and gamma addresses as Buffer* bindings at their named slots.
-    const auto emplace_writer_runtime_args =
-        [stats_buffer, gamma_buffer](
-            KernelDescriptor& kernel, const CoreCoord& core, const std::vector<uint32_t>& writer_args) {
-            std::vector<std::variant<uint32_t, Buffer*>> bound_args(writer_args.begin(), writer_args.end());
-            bound_args.at(rms_allgather_dynamic::kWriterStatsAddrArg) = stats_buffer;
-            // writer_args[0] holds the start of the post arguments.
-            bound_args.at(writer_args.at(0) + rms_allgather_dynamic::kWriterPostGammaAddrOffset) = gamma_buffer;
-            kernel.emplace_runtime_args(core, bound_args);
-        };
-
-    // Runtime Args
-    float cinv_pre = (1.0f / num_blocks);  // bcast-cores scaler
-    float cinv = (1.0f / num_distributed_devices);
-    float cinv_one = 1.0f;  // bcast-cores scaler for all-to-all cores not on first row/col
-    uint32_t cinv_bits = std::bit_cast<uint32_t>(cinv);
-    uint32_t cinv_pre_bits = std::bit_cast<uint32_t>(cinv_pre);
-    uint32_t cinv_one_bits = std::bit_cast<uint32_t>(cinv_one);
-    union {
-        float f;
-        uint32_t u;
-    } e{};
-    e.f = eps;
 
     std::vector<uint32_t> in0_mcast_noc_x;
     std::vector<uint32_t> in0_mcast_noc_y;
@@ -878,16 +579,321 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
         in0_mcast_noc_y.push_back(mesh_device->worker_core_from_logical_core({core_start_offset.x, core_idx_y}).y);
     }
 
-    uint32_t last_core_width_index = 0;
-    last_core_width_index = cores.size() - 1;
+    // Readers
+    const auto make_reader = [&](const m2::KernelSpecName& name, const char* source, bool is_sender, bool all_to_all) {
+        m2::KernelSpec kernel{
+            .unique_id = name,
+            .source = source,
+            .compile_time_args =
+                {
+                    {"num_blocks", num_blocks},
+                    {"is_all_to_all_worker", static_cast<uint32_t>(all_to_all)},
+                    {"num_x", all_to_all ? num_cores_x_mcast : 1},
+                    {"num_y", all_to_all ? num_cores_y_mcast : 1},
+                    {"use_two_stage_reduce", static_cast<uint32_t>(all_to_all && use_two_stage_reduce)},
+                    {"num_blocks_first_stage", all_to_all ? num_blocks_first_stage : 0},
+                    {"num_blocks_second_stage", all_to_all ? num_blocks_second_stage : 0},
+                    {"single_tile_size_bytes", single_tile_size},
+                    {"num_mcast_dests", num_mcast_dests},
+                },
+            .runtime_arg_schema =
+                {.runtime_arg_names = {"all_to_all_tile_offset_bytes", "is_second_stage_reader", "start_x", "start_y"},
+                 .common_runtime_array_args =
+                     {{.name = "mcast_noc_x", .size = num_cores_x}, {.name = "mcast_noc_y", .size = num_cores_y}}},
+            .hw_config = dm_hw_config(DataMovementProcessor::RISCV_0, reader_noc),
+        };
+        if (is_sender) {
+            for (const auto& [arg_name, value] : mcast_rect_args(reader_noc)) {
+                kernel.runtime_arg_schema.common_runtime_arg_names.push_back(arg_name);
+            }
+        }
+        const auto bind_dfb = [&kernel](const m2::DFBSpecName& dfb, m2::DFBEndpointType role) {
+            kernel.dfb_bindings.push_back(
+                m2::DFBBinding{.dfb_spec_name = dfb, .accessor_name = dfb.get(), .endpoint_type = role});
+        };
+        bind_dfb(EX_PARTIAL2, m2::DFBEndpointType::CONSUMER);
+        bind_dfb(EX2, m2::DFBEndpointType::CONSUMER);
+        bind_dfb(EX_EXTERNAL2, m2::DFBEndpointType::PRODUCER);
+        bind_dfb(EX_GLOBAL, m2::DFBEndpointType::PRODUCER);
+        if (is_sender) {
+            bind_dfb(STATS_REDUCED, m2::DFBEndpointType::CONSUMER);
+        }
+        for (const auto& sem : {REDUCE_SENDER, REDUCE_RECEIVER, REDUCE_SECOND_STAGE, POST_REDUCE_SENDER}) {
+            kernel.semaphore_bindings.push_back(
+                m2::SemaphoreBinding{.semaphore_spec_name = sem, .accessor_name = sem.get()});
+        }
+        return kernel;
+    };
+    constexpr const char* sender_reader_kernel_file =
+        "ttnn/cpp/ttnn/operations/experimental/ccl/rms_allgather/device/kernels/dataflow/rms_sender_reader.cpp";
+    constexpr const char* receiver_reader_kernel_file =
+        "ttnn/cpp/ttnn/operations/experimental/ccl/rms_allgather/device/kernels/dataflow/rms_receiver_reader.cpp";
+    spec.kernels.push_back(make_reader(READER_SENDER, sender_reader_kernel_file, true, true));
+    if (has_all_to_all_receivers) {
+        spec.kernels.push_back(make_reader(READER_RECEIVER_ALL_TO_ALL, receiver_reader_kernel_file, false, true));
+    }
+    if (has_not_all_to_all_workers) {
+        spec.kernels.push_back(make_reader(READER_RECEIVER, receiver_reader_kernel_file, false, false));
+    }
 
-    // For write back calculation
-    uint32_t current_storage_core = 0;
-    uint32_t current_storage_core_offset = 0;
+    // Runtime Args
+    float cinv_pre = (1.0f / num_blocks);  // bcast-cores scaler
+    float cinv = (1.0f / num_distributed_devices);
+    float cinv_one = 1.0f;  // bcast-cores scaler for all-to-all cores not on first row/col
+    uint32_t cinv_bits = std::bit_cast<uint32_t>(cinv);
+    uint32_t cinv_pre_bits = std::bit_cast<uint32_t>(cinv_pre);
+    uint32_t cinv_one_bits = std::bit_cast<uint32_t>(cinv_one);
+    const uint32_t eps_bits = std::bit_cast<uint32_t>(eps);
 
-    // All gather RT prep
+    // Writers. Only the sender core gathers the statistics across devices.
+    const auto make_writer = [&](const m2::KernelSpecName& name, bool is_sender, bool all_to_all) {
+        m2::KernelSpec kernel{
+            .unique_id = name,
+            .source = "ttnn/cpp/ttnn/operations/experimental/ccl/rms_allgather/device/kernels/dataflow/rms_writer.cpp",
+            .compile_time_args =
+                {
+                    {"is_all_to_all_worker", static_cast<uint32_t>(all_to_all)},
+                    {"tensor0_page_size", stats_page_size},
+                    {"num_targets_forward_direction", static_cast<uint32_t>(num_targets_forward)},
+                    {"num_targets_backward_direction", static_cast<uint32_t>(num_targets_backward)},
+                    {"num_links", num_links},
+                    {"block_w", block_wt},
+                    {"float32_dtype_gamma", static_cast<uint32_t>(gamma_cb_data_format == tt::DataFormat::Float32)},
+                    {"worker_core_stride_w_bytes", block_wt * out_single_tile_size},
+                    {"storage_core_stride_w_bytes", block_wt_resharded * out_single_tile_size},
+                    {"num_mcast_dests", num_mcast_dests},
+                },
+            .runtime_arg_schema =
+                {.runtime_arg_names = {"gamma_tile_start_id"},
+                 .common_runtime_arg_names = {"scalar_c", "post_scalar_c", "eps"}},
+            // The non-all-to-all writers multicast on the reader's NoC rectangle, as the legacy factory did.
+            .hw_config = dm_hw_config(DataMovementProcessor::RISCV_1, writer_noc),
+        };
+        for (const auto& [arg_name, value] : mcast_rect_args(all_to_all ? writer_noc : reader_noc)) {
+            kernel.runtime_arg_schema.common_runtime_arg_names.push_back(arg_name);
+        }
+        const auto bind_dfb = [&kernel](const m2::DFBSpecName& dfb, m2::DFBEndpointType role) {
+            kernel.dfb_bindings.push_back(
+                m2::DFBBinding{.dfb_spec_name = dfb, .accessor_name = dfb.get(), .endpoint_type = role});
+        };
+        bind_dfb(SCALER, m2::DFBEndpointType::PRODUCER);
+        bind_dfb(SCALER_GLOBAL, m2::DFBEndpointType::PRODUCER);
+        bind_dfb(POST_SCALER_GLOBAL, m2::DFBEndpointType::PRODUCER);
+        bind_dfb(EPS, m2::DFBEndpointType::PRODUCER);
+        bind_dfb(GAMMA, m2::DFBEndpointType::PRODUCER);
+        bind_dfb(SIGNALING, m2::DFBEndpointType::PRODUCER);
+        bind_dfb(TO_ALLGATHER, m2::DFBEndpointType::CONSUMER);
+        kernel.tensor_bindings.push_back(m2::TensorBinding{.tensor_parameter_name = GAMMA_T, .accessor_name = "gamma"});
+        kernel.semaphore_bindings.push_back(
+            m2::SemaphoreBinding{.semaphore_spec_name = STATS_FILLED, .accessor_name = STATS_FILLED.get()});
+        if (skip_write_back) {
+            kernel.compiler_options.defines.emplace("SKIP_WRITE_BACK", "1");
+        } else {
+            bind_dfb(OUT, m2::DFBEndpointType::CONSUMER);
+            kernel.tensor_bindings.push_back(
+                m2::TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"});
+            kernel.runtime_arg_schema.runtime_arg_names.push_back("num_segments_to_write_back");
+            kernel.runtime_arg_schema.runtime_arg_names.push_back("storage_core_start_offset");
+        }
+        if (is_sender) {
+            kernel.compiler_options.defines.emplace("ALL_GATHER_CORE", "1");
+            kernel.tensor_bindings.push_back(
+                m2::TensorBinding{.tensor_parameter_name = STATS_T, .accessor_name = "stats"});
+            kernel.global_semaphore_bindings.push_back(
+                m2::GlobalSemaphoreBinding{.global_semaphore_parameter_name = OUT_READY, .accessor_name = "out_ready"});
+            kernel.runtime_arg_schema.common_runtime_arg_names.push_back("out_ready_sem_wait_value");
+            kernel.runtime_arg_schema.common_runtime_arg_names.push_back("stats_shard_id");
+            kernel.runtime_arg_schema.common_runtime_arg_names.push_back("stats_shard_tile_offset");
+            kernel.runtime_arg_schema.common_runtime_arg_names.push_back("out_ready_sem_noc0_x");
+            kernel.runtime_arg_schema.common_runtime_arg_names.push_back("out_ready_sem_noc0_y");
+            for (const auto& [fabric_side, peer] :
+                 {std::pair{FORWARD, forward_fabric_node_id}, std::pair{BACKWARD, backward_fabric_node_id}}) {
+                if (peer.has_value()) {
+                    kernel.advanced_options.fabric_connection_bindings.push_back(
+                        m2::experimental::FabricConnectionBinding{
+                            .fabric_connections_spec_name = fabric_side, .accessor_name = fabric_side.get()});
+                }
+            }
+        }
+        return kernel;
+    };
+    spec.kernels.push_back(make_writer(WRITER_SENDER, true, true));
+    if (has_all_to_all_receivers) {
+        spec.kernels.push_back(make_writer(WRITER_ALL_TO_ALL, false, true));
+    }
+    if (has_not_all_to_all_workers) {
+        spec.kernels.push_back(make_writer(WRITER_NOT_ALL_TO_ALL, false, false));
+    }
+    const auto self_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coord);
+    for (const auto& [fabric_side, peer] :
+         {std::pair{FORWARD, forward_fabric_node_id}, std::pair{BACKWARD, backward_fabric_node_id}}) {
+        if (peer.has_value()) {
+            spec.advanced_options.fabric_connections.push_back(m2::experimental::FabricConnectionsSpec{
+                .unique_id = fabric_side,
+                .targets = fabric_target(*mesh_device, self_fabric_node_id, peer.value()),
+                .links = {{start_core, 0}},
+            });
+        }
+    }
 
-    CoreCoord drain_sync_core;
+    // Compute. Only the sender core reduces the gathered statistics.
+    const auto make_compute = [&](const m2::KernelSpecName& name, bool is_sender, bool all_to_all) {
+        m2::KernelSpec kernel{
+            .unique_id = name,
+            .source = "ttnn/cpp/ttnn/operations/experimental/ccl/rms_allgather/device/kernels/compute/rms_compute.cpp",
+            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+            .compile_time_args =
+                {
+                    {"num_blocks_first_stage", num_blocks_first_stage},
+                    {"block_w", block_wt},
+                    {"subblock_w", subblock_wt},
+                    {"num_subblocks_w", num_subblocks_w},
+                    {"is_allgather_worker", static_cast<uint32_t>(all_to_all)},
+                    {"num_tiles_per_block", block_wt},
+                    {"float32_dtype", static_cast<uint32_t>(fp32_dest_acc_en)},
+                    {"num_blocks_second_stage", num_blocks_second_stage},
+                },
+            .runtime_arg_schema =
+                {.runtime_arg_names = {"num_reduce_tiles_per_block_h"},
+                 .common_runtime_arg_names =
+                     {"num_tiles_per_allgather_worker",
+                      "use_two_stage_reduce",
+                      "is_second_stage_reader",
+                      "num_distributed_blocks"}},
+            .hw_config =
+                m2::ComputeHardwareConfig{
+                    .fpu_math_fidelity = math_fidelity,
+                    .sfpu_precision_mode = math_approx_mode ? m2::Precision::Approximate : m2::Precision::Precise,
+                    .enable_32_bit_dest = fp32_dest_acc_en,
+                    .config_1xx = m2::ComputeHardwareConfig::Compute1XXConfig{},
+                },
+        };
+        if (b.has_value()) {
+            kernel.compiler_options.defines.emplace("FUSE_PRE_ADD", "1");
+        }
+        const auto bind_dfb = [&kernel](const m2::DFBSpecName& dfb, m2::DFBEndpointType role) {
+            kernel.dfb_bindings.push_back(
+                m2::DFBBinding{.dfb_spec_name = dfb, .accessor_name = dfb.get(), .endpoint_type = role});
+        };
+        const auto bind_self_loop = [&bind_dfb](const m2::DFBSpecName& dfb) {
+            bind_dfb(dfb, m2::DFBEndpointType::PRODUCER);
+            bind_dfb(dfb, m2::DFBEndpointType::CONSUMER);
+        };
+        bind_dfb(SCALER, m2::DFBEndpointType::CONSUMER);
+        bind_dfb(SCALER_GLOBAL, m2::DFBEndpointType::CONSUMER);
+        bind_dfb(POST_SCALER_GLOBAL, m2::DFBEndpointType::CONSUMER);
+        bind_dfb(EPS, m2::DFBEndpointType::CONSUMER);
+        bind_dfb(GAMMA, m2::DFBEndpointType::CONSUMER);
+        bind_dfb(SIGNALING, m2::DFBEndpointType::CONSUMER);
+        bind_dfb(TO_ALLGATHER, m2::DFBEndpointType::PRODUCER);
+        bind_dfb(EX_PARTIAL2, m2::DFBEndpointType::PRODUCER);
+        bind_dfb(EX2, m2::DFBEndpointType::PRODUCER);
+        bind_dfb(EX_EXTERNAL2, m2::DFBEndpointType::CONSUMER);
+        bind_dfb(EX_GLOBAL, m2::DFBEndpointType::CONSUMER);
+        bind_self_loop(PRE_IN0);
+        bind_self_loop(IN0);
+        bind_self_loop(X2);
+        bind_self_loop(IM);
+        if (b.has_value()) {
+            bind_self_loop(ORIGINAL_INPUT);
+            bind_self_loop(UPDATED_RESIDUAL);
+        }
+        if (skip_write_back) {
+            bind_self_loop(OUT);
+        } else {
+            bind_dfb(OUT, m2::DFBEndpointType::PRODUCER);
+        }
+        if (is_sender) {
+            kernel.compiler_options.defines.emplace("ALL_GATHER_CORE", "1");
+            bind_self_loop(VAR);
+            bind_self_loop(STATS);
+            bind_dfb(STATS_REDUCED, m2::DFBEndpointType::PRODUCER);
+        }
+        // Float32 inputs unpack to SrcA/B, as the legacy factory's default did.
+        if (fp32_dest_acc_en) {
+            auto& unpack_modes = std::get<m2::ComputeHardwareConfig>(kernel.hw_config).unpack_modes;
+            for (const auto& binding : kernel.dfb_bindings) {
+                const auto dfb =
+                    std::ranges::find(spec.dataflow_buffers, binding.dfb_spec_name, &m2::DataflowBufferSpec::unique_id);
+                if (binding.endpoint_type == m2::DFBEndpointType::CONSUMER &&
+                    dfb->data_format_metadata == tt::DataFormat::Float32) {
+                    unpack_modes.emplace(binding.dfb_spec_name, UnpackMode::UnpackToSrc);
+                }
+            }
+        }
+        return kernel;
+    };
+    spec.kernels.push_back(make_compute(COMPUTE_SENDER, true, true));
+    if (has_all_to_all_receivers) {
+        spec.kernels.push_back(make_compute(COMPUTE_ALL_TO_ALL, false, true));
+    }
+    if (has_not_all_to_all_workers) {
+        spec.kernels.push_back(make_compute(COMPUTE_NOT_ALL_TO_ALL, false, false));
+    }
+
+    spec.work_units.push_back(m2::WorkUnitSpec{
+        .name = "sender", .kernels = {READER_SENDER, WRITER_SENDER, COMPUTE_SENDER}, .target_nodes = sender_cores});
+    if (has_all_to_all_receivers) {
+        spec.work_units.push_back(m2::WorkUnitSpec{
+            .name = "all_to_all",
+            .kernels = {READER_RECEIVER_ALL_TO_ALL, WRITER_ALL_TO_ALL, COMPUTE_ALL_TO_ALL},
+            .target_nodes = all_to_all_workers_except_sender});
+    }
+    if (has_not_all_to_all_workers) {
+        spec.work_units.push_back(m2::WorkUnitSpec{
+            .name = "not_all_to_all",
+            .kernels = {READER_RECEIVER, WRITER_NOT_ALL_TO_ALL, COMPUTE_NOT_ALL_TO_ALL},
+            .target_nodes = not_all_to_all_workers});
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+    //                      Run args
+    ////////////////////////////////////////////////////////////////////////////
+    m2::ProgramRunArgs run_args = rebind_run_args(operation_attributes, tensor_args, output);
+    for (const auto& kernel : spec.kernels) {
+        run_args.kernel_run_args.push_back(m2::KernelRunArgs{.kernel = kernel.unique_id});
+    }
+    // Null when this core split places no such kernel.
+    const auto find_run_args = [&run_args](const m2::KernelSpecName& name) -> m2::KernelRunArgs* {
+        const auto it = std::ranges::find(run_args.kernel_run_args, name, &m2::KernelRunArgs::kernel);
+        return it == run_args.kernel_run_args.end() ? nullptr : &*it;
+    };
+    auto& reader_sender_args = *find_run_args(READER_SENDER);
+    auto* reader_all_to_all_args = find_run_args(READER_RECEIVER_ALL_TO_ALL);
+    auto* reader_not_all_to_all_args = find_run_args(READER_RECEIVER);
+    auto& writer_sender_args = *find_run_args(WRITER_SENDER);
+    auto* writer_all_to_all_args = find_run_args(WRITER_ALL_TO_ALL);
+    auto* writer_not_all_to_all_args = find_run_args(WRITER_NOT_ALL_TO_ALL);
+    auto& compute_sender_args = *find_run_args(COMPUTE_SENDER);
+    auto* compute_all_to_all_args = find_run_args(COMPUTE_ALL_TO_ALL);
+    auto* compute_not_all_to_all_args = find_run_args(COMPUTE_NOT_ALL_TO_ALL);
+
+    for (auto* reader : {&reader_sender_args, reader_all_to_all_args, reader_not_all_to_all_args}) {
+        if (reader != nullptr) {
+            reader->common_runtime_array_arg_values.emplace("mcast_noc_x", in0_mcast_noc_x);
+            reader->common_runtime_array_arg_values.emplace("mcast_noc_y", in0_mcast_noc_y);
+        }
+    }
+    for (const auto& [arg_name, value] : mcast_rect_args(reader_noc)) {
+        reader_sender_args.common_runtime_arg_values.emplace(arg_name, value);
+    }
+    // The sender core averages across the first stage; the second-stage all-to-all cores already hold averages.
+    const auto set_writer_common_args =
+        [&](m2::KernelRunArgs* writer, NOC mcast_noc, uint32_t scalar_c, uint32_t post_scalar_c) {
+            if (writer == nullptr) {
+                return;
+            }
+            for (const auto& [arg_name, value] : mcast_rect_args(mcast_noc)) {
+                writer->common_runtime_arg_values.emplace(arg_name, value);
+            }
+            writer->common_runtime_arg_values.emplace("scalar_c", scalar_c);
+            writer->common_runtime_arg_values.emplace("post_scalar_c", post_scalar_c);
+            writer->common_runtime_arg_values.emplace("eps", eps_bits);
+        };
+    set_writer_common_args(&writer_sender_args, writer_noc, cinv_pre_bits, cinv_bits);
+    set_writer_common_args(writer_all_to_all_args, writer_noc, cinv_one_bits, cinv_one_bits);
+    set_writer_common_args(writer_not_all_to_all_args, reader_noc, cinv_pre_bits, cinv_bits);
+
     // The writer addresses the stats destination by shard (ShardView): shard i must be on stats core i.
     const auto stats_cores_vec = corerange_to_cores(stats_tensor_cores, std::nullopt, true);
     const uint32_t stats_shard_id = stats_cores_vec.size() / ring_size * device_index;
@@ -896,19 +902,47 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
     TT_FATAL(
         stats_bds.has_value() && stats_shard_id < stats_bds->cores().size() &&
             stats_bds->cores()[stats_shard_id] == stats_cores_vec.at(stats_shard_id),
-        "rms_allgather needs stats shard {} on stats core {}",
+        "rms_allgather needs stats shard {} on the stats grid's core {} in row-major order",
         stats_shard_id,
         stats_shard_id);
+    // drain sync core is the first worker core
+    const CoreCoord drain_sync_core = mesh_device->worker_core_from_logical_core(start_core);
+    writer_sender_args.common_runtime_arg_values.emplace("out_ready_sem_wait_value", ring_size * num_links);
+    writer_sender_args.common_runtime_arg_values.emplace("stats_shard_id", stats_shard_id);
+    writer_sender_args.common_runtime_arg_values.emplace("stats_shard_tile_offset", stats_shard_tile_offset);
+    writer_sender_args.common_runtime_arg_values.emplace("out_ready_sem_noc0_x", drain_sync_core.x);
+    writer_sender_args.common_runtime_arg_values.emplace("out_ready_sem_noc0_y", drain_sync_core.y);
+
+    const auto set_compute_common_args = [&](m2::KernelRunArgs* compute, bool is_second_stage_reader) {
+        if (compute == nullptr) {
+            return;
+        }
+        compute->common_runtime_arg_values.emplace("num_tiles_per_allgather_worker", 1);
+        compute->common_runtime_arg_values.emplace("use_two_stage_reduce", static_cast<uint32_t>(use_two_stage_reduce));
+        compute->common_runtime_arg_values.emplace(
+            "is_second_stage_reader", static_cast<uint32_t>(is_second_stage_reader));
+        compute->common_runtime_arg_values.emplace("num_distributed_blocks", num_distributed_devices);
+    };
+    set_compute_common_args(&compute_sender_args, use_two_stage_reduce);
+    set_compute_common_args(compute_all_to_all_args, false);
+    set_compute_common_args(compute_not_all_to_all_args, false);
+
+    uint32_t last_core_width_index = cores.size() - 1;
+
+    // For write back calculation
+    uint32_t current_storage_core = 0;
+    uint32_t current_storage_core_offset = 0;
+    const uint32_t num_storage_cores = all_storage_cores.num_cores();
 
     for (uint32_t i = 0; i < cores.size(); ++i) {
         const auto& core = cores[i];
 
         log_debug(tt::LogOp, "core: {}, {}", core.x, core.y);
 
-        uint32_t width_index = 0;
-        width_index = i;
-
+        uint32_t width_index = i;
         uint32_t width_index_two_stage = width_index % num_blocks_first_stage;
+        const bool is_all_to_all = (not use_two_stage_reduce and width_index < num_cores_all_to_all) or
+                                   (use_two_stage_reduce and width_index_two_stage < 1);
 
         uint32_t all_to_all_worker_tile_offset_size_bytes;
         if (use_two_stage_reduce) {
@@ -923,138 +957,31 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
             num_reduce_tiles_per_block_h = Kt - last_core_width_index * block_wt;
         }
 
-        std::vector<uint32_t> compute_args{num_reduce_tiles_per_block_h};
-        if ((not use_two_stage_reduce and width_index < num_cores_all_to_all) or
-            (use_two_stage_reduce and width_index_two_stage < 1)) {
-            compute_args.push_back(1);
-            compute_args.push_back((uint32_t)use_two_stage_reduce);
-            bool is_second_stage_reader;
-            if (use_two_stage_reduce) {
-                is_second_stage_reader = width_index < 1;
-            } else {
-                is_second_stage_reader = false;
-            }
-            compute_args.push_back((uint32_t)is_second_stage_reader);
-            compute_args.push_back((uint32_t)(!(use_two_stage_reduce && (!is_second_stage_reader))));
-            compute_args.push_back((uint32_t)num_distributed_devices);
-            compute_all_to_all_kernel.runtime_args.emplace_back(core, std::move(compute_args));
-        } else {
-            compute_kernel.runtime_args.emplace_back(core, std::move(compute_args));
+        auto& compute = width_index == 0 ? compute_sender_args
+                                         : (is_all_to_all ? *compute_all_to_all_args : *compute_not_all_to_all_args);
+        m2::AddRuntimeArgsForNode(
+            compute.runtime_arg_values, core, {{"num_reduce_tiles_per_block_h", num_reduce_tiles_per_block_h}});
+
+        auto& reader = width_index == 0 ? reader_sender_args
+                                        : (is_all_to_all ? *reader_all_to_all_args : *reader_not_all_to_all_args);
+        const bool is_second_stage_reader = is_all_to_all && use_two_stage_reduce && width_index < 1;
+        m2::AddRuntimeArgsForNode(
+            reader.runtime_arg_values,
+            core,
+            {{"all_to_all_tile_offset_bytes", all_to_all_worker_tile_offset_size_bytes},
+             {"is_second_stage_reader", static_cast<uint32_t>(is_second_stage_reader)},
+             {"start_x", is_all_to_all ? static_cast<uint32_t>(core.x - start_core.x) : 0},
+             {"start_y", is_all_to_all ? static_cast<uint32_t>(core.y - start_core.y) : 0}});
+
+        auto& writer = width_index == 0 ? writer_sender_args
+                                        : (is_all_to_all ? *writer_all_to_all_args : *writer_not_all_to_all_args);
+        m2::AddRuntimeArgsForNode(writer.runtime_arg_values, core, {{"gamma_tile_start_id", gamma_tile_start_id}});
+        if (skip_write_back) {
+            continue;
         }
-
-        if (width_index == 0) {
-            CoreCoord mcast_start, mcast_end;
-            CoreCoord top_left_core = {(std::size_t)start_core.x, (std::size_t)start_core.y};
-            CoreCoord bottom_right_core = {
-                (std::size_t)start_core.x + num_cores_x - 1, (std::size_t)start_core.y + num_cores_y - 1};
-            auto top_left_core_physical = mesh_device->worker_core_from_logical_core(top_left_core);
-            auto bottom_right_core_physical = mesh_device->worker_core_from_logical_core(bottom_right_core);
-            mcast_start = top_left_core_physical;
-            mcast_end = bottom_right_core_physical;
-            if (reader_noc == NOC::NOC_1) {
-                std::swap(mcast_start, mcast_end);
-            }
-            std::vector<uint32_t> mcast_sender_args;
-            mcast_sender_args.reserve(6 + in0_mcast_noc_x.size() + in0_mcast_noc_y.size());
-            mcast_sender_args.push_back(mcast_start.x);
-            mcast_sender_args.push_back(mcast_start.y);
-            mcast_sender_args.push_back(mcast_end.x);
-            mcast_sender_args.push_back(mcast_end.y);
-            mcast_sender_args.push_back(core.x - start_core.x);
-            mcast_sender_args.push_back(core.y - start_core.y);
-            mcast_sender_args.insert(mcast_sender_args.end(), in0_mcast_noc_x.begin(), in0_mcast_noc_x.end());
-            mcast_sender_args.insert(mcast_sender_args.end(), in0_mcast_noc_y.begin(), in0_mcast_noc_y.end());
-            reader_mcast_sender_kernel.runtime_args.emplace_back(core, std::move(mcast_sender_args));
-        } else if (
-            (not use_two_stage_reduce and width_index < num_cores_all_to_all) or
-            (use_two_stage_reduce and width_index_two_stage < 1)) {
-            std::vector<uint32_t> mcast_receiver_args;
-            mcast_receiver_args.reserve(4 + in0_mcast_noc_x.size() + in0_mcast_noc_y.size());
-            mcast_receiver_args.push_back(all_to_all_worker_tile_offset_size_bytes);
-            bool is_second_stage_reader;
-            if (use_two_stage_reduce and width_index < 1) {
-                is_second_stage_reader = true;
-                mcast_receiver_args.push_back((uint32_t)is_second_stage_reader);
-            } else {
-                is_second_stage_reader = false;
-                mcast_receiver_args.push_back((uint32_t)is_second_stage_reader);
-            }
-            mcast_receiver_args.push_back(core.x - start_core.x);
-            mcast_receiver_args.push_back(core.y - start_core.y);
-            mcast_receiver_args.insert(mcast_receiver_args.end(), in0_mcast_noc_x.begin(), in0_mcast_noc_x.end());
-            mcast_receiver_args.insert(mcast_receiver_args.end(), in0_mcast_noc_y.begin(), in0_mcast_noc_y.end());
-            reader_mcast_receiver_all_to_all_kernel.runtime_args.emplace_back(core, std::move(mcast_receiver_args));
-        } else {
-            std::vector<uint32_t> mcast_receiver_args;
-            mcast_receiver_args.reserve(6);
-            mcast_receiver_args.push_back(all_to_all_worker_tile_offset_size_bytes);
-            mcast_receiver_args.push_back(0);
-            mcast_receiver_args.push_back(0);
-            mcast_receiver_args.push_back(0);
-            mcast_receiver_args.push_back(in0_mcast_noc_x[0]);
-            mcast_receiver_args.push_back(in0_mcast_noc_y[0]);
-            reader_mcast_receiver_kernel.runtime_args.emplace_back(core, std::move(mcast_receiver_args));
-        }
-        // Set all gather runtime args
-
-        uint32_t out_ready_sem_wait_value = ring_size * num_links;
-        // all_gather_rts Start at RT index 3 of writer
-        std::vector<uint32_t> all_gather_rts = {
-            static_cast<uint32_t>(semaphore.address()),  // smuggled-rta-ok: caller-supplied GlobalSemaphore,
-                                                         // hash-excluded and re-applied via
-                                                         // override_runtime_arguments()
-            out_ready_sem_wait_value,                    // out_ready_sem_wait_value
-            0u  // stats address: Buffer* binding at rms_allgather_dynamic::kWriterStatsAddrArg
-        };
-
-        if (i == 0) {
-            // Add RT values for the all gather core to all_gather_rts
-            // Will be appended to the end of writer rt args
-            // drain sync core is the first worker core
-            drain_sync_core = mesh_device->worker_core_from_logical_core(core);
-
-            std::vector<uint32_t> base_rt_args = {
-                stats_shard_id,           // stats_shard_id
-                stats_shard_tile_offset,  // stats tile offset in the shard
-                drain_sync_core.x,        // out_ready_sem_noc0_x
-                drain_sync_core.y         // out_ready_sem_noc0_y
-            };
-            all_gather_rts.insert(all_gather_rts.end(), base_rt_args.begin(), base_rt_args.end());
-
-            all_gather_rts.push_back(forward_fabric_node_id.has_value());
-            if (forward_fabric_node_id.has_value()) {
-                const auto target_device_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coord);
-                tt::tt_fabric::append_fabric_connection_rt_args(
-                    *mesh_device,
-                    target_device_fabric_node_id,
-                    forward_fabric_node_id.value(),
-                    i,
-                    desc,
-                    core,
-                    all_gather_rts);
-            }
-
-            all_gather_rts.push_back(backward_fabric_node_id.has_value());
-            if (backward_fabric_node_id.has_value()) {
-                const auto target_device_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coord);
-                tt::tt_fabric::append_fabric_connection_rt_args(
-                    *mesh_device,
-                    target_device_fabric_node_id,
-                    backward_fabric_node_id.value(),
-                    i,
-                    desc,
-                    core,
-                    all_gather_rts);
-            }
-        }
-        // Set writer runtime args
-        std::vector<uint32_t> write_back_writer_args;
-
-        uint32_t num_storage_cores = all_storage_cores.num_cores();
-
-        write_back_writer_args.push_back(
-            current_storage_core_offset * out_single_tile_size);  // storage_core_start_offset
-
+        // Set writer runtime args: which output shards (storage cores) this worker's block lands in.
+        std::vector<uint32_t> write_back_segments;
+        const uint32_t storage_core_start_offset = current_storage_core_offset * out_single_tile_size;
         uint32_t current_worker_num_segments_to_write_back = 0;
         uint32_t worker_core_current_offset = 0;
 
@@ -1076,9 +1003,8 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
                 current_storage_core_offset,
                 num_tiles_to_write_back);
 
-            write_back_writer_args.push_back(num_tiles_to_write_back);                   // num_bytes_to_write_back
-            write_back_writer_args.push_back(storage_core_noc_x[current_storage_core]);  // current_storage_core_noc_x
-            write_back_writer_args.push_back(storage_core_noc_y[current_storage_core]);  // current_storage_core_noc_y
+            write_back_segments.push_back(num_tiles_to_write_back);  // num_tiles_to_write_back
+            write_back_segments.push_back(current_storage_core);     // output shard id of the storage core
             worker_core_current_offset += num_tiles_to_write_back;
             current_storage_core_offset += num_tiles_to_write_back;
 
@@ -1093,240 +1019,67 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
                     num_storage_cores);
             }
         }
-        TT_ASSERT(
-            worker_core_current_offset == block_wt,
-            "All worker core data should be written, but worker_core_current_offset {} != block_wt {}",
-            worker_core_current_offset,
-            block_wt);
+        m2::AddRuntimeArgsForNode(
+            writer.runtime_arg_values,
+            core,
+            {{"num_segments_to_write_back", current_worker_num_segments_to_write_back},
+             {"storage_core_start_offset", storage_core_start_offset}});
+        writer.advanced_options.runtime_varargs[core] = std::move(write_back_segments);
+    }
 
-        write_back_writer_args.insert(write_back_writer_args.begin(), current_worker_num_segments_to_write_back);
-
-        if ((not use_two_stage_reduce and width_index < num_cores_all_to_all) or
-            (use_two_stage_reduce and width_index_two_stage < 1)) {
-            std::vector<uint32_t> writer_mcast_sender_args = {0};
-            CoreCoord mcast_start, mcast_end;
-            CoreCoord top_left_core = {(std::size_t)start_core.x, (std::size_t)start_core.y};
-            CoreCoord bottom_right_core = {
-                (std::size_t)start_core.x + num_cores_x - 1, (std::size_t)start_core.y + num_cores_y - 1};
-            auto top_left_core_physical = mesh_device->worker_core_from_logical_core(top_left_core);
-            auto bottom_right_core_physical = mesh_device->worker_core_from_logical_core(bottom_right_core);
-            mcast_start = top_left_core_physical;
-            mcast_end = bottom_right_core_physical;
-            if (writer_noc == NOC::NOC_1) {
-                std::swap(mcast_start, mcast_end);
+    // The segment list is ragged (how many storage cores a worker's block spans depends on the storage cursor), and
+    // the vararg count is per kernel: every node declares the longest list, zero-padded.
+    if (!skip_write_back) {
+        size_t longest = 0;
+        for (const auto& kernel_args : run_args.kernel_run_args) {
+            for (const auto& [node, varargs] : kernel_args.advanced_options.runtime_varargs) {
+                longest = std::max(longest, varargs.size());
             }
-            writer_mcast_sender_args.push_back(mcast_start.x);
-            writer_mcast_sender_args.push_back(mcast_start.y);
-            writer_mcast_sender_args.push_back(mcast_end.x);
-            writer_mcast_sender_args.push_back(mcast_end.y);
-            if (use_two_stage_reduce && (!(width_index < 1))) {
-                writer_mcast_sender_args.push_back(cinv_one_bits);
-            } else {
-                writer_mcast_sender_args.push_back(cinv_pre_bits);
+        }
+        for (auto& kernel_args : run_args.kernel_run_args) {
+            for (auto& [node, varargs] : kernel_args.advanced_options.runtime_varargs) {
+                varargs.resize(longest, 0);
             }
-            writer_mcast_sender_args.push_back(i);  // Core ID to limit number of cores to do all gather on
-            writer_mcast_sender_args.insert(
-                writer_mcast_sender_args.end(), all_gather_rts.begin(), all_gather_rts.end());
-            writer_mcast_sender_args.at(0) = writer_mcast_sender_args.size();
-            std::vector<uint32_t> writer_mcast_post_sender_args;
-            writer_mcast_post_sender_args.reserve(4 + write_back_writer_args.size());
-            if (use_two_stage_reduce) {
-                if (width_index < 1) {
-                    writer_mcast_post_sender_args.push_back(cinv_bits);
-                } else {
-                    writer_mcast_post_sender_args.push_back(cinv_one_bits);
-                }
-            } else {
-                writer_mcast_post_sender_args.push_back(cinv_bits);
+        }
+        for (auto& kernel : spec.kernels) {
+            if (kernel.unique_id == WRITER_SENDER || kernel.unique_id == WRITER_ALL_TO_ALL ||
+                kernel.unique_id == WRITER_NOT_ALL_TO_ALL) {
+                kernel.advanced_options.num_runtime_varargs = static_cast<uint32_t>(longest);
             }
-            writer_mcast_post_sender_args.push_back(e.u);
-            writer_mcast_post_sender_args.push_back(0u);  // gamma address: Buffer* binding
-            writer_mcast_post_sender_args.push_back(gamma_tile_start_id);
-
-            // Add args for write back (reshard)
-            writer_mcast_post_sender_args.insert(
-                writer_mcast_post_sender_args.end(), write_back_writer_args.begin(), write_back_writer_args.end());
-            writer_mcast_sender_args.insert(
-                writer_mcast_sender_args.end(),
-                writer_mcast_post_sender_args.begin(),
-                writer_mcast_post_sender_args.end());
-            emplace_writer_runtime_args(writer_mcast_sender_kernel, core, writer_mcast_sender_args);
-        } else {
-            std::vector<uint32_t> writer_mcast_receiver_args = {0};
-            CoreCoord mcast_start, mcast_end;
-            CoreCoord top_left_core = {(std::size_t)start_core.x, (std::size_t)start_core.y};
-            CoreCoord bottom_right_core = {
-                (std::size_t)start_core.x + num_cores_x - 1, (std::size_t)start_core.y + num_cores_y - 1};
-            auto top_left_core_physical = mesh_device->worker_core_from_logical_core(top_left_core);
-            auto bottom_right_core_physical = mesh_device->worker_core_from_logical_core(bottom_right_core);
-            mcast_start = top_left_core_physical;
-            mcast_end = bottom_right_core_physical;
-            if (reader_noc == NOC::NOC_1) {
-                std::swap(mcast_start, mcast_end);
-            }
-            writer_mcast_receiver_args.push_back(mcast_start.x);
-            writer_mcast_receiver_args.push_back(mcast_start.y);
-            writer_mcast_receiver_args.push_back(mcast_end.x);
-            writer_mcast_receiver_args.push_back(mcast_end.y);
-            writer_mcast_receiver_args.push_back(cinv_pre_bits);
-            writer_mcast_receiver_args.push_back(i);  // Core ID to limit number of cores to do all gather on
-            writer_mcast_receiver_args.insert(
-                writer_mcast_receiver_args.end(), all_gather_rts.begin(), all_gather_rts.end());
-            writer_mcast_receiver_args.at(0) = writer_mcast_receiver_args.size();
-            std::vector<uint32_t> writer_mcast_post_receiver_args;
-            writer_mcast_post_receiver_args.reserve(4 + write_back_writer_args.size());
-            writer_mcast_post_receiver_args.push_back(cinv_bits);
-            writer_mcast_post_receiver_args.push_back(e.u);
-            writer_mcast_post_receiver_args.push_back(0u);  // gamma address: Buffer* binding
-            writer_mcast_post_receiver_args.push_back(gamma_tile_start_id);
-            // Add args for write back (reshard)
-            writer_mcast_post_receiver_args.insert(
-                writer_mcast_post_receiver_args.end(), write_back_writer_args.begin(), write_back_writer_args.end());
-            writer_mcast_receiver_args.insert(
-                writer_mcast_receiver_args.end(),
-                writer_mcast_post_receiver_args.begin(),
-                writer_mcast_post_receiver_args.end());
-            emplace_writer_runtime_args(writer_mcast_receiver_kernel, core, writer_mcast_receiver_args);
         }
     }
 
-    // Writers go first so their indices match rms_allgather_dynamic, which override_runtime_arguments() patches.
-    TT_FATAL(
-        desc.kernels.size() == rms_allgather_dynamic::kWriterAllToAllKernelIdx,
-        "rms_allgather all-to-all writer kernel must be at index {}, got {}",
-        rms_allgather_dynamic::kWriterAllToAllKernelIdx,
-        desc.kernels.size());
-    desc.kernels.push_back(std::move(writer_mcast_sender_kernel));
-    if (num_none_all_to_all_workers > 0) {
-        TT_FATAL(
-            desc.kernels.size() == rms_allgather_dynamic::kWriterNotAllToAllKernelIdx,
-            "rms_allgather non-all-to-all writer kernel must be at index {}, got {}",
-            rms_allgather_dynamic::kWriterNotAllToAllKernelIdx,
-            desc.kernels.size());
-        desc.kernels.push_back(std::move(writer_mcast_receiver_kernel));
-    }
-    desc.kernels.push_back(std::move(reader_mcast_sender_kernel));
-    if (use_mcast) {
-        desc.kernels.push_back(std::move(reader_mcast_receiver_all_to_all_kernel));
-    }
-    if (num_none_all_to_all_workers > 0) {
-        desc.kernels.push_back(std::move(reader_mcast_receiver_kernel));
-    }
-    desc.kernels.push_back(std::move(compute_all_to_all_kernel));
-    if (num_none_all_to_all_workers > 0) {
-        desc.kernels.push_back(std::move(compute_kernel));
-    }
-
-    return desc;
+    return {
+        .range = ttnn::MeshCoordinateRange(mesh_coord),
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
-tt::tt_metal::WorkloadDescriptor RMSAllGatherProgramFactory::create_workload_descriptor(
+ttnn::device_operation::MeshWorkloadArtifacts RMSAllGatherProgramFactory::create_mesh_workload_artifacts(
     const RMSAllGatherParams& operation_attributes,
     const RMSAllGatherInputs& tensor_args,
     Tensor& tensor_return_value,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-    tt::tt_metal::WorkloadDescriptor workload_descriptor;
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
     const auto coords = tensor_coords.coords();
-    workload_descriptor.programs.reserve(coords.size());
+    artifacts.programs.reserve(coords.size());
     for (const auto& coord : coords) {
-        auto desc = CMAKE_UNIQUE_NAMESPACE::build_rms_allgather_program_descriptor(
-            operation_attributes, coord, tensor_args, tensor_return_value);
-        workload_descriptor.programs.push_back({ttnn::MeshCoordinateRange(coord), std::move(desc)});
+        artifacts.programs.push_back(CMAKE_UNIQUE_NAMESPACE::build_rms_allgather_program_at(
+            operation_attributes, coord, tensor_args, tensor_return_value));
     }
-    return workload_descriptor;
+    return artifacts;
 }
 
-void RMSAllGatherProgramFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
+tt::tt_metal::ProgramRunArgs RMSAllGatherProgramFactory::override_runtime_arguments(
     const RMSAllGatherParams& operation_attributes,
     const RMSAllGatherInputs& tensor_args,
     Tensor& tensor_return_value,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    namespace dyn = rms_allgather_dynamic;
-
-    // The semaphore is excluded from RMSAllGatherDeviceOperation::compute_program_hash, so its address is
-    // re-applied here. Every tensor address is re-applied by role as well: when two tensor arguments share a
-    // buffer (a residual aliasing the input), binding resolution yields no bindings or binds a slot to the wrong
-    // tensor, and the workload path has no rebuild fallback.
-    Buffer* const a_buffer = tensor_args.input.buffer();
-    TT_FATAL(a_buffer != nullptr, "rms_allgather input tensor buffer is null");
-    Buffer* const output_buffer = tensor_return_value.buffer();
-    TT_FATAL(output_buffer != nullptr, "rms_allgather output tensor buffer is null");
-    TT_FATAL(tensor_args.stats.has_value(), "rms_allgather requires a stats tensor");
-    Buffer* const stats_buffer = tensor_args.stats.value().buffer();
-    TT_FATAL(stats_buffer != nullptr, "rms_allgather stats tensor buffer is null");
-    Buffer* b_buffer = nullptr;
-    if (tensor_args.residual_input_tensor.has_value()) {
-        b_buffer = tensor_args.residual_input_tensor.value().buffer();
-        TT_FATAL(b_buffer != nullptr, "rms_allgather residual_input_tensor buffer is null");
-    }
-    uint32_t gamma_address = 0;
-    if (tensor_args.weight.has_value()) {
-        const auto* const gamma_buffer = &tensor_args.weight.value().mesh_buffer();
-        TT_FATAL(gamma_buffer != nullptr, "rms_allgather weight (gamma) tensor buffer is null");
-        gamma_address = static_cast<uint32_t>(gamma_buffer->address());
-    }
-
-    const auto core_layout = CMAKE_UNIQUE_NAMESPACE::compute_core_layout(
-        tensor_args.input.shard_spec().value(), tensor_args.input.device()->compute_with_storage_grid_size());
-    const auto semaphore_address = static_cast<uint32_t>(operation_attributes.semaphore.address());
-    const auto stats_address = static_cast<uint32_t>(stats_buffer->address());
-
-    const auto patch_writer_args = [&program, semaphore_address, stats_address, gamma_address](uint32_t kernel_idx) {
-        auto& args_by_core = tt::tt_metal::GetRuntimeArgs(program, kernel_idx);
-        for (auto& args_by_y : args_by_core) {
-            for (auto& args : args_by_y) {
-                if (args.size() <= dyn::kWriterStatsAddrArg) {
-                    continue;
-                }
-                args[dyn::kWriterSemaphoreArg] = semaphore_address;
-                args[dyn::kWriterStatsAddrArg] = stats_address;
-                // args[0] holds the start of the post arguments.
-                const uint32_t gamma_arg = args[0] + dyn::kWriterPostGammaAddrOffset;
-                TT_FATAL(
-                    gamma_arg < args.size(),
-                    "rms_allgather writer gamma arg {} is out of range for runtime args of size {}",
-                    gamma_arg,
-                    args.size());
-                args[gamma_arg] = gamma_address;
-            }
-        }
-    };
-
-    patch_writer_args(dyn::kWriterAllToAllKernelIdx);
-    if (core_layout.num_none_all_to_all_workers > 0) {
-        patch_writer_args(dyn::kWriterNotAllToAllKernelIdx);
-    }
-
-    // Each tensor-backed CB carries a single CB index. The input-side CBs follow the residual when it is present.
-    Buffer* const in0_buffer = b_buffer != nullptr ? b_buffer : a_buffer;
-    for (const auto& cb : program.circular_buffers()) {
-        if (!cb->globally_allocated()) {
-            continue;
-        }
-        const auto& indices = cb->buffer_indices();
-        const auto has_index = [&indices](uint32_t cb_index) {
-            return indices.contains(static_cast<uint8_t>(cb_index));
-        };
-        Buffer* target = nullptr;
-        if (has_index(dyn::kOriginalInputCbIndex)) {
-            target = a_buffer;
-        } else if (has_index(dyn::kUpdatedResidualCbIndex)) {
-            target = b_buffer;
-        } else if (has_index(dyn::kIn0CbIndex) || has_index(dyn::kPreIn0CbIndex)) {
-            target = in0_buffer;
-        } else if (has_index(dyn::kOutputCbIndex) || has_index(dyn::kOutputReshardCbIndex)) {
-            target = output_buffer;
-        } else if (has_index(dyn::kStatsCbIndex)) {
-            target = stats_buffer;
-        }
-        if (target != nullptr) {
-            tt::tt_metal::UpdateDynamicCircularBufferAddress(program, cb->id(), *target);
-        }
-    }
+    const ttnn::MeshCoordinateRange& /*range*/) {
+    return CMAKE_UNIQUE_NAMESPACE::rebind_run_args(operation_attributes, tensor_args, tensor_return_value);
 }
 
 }  // namespace ttnn::experimental::prim
