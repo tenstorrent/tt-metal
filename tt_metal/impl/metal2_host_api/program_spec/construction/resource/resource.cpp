@@ -85,6 +85,9 @@ ProgramResources RegisterResources(
     for (const auto& parameter : spec.global_semaphore_parameters) {
         program_impl.register_global_semaphore_parameter(parameter.unique_id.get(), mesh_device);
     }
+    for (const auto& parameter : spec.advanced_options.mesh_socket_parameters) {
+        program_impl.register_mesh_socket_parameter(parameter.unique_id.get(), mesh_device, devices);
+    }
     resources.dfbs = RegisterDataflowBuffers(spec, collected, risc_masks, mesh_device.arch(), program_impl);
 
     // Reserve PrefetcherPipe slots (one per kernel accessor group) from the spec geometry, register
