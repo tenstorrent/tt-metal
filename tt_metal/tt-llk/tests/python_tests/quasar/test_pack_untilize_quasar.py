@@ -253,9 +253,11 @@ PERF_PACK_UNTILIZE_COMBINATIONS = generate_pack_untilize_combinations(
     is_perf=True,
 )
 # Float32 unpacks straight to a 32-bit Dest, then packs untilized to Float32 or Float16_b.
+# Float16_b widens to Float32 through a 32-bit Dest only; a 16-bit Dest cannot feed a 32-bit pack.
 _PACK_UNTILIZE_FLOAT32_FORMATS = [
     InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
 ]
 PERF_PACK_UNTILIZE_FLOAT32_COMBINATIONS = generate_pack_untilize_combinations(
     _PACK_UNTILIZE_FLOAT32_FORMATS, is_perf=True
