@@ -196,7 +196,7 @@ std::string rounds_str(const Settings& p) {
             bursts.push_back(r.burst);
         }
     }
-    const std::string text = fmt::format("burst {}", fmt::join(bursts, " and "));
+    std::string text = fmt::format("burst {}", fmt::join(bursts, " and "));
     if (std::none_of(p.rounds.begin(), p.rounds.end(), [](const Round& q) { return q.back_to_back; })) {
         return text;
     }
@@ -206,6 +206,7 @@ std::string rounds_str(const Settings& p) {
 std::string rounds_suffix(const Settings& p, const std::set<int64_t>& rounds) {
     if (std::none_of(p.rounds.begin(), p.rounds.end(), [](const Round& q) { return q.back_to_back; })) {
         std::vector<int64_t> bursts;
+        bursts.reserve(rounds.size());
         for (const int64_t r : rounds) {
             bursts.push_back(p.rounds.at(static_cast<size_t>(r)).burst);
         }
