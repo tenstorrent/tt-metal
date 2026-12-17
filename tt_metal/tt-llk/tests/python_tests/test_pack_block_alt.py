@@ -60,6 +60,8 @@ FUNCTIONAL_PAIRS = PAIRS
 # An output whose reconfigure writes the Lf8 exponent bit (Fp8_e4m3) through the immediates; per tile packs only
 NARROW_PAIRS = [(F16B, E4M3)]
 # the tile counts of the gathered bmm kernels (out_subblock_w); a 32 bit DEST holds 4 tiles per half section
+# Bfp8 (A) as the second output under a 32 bit DEST: its reconfigure writes the exponent threshold mask and the Bfp section word
+BFP8A_PAIRS = [(F16B, BA)]
 TILES = [1, 2, 3, 4, 5, 7, 8]
 
 
@@ -238,3 +240,22 @@ def test_pack_block_alt_smoke(pair, dest_acc, block_tiles, l1_acc, head_form):
 )
 def test_pack_block_alt_narrow(pair, dest_acc, block_tiles):
     test_pack_block_alt(pair, dest_acc, block_tiles, False, False)
+
+
+# The Bfp8 (A) output of a 32 bit DEST: the immediates of the reconfigure run (the kernel asserts the threshold mask is set), but the packer has no
+# conversion from a 32 bit DEST to Bfp8 (A): the output of the plain pack (test_pack, no reconfigure) is wrong the same way, so the result cannot be
+# checked against the golden. Strict, as test_matmul_llkx's Bfp8 (A) cells: the id fails the run when the packer starts to convert.
+@pytest.mark.nightly
+@blackhole_only
+@pytest.mark.xfail(
+    strict=True,
+    reason="packer: FP32 DEST to Bfp8 (5 bit exponent) is not in the packer conversion table; the output is wrong",
+)
+@parametrize(
+    pair=BFP8A_PAIRS,
+    dest_acc=[DestAccumulation.Yes],
+    block_tiles=[1, 4],
+    head_form=[True, False],
+)
+def test_pack_block_alt_bfp8a(pair, dest_acc, block_tiles, head_form):
+    test_pack_block_alt(pair, dest_acc, block_tiles, False, head_form)

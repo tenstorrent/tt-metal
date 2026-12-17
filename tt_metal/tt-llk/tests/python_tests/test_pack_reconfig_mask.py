@@ -161,7 +161,7 @@ def test_pack_reconfig_mask(pair, dest_acc, dest_sync, case, request):
         request.applymarker(
             pytest.mark.xfail(
                 strict=True,
-                reason="after a reconfigure of the packer to Fp8_e4m3 on a 32 bit DEST, most Float16_b values are not within one Fp8_e4m3 step of the datum (also with the unmasked reconfigure of main); observed on Blackhole (#69700)",
+                reason="after a reconfigure of the packer to Fp8_e4m3 on a 32 bit DEST, most Float16_b values are not within one Fp8_e4m3 step of the datum, with the masked and the unmasked reconfigure alike; open issue #69700",
             )
         )
     if F32 in pair and dest_acc != DestAccumulation.Yes:

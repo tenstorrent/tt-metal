@@ -68,6 +68,11 @@ inline bool should_reconfig_pack_in_data_format(const std::uint32_t old_output, 
 }
 
 /**
+ * Forget the live pack output (Blackhole's constant-output reconfigure skips a live one; here every reconfigure writes). A no op.
+ */
+inline void llk_pack_live_forget() {}
+
+/**
  * Reprograms packer THCON IN_DATA_FORMAT only (gasket); L1 format stays in buffer descriptors.
  */
 template <bool EN_32BIT_DEST /*maybe_unused*/>

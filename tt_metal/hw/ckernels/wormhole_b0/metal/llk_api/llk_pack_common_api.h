@@ -32,6 +32,11 @@ inline void llk_pack_wait_fp32_dest_acc(bool enable) {
 }
 
 /**
+ * Forget the live pack output (Blackhole's constant-output reconfigure skips a live one; here every reconfigure writes). A no op.
+ */
+inline void llk_pack_live_forget() {}
+
+/**
  * Configure the packer hardware for the given output operand.
  *
  * Face geometry (face_r_dim, num_faces), partial-face flag, narrow-tile flag and tile size are

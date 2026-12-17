@@ -455,6 +455,21 @@ struct llk_pack_lofi_api
 {
     static constexpr bool value = false;
 };
+// Specialized from the kernel's CB formats (llk_pack_common_api.h): in0 or in1 is 32 bit, which the unpackers read at twice the
+// bytes of a 16-bit operand.
+template <int api>
+struct llk_pack_in32_api
+{
+    static constexpr bool value = false;
+};
+
+// Specialized from the kernel's pack formats (llk_pack_common_api.h): every pack output is 32 bit.
+template <int api>
+struct llk_pack_out32_api
+{
+    static constexpr bool value = false;
+};
+
 // Only a kernel with a matmul API reaches the matmul contexts; dep, a template parameter of the caller, delays the lookup.
 template <std::uint32_t dep, int... id>
 constexpr bool llk_pack_matmul_any(std::integer_sequence<int, id...>)
@@ -491,6 +506,42 @@ struct llk_pack_shape_set
 };
 
 #pragma GCC diagnostic pop
+// the probe depends on dep, so it reads the marks of the whole kernel (at the end of the unit); a mark is set only where a matmul
+// header instantiates llk_pack_shape_set<N>, so the probe is false in a kernel without one
+template <int N, std::uint32_t dep, typename = decltype(llk_pack_shape_used(llk_pack_shape_tag<N + 0 * dep>{}))>
+constexpr bool llk_pack_shape_marked(int)
+{
+    return true;
+}
+template <int N, std::uint32_t dep>
+constexpr bool llk_pack_shape_marked(...)
+{
+    return false;
+}
+
+// A custom matmul (no MOP) at LoFi with a 32-bit operand or output keeps the early release: its math does not wait on it there.
+template <std::uint32_t dep>
+constexpr bool llk_pack_custom_early()
+{
+    return llk_pack_matmul_api<dep * 0 + 3>::value && llk_pack_lofi_api<dep * 0 + 1>::value &&
+           (llk_pack_in32_api<dep * 0 + 1>::value || llk_pack_out32_api<dep * 0 + 1>::value);
+}
+
+// A matmul kernel other than a norm one, whose unpackers bound it: at half sync with fp32 DEST or at LoFi an earlier pack start
+// costs them L1 grants. Only tall blocks lose them, so a kernel whose constant blocks are all not tall keeps the early start; at LoFi
+// a one-row block of two or more tiles (mark 9) loses them too.
+template <std::uint32_t dep>
+constexpr bool llk_pack_late_start(const bool is_fp32_dest_acc_en)
+{
+    return (is_fp32_dest_acc_en || llk_pack_lofi_api<dep * 0 + 1>::value) && llk_pack_matmul_kernel<dep>() && !llk_pack_norm_api<dep * 0 + 1>::value &&
+           !(llk_pack_shape_marked<5, dep>(0) && !llk_pack_shape_marked<6, dep>(0) &&
+             !(llk_pack_lofi_api<dep * 0 + 1>::value && llk_pack_shape_marked<9, dep>(0) && !llk_pack_shape_marked<11, dep>(0))) &&
+           !llk_pack_custom_early<dep>();
+}
+
+// The capability marker the tt-llk test shim tests for (pack_api_shim.h): llk_pack_late_start exists.
+#define LLK_PACK_LATE_START 1
+
 // Specialized by each header of a pack-thread SFPU init with its own id, 1 to llk_pack_sfpu_api_ids: a kernel that includes
 // one can run SFPU code on the pack thread.
 inline constexpr int llk_pack_sfpu_api_ids = 9;
@@ -587,6 +638,7 @@ inline constexpr PackMode llk_pack_default_mode = PackMode::Default;
 template <PackMode pack_mode = PackMode::Default, bool reconfigured = false, bool store_state = true, bool zero_ch1 = false, bool ch1_u2d = true>
 inline void set_packer_strides(const std::uint32_t pack_src_format, const std::uint32_t tile_c_dim)
 {
+    llk_pack_live_forget();
     std::uint32_t x_stride = datum_size_in_bytes(pack_src_format);
     // The state stores first: behind the config writes they wait for them.
     if constexpr (store_state)
@@ -745,6 +797,12 @@ constexpr std::uint32_t LLK_PACK_RECONFIG_SKIP_ALL = 32;
 // reconfigure keeps its stride write in that kernel.
 template <int tag>
 inline constexpr bool pack_strides_writer = false;
+// The output marks of the compute API's pack_reconfig_data_format (PACK_RECONFIG_MARK): LLK_PACK_MARK_BASE + the output id, or
+// LLK_PACK_MARK_BASE + LLK_PACK_MARK_RUNTIME for a run time one; and the strides tags of the tilize and untilize headers.
+constexpr int LLK_PACK_MARK_BASE    = 256;
+constexpr int LLK_PACK_MARK_RUNTIME = 0xFF;
+constexpr int LLK_PACK_TAG_UNTILIZE = 1;
+constexpr int LLK_PACK_TAG_TILIZE   = 5;
 // The pack_strides_writer tag of llk_pack_hw_cleanup, and the pack_init_writer tag of the 2.0 llk_pack_tile.
 constexpr int LLK_PACK_TAG_HW_CLEANUP      = 4;
 constexpr int LLK_PACK_TAG_INIT_2_0_WRITER = 2;
@@ -1289,6 +1347,7 @@ __attribute__((always_inline)) inline void reconfig_packer_data_format_impl(
     const std::uint32_t num_faces,
     const bool partial_face)
 {
+    llk_pack_live_forget();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     LLK_ASSERT_BLOCK(llk_assert_pack_block_faces4 = num_faces == 4);
     LLK_ASSERT_BLOCK(llk_assert_pack_block_no_bfp = !IS_BFP_FORMAT(pack_dst_format));
@@ -1709,6 +1768,75 @@ TT_ALWAYS_INLINE void reconfig_packer_data_format_imm_and_state()
     llk_pack_state_store<strides_full && is_fp32_dest_acc_en && pack_strides_u2d<llk_pack_default_mode<format_mask>>>(LLK_PACK_RECONFIG_STATE());
 }
 
+// The table path of a run-time output's reconfigure: where the immediate reconfigure is allowed and no SKIP_ALL applies, the output's
+// (packer input, output, face count) picks one of the kernel's profiles (llk_pack_reconfig_profiles) and the profile's immediates are
+// written. The arrays are the kernel's per-CB format arrays; mask_ok is llk_pack_mask_ok_at for the call, size_mode a kernel bound by
+// the kernel config buffer, which keeps the masked reconfigure.
+template <
+    bool is_fp32_dest_acc_en,
+    DstSync sync,
+    bool gate,
+    bool mask_ok,
+    bool size_mode,
+    auto& pack_src_format,
+    auto& pack_dst_format,
+    auto& pack_num_faces,
+    auto& pack_partial_face>
+constexpr bool llk_pack_reconfig_table_ok()
+{
+    constexpr llk_pack_reconfig_imm_t imm = llk_pack_reconfig_imm<is_fp32_dest_acc_en, sync, sizeof(pack_dst_format), gate>(
+        pack_src_format, pack_dst_format, pack_num_faces, pack_partial_face);
+    constexpr bool skip_all = (llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, sync, sizeof(pack_dst_format), gate>(
+                                   pack_src_format, pack_dst_format, pack_num_faces, pack_partial_face) &
+                               LLK_PACK_RECONFIG_SKIP_ALL) != 0;
+    constexpr llk_pack_reconfig_profiles_t prof = llk_pack_reconfig_profiles(pack_src_format, pack_dst_format, pack_num_faces);
+    return !size_mode && mask_ok && imm.ok && !skip_all && prof.n >= 1 && prof.n <= LLK_PACK_RECONFIG_MAX_PROFILES;
+}
+
+// The reconfigure of the profile k (or the next one) that equals (src, dst, faces): its immediates through
+// reconfig_packer_data_format_imm_and_state; false where no profile does.
+template <
+    bool is_fp32_dest_acc_en,
+    DstSync sync,
+    bool gate,
+    std::uint32_t k,
+    auto& pack_src_format,
+    auto& pack_dst_format,
+    auto& pack_num_faces,
+    auto& pack_partial_face>
+TT_ALWAYS_INLINE bool llk_pack_reconfig_table_case(const std::uint32_t src, const std::uint32_t dst, const std::uint32_t faces)
+{
+    constexpr llk_pack_reconfig_profiles_t prof = llk_pack_reconfig_profiles(pack_src_format, pack_dst_format, pack_num_faces);
+    if constexpr (k >= prof.n)
+    {
+        return false;
+    }
+    else
+    {
+        if (src == prof.src[k] && dst == prof.dst[k] && faces == prof.faces[k])
+        {
+            constexpr llk_pack_reconfig_imm_t imm = llk_pack_reconfig_imm<is_fp32_dest_acc_en, sync, sizeof(pack_dst_format), gate>(
+                pack_src_format, pack_dst_format, pack_num_faces, pack_partial_face);
+            reconfig_packer_data_format_imm_and_state<
+                is_fp32_dest_acc_en,
+                imm.strides_full,
+                imm.format,
+                imm.section,
+                imm.lf8,
+                imm.threshold,
+                imm.dstacc,
+                imm.ystride,
+                imm.zwstride,
+                prof.src[k],
+                prof.dst[k],
+                prof.faces[k]>();
+            return true;
+        }
+        return llk_pack_reconfig_table_case<is_fp32_dest_acc_en, sync, gate, k + 1, pack_src_format, pack_dst_format, pack_num_faces, pack_partial_face>(
+            src, dst, faces);
+    }
+}
+
 // size: LLK_SIZE_MODE, the channel-0 strides as main writes them and channel 1 left as it is (main zeroes it), the one copy every pack
 // program's strides then share.
 template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default, bool size = false>
@@ -1722,6 +1850,7 @@ inline void configure_pack(
     const bool partial_face                         = false,
     const std::uint32_t relu_config                 = 0)
 {
+    llk_pack_live_forget();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     LLK_ASSERT(
         is_packer_to_L1_conversion_supported(static_cast<DataFormat>(pack_src_format & 0xF), static_cast<DataFormat>(pack_dst_format & 0xF)),

@@ -30,6 +30,14 @@ template <>
 inline constexpr bool pack_size_mode<DST_SYNC_MODE> = LLK_SIZE_MODE;
 template <>
 inline constexpr bool pack_reconfig_nc<0> = !LLK_SIZE_MODE && llk_pack_all_out32(pack_dst_format);
+template <>
+struct llk_pack_in32_api<1> {
+    static constexpr bool value = llk_pack_out32(unpack_src_format[0]) || llk_pack_out32(unpack_src_format[1]);
+};
+template <>
+struct llk_pack_out32_api<1> {
+    static constexpr bool value = llk_pack_out32_kind(pack_dst_format) == 1;
+};
 }  // namespace ckernel::packer
 
 /*************************************************************************
@@ -64,7 +72,15 @@ inline void llk_pack_wait_fp32_dest_acc(bool enable) {
     SAN_HOOK(unsupported());
     _llk_set_fp32_dest_acc_<ThreadId::PackThreadId>(enable);
     llk_pack_restore_shared_threshold(enable);
+    ckernel::packer::llk_pack_live_forget();
 }
+
+/**
+ * Forget the live pack output: the next constant-output reconfigure writes its configuration again. Call it after code that writes
+ * pack config fields by hand (pack_reconfig_forget_live). The LLK's function, named here as the other architectures' llk_api names theirs
+ * (a using-declaration, not a second function: llk_pack.h already makes ckernel::packer visible at global scope).
+ */
+using ckernel::packer::llk_pack_live_forget;
 
 constexpr int llk_pack_first_valid_output() {
     for (std::uint32_t i = 0; i < sizeof(pack_dst_format); i++) {
@@ -98,6 +114,7 @@ __attribute__((always_inline)) inline bool llk_pack_output_absent(const std::uin
     constexpr std::uint64_t absent = llk_pack_absent_output_mask();
     return ((absent >> output_id) & 1) != 0;
 }
+
 template <bool is_fp32_dest_acc_en>
 // geom_id: the output whose tile geometry is configured; an absent output takes the format of output_id and its own (default) geometry.
 inline void llk_pack_hw_configure_of_output(const std::uint32_t output_id, const std::uint32_t geom_id) {
@@ -258,48 +275,30 @@ constexpr bool llk_pack_mask_ok() {
 // full-reconfigure branch; any other run-time output keeps the masked reconfigure.
 template <bool is_fp32_dest_acc_en, bool gate = true>
 constexpr bool llk_pack_reconfig_table_ok() {
-    constexpr ckernel::packer::llk_pack_reconfig_imm_t imm =
-        ckernel::packer::llk_pack_reconfig_imm<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
-            pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face);
-    constexpr bool skip_all =
-        (ckernel::packer::llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
-             pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face) &
-         ckernel::packer::LLK_PACK_RECONFIG_SKIP_ALL) != 0;
-    constexpr ckernel::packer::llk_pack_reconfig_profiles_t prof =
-        ckernel::packer::llk_pack_reconfig_profiles(pack_src_format, pack_dst_format, pack_tile_num_faces);
-    return !LLK_SIZE_MODE && llk_pack_mask_ok<is_fp32_dest_acc_en>() && imm.ok && !skip_all && prof.n >= 1 &&
-           prof.n <= ckernel::packer::LLK_PACK_RECONFIG_MAX_PROFILES;
+    return ckernel::packer::llk_pack_reconfig_table_ok<
+        is_fp32_dest_acc_en,
+        DST_SYNC_MODE,
+        gate,
+        llk_pack_mask_ok<is_fp32_dest_acc_en>(),
+        static_cast<bool>(LLK_SIZE_MODE),
+        pack_src_format,
+        pack_dst_format,
+        pack_tile_num_faces,
+        pack_partial_face>();
 }
 
 template <bool is_fp32_dest_acc_en, std::uint32_t k, bool gate = true>
 __attribute__((always_inline)) inline bool llk_pack_reconfig_table_case(
     const std::uint32_t src, const std::uint32_t dst, const std::uint32_t faces) {
-    constexpr ckernel::packer::llk_pack_reconfig_profiles_t prof =
-        ckernel::packer::llk_pack_reconfig_profiles(pack_src_format, pack_dst_format, pack_tile_num_faces);
-    if constexpr (k >= prof.n) {
-        return false;
-    } else {
-        if (src == prof.src[k] && dst == prof.dst[k] && faces == prof.faces[k]) {
-            constexpr ckernel::packer::llk_pack_reconfig_imm_t imm = ckernel::packer::
-                llk_pack_reconfig_imm<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
-                    pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face);
-            ckernel::packer::reconfig_packer_data_format_imm_and_state<
-                is_fp32_dest_acc_en,
-                imm.strides_full,
-                imm.format,
-                imm.section,
-                imm.lf8,
-                imm.threshold,
-                imm.dstacc,
-                imm.ystride,
-                imm.zwstride,
-                prof.src[k],
-                prof.dst[k],
-                prof.faces[k]>();
-            return true;
-        }
-        return llk_pack_reconfig_table_case<is_fp32_dest_acc_en, k + 1, gate>(src, dst, faces);
-    }
+    return ckernel::packer::llk_pack_reconfig_table_case<
+        is_fp32_dest_acc_en,
+        DST_SYNC_MODE,
+        gate,
+        k,
+        pack_src_format,
+        pack_dst_format,
+        pack_tile_num_faces,
+        pack_partial_face>(src, dst, faces);
 }
 
 // The one-tile wait form's reconfigure: the output's (input, output, face count) picks its profile's immediates;
@@ -341,7 +340,7 @@ __attribute__((always_inline)) inline void llk_pack_reconfig_data_format_body_in
     if constexpr (!gate) {
         TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::UNPACK0);
     }
-    // Mask 0 (where llk_pack_mask_ok is false) is main's full reconfigure.
+    // Where llk_pack_mask_ok is false the mask is 0: the full reconfigure.
     constexpr std::uint32_t skip = llk_pack_mask_ok<is_fp32_dest_acc_en>() ? ckernel::packer::
         llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
             pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face) : 0;
@@ -388,6 +387,69 @@ __attribute__((always_inline)) inline void llk_pack_reconfig_data_format_body(co
     } else {
         llk_pack_reconfig_data_format_body_inl<is_fp32_dest_acc_en, gate, inl>(new_output);
     }
+}
+
+// A constant-output reconfigure to the output whose configuration is live writes nothing (pack_live_output); not in size mode,
+// nor at half sync where its writes keep the pack off the unpackers' L1 grants (the u2d gate, unpack-bound matmul). A run-time
+// output keeps the full reconfigure: its compare, on every real switch, spills registers in the switching loop.
+template <bool is_fp32_dest_acc_en>
+constexpr bool llk_pack_live_skip() {
+    constexpr bool skip_all =
+        (ckernel::packer::llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), true>(
+             pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face) &
+         ckernel::packer::LLK_PACK_RECONFIG_SKIP_ALL) != 0;
+    return !LLK_SIZE_MODE && llk_pack_mask_ok<is_fp32_dest_acc_en>() && !skip_all &&
+           !ckernel::packer::llk_pack_reconfig_u2d_half<is_fp32_dest_acc_en, DST_SYNC_MODE>() &&
+           !(DST_SYNC_MODE == DstSync::SyncHalf &&
+             ckernel::packer::llk_pack_late_start<static_cast<std::uint32_t>(is_fp32_dest_acc_en)>(is_fp32_dest_acc_en));
+}
+
+// The kernel's reconfigures (reconfig_data_format.h marks, 256 + the output, 256 + 0xFF for a run-time one) all name outputs
+// of one pack format: on a real switch between formats the skip's compare and store cost the loop more than it saves.
+template <std::uint32_t dep, int... n>
+constexpr bool llk_pack_live_one_format_of(std::integer_sequence<int, n...>) {
+    constexpr bool m[] = {ckernel::packer::llk_pack_out_marked<ckernel::packer::LLK_PACK_MARK_BASE + n, dep>(0)...};
+    if (ckernel::packer::llk_pack_out_marked<ckernel::packer::LLK_PACK_MARK_BASE + ckernel::packer::LLK_PACK_MARK_RUNTIME, dep>(0)) {
+        return false;
+    }
+    // Tilize and untilize inits forget the live output right after their helpers' reconfigure, so the compare mostly
+    // folds away and only the forget stores stay.
+    constexpr DstSync sync = static_cast<DstSync>(static_cast<std::uint32_t>(DST_SYNC_MODE) + dep * 0);
+    constexpr int tag = static_cast<int>(dep * 0);
+    if (ckernel::packer::pack_fast_tilize_linked<sync> || ckernel::packer::pack_fast_untilize_linked<sync> ||
+        ckernel::packer::pack_strides_writer<tag + ckernel::packer::LLK_PACK_TAG_UNTILIZE> ||
+        ckernel::packer::pack_strides_writer<tag + ckernel::packer::LLK_PACK_TAG_TILIZE>) {
+        return false;
+    }
+    int f = -1;
+    for (int i = 0; i < static_cast<int>(sizeof...(n)); i++) {
+        if (m[i]) {
+            if (f >= 0 && pack_dst_format[i] != f) {
+                return false;
+            }
+            f = pack_dst_format[i];
+        }
+    }
+    return true;
+}
+// The live-output byte of an output: 1 + the first output whose pack configuration (formats and tile geometry) it shares, so
+// a reconfigure between outputs that differ only in their CB writes nothing.
+template <std::uint32_t o>
+constexpr std::uint8_t llk_pack_live_class() {
+    for (std::uint32_t i = 0; i < o; i++) {
+        if (pack_src_format[i] == pack_src_format[o] && pack_dst_format[i] == pack_dst_format[o] &&
+            pack_tile_num_faces[i] == pack_tile_num_faces[o] && pack_partial_face[i] == pack_partial_face[o] &&
+            pack_tile_face_r_dim[i] == pack_tile_face_r_dim[o] && pack_narrow_tile[i] == pack_narrow_tile[o] &&
+            pack_tile_r_dim[i] == pack_tile_r_dim[o] && pack_tile_c_dim[i] == pack_tile_c_dim[o]) {
+            return static_cast<std::uint8_t>(i + 1);
+        }
+    }
+    return static_cast<std::uint8_t>(o + 1);
+}
+
+template <std::uint32_t dep>
+constexpr bool llk_pack_live_one_format() {
+    return llk_pack_live_one_format_of<dep>(std::make_integer_sequence<int, sizeof(pack_dst_format)>{});
 }
 
 /**
@@ -508,6 +570,17 @@ __attribute__((always_inline)) inline void llk_pack_reconfig_data_format_ct() {
         } else {
             llk_pack_reconfig_data_format_ct_gate<is_fp32_dest_acc_en, new_output, /*gate=*/false>();
         }
+    } else if constexpr (llk_pack_live_skip<is_fp32_dest_acc_en>() && llk_pack_live_one_format<new_output>()) {
+        constexpr std::uint8_t live = llk_pack_live_class<new_output>();
+        if (ckernel::packer::pack_live_output != live) {
+            llk_pack_reconfig_data_format_ct_gate<is_fp32_dest_acc_en, new_output, /*gate=*/true>();
+            ckernel::packer::pack_live_output = live;
+        }
+        // A skipped repeat writes nothing; the block pack flags still describe the output now current.
+        LLK_ASSERT_BLOCK(
+            ckernel::packer::llk_assert_pack_block_faces4 =
+                get_output_num_faces(new_output) == 4 && get_output_face_r_dim(new_output) == FACE_R_DIM);
+        LLK_ASSERT_BLOCK(ckernel::packer::llk_assert_pack_block_no_bfp = !IS_BFP_FORMAT(pack_dst_format[new_output]));
     } else {
         llk_pack_reconfig_data_format_ct_gate<is_fp32_dest_acc_en, new_output, /*gate=*/true>();
     }
