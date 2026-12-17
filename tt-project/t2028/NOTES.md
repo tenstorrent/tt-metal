@@ -126,3 +126,18 @@ Next:
   submit every 30 s and touches /home/smarton/fasth3/data/t2028/chain.done at its end.
 - wake2028.sh now delivers the last arm as note 4/n ("f-h3-full-50"). tree-q4.txt has no job id (J1 = 256, chain.log):
   check INDEX.txt names job 256 for row c before the message goes out.
+
+## Closing state at 18:24 PST 12-16: all 8 arms delivered, nothing left to run
+- The waiting hand-off of run 8199 was not taken (its on_pass_cmd wrote no hand-off). No on_pass_cmd is used any more:
+  the chain had ended when run 8227 started, so the last delivery ran in run 8227 (t2028-after-full, rc 0).
+- Chain: J2 = blx04 broker job 258 (full H3 at 50 steps, tree c3aa12b56948; submitted 18:16:03 PST, exit 0 at
+  18:19:05 PST, 182 s booked); chain end 18:19:06 PST, runs/8199/t2028-chain.rc = 0.
+- Delivery: 18:20 PST, "8 delivered, 0 failed, 0 still missing", note ROWS mallow harry (4/n). The folder
+  /home/smarton/relayer-momo/mallow/harry/ holds 26 files: mp4, raw wav and sound picture per arm, ROWS.txt, INDEX.txt.
+- Checks: ffprobe of the 8 mp4s (1344x768, 24 fps, 124 frames, aac 32000 Hz stereo); contact sheet
+  /home/smarton/fasth3/data/t2028/sheet-8arms.png (same scene in all arms, start and end on Harry's pictures, no
+  visible artifacts or tile seams); INDEX.txt names jobs 353, 358, 256, 258 and Console job d104ea9e.
+- Ledger: #11236 (lane folder on yyz2-c21u08) and #11240 (reader folder on yyz2-c31u02) removed and closed at
+  18:23 PST. #11233 (blx04: /home/smarton/fasth3/data/t2028, the raw outputs behind the rows) stays open until
+  2026-12-23 17:14 PST.
+- Nothing of this task still runs. Next step: none (hand-off done, no_push).
