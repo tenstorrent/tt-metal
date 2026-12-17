@@ -22,6 +22,9 @@ case $FORM in
   voicepad3) TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T2003_SEEDS=43,44 T2003_LEAN=1" ;;
   clipvoice) TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T2003_SEEDS=42,43,44 T2003_LEAN=1 T2003_RAW=1" ;;
   clipvoicedn) TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; IN=/home/smarton/fasth3/data/flash-voice-dn/in/voice; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T2003_SEEDS=42,43,44 T2003_LEAN=1 T2003_RAW=1" ;;
+  cliptext43) TASK=t2va; ARMS=at; FW=6; CACHE=$Q/dit_cache_fl; extra="T2003_SEEDS=43,44 T2003_LEAN=1 T2003_RAW=1" ;;
+  voicelong) TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; IN=/home/smarton/fasth3/data/flash-voice-long/in/voice; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T2003_SEEDS=43,44 T2003_LEAN=1 T2003_RAW=1" ;;
+  voicefinal) TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T2003_SEEDS=42,43,44 T2003_LEAN=1 T2003_RAW=1" ;;
   clipvoiceoff) TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T2003_SEEDS=42 T2003_LEAN=1 T2003_RAW=1 MINIMAX_H3_FLASH_AUDIO_LIMIT=off" ;;
   cliptext) TASK=t2va; ARMS=at; FW=6; CACHE=$Q/dit_cache_fl; extra="T2003_LEAN=1 T2003_RAW=1" ;;
   clipfast) TASK=t2va; ARMS=at; FW=4; CACHE=$Q/dit_cache_fl; extra="MINIMAX_H3_FLASH_STEPS_JOB=4 H3_SOL_DENSE_JOB=1 MINIMAX_H3_LOWRES_STEPS=0 T2003_LEAN=1 T2003_RAW=1" ;;

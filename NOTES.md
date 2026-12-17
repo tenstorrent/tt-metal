@@ -78,3 +78,10 @@ t2003-voicefix, expect audio equal to voicepad). Then: ponytail review, ttp chec
 - Device chain detached (`ttp detach t2003-clip`, run dir t2003-clip.*): forms clipvoice (voice s42-44, raw dump dec-a-raw.npy), cliptext, clipfast in $Q/out/<form>/. Pass line: 0 full-scale on 42-44, words not worse than padded rows, loudness change reported, text forms byte-equal (out_equals_hard_clamp_of_raw true).
 - Part D prepared: /tmp/t2003x/dn.py (spectral gate), denoised ref at data/flash-voice-dn/in/voice (ref floor -35.2 -> -55.8). Next: add form voicedn (IN override), one job seeds 42-44 after the chain, then words/likeness via read2003.py.
 - Then: review lane + ttp push, landed note, reply on note 5cfacade4090c726, ROWS.md/INDEX.md, result.json.
+
+## F(2) pass line (written 17:20 PST 12-16, before the job; jobs voicelong, cliptext43, voicefinal)
+- voicelong (voice form, 22-word line that fills ~8.5 s of the 10.12 s clip, seeds 43/44): per seed words of the line heard (LCS in order, of 22), extra words after the line, second where extras start.
+  Pass: >= 18 of 22 line words in order AND <= 1 extra word AND likeness >= 0.52. Fail on words with a pass on extras = model cannot speak the longer line (not the filling cause).
+- cliptext43 (text form, short 11-word line, seeds 43/44): words of line (of 11), extras, start second. Pass: 11/11 and 0 extras (as seed 42 text forms: 1.0, no extras).
+- Reading: if the voice form at 43/44 with the long line has <=1 extras while the short line gives extras -> model fills time after a short line (serving can send a line that fills the clip). If text form 43/44 is clean while voice 43/44 short line has extras -> voice form (reference) specific.
+- voicefinal (voice form, same inputs, final head af9b6fc1e621, seeds 42-44): 0 clipped, 1 sample at 1.0, raw dump present, words/likeness as clipvoice.

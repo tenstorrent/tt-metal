@@ -30,7 +30,7 @@ def _on():
 
 
 def _dir():
-    p = d.ROOT / "s42" / "lat"
+    p = d.ROOT / f"s{d.NOW.get('seed', 42)}" / "lat"
     p.mkdir(parents=True, exist_ok=True)
     return p
 
@@ -147,7 +147,7 @@ def _decode(self, audio_decoder, rows, num_audio_latents, num_condition_audio_ro
     _fresh()
     del _RAW[:]
     wave = _o_decode(self, audio_decoder, rows, num_audio_latents, num_condition_audio_rows)
-    if not _on():
+    if os.environ.get("T2003_RAW") != "1" and not _on():
         return wave
     if os.environ.get("T2003_RAW") == "1":
         raw = _RAW[-1].float() if _RAW else None
