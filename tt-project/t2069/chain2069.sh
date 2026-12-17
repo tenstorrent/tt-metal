@@ -20,7 +20,7 @@ TREE=$Q/tree-237ff7bee8f8
 for f in $KIT; do [ -e $S/$f ] || { echo "chain2069: missing $S/$f, nothing submitted"; exit 3; }; done
 for f in $TREE/pytest.ini $TREE/TREE_COMMIT /home/smarton/fasth3/data/t2058/dit_ours/minimax-h3 \
          /home/smarton/fasth3/data/builds/91b739f8f40b/build_Release/lib; do
-  [ -e $f ] || { echo "chain2069: missing $f, nothing submitted (the tree: stage-tree.sh 2e7c94ca15d4)"; exit 3; }
+  [ -e $f ] || { echo "chain2069: missing $f, nothing submitted (the tree: stage-tree.sh ${TREE##*tree-})"; exit 3; }
 done
 [ -e $Q/chain2069.pid ] && [ "$(cat $Q/chain2069.pid)" != $$ ] && kill -0 "$(cat $Q/chain2069.pid)" 2>/dev/null \
   && { echo "chain2069: another chain2069 still runs (pid $(cat $Q/chain2069.pid)), nothing submitted"; exit 3; }
@@ -36,7 +36,7 @@ ENVF=$D/env2069.yaml; MAX=6
 
 for CONFIG in $CONFIGS; do
   O=$Q/out/$CONFIG
-  CMD="bash $D/job2069.sh $CONFIG 570"
+  CMD="bash $D/job2069.sh $CONFIG 570 ${TREE##*tree-}"
   for t in $(seq 1 $MAX); do
     [ -e $O/complete-$CONFIG ] && break
     [ -e $O/failed-$CONFIG ] && break

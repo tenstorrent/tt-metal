@@ -1,7 +1,7 @@
 #!/bin/bash
 # Task 2069: one blx04 broker job = both arms of the C2S pair on HyperFlow-Flash, first + last picture with a voice
 # (task ref2va, 6 forwards, 10 s = 243 frames, 1344x768, seed 42; per arm an unsaved warm clip of seed 41 first).
-#   job2069.sh <phase> <budget seconds>
+#   job2069.sh <phase> <budget seconds> <tree commit, 12 digits>
 # Phase coarse1: arm control (MINIMAX_H3_FLASH_C2S not set), then arm coarse (the driver sets MINIMAX_H3_FLASH_C2S=coarse
 # around that arm's requests only), one model load. From tt-project/t2058/job2058.sh (arm ovd: ours, as served).
 # A clip on disk is skipped, so a resend resumes. Exit 0 = the phase is complete, 7 = more to do (send again), 6 = failed.
@@ -11,14 +11,14 @@ PHASE=${1:?phase}; BUDGET=${2:?budget}
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "job2069: budget 150..570, got $BUDGET"; exit 2; }
 case $PHASE in
   coarse1) ARMS=control,coarse;;
-  full1) ARMS=control,full;;
+  full1) ARMS=full,control;;   # the new arm first: a failure of it shows before the control's two minutes
   *) echo "job2069: unknown phase $PHASE"; exit 2;;
 esac
 Q=/home/smarton/fasth3/data/t2069; D=$Q/kit; O=$Q/out/$PHASE
 PYBIN=/home/smarton/fasth3/tt-metal/python_env/bin; MP=/home/smarton/models/minimax-h3; F=/home/smarton/fasth3/data/flash
 IN=/home/smarton/fasth3/data/flash-fl-voice-packet/fixture   # anchor-first.png, anchor-last.png, voice.wav, prompt-served.txt
 V6=/home/smarton/fasth3/data/flash-fl-voice-packet/v6/dump/meta.json   # the first render's start-noise hashes
-SHA=2e7c94ca15d4
+SHA=${3:?the staged tree's 12-digit commit (chain2069.sh passes it)}
 # The tree of the task's commit (stage-tree.sh), the shared build of its key (fasth3-build --key 2e7c94ca15d4 =
 # 91b739f8f40b, the build job2058.sh ran 0f426385c2fe on: the two commits differ in Python files only), and the weight
 # cache job2058.sh used for our tree (it holds the Flash ref2va leaf of jobs 413-415; leaf writes are allowed as in
