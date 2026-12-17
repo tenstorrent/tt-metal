@@ -36,12 +36,12 @@ namespace rwc = hal::rwc;
 // Math thread (TRISC 1) owns sections 8..15 (8 * 1 + slot).
 extern "C" __attribute__((noinline, used)) void write_mmio_constant()
 {
-    rwc::addr_mod<0>.write({
+    rwc::addr_mod<0>.write<rwc::AddrMod {
         .src_a    = rwc::Step(8u),
         .src_b    = rwc::AdvanceCr(72u), // bit 6 set -> AddrModAb2.SrcBIncr = 1
         .dest     = rwc::Save(16u),
         .fidelity = rwc::Step(2u),
-    });
+    }>();
     rwc::addr_mod<7>.reset();
 }
 
@@ -57,22 +57,22 @@ extern "C" __attribute__((noinline, used)) void reference_write_mmio_constant()
     regs[ADDR_MOD_DST_SEC15_DestIncr_ADDR32] = 0u;
 }
 
-extern "C" __attribute__((noinline, used)) void write_mmio_runtime_and_step_back(const std::uint32_t src_b_step, const std::uint32_t back)
+extern "C" __attribute__((noinline, used)) void write_mmio_step_back()
 {
-    rwc::addr_mod<2>.write({
+    rwc::addr_mod<2>.write<rwc::AddrMod {
         .src_a    = rwc::Clear {},
-        .src_b    = rwc::Step(src_b_step),
-        .dest     = rwc::StepBack(back),
+        .src_b    = rwc::Step(127u),
+        .dest     = rwc::StepBack(16u),
         .fidelity = rwc::Clear {},
-    });
+    }>();
 }
 
-extern "C" __attribute__((noinline, used)) void reference_write_mmio_runtime_and_step_back(const std::uint32_t src_b_step, const std::uint32_t back)
+extern "C" __attribute__((noinline, used)) void reference_write_mmio_step_back()
 {
     auto* const regs                         = reinterpret_cast<volatile std::uint32_t tt_reg_ptr*>(TENSIX_CFG_BASE);
-    regs[ADDR_MOD_AB_SEC10_SrcAIncr_ADDR32]  = (1u << 7u) | ((src_b_step & 0x3fu) << 8u);
-    regs[ADDR_MOD_AB2_SEC10_SrcAIncr_ADDR32] = ((src_b_step >> 6u) & 1u) << 1u;
-    regs[ADDR_MOD_DST_SEC10_DestIncr_ADDR32] = ((0u - back) & 0x3ffu) | (1u << 15u);
+    regs[ADDR_MOD_AB_SEC10_SrcAIncr_ADDR32]  = (1u << 7u) | (0x3fu << 8u);
+    regs[ADDR_MOD_AB2_SEC10_SrcAIncr_ADDR32] = 1u << 1u;
+    regs[ADDR_MOD_DST_SEC10_DestIncr_ADDR32] = 1008u | (1u << 15u);
 }
 
 // RV-LABEL: <write_rv_wrcfg_constant>:
@@ -81,12 +81,12 @@ extern "C" __attribute__((noinline, used)) void reference_write_mmio_runtime_and
 // RV: ttrv_wrcfg {{.*}},3,0
 extern "C" __attribute__((noinline, used)) void write_rv_wrcfg_constant()
 {
-    rwc::addr_mod<1>.write<cfg::Access::RvWrcfg>({
+    rwc::addr_mod<1>.write<rwc::AddrMod {
         .src_a    = rwc::Step(65u),
         .src_b    = rwc::Clear {},
         .dest     = rwc::AdvanceCr(64u),
         .fidelity = rwc::Clear {},
-    });
+    }, cfg::Access::RvWrcfg>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_write_rv_wrcfg_constant()
@@ -101,12 +101,12 @@ extern "C" __attribute__((noinline, used)) void reference_write_rv_wrcfg_constan
 
 extern "C" __attribute__((noinline, used)) void write_tensix_cfg_unit()
 {
-    rwc::addr_mod<4>.write<cfg::Access::TensixCfgUnit>({
+    rwc::addr_mod<4>.write<rwc::AddrMod {
         .src_a    = rwc::Clear {},
         .src_b    = rwc::Clear {},
         .dest     = rwc::Rewind {},
         .fidelity = rwc::Step(1u),
-    });
+    }, cfg::Access::TensixCfgUnit>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_write_tensix_cfg_unit()
@@ -115,20 +115,20 @@ extern "C" __attribute__((noinline, used)) void reference_write_tensix_cfg_unit(
     constexpr auto ab2_entry = cfg::AddrModAb2[hal::Thread::Math][4u];
     constexpr auto dst_entry = cfg::AddrModDst[hal::Thread::Math][4u];
     cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<ab_entry.SrcAIncr>(0u),
-        cfg::set<ab_entry.SrcACR>(0u),
-        cfg::set<ab_entry.SrcAClear>(1u),
-        cfg::set<ab_entry.SrcBIncr>(0u),
-        cfg::set<ab_entry.SrcBCR>(0u),
-        cfg::set<ab_entry.SrcBClear>(1u),
-        cfg::set<ab2_entry.SrcAIncr>(0u),
-        cfg::set<ab2_entry.SrcBIncr>(0u),
-        cfg::set<dst_entry.DestIncr>(0u),
-        cfg::set<dst_entry.DestCR>(1u),
-        cfg::set<dst_entry.DestClear>(0u),
-        cfg::set<dst_entry.DestCToCR>(0u),
-        cfg::set<dst_entry.FidelityIncr>(1u),
-        cfg::set<dst_entry.FidelityClear>(0u));
+        cfg::set<ab_entry.SrcAIncr, 0u>(),
+        cfg::set<ab_entry.SrcACR, 0u>(),
+        cfg::set<ab_entry.SrcAClear, 1u>(),
+        cfg::set<ab_entry.SrcBIncr, 0u>(),
+        cfg::set<ab_entry.SrcBCR, 0u>(),
+        cfg::set<ab_entry.SrcBClear, 1u>(),
+        cfg::set<ab2_entry.SrcAIncr, 0u>(),
+        cfg::set<ab2_entry.SrcBIncr, 0u>(),
+        cfg::set<dst_entry.DestIncr, 0u>(),
+        cfg::set<dst_entry.DestCR, 1u>(),
+        cfg::set<dst_entry.DestClear, 0u>(),
+        cfg::set<dst_entry.DestCToCR, 0u>(),
+        cfg::set<dst_entry.FidelityIncr, 1u>(),
+        cfg::set<dst_entry.FidelityClear, 0u>());
 }
 
 //--- asserts.cpp
@@ -141,25 +141,11 @@ namespace rwc = hal::rwc;
 // ASSERT: ret
 extern "C" __attribute__((noinline, used)) void assert_valid_constants()
 {
-    rwc::addr_mod<0>.write({
+    rwc::addr_mod<0>.write<rwc::AddrMod {
         .src_a    = rwc::Step(rwc::ADDR_MOD_SRC_INCR_MAX),
         .src_b    = rwc::AdvanceCr(rwc::ADDR_MOD_SRC_INCR_MAX),
         .dest     = rwc::Save(rwc::ADDR_MOD_DEST_INCR_MAX),
         .fidelity = rwc::Step(rwc::ADDR_MOD_FIDELITY_INCR_MAX),
-    });
-    rwc::addr_mod<1>.write({.dest = rwc::StepBack(rwc::ADDR_MOD_DEST_INCR_MAX)});
-}
-
-// ASSERT-LABEL: <checked_runtime_srca>:
-// ASSERT: ebreak
-extern "C" __attribute__((noinline, used)) void checked_runtime_srca(const std::uint32_t incr)
-{
-    rwc::addr_mod<0>.write({.src_a = rwc::Step(incr)});
-}
-
-// ASSERT-LABEL: <checked_runtime_dest>:
-// ASSERT: ebreak
-extern "C" __attribute__((noinline, used)) void checked_runtime_dest(const std::uint32_t incr)
-{
-    rwc::addr_mod<0>.write({.dest = rwc::StepBack(incr)});
+    }>();
+    rwc::addr_mod<1>.write<rwc::AddrMod {.dest = rwc::StepBack(rwc::ADDR_MOD_DEST_INCR_MAX)}>();
 }

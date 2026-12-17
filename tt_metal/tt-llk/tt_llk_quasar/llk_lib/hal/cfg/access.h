@@ -34,15 +34,14 @@ namespace hal::cfg
 template <Field F>
 inline constexpr FieldAssignment<F> set(const std::uint32_t value)
 {
-    return {value};
+    return {{}, value};
 }
 
 /** @brief Construct an assignment of a compile-time value to field F, validated against F.width. */
 template <Field F, std::uint32_t Value>
-inline constexpr FieldAssignment<F> set()
+inline constexpr detail::FixedFieldAssignment<F, Value> set()
 {
-    static_assert(Value <= ((std::uint64_t {1} << F.width) - 1u), "value exceeds field width");
-    return {Value};
+    return {};
 }
 
 /** @brief Prepare a WRCFG transfer from a Tensix GPR to the CFG word(s) identified by Anchor + WordOffset. */
@@ -267,19 +266,8 @@ inline __attribute__((always_inline)) void rv_write32(const std::uint32_t word)
     static_assert(detail::is_whole_word_anchor(F), "RV_WRCFG requires a whole-word anchor starting at bit 0");
     static_assert(WordOffset < detail::anchor_word_limit(F), "RV_WRCFG word offset extends past its anchor field");
     constexpr std::uint64_t addr = std::uint64_t {F.addr32()} + WordOffset;
-    static_assert(addr < detail::CfgWordCount, "RV_WRCFG destination lies outside Quasar CFG space");
 
-    detail::emit_rv_wrcfg32<ByteMask>(static_cast<std::uint32_t>(addr), word);
-}
-
-/** @brief Write 32 bits from a RISC-V register to a runtime CFG anchor (Field or Raw group) with an explicit 4-bit byte mask (RV_WRCFG). */
-template <std::uint32_t ByteMask = 0xfu, std::uint32_t WordOffset = 0u, typename Anchor>
-inline __attribute__((always_inline)) void rv_write32(const Anchor& anchor, const std::uint32_t word)
-{
-    const Field f = detail::resolve_runtime_word_anchor(anchor);
-    LLK_ASSERT(detail::is_whole_word_anchor(f), "RV_WRCFG requires a whole-word anchor starting at bit 0");
-    LLK_ASSERT(WordOffset < detail::anchor_word_limit(f), "RV_WRCFG word offset extends past its anchor field");
-    detail::emit_rv_wrcfg32<ByteMask>(f.addr32() + WordOffset, word);
+    detail::emit_rv_wrcfg32<addr, ByteMask>(word);
 }
 
 /** @brief Write 64 bits (2 consecutive words, even-aligned) from RISC-V registers to a compile-time CFG anchor with an 8-bit byte mask (RV_WRCFG). */
@@ -288,23 +276,10 @@ inline __attribute__((always_inline)) void rv_write64(const std::uint32_t lo, co
 {
     constexpr Field F = detail::word_anchor<Anchor>;
     static_assert(detail::is_whole_word_anchor(F), "64-bit RV_WRCFG requires a whole-word anchor starting at bit 0");
-    static_assert(WordOffset + 2u <= detail::anchor_word_limit(F), "64-bit RV_WRCFG extends past its anchor field");
+    static_assert(std::uint64_t {WordOffset} + 2u <= detail::anchor_word_limit(F), "64-bit RV_WRCFG extends past its anchor field");
     constexpr std::uint64_t addr = std::uint64_t {F.addr32()} + WordOffset;
-    static_assert((addr & 1u) == 0u, "64-bit RV_WRCFG destination word must be even-aligned");
-    static_assert(addr + 1u < detail::CfgWordCount, "64-bit RV_WRCFG destination crosses end of Quasar CFG space");
 
-    detail::emit_rv_wrcfg64<ByteMask>(static_cast<std::uint32_t>(addr), lo, hi);
-}
-
-/** @brief Write 64 bits (2 consecutive words, even-aligned) from RISC-V registers to a runtime CFG anchor (Field or Raw group) with an 8-bit byte mask
- * (RV_WRCFG). */
-template <std::uint32_t ByteMask = 0xffu, std::uint32_t WordOffset = 0u, typename Anchor>
-inline __attribute__((always_inline)) void rv_write64(const Anchor& anchor, const std::uint32_t lo, const std::uint32_t hi)
-{
-    const Field f = detail::resolve_runtime_word_anchor(anchor);
-    LLK_ASSERT(detail::is_whole_word_anchor(f), "64-bit RV_WRCFG requires a whole-word anchor starting at bit 0");
-    LLK_ASSERT(WordOffset + 2u <= detail::anchor_word_limit(f), "64-bit RV_WRCFG extends past its anchor field");
-    detail::emit_rv_wrcfg64<ByteMask>(f.addr32() + WordOffset, lo, hi);
+    detail::emit_rv_wrcfg64<addr, ByteMask>(lo, hi);
 }
 
 /*************************************************************************************************

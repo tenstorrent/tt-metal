@@ -19,25 +19,37 @@
 namespace hal::cfg
 {
 
-/**
- * @brief One field assignment, not yet written to hardware.
- *
- * Use @ref set to construct one. Assignments from different descriptor classes
- * can be combined when their fields occupy the same physical CFG word.
- *
- * @tparam F: Destination field, no wider than 32 bits.
- */
-template <Field F>
-class FieldAssignment
+namespace detail
 {
-public:
+
+/** @brief Shared destination metadata for fixed and live field assignments. */
+template <Field F>
+struct FieldTarget
+{
     static_assert(F.width <= CfgWordBits, "field wider than 32b cannot be assigned through a single value");
     static_assert(F.shamt + F.width <= CfgWordBits, "field crosses a CFG word boundary");
 
     static constexpr std::uint32_t addr  = F.addr32(); ///< Destination CFG word address.
     static constexpr std::uint32_t shift = F.shamt;    ///< Left shift that positions the field value in the word.
     static constexpr std::uint32_t mask  = F.mask();   ///< Destination bits occupied by the field.
+};
 
+/** @brief A fixed assignment carries its value in the type, even in a mixed batch. */
+template <Field F, std::uint32_t Value>
+struct FixedFieldAssignment : FieldTarget<F>
+{
+    static_assert(Value <= ((std::uint64_t {1} << F.width) - 1u), "value exceeds field width");
+    static constexpr bool is_fixed       = true;
+    static constexpr std::uint32_t value = Value;
+};
+
+} // namespace detail
+
+/** @brief A live field assignment constructed by @ref set. */
+template <Field F>
+struct FieldAssignment : detail::FieldTarget<F>
+{
+    static constexpr bool is_fixed = false;
     std::uint32_t value; ///< Unshifted field value, validated when the write consumes this operand.
 };
 
@@ -79,6 +91,9 @@ inline constexpr bool is_field_assignment_v = false;
 
 template <Field F>
 inline constexpr bool is_field_assignment_v<FieldAssignment<F>> = true;
+
+template <Field F, std::uint32_t Value>
+inline constexpr bool is_field_assignment_v<FixedFieldAssignment<F, Value>> = true;
 
 /** @brief Recognize GPR-to-CFG transfer operands. */
 template <typename T>

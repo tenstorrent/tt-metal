@@ -42,22 +42,22 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_read_fields_m
     return a ^ b ^ c;
 }
 
-extern "C" __attribute__((noinline, used)) void write_single_and_grouped_mmio(const std::uint32_t base, const std::uint32_t fmt)
+extern "C" __attribute__((noinline, used)) void write_single_and_grouped_mmio(const std::uint32_t base)
 {
     // Full 32-bit word: direct store.
     cfg::write<cfg::Access::MMIO, cfg::Scratch[hal::CurrentThread]>(base);
     // All defined fields of BufferDescriptorTable[0] word 0 (bits 0..27, bits 28..31 unused): direct store (no RMW).
-    cfg::write<cfg::Access::MMIO>(cfg::set<cfg::BufferDescriptorTable[0].L1BaseAddr>(base), cfg::set<cfg::BufferDescriptorTable[0].TileFormat>(fmt));
+    cfg::write<cfg::Access::MMIO>(cfg::set<cfg::BufferDescriptorTable[0].L1BaseAddr>(base), cfg::set<cfg::BufferDescriptorTable[0].TileFormat, 1u>());
     // Partial update of unshadowed BufferDescriptorTable[1] word 0: RMW preserves TileFormat.
     cfg::write<cfg::Access::MMIO, cfg::BufferDescriptorTable[1].L1BaseAddr>(base);
 }
 
-extern "C" __attribute__((noinline, used)) void reference_write_single_and_grouped_mmio(const std::uint32_t base, const std::uint32_t fmt)
+extern "C" __attribute__((noinline, used)) void reference_write_single_and_grouped_mmio(const std::uint32_t base)
 {
     volatile std::uint32_t tt_reg_ptr* const regs = reinterpret_cast<volatile std::uint32_t tt_reg_ptr*>(TENSIX_CFG_BASE);
     regs[SCRATCH_SEC1_val_ADDR32]                 = base;
     constexpr std::uint32_t bd0_mask              = BUFFER_DESCRIPTOR_TABLE_REG0_L1_BASE_ADDR_MASK | BUFFER_DESCRIPTOR_TABLE_REG0_TILE_FORMAT_MASK;
-    const std::uint32_t bd0_packed = (base & BUFFER_DESCRIPTOR_TABLE_REG0_L1_BASE_ADDR_MASK) | (fmt << BUFFER_DESCRIPTOR_TABLE_REG0_TILE_FORMAT_SHAMT);
+    const std::uint32_t bd0_packed = (base & BUFFER_DESCRIPTOR_TABLE_REG0_L1_BASE_ADDR_MASK) | (1u << BUFFER_DESCRIPTOR_TABLE_REG0_TILE_FORMAT_SHAMT);
     regs[BUFFER_DESCRIPTOR_TABLE_REG0_L1_BASE_ADDR_ADDR32] = bd0_packed & bd0_mask;
     const std::uint32_t old_val                            = regs[BUFFER_DESCRIPTOR_TABLE_REG1_L1_BASE_ADDR_ADDR32];
     regs[BUFFER_DESCRIPTOR_TABLE_REG1_L1_BASE_ADDR_ADDR32] =
