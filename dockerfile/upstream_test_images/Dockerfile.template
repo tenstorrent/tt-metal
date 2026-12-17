@@ -12,11 +12,18 @@ LABEL org.opencontainers.image.licenses=MIT
 # Switch to user "user"
 USER user
 
-RUN git clone https://github.com/tenstorrent/tt-metal --recurse-submodules /home/user/tt-metal
+# Fetch only the commit under test. The tests don't read the history, and a full clone
+# adds about 3 GB of already-compressed pack to every image. An empty SHA would make the
+# fetch take every branch, so fail instead.
+RUN test -n "${TT_METAL_COMMIT_SHA}" \
+    && git init -q /home/user/tt-metal \
+    && cd /home/user/tt-metal \
+    && git remote add origin https://github.com/tenstorrent/tt-metal \
+    && git fetch -q --depth 1 origin ${TT_METAL_COMMIT_SHA} \
+    && git checkout -q FETCH_HEAD \
+    && git submodule update --init --recursive --depth 1
 
 WORKDIR /home/user/tt-metal
-
-RUN git reset --hard ${TT_METAL_COMMIT_SHA} && git submodule update --init --recursive
 
 ENV PYTHONPATH=/home/user/tt-metal
 ENV LD_LIBRARY_PATH=/home/user/tt-metal/build/lib
