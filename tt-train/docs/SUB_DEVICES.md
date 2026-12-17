@@ -27,7 +27,8 @@ ctx.unload_sub_devices()
 cover every Tensix core: programs can keep circular buffers and semaphores on cores without kernels, and the split
 couldn't tell which programs share them. Loading waits for the device to finish its work. Only one split can be loaded
 at a time, and it lasts until `unload_sub_devices` or `close_device`. The device must not have another sub-device
-manager loaded. In C++, the same calls are on `autograd::ctx()`.
+manager loaded, nor hold traces or command lists (see [Unloading](#unloading)). In C++, the same calls are on
+`autograd::ctx()`, which alone makes and ends splits.
 
 The sets can have any shape. The example runs compute on sub-device 0 because it starts at core (0, 0): ops that take a
 grid size instead of cores, such as matmul's `core_grid`, can run only on such a rectangle (see `current_grid_size`
@@ -49,10 +50,12 @@ with ttml.core.sub_device(1):
 }
 ```
 
-Scopes nest, the innermost one wins, and they close innermost first. Closing one while a scope opened after it is still
-open raises, and the split then refuses work and new scopes until it is unloaded. A scope affects only work issued while
-it is open, so a backward pass runs entirely on the sub-device that is current when `backward()` is called, even if its
-forward pass used several. To run it where the forward pass ran, open the same scope around `backward()`.
+`ttml.core.sub_device` takes a number or the `ttnn.SubDeviceId` that `current_sub_device` returns. Scopes nest, the
+innermost one wins, and they close innermost first. Closing one while a scope opened after it is still open raises,
+unless an exception is already leaving the scope, and the split then refuses work and new scopes until it is unloaded.
+A scope affects only work issued while it is open, so a backward pass runs entirely on the sub-device that is current
+when `backward()` is called, even if its forward pass used several. To run it where the forward pass ran, open the same
+scope around `backward()`.
 
 ## Telling ops where to run
 
@@ -65,7 +68,8 @@ Tell them where the current sub-device is with these functions, in `ttml.core` (
 | `current_sub_device(device)` | collectives that take `subdevice_id` | `None` |
 | `current_grid_size(device)` | ops that take a grid size, such as matmul's `core_grid` | the device's compute grid |
 
-`current_grid_size` works only if the current sub-device is a rectangle starting at core (0, 0). The three read the
+`current_grid_size` works only if the current sub-device is a rectangle starting at core (0, 0), so ops that take only a
+grid size can't run on other sub-devices. The three read the
 innermost scope, so call them where an op is launched, not in its program factory: the program cache doesn't know the
 scope.
 
@@ -109,7 +113,8 @@ The split knows what the programs of these TTNN ops touch:
 
 - binary ops such as `ttnn.add` and `ttnn.multiply`;
 - `ttnn.matmul`, unless it is given a global circular buffer or prefetcher pipes;
-- `ttnn.all_gather`.
+- `ttnn.all_gather`. When its gather dimension is padded to tiles, it runs as several other ops instead, which take no
+  cores, so the split refuses them.
 
 Any other op may touch anything, so it waits for all work on the other sub-devices, and their next work waits for it.
 
@@ -140,20 +145,26 @@ Just before each TTNN program from the loading thread is enqueued, the split che
 program:
 
 - runs kernels outside the current sub-device;
-- has no kernels on Tensix cores, so the split can't tell where it would run.
+- has no kernels on Tensix cores, so the split can't tell where it would run;
+- runs on another device that shares the split's chips, such as a submesh of it: Metal hands the chips' command queues
+  between the two only when they quiesce (`quiesce_devices`), which it refuses while sub-devices are loaded.
+
+It also throws if Metal has another sub-device manager loaded over the split's, since the split's sub-devices then name
+the other manager's.
 
 With more than one sub-device, the split also refuses work that would escape its waits:
 
 - programs on a command queue other than the one the split was loaded on, since the waits hold back only that queue;
 - programs captured into a trace or a command list, since a replay runs its programs without the split seeing them;
-- programs issued while the stall group leaves out a sub-device, since host transfers wait for a sub-device's work only
-  through the stall group. `reset_sub_device_stall_group` restores it.
+- programs issued while the stall group leaves out a sub-device. Host transfers wait for a sub-device's work only
+  through the stall group, and the split sees only programs, so it can't catch a transfer issued in between: keep the
+  default stall group while a split is loaded. `reset_sub_device_stall_group` restores it.
 
 ## Threads
 
 The split belongs to the thread that loaded it: only that thread can open scopes or ask where its work runs. Work from
-other threads, on other devices (submeshes included) or outside TTNN ops (such as socket services and command-list
-replays) isn't checked or ordered, and can race the loading thread's work.
+other threads or outside TTNN ops (such as socket services and command-list replays) isn't checked or ordered, and can
+race the loading thread's work.
 
 Another thread may unload the split or close the device, but only while the loading thread makes no ttml or TTNN
 calls.
@@ -161,8 +172,11 @@ calls.
 ## Unloading
 
 `unload_sub_devices` waits for the device to finish its work, then gives it back its whole grid. It throws while scopes
-are open. `close_device` unloads the split even if scopes are open, and those scopes then have no effect.
+are open, unless the split failed. If Metal refuses to unload the split, as while a command list is being built, the
+split stays loaded and checked, and the call can be retried. `close_device` unloads the split even if scopes are open,
+and those scopes then have no effect.
 
 Loading and unloading clear the program cache, because some ops build programs for the loaded sub-devices without
-putting them in the cache key. Clearing it also frees the binaries of traces captured before loading, so release those
-traces first.
+putting them in the cache key. Clearing it would also free the kernels of traces captured before loading, so loading
+refuses while the device holds traces. Command lists keep their kernels, but Metal counts them with traces, so release
+them too.

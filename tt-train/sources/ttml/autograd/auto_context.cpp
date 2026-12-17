@@ -166,18 +166,18 @@ void AutoContext::load_sub_devices(std::vector<tt::tt_metal::CoreRangeSet> cores
     if (m_sub_device_split) {
         throw std::runtime_error("A sub-device split is already loaded. Unload it first.");
     }
-    m_sub_device_split = std::make_unique<core::SubDeviceSplit>(m_device->get_device(), std::move(cores));
+    // The split's constructor is private to AutoContext, so make_unique can't reach it.
+    m_sub_device_split.reset(new core::SubDeviceSplit(m_device->get_device(), std::move(cores)));
 }
 
 void AutoContext::unload_sub_devices() {
     if (!m_sub_device_split) {
         return;
     }
-    if (m_sub_device_split->open_scopes() > 0U) {
-        throw std::runtime_error("Close the sub-device scopes that are still open before unloading the split.");
-    }
-    // Release the split first, so a failed unload leaves none behind.
-    std::exchange(m_sub_device_split, nullptr)->unload();
+    m_sub_device_split->check_unloadable();
+    // A split that fails to unload stays loaded in Metal, so AutoContext keeps it, and the call can be retried.
+    m_sub_device_split->unload();
+    m_sub_device_split = nullptr;
 }
 
 core::SubDeviceSplit* AutoContext::get_sub_device_split() {

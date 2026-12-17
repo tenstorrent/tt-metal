@@ -18,12 +18,14 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/kernel_cores.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/observability/capture_hooks.hpp>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include <xtensor/generators/xbuilder.hpp>
@@ -707,11 +709,45 @@ TEST_F(SubDeviceSplitTest, SynchronizeWaitsForEverySubDevice) {
 }
 
 TEST_F(SubDeviceSplitTest, LosingTheGraphProcessorIsReported) {
-    // An unmatched pop_processor removes the split's processor. The next split puts it back.
-    tt::tt_metal::GraphTracker::instance().pop_processor();
+    // GraphTracker::clear removes the split's processor, which is at the bottom, along with the rest. The next split
+    // puts it back.
+    auto& tracker = tt::tt_metal::GraphTracker::instance();
+    const std::vector<std::shared_ptr<tt::tt_metal::IGraphProcessor>> others(
+        std::next(tracker.get_processors().begin()), tracker.get_processors().end());
+    tracker.clear();
+    for (const auto& processor : others) {
+        tracker.push_processor(processor);
+    }
     EXPECT_THAT(thrown_message([&] { (void)core::current_cores(*m_device); }), HasSubstr("graph processor is gone"));
     EXPECT_THAT(
         thrown_message([] { core::SubDeviceScope scope(SubDeviceId{1}); }), HasSubstr("graph processor is gone"));
+}
+
+TEST_F(SubDeviceSplitTest, APopAfterTheLoadLeavesTheSplitsProcessor) {
+    // A processor stays on a thread once its first split installs it, so only a thread's first load can fall inside
+    // someone else's push and pop. The processor goes below theirs, so their pop takes off their own.
+    autograd::ctx().unload_sub_devices();
+    std::string message;
+    std::thread first_load([&] {
+        message = thrown_message([&] {
+            struct Passive final : tt::tt_metal::IGraphProcessor {
+                bool is_capture_processor() const override {
+                    return false;
+                }
+            };
+            auto& tracker = tt::tt_metal::GraphTracker::instance();
+            tracker.push_processor(std::make_shared<Passive>());
+            autograd::ctx().load_sub_devices(m_cores);
+            tracker.pop_processor();
+            const std::string after_pop = thrown_message([&] { (void)core::current_cores(*m_device); });
+            autograd::ctx().unload_sub_devices();
+            if (!after_pop.empty()) {
+                throw std::runtime_error(after_pop);
+            }
+        });
+    });
+    first_load.join();
+    EXPECT_EQ(message, "");
 }
 
 TEST_F(SubDeviceSplitTest, OnlyTheLoadingThreadUsesTheSplit) {
@@ -854,9 +890,13 @@ TEST_F(SubDeviceSplitTest, AFailedLoadLeavesNoSplit) {
         HasSubstr("Sub-device 1 of the split has no cores"));
     const CoreCoord grid = m_device->compute_with_storage_grid_size();
     const CoreRangeSet whole_grid(tt::tt_metal::CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
-    // Metal refuses sub-devices that share cores.
+    const ttnn::Shape shape({1, 1, 64, 64});
+    const auto a = core::from_vector(counting(shape.volume()), shape, m_device);
+    (void)ttnn::add(a, a);
+    // Metal refuses sub-devices that share cores. The load clears the program cache only once it has succeeded.
     EXPECT_THAT(
         thrown_message([&] { autograd::ctx().load_sub_devices({whole_grid, m_cores[1]}); }), HasSubstr("intersect"));
+    EXPECT_GT(m_device->get_program_cache().num_entries(), 0U);
     // Several sub-devices must cover every core. Here the second-to-last column is in neither.
     const CoreRangeSet last_column(tt::tt_metal::CoreRange({grid.x - 1, 0}, {grid.x - 1, grid.y - 1}));
     EXPECT_THAT(
@@ -873,8 +913,6 @@ TEST_F(SubDeviceSplitTest, AFailedLoadLeavesNoSplit) {
 
 // A split replaces the device's sub-device manager, so it loads only over the default one.
 TEST_F(SubDeviceSplitTest, ASplitLoadsOnlyOverTheDefaultManager) {
-    EXPECT_THAT(thrown_message([&] { core::SubDeviceSplit second(*m_device, m_cores); }), HasSubstr("already loaded"));
-    EXPECT_EQ(core::current_sub_device(*m_device), SubDeviceId{0});
     autograd::ctx().unload_sub_devices();
     const auto own = m_device->create_sub_device_manager({tt::tt_metal::SubDevice(std::array{m_cores[0]})}, 0);
     m_device->load_sub_device_manager(own);
@@ -887,14 +925,95 @@ TEST_F(SubDeviceSplitTest, ASplitLoadsOnlyOverTheDefaultManager) {
     m_device->remove_sub_device_manager(own);
 }
 
-TEST_F(SubDeviceSplitTest, AnUnloadedSplitServesNoThread) {
+// Only AutoContext makes and unloads splits, so none can outlive the device or end behind AutoContext's back.
+static_assert(
+    !std::is_constructible_v<core::SubDeviceSplit, ttnn::distributed::MeshDevice&, std::vector<CoreRangeSet>>);
+template <typename Split>
+constexpr bool can_unload = requires(Split& split) { split.unload(); };
+static_assert(!can_unload<core::SubDeviceSplit>);
+
+TEST_F(SubDeviceSplitTest, AManagerLoadedOverTheSplitsIsRefused) {
+    const ttnn::Shape shape({1, 1, 64, 64});
+    const auto a = placed_from_vector(counting(shape.volume()), shape, m_device);
+    const auto other = m_device->create_sub_device_manager({tt::tt_metal::SubDevice(std::array{m_cores[0]})}, 0);
+    m_device->load_sub_device_manager(other);
+    // The split's sub-device ids now name the other manager's sub-devices.
+    EXPECT_THAT(
+        thrown_message([&] {
+            (void)ttnn::add(a, a, std::nullopt, std::nullopt, std::nullopt, {}, {}, {}, std::nullopt, m_cores[0]);
+        }),
+        HasSubstr("loaded over the split's"));
+    EXPECT_THAT(thrown_message([&] { (void)core::current_cores(*m_device); }), HasSubstr("loaded over the split's"));
+    // Unloading the split leaves the other manager loaded: it isn't the split's.
     autograd::ctx().unload_sub_devices();
-    core::SubDeviceSplit split(*m_device, m_cores);
-    EXPECT_TRUE(split.serves_calling_thread());
-    split.unload();
-    EXPECT_FALSE(split.serves_calling_thread());
-    EXPECT_THAT(thrown_message([&] { split.synchronize(); }), HasSubstr("is unloaded"));
-    EXPECT_THAT(thrown_message([&] { (void)split.current_sub_device(); }), HasSubstr("is unloaded"));
+    EXPECT_EQ(m_device->get_active_sub_device_manager_id(), other);
+    m_device->clear_loaded_sub_device_manager();
+    m_device->remove_sub_device_manager(other);
+}
+
+TEST_F(SubDeviceSplitTest, AFailedUnloadKeepsTheSplit) {
+    {
+        // Metal doesn't change sub-device managers while a command list is being built.
+        ttnn::command_list::CommandListBuilder builder(*m_device);
+        EXPECT_THAT(thrown_message([] { autograd::ctx().unload_sub_devices(); }), HasSubstr("CommandListBuilder"));
+        // Metal still has the split's sub-devices, so ttml keeps the split and its checks.
+        EXPECT_NE(autograd::ctx().get_sub_device_split(), nullptr);
+        EXPECT_EQ(core::current_sub_device(*m_device), SubDeviceId{0});
+        EXPECT_EQ(m_device->num_sub_devices(), 2U);
+    }
+    autograd::ctx().unload_sub_devices();
+    EXPECT_EQ(autograd::ctx().get_sub_device_split(), nullptr);
+    EXPECT_EQ(m_device->num_sub_devices(), 1U);
+}
+
+TEST_F(SubDeviceSplitTest, AFailedSplitUnloadsWithScopesOpen) {
+    auto outer = std::make_unique<core::SubDeviceScope>(SubDeviceId{1});
+    auto inner = std::make_unique<core::SubDeviceScope>(SubDeviceId{0});
+    EXPECT_FALSE(thrown_message([&] { outer->close(); }).empty());
+    // The inner scope may never close, as when its owner is lost. The failed split runs no work, so it can go.
+    autograd::ctx().unload_sub_devices();
+    EXPECT_EQ(autograd::ctx().get_sub_device_split(), nullptr);
+    autograd::ctx().load_sub_devices(m_cores);
+    inner.reset();
+    EXPECT_EQ(core::current_sub_device(*m_device), SubDeviceId{0});
+}
+
+TEST_F(SubDeviceSplitTest, TracesKeepASplitFromLoading) {
+    // Loading clears the program cache, which frees the kernels a trace replays.
+    autograd::ctx().unload_sub_devices();
+    const ttnn::Shape shape({1, 1, 64, 64});
+    const auto a = core::from_vector(counting(shape.volume()), shape, m_device);
+    (void)ttnn::relu(a);
+    const auto trace = ttnn::operations::trace::begin_trace_capture(m_device, ttnn::QueueId(0));
+    const auto traced = ttnn::relu(a);
+    ttnn::operations::trace::end_trace_capture(m_device, trace, ttnn::QueueId(0));
+    EXPECT_THAT(
+        thrown_message([&] { autograd::ctx().load_sub_devices(m_cores); }), HasSubstr("traces or command lists"));
+    EXPECT_EQ(autograd::ctx().get_sub_device_split(), nullptr);
+    EXPECT_GT(m_device->get_program_cache().num_entries(), 0U);
+    ttnn::operations::trace::release_trace(m_device, trace);
+    autograd::ctx().load_sub_devices(m_cores);
+    EXPECT_EQ(m_device->num_sub_devices(), 2U);
+}
+
+TEST_F(SubDeviceSplitTest, ASubmeshOfTheSplitDeviceIsRefused) {
+    // Metal hands the chips' command queues between a mesh and its submeshes only when the mesh quiesces, which it
+    // refuses while sub-devices are loaded. So the submesh's tensor is made before the split loads, and nothing may
+    // reach the submesh until the split unloads.
+    autograd::ctx().unload_sub_devices();
+    const auto submesh = m_device->create_submesh(tt::tt_metal::distributed::MeshShape(1, 1));
+    const ttnn::Shape shape({1, 1, 64, 64});
+    const auto a = core::from_vector(counting(shape.volume()), shape, submesh.get());
+    m_device->quiesce_devices();
+    // Metal can't quiesce under any loaded sub-device manager, so a split of one sub-device refuses it too.
+    for (const auto& cores : {m_cores, std::vector{m_cores[0]}}) {
+        autograd::ctx().load_sub_devices(cores);
+        EXPECT_THAT(
+            thrown_message([&] { (void)ttnn::add(a, a); }), HasSubstr("shares chips with the sub-device split's"))
+            << cores.size() << " sub-devices";
+        autograd::ctx().unload_sub_devices();
+    }
+    m_device->quiesce_devices();
 }
 
 TEST_F(SubDeviceSplitTest, AScopeClosedOnAnotherThreadStaysOpen) {

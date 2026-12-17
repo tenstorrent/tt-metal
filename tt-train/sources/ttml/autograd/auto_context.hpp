@@ -180,7 +180,8 @@ public:
     // Splits the open device into one sub-device per set of Tensix cores; see core::SubDeviceSplit. The split serves
     // the calling thread on its current command queue, and lasts until unload_sub_devices or close_device.
     void load_sub_devices(std::vector<tt::tt_metal::CoreRangeSet> cores);
-    // Gives the device back its whole grid. Throws if sub-device scopes are still open. Does nothing without a split.
+    // Gives the device back its whole grid. Throws if sub-device scopes are still open, unless the split failed. If
+    // Metal refuses to unload the split, it stays loaded and the call can be retried. Does nothing without a split.
     void unload_sub_devices();
     // The loaded split, or nullptr.
     [[nodiscard]] core::SubDeviceSplit* get_sub_device_split();

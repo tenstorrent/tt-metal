@@ -75,15 +75,40 @@ def test_scopes_close_innermost_first(device, expect_error):
         inner = ttml.core.sub_device(0)
         outer.__enter__()
         inner.__enter__()
-        with expect_error(RuntimeError, "opened after it, was still open"):
-            outer.__exit__(None, None, None)
-        # The split refuses new scopes and work until it is unloaded.
-        with expect_error(RuntimeError, "The sub-device split failed"):
-            with ttml.core.sub_device(1):
-                pass
-        inner.__exit__(None, None, None)
+        try:
+            with expect_error(RuntimeError, "opened after it, was still open"):
+                outer.__exit__(None, None, None)
+            # The split refuses new scopes and work until it is unloaded.
+            with expect_error(RuntimeError, "The sub-device split failed"):
+                with ttml.core.sub_device(1):
+                    pass
+        finally:
+            inner.__exit__(None, None, None)
     with _split(device):
         with ttml.core.sub_device(1):
+            assert ttml.core.current_sub_device(device) == ttnn.SubDeviceId(1)
+
+
+def test_a_failing_scope_keeps_the_exception_on_its_way_out(device, expect_error):
+    with _split(device):
+        outer = ttml.core.sub_device(1)
+        inner = ttml.core.sub_device(0)
+        outer.__enter__()
+        inner.__enter__()
+        error = ValueError("the error on its way out")
+        # Closing out of order still fails the split, but doesn't replace the exception leaving the scope.
+        assert outer.__exit__(type(error), error, None) is False
+        with expect_error(RuntimeError, "opened after it, was still open"):
+            with ttml.core.sub_device(1):
+                pass
+        # The inner scope is still open, but a failed split unloads anyway.
+
+
+def test_a_scope_takes_the_sub_device_current_sub_device_gives(device):
+    with _split(device):
+        with ttml.core.sub_device(ttnn.SubDeviceId(1)):
+            last_columns = ttml.core.current_sub_device(device)
+        with ttml.core.sub_device(last_columns):
             assert ttml.core.current_sub_device(device) == ttnn.SubDeviceId(1)
 
 

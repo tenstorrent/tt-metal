@@ -15,6 +15,7 @@
 #include <internal/graph_function_abort.hpp>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <reflect>
 #include <span>
 #include <string>
@@ -51,7 +52,11 @@ using tt::tt_metal::SubDeviceManagerId;
 // the std::thread::id of one that has exited.
 thread_local std::optional<SubDeviceManagerId> t_loaded_split;
 
-// The loaded split, its device and its manager id. Other threads read only the device and the id.
+// Loads and unloads hold it, so two can't both find no split loaded.
+std::mutex g_load_mutex;
+
+// The loaded split, its device and its manager id. TTNN's hooks read them on every function without the lock. Other
+// threads than the loading one read only the device and the id.
 std::atomic<SubDeviceSplit*> g_split{nullptr};
 std::atomic<const tt::tt_metal::distributed::MeshDevice*> g_split_device{nullptr};
 std::atomic<uint64_t> g_split_manager{0};
@@ -266,16 +271,25 @@ public:
 
     void track_program(tt::tt_metal::Program* program, const tt::tt_metal::IDevice* device) override {
         auto* split = split_serving_this_thread();
-        if (split == nullptr || device != static_cast<const tt::tt_metal::IDevice*>(&split->device())) {
+        if (split == nullptr || device == nullptr) {
             return;
         }
         const Frame* frame = t_frames.empty() ? nullptr : &t_frames.back();
+        const std::string_view operation = frame == nullptr || frame->name.empty()
+                                               ? std::string_view("A TTNN operation")
+                                               : std::string_view(frame->name);
+        const bool dispatched = !ttnn::device_operation::detail::graph_capture_blocks_dispatch();
+        if (device != static_cast<const tt::tt_metal::IDevice*>(&split->device())) {
+            if (dispatched) {
+                split->admit_elsewhere(*device, operation);
+            }
+            return;
+        }
         split->admit(
             *program,
-            frame == nullptr || frame->name.empty() ? std::string_view("A TTNN operation")
-                                                    : std::string_view(frame->name),
+            operation,
             frame != nullptr && frame->footprint.has_value() ? *frame->footprint : DeviceFootprint::everything(),
-            /* dispatched */ !ttnn::device_operation::detail::graph_capture_blocks_dispatch());
+            dispatched);
     }
 };
 
@@ -284,8 +298,9 @@ public:
 namespace {
 
 // The guard stays on a thread once installed. Without a split it costs an empty frame per TTNN function. Removing it
-// isn't safe: outside captures, Metal's ScopedTrackedFunction ends a function on each processor by its position in the
-// list, so removing one mid-function would end it on the wrong processor.
+// at unload isn't possible or safe: unload may run on another thread, which can't reach this thread's processors, and
+// outside captures, Metal's ScopedTrackedFunction ends a function on each processor by its position in the list, so
+// removing one mid-function would end it on the wrong processor.
 const std::shared_ptr<tt::tt_metal::IGraphProcessor>& launch_guard() {
     static const std::shared_ptr<tt::tt_metal::IGraphProcessor> guard = std::make_shared<detail::LaunchGuard>();
     return guard;
@@ -296,9 +311,21 @@ bool launch_guard_installed() {
     return std::find(processors.begin(), processors.end(), launch_guard()) != processors.end();
 }
 
+// Puts the guard at the bottom of this thread's processors, where code that pushes a processor and pops it again can't
+// remove it, even if it pushed before the split loaded. Moving the processors above it is safe while no TTNN function
+// runs on this thread, as when a split loads: none can then end on a processor by its old position.
 void install_launch_guard() {
-    if (!launch_guard_installed()) {
-        tt::tt_metal::GraphTracker::instance().push_processor(launch_guard());
+    auto& tracker = tt::tt_metal::GraphTracker::instance();
+    if (launch_guard_installed()) {
+        return;
+    }
+    const std::vector<std::shared_ptr<tt::tt_metal::IGraphProcessor>> above = tracker.get_processors();
+    while (!tracker.get_processors().empty()) {
+        tracker.pop_processor();
+    }
+    tracker.push_processor(launch_guard());
+    for (const auto& processor : above) {
+        tracker.push_processor(processor);
     }
 }
 
@@ -307,8 +334,8 @@ CoreCoord origin_grid(const CoreRangeSet& cores) {
     const CoreRange box = cores.bounding_box();
     TT_FATAL(
         box.start_coord == CoreCoord(0, 0) && cores.num_cores() == box.size(),
-        "current_grid_size needs the current sub-device to be a rectangle starting at core (0, 0), but its cores are "
-        "{}. Pass current_cores(device) as sub_core_grids to ops that take it instead.",
+        "Ops that take a grid size run on a rectangle starting at core (0, 0), and the current sub-device ({}) isn't "
+        "one. Run such ops on a sub-device that is, or use ops that take current_cores(device) as sub_core_grids.",
         cores.str());
     return {box.end_coord.x + 1, box.end_coord.y + 1};
 }
@@ -317,11 +344,19 @@ CoreCoord origin_grid(const CoreRangeSet& cores) {
 
 SubDeviceSplit::SubDeviceSplit(tt::tt_metal::distributed::MeshDevice& device, std::vector<CoreRangeSet> cores) :
     m_device(&device), m_cores(std::move(cores)), m_queue(ttnn::get_current_command_queue_id_for_thread()) {
+    const std::lock_guard lock(g_load_mutex);
     TT_FATAL(g_split.load() == nullptr, "A sub-device split is already loaded.");
     TT_FATAL(
         device.get_active_sub_device_manager_id() == device.get_default_sub_device_manager_id(),
         "The device has sub-device manager {} loaded. Clear it before loading a split.",
         *device.get_active_sub_device_manager_id());
+    // Some ops read the loaded sub-devices without putting them in their program cache keys, so loading clears the
+    // cache. That frees the kernels a trace replays. Command lists keep theirs, but Metal counts their buffers with the
+    // traces' and doesn't count traces alone.
+    TT_FATAL(
+        device.get_trace_buffers_size() == 0U,
+        "The device holds traces or command lists. Release them before loading a split: loading clears the program "
+        "cache, which frees the kernels a trace replays, and Metal counts command lists with traces.");
     TT_FATAL(!m_cores.empty(), "A split needs at least one sub-device.");
     for (std::size_t i = 0; i < m_cores.size(); ++i) {
         TT_FATAL(!m_cores[i].empty(), "Sub-device {} of the split has no cores.", i);
@@ -350,17 +385,21 @@ SubDeviceSplit::SubDeviceSplit(tt::tt_metal::distributed::MeshDevice& device, st
     for (std::size_t i = 0; i < m_cores.size(); ++i) {
         m_sub_devices.emplace_back(static_cast<uint8_t>(i));
     }
-    // Install the guard first, since nothing may throw after the load. It does nothing until the split is loaded.
+    m_chips = device.get_device_ids();
+    std::sort(m_chips.begin(), m_chips.end());
+    // Install the guard first, since nothing may throw once the split is loaded. It does nothing until then.
     install_launch_guard();
 
-    // Some ops read the loaded sub-devices without putting them in their program cache keys, so cached programs may be
-    // built for other cores.
     tt::tt_metal::distributed::Synchronize(device, std::nullopt);
-    device.clear_program_cache();
     m_manager = device.create_sub_device_manager(sub_devices, /* local_l1_size */ 0);
     try {
         device.load_sub_device_manager(m_manager);
+        // Programs cached before the load may be built for other cores.
+        device.clear_program_cache();
     } catch (...) {
+        if (device.get_active_sub_device_manager_id() == m_manager) {
+            device.clear_loaded_sub_device_manager();
+        }
         device.remove_sub_device_manager(m_manager);
         throw;
     }
@@ -379,22 +418,47 @@ SubDeviceSplit::~SubDeviceSplit() {
     } catch (...) {
         log_error(tt::LogAlways, "Unloading ttml's sub-device split failed.");
     }
+    // The hooks must not find the split once it is gone, even if Metal keeps its sub-devices.
+    const std::lock_guard lock(g_load_mutex);
+    unpublish();
 }
 
 void SubDeviceSplit::unload() {
-    if (!m_loaded.exchange(false)) {
+    const std::lock_guard lock(g_load_mutex);
+    if (!m_loaded) {
         return;
     }
-    const tt::tt_metal::distributed::MeshDevice* split_device = m_device;
-    g_split_device.compare_exchange_strong(split_device, nullptr);
-    SubDeviceSplit* split = this;
-    g_split.compare_exchange_strong(split, nullptr);
-    // Synchronize waits only for the stall group unless told which sub-devices to wait for.
-    tt::tt_metal::distributed::Synchronize(*m_device, std::nullopt, m_sub_devices);
-    m_device->clear_loaded_sub_device_manager();
-    m_device->remove_sub_device_manager(m_manager);
-    // Programs cached under the split may be built for one sub-device's cores.
-    m_device->clear_program_cache();
+    // Another manager loaded over the split's isn't the split's to clear.
+    if (m_device->get_active_sub_device_manager_id() == m_manager) {
+        // Synchronize waits only for the stall group unless told which sub-devices to wait for.
+        tt::tt_metal::distributed::Synchronize(*m_device, std::nullopt, m_sub_devices);
+        m_device->clear_loaded_sub_device_manager();
+    }
+    // Metal no longer has the split's sub-devices loaded, so from here on the split is unloaded, whatever fails.
+    m_loaded = false;
+    unpublish();
+    try {
+        m_device->remove_sub_device_manager(m_manager);
+        // Programs cached under the split may be built for one sub-device's cores.
+        m_device->clear_program_cache();
+    } catch (const std::exception& error) {
+        log_error(tt::LogAlways, "Cleaning up after ttml's sub-device split failed: {}", error.what());
+    }
+}
+
+void SubDeviceSplit::unpublish() {
+    // Another split may have loaded on the same device since this one unloaded.
+    if (g_split.load() != this) {
+        return;
+    }
+    g_split_device.store(nullptr);
+    g_split.store(nullptr);
+}
+
+void SubDeviceSplit::check_unloadable() const {
+    TT_FATAL(
+        m_scopes.empty() || m_failure.has_value(),
+        "Close the sub-device scopes that are still open before unloading the split.");
 }
 
 void SubDeviceSplit::synchronize() {
@@ -437,6 +501,14 @@ bool SubDeviceSplit::serves_calling_thread() const {
 void SubDeviceSplit::check_thread() const {
     TT_FATAL(m_loaded, "The sub-device split is unloaded.");
     TT_FATAL(serves_calling_thread(), "Only the thread that loaded the sub-device split can use it.");
+    const auto active = m_device->get_active_sub_device_manager_id();
+    if (active != m_manager) {
+        TT_THROW(
+            "{} The split can't tell where work runs, so unload it.",
+            active == m_device->get_default_sub_device_manager_id()
+                ? std::string("Something other than ttml unloaded the split's sub-devices.")
+                : fmt::format("The device has sub-device manager {} loaded over the split's.", *active));
+    }
 }
 
 void SubDeviceSplit::check_not_failed() const {
@@ -538,12 +610,26 @@ void SubDeviceSplit::admit(
     m_pending[*current].add(footprint);
 }
 
+void SubDeviceSplit::admit_elsewhere(const tt::tt_metal::IDevice& device, std::string_view operation) const {
+    const auto* mesh = dynamic_cast<const tt::tt_metal::distributed::MeshDevice*>(&device);
+    const std::vector<int> chips = mesh != nullptr ? mesh->get_device_ids() : std::vector<int>{device.id()};
+    const bool shared = std::any_of(chips.begin(), chips.end(), [this](int chip) {
+        return std::binary_search(m_chips.begin(), m_chips.end(), chip);
+    });
+    TT_FATAL(
+        !shared,
+        "{} runs on another device that shares chips with the sub-device split's, such as a submesh of it. Metal "
+        "can't hand the chips' command queues between the two while sub-devices are loaded, so the split refuses it.",
+        operation);
+}
+
 SubDeviceScope::SubDeviceScope(SubDeviceId sub_device) : m_sub_device(sub_device) {
     auto* split = checked_split_serving_this_thread();
     TT_FATAL(
         split != nullptr || g_split_device.load() == nullptr,
         "Only the thread that loaded the sub-device split can use it.");
     TT_FATAL(split != nullptr, "A sub-device scope needs a loaded split. Load one with load_sub_devices.");
+    split->check_thread();
     split->check_not_failed();
     (void)split->cores(sub_device);  // Throws if there is no such sub-device.
     m_split = split->m_manager;

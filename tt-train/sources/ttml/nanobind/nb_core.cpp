@@ -61,9 +61,11 @@ public:
         m_scope = std::make_unique<ttml::core::SubDeviceScope>(m_sub_device);
     }
 
-    void exit() {
-        const auto scope = std::move(m_scope);
-        if (scope) {
+    // Closes the scope. If it wasn't the innermost one, raises, unless an exception is already on its way out: the
+    // split fails either way, and says why at its next op.
+    void exit(bool exception_in_flight) {
+        auto scope = std::move(m_scope);
+        if (scope && !exception_in_flight) {
             scope->close();
         }
     }
@@ -107,8 +109,8 @@ void py_module_types(nb::module_& m) {
                 return self;
             },
             nb::rv_policy::reference)
-        .def("__exit__", [](SubDeviceScopeContext& self, const nb::args& /*exc_info*/) {
-            self.exit();
+        .def("__exit__", [](SubDeviceScopeContext& self, const nb::args& exc_info) {
+            self.exit(exc_info.size() > 0U && !exc_info[0].is_none());
             return false;
         });
 
@@ -226,11 +228,16 @@ void py_module(nb::module_& m) {
     // Sub-device scopes, and where work runs under them; see core/sub_devices.hpp.
     m.def(
         "sub_device",
-        [](uint8_t sub_device) { return SubDeviceScopeContext(tt::tt_metal::SubDeviceId{sub_device}); },
+        [](tt::tt_metal::SubDeviceId sub_device) { return SubDeviceScopeContext(sub_device); },
         nb::arg("sub_device"),
-        "A context manager that runs this thread's work on a sub-device of the loaded split. Scopes nest, the "
-        "innermost one wins, and they close innermost first: closing one while a scope opened after it is still open "
-        "raises and fails the split, which then refuses work until it is unloaded.");
+        "A context manager that runs this thread's work on a sub-device of the loaded split, given as a "
+        "ttnn.SubDeviceId (as current_sub_device returns it) or a number. Scopes nest, the innermost one wins, and "
+        "they close innermost first: closing one while a scope opened after it is still open raises and fails the "
+        "split, which then refuses work until it is unloaded.");
+    m.def(
+        "sub_device",
+        [](uint8_t sub_device) { return SubDeviceScopeContext(tt::tt_metal::SubDeviceId{sub_device}); },
+        nb::arg("sub_device"));
     m.def(
         "current_cores",
         &ttml::core::current_cores,
