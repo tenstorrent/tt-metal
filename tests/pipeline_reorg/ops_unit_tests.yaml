@@ -18,7 +18,7 @@
 # --- Python per-op tests ---
 
 - name: ttnn nightly conv tests
-  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/conv -xv -m "not disable_fast_runtime_mode" --timeout=600'
+  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/conv -v --maxfail=100 -m "not disable_fast_runtime_mode" --timeout=600'
   ai_summary:
     authoritative_job_status: true
   skus:
@@ -523,7 +523,7 @@
 
 - name: ttnn nightly docs examples tests
   # docs_examples runs on viommu-stable SKUs.
-  cmd: 'pytest tests/ttnn/docs_examples -xv -m "not disable_fast_runtime_mode" --timeout=600'
+  cmd: 'pytest tests/ttnn/docs_examples -v --maxfail=100 -m "not disable_fast_runtime_mode" --timeout=600'
   skus:
     wh_n150_civ2:
       timeout: 20
@@ -545,7 +545,7 @@
 # Blackhole-only and test_indexer_score.py skips the whole module on Wormhole.
 
 - name: ttnn conv group
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/conv -xv -m "not disable_fast_runtime_mode"'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/conv -v --maxfail=100 -m "not disable_fast_runtime_mode"'
   skus:
     wh_n300_civ2:
       timeout: 40
