@@ -689,7 +689,7 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
        plans its own grid; a rectangular sub_device_id keeps it on a rectangle, ttnn.matmul runs on a given grid.
        output_tile: must be the output's tile (the input's tile height x 32) or None.
     sub_device_id: planned and run on that sub-device's worker rectangle (1D / 2D programs; NAT-4).
-    global_cb (GCB, DESIGN.md 2.49): tt-metal's DRAM-prefetcher call, served natively: w is the prefetcher's DRAM
+    global_cb (GCB, DESIGN.md 2.50): tt-metal's DRAM-prefetcher call, served natively: w is the prefetcher's DRAM
        weight (shape and dtype; its data arrives through global_cb from ttnn.dram_prefetcher), a is L1 width-sharded on
        the ring (global_cb's receivers, shard i = K block i), memory_config L1 width-sharded on the ring (tt-metal's
        gather_in0 contract); program_config's blocking is ignored as everywhere. automatmul's program reads the global
@@ -788,7 +788,7 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         # CLK task 2: math_approx_mode=False -> tt-metal's fp32-accurate activation forms (form H otherwise); only a
         # call with a fused activation gets its own layout copy (without one the programs are the same)
         act_exact = activation is not None and not bool(getattr(compute_kernel_config, "math_approx_mode", True))
-    if global_cb is not None:  # GCB (DESIGN.md 2.49): the weight arrives through tt-metal's prefetcher
+    if global_cb is not None:  # GCB (DESIGN.md 2.50): the weight arrives through tt-metal's prefetcher
         return _gcb_matmul(a, w, global_cb, activation=activation, trail=trail, fidelity=fidelity, dst_fp32=dst_fp32,
                            act_exact=act_exact, dtype=dtype, bias=bias, transpose_a=transpose_a,
                            transpose_b=transpose_b, memory_config=memory_config, output_tensor=output_tensor,
@@ -864,7 +864,7 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
 
 def _gcb_matmul(a, w, global_cb, *, activation, trail, fidelity, dst_fp32, act_exact, dtype, bias, transpose_a,
                 transpose_b, memory_config, output_tensor, sub_device_id, in0_column_offset, untilize_out, output_tile):
-    """GCB (DESIGN.md 2.49): tt-metal's gather_in0 + global_cb call. The weight w is the prefetcher's DRAM tensor (its
+    """GCB (DESIGN.md 2.50): tt-metal's gather_in0 + global_cb call. The weight w is the prefetcher's DRAM tensor (its
     shape and dtype only: the data arrives through global_cb from ttnn.dram_prefetcher); the activation is L1
     width-sharded on the ring cores (global_cb's receivers), the output L1 width-sharded on the ring. What tt-metal's
     gather_in0 refuses (a bias, transpose_a / transpose_b) is refused; a prepared AutoMatmulWeight is refused (the data

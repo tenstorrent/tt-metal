@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
-// automatmul GCB (DESIGN.md 2.49): the weight side of the global-circular-buffer (DRAM prefetcher) program. tt-metal's
+// automatmul GCB (DESIGN.md 2.50): the weight side of the global-circular-buffer (DRAM prefetcher) program. tt-metal's
 // prefetcher (ttnn.dram_prefetcher, on its own sub-device) writes this receiver's weight slice into the global CB, one
 // page per K block ([KB][W] tiles, K-row-major), K order. The in1 CB (cb_in1, local) is the GCB ring itself: the
 // firmware aligns its pointers to the remote CB's read pointer at launch (ALIGN_LOCAL_CBS_TO_REMOTE_CBS), its pages are
