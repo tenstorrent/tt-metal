@@ -8614,6 +8614,44 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
     refusals as before); 192 batched cases clean. Fabric off: 858 / 858 clean, as before.
   - Not changed: the collectives' planning (ccl_model prices their 2D in0 reads unsplit; their kernels already split);
     the bias reads' split (once per program) is not priced.
+  - **Device check, Galaxy exabox 288962** (bh_110a_sc16 bh-glx-110-a09u20, die 1 = the 0x3ffb chip; tree
+    6143b47df66 = this branch's code, fresh clone, -Werror, 0 warnings in automatmul; template v2 (fab_ibw15w.sbatch, BLK3's
+    blk3_ibw15w), reset first, every reset rc 0, host reset on exit rc 0; scripts scratchpad/fab/job, output
+    scratchpad/fab/out_288962).
+    - Fabric-enabled mesh (fab_mesh.py: the (8, 4) mesh opened with FABRIC_1D, every tensor replicated, 32 dies): the op
+      sees the bit on every call (`automatmul_fabric_bit` True); il_q27_inproj_m128 in place and prep run the dedicated
+      sender (in0 "ded", blind / near), dt_dn_fp32_bf16_m1024 prep the transposed 2D with its weight split
+      (trpcm3), dt_dn_fp32_bf16_m32 and l70_wo BANDS (activation split), a transpose_a 2D the tt in0 sender split, a
+      [N, K] weight 1D TRB8: every die's PCC >= 0.99996 against torch, all 32 dies bit-identical.
+    - io (test_automatmul_io.py unchanged, on a (1, 2) submesh of the fabric mesh, test_fab_io.py + conftest.py: the
+      bit asserted on every test, results replicated and die-compared): 598 passed, 2 skipped, 11 failed, 1 error. None
+      is the bit's: 8 are automatmul's documented single-device-only conversion of a device weight that is not read in
+      place (ValueError: transpose_b / N % 256 / L1 / row-major / fp32 / DRAM height-sharded device weights on a mesh;
+      the same on any multi-device mesh without fabric), 1 the harness's replicating from_torch dropping
+      transpose_tile, 1 the harness's missing mesh_device fixture (test_io_mesh), 2 L1 room: transpose_a[sharded-1024]
+      OOM in the test's own from_torch and sharded_large_shards "no feasible plan", both with ~0.86 MB per bank left
+      allocated by the session-scoped mesh (the per-test device fixture frees it; offline the bit plans the large
+      shards case exactly as without it, 2D native 74.61 us).
+    - Collectives: test_automatmul_glxmesh.py -k ring (FABRIC_1D_RING): 59 passed.
+    - Race (p_race.py on die 1 under FABRIC_BIT=1, the bit's programs): il (il_q27_inproj_m128: the dedicated sender),
+      bands (activation split), d2 (2D in0 split): 100 k producer calls each, comparator check 1, 0 bad words on both
+      consumer NoCs (6 M consumer runs each).
+    - Picks vs tt (die 1, cmp4r ABBA, sustained us a / b; bit = FABRIC_BIT=1, off = no bit; tt = the screened winner,
+      re-timed):
+
+      | cell | bit | off | tt | bit / tt | bit / off | priced bit |
+      |---|---|---|---|---|---|---|
+      | il_q27_inproj_m128 in place (ded) | 74.73 | 72.62 | 83.37 / 83.36 | 0.896 | 1.029 | 69.67 |
+      | il_q27_inproj_m128 in place, no ded (1D_DED=0) | 81.09 / 81.09 | | | 0.973 | 1.117 | 84.91 |
+      | il_q27_inproj_m128 prep (ded) | 73.11 | 68.61 | | 0.877 | 1.066 | 72.74 |
+      | dt_dn_fp32_bf16_m1024 prep (2D transposed, split) | 136.57 / 136.51 | 135.90 / 135.85 | 179.88 / 179.87 | 0.759 | 1.005 | 148.06 |
+      | dt_dn_fp32_bf16_m32 in place (BANDS) | 23.63 / 23.62 | 21.02 / 21.02 | 28.71 / 28.72 | 0.823 | 1.124 | 23.59 |
+      | l70_wo in place (BANDS) | 7.21 / 7.22 | 7.11 / 7.11 | 8.54 / 8.63 | 0.840 | 1.014 | 7.34 |
+
+      Every pick under the bit is below tt-metal; the dedicated sender is 7.8 % faster than the bit's program without it
+      (priced 18 %: the DED price is 7 % under the device, the no-DED price 4.5 % over). The BANDS split costs what it
+      was priced (+12.4 % measured, +13.0 % priced on dt_dn_fp32_bf16_m32); the transposed split less (+0.5 %, priced
+      +4.9 %). Mesh timings on the 32 dies (fab_mesh.py) agree within the 75 W dies' clocks (q27 in place 81.2 us).
 
 ### 2.42 Bounds at or below their estimates; constants' provenance (PRV, 2026-12-16)
 
