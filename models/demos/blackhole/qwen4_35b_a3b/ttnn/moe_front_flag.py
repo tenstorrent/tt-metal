@@ -100,10 +100,28 @@ def moe32_enabled() -> bool:
     return os.environ.get(ENV_MOE32, "0") == "1"
 
 
+def tiles_for(rows) -> int:
+    """K-V (``QWEN4_K7_ROWS``, default OFF): 32-row tiles of a live-row count: 1 for every frozen geometry; 64 / 128 rows need the flag at that level AND ``QWEN4_MOE32`` (the per-tile call is the row-group kernel)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface
+
+    if rows is None or int(rows) <= 32:
+        return 1
+    n = int(rows)
+    if n % 32 or n > iface.rows_cap():
+        raise ValueError(
+            f"stream rows {n}: more than 32 rows need {iface.ENV_K7_ROWS}=1 (64) / 2 (128) and whole 32-row tiles (cap {iface.rows_cap()})"
+        )
+    if not moe32_enabled():
+        raise ValueError(f"stream rows {n}: the per-tile call is the K-M row-group kernel: set {ENV_MOE32}=1")
+    return n // 32
+
+
 def stream_rows(rows=None) -> int:
     """Live rows of the stream ops: the caller's (the model derives (k + 1) B) or the ``QWEN4_MOE_STREAM_ROWS`` test override; a value the ops do not support raises
     (never a silent stock fallback in a measured cell)."""
     n = int(rows) if rows is not None else int(os.environ.get(ENV_STREAM_ROWS, "8"))
+    if n > 32 and tiles_for(n) > 1:  # K-V: the stream ops compute 32 rows per tile call
+        return n
     if n not in STREAM_ROWS_OK:
         raise ValueError(f"stream rows {n}: the stream ops support {STREAM_ROWS_OK} live rows")
     return n
@@ -123,7 +141,16 @@ def block_opts(live=None, rows=None) -> mb.BlockOpts:
         )
     if stream_enabled():
         n = stream_rows(rows)
-        if n == 32 and moe32_enabled():  # K-M row-group kernel (the NBLK 4 program of D-253's loss is never built)
+        if n > 32:  # K-V: n = 32 x tiles live rows, the 32-row row-group kernel per tile
+            kw.update(
+                stream=True,
+                stream_rows=32,
+                stream32=True,
+                tiles=n // 32,
+                stream_drop_xrm=os.environ.get(ENV_STREAM + "_DROP_XRM", "0") == "1",
+                stream_only=os.environ.get(ENV_STREAM + "_ONLY", "0") == "1",
+            )
+        elif n == 32 and moe32_enabled():  # K-M row-group kernel (the NBLK 4 program of D-253's loss is never built)
             kw.update(
                 stream=True,
                 stream_rows=n,

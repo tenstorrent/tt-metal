@@ -84,3 +84,43 @@ def wide_plan(B: int, W: int) -> dict:
         B=B, W=W, rows=n, padded=TOKENS - n, live_tokens=front_live_tokens(B, W), fold_needed=n < TOKENS, experts=block_kind(B, W),
         source_rows=source_rows(B, W),
     )  # fmt: skip
+
+
+# ---- K-V (D-796, QWEN4_K7_ROWS): rows beyond one 32-row tile ------------------------------------------------------------------------------------
+# The front is a one-tile program (router worker per token, 32 tokens).  A 64 / 128-row round runs it once per 32-row tile of the compact carrier (``MoeFrontTiles``); tile t holds compact rows
+# 32 t .. 32 t + 31, every router row is independent of the others, so tile t's idx / scores / shared are bit-identical to the 32-row front run on that tile.
+def tile_count(rows: int) -> int:
+    if rows < 1:
+        raise ValueError(f"rows {rows}")
+    return -(-rows // TOKENS)
+
+
+def tile_live_tokens(rows: int, t: int) -> int:
+    """``FrontOpts.live_tokens`` of tile ``t`` of a ``rows``-row round: the tile's live rows (32 for a full tile = fold off); a tile with no live row does not exist (``tile_count``)."""
+    n = tile_count(rows)
+    if not 0 <= t < n:
+        raise ValueError(f"tile {t} outside the {n} tiles of {rows} rows")
+    return min(TOKENS, rows - TOKENS * t)
+
+
+def block_kind_tiles(B: int, W: int) -> str:
+    """The routed-experts program of a round of any row count: ``k2a`` (<= 8 rows), ``stock`` / ``rg32`` (<= 32 rows: moe_compute, or the K-M row group under QWEN4_MOE32), ``rg32x<n>`` (n 32-row tiles, one weight copy)."""
+    rows = B * W
+    return "k2a" if rows <= STREAM_MAX_ROWS else "stock" if rows <= TOKENS else f"rg32x{tile_count(rows)}"
+
+
+def source_table_tiles(B: int, W: int, live_lane=None) -> list:
+    """``source_table`` over ``tile_count(B W)`` tiles: one 32-entry table per tile with TILE-LOCAL source rows (a padded row of tile t routes by the lowest live row of ITS tile: the front only sees its own 32 rows)."""
+    rows = B * W
+    if not (B >= 1 and W >= 1):
+        raise ValueError(f"B x W = {B} x {W}")
+    live = [True] * B if live_lane is None else [bool(v) for v in live_lane]
+    if len(live) != B:
+        raise ValueError(f"live_lane has {len(live)} entries for B = {B}")
+    out = []
+    for t in range(tile_count(rows)):
+        rs = [r for r in range(TOKENS * t, TOKENS * (t + 1)) if r < rows]
+        lows = [r - TOKENS * t for r in rs if live[r % B]]
+        lowest = lows[0] if lows else 0
+        out.append([(c if (TOKENS * t + c < rows and live[(TOKENS * t + c) % B]) else lowest) for c in range(TOKENS)])
+    return out
