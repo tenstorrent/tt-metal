@@ -67,9 +67,9 @@ Env:
                     flips only the packed copy.
   ND_INJECT_FAIL    1: report the ND_INJECT flip as a real failure, to exercise whatever consumes a failing run
 
-The didt runner runs the tier0 preset as its nd:stage step (tests/didt/runner_configs). The run ends with the
-"Chip map" / "ND report" / "ND summary" lines the other didt tests print, one check per program launch, so the
-runner attributes a failure to devices and cores the same way.
+The didt runner runs MM_DEST, MM_L1ACC and UNPACK_PACK as its nd:stage step (tests/didt/runner_configs). The run
+ends with the "Chip map" / "ND report" / "ND summary" lines the other didt tests print, one check per program
+launch, so the runner attributes a failure to devices and cores the same way.
 """
 
 import itertools

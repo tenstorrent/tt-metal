@@ -119,7 +119,11 @@ def test_weekly_steps_and_fallbacks():
     assert fb.env == {"TT_MM_THROTTLE_PERF": "5", "MATMUL_ITERS": "100"}
     stage = by_key["nd:stage"]
     assert stage.ids == ["tests/didt/nd_stage/test_nd_stage.py::test_nd_stage[blackhole-galaxy]"]
-    assert stage.env == {"ND_ARMS": "tier0", "ND_PROBE_SECONDS": "60", "ND_LAUNCHES": "12"}
+    assert stage.env == {
+        "ND_ARMS": "MM_DEST:quiet,MM_L1ACC:quiet,UNPACK_PACK:quiet",
+        "ND_PROBE_SECONDS": "60",
+        "ND_LAUNCHES": "12",
+    }
     # One launch must end well inside the dispatch timeout, or a healthy run reads as a hang
     assert float(stage.env["ND_PROBE_SECONDS"]) / int(stage.env["ND_LAUNCHES"]) <= c.hang_secs / 3
     mu = by_key["maxutil:all-devices"]
