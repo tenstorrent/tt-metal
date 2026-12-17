@@ -605,12 +605,18 @@ double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, d
     // at f < g_up). The door time in cycles is then non-increasing as f falls everywhere, not only on the grid:
     // rounding f to the nearest grid point applied the factor of g_dn to the channel time at f > g_dn, a saw of up to
     // +7 % in cycles at each half step as the clock fell (sub84 prep forced pcn 3 ibw 8 near: 17102 -> 16741 -> 16381
-    // -> 16020 -> 16993 cycles at 1.075 / 1.05 / 1.025 / 1.0 / 0.975 GHz)
+    // -> 16020 -> 16993 cycles at 1.075 / 1.05 / 1.025 / 1.0 / 0.975 GHz). HELD (coordinator, 2026-12-17): one of its
+    // moves measured slower (Galaxy tra_m32 prep pcn 1 -> pcn 2 1x2, +1.3 %, 290746): debug hook 1D_KGRID=1 opts in
+    // (A / B only); the default is the nearest grid point's factor, as before
+    const bool kgrid = debug::get_or("1D_KGRID", "") == "1";
     std::vector<std::pair<int, double>> slow_dn, slow_up;
     const double g_up = kresp_grid(f, true), chb_up = noc::ch_bclk(g_up);
     if (!lb) {
-        slow_dn = door_kresp(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner, kresp_grid(f, false));
-        slow_up = door_kresp(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner, g_up);
+        slow_dn = door_kresp(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner,
+                             kgrid ? kresp_grid(f, false) : kresp_clock(f));
+        if (kgrid) {
+            slow_up = door_kresp(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner, g_up);
+        }
     }
     const auto factor = [](const std::vector<std::pair<int, double>>& sl, int b) {
         double s = 1.0;
@@ -631,7 +637,10 @@ double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, d
         const auto row = [&](double cb) {
             return double(ibw) * (double(rb) / cb + double(rq) * req_occ(double(rb) / double(rq), cb));
         };
-        const double door = std::min(factor(slow_dn, b) * row(chb), factor(slow_up, b) * row(chb_up));
+        const double door =
+            kgrid ? std::min(factor(slow_dn, b) * row(chb), factor(slow_up, b) * row(chb_up))
+                  : factor(slow_dn, b) * double(ibw) *
+                        (double(rb) / chb + double(rq) * req_occ(double(rb) / double(rq), chb));
         const double v = door + act_b / chb + act_b / cfg.atbv() * req_occ(cfg.atbv(), chb);
         if (!any || v > ch) {
             ch = v;

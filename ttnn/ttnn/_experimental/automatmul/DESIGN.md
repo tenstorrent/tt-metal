@@ -10453,8 +10453,11 @@ F = the fast readers, S = the slowest, the busiest door's FIFO):
   channel time at f (increasing in f within a cell), capped by the door time of the grid point at or above f (feasible
   at f). At grid points it equals T(g), as before; between them it is non-decreasing in f, and at each grid point the
   two sides meet (s(g_dn) t(g) = T(g) <= T(g_up)), so the door time in cycles is non-increasing as the clock falls at
-  every clock.
-- Scan after (monof2.py, 105 1D-picked cases forced 1D, 23 clocks 1.35 ... 0.8 GHz in 25 MHz steps): 0 rises (before:
+  every clock. **HELD behind debug hook 1D_KGRID=1 (coordinator, 2026-12-17)**: of its moves Galaxy tra_m32 prep (pcn 1
+  -> pcn 2 1x2) measured 1.3 % slower (290746), and on the final base (15ebc79cb88, FIT2's sub-device margin) it also
+  moves glx sub86o prep (amm -> tt near, unmeasured); the default keeps the nearest grid point's factor, so the
+  door-bound strip configs still saw between the 0.1 GHz grid points (§4 PLN2-1).
+- Scan after (monof2.py, with 1D_KGRID=1, 105 1D-picked cases forced 1D, 23 clocks 1.35 ... 0.8 GHz in 25 MHz steps): 0 rises (before:
   36; the one listed at 1.25 GHz is the 3-decimal print). dtest.py (test_automatmul_door_clock's configs on QB2 and
   Galaxy, 25 MHz steps): 18 / 18 non-increasing (before: 14 rising). Test: `test_automatmul_door_clock.py` now steps
   25 MHz and adds `test_trb_inplace_cycles_nonincreasing` (trb_m32 in place: the planner's pick, pcn 1 ibw 32 tt, pcn 1
@@ -10507,6 +10510,13 @@ decides (held / landed: see the report). Accuracy (551): stamped -0.00744 / 0.06
 il_q27_inproj +0.026 / +0.011, glx sub84 -0.015, glx tra_m32 -0.008 closer), solved +0.00617 / 0.05576 -> +0.00612 /
 0.05584. krn audit fabric off 830 / 858 clean, on 830 / 857 clean, batched 192 clean both, coverage clean but the 12
 GCL refusals; determinism bit-identical (reps, fresh threads, fabric on, per-die); planning max 68 ms (cold).
+
+**Final merge (tcheda/automatmul 15ebc79cb88, incl. sparse_matmul and FIT2's hotfix), with 1D_KGRID held.** Clean merge.
+332 / 498 / fabric-on against 15ebc79cb88: **0 picks move**; prices: the trb in-place cells only (QB2 trb_m32 +0.11 %,
+trb_n2k +0.09 %, Galaxy +0.64 / +0.26 %; the grid round-up of il_starve's bound). 551 accuracy identical (stamped
+-0.0074 / 0.0645, solved +0.0062 / 0.0558). Determinism bit-identical (reps, fresh threads, fabric on). No pick moves, so
+every built program is the base's (audit as 15ebc79cb88). test_automatmul_door_clock: the door configs back on PLN's
+100 MHz grid points (they saw between them with the hook off), the trb test at 25 MHz steps (dtest.py: 0 rises).
 
 **PLN-4: the tile-read trb at ibw < 8 (zone stamps; not landed).** QB2 290745 (qb2-120-p03t06 d0; tree pln2_02c54d88e11,
 the stock tile reader forced by 1D_ILNOC1=0; pln2_zones.py = BLK2's zones without the output writer's; blk_cap.py
@@ -11563,8 +11573,8 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   channel share. The held slots (DOOR_RD per door, each held until its response's tail leaves) are priced by neither.
   Next data: per-door stamps of the coupled doors on C++-priced configurations (none on record).
 - **PLN-3: trb_m32's in-place 1D rose in AICLK cycles from 0.9 to 0.8 GHz (+7.4 %).** CLOSED (PLN2, §2.54): il_starve's
-  queue capacity at the served rate and its feasibility bound over a 25 MHz grid; with it door_kresp's factor between
-  its grid points (the same saw at every half step). 0 rises over 105 1D cases x 23 clocks.
+  queue capacity at the served rate and its feasibility bound over a 25 MHz grid. The strip doors' saw between grid
+  points found with it: PLN2-1 (held).
 - **PLN-4: the tile-read trb at ibw < 8 (open; FIT-2, §2.46; zones PLN2 §2.54).** Priced 41.11 / 42.79 us (QB2 pcn 14 /
   pcn 3, ibw 4), measured 50.0 / 50.8 (290745). The stamps: the in0 window (nslot0 = 2, as priced) gates the blocks in
   groups; inside a group the blocks alternate door columns and overlap; the rows are served nearest-first per door (a
@@ -11575,6 +11585,11 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   the device runs near / amm 0.5-1.8 % faster (§2.50, 289411 / 289412). The sub-device rectangle concentrates the doors'
   responses (NAT-4's converging links) in a way the stationary pair model with competitors at their channel share
   over-weights. Next: per-door stamps on the sub-device (HRV2's sub-device run 289344 has the cells).
+- **PLN2-1: the 1D strip door factor saws between kresp_clock's 0.1 GHz grid points (open; fix held).** Up to +7 % in
+  cycles at each half step as the clock falls (§2.54). The fix (1D_KGRID=1: the grid point below's factor, capped by the
+  grid point above's door time) is monotone at every clock but moves Galaxy tra_m32 prep to pcn 2 1x2, 1.3 % slower on
+  290746 (the coupled near layout's door factor is light there, PLN-5's side), and glx sub86o prep (unmeasured). Land it
+  with PLN-5's coupled-door fix, re-measuring both.
 - **PLN-2: the fused bias read itself was unpriced in 2D / 1D / GATHER.** CLOSED (PLN2, §2.54): priced from its data
   movement in all three; hidden behind the last block on every suite cell (no price moves).
 - **PF-1: 2D fp32 ibw 4, the absolute time and the prefetch loss (open; not release-blocking: the pick side is

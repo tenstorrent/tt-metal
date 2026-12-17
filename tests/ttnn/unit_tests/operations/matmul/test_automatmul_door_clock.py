@@ -24,7 +24,8 @@ from models.common.utility_functions import is_blackhole
 pytestmark = pytest.mark.skipif(not is_blackhole(), reason="automatmul targets Blackhole")
 
 amm = ttnn.experimental.automatmul
-CLOCKS = list(range(1350, 799, -25))
+CLOCKS = [1350, 1200, 1000, 900, 800]
+CLOCKS_FINE = list(range(1350, 799, -25))
 
 
 @pytest.mark.parametrize("M, K, N", [(64, 4096, 4096), (128, 4096, 4096), (64, 2048, 4096)])
@@ -68,12 +69,12 @@ def test_trb_inplace_cycles_nonincreasing(device, monkeypatch, forced):
     w = amm._raw_weight(t, "HiFi2", True)
     cyc = []
     try:
-        for mhz in CLOCKS:
+        for mhz in CLOCKS_FINE:
             amm.set_clock(device, mhz)
             p, _ = w.plan(32, force="1D")
             assert p.mode == "1D"
             cyc.append(p.t_us * mhz)
     finally:
         amm.set_clock(device, None)
-    for hi, lo, a, b in zip(CLOCKS, CLOCKS[1:], cyc, cyc[1:]):
+    for hi, lo, a, b in zip(CLOCKS_FINE, CLOCKS_FINE[1:], cyc, cyc[1:]):
         assert b <= a * (1 + 1e-9), f"{hi} -> {lo} MHz: {a:.0f} -> {b:.0f} cycles (all: {[round(c) for c in cyc]})"
