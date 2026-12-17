@@ -1504,16 +1504,12 @@ KernelBuildOnce jit_build_kernel_once(
 }
 
 namespace {
-// The queue of kernel_build_job.hpp: one entry per kernel hash claimed since the build cache was last cleared. It
-// owns no thread, registers nothing for process exit and is never destroyed.
+// The queue of kernel_build_job.hpp: the jobs listed since the last stage took them, one per kernel hash, and the
+// counts of all stages. It owns no thread, registers nothing for process exit and is never destroyed.
 struct QueuedBuilds {
-    struct Entry {
-        QueuedBuildState state = QueuedBuildState::NotListed;
-        std::shared_ptr<const KernelBuildJob> job;  // while Listed, once handed over
-    };
     std::mutex mutex;  // guards everything below
-    std::unordered_map<size_t, Entry> entries;
-    std::vector<size_t> listed;  // the hashes that have a job, in the order they were listed
+    std::unordered_map<size_t, std::shared_ptr<const KernelBuildJob>> listed;
+    std::vector<size_t> order;  // the listed hashes, in the order they were listed
     QueuedBuildsResult total;
 };
 
@@ -1541,25 +1537,20 @@ std::string first_error_line(std::string_view what) {
     return first == std::string_view::npos ? std::string("no message") : line_at(first);
 }
 
-// Records the end of a build. `stage` is the result of the stage that ran it.
-void end_build(
-    QueuedBuildsResult& stage,
-    size_t kernel_hash,
-    const std::string& kernel_name,
-    QueuedBuildState state,
-    bool built_here,
-    const std::string& error) noexcept {
+// Counts the end of a build. `stage` is the result of the stage that ran it.
+void count_end(
+    QueuedBuildsResult& stage, const std::string& kernel_name, QueuedBuildEnd end, const std::string& error) noexcept {
     auto& queue = queued_builds();
     const std::lock_guard<std::mutex> lock(queue.mutex);
-    queue.entries[kernel_hash] = {.state = state, .job = nullptr};
     for (QueuedBuildsResult* result : {&stage, &queue.total}) {
-        switch (state) {
-            case QueuedBuildState::Built: (built_here ? result->built : result->present)++; break;
-            case QueuedBuildState::Failed:
+        switch (end) {
+            case QueuedBuildEnd::Built: result->built++; break;
+            case QueuedBuildEnd::Present: result->present++; break;
+            case QueuedBuildEnd::Failed:
                 result->failed++;
                 result->failures.push_back(kernel_name + ": " + error);
                 break;
-            default: result->dropped++; break;
+            case QueuedBuildEnd::Dropped: result->dropped++; break;
         }
     }
 }
@@ -1570,14 +1561,13 @@ bool inputs_present(const KernelBuildJob& job) {
     return job.source.source_type_ != KernelSource::FILE_PATH || fs::exists(job.source.path_, ec);
 }
 
-// One job of the local stage. Nothing leaves it: whatever happens, the job's end is recorded.
+// One job of the local stage. Nothing leaves it: whatever happens, the job's end is counted.
 void run_queued_build(const KernelBuildJob& job, QueuedBuildsResult& stage, std::mutex& stage_mutex) noexcept {
-    QueuedBuildState state = QueuedBuildState::Failed;
-    bool built_here = false;
+    QueuedBuildEnd end = QueuedBuildEnd::Failed;
     std::string error = "unknown error";
     try {
         if (!inputs_present(job)) {
-            state = QueuedBuildState::Dropped;
+            end = QueuedBuildEnd::Dropped;
         } else {
             // No wait when another thread is building this kernel: that build's result is the one in use.
             switch (jit_build_kernel_once(
@@ -1587,12 +1577,9 @@ void run_queued_build(const KernelBuildJob& job, QueuedBuildsResult& stage, std:
                 job.options,
                 [&] { build_kernel(job.env->build_env, *job.settings, job.source, job.plan); },
                 /*no_wait=*/true)) {
-                case KernelBuildOnce::BuiltByCaller:
-                    state = QueuedBuildState::Built;
-                    built_here = true;
-                    break;
-                case KernelBuildOnce::AlreadyBuilt: state = QueuedBuildState::Built; break;
-                case KernelBuildOnce::InProgress: state = QueuedBuildState::Dropped; break;
+                case KernelBuildOnce::BuiltByCaller: end = QueuedBuildEnd::Built; break;
+                case KernelBuildOnce::AlreadyBuilt: end = QueuedBuildEnd::Present; break;
+                case KernelBuildOnce::InProgress: end = QueuedBuildEnd::Dropped; break;
             }
         }
     } catch (const std::exception& e) {
@@ -1600,7 +1587,7 @@ void run_queued_build(const KernelBuildJob& job, QueuedBuildsResult& stage, std:
     } catch (...) {
         error = "an exception that is not a std::exception";
     }
-    if (state == QueuedBuildState::Failed) {
+    if (end == QueuedBuildEnd::Failed) {
         try {
             log_warning(
                 tt::LogBuildKernels, "A kernel build queued by a dry run failed: {}: {}", job.kernel_name, error);
@@ -1608,70 +1595,37 @@ void run_queued_build(const KernelBuildJob& job, QueuedBuildsResult& stage, std:
         }
     }
     const std::lock_guard<std::mutex> lock(stage_mutex);
-    end_build(stage, job.kernel_hash, job.kernel_name, state, built_here, error);
+    count_end(stage, job.kernel_name, end, error);
+}
+
+std::vector<std::shared_ptr<const KernelBuildJob>> take_listed() {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    std::vector<std::shared_ptr<const KernelBuildJob>> jobs;
+    jobs.reserve(queue.order.size());
+    for (const size_t hash : queue.order) {
+        jobs.push_back(std::move(queue.listed.at(hash)));
+    }
+    queue.listed.clear();
+    queue.order.clear();
+    return jobs;
 }
 }  // namespace
 
-bool claim_kernel_build(size_t kernel_hash) {
+bool kernel_build_listed(size_t kernel_hash) {
     auto& queue = queued_builds();
     const std::lock_guard<std::mutex> lock(queue.mutex);
-    auto& entry = queue.entries[kernel_hash];
-    switch (entry.state) {
-        case QueuedBuildState::Listed:
-        case QueuedBuildState::Building:
-        case QueuedBuildState::Built: return false;
-        case QueuedBuildState::NotListed:
-        case QueuedBuildState::Failed:
-        case QueuedBuildState::Dropped: break;
-    }
-    entry.state = QueuedBuildState::Listed;
-    return true;
+    return queue.listed.contains(kernel_hash);
 }
 
 void list_kernel_build(KernelBuildJob job) {
     auto shared = std::make_shared<const KernelBuildJob>(std::move(job));
     auto& queue = queued_builds();
     const std::lock_guard<std::mutex> lock(queue.mutex);
-    auto& entry = queue.entries[shared->kernel_hash];
-    TT_ASSERT(entry.state == QueuedBuildState::Listed && !entry.job, "A kernel build is listed for a claimed hash");
-    queue.listed.push_back(shared->kernel_hash);
-    entry.job = std::move(shared);
-}
-
-void unclaim_kernel_build(size_t kernel_hash) {
-    auto& queue = queued_builds();
-    const std::lock_guard<std::mutex> lock(queue.mutex);
-    if (auto it = queue.entries.find(kernel_hash);
-        it != queue.entries.end() && it->second.state == QueuedBuildState::Listed && !it->second.job) {
-        queue.entries.erase(it);
+    if (queue.listed.try_emplace(shared->kernel_hash, shared).second) {
+        queue.order.push_back(shared->kernel_hash);
     }
 }
-
-QueuedBuildState queued_build_state(size_t kernel_hash) {
-    auto& queue = queued_builds();
-    const std::lock_guard<std::mutex> lock(queue.mutex);
-    const auto it = queue.entries.find(kernel_hash);
-    return it == queue.entries.end() ? QueuedBuildState::NotListed : it->second.state;
-}
-
-namespace {
-std::vector<std::shared_ptr<const KernelBuildJob>> take_listed() {
-    auto& queue = queued_builds();
-    const std::lock_guard<std::mutex> lock(queue.mutex);
-    std::vector<std::shared_ptr<const KernelBuildJob>> jobs;
-    jobs.reserve(queue.listed.size());
-    for (const size_t hash : queue.listed) {
-        auto& entry = queue.entries[hash];
-        // A hash claimed again after its job was taken has no job yet; its listing follows.
-        if (entry.state == QueuedBuildState::Listed && entry.job) {
-            entry.state = QueuedBuildState::Building;
-            jobs.push_back(std::move(entry.job));
-        }
-    }
-    queue.listed.clear();
-    return jobs;
-}
-}  // namespace
 
 std::vector<KernelBuildJob> take_listed_kernel_builds() {
     std::vector<KernelBuildJob> jobs;
@@ -1681,11 +1635,9 @@ std::vector<KernelBuildJob> take_listed_kernel_builds() {
     return jobs;
 }
 
-void end_kernel_build(const KernelBuildJob& job, QueuedBuildState state, const std::string& error, bool built_here) {
-    TT_ASSERT(
-        state == QueuedBuildState::Built || state == QueuedBuildState::Failed || state == QueuedBuildState::Dropped);
+void end_kernel_build(const KernelBuildJob& job, QueuedBuildEnd end, const std::string& error) {
     QueuedBuildsResult stage;
-    end_build(stage, job.kernel_hash, job.kernel_name, state, built_here, first_error_line(error));
+    count_end(stage, job.kernel_name, end, first_error_line(error));
 }
 
 QueuedBuildsResult build_queued_kernels(bool drop_listed) {
@@ -1695,7 +1647,7 @@ QueuedBuildsResult build_queued_kernels(bool drop_listed) {
         const auto jobs = take_listed();
         if (drop_listed) {
             for (const auto& job : jobs) {
-                end_build(stage, job->kernel_hash, job->kernel_name, QueuedBuildState::Dropped, false, {});
+                count_end(stage, job->kernel_name, QueuedBuildEnd::Dropped, {});
             }
             return stage;
         }
@@ -1745,19 +1697,11 @@ QueuedBuildsResult queued_builds_result() {
 size_t queued_builds_listed() {
     auto& queue = queued_builds();
     const std::lock_guard<std::mutex> lock(queue.mutex);
-    return queue.listed.size();
+    return queue.order.size();
 }
 
 void jit_build_cache_clear() {
     JitBuildCache::inst().clear();
-    {
-        // What the queue built can be built again; a listed job is still wanted, and a running one ends by itself.
-        auto& queue = queued_builds();
-        const std::lock_guard<std::mutex> lock(queue.mutex);
-        std::erase_if(queue.entries, [](const auto& entry) {
-            return entry.second.state != QueuedBuildState::Listed && entry.second.state != QueuedBuildState::Building;
-        });
-    }
     jit_build::clear_file_hash_cache();
 }
 
