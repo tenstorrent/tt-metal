@@ -34,13 +34,11 @@ metal2::ProgramRunArgs tensor_run_args(const Tensor& input, const Tensor& output
     return run_args;
 }
 
-// The split of the input's blocks over the cores, which the program
-// (create_program_artifacts) and its run args (interleaved_run_args) share so
-// the two cannot disagree. A block is a row of input tiles for tiled input and
-// one input row (stick) for row-major input. The cores in core_group_1 each
-// take work_per_core_group_1 blocks, the others work_per_core_group_2, one
-// fewer. split_work_to_cores numbers the cores down each column, core_group_1
-// first, so the first num_cores_group_1 cores in that order are core_group_1.
+// The split of the input's blocks over the cores, used by both the program and
+// its run args. A block is one row of tiles for tiled input and one row of
+// elements for row-major input. Counting cores down each column, the first
+// num_cores_group_1 take work_per_core_group_1 blocks each, and the rest take
+// one fewer.
 struct InterleavedWorkSplit {
     std::uint32_t pages_per_block = 1;
     std::uint32_t num_cores = 0;
@@ -63,7 +61,7 @@ InterleavedWorkSplit interleaved_work_split(const Tensor& input, const CoreCoord
     return InterleavedWorkSplit{
         .pages_per_block = pages_per_block,
         .num_cores = num_cores,
-        .num_cores_group_1 = static_cast<std::uint32_t>(core_group_1.num_cores()),
+        .num_cores_group_1 = core_group_1.num_cores(),
         .all_cores = all_cores,
         .work_per_core_group_1 = work_per_core_group_1,
         .work_per_core_group_2 = work_per_core_group_2,
