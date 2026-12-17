@@ -328,6 +328,8 @@ public:
     // The returned owner must remain alive while commands referencing the binary addresses may execute.
     std::shared_ptr<MeshBuffer> prepare_for_command_list(MeshCommandQueue& mesh_cq);
     const std::unordered_set<SubDeviceId>& determine_sub_device_ids(MeshDevice* mesh_device);
+    // Refuses a workload that is not on exactly one sub-device, saying what puts it on each.
+    void check_single_sub_device(MeshDevice* mesh_device);
     bool runs_on_noc_multicast_only_cores();
     uint32_t max_program_kernels_size() const {
         return finalized_metadata_.has_value() ? finalized_metadata_->max_program_kernels_sizeB : 0;
