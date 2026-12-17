@@ -1369,7 +1369,7 @@ protected:
                         port.peer_asic,
                         slot_base[i] + 1,
                         exit,
-                        1u << control_plane.routing_direction_to_eth_direction(port.direction),
+                        Routing2DCodec::action_bit(control_plane.routing_direction_to_eth_direction(port.direction)),
                         [this, from, exit, plane = port.plane](
                             Program& program, const CoreCoord& core, std::vector<uint32_t>& args) {
                             append_fabric_connection_rt_args(*mesh_, from, exit, plane, program, core, args);
@@ -1537,7 +1537,8 @@ private:
                 .mesh = *port.node.mesh_id,
                 .chip = port.node.chip_id,
                 .plane = port.plane,
-                .action = 1u << control_plane.routing_direction_to_eth_direction(port.direction)});
+                .action =
+                    Routing2DCodec::action_bit(control_plane.routing_direction_to_eth_direction(port.direction))});
             ASSERT_EQ(get_inter_domain_control(port).state, InterDomainState::DRAIN);
         }
 

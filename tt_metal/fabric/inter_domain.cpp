@@ -201,8 +201,8 @@ const FabricContext& inter_domain_fabric(const tt::tt_metal::distributed::MeshDe
 
 tt_cxy_pair handler_core(const FabricContext& fabric, const InterDomainRequestHandler& handler) {
     TT_FATAL(
-        handler.gate_addr % 16 == 0,
-        "inter-domain: request handler on {} core {}: gate address {:#x} is not 16-byte aligned",
+        handler.gate_addr != 0 && handler.gate_addr % 16 == 0,
+        "inter-domain: request handler on {} core {}: gate address {:#x} is zero or not 16-byte aligned",
         handler.node,
         handler.virtual_core.str(),
         handler.gate_addr);
@@ -412,23 +412,23 @@ void allow_inter_domain_requests(
     const auto& fabric = inter_domain_fabric(mesh_device);
 
     // Every gate is read and given an entry before any is written.
-    struct Pick {
-        size_t entry;
-        bool holds_domain;
-        bool open;
+    struct Write {
+        const InterDomainRequestHandler* handler;
+        size_t offset;
+        uint32_t value;
     };
-    std::vector<Pick> picks;  // each handler's entry: the one holding the domain, else the first free one
+    std::vector<Write> writes;  // in order; none for a handler already open toward the domain
     for (const auto& handler : handlers) {
         const auto gate = read_gate(fabric, handler);
-        std::optional<Pick> pick;
+        std::optional<size_t> pick;  // the entry holding the domain, else the first free one
         for (size_t i = 0; i < INTER_DOMAIN_GATE_ENTRIES && !pick; ++i) {
             if (gate.entries[i].domain_id == peer_domain_id) {
-                pick = Pick{i, true, gate.entries[i].open != 0};
+                pick = i;
             }
         }
         for (size_t i = 0; i < INTER_DOMAIN_GATE_ENTRIES && !pick; ++i) {
             if (gate.entries[i].open == 0) {
-                pick = Pick{i, false, false};
+                pick = i;
             }
         }
         TT_FATAL(
@@ -438,21 +438,17 @@ void allow_inter_domain_requests(
             handler.virtual_core.str(),
             peer_domain_id,
             INTER_DOMAIN_GATE_ENTRIES);
-        picks.push_back(*pick);
+        const auto& entry = gate.entries[*pick];
+        if (entry.domain_id != peer_domain_id) {
+            writes.push_back(
+                {&handler, gate_entry_offset(*pick, offsetof(InterDomainRequestGateEntry, domain_id)), peer_domain_id});
+        }
+        if (entry.open == 0) {
+            writes.push_back({&handler, gate_entry_offset(*pick, offsetof(InterDomainRequestGateEntry, open)), 1});
+        }
     }
-    for (size_t k = 0; k < handlers.size(); ++k) {
-        if (picks[k].open) {
-            continue;
-        }
-        if (!picks[k].holds_domain) {
-            write_gate_word(
-                fabric,
-                handlers[k],
-                gate_entry_offset(picks[k].entry, offsetof(InterDomainRequestGateEntry, domain_id)),
-                peer_domain_id);
-        }
-        write_gate_word(
-            fabric, handlers[k], gate_entry_offset(picks[k].entry, offsetof(InterDomainRequestGateEntry, open)), 1);
+    for (const auto& write : writes) {
+        write_gate_word(fabric, *write.handler, write.offset, write.value);
     }
 }
 

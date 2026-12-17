@@ -1185,7 +1185,8 @@ inline constexpr std::uint32_t INTER_DOMAIN_GATE_ENTRIES = 6;
 struct InterDomainRequestGateEntry {
     std::uint32_t domain_id;
     // Nonzero: the handler accepts a request toward `domain_id`. 0: it rejects it, and the entry is free. The host
-    // stores `domain_id` before a nonzero `open`.
+    // stores `domain_id` before a nonzero `open`; a handler invalidates its L1 cache, then reads `open` before
+    // `domain_id`.
     std::uint32_t open;
 };
 struct InterDomainRequestGate {
