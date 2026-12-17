@@ -9942,6 +9942,17 @@ the coupled near layout is priced heavier than the device runs it (the old near 
 draws, and the device prefers them), the known gap of the sub-device door model (§2.46 "Still open: sub84", HRV2's
 sub-device work); not a release blocker (each stays 0.92-0.93 of tt), recorded §4 PLN-5. PCC 0.999963-0.999965 every arm.
 
+**Merged with tcheda/automatmul 435b97704d4 (W32B's strips chain, PLN2, 2026-12-17).** No conflict (cost2d.cpp: PLN's bias
+split and W32B's I1CONC / RA0 / RAPCM touch different functions; _debug.py KNOWN: PLN drops KRESP, W32B adds 2D_RAPCM /
+2D_I1CONC / 2D_RA0). Offline gates on the merged tree against 435b97704d4 (`scratchpad/pln2/h`, `scratchpad/pln2/krnf`):
+332 runs 9 prices / 3 picks, 498 per-die 11 / 7, fabric on 9 / 3 (glx sub86o, qb2 il_q27_inproj ibw 16 -> 8, qb2 sub86o),
+all 1D; every 1D signature (pick and price as hex floats) equals PLN's own pre-merge run and every 2D / BANDS / native
+signature equals 435b97704d4's: the merge adds no interaction. Accuracy (551, FIT's AMM_FIXF pin, W32B's per-record in1
+sender pin): stamped -0.0094 / 0.0647 -> -0.0092 / 0.0646, solved +0.0043 / 0.0557 -> +0.0045 / 0.0557 (the 8 samples PLN
+listed). krn audit (W32B's krnf tool): fabric off 830 / 858 programs clean, on 830 / 857, batched 192 clean both, coverage
+clean but the 12 known GCL refusals. Determinism: 332 x 3 reps, fresh threads, 498 x 2, fabric on x 2: bit-identical.
+Planning (one thread, cold) max 85.5 ms (glx q27_qkvg_p128 prep; 435b97704d4 102.3 ms on the same run).
+
 **Code.** cost1d_kresp.cpp rewritten (PyRandom, the draws, pf_solve and the rr form gone); cost1d.hpp KRESP_SAMPLES /
 KRESP_PASSES removed; noc.cpp door_hol_frac(k) exact, portfair / portfair_finish removed; cost1d.cpp door_fluid;
 cost_bands_sim.cpp and cost2d.cpp the bias split; _debug.py hook KRESP removed. No kernel changed.
