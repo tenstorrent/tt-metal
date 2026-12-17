@@ -165,7 +165,8 @@ AUTO_CASES = [
     pytest.param((2, 1, 1376, 256), "bf16", "l1", 64, "bfp8", "dram", False, "bf16", "l1", id="L11g-2xq1376-to64-150136"),
     pytest.param((2, 1, 1376, 256), "bf16", "l1", 128, "bfp8", "dram", False, "bf16", "l1", id="L11h-2xq1376-to128-110294"),
     # K = 10000 contraction over the BEV grid; in1 bf16 in L1. M <= 32 (assumed 32).
-    pytest.param((1, 1, 32, Q), "bf16", "l1", 512, "bf16", "l1", False, "bf16", "dram", id="L12-k10000-587205"),
+    # The 10000x512 bf16 weight is 10.26 MB of L1, more than the emulator's two ~3.9 MB banks hold.
+    pytest.param((1, 1, 32, Q), "bf16", "l1", 512, "bf16", "l1", False, "bf16", "dram", id="L12-k10000-587205", marks=pytest.mark.blackhole_scale),
     pytest.param((1, 1, 32, 256), "bf16", "dram", 256, "bfp8", "dram", True, "bf16", "dram", id="L13-256to256-small-m-993269"),
     pytest.param((1, 1, 32, 256), "bf16", "dram", 32, "bfp8", "dram", True, "bf16", "dram", id="L14-256to32-small-m-993269"),
     pytest.param((1, 1, 32, 256), "bf16", "l1", 512, "bfp8", "dram", False, "bf16", "l1", id="L15-256to512-144483"),
