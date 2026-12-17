@@ -5,11 +5,13 @@
 #pragma once
 
 // Quasar 2.0 LLK unpack A: same names and signatures as Blackhole's experimental/2_0/llk_unpack_A.h. One operand to
-// SrcA (Unp0, fixed buffer-descriptor id) with llk_unpack_A*, or straight to Dest with llk_unpack_A_to_dest*.
+// SrcA (Unp0, fixed buffer-descriptor id) or with a broadcast to SrcB (Unp1) with llk_unpack_A*, or straight to Dest
+// with llk_unpack_A_to_dest*.
 
 #include <cstdint>
 
 #include "experimental/2_0/llk_hw_configure.h"
+#include "llk_unpack_unary_broadcast_operands.h"
 #include "llk_unpack_unary_operand.h"
 #include "llk_unpack_unary_operand_to_dest.h"
 
@@ -36,6 +38,10 @@ __attribute__((noinline)) void llk_unpack_A_init(
     LLK_ASSERT(
         transpose_of_faces == 0 && within_face_16x16_transpose == 0, "Quasar 2.0 llk_unpack_A_init: no transpose");
     if constexpr (BType != BroadcastType::NONE) {
+        static_assert(
+            ckernel::experimental::llk_fpu_operand_format<DESC.format, is_fp32_dest_acc_en>(),
+            "unary broadcast (Quasar 2.0): unsupported operand format (Float16_b / Float32 / MxFp8R / MxFp8P / "
+            "MxInt8).");
         static_assert(
             DESC.shape.face_r_dim == ckernel::MAX_FACE_R_DIM &&
                 DESC.shape.num_faces_r_dim == ckernel::MAX_NUM_FACES_R_DIM &&
