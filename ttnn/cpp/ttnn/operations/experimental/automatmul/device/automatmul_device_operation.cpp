@@ -238,6 +238,9 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
                            uint64_t(k.bl1)}) {
             combine(h, v);
         }
+        if (k.natw) {  // R2D: only when set, so every other program's hash stays as it was
+            combine(h, 0x6e617477ULL);
+        }
     }
     for (uint64_t v : {uint64_t(L.cb_room.value_or(0)), uint64_t(L.cb_room.has_value()), uint64_t(L.epi.odt),
                        uint64_t(L.epi.idt), uint64_t(L.epi.bias), uint64_t(L.epi.bdt), uint64_t(L.arg_tables),

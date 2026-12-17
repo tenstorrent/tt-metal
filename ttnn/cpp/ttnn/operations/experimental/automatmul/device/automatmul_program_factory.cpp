@@ -256,7 +256,7 @@ NativeCachedProgram native_create(
     argtab::refuse_in_capture(a.device(), "a new program");
     const auto addr = io_addresses(tensor_args, output);
     auto [pd, io_slots] = native_descriptor(L, tensor_args, output);
-    guard::check_program(pd, *L.weight);  // GRD: K5 / K6 / K7 before launch on every die (DESIGN.md §1.2 K6, 2.48)
+    guard::check_program(pd, *L.weight);  // GRD: K5 / K6 / K7 before launch on every die (DESIGN.md §1.2 K6, 2.50)
     // KRN: DRAM doors, the response-VC lock and the posted writes' fence before launch (DESIGN.md 2.41); a program is
     // built once per call signature, so the check never runs on a cached call
     // FAB (DESIGN.md 2.41 item 4): the real fabric bit (under it the routers' acked NoC1 DRAM writes count: every NoC1

@@ -100,7 +100,7 @@ struct WeightLayout {
     // sub-device view keeps it whole: ILNOC1's row-sharing bank pair (mode1d_program.cpp) is the die's, not the
     // rectangle's
     std::array<int32_t, 8> bank_row{-1, -1, -1, -1, -1, -1, -1, -1};
-    // HRV2 (DESIGN.md 2.48): the NoC0 column of each logical column x every plan is priced and placed on (a logical
+    // HRV2 (DESIGN.md 2.50): the NoC0 column of each logical column x every plan is priced and placed on (a logical
     // core (x, y) at (phys_x[x], y + 2)): the column model hw::model_columns, the same on every die (planning does not
     // depend on the harvest). Empty (an offline record): cost::phys_columns' anchor rule. A sub-device view carries its
     // rectangle's columns.

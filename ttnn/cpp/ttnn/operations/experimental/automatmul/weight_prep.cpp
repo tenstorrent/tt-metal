@@ -174,7 +174,7 @@ std::vector<float> pair_columns(const std::vector<float>& g, const std::vector<f
 }
 
 // HRV: the true physical NoC0 column of each logical column of the mesh's device at `coord`, from tt-metal's
-// harvest-aware hop distances. HRV2 (DESIGN.md 2.48): no plan, price, placement or key reads it; the K5 / K6 / K7 guard
+// harvest-aware hop distances. HRV2 (DESIGN.md 2.50): no plan, price, placement or key reads it; the K5 / K6 / K7 guard
 // (a hang-safety check, per die like the DRAM door tables) checks every die's columns, and it is a diagnostic
 // (WeightLayout::die_phys_x). The rule: NoC0 runs east on Blackhole's 17-column torus, so the hops from logical (0, 0)
 // to (x, 0) are (phys(x) - phys(0)) mod 17. Tensix columns are 1-7 and 10-16 (0 and 9: DRAM, 8: L2CPU / ARC), so the
@@ -249,7 +249,7 @@ void probe_geometry(distributed::MeshDevice* device, prim::WeightLayout& w) {
             w.co[{x, y}] = {uint32_t(v.x), uint32_t(v.y), uint32_t(v.x), uint32_t(v.y)};
         }
     }
-    // HRV2 (DESIGN.md 2.48): planning does not depend on the die's harvest. The planner prices and places on the column
+    // HRV2 (DESIGN.md 2.50): planning does not depend on the die's harvest. The planner prices and places on the column
     // model (hw::model_columns), the same on every die; the readers' rows are tt-metal's (the die's DRAM view), their
     // columns fixed: a west bank's (tt-metal anchor x 0) from x 0, an east bank's from hw::model_east_anchor (7), east of
     // the DRAM column on every die. The dies' own columns are probed for the broadcast guard and as a diagnostic.

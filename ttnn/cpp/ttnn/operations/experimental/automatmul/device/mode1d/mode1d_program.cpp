@@ -438,7 +438,7 @@ Mode1DProgram build_1d_program(
     if (il && (!w.trb || trb8) && w.batch == 1 && debug::get_or("1D_ILNOC1", "1") != "0") {
         std::map<uint32_t, uint32_t> row_of;
         if (std::all_of(w.bank_row.begin(), w.bank_row.end(), [](int32_t r) { return r >= 0; })) {
-            // HRV2 (DESIGN.md 2.48): the die's bank rows, also on a sub-device view (whose readers are the
+            // HRV2 (DESIGN.md 2.50): the die's bank rows, also on a sub-device view (whose readers are the
             // rectangle's only): the row-11 pair's crossing links are the die's whatever cores read them
             for (uint32_t b = 0; b < w.bank_row.size(); ++b) {
                 row_of[b] = uint32_t(w.bank_row[b]);

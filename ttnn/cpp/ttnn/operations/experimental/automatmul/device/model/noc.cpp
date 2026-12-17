@@ -1270,6 +1270,9 @@ std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, doub
 
 // Debug hook WRDOOR (_debug.py): "1" prices the DRAM write door by the probe form WR_DOOR_PKT + WR_DOOR_FLIT x flits
 // (PWR, A / B only); default (unset) N14's 45.8 cycles per 2 KB page. DESIGN §2.33 round 16 and the DBK2 note.
+// PIN-1 (noc.hpp at_clock_us): debug hook PIN1=1 scales the µs latencies and floors with the clock
+bool pin1_enabled() { return debug::get_or("PIN1", "") == "1"; }
+
 bool wr_door_legacy() { return debug::get_or("WRDOOR", "") != "1"; }  // PWR held: N14 unless WRDOOR=1
 // AICLK cycles a DRAM door takes to ingest one write packet (one page). Mechanism: a door ingests slower than a link
 // passes a page (33 flit cycles), so the writes' paths back up behind it (DESIGN §2.18 CLK G33, N14).

@@ -978,7 +978,7 @@ def test_io_batched_dram_sharded_io(device, B, M, K, N):
 
 
 def test_io_die_columns(device):
-    """HRV2 (DESIGN.md 2.48): planning does not depend on the die's harvest. A weight wrapped on a live die is planned on
+    """HRV2 (DESIGN.md 2.50): planning does not depend on the die's harvest. A weight wrapped on a live die is planned on
     the column model (WeightLayout.phys_x: Tensix columns 1-6, 10, 11, ..., the same on every die), its east banks'
     readers start at column 7 (east of the DRAM column on every die) and their rows are tt-metal's anchors'. The die's
     own columns (die_phys_x[0], from tt-metal's harvest-aware NoC hop distances; the broadcast guard's) are one per
