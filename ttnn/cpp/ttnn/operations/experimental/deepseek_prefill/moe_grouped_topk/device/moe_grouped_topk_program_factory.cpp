@@ -204,6 +204,16 @@ tt::tt_metal::ProgramDescriptor MoeGroupedTopkDeviceOperation::ProgramFactory::c
     Buffer* padding_runtime_buffer =
         tensor_args.padding_config.has_value() ? tensor_args.padding_config->buffer() : nullptr;
 
+    // Optional label rows, applied by the writer.
+    const bool relabel = tensor_args.expert_labels.has_value();
+    auto cb_expert_labels = tt::CBIndex::c_24;
+    auto* labels_buffer = relabel ? tensor_args.expert_labels->buffer() : indices_buffer;
+    TT_FATAL(labels_buffer != nullptr, "expert labels buffer must be allocated on device");
+    const auto labels_page_size = static_cast<uint32_t>(labels_buffer->aligned_page_size());
+    if (relabel) {
+        add_cb(cb_expert_labels, labels_page_size, operation_attributes.label_slices, tt::DataFormat::UInt32);
+    }
+
     KernelDescriptor::NamedCompileTimeArgs reader_named_compile_time_args = {
         {"cb_in_scores", cb_in_scores},
         {"cb_in_bias", cb_in_bias},
@@ -326,6 +336,11 @@ tt::tt_metal::ProgramDescriptor MoeGroupedTopkDeviceOperation::ProgramFactory::c
         {"remainder_tokens_per_tile", remainder_tokens_per_tile},
         {"n_activated_expert_tiles", n_activated_expert_tiles},
         {"cb_padding_config", cb_padding_config},
+        {"relabel", static_cast<uint32_t>(relabel)},
+        {"cb_expert_labels", cb_expert_labels},
+        {"label_slices", operation_attributes.label_slices},
+        {"labels_page_size", labels_page_size},
+        {"sentinel", operation_attributes.sentinel},
     };
 
     std::vector<uint32_t> writer_compile_time_args = {};
@@ -333,6 +348,7 @@ tt::tt_metal::ProgramDescriptor MoeGroupedTopkDeviceOperation::ProgramFactory::c
     tt::tt_metal::TensorAccessorArgs(indices_buffer).append_to(writer_compile_time_args);
     tt::tt_metal::TensorAccessorArgs(padding_config_buffer).append_to(writer_compile_time_args);
     tt::tt_metal::TensorAccessorArgs(biased_buffer).append_to(writer_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(labels_buffer).append_to(writer_compile_time_args);
 
     KernelDescriptor reader_kernel_desc;
     reader_kernel_desc.kernel_source =
@@ -372,6 +388,9 @@ tt::tt_metal::ProgramDescriptor MoeGroupedTopkDeviceOperation::ProgramFactory::c
     writer_kernel_desc.compile_time_args = std::move(writer_compile_time_args);
     writer_kernel_desc.named_compile_time_args = std::move(writer_named_compile_time_args);
     writer_kernel_desc.config = WriterConfigDescriptor{};
+    if (relabel) {
+        writer_kernel_desc.emplace_common_runtime_args({labels_buffer, operation_attributes.labels_row});
+    }
 
     uint32_t start_height_tile = 0;
     uint32_t end_height_tile = 0;

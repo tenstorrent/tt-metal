@@ -38,7 +38,11 @@ std::array<Tensor, 2> moe_grouped_topk(
     const std::optional<MemoryConfig>& output_mem_config,
     const std::optional<Tensor>& padding_config,
     const std::optional<Tensor>& biased_scores,
-    tt::tt_metal::Layout weights_layout) {
+    tt::tt_metal::Layout weights_layout,
+    const std::optional<Tensor>& expert_labels,
+    uint32_t labels_row,
+    uint32_t label_slices,
+    const std::optional<uint32_t>& sentinel) {
     return ttnn::prim::moe_grouped_topk(
         scores,
         bias,
@@ -53,7 +57,11 @@ std::array<Tensor, 2> moe_grouped_topk(
         output_mem_config,
         padding_config,
         biased_scores,
-        weights_layout);
+        weights_layout,
+        expert_labels,
+        labels_row,
+        label_slices,
+        sentinel);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::moe_grouped_topk
