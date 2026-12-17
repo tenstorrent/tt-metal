@@ -5,10 +5,9 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/endpoints.h"
-#include "api/core_local_mem.h"
 #include "hostdevcommon/common_values.hpp"
 
 // split REDUCE across cores
@@ -36,11 +35,12 @@ void kernel_main() {
     constexpr uint32_t num_mcast_dests = get_compile_time_arg_val(16);
 
     Noc noc_obj;
-    CircularBuffer cb_ex_partial2_obj(cb_ex_partial2);
-    CircularBuffer cb_ex2_obj(cb_ex2);
-    CircularBuffer cb_ex_external2_obj(cb_ex_external2);
-    CircularBuffer cb_stats_reduced_obj(cb_stats_reduced);
-    CircularBuffer cb_ex_global_obj(cb_ex_global);
+    UnicastEndpoint remote_ep;
+    DataflowBuffer cb_ex_partial2_obj(cb_ex_partial2);
+    DataflowBuffer cb_ex2_obj(cb_ex2);
+    DataflowBuffer cb_ex_external2_obj(cb_ex_external2);
+    DataflowBuffer cb_stats_reduced_obj(cb_stats_reduced);
+    DataflowBuffer cb_ex_global_obj(cb_ex_global);
 
     Semaphore<> post_reduce_sender_sem(post_reduce_sender_semaphore_id);
     Semaphore<> reduce_receiver_sem(reduce_receiver_semaphore_id);
@@ -57,13 +57,13 @@ void kernel_main() {
     tt_l1_ptr uint32_t* in0_remote_noc_x = (tt_l1_ptr uint32_t*)(get_arg_addr(6));
     tt_l1_ptr uint32_t* in0_remote_noc_y = (tt_l1_ptr uint32_t*)(get_arg_addr(6 + num_x));
 
-    const DataFormat data_format = get_dataformat(cb_ex_partial2);
-
-    uint64_t remote_noc_addrs[num_blocks];
+    uint32_t remote_noc_x[num_blocks];
+    uint32_t remote_noc_y[num_blocks];
 
     uint32_t x = start_x, y = start_y;
     for (uint32_t i = 0; i < num_blocks; ++i) {
-        remote_noc_addrs[i] = get_noc_addr(in0_remote_noc_x[x], in0_remote_noc_y[y], 0);
+        remote_noc_x[i] = in0_remote_noc_x[x];
+        remote_noc_y[i] = in0_remote_noc_y[y];
         ++x;
         if (x == num_x) {
             x = 0;
@@ -74,9 +74,9 @@ void kernel_main() {
         }
     }
 
-    const auto& global_reduce_sender = [&](CircularBuffer& cb_partial,
-                                           CircularBuffer& cb_external,
-                                           CircularBuffer& cb_reduce_first_stage) __attribute__((always_inline)) {
+    const auto& global_reduce_sender = [&](DataflowBuffer& cb_partial,
+                                           DataflowBuffer& cb_external,
+                                           DataflowBuffer& cb_reduce_first_stage) __attribute__((always_inline)) {
         // global reduce
         // wait for local data ready
         cb_partial.wait_front(1);  // TODO test for layernorm
@@ -102,15 +102,21 @@ void kernel_main() {
         // read from both stage
         // first stage
         cb_external.reserve_back(num_blocks_first_stage);
-        uint32_t l1_write_addr_external = cb_external.get_write_ptr();
+        uint32_t write_offset = 0;
         for (uint32_t block = 0; block < num_blocks_first_stage; ++block) {
-            uint64_t noc_addr_ex_par = remote_noc_addrs[block] | (l1_read_addr_ex_par);
-            noc_async_read_one_packet(noc_addr_ex_par, l1_write_addr_external, single_tile_size_bytes);
-            l1_write_addr_external += single_tile_size_bytes;
+            noc_obj.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                remote_ep,
+                cb_external,
+                single_tile_size_bytes,
+                {.noc_x = remote_noc_x[block], .noc_y = remote_noc_y[block], .addr = l1_read_addr_ex_par},
+                {.offset_bytes = write_offset});
+            write_offset += single_tile_size_bytes;
         }
         l1_read_addr_ex_par += single_tile_size_bytes;
         noc_obj.async_read_barrier();
         cb_external.push_back(num_blocks_first_stage);
+        // The push moved the write pointer past the first-stage partials.
+        write_offset = 0;
 
         // sync with second-stage all-to-all workers
         if constexpr (use_two_stage_reduce) {
@@ -121,9 +127,15 @@ void kernel_main() {
 
             uint32_t curr_block_index = block_index_stride;
             for (uint32_t block = 0; block < num_blocks_second_stage - 1; ++block) {
-                uint64_t noc_addr_ex = remote_noc_addrs[curr_block_index] | (l1_read_addr_ex);
-                noc_async_read_one_packet(noc_addr_ex, l1_write_addr_external, single_tile_size_bytes);
-                l1_write_addr_external += single_tile_size_bytes;
+                noc_obj.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                    remote_ep,
+                    cb_external,
+                    single_tile_size_bytes,
+                    {.noc_x = remote_noc_x[curr_block_index],
+                     .noc_y = remote_noc_y[curr_block_index],
+                     .addr = l1_read_addr_ex},
+                    {.offset_bytes = write_offset});
+                write_offset += single_tile_size_bytes;
                 curr_block_index += block_index_stride;
             }
             l1_read_addr_ex += single_tile_size_bytes;
@@ -150,14 +162,13 @@ void kernel_main() {
         noc_obj.async_write_barrier();
     };
 
-    const auto& post_global_reduce_sender = [&](CircularBuffer& cb_ex, CircularBuffer& cb_ex_global_arg)
+    const auto& post_global_reduce_sender = [&](DataflowBuffer& cb_ex, DataflowBuffer& cb_ex_global_arg)
                                                 __attribute__((always_inline)) {
-                                                    uint32_t l1_read_addr_ex = cb_ex.get_read_ptr();
                                                     // num_dests counts the multicast bounding-box cells
                                                     // (loopback includes self), not the worker count.
                                                     noc_obj.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
-                                                        CoreLocalMem<uint8_t>(l1_read_addr_ex),
-                                                        use<CircularBuffer::AddrSelector::READ_PTR>(cb_ex_global_arg),
+                                                        cb_ex,
+                                                        read_ptr_view(cb_ex_global_arg),
                                                         single_tile_size_bytes,
                                                         num_mcast_dests,
                                                         {},

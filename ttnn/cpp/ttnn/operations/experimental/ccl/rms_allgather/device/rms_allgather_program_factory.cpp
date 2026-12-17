@@ -192,7 +192,6 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
     const auto& cores = corerange_to_cores(all_cores, all_cores.num_cores(), true);
 
     // Tensor Info
-    const auto input_tensor_cores = a.memory_config().shard_spec()->grid;
     const auto output_tensor_cores = output.memory_config().shard_spec()->grid;
     const auto stats_tensor_cores = stats.value().memory_config().shard_spec()->grid;
     const auto stats_tensor_shard_shape = stats.value().memory_config().shard_spec()->shape;
@@ -688,6 +687,7 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
     writer_compile_time_args.push_back(num_blocks);
     writer_compile_time_args.push_back(num_mcast_dests);
     tt::tt_metal::TensorAccessorArgs(gamma_buffer).append_to(writer_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(stats_buffer).append_to(writer_compile_time_args);
 
     tt::tt_metal::NOC reader_noc = NOC::NOC_1;
     tt::tt_metal::NOC writer_noc = NOC::NOC_1;
@@ -888,13 +888,17 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
     // All gather RT prep
 
     CoreCoord drain_sync_core;
-    auto input_cores_vec = corerange_to_cores(input_tensor_cores, std::nullopt, true);
-    auto stats_cores_vec = corerange_to_cores(stats_tensor_cores, std::nullopt, true);
-    auto cores_per_device = stats_cores_vec.size() + ring_size - (1 / ring_size);
-    uint32_t start_core_index_for_device = stats_cores_vec.size() / ring_size * device_index;
-    uint32_t end_core_index_for_device = start_core_index_for_device + cores_per_device;
-    auto stats_cores_this_device = std::vector<CoreCoord>(
-        stats_cores_vec.begin() + start_core_index_for_device, stats_cores_vec.begin() + end_core_index_for_device);
+    // The writer addresses the stats destination by shard (ShardView): shard i must be on stats core i.
+    const auto stats_cores_vec = corerange_to_cores(stats_tensor_cores, std::nullopt, true);
+    const uint32_t stats_shard_id = stats_cores_vec.size() / ring_size * device_index;
+    const uint32_t stats_shard_tile_offset = device_index % stats_tensor_shard_num_pages;
+    const auto stats_bds = stats.value().tensor_spec().compute_buffer_sharding_args().buffer_distribution_spec();
+    TT_FATAL(
+        stats_bds.has_value() && stats_shard_id < stats_bds->cores().size() &&
+            stats_bds->cores()[stats_shard_id] == stats_cores_vec.at(stats_shard_id),
+        "rms_allgather needs stats shard {} on stats core {}",
+        stats_shard_id,
+        stats_shard_id);
 
     for (uint32_t i = 0; i < cores.size(); ++i) {
         const auto& core = cores[i];
@@ -1000,41 +1004,22 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
                                                          // hash-excluded and re-applied via
                                                          // override_runtime_arguments()
             out_ready_sem_wait_value,                    // out_ready_sem_wait_value
-            0u  // tensor_address0: stats Buffer* binding at rms_allgather_dynamic::kWriterStatsAddrArg
+            0u  // stats address: Buffer* binding at rms_allgather_dynamic::kWriterStatsAddrArg
         };
 
         if (i == 0) {
             // Add RT values for the all gather core to all_gather_rts
             // Will be appended to the end of writer rt args
-            uint32_t base_pages_per_worker = 1 / num_links;
-            uint32_t remainder = 1 % num_links;
-            uint32_t input_tile_id_start = (i * base_pages_per_worker) + std::min(i, remainder);
-            uint32_t input_tile_id_end = ((i + 1) * base_pages_per_worker) + std::min(i + 1, remainder);
-            uint32_t stats_first_core_tile_start_offset =
-                (device_index + input_tile_id_start) % stats_tensor_shard_num_pages;
-            std::vector<uint32_t> stats_tensor_cores_x;
-            std::vector<uint32_t> stats_tensor_cores_y;
-            for (uint32_t i = input_tile_id_start / stats_tensor_shard_num_pages;
-                 i < (input_tile_id_end + stats_tensor_shard_num_pages - 1) / stats_tensor_shard_num_pages;
-                 i++) {
-                auto this_core = mesh_device->worker_core_from_logical_core(stats_cores_this_device[i]);
-                stats_tensor_cores_x.push_back(this_core.x);
-                stats_tensor_cores_y.push_back(this_core.y);
-            }
-            if (i == 0) {
-                // drain sync core is the first worker core
-                drain_sync_core = mesh_device->worker_core_from_logical_core(core);
-            }
+            // drain sync core is the first worker core
+            drain_sync_core = mesh_device->worker_core_from_logical_core(core);
 
             std::vector<uint32_t> base_rt_args = {
-                stats_first_core_tile_start_offset,  // first_core_tile_start_offset
-                stats_tensor_cores_x.size(),         // num_cores
-                drain_sync_core.x,                   // out_ready_sem_noc0_x
-                drain_sync_core.y                    // out_ready_sem_noc0_y
+                stats_shard_id,           // stats_shard_id
+                stats_shard_tile_offset,  // stats tile offset in the shard
+                drain_sync_core.x,        // out_ready_sem_noc0_x
+                drain_sync_core.y         // out_ready_sem_noc0_y
             };
             all_gather_rts.insert(all_gather_rts.end(), base_rt_args.begin(), base_rt_args.end());
-            all_gather_rts.insert(all_gather_rts.end(), stats_tensor_cores_x.begin(), stats_tensor_cores_x.end());
-            all_gather_rts.insert(all_gather_rts.end(), stats_tensor_cores_y.begin(), stats_tensor_cores_y.end());
 
             all_gather_rts.push_back(forward_fabric_node_id.has_value());
             if (forward_fabric_node_id.has_value()) {
