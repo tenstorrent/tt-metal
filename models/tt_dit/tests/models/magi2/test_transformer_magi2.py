@@ -521,7 +521,11 @@ def test_split_embed_post(mesh_device):
         hh[rows_ < nva, : tm.TIME_CHANNELS] += emb[0]
         hh[rows_ >= nva, : tm.TIME_CHANNELS] += emb[1]
         err = [(r.double() - hh).abs().mean().item() for r in (old[i], new[i])]
-        logger.info(f"SPLIT embed sequence {i} vs float64: mean |error| whole rows {err[0]:.4g}, split {err[1]:.4g}")
+        per = {m: [round((r[mod == m].double() - hh[mod == m]).abs().mean().item(), 6) for r in (old[i], new[i])]
+               for m in range(3)}  # fmt: skip
+        logger.info(f"SPLIT embed sequence {i} vs float64: mean |error| whole rows {err[0]:.4g}, split {err[1]:.4g} "
+                    f"(per modality [whole, split] {per})")  # fmt: skip
+        assert err[1] <= err[0] * 1.001, err
     s_dev = ttnn.concat([q.rows(structured_hidden(q.n, tm.HIDDEN * tm.MHC_STREAMS, gen), dtype=ttnn.bfloat16)
                          for q in seqs], dim=2)  # fmt: skip
     compare("post", pair.to_host(model.post_adapter(s_dev, pair.masks)),

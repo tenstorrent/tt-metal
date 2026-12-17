@@ -425,31 +425,28 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
 @pytest.mark.timeout(5400)
 @pytest.mark.parametrize("n_images", [0, 2], ids=["t2v", "ref2vid"])
 def test_moe_chunks_latent(mesh_device, n_images, monkeypatch):
-    """The preview's latents (100 steps, full size, lossless) with the fixed row chunks (MoE layers, embedding,
-    PostAdapter) vs all rows at once, same prompt, images and seed: logged (values bit-identical, max |diff|, PCC;
-    s/step) and close. Differences: the MoE ring balancing's per-call plan (MultiHeadMoELayer.forward_chunks) and the
-    embedders' matmul programs (other row counts)."""
+    """The preview's latents (100 steps, full size, lossless) with the row-split embedding and PostAdapter vs on all
+    rows, same prompt, images and seed: logged (values bit-identical, max |diff|, PCC; s/step) and close. Differences:
+    the embedders' fp32 sums (x @ W, then + bias as an fp32 add, vs ttnn.linear's fused bias)."""
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
                          preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"))  # fmt: skip
     count_stage_programs(pipe, mesh_device, dram=True)
     monkeypatch.setattr(pipe, "decode_video", lambda latent: None)
     prompt, images = ref2vid_inputs(1, n_images) if n_images else (PROMPT, None)
     pipe.load(refine=False, images=bool(n_images))
-    block = pipe.transformer.block
     out = {}
-    for c in (tm.MOE_CHUNK_ROWS, 0):
-        block.moe_chunk_rows = c
+    for c in (1, 0):  # 1: the row-split embedding / PostAdapter (production); 0: on all rows
         pipe.transformer.split_embed = bool(c)
         pipe.timings = {}
         result = pipe(prompt, images=images, seed=SEED, refine=False, decode_audio=False)
         out[c] = (result["video_latent"], result["audio_latent"], pipe.timings["preview_s_per_step"])
-    block.moe_chunk_rows, pipe.transformer.split_embed = tm.MOE_CHUNK_ROWS, True
+    pipe.transformer.split_embed = True
     for i, name in enumerate(("video", "audio")):
-        a, b = out[tm.MOE_CHUNK_ROWS][i].float().flatten(), out[0][i].float().flatten()
+        a, b = out[1][i].float().flatten(), out[0][i].float().flatten()
         pcc = torch.corrcoef(torch.stack([a, b]))[0, 1].item()
         logger.info(f"MOE CHUNKS LATENT {n_images} images {name}: bit-identical {(a == b).float().mean().item():.6f}, "
                     f"max |diff| {(a - b).abs().max():.4g} (|x| max {b.abs().max():.3g}), PCC {pcc:.6f}; s/step "
-                    f"chunked {out[tm.MOE_CHUNK_ROWS][2]:.3f}, all rows {out[0][2]:.3f}")  # fmt: skip
+                    f"split {out[1][2]:.3f}, all rows {out[0][2]:.3f}")  # fmt: skip
         assert pcc > 0.99, (name, pcc)
 
 
@@ -499,7 +496,7 @@ def test_moe_chunk_speed(mesh_device, monkeypatch):
                 model.release_run_buffers()
                 release_pool(pipe.layout.ccl_manager)
             logger.info(f"CHUNK SPEED {key} {json.dumps(results[key])}")
-    model.block.moe_chunk_rows, model.split_embed = tm.MOE_CHUNK_ROWS, True
+    model.block.moe_chunk_rows, model.split_embed = 0, True
     logger.info(f"CHUNK SPEED all {json.dumps(results)}")
 
 
@@ -582,7 +579,7 @@ def test_preview_step_layouts(mesh_device):
 
 @MESH_PRODUCTION
 @pytest.mark.timeout(5400)
-@pytest.mark.parametrize("chunk_rows", [tm.MOE_CHUNK_ROWS, 8192, 0])
+@pytest.mark.parametrize("chunk_rows", [0])
 def test_ref_image_capacity(mesh_device, monkeypatch, chunk_rows):
     """The most 896 x 896 "original" reference images (56 x 56 latent, 3,137 rows each) whose preview step fits at full
     size, lossless, with every model resident (the pipeline's load, refiner included), prompt rows 4,096, the

@@ -37,6 +37,7 @@ from .layers_magi2 import (
     BIG_ROWS,
     TILE,
     MagiLinear,
+    matmul,
     concat_chunks,
     row_chunk_starts,
     MeshLayout,
@@ -70,6 +71,9 @@ TIME_CHANNELS = 64  # data proxy `time_channel_dim`: per-token sinusoidal time w
 # The row-split residual's MoE layers run on fixed chunks of this many rows per SP device (MultiHeadMoELayer.
 # forward_chunks): their working buffers (the experts' output is sized for every route) stay the same at any length.
 MOE_CHUNK_ROWS = 2048
+# The row-split embedding and PostAdapter run on row chunks of this many rows per SP device (their fp32 [rows, 12288]
+# intermediates bounded at any length; once per step, about the cost of one pass).
+EMBED_CHUNK_ROWS = 2048
 
 
 def sdpa_score_bound(q_norm_w: torch.Tensor, k_norm_w: torch.Tensor, head_dim: int) -> float:
@@ -495,7 +499,7 @@ class PreviewBlock(Module):
             a.next_layer = (b,)
         self._lmasks = None
         self._chunks = None  # (masks, rows, chunk rows, RowChunks or None)
-        self.moe_chunk_rows = MOE_CHUNK_ROWS  # 0: the MoE layers on all rows at once (comparisons)
+        self.moe_chunk_rows = 0  # > 0: the MoE layers on row chunks of this many rows per SP device (opt-in)
 
     def _local_masks(self, masks, lay: MeshLayout) -> ModalityMasks:
         """The modality masks of this TP device's rows, once per masks object."""
@@ -959,7 +963,7 @@ class Magi2PreviewTransformer(Module):
     def _split_plan(self, seq) -> tuple[int, list[int]]:
         """(c, starts): the split embedding's / PostAdapter's row chunks of each device's R / tp rows."""
         rl = sum(q.padded for q in self._seqs(seq)) // (self.layout.sp * self.layout.tp)
-        return row_chunk_starts(rl, MOE_CHUNK_ROWS // self.layout.tp)
+        return row_chunk_starts(rl, EMBED_CHUNK_ROWS // self.layout.tp)
 
     @staticmethod
     def _seqs(seq) -> tuple:
@@ -1005,7 +1009,7 @@ class Magi2PreviewTransformer(Module):
         x[: sel.numel()][real, : tokens.shape[-1]] = tokens[sel[real]]
         m[: sel.numel()][real] = 1.0
         xt, mt = lay.replicated(x), lay.replicated(m)
-        yt = self.pre_adapter.text_embedder(xt, dtype=ttnn.float32)
+        yt = self._embedder(self.pre_adapter.text_embedder, xt)
         ttnn.deallocate(xt)
         out = ttnn.multiply(yt, mt)
         for t_ in (yt, mt):
@@ -1021,6 +1025,16 @@ class Magi2PreviewTransformer(Module):
             maps.append(tensor.from_torch(mp, device=lay.mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                           mesh_axes=dims))  # fmt: skip
         return SplitText(out, maps)
+
+    @staticmethod
+    def _embedder(lin: MagiLinear, x: ttnn.Tensor) -> ttnn.Tensor:
+        """An adapter linear (fp32, with bias) for the split embedding: x @ W, then + bias as an fp32 add (exact),
+        not ttnn.linear's fused bias, whose program (picked by the row count) rounds the bias sum: at least as close
+        to float64 as the whole-row embedding (test_split_embed_post)."""
+        y = matmul(x, lin.weight.data, compute=lin.compute, dtype=ttnn.float32)
+        out = ttnn.add(y, lin.bias.data)
+        ttnn.deallocate(y)
+        return out
 
     def _split_state(self, seq) -> dict:
         """Per row chunk of each device's rows: the masks the split embedding / PostAdapter read (m0, m1, the clean
@@ -1056,8 +1070,7 @@ class Magi2PreviewTransformer(Module):
         c, outs = st["c"], []
         for j, (start, (m0, m1, clean, noisy)) in enumerate(zip(st["starts"], st["masks"])):
             xc = ttnn.slice(xl, [0, 0, start, 0], [1, 1, start + c, xl.shape[-1]])
-            v = pa.video_embedder(xc, dtype=ttnn.float32)
-            a = pa.audio_embedder(xc, dtype=ttnn.float32)
+            v, a = self._embedder(pa.video_embedder, xc), self._embedder(pa.audio_embedder, xc)
             ttnn.deallocate(xc)
             outs.append(embed_rows(v, a, text.table, m0, m1, clean, noisy, self.keep_cols, e_t, e_0,
                                    text_map=text.maps[j]))  # fmt: skip
