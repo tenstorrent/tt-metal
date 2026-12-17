@@ -42,13 +42,20 @@ class _Gen:
     def _flush_keys(self, why):
         return None
 
+    def step(self, sp):
+        """spans a verify, like the executor's execute_model: 2 ms before it, 1 ms after it"""
+        time.sleep(0.002)
+        out = self._spec_verify(None, sp)
+        time.sleep(0.001)
+        return out
+
 
 def test_gaps_methods_and_batch_signature(monkeypatch):
     logs = []
     monkeypatch.setattr(HL, "ON", True)
     monkeypatch.setattr(HL, "EVERY", 4)
     monkeypatch.setattr(
-        HL, "_S", dict(open=None, cur={}, depth={}, pf=0, sig=None, recs=[], n=0, unch=0, all=0, tid=None)
+        HL, "_S", dict(open=None, cur={}, depth={}, frames={}, pf=0, sig=None, recs=[], n=0, unch=0, all=0, tid=None)
     )
     g = _Gen()
     assert HL.install(g, log=logs.append)
@@ -68,3 +75,24 @@ def test_gaps_methods_and_batch_signature(monkeypatch):
     prop = float(line.split("a.propose_draft_tokens ")[1].split("/")[0])
     assert 2.9 < dec < 6.0 and 0.9 < prop < 3.0
     assert "v_pre" in line
+
+
+def test_call_spanning_the_verify(monkeypatch):
+    logs = []
+    monkeypatch.setattr(HL, "ON", True)
+    monkeypatch.setattr(HL, "EVERY", 3)
+    monkeypatch.setattr(
+        HL, "_S", dict(open=None, cur={}, depth={}, frames={}, pf=0, sig=None, recs=[], n=0, unch=0, all=0, tid=None)
+    )
+    g = _Gen()
+    assert HL.install(g, log=logs.append)
+    HL._wrap(_Gen, "step", "x.step")
+    sp = torch.tensor([[5], [7]])
+    g._spec_verify(None, sp)
+    for _ in range(4):
+        g.step(sp)  # each gap: 1 ms after the previous verify + 2 ms before the next one
+    line = [l for l in logs if l.startswith("HOSTLOOP_TL over")][-1]
+    st = float(line.split("x.step ")[1].split("/")[1].split(",")[0])
+    assert 2.7 < st < 4.5, line
+    gap = float(line.split("gap mean ")[1].split()[0])
+    assert 2.7 < gap < 5.0, line

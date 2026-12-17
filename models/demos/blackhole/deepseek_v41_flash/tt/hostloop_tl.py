@@ -25,28 +25,33 @@ EVERY = int(os.environ.get("DSV41_HOSTLOOP_TL_EVERY", "1024"))
 DUMP = os.environ.get("DSV41_HOSTLOOP_TL_DUMP", "")
 pc = time.perf_counter
 
-_S = dict(open=None, cur={}, depth={}, pf=0, sig=None, recs=[], n=0, unch=0, all=0, tid=None, log=print)
+_S = dict(open=None, cur={}, depth={}, frames={}, pf=0, sig=None, recs=[], n=0, unch=0, all=0, tid=None, log=print)
 
 
 def _wrap(cls, attr, name):
+    """Time spent in ``cls.attr`` inside the gap, outermost call only. A call that spans a verify (execute_model, decode_forward ...) counts
+    its part before the verify in the closing gap and its part after it in the next one."""
     f = getattr(cls, attr, None)
     if f is None or getattr(f, "_hltl", False):
         return False
 
     @functools.wraps(f)
     def w(*a, **k):
-        if _S["open"] is None or threading.get_ident() != _S["tid"]:
+        if threading.get_ident() != _S["tid"]:
             return f(*a, **k)
-        d = _S["depth"]
+        d, fr = _S["depth"], _S["frames"]
         d[name] = d.get(name, 0) + 1
-        t = pc()
+        if d[name] == 1:
+            fr[name] = pc()
         try:
             return f(*a, **k)
         finally:
             d[name] -= 1
-            if d[name] == 0:  # (inclusive time of the outermost call only)
-                c = _S["cur"]
-                c[name] = c.get(name, 0.0) + pc() - t
+            if d[name] == 0:
+                t = fr.pop(name, None)
+                if t is not None:
+                    c = _S["cur"]
+                    c[name] = c.get(name, 0.0) + pc() - t
 
     w._hltl = True
     setattr(cls, attr, w)
@@ -60,7 +65,11 @@ def _pct(xs, q):
 
 def _close(gen, sig):
     t0, cur = _S["open"], _S["cur"]
-    gap = pc() - t0
+    now = pc()
+    gap = now - t0
+    for nm, t in _S["frames"].items():  # (calls still open across the verify: their part so far)
+        if t is not None:
+            cur[nm] = cur.get(nm, 0.0) + now - max(t, t0)
     unch = sig is not None and sig == _S["sig"] and _S["pf"] == 0
     rec = {"gap": gap, "pf": _S["pf"], "unch": unch, **cur}
     _S["all"] += 1
@@ -112,18 +121,24 @@ def install(gen, log=None):
         if _S["open"] is not None and threading.get_ident() == _S["tid"]:
             _close(self, sig)
         _S["sig"] = sig
-        _S["tid"] = threading.get_ident()
+        if _S["tid"] != threading.get_ident():
+            _S.update(tid=threading.get_ident(), depth={}, frames={})
         st = self._sstat_dict()
         pre0 = st["pre"]
         try:
             return sv(self, *a, **k)
         finally:
+            t = pc()
             _S["cur"] = {"v_pre": st["pre"] - pre0}
-            _S["depth"] = {}
+            fr = _S["frames"]
+            for nm in fr:  # (open calls resume counting in the new gap)
+                fr[nm] = t
             _S["pf"] = 0
-            _S["open"] = pc()
+            _S["open"] = t
 
-    G._spec_verify = spec_verify
+    spec_verify._hltl = True
+    if not getattr(sv, "_hltl", False):  # (a second install wraps nothing twice)
+        G._spec_verify = spec_verify
     pf = G.prefill_forward
 
     @functools.wraps(pf)
@@ -131,7 +146,9 @@ def install(gen, log=None):
         _S["pf"] += 1
         return pf(self, *a, **k)
 
-    G.prefill_forward = prefill_forward
+    prefill_forward._hltl = True
+    if not getattr(pf, "_hltl", False):
+        G.prefill_forward = prefill_forward
     for attr in ("decode_forward", "_resolve_tail", "propose_draft_tokens", "_flush_keys"):
         _wrap(G, attr, "a." + attr) and done.append("a." + attr)
     targets = [
