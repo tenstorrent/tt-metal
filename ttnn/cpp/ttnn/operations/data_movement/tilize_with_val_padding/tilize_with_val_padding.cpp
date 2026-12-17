@@ -26,6 +26,7 @@ using MassagedTilizeValParams = MassagedOperationParams<ttnn::Tensor, const ttnn
 MassagedTilizeVal build_ndiml_tilize_val(
     BaseTilizeValType base_tilize,
     const ttnn::Shape& output_padded_shape,
+    const ttnn::PadValue pad_value,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     auto original_shape = std::make_shared<Shape>();
     return MassagedTilizeVal(MassagedTilizeValParams{
@@ -51,7 +52,7 @@ MassagedTilizeVal build_ndiml_tilize_val(
                     output,
                     *original_shape,
                     std::nullopt /*Memory Config*/,
-                    std::nullopt /*pad value*/,
+                    pad_value,
                     TileReshapeMapMode::CACHE,
                     sub_core_grids);
             }
@@ -63,7 +64,7 @@ MassagedTilizeVal build_ndiml_tilize_val(
                     *original_shape,
                     output_padded_shape,
                     std::nullopt /*Memory Config*/,
-                    std::nullopt /*pad value*/,
+                    pad_value,
                     TileReshapeMapMode::CACHE,
                     sub_core_grids);
             }
@@ -237,7 +238,7 @@ ttnn::Tensor tilize_with_val_padding(
     };
 
     return operations::data_movement::build_ndiml_tilize_val(
-        base_tilize, output_padded_shape, sub_core_grids)(input_tensor);
+        base_tilize, output_padded_shape, pad_value, sub_core_grids)(input_tensor);
 }
 
 ttnn::Tensor tilize_with_val_padding(
