@@ -2,11 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 
@@ -282,10 +283,13 @@ class LoraLinear(AbstractModuleBase):
         for axis_name in partial_axes(self.weight.tensor):
             mark_partial(self.lora_A, axis_name)
             mark_partial(self.lora_B, axis_name)
+        self._adapters_disabled = False
 
     def forward(self, x):
         bias = self.bias.tensor if self.bias is not None else None
         base = ttml.ops.linear.linear(x, self.weight.tensor, bias)
+        if self._adapters_disabled:
+            return base
         lora_input = x
         if self.get_run_mode() == RunMode.TRAIN and self.dropout_prob > 0.0:
             lora_input = ttml.ops.dropout.dropout(x, self.dropout_prob)
@@ -357,6 +361,7 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         self.lora_B = Parameter(_create_lora_B(config.rank, self.out_features, mapper=lora_B_mapper))
         # On a fused base layer lora_B's rows are in the same per-shard [Q_d | K_d | V_d] order as the base output's.
         self.lora_B.checkpoint_layout = lora_b_layout(self.weight)
+        self._adapters_disabled = False
 
     def forward(self, x):
         bias_t = self.bias.tensor if self.bias is not None else None
@@ -365,6 +370,8 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         base = ttml.ops.linear.linear(x, self.weight.tensor, bias_t)
         if self.gather_output:
             base = gather_features(base, self.cluster_axis)
+        if self._adapters_disabled:
+            return base
         # lora_A is replicated so it operates on the full input; lora_B is
         # column-sharded, producing a sharded update that must be gathered
         # whenever the base path is gathered.
@@ -415,6 +422,7 @@ class LoraRowParallelLinear(AbstractModuleBase):
         if self.sequence_parallel:
             # It multiplies the sequence-sharded sum, so like the base bias it sees only this rank's tokens.
             mark_partial(self.lora_B, self.axis_name)
+        self._adapters_disabled = False
 
     def forward(self, x):
         x = shard_features(x, self.cluster_axis)
@@ -422,6 +430,8 @@ class LoraRowParallelLinear(AbstractModuleBase):
         base = sum_tp_partials(base, self.cluster_axis, self.sequence_parallel)
         if self.bias is not None:
             base = ttml.ops.binary.add(base, self.bias.tensor)
+        if self._adapters_disabled:
+            return base
         # lora_A is row-sharded (each device sees a slice of in_features), so its partial
         # projections are summed exactly like the base path's before the replicated lora_B.
         lora_input = x
@@ -466,6 +476,7 @@ class LoraModel(AbstractModuleBase):
     def __init__(self, model: AbstractModuleBase, config: LoraConfig) -> None:
         super().__init__()
         self.model = model
+        self._lora_layers: list[AbstractModuleBase] = []
         verbose = config.verbose
 
         if verbose and not config.target_modules:
@@ -566,6 +577,7 @@ class LoraModel(AbstractModuleBase):
                         f"Cannot give '{full_name}' an adapter per block: target_blocks applies to LinearLayer and "
                         f"ColumnParallelLinear, not '{type(child).__name__}'"
                     )
+                self._lora_layers.append(lora_layer)
 
                 if isinstance(module, ModuleList):
                     module[int(name)] = lora_layer
@@ -577,6 +589,31 @@ class LoraModel(AbstractModuleBase):
             elif isinstance(child, AbstractModuleBase):
                 injected.extend(self._inject(child, full_name, patterns, blocks, config, shared))
         return injected
+
+    @contextlib.contextmanager
+    def disable_adapters(self) -> Iterator[None]:
+        """Temporarily bypass all LoRA adapter branches so forward runs the frozen base model.
+
+        Zero extra VRAM for reference/base log-probs (e.g. GRPO KL-to-base).
+        Re-entrant: nested calls restore each layer's prior state on exit.
+        """
+        prev = [layer._adapters_disabled for layer in self._lora_layers]
+        for layer in self._lora_layers:
+            layer._adapters_disabled = True
+        try:
+            yield
+        finally:
+            for layer, was_disabled in zip(self._lora_layers, prev):
+                layer._adapters_disabled = was_disabled
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            model = self.__dict__.get("model")
+            if model is not None:
+                return getattr(model, name)
+            raise
 
     @staticmethod
     def _unfreeze_trainable(model: AbstractModuleBase, trainable_modules: list[str]) -> None:

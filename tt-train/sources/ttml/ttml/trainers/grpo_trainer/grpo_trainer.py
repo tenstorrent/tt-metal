@@ -36,6 +36,7 @@ from ttml.common.utils import (
     validate_precision,
 )
 from ttml.modules import RunMode
+from ttml.modules.lora import LoraModel
 
 from ..callback import TrainerCallback
 from .distributed import BatchLayout, exit_on_error, init_distributed_training, is_rollout_rank, resolve_batch_layout
@@ -1080,6 +1081,28 @@ def save_checkpoint(
         f.write(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC\n"))
 
 
+def _trainable_parameters(model: Any) -> Any:
+    """Return a ``ttml.NamedParameters`` containing only parameters with ``requires_grad=True``."""
+    params = model.parameters()
+    if all(t.get_requires_grad() for t in params.values()):
+        return params
+    trainable = ttml.NamedParameters()
+    for name, tensor in params.items():
+        if tensor.get_requires_grad():
+            trainable[name] = tensor
+    return trainable
+
+
+class _TrainableModelView:
+    """Thin adapter exposing only trainable parameters to ``create_optimizer`` and ``validate_clip_grad_norm``."""
+
+    def __init__(self, model: Any) -> None:
+        self._model = model
+
+    def parameters(self) -> Any:
+        return _trainable_parameters(self._model)
+
+
 def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_config: Any, model_source: str) -> None:
     if config.backend.sampler == "ttt" and transformer_config.model_type not in ("llama", "qwen3"):
         raise ValueError(
@@ -1432,7 +1455,8 @@ class GRPOTrainer:
         tokenizer = self.tokenizer
         pad_token = resolve_pad_token_id(tokenizer)
 
-        optimizer = create_optimizer(tt_model, self.optimizer_dict)
+        trainable_view = _TrainableModelView(tt_model) if isinstance(tt_model, LoraModel) else tt_model
+        optimizer = create_optimizer(trainable_view, self.optimizer_dict)
 
         num_devices = self._batch_layout.num_shards
         prompts, extra_columns, generation_batch_prompts = self._prompt_batches(dataset, tokenizer, num_devices)
@@ -1684,29 +1708,32 @@ class GRPOTrainer:
           4. ``optimizer.step()`` + ``zero_grad``.
           5. ``self._lr_scheduler.step()`` sets the next step's LR.
         """
+        trainable_params = (
+            _trainable_parameters(self.model) if isinstance(self.model, LoraModel) else self.model.parameters()
+        )
         if self._batch_layout.fsdp_enabled:
-            ttml.sync_gradients(self.model.parameters())
+            ttml.sync_gradients(trainable_params)
         elif self._batch_layout.ddp_context_enabled:
             # Parallelism-context DDP (Llama): a parallelism context
             # is initialized, so use its gradient sync. ``sync_gradients`` would
             # be a silent no-op here — it reduces over named mesh axes, and this
             # path opens no named mesh (``maybe_mesh()`` is None), so it would
             # leave gradients un-averaged.
-            ttml.core.distributed.synchronize_gradients(self.model.parameters())
+            ttml.core.distributed.synchronize_gradients(trainable_params)
         elif self._batch_layout.ddp_enabled:
             # Named-mesh DDP (Qwen3): no parallelism context exists,
             # so all-reduce + average grads over the "dp" mesh axis — the same
             # primitive FSDP uses. The loss normalization divides by
             # ``grad_sync_world_size`` (= the "dp" axis size here), matched to
             # this reduction.
-            ttml.sync_gradients(self.model.parameters())
+            ttml.sync_gradients(trainable_params)
 
         for cb in self.callbacks:
             self._time_callback(cb, "on_before_optimizer_step", self)
 
         if self.config.use_clip_grad_norm:
             ttml.core.clip_grad_norm(
-                self.model.parameters(),
+                trainable_params,
                 self.config.clip_grad_norm_max_norm,
             )
 
