@@ -24,6 +24,7 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
+#include "amm_rd1.h"  // FAB: amm_read, NoC1 DRAM reads <= 1 KiB per command under AMM_RD1
 
 void kernel_main() {
     constexpr uint32_t cb_in1 = get_compile_time_arg_val(0);
@@ -64,7 +65,7 @@ void kernel_main() {
                 uint32_t src = get_arg_val<uint32_t>(a + 1) + b * KB * row_b;
                 uint32_t dst = dst0 + c0 * TB;
                 for (uint32_t k = 0; k < KB; ++k) {
-                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, w * TB);
+                    amm_read<true>(get_noc_addr_from_bank_id<true>(bank, src), dst, w * TB);  // FAB
                     src += row_b;
                     dst += NT * TB;
                 }

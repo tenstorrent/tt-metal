@@ -94,6 +94,9 @@ struct NativeLaunch {
     std::optional<uint32_t> cb_room;
     std::string kernel_dir;
     bool arg_tables = true;  // per-core args into the L1 table store (else per-core runtime args)
+    // FAB (DESIGN.md 2.41 item 4): built for a fabric-enabled multi-device mesh: every NoC1 DRAM read <= 1 KiB per
+    // command (AMM_RD1 on the NoC1 kernels, checked at launch with the routers' acked NoC1 writes counted); in the key
+    bool fabric = false;
 };
 
 struct AutomatmulParams {

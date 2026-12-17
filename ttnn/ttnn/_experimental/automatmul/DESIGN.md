@@ -8552,6 +8552,63 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
   - The sandbox pod's /tmp was wiped on 2026-12-16 (/tmp/tcheda_krn and the shared /tmp/tcheda_nat4/tt). KRN builds in
     its own clone since then (`krn/krn_build2.sh`: a git clone at /tmp/tcheda_krn/tt, the same cmake / -Werror flags).
 
+- **Item 4 implemented: the fabric bit (FAB, 2026-12-17; branch `tcheda/automatmul-fab` from ed7043f203c).**
+  - **The bit.** `fabric_enabled(mesh)` (automatmul.cpp): `tt::tt_fabric::GetFabricConfig(mesh) != DISABLED` and the mesh
+    has more than one device (debug hook `FABRIC_BIT=1` forces it on: offline audit and one-die A / B; it can only add
+    splits). `matmul()` / `mlp()` plan under `FabricScope` (amm_lock_scheme.hpp, thread-local; the 1D refine's worker
+    threads inherit it) and key their plans on it (native_matmul Key); each native helper sets `NativeLaunch::fabric`,
+    hashed into the program-cache key only when on (fabric off: the key is unchanged). Single die or fabric off: no bit,
+    no change (830-run identity below).
+  - **Programs.** `native_descriptor` defines `AMM_RD1` on every NoC1 data-movement kernel (`guard::dram::
+    apply_fabric_bit`); every kernel that can read DRAM on NoC1 reads through kernels/amm_rd1.h (`amm_read<DRAM>`,
+    `amm_read_page`, `amm_read_acc`: under AMM_RD1 on NoC1 a DRAM read in <= 1024 B plain commands, whole on NoC0 and
+    for L1): mm2d_in0_sender (1D / 2D / batched; already), in0r_il cross reads (il and TRB8; already),
+    tt_mm2d_in0_sender (the tt in0 sender: one `#ifdef AMM_RD1` at its tile read, listed in its header),
+    astream_out (BANDS / ROWS / fused MLP activation and bias), l1s_astream (GATHER), wdist (ROWS weight rows on NoC1),
+    mm2d_in1_sender_writer (the transposed 2D's strips, tile reads, bias). The swapped BANDS variant (weight stream on
+    NoC1) is not offered under the bit (wstream not split).
+  - **Launch check.** native_create runs `check_program_all_tables(pd, ..., L.fabric)`: the response-VC rule with the
+    routers' acked NoC1 writes counted under the bit (coordinator 2026-12-17: it ran with fabric false before), the door
+    rules under both door tables (the die's view is one of them; no API returns a bank's endpoints, so checking both is
+    the cheap form). The collectives' check uses it too.
+  - **Prices (first principles, no fitted constant).** Each further <= 1 KiB piece of a split read costs its plain
+    issue, RD1_WS_PLAIN = 34.4 cycles (RDP probe 285845, plain noc_async_read per 1 KiB piece), a header flit, and the
+    channel's efficiency for its size (req_eff, the measured 1 / 2 / 4 KiB table): 1D / 2D in0 (existing RD1_SPLIT terms),
+    BANDS / GATHER / MLP activation (cost_bands_sim), ROWS (cost_rows: the NoC1 cores' pages, the NoC1 wdist's rows),
+    batched (plan_batched's in0 issue), il cross tiles (1024 + 64 B, il_load's pieces and per-door DOOR_RD slots: under
+    the bit `IL_DOORSLOT` per door, each NIU its own slots). Transposed 2D: no longer dropped; In1Pre prices its NoC1
+    weight read split (per reader its requests and extra pieces, chain / issue at RD1_WS_PLAIN per extra piece, the door
+    model per piece at its efficiency, a header per piece on the link). Memos that see the split are banked by it
+    (il_load's key, In1Pre's key).
+  - **il_q27_inproj_m128: the dedicated in0 sender (`Cfg::ded`, `Automatmul1DProgramConfig::ded`).** Under the bit the
+    1D in0 sender's 2 KiB pages are 2 NoC1 commands and its issue binds (QB2 54.40 -> 68.68 us, Galaxy 74.75 -> 84.91).
+    Options priced (QB2 / Galaxy us): cross tiles whole 68.52 / 84.91 (the cross split costs ~0.2 %); 544 + 544 halves
+    68.61 / 84.99; (a) in0 on the sender core's RISCV_0 (NoC0) beside its in1 issue 61.63 / 80.42 (Galaxy over tt by
+    INT4's ratio, 1.054); (a) + a dedicated sender: **55.19 / 69.67**. Built: one extra core one row below the slices'
+    box's SE corner (blind / near corner layouts with a free die row; the SE slice core becomes an ordinary receiver
+    without cross reads, as priced): its RISCV_0 runs in0d_rd.cpp (the activation pages whole on NoC0 through the MRISC
+    doors, the slot ring of the in0 CB, two blocks in flight by transaction id), its RISCV_1 in0d_mc.cpp (the receivers'
+    credits, the linked multicast into the box, the flag; tt-metal's in0 handshake, so the receivers' kernels are
+    unchanged); two L1 counters (landed / sent) between them; no compute, no output on it. Price: no split; the
+    multicast from one more hop with every box core a destination and n credits; the issue (iss0) and the multicast on
+    two RISCs (the chain max(iss0, poll + multicast) instead of their sum); its pages on the NoC0 doors' slots; n + 1
+    cores. Offered only under the bit with a DRAM activation (debug hook 1D_DED=0: not offered). Picks under the bit:
+    il_q27_inproj_m128 in place QB2 55.19 / Galaxy 69.67, prep 57.40 / 72.74 (no bit 54.40 / 74.75, 57.65 / 74.70).
+  - **830 runs under the bit (pharn fabric=1 against ed7043f203c, `scratchpad/fab/tools/krn/out_p/on4`):** 197 picks
+    change; 1D median +0.15 %, max +3.4 %, min -6.8 % (DED, 26 runs pick it); 2D median +0.01 %, max +11.5 %
+    (transposed with its weight split: qb2 trb_m1024 148.55 -> 160.29 in place, 143.59 -> 160.05 prep; dropping the
+    transposed 2D instead would be 169.24 / 161.89; glx dt_dn_fp32_bf16_m1024 prep 141.09 -> 148.06, 170.51 without it);
+    BANDS median 0, max +13.0 % (the activation's split issue binds: dt_dn_fp32_bf16_m32, l70_wo / qkv, notra_m128_k4096
+    prep -> 2D); native 2D max +0.8 %. margin.py (INT4 measured ratios x price ratios): no release cell newly over tt.
+    Fabric off: 830 / 830 prices and picks identical to ed7043f203c (the SIG lines differ only by the printed ded=0).
+    Planning cold max 62 ms under the bit (81 ms off).
+  - **Audit (krn_audit fabric=1, which plans and builds under the bit and applies apply_fabric_bit; grd=1 adds the
+    K5-K7 broadcast launch check):** 830 runs / 857 programs clean (doors under both tables, 0 lock exposures with the
+    routers' writes counted, fence, K5-K7 including the 26 DED programs); coverage 55 cases clean (the 12 GCL split
+    refusals as before); 192 batched cases clean. Fabric off: 858 / 858 clean, as before.
+  - Not changed: the collectives' planning (ccl_model prices their 2D in0 reads unsplit; their kernels already split);
+    the bias reads' split (once per program) is not priced.
+
 ### 2.42 Bounds at or below their estimates; constants' provenance (PRV, 2026-12-16)
 
 Branch `tcheda/automatmul-prv` (from 0a122751070). Harness: the P8 / DBK19 offline planner (`pharn`, stub headers)

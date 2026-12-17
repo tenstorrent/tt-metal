@@ -13,6 +13,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "amm_phase.h"
+#include "amm_rd1.h"  // FAB: at global scope (astream_out.cpp includes it inside pa / pb: #pragma once)
 
 #pragma push_macro("kernel_main")  // a launcher wrapper may already rename kernel_main
 #undef kernel_main

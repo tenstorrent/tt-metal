@@ -217,6 +217,11 @@ inline uint32_t burst(uint32_t b) { return std::min(b, BURST); }
 // amm_rd1.h amm_dram_read: a DRAM read of `bytes` in pieces of <= 1024 B on NoC1, whole on NoC0
 inline uint32_t rd1(int noc, uint32_t bytes) { return noc == 1 ? std::min<uint32_t>(bytes, RVL_READ_MAX) : bytes; }
 inline constexpr uint8_t ALL_BANKS = 0xFF;
+// FAB (DESIGN.md 2.41 item 4): a kernel built with AMM_RD1 reads DRAM through amm_read / amm_dram_read (kernels/
+// amm_rd1.h): <= 1024 B per command on NoC1, whole on NoC0
+inline uint32_t rd1_if(const tt::tt_metal::KernelDescriptor& k, int noc, uint32_t bytes) {
+    return has_def(k, "AMM_RD1") ? rd1(noc, bytes) : bytes;
+}
 
 // ------------------------------------------------------------------------------------------- per-kernel table
 // Each entry: the DRAM requests of one kernel source, read from the source (lines cited). `rt` loops visit every core.
@@ -278,7 +283,7 @@ inline void k_in1_sender_writer(const KCtx& c) {  // mm2d_in1_sender_writer.cpp
             }
         }
         if (banks) {
-            c.read(cmd, banks, "in1 strips (lines 446-455)");
+            c.read(rd1_if(k, c.noc, cmd), banks, "in1 strips (lines 446-455; FAB: amm_read)");
         }
     } else if (a1.dram) {
         // tile by tile through the accessor (AMM_IN1_PIPE in1p_read lines 482-503, or the stock loop lines 640 / 962);
@@ -289,14 +294,15 @@ inline void k_in1_sender_writer(const KCtx& c) {  // mm2d_in1_sender_writer.cpp
             c.read(def_u(k, "AMM_IN1_TRB8", 1) * (a1.page ? a1.page : tb1), ALL_BANKS,
                    "in1 [N, K] K strips (AMM_IN1_TRB8: 8 reads of q tiles per column)");
         } else {
-            c.read(a1.page ? a1.page : tb1, ALL_BANKS, "in1 tiles (accessor)");
+            c.read(rd1_if(k, c.noc, a1.page ? a1.page : tb1), ALL_BANKS, "in1 tiles (accessor; FAB: amm_read_acc)");
         }
     }
     size_t off = 33 + a1.len + asp.len + ao.len;
     if (has_def(k, "FUSE_BIAS")) {
         const Acc ab = acc_at(k, off);
         if (ab.dram) {
-            c.read(ab.page ? ab.page : cb_page(c.pd, named_ct(k, "cb_bias").value_or(3)), ALL_BANKS, "bias tiles");
+            c.read(rd1_if(k, c.noc, ab.page ? ab.page : cb_page(c.pd, named_ct(k, "cb_bias").value_or(3))), ALL_BANKS,
+                   "bias tiles (FAB: amm_read_acc)");
         }
     }
     // output: AMM_2D_OWRITE / amm_obw (lines 66-77, 1056-1100, 1174), acked noc_async_write / Noc::async_write, skipped
@@ -333,8 +339,8 @@ inline void k_in0_sender_tt(const KCtx& c) {  // tt_mm2d_in0_sender.cpp (and in0
     // noc.async_read(s0, dfb_in0, in0_single_tile_size_bytes, page) per tile (lines 295-300); accessor at ct 28; the
     // sparsity read (line 212) needs batchB > 0 (ct 25 = 0 in every automatmul program)
     const Acc a0 = acc_at(c.k, 28);
-    if (a0.dram) {
-        c.read(a0.page ? a0.page : cb_page(c.pd, named_ct(c.k, "cb_in0").value_or(0)), ALL_BANKS,
+    if (a0.dram) {  // FAB: AMM_RD1 reads it through amm_read_acc (<= 1 KiB pieces on NoC1)
+        c.read(rd1_if(c.k, c.noc, a0.page ? a0.page : cb_page(c.pd, named_ct(c.k, "cb_in0").value_or(0))), ALL_BANKS,
                "in0 tiles (line 295)");
     }
     out_r1(c);
@@ -422,12 +428,13 @@ inline void k_astream(const KCtx& c, uint32_t ct_off, uint32_t rt_off, const std
         } else if (kt8 > 0 && !has_def(k, "AMM_IN_PSTRIDE")) {
             cmd = std::min(kr, kbmax) * act_tb;
         }
-        c.read(cmd, ALL_BANKS, "activation" + ph + " (lines 196-259)");
+        c.read(rd1_if(k, c.noc, cmd), ALL_BANKS, "activation" + ph + " (lines 196-259; FAB: amm_read)");
     }
     if (has_def(k, "AMM_BIAS")) {
         const Acc ab = acc_at(k, ct_off + 12 + ai.len + ao.len + 3);
         if (ab.dram) {
-            c.read(ab.page ? ab.page : cb_page(c.pd, def_u(k, "AMM_BIAS", 0)), ALL_BANKS, "bias" + ph + " (line 135)");
+            c.read(rd1_if(k, c.noc, ab.page ? ab.page : cb_page(c.pd, def_u(k, "AMM_BIAS", 0))), ALL_BANKS,
+                   "bias" + ph + " (line 135; FAB: amm_read_page)");
         }
     }
     if (out && ao.dram) {
@@ -445,12 +452,12 @@ inline void k_l1s_astream(const KCtx& c) {  // l1s_astream.cpp
     const Acc ao = acc_at(k, 22 + ai.len);
     const uint32_t act_tb = cb_page(c.pd, cb_in);
     if (in_mode == 1) {  // DRAM interleaved (lines 181-240): KT8 runs (line 198) or one tile per read
-        c.read(kt8 > 0 ? kr * act_tb : act_tb, ALL_BANKS, "activation (lines 197-238)");
+        c.read(rd1_if(k, c.noc, kt8 > 0 ? kr * act_tb : act_tb), ALL_BANKS, "activation (lines 197-238; FAB: amm_read)");
     }
     if (has_def(k, "AMM_BIAS")) {
         const Acc ab = acc_at(k, 22 + ai.len + ao.len);
         if (ab.dram) {
-            c.read(ab.page, ALL_BANKS, "bias (line 115)");
+            c.read(rd1_if(k, c.noc, ab.page), ALL_BANKS, "bias (line 115; FAB: amm_read_page)");
         }
     }
     if (out_mode == 0 && ao.dram) {  // interleaved output pages (line 376), acked
@@ -466,7 +473,8 @@ inline void k_wdist(const KCtx& c) {  // wdist.cpp
             continue;
         }
         for (uint32_t j = 0; j < ns && 7 + 5 * j + 2 < a.size(); ++j) {
-            c.read(a[7 + 5 * j + 2] * tb, uint8_t(1u << (a[7 + 5 * j] & 7)), "strip rows (line 67)");
+            c.read(rd1_if(c.k, c.noc, a[7 + 5 * j + 2] * tb), uint8_t(1u << (a[7 + 5 * j] & 7)),
+                   "strip rows (line 67; FAB: amm_read)");
         }
     }
 }
@@ -508,7 +516,7 @@ inline void k_xrd_out(const KCtx& c, const std::string& where) {  // xrd_wr.cpp 
 // Kernels with no DRAM access (their sources call no bank-id, accessor or address-generator API on DRAM)
 inline const std::set<std::string>& no_dram() {
     static const std::set<std::string> s{"tt_mm2d_in0_receiver.cpp", "compute.cpp", "mm2d_compute.cpp",
-                                         "mlp_compute.cpp"};
+                                         "mlp_compute.cpp", "in0d_mc.cpp"};
     return s;
 }
 
@@ -541,6 +549,12 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
             k_in0_sender_amm(c);
         } else if (b == "tt_mm2d_in0_sender.cpp" || b == "in0s_tt_wr.cpp") {
             k_in0_sender_tt(c);
+        } else if (b == "in0d_rd.cpp") {
+            // FAB: the dedicated sender's reader (line 47): one in0 tile (CB 0 page) per read, bank id built for its NoC
+            // (RISCV_0 / NoC0: the MRISC doors), whole
+            if (ct_at(k, 28) == 1) {
+                c.read(cb_page(pd, 0), ALL_BANKS, "in0 tiles (in0d_rd.cpp:47)");
+            }
         } else if (b == "in0r_wr.cpp") {
             out_r1(c);
         } else if (b == "in0r_il.cpp") {
@@ -751,6 +765,16 @@ inline Op fabric_edm_write() {
     o.what = "fabric router (EDM) payload writes to local DRAM, acked on NoC1";
     return o;
 }
+// FAB (DESIGN.md 2.41 item 4): a program built under the fabric bit: every NoC1 data-movement kernel gets AMM_RD1 (its
+// DRAM reads through kernels/amm_rd1.h, <= 1 KiB per command; a kernel without DRAM reads ignores it). The launch
+// check (check_program(..., fabric = true)) then proves the result, kernel by kernel through the table above.
+inline void apply_fabric_bit(tt::tt_metal::ProgramDescriptor& pd) {
+    for (auto& k : pd.kernels) {
+        if (dm_noc(k) == std::optional<int>(1) && !has_def(k, "AMM_RD1")) {
+            k.defines.emplace_back("AMM_RD1", "1");
+        }
+    }
+}
 inline void check_program(const tt::tt_metal::ProgramDescriptor& pd, const Doors& doors = legacy_doors(),
                           const std::string& what = "program", bool fabric = false) {
     const auto ops = program_ops(pd);
@@ -771,6 +795,18 @@ inline void check_program(const tt::tt_metal::ProgramDescriptor& pd, const Doors
     }
     if (const auto fe = fence_findings(pd, ops); !fe.empty()) {
         fail(fe[0].rule, fe[0].text);
+    }
+}
+
+// FAB (coordinator 2026-12-17): the launch check for every native program. The die's door table is the one of
+// blackhole_140_arch.yaml's two views (legacy / firmware-relocated, SYS-4948) its loader picked; the op does not read
+// which (no API returns a bank's endpoints), so the door rules are checked under both (a program clean under both is
+// clean on any die; 1-10 us each, once per built program) and the lock / fence rules once with the fabric bit.
+inline void check_program_all_tables(const tt::tt_metal::ProgramDescriptor& pd, const std::string& what, bool fabric) {
+    check_program(pd, legacy_doors(), what, fabric);
+    if (const auto d = door_findings(program_ops(pd), relocated_doors()); !d.empty()) {
+        throw std::runtime_error("automatmul " + what + ": " + d[0].rule + " (relocated door table): " + d[0].text +
+                                 " (DESIGN.md 2.41; AGENT_RULES DRAM door rule)");
     }
 }
 
