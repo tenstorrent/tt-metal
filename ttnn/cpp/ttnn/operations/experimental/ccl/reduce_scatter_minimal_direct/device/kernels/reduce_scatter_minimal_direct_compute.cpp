@@ -18,24 +18,16 @@
 //
 // The parity picks which half of cb_reduce holds this invocation's data, and is needed only on the
 // aliased path, where cb_reduce is this core's staging shard and remote senders write into it with no
-// flow control (half_stride_tiles is 0 otherwise, making the offset vanish).
+// flow control (half_stride_tiles is 0 otherwise, making the offset vanish). The invocation count comes from
+// the reader through cb_invocation.
 
-namespace detail {
-
-// copy-pasted from api/dataflow/dataflow_api.h
-FORCE_INLINE
-void noc_semaphore_set(volatile tt_l1_ptr uint32_t* sem_addr, uint32_t val) {
-    // set semaphore value to val
-    (*sem_addr) = val;
-}
-
-}  // namespace detail
 void kernel_main() {
     constexpr uint32_t tile_granularity = get_compile_time_arg_val(0);
     constexpr uint32_t num_devices = get_compile_time_arg_val(1);
     constexpr uint32_t cb_reduce_id = get_compile_time_arg_val(2);
     constexpr uint32_t cb_out_id = get_compile_time_arg_val(3);
     constexpr uint32_t half_stride_tiles = get_compile_time_arg_val(4);
+    constexpr uint32_t cb_invocation_id = get_compile_time_arg_val(5);
 
     constexpr uint32_t block_stride = tile_granularity;
     constexpr uint32_t group_pages = num_devices * tile_granularity;
@@ -47,11 +39,11 @@ void kernel_main() {
     // This core's partition of every slice: chunk_count chunks / tile_count tiles.
     const uint32_t chunk_count = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t tile_count = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t gen_addr = get_arg_val<uint32_t>(arg_idx++);  // this core's private invocation counter
 
-    auto* gen_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gen_addr);
-    invalidate_l1_cache();
-    const uint32_t invocation = *gen_ptr;
+    CircularBuffer cb_invocation(cb_invocation_id);
+    cb_invocation.wait_front(1);
+    const uint32_t invocation = read_tile_value(cb_invocation_id, 0, 0);
+    cb_invocation.pop_front(1);
     // Constant tile-index offset into the parity half. The CB read pointer still walks half 0 one group
     // per chunk (the reader pushes there), so this offset alone reaches the right half -- indices stay
     // inside the CB because chunk_count <= chunks_per_slice.
@@ -103,8 +95,4 @@ void kernel_main() {
 
         tiles_done += n;
     }
-
-    // Exactly one TRISC advances the shared counter, and only after all of this launch's work (pack is
-    // last in the unpack -> math -> pack chain). See the per-launch-state note at the top.
-    PACK((*gen_ptr = invocation + 1));
 }

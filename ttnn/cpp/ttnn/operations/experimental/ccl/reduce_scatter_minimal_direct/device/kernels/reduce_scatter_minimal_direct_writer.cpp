@@ -51,10 +51,13 @@ void kernel_main() {
     const uint32_t chunk_count = get_arg_val<uint32_t>(ai++);
     const uint32_t tile_start = get_arg_val<uint32_t>(ai++);
     const uint32_t tile_count = get_arg_val<uint32_t>(ai++);
-    const address_t gen_addr = get_arg_val<uint32_t>(ai++);     // this core's private invocation counter
-    const address_t arrival_sem = get_arg_val<uint32_t>(ai++);  // our source slot's counter on every peer
-    const uint8_t peer_core_x = get_arg_val<uint32_t>(ai++);    // mirror core (deterministic placement)
+    const address_t gen_addr = get_arg_val<uint32_t>(ai++);  // this core's private invocation counter
+    // Arrival counters of even and odd invocations, same addresses on every peer.
+    const address_t arrival_sems[2] = {get_arg_val<uint32_t>(ai), get_arg_val<uint32_t>(ai + 1)};
+    ai += 2;
+    const uint8_t peer_core_x = get_arg_val<uint32_t>(ai++);  // mirror core (deterministic placement)
     const uint8_t peer_core_y = get_arg_val<uint32_t>(ai++);
+    const uint32_t staging_shard_id = get_arg_val<uint32_t>(ai++);  // the mirror core's shard (aliased path)
     const uint32_t num_connections = get_arg_val<uint32_t>(ai++);  // 1 (fwd only) or 2 (fwd + bwd)
     const address_t init_sem = get_arg_val<uint32_t>(ai++);
     const uint8_t fwd_mcast_range = static_cast<uint8_t>(get_arg_val<uint32_t>(ai++));
@@ -74,7 +77,8 @@ void kernel_main() {
     ai += num_dests;
     size_t arg_for_fab = ai;  // fabric connection args are appended last
 
-    auto output_acc = TensorAccessor(output_args, output_addr);  // tiled (page = tile_bytes)
+    auto output_acc = TensorAccessor(output_args, output_addr);     // tiled (page = tile_bytes)
+    auto staging_acc = TensorAccessor(staging_args, staging_addr);  // chunk-paged, or one shard per core
 
     Noc noc;
     CircularBuffer cb_send(cb_send_id);
@@ -101,7 +105,10 @@ void kernel_main() {
     auto data_pkt = PacketHeaderPool::allocate_header(1);
     auto fused_pkt = PacketHeaderPool::allocate_header(1);
 
-    const uint64_t arrival_noc_addr = safe_get_noc_addr(peer_core_x, peer_core_y, arrival_sem, 0);
+    const uint64_t arrival_noc_addr = safe_get_noc_addr(peer_core_x, peer_core_y, arrival_sems[invocation & 1u], 0);
+    // Aliased path: the mirror core's staging shard, the destination's reduce CB.
+    const uint64_t staging_shard_noc_addr =
+        arrivals_in_cb ? ShardView(staging_acc).get_noc_addr(staging_shard_id, 0, 0) : 0u;
 
     // 1D routing takes the distance straight from the packet header's hop count, so a header is ready to
     // send once set_state has stamped num_hops on it. A 2D fabric instead routes by DESTINATION NODE:
@@ -168,10 +175,9 @@ void kernel_main() {
     for (uint32_t dst = 0; dst < num_dests; ++dst) {
         const uint8_t hops = static_cast<uint8_t>(get_arg_val<uint32_t>(dest_hops + dst));
         auto* sender = &fabric_connection.get(get_arg_val<uint32_t>(dest_conn + dst)).sender;
-        // Aliased path: our slot in the destination's reduce CB. The shard is height-sharded, so it sits
-        // at the same L1 address on the mirror core of every device -- our own staging address serves.
-        const uint32_t block_base =
-            arrivals_in_cb ? staging_addr + half_off_bytes + get_arg_val<uint32_t>(dest_block + dst) * chunk_bytes : 0u;
+        // Aliased path: our slot in the destination's reduce CB, as an offset into the staging shard.
+        const uint32_t block_offset =
+            arrivals_in_cb ? half_off_bytes + get_arg_val<uint32_t>(dest_block + dst) * chunk_bytes : 0u;
 
         fabric_api::fabric_unicast_noc_unicast_write_set_state<UnicastWriteUpdateMask::None>(data_pkt, hops);
         fabric_api::fabric_unicast_noc_fused_unicast_with_atomic_inc_set_state<
@@ -199,10 +205,8 @@ void kernel_main() {
                 if constexpr (arrivals_in_cb) {
                     // Chunk-major within the half: the destination's CB read pointer advances one
                     // num_devices-block group per chunk, so consecutive chunks are a group apart.
-                    dst_noc = safe_get_noc_addr(
-                        peer_core_x, peer_core_y, block_base + k * num_devices * chunk_bytes + t * tile_bytes, 0);
+                    dst_noc = staging_shard_noc_addr + block_offset + k * num_devices * chunk_bytes + t * tile_bytes;
                 } else {
-                    auto staging_acc = TensorAccessor(staging_args, staging_addr);  // chunk-paged
                     dst_noc =
                         tt::tt_fabric::addrgen_detail::get_noc_address(staging_acc, dst_page_base + k, t * tile_bytes);
                 }
