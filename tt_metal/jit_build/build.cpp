@@ -198,9 +198,7 @@ std::string existing_dir(const char* path) {
     return path;
 }
 
-// The user's home directory from the passwd entry, used when HOME is unset. It counts only
-// if it is ours, writable, and not group/world-writable: service accounts often have homes
-// like / or /tmp.
+// The user's home directory from the passwd entry, used when HOME is unset.
 std::string passwd_home_dir() {
     const long size_hint = sysconf(_SC_GETPW_R_SIZE_MAX);
     std::vector<char> buf(size_hint > 0 ? static_cast<size_t>(size_hint) : 16384);
@@ -209,16 +207,20 @@ std::string passwd_home_dir() {
     if (getpwuid_r(geteuid(), &pw, buf.data(), buf.size(), &result) != 0 || result == nullptr) {
         return {};
     }
-    std::string home = existing_dir(result->pw_dir);
-    struct stat st{};
-    if (home.empty() || stat(home.c_str(), &st) != 0 || st.st_uid != geteuid() || (st.st_mode & 022) != 0 ||
-        access(home.c_str(), W_OK) != 0) {
-        return {};
-    }
-    return home;
+    return result->pw_dir != nullptr && is_private_home_dir(result->pw_dir) ? result->pw_dir : std::string{};
 }
 
 }  // namespace
+
+bool is_private_home_dir(const std::string& dir) {
+    struct stat st{};
+    // Write and search: a 0600 home passes W_OK but can't be traversed to create .cache.
+    // The owner bits make root, which passes faccessat here, behave the same.
+    constexpr mode_t owner_wx = S_IWUSR | S_IXUSR;
+    return !dir.empty() && stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() &&
+           (st.st_mode & 022) == 0 && (st.st_mode & owner_wx) == owner_wx &&
+           faccessat(AT_FDCWD, dir.c_str(), W_OK | X_OK, AT_EACCESS) == 0;
+}
 
 std::string get_per_user_tmp_cache_root() {
     const char* tmpdir = std::getenv("TMPDIR");

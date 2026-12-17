@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
 #include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -74,7 +75,8 @@ std::string passwd_home() {
     }
     struct stat st{};
     if (stat(result->pw_dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 022) != 0 ||
-        access(result->pw_dir, W_OK) != 0) {
+        (st.st_mode & (S_IWUSR | S_IXUSR)) != (S_IWUSR | S_IXUSR) ||
+        faccessat(AT_FDCWD, result->pw_dir, W_OK | X_OK, AT_EACCESS) != 0) {
         return {};
     }
     return result->pw_dir;
@@ -146,6 +148,26 @@ TEST_F(DefaultCacheRootTest, PerUserTmpRootRejectsNoOwnerAccess) {
     fs::permissions(per_user_root(), fs::perms::owner_read | fs::perms::owner_write);
     EXPECT_ANY_THROW(get_per_user_tmp_cache_root());
     fs::permissions(per_user_root(), fs::perms::owner_all);
+}
+
+TEST_F(DefaultCacheRootTest, PrivateHomeDirChecks) {
+    const fs::path home = tmp_ / "home";
+    fs::create_directories(home);
+    fs::permissions(home, fs::perms::owner_all, fs::perm_options::replace);
+    EXPECT_TRUE(is_private_home_dir(home.string()));
+    fs::permissions(home, fs::perms::owner_all | fs::perms::group_write, fs::perm_options::replace);
+    EXPECT_FALSE(is_private_home_dir(home.string()));
+    EXPECT_FALSE(is_private_home_dir((tmp_ / "missing").string()));
+    EXPECT_FALSE(is_private_home_dir(""));
+}
+
+// A 0600 home passes W_OK but can't be traversed to create .cache.
+TEST_F(DefaultCacheRootTest, PrivateHomeDirRejectsNoSearch) {
+    const fs::path home = tmp_ / "home";
+    fs::create_directories(home);
+    fs::permissions(home, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace);
+    EXPECT_FALSE(is_private_home_dir(home.string()));
+    fs::permissions(home, fs::perms::owner_all, fs::perm_options::replace);
 }
 
 TEST_F(DefaultCacheRootTest, PerUserTmpRootIgnoresMissingTmpdir) {

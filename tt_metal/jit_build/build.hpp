@@ -43,6 +43,10 @@ std::string get_cache_root(const llrt::RunTimeOptions& rtoptions);
 // the passwd entry's home directory if it is ours and not shared, else get_per_user_tmp_cache_root().
 std::string get_default_root_path();
 
+// True if `dir` can hold the cache as a passwd home: a directory we own, can write and
+// traverse, and that isn't group/world-writable (service accounts often have homes like / or /tmp).
+bool is_private_home_dir(const std::string& dir);
+
 // ${TMPDIR:-/tmp}/tt-metal-cache-<uid>/, created 0700 (TMPDIR only if it is an absolute,
 // existing directory). Throws if it isn't a directory owned by the user with mode 0700.
 std::string get_per_user_tmp_cache_root();
