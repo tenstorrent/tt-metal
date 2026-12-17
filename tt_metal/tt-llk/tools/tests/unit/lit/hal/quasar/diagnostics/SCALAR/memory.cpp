@@ -250,22 +250,22 @@ void f()
 //--- constexpr-load-below-base.cpp
 #include "common.h"
 
-constexpr std::uint32_t bad = hs::load_local_operation(hal::gpr<0>(), LOCAL_REGS_BASE - 4u);
+constexpr auto bad = hs::load_local_operation(hal::gpr<0>(), LOCAL_REGS_BASE - 4u);
 
 //--- constexpr-load-at-end.cpp
 #include "common.h"
 
-constexpr std::uint32_t bad = hs::load_local_operation(hal::gpr<0>(), TILE_COUNTERS_BASE);
+constexpr auto bad = hs::load_local_operation(hal::gpr<0>(), TILE_COUNTERS_BASE);
 
 //--- constexpr-store-cfg-alias.cpp
 #include "common.h"
 
-constexpr std::uint32_t bad = hs::store_local_operation(hal::gpr<0>(), CFG_REGS_BASE);
+constexpr auto bad = hs::store_local_operation(hal::gpr<0>(), CFG_REGS_BASE);
 
 //--- constexpr-store-misaligned.cpp
 #include "common.h"
 
-constexpr std::uint32_t bad = hs::store_local_operation(hal::gpr<0>(), LOCAL_REGS_BASE + 2u);
+constexpr auto bad = hs::store_local_operation(hal::gpr<0>(), LOCAL_REGS_BASE + 2u);
 
 //--- runtime-lit-load-below.cpp
 #include "common.h"

@@ -23,32 +23,47 @@ constexpr Operation make_operation(std::uint32_t word);
  *
  * Only HAL encoders construct an Operation, so a kernel cannot issue a raw instruction word. It is one
  * 32-bit word, so a constexpr table of Operations selected at run time costs what a table of raw words does.
- * It converts to std::uint32_t for MOP programs and comparisons.
+ * The public immutable word makes Operation a structural template argument for hal::sequence.
+ * Conversion to a raw word is explicit: an instruction is never an implicit count, mask or index.
  *
  * @code
  * constexpr hal::Operation table[] = {
- *     hal::replay::operation(hal::replay::BufferRange {4, 6}),
- *     hal::mop::Runner<hal::mop::MopTemplate::Template0> {.count = 1, .mask = 0x1}.operation()};
+ *     hal::replay::operation(hal::replay::Range<4, 6> {}),
+ *     hal::replay::operation(hal::replay::Range<10, 2> {})};
  * hal::run(table[index]);
  * @endcode
  */
 class [[nodiscard]] Operation
 {
 public:
-    constexpr operator std::uint32_t() const
+    const std::uint32_t word;
+
+    explicit constexpr operator std::uint32_t() const
     {
-        return word_;
+        return word;
+    }
+
+    friend constexpr bool operator==(Operation lhs, Operation rhs)
+    {
+        return lhs.word == rhs.word;
+    }
+
+    friend constexpr bool operator==(Operation lhs, std::uint32_t rhs)
+    {
+        return lhs.word == rhs;
+    }
+
+    friend constexpr bool operator==(std::uint32_t lhs, Operation rhs)
+    {
+        return lhs == rhs.word;
     }
 
 private:
-    constexpr explicit Operation(const std::uint32_t word) : word_(word)
+    constexpr explicit Operation(const std::uint32_t encoding) : word(encoding)
     {
     }
 
-    std::uint32_t word_;
-
     friend constexpr Operation detail::make_operation(std::uint32_t word);
-    friend void run(Operation operation);
 };
 
 namespace detail
@@ -65,6 +80,12 @@ inline __attribute__((always_inline)) void run_immediate()
 {
     TTI_INSN(Word);
 }
+
+template <Operation Op>
+inline __attribute__((always_inline)) void run_immediate()
+{
+    run_immediate<Op.word>();
+}
 } // namespace detail
 
 /**
@@ -76,7 +97,7 @@ inline __attribute__((always_inline)) void run_immediate()
  */
 inline __attribute__((always_inline)) void run(const Operation operation)
 {
-    TT_INSN(operation.word_);
+    TT_INSN(operation.word);
 }
 
 } // namespace hal

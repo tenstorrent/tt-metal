@@ -53,11 +53,11 @@ extern "C" __attribute__((noinline, used)) void issue_every_nop()
 
 extern "C" __attribute__((noinline, used)) void store_encoded_nops(std::uint32_t* words)
 {
-    words[0] = nop::thread_operation();
-    words[1] = nop::scalar_operation();
-    words[2] = nop::vector_operation();
-    words[3] = nop::unpacker_operation<hal::unpack::Engine::Unpacker0>();
-    words[4] = nop::unpacker_operation<hal::unpack::Engine::Unpacker1>();
+    words[0] = nop::thread_operation().word;
+    words[1] = nop::scalar_operation().word;
+    words[2] = nop::vector_operation().word;
+    words[3] = nop::unpacker_operation<hal::unpack::Engine::Unpacker0>().word;
+    words[4] = nop::unpacker_operation<hal::unpack::Engine::Unpacker1>().word;
 }
 
 extern "C" __attribute__((noinline, used)) void reference_store_encoded_nops(std::uint32_t* words)

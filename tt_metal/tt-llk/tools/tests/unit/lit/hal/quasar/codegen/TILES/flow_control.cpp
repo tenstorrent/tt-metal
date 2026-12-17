@@ -82,15 +82,75 @@ extern "C" __attribute__((noinline, used)) void reference_insn_runtime(const std
     TT_POP_TILES(0x3u, num_tiles, id);
 }
 
+// Split DFBs in llk_io_pack.h and llk_io_unpack.h bind the counter IDs and
+// fanout at runtime. Even for a fixed eight-tile block each credit is a live
+// share. One representative transfer separates waits from credit updates.
+extern "C" __attribute__((noinline, used)) void dfb_split_push(const std::uint32_t *ids, std::uint32_t count)
+{
+    const auto share = 8u / count;
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        tiles::counter(ids[i]).wait_free<Target::Pack>(share);
+    }
+    TTI_PACR0_TILE(0u, 0u, 0u, 1u);
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        tiles::counter(ids[i]).push<tiles::PackerMask::Packer0>(share);
+    }
+}
+
+extern "C" __attribute__((noinline, used)) void reference_dfb_split_push(const std::uint32_t *ids, std::uint32_t count)
+{
+    const auto share = 8u / count;
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        TT_WAIT_FREE(ckernel::p_stall::STALL_PACK, share, ids[i]);
+    }
+    TTI_PACR0_TILE(0u, 0u, 0u, 1u);
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        TT_PUSH_TILES(0x1u, share, ids[i]);
+    }
+}
+
+extern "C" __attribute__((noinline, used)) void dfb_split_pop(const std::uint32_t *ids, std::uint32_t count)
+{
+    const auto share = 8u / count;
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        tiles::counter(ids[i]).wait_tiles<Target::Unpack>(share);
+    }
+    hal::sync::wait::unit_idle<hal::sync::BusyUnit::Sync>();
+    TTI_UNPACR0_TILE(0u, 0u, 0u, 1u);
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        tiles::counter(ids[i]).pop<tiles::UnpackerMask::Unpacker01>(share);
+    }
+}
+
+extern "C" __attribute__((noinline, used)) void reference_dfb_split_pop(const std::uint32_t *ids, std::uint32_t count)
+{
+    const auto share = 8u / count;
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        TT_WAIT_TILES(ckernel::p_stall::STALL_UNPACK, share, ids[i]);
+    }
+    ckernel::wait_sync_idle();
+    TTI_UNPACR0_TILE(0u, 0u, 0u, 1u);
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        TT_POP_TILES(0x3u, share, ids[i]);
+    }
+}
+
 // -----------------------------------------------------------------------------
 // MOP Template 1 composition with .operation() encoders
 // -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void program_mop_with_tiles()
 {
-    hal::mop::program(hal::mop::loop(
-        1u,
+    hal::mop::program(hal::mop::loop<1u>(
         tiles::counter<2>().operation().wait_tiles<Target::Unpack>(1u),
-        hal::mop::loop(4u, tiles::counter<2>().operation().pop<tiles::UnpackerMask::Unpacker0>(1u)),
+        hal::mop::loop<4u>(tiles::counter<2>().operation().pop<tiles::UnpackerMask::Unpacker0>(1u)),
         tiles::counter<3>().operation().push<tiles::PackerMask::Packer0>(4u)));
 }
 
@@ -101,7 +161,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_mop_with_tiles
     constexpr std::uint32_t push_op = TT_OP_PUSH_TILES(0x1u, 4u, 3u);
 
     hal::sync::wait::mop_expander_idle();
-    auto* const regs              = reinterpret_cast<volatile mop_config_regs_t*>(MOP_CFG_BASE);
+    auto *const regs              = reinterpret_cast<volatile mop_config_regs_t *>(MOP_CFG_BASE);
     regs->MOP_CONFIG              = MOP_CONFIG_REGS__CONFIG__SW_CONTROL_bm;
     regs->BANK0_LOOP0_LEN         = 1u;
     regs->BANK0_LOOP1_LEN         = 4u;

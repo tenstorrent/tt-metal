@@ -230,22 +230,22 @@ void f()
 //--- alu-imm-oob.cpp
 #include "common.h"
 
-constexpr std::uint32_t bad = hs::add_operation(hal::gpr<0>(), hal::gpr<1>(), hs::imm(64u));
+constexpr auto bad = hs::add_operation(hal::gpr<0>(), hal::gpr<1>(), hs::imm(64u));
 
 //--- shift-imm-oob.cpp
 #include "common.h"
 
-constexpr std::uint32_t bad = hs::shift_left_operation(hal::gpr<0>(), hal::gpr<1>(), hs::imm(32u));
+constexpr auto bad = hs::shift_left_operation(hal::gpr<0>(), hal::gpr<1>(), hs::imm(32u));
 
 //--- set-low-oob.cpp
 #include "common.h"
 
-constexpr std::uint32_t bad = hs::set_operation(hal::gpr_low<0>(), 0x10000u);
+constexpr auto bad = hs::set_operation(hal::gpr_low<0>(), 0x10000u);
 
 //--- set-high-oob.cpp
 #include "common.h"
 
-constexpr std::uint32_t bad = hs::set_operation(hal::gpr_high<0>(), 0x10000u);
+constexpr auto bad = hs::set_operation(hal::gpr_high<0>(), 0x10000u);
 
 //--- runtime-lit-alu-oob.cpp
 #include "common.h"

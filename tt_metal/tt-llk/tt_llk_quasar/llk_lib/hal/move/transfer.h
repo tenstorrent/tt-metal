@@ -7,9 +7,8 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "../sequence.h"
 #include "../utils/helpers.h"
-#include "../utils/operation.h"
-#include "../utils/validate.h"
 #include "ckernel_ops.h"
 #include "types.h"
 
@@ -102,7 +101,8 @@ inline constexpr bool is_valid_route_v<SrcB, SrcA> = true;
 /**
  * @brief Describe one Matrix-Unit row move (`MOVA2D`, `MOVB2D`, `MOVD2A`, `MOVD2B`, or `MOVB2A`).
  *
- * Both `.rows` and `.address_modifier` must be provided explicitly.
+ * Provide `.rows` and `.address_modifier` explicitly. Pass the complete descriptor, including
+ * immediate row offsets, to `operation<Descriptor>()` or `transfer<Descriptor>()`.
  */
 template <typename Source, typename Destination>
 struct Transfer
@@ -114,9 +114,6 @@ struct Transfer
     RowCount rows {0u};
     hal::rwc::AddrModId address_modifier = detail::UNSET_ADDR_MOD;
     RouteOptions<Source, Destination> options {};
-
-    /** @brief Encode this move instruction without issuing it (validates via `hal::detail::require`). */
-    [[nodiscard]] constexpr __attribute__((always_inline)) hal::Operation operation() const;
 };
 
 namespace detail
@@ -226,71 +223,69 @@ constexpr bool has_valid_from_alignment(const Transfer<Source, Destination>& t)
     return is_aligned_for_rows(t.from.row.value, t.rows);
 }
 
-template <typename Source, typename Destination>
-constexpr bool has_valid_to_alignment(const Transfer<Source, Destination>& t)
-{
-    return is_aligned_for_rows(t.to.row.value, t.rows);
-}
-
-// Shared Layer 1 rules driving validate(), independent require_valid() checks, and check_transfer().
-#define HAL_MOVE_FOR_EACH_TRANSFER_CHECK(CHECK, t)                                                                                                          \
-    CHECK(InvalidAddrMod, hal::rwc::detail::is_valid((t).address_modifier), "move address_modifier must be a valid hal::rwc::AddrModId in [0, 7]")          \
-    CHECK(InvalidOptions, has_valid_modes(t), "move DestAccess or route options contain an invalid enum value")                                             \
-    CHECK(InvalidRows, is_valid_rows(t), "move transfer rows must be 1, 4, or 8 (<= MATH_ROWS; 4 or 8 for MOVB2D Row/Scalar broadcast)")                    \
-    CHECK(FromRowOutOfRange, is_valid_row_range((t).from), "move from.row exceeds register capacity (0..63 Src, 0..1023 Normal16, 0..511 Normal32/Low32)")  \
-    CHECK(ToRowOutOfRange, is_valid_row_range((t).to), "move to.row exceeds register capacity (0..63 Src, 0..1023 Normal16, 0..511 Normal32/Low32)")        \
-    CHECK(FromRowUnaligned, !is_valid_rows(t) || has_valid_from_alignment(t), "move from.row must be aligned to rows (except MOVB2D Row/Scalar broadcast)") \
-    CHECK(ToRowUnaligned, !is_valid_rows(t) || has_valid_to_alignment(t), "move to.row must be aligned to rows")
-
 enum class TransferError : std::uint8_t
 {
     None = 0u,
-#define HAL_MOVE_ENUM_ENTRY(name, pred, msg) name,
-    HAL_MOVE_FOR_EACH_TRANSFER_CHECK(HAL_MOVE_ENUM_ENTRY, _)
-#undef HAL_MOVE_ENUM_ENTRY
+    InvalidAddrMod,
+    InvalidOptions,
+    InvalidRows,
+    FromRowOutOfRange,
+    ToRowOutOfRange,
+    FromRowUnaligned,
+    ToRowUnaligned,
 };
 
+// The span planner can retry a narrower candidate; a single transfer reports the first error.
 template <typename Source, typename Destination>
 constexpr TransferError validate(const Transfer<Source, Destination>& t)
 {
-#define HAL_MOVE_VALIDATE_STEP(name, pred, msg) \
-    if (!(pred))                                \
-    {                                           \
-        return TransferError::name;             \
+    if (!hal::rwc::detail::is_valid(t.address_modifier))
+    {
+        return TransferError::InvalidAddrMod;
     }
-    HAL_MOVE_FOR_EACH_TRANSFER_CHECK(HAL_MOVE_VALIDATE_STEP, t)
-#undef HAL_MOVE_VALIDATE_STEP
+    if (!has_valid_modes(t))
+    {
+        return TransferError::InvalidOptions;
+    }
+    if (!is_valid_rows(t))
+    {
+        return TransferError::InvalidRows;
+    }
+    if (!is_valid_row_range(t.from))
+    {
+        return TransferError::FromRowOutOfRange;
+    }
+    if (!is_valid_row_range(t.to))
+    {
+        return TransferError::ToRowOutOfRange;
+    }
+    if (!has_valid_from_alignment(t))
+    {
+        return TransferError::FromRowUnaligned;
+    }
+    if (!is_aligned_for_rows(t.to.row.value, t.rows))
+    {
+        return TransferError::ToRowUnaligned;
+    }
     return TransferError::None;
-}
-
-template <typename Source, typename Destination>
-constexpr bool is_valid(const Transfer<Source, Destination>& t)
-{
-    return validate(t) == TransferError::None;
-}
-
-template <typename Source, typename Destination>
-inline constexpr __attribute__((always_inline)) void require_valid(const Transfer<Source, Destination>& t)
-{
-#define HAL_MOVE_REQUIRE_STEP(name, pred, msg) hal::detail::require(pred, msg);
-    HAL_MOVE_FOR_EACH_TRANSFER_CHECK(HAL_MOVE_REQUIRE_STEP, t)
-#undef HAL_MOVE_REQUIRE_STEP
 }
 
 template <auto Descriptor>
 constexpr bool check_transfer()
 {
     constexpr TransferError err = validate(Descriptor);
-#define HAL_MOVE_STATIC_CHECK(name, pred, msg) static_assert(err != TransferError::name, msg);
-    HAL_MOVE_FOR_EACH_TRANSFER_CHECK(HAL_MOVE_STATIC_CHECK, Descriptor)
-#undef HAL_MOVE_STATIC_CHECK
+    static_assert(err != TransferError::InvalidAddrMod, "move address_modifier must be a valid hal::rwc::AddrModId in [0, 7]");
+    static_assert(err != TransferError::InvalidOptions, "move DestAccess or route options contain an invalid enum value");
+    static_assert(err != TransferError::InvalidRows, "move transfer rows must be 1, 4, or 8 (<= MATH_ROWS; 4 or 8 for MOVB2D Row/Scalar broadcast)");
+    static_assert(err != TransferError::FromRowOutOfRange, "move from.row exceeds register capacity (0..63 Src, 0..1023 Normal16, 0..511 Normal32/Low32)");
+    static_assert(err != TransferError::ToRowOutOfRange, "move to.row exceeds register capacity (0..63 Src, 0..1023 Normal16, 0..511 Normal32/Low32)");
+    static_assert(err != TransferError::FromRowUnaligned, "move from.row must be aligned to rows (except MOVB2D Row/Scalar broadcast)");
+    static_assert(err != TransferError::ToRowUnaligned, "move to.row must be aligned to rows");
     return err == TransferError::None;
 }
 
-#undef HAL_MOVE_FOR_EACH_TRANSFER_CHECK
-
-template <bool Debug>
-inline constexpr __attribute__((always_inline)) std::uint32_t encode_a2d(const Transfer<SrcA, Dest> t)
+template <bool Debug = false>
+constexpr std::uint32_t encode(const Transfer<SrcA, Dest> t)
 {
     const std::uint32_t lo   = static_cast<std::uint32_t>(is_32b_low(t.to.access));
     const std::uint32_t src  = t.from.row.value;
@@ -307,8 +302,8 @@ inline constexpr __attribute__((always_inline)) std::uint32_t encode_a2d(const T
     }
 }
 
-template <bool Debug>
-inline constexpr __attribute__((always_inline)) std::uint32_t encode_b2d(const Transfer<SrcB, Dest> t)
+template <bool Debug = false>
+constexpr std::uint32_t encode(const Transfer<SrcB, Dest> t)
 {
     const std::uint32_t lo        = static_cast<std::uint32_t>(is_32b_low(t.to.access));
     const std::uint32_t src       = t.from.row.value;
@@ -326,17 +321,7 @@ inline constexpr __attribute__((always_inline)) std::uint32_t encode_b2d(const T
     }
 }
 
-inline constexpr __attribute__((always_inline)) std::uint32_t encode(const Transfer<SrcA, Dest> t)
-{
-    return encode_a2d<false>(t);
-}
-
-inline constexpr __attribute__((always_inline)) std::uint32_t encode(const Transfer<SrcB, Dest> t)
-{
-    return encode_b2d<false>(t);
-}
-
-inline constexpr __attribute__((always_inline)) std::uint32_t encode(const Transfer<Dest, SrcA> t)
+constexpr std::uint32_t encode(const Transfer<Dest, SrcA> t)
 {
     return TT_OP_MOVD2A(
         static_cast<std::uint32_t>(is_32b_low(t.from.access)),
@@ -346,7 +331,7 @@ inline constexpr __attribute__((always_inline)) std::uint32_t encode(const Trans
         t.from.row.value);
 }
 
-inline constexpr __attribute__((always_inline)) std::uint32_t encode(const Transfer<Dest, SrcB> t)
+constexpr std::uint32_t encode(const Transfer<Dest, SrcB> t)
 {
     return TT_OP_MOVD2B(
         static_cast<std::uint32_t>(is_32b_low(t.from.access)),
@@ -357,40 +342,30 @@ inline constexpr __attribute__((always_inline)) std::uint32_t encode(const Trans
         t.from.row.value);
 }
 
-inline constexpr __attribute__((always_inline)) std::uint32_t encode(const Transfer<SrcB, SrcA> t)
+constexpr std::uint32_t encode(const Transfer<SrcB, SrcA> t)
 {
     return TT_OP_MOVB2A(t.to.row.value, static_cast<std::uint32_t>(hal::to_underlying(t.address_modifier)), transfer_size_bits(t.rows), t.from.row.value);
 }
 
-inline constexpr __attribute__((always_inline)) std::uint32_t encode_debug(const Transfer<SrcA, Dest> t)
-{
-    return encode_a2d<true>(t);
-}
-
-inline constexpr __attribute__((always_inline)) std::uint32_t encode_debug(const Transfer<SrcB, Dest> t)
-{
-    return encode_b2d<true>(t);
-}
-
 } // namespace detail
 
-template <typename Source, typename Destination>
-inline constexpr __attribute__((always_inline)) hal::Operation Transfer<Source, Destination>::operation() const
+/** @brief Encode one compile-time-validated @ref Transfer without issuing it. */
+template <auto Descriptor>
+[[nodiscard]] constexpr std::enable_if_t<detail::is_transfer_v<std::remove_cv_t<decltype(Descriptor)>>, hal::Operation> operation()
 {
-    detail::require_valid(*this);
-    return hal::detail::make_operation(detail::encode(*this));
+    if constexpr (detail::check_transfer<Descriptor>())
+    {
+        constexpr auto op = hal::detail::make_operation(detail::encode(Descriptor));
+        return op;
+    }
+    return hal::detail::make_operation(TT_OP_NOP);
 }
 
-/**
- * @brief Issue one runtime-capable @ref Transfer instruction.
- *
- * @note Uses `hal::detail::require` (best-effort compile-time folding at `-O1+`; runtime trap only
- *       with `ENABLE_LLK_ASSERT`). Prefer `transfer<Descriptor>()` for guaranteed compile-time checks.
- */
-template <typename Source, typename Destination>
-inline __attribute__((always_inline)) void transfer(const Transfer<Source, Destination> desc)
+/** @brief Lower a single transfer through its normal validated encoder. */
+template <typename Source, typename Destination, Transfer<Source, Destination> Descriptor>
+constexpr auto as_sequence(std::integral_constant<Transfer<Source, Destination>, Descriptor>)
 {
-    hal::run(desc.operation());
+    return hal::Sequence<operation<Descriptor>()> {};
 }
 
 /** @brief Return the instruction count (`1`) of a compile-time-validated @ref Transfer. */
@@ -408,46 +383,30 @@ template <auto Descriptor>
 template <auto Descriptor>
 inline __attribute__((always_inline)) std::enable_if_t<detail::is_transfer_v<std::remove_cv_t<decltype(Descriptor)>>> transfer()
 {
-    if constexpr (detail::check_transfer<Descriptor>())
-    {
-        hal::detail::run_immediate<static_cast<std::uint32_t>(Descriptor.operation())>();
-    }
+    hal::run(hal::sequence<Descriptor>);
 }
 
 /** @brief Debug moves (`MOVDBGA2D`, `MOVDBGB2D`) bypassing source-bank ready waits (`src_mask = 0`). */
 namespace debug
 {
 
-/** @brief Encode `MOVDBGA2D` without issuing it. */
-[[nodiscard]] inline constexpr __attribute__((always_inline)) hal::Operation operation(const Transfer<SrcA, Dest> desc)
+/** @brief Encode `MOVDBGA2D` or `MOVDBGB2D` without issuing it. */
+template <auto Descriptor>
+[[nodiscard]] constexpr std::enable_if_t<detail::is_debug_transfer_v<std::remove_cv_t<decltype(Descriptor)>>, hal::Operation> operation()
 {
-    detail::require_valid(desc);
-    return hal::detail::make_operation(detail::encode_debug(desc));
-}
-
-/** @brief Encode `MOVDBGB2D` without issuing it. */
-[[nodiscard]] inline constexpr __attribute__((always_inline)) hal::Operation operation(const Transfer<SrcB, Dest> desc)
-{
-    detail::require_valid(desc);
-    return hal::detail::make_operation(detail::encode_debug(desc));
-}
-
-/** @brief Issue one runtime-capable debug move (`MOVDBGA2D` or `MOVDBGB2D`). */
-template <typename Source, typename Destination>
-inline __attribute__((always_inline)) std::enable_if_t<detail::is_debug_transfer_v<Transfer<Source, Destination>>> transfer(
-    const Transfer<Source, Destination> desc)
-{
-    hal::run(debug::operation(desc));
+    if constexpr (detail::check_transfer<Descriptor>())
+    {
+        constexpr auto op = hal::detail::make_operation(detail::encode<true>(Descriptor));
+        return op;
+    }
+    return hal::detail::make_operation(TT_OP_NOP);
 }
 
 /** @brief Issue one compile-time-validated debug move (`MOVDBGA2D` or `MOVDBGB2D`). */
 template <auto Descriptor>
 inline __attribute__((always_inline)) std::enable_if_t<detail::is_debug_transfer_v<std::remove_cv_t<decltype(Descriptor)>>> transfer()
 {
-    if constexpr (detail::check_transfer<Descriptor>())
-    {
-        hal::detail::run_immediate<static_cast<std::uint32_t>(debug::operation(Descriptor))>();
-    }
+    hal::detail::run_immediate<static_cast<std::uint32_t>(debug::operation<Descriptor>())>();
 }
 
 } // namespace debug

@@ -10,7 +10,6 @@
 #include "../rwc/types.h"
 #include "../utils/helpers.h"
 #include "../utils/register_geometry.h"
-#include "../utils/validate.h"
 
 namespace hal::move
 {
@@ -68,19 +67,15 @@ inline constexpr RowCount Four {4u};
 inline constexpr RowCount Eight {8u};
 inline constexpr RowCount Face {16u};
 
-/** @brief Return the row count of @p count whole 16-row faces (`1..64`). */
-[[nodiscard]] inline constexpr __attribute__((always_inline)) RowCount faces(const std::uint32_t count)
+/** @brief Return the row count of @p Count whole 16-row faces (`1..64`). */
+template <std::uint32_t Count>
+[[nodiscard]] constexpr RowCount faces()
 {
-    hal::detail::require(count >= 1u && count <= DEST_FACES, "face count must be in [1, 64]");
-    return RowCount {static_cast<std::uint16_t>(count * ROWS_PER_FACE)};
+    static_assert(Count >= 1u && Count <= DEST_FACES, "face count must be in [1, 64]");
+    return RowCount {static_cast<std::uint16_t>(Count * ROWS_PER_FACE)};
 }
 
 } // namespace rows
-
-class FaceIndex;
-
-/** @brief Select a register face (`0..63`); e.g. `face(2)` or `face(2).row(4)`. */
-[[nodiscard]] inline constexpr __attribute__((always_inline)) FaceIndex face(std::uint32_t index);
 
 /** @brief Validated 16-row face handle constructed via @ref face; converts to @ref SrcRow / @ref DestRow. */
 class FaceIndex
@@ -92,11 +87,12 @@ public:
         return face_ * ROWS_PER_FACE;
     }
 
-    /** @brief Return one row within this face (`face * 16 + row`, `row` in `[0, 15]`). */
-    [[nodiscard]] inline constexpr __attribute__((always_inline)) std::uint32_t row(const std::uint32_t row) const
+    /** @brief Return one row within this face (`face * 16 + Row`, `Row` in `[0, 15]`). */
+    template <std::uint32_t Row>
+    [[nodiscard]] constexpr std::uint32_t row() const
     {
-        hal::detail::require(row < ROWS_PER_FACE, "row within a face must be in [0, 15]");
-        return face_ * ROWS_PER_FACE + row;
+        static_assert(Row < ROWS_PER_FACE, "row within a face must be in [0, 15]");
+        return first_row() + Row;
     }
 
 private:
@@ -106,13 +102,16 @@ private:
 
     std::uint32_t face_;
 
-    friend constexpr FaceIndex face(std::uint32_t index);
+    template <std::uint32_t Index>
+    friend constexpr FaceIndex face();
 };
 
-[[nodiscard]] inline constexpr __attribute__((always_inline)) FaceIndex face(const std::uint32_t index)
+/** @brief Select a register face (`0..63`); e.g. `face<2>()` or `face<2>().row<4>()`. */
+template <std::uint32_t Index>
+[[nodiscard]] constexpr FaceIndex face()
 {
-    hal::detail::require(index < DEST_FACES, "face index must be in [0, 63]");
-    return FaceIndex {index};
+    static_assert(Index < DEST_FACES, "face index must be in [0, 63]");
+    return FaceIndex {Index};
 }
 
 /** @brief Source-bank (`SrcA` / `SrcB`) immediate row offset (`0..63`). */
@@ -182,14 +181,6 @@ template <std::int32_t Offset>
 {
     static_assert(Offset >= -DEST_ROW_OFFSET_LIMIT && Offset < DEST_ROW_OFFSET_LIMIT, "counter-relative Dest row offset must fit 10 signed bits (-512..511)");
     return detail::make_relative_dest_row(static_cast<std::uint32_t>(Offset) & DEST_RELATIVE_ROW_MASK);
-}
-
-/** @brief Encode a runtime signed 10-bit counter-relative Dest row offset (`<-512..511>`). */
-[[nodiscard]] inline constexpr __attribute__((always_inline)) DestRow relative_row(const std::int32_t offset)
-{
-    hal::detail::require(
-        offset >= -DEST_ROW_OFFSET_LIMIT && offset < DEST_ROW_OFFSET_LIMIT, "counter-relative Dest row offset must fit 10 signed bits (-512..511)");
-    return detail::make_relative_dest_row(static_cast<std::uint32_t>(offset) & DEST_RELATIVE_ROW_MASK);
 }
 
 /** @brief SrcA register-file endpoint and immediate row location (`0..63`). */

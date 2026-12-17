@@ -27,6 +27,7 @@
 #include "ckernel_ops.h"
 #include "hal/mop.h"
 #include "hal/rwc.h"
+#include "hal/sync.h"
 #include "hal/tensix_registers.h"
 
 //--- codegen.cpp
@@ -68,10 +69,10 @@ extern "C" __attribute__((noinline, used)) void reference_zero_src_ops()
 // -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void zero_dest_constants()
 {
-    tr::Dest.zero_row<tr::DestMode::Bit16, hal::rwc::addr_mod<0>>(12u);
-    tr::Dest.zero_row<tr::DestMode::Bit32, hal::rwc::addr_mod<3>, tr::ZeroFlagAction::ClearZero>(511u);
-    tr::Dest.zero_face<tr::DestMode::Bit16, hal::rwc::addr_mod<2>>(63u);
-    tr::Dest.zero_face<tr::DestMode::Bit32, hal::rwc::addr_mod<7>, tr::ZeroFlagAction::ClearZero>(31u);
+    tr::Dest.zero_row<tr::DestMode::Bit16, hal::rwc::addr_mod<0>, 12u>();
+    tr::Dest.zero_row<tr::DestMode::Bit32, hal::rwc::addr_mod<3>, 511u, tr::ZeroFlagAction::ClearZero>();
+    tr::Dest.zero_face<tr::DestMode::Bit16, hal::rwc::addr_mod<2>, 63u>();
+    tr::Dest.zero_face<tr::DestMode::Bit32, hal::rwc::addr_mod<7>, 31u, tr::ZeroFlagAction::ClearZero>();
     tr::Dest.zero_half(tr::DestHalf::Lower);
     tr::Dest.zero_half(tr::DestHalf::Upper);
     tr::Dest.zero_all();
@@ -91,21 +92,46 @@ extern "C" __attribute__((noinline, used)) void reference_zero_dest_constants()
 }
 
 // -----------------------------------------------------------------------------
-// ZEROACC: runtime row, face, and DestHalf must match TT_ZEROACC cleanly
+// ZEROACC: immediate row and face clears alongside a runtime DestHalf
 // -----------------------------------------------------------------------------
-extern "C" __attribute__((noinline, used)) void zero_dest_runtime(const std::uint32_t row_offset, const std::uint32_t face_index, const tr::DestHalf half)
+extern "C" __attribute__((noinline, used)) void zero_dest_runtime(const tr::DestHalf half)
 {
-    tr::Dest.zero_row<tr::DestMode::Bit16, hal::rwc::addr_mod<1>>(row_offset);
-    tr::Dest.zero_face<tr::DestMode::Bit32, hal::rwc::addr_mod<4>>(face_index);
+    tr::Dest.zero_row<tr::DestMode::Bit16, hal::rwc::addr_mod<1>, 0u>();
+    tr::Dest.zero_face<tr::DestMode::Bit32, hal::rwc::addr_mod<4>, 0u>();
     tr::Dest.zero_half(half);
 }
 
-extern "C" __attribute__((noinline, used)) void reference_zero_dest_runtime(
-    const std::uint32_t row_offset, const std::uint32_t face_index, const std::uint32_t half)
+extern "C" __attribute__((noinline, used)) void reference_zero_dest_runtime(const std::uint32_t half)
 {
-    TT_ZEROACC(ckernel::p_zeroacc::CLR_SPECIFIC, 0u, 0u, 1u, row_offset);
-    TT_ZEROACC(ckernel::p_zeroacc::CLR_16, 1u, 0u, 4u, face_index);
+    TTI_ZEROACC(ckernel::p_zeroacc::CLR_SPECIFIC, 0u, 0u, 1u, 0u);
+    TTI_ZEROACC(ckernel::p_zeroacc::CLR_16, 1u, 0u, 4u, 0u);
     TT_ZEROACC(ckernel::p_zeroacc::CLR_HALF, 0u, 0u, 0u, half);
+}
+
+// SyncHalf pack completion in llk_pack_common.h clears the active half,
+// releases the Pack client, then advances the bank for the next section.
+extern "C" __attribute__((noinline, used)) std::uint32_t alternating_dest_halves(std::uint32_t half, std::uint32_t sections)
+{
+    for (std::uint32_t i = 0; i < sections; ++i)
+    {
+        hal::sync::wait::stall<hal::sync::StallTarget::Fpu, hal::sync::StallCondition::Packer0Idle, hal::sync::StallCondition::SfpuIdle>();
+        tr::Dest.zero_half(static_cast<tr::DestHalf>(half));
+        tr::Dest.pulse_dvalid<tr::DestClient::Pack>();
+        half ^= 1u;
+    }
+    return half;
+}
+
+extern "C" __attribute__((noinline, used)) std::uint32_t reference_alternating_dest_halves(std::uint32_t half, std::uint32_t sections)
+{
+    for (std::uint32_t i = 0; i < sections; ++i)
+    {
+        TTI_STALLWAIT(ckernel::p_stall::STALL_MATH, ckernel::p_stall::NOTHING, ckernel::p_stall::WAIT_SFPU, ckernel::p_stall::PACK);
+        TT_ZEROACC(ckernel::p_zeroacc::CLR_HALF, 0u, 0u, 0u, half);
+        TTI_CLEARDVALID(0u, 0u, 0u, 0u, ckernel::p_cleardvalid::PACK, 0u);
+        half ^= 1u;
+    }
+    return half;
 }
 
 // -----------------------------------------------------------------------------
@@ -113,10 +139,9 @@ extern "C" __attribute__((noinline, used)) void reference_zero_dest_runtime(
 // -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void program_mop_with_clear()
 {
-    hal::mop::program(hal::mop::loop(
-        1u,
+    hal::mop::program(hal::mop::loop<1u>(
         (tr::SrcA | tr::SrcB).operation().zero<tr::SrcBank::All>(),
-        hal::mop::loop(4u, tr::Dest.operation().zero_face<tr::DestMode::Bit16, hal::rwc::addr_mod<1>>(0u)),
+        hal::mop::loop<4u>(tr::Dest.operation().zero_face<tr::DestMode::Bit16, hal::rwc::addr_mod<1>, 0u>()),
         tr::Dest.operation().zero_all()));
 }
 
@@ -152,26 +177,12 @@ extern "C" __attribute__((noinline, used)) void assert_valid_constants()
 {
     tr::SrcA.zero<tr::SrcBank::Read>();
     (tr::SrcA | tr::SrcB).zero<tr::SrcBank::All>();
-    tr::Dest.zero_row<tr::DestMode::Bit16, hal::rwc::addr_mod<0>>(1023u);
-    tr::Dest.zero_row<tr::DestMode::Bit32, hal::rwc::addr_mod<0>>(511u);
-    tr::Dest.zero_face<tr::DestMode::Bit16, hal::rwc::addr_mod<0>>(63u);
-    tr::Dest.zero_face<tr::DestMode::Bit32, hal::rwc::addr_mod<0>>(31u);
+    tr::Dest.zero_row<tr::DestMode::Bit16, hal::rwc::addr_mod<0>, 1023u>();
+    tr::Dest.zero_row<tr::DestMode::Bit32, hal::rwc::addr_mod<0>, 511u>();
+    tr::Dest.zero_face<tr::DestMode::Bit16, hal::rwc::addr_mod<0>, 63u>();
+    tr::Dest.zero_face<tr::DestMode::Bit32, hal::rwc::addr_mod<0>, 31u>();
     tr::Dest.zero_half(tr::DestHalf::Upper);
     tr::Dest.zero_all();
-}
-
-// ASSERT-LABEL: <checked_zero_dest_row>:
-// ASSERT: ebreak
-extern "C" __attribute__((noinline, used)) void checked_zero_dest_row(const std::uint32_t row)
-{
-    tr::Dest.zero_row<tr::DestMode::Bit16, hal::rwc::addr_mod<0>>(row);
-}
-
-// ASSERT-LABEL: <checked_zero_dest_face>:
-// ASSERT: ebreak
-extern "C" __attribute__((noinline, used)) void checked_zero_dest_face(const std::uint32_t face)
-{
-    tr::Dest.zero_face<tr::DestMode::Bit32, hal::rwc::addr_mod<0>>(face);
 }
 
 // ASSERT-LABEL: <checked_zero_dest_half_enum>:

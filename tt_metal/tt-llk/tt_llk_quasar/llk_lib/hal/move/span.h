@@ -219,7 +219,7 @@ constexpr PlanMeta walk_plan(const Span<Source, Destination>& span, EmitFn&& emi
                 .address_modifier = mod,
                 .options          = step_options(span.options, w),
             };
-            if (is_valid(cand))
+            if (validate(cand) == TransferError::None)
             {
                 chosen       = cand;
                 chosen_width = w;
@@ -272,10 +272,11 @@ constexpr bool check_plan()
     return Meta.error == PlanError::None;
 }
 
-template <auto Encoded, std::size_t... Is>
-inline __attribute__((always_inline)) void emit_ops(std::index_sequence<Is...>)
+template <auto Descriptor, std::size_t... Is>
+constexpr auto plan_sequence(std::index_sequence<Is...>)
 {
-    (hal::detail::run_immediate<Encoded.ops[Is]>(), ...);
+    constexpr auto encoded = plan_ops<sizeof...(Is)>(Descriptor);
+    return hal::Sequence<hal::detail::make_operation(encoded.ops[Is])...> {};
 }
 
 } // namespace detail
@@ -292,16 +293,19 @@ template <auto SpanDesc>
     return 0u;
 }
 
+/** @brief Lower the validated span to its ordered MOV operations. */
+template <typename Source, typename Destination, Span<Source, Destination> Descriptor>
+constexpr auto as_sequence(std::integral_constant<Span<Source, Destination>, Descriptor>)
+{
+    constexpr auto count = instruction_count<Descriptor>();
+    return detail::plan_sequence<Descriptor>(std::make_index_sequence<count> {});
+}
+
 /** @brief Emit a compile-time @ref Span as immediate `MOV*` instructions. */
 template <auto SpanDesc>
 inline __attribute__((always_inline)) std::enable_if_t<detail::is_span_v<std::remove_cv_t<decltype(SpanDesc)>>> transfer()
 {
-    constexpr detail::PlanMeta meta = detail::plan_meta(SpanDesc);
-    if constexpr (detail::check_plan<meta>())
-    {
-        constexpr auto encoded = detail::plan_ops<meta.count>(SpanDesc);
-        detail::emit_ops<encoded>(std::make_index_sequence<meta.count> {});
-    }
+    hal::run(hal::sequence<SpanDesc>);
 }
 
 /** @brief Return the total instruction count across two or more compile-time @ref Transfer / @ref Span descriptors. */
@@ -322,9 +326,7 @@ inline __attribute__((always_inline)) std::enable_if_t<
     (detail::is_descriptor_v<std::remove_cv_t<decltype(Rest)>> && ...)>
 transfer()
 {
-    transfer<First>();
-    transfer<Second>();
-    (transfer<Rest>(), ...);
+    hal::run(hal::sequence<First, Second, Rest...>);
 }
 
 } // namespace hal::move

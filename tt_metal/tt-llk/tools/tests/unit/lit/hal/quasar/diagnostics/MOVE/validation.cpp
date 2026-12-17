@@ -56,10 +56,13 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/span-transpose-multi-unaligned.cpp 2>&1 | FileCheck %s --check-prefix=PLAN_TRNSP
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/span-transpose-multi-nonface.cpp 2>&1 | FileCheck %s --check-prefix=PLAN_TRNSP
 //
-// Layer 1 runtime-capable require() rejections (best-effort at -O3 with -UENABLE_LLK_ASSERT):
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/req-mova2d-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/req-debug-unaligned.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/req-mixed-runtime-const-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
+// Static checks and rejection of dynamic calls must not depend on optimization or LLK assertions.
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} -O0 -UENABLE_LLK_ASSERT %t/operation-oob.cpp 2>&1 | FileCheck %s --check-prefix=BAD_FROM_RANGE
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} -O0 -UENABLE_LLK_ASSERT %t/debug-operation-unaligned.cpp 2>&1 | FileCheck %s --check-prefix=BAD_FROM_ALIGN
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} -O0 -UENABLE_LLK_ASSERT %t/debug-transfer-bad-mod.cpp 2>&1 | FileCheck %s --check-prefix=BAD_ADDRMOD
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} -O0 -UENABLE_LLK_ASSERT %t/retired-api.cpp 2>&1 | FileCheck %s --check-prefix=RETIRED
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} -O0 -UENABLE_LLK_ASSERT %t/dynamic-config.cpp 2>&1 | FileCheck %s --check-prefix=DYNAMIC
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} -O0 -UENABLE_LLK_ASSERT %t/invalid-faces.cpp 2>&1 | FileCheck %s --check-prefix=BAD_FACE
 //
 // Semantic factories and variadic composition rejections:
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/factory-invalid-route.cpp 2>&1 | FileCheck %s --check-prefix=NO_MATCH
@@ -93,7 +96,21 @@
 // PLAN_SRC_OVF: error: static assertion failed: Span from.row + rows exceeds source register capacity
 // PLAN_DST_OVF: error: static assertion failed: Span to.row + rows exceeds destination register capacity
 // PLAN_TRNSP: error: static assertion failed: MOVD2B transpose span must stay within one 16-row face
-// COMPILE_TIME_REQUIRE: error: call to '{{.*}}fail_compile_time{{.*}}' declared with attribute error: HAL requirement violated by a compile-time constant
+// RETIRED: error: no matching function for call to 'transfer(
+// RETIRED: error: {{.*}}has no member named 'operation'
+// RETIRED: error: no matching function for call to 'operation(
+// RETIRED: error: no matching function for call to 'transfer(
+// RETIRED: error: no matching function for call to 'operation(
+// RETIRED: error: no matching function for call to 'relative_row(
+// DYNAMIC: error: {{.*}}'width' is not a constant expression
+// DYNAMIC: error: {{.*}}'mod' is not a constant expression
+// DYNAMIC: error: {{.*}}'access' is not a constant expression
+// DYNAMIC: error: {{.*}}'broadcast' is not a constant expression
+// DYNAMIC: error: {{.*}}'transpose' is not a constant expression
+// DYNAMIC: error: {{.*}}'row' is not a constant expression
+// BAD_FACE-DAG: error: static assertion failed: face count must be in [1, 64]
+// BAD_FACE-DAG: error: static assertion failed: face index must be in [0, 63]
+// BAD_FACE-DAG: error: static assertion failed: row within a face must be in [0, 15]
 // clang-format on
 
 //--- standalone-types.cpp
@@ -108,9 +125,9 @@ static_assert(mv::rows::One.value == 1u);
 static_assert(mv::rows::Four.value == 4u);
 static_assert(mv::rows::Eight.value == 8u);
 static_assert(mv::rows::Face.value == 16u);
-static_assert(mv::rows::faces(4u).value == 64u);
-static_assert(mv::face(2u).first_row() == 32u);
-static_assert(mv::face(2u).row(5u) == 37u);
+static_assert(mv::rows::faces<4>().value == 64u);
+static_assert(mv::face<2>().first_row() == 32u);
+static_assert(mv::face<2>().row<5>() == 37u);
 
 constexpr mv::DestRow rel_neg = mv::relative_row<-8>();
 static_assert(rel_neg.value == 1016u && rel_neg.is_relative);
@@ -118,7 +135,7 @@ static_assert(rel_neg.value == 1016u && rel_neg.is_relative);
 constexpr mv::DestRow rel_pos = mv::relative_row<511>();
 static_assert(rel_pos.value == 511u && rel_pos.is_relative);
 
-constexpr mv::DestRow abs_row = mv::face(3u);
+constexpr mv::DestRow abs_row = mv::face<3>();
 static_assert(abs_row.value == 48u && !abs_row.is_relative);
 
 constexpr mv::Dest d_norm32 {32u, mv::DestAccess::Normal32};
@@ -138,41 +155,27 @@ constexpr rwc::AddrModId M3 {3u};
 constexpr rwc::AddrModId M7 {7u};
 
 // Bit-exact encoding parity across all 7 opcodes.
-static_assert(
-    static_cast<std::uint32_t>(
-        mv::Transfer<mv::SrcA, mv::Dest> {.from = {16u}, .to = {64u, mv::DestAccess::Low32}, .rows = mv::rows::Eight, .address_modifier = M3}.operation()) ==
-    TT_OP_MOVA2D(1u, 16u, 3u, 2u, 64u));
-static_assert(
-    static_cast<std::uint32_t>(mv::Transfer<mv::SrcB, mv::Dest> {
-        .from             = {5u},
-        .to               = {24u, mv::DestAccess::Low32},
-        .rows             = mv::rows::Eight,
-        .address_modifier = M7,
-        .options          = {.broadcast = mv::Broadcast::Scalar},
-    }
-                                   .operation()) == TT_OP_MOVB2D(1u, 5u, 7u, 2u, 1u, 24u | 1u));
-static_assert(
-    static_cast<std::uint32_t>(mv::Transfer<mv::SrcB, mv::Dest> {
-        .from = {3u}, .to = {12u}, .rows = mv::rows::Four, .address_modifier = M0, .options = {.broadcast = mv::Broadcast::Row}}
-                                   .operation()) == TT_OP_MOVB2D(0u, 3u, 0u, 1u, 0u, 12u | 1u));
-static_assert(
-    static_cast<std::uint32_t>(
-        mv::Transfer<mv::Dest, mv::SrcA> {.from = {32u, mv::DestAccess::Low32}, .to = {8u}, .rows = mv::rows::Four, .address_modifier = M3}.operation()) ==
-    TT_OP_MOVD2A(1u, 8u, 3u, 1u, 32u));
-static_assert(
-    static_cast<std::uint32_t>(mv::Transfer<mv::Dest, mv::SrcB> {
-        .from = {8u, mv::DestAccess::Normal32}, .to = {8u}, .rows = mv::rows::Eight, .address_modifier = M7, .options = {.transpose = true}}
-                                   .operation()) == TT_OP_MOVD2B(0u, 8u, 7u, 2u, 1u, 8u));
-static_assert(
-    static_cast<std::uint32_t>(mv::Transfer<mv::SrcB, mv::SrcA> {.from = {32u}, .to = {16u}, .rows = mv::rows::Eight, .address_modifier = M0}.operation()) ==
-    TT_OP_MOVB2A(16u, 0u, 2u, 32u));
-static_assert(
-    static_cast<std::uint32_t>(mv::debug::operation(mv::Transfer<mv::SrcA, mv::Dest> {
-        .from = {8u}, .to = {16u}, .rows = mv::rows::Eight, .address_modifier = M3})) == TT_OP_MOVDBGA2D(0u, 8u, 3u, 2u, 16u));
-static_assert(
-    static_cast<std::uint32_t>(mv::debug::operation(mv::Transfer<mv::SrcB, mv::Dest> {
-        .from = {7u}, .to = {16u}, .rows = mv::rows::Eight, .address_modifier = M0, .options = {.broadcast = mv::Broadcast::Row}})) ==
-    TT_OP_MOVDBGB2D(0u, 7u, 0u, 2u, 0u, 16u | 1u));
+constexpr mv::Transfer<mv::SrcA, mv::Dest> a2d {.from = {16u}, .to = {64u, mv::DestAccess::Low32}, .rows = mv::rows::Eight, .address_modifier = M3};
+constexpr mv::Transfer<mv::SrcB, mv::Dest> scalar {
+    .from = {5u}, .to = {24u, mv::DestAccess::Low32}, .rows = mv::rows::Eight, .address_modifier = M7, .options = {.broadcast = mv::Broadcast::Scalar}};
+constexpr mv::Transfer<mv::SrcB, mv::Dest> row {
+    .from = {3u}, .to = {12u}, .rows = mv::rows::Four, .address_modifier = M0, .options = {.broadcast = mv::Broadcast::Row}};
+constexpr mv::Transfer<mv::Dest, mv::SrcA> d2a {.from = {32u, mv::DestAccess::Low32}, .to = {8u}, .rows = mv::rows::Four, .address_modifier = M3};
+constexpr mv::Transfer<mv::Dest, mv::SrcB> d2b {
+    .from = {8u, mv::DestAccess::Normal32}, .to = {8u}, .rows = mv::rows::Eight, .address_modifier = M7, .options = {.transpose = true}};
+constexpr mv::Transfer<mv::SrcB, mv::SrcA> b2a {.from = {32u}, .to = {16u}, .rows = mv::rows::Eight, .address_modifier = M0};
+constexpr mv::Transfer<mv::SrcA, mv::Dest> dbg_a2d {.from = {8u}, .to = {16u}, .rows = mv::rows::Eight, .address_modifier = M3};
+constexpr mv::Transfer<mv::SrcB, mv::Dest> dbg_b2d {
+    .from = {7u}, .to = {16u}, .rows = mv::rows::Eight, .address_modifier = M0, .options = {.broadcast = mv::Broadcast::Row}};
+
+static_assert(mv::operation<a2d>() == TT_OP_MOVA2D(1u, 16u, 3u, 2u, 64u));
+static_assert(mv::operation<scalar>() == TT_OP_MOVB2D(1u, 5u, 7u, 2u, 1u, 24u | 1u));
+static_assert(mv::operation<row>() == TT_OP_MOVB2D(0u, 3u, 0u, 1u, 0u, 12u | 1u));
+static_assert(mv::operation<d2a>() == TT_OP_MOVD2A(1u, 8u, 3u, 1u, 32u));
+static_assert(mv::operation<d2b>() == TT_OP_MOVD2B(0u, 8u, 7u, 2u, 1u, 8u));
+static_assert(mv::operation<b2a>() == TT_OP_MOVB2A(16u, 0u, 2u, 32u));
+static_assert(mv::debug::operation<dbg_a2d>() == TT_OP_MOVDBGA2D(0u, 8u, 3u, 2u, 16u));
+static_assert(mv::debug::operation<dbg_b2d>() == TT_OP_MOVDBGB2D(0u, 7u, 0u, 2u, 0u, 16u | 1u));
 
 static_assert(mv::instruction_count<mv::Transfer<mv::SrcA, mv::Dest> {.from = {0u}, .to = {0u}, .rows = mv::rows::Eight, .address_modifier = M0}>() == 1u);
 
@@ -203,7 +206,7 @@ static_assert(
     2u);
 static_assert(
     mv::instruction_count<mv::Span<mv::Dest, mv::SrcB> {
-        .from = {0u}, .to = {0u}, .rows = mv::rows::faces(2u), .address_modifier = M1, .options = {.transpose = true}}>() == 4u);
+        .from = {0u}, .to = {0u}, .rows = mv::rows::faces<2>(), .address_modifier = M1, .options = {.transpose = true}}>() == 4u);
 static_assert(
     mv::instruction_count<mv::Span<mv::Dest, mv::SrcB> {
         .from = {4u}, .to = {4u}, .rows = mv::rows::Eight, .address_modifier = M1, .options = {.transpose = true}}>() == 2u);
@@ -221,7 +224,7 @@ static_assert(
     mv::instruction_count<mv::Span<mv::SrcB, mv::Dest> {
         .from             = {0u},
         .to               = {mv::relative_row<-8>(), mv::DestAccess::Normal16},
-        .rows             = mv::rows::faces(64u),
+        .rows             = mv::rows::faces<64>(),
         .address_modifier = M1,
         .options          = {.broadcast = mv::Broadcast::Row},
     }>() == 128u);
@@ -229,7 +232,7 @@ static_assert(
     mv::instruction_count<mv::Span<mv::SrcB, mv::Dest> {
         .from             = {0u},
         .to               = {mv::relative_row<-8>(), mv::DestAccess::Normal32},
-        .rows             = mv::rows::faces(32u),
+        .rows             = mv::rows::faces<32>(),
         .address_modifier = M1,
         .options          = {.broadcast = mv::Broadcast::Row},
     }>() == 64u);
@@ -277,7 +280,7 @@ constexpr bool same_span_header(const mv::Span<From, To>& a, const mv::Span<From
 constexpr auto hold    = rwc::addr_mod<1>;
 constexpr auto advance = mv::Modifiers {.intermediate = rwc::addr_mod<1>, .final = rwc::addr_mod<0>};
 
-constexpr auto f_copy_a2d = mv::copy_rows(mv::SrcA {mv::face(1u)}, mv::Dest {32, mv::DestAccess::Low32}, mv::rows::Eight, hold);
+constexpr auto f_copy_a2d = mv::copy_rows(mv::SrcA {mv::face<1>()}, mv::Dest {32, mv::DestAccess::Low32}, mv::rows::Eight, hold);
 constexpr mv::Span<mv::SrcA, mv::Dest> m_copy_a2d {
     .from             = {16u},
     .to               = {32u, mv::DestAccess::Low32},
@@ -317,7 +320,7 @@ static_assert(f_trnsp.rows.value == 16u && f_trnsp.options.transpose && f_trnsp.
 
 // Variadic instruction_count across heterogeneous Transfer & Span descriptors (including >32 ops).
 constexpr mv::Transfer<mv::SrcA, mv::Dest> one_op {.from = {0u}, .to = {0u}, .rows = mv::rows::Eight, .address_modifier = hold};
-constexpr auto read_4   = mv::transpose_rows(mv::Dest {0}, mv::SrcB {0}, mv::rows::faces(4u), hold);
+constexpr auto read_4   = mv::transpose_rows(mv::Dest {0}, mv::SrcB {0}, mv::rows::faces<4>(), hold);
 constexpr auto write_f0 = mv::copy_face(mv::SrcB {0}, mv::Dest {0}, hold);
 constexpr auto write_f1 = mv::copy_face(mv::SrcB {16}, mv::Dest {32}, hold);
 constexpr auto write_f2 = mv::copy_face(mv::SrcB {32}, mv::Dest {16}, hold);
@@ -332,7 +335,7 @@ static_assert(mv::instruction_count<read_4, write_f0, write_f1, write_f2, write_
 
 std::uint32_t probe()
 {
-    return hal::move::face(2u);
+    return hal::move::face<2>();
 }
 
 //--- face-private-ctor.cpp
@@ -634,7 +637,7 @@ void probe()
     hal::move::transfer<hal::move::Span<hal::move::Dest, hal::move::SrcB> {
         .from             = {0u},
         .to               = {8u},
-        .rows             = hal::move::rows::faces(2u),
+        .rows             = hal::move::rows::faces<2>(),
         .address_modifier = hal::rwc::AddrModId {0u},
         .options          = {.transpose = true},
     }>();
@@ -654,33 +657,72 @@ void probe()
     }>();
 }
 
-//--- req-mova2d-oob.cpp
+//--- operation-oob.cpp
 #include "hal/move/transfer.h"
 
-extern "C" void probe()
+void probe()
 {
-    hal::move::transfer(hal::move::Transfer<hal::move::SrcA, hal::move::Dest> {
-        .from = {64u}, .to = {0u}, .rows = hal::move::rows::One, .address_modifier = hal::rwc::AddrModId {0u}});
+    (void)hal::move::operation<hal::move::Transfer<hal::move::SrcA, hal::move::Dest> {
+        .from = {64u}, .to = {0u}, .rows = hal::move::rows::One, .address_modifier = hal::rwc::AddrModId {0u}}>();
 }
 
-//--- req-debug-unaligned.cpp
+//--- debug-operation-unaligned.cpp
 #include "hal/move/transfer.h"
 
-extern "C" void probe()
+void probe()
 {
-    hal::move::debug::transfer(hal::move::Transfer<hal::move::SrcA, hal::move::Dest> {
-        .from = {4u}, .to = {0u}, .rows = hal::move::rows::Eight, .address_modifier = hal::rwc::AddrModId {0u}});
+    (void)hal::move::debug::operation<hal::move::Transfer<hal::move::SrcA, hal::move::Dest> {
+        .from = {4u}, .to = {0u}, .rows = hal::move::rows::Eight, .address_modifier = hal::rwc::AddrModId {0u}}>();
 }
 
-//--- req-mixed-runtime-const-oob.cpp
-#include <cstdint>
-
+//--- debug-transfer-bad-mod.cpp
 #include "hal/move/transfer.h"
 
-extern "C" void probe(const std::uint32_t runtime_src)
+void probe()
 {
-    hal::move::transfer(hal::move::Transfer<hal::move::SrcA, hal::move::Dest> {
-        .from = {runtime_src}, .to = {1024u}, .rows = hal::move::rows::One, .address_modifier = hal::rwc::AddrModId {0u}});
+    hal::move::debug::transfer<hal::move::Transfer<hal::move::SrcB, hal::move::Dest> {
+        .from = {0u}, .to = {0u}, .rows = hal::move::rows::One, .address_modifier = hal::rwc::AddrModId {8u}}>();
+}
+
+//--- retired-api.cpp
+#include "hal/move/transfer.h"
+
+namespace mv = hal::move;
+
+void probe(mv::Transfer<mv::SrcB, mv::Dest> desc, std::int32_t offset)
+{
+    mv::transfer(desc);
+    (void)desc.operation();
+    (void)mv::operation(desc);
+    mv::debug::transfer(desc);
+    (void)mv::debug::operation(desc);
+    (void)mv::relative_row(offset);
+}
+
+//--- dynamic-config.cpp
+#include "hal/move/span.h"
+
+namespace mv = hal::move;
+
+void probe(mv::RowCount width, hal::rwc::AddrModId mod, mv::DestAccess access, mv::Broadcast broadcast, bool transpose, std::uint32_t row)
+{
+    constexpr hal::rwc::AddrModId hold {0u};
+    mv::transfer<mv::Transfer<mv::SrcA, mv::Dest> {.rows = width, .address_modifier = hold}>();
+    (void)mv::operation<mv::Transfer<mv::SrcA, mv::Dest> {.rows = mv::rows::Four, .address_modifier = mod}>();
+    mv::debug::transfer<mv::Transfer<mv::SrcA, mv::Dest> {.to = {0u, access}, .rows = mv::rows::Four, .address_modifier = hold}>();
+    (void)mv::debug::operation<mv::Transfer<mv::SrcB, mv::Dest> {.rows = mv::rows::Four, .address_modifier = hold, .options = {.broadcast = broadcast}}>();
+    mv::transfer<mv::Span<mv::Dest, mv::SrcB> {.rows = mv::rows::Face, .address_modifier = hold, .options = {.transpose = transpose}}>();
+    (void)mv::operation<mv::Transfer<mv::SrcA, mv::Dest> {.from = {row}, .rows = mv::rows::One, .address_modifier = hold}>();
+}
+
+//--- invalid-faces.cpp
+#include "hal/move/types.h"
+
+void probe()
+{
+    (void)hal::move::rows::faces<65>();
+    (void)hal::move::face<64>();
+    (void)hal::move::face<0>().row<16>();
 }
 
 //--- factory-invalid-route.cpp
@@ -815,7 +857,7 @@ void probe()
     constexpr auto bad = hal::move::broadcast_row(
         hal::move::SrcB {0},
         hal::move::Dest {hal::move::relative_row<0>(), hal::move::DestAccess::Normal32},
-        hal::move::rows::faces(33u),
+        hal::move::rows::faces<33>(),
         hal::rwc::addr_mod<0>);
     hal::move::transfer<bad>();
 }
@@ -868,7 +910,7 @@ constexpr auto face_trnsp = mv::transpose_face(mv::Dest {0}, mv::SrcB {0}, hold)
 static_assert(mv::instruction_count<face_trnsp>() == 4u);
 
 // Full 4-face transpose-dest (read + 4 face writes) uses 32 four-row ops (exact Math replay capacity).
-constexpr auto read_4   = mv::transpose_rows(mv::Dest {0}, mv::SrcB {0}, mv::rows::faces(4u), hold);
+constexpr auto read_4   = mv::transpose_rows(mv::Dest {0}, mv::SrcB {0}, mv::rows::faces<4>(), hold);
 constexpr auto write_f0 = mv::copy_face(mv::SrcB {0}, mv::Dest {0}, hold);
 constexpr auto write_f1 = mv::copy_face(mv::SrcB {16}, mv::Dest {32}, hold);
 constexpr auto write_f2 = mv::copy_face(mv::SrcB {32}, mv::Dest {16}, hold);
@@ -876,7 +918,7 @@ constexpr auto write_f3 = mv::copy_face(mv::SrcB {48}, mv::Dest {48}, hold);
 static_assert(mv::instruction_count<read_4, write_f0, write_f1, write_f2, write_f3>() == 32u);
 
 // Full 16-bit Dest broadcast (1024 rows) uses 256 four-row ops; 6-row broadcast lowers to 4 + 1 + 1.
-constexpr auto full_dest_bcast = mv::broadcast_row(mv::SrcB {0}, mv::Dest {0}, mv::rows::faces(64u), hold);
+constexpr auto full_dest_bcast = mv::broadcast_row(mv::SrcB {0}, mv::Dest {0}, mv::rows::faces<64>(), hold);
 static_assert(mv::instruction_count<full_dest_bcast>() == 256u);
 
 constexpr auto six_row_bcast = mv::broadcast_row(mv::SrcB {3}, mv::Dest {0}, mv::RowCount {6u}, hold);
