@@ -6,6 +6,7 @@
   python km_model.py design           # per-expert compute vs DRAM time of every (group, blocks-per-core) layout at 32 / 64 rows, cores used
   python km_model.py handshake        # modelled us / expert of the credit / valid hand-shake: serial credit vs pre-granted (audit D-790)
   python km_model.py sens             # saving at 32 rows vs the two unmeasured kernel parameters (fixed us, slope us)
+  python km_model.py c5 --h0 F --h1 F [--stock-jsonl G] [--k2a8-jsonl H]   # C5 (KV_TWOTILE_K7 s4): B = 8 K = 7 as two 32-row halves; exit 0 CALL_TWICE / 10 CONDITIONAL / 12 WEIGHT_REUSE / 3 no data
   python km_model.py readout --jsonl F [--stock-jsonl G]   # the KM chip window: fit RG us = F + s A, saving vs the stock curve, verdict (exit 0 PASS / 10 CONDITIONAL / 12 STOP / 3 no data)
 
 Everything is [E] until the KM chip cell runs.  Anchors [M]: stock moe_compute LoFi 32 rows (G-M0, D-702) = 48.8 + 4.161 A us / layer; K2a rows 8 (D-222 / D-227) = 17 + 3.8..3.99 A; K2a rows 16 = 5.74 us /
@@ -257,14 +258,78 @@ def readout(path: str, stock_path: str | None = None):
     raise SystemExit({"PASS": 0, "CONDITIONAL": 10, "STOP": 12}[verdict])
 
 
+C5_CALL_TWICE_US = 290.0  # KV_TWOTILE_K7 s4: RG-32 x2 per layer <= 290 us (11.3 ms / round at 39 layers): the 64-row MoE costs two calls, T's MoE gain over P is zero
+C5_STOP_US = 330.0  # above: the call-twice floor eats the K=7 win (round > ~1.3x the 32-row round): the weight-reuse 64-row path is worth its weeks
+
+
+def _us(d):
+    return d["gate_up_us"]["median"] + d["down_us"]["median"]
+
+
+def c5_readout(h0_path: str, h1_path: str, stock_path: str | None = None, k2a8_path: str | None = None):
+    """C5 records: ``bench_cmm_pcc.py --rows 32 --shared --real_routing <half0|half1> --time 1`` of the SAME round i (case ``real{i}_c{chip}`` of both files = the two tiles of one
+    B = 8 K = 7 round, ``km_cut_route.py``).  Per layer: RG-32 x2 = us(half0) + us(half1) averaged over the paired cases.  ``stock_path``: ``bench_wide_experts.py --src replay --B 8
+    --widths 4`` records (ev wide_op, us at W = 4 = one 32-row tile) -> stock x2; ``k2a8_path``: ``bench_cmm_pcc.py --rows 8 --real_routing <blocks>`` -> mean K2a rows-8 call x 8.
+    Verdict: <= 290 us CALL_TWICE (exit 0), <= 330 CONDITIONAL (10), else WEIGHT_REUSE (12)."""
+    import json
+
+    def load(path):
+        out = {}
+        for l in open(path):
+            d = json.loads(l)
+            if (
+                d.get("ev") == "cmm_pcc"
+                and "gate_up_us" in d
+                and "down_us" in d
+                and str(d.get("case", "")).startswith("real")
+            ):
+                out[d["case"]] = (d["active"], _us(d))  # real rounds only (the 4 synthetic edge cases are not rounds)
+        return out
+
+    h0, h1 = load(h0_path), load(h1_path)
+    both = sorted(set(h0) & set(h1))
+    if len(both) < 3:
+        print(json.dumps(dict(verdict="NO_DATA", paired=len(both))))
+        raise SystemExit(3)
+    rg2 = float(np.mean([h0[c][1] + h1[c][1] for c in both]))
+    out = dict(
+        cases=len(both),
+        rg32_x2_us_per_layer=round(rg2, 2),
+        rg32_x2_ms_per_round=round(rg2 * LAYERS_MOE / 1000, 3),
+        A_half0=round(float(np.mean([h0[c][0] for c in both])), 1),
+        A_half1=round(float(np.mean([h1[c][0] for c in both])), 1),
+        rg32_single_us=round(rg2 / 2, 2),
+    )
+    if stock_path:
+        st = [json.loads(l) for l in open(stock_path)]
+        st = [d["us"] for d in st if d.get("ev") == "wide_op" and d.get("W") == 4]
+        if st:
+            out.update(stock_x2_us_per_layer=round(2 * float(np.mean(st)), 2), stock_cases=len(st))
+            out["saving_vs_stock_x2_us_per_layer"] = round(out["stock_x2_us_per_layer"] - rg2, 2)
+    if k2a8_path:
+        k = [v[1] for v in load(k2a8_path).values()]
+        if k:
+            out.update(k2a8_x8_us_per_layer=round(8 * float(np.mean(k)), 2), k2a8_cases=len(k))
+    verdict = "CALL_TWICE" if rg2 <= C5_CALL_TWICE_US else "CONDITIONAL" if rg2 <= C5_STOP_US else "WEIGHT_REUSE"
+    out["verdict"] = verdict
+    out["rule"] = dict(call_twice_le_us=C5_CALL_TWICE_US, weight_reuse_gt_us=C5_STOP_US)
+    print(json.dumps(out))
+    raise SystemExit({"CALL_TWICE": 0, "CONDITIONAL": 10, "WEIGHT_REUSE": 12}[verdict])
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["table", "design", "sens", "readout", "handshake"])
+    ap.add_argument("cmd", choices=["table", "design", "sens", "readout", "handshake", "c5"])
+    ap.add_argument("--h0")
+    ap.add_argument("--h1")
+    ap.add_argument("--k2a8-jsonl")
     ap.add_argument("--jsonl")
     ap.add_argument("--stock-jsonl")
     a = ap.parse_args()
     if a.cmd == "readout":
         readout(a.jsonl, a.stock_jsonl)
+    elif a.cmd == "c5":
+        c5_readout(a.h0, a.h1, a.stock_jsonl, a.k2a8_jsonl)
     elif a.cmd == "handshake":
         for cr in (
             0.2,
