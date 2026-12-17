@@ -46,7 +46,7 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 | int / uint | refused | refused |
 | ROW_MAJOR layout | refused ("Inputs to matmul must be tilized") | converted (to_layout; beyond tt) |
 | tiles 32x32 | native | **native** |
-| tiles 16x32 / 8x32 | native in reuse; 2D / 1D only when the weight is not block-float below 16 rows; DS refuses < 16 rows; on BH [M round 3]: bf8 in 16x32 accepted, bf4 16x32 runs (PCC 0.985), bf8 / bf4 8x32 refused | 16x32 (bf16 / bf8 / bf4 / fp32, NAT5: fp32 was typecast) up to 256 rows, batches folded: **native** (one BANDS band; block-float pages in 64 B-aligned CB slots, NAT-4); 8x32 bf16 at M <= 32: native; bf16 16x32 above 256 rows: converted (to 32x32); block-float 16x32 above 256 rows: refused (its retile typecast returns wrong data; NAT-5); block-float 8x32: refused as by tt-metal |
+| tiles 16x32 / 8x32 | native in reuse; 2D / 1D only when the weight is not block-float below 16 rows; DS refuses < 16 rows; on BH [M round 3]: bf8 in 16x32 accepted, bf4 16x32 runs (PCC 0.985), bf8 / bf4 8x32 refused | 16x32 (bf16 / bf8 / bf4) up to 256 rows, batches folded: **native**; fp32 16x32: retiled to 32x32 (NAT5) (one BANDS band; block-float pages in 64 B-aligned CB slots, NAT-4); 8x32 bf16 at M <= 32: native; bf16 16x32 above 256 rows: converted (to 32x32); block-float 16x32 above 256 rows: refused (its retile typecast returns wrong data; NAT-5); block-float 8x32: refused as by tt-metal |
 | tile width != 32 | refused | refused |
 | leading dims (batch) against one weight | native (fuse_batch) | **native** (folded into M as a view) |
 | transpose_a | native in 1D / 2D / reuse (tile-transpose flag); MC / DS / BHS: ttnn transposes first [M round 3 / NAT-4: accepted on BH; tt's default config 38.8 us vs its best 1D 16.0 at M 32, K = N = 2048] | **native** for an interleaved 32x32-tile input of one batch, interleaved output: 1D / 2D read it with swapped tile strides and transpose the tiles in compute (NAT-4; Galaxy 0.93 / 0.90 / 0.84 of tt's best at M 32 / 1024 / 128); sharded, tiny-tile or batched: converted (ttnn.transpose, as tt's MC / DS / BHS) |
@@ -222,7 +222,7 @@ the fallback).
 | bfloat16 | **native** | read in place | any | - | native | 103 | `test_automatmul_io.py::test_io_dtypes[*-bf16-*]` |
 | bfloat8_b | **native** | unpacked as given (in0 CB Bfp8_b, 32x32 tiles; NAT); tiny tiles: typecast to bf16 | any | - (IO: typecast, QB2 M=32 +4.7 .. +10.7, M=512 +13.3) | refused (ValueError) | 17 | `test_automatmul_io.py::test_io_dtypes[*-bf8-*]` |
 | bfloat4_b | **native** | unpacked as given (Bfp4_b, 32x32 tiles; NAT); tiny tiles: typecast | any | - (IO: typecast, as bf8) | refused (ValueError) | - | `test_automatmul_io.py::test_io_dtypes[*-bf4-*]` |
-| float32 | **native** | unpacked as given (Float32 CB; SrcB holds tf32, as tt-metal's fp32 in0; NAT); tiny tiles too (NAT5: the tiny-tile plans' Float32 in0 CB, 2048 / 1024 B pages; was a typecast) | any | - (IO: typecast, QB2 M=32 +4.9 .. M=512 +22.6) | refused (ValueError) | 4 | `test_automatmul_io.py::test_io_dtypes[*-fp32-*]` |
+| float32 | **native** | unpacked as given (Float32 CB; SrcB holds tf32, as tt-metal's fp32 in0; NAT); 16x32 tiles: retiled to 32x32 through row-major (NAT5; the typecast to bf16 before it is wrong on BH from the second tile row on: PCC 0.50 at M 32, 0.03 at M 256, QB2 290011); 8x32 tiles: refused (open: the native tiny-tile read was wrong on some plans) | any | - (IO: typecast, QB2 M=32 +4.9 .. M=512 +22.6) | refused (ValueError) | 4 | `test_automatmul_io.py::test_io_dtypes[*-fp32-*]` |
 | int / uint dtypes | **refused** | ValueError: input dtype must be bfloat16, bfloat8_b, bfloat4_b or float32 | - | - | refused | - | `test_automatmul_io.py::test_io_refusals` |
 | TILE | **native** | read in place | any | - | native | 124 | `test_automatmul_io.py::test_io_placement` |
 | ROW_MAJOR | **converted** | to_layout -> TILE (sharded: to interleaved first) | any | QB2 M=32 2560x4096: +15.87; QB2 M=32 4096x2048: +16.49; QB2 M=512 2560x4096: +47.9; QB2 M=128 2048x3072: +27.72; GLX M=32 2560x4096: +15.72; GLX M=32 4096x2048: +16.28; GLX M=512 2560x4096: +48.94; GLX M=128 2048x3072: +28.2 | refused (ValueError) | - | `test_automatmul_io.py::test_io_row_major_input` |
@@ -517,8 +517,9 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
    unusual L1 shard specs (tt-metal moves them to DRAM itself); activations outside the fused list (a unary_chain after,
    as tt-metal: its matmul fuses no other op); untilize_out (tt-metal's is wrong on BH); open, where tt-metal reads the
    tensor in place: bf16 / fp32 16x32 tiles above 256 rows, a batched interleaved transpose_a, a full [M, N] bias (tt
-   fuses it only in an explicit reuse config). Native since NAT5: a ROWS plan's row bias, in0_column_offset, fp32
-   activations in tiny tiles. bf8 / fp32 inputs, bf8 outputs and row biases are native (NAT).
+   fuses it only in an explicit reuse config). Native since NAT5: a ROWS plan's row bias, in0_column_offset. fp32
+   activations in 16x32 tiles: retiled to 32x32 (NAT5: the typecast route before was wrong on BH; the native tiny-tile
+   read was wrong on some plans, open), in 8x32 tiles refused. bf8 / fp32 inputs, bf8 outputs and row biases are native (NAT).
 5. **Second operands automatmul does not serve yet.** A batched second operand L1-sharded by batch (attention P·V's V)
    is refused (ValueError naming NWT-3) until it runs at or below tt-metal's reuse program (1.36x, exabox 286156);
    `sparse_matmul` (17 production model files on main) has no automatmul entry point (NWT R1: designed and priced

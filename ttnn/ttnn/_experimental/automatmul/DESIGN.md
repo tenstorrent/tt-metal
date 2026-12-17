@@ -10247,9 +10247,18 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
   sliced route paid the slice on top of the same plan). The window is in the plan key and the program hash.
   Validation as tt-metal (tile-aligned window inside a, interleaved TILE a, no transpose_a) plus one weight matrix and
   32-row tiles.
-- **float32 activations in 16x32 / 8x32 tiles** are read by the tiny-tile BANDS plans as they are (a Float32 in0 CB of
-  th x 32 tiles, 2048 / 1024 B pages, already 64 B aligned); the bf16 typecast is gone. tt-metal reads them in place
-  (reuse; 2D / 1D).
+- **float32 activations in 16x32 / 8x32 tiles: a correctness bug found, the native read not served.** The route
+  before NAT5 was ttnn::typecast(a, bfloat16) and the tiny-tile plan on the bf16 tensor. nat5_diag.py (QB2 290011,
+  2048 x 2048 bf8) splits it: ttnn::typecast alone against torch's bf16 cast of the same values: PCC 1.0 at one tile row
+  (M 16), 0.50 at 2, 0.21 / 0.25 / 0.13 / 0.03 at 3 / 4 / 8 / 16 tile rows (8x32: 0.50 / 0.25 / 0.08 at 1 / 2 / 4
+  rows); the bf16 plan alone on a correct bf16 tensor: 0.99997 everywhere. So typecast is the bug (ttnn's, on fp32 tiny
+  tiles on BH), and the io suite missed it because its tiny-tile tests use bf16 and its dtype tests 32x32 tiles. The
+  native read (a Float32 in0 CB of th x 32 tiles in the tiny-tile BANDS plans) passed every io-shaped cell (K = N =
+  1024) but was wrong on some 2048 x 2048 plans (16x32 M 48: 0.83, M 256: 0.56; 8x32 M 32: 0.25), cause not found;
+  so it is not served: fp32 16x32 tiles are retiled to 32x32 through row-major (two to_layout, the untilize of 16x32
+  tiles is exact) and run on the native fp32 32x32 path; fp32 8x32 tiles are refused (ttnn's untilize of 8x32 is wrong,
+  NAT-5). Open: the fp32 tiny-tile read (tt-metal reads it in place). Regression: test_nat5_fp32_tiny_tiles (M 16 ..
+  256, K 1024 / 2048, vs torch and ttnn.matmul), test_nat5_fp32_8x32_refused.
 - **Measured (QB2 qb2-120-p01t01, exabox 289362, tree 5ba104e9667; nat5_cmp.py ABBA, traced, us per call).** ROWS
   bias 4096 x 2560 x 256 bf8 in place: native ROWS 71.59 (priced 71.44) vs the old routes ROWS + ttnn.add 81.86 and
   fused 2D 78.49, tt-metal's best 110.84 (2D ibw 8; default 141.37): 0.646 of tt. fp32 16x32-tile activation, 2048 x
