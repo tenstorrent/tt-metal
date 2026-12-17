@@ -8,12 +8,11 @@ No migration consumer may read an entry concurrently with an update.
 For gated comparisons, set TT_GLM54_EXPERIMENTAL_SHARED_WINDOW=1 before
 building the model and keep it fixed through trace replay. The default
 four-chunk ring and the fixed histories have different physical slot strides.
-With shared storage, TT_GLM54_WINDOW_OVERLAP=1 and TT_GLM54_WINDOW_FUSE=1
-independently schedule history alongside SDPA and pair consecutive transfers.
+Consecutive pass-2 layers share one SAVE_RESTORE transfer. On a 12x10 grid
+it runs alongside SDPA, before any bank A pre-send.
 TT_GLM54_WINDOW_METRICS=1 prints allocator snapshots around capture.
 """
 
-import os
 from dataclasses import dataclass
 
 import ttnn
@@ -93,22 +92,12 @@ class SharedWindow:
         self.workspace = mla.tt_ccl.get_layer_shared(key, lambda: allocate(2 * layout.chunk))
         self.semaphore = mla.tt_ccl.get_window_history_semaphore()
 
-        self.fuse = os.getenv("TT_GLM54_WINDOW_FUSE") == "1"
         grid = mesh.compute_with_storage_grid_size()
-        self.overlap = os.getenv("TT_GLM54_WINDOW_OVERLAP") == "1" and (grid.x, grid.y) == (12, 10)
-
-    @property
-    def lookahead(self) -> bool:
-        return self.fuse or self.overlap
+        self.overlap = (grid.x, grid.y) == (12, 10)
 
     def save(self, metadata, layer: int, prepare_next: bool) -> None:
         mode = ttnn.experimental.WindowTransfer
-        if prepare_next and self.fuse:
-            self.transfer(metadata, layer, mode.SAVE_RESTORE)
-        else:
-            self.transfer(metadata, layer, mode.SAVE)
-            if prepare_next:
-                self.transfer(metadata, layer + 1, mode.RESTORE)
+        self.transfer(metadata, layer, mode.SAVE_RESTORE if prepare_next else mode.SAVE)
 
     def shards(self, slot, layer):
         return self.layout.shards(

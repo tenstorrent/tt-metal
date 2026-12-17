@@ -290,16 +290,9 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 # All fused boundaries use the same batch-zero write extent.
                 # Derive it on device once inside this forward, so each replay
                 # reads the current chunk. Host-only eager calls derive it in MLA.
-                if (
-                    writer_metadata is None
-                    and self.shared_window is not None
-                    and self.shared_window.fuse
-                    and kw.get("metadata") is not None
-                ):
+                if writer_metadata is None and self.shared_window is not None and kw.get("metadata") is not None:
                     writer_metadata = layer.mla._two_bank.workspace_metadata(kw["metadata"])
-                prepare_next = (
-                    self.shared_window is not None and self.shared_window.lookahead and self._consecutive_pass2(k)
-                )
+                prepare_next = self.shared_window is not None and self._consecutive_pass2(k)
                 h, _ = layer(
                     h,
                     rope_tensors,

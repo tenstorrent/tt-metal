@@ -552,11 +552,11 @@ class TwoBankSparseSdpaPerfCase:
             if self.prior
             else None
         )
-        scheduled = self.window is not None and self.window.lookahead
+        scheduled = self.window is not None
 
         def pair():
             extent = None
-            if self.window and self.window.fuse:
+            if scheduled:
                 extent = self.mla_by_layer[first]._two_bank.workspace_metadata(self.metadata)
             outputs = []
             for layer in (first, second):

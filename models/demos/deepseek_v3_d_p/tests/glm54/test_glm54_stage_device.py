@@ -259,7 +259,7 @@ def _check_g2_completion(rig):
         scratch = _bytes(window.workspace, rig.mesh)
         current = torch.arange(end - 128, end)
         assert torch.equal(history[owner, base + current % 128], scratch[_rows(start, current)])
-        if window.lookahead and layer == 0 and start:
+        if layer == 0 and start:
             owner, base = window.layout.entry(slot, 1)
             carry = torch.arange(start - 127, start)
             assert torch.equal(history[owner, base + carry % 128], scratch[_rows(start, carry)])
