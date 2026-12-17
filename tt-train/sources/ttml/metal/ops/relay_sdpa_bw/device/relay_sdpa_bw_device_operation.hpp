@@ -13,9 +13,12 @@
 
 namespace ttml::metal::ops::relay_sdpa_bw::device {
 
-// Validates query, key, layout fit, and runtime-arg head load (shared by relay_sdpa_bw and device op).
+// Validates mask_type, query, key, layout fit, and runtime-arg head load (shared by relay_sdpa_bw and device op).
 void validate_relay_plan_inputs(
-    const ttnn::Tensor& query, const ttnn::Tensor& key, std::optional<uint32_t> block_tiles);
+    const ttnn::Tensor& query,
+    const ttnn::Tensor& key,
+    std::optional<uint32_t> block_tiles,
+    AttentionMaskType mask_type);
 
 struct RelaySDPABackwardDeviceOperation {
     using operation_attributes_t = ttml::metal::ops::relay_sdpa_bw::device::operation_attributes_t;
@@ -43,6 +46,7 @@ ttml::metal::ops::relay_sdpa_bw::device::RelaySDPABackwardDeviceOperation::tenso
     const ttnn::Tensor& score_seed,
     const ttnn::Tensor& row_scalar,
     std::optional<uint32_t> block_tiles = std::nullopt,
+    ttml::metal::AttentionMaskType mask_type = ttml::metal::AttentionMaskType::Causal,
     const std::optional<ttnn::Tensor>& preallocated_grad_query = std::nullopt,
     const std::optional<ttnn::Tensor>& preallocated_grad_key = std::nullopt,
     const std::optional<ttnn::Tensor>& preallocated_grad_value = std::nullopt);

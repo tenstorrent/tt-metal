@@ -44,11 +44,20 @@ std::optional<GroupShape> best_group_shape(uint32_t C, const tt::tt_metal::CoreC
     return best;
 }
 
-// Each causal core owns 2 row blocks (T = 2C, C >= 2).
+// Causal core owns 2 row blocks (C >= 2); full owns 1 (C >= 3 so prev/next ring neighbors don't share a credit word).
 std::optional<RelayPlan> try_plan(
-    const tt::tt_metal::CoreCoord& grid, uint64_t l1_budget, uint32_t S, uint32_t Wt, uint32_t Bt) {
-    const uint32_t core_rows = 2U * Bt * kTile;
-    if (S % core_rows != 0U || S / core_rows < 2U || relay_cb_bytes(Bt, Wt) > l1_budget) {
+    const tt::tt_metal::CoreCoord& grid,
+    uint64_t l1_budget,
+    uint32_t S,
+    uint32_t Wt,
+    uint32_t Bt,
+    AttentionMaskType mask_type) {
+    if (!is_supported_relay_mask_type(mask_type)) {
+        return std::nullopt;
+    }
+    const bool causal = mask_type == AttentionMaskType::Causal;
+    const uint32_t core_rows = (causal ? 2U : 1U) * Bt * kTile;
+    if (S % core_rows != 0U || S / core_rows < (causal ? 2U : 3U) || relay_cb_bytes(Bt, Wt) > l1_budget) {
         return std::nullopt;
     }
     const uint32_t C = S / core_rows;
@@ -56,7 +65,7 @@ std::optional<RelayPlan> try_plan(
     if (!shape) {
         return std::nullopt;
     }
-    return RelayPlan{Bt, C, Wt, shape->width, shape->height, shape->across, shape->capacity};
+    return RelayPlan{Bt, C, Wt, shape->width, shape->height, shape->across, shape->capacity, mask_type};
 }
 
 void check_assignment_inputs(uint32_t capacity, uint32_t batch, uint32_t heads, uint32_t key_heads) {
@@ -85,7 +94,7 @@ tt::tt_metal::CoreRange relay_group_range(const RelayPlan& plan, uint32_t g) {
 
 // Core c of group g sits at snake position k on the serpentine path: row k / w, left to right on even rows.
 tt::tt_metal::CoreCoord relay_core_of(const RelayPlan& plan, uint32_t g, uint32_t c) {
-    const uint32_t k = RelaySchedule(plan.cores).snake_index_of(c);
+    const uint32_t k = RelaySchedule(plan.cores, relay_schedule_mode(plan.mask_type)).snake_index_of(c);
     const uint32_t row = k / plan.group_width;
     const uint32_t along = k % plan.group_width;
     const uint32_t col = row % 2U == 0U ? along : plan.group_width - 1U - along;
@@ -138,11 +147,17 @@ std::vector<std::vector<RelayHeadSlot>> relay_assign_heads(
 }
 
 std::optional<RelayPlan> find_relay_plan(
-    const ttnn::distributed::MeshDevice& device, uint32_t sequence_length, uint32_t head_dim) {
+    const ttnn::distributed::MeshDevice& device,
+    uint32_t sequence_length,
+    uint32_t head_dim,
+    AttentionMaskType mask_type) {
+    if (!is_supported_relay_mask_type(mask_type)) {
+        return std::nullopt;
+    }
     const auto grid = device.compute_with_storage_grid_size();
     const uint64_t l1_budget = available_l1_bytes(device);
     for (const uint32_t Bt : kBlockTileChoices) {
-        if (const auto plan = try_plan(grid, l1_budget, sequence_length, head_dim / kTile, Bt)) {
+        if (const auto plan = try_plan(grid, l1_budget, sequence_length, head_dim / kTile, Bt, mask_type)) {
             return plan;
         }
     }
@@ -153,7 +168,12 @@ RelayPlan plan_relay_layout(
     const ttnn::distributed::MeshDevice& device,
     uint32_t sequence_length,
     uint32_t head_dim,
-    std::optional<uint32_t> block_tiles) {
+    std::optional<uint32_t> block_tiles,
+    AttentionMaskType mask_type) {
+    TT_FATAL(
+        is_supported_relay_mask_type(mask_type),
+        "RelaySDPABackward: only Causal and None attention masks are supported (Arbitrary mask is not supported)");
+    const bool causal = mask_type == AttentionMaskType::Causal;
     const auto grid = device.compute_with_storage_grid_size();
     const uint64_t l1 = available_l1_bytes(device);
     const uint32_t Wt = head_dim / kTile;
@@ -162,21 +182,22 @@ RelayPlan plan_relay_layout(
         TT_FATAL(
             std::find(kBlockTileChoices.begin(), kBlockTileChoices.end(), Bt) != kBlockTileChoices.end(),
             "RelaySDPABackward: block_tiles must be 1, 2 or 4, got {}", Bt);
-        const auto plan = try_plan(grid, l1, sequence_length, Wt, Bt);
+        const auto plan = try_plan(grid, l1, sequence_length, Wt, Bt, mask_type);
         TT_FATAL(
             plan.has_value(),
-            "RelaySDPABackward: S = {}, d = {} does not fit block_tiles = {} (2*C*{} with C >= 2, {}x{} grid, "
+            "RelaySDPABackward: S = {}, d = {} does not fit block_tiles = {} ({}*C*{} with C >= {}, {}x{} grid, "
             "{} B CBs / {} B L1)",
-            sequence_length, head_dim, Bt, Bt * kTile, grid.x, grid.y, relay_cb_bytes(Bt, Wt), l1);
+            sequence_length, head_dim, Bt, causal ? 2U : 1U, Bt * kTile, causal ? 2U : 3U, grid.x, grid.y,
+            relay_cb_bytes(Bt, Wt), l1);
         return *plan;
     }
-    if (const auto plan = find_relay_plan(device, sequence_length, head_dim)) {
+    if (const auto plan = find_relay_plan(device, sequence_length, head_dim, mask_type)) {
         return *plan;
     }
     TT_THROW(
-        "RelaySDPABackward: S = {}, d = {} fits no block_tiles in {{4, 2, 1}} (2*C*Bt*32 with C >= 2, {}x{} grid, "
+        "RelaySDPABackward: S = {}, d = {} fits no block_tiles in {{4, 2, 1}} ({}*C*Bt*32 with C >= {}, {}x{} grid, "
         "{} B CBs at Bt = 1 / {} B L1)",
-        sequence_length, head_dim, grid.x, grid.y, relay_cb_bytes(1U, Wt), l1);
+        sequence_length, head_dim, causal ? 2U : 1U, causal ? 2U : 3U, grid.x, grid.y, relay_cb_bytes(1U, Wt), l1);
 }
 
 }  // namespace ttml::metal::ops::relay_sdpa_bw::device

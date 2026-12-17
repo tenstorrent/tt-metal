@@ -67,6 +67,7 @@ constexpr uint32_t kSeed = 42U;
 constexpr double kMaxRel = 5e-3;
 constexpr double kRelL2 = 5e-3;
 constexpr double kVsSdpaBw = 1.25;
+constexpr double kLongSeqFiniteBar = 0.1;
 constexpr std::array<const char*, 3> kGradNames{"dQ", "dK", "dV"};
 
 struct RelayShape {
@@ -75,6 +76,7 @@ struct RelayShape {
     uint32_t S;
     uint32_t d;
     std::optional<uint32_t> block_tiles;
+    AttentionMaskType mask_type = AttentionMaskType::Causal;
     uint32_t Hk = 0U;  // key and value heads; 0 means H
 };
 
@@ -107,8 +109,7 @@ RelayProblem relay_problem(const RelayShape& s, uint32_t seed) {
     auto q = relay_upload(shape, seed);
     auto k = relay_upload(key_shape, seed + 1U);
     auto v = relay_upload(key_shape, seed + 2U);
-    const auto fw = ttml::metal::sdpa_fw(
-        q, k, v, AttentionMaskType::Causal, std::nullopt, 0.0F, /*return_intermediates=*/true);
+    const auto fw = ttml::metal::sdpa_fw(q, k, v, s.mask_type, std::nullopt, 0.0F, /*return_intermediates=*/true);
     return {.q = q, .k = k, .v = v, .dout = relay_upload(shape, seed + 3U), .out = fw[0].value(), .interm = fw[1].value()};
 }
 
@@ -124,12 +125,15 @@ RelayProblem relay_dummy(uint32_t q_heads, uint32_t kv_heads, uint32_t q_len, ui
         .interm = relay_empty(ttnn::Shape({1U, q_heads, q_len, 32U}), tt::tt_metal::DataType::FLOAT32)};
 }
 
-Grads relay_run(const RelayProblem& p, std::optional<uint32_t> block_tiles) {
-    return ttml::metal::relay_sdpa_bw(p.dout, p.out, p.q, p.k, p.v, p.interm, block_tiles);
+Grads relay_run(
+    const RelayProblem& p,
+    std::optional<uint32_t> block_tiles,
+    AttentionMaskType mask_type = AttentionMaskType::Causal) {
+    return ttml::metal::relay_sdpa_bw(p.dout, p.out, p.q, p.k, p.v, p.interm, block_tiles, mask_type);
 }
 
-Grads sdpa_bw_run(const RelayProblem& p) {
-    const auto grads = ttml::metal::sdpa_bw(p.dout, p.out, p.q, p.k, p.v, p.interm, AttentionMaskType::Causal);
+Grads sdpa_bw_run(const RelayProblem& p, AttentionMaskType mask_type = AttentionMaskType::Causal) {
+    const auto grads = ttml::metal::sdpa_bw(p.dout, p.out, p.q, p.k, p.v, p.interm, mask_type);
     return {std::get<0>(grads).value(), std::get<1>(grads).value(), std::get<2>(grads).value()};
 }
 
@@ -153,8 +157,10 @@ double relay_dot(const float* a, const float* b, uint32_t d) {
     return acc;
 }
 
-// FP64 causal dQ, dK, dV from the bf16 values the device holds; D_i = sum_j p_j dp_j.
-std::array<std::vector<double>, 3> relay_reference_fp64(const RelayProblem& p) {
+// FP64 dQ, dK, dV from the bf16 values the device holds; D_i = sum_j p_j dp_j.
+std::array<std::vector<double>, 3> relay_reference_fp64(
+    const RelayProblem& p, AttentionMaskType mask_type = AttentionMaskType::Causal) {
+    const bool causal = mask_type == AttentionMaskType::Causal;
     const auto q = ttml::core::to_xtensor(p.q);
     const auto k = ttml::core::to_xtensor(p.k);
     const auto v = ttml::core::to_xtensor(p.v);
@@ -175,7 +181,7 @@ std::array<std::vector<double>, 3> relay_reference_fp64(const RelayProblem& p) {
         const std::size_t off = bh * head_size;
         const std::size_t key_off = (bh / group) * head_size;
         for (uint32_t i = 0; i < S; ++i) {
-            const uint32_t cols = i + 1U;
+            const uint32_t cols = causal ? i + 1U : S;
             const float* qi = q.data() + off + static_cast<std::size_t>(i) * d;
             const float* doi = dout.data() + off + static_cast<std::size_t>(i) * d;
             double row_max = -std::numeric_limits<double>::infinity();
@@ -261,20 +267,24 @@ std::array<RelayError, 3> relay_expect_close(const HostGrads& got, const std::ar
     return errors;
 }
 
-enum class RelayBar { Fp64, Fp64AndSdpaBw };
+enum class RelayBar { Fp64, Fp64AndSdpaBw, SdpaBwOnly };
 
 void relay_check_against_fp64(const RelayShape& s, RelayBar bar = RelayBar::Fp64) {
     const auto problem = relay_problem(s, kSeed);
-    const auto got = relay_read(relay_run(problem, s.block_tiles));
-    const auto ref = relay_reference_fp64(problem);
-    const auto ours = relay_expect_close(got, ref);
+    const auto got = relay_read(relay_run(problem, s.block_tiles, s.mask_type));
+    const auto ref = relay_reference_fp64(problem, s.mask_type);
+    const auto ours = bar == RelayBar::SdpaBwOnly ? relay_errors(got, ref, "relay") : relay_expect_close(got, ref);
     for (std::size_t g = 0; g < 3; ++g) {
         ASSERT_TRUE(std::isfinite(ours[g].rel_l2) && std::isfinite(ours[g].max_rel)) << kGradNames[g];
+        if (bar == RelayBar::SdpaBwOnly) {
+            EXPECT_LT(ours[g].rel_l2, kLongSeqFiniteBar) << kGradNames[g];
+            EXPECT_LT(ours[g].max_rel, kLongSeqFiniteBar) << kGradNames[g];
+        }
     }
     if (bar == RelayBar::Fp64) {
         return;
     }
-    const auto base = relay_errors(relay_read(sdpa_bw_run(problem)), ref, "sdpa_bw");
+    const auto base = relay_errors(relay_read(sdpa_bw_run(problem, s.mask_type)), ref, "sdpa_bw");
     for (std::size_t g = 0; g < 3; ++g) {
         ASSERT_TRUE(std::isfinite(base[g].rel_l2) && std::isfinite(base[g].max_rel)) << kGradNames[g];
         EXPECT_LE(ours[g].rel_l2, kVsSdpaBw * base[g].rel_l2 + 1e-4) << kGradNames[g];
@@ -293,7 +303,7 @@ void relay_expect_cache_hit_reads_new_inputs(const RelayShape& s) {
     auto& device = ttml::autograd::ctx().get_device();
     const auto p1 = relay_problem(s, 5U);
     auto entries = device.num_program_cache_entries();
-    const auto first = relay_run(p1, s.block_tiles);
+    const auto first = relay_run(p1, s.block_tiles, s.mask_type);
     ttml::test_utils::expect_cache(entries, CacheExpectation::Miss, "first launch");
     const auto first_host = relay_read(first);
 
@@ -302,7 +312,7 @@ void relay_expect_cache_hit_reads_new_inputs(const RelayShape& s) {
         {p1.q, p1.k, p1.v, p1.dout, p1.out, p1.interm}, {p2.q, p2.k, p2.v, p2.dout, p2.out, p2.interm}, "inputs");
 
     entries = device.num_program_cache_entries();
-    const auto second = relay_run(p2, s.block_tiles);
+    const auto second = relay_run(p2, s.block_tiles, s.mask_type);
     ttml::test_utils::expect_cache(entries, CacheExpectation::Hit, "launch on new inputs");
     ttml::test_utils::expect_new_buffers(
         std::vector<ttnn::Tensor>(first.begin(), first.end()),
@@ -312,19 +322,20 @@ void relay_expect_cache_hit_reads_new_inputs(const RelayShape& s) {
         ttml::test_utils::expect_unchanged(first[g], first_host[g], std::string("first ") + kGradNames[g]);
     }
     const auto hit = relay_read(second);
-    relay_expect_close(hit, relay_reference_fp64(p2));
+    relay_expect_close(hit, relay_reference_fp64(p2, s.mask_type));
     device.clear_program_cache();
-    relay_expect_bitwise(relay_read(relay_run(p2, s.block_tiles)), hit, "hit vs fresh");
+    relay_expect_bitwise(relay_read(relay_run(p2, s.block_tiles, s.mask_type)), hit, "hit vs fresh");
     for (std::size_t g = 0; g < 3; ++g) {
         EXPECT_GT(ttml::test_utils::count_bit_mismatches(first_host[g], hit[g]), 0U) << kGradNames[g];
     }
 }
 
-RelayShape relay_gqa_seeded_shape(uint32_t S) {
+RelayShape relay_gqa_seeded_shape(uint32_t S, AttentionMaskType mask_type) {
     const auto capacity =
-        ttml::metal::ops::relay_sdpa_bw::device::plan_relay_layout(ttml::autograd::ctx().get_device(), S, 64U, 1U)
+        ttml::metal::ops::relay_sdpa_bw::device::plan_relay_layout(
+            ttml::autograd::ctx().get_device(), S, 64U, 1U, mask_type)
             .capacity;
-    return {.B = 1, .H = 2U * capacity, .S = S, .d = 64, .block_tiles = 1, .Hk = capacity};
+    return {.B = 1, .H = 2U * capacity, .S = S, .d = 64, .block_tiles = 1, .mask_type = mask_type, .Hk = capacity};
 }
 
 uint32_t relay_heads_beyond_grid(uint32_t cores) {
@@ -358,8 +369,23 @@ INSTANTIATE_TEST_SUITE_P(
         RelayShapeCase{"Causal_Wt7_BlockSize1", {.B = 1, .H = 1, .S = 512, .d = 224, .block_tiles = 4}},
         RelayShapeCase{"Causal_Wt8_BlockSize4", {.B = 1, .H = 1, .S = 128, .d = 256, .block_tiles = 1}},
         RelayShapeCase{"Causal_Bt2", {.B = 1, .H = 1, .S = 512, .d = 64, .block_tiles = 2}},
-        RelayShapeCase{"Causal_Bt4_Wt4", {.B = 1, .H = 1, .S = 1024, .d = 128, .block_tiles = 4}}),
+        RelayShapeCase{"Causal_Bt4_Wt4", {.B = 1, .H = 1, .S = 1024, .d = 128, .block_tiles = 4}},
+        RelayShapeCase{
+            "Full_C3_Bt1_Wt2", {.B = 1, .H = 1, .S = 96, .d = 64, .block_tiles = 1, .mask_type = AttentionMaskType::None}},
+        RelayShapeCase{
+            "Full_C8_Bt2_Wt4_VsSdpaBw",
+            {.B = 1, .H = 2, .S = 512, .d = 128, .block_tiles = 2, .mask_type = AttentionMaskType::None},
+            RelayBar::Fp64AndSdpaBw},
+        RelayShapeCase{
+            "Full_C3_Bt4_Wt2",
+            {.B = 1, .H = 1, .S = 384, .d = 64, .block_tiles = 4, .mask_type = AttentionMaskType::None}}),
     [](const ::testing::TestParamInfo<RelayShapeCase>& info) { return info.param.name; });
+
+TEST_F(RelaySdpaBwTest, NIGHTLY_FullAttentionEightKNoWorseThanSdpaBw) {
+    relay_check_against_fp64(
+        {.B = 1, .H = 1, .S = 8192, .d = 128, .block_tiles = 4, .mask_type = AttentionMaskType::None},
+        RelayBar::SdpaBwOnly);
+}
 
 TEST_F(RelaySdpaBwTest, HeadsBeyondGridRunInRounds) {
     relay_check_against_fp64({.B = 1, .H = relay_heads_beyond_grid(8U), .S = 512, .d = 64, .block_tiles = 1});
@@ -426,11 +452,17 @@ TEST(RelaySdpaBwAssignmentTest, GqaHeadsNeverRaceAndSeedsComeFromTheSameGroup) {
 }
 
 TEST_F(RelaySdpaBwTest, GqaSeedsAcrossRounds) {
-    relay_check_against_fp64(relay_gqa_seeded_shape(512U));
+    relay_check_against_fp64(relay_gqa_seeded_shape(512U, AttentionMaskType::Causal));
+}
+
+TEST_F(RelaySdpaBwTest, FullAttentionGqaSeedsAcrossRounds) {
+    relay_check_against_fp64(relay_gqa_seeded_shape(256U, AttentionMaskType::None));
 }
 
 TEST_F(RelaySdpaBwCacheTest, CacheHitReadsNewInputs) {
     relay_expect_cache_hit_reads_new_inputs({.B = 1, .H = 1, .S = 256, .d = 64, .block_tiles = 1});
+    relay_expect_cache_hit_reads_new_inputs(
+        {.B = 1, .H = 1, .S = 256, .d = 64, .block_tiles = 1, .mask_type = AttentionMaskType::None});
 }
 
 TEST_F(RelaySdpaBwCacheTest, CacheHitInRoundsReadsNewInputs) {
@@ -439,7 +471,7 @@ TEST_F(RelaySdpaBwCacheTest, CacheHitInRoundsReadsNewInputs) {
 }
 
 TEST_F(RelaySdpaBwCacheTest, GqaCacheHitInRoundsReadsNewInputs) {
-    relay_expect_cache_hit_reads_new_inputs(relay_gqa_seeded_shape(512U));
+    relay_expect_cache_hit_reads_new_inputs(relay_gqa_seeded_shape(512U, AttentionMaskType::Causal));
 }
 
 TEST_F(RelaySdpaBwCacheTest, DirectPrimCacheHitRebindsAllNineBuffers) {
@@ -458,7 +490,7 @@ TEST_F(RelaySdpaBwCacheTest, DirectPrimCacheHitRebindsAllNineBuffers) {
 
     auto entries = device.num_program_cache_entries();
     const auto [o_dq1, o_dk1, o_dv1] =
-        ttnn::prim::ttml_relay_sdpa_bw(p1.q, p1.k, p1.v, p1.dout, seed1, row1, s.block_tiles, dq1, dk1, dv1);
+        ttnn::prim::ttml_relay_sdpa_bw(p1.q, p1.k, p1.v, p1.dout, seed1, row1, s.block_tiles, s.mask_type, dq1, dk1, dv1);
     ttml::test_utils::expect_cache(entries, CacheExpectation::Miss, "first prim launch");
     const Grads out1{o_dq1, o_dk1, o_dv1};
     const HostGrads first_host = relay_read(out1);
@@ -469,7 +501,7 @@ TEST_F(RelaySdpaBwCacheTest, DirectPrimCacheHitRebindsAllNineBuffers) {
 
     entries = device.num_program_cache_entries();
     const auto [o_dq2, o_dk2, o_dv2] =
-        ttnn::prim::ttml_relay_sdpa_bw(p2.q, p2.k, p2.v, p2.dout, seed2, row2, s.block_tiles, dq2, dk2, dv2);
+        ttnn::prim::ttml_relay_sdpa_bw(p2.q, p2.k, p2.v, p2.dout, seed2, row2, s.block_tiles, s.mask_type, dq2, dk2, dv2);
     ttml::test_utils::expect_cache(entries, CacheExpectation::Hit, "second prim launch");
     for (std::size_t g = 0; g < 3; ++g) {
         ttml::test_utils::expect_unchanged(out1[g], first_host[g], kGradNames[g]);
@@ -477,16 +509,19 @@ TEST_F(RelaySdpaBwCacheTest, DirectPrimCacheHitRebindsAllNineBuffers) {
     const HostGrads hit_host = relay_read({o_dq2, o_dk2, o_dv2});
     device.clear_program_cache();
     const auto [f_dq2, f_dk2, f_dv2] =
-        ttnn::prim::ttml_relay_sdpa_bw(p2.q, p2.k, p2.v, p2.dout, seed2, row2, s.block_tiles);
+        ttnn::prim::ttml_relay_sdpa_bw(p2.q, p2.k, p2.v, p2.dout, seed2, row2, s.block_tiles, s.mask_type);
     relay_expect_bitwise(relay_read({f_dq2, f_dk2, f_dv2}), hit_host, "prim hit vs fresh");
 }
 
-TEST_F(RelaySdpaBwCacheTest, CacheMissesOnBlockTilesAndL1Placement) {
+TEST_F(RelaySdpaBwCacheTest, CacheMissesOnMaskBlockTilesAndL1Placement) {
     auto& device = ttml::autograd::ctx().get_device();
     const auto p = relay_problem({.B = 1, .H = 1, .S = 512, .d = 64, .block_tiles = 1}, kSeed);
-    (void)relay_run(p, 1U);
+    (void)relay_run(p, 1U, AttentionMaskType::Causal);
     auto n = device.num_program_cache_entries();
-    (void)relay_run(p, 2U);
+    (void)relay_run(p, 1U, AttentionMaskType::None);
+    EXPECT_GT(device.num_program_cache_entries(), n);
+    n = device.num_program_cache_entries();
+    (void)relay_run(p, 2U, AttentionMaskType::Causal);
     EXPECT_GT(device.num_program_cache_entries(), n);
 
     const auto p_l1 = relay_problem({.B = 1, .H = 1, .S = 256, .d = 64, .block_tiles = 1}, kSeed);
@@ -510,6 +545,7 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidShapesAndLayouts) {
     const auto expect_throw = [](auto&& fn, const char* substr) {
         EXPECT_THAT(fn, ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr(substr)));
     };
+    expect_throw([] { (void)relay_run(relay_dummy(1U, 1U, 64U, 64U, 64U), 1U, AttentionMaskType::None); }, "C >= 3");
     expect_throw([] { (void)relay_run(relay_dummy(3U, 2U, 128U, 128U, 64U), 1U); }, "a multiple of");
     expect_throw([] { (void)relay_run(relay_dummy(1U, 1U, 128U, 256U, 64U), 1U); }, "key must be");
     expect_throw([] { (void)relay_run(relay_dummy(1U, 1U, 128U, 128U, 48U), 1U); }, "multiples of 32");
@@ -548,7 +584,8 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidShapesAndLayouts) {
         },
         "key must be");
 
-    const auto auto_plan = device::find_relay_plan(ttml::autograd::ctx().get_device(), 4032U, 64U);
+    const auto auto_plan =
+        device::find_relay_plan(ttml::autograd::ctx().get_device(), 4032U, 64U, AttentionMaskType::Causal);
     ASSERT_TRUE(auto_plan.has_value());
     const uint32_t overflow_h = auto_plan->capacity * device::kMaxHeadsPerGroup + 1U;
     const auto hq = relay_empty(ttnn::Shape({1U, overflow_h, 4032U, 64U}));
@@ -557,7 +594,7 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidShapesAndLayouts) {
     expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(hq, hq, hq, hq, hq, hs, auto_plan->block_tiles); }, "runtime args");
 }
 
-TEST_F(RelaySdpaBwTest, RejectsInvalidDtypesStatsAndPreallocated) {
+TEST_F(RelaySdpaBwTest, RejectsInvalidDtypesMasksStatsAndPreallocated) {
     const auto expect_throw = [](auto&& fn, const char* substr) {
         EXPECT_THAT(fn, ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr(substr)));
     };
@@ -576,9 +613,11 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidDtypesStatsAndPreallocated) {
                 {128U, 64U},
                 tt::tt_metal::ShardOrientation::ROW_MAJOR}});
 
+    EXPECT_TRUE(ttml::metal::relay_sdpa_bw_unsupported_reason(q, q, q, AttentionMaskType::Arbitrary).has_value());
     EXPECT_TRUE(ttml::metal::relay_sdpa_bw_unsupported_reason(fp32_q, q, q).has_value());
     EXPECT_TRUE(ttml::metal::relay_sdpa_bw_unsupported_reason(rm_q, q, q).has_value());
     EXPECT_TRUE(ttml::metal::relay_sdpa_bw_unsupported_reason(sharded_q, q, q).has_value());
+    expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(q, q, q, q, q, stat, 1U, AttentionMaskType::Arbitrary); }, "Arbitrary");
     expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(fp32_q, fp32_q, fp32_q, q, q, stat, 1U); }, "dtype");
     expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(rm_q, rm_q, rm_q, q, q, stat, 1U); }, "TILE");
     expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(q, q, sharded_q, q, q, stat, 1U); }, "INTERLEAVED");
@@ -592,12 +631,15 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidDtypesStatsAndPreallocated) {
     const auto gqa_k = relay_empty(ttnn::Shape({2U, 1U, 512U, 64U}));
     const auto gqa_s = relay_empty(ttnn::Shape({2U, 4U, 512U, 32U}), tt::tt_metal::DataType::FLOAT32);
     expect_throw(
-        [&] { (void)ttnn::prim::ttml_relay_sdpa_bw(gqa_q, gqa_k, gqa_k, gqa_q, gqa_s, gqa_s, 1U, gqa_q); },
+        [&] {
+            (void)ttnn::prim::ttml_relay_sdpa_bw(
+                gqa_q, gqa_k, gqa_k, gqa_q, gqa_s, gqa_s, 1U, AttentionMaskType::Causal, gqa_q);
+        },
         "preallocated_grad_query");
     expect_throw(
         [&] {
             (void)ttnn::prim::ttml_relay_sdpa_bw(
-                gqa_q, gqa_k, gqa_k, gqa_q, gqa_s, gqa_s, 1U, std::nullopt,
+                gqa_q, gqa_k, gqa_k, gqa_q, gqa_s, gqa_s, 1U, AttentionMaskType::Causal, std::nullopt,
                 relay_empty(gqa_q.logical_shape(), tt::tt_metal::DataType::FLOAT32));
         },
         "preallocated_grad_key");
@@ -611,11 +653,11 @@ TEST_F(RelaySdpaBwTest, OverwritesSentinelPreallocatedOutputs) {
     };
     const RelayShape s{.B = 1, .H = 2, .S = 256, .d = 64, .block_tiles = 1};
     const auto p = relay_problem(s, kSeed);
-    const auto ref = relay_run(p, s.block_tiles);
+    const auto ref = relay_run(p, s.block_tiles, s.mask_type);
     const auto [seed, row] = relay_make_prim_stats(p, s.d);
     auto dq = sentinel(p.q.logical_shape()), dk = sentinel(p.k.logical_shape()), dv = sentinel(p.v.logical_shape());
     const auto [out_dq, out_dk, out_dv] =
-        ttnn::prim::ttml_relay_sdpa_bw(p.q, p.k, p.v, p.dout, seed, row, s.block_tiles, dq, dk, dv);
+        ttnn::prim::ttml_relay_sdpa_bw(p.q, p.k, p.v, p.dout, seed, row, s.block_tiles, s.mask_type, dq, dk, dv);
     EXPECT_EQ(out_dq.buffer()->address(), dq.buffer()->address());
     EXPECT_EQ(out_dk.buffer()->address(), dk.buffer()->address());
     EXPECT_EQ(out_dv.buffer()->address(), dv.buffer()->address());

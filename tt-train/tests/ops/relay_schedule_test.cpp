@@ -16,12 +16,13 @@ namespace {
 using ttml::metal::ops::relay_sdpa_bw::kNoCore;
 using ttml::metal::ops::relay_sdpa_bw::kNoTimestep;
 using ttml::metal::ops::relay_sdpa_bw::RelaySchedule;
+using ttml::metal::ops::relay_sdpa_bw::RelayScheduleMode;
 
 constexpr uint32_t kMaxCores = 140U;
 
 TEST(RelayScheduleTest, CausalVisitsEveryPairOnceWithSwitchesAndNeighbors) {
     for (uint32_t C = 2U; C <= kMaxCores; ++C) {
-        const RelaySchedule s(C);
+        const RelaySchedule s(C, RelayScheduleMode::Causal);
         std::vector<uint32_t> visits(s.M() * s.M(), 0U);
         std::vector<uint32_t> changes(C + 1U, 0U), revisits(C + 1U, 0U);
         for (uint32_t c = 1U; c <= C; ++c) {
@@ -67,6 +68,39 @@ TEST(RelayScheduleTest, CausalVisitsEveryPairOnceWithSwitchesAndNeighbors) {
         for (uint32_t i = 1U; i <= s.T(); ++i) {
             for (uint32_t j = 1U; j <= i; ++j) {
                 ASSERT_EQ(visits[i * s.M() + j], 1U);
+            }
+        }
+    }
+}
+
+TEST(RelayScheduleTest, FullVisitsEveryPairOnceOnFoldedRing) {
+    for (uint32_t C = 3U; C <= kMaxCores; ++C) {
+        const RelaySchedule s(C, RelayScheduleMode::Full);
+        std::vector<uint32_t> visits((C + 1U) * (C + 1U), 0U);
+        for (uint32_t c = 1U; c <= C; ++c) {
+            ASSERT_EQ(s.next_neighbor(s.prev_neighbor(c)), c);
+            ASSERT_EQ(s.prev_neighbor(s.next_neighbor(c)), c);
+        }
+        for (uint32_t t = 0U; t <= s.last_step(); ++t) {
+            std::set<uint32_t> rows;
+            for (uint32_t c = 1U; c <= C; ++c) {
+                const auto [i, j] = s.pair(c, t);
+                ASSERT_TRUE(j == c && i >= 1U && i <= C && !s.is_later_streak_start(i, t));
+                ASSERT_EQ(s.producer(c, t), t == 0U ? c : s.prev_neighbor(c));
+                rows.insert(i);
+                ++visits[i * (C + 1U) + j];
+                if (const uint32_t next = s.next_consumer(i, t); next != kNoCore) {
+                    ASSERT_EQ(next, s.next_neighbor(c));
+                    const int d =
+                        std::abs(static_cast<int>(s.snake_index_of(next)) - static_cast<int>(s.snake_index_of(c)));
+                    ASSERT_TRUE(d == 1 || d == 2);
+                }
+            }
+            ASSERT_EQ(rows.size(), C);
+        }
+        for (uint32_t i = 1U; i <= C; ++i) {
+            for (uint32_t j = 1U; j <= C; ++j) {
+                ASSERT_EQ(visits[i * (C + 1U) + j], 1U);
             }
         }
     }
