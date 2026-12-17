@@ -74,3 +74,13 @@ cell; a miss lands nothing and the coordinator decides.
   of its own order.
 - Next: CPU tests for the switch (test_lowres_steps_minimax_h3.py), then copy the t1998 kit here (arms srv, small03,
   ssmall[, scard]), stage on yyz2-c21u08, device-lint, send.
+
+- 19:46 PST 12-16: CPU tests committed on the branch (d6bd9cd803a3; code 8147c9bed5a3). 40 selected tests passed
+  (the new ones and their neighbours, run with /tmp/t2040-pytest.sh = the push check's way: --noconftest
+  -p fasth3_ltx_unit_fixtures). The run of the two whole test files writes /tmp/t2040-files.log (still running).
+  No kit file, no lane folder, no job, no clip yet.
+  Next: copy the t1998 kit to tt-project/t2040/ with names changed (drive2040.py: arms srv, small03 with
+  MINIMAX_H3_LOWRES_SIZE=736x416 and the in-process chroma cell (10, 1344, 768, 8, 736, 416, 3); ssmall with
+  H3_SOL_ATTN=1 H3_SOL_DENSE_STEPS=2 and a process patch around the low-res denoise so its Sol calls see
+  first_stage=False; scard if a job holds it), check the plan against 570 s, stage on the lane, device-lint, send
+  through the yyz2-c21u08 broker (job A = srv + small03, job B = srv + ssmall), detached chain, hand off waiting.
