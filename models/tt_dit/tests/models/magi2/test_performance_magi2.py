@@ -629,12 +629,20 @@ def test_refiner_memory_after_preview(mesh_device):
     logger.info(f"REFINER MEMORY live tensors made in sample: {len(new)}, {total / 2**30:.3f} GiB per device")
     for v in sorted(new.values(), key=lambda v: -v[2])[:20]:
         logger.info(f"REFINER MEMORY   {v}")
-    for text_rows in (None, 4096):
+    long_prompt = prompt
+    while len(pipe._tokenizer()([long_prompt])["input_ids"][0]) < 7000:
+        long_prompt += " " + prompt
+    (long_text,) = pipe.encode_prompts([long_prompt])  # truncated to 7,000 tokens
+    for name, txt in (("2525 tokens", text), (f"{long_text.shape[0]} tokens", long_text)):
         try:
-            pipe.refine(latent, text, null_text, seed=SEED, text_rows=text_rows)
-            logger.info(f"REFINER MEMORY refine with text rows {text_rows}: ok")
+            pipe.refine(latent, txt, null_text, seed=SEED)
+            logger.info(f"REFINER MEMORY refine with {name}: ok, {pipe.run_info.get('refiner_rows')} rows")
         except Exception as e:  # noqa: BLE001
-            logger.info(f"REFINER MEMORY refine with text rows {text_rows}: {str(e).splitlines()[0][:400]}")
+            logger.info(f"REFINER MEMORY refine with {name}: {str(e).splitlines()[0][:400]}")
         release_pool(pipe.layout.ccl_manager)
         gc.collect()
-        log_dram(mesh_device, f"after refine (text rows {text_rows})")
+        log_dram(mesh_device, f"after refine ({name})")
+    # does the program cache hold the preview's leftover? (diagnostic: the next call rebuilds every program)
+    mesh_device.disable_and_clear_program_cache()
+    mesh_device.enable_program_cache()
+    log_dram(mesh_device, "after clearing the program cache")
