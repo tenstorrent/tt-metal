@@ -44,6 +44,7 @@ from helpers.golden_generator.heavyweight.operations import (
     profile_for,
 )
 from helpers.llk_params import (
+    DataCopyType,
     DestAccumulation,
     EltwiseBinaryReuseDestType,
     MathFidelity,
@@ -885,6 +886,47 @@ def test_a_32_bit_datacopy_at_dest_acc_bypasses_the_src_register(arch, l1_format
         "dest_to_l1(out)",
     ]
     assert out.flatten().float().tolist() == values.flatten().float().tolist()
+
+
+@pytest.mark.parametrize(
+    "data_copy_type, register",
+    [(DataCopyType.A2D, "srcA"), (DataCopyType.B2D, "srcB")],
+    ids=["A2D", "B2D"],
+)
+def test_a_named_src_register_keeps_a_32_bit_datacopy_off_the_direct_path(
+    data_copy_type, register
+):
+    """The Quasar datacopy kernel always copies through SrcA or SrcB, so a
+    Float32 at dest_acc=Yes lands in Tf32 and loses the bits the direct path
+    keeps."""
+    golden = get_golden(DataCopySpec(data_copy_type), QUASAR)
+    out = golden.run(
+        [torch.full((TILE,), 1.0 + 2**-20)],
+        DataFormat.Float32,
+        DataFormat.Float32,
+        dest_acc=True,
+    )
+    assert [step.name for step in golden.last_chain] == [
+        f"l1_to_{register}(in0)",
+        "datacopy",
+        "dest_to_l1(out)",
+    ]
+    assert out.flatten().tolist() == [1.0] * TILE
+
+
+@pytest.mark.parametrize(
+    "data_copy_type", [DataCopyType.A2D, DataCopyType.B2D], ids=["A2D", "B2D"]
+)
+def test_a_datacopy_into_a_16_bit_dest_truncates(data_copy_type):
+    """A MOV into a bf16 Dest drops the low bits. 1 + 2^-8 + 2^-10 survives
+    Tf32 and would round up to 1 + 2^-7, but lands as 1.0."""
+    out = get_golden(DataCopySpec(data_copy_type), QUASAR).run(
+        [torch.full((TILE,), 1.0 + 2**-8 + 2**-10)],
+        DataFormat.Float32,
+        DataFormat.Float16_b,
+        dest_format=DataFormat.Float16_b,
+    )
+    assert out.flatten().float().tolist() == [1.0] * TILE
 
 
 def test_a_second_operand_a_chain_never_reads_is_refused():

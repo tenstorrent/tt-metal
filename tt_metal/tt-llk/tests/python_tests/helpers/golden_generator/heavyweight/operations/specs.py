@@ -9,9 +9,14 @@ wrong or missing one fails where the spec is written.
 
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, ClassVar, Union
+from typing import TYPE_CHECKING, ClassVar, Optional, Union
 
-from helpers.llk_params import EltwiseBinaryReuseDestType, MathFidelity, MathOperation
+from helpers.llk_params import (
+    DataCopyType,
+    EltwiseBinaryReuseDestType,
+    MathFidelity,
+    MathOperation,
+)
 
 if TYPE_CHECKING:
     from .arch import ArchProfile
@@ -33,12 +38,17 @@ class Op(Enum):
 
 @dataclass(frozen=True)
 class DataCopySpec:
-    """``Op.DataCopy``, which takes no arguments."""
+    """``Op.DataCopy``.
 
+    `data_copy_type` names the src register the copy goes through. None goes
+    straight to Dest wherever the harness unpacks to Dest.
+    """
+
+    data_copy_type: Optional[DataCopyType] = None
     OP: ClassVar[Op] = Op.DataCopy
 
     def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
-        return pipeline(arch=arch)
+        return pipeline(self.data_copy_type, arch=arch)
 
 
 @dataclass(frozen=True)
