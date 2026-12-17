@@ -185,3 +185,21 @@ Write the module, hooks, overrides and `tests/models/minimax_h3/test_c2s_minimax
   job, full arm only (prof2069.py from t1675/prof1675.py, split2069.py from t1675/split1675.py, phase prof1 in
   job2069.sh), second ROWS note. (3) 10-at-once job. (4) ttp checks on the test file, slop, ponytail, land branch from
   origin/ltx-rt with 1af2b96a1d4f 237ff7bee8f8 2e7c94ca15d4 54e9f3946c12 2f10532ba3e1, ttp push --detach.
+
+## 13:27 PST 12-17: ROWS for the full pair posted; step 2b (late-forward profile) being written
+
+- Done: ROWS note in two parts (`ttp note`), thread note (c) to ltx-rt-mac (d7a09e75d267f989), obligation o1132 progress.
+- Background row added (h3_bg_stability.py --pair): `/home/smarton/fasth3/private/t2069/full/rows-background.json`
+  (dense swim_mean 0.0959, arm 0.0783, ratio_mean 0.816, ratio_own 0.891, mask_iou 0.961).
+- CPU tests: `ttp checks --tests models/tt_dit/tests/models/minimax_h3/test_c2s_minimax_h3.py --base origin/ltx-rt`
+  rc 0 (base fail = file not on base, head pass). Log `tt-project/state/runs/8451/checks2069.log`.
+- Step 2b design (12:55 PST update): two broker jobs on tree 237ff7bee8f8 through chain2069.sh:
+  `profprime` (profiled process with a 1 MiB FIFO and no CSV, own JIT cache `$Q/jit_prof`: fills the profiled
+  cache; one full-arm clip stopped at section `audio`), then `prof1` (process 1 unprofiled: full arm warm clip +
+  2 timed clips, rows only; process 2 profiled FIFO 32 MiB + CSV: warm clip, one seed-42 clip stopped at
+  section `audio`, prof json + ops CSV written at mesh close within 190 s). Kit: prof2069.py (copy of
+  t1675/prof1675.py), driver hooks (`T2069_PROF`, `_prof_arm`), job phases, split2069.py (from t1675/split1675.py,
+  buckets: attention compute, to_qkv/to_out, mlp, communication, norms, tile padding/layout, rest, profiler
+  overhead; late forwards 4-6; sum to the 2.013 s unprofiled late forward).
+- Then: `fasth3-reconcile bucket` per bucket against t840/t890/t847/t879, ranked cuts toward 8.0 s, second ROWS
+  note. Then step 3 (10 at once), step 4 (ponytail lane, plain `ttp checks`, land branch, `ttp push --detach`).
