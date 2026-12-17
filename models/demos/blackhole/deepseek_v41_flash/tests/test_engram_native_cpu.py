@@ -7,6 +7,7 @@ buffer (the packed feed), both lookup loops, 1-3 threads, out-of-range ids clipp
 the stock path when the flag is off or no compiler works; the C n-gram hash gives the ids and history writes of ``hostopt.FastNgramHash``
 (and falls back to it on a token mask or an out-of-range id / position)."""
 
+import os
 import random
 import types
 
@@ -47,8 +48,15 @@ def _shipped(hr, hashes, lids):
 
 @pytest.fixture(scope="module")
 def built():
+    """The shipped library (an image), else one built for this test run (a dev tree)."""
     if EN.load() is None:
-        pytest.skip("no C compiler on this host")
+        os.environ["DSV41_ENGRAM_NATIVE_JIT"] = "1"
+        EN._LIB.update(lib=None, hash=None, tried=False)
+        try:
+            if EN.load() is None:
+                pytest.skip("no C compiler on this host")
+        finally:
+            os.environ.pop("DSV41_ENGRAM_NATIVE_JIT", None)
     return True
 
 
@@ -98,24 +106,52 @@ def test_native_rows_reuses_its_buffer(built):
     assert torch.equal(b.reshape(16, -1).view(torch.int16), _shipped(hr, h2, (1,)))
 
 
-def test_factory_flag_and_fallback(monkeypatch, tmp_path):
+def _fresh(monkeypatch, tmp_path, **env):
+    monkeypatch.setattr(EN, "_LIB", {"lib": None, "hash": None, "tried": False})
+    monkeypatch.setattr(EN, "LIB_NAME", "no-such-lib.so")  # (a dev tree may hold a built library next to the module)
+    monkeypatch.setenv("DSV41_ENGRAM_NATIVE_DIR", str(tmp_path))
+    for k in ("DSV41_ENGRAM_NATIVE_LIB", "DSV41_ENGRAM_NATIVE_JIT", "DSV41_ENGRAM_CC"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+
+def test_factory_flag_and_fallback(built, monkeypatch, tmp_path):
     hr = _tables(16, 0)
     monkeypatch.delenv("DSV41_ENGRAM_NATIVE", raising=False)
     assert type(EN.rows(hr, [1])) is hostopt.FastRows
-    # flag on, no compiler: the stock rows object, one log line, no exception
     monkeypatch.setenv("DSV41_ENGRAM_NATIVE", "1")
-    monkeypatch.setattr(EN, "_LIB", {"lib": None, "tried": False})
-    monkeypatch.setenv("DSV41_ENGRAM_NATIVE_DIR", str(tmp_path))
-    monkeypatch.setenv("DSV41_ENGRAM_CC", str(tmp_path / "no-such-cc"))
+    # no library and no JIT (production without the shipped library): the stock classes, no compiler run
+    _fresh(monkeypatch, tmp_path, DSV41_ENGRAM_CC=str(tmp_path / "must-not-run"))
+    assert type(EN.rows(hr, [1])) is hostopt.FastRows and not list(tmp_path.glob("*.so"))
+    # JIT with no working compiler: the stock classes
+    _fresh(monkeypatch, tmp_path, DSV41_ENGRAM_NATIVE_JIT="1", DSV41_ENGRAM_CC=str(tmp_path / "no-such-cc"))
     assert type(EN.rows(hr, [1])) is hostopt.FastRows
-    # flag on, compiler found: the native object, its .so in the cache directory
-    monkeypatch.delenv("DSV41_ENGRAM_CC")
-    monkeypatch.setattr(EN, "_LIB", {"lib": None, "tried": False})
+    # JIT with a compiler: the native classes, the library in the cache directory
+    _fresh(monkeypatch, tmp_path, DSV41_ENGRAM_NATIVE_JIT="1")
     r = EN.rows(hr, [1])
-    if EN._LIB["lib"] is None:
-        pytest.skip("no C compiler on this host")
     assert type(r) is EN.NativeRows and r.usable()
-    assert any(p.name.startswith("dsv41_engram_rows_") and p.suffix == ".so" for p in tmp_path.iterdir())
+    assert (tmp_path / f"dsv41_engram_{EN._tag()}.so").exists()
+
+
+def test_build_step_and_stale_library(built, monkeypatch, tmp_path):
+    """The image build step writes a library the loader takes; a library built from another source is refused."""
+    import subprocess
+    import sys
+
+    out = tmp_path / "shipped.so"
+    r = subprocess.run(
+        [sys.executable, "-m", EN.__name__, "--build", "--out", str(out)], capture_output=True, text=True
+    )
+    assert r.returncode == 0 and out.exists(), r.stderr[-400:]
+    _fresh(monkeypatch, tmp_path, DSV41_ENGRAM_NATIVE_LIB=str(out))
+    assert EN.load() is not None and EN._LIB["hash"] is not None
+    stale = tmp_path / "stale.so"
+    monkeypatch.setattr(EN, "_tag", lambda: "0123456789ab")
+    EN.build(str(stale))
+    monkeypatch.undo()
+    _fresh(monkeypatch, tmp_path, DSV41_ENGRAM_NATIVE_LIB=str(stale))
+    assert EN.load() is None
 
 
 class _Layout:
@@ -193,7 +229,7 @@ def test_hash_factory(monkeypatch):
     monkeypatch.delenv("DSV41_ENGRAM_NATIVE", raising=False)
     assert type(EN.ngram_hash(_HState(2, 16))) is hostopt.FastNgramHash
     monkeypatch.setenv("DSV41_ENGRAM_NATIVE", "1")
-    if EN.load() is not None:
+    if EN.load() is not None:  # (the library of the ``built`` fixture, when an earlier test loaded it)
         assert type(EN.ngram_hash(_HState(2, 16))) is EN.NativeNgramHash
 
 

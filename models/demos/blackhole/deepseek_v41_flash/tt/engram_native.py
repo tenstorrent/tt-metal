@@ -12,11 +12,18 @@ flight at once), then each 32-byte scale group goes through the same 16-bit tabl
 scale's 256 entries are 512 contiguous bytes, read with word permutes): the same table and index, so the same bits. Out-of-range ids are
 clipped like ``np.take(mode="clip")``.
 
-The C source is compiled once per host into a cache directory (``DSV41_ENGRAM_NATIVE_DIR``, default ``$TT_METAL_CACHE`` or /tmp) with the
-first compiler found (``DSV41_ENGRAM_CC``, cc, gcc, clang, clang-20); if none works the caller keeps the numpy path (``load()`` returns None).
-ctypes releases the GIL for the call.
+The library is built at image-build time and shipped next to this file:
+
+    python -m models.demos.blackhole.deepseek_v41_flash.tt.engram_native --build    (-> tt/libdsv41_engram.so)
+
+It exports the sha1 prefix of the C source; a library from another source is refused. Without a matching library the factories return
+the numpy classes (one log line), unless DSV41_ENGRAM_NATIVE_JIT=1 (dev trees, overlays on an image without it) builds one into
+``DSV41_ENGRAM_NATIVE_DIR`` / ``$TT_METAL_CACHE`` / tmp with the first compiler found (``DSV41_ENGRAM_CC``, cc, gcc, clang, clang-20).
+ctypes releases the GIL for the calls.
 
     DSV41_ENGRAM_NATIVE=1          use it (default 0: the stock FastRows path)
+    DSV41_ENGRAM_NATIVE_LIB=path   the library to load instead of the shipped one
+    DSV41_ENGRAM_NATIVE_JIT=1      build the library at first use when no matching one is found (default 0)
     DSV41_ENGRAM_NATIVE_THREADS=N  rows split over N threads inside the call (default 1: the round thread only)
     DSV41_ENGRAM_NATIVE_CH=N       rows copied per chunk before their dequant (default 64; 0 = one pass with prefetches)
     DSV41_ENGRAM_NATIVE_SIMD=0     the scalar lookup loop instead of the AVX-512BW one (default 1; scalar anyway without AVX-512BW).
@@ -128,6 +135,12 @@ static void run(const job_t *j) {
 
 static void *thr(void *a) { run((const job_t *)a); return 0; }
 
+#ifndef DSV41_ENGRAM_TAG
+#define DSV41_ENGRAM_TAG "?"
+#endif
+/* the sha1 prefix of this source: the loader refuses a library built from another version */
+const char *dsv41_engram_tag(void) { return DSV41_ENGRAM_TAG; }
+
 /* hostopt.FastNgramHash.__call__ without a token mask: the block's token-mapped ids into the history cache, then per position the n-gram
    hashes of every Engram layer: products wrap like int64 numpy, the modulo is numpy's (sign of the divisor). Returns 0, or -1 when an id or
    a position is out of range (the caller then runs the numpy code, which raises as before; nothing has been written). */
@@ -200,54 +213,86 @@ void engram_rows(const uint8_t *w, const uint8_t *s, int64_t n, const int64_t *i
 _LIB = {"lib": None, "hash": None, "tried": False}
 
 
-def _compile():
-    tag = hashlib.sha1(_SRC.encode()).hexdigest()[:12]
-    d = os.environ.get("DSV41_ENGRAM_NATIVE_DIR") or os.environ.get("TT_METAL_CACHE") or tempfile.gettempdir()
-    so = os.path.join(d, f"dsv41_engram_rows_{tag}.so")
-    if os.path.exists(so):
-        return so
+# shipped next to this file by the image build (``python -m ...tt.engram_native --build``)
+LIB_NAME = "libdsv41_engram.so"
+
+
+def _tag():
+    return hashlib.sha1(_SRC.encode()).hexdigest()[:12]
+
+
+def build(out, cc=None):
+    """Compile the C source into ``out`` (atomic rename). Run by the image build; also the dev fallback (DSV41_ENGRAM_NATIVE_JIT=1)."""
+    d = os.path.dirname(os.path.abspath(out))
     os.makedirs(d, exist_ok=True)
-    src = os.path.join(d, f"dsv41_engram_rows_{tag}.{os.getpid()}.c")
+    src = os.path.join(d, f".dsv41_engram_{_tag()}.{os.getpid()}.c")
     with open(src, "w") as f:
         f.write(_SRC)
-    ccs = [os.environ["DSV41_ENGRAM_CC"]] if os.environ.get("DSV41_ENGRAM_CC") else ["cc", "gcc", "clang", "clang-20"]
+    cc = cc or os.environ.get("DSV41_ENGRAM_CC")
+    ccs = [cc] if cc else ["cc", "gcc", "clang", "clang-20"]
     err = None
-    for cc in ccs:
-        tmp = f"{so}.{os.getpid()}.tmp"
-        try:
-            r = subprocess.run(
-                [cc, "-O2", "-shared", "-fPIC", "-pthread", "-o", tmp, src], capture_output=True, timeout=120
-            )
-        except (OSError, subprocess.TimeoutExpired) as e:
-            err = e
+    try:
+        for c in ccs:
+            tmp = f"{out}.{os.getpid()}.tmp"
+            # no -march: the AVX-512 code is per-function (target attribute) behind a run-time CPU check
+            cmd = [c, "-O2", "-shared", "-fPIC", "-pthread", f'-DDSV41_ENGRAM_TAG="{_tag()}"', "-o", tmp, src]
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=120)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                err = e
+                continue
+            if r.returncode == 0:
+                os.replace(tmp, out)  # (concurrent builders: each file appears whole)
+                return out
+            err = r.stderr.decode(errors="replace")[-400:]
+    finally:
+        os.unlink(src)
+    raise RuntimeError(f"no compiler built {out}: {err}")
+
+
+def _find():
+    """The library whose tag matches this source: DSV41_ENGRAM_NATIVE_LIB, else the shipped one next to this file, else (only with
+    DSV41_ENGRAM_NATIVE_JIT=1, for dev trees and overlays on an image without it) one built into the cache directory."""
+    cands = [os.environ["DSV41_ENGRAM_NATIVE_LIB"]] if os.environ.get("DSV41_ENGRAM_NATIVE_LIB") else []
+    cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), LIB_NAME))
+    why = []
+    for c in cands:
+        if not os.path.exists(c):
+            why.append(f"{c}: missing")
             continue
-        if r.returncode == 0:
-            os.replace(tmp, so)  # atomic: concurrent processes see a whole file
-            os.unlink(src)
-            return so
-        err = r.stderr.decode(errors="replace")[-400:]
-    os.unlink(src)
-    raise RuntimeError(f"no compiler built the Engram rows loop: {err}")
+        lib = ctypes.CDLL(c)
+        got = "?"
+        if hasattr(lib, "dsv41_engram_tag"):
+            lib.dsv41_engram_tag.restype = ctypes.c_char_p
+            got = lib.dsv41_engram_tag().decode()
+        if got == _tag():
+            return lib
+        why.append(f"{c}: built from another source (tag {got}, want {_tag()})")
+    if os.environ.get("DSV41_ENGRAM_NATIVE_JIT", "0") == "1":
+        d = os.environ.get("DSV41_ENGRAM_NATIVE_DIR") or os.environ.get("TT_METAL_CACHE") or tempfile.gettempdir()
+        so = os.path.join(d, f"dsv41_engram_{_tag()}.so")
+        return ctypes.CDLL(so if os.path.exists(so) else build(so))
+    raise RuntimeError("; ".join(why) + " (DSV41_ENGRAM_NATIVE_JIT=1 builds one)")
 
 
 def load():
-    """The ctypes function, or None (logged once) when it cannot be built."""
+    """The ctypes rows function, or None (logged once) when no matching library is found or built."""
     if not _LIB["tried"]:
         _LIB["tried"] = True
         try:
-            lib = ctypes.CDLL(_compile())
+            lib = _find()
             f = lib.engram_rows
             P = ctypes.c_void_p
             I = ctypes.c_int64
             f.argtypes = [P, P, I, P, I, P, P, I, I, ctypes.c_int, ctypes.c_int, I]
             f.restype = None
-            _LIB["lib"] = f
             h = lib.engram_hash
             h.argtypes = [P, I, I, P, P, P, I, I, P, I, P, P, P, I, I, I, I, I, P]
             h.restype = ctypes.c_int
-            _LIB["hash"] = h
+            _LIB["lib"], _LIB["hash"] = f, h
+            print(f"ENGRAM_NATIVE: {lib._name} (tag {_tag()})", flush=True)
         except Exception as e:  # noqa: BLE001
-            print(f"ENGRAM_NATIVE: unavailable ({e!r}); numpy rows path", flush=True)
+            print(f"ENGRAM_NATIVE: unavailable ({e!r}); numpy hash / rows path", flush=True)
     return _LIB["lib"]
 
 
@@ -358,3 +403,15 @@ def rows(host_rows, layer_ids):
     if on() and load() is not None:
         return NativeRows(host_rows, layer_ids)
     return hostopt.FastRows(host_rows, layer_ids)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(description="build the Engram native library (image build step)")
+    ap.add_argument("--build", action="store_true")
+    ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), LIB_NAME))
+    ap.add_argument("--cc", default=None)
+    a = ap.parse_args()
+    if a.build:
+        print(f"built {build(a.out, a.cc)} (tag {_tag()})")
