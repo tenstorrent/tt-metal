@@ -76,6 +76,7 @@ enum class EltwiseBinaryType : std::uint8_t
     ELWMUL,
     ELWADD,
     ELWSUB,
+    UNSET, ///< No op given: the default of a parameter that has to be set by the callers that need it (the reuse-Dest unpack init); never a real op
 };
 
 enum class EltwiseBinaryReuseDestType

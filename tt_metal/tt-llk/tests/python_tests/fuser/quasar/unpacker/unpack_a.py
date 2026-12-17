@@ -104,8 +104,14 @@ class UnpackerA(Unpacker):
         if compute_unit.unpack_to_dest.value:
             init_call = "_llk_unpack_unary_operand_to_dest_init_(bfd_id);\n"
         else:
+            # With DEST_TO_SRCB and a 16-bit Dest only an Elwadd zeroes SrcB, so a reuse-Dest init names its op.
+            reuse_op = (
+                f", ckernel::EltwiseBinaryType::{compute_unit.fpu.operation.cpp_enum_value}"
+                if per_tile
+                else ""
+            )
             init_call = (
-                f"_llk_unpack_unary_operand_init_<{unp_sel}, {transpose_en}, {en_32bit_dest}, {reuse_dest}>"
+                f"_llk_unpack_unary_operand_init_<{unp_sel}, {transpose_en}, {en_32bit_dest}, {reuse_dest}{reuse_op}>"
                 f"(bfd_id, {tensor_shape}, {num_tiles});\n"
             )
 

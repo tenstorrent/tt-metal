@@ -94,8 +94,8 @@ inline thread_local bool eltwise_binary_reuse_move_free = false;
 
 /// The tile shape the move-free whole-tile MOP of the last init covers: rows per face (padded) and number of faces. The MOP runs the face count and row groups
 /// init programmed, so execute asserts that the shape it is given has the same values, as the HiFi path does. Read only by that assert, so a build with asserts
-/// off carries the init store and nothing else. Every init of ELWADD/ELWSUB with DEST_TO_SRCA writes them with @ref eltwise_binary_reuse_move_free. Declared
-/// like it.
+/// off carries the init store and nothing else. Every init of an op that can run move-free (ELWADD/ELWSUB with DEST_TO_SRCA, ELWADD with DEST_TO_SRCB) writes
+/// them with @ref eltwise_binary_reuse_move_free. Declared like it.
 #ifdef ENV_LLK_INFRA
 static std::uint8_t eltwise_binary_reuse_move_free_face_rows = 0;
 static std::uint8_t eltwise_binary_reuse_move_free_num_faces = 0;
@@ -912,7 +912,7 @@ inline void _llk_math_eltwise_binary_(const std::uint32_t tile_idx, const ckerne
                     padded_face_rows(tensor_shape) == eltwise_binary_reuse_move_free_face_rows &&
                         tensor_shape.total_num_faces() == eltwise_binary_reuse_move_free_num_faces,
                     "Eltwise binary move-free reuse needs the tile shape init was given");
-                // Whole-tile MOP programmed by init: no Dest->SrcA move, no drain
+                // Whole-tile MOP programmed by init: no Dest->SrcA/B move, no drain
                 ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
                 _reset_counters_<p_setrwc::SET_ABD_F>();
                 return;

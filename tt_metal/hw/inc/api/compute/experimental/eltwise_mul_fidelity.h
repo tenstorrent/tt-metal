@@ -27,7 +27,16 @@ ALWI void mul_reuse_dest_init_fidelity(std::uint32_t icb, std::uint32_t call_lin
 #else
     UNPACK(constexpr bool acc_to_dest = false);
 #endif
+#ifndef ARCH_QUASAR
     UNPACK((llk_unpack_A_init<BroadcastType::NONE, acc_to_dest, reuse_dest>(false, false, icb)));
+#else
+    UNPACK((llk_unpack_A_init<
+            BroadcastType::NONE,
+            acc_to_dest,
+            reuse_dest,
+            false /*unpack_to_dest*/,
+            EltwiseBinaryType::ELWMUL>(false, false, icb)));
+#endif
     MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::NONE, math_fidelity, reuse_dest>(
         icb, icb, false /* acc_to_dest */)));
 }
