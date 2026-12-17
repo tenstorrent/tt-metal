@@ -718,14 +718,15 @@ def refine_sound(env: Mapping[str, str]) -> bool:
     return asked == "on"
 
 
-#: `MINIMAX_H3_STEP_OVERLAP=off` has a stage of the step loop convert its latent rows for the device only after the
-#: device has prepared the stage's static inputs. Unset or `on`, the host converts them while the device prepares those
-#: inputs. The same rows reach the device at the same place either way, so a clip keeps its bytes.
+#: `MINIMAX_H3_STEP_OVERLAP=off` has the step loop wait for each step on the device before it queues the next one.
+#: Unset or `on`, the host queues a stage's next step while the device runs the current one and waits for the current
+#: one only then, so the device does not idle on the host between two steps. The ops and their order are the same
+#: either way, so a clip keeps its bytes, and a step's `DenoiseStep` still fires once the device has finished it.
 STEP_OVERLAP_ENV = "MINIMAX_H3_STEP_OVERLAP"
 
 
 def step_overlap(env: Mapping[str, str]) -> bool:
-    """Whether the host converts a stage's latent rows while the device prepares the stage's static inputs."""
+    """Whether the host queues a stage's next step while the device still runs the current one."""
     asked = env.get(STEP_OVERLAP_ENV, "on")
     if asked not in ("on", "off"):
         raise ValueError(f"{STEP_OVERLAP_ENV} is 'on' or 'off', got {asked!r}")

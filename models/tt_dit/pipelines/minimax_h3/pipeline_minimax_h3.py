@@ -5405,17 +5405,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 if "Out of Memory" in str(err):
                     dram_probe.report(f"after OOM in prepare_static_sources, rung {rung}")
                 raise
-            # The host converts the stage's latent rows while the device prepares the static inputs; the rows go to
-            # the device below, where they always did (`MINIMAX_H3_STEP_OVERLAP=off`: converted there too).
-            host_rows = None
-            if step_overlap(os.environ):
-                host_rows = [
-                    from_torch(self._pad_host_rows(rows, cap).reshape(1, 1, cap, -1), dtype=ttnn.bfloat16, on_host=True)
-                    for rows, cap in (
-                        (video_rows[num_cond:], caps.video_rows),
-                        (audio_rows[num_cond_audio:], caps.audio_rows),
-                    )
-                ]
             ttnn.synchronize_device(self.mesh_device)
         # The refiner has consumed the prompt (its rows now live in the source table); nothing reads
         # `prompt_embeds` after this point, but as a caller's local it would stay pinned in the middle of
@@ -5475,22 +5464,18 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
             self._index_shape_key = shape_key
 
-        if host_rows is not None:
-            for state_rows, on_host in zip((self._tt_video, self._tt_audio), host_rows):
-                state_rows.update(ttnn.to_device(on_host, self.mesh_device), traced=traced)
-        else:
-            self._tt_video.update(
-                self._pad_host_rows(video_rows[num_cond:], caps.video_rows).reshape(1, 1, caps.video_rows, -1),
-                traced=traced,
-                dtype=ttnn.bfloat16,
-                device=self.mesh_device,
-            )
-            self._tt_audio.update(
-                self._pad_host_rows(audio_rows[num_cond_audio:], caps.audio_rows).reshape(1, 1, caps.audio_rows, -1),
-                traced=traced,
-                dtype=ttnn.bfloat16,
-                device=self.mesh_device,
-            )
+        self._tt_video.update(
+            self._pad_host_rows(video_rows[num_cond:], caps.video_rows).reshape(1, 1, caps.video_rows, -1),
+            traced=traced,
+            dtype=ttnn.bfloat16,
+            device=self.mesh_device,
+        )
+        self._tt_audio.update(
+            self._pad_host_rows(audio_rows[num_cond_audio:], caps.audio_rows).reshape(1, 1, caps.audio_rows, -1),
+            traced=traced,
+            dtype=ttnn.bfloat16,
+            device=self.mesh_device,
+        )
 
         t_preamble = time.time() - t_preamble
         t_first = t_steady = 0.0
@@ -5606,6 +5591,33 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     ttnn.deallocate(stacked_ts)
                     if stacked_ep is not None:
                         ttnn.deallocate(stacked_ep)
+                # `MINIMAX_H3_STEP_OVERLAP`: the host queues a stage's next step while the device runs this one and
+                # waits for this one only then, so the device does not idle on the host between two steps. The ops
+                # and their order are the same, and a stage's last step is waited for in full, as with `off`.
+                ahead = step_overlap(os.environ) and step_cache is None and not ttnn.using_distributed_env()
+                queued = None  # the step the device still runs: its index, sigma, event and when its queuing began
+                ended = 0.0  # when the device finished the step before
+
+                def step_done(index: int, sigma: float, mark: object, began: float) -> None:
+                    """Waits for step `index` on the device (`mark`: its event, None for all queued work), then
+                    reports it."""
+                    nonlocal t_first, t_steady, ended
+                    if mark is None:
+                        ttnn.synchronize_device(self.mesh_device)
+                    else:
+                        ttnn.event_synchronize(mark)
+                    if ttnn.using_distributed_env():
+                        ttnn.distributed_context_barrier()
+                    if index == 0:
+                        dram_probe.report(f"after step 1, rung {rung}")
+                    took = time.time() - max(began, ended)
+                    ended = time.time()
+                    if index == 0:
+                        t_first = took
+                    else:
+                        t_steady += took
+                    on_event(DenoiseStep(step=index + 1, total=len(timesteps), sigma=float(sigma)))
+
                 for i, t in enumerate(
                     tqdm.tqdm(
                         timesteps,
@@ -5696,17 +5708,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                                 )
                     if i + 1 < len(timesteps):
                         upload_levels(i + 1)
-                    ttnn.synchronize_device(self.mesh_device)
-                    if ttnn.using_distributed_env():
-                        ttnn.distributed_context_barrier()
-                    if i == 0:
-                        dram_probe.report(f"after step 1, rung {rung}")
-                    t_step = time.time() - t_step
-                    if i == 0:
-                        t_first = t_step
-                    else:
-                        t_steady += t_step
-                    on_event(DenoiseStep(step=i + 1, total=len(timesteps), sigma=float(t)))
+                    mark = ttnn.record_event(self.mesh_device, 0) if ahead and i + 1 < len(timesteps) else None
+                    if queued is not None:
+                        step_done(*queued)
+                    queued = (i, t, mark, t_step)
+                    if mark is None:
+                        step_done(*queued)
+                        queued = None
             finally:
                 if precompute_adaln_modulation:
                     transformer.release_modulation()
