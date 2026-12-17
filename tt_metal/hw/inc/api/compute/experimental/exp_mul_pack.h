@@ -46,6 +46,12 @@ namespace ckernel {
 //     startup) with no TRISC_MATH SFPU work in flight. Note that
 //     tile_regs_wait() stalls only TDMA|SYNC (not SFPU|CFG) on MATH_PACK, so it
 //     alone does not synchronize mid-kernel re-init against TRISC_MATH SFPU.
+//   - exp_mul_21f_pack_init() programs shared SFPU constants LREG12/LREG13
+//     (vConstFloatPrgm0/1); no other SFPU init may run on either TRISC_MATH or
+//     TRISC_PACK between exp_mul_21f_pack_init() and a subsequent
+//     exp_mul_21f_pack_tile(s)() without re-calling exp_mul_21f_pack_init()
+//     (and conversely, exp_mul_21f_pack_init() overwrites prior LREG12/LREG13
+//     state).
 //   - Call exp_mul_21f_pack_tile / exp_mul_21f_pack_tiles between
 //     tile_regs_wait() and pack_tile() / tile_regs_release().
 //   - [dst_exp, dst_exp + num_tiles) and [dst_mul, dst_mul + num_tiles) must be
@@ -128,7 +134,7 @@ ALWI void exp_mul_21f_pack_tiles(
  */
 template <bool Fp32DestAccEn = DST_ACCUM_MODE>
 ALWI void exp_mul_21f_pack_tile(uint32_t dst_exp, uint32_t dst_mul) {
-    exp_mul_21f_pack_tiles<Fp32DestAccEn>(dst_exp, dst_mul, 1U);
+    exp_mul_21f_pack_tiles<Fp32DestAccEn>(dst_exp, dst_mul, 1U /*num_tiles*/);
 }
 
 }  // namespace ckernel
