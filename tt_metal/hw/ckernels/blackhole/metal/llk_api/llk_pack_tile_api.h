@@ -24,16 +24,12 @@ inline void llk_pack_dummy([[maybe_unused]] const std::uint32_t pack_output) {}
 
 #include "llk_pack_block_tile.h"
 
-template <
-    PackMode pack_mode = PackMode::Default,
-    bool zero_output = false,
-    bool skip_addrmod_config = false,
-    bool skip_packer_strides = false>
-inline void llk_pack_init(
-    const std::uint32_t pack_output, const std::uint32_t num_tiles, const std::uint32_t input_operand) {
-    // TODO (https://github.com/tenstorrent/tt-metal/issues/18948): Revisit for narrow_tile
-    const std::uint32_t output_id = get_output_id(pack_output);
-
+// counted: the call passed a tile count.
+// absent_geom: an absent output (llk_pack_init_body_absent_output): the format of output_id, the tile geometry of geom_id (the absent
+// output itself, read at run time so the init keeps sharing the out-of-line MOP config).
+template <PackMode pack_mode, bool zero_output, bool skip_addrmod_config, bool skip_packer_strides, bool counted, bool absent_geom = false>
+__attribute__((always_inline)) inline void llk_pack_init_body_of_output_inl(
+    const std::uint32_t output_id, const std::uint32_t num_tiles, const std::uint32_t input_operand, const std::uint32_t geom_id = 0) {
     if constexpr (!skip_addrmod_config) {
         LLK_ASSERT_BLOCK(are_packers_configured_correctly(pack_src_format[output_id], pack_dst_format[output_id]));
     }
@@ -46,11 +42,68 @@ inline void llk_pack_init(
     }
     llk_pack_init_impl<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides>(
         pack_src_format[output_id],
-        get_output_face_r_dim(output_id),
-        get_output_tile_c_dim(output_id),
-        get_output_num_faces(output_id),
+        get_output_face_r_dim(absent_geom ? geom_id : output_id),
+        get_output_tile_c_dim(absent_geom ? geom_id : output_id),
+        get_output_num_faces(absent_geom ? geom_id : output_id),
         num_tiles,
         is_input_8bit_format);
+}
+
+// A kernel bound by the kernel config buffer (LLK_SIZE_MODE) keeps the default init as one out-of-line unit.
+template <PackMode pack_mode, bool zero_output, bool skip_addrmod_config, bool skip_packer_strides, bool counted>
+inline void llk_pack_init_body_of_output_sized(
+    const std::uint32_t output_id, const std::uint32_t num_tiles, const std::uint32_t input_operand) {
+    llk_pack_init_body_of_output_inl<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides, counted>(
+        output_id, num_tiles, input_operand);
+}
+
+template <PackMode pack_mode, bool zero_output, bool skip_addrmod_config, bool skip_packer_strides, bool counted>
+__attribute__((always_inline)) inline void llk_pack_init_body_of_output(
+    const std::uint32_t output_id, const std::uint32_t num_tiles, const std::uint32_t input_operand) {
+    if constexpr (LLK_SIZE_MODE) {
+        llk_pack_init_body_of_output_sized<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides, counted>(
+            output_id, num_tiles, input_operand);
+    } else {
+        llk_pack_init_body_of_output_inl<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides, counted>(
+            output_id, num_tiles, input_operand);
+    }
+}
+
+template <PackMode pack_mode, bool zero_output, bool skip_addrmod_config, bool skip_packer_strides, bool counted>
+__attribute__((noinline, cold)) void llk_pack_init_body_absent_output(
+    const std::uint32_t geom_id, const std::uint32_t num_tiles, const std::uint32_t input_operand) {
+    if constexpr (llk_pack_first_valid_output() >= 0) {
+        llk_pack_init_body_of_output_inl<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides, counted, true>(
+            llk_pack_first_valid_output(), num_tiles, input_operand, geom_id);
+    }
+}
+
+template <PackMode pack_mode, bool zero_output, bool skip_addrmod_config, bool skip_packer_strides, bool counted>
+__attribute__((always_inline)) inline void llk_pack_init_body(
+    const std::uint32_t pack_output, const std::uint32_t num_tiles, const std::uint32_t input_operand) {
+    // TODO (https://github.com/tenstorrent/tt-metal/issues/18948): Revisit for narrow_tile
+    const std::uint32_t output_id = get_output_id(pack_output);
+    // Formats reach the packer only through the strides; an absent output takes the first valid output's format and the default tile's dims.
+    if constexpr (!skip_packer_strides) {
+        if (llk_pack_output_absent(output_id)) {
+            llk_pack_init_body_absent_output<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides, counted>(
+                output_id, num_tiles, input_operand);
+            return;
+        }
+    }
+    llk_pack_init_body_of_output<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides, counted>(
+        output_id, num_tiles, input_operand);
+}
+
+template <
+    PackMode pack_mode = PackMode::Default,
+    bool zero_output = false,
+    bool skip_addrmod_config = false,
+    bool skip_packer_strides = false>
+inline void llk_pack_init(
+    const std::uint32_t pack_output, const std::uint32_t num_tiles, const std::uint32_t input_operand) {
+    llk_pack_init_body<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides, true /*counted*/>(
+        pack_output, num_tiles, input_operand);
 }
 
 // input_operand is only consumed by the Blackhole tilize workaround. Keep the common non-tilize API
