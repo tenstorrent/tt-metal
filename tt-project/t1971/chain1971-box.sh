@@ -8,12 +8,14 @@
 # a job that waits there is ahead of this one.
 # One job at a time, each through tt-buddy's broker with templates/broker-box/send.sh (device-lint.sh and
 # `ttp occupancy` are in it), 570 s a job. A try's tag is <job>-c<try>; a tag with a broker record is adopted, never
-# sent twice. Before a submit: the box's room (202 GiB free), 32 chips, the ErosMax leaf, no HOLD file, no broker hold;
+# sent twice. Before a submit: the box's room (201 GiB free: the floor is 200, and a job of ours now leaves at most about 0.4 GiB there until its rows are back), 32 chips, the ErosMax leaf, no HOLD file, no broker hold;
 # and the jobs of tasks 2010, 2017 and 2019 go first (one of theirs sent or being sent: 30 s, so it is in the queue ahead of
 # this one; one of their jobs ended in the last 2 minutes: up to 90 s for their next one), read from their senders'
 # state files (tt-project/t<task>/broker or /home/smarton/fasth3/data/t<task>/broker).
-# After every job: clips, picture keys and sound tracks are moved to /home/smarton/fasth3/data/t1971/out/c21-<job>/
-# (off the box), rows, logs and the done and warm files are copied (they stay on the box for the next try).
+# After every job (update of 17:02 PST 12-16: the copy back of about 300 MB took 15 min a job): a sound job's rows
+# are made on the box's host cores (boxsound1971.py, nice 19) and only rows, logs and the done and warm files are
+# copied; a pair's clips, picture keys and sound tracks are removed on the box once its row is here (the clips of a
+# seed at 1 LU or more come back first). j20: its clips come back, their keys and tracks are removed on the box.
 # A job whose cells are all done: the sound rows through fasth3-cpu into c21-<job>.sound.txt.
 # Exit: 0 all done, 7 a job's tries are used up, 75 nothing sent now (room, chips, hold, no answer), 6 a job failed.
 set -u
@@ -25,6 +27,7 @@ SSH="ssh -o BatchMode=yes -o ConnectTimeout=30"
 LEAF=$L/cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln
 ST=$D/c21.state GIB=1073741824 MIB=1048576
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
+PYB=$L/venv/bin/python # the lane's own venv on the box (numpy, scipy)
 # where the senders of tasks 2010, 2017 and 2019 keep their state (BROKER_BOX_STATE or the default)
 THEIR="tt-project/t2010/broker tt-project/t2017/broker tt-project/t2019/broker /home/smarton/fasth3/data/t2010/broker /home/smarton/fasth3/data/t2017/broker /home/smarton/fasth3/data/t2019/broker"
 say() { echo "$(TZ=America/Los_Angeles date '+%H:%M PST') $*" | tee -a $ST; }
@@ -41,7 +44,7 @@ pre() { # pre <tag>: 0 a job may go, 75 not now, 3 the lane is not as staged
   [ "$chips" = 32 ] || { say "$1: chips $chips, not 32: nothing sent"; return 75; }
   [ "$hf" = 0 ] && [ "$held" = 0 ] || { say "$1: a HOLD file or the broker's hold: nothing sent"; return 75; }
   [ "$leaf" -ge 1 ] && [ "$stag" = 0 ] || { say "$1: the ErosMax leaf is not there or a staging folder is left: nothing sent"; return 3; }
-  [ "$a" -ge $((202 * GIB)) ] || { say "$1: under 202 GiB free: nothing sent"; return 75; }
+  [ "$a" -ge $((201 * GIB)) ] || { say "$1: under 201 GiB free: nothing sent"; return 75; }
 }
 theirs() { # a job of task 2010, 2017 or 2019 that is sent or being sent and has not ended (their senders' state files, read only)
   local f t
@@ -71,15 +74,31 @@ queue() { # queue <tag>: the broker's queue right before the submit (read only):
   w=$(echo "$s" | sed -n '/^QUEUED/,$p')
   say "$1 queue: running $(echo "$s" | sed -n '/^RUNNING/,/^QUEUED/p' | grep -o -E '/t[0-9]+/job.sh|ttp-bench-[a-z]+' | tr '\n' ' '); waiting $(echo "$w" | grep -c -E '^ +[0-9]+ '), of task 2019: $(echo "$w" | grep -c '/t2019/') (a waiting job runs before this one)"
 }
-back() { # back <job>: exports moved off the box, the rest copied; then the box's room
+big() { # big <job>: the names of the job's exports still on the box
+  $SSH -n $B "ls $Q/out/$1 2> /dev/null" 2> /dev/null | grep -E '^(clip|ykeys|audio)-[a-z0-9]+-(off|on)-s[0-9]+\.(mp4|npy)$'
+}
+back() { # back <job>: rows made on the box, rows and small files copied, a pair's exports removed there once its row is here
   local J=$1 O=$D/out/c21-$1 i ok=1 a
   for i in 1 2; do
-    if rsync -a --remove-source-files --include='clip-*.mp4' --include='ykeys-*.npy' --include='audio-*.npy' --exclude='*' -e "$SSH" "$B:$Q/out/$J/" $O/ \
-      && rsync -a --max-size=400m --exclude='clip-*' --exclude='ykeys-*' --exclude='audio-*' -e "$SSH" "$B:$Q/out/$J/" $O/; then ok=0; break; fi
-    sleep 20
+    if [ $J = j20 ]; then # its lines are read from clips: only the clips come back
+      rsync -a --remove-source-files --include='clip-*.mp4' --exclude='*' -e "$SSH" "$B:$Q/out/$J/" $O/ || { sleep 20; continue; }
+    else # the shared CPU lock only to start, at most 5 min of waiting; no rows: the exports of a done cell come back as before
+      timeout 420 ttp lock --cpu --timeout 300 $B -- $SSH -n $B "nice -n 19 $PYB $Q/job/boxsound1971.py $Q/out/$J" >> $D/c21-boxsound-$J.log 2>&1 \
+        || say "$J: no rows made on the box (rc $?, log $D/c21-boxsound-$J.log)"
+    fi
+    rsync -a --max-size=400m --exclude='clip-*' --exclude='ykeys-*' --exclude='audio-*' -e "$SSH" "$B:$Q/out/$J/" $O/ || { sleep 20; continue; }
+    big $J > $O/.box.names
+    $PY $T/boxlists1971.py $J $O/.box.names $O/.box >> $D/c21-boxsound-$J.log 2>&1 || { sleep 20; continue; }
+    if [ -s $O/.box.get ]; then
+      rsync -a --remove-source-files --files-from=$O/.box.get -e "$SSH" "$B:$Q/out/$J/" $O/ || { sleep 20; continue; }
+    fi
+    if [ -s $O/.box.rm ]; then # bare names of this job's own exports (boxlists1971.py's pattern), in its own folder
+      $SSH $B "cd $Q/out/$J && xargs -r rm -f --" < $O/.box.rm || { sleep 20; continue; }
+    fi
+    ok=0; break
   done
   a=$($SSH -n $B "df -B1 --output=avail /mnt/raid | tail -n 1; ls $Q/out/$J | grep -c -E '^(clip|ykeys|audio)-'" 2> /dev/null | tr '\n' ' ')
-  say "$J back: rc $ok, here $(ls $O | grep -c '^clip-.*mp4$') clips, $(ls $O | grep -c '^audio-') tracks, cells done $(ls $O | grep -c '^done-'); box free and exports left: $(echo $a | awk '{printf "%d MiB, %s", $1 / 1048576, $2}')"
+  say "$J back: rc $ok, here $(ls $O | grep -c '^clip-.*mp4$') clips, $(ls $O | grep -c '^audio-') tracks, rows made on the box $(cat $O/boxsound.jsonl 2> /dev/null | wc -l), cells done $(ls $O | grep -c '^done-'); box free and exports left: $(echo $a | awk '{printf "%d MiB, %s", $1 / 1048576, $2}')"
   return $ok
 }
 mkdir -p $D/out || exit 2

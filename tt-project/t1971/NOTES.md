@@ -1143,3 +1143,36 @@ one job of about 426 s on yyz2-c21u08, behind j20 and the jobs of tasks 2010, 20
   4. The final table from TABLE-draft.md (settle its open points against the sources first) and the final hand-off.
 - A chain's exit: 7 = tries used up (start it again with more tries), 75 = nothing sent (room or a hold; start again
   when the pre-check passes), 6 = a job failed (quote its first error line and last 20 log lines, fix, restage).
+
+## State, run 8173 (17:13 PST 12-16, read from the clock): rows made on the box, new chain
+
+Update of 17:02 PST taken (the copy back of about 300 MB took 15-20 min a job):
+- `boxsound1971.py` (staged with `pic1971.py` in the lane's `t1971/job/`) makes a sound job's rows on the box's host
+  cores at nice 19: `boxsound.jsonl` in the job's out folder, one row a pair (cell, seed): both arms' sound numbers,
+  the cosine, the sha256 of each arm's picture keys. Checked: on j17's files its rows give ROWS lines identical to the
+  posted `c21-j17.sound.txt` (diff 0 lines, 4 cells); on the box it runs (`BOXSOUND rows 0` on the empty j19 folder).
+- `sound1971.py` reads a pair's row from the box when its tracks are not here (`read_on: box`); the ROWS line is the same.
+- `chain1971-box.sh` `back()`: the row maker under `ttp lock --cpu --timeout 300 yyz2-c21u08` (never more than 5 min
+  of waiting; no rows: the exports of a done cell come back the old way), the small files back, then
+  `boxlists1971.py`: the clips of a seed at 1 LU or more come back (the playable pair of a miss), every other export of
+  a pair whose row is here is removed on the box by its bare name. j20: clips back (its lines are read from clips),
+  their keys and tracks removed on the box. Log: /home/smarton/fasth3/data/t1971/c21-boxsound-<job>.log.
+- Start guard 202 -> 201 GiB free (my own margin; the floor is 200): at 17:08-17:09 PST both old chains ended with 75
+  at 201.4 GiB free (`under 202 GiB free: nothing sent`), and a job of mine now leaves at most about 0.4 GiB on the
+  box for the minutes until its rows are back. Nothing of mine is left on the box (exports 0, folder 24 MB).
+- Chains: t1971-c21 (run 8152) ended after its copy back (17:08 PST: 36 clips, 36 tracks here); t1971-c21x and
+  t1971-c21y ended with 75. One chain now: `t1971-c21z` (run 8173) = `wait1971.sh j19:12 j20:5 j21:4` (the chain
+  again every 5 min for up to 3 h while it ends with 75). 17:11 PST: j19-c2 passed its pre-check and is being sent.
+- Wait probe: `bash tt-project/t1971/probe-8173b.sh` (the chain ended, or a 10 s picker cell's rows are posted with no
+  /home/smarton/fasth3/data/t1971/verdict-<cell>s.read, or a job has all cells with no c21-<job>.read).
+- Posted 17:11 PST: 'CELL fl5p4: miss, not ready to land' and 'CELL st5p4: miss, not ready to land' (both by
+  single-seed misses at 1.5 times or more on raw-clip luma lines; their sound passes; st5p4 picture keys 9 of 9 equal).
+- Updates 17:07 / 17:08 PST (order o1099, the mallow set on Harry's clip): task 2001's; nothing changed here.
+
+Next steps (a later wake):
+1. st10p4s / tx10p4s rows posted by the poster (posted-8173.txt): post 'VERDICT st10p4 sound: ...', 'VERDICT tx10p4:
+   proposal|miss' and 'CELL st10p4: ...', 'CELL tx10p4: ...' (st10p4 already misses background seed 47 1.298 against
+   1.25 and head shift 3 of 9; tx10p4 detail frame 24 4 of 9), then touch verdict-<cell>s.read; j19 all done: touch c21-j19.read.
+2. j20: read c21-j20.verdict.txt, post 'VERDICT fl10p4 flicker 45-50:' and 'VERDICT st6 hair 45-50:', touch c21-j20.read.
+3. j21: read c21-j21.sound.txt, post 'VERDICT tx10 sound 45-50: pass|miss', touch c21-j21.read.
+4. The final table from TABLE-draft.md and the final hand-off.

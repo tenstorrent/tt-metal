@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from boxsound1971 import NAME as BOXROWS, ysha  # noqa: E402
 from pic1971 import sound, track  # noqa: E402
 
 D = Path("/home/smarton/fasth3/data/t1971")
@@ -50,16 +51,27 @@ def keys_same(a, b):
 
 
 def read_cell(job, cell):
+    """A pair's row from its two sound tracks here, or, when they stayed on the lane box, from the row boxsound1971.py
+    made of them there (update of 17:02 PST 12-16); the first read and the old picture keys are read here either way."""
     O = D / "out" / job
-    seeds = sorted(int(m.group(1)) for f in O.glob("audio-%s-off-s*.npy" % cell) if (m := re.search(r"-s(\d+)\.npy$", f.name)))
+    box = {}
+    if (O / BOXROWS).exists():
+        box = {r["seed"]: r for r in map(json.loads, open(O / BOXROWS)) if r["cell"] == cell}
+    here = {int(m.group(1)) for f in O.glob("audio-%s-off-s*.npy" % cell) if (m := re.search(r"-s(\d+)\.npy$", f.name))}
     rows = []
-    for s in seeds:
+    for s in sorted(here | set(box)):
         f = {side: O / ("audio-%s-%s-s%d.npy" % (cell, side, s)) for side in ("off", "on")}
-        if not f["on"].exists():
+        if f["off"].exists() and f["on"].exists():
+            x = {side: track(f[side]) for side in f}
+            m = {side: sound(x[side]) for side in x}
+            row = {"cell": cell, "job": job, "seed": s, "off": m["off"], "on": m["on"], "cosine": round(cos(x["off"], x["on"]), 5)}
+            b = None
+        elif s in box:
+            b = box[s]
+            m = {side: b[side] for side in f}
+            row = {"cell": cell, "job": job, "seed": s, "off": m["off"], "on": m["on"], "cosine": b["cosine"], "read_on": "box"}
+        else:
             continue
-        x = {side: track(f[side]) for side in f}
-        m = {side: sound(x[side]) for side in x}
-        row = {"cell": cell, "job": job, "seed": s, "off": m["off"], "on": m["on"], "cosine": round(cos(x["off"], x["on"]), 5)}
         if m["off"]["lufs"] is not None and m["on"]["lufs"] is not None:
             row["d_lufs"] = round(m["on"]["lufs"] - m["off"]["lufs"], 2)
         old = {side: old_file("audio", cell, side, s) for side in f}
@@ -68,9 +80,13 @@ def read_cell(job, cell):
             if mo["off"]["lufs"] is not None and mo["on"]["lufs"] is not None:
                 row["d_lufs_first_read"] = round(mo["on"]["lufs"] - mo["off"]["lufs"], 2)
             row["lufs_first_read"] = {side: mo[side]["lufs"] for side in mo}
-        row["keys_equal"] = {
-            side: keys_same(O / ("ykeys-%s-%s-s%d.npy" % (cell, side, s)), old_file("ykeys", cell, side, s)) for side in f
-        }
+        row["keys_equal"] = {}
+        for side in f:
+            k, o = O / ("ykeys-%s-%s-s%d.npy" % (cell, side, s)), old_file("ykeys", cell, side, s)
+            if k.exists() or b is None or not b["ykeys"].get(side) or o is None:
+                row["keys_equal"][side] = keys_same(k, o)
+            else:
+                row["keys_equal"][side] = bool(ysha(o) == b["ykeys"][side])
         rows.append(row)
     return rows
 
@@ -106,7 +122,10 @@ def main():
         loads = [json.loads(l) for l in open(O / "rows.jsonl") if '"row": "load"' in l] if (O / "rows.jsonl").exists() else []
         if loads:
             print("LOAD %s: refine_sound %s" % (job, json.dumps(loads[-1].get("refine_sound"))))
-        cells = sorted({m.group(1) for f in O.glob("audio-*-off-s*.npy") if (m := re.match(r"audio-(.+)-off-s\d+\.npy$", f.name))})
+        cells = {m.group(1) for f in O.glob("audio-*-off-s*.npy") if (m := re.match(r"audio-(.+)-off-s\d+\.npy$", f.name))}
+        if (O / BOXROWS).exists():
+            cells |= {json.loads(l)["cell"] for l in open(O / BOXROWS)}
+        cells = sorted(cells)
         for cell in cells:
             rows = read_cell(job, cell)
             R = D / "read" / cell
