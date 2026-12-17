@@ -320,7 +320,10 @@ same record as `metadata_msg`: the bounds place the media rows, and a failed fet
 Text-only replays can read all three from device metadata. The model-independent parts are
 `media/plan.py` (which chip supplies each row, in the forward's chip-major order) and
 `media/splice.py` (the per-chip image table and the `embedding` + `where` splice); MiniMax-M3's
-`tt/tt_prefill_runtime.py` wires them in.
+`tt/tt_prefill_runtime.py` (2D embedding by default, eager) and Kimi's
+`models/demos/deepseek_v3_d_p/tt/kimi_k3/media_splice.py` (1D embedding, eager and traced) wire them in.
+`media/README.md` covers the rest of adding multimedia input to a model: the encoder service's media protocol,
+preprocessing, expansion and tests.
 
 ---
 
