@@ -63,8 +63,7 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
 
 ### Converted (one extra op each)
 
-* activation: fp32 in 16x32 tiles (retiled to 32x32 through row-major; before NAT5 a typecast to bf16, which is wrong on
-  BH from the second tile row on; fp32 8x32 tiles are refused: open, NAT5), ROW_MAJOR (tilize; tt-metal refuses it), bf16 / fp32 in 16x32 tiles above 256 rows or with no tiny-tile
+* activation: ROW_MAJOR (tilize; tt-metal refuses it), bf16 / fp32 in 16x32 tiles above 256 rows or with no tiny-tile
   plan at that M (retile; tt-metal reads them in place: open, NAT5), DRAM sharded (to interleaved; tt-metal refuses it)
   or an ND / unusual L1 shard spec (to interleaved; tt-metal moves it to DRAM itself), sharded / tiny-tile / batched
   `transpose_a` (ttnn.transpose; tt-metal refuses tiny-tile and multi-tile sharded transpose_a, reads a batched
@@ -95,6 +94,7 @@ one where tt-metal runs the same extra op itself, or one marked "open" (tt-metal
 | `prepare_weight` from torch with a per-device K that is not a multiple of 32 | ValueError: `per-device K = ... must be a multiple of 32` | the ttnn weight read in place (K is padded to whole tiles) |
 | an unknown keyword argument | TypeError: `automatmul: unknown argument(s) [...] (pass fallback=True to run such a call as ttnn.linear / ttnn.matmul)` | |
 | an unknown activation string | ValueError: `activation '...' not supported; one of [...]` | |
+| a float32 activation in 16x32 / 8x32 tiles (NAT5: before it, a typecast to bf16 that is wrong on BH) | ValueError: `a float32 activation in 16x32 tiles is not served yet (open, DESIGN 2.50: ...)` | 32x32 tiles, or `fallback=True` (ttnn.matmul reads them correctly); open |
 | 8x32-tile inputs above M = 32 (or with no 8-row plan); block-float inputs in 8x32 tiles or in 16x32 tiles above 256 rows; tile widths other than 32 | ValueError naming 16x32 or 32x32 tiles (tt-metal refuses block-float 8x32 too; for the others ttnn's retile returns wrong data on BH, NAT-5) | 16x32 or 32x32 tiles |
 | integer dtypes; rank-1 inputs; an `output_tile` other than the input's tile height x 32; L1 height / block-sharded output configs without a shard spec; DRAM block sharding; a bias with `activation="swiglu"`; a preallocated output not `[..., M, N]` | ValueError | |
 | a call signature first seen inside a trace capture | ValueError: `automatmul: trace capture: ...: this call signature was not warmed up before the capture. ...` (never falls back) | one eager call or `amm.warmup(w, Ms, ...)` before `begin_trace_capture` |
