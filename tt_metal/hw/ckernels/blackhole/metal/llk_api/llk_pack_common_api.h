@@ -13,6 +13,7 @@
 #include "llk_outputs.h"
 #include "llk_pack.h"
 #include "llk_pack_common.h"
+#include "llk_io_pack.h"
 #include "llk_kernel_flags.h"
 #include "llk_pack_block_tile.h"
 #include "llk_copy_kernel.h"
@@ -35,6 +36,22 @@ inline constexpr bool pack_reconfig_nc<0> = !LLK_SIZE_MODE && llk_pack_all_out32
  * LLK PACK COMMON
  *************************************************************************/
 
+// Back at the kernel's own mode: a reconfigure at the other mode wrote that mode's exponent threshold, and where every pack CB shares one
+// threshold the skip masks drop the write, so the stale word would stay. Write the shared one again.
+// late_eval only makes the body dependent (it is never set): the threshold reads the fast tilize and untilize link tags, which the kernel
+// headers included after this one specialize, so its evaluation has to wait until instantiation.
+template <int late_eval = 0>
+inline void llk_pack_restore_shared_threshold(bool enable) {
+    constexpr ckernel::packer::llk_pack_threshold_t shared =
+        ckernel::packer::llk_pack_shared_threshold<static_cast<bool>(static_cast<int>(DST_ACCUM_MODE) + late_eval * 0), DST_SYNC_MODE>(
+            pack_src_format, pack_dst_format);
+    if constexpr (shared.shared) {
+        if (enable == static_cast<bool>(DST_ACCUM_MODE)) {
+            ckernel::packer::reconfigure_exp_threshold_word(shared.bits);
+        }
+    }
+}
+
 /**
  * Pack-thread half of a mid-kernel FP32 dest-acc reconfiguration.
  *
@@ -46,6 +63,7 @@ inline constexpr bool pack_reconfig_nc<0> = !LLK_SIZE_MODE && llk_pack_all_out32
 inline void llk_pack_wait_fp32_dest_acc(bool enable) {
     SAN_HOOK(unsupported());
     _llk_set_fp32_dest_acc_<ThreadId::PackThreadId>(enable);
+    llk_pack_restore_shared_threshold(enable);
 }
 
 constexpr int llk_pack_first_valid_output() {
@@ -228,7 +246,16 @@ inline void llk_pack_dest_init([[maybe_unused]] const std::uint32_t pack_output)
     _llk_pack_dest_init_<DST_SYNC_MODE, is_fp32_dest_acc_en>();
 }
 
-template <bool is_fp32_dest_acc_en, bool inl = false>
+// The skip masks (llk_pack_reconfig_skip*) assume hw_configure's values stay in every field that is the same for all pack CBs. That holds only
+// where the call's is_fp32_dest_acc_en is the one hw_configure used (the run time FP32 DEST switch writes only some of those fields) and
+// no hw cleanup or 2.0 descriptor writer ran (they configure fixed formats): elsewhere the call takes mask 0, the full reconfigure.
+template <bool is_fp32_dest_acc_en>
+constexpr bool llk_pack_mask_ok() {
+    return ckernel::packer::llk_pack_mask_ok_at<is_fp32_dest_acc_en, static_cast<bool>(DST_ACCUM_MODE)>();
+}
+
+// gate: false waits for the unpacker (STALLWAIT STALL_PACK, UNPACK0) before the reconfigure, true skips that wait.
+template <bool is_fp32_dest_acc_en, bool gate, bool inl = false>
 __attribute__((always_inline)) inline void llk_pack_reconfig_data_format_body_inl(const std::uint32_t new_output) {
     const std::uint32_t output_id = get_output_id(new_output);
     const std::uint32_t tile_c_dim = get_output_tile_c_dim(output_id);
@@ -243,20 +270,42 @@ __attribute__((always_inline)) inline void llk_pack_reconfig_data_format_body_in
         StateVal<Operand<Exu::Pack>::PartialFace>(false),
         StateDiscard<std::uint32_t>(get_local_cb_interface(output_id).fifo_page_size)));
     LLK_ASSERT_FP32_DEST_ACC_EN_MATCHES(is_fp32_dest_acc_en);
-    _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en, 0 /* skip */, inl, LLK_SIZE_MODE>(
+    if constexpr (!gate) {
+        TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::UNPACK0);
+    }
+    {
+        constexpr std::uint32_t skip = llk_pack_mask_ok<is_fp32_dest_acc_en>() ? ckernel::packer::
+            llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
+                pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face) : 0;
+        _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en, skip, inl, LLK_SIZE_MODE>(
             pack_src_format[output_id],
             pack_dst_format[output_id],
             get_local_cb_interface(output_id).fifo_page_size,
             tile_c_dim,
             num_faces,
             false /* partial_face */);
+    }
 }
 
 // A kernel bound by the kernel config buffer (LLK_SIZE_MODE) calls the body through this function, which is not always_inline, so the
 // compiler can keep it as one out-of-line unit instead of repeating it at every call site.
+template <bool is_fp32_dest_acc_en, bool gate, bool inl = false>
+inline void llk_pack_reconfig_data_format_body_sized(const std::uint32_t new_output) {
+    llk_pack_reconfig_data_format_body_inl<is_fp32_dest_acc_en, gate, inl>(new_output);
+}
+
+template <bool is_fp32_dest_acc_en, bool gate, bool inl = false>
+__attribute__((always_inline)) inline void llk_pack_reconfig_data_format_body(const std::uint32_t new_output) {
+    if constexpr (LLK_SIZE_MODE) {
+        llk_pack_reconfig_data_format_body_sized<is_fp32_dest_acc_en, gate, inl>(new_output);
+    } else {
+        llk_pack_reconfig_data_format_body_inl<is_fp32_dest_acc_en, gate, inl>(new_output);
+    }
+}
+
 template <bool is_fp32_dest_acc_en>
 inline void llk_pack_reconfig_data_format_sized(const std::uint32_t new_output) {
-    llk_pack_reconfig_data_format_body_inl<is_fp32_dest_acc_en>(new_output);
+    llk_pack_reconfig_data_format_body<is_fp32_dest_acc_en, true>(new_output);
 }
 
 /**
@@ -275,7 +324,7 @@ __attribute__((always_inline)) inline void llk_pack_reconfig_data_format(const s
     if constexpr (LLK_SIZE_MODE) {
         llk_pack_reconfig_data_format_sized<is_fp32_dest_acc_en>(new_output);
     } else {
-        llk_pack_reconfig_data_format_body_inl<is_fp32_dest_acc_en>(new_output);
+        llk_pack_reconfig_data_format_body<is_fp32_dest_acc_en, true>(new_output);
     }
 }
 
