@@ -218,6 +218,78 @@ class MATMUL_REUSE_DIR(TemplateParameter):
         return [MATMUL_REUSE_DIR(d)] if d else []
 
 
+class MATMUL_CUSTOM_PACK32(TemplateParameter):
+    """matmul_custom_test: the 32-bit operand / output pack traits a ttnn kernel's CB formats give (llk_pack_in32_api,
+    llk_pack_out32_api). Picked from the formats the test already reports, so it adds no column.
+    """
+
+    def __init__(self, in32: bool = False, out32: bool = False):
+        self.pack32 = (bool(in32), bool(out32))
+
+    def __repr__(self) -> str:
+        return f"MATMUL_CUSTOM_PACK32{self.pack32}"
+
+    def __eq__(self, other) -> bool:
+        return isinstance(other, MATMUL_CUSTOM_PACK32) and other.pack32 == self.pack32
+
+    def __hash__(self) -> int:
+        return hash(self.pack32)
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            d
+            for d, on in zip(
+                ("#define MATMUL_CUSTOM_IN32 1", "#define MATMUL_CUSTOM_OUT32 1"),
+                self.pack32,
+            )
+            if on
+        )
+
+
+class MATMUL_CUSTOM_CB_FORMATS(TemplateParameter):
+    """matmul_custom_test: the kernel's CB formats (in0, in1, output) at compile time, as the JIT's unpack_src_format gives a
+    ttnn kernel, and the cells that run main's unpack (matmul_prod_keys.custom_main_unpack, checked at compile time against the
+    rule of matmul_custom_test.cpp). Picked from the formats the test already reports, so it adds no column.
+    """
+
+    def __init__(
+        self,
+        math_fidelity,
+        dest_sync,
+        in0: DataFormat,
+        in1: DataFormat,
+        out: DataFormat,
+    ):
+        from helpers.matmul_prod_keys import custom_main_unpack
+
+        self.cb_formats = (in0, in1, out)
+        self.main_unpack = custom_main_unpack(
+            math_fidelity, dest_sync == DestSync.Half, in0, in1, out
+        )
+
+    def __repr__(self) -> str:
+        return f"MATMUL_CUSTOM_CB_FORMATS{tuple(f.name for f in self.cb_formats)}"
+
+    def __eq__(self, other) -> bool:
+        return (
+            isinstance(other, MATMUL_CUSTOM_CB_FORMATS)
+            and other.cb_formats == self.cb_formats
+            and other.main_unpack == self.main_unpack
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.cb_formats, self.main_unpack))
+
+    def convert_to_cpp(self) -> str:
+        fmts = ", ".join(
+            f"static_cast<std::uint8_t>(DataFormat::{f.name})" for f in self.cb_formats
+        )
+        return (
+            f"constexpr std::uint8_t matmul_custom_cb_formats[] = {{{fmts}}};\n"
+            f"#define MATMUL_CUSTOM_MAIN_UNPACK {int(self.main_unpack)}"
+        )
+
+
 @dataclass
 class MATMUL_LLK_ROW(TemplateParameter):
     """Blackhole matmul math on the LLK row form (row_mop and tile_mop both false: the rows MOP), which matmul_block runs for longer LoFi blocks."""
@@ -427,7 +499,7 @@ class MATMUL_END_FOLD(TemplateParameter):
 @dataclass
 class MATMUL_TINY_ROWS(TemplateParameter):
     """Blackhole math: the default row form of the init and call (one MOP per reuse row; matmul_configure_mop_rows_tiny for a tiny in0), whatever the forms table says
-    (MATMUL_FORCE_FORM_CHAR 'R': matmul_test.cpp reads it in matmul_rows_form, and in matmul_tile_mop once that form exists), with the row end fold when rt_dim > ct_dim.
+    (MATMUL_FORCE_FORM_CHAR 'R': matmul_test.cpp reads it in matmul_rows_form), with the row end fold when rt_dim > ct_dim.
     """
 
     # tiny_ prefix: parameter field names must be globally unique (CT_DIM has ct_dim)
