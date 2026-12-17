@@ -55,11 +55,22 @@ def validate_rollout_batch(
             f"logprobs must be a float32 array of shape [{B}, {max_completion_length}], "
             f"got {getattr(lp, 'dtype', type(lp))} {getattr(lp, 'shape', '')}"
         )
+    lm = rollout.loss_mask
+    if lm is not None:
+        if not isinstance(lm, np.ndarray) or lm.shape != (B, max_completion_length) or lm.dtype != np.float32:
+            raise RuntimeError(
+                f"loss_mask must be a float32 array of shape [{B}, {max_completion_length}], "
+                f"got {getattr(lm, 'dtype', type(lm))} {getattr(lm, 'shape', '')}"
+            )
+        if not np.all((lm == 0.0) | (lm == 1.0)):
+            raise RuntimeError("loss_mask values must be binary (0.0 or 1.0)")
     for r, c in enumerate(rollout.completions):
         if len(c) > max_completion_length:
             raise RuntimeError(f"row {r}: completion length {len(c)} > max_completion_length {max_completion_length}")
         valid = lp[r, : len(c)]
-        if not np.all(np.isfinite(valid)) or np.any(valid > 1e-3):
+        if lm is not None:
+            valid = valid[lm[r, : len(c)] > 0]
+        if valid.size and (not np.all(np.isfinite(valid)) or np.any(valid > 1e-3)):
             raise RuntimeError(f"row {r}: invalid behavior log-probs (non-finite or > 0)")
 
 
@@ -75,6 +86,20 @@ def pad_logprobs(completions: List[List[int]], token_logprobs: List[List[float]]
             raise RuntimeError(f"row {r}: completion length {len(c)} > max_completion_length {width}")
         logprobs[r, : len(c)] = lp
     return logprobs
+
+
+def pad_loss_mask(completions: List[List[int]], token_masks: List[List[float]], width: int) -> np.ndarray:
+    """Pack ragged per-token binary loss masks into a zero-padded float32 [len(completions), width] array."""
+    if len(token_masks) != len(completions):
+        raise RuntimeError(f"{len(token_masks)} loss-mask rows for {len(completions)} completions")
+    mask = np.zeros((len(completions), width), dtype=np.float32)
+    for r, (c, m) in enumerate(zip(completions, token_masks)):
+        if len(m) != len(c):
+            raise RuntimeError(f"row {r}: {len(m)} mask entries for {len(c)} tokens")
+        if len(c) > width:
+            raise RuntimeError(f"row {r}: completion length {len(c)} > max_completion_length {width}")
+        mask[r, : len(c)] = m
+    return mask
 
 
 def encode_rollout(rollout: RolloutBatch) -> Dict[str, Any]:
