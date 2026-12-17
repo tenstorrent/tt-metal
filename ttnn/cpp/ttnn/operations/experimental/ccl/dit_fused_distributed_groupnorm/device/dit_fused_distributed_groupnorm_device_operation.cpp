@@ -284,7 +284,7 @@ Tensor dit_fused_distributed_groupnorm(
     const auto axis_width = [&](uint32_t axis) -> uint32_t {
         return static_cast<uint32_t>((axis == 0) ? mesh_view.num_rows() : mesh_view.num_cols());
     };
-    const std::size_t num_devices = axis_width(cluster_axis);
+    const uint32_t num_devices = axis_width(cluster_axis);
 
     tt::tt_fabric::Topology topology_ = (num_devices > 1)
                                             ? ::ttnn::ccl::get_usable_topology(input_tensor, topology, cluster_axis)
@@ -306,7 +306,7 @@ Tensor dit_fused_distributed_groupnorm(
         .compute_kernel_config = kernel_config_val,
         .fused_activation = fused_activation,
         .cluster_axis = cluster_axis,
-        .ring_size = static_cast<uint32_t>(num_devices),
+        .ring_size = num_devices,
         .topology = topology_,
         .second_cluster_axis = second_axis,
         .second_ring_size = second_ring_size,
