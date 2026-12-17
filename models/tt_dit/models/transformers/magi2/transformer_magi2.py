@@ -31,6 +31,7 @@ import ttnn
 
 from ....layers.module import Module, ModuleList, Parameter, release_device_cache
 from ....utils import tensor
+from .eltwise_kernel import patch_row_blocks
 from .layer_kernels import embed_rows, gate_mul_g, gate_mul_gseg, qkv_heads_norm_rope, swiglu7
 from .layers_magi2 import (
     BIG_ROWS,
@@ -559,6 +560,7 @@ class PreviewSequence:
         self.logical_n = replicated(torch.tensor([[[[self.n]]]], dtype=torch.int32), layout.mesh_device, ttnn.uint32,
                                     ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
         coords, modality = preview_layout(video_thw, n_audio, n_text, self.ref_hw)
+        self._modality = modality
         self.coords = coords
         self.rope = PartialRope(self.pad(fourier_rope_table(coords, HEAD_DIM, rope_bands)), HEAD_DIM, layout)
         self.masks = modality_masks(torch.cat([modality, torch.full((self.padded - self.n,), -1)]), layout)
@@ -578,6 +580,13 @@ class PreviewSequence:
             self.clean_mask = self.masks[2]
         # row of each reference image's special token
         self.special_rows = [nva + n_text + sum(self.ref_lens[:k]) for k in range(len(self.ref_hw))]
+
+    def modality_of(self, rows: torch.Tensor) -> torch.Tensor:
+        """The modality id of each row (0 video, 1 audio, 2 text; -1 past the tokens)."""
+        out = torch.full(rows.shape, -1, dtype=torch.int64)
+        real = rows < self.n
+        out[real] = self._modality[rows[real]]
+        return out
 
     def pad(self, x: torch.Tensor) -> torch.Tensor:
         return torch.nn.functional.pad(x, (0, 0, 0, self.padded - x.shape[0]))
@@ -839,15 +848,34 @@ class Magi2PreviewTransformer(Module):
     def prepare_text(self, seq: PreviewSequence, text_feat: torch.Tensor,
                      ref_special: torch.Tensor | None = None) -> ttnn.Tensor:  # fmt: skip
         """Text rows of the PreAdapter output (fp32 [1, 1, padded, 12288], zero on other rows), once per prompt.
-        `ref_special` [images, 5120]: the reference images' special-token embeddings (text rows too)."""
-        nva = seq.n_video + seq.n_audio
-        x = torch.zeros(seq.n if seq.special_rows else nva + seq.n_text, self.pre_adapter.channels[2])
-        x[nva : nva + seq.n_text, : text_feat.shape[-1]] = text_feat.float()
+        `ref_special` [images, 5120]: the reference images' special-token embeddings (text rows too). Only each
+        device's tail rows (`masks.tail`: from the first row past the video on some device to the end, which holds
+        every text row) go to the device and through the embedder, masked to the text rows and patched into a zero
+        tensor made on device: not the whole sequence's [rows, 5120] input."""
+        lay, nva = self.layout, seq.n_video + seq.n_audio
+        sp, local = lay.sp, seq.padded // lay.sp
+        first, end = seq.masks.tail[0]
+        assert end * TILE == local, (seq.masks.tail, local)
+        feat = torch.zeros(seq.n, text_feat.shape[-1])  # per token: its text feature (text and special rows)
+        feat[nva : nva + seq.n_text] = text_feat.float()
         if seq.special_rows:
             assert ref_special is not None and ref_special.shape[0] == len(seq.special_rows), "one token per image"
-            x[seq.special_rows, : ref_special.shape[-1]] = ref_special.float()
-        out = self.pre_adapter.text_embedder(seq.rows(x), dtype=ttnn.float32)
-        return ttnn.multiply(out, seq.masks[2])
+            feat[seq.special_rows] = ref_special.float()
+        rows = (torch.arange(sp) * local)[:, None] + torch.arange(first * TILE, local)[None, :]  # [sp, tail rows]
+        is_text = (rows >= nva) & (rows < seq.n) & (seq.modality_of(rows) == 2)
+        x = torch.zeros(*rows.shape, self.pre_adapter.channels[2])
+        x[is_text, : feat.shape[-1]] = feat[rows[is_text]]
+        xt = lay.rows(x.view(1, 1, -1, x.shape[-1]))
+        mt = lay.rows(is_text.float().view(1, 1, -1, 1))
+        yt = self.pre_adapter.text_embedder(xt, dtype=ttnn.float32)
+        ttnn.deallocate(xt)
+        y = ttnn.multiply(yt, mt)
+        for t in (yt, mt):
+            ttnn.deallocate(t)
+        out = ttnn.moreh_full([1, 1, local, y.shape[-1]], 0.0, lay.mesh_device, dtype=ttnn.float32)
+        patch_row_blocks(out, y, [first], end - first)
+        ttnn.deallocate(y)
+        return out
 
     @staticmethod
     def pair_text_rows(rows: list[ttnn.Tensor]) -> ttnn.Tensor:

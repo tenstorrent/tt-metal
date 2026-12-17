@@ -243,7 +243,7 @@ def test_pipeline_full_size(mesh_device, low_precision, tmp_path):
 # precision, refiner or preview only.
 # refmax: the supported maximum of 896 x 896 "original" images (the most tokens per image): 4 fit the preview at full
 # size with every model resident, 5 do not (test_ref_image_capacity, job 288199); Magi2Config.ref_max_tokens.
-REFMAX_IMAGES = 3  # 4 ran out of DRAM in the whole pipeline (job 289076; the preview alone fit them, 288199)
+REFMAX_IMAGES = 4  # with the text encoder's prefill buffers freed after encoding (out of DRAM before: job 289076)
 FULL_MODES = {"t2v": 0, "i2v": 1, "ref2vid": 2, "ref4": 4, "refmax": REFMAX_IMAGES}
 FULL_CONFIGS = [
     (mode, kind, precision, refine)
@@ -253,8 +253,8 @@ FULL_CONFIGS = [
     for refine in (True, False)
 ]
 # Stage times; call_s minus their sum is the host's other work. Derived per-step and first-step times are not stages.
-STAGE_KEYS = ("image_preprocess_s", "image_encode_s", "special_token_s", "text_encode_s", "preview_denoise_s",
-              "refiner_denoise_s", "vae_decode_s", "audio_decode_s")  # fmt: skip
+STAGE_KEYS = ("image_preprocess_s", "image_encode_s", "special_token_s", "text_encode_s", "preview_setup_s",
+              "preview_denoise_s", "refiner_setup_s", "refiner_denoise_s", "vae_decode_s", "audio_decode_s")  # fmt: skip
 
 
 # Mean CLIP floor with reference images: the samples' prompts (written for those images) end on close-ups that CLIP
