@@ -9850,6 +9850,16 @@ rewrite.
   block loop's lines (amm_out_r1 / AmmOwFence::issue and close outlined, `__attribute__((noinline, cold))`, or the
   writer in its own function after the loop), then re-measure wl1_m32 (an A / B; a kernel change, krn rules). Tools:
   scratchpad/fit/mock_wl1.sh / mock_wl1.py (both arms' ELFs).
+  **The fix (6a85ee41b36): amm_out_r1 `__attribute__((noinline, cold))` under AMM_FENCE_EARLY only.** Mock-JIT ELFs of
+  the same wl1_m32 program: in0r_il's NCRISC text 3036 -> 2896 B (flush-first 2576); amm_out_r1 is one out-of-line
+  function (`_Z10amm_out_r1m.constprop.0`, 0x6a58-0x7050, 1528 B) after the kernel's own code; the block loops'
+  source range (in0r_il.cpp 131-216) is 0x67cc-0x6a4c = 640 B with no writer code in it (before: 1572 B with the
+  writer interleaved; flush-first 1448 B). in0s_wr likewise (its writer out of line at 0x6a2c). Kernels built without
+  AMM_FENCE_EARLY (flush-first writers: BANDS, ROWS, 2D, gather, collectives, the 1D L1-output writers) are
+  token-identical after preprocessing (the attribute and comment are the only change, the attribute under the
+  #ifdef); no NoC access changes (DRAM door rule, response-VC lock and the AMM_RD1 split unaffected). Device check:
+  exabox 289399 (QB2; ABBA new vs the head's kernels through AMM_KERNEL_DIR on KRN7's cells incl. wl1_m32 and the
+  ROWS cell, the race on bands / d1 / il / d2 / rows at 100 k calls, io).
 **FIT-3, the rest of sub84's miss, decomposed (288011 zones, pcn 4 ibw 8 in place; price at 1.35 GHz; cycles).** The
 price is 16.26 us = 21.95 k (span 14.73 us + OVH 1.53 us); measured 17.21 us sustained (23.2 k), kernel span in the zone
 build 22.4-22.9 k. Against the price's own timeline (fill 1.59 us, eight blocks gated by the read at 2.0 k each,
