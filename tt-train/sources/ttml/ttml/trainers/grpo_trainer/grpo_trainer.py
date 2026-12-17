@@ -230,6 +230,9 @@ class DGenRolloutConfig:
     mesh_id: int = 0
     max_chunk_bytes: int = 256 * 1024
     ready_timeout_s: float = 180.0
+    agent_orchestrator_url: Optional[str] = None
+    env_id: str = "calc"
+    max_turns: int = 4
 
 
 @dataclass
@@ -1417,6 +1420,8 @@ class GRPOTrainer:
                     wait_for_worker_ready(dg.worker_url, timeout_s=dg.ready_timeout_s)
                     if dg.control_url and dg.control_url != dg.worker_url:
                         wait_for_worker_ready(dg.control_url, timeout_s=dg.ready_timeout_s)
+                    if dg.agent_orchestrator_url:
+                        wait_for_worker_ready(dg.agent_orchestrator_url, timeout_s=dg.ready_timeout_s)
                     _validate_dgen_worker_info(
                         dg.control_url or dg.worker_url,
                         sender=sender,

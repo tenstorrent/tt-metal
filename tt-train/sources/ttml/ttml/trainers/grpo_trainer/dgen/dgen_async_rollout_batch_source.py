@@ -44,6 +44,7 @@ from ..rollout_batch_source import (
     RolloutBatchSource,
     ScoredRolloutBatch,
     pad_logprobs,
+    pad_loss_mask,
     score_rollout,
     validate_rollout_batch,
 )
@@ -88,11 +89,17 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         rollout_queue_capacity: int = 2,
         request_timeout_s: float = 600.0,
         control_url: Optional[str] = None,
+        agent_orchestrator_url: Optional[str] = None,
+        env_id: str = "calc",
+        max_turns: int = 4,
     ) -> None:
         if rollout_queue_capacity < 1:
             raise ValueError(f"rollout_queue_capacity must be >= 1, got {rollout_queue_capacity}")
         self.worker_url = worker_url.rstrip("/")
         self.control_url = (control_url or worker_url).rstrip("/")
+        self.agent_orchestrator_url = agent_orchestrator_url.rstrip("/") if agent_orchestrator_url else None
+        self._env_id = str(env_id)
+        self._max_turns = int(max_turns)
         self.weight_sender = weight_sender
         self._prompts = prompts
         self._extra_columns = extra_columns
@@ -123,8 +130,40 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         self.sync_history: List[DGenAsyncSyncStats] = []
         self._closed = False
 
-    def _generate_one(self, prompt_ids: List[int]) -> Tuple[List[int], List[float], int]:
-        return generate_one_sequence(
+    def _generate_one(self, prompt_ids: List[int]) -> Tuple[List[int], List[float], int, Optional[List[float]]]:
+        if self.agent_orchestrator_url is not None:
+            payload = {
+                "input_ids": [int(t) for t in prompt_ids],
+                "sampling_params": {
+                    "max_new_tokens": self._max_completion_length,
+                    "temperature": self._temperature,
+                    "top_k": self._top_k,
+                    "top_p": self._top_p,
+                    "n": 1,
+                },
+                "env_id": self._env_id,
+                "max_turns": self._max_turns,
+                "max_completion_length": self._max_completion_length,
+            }
+            resp = http_json(
+                f"{self.agent_orchestrator_url}/v1/rollout/episode",
+                payload,
+                method="POST",
+                timeout_s=self._request_timeout_s,
+            )
+            output_ids = [int(t) for t in resp.get("output_ids", [])]
+            logprobs = [float(x) for x in resp.get("logprobs", [])]
+            loss_mask = [float(x) for x in resp.get("loss_mask", [1.0] * len(output_ids))]
+            if len(logprobs) != len(output_ids) or len(loss_mask) != len(output_ids):
+                raise RuntimeError(
+                    f"/v1/rollout/episode length mismatch: ids={len(output_ids)}, lps={len(logprobs)}, mask={len(loss_mask)}"
+                )
+            raw_ver = resp.get("weight_version")
+            if raw_ver is None:
+                raise RuntimeError(f"/v1/rollout/episode response missing weight_version: {resp}")
+            return output_ids, logprobs, int(raw_ver), loss_mask
+
+        output_ids, logprobs, wver = generate_one_sequence(
             self.worker_url,
             prompt_ids,
             max_completion_length=self._max_completion_length,
@@ -134,6 +173,7 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
             timeout_s=self._request_timeout_s,
             fallback_weight_version=None,
         )
+        return output_ids, logprobs, wver, None
 
     def _generate_batch(self, prompts: List[List[int]], extra: Dict[str, list]) -> RolloutBatch:
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
@@ -145,12 +185,19 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         completions = [r[0] for r in results]
         token_logprobs = [r[1] for r in results]
         versions = [r[2] for r in results]
+        masks = [r[3] for r in results]
         padded_lps = pad_logprobs(completions, token_logprobs, self._max_completion_length)
+        padded_mask = (
+            pad_loss_mask(completions, [m for m in masks if m is not None], self._max_completion_length)
+            if any(m is not None for m in masks)
+            else None
+        )
         return RolloutBatch(
             prompts=repeated_prompts,
             completions=completions,
             logprobs=padded_lps,
             weight_version=min(versions),
+            loss_mask=padded_mask,
         )
 
     def _start_producer_if_needed(self) -> None:
@@ -234,6 +281,13 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
 
     def _commit_and_swap(self, version: int, *, dst_slot: int = 0) -> Tuple[float, float, float, float]:
         t0 = time.perf_counter()
+        if self.agent_orchestrator_url is not None:
+            http_json(
+                f"{self.agent_orchestrator_url}/pause_episodes",
+                {},
+                method="POST",
+                timeout_s=self._request_timeout_s,
+            )
         http_json(
             f"{self.control_url}/pause_generation",
             {},
@@ -276,6 +330,13 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
                     method="POST",
                     timeout_s=self._request_timeout_s,
                 )
+                if self.agent_orchestrator_url is not None:
+                    http_json(
+                        f"{self.agent_orchestrator_url}/resume_episodes",
+                        {},
+                        method="POST",
+                        timeout_s=self._request_timeout_s,
+                    )
                 resume_s = time.perf_counter() - t0
             except Exception as resume_exc:  # noqa: BLE001
                 if body_failed:
