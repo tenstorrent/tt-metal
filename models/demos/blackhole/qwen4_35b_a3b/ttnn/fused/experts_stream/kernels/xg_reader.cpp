@@ -166,5 +166,9 @@ void kernel_main() {
         cb_push_back(cb_w, kt);
         trid_to_wait = trid_to_wait == num_buffers ? 1 : trid_to_wait + 1;
     }
+#ifdef RG_BLOCKS
+    noc_async_write_barrier();  // audit: the last multicast (acks by 3 receivers) must be complete before the kernel
+                                // ends (FW issues no barrier)
+#endif
 #endif
 }
