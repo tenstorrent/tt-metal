@@ -117,10 +117,13 @@ def test_window_attention(mesh_device, latent, n_text, inputs):
 
 
 def test_window_k_chunk():
-    """Full size: 256-row K chunks up to 2,048 text tokens (the text bucket's blocks), 512-row ones past that."""
-    for n_text, k_chunk in ((429, 256), (2029, 256), (2048, 256), (2049, 512), (2525, 512), (7000, 512)):
+    """Full size: 256-row K chunks up to 2,048 text tokens (16 reserved text blocks), 384-row ones past that (the
+    longest prompt's 55 blocks)."""
+    for n_text, k_chunk in ((429, 256), (2029, 256), (2048, 256), (2049, 384), (2525, 384), (7000, 384)):
         g = ref.RefinerWindowGeometry((63, 68, 120), tr.BLOCK_SIZES, tr.RADIUS, n_text)
-        lay = RefinerWindowLayout(g, 8, parts=4, text_blocks=-(-tr.text_slots(n_text) // BLOCK))
+        text_rows = tr.text_capacity(g.n_windows, n_text, 8)
+        assert text_rows == (2048 if n_text <= 2048 else tr.MAX_TEXT_ROWS), (n_text, text_rows)
+        lay = RefinerWindowLayout(g, 8, parts=4, text_blocks=text_rows // BLOCK)
         got = window_k_chunk(lay.rows_per_shard, tr.K_CHUNK)
         assert got == k_chunk and lay.rows_per_shard // got <= 256, (n_text, lay.rows_per_shard, got)
 

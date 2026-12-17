@@ -527,18 +527,19 @@ def test_ref_image_capacity(mesh_device, monkeypatch):
     logger.info(f"REF CAPACITY max {fits} images of {side} x {side}")
 
 
-# (cond prompt tokens, its reserved text rows (None: the text bucket), K chunk of the cond sequence's window attention
-# (None: the smallest that fits)); the uncond is the 429-token negative prompt in its own bucket.
+# (cond prompt tokens, its reserved text rows (None: text_capacity, 16 or 55 blocks at full size), K chunk of the cond
+# sequence's window attention (None: window_k_chunk)); the uncond is the 429-token negative prompt at its capacity.
+# The explicit small reserves give the cost of the reserved (empty) text blocks against the pinned capacity.
 REFINER_TEXT_CASES = [
+    (18, 256, None),
     (18, None, None),
-    (18, None, 512),
+    (766, 768, None),
     (766, None, None),
-    (2048, 2048, None),
-    (2048, 2048, 512),
-    (2525, 2560, None),
-    (2525, 4096, None),
-    (2525, 8192, None),
-    (7000, 8192, None),
+    (2048, None, None),
+    (2064, 2176, None),
+    (2064, None, None),
+    (2064, None, 512),
+    (7000, None, None),
 ]
 
 

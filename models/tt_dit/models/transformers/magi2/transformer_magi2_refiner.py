@@ -18,6 +18,7 @@ to bf16 then added in fp32; the residual is fp32 from layer 0's MLP on (bf16 + f
 
 from __future__ import annotations
 
+import math
 import os
 
 import torch
@@ -41,7 +42,6 @@ from .layers_magi2 import (
     modality_masks,
     reduce_scatter,
     sdpa_setup,
-    text_slots,
     to_bf16,
     to_f32,
 )
@@ -412,23 +412,41 @@ class RefinerLayer(Module):
         return out, ss
 
 
+MAX_TEXT_ROWS = 7040  # the longest prompt's text rows (Magi2Config.text_max_length 7,000, in whole blocks)
+
+
+def text_capacity(n_windows: int, n_text: int, sp: int, max_text_rows: int = MAX_TEXT_ROWS) -> int:
+    """The text rows a refiner sequence reserves for an n_text-token prompt: one capacity per shard size, so every
+    prompt has the shapes (and programs) of one of at most two layouts. The text blocks that fit beside the windows
+    at the smallest shard size (full size: 16, 2,048 tokens); past those, max_text_rows. Empty text blocks cost one
+    key block each in the attention (RefinerWindowLayout)."""
+    def bps(k: int) -> int:
+        return 8 * math.ceil(math.ceil((n_windows + k) / sp) / 8)
+
+    top = max_text_rows // BLOCK
+    small = min(top, bps(1) * sp - n_windows)
+    blocks = small if -(-n_text // BLOCK) <= small else top
+    assert n_text <= blocks * BLOCK, (n_text, blocks, max_text_rows)
+    return blocks * BLOCK
+
+
 class RefinerSequence:
     """One refiner sequence as `Magi2RefinerDataProxy.process_input` packs it with the shipped config (patch 1, no
     audio or reference tokens): video tokens reordered into 8x4x4 window blocks, then the text tokens, on the rows of
     a `RefinerWindowLayout`. Holds what only depends on the shape: the modality masks of the adapters' rows (split over
     both axes, `masks`) and of the layers' (a shard's rows on every TP device, `head_masks`), the RoPE tables (`rope`,
     the layers' rows), the attention's block mask, and the row ranges of the text blocks in a shard (`text_rows`, the
-    same on every device). The text blocks are those of `text_rows` rows (default `text_slots(n_text)`), so every prompt
-    of a text bucket (or up to `text_rows` tokens) has the same shapes.
-    has the same shapes."""
+    same on every device). The text blocks are those of `text_rows` rows (default `text_capacity`: one of two layouts
+    for every prompt), so every prompt up to `text_rows` tokens has the same shapes."""
 
     def __init__(self, layout: MeshLayout, video_thw: tuple[int, int, int], n_text: int,
                  rope_bands: torch.Tensor | None = None, text_rows: int | None = None):  # fmt: skip
         self.layout, self.video_thw, self.n_text = layout, tuple(video_thw), n_text
         g = RefinerWindowGeometry(self.video_thw, BLOCK_SIZES, RADIUS, n_text)
         self.geometry = g
-        text_rows = text_rows or text_slots(n_text)
+        text_rows = text_rows or text_capacity(g.n_windows, n_text, layout.sp)
         assert n_text <= text_rows, (n_text, text_rows)
+        self.text_rows_reserved = text_rows
         self.rows = RefinerWindowLayout(g, layout.sp, parts=layout.tp, text_blocks=-(-text_rows // BLOCK))
         self.k_chunk = window_k_chunk(self.rows.rows_per_shard, K_CHUNK)  # 256 up to 2,048 text tokens at full size
         self.n_video, self.n = g.n_video, g.n_tokens

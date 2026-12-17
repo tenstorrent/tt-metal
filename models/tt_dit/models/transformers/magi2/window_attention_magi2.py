@@ -36,13 +36,13 @@ MAX_K_PIECES = 256  # sparse_ring_sdpa: K chunks per shard
 
 
 def window_k_chunk(rows_per_shard: int, k_chunk: int) -> int:
-    """The K chunk for a shard of `rows_per_shard` rows: `k_chunk`, doubled while the shard would take more than
-    MAX_K_PIECES chunks. At full size (1088x1920, 63 latent frames) the 4,080 window blocks take 510 blocks per shard,
-    and 256 chunks of 256 rows hold 512: a prompt of more than 2,048 text tokens (17+ text blocks) needs 512-row
-    chunks."""
-    while -(-rows_per_shard // k_chunk) > MAX_K_PIECES:
-        k_chunk *= 2
-    return k_chunk
+    """The K chunk for a shard of `rows_per_shard` rows: `k_chunk`, or where the shard would take more than
+    MAX_K_PIECES chunks of it the smallest multiple of BLOCK that fits it in MAX_K_PIECES. At full size (1088x1920,
+    63 latent frames) the 4,080 window blocks take 510 blocks per shard, and 256 chunks of 256 rows hold 512: a prompt
+    of more than 2,048 text tokens (17+ text blocks, 520 blocks per shard) takes 384-row chunks."""
+    if -(-rows_per_shard // k_chunk) <= MAX_K_PIECES:
+        return k_chunk
+    return BLOCK * -(-rows_per_shard // (MAX_K_PIECES * BLOCK))
 
 
 @dataclass
@@ -153,11 +153,19 @@ class RefinerWindowLayout:
         rows = max(self.nb_pad, TILE * math.ceil((self.bps + n_side) / TILE))
         self.mask = torch.zeros(sp, 1, rows, sp * self.nb_pad, dtype=torch.int32)
         self.mask[:, 0, : self.bps] = mask.view(sp, self.bps, sp * self.nb_pad)
+        # An empty text block (past the text: the reserved rows) keeps one key block, the shard's first real one: its
+        # rows are padding, so the attention spends one K piece on it instead of the shard's every block (a finite
+        # partial; the merge then takes that shard's partial for those rows).
+        empty = count[tail_blocks] == 0
         for s in range(sp):
             own = torch.zeros(sp * self.nb_pad, dtype=torch.int32)
             blocks = torch.arange(s * self.bps, (s + 1) * self.bps)
             own[col_of_block[blocks]] = real[blocks].to(torch.int32)
-            self.mask[s, 0, self.bps : self.bps + n_side] = own
+            one = torch.zeros_like(own)
+            first = blocks[real[blocks]]
+            if len(first):
+                one[col_of_block[first[0]]] = 1
+            self.mask[s, 0, self.bps : self.bps + n_side] = torch.where(empty[:, None], one[None, :], own[None, :])
         self.counts = torch.zeros(1, 1, 1, sp * self.nb_pad, dtype=torch.int32)
         self.counts[0, 0, 0, col_of_block] = count.to(torch.int32)
 

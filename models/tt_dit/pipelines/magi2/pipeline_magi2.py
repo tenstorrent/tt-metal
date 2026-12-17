@@ -35,7 +35,7 @@ from loguru import logger
 
 import ttnn
 
-from ...models.transformers.magi2.layers_magi2 import TEXT_BUCKETS, MeshLayout, text_slots
+from ...models.transformers.magi2.layers_magi2 import MeshLayout
 from ...models.transformers.magi2.ops_magi2 import release_pool
 from ...models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer, PreviewSequencePair
 from ...models.vae.vae_turbo_magi2 import TurboVAEDDecoder
@@ -151,7 +151,6 @@ class Magi2RefinerConfig:
     # sequence reserves the cond's text rows (empty text blocks, masked), so both share one layout and one set of
     # per-shape buffers; else each forward's buffers are freed after it (a device sync between them)
     equal_layouts: bool = False
-    warm_max_rows: int = 4096  # the largest text bucket whose programs the load-time warm-up builds
 
 
 def zero_snr_sigmas(
@@ -473,11 +472,10 @@ class Magi2Pipeline:
         return 2 * preview_t - 1, rc.height // rc.vae_stride[1], rc.width // rc.vae_stride[2]
 
     def warm_refiner(self) -> None:
-        """One refiner step per text-row bucket a prompt can take (`text_slots` up to `text_max_length`) against the
-        negative prompt: every refiner program a request can need, built at load (`refiner_warmup_s`). The buckets
-        are those the refiner reserves rows for anyway; a step's cost grows with the reserved text blocks (about
-        0.03 s per block per CFG step), so pinning every prompt to the largest bucket of its K-chunk regime would cost
-        more per request than these builds cost once."""
+        """One refiner step per text layout a prompt can take against the negative prompt: every refiner program a
+        request can need, built at load (`refiner_warmup_s`). The refiner reserves one text capacity per shard size
+        (transformer_magi2_refiner.text_capacity: at full size 16 blocks up to 2,048 tokens, else the longest
+        prompt's), so the shortest and the longest prompt cover them."""
         c = self.config
         timings, run_info = dict(self.timings), dict(self.run_info)
         t0 = time.time()
@@ -485,16 +483,13 @@ class Magi2Pipeline:
             (self.null_text,) = self.encode_prompts([NEGATIVE_PROMPT])
         (t_len, h, w), _ = self.latent_shape(c.seconds, c.width, c.height)
         latent = torch.zeros(1, c.z_dim, t_len, h, w)
-        # 8192 (prompts past 4,096 tokens) is left out for now: its warm step ran out of DRAM with every model
-        # resident (job 289102, 4.0 GiB largest free block); such a prompt builds its refiner programs on its call
-        top = min(text_slots(c.text_max_length), self.refiner_config.warm_max_rows)
-        buckets = [b for b in TEXT_BUCKETS if b <= top]
-        for rows in buckets:
-            self.refine(latent, torch.zeros(rows, self.null_text.shape[-1], dtype=torch.bfloat16), self.null_text,
+        lengths = (1, c.text_max_length)
+        for n in lengths:
+            self.refine(latent, torch.zeros(n, self.null_text.shape[-1], dtype=torch.bfloat16), self.null_text,
                         seed=0, steps=1)  # fmt: skip
         self.timings, self.run_info = timings, run_info
         self.timings["refiner_warmup_s"] = time.time() - t0
-        logger.info(f"refiner warm-up: text buckets {buckets} in {self.timings['refiner_warmup_s']:.0f} s")
+        logger.info(f"refiner warm-up: prompt lengths {lengths} in {self.timings['refiner_warmup_s']:.0f} s")
 
     def refine(self, latent: torch.Tensor, text: torch.Tensor, null_text: torch.Tensor, *, seed: int,
                steps: int | None = None) -> torch.Tensor:  # fmt: skip
@@ -513,7 +508,7 @@ class Magi2Pipeline:
         with self.layout.ccl_manager.transient_ping_pong_buffers():
             seqs = [model.sequence(thw, t.shape[0]) for t in (text, null_text)]
             if rc.equal_layouts and seqs[0].rows.rows_per_shard != seqs[1].rows.rows_per_shard:
-                seqs[1] = model.sequence(thw, null_text.shape[0], text_slots(text.shape[0]))
+                seqs[1] = model.sequence(thw, null_text.shape[0], seqs[0].text_rows_reserved)
             text_rows = [model.prepare_text(s, t) for s, t in zip(seqs, (text, null_text))]
             self.run_info.update(refiner_tokens=[s.n for s in seqs], refiner_rows=[s.rows.padded_len for s in seqs],
                                  refiner_k_chunk=[s.k_chunk for s in seqs])  # fmt: skip
