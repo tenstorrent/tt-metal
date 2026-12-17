@@ -33,14 +33,15 @@ _DTYPE_IDS = ["bf16", "fp32"]
 # Many tiles, and one tile.
 _SHAPES = [(1, 1, 256, 320), (1, 1, 32, 32)]
 
-# name -> (op, torch golden, input range, rtol of a BFLOAT16 result, rtol of a FLOAT32 result)
+# name -> (op, torch golden, input range, rtol of a BFLOAT16 result, rtol of a FLOAT32 result). A FLOAT32 rtol of 0 is
+# an exact compare, for the ops that move bits or select a value, or whose result needs no rounding.
 _FLOAT_OPS = {
     # No values. The mode of EXP is a template argument of its op tag.
     "exp": (P(Op.EXP, 0.0), torch.exp, (-8.0, 8.0), 0.05, 0.01),
     "exp_fast": (P(Op.EXP, 1.0), torch.exp, (-8.0, 8.0), 0.05, 0.05),
     "square": (P(Op.SQUARE), torch.square, (-100.0, 100.0), 0.01, 0.01),
     # A tile() value.
-    "relu_max": (P(Op.RELU_MAX, 6.0), lambda x: torch.clamp(x, 0.0, 6.0), (-8.0, 8.0), 0.01, 0.01),
+    "relu_max": (P(Op.RELU_MAX, 6.0), lambda x: torch.clamp(x, 0.0, 6.0), (-8.0, 8.0), 0.01, 0.0),
     # init() values: the divisor and its reciprocal. The inputs stay clear of the multiples of 3.
     "fmod": (P(Op.FMOD, 3.0), lambda x: torch.fmod(x, 3.0), (6.5, 8.5), 0.01, 0.01),
 }
@@ -50,8 +51,8 @@ _FLOAT_OPS = {
 # op refuses it on Quasar. FILL, the fast GELU, the rounded RDIV and the ops with a 0 or 1 result have their own tests
 # below.
 _OTHER_FLOAT_OPS = {
-    "abs": (P(Op.ABS), torch.abs, (-100.0, 100.0), 0.01, 0.01),
-    "neg": (P(Op.NEG), torch.neg, (-100.0, 100.0), 0.01, 0.01),
+    "abs": (P(Op.ABS), torch.abs, (-100.0, 100.0), 0.01, 0.0),
+    "neg": (P(Op.NEG), torch.neg, (-100.0, 100.0), 0.01, 0.0),
     "sign": (P(Op.SIGN), torch.sign, (-100.0, 100.0), 0.01, 0.01),
     "recip": (P(Op.RECIP), torch.reciprocal, (0.5, 8.0), 0.01, 0.01),
     "sqrt": (P(Op.SQRT), torch.sqrt, (0.5, 100.0), 0.01, 0.01),
@@ -85,7 +86,7 @@ _OTHER_FLOAT_OPS = {
     "asinh": (P(Op.ASINH), torch.asinh, (0.2, 8.0), 0.01, 0.01),
     "acosh": (P(Op.ACOSH), torch.acosh, (1.2, 8.0), 0.01, 0.01),
     "atanh": (P(Op.ATANH), torch.atanh, (0.1, 0.9), 0.01, 0.01),
-    "relu": (P(Op.RELU), torch.relu, (-8.0, 8.0), 0.01, 0.01),
+    "relu": (P(Op.RELU), torch.relu, (-8.0, 8.0), 0.01, 0.0),
     "relu6": (P(Op.RELU6), F.relu6, (-8.0, 8.0), 0.01, 0.01),
     "relu_min": (P(Op.RELU_MIN, -2.0), lambda x: torch.clamp(x, min=-2.0), (-8.0, 8.0), 0.01, 0.01),
     "leaky_relu": (P(Op.LEAKY_RELU, 0.1), lambda x: F.leaky_relu(x, 0.1), (-8.0, 8.0), 0.01, 0.01),
@@ -131,9 +132,10 @@ _OTHER_FLOAT_OPS = {
     "polygamma": (P(Op.POLYGAMMA, 1.0, 1.0), lambda x: torch.polygamma(1, x), (1.0, 8.0), 0.01, 0.01),
     "i0": (P(Op.I0), torch.i0, (-4.0, 4.0), 0.01, 0.01),
     "i1": (P(Op.I1), torch.special.i1, (0.2, 4.0), 0.01, 0.01),
-    "add_scalar": (P(Op.ADD_UNARY_SFPU, 3.0), lambda x: x + 3.0, (-2.0, 8.0), 0.01, 0.01),
-    "sub_scalar": (P(Op.SUB_UNARY_SFPU, 3.0), lambda x: x - 3.0, (4.0, 12.0), 0.01, 0.01),
-    "mul_scalar": (P(Op.MUL_UNARY_SFPU, 3.0), lambda x: x * 3.0, (-8.0, 8.0), 0.01, 0.01),
+    # One fp32 add or multiply: FLOAT32 is held to 1e-6. x - 3 on this range needs no rounding, so it is exact.
+    "add_scalar": (P(Op.ADD_UNARY_SFPU, 3.0), lambda x: x + 3.0, (-2.0, 8.0), 0.01, 1e-6),
+    "sub_scalar": (P(Op.SUB_UNARY_SFPU, 3.0), lambda x: x - 3.0, (4.0, 12.0), 0.01, 0.0),
+    "mul_scalar": (P(Op.MUL_UNARY_SFPU, 3.0), lambda x: x * 3.0, (-8.0, 8.0), 0.01, 1e-6),
     "div_scalar": (P(Op.DIV_UNARY_SFPU, 3.0), lambda x: x / 3.0, (-8.0, 8.0), 0.01, 0.01),
     "rsub_scalar": (P(Op.RSUB, 3.0), lambda x: 3.0 - x, (4.0, 12.0), 0.01, 0.01),
     # The dividend, then the rounding mode: none.
@@ -217,9 +219,13 @@ _CHAINS = {
 
 
 def _input(shape, dtype, low, high):
-    # Values that are exact in bfloat16.
+    # BFLOAT16 values are exact in bfloat16. FLOAT32 values keep their full mantissa on every other row, which a 16-bit
+    # path would cut; the rows between stay exact in bfloat16, so the rounding ops still meet ties.
     values = torch.empty(shape, dtype=torch.float32).uniform_(low, high)
-    return values.to(torch.bfloat16).to(_TORCH_DTYPE[dtype])
+    exact = values.to(torch.bfloat16).float()
+    if dtype == ttnn.float32:
+        exact[..., 1::2, :] = values[..., 1::2, :]
+    return exact.to(_TORCH_DTYPE[dtype])
 
 
 def _to_device(values, dtype, device, memory_config=None):
@@ -232,7 +238,7 @@ def _check(golden, result, rtol):
     golden = golden.to(torch.float32)
     assert torch.isfinite(result).all(), "the op returned a non-finite value for a finite golden"
     assert_with_pcc(golden, result, 0.999)
-    torch.testing.assert_close(result, golden, rtol=rtol, atol=1e-6)
+    torch.testing.assert_close(result, golden, rtol=rtol, atol=1e-6 if rtol else 0.0)
 
 
 def _kernels_logged():

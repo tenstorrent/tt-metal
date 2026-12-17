@@ -51,7 +51,7 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quas
     _sfpu_square_bf16,
     bound_kernel_sources,
 )
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tests.ttnn.utils_for_testing import assert_with_pcc, ulp_distance
 from tt_py_test_utils_common.utility_functions import is_quasar
 
 # The benchmark shape: 32x40 tiles = 1280 tiles, ~40/core on the Quasar simulator's 8x4 worker grid.
@@ -3591,6 +3591,8 @@ _CHAIN_SCALAR = {"signed": 0.75, "logical": 1.0, "ldexp": 2.0, "div": 1.25, "cmp
 # pow's bound: the largest ULP distance from torch.pow on the device operands, on Quasar (ttsim v1.16.0).
 _POW_ULP = {"bfloat16": 1, "float32": 3}
 # atan2's bound: the largest ULP distance from torch.atan2 on the device operands, on Quasar (ttsim v1.17.0).
+# On the emulator, atan2-float32-tt (the SrcS route) missed the bound once, on 64 elements, and passed on every re-run
+# of the same operands. The cause is open: _miss_report places such a miss and reads the output a second time.
 _ATAN2_ULP = {"bfloat16": 2, "float32": 3}
 _COMPARES = {"eq": torch.eq, "ne": torch.ne, "lt": torch.lt, "le": torch.le, "gt": torch.gt, "ge": torch.ge}
 
@@ -3744,6 +3746,25 @@ _CHAIN_TABLE = [
 _CHAIN_CASES = [(op, dtype, form) for op, dtype, forms in _CHAIN_TABLE for form in forms]
 
 
+def _miss_report(out, got, golden, differ, bound):
+    """Where `got` misses `golden`: the count, the count on a second read of `out`, the tiles hit, the rows and columns
+    hit inside a tile, and the first elements with their ULP distance."""
+    rows, cols = differ.nonzero(as_tuple=True)[-2:]
+    reread = int(_matches_none(ttnn.to_torch(out), [golden], bound).sum())
+    tiles = sorted(set(zip((rows // 32).tolist(), (cols // 32).tolist())))
+    ulp = ulp_distance(got, golden)
+    first = [
+        f"[{r}, {c}] got {got[..., r, c].item()} golden {golden[..., r, c].item()} ({int(ulp[..., r, c])} ULP)"
+        for r, c in zip(rows[:8].tolist(), cols[:8].tolist())
+    ]
+    return (
+        f"{len(rows)} of {differ.numel()} elements differ from the model, {reread} on a second read; "
+        f"{len(tiles)} tiles hit, the first (tile row, tile column) {tiles[:8]}; "
+        f"rows in a tile {sorted(set((rows % 32).tolist()))}; columns in a tile {sorted(set((cols % 32).tolist()))}; "
+        + "; ".join(first)
+    )
+
+
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
 @pytest.mark.parametrize("op, dtype, form", _CHAIN_CASES, ids=["-".join(case) for case in _CHAIN_CASES])
 def test_native_op_chains_match_the_model(device, op, dtype, form):
@@ -3775,11 +3796,11 @@ def test_native_op_chains_match_the_model(device, op, dtype, form):
     a_full, b_full = torch.broadcast_tensors(a_held, b_held)
     if op in ("pow", "atan2"):
         fn, ulp = (torch.pow, _POW_ULP) if op == "pow" else (torch.atan2, _ATAN2_ULP)
-        golden = fn(a_full.double(), b_full.double()).to(got.dtype)
-        differ = _matches_none(got, [golden], ulp[dtype])
+        golden, bound = fn(a_full.double(), b_full.double()).to(got.dtype), ulp[dtype]
     else:
-        differ = _matches_none(got, [_chain_model(device, op, dtype_tt, a_full, b_full)])
-    assert int(differ.sum()) == 0, f"{int(differ.sum())} of {differ.numel()} elements differ from the model"
+        golden, bound = _chain_model(device, op, dtype_tt, a_full, b_full), 0
+    differ = _matches_none(got, [golden], bound)
+    assert int(differ.sum()) == 0, _miss_report(out, got, golden, differ, bound)
     if op in _TORCH_CHAINS:
         ref = _TORCH_CHAINS[op](a_full.double(), b_full.double()).float()
         assert_with_pcc(ref, got.float(), 0.999)

@@ -5,8 +5,9 @@
 The compile-time guards of the Quasar SFPU model, on its two layers. The op types (``dest_op_t<OP, LAYOUT>``):
 a wrong layout, a wrong value count, a float where the op takes fp32 bits, an unknown mode. The Compute API
 (``SfpuOp<OP, REG, TILES...>``): wrong ``init()`` values, wrong ``tile()`` values, a Dest-only op on SrcS, a
-``U32`` Dest layout, an Int32 L1 tile beside a Dest tile. Each case is one call compiled against the Quasar
-headers with the sfpi compiler. A good call must compile; a bad call must stop at the named ``static_assert``.
+``U32`` Dest layout, an Int32 L1 tile beside a Dest tile, an Int32 result into an Int8 DFB beside a Dest tile. Each
+case is one call compiled against the Quasar headers with the sfpi compiler. A good call must compile; a bad call
+must stop at the named ``static_assert``.
 
 Compile-only (``-fsyntax-only``), so it needs no Quasar device.
 """
@@ -115,7 +116,8 @@ _CASES = [
 ]
 
 # A kernel of the SFPU thread that includes the Compute API header. It states what a kernel build takes from
-# generated headers: DFB 0 to 2 hold 32x32 bfloat16 tiles, DFB 3 to 5 32x32 Int32 tiles, Dest is 16 bits wide.
+# generated headers: DFB 0 to 2 hold 32x32 bfloat16 tiles, DFB 3 to 5 Int32 tiles, DFB 6 Float32 tiles and DFB 7 Int8
+# tiles; Dest is 16 bits wide.
 _SFPU_OP_PROBE_SOURCE = """
 #define TRISC_ISOLATE_SFPU
 #include <cstdint>
@@ -124,16 +126,19 @@ _SFPU_OP_PROBE_SOURCE = """
 
 constexpr std::uint8_t PROBE_BFLOAT16 = static_cast<std::uint8_t>(DataFormat::Float16_b);
 constexpr std::uint8_t PROBE_INT32 = static_cast<std::uint8_t>(DataFormat::Int32);
-#define PROBE_DFBS(FLOAT_DFB, INT_DFB) {{FLOAT_DFB, FLOAT_DFB, FLOAT_DFB, INT_DFB, INT_DFB, INT_DFB}}
+constexpr std::uint8_t PROBE_FLOAT32 = static_cast<std::uint8_t>(DataFormat::Float32);
+constexpr std::uint8_t PROBE_INT8 = static_cast<std::uint8_t>(DataFormat::Int8);
+#define PROBE_DFBS(FLOAT_DFB, INT_DFB, FLOAT32_DFB, INT8_DFB) \\
+    {{FLOAT_DFB, FLOAT_DFB, FLOAT_DFB, INT_DFB, INT_DFB, INT_DFB, FLOAT32_DFB, INT8_DFB}}
 
 constexpr bool APPROX = false;
-constexpr std::uint8_t unpack_src_format[32] = PROBE_DFBS(PROBE_BFLOAT16, PROBE_INT32);
-constexpr std::uint8_t unpack_dst_format[32] = PROBE_DFBS(PROBE_BFLOAT16, PROBE_INT32);
-constexpr std::uint8_t unpack_tile_r_dim[32] = PROBE_DFBS(32, 32);
-constexpr std::uint8_t unpack_tile_c_dim[32] = PROBE_DFBS(32, 32);
-constexpr std::uint8_t pack_dst_format[32] = PROBE_DFBS(PROBE_BFLOAT16, PROBE_INT32);
-constexpr std::uint8_t pack_tile_r_dim[32] = PROBE_DFBS(32, 32);
-constexpr std::uint8_t pack_tile_c_dim[32] = PROBE_DFBS(32, 32);
+constexpr std::uint8_t unpack_src_format[32] = PROBE_DFBS(PROBE_BFLOAT16, PROBE_INT32, PROBE_FLOAT32, PROBE_INT8);
+constexpr std::uint8_t unpack_dst_format[32] = PROBE_DFBS(PROBE_BFLOAT16, PROBE_INT32, PROBE_FLOAT32, PROBE_INT8);
+constexpr std::uint8_t unpack_tile_r_dim[32] = PROBE_DFBS(32, 32, 32, 32);
+constexpr std::uint8_t unpack_tile_c_dim[32] = PROBE_DFBS(32, 32, 32, 32);
+constexpr std::uint8_t pack_dst_format[32] = PROBE_DFBS(PROBE_BFLOAT16, PROBE_INT32, PROBE_FLOAT32, PROBE_INT8);
+constexpr std::uint8_t pack_tile_r_dim[32] = PROBE_DFBS(32, 32, 32, 32);
+constexpr std::uint8_t pack_tile_c_dim[32] = PROBE_DFBS(32, 32, 32, 32);
 constexpr bool DST_ACCUM_MODE = false;
 #define DST_SYNC_MODE DstSync::SyncHalf
 
@@ -198,6 +203,11 @@ _SFPU_OP_CASES = [
         "sfpu_op_int32_beside_dest",
         "SfpuOp<op::Add<>, SfpuReg::SrcS, Dest<0>, Unpack<3>, Pack<5>>::init()",
         "a Dest input takes float ops",
+    ),
+    (
+        "sfpu_op_int8_beside_dest",
+        "SfpuOp<op::Quant<sfpi::DataLayout::I32>, SfpuReg::SrcS, Dest<0>, Unpack<6>, Pack<7>>::init(0x40400000u)",
+        "the packer narrows a sign-magnitude word to Int8",
     ),
 ]
 

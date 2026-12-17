@@ -576,6 +576,12 @@ private:
     static_assert(
         detail::sfpu_l1_out_packs_from<sfpu::srcs_out_layout<OP, layout>, OUT_DFB_ID>,
         "the packer does not convert the SrcS format of this op to the L1 format of the DFB of Pack<>");
+    // As on the L1-only form: the packer narrows a sign-magnitude word to Int8, and an I32 result is two's complement.
+    static_assert(
+        detail::sfpu_l1_out_format<OUT_DFB_ID> != DataFormat::Int8 ||
+            sfpu::srcs_out_layout<OP, layout> != sfpi::DataLayout::I32 ||
+            sfpu::detail::out_is_word_of<sfpu::math_for<OP, layout>>,
+        "an I32 result is two's complement, and the packer narrows a sign-magnitude word to Int8");
     static_assert(
         detail::sfpu_tiles_32x32<IN_DFB_ID> && detail::sfpu_l1_out_tiles_32x32<OUT_DFB_ID>,
         "SfpuOp: SrcS takes DFBs of 32x32 tiles");
