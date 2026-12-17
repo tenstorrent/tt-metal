@@ -945,8 +945,7 @@ def check_scaled_split_k(device, H, S, T, TOPK, kc, nv_id, split, seed):
         (64, 160, 1024, 512, 128, "mixed", True),  # sentinel tails: empty HEAD segments, masks in either segment
         (32, 250, 1024, 512, 128, "causal", True),  # 2+ tokens/core, prefill-like valid counts
         (64, None, 1024, 256, 64, "mixed", True),  # 1 token + a sliver per core: S = cores + 10
-        # Sqt=4: the precision recipe's state leaves no L1 for split-K's merge buffers at 128 heads: whole-token split
-        (128, 160, 1024, 512, 128, "mixed", False),
+        (128, 160, 1024, 512, 128, "mixed", True),  # Sqt=4: the BFP8 latent K leaves L1 for the merge buffers
         (96, 160, 1024, 512, 128, "mixed", True),  # Sqt=3
         (128, 160, 4096, 1600, 800, "mixed", False),  # split-K CBs over the L1 budget: whole-token split
     ],

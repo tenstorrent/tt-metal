@@ -260,6 +260,8 @@ constexpr uint32_t sink_scratch = 34;  // writer scratch for gathering sink scal
 constexpr uint32_t recv_out = 35, recv_max = 36, recv_sum = 37, merge_ctrl = 38;
 // KV staging (kv_stage): the sample slots, the staged block list and this core's staged rows.
 constexpr uint32_t stage = 39;
+// Split K (STANDARD / FAST on scaled FP8): K^T's RoPE field tiles (BF16), beside the BFP8 latent in the recipe K CB.
+constexpr uint32_t k_rope = 40;
 }  // namespace recipe_cb
 
 // Compile-time argument positions. The factory checks the vector size against each END value before appending

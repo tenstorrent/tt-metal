@@ -324,6 +324,8 @@ ProgramDescriptor recipe_compute_program(
              {"recipe_untilize_out_cb", 0},
              {"recipe_kv_hold", 0},
              {"recipe_pv_scratch_cb", 0},
+             {"recipe_k_rope_cb", 0},
+             {"recipe_k_rope_d0", 0},
              {"recipe_ring_tables_cb", 0},
              {"recipe_k_primary_rows", 0},
              {"recipe_k_joint_rows", 0},

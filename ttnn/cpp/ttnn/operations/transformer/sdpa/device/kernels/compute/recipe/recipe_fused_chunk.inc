@@ -147,7 +147,7 @@ static SDPA_FUSED_CHUNK_ATTR void sdpa_fused_chunk(
     CircularBuffer(lsum_cb).reserve_back(Sq_chunk_t);
     CircularBuffer(psum_cb).reserve_back(Sq_chunk_t * sbw);
     CircularBuffer(out_cb).reserve_back(Sq_chunk_t * vDHt * sdpa_out_stride);
-    CircularBuffer(cb_kt_in).wait_front(DHt * KT);
+    CircularBuffer(cb_kt_in).wait_front(recipe::k_cb_d(DHt) * KT);
     if constexpr (!row_masks) {
         // Stacked Q blocks start anywhere in their Q CB, whose wrapper waited for all of it.
         CircularBuffer(cb_q_in).wait_front(Sq_chunk_t * DHt);
@@ -271,11 +271,13 @@ static SDPA_FUSED_CHUNK_ATTR void sdpa_fused_chunk(
             {
                 uint32_t in0_index = row0 * DHt;
                 uint32_t in1_index = col0;
+                // K's CB holds the first kd inner tiles; the split K's RoPE field follows from its own CB.
+                constexpr uint32_t kd = recipe::k_cb_d(DHt);
                 srcb_to_q();
                 if constexpr (kRecipeUnpackK) {
-                    recipe_unpack_mm_k(cb_q_in, cb_kt_in, in0_index, in1_index, w, h, DHt, DHt, KT);
+                    recipe_unpack_mm_k(cb_q_in, cb_kt_in, in0_index, in1_index, w, h, DHt, kd, KT);
                 }
-                for (uint32_t inner = 0; inner < DHt; ++inner) {
+                for (uint32_t inner = 0; inner < kd; ++inner) {
                     if constexpr (!recipe::lofi && recipe::qk_short_srca_tiles > 0) {
                         // srcA without low mantissa bits (recipe_config.hpp): one fidelity phase on those inner tiles.
                         if constexpr (!kRecipeUnpackK) {
@@ -293,6 +295,15 @@ static SDPA_FUSED_CHUNK_ATTR void sdpa_fused_chunk(
                     }
                     in0_index++;
                     in1_index += KT;
+                }
+                if constexpr (recipe::k_rope_cb != 0) {
+                    static_assert(recipe::qk_short_srca_tiles <= kd, "the RoPE field runs every fidelity phase");
+                    recipe_k_field_srca(recipe::k_rope_cb);
+                    recipe_unpack_mm_k(cb_q_in, recipe::k_rope_cb, in0_index, col0, w, h, DHt, DHt - kd, KT);
+                    for (uint32_t inner = kd; inner < DHt; ++inner) {
+                        MATH((llk_math_matmul_no_mop<MATH_FIDELITY, MM_THROTTLE>(cb_q_in, recipe::k_rope_cb, 0, w, h)));
+                    }
+                    recipe_k_field_srca(cb_kt_in);  // the m_ref's -e0 is in K's format
                 }
                 srcb_from_q();
                 // - m_ref: M (row r's m in column 0) x (-e0 transposed: -1 in row 0). Both operands are exact in one
@@ -896,7 +907,7 @@ static SDPA_FUSED_CHUNK_ATTR void sdpa_fused_chunk(
     }
     // K and Q stay until here: a redone group recomputes its scores.
     if constexpr (!recipe::kv_hold) {
-        CircularBuffer(cb_kt_in).pop_front(DHt * KT);
+        CircularBuffer(cb_kt_in).pop_front(recipe::k_cb_d(DHt) * KT);
     }
     if (independent_q_release ? release_q : is_last_iter) {
         sdpa_cb_pop_front_out_of_line(cb_q_in, Sq_chunk_t * DHt);

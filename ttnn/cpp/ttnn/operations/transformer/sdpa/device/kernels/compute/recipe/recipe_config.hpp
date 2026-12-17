@@ -86,6 +86,14 @@ constexpr uint32_t output_scale = get_named_compile_time_arg_val("recipe_output_
 // of the tile CB (0: tiles). Each normalized Q tile row pushes head-dim pages, rows in order.
 constexpr uint32_t untilize_out_cb = get_named_compile_time_arg_val("recipe_untilize_out_cb");
 static_assert(untilize_out_cb == 0 || !fp32, "the FP32-state normalization packs tiles");
+// K^T's inner tiles from k_rope_d0 on (the sparse scaled-FP8 RoPE field) in their own CB, in K's layout (tile (d, kt)
+// at (d - k_rope_d0) * K chunk + kt), so K's CB holds the first k_rope_d0 (the BFP8 latent, also V) in another format
+// (0: every inner tile in K's CB). The CB is never pushed: K's CB orders it, and both threads address it from its base.
+// The QK unpacks the two fields with srcA reconfigured between them.
+constexpr uint32_t k_rope_cb = get_named_compile_time_arg_val("recipe_k_rope_cb");
+constexpr uint32_t k_rope_d0 = get_named_compile_time_arg_val("recipe_k_rope_d0");
+// K^T inner tiles in K's CB.
+constexpr uint32_t k_cb_d(uint32_t d_tiles) { return k_rope_cb != 0 ? k_rope_d0 : d_tiles; }
 
 constexpr bool k_tail = k_primary_rows > 0;
 constexpr bool sink = sink_cb != 0;
@@ -108,4 +116,5 @@ constexpr bool wormhole = true;
 #else
 constexpr bool wormhole = false;
 #endif
+static_assert(k_rope_cb == 0 || (!fp32 && !wormhole), "the split K: the BF16-state recipes on Blackhole");
 }  // namespace recipe

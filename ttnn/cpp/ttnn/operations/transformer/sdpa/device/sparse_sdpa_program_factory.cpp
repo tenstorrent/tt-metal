@@ -104,6 +104,17 @@ recipes::PrecisionPolicy sparse_policy(const SparseSDPAParams& attrs, const OpDi
     return fp8 ? recipes::with_fp32_dest(policy) : policy;
 }
 
+// Split K: the BF16-state reference-max recipes (STANDARD, FAST) keep scaled FP8 K's dequantized latent (K^T's first
+// vDHt tile rows, also V) in BFP8, as main's sparse_sdpa does, and its RoPE field in its own BF16 CB
+// (recipe::k_rope_cb). A property of the recipe on scaled FP8, never of the shape: it changes the numerics (the
+// latent's four significant bits share an exponent per 16 values), and halves the K CB for KV staging (GLM-5.3 / Kimi
+// K3.1 at k_chunk 256: 294912 -> 172032 B).
+constexpr uint32_t kRecipeNegUnitCb = 29;  // recipe_compute_program's fused-chunk -e0 tiles (in K's format)
+bool sparse_k_split(const recipes::PrecisionPolicy& policy, const OpDims& d) {
+    return d.scaled_kv && d.paged_pool == 0 &&
+           (policy.selection.recipe == recipes::Recipe::B || policy.selection.recipe == recipes::Recipe::E);
+}
+
 // Gathered chunks per recipe step. A step narrower than one full QK subblock (the recipes' widest, 4 tiles:
 // recipe_subblock_width) pays the step's fixed cost for less work: on BH, Qwen 3.8 QSA decode (32 heads, 1 row,
 // top-2048 of 4096, D 512) took 194 / 112 / 100 / 101 us at 1 / 2 / 4 / 8-tile steps. Compute tilizes `group` chunks
@@ -154,6 +165,7 @@ SparseLayout sparse_make_layout(
     const OpDims d = op_dims(attrs, t);
     const auto policy = sparse_policy(attrs, d);
     const bool fp32 = policy.fp32_destination;
+    const bool k_split = sparse_k_split(policy, d);
     const uint32_t pass_rows = (d.Sqt + passes - 1) / passes;
     const uint32_t step_kt = group * d.Skt;  // K tiles per recipe step
     SparseLayout layout;
@@ -175,8 +187,20 @@ SparseLayout sparse_make_layout(
         if (format.buffer_index == recipe_ring_cb::q) {
             c.total_size = q_tiles * d.DHt * format.page_size;
         } else if (format.buffer_index == recipe_ring_cb::k) {
+            if (k_split) {
+                format.data_format = tt::DataFormat::Bfp8_b;
+                format.page_size = tt::tile_size(tt::DataFormat::Bfp8_b);
+                c.total_size = step_kt * d.vDHt * format.page_size;
+                continue;
+            }
             // A paged cache's reader gathers into the K CB itself: two steps, so it gathers the next while one runs.
             c.total_size = (d.paged_pool != 0 ? 2u : 1u) * step_kt * d.DHt * format.page_size;
+        } else if (format.buffer_index == kRecipeNegUnitCb && k_split) {
+            // The fused chunks' -e0 tiles are in K's format.
+            const uint32_t pages = c.total_size / format.page_size;
+            format.data_format = tt::DataFormat::Bfp8_b;
+            format.page_size = tt::tile_size(tt::DataFormat::Bfp8_b);
+            c.total_size = pages * format.page_size;
         } else if (format.buffer_index == recipe_ring_cb::v) {
             c.total_size = step_kt * d.vDHt * format.page_size;
         } else if (format.buffer_index == recipe_ring_cb::out) {
@@ -264,6 +288,11 @@ SparseLayout sparse_make_layout(
         }
     } else if (d.paged_pool == 0) {
         add_cb(sparse_cb::k_rm, d.k_dim * t.kv.element_size(), k_rm_rows == 0 ? d.k_chunk : k_rm_rows, d.kv_df);
+    }
+    if (k_split) {
+        add_cb(sparse_cb::k_rope, tile_bytes, step_kt * (d.DHt - d.vDHt), bf);
+        recipes::set_named_arg(layout.compute.named_compile_time_args, "recipe_k_rope_cb", sparse_cb::k_rope);
+        recipes::set_named_arg(layout.compute.named_compile_time_args, "recipe_k_rope_d0", d.vDHt);
     }
     const tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(out_dtype);
     add_cb(sparse_cb::out_rm, tt::tile_size(out_df), q_tiles * d.vDHt, out_df);
