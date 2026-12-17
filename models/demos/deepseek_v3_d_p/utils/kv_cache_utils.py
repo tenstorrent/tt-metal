@@ -1428,3 +1428,135 @@ def allocate_dflash_kv_cache(
     # K and V are independent caches → two separate on-device zero-fills (the old path shared one host
     # buffer across two from_torch copies).
     return _alloc_zeroed(), _alloc_zeroed()
+
+
+def allocate_dflash_mla_kv_cache(
+    mesh_device: ttnn.MeshDevice,
+    config: DFlashDrafterConfig,
+    cache_seq: int,
+    *,
+    sp_axis: int = 0,
+    tp_axis: int = 1,
+    num_users: int = 1,
+    tp_shard_kv: bool = False,
+    bank_aligned: bool = True,
+    dtype: ttnn.DataType = ttnn.bfloat8_b,
+) -> ttnn.Tensor:
+    """Allocate the MLA (DFlash2) drafter's ONE context latent cache, the MLA analog of
+    ``allocate_dflash_kv_cache``: caller-owned, passed into ``TtDFlashMlaDrafter.forward``.
+
+    It is a KVPE cache in every respect but depth -- ``[num_users * num_hidden_layers, 1, cache_seq / (sp[*tp]),
+    kv_lora_rank + qk_rope_head_dim]``, user-major, bf8/TILE, ND-DRAM-sharded in 32-token bank chunks -- so it is
+    allocated by ``init_kvpe_cache`` itself. That keeps it byte-compatible with
+    ``populate_kv_chunk_address_table_block_cyclic`` (the drafter's migration config reuses the verifier's
+    block-cyclic walk) and with ``update_padded_kv_cache``'s KVPE write, including KV dedup.
+
+    ``tp_shard_kv``: KV dedup, each chip holds ``cache_seq / (sp * tp)`` rows (one latent head cannot be
+    head-sharded over TP the way the GQA drafter's kv-heads are). The runtime passes the verifier's own
+    setting, so both block-cyclic configs of the merged table share one device-group layout. Must match
+    ``TtDFlashMlaDrafter(tp_shard_kv=...)``.
+
+    Per chip per user: ``layers * 576 * 1.0625 B * cache_seq / (sp * (tp if deduped else 1))`` -- ~50 MB at 512k
+    deduped on an 8x4 mesh, ~200 MB replicated."""
+    assert config.is_mla, "allocate_dflash_mla_kv_cache needs an MLA drafter config"
+    assert num_users >= 1, f"num_users ({num_users}) must be >= 1"
+    tp = mesh_device.shape[tp_axis]
+    dedup_axis = tp_axis if (tp_shard_kv and tp > 1) else None
+    return init_kvpe_cache(
+        kvpe_cache_head_dim=config.latent_dim,
+        mesh_device=mesh_device,
+        seq_len=cache_seq,
+        mesh_shape=tuple(mesh_device.shape),
+        sp_axis=sp_axis,
+        num_kvpe_cache_layers=config.num_hidden_layers,
+        num_users=num_users,
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        tp_axis=dedup_axis,
+        bank_aligned=bank_aligned,
+    )
+
+
+def allocate_dflash_mla_sliding_window_kv_cache(
+    mesh_device: ttnn.MeshDevice,
+    config: DFlashDrafterConfig,
+    ring_size: int,
+    *,
+    num_users: int = 1,
+    dtype: ttnn.DataType = ttnn.bfloat8_b,
+) -> ttnn.Tensor:
+    """Allocate a fixed-size replicated circular ring cache for a uniform-sliding-window MLA drafter.
+
+    Shape per chip: ``[num_users * num_hidden_layers, 1, ring_size, latent_dim]``, ``bfloat8_b`` /
+    ``TILE_LAYOUT``, ND-DRAM-sharded in 32-token chunks round-robin across all DRAM banks, replicated
+    across the owning stage's mesh. Because ``ring_size = 1024`` is 32 chunks (= 4 passes over 8 DRAM
+    banks), every ``(slot, layer)`` starts on DRAM bank 0 and costs only ``~0.60 MiB/layer/slot``
+    (~281 MiB total for 94 users x 5 layers) — migrated as a ``Snapshot`` directly from chip (0, 0).
+    """
+    assert config.is_mla, "allocate_dflash_mla_sliding_window_kv_cache needs an MLA drafter config"
+    assert num_users >= 1, f"num_users ({num_users}) must be >= 1"
+    assert (
+        ring_size > 0 and ring_size % NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK == 0
+    ), f"ring_size ({ring_size}) must be a positive multiple of {NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK}"
+    num_dram_banks = get_num_dram_banks(mesh_device)
+    bank_grid = ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(bank_id, 0), ttnn.CoreCoord(bank_id, 0)) for bank_id in range(num_dram_banks)]
+    )
+    kv_mem_config = ttnn.MemoryConfig(
+        buffer_type=ttnn.BufferType.DRAM,
+        nd_shard_spec=ttnn.NdShardSpec(
+            shard_shape=[1, 1, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK, config.latent_dim],
+            grid=bank_grid,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            shard_distribution_strategy=ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
+        ),
+    )
+    return ttnn.zeros(
+        shape=[num_users * config.num_hidden_layers, 1, ring_size, config.latent_dim],
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=kv_mem_config,
+    )
+
+
+def populate_kv_chunk_address_table_dflash_snapshot(
+    lookup_table,
+    *,
+    ring_size: int,
+    chunk_size_bytes: int,
+    num_users: int,
+    config_id: int,
+    stage_layout,
+):
+    """Populate a ``Snapshot`` ``dflash_latent`` config backed by a replicated ``ring_size``-token ring.
+
+    Every chip on the owning stage holds an identical ND-DRAM round-robin copy of
+    ``[num_users * count, 1, ring_size, latent_dim]``, so we publish chip ``(0, 0)`` of the owning
+    stage as a single-host, single-device source (covering multi-host seam stages cleanly too).
+    """
+    for stage in stage_layout:
+        count = stage["count"]
+        if count <= 0:
+            continue
+        dram_bank_base_addr = stage["base_addr"]
+        num_dram_banks = stage["num_banks"]
+        first = stage["first_layer"]
+        fid = stage["fnids"][0][0]
+        lookup_table.set_fabric_node_host(fid, host_name=f"host-{chip_host_tag(stage, 0, 0):08x}")
+        group_idx = lookup_table.add_device_group([fid])
+        curr_bank_id = 0
+        curr_bank_offset = 0
+        for slot in range(num_users):
+            for local_layer in range(count):
+                global_layer = first + local_layer
+                for position in range(0, ring_size, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK):
+                    location = ttnn.experimental.disaggregation.KvCacheLocation()
+                    location.noc_addr = (curr_bank_id << 32) | (dram_bank_base_addr + curr_bank_offset)
+                    location.size_bytes = chunk_size_bytes
+                    location.device_group_index = group_idx
+                    lookup_table.set(global_layer, position, slot, location, config_id)
+                    curr_bank_id = (curr_bank_id + 1) % num_dram_banks
+                    if curr_bank_id == 0:
+                        curr_bank_offset += chunk_size_bytes
+    return lookup_table

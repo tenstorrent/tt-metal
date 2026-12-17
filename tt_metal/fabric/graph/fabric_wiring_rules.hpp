@@ -27,6 +27,8 @@ public:
     virtual bool carries(const Port& port, uint32_t vc) const = 0;
     virtual bool has_worker(const Port& port, uint32_t vc) const = 0;
     virtual bool has_receiver(const Port&, uint32_t) const { return true; }
+    // a VC0 sender for the host_rdma service (TT_METAL_ENABLE_FABRIC_HOST_RDMA), besides the worker
+    virtual bool has_host_rdma(const Port&) const { return false; }
     // does the receiver on `ingress` feed the router on `egress`?
     virtual bool wires(const Port& ingress, const Port& egress, uint32_t vc) const = 0;
     // 1D on a wrap-around mesh: a chip with two non-opposite directions turns between them
