@@ -131,7 +131,7 @@ inline void _llk_init_packer_dest_offset_registers_()
  * @tparam is_fp32_dest_acc_en: True if the destination register accumulates in FP32.
  * @ref _llk_init_packer_dest_offset_registers_ performs the dest-offset register setup.
  */
-template <DstSync Dst, bool is_fp32_dest_acc_en>
+template <DstSync Dst, bool /*is_fp32_dest_acc_en*/>
 inline void _llk_pack_dest_init_()
 {
     reset_dest_offset_id();

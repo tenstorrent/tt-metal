@@ -434,7 +434,7 @@ inline void _llk_pack_uninit_()
  * @note Call @ref _llk_pack_init_ with matching template/runtime args before this function, and
  *       @ref _llk_pack_uninit_ once all pack calls are complete.
  */
-template <DstSync Dst, bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
+template <DstSync /*Dst*/, bool /*is_fp32_dest_acc_en*/, PackMode pack_mode = PackMode::Default>
 inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t address)
 {
     static_assert(

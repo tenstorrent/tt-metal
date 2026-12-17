@@ -41,7 +41,7 @@ sfpi_inline sfpi::vFloat float32_to_bf16_rne_for_16b_store(sfpi::vFloat in) {
     return sfpi::as<sfpi::vFloat>(bits);
 }
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = false, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, bool is_fp32_dest_acc_en = false, int ITERATIONS = 8>
 inline void calculate_square() {
     // The paired store advances dest through ADDR_MOD_6 past the two rows just written.
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 4}}.set(ADDR_MOD_6);

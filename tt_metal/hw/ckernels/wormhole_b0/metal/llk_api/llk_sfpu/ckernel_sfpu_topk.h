@@ -1262,7 +1262,7 @@ inline void _bitonic_topk_phases_steps(
 }
 
 template <
-    bool APPROXIMATION_MODE,
+    bool /*APPROXIMATION_MODE*/,
     bool is_fp32_dest_acc_en,
     bool top_min,
     bool STABLE_SORT = false,
@@ -1457,7 +1457,7 @@ inline void _bitonic_topk_merge(const int m_iter, const int k) {
 }
 
 template <
-    bool APPROXIMATION_MODE,
+    bool /*APPROXIMATION_MODE*/,
     bool is_fp32_dest_acc_en,
     bool STABLE_SORT = false,
     bool FUSED = false,

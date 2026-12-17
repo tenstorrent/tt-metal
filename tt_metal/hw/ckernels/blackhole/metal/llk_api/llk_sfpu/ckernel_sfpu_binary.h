@@ -96,7 +96,7 @@ sfpi_inline sfpi::vFloat calculate_sfpu_binary_power(sfpi::vFloat base, sfpi::vF
 }
 
 template <
-    bool APPROXIMATION_MODE,
+    bool /*APPROXIMATION_MODE*/,
     BinaryOp BINOP,
     int ITERATIONS,
     bool is_fp32_dest_acc_en,

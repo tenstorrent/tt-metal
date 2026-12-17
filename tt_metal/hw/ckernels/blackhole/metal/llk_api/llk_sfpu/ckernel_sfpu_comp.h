@@ -60,7 +60,7 @@ inline void not_equal_zero_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
  * @tparam COMP_MODE: One of the six comparison-to-zero SfpuType modes.
  * @tparam ITERATIONS: Number of SFPU iterations (two Dest rows each).
  */
-template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp() {
     static_assert(
         COMP_MODE == SfpuType::equal_zero || COMP_MODE == SfpuType::not_equal_zero ||
@@ -129,7 +129,7 @@ inline void calculate_comp() {
  * @tparam COMP_MODE: One of the six comparison-to-zero SfpuType modes.
  * @tparam ITERATIONS: Number of SFPU iterations (two Dest rows each).
  */
-template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp_int() {
     static_assert(
         COMP_MODE == SfpuType::equal_zero || COMP_MODE == SfpuType::not_equal_zero ||
@@ -166,7 +166,7 @@ inline void calculate_comp_int() {
     }
 }
 
-template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp_uint16() {
     static_assert((COMP_MODE == SfpuType::equal_zero) or (COMP_MODE == SfpuType::not_equal_zero));
     // UInt16 values live in the low 16 bits of the dest word; DataLayout::U16 loads/stores them
@@ -189,7 +189,7 @@ inline void calculate_comp_uint16() {
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_eqz_uint32() {
     // UInt32 values occupy the full dest word; DataLayout::U32 loads/stores them
     // directly (SFPLOAD/SFPSTORE mod = UINT32). eqz/nez are representation-agnostic
@@ -205,7 +205,7 @@ inline void calculate_eqz_uint32() {
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_nez_uint32() {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -218,7 +218,7 @@ inline void calculate_nez_uint32() {
     }
 }
 
-template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp_unary_int(int scalar) {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -298,7 +298,7 @@ sfpi_inline void apply_unary_int_comp<SfpuType::unary_le>(sfpi::vInt& v, int sca
     v_endif;
 }
 
-template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, SfpuType COMP_MODE, int ITERATIONS = 8>
 sfpi_inline void _calculate_comp_unary_int_(int scalar) {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -314,7 +314,7 @@ sfpi_inline void _calculate_comp_unary_int_(int scalar) {
 
 // Unsigned order maps onto signed order once the sign bit of both operands is flipped:
 // a <u b  <=>  (a ^ 0x80000000) <s (b ^ 0x80000000). eq / ne only test bit equality and need no flip.
-template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, SfpuType COMP_MODE, int ITERATIONS = 8>
 sfpi_inline void calculate_comp_unary_uint32(const std::uint32_t scalar) {
     static_assert(
         COMP_MODE == SfpuType::unary_eq || COMP_MODE == SfpuType::unary_ne || COMP_MODE == SfpuType::unary_gt ||
@@ -391,7 +391,7 @@ sfpi_inline void apply_unary_float_comp<SfpuType::unary_le>(sfpi::vFloat v, sfpi
     v_endif;
 }
 
-template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, SfpuType COMP_MODE, int ITERATIONS = 8>
 sfpi_inline void _calculate_comp_unary_(std::uint32_t value) {
     const sfpi::vFloat s = Converter::as_float(value);  // value is the threshold's fp32 bit pattern
 

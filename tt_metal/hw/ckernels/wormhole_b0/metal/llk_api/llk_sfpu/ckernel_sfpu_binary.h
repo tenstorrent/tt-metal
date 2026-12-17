@@ -149,7 +149,7 @@ inline void calculate_sfpu_binary_two_row(
 }
 
 template <
-    bool APPROXIMATION_MODE,
+    bool /*APPROXIMATION_MODE*/,
     BinaryOp BINOP,
     int ITERATIONS,
     bool is_fp32_dest_acc_en,

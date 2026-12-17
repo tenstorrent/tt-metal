@@ -63,7 +63,7 @@ inline bool eltwise_unary_movb2d_srca_format_ok(const std::uint32_t dst_format)
  */
 template <
     DataCopyType type,
-    DstSync Dst,
+    DstSync /*Dst*/,
     bool is_fp32_dest_acc_en,
     BroadcastType src_b_bcast_type = BroadcastType::NONE,
     bool unpack_to_dest            = false,

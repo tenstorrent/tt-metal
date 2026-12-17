@@ -41,7 +41,7 @@ inline void calculate_activation() {
     }
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 void hardsigmoid_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     // For hardsigmoid slope is 1/6, FP32 IEEE 754 representation.

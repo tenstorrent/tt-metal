@@ -172,7 +172,7 @@ inline void _llk_init_packer_dest_offset_registers_(const std::uint32_t face_r_d
  * @param narrow_tile: True if the tile occupies fewer than the full set of packer interfaces.
  * @ref _llk_init_packer_dest_offset_registers_ performs the dest-offset register setup.
  */
-template <DstSync Dst, bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
+template <DstSync Dst, bool /*is_fp32_dest_acc_en*/, PackMode pack_mode = PackMode::Default>
 inline void _llk_pack_dest_init_(const std::uint32_t face_r_dim = FACE_R_DIM, const bool narrow_tile = false)
 {
     static_assert(

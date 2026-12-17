@@ -66,7 +66,7 @@ inline void scan_tile_columns() {
 // cumsum_init records an SFPADD and an SFPNOP for each LREG: 8 instructions per pass.
 constexpr std::uint32_t cumsum_step = 8;
 
-template <bool APPROXIMATION_MODE /*unused*/, int ITERATIONS = 8 /*unused*/>
+template <bool /*APPROXIMATION_MODE*/, int /*ITERATIONS*/ = 8>
 inline void calculate_cumsum(const bool first) {
     if (first) {
         set_carried_lregs<p_sfpu::LCONST_0>();
@@ -74,7 +74,7 @@ inline void calculate_cumsum(const bool first) {
     scan_tile_columns<cumsum_step>();
 }
 
-template <bool APPROXIMATION_MODE /*unused*/>
+template <bool /*APPROXIMATION_MODE*/>
 inline void cumsum_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     TTI_REPLAY(0, 2 * cumsum_step, 0, 1);
@@ -144,7 +144,7 @@ inline void compensated_scan_pass() {
 
 // Like calculate_cumsum, with the compensation carried in LREG6 next to the running sum in LREG7. The
 // passes are inline: the 4 rows of a pass do not fit the SFPU replay slots that scan_tile_columns uses.
-template <bool APPROXIMATION_MODE /*unused*/, bool is_fp32_dest_acc_en>
+template <bool /*APPROXIMATION_MODE*/, bool is_fp32_dest_acc_en>
 inline void calculate_cumsum_compensated(const bool first) {
     if (first) {
         // The passes transpose LREG4-7 as a block, so all four are cleared, not only LREG6-7.
@@ -160,7 +160,7 @@ inline void calculate_cumsum_compensated(const bool first) {
     compensated_scan_pass<7, is_fp32_dest_acc_en>();
 }
 
-template <bool APPROXIMATION_MODE /*unused*/>
+template <bool /*APPROXIMATION_MODE*/>
 inline void cumsum_compensated_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
 }

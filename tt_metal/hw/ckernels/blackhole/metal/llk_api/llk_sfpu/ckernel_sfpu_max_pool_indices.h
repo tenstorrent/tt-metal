@@ -28,9 +28,9 @@ namespace sfpu {
  * @param chunk The chunk index for large kernel accumulation.
  */
 template <
-    bool APPROXIMATION_MODE,
+    bool /*APPROXIMATION_MODE*/,
     bool is_fp32_dest_acc_en,
-    int ITERATIONS = 8,
+    int /*ITERATIONS*/ = 8,
     DataLayout layout = DataLayout::TILE,
     bool accumulate = false>
 inline void _calculate_max_pool_with_indices_(

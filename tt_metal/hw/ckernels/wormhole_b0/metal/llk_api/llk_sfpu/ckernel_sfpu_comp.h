@@ -51,7 +51,7 @@ inline void less_than_zero_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 inline void not_equal_zero_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
-template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp() {
     // Raw TTI because sfpi 7.93 cannot express this sequence: lz() hardwires SFPLZ to
     // CC_NONE, so it cannot set the predicate; SFPCOMPC is only emitted as part of v_else;
@@ -157,7 +157,7 @@ inline void calculate_comp() {
 // Each mode writes the constant that the untaken side would have produced up front and
 // keeps only the taken arm under a v_if. That drops the SFPCOMPC the v_else compiles to,
 // and lets the default be materialised once outside the predicate.
-template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp_int() {
     // res is pre-set below, so an unhandled COMP_MODE would silently zero the whole tile
     // instead of falling through to the identity copy the v/v_else form used to give.
@@ -215,7 +215,7 @@ inline void calculate_comp_int() {
     }
 }
 
-template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp_uint16() {
     static_assert((COMP_MODE == SfpuType::equal_zero) or (COMP_MODE == SfpuType::not_equal_zero));
     // UInt16 values live in the low 16 bits of the dest word; DataLayout::U16 loads/stores them
@@ -238,7 +238,7 @@ inline void calculate_comp_uint16() {
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_eqz_uint32() {
     // UInt32 values occupy the full dest word; DataLayout::U32 loads/stores them
     // directly (SFPLOAD/SFPSTORE mod = UINT32). eqz/nez are representation-agnostic
@@ -254,7 +254,7 @@ inline void calculate_eqz_uint32() {
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_nez_uint32() {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -267,7 +267,7 @@ inline void calculate_nez_uint32() {
     }
 }
 
-template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp_unary_int(int scalar) {
     // Equality is a compare of the 32-bit words, so the tile word is loaded as stored
     // (DataLayout::I32, SFPLOAD INT32). The default vInt load (INT32_SM) converts the word from
@@ -369,7 +369,7 @@ sfpi_inline void apply_unary_comp_int<SfpuType::unary_le>(sfpi::vInt& val, const
     v_endif;
 }
 
-template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, SfpuType COMP_MODE, int ITERATIONS = 8>
 sfpi_inline void _calculate_comp_unary_int_(int scalar) {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -385,7 +385,7 @@ sfpi_inline void _calculate_comp_unary_int_(int scalar) {
 
 // Unsigned order maps onto signed order once the sign bit of both operands is flipped:
 // a <u b  <=>  (a ^ 0x80000000) <s (b ^ 0x80000000). eq / ne only test bit equality and need no flip.
-template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, SfpuType COMP_MODE, int ITERATIONS = 8>
 sfpi_inline void calculate_comp_unary_uint32(const std::uint32_t scalar) {
     static_assert(
         COMP_MODE == SfpuType::unary_eq || COMP_MODE == SfpuType::unary_ne || COMP_MODE == SfpuType::unary_gt ||
@@ -462,7 +462,7 @@ sfpi_inline void apply_unary_comp_float<SfpuType::unary_le>(
     v_endif;
 }
 
-template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, SfpuType COMP_MODE, int ITERATIONS = 8>
 sfpi_inline void _calculate_comp_unary_(std::uint32_t value) {
     const sfpi::vFloat s = Converter::as_float(value);  // value is the threshold's fp32 bit pattern
 

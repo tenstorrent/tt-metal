@@ -107,7 +107,7 @@ sfpi_inline sfpi::vFloat sfpu_reciprocal_iter(const sfpi::vFloat in) {
     return y;
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
+template <bool APPROXIMATION_MODE, int /*ITERATIONS*/, bool is_fp32_dest_acc_en>
 inline void _calculate_reciprocal_internal_(const int iterations) {
 #pragma GCC unroll 8
     for (int d = 0; d < iterations; d++) {

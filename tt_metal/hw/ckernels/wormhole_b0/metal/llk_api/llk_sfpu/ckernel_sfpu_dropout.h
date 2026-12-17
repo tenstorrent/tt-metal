@@ -16,7 +16,7 @@ namespace sfpu {
 
 // probability should be between 0 - INT_MAX (signed)
 // scale should be binary representation of a float32
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8>
 inline void calculate_dropout(std::uint32_t probability, std::uint32_t scale) {
     TT_SFPLOADI(p_sfpu::LREG1, 10, scale & 0xFFFF);
     TT_SFPLOADI(p_sfpu::LREG1, 8, scale >> 16);
@@ -51,7 +51,7 @@ inline void calculate_dropout(std::uint32_t probability, std::uint32_t scale) {
     }
 }
 
-template <bool APPROXIMATION_MODE /*unused*/>
+template <bool /*APPROXIMATION_MODE*/>
 inline void dropout_init(const std::uint32_t seed) {
     math::reset_counters(p_setrwc::SET_ABD_F);
     init_prng_seed(seed);

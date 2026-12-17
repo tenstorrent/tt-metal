@@ -15,7 +15,7 @@
 namespace ckernel {
 namespace sfpu {
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void tanh_derivative_init() {
     // A 6-entry SFPLUTFP32 FP16 table, TABLE1 breakpoints |x| = 0.5, 1, 1.5, 2, 3, evaluated
     // as 1 - lut(x)^2. Its consumer is
@@ -106,7 +106,7 @@ sfpi_inline sfpi::vFloat sech2_exp4_neg2x(
     return result;
 }
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_tanh_derivative_sech2() {
     // Loop-invariant: loaded once here instead of two SFPLOADI each per row. Non-const on
     // purpose; a const vFloat live across the row loop fails to compile.
@@ -161,7 +161,7 @@ inline void calculate_tanh_derivative_sech2() {
     }
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void tanh_derivative_sech2_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     // The exp polynomial's C2..C4, read by sech2_exp4_neg2x. This takes all three programmable
@@ -186,9 +186,8 @@ inline void tanh_derivative_sech2_init() {
 // It consumes the table loaded by tanh_derivative_init: slopes in LReg0/1/2 packed hi/lo,
 // intercepts in LReg4/5/6, a 6-entry SFPLUTFP32 FP16 table fitted for sech^2 through
 // 1 - lut^2. The two must move together; only this register convention couples them.
-template <bool APPROXIMATION_MODE, int WITH_PRECOMPUTED_TANH, int ITERATIONS>
-inline void _calculate_tanh_derivative_(const int iterations)
-{
+template <bool /*APPROXIMATION_MODE*/, int WITH_PRECOMPUTED_TANH, int /*ITERATIONS*/>
+inline void _calculate_tanh_derivative_(const int iterations) {
     sfpi::vLut16ss s01 = sfpi::l_reg[sfpi::LRegs::LReg0];
     sfpi::vLut16ss s23 = sfpi::l_reg[sfpi::LRegs::LReg1];
     sfpi::vLut16ss s45 = sfpi::l_reg[sfpi::LRegs::LReg2];

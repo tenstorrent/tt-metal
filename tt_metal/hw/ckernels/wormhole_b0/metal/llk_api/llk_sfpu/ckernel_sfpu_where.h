@@ -12,7 +12,7 @@
 
 namespace ckernel::sfpu {
 
-template <bool APPROXIMATION_MODE, DataFormat data_format, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, DataFormat data_format, int ITERATIONS>
 inline void _calculate_where_(
     const std::uint32_t dst_index_in0,
     const std::uint32_t dst_index_in1,
@@ -90,7 +90,7 @@ inline void _calculate_where_(
 #endif
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void _init_where_() {
 #ifndef DISABLE_SFPLOADMACRO
     // InstructionTemplate[0]

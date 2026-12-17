@@ -740,7 +740,7 @@ inline void program_packer_destination(std::uint32_t addr)
 
 // RT: If multiple contexts are used, for issue #https://github.com/tenstorrent/tt-llk-bh/issues/20
 // then this function needs to be re-written
-template <std::uint32_t block_ct_dim, std::uint32_t full_ct_dim, bool diagonal = false>
+template <std::uint32_t /*block_ct_dim*/, std::uint32_t full_ct_dim, bool diagonal = false>
 inline void program_packer_untilized_destination(const std::uint32_t addr, const std::uint32_t pack_dst_format)
 {
     // const uint32_t block_size = SCALE_DATUM_SIZE(pack_dst_format, full_ct_dim * TILE_C_DIM * (TILE_R_DIM/4));

@@ -72,7 +72,7 @@ inline void _llk_math_hw_configure_(const std::uint32_t srca_data_format, const 
  *
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
  */
-template <DstSync Dst>
+template <DstSync /*Dst*/>
 inline void _llk_math_wait_for_dest_available_()
 {
     // These lightweight functions for sync with packer imply
@@ -89,7 +89,7 @@ inline void _llk_math_wait_for_dest_available_()
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
  * @tparam is_fp32_dest_acc_en: Whether FP32 accumulation in the destination register is enabled.
  */
-template <DstSync Dst, bool is_fp32_dest_acc_en>
+template <DstSync Dst, bool /*is_fp32_dest_acc_en*/>
 inline void _llk_math_dest_section_done_()
 {
     set_math_semaphores();
@@ -109,7 +109,7 @@ inline void _llk_math_dest_section_done_()
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
  * @tparam is_fp32_dest_acc_en: Whether FP32 accumulation in the destination register is enabled.
  */
-template <DstSync Dst, bool is_fp32_dest_acc_en>
+template <DstSync Dst, bool /*is_fp32_dest_acc_en*/>
 inline void _llk_math_pack_sync_init_()
 {
     tensix_sync();

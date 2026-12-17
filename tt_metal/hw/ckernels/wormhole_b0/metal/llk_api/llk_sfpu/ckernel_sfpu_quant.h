@@ -178,7 +178,7 @@ inline void _quant_store_row_pair_(const std::uint32_t out_off) {
     TT_SFPSTORE(QUANT_ROW1_A, OUT_MODE, ADDR_MOD_2, out_off);  // store row 1 + dst_reg += 2
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false>
 inline void calculate_quant_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // Operand A is input (fp32).
@@ -219,7 +219,7 @@ inline void calculate_quant_int32(
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
 inline void calculate_requant_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // Operand A is input to requant (int32, sign-magnitude or 2's complement bits or UInt8-unpacked int8 byte).
@@ -263,7 +263,7 @@ inline void calculate_requant_int32(
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8>
 inline void calculate_quant_int32_int8_pack(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // Int8 output:
@@ -283,7 +283,7 @@ inline void calculate_quant_int32_int8_pack(
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool INT8_INPUT = false>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8, bool INT8_INPUT = false>
 inline void calculate_requant_int32_int8_pack(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // Int8 output:
@@ -308,7 +308,7 @@ inline void calculate_requant_int32_int8_pack(
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
 inline void calculate_dequant_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // Operand A is input to dequant (int32, sign-magnitude or 2's complement bits or UInt8-unpacked int8 byte).
@@ -405,7 +405,7 @@ inline void _int8_out_xor_row_pair_() {
 // three round to nearest even and saturate (see _quant_clamp_convert_row_pair_): Int32 holds int8-range
 // values [-128, 127] in an int32 container, UInt8 [0, 255], and Int8 packs the 2's complement byte.
 template <
-    bool APPROXIMATION_MODE /*unused*/,
+    bool /*APPROXIMATION_MODE*/,
     bool SIGN_MAGNITUDE_FORMAT /*unused*/ = false,
     DataFormat OUTPUT_FORMAT = DataFormat::Int32>
 void quant_init(const std::uint32_t zero_point) {
@@ -435,7 +435,7 @@ void quant_init(const std::uint32_t zero_point) {
 }
 
 template <
-    bool APPROXIMATION_MODE /*unused*/,
+    bool /*APPROXIMATION_MODE*/,
     bool SIGN_MAGNITUDE_FORMAT /*unused*/ = false,
     DataFormat OUTPUT_FORMAT = DataFormat::Int32,
     bool INT8_INPUT = false>
@@ -471,7 +471,7 @@ void requant_init(const uint zero_point, const uint out_zero_point = 0) {
     }
 }
 
-template <bool APPROXIMATION_MODE /*unused*/, bool SIGN_MAGNITUDE_FORMAT /*unused*/ = false, bool INT8_INPUT = false>
+template <bool /*APPROXIMATION_MODE*/, bool SIGN_MAGNITUDE_FORMAT /*unused*/ = false, bool INT8_INPUT = false>
 void dequant_init(const std::uint32_t zero_point) {
     // One-time setup for calculate_dequant_int32; see quant_init for the
     // record/replay rationale. The caller passes -zero_point (so the

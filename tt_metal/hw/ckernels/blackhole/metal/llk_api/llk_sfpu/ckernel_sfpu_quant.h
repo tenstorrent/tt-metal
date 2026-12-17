@@ -154,10 +154,7 @@ inline void _int8_input_unbias_() { TTI_SFPXOR(0, p_sfpu::LREG3, p_sfpu::LREG0, 
 //
 // SIGN_MAGNITUDE_FORMAT = true is allowed only with Int8 output. It has no effect there.
 // A static_assert rejects it with Int32 or UInt8 output.
-template <
-    bool APPROXIMATION_MODE /*unused*/,
-    bool SIGN_MAGNITUDE_FORMAT = false,
-    DataFormat OUTPUT_FORMAT = DataFormat::Int32>
+template <bool /*APPROXIMATION_MODE*/, bool SIGN_MAGNITUDE_FORMAT = false, DataFormat OUTPUT_FORMAT = DataFormat::Int32>
 void quant_init(const std::uint32_t zero_point) {
     static_assert(
         OUTPUT_FORMAT == DataFormat::Int32 || OUTPUT_FORMAT == DataFormat::UInt8 || OUTPUT_FORMAT == DataFormat::Int8,
@@ -198,7 +195,7 @@ void quant_init(const std::uint32_t zero_point) {
 }
 
 template <
-    bool APPROXIMATION_MODE /*unused*/,
+    bool /*APPROXIMATION_MODE*/,
     bool SIGN_MAGNITUDE_FORMAT = false,
     DataFormat OUTPUT_FORMAT = DataFormat::Int32,
     bool INT8_INPUT = false>
@@ -254,7 +251,7 @@ void requant_init(const uint zero_point, const uint out_zero_point = 0) {
     });
 }
 
-template <bool APPROXIMATION_MODE /*unused*/, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
+template <bool /*APPROXIMATION_MODE*/, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
 void dequant_init(const std::uint32_t zero_point) {
     // One-time setup for calculate_dequant_int32; see quant_init for the
     // record/replay rationale. The caller passes -zero_point (so the
@@ -290,7 +287,7 @@ void dequant_init(const std::uint32_t zero_point) {
     });
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false>
 inline void calculate_quant_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // Operand A is input (fp32).
@@ -327,7 +324,7 @@ inline void calculate_quant_int32(
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
 inline void calculate_requant_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // Operand A is input to requant (int32, sign-magnitude or 2's complement bits or UInt8-unpacked int8 byte in [0,
@@ -362,7 +359,7 @@ inline void calculate_requant_int32(
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8>
 inline void calculate_quant_int32_int8_pack(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // Int8 output: MAD + offset-128 pack body is recorded once into QUANT_REPLAY_SLOT and replayed.
@@ -379,7 +376,7 @@ inline void calculate_quant_int32_int8_pack(
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool INT8_INPUT = false>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8, bool INT8_INPUT = false>
 inline void calculate_requant_int32_int8_pack(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // Int8 output: CAST + MAD + offset-128 pack body is recorded once into REQUANT_REPLAY_SLOT and replayed.
@@ -404,7 +401,7 @@ inline void calculate_requant_int32_int8_pack(
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
 inline void calculate_dequant_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // Operand A[LREG0] is input to dequant (int32, sign-magnitude or 2's complement bits;

@@ -1,0 +1,195 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""Keep intentionally unused WH/BH template parameters unnamed.
+
+The parameters remain in the template signatures for API compatibility. Naming
+parameters that their function bodies do not consume only obscures that contract.
+"""
+
+import re
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).parents[4]
+
+SFPU_TARGETS = {
+    "ckernel_sfpu_abs.h": {"calculate_abs": ("APPROXIMATION_MODE",)},
+    "ckernel_sfpu_activations.h": {"hardsigmoid_init": ("APPROXIMATION_MODE",)},
+    "ckernel_sfpu_add_int.h": {"_add_int_": ("APPROXIMATION_MODE",)},
+    "ckernel_sfpu_binary.h": {"calculate_sfpu_binary": ("APPROXIMATION_MODE",)},
+    "ckernel_sfpu_binary_bitwise.h": {
+        "calculate_sfpu_binary_bitwise": ("APPROXIMATION_MODE",)
+    },
+    "ckernel_sfpu_cast_fp32_to_fp16a.h": {
+        "cast_fp32_to_fp16a": ("APPROXIMATION_MODE",)
+    },
+    "ckernel_sfpu_clamp.h": {"calculate_clamp": ("APPROXIMATION_MODE",)},
+    "ckernel_sfpu_comp.h": {
+        "_calculate_comp_unary_": ("APPROXIMATION_MODE",),
+        "_calculate_comp_unary_int_": ("APPROXIMATION_MODE",),
+        "calculate_comp": ("APPROXIMATION_MODE",),
+        "calculate_comp_unary_int": ("APPROXIMATION_MODE",),
+    },
+    "ckernel_sfpu_cumsum.h": {
+        "calculate_cumsum": ("APPROXIMATION_MODE", "ITERATIONS"),
+        "cumsum_init": ("APPROXIMATION_MODE",),
+    },
+    "ckernel_sfpu_dropout.h": {"calculate_dropout": ("APPROXIMATION_MODE",)},
+    "ckernel_sfpu_fill.h": {
+        "_calculate_fill_": ("APPROXIMATION_MODE",),
+        "_calculate_fill_bitcast_": ("APPROXIMATION_MODE",),
+        "_calculate_fill_int_": ("APPROXIMATION_MODE",),
+    },
+    "ckernel_sfpu_hardtanh.h": {"calculate_hardtanh": ("APPROXIMATION_MODE",)},
+    "ckernel_sfpu_log.h": {
+        "_calculate_log_": ("APPROXIMATION_MODE", "ITERATIONS"),
+        "_init_log_": ("APPROXIMATION_MODE",),
+        "calculate_log": ("APPROXIMATION_MODE",),
+        "log_init": ("APPROXIMATION_MODE",),
+    },
+    "ckernel_sfpu_max_pool_indices.h": {
+        "_calculate_max_pool_with_indices_": ("APPROXIMATION_MODE", "ITERATIONS")
+    },
+    "ckernel_sfpu_mul_int.h": {
+        "_init_mul_int_": ("APPROXIMATION_MODE",),
+        "_mul_int_": ("APPROXIMATION_MODE",),
+    },
+    "ckernel_sfpu_negative.h": {
+        "_calculate_negative_": ("APPROXIMATION_MODE",),
+        "_calculate_negative_int_": ("APPROXIMATION_MODE",),
+    },
+    "ckernel_sfpu_quant.h": {
+        "quant_init": ("APPROXIMATION_MODE",),
+        "requant_init": ("APPROXIMATION_MODE",),
+        "dequant_init": ("APPROXIMATION_MODE",),
+        "calculate_quant_int32": ("APPROXIMATION_MODE",),
+        "calculate_requant_int32": ("APPROXIMATION_MODE",),
+        "calculate_quant_int32_int8_pack": ("APPROXIMATION_MODE",),
+        "calculate_requant_int32_int8_pack": ("APPROXIMATION_MODE",),
+        "calculate_dequant_int32": ("APPROXIMATION_MODE",),
+    },
+    "ckernel_sfpu_relu.h": {
+        "_calculate_lrelu_": ("APPROXIMATION_MODE",),
+        "_relu_max_impl_": ("APPROXIMATION_MODE", "ITERATIONS"),
+        "_relu_min_impl_": ("APPROXIMATION_MODE", "ITERATIONS"),
+    },
+    "ckernel_sfpu_rounding_ops.h": {
+        "_calculate_ceil_": ("APPROXIMATION_MODE",),
+        "_calculate_floor_": ("APPROXIMATION_MODE",),
+        "_calculate_frac_": ("APPROXIMATION_MODE",),
+        "_calculate_round_": ("APPROXIMATE",),
+        "_calculate_trunc_": ("APPROXIMATION_MODE",),
+    },
+    "ckernel_sfpu_shift.h": {
+        "calculate_binary_left_shift": ("APPROXIMATION_MODE",),
+        "calculate_binary_right_shift": ("APPROXIMATION_MODE",),
+        "calculate_logical_right_shift": ("APPROXIMATION_MODE",),
+    },
+    "ckernel_sfpu_sign.h": {"calculate_sign": ("APPROXIMATION_MODE",)},
+    "ckernel_sfpu_square.h": {"calculate_square": ("APPROXIMATION_MODE",)},
+    "ckernel_sfpu_sub_int.h": {"_sub_int_": ("APPROXIMATION_MODE",)},
+    "ckernel_sfpu_tanh_derivative.h": {
+        "_calculate_tanh_derivative_": ("APPROXIMATION_MODE", "ITERATIONS")
+    },
+    "ckernel_sfpu_threshold.h": {"_calculate_threshold_": ("APPROXIMATION_MODE",)},
+    "ckernel_sfpu_topk.h": {
+        "_bitonic_topk_merge": ("APPROXIMATION_MODE",),
+        "_bitonic_topk_rebuild": ("APPROXIMATION_MODE",),
+    },
+    "ckernel_sfpu_trigonometry.h": {
+        "_calculate_cosine_": ("ITERATIONS",),
+        "_calculate_sine_": ("ITERATIONS",),
+    },
+    "ckernel_sfpu_typecast.h": {
+        "calculate_typecast_fp32_to_fp16b": ("APPROXIMATION_MODE",),
+        "calculate_typecast_int32_to_fp32": ("APPROXIMATION_MODE",),
+        "calculate_typecast_uint16_to_fp16b": ("APPROXIMATION_MODE",),
+        "calculate_typecast_uint16_to_fp32": ("APPROXIMATION_MODE",),
+        "calculate_typecast_uint16_to_uint32": ("APPROXIMATION_MODE",),
+        "calculate_typecast_uint32_to_fp16b": ("APPROXIMATION_MODE",),
+        "calculate_typecast_uint32_to_fp32": ("APPROXIMATION_MODE",),
+        "calculate_typecast_uint32_to_uint16": ("APPROXIMATION_MODE",),
+    },
+    "ckernel_sfpu_where.h": {
+        "_calculate_where_": ("APPROXIMATION_MODE",),
+        "_init_where_": ("APPROXIMATION_MODE",),
+    },
+}
+
+LLK_TARGETS = {
+    "common/inc/cpack_common.h": {
+        "program_packer_untilized_destination": ("block_ct_dim",)
+    },
+    "llk_lib/experimental/llk_math_reduce_custom.h": {
+        "_llk_math_reduce_block_max_row_": ("block_ct_dim",)
+    },
+    "llk_lib/llk_math_common.h": {
+        "_llk_math_dest_section_done_": ("is_fp32_dest_acc_en",),
+        "_llk_math_pack_sync_init_": ("is_fp32_dest_acc_en",),
+        "_llk_math_wait_for_dest_available_": ("Dst",),
+    },
+    "llk_lib/llk_math_eltwise_unary_datacopy.h": {
+        "_llk_math_eltwise_unary_datacopy_": ("Dst",)
+    },
+    "llk_lib/llk_math_welfords_sfpu.h": {"_llk_math_welfords_sfpu_start_": ("Dst",)},
+    "llk_lib/llk_pack.h": {"_llk_pack_": ("Dst", "is_fp32_dest_acc_en")},
+    "llk_lib/llk_pack_common.h": {"_llk_pack_dest_init_": ("is_fp32_dest_acc_en",)},
+}
+
+
+def _template_parameters(source, function):
+    match = re.search(
+        rf"\btemplate\s*<(?P<parameters>[^;{{}}]*?)>\s*"
+        rf"(?:[\w:<>,&*]+\s+)*\b{re.escape(function)}\s*\(",
+        source,
+        re.DOTALL,
+    )
+    assert match, f"Could not locate the template declaration for {function}"
+    return match.group("parameters")
+
+
+def _check_targets(root, targets):
+    failures = []
+    for relative_path, functions in targets.items():
+        path = root / relative_path
+        source = path.read_text()
+        for function, parameters in functions.items():
+            declaration = _template_parameters(source, function)
+            named_declaration = re.sub(r"/\*.*?\*/", "", declaration, flags=re.DOTALL)
+            for parameter in parameters:
+                if re.search(rf"\b{re.escape(parameter)}\b", named_declaration):
+                    failures.append(
+                        f"{path.relative_to(REPO_ROOT)}: {function}: {parameter}"
+                    )
+    return failures
+
+
+def test_unused_template_parameters_are_unnamed():
+    failures = []
+    for architecture, llk_architecture in (
+        ("blackhole", "blackhole"),
+        ("wormhole_b0", "wormhole_b0"),
+    ):
+        sfpu_root = (
+            REPO_ROOT / "tt_metal/hw/ckernels" / architecture / "metal/llk_api/llk_sfpu"
+        )
+        targets = {name: dict(functions) for name, functions in SFPU_TARGETS.items()}
+        if architecture == "blackhole":
+            targets["ckernel_sfpu_topk.h"] = {
+                **targets["ckernel_sfpu_topk.h"],
+                "_bitonic_topk_phases_steps": ("APPROXIMATION_MODE",),
+            }
+        else:
+            targets["ckernel_sfpu_recip.h"] = {
+                "_calculate_reciprocal_internal_": ("ITERATIONS",)
+            }
+        failures.extend(_check_targets(sfpu_root, targets))
+
+        llk_root = REPO_ROOT / "tt_metal/tt-llk" / f"tt_llk_{llk_architecture}"
+        failures.extend(_check_targets(llk_root, LLK_TARGETS))
+
+    assert (
+        not failures
+    ), f"{len(failures)} unused template parameters are still named:\n" + "\n".join(
+        failures
+    )

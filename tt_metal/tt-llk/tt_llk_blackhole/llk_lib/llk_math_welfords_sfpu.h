@@ -19,7 +19,7 @@
 // local function declarations
 inline void welfords_sfpu_configure_mop();
 
-template <DstSync Dst>
+template <DstSync /*Dst*/>
 inline void _llk_math_welfords_sfpu_start_(const std::uint32_t dst_index)
 {
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
