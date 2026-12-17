@@ -1,0 +1,32 @@
+# Task 2029 notes (N-E4 arm of the Flash sparse schedule; the dense-block key)
+
+Run 8204, started 17:19 PST 12-16. Times PST.
+
+## State
+- 17:29 kit in `tt-project/t2029/` (root commit 915f6d1b8db5): `drive2029.py` = task 2011's driver
+  (sha c04127df...) plus only the N-E4 edge set (sha f5ea2da30bed...), `job2029.sh`, `chain2029.sh`,
+  `precheck2029.py` (no-device plan check: OK).
+- 17:29 chain `t2029-ne4` detached (log and rc in the run folder 8204): stage `ne4`, cells
+  `D:52 NE4:52 D:52 NE4:52 D:52 NE4:52` on task 2011's tree (worktrees/t2011 at c24324150f4f, build 91b739f8f40b).
+  Data: `/home/smarton/fasth3/data/t2029/out-ne4/` (`<arm>/results.jsonl`, `<arm>/s52/frames.yuv`, `renders.jsonl`).
+  First render of each arm is cold, the later two are warm (timing rows). Same frames_sha across an arm's renders =
+  repeatable.
+- Wait probe: `ttp detach --check .../state/runs/8204/t2029-ne4.rc`; done file
+  `/home/smarton/fasth3/data/t2029/chain-ne4.done`.
+
+## Next
+1. Rows: `T2011_OUT=/home/smarton/fasth3/data/t2029/out-ne4 T2011_PRIV=<ne4 folder with task 2011's frozen
+   masks-s52.json/.npz copied in> fasth3-cpu python tt-project/t2011/analyze2011.py rows 52 NE4` (measure unchanged).
+   Compare D frames_sha with job 236's D:52 (`/home/smarton/fasth3/data/t2011/out/D/results.jsonl`).
+   Post `ROWS flash ne4 seed 52 ...`; `bin/fasth3-box-hours add blx04 2029 <s> <what>`.
+2. Key `H3_SOL_DENSE_BLOCKS` on this branch (policy.py SolSchedule.dense_blocks, transformer set_sol_request,
+   pipeline arming), Flash preset off by default, one no-device test. Key jobs run this worktree against build
+   91b739f8f40b with `MINIMAX_H3_FLASH_VOICE_OWN_LENGTH=1` (tip commit 191d04a6c5d2 pads the voice; task 2011's
+   tree did not), so task 2011's frozen masks stay valid.
+3. On a seed-52 pass: seeds 42, 51, 53 through the key with dense twins; VBench (fasth3-score), blind look incl.
+   frames 1-23, pairs in `/home/smarton/fasth3/private/flash-sparse-schedule/ne4/`.
+4. Land the key via a `-land` branch and `ttp push`; reply `ttp note --reply c1160b8b60610d7d` with a status label.
+
+## Task 2011's call ledger (renders.jsonl, 10 full renders)
+pilot job 228: D:42 49.24 s (cold), M234:42 38.15, N:42 27.75, NE:42 13.82; held job 236: D:51 43.91 (cold),
+N:51 13.19, NE:51 13.87, D:52 15.42, N:52 12.44, NE:52 13.94.
