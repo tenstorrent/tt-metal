@@ -1,6 +1,31 @@
 # Task 2011: Flash sparse schedule test (ltx-rt-mac note 301cc257529f9b3f, chat c3897f6, obligation o1081)
 
-## CURRENT STATE, 15:37 PST 12-16 (run 8145): driver fixed, pilot chain waits for blx04's FastH3 slot. READ THIS FIRST
+## CURRENT STATE, 16:28 PST 12-16 (run 8175): pilot read, held stage in line, VBench running. READ THIS FIRST
+- Pilot: blx04 broker job 228 (16:07-16:10 PST), D, M234, N, NE on seed 42 all accepted. Box hours added (202 s).
+- Read by the frozen rule (masks frozen 16:16:50 PST from the dense clip only; analyze2011.py constants unchanged):
+  M234 FAIL (static background F 1.10-1.107 x dense in 5 of 12 cells, a different scene, PSNR-Y 22.7 dB, PCC 0.814,
+  left lamp -18.8 grey steady); N pass (static at most 1.084 x, PSNR-Y 27.8, PCC 0.943, left lamp -4.5 grey steady);
+  NE pass (at most 1.057 x, 27.9 dB, 0.944, -4.0 grey). Blind look: no swimming in any pair; M234 a different picture.
+- Seconds: dense forward 2.245 s; sparse 1.515 s with blocks 0, 1, 47, 48 dense, 1.457 s all 49 sparse. NE clean warm
+  clip 13.816 s (1.46 s saved, measured); N 2.9 s, M234 2.4 s (estimates; their pilot clips were instrumented).
+- Sound (snd/t2011-pilot/measures.jsonl, lufs.jsonl): loudness per second within 1 dB of dense in all arms; the line
+  is recognised in the second half in all four; words wrong 0 of 11 in the arms, dense also gives non-words in its
+  first 5 s (WER 2.18); likeness sA 0.517 D, 0.563 M234, 0.561 N, 0.559 NE; LUFS -12.9, -12.5, -13.0, -13.0. Lips unknown.
+- D equals task 2003's twin byte for byte (frames df3c3c7e..., audio.npy ee59ca4a...).
+- Posted: obligation progress o1081, progress result pilot-rows, the 'ROWS flash schedule pilot' note (16:26 PST).
+- Running detached (run folder state/runs/8175): `vb2011` = fasth3-score --list /home/smarton/fasth3/data/t2011/vb/list.txt
+  (moved by the scorer from yyz2-d26u08 to yyz2-c31u02 at 16:24 PST; rows as `VB {json}` in vb/<arm>-s42.{fast,ms}.log);
+  `t2011-held` = chain2011.sh held D:51 N:51 NE:51 D:52 N:52 NE:52 (T2011_DUE=18:00; waits for blx04's FastH3 slot;
+  no mask reads on these seeds, so their seconds are clean; D:52, N:52, NE:52 are warm clips).
+  N and NE were picked for the held stage before the VBench rows were in (the device was free, due 18:00 PST).
+- New scripts: tables2011.py <seeds> (tables-s<seed>.txt), index2011.py [head file] (INDEX.txt).
+- Left: read VBench rows; per held seed: sheet -> boxes (dense only) -> masks -> rows, side, stills, blind for N and NE,
+  snd2011.sh t2011-held D:51 N:51 NE:51 D:52 N:52 NE:52, encodes + fasth3-score; box hours for the held job; a later
+  ROWS note; tables2011.py 42 51 52; index2011.py; terminal reply on thread 301cc257529f9b3f (under 4,000 characters,
+  [Authored by AI]); ttp obligation receipt o1081; result.json (message for chat c3897f6, cells, cells_unrunnable S6,
+  no_push); order 6883 (update of 16:17 PST) changed nothing here.
+
+## State at 15:37 PST 12-16 (run 8145): driver fixed, pilot chain waits for blx04's FastH3 slot
 This section replaces what the older sections below say about the driver (dropped first pass, repeat, dref, table_ok,
 masks.npz, sha256 3852cf8299f9, pid 1639410). The reads' order (section 'State at 15:08 PST') still holds.
 - Why: ltx-rt-mac's audit note a2bee89b2f220e1c (relayed as an urgent update): the old driver only rejected an entirely
