@@ -22,7 +22,7 @@ enum class Relu : std::uint8_t { None, Zero };
 
 namespace detail {
 // Output operand checks shared by pack_init / pack_tile / pack_block.
-template <bool is_fp32_dest_acc_en, DataFormat Format, TensorShape Shape>
+template <DataFormat Format, TensorShape Shape>
 constexpr void pack_check() {
     static_assert(is_legal_tile_shape(Shape), "pack: illegal output tile shape.");
     static_assert(
@@ -46,18 +46,17 @@ constexpr void pack_check() {
  *
  * | Param Type | Name                | Description                                       | Type        | Valid Range        | Required |
  * |------------|---------------------|---------------------------------------------------|-------------|--------------------|----------|
- * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                         | bool        | DST_ACCUM_MODE (Quasar) | False    |
  * | Template   | relu                | Packer ReLU                                       | Relu        | None, Zero (Quasar) | False    |
  * | Template   | Format / Shape      | Output L1 format + geometry (deduced)             | DataFormat/TensorShape | Quasar: Float16_b, Float32 (32-bit Dest) | True |
  * | Function   | out                 | Output operand (e.g. DataflowBuffer::back)        | LLKOperand  | N/A                | True     |
  */
 // clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, Relu relu = Relu::None, DataFormat Format, TensorShape Shape>
+template <Relu relu = Relu::None, DataFormat Format, TensorShape Shape>
 ALWI void pack_init(LLKOperand<Format, Shape> out) {
-    detail::pack_check<is_fp32_dest_acc_en, Format, Shape>();
+    detail::pack_check<Format, Shape>();
     PACK(
         (llk_pack_init < LLKOperand<Format, Shape>::descriptor,
-         is_fp32_dest_acc_en,
+         DST_ACCUM_MODE,
          PackMode::Default,
          false /*zero_output*/,
          false /*skip_addrmod_config*/,
@@ -74,7 +73,6 @@ ALWI void pack_init(LLKOperand<Format, Shape> out) {
  *
  * | Param Type | Name | Description | Type | Valid Range | Required |
  * |------------|------|-------------|------|-------------|----------|
- * | Template | is_fp32_dest_acc_en | fp32 dest-accumulate mode                          | bool        |         | False |
  * | Template | Format    | Output buffer L1 data format (deduced from LLKOperand) | DataFormat  |         | True |
  * | Template | Shape     | Output tile geometry (deduced from LLKOperand)         | TensorShape |         | True |
  * | Function | out       | The output L1 operand (its base = the pack_init's)     | LLKOperand  |         | True |
@@ -82,13 +80,13 @@ ALWI void pack_init(LLKOperand<Format, Shape> out) {
  * | Function | ifrom_dst | Tile index in the DST register                         | uint32_t   | Must be less than the acquired size of DST REG | True |
  */
 // clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat Format, TensorShape Shape>
+template <DataFormat Format, TensorShape Shape>
 ALWI void pack_tile(LLKOperand<Format, Shape> out, std::uint32_t itile, std::uint32_t ifrom_dst) {
-    detail::pack_check<is_fp32_dest_acc_en, Format, Shape>();
+    detail::pack_check<Format, Shape>();
     // out_of_order_output=true: pack to the absolute address (no fifo_wr_tile_ptr bump).
     PACK((llk_pack<
           LLKOperand<Format, Shape>::descriptor,
-          is_fp32_dest_acc_en,
+          DST_ACCUM_MODE,
           /*out_of_order_output=*/true,
           PackMode::Default>(ifrom_dst, detail::tile_address(out, itile))));
 }
@@ -102,22 +100,16 @@ ALWI void pack_tile(LLKOperand<Format, Shape> out, std::uint32_t itile, std::uin
  * | Param Type | Name                | Description                                  | Type       | Valid Range | Required |
  * |------------|---------------------|----------------------------------------------|------------|-------------|----------|
  * | Template   | ct_dim / rt_dim     | Block columns / rows (tiles)                 | uint32_t   | ct_dim * rt_dim <= acquired DST size | True |
- * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                    | bool       |             | False    |
  * | Function   | out                 | Output operand                               | LLKOperand | N/A         | True     |
  * | Function   | ifrom_dst           | First DST tile                               | uint32_t   | N/A         | True     |
  * | Function   | start_out_tile      | First output tile within out                 | uint32_t   | N/A         | False    |
  */
 // clang-format on
-template <
-    std::uint32_t ct_dim,
-    std::uint32_t rt_dim,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat Format,
-    TensorShape Shape>
+template <std::uint32_t ct_dim, std::uint32_t rt_dim, DataFormat Format, TensorShape Shape>
 ALWI void pack_block(LLKOperand<Format, Shape> out, std::uint32_t ifrom_dst, std::uint32_t start_out_tile = 0) {
-    static_assert(llk_block_fits_dest<is_fp32_dest_acc_en, ct_dim * rt_dim>(), "pack_block: block exceeds Dest");
+    static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "pack_block: block exceeds Dest");
     for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
-        experimental::pack_tile<is_fp32_dest_acc_en>(out, start_out_tile + i, ifrom_dst + i);
+        experimental::pack_tile(out, start_out_tile + i, ifrom_dst + i);
     }
 }
 

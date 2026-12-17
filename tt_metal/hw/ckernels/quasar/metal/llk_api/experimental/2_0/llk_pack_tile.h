@@ -32,9 +32,6 @@ __attribute__((noinline)) void llk_pack_init(const std::uint32_t num_tiles = 1, 
     static_assert(
         ckernel::experimental::llk_pack_format<DESC.format, is_fp32_dest_acc_en>(),
         "pack (Quasar): unsupported output format (Float16_b, or Float32 at a 32-bit Dest).");
-    static_assert(
-        ckernel::experimental::llk_dest_mode_supported<is_fp32_dest_acc_en>(),
-        "pack (Quasar): Dest mode is kernel-wide, is_fp32_dest_acc_en must be DST_ACCUM_MODE");
     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
         DESC.shape, l1_base, static_cast<std::uint32_t>(DESC.format));
     constexpr std::uint8_t bfd = ckernel::trisc::BFD_ID_PACK0;
@@ -52,9 +49,6 @@ template <
     bool out_of_order_output = false,
     PackMode pack_mode = PackMode::Default>
 inline void llk_pack(const std::uint32_t tile_index, const std::uint32_t l1_tile) {
-    static_assert(
-        ckernel::experimental::llk_dest_mode_supported<is_fp32_dest_acc_en>(),
-        "pack (Quasar): Dest mode is kernel-wide, is_fp32_dest_acc_en must be DST_ACCUM_MODE");
     LLK_ASSERT(
         (tile_index <
          ckernel::trisc::

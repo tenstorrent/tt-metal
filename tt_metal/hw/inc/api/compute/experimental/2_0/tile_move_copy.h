@@ -28,7 +28,7 @@ namespace detail {
 //    the Src path (Int32 has no SrcA conversion at all, Float32 -> Tf32 would drop mantissa bits); the LLK unpacks to
 //    Dest only for a 32-bit input, so every other format must take the Src path.
 //  - Quasar: SrcA takes Float16_b only; the unpack-to-dest path is wired for Float32 at a 32-bit Dest.
-template <bool direct, bool is_fp32_dest_acc_en, DataFormat Format, TensorShape Shape>
+template <bool direct, DataFormat Format, TensorShape Shape>
 constexpr void copy_check() {
     static_assert(
         is_legal_tile_shape(Shape), "copy: illegal tile shape (face_r_dim must be 1/2/4/8/16, total faces 1/2/4).");
@@ -37,40 +37,39 @@ constexpr void copy_check() {
         "copy: sub-32-row (partial-height) block-float tiles are not supported on the BH compute datapath "
         "(they produce garbage even at tile 0); use a full 32-row tile.");
     static_assert(
-        direct || llk_src_path_format<Format, is_fp32_dest_acc_en>(),
+        direct || llk_src_path_format<Format, DST_ACCUM_MODE>(),
         "copy_src_to_dest: this format cannot take the Src path (Blackhole: a 32-bit register format does not fit "
         "the 19-bit SrcA; Quasar: SrcA takes Float16_b only); use copy_direct_to_dest_*.");
     static_assert(
-        !direct || llk_direct_path_format<Format, is_fp32_dest_acc_en>(),
+        !direct || llk_direct_path_format<Format, DST_ACCUM_MODE>(),
         "copy_direct_to_dest: unpack-to-Dest takes only a 32-bit register format (Blackhole: Float32 at fp32 Dest, "
         "Int32, UInt32; Quasar: Float32 at a 32-bit Dest); use copy_src_to_dest_*.");
 }
 
-template <bool direct, bool is_fp32_dest_acc_en, DataFormat Format, TensorShape Shape>
-ALWI void copy_init(LLKOperand<Format, Shape> src, std::uint32_t transpose, std::uint32_t transpose_within_16x16_face) {
-    copy_check<direct, is_fp32_dest_acc_en, Format, Shape>();
+template <bool direct, DataFormat Format, TensorShape Shape>
+ALWI void copy_init(LLKOperand<Format, Shape> src) {
+    copy_check<direct, Format, Shape>();
     UNPACK((llk_unpack_A_init<
             LLKOperand<Format, Shape>::descriptor,
-            is_fp32_dest_acc_en,
+            DST_ACCUM_MODE,
             BroadcastType::NONE,
             false,
             EltwiseBinaryReuseDestType::NONE,
-            direct>(transpose, transpose_within_16x16_face, src.l1_address)));
+            direct>(0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/, src.l1_address)));
     MATH((llk_math_eltwise_unary_datacopy_init<
           LLKOperand<Format, Shape>::descriptor,
           DataCopyType::A2D,
-          is_fp32_dest_acc_en,
+          DST_ACCUM_MODE,
           BroadcastType::NONE>()));
-    MATH(
-        (llk_math_eltwise_unary_datacopy_zero_flag_init<LLKOperand<Format, Shape>::descriptor, is_fp32_dest_acc_en>()));
+    MATH((llk_math_eltwise_unary_datacopy_zero_flag_init<LLKOperand<Format, Shape>::descriptor, DST_ACCUM_MODE>()));
 }
 
-template <bool direct, bool is_fp32_dest_acc_en, DataFormat Format, TensorShape Shape>
+template <bool direct, DataFormat Format, TensorShape Shape>
 ALWI void copy_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std::uint32_t dst_tile_index) {
-    copy_check<direct, is_fp32_dest_acc_en, Format, Shape>();
+    copy_check<direct, Format, Shape>();
     UNPACK((llk_unpack_A<
             LLKOperand<Format, Shape>::descriptor,
-            is_fp32_dest_acc_en,
+            DST_ACCUM_MODE,
             BroadcastType::NONE,
             false,
             EltwiseBinaryReuseDestType::NONE,
@@ -78,16 +77,16 @@ ALWI void copy_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std::uin
     MATH((llk_math_eltwise_unary_datacopy<
           LLKOperand<Format, Shape>::descriptor,
           DataCopyType::A2D,
-          is_fp32_dest_acc_en,
+          DST_ACCUM_MODE,
           BroadcastType::NONE,
           direct>(dst_tile_index)));
 }
 
-template <bool direct, std::uint32_t ntiles, bool is_fp32_dest_acc_en, DataFormat Format, TensorShape Shape>
+template <bool direct, std::uint32_t ntiles, DataFormat Format, TensorShape Shape>
 ALWI void copy_block(LLKOperand<Format, Shape> src, std::uint32_t start_itile, std::uint32_t start_idst) {
-    static_assert(llk_block_fits_dest<is_fp32_dest_acc_en, ntiles>(), "copy: block exceeds the Dest section");
+    static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ntiles>(), "copy: block exceeds the Dest section");
     for (std::uint32_t i = 0; i < ntiles; ++i) {
-        copy_tile<direct, is_fp32_dest_acc_en>(src, start_itile + i, start_idst + i);
+        copy_tile<direct>(src, start_itile + i, start_idst + i);
     }
 }
 
@@ -104,7 +103,7 @@ ALWI void copy_block(LLKOperand<Format, Shape> src, std::uint32_t start_itile, s
  * UInt32) does not fit the 19-bit SrcA and is rejected at compile time: use copy_direct_to_dest_init.
  * fp8 (Fp8_e4m3 / Lf8 e5m2) is supported: the format-driven Src zero-substitution flag is programmed so fp8
  * zeros read back correctly, while other formats (e.g. bf16 -0.0 / 16b-int) keep their residual value.
- * transpose / transpose_within_16x16_face support copy-with-transpose; both default off (0).
+ * No transpose: use transpose_init / transpose_tile (transpose.h).
  * Sub-32-row (partial-height) block-float tiles are not supported (compile-time rejected).
  *
  * Quasar: unpack TRISC programs an Unp0 buffer descriptor at src's base and the unpack-to-SrcA MOP; math TRISC
@@ -114,18 +113,14 @@ ALWI void copy_block(LLKOperand<Format, Shape> src, std::uint32_t start_itile, s
  *
  * | Param Type | Name | Description | Type | Valid Range | Required |
  * |------------|------|-------------|------|-------------|----------|
- * | Template | is_fp32_dest_acc_en         | fp32 dest-accumulate mode                                    | bool        | DST_ACCUM_MODE (Quasar)                                             | False |
  * | Template | Format                      | Buffer L1 data format (deduced from the LLKOperand argument) | DataFormat  | BH: register format not 32-bit; Quasar: Float16_b                   | True  |
  * | Template | Shape                       | Tile geometry (deduced from the LLKOperand argument)         | TensorShape |                                                                     | True  |
  * | Function | src                         | Source operand (e.g. DataflowBuffer::front)                  | LLKOperand  | N/A                                                                 | True  |
- * | Function | transpose                   | Flag to perform transpose on SrcA (Blackhole)                | uint32_t    | Any positive value will indicate transpose is set; Quasar: 0        | False |
- * | Function | transpose_within_16x16_face | Flag to perform transpose within 16x16 face (Blackhole)      | uint32_t    | Any positive value will indicate transpose within 16x16 face is set; Quasar: 0 | False |
  */
 // clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat Format, TensorShape Shape>
-ALWI void copy_src_to_dest_init(
-    LLKOperand<Format, Shape> src, std::uint32_t transpose = 0, std::uint32_t transpose_within_16x16_face = 0) {
-    detail::copy_init<false, is_fp32_dest_acc_en>(src, transpose, transpose_within_16x16_face);
+template <DataFormat Format, TensorShape Shape>
+ALWI void copy_src_to_dest_init(LLKOperand<Format, Shape> src) {
+    detail::copy_init<false>(src);
 }
 
 // clang-format off
@@ -146,18 +141,14 @@ ALWI void copy_src_to_dest_init(
  *
  * | Param Type | Name | Description | Type | Valid Range | Required |
  * |------------|------|-------------|------|-------------|----------|
- * | Template | is_fp32_dest_acc_en         | fp32 dest-accumulate mode                                    | bool        | DST_ACCUM_MODE (Quasar)                                             | False |
  * | Template | Format                      | Buffer L1 data format (deduced from the LLKOperand argument) | DataFormat  | BH: Float32 (fp32 Dest), Int32, UInt32; Quasar: Float32 (32-bit Dest), 32x32 | True  |
  * | Template | Shape                       | Tile geometry (deduced from the LLKOperand argument)         | TensorShape |                                                                     | True  |
  * | Function | src                         | Source operand (e.g. DataflowBuffer::front)                  | LLKOperand  | N/A                                                                 | True  |
- * | Function | transpose                   | Flag to perform transpose of faces (Blackhole)               | uint32_t    | Any positive value will indicate transpose is set; Quasar: 0        | False |
- * | Function | transpose_within_16x16_face | Flag to perform transpose within 16x16 face (Blackhole)      | uint32_t    | Any positive value will indicate transpose within 16x16 face is set; Quasar: 0 | False |
  */
 // clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat Format, TensorShape Shape>
-ALWI void copy_direct_to_dest_init(
-    LLKOperand<Format, Shape> src, std::uint32_t transpose = 0, std::uint32_t transpose_within_16x16_face = 0) {
-    detail::copy_init<true, is_fp32_dest_acc_en>(src, transpose, transpose_within_16x16_face);
+template <DataFormat Format, TensorShape Shape>
+ALWI void copy_direct_to_dest_init(LLKOperand<Format, Shape> src) {
+    detail::copy_init<true>(src);
 }
 
 // clang-format off
@@ -169,7 +160,6 @@ ALWI void copy_direct_to_dest_init(
  *
  * | Param Type | Name | Description | Type | Valid Range | Required |
  * |------------|------|-------------|------|-------------|----------|
- * | Template | is_fp32_dest_acc_en | fp32 dest-accumulate mode                         | bool        |         | False |
  * | Template | Format         | Buffer L1 data format (deduced from LLKOperand)        | DataFormat  | as copy_src_to_dest_init | True |
  * | Template | Shape          | Tile geometry (deduced from LLKOperand)                | TensorShape |         | True |
  * | Function | src            | The source L1 operand (its base = the init's)          | LLKOperand  |         | True |
@@ -177,9 +167,9 @@ ALWI void copy_direct_to_dest_init(
  * | Function | dst_tile_index | Tile index in the DST register                         | uint32_t    | Must be less than the acquired size of DST REG | True |
  */
 // clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat Format, TensorShape Shape>
+template <DataFormat Format, TensorShape Shape>
 ALWI void copy_src_to_dest_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std::uint32_t dst_tile_index) {
-    detail::copy_tile<false, is_fp32_dest_acc_en>(src, itile, dst_tile_index);
+    detail::copy_tile<false>(src, itile, dst_tile_index);
 }
 
 // clang-format off
@@ -191,7 +181,6 @@ ALWI void copy_src_to_dest_tile(LLKOperand<Format, Shape> src, std::uint32_t iti
  *
  * | Param Type | Name | Description | Type | Valid Range | Required |
  * |------------|------|-------------|------|-------------|----------|
- * | Template | is_fp32_dest_acc_en | fp32 dest-accumulate mode                         | bool        |         | False |
  * | Template | Format         | Buffer L1 data format (deduced from LLKOperand)        | DataFormat  | as copy_direct_to_dest_init | True |
  * | Template | Shape          | Tile geometry (deduced from LLKOperand)                | TensorShape |         | True |
  * | Function | src            | The source L1 operand (its base = the init's)          | LLKOperand  |         | True |
@@ -199,9 +188,9 @@ ALWI void copy_src_to_dest_tile(LLKOperand<Format, Shape> src, std::uint32_t iti
  * | Function | dst_tile_index | Tile index in the DST register                         | uint32_t    | Must be less than the acquired size of DST REG | True |
  */
 // clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat Format, TensorShape Shape>
+template <DataFormat Format, TensorShape Shape>
 ALWI void copy_direct_to_dest_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std::uint32_t dst_tile_index) {
-    detail::copy_tile<true, is_fp32_dest_acc_en>(src, itile, dst_tile_index);
+    detail::copy_tile<true>(src, itile, dst_tile_index);
 }
 
 // clang-format off
@@ -214,21 +203,15 @@ ALWI void copy_direct_to_dest_tile(LLKOperand<Format, Shape> src, std::uint32_t 
  * | Param Type | Name                 | Description                                 | Type       | Valid Range | Required |
  * |------------|----------------------|---------------------------------------------|------------|-------------|----------|
  * | Template   | ct_dim / rt_dim      | Block columns / rows (tiles)                | uint32_t   | ct_dim * rt_dim <= acquired DST size | True |
- * | Template   | is_fp32_dest_acc_en  | fp32 dest-accumulate mode                   | bool       |             | False    |
  * | Function   | src                  | Source operand                              | LLKOperand | as copy_src_to_dest_init | True |
  * | Function   | start_in_tile_index  | First source tile within src                | uint32_t   | N/A         | True     |
  * | Function   | start_dst_tile_index | First DST tile                              | uint32_t   | N/A         | False    |
  */
 // clang-format on
-template <
-    std::uint32_t ct_dim,
-    std::uint32_t rt_dim,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat Format,
-    TensorShape Shape>
+template <std::uint32_t ct_dim, std::uint32_t rt_dim, DataFormat Format, TensorShape Shape>
 ALWI void copy_src_to_dest_block(
     LLKOperand<Format, Shape> src, std::uint32_t start_in_tile_index, std::uint32_t start_dst_tile_index = 0) {
-    detail::copy_block<false, ct_dim * rt_dim, is_fp32_dest_acc_en>(src, start_in_tile_index, start_dst_tile_index);
+    detail::copy_block<false, ct_dim * rt_dim>(src, start_in_tile_index, start_dst_tile_index);
 }
 
 // clang-format off
@@ -243,21 +226,15 @@ ALWI void copy_src_to_dest_block(
  * | Param Type | Name                 | Description                                 | Type       | Valid Range | Required |
  * |------------|----------------------|---------------------------------------------|------------|-------------|----------|
  * | Template   | ct_dim / rt_dim      | Block columns / rows (tiles)                | uint32_t   | ct_dim * rt_dim <= acquired DST size | True |
- * | Template   | is_fp32_dest_acc_en  | fp32 dest-accumulate mode                   | bool       |             | False    |
  * | Function   | src                  | Source operand                              | LLKOperand | as copy_direct_to_dest_init | True |
  * | Function   | start_in_tile_index  | First source tile within src                | uint32_t   | N/A         | True     |
  * | Function   | start_dst_tile_index | First DST tile                              | uint32_t   | N/A         | False    |
  */
 // clang-format on
-template <
-    std::uint32_t ct_dim,
-    std::uint32_t rt_dim,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat Format,
-    TensorShape Shape>
+template <std::uint32_t ct_dim, std::uint32_t rt_dim, DataFormat Format, TensorShape Shape>
 ALWI void copy_direct_to_dest_block(
     LLKOperand<Format, Shape> src, std::uint32_t start_in_tile_index, std::uint32_t start_dst_tile_index = 0) {
-    detail::copy_block<true, ct_dim * rt_dim, is_fp32_dest_acc_en>(src, start_in_tile_index, start_dst_tile_index);
+    detail::copy_block<true, ct_dim * rt_dim>(src, start_in_tile_index, start_dst_tile_index);
 }
 
 }  // namespace experimental

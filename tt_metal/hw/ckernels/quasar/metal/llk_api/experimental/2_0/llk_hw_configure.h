@@ -105,9 +105,6 @@ inline void llk_unpack_hw_configure() {
             ckernel::experimental::llk_input_format<DESC_B.format, is_fp32_dest_acc_en>(),
         "compute_kernel_hw_startup (Quasar): unsupported input format; see llk_input_format in "
         "experimental/2_0/llk_formats.h.");
-    static_assert(
-        ckernel::experimental::llk_dest_mode_supported<is_fp32_dest_acc_en>(),
-        "compute_kernel_hw_startup (Quasar): Dest mode is kernel-wide, is_fp32_dest_acc_en must be DST_ACCUM_MODE");
     _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(DESC_A.format, DESC_B.format);
     _llk_unpack_dest_init_();
 }

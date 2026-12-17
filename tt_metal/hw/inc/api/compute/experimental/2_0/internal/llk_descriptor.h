@@ -130,7 +130,8 @@ constexpr std::uint32_t tile_stride_words(DataFormat format, TensorShape shape) 
  * (internal) True iff the tile shape is one the HW can address: face_r_dim in {1,2,4,8,16}, face_c_dim == 16
  * (always 16 in hardware), the face grid within HW limits (num_faces_r_dim / num_faces_c_dim each in {1,2},
  * i.e. MAX_NUM_FACES_R_DIM / MAX_NUM_FACES_C_DIM), and total faces in {1,2,4}. Superset of the canonical
- * runtime validator ckernel::validate_tensor_shape_tile_dependent_ops_ (tensor_shape.h): it adds the per-axis
+ * runtime validator ckernel::validate_tensor_shape_tile_dependent_ops_ (tensor_shape.h), including its rule that
+ * more than one face row needs full 16-row faces; it adds the per-axis
  * face-grid bound the runtime validator omits, so shapes like {16,16,4,1} / {16,16,1,4} (a 64x16 / 16x64 tile
  * that exceeds the 32x32 limit yet has total_num_faces()==4) are rejected here rather than silently addressed.
  * constexpr so it is usable in the compute-op static_asserts. `s`: the tile geometry to check.
@@ -139,7 +140,8 @@ constexpr bool is_legal_tile_shape(TensorShape s) {
     const bool grid =
         (s.num_faces_r_dim == 1 || s.num_faces_r_dim == 2) && (s.num_faces_c_dim == 1 || s.num_faces_c_dim == 2);
     const std::uint8_t nf = s.total_num_faces();
-    return is_valid_face_r_dim(s.face_r_dim) && (s.face_c_dim == 16) && grid && (nf == 1 || nf == 2 || nf == 4);
+    return is_valid_face_r_dim(s.face_r_dim) && (s.face_c_dim == 16) && grid && (nf == 1 || nf == 2 || nf == 4) &&
+           (s.num_faces_r_dim == 1 || s.face_r_dim == 16);
 }
 
 #ifndef ARCH_QUASAR  // BH register-format derivation (data_format_derive.h / IS_BFP_FORMAT).

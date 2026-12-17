@@ -6,7 +6,7 @@
 
 // Quasar 2.0 operand legality and register-format derivation. The predicates Blackhole shares (same names, its own
 // llk_formats.h) are checked by the arch-agnostic compute headers (api/compute/experimental/2_0/*.h); the
-// Quasar-only ones (input / pack / FPU operand formats, Dest mode, matmul shapes) are static_asserts in the Quasar
+// Quasar-only ones (input / pack / FPU operand formats, matmul shapes) are static_asserts in the Quasar
 // per-op LLK files. Constexpr only: included on every TRISC.
 //
 // Register formats are the L1 format (no Quasar format-derivation table exists on device yet), so 2.0 operands are
@@ -50,12 +50,6 @@ constexpr bool llk_input_format() {
 template <DataFormat F, bool is_fp32_dest_acc_en>
 constexpr bool llk_pack_format() {
     return F == DataFormat::Float16_b || (is_fp32_dest_acc_en && F == DataFormat::Float32);
-}
-
-// Dest mode is kernel-wide on Quasar: an op must pass DST_ACCUM_MODE.
-template <bool is_fp32_dest_acc_en>
-constexpr bool llk_dest_mode_supported() {
-    return is_fp32_dest_acc_en == DST_ACCUM_MODE;
 }
 
 // A block of `ntiles` Dest tiles fits one Dest section.

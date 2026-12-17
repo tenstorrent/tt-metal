@@ -37,14 +37,14 @@ namespace detail {
 
 // Legality, from the BH LLK: SrcA is 19 bits wide, so a 32-bit register format (Float32 at fp32 Dest, Int32, UInt32)
 // cannot take this path. The unpacker transposes only 16-row faces, 1 or 4 per tile (_llk_unpack_A_init_).
-template <bool is_fp32_dest_acc_en, DataFormat Format, TensorShape Shape>
+template <DataFormat Format, TensorShape Shape>
 constexpr void transpose_check() {
     static_assert(
         Shape.face_r_dim == 16 && Shape.face_c_dim == 16 &&
             (Shape.total_num_faces() == 1 || Shape.total_num_faces() == 4),
         "transpose: the unpacker transposes only 16x16 faces, 1 or 4 per tile (32x32 or 16x16 tiles).");
     static_assert(
-        !is_unpack_to_dest<Format, is_fp32_dest_acc_en>(),
+        !is_unpack_to_dest<Format, DST_ACCUM_MODE>(),
         "transpose: a 32-bit register format (Float32 at fp32 Dest, Int32, UInt32) does not fit the 19-bit SrcA; "
         "use copy_direct_to_dest_block under one tile_regs_borrow, then transpose_dest "
         "(api/compute/transpose_dest.h).");
@@ -66,29 +66,28 @@ constexpr void transpose_check() {
  *
  * | Param Type | Name                | Description                                                  | Type        | Valid Range                | Required |
  * |------------|---------------------|--------------------------------------------------------------|-------------|----------------------------|----------|
- * | Template   | is_fp32_dest_acc_en | Whether DEST is in fp32 accumulation mode                    | bool        | N/A                        | False    |
  * | Template   | Format              | Buffer L1 data format (deduced from the LLKOperand argument) | DataFormat  | Register format not 32-bit | True     |
  * | Template   | Shape               | Tile geometry (deduced from the LLKOperand argument)         | TensorShape | 32x32, 16x16               | True     |
  * | Function   | src                 | The source L1 operand (format + shape; address unused here)  | LLKOperand  | N/A                        | True     |
  */
 // clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat Format, TensorShape Shape>
+template <DataFormat Format, TensorShape Shape>
 ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
-    detail::transpose_check<is_fp32_dest_acc_en, Format, Shape>();
+    detail::transpose_check<Format, Shape>();
     // Low-nibble compare intentionally matches both signed Int8 (14) and unsigned UInt8 (30 -> low nibble
     // 0xE): both 8-bit integer formats need the int-FPU (ELWADD) A2D reconstruct path.
     constexpr bool is_8bit_int =
         (static_cast<std::uint8_t>(Format) & 0xf) == static_cast<std::uint8_t>(DataFormat::Int8);
     UNPACK((llk_unpack_A_init<
             LLKOperand<Format, Shape>::descriptor,
-            is_fp32_dest_acc_en,
+            DST_ACCUM_MODE,
             BroadcastType::NONE,
             false /*acc_to_dest*/,
             EltwiseBinaryReuseDestType::NONE>(true /*transpose_of_faces*/, true /*within_face_16x16_transpose*/)));
     MATH((llk_math_eltwise_unary_datacopy_init<
           LLKOperand<Format, Shape>::descriptor,
           DataCopyType::A2D,
-          is_fp32_dest_acc_en,
+          DST_ACCUM_MODE,
           BroadcastType::NONE,
           is_8bit_int /*is_int_fpu_en*/>()));
 }
@@ -101,7 +100,6 @@ ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
  *
  * | Param Type | Name                | Description                                                   | Type        | Valid Range                                    | Required |
  * |------------|---------------------|---------------------------------------------------------------|-------------|------------------------------------------------|----------|
- * | Template   | is_fp32_dest_acc_en | Whether DEST is in fp32 accumulation mode                     | bool        | N/A                                            | False    |
  * | Template   | Format              | Buffer L1 data format (deduced from the LLKOperand argument)  | DataFormat  | Register format not 32-bit                     | True     |
  * | Template   | Shape               | Tile geometry (deduced from the LLKOperand argument)          | TensorShape | 32x32, 16x16                                   | True     |
  * | Function   | src                 | The source L1 operand (format + shape + base address)         | LLKOperand  | N/A                                            | True     |
@@ -109,18 +107,16 @@ ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
  * | Function   | idst                | Index of the tile in DST REG for the result B                 | uint32_t    | Must be less than the acquired size of DST REG | True     |
  */
 // clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat Format, TensorShape Shape>
+template <DataFormat Format, TensorShape Shape>
 ALWI void transpose_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std::uint32_t idst) {
-    detail::transpose_check<is_fp32_dest_acc_en, Format, Shape>();
-    UNPACK((llk_unpack_A<
-            LLKOperand<Format, Shape>::descriptor,
-            is_fp32_dest_acc_en,
-            BroadcastType::NONE,
-            false /*acc_to_dest*/>(detail::tile_address(src, itile))));
+    detail::transpose_check<Format, Shape>();
+    UNPACK((
+        llk_unpack_A<LLKOperand<Format, Shape>::descriptor, DST_ACCUM_MODE, BroadcastType::NONE, false /*acc_to_dest*/>(
+            detail::tile_address(src, itile))));
     MATH((llk_math_eltwise_unary_datacopy<
           LLKOperand<Format, Shape>::descriptor,
           DataCopyType::A2D,
-          is_fp32_dest_acc_en,
+          DST_ACCUM_MODE,
           BroadcastType::NONE>(idst)));
 }
 
@@ -133,21 +129,15 @@ ALWI void transpose_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std
  * | Param Type | Name                | Description                                                       | Type       | Valid Range                          | Required |
  * |------------|---------------------|-------------------------------------------------------------------|------------|--------------------------------------|----------|
  * | Template   | ct_dim / rt_dim     | Block columns / rows (tiles)                                      | uint32_t   | ct_dim * rt_dim <= acquired DST size | True     |
- * | Template   | is_fp32_dest_acc_en | Whether DEST is in fp32 accumulation mode                         | bool       | N/A                                  | False    |
  * | Function   | src                 | The source L1 operand (format + shape + base address)             | LLKOperand | Register format not 32-bit           | True     |
  * | Function   | start_itile         | Index of the first tile A within `src`, relative to its base addr | uint32_t   | N/A                                  | True     |
  * | Function   | start_idst          | Index of the first destination tile in DST REG                    | uint32_t   | N/A                                  | False    |
  */
 // clang-format on
-template <
-    std::uint32_t ct_dim,
-    std::uint32_t rt_dim,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat Format,
-    TensorShape Shape>
+template <std::uint32_t ct_dim, std::uint32_t rt_dim, DataFormat Format, TensorShape Shape>
 ALWI void transpose_block(LLKOperand<Format, Shape> src, std::uint32_t start_itile, std::uint32_t start_idst = 0) {
     for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
-        transpose_tile<is_fp32_dest_acc_en>(src, start_itile + i, start_idst + i);
+        transpose_tile(src, start_itile + i, start_idst + i);
     }
 }
 

@@ -110,7 +110,7 @@ void copy_sections(DfbIn& in, DfbOut& out) {
     static_assert(NumTiles % B == 0);
     copy_init(in.template front<In>());
 #ifdef ARCH_QUASAR  // packer ReLU is Quasar-only in 2.0 (Blackhole skips mode 20)
-    ex::pack_init<DST_ACCUM_MODE, RELU ? ex::Relu::Zero : ex::Relu::None>(out.template back<Out>());
+    ex::pack_init<RELU ? ex::Relu::Zero : ex::Relu::None>(out.template back<Out>());
 #else
     ex::pack_init(out.template back<Out>());
 #endif
