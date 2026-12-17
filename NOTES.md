@@ -33,3 +33,37 @@ State at 13:12 PST 12-17 (run 8447). Nothing landed, no code change yet.
    decode v6's saved latents as run and with variants, keep head/tail before the blend at seams 17, 34; milestone
    flicker-device-rows due 15:30 PST.
 5. Fix behind an off key, CPU tests, before/after job, ROWS note, checks, ponytail, land.
+
+## State 13:20 PST 12-17 (run 8447, after the 4th compaction)
+
+Done since the last block:
+- `scratch/phase17.py` now also prints the plain second-difference rows (`d2_17k`, `d2_other`, `seam_ratio`, the owner's
+  agent's row), `--frames N`, `--brief`. `scratch/crops2075.py` makes the frame and frame-difference crops.
+  `scratch/cmp2075.py` sets the authors' decode (regions.npz of awin2075.py) beside the device yuv of the same latents.
+- Brief table (rail | reel: peaks on 17k of 14, lag17, d2@17k, d2 other, seam ratio):
+  control-s42 raw 14, .949, 1.945, 1.034, 1.88 | 12, .853, 3.766, 1.701, 2.21
+  coarse-s42 raw 13, .921, 2.403, 1.171, 2.05 | 10, .830, 4.272, 1.892, 2.26
+  authors-cpu-flash-s42 (107 f) 0, .084, .067, .068, 0.99 | 2, -.065, .191, .093, 2.04
+  ours-fl107-s42 (device twin) 6, .613, .336, .120, 2.81 | 5, .645, .625, .315, 1.98
+  console-lx-t2058-s42 0, .011, .457, .300, 1.52 | 2, .019, .929, .411, 2.26
+  console-lx-ttc-s42 4, .065, .319, .095, 3.34 | 4, .050, .767, .345, 2.23
+  flash-t6-s42 11, .741, .523, .134, 3.89 | 5, .194, .627, .344, 1.82
+  flash-v6-s42 mp4 13, .848, 1.135, .434, 2.62 | 10, .838, 2.852, 1.131, 2.52
+  fullh3-50-s44 2, .271, .124, .056, 2.20 | 3, .170, .128, .093, 1.39
+  hf8-default 5, .204, .221, .142, 1.55 | 0, .023, .999, .778, 1.28
+  hf8-serving 3, .225, .158, .137, 1.16 | 4, .332, .814, .470, 1.73
+  hf8-t1712 3, .278, .232, .103, 2.25 | 5, .057, .514, .261, 1.97
+  lx4-t1712 3, .188, .174, .079, 2.21 | 4, .023, .406, .193, 2.10
+- Reading: the 17k/other ratio is 1.2-3.9 in every clip (the VAE layout's own step, task 1254). Job 432's control and v6
+  differ in LEVEL: still lines change 3-8 times more at all frames, so the usual factor shows. mp4 halves the level.
+- Raw latent per-phase levels do not separate voice latents from the authors' no-voice latents: no evidence either way.
+- Crops of job 432's control are in /home/smarton/fasth3/private/t2075-phase17/ (frame 17 and 34 jump and jump back).
+- Authors' VAE on v6's latents: started 13:18 PST on yyz2-d26u08, `/home/smarton/fasth3-t2075/out/v6/` (4 chunks, frames
+  0-67; array sha256 checked cb2847b5...). When `out/v6/DONE` exists: copy `scratch/cmp2075.py` to `bin/`, pull
+  `out/v6/regions.npz` (small) and run `cmp2075.py regions.npz /home/smarton/fasth3/data/t2069/out/coarse1/frames/control-s42.yuv`
+  here through fasth3-cpu. NOTE: v6 (task 1870, tree bd5ff4ccf50e) and job 432's control share model, inputs and noise
+  (task 2072: first 3 s frame-identical), so the control's raw frames are the device decode of (nearly) these latents.
+
+Next: FIRST note (due 14:00 PST) + `ttp obligation receipt o1133 ... --milestone flicker-first`; SHA256SUMS in the
+private folder; the blx04 broker job of step 2 (decode v6's saved latents as run and with variants; ref2va_bf16 with no
+reference); rows by 15:30 PST (`--milestone flicker-device-rows`).

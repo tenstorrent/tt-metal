@@ -32,6 +32,17 @@ def series(y, region, top=0.15):
     return np.concatenate([[0.0], s, [0.0]])  # index = frame number t
 
 
+def plain(y, region):
+    """Mean abs temporal second difference over all pixels of the region, at frames 17k and at the others, and their
+    ratio (the seam ratio: the 3-frame second difference at seam frames over non-seam frames)."""
+    x0, x1, y0, y1 = region
+    r = y[:, y0:y1, x0:x1].astype(np.float32)
+    d = np.abs(r[:-2] - 2 * r[1:-1] + r[2:]).mean(axis=(1, 2))  # frame t = index + 1
+    t = np.arange(1, 1 + d.size)
+    a, b = float(d[t % 17 == 0].mean()), float(d[t % 17 != 0].mean())
+    return {"d2_17k": round(a, 3), "d2_other": round(b, 3), "seam_ratio": round(a / max(b, 1e-6), 3)}
+
+
 def lagcorr(s, lag):
     a = s[1:-1]
     a = a - a.mean()
@@ -46,8 +57,8 @@ def fold(s, period):
     return [round(float(a[idx == k].mean()), 3) for k in range(period)]
 
 
-def measure(path, w, h, lags=(8, 16, 17, 18, 24, 34), npk=14, regions=REGIONS):
-    y = load_luma(path, w, h)
+def measure(path, w, h, lags=(8, 16, 17, 18, 24, 34), npk=14, regions=REGIONS, n=None):
+    y = load_luma(path, w, h, n)
     out = {"path": path, "frames": int(y.shape[0])}
     for name, reg in regions.items():
         s = series(y, reg)
@@ -62,6 +73,7 @@ def measure(path, w, h, lags=(8, 16, 17, 18, 24, 34), npk=14, regions=REGIONS):
             "ratio": round(float(s[order].mean()) / max(base, 1e-6), 2),
             "lag": {str(l): round(lagcorr(s, l), 3) for l in lags},
             "fold17": fold(s, 17),
+            **plain(y, reg),
         }
     return out
 
@@ -70,8 +82,18 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("yuv", nargs="+")
     ap.add_argument("--size", default="1344x768")
-    ap.add_argument("--series", help="write the per-frame series as json here")
+    ap.add_argument("--frames", type=int, help="use only the first N frames")
+    ap.add_argument("--brief", action="store_true", help="one short line per region")
     a = ap.parse_args()
     w, h = map(int, a.size.split("x"))
     for p in a.yuv:
-        print(json.dumps(measure(p, w, h)))
+        m = measure(p, w, h, n=a.frames)
+        if not a.brief:
+            print(json.dumps(m))
+            continue
+        for k in REGIONS:
+            v = m[k]
+            print(
+                f"{p.split('/')[-1][:34]:34s} {m['frames']:3d}f {k:4s} on17 {v['peaks_on_17']:2d}/14 lag17 {v['lag']['17']:6.3f} "
+                f"lag16 {v['lag']['16']:6.3f} d2@17k {v['d2_17k']:6.3f} other {v['d2_other']:6.3f} seam_ratio {v['seam_ratio']:5.2f}"
+            )
