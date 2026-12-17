@@ -22,6 +22,12 @@ from .grpo_trainer import (
     save_checkpoint,
     upload_micro_advantages,
 )
+from .chunked_loss import (
+    GalaxyMemoryBudget,
+    chunked_grpo_loss_and_backward,
+    chunked_ref_nlog_probs,
+    estimate_qwen38_150k_galaxy_memory,
+)
 from .dcp_io import find_latest_grpo_checkpoint, load_dcp_checkpoint, resolve_dcp_ranks, save_dcp_checkpoint
 from .peft_export import export_peft_adapter, resolve_lora_target_modules
 from .rollout_batch_source import (
