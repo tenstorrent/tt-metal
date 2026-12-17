@@ -8,7 +8,7 @@
 #       job), 2 bad arguments, 3 a path is missing, 4 the tree has uncommitted changes, 5 no upscaler file.
 set -uo pipefail
 START=$(date +%s); BUDGET=${1:?budget s}; STAGE=${2:?stage}; shift 2; CELLS="$*"
-Q=/home/smarton/fasth3/data/t2049; B=/home/smarton/fasth3/data/builds/eead2da1685c
+Q=/home/smarton/fasth3/data/t2049; B=/home/smarton/fasth3/data/builds/91b739f8f40b
 W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t2049; S=/home/smarton/fasth3/tt-metal/tt-project
 IN=/home/smarton/fasth3/data/flash-voice-authors/in/voice; F=/home/smarton/fasth3/data/flash
 MP=/home/smarton/models/minimax-h3; PYBIN=/home/smarton/fasth3/tt-metal/python_env/bin; KILL="timeout --foreground -k 10"
@@ -40,7 +40,7 @@ export PYTHONPATH=$W:$B/ttnn:$B/tools MINIMAX_H3_MODEL_PATH=$MP TT_DIT_CACHE_DIR
 # the load sees the dense keys; the driver sets each arm's keys before its request. The upscaler is read at the load.
 export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_LOWRES_UPSCALER=$UP
 export MINIMAX_H3_FLASH_PATH=$F T1808_FLASH=$F T1808_ARMS=b T1808_TASK=ref2va T1808_IN_VOICE=$IN T1808_IN_PICS=$IN
-export T2049_DIR=$Q/job T2049_CELLS="$CELLS" T2049_STAGE=$STAGE T1808_BUILD=eead2da1685c
+export T2049_DIR=$Q/job T2049_CELLS="$CELLS" T2049_STAGE=$STAGE T1808_BUILD=91b739f8f40b
 export T1808_SHA=$(git -C $W rev-parse HEAD)
 JDL=$((START + BUDGET - 30))
 [ -z "${BROKER_JOB_DEADLINE:-}" ] || [ $((BROKER_JOB_DEADLINE - 30)) -ge $JDL ] || JDL=$((BROKER_JOB_DEADLINE - 30))

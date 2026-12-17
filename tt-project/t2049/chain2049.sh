@@ -18,7 +18,7 @@ REASON="the voice form's weights (ref2va_bf16, 27.9 GB), its cache and the voice
 export FASTH3_BLX04_DUE=$DUE FASTH3_BLX04_TASK=2049 FASTH3_BLX04_REASON="$REASON"
 # What job2049.sh would refuse on the box is refused here first: no broker job is spent on it.
 W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t2049
-for f in /home/smarton/fasth3/data/builds/eead2da1685c/build_Release/lib /home/smarton/fasth3/data/t1104/ref/upscaler.safetensors /home/smarton/fasth3/data/t2029/unset.inc; do
+for f in /home/smarton/fasth3/data/builds/91b739f8f40b/build_Release/lib /home/smarton/fasth3/data/t1104/ref/upscaler.safetensors /home/smarton/fasth3/data/t2029/unset.inc; do
   [ -e $f ] || { echo "chain2049: missing $f, nothing submitted"; exit 3; }
 done
 dirty=$(git -C $W status --porcelain -- models 2>&1) || { echo "chain2049: cannot read the tree $W: $dirty"; exit 4; }
