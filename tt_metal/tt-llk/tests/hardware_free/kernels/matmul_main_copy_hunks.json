@@ -32,10 +32,42 @@
     {
      "original_first_line": "",
      "copy_first_line": "",
-     "original_lines": 83,
+     "original_lines": 86,
      "copy_lines": 0,
-     "sha256": "91205afe7d0e483d",
-     "reason": "the original's hal_lib unpack helpers are not repeated: the copy uses the original's"
+     "sha256": "86ae977b0a727cc4",
+     "reason": "the original's hal_lib unpack helpers and LLK_UNPACK_AUTO_TTSYNC_OFF are not repeated: the copy uses the original's"
+    },
+    {
+     "original_first_line": " * @tparam auto_ttsync: A mode, not a flag (0 is LLK_UNPACK_AUTO_TTSYNC_OFF); reserved, not read by any kernel in this change.",
+     "copy_first_line": "",
+     "original_lines": 2,
+     "copy_lines": 0,
+     "sha256": "72f15fd27d49ad32",
+     "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
+    },
+    {
+     "original_first_line": "template <",
+     "copy_first_line": "template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0>",
+     "original_lines": 7,
+     "copy_lines": 1,
+     "sha256": "b688f83a03975bc7",
+     "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
+    },
+    {
+     "original_first_line": " * @tparam auto_ttsync: A mode, not a flag (0 is LLK_UNPACK_AUTO_TTSYNC_OFF); reserved, not read by any kernel in this change.",
+     "copy_first_line": "",
+     "original_lines": 2,
+     "copy_lines": 0,
+     "sha256": "c21d5c368d32ddd5",
+     "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
+    },
+    {
+     "original_first_line": "template <",
+     "copy_first_line": "template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0>",
+     "original_lines": 10,
+     "copy_lines": 1,
+     "sha256": "a90825e62143029e",
+     "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
     },
     {
      "original_first_line": "",
@@ -100,12 +132,20 @@
      "reason": "the init and execute overloads kept for the experimental/2_0 callers are not copied: the LLKOperand API calls the global versions, not these"
     },
     {
-     "original_first_line": "",
+     "original_first_line": "// Takes the reserved lever parameters, none read; forwards to the init above. auto_ttsync is a mode, not a flag: 0",
      "copy_first_line": "",
-     "original_lines": 0,
-     "copy_lines": 2,
-     "sha256": "950fbc087b266b8c",
-     "reason": "closing of namespace mm_main"
+     "original_lines": 16,
+     "copy_lines": 0,
+     "sha256": "beda38aaa8c80fbc",
+     "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
+    },
+    {
+     "original_first_line": "// Takes the reserved lever parameters, none read; forwards to the call above.",
+     "copy_first_line": "}  // namespace mm_main",
+     "original_lines": 20,
+     "copy_lines": 1,
+     "sha256": "e2f49f3366549db5",
+     "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
     }
    ]
   }
