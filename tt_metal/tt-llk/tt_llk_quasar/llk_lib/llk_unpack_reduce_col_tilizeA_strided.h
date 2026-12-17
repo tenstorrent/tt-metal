@@ -144,6 +144,7 @@ inline void _llk_unpack_reduce_col_tilizeA_strided_init_(
     if (tensor_shape.face_r_dim == FACE_R_DIM || tensor_shape.total_num_faces() == NUM_FACES)
     {
         cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
+        cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
         _llk_unpack_reduce_col_tilizeA_strided_mop_config_(buf_desc_id_0, buf_desc_id_1, full_ct_dim, tensor_shape);
     }
     else

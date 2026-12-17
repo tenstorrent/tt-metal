@@ -60,6 +60,7 @@ from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
     merge_device_mismatch_markers,
     mismatch_report,
 )
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import measure_index_keys
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
     full_indexer_rank,
@@ -330,30 +331,29 @@ MISTRAL4_TRACED_BASELINE_CHUNK_TIMES_S: dict[tuple[int, int, int], list[float]] 
     ],
 }
 MISTRAL4_UNTRACED_BASELINE_CHUNK_TIMES_S: dict[tuple[int, int, int], list[float]] = {
-    # Cut on bh_sc1_high_power (run 45661695707 / job 139385717492, one sample), with the routed expert
-    # overlapped with combine_fabric2d. Host-dispatch bound and flat with depth, so this row catches an
-    # eager-dispatch regression and cannot see MLA.
+    # Mean of per-chunk medians on bh_sc1_high_power (runs 48718004576 and 48934224239).
+    # Host-dispatch bound and flat with depth, so this row catches an eager-dispatch regression.
     (36, 20, 10): [
-        0.229,
-        0.228,
-        0.229,
-        0.229,
-        0.236,
-        0.236,
-        0.230,
-        0.228,
-        0.233,
-        0.232,
-        0.234,
-        0.234,
-        0.233,
-        0.235,
-        0.230,
-        0.229,
-        0.229,
-        0.228,
-        0.229,
-        0.228,
+        0.210,
+        0.210,
+        0.210,
+        0.211,
+        0.212,
+        0.212,
+        0.210,
+        0.210,
+        0.210,
+        0.211,
+        0.212,
+        0.210,
+        0.212,
+        0.212,
+        0.210,
+        0.212,
+        0.212,
+        0.212,
+        0.212,
+        0.209,
     ],
 }
 
@@ -524,7 +524,7 @@ def _record_indexer_k_cache_pcc(
         logger.info("  (no indexer_k golden layers present -- skipping)")
         return
     p = blockcyclic_positions(stripes, chunk_size, seq_len_cache)
-    rope = config.index_head_dim // 2  # [rope | nope]
+    failures = []
     idx_min_pcc = {}
     for i in layers:
         # Compact index cache (GLM-5.3 cross-layer reuse): layer i's slot is its full-indexer rank, not i.
@@ -532,14 +532,22 @@ def _record_indexer_k_cache_pcc(
         dev_cache = unrotate_cache_layer(cache_full[full_indexer_rank(config, i)], p, total_len)[start:]
         dev_cache = rotate_index_keys(config, dev_cache)  # into the golden's natural basis
         g = _load_layer_rows(trace_dir, layout, "dsa", i, f"indexer_k_layer_{i}", start, total_len)
-        pcc_rope, pcc_nope = cache_half_pccs(g, dev_cache, rope, pe_interleave=False)
-        idx_min_pcc[i] = min(pcc_nope, pcc_rope)
-        logger.info(f"  indexer cache layer {i} PCC: nope={pcc_nope:.6f} rope={pcc_rope:.6f}")
+        # Keep the vLLM gate separate from matched CPU gates. This trace includes upstream drift.
+        result = measure_index_keys(
+            g,
+            dev_cache,
+            name=f"vLLM index cache layer {i}",
+            pcc_threshold=INDEXER_K_PCC_THRESHOLD,
+            nrmse_threshold=None,
+        )
+        failures.extend(result.failures)
+        idx_min_pcc[i] = result.pcc
+        logger.info(f"  indexer cache layer {i} min PCC={result.pcc:.6f}, max NRMSE={result.nrmse:.6f}")
         if idx_min_pcc[i] < INDEXER_K_PCC_THRESHOLD:
             logger.warning(f"  indexer-K cache layer {i} PCC {idx_min_pcc[i]:.6f} below {INDEXER_K_PCC_THRESHOLD}")
     idx_min = min(idx_min_pcc.values())
     logger.info(f"Indexer-K cache min PCC across {len(layers)} captured layers: {idx_min:.6f}")
-    assert idx_min >= INDEXER_K_PCC_THRESHOLD, f"Indexer-K cache min PCC {idx_min:.6f} < {INDEXER_K_PCC_THRESHOLD}"
+    assert not failures, failures
 
 
 def _to_tp_stripe_major(bc, sp, tp, local, head_dim, seq_len_cache):
@@ -1662,8 +1670,8 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="fabric2d-8x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-1 ring, TP=4
-        # on the axis-0 line.
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-0 line, TP=4
+        # on the axis-1 ring.
         pytest.param(
             (4, 4),
             torus_x_device_params(
@@ -1672,9 +1680,9 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
             2,
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
         ),
         pytest.param(
             (4, 4),
@@ -1684,9 +1692,9 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
             2,
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -2339,6 +2347,9 @@ def run_chunked_transformer_updated(
         # One copy of the KV cache per iteration, allocated before any capture: a buffer allocated while a trace is
         # live can land on its scratch and be overwritten by the next replay. Compared after the last iteration.
         det_copies = [ttnn.allocate_tensor_on_device(det_storage.spec, mesh_device) for _ in range(num_iters)]
+        # Same for the copy's program: built after capture, its program-cache buffer would be live across replays.
+        if use_trace:
+            ttnn.copy(det_storage, det_copies[0])
 
     # use_trace: capture the chunk forward ONCE, then replay it per chunk. The per-chunk scalars
     # (slot_id / actual_start / actual_end) cannot be host arguments on a captured program, so they move
@@ -3219,8 +3230,8 @@ def test_ds_prefill_transformer_chunked_no_pcc(
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="fabric2d-8x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-1 ring, TP=4 on the
-        # axis-0 line, at the 4x4 stages' 2560-token chunk (640 tokens per chip, as on 8x4). Record-only: the
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-0 line, TP=4 on the
+        # axis-1 ring, at the 4x4 stages' 2560-token chunk (640 tokens per chip, as on 8x4). Record-only: the
         # perf gate's baselines are 8x4's.
         pytest.param(
             (4, 4),
@@ -3230,10 +3241,10 @@ def test_ds_prefill_transformer_chunked_no_pcc(
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
             2,
-            1,
+            0,
             CHUNK // 2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
         ),
         pytest.param(
             (4, 4),
@@ -3243,10 +3254,10 @@ def test_ds_prefill_transformer_chunked_no_pcc(
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
             2,
-            1,
+            0,
             CHUNK // 2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
