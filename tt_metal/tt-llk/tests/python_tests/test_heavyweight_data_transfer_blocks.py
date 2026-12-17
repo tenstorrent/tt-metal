@@ -654,6 +654,18 @@ def test_dest_to_l1_applies_relu_then_packs():
     assert back[:3].tolist() == [0.0, 0.5, 1.0]
 
 
+def test_packing_an_int32_dest_to_uint8_saturates_instead_of_wrapping():
+    """The L1 codec's uint8 cast would keep the low byte, so 1000 would land
+    as 232."""
+    dest = QUASAR.src_to_dest(
+        torch.tensor([1000, -5, 7] + [0] * (TILE - 3), dtype=torch.int32),
+        DataFormat.Int32,
+    )
+    l1 = QUASAR.dest_to_l1(dest, DataFormat.UInt8, DataFormat.Int32)
+    back = QUASAR.unpack_from_l1(l1, DataFormat.UInt8)
+    assert back[:3].tolist() == [255, 0, 7]
+
+
 def test_stochastic_rounding_warns_rather_than_pretending_to_reproduce_it():
     dest = QUASAR.src_to_dest(torch.ones(TILE), DataFormat.Float16_b)
     with pytest.warns(UnmodelledHardwareWarning, match="cannot be reproduced"):
