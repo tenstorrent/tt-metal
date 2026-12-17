@@ -9644,10 +9644,10 @@ open (§4 NWT-3b).
 | DOOR_RD | 8 | H | NTP 266622 queue | |
 | REQ_DOOR_ACC | 6.5 | H | N9 probe P13 (234433) | |
 | REQ_VC_BUF, NOC_LOW, NOC_CREDIT, IL_BUF | 16, 48, 7, 16 | H / S | N10 P16 plateau; ttsim noc_perf.h (RTL-level) | |
-| K_RESP (noc 1, cost1d 2), DOOR_KRESP | 1 / 2 | H / F | N1 P3 (one response at a time); cost1d's K = 2 "fits sq4k / gdn blind doors" (N14) | cost1d::K_RESP = 2 is F (chosen by fit); PLN owns door_kresp |
+| K_RESP (noc 1, cost1d 2), DOOR_KRESP | 1 / 2 | H / F | N1 P3 (one response at a time); cost1d's K = 2 "fits sq4k / gdn blind doors" (N14) | cost1d::K_RESP = 2 is F (chosen by fit); read only by door_kresp (cost1d_kresp.cpp): PLN's closed-form rewrite |
 | REQ_A (noc), REQ_A_CYC (bands) | 5 | F | MEAS_dm s2 run A affine intercept (link sharing in the intercept) | REQ_A (noc): removed (FIT2) with door_share, never called; the tie key's per-request occupancy is door_read_floor less the bytes (D, 0 from 576 B). REQ_A_CYC: replaced (FIT2b): NoC1 weight reads `req_a_rd1` (D), output writes wr_door_cyc |
 | REQ_A_RD, REQ_B | 0.5, 47 | H | MEAS_dm s10.6 | |
-| WR_DOOR_PKT, WR_DOOR_FLIT | 4.22, 1.315 | F (held, WRDOOR=1 only) | least squares over the WRDOOR probe | the per-packet 4.22's cause is open (§2.33 round 16) |
+| WR_DOOR_PKT, WR_DOOR_FLIT | 4.22, 1.315 | F (held, WRDOOR=1 only) | least squares over the WRDOOR probe | the per-packet 4.22's cause is open (§2.33 round 16). FIT2: kept held; the default's byte scaling of N14's 2 KB point is itself A below 2 KB (the probe: -9 % at 1088 B, -24 % at 576 B): the choice between them is DBK2's device check, not a constant to derive |
 | WR_DOOR_CYC (cost2d, the default) | 45.8 per 2 KB | H | N14 one door alone | |
 | C_ISS_FLOOR, C_ROW, c_iss table | 32, 34, per kernel | K (counted) | N1 disassembly + zones | |
 | FENCE_RT_HOPS, fence_cyc | 17 + 12 | D | lat_read's pieces; checked on ORD 285654 | |
@@ -9682,7 +9682,7 @@ open (§4 NWT-3b).
 | MC_2S (1D) | 160 | F | MEAS_dm s10B ratio form | replaced (FIT2): the receiver-port law 0.5 x 256 x min(1, B1 / B0) per 16 KB packet, n >= 2 (H law, D overlap; see FIT2 piece 2) |
 | MC_RX_S (2D) | 0.13 | F | median in-situ ratio (W4 zones) | open: the same NIU-port mechanism (R2D's; takes FIT2's form for MC_2S, §2.49) |
 | MC_COL_A, MC_COL_PKT, MC_COL_RX | 265, 270, 18 | K / H / F | W5, NOC-21, W4d | MC_COL_RX: as MC_RX_S |
-| C1_BCLK, C1_BCLK_8 | 180, 164 B/clk | F | MEAS_dm s5 lumped cap of the column-0 NoC1 readers | open: their busiest link / door at the readers' placement |
+| C1_BCLK, C1_BCLK_8 | 180, 164 B/clk | F | MEAS_dm s5 lumped cap of the column-0 NoC1 readers | open. FIT2 trial (not landed): the readers' busiest NoC1 link at equal reader rates over the 8 NoC1 doors gives 178 / 213 B/clk at 8 / 10 rows (measured 164 / 180), and 4 rows 157: 10 + 18 picks move and the 551 set worsens (stamped mean -0.0080 -> -0.0109): the link bound is not the binding mechanism; the next candidate is the doors' NoC1 response order (one response stream per door, §2.18 N14 K_RESP) |
 | C_BLK_1 / 2 / 4, C_BLK_FB_* | 150 / 330 / 390, 60 / 130 / 75 | K (stamped) | MEAS_cp s4 / s10 | FIT2c: 3 tiles without FASTBLK = C_BLK_2 + pack_sub_cycles(3) - (2) (D, 370); with FASTBLK still the mean of 2 and 4: A (§4 FIT2c-1) |
 | C_NOCW | 100 | H | MEAS_cp s4 direct probe (retagged PRV) | |
 | C_REM_SWITCH | 60 | A | never measured ([NM]) | |
