@@ -57,6 +57,40 @@ class TPStrategy(Enum):
         return self is TPStrategy.TENSOR_SEQUENCE
 
 
+def fuse_sequence_parallel(model: AbstractModuleBase) -> list[str]:
+    """Fuse the sequence collective of ``model``'s sequence-parallel linear layers into their matmul; returns the
+    dotted names of the layers it marked.
+
+    A fused column-parallel layer gathers its sequence-sharded input over fabric while its matmul runs, and a fused
+    row-parallel layer sums its partial outputs and scatters them along the sequence while its matmul runs
+    (``ttml.ops.linear.sharded_input_linear`` / ``sharded_output_linear``), instead of an all-gather before and a
+    reduce-scatter after.
+
+    Only ``ColumnParallelLinear`` and ``RowParallelLinear`` themselves are marked, not layers with a forward of their
+    own such as the LoRA ones, and only across more than one device. A column-parallel layer whose caller gathers its
+    input (``replicate_input=False``) has no collective of its own and is skipped. A marked layer still runs the
+    separate collective where the fused ops cannot run: on an axis of more than 2 devices that is not a ring, or with
+    rows or features that are not whole tiles per device.
+
+    Call it after ``ttml.fsdp.fully_shard``: a weight FSDP leaves sharded in the forward (``fused_linear``) is
+    gathered inside the matmul instead, and one matmul cannot gather both operands.
+    """
+    from ttml.modules.linear import ColumnParallelLinear, RowParallelLinear
+
+    fused = []
+    for name, layer in model.named_modules():
+        if (
+            type(layer) in (ColumnParallelLinear, RowParallelLinear)
+            and layer.sequence_parallel
+            and ttml.mesh().shape[layer.cluster_axis] > 1
+            and getattr(layer, "replicate_input", True)
+            and not getattr(layer.weight, "_fsdp_fused_forward", False)
+        ):
+            layer.fused_sequence_parallel = True
+            fused.append(name)
+    return fused
+
+
 def mark_partial(target: Parameter | AbstractModuleBase, axis_name: str) -> None:
     """Mark a parameter, or every parameter of a module, as having a partial gradient across mesh axis ``axis_name``.
 
