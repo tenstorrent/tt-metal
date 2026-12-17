@@ -547,5 +547,89 @@ void kernel_main() {
     EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
+TEST_F(LLKOperandInterop, L1TensorOperandAtATileOffsetCompiles) {
+    // A compute kernel in LLK debug mode makes an LLK operand that starts a number of tiles into a
+    // LocalTensorAccessor's region.
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+    spec.kernels[1].advanced_options.llk_debug_mode = LLKDebugMode::ENABLE;
+    spec.tensor_parameters = {MakeShardedTensorParameter("a", tt::tt_metal::Shape{1, 1, 64, 32}, {64, 32}, 1)};
+    BindTensorParameterToKernel(spec.kernels[1], "a", "a");
+    spec.kernels[1].source = KernelSpec::SourceCode{R"(
+#include "api/llk_operand_from_tokens.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> a(tensor::a);
+    using AOp = LLKOperandFrom<tensor::a>;
+    (void)a.operand<AOp>(TileOffset{1});
+}
+)"};
+
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
+}
+
+TEST_F(LLKOperandInterop, OperandAtABracedOffsetFailsToCompile) {
+    // operand() takes a TileOffset spelled out at the call site: a bare braced offset does not compile.
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+    spec.tensor_parameters = {MakeShardedTensorParameter("a", tt::tt_metal::Shape{1, 1, 64, 32}, {64, 32}, 1)};
+    BindTensorParameterToKernel(spec.kernels[1], "a", "a");
+    spec.kernels[1].source = KernelSpec::SourceCode{R"(
+#include "api/llk_operand_from_tokens.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> a(tensor::a);
+    using AOp = LLKOperandFrom<tensor::a>;
+    (void)a.operand<AOp>({1});
+}
+)"};
+
+    EXPECT_ANY_THROW(Program(*mesh_device_, spec));
+}
+
+TEST_F(LLKOperandInterop, OperandAtAnEmptyBracedOffsetFailsToCompile) {
+    // operand() takes a TileOffset spelled out at the call site: an empty braced offset does not compile.
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+    spec.tensor_parameters = {MakeShardedTensorParameter("a", tt::tt_metal::Shape{1, 1, 64, 32}, {64, 32}, 1)};
+    BindTensorParameterToKernel(spec.kernels[1], "a", "a");
+    spec.kernels[1].source = KernelSpec::SourceCode{R"(
+#include "api/llk_operand_from_tokens.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> a(tensor::a);
+    using AOp = LLKOperandFrom<tensor::a>;
+    (void)a.operand<AOp>({});
+}
+)"};
+
+    EXPECT_ANY_THROW(Program(*mesh_device_, spec));
+}
+
+TEST_F(LLKOperandInterop, ScratchpadOperandAtATileOffsetCompiles) {
+    // A compute kernel in LLK debug mode makes an LLK operand that starts a number of tiles into a Scratchpad.
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+    spec.kernels[1].advanced_options.llk_debug_mode = LLKDebugMode::ENABLE;
+    spec.kernels[1].source = KernelSpec::SourceCode{R"(
+#include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+void kernel_main() {
+    Scratchpad<uint32_t> pad(scratch::pad);
+    using PadOp = LLKOperandFrom<scratch::pad>;
+    (void)pad.operand<PadOp>(TileOffset{1});
+}
+)"};
+    spec.scratchpads = {ScratchpadSpec{
+        .unique_id = ScratchpadSpecName{"pad"},
+        .size_per_node = 2 * 2048,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    }};
+    spec.kernels[1].scratchpad_bindings.push_back(
+        KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
+
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::experimental
