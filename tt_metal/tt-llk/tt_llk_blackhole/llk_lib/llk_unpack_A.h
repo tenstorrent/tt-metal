@@ -81,6 +81,61 @@ inline constexpr std::uint32_t srca_set_z_1_dest_z_2 =
 
 } // namespace hal_lib::unpack_A
 
+namespace llk_unpack_a_detail
+{
+// _llk_unpack_A_block_ replays this per tile body from one context acquire; it adds the tile stride (SCRATCH_SEC0) to the
+// base address register of its context (half 0 is context 0, half 1 context 1).
+constexpr std::uint32_t block_replay_half_len(const std::uint32_t num_faces)
+{
+    return 2 + 2 * num_faces;
+}
+
+// The replay record takes start and length as immediates: one instantiation per context and legal face count.
+template <bool context1, std::uint32_t num_faces>
+inline void load_block_replay_half()
+{
+    static_assert(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    constexpr hal::replay::BufferRange half {context1 ? block_replay_half_len(num_faces) : 0 /*start*/, block_replay_half_len(num_faces)};
+    hal::replay::record<half>(
+        []
+        {
+            namespace cfg = hal::cfg;
+            namespace adc = hal::counters::adc;
+            if constexpr (context1)
+            {
+                cfg::add_scratch<cfg::Thcon[cfg::Reg3].Base_cntx1_address, cfg::Sec::S0, cfg::ScratchSec::Thread>();
+            }
+            else
+            {
+                cfg::add_scratch<cfg::Thcon[cfg::Reg3].Base_address, cfg::Sec::S0, cfg::ScratchSec::Thread>();
+            }
+            // Also the one instruction between the config write and the UNPACR that consumes it
+            adc::set<adc::AddrCounter {.channel0 = {.z = 0}}.for_clients<adc::Client::Unpacker0>()>();
+            constexpr hal::Operation unpack_face =
+                hal_lib::unpack_A::unpack(hal::unpack::Engine::Unpacker0, 1 /*ch0_z*/, 0 /*ch1_z*/, hal::unpack::SrcHandoff::FlipAndSetDataValid);
+            for (std::uint32_t face = 0; face < num_faces; ++face)
+            {
+                hal::run(unpack_face);
+                hal::run(hal_lib::unpack_A::unpack_srcb_set_dvalid);
+            }
+        });
+}
+
+template <std::uint32_t num_faces>
+inline void load_block_replay(const std::uint32_t context)
+{
+    if (context == 0)
+    {
+        load_block_replay_half<false, num_faces>();
+    }
+    else
+    {
+        load_block_replay_half<true, num_faces>();
+    }
+}
+
+} // namespace llk_unpack_a_detail
+
 /**
  * @brief Whether @ref _llk_unpack_A_ programs the operand's L1 address into unpacker A (SEC0).
  *
@@ -313,6 +368,9 @@ inline void _llk_unpack_A_mop_config_(
  * @tparam acc_to_dest: Accumulate the operand into the dest register rather than overwriting it.
  * @tparam binary_reuse_dest: Reuse dest as a source operand, values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
  * @tparam unpack_to_dest: Unpack directly into the dest register (32-bit datums).
+ * @tparam clear_block_record: Record that the replay buffer holds no block body, so the next @ref _llk_unpack_A_block_ call records its own
+ *         (true, the default). false leaves the record as it is: pass it only when nothing else has changed the replay buffer since the
+ *         last block call.
  * @param transpose_of_faces: Nonzero to reorder (transpose) faces during the unpack.
  * @param within_face_16x16_transpose: Nonzero to enable the 16x16 within-face transpose (haloize mode).
  * @param tensor_shape: Tensor shape describing tile dimensions (face_r_dim, face_c_dim, num_faces_r_dim, num_faces_c_dim).
@@ -334,7 +392,8 @@ template <
     BroadcastType BType                          = BroadcastType::NONE,
     bool acc_to_dest                             = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool unpack_to_dest                          = false>
+    bool unpack_to_dest                          = false,
+    bool clear_block_record                      = true>
 inline void _llk_unpack_A_init_(
     const std::uint32_t transpose_of_faces          = 0,
     const std::uint32_t within_face_16x16_transpose = 0,
@@ -406,6 +465,13 @@ inline void _llk_unpack_A_init_(
 
     _llk_unpack_A_mop_config_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(
         transpose_of_faces > 0, tensor_shape, unpack_src_format, unpack_dst_format);
+
+    // The replay buffer holds no block body after an init: _llk_unpack_A_block_ records its own at the first call of each context.
+    if constexpr (clear_block_record)
+    {
+        block_replay_body() = BlockReplayBody::None;
+        LLK_UNPACK_REPLAY_OWN();
+    }
 }
 
 /**
@@ -438,6 +504,7 @@ inline void _llk_unpack_A_uninit_()
  * @note The tilize init writes the srcA Z stride of its dst format and its uninit restores the canonical stride of the dst format it is given.
  * @note With z_stride_per_tile false the operand's configure or srcA reconfig must have run and nothing since may have left the srcA Z stride
  *       non canonical (writers: the unpack A configure, the unpack common srcA reconfig, and the fast tilize, which restores it).
+ * @tparam math_risc_ack: The math thread takes its MATH_DONE post back itself (main's handshake); wait on UNPACK_TO_DEST instead.
  * @param address: L1 address of the source tile.
  * @param unpack_src_format: Source data format of the operand in L1.
  * @param unpack_dst_format: Destination data format the operand is converted to.
@@ -454,7 +521,8 @@ template <
     bool acc_to_dest                             = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
     bool unpack_to_dest                          = false,
-    bool z_stride_per_tile                       = false>
+    bool z_stride_per_tile                       = false,
+    bool math_risc_ack                           = false>
 inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpack_src_format = 0, const std::uint32_t unpack_dst_format = 0)
 {
     namespace hcfg = hal::cfg;
@@ -495,7 +563,14 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
             {
                 hal_lib::set_dst_write_addr_keep_z(unp_cfg_context);
             }
-            hal_lib::wait_for_dest_available();
+            if constexpr (math_risc_ack)
+            {
+                hal_lib::wait_for_dest_available_unpack_to_dest_max();
+            }
+            else
+            {
+                hal_lib::wait_for_dest_available();
+            }
         }
     }
 
@@ -536,4 +611,157 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
 
     // Switch unpacker config context
     hal_lib::switch_config_context_branched(unp_cfg_context);
+}
+
+/**
+ * @brief Unpack num_tiles tiles of operand A from L1: the block form of @ref _llk_unpack_A_.
+ * @note On unpack to dest each tile takes its own DEST handshake, as @ref _llk_unpack_A_ does; the math thread's
+ *       @ref _llk_math_eltwise_unary_datacopy_block_ loops per tile too.
+ * @note The init is @ref _llk_unpack_A_init_ with the same template args and transpose_of_faces 0.
+ * @tparam tiles_back_to_back: The caller's tiles are uncompressed and tile_stride_16B is their size, so the unpacker's Z counter walks
+ *         from one tile into the next with no address write per tile (not for unpack to dest).
+ * @tparam math_risc_ack: The handshake of the per-tile unpack to dest loop, the math thread's u2d_math_risc_ack.
+ * @param address: L1 address (16-byte words) of the first tile.
+ * @param num_tiles: Number of tiles, at least one.
+ * @param tile_stride_16B: Distance between the tiles in 16-byte words (the CB page size).
+ * @param unpack_src_format: Source data format of the operand in L1.
+ * @param unpack_dst_format: Destination data format the operand is converted to.
+ * @param num_faces: Faces per tile, 1, 2 or 4.
+ * @param face_r_dim: Rows per face, FACE_R_DIM.
+ */
+template <
+    BroadcastType BType                          = BroadcastType::NONE,
+    bool acc_to_dest                             = false,
+    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
+    bool unpack_to_dest                          = false,
+    bool tiles_back_to_back                      = false,
+    bool math_risc_ack                           = false>
+inline void _llk_unpack_A_block_(
+    const std::uint32_t address,
+    const std::uint32_t num_tiles,
+    const std::uint32_t tile_stride_16B,
+    const std::uint32_t unpack_src_format = 0,
+    const std::uint32_t unpack_dst_format = 0,
+    const std::uint32_t num_faces         = 4,
+    const std::uint32_t face_r_dim        = FACE_R_DIM)
+{
+    static_assert(
+        BType == BroadcastType::NONE && !acc_to_dest && binary_reuse_dest == EltwiseBinaryReuseDestType::NONE,
+        "_llk_unpack_A_block_ supports the plain SrcA datacopy path only");
+    LLK_ASSERT(num_tiles > 0, "A block has at least one tile");
+    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    // The replay body clears no SrcA rows (the per tile MOP does for face_r_dim < FACE_R_DIM), and the math thread's block call takes no face_r_dim
+    LLK_ASSERT(face_r_dim == FACE_R_DIM, "_llk_unpack_A_block_ takes full 16-row faces; a partial-face tile goes through _llk_unpack_A_ per tile");
+    LLK_ASSERT(is_valid_L1_address(address), "L1 address must be in valid L1 memory region");
+    LLK_ASSERT(is_valid_L1_address(address + (num_tiles - 1) * tile_stride_16B), "L1 address of the last tile must be in valid L1 memory region");
+
+    if (should_unpack_to_dest(unpack_to_dest, unpack_src_format, unpack_dst_format))
+    {
+        for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+        {
+            _llk_unpack_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest, false /*z_stride_per_tile*/, math_risc_ack>(
+                address + tile * tile_stride_16B, unpack_src_format, unpack_dst_format);
+        }
+        return;
+    }
+
+    namespace hcfg = hal::cfg;
+    namespace sync = hal::sync;
+    namespace adc  = hal::counters::adc;
+    // Z/W counters of both unpackers
+    constexpr adc::AddrCounter clear_zw =
+        adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>();
+
+    if constexpr (tiles_back_to_back)
+    {
+        LLK_ASSERT(
+            !IS_BFP_FORMAT(unpack_src_format) && tile_stride_16B == num_faces * face_r_dim * datum_size_in_bytes(unpack_src_format),
+            "Back to back tiles are uncompressed and tile_stride_16B apart");
+        std::uint32_t contexts_in_use = sync::semaphore::read<hal_lib::UNPACK_SYNC_SEM>();
+        adc::set<clear_zw>();
+        const hcfg::StateBank bank  = hcfg::state_bank();
+        const std::uint32_t context = unp_cfg_context;
+        while (contexts_in_use >= 2)
+        {
+            contexts_in_use = sync::semaphore::read<hal_lib::UNPACK_SYNC_SEM>();
+        }
+        bank.write_indexed<hcfg::Sec::S0, hcfg::Unpacker[0].Cntx[0].Base, hcfg::Unpacker[0].Cntx[1].Base>(context, address);
+        sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
+        sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();
+#pragma GCC unroll 0
+        for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+        {
+            hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+        }
+        sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
+        hal_lib::switch_config_context_from(context);
+        return;
+    }
+
+    // Tile stride into SCRATCH_SEC0 from the instruction stream, so the write is ordered behind the CFGSHIFTMASKs of an earlier block
+    hal::scalar::set(hal::gpr<p_gpr_unpack::TMP0>(), tile_stride_16B);
+    sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
+    hcfg::write<hcfg::Access::TensixCfgUnit, hcfg::Scratch::val, hcfg::Sec::S0, hcfg::GprTransferSize::Bits32, hcfg::WrcfgCompletion::Deferred>(
+        hal::gpr<p_gpr_unpack::TMP0>());
+
+    std::uint32_t contexts_in_use = sync::semaphore::read<hal_lib::UNPACK_SYNC_SEM>();
+    adc::set<clear_zw>();
+    const hcfg::StateBank bank  = hcfg::state_bank();
+    const std::uint32_t context = unp_cfg_context;
+
+    // Each context replays its own half: record it at the first block call per context after an init.
+    const std::uint8_t record = static_cast<std::uint8_t>(block_replay_body());
+    // Another load_replay_buf (an init that does not clear the record, another op's init) since the record was made: its body is gone
+    LLK_ASSERT(
+        record == static_cast<std::uint8_t>(BlockReplayBody::None) || !LLK_UNPACK_REPLAY_FOREIGN(),
+        "The replay buffer was overwritten since the last block record: call _llk_unpack_A_init_ with clear_block_record before _llk_unpack_A_block_");
+    if (__builtin_expect(record != num_faces, 0))
+    {
+        const std::uint8_t this_half = static_cast<std::uint8_t>(BLOCK_REPLAY_HALF_0 << context);
+        if (record != (num_faces | this_half))
+        {
+            switch (num_faces)
+            {
+                case 1:
+                    llk_unpack_a_detail::load_block_replay<1>(context);
+                    break;
+                case 2:
+                    llk_unpack_a_detail::load_block_replay<2>(context);
+                    break;
+                default:
+                    llk_unpack_a_detail::load_block_replay<4>(context);
+                    break;
+            }
+            const bool other_half_held = record == (num_faces | (this_half ^ (BLOCK_REPLAY_HALF_0 | BLOCK_REPLAY_HALF_1)));
+            block_replay_body()        = static_cast<BlockReplayBody>(other_half_held ? num_faces : (num_faces | this_half));
+            LLK_UNPACK_REPLAY_OWN();
+        }
+    }
+
+    while (contexts_in_use >= 2)
+    {
+        contexts_in_use = sync::semaphore::read<hal_lib::UNPACK_SYNC_SEM>();
+    }
+
+    // The body adds the stride before every tile, the first one included
+    bank.write_indexed<hcfg::Sec::S0, hcfg::Unpacker[0].Cntx[0].Base, hcfg::Unpacker[0].Cntx[1].Base>(context, address - tile_stride_16B);
+
+    // Trisc::SEMPOST for context acquire
+    sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
+
+    // Hold the body's config write and its UNPACRs until the base address store from the RISC has landed
+    sync::wait::stall<sync::StallTarget::Unpack | sync::StallTarget::Config, sync::StallCondition::RiscvAccessProcessed>();
+
+    const std::uint32_t half_len = llk_unpack_a_detail::block_replay_half_len(num_faces);
+    const std::uint32_t start    = (context == 0) ? 0 : half_len;
+    for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
+    {
+        hal::replay::run(hal::replay::BufferRange {start, half_len});
+    }
+
+    // T6::SEMGET for context release
+    sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
+
+    // Switch unpacker config context
+    hal_lib::switch_config_context_from(context);
 }

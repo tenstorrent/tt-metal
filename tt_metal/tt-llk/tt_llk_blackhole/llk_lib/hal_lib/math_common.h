@@ -70,8 +70,7 @@ inline void set_disable_implied_srca_fmt()
     cfg::write<cfg::Access::TensixCfgUnit, cfg::DisableImpliedFmt[cfg::SrcA], cfg::Sec::S0, V>();
 }
 
-// UNPACK_TO_DEST_SEM, shared with the unpack thread, is in hal_lib/semaphores.h.
-inline constexpr sync::Semaphore MATH_DONE_SEM = sync::Semaphore::S7;
+// UNPACK_TO_DEST_SEM and MATH_DONE_SEM, shared with the unpack thread, are in hal_lib/semaphores.h.
 
 // MOVD2B writes SrcB, so it is outside the Src auto-wait.
 inline void srcb_bank_wait()
@@ -79,7 +78,21 @@ inline void srcb_bank_wait()
     sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::MathIdle | sync::StallCondition::SrcBValid>();
 }
 
+// Publish the DEST slot of the next unpack-to-dest tile: the post leaves this thread's stream once every earlier math and SFPU
+// instruction has completed, and the unpack thread waits for it before the MOP that writes DEST (wait_for_dest_available).
+// The RISC waits for the post to land (thread_idle); in sharded fp32 groupnorm with gamma and beta that wait is faster than none.
 inline void math_unpack_to_dest_math_ready()
+{
+    // t6_semaphore_wait_on_max<STALL_SYNC>(MATH_DONE)
+    sync::wait::semaphore<sync::StallTarget::Sync, sync::SemaphoreCondition::WhileMaximum, MATH_DONE_SEM>();
+    // t6_semaphore_post<MATH | WAIT_SFPU>(MATH_DONE)
+    sync::wait::stall<sync::StallTarget::Sync, sync::StallCondition::MathIdle | sync::StallCondition::SfpuIdle>();
+    sync::semaphore::post<MATH_DONE_SEM>();
+    sync::wait::thread_idle();
+}
+
+// Pairs with wait_for_dest_available_unpack_to_dest_max: the RISC waits for its own MATH_DONE post to land and takes it back.
+inline void math_unpack_to_dest_math_ready_risc_ack()
 {
     // t6_semaphore_wait_on_max<STALL_SYNC>(MATH_DONE)
     sync::wait::semaphore<sync::StallTarget::Sync, sync::SemaphoreCondition::WhileMaximum, MATH_DONE_SEM>();

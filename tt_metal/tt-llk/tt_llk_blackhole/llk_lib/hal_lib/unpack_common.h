@@ -104,6 +104,23 @@ inline void switch_config_context(std::uint32_t &unp_cfg_context)
     }
 }
 
+// switch_config_context from the caller's copy of the context, so the global is not reloaded after the volatile stores.
+inline void switch_config_context_from(const std::uint32_t context_used)
+{
+    namespace cfg   = hal::cfg;
+    unp_cfg_context = 1 - context_used;
+    if (context_used == 0)
+    {
+        cfg::write<cfg::Access::TensixCfgUnit>(
+            cfg::set<cfg::UnpackMiscCfg::CfgContextOffset_0, cfg::Sec::S0, 1>(), cfg::set<cfg::UnpackMiscCfg::CfgContextOffset_1, cfg::Sec::S0, 1>());
+    }
+    else
+    {
+        cfg::write<cfg::Access::TensixCfgUnit>(
+            cfg::set<cfg::UnpackMiscCfg::CfgContextOffset_0, cfg::Sec::S0, 0>(), cfg::set<cfg::UnpackMiscCfg::CfgContextOffset_1, cfg::Sec::S0, 0>());
+    }
+}
+
 inline void reset_config_context()
 {
     namespace cfg = hal::cfg;
@@ -319,8 +336,19 @@ inline void set_unpacker_x_end()
     }
 }
 
-// Wait (on the unpacker) until math has freed dest for an unpack-to-dest tile.
+// Wait for the math thread's post for this tile and consume it: the unpack stall holds the MOP's UNPACRs, the sync stall the SEMGET.
 inline void wait_for_dest_available()
+{
+    // TTI_SEMWAIT(STALL_SYNC | STALL_UNPACK, MATH_DONE, STALL_ON_ZERO)
+    hal::sync::wait::semaphore<
+        hal::sync::StallTarget::Sync | hal::sync::StallTarget::Unpack,
+        hal::sync::SemaphoreCondition::WhileZero,
+        MATH_DONE_SEM>();
+    hal::sync::semaphore::get<MATH_DONE_SEM>();
+}
+
+// Pairs with math_unpack_to_dest_math_ready_risc_ack, where the math thread takes MATH_DONE back itself.
+inline void wait_for_dest_available_unpack_to_dest_max()
 {
     // t6_semaphore_wait_on_max<p_stall::STALL_UNPACK>(semaphore::UNPACK_TO_DEST)
     hal::sync::wait::semaphore<hal::sync::StallTarget::Unpack, hal::sync::SemaphoreCondition::WhileMaximum, UNPACK_TO_DEST_SEM>();

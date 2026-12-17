@@ -687,6 +687,20 @@ enum ExecBool : bool
 #define LLK_PACK_REPLAY_WRITTEN() ((void)0)
 #endif
 
+// Set while the replay buffer may hold something other than the unpack A block body that block_replay_body() records: every
+// load_replay_buf on the unpack thread sets it, the block call's own record and the A init that clears the record reset it.
+// Same test build only (LLK_PACK_REPLAY_TRACK); production kernels keep empty hooks and LLK_UNPACK_REPLAY_FOREIGN() is false.
+#if defined(LLK_PACK_REPLAY_TRACK) && (defined(TRISC_UNPACK) || defined(LLK_TRISC_UNPACK))
+[[maybe_unused]] static bool unpack_replay_foreign = false;
+#define LLK_UNPACK_REPLAY_WRITTEN() (::ckernel::unpack_replay_foreign = true)
+#define LLK_UNPACK_REPLAY_OWN()     (::ckernel::unpack_replay_foreign = false)
+#define LLK_UNPACK_REPLAY_FOREIGN() (::ckernel::unpack_replay_foreign)
+#else
+#define LLK_UNPACK_REPLAY_WRITTEN() ((void)0)
+#define LLK_UNPACK_REPLAY_OWN()     ((void)0)
+#define LLK_UNPACK_REPLAY_FOREIGN() false
+#endif
+
 template <ExecBool Exec = NoExec, typename Callable, typename... Args>
 [[gnu::always_inline, gnu::flatten]] inline void load_replay_buf(std::uint32_t start, std::uint32_t len, Callable &&callable, Args &&...args)
 {
@@ -698,6 +712,7 @@ template <ExecBool Exec = NoExec, typename Callable, typename... Args>
 
     // Issue instruction to load replay buffer
     LLK_PACK_REPLAY_WRITTEN();
+    LLK_UNPACK_REPLAY_WRITTEN();
     TT_REPLAY(start, len, Exec, 1);
 
     // Send in the user's desired instructions

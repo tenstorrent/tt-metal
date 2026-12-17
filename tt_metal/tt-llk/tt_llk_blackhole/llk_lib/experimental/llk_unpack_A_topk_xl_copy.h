@@ -101,7 +101,7 @@ inline void _llk_unpack_topk_xl_copy_(
             hal::unpack::Unpacker1.clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
         }
         hal_lib::set_dst_write_addr(unp_cfg_context, unpack_dst_format);
-        hal_lib::wait_for_dest_available();
+        hal_lib::wait_for_dest_available_unpack_to_dest_max();
     }
 
     sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();

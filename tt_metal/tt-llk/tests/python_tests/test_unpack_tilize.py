@@ -4,6 +4,7 @@ import math
 
 import pytest
 import torch
+from conftest import skip_for_wormhole
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.data_format_inference import effective_dest_acc
 from helpers.format_config import DataFormat, InputOutputFormat
@@ -25,6 +26,7 @@ from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
+    DATACOPY_FLAG,
     LOOP_FACTOR,
     NUM_BLOCKS,
     NUM_FACES,
@@ -278,6 +280,55 @@ def test_unpack_tilize_int8(
     )
 
 
+# _llk_unpack_tilize_main_, the tilize unpack of production, with the math thread taking its MATH_DONE post back itself: Float32 and Int32
+# tilize into DEST under that handshake
+@skip_for_wormhole
+@parametrize(
+    formats=input_output_formats([DataFormat.Float32, DataFormat.Int32], same=True),
+    dest_acc=[DestAccumulation.Yes],
+    tile_dimensions=[[32, 32], [16, 32]],
+)
+def test_unpack_tilize_main(
+    formats,
+    dest_acc,
+    tile_dimensions,
+):
+    unpack_tilize(
+        formats,
+        unpack_to_dest=True,
+        validate_lossless=formats.input_format == DataFormat.Float32,
+        dest_acc=dest_acc,
+        tile_dimensions=tile_dimensions,
+        tilize_main=True,
+    )
+
+
+# _llk_unpack_tilize_main_ on narrow (32x16) tiles: Float16_b through SrcA, Float32 and Int32 into DEST under the production handshake
+@skip_for_wormhole
+@parametrize(
+    formats=input_output_formats(
+        [DataFormat.Float16_b, DataFormat.Float32, DataFormat.Int32], same=True
+    ),
+    dest_acc=lambda formats: (
+        [DestAccumulation.No]
+        if formats.input_format == DataFormat.Float16_b
+        else [DestAccumulation.Yes]
+    ),
+)
+def test_unpack_tilize_main_narrow(
+    formats,
+    dest_acc,
+):
+    unpack_tilize(
+        formats,
+        unpack_to_dest=formats.input_format != DataFormat.Float16_b,
+        validate_lossless=formats.input_format == DataFormat.Float32,
+        dest_acc=dest_acc,
+        tile_dimensions=[32, 16],
+        tilize_main=True,
+    )
+
+
 @pytest.mark.parametrize(
     "formats",
     input_output_formats([DataFormat.Float16_b, DataFormat.Float32]),
@@ -299,6 +350,7 @@ def unpack_tilize(
     perf_report=None,
     run_types=None,
     loop_factor=1,
+    tilize_main=False,
 ):
     input_dimensions = input_dimensions or [64, 64]
     # 32x32 is four faces; 16x32 and 8x32 are two. num_faces and face_r_dim follow the tile shape.
@@ -309,7 +361,9 @@ def unpack_tilize(
     # and the result keeps 32x32 tile slots. A tiny tile (face_r_dim < 16) is dense, as the
     # tiny-tile tilize call sites use it: input_dimensions counts 32-row tile rows and each one
     # becomes a single tile row of tile_dimensions[0] rows.
-    dense_tiles = face_r_dim < MAX_FACE_R_DIM
+    # A narrow tile (32x16, one column of two 16-row faces) is dense as well.
+    narrow_tile = face_r_dim == MAX_FACE_R_DIM and num_faces_c_dim == 1
+    dense_tiles = face_r_dim < MAX_FACE_R_DIM or narrow_tile
     if dense_tiles:
         input_dimensions = [
             input_dimensions[0] // TILE_DIMENSIONS[0] * tile_dimensions[0],
@@ -353,6 +407,8 @@ def unpack_tilize(
         "formats": formats,
         "templates": [
             LOOP_FACTOR(loop_factor),
+            *([DATACOPY_FLAG("UNPACK_TILIZE_MAIN")] if tilize_main else []),
+            *([DATACOPY_FLAG("UNPACK_TILIZE_NARROW")] if narrow_tile else []),
             NUM_FACES(num_faces),
             # The kernel tilizes through UNPACK_A into Dest with 16-row faces.
             DATA_COPY_TYPE(DataCopyType.A2D),
@@ -381,6 +437,7 @@ def unpack_tilize(
             tile_count_A=tile_cnt_A,
             tile_count_B=tile_cnt_B,
             tile_count_res=tile_cnt_A,
+            **({"write_full_tiles": True} if narrow_tile else {}),
             **(
                 {
                     "num_faces": num_faces,

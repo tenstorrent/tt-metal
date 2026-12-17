@@ -534,7 +534,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_eltwise_unary_datacopy": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -564,6 +564,7 @@ PERF_TEST_SCHEMAS = {
             "reinit_per_tile",
             "tile_cnt",
             "tilize",
+            "unpack_block",
             "unpack_to_dest",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
@@ -573,6 +574,7 @@ PERF_TEST_SCHEMAS = {
         "column_defaults": {
             "dest_sync": "DestSync.Half",
             "reinit_per_tile": False,
+            "unpack_block": False,
         },
     },
     "perf_eltwise_unary_datacopy_custom": {

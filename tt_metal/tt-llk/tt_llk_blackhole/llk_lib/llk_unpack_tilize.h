@@ -334,7 +334,9 @@ inline void _llk_unpack_tilize_init_(
  * @param narrow_tile: Whether the tile is narrow (32x16: one column of two 16x16 faces). Not supported on the 8-bit path.
  * @note Call @ref _llk_unpack_tilize_init_ before this function, and
  *       @ref _llk_unpack_tilize_uninit_ after it to restore modified state.
+ * @tparam math_risc_ack: The math thread takes its MATH_DONE post back itself (the RISC-acknowledged handshake); the unpack waits on UNPACK_TO_DEST.
  */
+template <bool math_risc_ack = false>
 inline void _llk_unpack_tilize_(
     const std::uint32_t base_address,
     const std::uint32_t tile_index,
@@ -477,7 +479,14 @@ inline void _llk_unpack_tilize_(
         {
             // Unpack to dest
             hal_lib::set_dst_write_addr(unp_cfg_context, unpack_src_format);
-            hal_lib::wait_for_dest_available();
+            if constexpr (math_risc_ack)
+            {
+                hal_lib::wait_for_dest_available_unpack_to_dest_max();
+            }
+            else
+            {
+                hal_lib::wait_for_dest_available();
+            }
         }
 
         // Stall unpacker until pending CFG writes from Trisc have completed
@@ -533,6 +542,24 @@ inline void _llk_unpack_tilize_(
         // Switch unpacker config context
         hal_lib::switch_config_context_branched(unp_cfg_context);
     }
+}
+
+/**
+ * @brief @ref _llk_unpack_tilize_ with the RISC-acknowledged unpack to dest handshake (the math thread takes its MATH_DONE post back itself).
+ *
+ * The tilize unpack of the compute API in a kernel on that handshake (LLK_U2D_MAIN_HANDSHAKE). It has the arguments and the body of
+ * @ref _llk_unpack_tilize_; only the unpack-to-dest wait differs from the default instantiation.
+ */
+inline void _llk_unpack_tilize_main_(
+    const std::uint32_t base_address,
+    const std::uint32_t tile_index,
+    std::uint32_t unpack_src_format = 0,
+    std::uint32_t unpack_dst_format = 0,
+    const std::uint32_t face_r_dim  = FACE_R_DIM,
+    const std::uint32_t num_faces   = 4,
+    const bool narrow_tile          = false)
+{
+    _llk_unpack_tilize_<true /* math_risc_ack */>(base_address, tile_index, unpack_src_format, unpack_dst_format, face_r_dim, num_faces, narrow_tile);
 }
 
 /**

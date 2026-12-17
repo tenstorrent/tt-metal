@@ -634,12 +634,28 @@ inline void _perf_math_unpack_to_dest_handshakes(
 // MATH_ISOLATE unpack stand-in for unpack to dest with 32-bit input: the unpack thread's half of the per-tile handshake, without
 // reading L1 or touching the unpacker config. Takes math's Dest index from the mailbox, waits for the Dest slot, then posts
 // UNPACK_TO_DEST to release the tile; the datacopy's math_unpack_to_dest_math_ready / math_unpack_to_dest_tile_ready pair blocks on it.
+// math_risc_ack (Blackhole) is the handshake of the real math thread: false waits for the math thread's MATH_DONE post and takes it (the
+// default pair of _llk_unpack_A_ and of the datacopy), true is main's wait, paired with a math thread that takes its MATH_DONE post back
+// itself (u2d_math_risc_ack, math_unpack_to_dest_math_ready_risc_ack). A stand-in that speaks the other one leaves MATH_DONE posted and
+// the math thread's next post never lands.
+template <bool math_risc_ack = false>
 inline void _perf_unpack_to_dest_handshakes(const std::uint32_t tiles = 1)
 {
     for (std::uint32_t tile = 0; tile < tiles; ++tile)
     {
         (void)ckernel::mailbox_read(ckernel::ThreadId::MathThreadId);
+#if defined(ARCH_BLACKHOLE)
+        if constexpr (math_risc_ack)
+        {
+            ckernel::unpacker::wait_for_dest_available_unpack_to_dest_max();
+        }
+        else
+        {
+            ckernel::unpacker::wait_for_dest_available();
+        }
+#else
         ckernel::unpacker::wait_for_dest_available();
+#endif
         ckernel::t6_semaphore_post<ckernel::p_stall::UNPACK0>(ckernel::semaphore::UNPACK_TO_DEST);
     }
 }
