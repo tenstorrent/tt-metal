@@ -2143,3 +2143,40 @@
   team: ttnn
   budget_type: demo
   sp_config: sc1
+
+
+# Scratch branch only. Sample the existing mHC invocation without timing gates. Never merge.
+- name: "(DeepSeek-V4.1-Flash) mHC accuracy, determinism and perf sampling, 5 processes"
+  fabric_profile: torus_xy
+  cmd: |
+    export LOGURU_LEVEL=INFO
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      set -eo pipefail
+      export OMP_NUM_THREADS=$(nproc)
+      unset DSV41_GATE_MHC
+      T=models/demos/deepseek_v3_d_p/tests
+      for sample in 1 2 3 4 5; do
+        echo "mHC sample $sample of 5"
+        timeout -k 30s 5m env OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 HF_HUB_OFFLINE=1 \
+          python3 -m pytest -vvv --tb=short \
+          "$T/pcc/test_mhc.py::test_hc_pre[C256-s1.0-T32]" \
+          "$T/pcc/test_mhc.py::test_v41_pre_handoff" \
+          "$T/pcc/test_mhc.py::test_v41_checkpoint_handoff" \
+          "$T/v4/test_mhc_measure.py::test_mhc_is_deterministic" \
+          "$T/v4/test_mhc_measure.py::test_mhc_performance" 2>&1 | tee /tmp/dsv41_mhc_sample.out
+        grep -qE "(^|[^0-9])5 passed" /tmp/dsv41_mhc_sample.out || { echo "::error::mHC sample $sample expected five passes"; exit 1; }
+      done
+      echo DSV41_MHC_SAMPLES_OK
+    ' 2>&1 | tee /tmp/dsv41_mhc_samples.out
+    grep -q DSV41_MHC_SAMPLES_OK /tmp/dsv41_mhc_samples.out || { echo "::error::mHC sampling ended without success marker"; exit 1; }
+  test_type: dsv41_mhc_samples
+  test_group: module
+  skus:
+    bh_sc1_high_power:
+      timeout: 30
+      tier: 2
+      release_ready: false
+  owner_id: U085GDCAZTN # Same owner as the shared mHC job
+  team: models
+  budget_type: demo
+  sp_config: sc1
