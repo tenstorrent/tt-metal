@@ -723,9 +723,11 @@ std::tuple<double, double, int64_t> in1_block_us(
     return {core, resp_link_priced(cfg) ? std::max(ch, l1_resp_link_us(cfg, Nt, ibw, w_tb, f)) : ch, s.nreq_max};
 }
 
-// The strip read's finish time in a port-fair fluid (noc::portfair_finish) with each channel a pseudo-link of its
-// bytes over (bytes / chb + requests x ra). Not in the price since N14: only _pref's placement tie-break reads it, at
-// DOOR_REF_BCLK and noc::REQ_A (DESIGN §2.18 N14 "Landed together", §2.39 step a1)
+// The strip read's finish time as a fluid, in closed form (PLN, DESIGN §2.47): its busiest resource, each channel a
+// pseudo-link of its bytes over (bytes / chb + requests x ra) and each NoC0 link LINK_B, time = the bytes through it /
+// its capacity (cycles). It replaced the port-fair fluid's event loop (noc::portfair_finish, the flows landing one by
+// one), which a fluid that keeps its busiest resource busy finishes at the same time. Not in the price since N14: only
+// _pref's placement tie-break reads it, at DOOR_REF_BCLK and noc::REQ_A (DESIGN §2.18 N14 "Landed together", §2.39 a1)
 double door_fluid(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
                   double chb, double ra, double act_row) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, double, double, double>;
@@ -763,7 +765,17 @@ double door_fluid(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const S
         for (int b = 0; b < 8; ++b) {
             caps.special[noc::Link::ch(b)] = bank_b[b] ? bank_b[b] / (bank_b[b] / chb + bank_q[b] * ra) : chb;
         }
-        return noc::portfair_finish(paths, sizes, caps).first;
+        std::map<noc::Link, double> load;
+        for (size_t i = 0; i < paths.size(); ++i) {
+            for (const auto& l : paths[i]) {
+                load[l] += sizes[i];
+            }
+        }
+        double t = 0.0;
+        for (const auto& [l, v] : load) {
+            t = std::max(t, v / caps.at(l));
+        }
+        return t;
     });
 }
 
@@ -1903,7 +1915,7 @@ double il_link_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64
 }
 
 // The il read's per-bank rate r (B per AICLK cycle; the fluid path and its lower bound, 1D_ILCF=0): r = min(door, link
-// payload / f_L). Door = CH_GBPS / f x door_hol_frac(4) (a column's four doors behind one request FIFO, 0.900; IBW
+// payload / f_L). Door = CH_GBPS / f x door_hol_frac(4) (a column's four doors behind one request FIFO, 0.894; IBW
 // round 6, §2.33); link payload = w_tb / (w_tb / 64 + 1) B per flit cycle (a 1088 B response is 18 flits: 60.44 B per
 // link cycle). Derived: routes, placement, flit count (DESIGN §2.29 "Nothing fitted")
 double il_rate(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, double f) {

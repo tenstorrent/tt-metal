@@ -1283,6 +1283,7 @@ struct BlkPre {
     Io io;
     double bal = 0, cap = 0, B0 = 0, mc0c = 0, mccol0 = 0, fl0c = 0, mc1c = 0, mccol1 = 0, fl1c = 0, npk1 = 0;
     double tb_c = 0, blk_cyc = 0, wc = 0, odc = 0, resc = 0, pgc = 0, fencec = 0, k0 = 1, effr = 1;
+    double bias_x = 0, bias_xb = 0;  // PLN: the bias read's split per K block (cycles; channel bytes-equivalent)
     int64_t ovb = 0, ovr = 0;
     bool resp = false;
     std::shared_ptr<const In1Pre> in1;  // P7: the per-thread In1Pre (in1_pre_shared), not a fresh one per configuration
@@ -1338,6 +1339,21 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     b.dtype = dtype;
     const bool tr = cfg.tr;
     b.tr = tr;
+    // PLN (DESIGN §2.47; FAB's open item, §2.41 item 4): the fused bias read under the fabric bit. The in1 sender reads
+    // its pcn bias tiles after the K loop (mm2d_in1_sender_writer FUSE_BIAS: once per program, or once per output block
+    // with more than one output block in N) and holds its RISC on their read barrier before multicasting them. The
+    // transposed program reads on NoC1, so under the bit each tile is rd1_pieces(bias_tb) <= 1 KiB commands (amm_read_acc):
+    // each further piece its plain issue (RD1_WS_PLAIN) and its header flit on the link, and the tile's channel time at
+    // the smaller request's efficiency (req_eff). That increment holds the in1 chain once per read: priced in the in1
+    // RISC's issue spread over the K blocks of the reads it follows (nob x nb per core). Untransposed 2D and 1D read the
+    // bias on NoC0 (whole). The bias read itself is not priced with or without the bit (§4 PLN-2).
+    if (cfg.bias && tr && fabric_bit() && rd1_ws() >= 0.0 && double(cfg.bias_tb) > double(RD1_MAX)) {
+        const double btb = double(cfg.bias_tb), pc = double(rd1_pieces(btb));
+        const double nrd = nobw > 1 ? double(nob) : 1.0;            // reads per core
+        const double per = nrd * double(pcn) / double(nob * nb);  // bias tiles per K block
+        p.bias_x = per * (pc - 1.0) * (rd1_ws() + double(noc::FLIT) / noc::LINK_B);
+        p.bias_xb = per * btb * (1.0 / req_eff(double(RD1_MAX)) - 1.0 / req_eff(btb));
+    }
     const int64_t nt0 = cfg.nt0, Nt_full = cfg.Nt_full ? cfg.Nt_full : Nt;
     // ---- in0
     const int64_t n0 = pcm * ibw;
@@ -1500,6 +1516,9 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
         b.q1 = q.paths.q_frac;
     }
     b.iss1 = (q.generic ? C::C_ISS1_BLK + double(nreq1) * C::C_ISS1_REQ : q.iss_cyc()) / fk;  // (FAB: split pieces)
+    if (p.bias_x > 0.0) {  // PLN: the bias read's split (blk_pre)
+        b.iss1 += (p.bias_x + p.bias_xb / noc::ch_bclk(f)) / fk;
+    }
     b.sem = C::PKT_CYC / fk;
     double mc1 = p.mc1c / fk;
     if (p.mccol1 >= 0) {
