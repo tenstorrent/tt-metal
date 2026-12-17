@@ -35,6 +35,7 @@ transport accepts it without changes.
 
 from __future__ import annotations
 
+from dataclasses import replace as _dc_replace
 import gc
 import logging
 import os
@@ -52,8 +53,10 @@ from ttml.models import RunnerType, WeightTyingType
 from ttml.models.llama import Llama, LlamaConfig, compute_swiglu_intermediate_size, load_from_safetensors
 from ttml.models.qwen3 import Qwen3, create_qwen3_config_from_hf
 from ttml.models.qwen3.weights import load_weights_from_hf
+from ttml.modules.lora import LoraConfig, LoraModel, merge_lora_weight
 
 from .distributed import resolve_batch_layout
+from .peft_export import resolve_lora_target_modules
 
 _SUPPORTED_KINDS = ("llama", "qwen3")
 
@@ -115,6 +118,7 @@ def setup_ttml_model(
     num_command_queues: int = 1,
     *,
     precision: Optional[dict] = None,
+    peft_config: Optional[LoraConfig] = None,
 ) -> Tuple[Any, Any]:
     """Open the device and build the ttml model and tokenizer.
 
@@ -128,6 +132,12 @@ def setup_ttml_model(
     weights or a trainer checkpoint load, so fp32 master weights get the loaded
     values unrounded; ``None`` means no block.
 
+    When ``peft_config`` is provided, the loaded base model is wrapped with
+    :class:`~ttml.modules.lora.LoraModel` after resolving HF projection names
+    (e.g. ``k_proj``/``v_proj`` -> ``kv_proj`` for Qwen3) and freezing all base
+    weights. ``precision`` is re-applied to the newly created trainable LoRA
+    parameters so ``master_dtype`` covers the adapters as well.
+
     Returns:
         ``(model, tokenizer)``.
     """
@@ -138,8 +148,18 @@ def setup_ttml_model(
     _reject_old_checkpoint_format(model_source)
     open_device(model_kind, device_config, num_command_queues)
     if model_kind == "llama":
-        return _build_llama(transformer_config, device_config, model_source, precision)
-    return _build_qwen3(transformer_config, device_config, model_source, precision)
+        tt_model, tokenizer = _build_llama(transformer_config, device_config, model_source, precision)
+    else:
+        tt_model, tokenizer = _build_qwen3(transformer_config, device_config, model_source, precision)
+
+    if peft_config is not None:
+        resolved_targets = resolve_lora_target_modules(model_kind, peft_config.target_modules)
+        resolved_cfg = _dc_replace(peft_config, target_modules=resolved_targets)
+        tt_model = LoraModel(tt_model, resolved_cfg)
+        if precision is not None:
+            apply_precision(tt_model, precision)
+
+    return tt_model, tokenizer
 
 
 def open_device(model_kind: str, device_config: DeviceConfig, num_command_queues: int = 1) -> Any:
@@ -267,13 +287,27 @@ def _fully_shard(tt_model: Any, replicate: list[str]) -> None:
 # --------------------------------------------------------------
 
 
+def _effective_layer_weight(layer: Any, fallback: ttnn.Tensor) -> ttnn.Tensor:
+    """Return ``W + scaling * (B @ A)`` for a LoRA-wrapped linear layer, else ``fallback``."""
+    if hasattr(layer, "lora_A") and hasattr(layer, "lora_B") and hasattr(layer, "scaling"):
+        return merge_lora_weight(layer)
+    return fallback
+
+
 def weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
-    """HF-keyed on-device export of a ttml Llama or Qwen3 for tt-transformers'
-    ``Transformer.update_weights(hf_state_dict, hf_rope=False)``."""
-    if isinstance(model, Qwen3):
-        return _qwen3_weights_ref_hf_dict(model)
-    if isinstance(model, Llama):
-        return _llama_weights_ref_hf_dict(model)
+    """HF-keyed on-device export of a ttml Llama or Qwen3 (optionally wrapped in ``LoraModel``) for
+    tt-transformers' ``Transformer.update_weights(hf_state_dict, hf_rope=False)``.
+
+    For a :class:`~ttml.modules.lora.LoraModel`, each adapted linear projection
+    exports its merged effective weight ``W + scaling * (B @ A)`` on device
+    without mutating the frozen base ``W`` (preserving exact ``disable_adapters()``
+    base logprobs for KL regularization).
+    """
+    base = model.model if isinstance(model, LoraModel) else model
+    if isinstance(base, Qwen3):
+        return _qwen3_weights_ref_hf_dict(base)
+    if isinstance(base, Llama):
+        return _llama_weights_ref_hf_dict(base)
     raise TypeError(f"weights_ref_hf_dict supports ttml Llama and Qwen3 models, got {type(model).__name__}")
 
 
@@ -360,12 +394,13 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
     out["model.norm.weight"] = get("Llama/ln_fc/gamma")
 
     for i in range(len(model.blocks)):
+        block = model.blocks[i]
         p = f"Llama/blocks/{i}"
 
         out[f"model.layers.{i}.input_layernorm.weight"] = get(f"{p}/attention_norm/gamma")
         out[f"model.layers.{i}.post_attention_layernorm.weight"] = get(f"{p}/mlp_norm/gamma")
 
-        qkv = get(f"{p}/attention/qkv_linear/weight")
+        qkv = _effective_layer_weight(block.attention.qkv_linear, get(f"{p}/attention/qkv_linear/weight"))
         qkv_shape = tuple(qkv.shape)
         assert qkv_shape == (1, 1, H + 2 * kv_dim, H), (
             f"qkv_linear shape mismatch at layer {i}: got {qkv_shape}, " f"expected (1, 1, {H + 2 * kv_dim}, {H})"
@@ -373,16 +408,18 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
         out[f"model.layers.{i}.self_attn.q_proj.weight"] = rows(qkv, 0, H)
         out[f"model.layers.{i}.self_attn.k_proj.weight"] = rows(qkv, H, H + kv_dim)
         out[f"model.layers.{i}.self_attn.v_proj.weight"] = rows(qkv, H + kv_dim, H + 2 * kv_dim)
-        out[f"model.layers.{i}.self_attn.o_proj.weight"] = get(f"{p}/attention/out_linear/weight")
+        out[f"model.layers.{i}.self_attn.o_proj.weight"] = _effective_layer_weight(
+            block.attention.out_linear, get(f"{p}/attention/out_linear/weight")
+        )
 
-        gate_up = get(f"{p}/mlp/w_gate_up/weight")
+        gate_up = _effective_layer_weight(block.mlp.w_gate_up, get(f"{p}/mlp/w_gate_up/weight"))
         gate_up_shape = tuple(gate_up.shape)
         assert gate_up_shape == (1, 1, 2 * intermediate, H), (
             f"w_gate_up shape mismatch at layer {i}: got {gate_up_shape}, " f"expected (1, 1, {2 * intermediate}, {H})"
         )
         out[f"model.layers.{i}.mlp.gate_proj.weight"] = rows(gate_up, 0, intermediate)
         out[f"model.layers.{i}.mlp.up_proj.weight"] = rows(gate_up, intermediate, 2 * intermediate)
-        out[f"model.layers.{i}.mlp.down_proj.weight"] = get(f"{p}/mlp/w2/weight")
+        out[f"model.layers.{i}.mlp.down_proj.weight"] = _effective_layer_weight(block.mlp.w2, get(f"{p}/mlp/w2/weight"))
 
     return out
 
@@ -460,15 +497,20 @@ def _qwen3_weights_ref_hf_dict(qwen3_model: Any, tie_word_embeddings: Optional[b
     out["model.norm.weight"] = get(f"{root_prefix}/ln_fc/weight")
 
     for i in range(cfg.num_hidden_layers):
+        block = qwen3_model.blocks[i]
         tp = f"{root_prefix}/blocks/{i}"
         hp = f"model.layers.{i}"
 
-        out[f"{hp}.self_attn.q_proj.weight"] = get(f"{tp}/self_attn/q_proj/weight")
-        out[f"{hp}.self_attn.o_proj.weight"] = get(f"{tp}/self_attn/o_proj/weight")
+        out[f"{hp}.self_attn.q_proj.weight"] = _effective_layer_weight(
+            block.self_attn.q_proj, get(f"{tp}/self_attn/q_proj/weight")
+        )
+        out[f"{hp}.self_attn.o_proj.weight"] = _effective_layer_weight(
+            block.self_attn.o_proj, get(f"{tp}/self_attn/o_proj/weight")
+        )
         out[f"{hp}.self_attn.q_norm.weight"] = get(f"{tp}/self_attn/q_norm/weight")
         out[f"{hp}.self_attn.k_norm.weight"] = get(f"{tp}/self_attn/k_norm/weight")
 
-        kv = get(f"{tp}/self_attn/kv_proj/weight")
+        kv = _effective_layer_weight(block.self_attn.kv_proj, get(f"{tp}/self_attn/kv_proj/weight"))
         kv_shape = tuple(kv.shape)
         assert kv_shape == (
             1,
@@ -482,8 +524,12 @@ def _qwen3_weights_ref_hf_dict(qwen3_model: Any, tie_word_embeddings: Optional[b
         out[f"{hp}.input_layernorm.weight"] = get(f"{tp}/input_layernorm/weight")
         out[f"{hp}.post_attention_layernorm.weight"] = get(f"{tp}/post_attention_layernorm/weight")
 
-        out[f"{hp}.mlp.gate_proj.weight"] = get(f"{tp}/mlp/gate_proj/weight")
-        out[f"{hp}.mlp.up_proj.weight"] = get(f"{tp}/mlp/up_proj/weight")
-        out[f"{hp}.mlp.down_proj.weight"] = get(f"{tp}/mlp/down_proj/weight")
+        out[f"{hp}.mlp.gate_proj.weight"] = _effective_layer_weight(
+            block.mlp.gate_proj, get(f"{tp}/mlp/gate_proj/weight")
+        )
+        out[f"{hp}.mlp.up_proj.weight"] = _effective_layer_weight(block.mlp.up_proj, get(f"{tp}/mlp/up_proj/weight"))
+        out[f"{hp}.mlp.down_proj.weight"] = _effective_layer_weight(
+            block.mlp.down_proj, get(f"{tp}/mlp/down_proj/weight")
+        )
 
     return out
