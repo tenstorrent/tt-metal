@@ -8027,6 +8027,22 @@ bytes), while the measured per-block time grows with ibw at res 0 (kolibri 43 / 
 16): an in0 / in1 per-block mechanism the price lacks (to be measured: zone stamps on the in0 sender and the in1
 reader-writer).
 
+*SPM2 round 4 (QB2 exabox 290861, tree 81e5570cfb1 = res-first picks + the multicast, on origin 15ebc79cb88):* tests
+73 / 73, race clean on both NoCs (planted check counted). All 18 ABBA cells are at or below ttnn.sparse_matmul's best:
+gemma4 decode gate_up 0.830, the QB2 indexed 0.958, kolibri 0.922, q36 decode B=8 0.458, gemma4 dense prefill 0.474;
+the others 0.36-0.85. The QB2 sweep keeps the 4 x 8 class 2-20 % ahead of the picks: gemma4 93.5 us (pick 97.6), the
+indexed 91.3 (97.2), kolibri 34.9 (43.5), q36 B=8 174.7 (200.8).
+Zones (sp_zcap.py, pick vs forced 4 x 8 / 2 x 6), per K block. The pick (one weight column per core, 4-tile blocks,
+176 blocks a core) is bound by its in1 reader-writer's loop at ~650 cycles a block: SP_ISS 291 (73 a tile), the landing
+wait SP_RD 111, the slot wait 46, the rest the loop and the writes. The pack thread's per-block C_PACK is 363 (one
+L1-accumulated tile). The 4 x 8 programs' readers mostly wait for landings (SP_RD 464-712 a block): DRAM-bound.
+Pricing the reader's loop from these zones (73 a tile, 361 a block) does not reproduce the ranking: it moves the picks
+to larger blocks (ibw 8), which the sweeps measured slower (gemma4 Galaxy 115 against 102 us). The measured cost of a
+one-column core grows with the tiles it reads from one bank per block (Nt = 32: every tile of a column is in one bank;
+Nt = 44: in two). That points at the GDDR side: row activations serialised in one bank, invisible to the channel-rate
+DRAM term. Pricing it needs the controller's address map (the Rambus GDDR6 controller documents), not done. The picks
+stay res-first, and the price is unchanged.
+
 *tt-metal hang (SPM2, exabox 289366):* ttnn.sparse_matmul with indices and a's outer batches > 1 (e.g. a [1, 2, 32, K],
 3 ids) hangs: its in0 sender multicasts batchA x k batches, its compute loops num_active = k (sparse factory
 num_batch_compute). automatmul serves that mode (every outer batch takes the k slots); its tests compare it with torch
