@@ -23,15 +23,17 @@ from models.tt_dit.utils import vbench_bundle
 from models.tt_dit.utils.vbench_bundle import GatePrompt
 from models.tt_dit.utils.video import export_to_video
 
-from ....utils.test import (
-    is_global_rank_zero,
-    line_params_req_exact_devices,
-    ring_params_8k_req_exact_devices,
-    ring_params_req_exact_devices,
-)
+from ....utils.test import REQ_EXACT, create_fabric_router_config, is_global_rank_zero
 from .common import check_timings, create_fractal_image, timing_limits, vbench_scorer
 
-DEVICE_PARAMS = {"trace_region_size": 150000000}
+WAN_2X2 = WanPipeline.get_device_params((2, 2), **REQ_EXACT)
+WAN_2X4 = WanPipeline.get_device_params((2, 4), **REQ_EXACT)
+WAN_4X8 = WanPipeline.get_device_params((4, 8), **REQ_EXACT)
+WAN_4X8_8K = WanPipeline.get_device_params((4, 8), fabric_router_config=create_fabric_router_config(), **REQ_EXACT)
+# experiment: line vs ring
+WAN_4X8_LINE = WanPipeline.get_device_params((4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D, **REQ_EXACT)
+# The traced run captures one denoising trace per expert.
+WAN_4X32_TRACED = WanPipeline.get_device_params((4, 32), trace_region_size=150_000_000, **REQ_EXACT)
 
 # VBench quality gate (RUN_VBENCH=1): one prompt per model, rendered at every seed after the timed runs;
 # the prompt's mean over the seeds must clear its floors (models/tt_dit/utils/vbench_bundle.py). Many seeds
@@ -66,30 +68,19 @@ VBENCH_GATE = {
     "mesh_device, mesh_shape, sp_axis, tp_axis, num_links, dynamic_load, device_params, topology, is_fsdp, quant_config_name",
     [
         # FSDP is needed for 2x2 with encoder now on device
-        [(2, 2), (2, 2), 0, 1, 2, False, line_params_req_exact_devices, ttnn.Topology.Linear, True, None],
-        [(2, 4), (2, 4), 0, 1, 1, True, line_params_req_exact_devices, ttnn.Topology.Linear, True, None],
+        [(2, 2), (2, 2), 0, 1, 2, False, WAN_2X2, ttnn.Topology.Linear, True, None],
+        [(2, 4), (2, 4), 0, 1, 1, True, WAN_2X4, ttnn.Topology.Linear, True, None],
         # BH on 2x4 with dynamic_load to avoid init-time DRAM OOM
-        [(2, 4), (2, 4), 1, 0, 2, True, line_params_req_exact_devices, ttnn.Topology.Linear, False, None],
+        [(2, 4), (2, 4), 1, 0, 2, True, WAN_2X4, ttnn.Topology.Linear, False, None],
         # WH on 4x8
-        [(4, 8), (4, 8), 1, 0, 4, False, ring_params_req_exact_devices, ttnn.Topology.Ring, True, None],
+        [(4, 8), (4, 8), 1, 0, 4, False, WAN_4X8, ttnn.Topology.Ring, True, None],
         # BH (ring) on 4x8
-        [(4, 8), (4, 8), 1, 0, 2, False, ring_params_8k_req_exact_devices, ttnn.Topology.Ring, False, None],
+        [(4, 8), (4, 8), 1, 0, 2, False, WAN_4X8_8K, ttnn.Topology.Ring, False, None],
         # BH (linear) on 4x8
-        [(4, 8), (4, 8), 1, 0, 2, False, line_params_req_exact_devices, ttnn.Topology.Linear, False, None],
-        [
-            (4, 32),
-            (4, 32),
-            1,
-            0,
-            2,
-            False,
-            {**DEVICE_PARAMS, **ring_params_8k_req_exact_devices},
-            ttnn.Topology.Ring,
-            False,
-            None,
-        ],
+        [(4, 8), (4, 8), 1, 0, 2, False, WAN_4X8_LINE, ttnn.Topology.Linear, False, None],
+        [(4, 32), (4, 32), 1, 0, 2, False, WAN_4X32_TRACED, ttnn.Topology.Ring, False, None],
         # FSDP on 2x4 with bf8 weights+activations, LoFi linear, bf8 HiFi2 SDPA
-        [(2, 4), (2, 4), 0, 1, 1, True, line_params_req_exact_devices, ttnn.Topology.Linear, True, "all_bf8_lofi"],
+        [(2, 4), (2, 4), 0, 1, 1, True, WAN_2X4, ttnn.Topology.Linear, True, "all_bf8_lofi"],
     ],
     ids=[
         "2x2_sp0tp1",

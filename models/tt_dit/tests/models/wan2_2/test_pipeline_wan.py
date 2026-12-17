@@ -26,12 +26,7 @@ from models.tt_dit.tests.dataset_eval.clip_encoder import CLIPEncoder
 from models.tt_dit.utils import vbench_bundle
 from models.tt_dit.utils.vbench import assert_vbench_quality
 
-from ....utils.test import (
-    line_params_req_exact_devices,
-    ring_params_8k_req_exact_devices,
-    ring_params_req_exact_devices,
-    skip_if_unsupported_num_links,
-)
+from ....utils.test import REQ_EXACT, skip_if_unsupported_num_links
 from .common import DEMO_PROMPT, check_first_frame_matches_seed, check_output_sanity, demo_image, vbench_scorer
 
 PROMPTS = {
@@ -110,6 +105,12 @@ VBENCH_THRESHOLDS = {
         },
     },
 }
+WAN_2X2 = WanPipeline.get_device_params((2, 2), **REQ_EXACT)
+WAN_2X4 = WanPipeline.get_device_params((2, 4), **REQ_EXACT)
+WAN_4X8 = WanPipeline.get_device_params((4, 8), **REQ_EXACT)
+# experiment: line vs ring for T2V; I2V runs only this one on a Blackhole 4x8
+WAN_4X8_LINE = WanPipeline.get_device_params((4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D, **REQ_EXACT)
+WAN_4X32 = WanPipeline.get_device_params((4, 32), **REQ_EXACT)
 
 
 @pytest.mark.parametrize(
@@ -119,14 +120,14 @@ VBENCH_THRESHOLDS = {
 @pytest.mark.parametrize(
     "mesh_device, mesh_shape, sp_axis, tp_axis, num_links, dynamic_load, device_params, topology, is_fsdp, quant_config_name",
     [
-        [(2, 2), (2, 2), 0, 1, 2, False, line_params_req_exact_devices, ttnn.Topology.Linear, True, None],
-        [(2, 4), (2, 4), 0, 1, 1, True, line_params_req_exact_devices, ttnn.Topology.Linear, True, None],
-        [(2, 4), (2, 4), 1, 0, 2, True, line_params_req_exact_devices, ttnn.Topology.Linear, False, None],
-        [(4, 8), (4, 8), 1, 0, 4, False, ring_params_req_exact_devices, ttnn.Topology.Ring, True, None],
-        [(4, 8), (4, 8), 1, 0, 2, False, line_params_req_exact_devices, ttnn.Topology.Linear, False, None],
-        [(4, 8), (4, 8), 1, 0, 2, False, ring_params_req_exact_devices, ttnn.Topology.Ring, False, None],
-        [(4, 32), (4, 32), 1, 0, 2, False, ring_params_8k_req_exact_devices, ttnn.Topology.Ring, False, None],
-        [(2, 4), (2, 4), 0, 1, 1, True, line_params_req_exact_devices, ttnn.Topology.Linear, True, "all_bf8_lofi"],
+        [(2, 2), (2, 2), 0, 1, 2, False, WAN_2X2, ttnn.Topology.Linear, True, None],
+        [(2, 4), (2, 4), 0, 1, 1, True, WAN_2X4, ttnn.Topology.Linear, True, None],
+        [(2, 4), (2, 4), 1, 0, 2, True, WAN_2X4, ttnn.Topology.Linear, False, None],
+        [(4, 8), (4, 8), 1, 0, 4, False, WAN_4X8, ttnn.Topology.Ring, True, None],
+        [(4, 8), (4, 8), 1, 0, 2, False, WAN_4X8_LINE, ttnn.Topology.Linear, False, None],
+        [(4, 8), (4, 8), 1, 0, 2, False, WAN_4X8, ttnn.Topology.Ring, False, None],
+        [(4, 32), (4, 32), 1, 0, 2, False, WAN_4X32, ttnn.Topology.Ring, False, None],
+        [(2, 4), (2, 4), 0, 1, 1, True, WAN_2X4, ttnn.Topology.Linear, True, "all_bf8_lofi"],
     ],
     ids=[
         "2x2sp0tp1nl2_linear_is_fsdp1",

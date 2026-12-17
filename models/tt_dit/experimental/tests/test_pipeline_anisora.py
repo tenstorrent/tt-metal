@@ -14,7 +14,6 @@ from loguru import logger
 import ttnn
 from models.tt_dit.experimental.pipelines.pipeline_anisora import AniSoraPipeline
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt
-from models.tt_dit.utils.test import ring_params
 
 
 @pytest.mark.parametrize(
@@ -25,7 +24,7 @@ from models.tt_dit.utils.test import ring_params
     "mesh_device, mesh_shape, num_links, dynamic_load, device_params, topology, is_fsdp",
     [
         # BH Galaxy 4x8 Ring — sole supported config in the first AniSora PR.
-        [(4, 8), (4, 8), 2, False, ring_params, ttnn.Topology.Ring, False],
+        [(4, 8), (4, 8), 2, False, AniSoraPipeline.get_device_params((4, 8)), ttnn.Topology.Ring, False],
     ],
     ids=["bh_4x8sp1tp0_ring"],
     indirect=["mesh_device", "device_params"],
@@ -148,7 +147,7 @@ def test_pipeline_inference(
 @pytest.mark.parametrize(
     "mesh_device, mesh_shape, num_links, dynamic_load, device_params, topology, is_fsdp",
     [
-        [(4, 8), (4, 8), 2, False, ring_params, ttnn.Topology.Ring, False],
+        [(4, 8), (4, 8), 2, False, AniSoraPipeline.get_device_params((4, 8)), ttnn.Topology.Ring, False],
     ],
     ids=["bh_4x8sp1tp0_ring"],
     indirect=["mesh_device", "device_params"],

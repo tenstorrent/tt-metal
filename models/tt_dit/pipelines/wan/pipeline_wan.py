@@ -22,7 +22,12 @@ from models.tt_dit.models.vae.vae_wan2_1 import WanVAEDecoderAdapter
 from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.events import DenoiseStep, PipelineEventCallback, SectionEnd, SectionStart, null_callback
-from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin
+from models.tt_dit.pipelines.pipeline_api import (
+    PipelineAPIMixin,
+    base_device_params,
+    finish_device_params,
+    lookup_preset,
+)
 from models.tt_dit.pipelines.wan.dbcache import ExpertCacheRunner, WanDBCacheConfig
 from models.tt_dit.pipelines.wan.policy import served_resolutions
 from models.tt_dit.pipelines.wan.text_encoder import TextEncoder
@@ -319,6 +324,14 @@ class WanPipeline(PipelineAPIMixin):
         sdpa_t_fracture_w_only (`bool`, *optional*, defaults to `False`):
             Whether to fracture SDPA only along the width dimension for temporal attention.
     """
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        preset = lookup_preset(mesh_shape, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="Wan")
+        params = base_device_params()
+        ring = preset.get("topology") == ttnn.Topology.Ring
+        params["fabric_config"] = ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D
+        return finish_device_params(params, overrides)
 
     @classmethod
     def _config_overrides(cls) -> dict[str, object]:

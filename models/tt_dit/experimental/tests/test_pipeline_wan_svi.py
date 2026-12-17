@@ -41,7 +41,6 @@ from PIL import Image
 
 import ttnn
 from models.tt_dit.experimental.pipelines.pipeline_wan_svi import WanPipelineSVI
-from models.tt_dit.utils.test import line_params, ring_params
 
 PromptArg = Union[str, List[str]]
 FloatArg = Union[float, List[float]]
@@ -187,8 +186,8 @@ def _touch(path) -> str:
 @pytest.mark.parametrize(
     "mesh_device, mesh_shape, num_links, dynamic_load, device_params, topology, is_fsdp",
     [
-        [(2, 4), (2, 4), 2, True, line_params, ttnn.Topology.Linear, False],
-        [(4, 8), (4, 8), 2, False, ring_params, ttnn.Topology.Ring, False],
+        [(2, 4), (2, 4), 2, True, WanPipelineSVI.get_device_params((2, 4)), ttnn.Topology.Linear, False],
+        [(4, 8), (4, 8), 2, False, WanPipelineSVI.get_device_params((4, 8)), ttnn.Topology.Ring, False],
     ],
     ids=["bh_2x4sp1tp0", "bh_4x8sp1tp0_ring"],
     indirect=["mesh_device", "device_params"],

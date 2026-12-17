@@ -44,12 +44,18 @@ from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline, WanPipelineCon
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import WanPipelineI2V
 from models.tt_dit.utils.video import export_to_video
 
-from ....utils.test import line_params_req_exact_devices, ring_params_req_exact_devices, skip_if_unsupported_num_links
+from ....utils.test import REQ_EXACT, skip_if_unsupported_num_links
 from .common import DEMO_PROMPT, check_first_frame_matches_seed, check_output_sanity, demo_image
 
 # Per spatial bucket, each expert has one trace without DBCache and three with it. The DBCache test
 # fits both sets of one bucket in 256 MB.
 _TRACE_REGION_SIZE_PER_BUCKET = 256 * 1024 * 1024
+
+# 480p on 2x2; 480p and 720p on 4x8.
+WAN_2X2_ONE_BUCKET = WanPipeline.get_device_params((2, 2), trace_region_size=_TRACE_REGION_SIZE_PER_BUCKET, **REQ_EXACT)
+WAN_4X8_TWO_BUCKETS = WanPipeline.get_device_params(
+    (4, 8), trace_region_size=2 * _TRACE_REGION_SIZE_PER_BUCKET, **REQ_EXACT
+)
 
 
 def _parse_size(text: str) -> tuple[int, int]:
@@ -60,26 +66,8 @@ def _parse_size(text: str) -> tuple[int, int]:
 @pytest.mark.parametrize(
     "mesh_device, sp_axis, tp_axis, num_links, device_params, topology, is_fsdp",
     [
-        [
-            (2, 2),
-            0,
-            1,
-            2,
-            # One bucket, 480p.
-            {**line_params_req_exact_devices, "trace_region_size": _TRACE_REGION_SIZE_PER_BUCKET},
-            ttnn.Topology.Linear,
-            True,
-        ],
-        [
-            (4, 8),
-            1,
-            0,
-            2,
-            # Two buckets, 480p and 720p.
-            {**ring_params_req_exact_devices, "trace_region_size": 2 * _TRACE_REGION_SIZE_PER_BUCKET},
-            ttnn.Topology.Ring,
-            False,
-        ],
+        [(2, 2), 0, 1, 2, WAN_2X2_ONE_BUCKET, ttnn.Topology.Linear, True],
+        [(4, 8), 1, 0, 2, WAN_4X8_TWO_BUCKETS, ttnn.Topology.Ring, False],
     ],
     ids=["bh_2x2sp0tp1nl2_linear", "bh_4x8sp1tp0nl2_ring"],
     indirect=["mesh_device", "device_params"],

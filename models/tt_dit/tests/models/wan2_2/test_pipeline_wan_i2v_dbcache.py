@@ -44,7 +44,7 @@ from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt, WanPipelin
 from models.tt_dit.utils import dram_probe
 from models.tt_dit.utils.dbcache import DBCacheConfig
 
-from ....utils.test import line_params_req_exact_devices, ring_params_req_exact_devices, skip_if_unsupported_num_links
+from ....utils.test import REQ_EXACT, skip_if_unsupported_num_links
 from .common import check_first_frame_matches_seed, check_output_sanity
 from .test_pipeline_wan_dbcache import _TRACE_REGION_SIZE, _parse_custom_config, _pcc, _psnr, _save_frame_strip, _Timer
 
@@ -149,27 +149,26 @@ def _flow_shifts() -> list[float | None]:
     return [float(x) for x in raw.split(",") if x.strip()]
 
 
+I2V_2X4 = WanPipelineI2V.get_device_params((2, 4), **REQ_EXACT)
+I2V_4X8 = WanPipelineI2V.get_device_params((4, 8), **REQ_EXACT)
+# I2V runs line on a Blackhole 4x8 (test_pipeline_wan.py skips its 4x8 ring).
+I2V_4X8_LINE = WanPipelineI2V.get_device_params((4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D, **REQ_EXACT)
+I2V_4X8_LINE_TRACED = WanPipelineI2V.get_device_params(
+    (4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D, trace_region_size=_TRACE_REGION_SIZE, **REQ_EXACT
+)
+
+
 @pytest.mark.parametrize(
     "mesh_device, sp_axis, tp_axis, num_links, dynamic_load, device_params, topology, is_fsdp, traced",
     [
         # The only 4x8 Blackhole config test_pipeline_wan.py runs I2V on (it skips the 4x8 ring for I2V).
-        [(4, 8), 1, 0, 2, False, line_params_req_exact_devices, ttnn.Topology.Linear, False, False],
-        [
-            (4, 8),
-            1,
-            0,
-            2,
-            False,
-            {**line_params_req_exact_devices, "trace_region_size": _TRACE_REGION_SIZE},
-            ttnn.Topology.Linear,
-            False,
-            True,
-        ],
-        [(4, 8), 1, 0, 2, False, ring_params_req_exact_devices, ttnn.Topology.Ring, False, False],
-        [(2, 4), 1, 0, 2, True, line_params_req_exact_devices, ttnn.Topology.Linear, False, False],
+        [(4, 8), 1, 0, 2, False, I2V_4X8_LINE, ttnn.Topology.Linear, False, False],
+        [(4, 8), 1, 0, 2, False, I2V_4X8_LINE_TRACED, ttnn.Topology.Linear, False, True],
+        [(4, 8), 1, 0, 2, False, I2V_4X8, ttnn.Topology.Ring, False, False],
+        [(2, 4), 1, 0, 2, True, I2V_2X4, ttnn.Topology.Linear, False, False],
         # FSDP over all 8 chips (3.5 GB/chip per expert instead of 14 GB): 832x1104 on the Loudbox
         # OOMs in the transformer with the TP-2 layout even with the T5 encoder swapped out.
-        [(2, 4), 0, 1, 1, True, line_params_req_exact_devices, ttnn.Topology.Linear, True, False],
+        [(2, 4), 0, 1, 1, True, I2V_2X4, ttnn.Topology.Linear, True, False],
     ],
     ids=[
         "bh_4x8sp1tp0nl2_linear",

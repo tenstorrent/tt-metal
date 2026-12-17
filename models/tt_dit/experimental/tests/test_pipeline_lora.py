@@ -26,10 +26,11 @@ from models.perf.benchmarking_utils import BenchmarkProfiler
 from models.tt_dit.experimental.pipelines.pipeline_wan_lora import LoRASpec, WanPipelineI2VLora
 from models.tt_dit.pipelines.events import profiler_event_callback
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt
-from models.tt_dit.utils.test import line_params, ring_params_8k
+from models.tt_dit.utils.test import create_fabric_router_config
 
-# Only the 4x32 row traces, so only it needs the trace region carved out of DRAM.
-DEVICE_PARAMS = {"trace_region_size": 150000000}
+LORA_4X8_8K = WanPipelineI2VLora.get_device_params((4, 8), fabric_router_config=create_fabric_router_config())
+# Only the 4x32 row traces, so only it carves the trace region out of DRAM.
+LORA_4X32 = WanPipelineI2VLora.get_device_params((4, 32), trace_region_size=150_000_000)
 
 
 def _rank() -> int:
@@ -87,11 +88,9 @@ def _resolve_lora_args() -> Tuple[List[LoRASpec], List[LoRASpec], float]:
 @pytest.mark.parametrize(
     "mesh_device, mesh_shape, num_links, dynamic_load, device_params, topology, is_fsdp",
     [
-        [(2, 4), (2, 4), 2, True, line_params, ttnn.Topology.Linear, False],
-        [(4, 8), (4, 8), 2, False, ring_params_8k, ttnn.Topology.Ring, False],
-        # ring_params_8k adds the fabric router config test_performance_wan uses at 4x32.
-        # [(4, 32), (4, 32), 2, False, {**DEVICE_PARAMS, **ring_params}, ttnn.Topology.Ring, False],
-        [(4, 32), (4, 32), 2, False, {**DEVICE_PARAMS, **ring_params_8k}, ttnn.Topology.Ring, False],
+        [(2, 4), (2, 4), 2, True, WanPipelineI2VLora.get_device_params((2, 4)), ttnn.Topology.Linear, False],
+        [(4, 8), (4, 8), 2, False, LORA_4X8_8K, ttnn.Topology.Ring, False],
+        [(4, 32), (4, 32), 2, False, LORA_4X32, ttnn.Topology.Ring, False],
     ],
     ids=["bh_2x4sp1tp0", "bh_4x8sp1tp0_ring", "bh_4x32sp1tp0_ring"],
     indirect=["mesh_device", "device_params"],

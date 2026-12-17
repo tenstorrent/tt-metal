@@ -11,17 +11,17 @@ import torch
 import ttnn
 from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline
 
-from ....utils.test import line_params, ring_params
+WAN_4X8_LINE = WanPipeline.get_device_params((4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D)  # line vs ring
 
 
 @pytest.mark.parametrize(
     "mesh_device, mesh_shape, sp_axis, tp_axis, num_links, dynamic_load, device_params, topology, is_fsdp",
     [
-        [(2, 4), (2, 4), 0, 1, 1, True, line_params, ttnn.Topology.Linear, True],
+        [(2, 4), (2, 4), 0, 1, 1, True, WanPipeline.get_device_params((2, 4)), ttnn.Topology.Linear, True],
         # WH (ring) on 4x8
-        [(4, 8), (4, 8), 1, 0, 4, False, ring_params, ttnn.Topology.Ring, True],
+        [(4, 8), (4, 8), 1, 0, 4, False, WanPipeline.get_device_params((4, 8)), ttnn.Topology.Ring, True],
         # BH (linear) on 4x8
-        [(4, 8), (4, 8), 1, 0, 2, False, line_params, ttnn.Topology.Linear, False],
+        [(4, 8), (4, 8), 1, 0, 2, False, WAN_4X8_LINE, ttnn.Topology.Linear, False],
     ],
     ids=[
         "2x4sp0tp1",

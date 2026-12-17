@@ -35,7 +35,7 @@ from models.tt_dit.pipelines.wan.dbcache import WanDBCacheConfig
 from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline, WanPipelineConfig
 from models.tt_dit.utils.dbcache import DBCacheConfig
 
-from ....utils.test import line_params_req_exact_devices, ring_params_req_exact_devices, skip_if_unsupported_num_links
+from ....utils.test import REQ_EXACT, skip_if_unsupported_num_links
 from .common import check_output_sanity
 
 
@@ -143,24 +143,20 @@ def _psnr(a: np.ndarray, b: np.ndarray) -> float:
 # Baseline needs 2 traces (one per expert), DBCache 3 per expert; other tt_dit pipelines use 26-60 MB.
 _TRACE_REGION_SIZE = 256 * 1024 * 1024
 
+WAN_2X4 = WanPipeline.get_device_params((2, 4), **REQ_EXACT)
+WAN_4X8 = WanPipeline.get_device_params((4, 8), **REQ_EXACT)
+WAN_4X8_TRACED = WanPipeline.get_device_params((4, 8), trace_region_size=_TRACE_REGION_SIZE, **REQ_EXACT)
+# experiment: line vs ring
+WAN_4X8_LINE = WanPipeline.get_device_params((4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D, **REQ_EXACT)
+
 
 @pytest.mark.parametrize(
     "mesh_device, sp_axis, tp_axis, num_links, dynamic_load, device_params, topology, is_fsdp, traced",
     [
-        [(4, 8), 1, 0, 2, False, ring_params_req_exact_devices, ttnn.Topology.Ring, False, False],
-        [
-            (4, 8),
-            1,
-            0,
-            2,
-            False,
-            {**ring_params_req_exact_devices, "trace_region_size": _TRACE_REGION_SIZE},
-            ttnn.Topology.Ring,
-            False,
-            True,
-        ],
-        [(4, 8), 1, 0, 2, False, line_params_req_exact_devices, ttnn.Topology.Linear, False, False],
-        [(2, 4), 1, 0, 2, True, line_params_req_exact_devices, ttnn.Topology.Linear, False, False],
+        [(4, 8), 1, 0, 2, False, WAN_4X8, ttnn.Topology.Ring, False, False],
+        [(4, 8), 1, 0, 2, False, WAN_4X8_TRACED, ttnn.Topology.Ring, False, True],
+        [(4, 8), 1, 0, 2, False, WAN_4X8_LINE, ttnn.Topology.Linear, False, False],
+        [(2, 4), 1, 0, 2, True, WAN_2X4, ttnn.Topology.Linear, False, False],
     ],
     ids=["bh_4x8sp1tp0nl2_ring", "bh_4x8sp1tp0nl2_traced_ring", "bh_4x8sp1tp0nl2_linear", "bh_2x4sp1tp0nl2_linear"],
     indirect=["mesh_device", "device_params"],
