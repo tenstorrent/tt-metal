@@ -10008,9 +10008,9 @@ F = the fast readers, S = the slowest, the busiest door's FIFO):
 
   | cell | before (priced) | after (priced) | device record |
   |---|---|---|---|
-  | qb2 sub86o_m32 prep d1 / d2 / d3 | 2/16 tt blind (12.383) | 2/8 tt near (12.347 / 12.379 / 12.379) | 289411: near 13.163 / 13.018 / 13.027 vs blind 13.225 / 13.250 / 13.242 us: **the move is 0.5-1.8 % faster** (PLN's PLN-5 cells) |
-  | qb2 sub86o_m32 prep, fabric on | 2/8 tt near (13.271) | 2/8 amm near (13.024) | DEVICE_FAB_QB2 |
-  | glx il_q27_inproj_m128 prep, fabric on | 2/32 amm near (72.267) | 2/16 amm near (72.502) | DEVICE_FAB_GLX |
+  | qb2 sub86o_m32 prep d1 / d2 / d3 | 2/16 tt blind (12.383) | 2/8 tt near (12.347 / 12.379 / 12.379) | 290745 ABBA new / old: 13.164 / 13.161 vs 13.223 / 13.230 (d1), 13.016 / 13.015 vs 13.253 / 13.250 (d2), 13.019 / 13.020 vs 13.255 / 13.250 (d3): **0.995 / 0.982 / 0.982** (as 289411); tt-metal 14.36 (d1): 0.917 |
+  | qb2 sub86o_m32 prep, fabric on | 2/8 tt near (13.271) | 2/8 amm near (13.024) | 290745 d0 under FABRIC_BIT=1: amm 13.308 / 13.313 vs tt 13.372 / 13.375 us: **0.995** (tt-metal 14.67: 0.907) |
+  | glx il_q27_inproj_m128 prep, fabric on | 2/32 amm near (72.267) | 2/16 amm near (72.502) | Galaxy ABBA queued (290746, below) |
 
   Prices only: qb2 sub84 prep -2.9 % (d1-d3 -1.4 %), glx sub84 prep +1.1 %, qb2 sub86o prep -1.9 %, qb2 t5120 prep
   +0.5 %, qb2 il_q27_inproj fabric +0.1 %. Accuracy (551): stamped -0.00922 / 0.06465 -> -0.00925 / 0.06460 (glx
@@ -10038,7 +10038,43 @@ F = the fast readers, S = the slowest, the busiest door's FIFO):
   fabric on, 551: no price moves. On every suite cell the read is hidden behind the last block (2D bias_m32 forced: the
   bias lands 0.72 us after the last in1 block, against 0.70 us of the first subblock's compute; the writers' tail binds).
 
-PLN-4 and DEVICE_CHECK below.
+**PLN-4: the tile-read trb at ibw < 8 (zone stamps; not landed).** QB2 290745 (qb2-120-p03t06 d0; tree pln2_02c54d88e11,
+the stock tile reader forced by 1D_ILNOC1=0; pln2_zones.py = BLK2's zones without the output writer's; blk_cap.py
+timed a / b / c and 4 profiled calls; `scratchpad/pln2/dev/out_290745`, tools blk3 `zl.py`, `blkz_an.py`). Sustained us:
+pcn 14 ibw 4 1x2 50.007 / 49.954 / 50.000 (priced 41.11; 288011 50.70), pcn 3 ibw 4 50.844 / 50.805 / 50.801 (priced
+42.79), pcn 3 ibw 8 44.967 / 44.972 / 44.961 (priced 44.96). What the stamps show (cycles from the kernel start):
+- pcn 3 ibw 4 (75 readers, rows y 2-8): the blocks come in **groups of two in0 slots' worth**: in0 block k reaches the
+  cores only after the slowest row has computed block k - 2 (core (15, 8)'s in0 arrivals 2.1 / 3.8 / **13.2** / 15.2 /
+  18.6 / 20.3 / **28.4** k: block 2 waits for row y 2's landing of block 0 at 11.1-11.6 k), although the program has
+  nslot0 = 3 in0 slots and the planner's in0 chains gate on k - 3. Each reader's block k + 2 waits for its compute of
+  block k (I1_RSV: the fast rows wait 7.1 -> 14.1 k for block 4), so the fast rows run at most the window ahead, then
+  every row restarts together (blocks 4 / 8 / 12 issued within 0.4 k on rows y 5-8). Inside a group the blocks
+  alternate door columns (banks 0-3 / 4-7) and overlap (rows y 8 -> y 2 land block 0 at 3.1 -> 11.2 k: the near rows'
+  next blocks reach the other column while the far rows still read): about 14.4-15 k per group of 4 blocks against 2 x
+  6.6 k of door work per column. So the overlap is set by the in0 window and the rows' service order, not by a ratio.
+- pcn 14 ibw 4 (16 readers in rows y 2 / y 3): no groups; both rows advance together at ~3.5 k a block against the
+  door bound's 3.0 k (each row's chain: 56 request issues at IL_ISS, the round trip and its share of the column).
+- the rows are served nearest-first (y 8 first, y 2 last at pcn 3), as BLK-1b's starvation, but per door: each bank's
+  door sits at a different row (EP_NOC0 rows 11 / 2 / 9 / 5 on the west column), so the row order differs by bank.
+- Tried offline (`scratchpad/pln2/py`): il_starve with a queue per door column (block k's reads on its column, in0 on
+  both): QB2 pcn 3 ibw 4 c_last 73.7 k / 83.9 k cycles (in0 gate k - 3 / k - 2; measured span ~68.6 k incl. the writer),
+  pcn 14 ibw 4 78.1 k (measured 67.5 k); with the in0-before-in1 edge (a) 67.3 k / 63.7 k (within ~2-3 % after the
+  writer's tail), but edge (a) is not this program's order (I1_RSV ends at the compute of block k, not at in0 block k +
+  1), so that agreement would be luck. The F / S two-class abstraction cannot hold rows served per bank in different
+  orders. Not landed: the term is a per-door, per-row service order (geometric round-robin shares by each row's hops to
+  each bank's door) inside the in0 window, solved per block (O(rows x blocks)); and the in0 gate at k - 2 (two slots in
+  effect, priced three) is a second missing mechanism that applies to every 1D program with nslot0 = 3 and is to be
+  explained first (the receivers' credit timing in in0r_wr.cpp). No release pick or accuracy record is a tile-read trb
+  at ibw < 8 (trb's default program is TRB8 with the cross reads); §4 PLN-4 updated.
+
+**Device check (exabox 290745 QB2 qb2-120-p03t06 dies 0-3; tree pln2_02c54d88e11 = this branch, fresh clone, gated
+build, -Werror; template v2 (pln2_ibw15w.sbatch = PLN's), reset first, end reset served, host reset on exit rc 0;
+scripts `scratchpad/pln2/job/scripts`, outputs `scratchpad/pln2/dev/out_290745`).** test_automatmul_door_clock 9
+passed (6 door configs at 25 MHz steps + 3 trb in place), test_automatmul_plan_determinism 1 passed. ABBA (cmp4r, prep):
+the table above (every moved QB2 pick faster than the pick it replaces and under tt-metal's best). PCC 0.999965 every
+arm. No kernel changed: no race run. Galaxy 290746 (il_q27_inproj_m128 under FABRIC_BIT ABBA, the tests, pcn 3 ibw 4 /
+8 zones) queued at report time.
+
 
 ### 2.48 Every price constant classified; what counts as a first-principles input (FIT, 2026-12-17)
 
@@ -10608,14 +10644,12 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 - **PLN-3: trb_m32's in-place 1D rose in AICLK cycles from 0.9 to 0.8 GHz (+7.4 %).** CLOSED (PLN2, §2.51): il_starve's
   queue capacity at the served rate and its feasibility bound over a 25 MHz grid; with it door_kresp's factor between
   its grid points (the same saw at every half step). 0 rises over 105 1D cases x 23 clocks.
-- **PLN-4: the tile-read trb at ibw < 8 (open; FIT-2, §2.46).** trb_n2k_m32 with the stock reader (1D_ILNOC1=0, no
-  TRB8): each K block of 4 rows reads banks 0-3 or 4-7 only, alternating. Priced (ILCF2, the busiest bank's reads over
-  the whole read): QB2 pcn 14 ibw 4 1x2 41.11 us, Galaxy pcn 3 ibw 4 40.40; measured 50.70 / 55.13 (288011, BLK).
-  Tried (PLN, not landed): the door bound summed block by block (each block's busiest bank, blocks serial): 70.09 /
-  65.40, +38 / +19 % over. The two forms bracket the device: the readers overlap adjacent blocks (the halves) part of
-  the time (§2.46 zones: the fast rows run up to 4 blocks ahead, the slow ones finish alone), and how much is the missing
-  mechanism; a weighted mean of the two would be a fit. Next: zone stamps of a tile-read ibw 4 run (each row's block
-  landings per door column). No release pick or accuracy record is a tile read at ibw < 8.
+- **PLN-4: the tile-read trb at ibw < 8 (open; FIT-2, §2.46; zones PLN2 §2.51).** Priced 41.11 / 42.79 us (QB2 pcn 14 /
+  pcn 3, ibw 4), measured 50.0 / 50.8 (290745). The stamps: the in0 window gates the blocks in groups (in0 block k after
+  the slowest row's compute of block k - 2, though nslot0 = 3 is priced as k - 3), inside a group the blocks alternate
+  door columns and overlap, and the rows are served nearest-first per door (a different row order at each bank's door).
+  Missing: (1) why the receivers return in0 credit one block late (in0r_wr.cpp), which touches every nslot0 = 3 1D
+  price; (2) a per-door, per-row service order inside the window. No release pick or accuracy record is affected.
 - **PLN-5: the sub-device cells' door coupling (open).** sub84_m32 / sub86o_m32 prep (sub-device [0,0]-[7,3] /
   [2,2]-[9,7]): with door_kresp's closed form the near layout prices 2.4 % over blind and the tt / amm senders tie, but
   the device runs near / amm 0.5-1.8 % faster (§2.50, 289411 / 289412). The sub-device rectangle concentrates the doors'
