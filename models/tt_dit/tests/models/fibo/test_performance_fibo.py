@@ -23,26 +23,23 @@ CFG_SCALE = 5.0
 
 PROMPT = "A red bicycle leaning against a stone wall at sunset."
 
-_DEVICE_PARAMS = {
-    "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-    "l1_small_size": 32_768,
-    "trace_region_size": 256_000_000,
-}
+FIBO_2X2 = FiboPipeline.get_device_params((2, 2))
+FIBO_2X4 = FiboPipeline.get_device_params((2, 4))
+FIBO_4X8 = FiboPipeline.get_device_params((4, 8))
 
 
 # Use -s to print the table.
 #
 #     pytest models/tt_dit/tests/models/fibo/test_performance_fibo.py -k 4x8 -v -s --timeout=5400
 @pytest.mark.parametrize(
-    "mesh_device",
+    "mesh_device, device_params",
     [
-        pytest.param((2, 2), id="2x2", marks=run_for_blackhole()),
-        pytest.param((2, 4), id="2x4", marks=run_for_wormhole_b0()),
-        pytest.param((4, 8), id="4x8", marks=run_for_blackhole()),
+        pytest.param((2, 2), FIBO_2X2, id="2x2", marks=run_for_blackhole()),
+        pytest.param((2, 4), FIBO_2X4, id="2x4", marks=run_for_wormhole_b0()),
+        pytest.param((4, 8), FIBO_4X8, id="4x8", marks=run_for_blackhole()),
     ],
-    indirect=["mesh_device"],
+    indirect=True,
 )
-@pytest.mark.parametrize("device_params", [_DEVICE_PARAMS], indirect=["device_params"])
 def test_fibo_pipeline_perf_breakdown(
     *,
     mesh_device: ttnn.MeshDevice,

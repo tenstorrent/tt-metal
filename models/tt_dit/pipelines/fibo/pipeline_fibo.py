@@ -25,7 +25,12 @@ from models.tt_dit.pipelines.cfg import CFGCombiner, create_submeshes, submesh_s
 from models.tt_dit.pipelines.events import PipelineEventCallback, SectionEnd, SectionStart, null_callback
 from models.tt_dit.pipelines.fibo.text_encoder import TextEncoder
 from models.tt_dit.pipelines.fibo.vlm import Vlm, clean
-from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin
+from models.tt_dit.pipelines.pipeline_api import (
+    PipelineAPIMixin,
+    base_device_params,
+    finish_device_params,
+    lookup_preset,
+)
 from models.tt_dit.solvers import EulerSolver, calculate_shift
 from models.tt_dit.utils.mesh import reshape_for_factor
 from models.tt_dit.utils.tensor import from_torch, from_torch_to_devices
@@ -206,6 +211,13 @@ class FiboPipelineConfig:
 
 
 class FiboPipeline(PipelineAPIMixin):
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        lookup_preset(mesh_shape, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="Fibo")
+        params = base_device_params()
+        params.update(fabric_config=ttnn.FabricConfig.FABRIC_1D, l1_small_size=32768, trace_region_size=256_000_000)
+        return finish_device_params(params, overrides)
+
     @classmethod
     def create_pipeline(
         cls,

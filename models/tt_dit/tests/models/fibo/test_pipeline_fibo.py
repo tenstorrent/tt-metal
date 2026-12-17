@@ -31,23 +31,20 @@ STRUCTURED_PROMPTS = [
 ]
 
 
-DEVICE_PARAMS = pytest.mark.parametrize(
-    "device_params",
-    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "l1_small_size": 32_768, "trace_region_size": 256_000_000}],
-    indirect=True,
-)
+FIBO_2X2 = FiboPipeline.get_device_params((2, 2))
+FIBO_2X4 = FiboPipeline.get_device_params((2, 4))
+FIBO_4X8 = FiboPipeline.get_device_params((4, 8))
 MESH_DEVICE = pytest.mark.parametrize(
-    "mesh_device",
+    "mesh_device, device_params",
     [
-        pytest.param((2, 2), id="2x2", marks=run_for_blackhole()),
-        pytest.param((2, 4), id="2x4", marks=run_for_wormhole_b0()),
-        pytest.param((4, 8), id="4x8", marks=run_for_blackhole()),
+        pytest.param((2, 2), FIBO_2X2, id="2x2", marks=run_for_blackhole()),
+        pytest.param((2, 4), FIBO_2X4, id="2x4", marks=run_for_wormhole_b0()),
+        pytest.param((4, 8), FIBO_4X8, id="4x8", marks=run_for_blackhole()),
     ],
     indirect=True,
 )
 
 
-@DEVICE_PARAMS
 @pytest.mark.parametrize(
     ("width", "height"),
     [
@@ -95,7 +92,6 @@ def test_fibo_pipeline(
         log_section_durations(benchmark_profiler, i, per_step={"denoising": NUM_INFERENCE_STEPS})
 
 
-@DEVICE_PARAMS
 @MESH_DEVICE
 def test_fibo_edit_pipeline_vlm(*, mesh_device: ttnn.MeshDevice, model_location_generator) -> None:
     """Editing instructions, turned into FIBO Edit's prompts by the edit VLM."""
@@ -126,7 +122,6 @@ def test_fibo_edit_pipeline_vlm(*, mesh_device: ttnn.MeshDevice, model_location_
         log_section_durations(benchmark_profiler, i, per_step={"denoising": NUM_INFERENCE_STEPS})
 
 
-@DEVICE_PARAMS
 @MESH_DEVICE
 def test_fibo_pipeline_vlm(*, mesh_device: ttnn.MeshDevice, model_location_generator) -> None:
     """Natural-language prompts, turned into FIBO's structured ones by the VLM."""
@@ -154,7 +149,6 @@ def test_fibo_pipeline_vlm(*, mesh_device: ttnn.MeshDevice, model_location_gener
         log_section_durations(benchmark_profiler, i, per_step={"denoising": NUM_INFERENCE_STEPS})
 
 
-@DEVICE_PARAMS
 @MESH_DEVICE
 def test_fibo_pipeline_vlm_image(*, mesh_device: ttnn.MeshDevice, model_location_generator) -> None:
     """An image, turned into FIBO's structured prompt by the VLM, alone or with editing instructions."""
