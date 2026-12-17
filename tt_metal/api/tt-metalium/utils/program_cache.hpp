@@ -142,15 +142,13 @@ struct ProgramCacheKeyHasher {
 
 // Generic Program Cache: This data structure is tied to a device handle and can store generic program types from
 // TT-Metal and TT-Eager using ttsl::concepts::unique_any.
-//
-// An entry is shared: a program compiled ahead of time (ttnn::device_operation::compile) holds the entry it was
-// compiled into or found in, and keeps it alive after the cache drops it (clear, disable_and_clear).
+// Entries are shared_ptrs so a CompiledProgram (ttnn::device_operation::compile) can keep one alive after the cache
+// drops it.
 struct ProgramCache {
     bool contains(const ProgramCacheKey& program_key) const { return this->cache_.contains(program_key); }
 
     CachedProgramFactory& get(const ProgramCacheKey& program_key) { return *this->cache_.at(program_key); }
 
-    // The entry itself, for a holder that must outlive the cache's own reference.
     std::shared_ptr<CachedProgramFactory> get_shared(const ProgramCacheKey& program_key) {
         return this->cache_.at(program_key);
     }

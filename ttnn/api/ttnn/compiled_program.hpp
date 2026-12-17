@@ -25,9 +25,7 @@ namespace ttnn::device_operation {
 // the same program cache key, applying their runtime arguments as a cache hit does, optionally from a kernel config
 // buffer (create_kernel_config_buffer).
 //
-// It shares its workload with the program cache entry of its key when the cache is enabled: compiling an operation
-// whose key is cached takes that entry instead of building the workload again, and a launch of that key uses the
-// workload compile built. It keeps the workload alive after the cache drops the entry.
+// Shares its workload with the program cache entry of its key, and keeps it alive if the cache drops it.
 //
 // Tied to the MeshDevice it was compiled for, which it records by ID only. Move-only.
 class CompiledProgram {

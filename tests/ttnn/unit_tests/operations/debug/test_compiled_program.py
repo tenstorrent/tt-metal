@@ -3,8 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """generic_op compiled ahead of time (ttnn.experimental.compile_generic_op) and run with
-ttnn.experimental.run_compiled_program, optionally from a kernel config buffer. The compiled program is the program
-cache's entry for its key.
+ttnn.experimental.run_compiled_program, optionally from a kernel config buffer.
 
 The kernel-config-buffer test needs slow dispatch and the HYBRID allocator, both set before pytest
 starts: TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_ALLOCATOR_MODE_HYBRID=1.

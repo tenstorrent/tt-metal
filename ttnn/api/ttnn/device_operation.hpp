@@ -376,6 +376,18 @@ const typename mesh_device_operation_t::SpecSharedVariablesMap* spec_shared_vari
     }
 }
 
+// Validates an operation whose program is cached, with validate_on_program_cache_hit if it has one.
+template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t>
+void validate_for_cached_program(
+    const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
+    const typename mesh_device_operation_t::tensor_args_t& tensor_args) {
+    if constexpr (HasValidateOnProgramCacheHit<mesh_device_operation_t>) {
+        mesh_device_operation_t::validate_on_program_cache_hit(operation_attributes, tensor_args);
+    } else {
+        mesh_device_operation_t::validate_on_program_cache_miss(operation_attributes, tensor_args);
+    }
+}
+
 // Applies this invocation's runtime arguments to `cached_program_factory`'s workload, a workload the operation's
 // program factory built for the same program cache key, and passes the workload to `use_workload`.
 template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t, typename UseWorkload>
@@ -385,11 +397,7 @@ void use_cached_mesh_workload(
     typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
     tt::tt_metal::program_cache::detail::CachedProgramFactory& cached_program_factory,
     const UseWorkload& use_workload) {
-    if constexpr (HasValidateOnProgramCacheHit<mesh_device_operation_t>) {
-        mesh_device_operation_t::validate_on_program_cache_hit(operation_attributes, tensor_args);
-    } else {
-        mesh_device_operation_t::validate_on_program_cache_miss(operation_attributes, tensor_args);
-    }
+    validate_for_cached_program<mesh_device_operation_t>(operation_attributes, tensor_args);
 
     auto program_factory_index = cached_program_factory.program_factory_index;
     auto program_factory = map_index_to_variant(
@@ -863,16 +871,14 @@ void prepare(
  * Compile an operation into a CompiledProgram, without dispatching it.
  *
  * Validates the operation as `launch` does and compiles and lays out its mesh workload as its launch will
- * (tt::tt_metal::experimental::program_preparation::compile). The workload is the program cache's, as a launch finds
- * it: on a hit, the cached workload, which is not built again; on a miss, one its program factory builds, which is
- * inserted into the cache. The CompiledProgram shares the entry, so a later launch or compile of the same key reuses
- * it, and the CompiledProgram keeps it after the cache drops it. With the cache disabled, or during a NO_DISPATCH graph
- * capture, the workload is built and kept outside the cache. A miss does not throw while cache misses are forbidden:
- * compiling is asking for the program.
+ * (tt::tt_metal::experimental::program_preparation::compile). The workload comes from the program cache as in a
+ * launch: a cached one is reused, and one built here is inserted. The CompiledProgram shares the cache entry and keeps
+ * it alive if the cache drops it. With the cache disabled, or during a NO_DISPATCH graph capture, the workload is built
+ * and not cached. Unlike `launch`, a miss does not throw when cache misses are forbidden.
  *
  * In slow dispatch the kernel-configuration blocks are not checked against the KERNEL_CONFIG window here: `run` checks
- * them against the window, and the kernel binaries against the kernel config buffer when it runs from one; a launch of
- * the cached workload checks them against the window. Throws for an operation that skips launch with these arguments.
+ * them against the window, and the kernel binaries against the kernel config buffer when it runs from one. Throws for
+ * an operation that skips launch with these arguments.
  */
 template <DeviceOperationConcept device_operation_t>
 CompiledProgram compile(
@@ -901,13 +907,10 @@ CompiledProgram compile(
         detail::compute_program_cache_key<mesh_device_operation_t>(operation_attributes, tensor_args, mesh_device);
     auto& program_cache = mesh_device->get_program_cache();
     const bool use_cache = program_cache.is_enabled() && !detail::graph_capture_blocks_dispatch();
+    const bool hit = use_cache && program_cache.contains(key);
     std::shared_ptr<CachedProgramFactory> cached_program_factory;
-    if (use_cache && program_cache.contains(key)) {
-        if constexpr (HasValidateOnProgramCacheHit<mesh_device_operation_t>) {
-            mesh_device_operation_t::validate_on_program_cache_hit(operation_attributes, tensor_args);
-        } else {
-            mesh_device_operation_t::validate_on_program_cache_miss(operation_attributes, tensor_args);
-        }
+    if (hit) {
+        detail::validate_for_cached_program<mesh_device_operation_t>(operation_attributes, tensor_args);
         cached_program_factory = program_cache.get_shared(key);
     } else {
         cached_program_factory =
@@ -917,15 +920,14 @@ CompiledProgram compile(
     CompiledProgram compiled(
         cached_program_factory,
         &detail::get_cached_workload<mesh_device_operation_t>,
-        std::move(key),
+        key,
         operation_name,
         mesh_device->id());
-    // A cached workload is already compiled, unless it was cached without an enqueue; compiling it again is a flag
-    // check per program.
+    // No-op for programs that are already compiled.
     tt::tt_metal::experimental::program_preparation::compile(*mesh_device, compiled.workload());
-    // Cached only once compiled, so a compile that throws leaves the cache unchanged, as a launch does.
-    if (use_cache && !program_cache.contains(compiled.key())) {
-        program_cache.insert(compiled.key(), std::move(cached_program_factory));
+    // Inserted after compiling, so a compile that throws leaves the cache unchanged.
+    if (use_cache && !hit) {
+        program_cache.insert(key, std::move(cached_program_factory));
     }
     return compiled;
 }
