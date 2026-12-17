@@ -79,6 +79,7 @@ set(SOURCES
     ops/rmsnorm_planner_test.cpp
     ops/relay_schedule_test.cpp
     ops/relay_sdpa_bw_op_test.cpp
+    ops/sdpa_relay_autograd_test.cpp
     ops/polynorm_op_test.cpp
     ops/unary_ops_test.cpp
     ops/embedding_op_test.cpp

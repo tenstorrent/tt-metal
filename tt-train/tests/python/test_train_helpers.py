@@ -7,10 +7,15 @@
 from __future__ import annotations
 
 import os
+import pickle
 import sys
 import types
+from pathlib import Path
 
 import pytest
+import yaml
+
+import ttml
 
 # Not part of the installed ``ttml`` wheel. examples/qwen3 also ships a top-level ``train`` module and
 # other tests put that dir on sys.path, so force ours to the front and evict a stale cache hit.
@@ -28,6 +33,7 @@ for _name in ("train", "callbacks"):
         del sys.modules[_name]
 
 from callbacks import EpochCallback  # noqa: E402
+from model_builders import LlamaSpec, parse_model_config  # noqa: E402
 from ttml.datasets import causal_lm_cp_collate_fn  # noqa: E402
 from train import (  # noqa: E402
     DeviceConfig,
@@ -206,3 +212,31 @@ def test_build_collate_takes_the_cp_collate_under_cp():
     collate, data_parallel_size = build_collate(_mesh(cp=2), _config(), device_cfg, seq_len=64)
     assert collate.func is causal_lm_cp_collate_fn
     assert data_parallel_size == 1
+
+
+# ── sdpa_backward config parsing ──────────────────────────────────────────────
+
+
+def test_sdpa_backward_from_string():
+    assert ttml.ops.attention.SDPABackward.from_string("default") == ttml.ops.attention.SDPABackward.Default
+    assert ttml.ops.attention.SDPABackward.from_string("relay") == ttml.ops.attention.SDPABackward.Relay
+    with pytest.raises(ValueError, match="Unknown sdpa_backward"):
+        ttml.ops.attention.SDPABackward.from_string("unknown")
+
+
+def test_parse_model_config_sdpa_backward_and_example_yaml():
+    default_cfg = parse_model_config({"transformer_config": {"model_type": "llama"}})
+    assert isinstance(default_cfg.spec, LlamaSpec)
+    assert default_cfg.spec.sdpa_backward == ttml.ops.attention.SDPABackward.Default
+
+    relay_yaml_path = (
+        Path(__file__).resolve().parents[2] / "configs" / "model_configs" / "tinyllama_char_relay.yaml"
+    )
+    with open(relay_yaml_path, "r") as f:
+        relay_cfg = parse_model_config(yaml.safe_load(f))
+    assert isinstance(relay_cfg.spec, LlamaSpec)
+    assert relay_cfg.spec.sdpa_backward == ttml.ops.attention.SDPABackward.Relay
+
+    # Checkpoint headers pickle ModelConfig, so the nanobind enum must round-trip cleanly.
+    restored = pickle.loads(pickle.dumps(relay_cfg))
+    assert restored.spec.sdpa_backward == ttml.ops.attention.SDPABackward.Relay

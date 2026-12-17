@@ -71,6 +71,9 @@ class LlamaConfig:
     ``scaled_dot_product_attention_composite``, which also accepts non-broadcast masks such as
     ``(B, 1, S, S)``. The KV-cache forward picks its SDPA from the mask shape.
 
+    ``sdpa_backward`` selects the fused SDPA backward kernel (``Default`` or ``Relay``,
+    Blackhole-only). Incompatible with ``use_composite_sdpa`` and context parallelism.
+
     Context parallelism follows the parallelism context: turn CP on before the model is built, since the RoPE tables
     and the attention op are chosen then, and train at ``max_position_embeddings``.
     """
@@ -93,6 +96,7 @@ class LlamaConfig:
     tp_strategy: TPStrategy = TPStrategy.NONE
     embedding_placement: EmbeddingPlacement = EmbeddingPlacement.Replicated
     use_composite_sdpa: bool = False
+    sdpa_backward: ttml.ops.attention.SDPABackward = ttml.ops.attention.SDPABackward.Default
 
     def __post_init__(self):
         if self.max_position_embeddings % 32 != 0:
@@ -323,6 +327,7 @@ class Llama(AbstractModuleBase):
                     out_proj_init=out_proj_init,
                     down_proj_init=down_proj_init,
                     use_composite_sdpa=config.use_composite_sdpa,
+                    sdpa_backward=config.sdpa_backward,
                 )
                 for _ in range(config.num_hidden_layers)
             ]
