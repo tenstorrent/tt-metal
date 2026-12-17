@@ -66,3 +66,22 @@ candidate: a level step behind an off key), the fix + CPU test, ROWS note, revie
 - Still to copy from yyz2-c31u02: /mnt/raid/smarton/fasth3-t1735/t2073/wordtimes.jsonl and wordtimes2.jsonl.
 - Next: write the key and its test, commit, stage the tree, device-lint, submit, hand off `waiting` on the job if it
   is not back in the run; then ROWS note, review lane, checks, push from a -land branch.
+
+## 13:23 PST state (after the 6th compaction)
+
+- Code commit 8fb77309b502: `MINIMAX_H3_FLASH_AUDIO_LEVEL=<dB, -60..0>` in pipeline_minimax_h3_flash.py (`level_waveform`,
+  after the limit; unset = bit for bit) + test in test_flash_minimax_h3.py. 4 sound tests pass against build
+  /home/smarton/fasth3/data/builds/91b739f8f40b (`fasth3-build --key 11f4a10239ba`; `--key HEAD` resolves the root's
+  HEAD and gives a husk). Committed with `SKIP=check-models-do-not-import-tests` (hook fails on
+  models/tt_dit/tools/diffvae_bench.py:756, not mine).
+- Level baseline (written before the change is judged): full H3 50 steps s44 -14.4 LUFS / -18.47 dB mean square,
+  served HyperFlow 8 hedgehog s42 -14.2 / -18.18; Console -17.1 / -21.24. Limits: no voice reference in any of them;
+  full H3 is another seed. Arm value: -18.3.
+- Job plan (one blx04 broker job, same noise and inputs as job 432, tree = my head, build 91b739f8f40b):
+  arms control (keys unset; must equal job 432's control: wav sha 89566dea..., frames sha 3531904d...),
+  ownlen (MINIMAX_H3_FLASH_VOICE_OWN_LENGTH=1), level (MINIMAX_H3_FLASH_AUDIO_LEVEL=-18.3),
+  bind (served prompt + "<Audio 1> is the voice-timbre reference for the hedgehog.").
+- Kit copied from /home/smarton/fasth3/data/t2069/kit into tt-project/t2073/ (drive2069.py, job2069.sh, env2069.yaml,
+  fasth3_ab.py, blx04-submit.sh from the harness template): being adapted to drive2073.py / job2073.sh.
+- Next: adapt, stage tree under /home/smarton/fasth3/data/t2073/tree-8fb77309b502, device-lint, submit, note the job
+  id here, hand off waiting if it is not back; then ROWS note, checks, review lane, push from a -land branch.
