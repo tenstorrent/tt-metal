@@ -89,11 +89,7 @@ void kernel_main() {
     // dfb::group_stats pages: [rstd, mean*rstd] per image, then e; only the image pairs are multicast.
     constexpr uint32_t N_STATS = 2 * NU + 1;
 
-#ifdef GN_ADDR_RTA
-    const uint32_t out_addr = get_arg(args::out_addr);
-#else
-    const uint32_t out_addr = gn_args::tensor_base_address(tensor::out);
-#endif
+    const uint32_t out_addr = gn_args::local_base_address(tensor::out);
     const uint32_t unit_start = get_arg(args::unit_start);
     const uint32_t num_blocks = get_arg(args::num_blocks);
     const uint32_t row_start = get_arg(args::row_start);
@@ -114,12 +110,7 @@ void kernel_main() {
     const uint32_t n_staged = get_arg(args::n_staged);  // RM staged rows: (stick, position, sticks)
     [[maybe_unused]] const auto staged_rows = get_arg(args::staged_rows);
 
-#ifdef GN_ADDR_RTA
-    // Compile-time varargs: the output's accessor layout.
-    const auto out_acc = TensorAccessor(TensorAccessorArgs<0>(), out_addr, OUT_PAGE_BYTES);
-#else
-    const auto out_acc = gn_args::tensor_accessor_of(tensor::out, OUT_PAGE_BYTES);
-#endif
+    const auto out_acc = TensorAccessor(tensor::out);
     Noc noc;
 
     // CBs are allocated identically on every used core, so the local base is the root's base too.
@@ -312,12 +303,7 @@ void kernel_main() {
                 const uint32_t tile0 = (n * HT + row0 + r) * WT_TOTAL + wt0;
                 uint32_t src = src0 + r * W * OUT_PAGE_BYTES;
                 for (uint32_t wt = 0; wt < w_blk; ++wt) {
-                    noc.async_write(
-                        CoreLocalMem<uint32_t>(src),
-                        out_acc,
-                        out_acc.get_aligned_page_size(),
-                        {},
-                        {.page_id = tile0 + wt});
+                    noc.async_write(CoreLocalMem<uint32_t>(src), out_acc, OUT_PAGE_BYTES, {}, {.page_id = tile0 + wt});
                     src += OUT_PAGE_BYTES;
                 }
             }
