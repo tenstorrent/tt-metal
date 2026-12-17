@@ -233,6 +233,8 @@ class DGenRolloutConfig:
     agent_orchestrator_url: Optional[str] = None
     env_id: str = "calc"
     max_turns: int = 4
+    frontend_kind: str = "sglang"
+    frontend_model: Optional[str] = None
 
 
 @dataclass

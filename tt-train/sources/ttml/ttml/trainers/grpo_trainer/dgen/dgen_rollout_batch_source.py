@@ -7,20 +7,17 @@
 Weight sync pushes trainer DRAM weights directly to rollout DRAM via
 :class:`KvmWeightSender`, bracketed by rollout control endpoints:
   1. ``POST {control_url}/pause_generation`` -> returns ``landing_slot``
-     (and optionally the worker's current ``weight_version``)
-  2. ``POST {kvm_url}/migrate`` (``src_slot=0 -> dst_slot=landing_slot``)
+     (and optionally PD ``targets`` / the worker's current ``weight_version``)
+  2. ``POST {kvm_url}/migrate`` (``src_slot=0 -> dst_slot=landing_slot``,
+     or concurrent multi-target fan-out when ``targets`` is present)
   3. ``POST {control_url}/commit_weights`` (``{"slot": landing_slot, "weight_version": v}``)
-  4. ``POST {worker_url}/flush_cache``
+  4. ``POST {worker_url}/flush_cache`` (or ``control_url`` when ``control_url != worker_url``)
   5. ``POST {control_url}/resume_generation``
 
 If steps 2–4 fail after ``pause_generation`` succeeds, a best-effort
 ``POST {control_url}/resume_generation`` is sent before re-raising so the
-rollout worker is not left paused.
-
-Trajectory collection fans out ``num_prompts * num_generations`` concurrent
-``POST {worker_url}/generate`` requests with single-sequence ``input_ids``,
-``return_logprob=true``, and ``stream=false``, collecting ``output_ids``,
-``meta_info.output_token_logprobs``, and ``meta_info.weight_version``.
+rollout worker is not left paused (a PD coordinator refuses to resume after a
+partial commit so mixed-version weights are never served).
 """
 
 from __future__ import annotations
@@ -43,6 +40,7 @@ from ..rollout_batch_source import (
     score_rollout,
     validate_rollout_batch,
 )
+from .frontend_client import generate_tokens
 from .http_client import http_json, wait_for_http_health
 from .kvm_weight_bridge import KvmWeightSender, WeightTransferStats
 
@@ -82,52 +80,24 @@ def generate_one_sequence(
     top_k: int,
     top_p: float,
     timeout_s: float,
-    fallback_weight_version: Optional[int] = None,
+    frontend_kind: str = "sglang",
+    frontend_model: Optional[str] = None,
 ) -> Tuple[List[int], List[float], int]:
-    """Send a single-sequence ``POST {worker_url}/generate`` request and parse ids, logprobs, and version.
-
-    When ``fallback_weight_version`` is ``None``, a response without
-    ``meta_info.weight_version`` raises :class:`RuntimeError`.
-    """
-    payload = {
-        "input_ids": [int(t) for t in prompt_ids],
-        "sampling_params": {
+    """Send a single-sequence generation request via SGLang or Dynamo and return ``(ids, logprobs, weight_version)``."""
+    return generate_tokens(
+        worker_url,
+        prompt_ids,
+        {
             "max_new_tokens": int(max_completion_length),
             "temperature": float(temperature),
             "top_k": int(top_k),
             "top_p": float(top_p),
             "n": 1,
         },
-        "return_logprob": True,
-        "stream": False,
-    }
-    resp = http_json(
-        f"{worker_url.rstrip('/')}/generate",
-        payload,
-        method="POST",
+        frontend_kind=frontend_kind,
+        frontend_model=frontend_model,
         timeout_s=timeout_s,
     )
-    output_ids = [int(t) for t in resp.get("output_ids", [])]
-    meta = resp.get("meta_info") or {}
-    raw_lps = meta.get("output_token_logprobs")
-    if raw_lps is None:
-        raise RuntimeError(f"/generate response missing meta_info.output_token_logprobs: {resp}")
-    logprobs: List[float] = []
-    for item in raw_lps:
-        if isinstance(item, (list, tuple)):
-            logprobs.append(float(item[0]))
-        else:
-            logprobs.append(float(item))
-    if len(logprobs) != len(output_ids):
-        raise RuntimeError(f"/generate returned {len(logprobs)} logprobs for {len(output_ids)} output_ids")
-    raw_ver = meta.get("weight_version", resp.get("weight_version"))
-    if raw_ver is None:
-        if fallback_weight_version is None:
-            raise RuntimeError(f"/generate response missing meta_info.weight_version: {resp}")
-        wver = int(fallback_weight_version)
-    else:
-        wver = int(raw_ver)
-    return output_ids, logprobs, wver
 
 
 class DGenRolloutBatchSource(RolloutBatchSource):
@@ -154,12 +124,16 @@ class DGenRolloutBatchSource(RolloutBatchSource):
         agent_orchestrator_url: Optional[str] = None,
         env_id: str = "calc",
         max_turns: int = 4,
+        frontend_kind: str = "sglang",
+        frontend_model: Optional[str] = None,
     ) -> None:
         self.worker_url = worker_url.rstrip("/")
         self.control_url = (control_url or worker_url).rstrip("/")
         self.agent_orchestrator_url = agent_orchestrator_url.rstrip("/") if agent_orchestrator_url else None
         self._env_id = str(env_id)
         self._max_turns = int(max_turns)
+        self._frontend_kind = str(frontend_kind)
+        self._frontend_model = frontend_model
         self.weight_sender = weight_sender
         self._prompts = prompts
         self._extra_columns = extra_columns
@@ -205,8 +179,10 @@ class DGenRolloutBatchSource(RolloutBatchSource):
                 raise RuntimeError(
                     f"/v1/rollout/episode length mismatch: ids={len(output_ids)}, lps={len(logprobs)}, mask={len(loss_mask)}"
                 )
-            wver = int(resp.get("weight_version", self._weight_version))
-            return output_ids, logprobs, wver, loss_mask
+            raw_ver = resp.get("weight_version")
+            if raw_ver is None:
+                raise RuntimeError(f"/v1/rollout/episode response missing weight_version: {resp}")
+            return output_ids, logprobs, int(raw_ver), loss_mask
 
         output_ids, logprobs, wver = generate_one_sequence(
             self.worker_url,
@@ -216,7 +192,8 @@ class DGenRolloutBatchSource(RolloutBatchSource):
             top_k=self._top_k,
             top_p=self._top_p,
             timeout_s=self._request_timeout_s,
-            fallback_weight_version=self._weight_version,
+            frontend_kind=self._frontend_kind,
+            frontend_model=self._frontend_model,
         )
         return output_ids, logprobs, wver, None
 
@@ -241,7 +218,7 @@ class DGenRolloutBatchSource(RolloutBatchSource):
             prompts=repeated_prompts,
             completions=completions,
             logprobs=padded_lps,
-            weight_version=min(versions) if versions else self._weight_version,
+            weight_version=min(versions),
             loss_mask=padded_mask,
         )
 
@@ -290,6 +267,12 @@ class DGenRolloutBatchSource(RolloutBatchSource):
             timeout_s=self._request_timeout_s,
         )
         landing_slot = int(pause_resp["landing_slot"])
+        raw_targets = pause_resp.get("targets")
+        targets: Optional[List[Tuple[Optional[str], int]]] = (
+            [(t.get("kvm_id"), int(t["landing_slot"])) for t in raw_targets]
+            if isinstance(raw_targets, list) and raw_targets
+            else None
+        )
         pause_s = time.perf_counter() - t0
 
         if not self._pushed_once:
@@ -298,9 +281,13 @@ class DGenRolloutBatchSource(RolloutBatchSource):
         else:
             next_version = self._weight_version + 1
 
+        flush_base = self.control_url if (targets is not None or self._frontend_kind == "dynamo") else self.worker_url
         try:
             weights = weights_ref_hf_dict(model)
-            transfer_stats = self.weight_sender.send_weights(weights, dst_slot=landing_slot)
+            if targets is not None and len(targets) > 1:
+                transfer_stats = self.weight_sender.send_weights_multi(weights, targets)
+            else:
+                transfer_stats = self.weight_sender.send_weights(weights, dst_slot=landing_slot)
 
             t0 = time.perf_counter()
             http_json(
@@ -313,7 +300,7 @@ class DGenRolloutBatchSource(RolloutBatchSource):
 
             t0 = time.perf_counter()
             http_json(
-                f"{self.worker_url}/flush_cache",
+                f"{flush_base}/flush_cache",
                 {},
                 method="POST",
                 timeout_s=self._request_timeout_s,

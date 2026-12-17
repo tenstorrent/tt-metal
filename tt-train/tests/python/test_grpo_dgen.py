@@ -28,8 +28,10 @@ from ttml.trainers.grpo_trainer.dgen import (
     agent_orchestrator,
     dgen_async_rollout_batch_source,
     dgen_rollout_batch_source,
+    frontend_client,
     http_client,
     kvm_weight_bridge,
+    pd_weight_coordinator,
     weight_table,
 )
 from ttml.trainers.grpo_trainer.grpo_trainer import (
@@ -2172,3 +2174,557 @@ def test_dgen_rollout_batch_source_with_agent_orchestrator_and_episode_pause(mon
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_frontend_client_sglang_and_dynamo_parity():
+    assert frontend_client.resolve_frontend_kind("http://127.0.0.1:30000", "auto") == "sglang"
+    assert frontend_client.resolve_frontend_kind("http://127.0.0.1:8000/v1/completions", "auto") == "dynamo"
+    with pytest.raises(ValueError, match="Unsupported frontend_kind"):
+        frontend_client.resolve_frontend_kind("http://127.0.0.1:8000", "triton")
+
+    sampling = {"max_new_tokens": 16, "temperature": 0.9, "top_k": 32, "top_p": 0.95, "n": 1}
+    url_sg, pay_sg, kind_sg = frontend_client.build_generate_endpoint_and_payload(
+        "http://127.0.0.1:30000",
+        [10, 20],
+        sampling,
+        frontend_kind="sglang",
+    )
+    assert kind_sg == "sglang"
+    assert url_sg == "http://127.0.0.1:30000/generate"
+    assert pay_sg == {
+        "input_ids": [10, 20],
+        "sampling_params": {
+            "max_new_tokens": 16,
+            "temperature": 0.9,
+            "top_k": 32,
+            "top_p": 0.95,
+            "n": 1,
+        },
+        "return_logprob": True,
+        "stream": False,
+    }
+
+    url_dy, pay_dy, kind_dy = frontend_client.build_generate_endpoint_and_payload(
+        "http://127.0.0.1:8000",
+        [10, 20],
+        sampling,
+        frontend_kind="dynamo",
+        frontend_model="meta-llama/Llama-3.2-1B-Instruct",
+    )
+    assert kind_dy == "dynamo"
+    assert url_dy == "http://127.0.0.1:8000/v1/completions"
+    assert pay_dy == {
+        "model": "meta-llama/Llama-3.2-1B-Instruct",
+        "prompt": [10, 20],
+        "max_tokens": 16,
+        "temperature": 0.9,
+        "top_p": 0.95,
+        "top_k": 32,
+        "n": 1,
+        "logprobs": 1,
+        "stream": False,
+        "nvext": {
+            "return_tokens_as_token_ids": True,
+            "return_weight_version": True,
+        },
+    }
+
+    ids_sg, lps_sg, ver_sg = frontend_client.parse_generate_response(
+        {
+            "output_ids": [101, 102],
+            "meta_info": {"output_token_logprobs": [[-0.2, 101], [-0.4, 102]], "weight_version": 5},
+        },
+        frontend_kind="sglang",
+    )
+    assert (ids_sg, lps_sg, ver_sg) == ([101, 102], [-0.2, -0.4], 5)
+
+    ids_dy, lps_dy, ver_dy = frontend_client.parse_generate_response(
+        {
+            "choices": [
+                {
+                    "text": "",
+                    "logprobs": {
+                        "tokens": ["token_id:101", "token_id:102"],
+                        "token_logprobs": [-0.2, -0.4],
+                    },
+                    "nvext": {"weight_version": 5},
+                }
+            ]
+        },
+        frontend_kind="dynamo",
+    )
+    assert (ids_dy, lps_dy, ver_dy) == ([101, 102], [-0.2, -0.4], 5)
+
+    with pytest.raises(RuntimeError, match="missing meta_info.weight_version"):
+        frontend_client.parse_generate_response(
+            {"output_ids": [101], "meta_info": {"output_token_logprobs": [[-0.2, 101]]}},
+            frontend_kind="sglang",
+        )
+    with pytest.raises(RuntimeError, match="missing weight_version"):
+        frontend_client.parse_generate_response(
+            {"choices": [{"token_ids": [101], "logprobs": {"token_logprobs": [-0.2]}}]},
+            frontend_kind="dynamo",
+        )
+
+
+def test_frontend_client_surfaces_http_503_body():
+    class _ErrHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            raw = b'{"error":"worker paused for weight sync"}'
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv, th, url = _serve_http(_ErrHandler)
+    try:
+        with pytest.raises(RuntimeError, match="HTTP 503.*worker paused for weight sync"):
+            frontend_client.generate_tokens(url, [1, 2], {"max_new_tokens": 4, "n": 1}, frontend_kind="sglang")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5.0)
+
+
+def test_pd_weight_coordinator_atomic_version_barrier_and_dual_table_env():
+    env = pd_weight_coordinator.build_dual_table_kvm_env(
+        kvm_id="prefill-0",
+        kv_table_path="/tmp/prefill_kv.pb",
+        weight_table_path="/tmp/prefill_weights.pb",
+        peers=["trainer-0", "decode-0"],
+        etcd_endpoint="http://127.0.0.1:2379",
+        device_map_path="/tmp/prefill_devmap.txt",
+        health_port=8081,
+        control_port=9081,
+    )
+    assert env["KV_MANAGER_KV_CHUNK_TABLE_PATHS"] == "/tmp/prefill_kv.pb,/tmp/prefill_weights.pb"
+    assert env["PEERS"] == "trainer-0,decode-0"
+
+    timeline: List[str] = []
+    timeline_lock = threading.Lock()
+
+    def _make_worker_srv(name: str):
+        state = {"active_slot": 0, "weight_version": -1}
+
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _reply(self, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/health":
+                    self._reply({"status": "ok", "active_slot": state["active_slot"]})
+                elif self.path == "/landing_slot":
+                    self._reply(
+                        {
+                            "landing_slot": 1 - state["active_slot"],
+                            "active_slot": state["active_slot"],
+                            "active_version": state["weight_version"],
+                        }
+                    )
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                with timeline_lock:
+                    timeline.append(f"{name}:{self.path}")
+                if self.path == "/pause_generation":
+                    self._reply({"status": "ok", "landing_slot": 1 - state["active_slot"]})
+                elif self.path == "/commit_weights":
+                    state["active_slot"] = int(body["slot"])
+                    state["weight_version"] = int(body["weight_version"])
+                    self._reply({"status": "ok", "weight_version": state["weight_version"]})
+                else:
+                    self._reply({"status": "ok"})
+
+        return _serve_http(_H)
+
+    p_srv, p_th, p_url = _make_worker_srv("prefill-0")
+    d_srv, d_th, d_url = _make_worker_srv("decode-0")
+    coord_srv, coord = pd_weight_coordinator.start_pd_coordinator_server(
+        [
+            pd_weight_coordinator.PDPoolMember("p0", "prefill", p_url, "prefill-0"),
+            pd_weight_coordinator.PDPoolMember("d0", "decode", d_url, "decode-0"),
+        ],
+        host="127.0.0.1",
+        port=0,
+    )
+    coord_th = threading.Thread(target=coord_srv.serve_forever, daemon=True)
+    coord_th.start()
+    c_url = f"http://127.0.0.1:{coord_srv.server_address[1]}"
+    try:
+        ls = http_client.http_json(f"{c_url}/landing_slot", None, method="GET")
+        assert ls["landing_slot"] == 1
+        assert [t["kvm_id"] for t in ls["targets"]] == ["prefill-0", "decode-0"]
+
+        pr = http_client.http_json(f"{c_url}/pause_generation", {}, method="POST")
+        assert pr["landing_slot"] == 1
+        assert timeline == ["prefill-0:/pause_generation", "decode-0:/pause_generation"]
+
+        cr = http_client.http_json(f"{c_url}/commit_weights", {"slot": 1, "weight_version": 7}, method="POST")
+        assert cr["weight_version"] == 7
+
+        http_client.http_json(f"{c_url}/flush_cache", {}, method="POST")
+        timeline.clear()
+        http_client.http_json(f"{c_url}/resume_generation", {}, method="POST")
+        assert timeline == ["decode-0:/resume_generation", "prefill-0:/resume_generation"]
+    finally:
+        coord.close()
+        for srv, th in ((coord_srv, coord_th), (p_srv, p_th), (d_srv, d_th)):
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5.0)
+
+
+def test_pd_weight_coordinator_rejects_missing_version_and_refuses_resume_after_partial_commit():
+    decode_mode = {"mode": "missing_version"}
+
+    def _make_worker(is_decode: bool):
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _reply(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                if self.path == "/pause_generation":
+                    self._reply(200, {"status": "ok", "landing_slot": 1})
+                elif self.path == "/commit_weights":
+                    if is_decode and decode_mode["mode"] == "missing_version":
+                        self._reply(200, {"status": "ok"})
+                    elif is_decode and decode_mode["mode"] == "fail":
+                        self._reply(500, {"error": "decode commit error"})
+                    else:
+                        self._reply(200, {"status": "ok", "weight_version": int(body["weight_version"])})
+                else:
+                    self._reply(200, {"status": "ok"})
+
+        return _serve_http(_H)
+
+    p_srv, p_th, p_url = _make_worker(is_decode=False)
+    d_srv, d_th, d_url = _make_worker(is_decode=True)
+    coord = pd_weight_coordinator.PDWeightCoordinator(
+        [
+            pd_weight_coordinator.PDPoolMember("p0", "prefill", p_url, "prefill-0"),
+            pd_weight_coordinator.PDPoolMember("d0", "decode", d_url, "decode-0"),
+        ]
+    )
+    try:
+        coord.pause_generation()
+        with pytest.raises(RuntimeError, match="d0=<missing>"):
+            coord.commit_weights(1)
+        with pytest.raises(RuntimeError, match="refusing resume_generation"):
+            coord.resume_generation()
+
+        decode_mode["mode"] = "fail"
+        with pytest.raises(RuntimeError, match="commit_weights failed"):
+            coord.commit_weights(2)
+        with pytest.raises(RuntimeError, match="refusing resume_generation"):
+            coord.resume_generation()
+    finally:
+        coord.close()
+        for srv, th in ((p_srv, p_th), (d_srv, d_th)):
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5.0)
+
+
+def test_dgen_async_pd_mode_fails_fast_when_landing_slot_errors(tmp_path):
+    device = _device()
+    model = _make_tiny_llama()
+    fail_landing = {"on": False}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _reply(self, code, obj):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/landing_slot" and fail_landing["on"]:
+                self._reply(500, {"error": "decode-0 unreachable"})
+                return
+            self._reply(200, {"status": "ok", "active_slot": 0})
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length:
+                self.rfile.read(length)
+            if self.path == "/migrate":
+                self._reply(200, {"status": "SUCCESSFUL"})
+            elif self.path == "/pause_generation":
+                self._reply(
+                    200,
+                    {
+                        "status": "ok",
+                        "landing_slot": 1,
+                        "targets": [
+                            {"worker_id": "p0", "role": "prefill", "kvm_id": "prefill-0", "landing_slot": 1},
+                            {"worker_id": "d0", "role": "decode", "kvm_id": "decode-0", "landing_slot": 1},
+                        ],
+                    },
+                )
+            elif self.path == "/generate":
+                self._reply(
+                    200,
+                    {
+                        "output_ids": [10],
+                        "meta_info": {"output_token_logprobs": [[-0.2, 10]], "weight_version": 0},
+                    },
+                )
+            else:
+                self._reply(200, {"status": "ok", "weight_version": 0})
+
+    srv, th, url = _serve_http(_Handler)
+    sender = kvm_weight_bridge.KvmWeightSender(
+        mesh_device=device,
+        template_weights=weights_ref_hf_dict(model),
+        kvm_url=url,
+        pb_path=str(tmp_path / "pd_fail.pb"),
+    )
+    tok = types.SimpleNamespace(decode=lambda ids, **kw: "ok")
+    src = dgen_async_rollout_batch_source.DGenAsyncRolloutBatchSource(
+        worker_url=url,
+        control_url=url,
+        weight_sender=sender,
+        prompts=[[1, 2]],
+        extra_columns={},
+        batch_prompts=1,
+        tokenizer=tok,
+        reward_funcs=[lambda completions, **kw: [1.0] * len(completions)],
+        num_generations=1,
+        max_completion_length=4,
+        weight_sync_every=1,
+        max_staleness=1,
+    )
+    try:
+        src.update_weights(model, step=0)
+        assert src._pd_mode is True
+        fail_landing["on"] = True
+        src.update_weights(model, step=1)
+        src.close()
+        with pytest.raises(RuntimeError, match="HTTP 500.*decode-0 unreachable"):
+            src._raise_if_background_error()
+    finally:
+        src.close()
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5.0)
+
+
+def test_dgen_async_with_disaggregated_pd_coordinator_and_dynamo_frontend_on_device(tmp_path):
+    device = _device()
+    model = _make_tiny_llama()
+    migrated_targets: List[Tuple[str, int]] = []
+    mig_lock = threading.Lock()
+
+    class _KvmHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            with mig_lock:
+                migrated_targets.append((str(body.get("receiver")), int(body["dst_slot"])))
+            raw = json.dumps({"status": "SUCCESSFUL", "duration_ms": 1.0}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    kvm_srv, kvm_th, kvm_url = _serve_http(_KvmHandler)
+    pd_version = {"v": 0}
+
+    def _make_pd_worker():
+        st = {"active_slot": 0, "weight_version": 0}
+
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _reply(self, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/landing_slot":
+                    self._reply({"landing_slot": 1 - st["active_slot"], "active_version": st["weight_version"]})
+                else:
+                    self._reply({"status": "ok", "active_slot": st["active_slot"]})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                if self.path == "/pause_generation":
+                    self._reply({"status": "ok", "landing_slot": 1 - st["active_slot"]})
+                elif self.path == "/commit_weights":
+                    st["active_slot"] = int(body["slot"])
+                    st["weight_version"] = int(body["weight_version"])
+                    pd_version["v"] = st["weight_version"]
+                    self._reply({"status": "ok", "weight_version": st["weight_version"]})
+                else:
+                    self._reply({"status": "ok"})
+
+        return _serve_http(_H)
+
+    p_srv, p_th, p_url = _make_pd_worker()
+    d_srv, d_th, d_url = _make_pd_worker()
+    coord_srv, coord = pd_weight_coordinator.start_pd_coordinator_server(
+        [
+            pd_weight_coordinator.PDPoolMember("p0", "prefill", p_url, "prefill-0"),
+            pd_weight_coordinator.PDPoolMember("d0", "decode", d_url, "decode-0"),
+        ],
+        host="127.0.0.1",
+        port=0,
+    )
+    coord_th = threading.Thread(target=coord_srv.serve_forever, daemon=True)
+    coord_th.start()
+    coord_url = f"http://127.0.0.1:{coord_srv.server_address[1]}"
+
+    class _DynamoFrontend(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            assert self.path == "/v1/completions"
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            assert isinstance(body["prompt"], list)
+            resp = {
+                "choices": [
+                    {
+                        "text": "",
+                        "token_ids": [42, 43, 44],
+                        "logprobs": {"token_logprobs": [-0.1, -0.2, -0.3]},
+                        "nvext": {"weight_version": pd_version["v"]},
+                    }
+                ]
+            }
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    dyn_srv, dyn_th, dyn_url = _serve_http(_DynamoFrontend)
+    sender = kvm_weight_bridge.KvmWeightSender(
+        mesh_device=device,
+        template_weights=weights_ref_hf_dict(model),
+        kvm_url=kvm_url,
+        pb_path=str(tmp_path / "pd_train.pb"),
+    )
+    tok = types.SimpleNamespace(decode=lambda ids, **kw: "42")
+    src = dgen_async_rollout_batch_source.DGenAsyncRolloutBatchSource(
+        worker_url=dyn_url,
+        control_url=coord_url,
+        frontend_kind="dynamo",
+        frontend_model="meta-llama/Llama-3.2-1B-Instruct",
+        weight_sender=sender,
+        prompts=[[1, 2], [3, 4]],
+        extra_columns={},
+        batch_prompts=1,
+        tokenizer=tok,
+        reward_funcs=[lambda completions, **kw: [1.0] * len(completions)],
+        num_generations=2,
+        max_completion_length=6,
+        weight_sync_every=1,
+        max_staleness=2,
+    )
+    try:
+        src.update_weights(model, step=0)
+        assert sorted(migrated_targets) == [("decode-0", 1), ("prefill-0", 1)]
+
+        it = iter(src)
+        b0 = next(it)
+        assert b0.rollout.completions == [[42, 43, 44], [42, 43, 44]]
+
+        migrated_targets.clear()
+        src.update_weights(model, step=1)
+        src.close()
+        assert sorted(migrated_targets) == [("decode-0", 0), ("prefill-0", 0)]
+        assert pd_version["v"] == 1
+        assert len(src.sync_history) == 2
+        assert src.sync_history[1].overlapped is True
+    finally:
+        src.close()
+        coord.close()
+        for srv, th in (
+            (dyn_srv, dyn_th),
+            (coord_srv, coord_th),
+            (p_srv, p_th),
+            (d_srv, d_th),
+            (kvm_srv, kvm_th),
+        ):
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5.0)
+
+
+def test_pd_weight_coordinator_handles_plaintext_ok_health():
+    class _PlainHealthHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/health":
+                raw = b"OK"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    p_srv, p_th, p_url = _serve_http(_PlainHealthHandler)
+    d_srv, d_th, d_url = _serve_http(_PlainHealthHandler)
+    coord = pd_weight_coordinator.PDWeightCoordinator(
+        [
+            pd_weight_coordinator.PDPoolMember("p0", "prefill", p_url, "prefill-0"),
+            pd_weight_coordinator.PDPoolMember("d0", "decode", d_url, "decode-0"),
+        ]
+    )
+    try:
+        health = coord.health()
+        assert health["status"] == "ok"
+        assert health["members"]["p0"]["raw"] == "OK"
+        assert health["members"]["d0"]["raw"] == "OK"
+    finally:
+        coord.close()
+        for srv, th in ((p_srv, p_th), (d_srv, d_th)):
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5.0)

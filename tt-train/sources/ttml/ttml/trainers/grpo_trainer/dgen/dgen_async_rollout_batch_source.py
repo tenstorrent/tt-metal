@@ -8,19 +8,21 @@ Overlaps rollout generation and disaggregated DRAM weight migration with trainer
 forward/backward:
 
 1. **Credit-gated rollout producer thread**: generates and scores batches against
-   ``worker_url`` into a bounded ``queue.Queue``. A semaphore of size
+   ``worker_url`` (SGLang ``/generate``, Dynamo ``/v1/completions``, or multi-turn
+   agent orchestrator) into a bounded ``queue.Queue``. A semaphore of size
    ``rollout_queue_capacity`` gates batch generation so the producer only starts a
-   batch when queue space is available (no wasted generation or uncounted drops).
-2. **Overlapped single-slot weight sync**:
-   - Initial push (``version == 0``) runs synchronously before starting the
-     rollout producer so the worker never generates on uninitialized weights.
-   - Subsequent pushes join the previous background sync thread (including its
-     commit and resume) before packing live weights into the trainer publish pad,
-     then spawn a background thread that streams into receiver ``slot 0`` while
-     the worker continues generating from its model weight buffers, followed by
-     ``POST /pause_generation`` -> ``POST /commit_weights`` ->
-     ``POST /flush_cache`` -> ``POST /resume_generation`` (with ``resume_generation``
-     guaranteed in a ``finally`` block after ``pause_generation``).
+   batch when queue capacity is available.
+2. **Overlapped weight sync**:
+   - Single-worker mode migrates into receiver ``slot 0`` while the worker serves
+     from its model weight buffers.
+   - Disaggregated PD mode queries ``GET {control_url}/landing_slot`` for the PD
+     member target list and fans out concurrently via ``migrate_packed_multi()``.
+     Errors from ``/landing_slot`` fail fast (never silently falling back to
+     ``/health`` without targets).
+   - Micro-pause swap runs ``pause_generation -> commit_weights -> flush_cache ->
+     resume_generation`` with ``resume_generation`` attempted in a ``finally``
+     block (a PD coordinator refuses to resume after a partial commit so mixed
+     weights are never served).
 3. **Staleness gating**: mirrors :class:`AsyncRemoteRolloutBatchSource` —
    drops queued batches with ``step - batch.weight_version > max_staleness``
    and reports ``rollouts_dropped``.
@@ -92,6 +94,8 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         agent_orchestrator_url: Optional[str] = None,
         env_id: str = "calc",
         max_turns: int = 4,
+        frontend_kind: str = "sglang",
+        frontend_model: Optional[str] = None,
     ) -> None:
         if rollout_queue_capacity < 1:
             raise ValueError(f"rollout_queue_capacity must be >= 1, got {rollout_queue_capacity}")
@@ -100,6 +104,8 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         self.agent_orchestrator_url = agent_orchestrator_url.rstrip("/") if agent_orchestrator_url else None
         self._env_id = str(env_id)
         self._max_turns = int(max_turns)
+        self._frontend_kind = str(frontend_kind)
+        self._frontend_model = frontend_model
         self.weight_sender = weight_sender
         self._prompts = prompts
         self._extra_columns = extra_columns
@@ -118,6 +124,7 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
 
         self._step: int = 0
         self._pushed_version: Optional[int] = None
+        self._pd_mode: bool = False
         self._queue: "queue.Queue[Optional[ScoredRolloutBatch]]" = queue.Queue(maxsize=int(rollout_queue_capacity))
         self._slots = threading.Semaphore(int(rollout_queue_capacity))
         self._stop_event = threading.Event()
@@ -171,7 +178,8 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
             top_k=self._top_k,
             top_p=self._top_p,
             timeout_s=self._request_timeout_s,
-            fallback_weight_version=None,
+            frontend_kind=self._frontend_kind,
+            frontend_model=self._frontend_model,
         )
         return output_ids, logprobs, wver, None
 
@@ -279,7 +287,30 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         self._raise_if_background_error()
         return time.perf_counter() - t0
 
+    @staticmethod
+    def _parse_targets(resp: Dict[str, Any]) -> Optional[List[Tuple[Optional[str], int]]]:
+        raw = resp.get("targets")
+        if not isinstance(raw, list) or not raw:
+            return None
+        return [(t.get("kvm_id"), int(t["landing_slot"])) for t in raw]
+
+    def _query_pd_targets(self) -> Tuple[int, Optional[List[Tuple[Optional[str], int]]]]:
+        """Query PD landing targets when in PD mode; fail fast on coordinator/member errors."""
+        if not self._pd_mode:
+            return 0, None
+        resp = http_json(
+            f"{self.control_url}/landing_slot",
+            None,
+            method="GET",
+            timeout_s=self._request_timeout_s,
+        )
+        targets = self._parse_targets(resp)
+        if not targets:
+            raise RuntimeError(f"PD coordinator {self.control_url}/landing_slot returned no targets: {resp}")
+        return int(resp["landing_slot"]), targets
+
     def _commit_and_swap(self, version: int, *, dst_slot: int = 0) -> Tuple[float, float, float, float]:
+        flush_base = self.control_url if (self._pd_mode or self._frontend_kind == "dynamo") else self.worker_url
         t0 = time.perf_counter()
         if self.agent_orchestrator_url is not None:
             http_json(
@@ -312,7 +343,7 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
 
             t0 = time.perf_counter()
             http_json(
-                f"{self.worker_url}/flush_cache",
+                f"{flush_base}/flush_cache",
                 {},
                 method="POST",
                 timeout_s=self._request_timeout_s,
@@ -351,14 +382,75 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
 
     def _sync_initial_v0(self, model: Any) -> float:
         t_all = time.perf_counter()
-        weights = weights_ref_hf_dict(model)
-        transfer_stats = self.weight_sender.send_weights(weights, dst_slot=0)
-        pause_s, commit_s, flush_s, resume_s = self._commit_and_swap(0, dst_slot=0)
+        t0 = time.perf_counter()
+        pause_resp = http_json(
+            f"{self.control_url}/pause_generation",
+            {},
+            method="POST",
+            timeout_s=self._request_timeout_s,
+        )
+        landing_slot = int(pause_resp.get("landing_slot", 0))
+        targets = self._parse_targets(pause_resp)
+        if targets is not None:
+            self._pd_mode = True
+        flush_base = self.control_url if (self._pd_mode or self._frontend_kind == "dynamo") else self.worker_url
+        pause_s = time.perf_counter() - t0
+
+        commit_s = 0.0
+        flush_s = 0.0
+        resume_s = 0.0
+        body_failed = False
+        try:
+            weights = weights_ref_hf_dict(model)
+            if targets is not None and len(targets) > 1:
+                transfer_stats = self.weight_sender.send_weights_multi(weights, targets)
+            else:
+                transfer_stats = self.weight_sender.send_weights(weights, dst_slot=landing_slot)
+
+            t0 = time.perf_counter()
+            http_json(
+                f"{self.control_url}/commit_weights",
+                {"slot": landing_slot, "weight_version": 0},
+                method="POST",
+                timeout_s=self._request_timeout_s,
+            )
+            commit_s = time.perf_counter() - t0
+
+            t0 = time.perf_counter()
+            http_json(
+                f"{flush_base}/flush_cache",
+                {},
+                method="POST",
+                timeout_s=self._request_timeout_s,
+            )
+            flush_s = time.perf_counter() - t0
+        except BaseException:
+            body_failed = True
+            raise
+        finally:
+            t0 = time.perf_counter()
+            try:
+                http_json(
+                    f"{self.control_url}/resume_generation",
+                    {},
+                    method="POST",
+                    timeout_s=self._request_timeout_s,
+                )
+                resume_s = time.perf_counter() - t0
+            except Exception as resume_exc:  # noqa: BLE001
+                if body_failed:
+                    logger.warning(
+                        "[dgen_async] best-effort /resume_generation after failed initial v0 sync also failed: %s",
+                        resume_exc,
+                    )
+                else:
+                    raise
+
         total_s = time.perf_counter() - t_all
         self._pushed_version = 0
         stats = DGenAsyncSyncStats(
             version=0,
-            dst_slot=0,
+            dst_slot=landing_slot,
             pause_s=pause_s,
             transfer=transfer_stats,
             commit_s=commit_s,
@@ -372,7 +464,8 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         with self._sync_lock:
             self.sync_history.append(stats)
         logger.info(
-            "[dgen_async] initial v=0 slot=0 migrate=%.3fs (%.2f GB/s) commit=%.3fs total=%.3fs",
+            "[dgen_async] initial v=0 slot=%d migrate=%.3fs (%.2f GB/s) commit=%.3fs total=%.3fs",
+            landing_slot,
             transfer_stats.migrate_rpc_s,
             transfer_stats.rpc_gbps,
             commit_s,
@@ -405,14 +498,16 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         def _bg_publish() -> None:
             t_bg = time.perf_counter()
             try:
-                # 1. Stream weights into receiver slot 0 while the worker generates from its model buffers.
-                transfer_stats = self.weight_sender.migrate_packed(dst_slot=0, pad_copy_s=pad_copy_s)
-                # 2. Micro-pause + commit slot 0 into model buffers + prefix cache flush + resume.
-                pause_s, commit_s, flush_s, resume_s = self._commit_and_swap(next_version, dst_slot=0)
+                landing_slot, targets = self._query_pd_targets()
+                if targets is not None and len(targets) > 1:
+                    transfer_stats = self.weight_sender.migrate_packed_multi(targets, pad_copy_s=pad_copy_s)
+                else:
+                    transfer_stats = self.weight_sender.migrate_packed(dst_slot=landing_slot, pad_copy_s=pad_copy_s)
+                pause_s, commit_s, flush_s, resume_s = self._commit_and_swap(next_version, dst_slot=landing_slot)
                 total_s = pad_copy_s + (time.perf_counter() - t_bg)
                 stats = DGenAsyncSyncStats(
                     version=next_version,
-                    dst_slot=0,
+                    dst_slot=landing_slot,
                     pause_s=pause_s,
                     transfer=transfer_stats,
                     commit_s=commit_s,
@@ -426,9 +521,10 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
                 with self._sync_lock:
                     self.sync_history.append(stats)
                 logger.info(
-                    "[dgen_async] v=%d slot=0 trainer_block=%.3fs (join=%.3fs pack=%.3fs) "
+                    "[dgen_async] v=%d slot=%d trainer_block=%.3fs (join=%.3fs pack=%.3fs) "
                     "bg_migrate=%.3fs (%.2f GB/s) micro_pause=%.3fs commit=%.3fs bg_total=%.3fs",
                     next_version,
+                    landing_slot,
                     trainer_block_s,
                     prev_join_s,
                     pad_copy_s,
