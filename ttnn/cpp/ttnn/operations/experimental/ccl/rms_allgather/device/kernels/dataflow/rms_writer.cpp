@@ -7,6 +7,8 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
+#include "api/dataflow/global_semaphore.h"
+#include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "hostdevcommon/common_values.hpp"
 #include "api/buffer_types.hpp"
@@ -59,6 +61,7 @@ void kernel_main() {
     // rectangle size or noc_async_write_barrier() will wait forever.
     constexpr uint32_t num_mcast_dests = get_compile_time_arg_val(24);
     constexpr auto gamma_args = TensorAccessorArgs<25>();
+    constexpr auto stats_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
 
     Noc noc_obj;
     DataflowBuffer cb_packet_header(reserved_packet_header_cb_id);
@@ -114,26 +117,19 @@ void kernel_main() {
     tt_l1_ptr uint32_t* segment_args = (tt_l1_ptr uint32_t*)(get_arg_addr(base_post_rt + 6));
 #endif
 
-    const uint32_t out_single_tile_size_bytes = get_tile_size(cb_out);
     const uint32_t eps = get_arg_val<uint32_t>(base_post_rt + 1);
     generate_bcast_col_scalar(cb_eps_obj, eps);
     const uint32_t iteration_number = get_arg_val<uint32_t>(arg_idx++);
-    const size_t out_ready_sem_bank_addr = get_arg_val<uint32_t>(arg_idx++);
+    GlobalSemaphore out_ready_sem(get_arg_val<uint32_t>(arg_idx++));
     uint32_t out_ready_sem_wait_value = get_arg_val<uint32_t>(arg_idx++);
-    ttnn::ccl::address_t tensor_address0 = get_arg_val<ttnn::ccl::address_t>(arg_idx++);
+    const uint32_t stats_address = get_arg_val<uint32_t>(arg_idx++);
     // Start the all gather part
     if (iteration_number == 0) {
         // Do this only on one of the cores
-
-        // To do add these to Program Factory on i=0 case
-        uint32_t first_core_tile_start_offset = get_arg_val<uint32_t>(arg_idx++);
-        uint32_t num_cores = get_arg_val<uint32_t>(arg_idx++);
+        const uint32_t stats_shard_id = get_arg_val<uint32_t>(arg_idx++);
+        const uint32_t stats_shard_offset_bytes = get_arg_val<uint32_t>(arg_idx++) * tensor0_page_size;
         const uint8_t out_ready_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
         const uint8_t out_ready_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-        tt_l1_ptr uint32_t* core_noc_x = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
-        arg_idx += num_cores;
-        tt_l1_ptr uint32_t* core_noc_y = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
-        arg_idx += num_cores;
         auto fabric_connection =
             FabricConnectionManager::build_from_args<FabricConnectionManager::BUILD_AND_OPEN_CONNECTION_START_ONLY>(
                 arg_idx);
@@ -145,63 +141,72 @@ void kernel_main() {
         cb_packet_header.reserve_back(1);
         auto packet_header_buffer_addr_backward = cb_packet_header.get_write_ptr();
         cb_packet_header.push_back(1);
-        cb_packet_header.reserve_back(1);
-        auto packet_header_buffer_seminc = cb_packet_header.get_write_ptr();
-        cb_packet_header.push_back(1);
-        // pre-populate packet headers
         volatile PACKET_HEADER_TYPE* pkt_hdr_forward =
             reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_addr_forward);
         volatile PACKET_HEADER_TYPE* pkt_hdr_backward =
             reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_addr_backward);
-        pkt_hdr_forward->to_chip_multicast(
-            tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(num_targets_forward_direction)});
-        pkt_hdr_backward->to_chip_multicast(
-            tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(num_targets_backward_direction)});
         fabric_connection.open_finish();
-        // 1. mcast via fabric to remote tensor addresses
-        uint32_t tiles_read = 0;
-        uint32_t shard_tile_id = first_core_tile_start_offset;
-        uint32_t core_id = 0;
-        auto* pkt_hdr = reinterpret_cast<PACKET_HEADER_TYPE*>(packet_header_buffer_seminc);
-        uint64_t out_ready_sem_noc_addr_in_pkt =
-            safe_get_noc_addr(out_ready_sem_noc0_x, out_ready_sem_noc0_y, out_ready_sem_bank_addr, 0);
-        // Send data and the semaphore with the last tile
-        uint32_t num_tiles_to_read_this_core = 1;
-        cb_to_allgather_writer_obj.wait_front(num_tiles_to_read_this_core);
-        size_t l1_read_addr = cb_to_allgather_writer_obj.get_read_ptr();
-        uint64_t noc0_dest_noc_addr = safe_get_noc_addr(core_noc_x[core_id], core_noc_y[core_id], tensor_address0, 0);
-        noc0_dest_noc_addr += shard_tile_id * tensor0_page_size;
-        fused_write_atomic_and_advance_local_read_address_for_fabric_write(
-            noc0_dest_noc_addr,
-            pkt_hdr_forward,
-            pkt_hdr_backward,
-            fabric_connection,
-            l1_read_addr,
+        // 1. mcast via fabric to remote tensor addresses: data and the semaphore increment in one packet
+        const auto stats = TensorAccessor(stats_args, stats_address);
+        const ShardView stats_shards(stats);
+        // Fabric packets carry NOC0 addresses.
+        const Noc fabric_noc(0);
+        cb_to_allgather_writer_obj.wait_front(1);
+        noc_obj.async_write(
+            cb_to_allgather_writer_obj,
+            stats_shards.shard(stats_shard_id, noc_obj.get_noc_id()),
             tensor0_page_size,
-            out_ready_sem_noc_addr_in_pkt,
-            1,  // increment 1
-            false);
+            {},
+            {.offset_bytes = stats_shard_offset_bytes});
+        const auto stats_shard_noc0 = stats_shards.shard(stats_shard_id, fabric_noc.get_noc_id());
+        if (fabric_connection.has_forward_connection()) {
+            out_ready_sem.write_and_up(
+                fabric_connection.get_forward_connection(),
+                pkt_hdr_forward,
+                GlobalSemaphore::ToChips{1, static_cast<uint8_t>(num_targets_forward_direction)},
+                fabric_noc,
+                cb_to_allgather_writer_obj,
+                {},
+                stats_shard_noc0,
+                {.offset_bytes = stats_shard_offset_bytes},
+                tensor0_page_size,
+                out_ready_sem_noc0_x,
+                out_ready_sem_noc0_y,
+                1,
+                false);
+        }
+        if (fabric_connection.has_backward_connection()) {
+            out_ready_sem.write_and_up(
+                fabric_connection.get_backward_connection(),
+                pkt_hdr_backward,
+                GlobalSemaphore::ToChips{1, static_cast<uint8_t>(num_targets_backward_direction)},
+                fabric_noc,
+                cb_to_allgather_writer_obj,
+                {},
+                stats_shard_noc0,
+                {.offset_bytes = stats_shard_offset_bytes},
+                tensor0_page_size,
+                out_ready_sem_noc0_x,
+                out_ready_sem_noc0_y,
+                1,
+                false);
+        }
 
         fabric_connection.close_start();
-        cb_to_allgather_writer_obj.pop_front(num_tiles_to_read_this_core);
+        cb_to_allgather_writer_obj.pop_front(1);
         // increment locally
-        uint64_t out_ready_sem_noc_addr =
-            safe_get_noc_addr(out_ready_sem_noc0_x, out_ready_sem_noc0_y, out_ready_sem_bank_addr);
-        volatile tt_l1_ptr uint32_t* out_ready_sem_bank_addr_ptr =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem_bank_addr);
         if constexpr (num_links == 1) {
             // We deduct the local increment from the target semaphore value as we don't need internal synchronization
-            noc_semaphore_wait(out_ready_sem_bank_addr_ptr, out_ready_sem_wait_value - 1);
+            out_ready_sem.wait(out_ready_sem_wait_value - 1);
         } else {
             // if multiple links then we need to also ensure the local ones have completed by having them also
             // increment the semaphore and including them in the total
-            noc_semaphore_inc(out_ready_sem_noc_addr, 1);
-            noc_semaphore_wait(
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem_bank_addr), out_ready_sem_wait_value);
+            out_ready_sem.up(noc_obj, out_ready_sem_noc0_x, out_ready_sem_noc0_y, 1);
+            out_ready_sem.wait(out_ready_sem_wait_value);
         }
 
         // 4. global semaphore reset
-        noc_semaphore_set(out_ready_sem_bank_addr_ptr, 0);
+        out_ready_sem.set(0);
         // Signal the other local cores that the semaphore has returned
 
         stats_set_sem.set(VALID);
@@ -225,23 +230,32 @@ void kernel_main() {
     cb_signaling.push_back(1);
 
     if constexpr (fuse_gamma) {
-        const uint32_t gamma_tile_bytes = get_tile_size(cb_gamma);
+        const uint32_t gamma_tile_bytes = cb_gamma_obj.get_tile_size();
         const auto gamma = TensorAccessor(gamma_args, gamma_addr);
 
         constexpr uint32_t bytes_in_faceline = FLOAT32_DTYPE_GAMMA ? 64 : 32;
         constexpr uint32_t bytes_in_two_facelines = bytes_in_faceline * 2;
         constexpr uint32_t mask_read_tile_offset_bytes = FLOAT32_DTYPE_GAMMA ? 1024 : 512;
 
-        uint32_t l1_write_addr_gamma = cb_gamma_obj.get_write_ptr();
+        const UnicastEndpoint local_ep;
         cb_gamma_obj.reserve_back(block_w);
         for (uint32_t w = 0; w < block_w; w++) {
             uint32_t tile_id = gamma_tile_start_id + w;
             noc_obj.async_read(
-                gamma, CoreLocalMem<uint8_t>(l1_write_addr_gamma), bytes_in_two_facelines, {.page_id = tile_id}, {});
-            uint64_t gamma_noc_addr = get_noc_addr(l1_write_addr_gamma + bytes_in_faceline);
+                gamma,
+                cb_gamma_obj,
+                bytes_in_two_facelines,
+                {.page_id = tile_id},
+                {.offset_bytes = w * gamma_tile_bytes});
             noc_obj.async_read_barrier();  // might be faster to do two separate read instead of barrier.
-            noc_async_read(gamma_noc_addr, l1_write_addr_gamma + mask_read_tile_offset_bytes, bytes_in_faceline);
-            l1_write_addr_gamma += gamma_tile_bytes;
+            noc_obj.async_read(
+                local_ep,
+                cb_gamma_obj,
+                bytes_in_faceline,
+                {.noc_x = my_x[noc_obj.get_noc_id()],
+                 .noc_y = my_y[noc_obj.get_noc_id()],
+                 .addr = cb_gamma_obj.get_write_ptr() + (w * gamma_tile_bytes) + bytes_in_faceline},
+                {.offset_bytes = (w * gamma_tile_bytes) + mask_read_tile_offset_bytes});
         }
         noc_obj.async_read_barrier();
         cb_gamma_obj.push_back(block_w);
