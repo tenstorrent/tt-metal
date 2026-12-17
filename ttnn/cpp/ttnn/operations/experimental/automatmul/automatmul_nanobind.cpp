@@ -4,6 +4,7 @@
 
 #include "automatmul_nanobind.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -676,8 +677,22 @@ void bind_automatmul(nb::module_& mod) {
             return std::map<std::string, uint64_t>{{"calls", s.calls},          {"planned", s.planned},
                                                    {"replanned", s.replanned},  {"plan_ns", s.plan_ns},
                                                    {"plan_max_ns", s.plan_max_ns}, {"evicted", s.evicted},
+                                                   {"imported", s.imported},
                                                    {"plan_cache_max", uint64_t(amm::plan_cache_max())}};
         });
+    mod.def(
+        "automatmul_export_plans",
+        [](tt::tt_metal::distributed::MeshDevice* device) { return amm::export_plans(device); }, nb::arg("device"),
+        R"doc(USE2: every call signature planned in this generation as JSON text, with the planning identity of this
+        process on `device` (amm.export_plans writes it to a file).)doc");
+    mod.def(
+        "automatmul_import_plans",
+        [](tt::tt_metal::distributed::MeshDevice* device, const std::string& text) {
+            return amm::import_plans(device, text);
+        },
+        nb::arg("device"), nb::arg("text"),
+        R"doc(USE2: read plans export_plans wrote (ValueError when the format version or the planning identity differs);
+        their call signatures then skip planning on their first calls. -> the number of plans read.)doc");
     mod.def("automatmul_clear_plans", &amm::clear_plans);
     mod.def(
         "automatmul_plan_cache_limit",
@@ -734,6 +749,10 @@ void bind_automatmul(nb::module_& mod) {
                 {"refused_full", s.refused_full()},
                 {"writes", s.writes()},
                 {"write_ns", s.write_ns()},
+                // USE2: the store's L1 on the whole device: bytes per core x worker cores x dies
+                {"l1_bytes_total", uint64_t(s.bytes_per_core()) * device->compute_with_storage_grid_size().x *
+                                       device->compute_with_storage_grid_size().y *
+                                       std::max<uint64_t>(1, device->num_devices())},
                 {"release_epoch", prim::argtab::release_epoch()}};
         },
         nb::arg("device"),
@@ -954,6 +973,11 @@ void bind_automatmul(nb::module_& mod) {
                 d["sub"] = nb::make_tuple(ci->sub->first, ci->sub->second);
             }
             d["io"] = ci->io;
+            nb::dict terms;  // USE2: the price's terms (DESIGN §2.53; README "Logging, stats and last_info")
+            for (const auto& [n, v] : ci->terms) {
+                terms[n.c_str()] = v;
+            }
+            d["terms"] = terms;
             return d;
         },
         nb::arg("layout"), R"doc(What the last call on this weight ran (mode and configuration), or None.)doc");

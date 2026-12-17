@@ -11,6 +11,7 @@
 #pragma STDC FP_CONTRACT OFF
 
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 #include <regex>
 #include <stdexcept>
@@ -44,6 +45,12 @@ PlanC from_bands(const BandsCand& c) {
     p.cs = c.cs;
     p.ks = c.ks;
     p.variant = c.v;
+    // USE2: estimate_plan's detail (us unless noted; clk GHz, busy_cyc busy core-cycles, *_bytes bytes)
+    const auto& d = c.det;
+    p.terms = {{"clk", d.clk},          {"t_bank", d.t_bank},     {"t_link", d.t_link},         {"act_end", d.act_end},
+               {"w_end", d.w_end},      {"comp_end", d.comp_end}, {"t_w", d.t_w},               {"wr_delay", d.wr_delay},
+               {"end", d.end},          {"busy_cyc", d.busy_cyc}, {"cores", double(d.cores)},   {"dram_bytes", d.dram_bytes},
+               {"noc_bytes", d.noc_bytes}};
     return p;
 }
 
@@ -59,6 +66,29 @@ bool same_plan(const PlanC& a, const PlanC& b) {
     return true;
 }
 }  // namespace
+
+void add_terms(std::vector<std::pair<std::string, double>>& out, const cost2d::Terms& t, const std::string& prefix) {
+    for (const auto& [n, v] : std::initializer_list<std::pair<const char*, double>>{
+             {"f", t.f}, {"rho", t.rho}, {"fill", t.fill}, {"compute", t.compute}, {"exp_in0", t.exp_in0},
+             {"exp_in1", t.exp_in1}, {"out_tail", t.out_tail}, {"busy", t.busy}, {"period", t.period},
+             {"cores", double(t.cores)}, {"nb", double(t.nb)}, {"disp", t.disp.disp}, {"replay10", t.disp.replay10}}) {
+        out.emplace_back(prefix + n, v);
+    }
+}
+
+void add_terms(std::vector<std::pair<std::string, double>>& out, const cost1d::Terms& t) {
+    for (const auto& [n, v] : std::initializer_list<std::pair<const char*, double>>{
+             {"f", t.f}, {"fill", t.fill}, {"compute", t.compute}, {"reload", t.reload}, {"blk_c", t.blk_c},
+             {"blk_in0_rd", t.blk_in0_rd}, {"blk_in0_mc", t.blk_in0_mc}, {"blk_in1_rd", t.blk_in1_rd},
+             {"exp_in0", t.exp_in0}, {"exp_in1", t.exp_in1}, {"out_w", t.out_w}, {"out_tail", t.out_tail},
+             {"cyc", t.cyc}, {"busy", t.busy}, {"cores", double(t.cores)}, {"nb", double(t.nb)}}) {
+        out.emplace_back(n, v);
+    }
+    if (t.disp) {
+        out.emplace_back("disp", t.disp->disp);
+        out.emplace_back("replay10", t.disp->replay10);
+    }
+}
 
 Planner::Planner(const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room) :
     w_(w), epi_(epi), cb_room_(cb_room), bp_(w, epi, cb_room) {}
@@ -143,6 +173,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             q.blocks = 1;
             q.P = 0;
             q.chunks = {b->second};
+            add_terms(q.terms, b->second.terms);  // USE2
             return q;
         }
         const auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg},
@@ -157,6 +188,9 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             q.blocks = r->second.size();
             q.P = 0;
             q.chunks = r->second;
+            for (size_t i = 0; i < q.chunks.size(); ++i) {  // USE2: each chunk's terms
+                add_terms(q.terms, q.chunks[i].terms, q.chunks.size() == 1 ? "" : "chunk" + std::to_string(i) + ".");
+            }
             p = q;
         }
         return p;
@@ -186,6 +220,7 @@ std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::o
             q.P = 0;
             q.cfg1d = r->cfg;
             q.cfg1d->fence_early = r->terms.fence_early;  // KRN7: the fence pick (DESIGN.md 2.41)
+            add_terms(q.terms, r->terms);  // USE2
             p = q;
         }
         it = plans1d_.emplace(key, p).first;
@@ -219,6 +254,10 @@ std::optional<PlanC> Planner::rows(uint32_t M, bool in_l1, bool out_l1) {
     p.Mt = sh->Mt;
     p.blocks = sh->NB;
     p.P = 0;
+    const auto& d = r->second;  // USE2: rows_estimate's detail (us unless noted)
+    p.terms = {{"clk", d.clk},         {"busy_cyc", d.busy_cyc}, {"dram_bytes", d.dram_bytes}, {"noc_bytes", d.noc_bytes},
+               {"act_max", d.act_max}, {"act_med", d.act_med},   {"t_w", d.t_w},               {"t_ch", d.t_ch},
+               {"comp_max", d.comp_max}, {"t_out", d.t_out}};
     return p;
 }
 
