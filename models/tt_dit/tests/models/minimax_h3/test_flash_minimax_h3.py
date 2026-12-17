@@ -1054,13 +1054,16 @@ def test_a_short_condition_stream_keeps_its_caps_rows_in_the_source_table(monkey
 
 
 def test_flash_limits_a_waveform_past_full_scale_by_its_peak_and_leaves_every_other_one_bit_for_bit():
-    hot = torch.tensor([[[0.5, -1.6, 0.8, 1.2]]])
-    scaled = pf.limit_waveform(hot, "scale")
-    assert scaled.abs().max() == 1.0 and (scaled.abs() >= 1.0).sum() == 1, "one sample at the peak, none clipped"
-    assert torch.allclose(scaled, hot / 1.6)  # the shape is kept
-    quiet = torch.tensor([[[0.5, -0.99, 0.0, 1.0]]])
-    assert torch.equal(pf.limit_waveform(quiet, "scale"), quiet), "a clip within full scale is byte-equal"
-    assert torch.equal(pf.limit_waveform(hot, "off"), hot.clamp(-1, 1)), "the off key is the hard clamp"
+    for peak in (1.001, 1.017, 1.6):  # the threshold is full scale: a peak just past it is scaled, not clamped
+        hot = torch.tensor([[[0.5, -peak, 0.8, 0.9 * peak]]])
+        scaled = pf.limit_waveform(hot, "scale")
+        assert scaled.abs().max() == 1.0 and (scaled.abs() >= 1.0).sum() == 1, "one sample at the peak, none clipped"
+        assert torch.allclose(scaled, hot / peak)  # the shape is kept
+        assert not (scaled == hot.clamp(-1, 1))[hot.abs() < peak].any(), "no other sample is the hard clamp's"
+        assert torch.equal(pf.limit_waveform(hot, "off"), hot.clamp(-1, 1)), "the off key is the hard clamp"
+    for peak in (0.7, 1.0):
+        quiet = torch.tensor([[[0.5, -peak, 0.3, peak]]])
+        assert torch.equal(pf.limit_waveform(quiet, "scale"), quiet), "a clip within full scale is byte-equal"
 
 
 def test_flash_decodes_audio_with_the_clamp_left_off_only_for_the_call_and_the_off_key_keeps_it(
