@@ -27,7 +27,7 @@ The tt-metal pieces are the media module (steps 1 and 2) and the splice (step 3)
 | `models/common/multimedia_store/` | `EmbeddingReader` (`reader.py`), the Mooncake reader (`mooncake_store.py`) and its `PREFILL_MEDIA_STORE_*` config (`config.py`) |
 | `models/demos/common/prefill/media/` (this folder) | `fetch_media`, `image_rows` and `report_failed` (`fetch.py`); `plan_media_splice` (`plan.py`); `MediaSpliceBuffers` and `splice_media` (`splice.py`); `StubEmbeddingReader` (`stub_reader.py`) and `stub_media_key` (`stub_keys.py`) |
 | `models/demos/common/prefill/prefill_chunk.py` | `MediaRef`, its H2D metadata layout and `validate_media_refs` |
-| `models/demos/common/prefill/docs/ADDING_A_PREFILL_MODEL.md` | Section 2.2: the runner's side of media refs |
+| `models/demos/common/prefill/docs/ADDING_A_PREFILL_MODEL.md` | The prefill adapter and runtime interfaces the splice plugs into |
 
 ## The media protocol
 
@@ -113,6 +113,26 @@ def embeddings(buf: memoryview, hidden: int) -> np.ndarray: ...  # [n_tokens, hi
 The prefill side (`image_rows` in `fetch.py`) and `StubEmbeddingReader` use exactly these three names, so a new
 model's `format.py` must provide them with the same meaning, even if its header differs.
 
+## Media refs in prefill
+
+With `PREFILL_MEDIA_MAX_REFS` = K > 0 (the same on every rank and in the engine; adapters get it as
+`PrefillRunParams.media_max_refs`), the first rank's H2D metadata continues after the chunk records with a ref count
+and up to K `MediaRef(chunk_index, start_pos, end_pos, media_key)` records (layout in `prefill_chunk.py`). The D2D,
+D2H and indices records keep their sizes.
+
+- **Validate.** The runner decodes the refs and checks them with `validate_media_refs`: each overlaps a non-empty
+  chunk of the forward, and they come in chunk order, then position order, without overlaps. A runtime may rely on
+  that order.
+- **Pass.** The runner gives them to the first rank's runtime as `media_refs=`: the forward's refs to
+  `prefill_forward`, or each chunk's own refs, renumbered to `chunk_index=0`, to `prefill_chunk`. It passes the
+  keyword only when there are refs.
+- **Positions.** `start_pos` and `end_pos` are absolute positions in the chunk's slot. A ref names the whole item even
+  when only part of it falls in the chunk, so an item that spans several chunks has a ref in each, and the runtime
+  replaces only the positions inside its own chunk.
+- **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, together with
+  `PREFILL_MTP_LEVELS > 0`, and above what one H2D socket page holds. With `PREFILL_USE_TRACE=1` it also needs
+  `supports_traced_media` (step 6 below).
+
 ## Integration steps
 
 1. **Encoder.** Port the vision tower and projector to ttnn, checked module by module against the Hugging Face
@@ -139,7 +159,8 @@ model's `format.py` must provide them with the same meaning, even if its header 
    `KimiK3Media` whole: their `load`, `encode` and `close` already handle the slot checks, the stub option, a second
    `load`, and freeing device tensors on failure (`_clear_frames`). Import ttnn only in `load`, `encode` and
    `device_params`: the service's front process runs the prepares and `expansion` without it.
-5. **Prefill splice.** On the prefill adapter, set `supports_media = True` and open the reader in `build_runtime` on
+5. **Prefill splice.** On the prefill adapter (`models/demos/common/prefill/docs/ADDING_A_PREFILL_MODEL.md` covers
+   the rest of the adapter), set `supports_media = True` and open the reader in `build_runtime` on
    the first rank when `params.media_max_refs > 0`: `MooncakeEmbeddingReader.open` when
    `MediaEmbeddingStoreConfig.from_env()` returns a config, else `StubEmbeddingReader(media_format, hidden)` when
    `PREFILL_MEDIA_STUB_EMBEDDINGS=1`, else refuse; close it if the build fails. Copy
@@ -183,8 +204,8 @@ model's `format.py` must provide them with the same meaning, even if its header 
 
 ### Sizing `max_media_refs`
 
-`PREFILL_MEDIA_MAX_REFS` (K) is the most media refs one forward's H2D metadata carries. Every prefill rank and the
-engine's `max_media_refs` must use the same K, and K = 0 turns media off.
+K, the most media refs one forward carries ([Media refs in prefill](#media-refs-in-prefill)), is a deployment
+choice; K = 0 turns media off.
 
 - **Rule.** K should be at least `forward_chunks` times the most multimedia items one `chunk_size` window of a prompt
   can overlap. The engine rejects a request with a window over K, and below the rule it holds a request's chunks back to
