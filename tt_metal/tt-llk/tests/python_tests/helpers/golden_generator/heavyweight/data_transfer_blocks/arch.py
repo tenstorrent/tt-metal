@@ -93,6 +93,8 @@ _QUASAR_L1 = L1Support(
             DataFormat.Int16,
             DataFormat.Int8,
             DataFormat.UInt8,
+            DataFormat.Int4,
+            DataFormat.UInt4,
         }
     ),
 )
@@ -128,6 +130,8 @@ class QuasarArch(ArchGolden):
             DataFormat.Int16: frozenset({DataFormat.Int16}),
             DataFormat.Int8: frozenset({DataFormat.Int8}),
             DataFormat.UInt8: frozenset({DataFormat.UInt8}),
+            DataFormat.Int4: frozenset({DataFormat.Int8}),
+            DataFormat.UInt4: frozenset({DataFormat.UInt8}),
         },
         to_dest_formats={
             **{f: _QUASAR_NARROW_FLOAT_DEST for f in MX_FORMATS},
@@ -177,6 +181,8 @@ class QuasarArch(ArchGolden):
         # Quasar's packer converts a 32-bit Dest itself, so it reads Dest's own
         # format. Wormhole and Blackhole let the gasket convert first.
         gasket_converts_wide_dest=False,
+        # Measured on the Quasar simulator only.
+        saturates_integer_output=True,
         dest_ties_away=False,
     )
 

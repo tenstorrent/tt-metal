@@ -625,7 +625,7 @@ for information that is `ops + architectures`.
 
 | Architecture | Has | Lacks |
 |---|---|---|
-| Quasar | MX — `MxFp8R`, `MxFp8P`, `MxFp4`, `MxInt8`, `MxInt4`, `MxInt2` | **No block float.** No `MxFp4_2x_A/B` — those are src-register formats, never L1 formats. |
+| Quasar | MX — `MxFp8R`, `MxFp8P`, `MxFp4`, `MxInt8`, `MxInt4`, `MxInt2`. Plain sign-magnitude `Int4` and unsigned `UInt4`. | **No block float.** No `MxFp4_2x_A/B` — those are src-register formats, never L1 formats. |
 | Wormhole · Blackhole | Block float — `Bfp8`, `Bfp8_b`, `Bfp4_b`, `Bfp2_b` | **No MX.** |
 
 Available today: `Op.DataCopy`, `Op.EltwiseBinary` and `Op.Matmul` on all
