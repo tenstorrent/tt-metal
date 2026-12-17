@@ -132,3 +132,18 @@ The coordinator's three conditions for going ahead under the rule of message id 
   HyperFlow: both arms in one job (coordinator 01:46 PST); 10 timed clips an arm (22 clips of 20.3 s plus load) do
   not fit a job's 600 s on blx04, so both arms take the largest equal count that fits, never under 5
   (`T2056_BATCH_FIT=1`, row `fit`); the count is written beside the row. No line and no bar changes.
+
+01:54 PST 12-17, outcomes read against the lines above (appended; no line and no bar changes)
+- Line 8 on the CPU scorer, HyperFlow: holds. Subject 0.96939 at 32 against bar 0.96588 (64: 0.96990, SD 0.00402);
+  background 0.95477 against 0.95068 (64: 0.95312, SD 0.00244); motion smoothness 0.99220 against 0.99204
+  (64: 0.99230, SD 0.00026); motion row +1.71 % +1.88 % +1.62 %. No missed line on HyperFlow.
+- Line 8 on the CPU scorer, LightX2V: holds. Subject 0.96664 against bar 0.96620 (64: 0.96680, SD 0.00060);
+  background 0.95243 against 0.94958 (64: 0.95118, SD 0.00160); motion smoothness 0.99106 against 0.99092
+  (64: 0.99118, SD 0.00026); motion row +1.52 % +1.63 % +1.55 %. No missed line on LightX2V.
+- LightX2V 10 at once (blx04 broker job 349, 10 timed clips an arm, both arms in one job): decode 1.438 s at 64,
+  1.232 s at 32, 0.206 s less; device seconds a clip 11.649 against 11.377; 0 program cache misses; host load
+  41-47 in the 64 arm, 37-44 in the 32 arm.
+- Motion in the windows (user msg 7080): line 6 (background swim) on LightX2V and HyperFlow is scored on a window
+  that leaves the moving subject out (camera 0.008 and 0.006 px a frame pair); on Flash the camera moves (1.201 px a
+  frame pair), so its line 6 and line 5 rows hold camera motion. Line 5 (still pixels by the clip's own mask) may
+  hold slow subject motion on every model. No stop rests on these rows alone.

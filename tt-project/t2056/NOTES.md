@@ -242,3 +242,18 @@ Kits to copy from (never edit there): tt-project/worktrees/t2054/tt-project/t205
 tt-project/worktrees/t2052/tt-project/t2052 (blx04 Flash voice job), tt-project/t2010 (HyperFlow on the lane),
 tt-project/t2055 (10 at once).
 
+
+## Since then (01:59 PST 12-17)
+
+- Flash note SENT to sulphur at 01:54 PST, note id d17e77e39ec8e072 (text: /home/smarton/fasth3/data/t2056/result/note-flash.txt),
+  on the coordinator's 01:53 PST word (message id 7089) that ltx-rt-mac's look at Flash is clean on seeds 42-44. ROWS note written.
+  The HyperFlow and LightX2V notes stay UNSENT until the coordinator passes ltx-rt-mac's look for each.
+- lx-b10 done: blx04 broker job 349, exit 0, 10 and 10 timed clips, decode 1.438 -> 1.232 s (0.206 s less).
+- hf-b10: blx04 broker job 352 started 01:55:32 PST with `T2056_BATCH_FIT=1` (the committed script): both arms in one job, 8 timed
+  clips an arm (row `fit`: requests 8, asked 10). The word to keep 10 an arm came after it was sent; per that word it runs to its
+  end, its row is labelled "8 at once", no second job. The kit script was set to `T2056_BATCH_FIT=0` 3 s after the start (no effect
+  on job 352); it only matters if the chain sends a second try for a cut arm.
+- Result message: `python3 /home/smarton/fasth3/data/t2056/result/mkmsg.py` (imports mkrows.py, reads lines-<m>.txt) prints the table
+  and each model's rows and lines.
+- Next: read job 352's rows (`python3 /home/smarton/fasth3/data/t2056/result/mkrows.py hf`), fill HF_STATUS in HANDOVER.md, append the
+  hf outcome to PASSLINE.md, commit with tp-commit, `tp-commit --check`, write result.json (`done`).

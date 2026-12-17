@@ -1,7 +1,8 @@
-# Task 2056: hand-over notes for the serving project (working file; NOT sent)
+# Task 2056: hand-over notes for the serving project (working file)
 
-Nothing here has gone to sulphur. The coordinator sends each model's note after ltx-rt-mac's look at that model's
-seam and hair pictures (message ids 7077, 7080). luma lines are read on raw clips; the serving host corrects them
+Sent: the Flash note only, to sulphur at 01:54 PST 12-17, note id d17e77e39ec8e072 (on the coordinator's 01:53 PST
+word that ltx-rt-mac's look at Flash is in). NOT sent: the HyperFlow and LightX2V notes; each waits for the
+coordinator's word on ltx-rt-mac's look at that model's seam and hair pictures (message ids 7077, 7080). luma lines are read on raw clips; the serving host corrects them
 for users.
 
 Shared facts (all three models)
@@ -32,6 +33,8 @@ lines hold; under the rule of message id 3135 this went on to the 10 at once job
 checks: VBench on the CPU scorer (subject 0.91290 against bar 0.90960, background 0.94084 against 0.94015, motion
 smoothness 0.99466 against 0.99451), the seam and worst-frame looks, and the 2x hair crops at frames 0 and 8 on
 seeds 42-44 (no visible loss). Pictures and both arms' clips: /home/smarton/fasth3/private/t2056/flash/
+ltx-rt-mac's look (01:52 PST 12-17): clean on seeds 42, 43, 44 (no hair or beard loss at frames 0 and 8 or in
+sampled motion; no seam on any seed); seed 42's measured miss stands and the look alone does not clear it.
 
 - Single clip (job 325): decode 0.203 s less a clip at 32.
 - 10 at once (blx04 broker job 341, 10 timed clips an arm after one untimed): decode 1.418 s at 64 (1.410-1.423),
@@ -46,7 +49,21 @@ seeds 42-44 (no visible loss). Pictures and both arms' clips: /home/smarton/fast
 - against Console: not measured in this task (unverified); the matched Console baseline comes from task 2058
 HF_STATUS
 
-## LightX2V `h3-fast` (4 forwards, start picture, 10 s 1344x768; yyz2-c21u08 lane)
+## LightX2V `h3-fast` (4 forwards, start picture, 10 s 1344x768; pair on the yyz2-c21u08 lane, 10 at once on blx04)
 
 - against Console: not measured in this task (unverified); the matched Console baseline comes from task 2058
-LX_STATUS
+- Lines: every written line holds on seeds 42-44, no missed line. Luma PSNR of 32 against 64: 44.10 / 44.08 / 44.13 dB.
+  Seam, own luma, widest step at 32's column borders 1.008 / 1.007 / 1.003 x 64 (bar 1.10); seam on the difference
+  1.589 / 1.494 / 1.355 at the column borders, 2.042 / 2.172 / 2.071 at the row borders (bar 2.48); detail and hair
+  band against the start picture at frames 0, 8, 24, 120: 32 is not below 64 on any seed; background swim 0.996 /
+  0.996 / 1.002 x 64 (the window leaves the subject out; camera 0.008 px a frame pair); luma within 0.06 grey level;
+  VBench on the CPU scorer: subject 0.96664 against bar 0.96620, background 0.95243 against 0.94958, motion
+  smoothness 0.99106 against 0.99092; sound equal. Looks: no seam at 32 that 64 lacks, hair crops alike.
+- Single clip (lane, host load 7-10): decode 1.399 s at 64, 1.193 s at 32: 0.206 s less; whole clip 11.145 against
+  10.946 s.
+- 10 at once (blx04 broker job 349, 10 timed clips an arm after one untimed, host load 41-47 at 64 and 37-44 at 32):
+  decode 1.438 s at 64 (1.417-1.447), 1.232 s at 32 (1.218-1.250): 0.206 s less. Device seconds a clip 11.649 at 64,
+  11.377 at 32 (0.272 s less; 0.062 s of that is the encoder reading slower in the 64 arm at the higher load, which
+  is not the change). 4 forwards, 0 program cache misses on timed clips, AICLK 1350.
+- Pictures and both arms' clips: /home/smarton/fasth3/private/t2056/lx/
+- Worker type: `h3-fast`.
