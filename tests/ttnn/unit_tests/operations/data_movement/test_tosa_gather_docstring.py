@@ -15,6 +15,13 @@ from tests.ttnn.utils.docstring_support import (
     interleaved_memory_config,
 )
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
+from tt_py_test_utils_common.utility_functions import is_quasar
+
+# The ttnn.tosa_gather docstring says the op is not supported on Quasar.
+pytestmark = pytest.mark.skipif(
+    is_quasar() and "Not supported on Quasar" in ttnn.tosa_gather.__doc__,
+    reason="ttnn.tosa_gather doesn't run on Quasar",
+)
 
 _INPUT_TABLE = "Supported dtypes and layouts for input tensor values"
 _INDEX_TABLE = "Supported dtypes and layouts for index tensor values"
