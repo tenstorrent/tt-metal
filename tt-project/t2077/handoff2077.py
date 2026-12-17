@@ -43,8 +43,8 @@ def main():
                                   "the voice -0.17 to 0.17)",
             "lip-sync": f"done: SyncNet LSE-D / LSE-C with S3FD on {n_sync} clips, a track on {n_track}; the 12 Flash clips of [task #2058](http://127.0.0.1:18701/#task=2058) all tracked; "
                         "no track marked on hedgehog, mallow and Console coffee, nothing forced",
-            "loudness-noise": f"done: integrated loudness, peak, full-scale samples and noise floor on all {n} clips; the two extra clips reproduce "
-                              "the owner's agent's -9.2 and -9.1 LUFS",
+            "loudness-noise": f"done: integrated loudness, peak, full-scale samples and noise floor on all {n} clips; the two extra clips read "
+                              "-9.2 and -9.0 LUFS (the owner's agent read -9.2 and -9.1)",
         },
         "artifacts": [str(O / f) for f in ("table.txt", "table.csv", "table.json", "summary.json", "SHA256SUMS")] + [
             "/home/smarton/fasth3/tt-metal/tt-project/t2077/score2077.py", "/home/smarton/fasth3/tt-metal/tt-project/t2077/table2077.py",
