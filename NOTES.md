@@ -311,3 +311,32 @@ Next steps, in order:
   ab-check beside task 840 (13.21 ms a call = compute 7.56, mask pass 2.34, waits 2.92) via fasth3-reconcile; which
   part of cut 1's 9.5 ms a call each bucket holds; gap against 8.0 s. Note name: ROWS 4 (ROWS 3 is the batch rows),
   `ttp note` + thread note (`--reply d78e3f3d5f85a3c6`). (3) After landing: small cleanup follow-up (coarse_size).
+
+## 14:50 PST 12-17 (run 8469, after the 3rd compaction)
+
+- Review of land head c106e1b18ce4 gave one block: with `trace_denoise` and a warm rung the first mode-full
+  stage was traced on local-attention programs never compiled. Fixed: base hook `_tile_warm(geometry)` (True in
+  base) is and-ed into `warm` in `_denoise`; Flash's is False until `_tile_stage` bound the routing at that rung
+  (`_c2s_warm`); Flash `release` drops the C2S state and `dispatch_record`. Tests: trace-release (new test,
+  mutation-checked), flash release, c2s stage. Task branch a4eb6c750959; land head now
+  **e4d923188bace8e932f56a282140f70cf8c1bfad** on origin/ltx-rt 294cf432c9e8 (1106 added lines).
+- Review of e4d923188bac: **pass** (3 notes, none blocking), written to `$TTP_RUN_DIR/ponytail.json`.
+- `ttp checks --target origin/ltx-rt --detach` on e4d923188bac started 14:43 PST in the land worktree
+  (`/home/smarton/fasth3/data/t2069/land`); result: `ttp checks --result <run dir>`. Then `ttp push --detach`
+  there (push.sh is stale: HEAD_WANT 188786f21201; run the steps by hand), then `ttp note "landed: ..."` and
+  `ttp obligation receipt o1132`.
+- The key-unset device proof (job 457) is from tree f57b88dd8e49, before this fix. The fix adds one
+  `_tile_warm` call that is True with the key unset; step 2d's control arm re-makes the proof on the new tree.
+- Coordinator update 14:25 PST: step 2d (sound-hold key, task 2076's arm audio4) goes ahead of step 2c
+  (kernel-zone profile of sparse_ring_sdpa). Milestone sound-hold-wavs due 17:30 PST (promised likely 16:15).
+- Step 2d design: Flash overrides `_denoise_lowres`; with C2S on and the new key set the coarse stage runs as
+  today, its stepped sound rows are dropped, the start noise goes on, and the full-size stage gets a fresh audio
+  scheduler `contract(n).modality_sigmas(audio_shift)` for its n forwards (4: 1.0, 0.8654, 0.4362, 0.1020).
+  Same as drive2076.py's `_run_denoise` (tt-project/t2076/drive2076.py:297-325). Also remove the dead
+  `size % 2` part of `coarse_size`.
+- Step 2c facts (task 840's tool): custom kernel marks (`t767_prof.hpp`, `prof840.py` patches the kernels,
+  `mkroot840.py` builds a runtime root, env `TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_DISABLE_PUSH_TO_TRACY=1
+  T767_PROF=1`); the staged build has ENABLE_TRACY=ON. `prof840.py` fails on the current streaming kernel at its
+  table line 688 (`CircularBuffer(cb_exp_max_diff).wait_front(stats_cap);`, rewritten by 5cb1f0c2f2ef): one
+  table line to re-pick. 840 ran on exabox through `exa840.sh`; a blx04 wrapper is needed. One profiled case
+  cold about 229 s, unprofiled about 200 s.
