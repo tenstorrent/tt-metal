@@ -167,20 +167,29 @@ int main() {
     mesh_workload.add_program(device_range, std::move(program));
     EnqueueMeshWorkload(cq, mesh_workload, false /* blocking */);
 
-    // Read back each device's result tile, in the same order as the tiles of `a`
+    // Read back each device's result tile, and keep it in line with that device's tile of `a`. On a mesh that spans
+    // several processes, ReadShard leaves `c_shard` empty for a device another process owns, so only this process's
+    // tiles are converted and checked.
     std::vector<uint32_t> result_data;
+    std::vector<uint32_t> a_local;
     result_data.reserve(a_data.size());
+    a_local.reserve(a_data.size());
+    offset = 0;
     for (const auto& coord : device_range) {
         std::vector<uint32_t> c_shard;
         ReadShard(cq, c_shard, c, coord, true /* blocking */);
-        c_shard = untilize_tile(c_shard);
-        result_data.insert(result_data.end(), c_shard.begin(), c_shard.end());
+        if (!c_shard.empty()) {
+            c_shard = untilize_tile(c_shard);
+            result_data.insert(result_data.end(), c_shard.begin(), c_shard.end());
+            a_local.insert(a_local.end(), a_data.begin() + offset, a_data.begin() + offset + words_per_device);
+        }
+        offset += words_per_device;
     }
 
     // Verify results
     auto transform_to_golden = [](const bfloat16& a) { return bfloat16(static_cast<float>(a) + val_to_add); };
     std::vector<uint32_t> golden_data =
-        pack_bfloat16_vec_into_uint32_vec(unpack_uint32_vec_into_bfloat16_vec(a_data, transform_to_golden));
+        pack_bfloat16_vec_into_uint32_vec(unpack_uint32_vec_into_bfloat16_vec(a_local, transform_to_golden));
 
     // Print partial results so we can see the output is correct (plus or minus some error due to BFP16 precision)
     std::cout << "Partial results: (note we are running under BFP16. It's going to be less accurate)\n";
