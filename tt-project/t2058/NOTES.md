@@ -233,3 +233,27 @@ Next step (the wake)
   through the server path (user msg #6996; the driver here calls the pipelines one clip at a time); (b) the cause of his
   guard on first + last with Sol after text clips in the same process (read of his tree, one job that prints which rows
   changed; nothing sent to him).
+
+## Run 8385 (04:50 PST 12-17 on): 10 at once rows, card row split
+
+Update 04:34 PST: rows posted in chat up to 04:27 PST are not posted again; the 10 at once rows run in this task; the card
+row is split by forward. Chain chain2058c ended 04:46 PST with every arm and both same-submit pairs complete (jobs 371-398).
+
+- Batch mode (kit commit 922c36b0b699): `drive2058.py` with `T2058_BATCH=10` runs `_run_batch`: one model load, per arm
+  (`T2058_BATCH_ARMS=served,hissol`) the Sol keys are set in the process before the calls (our pipeline reads them per
+  request, pipeline_minimax_h3.py:4547), one untimed clip (seed 41), then N requests from seed 42 back to back, hash and
+  export on one host thread behind; rows `warm`, `clip`, `ready`, `batch` in `out/<arm>/batch.jsonl`. N is lowered to fit
+  the job's 570 s (never under 5) and stated. `job2058.sh` arms `bh` (HyperFlow) and `bf` (Flash), phases `bt` (text) and
+  `be` (first + last). `b10rows2058.py <arm> <phase>` prints the line per arm beside the single-clip rows (ohd/ohc, ofd/ofc).
+- Chain: `T2058_STEPS="bf:bt bh:bt bf:be bh:be" ttp detach chain2058d ...` (run 8385), first job 401 (bf bt) 04:59 PST.
+  The chain posts one ROWS note per finished job (`sent-<arm>-<phase>` marks it) and books the box hours.
+- His tree at 10 at once: his runner is a one-clip bench test; 'not measured at 10 at once'.
+- Card row split (ohk, job 391, means of seeds 42-44): text: forward 1 dense 2.365 s (with 0.13 s set-up), forward 2 dense
+  2.236 s, forwards 3-8 sparse 1.517 / 1.503 / 1.507 / 1.504 / 1.498 / 1.501 s (sum 9.030, mean 1.505): 2.365 + 2.236 +
+  9.030 = 13.631 s = denoise; + text 0.21 + decode 1.44 + audio 0.07 + rest 0.02 = 15.36 s. First + last: forward 1 dense
+  2.759 s (0.13 s set-up), forward 2 dense 2.616 s, forwards 3-8 sparse 1.676 / 1.667 / 1.660 / 1.659 / 1.658 / 1.650 s (sum
+  9.970, mean 1.662): 15.345 s = denoise; + text 0.38 + decode 1.44 + audio 0.06 + rest 0.22 = 17.45 s.
+- 10 s pair folders of seed 42 (all arms of a model beside the proxy's dense clip): `pairs10-2058.sh` detached as pairs10,
+  to `/home/smarton/fasth3/private/t2058/pairs/{hyperflow,flash}-{st1-n243-t-s42,ex4-n243-e-s42}/`.
+- Next step: read each batch job (`b10rows2058.py`), check the `sol` field and forward time of each arm (the per-request
+  switch), then write result.json with the full table (table2058.py), the settings table, the split and the answers.
