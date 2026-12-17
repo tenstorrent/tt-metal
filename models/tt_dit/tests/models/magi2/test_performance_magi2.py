@@ -617,6 +617,21 @@ def _live_device_tensors() -> dict[int, tuple]:
     return out
 
 
+def _save_memory_dumps() -> None:
+    """Copies the device memory dumps (`ttnn.dump_device_memory_state`, under <logs dir>/generated/reports) to
+    $MAGI2_OUTPUT/memory."""
+    import glob
+    import shutil
+
+    out = os.path.join(os.environ.get("MAGI2_OUTPUT", "/tmp"), "memory")
+    os.makedirs(out, exist_ok=True)
+    roots = {os.environ.get("TT_METAL_LOGS_PATH", ""), os.environ.get("TT_METAL_HOME", ""), os.getcwd()}
+    for root in filter(None, roots):
+        for f in glob.glob(os.path.join(root, "**", "magi2_*sample_*.csv"), recursive=True):
+            shutil.copy(f, out)
+    logger.info(f"REFINER MEMORY dumps: {sorted(os.listdir(out))}")
+
+
 def _ccl_caches(ccl) -> dict:
     """GiB per device held by a CCLManager's persistent caches."""
     out = {}
@@ -666,9 +681,12 @@ def test_refiner_memory_after_preview(mesh_device):
     gc.collect()
     before = _live_device_tensors()
     log_dram(mesh_device, "before sample")
+    ttnn.dump_device_memory_state(mesh_device, "magi2_before_sample_")
     latent, _ = pipe.sample(text, null_text, seed=SEED, refs=refs)
     gc.collect()
     log_dram(mesh_device, "after sample")
+    ttnn.dump_device_memory_state(mesh_device, "magi2_after_sample_")
+    _save_memory_dumps()
     new = {k: v for k, v in _live_device_tensors().items() if k not in before}
     total = sum(v[2] for v in new.values())
     logger.info(f"REFINER MEMORY live tensors made in sample: {len(new)}, {total / 2**30:.3f} GiB per device")
