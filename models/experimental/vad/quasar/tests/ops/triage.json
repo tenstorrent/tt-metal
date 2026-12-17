@@ -1,0 +1,156 @@
+[
+  {
+    "platform": "ttsim",
+    "op": "softmax",
+    "case": "tt_mha_167_4",
+    "error": "inf/nan",
+    "area": "LLK",
+    "verified": true,
+    "cause": "The fp32 exp (_sfpu_exp_fp32_accurate_ in tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/ckernel_sfpu_exp.h) rounds a/ln2 with the 2^23 + 2^22 trick (_sfpu_round_to_nearest_int32_), valid only for |a/ln2| < 2^22, and nothing clamps a first. For x - rowmax in about [-1.67e7, -9.5e6] the integer exponent comes out wrong and exp gives NaN instead of 0. The case's input holds -1e9 mask values, so x - rowmax lands there.",
+    "fix": "Clamp a to exp's finite range (about [-88.7, 88.7]: below it the result is 0) before the rounding, in _sfpu_exp_fp32_accurate_.",
+    "evidence": "probe on ttsim 9b025a55: softmax rows of [0, -d], d log-spaced 1e1..1e9, give NaN exactly for d = 9.55e6..1.67e7; the case's input distribution gives the case's 1232 NaN; -1e9 or 0 alone give none. Same failure on ttsim v1.18.0."
+  },
+  {
+    "platform": "ttsim",
+    "error": "tile counter overflowed capacity",
+    "area": "ttnn op",
+    "verified": false,
+    "cause": "A kernel posts more tiles to a dataflow buffer than the buffer holds (ttsim tensix.cpp tile_counter_write_local); hardware would overwrite unread tiles. Here at the model's largest tensors: reshape of (101, 1800, 256), permute (1, 256, 10000), concat of two (1, 1, 46080, 64), typecast (6, 3072, 4, 2) row-major.",
+    "fix": "Size the dataflow buffer or the posted block so a post never exceeds the capacity, in the op's program factory.",
+    "evidence": "ttsim check only; the same failure at the same simulated cycle on ttsim v1.18.0, so not a ttsim change; the ops' program factories not read yet; reshape tt_mha_136 runs about 10.5 min on ttsim before the abort, so the default OP_TESTS_CASE_TIMEOUT (600 s) records it as a hang"
+  },
+  {
+    "error": "DFB 'in' has data format 'UInt32'",
+    "area": "tt-metal runtime",
+    "verified": true,
+    "cause": "is_supported_quasar (tt_metal/common/tt_backend_api_types.cpp) leaves out UInt32, so any dataflow buffer of uint32 fails validation (dfb.cpp:164), data movement included (to_layout, typecast from uint32). The model's index tensors stay uint32 because gather, embedding and fused_msda take only uint32 indices.",
+    "fix": "Allow UInt32 for dataflow buffers that the FPU never reads (data movement, SFPU), and refuse it in FPU ops instead.",
+    "evidence": "tt_backend_api_types.cpp is_supported_quasar has no UInt32 case"
+  },
+  {
+    "error": "Typecast to DataType::UINT32 is not supported on Quasar",
+    "area": "LLK",
+    "verified": true,
+    "cause": "The Quasar typecast has no uint32 / uint16 store mode in its LLK; typecast_device_op.cpp:129 refuses the output dtype.",
+    "fix": "Add the uint32 / uint16 SFPU store mode to the Quasar typecast LLK and lift the check.",
+    "evidence": "typecast_device_op.cpp:129 TT_FATAL and its message"
+  },
+  {
+    "op": "fused_msda_from_offsets",
+    "error": "fused_msda is not supported on Quasar",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "fused_msda_device_operation.cpp:80 refuses Quasar: the op has no Quasar port.",
+    "fix": "Port fused_msda to Quasar (dataflow buffers, Quasar kernels).",
+    "evidence": "fused_msda_device_operation.cpp:80 TT_FATAL"
+  },
+  {
+    "op": "gather",
+    "error": "is_uint16_32_on_quasar",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "On Quasar gather takes a uint32 / uint16 index only along the last dimension (gather.cpp:174); the model gathers along dim 0.",
+    "fix": "Support a non-last gather dim with uint32 indices on Quasar (transpose the dim last inside the op, or a dim-generic kernel).",
+    "evidence": "gather.cpp:174 TT_FATAL and its message"
+  },
+  {
+    "op": "conv2d",
+    "error": "overlap in target nodes",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The width-sharded Quasar conv2d factory puts the activation reader on the bounding box (wu_act) and weights + compute on the shard grid (wu_compute, conv2d_op_width_sharded_program_factory.cpp:824-833); the shard grid lies inside the box, and work units must not share nodes (work_unit.cpp:133). Every width-sharded conv2d fails so.",
+    "fix": "Give the activation reader its own work unit only on the box nodes outside the shard grid, and add it to the compute work unit's kernels on the shard grid.",
+    "evidence": "conv2d_op_width_sharded_program_factory.cpp:824-833; all three cases are WIDTH_SHARDED 1x1 stride-2 convs"
+  },
+  {
+    "op": "topk",
+    "error": "TopK stable=true is not supported on quasar",
+    "area": "LLK",
+    "verified": true,
+    "cause": "The bitonic top-k LLK implements the stable network only on Wormhole and Blackhole (topk_device_operation.cpp:214); the model asks for stable=True.",
+    "fix": "Implement the stable bitonic network in the Quasar top-k LLK.",
+    "evidence": "topk_device_operation.cpp:214 TT_FATAL and its message"
+  },
+  {
+    "op": "to_layout",
+    "case": "tt_mha_162",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "Tilizing a (1, 181800) row-major tensor puts a whole row, 5682 tiles, in one dataflow buffer on one core: 11.6 MB on Quasar, 23 MB on Blackhole, against 3.9 MB / 1.5 MB of L1.",
+    "fix": "Split a wide row into blocks of tiles in the tilize program factory.",
+    "evidence": "dataflow_buffer.cpp:1710 TT_FATAL on ttsim, the static DFB size check on Blackhole"
+  },
+  {
+    "op": "div",
+    "error": "DIV_FLOOR is not supported for a DataType::INT32",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The Quasar binary op's native factory does not admit int32 (binary_ng_device_operation.cpp:991).",
+    "fix": "Admit int32 DIV_FLOOR with a scalar in the native factory (SFPU int32 divide).",
+    "evidence": "binary_ng_device_operation.cpp select_program_factory, on Blackhole and ttsim"
+  },
+  {
+    "op": "divide",
+    "case": "tt_spatial_cross_attention_118",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "float32 a with bfloat16 b: the native factory lets only the float32 operand take a subtile broadcast, and here the bfloat16 b takes COL_B (binary_ng_device_operation.cpp:991).",
+    "fix": "Admit a bfloat16 broadcast operand beside a float32 one, or typecast b to float32 inside the op.",
+    "evidence": "binary_ng_device_operation.cpp select_program_factory message, on Blackhole and ttsim"
+  },
+  {
+    "op": "where",
+    "error": "WHERE_TTS is not supported for a DataType::FLOAT32",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "where with a scalar runs natively only when its condition and value are bfloat16 (binary_ng_device_operation.cpp:991); the model's are float32.",
+    "fix": "Admit float32 where with a scalar in the native factory.",
+    "evidence": "binary_ng_device_operation.cpp select_program_factory message, on Blackhole and ttsim"
+  },
+  {
+    "op": "remainder",
+    "error": "Expected integer scalar divisor",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The Quasar remainder of a uint32 tensor by an integer scalar (10) reaches the unary REMAINDER with a floating-point parameter, which unary_op_utils.cpp:438 refuses for uint32 input.",
+    "fix": "Pass the scalar as an integer for integer inputs in the Quasar remainder.",
+    "evidence": "unary_op_utils.cpp:438 TT_FATAL; the recorded divisor is the int 10"
+  },
+  {
+    "error": "untilize_with_unpadding: output_tensor_end Shape\\(\\[\\d+\\]\\) is out of range",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "A 1D TILE tensor ([768], [99]) is stored padded to [32, N]; the Quasar slice / add passes a rank-1 end to untilize_with_unpadding, which compares it with the padded shape's dim 0 (32).",
+    "fix": "Give untilize_with_unpadding an end of the padded rank for a 1D tensor, in the Quasar slice and the binary op's row-major path.",
+    "evidence": "untilize_with_unpadding.cpp:105 TT_FATAL, on Blackhole and ttsim"
+  },
+  {
+    "platform": "blackhole",
+    "error": "binary op (ADD|SUB|MUL|DIV) is not supported for a DataType::(FLOAT32|BFLOAT16)",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "On Blackhole the Quasar binary op has only the Metal 2.0 factory, which refuses a float32 subtile broadcast and mixed dtypes; the native factory that runs them is Quasar-only. Not a Quasar gap: these cases pass on ttsim.",
+    "fix": "None needed for Quasar.",
+    "evidence": "binary_ng_device_operation.cpp select_program_factory; the same cases pass on ttsim 9b025a55"
+  },
+  {
+    "platform": "blackhole",
+    "op": "multiply",
+    "case": "tt_head_290",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "uint32 times a scalar: the Quasar binary op does not admit uint32 on Blackhole; on Quasar the uint32 dataflow buffer fails first (the UInt32 row).",
+    "fix": "See the UInt32 row.",
+    "evidence": "the Blackhole and ttsim errors of this case"
+  },
+  {
+    "platform": "blackhole",
+    "op": "softmax",
+    "error": "DM threads, but the target architecture does not support multi-threaded kernels",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The Quasar softmax runs its reader and writer on several DM threads, which only Quasar has; Blackhole rejects the kernels (tt_metal/impl/metal2_host_api/program_spec/validation/kernel_spec.cpp). Not a Quasar gap.",
+    "fix": "None needed for Quasar. On Blackhole the model runs softmax on the host (VAD_HOST_FALLBACK=1).",
+    "evidence": "TTNN_QSR_SOFTMAX_THREADS=1,1,1 on Blackhole fails to build the kernels instead (BEVFormer port); 9 of these 10 cases pass on ttsim 9b025a55 (the tenth is the exp NaN, an LLK row)"
+  }
+]
