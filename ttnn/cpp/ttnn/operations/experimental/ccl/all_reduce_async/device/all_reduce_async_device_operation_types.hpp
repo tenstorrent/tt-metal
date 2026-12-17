@@ -99,7 +99,7 @@ struct AllReduceAsyncParams {
     // Compile-time attributes drive the default program-cache reflection hash and the canonical key
     // (ttsl::hash::hash_objects_with_default_seed + ttsl::hash::canonical_key)
     // semaphore is excluded because GlobalSemaphore is not part of the structural key;
-    // AllReduceAsyncMeshWorkloadFactory::override_runtime_arguments re-applies semaphore.address().
+    // AllReduceAsyncMeshWorkloadFactory::override_runtime_arguments rebinds the semaphore on every hit.
     static constexpr auto attribute_names = std::forward_as_tuple(
         "num_links",
         "ring_size",
