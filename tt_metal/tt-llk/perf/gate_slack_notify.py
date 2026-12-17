@@ -184,7 +184,7 @@ def _subject(ctx):
         author = _escape(ctx.get("author") or "unknown")
         return (
             f"on PR {pr}",
-            f"Author: `{author}`" + (f"  ·  `{commit}`" if commit else ""),
+            f"Author: *{author}*" + (f"  ·  `{commit}`" if commit else ""),
             f"{ctx.get('arch') or '?'} · {ctx.get('run_types') or '?'}",
         )
     bits = [
@@ -254,7 +254,7 @@ def build_text(status, rows, ctx):
         "",
     ]
     if ctx.get("pr_title"):
-        lines.insert(2, f"_{_escape(ctx['pr_title'])}_")
+        lines.insert(2, f"*{_escape(ctx['pr_title'])}*")
     lines += regression_body(rows, ctx)
     return "\n".join(lines)
 

@@ -151,7 +151,7 @@ def build_text(parts, points_by_arch, short=False):
         head = f":white_check_mark: *{gate} passed* {subject}"
     lines = [head, byline]
     if ctx.get("pr_title"):
-        lines.append(f"_{_escape(ctx['pr_title'])}_")
+        lines.append(f"*{_escape(ctx['pr_title'])}*")
     if worst == "skipped":
         lines.append("*A green check here does not mean anything was checked.*")
     if short:
