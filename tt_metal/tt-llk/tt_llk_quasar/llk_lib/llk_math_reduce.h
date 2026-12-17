@@ -172,7 +172,8 @@ inline void _llk_math_reduce_row_max_addrmod_(const TensorShape& tensor_shape)
  * @tparam EN_32BIT_DEST: 16-bit Dest copies the transposed rows with MOVB2D; 32-bit Dest keeps ZEROSRC + ELWADDDI
  *         (MOVB2D skips the SrcB-to-fp32 conversion GMPOOL needs, and a 32-bit MOVB2D at Dest bank 1 writes bank 0).
  * @note The 16-bit Dest MOP holds no non-max ALU instruction (the copy-back is a move), so it does not refresh the Fp32-Dest mode that the max
- *       compare reads. Known limit of #60241 item 2, which the 32-bit Dest ELWADDDI refreshed once the first tile had run.
+ *       compare reads. A 16-bit Row Max that runs after an fp32-Dest kernel on the same core uses the stale Fp32 mode on every tile. Known
+ *       limit of #60241 item 2, which the former 16-bit ELWADDDI copy-back refreshed once the first tile had run, so only the first tile was stale.
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  */
 template <bool EN_32BIT_DEST>
@@ -239,7 +240,12 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
         TT_OP_REPLAY(movd2b_idx /*start_idx*/, 2, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
         TT_OP_REPLAY(movd2b_idx + 2 + REDUCE_ROW_GROUPS - row_groups, row_groups, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
     temp.set_start_op(TT_OP_REPLAY(4 - num_faces, num_faces + zerosrc_ops, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
-    temp.set_end_op(TT_OP_SETRWC(EN_32BIT_DEST ? p_setrwc::CLR_A : p_setrwc::CLR_NONE, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F));
+    if constexpr (EN_32BIT_DEST)
+    {
+        temp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_A, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F));
+    }
+    // 16-bit Dest: no end op. It would only reset the counters, and _llk_math_reduce_ resets them right after the MOP (SETRWC SET_ABD_F).
+    // The MOP runs its end op once, after the last inner iteration (outer loop = 1), so nothing in the MOP depends on it.
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
 

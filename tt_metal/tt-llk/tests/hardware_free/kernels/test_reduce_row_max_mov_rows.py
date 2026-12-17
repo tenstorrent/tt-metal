@@ -46,3 +46,14 @@ def test_row_max_mop_has_no_fixed_mov_width():
     body = _row_max_mop_config()
     assert "MOV_8_ROWS" not in body
     assert "MOV_4_ROWS" not in body
+
+
+def test_row_max_end_op_only_for_32bit_dest():
+    # _llk_math_reduce_ issues SETRWC SET_ABD_F right after the MOP, so a 16-bit end op that only resets counters is redundant.
+    body = _row_max_mop_config()
+    assert body.count("set_end_op(") == 1
+    guarded = re.search(
+        r"if constexpr \(EN_32BIT_DEST\)\s*\{\s*temp\.set_end_op\(TT_OP_SETRWC\(p_setrwc::CLR_A,",
+        body,
+    )
+    assert guarded, "the only end op is the 32-bit Dest SETRWC with CLR_A"
