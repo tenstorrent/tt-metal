@@ -1322,7 +1322,7 @@ Exact next steps (a wake does these):
 2. TABLE-draft.md: replace `{{BG_J20}}` and the `pending` marks (lines 13, 18, 20, 47), save as TABLE.md; fill
    MESSAGE-draft.md with msg1971.py; tp-commit; `tp-commit --check`; write result.json (`no_push`, the `message`).
 
-## State: run 8205, 18:08 PST 12-16: all reads in, the task is at its end
+## State: run 8205, 18:05 PST 12-16: all reads in, the task is at its end
 
 - 17:52 PST update (turn 8214.3) taken: st5p4 stays off, no CPU rescore and no further read; no picker cell is open; no new
   device job beyond j20 and j21.
