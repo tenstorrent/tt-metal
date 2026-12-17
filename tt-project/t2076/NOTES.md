@@ -19,3 +19,22 @@ State at 13:15 PST 12-17 (run 8448, after the 3rd compaction).
 2. `ttp note "scale: ..."`, device-lint, `ttp detach chain2076 --idle-ok "waits on the blx04 broker" -- bash tt-project/t2076/chain2076.sh`.
 3. rows2076.py: reads (a)-(e) on /home/smarton/fasth3/data/t2076/out/dump1/dump/<arm>/, floor = task 1870's dump (/home/smarton/fasth3/data/flash-fl-voice-packet/v6/dump).
 4. `ttp note "ROWS: ..."`, box-hours, obligation receipt o1132, result.json (cells: saved-files, inputs-forward1, per-forward-distance, earliest-divergence, cause).
+
+## State at 13:27 PST 12-17 (5th compaction)
+Done: FIRST note sent about 13:10 PST (saved-file reads, baseline block). Device kit written and checked (bash -n, killscan,
+CPU import of the driver against tree 2e7c94ca15d4): drive2076.py (per-forward dumps, files `cN-fNN-{x,xa,v,va}.npy`,
+`cN-start-audio.npy`, `cN-final-audio.npy`, `cN-layout-*.npy`, `dump/<arm>/meta.json` with level_calls; arms control, coarse and
+the candidate arm audio4 = sound rows held in the coarse forwards and stepped only in the 4 full forwards on the 4-forward audio
+grid), job2076.sh (phases dump1 traced / dump0 untraced), blx04-submit.sh (template copy), env2076.yaml, chain2076.sh.
+Lint: call it with host `g15blx04` (not `blx04`: that name does not resolve here); the submit script does it itself.
+Not yet done: launch `ttp detach chain2076 --idle-ok "waits on the blx04 broker" -- bash tt-project/t2076/chain2076.sh`;
+output at /home/smarton/fasth3/data/t2076/out/dump1/ ({arm}-s42.{json,mp4,wav}, dump/<arm>/); done marker
+/home/smarton/fasth3/data/t2076/chain2076.done.
+Next: rows2076.py (reads a-e: forward-1 inputs across arms; per-forward distance of va/xa, overall and over word frames
+make 504-526, carrots 526-554, instantly 581-635; floor = control dump vs task 1870's dump
+/home/smarton/fasth3/data/flash-fl-voice-packet/v6/dump/; picture side levels/positions; c0-final-audio vs c1-start-audio),
+then `ttp note "ROWS: ..."`, box-hours, obligation receipt o1132, result.json (cells saved-files, inputs-forward1,
+per-forward-distance, earliest-divergence, cause; no_push; C2S stays off by default, no default-on follow-up).
+Hypothesis to prove: audio sigmas (shift 3) run ahead of video's (shift 12): after the 2 coarse forwards audio is at 0.728,
+video at 0.915 dense / 0.877 coarse; coarse forward 2 video level 0.9742 vs dense 0.9827.
+Correction for ROWS: "carrots" in dense also has weak noise before the vowel (0.10 s; coarse 0.14 s and 0.12 s earlier).
