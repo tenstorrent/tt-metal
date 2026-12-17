@@ -21,7 +21,9 @@
   verify-start    runs the runtime pipelines an autofix PR could affect (.github/runtime-autofix-pipelines.yaml)
                   on its branch, limited to the regression's architecture and SKUs.
   verify-collect  once those runs finish, judges them against main, and marks the PR ready only when everything
-                  passed and its risk is low.
+                  passed, its risk is low and it merges with main, so that PR Gate and the static checks run.
+  verify-checks   once PR Gate and the static checks finish on that head, requests review if they passed, or
+                  turns the PR back into a draft.
 
 Used by .github/workflows/runtime-perf-watch.yaml. A regression or STALE case must repeat in two runs in a row,
 so one noisy run never opens an issue.
@@ -77,10 +79,21 @@ JOB_FAILED = {"failure", "timed_out", "cancelled", "startup_failure"}
 # A verification run that ended like this produced nothing to judge.
 RUN_UNVERIFIABLE = {"cancelled", "skipped", "startup_failure", "stale"}
 SLEEP = time.sleep
-# Paths an autofix diff may never touch: how the code is built, tested and measured in CI, and agent instructions.
+# Paths an autofix diff may never touch: how the code is built, tested, checked and measured in CI (workflows, every
+# test with its goldens and tolerances, the benchmarks, the pre-commit config and the scripts its hooks run),
+# ownership, and agent instructions. The post job of runtime-perf-autofix-agent.yaml reads this from main.
 PROTECTED_PATHS = re.compile(
-    r"^(\.github/|\.gitmodules$|CODEOWNERS$|tests/perf/|tests/tt_metal/tt_metal/(perf_microbenchmark|jit_build)/"
+    r"^(\.github/|\.gitmodules$|CODEOWNERS$|\.pre-commit-config\.yaml$|tests/|scripts/|tt_metal/tt-llk/infra/"
     r"|tt_metal/tools/mem_bench/)|(^|/)(goldens/|\.claude/|CLAUDE(\.local)?\.md$|AGENTS\.md$)"
+)
+# Added lines that skip or disable a test.
+SKIPS_A_TEST = re.compile(
+    r"^\+(?!\+\+).*(\bGTEST_SKIP\b|\bDISABLED_\w|pytest\.mark\.(skip|xfail)|\bpytest\.(skip|xfail)\(|@unittest\.skip)",
+    re.MULTILINE,
+)
+# AI-written text must never carry these into a commit message or PR title: they skip CI.
+SKIP_CI = re.compile(
+    r"\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|\*\*\*NO_CI\*\*\*|skip-checks:\s*true", re.I
 )
 # Bisects run only where the goldens were recorded on bare metal; VM environments get the issue without one.
 BISECT_RUNNERS = {"wh_n300_perf": "N300-perf", "bh_p150_perf": "P150-perf"}
@@ -484,9 +497,24 @@ def autofix_state(labels: set[str], timeline: list[dict], now: dt.datetime, grac
     return "wait", f"{hours} of {grace} working hours without action", culprit, hours
 
 
-def easy_gate(decision: dict, lines: int, files: int, changed: list[str], max_lines: int, max_files: int) -> list[str]:
+def diff_problems(diff: str) -> list[str]:
+    """Added lines that make a check pass without fixing anything: a skipped, disabled or xfail test, a step that
+    may fail, or a command whose failure is ignored."""
+    found = []
+    if SKIPS_A_TEST.search(diff):
+        found.append("it adds a skip, xfail or disable marker to a test")
+    if re.search(r"^\+(?!\+\+).*continue-on-error", diff, re.MULTILINE):
+        found.append("it adds continue-on-error")
+    if re.search(r"^\+(?!\+\+).*\|\|\s*(true|:)\s*(;|$|\))", diff, re.MULTILINE):
+        found.append("it adds `|| true`, which ignores a failure")
+    return found
+
+
+def easy_gate(
+    decision: dict, lines: int, files: int, changed: list[str], max_lines: int, max_files: int, diff: str = ""
+) -> list[str]:
     """Why a drafted autofix PR is not an easy case; empty when it may go on to verification."""
-    reasons = []
+    reasons = diff_problems(diff)
     if decision.get("decision") not in ("fix", "revert"):
         reasons.append(f"the decision is {decision.get('decision')}, not fix or revert")
     if decision.get("confidence") != "high":
@@ -745,10 +773,84 @@ def unverifiable(run: dict | None) -> str | None:
 
 
 def finish_actions(passed: bool, risk: str) -> list[str]:
-    """What to do after a verification round. Only a passing round with pr-risk:low leaves draft."""
+    """What to do after a verification round. Only a passing round with pr-risk:low leaves draft, and only to let
+    PR Gate and the static checks run; review is requested once they pass (verify-checks)."""
     if passed and risk == "low":
-        return ["label autofix:verified", "mark ready", "request review from the culprit's author"]
+        return ["check that it merges with main", "mark ready", "wait for PR Gate and the static checks"]
     return ["label autofix:needs-human", "comment on the issue"]
+
+
+def merge_problem(mergeable: str | None) -> str | None:
+    """Why a verified PR cannot leave draft because of main, or None. Behind main without a conflict is fine: the
+    merge queue tests on top of main. A state GitHub could not compute counts as a problem."""
+    if mergeable == "MERGEABLE":
+        return None
+    if mergeable == "CONFLICTING":
+        return "conflicts with main"
+    return f"GitHub could not tell whether it merges with main ({mergeable or 'no answer'})"
+
+
+# Workflows an autofix PR must pass once it is ready for review, by name (as in workflow_run) and file. PR Gate
+# skips its jobs on drafts, so only a run that started after the PR left draft counts, and its status job must
+# have run: on a draft-time run every job is skipped and the run still ends in success.
+CHECK_WORKFLOWS = {
+    "PR Gate": "pr-gate.yaml",
+    "[post-commit] all - Static checks, linters etc.": "all-static-checks.yaml",
+}
+PR_GATE_STATUS = "PR Gate Status"
+# A required check that has not started this long after the PR left draft counts as failed.
+CHECKS_START_MINUTES = 30
+
+
+def judge_checks(found: dict[str, tuple[dict | None, list[dict]]], waited: dt.timedelta) -> dict:
+    """Whether the PR head passed the checks of CHECK_WORKFLOWS: state "pass", "wait" or "fail".
+
+    ``found`` maps each workflow name to its latest run for the head since the PR left draft (None when there is
+    none) and that run's jobs. Fails closed: a missing run after CHECKS_START_MINUTES, any conclusion but success,
+    or a PR Gate run whose status job did not succeed is a failure.
+    """
+    failed, waiting = [], []
+    for name in CHECK_WORKFLOWS:
+        run, jobs = found.get(name, (None, []))
+        if run is None:
+            if waited < dt.timedelta(minutes=CHECKS_START_MINUTES):
+                waiting.append(name)
+            else:
+                failed.append({"check": name, "job": None, "url": "", "reason": "did not run"})
+            continue
+        if run.get("status") != "completed":
+            waiting.append(name)
+            continue
+        bad = [j for j in jobs if j.get("conclusion") in JOB_FAILED]
+        failed += [
+            {
+                "check": name,
+                "job": j["name"],
+                "url": j.get("html_url", ""),
+                "reason": j["conclusion"],
+                "id": j.get("id"),
+            }
+            for j in bad
+        ]
+        if run.get("conclusion") != "success" and not bad:
+            failed.append({"check": name, "job": None, "url": run.get("html_url", ""), "reason": run.get("conclusion")})
+        if name == "PR Gate" and not bad:
+            status = next((j for j in jobs if j["name"] == PR_GATE_STATUS), None)
+            if status is None or status.get("conclusion") != "success":
+                failed.append(
+                    {"check": name, "job": PR_GATE_STATUS, "url": run.get("html_url", ""), "reason": "did not pass"}
+                )
+    state = "fail" if failed else ("wait" if waiting else "pass")
+    return {"state": state, "failed": failed, "waiting": waiting}
+
+
+def checks_text(failed: list[dict]) -> str:
+    return ", ".join(
+        f"{f['check']}"
+        + (f" / [{f['job']}]({f['url']})" if f["job"] and f["url"] else f" / {f['job']}" if f["job"] else "")
+        + f" ({f['reason']})"
+        for f in failed
+    )
 
 
 def verify_summary(head: str, results: list[dict], risk: str, risk_reason: str) -> str:
@@ -1009,6 +1111,23 @@ class GitHub:
 
     def run_raw(self, run_id: int) -> dict:
         return self.api(f"actions/runs/{int(run_id)}")
+
+    def mergeable(self, number: int) -> str | None:
+        """MERGEABLE, CONFLICTING or UNKNOWN; GitHub computes it lazily, so ask a few times."""
+        state = None
+        for _ in range(6):
+            state = json.loads(self.gh("pr", "view", str(int(number)), "--repo", self.repo, "--json", "mergeable"))[
+                "mergeable"
+            ]
+            if state != "UNKNOWN":
+                return state
+            SLEEP(10)
+        return state
+
+    def head_runs(self, workflow: str, sha: str) -> list[dict]:
+        """The pull_request runs of a workflow for a commit, newest first."""
+        query = f"actions/workflows/{workflow}/runs?event=pull_request&head_sha={sha}&per_page=20"
+        return self.api(query)["workflow_runs"]
 
     def jobs(self, run_id: int) -> list[dict]:
         return self.paginate(f"actions/runs/{int(run_id)}/jobs?filter=latest&per_page=100", ".jobs[]")
@@ -1368,10 +1487,38 @@ def cmd_autofix_labels(args) -> int:
     return 0
 
 
+def clean_text(text: str, limit: int) -> str:
+    """Text someone else wrote (the AI, a log, a commit), made safe to post: cut to ``limit`` characters, CI-skip
+    markers removed, HTML comments (which could fake the bots' markers), @-mentions and workflow commands defused."""
+    text = SKIP_CI.sub("", (text or "")[:limit].replace("\r", ""))
+    text = text.replace("<!--", "&lt;!--")
+    text = re.sub(r"@(?=[A-Za-z0-9])", "@\u200b", text)
+    return re.sub(r"^(\s*)::", "\\1:\u200b:", text, flags=re.MULTILINE)
+
+
+def cmd_clean_text(args) -> int:
+    value = json.loads(Path(args.decision).read_text()).get(args.field) or ""
+    sys.stdout.write(clean_text(str(value), args.limit))
+    return 0
+
+
+def cmd_protected_paths(args) -> int:
+    """Print the changed paths an autofix may not touch; exit 1 when there is one."""
+    changed = [line for line in Path(args.changed_files).read_text().splitlines() if line]
+    bad = [path for path in changed if PROTECTED_PATHS.search(path)]
+    print("\n".join(bad))
+    return 1 if bad else 0
+
+
 def cmd_autofix_gate(args) -> int:
     decision = json.loads(Path(args.decision).read_text())
     changed = [line for line in Path(args.changed_files).read_text().splitlines() if line]
-    reasons = easy_gate(decision, args.lines, args.files, changed, max_lines(), max_files())
+    diff = Path(args.diff).read_text(errors="replace") if args.diff else ""
+    reasons = easy_gate(decision, args.lines, args.files, changed, max_lines(), max_files(), diff)
+    if args.precommit != "passed":
+        reasons.append(
+            f"pre-commit {args.precommit or 'did not run'} on the changed files, after applying its own fixes"
+        )
     write_outputs(gate="fail" if reasons else "pass", reason="; ".join(reasons))
     print("easy gate: " + ("; ".join(reasons) if reasons else "passed"))
     return 0
@@ -1591,8 +1738,16 @@ def cmd_verify_collect(args) -> int:
         mapping.get("shared_paths") or [],
     )
     actions = finish_actions(passed, risk)
+    conflict = merge_problem(gh.mergeable(pr["number"])) if "mark ready" in actions else None
+    if conflict:
+        actions = finish_actions(False, risk)
     summary = verify_summary(head, results, risk, risk_reason)
-    write_summary(summary + f"\n### {'Would' if dry else 'Did'}\n" + "\n".join(f"- {a}" for a in actions))
+    write_summary(
+        summary
+        + (f"\nIt {conflict}.\n" if conflict else "")
+        + f"\n### {'Would' if dry else 'Did'}\n"
+        + "\n".join(f"- {a}" for a in actions)
+    )
     if dry:
         return 0
     previous = next((c for c in reversed(bot_comments) if "<!-- runtime-perf-autofix-verdict -->" in c["body"]), None)
@@ -1602,8 +1757,86 @@ def cmd_verify_collect(args) -> int:
         gh.comment(pr["number"], summary)
     apply_label(gh, pr["number"], {label["name"] for label in pr.get("labels", [])}, "pr-risk", risk)
     if "mark ready" in actions:
-        gh.set_labels(pr["number"], ["autofix:verified"], ["autofix:needs-human"])
+        # Ready only so that PR Gate (which skips drafts) and the static checks run on it; verify-checks requests
+        # review once they pass, and turns it back into a draft if they fail.
+        gh.set_labels(pr["number"], [], ["autofix:needs-human"])
+        ready_at = iso(now() - dt.timedelta(minutes=1))
         gh.ready(pr["number"])
+        gh.comment(
+            pr["number"],
+            f"<!-- runtime-perf-autofix-checks:{head} -->\n<!-- runtime-perf-autofix-ready:{ready_at} -->\n"
+            "Verification passed, so this PR left draft for PR Gate and the static checks (pre-commit, clang-tidy) "
+            "to run. Waiting for PR Gate: review is requested only after they pass, and the PR goes back to draft "
+            "if one fails.",
+        )
+    else:
+        gh.set_labels(pr["number"], ["autofix:needs-human"], ["autofix:verified"])
+        reasons = (
+            blocking_reasons(results)
+            + ([conflict] if conflict else [])
+            + ([f"risk {risk}: {risk_reason}"] if passed and not conflict else [])
+        )
+        gh.comment(context["issue"], f"Autofix PR {pr['url']} stays a draft for a person: {'; '.join(reasons)}.")
+    return 0
+
+
+def checks_found(gh: GitHub, head: str, since: dt.datetime) -> dict[str, tuple[dict | None, list[dict]]]:
+    """Each check workflow's newest pull_request run for ``head``; PR Gate only counts runs since ``since``."""
+    found = {}
+    for name, workflow in CHECK_WORKFLOWS.items():
+        runs = gh.head_runs(workflow, head)
+        if name == "PR Gate":
+            runs = [r for r in runs if parse_time(r["created_at"]) >= since]
+        run = max(runs, key=lambda r: r["created_at"], default=None)
+        found[name] = (run, gh.jobs(run["id"]) if run else [])
+    return found
+
+
+def cmd_verify_checks(args) -> int:
+    """After verification marked an autofix PR ready: review once PR Gate and the static checks pass."""
+    gh = GitHub(args.repo)
+    number = args.pr
+    if args.run_id:
+        branch = gh.run_raw(args.run_id).get("head_branch") or ""
+        number = gh.pr_for_branch(branch) if branch.startswith(AUTOFIX_BRANCH_PREFIX) else None
+    context = autofix_context(gh, number) if number else None
+    if context is None:
+        write_summary("Not an open autofix PR; no checks to read.")
+        return 0
+    pr, dry = context["pr"], args.dry_run
+    head = pr["headRefOid"]
+    bot_comments = [c for c in gh.comments(pr["number"]) if is_bot(c.get("user"))]
+    waiting = [c for c in bot_comments if head in markers_in(c["body"], "runtime-perf-autofix-checks")]
+    if not waiting:
+        write_summary(f"#{pr['number']} at `{head[:11]}` is not waiting for PR Gate.")
+        return 0
+    if any(head in markers_in(c["body"], "runtime-perf-autofix-checked") for c in bot_comments):
+        write_summary(f"The checks of `{head[:11]}` on #{pr['number']} are already judged.")
+        return 0
+    comment = waiting[-1]
+    since = parse_time(
+        next(iter(markers_in(comment["body"], "runtime-perf-autofix-ready")), None) or comment["created_at"]
+    )
+    verdict = judge_checks(checks_found(gh, head, since), now() - since)
+    if verdict["state"] == "wait":
+        write_summary(f"Waiting for {', '.join(verdict['waiting'])} on `{head[:11]}`.")
+        return 0
+    passed = verdict["state"] == "pass"
+    actions = (
+        ["label autofix:verified", "request review from the culprit's author", "tell the issue it is ready"]
+        if passed
+        else ["back to draft", "label autofix:needs-human", "comment on the issue"]
+    )
+    detail = "every required check passed" if passed else f"failed: {checks_text(verdict['failed'])}"
+    write_summary(
+        f"### Checks of `{head[:11]}` on #{pr['number']}: {detail}\n### {'Would' if dry else 'Did'}\n"
+        + "\n".join(f"- {a}" for a in actions)
+    )
+    if dry:
+        return 0
+    gh.comment(pr["number"], f"<!-- runtime-perf-autofix-checked:{head} -->\nPR Gate and the static checks: {detail}.")
+    if passed:
+        gh.set_labels(pr["number"], ["autofix:verified"], ["autofix:needs-human"])
         login = gh.author_login(context["culprit"])
         if re.fullmatch(r"[A-Za-z0-9-]+", login):
             try:
@@ -1612,13 +1845,14 @@ def cmd_verify_collect(args) -> int:
                 print(f"::warning::could not request review from {login}: {error.stderr}")
         gh.comment(
             context["issue"],
-            f"Autofix PR {pr['url']} passed verification on every mapped runtime pipeline and is ready for review by "
-            "its code owners and the culprit's author. Nothing merges automatically.",
+            f"Autofix PR {pr['url']} passed verification on every mapped runtime pipeline, PR Gate and the static "
+            "checks, and is ready for review by its code owners and the culprit's author. Nothing merges "
+            "automatically.",
         )
-    else:
-        gh.set_labels(pr["number"], ["autofix:needs-human"], ["autofix:verified"])
-        reasons = blocking_reasons(results) + ([f"risk {risk}: {risk_reason}"] if passed else [])
-        gh.comment(context["issue"], f"Autofix PR {pr['url']} stays a draft for a person: {'; '.join(reasons)}.")
+        return 0
+    gh.ready(pr["number"], undo=True)
+    gh.set_labels(pr["number"], ["autofix:needs-human"], ["autofix:verified"])
+    gh.comment(context["issue"], f"Autofix PR {pr['url']} is back to draft for a person: {detail}.")
     return 0
 
 
@@ -1645,7 +1879,17 @@ def main(argv=None) -> int:
     p.add_argument("--lines", type=int, required=True, help="changed lines")
     p.add_argument("--files", type=int, required=True, help="changed files")
     p.add_argument("--changed-files", required=True, help="file listing the changed paths, one per line")
+    p.add_argument("--precommit", default="", help="passed, or how pre-commit ended on the changed files")
+    p.add_argument("--diff", default="", help="the staged diff, checked for added skip markers and ignored failures")
     p.set_defaults(func=cmd_autofix_gate)
+    p = sub.add_parser("protected-paths", help="list the changed paths an autofix may not touch (exit 1 if any)")
+    p.add_argument("--changed-files", required=True, help="file listing the changed paths, one per line")
+    p.set_defaults(func=cmd_protected_paths)
+    p = sub.add_parser("clean-text", help="print a field of the agent's decision.json, safe to post")
+    p.add_argument("--decision", required=True)
+    p.add_argument("--field", required=True)
+    p.add_argument("--limit", type=int, required=True, help="characters")
+    p.set_defaults(func=cmd_clean_text)
     p = sub.add_parser("autofix-labels", help="set pr-complexity and pr-priority on a draft autofix PR")
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--issue", type=int, required=True, help="the regression issue")
@@ -1657,6 +1901,11 @@ def main(argv=None) -> int:
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--dry-run", action="store_true", help="only report what would run")
     p.set_defaults(func=cmd_verify_start)
+    p = sub.add_parser("verify-checks", help="after verification: review once PR Gate and the static checks pass")
+    p.add_argument("--pr", type=int, help="the autofix PR")
+    p.add_argument("--run-id", type=int, help="a finished PR Gate or static-checks run, instead of --pr")
+    p.add_argument("--dry-run", action="store_true", help="only report the verdict")
+    p.set_defaults(func=cmd_verify_checks)
     p = sub.add_parser("verify-collect", help="judge an autofix PR's verification runs against main")
     p.add_argument("--pr", type=int, help="the autofix PR")
     p.add_argument("--run-id", type=int, help="a finished pipeline run on an autofix branch, instead of --pr")

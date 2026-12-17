@@ -790,8 +790,23 @@ def test_a_run_that_never_ran_cannot_verify(conclusion):
 )
 def test_only_a_passing_round_with_low_risk_leaves_draft(passed, risk, ready):
     actions = watch.finish_actions(passed, risk)
-    assert ("mark ready" in actions) is ready
-    assert ("label autofix:verified" in actions) is ready and ("label autofix:needs-human" in actions) is not ready
+    assert ("mark ready" in actions) is ready and ("label autofix:needs-human" in actions) is not ready
+    # Review and autofix:verified wait for PR Gate and the static checks (verify-checks).
+    assert not any("review" in a or "verified" in a for a in actions)
+
+
+@pytest.mark.parametrize(
+    "mergeable, problem",
+    [
+        ("MERGEABLE", None),
+        ("CONFLICTING", "conflicts with main"),
+        ("UNKNOWN", "could not tell"),
+        (None, "could not tell"),
+    ],
+)
+def test_merge_problem(mergeable, problem):
+    result = watch.merge_problem(mergeable)
+    assert result is None if problem is None else problem in result
 
 
 CULPRIT = "c" * 40
@@ -805,6 +820,7 @@ class VerifyGitHub:
     def __init__(self, runs, jobs, main_jobs, comments=None):
         self.repo, self.runs, self.job_lists, self.main_jobs = "o/r", runs, jobs, main_jobs
         self.writes = []
+        self.merge_state = "MERGEABLE"
         self.bot_comments = (
             comments
             if comments is not None
@@ -852,6 +868,9 @@ class VerifyGitHub:
     def scheduled_runs(self, limit, workflow=None):
         return [watch.Run(900 + i, "s", "failure", "t", "u") for i in range(len(self.main_jobs))]
 
+    def mergeable(self, number):
+        return self.merge_state
+
     def __getattr__(self, name):
         if name in {"comment", "edit_comment", "set_labels", "ready", "request_review", "dispatch_pipeline"}:
             return lambda *args, **kwargs: self.writes.append((name, *args))
@@ -880,14 +899,27 @@ def test_collect_waits_until_every_run_completed(monkeypatch, tmp_path):
     assert fake.writes == []
 
 
-def test_collect_marks_ready_and_requests_the_author_only_after_a_pass(monkeypatch, tmp_path):
+def test_collect_marks_a_pass_ready_for_pr_gate_but_does_not_ask_for_review_yet(monkeypatch, tmp_path):
     fake = unit_fake(("completed", "failure"), [job("a", "failure")], [[job("a", "failure")]])
     summary = collect(monkeypatch, tmp_path, fake)
     names = [w[0] for w in fake.writes]
-    assert names == ["comment", "set_labels", "set_labels", "ready", "request_review", "comment"]
+    assert names == ["comment", "set_labels", "set_labels", "ready", "comment"]
     assert fake.writes[1] == ("set_labels", 5, ["pr-risk:low"], [])
-    assert ("request_review", 5, "culprit-author") in fake.writes
+    waiting = fake.writes[-1]
+    assert waiting[1] == 5 and watch.markers_in(waiting[2], "runtime-perf-autofix-checks") == [HEAD]
+    assert "Waiting for PR Gate" in waiting[2]
+    assert "request_review" not in names and not any(w[0] == "comment" and w[1] == 11 for w in fake.writes)
     assert "already failing" in summary or "| a |" in summary
+
+
+@pytest.mark.parametrize("state, reason", [("CONFLICTING", "conflicts with main"), ("UNKNOWN", "could not tell")])
+def test_collect_keeps_a_verified_pr_that_does_not_merge_a_draft(monkeypatch, tmp_path, state, reason):
+    fake = unit_fake(("completed", "success"), [job("a", "success")], [[]])
+    fake.merge_state = state
+    collect(monkeypatch, tmp_path, fake)
+    assert "ready" not in [w[0] for w in fake.writes]
+    assert ("set_labels", 5, ["autofix:needs-human"], ["autofix:verified"]) in fake.writes
+    assert reason in [w for w in fake.writes if w[0] == "comment" and w[1] == 11][0][2]
 
 
 def test_collect_keeps_the_draft_on_a_new_failure_and_explains_on_the_issue(monkeypatch, tmp_path):
@@ -958,6 +990,117 @@ def test_collect_waits_for_a_missing_run_for_thirty_minutes_then_blocks(monkeypa
     assert "the run was not found" in [w for w in fake.writes if w[0] == "comment" and w[1] == 11][0][2]
 
 
+GATE, STATIC = list(watch.CHECK_WORKFLOWS)
+
+
+def check_run(conclusion="success", status="completed", created="2999-01-01T00:00:00Z", run_id=1):
+    return {"id": run_id, "status": status, "conclusion": conclusion, "created_at": created, "html_url": "https://x/r"}
+
+
+def gate_jobs(status="success", **others):
+    return [job(watch.PR_GATE_STATUS, status), *[job(name, c) for name, c in others.items()]]
+
+
+GREEN = {GATE: (check_run(), gate_jobs()), STATIC: (check_run(), [job("Run Pre-commit Hooks", "success")])}
+
+
+def test_checks_pass_when_both_workflows_passed_and_the_gate_status_ran():
+    assert watch.judge_checks(GREEN, dt.timedelta(minutes=5))["state"] == "pass"
+
+
+@pytest.mark.parametrize(
+    "found, minutes",
+    [
+        ({**GREEN, GATE: (check_run(None, "in_progress"), [])}, 5),
+        ({**GREEN, STATIC: (None, [])}, 5),
+    ],
+)
+def test_checks_wait_while_a_workflow_runs_or_has_not_started_yet(found, minutes):
+    assert watch.judge_checks(found, dt.timedelta(minutes=minutes))["state"] == "wait"
+
+
+@pytest.mark.parametrize(
+    "found, reason",
+    [
+        ({**GREEN, STATIC: (check_run("failure"), [job("Run Pre-commit Hooks", "failure")])}, "Run Pre-commit Hooks"),
+        (
+            {**GREEN, GATE: (check_run("failure"), gate_jobs("failure", **{"code-analysis": "failure"}))},
+            "code-analysis",
+        ),
+        # A draft-time run: every job skipped, the run still ends in success.
+        ({**GREEN, GATE: (check_run(), [job(watch.PR_GATE_STATUS, "skipped")])}, watch.PR_GATE_STATUS),
+        ({**GREEN, GATE: (check_run(), [])}, watch.PR_GATE_STATUS),
+        ({**GREEN, STATIC: (check_run("cancelled"), [])}, "cancelled"),
+        ({**GREEN, STATIC: (None, [])}, "did not run"),
+    ],
+)
+def test_checks_fail_closed(found, reason):
+    verdict = watch.judge_checks(found, dt.timedelta(minutes=45))
+    assert verdict["state"] == "fail" and reason in watch.checks_text(verdict["failed"])
+
+
+def checks_fake(found_runs, minutes_ago=10):
+    ready = watch.now() - dt.timedelta(minutes=minutes_ago)
+    comment = {
+        "id": 3,
+        "user": BOT,
+        "created_at": watch.iso(ready),
+        "body": f"<!-- runtime-perf-autofix-checks:{HEAD} -->\n<!-- runtime-perf-autofix-ready:{watch.iso(ready)} -->",
+    }
+    jobs = {}
+    runs = {}
+    for i, (name, (run_, run_jobs)) in enumerate(found_runs.items()):
+        if run_ is not None:
+            run_ = {**run_, "id": 100 + i, "created_at": watch.iso(ready + dt.timedelta(minutes=1))}
+            jobs[100 + i] = run_jobs
+        runs[watch.CHECK_WORKFLOWS[name]] = [run_] if run_ else []
+    fake = VerifyGitHub([], jobs, [], comments=[comment])
+    fake.head_runs = lambda workflow, sha: runs[workflow]
+    return fake
+
+
+def verify_checks(monkeypatch, tmp_path, fake, dry_run=False):
+    monkeypatch.setattr(watch, "GitHub", lambda repo: fake)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    assert watch.cmd_verify_checks(argparse.Namespace(repo="o/r", pr=5, run_id=None, dry_run=dry_run)) == 0
+    return (tmp_path / "summary.md").read_text()
+
+
+def test_verify_checks_requests_review_only_after_the_checks_pass(monkeypatch, tmp_path):
+    fake = checks_fake(GREEN)
+    verify_checks(monkeypatch, tmp_path, fake)
+    names = [w[0] for w in fake.writes]
+    assert names == ["comment", "set_labels", "request_review", "comment"]
+    assert ("set_labels", 5, ["autofix:verified"], ["autofix:needs-human"]) in fake.writes
+    assert fake.writes[-1][1] == 11 and "ready for review" in fake.writes[-1][2]
+    fake.bot_comments.append({"id": 4, "user": BOT, "body": fake.writes[0][2]})
+    fake.writes.clear()
+    assert "already judged" in verify_checks(monkeypatch, tmp_path, fake) and fake.writes == []
+
+
+def test_verify_checks_turns_a_failing_pr_back_into_a_draft(monkeypatch, tmp_path):
+    fake = checks_fake({**GREEN, STATIC: (check_run("failure"), [job("Run Pre-commit Hooks", "failure")])})
+    verify_checks(monkeypatch, tmp_path, fake)
+    assert ("ready", 5) in [w[:2] for w in fake.writes] and "request_review" not in [w[0] for w in fake.writes]
+    assert ("set_labels", 5, ["autofix:needs-human"], ["autofix:verified"]) in fake.writes
+    assert "Run Pre-commit Hooks" in [w for w in fake.writes if w[0] == "comment" and w[1] == 11][0][2]
+
+
+def test_verify_checks_waits_while_pr_gate_runs(monkeypatch, tmp_path):
+    fake = checks_fake({**GREEN, GATE: (check_run(None, "in_progress"), [])})
+    assert "Waiting for PR Gate" in verify_checks(monkeypatch, tmp_path, fake)
+    assert fake.writes == []
+
+
+def test_verify_checks_ignores_a_pr_gate_run_from_before_it_left_draft(monkeypatch, tmp_path):
+    fake = checks_fake(GREEN, minutes_ago=45)
+    early = {**check_run(), "id": 7, "created_at": watch.iso(watch.now() - dt.timedelta(hours=2))}
+    fake.head_runs = lambda workflow, sha: [early]
+    fake.job_lists[7] = gate_jobs("skipped")
+    verify_checks(monkeypatch, tmp_path, fake)
+    assert "did not run" in [w for w in fake.writes if w[0] == "comment" and w[1] == 11][0][2]
+
+
 def test_verify_start_stops_at_the_round_limit(monkeypatch, tmp_path):
     comments = [{"id": i, "user": BOT, "body": f"<!-- runtime-perf-autofix-verify:{i:040x} -->"} for i in range(3)]
     fake = VerifyGitHub([], {}, [], comments=comments)
@@ -1019,6 +1162,194 @@ def test_no_check_pipes_into_a_command_that_exits_early(workflow):
     # Under pipefail, `producer | grep -q` or `producer | head` can fail with SIGPIPE when the reader stops early.
     for job_name, step, script in run_blocks(workflow):
         assert not re.search(r"\|\s*(grep\s+-[A-Za-z]*q|head\b)", script), (job_name, step)
+
+
+def workflow_data(workflow):
+    import yaml
+
+    return yaml.safe_load((watch.REPO_ROOT / ".github" / "workflows" / workflow).read_text())
+
+
+def workflow_steps(workflow):
+    return [(name, step) for name, job_ in workflow_data(workflow)["jobs"].items() for step in job_.get("steps", [])]
+
+
+@pytest.mark.parametrize("workflow", AUTOFIX_WORKFLOWS)
+def test_workflows_start_with_no_permissions_and_never_use_pull_request_target(workflow):
+    data = workflow_data(workflow)
+    assert data["permissions"] == {}
+    assert "pull_request_target" not in data[True]  # PyYAML reads the key `on` as True
+    for name, job_ in data["jobs"].items():
+        assert "permissions" in job_, name
+
+
+@pytest.mark.parametrize("workflow", AUTOFIX_WORKFLOWS)
+def test_no_expression_inside_a_run_block(workflow):
+    for job_name, step, script in run_blocks(workflow):
+        assert "${{" not in script, (job_name, step)
+
+
+@pytest.mark.parametrize("workflow", AUTOFIX_WORKFLOWS)
+def test_actions_are_pinned_and_checkouts_keep_no_credentials(workflow):
+    for job_name, step in workflow_steps(workflow):
+        uses = step.get("uses")
+        if not uses or uses.startswith("./"):
+            continue
+        assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", uses), (job_name, uses)
+        if uses.startswith("actions/checkout@"):
+            assert step.get("with", {}).get("persist-credentials") is False, job_name
+
+
+@pytest.mark.parametrize("workflow", AUTOFIX_WORKFLOWS)
+def test_checkouts_with_a_write_token_run_scripts_from_main(workflow):
+    data = workflow_data(workflow)
+    for name, job_ in data["jobs"].items():
+        writes = any(v == "write" for k, v in job_["permissions"].items() if k != "id-token")
+        for step in job_.get("steps", []):
+            if writes and step.get("uses", "").startswith("actions/checkout@"):
+                assert step["with"].get("ref") in ("main", None), name
+                assert "repository" not in step["with"], name
+
+
+def test_the_ai_job_has_no_write_token_no_id_token_and_no_shell():
+    data = workflow_data("runtime-perf-autofix-agent.yaml")
+    draft = data["jobs"]["draft"]
+    assert set(draft["permissions"].values()) == {"read"}
+    agent = [s for s in draft["steps"] if s.get("id") == "agent"][0]
+    tools = re.findall(r"--(?:allowedTools|tools) \"([^\"]+)\"", agent["with"]["claude_args"])
+    assert tools and not any(re.search(r"\bBash\b", t) for t in tools)
+    # Only the post job, after the pre-commit job, writes.
+    assert data["jobs"]["precommit"]["permissions"] == {"contents": "read"}
+    writers = [n for n, j in data["jobs"].items() if any(v == "write" for v in j["permissions"].values())]
+    assert writers == ["post"]
+
+
+@pytest.mark.parametrize("workflow", AUTOFIX_WORKFLOWS)
+def test_the_bot_never_merges_approves_force_pushes_or_skips_ci(workflow):
+    text = (watch.REPO_ROOT / ".github" / "workflows" / workflow).read_text()
+    for forbidden in (
+        r"gh pr merge",
+        r"--approve",
+        r"--auto\b",
+        r"--admin\b",
+        r"enablePullRequestAutoMerge",
+        r"push\s+(-f|--force)",
+        r"\+HEAD:",
+        r"--no-verify",
+        r"\bSKIP=",
+        r"\[skip ci\]",
+        r"continue-on-error",
+    ):
+        assert not re.search(forbidden, text), forbidden
+    for push in re.findall(r"git .*\bpush\b.*", text):
+        assert push.rstrip().endswith('"HEAD:refs/heads/${BRANCH}"'), push
+    if "BRANCH:" in text:
+        assert re.search(r"^  BRANCH: auto/runtime-perf-autofix-\$\{\{ inputs\.issue-number \}\}$", text, re.M)
+
+
+def test_autofix_prs_are_marked_as_ai_made():
+    text = (watch.REPO_ROOT / ".github" / "workflows" / "runtime-perf-autofix-agent.yaml").read_text()
+    assert "--label ai-generated --label automated" in text
+    assert '-m "AI-generated: runtime perf auto-fix"' in text
+    assert "Drafted by AI (Claude) after the culprit's author did not act for" in text
+    assert "A code owner must approve; nothing merges automatically." in text
+    assert "[autofix · needs human review] [Bug fix]" in text
+
+
+def test_the_verify_workflow_reads_pr_gate_and_the_static_checks():
+    data = workflow_data("runtime-perf-autofix-verify.yaml")
+    assert set(watch.CHECK_WORKFLOWS) <= set(data[True]["workflow_run"]["workflows"])
+    assert "checks" in data[True]["workflow_dispatch"]["inputs"]["action"]["options"]
+    for name, file in watch.CHECK_WORKFLOWS.items():
+        assert workflow_data(file)["name"] == name
+
+
+# ---------------------------------------------------------------- what the AI writes and changes
+
+
+@pytest.mark.parametrize(
+    "text, gone",
+    [
+        ("Fix it [skip ci]", "[skip ci]"),
+        ("Fix it [CI SKIP]", "CI SKIP"),
+        ("Fix\n\nskip-checks: true", "skip-checks"),
+        ("Fix <!-- runtime-perf-autofix-checked:abc -->", "<!--"),
+        ("thanks @someone and @tenstorrent/metal", "@someone"),
+        ("ok\n::error::injected\n::add-mask::x", "\n::"),
+        ("windows\r\nline", "\r"),
+    ],
+)
+def test_clean_text_removes_what_could_act_on_github(text, gone):
+    assert gone not in watch.clean_text(text, 1000)
+
+
+def test_clean_text_keeps_ordinary_text_and_cuts_to_the_limit():
+    assert watch.clean_text("Fix the dispatch loop in a.cpp", 1000) == "Fix the dispatch loop in a.cpp"
+    assert len(watch.clean_text("x" * 50, 10)) <= 10
+
+
+@pytest.mark.parametrize(
+    "path, protected",
+    [
+        ("tt_metal/impl/dispatch/a.cpp", False),
+        ("ttnn/cpp/op.cpp", False),
+        ("tests/tt_metal/test_a.cpp", True),
+        (".github/workflows/x.yaml", True),
+        ("scripts/build.sh", True),
+        (".pre-commit-config.yaml", True),
+        ("CODEOWNERS", True),
+        (".gitmodules", True),
+        ("tt_metal/tt-llk/infra/run.py", True),
+        ("tt_metal/tools/mem_bench/bench.cpp", True),
+        ("models/x/goldens/a.json", True),
+        ("AGENTS.md", True),
+        ("tt_metal/CLAUDE.md", True),
+        (".claude/settings.json", True),
+    ],
+)
+def test_protected_paths(path, protected, tmp_path, capsys):
+    assert bool(watch.PROTECTED_PATHS.search(path)) is protected
+    changed = tmp_path / "changed.txt"
+    changed.write_text(f"tt_metal/a.cpp\n{path}\n")
+    code = watch.cmd_protected_paths(argparse.Namespace(changed_files=str(changed)))
+    assert (code != 0) is protected
+    assert (path in capsys.readouterr().out) is protected
+
+
+@pytest.mark.parametrize(
+    "line, reason",
+    [
+        ("TEST(Dispatch, DISABLED_Loop) {", "skip, xfail or disable"),
+        ('    GTEST_SKIP() << "flaky";', "skip, xfail or disable"),
+        ("@pytest.mark.skip(reason='x')", "skip, xfail or disable"),
+        ("@pytest.mark.xfail", "skip, xfail or disable"),
+        ("    pytest.skip('x')", "skip, xfail or disable"),
+        ("    continue-on-error: true", "continue-on-error"),
+        ("./run_test || true", "|| true"),
+        ("./run_test || :", "|| true"),
+    ],
+)
+def test_the_gate_refuses_a_diff_that_hides_a_failure(line, reason):
+    diff = f"--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n context\n+{line}\n"
+    reasons = watch.easy_gate(DECISION, 2, 1, ["tt_metal/a.cpp"], 60, 3, diff)
+    assert any(reason in r for r in reasons), reasons
+
+
+def test_the_gate_ignores_removed_skip_markers_and_ordinary_code():
+    diff = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-    GTEST_SKIP();\n+    run_loop(cfg);\n+    if (a || b) { true; }\n"
+    assert watch.easy_gate(DECISION, 2, 1, ["tt_metal/a.cpp"], 60, 3, diff) == []
+
+
+def test_the_gate_refuses_when_pre_commit_did_not_pass(tmp_path, capsys):
+    decision = tmp_path / "decision.json"
+    decision.write_text(json.dumps(DECISION))
+    changed = tmp_path / "changed.txt"
+    changed.write_text("tt_metal/a.cpp\n")
+    args = argparse.Namespace(
+        decision=str(decision), lines=5, files=1, changed_files=str(changed), precommit="failed", diff=""
+    )
+    watch.cmd_autofix_gate(args)
+    assert "pre-commit failed" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------- pr-* labels

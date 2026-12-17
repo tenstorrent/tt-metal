@@ -33,8 +33,7 @@ concurrency:
   group: runtime-perf-watch
   cancel-in-progress: false
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   ALERT_SLACK_OWNERS: U099A7FMKL2

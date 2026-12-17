@@ -17,12 +17,18 @@ run-name: "Runtime perf autofix (${{ inputs.mode || 'analysis' }}) — issue #${
 # The AI reads commit text that anyone with a merged commit wrote, so it is kept read-only:
 #   * fixed steps check that the issue and the culprit came from the perf bots, and write
 #     everything the AI may read about them as files;
-#   * the AI step has file tools only, confined to the workspace: no shell, no GitHub access
-#     and no MCP servers. It may edit the checkout and returns its decision as JSON;
-#   * the job `post` never runs the AI. It re-checks the diff, refuses changes to workflows,
-#     goldens, tolerances, the perf harness and the benchmarks, and opens a draft PR that a
-#     person must review. Nothing here merges. Text from the AI is posted with HTML comments
-#     and @-mentions defused, so it cannot fake the bots' markers or ping people.
+#   * the job `draft` runs the AI with a read-only token and no id-token. The AI step has file
+#     tools only, confined to the workspace: no shell, no GitHub access and no MCP servers. It
+#     may edit the checkout and returns its decision as JSON;
+#   * the job `precommit` runs the repository's pre-commit hooks on the changed files with a
+#     read-only token (its local hooks run scripts from the checkout) and keeps their fixes;
+#   * the job `post` never runs the AI or the hooks. It re-checks the diff against the protected
+#     paths in .github/scripts/runtime_perf_watch.py on main (workflows, tests, goldens,
+#     tolerances, benchmarks, the pre-commit config, CODEOWNERS, instruction files), and opens a
+#     draft PR, labelled ai-generated, that a person must review. It never force-pushes and pushes
+#     only to auto/runtime-perf-autofix-*. Nothing here approves or merges. Text from the AI or a
+#     commit is posted with HTML comments, @-mentions, workflow commands and CI-skip markers
+#     defused (clean-text), so it cannot fake the bots' markers, ping people or skip CI.
 
 on:
   workflow_dispatch:
@@ -51,8 +57,7 @@ concurrency:
   group: runtime-perf-autofix-${{ inputs.issue-number }}
   cancel-in-progress: false
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   ISSUE: ${{ inputs.issue-number }}
@@ -71,14 +76,14 @@ jobs:
   draft:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    # The AI's process gets this job's token, so it can only read.
+    # The AI's process gets this job's token, so it can only read; no id-token, so it cannot sign in anywhere.
     permissions:
       contents: read
       issues: read
       pull-requests: read
-      id-token: write # OIDC: tailnet join
     outputs:
       state: ${{ steps.check.outputs.state }}
+      base: ${{ steps.prepare.outputs.base }}
     env:
       GH_TOKEN: ${{ github.token }}
       INPUT_DIR: ${{ github.workspace }}/.autofix-input
@@ -145,9 +150,11 @@ jobs:
       # Everything the AI may read about the regression, as files. It has no shell and no
       # GitHub access, so this and the checkout are all it sees.
       - name: Prepare the agent inputs
+        id: prepare
         if: steps.check.outputs.state == 'ready'
         run: |
           set -euo pipefail
+          echo "base=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           mkdir -p "$INPUT_DIR"
           echo "/.autofix-input/" >> .git/info/exclude
           jq -r .body "$RUNNER_TEMP/issue.json" > "$INPUT_DIR/issue.md"
@@ -189,10 +196,10 @@ jobs:
             echo "   - \`revert\`: the culprit should be reverted as a whole. Do not edit files; the workflow reverts it."
             echo "   - \`no_fix\`: you cannot tell what causes the slowdown, or the slowdown is the intended cost of"
             echo "     the change. Do not edit files."
-            echo "3. Never edit \`.github/\`, any \`goldens/\` file, \`tests/perf/\`, the benchmark sources"
-            echo "   (\`tests/tt_metal/tt_metal/perf_microbenchmark/\`, \`tests/tt_metal/tt_metal/jit_build/\`,"
-            echo "   \`tt_metal/tools/mem_bench/\`), or instruction files such as CLAUDE.md. Making the test pass by"
-            echo "   loosening its bar or measuring less work is not a fix; such a diff is refused."
+            echo "3. Never edit \`.github/\`, \`tests/\` (every test, golden, tolerance and benchmark), any"
+            echo "   \`goldens/\` file, \`tt_metal/tools/mem_bench/\`, \`scripts/\`, \`.pre-commit-config.yaml\`,"
+            echo "   CODEOWNERS, or instruction files such as CLAUDE.md. Making the test pass by loosening its bar,"
+            echo "   skipping it or measuring less work is not a fix; such a diff is refused."
             echo
             echo "## Output"
             echo "Return JSON: \`decision\`; \`title\`, a one-line PR title without a prefix; \`summary\`, what"
@@ -219,15 +226,6 @@ jobs:
           # The git commands after the agent must not pick up configuration it wrote.
           sha256sum .git/config > "$RUNNER_TEMP/git-config.sha256"
 
-      - name: Tailscale
-        id: tailscale
-        if: steps.check.outputs.state == 'ready'
-        uses: tailscale/github-action@306e68a486fd2350f2bfc3b19fcd143891a4a2d8 # v4.1.2
-        with:
-          oauth-client-id: ${{ vars.TS_GHA_PUBLIC_INTERNET_CLIENT_ID }}
-          audience: ${{ vars.TS_GHA_PUBLIC_INTERNET_AUDIENCE }}
-          tags: tag:tt-github-actions-public-internet-outbound
-
       # File tools only, confined to the workspace. Edit and Write change the checkout; a
       # fixed step below turns that into the diff the post job checks again.
       - name: Draft the fix
@@ -248,14 +246,10 @@ jobs:
             --strict-mcp-config
             --tools "${{ env.MODE == 'fix' && 'Agent,Task,Read,Grep,Glob,Edit,Write' || 'Agent,Task,Read,Grep,Glob' }}"
             --allowedTools "${{ env.MODE == 'fix' && 'Agent,Task,Read,Grep,Glob,Edit,Write' || 'Agent,Task,Read,Grep,Glob' }}"
-            --disallowedTools "Read(//proc/**),Read(//sys/**),Read(//home/runner/work/_temp/**),Read(//home/runner/.*/**),Read(//etc/**),Edit(.github/**),Write(.github/**),Edit(**/goldens/**),Write(**/goldens/**),Edit(tests/perf/**),Write(tests/perf/**),Edit(tests/tt_metal/tt_metal/perf_microbenchmark/**),Write(tests/tt_metal/tt_metal/perf_microbenchmark/**),Edit(tests/tt_metal/tt_metal/jit_build/**),Write(tests/tt_metal/tt_metal/jit_build/**),Edit(tt_metal/tools/mem_bench/**),Write(tt_metal/tools/mem_bench/**),Read(.git/**),Edit(.git/**),Write(.git/**)"
+            --disallowedTools "Read(//proc/**),Read(//sys/**),Read(//home/runner/work/_temp/**),Read(//home/runner/.*/**),Read(//etc/**),Edit(.github/**),Write(.github/**),Edit(**/goldens/**),Write(**/goldens/**),Edit(tests/**),Write(tests/**),Edit(scripts/**),Write(scripts/**),Edit(tt_metal/tt-llk/infra/**),Write(tt_metal/tt-llk/infra/**),Edit(.pre-commit-config.yaml),Write(.pre-commit-config.yaml),Edit(CODEOWNERS),Write(CODEOWNERS),Edit(tt_metal/tools/mem_bench/**),Write(tt_metal/tools/mem_bench/**),Read(.git/**),Edit(.git/**),Write(.git/**)"
             --max-turns 80
             --json-schema '{"type":"object","properties":{"decision":{"type":"string","enum":["fix","revert","no_fix"]},"title":{"type":"string"},"summary":{"type":"string"},"confidence":{"type":"string","enum":["low","medium","high"]},"complexity":{"type":"string","enum":["low","medium","high"]},"test_plan":{"type":"string"}},"required":["decision","title","summary","confidence","complexity","test_plan"]}'
             --append-system-prompt-file ${{ github.workspace }}/.autofix-input/prompt.md
-
-      - name: Tailscale cleanup
-        if: always() && steps.tailscale.outcome == 'success'
-        run: sudo tailscale logout
 
       - name: Report agent cost
         if: always() && steps.agent.outputs.execution_file != ''
@@ -310,10 +304,90 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The only job that writes. It never runs the AI and checks the diff on its own.
-  post:
+  # The repository's pre-commit hooks on the changed files, as PR authors run them. Local hooks run scripts
+  # from the checkout, which the AI may have edited, so this job can only read; the post job checks its
+  # result against the protected paths again.
+  precommit:
     needs: draft
     if: needs.draft.outputs.state == 'ready' && needs.draft.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      POST_DIR: ${{ github.workspace }}/../autofix-post
+      BASE: ${{ needs.draft.outputs.base }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          ref: ${{ needs.draft.outputs.base }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: autofix-post
+          path: ${{ env.POST_DIR }}
+
+      # The same Python as the pre-commit job of all-static-checks.yaml.
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: 3.11
+
+      # Runs the hooks, keeps the fixes they make, and runs them once more. A hook that still fails is
+      # recorded as a failed check; the PR then stays a draft.
+      - name: Run pre-commit on the changed files
+        run: |
+          set -euo pipefail
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no base commit from the draft job"; exit 1; }
+          out="$RUNNER_TEMP/autofix-checked"
+          mkdir -p "$out"
+          cp "$POST_DIR/decision.json" "$out/decision.json"
+          : > "$out/fix.diff"
+          if [ ! -s "$POST_DIR/fix.diff" ]; then
+            echo "no-change" > "$out/precommit.status"
+            exit 0
+          fi
+          git config core.hooksPath /dev/null
+          # The local hooks run scripts from the checkout: never let a diff that edits them run them.
+          sed -nE 's#^(\+\+\+|---) [ab]/##p; s#^diff --git a/(.*) b/.*#\1#p' "$POST_DIR/fix.diff" | sort -u > "$RUNNER_TEMP/touched.txt"
+          if ! python3 .github/scripts/runtime_perf_watch.py protected-paths --changed-files "$RUNNER_TEMP/touched.txt"; then
+            cp "$POST_DIR/fix.diff" "$out/fix.diff"
+            echo "refused" > "$out/precommit.status"
+            exit 0
+          fi
+          git apply --index "$POST_DIR/fix.diff"
+          git diff --cached --no-renames --name-only --diff-filter=d > "$RUNNER_TEMP/files.txt"
+          python3 -m pip install --quiet "pre-commit==3.5.0"
+          status=failed
+          for attempt in 1 2; do
+            if xargs -a "$RUNNER_TEMP/files.txt" -d '\n' -r pre-commit run --color never --show-diff-on-failure --files \
+                > "$out/precommit-${attempt}.log" 2>&1; then
+              status=passed
+              break
+            fi
+            git add -A
+          done
+          git add -A
+          git diff --cached --binary > "$out/fix.diff"
+          echo "$status" > "$out/precommit.status"
+          echo "pre-commit ${status}"
+          tail -n 80 "$out/precommit-${attempt}.log"
+
+      - name: Hand it to the post job
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: autofix-checked
+          path: ${{ runner.temp }}/autofix-checked
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only job that writes. It never runs the AI or the hooks, and checks the diff on its own.
+  post:
+    needs: [draft, precommit]
+    if: needs.draft.outputs.state == 'ready' && needs.draft.result == 'success' && needs.precommit.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -324,7 +398,7 @@ jobs:
       id-token: write # OSPO Vault sign-in for the PR token
     env:
       GH_TOKEN: ${{ github.token }}
-      POST_DIR: ${{ github.workspace }}/../autofix-post
+      POST_DIR: ${{ github.workspace }}/../autofix-checked
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
@@ -336,18 +410,20 @@ jobs:
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: autofix-post
+          name: autofix-checked
           path: ${{ env.POST_DIR }}
 
+      - name: Install dependencies
+        run: pip3 install PyYAML
+
       # Every step that posts text from the AI sources this: `clean FIELD LIMIT` prints a field of
-      # decision.json cut to LIMIT bytes, with HTML comments and @-mentions defused.
+      # decision.json cut to LIMIT characters, made safe by clean-text in runtime_perf_watch.py on main.
       - name: Write the text filter
         run: |
           cat > "$RUNNER_TEMP/clean.sh" <<'EOF'
           clean() {
-            jq -r ".$1 // \"\"" "$POST_DIR/decision.json" > "$RUNNER_TEMP/field.txt"
-            head -c "$2" "$RUNNER_TEMP/field.txt" |
-              sed -e 's/<!--/\&lt;!--/g' -e 's/@\([A-Za-z0-9]\)/@\&#8203;\1/g'
+            python3 .github/scripts/runtime_perf_watch.py clean-text --decision "$POST_DIR/decision.json" \
+              --field "$1" --limit "$2"
           }
           EOF
 
@@ -387,13 +463,17 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # The diff after the precommit job applied the hooks' fixes; the hooks may have touched more files.
           git apply --index "$POST_DIR/fix.diff"
           git diff --cached --no-renames --name-only > "$RUNNER_TEMP/changed.txt"
-          forbidden='^(\.github/|\.gitmodules$|CODEOWNERS$|tests/perf/|tests/tt_metal/tt_metal/(perf_microbenchmark|jit_build)/|tt_metal/tools/mem_bench/)|(^|/)(goldens/|\.claude/|CLAUDE(\.local)?\.md$|AGENTS\.md$)'
-          bad=$(grep -E "$forbidden" "$RUNNER_TEMP/changed.txt" || true)
-          if [ -n "$bad" ]; then
-            echo "::error::the diff touches paths the autofix may not change:"; echo "$bad"
-            echo "reason=it touches $(echo "$bad" | wc -l) protected path(s) (workflows, goldens, tolerances, the perf harness or benchmarks)" >> "$GITHUB_OUTPUT"
+          precommit=$(awk 'NR == 1' "$POST_DIR/precommit.status" 2> /dev/null || true)
+          case "$precommit" in passed | failed | refused) ;; *) precommit="did not report" ;; esac
+          echo "precommit=$precommit" >> "$GITHUB_OUTPUT"
+          # Protected paths come from main, never from the change; any error refuses.
+          if ! python3 .github/scripts/runtime_perf_watch.py protected-paths --changed-files "$RUNNER_TEMP/changed.txt" \
+              > "$RUNNER_TEMP/protected.txt"; then
+            echo "::error::the diff touches paths the autofix may not change:"; cat "$RUNNER_TEMP/protected.txt"
+            echo "reason=it touches $(grep -c . "$RUNNER_TEMP/protected.txt") protected path(s) (workflows, tests, goldens, tolerances, benchmarks or checks)" >> "$GITHUB_OUTPUT"
             echo "changed=refused" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -433,6 +513,17 @@ jobs:
             "$head" "$RUN_URL" "$(clean summary 4000)" > body.md
           gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body-file body.md
 
+      # Before the PR, which is opened with ai-generated and automated.
+      - name: Create the autofix labels
+        if: steps.apply.outputs.changed == 'true'
+        run: |
+          for label in autofix:skip autofix:now autofix:verified autofix:needs-human ai-generated automated; do
+            if ! gh api "repos/${GITHUB_REPOSITORY}/labels/${label/:/%3A}" > /dev/null 2>&1; then
+              gh label create "$label" --repo "$GITHUB_REPOSITORY" --color ededed \
+                --description "Runtime perf autofix (runtime-perf-autofix-agent.yaml)"
+            fi
+          done
+
       - name: Get the PR token from the OSPO Vault
         id: vault
         if: steps.apply.outputs.changed == 'true' && vars.RUNTIME_PERF_BOT_VAULT_ROLE != ''
@@ -456,8 +547,9 @@ jobs:
           d="$POST_DIR/decision.json"
           decision=$(jq -r .decision "$d")
           title=$(clean title 200 | tr -d '\r' | awk 'NR == 1' | cut -c 1-100)
-          if [ "$decision" = "revert" ]; then title="Revert \"$(jq -r .culprit_subject "$d")\""; fi
-          title="[autofix · needs human review] ${title}"
+          if [ "$decision" = "revert" ]; then title="Revert \"$(clean culprit_subject 100 | awk 'NR == 1')\""; fi
+          # The category is the one CONTRIBUTING.md asks every PR title to carry.
+          title="[autofix · needs human review] [Bug fix] ${title}"
           suite=$(jq -r .suite "$d") environment=$(jq -r .environment "$d")
 
           gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${ISSUE}/comments" \
@@ -468,18 +560,30 @@ jobs:
             'select(.body | contains($m)) | .html_url' "$RUNNER_TEMP/comments.json" | tail -n 1)
           if [[ "${WAITED_HOURS:-}" =~ ^[0-9]+$ ]]; then
             why="after the culprit's author did not act on #${ISSUE} for ${WAITED_HOURS} working hours"
+            first="Drafted by AI (Claude) after the culprit's author did not act for ${WAITED_HOURS} working hours."
           else
             why="on request (started by hand or with the autofix:now label on #${ISSUE})"
+            first="Drafted by AI (Claude) on request (autofix:now or a manual start), before the culprit's author's wait ended."
           fi
+          first+=" A code owner must approve; nothing merges automatically."
 
           git config user.name "tt-metal runtime perf bot"
           git config user.email "runtime-perf-bot@users.noreply.github.com"
-          git checkout -q -b "$BRANCH"
-          git commit -q -m "$title" -m "Drafted for #${ISSUE} from bisect culprit ${CULPRIT}. Needs human review."
+          git config core.hooksPath /dev/null
           auth=$(printf 'x-access-token:%s' "$BOT_TOKEN" | base64 -w0)
-          git -c http.extraheader="AUTHORIZATION: basic ${auth}" push --force origin "HEAD:refs/heads/${BRANCH}"
+          # Never a force push: a branch left from an earlier autofix of this issue is for a person to remove.
+          if git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" > /dev/null; then
+            echo "::error::${BRANCH} already exists; delete it after checking nobody needs it, then start again"
+            exit 1
+          fi
+          git checkout -q -b "$BRANCH"
+          git commit -q -m "$title" -m "Drafted for #${ISSUE} from bisect culprit ${CULPRIT}. Needs human review." \
+            -m "AI-generated: runtime perf auto-fix"
+          git -c http.extraheader="AUTHORIZATION: basic ${auth}" push origin "HEAD:refs/heads/${BRANCH}"
 
           {
+            echo "$first"
+            echo
             echo "### Ticket"
             echo "Refs #${ISSUE}. Bisect culprit: ${CULPRIT}${bisect_url:+ ([bisect run](${bisect_url}))}."
             if [ -n "$analysis_url" ]; then echo "AI analysis posted for the author: ${analysis_url}."; fi
@@ -500,8 +604,10 @@ jobs:
             echo
             echo
             echo "### Verification"
-            echo "If this PR passes the easy gate, the runtime pipelines it could affect run on this branch and are judged"
-            echo "against main; the summary is posted as a comment here. The PR stays a draft until verification passes."
+            echo "pre-commit ran on the changed files before this commit. If this PR passes the easy gate, the runtime"
+            echo "pipelines it could affect run on this branch and are judged against main; the summary is posted as a"
+            echo "comment here. Only then does it leave draft, so that PR Gate (with clang-tidy) and the static checks"
+            echo "run; review is requested once they pass."
             echo
             echo "### Review checklist"
             echo "- [ ] The cause named above matches the culprit diff"
@@ -521,15 +627,11 @@ jobs:
             gh pr edit "$number" --repo "$GITHUB_REPOSITORY" --title "$title" --body-file body.md
           else
             url=$(gh pr create --repo "$GITHUB_REPOSITORY" --draft --base main --head "$BRANCH" --title "$title" \
-              --body-file body.md)
+              --body-file body.md --label ai-generated --label automated)
             number="${url##*/}"
           fi
           url=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json url --jq .url)
           { echo "number=$number"; echo "url=$url"; } >> "$GITHUB_OUTPUT"
-
-      - name: Install dependencies
-        if: steps.pr.outputs.number != ''
-        run: pip3 install PyYAML
 
       # By rules from the diff and the issue, never from the AI's own estimate.
       - name: Set pr-complexity and pr-priority
@@ -548,17 +650,11 @@ jobs:
         env:
           LINES: ${{ steps.apply.outputs.lines }}
           FILES: ${{ steps.apply.outputs.files }}
+          PRECOMMIT: ${{ steps.apply.outputs.precommit }}
         run: |
           python3 .github/scripts/runtime_perf_watch.py autofix-gate --decision "$POST_DIR/decision.json" \
-            --lines "$LINES" --files "$FILES" --changed-files "$RUNNER_TEMP/changed.txt"
-
-      - name: Create the autofix labels
-        if: steps.pr.outputs.number != ''
-        run: |
-          for label in autofix:skip autofix:now autofix:verified autofix:needs-human; do
-            gh label create "$label" --repo "$GITHUB_REPOSITORY" --color ededed \
-              --description "Runtime perf autofix (runtime-perf-autofix-agent.yaml)" 2> /dev/null || true
-          done
+            --lines "$LINES" --files "$FILES" --changed-files "$RUNNER_TEMP/changed.txt" \
+            --diff "$RUNNER_TEMP/staged.diff" --precommit "$PRECOMMIT"
 
       - name: Leave it to a person
         if: steps.gate.outputs.gate == 'fail'
