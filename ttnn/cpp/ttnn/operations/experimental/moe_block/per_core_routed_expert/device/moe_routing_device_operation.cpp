@@ -86,6 +86,12 @@ KernelDescriptor kernel(
     return k;
 }
 
+// The named args with "rows_arg" = the common arg where a kernel's row words start (after its buffer addresses).
+KernelDescriptor::NamedCompileTimeArgs with_rows_arg(KernelDescriptor::NamedCompileTimeArgs named, uint32_t rows_arg) {
+    named.emplace_back("rows_arg", rows_arg);
+    return named;
+}
+
 ComputeConfigDescriptor compute_config(MathFidelity fidelity, bool full_sync, const std::vector<uint32_t>& fp32_cbs) {
     std::vector<UnpackToDestMode> modes(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
     for (uint32_t cb : fp32_cbs) {
@@ -247,6 +253,12 @@ bool router_topk_fused_supported(
     return fused_footprint(xs[2] / TILE_DIM, expert_tiles, top_k, 1) <= l1_budget(x);
 }
 
+std::array<uint32_t, 3> router_row_words(const Tensor& x) {
+    const auto& xs = x.padded_shape();
+    const uint32_t row_tiles = xs[1] / TILE_DIM;
+    return {row_tiles, static_cast<uint32_t>(x.logical_shape()[1]), xs[0] * row_tiles};
+}
+
 namespace {
 
 // The fused router: units (head, row tile) over the cores; the compute kernel's scores and biased scores of all the
@@ -266,7 +278,7 @@ ProgramDescriptor router_fused_descriptor(
     ProgramDescriptor desc;
     const Grid grid = compute_grid(t.x, grid_size);
     const auto& xs = t.x.padded_shape();
-    const uint32_t heads = xs[0], row_tiles = xs[1] / TILE_DIM, d_tiles = xs[2] / TILE_DIM;
+    const uint32_t d_tiles = xs[2] / TILE_DIM;
     const uint32_t experts = t.gate.logical_shape()[-1];
     const uint32_t expert_tiles = experts / TILE_DIM;
     const uint32_t sub_tiles = std::min(FUSED_SUB_TILES, expert_tiles);
@@ -276,7 +288,6 @@ ProgramDescriptor router_fused_descriptor(
     const uint32_t buffers = fused_footprint(d_tiles, expert_tiles, top_k, 2) <= l1_budget(t.x) ? 2 : 1;
     const uint32_t routing_tiles = tt::div_up(3 * top_k, TILE_DIM);
     const uint32_t routing_bytes = routing_tiles * (TILE_DIM * TILE_DIM * 2);
-    const uint32_t num_units = heads * row_tiles;
 
     enum : uint32_t {
         CB_X,
@@ -328,9 +339,6 @@ ProgramDescriptor router_fused_descriptor(
         {"expert_tiles", expert_tiles},
         {"group_tiles", expert_tiles},  // the reader's gate group: the whole head
         {"sub_tiles", sub_tiles},
-        {"row_tiles", row_tiles},
-        {"rows_per_head", static_cast<uint32_t>(t.x.logical_shape()[1])},
-        {"num_units", num_units},
         {"num_cores", grid.num_cores},
         {"grid_y", grid.grid_y},
         {"apply_sigmoid", 1u},
@@ -345,22 +353,25 @@ ProgramDescriptor router_fused_descriptor(
         {"score_buffers", buffers},
     };
 
-    auto reader = kernel("reader_moe_router_scores.cpp", grid, named, ReaderConfigDescriptor{});
+    // the row words (router_row_words) after each kernel's buffer addresses: reader 3, writer 1, compute 0
+    const auto rows = router_row_words(t.x);
+    auto reader = kernel("reader_moe_router_scores.cpp", grid, with_rows_arg(named, 3), ReaderConfigDescriptor{});
     for (auto* b : {t.x.buffer(), t.gate.buffer(), t.bias.buffer()}) {
         TensorAccessorArgs(b).append_to(reader.compile_time_args);
     }
-    reader.emplace_common_runtime_args({t.x.buffer(), t.gate.buffer(), t.bias.buffer()});
+    reader.emplace_common_runtime_args({t.x.buffer(), t.gate.buffer(), t.bias.buffer(), rows[0], rows[1], rows[2]});
 
-    auto writer = kernel("writer_moe_router_fused.cpp", grid, named, WriterConfigDescriptor{});
+    auto writer = kernel("writer_moe_router_fused.cpp", grid, with_rows_arg(named, 1), WriterConfigDescriptor{});
     TensorAccessorArgs(routing.buffer()).append_to(writer.compile_time_args);
-    writer.emplace_common_runtime_args({routing.buffer()});
+    writer.emplace_common_runtime_args({routing.buffer(), rows[0], rows[1], rows[2]});
 
     // full sync: the split needs 2 + kXPieces fp32 dest tiles at once; the weights' inputs unpack to dest as fp32
     auto compute = kernel(
         "compute_moe_router_fused.cpp",
         grid,
-        named,
+        with_rows_arg(named, 0),
         compute_config(MathFidelity::LoFi, true, {CB_K0, CB_BIAS, CB_SELECTED, CB_SCALE}));
+    compute.common_runtime_args = {rows[0], rows[1], rows[2]};
 
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(writer));
@@ -444,11 +455,11 @@ ProgramDescriptor router_scores_descriptor(
     };
     auto& [scores, biased] = out;
 
-    auto reader = kernel("reader_moe_router_scores.cpp", grid, named, ReaderConfigDescriptor{});
+    auto reader = kernel("reader_moe_router_scores.cpp", grid, with_rows_arg(named, 3), ReaderConfigDescriptor{});
     for (auto* b : {t.x.buffer(), t.gate.buffer(), t.bias.buffer()}) {
         TensorAccessorArgs(b).append_to(reader.compile_time_args);
     }
-    reader.emplace_common_runtime_args({t.x.buffer(), t.gate.buffer(), t.bias.buffer()});
+    reader.emplace_common_runtime_args({t.x.buffer(), t.gate.buffer(), t.bias.buffer(), row_tiles, 1u, num_units});
 
     auto writer = kernel("writer_moe_router_scores.cpp", grid, named, WriterConfigDescriptor{});
     for (auto* b : {scores.buffer(), biased.buffer()}) {

@@ -4,12 +4,15 @@
 
 #include "moe_router_scores_all_gather_device_operation.hpp"
 
+#include <array>
 #include <optional>
 #include <utility>
 
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "ttnn/operation.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
+#include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
@@ -31,8 +34,14 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     MoeRouterScoresDeviceOperation::tensor_return_value_t scores_out{out[0], out[1]};
     const auto scores_desc =
         router_scores_descriptor(op.scores, scores_args(t), scores_out, CoreCoord(grid.x, ag.free_rows));
-    return tt::tt_metal::merge_program_descriptors({ag.desc, scores_desc});
+    // the router's reader, writer and compute first (kernels 0 .. 2: their row words are patched on a hit), the
+    // all-gather's after them
+    return tt::tt_metal::merge_program_descriptors({scores_desc, ag.desc});
 }
+
+constexpr size_t kRouterKernels = 3;
+// The router kernels' first row word: after the reader's 3 and the writer's 1 buffer addresses (compute: none).
+constexpr std::array<uint32_t, kRouterKernels> kRouterRowsArg = {3, 1, 0};
 
 }  // namespace
 
@@ -65,8 +74,15 @@ void MoeRouterScoresAllGatherMeshWorkloadFactory::override_runtime_arguments(
     const MoeRouterScoresAllGatherInputs& t,
     MoeRouterScoresAllGatherResult& out) {
     descriptor_adapter_t::apply_descriptor(cached_workload, op, t, out);
+    const auto rows = router_row_words(t.x);
     for (auto& [range, program] : cached_workload.workload.get_programs()) {
-        apply_all_gather_part_semaphores(program, op.all_gather);
+        apply_all_gather_part_runtime_args(program, op.all_gather, op.all_gather_inputs.input_tensor, kRouterKernels);
+        for (size_t k = 0; k < kRouterKernels; ++k) {
+            auto& args = tt::tt_metal::GetCommonRuntimeArgs(program, k);
+            for (uint32_t w = 0; w < rows.size(); ++w) {
+                args[kRouterRowsArg[k] + w] = rows[w];
+            }
+        }
     }
 }
 
@@ -114,7 +130,13 @@ std::vector<tt::tt_metal::TensorTopology> MoeRouterScoresAllGatherDeviceOperatio
 ttsl::hash::hash_t MoeRouterScoresAllGatherDeviceOperation::compute_program_hash(
     const operation_attributes_t& op, const tensor_args_t& t) {
     const auto& ag = op.all_gather;
+    namespace common = ttnn::operations::common;
+    // row-free: the router's and the gather's row counts are runtime words (override_runtime_arguments)
     return tt::tt_metal::operation::hash_operation<MoeRouterScoresAllGatherDeviceOperation>(
+        common::hash_spec_without_rows(t.x),
+        t.gate.tensor_spec(),
+        t.bias.tensor_spec(),
+        common::hash_spec_without_rows(t.rows),
         op.scores.apply_sigmoid,
         op.scores.top_k,
         op.scores.route_scale,
@@ -127,8 +149,7 @@ ttsl::hash::hash_t MoeRouterScoresAllGatherDeviceOperation::compute_program_hash
         ag.barrier_semaphore.has_value(),
         ag.chunks_per_sync,
         ag.num_workers_per_link,
-        ag.num_buffers_per_channel,
-        t);
+        ag.num_buffers_per_channel);
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert

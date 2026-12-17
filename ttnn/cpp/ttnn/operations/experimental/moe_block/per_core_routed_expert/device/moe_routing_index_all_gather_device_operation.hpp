@@ -35,9 +35,14 @@ AllGatherPart all_gather_part_descriptor(
     const Tensor& x,
     Tensor& gathered);
 
-// The all-gather's GlobalSemaphores (per call, not in the program hash) re-applied to a cached merged program.
-void apply_all_gather_part_semaphores(
-    tt::tt_metal::Program& program, const ttnn::experimental::prim::AllGatherAsyncParams& ag);
+// The all-gather's GlobalSemaphores (per call, not in the program hash) and x's row count (input_Ht: the gather's
+// common runtime word, so a program serves every row count) re-applied to a cached merged program whose all-gather
+// kernels start at `kernel_offset`.
+void apply_all_gather_part_runtime_args(
+    tt::tt_metal::Program& program,
+    const ttnn::experimental::prim::AllGatherAsyncParams& ag,
+    const Tensor& x,
+    size_t kernel_offset = 0);
 
 // all_gather_async's minimal default operation arguments for x (no persistent buffer, x's memory config).
 std::tuple<ttnn::experimental::prim::AllGatherAsyncParams, ttnn::experimental::prim::AllGatherAsyncInputs>

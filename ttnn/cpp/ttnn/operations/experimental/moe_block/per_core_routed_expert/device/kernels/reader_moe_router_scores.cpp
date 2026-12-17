@@ -27,8 +27,11 @@ void kernel_main() {
     constexpr uint32_t d_tiles = get_named_compile_time_arg_val("d_tiles");
     constexpr uint32_t expert_tiles = get_named_compile_time_arg_val("expert_tiles");
     constexpr uint32_t group_tiles = get_named_compile_time_arg_val("group_tiles");
-    constexpr uint32_t row_tiles = get_named_compile_time_arg_val("row_tiles");
-    constexpr uint32_t num_units = get_named_compile_time_arg_val("num_units");
+    // the row-derived words: common args rows_arg .. rows_arg + 2 (tile rows per head, rows per head, units), so one
+    // program serves every row count
+    constexpr uint32_t rows_arg = get_named_compile_time_arg_val("rows_arg");
+    const uint32_t row_tiles = get_common_arg_val<uint32_t>(rows_arg);
+    const uint32_t num_units = get_common_arg_val<uint32_t>(rows_arg + 2);
     constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
     constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
 
@@ -47,7 +50,7 @@ void kernel_main() {
     constexpr uint32_t score_buffers = get_named_compile_time_arg_val("score_buffers");
     constexpr uint32_t sel_top_k = get_named_compile_time_arg_val("top_k");
     constexpr uint32_t sel_experts = get_named_compile_time_arg_val("num_experts");
-    constexpr uint32_t rows_per_head = get_named_compile_time_arg_val("rows_per_head");
+    const uint32_t rows_per_head = get_common_arg_val<uint32_t>(rows_arg + 1);
 
     constexpr uint32_t NG = moe_router::kGatePieces;
     constexpr uint32_t GATE_TILES = NG * d_tiles * group_tiles;
@@ -72,7 +75,7 @@ void kernel_main() {
     cbs.push_back(1);
 
     const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
-    constexpr uint32_t BASE = num_units / num_cores, REM = num_units % num_cores;
+    const uint32_t BASE = num_units / num_cores, REM = num_units % num_cores;
     const uint32_t count = BASE + (me < REM ? 1 : 0);
     const uint32_t start = me * BASE + (me < REM ? me : REM);
 
