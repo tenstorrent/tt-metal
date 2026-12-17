@@ -94,10 +94,9 @@ def _window_program_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int 
         if any("update_padded_kv_cache" in s.replace("\\", "/") for s in e["kernel_sources"])
     ]
     if case.window:
+        transfer_kernel = "local_window_history" if case.window.layout.local_history else "window_history_transfer"
         transfers = [
-            e["duration_ns"]
-            for e in per_program.values()
-            if any("window_history_transfer" in s for s in e["kernel_sources"])
+            e["duration_ns"] for e in per_program.values() if any(transfer_kernel in s for s in e["kernel_sources"])
         ]
         assert len(writes) == iters and len(transfers) == 2 * iters
         return tuple(statistics.median(x) / 1e3 for x in (transfers[::2], writes, transfers[1::2]))
