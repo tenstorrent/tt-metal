@@ -556,7 +556,7 @@ _IO_LOGGED = set()  # USE2: the package's own conversions, logged once per kind
 
 
 def _log_io(entries):
-    """USE2 (DESIGN.md §2.53): a conversion the package ran around the call (a slice, an activation after it), logged once
+    """USE2 (DESIGN.md §2.51): a conversion the package ran around the call (a slice, an activation after it), logged once
     per kind (the C++ op logs its own); last_info()["io"] lists every call's."""
     for e in entries:
         kind = e.split(" by ")[0].split("=")[0] if e.startswith("in0_column_offset") else e
@@ -1004,7 +1004,7 @@ def clock(device):
 
 
 def export_plans(path, device):
-    """USE2 (DESIGN.md §2.53): write every call signature planned in this process (this generation) to `path` as JSON,
+    """USE2 (DESIGN.md §2.51): write every call signature planned in this process (this generation) to `path` as JSON,
     with the planning identity of this process on `device`: the tree it was built from, the firmware bundle, the grid
     and Galaxy settings, the clock contour's fingerprint, the debug hooks and the AMM_* switches. Plans are keyed by the
     weight layout's fingerprint and the call key (M in whole tiles, tile, placements, activation, dtypes, bias, ...), so
@@ -1026,7 +1026,7 @@ def export_plans(path, device):
 
 
 def import_plans(path, device):
-    """USE2 (DESIGN.md §2.53): read a file export_plans wrote. Its call signatures then skip planning on their first
+    """USE2 (DESIGN.md §2.51): read a file export_plans wrote. Its call signatures then skip planning on their first
     calls (stats()["imported"] counts them); the programs are still built (their kernels compiled, disk-cached) on the
     first call, so warm up before a trace capture as usual. ValueError, reading nothing, when the file's format version
     or any identity field (tree, firmware, grid, Galaxy settings, clock contour, debug hooks, AMM_* switches) differs

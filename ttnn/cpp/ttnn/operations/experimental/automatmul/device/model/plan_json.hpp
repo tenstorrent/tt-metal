@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// USE2 (DESIGN.md 2.53): a planned call as JSON, for amm.export_plans / amm.import_plans. Every field of the plan
+// USE2 (DESIGN.md 2.51): a planned call as JSON, for amm.export_plans / amm.import_plans. Every field of the plan
 // structs (PlanC, the 2D / 1D configurations, the BANDS variant, the L1S choice) is written and read back exactly, so an
 // imported plan builds the programs the planner's own would. The field lists are structured bindings of the whole
 // struct: a field added to one of them fails to compile here until it is listed (the binding's count is the tripwire),

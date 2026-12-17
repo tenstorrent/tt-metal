@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// USE2 (DESIGN.md 2.53): plan structs <-> JSON (plan_json.hpp). Each `fields` lists every member of its struct through
+// USE2 (DESIGN.md 2.51): plan structs <-> JSON (plan_json.hpp). Each `fields` lists every member of its struct through
 // a structured binding of the whole struct: adding a member to the struct breaks the binding here (the compiler names
 // the count), so the export cannot silently drop it. Doubles round-trip exactly (nlohmann writes max_digits10);
 // non-finite doubles are written as "inf" / "-inf" / "nan".

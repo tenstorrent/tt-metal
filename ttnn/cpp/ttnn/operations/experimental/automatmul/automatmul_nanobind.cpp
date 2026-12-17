@@ -1011,7 +1011,7 @@ void bind_automatmul(nb::module_& mod) {
                 d["sub"] = nb::make_tuple(ci->sub->first, ci->sub->second);
             }
             d["io"] = ci->io;
-            nb::dict terms;  // USE2: the price's terms (DESIGN §2.53; README "Logging, stats and last_info")
+            nb::dict terms;  // USE2: the price's terms (DESIGN §2.51; README "Logging, stats and last_info")
             for (const auto& [n, v] : ci->terms) {
                 terms[n.c_str()] = v;
             }

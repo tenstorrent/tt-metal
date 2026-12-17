@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""automatmul's observability and deployment surface (USE2, DESIGN.md §2.53): the price terms of the last plan
+"""automatmul's observability and deployment surface (USE2, DESIGN.md §2.51): the price terms of the last plan
 (last_info / stats), plan export / import (a file under another identity refused), the CB room check that replaced the
 message match (a launch whose room the caller's L1 took re-plans), release() with traces, mlp() through matmul's
 conversions, and user-input errors raised as ValueError."""

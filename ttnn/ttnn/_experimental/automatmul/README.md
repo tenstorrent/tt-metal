@@ -332,14 +332,12 @@ Not logged (still silent):
 
 | behaviour | where to see it |
 |---|---|
-| a re-plan after a CB clash with the caller's L1 | `amm.stats()["replanned"]` |
-| a conversion route taken | `w.last_info["io"]` |
 | `program_config` blocking fields, `packer_l1_acc`, `dst_full_sync_en` ignored | this README |
 | a plan evicted from the per-weight LRU | `amm.stats()["evicted"]` |
 
 ## Stats, price terms and plan files
 
-**Logged** (USE2, DESIGN.md §2.53), besides the list above:
+**Logged** (USE2, DESIGN.md §2.51), besides the list above:
 
 * log_info once per device, at its first call: the argument-table store held per worker core and the plan-cache
   bound per weight;

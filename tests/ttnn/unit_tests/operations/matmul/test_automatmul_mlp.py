@@ -60,7 +60,7 @@ def test_mlp_out(device, shape, M, out, plan):
 
 def test_mlp_input_checked(device):
     """FIX-7 (2026-11-27): the fused program read x without automatmul.matmul's checks: a K mismatch is refused before
-    either path runs. USE2 (DESIGN.md 2.53): mlp's input goes through matmul's checks and conversions, so a bf8 input
+    either path runs. USE2 (DESIGN.md 2.51): mlp's input goes through matmul's checks and conversions, so a bf8 input
     (native to matmul) now runs the split pair, on either plan, and matches the bf16 result."""
     K, n, dgu, ddn, fid = SHAPES["small"]
     torch.manual_seed(0)

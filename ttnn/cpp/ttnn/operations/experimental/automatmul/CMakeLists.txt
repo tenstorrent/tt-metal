@@ -49,7 +49,7 @@ set_source_files_properties(
 
 target_link_libraries(ttnn_op_experimental_automatmul PRIVATE TT::Metalium PUBLIC TTNN::Core)
 
-# USE2 (DESIGN.md 2.53): exported plan files carry the tree's identity (tt_metal/impl/version.hpp, generated at configure
+# USE2 (DESIGN.md 2.51): exported plan files carry the tree's identity (tt_metal/impl/version.hpp, generated at configure
 # and refreshed by tt_metal_version_header), as ttnn_core reads it
 target_include_directories(ttnn_op_experimental_automatmul PRIVATE ${PROJECT_BINARY_DIR}/generated)
 if(TARGET tt_metal_version_header)

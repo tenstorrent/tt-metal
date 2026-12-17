@@ -31,7 +31,7 @@ struct MatmulStats {
     // USE (DESIGN §2.40): host time spent planning new call signatures (sum and largest, ns), and plan-cache entries
     // dropped by the per-weight LRU bound (PLAN_CACHE_MAX)
     uint64_t plan_ns = 0, plan_max_ns = 0, evicted = 0;
-    // USE2 (DESIGN §2.53): call signatures served by a plan read with import_plans (not planned)
+    // USE2 (DESIGN §2.51): call signatures served by a plan read with import_plans (not planned)
     uint64_t imported = 0;
 };
 // USE (DESIGN §2.40): call signatures kept per weight layout (least recently used dropped past it; a dropped one is
@@ -121,7 +121,7 @@ Tensor mlp(
 
 MatmulStats matmul_stats();
 
-// USE2 (DESIGN §2.53): every call signature planned in this generation (and every plan imported and not used yet) as
+// USE2 (DESIGN §2.51): every call signature planned in this generation (and every plan imported and not used yet) as
 // JSON text: {"format": "automatmul-plans", "version", "identity" (tree, firmware, grid, Galaxy settings, clock-contour
 // fingerprint, debug hooks, AMM_* switches: of this process with `device`), "plans": [{"layout" (the weight layout's
 // fingerprint), "key" (the call key), "cb_room", "l1s", "call", "l1s_choice"}]}.
@@ -142,7 +142,7 @@ struct CallInfo {
     std::optional<std::string> fence;  // KRN7: 1D DRAM output's fence, "early" | "flush" (the planner's pick)
     std::optional<std::pair<uint32_t, uint32_t>> sub;
     std::vector<std::string> io;  // the conversions matmul_io ran around the call (empty: all native)
-    // USE2 (DESIGN §2.53): the plan's price terms as its model reports them (cost::PlanC::terms; empty for GATHER, the
+    // USE2 (DESIGN §2.51): the plan's price terms as its model reports them (cost::PlanC::terms; empty for GATHER, the
     // fused MLP and a conversion route's outer call)
     std::vector<std::pair<std::string, double>> terms;
 };

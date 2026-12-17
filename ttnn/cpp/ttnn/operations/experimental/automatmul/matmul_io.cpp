@@ -238,7 +238,7 @@ Tensor io_impl(
     if (!a_in.is_allocated() || a_in.storage_type() != StorageType::DEVICE) {
         refuse("the input must be a tensor allocated on the device");
     }
-    // USE2 (DESIGN.md 2.53): operands on another device are user input (the device operation's TT_FATAL before)
+    // USE2 (DESIGN.md 2.51): operands on another device are user input (the device operation's TT_FATAL before)
     if (w.storage_type() == StorageType::DEVICE && a_in.device() != w.device()) {
         refuse("the input and the weight are on different devices");
     }

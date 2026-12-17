@@ -48,7 +48,7 @@ struct PlanC {
     std::optional<BandsVariant> variant;
     std::vector<cost2d::Chunk> chunks;  // 2D
     std::optional<cost1d::Cfg> cfg1d;   // 1D
-    // USE2 (DESIGN.md 2.53): the price's terms as its model reports them, for last_info()["terms"] (names and units per
+    // USE2 (DESIGN.md 2.51): the price's terms as its model reports them, for last_info()["terms"] (names and units per
     // mode: README "Logging, stats and last_info"); reported only, never read by the planner
     std::vector<std::pair<std::string, double>> terms;
 };

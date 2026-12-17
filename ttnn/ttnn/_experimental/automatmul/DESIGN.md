@@ -10396,7 +10396,7 @@ is priced here. The candidate that was left (K_RESP with 120-flit packets) was r
 row multicast and the in1 column multicast share. FIT2 derives it for MC_2S / MC_RECV_SLOW, and the 2D terms take the
 same form when it is forwarded. Not changed here.
 
-### 2.53 Logging, errors, price terms, plan files, the CB room check (USE2, 2026-12-17)
+### 2.51 Logging, errors, price terms, plan files, the CB room check (USE2, 2026-12-17)
 
 DROPIN_AUDIT items 8, 16-18, 20 and 22 (release_2026-11-27/docs/DROPIN_AUDIT.md, status 2026-12-17), what CLK (the
 contour-source log, `_debug.KNOWN`) and GCL2 (the collectives) do not cover. Files: native_matmul.cpp / .hpp,

@@ -141,7 +141,7 @@ namespace cost = prim::cost;
 std::mutex g_mu;
 MatmulStats g_stats;
 std::atomic<size_t> g_plan_cache_max{PLAN_CACHE_MAX};
-// USE2 (DESIGN.md 2.53): every weight layout's call cache (export_plans walks them); the devices logged on first sight
+// USE2 (DESIGN.md 2.51): every weight layout's call cache (export_plans walks them); the devices logged on first sight
 std::vector<std::weak_ptr<prim::CallCache>> g_caches;
 std::set<int> g_seen_devices;
 
@@ -295,7 +295,7 @@ uint32_t pending_out_bytes(
     return out_pb;
 }
 
-// USE2 (DESIGN.md 2.53): whether the caller's L1 now leaves less CB room than the plan was made in (cb_room: the
+// USE2 (DESIGN.md 2.51): whether the caller's L1 now leaves less CB room than the plan was made in (cb_room: the
 // planned room, nullopt for at least both full budgets; now: the room the allocator leaves now). A plan never uses more
 // than its room, so a launch failure with the room intact is not a CB clash.
 bool room_shrank(const std::optional<uint32_t>& planned, uint32_t now) {
@@ -680,7 +680,7 @@ Tensor matmul(
         return en;
     };
     auto& cache = cache_of(*layout);
-    {  // USE2 (DESIGN.md 2.53): the device's store and plan-cache sizes, logged once per device
+    {  // USE2 (DESIGN.md 2.51): the device's store and plan-cache sizes, logged once per device
         bool first = false;
         {
             std::lock_guard<std::mutex> g(g_mu);
@@ -739,7 +739,7 @@ Tensor matmul(
     try {
         return launch_rec(*e);
     } catch (const std::exception&) {
-        // USE2 (DESIGN.md 2.53; was a match on the message's "ircular buffer"): the room check through tt-metal's
+        // USE2 (DESIGN.md 2.51; was a match on the message's "ircular buffer"): the room check through tt-metal's
         // allocator decides. A plan's circular buffers never exceed the room it was planned in, so with that room still
         // free the failure is not a CB clash and propagates; with less room left (the caller's L1 tensors grew into it)
         // the call is planned again for the room left and launched once more.
@@ -781,7 +781,7 @@ Tensor mlp(
     const std::optional<std::string>& plan,
     const std::string& kernel_dir,
     bool arg_tables) {
-    // USE2 (DESIGN.md 2.53; DROPIN_AUDIT item 22): the input goes through matmul_io's checks and conversions as every
+    // USE2 (DESIGN.md 2.51; DROPIN_AUDIT item 22): the input goes through matmul_io's checks and conversions as every
     // automatmul call does. The fused program (plan="fused") reads a bf16 TILE interleaved [1, .., M, K] input with an
     // interleaved output as it is; any other input or output runs the split pair, each half through matmul_io.
     const auto omc = memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
@@ -989,7 +989,7 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
 }
 
 // ------------------------------------------------------------------------------------------------ plan export / import
-// USE2 (DESIGN.md 2.53): every planned call signature as JSON, so a deployment loads the plans instead of planning on
+// USE2 (DESIGN.md 2.51): every planned call signature as JSON, so a deployment loads the plans instead of planning on
 // its first calls. A file holds the planning identity it was written under; import_plans refuses a file whose identity
 // differs in any field (another tree, firmware, clock contour, debug hooks, AMM_* switches, Galaxy setting), and the
 // plans it reads are used only in the generation they were read in. Plans are keyed by (weight-layout fingerprint, call
