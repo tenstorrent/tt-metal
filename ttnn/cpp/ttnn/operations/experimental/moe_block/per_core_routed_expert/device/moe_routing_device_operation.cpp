@@ -22,6 +22,7 @@
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
@@ -1061,15 +1062,46 @@ MoePackRowsDeviceOperation::tensor_return_value_t MoePackRowsDeviceOperation::cr
     return out;
 }
 
+namespace {
+// (tile-rows of x, tile-rows of the first output): tile-rows [0, split_units) go to the first output, the rest to the
+// second (from its page 0).
+std::pair<uint32_t, uint32_t> pack_rows_units(const MoePackRowsDeviceOperation::operation_attributes_t& op, const Tensor& x) {
+    const uint32_t d_tiles = x.logical_shape()[-1] / TILE_DIM;
+    const uint32_t num_units = x.logical_shape().volume() / (TILE_DIM * TILE_DIM * d_tiles);
+    const uint32_t split_units = op.split_heads == 0 ? num_units : op.split_heads * (x.logical_shape()[-2] / TILE_DIM);
+    return {num_units, split_units};
+}
+constexpr uint32_t kPackRowsUnitsArg = 3;  // common args: x, out, rest, num_units, split_units
+}  // namespace
+
+ttsl::hash::hash_t MoePackRowsDeviceOperation::compute_program_hash(
+    const operation_attributes_t& op, const tensor_args_t& t) {
+    return ttsl::hash::hash_objects_with_default_seed(
+        ttsl::hash::type_hash<MoePackRowsDeviceOperation>,
+        op.split_heads,
+        ttnn::operations::common::hash_spec_without_rows(t.x));
+}
+
+std::vector<tt::tt_metal::DynamicRuntimeArg> MoePackRowsDeviceOperation::get_dynamic_runtime_args(
+    const operation_attributes_t& op,
+    const tensor_args_t& t,
+    const tensor_return_value_t&,
+    const std::optional<ttnn::MeshCoordinate>&) {
+    const auto [num_units, split_units] = pack_rows_units(op, t.x);
+    std::vector<tt::tt_metal::DynamicRuntimeArg> args;
+    for (uint32_t k = 0; k < 2; ++k) {
+        args.push_back({.kernel_idx = k, .arg_idx = kPackRowsUnitsArg, .value = num_units, .is_common = true});
+        args.push_back({.kernel_idx = k, .arg_idx = kPackRowsUnitsArg + 1, .value = split_units, .is_common = true});
+    }
+    return args;
+}
+
 ProgramDescriptor MoePackRowsDeviceOperation::create_descriptor(
     const operation_attributes_t& op, const tensor_args_t& t, tensor_return_value_t& outs) {
     ProgramDescriptor desc;
     const Grid grid = compute_grid(t.x);
     const uint32_t d_tiles = t.x.logical_shape()[-1] / TILE_DIM;
-    const uint32_t num_units = t.x.logical_shape().volume() / (TILE_DIM * TILE_DIM * d_tiles);  // tile-rows
-    // tile-rows [0, split_units) go to the first output, the rest to the second (from its page 0)
-    const uint32_t split_units =
-        op.split_heads == 0 ? num_units : op.split_heads * (t.x.logical_shape()[-2] / TILE_DIM);
+    const auto [num_units, split_units] = pack_rows_units(op, t.x);
     const Tensor& out = outs[0];
     const Tensor& rest = outs.size() > 1 ? outs[1] : outs[0];
     constexpr uint32_t CB_BUF = 0;
@@ -1079,18 +1111,16 @@ ProgramDescriptor MoePackRowsDeviceOperation::create_descriptor(
         const KernelDescriptor::NamedCompileTimeArgs named = {
             {"cb_buf", CB_BUF},
             {"d_tiles", d_tiles},
-            {"num_units", num_units},
             {"num_cores", grid.num_cores},
             {"grid_y", grid.grid_y},
             {"risc", risc},
-            {"split_units", split_units},
         };
         auto k = risc == 0 ? kernel("moe_pack_rows.cpp", grid, named, ReaderConfigDescriptor{})
                            : kernel("moe_pack_rows.cpp", grid, named, WriterConfigDescriptor{});
         TensorAccessorArgs(t.x.buffer()).append_to(k.compile_time_args);
         TensorAccessorArgs(out.buffer()).append_to(k.compile_time_args);
         TensorAccessorArgs(rest.buffer()).append_to(k.compile_time_args);
-        k.emplace_common_runtime_args({t.x.buffer(), out.buffer(), rest.buffer()});
+        k.emplace_common_runtime_args({t.x.buffer(), out.buffer(), rest.buffer(), num_units, split_units});
         desc.kernels.push_back(std::move(k));
     }
     return desc;

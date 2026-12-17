@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/experimental/program_descriptor_patching.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -166,6 +167,14 @@ struct MoePackRowsDeviceOperation {
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
+    // One program for every row count: the hash leaves x's rows out, and the row-derived words (the tile-rows and
+    // the first output's) are common runtime args, rewritten on each cache hit.
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
+    static std::vector<tt::tt_metal::DynamicRuntimeArg> get_dynamic_runtime_args(
+        const operation_attributes_t&,
+        const tensor_args_t&,
+        const tensor_return_value_t&,
+        const std::optional<ttnn::MeshCoordinate>& = std::nullopt);
 };
 
 // A ring reduce-scatter of ring_size positions (ring position ring_index) consuming the combine's output in the same
