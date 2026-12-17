@@ -43,3 +43,16 @@ Next
 - When bt / be complete: batch rows from out/<phase>-<try>/batch.jsonl (adapt 2058's b10rows2058.py), ROWS note.
 - Then: ttp checks --target origin/ltx-rt; land branch from origin/ltx-rt + cherry-pick 11f4a10239ba; ttp push --detach;
   landed note; tp-commit --check; result.json (message = the chat answer).
+
+## State 06:33 PST (after the 5th compaction)
+- post-st: measures done ($Q/out/measures-st.jsonl), bgstab done ($Q/out/bg-st.jsonl; print with
+  `python tt-project/t2065/bgrows2065.py st`), pairs s42-44 being written to /home/smarton/fasth3/private/t2065/pairs/.
+- Text background rows (yplane; ratio on dense's mask / on its own mask): nosink 1.584 / 0.432, 2.227 / 1.578,
+  0.913 / 0.662; sink 1.462 / 0.974, 2.879 / 1.184, 1.319 / 0.582 (s42, s43, s44).
+- chain2065: se.1 submit refused while a live stream holds blx04 (users first), retried every 30 s; bt, be follow.
+- New scripts: b10rows2065.py <--json> (10 at once rows over a view of out/<bt|be>-N; runs 2058's b10rows2058.py),
+  bgrows2065.py <st|se>.
+Next (same as above): when complete-se: rows2065.py se; `ttp detach post-se --step none -- bash tt-project/t2065/post2065.sh se`
+(after post-st ends). When bt / be complete: b10rows2065.py. Then ROWS note, ttp checks --target origin/ltx-rt, land branch
+(cherry-pick 11f4a10239ba onto origin/ltx-rt), ttp push --detach, landed note, tp-commit --check, result.json.
+If the broker still waits at about 07:28 PST: hand off waiting, retry_when `test -e /home/smarton/fasth3/data/t2065/chain.done`.
