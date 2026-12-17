@@ -198,14 +198,29 @@ std::map<ChipId, std::shared_ptr<HostRdmaService>> HostRdmaService::create(
     DomainId domain,
     tt_metal::CoreCoord tensix_core) {
     TT_FATAL(mesh_device != nullptr, "The host_rdma service needs a mesh device");
+    // Tensix teardown finishes the entire mesh queue. Waiting on a sibling persistent kernel (or on
+    // a barrier with another rank) before that sibling is signalled would deadlock.
+    TT_FATAL(
+        core != ServiceCore::Tensix ||
+            (mesh_device->num_devices() == 1 && !tt_metal::distributed::UsingDistributedEnvironment()),
+        "A Tensix host_rdma service requires a single-device mesh and a single process");
     tt::tt_metal::MetalContext& context = mesh_device->impl().metal_context();
     std::map<ChipId, std::shared_ptr<HostRdmaService>> services;
+    std::optional<CompletionRegion> region;
     for (tt_metal::IDevice* device : mesh_device->get_devices()) {
         const tt_metal::CoreCoord logical_core =
             core == ServiceCore::Dram ? dram_service_core(context, device->id()) : tensix_core;
-        services.emplace(
+        auto service =
+            std::shared_ptr<HostRdmaService>(new HostRdmaService(mesh_device, device, logical_core, core, domain));
+        // A source uses its own region for the destination atomic. Check before any channel opens.
+        const auto current = service->completion_region();
+        TT_FATAL(
+            !region || *region == current,
+            "Inconsistent host_rdma completion placement on chip {} in domain {} (check TT_METAL_DRAM_KERNEL_SEATS)",
             device->id(),
-            std::shared_ptr<HostRdmaService>(new HostRdmaService(mesh_device, device, logical_core, core, domain)));
+            domain);
+        region = current;
+        services.emplace(device->id(), std::move(service));
     }
     return services;
 }
@@ -310,13 +325,14 @@ HostRdmaService::HostRdmaService(
     }
     writer_ = std::make_unique<tt_metal::distributed::CoreWriter>(
         cluster_, chip_, virtual_core_, staging_addr, l1_noc_offset_, "host_rdma service");
+    client_ = std::make_unique<HostRdmaClient>(
+        std::make_unique<OwnerServiceL1>(*writer_, cluster_, chip_, virtual_core_, l1_noc_offset_), info);
     writer_->write(layout.get(), sizeof(sabi::Layout), layout_addr_);
     tt_driver_atomics::sfence();
     barrier_service_core();
 
+    // Launch last. A throwing constructor would never run the destructor that signals this kernel.
     kernel_ = launch_service_kernel(*mesh_device_, *device_, logical_core, core_, dram_noc, layout_addr_);
-    client_ = std::make_unique<HostRdmaClient>(
-        std::make_unique<OwnerServiceL1>(*writer_, cluster_, chip_, virtual_core_, l1_noc_offset_), info);
 }
 
 void HostRdmaService::barrier_service_core() const {

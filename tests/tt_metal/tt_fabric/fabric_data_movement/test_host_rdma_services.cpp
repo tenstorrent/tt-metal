@@ -28,6 +28,7 @@
 #include "impl/context/metal_context.hpp"
 #include "llrt/hal.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
+#include "tt_metal/fabric/host_rdma/host_rdma.hpp"
 #include "tt_metal/fabric/host_rdma/host_rdma_client.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
 
@@ -168,8 +169,12 @@ TEST_F(HostRdmaServicesFixture, PublishesEveryChip) {
         const FabricNodeId node = control_plane.get_fabric_node_id_from_physical_chip_id(chip_id);
         nodes.insert(fmt::format("{}:{}", *node.mesh_id, node.chip_id));
     }
+    const auto devices = mesh_->get_devices();
+    ASSERT_EQ(chips.size(), devices.size());
     const HostRdmaChipService& first = chips.front();
-    for (const HostRdmaChipService& chip : chips) {
+    for (size_t i = 0; i < chips.size(); ++i) {
+        const auto& chip = chips[i];
+        EXPECT_EQ(chip.asic_id, context.get_cluster().get_unique_chip_ids().at(devices[i]->id()));
         const std::string self = fmt::format("{}:{}", chip.mesh_id, chip.chip_id);
         EXPECT_EQ(chip.domain, kDomain);
         EXPECT_TRUE(chip.service_on_dram);
@@ -187,6 +192,8 @@ TEST_F(HostRdmaServicesFixture, PublishesEveryChip) {
         // The service owns its completion counters: on its own core, at the same address on every chip.
         EXPECT_EQ(chip.completions_x, chip.service_x);
         EXPECT_EQ(chip.completions_y, chip.service_y);
+        EXPECT_EQ(chip.completions_x, first.completions_x);
+        EXPECT_EQ(chip.completions_y, first.completions_y);
         EXPECT_EQ(chip.completions_addr, first.completions_addr);
         EXPECT_GT(chip.completions_addr, chip.layout_addr);
         EXPECT_EQ(chip.completion_slots, tt::tt_fabric::host_rdma::MAX_DOMAINS);
@@ -238,15 +245,17 @@ TEST_F(HostRdmaServicesFixture, AttachedClientCountsPerFlow) {
             .dst_at = {dst_core, l1_base_ + kDataOffset},
             .size = static_cast<uint32_t>(kWords * sizeof(uint32_t)),
             .flow = flow};
-        client.write_batch(std::span<const WriteRequest>(&request, 1));
-        wait_for_counter(dst, flow, 1);
+        // Wrap the first channel twice. Every write, even to the same bytes, must count exactly once.
+        const uint32_t count = written.empty() ? 2 * host_rdma::service_abi::QUEUE_DEPTH + 1 : 1;
+        client.write_batch(std::vector<WriteRequest>(count, request));
+        wait_for_counter(dst, flow, count);
         if (HasFatalFailure() || HasFailure()) {
             return;
         }
         std::vector<uint32_t> got(kWords);
         cluster.read_core(got.data(), kWords * sizeof(uint32_t), tt_cxy_pair(dst, dst_core), l1_base_ + kDataOffset);
         EXPECT_EQ(got, data) << "chip " << src << " -> chip " << dst << " on flow " << flow;
-        written.emplace_back(dst, flow);
+        written.insert(written.end(), count, {dst, flow});
         flow = (flow + 1) % FLOWS_PER_DOMAIN;
     }
     client.drain();
@@ -263,6 +272,23 @@ TEST_F(HostRdmaServicesFixture, AttachedClientCountsPerFlow) {
         }
         EXPECT_EQ(rows.at(index_of(dst)), want) << "chip " << dst;
     }
+
+    // Reuse the same open mesh after traffic. No completion credit may leak into the new service.
+    services_->stop();
+    services_ = HostRdmaServices::start(mesh_, kDomain);
+    const auto restarted = services_->read_completions(kDomain);
+    ASSERT_EQ(restarted.size(), rows.size());
+    for (const auto& row : restarted) {
+        EXPECT_EQ(row, (std::array<uint32_t, FLOWS_PER_DOMAIN>{}));
+    }
+}
+
+TEST_F(HostRdmaServicesFixture, RejectsMultiDeviceTensixBeforeLaunch) {
+    if (mesh_->num_devices() < 2) {
+        GTEST_SKIP() << "Requires multiple devices";
+    }
+    services_->stop();
+    EXPECT_ANY_THROW(host_rdma::HostRdmaService::create(mesh_, host_rdma::ServiceCore::Tensix));
 }
 
 TEST_F(HostRdmaServicesFixture, StopIsIdempotent) {

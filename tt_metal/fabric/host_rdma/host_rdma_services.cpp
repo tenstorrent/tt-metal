@@ -77,8 +77,11 @@ std::unique_ptr<HostRdmaServices> HostRdmaServices::start(
         "The host_rdma services run on DRAM programmable cores, which this architecture lacks");
 
     const std::vector<FabricNodeId> nodes = all_nodes(control_plane);
-    for (auto& [chip_id, service] :
-         host_rdma::HostRdmaService::create(mesh_device, host_rdma::ServiceCore::Dram, domain)) {
+    const auto by_chip = host_rdma::HostRdmaService::create(mesh_device, host_rdma::ServiceCore::Dram, domain);
+    // Keep the published descriptors and counter rows in local mesh order, even on a permuted mesh.
+    for (const auto* device : mesh_device->get_devices()) {
+        const auto chip_id = device->id();
+        const auto& service = by_chip.at(chip_id);
         service->open_channels_toward(nodes);
         const host_rdma::ServiceInfo info = service->info();
         const host_rdma::CompletionRegion completions = service->completion_region();

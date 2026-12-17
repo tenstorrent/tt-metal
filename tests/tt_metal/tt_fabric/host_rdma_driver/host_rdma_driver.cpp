@@ -93,6 +93,11 @@ struct Chunk {
     uint32_t bytes = 0;
 };
 
+struct ExpectedWrites {
+    uint32_t before = 0;
+    uint32_t count = 0;
+};
+
 int failures = 0;
 
 void fail(const std::string& what) {
@@ -126,7 +131,7 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument("unknown argument " + arg);
         }
     }
-    if (o.map.empty() || o.kv_table.empty()) {
+    if (o.map.empty() || (o.kv_table.empty() && (o.cross_phase.empty() || o.cross_phase == "plan"))) {
         throw std::invalid_argument("--map <file or directory> and --kv-table <table.pb> are required");
     }
     return o;
@@ -153,6 +158,9 @@ nlohmann::json load_chips(const fs::path& path) {
         std::ifstream in(file);
         const auto doc = nlohmann::json::parse(in);
         for (const auto& [asic, chip] : doc.at("chips").items()) {
+            if (chips.contains(asic)) {
+                throw std::runtime_error("duplicate host_rdma map for ASIC " + asic);
+            }
             chips[asic] = chip;
         }
         fmt::print("map {}: {} chip(s)\n", file.string(), doc.at("chips").size());
@@ -224,10 +232,21 @@ public:
         for (const auto& [chip, asic] : cluster_.get_cluster_description()->get_chip_unique_ids()) {
             umd_by_asic[asic] = chip;
         }
+        // Include remote chips. Once a request is posted, its source determines the destination atomic address.
+        std::map<uint32_t, host_rdma::CompletionRegion> regions;
         for (const auto& [asic_text, entry] : map.items()) {
+            const auto info = service_info(entry);
+            const auto& counters = entry.at("completions");
+            const host_rdma::CompletionRegion region{
+                .virtual_core = {counters.at("x").get<uint32_t>(), counters.at("y").get<uint32_t>()},
+                .addr = counters.at("addr").get<uint32_t>()};
+            const auto it = regions.try_emplace(info.domain, region).first;
+            if (region != info.completions() || region != it->second) {
+                throw std::runtime_error(fmt::format(
+                    "inconsistent host_rdma completion placement for ASIC {} in domain {}", asic_text, info.domain));
+            }
             const uint64_t asic = std::stoull(asic_text);
-            map_nodes_[node_key(
-                FabricNodeId(MeshId{entry.at("mesh").get<uint32_t>()}, entry.at("chip").get<uint32_t>()))] = asic;
+            map_nodes_[node_key(info.node)] = asic;
             const auto umd = umd_by_asic.find(asic);
             if (umd == umd_by_asic.end()) {
                 fmt::print("asic {:#x}: not on this host, skipped\n", asic);
@@ -236,7 +255,7 @@ public:
             Chip chip{
                 .asic = asic,
                 .umd = umd->second,
-                .info = service_info(entry),
+                .info = info,
                 .completions_addr = entry.at("completions").at("addr").get<uint32_t>(),
                 .flows = entry.at("completions").at("flows").get<uint32_t>(),
                 .own_slot = entry.at("service")
@@ -343,7 +362,7 @@ public:
             clear(dst);
             const uint32_t before = counter(chips_[dst.chip], flow);
             post(src, dst, flow);
-            passed += wait_and_verify(src, dst, flow, before + 1, data);
+            passed += wait_and_verify(src, dst, flow, {before, 1}, data);
         }
         fmt::print("loopback: {}/{} chunk copies landed and counted\n", passed, pairs_.size());
     }
@@ -351,18 +370,18 @@ public:
     // Every write posted before any is waited on; flows spread the pairs over each source's routers.
     void test_batch() {
         std::vector<std::vector<uint32_t>> data;
-        std::map<std::pair<size_t, uint32_t>, uint32_t> expected;  // (dst chip, flow) -> counter once all land
+        std::map<std::pair<size_t, uint32_t>, ExpectedWrites> expected;  // (dst chip, flow)
         std::vector<uint32_t> flows;
         for (size_t i = 0; i < pairs_.size(); ++i) {
             const auto& [src, dst] = pairs_[i];
             data.push_back(read(src));
             clear(dst);
             flows.push_back(static_cast<uint32_t>(i % chips_[src.chip].flows));
-            auto [it, fresh] = expected.try_emplace({dst.chip, flows.back()}, 0);
+            auto [it, fresh] = expected.try_emplace({dst.chip, flows.back()});
             if (fresh) {
-                it->second = counter(chips_[dst.chip], flows.back());
+                it->second.before = counter(chips_[dst.chip], flows.back());
             }
-            it->second++;
+            it->second.count++;
         }
         for (size_t i = 0; i < pairs_.size(); ++i) {
             post(pairs_[i].first, pairs_[i].second, flows[i]);
@@ -498,14 +517,14 @@ public:
     // Destination host: each write lands, byte for byte, and its flow's counter reaches the count posted on it.
     void cross_verify() {
         const nlohmann::json plan = read_json(o_.cross_dir / "plan.json");
-        std::map<std::pair<size_t, uint32_t>, uint32_t> expected;  // (dst chip, flow) -> counter once all land
+        std::map<std::pair<size_t, uint32_t>, ExpectedWrites> expected;  // (dst chip, flow)
         for (const auto& w : plan) {
             if (const auto chip = local_index(w.at("dst_asic").get<uint64_t>())) {
-                auto [it, fresh] = expected.try_emplace({*chip, w.at("flow").get<uint32_t>()}, 0);
+                auto [it, fresh] = expected.try_emplace({*chip, w.at("flow").get<uint32_t>()});
                 if (fresh) {
-                    it->second = w.at("counter_before").get<uint32_t>();
+                    it->second.before = w.at("counter_before").get<uint32_t>();
                 }
-                it->second++;
+                it->second.count++;
             }
         }
         size_t passed = 0;
@@ -527,13 +546,6 @@ public:
                     {{w.at("dst_x").get<uint32_t>(), w.at("dst_y").get<uint32_t>()}, w.at("dst_addr").get<uint32_t>()},
                 .bytes = bytes};
             const uint32_t flow = w.at("flow").get<uint32_t>();
-            const auto deadline = std::chrono::steady_clock::now() + o_.timeout;
-            uint32_t now = counter(chips_[*chip], flow);
-            const uint32_t want = expected.at({*chip, flow});
-            while (now < want && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::microseconds(20));
-                now = counter(chips_[*chip], flow);
-            }
             const std::string what = fmt::format(
                 "asic {:#x} DRAM {:#x} -> {} DRAM {:#x} flow {} ({} B)",
                 w.at("src_asic").get<uint64_t>(),
@@ -542,8 +554,7 @@ public:
                 dst.at.addr,
                 flow,
                 bytes);
-            if (now < want) {
-                fail(fmt::format("{}: completion counter {}, expected {}", what, now, want));
+            if (!wait_for_writes(chips_[*chip], flow, expected.at({*chip, flow}), what)) {
                 continue;
             }
             const auto got = read(dst);
@@ -690,15 +701,24 @@ private:
         chips_[src.chip].client->write_batch(std::span<const host_rdma::WriteRequest>(&request, 1));
     }
 
-    bool wait_and_verify(
-        const Chunk& src, const Chunk& dst, uint32_t flow, uint32_t expected, const std::vector<uint32_t>& data) {
-        const Chip& d = chips_[dst.chip];
+    // Unsigned subtraction handles a wrapping 32-bit counter. An extra completion is also a failure.
+    bool wait_for_writes(const Chip& dst, uint32_t flow, ExpectedWrites expected, const std::string& what) {
         const auto deadline = std::chrono::steady_clock::now() + o_.timeout;
-        uint32_t now = counter(d, flow);
-        while (now < expected && std::chrono::steady_clock::now() < deadline) {
+        uint32_t landed = counter(dst, flow) - expected.before;
+        while (landed < expected.count && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::microseconds(20));
-            now = counter(d, flow);
+            landed = counter(dst, flow) - expected.before;
         }
+        if (landed != expected.count) {
+            fail(fmt::format("{}: {} completions, expected {}", what, landed, expected.count));
+            return false;
+        }
+        return true;
+    }
+
+    bool wait_and_verify(
+        const Chunk& src, const Chunk& dst, uint32_t flow, ExpectedWrites expected, const std::vector<uint32_t>& data) {
+        const Chip& d = chips_[dst.chip];
         const std::string what = fmt::format(
             "{} DRAM {:#x} -> {} DRAM {:#x} flow {} ({} B)",
             name(chips_[src.chip]),
@@ -707,8 +727,7 @@ private:
             dst.at.addr,
             flow,
             src.bytes);
-        if (now < expected) {
-            fail(fmt::format("{}: completion counter {}, expected {}", what, now, expected));
+        if (!wait_for_writes(d, flow, expected, what)) {
             return false;
         }
         const auto got = read(dst);

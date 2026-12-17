@@ -53,8 +53,8 @@ class HostRdmaService : public std::enable_shared_from_this<HostRdmaService> {
 public:
     // Launches the service on every chip of `mesh_device` this process holds, one per chip, keyed by chip. On a DRAM
     // core it takes the first one metal takes whose NIU is in stream mode on the NoC the fabric routers credit the
-    // service on (see TT_METAL_DRAM_KERNEL_SEATS); on Tensix, `tensix_core`. Make no other collective call on the mesh
-    // while they run: none is needed, as each launches on its own chip.
+    // service on (see TT_METAL_DRAM_KERNEL_SEATS). DRAM launches and stops are local to each chip. Tensix uses
+    // `tensix_core` and requires a single-device mesh in a single-process environment. Its queue must remain idle.
     static std::map<ChipId, std::shared_ptr<HostRdmaService>> create(
         const std::shared_ptr<tt_metal::distributed::MeshDevice>& mesh_device,
         ServiceCore core = ServiceCore::Dram,

@@ -129,7 +129,8 @@
   cmd: |
     ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="Fabric2D*Fixture.*"
     ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="FabricTrafficGeneratorKernelIntegrationTest.*"
-    ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="HostRdmaFabric2DFixture.*"
+    ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="HostRdmaFabric2DFixture.*:HostRdmaServicesFixture.*:HostRdmaCompletions.*:HostRdmaClient.*"
+    TT_METAL_ENABLE_FABRIC_HOST_RDMA=1 pytest -q tests/ttnn/distributed/test_host_rdma_services.py
   skus:
     bh_loudbox:
       timeout: 15

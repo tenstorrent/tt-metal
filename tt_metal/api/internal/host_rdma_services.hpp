@@ -72,7 +72,8 @@ struct HostRdmaChipService {
 //
 // Start it after the mesh opens and before the model allocates; stop it (or destroy it) before the mesh closes, and
 // after every client has stopped posting. Each process starts the services on its own chips, with no collective call
-// on the mesh. Not thread safe.
+// on the mesh. A client combining maps from multiple ranks must verify that completion coordinates and
+// addresses agree across the domain before posting. Not thread safe.
 class HostRdmaServices {
 public:
     // `domain`: the fabric domain the mesh's chips are in.

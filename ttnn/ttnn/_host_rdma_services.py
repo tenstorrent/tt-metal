@@ -10,7 +10,7 @@ host_rdma channel) and DRAM programmable cores (Blackhole). It launches one serv
 "chips" half of the KV manager's KV_MANAGER_FABRIC_RDMA_MAP to <dir>/fabric_rdma.<host>[.r<rank>].json. Construct right
 after the mesh opens and before the model allocates; leave (or stop()) before the mesh closes, once every KV manager
 posting into the services has stopped. Each rank starts the services on its own chips, with no collective call on
-the mesh.
+the mesh. Use a fresh map directory for each run. A service will not overwrite an existing map.
 
 Each service owns its chip's completion counters: one row per source-domain slot, one 32-bit counter per flow, at the
 same core and address on every chip (the map's "completions" block). TT_METAL_HOST_RDMA_DOMAIN (default 0) names the
@@ -28,6 +28,7 @@ import atexit
 import json
 import os
 import socket
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -74,12 +75,6 @@ def fabric_rdma_map(chips) -> dict:
     return {"chips": out}
 
 
-def _write_atomically(path: Path, doc: dict) -> None:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
-
-
 class HostRdmaServices:
     """rank names the map fabric_rdma.<host>.r<rank>.json (None: fabric_rdma.<host>.json); give it whenever several
     processes on a host each hold some of its chips."""
@@ -87,6 +82,7 @@ class HostRdmaServices:
     def __init__(self, mesh_device, *, rank: Optional[int] = None):
         self._handle = None
         self.map_path: Optional[Path] = None
+        self._published = False
         map_dir = os.environ.get(MAP_DIR_ENV)
         if not map_dir:
             return
@@ -100,19 +96,27 @@ class HostRdmaServices:
         path = Path(map_dir) / map_file_name(socket.gethostname(), rank)
         # Fails before any service starts if the directory cannot be made.
         path.parent.mkdir(parents=True, exist_ok=True)
-        handle = ttnn._ttnn.fabric.start_host_rdma_services(mesh_device, domain)
-        try:
-            _write_atomically(path, fabric_rdma_map(handle.chips()))
-        except BaseException:
-            # No map, so no client can reach the services: stop them rather than leave them running.
-            handle.stop()
-            raise
-        self._handle = handle
+        if path.exists():
+            raise FileExistsError(f"Host RDMA map already exists: {path}. Use a fresh map directory or a unique rank.")
+        self._handle = ttnn._ttnn.fabric.start_host_rdma_services(mesh_device, domain)
         self.map_path = path
-        atexit.register(self.stop)
-        from loguru import logger
+        try:
+            # Preserve native row order. Link the complete file atomically without replacing a competing publisher.
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=path.parent, prefix=f".{path.name}.", encoding="utf-8"
+            ) as tmp:
+                json.dump(fabric_rdma_map(self._handle.chips()), tmp, indent=1)
+                tmp.write("\n")
+                tmp.flush()
+                os.link(tmp.name, path)
+                self._published = True
+            atexit.register(self.stop)
+            from loguru import logger
 
-        logger.info(f"host_rdma services: map {path}: {self._handle.describe()}")
+            logger.info(f"host_rdma services: map {path}: {self._handle.describe()}")
+        except BaseException:
+            self.stop()
+            raise
 
     @property
     def enabled(self) -> bool:
@@ -127,13 +131,16 @@ class HostRdmaServices:
 
     def stop(self) -> None:
         """Removes the map, then stops the services; idempotent."""
-        handle, self._handle = self._handle, None
-        if handle is None:
-            return
-        atexit.unregister(self.stop)
-        if self.map_path is not None:
-            self.map_path.unlink(missing_ok=True)
-        handle.stop()
+        try:
+            if self._published:
+                # Leave removal pending on failure so a later stop() or atexit can retry.
+                self.map_path.unlink(missing_ok=True)
+                self._published = False
+            atexit.unregister(self.stop)
+        finally:
+            handle, self._handle = self._handle, None
+            if handle is not None:
+                handle.stop()
 
     def __enter__(self) -> "HostRdmaServices":
         return self

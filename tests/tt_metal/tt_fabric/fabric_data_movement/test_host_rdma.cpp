@@ -497,7 +497,8 @@ TEST(HostRdmaClient, DramSourceAlignment) {
         .layout_addr = layout_addr,
         .channels_toward = {{dst, {0}}},
         .dram_read_alignment = 64,
-        .dram_cores = {dram_a, dram_b}};
+        .dram_cores = {dram_a, dram_b},
+        .domains = {{0, 0}}};
     HostRdmaClient client(std::make_unique<HostMemoryServiceL1>(layout_addr), info);
     const auto request = [&](tt::tt_metal::CoreCoord core, uint32_t addr) {
         return WriteRequest{.src = {core, addr}, .dst = dst, .dst_at = {worker, 0x20000}, .size = 1024};
