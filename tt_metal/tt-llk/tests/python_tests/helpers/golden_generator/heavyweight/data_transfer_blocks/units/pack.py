@@ -50,6 +50,7 @@ class Pack:
         edge_mask_masked_when_set: bool = False,
         promotes_outlier_to_32_bit_dest: bool = True,
         gasket_converts_wide_dest: bool = True,
+        saturates_integer_output: bool = False,
         truncating_outputs: FrozenSet[DataFormat] = frozenset(),
         truncating_from_16_bit_dest: FrozenSet[DataFormat] = frozenset(),
         block_float_via_bfp8: bool = False,
@@ -69,6 +70,10 @@ class Pack:
         # Whether the gasket converts a 32-bit Dest before the packer sees it,
         # so the packer reads the *output* format rather than Dest's.
         self.gasket_converts_wide_dest = gasket_converts_wide_dest
+
+        # Whether an integer output saturates, with a signed value packed to
+        # UInt8 keeping its magnitude. Off, the L1 codec's cast decides.
+        self.saturates_integer_output = saturates_integer_output
 
         # Output formats this packer truncates toward zero.
         self.truncating_outputs = truncating_outputs
@@ -232,7 +237,7 @@ class Pack:
                 )
             else:
                 values = truncated
-        if l1_format in INT_FORMAT_RANGE:
+        if self.saturates_integer_output and l1_format in INT_FORMAT_RANGE:
             if l1_format is DataFormat.UInt8 and not values.is_floating_point():
                 # Packing a signed integer to UInt8 drops the sign and keeps
                 # the magnitude, so -5 lands as 5, not 0.
