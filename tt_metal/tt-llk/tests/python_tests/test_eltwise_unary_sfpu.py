@@ -380,6 +380,25 @@ def test_eltwise_unary_sfpu(
     )
 
 
+@wormhole_only
+def test_reciprocal_approx_fp32_accuracy():
+    """Approximate FP32 reciprocal must retain accuracy comparable to the precise path."""
+    formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
+    result, golden = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=DestAccumulation.Yes,
+        approx_mode=ApproximationMode.Yes,
+        mathop=MathOperation.Reciprocal,
+        input_dimensions=[32, 32],
+        src_A=torch.linspace(1.0, 2.0, 1024, dtype=torch.float32),
+        return_golden=True,
+    )
+    distance = ulp_distance(golden, result, flush_subnormals=FLUSH_SUBNORMAL_OUTPUTS)
+    assert (
+        int(distance.max()) <= 1
+    ), f"approximate reciprocal reached {int(distance.max())} ULP"
+
+
 # Deliberate edge values. The random sweep above lands near knees and poles but never on
 # them; this lands on them, using the shared metadata in sfpu_domains: domain singularities
 # (cat A), op knees and rounding ties (cat D), and IEEE specials where the pipeline can carry
