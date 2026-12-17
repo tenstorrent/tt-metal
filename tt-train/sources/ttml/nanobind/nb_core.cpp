@@ -249,13 +249,6 @@ void py_module(nb::module_& m) {
         nb::arg("device"),
         "The grid size for ops that take one: the current sub-device's if `device` is split, or else the device's "
         "compute grid. Raises unless the sub-device is a rectangle starting at core (0, 0).");
-    m.def(
-        "split_last_columns",
-        &ttml::core::split_last_columns,
-        nb::arg("device"),
-        nb::arg("columns"),
-        "Core sets for load_sub_devices that split `device` in two: all Tensix columns but the last `columns`, then "
-        "the last `columns`.");
 
     {
         auto py_distributed = static_cast<nb::module_>(m.attr("distributed"));

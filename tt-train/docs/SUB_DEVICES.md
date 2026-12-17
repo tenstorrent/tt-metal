@@ -14,8 +14,11 @@ two could conflict: one writes memory the other reads or writes, or both use the
 ctx = ttml.autograd.AutoContext.get_instance()
 device = ctx.get_device()
 
-# Sub-device 0 gets every Tensix column but the last two, and sub-device 1 the last two.
-ctx.load_sub_devices(ttml.core.split_last_columns(device, 2))
+# For example, sub-device 0 gets every Tensix column but the last two, and sub-device 1 the last two.
+grid = device.compute_with_storage_grid_size()
+first_columns = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 3, grid.y - 1))
+last_columns = ttnn.CoreRange(ttnn.CoreCoord(grid.x - 2, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))
+ctx.load_sub_devices([ttnn.CoreRangeSet([first_columns]), ttnn.CoreRangeSet([last_columns])])
 ...
 ctx.unload_sub_devices()
 ```
@@ -25,6 +28,10 @@ cover every Tensix core: programs can keep circular buffers and semaphores on co
 couldn't tell which programs share them. Loading waits for the device to finish its work. Only one split can be loaded
 at a time, and it lasts until `unload_sub_devices` or `close_device`. The device must not have another sub-device
 manager loaded. In C++, the same calls are on `autograd::ctx()`.
+
+The sets can have any shape. The example runs compute on sub-device 0 because it starts at core (0, 0): ops that take a
+grid size instead of cores, such as matmul's `core_grid`, can run only on such a rectangle (see `current_grid_size`
+below).
 
 ## Choosing a sub-device
 

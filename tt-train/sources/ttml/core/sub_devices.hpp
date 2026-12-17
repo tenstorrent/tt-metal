@@ -6,7 +6,6 @@
 
 #include <atomic>
 #include <cstddef>
-#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -167,9 +166,5 @@ private:
 // The grid size for ops that take one, such as matmul's core_grid: the current sub-device's, which must be a rectangle
 // starting at core (0, 0), or the device's compute grid if it isn't split.
 [[nodiscard]] tt::tt_metal::CoreCoord current_grid_size(const tt::tt_metal::distributed::MeshDevice& device);
-
-// Core sets for splitting `device` in two: all Tensix columns but the last `columns`, then the last `columns`.
-[[nodiscard]] std::vector<tt::tt_metal::CoreRangeSet> split_last_columns(
-    const tt::tt_metal::distributed::MeshDevice& device, uint32_t columns);
 
 }  // namespace ttml::core

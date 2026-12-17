@@ -46,7 +46,10 @@ def test_gathers_beside_matmuls(device):
     product = _per_device(ttnn.matmul(a, b, core_grid=ttnn.CoreGrid(x=grid.x - 2, y=grid.y)), device)
 
     ctx = ttml.autograd.AutoContext.get_instance()
-    ctx.load_sub_devices(ttml.core.split_last_columns(device, 2))
+    # Sub-device 0 gets every Tensix column but the last two, and sub-device 1 the last two.
+    first_columns = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 3, grid.y - 1))
+    last_columns = ttnn.CoreRange(ttnn.CoreCoord(grid.x - 2, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))
+    ctx.load_sub_devices([ttnn.CoreRangeSet([first_columns]), ttnn.CoreRangeSet([last_columns])])
     try:
         grid_size = ttml.core.current_grid_size(device)
         gathered, products = [], []

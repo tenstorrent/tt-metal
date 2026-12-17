@@ -10,6 +10,7 @@
 #include <any>
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <exception>
 #include <internal/graph_function_abort.hpp>
 #include <iterator>
@@ -597,19 +598,6 @@ CoreCoord current_grid_size(const tt::tt_metal::distributed::MeshDevice& device)
         return device.compute_with_storage_grid_size();
     }
     return origin_grid(split->cores(split->current_sub_device()));
-}
-
-std::vector<CoreRangeSet> split_last_columns(const tt::tt_metal::distributed::MeshDevice& device, uint32_t columns) {
-    const CoreCoord grid = device.compute_with_storage_grid_size();
-    TT_FATAL(
-        columns > 0U && columns < grid.x,
-        "Can't split off the last {} columns of a grid {} columns wide.",
-        columns,
-        grid.x);
-    const auto first = static_cast<std::size_t>(grid.x - columns);
-    return {
-        CoreRangeSet(CoreRange({0, 0}, {first - 1, grid.y - 1})),
-        CoreRangeSet(CoreRange({first, 0}, {grid.x - 1, grid.y - 1}))};
 }
 
 }  // namespace ttml::core

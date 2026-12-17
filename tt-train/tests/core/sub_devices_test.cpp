@@ -56,8 +56,17 @@ using tt::tt_metal::SubDeviceId;
 
 namespace {
 
-// The tests split off the last two Tensix columns as sub-device 1. Sub-device 0 has the rest.
+// The tests split off the last two Tensix columns as sub-device 1. Sub-device 0 has the rest, starting at core (0, 0),
+// so current_grid_size works on it.
 constexpr uint32_t kLastColumns = 2U;
+
+std::vector<CoreRangeSet> split_off_last_columns(const ttnn::distributed::MeshDevice& device) {
+    const CoreCoord grid = device.compute_with_storage_grid_size();
+    const std::size_t first = grid.x - kLastColumns;
+    return {
+        CoreRangeSet(tt::tt_metal::CoreRange({0, 0}, {first - 1, grid.y - 1})),
+        CoreRangeSet(tt::tt_metal::CoreRange({first, 0}, {grid.x - 1, grid.y - 1}))};
+}
 
 // The message `fn` throws, or "" if it doesn't throw.
 std::string thrown_message(const std::function<void()>& fn) {
@@ -269,7 +278,7 @@ protected:
     void SetUp() override {
         autograd::ctx().open_device();
         m_device = &autograd::ctx().get_device();
-        m_cores = core::split_last_columns(*m_device, kLastColumns);
+        m_cores = split_off_last_columns(*m_device);
         autograd::ctx().load_sub_devices(m_cores);
     }
 
@@ -280,17 +289,6 @@ protected:
     ttnn::distributed::MeshDevice* m_device = nullptr;
     std::vector<CoreRangeSet> m_cores;
 };
-
-TEST_F(SubDeviceSplitTest, SplitLastColumnsTilesTheGrid) {
-    const CoreCoord grid = m_device->compute_with_storage_grid_size();
-    ASSERT_EQ(m_cores.size(), 2U);
-    EXPECT_FALSE(m_cores[0].intersects(m_cores[1]));
-    EXPECT_EQ(m_cores[0].num_cores() + m_cores[1].num_cores(), grid.x * grid.y);
-    EXPECT_EQ(m_cores[1].num_cores(), kLastColumns * grid.y);
-    EXPECT_THAT(
-        thrown_message([&] { (void)core::split_last_columns(*m_device, grid.x); }),
-        HasSubstr("Can't split off the last"));
-}
 
 TEST_F(SubDeviceSplitTest, ScopesChooseThisThreadsSubDevice) {
     const CoreCoord grid = m_device->compute_with_storage_grid_size();
@@ -837,7 +835,7 @@ TEST_F(SubDeviceSplitTest, ClosingTheDeviceEndsTheSplitWithAScopeOpen) {
     // The scope outlived its split. It has no effect on the next split, and closing it leaves that split alone.
     autograd::ctx().open_device();
     auto& device = autograd::ctx().get_device();
-    autograd::ctx().load_sub_devices(core::split_last_columns(device, kLastColumns));
+    autograd::ctx().load_sub_devices(split_off_last_columns(device));
     EXPECT_EQ(core::current_sub_device(device), SubDeviceId{0});
     scope.reset();
     {
@@ -950,7 +948,7 @@ protected:
     void SetUp() override {
         autograd::ctx().open_device(tt::tt_metal::distributed::MeshShape(1, 1), {}, /* num_command_queues */ 2);
         m_device = &autograd::ctx().get_device();
-        m_cores = core::split_last_columns(*m_device, kLastColumns);
+        m_cores = split_off_last_columns(*m_device);
     }
 
     void TearDown() override {
@@ -1044,7 +1042,7 @@ protected:
     }
 
     void load() {
-        autograd::ctx().load_sub_devices(core::split_last_columns(*m_device, kLastColumns));
+        autograd::ctx().load_sub_devices(split_off_last_columns(*m_device));
         m_split = autograd::ctx().get_sub_device_split();
     }
 

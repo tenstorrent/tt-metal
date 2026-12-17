@@ -26,10 +26,17 @@ def device(fresh_device_mesh):
         yield ttml.autograd.AutoContext.get_instance().get_device()
 
 
+def _split_off_last_columns(device):
+    grid = device.compute_with_storage_grid_size()
+    first_columns = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - LAST_COLUMNS - 1, grid.y - 1))
+    last_columns = ttnn.CoreRange(ttnn.CoreCoord(grid.x - LAST_COLUMNS, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))
+    return [ttnn.CoreRangeSet([first_columns]), ttnn.CoreRangeSet([last_columns])]
+
+
 @contextlib.contextmanager
 def _split(device):
     ctx = ttml.autograd.AutoContext.get_instance()
-    ctx.load_sub_devices(ttml.core.split_last_columns(device, LAST_COLUMNS))
+    ctx.load_sub_devices(_split_off_last_columns(device))
     try:
         yield
     finally:
@@ -40,7 +47,7 @@ def test_the_scope_chooses_where_work_runs(device):
     assert ttml.core.current_cores(device) is None
     assert ttml.core.current_sub_device(device) is None
     grid = device.compute_with_storage_grid_size()
-    first_columns, last_columns = ttml.core.split_last_columns(device, LAST_COLUMNS)
+    first_columns, last_columns = _split_off_last_columns(device)
     with _split(device):
         assert ttml.core.current_cores(device) == first_columns
         assert ttml.core.current_grid_size(device) == ttnn.CoreCoord(grid.x - LAST_COLUMNS, grid.y)
