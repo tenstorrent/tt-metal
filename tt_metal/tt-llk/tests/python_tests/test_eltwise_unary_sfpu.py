@@ -86,6 +86,7 @@ from helpers.test_variant_parameters import (
     SFPU_POLYGAMMA_ORDER,
     SFPU_RELU_MAX_INT_THRESHOLD,
     SFPU_RELU_MAX_THRESHOLD,
+    SFPU_RELU_MIN_INT_PREDICATED,
     SFPU_RELU_MIN_INT_THRESHOLD,
     SFPU_SHIFT_AMOUNT,
     SFPU_SOFTPLUS_PARAMS,
@@ -897,10 +898,9 @@ _INT_UNARY_OPS = [
     MathOperation.UnaryMaxUint32,
     MathOperation.UnaryMinUint32,
     # relu_min is the only entry that is not an integer-only op. sfpu_operations.h selects
-    # the vInt branch of _relu_min_ at runtime on math_format == Int32, and nothing else
-    # drives that branch -- the float sweeps all take the vFloat one -- so without this the
-    # integer half of the kernel, including its 2's-complement to sign+magnitude threshold
-    # conversion, has no coverage at all.
+    # the Int32 kernel at runtime on math_format == Int32: _relu_min_<vInt> on Wormhole,
+    # relu_clamp_int on Blackhole (whose _relu_min_<vInt> test is
+    # test_eltwise_unary_sfpu_relu_min_int_predicated). The float sweeps all take the vFloat branch.
     MathOperation.ReluMin,
 ]
 
@@ -1037,6 +1037,39 @@ def test_eltwise_unary_sfpu_relu_min_int_threshold(
         input_dimensions,
         spec_A=_relu_min_int_stimuli_spec(threshold),
         relu_min_int_threshold=threshold,
+        twos_complement=True,
+    )
+
+
+@blackhole_only
+@parametrize(
+    threshold=[-5, 0, 5],
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=[[64, 64]],
+)
+def test_eltwise_unary_sfpu_relu_min_int_predicated(
+    threshold: int,
+    dest_acc: DestAccumulation,
+    input_dimensions: list[int],
+):
+    """_relu_min_<vInt> on Blackhole (relu_tile_int32 is threshold 0), one case per threshold sign.
+
+    Blackhole's relu_min Int32 dispatch otherwise goes to relu_clamp_int; the predicated
+    form is selected explicitly so the kernel behind relu_tile_int32 keeps coverage.
+    """
+    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
+
+    eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        formats,
+        dest_acc,
+        ApproximationMode.No,
+        MathOperation.ReluMin,
+        FastMode.No,
+        input_dimensions,
+        spec_A=_relu_min_int_stimuli_spec(threshold),
+        relu_min_int_threshold=threshold,
+        relu_min_int_predicated=True,
         twos_complement=True,
     )
 
@@ -2221,6 +2254,7 @@ def eltwise_unary_sfpu(
     spec_A=None,
     shift_amount=None,
     relu_min_int_threshold=None,
+    relu_min_int_predicated=False,
     relu_max_threshold=None,
     relu_max_int_threshold=None,
     polygamma_order=None,
@@ -2365,6 +2399,7 @@ def eltwise_unary_sfpu(
         dest_sync=dest_sync,
         shift_amount=shift_amount,
         relu_min_int_threshold=relu_min_int_threshold,
+        relu_min_int_predicated=relu_min_int_predicated,
         relu_max_threshold=relu_max_threshold,
         relu_max_int_threshold=relu_max_int_threshold,
         polygamma_order=polygamma_order,
@@ -2444,6 +2479,7 @@ def build_eltwise_unary_sfpu_config(
     dest_sync=DestSync.Half,
     shift_amount=None,
     relu_min_int_threshold=None,
+    relu_min_int_predicated=False,
     relu_max_threshold=None,
     relu_max_int_threshold=None,
     polygamma_order=None,
@@ -2495,6 +2531,7 @@ def build_eltwise_unary_sfpu_config(
                 if relu_min_int_threshold is None
                 else [SFPU_RELU_MIN_INT_THRESHOLD(relu_min_int_threshold)]
             ),
+            *([SFPU_RELU_MIN_INT_PREDICATED()] if relu_min_int_predicated else []),
             *(
                 []
                 if relu_max_threshold is None

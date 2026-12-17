@@ -1264,8 +1264,9 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::relu_min)
     {
-#if defined(ARCH_BLACKHOLE)
-        // Production relu_min_tile_int32 runs relu_clamp_int, not _relu_min_.
+#if defined(ARCH_BLACKHOLE) && !defined(SFPU_RELU_MIN_INT_PREDICATED)
+        // Production relu_min_tile_int32 runs relu_clamp_int; SFPU_RELU_MIN_INT_PREDICATED selects
+        // _relu_min_<vInt> instead, the kernel behind relu_tile_int32.
         if (math_format == ckernel::to_underlying(DataFormat::Int32))
         {
             SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, relu_clamp_int, (APPROX_MODE, true, ITERATIONS), dst_index, vector_mode, RELU_MIN_INT_THRESHOLD);

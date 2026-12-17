@@ -555,6 +555,22 @@ class SFPU_RELU_MIN_INT_THRESHOLD(TemplateParameter):
 
 
 @dataclass
+class SFPU_RELU_MIN_INT_PREDICATED(TemplateParameter):
+    """Routes Int32 relu_min to ``_relu_min_<vInt>`` on Blackhole, where it otherwise runs
+    ``relu_clamp_int``. Emitted as a macro, set only when true, like the thresholds above.
+    """
+
+    relu_min_int_predicated: bool = True
+
+    def convert_to_cpp(self) -> str:
+        return (
+            "#define SFPU_RELU_MIN_INT_PREDICATED"
+            if self.relu_min_int_predicated
+            else ""
+        )
+
+
+@dataclass
 class SFPU_RELU_MAX_THRESHOLD(TemplateParameter):
     """Float threshold for relu_max, emitted as its fp32 bit pattern.
 
