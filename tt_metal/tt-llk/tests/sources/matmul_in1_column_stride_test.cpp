@@ -24,6 +24,14 @@ static constexpr std::uint32_t NUM_PHASES = 2;
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_unpack_AB_matmul.h"
+
+// the unpack call of these tests runs the hoisted row body (the lib default is the unhoisted one): <kernel_broadcast_a, kernel_broadcast_b, auto_ttsync,
+// dest_max_tiles, hoist_rows>
+#ifdef ARCH_BLACKHOLE
+#define MATMUL_UNPACK_HOIST_ARGS 0, 0, LLK_UNPACK_AUTO_TTSYNC_OFF, DEST_NUM_TILES_FP16, true
+#else
+#define MATMUL_UNPACK_HOIST_ARGS
+#endif
 #include "llk_unpack_common.h"
 #include "params.h"
 
@@ -85,7 +93,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         // Phase 0 stores in1 tiles column-major; phase 1 stores a different matrix row-major.
                         const std::uint32_t in1_index = phase == 0 ? j : KT_DIM * CT_DIM + j * CT_DIM;
-                        _llk_unpack_AB_matmul_<>(
+                        _llk_unpack_AB_matmul_<MATMUL_UNPACK_HOIST_ARGS>(
                             L1_ADDRESS(buffer_A[0]),
                             L1_ADDRESS(buffer_B[0]),
                             j,

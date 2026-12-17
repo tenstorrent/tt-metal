@@ -22,6 +22,14 @@ const ckernel::DstSync sync            = ckernel::DstSync::SyncHalf;
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_unpack_AB_matmul.h"
+
+// the unpack call of these tests runs the hoisted row body (the lib default is the unhoisted one): <kernel_broadcast_a, kernel_broadcast_b, auto_ttsync,
+// dest_max_tiles, hoist_rows>
+#ifdef ARCH_BLACKHOLE
+#define MATMUL_UNPACK_HOIST_ARGS 0, 0, LLK_UNPACK_AUTO_TTSYNC_OFF, DEST_NUM_TILES_FP16, true
+#else
+#define MATMUL_UNPACK_HOIST_ARGS
+#endif
 #include "llk_unpack_common.h"
 #include "params.h"
 
@@ -35,7 +43,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_unpack_AB_matmul_init_<>();
     for (int block = 0; block < params.NUM_BLOCKS; ++block)
     {
-        _llk_unpack_AB_matmul_<>(L1_ADDRESS(params.buffer_A[0]), L1_ADDRESS(params.buffer_B[0]), 0, 0, face_size, face_size);
+        _llk_unpack_AB_matmul_<MATMUL_UNPACK_HOIST_ARGS>(L1_ADDRESS(params.buffer_A[0]), L1_ADDRESS(params.buffer_B[0]), 0, 0, face_size, face_size);
     }
 }
 

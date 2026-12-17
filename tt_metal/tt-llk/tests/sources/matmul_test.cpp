@@ -33,7 +33,7 @@ constexpr std::uint32_t matmul_reuse_dir_k = 0;
 // the DEST capacity of the sync and accumulation mode, which picks the context 1 zmask of Blackhole's unpack as the compute API's unpack does
 static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, ckernel::DstTileShape::Tile32x32>();
 #ifdef ARCH_BLACKHOLE
-#define MATMUL_UNPACK_DEST_ARGS 0, 0, LLK_UNPACK_AUTO_TTSYNC_OFF, MAX_TILES_DEST
+#define MATMUL_UNPACK_DEST_ARGS 0, 0, LLK_UNPACK_AUTO_TTSYNC_OFF, MAX_TILES_DEST, true
 #else
 #define MATMUL_UNPACK_DEST_ARGS
 #endif
@@ -42,7 +42,7 @@ static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest
 // the kernel and off after it, as the TRISC wrapper does for a kernel of the compute API
 #if defined(ARCH_BLACKHOLE) && defined(MATMUL_UNPACK_TTSYNC)
 #define MATMUL_UNPACK_TTSYNC_ARGS 0, 0, 1
-#define MATMUL_UNPACK_TTSYNC_CALL_ARGS 0, 0, 1, MAX_TILES_DEST
+#define MATMUL_UNPACK_TTSYNC_CALL_ARGS 0, 0, 1, MAX_TILES_DEST, true
 #define MATMUL_TTSYNC_ENABLE()    _llk_unpack_AB_matmul_ttsync_enable_()
 #define MATMUL_TTSYNC_RESTORE()   _llk_unpack_AB_matmul_ttsync_restore_()
 #else
