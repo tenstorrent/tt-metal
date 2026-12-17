@@ -96,13 +96,17 @@ const std::map<int, std::pair<uint32_t, uint32_t>>& grids() {
 // a host float vector -> a [1, 1, 32, n x 32] TILE tensor in DRAM on every die (replicated; weight_prep's upload path:
 // through a bfloat16 host buffer, as ttnn.from_torch)
 Tensor upload(const std::vector<float>& host, uint32_t cols, DataType dtype, distributed::MeshDevice* device) {
-    auto get = [&](DataType) -> HostBuffer {
-        std::vector<bfloat16> v;
-        v.reserve(host.size());
-        for (float x : host) {
-            v.emplace_back(x);
+    auto get = [&](DataType dt) -> HostBuffer {  // the host dtype the conversion asks for (weight_prep.cpp upload)
+        if (dt == DataType::BFLOAT16) {
+            std::vector<bfloat16> v;
+            v.reserve(host.size());
+            for (float x : host) {
+                v.emplace_back(x);
+            }
+            return HostBuffer(std::move(v));
         }
-        return HostBuffer(std::move(v));
+        TT_FATAL(dt == DataType::FLOAT32, "automatmul.calibrate: unexpected host dtype {}", dt);
+        return HostBuffer(std::vector<float>(host));
     };
     return ttnn::convert_python_tensor_to_tt_tensor(Shape({1, 1, 32, cols}), dtype, Layout::TILE, std::nullopt,
                                                     ttnn::DRAM_MEMORY_CONFIG, ttnn::PyDType::FLOAT32, get, device,

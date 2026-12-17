@@ -238,18 +238,26 @@ automatmul's programs are built to stay clear of the Blackhole DRAM hangs on rec
   tables and nothing is tuned per shape (~6 ms median per signature offline). Every constant in the cost model
   carries its provenance in the code (DESIGN.md §2.42); those still tagged FITTED are open items, not the target.
 * **The clock contour.** The planner needs the AICLK the die sustains at each busy-core count and precision under its
-  TDP. It is chosen once per device, at first sight:
+  TDP. Each MeshDevice has its own clock model, chosen at its first sight (DESIGN.md §2.48):
   1. the file named by `AMM_DIE_CONTOUR`, if set;
-  2. else the cache `$AMM_CACHE_DIR/contour_<chip ids>.json` (default `~/.cache/automatmul`), used only when its
-     firmware version matches and its TDP is within 0.5 W of the die's cap (nothing in the op writes this cache today:
-     the calibration went with the Python planner, DESIGN.md §4 NPY-1);
-  3. else, on a Blackhole Galaxy whose cap reads 75 ± 0.5 W, the measured 75 W Galaxy record;
-  4. else the QB2 default (a 125 W p300c die, qb2-120-p03t08).
+  2. else the mesh's cache record `$AMM_CACHE_DIR/contour_<chip ids>.json` (default `~/.cache/automatmul`), written by
+     `amm.calibrate(device)` and used only when its firmware version matches and its TDP is within 0.5 W of the
+     mesh's cap;
+  3. else the measured record for the mesh's TDP cap: the record with the largest cap at or below it. Two records
+     exist: the 75 W Galaxy chip (bh-glx-110-a08u02) and the 125 W QB2 die (qb2-120-p03t08, the default). A cap
+     between them takes the 75 W record, a cap above 125 W (Galaxies at 130-190 W) the 125 W one: a record measured
+     under a lower cap, so (on a like die) a lower clock than the die's own at every load (margin, not a model of the
+     cap: the power model does not carry a contour from one cap to another within a few %, §2.48).
 
-  The cap is read once, from the first die's hwmon `power1_max`. Not modelled yet: Galaxies at 130-190 W and QB2s at a
-  lowered TDP (both priced on the QB2 default). Sustained times of TDP-limited calls also lock to the firmware's DVFS
-  loop, which the planner does not price (DESIGN.md §0.1 items 5-6). Which source a device uses, and the TDP read, are
-  logged once per device (log_info).
+  The cap is every die's hwmon `power1_max`, read once per device; the lowest over the mesh's dies is used (an SPMD
+  program runs at its slowest die). Sustained times of TDP-limited calls also lock to the firmware's DVFS loop, which
+  the planner does not price (DESIGN.md §0.1 items 5-6). The source, the cap and every die's cap where they differ are
+  logged once per device (log_info) and returned by `amm.clock(device)`.
+* **Calibration.** `amm.calibrate(device)` measures the device's contour with automatmul's own L1-resident compute
+  probe (telemetry-free: the cores' wall clock against host time), writes the mesh's cache record and prices this
+  device's later plans on it; later processes read the record. Opt-in: run it once per machine with the device
+  otherwise idle (about 1.5 min on a QB2 die, 7 min on a Galaxy chip; `precisions=` / `cores=` measure a subset,
+  merged into the record). Without a record the plans are those of step 3 above.
 * **A pinned clock.** A model that runs with AICLK forced (e.g. prefill under tt_umd's `arc_msg 0x33`) runs at that
   clock whatever its load. `amm.set_clock(device, mhz)` (800-1350; `None` clears it) or `AMM_AICLK_MHZ=<mhz>` makes
   the planner price every candidate at that clock instead of the contour's (precedence: `set_clock`, then the
@@ -257,8 +265,9 @@ automatmul's programs are built to stay clear of the Blackhole DRAM hangs on rec
   `amm.clock(device)` says which applies. It does not set the device's clock (DESIGN.md §2.47).
 * **Mesh.** A mesh runs one program, SPMD, on every die. It is planned and priced on die 0's harvested columns; dies
   that harvest other columns run it correctly through translated coordinates, possibly a little off their own best.
-  The contour is the pointwise minimum over every device opened in the process; opening a new one clears the cached
-  plans.
+  Every die must have die 0's translated worker map and DRAM bank table (checked at the mesh's first sight: a
+  ValueError otherwise). Each MeshDevice has its own clock model and plans: opening another device or a submesh, or
+  pinning its clock, changes no other device's plans.
 * **Inspecting a decision.** `w.plan(M, th=32, io="dram" | "l1")` returns the pick and the priced candidates;
   `w.last_info` says what the last call ran; `amm.stats(device)` gives the planning counters and the store.
 
@@ -282,8 +291,9 @@ automatmul's programs are built to stay clear of the Blackhole DRAM hangs on rec
 ## Logging and silent behaviours
 
 Logged (log_info, once per device): which clock source its plans use (a pinned clock and where it came from, or the
-contour: `AMM_DIE_CONTOUR`, the die's cache record, the Galaxy default or the QB2 default, and a cache record present
-but not used), with the TDP limit read; and every `amm.set_clock` change.
+contour: `AMM_DIE_CONTOUR`, the mesh's cache record, the record for its TDP cap and why, and a cache record present
+but not used), with the TDP cap (the lowest over the dies, and every die's where they differ); every `amm.set_clock`
+change; and an `amm.calibrate` result installed.
 
 Logged (a warning, once):
 
@@ -327,7 +337,7 @@ Nothing needs setting. The user-relevant switches:
 |---|---|
 | `AMM_FALLBACK=1` | calls that do not pass `fallback` fall back to ttnn.linear / ttnn.matmul when refused ("Inputs and outputs") |
 | `AMM_DIE_CONTOUR=<file>` | use this contour file for every device instead of the cache and the defaults ("Performance model"); read at a device's first sight; an unreadable file raises RuntimeError |
-| `AMM_CACHE_DIR=<dir>` | where the per-die contour cache is looked up (default `~/.cache/automatmul`) |
+| `AMM_CACHE_DIR=<dir>` | where the per-mesh contour cache is looked up and `amm.calibrate` writes it (default `~/.cache/automatmul`) |
 | `AMM_AICLK_MHZ=<mhz>` | price every device's plans at this pinned AICLK (800-1350) instead of the contour, for a model run with the clock forced; `amm.set_clock(device, mhz)` overrides it per device; read at a device's first sight; a bad value raises ValueError ("Performance model") |
 | `AMM_KERNEL_DIR=<dir>` | read the kernel sources from this directory instead of the package's `kernels/` (part of every program-cache key); read at import |
 | `AMM_DEBUG="NAME=value,..."` | experiment hooks (`_debug.py`); never needed for speed or correctness; read at import |
@@ -841,13 +851,13 @@ The package (`ttnn/ttnn/_experimental/automatmul/`):
   compute), `mm2d_compute.cpp` (2D compute), `mm_fast.h` (the matmul inner loop: one MOP run per output row, unpack
   addresses advanced in hardware, within 0.1-1 cycle per tile pair of the FPU), `mm2d_in1_sender_writer.cpp` (2D weight
   sender reading the strips), `mm2d_in0_sender.cpp` (2D activation sender with read-ahead),
-  `wdist.cpp` (ROWS weight distribution); `clk_*.cpp` and `coord_probe.cpp` belonged to the removed Python clock
-  calibration and coordinate probe (no C++ user yet; DESIGN.md §4 NPY-1)
+  `wdist.cpp` (ROWS weight distribution); `clk_*.cpp`: `amm.calibrate`'s probe (`calibrate.cpp`); `coord_probe.cpp`
+  belonged to the removed Python coordinate probe (no C++ user)
 
 The op (`ttnn/cpp/ttnn/operations/experimental/automatmul/`):
 * `automatmul.cpp`, `native_matmul.cpp`, `matmul_io.cpp`, `automatmul_ops.cpp`: the call path (I/O conversions, planning
   per call signature, launch); `weight_prep.cpp`: `prepare_weight`'s layouts; `die_contour.cpp`: the per-die clock
-  contour; `ccl_ops.cpp`: the fused collectives; `automatmul_nanobind.cpp`: the bindings
+  contour and the per-device clock models; `calibrate.cpp`: `amm.calibrate`; `ccl_ops.cpp`: the fused collectives; `automatmul_nanobind.cpp`: the bindings
 * `device/model/`: the planner (`planner.cpp`, `plan_bands.cpp`, `call_path.cpp`) and the cost models (`cost_bands*.cpp`,
   `cost_rows.cpp`, `cost2d.cpp`, `cost1d*.cpp`, `il_req.hpp`, `clock.cpp`, `noc.cpp`, `dispatch.cpp`)
 * `device/bands/`, `device/mm2d/`, `device/mode1d/`, `device/rows/`, `device/l1s/`, `device/mlp/`, `device/ccl/`: the
@@ -922,11 +932,9 @@ has 12 x 10 = 120 workers (p300c 11 x 10); the planner uses the grid the device 
 
 * **Clock.** Galaxy sites cap each chip's TDP (75 W on exabox `bh_110a_sc16`; 130-190 W on other racks; firmware
   default 130 W). At 75 W a chip runs on the 0.800 GHz floor from about 88 busy cores up. automatmul ships a measured
-  75 W contour and uses it for a Galaxy chip with no cached calibration. Under any other cap a chip needs its own
-  contour in the cache (keyed by chip id, firmware and TDP limit) or `AMM_DIE_CONTOUR`; the probe that measured one,
-  `calibrate_clock`, was Python and went with the Python planner (DESIGN.md §2.34, §4 NPY-1): until the C++ op has
-  one, such a chip is priced on the QB2 default (a 125 W p300c die), so Galaxies at 130-190 W are not modelled yet
-  ("Performance model").
+  75 W contour and uses it for a Galaxy whose lowest chip cap is 75 W. Under a higher cap (130-190 W) a Galaxy is
+  priced on the 125 W QB2 record (measured under a lower cap; not measured on such a Galaxy): run
+  `amm.calibrate(mesh)` once on such a Galaxy to price it on its own contour (the cache is keyed by the chips, the firmware and the cap; "Performance model").
 * **Fused collectives (GCL, 2026-12-01).** `all_gather_matmul` / `matmul_reduce_scatter` run on the 8 x 4 mesh on
   either axis: pass `cluster_axis` to `prepare_ag_weight` / `prepare_rs_weight` (0: the four 8-die columns, the TP8
   axis; 1: the eight 4-die rows). Weights: one per rank (the same on every group) or one per mesh die (row-major); x

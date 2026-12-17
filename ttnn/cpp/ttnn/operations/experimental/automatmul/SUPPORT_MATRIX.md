@@ -540,8 +540,9 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
    / bias / bf8 x / batch-folded x; a line reduce-scatter is split only (GCL-3); FusedRSD misses the Qwen TP8 widths
    (GCL-4); no 2D fabric (GCL-6).
 9. **Mesh semantics.** Only conversions of row-major / height-sharded / ND / odd-tile device weights are single-device.
-   A mesh runs one SPMD program planned and priced on die 0's harvested columns, with the pointwise minimum contour
-   of every device opened in the process; there is no per-die map or DRAM-table check (audit item 14).
+   A mesh runs one SPMD program planned and priced on die 0's harvested columns. CAL (DESIGN §2.48): each MeshDevice
+   has its own clock model (no process-wide minimum, no plan-cache clear when another device or a submesh opens), and
+   every die's translated worker map and DRAM bank table are checked against die 0's at first sight (ValueError).
 10. **program_config's tuning ignored; a smaller grid and core_grid refused.** Apart from fused_activation and
     untilize_out, automatmul plans its own blocking and grid: whole-grid programs unless a rectangular sub_device_id is
     passed. USE (user decision 2026-12-16): a program_config grid smaller than the device's worker grid and core_grid
@@ -559,6 +560,8 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
     single die or a mesh with fabric off is safe by construction. With fabric enabled, tt-metal's routers write DRAM
     acked on NoC1, so every NoC1 DRAM read must be <= 1 KiB: the collectives do this; plain matmul / linear programs
     do not yet (the scoped split is being priced, DESIGN §2.41 item 4).
-14. **Clock model coverage.** The contour comes from AMM_DIE_CONTOUR, else a matching cache file (nothing writes it
-    today), else the 75 W Galaxy record, else the QB2 125 W default. Galaxies at 130-190 W and QB2s at a lowered TDP are
-    priced on the QB2 default, pinned clocks are not modelled, and which source is in use is not logged.
+14. **Clock model coverage.** The contour comes from AMM_DIE_CONTOUR, else the mesh's cache record (written by
+    `amm.calibrate(device)`, CAL), else the measured record with the largest cap at or below the lowest chip TDP cap of
+    the mesh's dies (75 W Galaxy, 125 W QB2). Galaxies at 130-190 W are priced on the 125 W record and a QB2 under a
+    lowered cap on the 75 W one (margin, not a model of the cap: DESIGN §2.48) until calibrated. Pinned clocks
+    (amm.set_clock / AMM_AICLK_MHZ) and the source / cap log line: done (CLK, CAL).

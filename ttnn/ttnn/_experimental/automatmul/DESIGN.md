@@ -1239,7 +1239,9 @@ Dispatch rules:
 
 - **2026-12-11 (§2.34): the measurement below (`calibrate_clock`, `_clockcal.py`) was Python and was removed with
   `_pyref`.** The C++ op reads a contour (`die_contour.cpp`: AMM_DIE_CONTOUR, the per-chip cache, the defaults) but
-  cannot measure one; until it can, a die without a cache entry plans on the default contour (§4 NPY-1).
+  cannot measure one; until it can, a die without a cache entry plans on the default contour (§4 NPY-1). **CAL
+  (2026-12-17, §2.48): `amm.calibrate(device)` is the C++ port; the contour is per MeshDevice (no process-wide
+  minimum), and the record is chosen by the lowest TDP cap over the mesh's dies.**
 
 - **Contour measurement:** automatmul's own L1-resident 2D compute (clk_feed / clk_drain / clk_mm2d), randn inputs, sub 1x4, pcm4 × pcn8 × ibw8 × 8 blocks, at 32 / 55 / 88 / 99 / 110 cores × 6 precisions (99 added by CLK: a die whose 110-core point is on the clamp keeps a measured point between 88 cores and it). [CC line 6-12, 39-43, 250]
   - AICLK = Δwall cycles / Δhost between 0.15 s and 0.3 s runs. That matches 1 s / 2 s runs within 0.3 % median (1.2 % worst). It never polls telemetry (K15).
@@ -1302,6 +1304,9 @@ Dispatch rules:
 ### 2.11 Mesh
 
 - `prepare_weight(mesh, …)` builds one SPMD program; dies must share the coordinate map (§1.9). The clock is the minimum contour (§2.10).
+  **CAL (§2.48): every die's worker map and DRAM bank table are checked against die 0's at the mesh's first sight; the
+  clock model is the mesh's own (its cache record measured on the whole mesh, or the record for its lowest cap), not a
+  minimum over other devices in the process.**
 - Mesh timing with four dies loaded is not measured. [R17 Mesh; RB s14]
   - The 27B 42 vs 15 us case was die geometry (die 2's pull-relay plan), not the mesh; the mesh adds 0.1 us. [RB s14]
 
@@ -9476,7 +9481,9 @@ model: the planner must price every candidate at the forced clock.
   chain (AMM_DIE_CONTOUR, the cache, the 75 W Galaxy record, the QB2 default). Range F_MIN..F_MAX (800..1350 MHz);
   anything else, or a value that is not a number, is a ValueError. `amm.clock(device)` reports the pin and its source.
   Setting a pin does not touch the device's clock.
-- The model is process-wide, as the contour (`clk::set_pin`): every seen device pinned -> the clock is the lowest pin,
+- **Superseded by CAL (§2.48): the pin is per MeshDevice, in its own clock model, and covers every die of that mesh
+  (all pinned: flat); another device's pin never applies.** Was: the model is process-wide, as the contour
+  (`clk::set_pin`): every seen device pinned -> the clock is the lowest pin,
   flat (`clk::clock` returns it, `clk::curve` is one flat piece, `fixed_clock` returns it at once); some seen device not
   pinned -> the slowest die, min(pin, contour) (`cap_curve`: each contour piece split where it crosses the pin). The
   regula falsi (`solve_clock`) needs no case: act() returns the pin p, so below F_MAX the bracket's low end is p with
@@ -9543,6 +9550,100 @@ tt-metal's fp32-accurate SFPU code (the ACT_FAST=0 form: `hw::act_variant(key, o
   automatmul vs ttnn.linear with the same config on the same tensors (bf16 ulps against the fp64 golden), and each
   output bit-identical to its reference program (ACT_FAST=0, or the default call).
 - packer_l1_acc and dst_full_sync_en stay accepted and ignored (coordinator's decision pending).
+
+### 2.48 A clock model per MeshDevice, the TDP cap of every die, amm.calibrate, the per-die table check (CAL, 2026-12-17)
+
+**Why.** DROPIN_AUDIT items 6, 7, 14 (release_2026-11-27/docs): the contour was the pointwise minimum over every
+MeshDevice seen in the process and a new device cleared every cached plan, so a model that created submeshes re-planned
+everything and its earlier plans could change; only the first die's TDP cap was read and it only selected among two
+records; nothing wrote the per-mesh cache (calibrate_clock went with `_pyref`, §4 NPY-1); and nothing checked that the
+dies of a mesh share the tables one SPMD program is built from. User direction (2026-12-17): planning must not depend on
+awkward per-die / per-process state; prefer margin and explicit settings.
+
+**1. One clock model per MeshDevice (`clock.hpp` Model / ModelSlot / ModelScope, `die_contour.cpp`).**
+- `clk::Model` = the default contour overlaid with the device's own (AMM_DIE_CONTOUR, its cache record, or the record
+  for its TDP cap), the device's pin (CLK §2.47: `amm.set_clock`, else AMM_AICLK_MHZ; it covers every die of the mesh,
+  so `Pin::all` is always true there) and a contour id (`cid`, new whenever the device's contour changes). Each
+  MeshDevice seen gets one, in a `ModelSlot` that its weight layouts share (`WeightLayout::clock`, set in
+  `probe_geometry`); set_clock / calibrate / reload replace the slot's model.
+- Every planning entry with a device prices under a thread-local `ModelScope` of its device's model: `native_matmul`
+  matmul (the weight's slot, else the input's device) and mlp, `plan_info` (`automatmul_plan`), `input_tile_height`,
+  the collectives (`all_gather_matmul`, `matmul_reduce_scatter`, `ccl_prices`, `ccl_choose`); `par_for` (cost1d's
+  threaded il refine) carries the caller's model to its workers as it carries the fabric bit. `clock()`, `curve()`,
+  `tdp()`, `pin()`, `price_clock()` and `contour_generation()` read the model in scope (curve_cached keys on the model's
+  generation, unique per model). Outside any scope (offline harnesses, tests without a device) they read the process
+  default model: the default contour and no pin, changed only by `use_contour` / `reset_contour` / `apply` /
+  `set_pin`, which now touch only that default.
+- Plan caches: the device's contour id joins the pin in the native plan-cache key and the collectives' call key, so a
+  calibrated contour re-plans that device's weights and nothing else. `new_device` no longer merges contours, bumps the
+  generation or clears plans: a new device or submesh changes no earlier plan (`test_use_mesh_independent_plans`).
+- The process-wide pointwise minimum over devices (`apply(cs)`, §2.10 "Mesh") is gone from the op: a MeshDevice's own
+  dies set its contour (its cache record is measured on the whole mesh, the slowest die setting the time, as before);
+  another MeshDevice in the process is planned on its own. A MeshDevice entry whose address is reused by a later
+  device (`MeshDevice::id()` differs) is a new device.
+
+**2. The TDP cap (task 2: a model of the cap checked, not landed; every die read).**
+- First principles. Vcore power under load is P = P_idle(f) + c G V(f)^2 (static + clock tree, plus the busy
+  core-cycles G at energy c V^2 each; duty_k already maps a kernel's busy cycles into G, §1.8). At the TDP equilibrium
+  P = T, so the contour is G_T(f) = (T - P_idle(f)) / (c V(f)^2): at fixed f, G is linear in the cap, and two caps'
+  contours of one die are related by P_idle alone: G_T2(f) = G_T1(f) (T2 - P_idle(f)) / (T1 - P_idle(f)).
+- Check (`scratchpad/cal/tdp_check.py`; same probe on every record: QB2 125 W p03t08, p01t01, p04t04, p01t07; Galaxy
+  75 W a08u02, a09u08; V(f) 715 mV at <= 0.8 GHz to 838 mV at 1.35 GHz and P_idle = 6.5 + 56 f V^2 W per die, the
+  p02t03 open-device idle fit, memory bh-idle-power-vs-clock):
+  - Along one 125 W contour the form holds: c = (125 - P_idle(f)) / (G V^2) is flat within +-4 % from 55 to 110 cores
+    on each die (p03t08 1.73-1.81, p01t01 2.00-2.12, p04t04 1.35-1.48, p01t07 1.36-1.53; the 32-core point, 1.6 % under
+    F_MAX, sits higher: not TDP-bound).
+  - Across dies it does not: c spreads 1.35-2.12 (die-to-die leakage and V/F fuses), and the 75 W Galaxy points
+    predicted from each QB2 die's 125 W contour miss by -1 % to -51 % (bf8 LoFi a08u02 32 cores: -10 % from p04t04,
+    -41 % from p01t01); solved for the P_idle(f) the two records imply, it comes out -36..+46 W and falls with f, where
+    P_idle must rise with f. The QB2 TDP sweep (qwen-tdp-sweep, 50-125 W) is a whole-model prefill with unknown and
+    phase-varying activity, so it cannot pin c or P_idle per die either.
+  - So the form needs each die's own P_idle(f), V(f) and c, i.e. per-die state the user ruled out, and a cap-scaled
+    record does not validate within a few %. Not landed: the contour stays a measured record.
+- Records by cap (`default_contour`), margin by construction: the record with the largest cap at or below the mesh's
+  cap (75 W: the Galaxy record; 125 W: the QB2 default); a cap between them takes the 75 W record, a cap above 125 W
+  (Galaxies at 130-190 W) the 125 W one, a cap below 75 W the 75 W record (logged as over-stating the clock). On a like
+  die a record measured under a lower cap gives a lower clock at every activity (G linear and rising in T above), so the
+  model never prices a die faster than its cap allows; the cost is wide grids priced a little slow where the cap is
+  higher. Behaviour change: a QB2 whose cap was lowered below 124.5 W (ARC 0x22) now plans on the 75 W record (was: the
+  125 W default, over-stating its clock); a Galaxy under 75 W or 75-124 W likewise; 75 W and >= 124.5 W unchanged.
+- Every die: `tdp_limits_w` reads each die's hwmon `power1_max` (by its bus id in the cluster descriptor, read once per
+  process); the mesh uses the lowest (`tdp_limit_w`): an SPMD program runs at its slowest die and a lower cap gives a
+  lower clock at every activity. The cache record stores that lowest cap (`tdp_w`) and every die's (`tdps_w`); a record
+  is used only within 0.5 W of it (§2.21 GLX).
+- The log line (log_info, once per device, CLK's format kept): "automatmul: device <key> clock: <source>; chip TDP limit
+  <W> (every die | the lowest over the mesh's dies: ...)", the source naming AMM_DIE_CONTOUR, the mesh's cache record,
+  or the record for the cap and why (largest at or below / above 125 W / below 75 W), and a cache record not used.
+  `amm.clock(device)` returns the same (contour, measured, tdp_w, tdps_w, key, contour_id) with CLK's pin fields.
+
+**3. `amm.calibrate(device)` (`calibrate.cpp`, task 3; §4 NPY-1, ISR-7c's prerequisite).**
+- The C++ port of `_clockcal.measure_contour`: the same probe (clk_feed / clk_drain / clk_mm2d, pcm 4 pcn 8 ibw 8 nb 8,
+  sub 1x4, randn operands resident in L1: activation x 0.5, weight / sqrt(K)) on 16 / 32 / 55 / 66 / 77 / 88 / 99 /
+  110 / 120 cores (16 and 120 only on 12-column grids), 12 precisions (6 fp32-Dst + 6 "|d16"), built as a
+  ProgramDescriptor and run through ttnn::generic_op; f = (wall cycles of the long run - of the short) / (host time
+  difference), QB2 0.15 / 0.3 s, Galaxy 1 / 2 s after equal 0.3 s idles (§1.8, §2.21); 2 s full-grid warm-up. On a
+  mesh the program runs on every die and the host time is the slowest die's. Operands are randn from a seeded
+  mt19937 (not torch's stream: the same distribution, which is what the clock depends on, §1.8).
+- Writes the mesh's record (format 1, key = the dies' chip ids, fw, tdp_w / tdps_w, probe, points, contour) to
+  AMM_CACHE_DIR or ~/.cache/automatmul (temp file + rename), merging the cached points of precisions not measured now
+  (same mesh, firmware and cap), and installs the contour for this device only (new contour id: its plans re-derive).
+  `automatmul_reload_contour(device)` re-reads the sources (tests). Telemetry-free; opt-in (nothing runs it on its own).
+- clk_drain.cpp now writes its 2 KB result row posted and completes it with amm_ow_fence.h's read-back fence (64 B
+  landing in a second page of its timestamp CB): no acked DRAM write (AGENT_RULES response-VC lock (b)); the feed's
+  operand reads are NoC0, once per core at the start. Not a matmul program: outside the krn audit's scope.
+
+**4. The per-die table check (`check_dies`, task 4).** At a mesh's first sight, before anything is set up: every die's
+grid, translated worker coordinates (each logical core of the mesh grid) and DRAM bank table (per bank, tt-metal's
+role-ordered endpoints 0-2: the NoC0 worker endpoint, the NoC1 one, the third subchannel, so the relocated table of
+tt-metal #56272 / telemetry tag 72 shows as a difference) must equal die 0's; otherwise std::invalid_argument
+(ValueError) naming the die, the table and the first difference. One SPMD program carries die 0's worker coordinates,
+door placements and (fabric) DRAM addresses (§4 X7-3), so a mismatch would address other cores or doors on that die: a
+correctness / hang guard, not pricing. `automatmul_check_dies(mesh)` exposes it.
+
+**Validation.** Offline (pharn / krn_audit against the stub headers, scratchpad/cal/tools): the 830 cases and the 332
+release cases pick and price identically to 700f54c1fa4 (0 moves, every price ratio 1.0000; planning median 5.8 ms,
+p90 14.8, max 79.7 ms, as before); the DRAM door / response-VC audit is clean fabric off (858 programs, 0 exposed,
+legacy and relocated doors OK, identical to CLK's run) and with the fabric bit (0 / 830 exposed). Device: below.
 
 ## 3. Rejected or removed: do not retry
 
@@ -11367,7 +11468,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   - `calibrate_clock(device)` (`_clockcal`): the per-die contour probe that writes the cache `die_contour.cpp` reads
     (kernels `clk_feed` / `clk_drain` / `clk_mm2d.cpp`, still in `kernels/`, now unused). Without it a die (or a
     Galaxy under a cap other than 75 W) plans on the default contour. A C++ probe (program factory + host timing) is
-    the fix; ISR-7c's automatic calibration would build on it.
+    the fix; ISR-7c's automatic calibration would build on it. **Done (CAL, §2.48): `amm.calibrate(device)`.**
   - The device-free planner: `_cost_bands.offline_weight(K, N, dtype, fidelity, anchor).plan(M)` (planning and
     pricing without a device, used by `handover/estimate_time.py --offline` and the fp_model scripts). C++ plans only
     on a layout from a device weight.
