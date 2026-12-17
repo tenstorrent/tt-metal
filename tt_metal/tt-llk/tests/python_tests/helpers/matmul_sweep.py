@@ -4,6 +4,7 @@
 """
 Helper functions for dimension-related calculations in matrix operations and Matmul test configurations for matmul test sweeping.
 """
+
 from dataclasses import dataclass
 from typing import Iterable, List, NamedTuple, Tuple
 
@@ -180,7 +181,7 @@ def matmul_config_from_axes(
     )
 
 
-# The perf ring the stack's matmul speed sweeps (perf_matmul_forms, _grid, _grid2, _llkx, _llkx_a4, _row_mop, _ttsync_excl, _unpack_ttsync) size their stimuli by. Main's matmul_test.cpp
+# The perf ring the stack's matmul speed sweeps (perf_matmul_forms, _grid, _grid2, _llkx, _llkx_a4, _row_mop, _unpack_ttsync) size their stimuli by. Main's matmul_test.cpp
 # (#68413) no longer rings its perf addresses; the names are kept so that those sweeps stay importable.
 PERF_RING_TILES = 16
 
@@ -1167,6 +1168,17 @@ _PACK_DENSE_CELLS = {
     ("LoFi", "B8", "F32", "F32", 1, 4, 4): 0,
     ("LoFi", "B8", "F32", "F32", 4, 1, 4): 0,
 }
+
+
+def first_of_each(cases, key) -> set:
+    """The positions of the first case of every value of key(case): the part of a sweep that the nightly runs."""
+    seen, first = set(), set()
+    for i, case in enumerate(cases):
+        k = key(case)
+        if k not in seen:
+            seen.add(k)
+            first.add(i)
+    return first
 
 
 def matmul_pack_form(

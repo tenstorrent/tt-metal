@@ -683,6 +683,57 @@ def keep_flip_write(
     return key is None or key not in _KEEP_FLIP_OFF
 
 
+# Half sync cells with packer L1 accumulate where the fused section post (the post and the DEST flip in one stall) holds the packer longer than main's separate post,
+# and the HiFi2 Bfp4_b x Bfp8_b to Float32 1x1x1 cell without it: matmul_unfused_post_cells of matmul_harness_forms.h
+_UNFUSED_POST_ROWS = _harness_cell_rows("matmul_unfused_post_cells")
+_UNFUSED_POST = frozenset(_UNFUSED_POST_ROWS)
+
+
+def grid_unfused_post_cell(
+    fidelity,
+    half_sync,
+    fp32_acc,
+    in1,
+    in0,
+    out,
+    rt,
+    ct,
+    kb,
+    throttle=0,
+    l1_acc=False,
+    nb=1,
+) -> bool:
+    key = _grid_key(
+        fidelity, half_sync, fp32_acc, in1, in0, out, rt, ct, kb, throttle, l1_acc, nb
+    )
+    return key is not None and key in _UNFUSED_POST
+
+
+# Half sync cells that keep main's DEST flip with its base write (the harness section end of these cells is the single stall end): matmul_main_flip_cells of matmul_harness_forms.h
+_MAIN_FLIP_ROWS = _harness_cell_rows("matmul_main_flip_cells")
+_MAIN_FLIP = frozenset(_MAIN_FLIP_ROWS)
+
+
+def grid_main_flip_cell(
+    fidelity,
+    half_sync,
+    fp32_acc,
+    in1,
+    in0,
+    out,
+    rt,
+    ct,
+    kb,
+    throttle=0,
+    l1_acc=False,
+    nb=1,
+) -> bool:
+    key = _grid_key(
+        fidelity, half_sync, fp32_acc, in1, in0, out, rt, ct, kb, throttle, l1_acc, nb
+    )
+    return key is not None and key in _MAIN_FLIP
+
+
 # Tiny tile cells (in0 height or in1 width under 32) where the keyed forms and the tiny module's extra keys read slower than main's: they keep main's unpack and math;
 # the matmul_tiny_main_cells of llk_matmul_forms.h, parsed from it
 # (fidelity, half sync, accumulate, in1, in0, output, in0 tile height, in1 tile width, rt, ct, k steps)
