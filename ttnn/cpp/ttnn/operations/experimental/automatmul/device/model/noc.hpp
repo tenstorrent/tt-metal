@@ -302,7 +302,7 @@ int64_t flits(double nbytes);
 // a door column's request FIFO head-of-line: the fraction of the door rate each of k busy doors delivers (k <= 4: a
 // column has four doors). The column's doors take reads from one request FIFO in order, each only while it holds
 // < DOOR_RD accepted reads; the readers' door order is random (uniform over the k busy doors: a modelling choice),
-// each door serves one read per slot. Derived (PLN, DESIGN §2.49): the exact stationary value of that slotted chain
+// each door serves one read per slot. Derived (PLN, DESIGN §2.50): the exact stationary value of that slotted chain
 // (states: the doors' outstanding counts when the FIFO head blocks; per slot every busy door serves one, the blocked
 // read joins its door, further reads join while their door has room; the fraction = E[busy doors] / k): k = 2
 // (2 cap + 1) / (2 cap + 2) = 17 / 18, k = 3 1029108784107784169 / 1125253248977475313, k = 4 0.894347065741728 (a

@@ -736,7 +736,7 @@ std::tuple<double, double, int64_t> in1_block_us(
     return {core, resp_link_priced(cfg) ? std::max(ch, l1_resp_link_us(cfg, Nt, ibw, w_tb, f)) : ch, s.nreq_max};
 }
 
-// The strip read's finish time as a fluid, in closed form (PLN, DESIGN §2.49): its busiest resource, each channel a
+// The strip read's finish time as a fluid, in closed form (PLN, DESIGN §2.50): its busiest resource, each channel a
 // pseudo-link of its bytes over (bytes / chb + requests x ra) and each NoC0 link LINK_B, time = the bytes through it /
 // its capacity (cycles). It replaced the port-fair fluid's event loop (noc::portfair_finish, the flows landing one by
 // one), which a fluid that keeps its busiest resource busy finishes at the same time. Not in the price since N14: only

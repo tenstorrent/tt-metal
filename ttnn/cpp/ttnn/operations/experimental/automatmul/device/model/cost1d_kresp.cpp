@@ -16,7 +16,7 @@
 // door's time is the sum over its flows / K_b; the factor = that / the door's time alone (bytes / cap[b]), floored at 1.
 // Which responses are active: each door's active pair is the queue's head pair, taken as a size-biased draw of two flows
 // without replacement by bytes (N14's stand-in for the queue order; the doors independent of each other). PLN
-// (DESIGN §2.49) replaces N14's 32 seeded samples of it by its expectation, in closed form:
+// (DESIGN §2.50) replaces N14's 32 seeded samples of it by its expectation, in closed form:
 //  - the pair probabilities of the size-biased draw: p_u = bytes_u / the door's bytes, w_u = p_u / (1 - p_u),
 //    P{u, v} = p_u w_v + p_v w_u; summed over categories (a link's input ports, or "not on the link"):
 //    P(both in c) = S_c W_c - sum_c w p, P(one in c, one in c') = W_c S_c' + W_c' S_c (S, W: the category's sums of p, w);
@@ -27,7 +27,7 @@
 //  - the flow's E[1 / rate] = the largest of 1 / min(d_b, LINK_B) and its links' E[1 / share] (its bottleneck link in
 //    expectation).
 // No sampling, no iteration: finite sums, deterministic to the bit. Validated against the sampled form's own expectation
-// (512 draws), against the 32-draw default it replaces, and on device data (DESIGN §2.49).
+// (512 draws), against the 32-draw default it replaces, and on device data (DESIGN §2.50).
 // Units: AICLK cycles and B per cycle; the clock enters only through chb (evaluated on kresp_clock's 0.1 GHz grid).
 // P8 (§2.39 step a1) builds the clock-free part once per layout (kresp_prep): flows, routes, banks, the links'
 // ports, the doors' count distributions and the mates' categories.
@@ -483,7 +483,7 @@ double kresp_clock(double f) {
 
 namespace {
 // The doors' times at a kresp_clock grid point, made non-increasing in AICLK cycles as the clock falls (PLN, DESIGN
-// §2.49; FIT's trace, 2026-12-17). The links' capacity is LINK_B per AICLK cycle at every clock and a channel serves
+// §2.50; FIT's trace, 2026-12-17). The links' capacity is LINK_B per AICLK cycle at every clock and a channel serves
 // more bytes per AICLK cycle at a lower clock (CH_GBPS / f), so any schedule of the K row's responses that is feasible
 // at a clock f' stays feasible at every f < f': a door's time in cycles cannot rise as f falls. The expectation above
 // is stationary (each competing door's active pair present all the time, at its channel share): at a lower clock the
