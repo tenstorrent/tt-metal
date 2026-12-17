@@ -11,20 +11,20 @@
       unset TT_LLK_NULL TT_LLK_NULL_MATH
       if [ $arm = null ]; then export TT_LLK_NULL=chunk_gdn_prep; fi
       mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true; sleep 5
-      TT_METAL_CACHE=/tmp/cache_iso_$arm timeout -k 30 600 python -m tracy -r -p -v -o $out/$arm/profiler gdn_prep_isolation.py > $out/$arm/run.log 2>&1 || echo "ARM $arm DID NOT FINISH" >> $out/$arm/run.log
-      find $out/$arm/profiler -name "ops_perf_results_*.csv" -exec cp {} $out/$arm/ \; || true
-      find generated/profiler $out/$arm/profiler -name "profile_log_device.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
-      find generated/profiler $out/$arm/profiler -name "*device_perf_report*.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
-      rm -rf $out/$arm/profiler
-      echo "=== arm $arm: nulled $(grep -c TT_LLK_NULL $out/$arm/run.log || true)"
-      grep -E "SHAPE|DONE|ISOLATION OK|DID NOT FINISH|Timeout" $out/$arm/run.log | head -20
+      rm -rf generated/profiler
+      # No tracy: the device profiler CSV is all we need, and the raw span per run-host-ID reproduces
+      # DEVICE KERNEL DURATION exactly (checked on the base arm of run 50176453450: 60 calls, 0.00 % error).
+      TT_METAL_DEVICE_PROFILER=1 TT_METAL_CACHE=/tmp/cache_iso2_$arm timeout -k 30 600 python gdn_prep_isolation.py > $out/$arm/run.log 2>&1 || echo "ARM $arm DID NOT FINISH" >> $out/$arm/run.log
+      find generated/profiler -name "profile_log_device.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
+      echo "=== arm $arm: nulled $(grep -c TT_LLK_NULL $out/$arm/run.log || true), device rows $(wc -l < $out/$arm/profile_log_device.csv 2>/dev/null || echo 0)"
+      grep -E "SHAPE|DONE bh|ISOLATION|DID NOT FINISH|Timeout" $out/$arm/run.log | head -20
     done
     # Job 2 input: the math ELF of the SFPU-heavy kernels, from the base cache. No device time.
     OBJ=/opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-objdump
     dis=$out/elf; mkdir -p $dis
-    for k in chunk_gdn_prep layernorm_sharded sigmoid_gated_rms_norm eltwise_binary_sfpu_no_bcast eltwise_sfpu_metal2; do
+    for k in chunk_gdn_prep; do
       i=0
-      for e in $(find /tmp/cache_iso_base -path "*/$k/*" -name "*trisc1*.elf" 2>/dev/null | head -2); do
+      for e in $(find /tmp/cache_iso2_base -path "*/$k/*" -name "*trisc1*.elf" 2>/dev/null | head -2); do
         i=$((i+1)); $OBJ -d "$e" > "$dis/${k}_$i.dis" 2>/dev/null || true
       done
       echo "elf $k: $i listing"

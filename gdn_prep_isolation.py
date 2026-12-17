@@ -12,6 +12,7 @@
 # The LLK part of the op is 1 - null/base on DEVICE KERNEL DURATION per call.
 
 import os
+import sys
 import torch
 import torch.nn.functional as F
 import ttnn
@@ -76,10 +77,20 @@ def main():
                     ttnn.deallocate(o)
             for t in (dq, dk, dv, dg, db):
                 ttnn.deallocate(t)
+            # Flush the device profiler here, not at close. Under the null build the op completes but
+            # two cores never finish, so close_device times out and takes the unflushed data with it.
+            ttnn.ReadDeviceProfiler(device)
             print(f"DONE bh={bh} nc={nc}", flush=True)
-    finally:
-        ttnn.close_device(device)
+        ttnn.ReadDeviceProfiler(device)
+    except Exception as e:
+        print(f"ISOLATION FAILED: {e}", flush=True)
+        raise
     print("ISOLATION OK", flush=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # Both arms leave the same way, so the two are comparable: the data is already on disk, and
+    # skipping teardown keeps a hung core from costing us the measurement.
+    os._exit(0)
 
 
 if __name__ == "__main__":
