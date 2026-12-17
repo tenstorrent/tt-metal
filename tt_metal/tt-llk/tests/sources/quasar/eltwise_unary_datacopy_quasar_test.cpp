@@ -283,8 +283,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #ifdef LLK_TRISC_MATH
 // Per-tile route, or with COPY_BLOCK the block route: one call per block that issues the datacopy for ntiles consecutive
-// Dest tiles starting at dst_index. This is the sequence of LLK calls the Quasar block datacopy of a kernel makes for an
-// A2D copy without broadcast and without unpack-to-dest: a Dest range check, then _llk_math_eltwise_unary_datacopy_ per tile.
+// Dest tiles starting at dst_index. COPY_BLOCK mirrors llk_math_eltwise_unary_datacopy_block_route (llk_math_unary_datacopy_api.h)
+// for an A2D copy without broadcast and without unpack-to-dest: a Dest range check, then _llk_math_eltwise_unary_datacopy_ per tile.
 __attribute__((always_inline)) inline void datacopy_tiles(
     [[maybe_unused]] RUNTIME_PARAMETERS params, const std::uint32_t dst_index, [[maybe_unused]] const std::uint32_t ntiles)
 {
