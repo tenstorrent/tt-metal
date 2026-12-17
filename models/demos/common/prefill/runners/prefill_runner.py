@@ -350,22 +350,21 @@ assert not (MTP_LEVELS and DFLASH_ENABLED), "PREFILL_MTP_LEVELS>0 and PREFILL_DF
 assert (
     not MEDIA_MAX_REFS or ADAPTER.supports_media
 ), f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: model {ADAPTER.name!r} does not take media refs"
-# Traced media: a model that splices under trace (supports_traced_media), packed forwards (the first rank's traced
-# record then takes the chunk metadata without the refs, _ack_metadata), and D2H acks, as kimi_k3_1_media.json runs.
+# Traced media: a model that splices under trace (supports_traced_media) and D2H acks, as kimi_k3_1_media.json runs.
+# Packed, the first rank's traced record takes the chunk metadata without the refs (_ack_metadata); at one chunk per
+# forward the runtime copies the received metadata's leading chunk record.
 assert not (
     MEDIA_MAX_REFS
     and USE_TRACE
-    and not (
-        getattr(ADAPTER, "supports_traced_media", False)
-        and FORWARD_CHUNKS > 1
-        and os.environ.get("PREFILL_LAYER_ACK_D2H", "0") == "1"
-    )
+    and not (getattr(ADAPTER, "supports_traced_media", False) and os.environ.get("PREFILL_LAYER_ACK_D2H", "0") == "1")
 ), (
     f"PREFILL_MEDIA_MAX_REFS>0 with PREFILL_USE_TRACE=1 needs a model that splices under trace "
-    f"({ADAPTER.name!r}: {getattr(ADAPTER, 'supports_traced_media', False)}), packed forwards "
-    f"(PREFILL_FORWARD_TOKENS_BUDGET over PREFILL_CHUNK_SIZE) and PREFILL_LAYER_ACK_D2H=1"
+    f"({ADAPTER.name!r}: {getattr(ADAPTER, 'supports_traced_media', False)}) and PREFILL_LAYER_ACK_D2H=1"
 )
 assert not (MEDIA_MAX_REFS and MTP_LEVELS), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_MTP_LEVELS>0"
+assert not (
+    MEDIA_MAX_REFS and DFLASH_ENABLED
+), "PREFILL_MEDIA_MAX_REFS>0 with PREFILL_DFLASH=1 is not tested: run media without the DFlash drafter"
 # The H2D metadata is its own socket transfer to a fixed L1 address, not part of the token page; it only has to fit
 # one page. The service refuses a larger one at construction, and this check names PREFILL_MEDIA_MAX_REFS first.
 _H2D_PAGE_BYTES = (
@@ -868,7 +867,10 @@ def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor:
     chunk's 12 B ack record, refilled every forward (the received metadata also carries the refs); otherwise the
     received metadata. At several chunks per forward that is not the ack: prefill_forward builds a 12 B record per
     chunk. A traced packed first rank with media refs (SocketBuffers' pre-allocated ack_record) gets the forward's chunk
-    metadata without the refs instead: the traced runtime copies metadata_msg into its persistent record."""
+    metadata without the refs instead: the traced runtime copies metadata_msg into its persistent record. A traced
+    first rank at one chunk per forward gets the received metadata: the runtime copies its leading chunk record."""
+    if MEDIA_MAX_REFS and FORWARD_CHUNKS == 1 and USE_TRACE:
+        return sockets.metadata
     if MEDIA_MAX_REFS and FORWARD_CHUNKS > 1 and sockets.ack_record is not None and runtime.config.is_first_rank:
         words = torch.tensor(forward_metadata_words(meta["chunks"], FORWARD_CHUNKS), dtype=torch.int32)
         _fill_record(sockets.ack_record, words.reshape(1, 1, 1, -1))

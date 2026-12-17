@@ -165,8 +165,8 @@ class TtKimiK3Transformer(LightweightModule):
         self.chunk_failure_sink = None
         self.media_failures = Counter()
         self._media_splice: Optional[KimiMediaSplice] = None
-        # A traced packed forward's splice (enable_traced_media): persistent buffers the runtime stages before each
-        # replay, applied by every traced forward_packed. None: a traced forward splices nothing.
+        # A traced forward's splice (enable_traced_media): persistent buffers the runtime stages before each
+        # replay, applied by every traced forward and forward_packed. None: a traced forward splices nothing.
         self.traced_media: Optional[KimiMediaSplice] = None
         # Resolve once, here, rather than letting `None` reach a collective. The MoE's
         # `reduce_scatter_minimal_async` validates `topology == Ring or Linear` and a None is a
@@ -499,7 +499,7 @@ class TtKimiK3Transformer(LightweightModule):
         return out
 
     def enable_traced_media(self, s_total: int) -> None:
-        """Allocate the traced splice's persistent buffers for a packed forward of ``s_total`` positions. First rank
+        """Allocate the traced splice's persistent buffers for a forward of ``s_total`` positions. First rank
         only, and before the runtime's warm passes and capture: a buffer allocated after a capture can land on the
         trace's intermediates, and the warm pass compiles the splice against these buffers."""
         if not self.is_first_rank:
@@ -640,6 +640,11 @@ class TtKimiK3Transformer(LightweightModule):
         # here made a `padding_side="left"` model mask the wrong end of every chunk.
         if padding_side is None:
             padding_side = self.padding_side
+        traced = metadata is not None
+        if media_refs and traced:
+            raise ValueError(
+                "a traced Kimi forward takes no media refs; the runtime stages them into traced_media before the replay"
+            )
         self._check_media(media_refs)
         if media_refs and (actual_start is None or actual_end is None):
             raise ValueError("a Kimi media splice needs the chunk's host bounds (actual_start, actual_end)")
@@ -648,6 +653,9 @@ class TtKimiK3Transformer(LightweightModule):
             hidden, inherited = ttnn.unsqueeze_to_4D(self.embed(token_ids)), None
             if media_refs:
                 hidden = self._splice_media(hidden, [PrefillChunk(cache_user_id, actual_start, actual_end)], media_refs)
+            elif traced and self.traced_media is not None:
+                embedded, hidden = hidden, self.traced_media.splice(hidden)
+                ttnn.deallocate(embedded)
             if self.inbound_planes > 1:
                 # A first rank past layer 0 exists only under the runner's PREFILL_PP_LAYER_OFFSET (capacity
                 # probes): it takes tokens, so no upstream rank sends the sealed snapshots. Stand copies of the

@@ -159,6 +159,7 @@ class TtPrefillRuntimeConfig:
     # The MoE (tt/moe_impl.py): None = the model's default ($MOE_IMPL first); "block" / "ttmoe" force one. The runner
     # opens its mesh with the block's fabric payload (moe_impl.moe_block_fabric_payload_size).
     moe_impl: Optional[str] = None
+    media_max_refs: int = 0
 
     @property
     def sp_factor(self) -> int:
@@ -1469,6 +1470,30 @@ class TtPrefillRuntime:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
         )
 
+    def _warm_metadata_msg(self, words: tuple) -> ttnn.Tensor:
+        """A received metadata message for the single-chunk warm pass: ``words``, padded on a first rank to the
+        width its H2D metadata has with ``media_max_refs`` ref slots after the chunk record."""
+        width = len(words)
+        if self.config.is_first_rank and self.config.media_max_refs:
+            width = max(width, metadata_size_bytes(1, self.config.media_max_refs) // 4)
+        return self._meta_words_dev(words + (0,) * (width - len(words)))
+
+    def _leading_record(self, metadata_msg: ttnn.Tensor) -> ttnn.Tensor:
+        """metadata_msg's leading words, as many as the persistent record holds: a first rank with media refs
+        receives its chunk record followed by the refs. metadata_msg itself when it is already that wide. Any other
+        width raises: only that first rank's message, of ``media_max_refs`` ref slots, is wider than the record."""
+        width = self._trace_metadata_msg.shape[-1]
+        got = metadata_msg.shape[-1]
+        if got == width:
+            return metadata_msg
+        cfg = self.config
+        want = metadata_size_bytes(1, cfg.media_max_refs) // 4 if cfg.is_first_rank and cfg.media_max_refs else width
+        if got != want:
+            raise ValueError(
+                f"metadata message of {got} words: the traced record holds {width}, this rank sends {want}"
+            )
+        return ttnn.slice(metadata_msg, [0, 0, 0, 0], [1, 1, 1, width])
+
     def _metadata_from_msg(self, metadata_msg: ttnn.Tensor) -> None:
         """Populate the persistent metadata — packed record and per-element scalars — IN PLACE from the
         packed socket message ON DEVICE, with no device->host->device round trip.
@@ -1480,8 +1505,12 @@ class TtPrefillRuntime:
         ttnn.copy writes into the pre-allocated dst in place, preserving the captured address.
 
         The per-element slices read from the persistent copy rather than metadata_msg so both forms are
-        guaranteed to carry the same chunk's words."""
-        ttnn.copy(metadata_msg, self._trace_metadata_msg)
+        guaranteed to carry the same chunk's words. A message wider than the record (a first rank's H2D metadata
+        with media refs) gives its leading words."""
+        record = self._leading_record(metadata_msg)
+        ttnn.copy(record, self._trace_metadata_msg)
+        if record is not metadata_msg:
+            ttnn.deallocate(record)
         # .scalars, not the whole tuple: ChunkMetadata's 4th field (Mistral's llama4_scale) is
         # persistent rather than per-chunk and has no word in the packed message.
         for i, dst in enumerate(self._trace_metadata.scalars):
@@ -2343,7 +2372,7 @@ class TtPrefillRuntime:
                 warm_mtp_tokens = self.make_mtp_tokens_input([0] * (chunk + self._num_mtp_tokens()))
             else:
                 warm_mtp_id_segments = self._mtp_zero_ids()
-        warm_metadata_msg = self._meta_words_dev(words)
+        warm_metadata_msg = self._warm_metadata_msg(words)
         warm_dflash_partial = (
             self._make_partial_placeholder()
             if self.dflash_partial_separate_segment and not self.config.is_first_rank
