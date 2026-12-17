@@ -35,7 +35,7 @@ from loguru import logger
 
 import ttnn
 
-from ...models.transformers.magi2.layers_magi2 import MeshLayout
+from ...models.transformers.magi2.layers_magi2 import MeshLayout, padded_len, text_slots
 from ...models.transformers.magi2.ops_magi2 import release_pool
 from ...models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer, PreviewSequencePair
 from ...models.vae.vae_turbo_magi2 import TurboVAEDDecoder
@@ -344,6 +344,32 @@ class Magi2Pipeline:
         # the expert weights made now (one sync), not on each MoE layer's first call in the first step
         self.transformer.prepare_expert_weights()
         self.transformer.keep_forward_weights()
+        if self.warm_up:
+            self.warm_preview()
+
+    def preview_row_range(self) -> list[int]:
+        """Every per-sequence row count per device a preview call can take (prompt 1 .. text_max_length tokens,
+        reference-image tokens 0 .. ref_max_tokens), in steps of the padding unit."""
+        c = self.config
+        (t_len, h, w), n_audio = self.latent_shape(c.seconds, c.width, c.height)
+        sp = self.layout.sp
+        base = t_len * h * w + n_audio
+        lo = padded_len(base + text_slots(1), sp) // sp
+        hi = padded_len(base + text_slots(c.text_max_length) + c.ref_max_tokens, sp) // sp
+        step = padded_len(1, sp) // sp
+        return list(range(lo, hi + 1, step))
+
+    def warm_preview(self) -> None:
+        """The preview's ring attention at its row capacity (the dynamic-length program) and every configuration a
+        call can choose built now (`preview_warmup_s`)."""
+        t0 = time.time()
+        rows = self.preview_row_range()
+        self.transformer.set_row_capacity(rows[-1])
+        n = self.transformer.warm_attention(rows)
+        release_pool(self.layout.ccl_manager)
+        self.timings["preview_warmup_s"] = time.time() - t0
+        logger.info(f"preview warm-up: ring attention at {rows[0]} .. {rows[-1]} rows per device, {n} configurations, "
+                    f"{self.timings['preview_warmup_s']:.0f} s")  # fmt: skip
 
     def latent_shape(self, seconds: float, width: int, height: int) -> tuple[tuple[int, int, int], int]:
         """((T, h, w) video latent, audio latent frames) of a clip."""

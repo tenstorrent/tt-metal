@@ -30,6 +30,7 @@ from loguru import logger
 import ttnn
 
 from ....layers.module import Module, ModuleList, Parameter, release_device_cache
+from ....utils import tensor
 from .layer_kernels import embed_rows, gate_mul_g, gate_mul_gseg, qkv_heads_norm_rope, swiglu7
 from .layers_magi2 import (
     BIG_ROWS,
@@ -117,7 +118,10 @@ class PreviewAttention(Module):
         )
         self.single_k_chunk = 0  # low precision: one Q chunk per core where possible, with this K chunk
         self.kv_bf8 = False  # low precision: K / V in bfloat8_b
-        self._sdpa_configs: dict[int, tuple] = {}  # local rows -> (program config, ccl offset)
+        self._sdpa_configs: dict[tuple, tuple] = {}  # sdpa_auto_chunks_extra's choice -> (program config, ccl offset)
+        # The most rows per device of one sequence (Magi2PreviewTransformer.set_row_capacity): the ring attention runs
+        # the dynamic-length program (one per configuration, every length up to it); None: one per length.
+        self.capacity_rows: int | None = None
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         sinks = state.pop("sinks", None)
@@ -145,30 +149,39 @@ class PreviewAttention(Module):
             self._set_score_bound(sdpa_score_bound(host(self.q_norm.weight), host(self.k_norm.weight), HEAD_DIM))
         return self.score_bound
 
+    def sdpa_choice(self, rows: int) -> tuple:
+        """The configuration of a ring call over `rows` local rows: (Q chunk, K chunk, worker grid width, extra cores),
+        the Q chunk and grid that sdpa_auto_chunks_extra picks (the reserved CCL row's cores past the all-gather's join
+        when that cuts the busiest core's work); low precision: one Q chunk per core where possible."""
+        g = self.layout.mesh_device.compute_with_storage_grid_size()
+        extra = max(g.x - 2 * self.layout.ccl_manager.num_links, 0)
+        hl = self.local_heads
+        q_chunk, width, use_extra = sdpa_auto_chunks_extra(rows, hl, g.x, g.y - 1, extra)
+        k_chunk = SDPA_K_CHUNK
+        if use_extra and self.single_k_chunk:  # one Q chunk per core where it does not add busiest-core work
+            cores = g.x * (g.y - 1) + extra
+            per_core = math.ceil(hl * math.ceil(rows / TILE / (q_chunk // TILE)) / cores)
+            qt = sdpa_single_chunk(rows, hl, cores, per_core * (q_chunk // TILE))
+            if qt:
+                q_chunk, k_chunk = qt * TILE, self.single_k_chunk
+        return q_chunk, k_chunk, width, use_extra
+
     def _sdpa_config(self, rows: int):
-        """(program config, ccl offset) of a ring call over `rows` local rows: the Q chunk and worker grid that
-        sdpa_auto_chunks_extra picks (the reserved CCL row's cores past the all-gather's join when that cuts the
-        busiest core's work), cached per row count."""
-        if rows not in self._sdpa_configs:
-            dev, hl = self.layout.mesh_device, self.local_heads
+        """(program config, ccl offset) of a ring call over `rows` local rows: one frozen config object per choice
+        (sdpa_choice), so with capacity_rows every length of a choice runs its one program."""
+        key = self.sdpa_choice(rows)
+        if key not in self._sdpa_configs:
+            dev = self.layout.mesh_device
             g = dev.compute_with_storage_grid_size()
             ccl_cores = 2 * self.layout.ccl_manager.num_links
-            extra = max(g.x - ccl_cores, 0)
-            q_chunk, width, use_extra = sdpa_auto_chunks_extra(rows, hl, g.x, g.y - 1, extra)
-            k_chunk = SDPA_K_CHUNK
-            if use_extra and self.single_k_chunk:  # one Q chunk per core where it does not add busiest-core work
-                cores = g.x * (g.y - 1) + extra
-                per_core = math.ceil(hl * math.ceil(rows / TILE / (q_chunk // TILE)) / cores)
-                qt = sdpa_single_chunk(rows, hl, cores, per_core * (q_chunk // TILE))
-                if qt:
-                    q_chunk, k_chunk = qt * TILE, self.single_k_chunk
+            q_chunk, k_chunk, width, use_extra = key
             pc, _, offset = sdpa_setup(dev, q_chunk=q_chunk, k_chunk=k_chunk, reserve="row",
                                        worker=(width, g.y - 1) if width else None, extra=use_extra,
                                        ccl_cores=ccl_cores)  # fmt: skip
             self.prepare_score_bound()
             pc.score_bound = self.score_bound
-            self._sdpa_configs[rows] = (pc, offset)
-        return self._sdpa_configs[rows]
+            self._sdpa_configs[key] = (pc, offset)
+        return self._sdpa_configs[key]
 
     def _ring(self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, n_tokens: int) -> ttnn.Tensor:
         """Ring attention of one sequence's q / k / v [1, H, R, D] -> [1, H, R, D] bf16."""
@@ -176,7 +189,7 @@ class PreviewAttention(Module):
         return ring_attention_with_sink(
             q, k, v, self.sink, ccl_manager=self.layout.ccl_manager, sp_axis=self.layout.sp_axis, logical_n=n_tokens,
             scale=self.scale, program_config=program_config, compute_kernel_config=self.sdpa_compute,
-            ccl_core_grid_offset=offset,
+            ccl_core_grid_offset=offset, capacity_rows=self.capacity_rows,
         )  # fmt: skip
 
     def _kv(self, k: ttnn.Tensor, v: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
@@ -754,6 +767,43 @@ class Magi2PreviewTransformer(Module):
                 self.layout.gathered_weight(att.linear_g.weight.data, 3)
                 self.layout.gathered_weight(att.linear_proj.weight.data, 2)
         ttnn.synchronize_device(self.layout.mesh_device)
+
+    def set_row_capacity(self, rows: int | None) -> None:
+        """The most rows per device of one sequence a call can take: the ring attention then runs its dynamic-length
+        program (one per configuration, any length up to `rows`; the gathered K / V buffers are that size). None: one
+        program per length."""
+        assert rows is None or rows % TILE == 0, rows
+        for m in self._all_modules():
+            if isinstance(m, PreviewAttention):
+                m.capacity_rows = rows
+
+    def warm_attention(self, rows_list) -> int:
+        """Each layer's ring attention once per configuration that the per-sequence local row counts `rows_list`
+        choose (PreviewAttention.sdpa_choice), at the first of those rows, on zero inputs: with set_row_capacity
+        every ring program a request in that range can take is built now. Returns the number of configurations."""
+        layers = [layer.attention for layer in self.block.layers]
+        if not layers:
+            return 0
+        first = {}
+        for rows in rows_list:
+            first.setdefault(layers[0].sdpa_choice(rows), rows)
+        lay, dev = self.layout, self.layout.mesh_device
+        for rows in first.values():
+            shape = [1, layers[0].local_heads, rows * lay.sp, HEAD_DIM]
+            host = torch.zeros(shape, dtype=torch.bfloat16)
+            q = tensor.from_torch(host, device=dev, dtype=ttnn.bfloat16, mesh_axes=[None, None, lay.sp_axis, None])
+            n = replicated(torch.tensor([[[[rows * lay.sp]]]], dtype=torch.int32), dev, ttnn.uint32,
+                           ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
+            for att in layers:
+                k, v = att._kv(q, q) if not att.kv_bf8 else att._kv(ttnn.clone(q), ttnn.clone(q))
+                ttnn.deallocate(att._ring(q, k, v, n))
+                if att.kv_bf8:
+                    ttnn.deallocate(k)
+                    ttnn.deallocate(v)
+            ttnn.deallocate(q)
+            ttnn.deallocate(n)
+        ttnn.synchronize_device(dev)
+        return len(first)
 
     def set_low_precision(self) -> None:
         """The lossy low-precision configuration: bf16 linears' weights in bfloat8_b (HiFi2, fp32 accumulation; the

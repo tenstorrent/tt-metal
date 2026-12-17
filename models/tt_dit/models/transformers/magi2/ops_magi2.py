@@ -60,11 +60,13 @@ def release_pool(ccl_manager) -> None:
             ttnn.deallocate(t)
 
 
-def gather_buffers(ccl_manager, k: ttnn.Tensor, sp_axis: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+def gather_buffers(ccl_manager, k: ttnn.Tensor, sp_axis: int,
+                   capacity_rows: int | None = None) -> tuple[ttnn.Tensor, ttnn.Tensor]:  # fmt: skip
     """The gathered K and V buffers of a ring call with K (and V) `k` [B, H, rows, D] over `sp_axis`: the other pair
-    than the previous call's of that shape."""
+    than the previous call's of that shape. `capacity_rows` (rows per device): buffers of that many rows, which
+    serve every shorter call (the ring SDPA's dynamic_local_n)."""
     shape = list(k.shape)
-    shape[2] *= tuple(ccl_manager.mesh_device.shape)[sp_axis]
+    shape[2] = (capacity_rows or shape[2]) * tuple(ccl_manager.mesh_device.shape)[sp_axis]
     pool = ccl_pool(ccl_manager)
     key = ("gather", tuple(shape), k.dtype)
     if key not in pool:
@@ -154,12 +156,14 @@ def ring_attention_with_sink(
     program_config: ttnn.SDPAProgramConfig,
     compute_kernel_config: ttnn.DeviceComputeKernelConfig,
     ccl_core_grid_offset: tuple[int, int],
+    capacity_rows: int | None = None,
 ) -> ttnn.Tensor:
     """Non-causal ring attention over the sequence-parallel axis, no joint tokens, with a per-head sink from
     `sink_tensor` (None: no sink). q [B, H, N/sp, D] bf16, k / v bf16 or bf8. Needs fp32_dest_acc_en=False
-    (streaming compute)."""
+    (streaming compute). `capacity_rows` (the most rows per device a call takes; logical_n a device tensor): the
+    dynamic-length program (dynamic_local_n), one per configuration for every length up to it."""
     mesh_device = q.device()
-    buf_k, buf_v = gather_buffers(ccl_manager, k, sp_axis)
+    buf_k, buf_v = gather_buffers(ccl_manager, k, sp_axis, capacity_rows)
     out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
         q,
         k,
@@ -183,5 +187,6 @@ def ring_attention_with_sink(
         ccl_core_grid_offset=ccl_core_grid_offset,
         scale=scale,
         attention_sink=sink,
+        dynamic_local_n=capacity_rows is not None,
     )
     return out
