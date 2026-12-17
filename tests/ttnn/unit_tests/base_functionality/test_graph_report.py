@@ -22,6 +22,7 @@ import socket
 import sqlite3
 import stat
 import sys
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8641,6 +8642,28 @@ def _comparison_records():
     return {"local_tensor_comparison_records": [record], "global_tensor_comparison_records": [], "tensors": []}
 
 
+@pytest.fixture
+def owned_capture_stack():
+    """Skips under a session-wide report capture, and ends whatever capture a failed test leaves active so later tests
+    don't inherit it."""
+    if ttnn.graph.is_graph_capture_active():
+        pytest.skip("graph reporting is already on for this run; these tests end every capture they leave behind")
+    yield
+    while ttnn.graph.is_graph_capture_active():
+        ttnn.graph.end_graph_capture()
+
+
+@pytest.fixture
+def restored_detailed_buffer_tracing(owned_capture_stack):
+    """Puts detailed buffer tracing back as it was, for a test that turns it on."""
+    was_on = ttnn.graph.is_detailed_buffer_tracing_enabled()
+    yield
+    if was_on:
+        ttnn.graph.enable_detailed_buffer_tracing()
+    else:
+        ttnn.graph.disable_detailed_buffer_tracing()
+
+
 class TestGraphCaptureEndsWhenItsReportFails:
     """Ending a capture ends it, and resets the Python side once no capture is left, even when the report can't be
     written. Passing a directory as the report path makes the write fail."""
@@ -8648,21 +8671,14 @@ class TestGraphCaptureEndsWhenItsReportFails:
     WRITE_FAILS = "Failed to move graph report into place"
 
     @pytest.fixture(autouse=True)
-    def own_the_capture_stack(self):
-        """Skips under a session-wide report capture, and ends whatever a failed test leaves active so later tests
-        don't inherit it."""
-        if ttnn.graph.is_graph_capture_active():
-            pytest.skip("graph reporting is already on for this run; these tests end every capture they leave behind")
+    def own_the_capture_stack(self, owned_capture_stack):
+        """Puts the Python stack-trace setting back as it was; owned_capture_stack ends any capture left active."""
         stack_traces_were_on = ttnn.graph.is_python_stack_trace_enabled()
         yield
-        try:
-            while ttnn.graph.is_graph_capture_active():
-                ttnn.graph.end_graph_capture()
-        finally:
-            if stack_traces_were_on:
-                ttnn.graph.enable_python_stack_traces()
-            else:
-                ttnn.graph.disable_python_stack_traces()
+        if stack_traces_were_on:
+            ttnn.graph.enable_python_stack_traces()
+        else:
+            ttnn.graph.disable_python_stack_traces()
 
     @staticmethod
     def _partial_reports(report_path):
@@ -8865,20 +8881,6 @@ def test_tensor_summary_on_one_device_lists_its_coordinate(device):
     assert "mesh_coords=['MeshCoordinate([0, 0])']" in ttnn.graph._ttnn_tensor_summary(tensor)
 
 
-@pytest.fixture
-def owned_capture_stack():
-    """Skips under a session-wide report capture, and ends whatever capture a failed test leaves active, with detailed
-    buffer tracing off again, so later tests don't inherit either."""
-    if ttnn.graph.is_graph_capture_active():
-        pytest.skip("graph reporting is already on for this run, so this capture would nest inside the fixture's")
-    yield
-    try:
-        while ttnn.graph.is_graph_capture_active():
-            ttnn.graph.end_graph_capture()
-    finally:
-        ttnn.graph.disable_detailed_buffer_tracing()
-
-
 def _l1_tensor_on(mesh_device):
     return ttnn.from_torch(
         torch.rand((32, 32), dtype=torch.bfloat16),
@@ -8894,7 +8896,7 @@ def _l1_tensor_on(mesh_device):
     ids=["plain", "detailed_buffers", "detailed_buffers_destroyed"],
 )
 def test_capture_survives_a_device_opened_and_closed_inside_it(
-    owned_capture_stack, tmp_path, detailed_buffer_tracing, destroy_device
+    restored_detailed_buffer_tracing, tmp_path, detailed_buffer_tracing, destroy_device
 ):
     """The report fixture's capture wraps the whole test, so a test that opens and closes its own device does so inside
     it. Opening a device puts its memory tracker above the capture on the processor stack, and closing it leaves the
@@ -8926,9 +8928,13 @@ def test_capture_survives_a_device_opened_and_closed_inside_it(
         assert "buffer_pages" not in report
 
 
-def test_capture_reads_a_device_opened_after_another_closed_inside_it(owned_capture_stack, tmp_path):
-    """A device closed inside a detailed capture stays in its list of devices. Allocating, running an operation and
-    ending the capture after that must skip it and still read the device opened after it."""
+@pytest.mark.parametrize("destroy_first", [False, True], ids=["first_closed", "first_destroyed"])
+def test_capture_reads_a_device_opened_after_another_closed_inside_it(
+    restored_detailed_buffer_tracing, tmp_path, destroy_first
+):
+    """A device closed inside a detailed capture stays in its list of devices, closed or, once destroyed, expired.
+    Allocating, running an operation and ending the capture after that must skip it and still read the device opened
+    after it."""
     ttnn.graph.enable_detailed_buffer_tracing()
     ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
     first = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
@@ -8938,6 +8944,9 @@ def test_capture_reads_a_device_opened_after_another_closed_inside_it(owned_capt
     finally:
         ttnn.close_mesh_device(first)
     del first_tensor
+    if destroy_first:
+        del first
+        gc.collect()
 
     second = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
     try:
@@ -8950,13 +8959,16 @@ def test_capture_reads_a_device_opened_after_another_closed_inside_it(owned_capt
         ttnn.close_mesh_device(second)
 
     report = json.loads((tmp_path / "report.json").read_text())
+    assert first_id != second_id
     device_ids = [device["device_id"] for device in report["devices"]]
     assert first_id in device_ids and second_id in device_ids
-    # The second device's allocations (track_allocate), its snapshot after relu (the operation's end) and its live
-    # pages when the report is built (get_report) are all read.
+    # The second device's allocations (track_allocate) are read, as are its snapshot after relu (the operation's end)
+    # and its live pages when the report is built (get_report), and those two hold nothing from the closed device.
     assert report.get("buffer_pages_by_address")
-    assert any(report.get("per_operation_buffers", {}).values())
-    assert report.get("buffer_pages")
+    assert {page["device_id"] for page in report["buffer_pages"]} == {second_id}
+    per_op = report["per_operation_buffers"]
+    after_relu = per_op[max(per_op, key=int)]
+    assert {buffer["device_id"] for buffer in after_relu} == {second_id}
 
 
 def test_capture_survives_a_closed_device_collected_inside_it(owned_capture_stack):
@@ -8970,10 +8982,9 @@ def test_capture_survives_a_closed_device_collected_inside_it(owned_capture_stac
     Under pytest the session keeps the device's MetalContext, so the per-chip Device objects outlive the close and the
     capture reads a closed device, not a freed one.
     """
-    import weakref
-
     from tests.tests_common.cache_entries_counter import CacheEntriesCounter
 
+    gc.collect()  # so the collection inside the capture frees only this test's cycle
     gc_was_enabled = gc.isenabled()
     gc.disable()  # keep the cycle alive until the capture is active
     try:
