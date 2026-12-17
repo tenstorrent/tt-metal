@@ -300,6 +300,8 @@ DitFusedDistributedRmsnormSizing compute_sizing(
     DitFusedDistributedRmsnormSizing s;
     const auto& padded = input.padded_shape();
     const uint32_t W = padded[-1];
+    // The *_create_stats_buffer helpers reach this without the op's validation.
+    TT_FATAL(W > 0, "Input width must be greater than 0, got shape {}", padded);
     const uint32_t folded_H = input.physical_volume() / W;
     s.num_tile_rows = folded_H / TILE_HEIGHT;
     // Workers and the stats scratch are laid out for the capacity, so every row count up to it

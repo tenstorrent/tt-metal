@@ -18,6 +18,9 @@ void StridedAllGatherAsync::validate_on_program_cache_miss(
     TT_FATAL(
         attributes.mm_block_wt.value_or(0) > 0,
         "strided_all_gather_async: mm_block_wt (matmul K block size) must be set and > 0");
+    TT_FATAL(
+        attributes.mm_cores_y.value_or(0) > 0 && attributes.mm_block_ht.value_or(0) > 0,
+        "strided_all_gather_async: mm_cores_y and mm_block_ht must be set and > 0");
 }
 
 StridedAllGatherAsync::spec_return_value_t StridedAllGatherAsync::compute_output_specs(
