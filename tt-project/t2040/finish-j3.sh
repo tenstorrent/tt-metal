@@ -1,7 +1,8 @@
 #!/bin/bash
 # task #2040, job j3 (the count of forwards): once the CPU rescore (detached t2040-cpuvb3) has ended,
 # write the three judge-<arm>-cpu.txt files and build the final hand-off as $W/result.json
-# (and as $1/result.json when a folder is given). Model-free, no device, safe to run again.
+# (and as $1/result.json when a folder is given, and as $TTP_RESULT when run as the wait's on_pass_cmd,
+# with the receipt of obligation o1118 sent once). Model-free, no device, safe to run again.
 set -u
 ROOT=/home/smarton/fasth3/tt-metal
 R=$ROOT/tt-project/state/runs/8287
@@ -43,4 +44,13 @@ fi
 cd "$W" && T2040_ART_RUN=$R python3 build_result.py done "$vb" "$(cat checks-text.txt)" yes > "$W/build.log" 2>&1 || { echo "BUILD FAILED: $(tail -n 3 "$W/build.log")"; exit 1; }
 python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); m=r["message"]; assert r["status"]=="done" and "{table_" not in m and "{cpu_line}" not in m; print("status", r["status"], "message", len(m), "cells", sorted(r["cells"]))' "$W/result.json" || { echo "RESULT CHECK FAILED"; exit 1; }
 [ -n "${1:-}" ] && cp "$W/result.json" "$1/result.json"
-echo "FINISH-J3 OK vb=$vb -> $W/result.json"
+# run as the wait's on_pass_cmd: the daemon sets TTP_RESULT, the file the done hand-off goes to
+if [ -n "${TTP_RESULT:-}" ]; then
+  cp "$W/result.json" "$TTP_RESULT" || { echo "task 2040 finish: could not write $TTP_RESULT"; exit 1; }
+  if [ "${T2040_FINISH_TEST:-0}" != 1 ] && [ ! -e "$W/sent.receipt" ]; then
+    if ( cd "$ROOT" && tt-project/harness/bin/ttp obligation --project FastH3 --task 2040 receipt o1118 \
+          "task 2040's final hand-off is written (vb=$vb): rows with pass or miss per line and seconds for small03, S-small, the card's wiring and the count of forwards (7 + 3, 6 + 3, 8 + 2); every arm misses, nothing landed; gap to 8.0 s 5.446 s. Lines: $D/read/<arm>/judge-<arm>.txt; notes: tt-project/t2040/NOTES.md" ) > "$W/receipt.log" 2>&1
+    then touch "$W/sent.receipt"; else echo "task 2040 finish: the receipt of o1118 was not taken (see $W/receipt.log)"; fi
+  fi
+fi
+echo "FINISH-J3 OK vb=$vb -> ${TTP_RESULT:-$W/result.json}"

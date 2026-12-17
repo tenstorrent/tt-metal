@@ -280,3 +280,9 @@ folder (it reads j3.json there), `tp-commit --check`, `ttp obligation receipt o1
 - Run 8287's result.json is `waiting` on `ttp detach --check .../runs/8287/t2040-cpuvb3.rc`, light wake, with `on_pass_cmd` `bash tt-project/t2040/finish-j3.sh`.
 - `finish-j3.sh` (model-free): writes `read/<arm>/judge-<arm>-cpu.txt` for w73a, w63a, w82a and builds the final `done` hand-off as `/home/smarton/fasth3/data/t2040/handoff-build/result.json` (copies build_result.py, j3.json, checks-text.txt from run 8287; a failed rescore builds with the device-backend lines and says so). Tested with `T2040_FINISH_TEST=1`.
 - Exact next step for the wake: `cp /home/smarton/fasth3/data/t2040/handoff-build/result.json "$TTP_RUN_DIR/result.json"` (run the script first if the file is missing), `tt-project/harness/bin/tp-commit --check`, `ttp obligation receipt o1118 "<evidence>"` (due 23:15 PST). Nothing else is left; branch head b4aecc31cfea stays, `no_push`.
+
+### 21:42 PST 12-16, run 8306: the waiting hand-off again, with an on_pass_cmd that writes the done hand-off itself
+
+- Run 8287's waiting hand-off was not taken: its on_pass_cmd wrote no hand-off to `$TTP_RESULT`. `finish-j3.sh` now copies the built `done` result to `$TTP_RESULT` and sends the receipt of obligation o1118 once (marker `/home/smarton/fasth3/data/t2040/handoff-build/sent.receipt`). Tested with `T2040_FINISH_TEST=1 TTP_RESULT=<tmp file>` (no receipt in test mode).
+- Run 8306's result.json: `waiting` on `ttp detach --check .../runs/8287/t2040-cpuvb3.rc` (the rescore still runs; do not start it again), `on_pass_cmd` `bash /home/smarton/fasth3/tt-metal/tt-project/t2040/finish-j3.sh`.
+- If a model run wakes anyway: `TTP_RESULT=$TTP_RUN_DIR/result.json bash tt-project/t2040/finish-j3.sh`, read its last line, `tp-commit --check`. Nothing else is left.
