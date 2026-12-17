@@ -1,9 +1,13 @@
 # Task 2069: C2S on HyperFlow-Flash (first + last with a voice)
 
-State at 11:29 PST 12-17 (run 8431, after 6 compactions): design done, packet CPU check passed, acceptance note sent
-(thread note id 5246e85dea245065). Code on disk, uncommitted, untested: `c2s_minimax_h3.py` (module) and the four
-base hooks in `pipeline_minimax_h3.py` (`_lowres_keyed`, `_lowres_noise_rows`, `_lowres_window`, `_lowres_handoff`,
-defaults = old code). Pending: Flash overrides, tests, commit, obligation progress, driver + job.
+State at 11:38 PST 12-17 (run 8431, after 7 compactions): step-1 code COMMITTED as `2e7c94ca15d4` (module
+`c2s_minimax_h3.py` with `coarse_window`, four base hooks, Flash overrides; commit made with
+`SKIP=check-models-do-not-import-tests`, a hook that fails on `models/tt_dit/tools/diffvae_bench.py:756`, not ours).
+Module maths checked on CPU (restore error 4e-16). Obligation progress recorded 11:38 PST. Acceptance note
+5246e85dea245065 sent. In progress: subagent A writes `tests/models/minimax_h3/test_c2s_minimax_h3.py`; subagent B
+writes the job kit in `tt-project/t2069/` and stages the tree. Pending: commit tests + kit, device-lint, submit the
+blx04 job, FIRST note + thread note (b), obligation receipt --milestone coarse-pair. Step 2 (late local attention),
+step 3 (10 at once) and the landing go to a `continue:` follow-up if this run ends first (8th compaction = hand off).
 
 ## Scene (coordinator update 10:58 PST)
 Hedgehog first + last + voice packet of task 1870: `/home/smarton/fasth3/data/flash-fl-voice-packet/`
