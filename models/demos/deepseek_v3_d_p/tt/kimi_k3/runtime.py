@@ -422,7 +422,8 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         """Validate the KDA bounds, then defer to the shared runtime.
 
         ``media_refs`` is popped before bind_partial: the shared signature does not name it, and the
-        runner passes it whenever the forward has images. The model reads it from a one-shot hook.
+        runner passes it whenever the forward has images. Eager forwards take it from a one-shot
+        hook; traced forwards stage the rows before replay and use the host slot to report fetch failures.
         """
         media_refs = kwargs.pop("media_refs", ())
         # Bound from the real signature rather than by counting positions: `actual_start` is the
@@ -433,9 +434,14 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         start, end = bound.arguments.get("actual_start"), bound.arguments.get("actual_end")
         validate_kda_bounds(start, end)
         if self._traces_media() and self.model.traced_media is not None:
-            if media_refs and (start is None or end is None):
-                raise ValueError("traced media refs need the chunk's host bounds (actual_start, actual_end)")
-            chunks = None if start is None else [PrefillChunk(bound.arguments.get("slot_id") or 0, start, end)]
+            chunks = None
+            if media_refs:
+                slot_id = bound.arguments.get("slot_id")
+                if slot_id is None or start is None or end is None:
+                    raise ValueError(
+                        "traced media refs need the chunk's host slot and bounds (slot_id, actual_start, actual_end)"
+                    )
+                chunks = [PrefillChunk(slot_id, start, end)]
             self._stage_traced_media(chunks, media_refs)
             return super().prefill_chunk(*args, **kwargs)
         armed = self._arm_media(media_refs)

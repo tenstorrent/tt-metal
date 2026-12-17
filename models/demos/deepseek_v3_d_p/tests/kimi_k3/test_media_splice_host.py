@@ -809,13 +809,44 @@ def test_traced_runtime_stages_every_single_chunk_forward(monkeypatch, expect_er
     assert runtime.prefill_chunk(object(), object(), **bounds, metadata_msg=received, media_refs=(ref,)) == "ok"
     assert runtime.prefill_chunk(object(), object(), **bounds, metadata_msg=received) == "ok"
     assert runtime.prefill_chunk(object(), object(), None, None, None, metadata_msg=received) == "ok"
-    assert staged == [([PrefillChunk(1, 32, 64)], (ref,)), ([PrefillChunk(1, 32, 64)], ()), (None, ())]
+    assert staged == [([PrefillChunk(1, 32, 64)], (ref,)), (None, ()), (None, ())]
     assert seen == [received] * 3
-    with expect_error(ValueError, "host bounds"):
+    with expect_error(ValueError, "host slot and bounds"):
         runtime.prefill_chunk(object(), object(), None, None, None, metadata_msg=received, media_refs=(ref,))
     with expect_error(ValueError, "does not overlap"):
         runtime.prefill_chunk(object(), object(), **bounds, media_refs=(MediaRef(0, 80, 88, stub_media_key(8, 0)),))
     assert len(staged) == 3
+
+
+def test_single_chunk_media_failure_requires_and_reports_the_host_slot(monkeypatch, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    runtime = object.__new__(TtKimiK3Runtime)
+    runtime.config = SimpleNamespace(is_first_rank=True, use_trace=True)
+    runtime.media_embedding_reader = Mock(wraps=StubEmbeddingReader(service_format, 8))
+    sink, splice = Mock(), Mock(hidden=8)
+    runtime.model = SimpleNamespace(traced_media=splice, chunk_failure_sink=sink, media_failures=Counter())
+    replay = []
+
+    def shared(self, input_tensor, kv_caches, slot_id, actual_start, actual_end, metadata_msg):
+        replay.append(metadata_msg)
+
+    monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", shared)
+    received = object()
+    media = dict(metadata_msg=received, media_refs=(MediaRef(0, 32, 36, b"m" * 32),))
+    with expect_error(ValueError, "host slot and bounds"):
+        runtime.prefill_chunk(object(), object(), None, 32, 64, **media)
+    runtime.media_embedding_reader.fetch_batch.assert_not_called()
+    splice.stage.assert_not_called()
+    sink.chunk_failed.assert_not_called()
+    assert not replay
+
+    # A missing image fails exactly the named request, including when slot zero is legitimate.
+    for slot in (7, 0):
+        runtime.prefill_chunk(object(), object(), slot, 32, 64, **media)
+    assert sink.chunk_failed.call_args_list == [call(7, 32, 64), call(0, 32, 64)]
+    assert replay == [received, received]
 
 
 def test_traced_metadata_copy_takes_the_leading_chunk_record(monkeypatch):

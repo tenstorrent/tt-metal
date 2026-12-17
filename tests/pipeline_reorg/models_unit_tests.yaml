@@ -906,7 +906,7 @@
   model_family: Kimi
   skus:
     bh_galaxy:
-      timeout: 15
+      timeout: 10
       tier: 1
   owner_id: U0A5V5Q9SRF # Lukasz Galas
   team: models
