@@ -419,8 +419,7 @@ class RefinerSequence:
     both axes, `masks`) and of the layers' (a shard's rows on every TP device, `head_masks`), the RoPE tables (`rope`,
     the layers' rows), the attention's block mask, and the row ranges of the text blocks in a shard (`text_rows`, the
     same on every device). The text blocks are those of `text_rows` rows (default `text_slots(n_text)`), so every prompt
-    of a text bucket (or up to `text_rows` tokens) has the same shapes.
-    has the same shapes."""
+    of a text bucket (or up to `text_rows` tokens) has the same shapes."""
 
     def __init__(self, layout: MeshLayout, video_thw: tuple[int, int, int], n_text: int,
                  rope_bands: torch.Tensor | None = None, text_rows: int | None = None):  # fmt: skip
@@ -614,13 +613,33 @@ class Magi2RefinerTransformer(Module):
         self._mark_loaded()
 
     def prepare_text(self, seq: RefinerSequence, text_feat: torch.Tensor) -> ttnn.Tensor:
-        """Text rows of the PreAdapter output (row-split fp32 [.., 4096], zero on other rows), once per prompt."""
-        x = torch.zeros(seq.n, self.pre_adapter.channels[2])
-        x[seq.n_video :, : text_feat.shape[-1]] = text_feat.float()
-        out = self.pre_adapter.text_embedder(rs_upload(self.layout, seq.to_rows(x)), dtype=ttnn.float32)
-        rows = ttnn.multiply(out, seq.masks[2])
-        ttnn.deallocate(out)
-        return rows
+        """Text rows of the PreAdapter output (row-split fp32 [.., 4096], zero on other rows), once per prompt. Only
+        the rows of the text blocks' local offsets go to the device and through the embedder (on the shard holding the
+        text those are the text rows; elsewhere masked to zero), then into a zero tensor: not the whole sequence's
+        [rows, 5120] input (about 10 GB at full size)."""
+        lay, rows = self.layout, seq.rows
+        sp, tp, c = lay.sp, lay.tp, self.pre_adapter.channels[2]
+        rq = rows.padded_len // (sp * tp)  # a device's rows: part t of shard s
+        local = torch.cat([torch.arange(b * BLOCK, (b + 1) * BLOCK) for b in rows.tail_local])
+        dev = torch.arange(sp * tp)
+        s, t = dev % sp, dev // sp  # device order [tp, sp] of rs_axes
+        token = rows.token_of_row[(s * rows.rows_per_shard + t * rq)[:, None] + local[None, :]]  # [devices, L]
+        is_text = token >= seq.n_video
+        x = torch.zeros(sp * tp, local.numel(), c)
+        x[is_text, : text_feat.shape[-1]] = text_feat.float()[token[is_text] - seq.n_video]
+        shape = (tp, 1, sp * local.numel())
+        xt = tensor.from_torch(x.view(*shape, c), device=lay.mesh_device, dtype=ttnn.float32, mesh_axes=rs_axes(lay))
+        mt = tensor.from_torch(is_text.float().view(*shape, 1), device=lay.mesh_device, dtype=ttnn.float32,
+                               mesh_axes=rs_axes(lay))  # fmt: skip
+        yt = self.pre_adapter.text_embedder(xt, dtype=ttnn.float32)
+        ttnn.deallocate(xt)
+        y = ttnn.multiply(yt, mt)
+        for t_ in (yt, mt):
+            ttnn.deallocate(t_)
+        out = ttnn.moreh_full([1, 1, rq, y.shape[-1]], 0.0, lay.mesh_device, dtype=ttnn.float32)
+        patch_row_blocks(out, y, [b * BLOCK // TILE for b in rows.tail_local], BLOCK // TILE)
+        ttnn.deallocate(y)
+        return out
 
     def forward(self, seq: RefinerSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor) -> torch.Tensor:
         """video_tokens [T*H*W, 48] host fp32 in raster (t, h, w) order -> velocity [T*H*W, 48] fp32 on host."""

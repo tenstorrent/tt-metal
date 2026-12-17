@@ -253,8 +253,8 @@ FULL_CONFIGS = [
     for refine in (True, False)
 ]
 # Stage times; call_s minus their sum is the host's other work. Derived per-step and first-step times are not stages.
-STAGE_KEYS = ("image_preprocess_s", "image_encode_s", "special_token_s", "text_encode_s", "preview_denoise_s",
-              "refiner_denoise_s", "vae_decode_s", "audio_decode_s")  # fmt: skip
+STAGE_KEYS = ("image_preprocess_s", "image_encode_s", "special_token_s", "text_encode_s", "preview_setup_s",
+              "preview_denoise_s", "refiner_setup_s", "refiner_denoise_s", "vae_decode_s", "audio_decode_s")  # fmt: skip
 
 
 # Mean CLIP floor with reference images: the samples' prompts (written for those images) end on close-ups that CLIP

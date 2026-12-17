@@ -391,6 +391,7 @@ class Magi2Pipeline:
         images in both CFG sequences."""
         c, model = self.config, self.transformer
         steps = c.num_inference_steps
+        t_setup = time.time()
         (t_len, h, w), n_audio = self.latent_shape(c.seconds, c.width, c.height)
         gen = torch.Generator().manual_seed(seed)
         latent = torch.randn(1, c.z_dim, t_len, h, w, generator=gen)
@@ -413,6 +414,7 @@ class Magi2Pipeline:
             set_flow_timesteps(v_sched, steps, c.shift)
             set_flow_timesteps(a_sched, steps, c.shift)
             t0 = time.time()
+            self.timings["preview_setup_s"] = t0 - t_setup  # host work and queued uploads (no sync)
             for i, t in enumerate(v_sched.timesteps):
                 tv = latent[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
                 (vc, ac), (vu, au) = model.forward_cfg(pair, text_rows, tv, audio[0], float(t), ref_tokens)
@@ -468,17 +470,25 @@ class Magi2Pipeline:
         the refined latent (1, 48, 2T - 1, 68, 120), fp32 on host."""
         rc, model = self.refiner_config, self.refiner
         steps = rc.num_inference_steps
+        t_setup = time.time()
         thw = self.refiner_latent_shape(latent.shape[2])
         x = torch.nn.functional.interpolate(latent.float(), size=thw, mode="trilinear", align_corners=True)
         gen = torch.Generator().manual_seed(seed + 1)
         sigma = zero_snr_sigmas()[rc.noise_value]
         x = x * sigma + torch.randn(x.shape, generator=gen) * (1 - sigma**2) ** 0.5
         # the run's activation buffers (CCL gathers) are freed at its end: made again on the next call
+        t_noise = time.time()
         with self.layout.ccl_manager.transient_ping_pong_buffers():
             seqs = [model.sequence(thw, t.shape[0]) for t in (text, null_text)]
             if rc.equal_layouts and seqs[0].rows.rows_per_shard != seqs[1].rows.rows_per_shard:
                 seqs[1] = model.sequence(thw, null_text.shape[0], text_slots(text.shape[0]))
+            t_seqs = time.time()
             text_rows = [model.prepare_text(s, t) for s, t in zip(seqs, (text, null_text))]
+            ttnn.synchronize_device(self.mesh_device)  # the setup's device work in its own time, not the first step's
+            t_end = time.time()
+            self.timings["refiner_setup_s"] = t_end - t_setup
+            logger.info(f"refiner setup {t_end - t_setup:.2f} s: upsample + noise {t_noise - t_setup:.2f}, sequences "
+                        f"{t_seqs - t_noise:.2f}, text rows {t_end - t_seqs:.2f}")  # fmt: skip
             self.run_info.update(refiner_tokens=[s.n for s in seqs], refiner_rows=[s.rows.padded_len for s in seqs],
                                  refiner_k_chunk=[s.k_chunk for s in seqs])  # fmt: skip
             logger.info(f"refiner: latent {tuple(x.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond)")
