@@ -1,0 +1,743 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Host-only unit tests for parameterized prefetcher topology and expert L1 output sizing.
+
+No device is opened: every test runs purely on the host in milliseconds.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+
+import ttnn
+from models.experimental.ops.quasar.gpt_oss.tt import prefetch
+from models.experimental.ops.quasar.gpt_oss.tt.experts import decode as experts_decode
+from models.experimental.ops.quasar.gpt_oss.tt.experts import prefill as experts_prefill
+from models.experimental.ops.quasar.gpt_oss.tt.experts.config import ProgramConfig as ExpertProgramConfig
+from models.experimental.ops.quasar.gpt_oss.tt.experts.weights import _pad_sharded_dim
+from models.experimental.ops.quasar.gpt_oss.tt.model_config import resolve_max_prefill_chunk_size
+from models.experimental.ops.quasar.gpt_oss.utils import quasar_dtype
+
+_MIB = 1 << 20
+_SATURN_L1_BYTES = 3 * _MIB  # 3,145,728 B per Saturn compute node
+
+
+def _fake_device(grid_x, grid_y, dram_x=2, l1_bank_size=_SATURN_L1_BYTES):
+    grid = SimpleNamespace(x=grid_x, y=grid_y)
+    dram = SimpleNamespace(x=dram_x, y=1)
+    return SimpleNamespace(
+        compute_with_storage_grid_size=lambda: grid,
+        dram_grid_size=lambda: dram,
+        l1_bank_size=l1_bank_size,
+    )
+
+
+def _fake_weight(shape, dtype, device):
+    return SimpleNamespace(
+        shape=shape,
+        padded_shape=shape,
+        dtype=dtype,
+        device=lambda: device,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Parameterized NUM_PREFETCH_NODES, receiver grids, and DRAM banks
+# ---------------------------------------------------------------------------
+
+
+def test_num_prefetch_nodes_defaults_and_env(monkeypatch, expect_error):
+    monkeypatch.delenv("GPT_OSS_PREFETCH_NODES", raising=False)
+    dev_8x4 = _fake_device(8, 4, dram_x=8)
+    assert prefetch.num_prefetch_nodes(dev_8x4) == 2
+
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "3")
+    assert prefetch.num_prefetch_nodes(dev_8x4) == 3
+
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "32")
+    assert prefetch.num_prefetch_nodes(dev_8x4) == 32
+
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "auto")
+    assert prefetch.num_prefetch_nodes(dev_8x4) == 32
+    assert prefetch.num_prefetch_nodes(_fake_device(1, 3, dram_x=8)) == 3
+
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "0")
+    with expect_error(ValueError, ">= 1"):
+        prefetch.num_prefetch_nodes(dev_8x4)
+
+
+@pytest.mark.parametrize(
+    "grid_xy, nodes, expected_grid",
+    [
+        ((3, 2), 2, (2, 1)),
+        ((1, 3), 2, (1, 2)),
+        ((1, 3), 3, (1, 3)),  # Saturn 1x3
+        ((3, 1), 3, (3, 1)),  # Saturn 3x1
+        ((3, 2), 3, (3, 1)),  # 3 nodes on 3x2 ttsim override
+        ((3, 2), 6, (3, 2)),  # full 3x2 grid
+        ((8, 4), 8, (8, 1)),  # 8-node row on full QSR ttsim
+        ((8, 4), 16, (8, 2)),  # 16-node on full QSR ttsim
+        ((8, 4), 32, (8, 4)),  # 32-node full QSR ttsim
+    ],
+)
+def test_receiver_grid_layouts(monkeypatch, grid_xy, nodes, expected_grid):
+    monkeypatch.delenv("TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE", raising=False)
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", str(nodes))
+    dev = _fake_device(*grid_xy, dram_x=8)
+    assert prefetch._receiver_grid(dev) == expected_grid
+    cores, grid = prefetch._receivers(dev)
+    assert grid == expected_grid
+    assert len(cores) == nodes
+    assert len(set(cores)) == nodes
+
+
+def test_receiver_grid_rejects_oversized_nodes(monkeypatch, expect_error):
+    monkeypatch.delenv("TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE", raising=False)
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "32")
+    with expect_error(RuntimeError, "no rectangle fits"):
+        prefetch._receiver_grid(_fake_device(3, 2, dram_x=2))
+
+
+@pytest.mark.parametrize(
+    "dram_x, nodes, expected_banks",
+    [
+        (1, 2, 1),
+        (2, 2, 2),  # baseline quasar_32_arch.yaml
+        (8, 2, 2),  # 8-bank 32 GiB ttsim (#67000) with 2 nodes
+        (2, 3, 1),  # Saturn 3-node on 2-bank descriptor stays uniform (3 % 1 == 0)
+        (8, 3, 3),  # Saturn 3-node on 8-bank descriptor uses 3 banks (1 recv/bank)
+        (3, 3, 3),  # 3-bank Saturn / 3 nodes
+        (12, 3, 3),  # QSR3.A2 12-bank with 3 nodes
+        (8, 8, 8),  # 8-bank 32 GiB ttsim with 8 nodes
+        (8, 16, 8),  # 8-bank 32 GiB ttsim with 16 nodes (2 recv/bank)
+        (8, 32, 8),  # 8-bank 32 GiB ttsim with 32 nodes (4 recv/bank)
+        (2, 32, 2),  # 2-bank descriptor with 32 nodes (16 recv/bank)
+    ],
+)
+def test_dram_banks_uniform_topology(monkeypatch, dram_x, nodes, expected_banks):
+    monkeypatch.delenv("GPT_OSS_PREFETCH_DRAM_BANKS", raising=False)
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", str(nodes))
+    dev = _fake_device(8, 4, dram_x=dram_x)
+    banks = prefetch._dram_banks(dev)
+    assert banks == expected_banks
+    assert nodes % banks == 0
+
+    receivers, _ = prefetch._receivers(dev)
+    mapping = prefetch._bank_to_receivers(receivers, banks)
+    assert len(mapping) == banks
+    # Every bank has the exact same receiver count, disjoint receivers, matching ROUND_ROBIN_1D.
+    expected_per_bank = nodes // banks
+    seen = {}
+    for bank, cores in mapping:
+        assert len(cores) == expected_per_bank
+        for slab, core in enumerate(cores):
+            global_idx = bank + slab * banks
+            assert core == receivers[global_idx]
+            assert core not in seen
+            seen[core] = global_idx
+    assert len(seen) == nodes
+
+
+def test_dram_banks_env_override_validation(monkeypatch, expect_error):
+    dev = _fake_device(8, 4, dram_x=8)
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "8")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_DRAM_BANKS", "4")
+    assert prefetch._dram_banks(dev) == 4
+
+    monkeypatch.setenv("GPT_OSS_PREFETCH_DRAM_BANKS", "3")
+    with expect_error(ValueError, "must divide"):
+        prefetch._dram_banks(dev)
+
+    monkeypatch.setenv("GPT_OSS_PREFETCH_DRAM_BANKS", "16")
+    with expect_error(ValueError, "out of range"):
+        prefetch._dram_banks(dev)
+
+
+def test_tile_bytes_includes_quasar_mx_formats():
+    assert prefetch._tile_bytes(ttnn.bfloat16) == 2048
+    assert prefetch._tile_bytes(ttnn.bfloat8_b) == 1088
+    assert prefetch._tile_bytes(ttnn.bfloat4_b) == 576
+    if hasattr(ttnn, "float32"):
+        assert prefetch._tile_bytes(ttnn.float32) == 4096
+    if hasattr(ttnn, "mxfp4"):
+        assert prefetch._tile_bytes(ttnn.mxfp4) == 544
+    if hasattr(ttnn, "mxfp8_e4m3"):
+        assert prefetch._tile_bytes(ttnn.mxfp8_e4m3) == 1056
+    if hasattr(ttnn, "mxint8"):
+        assert prefetch._tile_bytes(ttnn.mxint8) == 1056
+    if hasattr(ttnn, "mxint2"):
+        assert prefetch._tile_bytes(ttnn.mxint2) == 288
+
+
+def test_120b_projection_width_fits_saturn_3node_and_2node(monkeypatch):
+    """Verify GPT-OSS-120B projections under Saturn 1x3 (3 nodes) and 2-node topologies."""
+    dev_saturn = _fake_device(1, 3, dram_x=8)
+    dtype = getattr(ttnn, "mxfp4", ttnn.bfloat16)
+
+    # Saturn 3-node: experts (TP=1 N=2880 -> 90 tiles, TP=8 N=384 -> 12 tiles) and o_proj (2880) fit cleanly;
+    # wqkv (5120 -> 160 tiles) does not divide by 3 and falls back gracefully to DRAM.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "3")
+    assert prefetch._width_fits(_fake_weight((1, 128, 2880, 2880), dtype, dev_saturn))
+    assert prefetch._width_fits(_fake_weight((1, 128, 2880, 384), dtype, dev_saturn))
+    assert prefetch._width_fits(_fake_weight((4096, 2880), ttnn.bfloat16, dev_saturn))
+    assert not prefetch._width_fits(_fake_weight((2880, 5120), ttnn.bfloat16, dev_saturn))
+
+    # 2-node: 120B 128-expert router (N=128 -> 4 tiles) prefetches (unlike 20B's 32-expert router).
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "2")
+    assert prefetch._width_fits(_fake_weight((2880, 128), ttnn.bfloat16, dev_saturn))
+    assert not prefetch._width_fits(_fake_weight((2880, 32), ttnn.bfloat16, dev_saturn))
+
+
+# ---------------------------------------------------------------------------
+# Expert L1 output memory config and ring sizing under 3 MiB L1
+# ---------------------------------------------------------------------------
+
+
+def test_gate_up_output_memory_config_accounts_for_quasar_bf16(monkeypatch):
+    """Verify gate_up_output_memory_config uses actual tile bytes instead of hardcoded bfloat8_b (1088 B).
+
+    For 120B TP=8 (128 experts, width=384 -> 12 tiles, 1536 tiles total) on an 8-core 3 MiB L1 grid:
+    - Old hardcoded 1088 B: 4 * 1536 * 1088 / 8 = 835,584 B <= 1.5 MiB -> wrongly chose L1!
+    - Actual Quasar BF16 (2048 B): 4 * 1536 * 2048 / 8 = 1,572,864 B == 1.5 MiB (1536 KiB)
+      and on Saturn 1x3 (3 cores, 3 MiB L1): 4.19 MiB > 1.5 MiB -> DRAM.
+    """
+    dev_8core_3m = _fake_device(4, 2, dram_x=8, l1_bank_size=_SATURN_L1_BYTES)
+    dev_saturn_1x3 = _fake_device(1, 3, dram_x=8, l1_bank_size=_SATURN_L1_BYTES)
+
+    def _fake_device_info(dev):
+        return SimpleNamespace(l1_bank_size=dev.l1_bank_size)
+
+    monkeypatch.setattr(ttnn._ttnn.reports, "get_device_info", _fake_device_info)
+
+    # Non-Quasar (e.g. Blackhole) with bfloat8_b (1088 B): 128 experts x 384 on 8 cores fits in half of 3 MiB L1.
+    monkeypatch.setattr(experts_decode, "is_quasar", lambda: False)
+    assert (
+        experts_decode.gate_up_output_memory_config(128, 384, dev_8core_3m, dtype=ttnn.bfloat8_b)
+        == ttnn.L1_MEMORY_CONFIG
+    )
+
+    # Quasar promotes bfloat8_b -> bfloat16 (2048 B): 128 experts x 416 (13 tiles) on 8 cores exceeds 1.5 MiB -> DRAM.
+    monkeypatch.setattr(experts_decode, "is_quasar", lambda: True)
+    assert (
+        experts_decode.gate_up_output_memory_config(128, 416, dev_8core_3m, dtype=ttnn.bfloat8_b)
+        == ttnn.DRAM_MEMORY_CONFIG
+    )
+    # On Saturn 1x3 (3 MiB L1), both 120B TP=1 (2880) and TP=8 (384) must spill to DRAM.
+    assert (
+        experts_decode.gate_up_output_memory_config(128, 2880, dev_saturn_1x3, dtype=ttnn.bfloat8_b)
+        == ttnn.DRAM_MEMORY_CONFIG
+    )
+    assert (
+        experts_decode.gate_up_output_memory_config(128, 384, dev_saturn_1x3, dtype=ttnn.bfloat8_b)
+        == ttnn.DRAM_MEMORY_CONFIG
+    )
+
+    # Native 8-bit MXFP8 (1056 B/tile) on 8-core 3 MiB L1 fits 128 x 384 in L1 (811 KiB <= 1.5 MiB).
+    if hasattr(ttnn, "mxfp8_e4m3"):
+        assert (
+            experts_decode.gate_up_output_memory_config(128, 384, dev_8core_3m, dtype=ttnn.mxfp8_e4m3)
+            == ttnn.L1_MEMORY_CONFIG
+        )
+
+
+def test_saturn_mxfp4_ring_fits_3mib_l1(monkeypatch):
+    """Verify MXFP4 120B expert prefetch rings on 3 nodes fit well inside _RING_BUDGET and 3 MiB L1."""
+    if not hasattr(ttnn, "mxfp4"):
+        pytest.skip("ttnn.mxfp4 is not available in this build")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "3")
+    dev_saturn = _fake_device(1, 3, dram_x=8)
+    tp1_ring = prefetch._expert_ring_bytes(_fake_weight((1, 128, 2880, 2880), ttnn.mxfp4, dev_saturn))
+    tp8_ring = prefetch._expert_ring_bytes(_fake_weight((1, 128, 2880, 384), ttnn.mxfp4, dev_saturn))
+    assert tp1_ring == 2 * 2 * (90 // 3) * 544  # 65,280 B
+    assert tp8_ring == 2 * 2 * (12 // 3) * 544  # 8,704 B
+    assert tp1_ring < prefetch._RING_BUDGET
+    assert tp8_ring < prefetch._RING_BUDGET
+    assert _SATURN_L1_BYTES - tp1_ring > 2.5 * _MIB
+
+
+# ---------------------------------------------------------------------------
+# Opt-in Quasar MX dtype resolution & native NdShardSpec cache contracts
+# ---------------------------------------------------------------------------
+
+
+def test_quasar_dtype_resolution_defaults_and_opt_in(monkeypatch, expect_error):
+    for var in ("QSR_BFP8_DTYPE", "QSR_BFP4_DTYPE", "QSR_NATIVE_MXFP4", "BF8_AS_MXFP8P", "BF8_AS_MXFP8R"):
+        monkeypatch.delenv(var, raising=False)
+
+    # Default: preserve existing Quasar BF16 behavior and cache directory suffix.
+    assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat8_b) == ttnn.bfloat16
+    assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat4_b) == ttnn.bfloat16
+    assert quasar_dtype.quasar_cache_suffix() == "_quasar_bf16"
+
+    # Opt-in native MXFP4 experts (bfloat4_b -> mxfp4) while keeping bfloat8_b -> bf16.
+    if hasattr(ttnn, "mxfp4"):
+        monkeypatch.setenv("QSR_NATIVE_MXFP4", "1")
+        assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat4_b) == ttnn.mxfp4
+        assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat8_b) == ttnn.bfloat16
+        assert quasar_dtype.quasar_cache_suffix() == "_quasar_bfp8_bf16_bfp4_mxfp4"
+        assert quasar_dtype.is_mx_dtype(ttnn.mxfp4)
+
+    # Opt-in MXFP8P (e4m3) + MXFP4 combined.
+    if hasattr(ttnn, "mxfp8_e4m3") and hasattr(ttnn, "mxfp4"):
+        monkeypatch.setenv("BF8_AS_MXFP8P", "1")
+        assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat8_b) == ttnn.mxfp8_e4m3
+        assert quasar_dtype.quasar_cache_suffix() == "_quasar_bfp8_mxfp8p_bfp4_mxfp4"
+        # Activations and KV caches stay in bfloat16 even when MXFP8 weight flags are enabled,
+        # while explicit native MX dtypes pass through unchanged.
+        assert quasar_dtype.resolve_quasar_activation_dtype(ttnn.bfloat8_b) == ttnn.bfloat16
+        assert quasar_dtype.resolve_quasar_activation_dtype(ttnn.bfloat4_b) == ttnn.bfloat16
+        assert quasar_dtype.resolve_quasar_activation_dtype(ttnn.mxfp4) == ttnn.mxfp4
+
+    # Explicit QSR_BFP8_DTYPE overrides shorthand flags; invalid values raise ValueError.
+    if hasattr(ttnn, "mxfp8_e5m2"):
+        monkeypatch.setenv("QSR_BFP8_DTYPE", "mxfp8r")
+        assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat8_b) == ttnn.mxfp8_e5m2
+        assert quasar_dtype.quasar_cache_suffix() == "_quasar_bfp8_mxfp8r_bfp4_mxfp4"
+
+    monkeypatch.setenv("QSR_BFP4_DTYPE", "not_a_dtype")
+    with expect_error(ValueError, "not recognized"):
+        quasar_dtype.resolve_quasar_block_float_dtypes()
+
+
+def test_prefetch_cache_dir_suffix_and_native_load_memory_config(monkeypatch):
+    dev_1x1 = _fake_device(4, 2, dram_x=8)
+    dev_multi = SimpleNamespace(
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=4, y=2),
+        dram_grid_size=lambda: SimpleNamespace(x=8, y=1),
+        get_num_devices=lambda: 8,
+    )
+    monkeypatch.delenv("PREFETCH_WITH_SPARSE_MATMUL", raising=False)
+    monkeypatch.delenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", raising=False)
+    monkeypatch.delenv("GPT_OSS_PREFETCH_NODES", raising=False)
+    monkeypatch.delenv("GPT_OSS_PREFETCH_DRAM_BANKS", raising=False)
+
+    assert prefetch.cache_dir_suffix(dev_1x1) == ""
+    assert (
+        prefetch.weight_memory_config_for_load(dev_1x1, (1, 128, 2880, 384), ttnn.bfloat4_b, grouped=True)
+        == ttnn.DRAM_MEMORY_CONFIG
+    )
+
+    # Enable sparse + experimental prefetch on Saturn 3-node (uses 3 of 8 DRAM banks).
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "3")
+    assert prefetch.cache_dir_suffix(dev_1x1) == "_prefetch_sd_n3_b3"
+    assert prefetch.cache_dir_suffix(dev_multi) == ""
+
+    # Widths divisible by 3*32=96 receive an NdShardSpec MemoryConfig; non-divisible widths stay on DRAM.
+    captured = {}
+
+    def _fake_weight_mem_cfg(device, shape, *, grouped, nodes=None):
+        captured["last"] = (shape, grouped, nodes)
+        return SimpleNamespace(nd_shard_spec=("nd", shape, grouped, nodes))
+
+    monkeypatch.setattr(prefetch, "_weight_memory_config", _fake_weight_mem_cfg)
+
+    mem_exp = prefetch.weight_memory_config_for_load(dev_1x1, (1, 128, 2880, 384), ttnn.bfloat4_b, grouped=True)
+    assert mem_exp.nd_shard_spec == ("nd", (1, 128, 2880, 384), True, 3)
+
+    # wqkv N=5120 is not divisible by 96 -> stays on DRAM_MEMORY_CONFIG.
+    assert (
+        prefetch.weight_memory_config_for_load(dev_1x1, (1, 1, 2880, 5120), ttnn.bfloat8_b, grouped=False)
+        == ttnn.DRAM_MEMORY_CONFIG
+    )
+    # Multi-device meshes always stay on DRAM_MEMORY_CONFIG.
+    assert (
+        prefetch.weight_memory_config_for_load(dev_multi, (1, 128, 2880, 384), ttnn.bfloat4_b, grouped=True)
+        == ttnn.DRAM_MEMORY_CONFIG
+    )
+
+
+def test_tp8_mx_expert_intermediate_padding_preserves_swiglu():
+    """Zero-padding each TP=8 shard's intermediate dim (360 -> 384) preserves exact SwiGLU math."""
+    import torch
+
+    torch.manual_seed(0)
+    tp, raw_i, pad = 8, 360, 24
+    total_i = tp * raw_i  # 2880 (GPT-OSS-120B intermediate_size)
+    E, H = 2, 64
+
+    x = torch.randn(4, H)
+    gate = torch.randn(1, E, H, total_i)
+    up = torch.randn(1, E, H, total_i)
+    gate_b = torch.randn(1, E, total_i)
+    up_b = torch.randn(1, E, total_i)
+    down = torch.randn(1, E, total_i, H)
+
+    gate_p = _pad_sharded_dim(gate, dim=-1, num_shards=tp, pad_per_shard=pad)
+    up_p = _pad_sharded_dim(up, dim=-1, num_shards=tp, pad_per_shard=pad)
+    gate_bp = _pad_sharded_dim(gate_b, dim=-1, num_shards=tp, pad_per_shard=pad)
+    up_bp = _pad_sharded_dim(up_b, dim=-1, num_shards=tp, pad_per_shard=pad)
+    down_p = _pad_sharded_dim(down, dim=-2, num_shards=tp, pad_per_shard=pad)
+
+    assert gate_p.shape[-1] == tp * (raw_i + pad)
+    assert down_p.shape[-2] == tp * (raw_i + pad)
+    assert (raw_i + pad) % 32 == 0
+
+    # Per-shard forward across all 8 TP shards must match unpadded shard output exactly.
+    for r in range(tp):
+        g_raw = x @ gate[0, 0, :, r * raw_i : (r + 1) * raw_i] + gate_b[0, 0, r * raw_i : (r + 1) * raw_i]
+        u_raw = x @ up[0, 0, :, r * raw_i : (r + 1) * raw_i] + up_b[0, 0, r * raw_i : (r + 1) * raw_i]
+        ref = (g_raw * torch.sigmoid(1.702 * g_raw) * (u_raw + 1.0)) @ down[0, 0, r * raw_i : (r + 1) * raw_i, :]
+
+        p_i = raw_i + pad
+        g_pad = x @ gate_p[0, 0, :, r * p_i : (r + 1) * p_i] + gate_bp[0, 0, r * p_i : (r + 1) * p_i]
+        u_pad = x @ up_p[0, 0, :, r * p_i : (r + 1) * p_i] + up_bp[0, 0, r * p_i : (r + 1) * p_i]
+        got = (g_pad * torch.sigmoid(1.702 * g_pad) * (u_pad + 1.0)) @ down_p[0, 0, r * p_i : (r + 1) * p_i, :]
+        assert torch.allclose(got, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_align_mxfp4_input_preserves_output_dtype(monkeypatch):
+    """Casting BF16 input_a to MXFP4 preserves BF16 output dtype unless caller overrides it."""
+    mxfp4 = getattr(ttnn, "mxfp4", None)
+    if mxfp4 is None:
+        pytest.skip("ttnn.mxfp4 not available in this build")
+
+    cast_calls = []
+
+    def _fake_typecast(tensor, dtype):
+        cast_calls.append((tensor.dtype, dtype))
+        return SimpleNamespace(dtype=dtype)
+
+    monkeypatch.setattr(ttnn, "typecast", _fake_typecast)
+
+    bf16_a = SimpleNamespace(dtype=ttnn.bfloat16)
+    mx_w = SimpleNamespace(dtype=mxfp4)
+
+    # No explicit output dtype: original BF16 dtype is preserved.
+    kwargs = {}
+    aligned_a, cast_a = prefetch._align_mxfp4_input_a(bf16_a, mx_w, kwargs)
+    assert cast_a is True
+    assert aligned_a.dtype == mxfp4
+    assert kwargs["dtype"] == ttnn.bfloat16
+
+    # Explicit dtype override is honored.
+    explicit_kwargs = {"dtype": mxfp4}
+    _, cast_a = prefetch._align_mxfp4_input_a(bf16_a, mx_w, explicit_kwargs)
+    assert cast_a is True
+    assert explicit_kwargs["dtype"] == mxfp4
+
+    # Explicit optional_output_tensor is left untouched (dtype not injected).
+    opt_out_kwargs = {"optional_output_tensor": object()}
+    _, cast_a = prefetch._align_mxfp4_input_a(bf16_a, mx_w, opt_out_kwargs)
+    assert cast_a is True
+    assert "dtype" not in opt_out_kwargs
+
+
+def test_topk_router_keeps_interleaved_weight_when_fused_op_enabled(monkeypatch):
+    """When TopKRouter uses the fused topk_router_gpt op (128 experts, non-BH), self.weight must stay
+    DRAM-interleaved even with PREFETCH_WITH_EXPERIMENTAL_MATMUL=1."""
+    from models.experimental.ops.quasar.gpt_oss.tt.topk import TopKRouter
+
+    fake_dev = SimpleNamespace(
+        arch=lambda: "quasar",
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=4, y=2),
+        dram_grid_size=lambda: SimpleNamespace(x=8, y=1),
+        get_num_devices=lambda: 1,
+    )
+    fake_nd_mem = SimpleNamespace(nd_shard_spec=("nd", "router"))
+    as_tensor_mem_cfgs = []
+
+    def _fake_as_tensor(*args, **kwargs):
+        as_tensor_mem_cfgs.append(kwargs.get("memory_config"))
+        return SimpleNamespace(memory_config=lambda: kwargs.get("memory_config"), deallocate=lambda *a, **k: None)
+
+    monkeypatch.setattr(ttnn.device, "is_blackhole", lambda dev: False)
+    monkeypatch.setattr(ttnn, "as_tensor", _fake_as_tensor)
+    monkeypatch.setattr(ttnn, "init_device_compute_kernel_config", lambda *a, **k: None)
+    monkeypatch.setattr(prefetch, "weight_memory_config_for_load", lambda *a, **k: fake_nd_mem)
+    monkeypatch.setattr(prefetch, "prepare_dense_weight", lambda w: SimpleNamespace(prepared_from=w))
+
+    # 128 experts -> use_fused_op=True -> self.weight loads on DRAM_MEMORY_CONFIG, prefetched copy separate.
+    hf_128 = SimpleNamespace(num_experts_per_tok=4, num_local_experts=128, hidden_size=2880)
+    router_128 = TopKRouter(fake_dev, hf_128, state_dict=None)
+    assert router_128.use_fused_op is True
+    assert as_tensor_mem_cfgs[0] == ttnn.DRAM_MEMORY_CONFIG
+    assert router_128.weight.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+    assert router_128.prefetched_weight is not router_128.weight
+
+    # 32 experts -> use_fused_op=False -> loads directly into the prefetch NdShardSpec memory config.
+    as_tensor_mem_cfgs.clear()
+    hf_32 = SimpleNamespace(num_experts_per_tok=4, num_local_experts=32, hidden_size=2880)
+    router_32 = TopKRouter(fake_dev, hf_32, state_dict=None)
+    assert router_32.use_fused_op is False
+    assert as_tensor_mem_cfgs[0] is fake_nd_mem
+
+
+def test_prefill_chunk_and_routed_env_resolution(monkeypatch, expect_error):
+    for var in (
+        "GPT_OSS_MAX_PREFILL_CHUNK_SIZE",
+        "GPT_OSS_ROUTED_PREFILL",
+        "GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE",
+        "GPT_OSS_EXPERT_DOWN_SPLIT_SIZE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # Defaults: Quasar caps prefill chunks to 1024 and enables dynamic group-sparse MoE prefill.
+    assert resolve_max_prefill_chunk_size(quasar=True) == 1024
+    assert resolve_max_prefill_chunk_size(quasar=False) == 128 * 1024
+    assert experts_prefill.routed_prefill_enabled(quasar=True) is True
+    assert experts_prefill.routed_prefill_enabled(quasar=False) is False
+
+    cfg = ExpertProgramConfig(sequence_chunk_size=4096, base_down_split_size=1024)
+    assert experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=True) == 1024
+    assert experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=False) == 4096
+    assert experts_prefill.resolve_expert_down_split_size(cfg, seq_len=1024) == 1024
+
+    # Explicit overrides take precedence.
+    monkeypatch.setenv("GPT_OSS_MAX_PREFILL_CHUNK_SIZE", "256")
+    monkeypatch.setenv("GPT_OSS_ROUTED_PREFILL", "0")
+    monkeypatch.setenv("GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE", "128")
+    monkeypatch.setenv("GPT_OSS_EXPERT_DOWN_SPLIT_SIZE", "64")
+    assert resolve_max_prefill_chunk_size(quasar=True) == 256
+    assert experts_prefill.routed_prefill_enabled(quasar=True) is False
+    assert experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=True) == 128
+    assert experts_prefill.resolve_expert_down_split_size(cfg, seq_len=1024) == 64
+
+    # Non-multiple of 32 is rejected.
+    monkeypatch.setenv("GPT_OSS_MAX_PREFILL_CHUNK_SIZE", "50")
+    with expect_error(ValueError, "multiple of 32"):
+        resolve_max_prefill_chunk_size(quasar=True)
+
+    monkeypatch.setenv("GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE", "48")
+    with expect_error(ValueError, "multiple of 32"):
+        experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=True)
+
+    monkeypatch.setenv("GPT_OSS_EXPERT_DOWN_SPLIT_SIZE", "0")
+    with expect_error(ValueError, "multiple of 32"):
+        experts_prefill.resolve_expert_down_split_size(cfg, seq_len=1024)
+
+
+def test_saturn_prefill_37mib_intermediate_budget(monkeypatch):
+    """Verify resolved Quasar defaults for 1K attention + 120B TP=8 MoE prefill fit Saturn's 37 MiB L1+L3 budget."""
+    for var in ("GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE", "GPT_OSS_EXPERT_DOWN_SPLIT_SIZE"):
+        monkeypatch.delenv(var, raising=False)
+
+    saturn_l1_l3_budget = 37 * _MIB
+    bf16_tile_bytes = 2048
+    mxfp8_tile_bytes = 1056
+    cfg = ExpertProgramConfig(sequence_chunk_size=4096, base_down_split_size=1024)
+    prefill_chunk = resolve_max_prefill_chunk_size(quasar=True)
+    assert prefill_chunk == 1024
+
+    # GPT-OSS-120B TP=8 per-device dims: hidden=2880, intermediate=384 (360 padded to tile),
+    # local_qkv = (64 + 2*8) * 64 / 8 = 640, E=128 experts.
+    for tile_bytes in (bf16_tile_bytes, mxfp8_tile_bytes):
+        expert_chunk = experts_prefill.resolve_expert_prefill_chunk_size(
+            cfg,
+            quasar=True,
+            prefill_chunk_tokens=prefill_chunk,
+            num_experts=128,
+            intermediate_per_device=384,
+            hidden_size=2880,
+            activation_tile_bytes=tile_bytes,
+        )
+        down_split = experts_prefill.resolve_expert_down_split_size(
+            cfg,
+            expert_chunk,
+            quasar=True,
+            prefill_chunk_tokens=prefill_chunk,
+            num_experts=128,
+            intermediate_per_device=384,
+            hidden_size=2880,
+            activation_tile_bytes=tile_bytes,
+        )
+        assert expert_chunk % 32 == 0 and expert_chunk >= 32
+        assert down_split % 32 == 0 and down_split >= 32
+        budget = experts_prefill.estimate_prefill_peak_intermediate_bytes(
+            prefill_chunk_tokens=prefill_chunk,
+            expert_chunk_tokens=expert_chunk,
+            down_split_tokens=down_split,
+            num_experts=128,
+            intermediate_per_device=384,
+            hidden_size=2880,
+            local_qkv_dim=640,
+            activation_tile_bytes=tile_bytes,
+        )
+        assert budget["attention_bytes"] < 15 * _MIB
+        assert budget["peak_bytes"] <= saturn_l1_l3_budget
+        # Verify the down-routing stage (which explicitly counts the tile-padded [1, E, split, 32]
+        # routing buffer after down_input_split is freed) also stays within budget.
+        assert budget["moe_down_bytes"] <= saturn_l1_l3_budget
+
+    # Realistic lifetime accounting: with retained 1K outer input + residual + 3x gate buffers,
+    # 128-token BF16 chunks and 256-token MXFP8 chunks both exceed 37 MiB.
+    too_large_bf16 = experts_prefill.estimate_prefill_peak_intermediate_bytes(
+        prefill_chunk_tokens=1024,
+        expert_chunk_tokens=128,
+        down_split_tokens=32,
+        num_experts=128,
+        intermediate_per_device=384,
+        hidden_size=2880,
+        local_qkv_dim=640,
+        activation_tile_bytes=bf16_tile_bytes,
+    )
+    assert too_large_bf16["moe_gate_up_bytes"] > saturn_l1_l3_budget
+
+    too_large_mxfp8 = experts_prefill.estimate_prefill_peak_intermediate_bytes(
+        prefill_chunk_tokens=1024,
+        expert_chunk_tokens=256,
+        down_split_tokens=64,
+        num_experts=128,
+        intermediate_per_device=384,
+        hidden_size=2880,
+        local_qkv_dim=640,
+        activation_tile_bytes=mxfp8_tile_bytes,
+    )
+    assert too_large_mxfp8["moe_gate_up_bytes"] > saturn_l1_l3_budget
+
+    # Sanity check: legacy unchunked 4096-token MoE chunk overflows Saturn's 37 MiB envelope.
+    legacy_4k = experts_prefill.estimate_prefill_peak_intermediate_bytes(
+        prefill_chunk_tokens=4096,
+        expert_chunk_tokens=4096,
+        down_split_tokens=1024,
+        num_experts=128,
+        intermediate_per_device=384,
+        hidden_size=2880,
+        local_qkv_dim=640,
+        activation_tile_bytes=mxfp8_tile_bytes,
+    )
+    assert legacy_4k["peak_bytes"] > saturn_l1_l3_budget
+
+
+def test_generator_chunk_sizing_supports_1k_quasar_and_preserves_2k_default(expect_error):
+    """get_max_prefill_chunk_size and Generator.prefill_forward_single_user_text support 1K and
+    non-power-of-two chunk overrides via gcd(2048, max_chunk) while keeping the 2048 default."""
+    import torch
+
+    from models.experimental.ops.quasar.gpt_oss.tt.model_config import resolve_min_prefill_chunk_size
+    from models.ttt_compat.tt.common import get_max_prefill_chunk_size
+    from models.ttt_compat.tt.generator import Generator
+
+    # Default contract for other models still enforces 2048 alignment.
+    assert get_max_prefill_chunk_size(4096, 4096) == 4096
+    with expect_error(ValueError, "multiple of 2048"):
+        get_max_prefill_chunk_size(4096, 1024)
+
+    # Quasar GPT-OSS derives min_prefill_chunk_size = gcd(2048, max_prefill_chunk_size).
+    assert resolve_min_prefill_chunk_size(1024) == 1024
+    assert get_max_prefill_chunk_size(4096, 1024, min_chunk_size=1024) == 1024
+    assert get_max_prefill_chunk_size(128 * 1024, 1024, min_chunk_size=1024) == 1024
+    assert get_max_prefill_chunk_size(2048, 1024, min_chunk_size=1024) == 1024
+
+    # Non-power-of-two overrides (e.g. 1536, 3072) pick the largest valid divisor of padded 4096.
+    assert resolve_min_prefill_chunk_size(1536) == 512
+    assert get_max_prefill_chunk_size(4096, 1536, min_chunk_size=512) == 1024
+    assert resolve_min_prefill_chunk_size(3072) == 1024
+    assert get_max_prefill_chunk_size(4096, 3072, min_chunk_size=1024) == 2048
+    assert resolve_min_prefill_chunk_size(128 * 1024) == 2048
+
+    # Exercise Generator.prefill_forward_single_user_text end-to-end for a 4096-token prompt with 1K chunks.
+    seen_chunks = []
+
+    class _FakeModel:
+        def prepare_inputs_prefill(self, chunk_tokens, *, start_pos, page_table, chunk_page_table, **kwargs):
+            return (chunk_tokens, None, None, page_table, chunk_page_table, start_pos)
+
+        def ttnn_prefill_forward(self, chunk_tokens, *, chunk_start_idx, chunk_page_table, **kwargs):
+            seen_chunks.append((chunk_tokens.shape[1], chunk_start_idx, chunk_page_table.shape[1]))
+            return "logits"
+
+    gen = Generator.__new__(Generator)
+    gen.model = [_FakeModel()]
+    gen.model_args = [SimpleNamespace(max_prefill_chunk_size=1024, min_prefill_chunk_size=1024)]
+    gen._chunk_prefill_page_table = lambda pt, **kwargs: (pt, 64)
+    gen._chunk_prefill_get_last_token = lambda **kwargs: -1
+
+    tokens = torch.zeros(1, 4096, dtype=torch.int32)
+    page_table = torch.arange(64, dtype=torch.int32).unsqueeze(0)
+    out = gen.prefill_forward_single_user_text(
+        tokens,
+        page_table=page_table,
+        user_id=0,
+        last_token_idx=4095,
+        kv_cache=[SimpleNamespace()],
+    )
+    assert out == "logits"
+    assert seen_chunks == [(1024, 0, 16), (1024, 1024, 16), (1024, 2048, 16), (1024, 3072, 16)]
+
+
+def test_chunk_page_table_preserves_users_row_sharded_isolation(monkeypatch):
+    """Write tables keep -1 on padded tails & inactive rows; chunked SDPA read tables clamp <0 to 0."""
+    import torch
+
+    from models.experimental.ops.quasar.gpt_oss.tt.model import Model
+
+    def _fake_from_torch(tensor, **kwargs):
+        return SimpleNamespace(
+            tensor=tensor.clone(),
+            mapper=kwargs.get("mesh_mapper"),
+            deallocate=lambda *a, **k: None,
+        )
+
+    monkeypatch.setattr(ttnn, "from_torch", _fake_from_torch)
+    monkeypatch.setattr(ttnn, "ShardTensor2dMesh", lambda dev, dims, mesh_shape: ("shard2d", dims, mesh_shape))
+    monkeypatch.setattr(ttnn, "ReplicateTensorToMesh", lambda dev: ("replicate",))
+    monkeypatch.setattr(ttnn, "embedding", lambda toks, w, **kwargs: SimpleNamespace(shape=(1, 1, 64, 16)))
+
+    def _make_model(users_row_sharded):
+        m = Model.__new__(Model)
+        m.mesh_device = SimpleNamespace(shape=(4, 2))
+        m.users_row_sharded = users_row_sharded
+        m.args = SimpleNamespace(max_local_batch_size=8, max_batch_size=32, max_seq_len=256)
+        m._prefill_rope_slices = {}
+        cos = torch.zeros(1, 1, 256, 64)
+        sin = torch.zeros(1, 1, 256, 64)
+        m.rope_setup = SimpleNamespace(cos_matrix_prefill=cos, sin_matrix_prefill=sin)
+        m.embedding_weight = None
+        return m
+
+    tokens = torch.zeros(1, 64, dtype=torch.int32)
+    # Padded prompt tail: last entry is -1 (write sentinel).
+    full_pt = torch.tensor([[10, 11, 12, -1]], dtype=torch.int32)
+    chunk_pt = torch.tensor([[12, -1]], dtype=torch.int32)
+
+    # 1. Chunked users_row_sharded=True, global_user_id=17 -> target_row = 17 // 8 = 2.
+    #    - tt_chunk_page_table (cache fill): keeps -1 on padded tail AND on inactive rows 0, 1, 3.
+    #    - tt_page_table (SDPA read): clamps -1 -> 0 on padded tail AND uses 0 on inactive rows.
+    m_sharded = _make_model(users_row_sharded=True)
+    _, _, _, tt_pt, tt_cpt, _ = m_sharded.prepare_inputs_prefill(
+        tokens,
+        start_pos=64,
+        page_table=full_pt,
+        chunk_page_table=chunk_pt,
+        global_user_id=17,
+    )
+    assert tt_pt.mapper == ("shard2d", (0, None), (4, 2))
+    assert tt_cpt.mapper == ("shard2d", (0, None), (4, 2))
+    assert tt_cpt.tensor.shape == (4, 2)
+    assert torch.equal(tt_cpt.tensor[2], chunk_pt[0])
+    for inactive_row in (0, 1, 3):
+        assert torch.all(tt_cpt.tensor[inactive_row] == -1)
+    assert torch.all(tt_pt.tensor >= 0)
+    assert torch.equal(tt_pt.tensor[2], torch.tensor([10, 11, 12, 0], dtype=torch.int32))
+    for inactive_row in (0, 1, 3):
+        assert torch.all(tt_pt.tensor[inactive_row] == 0)
+
+    # 2. Chunked users_row_sharded=False -> chunk_page_table preserves -1, page_table clamps -1 -> 0.
+    m_rep = _make_model(users_row_sharded=False)
+    _, _, _, tt_pt_r, tt_cpt_r, _ = m_rep.prepare_inputs_prefill(
+        tokens,
+        start_pos=64,
+        page_table=full_pt,
+        chunk_page_table=chunk_pt,
+    )
+    assert tt_pt_r.mapper == ("replicate",)
+    assert tt_cpt_r.mapper == ("replicate",)
+    assert torch.equal(tt_cpt_r.tensor, chunk_pt)
+    assert torch.equal(tt_pt_r.tensor, torch.tensor([[10, 11, 12, 0]], dtype=torch.int32))
+
+    # 3. Unchunked users_row_sharded=True (chunk_page_table=None) -> page_table is used for cache fill
+    #    and therefore preserves -1 on padded tail and inactive rows.
+    _, _, _, tt_pt_u, tt_cpt_u, _ = m_sharded.prepare_inputs_prefill(
+        tokens,
+        start_pos=0,
+        page_table=full_pt,
+        chunk_page_table=None,
+        global_user_id=17,
+    )
+    assert tt_cpt_u is None
+    assert torch.equal(tt_pt_u.tensor[2], full_pt[0])
+    for inactive_row in (0, 1, 3):
+        assert torch.all(tt_pt_u.tensor[inactive_row] == -1)
