@@ -14,6 +14,7 @@ from helpers.golden_generators import (
 from helpers.llk_params import (
     DestAccumulation,
     DestSync,
+    L1Accumulation,
     MathFidelity,
     PackerReluType,
 )
@@ -41,7 +42,13 @@ from test_pack import test_pack as run_pack
 
 
 def pack_api_config(
-    api_arm, input_dimensions, dest_sync, api_opts=None, is_perf=False, run_types=None
+    api_arm,
+    input_dimensions,
+    dest_sync,
+    api_opts=None,
+    is_perf=False,
+    run_types=None,
+    l1_acc=False,
 ):
     """test_pack's stimuli and golden on pack_api_test.cpp: the compute API's pack_block (pack_api_shim.h), compiled as
     production compiles it."""
@@ -70,6 +77,9 @@ def pack_api_config(
         kwargs["runtimes"] = runtimes
         kwargs["compile_time_formats"] = True
         kwargs["kernel_flags"] = ["-flto=1", "-flto-partition=one"]
+        if l1_acc:
+            # also the harness's knowledge (bit exact repeats), and pack_api_test.cpp's switch to zero the result and accumulate
+            kwargs["l1_acc"] = L1Accumulation.Yes
         return create_test_or_perf_config(
             is_perf=is_perf,
             run_types=run_types or [],
@@ -294,4 +304,106 @@ def test_pack_api_w_far(dest_sync, block_tiles):
         0,
         block_tiles=block_tiles,
         make_config=pack_api_config("W", dims, dest_sync),
+    )
+
+
+# The datacopy cells (families whose form tables reach B and W): one output format per row of the datacopy tables (Float16_b, Bfp8_b,
+# Bfp4_b and Bfp2_b, Float32, the A exponent Bfp4 and Bfp2, the other 4 byte datums as Tf32, the other plain formats as Float16 and
+# UInt16), the LoFi Float16_b blocks the bmm kernels pack, with and without the matmul context mark (PACK_API_SHIM_MATMUL),
+# 16 bit DEST, both syncs, the form tables.
+DC_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp8_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp4_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp2_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float16, DataFormat.Bfp4),
+    InputOutputFormat(DataFormat.Float16, DataFormat.Bfp2),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Tf32),
+    InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
+    InputOutputFormat(DataFormat.UInt16, DataFormat.UInt16),
+]
+
+
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    formats=DC_FORMATS,
+    dest_sync=[DestSync.Half, DestSync.Full],
+    block_tiles=[2, 4, 8],
+    api_arm=["0"],
+    api_matmul=[False, True],
+)
+def test_pack_api_dc_cells(formats, dest_sync, block_tiles, api_arm, api_matmul):
+    dims = [128, 128]  # 16 tiles
+    run_pack(
+        formats,
+        DestAccumulation.No,
+        dims,
+        PackerReluType.NoRelu,
+        dest_sync,
+        0,
+        block_tiles=block_tiles,
+        make_config=pack_api_config(
+            api_arm, dims, dest_sync, api_opts=dict(api_matmul=api_matmul)
+        ),
+    )
+
+
+# The same datacopy cells for a kernel with an FP32 DEST and a 4 byte output CB that does not unpack to DEST (Float16_b input); the
+# Float32 input unpacks to DEST and takes the 32 bit input tables.
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Tf32),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    ],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    block_tiles=[2, 4, 8],
+    api_arm=["0"],
+)
+def test_pack_api_dc_cells_fp32_dest(formats, dest_sync, block_tiles, api_arm):
+    dims = [128, 128]  # 16 tiles
+    run_pack(
+        formats,
+        DestAccumulation.Yes,
+        dims,
+        PackerReluType.NoRelu,
+        dest_sync,
+        0,
+        block_tiles=block_tiles,
+        make_config=pack_api_config(api_arm, dims, dest_sync),
+    )
+
+
+# The W forms with packer L1 accumulation through the production path: the result tiles start at zero (pack_api_test.cpp) and
+# every pack adds onto them, so the golden is the plain pack. Half sync with L1 accumulation takes the per tile form by design.
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    ],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    block_tiles=[2, 4],
+    api_arm=["0", "W"],
+)
+def test_pack_api_l1_acc(formats, dest_sync, block_tiles, api_arm):
+    dims = [128, 64]
+    run_pack(
+        formats,
+        (
+            DestAccumulation.Yes
+            if formats.input_format == DataFormat.Float32
+            else DestAccumulation.No
+        ),
+        dims,
+        PackerReluType.NoRelu,
+        dest_sync,
+        0,
+        block_tiles=block_tiles,
+        make_config=pack_api_config(api_arm, dims, dest_sync, l1_acc=True),
     )
