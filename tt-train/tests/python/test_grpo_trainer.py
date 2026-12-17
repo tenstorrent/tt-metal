@@ -3111,9 +3111,7 @@ def _first_block_grads_after_one_step(
 
 
 @pytest.mark.requires_device
-@pytest.mark.parametrize(
-    "loss_type", ["grpo", pytest.param("dr_grpo", marks=[pytest.mark.slow, pytest.mark.timeout(900)])]
-)
+@pytest.mark.parametrize("loss_type", ["grpo", pytest.param("dr_grpo", marks=pytest.mark.timeout(900))])
 @pytest.mark.parametrize("parallelism", ["enable_ddp", "enable_fsdp"])
 def test_grpo_gradients_match_across_device_counts(fresh_device_mesh, parallelism, loss_type):
     """Gradients don't depend on the device count.

@@ -226,8 +226,8 @@ class GRPOConfig:
     epsilon: float
     # Number of completions resident on a single device within one micro-batch.
     # The across-mesh micro-batch size is per_device_train_batch_size *
-    # num_devices, and the per micro-batch prompt count is derived from it (see
-    # GRPOTrainer.train).
+    # num_devices. The generation batch must hold whole prompt groups; a group
+    # can span micro-batches (see GRPOTrainer._prompt_batches).
     per_device_train_batch_size: int
     num_iterations: int
     # Number of micro-batches per generation (effective) batch and per optimizer

@@ -5,7 +5,8 @@
 #     --config ${TT_METAL_RUNTIME_ROOT}/tt-train/configs/training_configs/grpo_boolq_qwen3_32b_fsdp.yaml
 #
 # Lazy parameter init (default on Qwen3 FSDP) shards each param on load; eager full-replication would OOM.
-# per_device_train_batch_size * num_devices (8*32=256) must be divisible by num_generations (8).
+# per_device_train_batch_size * num_devices * gradient_accumulation_steps (8*32*1=256) must be divisible by
+# num_generations (8): the generation batch holds whole prompt groups.
 # model_config is omitted: the architecture is streamed from --model_source.
 
 training_config:

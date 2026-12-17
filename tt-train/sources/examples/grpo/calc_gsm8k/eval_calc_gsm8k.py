@@ -29,6 +29,8 @@ from ttml.trainers.grpo_trainer.remote_rollout.ttt_eval import (
 
 from calc_gsm8k_utils import calculator, float_gold, load_calc_gsm8k, load_gsm_hard
 
+# Each turn has its own <think> tags, so "tags exactly once" fails on a sample with a tool call.
+CALC_CRITERIA = [c for c in CRITERIA if c[0] != "tags exactly once"]
 DATASETS = {"calc-gsm8k": lambda: load_calc_gsm8k("test"), "gsm-hard": load_gsm_hard}
 
 
@@ -78,11 +80,11 @@ def main() -> None:
             texts = [[tokenizer.decode(s, skip_special_tokens=False) for s in q] for q in completions]
             hits = [
                 [[criterion(score_sample(t, gold)) for t in samples] for samples, gold in zip(texts, golds)]
-                for _, criterion in CRITERIA
+                for _, criterion in CALC_CRITERIA
             ]
             table.append((display, hits))
         print(f"\n=== {name}: {len(rows)} questions x {args.n_samples} samples")
-        print_tables(table, ks, args.temperature)
+        print_tables(table, ks, args.temperature, CALC_CRITERIA)
 
 
 if __name__ == "__main__":

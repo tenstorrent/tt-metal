@@ -403,7 +403,7 @@ from ttml.trainers import GRPOConfig
 | `rollout_backend` | `str` | — | *(no direct equivalent)* | Which sampler generates and where it runs: `"ttml_in_process_sync"`, `"ttt_remote_sync"` or `"ttt_remote_async"`; see [Rollout modes](#rollout-modes). Required in `grpo_config`. |
 | `max_staleness` | `int \| None` | `None` (`weight_sync_every`) | *(no direct equivalent)* | `ttt_remote_async` only: drop a batch generated with weights more than this many optimizer steps older than the policy. Must be >= `weight_sync_every - num_iterations`. |
 | `weight_sync_every` | `int` | `1` | *(no direct equivalent)* | `ttt_remote_sync` and `ttt_remote_async`: push the policy weights to the rollout rank at a generation-batch boundary once *N* optimizer steps have passed since the last push. On `ttt_remote_async`, must be a multiple of `num_iterations`. |
-| `remote_rollout` | `RemoteRolloutConfig \| None` | `None` | *(no direct equivalent)* | Rollout rank settings, required for `ttt_remote_sync` and `ttt_remote_async`. `get_grpo_config` reads it from the top-level `remote_rollout_config` YAML section: `mesh_shape`, `max_batch_size` (per tt-transformers model), `max_seq_len`, and optional `top_k` (default 32), `top_p` (default 1.0), `rollout_queue_capacity` (`ttt_remote_async` only, default 2). |
+| `remote_rollout` | `RemoteRolloutConfig \| None` | `None` | *(no direct equivalent)* | Rollout rank settings, required for `ttt_remote_sync` and `ttt_remote_async`. `get_grpo_config` reads it from the top-level `remote_rollout_config` YAML section: `mesh_shape`, `max_batch_size` (per tt-transformers model), `max_seq_len`, and optional `top_k` (default 32), `top_p` (default 1.0), `rollout_queue_capacity` (`ttt_remote_async` only, default 2), `seed` (rollout sampling seed, default `training_config.seed`). |
 | `precision` | `dict \| None` | `None` | *(no direct equivalent)* | The precision block (`master_dtype`, `reduce_dtype`), applied once right after the model is built (see [Precision](#precision)). `get_grpo_config` reads it from `training_config.precision`, not from `grpo_config`. `None` means no block. |
 | `multi_turn` | `MultiTurnConfig \| None` | `None` | `max_tool_calling_iterations` (`max_turns` = that value + 1) | Multi-turn tool-calling rollouts, `ttt_remote_sync` and `ttt_remote_async` only; needs `GRPOTrainer(tools=...)`. See [Multi-turn tool calling](#multi-turn-tool-calling). |
 | `output_dir` | `str` | — | `output_dir` | Directory for logs, metrics CSV, and checkpoints. `get_grpo_config` takes it from the YAML; without it, `<TT_METAL_RUNTIME_ROOT>/generated/tt-train/grpo_run/<UTC time>`. |
@@ -540,7 +540,7 @@ messages gets the chat template, with the tool schemas in the system prompt. The
 2. The turn calls tools only if it ends with `<|im_end|>` and has complete `<tool_call>{...}</tool_call>` pairs after
    `</think>`. Bad JSON, an unknown tool or a tool exception gives `Error: invalid tool call (...)` as the response.
 3. Append one user turn with all tool responses, then open the next assistant turn. The sampler keeps the KV cache
-   and prefills only the appended tokens.
+   and prefills from the last cached token (the generator floors this position to a multiple of 64).
 4. A row stops when its turn has no tool call, when the tool responses do not fit `max_completion_length`, or after
    `max_turns` turns.
 

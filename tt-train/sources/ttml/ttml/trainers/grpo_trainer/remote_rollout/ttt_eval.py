@@ -107,11 +107,13 @@ def parse_models(entries: Sequence[str]) -> List[Tuple[str, str]]:
     return [tuple(s.strip() for s in e.split("=", 1)) if "=" in e else (e, e) for e in entries]
 
 
-def print_tables(rows: List[Tuple[str, List[List[List[bool]]]]], ks: Sequence[int], temperature: float) -> None:
+def print_tables(
+    rows: List[Tuple[str, List[List[List[bool]]]]], ks: Sequence[int], temperature: float, criteria=CRITERIA
+) -> None:
     """``rows[i] = (display, hits)`` with ``hits[criterion][question][sample]``."""
     header = "".join(f"{'pass@' + str(k):>9}" for k in ks)
     width = max((len(r[0]) for r in rows), default=10) + 2
-    for crit_i, (crit_name, _) in enumerate(CRITERIA):
+    for crit_i, (crit_name, _) in enumerate(criteria):
         print(f"\n{crit_name} (T={temperature}, top-k {TOP_K})")
         print(f"  {'checkpoint':<{width}}" + header)
         for display, hits in rows:

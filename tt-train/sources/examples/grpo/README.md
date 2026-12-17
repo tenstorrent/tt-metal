@@ -162,7 +162,7 @@ python3 ../convert_ttml_ckpt_to_hf.py <run dir>/checkpoints/grpo_step_300 <out d
 python3 eval_calc_gsm8k.py --models Qwen/Qwen3-1.7B-Base=base ichovpanTT/qwen3-1.7b-calc-gsm8k-sft40=sft <out dir>=grpo300
 ```
 
-Reference pass@1 of the same recipe on a GPU (TRL, LoRA r=32, Dr. GRPO loss), 1,319 questions x 16 samples:
+Reference pass@1 of a similar recipe on a GPU (TRL, LoRA r=32 and lr 2e-5, Dr. GRPO loss), 1,319 questions x 16 samples:
 
 | Model | Calc-gsm8k test | gsm-hard |
 |---|---|---|

@@ -111,7 +111,7 @@ def generate_tool_turns(
     max_completion_length: int,
 ) -> Tuple[List[List[int]], List[List[float]], List[List[float]]]:
     """Up to max_turns assistant turns per prompt. After each turn, run its tool calls and append the tool responses;
-    the sampler prefills only the appended tokens. Returns (completions, logprobs, loss_masks); tool-response tokens
+    the sampler prefills from the last cached token. Returns (completions, logprobs, loss_masks); tool-response tokens
     have log-prob 0.0 and loss mask 0.0. A row ends when its turn has no tool call, when a turn reaches its token
     limit, or when the tool responses do not fit max_completion_length."""
     completions, logprobs = sampler.generate_and_get_log_probs(prompts, [max_completion_length] * len(prompts))
