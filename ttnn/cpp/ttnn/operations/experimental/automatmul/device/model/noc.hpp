@@ -124,13 +124,17 @@ inline double fence_cyc(int nbanks) {
 }
 // KRN7 (DESIGN.md 2.41 "fence-early, priced"): fence-early's early round (amm_ow_fence.h issue() before the writer's
 // wait for its last subblock / tile: one 64 B read per bank written so far, then the wait for the command buffer to take
-// the last read and the read VC's restore). STAMPED MEASUREMENTS, not derived (like DOOR_LAT_CYC): the round is not
-// C_ISS_FLOOR per read; its fixed part is not yet decomposed into counted pieces (the RISC's NoC register writes behind
-// the writer's posted 2 KB writes in the NIU are the candidate, unmeasured). FE_ROUND_CYC: one round of one read,
-// device-profiler zone F_ISS less the zone's own 38 cycles (O_WBAR / F_FLUSH around non-waiting statements): BANDS
-// l70_wo in place, exabox 288194 / 288345, 152 / 150 -> 114 (QB2 p01t01 die 0, AICLK 1.35 GHz). FE_READ_CYC: each
-// further read in the round: 1D sub84_m32 prep (a two-read early round), exabox 288412, 197 - 38 = 159 -> 45.
-inline constexpr double FE_ROUND_CYC = 114.0, FE_READ_CYC = 45.0;
+// the last read and the read VC's restore). Class K (our code's cost; DESIGN.md 2.47 FIT-1). FE_ROUND_CYC: one round of
+// one read, STAMPED: device-profiler zone F_ISS less the zone's own 38 cycles: BANDS l70_wo in place, exabox 288194 /
+// 288345, 152 / 150 -> 114 (QB2 p01t01 die 0, AICLK 1.35 GHz); 1D sub84_m32 prep's one-read round 116 (288412). Its
+// part above one read (~80) is a once-per-program code path's cost on both RISCs and in finish() as well (flush-first's
+// one read: 107): not the posted writes ahead (refuted by the same stamps: finish() reads after a satisfied flush and
+// costs the same); the candidate is the cold instruction fetch (Blackhole: prefetcher off, cache invalidated at
+// launch, 16 B lines at >= 8 cycles from L1), to be counted from the kernel's disassembly. FE_READ_CYC: each further
+// read of a round. Derived: = C_ISS_FLOOR, the poll floor of a warm loop iteration (one CMD_CTRL poll + the register
+// writes); the stamps give 85 + 29 per read over 1 / 2 / 4-read rounds (116 / 147 / 202, 288412). It replaces the 45
+// read off one two-read early round against the BANDS round.
+inline constexpr double FE_ROUND_CYC = 114.0, FE_READ_CYC = C_ISS_FLOOR;
 inline double fence_early_round_cyc(int nbanks) {
     return nbanks <= 0 ? 0.0 : FE_ROUND_CYC + double(nbanks - 1) * FE_READ_CYC;
 }
