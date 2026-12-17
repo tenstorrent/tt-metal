@@ -23,6 +23,7 @@ ap.add_argument("--hidden", type=int, default=512)
 ap.add_argument("--gs", type=int, default=16)
 ap.add_argument("--cores", type=int, default=None)
 ap.add_argument("--rows", type=int, default=8, help="D-759: block rows per lane R (8 = B 4, 4 = B 8, 2 = B 16)")
+ap.add_argument("--tiles", type=int, default=1, help="D-796: 32-row tiles of x (2 = 64 rows)")
 ap.add_argument(
     "--mutant",
     default="",
@@ -43,16 +44,16 @@ if a.mutant == "rows8":
     op.kernel_rows = 8
 bad, rows = [], []
 for case in range(3):
-    x = (torch.randn(32, H, generator=g) * (1 + case)).to(torch.bfloat16)
-    D = torch.randn(32, 4 * G, generator=g) * 0.7
+    x = (torch.randn(32 * a.tiles, H, generator=g) * (1 + case)).to(torch.bfloat16)
+    D = torch.randn(32 * a.tiles, 4 * G, generator=g) * 0.7
     for m in (0, 1):
         got = ttnn.to_torch(
             op.apply(
-                up(x.reshape(1, 1, 32, H), ttnn.bfloat16, ttnn.TILE_LAYOUT),
-                up(D.reshape(1, 1, 32, 4 * G), ttnn.float32, ttnn.TILE_LAYOUT),
+                up(x.reshape(1, 1, 32 * a.tiles, H), ttnn.bfloat16, ttnn.TILE_LAYOUT),
+                up(D.reshape(1, 1, 32 * a.tiles, 4 * G), ttnn.float32, ttnn.TILE_LAYOUT),
                 m,
             )
-        ).reshape(32, H)
+        ).reshape(32 * a.tiles, H)
         ref = reference_apply(x, D, base, m, GS, rows=a.rows)
         exact = bool(torch.equal(got, ref))
         err = float((got.float() - ref.float()).abs().max())

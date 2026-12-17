@@ -27,12 +27,12 @@ CBS = dict(cb_x=0, cb_xs=1, cb_e0=2, cb_e1=3, cb_b0=4, cb_b1=5, cb_scr=6, cb_out
 
 
 def reference_apply(x, D, base, m: int, gs: int, rows: int = LANE_ROWS) -> torch.Tensor:
-    """x [32, H] bf16, D [32, 4G] fp32 (columns (pre/post, tap, group)), base [4, H] bf16 -> out [32, H] bf16 (fp32 math in the kernel's order, RNE to bf16)."""
+    """x [32 or 64, H] bf16, D [rows, 4G] fp32 (columns (pre/post, tap, group)), base [4, H] bf16 -> out [rows, H] bf16 (fp32 math in the kernel's order, RNE to bf16)."""
     xf = x.float().numpy()
     H = xf.shape[1]
     G = H // gs
     xs = np.zeros_like(xf)
-    for r in range(32):
+    for r in range(xf.shape[0]):
         if r % rows:
             xs[r] = xf[r - 1]
     Df, bf = D.float().numpy(), base.float().numpy()
@@ -66,8 +66,8 @@ class DynConv:
             raise ValueError(f"dyn_conv: rows per lane {rows} must be a power of two <= 32")
         self.cores, self.R = cores, rows  # (R = 8: B 4, 4: B 8, 2: B 16, D-759)
 
-    def _build(self, x, D, out, m):
-        work = fp.split_work(self.tiles, self.dev, cores=self.cores)
+    def _build(self, x, D, out, m, nt=1):
+        work = fp.split_work(nt * self.tiles, self.dev, cores=self.cores)
         grid = fp.core_rectangle(work, self.dev)
         cbs = [
             fp.cb_descriptor(CBS["cb_x"], BF16, 2048, 1, grid),
@@ -79,7 +79,7 @@ class DynConv:
             fp.cb_descriptor(CBS["cb_scr"], BF16, 2 * 4096 + 2 * 64 + 64, 1, grid),
             fp.cb_descriptor(CBS["cb_out"], BF16, 2048, 1, grid),
         ]
-        named = dict(CBS, gs=self.gs, groups=self.G, lane_rows=getattr(self, "kernel_rows", self.R))
+        named = dict(CBS, gs=self.gs, groups=self.G, tiles=self.tiles, lane_rows=getattr(self, "kernel_rows", self.R))
         reader = fp.reader_kernel(
             fp.kernel_source(NAME, "reader.cpp"),
             grid,
@@ -109,10 +109,15 @@ class DynConv:
         return fp.program_descriptor([reader, writer, compute], cbs=cbs)
 
     def apply(self, x, D, m: int):
-        _check("x", x, BF16, ttnn.TILE_LAYOUT, (1, 1, 32, self.H))
-        _check("D", D, FP32, ttnn.TILE_LAYOUT, (1, 1, 32, 4 * self.G))
+        nt = (
+            int(x.shape[2]) // 32
+        )  # D-796: 64 rows (B 8 x 8) = 2 tile rows, each its own units (a lane block of R | 32 rows never crosses a tile row)
+        if nt not in (1, 2):
+            raise ValueError(f"dyn_conv: x rows must be 32 or 64, got {tuple(x.shape)}")
+        _check("x", x, BF16, ttnn.TILE_LAYOUT, (1, 1, 32 * nt, self.H))
+        _check("D", D, FP32, ttnn.TILE_LAYOUT, (1, 1, 32 * nt, 4 * self.G))
         if m not in (0, 1):
             raise ValueError("dyn_conv: m is 0 (pre conv) or 1 (post conv)")
-        out = fp.allocate((1, 1, 32, self.H), BF16, ttnn.TILE_LAYOUT, self.dev)
-        fp.run_program([x, D, self.base, out], self._build(x, D, out, m))
+        out = fp.allocate((1, 1, 32 * nt, self.H), BF16, ttnn.TILE_LAYOUT, self.dev)
+        fp.run_program([x, D, self.base, out], self._build(x, D, out, m, nt))
         return out

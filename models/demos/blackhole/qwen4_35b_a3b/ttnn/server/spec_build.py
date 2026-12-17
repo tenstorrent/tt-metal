@@ -72,18 +72,25 @@ def kernel_blockers(B: int, K: int) -> list[str]:
     try:
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import draft_walk
 
-        if B * K > draft_walk.OUT_WORDS:
+        if (
+            B * K > 2 * draft_walk.OUT_WORDS
+        ):  # the op's 64-word output row (D-796 K-E: B 8 K 7 = 56 fits; B 16 K 7 does not)
             out.append(
-                f"drafter walk op (K-E): B*K = {B * K} > OUT_WORDS {draft_walk.OUT_WORDS} (one core, one 32-word output)"
+                f"drafter walk op (K-E): B*K = {B * K} > {2 * draft_walk.OUT_WORDS} words (one core, one output page)"
             )
     except ImportError:
         out.append("drafter walk op: not importable here, check fused/draft_walk.OUT_WORDS by hand")
     out.append(
         "row ops that take one 32-row tile (K-H wt/qwen4_k7_rows): gr_read / gr_write / hc_program, moe_front, greedy_tail, verdict_advance, wide_ple_batch ROWS, QSA lane tiles"
     )
-    out.append(
-        "drafter device ops at n = B*R rows (K-E): draft_ring (B*lane_rows <= 32 guard), dyn_conv, head_shuffle, top-k / R2 at 64 rows"
-    )
+    if B * (K + 1) > 64:
+        out.append(
+            "drafter device ops at n = B*R > 64 rows (K-E): draft_ring / head_shuffle / dyn_conv are two-tile ops (D-796); 128 rows needs 4"
+        )
+    else:
+        out.append(
+            "drafter at 64 rows (K-E, done in ttsim, chip cell pending): the words consumers (verify-side words_dev / verdict_advance read [1,1,1,32]; K-H), explicit matmul / norm program configs are 32-row only (stock path at 64: slower, D <= 7.5 ms unproven)"
+        )
     out.append("MoE at 64 rows (K-M): RG-32 per tile or weight-reuse path")
     return out
 

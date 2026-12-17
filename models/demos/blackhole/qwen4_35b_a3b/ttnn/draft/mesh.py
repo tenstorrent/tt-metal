@@ -36,6 +36,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import (
     run_lockstep,
     sum_parts,
 )
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_walk import out_words
 
 U32 = ttnn.uint32
 
@@ -172,7 +173,7 @@ class MeshDrafter(LockstepDrafter):
             if (
                 trace
             ):  # D-738: the words (trace B's result) are persistent too: allocated HERE, before any capture of the model's traces or ours
-                self.words[k] = r0.place.put(torch.zeros(1, 1, 1, 32, dtype=torch.int32), U32, RM)
+                self.words[k] = r0.place.put(torch.zeros(1, 1, 1, out_words(B, k), dtype=torch.int32), U32, RM)
                 z16 = torch.zeros(1, 1, n, cfg.topk, dtype=torch.int32)
                 self.tkv[k] = [r.up(z16.to(torch.bfloat16)) for r in ranks]
                 self.tki[k] = [r.place.put(z16, ttnn.uint16, TILE) for r in ranks]

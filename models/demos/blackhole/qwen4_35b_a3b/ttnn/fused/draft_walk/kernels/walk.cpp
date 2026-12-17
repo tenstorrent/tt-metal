@@ -35,11 +35,14 @@
 #ifndef DW_MUTANT
 #define DW_MUTANT 0
 #endif
+#ifndef DW_OUT_WORDS  // D-796: 64 when B * K > 32 (one page of 64 words); 32 = the shipped kernel
+#define DW_OUT_WORDS 32
+#endif
 
 namespace {
 constexpr uint32_t cb_scratch = 0;
 constexpr uint32_t l1_align = 64;
-constexpr uint32_t topk = 16, page_bytes = topk * 4, out_words = 32;
+constexpr uint32_t topk = 16, page_bytes = topk * 4, out_words = DW_OUT_WORDS;
 
 // order-preserving integer key of an fp32 bit pattern (unsigned compare == float compare); -0.0 and +0.0 map to the
 // same key
@@ -57,7 +60,7 @@ void kernel_main() {
     constexpr auto edge_args = TensorAccessorArgs<2>();
     constexpr auto cand_args = TensorAccessorArgs<edge_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<cand_args.next_compile_time_args_offset()>();
-    static_assert(B >= 1 && K >= 1 && B * K <= out_words, "the compact proposal row holds B * K <= 32 words");
+    static_assert(B >= 1 && K >= 1 && B * K <= out_words, "the compact proposal row holds B * K <= DW_OUT_WORDS words");
 
     const auto edges = TensorAccessor(edge_args, get_arg_val<uint32_t>(0));
     const auto cand = TensorAccessor(cand_args, get_arg_val<uint32_t>(1));

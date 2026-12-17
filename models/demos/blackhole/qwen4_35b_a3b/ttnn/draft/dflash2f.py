@@ -19,6 +19,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.config import LANE_ROWS
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import BF16, DRAM, FP32, RM, TILE, DraftTT, RoundTables
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.place import cat
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_ring import POS_WORDS, DraftRingWrite
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_walk import out_words
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.dyn_conv import DynConv
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.head_shuffle import HeadShuffle
 
@@ -119,6 +120,10 @@ class DraftFused(DraftTT):
         cfg, h = self.cfg, self.cfg.hidden
         if (self.o.d5 or self.o.attn) and not self.o.ring:
             raise ValueError("FusedOpts.d5 / attn need ring")
+        if self.n > 32 and not (self.o.ring and self.o.attn and self.o.d5):
+            raise ValueError(
+                f"{self.n} block rows (D-796, QWEN4_WIDE_ROWS64): the stock host-table path is 32 rows; needs the fused ring + attn + d5 ops"
+            )
         self.pos_ctx = self._pos_tensor()
         self.pos_blk = self._pos_tensor()
         if self.o.ring:
@@ -210,7 +215,7 @@ class DraftFused(DraftTT):
                 memory_config=DRAM,
             ),  # the anchors as the predecessor ids of the selector's slot 0
             walk=ttnn.from_torch(
-                torch.zeros(1, 1, 1, 32, dtype=torch.int32),
+                torch.zeros(1, 1, 1, out_words(B, self.R - 1), dtype=torch.int32),
                 dtype=ttnn.uint32,
                 layout=RM,
                 device=self.dev,
@@ -359,6 +364,7 @@ class DraftFused(DraftTT):
             row_layout=1 if ctx else 0,
             cores=self.o.ring_cores,
             lane_rows=self.R,
+            rows_tiles=self.tiles,
         ).write(k, v)
 
     def append(self, taps_cat, T: RoundTables | None, dev_tables=None):
@@ -375,16 +381,21 @@ class DraftFused(DraftTT):
         """
         if not (self.o.d5 and self.o.ring):
             raise ValueError("DraftFused.prefill needs the d5 + ring ops")
-        if self.n != 32:
-            raise ValueError(f"prefill chunks are 32 rows: lanes {self.lanes} x 8 rows = {self.n}")
         cfg = self.cfg
         cos, sin = R.rope_rows(np.arange(p0, p0 + 32), cfg.hd, cfg.theta, torch.bfloat16)
-        self._stage("ctx_cos", cos)
-        self._stage("ctx_sin", sin)
+        if self.n == 32:
+            names = ("ctx_cos", "ctx_sin")
+        else:  # D-796: at 64 block rows the persistent ctx tables are 64 rows: a chunk (one 32-row tile of one lane) has its own, allocated on first use (prefill is eager, never traced)
+            names = ("pf_cos", "pf_sin")
+            for nm in names:
+                if nm not in self.P:
+                    self.P[nm] = self._t(torch.zeros(1, 1, 32, cfg.hd))
+        self._stage(names[0], cos)
+        self._stage(names[1], sin)
         pl = [0] * self.lanes
         pl[lane] = p0
         self.set_pos(self.pos_ctx, pl)
-        self._append_rows(taps_cat, dict(cos=self.P["ctx_cos"], sin=self.P["ctx_sin"]), row_layout=2, lane=lane)
+        self._append_rows(taps_cat, dict(cos=self.P[names[0]], sin=self.P[names[1]]), row_layout=2, lane=lane)
 
     def _append_rows(self, taps_cat, d, row_layout: int, lane: int = 0):
         cfg = self.cfg
@@ -411,6 +422,7 @@ class DraftFused(DraftTT):
             lane=lane,
             cores=self.o.ring_cores,
             lane_rows=self.R,
+            rows_tiles=1 if row_layout == 2 else self.tiles,
         ).write(k, v5)
         for t in (ctxh, k5, v5, kn, k):
             ttnn.deallocate(t)
@@ -584,6 +596,7 @@ class DraftFused(DraftTT):
             row_layout=0,
             cores=self.o.ring_cores,
             lane_rows=self.R,
+            rows_tiles=self.tiles,
         ).write(k, qv, 0, self.qd // 32)
         if self.o.attn_decode:
             o4 = self.sdpa_decode(q4, self.ringK[l], self.ringV[l], T["mask"])

@@ -28,11 +28,14 @@ ap.add_argument(
     default="",
     help="'rows8' = the kernel built for 8-row lanes whatever --rows says (must FAIL for --rows < 8)",
 )
+ap.add_argument("--tiles", type=int, default=1, help="D-796: 32-row tiles of the rows tensors (2 = 64 rows, B 8 x R 8)")
 A = ap.parse_args()
 R = A.rows
 if A.mutant == "rows8":
     DraftRingWrite.kernel_rows = 8
-B, RS, HD = 32 // R, 160, 128
+NT = A.tiles
+RN = 32 * NT
+B, RS, HD = RN // R, 160, 128
 t0 = time.time()
 dev = open_dev()
 rng = np.random.default_rng(3)
@@ -65,11 +68,11 @@ for layout in (0, 1):
         device=dev,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    op = DraftRingWrite(dev, B, RS, HD, ring_k_t, ring_v_t, pos_t, row_layout=layout, lane_rows=R)
+    op = DraftRingWrite(dev, B, RS, HD, ring_k_t, ring_v_t, pos_t, row_layout=layout, lane_rows=R, rows_tiles=NT)
     ref_k = np.zeros((B, RS, HD), np.float32)
     ref_v = np.zeros((B, RS, HD), np.float32)
     for ci, p in enumerate(cases):
-        rk, rv = rng.standard_normal((32, HD)).astype(np.float32), rng.standard_normal((32, HD)).astype(np.float32)
+        rk, rv = rng.standard_normal((RN, HD)).astype(np.float32), rng.standard_normal((RN, HD)).astype(np.float32)
         rk, rv = bf(rk).float().numpy(), bf(rv).float().numpy()
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(
@@ -79,7 +82,7 @@ for layout in (0, 1):
             ),
             pos_t,
         )
-        op.write(up(bf(rk).reshape(1, 1, 32, HD)), up(bf(rv).reshape(1, 1, 32, HD)))
+        op.write(up(bf(rk).reshape(1, 1, RN, HD)), up(bf(rv).reshape(1, 1, RN, HD)))
         ref_k, ref_v = reference_ring_write(ref_k, rk, p, layout, R), reference_ring_write(ref_v, rv, p, layout, R)
         got_k = ttnn.to_torch(ring_k_t).float().numpy().reshape(B, RS, HD)
         got_v = ttnn.to_torch(ring_v_t).float().numpy().reshape(B, RS, HD)
@@ -103,14 +106,14 @@ for layout, cores in (
         device=dev,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    op = DraftRingWrite(dev, B, RS, HD, rk_t, rv_t, pos_t, row_layout=layout, cores=cores, lane_rows=R)
+    op = DraftRingWrite(dev, B, RS, HD, rk_t, rv_t, pos_t, row_layout=layout, cores=cores, lane_rows=R, rows_tiles=NT)
     ref_k = [np.zeros((B, RS, HD), np.float32) for _ in range(L)]
     ref_v = [np.zeros((B, RS, HD), np.float32) for _ in range(L)]
     for ci, p in enumerate(cases[:4]):
-        kk = bf(rng.standard_normal((L, 32, HD)).astype(np.float32)).float().numpy()
-        vv = bf(rng.standard_normal((L, 32, HD)).astype(np.float32)).float().numpy()
+        kk = bf(rng.standard_normal((L, RN, HD)).astype(np.float32)).float().numpy()
+        vv = bf(rng.standard_normal((L, RN, HD)).astype(np.float32)).float().numpy()
         junk = (
-            bf(rng.standard_normal((L, 32, 2 * HD)).astype(np.float32)).float().numpy()
+            bf(rng.standard_normal((L, RN, 2 * HD)).astype(np.float32)).float().numpy()
         )  # 2 tiles of other data on each side of V
         wide = np.concatenate(
             [junk[..., :64], vv, junk[..., 64:]], -1
@@ -123,7 +126,7 @@ for layout, cores in (
             ),
             pos_t,
         )
-        op.write(up(bf(kk).reshape(L, 1, 32, HD)), up(bf(wide).reshape(L, 1, 32, wide.shape[-1])), 0, 2)
+        op.write(up(bf(kk).reshape(L, 1, RN, HD)), up(bf(wide).reshape(L, 1, RN, wide.shape[-1])), 0, 2)
         total += L
         for l in range(L):
             ref_k[l], ref_v[l] = reference_ring_write(ref_k[l], kk[l], p, layout, R), reference_ring_write(
@@ -174,7 +177,7 @@ for lane, cores in ((1, None), (3, 5)):
                 bad.append(("chunk", lane, ci, p0, l))
 # the mutant must differ from the reference on the same data
 ring_k_t, ring_v_t = up(torch.zeros(B, 1, RS, HD)), up(torch.zeros(B, 1, RS, HD))
-op = DraftRingWrite(dev, B, RS, HD, ring_k_t, ring_v_t, pos_t, row_layout=0, mutant=1, lane_rows=R)
+op = DraftRingWrite(dev, B, RS, HD, ring_k_t, ring_v_t, pos_t, row_layout=0, mutant=1, lane_rows=R, rows_tiles=NT)
 p = cases[1]
 ttnn.copy_host_to_device_tensor(
     ttnn.from_torch(
@@ -184,8 +187,8 @@ ttnn.copy_host_to_device_tensor(
     ),
     pos_t,
 )
-rk = bf(rng.standard_normal((32, HD)).astype(np.float32))
-op.write(up(rk.reshape(1, 1, 32, HD)), up(rk.reshape(1, 1, 32, HD)))
+rk = bf(rng.standard_normal((RN, HD)).astype(np.float32))
+op.write(up(rk.reshape(1, 1, RN, HD)), up(rk.reshape(1, 1, RN, HD)))
 ref = reference_ring_write(np.zeros((B, RS, HD), np.float32), rk.float().numpy(), p, 0, R)
 mut_differs = int(not np.array_equal(ttnn.to_torch(ring_k_t).float().numpy().reshape(B, RS, HD), ref))
 close_dev(dev)

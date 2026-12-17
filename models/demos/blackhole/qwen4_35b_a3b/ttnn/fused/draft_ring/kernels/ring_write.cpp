@@ -18,11 +18,13 @@
 // One unit = (layer, K or V, lane, tile column c of the 4): a unit read-modify-writes the (at most two) ring tiles its
 // lane's 8 consecutive slots fall in, copying the rows' 32-element column block (two 16-element face rows per row) out
 // of the rows tile. Units never share a tile, so no cross-core step. A unit costs 2-3 tile reads + 1-2 tile writes.
-// Compile-time args: 0 B, 1 RS, 2 ROW_LAYOUT, 3 HT (= head_dim / 32), 4 L, 5 RK_STRIDE, 6 RK_OFF, 7 RV_STRIDE, 8 RV_OFF
-// (tiles), 9 LANE0, then TensorAccessorArgs of rows_k, rows_v, pos, ring_k, ring_v, then R (rows per lane, D-759).
-// Runtime args: 0 rows_k, 1 rows_v, 2 pos, 3 unit, 4 .. 4 + L - 1 the K ring addresses, then the L V ring addresses.
-// Unit u: layer = u / (2 * B * HT), which = (u / (B * HT)) % 2 (0 = K), lane = (u / HT) % B, c = u % HT. -DDR_MUTANT=1:
-// write at slot p_u mod RS for every row (no per-row advance): the test's negative control.
+// D-796: rows [L, 1, 32 * NT, W] (NT 1 or 2; page = (l * NT + tile row) * W / 32 + OFF + c), the trailing compile-time
+// arg after R is NT (default 1 = the shipped 32-row layout). Compile-time args: 0 B, 1 RS, 2 ROW_LAYOUT, 3 HT (=
+// head_dim / 32), 4 L, 5 RK_STRIDE, 6 RK_OFF, 7 RV_STRIDE, 8 RV_OFF (tiles), 9 LANE0, then TensorAccessorArgs of
+// rows_k, rows_v, pos, ring_k, ring_v, then R (rows per lane, D-759). Runtime args: 0 rows_k, 1 rows_v, 2 pos, 3 unit,
+// 4 .. 4 + L - 1 the K ring addresses, then the L V ring addresses. Unit u: layer = u / (2 * B * HT), which = (u / (B *
+// HT)) % 2 (0 = K), lane = (u / HT) % B, c = u % HT. -DDR_MUTANT=1: write at slot p_u mod RS for every row (no per-row
+// advance): the test's negative control.
 
 #include <cstdint>
 
@@ -53,10 +55,13 @@ void kernel_main() {
     constexpr auto gv_args = TensorAccessorArgs<gk_args.next_compile_time_args_offset()>();
     constexpr uint32_t LANE_R = get_compile_time_arg_val(
         gv_args.next_compile_time_args_offset());  // block rows per lane R (8 = B 4, 4 = B 8, 2 = B 16: D-759)
+    // D-796: tile rows of the rows tensor per layer (1 = 32 rows, today; 2 = 64 rows, B 8 x 8)
+    constexpr uint32_t NT = get_compile_time_arg_val(gv_args.next_compile_time_args_offset() + 1);
     static_assert(RS % 32 == 0 && RS >= 64, "the ring is whole tiles");
     static_assert(
-        ROW_LAYOUT == 2 || (LANE_R >= 1 && LANE_R <= 8 && B * LANE_R <= 32),
-        "B lanes of R <= 8 rows within the 32-row tile");
+        ROW_LAYOUT == 2 || (LANE_R >= 1 && LANE_R <= 8 && B * LANE_R <= 32 * NT),
+        "B lanes of R <= 8 rows within the NT 32-row tiles");
+    static_assert(NT >= 1 && NT <= 2 && (ROW_LAYOUT != 2 || NT == 1), "1 or 2 tile rows of rows (prefill layout: 1)");
     constexpr uint32_t rows = ROW_LAYOUT == 2 ? 32 : LANE_R, tile_bytes = 2048, pos_bytes = 64, l1_align = 64;
     constexpr uint32_t BU = ROW_LAYOUT == 2 ? 1 : B;  // lanes a unit range runs over
 
@@ -74,8 +79,8 @@ void kernel_main() {
         const auto ring_k = TensorAccessor(gk_args, get_arg_val<uint32_t>(5 + layer));
         const auto ring_v = TensorAccessor(gv_args, get_arg_val<uint32_t>(5 + L + layer));
 
-        // scratch: [pos 64 B][rows tile][ring tile 0][ring tile 1]
-        const uint32_t o_rows = pos_bytes, o_t0 = o_rows + tile_bytes, o_t1 = o_t0 + tile_bytes;
+        // scratch: [pos 64 B][NT rows tiles][ring tile 0][ring tile 1]
+        const uint32_t o_rows = pos_bytes, o_t0 = o_rows + NT * tile_bytes, o_t1 = o_t0 + tile_bytes;
 
         noc.async_read(
             pos, CoreLocalMem<uint32_t>(base), pos_bytes, {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = 0});
@@ -90,12 +95,14 @@ void kernel_main() {
         const uint32_t lane_tiles = (RS / 32) * HT;
         const uint32_t page0 = lane * lane_tiles + tr0 * HT + c, page1 = lane * lane_tiles + tr1 * HT + c;
         if (which == 0) {
-            noc.async_read(
-                rows_k,
-                CoreLocalMem<uint32_t>(base + o_rows),
-                tile_bytes,
-                {.page_id = layer * RK_STRIDE + RK_OFF + c, .offset_bytes = 0},
-                {.offset_bytes = 0});
+            for (uint32_t t = 0; t < NT; ++t) {
+                noc.async_read(
+                    rows_k,
+                    CoreLocalMem<uint32_t>(base + o_rows + t * tile_bytes),
+                    tile_bytes,
+                    {.page_id = (layer * NT + t) * RK_STRIDE + RK_OFF + c, .offset_bytes = 0},
+                    {.offset_bytes = 0});
+            }
             noc.async_read(
                 ring_k,
                 CoreLocalMem<uint32_t>(base + o_t0),
@@ -111,12 +118,14 @@ void kernel_main() {
                     {.offset_bytes = 0});
             }
         } else {
-            noc.async_read(
-                rows_v,
-                CoreLocalMem<uint32_t>(base + o_rows),
-                tile_bytes,
-                {.page_id = layer * RV_STRIDE + RV_OFF + c, .offset_bytes = 0},
-                {.offset_bytes = 0});
+            for (uint32_t t = 0; t < NT; ++t) {
+                noc.async_read(
+                    rows_v,
+                    CoreLocalMem<uint32_t>(base + o_rows + t * tile_bytes),
+                    tile_bytes,
+                    {.page_id = (layer * NT + t) * RV_STRIDE + RV_OFF + c, .offset_bytes = 0},
+                    {.offset_bytes = 0});
+            }
             noc.async_read(
                 ring_v,
                 CoreLocalMem<uint32_t>(base + o_t0),
@@ -137,6 +146,7 @@ void kernel_main() {
 
         // bf16 tile element (r, col) is 16-bit word (r >> 4) * 512 + (col >> 4) * 256 + (r & 15) * 16 + (col & 15): one
         // row's 32 columns = two 16-word pieces (face columns 0 / 1)
+        // rows tiles are contiguous: row r of 64 sits at (r >> 4) * 512 (tile row r / 32 = 1024 words)
         const CoreLocalMem<volatile uint16_t> src(base + o_rows), t0(base + o_t0), t1(base + o_t1);
         for (uint32_t j = 0; j < rows; ++j) {
             const uint32_t r = ROW_LAYOUT == 0 ? lane * rows + j : (ROW_LAYOUT == 1 ? j * B + lane : j);

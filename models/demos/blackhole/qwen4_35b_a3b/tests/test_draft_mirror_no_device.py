@@ -323,3 +323,13 @@ def test_bf16_mirror_vs_reference(tiny):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-x", "-q", "-s"]))
+
+
+def test_fp32_mirror_b8_k7_64_rows_equal_reference(tiny):
+    """D-796: B = 8 lanes of R = 8 block rows (64 rows, K <= 7) == the CPU reference run per lane (QWEN4_WIDE_ROWS64's drafter geometry; the lanes are independent). The device ops' 64-row sims check against this layout."""
+    B, R_ = 8, 8
+    p0s = tuple(20 + 37 * i for i in range(B))
+    res = run_rounds(tiny, 4, torch.float32, rounds=4, rope_dt=torch.float32, p0s=p0s, rows_per_lane=R_)
+    assert max(r["maxerr"] for r in res) < 2e-4, max(res, key=lambda r: r["maxerr"])
+    assert all(r["eq"] for r in res), [r for r in res if not r["eq"]][:2]
+    assert all(all(r["trunc"]) for r in res)
