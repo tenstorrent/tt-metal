@@ -34,11 +34,6 @@ targets_setup = {
         "hf_id": "black-forest-labs/FLUX.1-dev",
         "num_inference_steps": 28,
         "pipeline": Flux1Pipeline,
-        "device_params": {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-            "l1_small_size": 32768,
-            "trace_region_size": 50000000,
-        },
         "accuracy": {
             "5000": {"fid_valid_range": [28.14067, 29.8814518462], "clip_valid_range": [29.7014, 31.538728604]},
             "500": {"fid_valid_range": [82.37143, 87.46692665980001], "clip_valid_range": [29.79258, 31.6355489988]},
@@ -49,11 +44,6 @@ targets_setup = {
         "hf_id": "black-forest-labs/FLUX.1-schnell",
         "num_inference_steps": 4,
         "pipeline": Flux1Pipeline,
-        "device_params": {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-            "l1_small_size": 32768,
-            "trace_region_size": 50000000,
-        },
         "accuracy": {
             "5000": {
                 "fid_valid_range": [22.195637, 23.568659104820004],
@@ -189,18 +179,18 @@ def model_metadata(model_id):
 def device_params(request, model_id):
     """Return device_params based on model_id, with optional parametrization override."""
 
-    # If parametrized (indirect=True), use that value as base
-    params = getattr(request, "param", {}).copy()
-
-    # If no parametrization, use model-specific params
-    if not params:
-        params = targets_setup[model_id]["device_params"]
-    # If parametrized, merge with model-specific (parametrized takes precedence)
+    setup = targets_setup[model_id]
+    if "device_params" in setup:
+        model_defaults = setup["device_params"]
     else:
-        model_defaults = targets_setup[model_id]["device_params"]
-        params = {**model_defaults, **params}  # Parametrized overrides model defaults
+        mesh_shape = request.node.callspec.params["mesh_device"]
+        try:
+            model_defaults = setup["pipeline"].get_device_params(mesh_shape)
+        except (KeyError, ValueError):
+            pytest.skip(f"{model_id} has no device params for mesh shape {mesh_shape}")
 
-    return params
+    # If parametrized (indirect=True), the parametrized values take precedence
+    return {**model_defaults, **getattr(request, "param", {})}
 
 
 @pytest.fixture
