@@ -63,9 +63,11 @@ void kernel_main() {
     constexpr uint32_t Ht = get_compile_time_arg_val(2);               // sequence length in tiles
     constexpr uint32_t q_heads = get_compile_time_arg_val(3);          // number of query heads
     constexpr uint32_t heads_per_group = get_compile_time_arg_val(4);  // heads per group
+    [[maybe_unused]] constexpr uint32_t heads_per_item =
+        get_compile_time_arg_val(5);  // Q heads per item (1 unless balanced)
 
     // TensorAccessor definitions with chained offsets
-    constexpr auto grad_output_args = TensorAccessorArgs<5>();
+    constexpr auto grad_output_args = TensorAccessorArgs<6>();
     constexpr auto attn_output_args = TensorAccessorArgs<grad_output_args.next_compile_time_args_offset()>();
     constexpr auto query_args = TensorAccessorArgs<attn_output_args.next_compile_time_args_offset()>();
     constexpr auto key_args = TensorAccessorArgs<query_args.next_compile_time_args_offset()>();
@@ -100,38 +102,44 @@ void kernel_main() {
     const uint32_t num_of_interm_tiles = 1U;
 
 #ifdef BALANCED_PARALLELISM
+    // Pairs are over stacks of heads_per_item heads: seq_idx below is a stack.
     static_assert(compute_grad_query, "Balanced pairing only balances the grad_Q K/V loop");
     constexpr uint32_t pairs_per_seq = Ht / 2;
 
-    auto read_row = [&](const uint32_t global_row_idx) {
-        const uint32_t vo_start_idx = global_row_idx * vWt;
-        read_tiles_by_row(cb_attn_output, attn_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
-        read_tiles_by_row(cb_grad_output, grad_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
+    // One work item: Q row q_row_tile of the heads_per_item consecutive heads of stack `stack`, one K/V group's
+    // (global head = stack * heads_per_item + j, numbering heads as batch * q_heads + head). Each head's Y, dY, Q, G
+    // and lse rows come first, in the order the compute kernel's per-head prologue consumes them, then the causal
+    // K/V rows once for all heads.
+    auto read_item = [&](const uint32_t stack, const uint32_t q_row_tile) {
+        for (uint32_t j = 0; j < heads_per_item; ++j) {
+            const uint32_t global_row_idx = (stack * heads_per_item + j) * Ht + q_row_tile;
+            const uint32_t vo_start_idx = global_row_idx * vWt;
+            read_tiles_by_row(cb_attn_output, attn_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
+            read_tiles_by_row(cb_grad_output, grad_output_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
 
-        const uint32_t q_start_idx = global_row_idx * qWt;
-        read_tiles_by_row(cb_query, query_addr_generator, q_start_idx, qWt, tile_bytes, qWt);
+            const uint32_t q_start_idx = global_row_idx * qWt;
+            read_tiles_by_row(cb_query, query_addr_generator, q_start_idx, qWt, tile_bytes, qWt);
 
 #ifdef HAS_GATE
-        // Gate row has the same (B, H, S, vE) layout as grad_output, so it shares vo_start_idx
-        read_tiles_by_row(cb_gate, gate_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
+            // Gate row has the same (B, H, S, vE) layout as grad_output, so it shares vo_start_idx
+            read_tiles_by_row(cb_gate, gate_addr_generator, vo_start_idx, vWt, tile_bytes, vWt);
 #endif
 
-        const uint32_t q_head_idx = (global_row_idx / Ht) % q_heads;
-        const uint32_t batch_idx = global_row_idx / (Ht * q_heads);
-        const uint32_t kv_group_idx = q_head_idx / heads_per_group;
-        const uint32_t key_offset = (batch_idx * num_of_groups + kv_group_idx) * Ht * qWt;
-        const uint32_t value_offset = (batch_idx * num_of_groups + kv_group_idx) * Ht * vWt;
-        const uint32_t q_row_tile = global_row_idx % Ht;
-        const uint32_t num_kv_tiles_to_read = q_row_tile + 1;
+            const uint32_t intermediates_idx = global_row_idx * num_of_interm_tiles;
+            read_tiles_by_row(
+                cb_intermediates,
+                intermediates_addr_generator,
+                intermediates_idx,
+                num_of_interm_tiles,
+                interm_tile_bytes,
+                num_of_interm_tiles);
+        }
 
-        const uint32_t intermediates_idx = global_row_idx * num_of_interm_tiles;
-        read_tiles_by_row(
-            cb_intermediates,
-            intermediates_addr_generator,
-            intermediates_idx,
-            num_of_interm_tiles,
-            interm_tile_bytes,
-            num_of_interm_tiles);
+        // (batch * q_heads + head) / heads_per_group = batch * num_of_groups + kv_group
+        const uint32_t kv_seq_idx = stack * heads_per_item / heads_per_group;
+        const uint32_t key_offset = kv_seq_idx * Ht * qWt;
+        const uint32_t value_offset = kv_seq_idx * Ht * vWt;
+        const uint32_t num_kv_tiles_to_read = q_row_tile + 1;
 
         for (uint32_t h = 0; h < num_kv_tiles_to_read; ++h) {
             read_tiles_by_row(cb_key, key_addr_generator, key_offset + h * qWt, qWt, tile_bytes, qWt);
@@ -146,14 +154,8 @@ void kernel_main() {
         const uint32_t seq_idx = global_pair_idx / pairs_per_seq;
         const uint32_t pair_in_seq = global_pair_idx % pairs_per_seq;
 
-        const uint32_t light_row_in_seq = pair_in_seq;
-        const uint32_t heavy_row_in_seq = Ht - 1 - pair_in_seq;
-
-        const uint32_t light_global_row = seq_idx * Ht + light_row_in_seq;
-        const uint32_t heavy_global_row = seq_idx * Ht + heavy_row_in_seq;
-
-        read_row(heavy_global_row);
-        read_row(light_global_row);
+        read_item(seq_idx, Ht - 1 - pair_in_seq);  // heavy
+        read_item(seq_idx, pair_in_seq);           // light
     }
 #else
     for (uint32_t i = 0; i < num_rows_to_process; ++i) {

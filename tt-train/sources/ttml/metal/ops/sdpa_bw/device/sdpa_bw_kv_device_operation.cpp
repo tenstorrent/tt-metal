@@ -8,6 +8,7 @@
 #include <ttnn/tensor/tensor_utils.hpp>
 
 #include "metal/common/program_utils.hpp"
+#include "metal/common/sdpa_bw_grouping.hpp"
 #include "metal/common/tensor_validation.hpp"
 #include "ttnn/device_operation.hpp"
 
@@ -48,6 +49,14 @@ void SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
         "Batch and sequence dimensions must match between query {} and key {}",
         query_shape,
         key_shape);
+
+    const uint32_t kv_rows_per_item = operation_attributes.kv_rows_per_item;
+    const uint32_t St = query.padded_shape()[2] / tt::constants::TILE_HEIGHT;
+    TT_FATAL(
+        kv_rows_per_item == 0U || ttml::metal::sdpa_bw_grouping::valid_kv_rows_per_item(kv_rows_per_item, St),
+        "SDPABackwardKV: kv_rows_per_item {} must divide the {} sequence tiles into an even number of items",
+        kv_rows_per_item,
+        St);
 
     // Validate data formats. The program factory sizes every input CB for BFLOAT16 tiles,
     // so any other dtype would overrun CB pages and silently corrupt gradients.
@@ -268,11 +277,15 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation::tensor_return_
     const float dropout_probability,
     const ttml::metal::ops::sdpa_bw::device::kv::SDPABackwardKVOutputs& outputs,
     const std::optional<ttnn::Tensor>& preallocated_grad_key,
-    const std::optional<ttnn::Tensor>& preallocated_grad_value) {
+    const std::optional<ttnn::Tensor>& preallocated_grad_value,
+    uint32_t kv_rows_per_item) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
-        .mask_type = mask_type, .dropout_probability = dropout_probability, .outputs = outputs};
+        .mask_type = mask_type,
+        .dropout_probability = dropout_probability,
+        .outputs = outputs,
+        .kv_rows_per_item = kv_rows_per_item};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,

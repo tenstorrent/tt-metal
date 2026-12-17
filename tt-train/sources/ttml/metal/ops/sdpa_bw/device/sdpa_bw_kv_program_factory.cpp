@@ -13,6 +13,7 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 #include "metal/common/program_utils.hpp"
+#include "metal/common/sdpa_bw_grouping.hpp"
 #include "metal/common/sdpa_work_split.hpp"
 #include "sdpa_bw_kv_device_operation.hpp"
 
@@ -73,21 +74,117 @@ const std::string kBalancedParallelismDefKey = "BALANCED_PARALLELISM";
 const std::string kComputeGradKeyDefKey = "COMPUTE_GRAD_KEY";
 const std::string kComputeGradValueDefKey = "COMPUTE_GRAD_VALUE";
 
-// How the rows split over the cores: for causal attention with an even number of sequence tiles and more rows than
-// cores, pairs of a light and a heavy row (balanced parallelism), else split_work_to_cores' row split. Either way the
-// cores with work are the first `num_cores` of the walk, core i being {i / num_cores_y, i % num_cores_y}.
-struct RowSplit {
-    bool balanced = false;
-    uint32_t num_cores = 0U;
+// One circular buffer as the program creates it; 0 tiles = not created. kv_cb_plan is the one place that sizes the
+// CBs: the factory creates them from it and the kv_rows_per_item pick sums it, so the L1 fit cannot drift from the
+// program. A work item holds kv_rows_per_item K/V rows and their dK/dV accumulators; the Q-side rows stream.
+// Both outputs need P (recomputed from Q, K, mask and lse) and dO. grad_V = P^T @ dO needs nothing else; grad_K
+// additionally needs V (for dP = dO @ V^T), u_scaler and dS.
+struct KVCb {
+    tt::CBIndex index;
+    tt::DataFormat format;
+    uint32_t tiles;
 };
 
-RowSplit choose_row_split(
-    ttml::metal::AttentionMaskType mask_type, uint32_t St, uint32_t NC, uint32_t num_available_cores) {
-    const uint32_t total_rows = NC * St;
-    const bool balanced = (mask_type == ttml::metal::AttentionMaskType::Causal) && (St % 2 == 0) &&
-                          (total_rows > num_available_cores) && (St > 0);
-    const uint32_t units = balanced ? NC * (St / 2U) : total_rows;
-    return RowSplit{.balanced = balanced, .num_cores = std::min(num_available_cores, units)};
+std::vector<KVCb> kv_cb_plan(
+    bool grad_key,
+    bool grad_value,
+    ttml::metal::AttentionMaskType mask_type,
+    uint32_t qWt,
+    uint32_t kWt,
+    uint32_t vWt,
+    uint32_t kv_rows_per_item) {
+    constexpr auto bf16 = tt::DataFormat::Float16_b;
+    constexpr auto fp32 = tt::DataFormat::Float32;
+    const uint32_t r = kv_rows_per_item;
+    const auto if_ = [](bool cond, uint32_t tiles) { return cond ? tiles : 0U; };
+    return {
+        {kGradOutputCbIndex, bf16, 2U * vWt},
+        {kQueryCbIndex, bf16, 2U * qWt},
+        {kKeyCbIndex, bf16, 2U * r * kWt},
+        // V only feeds dP = dO @ V^T, which only grad_K uses.
+        {kValueCbIndex, bf16, if_(grad_key, 2U * r * vWt)},
+        {kAttnMaskCbIndex, bf16, if_(mask_type != ttml::metal::AttentionMaskType::None, 2U * kSingleTileBuffer)},
+        {kIntermediatesCbIndex, fp32, 2U * kNumOfIntermCBTiles},
+        {kAttentionWeightsCbIndex, fp32, kSingleTileBuffer},
+        // grad_V chain: P^T @ dO, accumulated in L1.
+        {kGradValueAccumCbIndex, fp32, if_(grad_value, r * vWt)},
+        {kAttnWeightsTransposedCbIndex, fp32, if_(grad_value, kSingleTileBuffer)},
+        // grad_K chain: dP = dO @ V^T, dS = P * (dP - u), dS^T @ Q, accumulated in L1.
+        {kGradKeyAccumCbIndex, fp32, if_(grad_key, r * kWt)},
+        {kGradAttentionCbIndex, fp32, if_(grad_key, kSingleTileBuffer)},
+        {kGradScoresTransposedCbIndex, fp32, if_(grad_key, kSingleTileBuffer)},
+        {kUScalarRowCbIndex, fp32, if_(grad_key, kSingleTileBuffer)},
+        // Output gradient buffers (grad_query is computed by Q kernel, not KV kernel)
+        {kGradKeyCbIndex, bf16, if_(grad_key, 2U * kWt)},
+        {kGradValueCbIndex, bf16, if_(grad_value, 2U * vWt)},
+    };
+}
+
+uint64_t l1_bytes(const std::vector<KVCb>& plan) {
+    uint64_t bytes = 0U;
+    for (const KVCb& cb : plan) {
+        bytes += static_cast<uint64_t>(cb.tiles) * tt::tile_size(cb.format);
+    }
+    return bytes;
+}
+
+// How the rows split over the cores: for causal attention with an even number of sequence tiles and more rows than
+// cores, pairs of a light and a heavy item (balanced parallelism), else split_work_to_cores' row split. Either way the
+// cores with work are the first `num_cores` of the walk, core i being {i / num_cores_y, i % num_cores_y}. A paired item
+// is kv_rows_per_item consecutive K/V rows (sdpa_bw_grouping.hpp); elsewhere it is one row.
+struct KVLayout {
+    bool balanced = false;
+    uint32_t kv_rows_per_item = 1U;
+    uint32_t num_cores = 0U;
+    std::vector<KVCb> cbs;
+};
+
+KVLayout plan_kv(
+    const ttml::metal::ops::sdpa_bw::device::kv::operation_attributes_t& args,
+    const ttml::metal::ops::sdpa_bw::device::kv::tensor_args_t& tensor_args) {
+    const uint32_t qS = tensor_args.query.padded_shape()[2];
+    const auto [kB, kNH, kS, kEmbd] = tensor_args.key.padded_shape().to_array_4D();
+    const uint32_t qWt = tensor_args.query.padded_shape()[3] / tt::constants::TILE_WIDTH;
+    const uint32_t kWt = kEmbd / tt::constants::TILE_WIDTH;
+    const uint32_t vWt = tensor_args.value.padded_shape()[3] / tt::constants::TILE_WIDTH;
+    const uint32_t St = qS / tt::constants::TILE_HEIGHT;
+    const uint32_t NC = kB * kNH;
+    const uint32_t heads_per_group = tensor_args.query.padded_shape()[1] / kNH;
+    auto* device = tensor_args.query.device();
+    const auto grid = device->compute_with_storage_grid_size();
+    const uint32_t num_available_cores = grid.x * grid.y;
+
+    KVLayout layout;
+    layout.balanced = (args.mask_type == ttml::metal::AttentionMaskType::Causal) && (St % 2 == 0) &&
+                      (NC * St > num_available_cores) && (St > 0);
+
+    const auto plan_for = [&](uint32_t r) {
+        return kv_cb_plan(args.outputs.grad_key, args.outputs.grad_value, args.mask_type, qWt, kWt, vWt, r);
+    };
+    const uint64_t l1_budget = ttml::metal::available_l1_bytes(*device);
+    const auto fits = [&](uint32_t r) { return l1_bytes(plan_for(r)) <= l1_budget; };
+    if (args.kv_rows_per_item > 1U) {
+        TT_FATAL(
+            layout.balanced,
+            "SDPABackwardKV: kv_rows_per_item {} needs causal attention with light/heavy pairing (an even number of "
+            "sequence tiles and more rows than cores)",
+            args.kv_rows_per_item);
+        TT_FATAL(
+            fits(args.kv_rows_per_item),
+            "SDPABackwardKV: kv_rows_per_item {} needs {} bytes of L1 per core but only {} are available",
+            args.kv_rows_per_item,
+            l1_bytes(plan_for(args.kv_rows_per_item)),
+            l1_budget);
+        layout.kv_rows_per_item = args.kv_rows_per_item;
+    } else if (args.kv_rows_per_item == 0U && layout.balanced) {
+        layout.kv_rows_per_item = ttml::metal::sdpa_bw_grouping::pick_kv_rows_per_item(
+            St, uint64_t{NC} * (St / 2U), heads_per_group, qWt, vWt, num_available_cores, fits);
+    }
+
+    const uint32_t units = layout.balanced ? NC * (St / layout.kv_rows_per_item / 2U) : NC * St;
+    layout.num_cores = std::min(num_available_cores, units);
+    layout.cbs = plan_for(layout.kv_rows_per_item);
+    return layout;
 }
 
 }  // namespace
@@ -165,9 +262,6 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     auto* device = grad_output.device();
 
     tt::tt_metal::ProgramDescriptor desc;
-    auto input_data_format = datatype_to_dataformat_converter(grad_output.dtype());
-    const uint32_t bfloat16_single_tile_size_bytes = tt::tile_size(tt::DataFormat::Float16_b);
-    const uint32_t float32_single_tile_size_bytes = tt::tile_size(tt::DataFormat::Float32);
 
     // Get tensor dimensions and extract heads from shapes
     const auto [qB, qNH, qS, qEmbd] = query.padded_shape().to_array_4D();
@@ -196,15 +290,16 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
 
     auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
     const uint32_t num_cores_y = compute_with_storage_grid_size.y;
-    const uint32_t num_available_cores = compute_with_storage_grid_size.x * compute_with_storage_grid_size.y;
 
     // -------------------------------------------------------------------------
     // Balanced Parallelism Decision
     // -------------------------------------------------------------------------
-    const uint32_t pairs_per_seq = St / 2;
+    // A paired item is kv_rows_per_item consecutive K/V rows, so a sequence has St / kv_rows_per_item items.
+    const KVLayout layout = plan_kv(args, tensor_args);
+    const uint32_t kv_rows_per_item = layout.kv_rows_per_item;
+    const uint32_t pairs_per_seq = St / kv_rows_per_item / 2;
     const uint32_t total_pairs = NC * pairs_per_seq;
-    const RowSplit row_split = choose_row_split(args.mask_type, St, NC, num_available_cores);
-    const bool use_balanced_parallelism = row_split.balanced;
+    const bool use_balanced_parallelism = layout.balanced;
 
     uint32_t num_cores = 0;
     tt::tt_metal::CoreRangeSet all_cores{};
@@ -215,7 +310,7 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     std::vector<CoreItemRuns> pair_distribution;
 
     if (use_balanced_parallelism) {
-        num_cores = std::min(num_available_cores, total_pairs);
+        num_cores = layout.num_cores;
         all_cores = tt::tt_metal::num_cores_to_corerangeset(num_cores, compute_with_storage_grid_size, false);
         core_group_1 = all_cores;
 
@@ -235,87 +330,14 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     const uint32_t block_size_q = get_block_size(qWt, 4U);
     const uint32_t block_size_v = get_block_size(vWt, 4U);
 
-    const auto data_format = input_data_format;
-    const auto precise_data_format = tt::DataFormat::Float32;
-
     // -------------------------------------------------------------------------
     // 2) Create and configure circular buffers
     // -------------------------------------------------------------------------
 
-    desc.cbs.push_back(
-        make_cb_descriptor(all_cores, kGradOutputCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * vWt));
-
-    desc.cbs.push_back(
-        make_cb_descriptor(all_cores, kQueryCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * qWt));
-
-    desc.cbs.push_back(
-        make_cb_descriptor(all_cores, kKeyCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * kWt));
-
-    // V only feeds dP = dO @ V^T, which only grad_K uses.
-    if (compute_grad_key) {
-        desc.cbs.push_back(
-            make_cb_descriptor(all_cores, kValueCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * vWt));
-    }
-
-    // Create mask buffer if using attention mask from DRAM or generating causal mask on-the-fly
-    // Not needed for AttentionMaskType::None
-    if (args.mask_type != AttentionMaskType::None) {
-        desc.cbs.push_back(make_cb_descriptor(
-            all_cores, kAttnMaskCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * kSingleTileBuffer));
-    }
-
-    desc.cbs.push_back(make_cb_descriptor(
-        all_cores,
-        kIntermediatesCbIndex,
-        precise_data_format,
-        float32_single_tile_size_bytes,
-        2 * kNumOfIntermCBTiles));
-
-    // Utility buffers
-    desc.cbs.push_back(make_cb_descriptor(
-        all_cores, kAttentionWeightsCbIndex, precise_data_format, float32_single_tile_size_bytes, kSingleTileBuffer));
-
-    // grad_V chain: P^T @ dO, accumulated in L1.
-    if (compute_grad_value) {
-        desc.cbs.push_back(make_cb_descriptor(
-            all_cores, kGradValueAccumCbIndex, precise_data_format, float32_single_tile_size_bytes, vWt));
-
-        desc.cbs.push_back(make_cb_descriptor(
-            all_cores,
-            kAttnWeightsTransposedCbIndex,
-            precise_data_format,
-            float32_single_tile_size_bytes,
-            kSingleTileBuffer));
-    }
-
-    // grad_K chain: dP = dO @ V^T, dS = P * (dP - u), dS^T @ Q, accumulated in L1.
-    if (compute_grad_key) {
-        desc.cbs.push_back(make_cb_descriptor(
-            all_cores, kGradKeyAccumCbIndex, precise_data_format, float32_single_tile_size_bytes, kWt));
-
-        desc.cbs.push_back(make_cb_descriptor(
-            all_cores, kGradAttentionCbIndex, precise_data_format, float32_single_tile_size_bytes, kSingleTileBuffer));
-
-        desc.cbs.push_back(make_cb_descriptor(
-            all_cores,
-            kGradScoresTransposedCbIndex,
-            precise_data_format,
-            float32_single_tile_size_bytes,
-            kSingleTileBuffer));
-
-        desc.cbs.push_back(make_cb_descriptor(
-            all_cores, kUScalarRowCbIndex, precise_data_format, float32_single_tile_size_bytes, kSingleTileBuffer));
-    }
-
-    // Output gradient buffers (grad_query is computed by Q kernel, not KV kernel)
-    if (compute_grad_key) {
-        desc.cbs.push_back(
-            make_cb_descriptor(all_cores, kGradKeyCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * kWt));
-    }
-
-    if (compute_grad_value) {
-        desc.cbs.push_back(
-            make_cb_descriptor(all_cores, kGradValueCbIndex, data_format, bfloat16_single_tile_size_bytes, 2 * vWt));
+    for (const KVCb& cb : layout.cbs) {
+        if (cb.tiles > 0U) {
+            desc.cbs.push_back(make_cb_descriptor(all_cores, cb.index, cb.format, tt::tile_size(cb.format), cb.tiles));
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -382,12 +404,13 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
 
     // Reader compile-time arguments
     std::vector<uint32_t> reader_compile_args = {
-        qWt,              // 0: Q/K width in tiles (Q@K^T path)
-        kWt,              // 1: key width in tiles (K read)
-        vWt,              // 2: value/dO/O width in tiles
-        St,               // 3: sequence length in tiles
-        qNH,              // 4: number of query heads
-        heads_per_group,  // 5: heads per group
+        qWt,               // 0: Q/K width in tiles (Q@K^T path)
+        kWt,               // 1: key width in tiles (K read)
+        vWt,               // 2: value/dO/O width in tiles
+        St,                // 3: sequence length in tiles
+        qNH,               // 4: number of query heads
+        heads_per_group,   // 5: heads per group
+        kv_rows_per_item,  // 6: K/V rows per work item (1 unless balanced)
     };
     tt::tt_metal::TensorAccessorArgs(grad_output_buffer).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(query_buffer).append_to(reader_compile_args);
@@ -403,11 +426,12 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
 
     // Writer compile-time arguments
     std::vector<uint32_t> writer_compile_args = {
-        kWt,             // 0: key width in tiles (grad_K)
-        vWt,             // 1: value width in tiles (grad_V)
-        St,              // 2: sequence length in tiles
-        qNH,             // 3: number of query heads
-        heads_per_group  // 4: heads per group
+        kWt,              // 0: key width in tiles (grad_K)
+        vWt,              // 1: value width in tiles (grad_V)
+        St,               // 2: sequence length in tiles
+        qNH,              // 3: number of query heads
+        heads_per_group,  // 4: heads per group
+        kv_rows_per_item  // 5: K/V rows per work item (1 unless balanced)
     };
     tt::tt_metal::TensorAccessorArgs(grad_key_buffer).append_to(writer_compile_args);
     tt::tt_metal::TensorAccessorArgs(grad_value_buffer).append_to(writer_compile_args);
@@ -445,7 +469,8 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
             heads_per_group,     // 6: heads per group
             scaler,              // 7: scale factor
             minus_one,           // 8: mask transform constant
-            custom_inf           // 9: used to transform mask from 0/-1 to 0/-inf
+            custom_inf,          // 9: used to transform mask from 0/-1 to 0/-inf
+            kv_rows_per_item     // 10: K/V rows per work item
         };
 
         desc.kernels.push_back(make_compute_kernel_descriptor(
@@ -469,7 +494,8 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
             heads_per_group,            // 6: heads per group
             scaler,                     // 7: scale factor
             minus_one,                  // 8: mask transform constant
-            custom_inf                  // 9: used to transform mask from 0/-1 to 0/-inf
+            custom_inf,                 // 9: used to transform mask from 0/-1 to 0/-inf
+            1U                          // 10: K/V rows per work item
         };
 
         desc.kernels.push_back(make_compute_kernel_descriptor(
@@ -494,7 +520,8 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
                 heads_per_group,            // 6: heads per group
                 scaler,                     // 7: scale factor
                 minus_one,                  // 8: mask transform constant
-                custom_inf                  // 9: used to transform mask from 0/-1 to 0/-inf
+                custom_inf,                 // 9: used to transform mask from 0/-1 to 0/-inf
+                1U                          // 10: K/V rows per work item
             };
 
             desc.kernels.push_back(make_compute_kernel_descriptor(
@@ -585,14 +612,8 @@ void SDPABackwardKVProgramFactory::override_runtime_arguments(
 
     // The work is K/V rows, as in create_descriptor(): one per K/V head and tile row of the sequence. Grouped-query
     // attention has fewer of them than query rows.
-    const auto [qB, qNH, qS, qEmbd] = tensor_args.query.padded_shape().to_array_4D();
-    const auto [kB, kNH, kS, kEmbd] = tensor_args.key.padded_shape().to_array_4D();
     const auto grid = tensor_args.query.device()->compute_with_storage_grid_size();
-    const RowSplit row_split = choose_row_split(
-        operation_attributes.mask_type,
-        qS / tt::constants::TILE_HEIGHT,
-        kB * kNH,
-        static_cast<uint32_t>(grid.x * grid.y));
+    const KVLayout row_split = plan_kv(operation_attributes, tensor_args);
 
     auto& reader_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kReaderKernel);
     auto& writer_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kWriterKernel);

@@ -195,6 +195,15 @@ target_link_libraries(
 )
 tt_reuse_precompile_headers(sdpa_fw_benchmark ttml_pch)
 
+add_executable(sdpa_bw_benchmark benchmark/sdpa_bw_benchmark.cpp)
+target_link_libraries(
+    sdpa_bw_benchmark
+    PUBLIC
+        ttml
+        TTNN::TTNN
+)
+tt_reuse_precompile_headers(sdpa_bw_benchmark ttml_pch)
+
 add_executable(swiglu_packed_benchmark benchmark/swiglu_packed_benchmark.cpp)
 target_link_libraries(
     swiglu_packed_benchmark

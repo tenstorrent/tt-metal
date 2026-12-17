@@ -1646,6 +1646,7 @@ struct SDPABackwardSkipCase {
     uint32_t sequence_length = 64U;
     uint32_t qk_head_dim = 64U;
     uint32_t v_head_dim = 64U;
+    ttml::metal::SDPABackwardProgramConfig program_config{};
 };
 
 // gtest prints a failing row's parameter through this; without it the row prints as raw bytes.
@@ -1700,7 +1701,10 @@ using SdpaBwGrads = std::array<std::optional<ttnn::Tensor>, 4>;  // grad_Q, grad
 constexpr std::array<const char*, 4> kSdpaBwGradNames{"grad_Q", "grad_K", "grad_V", "grad_gate"};
 
 SdpaBwGrads run_sdpa_bw(
-    const SDPABackwardSkipCase& c, const SdpaBwSkipInputs& in, const ttml::metal::SDPABackwardGrads& grads) {
+    const SDPABackwardSkipCase& c,
+    const SdpaBwSkipInputs& in,
+    const ttml::metal::SDPABackwardGrads& grads,
+    const ttml::metal::SDPABackwardProgramConfig& program_config = {}) {
     auto [dQ, dK, dV, dG] = ttml::metal::sdpa_bw(
         in.grad_output,
         in.attn_output,
@@ -1713,7 +1717,8 @@ SdpaBwGrads run_sdpa_bw(
         0.0F,
         in.gate,
         /*preallocated_grad_gate=*/std::nullopt,
-        grads);
+        grads,
+        program_config);
     return {std::move(dQ), std::move(dK), std::move(dV), std::move(dG)};
 }
 
@@ -1917,6 +1922,169 @@ INSTANTIATE_TEST_SUITE_P(
             .use_gate = true,
             .v_head_dim = 32U}),
     [](const ::testing::TestParamInfo<SDPABackwardSkipCase>& info) { return info.param.name; });
+
+// ========== GQA reuse: several query heads per dQ item, several K/V rows per dK/dV item ==========
+// With causal light/heavy pairing a dQ work item can cover heads_per_item query heads of one K/V group (each K/V row
+// is read once for all of them) and a dK/dV work item kv_rows_per_item consecutive K/V rows (the Q-side suffix is read
+// once for all of them). Per head and per K/V row the kernels do the same arithmetic in the same order as with one, so
+// each row must match the one-head, one-row backward bit for bit; that backward is the one the reference tests above
+// check. The forced config must build new programs; a second input set, alive at the same time, must then hit the
+// cache and match its own one-head, one-row backward (override_runtime_arguments with the grouped work split).
+// 4 batches x 2 K/V heads x 32 sequence tiles = 256 K/V rows and 4 x 8 x 32 = 1024 Q rows, more than there are cores.
+
+class SDPABackwardGroupingTest : public SDPABackwardTest, public ::testing::WithParamInterface<SDPABackwardSkipCase> {};
+
+TEST_P(SDPABackwardGroupingTest, MatchesOneHeadOneRowBackward) {
+    using namespace ttml;
+    const SDPABackwardSkipCase& c = GetParam();
+    auto* device = &autograd::ctx().get_device();
+    device->enable_program_cache();
+    const uint32_t seed = autograd::ctx().get_generator()() ^ static_cast<uint32_t>(std::hash<std::string>{}(c.name));
+
+    const auto in_a = make_sdpa_bw_skip_inputs(c, seed);
+    const auto in_b = make_sdpa_bw_skip_inputs(c, seed + 10U);
+    const metal::SDPABackwardGrads grads{.query = c.grad_q, .key = c.grad_k, .value = c.grad_v, .gate = c.grad_gate};
+    const metal::SDPABackwardProgramConfig one_head_one_row{.heads_per_item = 1U, .kv_rows_per_item = 1U};
+    const auto ref_a = run_sdpa_bw(c, in_a, grads, one_head_one_row);
+    const auto ref_b = run_sdpa_bw(c, in_b, grads, one_head_one_row);
+
+    const auto entries_before = device->num_program_cache_entries();
+    const auto grouped_a = run_sdpa_bw(c, in_a, grads, c.program_config);
+    const auto entries_after_first = device->num_program_cache_entries();
+    ASSERT_GT(entries_after_first, entries_before) << "the grouped run reused the one-head, one-row programs";
+    {
+        SCOPED_TRACE("first input set");
+        expect_requested_grads(c, grouped_a, ref_a);
+    }
+
+    const auto grouped_b = run_sdpa_bw(c, in_b, grads, c.program_config);
+    EXPECT_EQ(device->num_program_cache_entries(), entries_after_first)
+        << "second grouped run at identical shapes compiled a new program instead of hitting the cache";
+    {
+        SCOPED_TRACE("second input set (program-cache hit)");
+        expect_requested_grads(c, grouped_b, ref_b);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    GroupingCases,
+    SDPABackwardGroupingTest,
+    ::testing::Values(
+        // Two heads per dQ item, two K/V rows per dK/dV item: every kernel's grouped loop with both grads.
+        SDPABackwardSkipCase{
+            .name = "Heads2_Rows2",
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 2U, .kv_rows_per_item = 2U}},
+        // The whole group of four heads per item, four K/V rows per item: rows past the item's first see the causal
+        // diagonal in later Q rows.
+        SDPABackwardSkipCase{
+            .name = "Heads4_Rows4",
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 4U, .kv_rows_per_item = 4U}},
+        // Gated, V rows one tile wide: the per-head prologue pops dY, Y and G per head and keeps each head's gated dO
+        // for the K/V loop; the KV kernel's grouped rows read the gated dO.
+        SDPABackwardSkipCase{
+            .name = "Gate_Heads4_Rows2_SmallV",
+            .use_gate = true,
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .v_head_dim = 32U,
+            .program_config = {.heads_per_item = 4U, .kv_rows_per_item = 2U}},
+        // grad_Q alone: the grouped Q kernel without the u_scaler output; no KV kernel.
+        SDPABackwardSkipCase{
+            .name = "OnlyQ_Heads2",
+            .grad_k = false,
+            .grad_v = false,
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 2U, .kv_rows_per_item = 1U}},
+        // grad_K alone and grad_V alone on grouped K/V rows (the Q kernel without grad_Q is never paired).
+        SDPABackwardSkipCase{
+            .name = "OnlyK_Rows2",
+            .grad_q = false,
+            .grad_v = false,
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 1U, .kv_rows_per_item = 2U}},
+        SDPABackwardSkipCase{
+            .name = "OnlyV_Rows8",
+            .grad_q = false,
+            .grad_k = false,
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 1U, .kv_rows_per_item = 8U}},
+        // The per-chip Qwen3.8-27B TP4 shape of tt-metal#69454 (6 query heads per K/V head, head dim 256) at 8k:
+        // the whole group per dQ item and the pick's K/V rows.
+        SDPABackwardSkipCase{
+            .name = "NIGHTLY_Qwen_PerChip_8k_Heads6",
+            .batch_size = 1U,
+            .num_query_heads = 6U,
+            .num_kv_heads = 1U,
+            .sequence_length = 8192U,
+            .qk_head_dim = 256U,
+            .v_head_dim = 256U,
+            .program_config = {.heads_per_item = 6U, .kv_rows_per_item = 0U}},
+        // The same shape with the program factory's picks.
+        SDPABackwardSkipCase{
+            .name = "NIGHTLY_Qwen_PerChip_8k_Picked",
+            .batch_size = 1U,
+            .num_query_heads = 6U,
+            .num_kv_heads = 1U,
+            .sequence_length = 8192U,
+            .qk_head_dim = 256U,
+            .v_head_dim = 256U,
+            .program_config = {.heads_per_item = 0U, .kv_rows_per_item = 0U}}),
+    [](const ::testing::TestParamInfo<SDPABackwardSkipCase>& info) { return info.param.name; });
+
+// A forced heads_per_item / kv_rows_per_item that the shape or the work split cannot use is rejected, not ignored.
+TEST_F(SDPABackwardTest, Validation_RejectsUnusableGrouping) {
+    using namespace ttml;
+    const SDPABackwardSkipCase causal{
+        .name = "causal", .batch_size = 4U, .num_query_heads = 8U, .num_kv_heads = 2U, .sequence_length = 1024U};
+    const auto in = make_sdpa_bw_skip_inputs(causal, 7U);
+    const auto run = [&](const SDPABackwardSkipCase& c, const SdpaBwSkipInputs& inputs, uint32_t heads, uint32_t rows) {
+        return run_sdpa_bw(c, inputs, {}, {.heads_per_item = heads, .kv_rows_per_item = rows});
+    };
+    EXPECT_THAT(
+        [&] { run(causal, in, 3U, 1U); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("heads_per_item 3 must divide the 4 query heads per key/value head")));
+    EXPECT_THAT(
+        [&] { run(causal, in, 1U, 3U); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("kv_rows_per_item 3 must divide the 32 sequence tiles into an even number of items")));
+    // 32 sequence tiles in items of 32 rows: one item per sequence, which cannot pair.
+    EXPECT_THAT(
+        [&] { run(causal, in, 1U, 32U); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("kv_rows_per_item 32 must divide")));
+
+    // Without a causal mask nothing is paired.
+    SDPABackwardSkipCase no_mask = causal;
+    no_mask.mask_type = metal::AttentionMaskType::None;
+    const auto in_no_mask = make_sdpa_bw_skip_inputs(no_mask, 7U);
+    EXPECT_THAT(
+        [&] { run(no_mask, in_no_mask, 2U, 1U); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("heads_per_item 2 needs causal attention with light/heavy pairing")));
+    EXPECT_THAT(
+        [&] { run(no_mask, in_no_mask, 1U, 2U); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("kv_rows_per_item 2 needs causal attention with light/heavy pairing")));
+}
 
 // The Q op called without `outputs` produces grad_Q and u_scaler, plus grad_gate and the gated dO when given a gate:
 // a gated caller that then feeds the KV op the gated dO, as sdpa_bw does, must get it. The defaulted call has to

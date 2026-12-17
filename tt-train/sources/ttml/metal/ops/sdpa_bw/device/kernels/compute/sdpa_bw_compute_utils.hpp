@@ -104,7 +104,9 @@ void apply_statistics_inplace(const uint32_t cb_attention_weights, const uint32_
 // Loads lse from cb_intermediates via column-broadcast and computes in-place using SFPU.
 // Scores stay in DST at full FP32 — no CB roundtrip, no TF32 truncation.
 // Must be called inside a tile_regs_acquire/commit block, after matmul + mask.
-void apply_softmax_statistics_on_dst(const uint32_t scores_reg, const uint32_t cb_intermediates) {
+// lse_tile_idx: the row's lse tile in cb_intermediates (a dQ work item keeps one per head fronted).
+void apply_softmax_statistics_on_dst(
+    const uint32_t scores_reg, const uint32_t cb_intermediates, const uint32_t lse_tile_idx = 0U) {
     const uint32_t lse_reg = scores_reg + 1U;
 
     // Reconfigure only SrcB for the B2D broadcast (Float32 intermediates).
@@ -119,7 +121,7 @@ void apply_softmax_statistics_on_dst(const uint32_t scores_reg, const uint32_t c
     MATH((llk_math_eltwise_unary_datacopy_init<ckernel::DataCopyType::B2D, DST_ACCUM_MODE, BroadcastType::COL>(
         cb_intermediates)));
 
-    unary_bcast<BroadcastType::COL>(cb_intermediates, /* tile_idx */ 0, lse_reg);
+    unary_bcast<BroadcastType::COL>(cb_intermediates, lse_tile_idx, lse_reg);
 
     sub_binary_tile_init();
     sub_binary_tile(scores_reg, lse_reg, scores_reg);
@@ -132,8 +134,10 @@ void apply_softmax_statistics_on_dst(const uint32_t scores_reg, const uint32_t c
 // This is part of the softmax gradient: dS = P * (dP - u), where u = sum(P * dP) per row.
 // Since O = P @ V, we have dP = dO @ V^T, and u = sum(dO * O) row-wise.
 // The reduction is done via matmul with a column of ones (cb_mat_mul_reduction).
-// Computes u_scalar = rowsum(dO * O). cb_u_scalar_row is always used as scratch for the reduction.
-// PackLocal: leave the result in cb_u_scalar_row for the caller's dS (the caller pops it).
+// Computes u_scalar = rowsum(dO * O), with dO at grad_output_tile_base of cb_grad_output and O at the front of
+// cb_attn_output. The unreduced product goes through cb_scratch (one fp32 tile): cb_u_scalar_row itself when it
+// holds one row's u, another free fp32 CB when it keeps earlier heads' u fronted.
+// PackLocal: push the result to the back of cb_u_scalar_row for the caller's dS (the caller pops it).
 // PackOutput: also pack a copy to cb_u_scaler_output (for DRAM flush to the KV kernel).
 // Both packs happen directly from DST at full FP32 precision, avoiding a separate copy-pack cycle.
 template <bool PackLocal, bool PackOutput>
@@ -144,7 +148,9 @@ void compute_u_scalar_row(
     /*mutmul reduction*/ const uint32_t cb_mat_mul_reduction,
     const uint32_t tiles_per_row,
     const uint32_t scaler_bits,
-    const uint32_t cb_u_scaler_output) {
+    const uint32_t cb_u_scaler_output,
+    const uint32_t grad_output_tile_base,
+    const uint32_t cb_scratch) {
     static_assert(PackLocal || PackOutput, "compute_u_scalar_row: the result must be packed somewhere");
     const uint32_t accum_register = 0;
     // using binary_tiles_init function instead of specific mul_init() because specific one doesn't support
@@ -156,27 +162,27 @@ void compute_u_scalar_row(
         mul_tiles(
             cb_grad_output,
             cb_attn_output,
-            /* tile_idx */ tile_idx,
+            /* tile_idx */ grad_output_tile_base + tile_idx,
             /* tile_idx */ tile_idx,
             /* dst_reg_idx*/ accum_register);
     }
     tile_regs_commit();
 
-    pack_reconfig_data_format(cb_u_scalar_row);
-    cb_reserve_back(cb_u_scalar_row, onetile);
+    pack_reconfig_data_format(cb_scratch);
+    cb_reserve_back(cb_scratch, onetile);
     tile_regs_wait();
-    pack_tile(accum_register, cb_u_scalar_row);
+    pack_tile(accum_register, cb_scratch);
     tile_regs_release();
-    cb_push_back(cb_u_scalar_row, onetile);
+    cb_push_back(cb_scratch, onetile);
 
-    cb_wait_front(cb_u_scalar_row, onetile);
+    cb_wait_front(cb_scratch, onetile);
     tile_regs_acquire();
-    reconfig_data_format(cb_u_scalar_row, cb_mat_mul_reduction);
+    reconfig_data_format(cb_scratch, cb_mat_mul_reduction);
 
     // This call is required to set up the matmul correctly
-    matmul_init(cb_u_scalar_row, cb_mat_mul_reduction, /* transpose */ 0);
+    matmul_init(cb_scratch, cb_mat_mul_reduction, /* transpose */ 0);
     matmul_tiles(
-        cb_u_scalar_row,
+        cb_scratch,
         cb_mat_mul_reduction,
         /* tile_idx */ 0,
         /* tile_idx */ 0,
@@ -184,7 +190,7 @@ void compute_u_scalar_row(
     tile_regs_commit();
 
     tile_regs_wait();
-    cb_pop_front(cb_u_scalar_row, onetile);
+    cb_pop_front(cb_scratch, onetile);
     if constexpr (PackLocal) {
         cb_reserve_back(cb_u_scalar_row, onetile);
         pack_reconfig_data_format(cb_u_scalar_row);
@@ -193,8 +199,8 @@ void compute_u_scalar_row(
 
     if constexpr (PackOutput) {
         cb_reserve_back(cb_u_scaler_output, onetile);
-        // The last configured PACK target is cb_u_scalar_row either way (the scratch pack above).
-        pack_reconfig_data_format(cb_u_scalar_row, cb_u_scaler_output);
+        // The last configured PACK target is cb_u_scalar_row or the scratch pack above, both fp32.
+        pack_reconfig_data_format(PackLocal ? cb_u_scalar_row : cb_scratch, cb_u_scaler_output);
         pack_tile(accum_register, cb_u_scaler_output);
         cb_push_back(cb_u_scaler_output, onetile);
     }
@@ -313,13 +319,16 @@ void compute_gated_grad_output_and_grad_gate(
 // Computes gradient w.r.t. attention weights: dP = dO @ V^T
 // This is the first step in the backward chain from output gradient to score gradient.
 // Input: dO (grad_output) and V (value), Output: dP (grad_attn_weights)
+// The dO and V rows start at their tile bases (a work item keeps several heads' dO or several K/V rows fronted).
 void compute_grad_attn_weights(
     const uint32_t cb_grad_output,
     const uint32_t cb_value,
     const uint32_t tiles_per_row,
     const uint32_t cb_grad_attn_weights,
     const uint32_t cb_prev_pack,
-    const uint32_t scaler_bits) {
+    const uint32_t scaler_bits,
+    const uint32_t grad_output_tile_base = 0U,
+    const uint32_t value_tile_base = 0U) {
     reconfig_data_format(cb_grad_output, cb_value);
     // This call is required to set up the matmul correctly
     matmul_init(cb_grad_output, cb_value, /* transpose */ 1);
@@ -328,8 +337,8 @@ void compute_grad_attn_weights(
         matmul_tiles(
             cb_grad_output,
             cb_value,
-            /* tile_idx */ tile_idx,
-            /* tile_idx */ tile_idx,
+            /* tile_idx */ grad_output_tile_base + tile_idx,
+            /* tile_idx */ value_tile_base + tile_idx,
             /* dst_reg_idx*/ 0);
     }
     tile_regs_commit();
@@ -350,14 +359,16 @@ void compute_grad_attn_weights(
 //   - dP = grad_attn_weights (gradient from dO @ V^T)
 //   - u = u_scalar_row (per-row sum: sum(dO * O))
 //   - scale = 1/sqrt(d_k) applied here for numerical stability in subsequent matmuls
+// u_tile_idx: the row's u tile in cb_u_scalar_row (a dQ work item keeps one per head fronted).
 void compute_grad_scores(
     const uint32_t cb_grad_attn_weights,
     const uint32_t cb_attention_weights,
     const uint32_t cb_u_scalar_row,
     const uint32_t scaler_bits,
-    /* output */ const uint32_t cb_grad_scores) {
+    /* output */ const uint32_t cb_grad_scores,
+    const uint32_t u_tile_idx = 0U) {
     cb_wait_front(cb_grad_attn_weights, onetile);
-    cb_wait_front(cb_u_scalar_row, onetile);
+    cb_wait_front(cb_u_scalar_row, u_tile_idx + 1U);
 
     const uint32_t grad_reg = 0;
     const uint32_t attn_weights_reg = 1U;
@@ -369,7 +380,7 @@ void compute_grad_scores(
         cb_grad_attn_weights,
         cb_u_scalar_row,
         /* tile_idx */ 0,
-        /* tile_idx */ 0,
+        /* tile_idx */ u_tile_idx,
         grad_reg);
 
     reconfig_data_format_srca(cb_grad_attn_weights, cb_attention_weights);
@@ -509,169 +520,59 @@ void compute_attn_weights_transposed(
     cb_push_back(cb_attn_weights_transposed, onetile);
 }
 
-// Computes gradient w.r.t. Query tensor: dQ = dS @ K
-// where dS = scaled gradient w.r.t. scores (already includes 1/sqrt(d_k) scaling).
-// Uses L1 accumulation to accumulate across sequence blocks (do_accumulate=true).
-void update_grad_query(
-    const uint32_t cb_grad_scores,
-    const uint32_t cb_key,
-    const uint32_t cb_grad_query_accum,
+// One row of a gradient accumulator: accum[accum_tile_base + t] (+)= A @ B[b_tile_base + t] for t in [0,
+// tiles_per_row), with A the fronted tile of cb_a, which this pops. Used for dQ += dS @ K, dV += P^T @ dO and dK +=
+// dS^T @ Q. The caller reserves cb_accum once per work item (a row per head or per K/V row) and pushes it after the
+// last update, so the row is packed out of order at its tile index (pack_l1_acc_block): plainly on its first update,
+// with the packer's L1 accumulation afterwards. cb_prev_srca is the actual previous UNPACK-A operand, so the
+// conditional reconfig skips when the formats match.
+void update_grad_row(
+    const uint32_t cb_a,
+    const uint32_t cb_b,
+    const uint32_t cb_accum,
     const uint32_t tiles_per_row,
     const uint32_t block_size,
-    const bool do_accumulate = false) {
-    cb_wait_front(cb_grad_scores, onetile);
-
-    // 2-arg pack_reconfig: skip reprogram if new PACK format matches the previously-configured one.
-    pack_reconfig_data_format(cb_grad_scores, cb_grad_query_accum);
-    // First iteration: reserve space for result
-    // Subsequent iterations: enable L1 accumulation to add to existing values
-    if (!do_accumulate) {
-        cb_reserve_back(cb_grad_query_accum, tiles_per_row);
-    } else {
-        // This function would ideally be called after other initialization functions that initialize the packer for a
-        // specific operation.
-        pack_reconfig_l1_acc(true);
-    }
-
-    for (uint32_t tile_idx = 0; tile_idx < tiles_per_row; tile_idx += block_size) {
-        tile_regs_acquire();
-        reconfig_data_format_srca(cb_grad_query_accum, cb_key);
-        matmul_init(cb_grad_scores, cb_key, /*transpose*/ 0);
-        for (uint32_t block_idx = 0; block_idx < block_size; ++block_idx) {
-            matmul_tiles(
-                cb_grad_scores,
-                cb_key,
-                /* tile_idx */ 0,
-                /* tile_idx */ tile_idx + block_idx,
-                /* dst_reg_idx*/ block_idx);
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t block_idx = 0; block_idx < block_size; ++block_idx) {
-            pack_tile(/*dst_reg_idx*/ block_idx, cb_grad_query_accum);
-        }
-        tile_regs_release();
-    }
-
-    if (do_accumulate) {
-        pack_reconfig_l1_acc(false);
-        cb_pop_front(cb_grad_query_accum, tiles_per_row);
-        cb_reserve_back(cb_grad_query_accum, tiles_per_row);
-    }
-
-    cb_push_back(cb_grad_query_accum, tiles_per_row);
-    cb_pop_front(cb_grad_scores, onetile);
-}
-
-// Computes gradient w.r.t. Value tensor: dV = P^T @ dO
-// P^T is produced in DST and packed to cb_attn_weights_transposed by
-// compute_grad_scores_and_transposes, or by compute_attn_weights_transposed without grad_K —
-// no transpose roundtrip here.
-// Uses L1 accumulation to accumulate across sequence blocks and query heads (do_accumulate=true).
-void update_grad_value(
-    const uint32_t cb_attn_weights_transposed,
-    const uint32_t cb_grad_output,
-    const uint32_t cb_grad_value_accum,
-    const uint32_t tiles_per_row,
-    const uint32_t block_size,
-    const bool do_accumulate = false) {
-    // grad_V = Attention^T @ grad_output
-    cb_wait_front(cb_attn_weights_transposed, onetile);
-
-    // 2-arg pack_reconfig: skip reprogram if new PACK format matches the previously-configured one.
-    // The previous PACK target is cb_attn_weights_transposed (packed last by
-    // compute_grad_scores_and_transposes or compute_attn_weights_transposed).
-    pack_reconfig_data_format(cb_attn_weights_transposed, cb_grad_value_accum);
-    // First iteration: reserve space for result
-    // Subsequent iterations: enable L1 accumulation to add to existing values
-    if (!do_accumulate) {
-        cb_reserve_back(cb_grad_value_accum, tiles_per_row);
-    } else {
-        pack_reconfig_l1_acc(true);
-    }
-
-    for (uint32_t tile_idx = 0; tile_idx < tiles_per_row; tile_idx += block_size) {
-        tile_regs_acquire();
-        reconfig_data_format_srca(cb_grad_value_accum, cb_grad_output);
-        matmul_init(cb_attn_weights_transposed, cb_grad_output, /*transpose*/ 0);
-        for (uint32_t block_idx = 0; block_idx < block_size; ++block_idx) {
-            matmul_tiles(
-                cb_attn_weights_transposed,
-                cb_grad_output,
-                /* tile_idx */ 0,
-                /* tile_idx */ tile_idx + block_idx,
-                /* dst_reg_idx*/ block_idx);
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t block_idx = 0; block_idx < block_size; ++block_idx) {
-            pack_tile(/*dst_reg_idx*/ block_idx, cb_grad_value_accum);
-        }
-        tile_regs_release();
-    }
-
-    if (do_accumulate) {
-        pack_reconfig_l1_acc(false);
-        cb_pop_front(cb_grad_value_accum, tiles_per_row);
-        cb_reserve_back(cb_grad_value_accum, tiles_per_row);
-    }
-
-    cb_push_back(cb_grad_value_accum, tiles_per_row);
-    cb_pop_front(cb_attn_weights_transposed, onetile);
-}
-
-// Computes gradient w.r.t. Key tensor: dK = dS^T @ Q
-// dS^T is produced in DST and packed to cb_grad_scores_transposed by
-// compute_grad_scores_and_transposes — no transpose roundtrip here.
-// cb_prev_pack / cb_prev_srca are the actual previous PACK target and UNPACK-A operand
-// (cb_grad_value_accum / cb_grad_output when called after update_grad_value), so the
-// conditional reconfigs skip when formats match.
-// Uses L1 accumulation to accumulate across sequence blocks and query heads (do_accumulate=true).
-void update_grad_key(
-    const uint32_t cb_grad_scores_transposed,
-    const uint32_t cb_query,
-    const uint32_t cb_grad_key_accum,
-    const uint32_t tiles_per_row,
-    const uint32_t block_size,
-    const uint32_t cb_prev_pack,
+    const uint32_t accum_tile_base,
+    const uint32_t b_tile_base,
     const uint32_t cb_prev_srca,
-    const bool do_accumulate = false) {
-    cb_wait_front(cb_grad_scores_transposed, onetile);
-
-    // 2-arg pack_reconfig: skip reprogram if new PACK format matches the previously-configured one.
-    pack_reconfig_data_format(cb_prev_pack, cb_grad_key_accum);
-    if (!do_accumulate) {
-        cb_reserve_back(cb_grad_key_accum, tiles_per_row);
-    } else {
-        pack_reconfig_l1_acc(true);
-    }
+    const bool do_accumulate) {
+    cb_wait_front(cb_a, onetile);
 
     for (uint32_t tile_idx = 0; tile_idx < tiles_per_row; tile_idx += block_size) {
         tile_regs_acquire();
-        reconfig_data_format_srca(cb_prev_srca, cb_query);
-        matmul_init(cb_grad_scores_transposed, cb_query, /*transpose*/ 0);
+        reconfig_data_format_srca(cb_prev_srca, cb_b);
+        matmul_init(cb_a, cb_b, /*transpose*/ 0);
         for (uint32_t block_idx = 0; block_idx < block_size; ++block_idx) {
             matmul_tiles(
-                cb_grad_scores_transposed,
-                cb_query,
+                cb_a,
+                cb_b,
                 /* tile_idx */ 0,
-                /* tile_idx */ tile_idx + block_idx,
+                /* tile_idx */ b_tile_base + tile_idx + block_idx,
                 /* dst_reg_idx*/ block_idx);
         }
         tile_regs_commit();
+        pack_l1_acc_block(cb_accum, /* first_block */ !do_accumulate, block_size, accum_tile_base + tile_idx);
+    }
+    cb_pop_front(cb_a, onetile);
+}
+
+// Copies num_tiles tiles from tile_base of the fronted fp32 accumulator to cb_output (in its format). The caller
+// waits for and pops the accumulator.
+void pack_accum_row_to_output(
+    const uint32_t cb_accum, const uint32_t cb_output, const uint32_t tile_base, const uint32_t num_tiles) {
+    cb_reserve_back(cb_output, num_tiles);
+
+    pack_reconfig_data_format(cb_output);
+    reconfig_data_format(cb_accum, cb_accum);
+
+    copy_init(cb_accum);
+    for (uint32_t tile_idx = 0; tile_idx < num_tiles; ++tile_idx) {
+        tile_regs_acquire();
+        copy_tile(cb_accum, tile_base + tile_idx, /* register idx */ 0);
+        tile_regs_commit();
         tile_regs_wait();
-        for (uint32_t block_idx = 0; block_idx < block_size; ++block_idx) {
-            pack_tile(/*dst_reg_idx*/ block_idx, cb_grad_key_accum);
-        }
+        pack_tile(/* register idx */ 0, cb_output);
         tile_regs_release();
     }
-
-    if (do_accumulate) {
-        pack_reconfig_l1_acc(false);
-        cb_pop_front(cb_grad_key_accum, tiles_per_row);
-        cb_reserve_back(cb_grad_key_accum, tiles_per_row);
-    }
-
-    cb_push_back(cb_grad_key_accum, tiles_per_row);
-    cb_pop_front(cb_grad_scores_transposed, onetile);
+    cb_push_back(cb_output, num_tiles);
 }
