@@ -17,3 +17,4 @@ Box lane folder: /mnt/raid/smarton/fasth3-c21u08/t2034. Data here: /home/smarton
 
 ## State (append only)
 - 12-17 (run 8226): files built, plan j5 = 4 cells, 12 timed clips, about 444 s in its processes, AdaLN rows 99. No job sent yet.
+- 12-16 18:21 PST (run 8226): job j5-1 sent through the yyz2-c21u08 broker by chain2034-box.sh (detached t2034-box, state /home/smarton/fasth3/data/t2034/box-chain.state, rc file in run 8226). Next: when the chain ends read data/t2034/read/{sol12,secs-j5*.txt}, judge-sol12.txt, look at pairs in private/web-default-beyond-list/sol12, post ROWS web default sol12 + VERDICT, result.json.
