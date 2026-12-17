@@ -546,7 +546,9 @@ messages gets the chat template, with the tool schemas in the system prompt. The
 
 A completion holds all turns and the tool responses. The tool-response tokens have log-prob 0.0 and
 `RolloutBatch.loss_mask` 0.0, so the GRPO loss uses only the sampled tokens (also the `<|im_end|>` after
-`</tool_call>`). The reward functions get the decoded completion with all turns.
+`</tool_call>`). The reward functions get the decoded completion with all turns. A row that ends on a tool call
+(the tool responses do not fit `max_completion_length`, or `max_turns` ends) ends with `<|im_end|>`, so
+`mask_truncated_completions` keeps it, as in TRL.
 
 ---
 
