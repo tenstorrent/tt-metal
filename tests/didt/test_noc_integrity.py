@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """NOC data integrity on OpTestBase: finds NOC paths that corrupt data or hang, and names the chip, source, destination
-and NOC affected. It replaces the deployment C++ NOC test (its Noc01 case is the tensix case here). The Ethernet-source
-cases, eth (the C++ test's Noc00), eth_txns and eth_mcast, moved to the C++ gtest tests/didt/noc_eth (NocEth.Eth,
-NocEth.EthTxns and NocEth.EthMcast), with the same settings and log lines.
+and NOC affected. It replaces the deployment C++ NOC test (its Noc01 case is the from_tensix_unicast_burst8 case
+here). The Ethernet-source cases, from_eth_unicast_burst8 (the C++ test's Noc00), from_eth_unicast_burst1 and
+from_eth_multicast, moved to the C++ gtest tests/didt/noc_eth (NocFromEth.UnicastBurst8, NocFromEth.UnicastBurst1 and
+NocFromEth.Multicast), with the same settings and log lines.
 
 On OpTestBase the screen gets the didt harness: determinism checks against a reference and the VF
 sweep (--didt-vf-sweep, --enable-vdd-offsets). Each pass is also judged on its own (status and mismatch counts in every
@@ -20,32 +21,37 @@ packet of the slice but the last holds the VC), at the full packet size or at on
 VC and packet size. One OpTestBase iteration is one such full pass. A destination pair fails on any mismatch, a
 write/read barrier timeout, or not being reached at all.
 
-Cases (the `case` parameter):
-  tensix      the four corner Tensix cores to every destination; one transaction type, burst 8. Tells a source-side
-              fault from a destination-side one.
-  tensix_all  every Tensix core to every Ethernet core, and the four corners to every destination too; all 16
-              transaction types, burst 1 (the C++ test's Noc01 since #66133). Covers Tensix-to-Ethernet paths.
-  tensix_mcast  multicast: every Tensix core to its next core in each NOC's direction (NOC0 east and south, NOC1 west
-              and north): a chain over every router hop between neighbours, through harvested and non-worker
-              columns (SYS-5241); the four corners to the whole grid, their own row and column, and the opposite
-              row and column. All 16 multicast transaction types, burst 1. Every core that receives is read back.
-  pcie_mcast  multicast from the host through each chip's PCIe tile, as firmware load sends binaries and launch
-              messages: each pattern as a slice and a 4-byte flag to the Tensix grid, its first and last row and
-              column, every core read back by the host, NOC0 then NOC1 (NOC_TEST_PCIE_NOCS=0: NOC0 only, as firmware
-              load uses it). No kernel runs.
+Cases (the `case` parameter), named for who sends, unicast or multicast, and how many writes are in flight (burst):
+  from_tensix_unicast_burst8
+      the four corner Tensix cores to every destination; one transaction type, burst 8. Tells a source-side fault
+      from a destination-side one.
+  from_tensix_unicast_burst1
+      every Tensix core to every Ethernet core, and the four corners to every destination too; all 16 transaction
+      types, burst 1 (the C++ test's Noc01 since #66133). Covers Tensix-to-Ethernet paths.
+  from_tensix_multicast
+      multicast: every Tensix core to its next core in each NOC's direction (NOC0 east and south, NOC1 west and
+      north): a chain over every router hop between neighbours, through harvested and non-worker columns (SYS-5241);
+      the four corners to the whole grid, their own row and column, and the opposite row and column. All 16
+      multicast transaction types, burst 1. Every core that receives is read back.
+  from_host_multicast
+      multicast from the host through each chip's PCIe tile, as firmware load sends binaries and launch messages:
+      each pattern as a slice and a 4-byte flag to the Tensix grid, its first and last row and column, every core
+      read back by the host, NOC0 then NOC1 (NOC_TEST_PCIE_NOCS=0: NOC0 only, as firmware load uses it). No kernel
+      runs.
 The multicast cases need TT_METAL_SLOW_DISPATCH_MODE=1. Destinations: every Tensix core (rows limited by
-NOC_TEST_TENSIX_ROWS, which limits the tensix_all sources too), the free L1 of every Ethernet core, and every DRAM bank
-(addressed by bank through the firmware's per-NOC bank table). Each source writes to its own slot in every destination;
-when the sources' slots do not all fit in Ethernet L1, sources run in waves that reuse the slots.
+NOC_TEST_TENSIX_ROWS, which limits the from_tensix_unicast_burst1 sources too), the free L1 of every Ethernet core, and
+every DRAM bank (addressed by bank through the firmware's per-NOC bank table). Each source writes to its own slot in
+every destination; when the sources' slots do not all fit in Ethernet L1, sources run in waves that reuse the slots.
 On Blackhole also, wherever they can be tested safely: host memory through the PCIe tile (slow dispatch, packets of at
 most 16 KB), ARC's telemetry table (read only, compared with the host's copy; watcher off) and the X280 tiles' LIM
 (cores held in reset, watcher off, packets of at most 4 KB), these three on the unlinked transaction types only.
 NOC_TEST_PCIE, NOC_TEST_ARC and NOC_TEST_X280: 0 off, 1 fail when unsafe, 2 skip with a warning (the default).
 NOC_TEST_DRAM_ALL_NIUS=1 (opt-in) adds the other GDDR NIUs: it needs DRISC firmware off since the last chip reset
 (TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0), and NOC1 never targets a channel's NOC0 endpoint (SYS-1419).
-Like the Tensix and DRAM destinations, these are left out for the tensix_all sources that target Ethernet cores only.
+Like the Tensix and DRAM destinations, these are left out for the from_tensix_unicast_burst1 sources that target
+Ethernet cores only.
 
-Multicast (tensix_mcast) reaches Tensix cores only. Its transaction types are 16-31 (NOC_TXN_MCAST): linked and 64 B
+Multicast (from_tensix_multicast) reaches Tensix cores only. Its types are 16-31 (NOC_TXN_MCAST): linked and 64 B
 as for unicast, on VC 4 or VC 5 (the broadcast VCs), with or without loopback (the sender writes its own slot too;
 run only where it is inside the rectangle). A rectangle is its cores' bounding box in virtual coordinates, swapped
 on NOC1, so it spans the non-worker and harvested columns between them, which neither receive nor ack. Every core in it
@@ -76,15 +82,15 @@ waiting for it, and a failing record is kept until the next check reads it. The 
 the run's last pass are checks too (OpTestBase.holds_results), so every pass is judged, at the point it ran at.
 
 Settings: NOC_TEST_ITERATIONS (pattern passes per pair, 1, at least 1),
-NOC_TEST_SLICE_SIZE (4096), NOC_TEST_PACKET_SIZE (2048), NOC_TEST_BURST (8 for tensix, 1 for the others),
-NOC_TEST_VC (2: the tensix case's VC), NOC_TEST_TXN_MASK (bit n runs transaction type n; overrides the case's;
-bits 16-31, the multicast types, for tensix_mcast only),
+NOC_TEST_SLICE_SIZE (4096), NOC_TEST_PACKET_SIZE (2048), NOC_TEST_BURST (8 for from_tensix_unicast_burst8, 1 for the
+others), NOC_TEST_VC (2: the from_tensix_unicast_burst8 case's VC), NOC_TEST_TXN_MASK (bit n runs transaction type n;
+overrides the case's; bits 16-31, the multicast types, for from_tensix_multicast only),
 NOC_TEST_TENSIX_ROWS (0 = all), NOC_TEST_TIMEOUT_MS (2000), NOC_TEST_EXIT_ON_HANG (1: after naming a wedged chip the
 process exits with code 3 instead of closing the mesh, which would wait on it forever). NOC_TEST_DRY_RUN=1 launches no kernels, to check that
 every pair then fails.
 NOC_TEST_EVERY_TENSIX=1 replaces the case's sources with every Tensix core, each to every destination:
 a diagnostic rerun after a failure (didt runner fallback noc_every_tensix), with many more routes into each tile.
-It has no effect on tensix_mcast, where every Tensix core already sends.
+It has no effect on from_tensix_multicast, where every Tensix core already sends.
 NOC_TEST_INJECT_TXN=n (test only) flips one read-back bit of transaction type n in every pattern pass, on the chip
 NOC_TEST_INJECT_CHIP (metal id; default every chip) and destination NOC_TEST_INJECT_DEST ("x-y" as the kernel gets it:
 virtual for cores, 65535-<bank> for a DRAM bank; default every destination), to check what the reports name.
@@ -97,7 +103,7 @@ every source has finished (NOC_TEST_WAIT_S, default the kernel's worst case plus
 (DEBUG) "NOC integrity: waiting on chip <metal id> (<where>) pass <p> NOC<n> batch <b>", and if the wait times out
 or a read fails (a hung NOC fails the read with an MMIO timeout) it logs (ERROR) "NOC integrity: chip <metal id>
 (<where>) timed out|failed pass <p> NOC<n> batch <b>: ...", then where each unfinished source stopped, and re-raises.
-tensix_mcast names its launch after the batch: "(hops 2 of 5)", "(corner 12-9, 1 of 3)".
+from_tensix_multicast names its launch after the batch: "(hops 2 of 5)", "(corner 12-9, 1 of 3)".
 
 Output. Every line names a chip as "chip <metal id> (UBB<tray> ASIC<n> /dev/tenstorrent/<N> <PCI BDF>)" (just
 "(pci <N>)" if the cluster descriptor cannot be read).
@@ -172,13 +178,13 @@ MCAST_INSIDE, MCAST_SELF, MCAST_LEAK, MCAST_FIRST, MCAST_POISON = 0x40000, 0x800
 MCAST_SYNC_FLAG, MCAST_SYNC_ATOMIC, MCAST_COUNTER_OFFSET, MCAST_SYNC_BYTES, MCAST_ATOMIC_INCS = 1, 2, 16, 64, 4
 # Per case: sources, transaction types ("vc": NOC_TEST_VC only, unlinked, full packet; "all": all 16), default burst
 CASES = {
-    "tensix": {"sources": "corners", "txns": "vc", "burst": 8},
-    "tensix_all": {"sources": "tensix_all", "txns": "all", "burst": 1},
-    "tensix_mcast": {"sources": "mcast", "txns": "mcast", "burst": 1},
-    "pcie_mcast": {"sources": "pcie_mcast", "txns": "pcie", "burst": 1},
+    "from_tensix_unicast_burst8": {"sources": "corners", "txns": "vc", "burst": 8},
+    "from_tensix_unicast_burst1": {"sources": "tensix_all", "txns": "all", "burst": 1},
+    "from_tensix_multicast": {"sources": "mcast", "txns": "mcast", "burst": 1},
+    "from_host_multicast": {"sources": "pcie_mcast", "txns": "pcie", "burst": 1},
 }
-# pcie_mcast: host multicasts through the PCIe tile have one transaction type, whatever the multicast TLB window sends;
-# its records carry type PCIE_TXN, which txn_str names for that case only (TXN_NAMES)
+# from_host_multicast: host multicasts through the PCIe tile have one transaction type, whatever the multicast TLB
+# window sends; its records carry type PCIE_TXN, which txn_str names for that case only (TXN_NAMES)
 PCIE_TXN = NUM_TXNS
 TXN_NAMES = {}
 STATUS_STALE = 0xBAD0BAD0  # written over every result before a pass: a kernel that never starts cannot pass on old data
@@ -190,8 +196,8 @@ DEST_READ_ONLY = 0x10000  # x flag: only read, compared with golden words after 
 DEST_UNLINKED = 0x20000  # x flag: only the unlinked transaction types (X280)
 
 MAX_DESTS = 64  # destinations per kernel launch (Ethernet kernels are limited in runtime args)
-# Multicast destination slots by role (tensix_mcast): 2 for the hops a core receives (one per direction), then one per
-# corner's fan-out. Per NOC when both NOCs run at once.
+# Multicast destination slots by role (from_tensix_multicast): 2 for the hops a core receives (one per direction),
+# then one per corner's fan-out. Per NOC when both NOCs run at once.
 MCAST_ROLE_SLOTS = 6
 ALIGN = 64
 UNUSED_GALAXY_ETH_CHANNELS = (10, 11)  # unused by design on a Blackhole Galaxy: failures there are only warnings
@@ -346,8 +352,8 @@ def core_layout(base, max_dests, slice_size, num_slots, slot_bytes=None, nocs=1)
 
 
 def host_pattern(pattern, iteration, addr, words, seed):
-    """A slice the host multicasts (pcie_mcast), in the kernel's six kinds: walking ones and zeroes, checkerboard and
-    its inverse, address, PRBS."""
+    """A slice the host multicasts (from_host_multicast), in the kernel's six kinds: walking ones and zeroes,
+    checkerboard and its inverse, address, PRBS."""
     i = np.arange(words, dtype=np.uint64)
     if pattern in (0, 1):
         v = np.left_shift(np.uint64(1), (i + iteration) % 32)
@@ -395,9 +401,10 @@ class Dest:
 
 
 class McastEntry(Dest):
-    """A core read back after a multicast (tensix_mcast), at its virtual x and y: the group's rectangle (virtual, NoC0
-    order), its acks (the cores in it other than the sender), the MCAST_* flags, the shape, e.g. "row" ("row self"
-    for the sender's own slot, "row leak" for the core outside that must keep its poison), and its group's slot."""
+    """A core read back after a multicast (from_tensix_multicast), at its virtual x and y: the group's rectangle
+    (virtual, NoC0 order), its acks (the cores in it other than the sender), the MCAST_* flags, the shape, e.g. "row"
+    ("row self" for the sender's own slot, "row leak" for the core outside that must keep its poison), and its group's
+    slot."""
 
     def __init__(self, x, y, label, rect, acks, flags, shape, slot):
         super().__init__("mcast", x, y, label)
@@ -467,7 +474,8 @@ class NocIntegrityTest(OpTestBase):
         ), "NOC_TEST_PACKET_SIZE must be a positive multiple of 16"
         assert self.p["burst"] >= 1, "NOC_TEST_BURST must be at least 1"
         assert 0 <= self.p["vc"] < 4, "NOC_TEST_VC must be a unicast VC (0-3)"
-        # The tensix case keeps the original screen: one transaction type (NOC_TEST_VC, unlinked, full packet)
+        # from_tensix_unicast_burst8 keeps the original screen: one transaction type (NOC_TEST_VC, unlinked, full
+        # packet)
         default_mask = {"all": ALL_TXNS, "mcast": MCAST_TXNS, "pcie": 1 << PCIE_TXN}.get(
             CASES[case]["txns"], 1 << self.p["vc"]
         )
@@ -547,7 +555,8 @@ class NocIntegrityTest(OpTestBase):
             (x, y): md.worker_core_from_logical_core(ttnn.CoreCoord(x, y)) for y in range(rows) for x in range(grid.x)
         }
 
-        # The tensix case keeps its corners of the whole grid; tensix_all takes the corners of the rows under test
+        # from_tensix_unicast_burst8 keeps its corners of the whole grid; from_tensix_unicast_burst1 takes the corners
+        # of the rows under test
         corner_rows = rows if self.sources_kind in ("tensix_all", "every_tensix") else grid.y
         corners = sorted(
             {(0, 0), (grid.x - 1, 0), (0, corner_rows - 1), (grid.x - 1, corner_rows - 1)}, key=lambda c: (c[1], c[0])
@@ -623,10 +632,11 @@ class NocIntegrityTest(OpTestBase):
                 + len(dram_dests)
                 + max(len(c["eth_dests"]) + len(c["extra"]) for c in self.chips.values())
             )
-        # Kernel launches per NOC: batches of MAX_DESTS destinations; tensix_mcast's are its schedule (_mcast_windows)
+        # Kernel launches per NOC: batches of MAX_DESTS destinations; from_tensix_multicast's are its schedule
+        # (_mcast_windows)
         self.windows = [
             (
-                []  # pcie_mcast launches nothing
+                []  # from_host_multicast launches nothing
                 if self.pcie_mcast
                 else self._mcast_windows(grid, rows, noc)
                 if self.mcast
@@ -766,10 +776,10 @@ class NocIntegrityTest(OpTestBase):
         ]
 
     def _mcast_entries(self, grid, rows, s, noc, virt):
-        """The cores source s reads back after its multicasts on noc (tensix_mcast), group by group: a hop chain to its
-        next core in each of the NOC's directions, then, from a corner, its fan-out to the grid, its own row and column
-        (it is inside: its own slot, and a core next to the row or column that must keep its poison) and the opposite
-        row and column (outside); noc_mcast_schedule.py defines both. virt: logical -> virtual."""
+        """The cores source s reads back after its multicasts on noc (from_tensix_multicast), group by group: a hop
+        chain to its next core in each of the NOC's directions, then, from a corner, its fan-out to the grid, its own
+        row and column (it is inside: its own slot, and a core next to the row or column that must keep its poison) and
+        the opposite row and column (outside); noc_mcast_schedule.py defines both. virt: logical -> virtual."""
         lx, ly, gx = s.logical.x, s.logical.y, grid.x
         entries = []
 
@@ -797,9 +807,10 @@ class NocIntegrityTest(OpTestBase):
         return entries
 
     def _pcie_mcast_entries(self, grid, rows, virt):
-        """The cores the host reads back after its multicasts through the PCIe tile (pcie_mcast): the grid of the rows
-        under test, then its first and last row and its first and last column, each of those with the core next to it
-        that must keep its poison. e.lrect is the logical rectangle the host multicasts to. virt: logical -> virtual."""
+        """The cores the host reads back after its multicasts through the PCIe tile (from_host_multicast): the grid of
+        the rows under test, then its first and last row and its first and last column, each of those with the core next
+        to it that must keep its poison. e.lrect is the logical rectangle the host multicasts to. virt: logical ->
+        virtual."""
         gx = grid.x
         groups = [("grid", (0, 0, gx - 1, rows - 1), None)]
         for shape, rect, leak in (
@@ -825,9 +836,9 @@ class NocIntegrityTest(OpTestBase):
         return entries
 
     def _run_pcie_mcast(self):
-        """One pass of pcie_mcast. Per NOC, chip and group, each pattern goes out from the host through the PCIe tile
-        (ExperimentalNocTestHostMulticastWrite: a multicast TLB window, then an L1 barrier) as a slice and as a 4-byte
-        flag, after the leak cores are poisoned; every core is then read back over the host's unicast path
+        """One pass of from_host_multicast. Per NOC, chip and group, each pattern goes out from the host through the
+        PCIe tile (ExperimentalNocTestHostMulticastWrite: a multicast TLB window, then an L1 barrier) as a slice and as
+        a 4-byte flag, after the leak cores are poisoned; every core is then read back over the host's unicast path
         (ttnn.cluster.read_from_core) and compared, one record per core, latched as a kernel's would be."""
         slice_size = self.p["slice_size"]
         words = slice_size // 4
@@ -913,9 +924,9 @@ class NocIntegrityTest(OpTestBase):
         return (s.logical.x, s.logical.y)
 
     def _mcast_windows(self, grid, rows, noc):
-        """The multicast case's launches on noc (tensix_mcast): noc_mcast_schedule.mcast_windows; every source's entries
-        are its hops first, as many for every core, then a corner's fan-out, so each launch reads the same offset of
-        every sender's list."""
+        """The multicast case's launches on noc (from_tensix_multicast): noc_mcast_schedule.mcast_windows; every
+        source's entries are its hops first, as many for every core, then a corner's fan-out, so each launch reads the
+        same offset of every sender's list."""
         hops = len(hop_targets(0, 0, grid.x, rows, noc))
         fanout = {}
         for chip in self.chips.values():
@@ -1006,7 +1017,8 @@ class NocIntegrityTest(OpTestBase):
         return s.noc_dests(noc)[w.offset : w.offset + w.size]
 
     def _batch_str(self, noc, batch):
-        """The batch as "batch <b>/<n>", and the launch's name where it has one (tensix_mcast: "hops 2 of 5")."""
+        """The batch as "batch <b>/<n>", and the launch's name where it has one (from_tensix_multicast:
+        "hops 2 of 5")."""
         label = self.windows[noc][batch].label
         return f"batch {batch + 1}/{len(self.windows[noc])}" + (f" ({label})" if label else "")
 

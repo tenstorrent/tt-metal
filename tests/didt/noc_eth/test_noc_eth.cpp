@@ -2,11 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// NOC data integrity from Ethernet sources: the C++ twin of the eth, eth_txns and eth_mcast cases of
-// tests/didt/test_noc_integrity.py, run by the didt runner as gtest steps. Same device kernel
-// (tests/tt_metal/tt_metal/deployment/kernels/noc_integrity_kernel.cpp), same NOC_TEST_* settings and the same log
-// lines as the Python test, whose docstring describes the screen. One deliberate difference: when chips do not finish a
-// launch, every one of them is named before the process exits (the Python test names the first such chip).
+// NOC data integrity from Ethernet sources: the C++ twin of tests/didt/test_noc_integrity.py for the cases
+// from_eth_unicast_burst8, from_eth_unicast_burst1 and from_eth_multicast, run by the didt runner as gtest steps. Same
+// device kernel (tests/tt_metal/tt_metal/deployment/kernels/noc_integrity_kernel.cpp), same NOC_TEST_* settings and
+// the same log lines as the Python test, whose docstring describes the screen. One deliberate difference: when chips
+// do not finish a launch, every one of them is named before the process exits (the Python test names the first such
+// chip).
 
 #include <gtest/gtest.h>
 #include <tt-logger/tt-logger.hpp>
@@ -31,9 +32,9 @@
 namespace tt::tt_metal {
 
 // One mesh over the whole system mesh (8x4 on a Galaxy), opened as the Python test's mesh_device fixture opens it
-class NocEth : public MeshDeviceFixtureBase {
+class NocFromEth : public MeshDeviceFixtureBase {
 protected:
-    NocEth() : MeshDeviceFixtureBase(Config{.arch = tt::ARCH::BLACKHOLE, .allow_slow_dispatch = true}) {}
+    NocFromEth() : MeshDeviceFixtureBase(Config{.arch = tt::ARCH::BLACKHOLE, .allow_slow_dispatch = true}) {}
 
     void SetUp() override {
         didt::plain_log_lines();  // before the mesh opens, so every line of the run ends as the Python test's
@@ -50,7 +51,7 @@ protected:
 // OpTestBase.run_op_test as the NOC test runs it: every pass judges itself, the records are held until a check reads
 // them, and the last pass is a check too. With --didt-vf-sweep, every (AICLK, VDD offset) point runs sweep_iterations
 // passes, takes its own reference and ends with a check.
-void NocEth::run(noc_eth::Case test_case) {
+void NocFromEth::run(noc_eth::Case test_case) {
     const didt::DidtArgs args = didt::parse_didt_args(didt::command_line_args());
     // test_noc_integrity.py checks every pass when no interval is given
     const int64_t interval = args.determinism_check_interval > 0 ? args.determinism_check_interval : 1;
@@ -122,10 +123,10 @@ void NocEth::run(noc_eth::Case test_case) {
     }
 }
 
-TEST_F(NocEth, Eth) { run(noc_eth::Case::ETH); }
+TEST_F(NocFromEth, UnicastBurst8) { run(noc_eth::Case::UNICAST_BURST8); }
 
-TEST_F(NocEth, EthTxns) { run(noc_eth::Case::ETH_TXNS); }
+TEST_F(NocFromEth, UnicastBurst1) { run(noc_eth::Case::UNICAST_BURST1); }
 
-TEST_F(NocEth, EthMcast) { run(noc_eth::Case::ETH_MCAST); }
+TEST_F(NocFromEth, Multicast) { run(noc_eth::Case::MULTICAST); }
 
 }  // namespace tt::tt_metal
