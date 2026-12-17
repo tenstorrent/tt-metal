@@ -1354,7 +1354,7 @@ void Sim::closed() {
                 const auto t3 = page_terms(s0);
                 const double wb = double(mw->second);
                 double iss = C::C_PG_ISSUE_DRAM, per = t3[0];
-                // PLN (DESIGN §2.47; FAB's open item, §2.41 item 4): under the fabric bit the stream's NoC1 bias pages
+                // PLN (DESIGN §2.48; FAB's open item, §2.41 item 4): under the fabric bit the stream's NoC1 bias pages
                 // split (astream_out amm_read_page): each page rd1_pieces(bias tile) <= 1 KiB commands, each further
                 // piece its plain issue (RD1_WS_PLAIN); where t3's activation page is not split itself, each page also
                 // lands as that many responses (a header flit each) at the smaller request's channel efficiency

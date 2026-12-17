@@ -16,7 +16,7 @@
 // door's time is the sum over its flows / K_b; the factor = that / the door's time alone (bytes / cap[b]), floored at 1.
 // Which responses are active: each door's active pair is the queue's head pair, taken as a size-biased draw of two flows
 // without replacement by bytes (N14's stand-in for the queue order; the doors independent of each other). PLN
-// (DESIGN §2.47) replaces N14's 32 seeded samples of it by its expectation, in closed form:
+// (DESIGN §2.48) replaces N14's 32 seeded samples of it by its expectation, in closed form:
 //  - the pair probabilities of the size-biased draw: p_u = bytes_u / the door's bytes, w_u = p_u / (1 - p_u),
 //    P{u, v} = p_u w_v + p_v w_u; summed over categories (a link's input ports, or "not on the link"):
 //    P(both in c) = S_c W_c - sum_c w p, P(one in c, one in c') = W_c S_c' + W_c' S_c (S, W: the category's sums of p, w);
@@ -27,7 +27,7 @@
 //  - the flow's E[1 / rate] = the largest of 1 / min(d_b, LINK_B) and its links' E[1 / share] (its bottleneck link in
 //    expectation).
 // No sampling, no iteration: finite sums, deterministic to the bit. Validated against the sampled form's own expectation
-// (512 draws), against the 32-draw default it replaces, and on device data (DESIGN §2.47).
+// (512 draws), against the 32-draw default it replaces, and on device data (DESIGN §2.48).
 // Units: AICLK cycles and B per cycle; the clock enters only through chb (evaluated on kresp_clock's 0.1 GHz grid).
 // P8 (§2.39 step a1) builds the clock-free part once per layout (kresp_prep): flows, routes, banks, the links'
 // ports, the doors' count distributions and the mates' categories.
@@ -356,7 +356,13 @@ struct LState {
     double p = 0.0;
 };
 
-std::vector<std::pair<int, double>> door_kresp_impl(const KPrep& P, std::optional<double> f) {
+// one coupled door's time for one K row (AICLK cycles): T, at least its time alone t = bytes / cap
+struct DoorT {
+    int bank;
+    double T, t;
+};
+
+std::vector<DoorT> door_kresp_impl(const KPrep& P, std::optional<double> f) {
     const double chb = f ? noc::ch_bclk(*f) : DOOR_REF_BCLK;
     const auto& flows = P.flows;
     std::array<double, 8> cap{}, t{}, d{}, kb{};
@@ -454,14 +460,14 @@ std::vector<std::pair<int, double>> door_kresp_impl(const KPrep& P, std::optiona
             }
         }
     }
-    std::vector<std::pair<int, double>> out;
+    std::vector<DoorT> out;
     for (const auto& [b, ks] : P.by_bank) {
         double s = 0.0;
         for (size_t i = 0; i < ks.size(); ++i) {
             const double sh = double(flows[ks[i]].bytes) * einv[ks[i]];
             s = i == 0 ? sh : s + sh;
         }
-        out.emplace_back(b, std::max(1.0, s / kb[size_t(b)] / t[b]));
+        out.push_back(DoorT{b, std::max(t[b], s / kb[size_t(b)]), t[b]});
     }
     return out;
 }
@@ -475,23 +481,51 @@ double kresp_clock(double f) {
     return cost::py_round(std::min(std::max(g, clk::F_MIN), clk::F_MAX), 3);
 }
 
-std::vector<std::pair<int, double>> door_kresp(
-    const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
-    std::optional<double> f) {
+namespace {
+// The doors' times at a kresp_clock grid point, made non-increasing in AICLK cycles as the clock falls (PLN, DESIGN
+// §2.48; FIT's trace, 2026-12-17). The links' capacity is LINK_B per AICLK cycle at every clock and a channel serves
+// more bytes per AICLK cycle at a lower clock (CH_GBPS / f), so any schedule of the K row's responses that is feasible
+// at a clock f' stays feasible at every f < f': a door's time in cycles cannot rise as f falls. The expectation above
+// is stationary (each competing door's active pair present all the time, at its channel share): at a lower clock the
+// competitors offer more bytes per cycle and its shares fall, though they then finish sooner and leave the links (the
+// stationary form cannot see that). So T(f) = min(T_stationary(f), T(the next grid point up)), down from F_MAX.
+std::shared_ptr<const std::vector<DoorT>> door_times(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb,
+                                                     const Segs& segs, Place place, bool corner,
+                                                     std::optional<double> f) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, std::optional<double>>;
-    thread_local std::map<K, std::shared_ptr<const std::vector<std::pair<int, double>>>> memo;
+    thread_local std::map<K, std::shared_ptr<const std::vector<DoorT>>> memo;
     const K key{geo, Nt, pcn, w_tb, segs, place, corner, f};
     auto it = memo.find(key);
     if (it != memo.end()) {
-        return *it->second;
+        return it->second;
     }
-    auto v = std::make_shared<const std::vector<std::pair<int, double>>>(
-        door_kresp_impl(*kresp_prep_ptr(geo, Nt, pcn, w_tb, segs, place, corner), f));
+    auto v = door_kresp_impl(*kresp_prep_ptr(geo, Nt, pcn, w_tb, segs, place, corner), f);
+    if (f) {
+        const double up = kresp_clock(std::min(*f + KRESP_F_STEP, clk::F_MAX));
+        if (up > *f) {
+            const auto hi = door_times(geo, Nt, pcn, w_tb, segs, place, corner, up);
+            for (size_t i = 0; i < v.size(); ++i) {  // the same KPrep: the same banks in the same order
+                v[i].T = std::min(v[i].T, (*hi)[i].T);
+            }
+        }
+    }
+    auto sp = std::make_shared<const std::vector<DoorT>>(std::move(v));
     if (memo.size() >= 8192) {
         memo.clear();
     }
-    memo.emplace(key, v);
-    return *v;
+    memo.emplace(key, sp);
+    return sp;
+}
+}  // namespace
+
+std::vector<std::pair<int, double>> door_kresp(
+    const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
+    std::optional<double> f) {
+    std::vector<std::pair<int, double>> out;
+    for (const auto& d : *door_times(geo, Nt, pcn, w_tb, segs, place, corner, f)) {
+        out.emplace_back(d.bank, std::max(1.0, d.T / d.t));
+    }
+    return out;
 }
 
 }  // namespace ttnn::experimental::prim::automatmul::cost1d

@@ -1339,7 +1339,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     b.dtype = dtype;
     const bool tr = cfg.tr;
     b.tr = tr;
-    // PLN (DESIGN §2.47; FAB's open item, §2.41 item 4): the fused bias read under the fabric bit. The in1 sender reads
+    // PLN (DESIGN §2.48; FAB's open item, §2.41 item 4): the fused bias read under the fabric bit. The in1 sender reads
     // its pcn bias tiles after the K loop (mm2d_in1_sender_writer FUSE_BIAS: once per program, or once per output block
     // with more than one output block in N) and holds its RISC on their read barrier before multicasting them. The
     // transposed program reads on NoC1, so under the bit each tile is rd1_pieces(bias_tb) <= 1 KiB commands (amm_read_acc):
