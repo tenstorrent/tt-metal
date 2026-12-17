@@ -374,10 +374,10 @@ def test_mhc_wrap_real_sublayer(device, T, f_kind):
 
 
 def _v41_check(name, expected, actual):
-    # Blackhole, 2026-12-17, one run of both test_v41_*_handoff cases below (24 comparisons,
-    # 32 synthetic and 160 Flash-1017 embedding rows): min PCC 0.999998, max NRMSE 0.002298.
-    # In the synthetic case transposing comb on the FFN step still gives PCC 0.999173,
-    # but NRMSE rises to 0.040795. Using the current pre instead of the carry gives 0.067918.
+    # Blackhole, 2026-12-17: pytest models/demos/deepseek_v3_d_p/tests/pcc/test_mhc.py -k v41
+    # One run, 24 checks on 32 synthetic and 160 Flash-1017 rows: min PCC 0.999998, max NRMSE 0.002298.
+    # Bypassing the synthetic callback failed attn.streams (PCC 0.994534, NRMSE 0.432).
+    # Transposing comb in the synthetic FFN oracle gives PCC 0.999654 but NRMSE 0.026456.
     assert_accurate(
         expected.reshape(1, 1, expected.shape[0], -1),
         ttnn.to_torch(actual),
@@ -387,7 +387,7 @@ def _v41_check(name, expected, actual):
     )
 
 
-def _check_v41_handoff(device, cfg, x, pre, parameters):
+def _check_v41_handoff(device, cfg, x, pre, parameters, *, double_sublayer=False):
     """V4.1 collapses with the preceding pre, then carries the new one into the next sublayer."""
     streams, carry = _up_x(device, x[None]), _up(device, pre[None, None])
     for step, (fn, base, scale) in parameters.items():
@@ -396,16 +396,17 @@ def _check_v41_handoff(device, cfg, x, pre, parameters):
         logits = F.linear(flat, fn) * torch.rsqrt(flat.square().mean(-1, keepdim=True) + cfg.norm_eps)
         next_pre, post, comb = parametrize(logits, scale, base, cfg)
         collapsed = torch.einsum("ti,tih->th", pre, x)
-        x = torch.einsum("tij,tih->tjh", comb, x) + post.unsqueeze(-1) * collapsed.unsqueeze(1)
+        output = 2 * collapsed if double_sublayer else collapsed
+        x = torch.einsum("tij,tih->tjh", comb, x) + post.unsqueeze(-1) * output.unsqueeze(1)
         pre = next_pre
         for name, ref, got in zip(("pre", "post", "comb"), (pre, post, comb), wrap.hc_mixes(streams)):
             _v41_check(f"{step}.{name}", ref, got)
 
-        def identity(h):
+        def sublayer(h):
             _v41_check(f"{step}.collapse", collapsed, h)
-            return h
+            return ttnn.add(h, h) if double_sublayer else h
 
-        streams, carry = wrap.forward_with_pre(streams, carry, identity)
+        streams, carry = wrap.forward_with_pre(streams, carry, sublayer)
         _v41_check(f"{step}.streams", x, streams)
         _v41_check(f"{step}.carry", pre, carry)
 
@@ -417,7 +418,8 @@ def test_v41_pre_handoff(device, expect_error):
     x = torch.randn(32, cfg.n, cfg.dim, generator=g) * 1e-4
     pre = torch.rand(32, cfg.n, generator=g)
     params = {"attn": _params(cfg, 0.1, 10), "ffn": _params(cfg, 0.1, 20)}
-    _check_v41_handoff(device, cfg, x, pre, params)
+    # Doubling the collapsed stream makes a bypassed callback observable.
+    _check_v41_handoff(device, cfg, x, pre, params, double_sublayer=True)
     wrap = TtMHCWrap(device, cfg, *params["attn"])
     with expect_error(ValueError, "one pre coefficient"):
         wrap.forward_with_pre(_up_x(device, x[None]), _up(device, pre[None, None, :, :-1]), lambda h: h)
