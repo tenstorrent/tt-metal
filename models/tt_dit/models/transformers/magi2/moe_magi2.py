@@ -99,6 +99,10 @@ class CoreMultiHeadMoE(Module):
         self._fused_sems: tuple | None = None
         self.last_routing: ttnn.Tensor | None = None  # the last call's routing [1, hl, R, 3k] uint16, keep_routing
         self.skip_padding = True  # padding rows to no expert (False: routed like any row; for comparisons)
+        # False: no ring balancing, every expert on its own SP device only (the previous group's copies unused; for
+        # comparisons: the per-call plan then never moves an expert)
+        self.ring_balance = True
+        self._own_table: ttnn.Tensor | None = None
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         h, e, d, i = self.num_heads, self.num_experts, self.d, self.inter
@@ -129,6 +133,18 @@ class CoreMultiHeadMoE(Module):
                                                   mesh_axes=[ta, None, None])  # fmt: skip
         if self._expert_table is None:
             self._expert_table = _sp_sharded(self.layout, self._global_ids())
+
+    def _table(self) -> ttnn.Tensor:
+        """The expert table the ops take: with ring balancing every local expert's global id, else the previous
+        group's entries invalid (no rows there)."""
+        if self.ring_balance:
+            return self._expert_table
+        if self._own_table is None:
+            ids = self._global_ids()
+            prev = (torch.arange(ids.shape[1]) % (2 * self.local_experts)) >= self.local_experts
+            ids[:, prev] = 0x7FFFFFFF
+            self._own_table = _sp_sharded(self.layout, ids)
+        return self._own_table
 
     def _global_ids(self) -> torch.Tensor:
         """[sp, hl * 2 E_local]: per SP device and local expert (per head: own group, then the previous device's) its
@@ -195,10 +211,10 @@ class CoreMultiHeadMoE(Module):
                 ttnn.deallocate(t)
 
     def deallocate_weights(self) -> None:
-        for t in (*(self._experts or ()), self._gate_pieces, self._expert_table):
+        for t in (*(self._experts or ()), self._gate_pieces, self._expert_table, self._own_table):
             if t is not None:
                 ttnn.deallocate(t)
-        self._experts = self._gate_pieces = self._expert_table = None
+        self._experts = self._gate_pieces = self._expert_table = self._own_table = None
         self._fused_sems = None
         super().deallocate_weights()
 
@@ -249,16 +265,18 @@ class CoreMultiHeadMoE(Module):
         ttnn.deallocate(x_heads)
         routing_all = all_gather(ccl, routing, dim=2, mesh_axis=sa, use_hyperparams=True)
         ttnn.deallocate(routing)
+        table = self._table()
         counts, offsets, x_row_index, combine_row_index, x_b_all = moe_ops.moe_routing_index_all_gather(
-            routing_all, self._expert_table, hl * self.num_experts, x_b, 2, sa,
+            routing_all, table, hl * self.num_experts, x_b, 2, sa,
             ccl.get_ag_ping_pong_semaphore(sa), barrier_semaphore=ccl.get_barrier_semaphore(sa),
-            num_links=ccl.num_links, topology=ccl.topology, ring_size=lay.sp, experts_per_device=self.local_experts,
+            num_links=ccl.num_links, topology=ccl.topology, ring_size=lay.sp if self.ring_balance else 1,
+            experts_per_device=self.local_experts,
             **ccl.get_ag_hyperparams(x_b.shape),
         )  # fmt: skip
         ttnn.deallocate(x_b)
         gate, up, down = self._experts
         y = moe_ops.per_core_routed_expert_moe(
-            x_a_all, offsets, counts, self._expert_table, gate, up, down, r * lay.sp,
+            x_a_all, offsets, counts, table, gate, up, down, r * lay.sp,
             compute_kernel_config=self.expert_compute, activation=ttnn.RoutedExpertActivation.SwiGluOai,
             x_row_index=x_row_index, dispatched_buffer_tail=x_b_all,
         )  # fmt: skip

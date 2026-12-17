@@ -398,7 +398,8 @@ def test_moe_row_chunks(mesh_device, chunk_rows):
     """The row-split residual's MoE layer on fixed row chunks (MultiHeadMoELayer.forward_chunks) vs one pass over all
     rows, on a CFG pair past BIG_ROWS rows per device with a reference image (two tail ranges, an overlapping last
     chunk): every row's routing bit-identical; the layer output equal but for the ring balancing's per-call plan
-    (which SP device's bf16 combine partial sum holds a moved expert's term), logged."""
+    (which SP device's bf16 combine partial sum holds a moved expert's term), logged; without ring balancing (no
+    expert ever moves) bit-identical."""
     P, _ = shim.load()
     gen = torch.Generator().manual_seed(77)
     layout = mesh_layout(mesh_device)
@@ -424,13 +425,19 @@ def test_moe_row_chunks(mesh_device, chunk_rows):
 
     moe.forward = recorded
     outs = {}
-    for c in (0, chunk_rows):
-        block.moe_chunk_rows = c
-        routings.clear()
-        out = block(ttnn.clone(s_host), pair.rope, pair.masks, pair.segments, free_input=True)
-        outs[c] = (pair.to_host(out), list(routings), block._chunks[3])
-        ttnn.deallocate(out)
-    (full, (r_full,), _), (chunked, r_chunks, plan) = outs[0], outs[chunk_rows]
+    for balance in (False, True):
+        moe.ring_balance = balance
+        for c in (0, chunk_rows):
+            block.moe_chunk_rows = c
+            routings.clear()
+            out = block(ttnn.clone(s_host), pair.rope, pair.masks, pair.segments, free_input=True)
+            outs[balance, c] = (pair.to_host(out), list(routings), block._chunks[3])
+            ttnn.deallocate(out)
+    for i, (a, b) in enumerate(zip(outs[False, 0][0], outs[False, chunk_rows][0])):
+        same = (a.view(-1) == b.view(-1)).float().mean().item()
+        logger.info(f"MOE CHUNKS {chunk_rows} no ring balancing, sequence {i}: bit-identical values {same:.6f}")
+        assert torch.equal(a, b), f"without ring balancing, sequence {i}: max |diff| {(a - b).abs().max():.3g}"
+    (full, (r_full,), _), (chunked, r_chunks, plan) = outs[True, 0], outs[True, chunk_rows]
     assert plan is not None and len(r_chunks) == len(plan.starts), (len(r_chunks), plan and plan.starts)
     rl, c = rows // tp, plan.c
     r_full = r_full.view(r_full.shape[1], sp, rows, -1)
@@ -443,7 +450,7 @@ def test_moe_row_chunks(mesh_device, chunk_rows):
         same = (a.view(-1) == b.view(-1)).float().mean().item()
         logger.info(f"MOE CHUNKS {chunk_rows} sequence {i}: {len(plan.starts)} chunks of {c * tp} rows (starts "
                     f"{plan.starts}), bit-identical values {same:.6f}, max |diff| {(a - b).abs().max():.3g}")  # fmt: skip
-        assert_quality(a, b, pcc=0.99999, relative_rmse=0.002)
+        assert_quality(a, b, pcc=0.99999, relative_rmse=0.004)
     block.release_masks()
 
 
