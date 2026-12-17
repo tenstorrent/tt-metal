@@ -185,8 +185,9 @@ def device_params(request, model_id):
     else:
         mesh_shape = request.node.callspec.params["mesh_device"]
         try:
-            model_defaults = setup["pipeline"].get_device_params(mesh_shape)
-        except (KeyError, ValueError):
+            # run_single_prompt below traces, so ask for the traced variant.
+            model_defaults = setup["pipeline"].get_device_params(mesh_shape, traced=True)
+        except ValueError:
             pytest.skip(f"{model_id} has no device params for mesh shape {mesh_shape}")
 
     # If parametrized (indirect=True), the parametrized values take precedence
