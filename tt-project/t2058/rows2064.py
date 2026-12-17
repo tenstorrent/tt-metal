@@ -12,6 +12,7 @@ No picture verdict here: ltx-rt-mac owns criteria and verdict."""
 import json
 import math
 import os
+import re
 import statistics
 import sys
 from pathlib import Path
@@ -39,6 +40,26 @@ def clips(arm, k):
     return out
 
 
+PHASES = {"r": ["vr"], "v": ["vv"], "t": ["vt", "vb"], "e": ["vb"]}
+
+
+def attention(arm, k):
+    """What the job's own log says the attention ran as: our tree's `attention:` line, the proxy's Sol config at load."""
+    found = ""
+    for ph in PHASES[k]:
+        for f in sorted((Q / arm).glob(f"run-{ph}-*.log")):
+            try:
+                text = f.read_text(errors="replace")
+            except OSError:
+                continue
+            for pat in (r" - attention: ([^\n]{0,160})", r"'sol_config': '([^']{0,200})'", r"'sol_config': (None)"):
+                hits = re.findall(pat, text)
+                if hits:
+                    found = hits[-1].strip()
+                    break
+    return found
+
+
 def cell(arm, k):
     rs = clips(arm, k)
     if not rs:
@@ -64,7 +85,7 @@ def cell(arm, k):
         "box": rs[0]["host"]["box"], "load1": [round(r["host"]["load1"], 1) for r in rs],
         "aiclk": sorted({r["host"].get("aiclk_min") for r in rs} | {r["host"].get("aiclk_max") for r in rs}),
         "jobs": sorted({str(r["job"]) for r in rs}), "sol_lines": [len(r.get("sol_lines") or []) for r in rs],
-        "sol_first": ((rs[0].get("sol_lines") or [""])[0])[:200],
+        "sol_first": ((rs[0].get("sol_lines") or [""])[0])[:200], "attention": attention(arm, k),
         "padded": rs[0].get("padded"), "logical": rs[0].get("logical"),
         "noise_big": {r["seed"]: [big(r)["shape"], big(r)["sha"]] for r in rs},
         "noise_all": {r["seed"]: [x["sha"] for x in r.get("noise") or []] for r in rs},
@@ -78,7 +99,7 @@ def line(c):
     return (f"{c['kind']} ({c['task']} weights): {c['clip_s_median']:.2f} s a clip (seeds {', '.join(map(str, c['seeds']))}: "
             f"{', '.join(f'{x:.2f}' for x in c['clip_s'])}) = {c['forwards']} x {c['forward_s']:.3f} s a forward; split {split}; "
             f"{c['w_chip']} W a chip, {c['box']}, load {'/'.join(map(str, c['load1']))}, clock {'-'.join(map(str, c['aiclk']))} MHz, "
-            f"sparse log lines a clip {c['sol_lines']}, tokens {c['logical']} (padded {c['padded']}), jobs {', '.join(c['jobs'])}")
+            f"attention by the job's log: {c['attention'] or 'no line'}, tokens {c['logical']} (padded {c['padded']}), jobs {', '.join(c['jobs'])}")
 
 
 def main():

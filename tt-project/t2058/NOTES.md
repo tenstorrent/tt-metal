@@ -345,3 +345,17 @@ folders under /home/smarton/fasth3/private/t2058/pairs/vo-n243-*, then write the
 standing) and the ab-check line. A step that failed: read its `$Q/out/<arm>/run-<phase>-*.log` (last 20 lines, first
 error line) before naming a cause; relaunch the chain with T2064_STEPS for what is left (remove `failed-<phase>` first).
 Obligation o1130: progress per job is reported by the chain; receipt only when the rows exist and are checked.
+
+### Task 2064, 06:15 PST 12-17: first row in, rows2064.py reads the attention line from the job's log
+
+- Broker job 410 (`ovc vr`, one try, exit 0): ours with the proxy's Sol settings, picture references, 13.47 s a clip
+  (13.48, 13.47, 13.44) = 6 x 1.856 s a forward; 11.14 forwards + 0.13 set-up + 0.40 text encode + 0.23 reference
+  encode + 0.06 sound decode + 1.42 picture decode + 0.10 residue; 144.7 W a chip, blx04, host load 48, 77510 tokens.
+  Its log line: `attention: Sol-Attn (tau 1.25, dense steps 0, dense layers 0, 9728 rows/device, logical 77510,
+  sink 4934)`: Sol is on, with the 4934 reference tokens in the sink.
+- `sol_lines` of a clip row is 0 on our tree for sparse rows too (task 2058's `ofc` text row: 0 lines at 1.266 s a
+  forward), so it says nothing. rows2064.py now prints the job log's own line (`attention:` on ours, the Sol config of
+  the load line on the proxy). The chain's copy in `$Q/job` was replaced by rename.
+- At 06:08 PST the next submit (`ovd vr`) was refused once: "blx04 held by a live stream". The chain tries again every
+  30 s by itself (up to 600 tries); nothing to do.
+- Next step unchanged: when `$Q/chain2064.done` exists, `rows2064.py --table` and `--json`, then the answer.
