@@ -307,6 +307,62 @@ constexpr bool pack_mask_ok()
 }
 #endif
 
+#if PACK_API_SHIM_PR && defined(LLK_PACK_RECONFIG_SKIP_ALL_API)
+// The compute API's one-tile wait form takes a run-time output's immediates from a table of the kernel's (input, output, face count)
+// profiles (llk_pack_reconfig_table_ok and llk_pack_reconfig_table_case in llk_pack_common_api.h); the same tests here, so that form's
+// writes are the ones reconfig_packer_data_format_imm_and_state makes.
+template <bool is_fp32_dest_acc_en, bool gate>
+constexpr bool pack_reconfig_table_ok()
+{
+    constexpr ckernel::packer::llk_pack_reconfig_imm_t imm =
+        ckernel::packer::llk_pack_reconfig_imm<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
+            pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face);
+    constexpr bool skip_all = (ckernel::packer::llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
+                                   pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face) &
+                               ckernel::packer::LLK_PACK_RECONFIG_SKIP_ALL) != 0;
+    constexpr ckernel::packer::llk_pack_reconfig_profiles_t prof = ckernel::packer::llk_pack_reconfig_profiles(pack_src_format, pack_dst_format, pack_tile_num_faces);
+#if defined(LLK_SIZE_MODE)
+    return false;
+#else
+    return pack_mask_ok<is_fp32_dest_acc_en>() && imm.ok && !skip_all && prof.n >= 1 && prof.n <= ckernel::packer::LLK_PACK_RECONFIG_MAX_PROFILES;
+#endif
+}
+
+template <bool is_fp32_dest_acc_en, std::uint32_t k>
+inline bool pack_reconfig_table_case(const std::uint32_t src, const std::uint32_t dst, const std::uint32_t faces)
+{
+    constexpr ckernel::packer::llk_pack_reconfig_profiles_t prof = ckernel::packer::llk_pack_reconfig_profiles(pack_src_format, pack_dst_format, pack_tile_num_faces);
+    if constexpr (k >= prof.n)
+    {
+        return false;
+    }
+    else
+    {
+        if (src == prof.src[k] && dst == prof.dst[k] && faces == prof.faces[k])
+        {
+            constexpr ckernel::packer::llk_pack_reconfig_imm_t imm =
+                ckernel::packer::llk_pack_reconfig_imm<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), false>(
+                    pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face);
+            ckernel::packer::reconfig_packer_data_format_imm_and_state<
+                is_fp32_dest_acc_en,
+                imm.strides_full,
+                imm.format,
+                imm.section,
+                imm.lf8,
+                imm.threshold,
+                imm.dstacc,
+                imm.ystride,
+                imm.zwstride,
+                prof.src[k],
+                prof.dst[k],
+                prof.faces[k]>();
+            return true;
+        }
+        return pack_reconfig_table_case<is_fp32_dest_acc_en, k + 1>(src, dst, faces);
+    }
+}
+#endif
+
 // The compute API's llk_pack_reconfig_data_format(new_output) (llk_pack_common_api.h), with the LLK's skip mask.
 template <bool is_fp32_dest_acc_en, bool gate = true, bool inl = false>
 inline void pack_reconfig_data_format_body(const std::uint32_t new_output)
@@ -327,6 +383,16 @@ inline void pack_reconfig_data_format_body(const std::uint32_t new_output)
 #else
     constexpr std::uint32_t skip = 0; // the LLK of this tree has no skip mask to compute
 #endif
+#ifdef LLK_PACK_RECONFIG_SKIP_ALL_API
+    if constexpr (inl && pack_reconfig_table_ok<is_fp32_dest_acc_en, gate>())
+    {
+        // the one-tile wait form: the output's profile picks the immediates, any other output the masked reconfigure below
+        if (pack_reconfig_table_case<is_fp32_dest_acc_en, 0>(pack_src_format[output_id], pack_dst_format[output_id], pack_tile_num_faces[output_id]))
+        {
+            return;
+        }
+    }
+#endif
     _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en, skip, inl>(
 #else
     _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en>(
@@ -339,7 +405,103 @@ inline void pack_reconfig_data_format_body(const std::uint32_t new_output)
         false /* partial_face */);
 }
 
+template <bool is_fp32_dest_acc_en>
+inline void pack_reconfig_data_format(const std::uint32_t new_output)
+{
 #if PACK_API_SHIM_PR
+    if constexpr (ckernel::packer::llk_pack_reconfig_u2d_half<is_fp32_dest_acc_en, DST_SYNC_MODE>())
+    {
+        constexpr int kind = ckernel::packer::llk_pack_out32_kind(pack_dst_format);
+        if constexpr (kind == 0)
+        {
+            pack_reconfig_data_format_body<is_fp32_dest_acc_en, false>(new_output);
+            return;
+        }
+        else if constexpr (kind == 2)
+        {
+            if (!ckernel::packer::llk_pack_out32(pack_dst_format[get_output_id(new_output)]))
+            {
+                pack_reconfig_data_format_body<is_fp32_dest_acc_en, false>(new_output);
+                return;
+            }
+        }
+        if (ckernel::packer::pack_short_block)
+        {
+            pack_reconfig_data_format_body<is_fp32_dest_acc_en, false, true>(new_output);
+            return;
+        }
+    }
+#endif
+    pack_reconfig_data_format_body<is_fp32_dest_acc_en, true>(new_output);
+}
+
+#if PACK_API_SHIM_PR
+// The compute API's pack_reconfig_data_format(cb) with a constant cb (llk_pack_reconfig_data_format_ct): the immediate reconfigure.
+template <bool is_fp32_dest_acc_en, std::uint32_t new_output, bool gate, bool inl = false, bool wait = !gate>
+__attribute__((always_inline)) inline void pack_reconfig_data_format_gate()
+{
+    constexpr ckernel::packer::llk_pack_reconfig_imm_t imm =
+        ckernel::packer::llk_pack_reconfig_imm<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
+            pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face);
+    constexpr bool skip_all = (ckernel::packer::llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), gate>(
+                                   pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face) &
+                               ckernel::packer::LLK_PACK_RECONFIG_SKIP_ALL) != 0;
+    if constexpr (
+        !pack_mask_ok<is_fp32_dest_acc_en>() || !imm.ok || skip_all || new_output >= sizeof(pack_dst_format) || pack_src_format[new_output] == static_cast<unsigned char>(DataFormat::Invalid) ||
+        pack_dst_format[new_output] == static_cast<unsigned char>(DataFormat::Invalid))
+    {
+        pack_reconfig_data_format_body<is_fp32_dest_acc_en, gate, inl>(new_output);
+    }
+    else
+    {
+        LLK_ASSERT_FP32_DEST_ACC_EN_MATCHES(is_fp32_dest_acc_en);
+        if constexpr (wait)
+        {
+            TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::UNPACK0);
+        }
+        ckernel::packer::reconfig_packer_data_format_imm_and_state<
+            is_fp32_dest_acc_en,
+            imm.strides_full,
+            imm.format,
+            imm.section,
+            imm.lf8,
+            imm.threshold,
+            imm.dstacc,
+            imm.ystride,
+            imm.zwstride,
+            pack_src_format[new_output],
+            pack_dst_format[new_output],
+            pack_tile_num_faces[new_output]>();
+    }
+}
+
+template <bool is_fp32_dest_acc_en, std::uint32_t new_output>
+__attribute__((always_inline)) inline void pack_reconfig_data_format()
+{
+    if constexpr (ckernel::packer::llk_pack_reconfig_u2d_half<is_fp32_dest_acc_en, DST_SYNC_MODE>() && new_output < sizeof(pack_dst_format))
+    {
+        if constexpr (ckernel::packer::llk_pack_out32(pack_dst_format[new_output]))
+        {
+            if (ckernel::packer::pack_short_block)
+            {
+                pack_reconfig_data_format_gate<is_fp32_dest_acc_en, new_output, false, true>();
+            }
+            else
+            {
+                pack_reconfig_data_format_gate<is_fp32_dest_acc_en, new_output, true>();
+            }
+        }
+        else
+        {
+            pack_reconfig_data_format_gate<is_fp32_dest_acc_en, new_output, false>();
+        }
+    }
+    else
+    {
+        pack_reconfig_data_format_gate<is_fp32_dest_acc_en, new_output, true>();
+    }
+}
+
 // The compute API's pack_block<ntiles, acc, kt>: the form tables, or arm_form ('T', 'B', 'W') as a constant output that always takes it.
 template <std::uint32_t ntiles, bool is_fp32_dest_acc_en, std::uint32_t matmul_kt = 0, char arm_form = 0>
 __attribute__((always_inline)) inline void pack_block(const std::uint32_t start_tile_index, const std::uint32_t output)

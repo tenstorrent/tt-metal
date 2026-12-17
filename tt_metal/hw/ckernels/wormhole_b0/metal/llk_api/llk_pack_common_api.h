@@ -234,6 +234,29 @@ inline void llk_pack_reconfig_data_format(const std::uint32_t old_output, const 
 }
 
 /**
+ * llk_pack_reconfig_data_format for an output known at compile time (the constant call sites of pack_reconfig_data_format):
+ * here the same reconfigure as with the output at run time.
+ */
+template <bool is_fp32_dest_acc_en, std::uint32_t new_output>
+inline void llk_pack_reconfig_data_format_ct() {
+    llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(new_output);
+}
+
+/**
+ * llk_pack_reconfig_data_format(old_output, new_output) for a new output known at compile time: here the same call as with
+ * both outputs at run time. The first form takes old_output at run time, the second at compile time.
+ */
+template <bool is_fp32_dest_acc_en, std::uint32_t new_output>
+inline void llk_pack_reconfig_data_format_ct2(const std::uint32_t old_output) {
+    llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(old_output, new_output);
+}
+
+template <bool is_fp32_dest_acc_en, std::uint32_t old_output, std::uint32_t new_output>
+inline void llk_pack_reconfig_data_format_ct2() {
+    llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(old_output, new_output);
+}
+
+/**
  * Program the packer relu configuration register.
  *
  * @param relu_config Relu mode/threshold configuration.
