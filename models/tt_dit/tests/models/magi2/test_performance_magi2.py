@@ -617,7 +617,7 @@ def _live_device_tensors() -> dict[int, tuple]:
     return out
 
 
-def _save_memory_dumps() -> None:
+def _save_memory_dumps(stage: str = "sample") -> None:
     """Copies the device memory dumps (`ttnn.dump_device_memory_state`, under <logs dir>/generated/reports) to
     $MAGI2_OUTPUT/memory."""
     import glob
@@ -627,7 +627,7 @@ def _save_memory_dumps() -> None:
     os.makedirs(out, exist_ok=True)
     roots = {os.environ.get("TT_METAL_LOGS_PATH", ""), os.environ.get("TT_METAL_HOME", ""), os.getcwd()}
     for root in filter(None, roots):
-        for f in glob.glob(os.path.join(root, "**", "magi2_*sample_*.csv"), recursive=True):
+        for f in glob.glob(os.path.join(root, "**", f"magi2_*{stage}_*.csv"), recursive=True):
             shutil.copy(f, out)
     logger.info(f"REFINER MEMORY dumps: {sorted(os.listdir(out))}")
 
@@ -728,7 +728,25 @@ def test_steady_program_miss(mesh_device):
                          refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"))  # fmt: skip
     pipe.config.num_inference_steps = 2
     pipe.refiner_config.num_inference_steps = 1
+
+    def l1(what):
+        view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1)
+        logger.info(f"PROGRAM MISS L1 {what}: allocated {view.total_bytes_allocated_per_bank} B per bank, largest free "
+                    f"{view.largest_contiguous_bytes_free_per_bank}")  # fmt: skip
+
+    refine = pipe.refine
+
+    def logged_refine(*args, **kwargs):
+        l1("before refine")
+        ttnn.dump_device_memory_state(mesh_device, "magi2_before_refine_")
+        out = refine(*args, **kwargs)
+        l1("after refine")
+        ttnn.dump_device_memory_state(mesh_device, "magi2_after_refine_")
+        return out
+
+    pipe.refine = logged_refine
     pipe(PROMPT, seed=SEED, decode_audio=False)
+    _save_memory_dumps("refine")
     before = mesh_device.num_program_cache_entries()
     mesh_device.set_program_cache_misses_allowed(False)
     try:
