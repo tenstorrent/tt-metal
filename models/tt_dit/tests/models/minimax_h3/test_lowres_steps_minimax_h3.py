@@ -41,6 +41,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     EROS_MAX_BETA7_FIX1,
     LOWRES_DEFAULTS,
     LOWRES_SCALE_ENV,
+    LOWRES_SIZE_ENV,
     LOWRES_STEPS_ENV,
     LOWRES_UPSCALE_ENV,
     WARMUP_SPLIT_VOICE_ENV,
@@ -420,6 +421,7 @@ def _frame_request(
     for name in (
         LOWRES_STEPS_ENV,
         LOWRES_SCALE_ENV,
+        LOWRES_SIZE_ENV,
         LOWRES_UPSCALE_ENV,
         REFINE_STEPS_ENV,
         REFINE_COLOR_ENV,
@@ -981,6 +983,66 @@ def test_the_recipe_runs_at_every_length_of_a_web_size_or_says_why_not(monkeypat
     for seconds in MINIMAX_H3_DURATIONS_S:
         frames = video_latent_num_frames(get_num_frames(seconds))
         assert pipeline._lowres_stage(8, frames, height, width) == (reason or (8, height * 2 // 3, width * 2 // 3))
+
+
+# `MINIMAX_H3_LOWRES_SIZE` on the 1344x768 clip (a 48x84 latent): the first pass at a size of its own on each axis.
+@pytest.mark.parametrize(
+    ("size", "stage"),
+    [
+        ("736x416", (8, 26, 46)),  # the 10Eros-Max card's 0.3 MP first pass
+        ("896x512", (8, 32, 56)),  # what the 2/3 scale gives
+        ("1344x416", "a first pass of 1344x416 px is not a smaller one on the patch grid"),  # as wide as the clip
+        ("720x416", "a first pass of 720x416 px is not a smaller one on the patch grid"),  # 45 latent columns
+        ("744x416", "a first pass of 744x416 px is not a smaller one on the patch grid"),  # 46.5 latent columns
+        ("0x416", "a first pass of 0x416 px is not a smaller one on the patch grid"),
+    ],
+)
+def test_a_named_first_pass_size_gives_the_low_res_stage_each_axis_on_its_own(monkeypatch, size, stage):
+    for name, value in (RECIPE | {LOWRES_STEPS_ENV: "8", LOWRES_SIZE_ENV: size}).items():
+        monkeypatch.setenv(name, value)
+    pipeline = _stage_pipeline([])
+    pipeline.vae_config.spatial_compression_ratio = 16
+    pipeline._warming, pipeline.mesh_device = False, SimpleNamespace(shape=(4, 8))
+    assert pipeline._lowres_stage(8, 72, 48, 84) == stage
+
+
+@pytest.mark.parametrize("size", ["736", "736x416x2", "wide x tall"])
+def test_a_first_pass_size_that_is_not_width_x_height_is_refused(monkeypatch, expect_error, size):
+    monkeypatch.setenv(LOWRES_STEPS_ENV, "8")
+    monkeypatch.setenv(LOWRES_SIZE_ENV, size)
+    pipeline = _stage_pipeline([])
+    pipeline.vae_config.spatial_compression_ratio = 16
+    with expect_error(ValueError, "MINIMAX_H3_LOWRES_SIZE is <width>x<height> in px"):
+        pipeline._lowres_stage(8, 72, 48, 84)
+
+
+def test_a_first_pass_size_is_ignored_with_a_log_line_unless_the_request_names_its_forwards(monkeypatch):
+    monkeypatch.delenv(LOWRES_STEPS_ENV, raising=False)
+    monkeypatch.setenv(LOWRES_SIZE_ENV, "736x416")
+    pipeline, lines = _stage_pipeline([]), []
+    pipeline._lowres_weights, pipeline._log = lambda: EROS_MAX_V1_TURBO, lines.append
+    assert pipeline._lowres_stage(8, 72, 48, 84) is None  # as with the key unset: this cell has no default stage
+    assert lines == ["MINIMAX_H3_LOWRES_SIZE is ignored: it applies only with MINIMAX_H3_LOWRES_STEPS"]
+
+
+@pytest.mark.parametrize("last_frame", [False, True])
+def test_a_frame_request_at_a_named_first_pass_size_runs_the_recipe_at_that_size(monkeypatch, last_frame):
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
+    asked = {LOWRES_STEPS_ENV: "4", REFINE_STEPS_ENV: "3"}
+    named = _frame_request(monkeypatch, asked | {LOWRES_SIZE_ENV: "736x416"}, last_frame)
+    encoded, (lowres, full, refine), _draws = named
+    frames = 1 + last_frame
+    assert encoded == [[(1344, 768)] * frames + [(736, 416)] * frames]
+    assert lowres[1].shape[0] == (frames + 72) * 13 * 23 and lowres[0].num_condition_video_rows == frames * 13 * 23
+    assert [stage[2]["forwards"] for stage in (lowres, full, refine)] == [4, 0, 3]
+    assert refine[1].shape[0] == (frames + 72) * 24 * 42  # the second pass is the full size's, as at a scale
+
+    # 896x512 by name is the 2/3 scale's request: the same encodes, stages and draws
+    by_name = _frame_request(monkeypatch, asked | {LOWRES_SIZE_ENV: "896x512"}, last_frame)
+    by_scale = _frame_request(monkeypatch, asked | {LOWRES_SCALE_ENV: "2/3"}, last_frame)
+    assert by_name[0] == by_scale[0] and by_name[2] == by_scale[2]
+    for one, other in zip(by_name[1], by_scale[1], strict=True):
+        assert torch.equal(one[1], other[1]) and one[2]["forwards"] == other[2]["forwards"]
 
 
 @pytest.mark.parametrize(("size", "reason"), [((1536, 672), NO_SPLIT), ((1024, 768), NOT_ON_GRID)])

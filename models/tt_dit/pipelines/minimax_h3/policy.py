@@ -303,15 +303,11 @@ def _lists(
     ):
         return False
     # A two-pass request's first pass: the low-res stage read its scale already, 1/2 when the request names none.
-    return (
-        not recipe[0]
-        or LOWRES_SIZE_ENV not in env
-        and PROMPT_TEXT_ONLY_FIRST_PASS
-        == (
-            Fraction(env.get(LOWRES_SCALE_ENV, "1/2")),
-            env.get(LOWRES_UPSCALE_ENV),
-        )
-    )
+    if not recipe[0]:
+        return True
+    if LOWRES_SIZE_ENV in env:
+        return False
+    return PROMPT_TEXT_ONLY_FIRST_PASS == (Fraction(env.get(LOWRES_SCALE_ENV, "1/2")), env.get(LOWRES_UPSCALE_ENV))
 
 
 def prompt_keyframes(
