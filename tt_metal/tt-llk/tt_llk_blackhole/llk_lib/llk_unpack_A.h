@@ -43,6 +43,8 @@ constexpr std::uint32_t dest_reuse_dummy_unpack()
  * acc_to_dest with DEST_TO_SRCA unpacks the operand to SrcB and moves DEST to SrcA.
  * A non-broadcast transpose instead always reads through unpacker A, regardless of the dest-reuse mode.
  * This only selects the address register; the MOP decides which sources are actually unpacked.
+ * With acc_to_dest and DEST_TO_SRCA, @ref _llk_unpack_A_ writes the address to both unpackers, and this names
+ * the one the MOP reads from L1.
  *
  * @tparam BType: Broadcast type, values = <NONE/COL/ROW/SCALAR>
  * @tparam acc_to_dest: Accumulate the operand into the dest register rather than overwriting it.
@@ -324,6 +326,8 @@ inline void _llk_unpack_A_mop_config_(
  *       because unpacker X counters are reprogrammed by init.
  * @note For BType != NONE, pass the same acc_to_dest as @ref _llk_math_eltwise_unary_datacopy_init_ and
  *       @ref _llk_math_eltwise_unary_datacopy_ on the math thread; a mismatch drops the accumulation or hangs on SrcA.
+ * @note Records transpose_of_faces for @ref _llk_unpack_A_ and the metal-layer asserts. For BType NONE with
+ *       transpose_of_faces, x_end is programmed on unpacker A only, whatever acc_to_dest and binary_reuse_dest are.
  * @ref _llk_unpack_A_ is the matching execute call.
  * @ref _llk_math_eltwise_unary_datacopy_init_ is the matching init on the math thread (datacopy/transpose consumer).
  */
@@ -385,6 +389,7 @@ inline void _llk_unpack_A_init_(
         //   acc_to_dest DEST_TO_SRCA   -> SrcB only      (SrcA comes from DEST, e.g. hardswish x*hardsigmoid(x))
         //   acc_to_dest DEST_TO_SRCB   -> SrcA only      (SrcB comes from DEST)
         //   broadcast                  -> SrcB
+        //   transpose_of_faces (NONE)  -> SrcA only      (regardless of acc_to_dest and dest reuse)
         if (BType == BroadcastType::NONE && transpose_of_faces)
         {
             // The transpose MOP reads only SrcA, even when acc_to_dest would normally use SrcB.
@@ -433,6 +438,10 @@ inline void _llk_unpack_A_uninit_()
  * @param unpack_dst_format: Destination data format the operand is converted to.
  * @note Call @ref _llk_unpack_A_init_ with matching template args before this function, and
  *       @ref _llk_unpack_A_uninit_ after it as the matching teardown (currently a no-op).
+ * @note For BType NONE with acc_to_dest and binary_reuse_dest NONE, the unpacker that gets the operand address
+ *       follows the transpose_of_faces of the most recent @ref _llk_unpack_A_init_: unpacker A when it was set,
+ *       unpacker B otherwise. With DEST_TO_SRCA the address goes to both unpackers; every other mode is fixed
+ *       by the template args.
  * @note With unpack_to_dest, a 32-bit input and BType != NONE, this also hands the math thread one SrcB bank
  *       per tile; only @ref _llk_math_eltwise_unary_datacopy_ with the same BType releases it.
  * @note For BType != NONE, pass the same acc_to_dest as @ref _llk_math_eltwise_unary_datacopy_init_ and
@@ -458,7 +467,18 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
     wait_for_next_context(2);
 
     // Set upk0/1 L1 read addr
-    if (_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(llk_unpack_a_detail::transpose_of_faces))
+    if constexpr ((BType == BroadcastType::NONE) && acc_to_dest && (binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA) && !unpack_to_dest)
+    {
+        // The transpose MOP reads L1 only on unpacker A and the dest-reuse MOP only on unpacker B; the other
+        // unpacker gets a ZEROSRC NOP and ignores its address. Write both, so execute need not check
+        // transpose_of_faces on the dest-reuse ops that use this mode.
+        const std::uint32_t upk0_reg = (unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
+        const std::uint32_t upk1_reg = (unp_cfg_context == 0) ? THCON_SEC1_REG3_Base_address_ADDR32 : THCON_SEC1_REG3_Base_cntx1_address_ADDR32;
+        cfg[upk0_reg]                = address;
+        cfg[upk1_reg]                = address;
+    }
+    // Compile-time for every mode except BType NONE with acc_to_dest and no dest reuse, which follows the init's transpose_of_faces.
+    else if (_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(llk_unpack_a_detail::transpose_of_faces))
     {
         const std::uint32_t upk0_reg = (unp_cfg_context == 0) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
         cfg[upk0_reg]                = address;

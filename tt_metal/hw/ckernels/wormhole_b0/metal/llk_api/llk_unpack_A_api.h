@@ -16,6 +16,22 @@
  * LLK UNPACK A
  *************************************************************************/
 
+// Runs the unpacker config assert on unpacker B (SEC1) when check_unpacker_b is set, else on unpacker A (SEC0).
+inline void llk_unpack_A_assert_unpacker_configured(
+    const bool check_unpacker_b,
+    const std::uint32_t src_format,
+    const std::uint32_t dst_format,
+    const std::uint32_t face_r_dim,
+    const std::uint32_t num_faces) {
+    if (check_unpacker_b) {
+        is_unpacker_A_configured_correctly<UnpackerProgramType::ProgramByTile, true /*check_unpacker_b*/>(
+            src_format, dst_format, face_r_dim, num_faces);
+    } else {
+        is_unpacker_A_configured_correctly<UnpackerProgramType::ProgramByTile, false /*check_unpacker_b*/>(
+            src_format, dst_format, face_r_dim, num_faces);
+    }
+}
+
 template <
     BroadcastType BType = BroadcastType::NONE,
     bool acc_to_dest = false,
@@ -31,19 +47,13 @@ inline void llk_unpack_A_init(
     const std::uint32_t operand_unpack_src_format = unpack_src_format[operand_id];
     const std::uint32_t operand_unpack_dst_format = unpack_dst_format[operand_id];
 
-    LLK_ASSERT_BLOCK(
-        (_llk_unpack_A_asserts_check_unpacker_B_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(
-             transpose_of_faces > 0)
-             ? is_unpacker_A_configured_correctly<UnpackerProgramType::ProgramByTile, true /*check_unpacker_b*/>(
-                   operand_unpack_src_format,
-                   operand_unpack_dst_format,
-                   tensor_shape.face_r_dim,
-                   tensor_shape.total_num_faces())
-             : is_unpacker_A_configured_correctly<UnpackerProgramType::ProgramByTile, false /*check_unpacker_b*/>(
-                   operand_unpack_src_format,
-                   operand_unpack_dst_format,
-                   tensor_shape.face_r_dim,
-                   tensor_shape.total_num_faces())));
+    LLK_ASSERT_BLOCK(llk_unpack_A_assert_unpacker_configured(
+        _llk_unpack_A_asserts_check_unpacker_B_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(
+            transpose_of_faces > 0),
+        operand_unpack_src_format,
+        operand_unpack_dst_format,
+        tensor_shape.face_r_dim,
+        tensor_shape.total_num_faces()));
 
     SAN_HOOK(init<OperationUnpackUnary>(
         StateVal<OperationUnpackUnary::BroadcastType>(to_underlying(BType)),
@@ -84,19 +94,13 @@ inline void llk_unpack_A(
     LLK_ASSERT(cb_access_within_bounds(operand_id, tile_index, 1), "Indexed tile read exceeds CB boundary");
 
     // The asserted unpacker depends on transpose_of_faces, which init stores for execute.
-    LLK_ASSERT_BLOCK(
-        (_llk_unpack_A_asserts_check_unpacker_B_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(
-             llk_unpack_a_detail::transpose_of_faces)
-             ? is_unpacker_A_configured_correctly<UnpackerProgramType::ProgramByTile, true /*check_unpacker_b*/>(
-                   unpack_src_format[operand_id],
-                   unpack_dst_format[operand_id],
-                   get_operand_face_r_dim(operand_id),
-                   get_operand_num_faces(operand_id))
-             : is_unpacker_A_configured_correctly<UnpackerProgramType::ProgramByTile, false /*check_unpacker_b*/>(
-                   unpack_src_format[operand_id],
-                   unpack_dst_format[operand_id],
-                   get_operand_face_r_dim(operand_id),
-                   get_operand_num_faces(operand_id))));
+    LLK_ASSERT_BLOCK(llk_unpack_A_assert_unpacker_configured(
+        _llk_unpack_A_asserts_check_unpacker_B_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(
+            llk_unpack_a_detail::transpose_of_faces),
+        unpack_src_format[operand_id],
+        unpack_dst_format[operand_id],
+        get_operand_face_r_dim(operand_id),
+        get_operand_num_faces(operand_id)));
 
     SAN_HOOK(execute<OperationUnpackUnary>(
         StateVal<OperationUnpackUnary::BroadcastType>(to_underlying(BType)),

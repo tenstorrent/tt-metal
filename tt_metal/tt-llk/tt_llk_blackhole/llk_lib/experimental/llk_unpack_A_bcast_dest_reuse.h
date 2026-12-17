@@ -88,9 +88,9 @@ inline void _llk_unpack_A_bcast_dest_reuse_init_(
     cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(within_face_16x16_transpose);
 
     // Real UNPACRs read L1 on SrcA only (SrcB gets a ZEROSRC NOP), so program x_end on UNP_A.
+    // transpose_of_faces has no effect with DEST_TO_SRCB.
     static_assert(
-        _llk_unpack_A_address_on_unpacker_A_<BType, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB, false>(
-            false /*transpose_of_faces: no effect with DEST_TO_SRCB*/),
+        _llk_unpack_A_address_on_unpacker_A_<BType, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB, false>(false /*transpose_of_faces*/),
         "bcast_dest_reuse unpack: the X span is programmed on unpacker A, so the operand address must be routed there too");
     config_unpacker_x_end<p_setadc::UNP_A>(face_r_dim);
 
