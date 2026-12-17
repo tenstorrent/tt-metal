@@ -14,9 +14,14 @@ accuracy_mode keys (tt side):
   weight_dtype, activation_dtype, math_fidelity, fp32_dest_acc, and ring_sdpa with input_dtype,
   math_fidelity, fp32_dest_acc. Dtypes are ttnn names ("bfloat16", "bfloat8_b"); fidelities are
   MathFidelity names ("LoFi", "HiFi2"). A layer left out keeps the default (bf16, HiFi2).
+  ffn_ff1 also takes output_dtype, the dtype of the ff1 -> ff2 intermediate (e.g. "bfloat8_b").
 - `dbcache`: `null` for no step caching, a `DBCacheConfig` dict for both experts, or
   `{"high_noise": {...}, "low_noise": {...}}`. Left out, the pipeline default applies, which caches
   i2v and not t2v, so configs should always state it.
+- `kernels`: speed settings that keep the math (up to op order). `ring_sdpa_chunks`: `[q, k]`, the ring
+  SDPA chunk sizes (default from WanAttention.sdpa_chunk_size_map); `fused_all_gather_matmul`: gather the
+  QKV/Q, attention-out and ff1 inputs inside the fused all-gather-matmul (default true; applies on a
+  Linear topology at TP=2 only). Left out, the model's defaults apply.
 torch side: `dtype` ("fp32" or "bf16").
 """
 
@@ -65,8 +70,10 @@ LINEAR_LAYERS = (
     "ffn_ff2",
 )
 LINEAR_FIELDS = frozenset({"weight_dtype", "activation_dtype", "math_fidelity", "fp32_dest_acc"})
+FF1_FIELDS = LINEAR_FIELDS | {"output_dtype"}  # output_dtype: the ff1 -> ff2 intermediate
 SDPA_FIELDS = frozenset({"input_dtype", "math_fidelity", "fp32_dest_acc"})
 DBCACHE_EXPERTS = frozenset({"high_noise", "low_noise"})
+KERNEL_FIELDS = frozenset({"ring_sdpa_chunks", "fused_all_gather_matmul"})
 
 _INDEXED_SECTION = re.compile(r"_\d+$")
 
@@ -113,6 +120,8 @@ def _validate_quant(quant: Any, where: str) -> None:
     for layer, settings in quant.items():
         if layer == "ring_sdpa":
             allowed = SDPA_FIELDS
+        elif layer == "ffn_ff1":
+            allowed = FF1_FIELDS
         elif layer in LINEAR_LAYERS:
             allowed = LINEAR_FIELDS
         else:
@@ -129,6 +138,42 @@ def _validate_dbcache(dbcache: Any, where: str) -> None:
         raise SpecError(f"{where}: accuracy_mode.dbcache must be null or an object")
     if set(dbcache) & DBCACHE_EXPERTS and set(dbcache) != DBCACHE_EXPERTS:
         raise SpecError(f"{where}: accuracy_mode.dbcache needs both high_noise and low_noise, or neither")
+
+
+def _validate_kernels(kernels: Any, where: str) -> None:
+    if not isinstance(kernels, dict):
+        raise SpecError(f"{where}: accuracy_mode.kernels must be an object")
+    unknown = set(kernels) - KERNEL_FIELDS
+    if unknown:
+        raise SpecError(f"{where}: unknown kernels fields {sorted(unknown)}; fields: {sorted(KERNEL_FIELDS)}")
+    chunks = kernels.get("ring_sdpa_chunks")
+    if chunks is not None and not (
+        isinstance(chunks, list)
+        and len(chunks) == 2
+        and all(isinstance(c, int) and c > 0 and c % 32 == 0 for c in chunks)
+    ):
+        raise SpecError(f"{where}: kernels.ring_sdpa_chunks must be [q, k], positive multiples of 32")
+    if not isinstance(kernels.get("fused_all_gather_matmul", True), bool):
+        raise SpecError(f"{where}: kernels.fused_all_gather_matmul must be true or false")
+
+
+def apply_kernels(pipeline, kernels: dict[str, Any]) -> None:
+    """Set the kernel options on every transformer block. They are module attributes read at forward
+    time, so they survive weight eviction and need applying once."""
+    for state in pipeline.transformer_states:
+        for block in state.model.blocks:
+            if "fused_all_gather_matmul" in kernels:
+                block.set_fused_all_gather_on_linear(kernels["fused_all_gather_matmul"])
+            if "ring_sdpa_chunks" in kernels:
+                block.attn1.set_ring_sdpa_chunk_size(*kernels["ring_sdpa_chunks"])
+
+
+def resolved_kernels(pipeline) -> dict[str, Any]:
+    block = pipeline.transformer_states[0].model.blocks[0]
+    return {
+        "ring_sdpa_chunks": list(block.attn1.ring_sdpa_chunk_size),
+        "fused_all_gather_matmul": bool(block.fuse_ff1_all_gather_on_linear),
+    }
 
 
 def quant_config_from_dict(quant: dict[str, Any]):
@@ -208,7 +253,7 @@ def _to_uint8_clip(frames: Any) -> np.ndarray:
 
 @register("wan2.2", "pipeline")
 class Wan22PipelineRunner(Runner):
-    TT_ACCURACY_KEYS = frozenset({"quant", "dbcache"})
+    TT_ACCURACY_KEYS = frozenset({"quant", "dbcache", "kernels"})
     INPUT_KEYS = frozenset(
         {
             "task",
@@ -247,6 +292,7 @@ class Wan22PipelineRunner(Runner):
             raise SpecError(f"{where}: seeds must be a non-empty list")
         _validate_quant(self.spec.accuracy_mode.get("quant", {}), where)
         _validate_dbcache(self.spec.accuracy_mode.get("dbcache"), where)
+        _validate_kernels(self.spec.accuracy_mode.get("kernels", {}), where)
         _preset(self.spec)
 
     def device_params(self) -> dict[str, Any]:
@@ -297,6 +343,8 @@ class Wan22PipelineRunner(Runner):
         if "quant" in mode:
             self.quant = quant_config_from_dict(mode["quant"])
             set_quant_config(self.pipeline, self.quant)
+        if "kernels" in mode:
+            apply_kernels(self.pipeline, mode["kernels"])
         self.image = self._image() if inputs["task"] == "i2v" else None
 
     def run(self) -> Output:
@@ -377,6 +425,7 @@ class Wan22PipelineRunner(Runner):
             return {**dict(self.spec.accuracy_mode), **out}
         out["quant"] = _plain(self.quant or QuantConfig.default())
         out["dbcache"] = _plain(config.cache_config)
+        out["kernels"] = resolved_kernels(self.pipeline)
         return out
 
     def close(self) -> None:

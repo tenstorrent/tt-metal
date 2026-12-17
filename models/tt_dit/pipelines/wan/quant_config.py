@@ -32,6 +32,10 @@ class LinearQuantConfig:
     activation_dtype: ttnn.DataType | None = None  # None = no cast (activation quantization deferred)
     math_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi2
     fp32_dest_acc: bool = True
+    # Output dtype; None = the layer's default. Only ffn_ff1 takes one: its output is the ff1 -> ff2
+    # intermediate, which bfloat8_b writes and reads at 1088 B per tile instead of 2048 B. ff2's
+    # output stays bfloat16.
+    output_dtype: ttnn.DataType | None = None
 
 
 @dataclass(frozen=True)
@@ -66,6 +70,12 @@ class QuantConfig:
 
     # Ring SDPA (self-attention only; cross-attention stays default)
     ring_sdpa: SDPAQuantConfig = field(default_factory=SDPAQuantConfig)
+
+    def __post_init__(self) -> None:
+        for name in ("self_attn_qkv", "self_attn_out", "cross_attn_q", "cross_attn_kv", "cross_attn_out", "ffn_ff2"):
+            if getattr(self, name).output_dtype is not None:
+                msg = f"{name}: output_dtype is only supported on ffn_ff1 (the ff1 -> ff2 intermediate)"
+                raise ValueError(msg)
 
     @staticmethod
     def default() -> QuantConfig:
@@ -247,6 +257,10 @@ def apply_quant_config(model, config: QuantConfig) -> None:
 
         # FFN block-level compute config
         block.ff_compute_kernel_config = _make_linear_compute_config(arch, config.ffn_ff1)
+
+        # ff1 -> ff2 intermediate dtype (ParallelFeedForward pins ff2's output to bf16 when it is set)
+        block.ffn.ff1_output_dtype = config.ffn_ff1.output_dtype
+        block.ffn.ff2_output_dtype = None if config.ffn_ff1.output_dtype is None else ttnn.bfloat16
 
         # Ring SDPA config (self-attention only)
         block.attn1.sdpa_compute_kernel_config = _make_sdpa_compute_config(arch, config.ring_sdpa)

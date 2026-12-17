@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 import ttnn
@@ -14,7 +16,7 @@ from ....layers.module import Module
 from ....layers.normalization import DistributedRMSNorm
 from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
-from ....utils.matmul import get_matmul_config
+from ....utils.matmul import get_agmm_config, get_matmul_config
 from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor
 
@@ -24,7 +26,7 @@ class WanAttention(Module):
     sdpa_chunk_size_map = {
         (False, 2, 4): (256, 256),
         (False, 8, 4): (256, 256),
-        (True, 2, 2): (128, 512),
+        (True, 2, 2): (256, 512),
         (True, 8, 4): (288, 512),
         (True, 32, 4): (224, 512),
     }
@@ -114,6 +116,16 @@ class WanAttention(Module):
             ccl_manager=ccl_manager,
         )
 
+        # On a Linear topology the projections gather their input separately, except at TP=2 (the
+        # QuietBox 2x2), where the fused all-gather-matmul is validated and hides the gathers.
+        self.can_fuse_all_gather_on_linear = (
+            ccl_manager is not None
+            and ccl_manager.topology == ttnn.Topology.Linear
+            and parallel_config.tensor_parallel.factor == 2
+        )
+        self._gathering_linears = (self.to_out, *((self.to_qkv,) if is_self else (self.to_q,)))
+        self.set_fused_all_gather_on_linear(True)
+
         self.dummy_joint_input = bf16_tensor(torch.zeros((1, self.n_local_heads, 0, self.head_dim)), device=mesh_device)
 
         full_grid = self.mesh_device.compute_with_storage_grid_size()
@@ -143,6 +155,8 @@ class WanAttention(Module):
             exp_approx_mode=False,  # NOTE: False is more correct
             min_blocked_pack_tiles=2,
         )
+
+        self.ring_sdpa_chunk_size = tuple(ring_sdpa_chunk_size)
 
         self.use_exp_ring_sdpa = (
             self.parallel_config.tensor_parallel.factor == 4 and self.parallel_config.sequence_parallel.factor == 32
@@ -182,6 +196,32 @@ class WanAttention(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
+
+    def set_fused_all_gather_on_linear(self, enabled: bool) -> None:
+        """Gather the projections' input inside the fused all-gather-matmul (Linear topology, TP=2 only;
+        elsewhere this stays off). Read at forward time, so it can change after construction."""
+        self.fuse_all_gather_on_linear = bool(enabled) and self.can_fuse_all_gather_on_linear
+        for linear in self._gathering_linears:
+            linear.fused_all_gather_on_linear = self.fuse_all_gather_on_linear
+
+    def set_ring_sdpa_chunk_size(self, q_chunk_size: int, k_chunk_size: int) -> None:
+        """Replace the ring SDPA's (q, k) chunk sizes chosen from sdpa_chunk_size_map."""
+        self.ring_sdpa_chunk_size = (q_chunk_size, k_chunk_size)
+        self.ring_sdpa_program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.sdpa_worker_grid,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            exp_approx_mode=False,
+            min_blocked_pack_tiles=2,
+        )
+        if self.use_exp_ring_sdpa:
+            self.exp_ring_sdpa_program_config = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=self.mesh_device.compute_with_storage_grid_size(),
+                q_chunk_size=q_chunk_size,
+                k_chunk_size=k_chunk_size,
+                exp_approx_mode=False,
+                min_blocked_pack_tiles=2,
+            )
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "to_out.0", "to_out")
@@ -266,6 +306,20 @@ class WanAttention(Module):
             full_grid = self.mesh_device.compute_with_storage_grid_size()
             core_grid = ttnn.CoreCoord(full_grid.x, full_grid.y - 1)
             matmul_config = get_matmul_config(M, K, N, core_grid)
+            # The op needs ceil(grid.x / workers) == num_links; floor division breaks an odd grid
+            # width (Blackhole's 11 columns at 2 links gave 5 workers, 3 groups).
+            num_workers_per_link = math.ceil(full_grid.x / self.ccl_manager.num_links)
+            if self.fuse_all_gather_on_linear:
+                core_grid, matmul_config, num_workers_per_link = get_agmm_config(
+                    M,
+                    K,
+                    N,
+                    full_grid=full_grid,
+                    cluster_size=parallel_config.tensor_parallel.factor,
+                    num_links=self.ccl_manager.num_links,
+                    use_addcmul=True,
+                    force_transpose=True,
+                )
 
             ag_persistent_buffer = self.ccl_manager.get_ag_ping_pong_buffer(
                 x.shape, 3, parallel_config.tensor_parallel.mesh_axis, dtype=x.get_dtype()
@@ -286,7 +340,7 @@ class WanAttention(Module):
                 cluster_axis=parallel_config.tensor_parallel.mesh_axis,
                 barrier_semaphore=None,
                 force_transpose=True,
-                num_workers_per_link=full_grid.x // self.ccl_manager.num_links,
+                num_workers_per_link=num_workers_per_link,
                 num_buffers_per_channel=48 if not is_blackhole() else 24,
                 scalar=1.0,
                 addcmul_input_tensor1=addcmul_residual,
@@ -351,8 +405,10 @@ class WanAttention(Module):
             assert trans_mat is not None
             assert prompt_1BLP is None
 
-        use_nonfused_agmm = (self.ccl_manager.topology == ttnn.Topology.Linear) and (
-            self.parallel_config.tensor_parallel.factor > 1
+        use_nonfused_agmm = (
+            self.ccl_manager.topology == ttnn.Topology.Linear
+            and self.parallel_config.tensor_parallel.factor > 1
+            and not self.fuse_all_gather_on_linear
         )
         if use_nonfused_agmm:
             spatial_1BND = self.ccl_manager.all_gather_persistent_buffer(

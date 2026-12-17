@@ -1,0 +1,70 @@
+{
+  "note": "The cost and gain of the bfloat8_b ff1 -> ff2 intermediate against bf16, measured on the same machine (QuietBox 2x2, seeds 42-45). Report-only; the baselines are from one run of each.",
+  "quality.psnr": {
+    "gate": "report",
+    "unit": "dB",
+    "baseline": 18.60964
+  },
+  "quality.pcc": {
+    "gate": "report",
+    "baseline": 0.880642
+  },
+  "time.speedup": {
+    "gate": "report",
+    "baseline": 1.027272
+  },
+  "time.speedup_denoising": {
+    "gate": "report",
+    "baseline": 1.027523
+  },
+  "quality.psnr_worst": {
+    "gate": "report",
+    "unit": "dB",
+    "note": "worst frame of any clip",
+    "baseline": 11.860004
+  },
+  "quality.ssim": {
+    "gate": "report",
+    "baseline": 0.816336
+  },
+  "quality.ssim_worst": {
+    "gate": "report",
+    "note": "worst frame of any clip",
+    "baseline": 0.598131
+  },
+  "quality.lpips": {
+    "gate": "report",
+    "note": "LPIPS (AlexNet); 0 is identical",
+    "baseline": 0.130864
+  },
+  "quality.lpips_worst": {
+    "gate": "report",
+    "note": "worst frame of any clip",
+    "baseline": 0.321532
+  },
+  "quality.temporal_drift": {
+    "gate": "report",
+    "note": "mean |frame change (test) - frame change (reference)|, luma levels",
+    "baseline": 11.198295
+  },
+  "artifact.flicker_ratio": {
+    "gate": "report",
+    "note": "test / reference; 1 is as the reference",
+    "baseline": 0.986681
+  },
+  "artifact.sharpness_ratio": {
+    "gate": "report",
+    "note": "test / reference; below 1 is softer",
+    "baseline": 0.945047
+  },
+  "artifact.spatial_seam_ratio": {
+    "gate": "report",
+    "note": "test / reference",
+    "baseline": 1.004404
+  },
+  "artifact.temporal_seam_ratio": {
+    "gate": "report",
+    "note": "test / reference",
+    "baseline": 1.020109
+  }
+}

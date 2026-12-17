@@ -1,0 +1,203 @@
+{
+  "note": "t2v_480p_vbench (QuietBox 2x2, VBENCH_GATE['t2v'], seeds 42-45): The wh-t3k-2x4 t2v_480p_bf8 recipe on the QuietBox: bf8 weights and activations, LoFi, no fp32 accumulation on the projections (self_attn_out weights stay bf16), and bf8 ring SDPA input. The quality bounds are the bf16 config's.",
+  "model_name": "wan2.2",
+  "model_component": {
+    "name": "pipeline"
+  },
+  "accuracy_mode": {
+    "name": "all_bf8_lofi",
+    "quant": {
+      "self_attn_qkv": {
+        "weight_dtype": "bfloat8_b",
+        "activation_dtype": "bfloat8_b",
+        "math_fidelity": "LoFi",
+        "fp32_dest_acc": false
+      },
+      "cross_attn_q": {
+        "weight_dtype": "bfloat8_b",
+        "activation_dtype": "bfloat8_b",
+        "math_fidelity": "LoFi",
+        "fp32_dest_acc": false
+      },
+      "cross_attn_kv": {
+        "weight_dtype": "bfloat8_b",
+        "activation_dtype": "bfloat8_b",
+        "math_fidelity": "LoFi",
+        "fp32_dest_acc": false
+      },
+      "cross_attn_out": {
+        "weight_dtype": "bfloat8_b",
+        "activation_dtype": "bfloat8_b",
+        "math_fidelity": "LoFi",
+        "fp32_dest_acc": false
+      },
+      "ffn_ff1": {
+        "weight_dtype": "bfloat8_b",
+        "activation_dtype": "bfloat8_b",
+        "math_fidelity": "LoFi",
+        "fp32_dest_acc": false
+      },
+      "ffn_ff2": {
+        "weight_dtype": "bfloat8_b",
+        "activation_dtype": "bfloat8_b",
+        "math_fidelity": "LoFi",
+        "fp32_dest_acc": false
+      },
+      "self_attn_out": {
+        "weight_dtype": "bfloat16",
+        "activation_dtype": "bfloat8_b",
+        "math_fidelity": "LoFi",
+        "fp32_dest_acc": false
+      },
+      "ring_sdpa": {
+        "input_dtype": "bfloat8_b",
+        "math_fidelity": "HiFi2",
+        "fp32_dest_acc": false
+      }
+    },
+    "dbcache": null
+  },
+  "machine_spec": "bh-qb-2x2",
+  "input_spec": {
+    "case": "t2v-480p-vbench",
+    "task": "t2v",
+    "prompt": "Two anthropomorphic cats in comfy boxing gear and bright gloves fight intensely on a spotlighted stage.",
+    "seeds": [
+      42,
+      43,
+      44,
+      45
+    ],
+    "width": 832,
+    "height": 480,
+    "num_frames": 81,
+    "num_inference_steps": 40
+  },
+  "output_spec": {
+    "kind": "video",
+    "save": true,
+    "metrics": [
+      "sanity.*",
+      "artifact.*",
+      "quality.vbench.*",
+      "quality.vbench.temporal_flickering",
+      "quality.vbench.aesthetic_quality",
+      "quality.vbench.overall_consistency",
+      "quality.clip"
+    ]
+  },
+  "perf_spec": {
+    "time.encoder_s": {
+      "low": 0.01,
+      "high": 0.16,
+      "unit": "s",
+      "baseline": 0.020372
+    },
+    "time.denoising_s": {
+      "low": 60.0,
+      "high": 530.0,
+      "unit": "s",
+      "baseline": 241.671206
+    },
+    "time.vae_s": {
+      "low": 2.0,
+      "high": 4.0,
+      "unit": "s",
+      "baseline": 2.87855
+    },
+    "time.total_s": {
+      "low": 60.0,
+      "high": 530.0,
+      "unit": "s",
+      "note": "common.py TIMING_LIMITS (t2v, 2x2, 480, bh), applied to the mean over seeds as for the gate clips today",
+      "baseline": 244.57534
+    },
+    "quality.vbench.subject_consistency": {
+      "low": 0.88,
+      "baseline": 0.9462
+    },
+    "quality.vbench.background_consistency": {
+      "low": 0.9,
+      "baseline": 0.954865
+    },
+    "quality.vbench.motion_smoothness": {
+      "low": 0.93,
+      "baseline": 0.977191
+    },
+    "quality.vbench.dynamic_degree": {
+      "low": 0.75,
+      "baseline": 1.0
+    },
+    "quality.vbench.imaging_quality": {
+      "low": 0.55,
+      "baseline": 0.608503
+    },
+    "sanity.shape_ok": {
+      "low": 1,
+      "baseline": 1.0
+    },
+    "sanity.std": {
+      "low": 1.0,
+      "baseline": 78.732043
+    },
+    "sanity.mean_frame_delta": {
+      "low": 0.5,
+      "baseline": 10.116598
+    },
+    "quality.clip": {
+      "gate": "report",
+      "note": "CLIP score: how well the frames match the prompt; report-only until a bound is agreed",
+      "baseline": 36.05476
+    },
+    "sanity.frozen_fraction": {
+      "gate": "report",
+      "note": "share of consecutive frame pairs that are near-identical (dit-evals fails above 0.5)",
+      "baseline": 0.0
+    },
+    "sanity.blank_fraction": {
+      "gate": "report",
+      "note": "share of frames that are flat or >95% pure black/white",
+      "baseline": 0.0
+    },
+    "sanity.seed_similarity": {
+      "gate": "report",
+      "note": "highest thumbnail correlation between two seeds' clips; near 1 means stuck output",
+      "baseline": 0.778377
+    },
+    "artifact.flicker": {
+      "gate": "report",
+      "note": "mean temporal second difference of luma (levels)",
+      "baseline": 16.380028
+    },
+    "artifact.sharpness": {
+      "gate": "report",
+      "note": "mean variance of the luma Laplacian",
+      "baseline": 264.160843
+    },
+    "artifact.spatial_seam": {
+      "gate": "report",
+      "note": "gradient on the 16 px token grid over gradient elsewhere; 1 is no seam",
+      "baseline": 1.124932
+    },
+    "artifact.temporal_seam": {
+      "gate": "report",
+      "note": "frame change across the VAE's 4-frame latent groups over within them; 1 is no seam",
+      "baseline": 1.011556
+    },
+    "quality.vbench.temporal_flickering": {
+      "gate": "report",
+      "note": "VBench: 1 - mean frame-to-frame change / 255; meant for static scenes, so on moving video it mostly measures motion",
+      "baseline": 0.960633
+    },
+    "quality.vbench.aesthetic_quality": {
+      "gate": "report",
+      "note": "VBench: LAION aesthetic predictor on CLIP ViT-L/14, mean over frames / 10",
+      "baseline": 0.635315
+    },
+    "quality.vbench.overall_consistency": {
+      "gate": "report",
+      "note": "VBench: ViCLIP video-text cosine similarity with the prompt (prompt alignment)",
+      "baseline": 0.329293
+    }
+  }
+}

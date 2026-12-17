@@ -1,0 +1,70 @@
+{
+  "note": "What all_bf8_lofi costs and gains against baseline main on the same machine, prompt and seeds. Report-only.",
+  "quality.psnr": {
+    "gate": "report",
+    "unit": "dB",
+    "baseline": 12.801442
+  },
+  "quality.pcc": {
+    "gate": "report",
+    "baseline": 0.64615
+  },
+  "time.speedup": {
+    "gate": "report",
+    "baseline": 1.241436
+  },
+  "time.speedup_denoising": {
+    "gate": "report",
+    "baseline": 1.244315
+  },
+  "quality.psnr_worst": {
+    "gate": "report",
+    "unit": "dB",
+    "note": "worst frame of any clip",
+    "baseline": 8.816048
+  },
+  "quality.ssim": {
+    "gate": "report",
+    "baseline": 0.532299
+  },
+  "quality.ssim_worst": {
+    "gate": "report",
+    "note": "worst frame of any clip",
+    "baseline": 0.363842
+  },
+  "quality.lpips": {
+    "gate": "report",
+    "note": "LPIPS (AlexNet); 0 is identical",
+    "baseline": 0.330097
+  },
+  "quality.lpips_worst": {
+    "gate": "report",
+    "note": "worst frame of any clip",
+    "baseline": 0.585492
+  },
+  "quality.temporal_drift": {
+    "gate": "report",
+    "note": "mean |frame change (test) - frame change (reference)|, luma levels",
+    "baseline": 15.750157
+  },
+  "artifact.flicker_ratio": {
+    "gate": "report",
+    "note": "test / reference; 1 is as the reference",
+    "baseline": 1.013804
+  },
+  "artifact.sharpness_ratio": {
+    "gate": "report",
+    "note": "test / reference; below 1 is softer",
+    "baseline": 1.134466
+  },
+  "artifact.spatial_seam_ratio": {
+    "gate": "report",
+    "note": "test / reference",
+    "baseline": 1.008119
+  },
+  "artifact.temporal_seam_ratio": {
+    "gate": "report",
+    "note": "test / reference",
+    "baseline": 1.000539
+  }
+}

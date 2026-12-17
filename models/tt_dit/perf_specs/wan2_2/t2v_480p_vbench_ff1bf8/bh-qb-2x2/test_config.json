@@ -1,0 +1,159 @@
+{
+  "note": "t2v_480p_vbench (QuietBox 2x2, VBENCH_GATE['t2v'], seeds 42-45) with the ff1 -> ff2 intermediate in bfloat8_b; the gate bounds are the bf16 config's",
+  "model_name": "wan2.2",
+  "model_component": {
+    "name": "pipeline"
+  },
+  "accuracy_mode": {
+    "name": "ff1_bf8",
+    "quant": {
+      "ffn_ff1": {
+        "output_dtype": "bfloat8_b"
+      }
+    },
+    "dbcache": null
+  },
+  "machine_spec": "bh-qb-2x2",
+  "input_spec": {
+    "case": "t2v-480p-vbench",
+    "task": "t2v",
+    "prompt": "Two anthropomorphic cats in comfy boxing gear and bright gloves fight intensely on a spotlighted stage.",
+    "seeds": [
+      42,
+      43,
+      44,
+      45
+    ],
+    "width": 832,
+    "height": 480,
+    "num_frames": 81,
+    "num_inference_steps": 40
+  },
+  "output_spec": {
+    "kind": "video",
+    "save": true,
+    "metrics": [
+      "sanity.*",
+      "artifact.*",
+      "quality.vbench.*",
+      "quality.vbench.temporal_flickering",
+      "quality.vbench.aesthetic_quality",
+      "quality.vbench.overall_consistency",
+      "quality.clip"
+    ]
+  },
+  "perf_spec": {
+    "time.encoder_s": {
+      "low": 0.01,
+      "high": 0.16,
+      "unit": "s",
+      "baseline": 0.020116
+    },
+    "time.denoising_s": {
+      "low": 270.0,
+      "high": 530.0,
+      "unit": "s",
+      "baseline": 292.660004
+    },
+    "time.vae_s": {
+      "low": 2.0,
+      "high": 4.0,
+      "unit": "s",
+      "baseline": 2.8786
+    },
+    "time.total_s": {
+      "low": 270.0,
+      "high": 530.0,
+      "unit": "s",
+      "note": "common.py TIMING_LIMITS (t2v, 2x2, 480, bh), applied to the mean over seeds as for the gate clips today",
+      "baseline": 295.563836
+    },
+    "quality.vbench.subject_consistency": {
+      "low": 0.88,
+      "baseline": 0.954354
+    },
+    "quality.vbench.background_consistency": {
+      "low": 0.9,
+      "baseline": 0.964668
+    },
+    "quality.vbench.motion_smoothness": {
+      "low": 0.93,
+      "baseline": 0.975362
+    },
+    "quality.vbench.dynamic_degree": {
+      "low": 0.75,
+      "baseline": 1.0
+    },
+    "quality.vbench.imaging_quality": {
+      "low": 0.55,
+      "baseline": 0.629013
+    },
+    "sanity.shape_ok": {
+      "low": 1,
+      "baseline": 1.0
+    },
+    "sanity.std": {
+      "low": 1.0,
+      "baseline": 70.949237
+    },
+    "sanity.mean_frame_delta": {
+      "low": 0.5,
+      "baseline": 10.61938
+    },
+    "quality.clip": {
+      "gate": "report",
+      "note": "CLIP score: how well the frames match the prompt; report-only until a bound is agreed",
+      "baseline": 37.297393
+    },
+    "sanity.frozen_fraction": {
+      "gate": "report",
+      "note": "share of consecutive frame pairs that are near-identical (dit-evals fails above 0.5)",
+      "baseline": 0.0
+    },
+    "sanity.blank_fraction": {
+      "gate": "report",
+      "note": "share of frames that are flat or >95% pure black/white",
+      "baseline": 0.0
+    },
+    "sanity.seed_similarity": {
+      "gate": "report",
+      "note": "highest thumbnail correlation between two seeds' clips; near 1 means stuck output",
+      "baseline": 0.669698
+    },
+    "artifact.flicker": {
+      "gate": "report",
+      "note": "mean temporal second difference of luma (levels)",
+      "baseline": 16.902271
+    },
+    "artifact.sharpness": {
+      "gate": "report",
+      "note": "mean variance of the luma Laplacian",
+      "baseline": 253.999249
+    },
+    "artifact.spatial_seam": {
+      "gate": "report",
+      "note": "gradient on the 16 px token grid over gradient elsewhere; 1 is no seam",
+      "baseline": 1.123263
+    },
+    "artifact.temporal_seam": {
+      "gate": "report",
+      "note": "frame change across the VAE's 4-frame latent groups over within them; 1 is no seam",
+      "baseline": 1.032093
+    },
+    "quality.vbench.temporal_flickering": {
+      "gate": "report",
+      "note": "VBench: 1 - mean frame-to-frame change / 255; meant for static scenes, so on moving video it mostly measures motion",
+      "baseline": 0.958609
+    },
+    "quality.vbench.aesthetic_quality": {
+      "gate": "report",
+      "note": "VBench: LAION aesthetic predictor on CLIP ViT-L/14, mean over frames / 10",
+      "baseline": 0.625513
+    },
+    "quality.vbench.overall_consistency": {
+      "gate": "report",
+      "note": "VBench: ViCLIP video-text cosine similarity with the prompt (prompt alignment)",
+      "baseline": 0.313359
+    }
+  }
+}
