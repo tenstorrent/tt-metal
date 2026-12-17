@@ -412,9 +412,9 @@ void validate_dynamic_local_n(const RingJointSDPAParams& args, const RingJointSD
     TT_FATAL(!args.is_balanced && !args.is_cross, "dynamic_local_n does not support balanced or cross attention");
     TT_FATAL(!has_joint_tensors, "dynamic_local_n does not support joint tensors");
     TT_FATAL(!args.v_heads_in_row, "dynamic_local_n is not supported with v_heads_in_row");
+    // An attention sink enters once per row, in the final normalization: nothing in it depends on the length.
     TT_FATAL(
-        tensor_args.input_v.has_value() && !tensor_args.has_latent_v() && !tensor_args.attention_sink.has_value(),
-        "dynamic_local_n requires a separate V tensor and no attention sink");
+        tensor_args.input_v.has_value() && !tensor_args.has_latent_v(), "dynamic_local_n requires a separate V tensor");
     TT_FATAL(
         args.kv_stripe_split == 1 && !args.has_sliding_window() && !tensor_args.has_metadata() &&
             !args.has_kv_pad_rotation() && !args.has_indexed_kv_cache() && !args.circular_kv_cache &&
@@ -815,10 +815,11 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
                 !ring_joint::uses_shared_k_batch_chain(gqa_grouped_kv, k_shape[1]) && !args.has_sliding_window(),
             "ccl_row_sdpa_start_x supports neither K split, the row-wide (GQA / shared-K) multicast paths nor a "
             "sliding window (its halo exchange takes more CCL row cores)");
-        // Its cache-hit test moves the buffers but changes no runtime scalar on the CCL row's cores
+        // dynamic_local_n rewrites the Q work words of every SDPA core on a new length, the CCL row's included
+        // (ring_joint_cores lists them after the rectangle; apply_dynamic_local_n_runtime_args walks that list)
         TT_FATAL(
-            !args.dynamic_local_n && self_attention_without_kv_cache(args, tensor_args),
-            "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths");
+            self_attention_without_kv_cache(args, tensor_args),
+            "ccl_row_sdpa_start_x does not support cross attention or the KV-cache paths");
     }
 
     // Chunked-prefill (`tensor_args.is_chunked(args.kv_stripe_split)`): Q is shorter than the per-device K shard

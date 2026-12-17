@@ -6071,21 +6071,17 @@ OPT_IN_REFUSALS = {
     ),
     "ccl_row_shared_k": ({"x0": 4, "heads": 1}, "ccl_row_sdpa_start_x supports neither K split"),
     "ccl_row_sliding": ({"x0": 4, "sliding_window_size": 128}, "ccl_row_sdpa_start_x supports neither K split"),
-    "ccl_row_dynamic_local_n": (
-        {"x0": 4, "dynamic_local_n": True},
-        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
-    ),
     "ccl_row_kv_actual_isl": (
         {"x0": 4, "kv_actual_isl": 256},
-        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
+        "ccl_row_sdpa_start_x does not support cross attention or the KV-cache paths",
     ),
     "ccl_row_cross": (
         {"x0": 4, "is_cross": True},
-        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
+        "ccl_row_sdpa_start_x does not support cross attention or the KV-cache paths",
     ),
     "ccl_row_chunked": (
         {"x0": 4, "chunked": True},
-        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
+        "ccl_row_sdpa_start_x does not support cross attention or the KV-cache paths",
     ),
     "ccl_row_causal": ({"x0": 4, "is_causal": True}, "ccl_row_sdpa_start_x supports non-causal, unbalanced attention"),
     "ccl_row_balanced": (
@@ -10719,8 +10715,8 @@ def test_ring_joint_attention_dynamic_local_n_causal_flat_cache(topology, varian
 @pytest.mark.timeout(1800)
 def test_ring_joint_attention_dynamic_local_n_rejects_unsupported_features(expect_error):
     """With the dynamic program cached, a call adding a feature the path does not serve (balanced causal or cross
-    attention, an attention sink) or Q/K/V padded beyond their logical rows must raise from validation, never
-    dispatch the cached program or add one."""
+    attention) or Q/K/V padded beyond their logical rows must raise from validation, never dispatch the cached
+    program or add one."""
     mesh_config = _h3_dynamic_mesh_config()
     runtime = open_ring_joint_sdpa_runtime(mesh_config)
     try:
@@ -10732,13 +10728,6 @@ def test_ring_joint_attention_dynamic_local_n_rejects_unsupported_features(expec
         torch.manual_seed(7)
         q, k, v = (torch.randn(1, heads, sq, H3_DYNAMIC_HEAD_DIM, dtype=torch.bfloat16) for _ in range(3))
         tt_q, tt_k, tt_v, logical_n_tensor = _h3_dynamic_device_inputs(runtime, q, k, v, sq - 100)
-        sink = ttnn.from_torch(
-            torch.zeros(1, H3_DYNAMIC_HEADS_PER_CHIP, 32, 32, dtype=torch.bfloat16),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-        )
         mesh.disable_and_clear_program_cache()
         mesh.enable_program_cache()
 
@@ -10759,7 +10748,7 @@ def test_ring_joint_attention_dynamic_local_n_rejects_unsupported_features(expec
         out = call()
         _h3_dynamic_check(q, k, v, _h3_dynamic_to_torch(runtime, out), sq - 100, [0, heads - 1], "warm")
         entries = mesh.num_program_cache_entries()
-        for overrides in ({"is_causal": True, "is_balanced": True}, {"is_cross": True}, {"attention_sink": sink}):
+        for overrides in ({"is_causal": True, "is_balanced": True}, {"is_cross": True}):
             with expect_error(RuntimeError, "dynamic_local_n"):
                 call(**overrides)
         # The same buffers viewed one tile row shorter: the padded rows would be computed and written past the
@@ -10778,6 +10767,116 @@ def test_ring_joint_attention_dynamic_local_n_rejects_unsupported_features(expec
                 qk_chunks=H3_DYNAMIC_QK_CHUNKS["long"],
             )
         assert mesh.num_program_cache_entries() == entries
+    finally:
+        close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
+
+
+# MAGI-2's preview ring call on the 4x8: 6 heads per chip, the all-gather on the row below the SDPA grid, an attention
+# sink per head, the row's free cores computing too (ccl_row_sdpa_start_x), and score_bound on some layers.
+MAGI_DYNAMIC_HEADS_PER_CHIP = 6
+MAGI_DYNAMIC_CAPACITY_TILES = 40
+# (per-chip tile rows, pad rows below the padded total); the first entry is the warm point.
+MAGI_DYNAMIC_VARIANTS = [(40, 0), (24, 300), (32, 77), (40, 1000)]
+
+
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("ccl_row", [False, True], ids=["rect", "ccl_row"])
+@pytest.mark.parametrize("score_bound", [None, 24.0], ids=["online", "score_bound"])
+def test_ring_joint_attention_dynamic_local_n_sink(ccl_row, score_bound):
+    """dynamic_local_n with an attention sink (and ccl_row_sdpa_start_x, score_bound): one cached program serves every
+    per-chip length; each output is byte-identical to the static program's (dynamic_local_n off) at its length and
+    matches the fp32 reference with the sink on the live rows."""
+    from tests.ttnn.utils_for_testing import assert_program_cache_flat
+
+    mesh_config = _h3_dynamic_mesh_config()
+    runtime = open_ring_joint_sdpa_runtime(mesh_config)
+    try:
+        mesh = runtime.mesh_device
+        sp, tp = mesh_config.sp_size, mesh_config.tp_size
+        hpc, d = MAGI_DYNAMIC_HEADS_PER_CHIP, H3_DYNAMIC_HEAD_DIM
+        heads = hpc * tp
+        capacity = MAGI_DYNAMIC_CAPACITY_TILES * 32 * sp
+        torch.manual_seed(2468)
+        q_cap, k_cap, v_cap = (torch.randn(1, heads, capacity, d, dtype=torch.bfloat16) for _ in range(3))
+        scale = d**-0.5
+        model_sink = torch.linspace(-4.0, 8.0, heads).reshape(1, heads, 1, 1)
+        sink_dims = [None, None]
+        sink_dims[runtime.tp_axis] = 1
+        tt_sink = ttnn.from_torch(
+            model_sink / scale,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=sink_dims),
+        )
+        gather_k, gather_v = _h3_dynamic_gather_buffers(
+            runtime, mesh_config, d, heads_per_chip=hpc, capacity_tiles=MAGI_DYNAMIC_CAPACITY_TILES
+        )
+        full = mesh.compute_with_storage_grid_size()
+        grid = (full.x, full.y - 1)
+        config = {"ccl_row_sdpa_start_x": 2 * runtime.num_links} if ccl_row else {}
+        if score_bound is not None:
+            config["score_bound"] = score_bound
+
+        def call(variant, dynamic):
+            tile_rows, pad_rows = variant
+            sq = tile_rows * 32 * sp
+            logical_n = sq - pad_rows
+            q, k, v = (t[:, :, :sq].clone() for t in (q_cap, k_cap, v_cap))
+            tt_q, tt_k, tt_v, logical_n_tensor = _h3_dynamic_device_inputs(runtime, q, k, v, logical_n)
+            program_config = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=grid,
+                q_chunk_size=128,
+                k_chunk_size=512,
+                exp_approx_mode=False,
+                **config,
+            )
+            # the static program gathers into exact-size buffers, the dynamic one into the capacity pair
+            buf_k, buf_v = (
+                (gather_k, gather_v)
+                if dynamic
+                else _h3_dynamic_gather_buffers(runtime, mesh_config, d, heads_per_chip=hpc, capacity_tiles=tile_rows)
+            )
+            out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
+                tt_q,
+                tt_k,
+                tt_v,
+                None,
+                None,
+                None,
+                persistent_output_buffer_k=buf_k,
+                persistent_output_buffer_v=buf_v,
+                joint_strategy="rear",
+                logical_n=logical_n_tensor if dynamic else logical_n,
+                program_config=program_config,
+                compute_kernel_config=runtime.compute_kernel_config,
+                dim=2,
+                multi_device_global_semaphore=runtime.ccl_semaphore_handles,
+                num_links=runtime.num_links,
+                cluster_axis=runtime.sp_axis,
+                mesh_device=mesh,
+                topology=runtime.topology,
+                subdevice_id=runtime.worker_sub_device_id,
+                ccl_core_grid_offset=(0, grid[1]),
+                attention_sink=tt_sink,
+                dynamic_local_n=dynamic,
+                scale=scale,
+            )
+            return _h3_dynamic_to_torch(runtime, out)[:, :, :logical_n], (q, k, v, logical_n)
+
+        dynamic_outputs = {}
+
+        def run(variant):
+            dynamic_outputs[variant] = call(variant, True)
+
+        assert_program_cache_flat(mesh, run, MAGI_DYNAMIC_VARIANTS)
+        for variant, (out, (q, k, v, n)) in dynamic_outputs.items():
+            static, _ = call(variant, False)
+            assert torch.equal(out, static), f"{variant}: the dynamic program's output differs from the static one"
+            ref = torch_chunked_causal_sdpa_reference(
+                q[:, :, :n], k[:, :, :n], v[:, :, :n], n, scale=scale, attention_sink=model_sink
+            )
+            assert_pcc_rmse(ref.float(), out.float(), H3_DYNAMIC_PCC_THRESHOLD, None, f"sink {variant}")
     finally:
         close_ring_joint_sdpa_runtime(runtime, clear_program_cache=True)
 
