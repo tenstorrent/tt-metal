@@ -225,6 +225,9 @@ int main() {
     // this throws rather than returning; on the RTL simulator in slow dispatch the wait is unbounded and the process
     // stays blocked here, which is what lets an external debug tool inspect the hung device.
     try {
+        // LOCAL (Quasar emulator run): test_triage.py on a simulator attaches only after this line; until device init
+        // is done the Tensix tile is held in reset and its debug registers do not answer.
+        std::cout << "[hang-app] launching the workload that hangs." << std::endl;
         distributed::EnqueueMeshWorkload(cq, workload, false);
         distributed::Finish(cq);
     } catch (std::runtime_error& e) {

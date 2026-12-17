@@ -162,6 +162,18 @@ inline void handle_terminate_during_shutdown() {
     if (termination_requested()) {
         park_until_process_exits();
     }
+    // LOCAL (Quasar emulator run): say what is terminating us, as the default handler would have.
+    if (std::exception_ptr current = std::current_exception()) {
+        try {
+            std::rethrow_exception(current);
+        } catch (const std::exception& e) {
+            detail::trace("terminate called after an uncaught exception:");
+            detail::write_to_stderr(e.what());
+            detail::write_to_stderr("\n");
+        } catch (...) {
+            detail::trace("terminate called after an uncaught non-std exception");
+        }
+    }
     std::abort();
 }
 

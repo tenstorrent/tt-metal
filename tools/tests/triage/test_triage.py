@@ -60,6 +60,7 @@ MESH_SOCKET_FIFO_SIZE = 1024
 
 SIMULATOR_HANG_DEADLINE_SECONDS = int(os.environ.get("TT_TRIAGE_SIMULATOR_HANG_DEADLINE_SECONDS", "900"))
 SIMULATOR_POLL_INTERVAL_SECONDS = 2
+SIMULATOR_LAUNCH_MARKER = "[hang-app] launching the workload that hangs."  # LOCAL (Quasar emulator run)
 APP_SHUTDOWN_TIMEOUT_SECONDS = 20
 
 HANG_APP_EXPECTED_RESULTS = {
@@ -225,14 +226,18 @@ def wait_for_simulated_hang(proc: subprocess.Popen, output: AppOutput, app: str,
     while True:
         if proc.poll() is not None:
             raise RuntimeError(f"{app} exited with {proc.returncode} before its device hung.\n{output.text()}")
-        try:
-            if context is None:
-                context = init_ttexalens()
-            consecutive_ready = consecutive_ready + 1 if hang_is_in_place(context, expected_results) else 0
-            if consecutive_ready >= 2:
-                return context
-        except Exception:
-            consecutive_ready = 0
+        # LOCAL (Quasar emulator run): attach only once the app says its device is up. During device init the Tensix
+        # tile is held in reset; on the Quasar emulator a read of its debug registers then never completes, and the
+        # stalled read wedges the simulator for every later access, the app's own included.
+        if SIMULATOR_LAUNCH_MARKER in output.text():
+            try:
+                if context is None:
+                    context = init_ttexalens()
+                consecutive_ready = consecutive_ready + 1 if hang_is_in_place(context, expected_results) else 0
+                if consecutive_ready >= 2:
+                    return context
+            except Exception:
+                consecutive_ready = 0
 
         if time.monotonic() > deadline:
             stage = "start its simulator" if context is None else "reach its hang"
@@ -259,8 +264,21 @@ def cause_hang_with_app(request):
     if on_simulator and app_configuration.get("auto_timeout", False):
         pytest.skip("Automatic hang detection cannot be exercised on a simulator")
 
+    # LOCAL (Quasar emulator run): manual-hang configurations restored for simulators only.
+    if not on_simulator and app_configuration.get("simulator_only", False):
+        pytest.skip("Simulator-only manual hang configuration")
+
     if on_simulator and min_devices > 1:
         pytest.skip(f"{app} needs {min_devices} chips, and a simulator hosts one config")
+
+    if on_simulator and os.environ.get("TT_TRIAGE_TEST_ATTACH_TO_RUNNING_APP") == "1":
+        # LOCAL (Quasar emulator run): the hang app was started by hand and is already hung; attach to it
+        # instead of launching another app, and another emulator session, for every test class.
+        request.cls.exalens_context = init_ttexalens()
+        request.cls.app_configuration = app_configuration
+        request.cls.expected_results = app_configuration.get("expected_results", {})
+        yield
+        return
 
     if not on_simulator:
         request.cls.exalens_context = init_ttexalens()
@@ -274,6 +292,10 @@ def cause_hang_with_app(request):
         cmd = [os.path.join(metal_home, "build", app)]
     # Pull TT_METAL_LIGHTWEIGHT_KERNEL_ASSERTS out of the outside env, so only configurations that set it get it.
     env = {key: value for key, value in os.environ.items() if key != "TT_METAL_LIGHTWEIGHT_KERNEL_ASSERTS"}
+    if on_simulator:
+        # LOCAL (Quasar emulator run): serving the simulated chip over sockets has been opt-in since #60565, and
+        # wait_for_simulated_hang attaches to that server. It also turns on -g for the kernels on a simulator.
+        env["TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS"] = "1"
     proc = subprocess.Popen(
         cmd + args,
         stdout=subprocess.PIPE,
@@ -393,6 +415,51 @@ def cause_hang_with_app(request):
                 "expected_results": HANG_APP_EXPECTED_RESULTS[HANG_APP_TTNN_ADD_INTEGERS],
             },
             60,
+        ),
+        # LOCAL (Quasar emulator run): the simulator counterparts of the slow-dispatch configurations above. On a
+        # simulator the app blocks in Finish (no timeout) and wait_for_simulated_hang attaches once the cores halt.
+        pytest.param(
+            (
+                HANG_APP_ADD_2_INTEGERS,
+                [],
+                {
+                    "simulator_only": True,
+                    "env": {"TT_METAL_SLOW_DISPATCH_MODE": "1"},
+                    "expected_results": HANG_APP_EXPECTED_RESULTS[HANG_APP_ADD_2_INTEGERS],
+                },
+                10,
+            ),
+            id="sim_add2_slow",
+        ),
+        pytest.param(
+            (
+                HANG_APP_ADD_2_INTEGERS,
+                [],
+                {
+                    "simulator_only": True,
+                    "env": {
+                        "TT_METAL_SLOW_DISPATCH_MODE": "1",
+                        "TT_METAL_LIGHTWEIGHT_KERNEL_ASSERTS": "1",
+                        "TT_METAL_WATCHER_DISABLE_ASSERT": "1",
+                    },
+                    "expected_results": HANG_APP_EXPECTED_RESULTS[HANG_APP_ADD_2_INTEGERS_LIGHTWEIGHT_ASSERT],
+                },
+                10,
+            ),
+            id="sim_add2_slow_lwassert",
+        ),
+        pytest.param(
+            (
+                HANG_APP_TTNN_ADD_INTEGERS,
+                [],
+                {
+                    "simulator_only": True,
+                    "env": {"TT_METAL_SLOW_DISPATCH_MODE": "1"},
+                    "expected_results": HANG_APP_EXPECTED_RESULTS[HANG_APP_TTNN_ADD_INTEGERS],
+                },
+                10,
+            ),
+            id="sim_ttnn_slow",
         ),
     ],
     indirect=True,
