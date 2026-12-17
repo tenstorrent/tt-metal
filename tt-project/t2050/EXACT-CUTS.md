@@ -32,6 +32,10 @@ Bar of this task: frames and sound byte-equal to as served. Stop rule, checked f
   start + last, seeds 42-44, padded 79872): voice + floor + balanced pins 15.54 s against 15.96 s (saves 0.42 s),
   sheet 15.85 s against 16.29 s (saves 0.44 s); **pair PSNR 25.5-30.1 dB against as served, "so not exact, not
   built"**. [task 1842](http://127.0.0.1:18701/#task=1842) then worked under "exact maths only: no pins at 79872".
+- The same task shows why no matmul re-blocking can be byte-equal on this form: its block-table floor changes only
+  matmul block sizes, and the floor clip against the clip without it was already another picture (PSNR 26.1-28.6 dB,
+  sound cos 0.66-0.80: "exact maths, but the 6-forward sampler re-rolls"). The floor landed on quality rows, not on
+  byte-equality. The pins change the blocking too, and are an approximation on top.
 - The gap table's row 5 said "changes the picture? no (placement)". That label was wrong.
 - Not re-run here: a new device job would repeat a recorded miss of the same arm on a lane two other tasks share.
 - Still open as a non-exact lever: 0.42-0.44 s measured, judged on the quality lines instead (as
