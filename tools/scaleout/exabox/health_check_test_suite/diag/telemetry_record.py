@@ -19,6 +19,7 @@ polls that fail, cost only their own data, and the run's non-gating
 """
 from __future__ import annotations
 
+import copy
 import gzip
 import http.client
 import json
@@ -137,7 +138,12 @@ class PollStats:
         return self.reported_interval_s * 1000.0 if self.reported_interval_s else None
 
     def summary(self) -> dict:
-        out = {f.name: getattr(self, f.name) for f in fields(self) if f.name not in ("request_ms", "cycle_gaps_ms")}
+        # Copies: a poller that outlived stop()'s join may still be adding to them.
+        out = {
+            f.name: copy.copy(getattr(self, f.name))
+            for f in fields(self)
+            if f.name not in ("request_ms", "cycle_gaps_ms")
+        }
         requests, gaps = sorted(self.request_ms), sorted(self.cycle_gaps_ms)
         typical = statistics.median(gaps) if gaps else None
         out.update(
@@ -175,7 +181,7 @@ class _Poller(threading.Thread):
         self._lock = threading.Lock()
         self._conn: http.client.HTTPConnection | None = None
         self._out = None
-        self._last_flush_ms = 0.0
+        self._last_flush = 0.0
         self._differ = telemetry_prom.Differ()
         # Whether the file holds the collector's current state: false until the first poll that
         # works, and again after one that fails, so that the next one writes it whole.
@@ -364,9 +370,10 @@ class _Poller(threading.Thread):
 
     def _write(self, record: dict) -> None:
         self._out.write(json.dumps(record, separators=(",", ":")).encode() + b"\n")
-        if record["recv_ms"] - self._last_flush_ms >= FLUSH_EVERY_S * 1000:
+        now = time.monotonic()
+        if now - self._last_flush >= FLUSH_EVERY_S:
             self._out.flush()
-            self._last_flush_ms = record["recv_ms"]
+            self._last_flush = now
 
 
 class Recorder:
@@ -427,6 +434,8 @@ class Recorder:
 
     def mark(self, kind: str, name: str, edge: str | None = None, **details) -> None:
         with self._lock:
+            if self._markers is None:
+                return
             if kind == "phase" and edge == "start":
                 self._phase = name
             record = {"t_ms": now_ms(), "kind": kind, "name": name}
@@ -454,7 +463,8 @@ class Recorder:
             lease.join(join_timeout_s)
             lease.end()
         try:
-            self._markers.close()
+            if self._markers is not None:
+                self._markers.close()
         except OSError as e:
             self.marker_error = self.marker_error or repr(e)
         summary = {
@@ -486,7 +496,12 @@ _active: Recorder | None = None
 def start(out_dir: Path, sources: Sequence[Source], lease_ms: int | None = None) -> Recorder:
     global _active
     recorder = Recorder(out_dir, sources, lease_ms)
-    recorder.start()
+    try:
+        recorder.start()
+    except BaseException:
+        # A lease taken before the failure would otherwise be renewed for the rest of the run.
+        recorder.stop()
+        raise
     _active = recorder
     return recorder
 
