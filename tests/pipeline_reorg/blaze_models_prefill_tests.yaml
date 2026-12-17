@@ -184,6 +184,8 @@
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_transformer_depth.py::test_topk_recall_counts_each_trace_key_once \
           models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py::test_kimi_k31_index_and_kda_share_one_table \
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_index_key_basis_follows_the_model_config \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_chunked_reference_cache \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_indexer_precision_rejects_bf16_compute_with_bfp_keys \
           models/demos/deepseek_v3_d_p/tests/test_chunked_trace_helpers.py::test_single_file_read_past_the_end_raises \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kda_golden.py \
           models/demos/common/prefill/long_context_accuracy/tests \
@@ -1015,6 +1017,7 @@
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-scaled_fp8-two_slots]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_traced[blackhole-8x4-torus-xy-scaled_fp8]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_presend_matches_inline_dispatch[blackhole-8x4-torus-xy]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_dispatch.py::test_glm54_two_bank_dispatch_matches_dense_gather" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_stack_free_running_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_device.py::test_glm54_stages_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/test_glm54_loop_handoff.py::test_glm54_loop_handoff[blackhole-fabric2d-8x4]" \
@@ -1059,6 +1062,38 @@
   test_group: module
   skus:
     bh_sc1:
+      timeout: 20
+      tier: 2
+      release_ready: false
+  owner_id: U0AC4LTJH1P # Jaksa Jovicic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
+
+# GLM-5.4 loop pass 2 on a 14 kW Galaxy. Time MLA for both full roles and shared layers
+# with and without a pre-send. GLM-5.3 supplies weights and captures (L58 median, L42 max)
+# at 64K-512K and staged 1M top-k (L14, L62) for dispatch. Decoder block timing stays local.
+- name: "(GLM-5.4-744B) two-bank MLA perf 5k@50k, 5k@500k, real 64k-512k + joint list perf + two-bank dispatch perf 1M + damp gate perf 5k"
+  fabric_profile: torus_xy
+  cmd: |
+    export MESH_DEVICE=TG
+    export LOGURU_LEVEL=ERROR
+    export GLM53_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.3-fp8-aca966e4
+    export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/vllm-glm53-indexer-kcache-55k
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      export OMP_NUM_THREADS=$(nproc)
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_mla_perf.py -vvv --tb=short || exit $?
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_index_perf.py models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate_perf.py -vvv --tb=short || exit $?
+      # (the staged 1M top-k must be there: both layers must run, none skip)
+      set -o pipefail  # (pytest | tee keeps the pytest status)
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_dispatch.py::test_glm54_two_bank_dispatch_perf -q -s -rs 2>&1 | tee /tmp/glm54_dispatch_perf.out || exit 1
+      grep -qE "(^|[^0-9])2 passed" /tmp/glm54_dispatch_perf.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/glm54_dispatch_perf.out || exit 1
+    '
+  test_type: glm54_perf_suite
+  test_tags: [glm_5_4, mla, sparse_kv_dispatch]
+  test_group: module
+  skus:
+    bh_sc1_high_power:
       timeout: 20
       tier: 2
       release_ready: false
@@ -1826,6 +1861,58 @@
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
   team: shield
+  budget_type: demo
+  sp_config: sc1
+
+
+# Mistral Large 4 on one Galaxy, 35 + 37 layers. Each job can start with a cold 593 GB
+# weight cache on Weka. Only the 1M job uses the 14 kW performance baselines.
+- name: "(Mistral-Large-4) disaggregated prefill 2x[4,4] KV accuracy 7.5k@2.5k, batch 1, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export TABLE_WAIT_SECS=1500
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 40 * 60 ))
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh mistral_large_4 sc1_4x4
+  test_type: ml4_prefill_runner
+  test_tags: [mistral_large_4, runner, kv_cache]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1:
+      timeout: 40
+      tier: 1
+      release_ready: false
+  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
+- name: "(Mistral-Large-4) disaggregated prefill 2x[4,4] perf 1M@2.5k, batch 1, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export TABLE_WAIT_SECS=1500
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 40 * 60 ))
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh mistral_large_4 sc1_4x4_perf
+  test_type: ml4_prefill_runner
+  test_tags: [mistral_large_4, runner, kv_cache]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      timeout: 40
+      tier: 1
+      release_ready: false
+  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
+  team: models
   budget_type: demo
   sp_config: sc1
 

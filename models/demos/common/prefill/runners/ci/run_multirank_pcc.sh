@@ -22,9 +22,11 @@ RUN_NAME="${MODEL}${VARIANT}"
 # configs keep the one-stage-per-galaxy layout for hand comparisons; K3.1's sc4_rr runs its sc4 stages on the
 # [RING,RING] carve. GLM-5.3's sc4 and sc1 are 8x4 stages; its _4x4 configs run 4x4 stages, two per galaxy, and its
 # _rr configs [RING,RING] 4x4 stages. GLM-5.4's production placement is sc4: one 8x4 stage per galaxy, four of them.
-# Its sc1 runs all 106 layer passes on one 8x4 stage, one rank.
+# Its sc1 runs all 106 layer passes on one 8x4 stage, one rank. Mistral-Large-4 runs only as two 4x4 stages on one
+# galaxy (its manifest: cut 35): sc1_4x4 checks its KV accuracy, sc1_4x4_perf times a 1M request.
 case "${MODEL}" in
   mistral4|gptoss120b) MODEL_CONFIGS="sc1" ;;
+  mistral_large_4)     MODEL_CONFIGS="sc1_4x4 sc1_4x4_perf" ;;
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
@@ -146,6 +148,8 @@ PP_CACHE_CHECKPOINT=""
 EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}"
 MTP_PCC_THRESHOLD=""
 DFLASH_PCC_THRESHOLD=""
+# A leg's per-layer KV PCC and NRMSE bars (runners/kv_error_bars.py); empty: the KV caches are gated on one PCC floor.
+KV_ERROR_BARS=""
 TABLE_WAIT_DEFAULT=3600
 VARIANT_MAX_SEQ_LEN=""
 MTP=0
@@ -375,6 +379,60 @@ case "${MODEL}" in
     # returns before reading the metrics, and a leg that measured nothing would pass green.
     REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
     ;;
+  mistral_large_4)
+    # All 72 layers as two 4x4 stages, one per tray half of one galaxy (the only binding the adapter accepts), bound
+    # by tt-run discovery as GLM-5.3's sc1_4x4. mistral_large_4_4x4.json holds the layout: SP=4 on mesh axis 0,
+    # 2560-token chunks, five slots, and the cut, layers [0, 35) and [35, 72) (its PREFILL_PP_LAYER_COUNTS, the only split
+    # the adapter accepts). The golden is the adapter's prefill_trace_default, the serving
+    # capture whose 8192-token prompt the producer pushes; three whole chunks of it are pushed and PCC'd.
+    export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral_large_4_prefill_runner_kv}"
+    MANIFEST="${MANIFEST_DIR}/mistral_large_4_4x4.json"
+    # Five slots were measured with scaled FP8 only. Keep the BF16 fallback at one unless explicitly overridden.
+    if [ "${PREFILL_SCALED_FP8_KV_CACHE:-1}" = 0 ]; then
+      SC1_NUM_USERS=${PREFILL_NUM_USERS:-1}
+    else
+      SC1_NUM_USERS=${PREFILL_NUM_USERS:-$(manifest_env PREFILL_NUM_USERS)}
+    fi
+    CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
+    PP_4X4_HOSTS=1
+    PP_RANKS=2
+    ML4_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Cache/prefill}"
+    PP_CACHE_DIR="${ML4_CACHE}/mistral_large_4_bh_16dev/4x4"
+    RUNNER_ENV="export PREFILL_TTNN_CACHE='${ML4_CACHE}';"
+    if [ "${CONFIG}" = sc1_4x4_perf ]; then
+      # Perf only, as GLM-5.4's legs: a 1,044,480-token request of real text and real weights, timed at the probes
+      # GLM-5.3's sc1_4x4 gates (the same request length and 2560-token chunks) and gated two-sided on
+      # perf_baselines.json mistral_large_4/sc1_4x4_perf at @1020k. No golden and no KV check: the request is
+      # GLM-5.3's 1M CI text re-tokenized for this model (ml4-glm53-1m-text-perf/README.md); the producer reads only
+      # its token ids. Its evidence goes to its own directory, so the accuracy launch's in the same job is kept.
+      # The 14 kW targets use the @1020k measurements from CI run 49318010048, job 151866344558
+      # (408 x 2560 tokens, 35 + 37 layers, auto overlap, full-layer dispatch from 163840).
+      EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}_${CONFIG}"
+      PERF_ONLY=1
+      READY_RANKS=2
+      REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
+      PRODUCER_ENV="export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Cache/golden_traces/ml4-glm53-1m-text-perf;"
+      REQUEST_LEN=1044480
+    else
+      # Min KVPE PCC (one 130 W Galaxy, 2026-12-10): 0.9943 on rank 0 and 0.9804 on rank 1 (layer 66's nope half; error
+      # grows with depth); two runs on another 130 W Galaxy (2026-12-09, at a split whose per-layer KV is bit-identical)
+      # read the same minima with bit-identical KV dumps. So no run-to-run or host spread was seen at 4 digits; 0.97
+      # leaves ~0.01 below rank 1's minimum for one.
+      PCC_THRESHOLD=0.97
+      # PCC cannot see a scale error, and one floor for all 72 layers is set by the deepest: each layer's halves are also
+      # held to their own PCC and NRMSE, measured on clean runs of this leg.
+      KV_ERROR_BARS="${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/kv_error_bars/mistral_large_4_sc1_4x4.json"
+      # Three whole 2560-token chunks of the golden's 8192 rows: the request and the PCC compare window.
+      REQUEST_LEN=7680
+    fi
+    # The bf16 row-major KV fallback, PREFILL_SCALED_FP8_KV_CACHE=0 (forwarded to every rank below): supported, not
+    # validated. No CI leg runs it and no bars are committed; a host test keeps the switch working (the KV table
+    # publishes the bf16 cache as stored, 32 x 1152 B = 36,864 B chunks: test_kv_chunk_table.py::
+    # test_mistral_large_4_table_publishes_72_kv_rows_as_stored[bf16-fallback]). When the fallback is needed,
+    # use PREFILL_SCALED_FP8_KV_CACHE=0 for one slot. The scaled-FP8 bars still apply. A
+    # breach fails the gate, and says only that bf16 reads worse than scaled FP8 on that layer. Every layer's measured
+    # PCC and NRMSE land in <run dir>/prefill_summaries/pcc/mistral_large_4/pcc_verdict/rank*.json either way.
+    ;;
   mistral4)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral4_pp4_kv}"
     MANIFEST="${MANIFEST_DIR}/mistral4.json"
@@ -421,13 +479,18 @@ if [ -n "${VARIANT}" ]; then
   PERF_CONFIG="${CONFIG}${VARIANT}"
   REQUIRE_TPS=1
 fi
-# Kimi-K3's, Kimi-K3.1's and GLM-5.3's legs are all perf legs: one with no baseline fails (after reporting what it
-# measured, so the baseline can be taken from that run) rather than pass ungated.
-case "${MODEL}" in
-  kimi_k3|kimi_k3_1|glm53) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
+# Kimi-K3's, Kimi-K3.1's, GLM-5.3's legs and Mistral-Large-4's perf leg are perf legs: one with no baseline fails (after
+# reporting what it measured, so the baseline can be taken from that run) rather than pass ungated. Mistral-Large-4's
+# sc1_4x4 checks accuracy only.
+case "${MODEL}/${CONFIG}" in
+  kimi_k3/*|kimi_k3_1/*|glm53/*|mistral_large_4/sc1_4x4_perf) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
   *) REQUIRE_BASELINE=0 ;;
 esac
 PRODUCER_ENV="export PREFILL_PRODUCER_MANIFEST='${MANIFEST}'; ${PRODUCER_ENV}"
+if [ -n "${KV_ERROR_BARS}" ]; then
+  [ -f "${KV_ERROR_BARS}" ] || { echo "no KV error bars for ${MODEL}/${CONFIG} at ${KV_ERROR_BARS}" >&2; exit 2; }
+  PRODUCER_ENV+=" export PREFILL_KV_ERROR_BARS='${KV_ERROR_BARS}';"
+fi
 
 # Per-run /dev/shm names in CI (MINFRA-2672). The runner creates its layer-completion ring, the scheduler ack segment
 # and the H2D descriptor afresh under fixed names, after removing a prior run's; CI containers share a host's /dev/shm,
@@ -481,6 +544,11 @@ fi
 # tt-run does not forward PREFILL_*: pass a cache-format override to every rank.
 if [ -n "${PREFILL_SCALED_FP8_KV_CACHE:-}" ]; then
   RUNNER_OVERRIDES="${RUNNER_OVERRIDES} export PREFILL_SCALED_FP8_KV_CACHE=${PREFILL_SCALED_FP8_KV_CACHE};"
+fi
+if [[ -v PREFILL_INDEXER_CACHE_DTYPE ]]; then
+  [[ "${PREFILL_INDEXER_CACHE_DTYPE}" =~ ^bfloat[48]_b$ ]] ||
+    { echo "PREFILL_INDEXER_CACHE_DTYPE must be bfloat4_b or bfloat8_b" >&2; exit 2; }
+  RUNNER_OVERRIDES+=" export PREFILL_INDEXER_CACHE_DTYPE=${PREFILL_INDEXER_CACHE_DTYPE};"
 fi
 # Stage balancing: a stage split (PREFILL_PP_LAYER_COUNTS, one TRUNK count per stage, e.g. 8,10,10,10,10,10,10,10 for
 # GLM-5.3's 8 stages) and an eager run of a traced config (PREFILL_USE_TRACE=0). Every other setting stays the
@@ -1048,7 +1116,7 @@ if [ "${PERF_ONLY}" = 1 ]; then
   python3 "${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/summarize_ci_run.py" \
     --ranklogs "${RANKLOGS}" --output-check "$((EXPECTED_RANKS - 1))" 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
 else
-python3 - "${PCC_DIR}" "${EXPECTED_RANKS}" "${PCC_THRESHOLD}" "${PRODUCER_USERS}" "${MTP_PCC_THRESHOLD}" "${GATE_STAGE_HOSTS}" <<'PY' 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
+python3 - "${PCC_DIR}" "${EXPECTED_RANKS}" "${PCC_THRESHOLD}" "${PRODUCER_USERS}" "${MTP_PCC_THRESHOLD}" "${GATE_STAGE_HOSTS}" "${KV_ERROR_BARS}" <<'PY' 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
 import glob, json, math, os, sys
 
 pcc_dir, expected, threshold = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
@@ -1056,6 +1124,10 @@ expected_slots = int(sys.argv[4])
 mtp_threshold = float(sys.argv[5]) if sys.argv[5] else None
 # Hosts per stage (PREFILL_STAGE_HOSTS's form); one each when empty. Its last entry is how many ranks run the last stage.
 stage_hosts = [int(h) for h in sys.argv[6].split(",")] if len(sys.argv) > 6 and sys.argv[6] else [1] * expected
+# The leg's KV error bar file, if it has one: every rank must have scored against it, and together every layer in it.
+kv_bars = sys.argv[7] if len(sys.argv) > 7 and sys.argv[7] else None
+kv_bar_layers = {int(layer) for layer in json.load(open(kv_bars))["layers"]} if kv_bars else set()
+kv_gated_layers = set()
 
 
 def floor(cache):
@@ -1084,10 +1156,19 @@ for f in files:
     def unusable(s, lo):
         return not isinstance(s, (int, float)) or isinstance(s, bool) or not math.isfinite(s) or not lo <= s <= 1
 
+    kv = v.get("kv_error_bars")
+    kv = kv if isinstance(kv, dict) else {}
+    kv_gated_layers.update(kv.get("layers") or [])
+    # Ahead of "ok": a breach also clears ok, and the reason should name the breach.
+    kv_clauses = (
+        (kv.get("file") == kv_bars, f"kv_error_bars does not echo {kv_bars}"),
+        (not kv.get("failures"), f"KV error bars breached: {kv.get('failures')}"),
+    ) if kv_bars else ()
     # A verdict is trusted only if it says so AND proves it did the work. Checked as a list so the
     # log names the clause that tripped -- "unvalidated" and "below threshold" need different fixes.
     reason = next(
         (m for ok, m in (
+            *kv_clauses,
             (v.get("ok") is True, "ok is not literally true"),
             (v.get("rank") == int(name[4:-5]), "rank field does not match the filename"),
             (v.get("slots_checked") == expected_slots, f"slots_checked is not the {expected_slots} slots fed"),
@@ -1117,10 +1198,15 @@ if mtp_threshold is not None:
             print(f"PCC GATE FAIL: expected mtp caches on exactly the last stage's ranks {last_stage}, found {mtp_ranks}",
                   file=sys.stderr)
             bad += 1
+if kv_bars and kv_gated_layers != kv_bar_layers:
+    print(f"PCC GATE FAIL: the ranks scored KV error bars on layers {sorted(kv_gated_layers)}, {kv_bars} holds "
+          f"{sorted(kv_bar_layers)}", file=sys.stderr)
+    bad += 1
 if bad:
     print(f"PCC GATE FAIL: {bad}/{len(files)} rank(s) below threshold or unvalidated", file=sys.stderr)
     sys.exit(1)
-print(f"PCC GATE PASS: {len(files)}/{expected} ranks ok, all caches >= threshold")
+print(f"PCC GATE PASS: {len(files)}/{expected} ranks ok, all caches >= threshold"
+      + (f", KV error bars met on {len(kv_gated_layers)} layers" if kv_bars else ""))
 PY
 fi
 
