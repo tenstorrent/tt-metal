@@ -105,8 +105,11 @@ class RankReport:
         return cls(code, rank, m["host"], int(m["code"]), message=m["reason"])
 
 
-# A current wrapper emits JSON. Older wrappers announce startup in text.
+# A current wrapper emits JSON. Older wrappers announce startup in text. A frame the wrapper already published
+# through the guard's PMIx channel is printed with _PUBLISHED_PREFIX: the guard delivers that one on its stdout, so
+# tt-run must not decode it from stderr as well.
 _REPORT_PREFIX = "[tt-run-rank] report "
+_PUBLISHED_PREFIX = "[tt-run-rank] PMIx report "
 _UP_LINE = re.compile(r"\[rank (\d+)\] up \(on (\S+), pid \d+\)")
 
 
@@ -141,7 +144,10 @@ class LauncherGuard:
                 on_report(report)
 
     def read_wrapper_report(self, line: str) -> Optional[RankReport]:
-        """Decode one wrapper frame, forwarding any checkpoint to the startup guard."""
+        """Decode one wrapper frame, forwarding any checkpoint to the startup guard. A frame the wrapper published
+        through PMIx is left alone: the guard already delivered it."""
+        if _PUBLISHED_PREFIX in line:
+            return None
         _, prefix, frame = line.partition(_REPORT_PREFIX)
         report = RankReport.from_json(frame) if prefix else None
         if report is not None and report.category == Category.CHECKPOINT:

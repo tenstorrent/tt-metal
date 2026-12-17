@@ -539,8 +539,9 @@ void hold() {
 void emit_checkpoint(const RankReport& checkpoint, const std::string& prefix = {}) {
     const std::string json = encode_rank_report(checkpoint);
     // Application milestones can arrive in bursts. Use the guard's PMIx report channel so MPI stdout/stderr
-    // forwarding cannot splice two events. Keep a local diagnostic for plain mpirun. When submission fails,
-    // the ordinary report prefix tells tt-run to relay the frame through guard stdin.
+    // forwarding cannot splice two events; the guard then delivers the frame to tt-run itself, so the line below
+    // is a diagnostic only and carries a prefix tt-run does not decode ("PMIx report"). When submission fails,
+    // the ordinary report prefix tells tt-run to relay the frame through guard stdin instead.
     const bool published = checkpoint.code == RankReportCode::APPLICATION_CHECKPOINT && tell("checkpoint", json);
     const std::string line =
         prefix + (published ? "[tt-run-rank] PMIx report " : "[tt-run-rank] report ") + json + "\n";
