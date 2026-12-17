@@ -718,6 +718,20 @@ def refine_sound(env: Mapping[str, str]) -> bool:
     return asked == "on"
 
 
+#: `MINIMAX_H3_STEP_OVERLAP=off` has a stage of the step loop convert its latent rows for the device only after the
+#: device has prepared the stage's static inputs. Unset or `on`, the host converts them while the device prepares those
+#: inputs. The same rows reach the device at the same place either way, so a clip keeps its bytes.
+STEP_OVERLAP_ENV = "MINIMAX_H3_STEP_OVERLAP"
+
+
+def step_overlap(env: Mapping[str, str]) -> bool:
+    """Whether the host converts a stage's latent rows while the device prepares the stage's static inputs."""
+    asked = env.get(STEP_OVERLAP_ENV, "on")
+    if asked not in ("on", "off"):
+        raise ValueError(f"{STEP_OVERLAP_ENV} is 'on' or 'off', got {asked!r}")
+    return asked == "on"
+
+
 def refine_sound_listed(env: Mapping[str, str], weights: str | None, recipe: tuple[int, int, int]) -> bool:
     """Whether `REFINE_SOUND_ON` lists `recipe` (the forwards of `lcm_device_step`) and the sampler for `weights`."""
     return (*recipe, env.get(SAMPLER_ENV, "euler")) in REFINE_SOUND_ON.get(weights, ())

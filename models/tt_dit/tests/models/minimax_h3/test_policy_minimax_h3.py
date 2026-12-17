@@ -1209,3 +1209,12 @@ def test_the_text_only_key_leaves_a_reference_jobs_anchored_pictures_out_of_its_
     assert policy.prompt_references({}, prepared) == prepared
     with pytest.raises(ValueError, match=policy.PROMPT_KEYFRAMES_ENV):
         policy.prompt_references({policy.PROMPT_KEYFRAMES_ENV: "no"}, prepared)
+
+
+def test_step_overlap_is_on_unless_the_switch_says_off(expect_error):
+    assert policy.step_overlap({})
+    assert policy.step_overlap({policy.STEP_OVERLAP_ENV: "on"})
+    assert not policy.step_overlap({policy.STEP_OVERLAP_ENV: "off"})
+    for raw in ("", "0", "1", "OFF"):
+        with expect_error(ValueError, "MINIMAX_H3_STEP_OVERLAP"):
+            policy.step_overlap({policy.STEP_OVERLAP_ENV: raw})

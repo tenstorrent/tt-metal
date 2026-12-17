@@ -201,6 +201,7 @@ from .policy import (
     sol_schedule,
     sol_sparse_steps,
     step_cache_default,
+    step_overlap,
     vae_tile_overlap,
     vae_tile_overlap_32_jobs,
     validate_request,
@@ -2960,6 +2961,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         )
         self._refine_schedulers()  # a refine pass this pipeline has no form for is refused before any device work
         refine_sound(os.environ)  # and so is a bad `MINIMAX_H3_REFINE_SOUND`
+        step_overlap(os.environ)  # and a bad `MINIMAX_H3_STEP_OVERLAP`
         sol_sparse_steps(os.environ)  # and so is a bad `H3_SOL_SPARSE_STEPS` or `H3_SOL_SPARSE_STEPS_JOB`
         kinds = ("bicubic", "trilinear", "learned")[: 3 if self._latent_upscaler else 2]
         if os.environ.get(LOWRES_UPSCALE_ENV, "bicubic") not in kinds:
@@ -5403,6 +5405,17 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 if "Out of Memory" in str(err):
                     dram_probe.report(f"after OOM in prepare_static_sources, rung {rung}")
                 raise
+            # The host converts the stage's latent rows while the device prepares the static inputs; the rows go to
+            # the device below, where they always did (`MINIMAX_H3_STEP_OVERLAP=off`: converted there too).
+            host_rows = None
+            if step_overlap(os.environ):
+                host_rows = [
+                    from_torch(self._pad_host_rows(rows, cap).reshape(1, 1, cap, -1), dtype=ttnn.bfloat16, on_host=True)
+                    for rows, cap in (
+                        (video_rows[num_cond:], caps.video_rows),
+                        (audio_rows[num_cond_audio:], caps.audio_rows),
+                    )
+                ]
             ttnn.synchronize_device(self.mesh_device)
         # The refiner has consumed the prompt (its rows now live in the source table); nothing reads
         # `prompt_embeds` after this point, but as a caller's local it would stay pinned in the middle of
@@ -5462,18 +5475,22 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
             self._index_shape_key = shape_key
 
-        self._tt_video.update(
-            self._pad_host_rows(video_rows[num_cond:], caps.video_rows).reshape(1, 1, caps.video_rows, -1),
-            traced=traced,
-            dtype=ttnn.bfloat16,
-            device=self.mesh_device,
-        )
-        self._tt_audio.update(
-            self._pad_host_rows(audio_rows[num_cond_audio:], caps.audio_rows).reshape(1, 1, caps.audio_rows, -1),
-            traced=traced,
-            dtype=ttnn.bfloat16,
-            device=self.mesh_device,
-        )
+        if host_rows is not None:
+            for state_rows, on_host in zip((self._tt_video, self._tt_audio), host_rows):
+                state_rows.update(ttnn.to_device(on_host, self.mesh_device), traced=traced)
+        else:
+            self._tt_video.update(
+                self._pad_host_rows(video_rows[num_cond:], caps.video_rows).reshape(1, 1, caps.video_rows, -1),
+                traced=traced,
+                dtype=ttnn.bfloat16,
+                device=self.mesh_device,
+            )
+            self._tt_audio.update(
+                self._pad_host_rows(audio_rows[num_cond_audio:], caps.audio_rows).reshape(1, 1, caps.audio_rows, -1),
+                traced=traced,
+                dtype=ttnn.bfloat16,
+                device=self.mesh_device,
+            )
 
         t_preamble = time.time() - t_preamble
         t_first = t_steady = 0.0
