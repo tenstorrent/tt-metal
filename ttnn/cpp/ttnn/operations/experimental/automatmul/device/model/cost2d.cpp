@@ -239,13 +239,21 @@ double reload_cycles(int64_t tiles, bool dst16) {
 // The fixed compute cycles per K block by subblock tiles (C_BLK_* / C_BLK_FB_*; MEAS_cp s4 / s10): with AMM_FASTBLK
 // (nb > 2) the partials CB is reserved once and the per-block drain goes (DESIGN §2.4 FASTBLK). power: the TDP
 // activity keeps the base cycles (FB_POWER_SAME, MEAS_cp s11: the removed drain becomes a wait at the same power).
-// 3 tiles: the mean of the 2- and 4-tile values [A].
+// 3 tiles (FIT2c, DESIGN §2.48): without FASTBLK the block's drain ends with its last subblock's pack, so a 3-tile
+// subblock's block costs the 2-tile value plus one more tile of the pack thread, pack_sub_cycles(3) - (2) = 40 (D; CMO
+// 267377 / 267397 stamps the drain's steps 1 x 2 -> 1 x 3 -> 1 x 4 at +44 / +35 against the pack's +40 / +41). With
+// FASTBLK the 3-tile value stays the mean of the 2- and 4-tile values [A]: CMO's probe puts the FASTBLK block at
+// nsub x period within 0-40 cycles for 2-4 tiles alike, against MEAS_cp s10's 130 / 75; open (§4 FIT2c-1).
+double pack_sub_cycles(int64_t tiles, bool dst16);
 double c_blk(int64_t tiles_per_sub, int64_t nb, bool power = false) {
     const int64_t t = std::max<int64_t>(1, std::min<int64_t>(4, tiles_per_sub));
     if (nb > 2 && !power) {  // FASTBLK (FB_POWER_SAME: the power path keeps the base cycles)
         return t == 1 ? C::C_BLK_FB_1 : (t == 2 ? C::C_BLK_FB_2 : (t == 3 ? (C::C_BLK_FB_2 + C::C_BLK_FB_4) / 2 : C::C_BLK_FB_4));
     }
-    return t == 1 ? C::C_BLK_1 : (t == 2 ? C::C_BLK_2 : (t == 3 ? (C::C_BLK_2 + C::C_BLK_4) / 2 : C::C_BLK_4));
+    if (t == 3) {
+        return C::C_BLK_2 + pack_sub_cycles(3, false) - pack_sub_cycles(2, false);
+    }
+    return t == 1 ? C::C_BLK_1 : (t == 2 ? C::C_BLK_2 : C::C_BLK_4);
 }
 
 // The kernel's TDP activity in busy core-cycles: per core the pair cycles, the per-block cycles (c_blk + C_NOCW) and
@@ -260,27 +268,28 @@ double kernel_busy(const std::string& dtype, const std::string& fid, int64_t sh,
     return double(cores) * per_core * clk::duty_k(dtype, fid, d);
 }
 
-// Cycles per tile pair of the matmul in the K loop: max(unpack, MVMUL) + the per-call cost spread over its pairs.
-// MVMUL: 4 face pairs x 4 cycles x phases (Spec: ISA, 8-row groups). Unpack of the weight tile 17 (bf16) / 16 cycles
-// (Measured: exabox_llk p5 one-core probe, MEAS_cp s7); +9 for one-column subblocks (re-unpack of the activation per
-// pair; p5, MEAS_cp s7 measures +4.5 / +6.9 / +11.9 by format). The per-call terms 0.1 + (4 / kd)(4 / sw) (mm_fast row
-// loop, sw >= sh) and 2.2 + (3.5 / kd)(4 / sw), unpack 16 + 10 / sh (matmul_block, sw < sh): FITTED to the p5 probe
-// (register: COMP, "fitted, p5").
-// mmb (NWT R2): transposed in1 tiles run matmul_block whatever the subblock shape (the row loop does not transpose):
-// its per-call term and unpack rule, hw::mm_pair_cycles' fast = false branch.
+// Cycles per tile pair of the matmul in the K loop: max(unpack, MVMUL) + the per-subblock call spread over its pairs
+// (hw::mm_pair_cycles is the same form; FIT2c, DESIGN §2.48). MVMUL: 4 face pairs x 4 cycles x phases (Spec: ISA, 8-row
+// groups). Unpack of the weight tile 17 (bf16) / 16 cycles (Measured: exabox_llk p5 one-core probe, MEAS_cp s7); +9 for
+// one-column subblocks (re-unpack of the activation per pair; p5, MEAS_cp s7 measures +4.5 / +6.9 / +11.9 by format).
+// matmul_block with sw < sh reuses the weight tile down the column and unpacks the activation per pair: 16 + 9 / sh
+// (the same +9 re-unpack, once per sh pairs; D). The call: hw::C_SUB_CALL 16 cycles per subblock (Dst acquire, the
+// commit's math-idle stall, Dst flip and address; K, stamped: CMO 267377 / 267397 one-core probe, math per subblock =
+// pairs x pair + 14-18 for every shape, kd 1-16, 1 x 1-8 / 2 x 2-4); matmul_block (tt-metal's LLK, one MOP per tile)
+// also hw::C_MMB_PAIR 2.2 per pair (K, stamped: mm_fast.h's one-core probe, matmul_block vs the row MOP: HiFi2
+// 34.3-34.9 vs 32.1-32.6, HiFi4 66.3 vs 64.1; CMO's 2 x 1 / 4 x 1 subblocks 2.25-2.5 per pair). Replaces the p5
+// least-squares per-call terms 0.1 + (4 / kd)(4 / sw) and 2.2 + (3.5 / kd)(4 / sw), unpack 16 + 10 / sh (F).
+// mmb (NWT R2): transposed in1 tiles run matmul_block whatever the subblock shape (the row loop does not transpose).
 double mm_pair_cycles(int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth, bool mmb = false) {
     const double mv = double(4 * 4 * phases(fid));
     const double ua = w_tb >= 2048 ? 17.0 : 16.0;
-    if (mmb) {
-        const double un = sw >= sh ? (ua + (sw == 1 ? 9.0 : 0.0)) : 16.0 + 10.0 / sh;
-        return std::max(un, mv) + 2.2 + (3.5 / kdepth) * (4.0 / std::max<int64_t>(sw, 1));
-    }
-    if (sw >= sh) {
+    const double call = hw::C_SUB_CALL / double(std::max<int64_t>(1, sh * sw * kdepth));
+    if (!mmb && sw >= sh) {
         const double un = ua + (sw == 1 ? 9.0 : 0.0);
-        return std::max(un, mv) + 0.1 + (4.0 / kdepth) * (4.0 / sw);
+        return std::max(un, mv) + call;
     }
-    const double un = 16.0 + 10.0 / sh;
-    return std::max(un, mv) + 2.2 + (3.5 / kdepth) * (4.0 / std::max<int64_t>(sw, 1));
+    const double un = sw >= sh ? (ua + (sw == 1 ? 9.0 : 0.0)) : 16.0 + 9.0 / double(sh);
+    return std::max(un, mv) + hw::C_MMB_PAIR + call;
 }
 
 // 1x1 subblocks: the 1x4 pair cost + the measured in-place extra of a 1x1 over a 1x4 subblock per (dtype, fid)

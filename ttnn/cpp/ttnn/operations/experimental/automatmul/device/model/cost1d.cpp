@@ -26,9 +26,9 @@
 // Units: per-block terms are us at f; ILCF2 and the door / NoC terms count AICLK cycles (fk = f x 1e3 cycles per us
 // converts); DRAM channel rates are fixed in GB/s (noc::CH_GBPS), so their cycle cost grows with f.
 // Clock: estimate() solves f = clk::clock(busy / T(f)) (clk::solve_clock, regula falsi, DESIGN §1.8 / §2.0), busy =
-// compute busy cycles (x power_ratio, or x clk::duty_k for il) + 0.022 per DRAM byte + 0.011 per NoC-only byte. The il
-// closed form uses clk::fixed_clock (T is a max of a + b / f terms). lower_bound prices at F_MAX (no term grows
-// with f).
+// compute busy cycles x clk::duty_k (FPU duty; FIT2c: every 1D plan) + 0.022 per DRAM byte + 0.011 per NoC-only
+// byte. The il closed form uses clk::fixed_clock (T is a max of a + b / f terms). lower_bound prices at F_MAX (no
+// term grows with f).
 
 #include "cost1d.hpp"
 
@@ -357,21 +357,6 @@ const Layout& need_layout(const std::shared_ptr<const std::optional<Layout>>& p)
 // Python-era debug hooks fixed at their defaults (the C++ op does not read them; _debug.py refuses them, DESIGN §2.19):
 bool out_wflush() { return true; }               // OUT_WFLUSH_DEFAULT "1" (debug hook 1D_WFLUSH unset)
 bool out_noc1(bool dout) { return dout; }        // debug hook 1D_WNOC unset: NoC1 for a DRAM output (CLK, DESIGN §2.18)
-
-// The 1D TDP activity's power per busy cycle of a LoFi 1x1 subblock vs 1x4 (PR_LOFI_1x1: bf8 0.75, bf4 0.91; 1.0
-// otherwise). FITTED: a lumped ratio measured in MEAS_cp s2 (s9 gives bf4 0.86; register class COMP). The duty form
-// that would replace it (clk::duty_k as 2D) was measured but not landed: DESIGN §2.28 (ACT). Not used for il (NTP)
-double power_ratio(const std::string& dtype, const std::string& fid, int64_t sh, int64_t sw) {
-    const int64_t t = sh * sw;
-    if (t >= 4) {
-        return 1.0;
-    }
-    // PR_SUB_ON 0 (v3): LoFi 1x1 only (PR_LOFI_1x1)
-    if (fid == "LoFi" && t == 1) {
-        return dtype == "bf8" ? 0.75 : (dtype == "bf4" ? 0.91 : 1.0);
-    }
-    return 1.0;
-}
 
 }  // namespace
 
@@ -3248,14 +3233,12 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // busy core-cycles over the run; the clock solve takes clk::clock(busy / T) (DESIGN §1.8, §2.0 "Clock"). Compute:
     // per core Mt pcn Kt pairs x cyc + per block (c_blk + C_NOCW) + reload. il: x clk::duty_k at the FPU duty d = MVMUL
     // cycles (16 per pair per fidelity phase) / busy cycles, with ACT's measured points below the 2D range (DUTY_K_IL,
-    // DESIGN §2.28 / §2.30). Other weights: x power_ratio (FITTED, above; the duty form is not landed, §2.28)
+    // DESIGN §2.28 / §2.30). FIT2c (DESIGN §2.48): every 1D plan, not only il (it replaces power_ratio, the FITTED
+    // MEAS_cp s2 lumped LoFi 1x1 ratio PR_LOFI_1x1 0.75 / 0.91: the same FPU-duty mechanism, measured)
     double busy;
-    if (ilq) {  // NTP: power per busy cycle by FPU duty, with ACT's points below the 2D range (_mode1d)
+    {  // NTP: power per busy cycle by FPU duty, with ACT's points below the 2D range (_mode1d); FIT2c: every 1D plan
         const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
         busy = double(n) * per_core * clk::duty_k(dtype, fid, double(16 * c2::phases(fid) * Mt * pcn * Kt) / per_core, true);
-    } else {
-        busy = double(n) * (double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc);
-        busy *= power_ratio(dtype, fid, sh, sw);
     }
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * osc;
@@ -3559,11 +3542,7 @@ bool lb_above(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, cons
     // busy here would give a lower clock and a bound above the estimate (INT4: il candidates pruned below thr)
     const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
     double busy;
-    if (il_applies(cfg)) {
-        busy = double(n) * per_core * clk::duty_k(dt, fid, double(16 * c2::phases(fid) * Mt * pcn * Kt) / per_core, true);
-    } else {
-        busy = double(n) * per_core * power_ratio(dt, fid, sh, sw);
-    }
+    busy = double(n) * per_core * clk::duty_k(dt, fid, double(16 * c2::phases(fid) * Mt * pcn * Kt) / per_core, true);
     const int64_t atb = cfg.atbv();
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * cfg.osc();

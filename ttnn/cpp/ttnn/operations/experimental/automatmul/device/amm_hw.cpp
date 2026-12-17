@@ -353,44 +353,52 @@ double mm_pair_cycles(
     // MEAS_cp s7. DESIGN §1.6 "Unpack".
     const double ua = w_tile_bytes >= 2048 ? 17.0 : 16.0;
     const bool f = fast.has_value() ? *fast : (th == 32 && sw >= sh);
-    // 8 / 16-row activation tiles: unpack-bound at 16.5 + 0.6 per call. FITTED: one-core probe p5 (CONSTANTS_REGISTER
-    // §1: COMP, fitted). DESIGN §1.6.
+    // 8 / 16-row activation tiles (FIT2c, DESIGN §2.48): the 32x32 weight tile's SrcA unpack (ua, measured above)
+    // or the MVMUL, + the per-subblock call C_SUB_CALL spread over the pairs, as the 32-row tiles (was 16.5 + 0.6 per
+    // pair, FITTED to probe p5). DESIGN §1.6.
     if (th < 32) {
-        return std::max(16.5, mv) + 0.6;
+        return std::max(ua, mv) + C_SUB_CALL / double(std::max<uint32_t>(1, sh * sw * kdepth));
     }
     // sw = 1 re-unpacks the activation tile on every pair: +9 (25 at LoFi). Measured: probe p5; MEAS_cp s7 measures
     // +4.5 / +6.9 / +11.9 by format (bf16 / bf4 / bf8), so one value is a known simplification (CONSTANTS_REGISTER §1).
-    // mm_fast.h row MOP: + 0.1 + (4 / kdepth)(4 / sw) per-call cost. FITTED: probe p5 (CONSTANTS_REGISTER §1).
-    // DESIGN §1.6, §2.8 "mm_fast.h row MOP".
+    // The per-subblock call C_SUB_CALL (and matmul_block's C_MMB_PAIR per pair), spread over the subblock's pairs: see
+    // amm_hw.hpp (FIT2c, DESIGN §2.48; replaces the p5 least-squares per-call terms). DESIGN §1.6, §2.8.
+    const double call = C_SUB_CALL / double(std::max<uint32_t>(1, sh * sw * kdepth));
     if (f) {
         const double un = ua + (sw == 1 ? 9.0 : 0.0);
-        return std::max(un, mv) + 0.1 + (4.0 / kdepth) * (4.0 / sw);
+        return std::max(un, mv) + call;
     }
-    // matmul_block: + 2.2 + (3.5 / kdepth)(4 / sw) per call; with sw < sh it reuses the weight tile down the column and
-    // unpacks the activation per pair at 16 + 10 / sh. FITTED: probe p5 (CONSTANTS_REGISTER §1). DESIGN §1.6, §2.8.
-    const double un = sw >= sh ? (ua + (sw == 1 ? 9.0 : 0.0)) : 16.0 + 10.0 / sh;
-    return std::max(un, mv) + 2.2 + (3.5 / kdepth) * (4.0 / std::max<uint32_t>(sw, 1));
+    // matmul_block: with sw < sh it reuses the weight tile down the column and unpacks the activation per pair at
+    // 16 + 9 / sh (the +9 re-unpack once per sh pairs; D)
+    const double un = sw >= sh ? (ua + (sw == 1 ? 9.0 : 0.0)) : 16.0 + 9.0 / double(sh);
+    return std::max(un, mv) + C_MMB_PAIR + call;
 }
 
 namespace {
 // (a, b) of a + b r from a whole-tile (32 rows) and a faces 0-1 (16 rows) measurement: b per SFPU row, a per tile.
 std::pair<double, double> ab(double full, double half) { return {2 * half - full, (full - half) / 16}; }
+// the same from the 8- and 4-row measurements (the rows form below 16 rows, _BF3)
+std::pair<double, double> ab_lo(double r8, double r4) { return {2 * r4 - r8, (r8 - r4) / 4}; }
 
 // Epilogue pack-thread cycles per output tile = a + b x r (r SFPU rows: 32 whole tile, 16 faces 0-1; one SFPU row = 4
-// tile rows x 8 columns). FITTED: (a, b) least squares over r = 32 / 16 / 8 / 4 of Measured one-core probes (act_probe,
-// 8 Dst tiles x R passes, R = 8 and 136 differenced; QB2 p02t05 2026-11-18, max residual 4 cycles, tanh 10): the
-// tt-metal forms and the *_APPROX LUT forms. _BF3 (form H): Measured jobs 220411 / 220456 (QB2 p01t01), = compiled
-// instructions per row + 1 per SFPSWAP + ~0.8. SELU / SOFTPLUS: Measured NAT round 3 (below). DESIGN §1.7, §2.15,
-// CONSTANTS_REGISTER §1.
+// tile rows x 8 columns): the row loop's body b per row, a per tile. K (stamped, FIT2c, DESIGN §2.48): b and a read off
+// two stamps of the same code at the rows the price uses (whole-tile forms: 32 and 16 rows, ab(); the rows form below
+// 16 rows, _BF3: 8 and 4 rows, ab_lo()), one-core act_probe (8 Dst tiles x R passes, R = 8 and 136 differenced): QB2
+// p02t05 2026-11-18 job 219932 (fast 0) and p01t01 220411 (form H); the other rows measured on the same runs sit on
+// the line within 1-4 cycles (32 / 16 / 8 / 4). Was a least-squares fit over the four rows (F). The *_APPROX LUT forms
+// as before (ab of their 32 / 16-row stamps). SELU / SOFTPLUS: Measured NAT round 3 (below). RELU6 / HARDSIGMOID /
+// HARDTANH: one 32-row stamp each, taken proportional to the rows [A] (§4 FIT2c-1). DESIGN §1.7, §2.15.
 const std::map<std::string, std::pair<double, double>>& act_ab() {
     static const std::map<std::string, std::pair<double, double>> m{
-        {"RELU", {0.0, 0.0}}, {"SILU", {14.0, 53.12}}, {"GELU", {20.6, 87.87}}, {"GELU_APPROX", ab(210, 111)},
-        {"GELU_TANH", {14.0, 60.12}}, {"GELU_TANH_APPROX", ab(1394, 703)}, {"TANH", {27.9, 46.32}},
-        {"TANH_APPROX", ab(146, 79)}, {"SIGMOID", {13.9, 52.12}}, {"SIGMOID_APPROX", ab(210, 111)},
+        {"RELU", {0.0, 0.0}}, {"SILU", ab(1714.06, 862.87)}, {"GELU", ab(2830.98, 1430.9)},
+        {"GELU_APPROX", ab(210, 111)},
+        {"GELU_TANH", ab(1938.09, 974.85)}, {"GELU_TANH_APPROX", ab(1394, 703)}, {"TANH", ab(1514.38, 759.43)},
+        {"TANH_APPROX", ab(146, 79)}, {"SIGMOID", ab(1681.95, 846.97)}, {"SIGMOID_APPROX", ab(210, 111)},
         {"RELU6", {0.0, 218.0 / 32}}, {"HARDSIGMOID", {0.0, 274.0 / 32}}, {"HARDTANH", {0.0, 210.0 / 32}},
-        {"SWIGLU", {7.0, 28.06}},
-        {"SILU_BF3", {32.6, 20.86}}, {"SIGMOID_BF3", {30.1, 19.82}}, {"GELU_TANH_BF3", {33.9, 24.17}},
-        {"SWIGLU_BF3", {16.3, 11.43}}, {"GELU_BF3", {40.0, 30.19}},
+        {"SWIGLU", ab(905.08, 455.45)},
+        {"SILU_BF3", ab_lo(201.02, 118.89)}, {"SIGMOID_BF3", ab_lo(188.87, 112.83)},
+        {"GELU_TANH_BF3", ab_lo(227.96, 134.95)}, {"SWIGLU_BF3", ab_lo(108.45, 63.44)},
+        {"GELU_BF3", ab_lo(335.96, 182.91)},
         // NAT round 3 [M] QB2 qb2-120-p04t03 (test_act_selu_softplus_cycles, act_probe): tt-metal's forms, whole tile
         // whatever the rows (rows 16 = rows 32): selu 1398.98, softplus 875.81 cycles per tile
         {"SELU", ab(1398.98, 1398.98)}, {"SOFTPLUS", ab(875.81, 875.81)}};
