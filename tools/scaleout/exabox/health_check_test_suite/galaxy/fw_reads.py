@@ -8,7 +8,6 @@
 #   eth <chips.txt>  tt_umd: each ETH core's firmware version, port status and two heartbeat reads; the 2M TLB registers
 #   judge <trays.txt> <spi.jsonl> <eth.jsonl>  no device: FAIL/WARN/INFO lines, then the summary line
 import gc
-import importlib
 import json
 import os
 import signal
@@ -66,15 +65,23 @@ class Timeout(BaseException):  # SIGTERM, raised inside the read so it unwinds p
         raise Timeout()
 
 
-READ_LIBS = ("pyluwen", "tt_umd")  # the only libraries a step reads through
+def _library(mod):
+    """The library a step reads through: pyluwen or tt_umd, nothing else."""
+    if mod == "pyluwen":
+        import pyluwen
+
+        return pyluwen
+    import tt_umd
+
+    return tt_umd
 
 
 def each_chip(path, mod, read):
     """read(lib, n, r, hold) fills r for one chip, its library objects in hold: one JSON line per chip."""
-    if mod not in READ_LIBS:
-        raise ValueError(f"{mod!r} is not one of {READ_LIBS}")
+    if mod not in ("pyluwen", "tt_umd"):
+        raise ValueError(f"{mod!r} is not pyluwen or tt_umd")
     try:
-        lib = importlib.import_module(mod)
+        lib = _library(mod)
     except Exception as e:
         return print(json.dumps({"err": f"{mod} not importable ({_err(e)})"}))
     chips, done = chips_of(path), 0
