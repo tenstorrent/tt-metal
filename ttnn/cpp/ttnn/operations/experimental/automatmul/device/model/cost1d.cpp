@@ -594,15 +594,20 @@ namespace {
 // NAT-4 (sub-device): a DRAM weight read tile by tile into slices packed on a sub-device's rectangle: the same busiest
 // NoC0 link per K row with the responses from the DRAM doors (noc::EP_NOC0 of bank (k Nt + c) % 8, the eight K-row
 // phases averaged) instead of the L1 banks
+bool il_noc1_enabled();
 bool resp_link_priced(const Cfg& cfg) { return cfg.l1b || (cfg.subdev && cfg.w_interleaved); }
 
 double l1_resp_link_row_bytes(const Cfg& cfg, int64_t Nt, int64_t w_tb) {
     if (!cfg.geo || !resp_link_priced(cfg)) {
         return 0.0;
     }
-    using K = std::tuple<Geo, int64_t, int64_t, int64_t, bool, bool>;
+    // FIT2 (HRV2-1, DESIGN.md 2.48): a sub-device's interleaved read with ILNOC1 (mode1d_program.cpp's pair, kept whole on
+    // a sub-device view since HRV2): every reader but the sender reads its cross bank on NoC1, so those responses leave
+    // the NoC0 links for NoC1's (Y then X from the bank's NoC1 door)
+    const bool xn1 = !cfg.l1b && il_noc1_enabled() && (!cfg.trb || cfg.trb8 != 0);
+    using K = std::tuple<Geo, int64_t, int64_t, int64_t, bool, bool, bool>;
     thread_local Memo<K, double> memo;
-    return *memo.get(K{*cfg.geo, Nt, int64_t(cfg.pcn), w_tb, cfg.corner, bool(cfg.l1b)}, [&] {
+    return *memo.get(K{*cfg.geo, Nt, int64_t(cfg.pcn), w_tb, cfg.corner, bool(cfg.l1b), xn1}, [&] {
         const Geo& g = *cfg.geo;
         const int64_t pcn = cfg.pcn, n = cdiv(Nt, pcn);
         const auto cl = core_layout(n, {uint32_t(g.gx), uint32_t(g.gy)}, cfg.corner);
@@ -627,6 +632,31 @@ double l1_resp_link_row_bytes(const Cfg& cfg, int64_t Nt, int64_t w_tb) {
                 y = (y + 1) % noc::GY;
             }
         };
+        // NoC1 links by (x, y, dir): dir 0 west out of (x, y), 1 north out of (x, y)
+        std::vector<double> load1(size_t(noc::GX) * noc::GY * 2, 0.0);
+        auto at1 = [&](int x, int y, int d) -> double& { return load1[(size_t(y) * noc::GX + x) * 2 + d]; };
+        auto add1 = [&](XY s, XY dst, double b) {
+            int x = s.first, y = s.second;
+            while (y != dst.second) {
+                at1(x, y, 1) += b;
+                y = (y - 1 + noc::GY) % noc::GY;
+            }
+            while (x != dst.first) {
+                at1(x, y, 0) += b;
+                x = (x - 1 + noc::GX) % noc::GX;
+            }
+        };
+        // ILNOC1's pair: the west and east banks whose NoC0 doors share a row (the legacy table: banks 0 and 4, row 11)
+        int bw = -1, be = -1;
+        for (int a = 0; a < 4 && xn1 && bw < 0; ++a) {
+            for (int b = 4; b < 8; ++b) {
+                if (noc::EP_NOC0[a].second == noc::EP_NOC0[b].second) {
+                    bw = a;
+                    be = b;
+                    break;
+                }
+            }
+        }
         // FIT (DESIGN.md 2.48 FIT-3): a tile's response occupies the link for its flits, header included (noc::flits:
         // 1088 B = 17 data flits + 1), not its bytes / 64; "bytes" below are flit-bytes (flits x FLIT)
         const double tile_b = double(noc::flits(double(w_tb)) * noc::FLIT);
@@ -638,14 +668,21 @@ double l1_resp_link_row_bytes(const Cfg& cfg, int64_t Nt, int64_t w_tb) {
                     add(s, dst, row_b);
                 }
             } else {
+                // the core's NoC1 bank (none for the sender): west cores (phys x < 9) the east bank, east cores the west
+                const int xb = bw < 0 || cl.work[i] == cl.snd ? -1 : (dst.first < 9 ? be : bw);
                 for (int64_t c = i * pcn; c < std::min(Nt, (i + 1) * pcn); ++c) {
                     for (int64_t k = 0; k < 8; ++k) {
-                        add(noc::EP_NOC0[(k * Nt + c) % 8], dst, tile_b / 8.0);
+                        const int b = int((k * Nt + c) % 8);
+                        if (b == xb) {
+                            add1(noc::EP_NOC1[size_t(b)], dst, tile_b / 8.0);
+                        } else {
+                            add(noc::EP_NOC0[size_t(b)], dst, tile_b / 8.0);
+                        }
                     }
                 }
             }
         }
-        return *std::max_element(load.begin(), load.end());
+        return std::max(*std::max_element(load.begin(), load.end()), *std::max_element(load1.begin(), load1.end()));
     });
 }
 
