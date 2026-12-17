@@ -6,6 +6,7 @@
 //   buffer_A[i] -> Dest[i]; SFPU writes the result to Dest[DST_TILE_IDX];
 //   PACK reads Dest[DST_TILE_IDX] (one tile).
 // For max/min the convention is in0=Dest[0], in1=Dest[1], out=Dest[2].
+// VECTOR_MODE picks the faces max/min cover; the faces they skip keep what Dest held. Other ops ignore it.
 //
 // With operand B in its own L1 format (unpack_to_dest only), buffer_A holds one src0 tile and
 // buffer_B one src1 tile per block, each unpacked with its own format (UInt8 bytes beside fp32 scales).
@@ -60,7 +61,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
     const Operand& buffer_A             = params.buffer_A;
@@ -189,12 +189,14 @@ using namespace ckernel::sfpu;
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
+    static_assert(
+        VECTOR_MODE == VectorMode::RC || (test_utils::quasar_binary_op_is_max_min(SFPU_BINARY_OPERATION) && BCAST_DIM == BroadcastType::NONE),
+        "VECTOR_MODE other than RC is swept only for non-broadcast max/min");
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
@@ -278,7 +280,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     SFPU_ITERATIONS,
                     SFPU_SIGN_MAGNITUDE,
                     APPROX_MODE,
-                    BCAST_DIM>(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX, math_format);
+                    BCAST_DIM,
+                    ckernel::trisc::DstTileShape::Tile32x32, // the test stages and packs full 32x32 tiles
+                    VECTOR_MODE>(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX, math_format);
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
                     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
@@ -309,7 +313,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t DST_TILE_IDX    = params.DST_TILE_IDX;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
