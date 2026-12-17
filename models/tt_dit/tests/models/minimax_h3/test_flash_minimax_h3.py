@@ -240,6 +240,7 @@ def _built_base_pipeline():
 
 def test_a_built_pipeline_adopts_flash_and_release_puts_it_back(tmp_path, monkeypatch):
     monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
+    monkeypatch.delenv("MINIMAX_H3_FLASH_VOICE_OWN_LENGTH", raising=False)
     monkeypatch.setattr(pf, "is_blackhole", lambda: True)
     pipeline = _built_base_pipeline()
     before = dict(vars(pipeline))
@@ -255,7 +256,6 @@ def test_a_built_pipeline_adopts_flash_and_release_puts_it_back(tmp_path, monkey
     assert pipeline._reference_audio_pad_to_max_duration is True, "a reference voice is encoded padded to 604 hops"
     monkeypatch.setenv("MINIMAX_H3_FLASH_VOICE_OWN_LENGTH", "1")
     assert pipeline._reference_audio_pad_to_max_duration is False, "the off key gives the own-length rows"
-    monkeypatch.delenv("MINIMAX_H3_FLASH_VOICE_OWN_LENGTH")
 
     MiniMaxH3FlashPipeline.release(pipeline)
     assert type(pipeline) is MiniMaxH3Pipeline
