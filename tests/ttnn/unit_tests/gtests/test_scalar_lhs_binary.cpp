@@ -148,8 +148,8 @@ TEST_F(ScalarLhsBinaryFixture, OmittedFastApproximateModeMatchesTensorFirstDefau
 
     // The counterpart: an explicit false is a different kernel, so it must miss. Without this
     // the check above would also hold if the mode had stopped affecting kernel selection at all.
-    expect_program_cache_miss(device, [&] {
-        ttnn::subtract(
+    const auto subtract_explicit_false = [&] {
+        return ttnn::subtract(
             scalar,
             input_tensor,
             std::nullopt,
@@ -159,7 +159,9 @@ TEST_F(ScalarLhsBinaryFixture, OmittedFastApproximateModeMatchesTensorFirstDefau
             {},
             {},
             /*fast_and_approximate_mode=*/false);
-    });
+    };
+    expect_program_cache_miss(device, subtract_explicit_false);
+    subtract_explicit_false();
 }
 
 using ScalarLhsCompare = std::function<Tensor(float, const Tensor&)>;
