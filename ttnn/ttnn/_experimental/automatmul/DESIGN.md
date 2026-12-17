@@ -9051,7 +9051,8 @@ Priced 98.0 (10 % over the device); the forced 2D neighbours are priced within 0
   blocks ahead, and the slow rows then finish alone. With cross reads at ibw 8 the slow rows (y 2-4) lag 3-6.5 k a
   block. DBK-1's tail (per boundary, fitted overlap) prices the opposite order (pcn 3 ibw 16 +4.8 k, ibw 8 small):
   measured ibw 16 37.26 < ibw 8 40.19. Open (BLK-1b): price the starved rows' remaining read after the fast rows hit
-  their slot window (nslot0 + nslot1 blocks), replacing the tail on the trb path; then the pick becomes ibw 16.
+  their slot window (nslot0 + nslot1 blocks), replacing the tail on the trb path; then the pick becomes ibw 16. (Done:
+  BLK-1b below; with edge (a) the window is nslot0 + 1 blocks.)
 - **sub84 (zones):** each core's block is its own read chain: issue ~1.5 k cycles a block (32 reads at ~47 cycles,
   IL_ISS 40.5) then its barrier (~0.6 k), period ~2.1 k a block; the doors and links are not busy and the cross reads
   change nothing (17.206 both). ILCF2's reader chain (1.84 k a block) is the right term but short by ~14 % per block and
@@ -9072,6 +9073,67 @@ Priced 98.0 (10 % over the device); the forced 2D neighbours are priced within 0
   1.345, and still wins). Pass: landable. The price is under the device by 6 % (trb_m32) and 12 % (trb_n2k, the
   BLK-1b share-starvation miss, as on QB2). Offline DRAM audit of this tree (krn build.sh over the scorer_acc cases): 830
   runs, 0 exposed, doors OK.
+
+**BLK-1b (BLK3, 2026-12-17): trb's read priced with share starvation (`il_starve`), DBK-1's tail off the trb path.**
+- **Mechanism (288011 zones, per reader and block, `scratchpad/blk3/tools/zl.py`).** pcn 3 ibw 8 (8 blocks, 75 readers,
+  rows y 2-8, every bank equally loaded: Kt 64, so column n's K rows sit in banks k % 8): the slow row y 2 lands blocks
+  0 / 1 / 2 at 15.6 / 17.8 / 19.7 k cycles while row y 8 lands them at 4.1 / 7.5 / 10.5 k; every fast row then issues
+  block 3 at 18.7 k, gated: in1 block k + 1 waits for in0 block k (edge (a)), and in0 block k for every core's compute
+  of block k - nslot0, i.e. for y 2's landing of block k - 2 (15.6 k + its compute, credits, multicast and flag = 3.1 k).
+  y 2 lands block 3 at 33.0 k, after the fast rows' blocks 3-5 (15.6 k of door work from 18.7 k); its blocks 4 / 5 come
+  alone (one reader chain, ~2 k each) or behind the fast rows' blocks 6-7 (45.6 k); its last block alone: 49.2 k. So
+  the farthest reader is not served a share of each block (DBK-1's per-boundary laggard share) but overtaken by the
+  near readers' newer blocks until the slot window closes, then reads alone. trb_m32 (pcn 1 ibw 16, amm in0) is the
+  opposite case: the in0 sender's chain (read, multicast, flag ~2.3 k a block) paces every block (edge (a)), each block
+  drains before the next arrives, row lags stay under 0.5 k.
+- **Price (`cost1d.cpp`: `il_starve`, `il_fifo_cap`; per block in max-plus, one pass, cycles).** At the busiest door:
+  - F = every reader but the slowest (DF = Rb / nb less one reader's share), queued first in first out with the in0
+    sender's block reads (D0w = act_b at CH_GBPS; on a tie the in0 pages first: F's block reaches the door over its
+    readers' issue, IL_ISS a request). F's block k arrives one issue after the later of its first reader's landing of
+    block k - 1 (its requests head the queue: one reader chain), in0 block k - 1 (edge (a)) and its compute of block
+    k - nslot1; F's last reader lands at the end of its block's service + IL_RT.
+  - S = the slowest reader. Its block k's last request (IL_ISS0 + IL_ISS x rq after its issue) reaches the door
+    column's first-in-first-out part only when the backlog ahead of it has fallen to that part's capacity: C = 4 doors
+    x DOOR_RD + IL_BUF x hops to the nearest merge (NTP's column queue, §2.30; il_fifo_cap: the busiest door, the
+    smallest C; 32 on every trb layout here), in door time C x door_cyc / 4. Until then the merges' round robin serves
+    the near inputs and newer F blocks overtake it. S lands at the end of the work queued before that moment + one
+    read + IL_RT, or alone after its own chain.
+  - The in0 sender: its read of block k after its multicast of block k - 1 and its own slot; the read lands after its
+    door queue and rd0, + L0; in0 block k is delivered at the later of that and every core's compute of block k -
+    nslot0 (S's and F's last reader's) + cred, + mc0 + fl0. Each core computes block k (t_blk) once its in1 and in0
+    block k are in and block k - 1 is done.
+  - read end = max(S's, F's last landing) (and ILCF2's bounds); C_last = the later compute end + reload. Every term is
+    an existing measured or counted one (IL_ISS0 / IL_ISS / IL_RT, CH_GBPS, DOOR_RD, IL_BUF, slots, the in0 chain's
+    cred / mc0 / fl0 / rd0 / L0); no constant fitted to these points. Only items arriving before S's queue entry can
+    delay S (the later ones wait for S's own landing), so one pass in block order suffices: O(nb) a candidate.
+  - Scope: trb with edge (a) (TRB8 strips with the cross reads on NoC1, in0r_il.cpp order 0 / 1: the default trb
+    program). The stock reader's trb (1D_ILNOC1=0, tile reads q 0) keeps DBK-1's tail: there the model over-starves
+    (TRB8 cross off: trb_m32 ibw 32 +19 %, ibw 16 +6 %; the 547 set's tile-read trb records +9..+17 %; the stock reader
+    re-issues on its own landing, and with one request per door per block the far reader is not overtaken as in
+    pcn 3), open. Lower bound (lb_at): the bounds alone (the regime test is not monotone in the clock). Debug hook
+    1D_ILSTV=0: DBK-1's tail on trb as before.
+- **Accuracy against the device (sustained us; QB2 288011, Galaxy 288114; new kernel, cross reads on):**
+
+  | cell / config | measured | DBK-1 (old) | il_starve (new) |
+  |---|---|---|---|
+  | QB2 trb_m32 pcn 1 ibw 16 amm | 27.88 | 26.20 (-6.0 %) | 26.69 (-4.3 %) |
+  | QB2 trb_n2k pcn 3 ibw 8 | 40.19 | 34.77 (-13.5 %) | 41.20 (+2.5 %) |
+  | QB2 trb_n2k pcn 3 ibw 16 | 37.26 | 38.53 (+3.4 %) | 38.57 (+3.5 %) |
+  | Galaxy trb_m32 pcn 1 ibw 16 amm | 27.95 | 26.25 (-6.1 %) | 26.78 (-4.2 %) |
+  | Galaxy trb_n2k pcn 3 ibw 8 | 39.71 | 34.79 (-12.4 %) | 41.22 (+3.8 %) |
+
+  The model's per-block timeline of pcn 3 ibw 8 follows the zones: y 2's landings 16.1 / 17.6 / 19.2 / 35.2 k (measured
+  15.6-16.0 / 17.8 / 19.7 / 33.0-33.3), the fast rows' gated issues of blocks 3 and 6 at 19.2 / 38.3 k (18.7 / 36.1),
+  the read end 50.8 k (49.2-49.4).
+- **Offline.** 332 cases: only the 4 trb cells change: trb_m32 keeps its pick (QB2 26.20 -> 26.69, Galaxy 26.25 ->
+  26.78); trb_n2k_m32 pcn 3 ibw 8 -> **pcn 3 ibw 16** (QB2 34.77 -> 38.57, Galaxy 34.79 -> 38.74; next pcn 3 ibw 32
+  38.91, unmeasured). Per-die sets (d1-d3): only the trb cells. Accuracy set (551 configs): identical (its trb records
+  are tile reads, outside the scope). Warm planning <= 81 ms. DRAM audit (830 runs): 0 exposed, doors OK; trb_n2k's
+  audited program is now pcn 3 ibw 16.
+- Still open: sub84 (the sub-device stays on CH_MED; its per-core chain, §2.46 zones) and the tile-read trb configs
+  (pcn 14 ibw 4 1 x 2 50.70 measured vs 41.25 priced; Galaxy pcn 3 ibw 4 55.13 vs 40.40): with q 0 at ibw < 8 each
+  block reads only half the banks (K rows k0..k0 + 3 sit in banks 0-3 or 4-7), so the per-block door load is twice
+  Rb / nb on alternating door halves, a mechanism neither price has.
 
 ## 3. Rejected or removed: do not retry
 
