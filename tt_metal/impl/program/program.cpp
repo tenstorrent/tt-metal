@@ -746,6 +746,11 @@ QueuedRemoteBuild queued_remote_build_of(const KernelBuildJob& job) {
 void build_queued_kernels_remotely(const std::vector<std::string>& endpoints) {
     static const bool preprocess_and_ship = std::getenv("TT_METAL_JIT_PREPROCESS") != nullptr;
     const std::vector<KernelBuildJob> jobs = take_listed_kernel_builds();
+    std::unordered_set<size_t> ended;
+    const auto end_job = [&](const KernelBuildJob& job, QueuedBuildEnd end, const std::string& error = {}) {
+        ended.insert(job.kernel_hash);
+        end_kernel_build(job, end, error);
+    };
     std::map<std::pair<uint64_t, size_t>, std::vector<const KernelBuildJob*>> by_build_key_and_endpoint;
     for (const auto& job : jobs) {
         by_build_key_and_endpoint[{job.env->build_key(), job.kernel_hash % endpoints.size()}].push_back(&job);
@@ -763,22 +768,22 @@ void build_queued_kernels_remotely(const std::vector<std::string>& endpoints) {
                 try {
                     QueuedRemoteBuild build = queued_remote_build_of(*job);
                     if (queued_kernel_cached(build)) {
-                        end_kernel_build(*job, QueuedBuildState::Built, {}, /*built_here=*/false);
+                        end_job(*job, QueuedBuildEnd::Present);
                         continue;
                     }
                     to_send.push_back(job);
                     builds.push_back(std::move(build));
                 } catch (const std::exception& e) {
-                    end_kernel_build(*job, QueuedBuildState::Failed, e.what());
+                    end_job(*job, QueuedBuildEnd::Failed, e.what());
                 } catch (...) {
-                    end_kernel_build(*job, QueuedBuildState::Failed, "an exception that is not a std::exception");
+                    end_job(*job, QueuedBuildEnd::Failed, "an exception that is not a std::exception");
                 }
             }
             auto prepared = prepare_queued_kernel_builds(builds);
             for (size_t i = 0; i < to_send.size(); ++i) {
                 const KernelBuildJob* job = to_send[i];
                 if (const auto* error = std::get_if<std::string>(&prepared[i])) {
-                    end_kernel_build(*job, QueuedBuildState::Failed, *error);
+                    end_job(*job, QueuedBuildEnd::Failed, *error);
                     continue;
                 }
                 try {
@@ -786,9 +791,9 @@ void build_queued_kernels_remotely(const std::vector<std::string>& endpoints) {
                         job->kernel_hash, [&] { return std::move(std::get<KernelCompileDescriptor>(prepared[i])); });
                     submitted.push_back(job);
                 } catch (const std::exception& e) {
-                    end_kernel_build(*job, QueuedBuildState::Failed, e.what());
+                    end_job(*job, QueuedBuildEnd::Failed, e.what());
                 } catch (...) {
-                    end_kernel_build(*job, QueuedBuildState::Failed, "an exception that is not a std::exception");
+                    end_job(*job, QueuedBuildEnd::Failed, "an exception that is not a std::exception");
                 }
             }
             coordinator.finish();
@@ -823,15 +828,15 @@ void build_queued_kernels_remotely(const std::vector<std::string>& endpoints) {
                 }
             }
             if (batch_error.empty()) {
-                end_kernel_build(*job, QueuedBuildState::Built);
+                end_job(*job, QueuedBuildEnd::Built);
             } else {
-                end_kernel_build(*job, QueuedBuildState::Failed, batch_error);
+                end_job(*job, QueuedBuildEnd::Failed, batch_error);
             }
         }
         // Jobs of a batch whose coordinator could not be made.
         for (const KernelBuildJob* job : batch) {
-            if (queued_build_state(job->kernel_hash) == QueuedBuildState::Building) {
-                end_kernel_build(*job, QueuedBuildState::Failed, batch_error);
+            if (!ended.contains(job->kernel_hash)) {
+                end_job(*job, QueuedBuildEnd::Failed, batch_error);
             }
         }
     }
@@ -3997,32 +4002,25 @@ void detail::ProgramImpl::list_kernel_builds(IDevice* device, bool force_slow_di
             if (precompiled_kernel_binaries(snapshot, device, kernel_hash)) {
                 continue;
             }
-            if (!claim_kernel_build(kernel_hash)) {
+            if (kernel_build_listed(kernel_hash)) {
                 continue;
             }
             // A job owns what it holds: the options carry no pointer to caller memory.
             TT_ASSERT(build_options.hlk_desc.get_hlk_args() == nullptr);
-            try {
-                std::optional<KernelBuildPlan> plan =
-                    kernel->build_plan(device_context.build_env_manager(), *build_env, device_context.hal());
-                // Nor is one without a build plan.
-                if (!plan.has_value()) {
-                    unclaim_kernel_build(kernel_hash);
-                    continue;
-                }
-                list_kernel_build(KernelBuildJob{
-                    .kernel_hash = kernel_hash,
-                    .kernel_name = snapshot->get_full_kernel_name(),
-                    .env = build_env,
-                    .settings = snapshot,
-                    .source = snapshot->kernel_source(),
-                    .plan = std::move(*plan),
-                    .options = std::move(build_options)});
-            } catch (...) {
-                // What the plan throws is what compile() would throw; the hash can be listed again.
-                unclaim_kernel_build(kernel_hash);
-                throw;
+            std::optional<KernelBuildPlan> plan =
+                kernel->build_plan(device_context.build_env_manager(), *build_env, device_context.hal());
+            // Nor is one without a build plan.
+            if (!plan.has_value()) {
+                continue;
             }
+            list_kernel_build(KernelBuildJob{
+                .kernel_hash = kernel_hash,
+                .kernel_name = snapshot->get_full_kernel_name(),
+                .env = build_env,
+                .settings = snapshot,
+                .source = snapshot->kernel_source(),
+                .plan = std::move(*plan),
+                .options = std::move(build_options)});
         }
     }
 }

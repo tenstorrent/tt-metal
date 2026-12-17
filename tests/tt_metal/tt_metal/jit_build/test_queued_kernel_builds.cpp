@@ -192,7 +192,7 @@ TEST_F(QueuedKernelBuilds, CPU_JobsAreBuiltAfterTheProgramTheDeviceAndTheEnviron
     EXPECT_EQ(count_elfs(kernel_files(kernel_names(program))), 4u) << "one data-movement and three compute binaries";
 }
 
-TEST_F(QueuedKernelBuilds, CPU_SameKernelIsListedOnce) {
+TEST_F(QueuedKernelBuilds, CPU_SameKernelIsListedOnceWhilePending) {
     const std::string source = trivial_source(marker("once"));
     Program first = inline_dm_program(source);
     Program second = inline_dm_program(source);
@@ -204,12 +204,7 @@ TEST_F(QueuedKernelBuilds, CPU_SameKernelIsListedOnce) {
     EXPECT_EQ(queued_builds_listed(), 1u);
     const auto stage = build_queued_kernels();
     EXPECT_EQ(stage.built, 1u);
-    // Built: not listed again until the kernel cache is cleared.
-    second.impl().queue_builds(device());
     EXPECT_EQ(queued_builds_listed(), 0u);
-    jit_build_cache_clear();
-    second.impl().queue_builds(device());
-    EXPECT_EQ(queued_builds_listed(), 1u);
 }
 
 // ---- the stage builds what the constructor path builds ----
