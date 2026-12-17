@@ -208,3 +208,10 @@ Next wake, in this order:
 - Wait probe changed at 15:09 PST: passes on D and M234 rendered, the chain ended, the chain's process (pid 1639413,
   child of the detach wrapper 1639410) gone, or 16:30 PST (re-estimate; `ttp eta 2003` said 16:08 PST for the task ahead).
   At 15:06 PST the refusal read "1 job(s) of another owner wait in its queue".
+
+16:37 PST (run 8175, after the 4th compaction): held job 236 returned all six renders (D, N, NE on seeds 51 and 52).
+Whole-call seconds from out/renders.jsonl: D:51 43.91 (cold), N:51 13.19, NE:51 13.87, D:52 15.42, N:52 12.44, NE:52 13.94.
+Seed 51: boxes, masks, rows, side, stills, blind made (tmp/held-51.log). Seed 52: boxes-s52.json written from the dense
+clip, masks frozen, `held2011.sh 52 N NE` started (tmp/held-52.log). Rows of 51 and 52 not yet read; blind looks not done.
+Next: read rows-{N,NE}-s5{1,2}.json, blind judgement files, snd2011.sh t2011-held ..., vb2011 check + report2011.py,
+tables2011.py 42 51 52, box hours of job 236, ROWS note, INDEX, reply on thread 301cc257529f9b3f, receipt o1081, result.json.
