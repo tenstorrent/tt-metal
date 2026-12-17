@@ -53,7 +53,8 @@ void bind_gather_tosa_operation(nb::module_& mod) {
                 * - UINT16, UINT32
                   - TILE, ROW_MAJOR
 
-            ``BFLOAT16`` input values in TILE layout must not be NaN, and ``-0.0`` can come out as ``0.0``.
+            ``BFLOAT16`` input values in TILE layout must not be NaN, and ``-0.0`` can come out as ``0.0``. Input and index
+            tensors in TILE layout must use 32x32 tiles. Not supported on Quasar.
 
         Memory Support:
             - Interleaved: DRAM and L1
