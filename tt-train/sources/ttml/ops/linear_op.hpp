@@ -22,6 +22,17 @@ autograd::TensorPtr sharded_weight_linear_op(
     int32_t dim = -2,
     std::optional<ttnn::DataType> reduce_dtype = std::nullopt);
 
+autograd::TensorPtr sharded_input_linear_op(
+    const autograd::TensorPtr& tensor,
+    const autograd::TensorPtr& weight,
+    const autograd::TensorPtr& bias,
+    std::optional<uint32_t> cluster_axis = std::nullopt);
+
+autograd::TensorPtr sharded_output_linear_op(
+    const autograd::TensorPtr& tensor,
+    const autograd::TensorPtr& weight,
+    std::optional<uint32_t> cluster_axis = std::nullopt);
+
 void ttnn_linear_backward(
     const autograd::TensorPtr& tensor,
     const autograd::TensorPtr& weight,
