@@ -699,6 +699,9 @@ def test_legacy_padded_identity_checkpoint_loads_into_logical_extent_model_and_o
             "model/DeepSeek/tok_emb/weight": (tp2_rep, Pad(2, 130, 192), (1, 1, 192, 16)),
         }
     )
+    head_tp2 = np.concatenate([tp2_same["model/DeepSeek/head/weight"][(r,)] for r in range(2)], axis=2)
+    np.testing.assert_array_equal(head_tp2[:, :, :130, :], legacy_192_head[:, :, :130, :])
+    assert not head_tp2[:, :, 130:, :].any()
     emb_tp2 = tp2_same["model/DeepSeek/tok_emb/weight"][()]
     np.testing.assert_array_equal(emb_tp2[:, :, :130, :], legacy_192_emb[:, :, :130, :])
     assert not emb_tp2[:, :, 130:, :].any()
@@ -741,8 +744,17 @@ def test_legacy_padded_identity_checkpoint_loads_into_logical_extent_model_and_o
     np.testing.assert_array_equal(mix_shards["model/b"][()][:, :, :logical, :], leg_arr[:, :, :logical, :])
     assert not mix_shards["model/b"][()][:, :, logical:, :].any(), "legacy entry must not reuse same_layout=True cache"
 
-    # Genuinely mismatched vocab size (256 saved rows vs logical=120 -> expected padded=128) must still be refused.
+    # Genuinely mismatched vocab size (256 saved rows vs logical=120 -> expected padded=128) must still be refused,
+    # including on a pure-FSDP (Shard(2), TP=1) mesh where FSDP shard size must not widen legacy TP alignment.
     ckpt_wrong = FakeCheckpoint()
     ckpt_wrong.save({"model/Qwen3/tok_emb/weight": (arange((1, 1, 256, hidden)), SINGLE, Identity())})
     with expect_error(ShapeMismatchError, "canonical shape"):
         ckpt_wrong.load({"model/Qwen3/tok_emb/weight": (SINGLE, dest_pad, (1, 1, padded, hidden))})
+
+    fsdp2_rows = world([S(2)], (2,))
+    ckpt_fsdp_wrong = FakeCheckpoint()
+    ckpt_fsdp_wrong.save({"model/DeepSeek/tok_emb/weight": (arange((1, 1, 192, 16)), fsdp2_rows, Identity())})
+    # FakeCheckpoint records tp_split=(1, 1, 2, 1) for S(2); clear to FSDP's tp_split=(1, 1, 1, 1) to match FSDP TP=1.
+    ckpt_fsdp_wrong.index.entries["model/DeepSeek/tok_emb/weight"].tp_split = (1, 1, 1, 1)
+    with expect_error(ShapeMismatchError, "canonical shape"):
+        ckpt_fsdp_wrong.load({"model/DeepSeek/tok_emb/weight": (SINGLE, Pad(2, 130, 160), (1, 1, 160, 16))})
