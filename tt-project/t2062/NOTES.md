@@ -67,15 +67,33 @@ drive2062.py (cells, single clips), b10_2062.py (10 at once), run2062-box.sh (th
   rows2062.py, pic2062.py, misses2062.py, crop2062.py, flk2062.py, flkframes2062.py, stage-pic2062.sh,
   stage-flk2062.sh, words2062.sh; PASS-LINES.md is task 2055's written lines, unchanged.
 
+## State added 03:29 PST 12-17
+- Chain c3 still waits at j1.1 (try 14, 03:27 PST): refused while task 2058's chain has a job running or waiting on
+  blx04, and at 03:25 PST once because another owner's job waited in the broker. No device job of this task sent yet.
+- Guest boxes and both Beanfield routes (yyz2-c21u08, yyz2-c31u02) are unreachable (Mac bridge route down since
+  03:14 PST): blx04 is the only box; the remote CPU reads wait for yyz2-c31u02 or go one at a time through fasth3-cpu.
+- New: localpairs2062.sh makes the playable pairs on the project host (pairs2062.py with the project python, then
+  pic2062.py sheet through fasth3-cpu, one pair at a time, about 15 s a pair). /usr/bin/ffmpeg 4.4 with `-shortest`
+  and a copied sound track cut a pair to 195 of 243 frames, so the script calls ffmpeg through a wrapper that leaves
+  `-shortest` out. Test on task 2055's srv / fast31a seed 42: 1280x366, 243 frames, sound, labels readable.
+  The pair carries the 8 + 3 clip's sound; each raw clip keeps its own.
+- gate2062.py and secs2062.py were checked on task 2055's j1 rows ("gate j1 fast31a: ok"; one JSON row per arm).
+- Obligation progress for o1128 and o1129 sent about 03:25 PST; next due by about 05:25 PST.
+- on_pass_cmd is not used: the daemon may record a hand-off from it without a model wake (not checked).
+
 ## Next step
-1. When j1 is done (`out/j1/done`): `python3 tt-project/t2062/gate2062.py /home/smarton/fasth3/data/t2062/out/j1
-   fast31a e41 e51 e31cs`; pairs first (pairs2062.py, 8 + 3 left, recipe right) into
-   /home/smarton/fasth3/private/t2062/pairs/, `sha256sum` of the raw clips there, then `ttp note "FIRST: ..."`.
-2. Reads: `STAMP="blx04 12-17 0f426385c2fe" AFTER_PARTS=local bash tt-project/t2062/after2062.sh j1 fast31a e41 e51
-   e31cs` (the remote parts need yyz2-c31u02's route; if it stays down those CPU reads go one at a time through
-   harness/bin/fasth3-cpu here; no CPU job on yyz2-d26u08 03:45-08:15 PST). VBench: `fasth3-score --device --list`.
+1. When j1 is done (`/home/smarton/fasth3/data/t2062/out/j1/done`): `python3 tt-project/t2062/gate2062.py
+   /home/smarton/fasth3/data/t2062/out/j1 fast31a e41 e51 e31cs`; pairs first:
+   `bash tt-project/t2062/localpairs2062.sh j1 fast31a e41 e51 e31cs` (12 pairs, 3-4 min: run it detached or two arms a
+   call) into /home/smarton/fasth3/private/t2062/pairs/t2062-<arm>/ (raw clips' sha256 in SHA256-raw-clips.txt there);
+   look at one still of a pair, then `ttp note "FIRST: ..."`.
+2. Reads: `T2062_STAMP="blx04 12-17 0f426385c2fe" AFTER_PARTS=local bash tt-project/t2062/after2062.sh j1 fast31a e41
+   e51 e31cs` (the remote parts need yyz2-c31u02's route; if it stays down those CPU reads go one at a time through
+   harness/bin/fasth3-cpu here; no CPU job on yyz2-d26u08 03:45-08:15 PST). VBench: `fasth3-score --device --list`
+   (exit 75: no scoring route now, say so on the rows). Per seed: does the 8 + 3 clip have the invented background too.
 3. After j2 and j3: batch rows with tt-project/t2021/read2021.py (10 at once, e2e/10), secs2062.py, chip clock and
-   load1 from each run log; run-to-run figure from the two 3 + 1 blocks with the same settings (fast31a, e31cs).
+   load1 from each run log, box named on each seconds row; run-to-run figure from the two 3 + 1 blocks with the same
+   settings (fast31a, e31cs); reconcile and gap lines (8.0 s target, message id 3131).
 4. Second reply to note 66b2e2f9d47efc9b with the rows, the pairs folder and the result paths; receipts for o1128 and
    o1129; result.json with `message`, `cells`, `no_push`.
 - A landing of 4 + 1 or 5 + 1 would need REFINE_SOUND_ON rows (4,4,1,"euler") / (5,5,1,"euler") and a colour row or
