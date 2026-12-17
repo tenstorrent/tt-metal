@@ -171,7 +171,7 @@ std::pair<double, double> lower_bound(
     const std::string& dtype, bool clocked = true);
 // a program's period from its span (us): max(launch floor, span + per-op overhead), both affine in the core count
 // (FLOOR_A / FLOOR_B, OVH_A / OVH_B; measured MEAS_dm s6, DESIGN §1.10)
-double period(double span, uint32_t cores);
+double period(double span, uint32_t cores, double f);
 // NAT: one subblock's fused-bias pass in mm2d_compute (2D and 1D), cycles [A: BANDS copy-out constants; DESIGN §2.24]
 double bias_sub_cycles(double tiles);
 

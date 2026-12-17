@@ -11813,8 +11813,32 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   The only unknown is g (and g_w): the GDDR-clock share of the door latency, 0 <= g <= 144 cycles at 1.35 GHz. PIN-2's
   two-clock measurement of the one-reader DRAM vs L1 round trip (PRV-10's probe at 800 and 1350 MHz) gives it
   directly: the L1 round trip scales as 1 / f, the DRAM one as (RT_L1 cycles + (144 - g)) / f + g / 1.35. Until then,
-  every term above is exactly convertible except g, and g = 144 (all of the door latency fixed in time) is the bound
-  that under-prices least at low clocks.
+  every term above is exactly convertible except g; g = 144 (all of the door latency fixed in time) moves prices least
+  at clocks below 1.35, g = 0 most.
+  **Implemented, held behind debug hook PIN1=1 (FIT, 2026-12-17).** noc::at_clock_us(us_meas, fixed_ns, f) = (us_meas -
+  fixed) x 1.35 / f + fixed (= us_meas at 1.35 GHz), G_DOOR_NS = DOOR_LAT_CYC / 1.35 = 106.7 ns (g at its upper bound,
+  a named constant until PIN-2). Applied at: cost2d period(span, cores, f) (FLOOR_A / B, OVH_A / B; every caller passes
+  its clock, F_MAX in the unclocked bounds), blk_at (L0 = L_PAGE_DRAM / L_PAGE_L1, L1 = L_RD_IN1 at f; blk_pre and the
+  2D bounds keep the 1.35 GHz values, the minimum over f <= 1.35, so they stay bounds), plan_batched / plan_sparse
+  (L_PAGE_*, L_RD_IN1); cost1d simulate (L0, L1, r1_ahead) and lb_at (at the bound's f: the minimum over clocks <= f);
+  BANDS Sim (L_NOC_US x 11 sites, lat = L_L1_US / L_PAGE_DRAM_US, the write barrier L_L1_US / L_WR_US), launch_floor(pl,
+  f) (DISP_E / DISP_CB; the estimate passes its solved clock, the bound F_MAX); ROWS (L_NOC_US, L_WR_US,
+  ROWS_FIXED_US). Not converted: CONV_FIXED_US (another ttnn op) and XRD_LOOP_US (ccl_model, GCL2's).
+  Default (hook off): 830 runs bit-identical; warm planning max 83 ms.
+  With PIN1=1 (830 runs): 545 of 830 prices move, all by the clock below 1.35 (332: 1.0000-1.0277, median +0.22 %;
+  498: 0.992-1.009; the falls are the clock fixed point re-solved), and 14 picks move, all near-ties: Galaxy
+  bs_cm_m256 / bs_rm_m256 prep 2D 1 x 2 -> 1 x 3 pad (29.86 -> 30.44), Galaxy il_q27_inproj_m128 prep 1D ibw 16 -> 20,
+  Galaxy l70_wo_p1k in place 2D ibw 8 1 x 2 -> ibw 16 1 x 3 pad amm (47.94 -> 48.59), QB2 q27_qkvg_p2k prep two chunks
+  -> one tr chunk (+0.2 %), QB2 sub84_m1024 in place (and d1-d3) 8 / 8 -> 4 / 16 tr amm (+0.06 %), QB2 w32_m1024 in
+  place ibw 8 1 x 2 -> ibw 16 1 x 3 pad (+0.2 %), QB2 d1-d3 q27_gateup_p4k in place chunk split 70 / 58 -> 60 / 68,
+  QB2 d3 t5120_m128 prep ibw 8 -> 10. Each comes from the per-op overhead and the first-response latencies growing by
+  1.35 / f on these cells' contour clocks (0.8-1.2 GHz), which favours fewer, deeper blocks.
+  551-config accuracy: stamped -0.007 / 0.067 -> -0.002 / 0.067, solved +0.006 / 0.057 -> +0.010 / 0.058; the moves are
+  2D Galaxy (stamped +0.002 -> +0.014, solved +0.012 / 0.039 -> +0.022 / 0.042) and 2D QB2 (-0.004 -> +0.001);
+  1D and BANDS move by <= 0.003. On the Galaxy 2D cells, at 0.8-1.1 GHz under the 75 W cap, the all-AICLK form adds
+  0.4-1.0 us of overhead the device does not show: the per-op overhead (OVH, MEAS_dm s6, busy-spin kernels at 1.35)
+  is not all AICLK, or the Galaxy 2D price is already over elsewhere. Held: it lands with PIN-2's two-clock
+  measurement (OVH and the door latency at 800 / 1350 MHz) and device checks of its moved picks.
 - **PIN-2 (2026-12-17, §2.47): no measurement at a pinned clock yet.** The CLK device check ran at the default clock (the
   user had not approved clock changes): the pinned plan at the cell's stamped clock against the measured time. Pinned
   800 / 1000 / 1350 against measured needs a job that forces AICLK (arc_msg 0x33) and releases it, with the user's OK.
