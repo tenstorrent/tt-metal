@@ -1,0 +1,15 @@
+# ROW-broadcast datacopy of Float16 into a 16-bit Dst: MOVB2D moves it, and the math thread releases the zeroed
+# SrcA bank the unpacker sends per face for this format.
+supported_archs: ["blackhole"]
+dest_acc: false
+skip_for_perf: true  # the UnpackerA perf mocks do not fake the zeroed SrcA bank this format gets per face
+
+operands:
+  - {name: a, dims: [32, 32], format: Float16}
+  - {name: out, dims: [32, 32], format: [Float16, Float16_b, Float32]}
+
+operations:
+  - math:
+      - {type: Fpu, operation: Datacopy, unpacker: UnpackerA, in0: a, broadcast_type: ROW}
+    pack:
+      - {output: out, packer: Packer}

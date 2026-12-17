@@ -1,0 +1,15 @@
+# ROW-broadcast datacopy into a 32-bit Dst of formats SrcB holds with a 5-bit exponent, and of 8-bit ints.
+# MOVB2D would read them as TF32, so they move with ELWADD.
+supported_archs: ["blackhole"]
+dest_acc: true
+skip_for_perf: true  # the UnpackerA perf mocks do not fake the zeroed SrcA bank these formats get per face
+
+operands:
+  - {name: a, dims: [32, 32], format: [Float16, Fp8_e4m3, Int8, UInt8]}
+  - {name: out, dims: [32, 32], format: [Float16, Float16_b, Float32, UInt8, UInt32]}
+
+operations:
+  - math:
+      - {type: Fpu, operation: Datacopy, unpacker: UnpackerA, in0: a, broadcast_type: ROW}
+    pack:
+      - {output: out, packer: Packer}

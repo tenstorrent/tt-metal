@@ -235,6 +235,14 @@ constexpr bool IS_A_FORMAT(std::uint32_t format)
     }
 }
 
+// With an FP32 Dst, Blackhole MOVB2D reads SrcB as TF32, so it garbles these SrcB formats: a 5-bit exponent
+// float, or an 8-bit integer. A ROW broadcast datacopy of them moves with ELWADD, so _llk_unpack_A_ publishes
+// a zeroed SrcA bank per face for them, which the math thread consumes in either Dst mode.
+constexpr bool row_bcast_datacopy_uses_srca(std::uint32_t srcb_format)
+{
+    return IS_A_FORMAT(srcb_format) || (masked_data_format(srcb_format) == to_underlying(DataFormat::Int8));
+}
+
 constexpr bool IS_8BIT_FORMAT(std::uint32_t format)
 {
     // We can't use masked_data_format here since we require a whole byte for format recognition in this case
