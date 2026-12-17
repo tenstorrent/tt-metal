@@ -23,3 +23,20 @@ Next:
 - blx04 chain (t2028-chain, pid 2142402) still waits at `ttp occupancy` (live stream since 17:14 PST); nothing submitted.
 - Coordinator update 17:23 PST: send arms to yyz2-c21u08 where the model is staged (HyperFlow is there; check LightX2V, Flash, full H3), then idle guest boxes via t1597/t1598/t1599 lane scripts; keep blx04 chain for the rest; one `ttp note` saying which arm goes where.
 - Next: check models on the lane, send what can go, ROWS note (1/n), superseded line in mallow/INDEX.txt, obligation progress o1099, result.json (waiting + finisher).
+
+## State at 17:52 PST 12-16 (run 8199, after the 6th compaction)
+
+- Coordinator update of 17:23 PST: blx04 is held by a live stream; send what the lane holds to yyz2-c21u08, the rest to an
+  idle guest box where our tree and model are staged, keep the blx04 chain queued for what is left.
+- The lane yyz2-c21u08 holds LightX2V, HyperFlow and Flash (weights and weight-cache leaves; the spec's "ErosMax only" is
+  out of date) on tree 4f60c90b109a, not base full H3's cache (`transformer_resident_adaln`) and not q7a (old 10Eros).
+- New: `run2028m.sh` (lane job body, stages lx / hf / fl, refuses under 202 G free, stops a stage under 201 G, removes a
+  weight cache folder it made) staged at `$T/t2028/job/`; `chainm2028.sh` (sender, tags `c21-rest-<n>`, state in
+  /home/smarton/fasth3/data/t2028/c21m, installs each clip in out/<model>/ with `tree-<arm>.txt` = `4f60c90b109a <tag> <id>`
+  unless blx04 made it first, removes the lane copies, writes /home/smarton/fasth3/data/t2028/c21m.done).
+  Launched 17:50 PST as detached `t2028-c21m` (rc file runs/8199/t2028-c21m.rc).
+- The blx04 chain `t2028-chain` still waits for the stream to end (J1 q7a + lx + hf, J2 fl + full50): it skips every clip
+  that is back from the lane.
+- Next: guest box check for full50 and q4 (read only JSON + kits t1597/t1598/t1599); the "which arm goes where" note; as
+  clips land: arms.tsv (box yyz2-c21u08 and commit 4f60c90b109a for lane arms), `deliver2028.py`, a `ROWS mallow harry
+  (2/n)` note, `ttp obligation progress o1099`; hand-off `waiting` on the rc files with `finish2028.py` as finisher.
