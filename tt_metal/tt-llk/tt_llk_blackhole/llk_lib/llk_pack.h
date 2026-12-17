@@ -267,8 +267,8 @@ namespace llk_pack_internal_bh
  * @tparam mutex_ADC: When true, serialize the SETADCXX issue against mutex::THREAD2_ADC. Needed only
  *         when another thread borrows the pack thread's ADCs.
  * @tparam live: Bit 0 (LLK_PACK_INIT_LIVE), the default program is live (llk_pack_init_live): leave the ADDR_MOD slots, strides and
- *         X counter as hw_configure left them. Bit 2 (LLK_PACK_INIT_LIVE_WIDTHS): the CBs differ in width, so write the strides where
- *         pack_strides_width differs. 0 is the full init.
+ *         X counter as hw_configure left them. Bit 1 (LLK_PACK_INIT_LIVE_MOP): its one-tile MOP is live too (a one-tile init writes it only if pack_mop_dirty).
+ *         Bit 2 (LLK_PACK_INIT_LIVE_WIDTHS): the CBs differ in width, so write the strides where pack_strides_width differs. 0 is the full init.
  * @param pack_src_format: Source (dest register) data format; only used when programming strides.
  * @param face_r_dim: Number of rows per face.
  * @param tile_c_dim: Tile column dimension (datums).
@@ -276,7 +276,7 @@ namespace llk_pack_internal_bh
  * @param num_tiles: Number of tiles processed per MOP run.
  * @note Init owns the packer X (datum) counter (SETADCXX): every init programs its own value, mirroring the Wormhole contract;
  *       with live != 0 it does not: the ADDR_MODs, strides and X counter stay hw_configure's and only the MOP and the state
- *       word are written (bit 2: and the strides when the packer input width differs from pack_strides_width).
+ *       word are written (bit 1: the MOP only for more than one tile, zero output or if pack_mop_dirty; bit 2: and the strides when the width differs).
  * @note PackMode::Tilize with tile_c_dim < TILE_C_DIM (narrow tiles) falls back to PackMode::Default:
  *       narrow tilize unpack already leaves the faces in row-major order, and the Tilize MOP's row
  *       unswizzling assumes full-width tiles.
@@ -309,7 +309,24 @@ inline void pack_init_apply(
         }
     }
 
+    // A MOP other than hw_configure's one-tile default (a tile count above one, zero output, another pack mode) makes the next live
+    // one-tile init write its MOP again (pack_mop_dirty). The compute API's llk_pack_init marks it for its own inits (llk_pack_init_of_output_inl);
+    // the mutex_ADC init (llk_pack_init_mutex_ADC, any num_tiles) does not pass through it, so it is marked here. Only under mutex_ADC: the
+    // runtime num_tiles check and the store here cost code in every other pack init.
+    if constexpr (mutex_ADC)
+    {
+        if constexpr (zero_output || pack_mode != PackMode::Default)
+        {
+            pack_mop_dirty = true;
+        }
+        else if (num_tiles != 1)
+        {
+            pack_mop_dirty = true;
+        }
+    }
+
     // live bit 0 (llk_pack_init_live): the address modes, strides and X counter are hw_configure's; the state store stays.
+    // Bit 1 (llk_pack_mop_live): its one-tile MOP too, unless an init wrote another (pack_mop_dirty, set by llk_pack_init).
     // Bit 2: the CBs differ in width, so the strides are written where pack_strides_width differs, unless the caller skips them.
     if constexpr (live != 0)
     {
@@ -321,7 +338,14 @@ inline void pack_init_apply(
         {
             llk_pack_state_set_half(0);
         }
-        _llk_pack_mop_config_<pack_mode, zero_output>(face_r_dim, tile_c_dim, num_faces, num_tiles);
+        if constexpr ((live & LLK_PACK_INIT_LIVE_MOP) == 0 || zero_output)
+        {
+            _llk_pack_mop_config_<pack_mode, zero_output>(face_r_dim, tile_c_dim, num_faces, num_tiles);
+        }
+        else if (num_tiles != 1 || pack_mop_dirty)
+        {
+            _llk_pack_mop_config_<pack_mode, zero_output>(face_r_dim, tile_c_dim, num_faces, num_tiles);
+        }
         return;
     }
     // The flag store first: behind the config writes it waits for them. A default init that leaves the address modes alone (a caller that
@@ -457,7 +481,7 @@ inline void _llk_pack_hw_configure_(
  * the packer strides, and the packer X (datum) counter. Per the "inits own SETADCXX" contract, every
  * init sets its own X-counter value (FACE_C_DIM - 1 on Blackhole). When packing tilized 8-bit datums
  * the Blackhole row-unswizzle workaround can be skipped (the issue does not affect 8-bit datums).
- * With live != 0 (see @tparam live) the init does not program the X counter, the ADDR_MODs or (mostly) the strides.
+ * With live != 0 (see @tparam live) the init does not program the X counter, the ADDR_MODs or (mostly) the strides, nor (bit 1) a one-tile MOP.
  *
  * @tparam pack_mode: Packing layout, values = <Default/Tilize/Untilize>
  * @tparam zero_output: When true, packer emits zeros instead of dest data.
@@ -468,8 +492,8 @@ inline void _llk_pack_hw_configure_(
  *         when another thread borrows the pack thread's ADCs. Exposed upstream as
  *         llk_pack_init_mutex_ADC / pack_init_mutex_ADC.
  * @tparam live: Bit 0 (LLK_PACK_INIT_LIVE), the default program is live (llk_pack_init_live): leave the ADDR_MOD slots, strides and
- *         X counter as hw_configure left them. Bit 2 (LLK_PACK_INIT_LIVE_WIDTHS): the CBs differ in width, so write the strides where
- *         pack_strides_width differs. 0 is the full init.
+ *         X counter as hw_configure left them. Bit 1 (LLK_PACK_INIT_LIVE_MOP): its one-tile MOP is live too (a one-tile init writes it only if pack_mop_dirty).
+ *         Bit 2 (LLK_PACK_INIT_LIVE_WIDTHS): the CBs differ in width, so write the strides where pack_strides_width differs. 0 is the full init.
  * @param pack_src_format: Source (dest register) data format. Only consulted when programming strides.
  * @param face_r_dim: Number of rows per face.
  * @param tile_c_dim: Tile column dimension (datums).
