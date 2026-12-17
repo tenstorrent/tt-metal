@@ -91,3 +91,15 @@ Next (at the wake):
 - Checks passed on 4429b7ddc1c6 (run 8397's checks.json); ponytail pass on 11f4a10239ba (run 8397's ponytail.json).
 - Next: land branch `ttp/t2065-hyperflow-under-sol-a-request-key-for-th-land` at 11f4a10239ba (its parent is the ltx-rt
   tip 0f426385c2fe) in `tmp/land`, `ttp push --detach` there, `ttp note "landed: ..."`, result.json with the chat message.
+
+## State 07:55 PST (run 8406): the landing runs detached
+
+- Plain `ttp push` in tmp/land refused: checks had passed on 4429b7ddc1c6 (same code, notes on top), not on 11f4a10239ba
+  in the land worktree; `--land` needs the project's review. So `land2065` (detached, `tt-project/t2065/land2065.sh`)
+  runs `ttp checks --target origin/ltx-rt` in tmp/land, then `ttp push`, then the landed note. State: `$Q/land.state`,
+  logs `$Q/land-checks.log`, `$Q/land-push.log`; `.rc` in run 8406's folder.
+- This run's ponytail.json (run 8406): pass on 11f4a10239ba, no findings.
+- At the wake: read `$Q/land.state`. `landed <sha>`: write the final result.json (chat message; rows in run 8406's
+  `rows-note.txt`), `no_push` naming the landed commit. Checks or push failed: quote the log's last 20 lines and first
+  error line, fix, rerun `land2065.sh`. A push that fell back from the spill host and waits at the load gate over 3 min:
+  the rule in the worker prompt (stop it, start again when the spill host passes).
