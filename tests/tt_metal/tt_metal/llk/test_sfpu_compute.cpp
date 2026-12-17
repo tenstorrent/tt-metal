@@ -5243,9 +5243,6 @@ INSTANTIATE_TEST_SUITE_P(
 // faces 0 and 2 within 2 ulp of std::exp, faces 1 and 3 the input bit for bit. The GDN decode kernel runs the exact
 // exp on a column tile this way.
 TEST_F(LLKMeshDeviceFixture, TensixSfpuExpExactColumnFp32) {
-    if (arch_ != tt::ARCH::WORMHOLE_B0 && arch_ != tt::ARCH::BLACKHOLE) {
-        GTEST_SKIP() << "fp32 unpack-to-DEST SFPU path: Wormhole and Blackhole";
-    }
     CoreRange core_range({0, 0}, {0, 0});
     unit_tests::compute::sfpu::SfpuConfig test_config = {
         .num_tiles = 1,
