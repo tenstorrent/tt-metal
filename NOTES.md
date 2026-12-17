@@ -97,3 +97,41 @@ Write the module, hooks, overrides and `tests/models/minimax_h3/test_c2s_minimax
   full-grid stage; bind routing instead of VSAPrepass; `_after_step`), Flash per-forward dispatch log.
 - Control rung 79872 (9984 rows/device); tile layout needs >= 76032 video rows + prefix chunks -> a higher rung.
 - Forwards 3-6 video sigmas: 0.9146 -> 0.6748 -> 0.3852 -> 0.1591 -> 0 (packet schedule-contract.json).
+
+## Step 2 state (run 8438, 12:52 PST 12-17): full-pair job submitted
+
+- Code, mode `full` (key `MINIMAX_H3_FLASH_C2S=full`; unset = off = today's path): model side 1af2b96a1d4f, pipeline side
+  237ff7bee8f8 (`_tile_layout`, `_tile_stage` in pipeline_minimax_h3_flash.py; base hooks in pipeline_minimax_h3.py;
+  `local_*` in c2s_minimax_h3.py; `local_routing` + `dispatch_record` in attention; `set_local_routing`,
+  `_report_dispatch` in transformer). Kit commit 4a94903c0b6f (job `full1` = control,full; driver keeps
+  `<name>.audio-latents.npz` = the rows the audio decode got + counts, beside wav and audio.npy).
+- Job: blx04 broker job 439, config full1, chain `chain2069b` (detached from run 8438; rc
+  `/home/smarton/fasth3/tt-metal/tt-project/state/runs/8438/chain2069b.rc`, log beside it). Out dir
+  `/home/smarton/fasth3/data/t2069/out/full1/`. Staged tree `/home/smarton/fasth3/data/t2069/tree-237ff7bee8f8`.
+  The coarse chain's state file was moved to `chain2069.state.coarse1` (job 432, finished).
+- Host plan at the clip's size (grid 72x24x42, prefix 5629 rows, /tmp/t2069/geo.py): tile radius (2, 4); video tile
+  pairs kept 614304 of 1411344 (43.5%), block pairs 51.0%, row pairs 52.5%; every remote block still needed (ring
+  transfer not reduced). Lengths 81920 and 90368 both build. Label: fixed window at the paper's floor, not the
+  per-forward formula. 8 s needs about 9.7% pairs: not reachable with this window (a finding for ROWS).
+- Not yet proved on the device: uint32 row-major upload with mesh_axes and `ttnn.copy` on it; ref2va gather with a tile
+  geometry while `vsa_config` is None; cold compile inside 570 s (exit 7 = sent again, rows on disk skipped).
+- Next, in order:
+  1. `tail` the chain log and `ls out/full1`; a failed job: last 20 log lines + first error line, fix, new code commit,
+     `stage-tree.sh <commit>`, sed TREE in chain2069.sh, relaunch `ttp detach <name> --idle-ok ... -- env
+     T2069_CONFIGS=full1 T2069_DUE=HH:MM bash tt-project/t2069/chain2069.sh`.
+  2. `tt-project/harness/bin/fasth3-box-hours add blx04 2069 <seconds> "full pair job 439"`.
+  3. From run-full1-*.log: "VSA geometry", "C2S local window", "C2S full-grid stage", "C2S dispatch" lines = the
+     dispatch table (forwards 1-2 coarse grid dense by design, forwards 3-6 must read local sparse, none dense).
+  4. `tt-project/harness/bin/fasth3-cpu tt-project/t2069/pair2069.sh /home/smarton/fasth3/data/t2069/out/full1 full
+     "<label>" /home/smarton/fasth3/data/t2069/out/full1` -> /home/smarton/fasth3/private/t2069/full/.
+  5. Look at the frames myself (stills + frame-difference crops x8 at price rail x 1190-1326, y 219-261 and hose reel
+     x 620-681, y 428-462, both arms), still-region flicker rows, words of each arm by two recognizers or per-word
+     confidence ("instantly", "make", "carrots"); paths of raw frames, raw wav and audio latents of both arms.
+  6. `ROWS` note: dense control = local control only, no quality baseline, Console unverified; 17-frame line flicker =
+     known open defect of the baseline (another task); C2S speech = known open regression if still there; each clip
+     marked 'sound: known failure of the dense form, under diagnosis in its own task'; timing, gap to 8.0 s, driver and
+     env sha256, hashes, commit. Thread note (c) to ltx-rt-mac (`ttp note --reply d78e3f3d5f85a3c6`).
+  7. CPU tests for mode full in test_c2s_minimax_h3.py (key parse full, local_radius (72,24,42) == (2,4), mask on a
+     small geometry against brute force, device tensor shapes, stats, default path untouched), 10-at-once job, default
+     path proof clip (key unset, frames_sha256 3531904d... of the control), checks, slop, ponytail lane, land branch
+     from origin/ltx-rt, `ttp push --detach`, `ttp note "landed: ..."`, obligation receipt o1132.
