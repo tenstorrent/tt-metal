@@ -6251,7 +6251,7 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     row's per-block barrier (C3 / C5 with the multicast), not a kernel order; it is not priced yet.
 - **Round 18 (DBK, decision 2026-12-12): price the mechanism (no gate, il0 alone is not a release: il_head on the
   Galaxy 1.105 of tt). Order 0 stays the default.**
-  - **C7 (post-release).** The clock solve does not move the il_head pick. Galaxy 0x3ffb, 18 / ibw 4 / 8 / 16 forced:
+  - **C7 (post-release; R2D 2026-12-17: not a solve bug, see CAL, §2.49).** The clock solve does not move the il_head pick. Galaxy 0x3ffb, 18 / ibw 4 / 8 / 16 forced:
     priced 702.40 / 696.83 / 695.62 us at a solved 1271.9 / 1282.5 / 1285.5 MHz (893,400 / 893,700 / 894,200 cycles,
     all at ILCF2's door-slot bound Rslot = 38,800 x (162 + 18) / 8 = 873,000); at the stamped 1.347 GHz 663.3 / 663.5 /
     663.8 (a tie) vs measured 812.3-812.8 / 909.2-911.1 / 968.4-968.7 (273119 / 273808). The solve is 5-6 % low on the
@@ -9555,7 +9555,8 @@ the device clock not touched: no arc_msg 0x33, no TDP change).**
   | l8_down_p1k (M 1024, K 3584, N 4096 bf8 LoFi; 2D 88 cores) | 124.6 / 120.1 (120.1) us / 1.068 GHz | 1068 MHz: 115.4 us (-3.9 % against 120.1 at 1.068), the same plan; 120.4 us measured at 1.068 |
   The plans do not change at the measured clock. The contour's price of q27_down_p4k assumes ~0.94 GHz (its model
   clock offline) where this die held 1.162 in one process and 0.919 in the next on the same program (the limiter's
-  lock, §0.1 items 5-6): the contour's miss here is the clock, not the cycles. A run at a forced clock is what settles
+  lock, §0.1 items 5-6): the contour's miss here is the clock, not the cycles. R2D (§2.49): both runs are on lock
+  bands (1 / 2 and 3 / 5 of 1000.8 us); the model's 0.94 GHz is the TDP equilibrium, so C7 is not a solve bug (see CAL). A run at a forced clock is what settles
   the pinned prices (§4 PIN-2).
 
 **math_approx_mode (task 2).** A fused silu / sigmoid / gelu / gelu_tanh / SwiGLU on a bf16 (bf8 / bf4) output ran
@@ -9625,7 +9626,7 @@ open (§4 NWT-3b).
 - sub84_m1024 "priced 80 vs 132 us on the Galaxy": stale. At 491ebfadc3f the Galaxy pick is priced 135.7 us (in place,
   2D 4/16/8 1x4 amm) against 131.3 measured (+3.3 %), prep 135.6 vs 129.5-130.7: closed by the 2D changes since.
 - PRVB2-2 (the in-place writer's shard scatter): a kernel item (writer-to-column map), not a price constant; no
-  constant to replace. Its price is 2D_OWL1 (held, §4 PRVB2-1).
+  constant to replace. Its price is 2D_OWL1 (held, §4 PRVB2-1). R2D (§2.49): the natural-order read behind 2D_NATW.
 
 **The table** (file: value; class; source; status). Constants of one mechanism are grouped. "Open" names the §4 item.
 
@@ -9676,10 +9677,10 @@ open (§4 NWT-3b).
 | RD1_GBPS | 30 GB/s | F | MEAS_dm s2B / s10C in situ | open: the reader's own issue chain (C_ISS) and round trip, as IL0's reader chain |
 | CH0_GBPS, REQ_A_NS | 65.6, 5 ns | H / F | MEAS_dm s2B; s2A affine intercept | REQ_A_NS: as REQ_A |
 | H_WRONG, MC_WRONG_H | 27 | D | torus ring 16 + 11; MEAS_dm s3 | |
-| Q_RD | 48 | F | MEAS_dm s10A | the derivation exists behind 2D_QPATH=1 (PRVB, held until its moves are measured) |
+| Q_RD | 48 | F | MEAS_dm s10A | the derivation exists behind 2D_QPATH=1 (PRVB), held: its moves fail on QB2 / Galaxy through rd1_own's serial chain at C_REQ1_ALONE (§2.49, §4 R2D-3) |
 | MC_RESP_SLOW | 1.0 | H (neutral) | MEAS_dm s10B | |
 | MC_2S (1D) | 160 | F | MEAS_dm s10B ratio form | open: the receivers' NIU port shared by the multicast and the strip stream (the port's flits, a link load) |
-| MC_RX_S (2D) | 0.13 | F | median in-situ ratio (W4 zones) | open: the same NIU-port mechanism |
+| MC_RX_S (2D) | 0.13 | F | median in-situ ratio (W4 zones) | open: the same NIU-port mechanism (R2D's; takes FIT2's form for MC_2S, §2.49) |
 | MC_COL_A, MC_COL_PKT, MC_COL_RX | 265, 270, 18 | K / H / F | W5, NOC-21, W4d | MC_COL_RX: as MC_RX_S |
 | C1_BCLK, C1_BCLK_8 | 180, 164 B/clk | F | MEAS_dm s5 lumped cap of the column-0 NoC1 readers | open: their busiest link / door at the readers' placement |
 | C_BLK_1 / 2 / 4, C_BLK_FB_* | 150 / 330 / 390, 60 / 130 / 75 | K (stamped) | MEAS_cp s4 / s10 | 3 tiles = the mean of 2 and 4: A |
@@ -9901,6 +9902,118 @@ fence: cold code once per program) and the slowest row's share of the busiest li
   the round trip at the worst-case 29 hops; the stamps' F_RD + F_RBAR (1 / 2 / 4 reads: 429 / 488 / 545) sit 6-12 %
   under it (487 / 519 / 583): the two errors cancel in part. Re-derive both once the cold fetch is counted (the
   round trip at the core's own hops to each door, + the fixed part).
+
+### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
+
+Branch `tcheda/automatmul-r2d`. Tools: `scratchpad/r2d/` (`h/`: FIT's harness copy with `nat=1`, an in-place weight
+priced as the il read, and HAS_NATW's signature tag; `tools/arms.py`: every arm of a PRVB2-style job priced forced at its
+stamped clock per hook; `tools/clkan.py` / `tools/clkdbg.py`: solved vs stamped clock and clock(busy / T measured);
+`krn/`: krn_audit and krn_audit_fab built from this tree; `dev/`: the build and job scripts).
+
+**C7 (the clock under-solve): not a solve bug; see CAL.**
+- q27_down_p4k (CLK, §2.47: model clock 0.94 GHz offline, the die "held 1.162"). Both of CLK's runs sit on limiter
+  lock bands: 500.3 us at 1.162 GHz is 1000.8 / 2, and 600.5 us at 0.919 GHz is 3 / 5 x 1000.8 (each within 0.03 %). A
+  locked run draws above TDP (the forced-clock study: sq4k bf8 LoFi locked at 498.4 us / 1071 MHz read 124 W while it
+  drew about 157 W; 125 W true is about 914 MHz). The model's 0.942 / 0.971 GHz (its two chunks) is the TDP equilibrium.
+  The 1.16 GHz is the limiter's aliasing, which §0.1 item 6 already excludes from comparisons.
+- The fixed point is solved consistently. Test: 658 forced single-chunk 2D records of the 551 set (a debug copy prints
+  each solve's busy). With the measured period put in place of the priced one, clock(busy / T measured) misses the
+  stamped clock by about what the solved f misses: Galaxy -1.16 % vs -1.10 % (mean log); QB2 -1.58 % vs -0.76 %. Where the
+  cycle price is within 3 % of the device, the Galaxy clock error is -0.45 %. The il cells that C7 named (QB2 q27 m128
+  1210 / 1295 MHz vs 1.346; Galaxy il_head 1272-1285 vs 1.347) are cycle under-prices of 18-31 % (§4 PRV-1, the deep il
+  loss): busy / T is too large because T is, and the clock follows. Those go to FIT2's 1D work.
+- What remains is the map from activity to clock (the contour, busy and duty), which is CAL's. With the measured
+  period it is shape-dependent:
+  - Galaxy records stamped 0.85-1.0 GHz read 15 % low;
+  - QB2 records stamped 1.0-1.33 GHz read 6-10 % low;
+  - QB2 records stamped 0.85-1.0 GHz read 3.5 % high.
+  The clearest case is Galaxy ws_p512. In place it holds 1.00 GHz and prepared it holds 0.817 GHz, at the same busy
+  (2.63 M core-cycles) and periods within 5 % (52.4 / 50.0 us). No function of G = busy / T alone can give both, so the
+  power per busy cycle depends on the program's time structure (here the long write phase, §2.45 PRVB2). Part of QB2's
+  offset is per-die: every QB2 record is p03t06, priced on p03t08's contour, which runs 1.6-4 % slower at 32-110 cores
+  (§1.8). Forwarded to CAL (coordinator, 2026-12-17). The solve is unchanged.
+
+**PRVB2-2: the in-place writer's shard scatter, read in natural column order (debug hook `2D_NATW`).**
+- Mechanism. In tt-metal's interleaved layout bank b holds the output columns b + 8 j, so every strip of one bank
+  scatters its columns over Wb-wide shards. No assignment of permuted (strip) columns to cores keeps a writer on one
+  shard core. The only fix is to read in natural column order: each core reads its pcn columns from up to 8 banks, one
+  tile per K row from each, and writes consecutive output columns. That is the il read (tile by tile through the
+  TensorAccessor), which already serves interleaved weights with N % 256 != 0. It is not a new kernel path.
+- Change.
+  - `Automatmul2DChunk::natw` (in the program hash only when set) and `cost2d::Cfg::natw`.
+  - mm2d_program takes the il read (`il = w.il || natw`), drops AMM_OUT_PERM_WB, and uses the stock receiver writer
+    (the L1-sharded output's writer).
+  - Under `2D_NATW=1`, Planner::plan2d_kw also plans a call that has an in-place interleaved weight (out_perm) and an
+    L1-sharded output (out_sg) with kw.il and out_perm 0. The cheaper plan is kept; within TIE the strips win.
+  - Hang rules: the il read keeps its AMM_RD1 split under the fabric bit (the original call in `#else`). The writes are
+    L1 (no DRAM writes). krn_audit with `hk=2D_NATW:1,2D_OWL1:1` over the 830 runs: 858 programs with fabric off and
+    857 with fabric on (fabric=1). Doors OK in both tables, every program rvl SAFE, no exposure, no build failure.
+- Offline.
+  - Default (hook off): the 830 runs, both bit-identical to 6e990c6c715 (and to 1719f25f096 before the merge); the
+    551-set statistics identical.
+  - `2D_NATW=1` alone moves nothing. The strips' price has no output-link term, so the il read never wins.
+  - With `2D_OWL1=1`: ws_p512 in place moves to natw on both platforms and all four QB2 dies (5 of 830, nothing else).
+    QB2 2/6/16 1x2 is priced 35.79 us natw vs 38.41 strips (the strips measured 41.17); Galaxy 49.62 vs 53.22. Planning
+    time is unchanged (max 84 ms).
+  - Where it does not help: bs_* m256 (the il read costs 28.5 vs 21.2 us at M 256) and bs_rm / bs_cm m1024. There the
+    untransposed write link is not the busiest term (out_l1_link_cycles 6864 natural vs 8448 permuted against a
+    16896-flit transposed alternative).
+- Device (QB2 / Galaxy, below): DEVICE_RESULTS.
+
+**2D_RESP / 2D_QPATH / 2D_OWL1 against 286143 (Galaxy) and 286144 / 286188 (QB2): held, and why.** Each arm was priced
+forced at its own stamped clock (priced / measured; `tools/arms.py`, `arms_286143.txt`, `arms_qb2.txt`):
+
+| cell (Galaxy unless noted) | arm: config | measured us | default | RESP | OWL1 | QPATH |
+|---|---|---|---|---|---|---|
+| bias_m1024 in place | old: tr 3/13/15 1x4 | 194.97 | 0.963 | **0.982** | | |
+| | new: 4/11/10 1x4 | 193.90 (-0.6 %) | 0.973 | 0.973 | | |
+| bs_cm_m1024 in place | old: tr 3/7/16 1x4 | 78.52 | 0.970 | **0.981** | | |
+| | new: 4/6/8 1x3 pad | 80.89 (+3.0 %) | **0.945** | 0.945 | | |
+| notra_m1024 in place | old: tr 3/7/16 | 81.52 | 0.989 | **1.000** | | |
+| | new: 4/6/8 1x3 pad | 83.37 (+2.3 %) | **0.969** | 0.969 | | |
+| dt_dn_bf16_bf4 in place | old: tr 3/7/8 | 125.49 | 1.035 | 1.050 | | |
+| | new: tr 3/7/16 | 132.83 (+5.8 %) | 0.985 | 0.992 | | |
+| dt_up_fp32_bf16 in place | old / new (in0 amm / tt) | 177.93 / 178.16 | 0.963 | **0.984** | | |
+| sub84_m1024 in place | old: tr 4/16/8 / new: 8/8/8 | 134.17 / 132.42 (-1.3 %) | 0.994 / 1.008 | 1.000 / 1.008 | | |
+| bs_rm_m1024 in place | old: tr 3/7/16 1x4 | 81.49 | 0.934 | 0.944 | **0.985** | |
+| | new: 4/6/8 1x3 pad | 93.18 (+14.3 %) | **0.821** | 0.821 | 0.821 | |
+| bs_rm_m1024 prep | old / new | 81.21 / 85.75 (+5.6 %) | 0.937 / **0.900** | | 0.988 / 0.900 | |
+| bs_cm_m256 prep | old ibw 8 / new ibw 16 | 29.57 / 30.12 (+1.9 %) | 0.926 / 0.923 | | 0.980 / 0.938 | |
+| q27_o_p512 prep | old ibw 12 / new ibw 8 | 53.39 / 54.93 (+2.9 %) | 1.010 / 0.987 | | | 1.033 / 0.987 |
+| QB2 ws_p512 in place (286188) | old 1x3 pad / new 1x2 | 41.77 / 41.17 (-1.4 %) | 0.676 / 0.686 | | 0.820 / 0.826 | |
+| QB2 bs_cm_m1024 prep | old ibw 8 / new ibw 16 | 59.03 / 57.13 (-3.2 %) | 0.912 / 0.982 | | 0.991 / 0.982 | |
+| QB2 tra_m128_k4096 prep | old 1x3 pad / new 1x1 | 22.73 / 22.82 (+0.4 %) | 1.036 / 1.019 | | | 1.043 / 1.024 |
+
+- RESP and OWL1 each move every arm they touch toward the device (bold), so neither mechanism is wrong. Their
+  Galaxy moves fail because they land on configurations that carry losses no term prices:
+  1. **Untransposed 88-core 4/6/8 1x3 pad on m1024** (from the transposed 3/7/16). It is under-priced 3-18 % on the
+     Galaxy: bs_rm in place 0.821, prepared 0.900; bs_cm 0.945; notra (DRAM in and out) 0.969. The transposed
+     alternative is priced 0.97-1.00. The loss is present prepared and with a DRAM output, so it is not the write
+     scatter. OWL1's write links put the untransposed bs_rm writes at 6864 / 8448 flits (natural / permuted) against
+     16896 transposed, the opposite of the device's order. The candidates are on the read side: the in0 senders of a
+     block-sharded input reading two senders per shard row (in0_shard_cap prices the shard core's port only, not the
+     routes), and the K-row bank pattern of pcm 4 / pcn 6. Not found here (§4 R2D-1).
+  2. **The 2D block-depth loss.** ibw 16 vs 8 measured +5.8 % (dt_dn tr), +1.9 % (bs_cm_m256 prep, Galaxy) and -2.9 %
+     (bs_cm_m1024 prep, QB2). Both directions occur and the price has neither (as 1D's BLK-1, §2.46) (§4 R2D-2).
+  3. QPATH's two failures are its q1 term on the read-ahead in1 sender's own floor rd1_own. That floor chains the
+     widest reader's requests one after another at C_REQ1_ALONE (52.8 cycles, class F): tra_m128 prep has 48 requests,
+     2832 cycles a block against an implied 649. QPATH's q1 adds to that over-priced term (q27_o_p512 prep: ibw 12
+     priced +2.3 % over ibw 8, measured 2.9 % faster). The requests of one reader go to several doors and pipeline, so
+     the own floor is max(link, issue nreq x C_ISS1_REQ, the busiest door's share), not a serial chain. Replacing it moves
+     every strip read's price (C_REQ1_ALONE is the default's term), so it needs its own offline diff and device A/B
+     (§4 R2D-3). Q_RD's derivation (QPATH) is retried on top of it.
+- Decision: `2D_RESP`, `2D_QPATH` and `2D_OWL1` stay default off. RESP and OWL1 land when items 1 and 2 are priced.
+  Each is right where it acts: transposed in-place arms 0.963-0.989 -> 0.981-1.000, and transposed bs_rm in place
+  0.934 -> 0.985.
+
+**The transposed in-place residual.** With RESP the measured transposed in-place arms are priced 0.981-1.000 (bias,
+bs_cm, notra, dt_up, sub84), against 0.963-0.994 without it. The PRVB / PRVB2 700-1000 cycles a block were the
+response links plus 1-2 % that remain. One arm stays over-priced: dt_dn ibw 8, 1.050, which is item 2. Nothing further
+is priced here. The candidate that was left (K_RESP with 120-flit packets) was refuted by PRVB2's psim.
+
+**MC_RX_S / MC_COL_RX (now R2D's).** Both are F (in-situ ratios). The mechanism is the receiver NIU port that the in0
+row multicast and the in1 column multicast share. FIT2 derives it for MC_2S / MC_RECV_SLOW, and the 2D terms take the
+same form when it is forwarded. Not changed here.
 
 ## 3. Rejected or removed: do not retry
 
@@ -11832,6 +11945,24 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   read the same within-bank offset from pcn banks instead of pcn offsets from one bank, or permute the shard
   assignment of the writers) would remove the 2 x link load; the read side then reads from more banks per sender
   (the 2D_RESP link term prices that trade). Price both with out_l1_link_cycles before building.
+  **Update (R2D, §2.49):** built as the natural-order il read behind `2D_NATW` (no kernel source change; audit clean
+  fabric off / on). With 2D_OWL1 it moves ws_p512 in place only (QB2 38.41 -> 35.79 us priced, Galaxy 53.22 -> 49.62).
+  It lands with 2D_OWL1, after the device A / B.
+  **Update (R2D, §2.49): 286143 / 286188 measured.** OWL1's QB2 moves pass (ws_p512 in place -1.4 %, bs_cm_m1024 prep
+  -3.2 %). Its Galaxy moves fail (bs_rm_m1024 in place +14.3 %, prep +5.6 %; bs_cm_m256 prep +1.9 %) through R2D-1 /
+  R2D-2, not through its own term, which brings the touched arms to 0.98-0.99 of the device.
+- **R2D-1 (§2.49): the untransposed 88-core 2D configurations on m1024 are under-priced.** 4/6/8 1x3 pad on the Galaxy:
+  bs_rm in place 0.821 / prep 0.900, bs_cm in place 0.945, notra (DRAM) 0.969 of the device, against 0.97-1.00 for the
+  transposed 3/7/16. The loss is present prepared and with a DRAM output, so it is not the write scatter. It blocks
+  2D_RESP's and 2D_OWL1's Galaxy moves. Candidates: block-sharded in0 read routes (two senders per shard row:
+  in0_shard_cap has the port, not the links); pcm 4's K-row bank pattern. Next: zones of bs_rm_m1024 4/6/8 vs tr
+  3/7/16, prepared, one Galaxy chip.
+- **R2D-2 (§2.49): the 2D block-depth loss.** ibw 16 vs 8: dt_dn_bf16_bf4 tr +5.8 %, bs_cm_m256 prep +1.9 % (Galaxy);
+  bs_cm_m1024 prep -3.2 % (QB2). No 2D term separates them (the 1D analogue is §2.46 BLK-1).
+- **R2D-3 (§2.49): the in1 reader's own floor rd1_own.** It chains the widest reader's requests at C_REQ1_ALONE (52.8
+  cycles, F) one after another (tra_m128 prep 2832 cycles a block vs 649 implied). One reader's requests go to several
+  doors and pipeline, so the floor is max(link, nreq x C_ISS1_REQ, the reader's busiest door share). Changing it moves
+  the default strip price (needs its own 830 diff and device A / B). Q_RD's derivation (2D_QPATH) is retried on top.
 
 - **PIN-1 (2026-12-17, §2.47): microsecond latencies with an AICLK mechanism.** L_L1_US, L_PAGE_DRAM(_US), L_PAGE_L1,
   L_RD_IN1, L_WR_US, L_NOC_US, ROWS_FIXED_US, the launch floors (DISP_E / DISP_CB, FLOOR_A / B, OVH_A / B),
