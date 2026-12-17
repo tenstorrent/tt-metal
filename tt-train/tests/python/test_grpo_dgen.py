@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Sequence, Tuple
 
@@ -20,11 +21,19 @@ import ttnn
 from ttml.models import WeightTyingType
 from ttml.models.llama import Llama, LlamaConfig
 
+from ttml.trainers.grpo_trainer import distributed, grpo_trainer, rollout_batch_source
 from ttml.trainers.grpo_trainer.dgen import (
     dgen_rollout_batch_source,
     http_client,
     kvm_weight_bridge,
     weight_table,
+)
+from ttml.trainers.grpo_trainer.grpo_trainer import (
+    ROLLOUT_BACKENDS,
+    DGenRolloutConfig,
+    GRPOConfig,
+    RolloutBackend,
+    get_grpo_config,
 )
 from ttml.trainers.grpo_trainer.grpo_ttml_model import weights_ref_hf_dict
 
@@ -1095,6 +1104,277 @@ def test_dgen_rollout_batch_source_resumes_on_mid_sync_failure_and_advances_vers
         assert paused["val"] is False
         assert len(src.sync_history) == 1
         assert src.sync_history[0].version == 5
+    finally:
+        if src is not None:
+            src.close()
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+_BASE_GRPO_YAML_FIELDS = {
+    "epsilon": 0.2,
+    "per_device_train_batch_size": 4,
+    "num_iterations": 1,
+    "gradient_accumulation_steps": 1,
+    "logging_steps": 1,
+    "checkpointing": False,
+    "checkpoint_interval": 100,
+    "prompts_to_train": 4,
+    "temperature": 1.0,
+    "max_completion_length": 64,
+    "num_generations": 4,
+    "warmup_steps": 1,
+    "rollout_backend": "dgen_sync",
+    "weight_sync_every": 1,
+}
+
+
+def test_rollout_backends_registry_transport_contract():
+    assert "dgen_sync" in ROLLOUT_BACKENDS
+    backend = ROLLOUT_BACKENDS["dgen_sync"]
+    assert backend.sampler == "dgen"
+    assert backend.in_process is False
+    assert backend.weight_push_before_training is True
+    assert backend.transport == "http"
+
+    assert ROLLOUT_BACKENDS["ttml_in_process_sync"].transport == "in_process"
+    assert ROLLOUT_BACKENDS["ttt_remote_sync"].transport == "mpi"
+    assert ROLLOUT_BACKENDS["ttt_remote_async"].transport == "mpi"
+
+    with pytest.raises(TypeError):
+        RolloutBackend(sampler="x", in_process=False, weight_push_before_training=True)  # type: ignore[call-arg]
+
+
+def test_get_grpo_config_parses_dgen_rollout_config_and_general_sampling():
+    yaml_cfg = {
+        "training_config": {"grpo_config": {**_BASE_GRPO_YAML_FIELDS, "top_k": 16, "top_p": 0.95}},
+        "dgen_rollout_config": {
+            "worker_url": "http://127.0.0.1:30000",
+            "control_url": "http://127.0.0.1:30001",
+            "sender_kvm_url": "http://127.0.0.1:8080",
+            "train_pb_path": "/tmp/train_weights.pb",
+            "manifest_path": "/tmp/manifest.json",
+            "receiver_kvm_id": "decode-0",
+        },
+    }
+    cfg = get_grpo_config(yaml_cfg, output_dir="/tmp/grpo_out")
+    assert isinstance(cfg, GRPOConfig)
+    assert cfg.rollout_backend == "dgen_sync"
+    assert cfg.backend.transport == "http"
+    assert cfg.top_k == 16
+    assert cfg.top_p == 0.95
+    assert cfg.remote_rollout is None
+    assert isinstance(cfg.dgen_rollout, DGenRolloutConfig)
+    assert cfg.dgen_rollout.worker_url == "http://127.0.0.1:30000"
+    assert cfg.dgen_rollout.control_url == "http://127.0.0.1:30001"
+    assert cfg.dgen_rollout.sender_kvm_url == "http://127.0.0.1:8080"
+    assert cfg.dgen_rollout.train_pb_path == "/tmp/train_weights.pb"
+    assert cfg.dgen_rollout.manifest_path == "/tmp/manifest.json"
+    assert cfg.dgen_rollout.kvm_host_name == "prefill-0"
+    assert cfg.dgen_rollout.receiver_kvm_id == "decode-0"
+    assert cfg.dgen_rollout.mesh_id == 0
+    assert cfg.dgen_rollout.max_chunk_bytes == 256 * 1024
+
+    with pytest.raises(ValueError, match="needs a top-level 'dgen_rollout_config' section"):
+        get_grpo_config({"training_config": {"grpo_config": dict(_BASE_GRPO_YAML_FIELDS)}})
+
+
+def test_distributed_dgen_sync_skips_mpi_and_is_not_rollout_rank(monkeypatch):
+    cfg = get_grpo_config(
+        {
+            "training_config": {"grpo_config": dict(_BASE_GRPO_YAML_FIELDS)},
+            "dgen_rollout_config": {
+                "worker_url": "http://127.0.0.1:30000",
+                "sender_kvm_url": "http://127.0.0.1:8080",
+                "train_pb_path": "/tmp/train.pb",
+            },
+        }
+    )
+
+    distributed.init_distributed_training(cfg, types.SimpleNamespace(total_devices=lambda: 1))
+    assert distributed.is_rollout_rank(cfg) is False
+
+    monkeypatch.setattr(distributed.ttnn, "distributed_context_is_initialized", lambda: True)
+    monkeypatch.setattr(distributed.ttnn, "distributed_context_get_size", lambda: 2)
+    monkeypatch.setattr(distributed.ttnn, "distributed_context_get_rank", lambda: 1)
+    assert distributed.is_rollout_rank(cfg) is False
+    with pytest.raises(ValueError, match="runs in a single process, got world size 2"):
+        distributed.init_distributed_training(cfg, types.SimpleNamespace(total_devices=lambda: 1))
+
+
+def test_validate_remote_inputs_for_dgen_sync(tmp_path):
+    cfg = get_grpo_config(
+        {
+            "training_config": {"grpo_config": dict(_BASE_GRPO_YAML_FIELDS)},
+            "dgen_rollout_config": {
+                "worker_url": "http://127.0.0.1:30000",
+                "sender_kvm_url": "http://127.0.0.1:8080",
+                "train_pb_path": "/tmp/train.pb",
+            },
+        }
+    )
+    grpo_trainer._validate_remote_inputs(
+        cfg,
+        types.SimpleNamespace(model_type="llama"),
+        types.SimpleNamespace(enable_fsdp=False, total_devices=lambda: 1),
+        str(tmp_path),
+    )
+    with pytest.raises(ValueError, match="does not support FSDP"):
+        grpo_trainer._validate_remote_inputs(
+            cfg,
+            types.SimpleNamespace(model_type="llama"),
+            types.SimpleNamespace(enable_fsdp=True, total_devices=lambda: 1),
+            str(tmp_path),
+        )
+    with pytest.raises(NotImplementedError, match="#70992"):
+        grpo_trainer._validate_remote_inputs(
+            cfg,
+            types.SimpleNamespace(model_type="llama"),
+            types.SimpleNamespace(enable_fsdp=False, total_devices=lambda: 2),
+            str(tmp_path),
+        )
+
+
+def test_validate_dgen_worker_info_checks_table_and_model(tmp_path):
+    device = _device()
+    model = _make_tiny_llama()
+    mode: Dict[str, Any] = {"status": 200, "body": {}}
+
+    class _InfoHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return None
+
+        def do_GET(self) -> None:  # noqa: N802
+            assert self.path == "/get_server_info"
+            raw = json.dumps(mode["body"]).encode("utf-8")
+            self.send_response(mode["status"])
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv, thread, base = _serve_http(_InfoHandler)
+    sender = None
+    try:
+        sender = kvm_weight_bridge.KvmWeightSender(
+            mesh_device=device,
+            template_weights=weights_ref_hf_dict(model),
+            kvm_url=base,
+            pb_path=str(tmp_path / "info_train.pb"),
+        )
+        mode["body"] = {
+            "num_chunks": sender.summary.num_chunks,
+            "total_bytes": sender.summary.total_bytes,
+            "model_path": "meta-llama/Llama-3.2-1B-Instruct",
+        }
+        grpo_trainer._validate_dgen_worker_info(
+            base, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
+        )
+
+        mode["body"] = {"num_chunks": sender.summary.num_chunks + 1}
+        with pytest.raises(ValueError, match="num_chunks"):
+            grpo_trainer._validate_dgen_worker_info(
+                base, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
+            )
+
+        mode["body"] = {"total_bytes": sender.summary.total_bytes + 4096}
+        with pytest.raises(ValueError, match="total_bytes"):
+            grpo_trainer._validate_dgen_worker_info(
+                base, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
+            )
+
+        mode["body"] = {"model_path": "other/model"}
+        with pytest.raises(ValueError, match="model mismatch"):
+            grpo_trainer._validate_dgen_worker_info(
+                base, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
+            )
+
+        mode["status"] = 404
+        mode["body"] = {"error": "not found"}
+        grpo_trainer._validate_dgen_worker_info(
+            base, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
+        )
+    finally:
+        if sender is not None:
+            sender.close()
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_build_rollout_batch_source_wires_dgen_sync_on_device(tmp_path):
+    device = _device()
+    model = _make_tiny_llama()
+    migrated: List[Dict[str, Any]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return None
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            if self.path == "/migrate":
+                migrated.append(body)
+                resp = {"status": "SUCCESSFUL"}
+            elif self.path == "/pause_generation":
+                resp = {"status": "ok", "landing_slot": 0}
+            elif self.path == "/commit_weights":
+                resp = {"status": "ok", "weight_version": int(body["weight_version"])}
+            else:
+                resp = {"status": "ok"}
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv, thread, base = _serve_http(_Handler)
+    src = None
+    try:
+        pb_path = str(tmp_path / "train.pb")
+        sender = kvm_weight_bridge.KvmWeightSender(
+            mesh_device=device,
+            template_weights=weights_ref_hf_dict(model),
+            kvm_url=base,
+            pb_path=pb_path,
+        )
+        cfg = get_grpo_config(
+            {
+                "training_config": {
+                    "grpo_config": {**_BASE_GRPO_YAML_FIELDS, "weight_sync_every": 3, "top_k": 24, "top_p": 0.9}
+                },
+                "dgen_rollout_config": {
+                    "worker_url": f"{base}/",
+                    "control_url": f"{base}/",
+                    "sender_kvm_url": base,
+                    "train_pb_path": pb_path,
+                },
+            }
+        )
+        src = rollout_batch_source.build_rollout_batch_source(
+            cfg,
+            sampler=None,
+            client=sender,
+            prompts=[[1, 2]],
+            extra_columns={},
+            batch_prompts=1,
+            tokenizer=None,
+            reward_funcs=[],
+        )
+        assert isinstance(src, dgen_rollout_batch_source.DGenRolloutBatchSource)
+        assert src.worker_url == base
+        assert src.control_url == base
+        assert src.weight_sender is sender
+        assert src._top_k == 24
+        assert src._top_p == 0.9
+        assert src._weight_sync_every == 3
+
+        assert src.update_weights(model=model, step=0) > 0.0
+        assert len(migrated) == 1
+        assert migrated[0]["dst_slot"] == 0
     finally:
         if src is not None:
             src.close()

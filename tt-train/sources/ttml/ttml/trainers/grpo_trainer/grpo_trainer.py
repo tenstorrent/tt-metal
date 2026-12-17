@@ -7,6 +7,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, asdict
+import contextlib
 import csv
 import gc
 import inspect
@@ -17,7 +18,7 @@ import random
 import sys
 import time
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Tuple
 
 import os
 import numpy as np
@@ -88,12 +89,10 @@ class RolloutSampler(ABC):
 
     @property
     @abstractmethod
-    def weight_version(self) -> int:
-        ...
+    def weight_version(self) -> int: ...
 
     @abstractmethod
-    def update_weights(self, weights: Any, version: int) -> None:
-        ...
+    def update_weights(self, weights: Any, version: int) -> None: ...
 
     def close(self) -> None:
         pass
@@ -104,15 +103,21 @@ class RolloutBackend:
     sampler: str
     in_process: bool
     weight_push_before_training: bool
+    transport: Literal["in_process", "mpi", "http"]
     num_command_queues: int = 1
 
 
 ROLLOUT_BACKENDS = {
-    "ttml_in_process_sync": RolloutBackend(sampler="ttml", in_process=True, weight_push_before_training=False),
-    "ttt_remote_sync": RolloutBackend(sampler="ttt", in_process=False, weight_push_before_training=True),
-    "ttt_remote_async": RolloutBackend(
-        sampler="ttt", in_process=False, weight_push_before_training=True, num_command_queues=2
+    "ttml_in_process_sync": RolloutBackend(
+        sampler="ttml", in_process=True, weight_push_before_training=False, transport="in_process"
     ),
+    "ttt_remote_sync": RolloutBackend(
+        sampler="ttt", in_process=False, weight_push_before_training=True, transport="mpi"
+    ),
+    "ttt_remote_async": RolloutBackend(
+        sampler="ttt", in_process=False, weight_push_before_training=True, transport="mpi", num_command_queues=2
+    ),
+    "dgen_sync": RolloutBackend(sampler="dgen", in_process=False, weight_push_before_training=True, transport="http"),
 }
 
 
@@ -182,6 +187,22 @@ class RemoteRolloutConfig:
 
 
 @dataclass
+class DGenRolloutConfig:
+    """Disaggregated HTTP rollout settings for rollout_backend="dgen_sync"."""
+
+    worker_url: str
+    sender_kvm_url: str
+    train_pb_path: str
+    control_url: Optional[str] = None
+    manifest_path: Optional[str] = None
+    kvm_host_name: str = "prefill-0"
+    receiver_kvm_id: Optional[str] = None
+    mesh_id: int = 0
+    max_chunk_bytes: int = 256 * 1024
+    ready_timeout_s: float = 180.0
+
+
+@dataclass
 class GRPOConfig:
     epsilon: float
     # Number of completions resident on a single device within one micro-batch.
@@ -247,6 +268,9 @@ class GRPOConfig:
     # ttt_remote_sync and ttt_remote_async: rollout rank settings, from the top-level
     # remote_rollout_config yaml section.
     remote_rollout: Optional[RemoteRolloutConfig] = None
+    dgen_rollout: Optional[DGenRolloutConfig] = None
+    top_k: int = 32
+    top_p: float = 1.0
     # ttt_remote_async: drop a batch generated with weights more than max_staleness optimizer steps older than
     # the policy. None means weight_sync_every.
     max_staleness: Optional[int] = None
@@ -352,10 +376,14 @@ class GRPOConfig:
                     "training waits for a fresh batch from inference, and inference waits for new weights from "
                     "training, forever. 'max_staleness' >= 'weight_sync_every' - 'num_iterations' is required."
                 )
-        if not self.backend.in_process and self.remote_rollout is None:
+        if self.backend.transport == "mpi" and self.remote_rollout is None:
             raise ValueError(
                 f"grpo_config: rollout_backend={self.rollout_backend!r} needs a top-level "
                 "'remote_rollout_config' section."
+            )
+        if self.backend.transport == "http" and self.dgen_rollout is None:
+            raise ValueError(
+                f"grpo_config: rollout_backend={self.rollout_backend!r} needs a top-level 'dgen_rollout_config' section."
             )
 
         # ``report_to`` is intentionally a plain string in this framework
@@ -444,6 +472,10 @@ def get_grpo_config(yaml_config: dict, output_dir: str = "") -> GRPOConfig:
     remote_section = yaml_config.get("remote_rollout_config")
     if remote_section is not None:
         fields.setdefault("remote_rollout", RemoteRolloutConfig(**remote_section))
+
+    dgen_section = yaml_config.get("dgen_rollout_config")
+    if dgen_section is not None:
+        fields.setdefault("dgen_rollout", DGenRolloutConfig(**dgen_section))
 
     return GRPOConfig(**fields)
 
@@ -1093,10 +1125,47 @@ def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_
             f"GRPOTrainer: rollout_backend={config.rollout_backend!r} does not support FSDP: "
             "the weight push needs replicated parameters."
         )
-    if os.path.exists(model_source):
+    if config.backend.transport == "mpi" and os.path.exists(model_source):
         raise ValueError(
             f"GRPOTrainer: rollout_backend={config.rollout_backend!r} needs a HuggingFace Hub model id, "
             f"got local path {model_source!r}."
+        )
+    if config.backend.transport == "http" and getattr(device_config, "total_devices", lambda: 1)() != 1:
+        raise NotImplementedError(
+            f"GRPOTrainer: rollout_backend={config.rollout_backend!r} currently supports a single-device "
+            f"trainer mesh (got {device_config.total_devices()} devices); multi-device meshes are tracked in #70992."
+        )
+
+
+def _validate_dgen_worker_info(url: str, *, sender: Any, model_source: str, timeout_s: float) -> None:
+    """Best-effort startup check against ``GET {url}/get_server_info`` to catch table/model mismatches early."""
+    from .dgen.http_client import http_json
+
+    try:
+        info = http_json(f"{url.rstrip('/')}/get_server_info", method="GET", timeout_s=min(timeout_s, 10.0))
+    except RuntimeError as exc:
+        if any(code in str(exc) for code in ("HTTP 404", "HTTP 405", "HTTP 501")):
+            return
+        raise
+
+    if not isinstance(info, dict):
+        return
+    if "num_chunks" in info and info["num_chunks"] is not None:
+        if int(info["num_chunks"]) != sender.summary.num_chunks:
+            raise ValueError(
+                f"Rollout worker weight table mismatch at {url}: num_chunks={info['num_chunks']} "
+                f"!= sender num_chunks={sender.summary.num_chunks}."
+            )
+    if "total_bytes" in info and info["total_bytes"] is not None:
+        if int(info["total_bytes"]) != sender.summary.total_bytes:
+            raise ValueError(
+                f"Rollout worker weight table mismatch at {url}: total_bytes={info['total_bytes']} "
+                f"!= sender total_bytes={sender.summary.total_bytes}."
+            )
+    worker_model = info.get("model_path") or info.get("model")
+    if isinstance(worker_model, str) and worker_model and worker_model != model_source:
+        raise ValueError(
+            f"Rollout worker model mismatch at {url}: worker reports {worker_model!r}, trainer has {model_source!r}."
         )
 
 
@@ -1235,10 +1304,12 @@ class GRPOTrainer:
             )
             self._setup(dataset_func())
         else:
-            # Rank 1 is blocked waiting for the handshake, terminating processes on a failure before handshake.
-            with exit_on_error():
+            use_mpi = cfg.backend.transport == "mpi"
+            ctx_mgr = exit_on_error() if use_mpi else contextlib.nullcontext()
+            with ctx_mgr:
                 autograd_ctx = ttml.autograd.AutoContext.get_instance()
-                autograd_ctx.initialize_distributed_context(*sys.argv)
+                if use_mpi:
+                    autograd_ctx.initialize_distributed_context(*sys.argv)
                 self.model, self.tokenizer = setup_ttml_model(
                     transformer_config,
                     device_config,
@@ -1251,22 +1322,27 @@ class GRPOTrainer:
             try:
                 self._setup(dataset_func())
             except BaseException:
-                self._rollout_client.shutdown()
+                if hasattr(self._rollout_client, "shutdown"):
+                    self._rollout_client.shutdown()
+                elif hasattr(self._rollout_client, "close"):
+                    self._rollout_client.close()
                 raise
 
     def _build_rollout_client(self, mesh_device: Any) -> Any:
-        from .remote_rollout.async_rollout import AsyncRolloutClient
-        from .remote_rollout.mpi_rollout import MPIRolloutClient
-        from .remote_rollout.rollout_queue import RolloutQueue
-        from .remote_rollout.threaded_weight_bridge import ThreadedWeightBridge
-        from .remote_rollout.weight_bridge import TTT_RANK, HostWeightBridge
-
         cfg = self.config
         match cfg.rollout_backend:
             case "ttt_remote_sync":
+                from .remote_rollout.mpi_rollout import MPIRolloutClient
+                from .remote_rollout.weight_bridge import TTT_RANK, HostWeightBridge
+
                 bridge = HostWeightBridge.init_sender(mesh=mesh_device, peer_rank=TTT_RANK)
                 return MPIRolloutClient(peer_rank=TTT_RANK, bridge=bridge)
             case "ttt_remote_async":
+                from .remote_rollout.async_rollout import AsyncRolloutClient
+                from .remote_rollout.rollout_queue import RolloutQueue
+                from .remote_rollout.threaded_weight_bridge import ThreadedWeightBridge
+                from .remote_rollout.weight_bridge import TTT_RANK
+
                 return AsyncRolloutClient(
                     bridge=ThreadedWeightBridge.sender(peer_rank=TTT_RANK, mesh_device=mesh_device),
                     queue=RolloutQueue.consumer(
@@ -1275,6 +1351,41 @@ class GRPOTrainer:
                         num_generations=cfg.num_generations,
                     ),
                 )
+            case "dgen_sync":
+                from .dgen.dgen_rollout_batch_source import wait_for_worker_ready
+                from .dgen.kvm_weight_bridge import KvmWeightSender
+                from .grpo_ttml_model import weights_ref_hf_dict
+
+                dg = cfg.dgen_rollout
+                sender = KvmWeightSender(
+                    mesh_device=mesh_device,
+                    template_weights=weights_ref_hf_dict(self.model),
+                    kvm_url=dg.sender_kvm_url,
+                    host_name=dg.kvm_host_name,
+                    receiver_kvm_id=dg.receiver_kvm_id,
+                    mesh_id_override=dg.mesh_id,
+                    max_chunk_bytes=dg.max_chunk_bytes,
+                    pb_path=dg.train_pb_path,
+                )
+                try:
+                    if dg.manifest_path:
+                        os.makedirs(os.path.dirname(os.path.abspath(dg.manifest_path)), exist_ok=True)
+                        with open(dg.manifest_path, "w", encoding="utf-8") as mf:
+                            json.dump(sender.manifest, mf)
+                    sender.wait_ready(timeout_s=dg.ready_timeout_s)
+                    wait_for_worker_ready(dg.worker_url, timeout_s=dg.ready_timeout_s)
+                    if dg.control_url and dg.control_url != dg.worker_url:
+                        wait_for_worker_ready(dg.control_url, timeout_s=dg.ready_timeout_s)
+                    _validate_dgen_worker_info(
+                        dg.control_url or dg.worker_url,
+                        sender=sender,
+                        model_source=self.model_source,
+                        timeout_s=dg.ready_timeout_s,
+                    )
+                except BaseException:
+                    sender.close()
+                    raise
+                return sender
         raise ValueError(f"unsupported rollout_backend {cfg.rollout_backend!r}")
 
     def _init_remote_rollout(self, device_config: Any, dataset_func: Callable[[], Any]) -> None:

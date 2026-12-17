@@ -89,7 +89,7 @@ def init_distributed_training(config: "GRPOConfig", device_config: Any) -> None:
 
     Cross-rank traffic goes over MPI, so fabric is only enabled on a rank whose own mesh has more than one device.
     """
-    if config.backend.in_process:
+    if config.backend.transport != "mpi":
         world = int(ttnn.distributed_context_get_size()) if ttnn.distributed_context_is_initialized() else 1
         if world != 1:
             raise ValueError(
@@ -112,7 +112,7 @@ def init_distributed_training(config: "GRPOConfig", device_config: Any) -> None:
 
 
 def is_rollout_rank(config: "GRPOConfig") -> bool:
-    return not config.backend.in_process and int(ttnn.distributed_context_get_rank()) == TTT_RANK
+    return config.backend.transport == "mpi" and int(ttnn.distributed_context_get_rank()) == TTT_RANK
 
 
 @contextlib.contextmanager
