@@ -83,7 +83,7 @@ AutomatmulCollectiveWeight automatmul_prepare_ag_swiglu_weight(
 AutomatmulCollectiveWeight automatmul_prepare_rs_weight(
     tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
     const std::string& fidelity, std::optional<uint32_t> cluster_axis = std::nullopt);
-// GCL2 (DESIGN.md 2.48): a ttnn weight read in place (its natural K order): the layout only; each call passes the
+// GCL2 (DESIGN.md 2.50): a ttnn weight read in place (its natural K order): the layout only; each call passes the
 // tensor as w_tensor
 AutomatmulCollectiveWeight automatmul_wrap_ag_weight(
     const Tensor& w, const std::string& fidelity, uint32_t kbw = 0, std::optional<uint32_t> cluster_axis = std::nullopt,

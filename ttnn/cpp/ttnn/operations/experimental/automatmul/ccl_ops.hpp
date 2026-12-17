@@ -40,7 +40,7 @@ struct CollectiveWeight {
     uint32_t Nb = 0;                     // "rs": the output block width per die
     uint32_t axis = 1;                   // GCL: the mesh axis the collective runs on (its groups: ring_of)
     bool force_line = false;             // GCL: prepared under the debug hook CCL_LINE=1 (line schedule on a ring)
-    // GCL2 (DESIGN.md 2.48): a ttnn weight read in place in its natural K order (wrap_ag_weight / wrap_rs_weight), not
+    // GCL2 (DESIGN.md 2.50): a ttnn weight read in place in its natural K order (wrap_ag_weight / wrap_rs_weight), not
     // a prepared one. W is then the caller's tensor of the current call only (bound by the call, never kept)
     bool natural = false;
     std::map<std::string, std::shared_ptr<CclCall>> calls;
@@ -64,7 +64,7 @@ CollectiveWeightPtr prepare_rs_weight(
     uint32_t N, tt::tt_metal::DataType dtype, ttnn::experimental::prim::automatmul::Fidelity fid,
     std::optional<uint32_t> axis = std::nullopt);
 
-// GCL2 (DESIGN.md 2.48): a ttnn weight read in place, as tt-metal's fused ops take it: per die [K, N'] (AG: K the
+// GCL2 (DESIGN.md 2.50): a ttnn weight read in place, as tt-metal's fused ops take it: per die [K, N'] (AG: K the
 // gathered width, N' the die's columns; swiglu: N' = 2 n in gate / up tile pairs, tt-metal's fuse_swiglu layout) or
 // [K_r, N] (RS: the row-parallel shard), bf16 / bf8_b / bf4_b / fp32 TILE, DRAM interleaved or DRAM WIDTH_SHARDED
 // (wrap_weight's layouts). The weight object holds the layout only; each call passes the tensor (w_tensor).

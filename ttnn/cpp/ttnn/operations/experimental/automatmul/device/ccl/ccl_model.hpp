@@ -57,7 +57,7 @@ inline constexpr double WR_DOOR_CYC = 45.8;  // _mode1d.WR_DOOR_CYC (a DRAM door
 inline constexpr std::array<uint32_t, 3> XRD_CBS{24, 25, 26};
 inline constexpr uint32_t XRD_NSP = 24, XRD_DEPTH = 8, XRD_NSO = 8;
 inline constexpr uint32_t L1_CB_BUDGET_2D = 1400 * 1024;
-// GCL2 (DESIGN.md 2.48): the CB room of the device a collective is planned for (ccl_ops sets it from the allocator,
+// GCL2 (DESIGN.md 2.50): the CB room of the device a collective is planned for (ccl_ops sets it from the allocator,
 // as native_matmul's cb_room: the L1 below the lowest occupied address, e.g. the argument-table store), less the 2D
 // writers' fence CB (FENCE_CB, 128 B on every core, added by program_2d). The fused programs' CB budget (plan_2d, the
 // RS stash) is min(L1_CB_BUDGET_2D, this); unset (offline): L1_CB_BUDGET_2D, as before

@@ -1062,7 +1062,7 @@ def prepare_rs_weight(mesh, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi
                                               _fid_name(math_fidelity), cluster_axis=axis)
 
 
-# GCL2 (DESIGN.md 2.48): a ttnn weight read in place by the collectives (its natural K order; no torch-side
+# GCL2 (DESIGN.md 2.50): a ttnn weight read in place by the collectives (its natural K order; no torch-side
 # preparation): the wrapped layout per (tensor spec, fidelity, kind, axis, kbw, swiglu), as _RAW for matmul. The object
 # keeps no tensor: each call passes it (w_tensor).
 _CCL_RAW = collections.OrderedDict()

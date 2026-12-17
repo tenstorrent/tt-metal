@@ -9575,7 +9575,7 @@ tt-metal's fp32-accurate SFPU code (the ACT_FAST=0 form: `hw::act_variant(key, o
   automatmul vs ttnn.linear with the same config on the same tensors (bf16 ulps against the fp64 golden), and each
   output bit-identical to its reference program (ACT_FAST=0, or the default call).
 - packer_l1_acc and dst_full_sync_en stay accepted and ignored (coordinator's decision pending).
-### 2.48 The fused collectives take what tt-metal's fused ops take (GCL2, 2026-12-17)
+### 2.50 The fused collectives take what tt-metal's fused ops take (GCL2, 2026-12-17)
 
 User decision (2026-12-17): the fused collectives must match tt-metal's support. Before: bf16 TILE x [1, 1, S, K'] only,
 torch-prepared weights only, automatmul's own signatures, no output dtype / memory_config / bias / persistent output.
@@ -9661,7 +9661,7 @@ harness's define summary). Non-collective model sources unchanged: the 830-run p
 On 32a1696fff9 against 491ebfadc3f (pharn, 830 runs, `scratchpad/gcl2/tools/krn/out_p/p830_*`): 0 of 830 picks
 change, every price identical (2D 380, BANDS 315, native 50, 1D 85: new / old 1.0000); the files differ only in the
 planning-time stamp.
-After merging tcheda/automatmul 5b6359f783e (CLK: DESIGN 2.47 is CLK's; this section renumbered 2.48) as
+After merging tcheda/automatmul 5b6359f783e (CLK: DESIGN 2.47 is CLK's; this section renumbered 2.50) as
 d240541f147: 830 runs against 5b6359f783e, 0 pick changes, every price identical; the 33 collective audit cases' programs
 identical to 32a1696fff9's (doors under both tables, 0 lock exposures with the EDM writes, fence check clean).
 Fresh-clone sandbox build of 289d1638572 (gcl2_build.sh: clang-20 Release, -Werror, 1480 / 1480 steps): 0 warnings in
@@ -11791,7 +11791,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   price (matmul-bound at the floor clock: X5-2's sustained-clock gap); the split RS ran 0.84-0.95 under before the
   Galaxy RS table (now +27 us at q_down 1024, not re-measured). The stamped AICLK of a whole CCL call averages the
   matmul's floor with the collective's low-power tail (1.0-1.35 GHz), so it is not the matmul's clock.
-- **GCL-6: 2D fabric configs (GCL2, 2026-12-17: served by composition, §2.48: tt-metal's collectives around
+- **GCL-6: 2D fabric configs (GCL2, 2026-12-17: served by composition, §2.50: tt-metal's collectives around
   automatmul's matmul; the fused kernels stay 1D).** The kernels use the 1D fabric API (LowLatency packet headers, 1-hop unicasts and 1D
   multicasts), so a mesh opened under FABRIC_2D / 2D_TORUS_* (main's Qwen3-32B Galaxy tests, ttt_compat) cannot run
   them; such a model uses tt-metal's collectives around automatmul.matmul. Porting needs the 2D header

@@ -656,7 +656,7 @@ std::vector<CclLaunch> build_fused_ag(
     const uint32_t L = env.ring.L;
     std::vector<CclLaunch> out;
     TT_FATAL(!io.nat || ilv == 2, "automatmul CCL: the natural G layout runs the full interleave");
-    // GCL2 (DESIGN.md 2.48): a natural-K weight (read in place): the in0 sender maps this die's ring K order onto the
+    // GCL2 (DESIGN.md 2.50): a natural-K weight (read in place): the in0 sender maps this die's ring K order onto the
     // natural G (XAG_NAT, XAG_ORD), the in1 senders read the natural weight rows of each ring-order K block (AMM_KMAP)
     auto nat_defines = [&](KernelDescriptor& in0, Kernels& ks, uint32_t r) {
         const auto ord = ring_order(env.ring, r);

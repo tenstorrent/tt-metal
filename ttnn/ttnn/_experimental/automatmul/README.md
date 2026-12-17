@@ -305,7 +305,7 @@ Not logged (still silent):
 ## Fused collectives (all-gather + matmul, matmul + reduce-scatter)
 
 Two collectives with the matmul fused in, on one axis of a mesh (QB2's (1, 4) ring; a Galaxy's 8 x 4 mesh on either
-axis, ring or line as the fabric connects each group). GCL2 (2026-12-17, DESIGN.md §2.48): they take what tt-metal's
+axis, ring or line as the fabric connects each group). GCL2 (2026-12-17, DESIGN.md §2.50): they take what tt-metal's
 fused ops take, under tt-metal's own signatures, so a model swaps the call:
 
 ```python
@@ -960,6 +960,6 @@ has 12 x 10 = 120 workers (p300c 11 x 10); the planner uses the grid the device 
   where the fabric connects its ends (FABRIC_1D_RING on a torus-cabled Galaxy) or as a line (FABRIC_1D); the kernels
   use the 1D fabric, so open the mesh with FABRIC_1D or FABRIC_1D_RING (under a 2D config: tt-metal's collectives
   around automatmul's matmul). `_ccl.topology(mesh, axis)` says which. On a line the reduce-scatter runs the split
-  path (automatmul + tt-metal's reduce-scatter). DESIGN.md §2.23, §2.48 ("Fused collectives" above).
+  path (automatmul + tt-metal's reduce-scatter). DESIGN.md §2.23, §2.50 ("Fused collectives" above).
 * **Versus tt-metal main** (the strongest tt config per point, same chip, DESIGN.md §0.1; 35 shape-precisions x 10 M,
   exabox 75 W chips: geomean automatmul / tt 0.857 over 643 pairs, 13 tt wins with their mechanisms): see DESIGN.md §2.21.

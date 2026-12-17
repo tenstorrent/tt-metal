@@ -141,7 +141,7 @@ constexpr uint32_t DSTB[] = {BLK_OUT, BLK_FWD_DST};
 constexpr uint32_t SRCB[] = {0xff, BLK_FWD_SRC};
 #endif
 #ifdef XAG_NAT
-// GCL2 (DESIGN.md 2.48): G in natural K order (slice s at columns [s Ktl, (s + 1) Ktl) of every row, the same pages on
+// GCL2 (DESIGN.md 2.50): G in natural K order (slice s at columns [s Ktl, (s + 1) Ktl) of every row, the same pages on
 // every die), for a weight read in place in its natural K order (the matmul's in0 / in1 readers map the ring K order
 // onto it). Segment k of a worker's sequence carries one slice: the forward worker (DIR 0) its own slice, then the
 // slices its upstream neighbours sent (rank - k); the backward worker rank + k. Source (this die's G) and destination

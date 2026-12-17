@@ -356,7 +356,7 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
     }
     kw.rem = a.rem;
     kw.amm_only = true;
-    // GCL2 (DESIGN.md 2.48): the call's activation dtype, fused bias, Dst format and an in-place weight, as
+    // GCL2 (DESIGN.md 2.50): the call's activation dtype, fused bias, Dst format and an in-place weight, as
     // Planner::plan2d_kw sets them; for a prepared bf16 call every value is the CandKw default (prices unchanged)
     kw.atb = hw::dt_tile_bytes(epi.idt, 32);
     kw.bias = epi.bias && !hw::is_pair(epi.act);
@@ -374,7 +374,7 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
     }
     std::optional<Plan2D> best;
     const std::string dt = cost::dtype_name(w), fid = cost::fid_name(w.fidelity);
-    // GCL2 (FAB's open item, DESIGN.md 2.48): a collective always runs with fabric enabled, and its 2D programs' NoC1
+    // GCL2 (FAB's open item, DESIGN.md 2.50): a collective always runs with fabric enabled, and its 2D programs' NoC1
     // in0 reads are split to <= 1 KiB (xfu_in0_sender's amm_dram_read; program_2d's AMM_RD1 on mm2d_in0_sender): price
     // them under the fabric bit, as cost2d prices the split reads of any program built under it
     const FabricScope fab_scope(true);

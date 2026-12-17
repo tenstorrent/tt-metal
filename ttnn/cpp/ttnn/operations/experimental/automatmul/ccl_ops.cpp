@@ -92,7 +92,7 @@ std::optional<int> eth_dir(const M& mesh, const F& src, const F& dst) {
     return out;
 }
 
-// GCL2 (DESIGN.md 2.48, GCL-6): a 2D fabric config (FABRIC_2D, the 2D tori). The fused kernels use the 1D fabric API
+// GCL2 (DESIGN.md 2.50, GCL-6): a 2D fabric config (FABRIC_2D, the 2D tori). The fused kernels use the 1D fabric API
 // (LowLatency 1D headers, 1-hop unicasts), so under a 2D config the collectives run the split paths with tt-metal's own
 // collectives (ttnn::all_gather, reduce_scatter_minimal_async: they take any fabric config) and automatmul's matmul
 template <typename M>
@@ -485,7 +485,7 @@ std::string call_key(const std::string& kind, uint32_t S, const std::optional<st
     return key_of(kind, S, act) + ":" + path.value_or("") + ":" + x_sig(x) + ":" + prim::debug::key() + pk;
 }
 
-// GCL2 (DESIGN.md 2.48): x [..., S, K'] per die, bf16 / bf8_b / bf4_b / fp32 in TILE 32x32, S a multiple of 32: the
+// GCL2 (DESIGN.md 2.50): x [..., S, K'] per die, bf16 / bf8_b / bf4_b / fp32 in TILE 32x32, S a multiple of 32: the
 // leading dims fold into M as a zero-copy [1, 1, M, K'] view (each batch whole tile rows), the output unfolds back.
 // User-input refusals are ValueError (std::invalid_argument).
 struct XFold {
@@ -541,7 +541,7 @@ Tensor unfold(const Tensor& y, const XFold& f) {
     return ttnn::experimental::view(y, ttnn::Shape(d));
 }
 
-// GCL2 (DESIGN.md 2.48): the CB room of the mesh's L1 for a collective's fused programs (as native_matmul's cb_room;
+// GCL2 (DESIGN.md 2.50): the CB room of the mesh's L1 for a collective's fused programs (as native_matmul's cb_room;
 // out_pb: an L1 output about to be allocated, its bytes per bank); nullopt: the full budget
 std::optional<uint32_t> ccl_room(MeshDevice* mesh, uint32_t out_pb = 0) {
     return cost::call_cb_room(cost::cb_room_from_allocator(mesh, out_pb));
@@ -1006,7 +1006,7 @@ Tensor all_gather_matmul(
     }
     // fp32 x: two fp32 tiles (8 KiB) exceed the fabric's 4352 B packet payload of the gather's 2-tile packets; a 2D
     // fabric config (GCL-6): the gather kernels use the 1D fabric API. Both: tt-metal's all_gather (natural K order),
-    // then automatmul's matmul (DESIGN.md 2.48)
+    // then automatmul's matmul (DESIGN.md 2.50)
     const bool x32 = idt == prim::Dt::FP32 || ring.geo.L == 0;
     if (x32 && !w.natural) {
         throw std::invalid_argument(std::string("automatmul: ") +
@@ -1203,7 +1203,7 @@ Tensor matmul_reduce_scatter(
     }
     const auto place = out_place(o);
     const auto user_out = out_view(o, S, w.Nb, odt_t);
-    // GCL2 (DESIGN.md 2.48): the fused RS programs serve X8's call (bf16 x and output, DRAM interleaved, a prepared
+    // GCL2 (DESIGN.md 2.50): the fused RS programs serve X8's call (bf16 x and output, DRAM interleaved, a prepared
     // weight, no bias); any other option runs the split path (automatmul's matmul with the option, tt-metal's RS)
     const bool plain = x.dtype() == DataType::BFLOAT16 && odt_t == DataType::BFLOAT16 && !o.bias && !w.natural &&
                        !o.memory_config.has_value() && ring.geo.L > 0;  // GCL2: L 0 = a 2D fabric config (GCL-6)

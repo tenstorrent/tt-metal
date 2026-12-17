@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""GCL2 (DESIGN.md 2.48): the fused collectives' I/O as tt-metal's fused ops take it, on QB2's (1, 4) ring (FABRIC_1D)
+"""GCL2 (DESIGN.md 2.50): the fused collectives' I/O as tt-metal's fused ops take it, on QB2's (1, 4) ring (FABRIC_1D)
 and a Galaxy's 8 x 4 mesh (either axis; FABRIC_1D_RING rings, FABRIC_1D lines):
 
 - ttnn weights read in place (natural K order; no torch-side preparation): bf16 / bf8_b / bf4_b / fp32, DRAM
