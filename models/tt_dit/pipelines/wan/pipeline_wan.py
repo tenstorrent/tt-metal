@@ -587,10 +587,10 @@ class WanPipeline(PipelineAPIMixin):
             for n in padded_lengths
         }
 
-        if run_warmup:
-            self._warmup()
         if config.quant_config is not None:
             set_quant_config(self, config.quant_config)
+        if run_warmup:
+            self._warmup()
 
     @property
     def resolutions(self) -> tuple[tuple[int, int], ...]:
