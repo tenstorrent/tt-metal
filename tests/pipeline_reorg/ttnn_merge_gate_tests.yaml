@@ -130,6 +130,7 @@
     tests/ttnn/unit_tests/operations/eltwise/test_unary_category5_bfloat16.py
     tests/ttnn/unit_tests/operations/eltwise/test_unary_category6_bfloat16.py
     -k "(subtile or where_bcast or program_cache_different_broadcast_shapes
+    or test_addcmul_column_cache_hit_changes_work_split
     or test_where_tss or test_where_tst or test_where_tts
     or (test_div_output_dtype and not sub_core_grids)
     or test_div_int32_float_scalar_promotion_fast_mode
