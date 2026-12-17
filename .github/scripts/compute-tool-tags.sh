@@ -67,15 +67,31 @@ DOCKERFILE_FRONTEND_HASH=$({
 # Generate canonical tags: ghcr.io/<repo>/tt-metalium/tools/<tool>:<version>-<hash>
 BASE="ghcr.io/${REPO}/tt-metalium/tools"
 
-# The `# syntax=` lines name the frontend tag literally (BuildKit reads them
-# before any ARG), so they must be edited whenever the tag above changes.
-# Fail here rather than parse Dockerfiles with a stale or unpublished frontend.
-FRONTEND_TAG="ghcr.io/tenstorrent/tt-metal/tt-metalium/tools/dockerfile-frontend:${DOCKERFILE_FRONTEND_VERSION}-${DOCKERFILE_FRONTEND_HASH}"
+# The `# syntax=` lines pin the frontend literally (BuildKit reads them before
+# any ARG), so they must be edited whenever the tag above changes. Line 1 is
+# `<repo>:<version>@sha256:<digest of FRONTEND_TAG>`: TorrentCI accepts only a
+# plain `1.x` tag or a digest there, not the `-<hash>` suffix. Line 2 names
+# FRONTEND_TAG, so editing the stage without re-pinning fails here. Fail rather
+# than parse Dockerfiles with a stale or unpublished frontend.
+FRONTEND_REPO="ghcr.io/tenstorrent/tt-metal/tt-metalium/tools/dockerfile-frontend"
+FRONTEND_TAG="${FRONTEND_REPO}:${DOCKERFILE_FRONTEND_VERSION}-${DOCKERFILE_FRONTEND_HASH}"
+FRONTEND_PIN=""
 for dockerfile in dockerfile/Dockerfile dockerfile/Dockerfile.manylinux dockerfile/Dockerfile.disaggregated-prefill-worker; do
-    if [ "$(head -1 "$dockerfile")" != "# syntax=${FRONTEND_TAG}" ]; then
-        echo "::error file=${dockerfile},line=1::expected '# syntax=${FRONTEND_TAG}' (from dockerfile/Dockerfile.tools' dockerfile-frontend stage)" >&2
+    line1=$(sed -n 1p "$dockerfile")
+    line2=$(sed -n 2p "$dockerfile")
+    if ! [[ "$line1" =~ ^"# syntax=${FRONTEND_REPO}:${DOCKERFILE_FRONTEND_VERSION}@sha256:"[0-9a-f]{64}$ ]]; then
+        echo "::error file=${dockerfile},line=1::expected '# syntax=${FRONTEND_REPO}:${DOCKERFILE_FRONTEND_VERSION}@sha256:<digest of ${FRONTEND_TAG}>'" >&2
         exit 1
     fi
+    if [ "$line2" != "# (pins ${FRONTEND_TAG})" ]; then
+        echo "::error file=${dockerfile},line=2::expected '# (pins ${FRONTEND_TAG})' (from dockerfile/Dockerfile.tools' dockerfile-frontend stage); re-pin line 1 to its digest" >&2
+        exit 1
+    fi
+    if [ -n "$FRONTEND_PIN" ] && [ "$line1" != "$FRONTEND_PIN" ]; then
+        echo "::error file=${dockerfile},line=1::pins a different frontend digest than dockerfile/Dockerfile" >&2
+        exit 1
+    fi
+    FRONTEND_PIN="$line1"
 done
 
 jq -n \
