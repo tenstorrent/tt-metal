@@ -35,7 +35,7 @@ from loguru import logger
 
 import ttnn
 
-from ...models.transformers.magi2.layers_magi2 import MeshLayout, text_slots
+from ...models.transformers.magi2.layers_magi2 import TEXT_BUCKETS, MeshLayout, text_slots
 from ...models.transformers.magi2.ops_magi2 import release_pool
 from ...models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer, PreviewSequencePair
 from ...models.vae.vae_turbo_magi2 import TurboVAEDDecoder
@@ -258,9 +258,11 @@ class Magi2Pipeline:
             loads.append((self.refiner, self.load_refiner))
         if images:
             loads.append((self.image_encoder, self.load_image_encoder))
-        for model, load in loads:
-            if model is None:
-                load()
+        fresh = [load for model, load in loads if model is None]
+        for load in fresh:
+            load()
+        if self.warm_up and self.load_refiner in fresh:
+            self.warm_refiner()
 
     def _tokenizer(self):
         if self._tok is None:
@@ -468,13 +470,35 @@ class Magi2Pipeline:
         rc = self.refiner_config
         return 2 * preview_t - 1, rc.height // rc.vae_stride[1], rc.width // rc.vae_stride[2]
 
-    def refine(self, latent: torch.Tensor, text: torch.Tensor, null_text: torch.Tensor, *, seed: int) -> torch.Tensor:
+    def warm_refiner(self) -> None:
+        """One refiner step per text-row bucket a prompt can take (`text_slots` up to `text_max_length`) against the
+        negative prompt: every refiner program a request can need, built at load (`refiner_warmup_s`). The buckets
+        are those the refiner reserves rows for anyway; a step's cost grows with the reserved text blocks (about
+        0.03 s per block per CFG step), so pinning every prompt to the largest bucket of its K-chunk regime would cost
+        more per request than these builds cost once."""
+        c = self.config
+        timings, run_info = dict(self.timings), dict(self.run_info)
+        t0 = time.time()
+        if self.null_text is None:
+            (self.null_text,) = self.encode_prompts([NEGATIVE_PROMPT])
+        (t_len, h, w), _ = self.latent_shape(c.seconds, c.width, c.height)
+        latent = torch.zeros(1, c.z_dim, t_len, h, w)
+        buckets = [b for b in TEXT_BUCKETS if b <= text_slots(c.text_max_length)]
+        for rows in buckets:
+            self.refine(latent, torch.zeros(rows, self.null_text.shape[-1], dtype=torch.bfloat16), self.null_text,
+                        seed=0, steps=1)  # fmt: skip
+        self.timings, self.run_info = timings, run_info
+        self.timings["refiner_warmup_s"] = time.time() - t0
+        logger.info(f"refiner warm-up: text buckets {buckets} in {self.timings['refiner_warmup_s']:.0f} s")
+
+    def refine(self, latent: torch.Tensor, text: torch.Tensor, null_text: torch.Tensor, *, seed: int,
+               steps: int | None = None) -> torch.Tensor:  # fmt: skip
         """`Magi2InferenceEngine.evaluate_magi2_refiner_with_latent` with the shipped config: the preview latent
         (1, 48, T, h, w) upsampled trilinearly (align_corners) to (2T - 1, 68, 120), noised to the ZeroSNR level at
-        index 220, then 5 UniPC steps (shift 5), each a conditional and an unconditional forward with CFG 2. Returns
-        the refined latent (1, 48, 2T - 1, 68, 120), fp32 on host."""
+        index 220, then 5 UniPC steps (shift 5; `steps` overrides), each a conditional and an unconditional forward
+        with CFG 2. Returns the refined latent (1, 48, 2T - 1, 68, 120), fp32 on host."""
         rc, model = self.refiner_config, self.refiner
-        steps = rc.num_inference_steps
+        steps = rc.num_inference_steps if steps is None else steps
         thw = self.refiner_latent_shape(latent.shape[2])
         x = torch.nn.functional.interpolate(latent.float(), size=thw, mode="trilinear", align_corners=True)
         gen = torch.Generator().manual_seed(seed + 1)
