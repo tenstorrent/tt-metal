@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// automatmul GCB (DESIGN.md 2.50): a matmul whose weight arrives through tt-metal's global circular buffer, fed by
+// automatmul GCB (DESIGN.md 2.54): a matmul whose weight arrives through tt-metal's global circular buffer, fed by
 // tt-metal's DRAM prefetcher (ttnn.dram_prefetcher on its own sub-device). The call semantics are tt-metal's gather_in0
 // matmul with a global_cb: ring core i (the i-th core of the activation's shard grid, row-major) holds activation shard
 // i (K block i, [MR][KB] tiles) and computes output shard i from the weight slice the prefetcher delivers into its GCB
@@ -44,7 +44,7 @@ struct GcbShape {
     Epilogue epi;
 };
 
-// The plan and its price (closed form; DESIGN.md 2.50 "Price").
+// The plan and its price (closed form; DESIGN.md 2.54 "Price").
 struct GcbPlan {
     uint32_t spill = 0, sbh = 1, sbw = 1, kcb = 1, ahead = 1;
     // price terms, us at the price clock: the gather (all shards landed), compute (every block's tile pairs + per-block

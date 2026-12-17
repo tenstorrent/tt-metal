@@ -59,16 +59,21 @@ def test_mlp_out(device, shape, M, out, plan):
 
 
 def test_mlp_input_checked(device):
-    """FIX-7 (2026-11-27): the fused program read x without automatmul.matmul's checks: a K mismatch or a non-bf16 input
-    is refused before either path runs."""
+    """FIX-7 (2026-11-27): the fused program read x without automatmul.matmul's checks: a K mismatch is refused before
+    either path runs. USE2 (DESIGN.md 2.51): mlp's input goes through matmul's checks and conversions, so a bf8 input
+    (native to matmul) now runs the split pair, on either plan, and matches the bf16 result."""
     K, n, dgu, ddn, fid = SHAPES["small"]
     torch.manual_seed(0)
     Wg, Wu, Wd = torch.randn(K, n) / math.sqrt(K), torch.randn(K, n) / math.sqrt(K), torch.randn(n, K) / math.sqrt(n)
     wm = amm.prepare_mlp(device, Wg, Wu, Wd, dtype=DT[dgu], down_dtype=DT[ddn], math_fidelity=fid)
     short = ttnn.from_torch(torch.randn(1, 1, 32, K - 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     bf8 = ttnn.from_torch(torch.randn(1, 1, 32, K), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    ref = None
     for plan in ("fused", "split"):
         with pytest.raises(ValueError, match="does not match"):
             amm.mlp(short, wm, plan=plan)
-        with pytest.raises(ValueError, match="bfloat16"):
-            amm.mlp(bf8, wm, plan=plan)
+        y = ttnn.to_torch(amm.mlp(bf8, wm, plan=plan)).float()
+        assert wm.last_info["mode"] == "MLP_SPLIT"
+        if ref is None:
+            ref = y
+        assert pcc(y, ref) >= 0.9999

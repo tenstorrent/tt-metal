@@ -28,7 +28,7 @@
 // AMM_WSLOT (host define, VOC 2026-11-26; wstream.cpp): a weight ring of slots of AMM_WSLOT tiles for both strip widths
 // (no common LCM ring); the block (KB x W tiles, row stride W) fills the front of its slot, so waits / pops / window
 // offsets count slots. Not used by a resident strip.
-// AMM_KV (host define, GCB 2026-12-17, DESIGN.md 2.50): only the first AMM_KV K tiles are real; block b multiplies its
+// AMM_KV (host define, GCB 2026-12-17, DESIGN.md 2.54): only the first AMM_KV K tiles are real; block b multiplies its
 // first min(KB, max(0, AMM_KV - b KB)) K tiles (the global CB's padded K rows hold whatever the prefetcher read past the
 // weight's shard, as tt-metal's gathered program skips them by its unpadded in0 shard widths); a block with none is
 // still waited for and popped. Without it every block is KB deep (the other programs: unchanged).

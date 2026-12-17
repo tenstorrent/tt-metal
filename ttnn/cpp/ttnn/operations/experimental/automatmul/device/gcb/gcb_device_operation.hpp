@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// automatmul GCB device operation (DESIGN.md 2.50): one program per call signature (the plan's fields, the io specs and
+// automatmul GCB device operation (DESIGN.md 2.54): one program per call signature (the plan's fields, the io specs and
 // the global CB's identity in the key); a cache hit patches the activation address and the output CB's address.
 
 #pragma once

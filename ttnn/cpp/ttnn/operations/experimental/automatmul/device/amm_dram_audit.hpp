@@ -515,7 +515,7 @@ inline void k_xrd_out(const KCtx& c, const std::string& where) {  // xrd_wr.cpp 
 
 // Kernels with no DRAM access (their sources call no bank-id, accessor or address-generator API on DRAM)
 inline const std::set<std::string>& no_dram() {
-    // GCB (DESIGN.md 2.50): gcb_in0.cpp reads the activation from the ring cores' L1, gcb_in1.cpp acks the prefetcher's
+    // GCB (DESIGN.md 2.54): gcb_in0.cpp reads the activation from the ring cores' L1, gcb_in1.cpp acks the prefetcher's
     // global CB pages to its senders' L1: neither touches DRAM
     static const std::set<std::string> s{"tt_mm2d_in0_receiver.cpp", "compute.cpp", "mm2d_compute.cpp",
                                          "mlp_compute.cpp", "in0d_mc.cpp", "gcb_in0.cpp", "gcb_in1.cpp"};

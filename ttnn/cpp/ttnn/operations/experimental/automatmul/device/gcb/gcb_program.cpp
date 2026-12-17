@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// automatmul GCB: plan, price and program (gcb_program.hpp; DESIGN.md 2.50).
+// automatmul GCB: plan, price and program (gcb_program.hpp; DESIGN.md 2.54).
 
 #include "gcb_program.hpp"
 
@@ -82,7 +82,7 @@ GcbPlan plan_gcb(const GcbShape& s) {
     // from the remote read pointer, which moves only on an ack)
     p.ahead = std::min<uint32_t>(std::max<uint32_t>(1u, p.kcb - 1), s.gcb_pages - 1);
 
-    // ---- price (DESIGN.md 2.50 "Price"), cycles at the price clock (the pinned clock, else F_MAX) ----
+    // ---- price (DESIGN.md 2.54 "Price"), cycles at the price clock (the pinned clock, else F_MAX) ----
     const double f = clk::price_clock();
     p.f_ghz = f;
     const double shard_b = double(s.MR) * s.KB * s.a_tb;
@@ -185,7 +185,7 @@ ProgramDescriptor build_gcb_program(const GcbShape& s, const GcbPlan& p, const G
         pd.cbs.push_back(std::move(d));
     }
 
-    // race-test hooks (DESIGN.md 2.50 "Race"): GCB_SWAP=1 puts the gather on NoC0 and the GCB consumer on NoC1 (each
+    // race-test hooks (DESIGN.md 2.54 "Race"): GCB_SWAP=1 puts the gather on NoC0 and the GCB consumer on NoC1 (each
     // RISC still on its own NoC); GCB_PLANT=1 plants the race the handshake prevents: every GCB page acked as soon as it
     // is staged, before compute has read it (the prefetcher may overwrite it mid-read: the race test must see it)
     const bool swap = debug::get("GCB_SWAP") == std::optional<std::string>("1");

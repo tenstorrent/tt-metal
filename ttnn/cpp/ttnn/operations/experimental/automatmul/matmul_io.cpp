@@ -195,8 +195,14 @@ std::shared_ptr<const prim::WeightLayout> sub_view(const std::shared_ptr<const p
             v->co[{x, y}] = base->co.at({x + x0, y + y0});
         }
     }
-    if (base->phys_x.size() >= size_t(x1 + 1)) {  // HRV: the rectangle's physical columns
+    if (base->phys_x.size() >= size_t(x1 + 1)) {  // HRV2: the rectangle's columns of the column model
         v->phys_x.assign(base->phys_x.begin() + x0, base->phys_x.begin() + x1 + 1);
+    }
+    v->die_phys_x.clear();  // HRV2: and of every die (the broadcast guard's)
+    for (const auto& px : base->die_phys_x) {
+        if (px.size() >= size_t(x1 + 1)) {
+            v->die_phys_x.emplace_back(px.begin() + x0, px.begin() + x1 + 1);
+        }
     }
     v->readers.clear();  // (bank anchors: BANDS / ROWS only, not planned on a sub-device)
     for (const auto& r : base->readers) {
@@ -238,6 +244,18 @@ Tensor io_impl(
     };
     if (!a_in.is_allocated() || a_in.storage_type() != StorageType::DEVICE) {
         refuse("the input must be a tensor allocated on the device");
+    }
+    // USE2 (DESIGN.md 2.51): operands on another device are user input (the device operation's TT_FATAL before)
+    if (w.storage_type() == StorageType::DEVICE && a_in.device() != w.device()) {
+        refuse("the input and the weight are on different devices");
+    }
+    if (output.has_value() && (!output->is_allocated() || output->storage_type() != StorageType::DEVICE ||
+                               output->device() != a_in.device())) {
+        refuse("output_tensor must be allocated on the input's device");
+    }
+    if (bias.has_value() && (!bias->is_allocated() || bias->storage_type() != StorageType::DEVICE ||
+                             bias->device() != a_in.device())) {
+        refuse("bias must be a tensor allocated on the input's device");
     }
     if (a_in.logical_shape().rank() < 2) {
         refuse("input must be [..., M, K] (rank >= 2), got rank " + std::to_string(a_in.logical_shape().rank()));

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
-// automatmul GCB (DESIGN.md 2.50): the activation gather of the global-circular-buffer (DRAM prefetcher) program.
+// automatmul GCB (DESIGN.md 2.54): the activation gather of the global-circular-buffer (DRAM prefetcher) program.
 // The activation is L1 width-sharded on the R ring cores (shard k = K block k, [MR][KB] tiles row-major); every ring core
 // needs all of it. Each core reads the R shards straight out of the owners' L1 (no relay, no semaphore: the shards are
 // this op's input, written before it starts and freed after every core of it has finished) into its resident in0 CB in

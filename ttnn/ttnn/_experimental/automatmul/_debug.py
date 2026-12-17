@@ -79,15 +79,26 @@ ones this package applies (the ops' arguments):
   2D_OWL1=1           C++: an L1-sharded 2D output's writes priced on their routes (the busiest write link / ejection
                       port to the shard cores, the in-place column permutation included; DESIGN.md 2.45 PRVB2; held
                       off until its pick moves are measured)
+  2D_SHN=1            C++: 2D subblocks taller than one row at pcn > 1 (sh x sw <= 4; sw < sh runs matmul_block, the
+                      weight tile reused down the rows) added to the candidates (DESIGN.md 2.46 W32; experiment)
+  2D_RAPCM=0          C++: the 2D read-ahead in1 sender (strips) a candidate only at pcm <= 2, as before W32 (DESIGN.md
+                      2.46; A / B only)
+  2D_I1CONC=0         C++: every 2D in1 strip reader's block read priced with all the row-0 readers reading at once, as
+                      before W32B, instead of at its read duty's concurrency (DESIGN.md 2.46 W32B; A / B only)
+  2D_RA0=1            C++: the 2D read-ahead in1 sender's block 0 also priced as overtaken by the readers downstream of
+                      it on row 0 (their early block 1, less the door column's queue; DESIGN.md 2.46 W32B; held off: alone
+                      it over-prices the read-ahead fill against the device)
   2D_NATW=1           C++: an in-place interleaved weight with an L1-sharded output also planned read in natural
                       column order (the il read, no output permutation: a writer's columns on one or two shard cores);
                       the cheaper plan wins (DESIGN.md 2.49 R2D; with 2D_OWL1, held off until its move is measured)
+  2D_RXLAW=1          C++: MC_RX_S / MC_COL_RX (fitted) replaced by FIT2's receiver-port law (a multicast at 1 + 0.5 f
+                      of its data time, f the other flow's duty at the receivers; DESIGN.md 2.49 R2D; held off until
+                      its pick moves are measured)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
   2D_SIM=1            C++: the 2D estimate by the block simulation (simulate, its rho loop and clock solve) instead of
                       the closed form (DESIGN.md 2.37; A / B only: the simulation is an offline analysis tool)
   BANDS_SIM=1         C++: the BANDS estimate by the block simulation instead of the closed form (DESIGN.md 2.38; A / B only)
-  KRESP=rr            C++: door_kresp's deterministic round-robin form instead of the sampled one (DESIGN.md 2.38; A / B only)
   IN0_PFWAIT=0        C++: the 2D in0 sender checks its own slot for the next block's prefetch at one instant (the earlier
                       kernel) instead of polling it through block k's read barrier and the receivers' wait (the default
                       since INT4; DESIGN.md 2.37; A / B only)
@@ -96,7 +107,7 @@ ones this package applies (the ops' arguments):
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
   TOUT=raw|reconf     C++: BANDS output slots unaligned / the packer reconfigured before the final pack (the
                       block-float tiny-output probe)
-  GCB_SWAP=1          C++ (GCB, DESIGN.md 2.50): the global_cb program's RISCs swapped (activation gather on NoC0, the
+  GCB_SWAP=1          C++ (GCB, DESIGN.md 2.54): the global_cb program's RISCs swapped (activation gather on NoC0, the
                       global CB consumer on NoC1): the race test's second arm
   GCB_PLANT=1         C++ (GCB): the planted race: every global CB page acked to the prefetcher before compute has read
                       it (the race test must fail with it; never for use)
@@ -116,11 +127,12 @@ import os
 
 KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
-                   "2D_SIM", "BANDS_SIM", "KRESP", "IN0_PFWAIT", "1D_IL0",
+                   "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
-                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_SDDOOR", "PIN1",
+                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_SDDOOR", "PIN1",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
-                   "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "GCB_PLANT", "GCB_SWAP"})
+                   "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "GCB_PLANT",
+                   "GCB_SWAP"})
 
 
 def _check(names, where):

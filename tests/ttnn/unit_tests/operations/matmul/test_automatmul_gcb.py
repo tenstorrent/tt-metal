@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""automatmul GCB (DESIGN.md 2.50): tt-metal's gather_in0 + global_cb calls (the DRAM prefetcher) served natively.
+"""automatmul GCB (DESIGN.md 2.54): tt-metal's gather_in0 + global_cb calls (the DRAM prefetcher) served natively.
 
 The setup is tt-metal's own (tests/ttnn/unit_tests/operations/prefetcher_common.py run_prefetcher_mm and
 transformers/test_prefetcher_BH_bench.py): a prefetcher sub-device of sender cores, a worker sub-device of the
