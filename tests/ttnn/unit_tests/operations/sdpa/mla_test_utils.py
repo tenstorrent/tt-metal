@@ -212,6 +212,7 @@ def run_flash_mla_decode_impl(
     reuse_k=False,
     max_cores_per_head_batch=16,
     q_column_groups=False,
+    stale_value=None,
 ):
     # Can't run too many iters, or run out of L1
     num_iters = 3
@@ -246,6 +247,16 @@ def run_flash_mla_decode_impl(
     k = torch.randn(batch, nkv, seq_len, kv_lora_rank + d_rope).float()
     v = k[..., :kv_lora_rank]
 
+    max_start_idx = seq_len // 2
+    start_indices = np.linspace(0, max_start_idx, batch, dtype=np.int32).tolist() if batch > 1 else [max_start_idx]
+
+    # stale_value fills the cache rows past the last iteration's cur_pos (an uncleared or reused cache).
+    # The reference reads only rows up to cur_pos, so it keeps the clean k.
+    k_cache = k
+    if stale_value is not None:
+        past = torch.arange(seq_len).view(1, 1, -1, 1) >= (torch.tensor(start_indices) + num_iters).view(-1, 1, 1, 1)
+        k_cache = k.masked_fill(past, stale_value)
+
     # When Q memory config is provided, it is expected that Q is sharded such that
     # each worker core has its own local Q shard
     if q_mem_config is not None:
@@ -268,18 +279,23 @@ def run_flash_mla_decode_impl(
     #######################
 
     # Page-related setup
-    tt_k_torch = k
-    tt_v_torch = v
+    tt_k_torch = k_cache
+    tt_v_torch = k_cache[..., :kv_lora_rank]
     tt_page_table = None
     if paged_attention_cfg:
         page_table = page_table_setup(batch, paged_attention_cfg)
-        tt_k_torch = to_paged_cache(k, page_table, paged_attention_cfg)
+        tt_k_torch = to_paged_cache(k_cache, page_table, paged_attention_cfg)
         tt_k_torch_og = from_paged_cache(tt_k_torch, page_table, paged_attention_cfg)
-        assert torch.all(tt_k_torch_og == k), "Paged cache conversion for K failed."
+        assert torch.allclose(
+            tt_k_torch_og, k_cache, rtol=0, atol=0, equal_nan=True
+        ), "Paged cache conversion for K failed."
 
-        tt_v_torch = to_paged_cache(v, page_table, paged_attention_cfg)
+        v_cache = k_cache[..., :kv_lora_rank]
+        tt_v_torch = to_paged_cache(v_cache, page_table, paged_attention_cfg)
         tt_v_torch_og = from_paged_cache(tt_v_torch, page_table, paged_attention_cfg)
-        assert torch.all(tt_v_torch_og == v), "Paged cache conversion for V failed."
+        assert torch.allclose(
+            tt_v_torch_og, v_cache, rtol=0, atol=0, equal_nan=True
+        ), "Paged cache conversion for V failed."
 
         tt_page_table = ttnn.from_torch(
             page_table,
@@ -293,8 +309,6 @@ def run_flash_mla_decode_impl(
 
     scale = (kv_lora_rank + d_rope) ** -0.5
 
-    max_start_idx = seq_len // 2
-    start_indices = np.linspace(0, max_start_idx, batch, dtype=np.int32).tolist() if batch > 1 else [max_start_idx]
     padded_layer_len = nearest_y(max_start_idx + 1, k_chunk_size)
 
     sdpa_grid = device.compute_with_storage_grid_size()
