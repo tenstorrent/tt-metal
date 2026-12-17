@@ -3848,7 +3848,8 @@ before landing. [M unless marked]
     to the sender's semaphore; n - 1 increments serialize at the target (ATOM_TGT 10.3). Replaces the flat 104-cycle
     semaphore. Stamps (gdn_out M=64 L1 1D amm, 79 receivers): sender ready 1.15 k cycles after the receivers' median
     valid, every block, priced 1.07 k; the amm sender's block 2.09 k measured vs 1.35-1.74 k priced before. [M; N14]
-  - **The in-program door: two responses at a time per door** (`door_kresp`, `K_RESP` 2). Responses use the response
+  - **The in-program door: two responses at a time per door** (`door_kresp`, `K_RESP` 2; the 32 sampled states below
+    are superseded by their closed-form expectation, PLN §2.50). Responses use the response
     class's VC numbers (dateline x buddy); at a door's injection the dateline bit is clear, so two packets stream at
     once and the rest of the door's queue waits behind them. Where two doors' active responses share a link they take
     port shares (`_noc.portfair`), and the door's time is its bytes x E[1 / rate] / 2 (active flows drawn by bytes, 32
@@ -3959,7 +3960,7 @@ before landing. [M unless marked]
     to 0.8 between 1.35 and 0.8 GHz on blind layouts; linear interpolation in the channel rate is off by 0.12, so it is
     evaluated, not interpolated). 325 traced 1D records (`n14/pvm1d.py`, PVM_OVH 1.2): mean |error| 3.5 -> 3.3 %, M=256
     median +2.4 -> +1.2 %. Blind's gating door at 1.35 GHz stays 9-12 % light (N14-2 open). [M; N15]
-  - **Planning time.** door_kresp's 32 sampled states per layout now solve the port-fair fixed point on the layout's
+  - **Planning time** (superseded by PLN §2.50: no sampled states, the expectation in closed form). door_kresp's 32 sampled states per layout now solve the port-fair fixed point on the layout's
     reduced constraints (`_kresp_constraints`: links with the same capacity and the same flows by input port are one
     constraint, so a flow's private links collapse; `_pf_cons`: _noc.portfair_finish's per-port iteration): the same
     factors to 1e-15 over 42 layouts (`n15/kcheck.py`), 4.1 -> 1.5 s. `strip_hol_cyc` was cached with the clock in its
@@ -7370,7 +7371,8 @@ the 1D path is unchanged by step 2.)
 **Step 3, the 1D strip simulation: not done.** `cost1d::simulate` (the per-block strip / in0 / writer recurrence and
 its strip_hol_cyc / readahead_steal terms) is still in the 1D estimate's clock solve. Steps 2 and 4 took the session.
 
-**Step 4, door_kresp: its origin, and a deterministic price behind a hook (the Monte Carlo stays the default).**
+**Step 4, door_kresp: its origin, and a deterministic price behind a hook (the Monte Carlo stays the default).** (Superseded
+by PLN §2.50: the Monte Carlo and the KRESP=rr hook are gone; the price is the sampled model's expectation in closed form.)
 - Origin: the K_RESP door (two responses in flight per door) came with N14 (DESIGN 2.18, "the in-program door"; the
   release commit d26741c9c8c carries it into C++; `git log -S K_RESP` finds nothing earlier in this tree). Its
   measurements: N14 stamps per-door steady block time (`fp_model/n14/door_an.py`, `fluidb2.py`; k cycles): sq4k M=128
@@ -7420,7 +7422,8 @@ headers (the Mac's load moves them by about 5 %).
 | c1 2D: the closed form's own clocked bound | 5.6 / 37 / 74 (7) | 6.3 / 11.2 / 89 (14) | 4.6 / 14.4 / 64 (32) | 5.5 / 14.2 / 89 (53) | bit-identical, 310 + 22 runs |
 | c2 1D: the bound at its clock | 5.7 / 32 / 42 (7) | 6.0 / 10.3 / 81 (14) | 4.7 / 14.1 / 54 (32) | 5.5 / 14.0 / 81 (53) | bit-identical, 310 + 22 runs |
 
-**Step a1, door_kresp: what it depends on, and its clock-free part once per layout (exact).** door_kresp(layout, f)
+**Step a1, door_kresp: what it depends on, and its clock-free part once per layout (exact).** (PLN §2.50: the draws and
+the port-fair solves below are replaced by the closed form; its clock-free part is still built once per layout.) door_kresp(layout, f)
 was memoised per (layout, kresp_clock(f)): a p128-p512 prefill shape calls it for 5-9 layouts at 2-6 clock grid points
 each (glx q27_down_p256 prep: 42 calls, 1.3 ms each, 55 of its 130 ms). Its dependence on f:
 - the clock enters only through the channel rate chb = CH_GBPS / f (B per AICLK cycle): each bank's channel
@@ -8613,7 +8616,7 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
     routers' writes counted, fence, K5-K7 including the 26 DED programs); coverage 55 cases clean (the 12 GCL split
     refusals as before); 192 batched cases clean. Fabric off: 858 / 858 clean, as before.
   - **Open (a separate small commit):** the collectives' planning (ccl_model prices their 2D in0 reads unsplit; their
-    kernels already split); the bias reads' split (once per program) is not priced.
+    kernels already split). The bias reads' split (once per program): priced by PLN, §2.50.
   - **Fabric off, kernel sources (coordinator 2026-12-17; KRN7 saw inert edits move cells through code layout).** Every
     kernel edit is under `#ifdef AMM_RD1` (the include of amm_rd1.h, each split call site with the original call in its
     `#else`, amm_rd1.h's new helpers), so without the bit the sources are the earlier ones. Checked with KRN7's
@@ -9575,6 +9578,175 @@ tt-metal's fp32-accurate SFPU code (the ACT_FAST=0 form: `hw::act_variant(key, o
   automatmul vs ttnn.linear with the same config on the same tensors (bf16 ulps against the fp64 golden), and each
   output bit-identical to its reference program (ACT_FAST=0, or the default call).
 - packer_l1_acc and dst_full_sync_en stay accepted and ignored (coordinator's decision pending).
+### 2.50 Every planning-path price a closed form: door_kresp, door_hol_frac, door_fluid; the bias read's split under the fabric bit; determinism (PLN, 2026-12-17)
+
+Branch `tcheda/automatmul-pln` from 491ebfadc3f, merged with 1719f25f096 (CLK, FIT) before the gates below. The rule (user, 2026-12-11; AGENT_RULES): each candidate's price is a
+closed form from first principles, bottleneck and latency terms, no per-cycle or per-request simulation or sampling in
+the planning path. The docs audit found door_kresp's default was N14's seeded sampled form. This section supersedes
+§2.18 N14 "the door's time is its bytes x E[1 / rate] / 2 (active flows drawn by bytes, 32 states ...)", N15
+"Planning time" (the 32 sampled states), §2.38 step 4 (the Monte Carlo stays the price; KRESP=rr) and §2.39 step a1's
+draws.
+
+**Inventory of the planning path (default hooks), judged.**
+
+| computation | where | kind | verdict |
+|---|---|---|---|
+| door_kresp | cost1d_kresp.cpp | 32 seeded MT19937 draws of each door's active pair, a damped port-fair fixed point (40 iterations, tol 1e-3) per draw | **sampling: replaced** (closed form below) |
+| door_hol_frac | noc.cpp | a 20 000-read run of the column request FIFO with an LCG door order, memoised per k | **per-request simulation with sampled order: replaced** (exact stationary values) |
+| door_fluid (1D `pref` placement tie-break) | cost1d.cpp -> noc::portfair_finish | a fluid event loop: flows land one by one, each phase a damped port-fair iteration | **simulation: replaced** (its busiest resource) |
+| noc::portfair, portfair_finish | noc.cpp | the iterations above | **removed** (no caller left) |
+| KRESP=rr (debug) | cost1d_kresp.cpp | one rule R solve per reader phase of the issue sweep | **removed** with its hook |
+| clk::solve_clock / fixed_clock | clock.cpp | regula falsi on f = clock(busy / T(f)) | root of a closed form, kept |
+| rule_run (BANDS channel rates) | noc.cpp | link-by-link water-filling repeated until no rate changes (rates only fall; finite) | an exact allocation, not a simulation: kept |
+| port_phases (BANDS) | cost_bands.cpp | processor sharing with completions, O(readers) events | the closed form of PS completion times: kept |
+| il_starve (BLK-1b) | cost1d.cpp | max-plus per block, O(blocks) | O(blocks) closed-form recurrence: kept |
+| 2D lam_fixed / howard / project | cost2d.cpp | max-plus cycle mean (Howard), at most 12 / 6 rounds | exact spectral solve: kept |
+| BANDS MC_STARVE (2 passes), credit fixed point (2 rounds), noc.cpp water level (60-step bisection) | cost_bands_sim.cpp, noc.cpp | a fixed number of substitutions / a bisection of a monotone closed form | deterministic numerics of closed forms: kept |
+| 2D_SIM, BANDS_SIM, 1D_SIM, 1D_ILCF=0 (simulate_il, il_coupled's dt steps), 1D_ILR (il_req.hpp) | | block / time-step / request simulations | off by default (A / B hooks, offline references): not in the planning path |
+
+**door_kresp in closed form (cost1d_kresp.cpp).** Same mechanism and inputs as N14: every strip read of one K row is a
+response flow from its bank's NoC0 door; a door streams K_RESP = 2 responses at a time; an active response gets its
+door's channel share d_b = cap[b] / K_b and, on each link, its port-fair share (LINK_B water-filled over the input
+ports' loads, then the port's share over its responses); the door's time is sum(bytes x E[1 / rate]) / K_b, the factor
+that over bytes / cap[b], floored at 1. What was sampled is which responses are active: each door's pair, a size-biased
+draw of two flows without replacement by bytes (N14's stand-in for the queue order), the doors independent. Its
+expectation in closed form:
+- pair probabilities: p_u = bytes_u / door bytes, w_u = p_u / (1 - p_u), P{u, v} = p_u w_v + p_v w_u. Summed over a
+  link's categories (its input ports, or "not on this link"): P(both in c) = S_c W_c - sum_c w p, P(one in c, one in c')
+  = W_c S_c' + W_c' S_c; given flow k active, its mate's category (w_k S'_c + p_k W'_c) / pi_k, pi_k = w_k (1 - p_k) +
+  p_k (W - w_k) (S', W' without k). O(flows) per door and link.
+- per link, the exact expectation of 1 / share over the other doors' states: their count vectors convolved (each
+  competing response at its door's d), equal states merged in a fixed order.
+- the flow's E[1 / rate] = max(1 / min(d_b, LINK_B), its links' E[1 / share]): its bottleneck link in expectation.
+  E[max] >= max E: this is the one approximation added (as is the competitors at their channel share, not their own
+  bottleneck rate); with independent links instead of max E the prices run +5 % over the sampled form's expectation.
+- **non-increasing in AICLK cycles as the clock falls (FIT's trace, 2026-12-17).** The links carry LINK_B per AICLK
+  cycle at every clock and a channel serves more bytes per cycle at a lower clock (CH_GBPS / f), so any schedule of the
+  K row feasible at f' stays feasible at f < f': a door's time in cycles cannot rise as f falls. The stationary
+  expectation (and N14's sampled form before it) breaks that: each competing door's pair is present all the time at its
+  channel share, which grows in B per cycle as f falls, so the shares left to the asking door shrink, though at a lower
+  clock the competitors also finish sooner and leave the links. FIT found it on sub84_m32 prep (forced pcn 3 ibw 8 1x1
+  tt near, the binding bank): door factor 1.188 / 1.376 / 1.730 / 1.953 / 2.197 at 1.35 / 1.2 / 1.0 / 0.9 / 0.8 GHz, the
+  channel term 1852 -> 2007 cycles. Not a unit error: the mechanism the stationary form leaves out. Fix: per door
+  T(f) = min(T_stationary(f), T(the next kresp_clock grid point up)), from F_MAX down (the feasibility bound itself;
+  door_times in cost1d_kresp.cpp). The same forced config's price in cycles at 1.35 / 1.2 / 1.0 / 0.9 / 0.8 GHz:
+  18849 / 19006 / 19349 / 19424 / 19244 before, 19063 / 18793 / 18434 / 18255 / 18075 after (x1.600 in us over the
+  range, the clock ratio 1.6875). On the 332 + 498 suites forced to 1D at seven pinned clocks (monof.py): no strip
+  config rises in cycles (before: sub84 prep d0 +0.4 / +1.25 %); the 5 that still rise are trb_m32 in place (the il
+  TRB8 read, +7.4 % from 0.9 to 0.8 GHz; not door_kresp: reported, §4 PLN-3). A scan of full-grid forced blind 1D
+  configs found base rises up to +1.4 % per step (M 64 K 4096 N 4096 pcn 3): none after. Test:
+  `test_automatmul_door_clock.py` (those configs at pinned 1350 ... 800 MHz: t_us x MHz non-increasing).
+- per layout once (clock-free): flows, routes, categories, the doors' count distributions, the mates'; per clock grid
+  point (kresp_clock, unchanged) only the convolutions with the doors' d. Links with the same flows by port are one.
+
+Validation (the 332 suite's 247 distinct coupled layouts x clocks, 1926 coupled doors; `scratchpad/pln/py`):
+- the sampled form against its own expectation (512 draws): mean -0.0008, rms 0.0152, max -0.064 / +0.086 of log
+  factor. 32 seeded draws are that noisy: the default price carried up to 8.6 % of sampling error on a door.
+- the closed form against the 512-draw expectation: mean +0.0096, rms 0.0201, max -0.052 / +0.095; against the 32-draw
+  default it replaces: +0.0105 / 0.0249, max -0.096 / +0.113. Rejected on the same data: mean-field fractional
+  presence (one water-filling with expected loads: -0.0165 / 0.0364, Jensen-light), its fixed point (-0.024 / 0.042,
+  passes oscillate), independent links E[max] (+0.052 / 0.079).
+- C++ against the Python reference: max |log| 8.9e-16 over the same layouts.
+
+**door_hol_frac exactly (noc.cpp).** The chain is the same (a column's request FIFO; each door holds <= DOOR_RD = 8
+accepted reads, serves one per slot; the head blocks while its door is full; door order uniform over the k busy
+doors). Its stationary value solved exactly (rational arithmetic over the 9 / 45 / 165 reachable states): k = 2 17/18
+(= (2 cap + 1) / (2 cap + 2)), k = 3 0.914557487430444, k = 4 0.894347065741728, against the LCG run's 0.945090 /
+0.913242 / 0.900252 (a 2 M-read Mersenne run: 0.94438 / 0.91430 / 0.89446, the exact values). Measured (NTP 266622,
+round 5): 0.94 / 0.86-0.87 at 2 / 4 doors: the exact value is closer at k = 4. 0 of 830 prices move (the 2D door term
+does not bind on the suite).
+
+**door_fluid (cost1d.cpp).** The strip read's fluid finish time = its busiest resource: each channel pseudo-link
+(bank bytes over bytes / chb + requests x ra) and each NoC0 link (LINK_B), bytes / capacity. A fluid that keeps its
+busiest resource busy finishes then. Only `pref`'s placement tie-break reads it: 0 of 830 picks move.
+
+**The bias read's split under the fabric bit (FAB's open item, §2.41 item 4).** Which programs read a fused bias on
+NoC1: BANDS / MLP (astream_out, the activation stream's NoC: NoC1 by default) and the transposed 2D (the in1 sender on
+NoC1 under the bit). Untransposed 2D and 1D read it on NoC0 (whole); GATHER (l1s_astream) reads it with an L1 input,
+where PRV-5 leaves the bias read unpriced. Priced from the same terms as FAB's split reads, no constant: each bias tile
+is rd1_pieces(bias tile) <= 1 KiB commands, each further piece its plain issue (RD1_WS_PLAIN 34.4) and a header flit,
+the tile's channel time at the smaller request's efficiency (req_eff).
+- BANDS (cost_bands_sim.cpp, PRV-5's term): the sender's bias issue per page C_PG_ISSUE_DRAM + (pieces - 1) x
+  RD1_WS_PLAIN; where the activation page in t3 is not split itself, each bias page also lands as its pieces.
+- transposed 2D (cost2d.cpp blk_pre / blk_at): the in1 RISC holds its chain on the bias read's barrier after the K loop
+  (once per program, or per output block when nobw > 1): the split's increment per read, spread over the K blocks it
+  follows, added to iss1.
+- 830 runs under the bit: no price moves from it (the BANDS bias cells' activation side has slack: with the hook
+  RD1_WS=2000 as a probe the term adds 5.9 us to qb2 bias_m32, so it is in the chain; no transposed 2D bias cell in the
+  suite). The bias read itself (unsplit) stays unpriced with or without the bit in 2D / 1D / GATHER (§4 PLN-2).
+
+**Determinism.** Every planning-path price is now a closed form or an exact finite computation; the memos are pure
+functions of their keys. Offline (`scratchpad/pln/h`, det.py): every case's plan and price as hex floats, bit-identical
+over cold / warm reps on one thread, fresh threads (fresh thread-local memos), separate processes and parallelism
+levels: 332 + 498 runs fabric off, 332 fabric on. (A fresh thread does not inherit the thread-local FabricScope: a
+harness thread plans fabric-off; the op's 1D refine threads inherit it, §2.41.) Repo test:
+`tests/ttnn/unit_tests/operations/matmul/test_automatmul_plan_determinism.py` (device; plans 10 calls cold, warm, on
+fresh threads in reverse and interleaved order; every pick and candidate price compared by float.hex).
+
+**Offline gates (local pharn / krn harness, stub headers; `scratchpad/pln/h`, `scratchpad/pln/krn`).**
+- 332 release runs (against the merged base 1719f25f096): 3 picks move (all 1D -> 1D), 9 prices; 1D price ratio
+  median 1.000, min 0.985, max 1.060; 2D, BANDS, native 2D identical. 498 per-die runs: 7 picks, 11 prices (1D only,
+  max 1.040). Fabric on: the same 3 + 7 picks. Every move is door_kresp's
+  (door_hol_frac and door_fluid move nothing):
+
+  | cell | old pick (priced old / new) | new pick (priced old / new) | why |
+  |---|---|---|---|
+  | glx sub84_m32 prep | 2/8 1x2 amm near (12.62 / 13.08) | 2/8 1x2 tt near (12.80 / 13.08) | the coupled doors' factor rises (the 32 draws had it 3.6 % light): the strip door binds both senders, the prices tie, the measured tie order takes tt (§2.0 Ties) |
+  | glx sub86o_m32 prep | 2/8 1x2 amm near (12.28 / 12.57) | 2/16 1x2 tt blind (12.43 / 12.43) | near's door factor rises 2.4 %; blind's doors do not couple |
+  | qb2 il_q27_inproj_m128 prep (d0-d3) | 2/16 1x2 amm near (57.65 / 59.90) | 2/16 1x2 tt near (59.05 / 59.90) | as sub84: tie, tt sender |
+  | qb2 t5120_m128 prep (d1, d2) | 2/10 amm near (64.98 / 65.25) | 2/8 amm near (66.44 / 65.10) | the two run at 1.13-1.15 GHz, either side of kresp_clock's grid boundary (1.1 / 1.2 GHz): their door factors were two differently sampled points; in expectation ibw 8 is cheaper |
+  | qb2 sub86o_m32 prep (d2, d3) | 2/8 tt near (12.17 / 12.50) | 2/16 tt blind (12.38 / 12.38) | as glx sub86o |
+
+  Prices that move without a pick: qb2 sub86o_m32 prep +6.0 %, qb2 / glx sub84 prep +0.3 / +3.7 % (d1-d3 +3.8-4.0 %),
+  t5120 prep qb2 +0.95 % / d3 -0.2 % / glx -1.5 %, glx tra_m32 +0.07 %.
+- Accuracy (551 configs, mean / rms of log(priced / measured); stamped = priced at the arm's stamped clock through
+  clk::set_pin, FIT's harness patch, since with the pinned-clock tree AMM_FIXF alone pins nothing): stamped -0.0071 /
+  0.0669 -> -0.0068 / 0.0668, solved +0.0058 / 0.0569 -> +0.0060 / 0.0569; 1D strips (22) stamped -0.0390 / 0.0773 ->
+  -0.0337 / 0.0763, solved -0.0242 / 0.0733 -> -0.0190 / 0.0733. The device records on file for the moved cells
+  agree with the new prices: qb2 il_q27_inproj_m128 prep d0 measured 59.65 / 60.16 us (272230 / 272351; priced
+  57.65 -> 59.90), d1-d3 58.63-58.86 (priced 57.55-57.80 -> 58.97-59.02); glx sub84_m32 prep 12.73-12.76 (263925 /
+  272353 / 273117; priced 12.62 -> 13.08; stamped, these two samples move -0.017 / -0.018 -> +0.021 / +0.019; qb2 il_q27_inproj
+  -0.046 -> -0.022 and qb2 sub84 -0.116 -> -0.105 move closer, glx il_q27_inproj prep -0.045 -> -0.054 / -0.051 ->
+  -0.047, glx tra_m32 within 0.006).
+- krn audit (FAB's krn_audit, both door tables, the response-VC rule with the routers' writes under the bit): fabric
+  off 830 runs / 858 programs clean, fabric on 830 / 857 clean; coverage 55 cases clean but the 12 known GCL split
+  refusals; batched 192 clean both.
+- Planning (332 release runs, one thread, cold, merged base): median 5.8 -> 5.8 ms, p90 15.0 -> 14.4, max 82.3 -> 66.2 ms.
+
+**Device check (exabox 289411 QB2 qb2-120-p03t06 dies 0-3, 289412 Galaxy bh-glx-110-a09u20 die 1 (0x3ffb); tree
+pln_98cd43efd11 = this branch on 1719f25f096, fresh clone, gated build, -Werror; template v2 (FAB's fab_ibw15w.sbatch),
+reset first, every reset rc 0, host reset on exit rc 0; scripts `scratchpad/pln/job`, outputs `scratchpad/pln/job/
+out_289411`, `out_289412`, table by `job/ab.py`).** Tests: test_automatmul_plan_determinism 1 passed (QB2, Galaxy),
+test_automatmul_door_clock 6 passed (QB2, Galaxy), test_automatmul_1d 82 passed, test_automatmul_io 610 passed / 2
+skipped (QB2 d0). No kernel changed: no race run. Picks ABBA (cmp4r, prep weights, sustained us a / b; new = the PLN
+planner's pick on that die, old = the pick before PLN forced by one AMM_1D_* switch, tt = tt-metal's screened best):
+
+| die | cell | new | old | tt | new / old | new / tt |
+|---|---|---|---|---|---|---|
+| QB2 d0 | il_q27_inproj_m128 | 1D 2/16 1x2 tt near: 57.02 / 57.01 | amm near: 59.87 / 59.87 | 70.89 / 70.89 | **0.952** | 0.804 |
+| QB2 d1 | il_q27_inproj_m128 | 57.52 / 57.50 | 59.14 / 59.14 | 67.88 / 67.84 | **0.972** | 0.848 |
+| QB2 d2 | il_q27_inproj_m128 | 57.38 / 57.37 | 59.06 / 59.06 | 67.91 / 67.90 | **0.971** | 0.845 |
+| QB2 d3 | il_q27_inproj_m128 | 57.10 / 57.10 | 58.94 / 58.94 | 67.92 / 67.92 | **0.969** | 0.841 |
+| QB2 d1 | t5120_m128 | 1D 2/8 amm near: 62.89 / 62.91 | 2/10: 64.62 / 64.62 | 80.03 / 80.13 | **0.973** | 0.786 |
+| QB2 d2 | t5120_m128 | 63.53 / 63.57 | 65.26 / 65.25 | 80.21 / 80.36 | **0.974** | 0.792 |
+| QB2 d3 | t5120_m128 | 63.73 / 63.69 | 65.05 / 65.05 | 80.26 / 80.30 | **0.979** | 0.794 |
+| QB2 d1 | sub86o_m32 | 1D 2/16 tt blind: 13.225 / 13.226 | 2/8 near: 13.163 / 13.164 | 14.34 / 14.36 | 1.005 | 0.922 |
+| QB2 d2 | sub86o_m32 | 13.250 / 13.242 | 13.018 / 13.014 | 14.32 / 14.36 | 1.018 | 0.925 |
+| QB2 d3 | sub86o_m32 | 13.242 / 13.247 | 13.027 / 13.023 | 14.40 / 14.31 | 1.017 | 0.926 |
+| Galaxy | sub84_m32 | 1D 2/8 tt near: 13.078 / 13.077 | amm near: 12.964 / 12.967 | 14.22 / 14.23 | 1.009 | 0.920 |
+| Galaxy | sub86o_m32 | 1D 2/16 tt blind: 13.374 / 13.379 | 2/8 amm near: 13.153 / 13.161 | 14.37 / 14.36 | 1.017 | 0.932 |
+| QB2 d0 | t5120_m128, sub86o_m32 | no move on this die (the same config both arms): 65.09 / 64.97, 13.21 / 13.20 | | | 1.00 | 0.76 / 0.91 |
+
+Every pick is below tt-metal's best (0.76-0.93). On the full die the moves are faster (il_q27_inproj 2.8-4.8 %,
+t5120 2.1-2.7 %): the closed form's door factor is the sampled model's mean, where the 32 draws had it light on those
+layouts. On the two sub-device cells (sub84 / sub86o, NAT-4's sub-device rectangle) the moves are 0.5-1.8 % slower: there
+the coupled near layout is priced heavier than the device runs it (the old near / amm configs were the samples' light
+draws, and the device prefers them), the known gap of the sub-device door model (§2.46 "Still open: sub84", HRV2's
+sub-device work); not a release blocker (each stays 0.92-0.93 of tt), recorded §4 PLN-5. PCC 0.999963-0.999965 every arm.
+
+**Code.** cost1d_kresp.cpp rewritten (PyRandom, the draws, pf_solve and the rr form gone); cost1d.hpp KRESP_SAMPLES /
+KRESP_PASSES removed; noc.cpp door_hol_frac(k) exact, portfair / portfair_finish removed; cost1d.cpp door_fluid;
+cost_bands_sim.cpp and cost2d.cpp the bias split; _debug.py hook KRESP removed. No kernel changed.
 
 ### 2.48 Every price constant classified; what counts as a first-principles input (FIT, 2026-12-17)
 
@@ -10294,6 +10466,30 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
 ## 4. Open questions and known gaps
+- **PLN-1: the door model's two stand-ins (open).** door_kresp's closed form (§2.50) keeps N14's model: the active pair
+  drawn by bytes (a stationary stand-in for the queue order) and K_RESP = 2, which N14 found 9-12 % light on blind's
+  gating door (N14-2); the closed form adds max over links of E[1 / share] (<= E[max]) and the competitors at their
+  channel share. The held slots (DOOR_RD per door, each held until its response's tail leaves) are priced by neither.
+  Next data: per-door stamps of the coupled doors on C++-priced configurations (none on record).
+- **PLN-3: trb_m32's in-place 1D (the il TRB8 read) rises in AICLK cycles from 0.9 to 0.8 GHz (+7.4 %, open).** Found
+  by PLN's monotonicity scan (§2.50); not door_kresp. A lower clock cannot slow a schedule in cycles (links per cycle
+  fixed, channels faster): a term of the il price is not in cycles where it should be, or a clock-dependent branch.
+- **PLN-4: the tile-read trb at ibw < 8 (open; FIT-2, §2.46).** trb_n2k_m32 with the stock reader (1D_ILNOC1=0, no
+  TRB8): each K block of 4 rows reads banks 0-3 or 4-7 only, alternating. Priced (ILCF2, the busiest bank's reads over
+  the whole read): QB2 pcn 14 ibw 4 1x2 41.11 us, Galaxy pcn 3 ibw 4 40.40; measured 50.70 / 55.13 (288011, BLK).
+  Tried (PLN, not landed): the door bound summed block by block (each block's busiest bank, blocks serial): 70.09 /
+  65.40, +38 / +19 % over. The two forms bracket the device: the readers overlap adjacent blocks (the halves) part of
+  the time (§2.46 zones: the fast rows run up to 4 blocks ahead, the slow ones finish alone), and how much is the missing
+  mechanism; a weighted mean of the two would be a fit. Next: zone stamps of a tile-read ibw 4 run (each row's block
+  landings per door column). No release pick or accuracy record is a tile read at ibw < 8.
+- **PLN-5: the sub-device cells' door coupling (open).** sub84_m32 / sub86o_m32 prep (sub-device [0,0]-[7,3] /
+  [2,2]-[9,7]): with door_kresp's closed form the near layout prices 2.4 % over blind and the tt / amm senders tie, but
+  the device runs near / amm 0.5-1.8 % faster (§2.50, 289411 / 289412). The sub-device rectangle concentrates the doors'
+  responses (NAT-4's converging links) in a way the stationary pair model with competitors at their channel share
+  over-weights. Next: per-door stamps on the sub-device (HRV2's sub-device run 289344 has the cells).
+- **PLN-2: the fused bias read itself is unpriced in 2D / 1D / GATHER (open).** The in1 sender reads its pcn bias tiles
+  after the K loop and holds its RISC on their barrier before the multicast (2D), the slice core its own (1D); assumed
+  hidden behind the last block's compute. PLN prices only the split's increment under the fabric bit (§2.50).
 - **PF-1: 2D fp32 ibw 4, the absolute time and the prefetch loss (open; not release-blocking: the pick side is
   unaffected).** ctl_dn_fp32_ibw4 (M 1024 as two Mt 16 chunks, K 4096, N 2048, fp32 in, bf8 HiFi2, pcm 2 pcn 6 sub
   1x2): the model prices today's kernel at 184.9 us, measured 140.1 (-24 %; the ibw 8 cases are within 2 %), and

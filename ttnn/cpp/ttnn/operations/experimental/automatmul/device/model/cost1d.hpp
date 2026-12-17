@@ -63,9 +63,9 @@ inline constexpr double DOOR_REF_BCLK = 47.0;
 // K_RESP: responses a DRAM door streams at once (the response class's VC numbers, dateline x buddy, with the dateline
 // bit clear at the door's injection: two packets at once).
 // Measured: N14 stamps (K=2 fits sq4k / gdn blind doors; K=1 is 5-9 % over on near layouts), DESIGN §2.18 N14.
-// KRESP_SAMPLES: door states drawn per layout (fixed seed; numerics). KRESP_PASSES: time shares by bytes (a second pass
-// moves the factors < 3 %; P8 relies on 1). The draw by bytes is a modelling choice (N14, §2.39 step a1)
-inline constexpr int K_RESP = 2, KRESP_SAMPLES = 32, KRESP_PASSES = 1;
+// Which K_RESP are active (the door's queue head) is a size-biased pair by bytes, priced in expectation in closed form
+// (cost1d_kresp.cpp; PLN, DESIGN §2.50: it replaced N14's 32 seeded draws)
+inline constexpr int K_RESP = 2;
 // ties: prices within 5e-4 are decided by preference (the clock solve's resolution). DESIGN §2.0 "Ties"
 inline constexpr double TIE = 5e-4;
 

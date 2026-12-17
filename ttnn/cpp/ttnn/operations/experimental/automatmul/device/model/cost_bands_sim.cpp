@@ -1507,7 +1507,21 @@ void Sim::closed() {
             if (mw != pl.member_w.end() && !(pl.ks > 1 && pl.member_of.at(s0).second > 0)) {
                 const auto t3 = page_terms(s0);
                 const double wb = double(mw->second);
-                t += us(wb * C::C_PG_ISSUE_DRAM) + t3[1] + us((wb - 1.0) * t3[0]);
+                double iss = C::C_PG_ISSUE_DRAM, per = t3[0];
+                // PLN (DESIGN §2.50; FAB's open item, §2.41 item 4): under the fabric bit the stream's NoC1 bias pages
+                // split (astream_out amm_read_page): each page rd1_pieces(bias tile) <= 1 KiB commands, each further
+                // piece its plain issue (RD1_WS_PLAIN); where t3's activation page is not split itself, each page also
+                // lands as that many responses (a header flit each) at the smaller request's channel efficiency
+                const double btb = double(hw::dt_tile_bytes(epi.bdt, 32));
+                if (rd1_split() && pl.noc_a == 1 && rd1_ws() >= 0.0 && btb > double(RD1_MAX)) {
+                    const double pc = double(rd1_pieces(btb));
+                    iss += (pc - 1.0) * rd1_ws();
+                    if (act_tb <= double(RD1_MAX)) {
+                        per += (pc - 1.0) * double(noc::FLIT) / noc::LINK_B +
+                               btb / noc::ch_bclk(fk / 1e3) * (1.0 / req_eff(double(RD1_MAX)) - 1.0 / req_eff(btb));
+                    }
+                }
+                t += us(wb * iss) + t3[1] + us((wb - 1.0) * per);
             }
         }
         uint32_t nis = 0;
