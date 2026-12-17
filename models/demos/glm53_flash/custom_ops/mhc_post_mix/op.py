@@ -509,24 +509,16 @@ class MhcPostMix:
             int(hmode),
         ]
 
-        reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        reader_rt, writer_rt, compute_rt = [], [], []
+        inputs = [t.buffer_address() for t in (x, y, post, comb)]
+        output = out.buffer_address()
         for core, start, count, extras in work:
             tail = extra_args(extras, POST_MAX_EXTRA) if use_extras else []
             pf_tail = prefetch_args((core.x, core.y) == (0, 0), *pf_plan) if pf else []
-            reader_rt[core.x][core.y] = (
-                [
-                    x.buffer_address(),
-                    y.buffer_address(),
-                    post.buffer_address(),
-                    comb.buffer_address(),
-                    start,
-                    count,
-                ]
-                + tail
-                + pf_tail
-            )
-            writer_rt[core.x][core.y] = [out.buffer_address(), start, count] + tail
-            compute_rt[core.x][core.y] = [start, count] + tail
+            span = [start, count] + tail
+            reader_rt.append((core, inputs + span + pf_tail))
+            writer_rt.append((core, [output] + span))
+            compute_rt.append((core, span))
 
         # fp32 operands unpack straight into the fp32 dest (SrcA holds 19 bits); dst_full_sync_en: the whole
         # 8-slot fp32 dest per acquire, kept resident across the per-stream packs
