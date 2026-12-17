@@ -1250,3 +1250,40 @@ Owed for (2): copy the missing seeds' labelled pairs (st5p4: 42, 44, 45, 48, 49;
 with the per-seed tables; notes 'ROWS look st5p4 ...' and 'ROWS look fl5p4 ...' (the second with the dd46 rows).
 Then: MESSAGE-draft.md and TABLE-draft.md say st10p4 goes ahead by the coordinator's call; result.json of 17:29 PST is
 stale and is rewritten at the end of the run.
+
+## State: run 8205, 17:46 PST 12-16 (after the 17:37 PST update, order o1103 / message id 6938)
+
+Done for the 17:37 PST update (st10p4 held by the owner's agent: the background-ratio line is the swim line):
+- (4) 'ROWS background of landed cells' posted 17:38 PST: worst seed a cell fl10 42 1.004, st10 44 1.069, tx10 42 1.125,
+  st5 44 1.125, tx5 42 1.190, st6 43 1.145, fl15 43 1.038, fl10p4 44 1.024, task 1965's cell 43 1.09. None past 1.25.
+  Seeds 45-50 of fl10p4 and st6 (job j20): their background ratio is read with the flicker and hair lines (owed).
+- (2) Blind seed 47 pair: blind47.sh made A.mp4, B.mp4, AB.mp4 in
+  /home/smarton/fasth3/private/lcm-device-step-picker/st10p4-seed47-blind/ from out/j14/clip-st10p4n-{off,on}-s47.mp4;
+  key in tt-project/t1971/st10p4-seed47-blind.key.tsv (never in a note to ltx-rt-mac before its verdict). Note to
+  ltx-rt-mac@Steve-Martons-Mac sent 17:40 PST, id be66e793951a4f7a (`ttp note --status be66e793951a4f7a`).
+  Its verdict, when a note arrives, goes out as given in a 'ROWS st10p4 seed 47 recheck' note.
+- (1) Re-render answered from records, no new device job: job j19-c2 on yyz2-c21u08 (tree 4f60c90b109a, broker) had
+  re-rendered st10p4 seed 47 off and on from the same noise (17:16 and 17:18 PST). clips.jsonl frame hash over all 243
+  frames equals the first render's (blx04 job j14-1): off e8a84e4c766483f7, on 93c03ebb05e6e4d2. A re-render gives the
+  same frames, so the ratio is 1.298 again (past 1.25). Posted 17:41 PST 'ROWS st10p4 seed 47 recheck: first 1.298,
+  re-render 1.298 ...' and 'CELL st10p4: stays off (the re-render check)'.
+- (5) fl5p4 stays off by the coordinator's decision (background seed 44 1.604): its dd46 CPU rescore (t1971-dd46, never
+  got past the blx04 occupancy wait, no scoring process started) stopped by its own pid 17:45 PST (rc 75); no look
+  note, no pairs for it.
+- (6) TABLE-draft.md is committed (779d7b43105b); tp-commit --check lists nothing of t1971.
+- tx10p4 (j19-c3 sound rows): 'VERDICT tx10p4 sound: miss' (+2.31 +0.31 +0.05 +0.57 +1.77 +0.00 +0.39 +0.07 +0.47 LU;
+  seeds 42 and 46 at 1.5 times or more), 'VERDICT tx10p4: miss' (sound; detail at frame 24 on 4 of 9 seeds),
+  'CELL tx10p4: ... stays off' posted. verdict-tx10p4s.read and c21-j19.read touched.
+
+Reading from now on (item 4): a seed past its background ratio bar 1.25 is a swim-line miss, never a proposal.
+
+Owed, in order:
+1. st5p4: copy the labelled pairs of seeds 42, 44, 45, 48, 49 into /home/smarton/fasth3/private/lcm-device-step-picker/
+   with the per-seed table; note 'ROWS look st5p4 ...' (nine blind pairs 9 of 9 same; direction from
+   st5p4-luma-direction.md).
+2. j20 (seeds 45-50 of fl10p4 and st6; j20-c2 sent 17:39 PST): c21-j20.verdict.txt against lines 1021-1040 here;
+   'VERDICT fl10p4 flicker 45-50: ...', 'VERDICT st6 hair 45-50: ...' with per-seed tables, and the background ratio
+   of those seeds from read/<cell>x/rows-<cell>x.jsonl (bg.ratio_mean); touch c21-j20.read.
+3. j21 (tx10 sound 45-50): c21-j21.sound.txt against lines 1064-1077; 'VERDICT tx10 sound 45-50: ...'; touch c21-j21.read.
+4. MESSAGE-draft.md placeholders, TABLE-draft.md -> TABLE.md, result.json (the one of 17:29 PST is stale).
+Wait probe: bash tt-project/t1971/probe-8173b.sh (0 once j20 or j21 results are back).
