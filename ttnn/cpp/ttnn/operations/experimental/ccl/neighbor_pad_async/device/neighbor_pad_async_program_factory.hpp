@@ -6,28 +6,24 @@
 
 #include "neighbor_pad_async_device_operation_types.hpp"
 #include "ttnn/distributed/types.hpp"
-
-#include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
-
-#include <optional>
-#include <variant>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::experimental::prim {
 
+// One program per coordinate: the fabric neighbours differ per device.
 struct NeighborPadAsyncMeshWorkloadFactory {
-    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const NeighborPadAsyncParams& operation_attributes,
         const NeighborPadAsyncInputs& tensor_args,
         Tensor& tensor_return_value,
         const ttnn::MeshCoordinateRangeSet& tensor_coords);
 
-    static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
+    // The caller's GlobalSemaphores are not part of the program hash: every cache hit rebinds them and the tensors.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const NeighborPadAsyncParams& operation_attributes,
         const NeighborPadAsyncInputs& tensor_args,
         Tensor& tensor_return_value,
-        const std::optional<ttnn::MeshCoordinate>& coord = std::nullopt);
+        const ttnn::MeshCoordinateRange& range);
 };
 
 }  // namespace ttnn::experimental::prim
