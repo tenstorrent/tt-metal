@@ -103,3 +103,12 @@ Inputs: ex4 picture /home/smarton/fasth3/data/t1444/frames/ex4-first.png, prompt
 3. `ttp note "VERDICT ..."` per cell; then the short job for the other served cells (5 s text, 5 s first+last, portrait)
    for the arm that holds, the code change of the plan above, its test, the device proof with `BROKER_BOX_QUIET=1`.
    All arms miss: land nothing, rows and pairs to the user, say what B missed, no further arm.
+
+## First stage of arm B (read 17:11 PST, posted as a ROWS note; table /home/smarton/fasth3/data/t2019/read/FIRST-B.txt)
+- ex4: flicker on the common mask A 0.4471 0.4643 0.5438, B 0.3874 0.5726 0.5955, bar 0.0516: MISS s43 (2.10 x bar), s44
+  (1.00 x bar); background ratio 0.986 1.063 1.107, limits 0.653 to 1.250: pass.
+- home: flicker A 1.2743 0.4306 0.3819, B 1.3855 0.4425 0.3747, bar 0.5018: pass; background ratio 1.291 1.217 1.106,
+  limits 0.404 to 1.250: MISS s42 (1.03 x the limit).
+- By the rule arm B misses both scenes at the first stage. Not yet known: which setting (C and C2 unread), whether arm A
+  repeats bit for bit between jobs (compare the `sha` of j2/A's rows with j1/A's), the look, VBench, picture and sound lines.
+- The reader ran on real clips without an error up to the first table (pairs 6 of 6, flicker 30 s, background 13-21 s a clip).
