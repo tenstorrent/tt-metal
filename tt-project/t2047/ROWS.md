@@ -133,7 +133,7 @@ OUTSIDE by the old line and also NOT CLEAN by the rule (verdict stays OUTSIDE): 
 The words of every clip equal the saved read.
 
 
-## Reading (20:35 PST 12-16)
+## Reading (20:30 PST 12-16)
 
 Rows read: 40 of 40, none missing. The words, the understood share and the likeness of every clip equal the saved
 reads of task 2003 and task 2037 (vl43 and vl44 give the saved word error of 0.182 and 0.682 with the rebuilt long
