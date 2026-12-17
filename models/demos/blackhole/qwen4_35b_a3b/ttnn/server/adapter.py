@@ -644,6 +644,10 @@ class Qwen4MTPForCausalLM:
             self._wide = wide.WideState(self.B, k, model, drafter)
             if wide.step_timing():
                 self._wide.timer = wide.RoundTimer(time.perf_counter, logger.info)
+                if (
+                    getattr(model, "phase_s", False) is None
+                ):  # the model's own launch / read phases (mtp_v2._ph), logged per (n, pair split)
+                    model.phase_s = {}
             if self.paged is not None:
                 from models.demos.blackhole.qwen4_35b_a3b.ttnn.paged_kv import EXTRA
 
@@ -1586,7 +1590,12 @@ class Qwen4MTPForCausalLM:
         ids[:, :width] = self.lanes.to_rows(y.astype(np.int32))
         out = sd.VerifyOutput(spec_mode="argmax_ids", argmax_ids=torch.from_numpy(ids), hidden=None)
         if T is not None:
-            T.mark("df_out", int(live.sum()), width)
+            ps = getattr(self.model, "phase_s", None)
+            ph = {} if not ps else {k: v[-1] for k, v in ps.items() if v}
+            if ps:
+                ps.clear()
+            h = B // 2  # pair 0 = lanes 0..h-1, pair 1 = h..B-1
+            T.mark("df_out", int(live.sum()), width, (int(live_l[:h].sum()), int(live_l[h:].sum())), ph)
         return out
 
     def _round_wide(self, x, d, pos, live_lane, width, commit=None, feed=None, window=None):

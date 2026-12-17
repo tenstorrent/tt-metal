@@ -1148,3 +1148,28 @@ def test_every_mutation_is_caught(monkeypatch, spec, expect_error, name):
             Exception
         ):  # AssertionError from the fake model / the streams / a guard test that saw no error, ValueError from a guard
             scen(mp, spec, expect_error)
+
+
+def test_the_round_timer_groups_by_pair_split_with_model_phases():
+    """D-804 cliff probe: n alone hides which pair holds the live lanes; the split key + the model's phases come back per group."""
+    clk = [0.0]
+    T = wide.RoundTimer(lambda: clk[0], log=lambda *a: lines.append(a[0] % a[1:]))
+    lines = []
+    for split, rw in (((4, 3), 0.2), ((3, 3), 0.01)):
+        for _ in range(4):
+            for k, dt in (
+                ("df_in", 0),
+                ("launch", 1e-3),
+                ("read", rw),
+                ("df_out", 1e-6),
+                ("pr_in", 1e-4),
+                ("pr_commit", 1e-6),
+                ("pr_draft", 1e-3),
+                ("pr_out", 1e-6),
+            ):
+                clk[0] += dt
+                T.mark(k, sum(split), 8, split, {"read_wait": rw}) if k == "df_out" else T.mark(k)
+    T.mark("df_in")
+    T.report()
+    got = [ln for ln in lines if "split" in ln]
+    assert len(got) == 2 and "pairs=3/3" in got[0] and "pairs=4/3" in got[1] and "ph_read_wait=200.00" in got[1], got

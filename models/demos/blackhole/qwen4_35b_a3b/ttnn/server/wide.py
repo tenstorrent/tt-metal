@@ -295,8 +295,11 @@ class RoundTimer:
     def __init__(self, clock, log=None, every=400):
         self.clock, self.log, self.every = clock, log, every
         self.t, self.rows, self.done = {}, {}, 0
+        self.by_split = (
+            {}
+        )  # (n, W, (live lanes of pair 0, of pair 1)) -> [step dict with the model's host phases]: the k7 cliff probe (D-804) needs the pair split, n alone hides it
 
-    def mark(self, k, n=None, width=None):
+    def mark(self, k, n=None, width=None, split=None, phases=None):
         now = self.clock()
         t = self.t
         if k == "df_in":
@@ -308,6 +311,8 @@ class RoundTimer:
                 c["out"] = t["df_out"] - t["read"]
                 c["P"] = now - t["df_in"]
                 self.rows.setdefault((t["n"], t["width"]), []).append(c)
+                if t.get("split") is not None:
+                    self.by_split.setdefault((t["n"], t["width"], t["split"]), []).append(c | t.get("phases", {}))
                 self.done += 1
                 if self.log is not None and self.done % self.every == 0:
                     self.report()
@@ -316,6 +321,7 @@ class RoundTimer:
             t[k] = now
             if n is not None:
                 t["n"], t["width"] = n, width
+                t["split"], t["phases"] = split, {"ph_" + k_: v for k_, v in (phases or {}).items()}
 
     def span(self, name, a, b):
         self.t[name] = self.t.get(name, 0.0) + (b - a)
@@ -351,7 +357,15 @@ class RoundTimer:
                 "[qwen4] wide step timing slope us/extra row: "
                 + " ".join(f"{k}={1e6 * v:.1f}" for k, v in slopes.items())
             )
-        self.rows = {}
+        for (n, w, sp), v in sorted(self.by_split.items()):
+            if len(v) < 3:
+                continue
+            med = {k: sorted(c[k] for c in v)[len(v) // 2] for k in v[0]}
+            self.log(
+                "[qwen4] wide step timing split n=%d W=%d pairs=%d/%d steps=%d model(round)=%.2f ms%s (medians)",
+                n, w, sp[0], sp[1], len(v), 1e3 * med["model"], "".join(f" {k}={1e3 * m:.2f}" for k, m in med.items() if k.startswith("ph_")),
+            )  # fmt: skip
+        self.rows, self.by_split = {}, {}
 
 
 def step_timing(environ=None) -> bool:
