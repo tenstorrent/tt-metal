@@ -47,7 +47,9 @@ std::array<ttnn::Tensor, 3> relay_sdpa_bw(
     const auto head_dim = static_cast<float>(d);
     const auto score_seed = ttnn::multiply(ttnn::add(intermediates, 0.5F * std::log(head_dim)), -std::sqrt(head_dim));
 
-    return ttnn::prim::ttml_relay_sdpa_bw(query, key, value, grad_output, score_seed, row_scalar, block_tiles);
+    auto [dq, dk, dv] =
+        ttnn::prim::ttml_relay_sdpa_bw(query, key, value, grad_output, score_seed, row_scalar, block_tiles);
+    return {std::move(dq), std::move(dk), std::move(dv)};
 }
 
 std::optional<std::string> relay_sdpa_bw_unsupported_reason(
