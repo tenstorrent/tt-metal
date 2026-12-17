@@ -102,9 +102,16 @@ struct MoeRoutingIndexDeviceOperation {
         uint32_t num_experts = 0;
         uint32_t ring_size = 1;
         uint32_t experts_per_device = 1;
+        // > 0: the most token rows a call takes; the scan's L1 layout is sized for it and the rows are runtime words,
+        // so one program serves every row count up to it (moe_routing_index_all_gather leaves the rows out of its
+        // hash). 0: sized for the call's rows.
+        uint32_t row_capacity = 0;
 
-        static constexpr auto attribute_names = std::forward_as_tuple("num_experts", "ring_size", "experts_per_device");
-        auto attribute_values() const { return std::forward_as_tuple(num_experts, ring_size, experts_per_device); }
+        static constexpr auto attribute_names =
+            std::forward_as_tuple("num_experts", "ring_size", "experts_per_device", "row_capacity");
+        auto attribute_values() const {
+            return std::forward_as_tuple(num_experts, ring_size, experts_per_device, row_capacity);
+        }
     };
     struct tensor_args_t {
         Tensor indices;
@@ -120,6 +127,12 @@ struct MoeRoutingIndexDeviceOperation {
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
 };
+
+// The routing index's row words (common runtime args at routing_index_rows_arg(grid_size) of both kernels): token
+// rows, rows per chunk, chunks, rows of a head in indices, x_row_index entries.
+std::array<uint32_t, 5> routing_index_row_words(
+    const MoeRoutingIndexDeviceOperation::tensor_args_t& t, CoreCoord grid_size);
+uint32_t routing_index_rows_arg(CoreCoord grid_size);
 
 // The routing index's program on the cores [0, grid_size.x) x [0, grid_size.y) (the rest stay free, e.g. for a CCL).
 tt::tt_metal::ProgramDescriptor routing_index_descriptor(

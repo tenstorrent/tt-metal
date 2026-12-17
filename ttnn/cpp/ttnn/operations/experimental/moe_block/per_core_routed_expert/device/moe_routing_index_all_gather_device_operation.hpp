@@ -153,6 +153,7 @@ std::vector<ttnn::Tensor> moe_routing_index_all_gather(
     ttnn::ccl::Topology topology,
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel);
+    std::optional<uint32_t> num_buffers_per_channel,
+    uint32_t row_capacity = 0);
 
 }  // namespace ttnn::prim

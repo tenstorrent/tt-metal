@@ -677,6 +677,29 @@ ProgramDescriptor MoeRoutingIndexDeviceOperation::create_descriptor(
     return routing_index_descriptor(op, t, out, t.indices.device()->compute_with_storage_grid_size());
 }
 
+namespace {
+// Rows per chunk for `rows` token rows over `workers` (tile-aligned with ids_faces).
+uint32_t index_chunk_rows(uint32_t rows, uint32_t workers, bool ids_faces) {
+    return ids_faces ? tt::round_up(tt::div_up(rows, workers), TILE_DIM) : tt::div_up(rows, workers);
+}
+}  // namespace
+
+uint32_t routing_index_rows_arg(CoreCoord grid_size) { return 6 + grid_size.x * grid_size.y; }
+
+std::array<uint32_t, 5> routing_index_row_words(
+    const MoeRoutingIndexDeviceOperation::tensor_args_t& t, CoreCoord grid_size) {
+    const uint32_t rows = index_rows(t.indices);
+    const uint32_t workers = 2 * grid_size.x * grid_size.y;
+    const uint32_t chunk_rows =
+        std::max(index_chunk_rows(rows, workers, t.indices.logical_shape()[-2] % TILE_DIM == 0), 1u);
+    return {
+        rows,
+        chunk_rows,
+        tt::div_up(rows, chunk_rows),
+        static_cast<uint32_t>(t.indices.logical_shape()[-2]),
+        x_row_index_entries(rows, index_top_k(t.indices), t.global_expert_idx_table.logical_shape()[-1])};
+}
+
 ProgramDescriptor routing_index_descriptor(
     const MoeRoutingIndexDeviceOperation::operation_attributes_t& op,
     const MoeRoutingIndexDeviceOperation::tensor_args_t& t,
@@ -691,12 +714,18 @@ ProgramDescriptor routing_index_descriptor(
     const uint32_t experts = op.num_experts;
     const uint32_t ring = std::max(op.ring_size, 1u);
     // one chunk of rows per worker (both data-movement RISCs of each core); whole tiles per head: tile-aligned chunks,
-    // so the kernel reads and writes each batch of 32 rows as two faces
+    // so the kernel reads and writes each batch of 32 rows as two faces. The scratch layout is sized for
+    // op.row_capacity rows when given (the rows themselves are runtime words: routing_index_row_words).
     const uint32_t workers = 2 * grid.num_cores;
     const bool ids_faces = t.indices.logical_shape()[-2] % TILE_DIM == 0;
-    const uint32_t chunk_rows =
-        ids_faces ? tt::round_up(tt::div_up(rows, workers), TILE_DIM) : tt::div_up(rows, workers);
-    const uint32_t num_chunks = tt::div_up(rows, chunk_rows);
+    TT_FATAL(
+        op.row_capacity == 0 || (ids_faces && rows <= op.row_capacity),
+        "moe_routing_index: {} rows (a multiple of 32 per head) must be within row_capacity {}",
+        rows,
+        op.row_capacity);
+    const uint32_t layout_rows = std::max(rows, op.row_capacity);
+    const uint32_t chunk_rows = index_chunk_rows(layout_rows, workers, ids_faces);
+    const uint32_t num_chunks = workers;  // the column region holds every worker's chunk (at most `workers` chunks)
     TT_FATAL(chunk_rows < 0x10000, "moe_routing_index: {} rows are too many for the scan's uint16 row offsets", rows);
     const uint32_t count_row_words = tt::round_up(local + (ring > 1 ? ring : 0), 4);
 
@@ -749,7 +778,6 @@ ProgramDescriptor routing_index_descriptor(
 
     KernelDescriptor::NamedCompileTimeArgs named = {
         {"cb_scratch", CB_SCRATCH},
-        {"num_rows", rows},
         {"top_k", top_k},
         {"num_local", local},
         {"num_experts", experts},
@@ -757,12 +785,9 @@ ProgramDescriptor routing_index_descriptor(
         {"experts_per_device", std::max(op.experts_per_device, 1u)},
         {"num_cores", grid.num_cores},
         {"grid_y", grid.grid_y},
-        {"chunk_rows", chunk_rows},
-        {"num_chunks", num_chunks},
         {"count_row_words", count_row_words},
         {"ids_batch_rows", ids_batch_rows},
         {"row_stride", ROW_STRIDE},
-        {"x_row_index_entries", static_cast<uint32_t>(x_row_index.logical_shape()[-1])},
         {"gather_entries", GATHER_ENTRIES},
         {"gather_in_bytes", list_bytes},
         {"scratch_bytes", bytes},
@@ -785,7 +810,8 @@ ProgramDescriptor routing_index_descriptor(
         {"sem_go", SEM_GO},
         {"counts_stride", counts_stride},
         {"ids_page_bytes", static_cast<uint32_t>(t.indices.buffer()->aligned_page_size())},
-        {"ids_rows", static_cast<uint32_t>(t.indices.logical_shape()[-2])},
+        {"ids_faces", ids_faces ? 1u : 0u},
+        {"rows_arg", routing_index_rows_arg(grid_size)},
         {"cri_page_bytes", static_cast<uint32_t>(combine_row_index.buffer()->aligned_page_size())},
         {"risc", 0u},
     };
@@ -808,6 +834,9 @@ ProgramDescriptor routing_index_descriptor(
             const auto core = device->worker_core_from_logical_core(CoreCoord{x, y});
             args.push_back(static_cast<uint32_t>(core.x | (core.y << 16)));
         }
+    }
+    for (const uint32_t w : routing_index_row_words(t, grid_size)) {
+        args.push_back(w);
     }
     for (uint32_t risc = 0; risc < 2; ++risc) {
         named.back().second = risc;

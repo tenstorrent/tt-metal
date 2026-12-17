@@ -260,6 +260,8 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
             barrier_semaphore, num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel:
                 as all_gather_async.
             ring_size, experts_per_device: as moe_routing_index.
+            row_capacity (int): the most token rows a call takes (0: the call's). With it one program serves every
+                row count up to it (the rows are runtime words, out of the program hash).
 
         Returns:
             Tuple: moe_routing_index's four tensors, then the gathered x.
@@ -280,7 +282,8 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
         nb::arg("experts_per_device") = 0,
         nb::arg("chunks_per_sync") = nb::none(),
         nb::arg("num_workers_per_link") = nb::none(),
-        nb::arg("num_buffers_per_channel") = nb::none());
+        nb::arg("num_buffers_per_channel") = nb::none(),
+        nb::arg("row_capacity") = 0);
 
     ttnn::bind_function<"moe_routed_combine", "ttnn.experimental.moe_block.">(
         mod,
