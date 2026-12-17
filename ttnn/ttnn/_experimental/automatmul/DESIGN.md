@@ -10375,29 +10375,29 @@ the stock tile reader forced by 1D_ILNOC1=0; pln2_zones.py = BLK2's zones withou
 timed a / b / c and 4 profiled calls; `scratchpad/pln2/dev/out_290745`, tools blk3 `zl.py`, `blkz_an.py`). Sustained us:
 pcn 14 ibw 4 1x2 50.007 / 49.954 / 50.000 (priced 41.11; 288011 50.70), pcn 3 ibw 4 50.844 / 50.805 / 50.801 (priced
 42.79), pcn 3 ibw 8 44.967 / 44.972 / 44.961 (priced 44.96). What the stamps show (cycles from the kernel start):
-- pcn 3 ibw 4 (75 readers, rows y 2-8): the blocks come in **groups of two in0 slots' worth**: in0 block k reaches the
-  cores only after the slowest row has computed block k - 2 (core (15, 8)'s in0 arrivals 2.1 / 3.8 / **13.2** / 15.2 /
-  18.6 / 20.3 / **28.4** k: block 2 waits for row y 2's landing of block 0 at 11.1-11.6 k), although the program has
-  nslot0 = 3 in0 slots and the planner's in0 chains gate on k - 3. Each reader's block k + 2 waits for its compute of
-  block k (I1_RSV: the fast rows wait 7.1 -> 14.1 k for block 4), so the fast rows run at most the window ahead, then
-  every row restarts together (blocks 4 / 8 / 12 issued within 0.4 k on rows y 5-8). Inside a group the blocks
-  alternate door columns (banks 0-3 / 4-7) and overlap (rows y 8 -> y 2 land block 0 at 3.1 -> 11.2 k: the near rows'
-  next blocks reach the other column while the far rows still read): about 14.4-15 k per group of 4 blocks against 2 x
-  6.6 k of door work per column. So the overlap is set by the in0 window and the rows' service order, not by a ratio.
+- pcn 3 ibw 4 (75 readers, rows y 2-8; tt's in0 sender, nslot0 = 2 as priced): the blocks come in **groups of the
+  in0 window**: in0 block k reaches the cores after the slowest row has computed block k - 2 (core (15, 8)'s in0
+  arrivals 2.1 / 3.8 / **13.2** / 15.2 / 18.6 / 20.3 / **28.4** k: block 2 waits for row y 2's landing of block 0 at
+  11.1-11.6 k), the priced two-slot gate. Each reader's block k + 2 waits for its compute of block k (I1_RSV: the fast
+  rows wait 7.1 -> 14.1 k for block 4), so the fast rows run at most the window ahead, then every row restarts together
+  (blocks 4 / 8 / 12 issued within 0.4 k on rows y 5-8). Inside a group the blocks alternate door columns (banks 0-3 /
+  4-7) and overlap (rows y 8 -> y 2 land block 0 at 3.1 -> 11.2 k: the near rows' next blocks reach the other column
+  while the far rows still read): about 14.4-15 k per group of 4 blocks against 2 x 6.6 k of door work per column. So
+  the overlap is set by the in0 window and the rows' service order, not by a ratio. (A first reading of these stamps
+  took the gate for k - 2 against a priced k - 3; the k - 3 came from an amm-sender candidate priced in the same run,
+  not from this pick: there is no missing in0-window mechanism.)
 - pcn 14 ibw 4 (16 readers in rows y 2 / y 3): no groups; both rows advance together at ~3.5 k a block against the
   door bound's 3.0 k (each row's chain: 56 request issues at IL_ISS, the round trip and its share of the column).
 - the rows are served nearest-first (y 8 first, y 2 last at pcn 3), as BLK-1b's starvation, but per door: each bank's
   door sits at a different row (EP_NOC0 rows 11 / 2 / 9 / 5 on the west column), so the row order differs by bank.
 - Tried offline (`scratchpad/pln2/py`): il_starve with a queue per door column (block k's reads on its column, in0 on
-  both): QB2 pcn 3 ibw 4 c_last 73.7 k / 83.9 k cycles (in0 gate k - 3 / k - 2; measured span ~68.6 k incl. the writer),
-  pcn 14 ibw 4 78.1 k (measured 67.5 k); with the in0-before-in1 edge (a) 67.3 k / 63.7 k (within ~2-3 % after the
-  writer's tail), but edge (a) is not this program's order (I1_RSV ends at the compute of block k, not at in0 block k +
-  1), so that agreement would be luck. The F / S two-class abstraction cannot hold rows served per bank in different
-  orders. Not landed: the term is a per-door, per-row service order (geometric round-robin shares by each row's hops to
-  each bank's door) inside the in0 window, solved per block (O(rows x blocks)); and the in0 gate at k - 2 (two slots in
-  effect, priced three) is a second missing mechanism that applies to every 1D program with nslot0 = 3 and is to be
-  explained first (the receivers' credit timing in in0r_wr.cpp). No release pick or accuracy record is a tile-read trb
-  at ibw < 8 (trb's default program is TRB8 with the cross reads); §4 PLN-4 updated.
+  both), with the program's nslot0 = 2 and the stock reader's order (block k + 2 after its compute of block k):
+  QB2 pcn 14 / pcn 3 ibw 4 price 57.9 / 62.2 us against 50.0 / 50.8 measured (+16 / +22 %); with an in0-before-in1
+  edge (TRB8's order, not this program's) it lands within 2-3 %, which would be luck. The F / S two-class abstraction
+  cannot hold rows served nearest-first per door in a different order at each bank's door. Not landed: the term is a
+  per-door, per-row service order (generalized processor sharing by each row's hops to each bank's door) inside the
+  in0 window, solved per block (O(rows x blocks)). No release pick or accuracy record is a tile-read trb at ibw < 8
+  (trb's default program is TRB8 with the cross reads); §4 PLN-4 updated.
 
 **Device check (exabox 290745 QB2 qb2-120-p03t06 dies 0-3; tree pln2_02c54d88e11 = this branch, fresh clone, gated
 build, -Werror; template v2 (pln2_ibw15w.sbatch = PLN's), reset first, end reset served, host reset on exit rc 0;
@@ -11406,11 +11406,10 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   queue capacity at the served rate and its feasibility bound over a 25 MHz grid; with it door_kresp's factor between
   its grid points (the same saw at every half step). 0 rises over 105 1D cases x 23 clocks.
 - **PLN-4: the tile-read trb at ibw < 8 (open; FIT-2, §2.46; zones PLN2 §2.54).** Priced 41.11 / 42.79 us (QB2 pcn 14 /
-  pcn 3, ibw 4), measured 50.0 / 50.8 (290745). The stamps: the in0 window gates the blocks in groups (in0 block k after
-  the slowest row's compute of block k - 2, though nslot0 = 3 is priced as k - 3), inside a group the blocks alternate
-  door columns and overlap, and the rows are served nearest-first per door (a different row order at each bank's door).
-  Missing: (1) why the receivers return in0 credit one block late (in0r_wr.cpp), which touches every nslot0 = 3 1D
-  price; (2) a per-door, per-row service order inside the window. No release pick or accuracy record is affected.
+  pcn 3, ibw 4), measured 50.0 / 50.8 (290745). The stamps: the in0 window (nslot0 = 2, as priced) gates the blocks in
+  groups; inside a group the blocks alternate door columns and overlap; the rows are served nearest-first per door (a
+  different row order at each bank's door). Missing: a per-door, per-row service order inside the window (the per-column
+  il_starve over-prices 16-22 %). No release pick or accuracy record is affected.
 - **PLN-5: the sub-device cells' door coupling (open).** sub84_m32 / sub86o_m32 prep (sub-device [0,0]-[7,3] /
   [2,2]-[9,7]): with door_kresp's closed form the near layout prices 2.4 % over blind and the tt / amm senders tie, but
   the device runs near / amm 0.5-1.8 % faster (§2.50, 289411 / 289412). The sub-device rectangle concentrates the doors'
