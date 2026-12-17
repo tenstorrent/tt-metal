@@ -47,7 +47,7 @@ def engram_work(valid, capacity, *, layers=2, heads=8, head_dim=256):
     }
 
 
-@pytest.mark.parametrize("valid", [0, 4, 7])
+@pytest.mark.parametrize("valid", [0, 4, 7], ids=["all-padding", "one-full-window", "repeated-window"])
 def test_engram_work_padded(checkpoint, valid):
     # This fixture encodes each row as two 32-element groups. Repeating
     # tokens saturates the four-token window without reducing logical work.
@@ -61,7 +61,8 @@ def test_engram_work_padded(checkpoint, valid):
     assert work["scale_bytes"] == decoded // 32
     assert work["remainders"] == work["offset_adds"] == decoded // 64
     if valid > 4:
-        assert all(torch.equal(t[3], t[4]) for t in outputs.values())
+        for layer, rows in outputs.items():
+            assert_equal(rows[3], rows[4], name=f"L{layer} repeated four-token window")
 
 
 def test_engram_work_full_chunk():
@@ -94,8 +95,6 @@ def test_engram_host_performance(capsys):
         assert sum(t.nbytes for t in rows.values()) == work["output_bytes"]
         for layer in (1, 14):
             assert_equal(torch.cat((left[layer], right[layer])), rows[layer], name=f"L{layer} resumed rows")
-        sequence = torch.cat((torch.full((3,), -1), prepare._token_map[ids]))
-        distinct = sum(column.unique().numel() for column in prepare._hashes(sequence).unbind(1))
         # A contiguous copy reads and writes half the logical payload each. This is a
         # same-run reference for equal logical bytes, not a measurement of DRAM traffic.
         payload = work["weight_bytes"] + work["scale_bytes"] + work["output_bytes"]
@@ -108,7 +107,7 @@ def test_engram_host_performance(capsys):
     best_ms, model_ms = min(samples), min(copy_ms)
     with capsys.disabled():
         print(
-            f"Engram 5120, 4 CPU threads, {distinct} distinct table rows, {payload} logical bytes: "
+            f"Engram 5120, 4 CPU threads, {payload} logical bytes: "
             f"warm min {best_ms:.3f} ms, "
             f"{payload / best_ms / 1e6:.2f} logical GB/s, "
             f"copy model {model_ms:.3f} ms at {payload / model_ms / 1e6:.2f} GB/s, "
