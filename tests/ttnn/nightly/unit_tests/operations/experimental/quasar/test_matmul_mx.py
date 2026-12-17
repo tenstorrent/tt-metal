@@ -17,6 +17,9 @@ import pytest
 import torch
 
 import ttnn
+from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.test_matmul_batched_dram_sharded_fused_bias import (
+    run_dram_sharded_matmul,
+)
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.mx_test_utils import (
     check,
     mx_round_trip,
@@ -297,11 +300,41 @@ def test_legacy_packer_l1_acc(device, family):
 
 @pytest.mark.parametrize("family", LEGACY_FAMILIES)
 def test_legacy_fp32_dest_acc(device, family):
-    pytest.skip(
-        "fp32_dest_acc_en fails host validation on every legacy Quasar factory for bf16 too: the compute KernelSpec "
-        "gives no unpack_modes entry for the Float32 partials DFB (hardware_config.cpp dfbs_with_entry)"
-    )
+    # Two K blocks: the Float32 partials spill to L1 and reload through SrcA between them.
     _run_legacy(device, family, ttnn.mxint8, ttnn.mxint8, ttnn.mxint8, fp32_dest_acc_en=True)
+
+
+@pytest.mark.parametrize("family", [f for f in LEGACY_FAMILIES if f != "reuse"])  # reuse (bmm) has no bias
+def test_legacy_fused_bias_fp32_dest_acc(device, family):
+    # The bias add reads the Float32 partials as an FPU SrcA operand, which is why they are UnpackToSrc.
+    _run_legacy(device, family, ttnn.mxint8, ttnn.mxint8, ttnn.bfloat16, bias=True, fp32_dest_acc_en=True)
+
+
+@pytest.mark.parametrize("family", LEGACY_FAMILIES)
+@pytest.mark.parametrize("small_block", [3, 1], ids=["small_in_last_block", "small_in_middle_block"])
+def test_legacy_fp32_dest_acc_partials_precision(device, family, small_block):
+    # Four K blocks (in0_block_w=1). in0 is all ones; in1 makes block 0 sum to 1.0 and adds 2^-12 in one later
+    # block, so the exact result is 1 + 2^-12, which Float32 holds and TF32 (10 mantissa bits) rounds to 1.0.
+    # small_in_last_block: no partials reload follows the small term, so this checks Dest itself keeps it.
+    # small_in_middle_block: the 1 + 2^-12 partial is reloaded between K blocks; through SrcA (TF32) it would be lost; UnpackToDest keeps it.
+    grid = device.compute_with_storage_grid_size()
+    if grid.x < 4 or grid.y < 2:
+        pytest.skip(f"needs a 4x2 grid, device has {grid.x}x{grid.y}")
+    M, K, N, batch, config = _legacy(family, in0_block_w=1)
+    a = torch.ones(1, batch, M, K)
+    b = torch.zeros(1, batch, K, N)
+    b[..., :TILE, :] = 1.0 / TILE
+    b[..., small_block * TILE, :] = 2.0**-12
+    out = qsr.matmul(
+        to_device(device, a, ttnn.bfloat16),
+        to_device(device, b, ttnn.bfloat16),
+        program_config=config,
+        dtype=ttnn.float32,
+        compute_kernel_config=_compute_config(device, fp32_dest_acc_en=True),
+    )
+    actual = ttnn.to_torch(out).to(torch.float32)
+    expected = torch.full_like(actual, 1.0 + 2.0**-12)
+    assert torch.equal(actual, expected), f"got {actual.unique().tolist()}, expected {1.0 + 2.0**-12}"
 
 
 @pytest.mark.parametrize("mode", ["packer_l1_acc", "fp32_dest_acc"])
@@ -321,8 +354,8 @@ def test_unified_accumulation_modes_mx_out(device, mode):
     check(_golden(a, b, ttnn.mxint8, ttnn.mxint8, ttnn.mxint8), out, pcc_floor(ttnn.mxint8))
 
 
-def test_dram_sharded_factories_unreachable(device):
-    pytest.skip(
-        "MatmulMultiCoreReuseMultiCastDRAMSharded / BatchedDRAMSharded throw 'Unsupported architecture for DRAM "
-        "sharded matmul' on Quasar for every dtype (matmul_utilities.cpp noc_max_page_size), so MX cannot reach them"
-    )
+@pytest.mark.parametrize("dtype", MX_NO_FP4)
+def test_dram_sharded_mx_weight(device, dtype):
+    """An MX weight width-sharded over the DRAM banks, through MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig."""
+    out, golden = run_dram_sharded_matmul(device, bias=False, fused_activation=None, in1_dtype=dtype)
+    check(golden.float(), out.float(), pcc_floor(ttnn.bfloat16))

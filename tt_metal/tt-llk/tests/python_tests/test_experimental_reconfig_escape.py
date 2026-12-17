@@ -250,6 +250,10 @@ def test_experimental_reconfig_escape(
     untilize_result = False
     if sequence == Sequence.FORWARD:
         stim_A, stim_B = src_A, src_B
+        if polluter == 1:
+            # reduce_block_max_row's contract: the scaler tile (buffer_B[0]) holds 1.0.
+            stim_B = src_B.clone()
+            stim_B[:ELEMENTS_PER_TILE] = 1.0
         victim_tile = src_A[ELEMENTS_PER_TILE : 2 * ELEMENTS_PER_TILE]
         golden = get_golden_generator(DataCopyGolden)(
             victim_tile,

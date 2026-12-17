@@ -22,8 +22,9 @@ namespace ttnn::operations::experimental::ccl::matmul_reduce_scatter_prefill {
 struct MatmulReduceScatterPrefillDeviceOperation {
     using operation_attributes_t = MatmulReduceScatterPrefillParams;
     using tensor_args_t = MatmulReduceScatterPrefillInputs;
-    using spec_return_value_t = tt::tt_metal::TensorSpec;
-    using tensor_return_value_t = Tensor;
+    // one output, or two when the params split it
+    using spec_return_value_t = std::vector<tt::tt_metal::TensorSpec>;
+    using tensor_return_value_t = std::vector<Tensor>;
     using program_factory_t = std::variant<MatmulReduceScatterPrefillMeshWorkloadFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
@@ -51,9 +52,16 @@ void check_support(
     const std::optional<int32_t>& num_links);
 
 // The operand checks the entry makes before it reads the mesh: ranks, K, DRAM- or L1-interleaved operands in default
-// 32x32 tiles and an interleaved output memory config (TT_FATAL otherwise).
+// 32x32 tiles and a DRAM- or L1-interleaved output memory config (TT_FATAL otherwise).
 void check_operands(
     const Tensor& input_tensor, const Tensor& weight, const std::optional<tt::tt_metal::MemoryConfig>& memory_config);
+
+// An output placement: DRAM or L1 interleaved (TT_FATAL otherwise).
+void check_output_memory_config(const std::optional<tt::tt_metal::MemoryConfig>& memory_config);
+
+// A split output: split_width (0 = no split) is a tile multiple below the per-device output width (TT_FATAL otherwise).
+// scatter_dim is canonical; group is the device count along cluster_axis.
+void check_split(const Tensor& weight, int32_t scatter_dim, uint32_t group, uint32_t split_width);
 
 // The group along cluster_axis: A and W stored on every device of one 2D mesh, >= 2 devices on the axis and a scattered
 // extent that splits into G tile blocks (TT_FATAL otherwise). scatter_dim is canonical. Returns G.
@@ -63,7 +71,7 @@ uint32_t check_group(const Tensor& input_tensor, const Tensor& weight, int32_t c
 
 namespace ttnn::prim {
 
-Tensor matmul_reduce_scatter_prefill(
+std::vector<Tensor> matmul_reduce_scatter_prefill(
     const Tensor& input_tensor,
     const Tensor& weight,
     const std::optional<Tensor>& output_tensor,

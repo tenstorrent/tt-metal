@@ -17,7 +17,6 @@ from tests.ttnn.unit_tests.operations.transformers.test_chunk_gdn_fused import (
     _const_tiles,
     _fused,
     _fused_vs_phased,
-    _hw_only,
     _make_inputs,
     _run_op,
     _skip_unless_geometry_fits,
@@ -34,7 +33,7 @@ pytestmark = pytest.mark.skipif(not is_blackhole(), reason="chunk_gated_delta_ru
         pytest.param(4, 12, 8, 2, 7, False, id="bh12-nv2np7-nc8"),  # the 27B TP-4 shape, two receivers per head
         pytest.param(4, 12, 7, 2, 3, False, id="bh12-nv2np3-nc7"),  # NC == 2*NP+1: odd/even slot alternation
         pytest.param(1, 4, 3, 4, 2, False, id="bh4-nv4np2-nc3"),  # four v_beta slices, first slot wraparound
-        pytest.param(4, 12, 64, None, None, False, id="bh12-auto-nc64", marks=_hw_only),  # production chunk count
+        pytest.param(4, 12, 64, None, None, False, id="bh12-auto-nc64"),  # production chunk count
         # The producer pool: the extras serve every head, so each receiver credits several producers and each extra
         # hands items to several heads' receivers in turn (the item map of chunk_gdn_fused_map.hpp).
         pytest.param(4, 16, 8, 2, 78, True, id="bh16-pool-nv2p78-nc8"),  # 3 home producers per head + 30 extras
@@ -73,7 +72,6 @@ def test_handoff_checks_config_field():
 
 @pytest.mark.parametrize("handoff_depth", [2, 3], ids=["d2", "d3"])
 @pytest.mark.parametrize("pool", [False, True], ids=["perhead", "pool"])
-@_hw_only
 def test_fused_handoff_checks_launch_stress(device, pool, handoff_depth):
     """200 back-to-back launches with the checks on, each bit-exact against the phased reference: a timing race in
     the sequence flags or the canary shows as a mismatch, a tripped assert, or a C9 timeout under the watcher. Per
