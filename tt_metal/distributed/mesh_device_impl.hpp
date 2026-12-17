@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -227,6 +228,8 @@ private:
     // to experimental::StartTensorPrefetcher; torn down in close_impl() before the
     // rest of the mesh shutdown so any in-flight kernel completes against live resources.
     std::unique_ptr<TensorPrefetcherManager> tensor_prefetcher_;
+    // Bench-branch close hooks: detach DRISC service device seats while device L1 is still live.
+    std::vector<std::function<void()>> close_hooks_;
 
     // The one pinned host region backing this mesh's D2H2H2D's D2H sockets. Lazily constructed on the
     // first host_region() call; released in close_impl() so the pin is dropped while the
@@ -424,6 +427,7 @@ public:
     // WaitForCqOnTensorPrefetcher(cq) if a Tensor prefetcher is running on this mesh, deciding
     // under the API lock. Returns false, having done nothing, if none is. Does not create the manager.
     bool wait_for_cq_on_tensor_prefetcher_if_active(MeshCommandQueue& cq) const;
+    void add_close_hook(std::function<void()> hook) { close_hooks_.push_back(std::move(hook)); }
     // Created on first use. One per mesh: the region is provisioned against this device's
     // PCIe endpoint, so two meshes cannot share one. A handle, so a holder that may outlive
     // this mesh (RingAlias) keeps the object valid; see host_region_. After close() it

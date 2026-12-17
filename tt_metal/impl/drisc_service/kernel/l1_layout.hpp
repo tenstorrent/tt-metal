@@ -31,11 +31,11 @@ constexpr uint32_t BATCH_WINDOWS_START = (MEM_DRISC_MAP_END - BATCH_WINDOWS_SIZE
 // Per-client CMD_STREAM state in unused firmware window below BATCH_WINDOWS_START (leaves 96 KB BounceArena
 // untouched!). Per slot (512 B): [0..255]   4x64B StreamDesc ring (supports pipelining up to 4 queued CMD_STREAMs),
 //                   [256..383] 8x16B receiver ACK slots,
-//                   [384..511] 128 B reserved per-slot sidecar.
+//                   [384..511] 32x4B MoE indirect loads[] array.
 constexpr uint32_t STREAM_DESC_SLOTS = 4;
 constexpr uint32_t STREAM_DESC_STRIDE = 64;
-constexpr uint32_t STREAM_SLOT_RESERVED_BYTES = 128u;
-constexpr uint32_t STREAM_SLOT_SIZE = STREAM_DESC_SLOTS * STREAM_DESC_STRIDE + 128u + STREAM_SLOT_RESERVED_BYTES;
+constexpr uint32_t STREAM_LOADS_BYTES = tt::tt_metal::internal::drisc_service::abi::STREAM_MAX_LOADS * sizeof(uint32_t);
+constexpr uint32_t STREAM_SLOT_SIZE = STREAM_DESC_SLOTS * STREAM_DESC_STRIDE + 128u + STREAM_LOADS_BYTES;
 constexpr uint32_t STREAM_STATE_SIZE = tt::tt_metal::internal::drisc_service::abi::MAX_CLIENTS * STREAM_SLOT_SIZE;
 constexpr uint32_t STREAM_STATE_START = (BATCH_WINDOWS_START - STREAM_STATE_SIZE) & ~(PCIE_ALIGNMENT - 1);
 
@@ -52,6 +52,9 @@ constexpr uint32_t stream_desc_addr(uint32_t slot, uint32_t desc_idx = 0) {
 }
 constexpr uint32_t stream_ack_addr(uint32_t slot, uint32_t r) {
     return STREAM_STATE_START + slot * STREAM_SLOT_SIZE + STREAM_DESC_SLOTS * STREAM_DESC_STRIDE + r * 16u;
+}
+constexpr uint32_t stream_loads_addr(uint32_t slot) {
+    return STREAM_STATE_START + slot * STREAM_SLOT_SIZE + STREAM_DESC_SLOTS * STREAM_DESC_STRIDE + 128u;
 }
 constexpr uint32_t stream_sent_scratch_addr(uint32_t /*slot*/, uint32_t /*r*/) { return SCRATCH + 16u; }
 

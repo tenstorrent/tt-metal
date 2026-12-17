@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -28,6 +29,7 @@
 #include <tt-umd/io_window/io_window.hpp>
 #include <tt-umd-workload/cluster.hpp>
 
+#include "distributed/mesh_device_impl.hpp"
 #include "impl/buffers/dram_sender_topology.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/drisc_service/kernel/l1_layout.hpp"
@@ -36,6 +38,7 @@
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "llrt/tt_elffile.hpp"
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 namespace tt::tt_metal::internal::drisc_service {
 
@@ -66,6 +69,7 @@ static_assert(max_clients_per_seat == abi::MAX_CLIENTS);
 static_assert(queue_capacity == abi::CLIENT_QUEUE_CAPACITY);
 static_assert(max_batch_copies == abi::BATCH_MAX_COMMANDS);
 static_assert(stream_max_recv == abi::STREAM_MAX_RECV);
+static_assert(stream_max_loads == abi::STREAM_MAX_LOADS);
 static_assert(stream_max_txn_bytes == l1::BOUNCE_BUFFER_SIZE / 2);
 static_assert(stream_dram_alignment == DRAM_ALIGNMENT);
 static_assert(num_nocs == NUM_NOCS);
@@ -127,6 +131,26 @@ ll_api::ElfFile load_service_image(const std::string& path) {
         build.abi_version,
         abi::ABI_VERSION);
     return image;
+}
+
+bool service_image_valid(const std::string& path) {
+    if (!std::filesystem::is_regular_file(path)) {
+        return false;
+    }
+    try {
+        ll_api::ElfFile image;
+        image.ReadImage(path);
+        uint64_t build_vaddr = 0;
+        const std::span<std::byte> bytes = image.GetSectionContents(abi::BUILD_BLOCK_SECTION, build_vaddr);
+        if (bytes.size() < sizeof(abi::KernelBuildBlock)) {
+            return false;
+        }
+        abi::KernelBuildBlock build{};
+        std::memcpy(&build, bytes.data(), sizeof(build));
+        return build.magic == abi::BUILD_BLOCK_MAGIC && build.abi_version == abi::ABI_VERSION;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 }  // namespace
@@ -726,10 +750,116 @@ DeviceSeat SeatClientImpl::device_seat() const {
         .bank_size = seat_.bank_size,
         .stream_desc_addr = l1::stream_desc_addr(slot_, 0),
         .stream_ack_base = l1::stream_ack_addr(slot_, 0),
+        .stream_loads_addr = l1::stream_loads_addr(slot_),
     };
 }
 
 tt::umd::Cluster& metal_umd_cluster() { return *tt::tt_metal::MetalContext::instance().get_cluster().get_driver(); }
+
+void at_mesh_close(tt::tt_metal::distributed::MeshDevice& mesh_device, std::function<void()> hook) {
+    mesh_device.impl().add_close_hook(std::move(hook));
+}
+
+std::array<std::pair<uint32_t, uint32_t>, num_nocs> bank_seat_noc0_xy(ChipId chip, uint32_t bank) {
+    auto& cluster = metal_umd_cluster();
+    const metal_SocDescriptor soc = soc_descriptor(cluster, chip);
+    const auto seats = bank_seats(cluster, chip, soc, bank);
+    return {{
+        {seats[0].id.noc0_x, seats[0].id.noc0_y},
+        {seats[1].id.noc0_x, seats[1].id.noc0_y},
+    }};
+}
+
+std::pair<uint32_t, uint32_t> worker_noc0_xy(ChipId chip, uint32_t logical_x, uint32_t logical_y) {
+    auto& cluster = metal_umd_cluster();
+    const auto noc0 = cluster.get_soc_descriptor(chip).translate_coord_to(
+        tt::umd::CoreCoord(logical_x, logical_y, tt::CoreType::TENSIX, tt::CoordSystem::LOGICAL),
+        tt::CoordSystem::NOC0);
+    return {static_cast<uint32_t>(noc0.x), static_cast<uint32_t>(noc0.y)};
+}
+
+bool seats_acquirable(tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t num_banks) {
+    if (num_banks == 0 || mesh_device.arch() != tt::ARCH::BLACKHOLE) {
+        return false;
+    }
+    try {
+        const auto& ctx = tt::tt_metal::MetalContext::instance();
+        // Watcher's Tensix NoC sanitizer rejects inline DW writes to DRAM cores and writes to DRISC mailbox/queue L1.
+        if (ctx.rtoptions().get_watcher_enabled()) {
+            return false;
+        }
+        const auto& metal_cluster = ctx.get_cluster();
+        if (metal_cluster.get_target_device_type() != tt::TargetDevice::Silicon) {
+            return false;
+        }
+        auto* umd = metal_cluster.get_driver().get();
+        if (umd == nullptr) {
+            return false;
+        }
+        const auto* cluster_desc = umd->get_cluster_description();
+        if (cluster_desc == nullptr) {
+            return false;
+        }
+        const auto devices = mesh_device.get_devices();
+        if (devices.empty()) {
+            return false;
+        }
+        const std::string& root = runtime_options().get_root_dir();
+        if (!service_image_valid(elf_path(root, 0)) || !service_image_valid(elf_path(root, 1))) {
+            return false;
+        }
+        for (auto* dev : devices) {
+            const ChipId chip = dev->id();
+            if (!cluster_desc->is_chip_mmio_capable(chip)) {
+                return false;
+            }
+            const metal_SocDescriptor& soc = metal_cluster.get_soc_desc(chip);
+            if (num_banks > soc.get_num_dram_views()) {
+                return false;
+            }
+            for (uint32_t bank = 0; bank < num_banks; ++bank) {
+                const auto seats = bank_seats(*umd, chip, soc, bank);
+                for (uint32_t noc = 0; noc < num_nocs; ++noc) {
+                    const auto lock = SeatLock::try_acquire_client(seats[noc].id);
+                    if (!lock.has_value()) {
+                        return false;
+                    }
+                    const DriscCore core(*umd, chip, seats[noc].translated);
+                    const uint32_t st = core.read_l1_u32(abi::L1CommandBlockLayout::state_addr);
+                    if (st == abi::SERVICE_RUNNING || st == abi::SERVICE_STOPPING) {
+                        abi::KernelBuildBlock build{};
+                        core.read_l1(abi::L1CommandBlockLayout::build_addr, &build, sizeof(build));
+                        const bool ours =
+                            build.magic == abi::BUILD_BLOCK_MAGIC && build.abi_version == abi::ABI_VERSION;
+                        if (!ours) {
+                            if (!lock->sole()) {
+                                return false;
+                            }
+                            continue;
+                        }
+                        bool has_free_slot = false;
+                        for (uint32_t s = 0; s < abi::MAX_CLIENTS; ++s) {
+                            if (abi::slot_word_type(core.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(s))) !=
+                                abi::SLOT_ATTACH) {
+                                has_free_slot = true;
+                                break;
+                            }
+                        }
+                        if (!has_free_slot) {
+                            return false;
+                        }
+                    } else if (st != abi::SERVICE_STOPPED && !lock->sole()) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    } catch (const std::exception& e) {
+        log_debug(tt::LogMetal, "drisc_service: seats_acquirable probe failed: {}", e.what());
+        return false;
+    }
+}
 
 Client::Client(
     tt::umd::Cluster& cluster,

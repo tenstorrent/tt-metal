@@ -13,14 +13,19 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <tt-metalium/vocabulary/device_types.hpp>
 
+namespace tt::tt_metal::distributed {
+class MeshDevice;
+}
 namespace tt::umd {
 class Cluster;
 struct CoreCoord;
@@ -35,8 +40,9 @@ inline constexpr uint32_t max_clients_per_seat = 8;
 inline constexpr uint32_t queue_capacity = 8;
 // Most copies one issue_batch() carries.
 inline constexpr uint32_t max_batch_copies = 64;
-// CMD_STREAM limits (matched against abi::STREAM_MAX_RECV / l1::BOUNCE_BUFFER_SIZE).
+// CMD_STREAM limits (matched against abi::STREAM_MAX_RECV / abi::STREAM_MAX_LOADS / l1::BOUNCE_BUFFER_SIZE).
 inline constexpr uint32_t stream_max_recv = 8;
+inline constexpr uint32_t stream_max_loads = 32;
 // Largest single CMD_STREAM DMA transaction guaranteed never to wrap-deadlock BounceArena (BOUNCE_BUFFER_SIZE / 2).
 inline constexpr uint32_t stream_max_txn_bytes = 48 * 1024;
 inline constexpr uint32_t stream_dram_alignment = 64;
@@ -106,9 +112,17 @@ struct DeviceSeat {
     uint64_t bank_size = 0;
     uint32_t stream_desc_addr = 0;
     uint32_t stream_ack_base = 0;
+    uint32_t stream_loads_addr = 0;
 };
 
 tt::umd::Cluster& metal_umd_cluster();
+void at_mesh_close(tt::tt_metal::distributed::MeshDevice& mesh_device, std::function<void()> hook);
+std::array<std::pair<uint32_t, uint32_t>, num_nocs> bank_seat_noc0_xy(ChipId chip, uint32_t bank);
+std::pair<uint32_t, uint32_t> worker_noc0_xy(ChipId chip, uint32_t logical_x, uint32_t logical_y);
+// True when client locks and a free client slot can be acquired on both DRISC seats of banks [0, num_banks) on every
+// local chip of `mesh_device` (Blackhole MMIO-capable silicon, Watcher disabled, ABI-matching service ELFs present, no
+// seat held exclusively or exhausted). Releases every probe lock before returning and never boots or mutates a DRISC.
+bool seats_acquirable(tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t num_banks);
 
 // One client's attachment to the service on one seat, made by a Client. Attaching launches the kernel when none runs;
 // destruction detaches. If the process dies first, the KMD detaches on its behalf and the OS drops its seat lock. Not

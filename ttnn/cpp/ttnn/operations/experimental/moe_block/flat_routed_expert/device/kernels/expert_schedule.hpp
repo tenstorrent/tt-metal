@@ -348,13 +348,65 @@ inline void build_schedule(
 // Reads the inputs (runtime args from `args`, see Inputs) into `scratch` (this RISC's two buffers of CB 7:
 // schedule_scratch) and builds the schedule: the plain order, pinned when it applies, its ring regions.
 template <uint32_t local_experts>
-inline void load_schedule(ExpertSchedule& schedule, uint32_t args, uint32_t scratch) {
+inline void load_schedule(ExpertSchedule& schedule, uint32_t args, uint32_t scratch, bool leader = false) {
     static_assert(local_experts <= flat_options::max_experts);
     constexpr uint32_t buffer_bytes = flat_options::schedule_scratch_bytes;
     const uint32_t counts_address = moe_block_args::arg(args), regions_address = moe_block_args::arg(args + 1);
     const uint32_t row_bytes = moe_block_args::arg(args + 2);
     const uint32_t lowest_tokens = moe_block_args::arg(args + 3), highest_tokens = moe_block_args::arg(args + 4);
     const uint32_t ids_address = moe_block_args::arg(args + 5), ids_bytes = moe_block_args::arg(args + 6);
+    if constexpr (flat_options::schedule_pull) {
+        // (LAB) one leader reads the DRAM rows; its compact table (counts at [0, max), regions at [max, 2 max) per local
+        // expert) sits in CB 7's fifth buffer, published by its semaphore schedule_ready_sem; everyone else pulls it
+        constexpr uint32_t mx = flat_options::max_experts;
+        static_assert(8 * mx <= buffer_bytes);
+        const uint32_t shared = get_write_ptr(tt::CBIndex::c_7) + 4 * buffer_bytes;
+        volatile tt_l1_ptr uint32_t* table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(leader ? shared : scratch);
+        if (leader) {
+            auto dram_aligned = [](uint32_t b) { return (b + DRAM_ALIGNMENT - 1) / DRAM_ALIGNMENT * DRAM_ALIGNMENT; };
+            const uint32_t row_read_bytes = dram_aligned(row_bytes);
+            const uint32_t ids_l1 = scratch + row_read_bytes;
+            noc_async_read(
+                TensorAccessor(flat_acc::counts, counts_address, row_bytes).get_noc_addr(0), scratch, row_read_bytes);
+            noc_async_read(
+                TensorAccessor(flat_acc::regions, regions_address, row_bytes).get_noc_addr(0),
+                scratch + buffer_bytes,
+                row_read_bytes);
+            noc_async_read(
+                TensorAccessor(flat_acc::ids, ids_address, ids_bytes).get_noc_addr(0), ids_l1, dram_aligned(ids_bytes));
+            noc_async_read_barrier();
+            volatile tt_l1_ptr uint32_t* counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+            volatile tt_l1_ptr uint32_t* regions = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + buffer_bytes);
+            volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1);
+            for (uint32_t e = 0; e < local_experts; ++e) {
+                table[e] = counts[ids[e]];
+                table[mx + e] = regions[ids[e]];
+            }
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(flat_options::schedule_ready_sem)) = 1;
+        } else {
+            constexpr uint32_t lxy = flat_options::schedule_leader_xy;
+            const uint64_t ready =
+                get_noc_addr(lxy >> 16, lxy & 0xFFFF, get_semaphore(flat_options::schedule_ready_sem));
+            do {
+                noc_async_read(ready, scratch, 4);
+                noc_async_read_barrier();
+                invalidate_l1_cache();
+            } while (table[0] == 0);
+            noc_async_read(get_noc_addr(lxy >> 16, lxy & 0xFFFF, shared), scratch, 8 * mx);
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+        }
+        build_schedule(
+            schedule,
+            local_experts,
+            lowest_tokens,
+            highest_tokens,
+            [&](uint32_t expert) { return table[expert]; },
+            [&](uint32_t expert) { return table[mx + expert]; });
+        pin_hot_expert(schedule);
+        assign_ring_regions(schedule);
+        return;
+    }
     // (DRAM reads land at the DRAM read alignment: the host's flat_schedule_scratch_bytes rounds both the same way)
     auto dram_aligned = [](uint32_t bytes) { return (bytes + DRAM_ALIGNMENT - 1) / DRAM_ALIGNMENT * DRAM_ALIGNMENT; };
     const uint32_t row_read_bytes = dram_aligned(row_bytes);
