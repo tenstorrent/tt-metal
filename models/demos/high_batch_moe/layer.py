@@ -256,7 +256,14 @@ class MoE:
 
         def body():
             ttnn.generic_op(sh[1], sh[0])
-            point = (lc.KP + 1) // 2 if lc.C == 8 else (2 * lc.KP + 2) // 3
+            # Lists wait for the shared expert. Queueing them too early stalls later
+            # dispatch calls. The longer HiFi2 shared path benefits from a later handoff.
+            if lc.C == 8:
+                point = (lc.KP + 1) // 2
+            elif sc.w_dt == ttnn.bfloat8_b and lc.KP >= 8:
+                point = lc.KP - lc.KP // 8
+            else:
+                point = (2 * lc.KP + 2) // 3
             ep.dispatch(*dispatch, after=point, submit=lambda: ttnn.generic_op(ls[1], ls[0]))
 
         mesh.load_sub_device_manager(self.mgr)
