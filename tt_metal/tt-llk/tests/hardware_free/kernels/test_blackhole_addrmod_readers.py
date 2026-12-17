@@ -17,7 +17,7 @@ PINNED = {
     "common/inc/sfpu/experimental/ckernel_sfpu_deepseek_top32_rm.h",
     "common/inc/sfpu/experimental/ckernel_sfpu_generalized_moe_gate_topk_single_face.h",
     "common/inc/sfpu/experimental/ckernel_sfpu_topk_pack_indices.h",
-    # main's SFPU face-walk helpers (#60722): ADDR_MOD_6 / ADDR_MOD_7 at their hw_configure invariants. No production kernel includes them next to a matmul
+    # main's SFPU face-walk helpers: ADDR_MOD_6 / ADDR_MOD_7 at their hw_configure invariants. No production kernel includes them next to a matmul
     # on main 1c4bbca7db25 (the only includers are in tt-llk).
     "llk_lib/sfpu/eltwise.h",
     "llk_lib/sfpu/span.h",

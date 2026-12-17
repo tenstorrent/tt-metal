@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""The grid table of helpers/matmul_prod_keys.py is the one of llk_matmul_forms.h: parsed from the header, so a cell the kernels do not keep
-on main's form is not kept by the harness either. Host-only: no toolchain, no device."""
+"""The grid tables of helpers/matmul_prod_keys.py are the ones of llk_matmul_forms.h (the kernels' cells, nb = 1) and matmul_harness_forms.h (the harness cells of
+nb > 1): parsed from the headers, so a cell the kernels do not keep on main's form is not kept by the harness either. Host-only: no toolchain, no device.
+"""
 
 from __future__ import annotations
 
@@ -15,19 +16,57 @@ from helpers.llk_params import MathFidelity
 HEADER = (
     Path(__file__).resolve().parents[3] / "tt_llk_blackhole/llk_lib/llk_matmul_forms.h"
 ).read_text()
+HARNESS_HEADER = (
+    Path(__file__).resolve().parents[2] / "helpers/include/matmul_harness_forms.h"
+).read_text()
 
 
-def _header_cells():
-    part = HEADER.partition("matmul_grid_main_cells[] = {")[2].split("};")[0]
+def _table_cells(header, table):
+    part = header.partition(table + "[] = {")[2].split("};")[0]
     return [
         int(lit.replace("'", ""), 16) for lit in re.findall(r"0x[0-9a-fA-F']+", part)
     ]
+
+
+def _header_cells():
+    """The kernels' table and the harness table, as one list sorted by value."""
+    return sorted(_production_cells() + _harness_cells())
+
+
+def _production_cells():
+    return _table_cells(HEADER, "matmul_grid_main_cells")
+
+
+def _harness_cells():
+    return _table_cells(HARNESS_HEADER, "matmul_harness_grid_main_cells")
 
 
 def _kept_rows(cells):
     # a cell with a format that has no short name in matmul_prod_keys can never be asked for, so the table leaves it out
     rows = [matmul_prod_keys._decode_grid_cell(cell) for cell in cells]
     return [row for row in rows if None not in row[3:6]]
+
+
+def test_production_table_holds_only_blocks_of_one_inner_block():
+    # the kernels pass nb = 1 (the lowest nibble of a literal); the cells of nb > 1 are the harness table's
+    cells = _production_cells()
+    assert cells, "matmul_grid_main_cells not found in llk_matmul_forms.h"
+    assert cells == sorted(
+        set(cells)
+    ), "the production table is not strictly increasing"
+    assert all((cell & 0xF) == 1 for cell in cells)
+
+
+def test_harness_table_holds_only_blocks_of_several_inner_blocks():
+    cells = _harness_cells()
+    assert cells, "matmul_harness_grid_main_cells not found in matmul_harness_forms.h"
+    assert cells == sorted(set(cells)), "the harness table is not strictly increasing"
+    assert all((cell & 0xF) > 1 for cell in cells)
+    assert not set(cells) & set(_production_cells())
+    assert list(matmul_prod_keys._HARNESS_GRID_MAIN_ROWS) == _kept_rows(cells)
+    assert list(matmul_prod_keys._PROD_GRID_MAIN_ROWS) == _kept_rows(
+        _production_cells()
+    )
 
 
 def test_grid_main_table_has_every_header_cell():

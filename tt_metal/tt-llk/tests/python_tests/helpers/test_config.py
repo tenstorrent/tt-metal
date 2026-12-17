@@ -98,6 +98,7 @@ from .stimuli_config import StimuliConfig
 from .target_config import TestTargetConfig
 from .test_variant_parameters import (
     IN_TILE_DIMS,
+    MATMUL_PRODUCTION,
     NUM_FACES,
     PACK_API_GEOMETRY,
     RuntimeParameter,
@@ -178,6 +179,14 @@ class TestConfig:
     CODE_SHIFT: ClassVar[int] = LLK_CODE_SHIFT
 
     # === STATIC VARIABLES ===
+
+    # The test sources whose packer input follows the output format family as production's data_format.cpp does when a template carries PACK_SRC_FROM_OUTPUT:
+    # the matmul test (its pack thread runs production's pack_block through pack_api_shim.h) and the untilize tests (production_pack_src)
+    PACK_SRC_FROM_OUTPUT_TESTS: ClassVar[tuple] = (
+        "matmul_test.cpp",
+        "pack_untilize_test.cpp",
+        "fast_untilize_test.cpp",
+    )
 
     # Architecture Selection
     ARCH_NON_COMPUTE: ClassVar[str]
@@ -1357,7 +1366,7 @@ class TestConfig:
         if os.path.basename(str(test_name)) == "matmul_test.cpp":
             templates, runtimes = TestConfig._matmul_test_params(templates, runtimes)
         elif os.path.basename(str(test_name)) == "matmul_dyn_switch_test.cpp":
-            # this kernel reads the same parameters from the run-time struct, as matmul_test.cpp did before it took them as templates
+            # this kernel reads the same parameters from the run-time struct
             # LOOP_FACTOR is template-only: it stays a template here
             names = (
                 "UNPACK_TRANS_FACES",
@@ -1380,6 +1389,9 @@ class TestConfig:
         if TestConfig.SPEED_OF_LIGHT:
             templates = templates + runtimes
             runtimes = []
+            compile_time_formats = True
+        # LLK_MATMUL_PACK_CTFMT=1: compile-time formats, as a ttnn kernel reconfigures the packer to constant CB formats
+        if os.environ.get("LLK_MATMUL_PACK_CTFMT") == "1":
             compile_time_formats = True
         # A test that packs through pack_api_shim.h (uses_pack_api_shim) on Blackhole has its output geometry as a run-time parameter: the shim's
         # descriptor values as a template, so variants split per geometry as production's descriptors do
@@ -1409,6 +1421,19 @@ class TestConfig:
             # a PerfConfig builds each run type from its run_configs
             for run_templates, _, _ in getattr(self, "run_configs", []):
                 run_templates.append(geometry)
+        # LLK_MATMUL_PRODUCTION=1: matmul_test as a ttnn kernel's plain matmul_block compiles today, none of the harness's unpack and math opt-ins
+        if (
+            os.environ.get("LLK_MATMUL_PRODUCTION") == "1"
+            and os.path.basename(str(test_name)) == "matmul_test.cpp"
+            and not any(type(t).__name__ == "MATMUL_MATH_HARNESS" for t in templates)
+        ):
+            templates = MATMUL_PRODUCTION.apply_acc(
+                templates, runtimes, formats, dest_acc
+            )
+            for run_templates, run_runtimes, _ in getattr(self, "run_configs", []):
+                run_templates[:] = MATMUL_PRODUCTION.apply_acc(
+                    run_templates, run_runtimes, formats, dest_acc
+                )
 
         # Artefact directory is always relative to ARTEFACTS_DIR. An absolute
         # test_name is the C++ driver path; keep a sources/<basename> artefact
@@ -1479,6 +1504,12 @@ class TestConfig:
                 # `formats` may be an InputOutputFormat (carries the hint) or a
                 # FormatConfig (doesn't); fall back to None for the latter.
                 register_format_hint=getattr(formats, "register_format_hint", None),
+                # only the sources above turn the packer input family on: the other tests that carry the template keep their inference
+                pack_src_from_output=os.path.basename(str(self.test_name))
+                in TestConfig.PACK_SRC_FROM_OUTPUT_TESTS
+                and any(
+                    getattr(t, "pack_src_from_output", False) for t in self.templates
+                ),
             )
             self.pack_size = TILE_SIZES.get(self.formats_config[0].output_format, 128)
             self.unpack_size_a = TILE_SIZES.get(
@@ -1531,6 +1562,15 @@ class TestConfig:
                     self.unpack_size_a = (self.unpack_size_a // temp_num_faces_A) * (
                         itd_param.in0_r_dim // self.variant_stimuli.face_r_dim
                     )
+
+        # A matmul with per-operand tile geometry strides each unpacker by the L1 tile size of its own operand
+        if (
+            self.variant_stimuli
+            and self.variant_stimuli.operand_unpack_words is not None
+        ):
+            self.unpack_size_a, self.unpack_size_b = (
+                self.variant_stimuli.operand_unpack_words
+            )
 
         # We need to call this here because this function generates serialisation format need for writing RTs to L1,
         # Which is needed by execution part of test infra
@@ -1682,6 +1722,27 @@ class TestConfig:
     def _variant_hash_inputs(self) -> List[str]:
         return []
 
+    def _matmul_pack_const(self) -> bool:
+        """Whether the matmul test packs with a compile-time constant tile count (MATMUL_PACK_CONST, MATMUL_CONST_*), as ttnn's kernels call pack_block.
+
+        The default of a build with compile-time formats (ttnn's constant CB formats); a build with run-time formats keeps the run-time count.
+        LLK_MATMUL_PACK_CONST=0 keeps the run-time count of a compile-time-format build, 1 asks for the constant count with run-time formats too.
+        """
+        if (
+            TestConfig.SPEED_OF_LIGHT
+            or TestConfig.CHIP_ARCH != ChipArchitecture.BLACKHOLE
+            or os.path.basename(str(self.test_name)) != "matmul_test.cpp"
+        ):
+            return False
+        env = os.environ.get("LLK_MATMUL_PACK_CONST")
+        if env == "0":
+            return False
+        names = {type(p).__name__ for p in self.runtimes}
+        return (env == "1" or self.compile_time_formats) and {
+            "CRK_TILE_DIMM",
+            "NUM_TILES_IN_BLOCK",
+        } <= names
+
     def generate_variant_hash(self):
         NON_COMPILATION_ARGUMENTS = [
             "run_configs",
@@ -1721,6 +1782,17 @@ class TestConfig:
             if field_name not in NON_COMPILATION_ARGUMENTS
             and field_name not in self.VARIANT_HASH_SKIP
         ] + self._variant_hash_inputs()
+        # a constant pack count compiles the tile dims and the block count in as constants (MATMUL_CONST_*): two shapes are two ELFs
+        if self._matmul_pack_const():
+            for parameter in self.runtimes:
+                if type(parameter).__name__ == "CRK_TILE_DIMM":
+                    temp_str.append(
+                        str(("MATMUL_CONST_DIMS", parameter.r_dimm, parameter.c_dimm))
+                    )
+                if type(parameter).__name__ == "NUM_TILES_IN_BLOCK":
+                    temp_str.append(
+                        str(("MATMUL_CONST_NTB", parameter.num_tiles_in_block))
+                    )
 
         # Header and source search dirs decide which copy of a given relative
         # include a driver compiles against, so they are compilation inputs.
@@ -2177,6 +2249,18 @@ class TestConfig:
 
         for parameter in self.templates:
             header_content.append(parameter.convert_to_cpp())
+        # the matmul tile dims also as compile-time constants, for the pack thread (ttnn passes pack_block a constant count)
+        if self._matmul_pack_const():
+            header_content.append("#define MATMUL_PACK_CONST 1")
+            for parameter in self.runtimes:
+                if type(parameter).__name__ == "CRK_TILE_DIMM":
+                    header_content.append(
+                        f"#define MATMUL_CONST_DIMS\nconstexpr std::uint32_t MATMUL_CONST_RT = {parameter.r_dimm}, MATMUL_CONST_CT = {parameter.c_dimm};"
+                    )
+                if type(parameter).__name__ == "NUM_TILES_IN_BLOCK":
+                    header_content.append(
+                        f"constexpr std::uint32_t MATMUL_CONST_NTB = {parameter.num_tiles_in_block};"
+                    )
 
         if self.compile_time_formats:
             header_content.extend(self.generate_compile_time_data_formats())
@@ -2618,6 +2702,12 @@ class TestConfig:
 
                 if not self.compile_time_formats:
                     optional_kernel_flags += " -DRUNTIME_FORMATS"
+
+                # As the JIT's descriptors, the pack thread knows whether an operand unpacks to DEST.
+                if name == "pack":
+                    optional_kernel_flags += (
+                        f" -DLLK_UNPACK_TO_DEST_ANY={int(bool(self.unpack_to_dest))}"
+                    )
 
                 # Only TRISC0 has the vector unit on Quasar. The flag is after
                 # ARCH_COMPUTE so it overrides the march implied by -mcpu.

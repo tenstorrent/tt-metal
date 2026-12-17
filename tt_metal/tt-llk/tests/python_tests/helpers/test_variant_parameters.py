@@ -5,10 +5,12 @@
 import math
 import os
 import struct
+import zlib
 from abc import ABC, abstractmethod
 from ctypes import c_uint32
 from dataclasses import dataclass, field
 from enum import IntEnum
+from types import SimpleNamespace
 from typing import ClassVar
 
 from .chip_architecture import ChipArchitecture, get_chip_architecture, quasar_variant
@@ -218,6 +220,175 @@ class MATMUL_REUSE_DIR(TemplateParameter):
         return [MATMUL_REUSE_DIR(d)] if d else []
 
 
+@dataclass(init=False, repr=False, eq=False)
+class MATMUL_PRODUCTION(TemplateParameter):
+    """matmul_test as a ttnn kernel's plain matmul_block_init / matmul_block compiles today (LLK_MATMUL_PRODUCTION=1): no unpack or math
+    opt-in of the harness, and the reuse direction the compute API resolves without formats or block keys (matmul_api_reuse_dir): 0, but
+    at LoFi with full sync mode 3, which folds to matmul_reuse_dir of in0, in1 and the block where those are constants (bmm's CBs and
+    subblock). Not a dataclass field: it adds no report column; the repr holds the direction for the variant hash.
+    """
+
+    # apply_acc drops the form keys that carry the flag: the production build packs from the output format family as they do
+    pack_src_from_output = True
+
+    # the templates whose defines pick unpack or math forms other than a plain matmul_block's (matmul_test.cpp also ignores them)
+    OPT_INS = frozenset(
+        (
+            "MATMUL_REUSE_DIR",
+            "MATMUL_PHASE_ELIDE",
+            "MATMUL_FORM_KEYS",
+            "MATMUL_TRUE_MAIN",
+            "MATMUL_FORCE_FORM",
+            "MATMUL_ROW_MOP",
+            "MATMUL_ROW_END_FOLD",
+            "MATMUL_K_LOOP",
+            "MATMUL_STREAM_NARROW",
+            "MATMUL_STREAM_Z",
+            "MATMUL_UNPACK_TTSYNC",
+            "MATMUL_UNPACK_TTSYNC_EXCL",
+            "MATMUL_PROD_KEYS",
+        )
+    )
+
+    def __init__(self, prod_dir: int = 0, kernel_formats: tuple = ()):
+        self.prod_dir = prod_dir
+        # LLK_MATMUL_PROD_NO_ELIDE=1: the requested fidelity, for a bit-exact comparison against the phase elision
+        self.no_elide = os.environ.get("LLK_MATMUL_PROD_NO_ELIDE") == "1"
+        # LLK_MATMUL_PACK_TILES=1: the key's production kernel packs per tile (minimal_matmul's pack_tile<true>), not pack_block
+        self.pack_tiles = os.environ.get("LLK_MATMUL_PACK_TILES") == "1"
+        # every CB format of the key's production kernel (MATMUL_KERNEL_FORMATS, the formats matmul_kernel_ttsync reads)
+        self.kernel_formats = tuple(kernel_formats)
+
+    def __repr__(self) -> str:
+        return f"MATMUL_PRODUCTION({self.prod_dir}{', no_elide' if self.no_elide else ''}{', pack_tiles' if self.pack_tiles else ''}{', ' + '+'.join(self.kernel_formats) if self.kernel_formats else ''})"
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"#define MATMUL_PRODUCTION\nconstexpr std::uint32_t MATMUL_PROD_DIR = {self.prod_dir};"
+            + "\nconstexpr std::uint8_t MATMUL_KERNEL_FORMATS[] = {"
+            + ", ".join(
+                f"static_cast<std::uint8_t>(DataFormat::{f})"
+                for f in (self.kernel_formats or ("Invalid",))
+            )
+            + "};"
+            + ("\n#define MATMUL_PROD_NO_ELIDE" if self.no_elide else "")
+            + ("\n#define MATMUL_PACK_TILES" if self.pack_tiles else "")
+        )
+
+    @staticmethod
+    def production_dir(
+        formats, math_fidelity, dest_sync, ct_dim, rt_dim, throttle=0
+    ) -> int:
+        """matmul_api_reuse_dir of a plain call: 0 at half sync (an Invalid output counts as Float32) and off LoFi; at LoFi full sync
+        mode 3 folds to matmul_reuse_dir (no two-row scheme), which is 0 unless in0 and in1 pair a 32-bit and a fast format.
+        """
+        if dest_sync != DestSync.Full:
+            return 0
+        return matmul_reuse_dir_for(
+            formats, math_fidelity, ct_dim, rt_dim, dest_sync, True, throttle
+        )
+
+    @staticmethod
+    def kernel_formats_of(formats, math_fidelity, dest_sync, dest_acc, dims) -> tuple:
+        """The format of every CB of the key's production kernel, one entry per CB as unpack_src_format holds them (the LoFi rules count
+        Float32 CBs): unpack_cb_formats of LLK_MATMUL_KERNEL_FORMATS_MAP (a TSV as mm-census census_prod/keys_cbfmt.tsv; its first variant
+        where a key has several), else in0, in1, the
+        output and a partials CB (Float32 with a 32-bit DEST); plus LLK_MATMUL_KERNEL_FORMATS (DataFormat names joined by +).
+        """
+        own = (
+            formats.input_format.name,
+            formats.input_format_B.name,
+            formats.output_format.name,
+        )
+        extra = tuple(
+            f for f in os.environ.get("LLK_MATMUL_KERNEL_FORMATS", "").split("+") if f
+        )
+        path = os.environ.get("LLK_MATMUL_KERNEL_FORMATS_MAP")
+        partials = (
+            "Float32"
+            if dest_acc == DestAccumulation.Yes
+            else formats.output_format.name
+        )
+        if not path:
+            return own + (partials,) + extra
+        import csv
+
+        key = (
+            formats.input_format.name,
+            formats.input_format_B.name,
+            formats.output_format.name,
+            math_fidelity.name,
+            str(dest_acc == DestAccumulation.Yes),
+            str(dest_sync == DestSync.Full),
+            str(dims.r_dimm),
+            str(dims.c_dimm),
+            str(dims.k_dimm),
+        )
+        for r in csv.DictReader(open(path), delimiter="\t"):
+            if (
+                r["in1"],
+                r["in0"],
+                r["out"],
+                r["fid"],
+                r["fp32"],
+                r["full"],
+                r["rt"],
+                r["ct"],
+                r["kt"],
+            ) == key:
+                cbs = tuple(
+                    c.split(":", 1)[1]
+                    for c in r["unpack_cb_formats"].split("|")[0].split()
+                    if ":" in c and c.split(":", 1)[1] in DataFormat.__members__
+                )
+                return (cbs or own + (partials,)) + extra
+        return own + (partials,) + extra
+
+    @staticmethod
+    def apply(templates: list, runtimes: list, formats) -> list:
+        """templates without the opt-ins, plus MATMUL_PRODUCTION with the direction of the block (CRK_TILE_DIMM)."""
+        return MATMUL_PRODUCTION.apply_acc(templates, runtimes, formats, None)
+
+    @staticmethod
+    def apply_acc(templates: list, runtimes: list, formats, dest_acc) -> list:
+        """templates without the opt-ins, plus MATMUL_PRODUCTION with the direction of the block (CRK_TILE_DIMM)."""
+        by_name = {type(p).__name__: p for p in list(templates) + list(runtimes)}
+        dims = by_name["CRK_TILE_DIMM"]
+        d = MATMUL_PRODUCTION.production_dir(
+            formats,
+            by_name["MATH_FIDELITY"].math_fidelity,
+            by_name["DEST_SYNC"].dest_sync if "DEST_SYNC" in by_name else DestSync.Half,
+            dims.c_dimm,
+            dims.r_dimm,
+            (
+                by_name["THROTTLE_LEVEL"].throttle_level
+                if "THROTTLE_LEVEL" in by_name
+                else 0
+            ),
+        )
+        return [
+            p
+            for p in templates
+            if type(p).__name__ not in MATMUL_PRODUCTION.OPT_INS
+            and type(p).__name__ != "MATMUL_PRODUCTION"
+        ] + [
+            MATMUL_PRODUCTION(
+                d,
+                MATMUL_PRODUCTION.kernel_formats_of(
+                    formats,
+                    by_name["MATH_FIDELITY"].math_fidelity,
+                    (
+                        by_name["DEST_SYNC"].dest_sync
+                        if "DEST_SYNC" in by_name
+                        else DestSync.Half
+                    ),
+                    dest_acc,
+                    dims,
+                ),
+            )
+        ]
+
+
 class MATMUL_CUSTOM_PACK32(TemplateParameter):
     """matmul_custom_test: the 32-bit operand / output pack traits a ttnn kernel's CB formats give (llk_pack_in32_api,
     llk_pack_out32_api). Picked from the formats the test already reports, so it adds no column.
@@ -291,6 +462,16 @@ class MATMUL_CUSTOM_CB_FORMATS(TemplateParameter):
 
 
 @dataclass
+class MATMUL_FUNC_BLOCKS(TemplateParameter):
+    """Blackhole matmul functional run of several output blocks (LOOP_FACTOR of them) on the real buffers: the output CB holds the result tiles of all of
+    them, and each block is packed behind the previous one (the CB write pointer advances with every block).
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_FUNC_BLOCKS 1"
+
+
+@dataclass
 class MATMUL_LLK_ROW(TemplateParameter):
     """Blackhole matmul math on the LLK row form (row_mop and tile_mop both false: the rows MOP), which matmul_block runs for longer LoFi blocks."""
 
@@ -325,13 +506,76 @@ class MATMUL_ONE_TILE_CALLS(TemplateParameter):
 
 
 @dataclass
-class MATMUL_ROW_MOP(TemplateParameter):
-    """Blackhole matmul math with one MOP per reuse row (row_mop False: none)."""
-
-    row_mop: bool = True
+class MATMUL_TRUE_MAIN(TemplateParameter):
+    """Blackhole matmul cell that runs main's code: the forms table key is 0 whatever the block, so the harness takes none of its opt-ins (see helpers/perf/core.py _true_main_templates)."""
 
     def convert_to_cpp(self) -> str:
-        return "#define MATMUL_ROW_MOP" if self.row_mop else ""
+        return "#define MATMUL_TRUE_MAIN"
+
+
+@dataclass
+class MATMUL_MATH_HARNESS(TemplateParameter):
+    """Marks a test of the math matmul harness (test_math_matmul, perf_math_matmul): LLK_MATMUL_PRODUCTION=1 does not apply to it."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_MATH_HARNESS"
+
+
+# The templates main's form keeps: none keyed by the block (helpers/perf/core.py _TRUE_MAIN_KEEP).
+_MATMUL_MAIN_FORM_KEEP = (
+    "MATH_FIDELITY",
+    "DEST_SYNC",
+    "THROTTLE_LEVEL",
+    "STOCHASTIC_ROUNDING",
+    "PERF_RUN_TYPE",
+    "MATMUL_MAIN_ROW_MOP",
+    "MATMUL_L1_ACC",
+    "PACK_SRC_FROM_OUTPUT",
+    "MATMUL_MATH_HARNESS",
+    # matmul_test.cpp's kernel parameters that are templates, not keyed by the block
+    "LOOP_FACTOR",
+    "UNPACK_TRANS_FACES",
+    "NUM_FACES",
+    "DEST_INDEX",
+    "PARTIAL_FACE",
+    "IN_TILE_DIMS",
+    "NUM_BLOCKS",
+)
+
+
+def matmul_keyed_cell(formats, dest_acc, templates, stride: int) -> bool:
+    """Whether a cell of main's matmul sweeps keeps its block keys: on Blackhole one keyed build in stride, picked by a hash of
+    the build so the ids that share it stay together; every cell under LLK_SWEEP_ALL=1.
+    """
+    if (
+        get_chip_architecture() != ChipArchitecture.BLACKHOLE
+        or os.environ.get("LLK_SWEEP_ALL") == "1"
+    ):
+        return True
+    return zlib.crc32(repr((formats, dest_acc, templates)).encode()) % stride == 0
+
+
+# The output format of a plain matmul call, which names none: the compute API's default, DataFormat::Invalid.
+_MATMUL_PLAIN_OUT_FORMAT = SimpleNamespace(name="Invalid")
+
+
+def matmul_main_form(templates) -> list:
+    """The templates of a cell on main's form (MATMUL_TRUE_MAIN: the forms key 0 and no output format, as production's plain
+    calls): the block dims and formats stay run-time values, so the cells of one fidelity and mode share an ELF as on main.
+    """
+    return [t for t in templates if type(t).__name__ in _MATMUL_MAIN_FORM_KEEP] + [
+        MATMUL_FORM_KEYS(0, _MATMUL_PLAIN_OUT_FORMAT),
+        MATMUL_PACK_BLOCK(0),
+        MATMUL_TRUE_MAIN(),
+    ]
+
+
+@dataclass
+class MATMUL_ROW_MOP(TemplateParameter):
+    """Blackhole matmul math with one MOP per reuse row."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_ROW_MOP"
 
     @staticmethod
     def for_block(
@@ -473,6 +717,149 @@ class MATMUL_STREAM_NARROW(TemplateParameter):
         )
 
 
+# Operand formats whose tile is its faces back to back in L1 (the Z counter steps a tile at a time).
+MATMUL_DENSE_STREAM_FORMATS = (
+    DataFormat.Float16,
+    DataFormat.Float16_b,
+    DataFormat.Float32,
+)
+
+
+# (dest sync, rt, ct, kt, static throttle, input format, output format) of blocks where the Z step read slower than main or more than 0.3 cycles
+# slower than the config write and read (tt-llk sweep, A B B A on one card); the rest of the keyed blocks gain
+MATMUL_STREAM_Z_LOSES = frozenset(
+    {
+        ("Full", 1, 6, 1, 0, "Float32", "Float16_b"),
+        ("Full", 1, 7, 1, 0, "Float32", "Bfp8_b"),
+        ("Full", 1, 7, 4, 0, "Float16_b", "Bfp8_b"),
+        ("Full", 1, 7, 4, 0, "Float16_b", "Float16_b"),
+        ("Full", 1, 7, 4, 0, "Float16_b", "Float32"),
+        ("Full", 1, 7, 4, 0, "Float32", "Float32"),
+        ("Full", 1, 7, 32, 0, "Float16_b", "Bfp8_b"),
+        ("Full", 1, 7, 32, 0, "Float16_b", "Float32"),
+        ("Half", 1, 4, 1, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 4, 1, 0, "Float16_b", "Float16_b"),
+        ("Half", 1, 4, 32, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 5, 1, 0, "Float16_b", "Float32"),
+        ("Half", 1, 6, 1, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 7, 32, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 7, 32, 0, "Float16_b", "Float16_b"),
+        ("Half", 1, 7, 32, 0, "Float16_b", "Float32"),
+        ("Half", 1, 8, 32, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 2, 2, 4, 5, "Float16_b", "Bfp8_b"),
+        ("Half", 2, 2, 4, 5, "Float16_b", "Float32"),
+        ("Half", 2, 3, 1, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 2, 3, 4, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 2, 3, 4, 0, "Float16_b", "Float16_b"),
+        ("Half", 2, 4, 4, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 4, 1, 1, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 4, 3, 0, "Float16_b", "Float16_b"),
+        ("Half", 1, 4, 8, 0, "Float16", "Bfp8"),
+        ("Half", 1, 4, 8, 0, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 4, 8, 0, "Float16_b", "Float16_b"),
+        ("Half", 1, 4, 8, 3, "Float16_b", "Bfp8_b"),
+        ("Half", 1, 4, 32, 0, "Float16_b", "Float16_b"),
+        ("Half", 1, 5, 1, 0, "Float16", "Bfp8"),
+        ("Half", 1, 6, 8, 0, "Float16", "Bfp8"),
+        ("Half", 1, 7, 3, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 1, 7, 3, 0, "Float16_b", "Float16_b"),
+        ("Half", 1, 7, 3, 0, "Float16_b", "Float32"),
+        ("Half", 1, 7, 8, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 1, 7, 8, 0, "Float16_b", "Float16_b"),
+        ("Half", 1, 7, 8, 0, "Float16_b", "Float32"),
+        ("Half", 1, 7, 32, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 1, 8, 3, 0, "Float16", "Bfp8"),
+        ("Half", 1, 8, 3, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 1, 8, 8, 0, "Float16", "Bfp8"),
+        ("Half", 1, 8, 8, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 1, 8, 8, 0, "Float16_b", "Float32"),
+        ("Half", 1, 8, 32, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 1, 8, 32, 0, "Float16_b", "Float32"),
+        ("Half", 2, 2, 8, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 2, 2, 8, 0, "Float16_b", "Float32"),
+        ("Half", 2, 2, 8, 2, "Float16_b", "Bfp8_b"),
+        ("Half", 2, 2, 32, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 2, 2, 32, 0, "Float16_b", "Float32"),
+        ("Half", 2, 4, 3, 0, "Float16_b", "Bfp2_b"),
+        ("Half", 2, 4, 3, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 2, 4, 8, 0, "Float16_b", "Bfp2_b"),
+        ("Half", 2, 4, 8, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 2, 4, 8, 0, "Float16_b", "Float32"),
+        ("Half", 2, 4, 32, 0, "Float16_b", "Bfp4_b"),
+        ("Half", 2, 4, 32, 0, "Float16_b", "Float32"),
+        ("Half", 2, 2, 8, 0, "Float16_b", "Tf32"),
+    }
+)
+
+
+@dataclass
+class MATMUL_STREAM_Z(TemplateParameter):
+    """Blackhole matmul unpack that steps the streamed in1 tile by the unpacker Z counter instead of a config read and write."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_STREAM_Z"
+
+    @staticmethod
+    def for_block(
+        formats,
+        dest_acc,
+        dest_sync,
+        ct_dim: int,
+        rt_dim: int,
+        in0_r_dim: int = 32,
+        math_fidelity=None,
+        in1_faces: int = 4,
+        in1_partial: bool = False,
+        kt_dim: int = 0,
+        throttle: int = 0,
+        two_row_off=True,
+    ) -> list:
+        """[MATMUL_STREAM_Z()] at LoFi where in1 streams (ct_dim >= rt_dim, 4 or more output tiles), is a dense 4-face format and the narrow stream is off, else []."""
+        if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
+            return []
+        if ct_dim < rt_dim or in1_faces != 4 or in1_partial:
+            return []
+        # llk_matmul_forms.h matmul_stream_z streams only two equal operand formats
+        if formats.input_format != formats.input_format_B:
+            return []
+        if matmul_reuse_dir_for(
+            formats, math_fidelity, ct_dim, rt_dim, dest_sync, two_row_off, throttle
+        ):
+            return []
+        # measured: only LoFi rows of 4 or more output tiles never lose; the fidelities above it, 1x1 and 1x2 are pack or hand-off bound
+        if math_fidelity != MathFidelity.LoFi or ct_dim * rt_dim < 4:
+            return []
+        # 32-bit input at half sync loses 1 percent on 1x4 with 4 blocks
+        if formats.input_format == DataFormat.Float32 and dest_sync == DestSync.Half:
+            return []
+        # at half sync the Z step loses where the unpack is not the bound: k 4 on a single row, a 2 wide block at k 1, and k 1 under a static throttle
+        if dest_sync == DestSync.Half and (
+            (kt_dim == 4 and rt_dim == 1)
+            or (kt_dim == 1 and ct_dim == 2)
+            or (kt_dim == 1 and throttle == 5)
+        ):
+            return []
+        if MATMUL_STREAM_NARROW.for_block(
+            formats, dest_acc, dest_sync, ct_dim, rt_dim, in0_r_dim, math_fidelity
+        ):
+            return []
+        if (
+            dest_sync.name,
+            rt_dim,
+            ct_dim,
+            kt_dim,
+            throttle,
+            formats.input_format.name,
+            formats.output_format.name,
+        ) in MATMUL_STREAM_Z_LOSES:
+            return []
+        return (
+            [MATMUL_STREAM_Z()]
+            if formats.input_format in MATMUL_DENSE_STREAM_FORMATS
+            else []
+        )
+
+
 def _matmul_unfused_post_cell(
     formats,
     math_fidelity,
@@ -544,6 +931,40 @@ def _matmul_throttled_h2_cell(
 
 
 @dataclass
+class MATMUL_STOCH_RND(TemplateParameter):
+    """Matmul unpack thread that programs the ALU stochastic rounding units (None, Fpu, Pack, All) after its hw configure, as _llk_unpack_configure_stoch_rnd_ does for the other tests."""
+
+    matmul_stoch_rnd: StochasticRounding = StochasticRounding.No
+
+    def convert_to_cpp(self) -> str:
+        return f"#define MATMUL_STOCH_RND\nconstexpr auto STOCHASTIC_RND = ckernel::{self.matmul_stoch_rnd.value};"
+
+
+@dataclass
+class MATMUL_L1_ACC(TemplateParameter):
+    """Blackhole matmul pack thread with the packer L1 accumulate switch on, as the ttnn bmm kernels run the later K blocks of a spilled output
+    (llk_pack_reconfig_l1_acc(1) after the first pack). The perf loop accumulates into the same L1 tiles; the values do not matter.
+    """
+
+    matmul_l1_acc: L1Accumulation = L1Accumulation.No
+
+    def convert_to_cpp(self) -> str:
+        return f"#define MATMUL_L1_ACC {1 if self.matmul_l1_acc == L1Accumulation.Yes else 0}"
+
+
+@dataclass
+class MATMUL_NB(TemplateParameter):
+    """Blackhole matmul pack thread of an output of nb inner K blocks with packer L1 accumulate: block 0 of every nb writes its partials,
+    the others accumulate onto them, each switch a reconfigure of the packer as the ttnn bmm kernels do. Only with MATMUL_L1_ACC on.
+    """
+
+    matmul_nb: int = 2
+
+    def convert_to_cpp(self) -> str:
+        return f"#define MATMUL_NB {self.matmul_nb}"
+
+
+@dataclass
 class MATMUL_ROW_END_FOLD(TemplateParameter):
     """Blackhole math: the default row form of a block that walks down the held operand (rt_dim > ct_dim) ends each row on a MVMUL that frees both sources and clears the counters, no SETRWC per row."""
 
@@ -582,6 +1003,71 @@ class MATMUL_TINY_ROWS(TemplateParameter):
             if self.tiny_rt_dim > self.tiny_ct_dim
             else ""
         )
+
+
+@dataclass
+class MATMUL_K_LOOP(TemplateParameter):
+    """Blackhole matmul unpack of the whole inner dimension in one _llk_unpack_AB_matmul_k_ call."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_K_LOOP"
+
+    @staticmethod
+    def for_block(
+        formats,
+        dest_acc,
+        math_fidelity,
+        ct_dim: int,
+        rt_dim: int,
+        kt_dim: int,
+        in0_r_dim: int = 32,
+        in0_c_dim: int = 32,
+        in1_r_dim: int = 32,
+        in1_c_dim: int = 32,
+        dest_sync=None,
+        throttle: int = 0,
+    ) -> list:
+        """[MATMUL_K_LOOP()] for 32x32 tiles of one 16-bit, bfp8 or float32 format, where the unpack call per k step bounds the block: 1x1 at LoFi and HiFi2 from kt 4, 2x1 at LoFi from kt 8, 1x2 and 2x2 at LoFi from kt 16, else []."""
+        if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
+            return []
+        if _matmul_throttled_h2_cell(
+            formats, math_fidelity, dest_sync, ct_dim, rt_dim, kt_dim, throttle
+        ):
+            return []
+        if (in0_r_dim, in0_c_dim, in1_r_dim, in1_c_dim) != (32, 32, 32, 32):
+            return []
+        fmt = formats.input_format
+        if not (fmt == formats.input_format_B == formats.output_format):
+            return []
+        if (fmt, dest_acc) not in (
+            (DataFormat.Float16_b, DestAccumulation.No),
+            (DataFormat.Float16_b, DestAccumulation.Yes),
+            (DataFormat.Bfp8_b, DestAccumulation.No),
+            (DataFormat.Float32, DestAccumulation.Yes),
+        ):
+            return []
+        key = (
+            (rt_dim, ct_dim) == (1, 1)
+            and kt_dim >= 4
+            and math_fidelity in (MathFidelity.LoFi, MathFidelity.HiFi2)
+        )
+        key = key or (
+            math_fidelity == MathFidelity.LoFi
+            and (
+                ((rt_dim, ct_dim) == (2, 1) and kt_dim >= 8)
+                or ((rt_dim, ct_dim) in ((1, 2), (2, 2)) and kt_dim >= 16)
+            )
+        )
+        # a Float32 1x2 block reads 0.3 cycles slower in the k loop than in main's per-step unpack
+        key = key and not (fmt == DataFormat.Float32 and (rt_dim, ct_dim) == (1, 2))
+        return [MATMUL_K_LOOP()] if key else []
+
+
+class MATMUL_UNPACK_TTSYNC_EXCL(TemplateParameter):
+    """Blackhole matmul ttsync unpack of a kernel whose only unpack calls are ttsync matmul rows: no context-count post and get."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_UNPACK_TTSYNC_EXCL"
 
 
 @dataclass
@@ -1001,6 +1487,18 @@ class MATMUL_PHASE_ELIDE(TemplateParameter):
         return math_fidelity
 
     @staticmethod
+    def keeps_requested(tile_dims, dest_sync, math_fidelity) -> bool:
+        """Half sync 1x4 one k step at HiFi2 or HiFi3 on a tile with a partial K face (in0 tile width under 16): the elided form lands at 130.2 where the
+        requested one reads 128.7 to 129.3, so it keeps the requested fidelity. ttnn tiles are 16 or 32 wide, so no ttnn kernel reaches the cell.
+        """
+        return (
+            tile_dims.in0_tile_c_dim < 16
+            and dest_sync == DestSync.Half
+            and (tile_dims.rt_dim, tile_dims.ct_dim, tile_dims.kt_dim) == (1, 4, 1)
+            and math_fidelity in (MathFidelity.HiFi2, MathFidelity.HiFi3)
+        )
+
+    @staticmethod
     def for_block(
         formats, math_fidelity, dest_acc=None, throttle=0, transpose=None, keep=False
     ) -> list:
@@ -1021,6 +1519,15 @@ class MATMUL_PROD_KEYS(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return "#define MATMUL_PROD_KEYS"
+
+
+@dataclass
+@dataclass
+class MATMUL_OPERAND_SIZES(TemplateParameter):
+    """Blackhole math matmul test with operands of different formats and tile shapes: unpacker 0 (in1) is configured with TILE_SIZE_UNPACK_A and unpacker 1 (in0) with TILE_SIZE_UNPACK_B."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_OPERAND_SIZES"
 
 
 @dataclass
@@ -1063,6 +1570,86 @@ class MATMUL_UNPACK_TTSYNC(TemplateParameter):
             f"constexpr std::uint32_t MATMUL_TTSYNC_RT = {rt}, MATMUL_TTSYNC_CT = {ct}, MATMUL_TTSYNC_KT = {kt};\n"
             f"constexpr DataFormat MATMUL_TTSYNC_IN1 = DataFormat::{in1.name}, MATMUL_TTSYNC_IN0 = DataFormat::{in0.name}, MATMUL_TTSYNC_OUT = DataFormat::{out.name};"
         )
+
+    @staticmethod
+    def forced(formats, ct_dim: int, rt_dim: int, kt_dim: int):
+        """The opt-in of a sweep that forces it on every cell, with the keys of the block."""
+        return MATMUL_UNPACK_TTSYNC(
+            (
+                rt_dim,
+                ct_dim,
+                kt_dim,
+                formats.input_format,
+                formats.input_format_B,
+                formats.output_format,
+            )
+        )
+
+    @staticmethod
+    def for_block(
+        formats,
+        dest_acc,
+        math_fidelity,
+        ct_dim: int,
+        rt_dim: int,
+        kt_dim: int,
+        dest_sync=None,
+        two_row_off=True,
+        throttle: int = 0,
+    ) -> list:
+        """[MATMUL_UNPACK_TTSYNC()] for the blocks of up to 2x2 tiles that the K loop entry does not take and where the GPR form measured 0 slower than the context poll."""
+        if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
+            return []
+        from helpers.matmul_prod_keys import (
+            matmul_unpack_ttsync_cell,
+            mixed_main_form,
+        )
+
+        if mixed_main_form(
+            math_fidelity,
+            kt_dim,
+            dest_acc == DestAccumulation.Yes or is_dest_acc_needed(formats),
+            formats.input_format,
+            formats.input_format_B,
+            formats.output_format,
+            dest_sync == DestSync.Full,
+            ct_dim,
+            rt_dim,
+        ):
+            return []
+        if MATMUL_K_LOOP.for_block(
+            formats, dest_acc, math_fidelity, ct_dim, rt_dim, kt_dim
+        ):
+            return []
+        if matmul_reuse_dir_for(
+            formats, math_fidelity, ct_dim, rt_dim, dest_sync, two_row_off, throttle
+        ):
+            return []
+        if not matmul_unpack_ttsync_cell(
+            math_fidelity,
+            dest_sync == DestSync.Half,
+            dest_acc == DestAccumulation.Yes,
+            formats.input_format,
+            formats.input_format_B,
+            formats.output_format,
+            rt_dim,
+            ct_dim,
+            kt_dim,
+        ):
+            return []
+        return [MATMUL_UNPACK_TTSYNC()]
+
+
+@dataclass
+class MATMUL_MAIN_ROW_MOP(TemplateParameter):
+    """Blackhole matmul: the mm_main_rm row MOP, each reuse row of the block as one MOP and the block's K steps in one call
+    (matmul_test.cpp runs it from the mm_main_rm copy of the LLK); MATMUL_ROW_MOP is the harness's own row form.
+    """
+
+    row_mop: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"#define MATMUL_MAIN_ROW_MOP {int(self.row_mop)}"
 
 
 @dataclass
@@ -2583,6 +3170,58 @@ class PACK_RMW_DEST(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return "#define PACK_RMW_DEST" if os.environ.get("LLK_PACK_RMW") == "1" else ""
+
+
+class MATMUL_PACK_BLOCK(TemplateParameter):
+    """Output pack form of the matmul kernels (see matmul_pack_form), picked from columns the test already reports, so
+    it adds no column: 0 per tile, 1 one block run, 2 the closed block."""
+
+    def __init__(self, pack_block: int = 0):
+        self.matmul_pack_block = int(pack_block)
+        self.pack_keys = getattr(pack_block, "keys", None)
+        # The Wormhole kernels read neither: one ELF per block shape would only defeat the build cache.
+        if get_chip_architecture() != ChipArchitecture.BLACKHOLE:
+            self.matmul_pack_block, self.pack_keys = 0, None
+
+    # The pack keys go into the variant hash: rows that differ only in them build different ELFs.
+    def __repr__(self) -> str:
+        return f"MATMUL_PACK_BLOCK({self.matmul_pack_block}, {self.pack_keys})"
+
+    def __eq__(self, other) -> bool:
+        return (
+            isinstance(other, MATMUL_PACK_BLOCK)
+            and other.matmul_pack_block == self.matmul_pack_block
+            and other.pack_keys == self.pack_keys
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.matmul_pack_block, self.pack_keys))
+
+    def convert_to_cpp(self) -> str:
+        out = f"#define MATMUL_PACK_FORM {self.matmul_pack_block}"
+        if self.pack_keys is not None:
+            a, b, o, half, fid, rt, ct, kt, r0, c1, thr, dense, l1 = self.pack_keys
+            out += (
+                "\n#define MATMUL_PACK_KEYS"
+                f"\nconstexpr DataFormat MATMUL_PK_IN_A = DataFormat::{a.name}, MATMUL_PK_IN_B = DataFormat::{b.name}, MATMUL_PK_OUT = DataFormat::{o.name};"
+                f"\nconstexpr ckernel::MathFidelity MATMUL_PK_FID = ckernel::MathFidelity::{fid.name};"
+                f"\nconstexpr std::uint32_t MATMUL_PK_RT = {rt}, MATMUL_PK_CT = {ct}, MATMUL_PK_KT = {kt}, MATMUL_PK_R0 = {r0}, MATMUL_PK_C1 = {c1}, MATMUL_PK_THROTTLE = {thr};"
+                f"\nconstexpr bool MATMUL_PK_HALF = {str(half).lower()}, MATMUL_PK_DENSE = {str(dense).lower()}, MATMUL_PK_L1ACC = {str(l1).lower()};"
+            )
+        # LLK_MATMUL_PACK_STATE: every block is the first of its output, 2 after another output, 1 after another output and a pack reconfigure
+        state = os.environ.get("LLK_MATMUL_PACK_STATE")
+        if state in ("1", "2"):
+            out += f"\n#define MATMUL_PACK_STATE {state}"
+        # LLK_MATMUL_PACK_NOK=1: the block pack takes no K (pack_block's default matmul_kt 0)
+        # LLK_MATMUL_PACK_PROD=1: every block goes through the block pack without the K, as main's ttnn matmul kernels call pack_block
+        if os.environ.get("LLK_MATMUL_PACK_PROD") == "1":
+            out += "\n#define MATMUL_PACK_PROD 1"
+        if (
+            os.environ.get("LLK_MATMUL_PACK_NOK") == "1"
+            or os.environ.get("LLK_MATMUL_PACK_PROD") == "1"
+        ):
+            out += "\n#define MATMUL_PACK_NOK 1"
+        return out
 
 
 @dataclass

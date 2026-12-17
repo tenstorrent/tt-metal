@@ -60,6 +60,8 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATMUL_IN1_ALT,
+    MATMUL_MAIN_ROW_MOP,
+    MATMUL_MATH_HARNESS,
     MATMUL_ONE_STALL_END,
     MATMUL_ROW_MOP,
     NUM_BLOCKS,
@@ -304,6 +306,8 @@ def _perf_matmul(
             PARTIAL_FACE(),
             IN_TILE_DIMS(),
             NUM_BLOCKS(),
+            # perf_matmul.csv is shared with test_perf_math_matmul: these ids do not take main's row MOP (row_mop False)
+            MATMUL_MAIN_ROW_MOP(),
         ],
         runtimes=[
             TILE_COUNT(
@@ -636,8 +640,9 @@ def test_perf_math_matmul(
             MATH_FIDELITY(math_fidelity),
             DEST_SYNC(matmul_config.dest_sync),
             THROTTLE_LEVEL(throttle),
-            MATMUL_ROW_MOP(row_mop),
+            MATMUL_MAIN_ROW_MOP(row_mop),
             MATMUL_ONE_STALL_END(False),
+            MATMUL_MATH_HARNESS(),
             *MATMUL_IN1_ALT.for_tiles(
                 formats,
                 matmul_config.dest_acc,

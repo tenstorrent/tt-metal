@@ -979,4 +979,134 @@ constexpr bool matmul_unfused_post(const MathFidelity fidelity, const bool half_
 {
     return matmul_cell_in(matmul_unfused_post_cells, fidelity, half_sync, fp32_acc, in1, in0, out, rt, ct, kt, throttle, l1_acc, nb);
 }
+
+// Blocks of nb > 1 inner K blocks (the nb digit of the key) where the keyed forms read slower than main's, so they keep main's unpack and math form. Only the
+// harness runs such blocks (MATMUL_BLOCK_NB); the kernels pass nb = 1, whose cells are in matmul_grid_main_cells of llk_matmul_forms.h. Same literal layout as
+// that table, sorted by value.
+// clang-format off
+inline constexpr std::uint64_t matmul_harness_grid_main_cells[] = {
+    0x01'10'00'00'00'81'03'04,
+    0x01'10'00'00'05'12'08'04,
+    0x01'10'00'06'07'17'03'02,
+    0x01'10'00'07'07'17'08'02,
+    0x01'10'05'06'05'31'08'04,
+    0x01'10'05'07'00'17'03'04,
+    0x01'10'05'07'06'17'03'04,
+    0x01'10'06'07'00'23'03'02,
+    0x01'10'07'00'07'41'08'02,
+    0x01'11'00'00'00'14'08'02,
+    0x01'11'00'00'06'31'03'04,
+    0x01'11'00'00'06'31'08'02,
+    0x01'11'00'05'06'14'08'02,
+    0x01'11'00'05'07'12'01'04,
+    0x01'11'00'06'05'14'01'04,
+    0x01'11'00'06'07'21'08'04,
+    0x01'11'00'07'00'13'08'04,
+    0x01'11'05'00'00'21'01'04,
+    0x01'11'05'00'07'31'08'02,
+    0x01'11'05'06'05'12'01'02,
+    0x01'11'05'07'00'21'01'04,
+    0x01'11'05'07'05'12'01'02,
+    0x01'11'06'00'07'31'08'02,
+    0x01'11'06'06'00'11'01'04,
+    0x01'11'06'07'05'12'01'04,
+    0x01'11'07'00'00'31'08'04,
+    0x01'11'07'00'05'12'01'02,
+    0x01'11'07'00'07'21'01'04,
+    0x01'11'07'00'07'31'01'02,
+    0x01'11'07'05'00'11'01'02,
+    0x01'11'07'06'05'12'01'02,
+    0x01'11'07'07'00'13'01'02,
+    0x21'10'00'07'05'16'08'02,
+    0x21'10'06'06'00'11'01'04,
+    0x21'10'06'07'07'21'01'02,
+    0x21'11'00'00'07'21'01'02,
+    0x21'11'00'05'07'12'01'04,
+    0x21'11'05'00'07'21'01'02,
+    0x21'11'05'05'00'11'01'04,
+    0x21'11'05'07'00'11'01'02,
+    0x21'11'07'06'00'11'01'02,
+    0x31'11'07'07'00'31'01'04,
+};
+// clang-format on
+constexpr std::uint32_t matmul_harness_grid_main_count = sizeof(matmul_harness_grid_main_cells) / sizeof(matmul_harness_grid_main_cells[0]);
+
+// the table is sorted and free of duplicates, as the bisection needs, and holds only blocks of nb > 1 (the nb digit is the lowest nibble)
+constexpr bool matmul_harness_grid_main_valid()
+{
+    for (std::uint32_t i = 0; i < matmul_harness_grid_main_count; i++)
+    {
+        if ((i > 0 && matmul_harness_grid_main_cells[i - 1] >= matmul_harness_grid_main_cells[i]) || (matmul_harness_grid_main_cells[i] & 0xF) <= 1)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static_assert(matmul_harness_grid_main_valid(), "matmul_harness_grid_main_cells must be strictly increasing and hold only nb > 1");
+
+constexpr bool matmul_harness_grid_main_has(const std::uint64_t key)
+{
+    std::uint32_t lo = 0;
+    std::uint32_t hi = matmul_harness_grid_main_count;
+    while (lo < hi)
+    {
+        const std::uint32_t mid = (lo + hi) / 2;
+        if (matmul_harness_grid_main_cells[mid] < key)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    return lo < matmul_harness_grid_main_count && matmul_harness_grid_main_cells[lo] == key;
+}
+
+// matmul_grid_main_form for the harness: the cells of the kernels' table plus the nb > 1 cells above.
+constexpr bool matmul_harness_grid_main_form(
+    const MathFidelity fidelity,
+    const bool half_sync,
+    const bool fp32_acc,
+    const DataFormat in1,
+    const DataFormat in0,
+    const DataFormat out,
+    const std::uint32_t rt,
+    const std::uint32_t ct,
+    const std::uint32_t kt,
+    const std::uint32_t throttle = 0,
+    const bool l1_acc            = false,
+    const std::uint32_t nb       = 1)
+{
+    return matmul_grid_main_form(fidelity, half_sync, fp32_acc, in1, in0, out, rt, ct, kt, throttle, l1_acc, nb) ||
+           matmul_harness_grid_main_has(matmul_grid_main_key(fidelity, half_sync, fp32_acc, in1, in0, out, rt, ct, kt, throttle, l1_acc, nb));
+}
+
+// matmul_form_k for the harness (the harness passes nb): 0, main's unpack and math form, where the block is a cell of either grid table or a tiny main cell;
+// the caller's k steps per section otherwise.
+template <
+    MathFidelity math_fidelity,
+    int sync,
+    bool dest_acc,
+    std::uint32_t kt_per_section,
+    std::uint32_t kt_dim,
+    DataFormat in0,
+    DataFormat in1,
+    DataFormat out_format,
+    std::uint32_t ct_dim,
+    std::uint32_t rt_dim,
+    std::uint32_t throttle  = 0,
+    bool l1_acc             = false,
+    std::uint32_t nb        = 1,
+    std::uint32_t in0_r_dim = matmul_tile_dim,
+    std::uint32_t in1_c_dim = matmul_tile_dim>
+constexpr std::uint32_t matmul_harness_form_k()
+{
+    return (matmul_harness_grid_main_form(math_fidelity, sync == 0, dest_acc, in1, in0, out_format, rt_dim, ct_dim, kt_dim, throttle, l1_acc, nb) ||
+            matmul_tiny_main_form(math_fidelity, sync == 0, dest_acc, in1, in0, out_format, in0_r_dim, in1_c_dim, rt_dim, ct_dim, kt_dim))
+               ? 0
+               : kt_per_section;
+}
 } // namespace ckernel

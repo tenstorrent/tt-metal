@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """Blackhole matmul cells that build with MATMUL_FORM_KEYS and the block they run (MATMUL_BLOCK), so the keyed branches of matmul_test.cpp compile in a test:
-the DEST flip write (MATMUL_KEEP_FLIP_WRITE against matmul_keep_flip_write, a static_assert in the kernel) and the unfused post (MATMUL_UNFUSED_POST).
+the DEST flip write (MATMUL_KEEP_FLIP_WRITE against matmul_keep_flip_write, a static_assert in the kernel; a cell on main's form, MATMUL_TRUE_MAIN, keeps main's flip write and must not define it) and the unfused post (MATMUL_UNFUSED_POST).
 """
 
 from functools import partial

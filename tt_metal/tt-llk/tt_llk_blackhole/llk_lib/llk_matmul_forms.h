@@ -1560,6 +1560,34 @@ constexpr bool matmul_half_two_tile_main_block(const MathFidelity fidelity, cons
     return fidelity == MathFidelity::HiFi2 && half_sync && throttle == 0 && kt == 1 && rt * ct == 2 && out == DataFormat::Float16_b && wide(in1) && wide(in0);
 }
 
+// The key of a block in the grid cell tables (layout above matmul_grid_main_cells); all ones for a block with a field that does not fit its digits, which is in
+// no cell.
+constexpr std::uint64_t matmul_grid_main_key(
+    const MathFidelity fidelity,
+    const bool half_sync,
+    const bool fp32_acc,
+    const DataFormat in1,
+    const DataFormat in0,
+    const DataFormat out,
+    const std::uint32_t rt,
+    const std::uint32_t ct,
+    const std::uint32_t kt,
+    const std::uint32_t throttle,
+    const bool l1_acc,
+    const std::uint32_t nb)
+{
+    if (!matmul_cell_digits(static_cast<std::uint32_t>(fidelity), 1) || !matmul_cell_digits(rt, 1) || !matmul_cell_digits(ct, 1) ||
+        !matmul_cell_digits(kt, 2) || !matmul_cell_digits(throttle, 1) || !matmul_cell_digits(nb, 1))
+    {
+        return ~std::uint64_t(0);
+    }
+    return std::uint64_t(fidelity) << 60 | std::uint64_t(l1_acc) << 56 | std::uint64_t(half_sync) << 52 | std::uint64_t(fp32_acc) << 48 |
+           std::uint64_t(in1) << 40 | std::uint64_t(in0) << 32 | std::uint64_t(out) << 24 | std::uint64_t(rt) << 20 | std::uint64_t(ct) << 16 |
+           std::uint64_t(kt) << 8 | std::uint64_t(throttle) << 4 | nb;
+}
+
+// The production kernels pass nb = 1 (one inner K block) and the table holds the cells of that case. The tt-llk harness also runs blocks of nb > 1; their cells
+// are in tests/helpers/include/matmul_harness_forms.h (matmul_harness_grid_main_form).
 constexpr bool matmul_grid_main_form(const MathFidelity fidelity, const bool half_sync, const bool fp32_acc, const DataFormat in1, const DataFormat in0, const DataFormat out,
                                      const std::uint32_t rt, const std::uint32_t ct, const std::uint32_t kt, const std::uint32_t throttle = 0, const bool l1_acc = false, const std::uint32_t nb = 1)
 {
@@ -1573,15 +1601,7 @@ constexpr bool matmul_grid_main_form(const MathFidelity fidelity, const bool hal
     {
         return true;
     }
-    if (!matmul_cell_digits(static_cast<std::uint32_t>(fidelity), 1) || !matmul_cell_digits(rt, 1) || !matmul_cell_digits(ct, 1) ||
-        !matmul_cell_digits(kt, 2) || !matmul_cell_digits(throttle, 1) || !matmul_cell_digits(nb, 1))
-    {
-        return false;
-    }
-    const std::uint64_t key = std::uint64_t(fidelity) << 60 | std::uint64_t(l1_acc) << 56 | std::uint64_t(half_sync) << 52 | std::uint64_t(fp32_acc) << 48 |
-                              std::uint64_t(in1) << 40 | std::uint64_t(in0) << 32 | std::uint64_t(out) << 24 | std::uint64_t(rt) << 20 |
-                              std::uint64_t(ct) << 16 | std::uint64_t(kt) << 8 | std::uint64_t(throttle) << 4 | nb;
-    return matmul_grid_main_has(key);
+    return matmul_grid_main_has(matmul_grid_main_key(fidelity, half_sync, fp32_acc, in1, in0, out, rt, ct, kt, throttle, l1_acc, nb));
 }
 
 

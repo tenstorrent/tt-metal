@@ -23,7 +23,7 @@ static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest
 #define MATMUL_TILE_SIZE_IN0 TILE_SIZE_UNPACK_A
 #define MATMUL_TILE_SIZE_IN1 TILE_SIZE_UNPACK_B
 
-// reuse direction of the block (llk_matmul_forms.h matmul_reuse_dir): 0 unless the test's python defines MATMUL_REUSE_DIR
+// reuse direction of the block (llk_matmul_forms.h matmul_reuse_dir), chosen by the test's python key from the operand formats
 #ifdef MATMUL_REUSE_DIR
 constexpr std::uint32_t matmul_reuse_dir_k = MATMUL_REUSE_DIR;
 #else
@@ -53,9 +53,22 @@ constexpr ckernel::MathFidelity MATMUL_FIDELITY = MATH_FIDELITY;
 #include "matmul_harness_forms.h"
 #ifdef MATMUL_BLOCK
 // the forms table key: main's form (0) for the blocks llk_matmul_forms.h keeps on it
-constexpr std::uint32_t matmul_kt_key = ckernel::matmul_form_k<
-    MATH_FIDELITY, dest_sync == ckernel::DstSync::SyncHalf ? 0 : 1, MATMUL_BLOCK_ACC, MATMUL_KT_PER_SECTION, MATMUL_BLOCK_KT, MATMUL_KEY_IN0, MATMUL_KEY_IN1, MATMUL_OUT_FORMAT,
-    MATMUL_BLOCK_CT, MATMUL_BLOCK_RT, MATMUL_BLOCK_THROTTLE, MATMUL_BLOCK_L1_ACC, MATMUL_BLOCK_NB, MATMUL_BLOCK_R0, MATMUL_BLOCK_C1>();
+constexpr std::uint32_t matmul_kt_key = ckernel::matmul_harness_form_k<
+    MATH_FIDELITY,
+    dest_sync == ckernel::DstSync::SyncHalf ? 0 : 1,
+    MATMUL_BLOCK_ACC,
+    MATMUL_KT_PER_SECTION,
+    MATMUL_BLOCK_KT,
+    MATMUL_KEY_IN0,
+    MATMUL_KEY_IN1,
+    MATMUL_OUT_FORMAT,
+    MATMUL_BLOCK_CT,
+    MATMUL_BLOCK_RT,
+    MATMUL_BLOCK_THROTTLE,
+    MATMUL_BLOCK_L1_ACC,
+    MATMUL_BLOCK_NB,
+    MATMUL_BLOCK_R0,
+    MATMUL_BLOCK_C1>();
 #else
 constexpr std::uint32_t matmul_kt_key = MATMUL_KT_PER_SECTION;
 #endif
@@ -89,7 +102,10 @@ constexpr bool matmul_force_form = !(matmul_kt_key == 0 && MATMUL_KT_PER_SECTION
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_unpack_AB_matmul.h"
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_ROW_LE_8)
+// main's mask of 8 tiles (the DEST capacity when it holds fewer)
+constexpr std::uint32_t matmul_max_row_tiles = get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>() < 8 ? get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>() : 8;
+#elif defined(ARCH_BLACKHOLE)
 constexpr std::uint32_t matmul_max_row_tiles = get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>();
 #endif
 #if defined(MATMUL_FORCE_FORM)
@@ -134,7 +150,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #else
     constexpr bool stream_narrow = false;
 #endif
+#ifdef MATMUL_STREAM_Z
+    constexpr std::uint32_t stream_z = 4;
+#else
     constexpr std::uint32_t stream_z = 0;
+#endif
 #define MATMUL_UNPACK_INIT_TEMPLATE_ARGS 0, 0, unpack_auto_ttsync, stream_narrow, stream_z, matmul_reuse_dir_k
 #define MATMUL_UNPACK_TEMPLATE_ARGS      0, 0, unpack_auto_ttsync, MAX_TILES_DEST, matmul_hoist_rows, matmul_max_row_tiles, stream_z, matmul_reuse_dir_k
 #else
@@ -155,6 +175,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
             num_faces_B,
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B);
+#ifdef MATMUL_STOCH_RND
+        _llk_unpack_configure_stoch_rnd_<STOCHASTIC_RND>();
+#endif
 #line 129
         _llk_unpack_AB_matmul_init_<MATMUL_UNPACK_INIT_TEMPLATE_ARGS>(
             UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);

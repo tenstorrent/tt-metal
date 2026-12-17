@@ -25,6 +25,7 @@ from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
     NUM_GUARD_TILES,
+    PACK_SRC_FROM_OUTPUT,
     TILE_COUNT,
     generate_input_dim,
 )
@@ -53,6 +54,7 @@ def _run_perf_fast_untilize(
             generate_input_dim(dimensions, dimensions),
             DEST_SYNC(dest_sync),
             CONFIGURE_REMAP(configure_remap),
+            PACK_SRC_FROM_OUTPUT(),
         ],
         runtimes=[
             TILE_COUNT(tile_count),

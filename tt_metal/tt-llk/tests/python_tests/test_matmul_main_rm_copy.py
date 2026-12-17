@@ -72,7 +72,7 @@ def _run(use_copy, row_mop, math_fidelity, formats, dest_acc, dims, stimuli):
             DEST_SYNC(DestSync.Half),
             THROTTLE_LEVEL(),
             MATMUL_MAIN_RM_COPY(use_copy),
-            compile_only(MATMUL_ROW_MOP(row_mop)),
+            *([MATMUL_ROW_MOP()] if row_mop else []),
             LOOP_FACTOR(1),
             UNPACK_TRANS_FACES(Transpose.No),
             NUM_FACES(),
