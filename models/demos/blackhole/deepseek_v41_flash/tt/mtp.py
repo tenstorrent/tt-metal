@@ -23,6 +23,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+from models.demos.blackhole.deepseek_v41_flash.tt import draftf as _DFF
 from models.demos.blackhole.deepseek_v41_flash.tt.attention import HEAD_DIM, NH, PAD_HEADS, WINDOW, DSV41Attention
 from models.demos.blackhole.deepseek_v41_flash.tt.ckpt_stamp import ensure_stamp
 from models.demos.blackhole.deepseek_v41_flash.tt.device_head import embed_lookup as _embed_lookup
@@ -1277,8 +1278,13 @@ class DSparkDrafter:
         if self.stop == "head":
             return {"tokens": [], "logits": [], "conf": logits}
         s2b = getattr(self, "_s2", None)
+        _DFF.l1_note(self.md, f"markov tail U={U} s2b={s2b is not None}")
         if s2b is None:
             return self._markov_tail(tok_rows, logits, lrm, xb, U, T, R, rm_mode)
+        if _DFF.chain_on():
+            fc = self._fused_tail(tok_rows, logits, lrm, xb, U, T, R, rm_mode, s2b)
+            if fc is not None:
+                return fc
         # spec2 Stage B (SpecDecoder._s2_draft_ctx): the stock markov tail first, so greedy users' drafts and confidences are exactly those of
         # the flag-off round; then the sampled tail over the same logits, in which greedy users copy the stock tokens (draft_kernels/s2_draw.cpp)
         st = self._markov_tail(tok_rows, logits, lrm, xb, U, T, R, rm_mode)
@@ -1286,6 +1292,34 @@ class DSparkDrafter:
         out = self._markov_tail(tok_rows, logits, st["lrm"], xb, U, T, R, rm_mode, s2b=s2b, gsrc=gsrc)
         out["conf_st"], out["s2b"] = st["conf"], s2b
         return out
+
+    def _fused_tail(self, tok_rows, logits, lrm, xb, U, T, R, rm_mode, s2b):
+        """DSV41_DRAFTF_CHAIN=1 (spec2 Stage B on): ONE markov chain for greedy and sampled-draft users (tt/draftf.py), one program and one
+        all-gather per step; greedy users' drafts and confidences are the stock chain's bit for bit. None where the chain does not apply.
+        """
+        if not rm_mode:
+            return None
+        if lrm is None:
+            lrm = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT)
+        if not _DFF.fchain_ok(lrm, self.head_m, self.embed_m, U, R, s2b):
+            return None
+        _DFF.l1_note(self.md, f"draftf tail U={U}")
+        kw = {"lean_ag": True} if getattr(self.mesh_config, "_dsv41_lean", False) else {}
+        drafts, me_all = _DF.mchain_alloc(self.md, U, R)
+        src = tok_rows
+        trid = os.environ.get("DSV41_DRAFT_MCHAIN_TRID", "1") == "1"
+        for i in range(BLOCK):
+            st = _DFF.fstep(
+                i, src, lrm, self.head_m, self.embed_m, self.head.shard, self.cols, U, T, drafts, me_all, s2b, trid=trid
+            )
+            src = self.mesh_config.allgather(st, self.ccl, axis=1, dim=3, **kw)
+        _DFF.ffinal(src, self.embed_m, self.head.shard, self.cols, U, T, drafts, s2b)
+        cx, cm = self._conf_bf()
+        conf = ttnn.add(
+            ttnn.matmul(xb, cx, compute_kernel_config=self.ckc, dtype=ttnn.float32),
+            ttnn.matmul(me_all, cm, compute_kernel_config=self.ckc, dtype=ttnn.float32),
+        )
+        return {"tokens": _DraftRows(drafts, U), "logits": [], "conf": conf, "drafts": drafts, "lrm": lrm}
 
     def _markov_tail(self, tok_rows, logits, lrm, xb, U, T, R, rm_mode, s2b=None, gsrc=None):
         """The 5 markov steps over the drafter's logits -> dict(tokens, logits, conf[, drafts], lrm). ``s2b`` / ``gsrc`` (spec2 Stage B): the
