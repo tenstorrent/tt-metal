@@ -1037,3 +1037,26 @@ noise, both arms in one job on one box (yyz2-c21u08, tree-4f60c90b109a). Same fo
   misses; per-seed table with playable pairs (off left, on right), no table entry changed by me.
 - A seed whose clip is missing or whose arms did not start from the same noise is rendered again, not dropped.
 - Point (3) of the 16:03 update (background against dense at full resolution) is dropped by the 16:08 update: no job.
+
+## State, run 8173 (16:30 PST 12-16)
+
+- Updates taken: 16:03 PST (seeds 45-50 on fl10p4 flicker and st6 hair; CPU rescore of dynamic_degree for st6-on seed
+  42), 16:08 PST (message id 6880: no dense full-resolution job; the seed job behind task 2019's jobs), 16:17 PST (order
+  o1095, message id 6883: the 0.3 s overlap is built after tasks 1998 and 2005; nothing in this task changes for it, this
+  task writes no code).
+- Lane job **j20** = cells `fl10p4x` (10 s, 4 + 3 LCM, first + last) and `st6x` (6 s, 8 + 3 LCM, start picture), seeds
+  45-50, off arm `MINIMAX_H3_LCM_DEVICE_STEP=0`, on arm the switch unset (the tree's table at 4f60c90b109a decides);
+  each clip row has `lcm_on_device` (what `policy.lcm_device_step` answered: [True] on, [False] off). 2 jobs of at most
+  570 s. `run1971-box.sh` now passes `T1971_COLD1_PLAN_S=65` (job 332: the 130 s count sent a warm cell to a job of its
+  own; the check before a block's first clip keeps 130).
+- Chains: `t1971-c21` (run 8152) finishes j17 and j19 (sound cells, order o1077, due 17:55 PST); `t1971-c21x` (run 8173,
+  `next1971.sh`) waits for its rc file, then runs `chain1971-box.sh j17:9 j19:12 j20:5` (adopts what ended, then j20,
+  then `after-j20.sh`: CPU read on yyz2-c31u02 and `seeds1971.py` into
+  `/home/smarton/fasth3/data/t1971/c21-j20.verdict.txt`). Wake probe: `bash tt-project/t1971/probe-8173.sh`.
+- CPU rescore: detached `t1971-cpud` (run 8173), list `/home/smarton/fasth3/data/t1971/score/list-cpud-st6.txt`, log
+  `/home/smarton/fasth3/data/t1971/score/cpud-st6-on-s42.log` (device row: dynamic_degree 1.0 on, 1.0 off).
+- Next: per job whose rows are there and `c21-<job>.read` is not: j17/j19: read `c21-<job>.sound.txt`, post 'ROWS lcm
+  cells sound on 4f60c90b109a (yyz2-c21u08): ...' and the VERDICT lines, `touch c21-<job>.read`; j20: read
+  `c21-j20.verdict.txt` (rerun `bash tt-project/t1971/after-j20.sh` if a cell has no rows), post 'VERDICT fl10p4
+  flicker 45-50: ...' and 'VERDICT st6 hair 45-50: ...' with the per-seed tables (a miss: the pairs under
+  `/home/smarton/fasth3/private/lcm-device-step-cells/<cell>/`), `touch c21-j20.read`. No table entry is changed here.
