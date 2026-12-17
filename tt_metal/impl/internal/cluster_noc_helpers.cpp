@@ -94,8 +94,8 @@ std::vector<DramBankInfo> get_dram_bank_table(std::uint32_t device_id) {
         std::uint32_t x = static_cast<std::uint32_t>(dram_noc_coord.x);
         std::uint32_t y = static_cast<std::uint32_t>(dram_noc_coord.y);
         if (!dram_is_virtualized) {
-            x = static_cast<std::uint32_t>(hal.noc_coordinate(kNoc, soc_d.grid_size.x, dram_noc_coord.x));
-            y = static_cast<std::uint32_t>(hal.noc_coordinate(kNoc, soc_d.grid_size.y, dram_noc_coord.y));
+            x = static_cast<std::uint32_t>(hal.noc_coordinate(kNoc, soc_d.get_grid_size().x, dram_noc_coord.x));
+            y = static_cast<std::uint32_t>(hal.noc_coordinate(kNoc, soc_d.get_grid_size().y, dram_noc_coord.y));
         }
         const std::int32_t bank_offset = allocator.get_bank_offset(BufferType::DRAM, bank_id);
         out.push_back(DramBankInfo{

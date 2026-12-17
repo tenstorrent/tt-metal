@@ -351,7 +351,7 @@ bool RiscFirmwareInitializer::is_initialized() const { return initialized_; }
 void RiscFirmwareInitializer::clear_l1_state(tt::ChipId device_id) {
     log_debug(tt::LogMetal, "Clearing L1 for device {}", device_id);
     CoreCoord logical_grid_size = cluster_.get_soc_desc(device_id).get_grid_size(CoreType::TENSIX);
-    uint32_t l1_size_per_core = cluster_.get_soc_desc(device_id).worker_l1_size;
+    uint32_t l1_size_per_core = cluster_.get_soc_desc(device_id).get_worker_l1_size();
     TT_ASSERT(l1_size_per_core % sizeof(uint32_t) == 0);
     std::vector<uint32_t> zero_vec(l1_size_per_core / sizeof(uint32_t), 0);
     constexpr uint32_t start_address = 0;
@@ -594,7 +594,7 @@ void RiscFirmwareInitializer::assert_cores(tt::ChipId device_id) {
 }
 
 CoreCoord RiscFirmwareInitializer::virtual_noc0_coordinate(tt::ChipId device_id, uint8_t noc_index, CoreCoord coord) {
-    const auto& grid_size = cluster_.get_soc_desc(device_id).grid_size;
+    const auto& grid_size = cluster_.get_soc_desc(device_id).get_grid_size();
     if (coord.x >= grid_size.x || coord.y >= grid_size.y || cluster_.arch() == ARCH::BLACKHOLE) {
         return coord;
     }
@@ -662,8 +662,8 @@ void RiscFirmwareInitializer::generate_device_bank_to_noc_tables(
                 noc_x = dram_noc_coord.x;
                 noc_y = dram_noc_coord.y;
             } else {
-                noc_x = hal_.noc_coordinate(noc, soc_d.grid_size.x, dram_noc_coord.x);
-                noc_y = hal_.noc_coordinate(noc, soc_d.grid_size.y, dram_noc_coord.y);
+                noc_x = hal_.noc_coordinate(noc, soc_d.get_grid_size().x, dram_noc_coord.x);
+                noc_y = hal_.noc_coordinate(noc, soc_d.get_grid_size().y, dram_noc_coord.y);
             }
             dram_bank_to_noc_xy.push_back(static_cast<uint16_t>(pack_bank_noc_xy(noc_x, noc_y)));
         }
@@ -863,7 +863,7 @@ void RiscFirmwareInitializer::initialize_worker_logical_to_virtual_tables(
     const auto& soc_desc = cluster_.get_soc_desc(device_id);
     const uint32_t logical_col_to_virtual_col_sz_in_bytes =
         worker_logical_col_to_virtual_col_[device_id].size() * sizeof(uint8_t);
-    const uint8_t firmware_grid_size_x = tt::round_up(soc_desc.grid_size.x, 4);
+    const uint8_t firmware_grid_size_x = tt::round_up(soc_desc.get_grid_size().x, 4);
     const uint32_t logical_row_to_virtual_row_sz_in_bytes =
         worker_logical_row_to_virtual_row_[device_id].size() * sizeof(uint8_t);
     const uint64_t logical_to_virtual_map_addr =
@@ -1141,9 +1141,9 @@ dev_msgs::core_info_msg_t RiscFirmwareInitializer::populate_core_info_msg(
     std::vector<uint32_t> harvested_axis_coord;
     CoreCoord logical_grid_size = cluster_.get_soc_desc(device_id).get_grid_size(CoreType::TENSIX);
     uint32_t harvested_noc_coords = umd::CoordinateManager::shuffle_tensix_harvesting_mask_to_noc0_coords(
-        cluster_.get_soc_desc(device_id).arch, cluster_.get_harvesting_mask(device_id));
+        cluster_.get_soc_desc(device_id).get_arch(), cluster_.get_harvesting_mask(device_id));
     uint32_t max_along_axis =
-        hal_.get_tensix_harvest_axis() == HalTensixHarvestAxis::ROW ? soc_d.grid_size.y : soc_d.grid_size.x;
+        hal_.get_tensix_harvest_axis() == HalTensixHarvestAxis::ROW ? soc_d.get_grid_size().y : soc_d.get_grid_size().x;
     harvested_axis_coord.reserve(max_along_axis);
     for (uint32_t idx = 0; idx < max_along_axis; idx++) {
         bool harvested_axis = (harvested_noc_coords >> idx) & 0x1;
@@ -1172,8 +1172,8 @@ dev_msgs::core_info_msg_t RiscFirmwareInitializer::populate_core_info_msg(
         }
     }
 
-    core_info.noc_size_x() = soc_d.grid_size.x;
-    core_info.noc_size_y() = soc_d.grid_size.y;
+    core_info.noc_size_x() = soc_d.get_grid_size().x;
+    core_info.noc_size_y() = soc_d.get_grid_size().y;
     core_info.worker_grid_size_x() = logical_grid_size.x;
     core_info.worker_grid_size_y() = logical_grid_size.y;
 

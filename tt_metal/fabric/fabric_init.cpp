@@ -118,7 +118,7 @@ std::unique_ptr<tt::tt_metal::Program> compile_fabric_program(
 
 void configure_fabric_cores(tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::IDevice* device) {
     auto soc_desc = env_impl.get_cluster().get_soc_desc(device->id());
-    if (soc_desc.arch == tt::ARCH::QUASAR &&
+    if (soc_desc.get_arch() == tt::ARCH::QUASAR &&
         soc_desc.get_arch_descriptor().get_ip_variant() == tt::IpVariant::HORIZON) {
         return;  // Horizon uses crossbar; no ERISC cores to configure.
     }
