@@ -6,6 +6,11 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
+#include <numbers>
+#include <stdexcept>
+#include <tuple>
+#include <vector>
 #include <xtensor/core/xmath.hpp>
 
 #include "autograd/auto_context.hpp"
@@ -777,6 +782,133 @@ TEST_F(RoPETest, RotaryDimMustBeEvenNonZeroAndAtMostHeadDim) {
             ThrowsMessage<std::invalid_argument>(HasSubstr("rotary_dim must be even")));
     }
     EXPECT_EQ(ops::build_rope_params(64U, 128U, 10000.0F, ops::RopeScalingParams{}, 128U).rotary_dim, 128U);
+}
+
+TEST_F(RoPETest, RejectsRowsPastTheTables) {
+    using ::testing::HasSubstr;
+    using ::testing::ThrowsMessage;
+    auto* device = &autograd::ctx().get_device();
+    auto rows = [device](uint32_t seq_len) {
+        xt::xarray<float> data = xt::ones<float>({1U, 1U, seq_len, 32U});
+        return autograd::create_tensor(core::from_xtensor(data, device));
+    };
+    const auto params = ops::build_rope_params(/*sequence_length=*/32U, /*head_dim=*/32U);
+
+    // The last row may sit at the last table position, with or without an offset.
+    EXPECT_NO_THROW(ops::rope(rows(32U), params, 0U));
+    EXPECT_NO_THROW(ops::rope(rows(31U), params, 1U));
+    EXPECT_THAT(
+        [&] { ops::rope(rows(33U), params, 0U); },
+        ThrowsMessage<std::runtime_error>(
+            HasSubstr("RoPE input needs 33 positions starting at 0, but rope_params has tables for 32 positions")));
+    EXPECT_THAT(
+        [&] { ops::rope(rows(32U), params, 1U); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("RoPE input needs 32 positions starting at 1")));
+    // An offset near the uint32 limit must not wrap the bounds check.
+    EXPECT_THAT(
+        [&] { ops::rope(rows(32U), params, std::numeric_limits<uint32_t>::max()); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("RoPE input needs 32 positions starting at 4294967295")));
+}
+
+TEST_F(RoPETest, CustomInvFreqMatchesDefaultAndHostReference) {
+    constexpr uint32_t seq_len = 32U;
+    constexpr uint32_t head_dim = 64U;
+    constexpr float theta = 10000.0F;
+
+    // 1. Passing the standard theta-derived frequencies matches default build_rope_params bit-for-bit.
+    std::vector<float> standard_freqs(head_dim / 2U);
+    for (uint32_t i = 0; i < head_dim / 2U; ++i) {
+        const float exp = 2.0F * static_cast<float>(i) / static_cast<float>(head_dim);
+        standard_freqs[i] = 1.0F / std::pow(theta, exp);
+    }
+    const auto default_params = ops::build_rope_params(seq_len, head_dim, theta);
+    const auto explicit_params = ops::build_rope_params(seq_len, head_dim, theta, {}, std::nullopt, standard_freqs);
+    EXPECT_TRUE(
+        xt::all(xt::equal(core::to_xtensor(explicit_params.cos_cache), core::to_xtensor(default_params.cos_cache))));
+    EXPECT_TRUE(
+        xt::all(xt::equal(core::to_xtensor(explicit_params.sin_cache), core::to_xtensor(default_params.sin_cache))));
+
+    // 2. Non-standard frequencies (e.g. YaRN-like scaling) match host cos/sin and differ from default theta.
+    std::vector<float> custom_freqs(head_dim / 2U);
+    for (uint32_t i = 0; i < head_dim / 2U; ++i) {
+        custom_freqs[i] = 0.25F / static_cast<float>(i + 1U);
+    }
+    const auto custom_params = ops::build_rope_params(seq_len, head_dim, theta, {}, std::nullopt, custom_freqs);
+    xt::xarray<float> want_cos = xt::empty<float>({1U, 1U, seq_len, head_dim});
+    xt::xarray<float> want_sin = xt::empty<float>({1U, 1U, seq_len, head_dim});
+    for (uint32_t pos = 0; pos < seq_len; ++pos) {
+        for (uint32_t i = 0; i < head_dim / 2U; ++i) {
+            const float angle = std::fmod(static_cast<float>(pos) * custom_freqs[i], 2.0F * std::numbers::pi_v<float>);
+            want_cos(0, 0, pos, 2U * i) = std::cos(angle);
+            want_cos(0, 0, pos, 2U * i + 1U) = std::cos(angle);
+            want_sin(0, 0, pos, 2U * i) = std::sin(angle);
+            want_sin(0, 0, pos, 2U * i + 1U) = std::sin(angle);
+        }
+    }
+    EXPECT_TRUE(xt::allclose(core::to_xtensor(custom_params.cos_cache), want_cos, 1e-2, 1e-2));
+    EXPECT_TRUE(xt::allclose(core::to_xtensor(custom_params.sin_cache), want_sin, 1e-2, 1e-2));
+    EXPECT_FALSE(xt::allclose(
+        core::to_xtensor(custom_params.cos_cache), core::to_xtensor(default_params.cos_cache), 1e-2, 1e-2));
+}
+
+// With rotary_dim, inv_freq holds rotary_dim / 2 frequencies: the leading channels turn by them and the rest pass
+// through (cos 1, sin 0), as with theta-derived frequencies.
+TEST_F(RoPETest, CustomInvFreqWithPartialRotaryDim) {
+    constexpr uint32_t seq_len = 32U;
+    constexpr uint32_t head_dim = 128U;
+    constexpr uint32_t rotary_dim = 64U;
+    constexpr float theta = 10000.0F;
+
+    std::vector<float> custom_freqs(rotary_dim / 2U);
+    for (uint32_t i = 0; i < rotary_dim / 2U; ++i) {
+        custom_freqs[i] = 0.25F / static_cast<float>(i + 1U);
+    }
+    const auto partial =
+        ops::build_rope_params(seq_len, head_dim, theta, ops::RopeScalingParams{}, rotary_dim, custom_freqs);
+    const auto reference =
+        ops::build_rope_params(seq_len, rotary_dim, theta, ops::RopeScalingParams{}, std::nullopt, custom_freqs);
+    EXPECT_EQ(partial.rotary_dim, rotary_dim);
+    for (const auto& [table, reference_table, rest] :
+         {std::tuple{&partial.cos_cache, &reference.cos_cache, 1.0F},
+          std::tuple{&partial.sin_cache, &reference.sin_cache, 0.0F},
+          std::tuple{&partial.cos_table, &reference.cos_table, 1.0F},
+          std::tuple{&partial.sin_table, &reference.sin_table, 0.0F}}) {
+        const auto actual = core::to_xtensor(*table);
+        EXPECT_TRUE(channels(actual, 0U, rotary_dim) == core::to_xtensor(*reference_table));
+        EXPECT_TRUE(xt::all(xt::equal(channels(actual, rotary_dim, head_dim), rest)));
+    }
+}
+
+TEST_F(RoPETest, CustomInvFreqRejectsBadArguments) {
+    const std::vector<float> ok(32U, 0.1F);
+    ops::RopeScalingParams scaled;
+    scaled.scaling_factor = 4.0F;
+
+    EXPECT_THAT(
+        [&]() { (void)ops::build_rope_params(32U, 64U, 10000.0F, scaled, std::nullopt, ok); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("cannot be combined")));
+    EXPECT_THAT(
+        [&]() { (void)ops::build_rope_params(32U, 64U, 10000.0F, {}, std::nullopt, std::vector<float>(31U, 0.1F)); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("rotary_dim / 2")));
+    EXPECT_THAT(
+        [&]() { (void)ops::build_rope_params(32U, 64U, 10000.0F, {}, std::nullopt, std::vector<float>(64U, 0.1F)); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("rotary_dim / 2")));
+    // With rotary_dim 32, the 32 frequencies that fit head_dim 64 are too many.
+    EXPECT_THAT(
+        [&]() { (void)ops::build_rope_params(32U, 64U, 10000.0F, {}, 32U, ok); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("rotary_dim / 2")));
+
+    auto with_nan = ok;
+    with_nan[5] = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_THAT(
+        [&]() { (void)ops::build_rope_params(32U, 64U, 10000.0F, {}, std::nullopt, with_nan); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("must be finite")));
+
+    auto with_inf = ok;
+    with_inf[3] = std::numeric_limits<float>::infinity();
+    EXPECT_THAT(
+        [&]() { (void)ops::build_rope_params(32U, 64U, 10000.0F, {}, std::nullopt, with_inf); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("must be finite")));
 }
 
 }  // namespace ttml::modules::tests

@@ -34,6 +34,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/rms_norm_module.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/binary_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/chunk_gated_delta_rule_composite.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ops/concat_slice_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/conv3d_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/comm_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/losses.cpp
@@ -137,6 +138,11 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/all_gather_minimal_matmul_outer_dim_async/device/all_gather_minimal_matmul_outer_dim_async_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/all_gather_minimal_matmul_outer_dim_async/device/all_gather_minimal_matmul_outer_dim_async_program_factory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/all_gather_minimal_matmul_outer_dim_async/device/stripe_layout.cpp
+    # Minimal matmul + row reduce-scatter
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/minimal_matmul_row_reduce_scatter_async/minimal_matmul_row_reduce_scatter_async.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/minimal_matmul_row_reduce_scatter_async/device/minimal_matmul_row_reduce_scatter_async_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/minimal_matmul_row_reduce_scatter_async/device/minimal_matmul_row_reduce_scatter_async_program_factory.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/minimal_matmul_row_reduce_scatter_async/device/stripe_layout.cpp
     # K-Split Gram Matmul (multicast)
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/k_split_gram_matmul/k_split_gram_matmul.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/k_split_gram_matmul/device/k_split_gram_matmul_device_operation.cpp
@@ -216,6 +222,12 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/optimizers/adamw/adamw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/optimizers/adamw/device/adamw_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/optimizers/adamw/device/adamw_program_factory.cpp
+    # Gradient clipping: grad_pow_sum and clip_grads
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/clip_grad_norm/clip_grad_norm.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/clip_grad_norm/device/grad_pow_sum_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/clip_grad_norm/device/grad_pow_sum_program_factory.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/clip_grad_norm/device/clip_grads_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/clip_grad_norm/device/clip_grads_program_factory.cpp
     # Frobenius Normalize
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/frobenius_normalize/frobenius_normalize.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/frobenius_normalize/device/frobenius_normalize_device_operation.cpp

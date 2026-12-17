@@ -105,6 +105,11 @@ class StageLayout:
     def leader_ranks(self) -> list:
         return [self.first_rank(stage) for stage in range(self.num_stages)]
 
+    def first_local_shard(self, rank: int, mesh_shape: tuple) -> int:
+        """First row-major shard on a chip driven by this host."""
+        rows, cols = mesh_shape
+        return self.host_rows(rank, rows)[0] * cols
+
     def host_rows(self, rank: int, mesh_rows: int) -> tuple:
         """Half-open range of mesh axis-0 rows the rank's host owns."""
         stage = self.stage_of(rank)

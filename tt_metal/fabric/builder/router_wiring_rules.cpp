@@ -520,6 +520,12 @@ void check_vc_shape(const RouterVcShape& shape) {
     TT_FATAL(
         expected.sender_flat_base == shape.sender_flat_base && expected.receiver_flat_base == shape.receiver_flat_base,
         "Router shape bases aren't prefix sums of its channel counts");
+    // producer_sender_counts() leaves it out as VC0's last
+    TT_FATAL(
+        !shape.host_rdma_channel.has_value() || *shape.host_rdma_channel + 1 == shape.sender_counts[0],
+        "Router shape's host_rdma channel {} is not VC0's last of {} senders",
+        shape.host_rdma_channel.value_or(0),
+        shape.sender_counts[0]);
 }
 
 }  // namespace tt::tt_fabric

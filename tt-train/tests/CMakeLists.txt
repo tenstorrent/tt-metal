@@ -43,8 +43,10 @@ set(SOURCES
     optimizers/muon_composite_test.cpp
     ops/newton_schulz_op_test.cpp
     ops/frobenius_normalize_test.cpp
+    ops/clip_grad_norm_op_test.cpp
     ops/k_split_gram_matmul_op_test.cpp
     ops/all_gather_minimal_matmul_outer_dim_stripe_layout_test.cpp
+    ops/minimal_matmul_row_reduce_scatter_stripe_layout_test.cpp
     optimizers/adamw_fp32_parameter_test.cpp
     ops/matmul_op_test.cpp
     ops/grad_skipping_test.cpp
@@ -60,6 +62,7 @@ set(SOURCES
     ops/layernorm_composite_test.cpp
     ops/distributed/comm_ops_test.cpp
     ops/distributed/all_gather_minimal_matmul_outer_dim_async_test.cpp
+    ops/distributed/minimal_matmul_row_reduce_scatter_async_test.cpp
     ops/distributed/ring_shift_test.cpp
     ops/distributed/cp_sharding_test.cpp
     ops/distributed/ring_sdpa_test.cpp
@@ -68,6 +71,7 @@ set(SOURCES
     ops/distributed/ring_sdpa_chunk_test.cpp
     ops/distributed/mesh_workload_cache_hit_test.cpp
     ops/distributed/gumbel_sample_mesh_test.cpp
+    ops/distributed/concat_slice_mesh_test.cpp
     ops/distributed/moe_ep_mesh_test.cpp
     ops/distributed/vocab_parallel_cross_entropy_loss_test.cpp
     ops/linear_op_test.cpp
@@ -97,6 +101,7 @@ set(SOURCES
     ops/moe_profile_sweep_test.cpp
     ops/binary_ops_fw_test.cpp
     ops/binary_ops_bw_test.cpp
+    ops/concat_slice_op_test.cpp
     ops/conv3d_op_test.cpp
     ops/mla_kv_assemble_op_test.cpp
     ops/multi_head_test.cpp
@@ -220,6 +225,7 @@ if(TARGET benchmark::benchmark)
         benchmark/from_vector_benchmark.cpp
         benchmark/adamw_benchmark.cpp
         benchmark/frobenius_normalize_benchmark.cpp
+        benchmark/clip_grad_norm_benchmark.cpp
         benchmark/polynorm_fusion_benchmark.cpp
         benchmark/rmsnorm_benchmark.cpp
         benchmark/grad_skipping_benchmark.cpp

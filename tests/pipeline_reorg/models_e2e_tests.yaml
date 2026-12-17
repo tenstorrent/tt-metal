@@ -126,7 +126,7 @@
   skus:
     wh_n150:
       timeout: 5
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -143,7 +143,7 @@
   skus:
     wh_n150:
       timeout: 12
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -158,7 +158,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U06UEFWB4P9 # Colman Glagovich
   team: models
@@ -301,11 +301,11 @@
   skus:
     wh_n150:
       timeout: 12
-      tier: 3
+      tier: deprecated
       release_ready: false
     bh_p150:
       timeout: 12
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -320,11 +320,11 @@
   skus:
     wh_n150:
       timeout: 14
-      tier: 3
+      tier: deprecated
       release_ready: false
     bh_p150:
       timeout: 14
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -340,11 +340,11 @@
   skus:
     wh_llmbox_perf:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
     bh_quietbox_2:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -360,7 +360,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 18
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -376,7 +376,7 @@
   skus:
     bh_quietbox_2:
       timeout: 15
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -391,7 +391,7 @@
   skus:
     wh_n300:
       timeout: 5
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -427,11 +427,11 @@
   skus:
     wh_llmbox_perf:
       timeout: 25
-      tier: 2
+      tier: 3
       release_ready: false
     bh_quietbox_2:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -447,11 +447,11 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 3
+      tier: deprecated
       release_ready: false
     bh_quietbox_2:
       timeout: 15
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -467,7 +467,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 20
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -500,23 +500,24 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: e2e
 
-- name: Qwen3.6-27B e2e tests
+- name: Qwen3.8-27B e2e tests
   cmd: |
-    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=Qwen/Qwen3.6-27B TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3.6-27B MESH_DEVICE=P150x4
+    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=Qwen/Qwen3.8-27B TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3.8-27B MESH_DEVICE=P150x4
     export QWEN36_SPEC=0  # e2e measures plain decode; MTP spec decode is covered by unit tests until batch>1 lands
-    pytest --timeout 1200 models/demos/blackhole/qwen36/demo/text_demo.py -k "traced_128 and not traced_128k"
+    # First run on a cold Qwen3.8 cache converts 64 layers (~23 min on QB2); warm runs take ~80 s.
+    pytest --timeout 2400 models/demos/blackhole/qwen36/demo/text_demo.py -k "traced_128 and not traced_128k"
     pytest --timeout 1200 models/demos/blackhole/qwen36/demo/text_demo.py -k "determinism_128"
     # Reference accuracy: top-1/top-5 vs the committed HF .refpt (the other legs are TT-vs-TT).
     # Same model load + prefill trace capture as traced_128, so it gets the same ceiling.
     pytest --timeout 1200 models/demos/blackhole/qwen36/demo/text_demo.py -k "accuracy_512"
     pytest --timeout 1800 models/demos/blackhole/qwen36/demo/vision_demo.py -k "traced_single_image"
-  model: qwen3.6-27b
+  model: qwen3.8-27b
   model_family: Qwen
   skus:
     bh_quietbox_2:
@@ -597,10 +598,10 @@
   skus:
     wh_n150:
       timeout: 20
-      tier: 3
+      tier: deprecated
     wh_n300:
       timeout: 20
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: e2e
@@ -614,7 +615,7 @@
   skus:
     wh_n300:
       timeout: 25
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: e2e
@@ -629,7 +630,7 @@
   skus:
     wh_n150:
       timeout: 15
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -645,7 +646,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -854,7 +855,7 @@
   skus:
     wh_n150:
       timeout: 9
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -872,7 +873,7 @@
   skus:
     bh_quietbox_2:
       timeout: 12
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: e2e
@@ -887,7 +888,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -903,7 +904,7 @@
   skus:
     wh_n150:
       timeout: 8
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -917,7 +918,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 10
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U053W15B6JF # Djordje Ivanovic
   team: models
@@ -942,8 +943,10 @@
     GPT_OSS_JOB_CACHE=$(mktemp -d)/cache && cp -rs "${TT_CACHE_PATH:?}" "$GPT_OSS_JOB_CACHE"
     # One-user DFlash with the release settings (their GPTQ-rounded and exact top-1 expert streams, tt/dflash/verify.py)
     TT_CACHE_PATH=$GPT_OSS_JOB_CACHE/ pytest models/demos/gpt_oss/tests/test_dflash.py -k isl_1k
-    # Batched DFlash, 32 and 128 users (QuietBox 2; skips elsewhere): tokens vs the batch-32 decode, accepted tokens per round.
-    TT_CACHE_PATH=$GPT_OSS_JOB_CACHE/ pytest models/demos/gpt_oss/tests/test_dflash_batched.py
+    # Batched DFlash (QuietBox 2; skips elsewhere): tokens vs the batch-32 decode, accepted tokens per round. Only 32 and
+    # 128 users here (as on main): the 64 / 256-user cases are Galaxy speed points (tests/test_dflash_galaxy_dp.py) and
+    # would push this job past its time limit.
+    TT_CACHE_PATH=$GPT_OSS_JOB_CACHE/ pytest models/demos/gpt_oss/tests/test_dflash_batched.py -k "users_32 or users_128"
   model: gpt-oss-20b
   model_family: GPT-OSS
   skus:
@@ -1025,7 +1028,7 @@
   skus:
     wh_n150:
       timeout: 6
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -1058,7 +1061,7 @@
   skus:
     wh_n150:
       timeout: 5
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -1076,7 +1079,7 @@
   skus:
     bh_p150:
       timeout: 5
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U088DBNUKGR # Evan Smal
   team: models
@@ -1375,7 +1378,7 @@
   skus:
     bh_quietbox_2:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
@@ -1392,7 +1395,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 50
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
@@ -1474,7 +1477,7 @@
   skus:
     wh_n150:
       timeout: 4
-      tier: 3
+      tier: deprecated
   owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: e2e
@@ -1488,7 +1491,7 @@
   skus:
     wh_n150:
       timeout: 3
-      tier: 3
+      tier: deprecated
   owner_id: U024A4EFV6U # Brian Liu
   team: ttnn
   budget_type: e2e
@@ -1502,7 +1505,7 @@
   skus:
     wh_n150:
       timeout: 8
-      tier: 3
+      tier: deprecated
   owner_id: U024A4EFV6U # Brian Liu
   team: ttnn
   budget_type: e2e
@@ -1517,7 +1520,7 @@
   skus:
     wh_n300:
       timeout: 4
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: e2e
@@ -1531,7 +1534,7 @@
   skus:
     wh_n150:
       timeout: 3
-      tier: 3
+      tier: deprecated
   owner_id: U087S3K319A # Austin Ho (CODEOWNERS models/**/distilbert/ @tt-aho)
   team: ttnn
   budget_type: e2e
@@ -1545,7 +1548,7 @@
   skus:
     wh_n150:
       timeout: 3
-      tier: 3
+      tier: deprecated
   owner_id: U07D5N7QL4U # Joseph Chu
   team: ttnn
   budget_type: e2e
@@ -1610,7 +1613,7 @@
   skus:
     wh_n150:
       timeout: 3
-      tier: 3
+      tier: deprecated
   owner_id: U0978501V8B # CODEOWNERS @tvardhineniTT
   team: models
   budget_type: e2e
@@ -1636,7 +1639,6 @@
 
 - name: TT-DiT Wan2.2-T2V-A14B e2e tests
   cmd: |
-    unset HF_HUB_OFFLINE
     export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
     # VBench quality gate on Blackhole: the perf test renders the gate clips into a bundle (about 26 min
     # for 4 seeds at 480p), then the device scores them once the test has released it. The device
@@ -2081,7 +2083,7 @@
       # ISLs + a batch-25 sweep of 50 requests each). Model download + the first 5 cases already
       # take ~4 min on N150, so the job was wall-clock killed every day from 2026-09-01.
       timeout: 10
-      tier: 2
+      tier: 3
   owner_id: U082LLYBLSW # Gabriel Tobar (CODEOWNERS @gtobarTT)
   team: models
   budget_type: e2e
@@ -2182,6 +2184,20 @@
   team: train
   budget_type: e2e
 
+# Context parallelism (ring attention) end to end: Llama 3 8B, CP=8 x TP=4, 16k sequence, zig-zag, train.py.
+- name: Galaxy Llama 8B CP=8 TP=4 16k train e2e tests
+  cmd: |
+    tt-train/scripts/ci/run_galaxy_e2e.sh llama_8b_cp8_tp4_shakespeare
+  model: "[tt-train] llama_8b_cp8_tp4"
+  skus:
+    bh_sc1_high_power:
+      timeout: 25
+      tier: 3
+      release_ready: false
+  owner_id: U0C7X8SAAV7 # Grzegorz Dolanowski
+  team: train
+  budget_type: e2e
+
 # ── VibeVoice ──────────────────────────────────────────────────────
 - name: VibeVoice-1.5B e2e accuracy tests (P150 1x1)
   cmd: |
@@ -2196,7 +2212,7 @@
   skus:
     bh_p150b_civ2:
       timeout: 30
-      tier: 3
+      tier: deprecated
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz (external bring-up by ign-rahultp)
   team: models

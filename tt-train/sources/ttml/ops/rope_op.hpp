@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "autograd/tensor.hpp"
 
@@ -62,6 +63,8 @@ private:
     uint64_t m_version = 0;
 };
 
+// The input's rows sit at positions token_position, token_position + 1, ...
+// Throws if any of them is >= rope_params.sequence_length.
 autograd::TensorPtr rope(
     const autograd::TensorPtr& input, const RotaryEmbeddingParams& rope_params, const uint32_t token_position);
 
@@ -86,12 +89,17 @@ ttnn::Tensor gen_trans_mat();
 // head that rotate, in pairs (2j, 2j + 1) with frequencies spread over rotary_dim; the other channels get cos 1 and
 // sin 0, so they pass through unchanged. It defaults to head_dim and must be even, non-zero and at most head_dim.
 // Every table in the result (the caches, the per-row tables and their context-parallel shards) follows it.
+// inv_freq, when given, holds rotary_dim / 2 finite pair frequencies (for example YaRN's) and replaces the ones derived
+// from theta; it can't be combined with rope_scaling_params.scaling_factor != 1. It only sets the rotation angles:
+// schemes that also scale attention, such as YaRN's attention_factor or DeepSeek's mscale, leave that to the caller
+// (on cos/sin or the softmax scale).
 RotaryEmbeddingParams build_rope_params(
     uint32_t sequence_length,
     uint32_t head_dim,
     float theta = 10000.0F,
     RopeScalingParams rope_scaling_params = RopeScalingParams{},
-    std::optional<uint32_t> rotary_dim = std::nullopt);
+    std::optional<uint32_t> rotary_dim = std::nullopt,
+    const std::optional<std::vector<float>>& inv_freq = std::nullopt);
 // Throws an exception if the input is bad, parameters are bad, or the two are
 // incompatible with one another.
 void validate_rope_input_and_params(const autograd::TensorPtr& input, const RotaryEmbeddingParams& rope_params);
