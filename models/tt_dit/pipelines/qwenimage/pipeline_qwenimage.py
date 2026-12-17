@@ -381,16 +381,19 @@ class QwenImagePipeline(PipelineAPIMixin):
     def get_device_params(
         cls, mesh_shape: tuple[int, ...], *, edit: bool = False, dbcache: bool = False, **variant
     ) -> dict:
-        """The preset's linear fabric and a trace region for its warm-up; ``edit`` for an edit checkpoint, ``dbcache``
-        for DBCache, which traces the leading block and the epilogue separately from the remaining blocks."""
+        """The preset's linear fabric and a trace region for its warm-up (this architecture's preset, else the other's);
+        ``edit`` for an edit checkpoint, ``dbcache`` for DBCache, which traces the leading block and the epilogue
+        separately from the remaining blocks."""
         shape = tuple(mesh_shape)
         if shape not in _PRESETS_BH and shape not in _PRESETS_WH:
-            msg = f"there is no Qwen-Image preset for mesh shape {shape}"
+            known = ", ".join(map(str, sorted({*_PRESETS_BH, *_PRESETS_WH})))
+            msg = f"no Qwen-Image preset for mesh shape {shape}; known: {known}"
             raise ValueError(msg)
-        if ttnn.device.is_blackhole():
+        bh_preset = shape in _PRESETS_BH if ttnn.device.is_blackhole() else shape not in _PRESETS_WH
+        if bh_preset:
             trace_region_size = _BH_TRACE_REGION_SIZE
         else:
-            trace_region_size = (_WH_EDIT_TRACE_REGION_SIZES if edit else _WH_TRACE_REGION_SIZES).get(shape, 0)
+            trace_region_size = (_WH_EDIT_TRACE_REGION_SIZES if edit else _WH_TRACE_REGION_SIZES)[shape]
         if dbcache:
             trace_region_size = int(trace_region_size * 1.1)
         return {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": trace_region_size}
