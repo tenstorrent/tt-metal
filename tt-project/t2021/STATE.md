@@ -107,3 +107,14 @@ Next:
   /home/smarton/fasth3/data/t2021, the rows; ends 2026-12-23 19:04 PST).
 - Next (follow-up, not started): prepare a stage's set-up ahead (`_denoise` split into prepare and run), at most
   about 0.09 s a stage; a batch driver through a server on the lane.
+
+## 20:25 PST 12-16 (run 8283, fix round stopped)
+
+- Woken for review round 1 (run 8278, fail: the stubbed order test and class `_StepWaits` of 0c002b7926fb). The
+  coordinator stopped the fix round at 20:18 PST: nothing of this task lands, no device job, no push, no review.
+- One commit was on the branch before the stop: 337a09e65f22, a plain revert of 0c002b7926fb (tree equal to
+  dd4f83bbc40c: the inline lagged wait and the key's test). History is left as it is. The other fix edits (sync first
+  in the `finally` of `_denoise` when queuing ahead; no queuing ahead on the host LCM step; comments) were not
+  committed and were discarded: they stay as revival points in run 8278's result.
+- Result stands: both builds rejected by measurement (jobs 372 and 378 on yyz2-c21u08). Across recipes: not run,
+  because nothing landed.
