@@ -139,6 +139,7 @@ class PleTable:
             raise ValueError("odd byte offset in the table, cannot view BF16 as 16-bit elements")
         self._file_of, self._byte_base = np.array(file_of, dtype=np.int64), np.array(byte_base, dtype=np.int64)
         self._fd_of = np.array([f[0] for f in self._files.values()], dtype=np.int64)[self._file_of]
+        self._anon: np.ndarray | None = None  # pin(): resident anonymous copy of every part, int16 [parts * rows_per_shard, width] (row = global id)
         self._maps: list[mmap.mmap] = []
         self._windows = []  # mmap mode, per file: row i of the window = the 16-bit elements [i, i + width)
         if mode == "mmap":
@@ -157,6 +158,9 @@ class PleTable:
     def gather(self, ids: np.ndarray, out: np.ndarray) -> None:
         """Rows ``ids`` (int64 ``[N]``, request order) into ``out`` (C-contiguous int16 ``[N, width]``)."""
         shard, local = np.divmod(ids, self.rows_per_shard)
+        if self._anon is not None:
+            out[:] = self._anon[ids]
+            return
         if self.mode == "pread":
             row_bytes = self.width * 2
             offsets = (self._byte_base[shard] + local * row_bytes).tolist()
@@ -170,6 +174,58 @@ class PleTable:
             sel = np.flatnonzero(file_of == f)
             if sel.size:
                 out[sel] = self._windows[f][elem[sel]]
+
+    def pin(self, min_free_gb: float = 12.0, chunk: int = 256 << 20) -> dict:
+        """Copy the whole table into resident anonymous memory (QWEN4_PLE_HOST_PIN): a gather never touches the page cache or the disk again,
+        however much other jobs evict.  Each chunk is read straight into the final array and its page-cache copy dropped (FADV_DONTNEED),
+        so host RAM peaks at about the table size, not twice.  Refuses (returns ``pinned=False``, table unchanged) when MemAvailable minus
+        the table would fall below ``min_free_gb``.  Also ``mlock``s as much as RLIMIT_MEMLOCK allows (best effort: keeps it out of swap).
+        Returns ``{"pinned", "gb", "secs", "mlocked_gb", "memavail_gb"}``."""
+        import ctypes
+        import resource
+
+        t0 = time.perf_counter()
+        part_bytes = self.rows_per_shard * self.width * 2
+        need = part_bytes * len(self._byte_base)
+        avail = 0
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1]) * 1024
+        info = {"pinned": False, "gb": round(need / 1e9, 2), "memavail_gb": round(avail / 1e9, 1)}
+        if self._anon is not None:
+            return {**info, "pinned": True, "secs": 0.0}
+        if avail - need < min_free_gb * 1e9:
+            logger.warning(
+                "PLE pin refused: table %.1f GB, MemAvailable %.1f GB, want %.0f GB free after",
+                need / 1e9,
+                avail / 1e9,
+                min_free_gb,
+            )
+            return info
+        big = np.empty((len(self._byte_base) * self.rows_per_shard, self.width), dtype=np.int16)
+        flat = memoryview(big.reshape(-1).view(np.uint8))
+        for i in range(len(self._byte_base)):
+            fd, start = int(self._fd_of[i]), int(self._byte_base[i])
+            for off in range(0, part_bytes, chunk):
+                n = min(chunk, part_bytes - off)
+                if os.preadv(fd, (flat[i * part_bytes + off : i * part_bytes + off + n],), start + off) != n:
+                    raise ValueError(f"truncated PLE table part {i} at byte {start + off}")
+                os.posix_fadvise(fd, start + off, n, os.POSIX_FADV_DONTNEED)
+        soft = resource.getrlimit(resource.RLIMIT_MEMLOCK)[0]
+        want = need if soft == resource.RLIM_INFINITY else min(need, soft)
+        locked = (
+            want
+            if ctypes.CDLL(None, use_errno=True).mlock(ctypes.c_void_p(big.ctypes.data), ctypes.c_size_t(want)) == 0
+            else 0
+        )
+        self._anon = big
+        return {
+            **info,
+            "pinned": True,
+            "secs": round(time.perf_counter() - t0, 1),
+            "mlocked_gb": round(locked / 1e9, 2),
+        }
 
     def release_mappings(self) -> None:
         """mmap mode: drop this process's page-table entries of the table (the page cache keeps the data): bounds RSS."""

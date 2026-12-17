@@ -254,6 +254,10 @@ class FileParts:
                     table.warm() if o.ple_warm else None
                 )  # WP7a: {"before", "after", "secs"} of the page-cache residency
                 phase("ple_warm_done", **(self.ple_warm_info or {}))
+                if (
+                    os.environ.get("QWEN4_PLE_HOST_PIN", "0") == "1"
+                ):  # default OFF: resident anonymous copy of the table (~41 GB host RAM)
+                    phase("ple_pin_done", **table.pin(float(os.environ.get("QWEN4_PLE_PIN_MIN_FREE_GB", "12"))))
                 self.ple_host = PleHostLookup(table, lanes=o.users)
         self._resolved = False
 
