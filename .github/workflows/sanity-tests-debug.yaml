@@ -1,15 +1,12 @@
 name: "Sanity tests nightly debug run"
 
-run-name: "Sanity tests nightly debug run${{ github.event.schedule == '0 1 * * *' && ' with watcher' || (inputs.enable-watcher && ' with watcher' || '') }}${{ github.event.schedule == '0 2 * * *' && ' with LLK asserts' || (inputs.enable-llk-asserts && ' with LLK asserts' || '') }}"
+run-name: "Sanity tests nightly debug run${{ (github.event_name == 'schedule' || inputs.all-passes) && ' (plain, watcher, LLK asserts)' || format('{0}{1}', inputs.enable-watcher && ' with watcher' || '', inputs.enable-llk-asserts && ' with LLK asserts' || '') }}"
 
 on:
   schedule:
-    # Runs nightly at 12:00 AM UTC
+    # One run a night at 00:00 UTC: one build per platform, then three test passes against it
+    # (plain, watcher, LLK asserts). See plan-passes.
     - cron: "0 0 * * *"
-    # Runs nightly at 1:00 AM UTC with watcher enabled
-    - cron: "0 1 * * *"
-    # Runs nightly at 2:00 AM UTC with LLK asserts enabled
-    - cron: "0 2 * * *"
 
   workflow_dispatch:
     inputs:
@@ -25,6 +22,10 @@ on:
         default: false
         type: boolean
         description: "Enable LLK asserts"
+      all-passes:
+        default: false
+        type: boolean
+        description: "Run the nightly's three passes (plain, watcher, LLK asserts) on one build; ignores the two boxes above"
       run-wormhole-tests:
         default: true
         type: boolean
@@ -48,61 +49,108 @@ permissions:
   checks: write
 
 jobs:
-  determine-debug-flags:
-    name: Determine debug flags
+  # The test passes this run makes. Watcher and LLK asserts are test-time env vars
+  # (.github/actions/setup-job), not build settings, so every pass can share one build.
+  # Nightly: three passes on the same commit. Manual dispatch: one pass, with the flags as chosen.
+  plan-passes:
+    name: Plan test passes
     runs-on: ubuntu-slim
     outputs:
-      enable-watcher: ${{ steps.check.outputs.enable-watcher }}
-      enable-llk-asserts: ${{ steps.check.outputs.enable-llk-asserts }}
+      passes: ${{ steps.plan.outputs.passes }}
     steps:
-      - id: check
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          ALL: ${{ inputs.all-passes || false }}
+          WATCHER: ${{ inputs.enable-watcher || false }}
+          LLK: ${{ inputs.enable-llk-asserts || false }}
         run: |
-          if [[ "${{ github.event.schedule }}" == "0 1 * * *" || "${{ inputs.enable-watcher }}" == "true" ]]; then
-            echo "enable-watcher=true" >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT" == "schedule" || "$ALL" == "true" ]]; then
+            passes='[{"label":"","watcher":false,"llk":false},{"label":" with watcher","watcher":true,"llk":false},{"label":" with LLK asserts","watcher":false,"llk":true}]'
           else
-            echo "enable-watcher=false" >> "$GITHUB_OUTPUT"
+            label=""
+            [[ "$WATCHER" == "true" ]] && label+=" with watcher"
+            [[ "$LLK" == "true" ]] && label+=" with LLK asserts"
+            passes=$(jq -cn --arg l "$label" --argjson w "$WATCHER" --argjson k "$LLK" '[{label:$l, watcher:$w, llk:$k}]')
           fi
-          if [[ "${{ github.event.schedule }}" == "0 2 * * *" || "${{ inputs.enable-llk-asserts }}" == "true" ]]; then
-            echo "enable-llk-asserts=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enable-llk-asserts=false" >> "$GITHUB_OUTPUT"
-          fi
+          echo "passes=$passes" >> "$GITHUB_OUTPUT"
+          echo "$passes"
 
-  # sanity-tests.yaml now builds its own artifacts and covers both the Wormhole and
-  # Blackhole suites, so this workflow only invokes sanity-tests.yaml. The crons pass no
+  # sanity-tests.yaml builds its own artifacts and covers both the Wormhole and Blackhole
+  # suites, so this workflow only invokes sanity-tests.yaml: once per platform with
+  # build-only, then once per test pass with that build as prebuilt-build. The crons pass no
   # inputs, and sanity-tests.yaml honours what a caller sends rather than inferring the suite
   # set from the event, so the nightly suite set is stated here: Blackhole and TTSIM, no
   # Wormhole. A manual dispatch can still opt in to Wormhole with run-wormhole-tests.
-  sanity-nightly-debug-ubuntu-22:
-    name: Sanity tests nightly debug run (Ubuntu 22.04${{ needs.determine-debug-flags.outputs.enable-watcher == 'true' && ' with watcher' || '' }}${{ needs.determine-debug-flags.outputs.enable-llk-asserts == 'true' && ' with LLK asserts' || '' }})
-    needs: [determine-debug-flags]
-    if: ${{ always() && !cancelled() && (github.event_name == 'schedule' || inputs.run-wormhole-tests || inputs.run-blackhole-tests || inputs.run-ttsim-tests) }}
+  #
+  # Build and test calls must agree on build-type, platform, build-inplace-wheel and
+  # enable-lto: the test calls skip the build, so those settings only take effect in the build.
+  build-ubuntu-22:
+    name: Build (Ubuntu 22.04)
+    if: ${{ github.event_name == 'schedule' || inputs.run-wormhole-tests || inputs.run-blackhole-tests || inputs.run-ttsim-tests }}
     uses: ./.github/workflows/sanity-tests.yaml
     secrets: inherit
     with:
+      build-only: true
+      publish-run-summary: false
       build-type: RelWithDebInfo
       platform: "Ubuntu 22.04"
       build-inplace-wheel: true
       enable-lto: ${{ inputs.enable-lto || false }}
-      enable-watcher: ${{ needs.determine-debug-flags.outputs.enable-watcher == 'true' }}
-      enable-llk-asserts: ${{ needs.determine-debug-flags.outputs.enable-llk-asserts == 'true' }}
+
+  build-ubuntu-24:
+    name: Build (Ubuntu 24.04)
+    if: ${{ github.event_name == 'schedule' || inputs.run-wormhole-tests || inputs.run-blackhole-tests }}
+    uses: ./.github/workflows/sanity-tests.yaml
+    secrets: inherit
+    with:
+      build-only: true
+      publish-run-summary: false
+      build-type: RelWithDebInfo
+      platform: "Ubuntu 24.04"
+      build-inplace-wheel: false
+      enable-lto: ${{ inputs.enable-lto || false }}
+
+  sanity-nightly-debug-ubuntu-22:
+    name: Sanity tests nightly debug run (Ubuntu 22.04${{ matrix.pass.label }})
+    needs: [plan-passes, build-ubuntu-22]
+    if: ${{ !cancelled() && needs.build-ubuntu-22.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        pass: ${{ fromJSON(needs.plan-passes.outputs.passes) }}
+    uses: ./.github/workflows/sanity-tests.yaml
+    secrets: inherit
+    with:
+      prebuilt-build: ${{ needs.build-ubuntu-22.outputs.build }}
+      build-type: RelWithDebInfo
+      platform: "Ubuntu 22.04"
+      build-inplace-wheel: true
+      enable-lto: ${{ inputs.enable-lto || false }}
+      enable-watcher: ${{ matrix.pass.watcher }}
+      enable-llk-asserts: ${{ matrix.pass.llk }}
       run-wormhole: ${{ github.event_name != 'schedule' && inputs.run-wormhole-tests }}
       run-blackhole: ${{ inputs.run-blackhole-tests || github.event_name == 'schedule' }}
       run-sim: ${{ inputs.run-ttsim-tests || github.event_name == 'schedule' }}
 
   sanity-nightly-debug-ubuntu-24:
-    name: Sanity tests nightly debug run (Ubuntu 24.04${{ needs.determine-debug-flags.outputs.enable-watcher == 'true' && ' with watcher' || '' }}${{ needs.determine-debug-flags.outputs.enable-llk-asserts == 'true' && ' with LLK asserts' || '' }})
-    needs: [determine-debug-flags]
-    if: ${{ always() && !cancelled() && (github.event_name == 'schedule' || inputs.run-wormhole-tests || inputs.run-blackhole-tests) }}
+    name: Sanity tests nightly debug run (Ubuntu 24.04${{ matrix.pass.label }})
+    needs: [plan-passes, build-ubuntu-24]
+    if: ${{ !cancelled() && needs.build-ubuntu-24.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        pass: ${{ fromJSON(needs.plan-passes.outputs.passes) }}
     uses: ./.github/workflows/sanity-tests.yaml
     secrets: inherit
     with:
+      prebuilt-build: ${{ needs.build-ubuntu-24.outputs.build }}
       build-type: RelWithDebInfo
       platform: "Ubuntu 24.04"
       build-inplace-wheel: false
       enable-lto: ${{ inputs.enable-lto || false }}
-      enable-watcher: ${{ needs.determine-debug-flags.outputs.enable-watcher == 'true' }}
-      enable-llk-asserts: ${{ needs.determine-debug-flags.outputs.enable-llk-asserts == 'true' }}
+      enable-watcher: ${{ matrix.pass.watcher }}
+      enable-llk-asserts: ${{ matrix.pass.llk }}
       run-wormhole: ${{ github.event_name != 'schedule' && inputs.run-wormhole-tests }}
       run-blackhole: ${{ inputs.run-blackhole-tests || github.event_name == 'schedule' }}
       run-sim: false # ttsim requires gcc-12 which is not available on Ubuntu 24.04
