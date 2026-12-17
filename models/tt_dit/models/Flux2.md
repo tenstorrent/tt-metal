@@ -35,9 +35,9 @@ Klein 4B, 4 steps, traced, total time per image:
 | 768x1344, 1 input image   | 2.50 s       | 1.62 s              | 0.58 s          |
 
 Median of 5 timed runs (20 on the Galaxy) after 2 unmeasured ones, with the GPU benchmark's prompts,
-seed 123 and guidance 1.0, and its first edit image (1536x1024) as the input image. On the Galaxy,
-single runs at 1024x1024 without an input image take 0.28 to 0.56 s, so its medians vary between
-runs.
+seed 123 and guidance 1.0, and its first edit image (1536x1024) as the input image. The Galaxy's
+medians vary between runs: its denoising time is steady, but the rest of the request is not. Single
+runs at 1024x1024 without an input image take 0.28 to 0.56 s.
 
 ## Sizes and editing
 
