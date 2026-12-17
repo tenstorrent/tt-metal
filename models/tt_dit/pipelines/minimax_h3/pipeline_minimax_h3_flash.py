@@ -18,6 +18,16 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 
+from .c2s_minimax_h3 import (
+    C2S_COARSE_FORWARDS,
+    C2S_ENV,
+    C2S_RATIO,
+    c2s_mode,
+    c2s_noise_rows,
+    c2s_restore_rows,
+    coarse_size,
+    coarse_window,
+)
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
 from .pipeline_minimax_h3 import _TRANSFORMER_FILE_ENV, AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from .pipeline_minimax_h3_turbo import _TIME_EMBEDDER_KEYS, HYPERFLOW_HOST_PREFIXES
@@ -295,6 +305,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _all_dense = False  # whether the request at hand has `FLASH_DENSE_FORWARDS` forwards, set by `__call__`
     _text_job = False  # whether the request at hand has no picture and no reference, set by `__call__`
     _sheet_job = False  # whether it has a picture reference that is no start or last picture, set by `__call__`
+    _c2s = "off"  # the C2S mode (`C2S_ENV`) the request at hand runs, set by `__call__`
 
     # A reference voice is encoded zero-padded to the fixed 604 hops, as the base pipeline does. Its own-length rows
     # (the authors' encode, commit 0ef5cfaa8ead) made Flash's voice clips unintelligible from the same noise (task
@@ -491,11 +502,55 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         self._text_job = all(kwargs.get(name) is None for name in ("image", "last_image", "references"))
         references = kwargs.get("references") or ()
         self._sheet_job = any(reference.kind == "image" and not reference.anchor for reference in references)
+        self._c2s = "off" if self._warming else c2s_mode(os.environ)
+        if self._c2s != "off":
+            # C2S runs on the 6-forward grid of a request with a voice whose pictures are start or last pictures.
+            reason = None
+            if num_inference_steps - 1 != FLASH_DEFAULT_FORWARDS:
+                reason = f"it has {num_inference_steps - 1} forwards, not {FLASH_DEFAULT_FORWARDS}"
+            elif not any(reference.kind == "audio" for reference in references):
+                reason = "it has no voice reference"
+            elif not all(reference.kind == "audio" or reference.anchor for reference in references):
+                reason = "it has a reference that is no voice and no start or last picture"
+            if reason:
+                logger.info(
+                    f"{C2S_ENV}={self._c2s} does not run for this request: {reason}; it runs as with the key off"
+                )
+                self._c2s = "off"
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
     def _lowres_stage(self, *request: int) -> tuple[int, int, int] | str | None:
+        if self._c2s != "off":
+            size = coarse_size(*request[2:])
+            return (C2S_COARSE_FORWARDS, *size) if size else f"{C2S_ENV} has no coarse grid for this latent"
         # Only a text job of 4 forwards: with first + last pictures the smaller first forward made sign edges swim.
         return super()._lowres_stage(*request) if self._all_dense and self._text_job else None
+
+    def _lowres_keyed(self) -> bool:
+        return self._c2s != "off" or super()._lowres_keyed()
+
+    def _lowres_noise_rows(self, rows: torch.Tensor, *video_shape) -> torch.Tensor:
+        if self._c2s != "off":
+            return c2s_noise_rows(rows, *video_shape)
+        return super()._lowres_noise_rows(rows, *video_shape)
+
+    def _lowres_window(self, scheduler: MiniMaxH3Scheduler, steps: int) -> MiniMaxH3Scheduler:
+        if self._c2s == "off":
+            return super()._lowres_window(scheduler, steps)
+        part = coarse_window(scheduler, steps, C2S_RATIO[0] / C2S_RATIO[1])
+        logger.info(
+            f"C2S coarse stage: {steps} forwards on video sigmas {part.sigmas.tolist()} of the coarse grid "
+            f"(full grid {scheduler.sigmas[: steps + 1].tolist()}); the audio schedule is unchanged"
+        )
+        return part
+
+    def _lowres_handoff(
+        self, lowres_rows: torch.Tensor, noise_rows: torch.Tensor, sigma: float, video_shape: tuple, last: bool
+    ) -> torch.Tensor:
+        if self._c2s == "off":
+            return super()._lowres_handoff(lowres_rows, noise_rows, sigma, video_shape, last)
+        logger.info(f"C2S: the video returns to the full grid at sigma {sigma} with the start noise's high band")
+        return c2s_restore_rows(lowres_rows, noise_rows, sigma, *video_shape)
 
     def _is_sol_dense_step(self, step: int, first_stage: bool = False, **kwargs) -> bool:
         if self._all_dense and self._sol_schedule is not None:
