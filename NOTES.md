@@ -81,3 +81,20 @@ reference); rows by 15:30 PST (`--milestone flicker-device-rows`).
   redone on the host, and the same decoder on the authors' no-voice latents. Rows due in chat by 15:30 PST
   (`ttp obligation receipt o1133 "<evidence>" --milestone flicker-device-rows`).
 - Then: a ref2va_bf16 render with no reference, latents kept (coordinator update 13:06 PST), if the decoder is cleared.
+
+## State at 13:45 PST (device chain launched)
+
+- Kit: `tt-project/t2075/` (drive2075.py, job2075.sh, env2075.yaml, job-*.spec, blx04-submit.sh, chain2075.sh), copied to
+  `/home/smarton/fasth3/data/t2075/kit/`. Chain launched 13:44 PST under `ttp detach chain2075` (run 8447):
+  state `kit/chain2075.state`, log `kit/chain2075.log`, done marker `kit/chain2075.done`, `kit/chain2075.dec1|float1`.
+- Phase dec1 (out `/home/smarton/fasth3/data/t2075/out/dec1/`): arms v6-asrun, au-asrun, v6-ov32, v6-shift1, v6-hifi4,
+  v6-gather, v6-neighbor; per arm `<arm>.yuv`, `<arm>.json`; asrun and ov32 also `<arm>-clips.npy` (raw 28-frame clips
+  before the host join). Phase float1 (out `.../out/float1/`): v6-float (`.yuv` luma only, `-regions.npz` with
+  head/tail parts before the join and the joined output for both regions).
+- Next, on the host (fasth3-cpu, one at a time): (1) `cmp` v6-asrun.yuv against job 432's control-s42.yuv (frame equal?);
+  (2) `scratch/phase17.py <arm>.yuv --size 1344x768 --brief` for each arm (au-asrun and shift1 take `--frames`);
+  (3) joins redone from `v6-asrun-clips.npy` (head = clip[3:20], tail = clip[23:28]): as run must reproduce the yuv;
+  nearest; frame 17k from the new head; hard switch at 17k+5; (4) tail/head against neighbours at joins 17 and 34;
+  (5) PSNR of au-asrun against the authors' export; (6) crops to the private folder + SHA256SUMS; (7) rows note in
+  chat, `ttp obligation receipt o1133 "<evidence>" --milestone flicker-device-rows` (due 15:30 PST).
+- Authors' VAE on yyz2-d26u08 still running (probe in the section above).
