@@ -170,9 +170,12 @@ which compares only the last run: syncing after every run to keep each diff woul
 gate step: the MLA path has no OpTestBase ND lines, so no core attribution, sweep or rerun, and a hang is reported
 as is. Its DRAM check is the GDDR EDC read from tt-smi after the step, as for every step.
 
-The NOC steps are named `nd:noc-from-<eth|tensix|host>-<unicast|multicast>[-burst1|-burst8]`: who sends, unicast or
-multicast, and how many writes are in flight before the acks (burst); `nd:noc-from-eth-unicast` runs every
-transaction type at burst 1 and then at burst 8 in one step, its failure lines naming the burst.
+The NOC steps are named `nd:noc-from-<eth|tensix|host>-<unicast|multicast>`: who sends, unicast or multicast. The two
+unicast steps run every transaction type at burst 1 and then at burst 8 (how many writes are in flight before the
+acks), their failure lines naming the burst. In `nd:noc-from-tensix-unicast`, 20 Tensix cores, two in every row on two
+diagonals, write to every destination, and every other core to every Ethernet core and the next core in its row; with
+the Ethernet step that exercises every router path that every Tensix core writing to every destination would, which
+`tests/didt/test_noc_mcast_schedule.py` checks on a model of Blackhole's NOC routing.
 `nd:noc-from-eth-unicast` and `nd:noc-from-eth-multicast` run `unit_tests_didt_noc_eth` (gtest runner, check
 `nd_report`, needs `--build-metal-tests`): the Ethernet-source cases of `test_noc_integrity.py` in C++, on Ethernet
 kernels the runtime does not offer through `ProgramDescriptor`. They take the same `--didt-*` flags and print the same
