@@ -48,8 +48,8 @@ std::string hang_head(const Plan& plan, ChipId chip, const Source& s, uint32_t n
 // Where a source that did not finish stopped, from its progress words
 std::string stuck_text(
     const Plan& plan, const Source& s, uint32_t noc, uint32_t batch, const std::vector<uint32_t>& progress);
-// "NOC FAILURE SUMMARY: wedged chips: <chip> noc <n>[+<n>] [wave <w>/<W> ]batch <b>/<n> (pass <p>[, burst <B>]):
-// <what>"; burst 0 (a case that runs one burst) leaves the burst out
+// "NOC FAILURE SUMMARY: wedged chips: <chip> noc <n>[+<n>] [wave <w>/<W> ]batch <b>/<n> (pass <p>[, <round>]):
+// <what>"; an empty round (a case that runs one) leaves it out
 std::string wedged_line(
     const Plan& plan,
     ChipId chip,
@@ -57,7 +57,7 @@ std::string wedged_line(
     uint32_t wave,
     uint32_t batch,
     int64_t passes,
-    int64_t burst,
+    std::string_view round,
     std::string_view what);
 
 // (device, source index, pass NOC, destination index): a pair
@@ -70,11 +70,12 @@ public:
 
     // outputs: each device's records in plan.device_ids order (read_outputs). Logs the failing pairs, at most the
     // first MAX_LOGGED_FAILURES, then NOC FAILURE SUMMARY; returns per device whether any pair failed.
-    // bursts: the bursts each pair failed at, for a case that runs more than one (its failure lines name them).
+    // rounds: the rounds (indices into plan.p.rounds) each pair failed in, for a case that runs more than one (its
+    // failure lines name them).
     std::vector<bool> output_failures(
         const std::vector<std::vector<uint32_t>>& outputs,
         int64_t passes,
-        const std::map<PairKey, std::set<int64_t>>* bursts = nullptr);
+        const std::map<PairKey, std::set<int64_t>>* rounds = nullptr);
     // The "NOC link report" lines: every pair that failed at any check, per chip and the NOC its kernel ran on
     void log_link_report() const;
 
@@ -84,7 +85,7 @@ private:
 
     const Plan& plan_;
     std::map<PairKey, uint32_t> run_failures_;  // every pair that failed at a check -> OR of its failing types
-    std::map<PairKey, std::set<int64_t>> run_bursts_;  // and the bursts it failed at (cases that run more than one)
+    std::map<PairKey, std::set<int64_t>> run_rounds_;  // and the rounds it failed in (cases that run more than one)
 };
 
 }  // namespace tt::tt_metal::noc_eth

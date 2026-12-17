@@ -182,6 +182,42 @@ std::string_view case_name(Case test_case) {
     TT_THROW("unknown NOC integrity case {}", static_cast<int>(test_case));
 }
 
+std::string round_name(const Settings& p, size_t r) {
+    if (std::any_of(p.rounds.begin(), p.rounds.end(), [](const Round& q) { return q.back_to_back; })) {
+        return p.rounds.at(r).back_to_back ? "back to back" : "one at a time";
+    }
+    return fmt::format("burst {}", p.rounds.at(r).burst);
+}
+
+std::string rounds_str(const Settings& p) {
+    std::vector<int64_t> bursts;
+    for (const Round& r : p.rounds) {
+        if (std::find(bursts.begin(), bursts.end(), r.burst) == bursts.end()) {
+            bursts.push_back(r.burst);
+        }
+    }
+    const std::string text = fmt::format("burst {}", fmt::join(bursts, " and "));
+    if (std::none_of(p.rounds.begin(), p.rounds.end(), [](const Round& q) { return q.back_to_back; })) {
+        return text;
+    }
+    return text + ", one at a time, then again back to back (several in flight, one barrier per chain)";
+}
+
+std::string rounds_suffix(const Settings& p, const std::set<int64_t>& rounds) {
+    if (std::none_of(p.rounds.begin(), p.rounds.end(), [](const Round& q) { return q.back_to_back; })) {
+        std::vector<int64_t> bursts;
+        for (const int64_t r : rounds) {
+            bursts.push_back(p.rounds.at(static_cast<size_t>(r)).burst);
+        }
+        std::sort(bursts.begin(), bursts.end());
+        return fmt::format(" at burst{} {}", bursts.size() > 1 ? "s" : "", fmt::join(bursts, " and "));
+    }
+    if (rounds.size() == p.rounds.size()) {
+        return " in both rounds";
+    }
+    return fmt::format(" {} only", round_name(p, static_cast<size_t>(*rounds.begin())));
+}
+
 Settings read_settings(Case test_case) {
     Settings p;
     p.test_case = test_case;
@@ -197,11 +233,26 @@ Settings read_settings(Case test_case) {
     p.timeout_ms = env_int("NOC_TEST_TIMEOUT_MS", 2000);
     p.packet_size = env_int("NOC_TEST_PACKET_SIZE", 2048);
     // from_eth_unicast runs every launch at burst 1, then at burst 8 (each slice written 8 times before the barrier,
-    // more packets in flight, as fabric forwards to local cores); NOC_TEST_BURST=n runs burst n only
+    // more packets in flight, as fabric forwards to local cores); from_eth_multicast one at a time, then back to back
+    // (several in flight, one barrier per chain), as fabric forwards back to back. NOC_TEST_BURST=n sets every round's
+    // burst (from_eth_unicast then runs one); NOC_TEST_MCAST_BACK_TO_BACK=0 drops the back-to-back round
+    std::vector<Round> rounds = {{1, false}, {8, false}};
+    if (mcast) {
+        rounds = {{1, false}, {1, true}};
+    }
     if (const char* burst = std::getenv("NOC_TEST_BURST"); burst != nullptr && *burst != '\0') {
-        p.bursts = {env_int("NOC_TEST_BURST", 1)};
-    } else {
-        p.bursts = mcast ? std::vector<int64_t>{1} : std::vector<int64_t>{1, 8};
+        for (Round& r : rounds) {
+            r.burst = env_int("NOC_TEST_BURST", 1);
+        }
+    }
+    if (env_int("NOC_TEST_MCAST_BACK_TO_BACK", 1) == 0) {
+        std::erase_if(rounds, [](const Round& r) { return r.back_to_back; });
+    }
+    p.rounds.clear();
+    for (const Round& r : rounds) {  // the distinct rounds, in order
+        if (std::find(p.rounds.begin(), p.rounds.end(), r) == p.rounds.end()) {
+            p.rounds.push_back(r);
+        }
     }
     p.vc = env_int("NOC_TEST_VC", 2);
     p.tensix_rows = env_int("NOC_TEST_TENSIX_ROWS", 0);
@@ -221,8 +272,8 @@ Settings read_settings(Case test_case) {
     TT_FATAL(p.iterations >= 1, "NOC_TEST_ITERATIONS must be at least 1");
     TT_FATAL(p.slice_size > 0 && p.slice_size % ALIGN == 0, "NOC_TEST_SLICE_SIZE must be a positive multiple of 64");
     TT_FATAL(p.packet_size > 0 && p.packet_size % 16 == 0, "NOC_TEST_PACKET_SIZE must be a positive multiple of 16");
-    for (const int64_t burst : p.bursts) {
-        TT_FATAL(burst >= 1, "NOC_TEST_BURST must be at least 1");
+    for (const Round& r : p.rounds) {
+        TT_FATAL(r.burst >= 1, "NOC_TEST_BURST must be at least 1");
     }
     TT_FATAL(0 <= p.vc && p.vc < 4, "NOC_TEST_VC must be a unicast VC (0-3)");
     // from_eth_unicast runs all 16 types at each burst, from_eth_multicast the 8 multicast types without loopback
@@ -658,7 +709,7 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
             "NOC integrity: case {}, every Ethernet core ({} per chip) multicasts to the whole Tensix grid ({} cores "
             "read back per source and NOC), one Ethernet core at a time per chip so no two multicasts of a launch pass "
             "through one router of a NOC; per pass {} launches on NOC0 and {} on NOC1{}; slice {} B, packets {} and {} "
-            "B, burst {}, transaction types: {}, {} pattern pass(es) per pair",
+            "B, {}, transaction types: {}, {} pattern pass(es) per pair",
             case_name(p.test_case),
             n_eth,
             plan.max_dests,
@@ -668,7 +719,7 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
             slice,
             p.packet_size,
             static_cast<uint32_t>(NOC_SMALL_PACKET),
-            fmt::join(p.bursts, " and "),
+            rounds_str(p),
             txns_str(plan.txn_mask, plan.txn_mask, p.packet_size),
             p.iterations);
         return plan;
@@ -677,7 +728,7 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
         tt::LogTest,
         "NOC integrity: case {}, sources eth ({} Ethernet + 0 Tensix per chip, 0 of them to Ethernet cores only), "
         "up to {} destinations each ({} Tensix, {} DRAM banks, Ethernet), {} slots, {} wave(s) x {} batch(es) x 2 "
-        "NOCs per pass, slice {} B, packets {} and {} B, burst {}, transaction types: {}, {} pattern pass(es) per pair",
+        "NOCs per pass, slice {} B, packets {} and {} B, {}, transaction types: {}, {} pattern pass(es) per pair",
         case_name(p.test_case),
         n_eth,
         plan.max_dests,
@@ -689,7 +740,7 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
         slice,
         p.packet_size,
         static_cast<uint32_t>(NOC_SMALL_PACKET),
-        fmt::join(p.bursts, " and "),
+        rounds_str(p),
         txns_str(plan.txn_mask, plan.txn_mask, p.packet_size),
         p.iterations);
     return plan;
