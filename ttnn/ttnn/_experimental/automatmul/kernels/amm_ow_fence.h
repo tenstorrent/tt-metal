@@ -26,10 +26,11 @@
 #define AMM_OWVC(p) NOC_UNICAST_WRITE_VC
 #endif
 
-// KRN7 zone stamps (device profiler only; empty otherwise): a kernel that defines AMM_OW_ZONES before including this
-// header (astream_out.cpp; it includes kernel_profiler.hpp first) gets F_ISS (issue()), F_FLUSH (the posted flush),
-// F_RD (finish()'s read issue) and F_RBAR (the read barrier) around the fence's steps (DESIGN.md 2.41, the BANDS probe)
-#ifdef AMM_OW_ZONES
+// KRN7 zone stamps (device-profiler builds only, PROFILE_KERNEL; nothing otherwise): a kernel that defines AMM_OW_ZONES
+// before including this header (astream_out.cpp; it includes kernel_profiler.hpp first) gets F_ISS (issue()), F_FLUSH
+// (the posted flush), F_RD (finish()'s read issue) and F_RBAR (the read barrier) around the fence's steps (DESIGN.md
+// 2.41, the BANDS probe)
+#if defined(AMM_OW_ZONES) && defined(PROFILE_KERNEL)
 #define AMM_OWZ(n) DeviceZoneScopedN(n)
 #else
 #define AMM_OWZ(n)
@@ -46,8 +47,13 @@
 // guarantees that nothing writes those source bytes, or sends from them, until close() returns (1D: the out CB holds
 // the core's whole block and is never refilled in a run; BANDS / ROWS: the out CB is popped after close()).
 struct AmmOwFence {
-    uint64_t last[8];   // per bank: the NoC address of the last 64 B of this core's last write to it
-    uint32_t land[8];   // per bank: the last 64 B of the L1 source of its last landable write (issue()'s landing)
+    uint64_t last[8];  // per bank: the NoC address of the last 64 B of this core's last write to it
+#ifdef AMM_FENCE_EARLY
+    // KRN7: fence-early's state and code exist only in kernels built with AMM_FENCE_EARLY, so the flush-first writers
+    // (BANDS / ROWS / 2D / GATHER / collectives) compile exactly as in 22c9168b6ff (exabox 288291: the unused land
+    // store and the zone restructure cost up to 0.8 % on flush-first BANDS / ROWS cells)
+    uint32_t land[8];  // per bank: the last 64 B of the L1 source of its last landable write (issue()'s landing)
+#endif
     uint8_t vc[8];      // the static VC of that write
     uint32_t mask = 0;  // banks written since the last issue()
 
@@ -55,7 +61,9 @@ struct AmmOwFence {
     FORCE_INLINE void write(uint32_t src, uint64_t dst, uint32_t bytes, uint32_t bank, uint32_t v) {
         noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(src, dst, bytes, noc_index, v);
         last[bank] = dst + bytes - 64;
+#ifdef AMM_FENCE_EARLY
         land[bank] = src + bytes - 64;
+#endif
         vc[bank] = static_cast<uint8_t>(v);
         mask |= 1u << bank;
     }
@@ -69,9 +77,15 @@ struct AmmOwFence {
     }
     // the slot can be reused once the posted data has left L1
     FORCE_INLINE void flushed() const { noc_async_posted_writes_flushed(); }
+#ifdef AMM_FENCE_EARLY
     // fence-early: one 64 B read per bank written since the last issue(), at land[b], no flush wait, no barrier. One
     // command-buffer poll per read (set_state + with_state poll twice): the read's static VC, then
-    // ncrisc_noc_fast_read (dedicated NoC: no NOC_CTRL write of its own, MID 0 for a DRAM bank, the issued count)
+    // ncrisc_noc_fast_read (dedicated NoC: no NOC_CTRL write of its own, MID 0 for a DRAM bank, the issued count).
+    // KRN7: no wait for the buffer to take the last read and no VC restore here (the BANDS zone probe, exabox 288194:
+    // that trailing poll made one issue() of 1 read cost as much as finish()'s 2 reads); close() restores the VC
+    // after its barrier, as finish() does. So between the first issue() and close() this RISC issues no other read
+    // on its read command buffer (it would take the fence's VC): every caller writes only in between (amm_out_r1.h,
+    // astream_out.cpp: the writer's last phase).
     FORCE_INLINE void issue() {
         AMM_OWZ("F_ISS");
         if (mask == 0) {
@@ -86,11 +100,6 @@ struct AmmOwFence {
                 ncrisc_noc_fast_read(noc_index, read_cmd_buf, last[b], land[b], 64);
             }
         }
-        // the firmware's read VC back on this RISC's read command buffer (noc_init: static VC 1), once the buffer has
-        // taken the last read
-        while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
-        NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CTRL,
-                              NOC_CMD_CPY | NOC_CMD_RD | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(1));
         mask = 0;
     }
     // the exit: the banks still unfenced, then the one read barrier (every fence read's response is in: every write
@@ -101,11 +110,16 @@ struct AmmOwFence {
             AMM_OWZ("F_RBAR");
             noc_async_read_barrier();
         }
+        // the firmware's read VC back on this RISC's read command buffer (noc_init: static VC 1): every read has
+        // returned, so the buffer is idle (finish()'s order)
+        NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CTRL,
+                              NOC_CMD_CPY | NOC_CMD_RD | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(1));
         {
             AMM_OWZ("F_FLUSH");
             noc_async_posted_writes_flushed();
         }
     }
+#endif
     // the completion: `scratch` is 64 B of free L1 (aligned to 64 B); the fence reads land there
     FORCE_INLINE void finish(uint32_t scratch) {
         {

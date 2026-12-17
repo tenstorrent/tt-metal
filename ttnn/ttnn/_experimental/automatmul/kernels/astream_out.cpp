@@ -413,12 +413,16 @@ void kernel_main() {
                     fence.issue();
                 }
 #endif
+#if defined(PROFILE_KERNEL)
                 if (t + 1 == nt) {
                     DeviceZoneScopedN("O_LWAIT");  // KRN7 zone (profiler builds only): the last tile's wait
                     cb_wait_front(cb_out, t + 1);
                 } else {
                     cb_wait_front(cb_out, t + 1);
                 }
+#else
+                cb_wait_front(cb_out, t + 1);
+#endif
                 if (!no_out && m < m_valid && oc0 + n < Nt_out) {  // a DRAM-sharded weight pads N to 8 equal shards
 #ifdef ROWS_HALF
                     // a 16-row result tile is the top or bottom half (faces 0-1 or 2-3: otb bytes) of its 32-row
@@ -465,10 +469,14 @@ void kernel_main() {
 #endif
 #undef AMM_OW_W
 #undef AMM_OW_WZ
+#if defined(PROFILE_KERNEL)
         {
             DeviceZoneScopedN("O_WBAR");  // KRN7 zone (profiler builds only)
             noc_async_write_barrier();
         }
+#else
+        noc_async_write_barrier();
+#endif
         cb_pop_front(cb_out, nt);
     }
     noc_async_write_barrier();

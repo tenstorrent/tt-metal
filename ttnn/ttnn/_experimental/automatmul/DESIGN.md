@@ -8419,9 +8419,42 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
     FENCE_EARLY=0 = 22c9168b6ff and FENCE_EARLY=all = 092b064748b on all 830 (prices and picks). Audit: 858 release
     programs clean (doors under both tables, 0 lock exposures, fence check), coverage 268 clean + the 12 GCL refusals.
     Planning: median 5.5 ms, p99 55 ms, max 80 ms (q27_qkvg_p128 prep).
-  - Zone stamps (profiler builds only; empty otherwise): amm_ow_fence.h F_ISS / F_FLUSH / F_RD / F_RBAR around the
-    fence's steps where the kernel defines AMM_OW_ZONES (astream_out.cpp), and astream_out's O_LWAIT (the last tile's
-    wait) and O_WBAR (the closing write barrier), for the BANDS probe below.
+  - Zone stamps (device-profiler builds only: `PROFILE_KERNEL`; the code is absent otherwise): amm_ow_fence.h F_ISS /
+    F_FLUSH / F_RD / F_RBAR around the fence's steps where the kernel defines AMM_OW_ZONES (astream_out.cpp), and
+    astream_out's O_LWAIT (the last tile's wait) and O_WBAR (the closing write barrier).
+  - **The BANDS mechanism (zone probe, exabox 288194, QB2 p01t01 die 0, AICLK 1.35 GHz).** l70_wo in place (BANDS P1,
+    32 writer cores, 2 output tiles each: nt = 2, two banks), untraced calls under the device profiler, 5 calls x 2
+    tags per arm; fe = FENCE_EARLY=all (fence-early), ff = default (flush-first). A zone around a statement that does
+    not wait (O_WBAR, F_FLUSH) reads 38-43 cycles: the zone's own cost. Medians over cores, cycles:
+    - O_LWAIT (the last tile's cb_wait_front) 37-39 in both arms: the writer never waits for the compute at its last
+      tile; the tiles are packed before the writer gets to them. So the early round is not hidden behind compute: it
+      runs on the writer's critical path.
+    - fe: two issue() rounds of one read each, F_ISS 2 x ~155 (310); F_RBAR 348; F_FLUSH 39. ff: F_FLUSH 43, F_RD (both
+      reads, set_state / with_state) 145, F_RBAR 359. Net of the zone cost: fe issues for ~234 cycles, ff for ~107;
+      the read round trip is the same (~310-320).
+    - Program span (earliest kernel start to latest end): fe 10,564, ff 10,461: +103 cycles (+0.076 µs; cmp4r untraced
+      sustained on the same tree and die: l70_wo 7.20 vs 7.11 µs, +0.09 µs; l70_qkv +0.08-0.11 µs).
+    - The missing priced term: an issue() round has a fixed cost of ~117 cycles for one read, not C_ISS_FLOOR (32) per
+      read. Its trailing wait for the command buffer to take the last read (before restoring the read VC) holds the
+      RISC until the NIU accepts the request; finish()'s loop pays that wait once for all its reads, and only between
+      reads. The model priced fence-early as fence_cyc(1) for fence_cyc(2) (-32 cycles, -0.024 µs), assuming the
+      early round is hidden by compute. Measured: +1 round (~117) and no hiding, so +~127 cycles net.
+  - **The leftover new / old excess (isolation, exabox 288291, p01t01).** 288194's A / B had small excesses on
+    flush-first cells (ROWS qsa_kv_m4096 prep 1.0067, l70_ff1 1.002, th16_bf16_m16 prep 1.0015) and on one 1D cell
+    (wl1_m32 in place 1.0026, as in 287787: 1.0022). Arms: new (7b1c53bb665), k0 (FENCE_EARLY=0), c22 (FENCE_EARLY=0 with
+    AMM_KERNEL_DIR = 22c9168b6ff's kernel sources), old (the 22c9168b6ff tree); ABBA. new / k0 = fence-early: wl1_m32 in
+    place 1.0026, the rest 0.9965-1.0002. k0 / c22 = the kernel sources: qsa_kv prep 1.0084, l70_ff1 prep 1.0021,
+    th16_bf16_m16 prep 1.0051, the rest <= 1.0011. c22 / old = the host build: 0.9995-1.0002 (th16 prep 1.0026, its a / b
+    spread 0.3 %). So the flush-first excess came from kernel-source changes that should have been inert: the
+    unconditional land[] store in write() (092b064748b) and the zone restructure. The 1D one is the issue() round
+    above (wl1_m32: one subblock, the early round is empty; issue() pays the trailing wait that finish() does not).
+  - Fix (this commit): (1) fence-early's state (land[]), its store and issue() / close() exist only under
+    AMM_FENCE_EARLY, and every zone sits under PROFILE_KERNEL. The flush-first writers' preprocessed sources (unifdef
+    -UAMM_FENCE_EARLY, comments and scoping braces dropped) equal 22c9168b6ff's, except write_keep_land, which is then
+    write() itself. (2) issue() no longer waits for the command buffer after its last read or restores the read VC;
+    close() restores it after its barrier, as finish() does. No read may use this RISC's read command buffer between
+    the first issue() and close(); the callers only write there (amm_out_r1.h at the kernel's end: in0s_wr, in0s_tt_wr,
+    in0r_wr, in0r_il; astream_out's last phase).
 - **Full device suite on the merged tree 22c9168b6ff (KRN, 2026-12-16; in progress).** `krn/jobb/krn_suite.sh` through
   ibw17.sbatch (IBW_TREE = IBW_TREE_K = /data/tcheda/dbkx/22c9168b6ff/krn_tree.tar; 22c9 is code-identical to a6cf497e8d2,
   the diff is DESIGN only). Order: reset first, health and tree check, then `test_automatmul_io.py -k batched -rA` with
