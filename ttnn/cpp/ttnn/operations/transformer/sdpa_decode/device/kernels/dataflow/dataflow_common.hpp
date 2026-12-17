@@ -12,6 +12,7 @@
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "ckernel.h"
 #include <vector>
 #include "../../../../sdpa/device/kernels/dataflow/dataflow_common.hpp"
 /******************************************************************************
@@ -648,9 +649,11 @@ void read_q(
 // The causal mask keeps K rows past cur_pos out of the softmax by adding -inf to their scores,
 // but inf + -inf and NaN + -inf are NaN. A cache that was never cleared, or a reused paged block,
 // can hold inf or NaN there, so the reader zeroes those rows: their scores are then finite and
-// the mask takes them to -inf.
+// the mask takes them to -inf. In speculative mode cur_pos is the group's largest bound; the rows
+// below it are the candidates' own keys, not stale cache.
 
-// Zeroes rows [first_row, 32) of the 32x32 tile at l1_addr (K rows are sequence positions).
+// Zeroes rows [first_row, 32) of the 32x32 tile at l1_addr (K rows are sequence positions). The
+// stores always include the tile's last word (row 31 of face 3).
 template <uint32_t tile_bytes>
 void zero_tile_rows(uint32_t l1_addr, uint32_t first_row) {
     // bf16: four 16x16 faces, rows 0-15 in faces 0-1 and rows 16-31 in faces 2-3.
@@ -690,6 +693,7 @@ void zero_k_chunk_past_cur_pos(uint32_t base, uint32_t Sk_chunk_t, uint32_t chun
     }
     Noc noc;
     bool wrote_zeros = false;
+    uint32_t last_partial_tile = 0;
     for (uint32_t row = 0; row < Sk_chunk_t; ++row) {
         const uint32_t row_first_pos = chunk_first_pos + row * 32;
         if (row_first_pos + 31 <= cur_pos) {
@@ -702,8 +706,21 @@ void zero_k_chunk_past_cur_pos(uint32_t base, uint32_t Sk_chunk_t, uint32_t chun
                 wrote_zeros = true;
             } else {
                 zero_tile_rows<tile_bytes>(tile_addr, cur_pos - row_first_pos + 1);
+                last_partial_tile = tile_addr;
             }
         }
+    }
+    if (last_partial_tile != 0) {
+        // A RISC-V store can retire before L1 processes it, and the NoC (multicast) and the unpacker
+        // are other L1 clients. A blocking load of the last word stored orders every earlier store
+        // ahead of the push or multicast that follows.
+        volatile tt_l1_ptr uint32_t* last_word =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(last_partial_tile + tile_bytes - sizeof(uint32_t));
+#if defined(ARCH_QUASAR)
+        (void)*last_word;
+#else
+        (void)ckernel::load_blocking(last_word);
+#endif
     }
     if (wrote_zeros) {
         noc.write_zeros_l1_barrier();

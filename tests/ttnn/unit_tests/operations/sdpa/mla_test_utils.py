@@ -490,6 +490,8 @@ def run_flash_mla_decode_impl(
 
     for i, (tt_out, out_t) in enumerate(zip(tt_outs, outs)):
         tt_out_torch = ttnn.to_torch(tt_out)[..., :nh, :].permute(1, 2, 0, 3)
+        if stale_value is not None:
+            assert torch.isfinite(tt_out_torch).all(), f"Stale cache rows ({stale_value}) reached the output"
         out_pass, out_pcc = comp_pcc(tt_out_torch, out_t, pcc_threshold)
         logger.debug(f"Output PCC: {out_pcc}")
 
