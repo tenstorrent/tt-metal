@@ -179,3 +179,46 @@ Next step (the wake): read `judge-<arm>.txt` per arm and seed against the Rule; 
   stdout (it writes no file), so `> read/<arm>/judge-<arm>-cpu.txt` is safe.
 - Next: one check of `tt-project/state/runs/8287/t2040-cpuvb.rc`; done: the three judge-cpu files, builder with `cpu`;
   not done: builder with `device`. Then `tp-commit --check`, `ttp obligation receipt o1118`, the last `ttp note`.
+
+## Job j3: the count of forwards (coordinator update, turn 8291.1, 20:55 PST 12-16; written 21:08 PST, before any j3 clip is opened)
+
+Order: message id 5468 'A 4-minute job that makes a result mean something never needs a word from me: run it and tell me
+after.'; message id 7001 'The same bars and the 11-28 swim rule apply. Measure each one with 10 at once.' It adds no code
+change and no landing: the branch head stays b4aecc31cfea, `no_push` stands.
+
+Arms (one broker job on yyz2-c21u08, lane tree `tree-d6bd9cd803a3` with no size and no Sol switch set, H3_SOL_ATTN=0 as
+serving's worker, first + last pictures, 10 s, 1344x768, LCM, same start noise, seeds 42-44, sound kept, each arm a block
+with its first clip untimed):
+
+| cell | driver arm | small + full forwards | steps key | what the 10Eros-Max card says |
+|---|---|---|---|---|
+| srv-83 | srv | 8 + 3 | 9 | the workflow's default: first pass `simple` 8, second pass `linear_quadratic` 3 at denoise 0.3 (workflow nodes 24, 102); inside the v1.0 line's 8-12 (README.md:25) |
+| arm-73 | a73 | 7 + 3 | 8 | outside the v1.0 line's '8-12 steps'; inside only the older list's 'LCM/simple 6-8 steps (best turbo audio)' (README.md:61). The arm is this difference. |
+| arm-63 | a63 | 6 + 3 | 7 | as 7 + 3: under the v1.0 line's 8, the low end of the older 6-8. The arm is this difference. |
+| arm-82 | a82 | 8 + 2 | 9 | first pass as the card; 2 refine steps only as a 'perhaps', paired with denoise 0.20 and extra first-pass steps (workflow note 154). The arm keeps denoise 0.3 and 8 first-pass steps: the difference is the arm. |
+
+Reads and verdict: **the Rule above, unchanged** (lines 7-42: every line is arm minus as served against as served's seed
+spread over seeds 42-44; background ratio inside 1 +- twice the spread and never over 1.25; counting by message id 6722),
+with the forwards read's two lines that `judge2040.py --forwards` adds (last-frame PSNR not below by more than 0.5 dB,
+head shift in frames 1-8 within 1.0 grey level), both already in the Rule's list. VBench on the device backend, a CPU
+rescore of a line within 0.002 of its bar. An arm that holds every line gets the 10-at-once job beside as served; a miss
+gets none and lands nothing.
+
+Two judged tables key on the recipe, so request keys alone do not give an arm what 8 + 3 gets
+(`models/tt_dit/pipelines/minimax_h3/policy.py`):
+- `LCM_DEVICE_STEP_ON` (line 525) lists only 8 + 3: the arms are sent `MINIMAX_H3_LCM_DEVICE_STEP=1` (a request key).
+- `REFINE_SOUND_ON` (line 718) lists only (8, 8, 3, lcm) of these: with keys alone an arm returns its first pass's sound.
+  The driver adds the rows (7, 7, 3, lcm), (6, 6, 3, lcm) and (8, 8, 2, lcm) in its own process, so every arm returns
+  the refine pass's sound like as served and the seconds compare like for like. A pass would need that row on ltx-rt
+  (one line of code, not a key).
+
+Records (step 1, 10 minutes): no same-noise row of 7 + 3 or 6 + 3 exists (only `tt-project/t2039/GAP.md:43` lists them
+as untried). 8 + 2 has a row: task 1994 (`tt-project/t1994/NOTES.md:38-43`), same cell, on `tree-02551066d492`, which is
+24 commits before ltx-rt 82482c13efa1, so not 'at or after': the arm is not dropped. Its row there: 13.642 -> 11.782 s
+(1.86 s saved), last-frame PSNR -1.14 / -0.89 / -0.90 dB (bar 0.5), detail f0 -7.1 / -4.7 / -5.8, hair and luma f0/f8
+miss on all seeds, background ratio 1.106 / 1.023 / 1.215, softer at 2x: miss. Task 1971 (`tt-project/t1971/NOTES.md:343-359`):
+6 + 2 and 4 + 2 against 8 + 3, device step off, same old tree: 10.895 and 9.634 s against 14.416 s, both miss.
+
+Also done 21:03 PST: the CPU rescore of j1/j2 ended (rc 0); `read/<arm>/judge-<arm>-cpu.txt` written for small03, ssmall,
+scard. No near line flips: small03 background_consistency 0.9738 under 0.9741 (miss, as on the device), scard
+motion_smoothness 0.9931 under 0.9933 (miss, as on the device), ssmall both pass.
