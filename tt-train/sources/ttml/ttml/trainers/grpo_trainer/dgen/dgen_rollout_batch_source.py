@@ -42,6 +42,7 @@ from ..rollout_batch_source import (
     RolloutBatchSource,
     ScoredRolloutBatch,
     pad_logprobs,
+    pad_loss_mask,
     score_rollout,
     validate_rollout_batch,
 )
@@ -127,11 +128,17 @@ class DGenRolloutBatchSource(RolloutBatchSource):
         weight_sync_every: int = 1,
         request_timeout_s: float = 600.0,
         control_url: Optional[str] = None,
+        agent_orchestrator_url: Optional[str] = None,
+        env_id: str = "calc",
+        max_turns: int = 4,
     ) -> None:
         self.worker_url = worker_url.rstrip("/")
         # In Step 3, SGLang HTTP (/generate, /flush_cache) is served by C++ sglang_worker
         # while weight commit control may live either on the same URL or a dedicated control_url.
         self.control_url = (control_url or worker_url).rstrip("/")
+        self.agent_orchestrator_url = agent_orchestrator_url.rstrip("/") if agent_orchestrator_url else None
+        self._env_id = str(env_id)
+        self._max_turns = int(max_turns)
         self.weight_sender = weight_sender
         self._prompts = prompts
         self._extra_columns = extra_columns
@@ -149,7 +156,37 @@ class DGenRolloutBatchSource(RolloutBatchSource):
         self._pushed_once: bool = False
         self.sync_history: List[DGenSyncStats] = []
 
-    def _generate_one(self, prompt_ids: List[int]) -> Tuple[List[int], List[float], int]:
+    def _generate_one(self, prompt_ids: List[int]) -> Tuple[List[int], List[float], int, Optional[List[float]]]:
+        if self.agent_orchestrator_url is not None:
+            payload = {
+                "input_ids": [int(t) for t in prompt_ids],
+                "sampling_params": {
+                    "max_new_tokens": self._max_completion_length,
+                    "temperature": self._temperature,
+                    "top_k": self._top_k,
+                    "top_p": self._top_p,
+                    "n": 1,
+                },
+                "env_id": self._env_id,
+                "max_turns": self._max_turns,
+                "max_completion_length": self._max_completion_length,
+            }
+            resp = _http_json(
+                f"{self.agent_orchestrator_url}/v1/rollout/episode",
+                payload,
+                method="POST",
+                timeout_s=self._request_timeout_s,
+            )
+            output_ids = [int(t) for t in resp.get("output_ids", [])]
+            logprobs = [float(x) for x in resp.get("logprobs", [])]
+            loss_mask = [float(x) for x in resp.get("loss_mask", [1.0] * len(output_ids))]
+            if len(logprobs) != len(output_ids) or len(loss_mask) != len(output_ids):
+                raise RuntimeError(
+                    f"/v1/rollout/episode length mismatch: ids={len(output_ids)}, lps={len(logprobs)}, mask={len(loss_mask)}"
+                )
+            wver = int(resp.get("weight_version", self._weight_version))
+            return output_ids, logprobs, wver, loss_mask
+
         payload = {
             "input_ids": [int(t) for t in prompt_ids],
             "sampling_params": {
@@ -173,7 +210,7 @@ class DGenRolloutBatchSource(RolloutBatchSource):
         raw_lps = meta.get("output_token_logprobs")
         if raw_lps is None:
             raise RuntimeError(f"/generate response missing meta_info.output_token_logprobs: {resp}")
-        logprobs: List[float] = []
+        logprobs = []
         for item in raw_lps:
             if isinstance(item, (list, tuple)):
                 logprobs.append(float(item[0]))
@@ -182,7 +219,7 @@ class DGenRolloutBatchSource(RolloutBatchSource):
         if len(logprobs) != len(output_ids):
             raise RuntimeError(f"/generate returned {len(logprobs)} logprobs for {len(output_ids)} output_ids")
         wver = int(meta.get("weight_version", self._weight_version))
-        return output_ids, logprobs, wver
+        return output_ids, logprobs, wver, None
 
     def _generate_batch(self, prompts: List[List[int]]) -> RolloutBatch:
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
@@ -194,12 +231,19 @@ class DGenRolloutBatchSource(RolloutBatchSource):
         completions = [r[0] for r in results]
         token_logprobs = [r[1] for r in results]
         versions = [r[2] for r in results]
+        masks = [r[3] for r in results]
         padded_lps = pad_logprobs(completions, token_logprobs, self._max_completion_length)
+        padded_mask = (
+            pad_loss_mask(completions, [m for m in masks if m is not None], self._max_completion_length)
+            if any(m is not None for m in masks)
+            else None
+        )
         return RolloutBatch(
             prompts=repeated_prompts,
             completions=completions,
             logprobs=padded_lps,
             weight_version=min(versions) if versions else self._weight_version,
+            loss_mask=padded_mask,
         )
 
     def __iter__(self) -> Iterator[ScoredRolloutBatch]:
@@ -233,8 +277,15 @@ class DGenRolloutBatchSource(RolloutBatchSource):
         t_all = time.perf_counter()
         next_version = 0 if not self._pushed_once else self._weight_version + 1
 
-        # 1. Pause generation & acquire landing slot on rollout worker
+        # 1. Pause active episodes (if multi-turn) & pause generation on rollout worker
         t0 = time.perf_counter()
+        if self.agent_orchestrator_url is not None:
+            _http_json(
+                f"{self.agent_orchestrator_url}/pause_episodes",
+                {},
+                method="POST",
+                timeout_s=self._request_timeout_s,
+            )
         pause_resp = _http_json(
             f"{self.control_url}/pause_generation",
             {},
@@ -268,7 +319,7 @@ class DGenRolloutBatchSource(RolloutBatchSource):
         )
         flush_s = time.perf_counter() - t0
 
-        # 5. Resume generation
+        # 5. Resume generation & episode admission
         t0 = time.perf_counter()
         _http_json(
             f"{self.control_url}/resume_generation",
@@ -276,6 +327,13 @@ class DGenRolloutBatchSource(RolloutBatchSource):
             method="POST",
             timeout_s=self._request_timeout_s,
         )
+        if self.agent_orchestrator_url is not None:
+            _http_json(
+                f"{self.agent_orchestrator_url}/resume_episodes",
+                {},
+                method="POST",
+                timeout_s=self._request_timeout_s,
+            )
         resume_s = time.perf_counter() - t0
 
         total_s = time.perf_counter() - t_all

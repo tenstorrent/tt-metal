@@ -155,6 +155,8 @@ _ensure_host_stubs()
 
 import ttml.trainers.grpo_trainer.dgen as dgen_pkg  # noqa: E402
 from ttml.trainers.grpo_trainer.dgen import (  # noqa: E402
+    agent_harness,
+    agent_orchestrator,
     dgen_async_rollout_batch_source,
     dgen_rollout_batch_source,
     kvm_weight_bridge,
@@ -1747,3 +1749,244 @@ def test_rollout_batch_loss_mask_layout_and_validation(expect_error):
     )
     with expect_error(RuntimeError, "loss_mask values must be binary"):
         rollout_batch_source.validate_rollout_batch(bad_rb, num_prompts=2, num_generations=1, max_completion_length=6)
+
+
+# ---------------------------------------------------------------------------
+# Phase B2: Container-shaped Agent Harness + Multi-Turn Agent Orchestrator
+# ---------------------------------------------------------------------------
+
+
+def test_agent_harness_calculator_http_lifecycle(expect_error):
+    assert agent_harness.safe_eval_calc("15 * 27 + 4") == "409"
+    assert agent_harness.safe_eval_calc("(10 - 3) * 6 / 2") == "21"
+    with expect_error(ValueError, "unsupported expression element"):
+        agent_harness.safe_eval_calc("__import__('os').system('id')")
+    with expect_error(ValueError, "exceeds limit"):
+        agent_harness.safe_eval_calc("2 ** 1000")
+
+    srv, rt = agent_harness.start_harness_server("127.0.0.1", 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        client = agent_harness.AgentHarnessClient(f"http://127.0.0.1:{srv.server_address[1]}")
+        assert client.health()["envs"] == ["calc"]
+
+        sess = client.create_session(env_id="calc", metadata={"task": "gsm8k"})
+        sid = sess["session_id"]
+        assert rt.active_sessions == 1
+        assert sess["tools"][0]["name"] == "calculator"
+
+        step1 = client.step(sid, tool_name="calculator", arguments={"expression": "18 * 12"})
+        assert step1["observation"] == "216"
+        assert step1["error"] is None
+        assert step1["step_index"] == 1
+
+        step_bad = client.step(sid, tool_name="shell", arguments={"cmd": "ls"})
+        assert "unknown tool" in step_bad["error"]
+
+        closed = client.close_session(sid)
+        assert closed["status"] == "closed"
+        assert rt.active_sessions == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_agent_orchestrator_multiturn_token_prefix_and_loss_mask():
+    # Character-level deterministic tokenizer for exact token-ID prefix testing
+    encode_fn = lambda s: [ord(ch) for ch in s]
+    decode_fn = lambda ids: "".join(chr(i) for i in ids)
+
+    harness_srv, harness_rt = agent_harness.start_harness_server("127.0.0.1", 0)
+    threading.Thread(target=harness_srv.serve_forever, daemon=True).start()
+    harness_url = f"http://127.0.0.1:{harness_srv.server_address[1]}"
+
+    seen_requests: List[List[int]] = []
+
+    class _FakeDGenHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            inp = body["input_ids"]
+            seen_requests.append(list(inp))
+            if len(seen_requests) == 1:
+                text = 'Let us compute: <tool_call>{"name":"calculator","arguments":{"expression":"15 * 27"}}</tool_call> IGNORED'
+            else:
+                text = " Answer is 405."
+            out_ids = encode_fn(text)
+            resp = {
+                "output_ids": out_ids,
+                "meta_info": {
+                    "output_token_logprobs": [[-0.25, tid] for tid in out_ids],
+                    "weight_version": 2,
+                },
+            }
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    dgen_srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeDGenHandler)
+    threading.Thread(target=dgen_srv.serve_forever, daemon=True).start()
+    dgen_url = f"http://127.0.0.1:{dgen_srv.server_address[1]}"
+
+    orch_srv, orch_rt = agent_orchestrator.start_orchestrator_server(
+        inference_url=dgen_url,
+        harness_url=harness_url,
+        encode_fn=encode_fn,
+        decode_fn=decode_fn,
+        host="127.0.0.1",
+        port=0,
+    )
+    threading.Thread(target=orch_srv.serve_forever, daemon=True).start()
+    orch_url = f"http://127.0.0.1:{orch_srv.server_address[1]}"
+
+    try:
+        prompt_ids = encode_fn("What is 15 * 27?")
+        res = dgen_rollout_batch_source._http_json(
+            f"{orch_url}/v1/rollout/episode",
+            {
+                "input_ids": prompt_ids,
+                "sampling_params": {"temperature": 1.0, "top_k": 32, "top_p": 1.0},
+                "env_id": "calc",
+                "max_turns": 4,
+                "max_completion_length": 256,
+            },
+            method="POST",
+        )
+        assert res["turns"] == 2
+        assert res["weight_version"] == 2
+        assert len(res["tool_calls"]) == 1
+        assert res["tool_calls"][0]["observation"] == "405"
+        assert harness_rt.active_sessions == 0
+        assert orch_rt.active_episodes == 0
+
+        full_text = decode_fn(res["output_ids"])
+        assert "IGNORED" not in full_text
+        assert "<tool_response>405</tool_response>" in full_text
+        assert full_text.endswith(" Answer is 405.")
+
+        # Verify strict token-ID prefix invariance on turn 2 (zero retokenization drift!)
+        assert len(seen_requests) == 2
+        assert seen_requests[0] == prompt_ids
+        env_text = "\n<tool_response>405</tool_response>\n"
+        turn1_kept_text = (
+            'Let us compute: <tool_call>{"name":"calculator","arguments":{"expression":"15 * 27"}}</tool_call>'
+        )
+        assert seen_requests[1] == prompt_ids + encode_fn(turn1_kept_text) + encode_fn(env_text)
+
+        # Verify exact loss_mask: 1.0 for assistant tokens, 0.0 for tool_response tokens
+        n_t1 = len(encode_fn(turn1_kept_text))
+        n_env = len(encode_fn(env_text))
+        n_t2 = len(encode_fn(" Answer is 405."))
+        assert res["loss_mask"][:n_t1] == [1.0] * n_t1
+        assert res["loss_mask"][n_t1 : n_t1 + n_env] == [0.0] * n_env
+        assert res["loss_mask"][n_t1 + n_env : n_t1 + n_env + n_t2] == [1.0] * n_t2
+        assert res["logprobs"][n_t1 : n_t1 + n_env] == [0.0] * n_env
+    finally:
+        orch_srv.shutdown()
+        orch_srv.server_close()
+        dgen_srv.shutdown()
+        dgen_srv.server_close()
+        harness_srv.shutdown()
+        harness_srv.server_close()
+
+
+def test_dgen_rollout_batch_source_with_agent_orchestrator_and_episode_pause(monkeypatch):
+    events: List[str] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _reply(self, obj):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length:
+                self.rfile.read(length)
+            events.append(self.path)
+            if self.path == "/v1/rollout/episode":
+                self._reply(
+                    {
+                        "output_ids": [10, 11, 90, 91, 12],
+                        "logprobs": [-0.2, -0.3, 0.0, 0.0, -0.1],
+                        "loss_mask": [1.0, 1.0, 0.0, 0.0, 1.0],
+                        "weight_version": 0,
+                        "turns": 2,
+                    }
+                )
+            elif self.path == "/pause_generation":
+                self._reply({"status": "ok", "landing_slot": 1})
+            else:
+                self._reply({"status": "ok"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    class _FakeSender:
+        def send_weights(self, weights, *, dst_slot, report_timings=True):
+            events.append(f"migrate:{dst_slot}")
+            return kvm_weight_bridge.WeightTransferStats(
+                migration_id=1,
+                dst_slot=dst_slot,
+                total_bytes=1024,
+                num_chunks=1,
+                pad_copy_s=0.01,
+                migrate_rpc_s=0.02,
+                total_s=0.03,
+                wire_gbps=1.0,
+                effective_gbps=1.0,
+                kvm_response={"status": "SUCCESSFUL"},
+            )
+
+    monkeypatch.setattr(dgen_rollout_batch_source, "weights_ref_hf_dict", lambda m: {"w": m})
+    fake_tok = types.SimpleNamespace(decode=lambda ids, **kw: "ok")
+    src = dgen_rollout_batch_source.DGenRolloutBatchSource(
+        worker_url=base,
+        control_url=base,
+        agent_orchestrator_url=base,
+        env_id="calc",
+        max_turns=3,
+        weight_sender=_FakeSender(),
+        prompts=[[1, 2]],
+        extra_columns={},
+        batch_prompts=1,
+        tokenizer=fake_tok,
+        reward_funcs=[lambda completions, **kw: [1.0] * len(completions)],
+        num_generations=2,
+        max_completion_length=8,
+    )
+    try:
+        src.update_weights(object(), step=0)
+        assert events == [
+            "/pause_episodes",
+            "/pause_generation",
+            "migrate:1",
+            "/commit_weights",
+            "/flush_cache",
+            "/resume_generation",
+            "/resume_episodes",
+        ]
+        batches = list(src)
+        assert len(batches) == 1
+        rb = batches[0].rollout
+        assert rb.loss_mask is not None
+        assert rb.loss_mask.shape == (2, 8)
+        assert rb.loss_mask[0, :5].tolist() == [1.0, 1.0, 0.0, 0.0, 1.0]
+        assert rb.loss_mask[0, 5:].tolist() == [0.0, 0.0, 0.0]
+    finally:
+        srv.shutdown()
+        srv.server_close()

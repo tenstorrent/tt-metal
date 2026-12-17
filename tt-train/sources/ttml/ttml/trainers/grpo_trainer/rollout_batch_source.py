@@ -247,6 +247,9 @@ def build_rollout_batch_source(
             return DGenRolloutBatchSource(
                 worker_url=dg.worker_url,
                 control_url=dg.control_url,
+                agent_orchestrator_url=dg.agent_orchestrator_url,
+                env_id=dg.env_id,
+                max_turns=dg.max_turns,
                 weight_sender=client,
                 temperature=config.temperature,
                 top_k=dg.top_k,
@@ -261,6 +264,9 @@ def build_rollout_batch_source(
             return DGenAsyncRolloutBatchSource(
                 worker_url=dg.worker_url,
                 control_url=dg.control_url,
+                agent_orchestrator_url=dg.agent_orchestrator_url,
+                env_id=dg.env_id,
+                max_turns=dg.max_turns,
                 weight_sender=client,
                 temperature=config.temperature,
                 top_k=dg.top_k,
