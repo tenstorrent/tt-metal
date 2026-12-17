@@ -648,9 +648,11 @@ inline void _llk_math_eltwise_unary_datacopy_init_(
 
     if constexpr (type == DataCopyType::A2D && src_b_bcast_type == BroadcastType::NONE)
     {
-        // Int8 math needs 32-bit DEST, where the FP32-dest clause of the MOP already selects the ELWADD
-        // reconstruct path, so callers never have to request is_int_fpu_en for an Int8 copy.
-        LLK_ASSERT(is_fp32_dest_acc_en || dst_format != to_underlying(DataFormat::Int8), "A2D datacopy of Int8 requires FP32 Dest mode");
+        // Int8/UInt8 math needs 32-bit DEST, where the FP32-dest clause of the MOP already selects the ELWADD
+        // reconstruct path, so callers never have to request is_int_fpu_en for an 8-bit integer copy.
+        // masked_data_format folds UInt8 (30) onto Int8 (14); Int32 is left out on purpose.
+        LLK_ASSERT(
+            is_fp32_dest_acc_en || masked_data_format(dst_format) != to_underlying(DataFormat::Int8), "A2D datacopy of Int8/UInt8 requires FP32 Dest mode");
         // Tilize: math MOP iterates over all faces of the tile (num_faces * 16 rows).
         // Non-tilize: single 16-row face pair (MOV_8_ROWS runs twice under the hood).
         eltwise_unary_configure_mop<type, is_fp32_dest_acc_en, src_b_bcast_type, tilize, is_int_fpu_en>(

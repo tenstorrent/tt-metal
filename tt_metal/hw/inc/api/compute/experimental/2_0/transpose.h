@@ -22,7 +22,8 @@
 // Id-free (2.0) transpose: transposes one input tile into DST. Takes a single input LLKOperand (format +
 // tile geometry as NTTPs). The init selects unpack-to-dest for 32-bit dst formats or the source-register
 // path otherwise, entirely at compile time via `if constexpr` on the operand's Format (no CB id / runtime
-// lookup). The LLK infers any format-specific datacopy path. Blackhole only.
+// lookup). Int8/UInt8 require FP32 Dest (a build error otherwise); there the A2D datacopy runs as ELWADD.
+// Blackhole only.
 // =====================================================================================================
 
 namespace ckernel {
@@ -32,7 +33,8 @@ namespace experimental {
 /**
  * Init for transpose_tile / transpose_block. Takes an LLKOperand whose data format + tile geometry are NTTPs
  * (deduced from the argument). Selects unpack-to-dest for 32-bit dst formats (Float32/UInt32/Int32) or the
- * source-register path otherwise. The LLK infers any format-specific datacopy path.
+ * source-register path otherwise. Int8/UInt8 require is_fp32_dest_acc_en = true (rejected at compile time
+ * otherwise); in FP32 Dest the A2D datacopy runs as ELWADD, which reconstructs the 8-bit integer in DEST.
  * compute_kernel_hw_startup must already have run once.
  *
  * | Param Type | Name   | Description                                                   | Type        | Valid Range | Required |

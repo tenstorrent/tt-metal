@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Faithful reproduction of the compute-API transpose_tile i8 path
+// Faithful reproduction of the compute-API transpose_tile path for Int8
 // (tt_metal/hw/inc/api/compute/transpose.h):
 // the full 32x32 transpose is performed in the UNPACKER (transpose_of_faces +
 // within_face_16x16_transpose / haloize), and the math thread only does the
@@ -33,7 +33,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
         formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, params.num_faces, params.num_faces);
-    // Mirror transpose_init i8 branch: acc_to_dest=false, transpose_of_faces=1, within_face_16x16_transpose=1.
+    // Mirror transpose_init: acc_to_dest=false, transpose_of_faces=1, within_face_16x16_transpose=1.
     _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, false /* unpack_to_dest */>(
         1 /* transpose_of_faces */,
         1 /* within_face_16x16_transpose */,
