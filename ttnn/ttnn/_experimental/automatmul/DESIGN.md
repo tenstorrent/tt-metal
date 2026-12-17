@@ -9691,11 +9691,11 @@ open (§4 NWT-3b).
 | WR_FLIT_CYC | 33 | D | | |
 | FLOOR_A / B, OVH_A / B | 3.23 + 0.0384 / core, 1.5 + 0.0016 / core us | F | MEAS_dm s6 affine laws | open: the dispatch terms (dispatch.hpp, TRC) price the same thing per command |
 | power_ratio (PR_LOFI_1x1) | removed | (was F) | | FIT2c: every 1D plan's activity x clk::duty_k at its FPU duty (the il table, H) |
-| mm_pair_cycles per-call terms | C_SUB_CALL 16 / subblock, C_MMB_PAIR 2.2 / pair; tall unpack 16 + 9 / sh | K (stamped) / D | CMO 267377 / 267397 (14-18 per subblock, every shape); mm_fast.h probe; the +9 re-unpack | FIT2c (replaces the p5 least squares); the 8 / 16-row act tile 16.5 + 0.6 stays F (no probe data, §4 FIT2c-1) |
+| mm_pair_cycles per-call terms | C_SUB_CALL 16 / subblock, C_MMB_PAIR 2.2 / pair; tall unpack 16 + 9 / sh | K (stamped) / D | CMO 267377 / 267397 (14-18 per subblock, every shape); mm_fast.h probe; the +9 re-unpack | FIT2c (replaces the p5 least squares); 8 / 16-row tiles: max(weight unpack, MVMUL) + the same call (D; was 16.5 + 0.6, F; probe batch 2 checks it) |
 | MVMUL cycles, phases | 16 x phases | S | ISA | |
 | unpack 16 / 17, +9 for sw = 1 | | H | p5 one-core probe | |
 | C_TR_TILE, C_TR_BLK | 59, 120 | K / A | MEAS_cp (C_TR_BLK not isolated) | weak (PRV sensitivity) |
-| act / SFPU cycles (amm_hw.cpp) | per op | K (stamped; form H counted) + F (the (a, b) least squares over r) | act_probe 220411 / 220456 / 232591 | the per-row form is counted (instructions per row), the affine fit over r is F |
+| act / SFPU cycles (amm_hw.cpp) | per op | K (stamped) | act_probe 219932 / 220411 / 220456 / 232591 | FIT2c: (a, b) from two stamps at the rows the price uses (32 / 16; _BF3 8 / 4), not least squares; RELU6 / HARDSIGMOID / HARDTANH one 32-row stamp, proportional to rows: A (probe batch 2) |
 | L1_SAT_B_CLK | 590 B/clk | F | 286127 one point | PV owns (NWT-3a) |
 | RD1_L1_B_CLK | 10 B/clk | F | 286023 / 286127 zones, cause open | NWT-3b |
 | SP_SCAN, NS, IN0_WARM | | M | numerics | |
@@ -9731,7 +9731,7 @@ open (§4 NWT-3b).
 | L_NOC_US | 0.1 us | A | never measured | weak (PRV sensitivity: <= 1.3 % on 12-14 prices); replace by lat_oneway |
 | C_PACK_*, C_COPY, C_COPY_PASS | 25 / 100 / 43.3, 59, 370 | K (stamped) | MEAS_cp s5 | FIT2c: C_COPY_ACC = 16 + 59 + 43.3 = 118.3 (D: + the partial tile's unpack; in situ 124 / tile, QKV zones) |
 | C_BIAS_UNPACK | 16 | H + A (bf16 SrcB taken equal to SrcA) | mm_fast.h probe | |
-| DRAM_CYC_PER_B, NOC_CYC_PER_B | 0.022, 0.011 | H | MEAS_cp s3 (AICLK slope vs paced traffic) | NOC_CYC_PER_B = half of DRAM: A |
+| DRAM_CYC_PER_B, NOC_CYC_PER_B | 0.022, 0.011 | H | MEAS_cp s3 (AICLK slope vs paced traffic) | FIT2c: NOC_CYC_PER_B is measured too (MEAS_cp s3 L1 -> L1 unicast writes, 297 / 586 GB/s: -1.9 / -3.5 % AICLK), not half of DRAM; open: a multicast counted once [A] (probe batch 2) |
 | ROWS_DRAM_GBPS | 365 GB/s | F | probe_row.py aggregate cap | open: door model at ROWS' placement |
 | C_WDIST_RD, C_WDIST_RD_L1 | 95, 47 | F / K | MEAS_dm s10.17 (prices the multicast twice, QKV-3), QKV 238958 | |
 
@@ -9909,9 +9909,17 @@ moved picks wait for FIT2's device job.
   QB2 w32_m1024 in place 2D ibw 8 1 x 2 -> ibw 16 1 x 3 pad (98.40 -> 98.31), d1 sub86o_m32 prep ibw 16 -> 8 Near
   (12.38 -> 12.26), d1 / d2 t5120_m128 prep 1D ibw 10 -> 8 (64.98 -> 64.65, 64.90 -> 64.57). Device ABBA (new / old /
   tt) needed on all ten before landing.
-- **Not replaced (need a probe; §4 FIT2c-1):** C_REM_SWITCH, C_TR_BLK, C_BLK_FB at 3 tiles, reload above 48 tiles,
-  C_BIAS_UNPACK (bf16 SrcB = SrcA), the act (a, b) over r, NOC_CYC_PER_B, the 8 / 16-row act tile's 16.5 + 0.6, DUTY_K
-  between points.
+- **act (a, b) from two stamps (piece 2).** Each op's per-row cost and per-tile fixed part are read off two act_probe
+  stamps at the rows the price uses: 32 and 16 for the whole-tile forms (219932), 8 and 4 for the rows form _BF3
+  (220411), instead of a least-squares fit over the four row counts (the other rows sit on the line within 1-4 cycles).
+  Inert on the 830.
+- **8 / 16-row activation tiles (piece 2):** hw::mm_pair_cycles th < 32 = max(weight-tile unpack, MVMUL) + C_SUB_CALL
+  over the subblock's pairs (was 16.5 + 0.6, FITTED). 16 + 24 BANDS prices move (<= 1 %), no pick, accuracy unchanged.
+- **NOC_CYC_PER_B is H** (MEAS_cp s3 measured L1 -> L1 unicast writes: 0.011); only a multicast's count (once, not per
+  receiver) is an assumption.
+- **Not replaced yet (device probes, §4 FIT2c-1; batch 1 staged for FIT2's job, batch 2 below):** C_REM_SWITCH,
+  C_TR_BLK, C_BLK_FB at 3 tiles, reload above 48 tiles, C_BIAS_UNPACK, RELU6 / HARDSIGMOID / HARDTANH per row, a
+  multicast's NoC activity, DUTY_K between points.
 
 ## 3. Rejected or removed: do not retry
 
