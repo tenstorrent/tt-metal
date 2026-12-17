@@ -30,10 +30,12 @@ ZSTD_VERSION=$(grep -E "^ARG ZSTD_VERSION=" dockerfile/Dockerfile.tools | head -
 CURL_VERSION=$(grep -E "^ARG CURL_VERSION=" dockerfile/Dockerfile.tools | head -1 | cut -d= -f2)
 OPENMPI_VERSION=$(grep -E "^ARG OMPI_VERSION=" dockerfile/Dockerfile.tools | head -1 | cut -d= -f2)
 SFPI_VERSION=$(grep -E "^sfpi_version=" tt_metal/sfpi-version | cut -d"'" -f2)
+ORAS_VERSION=$(grep -E "^ARG ORAS_VERSION=" dockerfile/Dockerfile.tools | head -1 | cut -d= -f2)
+SYFT_SCANNER_VERSION=$(grep -E "^ARG SYFT_SCANNER_VERSION=" dockerfile/Dockerfile.tools | head -1 | cut -d= -f2)
 DOCKERFILE_FRONTEND_VERSION=$(grep -E "^ARG DOCKERFILE_FRONTEND_VERSION=" dockerfile/Dockerfile.tools | head -1 | cut -d= -f2)
 
 # Compute hashes for each tool (version + install script)
-for tool in ccache mold doxygen clangbuildanalyzer gdb cmake yq zstd curl; do
+for tool in ccache mold doxygen clangbuildanalyzer gdb cmake yq zstd curl oras; do
     hash_var="$(printf '%s_HASH' "$tool" | tr '[:lower:]' '[:upper:]')"
     declare "$hash_var=$(cat "dockerfile/scripts/install-${tool}.sh" | sha1sum | cut -d' ' -f1 | head -c 12)"
 done
@@ -45,54 +47,13 @@ SFPI_HASH=$(cat dockerfile/scripts/install-sfpi.sh tt_metal/sfpi-version | sha1s
 # bumping the Clang major alone would silently reuse the old image.
 IWYU_HASH=$({ cat dockerfile/scripts/install-iwyu.sh; grep -E "^ARG IWYU_LLVM_MAJOR=" dockerfile/Dockerfile.tools; } | sha1sum | cut -d' ' -f1 | head -c 12)
 OPENMPI_HASH=$(cat dockerfile/scripts/install-openmpi.sh .github/scripts/install-slurm.sh | sha1sum | cut -d' ' -f1 | head -c 12)
-# dockerfile-frontend has no install script: its content is the upstream
-# digest plus the LABELs its Dockerfile.tools stage adds. Hash that stage
-# text and the digest ARG, so changing either gives a new tag instead of
-# leaving the old image in place under the same one.
-# The stage runs from its FROM line to the next FROM or EOF; an empty match
-# (header renamed or reformatted) is an error, not a hash of the ARG alone.
-DOCKERFILE_FRONTEND_STAGE=$(awk '
-    /^FROM / { if (s) exit; if (/ AS dockerfile-frontend$/) s = 1 }
-    s
-' dockerfile/Dockerfile.tools)
-if [ -z "$DOCKERFILE_FRONTEND_STAGE" ]; then
-    echo "::error file=dockerfile/Dockerfile.tools::no 'FROM ... AS dockerfile-frontend' stage found" >&2
-    exit 1
-fi
-DOCKERFILE_FRONTEND_HASH=$({
-    grep -E "^ARG DOCKERFILE_FRONTEND_DIGEST=" dockerfile/Dockerfile.tools
-    printf '%s\n' "$DOCKERFILE_FRONTEND_STAGE"
-} | sha1sum | cut -d' ' -f1 | head -c 12)
+# syft-scanner and dockerfile-frontend have no install script of their own
+# (single-stage passthroughs of an upstream image - see Dockerfile.tools) -
+# version alone fully determines their content, so no hash suffix is needed
+# or meaningful.
 
 # Generate canonical tags: ghcr.io/<repo>/tt-metalium/tools/<tool>:<version>-<hash>
 BASE="ghcr.io/${REPO}/tt-metalium/tools"
-
-# The `# syntax=` lines pin the frontend literally (BuildKit reads them before
-# any ARG), so they must be edited whenever the tag above changes. Line 1 is
-# `<repo>:<version>@sha256:<digest of FRONTEND_TAG>`: TorrentCI accepts only a
-# plain `1.x` tag or a digest there, not the `-<hash>` suffix. Line 2 names
-# FRONTEND_TAG, so editing the stage without re-pinning fails here. Fail rather
-# than parse Dockerfiles with a stale or unpublished frontend.
-FRONTEND_REPO="ghcr.io/tenstorrent/tt-metal/tt-metalium/tools/dockerfile-frontend"
-FRONTEND_TAG="${FRONTEND_REPO}:${DOCKERFILE_FRONTEND_VERSION}-${DOCKERFILE_FRONTEND_HASH}"
-FRONTEND_PIN=""
-for dockerfile in dockerfile/Dockerfile dockerfile/Dockerfile.manylinux dockerfile/Dockerfile.disaggregated-prefill-worker; do
-    line1=$(sed -n 1p "$dockerfile")
-    line2=$(sed -n 2p "$dockerfile")
-    if ! [[ "$line1" =~ ^"# syntax=${FRONTEND_REPO}:${DOCKERFILE_FRONTEND_VERSION}@sha256:"[0-9a-f]{64}$ ]]; then
-        echo "::error file=${dockerfile},line=1::expected '# syntax=${FRONTEND_REPO}:${DOCKERFILE_FRONTEND_VERSION}@sha256:<digest of ${FRONTEND_TAG}>'" >&2
-        exit 1
-    fi
-    if [ "$line2" != "# (pins ${FRONTEND_TAG})" ]; then
-        echo "::error file=${dockerfile},line=2::expected '# (pins ${FRONTEND_TAG})' (from dockerfile/Dockerfile.tools' dockerfile-frontend stage); re-pin line 1 to its digest" >&2
-        exit 1
-    fi
-    if [ -n "$FRONTEND_PIN" ] && [ "$line1" != "$FRONTEND_PIN" ]; then
-        echo "::error file=${dockerfile},line=1::pins a different frontend digest than dockerfile/Dockerfile" >&2
-        exit 1
-    fi
-    FRONTEND_PIN="$line1"
-done
 
 jq -n \
   --arg ccache "${BASE}/ccache:${CCACHE_VERSION}-${CCACHE_HASH}" \
@@ -107,7 +68,9 @@ jq -n \
   --arg curl "${BASE}/curl:${CURL_VERSION}-${CURL_HASH}" \
   --arg sfpi "${BASE}/sfpi:${SFPI_VERSION}-${SFPI_HASH}" \
   --arg openmpi "${BASE}/openmpi:${OPENMPI_VERSION}-${OPENMPI_HASH}" \
-  --arg dockerfilefrontend "${BASE}/dockerfile-frontend:${DOCKERFILE_FRONTEND_VERSION}-${DOCKERFILE_FRONTEND_HASH}" \
+  --arg oras "${BASE}/oras:${ORAS_VERSION}-${ORAS_HASH}" \
+  --arg syftscanner "${BASE}/syft-scanner:${SYFT_SCANNER_VERSION}" \
+  --arg dockerfilefrontend "${BASE}/dockerfile-frontend:${DOCKERFILE_FRONTEND_VERSION}" \
   '{
     "ccache-tag": $ccache,
     "mold-tag": $mold,
@@ -121,5 +84,7 @@ jq -n \
     "curl-tag": $curl,
     "sfpi-tag": $sfpi,
     "openmpi-tag": $openmpi,
+    "oras-tag": $oras,
+    "syft-scanner-tag": $syftscanner,
     "dockerfile-frontend-tag": $dockerfilefrontend
   }'

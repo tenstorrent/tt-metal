@@ -136,7 +136,7 @@ def _local_first_shard() -> int:
     if _LOCAL_FIRST_SHARD is None:
         layout = StageLayout.from_env(int(ttnn.distributed_context_get_size()))
         rank = int(ttnn.distributed_context_get_rank())
-        _LOCAL_FIRST_SHARD = layout.host_rows(rank, GLOBAL_MESH_SHAPE[0])[0] * GLOBAL_MESH_SHAPE[1]
+        _LOCAL_FIRST_SHARD = layout.first_local_shard(rank, GLOBAL_MESH_SHAPE)
     return _LOCAL_FIRST_SHARD
 
 
@@ -350,22 +350,21 @@ assert not (MTP_LEVELS and DFLASH_ENABLED), "PREFILL_MTP_LEVELS>0 and PREFILL_DF
 assert (
     not MEDIA_MAX_REFS or ADAPTER.supports_media
 ), f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: model {ADAPTER.name!r} does not take media refs"
-# Traced media: a model that splices under trace (supports_traced_media), packed forwards (the first rank's traced
-# record then takes the chunk metadata without the refs, _ack_metadata), and D2H acks, as kimi_k3_1_media.json runs.
+# Traced media: a model that splices under trace (supports_traced_media) and D2H acks, as kimi_k3_1_media.json runs.
+# Packed, the first rank's traced record takes the chunk metadata without the refs (_ack_metadata); at one chunk per
+# forward the runtime copies the received metadata's leading chunk record.
 assert not (
     MEDIA_MAX_REFS
     and USE_TRACE
-    and not (
-        getattr(ADAPTER, "supports_traced_media", False)
-        and FORWARD_CHUNKS > 1
-        and os.environ.get("PREFILL_LAYER_ACK_D2H", "0") == "1"
-    )
+    and not (getattr(ADAPTER, "supports_traced_media", False) and os.environ.get("PREFILL_LAYER_ACK_D2H", "0") == "1")
 ), (
     f"PREFILL_MEDIA_MAX_REFS>0 with PREFILL_USE_TRACE=1 needs a model that splices under trace "
-    f"({ADAPTER.name!r}: {getattr(ADAPTER, 'supports_traced_media', False)}), packed forwards "
-    f"(PREFILL_FORWARD_TOKENS_BUDGET over PREFILL_CHUNK_SIZE) and PREFILL_LAYER_ACK_D2H=1"
+    f"({ADAPTER.name!r}: {getattr(ADAPTER, 'supports_traced_media', False)}) and PREFILL_LAYER_ACK_D2H=1"
 )
 assert not (MEDIA_MAX_REFS and MTP_LEVELS), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_MTP_LEVELS>0"
+assert not (
+    MEDIA_MAX_REFS and DFLASH_ENABLED
+), "PREFILL_MEDIA_MAX_REFS>0 with PREFILL_DFLASH=1 is not tested: run media without the DFlash drafter"
 # The H2D metadata is its own socket transfer to a fixed L1 address, not part of the token page; it only has to fit
 # one page. The service refuses a larger one at construction, and this check names PREFILL_MEDIA_MAX_REFS first.
 _H2D_PAGE_BYTES = (
@@ -868,7 +867,10 @@ def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor:
     chunk's 12 B ack record, refilled every forward (the received metadata also carries the refs); otherwise the
     received metadata. At several chunks per forward that is not the ack: prefill_forward builds a 12 B record per
     chunk. A traced packed first rank with media refs (SocketBuffers' pre-allocated ack_record) gets the forward's chunk
-    metadata without the refs instead: the traced runtime copies metadata_msg into its persistent record."""
+    metadata without the refs instead: the traced runtime copies metadata_msg into its persistent record. A traced
+    first rank at one chunk per forward gets the received metadata: the runtime copies its leading chunk record."""
+    if MEDIA_MAX_REFS and FORWARD_CHUNKS == 1 and USE_TRACE:
+        return sockets.metadata
     if MEDIA_MAX_REFS and FORWARD_CHUNKS > 1 and sockets.ack_record is not None and runtime.config.is_first_rank:
         words = torch.tensor(forward_metadata_words(meta["chunks"], FORWARD_CHUNKS), dtype=torch.int32)
         _fill_record(sockets.ack_record, words.reshape(1, 1, 1, -1))
@@ -1218,6 +1220,7 @@ def _compute_and_send(
     send_indices: bool = False,
     mtp_id_segments=(),
     loop_handoff=None,
+    dflash_partial=None,
 ) -> float:
     d2d_out = outbound.activation
     t_start = time.time()
@@ -1287,6 +1290,7 @@ def _compute_and_send(
                 **media_kwargs,
                 **({"indexer_indices": indices} if indices is not None else {}),
                 **({"loop_handoff": loop_handoff} if loop_handoff is not None else {}),
+                **({"dflash_partial": dflash_partial} if dflash_partial is not None else {}),
             )
     forward_md = None
     if not runtime.config.is_last_rank:
@@ -1390,6 +1394,7 @@ def run_request_loop(
     recv_indices: bool = False,
     send_indices: bool = False,
     recv_handoff: bool = False,
+    recv_dflash_partial: bool = False,
     hang_detector: Optional[StreamHangDetector] = None,
 ) -> dict:
     """Serve forwards until the shutdown sentinel. Returns each slot's served extent (largest actual_end)."""
@@ -1460,12 +1465,14 @@ def run_request_loop(
             _lease_reclaim(D2DBoundary(), outbound)
             forward_shutdown()
             raise
-        # The GLM-5.4 loop handoff is the inbound's tail, the top-k the segment before it; what is left are the MTP ids.
+        # Tail segments in reverse pop order: loop handoff, indexer top-k, separate-segment DFlash partial;
+        # what is left are the MTP ids.
         loop_handoff = None
         if recv_handoff:
             n_handoff = len(runtime.loop_handoff_segments())
             loop_handoff, mtp_id_segments = mtp_id_segments[-n_handoff:], mtp_id_segments[:-n_handoff]
         indices = mtp_id_segments.pop() if recv_indices else None
+        dflash_partial = mtp_id_segments.pop() if recv_dflash_partial else None
         _lease_reclaim(inbound, outbound)
         if clock is not None:
             clock.wait_free()
@@ -1487,7 +1494,12 @@ def run_request_loop(
             if mtp_tokens is not None and sockets.overhang is None:
                 ttnn.deallocate(mtp_tokens)
             if sockets.extras is None:
-                for t in mtp_id_segments + ([indices] if indices is not None else []) + (loop_handoff or []):
+                for t in (
+                    mtp_id_segments
+                    + ([dflash_partial] if dflash_partial is not None else [])
+                    + ([indices] if indices is not None else [])
+                    + (loop_handoff or [])
+                ):
                     ttnn.deallocate(t)
             forward_shutdown()
             break
@@ -1497,7 +1509,12 @@ def run_request_loop(
             if sockets.persistent_metadata() is None:
                 ttnn.deallocate(sockets.metadata)
             if sockets.extras is None:
-                for t in mtp_id_segments + ([indices] if indices is not None else []) + (loop_handoff or []):
+                for t in (
+                    mtp_id_segments
+                    + ([dflash_partial] if dflash_partial is not None else [])
+                    + ([indices] if indices is not None else [])
+                    + (loop_handoff or [])
+                ):
                     ttnn.deallocate(t)
         if before_first_chunk is not None:
             before_first_chunk()
@@ -1521,6 +1538,7 @@ def run_request_loop(
                 send_indices=send_indices,
                 mtp_id_segments=mtp_id_segments,
                 loop_handoff=loop_handoff,
+                dflash_partial=dflash_partial,
             )
         except BaseException:
             # The next rank waits in _d2d_recv for this forward; the shutdown sentinel releases it. The
@@ -1843,16 +1861,15 @@ def _serve_request(
     num_stages = layout.num_stages
     reports = layout.is_leader(rank)
     d2d_activation_rows = FORWARD_TOKENS_BUDGET
-    # The drafter partial rides beside the hidden, as a 2H width or as its own plane (the adapter's choice).
-    dflash_plane = int(DFLASH_ENABLED and ADAPTER.dflash_partial_separate_plane)
-    d2d_activation_width = d2d_width(hf_config.hidden_size, dflash=DFLASH_ENABLED and not dflash_plane)
+    # The drafter partial rides beside the hidden: either as a dedicated D2D segment (multi-plane AttnRes
+    # models, zero-copy) or concatenated to 2H width on single-plane models (GQA K2.7).
+    dflash_separate = DFLASH_ENABLED and ADAPTER.dflash_partial_separate_plane
+    d2d_activation_width = d2d_width(hf_config.hidden_size, dflash=DFLASH_ENABLED and not dflash_separate)
     # Planes on dim 1 of the D2D payload, evaluated at BOTH edges of this rank's slice: what it
     # receives and what it sends on. Read off the runtime's own config rather than recomputing the
     # split, so the socket cannot be sized for a range the model was not built with.
-    d2d_in_planes = ADAPTER.pipeline_activation_planes(runtime.config.first_layer_idx) + dflash_plane
-    d2d_out_planes = (
-        ADAPTER.pipeline_activation_planes(runtime.config.first_layer_idx + runtime.config.num_layers) + dflash_plane
-    )
+    d2d_in_planes = ADAPTER.pipeline_activation_planes(runtime.config.first_layer_idx)
+    d2d_out_planes = ADAPTER.pipeline_activation_planes(runtime.config.first_layer_idx + runtime.config.num_layers)
 
     ttnn.distributed_context_barrier()
 
@@ -1899,6 +1916,10 @@ def _serve_request(
             indexer_indices=recv_indices or send_indices,
             **packed_forward_capabilities(ADAPTER),
         )
+        dflash_tail = ()
+        if dflash_separate:
+            dflash_spec = activation_global_spec(d2d_activation_rows, hf_config.hidden_size, 1)
+            dflash_tail = ((dflash_spec, D2D_MAPPER_CONFIG),)
         idx_tail = ()
         if recv_indices or send_indices:
             idx_spec = indexer_indices_global_spec(runtime.indexer_indices_shape(), (_sp, _tp))
@@ -1923,8 +1944,12 @@ def _serve_request(
             extra_specs=mtp_id_segment_specs(
                 GLOBAL_MESH_SHAPE, FORWARD_TOKENS_BUDGET, MTP_LEVELS, SP_AXIS, forward_chunks=FORWARD_CHUNKS
             ),
-            inbound_tail=(idx_tail if recv_indices else ()) + (handoff_tail if recv_handoff else ()),
-            outbound_tail=(idx_tail if send_indices else ()) + (handoff_tail if send_handoff else ()),
+            inbound_tail=(dflash_tail if dflash_separate else ())
+            + (idx_tail if recv_indices else ())
+            + (handoff_tail if recv_handoff else ()),
+            outbound_tail=(dflash_tail if dflash_separate else ())
+            + (idx_tail if send_indices else ())
+            + (handoff_tail if send_handoff else ()),
         )
         ttnn.distributed_context_barrier()
 
@@ -2109,9 +2134,9 @@ def _serve_request(
     _claim_overhang = getattr(runtime, "claim_persistent_overhang", None) if traced and NUM_MTP_TOKENS else None
     tokens = _claim_input() if _claim_input is not None else None
     sockets = SocketBuffers(
-        # Keyed on the runtime having the claim protocol, not on what it claimed: the DFlash non-first
-        # rank claims no input and still replays, and a claiming runtime never frees the metadata
-        # message, so a drain-allocated one would outlive the capture and be live across the replay.
+        # Keyed on the runtime having the claim protocol, not on what it claimed: a claiming runtime
+        # never frees the metadata message, so a drain-allocated one would outlive the capture and be
+        # live across the replay.
         metadata=(
             _make_socket_metadata_buffer(
                 mesh_device, H2D_METADATA_SIZE_BYTES if is_first_rank else D2D_METADATA_SIZE_BYTES
@@ -2222,6 +2247,7 @@ def _serve_request(
             recv_indices=recv_indices,
             send_indices=send_indices,
             recv_handoff=recv_handoff,
+            recv_dflash_partial=dflash_separate and not is_first_rank,
             hang_detector=hang_detector,
         )
         if output_check.enabled() and runtime.config.is_last_rank:

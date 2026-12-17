@@ -20,7 +20,6 @@ from ttml.modules import AbstractModuleBase, ColumnParallelLinear, LinearLayer, 
 from ttml.modules.linear import replicate_for_tp
 
 from .transformer import RMSNormLayer
-from .autograd_ops import autograd_split
 
 
 class MultiHeadLatentAttention(AbstractModuleBase):
@@ -137,7 +136,7 @@ class MultiHeadLatentAttention(AbstractModuleBase):
 
         # ── KV path ──
         kv_full = self.wkv_a(x)  # [B, 1, S, kv_lora_rank + qk_rope]
-        kv, k_pe = autograd_split(kv_full, [self.kv_lora_rank, qk_rope], dim=3)
+        kv, k_pe = ttml.ops.reshape.split(kv_full, [self.kv_lora_rank, qk_rope], 3)
 
         # RoPE on k_pe (shared across heads, shape [B, 1, S, qk_rope])
         k_pe = ttml.ops.rope.rope(k_pe, self.rope_params)

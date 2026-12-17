@@ -215,6 +215,8 @@ LORA_STRENGTH_ENV = "MINIMAX_H3_LORA_STRENGTH"
 VIDEO_SHIFT_ENV = "MINIMAX_H3_VIDEO_SHIFT"
 AUDIO_SHIFT_ENV = "MINIMAX_H3_AUDIO_SHIFT"
 VSA_SPARSITY_ENV = "MINIMAX_H3_VSA_SPARSITY"
+VSA_TILE_SIZE_ENV = "MINIMAX_H3_VSA_TILE_SIZE"
+VSA_REF_KEEP_RATE_ENV = "MINIMAX_H3_VSA_REF_KEEP_RATE"
 
 
 @dataclass(frozen=True)
@@ -262,13 +264,22 @@ def resolve_adapter_settings(
     )
 
 
-def resolve_vsa_config(trained_sparsity: float) -> MiniMaxH3VSAConfig | None:
-    """Video sparse attention at the sparsity a student was trained at, unless `MINIMAX_H3_VSA_SPARSITY` sets
-    another; 0 runs dense attention (None)."""
+def resolve_vsa_config(
+    trained_sparsity: float, trained_tile_size: int = 64, trained_ref_keep_rate: float | None = None
+) -> MiniMaxH3VSAConfig | None:
+    """Video sparse attention as a student was trained, unless `MINIMAX_H3_VSA_SPARSITY`,
+    `MINIMAX_H3_VSA_TILE_SIZE` or `MINIMAX_H3_VSA_REF_KEEP_RATE` set another value.
+
+    Sparsity 0 runs dense attention (None); keep rate 0 or empty keeps reference videos dense.
+    """
     raw = os.environ.get(VSA_SPARSITY_ENV)
     sparsity = trained_sparsity if raw is None else float(raw)
     if not sparsity:
         return None
     from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig
 
-    return MiniMaxH3VSAConfig(sparsity=sparsity)
+    raw = os.environ.get(VSA_TILE_SIZE_ENV)
+    tile_size = trained_tile_size if raw is None else int(raw)
+    raw = os.environ.get(VSA_REF_KEEP_RATE_ENV)
+    ref_keep_rate = trained_ref_keep_rate if raw is None else (float(raw) if raw.strip() else None)
+    return MiniMaxH3VSAConfig(sparsity=sparsity, tile_size=tile_size, ref_keep_rate=ref_keep_rate or None)

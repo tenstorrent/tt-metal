@@ -117,13 +117,15 @@ def _spec_sampling(model, knobs):
 # trace region (ttnn's DEFAULT_TRACE_REGION_SIZE is 0). 1 GiB is ample for every checkpoint,
 # including the 40-layer 35B-A3B MoE (~535 MiB captured prefill+decode trace).
 _TP_TRACE_REGION_SIZE = 1024 * 1024 * 1024
+# ring for a Galaxy column (TP ring all-gather needs the wrap link)
+_FABRIC = (
+    ttnn.FabricConfig.FABRIC_1D_RING if os.environ.get("QWEN36_FABRIC_RING") == "1" else ttnn.FabricConfig.FABRIC_1D
+)
 DEVICE_PARAMS = [
     {
         "l1_small_size": 24576,
         "num_command_queues": 2,
-        **(
-            {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": _TP_TRACE_REGION_SIZE} if _MULTI else {}
-        ),
+        **({"fabric_config": _FABRIC, "trace_region_size": _TP_TRACE_REGION_SIZE} if _MULTI else {}),
     }
 ]
 

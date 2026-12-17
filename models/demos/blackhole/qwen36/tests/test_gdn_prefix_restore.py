@@ -5,7 +5,7 @@ decode block crossings, with the GDN state in vLLM KV cache blocks (tt/gdn_block
 
 The adapter is driven as vllm-tt-plugin drives it, with the block ids that vLLM would hand out chosen by the test, on a
 truncated model: 8 layers, attention at 3 and 7, so 2 layer slots and 3 GDN groups of 2 layers. Every restored state is
-compared with a cold prefill of the same tokens. ``kv_bf8`` runs bfloat8_b K and V (QWEN_SDPA_BF8=1): at TP=8 the
+compared with a cold prefill of the same tokens. ``kv_bf8`` runs bfloat8_b K and V (QWEN_SDPA_BF8=1, the default; the bf16 case sets QWEN_SDPA_BF8=0): at TP=8 the
 blocks then hold 1024 tokens and even and odd blocks start their float32 state pages at different offsets, so the
 tests place start, checkpoint and destination blocks on both parities.
 
@@ -40,7 +40,7 @@ def kv_bf8(request, monkeypatch):
     if request.param:
         monkeypatch.setenv("QWEN_SDPA_BF8", "1")
     else:
-        monkeypatch.delenv("QWEN_SDPA_BF8", raising=False)
+        monkeypatch.setenv("QWEN_SDPA_BF8", "0")
     return request.param
 
 
