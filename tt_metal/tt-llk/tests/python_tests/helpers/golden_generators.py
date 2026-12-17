@@ -4415,7 +4415,17 @@ class EltwiseBinaryGolden(FidelityMasking):
         # Compute in float32 to match the SFPU divide path, with the final cast modelling the
         # rounding on store to Dest. IEEE 754 division already produces the special-case
         # results the SFPU helper branches on (0/0 -> NaN, x/0 -> +/-inf, x/x -> 1.0).
-        return (t1.to(torch.float32) / t2.to(torch.float32)).to(t1.dtype)
+        # The SFPU divides through a multiply that reads a subnormal as zero, so flush
+        # subnormal operands to a signed zero: a subnormal over a zero divisor gives NaN.
+        tiny = torch.finfo(torch.float32).tiny
+
+        def flush(t):
+            f = t.to(torch.float32)
+            return torch.where(
+                f.abs() < tiny, torch.copysign(torch.zeros_like(f), f), f
+            )
+
+        return (flush(t1) / flush(t2)).to(t1.dtype)
 
     def _gt_int(self, t1, t2):
         return (t1 > t2).to(torch.int32)
@@ -6704,3 +6714,59 @@ class RopeGolden:
                     sin * x_even + cos * x_odd
                 )
         return golden
+
+
+@register_golden
+class SfpuBcastColGolden:
+    """Golden for the Quasar SFPU column-broadcast and fused-normalisation kernels of
+    ``ckernel_sfpu_binary_bcast.h``, in row-major tile space.
+
+    *dest* is the four 32x32 tiles staged into Dest 0..3, in the slot order
+    ``sources/quasar/sfpu_binary_bcast_quasar_test.cpp`` lists for *kernel*; the return value
+    is those four tiles after the kernel runs, so the caller can check the one it packed and
+    confirm the rest are untouched. Only column 0 of a column-vector tile is read (element
+    [0, 0] for ``normalize_scalar``), and the broadcast masks the other columns bitwise, so a
+    nonfinite value outside the read column cannot reach the result.
+
+    Every kernel keeps its intermediates in FP32 LREGs and rounds only on the store, so this
+    reference computes in fp32 and casts once.
+    """
+
+    _BINOPS: ClassVar[dict] = {"add": torch.add, "sub": torch.sub, "mul": torch.mul}
+
+    def __call__(
+        self,
+        kernel: str,
+        dest,
+        data_format: DataFormat,
+        *,
+        binop: Optional[str] = None,
+        data_band: int = 0,
+        bcast_band: int = 0,
+    ):
+        tiles = [tile.to(torch.float32).reshape(32, 32) for tile in dest]
+        out = [tile.clone() for tile in tiles]
+
+        if kernel in ("col_full", "col_rows_0_15", "col_band"):
+            op = self._BINOPS[binop]
+            if kernel == "col_band":
+                data_rows = slice(4 * data_band, 4 * data_band + 4)
+                bcast_rows = slice(4 * bcast_band, 4 * bcast_band + 4)
+            else:
+                rows = 16 if kernel == "col_rows_0_15" else 32
+                data_rows = bcast_rows = slice(0, rows)
+            out[0][data_rows] = op(tiles[0][data_rows], tiles[1][bcast_rows, 0:1])
+        elif kernel == "normalize_col":
+            out[0] = (tiles[0] - tiles[1][:, 0:1]) * tiles[2][:, 0:1]
+        elif kernel == "normalize_col_two_tiles":
+            mean, inv_std = tiles[2][:, 0:1], tiles[3][:, 0:1]
+            out[0] = (tiles[0] - mean) * inv_std
+            out[1] = (tiles[1] - mean) * inv_std
+        elif kernel == "residual_normalize_col":
+            out[0] = (tiles[0] + tiles[1] - tiles[2][:, 0:1]) * tiles[3][:, 0:1]
+        elif kernel == "normalize_scalar":
+            out[0] = (tiles[0] - tiles[1][0, 0]) * tiles[2][0, 0]
+        else:
+            raise ValueError(f"Unsupported SFPU bcast kernel: {kernel}")
+
+        return [tile.to(format_dict[data_format]) for tile in out]

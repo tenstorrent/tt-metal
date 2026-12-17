@@ -8,6 +8,7 @@ import struct
 from abc import ABC, abstractmethod
 from ctypes import c_uint32
 from dataclasses import dataclass, field
+from enum import IntEnum
 from typing import ClassVar
 
 from .chip_architecture import ChipArchitecture, get_chip_architecture, quasar_variant
@@ -33,6 +34,7 @@ from .llk_params import (
     MathFidelity,
     MathOperation,
     NarrowTile,
+    PackBlockMethod,
     PackerReluType,
     PackL1AccDst,
     PackReconfig,
@@ -136,12 +138,22 @@ class MATMUL_ROW_MOP(TemplateParameter):
 
 @dataclass
 class CONFIGURE_REMAP(TemplateParameter):
-    """Blackhole fast untilize: False selects the skip-remap math init (Dest remap already configured)."""
+    """Blackhole fast untilize / fast tilize: False selects the skip-remap math init (Dest remap already configured)."""
 
     configure_remap: bool = True
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool CONFIGURE_REMAP = {str(self.configure_remap).lower()};"
+
+
+@dataclass
+class REINIT_PER_ROW(TemplateParameter):
+    """Fast tilize: run init, one tile row and uninit inside TILE_LOOP for every row, as pool2d does."""
+
+    reinit_per_row: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_ROW = {str(self.reinit_per_row).lower()};"
 
 
 @dataclass
@@ -211,6 +223,47 @@ class SFPU_BCAST_DIM(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr auto BCAST_DIM = ckernel::BroadcastType::{self.sfpu_bcast_dim.value};"
+
+
+class BcastKernel(IntEnum):
+    """The entry points of ``ckernel_sfpu_binary_bcast.h``, in the order of the
+    ``BCAST_KERNEL_*`` constants in ``quasar/sfpu_binary_bcast_quasar_test.cpp``.
+
+    One source of truth for the Python side: :class:`SFPU_BCAST_KERNEL` and the test's
+    ``KERNELS`` table both name members here instead of repeating the bare index. Keep the
+    values in step with that C++ list; its ``static_assert`` only checks the upper bound, so a
+    wrong index runs a different kernel without failing.
+    """
+
+    COL_FULL = 0
+    COL_ROWS_0_15 = 1
+    COL_BAND = 2
+    NORMALIZE_COL = 3
+    NORMALIZE_COL_TWO_TILES = 4
+    RESIDUAL_NORMALIZE_COL = 5
+    NORMALIZE_SCALAR = 6
+
+
+@dataclass
+class SFPU_BCAST_KERNEL(TemplateParameter):
+    """Which entry point of ``ckernel_sfpu_binary_bcast.h`` the Quasar
+    ``sfpu_binary_bcast_quasar_test.cpp`` kernel calls, and the band indices the 4-row
+    column-broadcast form takes. ``kernel`` is a :class:`BcastKernel`; the binop comes from :class:`MATH_OP` as ``SFPU_BINARY_OPERATION``.
+    """
+
+    kernel: BcastKernel = BcastKernel.COL_FULL
+    data_band: int = 0
+    bcast_band: int = 0
+
+    def convert_to_cpp(self) -> str:
+        # int() not the member: an IntEnum renders as its name, not its value, before Python 3.11.
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t SFPU_BCAST_KERNEL = {int(self.kernel)};",
+                f"constexpr std::uint32_t SFPU_BCAST_DATA_BAND = {self.data_band};",
+                f"constexpr std::uint32_t SFPU_BCAST_BCAST_BAND = {self.bcast_band};",
+            ]
+        )
 
 
 @dataclass
@@ -2614,6 +2667,30 @@ class PACK_RECONFIG(TemplateParameter):
             f"enum class PackReconfig {{ {members} }};\n"
             f"constexpr PackReconfig PACK_RECONFIG = PackReconfig::{self.pack_reconfig.name};"
         )
+
+
+@dataclass
+class PACK_BLOCK_METHOD(TemplateParameter):
+    """Tiny-tile block pack: one _llk_pack_block_contiguous_ call or the per-tile _llk_pack_ baseline."""
+
+    pack_block_method: PackBlockMethod = PackBlockMethod.BlockContiguous
+
+    def convert_to_cpp(self) -> str:
+        members = ", ".join(member.name for member in PackBlockMethod)
+        return (
+            f"enum class PackBlockMethod {{ {members} }};\n"
+            f"constexpr PackBlockMethod PACK_BLOCK_METHOD = PackBlockMethod::{self.pack_block_method.name};"
+        )
+
+
+@dataclass
+class BFP_OUTPUT(TemplateParameter):
+    """The pack output is a block floating point format: picks the BFP path of the block-contiguous pack at compile time, as metal does."""
+
+    bfp_output: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool BFP_OUTPUT = {str(self.bfp_output).lower()};"
 
 
 @dataclass

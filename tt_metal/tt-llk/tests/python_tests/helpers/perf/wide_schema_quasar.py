@@ -68,6 +68,7 @@ DB_SCHEMA = [
     Column("acc_to_dest", "bool", True, "configuration"),
     Column("alpha_bits", "int64", True, "configuration"),
     Column("approx_mode", "string", True, "configuration"),
+    Column("bcast_reinit_per_block", "bool", True, "configuration"),
     Column("beta_bits", "int64", True, "configuration"),
     Column("binop_mathop", "string", True, "configuration"),
     Column("blaze_compat", "bool", True, "configuration"),

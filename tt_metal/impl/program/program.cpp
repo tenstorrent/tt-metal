@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "impl/emulation/emule_hooks.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
 #include "impl/buffers/buffer_impl.hpp"
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
@@ -248,6 +249,28 @@ void validate_kernel_placement(bool force_slow_dispatch, std::shared_ptr<Kernel>
     }
 };
 
+// Blackhole and Quasar: Fp8_e4m3 / Lf8 dataformats require fp32_dest_acc_en=true in the associated
+// compute kernel. This is due to FP8/LF8 being considered "A" exp width formats, instead of "B" exp
+// width formats that are supported mostly in tt-metal. This conservative check fires whenever a
+// compute kernel shares a core with any FP8 CB — the old Program API has no way to know which CB
+// a given kernel actually reads, so we err on the side of catching the misconfiguration.
+void check_fp8_dest_acc(const Kernel& kernel, const JitBuildOptions& build_options) {
+    if ((build_options.build_env.get_arch() == tt::ARCH::BLACKHOLE ||
+         build_options.build_env.get_arch() == tt::ARCH::QUASAR) &&
+        kernel.get_kernel_processor_class() == HalProcessorClassType::COMPUTE &&
+        std::any_of(
+            build_options.hlk_desc.buf_dataformat_arr.begin(),
+            build_options.hlk_desc.buf_dataformat_arr.end(),
+            tt::is_fp8_format)) {
+        TT_FATAL(
+            build_options.fp32_dest_acc_en,
+            "Fp8_e4m3 / Lf8 require fp32_dest_acc_en=true in ComputeConfig. The DEST "
+            "register must be in 32-bit (family-agnostic) mode when any CB on the same core uses "
+            "an 8-bit float format. Kernel: {}",
+            kernel.name());
+    }
+}
+
 }  // namespace
 
 namespace tt::tt_metal {
@@ -346,6 +369,7 @@ KernelCompileDescriptor build_kernel_descriptor(
             device->build_id(), core_type, proc_class, kernel->get_kernel_processor_type(i));
         desc.request.targets.push_back(bs.export_target_recipe(kernel.get()));
         desc.expected_elf_paths.push_back(bs.get_target_out_path(kernel->get_full_kernel_name()));
+        desc.expected_elf_is_xip.push_back(bs.is_xip());
     }
 
     // Preprocess-and-ship (TT_METAL_JIT_PREPROCESS=1): run each source through the preprocessor (-E)
@@ -1011,6 +1035,36 @@ std::vector<std::string> ProgramImpl::get_registered_global_semaphore_parameter_
     if (metal2_registry_) {
         names.reserve(metal2_registry_->global_semaphore_parameters.size());
         for (const auto& [name, device] : metal2_registry_->global_semaphore_parameters) {
+            names.push_back(name);
+        }
+    }
+    return names;
+}
+
+void ProgramImpl::register_mesh_socket_parameter(
+    const std::string& name, const distributed::MeshDevice& device, const distributed::MeshCoordinateRange& devices) {
+    if (!metal2_registry_) {
+        metal2_registry_ = Metal2NameRegistry{};
+    }
+    const auto [it, inserted] = metal2_registry_->mesh_socket_parameters.try_emplace(
+        name, RegisteredMeshSocketParameter{.device = &device, .devices = devices});
+    TT_FATAL(inserted, "Duplicate MeshSocket parameter name: {}", name);
+}
+
+const ProgramImpl::RegisteredMeshSocketParameter* ProgramImpl::get_mesh_socket_parameter(
+    const std::string& name) const {
+    if (!metal2_registry_) {
+        return nullptr;
+    }
+    auto it = metal2_registry_->mesh_socket_parameters.find(name);
+    return it == metal2_registry_->mesh_socket_parameters.end() ? nullptr : &it->second;
+}
+
+std::vector<std::string> ProgramImpl::get_registered_mesh_socket_parameter_names() const {
+    std::vector<std::string> names;
+    if (metal2_registry_) {
+        names.reserve(metal2_registry_->mesh_socket_parameters.size());
+        for (const auto& [name, parameter] : metal2_registry_->mesh_socket_parameters) {
             names.push_back(name);
         }
     }
@@ -2176,6 +2230,13 @@ detail::ProgramImpl::PrefetcherPipeBindingKey detail::ProgramImpl::prefetcher_pi
         .num_credit_lanes = prefetcher_pipe.num_credit_lanes()};
 }
 
+bool detail::ProgramImpl::PrefetcherPipeBindingKey::same_geometry(const PrefetcherPipeBindingKey& other) const {
+    PrefetcherPipeBindingKey relocated = other;
+    relocated.config_address = config_address;
+    relocated.buffer_address = buffer_address;
+    return *this == relocated;
+}
+
 bool detail::ProgramImpl::PrefetcherPipeParameterBinding::accepts(const experimental::PrefetcherPipeImpl& pipe) const {
     return !is_bound() || bound_pipe_identity == pipe.identity() || bound_pipe_key == prefetcher_pipe_binding_key(pipe);
 }
@@ -3058,8 +3119,8 @@ void detail::ProgramImpl::set_cb_data_fmt_and_tile(
 }
 
 void detail::ProgramImpl::populate_dispatch_data(IDevice* device) {
-    // Mock/emulated devices don't dispatch to hardware, skip dispatch data population
-    if (tt::tt_metal::MetalContext::instance(extract_context_id(device)).get_cluster().is_mock_or_emulated()) {
+    // Devices without dispatch firmware take no dispatch commands
+    if (!tt::tt_metal::MetalContext::instance(extract_context_id(device)).get_cluster().runs_dispatch_firmware()) {
         return;
     }
 
@@ -3506,10 +3567,29 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
 
     Inspector::program_compile_started(this, device, build_env.build_key());
 
-    // Emule never links a real RISC-V kernel binary -- DispatchCompiledProgramToDevice already skips
-    // this function for Emule, JIT-compiling to x86 in execute_program_emulated instead. Eager callers
-    // (the Metal 2.0 Program/MeshWorkload constructors) reach compile() directly, so skip here too.
+    auto validate_kernel_placements = [&]() {
+        for (const auto& kernels : kernels_) {
+            for (const auto& [id, kernel] : kernels) {
+                validate_kernel_placement(force_slow_dispatch, kernel, device->build_id());
+            }
+        }
+    };
+
+    // An emulated device builds its kernels for the host (tt-emule's JIT), not as RISC-V binaries. It runs the
+    // placement and FP8 checks of the silicon path below, so a program silicon rejects is rejected here too.
     if (cluster.get_target_device_type() == tt::TargetDevice::Emule) {
+        validate_kernel_placements();
+        for (const auto& kernels : kernels_) {
+            for (const auto& [id, kernel] : kernels) {
+                JitBuildOptions build_options(build_env.build_env);
+                kernel->set_build_options(build_options);
+                this->set_cb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+                this->set_dfb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+                check_fp8_dest_acc(*kernel, build_options);
+            }
+        }
+        Program program(shared_from_this());
+        emule::compile_program(device, program, build_env);
         compiled_.insert(build_env.build_key());
         Inspector::program_compile_finished(this, device, build_env.build_key());
         return;
@@ -3533,25 +3613,7 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         this->set_cb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
         this->set_dfb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
 
-        // Blackhole and Quasar: Fp8_e4m3 / Lf8 dataformats require fp32_dest_acc_en=true in the associated
-        // compute kernel. This is due to FP8/LF8 being considered "A" exp width formats, instead of "B" exp
-        // width formats that are supported mostly in tt-metal. This conservative check fires whenever a
-        // compute kernel shares a core with any FP8 CB — the old Program API has no way to know which CB
-        // a given kernel actually reads, so we err on the side of catching the misconfiguration.
-        if ((build_options.build_env.get_arch() == tt::ARCH::BLACKHOLE ||
-             build_options.build_env.get_arch() == tt::ARCH::QUASAR) &&
-            kernel->get_kernel_processor_class() == HalProcessorClassType::COMPUTE &&
-            std::any_of(
-                build_options.hlk_desc.buf_dataformat_arr.begin(),
-                build_options.hlk_desc.buf_dataformat_arr.end(),
-                is_fp8_format)) {
-            TT_FATAL(
-                build_options.fp32_dest_acc_en,
-                "Fp8_e4m3 / Lf8 require fp32_dest_acc_en=true in ComputeConfig. The DEST "
-                "register must be in 32-bit (family-agnostic) mode when any CB on the same core uses "
-                "an 8-bit float format. Kernel: {}",
-                kernel->name());
-        }
+        check_fp8_dest_acc(*kernel, build_options);
 
         auto kernel_hash = detail::KernelCompileHash(kernel, build_options, build_env.build_key());
 
@@ -3572,11 +3634,7 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
 
     // Validate every kernel before starting any build: a throw after a local task launches would unwind
     // locals it still references, and a throw after a remote submit would leave its dedup entry pending.
-    for (const auto& kernels : kernels_) {
-        for (const auto& [id, kernel] : kernels) {
-            validate_kernel_placement(force_slow_dispatch, kernel, device->build_id());
-        }
-    }
+    validate_kernel_placements();
 
     if (remote_enabled) {
         // Remote path: prep and submit are sequential.  Parallelism is on compilation which happens on the remote
@@ -3872,11 +3930,6 @@ uint32_t kernel_text_footprint(const KernelGroup& kernel_group, const ProgramCon
 
 bool detail::ProgramImpl::is_finalized() const { return this->finalized_; }
 void detail::ProgramImpl::set_finalized() { this->finalized_ = true; }
-
-void detail::ProgramImpl::set_program_binary_status(ChipId device_id, ProgramBinaryStatus status) {
-    Inspector::program_set_binary_status(this, device_id, status);
-    this->binaries_on_device_[device_id] = status;
-}
 
 const ProgramTransferInfo& detail::ProgramImpl::get_program_transfer_info() const noexcept {
     return program_transfer_info;

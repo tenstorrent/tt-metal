@@ -200,16 +200,13 @@ inline uint32_t block_rows(uint32_t rows, uint32_t Rp, uint32_t b) {
 // A port descriptor's byte count that ends a row block (bytes == 0 ends the call).
 constexpr uint32_t kBlockEnd = 0xFFFFFFFFu;
 
-// Multicast rounds. "kw": per row block the nkb wk K-blocks, then the nkb weights_proj K-blocks; rope_hadamard: the
-// rotation and trans_matrix right after block 0's. "qr": per row block the nkb qr K-blocks, then its ncs cos / sin
-// chunks (rope_hadamard), with the rotation and trans_matrix right after block 0's qr K-blocks. With one row block
-// both are the single-pass order.
-constexpr uint32_t kw_block_base(uint32_t b, uint32_t nkb, bool rope) {
-    return (b * 2 * nkb) + (rope && b > 0 ? 2 : 0);
+// Each KW block sends wk then weights_proj. After the first block, multicast the rotation once
+// for rotated keys and the transform once for RoPE. All later blocks skip those constant rounds.
+constexpr uint32_t kw_block_base(uint32_t b, uint32_t nkb, uint32_t const_rounds) {
+    return (b * 2 * nkb) + (b > 0 ? const_rounds : 0);
 }
-constexpr uint32_t kw_rounds(uint32_t row_blocks, uint32_t nkb, bool rope) {
-    return (row_blocks * 2 * nkb) + (rope ? 2 : 0);
-}
+
+// QR sends each block's qr and cos/sin chunks, with rotation and transform after the first qr.
 constexpr uint32_t qr_block_base(uint32_t b, uint32_t nkb, uint32_t ncs, bool rope) {
     return (b * (nkb + ncs)) + (rope && b > 0 ? 2 : 0);
 }
