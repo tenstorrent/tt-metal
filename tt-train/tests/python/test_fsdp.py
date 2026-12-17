@@ -43,6 +43,8 @@ import ttnn
 import ttml
 from ttml.modules import AbstractModuleBase, LinearLayer, ModuleList
 
+from tensor_helpers import relative_l2
+
 
 pytestmark = pytest.mark.requires_device
 
@@ -655,6 +657,293 @@ def test_a_managed_parameter_without_a_gradient_is_resharded(fsdp_mesh, optimize
     assert tuple(b_weight.get_grad().shape) == b_shard_shape
     optimizer.step()
     assert value_shapes() == shard_shapes
+
+
+# ---------------------------------------------------------------------------
+# fused_linear: linear layers gather their sharded weight inside the forward matmul
+# ---------------------------------------------------------------------------
+
+
+class _DirectWeightReader(AbstractModuleBase):
+    """Reads a linear layer's weight itself instead of calling the layer, the way a fused MLP op does."""
+
+    def __init__(self, in_features: int, out_features: int) -> None:
+        super().__init__()
+        self.fc = LinearLayer(in_features, out_features, has_bias=False)
+
+    def forward(self, x):
+        return ttml.ops.linear.linear(x, self.fc.weight.tensor, None)
+
+
+class _LayerThenDirectWeightReader(AbstractModuleBase):
+    """A layer called the normal way, then a direct read: the first weight's gradient depends on the weight the
+    reader's backward sees."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.first = LinearLayer(64, 64, has_bias=False)
+        self.reader = _DirectWeightReader(64, 128)
+
+    def forward(self, x):
+        return self.reader(self.first(x))
+
+
+class TestFSDPFusedLinear:
+    """``fully_shard(fused_linear=True)`` against the same model with the weights gathered before the forward.
+
+    The fused forward runs another matmul kernel than ``ttnn.linear``, so outputs and gradients are compared
+    by relative L2 instead of bit for bit.
+    """
+
+    TOLERANCE = 1e-2
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, fsdp_mesh):
+        self.mesh = fsdp_mesh
+        ttml.autograd.AutoContext.get_instance().set_seed(0)
+        np.random.seed(0)
+
+    @staticmethod
+    def _make_input(features: int, *, seed: int) -> np.ndarray:
+        rng = np.random.default_rng(seed)
+        return rng.standard_normal((2, 1, 32, features)).astype(np.float32) * 0.1
+
+    def _forward(self, model, input_np: np.ndarray):
+        x = ttml.autograd.Tensor.from_numpy(input_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, _replicated_mapper())
+        return model(x)
+
+    def test_off_by_default(self):
+        block = _build_block_with_known_weights(64, 128, 64)
+        ttml.fsdp.fully_shard(block)
+        assert ttml.fsdp.fused_linear_parameters(block) == []
+
+    def test_marks_the_linear_weights(self):
+        block = _build_block_with_known_weights(64, 128, 64)
+        ttml.fsdp.fully_shard(block, fused_linear=True)
+        assert ttml.fsdp.fused_linear_parameters(block) == ["fc1.weight", "fc2.weight"]
+
+    def test_marks_weights_sharded_along_their_input_features(self):
+        # fc1.weight is [48, 64]: 24 rows per device are not whole tiles, so it is sharded along its columns and
+        # gathered along those. fc2.weight is [64, 48]: 32 rows per device.
+        block = _build_block_with_known_weights(64, 48, 64)
+        ttml.fsdp.fully_shard(block, fused_linear=True)
+        assert block.fc1.weight._fsdp_shard_dim == 3
+        assert block.fc1.weight._fsdp_fused_dim == -1
+        assert block.fc2.weight._fsdp_shard_dim == 2
+        assert block.fc2.weight._fsdp_fused_dim == -2
+        assert ttml.fsdp.fused_linear_parameters(block) == ["fc1.weight", "fc2.weight"]
+
+    def test_skips_tied_weights(self):
+        model = _TiedPair(64)
+        ttml.fsdp.fully_shard(model, fused_linear=True)
+        assert ttml.fsdp.fused_linear_parameters(model) == []
+
+    def test_nested_wrappers_report_their_own_weights(self):
+        model = _TinyModel(64, 128, 64, num_blocks=2)
+        for block in model.blocks:
+            ttml.fsdp.fully_shard(block, fused_linear=True)
+        ttml.fsdp.fully_shard(model, fused_linear=True)
+        assert ttml.fsdp.fused_linear_parameters(model) == [
+            "blocks.0.fc1.weight",
+            "blocks.0.fc2.weight",
+            "blocks.1.fc1.weight",
+            "blocks.1.fc2.weight",
+            "head.weight",
+        ]
+
+    @pytest.mark.parametrize("hidden", [128, 48], ids=["output_features", "input_and_output_features"])
+    def test_forward_matches_gathered_forward(self, hidden):
+        input_np = self._make_input(64, seed=0)
+
+        gathered_model = _build_block_with_known_weights(64, hidden, 64, seed=42)
+        gathered_model.eval()
+        ttml.fsdp.fully_shard(gathered_model)
+        expected = _read_replicated_to_numpy(self._forward(gathered_model, input_np), self.mesh)
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+
+        fused_model = _build_block_with_known_weights(64, hidden, 64, seed=42)
+        fused_model.eval()
+        ttml.fsdp.fully_shard(fused_model, fused_linear=True)
+        actual = _read_replicated_to_numpy(self._forward(fused_model, input_np), self.mesh)
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+
+        assert actual.shape == expected.shape
+        assert relative_l2(actual, expected) < self.TOLERANCE
+
+    def test_forward_leaves_the_fused_weights_sharded(self, monkeypatch):
+        """Only the two biases are all-gathered; both weights go through ``sharded_weight_linear`` as shards."""
+        hidden = 128
+        axis_size = self.mesh.axis_size("fsdp")
+        block = _build_block_with_known_weights(64, hidden, 64, seed=42)
+        block.eval()
+        ttml.fsdp.fully_shard(block, fused_linear=True)
+
+        gathers = []
+        real_all_gather = ttml.core.distributed.all_gather
+        monkeypatch.setattr(
+            ttml.core.distributed, "all_gather", lambda *args: gathers.append(args) or real_all_gather(*args)
+        )
+        fused_weight_rows = []
+        real_sharded_weight_linear = ttml.ops.linear.sharded_weight_linear
+
+        def counting_sharded_weight_linear(x, weight, bias, cluster_axis, dim):
+            fused_weight_rows.append(weight.shape()[2])
+            return real_sharded_weight_linear(x, weight, bias, cluster_axis, dim)
+
+        monkeypatch.setattr(ttml.ops.linear, "sharded_weight_linear", counting_sharded_weight_linear)
+
+        self._forward(block, self._make_input(64, seed=0))
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+
+        assert len(gathers) == 2
+        assert fused_weight_rows == [hidden // axis_size, 64 // axis_size]
+        assert block.fc1.weight.peek_tensor().shape()[2] == hidden // axis_size
+
+    def test_backward_matches_gathered_backward(self):
+        input_np = self._make_input(64, seed=1)
+
+        def grads(fused_linear: bool) -> Dict[str, np.ndarray]:
+            model = _build_block_with_known_weights(64, 128, 64, seed=42)
+            model.train()
+            ttml.fsdp.fully_shard(model, fused_linear=fused_linear)
+            ttml.ops.unary.mean(self._forward(model, input_np)).backward(False)
+            out = {}
+            for name, t in model.named_parameters():
+                assert t.is_grad_initialized(), name
+                out[name] = _read_fsdp_sharded_to_numpy(t.get_grad_tensor(), self.mesh, int(t._fsdp_shard_dim))
+            ttml.autograd.AutoContext.get_instance().reset_graph()
+            return out
+
+        expected = grads(fused_linear=False)
+        actual = grads(fused_linear=True)
+        assert set(actual) == set(expected)
+        for name in expected:
+            assert actual[name].shape == expected[name].shape, name
+            assert relative_l2(actual[name], expected[name]) < self.TOLERANCE, name
+
+    def test_backward_leaves_the_fused_weights_sharded(self, monkeypatch):
+        """The backward all-gathers the two biases again and neither weight."""
+        model = _build_block_with_known_weights(64, 128, 64, seed=42)
+        model.train()
+        ttml.fsdp.fully_shard(model, fused_linear=True)
+        loss = ttml.ops.unary.mean(self._forward(model, self._make_input(64, seed=1)))
+
+        gathered_rows = []
+        real_all_gather = ttml.core.distributed.all_gather
+
+        def counting_all_gather(tensor, *args):
+            gathered_rows.append(tensor.shape[2])
+            return real_all_gather(tensor, *args)
+
+        monkeypatch.setattr(ttml.core.distributed, "all_gather", counting_all_gather)
+        loss.backward(False)
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+
+        assert gathered_rows == [1, 1]
+
+    def test_two_backwards_accumulate_like_the_gathered_ones(self):
+        inputs = [self._make_input(64, seed=1), self._make_input(64, seed=2)]
+
+        def grads(fused_linear: bool) -> Dict[str, np.ndarray]:
+            model = _build_block_with_known_weights(64, 128, 64, seed=42)
+            model.train()
+            ttml.fsdp.fully_shard(model, fused_linear=fused_linear)
+            for input_np in inputs:
+                ttml.ops.unary.mean(self._forward(model, input_np)).backward(False)
+                ttml.autograd.AutoContext.get_instance().reset_graph()
+            out = {}
+            for name, t in model.named_parameters():
+                assert t.is_grad_initialized(), name
+                out[name] = _read_fsdp_sharded_to_numpy(t.get_grad_tensor(), self.mesh, int(t._fsdp_shard_dim))
+            return out
+
+        expected = grads(fused_linear=False)
+        actual = grads(fused_linear=True)
+        assert set(actual) == set(expected)
+        for name in expected:
+            assert actual[name].shape == expected[name].shape, name
+            assert relative_l2(actual[name], expected[name]) < self.TOLERANCE, name
+
+    def test_weights_are_shards_again_after_backward(self):
+        axis_size = self.mesh.axis_size("fsdp")
+        model = _build_block_with_known_weights(64, 128, 64, seed=42)
+        model.train()
+        ttml.fsdp.fully_shard(model, fused_linear=True)
+        ttml.ops.unary.mean(self._forward(model, self._make_input(64, seed=1))).backward(False)
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+        assert model.fc1.weight.peek_tensor().shape()[2] == 128 // axis_size
+        assert model.fc2.weight.peek_tensor().shape()[2] == 64 // axis_size
+
+    def test_a_direct_read_of_a_fused_weight_gets_the_whole_weight(self):
+        """A module that reads ``layer.weight.tensor`` itself must not see the shard."""
+        input_np = self._make_input(64, seed=0)
+        rng = np.random.default_rng(7)
+        weight_np = rng.standard_normal((1, 1, 128, 64)).astype(np.float32) * 0.1
+
+        reference = _DirectWeightReader(64, 128)
+        _set_param_replicated(reference.fc.weight.tensor, weight_np)
+        reference.eval()
+        expected = _read_replicated_to_numpy(self._forward(reference, input_np), self.mesh)
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+
+        model = _DirectWeightReader(64, 128)
+        _set_param_replicated(model.fc.weight.tensor, weight_np)
+        model.eval()
+        ttml.fsdp.fully_shard(model, fused_linear=True)
+        assert ttml.fsdp.fused_linear_parameters(model) == ["fc.weight"]
+        actual = _read_replicated_to_numpy(self._forward(model, input_np), self.mesh)
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+
+        np.testing.assert_array_equal(actual, expected)
+        # The forward's reshard put the shard back.
+        assert model.fc.weight.peek_tensor().shape()[2] == 128 // self.mesh.axis_size("fsdp")
+
+    def test_backward_through_a_direct_read_runs_on_the_whole_weight(self):
+        input_np = self._make_input(64, seed=1)
+        rng = np.random.default_rng(7)
+        first_np = rng.standard_normal((1, 1, 64, 64)).astype(np.float32) * 0.1
+        read_np = rng.standard_normal((1, 1, 128, 64)).astype(np.float32) * 0.1
+
+        def grads(fused_linear: bool) -> Dict[str, np.ndarray]:
+            model = _LayerThenDirectWeightReader()
+            _set_param_replicated(model.first.weight.tensor, first_np)
+            _set_param_replicated(model.reader.fc.weight.tensor, read_np)
+            model.train()
+            ttml.fsdp.fully_shard(model, fused_linear=fused_linear)
+            ttml.ops.unary.mean(self._forward(model, input_np)).backward(False)
+            out = {}
+            for name, t in model.named_parameters():
+                out[name] = _read_fsdp_sharded_to_numpy(t.get_grad_tensor(), self.mesh, int(t._fsdp_shard_dim))
+            ttml.autograd.AutoContext.get_instance().reset_graph()
+            assert model.reader.fc.weight.peek_tensor().shape()[2] == 128 // self.mesh.axis_size("fsdp")
+            return out
+
+        expected = grads(fused_linear=False)
+        actual = grads(fused_linear=True)
+        assert set(actual) == set(expected) and len(expected) == 2
+        for name in expected:
+            assert relative_l2(actual[name], expected[name]) < self.TOLERANCE, name
+
+    def test_fp32_gradient_reduction_reaches_the_fused_weights(self):
+        input_np = self._make_input(64, seed=1)
+
+        def grads(fused_linear: bool) -> Dict[str, np.ndarray]:
+            model = _build_block_with_known_weights(64, 128, 64, seed=42)
+            model.train()
+            ttml.fsdp.fully_shard(model, fused_linear=fused_linear, reduce_dtype=ttnn.DataType.FLOAT32)
+            ttml.ops.unary.mean(self._forward(model, input_np)).backward(False)
+            out = {}
+            for name, t in model.named_parameters():
+                assert t.get_grad().dtype == ttnn.DataType.FLOAT32, name
+                out[name] = _read_fsdp_sharded_to_numpy(t.get_grad_tensor(), self.mesh, int(t._fsdp_shard_dim))
+            ttml.autograd.AutoContext.get_instance().reset_graph()
+            return out
+
+        expected = grads(fused_linear=False)
+        actual = grads(fused_linear=True)
+        assert set(actual) == set(expected)
+        for name in expected:
+            assert relative_l2(actual[name], expected[name]) < self.TOLERANCE, name
 
 
 if __name__ == "__main__":

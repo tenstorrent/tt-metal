@@ -11,6 +11,7 @@ import numpy as np
 
 import ttml
 import ttnn
+from tensor_helpers import relative_l2
 from ttml.modules import AbstractModuleBase, ColumnParallelLinear, LinearLayer, RowParallelLinear
 
 
@@ -26,6 +27,24 @@ class TPBlock(AbstractModuleBase):
 
     def forward(self, x):
         return self.down(self.up(self.inp(x)))
+
+
+def seeded(seed: int):
+    """An initializer that fills a parameter with seeded data, so two models built with it start equal."""
+
+    def init(shape, mapper=None):
+        data = np.random.default_rng(seed).standard_normal(tuple(shape)).astype(np.float32) * 0.1
+        return ttml.autograd.Tensor.from_numpy(data, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper)
+
+    return init
+
+
+def assert_close_on_every_device(actual: list, expected: list, what: str, tolerance: float) -> None:
+    """Per-device arrays agree in shape and to a relative L2 below ``tolerance``."""
+    assert len(actual) == len(expected), what
+    for device, (a, e) in enumerate(zip(actual, expected)):
+        assert a.shape == e.shape, f"{what}, device {device}"
+        assert relative_l2(a, e) < tolerance, f"{what}, device {device}"
 
 
 def device_slices(value: ttnn.Tensor) -> list:
