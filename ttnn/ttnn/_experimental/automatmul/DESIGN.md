@@ -4419,7 +4419,11 @@ before landing. [M unless marked]
 
 ### 2.19 Switches: two public knobs, experiment hooks in `_debug` (S2, 2026-11-25)
 
-- **Decision:** a deployment sets at most `AMM_CACHE_DIR` and `AMM_DIE_CONTOUR` (§2.10). Every other choice is a
+- **Decision:** a deployment sets at most `AMM_CACHE_DIR` and `AMM_DIE_CONTOUR` (§2.10). (REL 2026-12-18, current
+  state: the user-facing variables are `AMM_CACHE_DIR`, `AMM_DIE_CONTOUR`, `AMM_AICLK_MHZ` (§2.47), `AMM_FALLBACK`
+  (§2.40) and `AMM_KERNEL_DIR`; the experiment switches the C++ op still reads from the environment are `AMM_1D*`,
+  `AMM_2D_FORCE`, `AMM_2D_OUT_LINKS`, `AMM_BATCHED`, `AMM_BL1` and `AMM_GLX_WLAT`, plus `AMM_DEBUG`'s hooks. The
+  "Still environment switches" list below is the 2026-11-25 state: the other names in it are no longer read.) Every other choice is a
   constant or a planner decision. Experiments that force a priced candidate, add profiling or turn a fast path off for
   verification go through `automatmul/_debug.py`: `with _debug.force(ASIDE=1): ...` in one process, or
   `AMM_DEBUG="ASIDE=1,2D_IBW=8"` for a subprocess (read once at import; probes copy this one variable). Hooks: MEMO,
@@ -6057,6 +6061,9 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
 
 ### 2.28 The 1D TDP activity, duty-proportional as 2D's: measured, not landed (ACT, 2026-12-08)
 
+> REL (2026-12-18): landed since by FIT2c (§2.48): the 1D TDP activity at the plan's FPU duty is the default (debug
+> hook `1D_DUTY=0` restores the earlier form). The "not landed" below is this section's state on 2026-12-08.
+
 - **Round 13 (ILCF2): the il price in closed form (default; debug hook `1D_ILCF=0`: the fluid il read and the
   request-level refine as before).** ILNOC1's device A/B (exabox 272080, QB2 p03t06 d0-d3; PCC unchanged): with the
   cross-door banks on NoC1 every measured config is 0.79-0.86 of tt at ibw 1-2 (712-764 vs tt 887-928 us) and 0.94-0.98
@@ -7130,8 +7137,9 @@ row waits for. That is exactly what simulate models (`own_nxt <= t`). When the s
 it drifts ahead until the check fails by a few cycles, which gives §2.36's 1,1,1,0 orbit. The prediction is that the
 orbit is real.
 
-Fix: debug hook `IN0_PFWAIT=1` (define `IN0_PFWAIT`). It is **off by default**: the define is absent and the program is
-today's, bit for bit.
+Fix: debug hook `IN0_PFWAIT=1` (define `IN0_PFWAIT`). It was **off by default** when added (the define absent, the
+program bit for bit the earlier one); **since INT4 it is the default** (end of this section; `_debug.py`), and the hook
+`IN0_PFWAIT=0` restores the earlier kernel for A / B only.
 - The one-instant check stays.
 - If the check fails, the sender keeps polling its own slot inside two waits: block k's read barrier (the
   `noc_async_read_barrier_with_trid` loop, written out with `ncrisc_noc_read_with_transaction_id_flushed`) and the
@@ -7699,7 +7707,7 @@ Branch tcheda/automatmul-use, from the drop-in audit (release_2026-11-27/docs/DR
   ⌈N/32⌉ % 8 paragraph, "Migrating from ttnn.linear" (warm-up, the fallback, numerics, the hang-safety status) and
   "Environment switches" (AMM_2D_FORCE, AMM_BATCHED, AMM_1D_PCN, AMM_GLX_WLAT, AMM_KERNEL_DIR; AMM_2D_OUT_LINKS is read
   once per process and reset_caches() does not re-read it: documented, not changed, since it lives in cost2d.cpp,
-  the prv agent's file). SUPPORT_MATRIX: "Not yet a drop-in" rewritten, the stale paragraphs and rows, Validation
+  the prv agent's file; REL 2026-12-18: cost2d.cpp now re-reads it once per debug generation per thread). SUPPORT_MATRIX: "Not yet a drop-in" rewritten, the stale paragraphs and rows, Validation
   marked as predating the tree. The automatmul_matmul binding docstring (bias, trace, plan cache).
 - **Device results (exabox 285769, qb2-120-p03t06 die 0, tree bb9782cb450, 2026-12-16; reset first, completed, host
   reset on exit).**
@@ -10710,7 +10718,7 @@ open (§4 NWT-3b).
 | IL_DT, IL_T_REF, IL_NPH, DOOR_HOL_N, KRESP_SAMPLES / PASSES, KRESP_F_STEP | numerics | M | | |
 | CH_SHARED_BCLK | 34.8 | F | median of 26 placement-blind configs (w2_rd1d) | removed (FIT2): the piece takes max(bytes at the channel, flits x the doors sharing its busiest response link) (D) |
 | DOOR_REF_BCLK, AXI_BURST | 47, 8192 | D / S | CH_GBPS / 1.35; the GDDR burst | |
-| CH_MED (cost1d) | 34.0-42.05 B/clk by request size | F | MEAS_dm s2 run A medians, placement-blind | removed (FIT2 piece 3): every interleaved / no-geometry read through noc::door_read_cycles at k = 4 (FIT-3's 1D_SDDOOR, now the only form) |
+| CH_MED (cost1d) | 34.0-42.05 B/clk by request size | F | MEAS_dm s2 run A medians, placement-blind | removed by FIT2 piece 3, **restored by FIT2 piece 6** (piece 3 reverted): CH_MED is the default again; the door-model form is the held hook `1D_SDDOOR=1` (cost1d.cpp) |
 
 *1D (cost1d.cpp) and 2D (cost2d.cpp)*
 
@@ -11155,7 +11163,8 @@ Offline (against piece 1): picks move 2 of 332 and 6 of 498; prices 20 + 30.
 law lowers the 1D in0 multicast where the records are already under-priced (il_q27 m128 2 / 16, t5120 m128, q27_inproj
 p128 4 / 8: DBK-1 / C7's missing per-block mechanism); MC_2S at 160 was absorbing part of that miss.
 
-**FIT2 piece 3 (2026-12-17): CH_MED retired; FIT-3's held 1D_SDDOOR is the only form.** ch_time_us prices every
+**FIT2 piece 3 (2026-12-17): CH_MED retired; FIT-3's held 1D_SDDOOR is the only form.** (Reverted by piece 6 below:
+CH_MED is the default again and 1D_SDDOOR a held hook; this paragraph records what piece 3 did.) ch_time_us prices every
 interleaved or no-geometry read (tt_cfg, trb tile reads, L1 / sub-device weights, 1D_ILQ=0) through the door model:
 the busiest bank's reads at noc::door_read_cycles(request, f, 4) (the channel behind the column FIFO's head-of-line with
 the column's four doors busy, the per-request floor, the flits), its activation pages at the channel rate; an L1
@@ -11823,7 +11832,7 @@ columns a planning input; §2.26's per-die data and the probe itself stay.
   west) and p01t01 d0-d3 (7 / 7 / 5 / 7), Galaxy a09u20 chips 0 / 2 (6 / 7) and a09u14 chips 0 / 1 (6 / 7). The closest
   cells: sub86o_m32 in place 0.920-0.953, l70_wo_p1k in place 0.957-0.968, sub84_m32 in place on 5 / 6-west dies
   0.921-0.922 (check 1: 0.979-0.982 before the sub-device fix).
-- **Open (HRV2-1; FIT2 owns it: CH_MED retired, the sub-device read onto the door model).** The sub-device il read is
+- **Open (HRV2-1; FIT2 owns it. FIT2 piece 3 retired CH_MED, piece 6 reverted that: still open).** The sub-device il read is
   priced on the fluid CH_MED path with no ILNOC1 term: sub84_m32 pcn 2 is priced 14.4-15.8 us where the device runs
   13.0-14.6. What the term needs, from the mechanism above:
   - the pair from `WeightLayout::bank_row` (the die's anchor rows, whole on a sub-device view), exactly as
@@ -12579,7 +12588,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 | FIX-3 | ~~DRAM-sharded output: refused by GATHER (allocated only), accepted by the conversion route~~ **Closed (FIX, §2.22)** | a preallocated one was written into worker L1 | refused on entry on both routes (as the C++ port already did) | test_l1s_dram_sharded_output_refused [M] |
 | FIX-4 | ~~README: bank-major K order, "N % 256"~~ **Closed (FIX)** | wording | natural K order; ceil(N / 32) % 8 == 0 | — |
 | FIX-5 | ~~Preallocated output unchecked; call key by tile height and output config only~~ **Closed (FIX, §2.22)** | fp32 / wider output, 32x16-tile input replayed a memoized call | `_check_out`; key with the whole tile and the output's spec | test_automatmul output_tensor_checked, tile_width_checked [M] |
-| FIX-8 | Input on another device than the weight | not checked: a memoized call would replay the weight device's programs at the input's address | a `device()` comparison per memoized call costs host time | open: check in the slow path and key on the device id if a model ever mixes devices |
+| FIX-8 | ~~Input on another device than the weight~~ **Closed (USE2, §2.51 item 4)** | refused: `matmul_io` raises ValueError "the input and the weight are on different devices" | — | — |
 | GRD-1 | Broadcast chains not acknowledged before the next reservation (K6 inside one chain) | K6-chain pairs in 606 / 1474 sweep signatures + every resident astream / wdist chain; no hang attributed | ISA NOC_CMD_PATH_RESERVE covers one's own previous transaction ("any initiator"); 2D / 1D / CCL senders are credit-gated by every receiver, astream / wdist are not | price ack-gated astream / wdist (a tree round trip per chunk), or S = 1 / one rectangle per group; decide [GRD] |
 
 - **(N9) d_small: the resident-weight loss outside request head-of-line.** ff2_8b M=128 P2c1k1: D 64 94.05 us vs D 8
@@ -13852,6 +13861,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     on a layout from a device weight.
   - The price terms of a plan (`plan.terms`: per-term breakdown, the BANDS variant, `replay10`): `automatmul_plan`
     returns mode, t_us, tile_h, P / cs / ks and blocks; `last_info` reports the configuration that ran.
+    (Since USE2, §2.51: `last_info()["terms"]` reports the price terms of the plan that ran.)
   - `_hw.probe_coords` (`kernels/coord_probe.cpp`) and the Python program builders' direct entry points
     (`w.variants`, `w.estimate5`, `w.run`), which test_automatmul_kargs drove.
   - Bindings that only the retired parity harness calls (`automatmul_native_descriptor`, `automatmul_launch`,
@@ -13871,7 +13881,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   would let a new M in a planned bucket reuse the program (no build at all).
 - **USE-3 (§2.40): in0_column_offset read in place** (today one ttnn.slice): the in0 readers' column offset (kernels).
 - **USE-4 (audit items 3, 6): an on-disk plan cache / plan export-import** (pinned plans across processes and hosts)
-  was not done.
+  was not done. **Closed by USE2 (§2.51): `amm.export_plans` / `amm.import_plans`** (open identity items: USE2-1..3).
 - **NWT-1 (2026-12-16, §2.43): trb weights priced on the row loop.** [N, K] weights (trb, NAT) run matmul_block (AMM_IN1_TR) but are priced on the row loop's pair cycles
   (cost2d `mm_pair_cycles` with sw >= sh). The mechanism exists (`mmb`); turning it on for trb moves trb picks, so it
   waits for the pricing owner (PRV).
@@ -14174,6 +14184,20 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   call slots) and replace OVH by T_LAUNCH + the replay share + what the 1D launch adds; (b) the last-served reader
   term rides on l1_resp_link, which reads the die's physical columns (HRV2's harvest-free planning must bound it);
   (c) closed: the clock-solve step of QB2 d3 t5120_m128 prep at 1.150 GHz was the base's door term, gone with PLN2.
+
+- **REL-1 (2026-12-18): open items recorded elsewhere, tracked here for the release (REL audit of 087797f1427).**
+  - USE2-1..3 (§2.51): a dirty tree's plans are accepted by another dirty build of the same commit; the plan file's
+    firmware field reads the first die only; the `AMM_*` snapshot refuses a file over a debugging variable that does not
+    change a plan.
+  - SPM2 (§2.43 R1): five sparse_matmul cells above ttnn.sparse_matmul in the landed code (QB2 / Galaxy amm / tt:
+    g4_gu_dec 1.227 / 1.310, g4q_idx_gu 1.419 / 1.505, kol_idx_gu 1.295 / 1.370, g4_gu_pd512 0.852 / 1.016, Galaxy
+    q36 decode B=8); the SPM3 branch (activation multicast, res-first order) addresses them.
+  - W32B-2 (§2.46): Galaxy q27_o_p512 prep 3 % slower than the earlier pick (hold or land: coordinator's call).
+  - Two command queues (§2.41): tt-metal's dispatcher writes host data to DRAM acked on NoC0; with a second command
+    queue those writes can overlap any program's DRAM reads. Not covered by automatmul (single-queue use and the
+    fabric routers' writes are).
+  - GCL3 (§2.55): device checks after this section was written: QB2 290788 50 / 50 bench points at or below tt
+    (geomean 0.685); Galaxy 290786 63 / 65 (geomean 0.763), two bf8 q_gdn_out points still above tt (GCL3-2).
 
 ## 5. Contradictions between sources (latest state)
 
