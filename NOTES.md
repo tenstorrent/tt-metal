@@ -28,3 +28,6 @@ Next: read rows, fill buckets, decide Cut A / Cut B.
 - Set-up total per clip so far: preamble 0.10 + 0.105 + residue 0.09 = ~0.29 s, device idle (host serial). Held rows already resident (99 rows < 128): no table write.
 - LCM extra on host (draw + upload): small 0.084 s, full 0.19 s a step, overlapped with the device forward (sync_wait absorbs it). It costs time only if it outlasts the device forward; at 8+3 sync_wait stays 0.44 / 1.43 so the device is not idle for it. Euler comparison (same job) is a2.
 - a2 (Euler 8+3 beside LCM, tree-39a8aa5818e2 + commit ffcf6989: finer preamble marks m_head/m_rope_end/m_cond_end/m_static_end/m_tables_end/m_index_end and the stage's enter_pc beside the driver's step_abs_pc, to locate the 0.09 s residue and the other preamble 0.077 s) waits for blx04's one-job rule (job 217 of task 2016 queued first). f201 does not count (stream hold). ETA 16:17 PST.
+
+## State 2026-12-16 16:10 PST (a2 read; done, nothing landed)
+a2 = job 226 (blx04, exit 0): Euler 8+3 beside LCM from the same noise. Rows and table: tt-project/t1996/RESULT.md. LCM extra is 0.07-0.08 s a clip (not 0.6 s); set-up is host preamble ~0.2 s plus 0.06 s after the upscale, no table write. No cut landed: each is under ~0.13 s and needs a host/device overlap restructure.
