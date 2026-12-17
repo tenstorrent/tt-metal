@@ -433,6 +433,11 @@ inline void _llk_unpack_A_uninit_()
  * @tparam acc_to_dest: Accumulate the operand into the dest register rather than overwriting it.
  * @tparam binary_reuse_dest: Reuse dest as a source operand, values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
  * @tparam unpack_to_dest: Unpack directly into the dest register (32-bit datums).
+ * @tparam z_stride_per_tile: true rewrites the canonical srcA Z stride around each unpack-to-dest tile;
+ *         false (default) skips the rewrite.
+ * @note The tilize init writes the srcA Z stride of its dst format and its uninit restores the canonical stride of the dst format it is given.
+ * @note With z_stride_per_tile false the operand's configure or srcA reconfig must have run and nothing since may have left the srcA Z stride
+ *       non canonical (writers: the unpack A configure, the unpack common srcA reconfig, and the fast tilize, which restores it).
  * @param address: L1 address of the source tile.
  * @param unpack_src_format: Source data format of the operand in L1.
  * @param unpack_dst_format: Destination data format the operand is converted to.
@@ -448,7 +453,8 @@ template <
     BroadcastType BType                          = BroadcastType::NONE,
     bool acc_to_dest                             = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool unpack_to_dest                          = false>
+    bool unpack_to_dest                          = false,
+    bool z_stride_per_tile                       = false>
 inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpack_src_format = 0, const std::uint32_t unpack_dst_format = 0)
 {
     namespace hcfg = hal::cfg;
@@ -481,7 +487,14 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
     {
         if (is_32bit_input(unpack_src_format, unpack_dst_format))
         {
-            hal_lib::set_dst_write_addr(unp_cfg_context, unpack_dst_format);
+            if constexpr (z_stride_per_tile)
+            {
+                hal_lib::set_dst_write_addr(unp_cfg_context, unpack_dst_format);
+            }
+            else
+            {
+                hal_lib::set_dst_write_addr_keep_z(unp_cfg_context);
+            }
             hal_lib::wait_for_dest_available();
         }
     }
@@ -506,7 +519,14 @@ inline void _llk_unpack_A_(const std::uint32_t address, const std::uint32_t unpa
     {
         if (is_32bit_input(unpack_src_format, unpack_dst_format))
         {
-            hal_lib::unpack_to_dest_tile_done(unp_cfg_context, unpack_dst_format);
+            if constexpr (z_stride_per_tile)
+            {
+                hal_lib::unpack_to_dest_tile_done(unp_cfg_context, unpack_dst_format);
+            }
+            else
+            {
+                hal_lib::unpack_to_dest_tile_done_keep_z(unp_cfg_context);
+            }
         }
     }
 

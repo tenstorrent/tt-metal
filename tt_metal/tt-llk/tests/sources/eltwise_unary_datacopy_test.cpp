@@ -25,6 +25,25 @@ std::uint32_t math_sync_tile_dst_index = 0;
 #include "llk_unpack_common.h"
 #include "params.h"
 
+// DATACOPY_TILIZE_FIRST (driver template): after the operand's configure a tilize init and uninit run before the datacopy init, with no srcA reconfig.
+// 1: the tilize init gets Float16_b, 2: it gets the operand's format. The uninit gets the operand's dst format in both.
+#ifndef DATACOPY_TILIZE_FIRST
+#define DATACOPY_TILIZE_FIRST 0
+#endif
+// DATACOPY_Z_STRIDE_PER_TILE (driver template): the unpack to dest keeps the per-tile srcA Z stride rewrite (Blackhole only)
+#ifndef DATACOPY_Z_STRIDE_PER_TILE
+#define DATACOPY_Z_STRIDE_PER_TILE 0
+#endif
+// DATACOPY_RECONFIG_FROM_16B (driver template): srcA is configured for Float16_b and reconfigured to the operand's format
+#ifndef DATACOPY_RECONFIG_FROM_16B
+#define DATACOPY_RECONFIG_FROM_16B 0
+#endif
+#ifdef ARCH_BLACKHOLE
+#define DATACOPY_UNPACK_ARGS , DATACOPY_Z_STRIDE_PER_TILE != 0
+#else
+#define DATACOPY_UNPACK_ARGS
+#endif
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -51,8 +70,31 @@ void run_kernel(RUNTIME_PARAMETERS params)
     };
     {
         START_PERF_MEASURE("INIT")
+#if DATACOPY_TILIZE_FIRST
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
             formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
+        // The tilize init writes the srcA Z stride of its dst format; the uninit restores the canonical stride of the operand's dst format
+        // that the default path (z_stride_per_tile false) relies on
+        const std::uint32_t tilize_first_format = DATACOPY_TILIZE_FIRST == 1 ? static_cast<std::uint32_t>(DataFormat::Float16_b) : formats.unpack_A_src;
+        _llk_unpack_tilize_init_wrapper_(tilize_first_format, tilize_first_format, BLOCK_CT_DIM, FACE_R_DIM, false /* narrow_tile */, num_faces);
+        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, num_faces);
+#elif DATACOPY_RECONFIG_FROM_16B
+        // The srcA reconfig to a 32-bit format writes the canonical Z stride that the default path (z_stride_per_tile false) relies on
+        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+            static_cast<std::uint32_t>(DataFormat::Float16_b),
+            formats.unpack_B_src,
+            static_cast<std::uint32_t>(DataFormat::Float16_b),
+            formats.unpack_B_dst,
+            FACE_R_DIM,
+            FACE_R_DIM,
+            num_faces,
+            num_faces);
+        _llk_unpack_reconfig_data_format_srca_impl_<is_fp32_dest_acc_en, p_dim_stride_target::IGNORE>(
+            formats.unpack_A_src, formats.unpack_A_dst, num_faces * 64 /* 16-byte words of a 32-bit tile */);
+#else
+        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
+#endif
         // The op init production reissues on every copy_tile_init / tilize_init, after the one-off hw_configure.
         if constexpr (!tilize_en)
         {
@@ -92,7 +134,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         {
                             unpack_A_init();
                         }
-                        _llk_unpack_A_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
+                        _llk_unpack_A_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest DATACOPY_UNPACK_ARGS>(
                             L1_ADDRESS(buffer_A[i]), formats.unpack_A_src, formats.unpack_A_dst);
                     }
                 }

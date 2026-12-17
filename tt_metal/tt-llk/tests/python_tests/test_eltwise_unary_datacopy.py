@@ -3,7 +3,7 @@
 
 import pytest
 import torch
-from conftest import blackhole_only, skip_for_coverage
+from conftest import blackhole_only, skip_for_coverage, skip_for_wormhole
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import (
     get_valid_dest_accumulation_modes,
@@ -36,6 +36,9 @@ from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_config import BuildMode, StimuliMode, TestConfig
 from helpers.test_variant_parameters import (
+    DATACOPY_RECONFIG_FROM_16B,
+    DATACOPY_TILIZE_FIRST,
+    DATACOPY_Z_STRIDE_PER_TILE,
     DEST_INDEX,
     DEST_SYNC,
     LOOP_FACTOR,
@@ -235,6 +238,9 @@ def _unary_datacopy_config(
     is_perf: bool = False,
     run_types=None,
     loop_factor: int = 1,
+    z_stride_per_tile=None,  # None: the kernel's default
+    tilize_first_format=None,  # a tilize init with this format and the uninit run after the configure, with no srcA reconfig
+    reconfig_from_16b: bool = False,  # srcA configured for Float16_b, then reconfigured to the operand's format
 ):
     """The unary datacopy configuration, its golden, and whether it checks the fp8 zero flush.
 
@@ -310,6 +316,17 @@ def _unary_datacopy_config(
             REINIT_PER_TILE(reinit_per_tile),
             # Follows formats and dest_acc, so it needs no perf column of its own.
             compile_only(PRESERVE_ZERO_FLAG_FIRST(check_zero_flush)),
+            *(
+                []
+                if z_stride_per_tile is None
+                else [DATACOPY_Z_STRIDE_PER_TILE(z_stride_per_tile)]
+            ),
+            *(
+                []
+                if tilize_first_format is None
+                else [DATACOPY_TILIZE_FIRST(tilize_first_format)]
+            ),
+            *([DATACOPY_RECONFIG_FROM_16B()] if reconfig_from_16b else []),
         ],
         "runtimes": [
             DEST_INDEX(0),
@@ -341,7 +358,9 @@ def _unary_datacopy_config(
     return configuration, golden_tensor, check_zero_flush
 
 
-def _check_unary_datacopy(configuration, golden_tensor, check_zero_flush, formats):
+def _check_unary_datacopy(
+    configuration, golden_tensor, check_zero_flush, formats, *, exact=False
+):
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
@@ -349,6 +368,8 @@ def _check_unary_datacopy(configuration, golden_tensor, check_zero_flush, format
     if check_zero_flush:
         _assert_zeros_flushed(golden_tensor, res_tensor)
     assert passed_test(golden_tensor, res_tensor, formats.output_format)
+    if exact:
+        assert torch.equal(golden_tensor, res_tensor)
 
 
 def _run_unary_datacopy_test(
@@ -381,7 +402,15 @@ def _run_unary_datacopy_test(
         configuration.run(perf_report)
         return
 
-    _check_unary_datacopy(configuration, golden_tensor, check_zero_flush, formats)
+    # A 32-bit input unpacks to DEST, so the copy is exact: compare it bit for bit
+    exact = (
+        tilize == Tilize.No
+        and formats.input_format == formats.output_format == DataFormat.Float32
+        and unpacks_to_dest(formats.input_format, dest_acc, tilize)
+    )
+    _check_unary_datacopy(
+        configuration, golden_tensor, check_zero_flush, formats, exact=exact
+    )
 
 
 @parametrize(**DATACOPY_SWEEP)
@@ -486,3 +515,105 @@ def test_eltwise_unary_datacopy_after_math_isolate_mock(perf_report):
     finally:
         PerfConfig.TEST_COUNTER = counter
     _check_unary_datacopy(*copy, bf16)
+
+
+# Float32 into a 32-bit DEST (dest acc Yes) unpacks to DEST; at dest acc No it goes through srcA and z_stride_per_tile builds the same kernel, so the Z stride
+# sweeps run dest acc Yes only. The Z stride rewrite around each tile must give the same exact copy as its absence, which test_eltwise_unary_datacopy runs
+# (the kernel's default) on the same tiles and sizes.
+DATACOPY_Z_STRIDE_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float32]),
+    dest_acc=[DestAccumulation.Yes],
+    tile_dimensions=[[16, 16], [16, 32], [32, 32]],
+    tilize=Tilize.No,
+    input_dimensions=[[64, 64], [128, 256]],
+    z_stride_per_tile=[True],
+)
+
+
+@skip_for_wormhole
+@parametrize(**DATACOPY_Z_STRIDE_SWEEP)
+def test_eltwise_unary_datacopy_z_stride(
+    formats,
+    dest_acc,
+    tile_dimensions,
+    tilize,
+    input_dimensions,
+    z_stride_per_tile,
+):
+    _run_unary_datacopy_test(
+        formats,
+        dest_acc,
+        DestSync.Half,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+        z_stride_per_tile=z_stride_per_tile,
+    )
+
+
+# A tilize init and uninit between the configure and a Float32 copy, with no srcA reconfig: the tilize init writes the srcA Z stride of its dst format,
+# and its uninit restores the canonical stride of the operand's dst format, so the default path (False) and the per tile rewrite (True) both copy exactly.
+# The tilize init gets Float16_b (a stride that differs from the Float32 operand's) or the operand's own format.
+@skip_for_wormhole
+@parametrize(
+    formats=input_output_formats([DataFormat.Float32]),
+    dest_acc=[DestAccumulation.Yes],
+    tile_dimensions=[[32, 32]],
+    tilize=Tilize.No,
+    input_dimensions=[[64, 64], [128, 256]],
+    z_stride_per_tile=[False, True],
+    tilize_first_format=[DataFormat.Float16_b, DataFormat.Float32],
+)
+def test_eltwise_unary_datacopy_z_stride_after_tilize(
+    formats,
+    dest_acc,
+    tile_dimensions,
+    tilize,
+    input_dimensions,
+    z_stride_per_tile,
+    tilize_first_format,
+):
+    _run_unary_datacopy_test(
+        formats,
+        dest_acc,
+        DestSync.Half,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+        z_stride_per_tile=z_stride_per_tile,
+        tilize_first_format=tilize_first_format,
+    )
+
+
+# The same sweep after a srcA reconfig from Float16_b: the reconfig writes the canonical Z stride, so the default path (False) and the
+# per tile rewrite (True) must agree there too.
+DATACOPY_Z_STRIDE_RECONFIG_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float32]),
+    dest_acc=[DestAccumulation.Yes],
+    tile_dimensions=[[32, 32]],
+    tilize=Tilize.No,
+    input_dimensions=[[64, 64], [128, 256]],
+    z_stride_per_tile=[False, True],
+)
+
+
+@skip_for_wormhole
+@parametrize(**DATACOPY_Z_STRIDE_RECONFIG_SWEEP)
+def test_eltwise_unary_datacopy_z_stride_after_reconfig(
+    formats,
+    dest_acc,
+    tile_dimensions,
+    tilize,
+    input_dimensions,
+    z_stride_per_tile,
+):
+    _run_unary_datacopy_test(
+        formats,
+        dest_acc,
+        DestSync.Half,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+        z_stride_per_tile=z_stride_per_tile,
+        reconfig_from_16b=True,
+    )

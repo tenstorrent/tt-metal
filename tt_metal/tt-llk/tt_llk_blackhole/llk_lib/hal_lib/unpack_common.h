@@ -391,6 +391,53 @@ inline void set_dst_write_addr(const std::uint32_t &context_id, const std::uint3
     }
 }
 
+// unpack_to_dest_tile_done and set_dst_write_addr without the srcA Z stride writes: the stride stays at canonical_unpA_z_stride of the operand's
+// dst format, which its configure or srcA reconfig programmed.
+inline void unpack_to_dest_tile_done_keep_z(std::uint32_t &context_id)
+{
+    namespace cfg     = hal::cfg;
+    namespace sync    = hal::sync;
+    constexpr auto R2 = cfg::Thcon[cfg::Reg2];
+    constexpr auto R5 = cfg::Thcon[cfg::Reg5];
+
+    sync::wait::stall<sync::StallTarget::Sync, sync::StallCondition::Unpacker0Idle>();
+    sync::semaphore::post<UNPACK_TO_DEST_SEM>();
+    // Restore config context
+    if (context_id == 0)
+    {
+        cfg::write<cfg::Access::TensixCfgUnit, R2.Unpack_if_sel_cntx0, cfg::Sec::S0, 0>();
+        cfg::write<cfg::Access::TensixCfgUnit, R5.Dest_cntx0_address, cfg::Sec::S0, 4 * 16>();
+    }
+    else
+    {
+        cfg::write<cfg::Access::TensixCfgUnit, R2.Unpack_if_sel_cntx1, cfg::Sec::S0, 0>();
+        cfg::write<cfg::Access::TensixCfgUnit, R5.Dest_cntx1_address, cfg::Sec::S0, 4 * 16>();
+    }
+    // Re-enable address bit swizzle
+    cfg::write<cfg::Access::TensixCfgUnit>(cfg::set<cfg::SrcASet::Base, cfg::Sec::S0, 0>(), cfg::set<cfg::SrcASet::SetOvrdWithAddr, cfg::Sec::S0, 1>());
+}
+
+inline void set_dst_write_addr_keep_z(const std::uint32_t &context_id)
+{
+    namespace cfg     = hal::cfg;
+    constexpr auto R2 = cfg::Thcon[cfg::Reg2];
+    constexpr auto R5 = cfg::Thcon[cfg::Reg5];
+
+    std::uint32_t dst_byte_addr = 16 * (4 + hal::sync::mailbox::read<hal::sync::Riscv::Math>()); // Apply fixed offset of 4*16 to dest address
+    // Disable address bit swizzle
+    cfg::write<cfg::Access::TensixCfgUnit>(cfg::set<cfg::SrcASet::Base, cfg::Sec::S0, 0>(), cfg::set<cfg::SrcASet::SetOvrdWithAddr, cfg::Sec::S0, 0>());
+    if (context_id == 0)
+    {
+        cfg::write<cfg::Access::TensixCfgUnit, R2.Unpack_if_sel_cntx0, cfg::Sec::S0, 1>();
+        cfg::write<cfg::Access::TensixCfgUnit, R5.Dest_cntx0_address, cfg::Sec::S0>(dst_byte_addr);
+    }
+    else
+    {
+        cfg::write<cfg::Access::TensixCfgUnit, R2.Unpack_if_sel_cntx1, cfg::Sec::S0, 1>();
+        cfg::write<cfg::Access::TensixCfgUnit, R5.Dest_cntx1_address, cfg::Sec::S0>(dst_byte_addr);
+    }
+}
+
 template <std::uint32_t UNP_SEL = p_setadc::UNP_AB>
 inline void config_unpacker_x_end(const std::uint32_t face_r_dim)
 {

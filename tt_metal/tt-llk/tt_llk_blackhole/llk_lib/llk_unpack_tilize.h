@@ -540,9 +540,9 @@ inline void _llk_unpack_tilize_(
  *
  * Reverts the config @ref _llk_unpack_tilize_init_ wrote: tile-descriptor Z dim (dropped to 1 by
  * the non-8-bit init path) and X dim (written by that path only, never by the 8-bit one), unpack
- * config word 0 (clearing tilize and haloize mode), Tile_x_dim_cntx0, and the Ch1.Y counter used by
- * the narrow row-wise path. x-start/x-end and the MOP are reprogrammed by the next operation's init,
- * so they are not restored here.
+ * config word 0 (clearing tilize and haloize mode), Tile_x_dim_cntx0, the srcA Z stride (canonical for unpack_dst_format) and the Ch1.Y
+ * counter used by the narrow row-wise path. x-start/x-end and the MOP are reprogrammed by the next operation's init, so they are not
+ * restored here.
  *
  * @param unpack_dst_format: Destination data format to restore in the unpack config.
  * @param tensor_shape: Tile geometry; total_num_faces() restores the descriptor Z dimension
@@ -578,6 +578,9 @@ inline void _llk_unpack_tilize_uninit_(const std::uint32_t unpack_dst_format, co
     // Narrow tilize advances Ch1.Y once per row. Its execute already resets Y after each tile; this
     // reset only keeps uninit independent of that.
     hal::counters::adc::set<hal_lib::unpack_tilize::unpA_y_counters>();
+    // The init programmed the srcA Z stride from its own dst format; restore the canonical stride of unpack_dst_format, as the unpack config above
+    // restores its format, so a following unpack-to-dest copy (_llk_unpack_A_ with z_stride_per_tile false) reads the stride of its own format.
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::Unpacker[0].AddrCtrl[cfg::UnpackerReg::Reg1].Zstride, cfg::Sec::S0>(canonical_unpA_z_stride(unpack_dst_format));
     hal::nop::thread();
 }
 
