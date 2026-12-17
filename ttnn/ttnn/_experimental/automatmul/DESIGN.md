@@ -9793,7 +9793,7 @@ README). Now flits (`noc::flits`, both the DRAM and the L1-bank branch). Offline
 QB2 sub84_m32 in place 15.835 -> 16.224 us (pick pcn 4 ibw 16; measured 17.24). Forced (measured 286847 / 288011):
 pcn 4 ibw 8 16.26 (17.21), pcn 4 ibw 16 16.22 (17.56), pcn 2 ibw 8 15.85 -> 16.60 (18.08), pcn 2 ibw 16 16.22 -> 16.98
 (18.58): pcn 2 is now priced above pcn 4, as measured. 551-config accuracy: QB2 sub84 in place -0.085 -> -0.061, the
-whole set unchanged at three decimals (+0.006 / 0.057). The remaining ~1 us is in the fill (first request ~0.6 k after
+whole set unchanged at three decimals (solved +0.006 / 0.057, stamped -0.007 / 0.067). The remaining ~1 us is in the fill (first request ~0.6 k after
 the kernel starts) and the tail (~4-5 k from the last landing to the end): FIT-3 in §4.
 
 The same link explains the Galaxy: its sub-device rectangle (logical x 0-7) sits on physical columns 1, 3-7, 10, 11, so
@@ -9803,16 +9803,32 @@ the bank-4 columns read by the cores at x = 10 do not cross the row-11 link: 12 
 1D_SDDOOR=1): the sub-device's interleaved read through the door model** (ch_time_us: the busiest bank's reads x
 noc::door_read_cycles at the read size with the four doors of a column busy, + the activation pages at the channel;
 the 2D strip's in1_door_us form) in place of CH_MED (F). Galaxy pcn 2 ibw 8 14.76 -> 14.16 (13.9 measured; accuracy
-+0.06 -> +0.02 / -0.02 on its three records); QB2 unchanged (the link binds). It moves 3 of 332 picks and 6 of 498:
+solved +0.06 -> +0.02 / -0.02 on its three records, stamped +0.03 -> about -0.01); QB2 unchanged (the link binds). It moves 3 of 332 picks and 6 of 498:
 Galaxy sub84 / sub86o in place pcn 2 ibw 8 -> ibw 16 (14.76 -> 13.57 priced, unmeasured; on QB2 ibw 16 measured 2.8 %
 slower than ibw 8: the block-depth loss, §2.46 BLK-1, which no 1D price outside trb has), QB2 sub86o in place and QB2
 d1-d3 sub84 / sub86o in place in0 tt -> amm (14.44 -> 13.29). Not landed until those moves are measured (Galaxy and
 QB2 arms; the ibw 16 move is expected to fail until the depth loss is priced).
 
+**The accuracy harness after CLK's pin (FIT, 2026-12-17).** With the pinned-clock tree the planner's clock is set by
+clk::set_pin, and the offline harness's AMM_FIXF (the record's stamped clock) no longer reached the price: the
+551-set's "stamped" column silently equalled "solved" (+0.006 / 0.057, clock term 0). FIT's harness copy
+(scratchpad/fit/h/pharn.cpp) now calls clk::set_pin from AMM_FIXF: at 5b6359f783e stamped -0.007 / 0.067, solved
++0.006 / 0.057, clock term +0.013 (1D-il stamped +0.020 / 0.109, solved +0.031 / 0.102). This branch moves neither.
+
+**A 1D term that is not a + b / f (CLK's sub84_m32 prep x 1.6893 between 800 and 1350 MHz, above the clock ratio
+1.6875): door_kresp.** Pinned offline (pcn 3 ibw 8 1 x 1, Near placement, in0 tt): the binding bank's door factor
+s(f) is 1.188 / 1.376 / 1.730 / 1.953 / 2.197 at 1.35 / 1.2 / 1.0 / 0.9 / 0.8 GHz, so the strip block's channel term
+(ch_time_us) rises in AICLK cycles as the clock falls (1852 / 1901 / 1982 / 2011 / 2007 cycles; 1.372 -> 2.509 us, x
+1.83). A door time that is the larger of its link flits (AICLK) and its channel bytes (GDDR clock) can only stay flat
+or fall in cycles as f falls, so the factor over-grows at low clocks. Blind placements scale x 1.685. rd1 takes the
+larger of the reader and the channel term, so every 1D strip candidate with a door_kresp slow bank is over-priced at
+low or pinned clocks. door_kresp is PLN's (cost1d_kresp.cpp); forwarded (coordinator, 2026-12-17) for its closed-form
+rewrite.
+
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
   release early round with two or more reads is hidden by the writer's wait for its last subblock); 551-config
-  accuracy unchanged (+0.006 / 0.057 stamped).
+  accuracy unchanged (solved +0.006 / 0.057; stamped -0.007 / 0.067, see the harness note below).
 - fence_cyc (the flush-first / tail fence, class D) prices the issue at C_ISS_FLOOR per read with no fixed part and
   the round trip at the worst-case 29 hops; the stamps' F_RD + F_RBAR (1 / 2 / 4 reads: 429 / 488 / 545) sit 6-12 %
   under it (487 / 519 / 583): the two errors cancel in part. Re-derive both once the cold fetch is counted (the
