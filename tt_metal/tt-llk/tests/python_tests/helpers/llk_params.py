@@ -367,6 +367,8 @@ class MathOperation(Enum):
     SfpuLerp = OpSpec("lerp", MathOpType.SFPU_TERNARY)
     SfpuMac = OpSpec("mac", MathOpType.SFPU_TERNARY)
     SfpuSnakeBeta = OpSpec("snake_beta", MathOpType.SFPU_TERNARY)
+    # lgamma_adjusted_tile: reflection step of ttnn.lgamma (SfpuType::lgamma, ternary arm).
+    SfpuLgammaAdjusted = OpSpec("lgamma", MathOpType.SFPU_TERNARY)
 
     # =============================================================================
     # SFPU FLOAT UNARY-WITH-SCALAR BINOPS
@@ -492,6 +494,17 @@ class L1Accumulation(Enum):
         return str(self.value)
 
 
+class PackL1AccDst(Enum):
+    """L1 tile each Dest tile of a block packs into (the C++ ``PackL1AccDst`` mirrors the Python enum).
+
+    PerTile packs every Dest tile into its own L1 tile. SameTile packs every Dest tile of a block
+    into the block's one L1 tile: the first pack overwrites it, the rest accumulate into it.
+    """
+
+    PerTile = "PerTile"
+    SameTile = "SameTile"
+
+
 class StochasticRounding(Enum):
     No = "StochRndType::None"
     Fpu = "StochRndType::Fpu"
@@ -500,12 +513,21 @@ class StochasticRounding(Enum):
 
 
 class PackReconfig(Enum):
-    """Packer state rewritten before every block of a perf pack loop (none outside perf)."""
+    """Packer state rewritten before every block of a pack loop; L1Acc also runs functionally (test_pack_l1_acc_reconfig)."""
 
     No = "No"
     DataFormat = "DataFormat"
     L1Acc = "L1Acc"
     Relu = "Relu"
+
+
+class PackBlockMethod(Enum):
+    """How the tiny-tile block test packs one DEST block to L1 (Blackhole only)."""
+
+    BlockContiguous = "BlockContiguous"
+    # Two calls per block with no re-init: the first tile, then the other n - 1 (odd counts, varying num_tiles).
+    BlockContiguousSplit = "BlockContiguousSplit"
+    PerTile = "PerTile"
 
 
 class PackerReluType(Enum):

@@ -54,6 +54,7 @@ from helpers.test_variant_parameters import (
     NUM_TILES_IN_BLOCK,
     OUTPUT_TILE_CNT,
     REINIT_DECOY_FORMAT,
+    REINIT_LOFI_BETWEEN_RUNS,
     REUSE_DEST_TYPE,
     RUN_TWICE,
     TEST_FACE_DIMS,
@@ -62,18 +63,23 @@ from helpers.test_variant_parameters import (
     UNPACK_TRANS_WITHIN_FACE,
     generate_input_dim,
 )
-from helpers.tile_constants import is_mx_unsupported_tile_dims
+from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
 
 def eltwise_binary_dest_acc(formats):
-    """Int8 -> Int32 and Float32 on either side need the 32-bit Dest."""
+    """Int8 -> Int32 and Float32 on either side need the 32-bit Dest.
+
+    Float16_b also runs with the 32-bit Dest, which models use for HiFi multiplies.
+    """
     if (
         formats.input_format in (DataFormat.Int8, DataFormat.Float32)
         or formats.output_format == DataFormat.Float32
     ):
         return [DestAccumulation.Yes]
+    if formats.input_format == DataFormat.Float16_b:
+        return [DestAccumulation.No, DestAccumulation.Yes]
     return [DestAccumulation.No]
 
 
@@ -157,10 +163,16 @@ def eltwise_binary_tile_dimensions(
         is_perf=is_perf,
     ):
         return [(32, 32)]
-    # Cover full, single-face, narrow, and sparse two-face tiles.
-    tile_sizes = [(32, 32), (16, 16), (32, 16), (1, 32)]
+    # 16x32 reduces to the same 2-face, 16-row path as 32x16 on this kernel.
+    tile_sizes = [dims for dims in SUPPORTED_TILE_SIZES if dims != (16, 32)]
     if is_perf:
         tile_sizes = select_perf_tile_sizes(tile_sizes)
+    elif mathop != MathOperation.Elwadd or enable_direct_indexing:
+        # 2/4/8x32 differ from 1x32 only in unpack/pack face stride and descriptor y_dim; their math
+        # matches 1x32, so they run on one math combo (Elwadd, no direct indexing) per format and dest_acc.
+        tile_sizes = [
+            dims for dims in tile_sizes if dims not in ((2, 32), (4, 32), (8, 32))
+        ]
     return [
         dims
         for dims in tile_sizes
@@ -260,6 +272,7 @@ def test_eltwise_binary(
     perf_report=None,
     run_twice=False,
     decoy_format=None,
+    lofi_between_runs=False,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
     num_faces = tile_shape.total_num_faces()
@@ -332,6 +345,7 @@ def test_eltwise_binary(
         "test_name": "sources/quasar/eltwise_binary_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(math_fidelity),
             MATH_OP(mathop=mathop),
             DEST_SYNC(dest_sync),
@@ -343,7 +357,8 @@ def test_eltwise_binary(
             REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
         ]
         + ([compile_only(RUN_TWICE())] if run_twice else [])
-        + ([compile_only(REINIT_DECOY_FORMAT(decoy_format))] if decoy_format else []),
+        + ([compile_only(REINIT_DECOY_FORMAT(decoy_format))] if decoy_format else [])
+        + ([compile_only(REINIT_LOFI_BETWEEN_RUNS())] if lofi_between_runs else []),
         "runtimes": [
             generate_input_dim(
                 input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
@@ -362,7 +377,6 @@ def test_eltwise_binary(
                 input_num_tiles_in_block=input_tiles_in_block,
                 output_num_tiles_in_block=output_tiles_in_block,
             ),
-            LOOP_FACTOR(loop_factor),
             UNPACK_TRANS_FACES(Transpose.No),
             UNPACK_TRANS_WITHIN_FACE(Transpose.No),
         ],
@@ -582,4 +596,44 @@ def test_eltwise_binary_reinit_quasar(
         1,
         run_twice=True,
         decoy_format=decoy_format,
+    )
+
+
+# An init at another fidelity between two HiFi runs of the same tile. The HiFi init stores that the execute issues phase 0 itself; the LoFi
+# init after it must clear that, the LoFi execute must agree with it, and the second HiFi init must store it again. The tile ends as the HiFi
+# product, so the plain golden applies, and with asserts on an execute whose fidelity differs from the last init's fails the run.
+@pytest.mark.quasar
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
+    ],
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    dest_sync=[DestSync.Half],
+    input_dimensions=runtime(
+        lambda dest_sync: generate_reduced_input_dimensions(
+            DestAccumulation.Yes, dest_sync
+        )
+    ),
+)
+def test_eltwise_binary_lofi_reinit_quasar(
+    formats,
+    math_fidelity,
+    dest_sync,
+    input_dimensions,
+):
+    """Elwmul with a 32-bit Dest: a HiFi run, a LoFi init and run, the HiFi init again and a HiFi run onto the same Dest tile."""
+    test_eltwise_binary(
+        formats,
+        MathOperation.Elwmul,
+        math_fidelity,
+        dest_sync,
+        DestAccumulation.Yes,
+        input_dimensions,
+        False,
+        (32, 32),
+        False,
+        [PerfRunType.L1_TO_L1],
+        1,
+        lofi_between_runs=True,
     )

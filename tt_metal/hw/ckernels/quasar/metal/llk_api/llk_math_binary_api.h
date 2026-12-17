@@ -44,14 +44,24 @@ inline void llk_math_eltwise_binary_init(
 
     constexpr auto effective_math_fidelity = get_effective_math_fidelity<eltwise_binary_type, math_fidelity>();
 
-    _configure_alu_cfg_<AluCfgType::DEFAULT, DST_ACCUM_MODE>(srcA_format, srcB_format);
+    // An operand copied back from Dest reaches its source register in the Dest source format (Tf32 for Float16_b in a
+    // 32-bit Dest). The Dest read format follows the SrcA format, so a copy from Dest into either source register moves
+    // Dest-format data to a register declared in that same format: with reuse both ALU sources are declared in the Dest
+    // source format, as the reduce API does for its Dest-to-source moves. A Float16_b operand unpacked from L1 holds the
+    // same value in a Tf32 source register. The init takes the per-operand formats, which pick the phase schedule.
+    const DataFormat dest_src_format = ckernel::math::dest_src_format<DST_ACCUM_MODE>(srcA_format);
+    const DataFormat init_format_a =
+        binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA ? dest_src_format : srcA_format;
+    const DataFormat init_format_b =
+        binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? dest_src_format : srcB_format;
+    constexpr bool reuses_dest = binary_reuse_dest != EltwiseBinaryReuseDestType::NONE;
+    const DataFormat alu_format_a = reuses_dest ? dest_src_format : srcA_format;
+    const DataFormat alu_format_b = reuses_dest ? dest_src_format : srcB_format;
+
+    _configure_alu_cfg_<AluCfgType::DEFAULT, DST_ACCUM_MODE>(alu_format_a, alu_format_b);
     if constexpr (src_b_bcast_type == BroadcastType::NONE) {
-        const DataFormat dest_src_format = ckernel::math::dest_src_format<DST_ACCUM_MODE>(srcA_format);
         _llk_math_eltwise_binary_init_<eltwise_binary_type, effective_math_fidelity, binary_reuse_dest>(
-            binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA ? dest_src_format : srcA_format,
-            binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? dest_src_format : srcB_format,
-            tensor_shape_A,
-            acc_to_dest);
+            init_format_a, init_format_b, tensor_shape_A, acc_to_dest);
     } else {
         static_assert(
             binary_reuse_dest == EltwiseBinaryReuseDestType::NONE,

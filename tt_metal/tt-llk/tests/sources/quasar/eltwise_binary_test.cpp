@@ -34,7 +34,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT                  = params.TILE_CNT;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK  = params.INPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
@@ -74,8 +73,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t i = 0; i < TILE_CNT; i += num_tiles_per_call)
                 {
                     _llk_unpack_binary_operands_(i, i, tensor_shape);
-#ifdef RUN_TWICE
+#if defined(RUN_TWICE) || defined(REINIT_LOFI_BETWEEN_RUNS)
                     // The multiply runs a second time onto the same Dest tile, so its first phase must overwrite what the first run left in Dest.
+                    _llk_unpack_binary_operands_(i, i, tensor_shape);
+#endif
+#ifdef REINIT_LOFI_BETWEEN_RUNS
+                    // The third run of the tile: the LoFi multiply between the two HiFi ones.
                     _llk_unpack_binary_operands_(i, i, tensor_shape);
 #endif
                 }
@@ -109,7 +112,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT                  = params.TILE_CNT;
     const std::uint32_t NUM_BLOCKS                = params.NUM_BLOCKS;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK  = params.INPUT_NUM_TILES_IN_BLOCK;
@@ -157,6 +159,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         for (std::uint32_t tile = 0; tile < num_tiles_per_accum; ++tile)
                         {
                             _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(dest_idx, tensor_shape);
+#ifdef REINIT_LOFI_BETWEEN_RUNS
+                            // A LoFi init and a LoFi run of the same multiply between two HiFi runs. The LoFi init must clear the HiFi state this Neo stored,
+                            // and the HiFi init after it must store it again: with asserts on, an execute whose fidelity differs from the last init's fails
+                            // here.
+                            const DataFormat math_format = static_cast<DataFormat>(formats.math);
+                            _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MathFidelity::LoFi, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(
+                                math_format, math_format, tensor_shape, ACC_TO_DEST);
+                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MathFidelity::LoFi, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(dest_idx, tensor_shape);
+                            _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(
+                                math_format, math_format, tensor_shape, ACC_TO_DEST);
+                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(dest_idx, tensor_shape);
+#endif
 #ifdef RUN_TWICE
                             // Dest holds the product now. Without acc_to_dest the second run overwrites it, which a phase 0 that init did not choose to issue would not.
                             _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(dest_idx, tensor_shape);
@@ -190,7 +204,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t NUM_BLOCKS                = params.NUM_BLOCKS;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const Operand& buffer_Res                     = params.buffer_Res;

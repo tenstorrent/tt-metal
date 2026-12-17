@@ -676,6 +676,7 @@ struct FourNeoConfig {
     MathFidelity math_fidelity = MathFidelity::HiFi4;
     tt::DataFormat data_format = tt::DataFormat::Float16;
     BinaryDestReuseType dest_reuse_type = BinaryDestReuseType::SrcA;
+    bool enable_32_bit_dest = false;
     FourNeoOddMode odd_mode = FourNeoOddMode::None;
     std::uint32_t odd_neo = 1;
     std::uint32_t tiles_per_neo = 8;
@@ -854,7 +855,8 @@ bool four_neo_binary_dest_reuse(const std::shared_ptr<distributed::MeshDevice>& 
              binding(INP2_DFB, "in2", DFBEndpointType::CONSUMER),
              binding(OUT_DFB, "out", DFBEndpointType::PRODUCER)},
         .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt", "per_core_block_size"}},
-        .hw_config = ComputeHardwareConfig{.fpu_math_fidelity = cfg.math_fidelity},
+        .hw_config =
+            ComputeHardwareConfig{.fpu_math_fidelity = cfg.math_fidelity, .enable_32_bit_dest = cfg.enable_32_bit_dest},
     };
 
     ProgramSpec spec{
@@ -1075,10 +1077,6 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     test_config.num_tiles = 4;
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
-        // TODO: Remove early return once back-to-back tests are passing on Quasar
-        if (this->arch_ == ARCH::QUASAR) {
-            return;
-        }
     }
 }
 
@@ -1093,10 +1091,6 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     test_config.num_tiles = 4;
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
-        // TODO: Remove early return once back-to-back tests are passing on Quasar
-        if (this->arch_ == ARCH::QUASAR) {
-            return;
-        }
     }
 }
 
@@ -1111,20 +1105,19 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     test_config.num_tiles = 4;
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
-        // TODO: Remove early return once back-to-back tests are passing on Quasar
-        if (this->arch_ == ARCH::QUASAR) {
-            return;
-        }
     }
 }
 
 // Four-Neo destination reuse (Quasar only): one compute kernel on all four Neos of the Tensix, each multiplying its own
 // tiles. The mixed variants run another binary init and op on one Neo in the same tile loop. LoFi runs Float16_b, which
 // a LoFi multiply covers in full; HiFi2 to HiFi4 run Float16, whose low mantissa bits the extra fidelity phases cover.
+// FourNeoFp32DestFidelities runs Float16_b with a 32-bit Dest at HiFi3 and HiFi4: a Float16_b operand copied back from
+// a 32-bit Dest reaches its source register as Tf32, which llk_math_eltwise_binary_init declares to the ALU.
 struct FourNeoParam {
     MathFidelity math_fidelity;
     tt::DataFormat data_format;
     unit_tests::compute::binary::BinaryDestReuseType dest_reuse_type;
+    bool enable_32_bit_dest = false;
 };
 
 class LLKMeshDeviceFixtureSlowDispatchOnlyFourNeo : public LLKMeshDeviceFixtureSlowDispatchOnly,
@@ -1142,6 +1135,7 @@ protected:
         cfg.math_fidelity = GetParam().math_fidelity;
         cfg.data_format = GetParam().data_format;
         cfg.dest_reuse_type = GetParam().dest_reuse_type;
+        cfg.enable_32_bit_dest = GetParam().enable_32_bit_dest;
         cfg.odd_mode = odd_mode;
         for (const auto& device : this->devices_) {
             if (!unit_tests::compute::binary::four_neo_binary_dest_reuse(device, cfg)) {
@@ -1192,11 +1186,39 @@ INSTANTIATE_TEST_SUITE_P(
                                                                                                      : "_SrcB");
     });
 
-TEST_F(LLKMeshDeviceFixtureSlowDispatchOnly, TensixBinaryComputeSingleCoreMultiTileDestReuseDirections) {
-    if (this->arch_ == ARCH::QUASAR) {
-        GTEST_SKIP() << "Back-to-back destination-reuse tests are not yet supported on Quasar";
-    }
+INSTANTIATE_TEST_SUITE_P(
+    FourNeoFp32DestFidelities,
+    LLKMeshDeviceFixtureSlowDispatchOnlyFourNeo,
+    testing::Values(
+        FourNeoParam{
+            MathFidelity::HiFi3,
+            tt::DataFormat::Float16_b,
+            unit_tests::compute::binary::BinaryDestReuseType::SrcA,
+            true},
+        FourNeoParam{
+            MathFidelity::HiFi3,
+            tt::DataFormat::Float16_b,
+            unit_tests::compute::binary::BinaryDestReuseType::SrcB,
+            true},
+        FourNeoParam{
+            MathFidelity::HiFi4,
+            tt::DataFormat::Float16_b,
+            unit_tests::compute::binary::BinaryDestReuseType::SrcA,
+            true},
+        FourNeoParam{
+            MathFidelity::HiFi4,
+            tt::DataFormat::Float16_b,
+            unit_tests::compute::binary::BinaryDestReuseType::SrcB,
+            true}),
+    [](const testing::TestParamInfo<FourNeoParam>& info) {
+        const std::string fidelity = fmt::format("{}", info.param.math_fidelity);
+        return fidelity.substr(fidelity.rfind(':') + 1) +
+               (info.param.dest_reuse_type == unit_tests::compute::binary::BinaryDestReuseType::SrcA ? "_SrcA"
+                                                                                                     : "_SrcB") +
+               "_Dest32";
+    });
 
+TEST_F(LLKMeshDeviceFixtureSlowDispatchOnly, TensixBinaryComputeSingleCoreMultiTileDestReuseDirections) {
     for (const auto reuse_type :
          {unit_tests::compute::binary::BinaryDestReuseType::SrcA,
           unit_tests::compute::binary::BinaryDestReuseType::SrcB}) {
@@ -1306,10 +1328,6 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     test_config.num_tiles = 4;
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
-        // TODO: Remove early return once back-to-back tests are passing on Quasar
-        if (this->arch_ == ARCH::QUASAR) {
-            return;
-        }
     }
 }
 
@@ -1324,10 +1342,6 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     test_config.num_tiles = 4;
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
-        // TODO: Remove early return once back-to-back tests are passing on Quasar
-        if (this->arch_ == ARCH::QUASAR) {
-            return;
-        }
     }
 }
 
@@ -1342,10 +1356,6 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     test_config.num_tiles = 4;
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
-        // TODO: Remove early return once back-to-back tests are passing on Quasar
-        if (this->arch_ == ARCH::QUASAR) {
-            return;
-        }
     }
 }
 
@@ -1362,10 +1372,6 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     };
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
-        // TODO: Remove early return once back-to-back tests are passing on Quasar
-        if (this->arch_ == ARCH::QUASAR) {
-            return;
-        }
     }
 }
 
@@ -1382,10 +1388,6 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     };
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
-        // TODO: Remove early return once back-to-back tests are passing on Quasar
-        if (this->arch_ == ARCH::QUASAR) {
-            return;
-        }
     }
 }
 
@@ -1402,10 +1404,6 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     };
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
-        // TODO: Remove early return once back-to-back tests are passing on Quasar
-        if (this->arch_ == ARCH::QUASAR) {
-            return;
-        }
     }
 }
 

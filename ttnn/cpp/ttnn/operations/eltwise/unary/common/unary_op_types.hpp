@@ -216,6 +216,20 @@ struct BasicUnaryWithParam {
         return std::nullopt;
     }
 
+    // Unlike get_param_if, reads the parameter whichever type backs it (a Python int builds an int32 or uint32 one).
+    // Floating-point T only: converting a float parameter to an integer type is undefined when it is out of range.
+    template <std::floating_point T>
+    std::optional<T> get_param_as(std::size_t index = 0) const noexcept {
+        return std::visit(
+            [index](const auto& activation) -> std::optional<T> {
+                if (const auto param = activation.get_param_if(index)) {
+                    return static_cast<T>(*param);
+                }
+                return std::nullopt;
+            },
+            base);
+    }
+
     static constexpr auto attribute_names = std::forward_as_tuple("base");
     auto attribute_values() const { return std::forward_as_tuple(this->base); }
 };

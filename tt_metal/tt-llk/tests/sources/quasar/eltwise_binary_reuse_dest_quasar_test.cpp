@@ -34,7 +34,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
     const std::uint32_t num_faces       = params.num_faces;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
@@ -129,7 +128,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT                  = params.TILE_CNT;
     const std::uint32_t num_faces                 = params.num_faces;
     const std::uint32_t TEST_FACE_R_DIM           = params.TEST_FACE_R_DIM;
@@ -187,11 +185,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 const DataFormat src_b_format    = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? dest_src_format : init_math_format;
                 if constexpr (is_fp32_dest_acc_en)
                 {
-                    // In a 32-bit Dest a Float16_b operand reaches its source register from Dest as Tf32, and the phase schedule counts the mantissa bits of both
-                    // operands in the Dest source format. The datacopy above ran with the data format; declare the Dest source format for both operands before
-                    // the binary init, as the reduce API does, so the ALU is told the format the schedule uses. Float16 and Float32 are their own Dest source format.
-                    const DataFormat alu_format = ckernel::math::dest_src_format<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math));
-                    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(alu_format, alu_format);
+                    // In a 32-bit Dest a Float16_b operand reaches its source register from Dest as Tf32, and the phase schedule counts its mantissa bits as
+                    // such. The datacopy above ran with the data format. The Dest read format follows the SrcA format, so declare the Dest source format for
+                    // both ALU sources, as the metal init (llk_math_eltwise_binary_init) and the reduce API do; the binary init below takes the per-operand
+                    // formats. Float16 and Float32 are their own Dest source format.
+                    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(dest_src_format, dest_src_format);
                 }
                 _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE>(src_a_format, src_b_format, tensor_shape);
                 for (int block = 0; block < num_blocks; block++)
@@ -230,7 +228,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t OUTPUT_NUM_BLOCKS         = params.OUTPUT_NUM_BLOCKS;
     const std::uint32_t TEST_FACE_R_DIM           = params.TEST_FACE_R_DIM;
