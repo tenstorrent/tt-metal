@@ -156,3 +156,31 @@ candidate: a level step behind an off key), the fix + CPU test, ROWS note, revie
   earlier line that task 1841 arm A used the hedgehog prompt was wrong (it is another scene); word rows are
   recognizer text, no listen was done; for order o1133 I committed code and notes apart and labelled every word row.
 - Ledger entry #11486 (folder on yyz2-c31u02) stands until 2026-12-20 12:00 PST.
+
+## 14:12 PST 12-17 (run 8461): LANDED; update of 14:00 PST adds three steps
+- Job 449 (tree 294cf432c9e8, key unset) equals job 432's control bit for bit (`DEFAULT1 equal`). `ttp checks` passed on
+  294cf432c9e8 (run 8461). `ttp push` landed 294cf432c9e8 on origin/ltx-rt at about 14:02 PST (no rebase; ltx-rt was at
+  11f4a10239ba). `landed:` note written; obligation progress recorded. Ponytail lane verdict: run 8445 (pass).
+- Coordinator update 14:00 PST: do not end. (1) where the voice is lost (milestone voice-lost-rows of o1133, due 16:30 PST,
+  likely 15:30): records, then one blx04 job stepping supported form -> first + last + voice; code read of placement;
+  (2) files only: before clip through the export step (side cut, mono) as listening copies + side-under-mid rows, no
+  verdict; (3) words from records: any Flash recipe reading "carrots grow instantly" clean, seconds; propose only.
+- Records read (subagent, 14:10 PST): on the MAN scene first + last + voice follows the voice at 6 forwards (ECAPA span
+  0.614 / 0.589 / 0.508, tasks 1793 / 1842; twin 0.13 / -0.08 / 0.04) and so do plain picture + voice (1808 a2 0.52-0.58)
+  and start picture + voice (1808 b 0.53-0.58). On the HEDGEHOG scene only first + last + voice has rows (0.02-0.08,
+  task 1870 packet, task 1886, jobs 432 / 445). No row anywhere for last picture + voice; no hedgehog row in the
+  supported form or with one picture. Voice alone is refused by the authors' code and ours. HyperFlow 8 on the hedgehog
+  first + last + voice cell (task 1785): 0.749 / 0.682 / 0.690, held 3 of 3. FINDING-1886: zero pad ruled out; "the two
+  pictures alone do not explain the loss here". No Flash recipe on record reads "carrots grow instantly" clean by both
+  recognizers; seconds on record only for man-scene voice forms (15.4-17.1 s, 4 forwards 11.2-11.9 s).
+- Code read (subagent): order is text | reference blocks | target audio | target video; anchored pictures sorted last
+  (references.py:190-191); anchors are extra rows on the target's first / last frame coordinates, take no clock slot
+  (packing_ref2va.py:319-323, 374-377); picture rows level max(t, 0.999), voice rows 1.0; no attention mask; no
+  reference index embedding. With anchors only, the voice is the ONLY block on the reference clock (the authors refuse
+  a voice with no picture reference, cli.py:102-103; ours lets an anchor count as the picture, packing_ref2va.py:192-206).
+  Prompt becomes `<Audio 1>: <Picture 1>: .. <Picture 2>: .. prompt`. Levers with no code change: a plain picture
+  beside the anchors; MINIMAX_H3_PROMPT_KEYFRAMES=0; each anchor alone. No key for anchor strength or clock slot.
+- NEXT: job voice1 on blx04 (seed 42, hedgehog, same noise): arms both (= job 432, sha check), plain (first.png as a
+  plain picture + voice), first, last, plainboth (plain + both anchors + voice), nokf (both, PROMPT_KEYFRAMES=0).
+  Then reader rows (likeness, pitch, words) per arm, FIRST note, ROWS note, receipt
+  `ttp obligation receipt o1133 "<evidence>" --milestone voice-lost-rows`.
