@@ -15,7 +15,7 @@ Bar of this task: frames and sound byte-equal to as served. Stop rule, checked f
 
 | piece | bound a clip | exact? | size of the change | verdict |
 |---|---|---|---|---|
-| reference pins on the voice form (row 5) | 0.42 s voice, 0.44 s sheet, measured | **no**: pair PSNR 25.5-30.1 dB against as served | 1 table line + 1 line in the transformer + tests | not built: cannot meet the byte-equal bar |
+| reference pins on the voice form (row 5) | 0.42 s voice, 0.44 s sheet, measured | **no**: pair PSNR 25.5-30.1 dB against as served | 1 table line + 1 line in the transformer + tests | not built: cannot meet the byte-equal bar; not closed on PSNR alone: [task 1755](http://127.0.0.1:18701/#task=1755)'s rows on the plain first + last form at the same padded 79872 (`/home/smarton/fasth3/private/flash-pins/TABLE.md`: flicker 137-184 % of stock, background ratio up to 4.24 on seeds 42-44, "It does not land"); the voice form's rows are [task 2052](http://127.0.0.1:18701/#task=2052)'s |
 | max-pass fixed cost X3 (row 9) | 0.02-0.03 s exact part (0.15-0.19 s is the ceiling of the whole phase) | yes | 60-90 lines over 6 LLK and kernel files, in a kernel every model shares | not built: under 0.1 s |
 | prompt encode beside the picture encode (row 11) | at most 0.03-0.05 s host-only, new inputs only; 0 on the measured row | yes | 40-80 lines | not built: under 0.1 s |
 
@@ -52,7 +52,7 @@ Bar of this task: frames and sound byte-equal to as served. Stop rule, checked f
   24-31 ms a forward without the profiler's marks = 0.15-0.19 s a clip. That is a ceiling: most of it is work that
   must stay (the 4 MOP programs are needed because matmul init, copy and reduce overwrite each other).
 - [task 1811](http://127.0.0.1:18701/#task=1811) read the LLK: about 25-30 of about 170 instructions and writes a
-  call are removable = 4-5 ms a forward = **0.02-0.03 s a clip**, 60-90 lines over 6 files.
+  call are removable = 4-5 ms a forward = **0.02-0.03 s a clip**, 60-90 lines over 6 files (this is X3 plus M4's trim together; the '25-30 of about 170 instructions' is an estimate from a code read).
 - ab-check: no A/B of a built X3 is on record (it was never built); the profile ceiling (task 1685) and the source
   read (task 1811) do not contradict: one is the whole phase, the other the removable part of it.
 
@@ -64,7 +64,7 @@ Bar of this task: frames and sound byte-equal to as served. Stop rule, checked f
   host work can hide behind the other's device work: picture prep 0.029 s, a little more with a voice
   (`/home/smarton/fasth3/private/best-timings/FRESH-INPUT.md`). Bound: **at most 0.03-0.05 s**, and only when the
   prompt and the pictures are both new. With repeated inputs both stages are served from the caches (0.003 s and
-  0.005 s), which is the case of the measured 15.40 s row: 0 there. 0 on text.
+  0.005 s), which is the case of the measured 15.40 s row: 0 there. 0 on text. (The cached prompt encode of 0.003 s is the text-only row; with pictures it is 0.020-0.027 s: `/home/smarton/fasth3/private/best-timings/FRESH-INPUT.md` lines 50-76.)
 - The records' "up to 0.16 s first + last, up to 0.27 s with a voice" was a guess from the stage sizes
   ([task 1698](http://127.0.0.1:18701/#task=1698)) that assumed the device work overlaps. Overlap on the device would
   need the two encoders on separate chip groups: a redesign, not a cut of this size.
@@ -77,12 +77,13 @@ Bar of this task: frames and sound byte-equal to as served. Stop rule, checked f
 - Clip on exact cuts alone: about 15.0-15.25 s. **Gap left to 8.0 s: 7.0-7.25 s.**
 - With the small first forward on top (*est* 1.0-1.4 s, [task 2049](http://127.0.0.1:18701/#task=2049) measures it
   tonight): about 13.6-14.25 s, gap 5.6-6.25 s. With the pins as a non-exact lever (0.42 s) also in: 13.2-13.8 s.
-- No exact cut reaches 8.0 s on the recipe as served; the seconds are in the six dense forwards (13.68 s).
+- No exact cut reaches 8.0 s on the recipe as served; the seconds are in the six dense forwards (13.68 s denoise in `t2046/FLASH-GAP.md:40`: 6 x 2.2566 = 13.540 plus 0.113 extra on forward 1 plus 0.027 unnamed; one figure used here: 13.68 s; a 13.65 s quoted elsewhere is not in the gap table's own rows).
 
 ## Cells
 
 - pins-sized, maxpass-sized, encode-sized: done, above.
 - pins-proof, maxpass-proof, encode-proof: not run (nothing built).
+- pins-record: no record closes the pins on the voice form on quality rows. [Task 1809](http://127.0.0.1:18701/#task=1809) job 5 gave only seconds and pair PSNR on that form, and no later job read it on the written bars. The only rows on the bars are [task 1755](http://127.0.0.1:18701/#task=1755)'s, on the plain first + last form at the same padded 79872 (`/home/smarton/fasth3/private/flash-pins/TABLE.md`: flicker and background misses on seeds 42-44, "It does not land"); the owner's agent's "pins stay off" of 12-13 followed from those. [Task 1842](http://127.0.0.1:18701/#task=1842)'s "exact maths only: no pins at 79872" was that task's scope, not a verdict. The same-noise pair on the voice form is follow-up 24926.
 - flash6-b10: not run here. The first row of Flash as served timed as 10 requests at once is in
   [task 2049](http://127.0.0.1:18701/#task=2049)'s pair job on the same lane tonight (its off arm); a second job for
   the same row would only take lane time. Single-clip rows above are single-clip, not 10 at once.
