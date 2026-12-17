@@ -19,13 +19,14 @@ from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_flash as pf  
 from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES  # noqa: E402
 from models.tt_dit.utils.tensor import local_device_to_torch  # noqa: E402
 
-d.SEEDS = [42]
+d.SEEDS = [int(x) for x in os.environ.get("T2003_SEEDS", "42").split(",")]
+LEAN = os.environ.get("T2003_LEAN") == "1"  # no per-forward hooks: the clip and its audio only
 d.FORWARDS = int(os.environ["T2003_FORWARDS"])
 REC = {}
 
 
 def _on():
-    return d.NOW.get("seed") == 42
+    return (not LEAN) and d.NOW.get("seed") == 42
 
 
 def _dir():
@@ -130,10 +131,40 @@ def _refine(self, *a, **kw):
     return out
 
 
+_RAW = []
+_o_limit = pf.limit_waveform
+
+
+def _limit(wave, mode):
+    _RAW.append(wave.detach().clone())  # the vocoder's float output before any limit or clamp
+    return _o_limit(wave, mode)
+
+
+pf.limit_waveform = _limit
+
+
 def _decode(self, audio_decoder, rows, num_audio_latents, num_condition_audio_rows=0):
     _fresh()
+    del _RAW[:]
     wave = _o_decode(self, audio_decoder, rows, num_audio_latents, num_condition_audio_rows)
     if not _on():
+        return wave
+    if os.environ.get("T2003_RAW") == "1":
+        raw = _RAW[-1].float() if _RAW else None
+        _save("dec-a-raw", raw if raw is not None else wave)
+        REC["decodes"].append(
+            {
+                "raw_peak": None if raw is None else float(raw.abs().max()),
+                "raw_n_over_1": None if raw is None else int((raw.abs() > 1.0).sum()),
+                "raw_n_total": None if raw is None else int(raw.numel()),
+                "out_peak": float(wave.float().abs().max()),
+                "out_n_full_scale": int((wave.float().abs() >= 1.0).sum()),
+                "out_equals_hard_clamp_of_raw": None
+                if raw is None
+                else bool(torch.equal(raw.clamp(-1, 1), wave.float())),
+            }
+        )
+        _flush()
         return wave
     n = int(num_condition_audio_rows)
     _save("dec-a-rows", rows)

@@ -71,3 +71,10 @@ voicerows (short condition rows off) 0.0 / 0.5208; voicenofloor (table floor off
 Fix: d672f3b92c34 (pad back, off key MINIMAX_H3_FLASH_VOICE_OWN_LENGTH=1). CPU test: test_flash_minimax_h3.py
 test_a_built_pipeline_adopts_flash_and_release_puts_it_back (fails on b520c9c6f33d). Head device job: voicefix (chain
 t2003-voicefix, expect audio equal to voicepad). Then: ponytail review, ttp checks, land on -land branch from origin/ltx-rt.
+
+## 2026-12-16 17:00 PST state (run 8186, order 6901)
+- Posted: ROWS padded 43/44 (pad fix clean at seed 42 only; 43/44 extra invented words in both arms), ROWS part B (pre-clamp peak 1.0168 padded / 1.0098 own at s42, 88/58 samples over; text forms peak 0.837).
+- Code commit 9151ce6f5d63 on ttp/t2003-flash-sound-land (scale-by-peak, key MINIMAX_H3_FLASH_AUDIO_LIMIT=off|scale default scale, CPU tests pass with build 91b739f8f40b env). NOT pushed yet.
+- Device chain detached (`ttp detach t2003-clip`, run dir t2003-clip.*): forms clipvoice (voice s42-44, raw dump dec-a-raw.npy), cliptext, clipfast in $Q/out/<form>/. Pass line: 0 full-scale on 42-44, words not worse than padded rows, loudness change reported, text forms byte-equal (out_equals_hard_clamp_of_raw true).
+- Part D prepared: /tmp/t2003x/dn.py (spectral gate), denoised ref at data/flash-voice-dn/in/voice (ref floor -35.2 -> -55.8). Next: add form voicedn (IN override), one job seeds 42-44 after the chain, then words/likeness via read2003.py.
+- Then: review lane + ttp push, landed note, reply on note 5cfacade4090c726, ROWS.md/INDEX.md, result.json.
