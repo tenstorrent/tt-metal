@@ -69,3 +69,8 @@
 - fl15 motion row passes (0.99347 vs bar 0.99292), background passes; no STOP line. j3 rows: 23.753 / 23.649 / 24.818 s unset / =1 / =0, unset==on byte-identical, 0 misses, aiclk 1350, load1 36-38.
 - Land branch ttp/t1991-land-fl15 in worktrees/t1991-land, head b583dde65f83 (cherry-pick of 8cd2ea22cf38). Ponytail pass (ponytail.json in run 8164). `ttp checks --detach` in runs/8164 (waiting on host load gate).
 - Next: when checks.rc = 0: tt-project/t1991/push-fl15.sh, then `ttp note "landed: <sha> fl15 <time PST>"`, short correction note to sulphur (fl15 now landed), ROWS note, tp-commit, result.json.
+
+## 16:25 PST (run 8170)
+- fl15 landed b583dde65f83 (landed note, sulphur correction 06d50601292f55e4, ROWS note done).
+- Test-only commit 02218692c3c6 on ttp/t1991-land-st6-negatives (worktrees/t1991-land): cases for ('first',) (8,8,3) lcm at 4, 8, 15 s; reviewer's 5 s and 10 s are listed lengths (st5, st10), so not used. Fails with the st6 length set to None (4 s case... 8 s, frames 32), passes on head. Ponytail pass. `ttp checks --detach` in runs/8170.
+- Next: when runs/8170/checks.rc is 0 run tt-project/t1991/push-st6neg.sh, then `ttp note "landed: <sha> st6 negatives"`, result.json done.
