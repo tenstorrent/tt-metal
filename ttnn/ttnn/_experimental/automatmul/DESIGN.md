@@ -10336,6 +10336,21 @@ so a min-max on it costs measured speed; not landed. The variant's east columns 
 sub-device price. Open (with HRV2's column model): a variant price that reproduces 289930's d0 runs before any
 min-max over it.
 
+**FIT2 piece 9 (2026-12-17): the harvest margin on sub-device views (coordinator, after piece 8).** cost1d::choose prices
+a sub-device candidate (Cfg::subdev) on HRV2's column model and on the 5- and 7-west variants of the same die columns
+(placed on the model, Geo::place_x; routed on the variant) and keeps the largest; full-die candidates keep the model
+price. Debug hook 1D_HMARGIN (0 off; 5 / 7 one variant). Offline (HRV2 column model): 1 pick of 332, 0 of 498: Galaxy
+sub86o_m32 prep 2/16 tt blind -> 2/8 tt near (12.38 -> 12.95 priced; PLN's 289412 measured 2/8 amm near 13.153 against
+2/16 tt blind 13.374: the move goes toward the faster layout); the QB2 sub cells keep their picks, now priced with the
+margin (sub86o prep near 12.34 -> 12.65). Warm planning max 72 ms. With the margin, RD1_GBPS's issue-chain form still
+moves no further pick, but CH_SHARED_BCLK's shared-link form moves sub86o prep (QB2 and Galaxy) to the rows placement
+(12.62 / 12.93, a 0.25 % tie with near) which no job has measured: both stay F until 290810 / 290811's rows arms (open).
+- **Open (column model): the 7-west variant over-prices full-die near layouts.** il_q27_inproj_m128 prep 2/16 tt near
+  ran 57.55 us on QB2 d0 (7-west, HRV2's model placement, 289930); the 7-west variant (model placement, 7-west routes)
+  prices it ~61 (the 2/8 amm near alternative at 60.99), the model 58.99, d0's own columns 59.88. The variant's east
+  columns (11-14) are not d0's (11, 12, 13, 15, 16) either. Until a variant reproduces d0, the margin stays off the
+  full die.
+
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
 Branch `tcheda/automatmul-r2d`. Tools: `scratchpad/r2d/` (`h/`: FIT's harness copy with `nat=1`, an in-place weight

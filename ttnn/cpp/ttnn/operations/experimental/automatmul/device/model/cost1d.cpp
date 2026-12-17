@@ -206,6 +206,9 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
     }
     const auto px = phys_cols(geo);
     auto phys = [&](const Core& c) { return XY{px[c.first], int(c.second) + 2}; };
+    // FIT2 piece 8: the placement's own columns (the model's under the harvest margin), the routes on px
+    const std::vector<int> pxp = geo.place_x && int(geo.place_x->size()) >= geo.gx ? *geo.place_x : px;
+    auto phys_pl = [&](const Core& c) { return XY{pxp[c.first], int(c.second) + 2}; };
     std::vector<std::vector<std::pair<int, int64_t>>> sl(n);  // (bank, width) per slice
     for (int64_t i = 0; i < n; ++i) {
         const int64_t n0 = i * pcn, n1 = std::min(Nt, (i + 1) * pcn);
@@ -241,12 +244,12 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
             std::vector<Core> cores;
             for (int64_t x = 0; x < gxg; ++x) {
                 const Core c{uint32_t(x), uint32_t(row)};
-                if ((phys(c).first < 9) == (ex == 0)) {
+                if ((phys_pl(c).first < 9) == (ex == 0)) {
                     cores.push_back(c);
                 }
             }
             std::stable_sort(cores.begin(), cores.end(),
-                             [&](const Core& a, const Core& c) { return -phys(a).first < -phys(c).first; });
+                             [&](const Core& a, const Core& c) { return -phys_pl(a).first < -phys_pl(c).first; });
             std::vector<int64_t> mine;
             for (int64_t i = 0; i < n; ++i) {
                 if (major[i] == b) {
@@ -286,7 +289,7 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
             std::vector<std::tuple<int, int64_t, int64_t>> pairs;
             for (int64_t i = 0; i < n; ++i) {
                 for (size_t k = 0; k < cl.work.size(); ++k) {
-                    pairs.emplace_back(cost::Geometry::hops0(noc::EP_NOC0[major[i]], phys(cl.work[k])), i, int64_t(k));
+                    pairs.emplace_back(cost::Geometry::hops0(noc::EP_NOC0[major[i]], phys_pl(cl.work[k])), i, int64_t(k));
                 }
             }
             std::sort(pairs.begin(), pairs.end());
@@ -3630,6 +3633,35 @@ std::tuple<bool, bool, int64_t, int64_t> pref(const Cfg& c, int64_t w_tb, const 
     return {!c.in0_amm, c.nslot1 == 2, -int64_t(std::nearbyint(door)), -int64_t(c.n)};
 }
 
+// FIT2 (DESIGN.md 2.48 piece 9): HRV2's column model puts die column X at physical X + 1 below 6 and X + 4 from 6 (6
+// west columns, then 10, 11, ...). A die's harvest leaves 5, 6 or 7 west columns; the variants re-map the view's
+// columns to 5 west (X + 1 below 5, X + 5 from 5) and 7 west (X + 1 below 7, X + 4 from 7), the same die columns X
+static bool hmargin_enabled() { return debug::get_or("1D_HMARGIN", "1") != "0"; }
+static std::vector<int> hmargin_wests() {
+    const auto v = debug::get_or("1D_HMARGIN", "57");
+    std::vector<int> w;
+    for (char ch : v) {
+        if (ch == '5' || ch == '7') {
+            w.push_back(ch - '0');
+        }
+    }
+    return w;
+}
+static std::vector<std::vector<int>> west_variants(const std::vector<int>& px) {
+    std::vector<std::vector<int>> out;
+    for (const int west : hmargin_wests()) {
+        std::vector<int> v;
+        for (const int p : px) {
+            const int X = p <= 6 ? p - 1 : p - 4;  // the die column on the 6-west model
+            v.push_back(X < west ? X + 1 : X + (west == 5 ? 5 : 4));
+        }
+        if (v.back() <= 16 && v != px) {
+            out.push_back(std::move(v));
+        }
+    }
+    return out;
+}
+
 std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, const std::string& fid,
                              Io io, std::pair<uint32_t, uint32_t> grid, int64_t budget, int64_t w_tb,
                              std::optional<double> bound, double act_cyc, const CandKw& kw_in) {
@@ -3694,7 +3726,21 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
         if (lb_above(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, best ? best->t * tie : lim)) {
             continue;  // P8: priced above the threshold at any clock it can run at
         }
-        const auto [t, tm] = estimate(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, 0.0, act_cyc);
+        auto [t, tm] = estimate(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, 0.0, act_cyc);
+        // FIT2 (DESIGN.md 2.48 piece 9): the harvest margin on sub-device views. The price on HRV2's column model (6 west
+        // columns) and on its 5- and 7-west variants (placed on the model, routed on the variant), the largest: a
+        // sub-device pick safe whatever the die's west column count (289930: blind readers 31 % slower on the 7-west die,
+        // 3 % faster on 6-west); planning stays harvest-free; the model price's terms are kept. Full-die candidates keep
+        // the model (the variant over-prices full-die near layouts, piece 8). Debug hook 1D_HMARGIN=0: off; =5 / =7: one
+        // variant (A / B only)
+        if (c.subdev && c.geo && c.geo->phys_x && hmargin_enabled()) {  // sub-device views only (the blind loss's scope)
+            for (const auto& px : west_variants(*c.geo->phys_x)) {
+                Cfg cv = c;
+                cv.geo->place_x = cv.geo->phys_x;  // placed on the model, routed on the variant
+                cv.geo->phys_x = px;
+                t = std::max(t, estimate(Mt, Kt, Nt, dtype, fid, cv, io, w_tb, segs, 0.0, act_cyc).first);
+            }
+        }
         if (!best || t < best->t / tie || (t <= best->t * tie && prefer(c, best->cfg))) {
             best = Choice{t, c, tm};
         }
