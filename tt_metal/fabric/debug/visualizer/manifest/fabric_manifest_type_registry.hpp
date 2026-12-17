@@ -18,8 +18,7 @@
 #include <type_traits>
 #include <utility>
 
-#include <hostdevcommon/fabric_common.h>
-#include <hostdevcommon/fabric_telemetry_msgs.h>
+#include "hostdev/fabric_common.h"
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt_stl/type_name.hpp>
 
@@ -28,8 +27,14 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/telemetry/code_profiling_types.hpp"
 #include "tt_metal/fabric/packet_header_types.hpp"
+#include "tt_metal/llrt/hal/generated/fabric_msgs.hpp"
 
 namespace tt::tt_fabric::manifest {
+
+// Whether T is a HAL codegen layout (a fabric_msgs struct): the host has it only as the HAL's buffer type, whose sizeof
+// isn't its size in L1, and reads its bytes through the HAL's views.
+template <typename T>
+inline constexpr bool is_hal_layout_v = std::is_base_of_v<tt::tt_metal::hal_structs::StructBuffer<T>, T>;
 
 // Carries a list of types as template arguments. It holds no data.
 template <typename... Ts>
@@ -95,8 +100,11 @@ using RegisteredTypes = typename detail::concat_type_lists<
         EDMChannelWorkerLocationInfo,
         ChannelTrimmingOverrides,
         CodeProfilingTimerResult,
-        FabricTelemetry,
-        routing_l1_info_t>,
+        // HAL codegen layouts (hostdev/fabric_msgs.h): the host has them only through the HAL, so a region's element
+        // size comes from the HAL's fabric_msgs factory (sizeof is the host buffer's), and decode reads their bytes
+        // through the factory's views.
+        fabric_msgs::FabricTelemetry,
+        fabric_msgs::routing_l1_info_t>,
     PacketHeaderTypes>::type;
 
 // Fallback case if List is not a TypeList.
@@ -188,7 +196,7 @@ consteval bool are_template_arguments_named(TypeList<Ts...> /*types*/) {
 
 template <typename... Ts>
 consteval bool are_trivially_copyable(TypeList<Ts...> /*types*/) {
-    return (std::is_trivially_copyable_v<Ts> && ...);
+    return ((std::is_trivially_copyable_v<Ts> || is_hal_layout_v<Ts>) && ...);
 }
 
 // PacketHeaderTypes repeats which template each routing mode uses, so check it against fabric's own list.
@@ -211,7 +219,8 @@ static_assert(
     "manifest_type_name's specializations");
 static_assert(
     detail::are_trivially_copyable(RegisteredTypes{}),
-    "Decode rebuilds a registered type from its bytes, so every registered type must be trivially copyable");
+    "Decode rebuilds a registered type from its bytes, so every registered type must be trivially copyable (or a "
+    "HAL codegen layout, which decode reads through the HAL's views)");
 static_assert(
     detail::registers_every_packet_header(),
     "A packet header type fabric can pick isn't in PacketHeaderTypes, so ring buffer slots couldn't name it");

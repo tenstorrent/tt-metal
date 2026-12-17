@@ -15,7 +15,7 @@ TEST(ManifestTypeRegistry, NamesATypeWithoutItsNamespaces) {
     EXPECT_EQ(get_manifest_type_name<EDMStatus>(), "EDMStatus");
     EXPECT_EQ(get_manifest_type_name<connection_interface::ConnectionValue>(), "ConnectionValue");
     EXPECT_EQ(get_manifest_type_name<erisc::datamover::handshake::handshake_info_t>(), "handshake_info_t");
-    EXPECT_EQ(get_manifest_type_name<FabricTelemetry>(), "FabricTelemetry");
+    EXPECT_EQ(get_manifest_type_name<fabric_msgs::FabricTelemetry>(), "FabricTelemetry");
 }
 
 TEST(ManifestTypeRegistry, NamesAPacketHeaderWithItsArgumentEvenWhenItIsTheDefault) {

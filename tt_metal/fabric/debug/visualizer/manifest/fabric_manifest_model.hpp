@@ -20,7 +20,7 @@
 #include <reflect>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>
-#include <hostdevcommon/fabric_common.h>
+#include "hostdev/fabric_common.h"
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
@@ -132,9 +132,16 @@ struct L1At : content::L1 {
     using value_type = T;
 };
 
+// The bytes one T takes up in L1, for a type whose sizeof says so. A HAL codegen layout's size is the HAL's: pass it.
+template <typename T>
+consteval uint32_t l1_element_size() {
+    static_assert(!is_hal_layout_v<T>, "a HAL codegen layout's size is the HAL's (fabric_msgs factory): pass it");
+    return sizeof(T);
+}
+
 // Registers an L1 region of `num_elements` Ts, `element_size` bytes apart from `address`, under T's registered name.
 template <typename T>
-L1At<T> register_l1_region(uint32_t address, uint32_t num_elements = 1, uint32_t element_size = sizeof(T)) {
+L1At<T> register_l1_region(uint32_t address, uint32_t num_elements = 1, uint32_t element_size = l1_element_size<T>()) {
     return L1At<T>{content::L1{
         .address = address,
         .num_elements = num_elements,
@@ -610,8 +617,8 @@ struct ArchAreas {
     // The word the router kernel writes its heartbeat to (HeartbeatProtocol). Multi-sampled as LOOP_HEARTBEAT.
     L1At<uint32_t> heartbeat;
     // Multi-sampled as FABRIC_TELEMETRY.
-    L1At<FabricTelemetry> fabric_telemetry;
-    L1At<routing_l1_info_t> routing_table;
+    L1At<fabric_msgs::FabricTelemetry> fabric_telemetry;
+    L1At<fabric_msgs::routing_l1_info_t> routing_table;
     // Only on architectures with an Ethernet firmware mailbox.
     std::optional<L1At<uint32_t>> eth_fw_mailbox;
     // Base firmware's link status words, where the HAL gives an address for them (not on Wormhole).

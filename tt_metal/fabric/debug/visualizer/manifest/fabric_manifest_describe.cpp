@@ -54,18 +54,29 @@ L1Range describe_eth_core_l1(const tt::tt_metal::Hal& hal) {
     };
 }
 
+// The bytes one T takes up in a router core's L1: the HAL's size for a HAL codegen layout, sizeof otherwise.
+template <typename T>
+uint32_t get_l1_element_size(const tt::tt_metal::Hal& hal) {
+    if constexpr (is_hal_layout_v<T>) {
+        return static_cast<uint32_t>(hal.get_fabric_msgs_factory(HalProgrammableCoreType::ACTIVE_ETH).size_of<T>());
+    } else {
+        return l1_element_size<T>();
+    }
+}
+
 // A HAL L1 area holding a whole number of Ts, as many as the HAL's size holds.
 template <typename T>
 L1At<T> describe_hal_l1_area(const tt::tt_metal::Hal& hal, HalL1MemAddrType area_id) {
     const uint32_t area_size = get_hal_l1_size(hal, area_id);
+    const uint32_t element_size = get_l1_element_size<T>(hal);
     TT_FATAL(
-        area_size >= sizeof(T) && area_size % sizeof(T) == 0,
+        area_size >= element_size && area_size % element_size == 0,
         "Fabric manifest: the HAL's {} area is {} bytes, which is not a whole number of its {}-byte {}",
         visualizer::lower_enum_name(area_id),
         area_size,
-        sizeof(T),
+        element_size,
         get_manifest_type_name<T>());
-    return register_l1_region<T>(get_hal_l1_address(hal, area_id), area_size / sizeof(T));
+    return register_l1_region<T>(get_hal_l1_address(hal, area_id), area_size / element_size, element_size);
 }
 
 // `region`, marked for capture to read in every round as well as in its full read.
@@ -111,9 +122,9 @@ ArchAreas describe_arch_areas(const tt::tt_metal::Hal& hal) {
         // Multi-sampled whole: every ERISC's heartbeats and router state, and the bandwidth counts, whatever each
         // ERISC's telemetry options say it writes.
         .fabric_telemetry = mark_multi_sampled(
-            describe_hal_l1_area<FabricTelemetry>(hal, HalL1MemAddrType::FABRIC_TELEMETRY),
+            describe_hal_l1_area<fabric_msgs::FabricTelemetry>(hal, HalL1MemAddrType::FABRIC_TELEMETRY),
             MultiSampleRole::FABRIC_TELEMETRY),
-        .routing_table = describe_hal_l1_area<routing_l1_info_t>(hal, HalL1MemAddrType::ROUTING_TABLE),
+        .routing_table = describe_hal_l1_area<fabric_msgs::routing_l1_info_t>(hal, HalL1MemAddrType::ROUTING_TABLE),
         .eth_fw_mailbox = hal.get_supports_eth_fw_mailbox()
                               ? std::optional(describe_hal_l1_area<uint32_t>(hal, HalL1MemAddrType::ETH_FW_MAILBOX))
                               : std::nullopt,
@@ -245,7 +256,7 @@ Arch describe_arch(const FabricManifestContext& manifest_context) {
         .l1_areas = describe_arch_areas(hal),
         .heartbeat_protocol = describe_heartbeat_protocol(),
         .core_registers = describe_core_registers(hal),
-        .fabric_telemetry_version = FABRIC_TELEMETRY_VERSION,
+        .fabric_telemetry_version = fabric_msgs::FABRIC_TELEMETRY_VERSION,
         .noc_address =
             {
                 .local_bits = hal.get_noc_addr_local_bits(),
