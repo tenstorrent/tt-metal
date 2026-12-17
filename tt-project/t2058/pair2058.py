@@ -23,8 +23,8 @@ import av
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-Q = Path("/home/smarton/fasth3/data/t2058")
-P = Path("/home/smarton/fasth3/private/t2058")
+Q = Path(os.environ.get("T2058_Q", "/home/smarton/fasth3/data/t2058"))
+P = Path(os.environ.get("T2058_P", "/home/smarton/fasth3/private/t2058"))
 W, H, FPS, BAR = 1344, 768, 24, 48
 PROXY = "proxy; Console deployed identity unverified"
 LABELS = {
@@ -223,7 +223,7 @@ def main():
             for i in range(frames)
         )
         write_x264(gen, out / f"grid-{token}.mp4", 2 * W, (H + BAR) * (len(order) // 2))
-    idx = sorted({0, 8, 24, frames // 2, frames - 1})
+    idx = sorted({i for i in (0, 8, 24, frames // 2, frames - 1) if 0 <= i < frames})
     lines = []
     for a in [base] + others:
         cells = [np.asarray(Image.fromarray(rgb(vids[a][i])).resize((W // 2, H // 2), Image.LANCZOS)) for i in idx]

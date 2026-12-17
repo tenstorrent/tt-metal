@@ -3,11 +3,12 @@
 
 Reads the clip rows the driver wrote (out/<arm>/<arm>-<token>.json); timed clips only (no cold clip, no seed 41)."""
 import json
+import os
 import statistics
 import sys
 from pathlib import Path
 
-Q = Path("/home/smarton/fasth3/data/t2058/out")
+Q = Path(os.environ.get("T2058_Q", "/home/smarton/fasth3/data/t2058")) / "out"
 NAME = {
     "hfs": "his Flash 6 fwd Sol (proxy; Console deployed identity unverified)",
     "hfd": "his Flash 6 fwd dense (proxy tree)",

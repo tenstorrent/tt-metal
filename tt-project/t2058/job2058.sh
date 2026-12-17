@@ -109,6 +109,12 @@ if [ -e $O/done ] && [ $rc = 0 ]; then
 fi
 echo "---- last 20 lines of $RUNLOG"; tail -n 20 $RUNLOG | cut -c1-400
 if [ -e $O/stopped ] && [ $rc = 0 ]; then exit 7; fi
+if grep -q -E "Failed: Timeout \(>" $RUNLOG; then   # a cold clip that did not fit (kernels now on disk): send again, at most 3 times
+  TO=$(( $(cat $O/timeouts-$PHASE 2>/dev/null || echo 0) + 1 )); echo $TO > $O/timeouts-$PHASE
+  [ $TO -lt 3 ] && exit 7
+  echo "three jobs ran into the job's time limit inside one clip (cold build of $ARM does not fit in 570 s)" > $O/failed-$PHASE
+  exit 6
+fi
 ERRS=$(( $(cat $O/errors-$PHASE 2>/dev/null || echo 0) + 1 )); echo $ERRS > $O/errors-$PHASE
 if [ $ERRS -ge 2 ]; then
   { echo "two jobs ended with an error; first error line of the last:"; grep -n -m 1 -E "Traceback|Error|FAILED|refus" $RUNLOG | cut -c1-300; } > $O/failed-$PHASE
