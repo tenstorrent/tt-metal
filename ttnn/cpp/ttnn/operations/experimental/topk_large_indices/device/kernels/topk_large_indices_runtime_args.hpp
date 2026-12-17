@@ -20,7 +20,10 @@ enum Reader {
     two_level_cutover = 5,
     block_max_address = 6,
     block_max_row_bytes = 7,
-    two_level_row_stride = 8
+    two_level_row_stride = 8,
+    // 0: the length tensor holds one element for every row. Else its page size in bytes: it holds one element per row.
+    // Always present (the common args are sized to include it), after the two-level slots.
+    metadata_row_page_bytes = 9
 };
 enum Compute { compute_search_length = 0 };
 enum Writer { output_address = 0 };
