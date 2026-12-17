@@ -977,38 +977,50 @@ inline uint64_t debug_att_cmd_buf_src(uint8_t noc_id, uint32_t cmd_buf) {
 // _WITH_ADDR_STATE macros: set_state/with_state keep the operand's base (window and selector) in
 // software and add the per-call address when issuing. Rebuild the operand the same way here, so the
 // sanitizer checks exactly what will be issued.
-#define DEBUG_SANITIZE_NOC_READ_TRANSACTION_WITH_ADDR_AND_SIZE_STATE(noc_id, noc_a_lower, worker_a) \
-    {                                                                                               \
-        while (!noc_cmd_buf_ready(noc_id, read_cmd_buf));                                           \
-        DEBUG_SANITIZE_NOC_READ_TRANSACTION_(                                                       \
-            noc_id,                                                                                 \
-            noc_v3_state_operand(noc_v3_read_state_base[read_cmd_buf], noc_a_lower),                \
-            worker_a,                                                                               \
-            NOC_CMD_BUF_READ_REG(noc_id, read_cmd_buf, NOC_AT_LEN_BE),                              \
-            false);                                                                                 \
+#define DEBUG_SANITIZE_NOC_READ_TRANSACTION_WITH_ADDR_AND_SIZE_STATE(noc_id, noc_a_lower, worker_a)             \
+    {                                                                                                           \
+        while (!noc_cmd_buf_ready(noc_id, read_cmd_buf));                                                       \
+        DEBUG_SANITIZE_NOC_READ_TRANSACTION_(                                                                   \
+            noc_id,                                                                                             \
+            noc_v3_state_operand(                                                                               \
+                noc_v3_read_state_base[read_cmd_buf], noc_v3_read_state_route_mask[read_cmd_buf], noc_a_lower), \
+            worker_a,                                                                                           \
+            NOC_CMD_BUF_READ_REG(noc_id, read_cmd_buf, NOC_AT_LEN_BE),                                          \
+            false);                                                                                             \
     }
-#define DEBUG_SANITIZE_NOC_READ_TRANSACTION_WITH_ADDR_STATE(noc_id, noc_a_lower, worker_a, l)                     \
-    {                                                                                                             \
-        while (!noc_cmd_buf_ready(noc_id, read_cmd_buf));                                                         \
-        DEBUG_SANITIZE_NOC_READ_TRANSACTION_(                                                                     \
-            noc_id, noc_v3_state_operand(noc_v3_read_state_base[read_cmd_buf], noc_a_lower), worker_a, l, false); \
+#define DEBUG_SANITIZE_NOC_READ_TRANSACTION_WITH_ADDR_STATE(noc_id, noc_a_lower, worker_a, l)                   \
+    {                                                                                                           \
+        while (!noc_cmd_buf_ready(noc_id, read_cmd_buf));                                                       \
+        DEBUG_SANITIZE_NOC_READ_TRANSACTION_(                                                                   \
+            noc_id,                                                                                             \
+            noc_v3_state_operand(                                                                               \
+                noc_v3_read_state_base[read_cmd_buf], noc_v3_read_state_route_mask[read_cmd_buf], noc_a_lower), \
+            worker_a,                                                                                           \
+            l,                                                                                                  \
+            false);                                                                                             \
     }
-#define DEBUG_SANITIZE_NOC_WRITE_TRANSACTION_WITH_ADDR_AND_SIZE_STATE(noc_id, noc_a_lower, worker_a) \
-    {                                                                                                \
-        while (!noc_cmd_buf_ready(noc_id, write_cmd_buf));                                           \
-        DEBUG_SANITIZE_NOC_WRITE_TRANSACTION_(                                                       \
-            noc_id,                                                                                  \
-            noc_v3_state_operand(noc_v3_write_state_base[write_cmd_buf], noc_a_lower),               \
-            worker_a,                                                                                \
-            NOC_CMD_BUF_READ_REG(noc_id, write_cmd_buf, NOC_AT_LEN_BE),                              \
-            false);                                                                                  \
+#define DEBUG_SANITIZE_NOC_WRITE_TRANSACTION_WITH_ADDR_AND_SIZE_STATE(noc_id, noc_a_lower, worker_a)                \
+    {                                                                                                               \
+        while (!noc_cmd_buf_ready(noc_id, write_cmd_buf));                                                          \
+        DEBUG_SANITIZE_NOC_WRITE_TRANSACTION_(                                                                      \
+            noc_id,                                                                                                 \
+            noc_v3_state_operand(                                                                                   \
+                noc_v3_write_state_base[write_cmd_buf], noc_v3_write_state_route_mask[write_cmd_buf], noc_a_lower), \
+            worker_a,                                                                                               \
+            NOC_CMD_BUF_READ_REG(noc_id, write_cmd_buf, NOC_AT_LEN_BE),                                             \
+            false);                                                                                                 \
     }
 // _ON takes the command buffer explicitly.
-#define DEBUG_SANITIZE_NOC_WRITE_TRANSACTION_WITH_ADDR_STATE_ON(noc_id, cmd_buf, noc_a_lower, worker_a, l)    \
-    {                                                                                                         \
-        while (!noc_cmd_buf_ready(noc_id, cmd_buf));                                                          \
-        DEBUG_SANITIZE_NOC_WRITE_TRANSACTION_(                                                                \
-            noc_id, noc_v3_state_operand(noc_v3_write_state_base[cmd_buf], noc_a_lower), worker_a, l, false); \
+#define DEBUG_SANITIZE_NOC_WRITE_TRANSACTION_WITH_ADDR_STATE_ON(noc_id, cmd_buf, noc_a_lower, worker_a, l) \
+    {                                                                                                      \
+        while (!noc_cmd_buf_ready(noc_id, cmd_buf));                                                       \
+        DEBUG_SANITIZE_NOC_WRITE_TRANSACTION_(                                                             \
+            noc_id,                                                                                        \
+            noc_v3_state_operand(                                                                          \
+                noc_v3_write_state_base[cmd_buf], noc_v3_write_state_route_mask[cmd_buf], noc_a_lower),    \
+            worker_a,                                                                                      \
+            l,                                                                                             \
+            false);                                                                                        \
     }
 #define DEBUG_SANITIZE_NOC_WRITE_TRANSACTION_WITH_ADDR_STATE(noc_id, noc_a_lower, worker_a, l) \
     DEBUG_SANITIZE_NOC_WRITE_TRANSACTION_WITH_ADDR_STATE_ON(noc_id, write_cmd_buf, noc_a_lower, worker_a, l)
