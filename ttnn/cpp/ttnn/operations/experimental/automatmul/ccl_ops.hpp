@@ -2,9 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// automatmul with the tensor-parallel collectives fused in, on a (1, 4) ring mesh (port of _ccl.py's public API, X8
-// state): all_gather_matmul (y_r = act(gather(x) @ W_r)) and matmul_reduce_scatter (out_r = columns r N/4.. of
-// sum_q x_q @ W_q). Each call shape is priced once (choose_ag / choose_rs: fused vs split, FusedRS1 vs FusedRSD), its
+// automatmul with the tensor-parallel collectives fused in, on every group of one axis of a 2D mesh (QB2's (1, 4);
+// a Galaxy 8 x 4 on axis 0 or 1, GCL), each group a ring where the fabric closes it, else a line (port of _ccl.py's
+// public API, X8 state): all_gather_matmul (y_r = act(gather(x) @ W_r)) and matmul_reduce_scatter (out_r = columns
+// r N/n.. of sum_q x_q @ W_q, n dies per group). Each call shape is priced once (choose_ag / choose_rs: fused vs split, FusedRS1 vs FusedRSD), its
 // per-die programs built (device/ccl), converted to per-die argument tables and launched as one SPMD program per
 // launch where the dies' descriptors agree after conversion (_dispatch.MeshLauncher), else per die.
 
@@ -39,7 +40,7 @@ struct CollectiveWeight {
     uint32_t Nb = 0;                     // "rs": the output block width per die
     uint32_t axis = 1;                   // GCL: the mesh axis the collective runs on (its groups: ring_of)
     bool force_line = false;             // GCL: prepared under the debug hook CCL_LINE=1 (line schedule on a ring)
-    // GCL2 (DESIGN.md 2.47): a ttnn weight read in place in its natural K order (wrap_ag_weight / wrap_rs_weight), not
+    // GCL2 (DESIGN.md 2.48): a ttnn weight read in place in its natural K order (wrap_ag_weight / wrap_rs_weight), not
     // a prepared one. W is then the caller's tensor of the current call only (bound by the call, never kept)
     bool natural = false;
     std::map<std::string, std::shared_ptr<CclCall>> calls;
@@ -63,7 +64,7 @@ CollectiveWeightPtr prepare_rs_weight(
     uint32_t N, tt::tt_metal::DataType dtype, ttnn::experimental::prim::automatmul::Fidelity fid,
     std::optional<uint32_t> axis = std::nullopt);
 
-// GCL2 (DESIGN.md 2.47): a ttnn weight read in place, as tt-metal's fused ops take it: per die [K, N'] (AG: K the
+// GCL2 (DESIGN.md 2.48): a ttnn weight read in place, as tt-metal's fused ops take it: per die [K, N'] (AG: K the
 // gathered width, N' the die's columns; swiglu: N' = 2 n in gate / up tile pairs, tt-metal's fuse_swiglu layout) or
 // [K_r, N] (RS: the row-parallel shard), bf16 / bf8_b / bf4_b / fp32 TILE, DRAM interleaved or DRAM WIDTH_SHARDED
 // (wrap_weight's layouts). The weight object holds the layout only; each call passes the tensor (w_tensor).

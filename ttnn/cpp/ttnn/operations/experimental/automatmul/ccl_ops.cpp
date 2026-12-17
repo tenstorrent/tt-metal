@@ -31,6 +31,7 @@
 #include "device/arg_tables.hpp"
 #include "device/automatmul_device_operation.hpp"
 #include "device/ccl/ccl_program.hpp"
+#include "device/model/clock.hpp"
 #include "device/model/planner.hpp"
 #include "native_matmul.hpp"
 #include "ttnn/global_semaphore.hpp"
@@ -90,7 +91,7 @@ std::optional<int> eth_dir(const M& mesh, const F& src, const F& dst) {
     return out;
 }
 
-// GCL2 (DESIGN.md 2.47, GCL-6): a 2D fabric config (FABRIC_2D, the 2D tori). The fused kernels use the 1D fabric API
+// GCL2 (DESIGN.md 2.48, GCL-6): a 2D fabric config (FABRIC_2D, the 2D tori). The fused kernels use the 1D fabric API
 // (LowLatency 1D headers, 1-hop unicasts), so under a 2D config the collectives run the split paths with tt-metal's own
 // collectives (ttnn::all_gather, reduce_scatter_minimal_async: they take any fabric config) and automatmul's matmul
 template <typename M>
@@ -477,10 +478,13 @@ std::string key_of(const std::string& kind, uint32_t S, const std::optional<std:
 // programs, as _ccl's key (..., _debug.key()))
 std::string call_key(const std::string& kind, uint32_t S, const std::optional<std::string>& act,
                      const std::optional<std::string>& path, const Tensor& x) {
-    return key_of(kind, S, act) + ":" + path.value_or("") + ":" + x_sig(x) + ":" + prim::debug::key();
+    // CLK (DESIGN §2.47): + the pinned clock the plan is priced at (amm.set_clock / AMM_AICLK_MHZ)
+    const auto pin = prim::clk::pin();
+    const std::string pk = pin ? ":clk" + std::to_string(pin->f) + (pin->all ? "a" : "m") : "";
+    return key_of(kind, S, act) + ":" + path.value_or("") + ":" + x_sig(x) + ":" + prim::debug::key() + pk;
 }
 
-// GCL2 (DESIGN.md 2.47): x [..., S, K'] per die, bf16 / bf8_b / bf4_b / fp32 in TILE 32x32, S a multiple of 32: the
+// GCL2 (DESIGN.md 2.48): x [..., S, K'] per die, bf16 / bf8_b / bf4_b / fp32 in TILE 32x32, S a multiple of 32: the
 // leading dims fold into M as a zero-copy [1, 1, M, K'] view (each batch whole tile rows), the output unfolds back.
 // User-input refusals are ValueError (std::invalid_argument).
 struct XFold {
@@ -993,7 +997,7 @@ Tensor all_gather_matmul(
     }
     // fp32 x: two fp32 tiles (8 KiB) exceed the fabric's 4352 B packet payload of the gather's 2-tile packets; a 2D
     // fabric config (GCL-6): the gather kernels use the 1D fabric API. Both: tt-metal's all_gather (natural K order),
-    // then automatmul's matmul (DESIGN.md 2.47)
+    // then automatmul's matmul (DESIGN.md 2.48)
     const bool x32 = idt == prim::Dt::FP32 || ring.geo.L == 0;
     if (x32 && !w.natural) {
         throw std::invalid_argument(std::string("automatmul: ") +
@@ -1183,7 +1187,7 @@ Tensor matmul_reduce_scatter(
     }
     const auto place = out_place(o);
     const auto user_out = out_view(o, S, w.Nb, odt_t);
-    // GCL2 (DESIGN.md 2.47): the fused RS programs serve X8's call (bf16 x and output, DRAM interleaved, a prepared
+    // GCL2 (DESIGN.md 2.48): the fused RS programs serve X8's call (bf16 x and output, DRAM interleaved, a prepared
     // weight, no bias); any other option runs the split path (automatmul's matmul with the option, tt-metal's RS)
     const bool plain = x.dtype() == DataType::BFLOAT16 && odt_t == DataType::BFLOAT16 && !o.bias && !w.natural &&
                        !o.memory_config.has_value() && ring.geo.L > 0;  // GCL2: L 0 = a 2D fabric config (GCL-6)

@@ -42,7 +42,9 @@ std::vector<std::vector<uint32_t>> pair_widths(uint32_t Nt);
 
 // Activation keys (_hw.act_key for the string forms, then act_variant with the default implementation bits).
 std::optional<ActKey> act_key(const std::optional<std::string>& activation);
-std::optional<ActKey> act_variant(const std::optional<ActKey>& key, Dt odt);
+// exact (CLK task 2, DESIGN §2.47): the caller's compute_kernel_config asked math_approx_mode=False: tt-metal's
+// fp32-accurate forms (as ACT_FAST=0) whatever ACT_FAST says
+std::optional<ActKey> act_variant(const std::optional<ActKey>& key, Dt odt, bool exact = false);
 bool is_pair(const std::optional<ActKey>& key);
 uint32_t act_fast(const ActKey& key);
 bool act_fastable(const ActKey& key);
