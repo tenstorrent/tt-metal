@@ -94,7 +94,7 @@ per fidelity phase, which only Quasar models here.
 | `l1_to_srcB(...)` | Delegates to the same place as `l1_to_srcA`, because SrcA and SrcB share the datum layout. |
 | `l1_to_srcS(l1_bytes, l1_format, src_format=None, *, dest_acc=False, geometry=Geometry())` | Not a delegate, because SrcS has its own format rules (`srcs_format`). Float32 keeps full fp32 here, where SrcA truncates it to Tf32, and with `dest_acc` every float except Float16 and Float16_b widens to Float32. `use_srcs=True` is defaulted into the geometry, because SrcS uses a per-slice L1 layout and the buffer must have been *packed* that way. |
 | `l1_to_dest(l1_bytes, l1_format, dest_format, *, dest_acc=False, geometry=Geometry())` | Straight into Dest, bypassing the src registers, so the value keeps **more** mantissa than the same buffer read through `l1_to_srcA`. This is how a feedback loop starts. |
-| `src_to_dest(values, dest_format, current=None)` | Where a math result lands. |
+| `src_to_dest(values, dest_format, current=None, *, mov=False)` | Where a math result lands. |
 | `dest_to_srcA(dest_values, dest_format, src_format)` | The feedback path. Lossy, and the table below says by how much. |
 | `dest_to_srcB(...)` | The same conversion. |
 | `dest_to_l1(dest_values, l1_format, dest_format, *, relu_type, relu_threshold, edge_mask, stoch_rnd, geometry=Geometry())` | The T2 pack, mirroring `l1_to_srcA`. |
@@ -196,11 +196,16 @@ otherwise checks the one supplied against `dest_acc` using
 believable answer at the wrong precision, which looks like a maths bug further
 down the chain.
 
-### `src_to_dest(values, dest_format, current=None)`
+### `src_to_dest(values, dest_format, current=None, *, mov=False)`
 
 Which instruction ran belongs to the operation. What belongs here is **where its
 result lands**. A Dest slot holds only what `dest_format` can represent, and the
 value is rounded on the way **in**, not on the way out to L1.
+
+`mov` marks the write as a MOVA2D or MOVB2D. Where the FPU sets
+`mov_truncates`, as on Quasar, a MOV into a 16-bit Dest **truncates** instead of
+rounding. Wormhole and Blackhole leave it unset, so a MOV rounds there like any
+other write, since their MOV has not been measured.
 
 `current` is Dest's existing contents, which a multi-pass op passes in to
 accumulate rather than replace. The FPU has an accumulate-enable bit, not a
@@ -437,7 +442,7 @@ See [arch.py](arch.py).
 |---|---|
 | `L1Support(name, formats)` | The architecture's L1 format set, the support checks, and the L1 read/write path. Shared by the unpacker and the packer, so it belongs to neither. `name` appears in refusals, so they say `Quasar cannot read Bfp8_b` rather than naming the shared class. |
 | `Unpack(l1, to_src_formats, to_dest_formats, has_srcs)` | The L1-to-src mapping, both legality tables, and whether this architecture has a SrcS register at all. Also the Dest-format derivation, because Dest takes the format the *unpacker* landed in the src register, which makes that question the unpacker's. |
-| `Fpu(l1, mantissa_split)` | The arithmetic, the write to Dest and the Dest-to-src feedback. `mantissa_split` is the explicit mantissa bits the multiplier takes from each operand per fidelity phase: `(7, 7)` on Quasar, and `None` on Wormhole and Blackhole, where it is unmodelled and says so. |
+| `Fpu(l1, mantissa_split, mov_truncates)` | The arithmetic, the write to Dest and the Dest-to-src feedback. `mantissa_split` is the explicit mantissa bits the multiplier takes from each operand per fidelity phase: `(7, 7)` on Quasar, and `None` on Wormhole and Blackhole, where it is unmodelled and says so. `mov_truncates` is whether a MOV into a 16-bit Dest truncates, set only on Quasar. |
 | `Pack(l1, to_l1_formats, edge_mask_masked_when_set, promotes_outlier_to_32_bit_dest)` | The Dest-to-L1 legality table, the edge-mask polarity, and the harness's outlier promotion. |
 
 An empty table means **unmodelled at that level of detail**, and a weaker check

@@ -66,14 +66,14 @@ class DataCopyGolden(Golden):
                 chain.then(
                     # The only operand, so index 0 even for SrcB.
                     unpack(cfg, source=In(0, tile), into=register, index=0),
-                    # A MOV, which truncates into a 16-bit Dest. A 32-bit
-                    # Dest holds every src datum exactly.
+                    # A MOV, which on Quasar truncates into a 16-bit Dest. A
+                    # 32-bit Dest holds every src datum exactly.
                     self.src_to_dest(
                         cfg,
                         lambda regs: regs[register],
                         reads=(register,),
                         into=Dest(tile),
-                        truncate=True,
+                        mov=True,
                     ),
                 )
             chain.then(self.dest_to_l1(cfg, into=Out(tile), source=Dest(tile)))
