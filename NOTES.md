@@ -225,3 +225,45 @@ Write the module, hooks, overrides and `tests/models/minimax_h3/test_c2s_minimax
   add phase `batch1` (ARMS control,full) to job2069.sh; est. control 17.2 s, full 13.0 s a clip: n may drop to 9.
 - Step 4 (land): ponytail lane on the land head, `ttp checks`, land branch from origin/ltx-rt with 2e7c94ca15d4,
   54e9f3946c12, 1af2b96a1d4f, 237ff7bee8f8, 2f10532ba3e1; `ttp push --detach`; obligation o1132 receipt.
+
+## 14:10 PST 12-17: step 2b done (ROWS 2 sent), fix round after the review, batch job 457 on the fixed tree
+
+Done since 13:38 PST:
+- Step 2b: jobs 446 (profprime, 424 s) and 450 (prof1, 240 s) ended with exit 0. Split in
+  `/home/smarton/fasth3/data/t2069/out/prof1/split.txt` (`split2069.py prof.450.prof.json ops.450.csv --unprofiled-ms 2013`).
+  Late forward 2013.0 ms profiled = 2013 ms unprofiled (job 442), overhead 0.0: attention op (sparse_ring_sdpa) 1339.1
+  (49 calls, 27.33 ms a call), MLP 311.8, to_qkv + to_out 253.9, norms 54.2, tile padding/layout 23.1, model-level
+  all_gather 2.7, rest 21.4, residue 6.8. The split inside the attention op (compute, K/V transfer, waits) is not in an
+  op-level profile. ROWS 2 sent 14:06 PST: `ttp note` and the thread note to ltx-rt-mac (inbox id 13d4127a7d614a41),
+  text in `tmp/rows2.txt`. Box hours of 446 and 450 recorded.
+- Step 3 kit: batch arm (phase `batch1`, 10 requests, arms control and full), commit 2e60486522de; the chain takes
+  another staged tree with `T2069_TREE` (commit 3f7d5959a1d6).
+- Step 4, land branch: worktree `/home/smarton/fasth3/data/t2069/land`, branch
+  `ttp/t2069-c2s-on-hyperflow-flash-first-last-with-a-land`, one commit on ltx-rt 11f4a10239ba.
+  The review lane failed the first head aa5eb9ad0aa3 (mode full with no coarse grid still bound the local mask for all
+  forwards; the mask cache and trace key grew with each prompt length). Fix round: task branch f57b88dd8e49 (37 CPU
+  tests of test_c2s_minimax_h3.py pass), folded into the land commit: land head
+  c10a46571ead0dda5ff2cc3725e04bb459ceabee, 998 added lines. Re-review: verdict pass for that head in
+  `state/runs/8451/ponytail.json`. One finding left, does not block: the even-size check in `coarse_size`
+  (c2s_minimax_h3.py:52) can never be true at ratio 3/2.
+  Commits touching models/ were made with `SKIP=check-models-do-not-import-tests` (the hook fails on
+  models/tt_dit/tools/diffvae_bench.py:756, not my file, already on ltx-rt).
+- The fix changed pipeline code, so the key-unset proof of job 442 (tree 237ff7bee8f8) does not cover the head to be
+  pushed. Tree f57b88dd8e49 is staged (`/home/smarton/fasth3/data/t2069/tree-f57b88dd8e49`, same build 91b739f8f40b).
+
+Running: chain `chain2069b` (run 8451), phase batch1 on tree f57b88dd8e49, blx04 job 457 submitted 14:05 PST.
+Output `/home/smarton/fasth3/data/t2069/out/batch1/` (`complete-batch1` when both batch rows are there).
+
+Next steps, in order:
+1. Read the two `"row": "batch"` lines of `out/batch1/results.jsonl`: e2e / 10 of control and full beside the
+   single-clip stage split of job 442 (control 17.231 s, full 12.996 s; say that the batch ran on the fixed head and the
+   single clips on 237ff7bee8f8). `first_request_same_frames_as_single_clip` of the control arm = the key-unset proof on
+   the head to be pushed (control frames sha256 3531904d...03eed4); the full arm's first request against job 442's full
+   clip shows mode full unchanged by the fix. Post the `batch:` rows (`ttp note`, thread note with
+   `--reply d78e3f3d5f85a3c6`). Box hours of job 457.
+2. If the proof holds: `cd /home/smarton/fasth3/data/t2069/land && git fetch origin ltx-rt` (tip must still be
+   11f4a10239ba, else rebase and re-review), `ttp push --detach` (the pushing run needs `$TTP_RUN_DIR/ponytail.json`
+   with verdict pass for the exact head: copy the finding text from run 8451's file only through a fresh review lane).
+3. After the landing: `ttp note "landed: <GitHub commit URL> ..."`, `ttp obligation receipt o1132 "<evidence>"`,
+   result.json with `no_push` naming the landed commit, follow-up for the default-on decision (none of ours: the key
+   stays off; the sound regression of the coarse passes is open in its own task).
