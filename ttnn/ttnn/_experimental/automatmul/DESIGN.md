@@ -10642,24 +10642,29 @@ own.py, gap.py, tail.py on 288011 s48 / s416 / s28 / s48x, and 288412's writer z
 sub84_m32 in place, QB2 (forced; priced before -> FIT3 / measured 286847 / 288011): pcn 4 ibw 8 16.26 -> 17.36 /
 17.21, pcn 4 ibw 16 16.22 -> 17.38 / 17.56, pcn 2 ibw 8 16.60 -> 18.59 / 18.08, pcn 2 ibw 16 16.98 -> 18.24 / 18.58:
 the pick moves to the measured fastest (pcn 4 ibw 8); pcn 2's ibw 8 / 16 order stays inverted (BLK-1's depth loss,
-unpriced). 551-config accuracy (against 0c6052e7798): stamped -0.007 / 0.067 -> -0.005 / 0.067, solved +0.006 / 0.057
--> +0.007 / 0.057; 1D-strip QB2 solved -0.041 / 0.053 -> -0.022 / 0.041, Galaxy -0.015 / 0.083 -> +0.004 / 0.077;
-1D-il QB2 +0.016 / 0.096 -> +0.023 / 0.096, Galaxy +0.047 / 0.107 -> +0.052 / 0.109 (its over-priced cells, tra_m32
-at ibw 2-4 and the stock-reader il_head, are other terms); picks stamped -0.016 / 0.057 -> -0.014 / 0.056; 2D and
-BANDS unchanged. 830 runs: 4 picks move, 85 prices move, all 1D picks (+0.06 to +7.0 %, the largest sub84 / sub86o /
-wl1ws; one -0.9 %); planning time unchanged (the slowest case re-timed serially: 42 ms warm on both trees):
-- QB2 sub84_m32 in place: pcn 4 ibw 16 -> ibw 8 (16.22 -> 17.36): the link term above; measured faster (17.21 against
-  17.56 / 17.48).
-- Galaxy tra_m32 prep: pcn 1 ibw 16 (64 cores) -> pcn 2 ibw 16 (32 cores), 13.47 / 13.51 -> 13.86 / 13.84: a near tie
-  (0.03 us) flipped by the writer tail, both tails now door-bound (the door pace + the fence read's service and
-  return) and pcn 2's door pace the shorter. pcn 2 measured 13.55 on the Galaxy (551 set); pcn 1 not.
-- Galaxy il_q27_inproj_m128 prep: ibw 16 -> ibw 20 (74.70 -> 74.92; ibw 16 now 75.02): the base had ibw 20 0.03 us
+unpriced). Offline on the merge with 4b318923f34 (HRV2, PLN2, GCL2, USE2, R2D, PV merged): 551-config accuracy stamped
+-0.011 / 0.066 -> -0.009 / 0.066, solved +0.003 / 0.056 -> +0.005 / 0.056; 1D-strip QB2 solved -0.037 / 0.052 ->
+-0.018 / 0.040, Galaxy -0.009 / 0.083 -> +0.009 / 0.080; 1D-il QB2 +0.016 / 0.096 -> +0.023 / 0.096, Galaxy +0.047 /
+0.107 -> +0.052 / 0.109 (its over-priced cells, tra_m32 at ibw 2-4 and the stock-reader il_head, are other terms);
+picks stamped -0.018 / 0.056 -> -0.017 / 0.055; 2D and BANDS unchanged. 830 runs: 2 picks move, 85 prices move, all 1D
+(+0.06 to +7.0 %, the largest sub84 / sub86o / wl1ws); planning time unchanged (the slowest case re-timed serially: 42
+ms warm on both trees); 1D_FIT3=0 reproduces the base's 332 prices exactly.
+- QB2 sub84_m32 in place: pcn 4 ibw 16 -> ibw 8 (16.22 -> 17.36): the link term above. Device (exabox 290056,
+  qb2-120-p03t06 d0, e68c9be7906, ABBA, the old arm AMM_DEBUG=1D_FIT3=0): new 17.157 / 17.156 us, old 17.503 / 17.503
+  (-2.0 %); tt-metal's best (1d_in0 g8x2 ibw8 pcn4) 17.745 / 17.730.
+- Galaxy il_q27_inproj_m128 prep: ibw 16 -> ibw 20 (74.69 -> 74.92; ibw 16 now 75.02): the base had ibw 20 0.03 us
   cheaper inside the tie band; the posted page's flits make the writer chain bind behind the last block's four
-  subblocks, more at ibw 16 (the shorter pack interval). ibw 20 measured 69.37 on the Galaxy (551 set); ibw 16 not.
-- QB2 die 3 t5120_m128 prep (L1 in and out): ibw 8 -> ibw 10 (65.28 -> 64.67): not a FIT3 mechanism. Its T(f) steps
-  down 1.0 us between f = 1.1499 and 1.1505 GHz (pinned, without FIT3: 65.466 / 64.495); the preamble's +0.18 us at
-  every f moves ibw 10's clock fixed point above the step (1.1505) where it was below it (1.1499). Open: the step.
-Device checks of the four moves: §4 FIT-3.
+  subblocks, more at ibw 16 (the shorter pack interval). Device (290057, bh-glx-110-a08u20 d0): new 68.858 / 69.230,
+  old 68.924 / 69.274 (-0.08 %, a tie); tt-metal 85.95 / 85.93.
+On the pre-merge base (0c6052e7798) two more picks moved and were measured in the same jobs: Galaxy tra_m32 prep pcn 1
+-> pcn 2 (a 0.03 us near tie; on the job's die both arms planned pcn 1 ibw 16: 13.656 / 13.654 against 13.656 / 13.653,
+tt-metal 16.02) and QB2 d3 t5120_m128 prep ibw 8 -> ibw 10 (290056 d3: new 64.991 / 65.006, old 63.799 / 63.770,
++1.9 %, tt-metal 80.39 / 80.41). The latter was not a FIT3 mechanism: the base's T(f) stepped down 1.0 us between f =
+1.1499 and 1.1505 GHz (the door channel term rd1ch, 4314 -> 4245 cycles a block), and the preamble's +0.18 us moved
+ibw 10's clock fixed point across the step. PLN2's closed-form door pricing (in 4b318923f34) removed the step: on the
+merge neither move happens (t5120 d3 keeps ibw 8: 65.32 against ibw 10 65.49).
+io (test_automatmul_io transpose_b + weight_tiles): 19 passed on QB2 and on the Galaxy. No kernel changed (no race or krn
+audit needed).
 
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
@@ -13218,7 +13223,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   17.21. Open: (a) OVH's split (FIT-3b): stamp the in-trace launch gap of a 1D and a 2D program in own clocks (BSM's
   call slots) and replace OVH by T_LAUNCH + the replay share + what the 1D launch adds; (b) the last-served reader
   term rides on l1_resp_link, which reads the die's physical columns (HRV2's harvest-free planning must bound it);
-  (c) the clock-solve step of QB2 d3 t5120_m128 prep ibw 10 at 1.150 GHz.
+  (c) closed: the clock-solve step of QB2 d3 t5120_m128 prep at 1.150 GHz was the base's door term, gone with PLN2.
 
 ## 5. Contradictions between sources (latest state)
 
