@@ -1841,13 +1841,13 @@ inline void calculate_bitonic_topk_rebuild(
 // Fused-key stable topk sweeps (see _topk_fuse_tile_/_topk_defuse_tile_).
 // largest is the op's GLOBAL sort order; fuse runs once per fresh 2-tile slab, defuse once on the
 // final output tiles.
-template <bool APPROXIMATION_MODE, bool largest>
+template <bool /*APPROXIMATION_MODE*/, bool largest>
 inline void calculate_topk_fuse() {
     _topk_fuse_tile_<largest>();
 }
 
 template <
-    bool APPROXIMATION_MODE,
+    bool /*APPROXIMATION_MODE*/,
     bool largest,
     std::uint32_t index_store_mode = static_cast<std::uint32_t>(InstrModLoadStore::INT32)>
 inline void calculate_topk_defuse(std::uint32_t num_tiles) {

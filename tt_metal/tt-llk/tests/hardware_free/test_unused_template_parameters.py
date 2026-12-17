@@ -21,7 +21,11 @@ SFPU_TARGETS = {
     "ckernel_sfpu_abs.h": {"calculate_abs": ("APPROXIMATION_MODE",)},
     "ckernel_sfpu_activations.h": {"hardsigmoid_init": ("APPROXIMATION_MODE",)},
     "ckernel_sfpu_add_int.h": {"_add_int_": ("APPROXIMATION_MODE",)},
-    "ckernel_sfpu_binary.h": {"calculate_sfpu_binary": ("APPROXIMATION_MODE",)},
+    "ckernel_sfpu_binary.h": {
+        "calculate_sfpu_binary": ("APPROXIMATION_MODE",),
+        "calculate_sfpu_binary_mul": ("APPROXIMATION_MODE",),
+        "calculate_sfpu_binary_div": ("APPROXIMATION_MODE",),
+    },
     "ckernel_sfpu_binary_bitwise.h": {
         "calculate_sfpu_binary_bitwise": ("APPROXIMATION_MODE",)
     },
@@ -53,7 +57,11 @@ SFPU_TARGETS = {
         "log_init": ("APPROXIMATION_MODE",),
     },
     "ckernel_sfpu_max_pool_indices.h": {
-        "_calculate_max_pool_with_indices_": ("APPROXIMATION_MODE", "ITERATIONS")
+        "_calculate_max_pool_with_indices_": ("APPROXIMATION_MODE", "ITERATIONS"),
+        "_calculate_max_pool_with_indices_generic_": (
+            "APPROXIMATION_MODE",
+            "ITERATIONS",
+        ),
     },
     "ckernel_sfpu_mul_int.h": {
         "_init_mul_int_": ("APPROXIMATION_MODE",),
@@ -100,6 +108,8 @@ SFPU_TARGETS = {
     "ckernel_sfpu_topk.h": {
         "_bitonic_topk_merge": ("APPROXIMATION_MODE",),
         "_bitonic_topk_rebuild": ("APPROXIMATION_MODE",),
+        "calculate_topk_fuse": ("APPROXIMATION_MODE",),
+        "calculate_topk_defuse": ("APPROXIMATION_MODE",),
     },
     "ckernel_sfpu_trigonometry.h": {
         "_calculate_cosine_": ("ITERATIONS",),

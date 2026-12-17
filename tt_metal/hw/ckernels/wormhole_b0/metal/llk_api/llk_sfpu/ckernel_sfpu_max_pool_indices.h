@@ -183,7 +183,7 @@ inline void _calculate_max_pool_with_indices_(
  * Note this function is only implemented for ROW_MAJOR data layout, so when _init_max_pool_with_indices_ is called
  * it must be called with layout=DataLayout::ROW_MAJOR.
  */
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS, bool accumulate = false>
+template <bool /*APPROXIMATION_MODE*/, bool is_fp32_dest_acc_en, int /*ITERATIONS*/, bool accumulate = false>
 inline void _calculate_max_pool_with_indices_generic_(
     const std::uint32_t values_tile_idx, const std::uint32_t indices_tile_idx, const std::uint32_t chunk) {
     // size of each tile in Dest is 64 rows
