@@ -17,7 +17,7 @@ from ttml.common.utils import get_tt_metal_runtime_root, set_seed
 from ttml.trainers import GRPOTrainer, TrainerCallback, get_grpo_config
 
 from calc_gsm8k_utils import (
-    CalculatorTool,
+    calculator,
     correctness_reward,
     load_calc_gsm8k,
     no_answer_penalty,
@@ -111,7 +111,7 @@ if __name__ == "__main__":
         config=grpo_config,
         reward_funcs=[correctness_reward, tool_use_reward, no_answer_penalty, repeated_call_penalty],
         optimizer_dict=raw["training_config"]["optimizer"],
-        tools=[CalculatorTool()],
+        tools=[calculator],
         callbacks=[CompletionsWriter(grpo_config.output_dir), WeightChange()],
     )
     grpo_trainer.train()

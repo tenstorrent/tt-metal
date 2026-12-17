@@ -19,7 +19,6 @@ import pytest
 from transformers import AutoTokenizer
 from ttml.trainers.grpo_trainer.tool_calling import (
     Qwen3ToolCallParser,
-    Tool,
     ToolCall,
     generate_tool_turns,
     run_tool_calls,
@@ -29,25 +28,23 @@ MODEL_ID = "Qwen/Qwen3-1.7B"
 _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
 
 
-class CalculatorTool(Tool):
-    name = "calculator"
-    description = "Evaluate one arithmetic expression with + - * /."
-    parameters = {
-        "type": "object",
-        "properties": {"expression": {"type": "string", "description": "For example 17*23"}},
-        "required": ["expression"],
-    }
+def calculator(expression: str):
+    """
+    Evaluate one arithmetic expression with + - * /.
 
-    def call(self, arguments: dict) -> str:
-        def evaluate(node):
-            if isinstance(node, ast.BinOp) and type(node.op) in _OPS:
-                return _OPS[type(node.op)](evaluate(node.left), evaluate(node.right))
-            if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-                return node.value
-            raise ValueError(f"unsupported expression {arguments['expression']!r}")
+    Args:
+        expression: For example 17*23
+    """
 
-        value = evaluate(ast.parse(arguments["expression"], mode="eval").body)
-        return str(int(value)) if float(value).is_integer() else str(value)
+    def evaluate(node):
+        if isinstance(node, ast.BinOp) and type(node.op) in _OPS:
+            return _OPS[type(node.op)](evaluate(node.left), evaluate(node.right))
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        raise ValueError(f"unsupported expression {expression!r}")
+
+    value = evaluate(ast.parse(expression, mode="eval").body)
+    return str(int(value)) if float(value).is_integer() else str(value)
 
 
 @pytest.fixture(scope="module", params=["Qwen/Qwen3-1.7B", "Qwen/Qwen3-1.7B-Base"])
@@ -129,17 +126,12 @@ def test_qwen3_tool_response_text_matches_chat_template(qwen3_tokenizer):
     assert rendered.endswith("<|im_end|>" + Qwen3ToolCallParser(qwen3_tokenizer).tool_response_text(["R1", "R2"]))
 
 
-class _BrokenTool(Tool):
-    name = "broken"
-    description = "Always fails."
-    parameters = {"type": "object", "properties": {}}
-
-    def call(self, arguments: dict) -> str:
-        raise RuntimeError("boom")
+def broken():
+    raise RuntimeError("boom")
 
 
 def test_run_tool_calls():
-    tools = {"calculator": CalculatorTool(), "broken": _BrokenTool()}
+    tools = {"calculator": calculator, "broken": broken}
     calls = [
         ToolCall("calculator", {"expression": "17*23"}),
         ToolCall("nope", {}),
@@ -190,7 +182,7 @@ def test_generate_tool_turns_five_tool_turns(qwen3_tokenizer):
     completions, logprobs, loss_masks = generate_tool_turns(
         sampler,
         prompts,
-        tools={"calculator": CalculatorTool()},
+        tools={"calculator": calculator},
         parser=parser,
         max_turns=8,
         max_tool_response_chars=2048,
@@ -225,7 +217,7 @@ def test_generate_tool_turns_stops_at_max_turns(qwen3_tokenizer):
     completions, _, _ = generate_tool_turns(
         sampler,
         [[1]],
-        tools={"calculator": CalculatorTool()},
+        tools={"calculator": calculator},
         parser=Qwen3ToolCallParser(qwen3_tokenizer),
         max_turns=2,
         max_tool_response_chars=2048,
@@ -240,12 +232,12 @@ def test_tokenize_prompts_writes_tool_schemas(qwen3_tokenizer):
     from ttml.trainers.grpo_trainer.rollout_batch_source import tokenize_prompts
 
     chat = Dataset.from_list([{"prompt": [{"role": "user", "content": "What is 17*23?"}], "answer": 391}])
-    prompts, extra = tokenize_prompts(chat, qwen3_tokenizer, 1, tools=[CalculatorTool()])
+    prompts, extra = tokenize_prompts(chat, qwen3_tokenizer, 1, tools=[calculator])
     text = qwen3_tokenizer.decode(prompts[0])
     assert '"name": "calculator"' in text and text.endswith("<|im_start|>assistant\n")
     assert extra == {"answer": [391]}
     plain = Dataset.from_list([{"prompt": "plain text", "answer": 1}])
-    prompts, _ = tokenize_prompts(plain, qwen3_tokenizer, 1, tools=[CalculatorTool()])
+    prompts, _ = tokenize_prompts(plain, qwen3_tokenizer, 1, tools=[calculator])
     assert prompts == [qwen3_tokenizer.encode("plain text", add_special_tokens=False)]
 
 
@@ -318,7 +310,7 @@ def sampler():
         max_batch_size=2,
         max_seq_len=4096,
         multi_turn=MultiTurnConfig(max_turns=8),
-        tools=[CalculatorTool()],
+        tools=[calculator],
     ) as s:
         yield s
 
@@ -326,13 +318,13 @@ def sampler():
 def _task_ids(tokenizer, numbers):
     messages = [{"role": "user", "content": TASK.format(**numbers)}]
     return tokenizer.apply_chat_template(
-        messages, tools=[CalculatorTool().schema()], add_generation_prompt=True, tokenize=True, return_dict=False
+        messages, tools=[calculator], add_generation_prompt=True, tokenize=True, return_dict=False
     )
 
 
 def _tool_tokens(tokenizer, turn):
     parser = Qwen3ToolCallParser(tokenizer)
-    results = run_tool_calls(parser.parse(turn), {"calculator": CalculatorTool()}, 2048)
+    results = run_tool_calls(parser.parse(turn), {"calculator": calculator}, 2048)
     return tokenizer.encode(parser.tool_response_text(results), add_special_tokens=False)
 
 

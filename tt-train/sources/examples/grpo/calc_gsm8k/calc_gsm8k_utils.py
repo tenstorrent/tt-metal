@@ -12,9 +12,7 @@ import re
 from typing import List, Optional
 
 from datasets import Dataset, load_dataset
-from transformers.utils import get_json_schema
 from ttml.datasets.gsm8k import ANSWER_CLOSE, ANSWER_OPEN
-from ttml.trainers import Tool
 
 SYSTEM_PROMPT = (
     "You are a careful math assistant. Solve the problem step by step. "
@@ -80,20 +78,6 @@ def calculator(expression: str) -> str:
         return "Error: division by zero"
     except (SyntaxError, ValueError, TypeError, OverflowError) as exc:
         return f"Error: could not evaluate {expression!r} ({exc})"
-
-
-class CalculatorTool(Tool):
-    """``calculator`` with the schema that transformers makes from its docstring, as in the SFT data."""
-
-    name = "calculator"
-    description = get_json_schema(calculator)["function"]["description"]
-    parameters = get_json_schema(calculator)["function"]["parameters"]
-
-    def schema(self) -> dict:
-        return get_json_schema(calculator)
-
-    def call(self, arguments: dict) -> str:
-        return calculator(**arguments)
 
 
 def _prompt(question: str) -> list:

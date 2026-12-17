@@ -31,7 +31,7 @@ from ttml.common.utils import repeat_interleave
 
 from ..grpo_trainer import MultiTurnConfig, RolloutBatch, RolloutSampler
 from ..rollout_batch_source import pad_logprobs, validate_rollout_batch
-from ..tool_calling import Qwen3ToolCallParser, Tool, generate_tool_turns
+from ..tool_calling import Qwen3ToolCallParser, generate_tool_turns
 
 OptimizationsFn = Callable[[int, str], Any]
 
@@ -72,7 +72,7 @@ class TTTRolloutSampler(RolloutSampler):
         min_num_blocks: int = 1024,
         dummy_weights: bool = False,
         multi_turn: Optional[MultiTurnConfig] = None,
-        tools: Sequence[Tool] = (),
+        tools: Sequence[Callable[..., str]] = (),
     ) -> None:
         if (multi_turn is None) != (not tools):
             raise ValueError("TTTRolloutSampler: 'tools' and 'multi_turn' go together; set both or neither.")
@@ -84,7 +84,7 @@ class TTTRolloutSampler(RolloutSampler):
         self._max_completion_length: int = int(max_completion_length)
         self._weight_version: int = -1 if dummy_weights else 0
         self._multi_turn = multi_turn
-        self._tools: Dict[str, Tool] = {tool.name: tool for tool in tools}
+        self._tools: Dict[str, Callable[..., str]] = {tool.__name__: tool for tool in tools}
         self._tool_call_parser = (
             Qwen3ToolCallParser(AutoTokenizer.from_pretrained(model_source)) if multi_turn is not None else None
         )

@@ -44,7 +44,6 @@ from ttml.modules import RunMode
 from ..callback import TrainerCallback
 from .distributed import BatchLayout, exit_on_error, init_distributed_training, is_rollout_rank, resolve_batch_layout
 from .grpo_ttml_model import CHECKPOINT_FILE, setup_ttml_model
-from .tool_calling import Tool
 
 if TYPE_CHECKING:
     from .rollout_batch_source import RolloutBatchSource, ScoredRolloutBatch
@@ -147,7 +146,7 @@ def build_rollout_sampler(
     mesh_device: Any = None,
     remote_rollout: Optional[RemoteRolloutConfig] = None,
     multi_turn: Optional[MultiTurnConfig] = None,
-    tools: Sequence[Tool] = (),
+    tools: Sequence[Callable[..., str]] = (),
 ) -> RolloutSampler:
     """Build the :class:`RolloutSampler` named by ``source``.
 
@@ -1223,7 +1222,7 @@ class GRPOTrainer:
         optimizer_dict: Optional[dict] = None,
         callbacks: Optional[List[Any]] = None,
         reward_funcs: Optional[List[Callable[..., List[float]]]] = None,
-        tools: Sequence[Tool] = (),
+        tools: Sequence[Callable[..., str]] = (),
     ) -> None:
         """
         Args:
@@ -1238,7 +1237,7 @@ class GRPOTrainer:
             config: The run's :class:`GRPOConfig`. Its ``precision`` block is
                 applied once, right after the model is built and before its
                 weights or a trainer checkpoint load.
-            tools: Tools the model can call; needs ``config.multi_turn``.
+            tools: Functions the model can call; needs ``config.multi_turn``.
 
         The trainer opens the device and builds the policy model and tokenizer
         (``self.model`` / ``self.tokenizer``) with
@@ -1273,12 +1272,12 @@ class GRPOTrainer:
         tools = list(tools)
         if (config.multi_turn is None) != (not tools):
             raise ValueError("GRPOTrainer: 'tools' and grpo_config.multi_turn go together; set both or neither.")
-        if len({tool.name for tool in tools}) != len(tools):
+        if len({tool.__name__ for tool in tools}) != len(tools):
             raise ValueError("GRPOTrainer: two tools have the same name.")
 
         # Constructor inputs (immutable during ``train``).
         self.config = config
-        self.tools: List[Tool] = tools
+        self.tools: List[Callable[..., str]] = tools
         self.optimizer_dict = optimizer_dict
         self.callbacks: List[Any] = list(callbacks or [])
         self.model_source = model_source

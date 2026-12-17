@@ -27,7 +27,7 @@ from ttml.trainers.grpo_trainer.remote_rollout.ttt_eval import (
     score_sample,
 )
 
-from calc_gsm8k_utils import CalculatorTool, float_gold, load_calc_gsm8k, load_gsm_hard
+from calc_gsm8k_utils import calculator, float_gold, load_calc_gsm8k, load_gsm_hard
 
 DATASETS = {"calc-gsm8k": lambda: load_calc_gsm8k("test"), "gsm-hard": load_gsm_hard}
 
@@ -48,7 +48,6 @@ def main() -> None:
     ap.add_argument("--mesh-shape", type=int, nargs=2, default=[1, 4], help="Mesh rows and columns.")
     args = ap.parse_args()
 
-    tool = CalculatorTool()
     ks = [k for k in (1, 2, 4, 8, 16) if k <= args.n_samples]
     for name in args.datasets:
         rows = DATASETS[name]()
@@ -60,7 +59,7 @@ def main() -> None:
             tokenizer = AutoTokenizer.from_pretrained(path)
             prompts = [
                 tokenizer.apply_chat_template(
-                    p, tools=[tool.schema()], add_generation_prompt=True, tokenize=True, return_dict=False
+                    p, tools=[calculator], add_generation_prompt=True, tokenize=True, return_dict=False
                 )
                 for p in rows["prompt"]
             ]
@@ -74,7 +73,7 @@ def main() -> None:
                 max_seq_len=args.max_seq_len,
                 mesh_shape=args.mesh_shape,
                 multi_turn=MultiTurnConfig(max_turns=args.max_turns),
-                tools=[tool],
+                tools=[calculator],
             )
             texts = [[tokenizer.decode(s, skip_special_tokens=False) for s in q] for q in completions]
             hits = [

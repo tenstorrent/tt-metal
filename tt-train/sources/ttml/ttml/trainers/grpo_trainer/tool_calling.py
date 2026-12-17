@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tool calling for multi-turn GRPO rollouts: the Tool interface, the tool-call parser of each model family,
+"""Tool calling for multi-turn GRPO rollouts: the tool-call parser of each model family,
 and the turn loop on top of a sampler's ``generate_and_get_log_probs``."""
 
 from __future__ import annotations
@@ -11,25 +11,7 @@ import json
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, List, Mapping, Optional, Tuple
-
-
-class Tool(ABC):
-    """One tool that the model can call. Subclass it and pass instances to ``GRPOTrainer(tools=...)``."""
-
-    name: str
-    description: str
-    parameters: dict
-
-    @abstractmethod
-    def call(self, arguments: dict) -> str:
-        """Run the tool. The return value is the tool response text."""
-
-    def schema(self) -> dict:
-        return {
-            "type": "function",
-            "function": {"name": self.name, "description": self.description, "parameters": self.parameters},
-        }
+from typing import Any, Callable, List, Mapping, Optional, Tuple
 
 
 @dataclass
@@ -100,7 +82,7 @@ class Qwen3ToolCallParser(ToolCallParser):
         return full[len(prefix) :]
 
 
-def run_tool_calls(calls: List[ToolCall], tools: Mapping[str, Tool], max_chars: int) -> List[str]:
+def run_tool_calls(calls: List[ToolCall], tools: Mapping[str, Callable[..., str]], max_chars: int) -> List[str]:
     """Run each call in order. Errors go back to the model as the tool response."""
     results = []
     for call in calls:
@@ -111,7 +93,7 @@ def run_tool_calls(calls: List[ToolCall], tools: Mapping[str, Tool], max_chars: 
             result = f"Error: invalid tool call (unknown tool {call.name!r})"
         else:
             try:
-                result = str(tool.call(call.arguments))
+                result = str(tool(**call.arguments))
             except Exception as e:
                 result = f"Error: invalid tool call ({e})"
         results.append(result[:max_chars])
@@ -122,7 +104,7 @@ def generate_tool_turns(
     sampler: Any,
     prompts: List[List[int]],
     *,
-    tools: Mapping[str, Tool],
+    tools: Mapping[str, Callable[..., str]],
     parser: ToolCallParser,
     max_turns: int,
     max_tool_response_chars: int,

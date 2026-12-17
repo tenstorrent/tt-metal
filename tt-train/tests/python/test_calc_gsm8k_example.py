@@ -11,6 +11,7 @@ import os
 
 import pytest
 from transformers import AutoTokenizer
+from transformers.utils import get_json_schema
 from ttml.trainers.grpo_trainer.tool_calling import Qwen3ToolCallParser, ToolCall, run_tool_calls
 
 _UTILS = os.path.join(
@@ -43,11 +44,11 @@ SFT_DATA_TOOLS = (
 
 
 def test_calculator_tool_schema_equals_the_sft_data():
-    assert [calc.CalculatorTool().schema()] == json.loads(SFT_DATA_TOOLS)
+    assert [get_json_schema(calc.calculator)] == json.loads(SFT_DATA_TOOLS)
 
 
 def test_calculator_tool_without_expression_is_an_invalid_call():
-    tools = {"calculator": calc.CalculatorTool()}
+    tools = {"calculator": calc.calculator}
     assert run_tool_calls([ToolCall("calculator", {})], tools, 2048)[0].startswith("Error: invalid tool call")
     assert run_tool_calls([ToolCall("calculator", {"expression": "6*7"})], tools, 2048) == ["42"]
 

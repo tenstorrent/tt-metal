@@ -66,7 +66,6 @@ from ttml.trainers import (
     MultiTurnConfig,
     RolloutBatch,
     RolloutSampler,
-    Tool,
     TrainerCallback,
     get_grpo_config,
 )
@@ -913,15 +912,12 @@ def test_grpo_config_rejects_multi_turn_in_process(expect_error):
         GRPOConfig(**_HOST_GRPO_CONFIG, multi_turn=MultiTurnConfig(max_turns=2))
 
 
-class _NamedTool(Tool):
-    description = "Test tool."
-    parameters = {"type": "object", "properties": {}}
-
-    def __init__(self, name):
-        self.name = name
-
-    def call(self, arguments):
+def _named_tool(name):
+    def tool():
         return ""
+
+    tool.__name__ = name
+    return tool
 
 
 @pytest.mark.parametrize(
@@ -948,7 +944,7 @@ def test_grpo_trainer_checks_tools(expect_error, with_multi_turn, tool_names, me
             config=config,
             reward_funcs=[lambda **kwargs: [0.0]],
             optimizer_dict={"type": "AdamW"},
-            tools=[_NamedTool(name) for name in tool_names],
+            tools=[_named_tool(name) for name in tool_names],
         )
 
 

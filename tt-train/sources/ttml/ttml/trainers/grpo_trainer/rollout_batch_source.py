@@ -13,7 +13,6 @@ import numpy as np
 from ttml.common.utils import repeat_interleave
 
 from .grpo_trainer import RolloutBatch, RolloutSampler, _derive_reward_names, dispatch_reward
-from .tool_calling import Tool
 
 
 @dataclass
@@ -98,14 +97,13 @@ def encode_rollout(rollout: RolloutBatch) -> Dict[str, Any]:
 
 
 def tokenize_prompts(
-    dataset: Any, tokenizer: Any, num_prompts: int, tools: Sequence[Tool] = ()
+    dataset: Any, tokenizer: Any, num_prompts: int, tools: Sequence[Callable[..., str]] = ()
 ) -> Tuple[List[List[int]], Dict[str, list]]:
     """A "prompt" that is a list of chat messages gets the chat template, with the tool schemas in the system prompt."""
     dataset = dataset.select(range(num_prompts))
-    schemas = [tool.schema() for tool in tools] or None
     prompts = [
         tokenizer.apply_chat_template(
-            row["prompt"], tools=schemas, add_generation_prompt=True, tokenize=True, return_dict=False
+            row["prompt"], tools=list(tools) or None, add_generation_prompt=True, tokenize=True, return_dict=False
         )
         if isinstance(row["prompt"], list)
         else tokenizer.encode(row["prompt"], add_special_tokens=False)

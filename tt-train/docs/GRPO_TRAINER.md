@@ -451,7 +451,7 @@ GRPOTrainer(
 | `optimizer_dict` | `dict` | Optimizer config dict passed to the [ttml optimizer registry](TTML_ONBOARDING.md). Must include a `"type"` key. |
 | `callbacks` | `list[TrainerCallback] \| None` | Hooks into the training loop (see [Callbacks](#callbacks)). |
 | `reward_funcs` | `list[Callable] \| None` | Reward functions summed per completion; with more than one, each one's mean is logged as `<name>_mean`. |
-| `tools` | `Sequence[Tool]` | Tools the model can call; needs `grpo_config.multi_turn`. See [Multi-turn tool calling](#multi-turn-tool-calling). |
+| `tools` | `Sequence[Callable]` | Functions the model can call; needs `grpo_config.multi_turn`. See [Multi-turn tool calling](#multi-turn-tool-calling). |
 
 The constructor opens the device, loads the model, builds the rollout
 sampler (in-process), the optimizer and the LR scheduler, tokenizes the
@@ -518,25 +518,22 @@ grpo_config:
 Only Qwen3 models support `multi_turn`.
 
 ```python
-from ttml.trainers import Tool
+def add(a: float, b: float) -> str:
+    """
+    Add two numbers.
 
-class AddTool(Tool):
-    name = "add"
-    description = "Add two numbers."
-    parameters = {
-        "type": "object",
-        "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
-        "required": ["a", "b"],
-    }
+    Args:
+        a: The first number.
+        b: The second number.
+    """
+    return str(a + b)
 
-    def call(self, arguments: dict) -> str:
-        return str(arguments["a"] + arguments["b"])
-
-trainer = GRPOTrainer(..., tools=[AddTool()])
+trainer = GRPOTrainer(..., tools=[add])
 ```
 
-A dataset `"prompt"` that is a list of chat messages gets the chat template, with the tool schemas in the system
-prompt. The rollout loop (`generate_tool_turns` in `tool_calling.py`):
+A tool is a function. The model calls it by its name, with the arguments as keyword arguments. transformers makes
+its schema from the type hints and the docstring (`get_json_schema`). A dataset `"prompt"` that is a list of chat
+messages gets the chat template, with the tool schemas in the system prompt. The rollout loop (`generate_tool_turns` in `tool_calling.py`):
 
 1. Generate one assistant turn for each row. A row stops at `<|im_end|>`, `<|endoftext|>` or at its token limit.
 2. The turn calls tools only if it ends with `<|im_end|>` and has complete `<tool_call>{...}</tool_call>` pairs after

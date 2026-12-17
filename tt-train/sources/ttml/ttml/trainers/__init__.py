@@ -11,7 +11,6 @@ from .grpo_trainer import (
     MultiTurnConfig,
     RolloutBatch,
     RolloutSampler,
-    Tool,
     build_rollout_sampler,
     get_grpo_config,
 )
