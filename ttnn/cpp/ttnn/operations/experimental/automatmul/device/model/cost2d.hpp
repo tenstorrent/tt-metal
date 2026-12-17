@@ -134,6 +134,9 @@ struct CandKw {
     bool l1wil = false;  // PV: WeightLayout::l1_il (the weight's own pages on l1_bank_core; else sharded: not routed)
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: WeightLayout::l1_shr / l1_shc
     bool tra = false;         // NAT-4: transpose_a (C++ only)
+    // GCL3 (DESIGN.md 2.55): one chunk only (no M / N chunking, no uneven split): the fused all-gather prices a
+    // one-program plan against the chunked one (a later chunk's program starts only after the whole gather)
+    bool one_chunk = false;
 };
 // ISR-7 (_cost2d.out_write_pages): pages of the busiest link or DRAM door of one 2D program's DRAM output writes
 int64_t out_write_pages(

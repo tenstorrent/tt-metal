@@ -10557,6 +10557,74 @@ end reset served, host reset on exit rc 0; `scratchpad/pln2/dev/out_290746`): do
 the il_q27_inproj fabric move 0.979 and the tra_m32 move 1.013 (tables above); the tile read pcn 3 ibw 4 54.921 / 54.932
 / 54.963 us (288114: 55.13), pcn 3 ibw 8 42.678 / 42.679 / 42.684 (zones in prof_g3_4 / prof_g3_8 for PLN-4).
 
+### 2.55 The gathers' packets sized by bytes; the fused AG's one-chunk plan (GCL3, 2026-12-17)
+
+Branch `tcheda/automatmul-gcl3` (from GCL2's e9fe1031221). Release blocker (coordinator, 2026-12-17): on the Galaxy
+drop-in bench (exabox 289179, §2.52) 11 of 65 points were slower than tt-metal: x bf8 q_gdn_out S 512-4096 (1.05-1.54),
+q_gdn_in / q_attn_qkv S 1024-4096 (1.00-1.10), l70_ff2 S 1024 (1.06); x bf16 q_gdn_out S 4096 (1.17); q_mlp_gu4 bf16
+4096 a tie (1.000). [D] = from source, [M] = measured, [K] = our kernel's code counted (§2.48 class K).
+
+**Mechanism 1: a bf8 x moved in 2-tile packets.** Every gather packet carried 2 tiles whatever x's dtype (§2.52), so a
+bf8 x (1088 B tiles) halved the bytes but kept the packet count, and every per-packet cost (the workers' reader and
+sender loops, the routers) stayed. On the Galaxy the bench shows a per-packet cost, not a byte rate: q_gdn_out S 2048
+fused 384 us at bf16 (4 KB packets) and 429 us at bf8 (2.2 KB packets), ~0.28-0.31 us per packet at 1.32 GHz; tt-metal's
+gather, which packs 4 bf8 tiles per packet, gains 25-30 % from bf8.
+- **Fix: 4-tile packets for a bf8_b / bf4_b x** (`xag_common.h` XAG_TPP / TPP, `xag_rd.cpp`, `xag_wr.cpp`; host
+  `Spec::set_tb`, `gather_tpp`). 4 x 1088 B = 4352 B, the fabric's payload [D: erisc_datamover_builder.hpp
+  default_packet_payload_size_bytes]. A 4-tile packet is a plain 4-chunk scatter (NOC_SCATTER_WRITE_MAX_CHUNKS 4); the
+  fused scatter + increment header carries only 2 chunks [D: fabric_edm_packet_header.hpp
+  NOC_SCATTER_WRITE_ATOMIC_INC_FUSED_WRITE_CHUNKS; the router reads a 4-chunk packet's last chunk_size beyond the array
+  if it is an increment], so the arrival increment, when due (every CH = 8 packets and each segment's last), is its own
+  flushed atomic-increment packet that the sender ships right behind the data packet on the same channel (the router
+  processes a channel in order and flushes its writes before an increment, as with the fused header). Two increment
+  headers alternate (a header is rebuilt only after its previous send left L1: the j - 2 drain wait). Every data packet
+  has the same header, so the reader builds it once per ring slot before the loop; per packet it writes only the 4
+  destination pages (the sender patches them into the header), the local-copy pages and the increment word. The ring
+  slot is [local pages | destination pages | increment | header | 4 tiles] (POFF 128).
+- Where: x tile <= 1088 B, store-and-forward (the multicast gather keeps 2: its increments ride the fused header), and
+  every row chunk's rows x kbw a multiple of 4 (each sub-block a whole number of packets); else 2. The RS and probe modes
+  keep 2. Packet counts, gate thresholds and segk (packets per link per K block >= SEGK_MIN_PKTS) are in packets of
+  tpp tiles on both sides (kernel ev_thr / s_np / PPB0; model gate_arrivals(_gen), gather_stream_packets). bf16 and
+  fp32 x and every RS program are token-identical to GCL2's (TPP 2 compiles the old code). Debug hook CCL_TPP=2 keeps
+  2-tile packets (A / B).
+- **Price [K].** The 1- and 4-tile loops are the stamped 2-tile loops (XAG_RD_US 0.21, XAG_SND_US 0.161 us at 1.35 GHz)
+  times the ratio of the instruction counts of their typical per-packet paths, counted from the disassembly of each
+  build (riscv-tt-elf-g++ -O2 with the Galaxy gdn_out kernel's CT args; `scratchpad/gcl3/dis`, counter `cnt.py`: polls
+  not looping, no cursor or slot wrap, no increment, the retire branch taken), on the same NoC with the same read
+  commands per tile. Reader, one read command per tile (NoC0, or a NoC1 tile <= 1 KiB): 101 / 163 / 235 instructions
+  at 1 / 2 / 4 tiles; a NoC1 reader under the fabric bit issues ceil(tb / 1 KiB) commands per tile (amm_rd1.h; bf16 and
+  bf8 tiles 2, fp32 4), each further one 25.7 / 25 / 16.5 instructions (counted: 140 -> 178 fp32, 163 -> 213, 235 ->
+  301). Sender 140 / 153 / 204, plus 93 for the 4-tile packet's separate increment once per 8 packets. Per 4-tile bf8
+  packet: reader 0.303 us (NoC0) / 0.297 (NoC1), sender 0.227; per tile -28 % / -29 % of the 2-tile loops. The packets'
+  NoC flits (header + 4 x 1088 B: 69) enter choose_workers' link shares (eth_stream_times' pkt_flits). The standalone
+  gather (the split) prices max(T_PKT_US, the NoC1 reader, the sender) per packet. The 2-tile prices are unchanged
+  (the KRN NoC1 split of the 2-tile reader stays unpriced, as before: inferred from 289179, the Galaxy ring-4 split
+  of l70_ff2 S 512 left ~34 us for its standalone gather beside the matmul's price, ~0.18 us per packet with NoC1
+  readers, under XAG_RD_US; a counted-ratio repricing of the 2-tile NoC1 reader needs a stamp first).
+- **fp32 x (open item of 2.52): 1-tile packets.** A 4096 B tile is one packet (a plain unicast write; every CH-th and
+  each segment's last the fused write + increment, NocUnicastAtomicIncFused), so a float32 x is gathered by
+  automatmul's gather, fused or split (priced), with a prepared or a ttnn weight; the 2D program unpacks it as a
+  Float32 in0 (tf32, as automatmul's matmul does). GCL2's ttnn.all_gather route stays for a 2D fabric config (GCL-6)
+  and for an fp32 x under the CCL_MC debug hook (the multicast gather keeps 2-tile packets).
+
+**Mechanism 2: the fused AG's later chunks run after the whole gather.** plan_2d keeps the matmul-cheapest 2D plan;
+at q_gdn_out S 4096 bf16 that is a 2-chunk uneven M split (415.4 us vs 418.8 for one chunk). The gather workers run in
+the first chunk's program, so the second chunk's program starts after the whole gather: fused = max(t0 + stall,
+gather) + t1, 963 us priced, and choose_ag picked the split (1000 us measured vs tt-metal's fused 856).
+- **Fix:** price_ag also plans the one-chunk 2D plan (CandKw::one_chunk: no M / N chunks, no uneven split) when the
+  cheapest plan has more than one chunk, and prices the fused path with whichever gives the lower fused price;
+  plan_fused_ag builds that plan (it now takes price_ag's plan, so price and build agree). q_gdn_out S 4096 bf16: one
+  chunk, fused 758 us priced (split 921); l70_ff2 S 4096 bf16: one chunk, fused 406 (split 583, measured 601 vs tt
+  620). No other audited call changes its plan.
+
+**Offline checks (tree 1b661fe99c5).**
+- krn audit, 57 collective cases (cases_gcl2 + cases_cclall + the 24 blocker shapes, `scratchpad/gcl3/krn/cases_gcl3.txt`)
+  and 7 GCL3 cases (fp32 x fused / split, QB2 ring and Galaxy ring / line, prepared and in place; bf4 x 4-tile; a bf8
+  line, `c_fp32.txt`): 687 + 80 programs, the fabric routers' acked NoC1 DRAM writes counted: doors clean under both tables, 0 response-VC lock
+  exposures, fence check clean; 11 planner refusals (the known GCL split cases). Programs differ from GCL2's tree only
+  at a bf8 / bf4 x (XAG_TPP: 18 cases) and the two one-chunk plans (q_gdn_out / l70_ff2 S 4096 bf16).
+- 830-run pick diff against e9fe1031221 (pharn): 0 of 830 picks change, every price identical (2D 380, BANDS 315,
+  native 50, 1D 85: new / old 1.0000).
 
 ### 2.48 Every price constant classified; what counts as a first-principles input (FIT, 2026-12-17)
 
@@ -13395,6 +13463,24 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the exabox `bh_110a_sc16` Galaxies are is not known (their single-galaxy QSFP ports may go to other galaxies): there
   FABRIC_1D_RING falls back per topology_mapper and the op runs whatever `_ccl.topology` reports (a line runs the line
   schedules, validated here under FABRIC_1D).
+
+- **GCL3-1 (§2.55): the in-place RS weight, GCL-3 and GCL-4 stay open; none of them is on the drop-in path.** tt-metal's
+  RS signatures (minimal_matmul_strided_reduce_scatter_async, matmul_reduce_scatter_async) return [mm, rs] with a real
+  mm, so automatmul runs them split whatever the weight or topology (§2.52); the split measured at or below tt-metal at
+  every QB2 / Galaxy RS bench point (289176, 289179: 0.49-0.91). The fused RS paths serve only
+  automatmul.matmul_reduce_scatter. What each needs: (a) a ttnn (il) weight in FusedRS1 / FusedRSD: per-phase column
+  runs on the il in1 read (today only the strip read carries XRS_NPH's per-phase segment lists, mm2d_in1_sender_writer
+  IN1_STRIPS), their price, a race; (b) GCL-3 as written above; (c) GCL-4: a lane rule for Nb / 32 % 8 != 0, and even
+  then FusedRS1 at n = 8 prices above the split (eighth-N phases).
+- **GCL3-2 (§2.55): the 2-tile NoC1 gather reader's KRN split is unpriced.** XAG_RD_US (0.21) was stamped before KRN
+  split NoC1 DRAM reads to 1 KiB; the 2-tile reader on NoC1 now runs 213 counted instructions against 163. The
+  289179 split l70_ff2 S 512 (Galaxy ring 4, NoC1 readers) implies ~0.18 us per packet, under XAG_RD_US, so the
+  stamp is not the loop's issue rate (it was near the X3 4-stream cap, 0.227). Needs a zone stamp of the 2-tile and
+  4-tile loops on both NoCs (the GCL3 device job's CCL_TPP=2 arm gives the end-to-end A / B).
+- **GCL3-3 (§2.55): the Galaxy ring-8 gather's per-packet time.** 289179's q_gdn_out S 2048 fused gather ran ~0.28
+  (bf16) / ~0.31 (bf8) us per 2-tile packet at 1.32 GHz against 0.21 priced; the ring-4 split above ran ~0.18. The
+  ring-8 store-and-forward (3.5 segments per worker, forward waits per K block) and the axis-0 links are the
+  candidates; not isolated.
 
 - **ISR-1 (resolved by the per-program VC map, §2.25 "ISR-1 decision"; the text below is the first round's state)**
   **bank 0 / bank 4 request coupling on row 11 (BSM-3, BSM2-1).** With
