@@ -35,9 +35,12 @@ def _ckc(mesh, dtype):
 
 
 def _check(expected, out, mesh, fp32):
-    U.assert_pcc(expected, out, pcc=0.999, mesh_device=mesh)
+    host = U.from_tt(out, mesh)
+    # assert_pcc accepts a shorter host tensor as a partial readback; this one is a full readback.
+    assert host.numel() >= expected.numel(), (host.shape, expected.shape)
+    U.assert_pcc(expected, out, pcc=0.999, mesh_device=mesh, host=host)
     # PCC ignores a constant scale or offset, so also bound the absolute error.
-    actual = U.from_tt(out, mesh).float().reshape(-1)[: expected.numel()]
+    actual = host.float().reshape(-1)[: expected.numel()]
     err = (actual - expected.reshape(-1)).abs().max().item()
     print(f"max abs err {err}")
     assert err < (ATOL_FP32 if fp32 else ATOL_BF16), err
