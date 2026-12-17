@@ -58,6 +58,7 @@ def scipy_packed_to_full(out_re: torch.Tensor, out_im: torch.Tensor) -> torch.Te
 # Correctness
 # ─────────────────────────────────────────────────────────────────────
 
+
 # Phase 2c-2 scope: N_logical ∈ {4096, 8192}.  Compute kernel loops over
 # HALF_TILES ∈ {1, 2} using indexed copy_tile/pack_tile — see notes/07.
 @pytest.mark.parametrize("N", [4096, 8192])
