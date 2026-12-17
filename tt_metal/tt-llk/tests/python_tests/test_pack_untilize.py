@@ -224,21 +224,6 @@ def test_pack_untilize(
             "Due to hardware limitation, cannot convert 8-bit exponent datums to Float16 without storing them as intermediate Float32 in dest register. Therefore using dest_acc=No is not supported in this case."
         )
 
-    # TODO: Checkout issue #1405 on tt-llk. It fails on rows split into blocks of 6 or
-    # 8 tiles (first seen at [64, 512]); blocks of up to 4 tiles pass.
-    if (
-        get_chip_architecture() == ChipArchitecture.WORMHOLE
-        and formats.input_format
-        in (DataFormat.Float16_b, DataFormat.Float16, DataFormat.Bfp8_b)
-        and formats.output_format == DataFormat.Float32
-        and dest_acc == DestAccumulation.No
-        and multi_block_row
-        and block_ct_dim > 4
-    ):
-        pytest.skip(
-            "Wormhole pack_untilize does not support this format combination on rows split into blocks of more than 4 tiles."
-        )
-
     # TODO: Checkout issue #59140. Blackhole pads each block row slice to 64 B, so an
     # odd block of Fp8_e4m3 tiles zeroes the first tile of the next row.
     block_row_bytes = block_ct_dim * tile_dimensions[1] * formats.output_format.size

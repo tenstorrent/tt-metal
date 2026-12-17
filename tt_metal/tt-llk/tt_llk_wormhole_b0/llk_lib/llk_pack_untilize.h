@@ -269,6 +269,16 @@ inline void _llk_pack_untilize_(
         {
             set_dst_write_addr(tile_dst_ct_offset + tile_dst_rt_offset); // Clear tile counter
             ckernel::ckernel_template::run();
+            if constexpr (!diagonal && block_ct_dim != full_ct_dim && block_ct_dim > 4)
+            {
+                // A wide Float32 MOP can still have PACRs in flight when it finishes issuing.
+                // Stall both pack and THCON until they drain, so the row replay cannot advance
+                // the L1 address underneath them.
+                if (pack_dst_format == to_underlying(DataFormat::Float32))
+                {
+                    TTI_STALLWAIT(p_stall::STALL_PACK | p_stall::STALL_THCON, p_stall::PACK);
+                }
+            }
             TTI_ADDRCRXY(p_setadc::PAC, 0, 0, 1, 0, 0b0010); // Read new row in the tile
             if constexpr (block_ct_dim != full_ct_dim)
             {
