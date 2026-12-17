@@ -545,17 +545,17 @@ def _dense_blocks(monkeypatch, value, blocks=49):
     return pipeline._sol_schedule.dense_blocks
 
 
-def test_only_the_named_blocks_stay_dense(monkeypatch):
+def test_only_the_named_blocks_stay_dense(monkeypatch, expect_error):
     assert _dense_blocks(monkeypatch, None) == _dense_blocks(monkeypatch, "") == ()  # unset or empty: none
     assert _dense_blocks(monkeypatch, "48,0,1,2,3,45,46,47") == (0, 1, 2, 3, 45, 46, 47, 48)
+    with expect_error(ValueError, "dense blocks .*49.*this transformer runs 49"):
+        _dense_blocks(monkeypatch, "0,49")
 
 
 @pytest.mark.parametrize("value", ["0,", "1-3", "-1", "0, 1", "first"])
 def test_a_bad_dense_blocks_value_is_refused(monkeypatch, expect_error, value):
     with expect_error(ValueError, f"{SOL_DENSE_BLOCKS_ENV}=.*expected block indices"):
         _dense_blocks(monkeypatch, value)
-    with expect_error(ValueError, "dense blocks .*49.*this transformer runs 49"):
-        _dense_blocks(monkeypatch, "0,49")
 
 
 @pytest.mark.parametrize(

@@ -69,8 +69,9 @@ MINIMAX_H3_MAX_NUM_FRAMES = get_num_frames(MINIMAX_H3_DURATIONS_S[-1])
 @dataclass(frozen=True)
 class SolSchedule:
     """Where one generation's ring attention runs Sol-Attn: the first `dense_steps` denoise steps, the first
-    `dense_layers` blocks and the blocks `dense_blocks` names stay dense, the rest route with threshold `tau`. `sinks` keeps the prefix in front of the
-    target video (text, condition and audio rows) exact for every query; without it only the routing rule decides.
+    `dense_layers` blocks and the blocks `dense_blocks` names stay dense, the rest route with threshold `tau`.
+    `sinks` keeps the prefix in front of the target video (text, condition and audio rows) exact for every query;
+    without it only the routing rule decides.
     A clip of more than `max_frames` frames runs every step dense.
     `pooled` folds the blocks a query does not keep into its softmax through their mean K/V (Sol's pooled term);
     without it a query attends to its kept blocks only (Sol's `tail=False`), and no query sees a shard's partly
