@@ -660,5 +660,8 @@ def test_softmax_backward_c_bfloat8_b(shape, dim, strategy, device):
     rounded_y = ttnn.to_torch(ttnn_y).float()
     rounded_dy = ttnn.to_torch(ttnn_dy).float()
     expected = rounded_y * (rounded_dy - (rounded_dy * rounded_y).sum(dim, keepdim=True))
-    passing, out = comp_pcc(expected, ttnn.to_torch(ttnn_dx).float(), 0.999)
+    actual = ttnn.to_torch(ttnn_dx).float()
+    # comp_pcc zeroes NaN and inf before correlating, so check them first.
+    assert torch.isfinite(actual).all(), "C-dimension softmax backward produced NaN or inf"
+    passing, out = comp_pcc(expected, actual, 0.999)
     assert passing, out
