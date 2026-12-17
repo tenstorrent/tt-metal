@@ -7,15 +7,16 @@ it expects from tt-metal.
 
 ## How a multimedia item reaches the model
 
-A multimedia item (one image, for example) becomes N embedding rows before prefill starts. Prefill overwrites the N
-placeholder positions of the prompt with those rows, and decode only reads the KV cache, so decode never sees
-multimedia.
+A multimedia item (one image, for example) becomes N embedding rows before prefill reaches its positions. Prefill
+overwrites the N placeholder positions of the prompt with those rows, and decode only reads the KV cache, so decode
+never sees multimedia.
 
 1. **Expand.** The encoder service decodes the multimedia item and calls the model's media module
    (`prepare_image`, then `expansion`). The adapter replaces the item's one placeholder token in the
    prompt with the returned token runs, so the engine budgets, bills and hashes the expanded length.
-2. **Encode.** On a prefill worker, the service calls `encode` on the device and writes the item's stored value
-   (a header, then N bf16 rows) into the media embedding store (Mooncake), under a 32-byte media key.
+2. **Encode.** When the prefill worker asks for it (by default on demand, after the engine admits the request), the
+   service calls `encode` on its own chips and writes the item's stored value (a header, then N bf16 rows) into the
+   media embedding store (Mooncake), under a 32-byte media key.
 3. **Splice.** The engine sends prefill each forward's media refs (`MediaRef`: chunk index, `[start_pos, end_pos)` and
    media key). The first prefill rank fetches the values, lays out the rows for its chips and writes them over the
    token embeddings at those positions, before the first layer.
@@ -75,8 +76,8 @@ class MyModelMedia:
   per block, each its own key. No tt-metal module implements it on `main` yet.
 - `load` builds the encoder on a mesh the service opened with `device_params`, and should compile or capture
   everything it can, since the service serves only after `load` returns. With `options["stub_embeddings"]`, `load`
-  touches no device and `encode` writes seeded stand-in rows: the encoder service's tests and the prefill bring-up
-  run that way.
+  touches no device and `encode` writes seeded stand-in rows: the encoder service's tests run that way, and so does a
+  deployment brought up without encoder chips.
 - `encode` gets one output buffer per item (`out[i]` for `items[i]`): a writable, C-contiguous `memoryview` of
   `stored_nbytes(item)` bytes, and writes the item's stored value into it. Check every buffer's size and layout before
   writing anything, and free device tensors on failure (both modules clear the failed frames).
@@ -198,7 +199,7 @@ D2H and indices records keep their sizes.
    6.75 MiB, a Kimi value up to 230 MiB (four of the largest Kimi images fill the default). The default is for
    bring-up; the deployment sets the real size. Values read from another host also need a read buffer on top of the
    segment: it grows to the distinct values one forward reads remotely (whole values, not only the rows it splices),
-   up to 230 MiB per Kimi image, and is registered for RDMA, so it counts against `ulimit -l`. Copy
+   up to 230 MiB per Kimi image; with the default `rdma` protocol it is pinned, so it counts against `ulimit -l`. Copy
    `models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_media.json`.
 8. **Tests.** See [Testing](#testing).
 
