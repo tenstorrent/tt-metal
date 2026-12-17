@@ -173,7 +173,9 @@
         export PYTHONPATH=${TT_METAL_HOME}${PYTHONPATH:+:$PYTHONPATH}
         export KIMI_K3_HF_MODEL=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-mxfp4-2496450e
         export KIMI_K3_CKPT=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-dequantized
-        python3 -m pytest -vvv --tb=short \
+        DSV41_GATE_ENGRAM_CPU=1 python3 -m pytest -vvv --tb=short \
+          models/demos/deepseek_v3_d_p/tests/v4/test_engram.py \
+          models/demos/deepseek_v3_d_p/tests/v4/test_engram_perf.py \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_golden_contract.py \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_layer_schedule.py \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_cache_contract.py \
@@ -266,7 +268,7 @@
       '
     )
 
-    echo "===== [1/5] (Kimi-K3-2.8T) golden-contract, layer-schedule, cache and KV-ack gates ====="
+    echo "===== [1/5] DeepSeek V4.1 Engram host checks + (Kimi-K3-2.8T) golden-contract, layer-schedule, cache and KV-ack gates ====="
     k3_contracts || exit $?
     echo "===== [2/5] (Kimi-K3-2.8T) KDA accuracy, determinism 5k SP8xTP4 + SP ops + layer-1 real weights ====="
     k3_kda || exit $?
@@ -279,7 +281,7 @@
     echo "===== all 5 sections passed ====="
   test_type: k3_accuracy_suite
   # Per-section tokens retained: `-f test-type=<old token>` still selects this job.
-  test_tags: [kimi_k3, kimi_k3_1, kda, mla, determinism, k3_contracts, k3_kda, k3_mla, k3_mla_trace, sparse_mla, k31_sparse_mla, long_context_accuracy]
+  test_tags: [kimi_k3, kimi_k3_1, kda, mla, determinism, k3_contracts, k3_kda, k3_mla, k3_mla_trace, sparse_mla, k31_sparse_mla, long_context_accuracy, dsv41_engram]
   test_group: module
   skus:
     bh_sc1:
