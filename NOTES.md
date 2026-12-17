@@ -184,3 +184,20 @@ candidate: a level step behind an off key), the fix + CPU test, ROWS note, revie
   plain picture + voice), first, last, plainboth (plain + both anchors + voice), nokf (both, PROMPT_KEYFRAMES=0).
   Then reader rows (likeness, pitch, words) per arm, FIRST note, ROWS note, receipt
   `ttp obligation receipt o1133 "<evidence>" --milestone voice-lost-rows`.
+
+## 14:17 PST 12-17 (run 8461): blx04 job 461 submitted (phase voice1)
+
+- Drivers commit c30f75247cbf: drive2073.py has per-arm reference lists (ARM_REFS), arms both / plain / first / last /
+  nokf (MINIMAX_H3_PROMPT_KEYFRAMES=0) / plainboth; a ValueError of one arm writes `<arm>-s42.refused.txt` and the others
+  run. job2073.sh phase `voice1` (T2073_RAW=0). Spec `tt-project/t2073/job-voice1-1.spec` (TIMEOUT 600, budget 570, tree
+  294cf432c9e8). Kit synced.
+- Job 461, log /var/log/tt-device-broker/2026-12-17_221700_461.log, out /home/smarton/fasth3/data/t2073/out/voice1/.
+  Exit 7 = send the same spec again (clips on disk are skipped): `FASTH3_BLX04_REASON=... FASTH3_BLX04_DUE=16:30 bash
+  tt-project/t2073/blx04-submit.sh /home/smarton/fasth3/data/t2073/kit/job-voice1-1.spec`.
+- Confound to state in the rows: `plain` and `plainboth` are sheet jobs (`_sheet_job` true, pipeline_minimax_h3_flash.py:524),
+  so the table floor / balanced pins are off for them at 6 forwards (lines 34-36, 429-434) and on for anchored arms.
+- AFTER THE JOB: `both` wav sha256 must be 89566dea7e7aa87c... (job 432); video/audio noise hashes equal across arms;
+  `bin/fasth3-box-hours add blx04 2073 <s> "voice1 arms"`; reader rows (likeness M4, pitch, words by two recognizers) per
+  arm; spectrogram pictures looked at; FIRST note, ROWS note, `ttp obligation receipt o1133 "<evidence>" --milestone
+  voice-lost-rows` (due 16:30 PST).
+- Meanwhile (no device): step (2) export-step copies of the before clip (side cut, mono), step (3) words note from records.
