@@ -2925,8 +2925,11 @@ if sys.argv[4] == "crash":
         [
             ("failed 3 boom", r"\[rank \S+\] boom \(on ", 3),  # the word's code wins over the exit's 0
             ("failed 4", r"\[rank \S+\] failed \(on ", 4),  # no reason: the line stays whole
+            # A JSON frame whose integer field is not an integer is malformed, as for the Python reader: it is
+            # skipped rather than truncated, and the next report counts.
+            ('{\\"code\\": 501, \\"exit_code\\": 3.5, \\"message\\": \\"half\\"}', r"\[rank \S+\] second \(on ", 9),
         ],
-        ids=["code_wins", "no_reason"],
+        ids=["code_wins", "no_reason", "fraction_is_malformed"],
     )
     def test_rank_wrapper_word_rules(self, wrapper, said, line, code):
         import subprocess
@@ -3583,3 +3586,27 @@ class TestRankReport:
         death = line.replace("E502 PROGRAM_SIGNALED: signal 9", "was killed by signal 9 (SIGKILL)")
         stop = m.RankReport.from_stop_line(launcher_module._STOP_LINE.search(death))
         assert (stop.code, stop.signal, stop.exit_code) == (m.ReportCode.PROGRAM_SIGNALED, 9, 137)
+
+    def test_published_wrapper_frame_is_not_read_twice(self):
+        """A checkpoint the wrapper published through PMIx reaches tt-run from the guard's stdout; its stderr echo
+        carries the "PMIx report" prefix and is neither decoded nor relayed back to the guard."""
+        from ttnn.distributed.tt_run.guard import LauncherGuard
+
+        frame = json.dumps(
+            dict(
+                code=ttrun_module.ReportCode.APPLICATION_CHECKPOINT,
+                rank=1,
+                host="h",
+                checkpoint_state=ttrun_module.CheckpointState.REACHED,
+            )
+        )
+        guard = LauncherGuard()
+        relayed = []
+        guard._write = relayed.append
+        report = guard.read_wrapper_report(f"[tt-run-rank] report {frame}\n")
+        assert (
+            report is not None
+            and report.code == ttrun_module.ReportCode.APPLICATION_CHECKPOINT
+            and relayed == [(frame + "\n").encode()]
+        )
+        assert guard.read_wrapper_report(f"[tt-run-rank] PMIx report {frame}\n") is None and len(relayed) == 1

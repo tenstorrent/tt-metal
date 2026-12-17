@@ -49,8 +49,15 @@ std::string encode_rank_report(const RankReport& report) {
 std::optional<RankReport> decode_rank_report(std::string_view line) {
     try {
         const auto object = nlohmann::json::parse(line, nullptr, false);
-        if (!object.is_object() || object.value("version", 1) != 1 || !object.contains("code") ||
-            !object["code"].is_number_integer()) {
+        // The same rule as the Python reader: a numeric field is an integer or the frame is malformed (nlohmann
+        // would otherwise truncate 3.5 to 3 where Python rejects it).
+        const auto integer_or_absent = [&](const char* key) {
+            const auto field = object.is_object() ? object.find(key) : object.end();
+            return field == object.end() || field->is_number_integer();
+        };
+        if (!object.is_object() || !integer_or_absent("version") || object.value("version", 1) != 1 ||
+            !object.contains("code") || !object["code"].is_number_integer() || !integer_or_absent("rank") ||
+            !integer_or_absent("exit_code") || !integer_or_absent("signal")) {
             return std::nullopt;
         }
         RankReport report;
