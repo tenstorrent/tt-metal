@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Quasar IDMA bandwidth / latency sweep kernel (test ids 913-917, 919-921).
+// Quasar IDMA bandwidth / latency sweep kernel (test ids 913-917, 919-922).
 //
 // Every DM thread of this kernel copies `num_tiles` tiles of `tile_size` bytes from its own src
 // region to its own dst region (region = thread_id * region_bytes), L1 -> L1 on the same Tensix:
@@ -14,10 +14,11 @@
 //       - packet_bytes > 0 programs MAX_BYTES_IN_PACKET, splitting every tile into
 //         ceil(tile_size / packet_bytes) packets; with vc_inc_per_packet the request VC advances
 //         per packet instead of per transaction, spreading one tile over several engines.
-//   - NOC mode (use_noc = 1): noc_async_write of each tile to this core's own L1 (noc_x/noc_y,
-//     loopback), noc_async_write_barrier as the wait. The IDMA command buffer and address
-//     generator are untouched; packet_bytes > 0 only overrides MAX_BYTES_IN_PACKET of the write
-//     command buffer.
+//   - NOC mode (use_noc = 1): the same issue path as the IDMA, so both pay the same RISC-V cost: the
+//     address generator produces src/dst, `push_both_addrgen_0()` + `issue_write_cmdbuf_0()` sends one
+//     non-posted NOC write per tile to this core's own L1 (loopback to noc_x/noc_y) on the NOC write
+//     VC, and the wait spins on the command buffer's write-ack counter. MAX_BYTES_IN_PACKET is
+//     packet_bytes, or 8 KB (NOC_OVERLAY_MAX_BYTES_IN_PACKET, as noc_async_write uses) when 0.
 //   - wait_per_tile = 1 waits for every transaction to complete before issuing the next one
 //     (one transaction in flight: latency-bound); 0 issues all tiles, then waits once
 //     (pipelined: throughput-bound).
@@ -60,6 +61,68 @@ inline volatile uint32_t* uncached_u32(uint32_t l1_addr) {
     return reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(l1_addr + MEM_L1_UNCACHED_BASE));
 }
 
+// Address generator 0: continuous src and dst, one tile per push.
+inline void setup_addrgen(uint32_t my_src, uint32_t my_dst, uint32_t tile_size, uint64_t my_bytes) {
+    reset_addrgen_0();
+    setup_src_base_start_addrgen_0(my_src);
+    setup_src_inner_loop_addrgen_0(tile_size, my_bytes + 1);
+    setup_dest_base_start_addrgen_0(my_dst);
+    setup_dest_inner_loop_addrgen_0(tile_size, my_bytes + 1);
+}
+
+// The issue loops: one address-generator push + one command-buffer issue per tile, then the completion wait. Each
+// lives in its own 64 B-aligned function so its placement in the instruction cache is the same in every build and for
+// both modes. Unaligned, the same 5-instruction IDMA loop measured between 7.5 and 8.3 DM cycles per transaction
+// depending on where it landed in the binary.
+__attribute__((noinline, aligned(64))) void issue_idma_tiles(uint32_t num_tiles, uint32_t wait_per_tile) {
+    for (uint32_t i = 0; i < num_tiles; ++i) {
+        push_both_addrgen_0();
+        issue_cmdbuf_0();
+        if (wait_per_tile) {
+            while (!idma_acked_cmdbuf_0()) {
+            }
+        }
+    }
+    while (!idma_acked_cmdbuf_0()) {
+    }
+}
+
+__attribute__((noinline, aligned(64))) void issue_noc_tiles(uint32_t num_tiles, uint32_t wait_per_tile) {
+    for (uint32_t i = 0; i < num_tiles; ++i) {
+        push_both_addrgen_0();
+        issue_write_cmdbuf_0();
+        if (wait_per_tile) {
+            while (!noc_nonposted_writes_acked_cmdbuf_0()) {
+            }
+        }
+    }
+    while (!noc_nonposted_writes_acked_cmdbuf_0()) {
+    }
+}
+
+// Program cmdbuf 0 + addrgen 0 for addrgen-driven non-posted NOC writes of tile_size bytes to own_coord (loopback).
+inline void setup_noc(
+    uint32_t my_src,
+    uint32_t my_dst,
+    uint32_t tile_size,
+    uint64_t my_bytes,
+    uint32_t packet_bytes,
+    uint64_t own_coord) {
+    // reset_cmdbuf_0() first: the addrgen base-start helpers write the command buffer's SRC_BASE / DEST_BASE.
+    reset_cmdbuf_0();
+    setup_addrgen(my_src, my_dst, tile_size, my_bytes);
+    setup_as_copy_cmdbuf_0(NocTransferConfig{.write = true, .posted = false});
+    setup_ongoing_cmdbuf_0(AutoIncConfig{});
+    setup_vcs_cmdbuf_0(NocVcs::WRITE);
+    setup_trids_cmdbuf_0(CMDBUF_DEF_TRID);
+    // Default: the 8 KB packet cap the firmware programs for noc_async_write (the reset value is 64 KB).
+    setup_max_bytes_in_packet_cmdbuf_0(packet_bytes != 0 ? packet_bytes : NOC_OVERLAY_MAX_BYTES_IN_PACKET);
+    // Coordinates only; the addresses come from the address generator on every push.
+    set_src_cmdbuf_0(my_src, own_coord);
+    set_dest_cmdbuf_0(my_dst, own_coord);
+    set_len_cmdbuf_0(tile_size);
+}
+
 // Program cmdbuf 0 + addrgen 0 for addrgen-driven IDMA L1 -> L1 copies of tile_size bytes.
 inline void setup_idma(
     uint32_t my_src,
@@ -72,13 +135,7 @@ inline void setup_idma(
     // Reset the command buffer BEFORE the address generator setup: the addrgen base-start helpers
     // program the command buffer's SRC_BASE / DEST_BASE registers, which reset_cmdbuf_0() clears.
     reset_cmdbuf_0();
-    reset_addrgen_0();
-
-    // Address generator: continuous src and dst, one tile per push.
-    setup_src_base_start_addrgen_0(my_src);
-    setup_src_inner_loop_addrgen_0(tile_size, my_bytes + 1);
-    setup_dest_base_start_addrgen_0(my_dst);
-    setup_dest_inner_loop_addrgen_0(tile_size, my_bytes + 1);
+    setup_addrgen(my_src, my_dst, tile_size, my_bytes);
 
     // Command buffer: IDMA copy, request VC auto-increment wrapping over the 8 IDMA VCs, advancing
     // once per transaction by default or once per packet when asked to.
@@ -109,6 +166,7 @@ void kernel_main() {
     const uint32_t use_noc = get_arg(args::use_noc);                      // 1 = NOC loopback write
     const uint32_t noc_x = get_arg(args::noc_x);
     const uint32_t noc_y = get_arg(args::noc_y);
+    const uint32_t test_id = get_arg(args::test_id);
 
     const uint32_t thread_id = get_my_thread_id();
     const uint32_t num_threads = get_num_threads();
@@ -117,10 +175,8 @@ void kernel_main() {
     const uint64_t my_bytes = static_cast<uint64_t>(num_tiles) * tile_size;
 
     if (use_noc) {
-        // The firmware has already set up the NOC write command buffer; only override the packet size.
-        if (packet_bytes != 0) {
-            setup_max_bytes_in_packet_cmdbuf_0(packet_bytes);
-        }
+        const uint64_t own_coord = (get_noc_addr(noc_x, noc_y, 0) >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK;
+        setup_noc(my_src, my_dst, tile_size, my_bytes, packet_bytes, own_coord);
     } else {
         setup_idma(my_src, my_dst, tile_size, my_bytes, packet_bytes, vc_inc_per_packet != 0, thread_id);
     }
@@ -132,28 +188,16 @@ void kernel_main() {
         t_start = get_timestamp();
     }
 
-    if (use_noc) {
-        const uint64_t dst_noc_base = get_noc_addr(noc_x, noc_y, my_dst);
-        for (uint32_t i = 0; i < num_tiles; ++i) {
-            const uint32_t off = i * tile_size;
-            noc_async_write(my_src + off, dst_noc_base + off, tile_size);
-            if (wait_per_tile) {
-                noc_async_write_barrier();
-            }
+    {
+        // Profiler zone + attributes for the shared data-movement harness (python/test_data_movement.py); compiled out
+        // unless the device profiler is enabled. Each DM thread times its own issue + wait.
+        DeviceZoneScopedN("RISCV0");
+        if (use_noc) {
+            issue_noc_tiles(num_tiles, wait_per_tile);
+        } else {
+            issue_idma_tiles(num_tiles, wait_per_tile);
         }
-        noc_async_write_barrier();
-    } else {
-        for (uint32_t i = 0; i < num_tiles; ++i) {
-            push_both_addrgen_0();
-            issue_cmdbuf_0();
-            if (wait_per_tile) {
-                while (!idma_acked_cmdbuf_0()) {
-                }
-            }
-        }
-        while (!idma_acked_cmdbuf_0()) {
-        }
-    }
+    }  // profiler zone
 
     sync_threads();
     if (thread_id == 0) {
@@ -168,6 +212,13 @@ void kernel_main() {
         res[RES_WAIT_PER_TILE] = wait_per_tile ? 1u : 0u;
         res[RES_USE_NOC] = use_noc ? 1u : 0u;
     }
+
+    DeviceTimestampedData("Test id", test_id);
+    DeviceTimestampedData("Number of transactions", num_tiles);
+    DeviceTimestampedData("Transaction size in bytes", tile_size);
+    DeviceTimestampedData("Max bytes in packet", packet_bytes);
+    DeviceTimestampedData("Use NOC", use_noc);
+    DeviceTimestampedData("Serialized", wait_per_tile);
 
     // Diagnostic: tiles whose last word is in dst now that every thread's completion has drained.
     uint32_t tiles_landed = 0;

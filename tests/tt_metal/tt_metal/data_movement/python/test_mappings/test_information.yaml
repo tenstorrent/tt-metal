@@ -1403,23 +1403,32 @@ tests:
     name: "Quasar NOC Serialized - Single Core"
     directory: "quasar_idma_perf"
     comment: |
-      NOC counterpart of 917: noc_async_write of each tile to the core's own L1 (loopback)
-      followed by noc_async_write_barrier, one transaction in flight. Default write
+      NOC counterpart of 917: one non-posted NOC write per tile to the core's own L1
+      (loopback), issued like the IDMA (address generator push + command-buffer issue),
+      waited on the write-ack counter, one transaction in flight. Default write
       configuration plus a MAX_BYTES_IN_PACKET sweep.
 
   920:
     name: "Quasar NOC Sweep - Single Core"
     directory: "quasar_idma_perf"
     comment: |
-      NOC counterpart of 913: one DM core issues a loopback noc_async_write per tile, then
-      one write barrier. Bandwidth vs tile size 16B..64KB.
+      NOC counterpart of 913: one DM core issues a loopback NOC write per tile through the
+      address generator and command buffer, then one wait for all write acks. Bandwidth vs
+      tile size 16B..64KB.
 
   921:
     name: "Quasar NOC Sweep - All Cores"
     directory: "quasar_idma_perf"
     comment: |
-      NOC counterpart of 914: all 6 user DM cores issue loopback noc_async_writes
-      concurrently.
+      NOC counterpart of 914: all 6 user DM cores issue loopback NOC writes concurrently.
+
+  922:
+    name: "Quasar IDMA vs NOC - Fixed 2KB Packets"
+    directory: "quasar_idma_perf"
+    comment: |
+      Pipelined IDMA and NOC loopback copies, 1 and 6 DM cores, tile 16B..64KB, with
+      MAX_BYTES_IN_PACKET fixed at 2 KB for both (IDMA request VC advances per packet).
+      One packet size for every tile size instead of the best one per tile.
 
 
   1012:

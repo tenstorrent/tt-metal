@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Quasar IDMA performance sweeps (test ids 913-917, 919-921). See README.md in this directory.
+// Quasar IDMA performance sweeps (test ids 913-917, 919-922). See README.md in this directory.
 //
 // Every point copies tiles L1 -> L1 on one Tensix, from DM threads of a single kernel, through
 // either the IDMA engine (addrgen-driven, requests spread over the 8 IDMA VCs) or the NOC
@@ -43,6 +43,10 @@ constexpr uint32_t IDMA_SERIALIZED_SINGLE_CORE_TEST_ID = 917;
 constexpr uint32_t NOC_SERIALIZED_SINGLE_CORE_TEST_ID = 919;
 constexpr uint32_t NOC_SWEEP_SINGLE_CORE_TEST_ID = 920;
 constexpr uint32_t NOC_SWEEP_ALL_CORES_TEST_ID = 921;
+constexpr uint32_t FIXED_PACKET_SWEEP_TEST_ID = 922;
+
+// One MAX_BYTES_IN_PACKET for every tile size (test 922): the best single IDMA value from 915/916.
+constexpr uint32_t kFixedPacketBytes = 2048;
 
 // DM0/DM1 run the runtime; a user kernel gets the remaining six DM cores (DM2..DM7).
 constexpr uint32_t kUserDmCores = 6;
@@ -89,6 +93,7 @@ struct PointConfig {
     bool wait_per_tile = false;      // one transaction in flight
     bool use_noc = false;            // NOC loopback write instead of the IDMA
     uint32_t max_bytes_per_thread = kMaxBytesPerThread;
+    uint32_t test_id = 0;  // stamped into the profiler data; set by run_points
 };
 
 struct PointResult {
@@ -171,7 +176,8 @@ PointResult run_point(distributed::MeshDevice& mesh_device, const PointConfig& c
                      "wait_per_tile",
                      "use_noc",
                      "noc_x",
-                     "noc_y"},
+                     "noc_y",
+                     "test_id"},
             },
         .hw_config = DataMovementHardwareConfig{},
     };
@@ -195,7 +201,8 @@ PointResult run_point(distributed::MeshDevice& mesh_device, const PointConfig& c
              {"wait_per_tile", cfg.wait_per_tile ? 1u : 0u},
              {"use_noc", cfg.use_noc ? 1u : 0u},
              {"noc_x", static_cast<uint32_t>(noc_core.x)},
-             {"noc_y", static_cast<uint32_t>(noc_core.y)}}),
+             {"noc_y", static_cast<uint32_t>(noc_core.y)},
+             {"test_id", cfg.test_id}}),
     }};
     program.set_program_run_args(params);
 
@@ -303,7 +310,8 @@ bool run_points(
     const std::string& csv_name) {
     std::vector<PointResult> results;
     bool pass = true;
-    for (const auto& cfg : points) {
+    for (PointConfig cfg : points) {
+        cfg.test_id = test_id;
         PointResult r = run_point(mesh_device, cfg);
         pass &= r.ok();
         log_point(test_id, r);
@@ -324,6 +332,29 @@ std::vector<PointConfig> sweep_points(
              .tile_size = tile_size,
              .use_noc = use_noc,
              .max_bytes_per_thread = max_bytes_per_thread});
+    }
+    return points;
+}
+
+// Pipelined sweep with one MAX_BYTES_IN_PACKET for every tile size (922), IDMA and NOC, 1 and 6 DM cores. Tiles up to
+// the packet size go out unsplit; larger tiles are split into packet_bytes packets (IDMA: VC advancing per packet).
+// Same per-thread budgets as 913/914/920/921, so the default-packet runs of those tests are the direct reference.
+std::vector<PointConfig> fixed_packet_points(
+    const std::vector<uint32_t>& tile_sizes, uint32_t budget_per_core_count_one, bool large, uint32_t packet_bytes) {
+    std::vector<PointConfig> points;
+    for (bool use_noc : {false, true}) {
+        for (uint32_t num_threads : {1u, kUserDmCores}) {
+            const uint32_t max_bytes = large ? budget_per_core_count_one / num_threads : budget_per_core_count_one;
+            for (uint32_t tile_size : tile_sizes) {
+                points.push_back(
+                    {.num_threads = num_threads,
+                     .tile_size = tile_size,
+                     .packet_bytes = packet_bytes,
+                     .vc_inc_per_packet = !use_noc,
+                     .use_noc = use_noc,
+                     .max_bytes_per_thread = max_bytes});
+            }
+        }
     }
     return points;
 }
@@ -511,6 +542,23 @@ TEST_F(QuasarIdmaPerf, NOC_Sweep_AllCores_LargeTiles) {
         NOC_SWEEP_ALL_CORES_TEST_ID,
         sweep_points(kUserDmCores, kLargeTileSizes, kLargeTileBudget / kUserDmCores, true),
         "noc_sweep_all_cores_large.csv"));
+}
+
+// ---- 922: one MAX_BYTES_IN_PACKET (2 KB) for every tile size, IDMA vs NOC, 1 and 6 DM cores -----------------
+TEST_F(QuasarIdmaPerf, Fixed2KPacket_Sweep) {
+    EXPECT_TRUE(run_points(
+        device(),
+        FIXED_PACKET_SWEEP_TEST_ID,
+        fixed_packet_points(kTileSizes, kMaxBytesPerThread, false, kFixedPacketBytes),
+        "fixed_2k_packet_sweep.csv"));
+}
+
+TEST_F(QuasarIdmaPerf, Fixed2KPacket_Sweep_LargeTiles) {
+    EXPECT_TRUE(run_points(
+        device(),
+        FIXED_PACKET_SWEEP_TEST_ID,
+        fixed_packet_points(kLargeTileSizes, kLargeTileBudget, true, kFixedPacketBytes),
+        "fixed_2k_packet_sweep_large.csv"));
 }
 
 }  // namespace tt::tt_metal

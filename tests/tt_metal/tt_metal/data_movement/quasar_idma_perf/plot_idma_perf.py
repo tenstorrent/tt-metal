@@ -14,6 +14,8 @@ figures, each with a CSV of the plotted values next to it:
 * ``Quasar IDMA Packet Size Sweep``   tests 915/916: bandwidth for every (tile size, MAX_BYTES_IN_PACKET)
                                        pair, request VC advancing per packet, 1 and 6 DM cores.
 * ``Quasar IDMA Optimal Packet Size`` tests 915/916: best packet size per tile size vs no split.
+* ``Quasar IDMA vs NOC 2KB Packets`` test 922 vs 913/914/920/921: pipelined bandwidth with MAX_BYTES_IN_PACKET
+                                       fixed at 2 KB for every tile size, against the default packet size.
 * ``Quasar IDMA vs NOC Serialized``   tests 917/919: one transaction in flight, latency per transaction
                                        and bandwidth, IDMA vs NOC, default and best packet size.
 
@@ -44,6 +46,7 @@ NOC_SWEEP = {920: 1, 921: 6}
 PACKET_SWEEP = {915: 1, 916: 6}
 IDMA_SERIALIZED = 917
 NOC_SERIALIZED = 919
+FIXED_PACKET = 922
 
 IDMA_1_ENGINE = 16  # B/cycle, one IDMA engine
 IDMA_8_ENGINES = 128  # B/cycle, all eight IDMA engines
@@ -160,8 +163,8 @@ def plot_bandwidth(by_test, out):
     ax.set_ylim(0, 140)
     ax.set_ylabel("Bandwidth (B / DM cycle)")
     ax.set_title(
-        f"{name}\nPipelined L1 -> L1 copy on one Tensix: all tiles issued, then one wait.\n"
-        "IDMA: one transaction per tile, requests spread over the 8 IDMA VCs. NOC: noc_async_write loopback to own L1",
+        f"{name}\nPipelined L1 -> L1 copy on one Tensix: all tiles issued, then one wait. Both issue through the\n"
+        "address generator + command buffer. IDMA: requests spread over the 8 IDMA VCs. NOC: loopback write to own L1",
         loc="left",
     )
     ax.legend(loc="upper left")
@@ -381,7 +384,7 @@ def plot_serialized(by_test, out):
     ax_b.set_title("Bandwidth with one transaction in flight", loc="left")
     fig.suptitle(
         f"{name}\n1 DM core, issue one transaction, wait for its completion, issue the next.\n"
-        "IDMA: spin on the IDMA ack. NOC: loopback noc_async_write + noc_async_write_barrier",
+        "Both issue through the address generator + command buffer. IDMA: spin on the IDMA ack. NOC: loopback write, spin on the write ack",
         x=0.01,
         ha="left",
         fontsize=11,
@@ -415,6 +418,92 @@ def plot_serialized(by_test, out):
     )
 
 
+def plot_fixed_packet(by_test, out):
+    pts = by_test.get(FIXED_PACKET)
+    if not pts:
+        return
+    packet = pts[0]["packet_bytes"]
+    packet_text = f"{packet // 1024} KB" if packet % 1024 == 0 else f"{packet} B"
+    name = f"Quasar IDMA vs NOC {packet_text.replace(' ', '')} Packets"
+    core_counts = sorted({p["num_threads"] for p in pts})
+    fig, axes = plt.subplots(1, len(core_counts), figsize=(8 * len(core_counts), 6), squeeze=False, sharey=True)
+    rows = []
+    for ax, cores in zip(axes[0], core_counts):
+        tiles = sorted({p["tile_size"] for p in pts if p["num_threads"] == cores})
+        for engine, use_noc, color, default_tests in (
+            ("IDMA", 0, IDMA_COLOR, IDMA_SWEEP),
+            ("NOC", 1, NOC_COLOR, NOC_SWEEP),
+        ):
+            fixed = [p for p in pts if p["num_threads"] == cores and p["use_noc"] == use_noc]
+            default_id = next((t for t, c in default_tests.items() if c == cores), None)
+            default = {p["tile_size"]: p for p in by_test.get(default_id, [])}
+            dx = [p["tile_size"] for p in fixed if p["tile_size"] in default]
+            if dx:
+                ax.plot(
+                    dx,
+                    [default[t]["bytes_per_cycle"] for t in dx],
+                    color=color,
+                    linewidth=1.4,
+                    linestyle=(0, (4, 3)),
+                    marker="x",
+                    markersize=5,
+                    alpha=0.7,
+                    label=f"{engine}, default packet size",
+                )
+            xs = [p["tile_size"] for p in fixed]
+            ys = [p["bytes_per_cycle"] for p in fixed]
+            ax.plot(
+                xs, ys, color=color, linewidth=2.2, marker="o", markersize=6, label=f"{engine}, {packet_text} packets"
+            )
+            end_label(ax, xs[-1], ys[-1], f"{ys[-1]:.0f}")
+            for p in fixed:
+                d = default.get(p["tile_size"])
+                rows.append(
+                    [
+                        engine,
+                        cores,
+                        p["tile_size"],
+                        packet,
+                        p["num_tiles"],
+                        p["cycles"],
+                        f"{p['bytes_per_cycle']:.2f}",
+                        f"{d['bytes_per_cycle']:.2f}" if d else "",
+                    ]
+                )
+        ax.axvline(packet, color=REF, linewidth=1, linestyle=":")
+        ax.text(packet * 1.08, 3, f"tiles above {packet_text} are split", fontsize=8, color=TEXT_2)
+        engine_limits(ax, tiles[-1])
+        log2_axis(ax, tiles, "Tile size (B)")
+        ax.set_xlim(tiles[0] / 1.3, tiles[-1] * 1.8)
+        ax.set_ylim(0, 140)
+        ax.set_title(f"{cores} DM core{'s' if cores > 1 else ''}", loc="left")
+        ax.legend(loc="upper left")
+    axes[0][0].set_ylabel("Bandwidth (B / DM cycle)")
+    fig.suptitle(
+        f"{name}\nPipelined L1 -> L1 copy with MAX_BYTES_IN_PACKET = {packet_text} for every tile size "
+        "(IDMA: request VC advancing per packet), against the default packet size (dashed)",
+        x=0.01,
+        ha="left",
+        fontsize=11,
+    )
+    fig.tight_layout()
+    save(fig, os.path.join(out, f"{name}.png"))
+    write_csv(
+        os.path.join(out, f"{name}.csv"),
+        [
+            "Engine",
+            "DM Cores",
+            "Tile Size (bytes)",
+            "Max Bytes In Packet",
+            "Tiles per Core",
+            "Cycles",
+            "Bandwidth (bytes/cycle)",
+            "Default-Packet Bandwidth (bytes/cycle)",
+        ],
+        rows,
+    )
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     home = os.environ.get("TT_METAL_HOME", ".")
@@ -432,6 +521,7 @@ def main():
     plot_packet_heatmaps(by_test, args.out_dir)
     plot_optimal(by_test, args.out_dir)
     plot_serialized(by_test, args.out_dir)
+    plot_fixed_packet(by_test, args.out_dir)
     return 0
 
 

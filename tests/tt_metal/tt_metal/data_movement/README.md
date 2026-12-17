@@ -64,7 +64,7 @@ Both API versions run the same test cases but use different underlying implement
 | NOC Estimator               | 800-817                         | Comprehensive bandwidth sweeps for NOC estimation across all patterns and mechanisms.    |
 | Quasar Addrgen              | 900-909                         | Quasar-only: example kernels exercising the hardware address generator (1D/2D/face/interleaved). |
 | Quasar IDMA                 | 910-911                         | Quasar-only: example kernels exercising the IDMA engine (basic linear copy and 1D strided). |
-| Quasar IDMA Performance     | 913-917, 919-921                | Quasar-only: IDMA bandwidth and latency sweeps (L1 -> L1, tile 16B..64KB, 1 and 6 DM cores, MAX_BYTES_IN_PACKET sweeps, one-in-flight latency) with NOC loopback writes as the reference. Timed with rdcycle; plotted by `quasar_idma_perf/plot_idma_perf.py`. See [quasar_idma_perf/README.md](quasar_idma_perf/README.md). |
+| Quasar IDMA Performance     | 913-917, 919-922                | Quasar-only: IDMA bandwidth and latency sweeps (L1 -> L1, tile 16B..64KB, 1 and 6 DM cores, MAX_BYTES_IN_PACKET sweeps and a fixed 2 KB packet, one-in-flight latency) with NOC loopback writes, issued the same way, as the reference. Timed with rdcycle; plotted by `quasar_idma_perf/plot_idma_perf.py`. See [quasar_idma_perf/README.md](quasar_idma_perf/README.md). |
 | Quasar Narrow-Row Untilize  | 918                             | Quasar-only: narrow-row pack-untilize the HW packer cannot express — stock whole-tile untilize followed by an iDMA gather that compacts each row. Verified against the NOC-read-per-row workaround it replaces. |
 
 
