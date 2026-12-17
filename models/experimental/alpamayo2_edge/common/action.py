@@ -2,13 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host math of the Alpamayo 2 Edge action path, checked against the official model's capture.
+"""Host math of the Alpamayo 2 Edge action path: the Fourier features of the per-waypoint action input projection,
+the Euler flow-matching sampler's times and the course-heading unicycle decoder.
 
-Follows the official package: the Fourier features of the per-waypoint action input projection
-(`action_in_proj.py`), the Euler flow-matching sampler's times (`diffusion/flow_matching.py`), and the course-heading
-unicycle decoder (`action_space/unicycle_accel_curvature{,_course}.py`, `action_space/utils.py`,
-`geometry/rotation.py`). The TT model builds its flow's inputs with the Fourier frequencies and flow times here, and
-decodes its actions with `action_to_traj`.
+Our own implementation, with the upstream package as the reference for the model's math; the tests check it against
+the official model's capture. The TT model builds its flow's inputs with the Fourier frequencies and flow times here,
+and decodes its actions with `action_to_traj`.
 """
 
 import math

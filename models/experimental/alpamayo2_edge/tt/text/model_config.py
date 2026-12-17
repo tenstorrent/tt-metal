@@ -14,10 +14,11 @@ the ``Precision`` are picked by the functions below.
 import math
 
 import ttnn
-from models.experimental.alpamayo2_edge.tt.matmul_config import DecodeMatmulConfig, MatmulConfig
+from models.experimental.alpamayo2_edge.tt.matmul_config import DecodeMatmulConfig, Matmul1DConfig, MatmulConfig
 from models.experimental.alpamayo2_edge.tt.model_config import (
     TILE,
     MatmulPrecision,
+    largest_divisor,
     sdpa_program_config,
     sharded_norm_program_config,
 )
@@ -184,6 +185,12 @@ def prefill_chunk_spans(rows: int, chunk_rows: int) -> list[tuple[int, int]]:
     """``(first row, rows)`` of each ``chunk_rows``-row chunk of a ``rows``-row prefill; the last chunk is the
     remainder."""
     return [(start, min(chunk_rows, rows - start)) for start in range(0, rows, chunk_rows)]
+
+
+def logit_row_selector_matmul(chunk_rows: int) -> Matmul1DConfig:
+    """The selector picks one tile row out of the last chunk's ``chunk_rows``: one output tile column per core
+    and the longest input block up to the one measured fastest on a P100."""
+    return Matmul1DConfig(per_core_N=1, in0_block_w=largest_divisor(chunk_rows // TILE, 13))
 
 
 def sdpa_prefill_program_config(device):

@@ -14,7 +14,14 @@ from loguru import logger
 from tokenizers import Tokenizer
 
 from models.experimental.alpamayo2_edge.common.sampling import TEMPERATURE
-from models.experimental.alpamayo2_edge.tests._util import LOGITS_PCC, PRECISION, gate, pcc, traced_model
+from models.experimental.alpamayo2_edge.tests._util import (
+    LOGITS_PCC,
+    PRECISION,
+    full_depth_only,
+    gate,
+    pcc,
+    traced_model,
+)
 from models.experimental.alpamayo2_edge.validation.forced_cot import driving_text_cot
 from models.experimental.alpamayo2_edge.tt.model import COT_CAP, Alpamayo2EdgeTT
 from models.experimental.alpamayo2_edge.validation import cases
@@ -73,6 +80,7 @@ def _log_decode_quality(golden_logits: torch.Tensor, logits: torch.Tensor) -> No
         )
 
 
+@full_depth_only
 @traced_model
 @pytest.mark.timeout(1500)
 def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):

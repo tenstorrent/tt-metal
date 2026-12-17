@@ -13,7 +13,7 @@ draft changes the prefill's shape, and the drafted runs compile, capture and rep
 import pytest
 from loguru import logger
 
-from models.experimental.alpamayo2_edge.tests._util import pcc, traced_model
+from models.experimental.alpamayo2_edge.tests._util import full_depth_only, pcc, traced_model
 from models.experimental.alpamayo2_edge.tt.model import Alpamayo2EdgeTT
 from models.tt_dit.utils.check import assert_quality
 
@@ -25,7 +25,8 @@ DRAFT_ACTIONS_PCC = 0.99
 
 @traced_model
 @pytest.mark.timeout(1500)
-@pytest.mark.parametrize("greedy", [False, True], ids=["sampled", "greedy"])
+# A shallow model's near-flat distributions let the prefill's and the decode step's rounding draw different tokens.
+@pytest.mark.parametrize("greedy", [pytest.param(False, marks=full_depth_only), True], ids=["sampled", "greedy"])
 def test_cot_draft(device, cfg, sample_inputs, greedy):
     anchor = cfg.tokens.future_start
     with Alpamayo2EdgeTT.from_pretrained(device, cfg) as model:

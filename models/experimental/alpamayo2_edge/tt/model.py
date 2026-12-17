@@ -108,7 +108,9 @@ class Alpamayo2EdgeTT:
         # The flow's inputs are allocated here, before any trace is captured, so no replay overwrites them. The
         # action tokens' positions are text positions, so the decode's table serves them: `validate_supported`
         # holds the expert to the language model's rotary frequencies.
-        expert_inputs = TtExpertInputs(device, rope, max_cache_len, cfg.action.n_waypoints)
+        expert_inputs = TtExpertInputs(
+            device, rope, max_cache_len, cfg.action.n_waypoints, cfg.expert.heads // cfg.expert.kv_heads
+        )
         expert = TtActionExpert.from_checkpoint(device, cfg, self.precision)
         self.flow = TtTracedFlow(device, expert, cfg.action, language_model.caches, self.positions, expert_inputs)
         self.max_chain_rows = expert_cache_start(max_cache_len, cfg.action.n_waypoints)
