@@ -134,11 +134,14 @@ class _DenoiseState:
 class Flux2Pipeline(PipelineAPIMixin):
     @classmethod
     def get_device_params(cls, mesh_shape: tuple[int, ...], *, trace_every_size: bool = False, **variant) -> dict:
-        """The fabric of the mesh's preset on either architecture, and L1_SMALL for the VAE; with
+        """The fabric of the mesh's preset (this architecture's, else the other's), and L1_SMALL for the VAE; with
         ``trace_every_size``, a trace region for every default size with and without a reference image."""
-        preset = _PRESETS_BH.get(tuple(mesh_shape)) or _PRESETS_WH.get(tuple(mesh_shape))
+        shape = tuple(mesh_shape)
+        own, other = (_PRESETS_BH, _PRESETS_WH) if ttnn.device.is_blackhole() else (_PRESETS_WH, _PRESETS_BH)
+        preset = own.get(shape) or other.get(shape)
         if preset is None:
-            msg = f"there is no FLUX.2 preset for mesh shape {mesh_shape}"
+            known = ", ".join(map(str, sorted({*_PRESETS_BH, *_PRESETS_WH})))
+            msg = f"no FLUX.2 preset for mesh shape {shape}; known: {known}"
             raise ValueError(msg)
         ring = preset["topology"] == ttnn.Topology.Ring
         fabric_config = ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D
