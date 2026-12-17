@@ -150,9 +150,14 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
     // Fill 0 for every non-zero exponent, then narrow to the negative ones.
     // v_and tightens the enclosing predicate in place, so it costs one compare
     // where a second flat v_if would also save and restore the lane mask.
-    // pow == 0 fails the != 0 gate and keeps 1.
-    v_if(absbase == 0.f) {
-        v_if(pow != 0.f) {
+    // |pow| == 0 fails the gate and keeps 1, so a -0.0 exponent stays 1.
+    // exexp==0 selects ±0 and subnormals, which all behave as a zero base.
+    v_if(sfpi::exexp(base, sfpi::ExponentMode::Biased) == 0) {
+        // pow(±0 or subnormal, ±0) = 1; the negative-base branch corrupts a -0.0 base to NaN,
+        // so set the mainline here rather than trusting it. A flat inner v_if (not v_else)
+        // because v_and above would otherwise mask the v_else complement.
+        y = 1.0f;
+        v_if(sfpi::abs(pow) != 0.f) {
             y = 0.0f;
             v_and(pow < 0.f);
             y = std::numeric_limits<float>::quiet_NaN();
@@ -357,8 +362,8 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
     // lane mask. Gating on |pow| lets both signed zeros keep the mainline's 1.
     // Both fills take their sign from y rather than writing a positive constant, because
     // IEEE keeps the sign of a zero base through an odd integer exponent.
-    sfpi::vFloat abs_end = sfpi::abs(base);
-    v_if(abs_end == 0.f) {
+    // exexp==0 selects ±0 and subnormals, which all behave as a zero base.
+    v_if(sfpi::exexp(base, sfpi::ExponentMode::Biased) == 0) {
         v_if(abs_pow != 0.f) {
             y = sfpi::copysgn(sfpi::vFloat(0.0f), y);
             v_and(pow < 0.f);

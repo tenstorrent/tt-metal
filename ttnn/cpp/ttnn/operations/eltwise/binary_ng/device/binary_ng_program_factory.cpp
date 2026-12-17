@@ -1700,9 +1700,8 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
     if (use_llk_bcast) {
         CMAKE_UNIQUE_NAMESPACE::overwrite_compute_kernel_name_and_defines(
             compute_kernel, operation_attributes.subtile_broadcast_type, compute_kernel_defines, is_where_op);
-        // These SFPU ops mishandle exact -0.0 / subnormal inputs; feed them +0.0 instead.
-        const bool flush_zeros =
-            op_type == BinaryOpType::ATAN2 || op_type == BinaryOpType::POWER || op_type == BinaryOpType::XLOGY;
+        // ATAN2 still mishandles exact -0.0 / subnormal inputs; feed it +0.0 instead.
+        const bool flush_zeros = op_type == BinaryOpType::ATAN2;
         compute_kernel_defines["BCAST_FLUSH_ZEROS"] = flush_zeros ? "1" : "0";
         reader_defines["BCAST_LLK"] = "1";
     } else {

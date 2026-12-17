@@ -147,7 +147,16 @@ inline void calculate_sfpu_binary(
                     sfpi::as<sfpi::vFloat>((sfpi::as<sfpi::vUInt>(log_in1) >> kBf16DroppedBits) << kBf16DroppedBits);
             }
             result = log_in1 * in0;
-            v_if((in1 < 0.0f) || (in1 == nan)) { result = nan; }
+            // The register log body's zero test is bitwise, so -0.0 misses its ln(0) = -inf
+            // fixup; force it so a signed-zero y gives log(±0) = -inf like torch.
+            v_if(sfpi::abs(in1) == 0.0f) { result = in0 * -std::numeric_limits<float>::infinity(); }
+            v_endif;
+            // Signed zero is a zero, not a negative y; xlogy(0, y) = 0 for non-NaN y; NaN propagates.
+            v_if((in1 < 0.0f) && (sfpi::abs(in1) != 0.0f)) { result = nan; }
+            v_endif;
+            v_if(sfpi::abs(in0) == 0.0f) { result = 0.0f; }
+            v_endif;
+            v_if((in0 == nan) || (in1 == nan)) { result = nan; }
             v_endif;
         } else if constexpr (BINOP == BinaryOp::NEXTAFTER || BINOP == BinaryOp::NEXTAFTER_BF16) {
             // Step in0 one representable value toward in1. Consecutive floats of one sign are

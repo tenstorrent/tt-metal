@@ -218,18 +218,10 @@ inline void calculate_sfpu_binary(
             result = calculate_sfpu_binary_power(in0, in1);
         } else if constexpr (BINOP == BinaryOp::XLOGY) {
             if constexpr (is_fp32_dest_acc_en) {
-                // ln(in1) on the register. The Dest round trip below (a store of in1, the
-                // in-place log body's load and store, and a reload) is exact on a 32-bit Dest
-                // except for its denormal flush, which the register body reproduces for
-                // sign-clear in1; the guard turns the sign-set lanes, where the two differ,
-                // into NaN. So this is bit-identical and four Dest accesses per row cheaper.
+                // ln(in1) on the register; four Dest accesses per row cheaper than the round trip.
                 result = _calculate_log_body_on_reg_(in1, log_c, log_d) * in0;
-                v_if((in1 < 0.0f) || (in1 == nan)) { result = nan; }
-                v_endif;
             } else {
-                // The store to a 16-bit Dest truncates the log intermediate to the Dest format
-                // before the multiply; kept so the result stays bit-identical on that Dest.
-                v_if((in1 < 0.0f) || (in1 == nan)) { result = nan; }
+                v_if(((in1 < 0.0f) && (sfpi::abs(in1) != 0.0f)) || (in1 == nan)) { result = nan; }
                 v_else {
                     sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = in1;
                     _calculate_log_body_(log_c, log_d, dst_index_out);
@@ -237,6 +229,16 @@ inline void calculate_sfpu_binary(
                 }
                 v_endif;
             }
+            // log(±0) = -inf: the log bodies' bitwise zero test misses -0.0, so force it here.
+            // Signed zero is a zero, not a negative y; xlogy(0, y) = 0 for non-NaN y; NaN propagates.
+            v_if(sfpi::abs(in1) == 0.0f) { result = in0 * -std::numeric_limits<float>::infinity(); }
+            v_endif;
+            v_if((in1 < 0.0f) && (sfpi::abs(in1) != 0.0f)) { result = nan; }
+            v_endif;
+            v_if(sfpi::abs(in0) == 0.0f) { result = 0.0f; }
+            v_endif;
+            v_if((in0 == nan) || (in1 == nan)) { result = nan; }
+            v_endif;
         } else if constexpr (BINOP == BinaryOp::NEXTAFTER || BINOP == BinaryOp::NEXTAFTER_BF16) {
             // Step in0 one representable value toward in1. Consecutive floats of one sign are
             // consecutive integers when the bit pattern is read as an integer, so the step is taken
