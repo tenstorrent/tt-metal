@@ -490,6 +490,22 @@ def test_ternary_scalar_mixed_dtypes(device, op, a_dtype, t_dtype, t_shape):
     _assert_ternary_close(expected, ttnn.to_torch(output), a_dtype)
 
 
+def test_addcmul_column_cache_hit_changes_work_split(device):
+    """Resize a column broadcast from 10 to 160 tiles and back, changing the scalar and all buffers."""
+    device.enable_program_cache()
+    device.clear_program_cache()
+    rng = torch.Generator().manual_seed(41)
+    keep_alive = []
+    for height, scalar in [(32, 0.5), (512, -2.0), (32, 1.0)]:
+        # Small integers and powers of two keep the reference exact.
+        inputs = [torch.randint(-4, 5, (1, 1, height, width), generator=rng).float() for width in (320, 320, 1)]
+        tensors = [ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device) for t in inputs]
+        out = ttnn.addcmul(*tensors, value=scalar)
+        keep_alive.extend([*tensors, out])
+        torch.testing.assert_close(ttnn.to_torch(out), torch.addcmul(*inputs, value=scalar), rtol=0, atol=0)
+    assert device.num_program_cache_entries() == 1
+
+
 def test_ternary_scalar_distinguishes_cache_entries(device):
     """Regression guard for the ternary scalar static/dynamic contract.
 
