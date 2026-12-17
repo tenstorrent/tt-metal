@@ -223,8 +223,14 @@ def _resolve_weights_dir(weights: str) -> str:
 _PRESETS: dict[tuple[int, ...], dict] = {
     # BH loudbox 2x4 (mesh-shape convention shared with the other BH pipelines): SP4 (axis 1) x
     # TP2 (axis 0). SP takes the size-4 axis since Ideogram is SP-heavy (full-mesh sequential CFG).
-    # The trace region its default resolutions need is unmeasured.
-    (2, 4): {"tp": (2, 0), "sp": (4, 1), "num_links": 2, "topology": ttnn.Topology.Linear},
+    # The trace region its default resolutions need is unmeasured; 128 MB as on the 4x8 until it is.
+    (2, 4): {
+        "tp": (2, 0),
+        "sp": (4, 1),
+        "num_links": 2,
+        "topology": ttnn.Topology.Linear,
+        "trace_region_size": 128_000_000,
+    },
     # BH Galaxy 4x8, 2D torus Ring: TP4 (axis 0) x SP8 (axis 1). The four kept step traces of its
     # default resolutions (the four 2K serving sizes) allocate 10.9 MB in each of the 8 DRAM banks
     # (87 MB), which filled 87% of a 100 MB region (12.5 MB per bank; jobs 179862, 180015).
@@ -248,14 +254,14 @@ def _preset(mesh_shape) -> dict:
 
 def required_trace_region_size(mesh_shape) -> int:
     """The ``trace_region_size`` (bytes) to open a mesh of this shape with, so that the step traces of
-    its default resolutions fit; 0 when unmeasured."""
-    return _preset(mesh_shape).get("trace_region_size", 0)
+    its default resolutions fit."""
+    return _preset(mesh_shape)["trace_region_size"]
 
 
 def _check_trace_region(mesh_device: ttnn.MeshDevice, mesh_shape, sizes: Sequence[tuple[int, int]]) -> None:
     """Raise before any device work if warming ``sizes`` would overflow the mesh's trace region.
 
-    Only the mesh's default resolutions have a measured requirement, so the check applies when
+    Only the mesh's default resolutions have a requirement in the preset, so the check applies when
     ``sizes`` includes one of them; other sizes are left to ttnn's own check at capture. A trace
     region of 0 (ttnn's dynamic trace allocation in DRAM) is not checked.
     """
@@ -554,11 +560,11 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         ``resolutions`` ((width, height) pairs; default ``policy.served_resolutions(mesh_shape)``) are
         warmed at load with ``warmup``, which compiles every program of each size and captures and
         keeps its step trace, so no request at those sizes compiles or captures after this returns, and
-        a request at any other size raises. The default is the four 2K ``SERVING_SIZES``; on a BH
-        Galaxy (4x8) they need a mesh opened with ``trace_region_size`` >=
-        ``required_trace_region_size(mesh_shape)`` (128 MB). A call that names no size runs at
-        ``height`` x ``width``, by default the first resolution (512x512 without resolutions). ``run_warmup=False`` skips the warmup: then call ``warmup``
-        yourself before traced requests, or run untraced at any size.
+        a request at any other size raises. The default is the four 2K ``SERVING_SIZES``; they need a
+        mesh opened with ``trace_region_size`` >= ``required_trace_region_size(mesh_shape)`` (128 MB).
+        A call that names no size runs at ``height`` x ``width``, by default the first resolution (512x512 without
+        resolutions). ``run_warmup=False`` skips the warmup: then call ``warmup`` yourself before traced requests, or
+        run untraced at any size.
         """
         config = Ideogram4PipelineConfig.default(
             mesh_shape=mesh_device.shape,
