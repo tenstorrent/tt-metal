@@ -78,6 +78,16 @@ inline bool dst_fp32(bool w_dst_fp32, bool fp32_out) { return w_dst_fp32 || fp32
 inline uint32_t part_tile_bytes(uint32_t th, bool dst32) { return th * 32 * (dst32 ? 4 : 2); }
 
 
+// HRV2 (DESIGN.md 2.47): the column model every plan is priced and placed on, the same on every die (planning does not
+// depend on the die's harvest; user, 2026-12-17). Logical column x sits at NoC0 column model_columns(gx)[x]: 1-6 west of
+// the DRAM column (x 9), then 10, 11, ... (a die with 6 west columns: column 7 and the easternmost harvested). The west
+// column count is what moves the prices; 6 is the minimax choice over the known dies (5-7 on p300c, 6-7 on Galaxy:
+// DESIGN.md 2.47). A die's true column of logical x is the model's or up to 2 Tensix columns away.
+std::vector<int> model_columns(uint32_t gx);
+// the first logical column of banks 4-7's readers (WeightLayout::readers): 7, east of the DRAM column on every die (a
+// die has at most 7 west columns); the column model prices them there
+uint32_t model_east_anchor(uint32_t gx);
+
 // all logical cores of the bounding box of `cores`, y-major (bbox_cores)
 std::vector<Core> bbox_cores(const std::vector<Core>& cores);
 // cores -> few rectangles (rects_crs)

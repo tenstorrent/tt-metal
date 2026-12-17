@@ -105,7 +105,7 @@ uint64_t WeightLayout::content_hash() const {
             combine(h, x);
         }
     }
-    for (int x : phys_x) {  // HRV: the die's true physical columns (they move the planner's placement and prices)
+    for (int x : phys_x) {  // HRV2: the column model (die_phys_x, a diagnostic, is not hashed)
         combine(h, uint64_t(x));
     }
     for (const auto& r : readers) {

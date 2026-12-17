@@ -346,9 +346,8 @@ Launch convert(MeshDevice* mesh, ccl::CclLaunch ln, const std::vector<uint32_t>&
     if (prim::guard::enabled()) {  // GRD: K5 / K6 / K7 on every die's program before launch (DESIGN.md §1.2 K6)
         prim::WeightLayout geo;
         probe_geometry(mesh, geo);
-        const auto g = cost::geometry(geo);
-        for (const auto& pd : ln.dies) {
-            prim::guard::check_program(pd, g, "collective program");
+        for (const auto& pd : ln.dies) {  // HRV2: on the column model and every die's columns
+            prim::guard::check_program(pd, geo, "collective program");
         }
     }
     // KRN (DESIGN.md 2.41): the DRAM doors, the response-VC lock and the posted writes' fence on every die's program

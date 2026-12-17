@@ -311,25 +311,26 @@ BandsProgram build_bands_program(
     };
     uint32_t gather_cap = S_MAX;
     if (gather && !gather->s_force && guard::enabled()) {
-        const auto geo = cost::geometry(w);
-        std::vector<guard::Mcast> mcs;
-        for (uint32_t bi = 0; bi < lay.rects.size(); ++bi) {
-            const auto& br = lay.rects[bi];
-            for (const auto& s : gather_senders(sorted_members(br), br.rects, S_MAX)) {
-                for (const auto& r : br.rects) {
-                    const bool in = std::find(r.cores.begin(), r.cores.end(), s) != r.cores.end();
-                    if (r.cores.size() - (in ? 1 : 0) == 0) {
-                        continue;
+        for (const auto& geo : *cost::guard_geometries(w)) {  // HRV2: the column model and every die (DESIGN.md 2.47)
+            std::vector<guard::Mcast> mcs;
+            for (uint32_t bi = 0; bi < lay.rects.size(); ++bi) {
+                const auto& br = lay.rects[bi];
+                for (const auto& s : gather_senders(sorted_members(br), br.rects, S_MAX)) {
+                    for (const auto& r : br.rects) {
+                        const bool in = std::find(r.cores.begin(), r.cores.end(), s) != r.cores.end();
+                        if (r.cores.size() - (in ? 1 : 0) == 0) {
+                            continue;
+                        }
+                        guard::Mcast m;
+                        m.noc = noc1_a ? 1 : 0, m.src = guard::phys_of(geo, s), m.chain = "g/" + std::to_string(bi);
+                        m.rect = guard::rect_phys(geo, {int(r.noc0[0]), int(r.noc0[1]), int(r.noc0[2]), int(r.noc0[3])});
+                        mcs.push_back(std::move(m));
                     }
-                    guard::Mcast m;
-                    m.noc = noc1_a ? 1 : 0, m.src = guard::phys_of(geo, s), m.chain = "g/" + std::to_string(bi);
-                    m.rect = guard::rect_phys(geo, {int(r.noc0[0]), int(r.noc0[1]), int(r.noc0[2]), int(r.noc0[3])});
-                    mcs.push_back(std::move(m));
                 }
             }
-        }
-        if (!guard::mcast_violations(mcs, guard::receivers(geo)).empty()) {
-            gather_cap = 1;
+            if (!guard::mcast_violations(mcs, guard::receivers(geo)).empty()) {
+                gather_cap = 1;
+            }
         }
     }
     for (uint32_t bi = 0; bi < lay.rects.size(); ++bi) {

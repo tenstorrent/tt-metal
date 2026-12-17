@@ -7,8 +7,8 @@
 //
 // What this file holds: the BANDS model's static parts, priced once per plan or per clock, which cost_bands_sim.cpp's
 // pass reads (DESIGN §2.3 Cost model):
-// - Geometry: each logical core's physical NoC position (the probed column map, DESIGN §2.26 HRV; else inferred from
-//   the east anchor) and the dimension-order routes on the 17 x 12 torus (DESIGN §1.3, §1.9).
+// - Geometry: each logical core's NoC position (WeightLayout::phys_x: the column model, the same on every die, DESIGN
+//   §2.47 HRV2; else inferred from the east anchor) and the dimension-order routes on the 17 x 12 torus (§1.3, §1.9).
 // - build: the program as program5 builds it (readers, members, activation groups, rings; DESIGN §2.3).
 // - Multicast resources and conflict sets (mc_resources / mc_sets: route / tree crossings, MC_RR_SPLIT_K,
 //   MC_CONFLICT_K; DESIGN §2.3, §2.18 N7) and mc_hops (MC_WRONG_H).
@@ -240,6 +240,43 @@ const Geometry& geometry_ref(const WeightLayout& w) {
     e.px = w.phys_x;
     e.g = std::make_unique<Geometry>(ea, w.gx, w.gy, w.co, w.phys_x);
     return *e.g;
+}
+
+// HRV2: the broadcast guard's geometries (cost_bands.hpp), per thread: the last 8 layouts', matched on what they read
+std::shared_ptr<const std::vector<Geometry>> guard_geometries(const WeightLayout& w) {
+    struct E {
+        int ea, gx, gy;
+        std::map<Core, std::array<uint32_t, 4>> co;
+        std::vector<int> px;
+        std::vector<std::vector<int>> dpx;
+        std::shared_ptr<const std::vector<Geometry>> g;
+    };
+    thread_local std::array<E, 8> ring;
+    thread_local size_t next = 0;
+    const int ea = east_anchor_of(w);
+    for (auto& e : ring) {
+        if (e.g && e.ea == ea && e.gx == int(w.gx) && e.gy == int(w.gy) && e.px == w.phys_x && e.dpx == w.die_phys_x &&
+            e.co == w.co) {
+            return e.g;
+        }
+    }
+    auto gs = std::make_shared<std::vector<Geometry>>();
+    gs->push_back(Geometry(ea, w.gx, w.gy, w.co, w.phys_x));
+    for (const auto& px : w.die_phys_x) {
+        if (int(px.size()) >= int(w.gx) && !std::equal(px.begin(), px.begin() + w.gx, gs->front().phys_x.begin())) {
+            gs->push_back(Geometry(ea, w.gx, w.gy, w.co, px));
+        }
+    }
+    E& e = ring[next];
+    next = (next + 1) % ring.size();
+    e.ea = ea;
+    e.gx = int(w.gx);
+    e.gy = int(w.gy);
+    e.co = w.co;
+    e.px = w.phys_x;
+    e.dpx = w.die_phys_x;
+    e.g = gs;
+    return gs;
 }
 
 std::map<uint32_t, uint32_t> door_vcs(const WeightLayout& w, const std::vector<std::pair<Core, uint32_t>>& readers,
