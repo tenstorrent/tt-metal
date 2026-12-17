@@ -34,6 +34,9 @@ void kernel_main() {
     constexpr uint32_t bb1 = n_int + h_sec;      // end of H-top (global index)
     constexpr uint32_t bb2 = bb1 + h_sec;        // end of H-bot
     constexpr uint32_t bb3 = bb2 + w_sec;        // end of W-left
+    // W-section divisors: those sections are empty when pW == 0, but a constant zero divisor fails the build.
+    constexpr uint32_t w_frame_sticks = (pW > 0) ? Hp * pW : 1;
+    constexpr uint32_t w_row_sticks = (pW > 0) ? pW : 1;
 
     Noc noc;
     Scratchpad<uint8_t> staging(scratch::staging);
@@ -64,17 +67,17 @@ void kernel_main() {
             return t * frame_stride + (pH + Hd + pr) * Wp + (pW + w);
         } else if (gi < bb3) {
             const uint32_t j = gi - bb2;
-            const uint32_t t = j / (Hp * pW);
-            const uint32_t rem = j - t * (Hp * pW);
-            const uint32_t hp = rem / pW;
-            const uint32_t wc = rem - hp * pW;
+            const uint32_t t = j / w_frame_sticks;
+            const uint32_t rem = j - t * w_frame_sticks;
+            const uint32_t hp = rem / w_row_sticks;
+            const uint32_t wc = rem - hp * w_row_sticks;
             return t * frame_stride + hp * Wp + wc;
         } else {
             const uint32_t j = gi - bb3;
-            const uint32_t t = j / (Hp * pW);
-            const uint32_t rem = j - t * (Hp * pW);
-            const uint32_t hp = rem / pW;
-            const uint32_t wc = rem - hp * pW;
+            const uint32_t t = j / w_frame_sticks;
+            const uint32_t rem = j - t * w_frame_sticks;
+            const uint32_t hp = rem / w_row_sticks;
+            const uint32_t wc = rem - hp * w_row_sticks;
             return t * frame_stride + hp * Wp + (pW + Wd + wc);
         }
     };
