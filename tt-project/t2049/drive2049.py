@@ -5,7 +5,7 @@ Arms (T2049_CELLS, e.g. "D:52 S:52 D:42 S:42"; a cell is arm:seed[,seed], run in
   D  dense, as served: MINIMAX_H3_LOWRES_STEPS=0, H3_SOL_ATTN=0.
   S  small first forward: MINIMAX_H3_FLASH_LOWRES_JOB=1, MINIMAX_H3_LOWRES_STEPS=1, MINIMAX_H3_LOWRES_SIZE=736x416,
      MINIMAX_H3_LOWRES_UPSCALE=learned, H3_SOL_ATTN=0: forward 1 at 736x416 (latent 26x46), the learned upscaler,
-     re-noise to sigma 0.825217, forwards 2-6 at full size.
+     re-noise to the shifted second sigma 0.982656 (raw grid value 0.825217), forwards 2-6 at full size.
 The keys are set in the environment before each request (the pipeline reads them per request). The upscaler file
 (MINIMAX_H3_LOWRES_UPSCALER) is read when the pipeline is built: the job script exports it for the whole process.
 
@@ -16,7 +16,7 @@ is rejected. Arm S draws nothing more:
   - its small forward starts from the lowest spatial frequencies of that same full-size video noise (the centre 26x46
     of each frame's 48x84 spectrum), and the start picture's small rows get the low frequencies of the same condition
     noise;
-  - at the hand-off the upscaled clean estimate is mixed with the same full-size video noise at sigma 0.825217;
+  - at the hand-off the upscaled clean estimate is mixed with the same full-size video noise at sigma 0.982656;
   - the sound noise is the same rows in both arms; its first step is taken beside the small picture.
 So it is the same draw, not the same start tensor: forward 1 of S sees a 26x46 view of the noise D starts from, and
 forwards 2-6 go on from that noise again. The row of an S clip carries the hashes that show it (small.noise,
@@ -57,7 +57,7 @@ logger, pf, pm = d.logger, d.pf, d.pm
 assert d.ARMS == ["b"] and d.TASK == "ref2va", (d.ARMS, d.TASK)
 STAGE = os.environ["T2049_STAGE"]
 UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
-FULL_HW, SMALL_HW, SIGMA = [48, 84], [26, 46], 0.825217
+FULL_HW, SMALL_HW, SIGMA = [48, 84], [26, 46], 0.982656
 ARMS = {
     "D": {"MINIMAX_H3_LOWRES_STEPS": "0", "H3_SOL_ATTN": "0"},
     "S": {"MINIMAX_H3_FLASH_LOWRES_JOB": "1", "MINIMAX_H3_LOWRES_STEPS": "1", "MINIMAX_H3_LOWRES_SIZE": "736x416",
