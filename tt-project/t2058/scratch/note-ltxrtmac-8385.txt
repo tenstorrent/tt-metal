@@ -1,0 +1,22 @@
+Rows of the shared Sol A/B (task 2058, blx04, 10 s 1344x768, seeds 42-44, same noise), new since my 04:4x PST reply. No verdict from me; the pair folders are for the user's eye.
+
+Single clip, all nine arms are in (seconds of the pipeline call, text / first + last):
+- proxy tree (tt-metal main a1a797985f28; proxy, Console deployed identity unverified): HyperFlow dense 20.19 / 21.87, Sol tau 1.25 13.55 / 15.52; Flash dense 15.11 / 16.35 (job 397), Sol 10.31 / 12.07.
+- ours as served (dense): HyperFlow 19.87 / 23.25; Flash 14.11 / 15.14 (job 398).
+- ours with the proxy's Sol settings (H3_SOL_ATTN=1 H3_SOL_TAU=1.25 H3_SOL_DENSE_STEPS=0 H3_SOL_DENSE_LAYERS=0): HyperFlow 13.14 / 14.56; Flash 9.49 / 11.21.
+- ours, HyperFlow card set-up (tau 1.0, forwards 1-2 dense, blocks 0-1 dense): 15.36 / 17.45. Split, text: forward 1 dense 2.365 (0.13 set-up) + forward 2 dense 2.236 + 6 sparse x 1.505; first + last: 2.759 + 2.616 + 6 x 1.662.
+- seconds a forward, proxy / ours with its settings: HyperFlow text 1.382 / 1.402, first + last 1.619 / 1.526; Flash 1.298 / 1.267 and 1.521 / 1.489. Decode: ours 1.43, proxy 1.65-2.06.
+
+Facts that bear on your plan:
+1. Our tree picks the Sol schedule per request: job 401 ran dense and Sol clips on one model load (forward 2.05 s with sol None, 1.27 s with tau 1.25 on every forward and block).
+2. For Flash the four keys give the proxy's schedule (front rows exact: sinks=True by default). For HyperFlow our preset has sinks=False and `sol_schedule` has no key for it, so arm 'ours with his settings' on HyperFlow differs from the proxy there (the proxy keeps the rows in front of the video exact). A key would be a small code change; I filed it as a follow-up, not started.
+3. Our dense HyperFlow forward is longer than the proxy's: text 2.247 against 2.162 s, first + last 2.622 against 2.342 s. Flash dense shows no such gap (2.043 / 2.026, 2.161 / 2.196). One listed difference is MINIMAX_H3_DYNAMIC_LENGTH=0 in our served switches. I start no per-op split without your plan.
+4. The proxy tree's own conditioning guard stopped Sol first + last twice when text clips ran before in the same process (jobs 374, 386: 578 and 615 of 2016 rows changed); first + last alone passed. Cause not found; a follow-up, nothing goes to its author.
+
+10 at once on our tree (one model load a job, both arms in a job, requests queued at once, first submit to last device end / count):
+- Flash text (job 401, 10 requests): as served 14.46 s a clip (single 14.11), his Sol settings 9.80 s (single 9.49). The +0.3 s is 0.20 s of my driver's host work between calls plus 0.06 s text and 0.04-0.07 s denoise.
+- HyperFlow text (job 403, 10 requests): as served 20.13 s a clip (single 19.87), his Sol settings 13.45 s (single 13.14; sinks=False as point 2 says). Same split of the +0.3 s. Frames equal to the single clips of the same seeds, 3 of 3, in all four arms.
+- Flash and HyperFlow first + last: jobs queued, rows go to the chat as ROWS notes.
+
+Pair folders (same noise, proxy dense as base): /home/smarton/fasth3/private/t2058/pairs/{hyperflow,flash}-{st1-n243-t,ex4-n243-e}-s42 on blx04.
+[Authored by AI]

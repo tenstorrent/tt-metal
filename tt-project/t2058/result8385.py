@@ -52,8 +52,10 @@ def main():
         for row in rows:
             lines.append(batch_line(arm, phase, row))
             b10[f"{arm}-{phase}-{row['arm'].split('-')[1]}"] = row
+    final = "--final" in sys.argv
     if missing:
-        lines.append("- not in: " + ", ".join(missing) + " (no job of it completed).")
+        why = "job queued on the blx04 broker; its rows follow" if status == "waiting" else "no job of it completed"
+        lines.append("- not in: " + ", ".join(missing) + f" ({why}).")
 
     message = f"""Parshwa's Sol stack beside our tree: same box (blx04, through its broker), 10 s 1344x768, seeds 42-44, same start noise, seconds of the pipeline call. His tree is tt-metal main a1a797985f28 with the switches his server change 5712 sets; every number of his tree here is: {PROXY}.
 
@@ -107,6 +109,15 @@ Settings, each difference
 Open: his tree's own conditioning guard stopped Sol first + last twice when text clips had run before in the same process (jobs 374 and 386: 578 and 615 of 2016 conditioning rows changed); first + last alone passed (jobs 377, 388, 395). Cause not found; it is a follow-up (a read of his tree and one job that prints the rows), nothing goes to him.
 
 Renders, same noise, his dense as the base: {PAIRS}/hyperflow-st1-n243-t-s42, hyperflow-ex4-n243-e-s42, flash-st1-n243-t-s42, flash-ex4-n243-e-s42; same-submit pairs with the captured Console clip beside: {PAIRS}/same-submit-*-s42..44."""
+
+    if final:
+        # The answer, the table and the text rows went to the chat with the waiting hand-off: only the newer rows.
+        late = [line for line in lines if "first + last" in line.split(",")[0] or line.startswith("- not in")]
+        message = (
+            "10 at once, first + last (our tree on blx04, one model load a job, both arms in the same job, the "
+            "requests queued at once, first submit to last end divided by the count). The answer and the other rows "
+            "stand as posted.\n" + "\n".join(late) + "\n" + BETWEEN + "\n- His tree: not measured at 10 at once."
+        )
 
     cells = {
         "his-hf-text": f"{PROXY}. Dense (job 371): 20.19 s (20.31/20.15/20.11) = 8 x 2.162 + set-up 0.21 + text 0.16 + decode 1.97 + audio 0.50 + rest 0.06; tracker 20.1; gap to 8.0 s +12.19. Sol tau 1.25 (job 374): 13.55 s (13.50/13.60/13.54) = 8 x 1.382 + 0.35 + text 0.18 + decode 1.82 + audio 0.07 + rest 0.07; tracker 14.0; gap +5.55. Same-submit pair (job 384): 13.74 s (13.62/13.65/13.95), 8 x 1.385, decode 2.02. Not measured at 10 at once.",
@@ -226,10 +237,10 @@ Renders, same noise, his dense as the base: {PAIRS}/hyperflow-st1-n243-t-s42, hy
         rc = "/home/smarton/fasth3/tt-metal/tt-project/state/runs/8385/chain2058d.rc"
         result |= {
             "waiting_for": "the 10 at once jobs of the chain on the blx04 broker",
-            "retry_after_s": 600,
+            "retry_after_s": 900,
             "retry_when": f"/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check {rc}",
             "wake_tier": "standard",
-            "next_step": "python_env/bin/python tt-project/t2058/result8385.py $TTP_RUN_DIR/result.json, read the 10 at once lines, then the obligation receipts",
+            "next_step": "python_env/bin/python tt-project/t2058/result8385.py $TTP_RUN_DIR/result.json (add --final when this hand-off's message is in the chat already: then only the first + last 10 at once rows go out), check its 10 at once lines against b10rows2058.py bf be and bh be, then the obligation receipts o1128 and o1129",
         }
     path.write_text(json.dumps(result, indent=1))
     print(f"wrote {path}: status {status}, message {len(message)} chars, batch rows {len(b10)}, missing {missing}")

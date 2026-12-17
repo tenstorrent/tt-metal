@@ -274,3 +274,16 @@ rows in). Chain `chain2058d`: job 403 (bh:bt) submitted 05:05 PST, then bf:be, b
 there (`ttp detach --check tt-project/state/runs/8385/chain2058d.rc`), run the builder into `$TTP_RUN_DIR/result.json`,
 check each 10 at once line against `grep -a T2058 $Q/out/<arm>/run-<phase>-*.log` (HyperFlow hissol arm: sinks=False),
 the rows reply to ltx-rt-mac (`ttp note --reply 66b2e2f9d47efc9b`), obligation receipts o1128 and o1129, tp-commit.
+
+05:16 PST (run 8385, hand-off `waiting`): job 403 read (HyperFlow text, 10 requests an arm): as served 20.13 s a clip to
+device end (single 19.87), his Sol settings 13.45 s (single 13.14), sol on the warm row sinks=False (the listed
+difference), frames equal 3 of 3; ROWS sent by the chain (`sent-bh-bt`). ROWS note with the card split sent by me. Rows
+reply to ltx-rt-mac filed 958a72a65164c9a5 (single-clip table, per-request switch, sinks, dense forward gap, 10 at once
+text rows): no second reply needed unless first + last changes a fact. Job 404 (bf:be) submitted 05:13:32 PST, bh:be
+after it; the chain posts their ROWS itself and ends about 05:30 PST. result.json of run 8385 = waiting, with the full
+message (answers, new rows, text rows of 10 at once). Next run: `ttp detach --check .../runs/8385/chain2058d.rc` passed
+-> `python_env/bin/python tt-project/t2058/b10rows2058.py bf be` and `bh be` (check n, sol, frames equal; a failed job:
+last 20 log lines of `$Q/out/<arm>/run-be-*.log`, first error line), then
+`python_env/bin/python tt-project/t2058/result8385.py $TTP_RUN_DIR/result.json` (`--final` if the wake's update says
+the answer of run 8385 is in the chat: then only the first + last rows go out), `ttp obligation receipt o1128` and
+`o1129`, tp-commit, `tp-commit --check`. Obligation progress last recorded 05:12 PST (next by 07:12 PST).

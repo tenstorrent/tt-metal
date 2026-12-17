@@ -50,7 +50,7 @@ def main():
                 "arm": f"{arm}-{b['arm']}", "job": job, "single_arm": s_arm, "single_job": single[0]["job"], "n": b["requests"],
                 "dev_per_clip_s": b["dev_per_clip_s"], "ready_per_clip_s": b["ready_per_clip_s"], "single_s": round(one_call, 3),
                 "gap_s": round(b["dev_per_clip_s"] - one_call, 3), "gap_by_stage": {k: round(v, 3) for k, v in gap.items()},
-                "call_min_s": b["call_min_s"], "call_max_s": b["call_max_s"], "forward_s": round(m(fwd), 3),
+                "call_min_s": b["call_min_s"], "call_max_s": b["call_max_s"], "forward_s": b["forward_s"],
                 "export_s": b["export_mean_s"], "host_s": b["host_mean_s"], "tail_s": round(b["ready_s"] - b["dev_s"], 3),
                 "same_frames": [same, len([r for r in ready if r["seed"] in seen])], "load1": b["load1"],
                 "aiclk": [b["aiclk_min"], b["aiclk_max"]], "sol": b["sol"], "switches": b["switches"],
