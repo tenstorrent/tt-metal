@@ -18,6 +18,7 @@ from models.experimental.swin_s.tests.pcc.test_ttnn_mlp import (
 )
 from models.experimental.swin_s.common import load_torch_model, SWIN_S_L1_SMALL_SIZE
 from models.experimental.swin_s.tt.common import (
+    activation_memory_config,
     preprocess_layernorm_parameter,
 )
 from models.demos.utils.common_demo_utils import get_mesh_mappers
@@ -150,11 +151,15 @@ def test_swin_transformer_block(
         device=device,
     )
 
+    # Activations in L1, or in DRAM when the grid's L1 cannot hold them.
+    memory_config = activation_memory_config(device, batch_size * seq_len * seq_len, dim)
     ttnn_model = TtSwinTransformerBlock(
-        device, parameters, dim, num_heads, window_size, shift_size, attn_mask=attn_mask
+        device, parameters, dim, num_heads, window_size, shift_size, attn_mask=attn_mask, memory_config=memory_config
     )
 
-    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    input_tensor = ttnn.from_torch(
+        torch_input_tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
 
     tt_output = ttnn_model(input_tensor)
     tt_output = ttnn.to_torch(tt_output)
