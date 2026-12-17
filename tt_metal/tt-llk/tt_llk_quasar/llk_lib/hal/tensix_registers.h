@@ -10,6 +10,7 @@
 #include "rwc/types.h"
 #include "utils/helpers.h"
 #include "utils/operation.h"
+#include "utils/register_geometry.h"
 #include "utils/validate.h"
 
 /**
@@ -75,16 +76,16 @@ namespace hal::tensix_registers
 {
 
 /** @brief Total Dest rows in 16-bit mode (`0..1023`). */
-inline constexpr std::uint32_t ZEROACC_ROWS_16B = 1024u;
+inline constexpr std::uint32_t ZEROACC_ROWS_16B = hal::register_geometry::DEST_ROWS_16B;
 
 /** @brief Total Dest rows in 32-bit mode (`0..511`). */
-inline constexpr std::uint32_t ZEROACC_ROWS_32B = 512u;
+inline constexpr std::uint32_t ZEROACC_ROWS_32B = hal::register_geometry::DEST_ROWS_32B;
 
 /** @brief Total 16-row Dest faces in 16-bit mode (`0..63`; `0..31` per half). */
-inline constexpr std::uint32_t ZEROACC_FACES_16B = 64u;
+inline constexpr std::uint32_t ZEROACC_FACES_16B = hal::register_geometry::DEST_FACES_16B;
 
 /** @brief Total 16-row Dest faces in 32-bit mode (`0..31`; `0..15` per half). */
-inline constexpr std::uint32_t ZEROACC_FACES_32B = 32u;
+inline constexpr std::uint32_t ZEROACC_FACES_32B = hal::register_geometry::DEST_FACES_32B;
 
 /** @brief Control whether clearing SrcA/SrcB dvalid switches to the opposite bank. */
 enum class BankSwitch : std::uint8_t
