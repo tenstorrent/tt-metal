@@ -585,6 +585,16 @@ void py_module(nb::module_& m) {
             "attention "
             "scaling such as YaRN's attention_factor is the caller's to apply.");
         py_rope.def(
+            "build_rope_params_at_positions",
+            &ttml::ops::build_rope_params_at_positions,
+            nb::arg("positions"),
+            nb::arg("head_dim"),
+            nb::arg("theta") = 10000.0F,
+            nb::arg("rope_scaling_params") = RopeScalingParams{},
+            nb::arg("inv_freq") = nb::none(),
+            "RoPE tables whose row i rotates by positions[i] (per-row positions; use with token_position 0). inv_freq "
+            "(head_dim / 2 values) replaces the frequencies derived from theta and rope_scaling_params.");
+        py_rope.def(
             "validate_rope_input_and_params",
             &ttml::ops::validate_rope_input_and_params,
             nb::arg("input"),
