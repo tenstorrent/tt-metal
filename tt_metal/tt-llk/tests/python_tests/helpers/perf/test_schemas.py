@@ -1615,7 +1615,7 @@ PERF_TEST_SCHEMAS = {
         "column_defaults": {"pack_reconfig": "PackReconfig.No"},
     },
     "perf_pack_tiny_tile_block": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "dest_acc",
             "dst_index",
@@ -1644,14 +1644,17 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "pack_block_method",
             "tile_cnt",
             "unpack_to_dest",
         ],
         "aliases": {},
         "test_name_aliases": {"perf_pack_tiny_tile_block": "perf_pack_tiny_tile_block"},
+        # A baseline without the column packed each block with _llk_pack_block_contiguous_.
+        "column_defaults": {"pack_block_method": "PackBlockMethod.BlockContiguous"},
     },
     "perf_pack_tiny_tile_reconfig": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "dest_acc",
             "dst_index",
@@ -1680,6 +1683,7 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "pack_block_method",
             "tile_cnt",
             "unpack_to_dest",
         ],
@@ -1687,6 +1691,8 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {
             "perf_pack_tiny_tile_reconfig": "perf_pack_tiny_tile_reconfig"
         },
+        # The reconfig kernel always packs with _llk_pack_block_contiguous_.
+        "column_defaults": {"pack_block_method": "PackBlockMethod.BlockContiguous"},
     },
     "perf_pack_untilize": {
         "version": 8,
@@ -2681,6 +2687,50 @@ PERF_TEST_SCHEMAS = {
 
 
 PERF_TEST_SCHEMAS_QSR = {
+    "perf_eltwise_bcast_col_custom_quasar": {
+        "version": 1,
+        "columns": [
+            "bcast_reinit_per_block",
+            "block_ct_dim",
+            "block_rt_dim",
+            "broadcast_type",
+            "dest_acc",
+            "dest_sync",
+            "face_c_dim",
+            "face_r_dim",
+            "formats.input_A",
+            "formats.input_B",
+            "formats.output",
+            "formats.register_A",
+            "formats.register_B",
+            "formats.sfpu_src",
+            "formats.sfpu_dst",
+            "full_ct_dim",
+            "full_rt_dim",
+            "input_num_blocks",
+            "input_num_tiles_in_block",
+            "loop_factor",
+            "marker",
+            "mathop",
+            "num_blocks",
+            "num_faces",
+            "num_faces_A",
+            "num_faces_B",
+            "num_faces_c_dim_A",
+            "num_faces_c_dim_B",
+            "num_faces_r_dim_A",
+            "num_faces_r_dim_B",
+            "num_tiles_in_block",
+            "output_num_blocks",
+            "output_num_tiles_in_block",
+            "tile_cnt",
+            "unpack_to_dest",
+        ],
+        "aliases": {},
+        "test_name_aliases": {
+            "perf_eltwise_bcast_col_custom_quasar": "perf_eltwise_bcast_col_custom_quasar"
+        },
+    },
     "perf_eltwise_binary_broadcast_quasar": {
         "version": 9,
         "columns": [
