@@ -59,11 +59,13 @@ def test_use2_last_info_terms(device):
             assert all(isinstance(v, float) for v in li["terms"].values())
             assert li["t_us"] > 0
             seen[li["mode"]] = li["terms"]
-    assert "clk" in seen.get("BANDS", {"clk": 0})
+    if "BANDS" in seen:  # the solved clock and the time are reported, not zeros
+        assert 0.7 < seen["BANDS"]["clk"] <= 1.4 and seen["BANDS"]["end"] > 0, seen["BANDS"]
     if "2D" in seen:
-        assert any(k == "period" or k.endswith(".period") for k in seen["2D"])
+        assert any((k == "period" or k.endswith(".period")) and v > 0 for k, v in seen["2D"].items()), seen["2D"]
+        assert any((k == "f" or k.endswith(".f")) and 0.7 < v <= 1.4 for k, v in seen["2D"].items()), seen["2D"]
     if "1D" in seen:
-        assert "f" in seen["1D"] and "compute" in seen["1D"]
+        assert 0.7 < seen["1D"]["f"] <= 1.4 and seen["1D"]["compute"] > 0, seen["1D"]
     s = amm.stats(device, w)
     assert s["last"]["mode"] == w.last_info["mode"] and "terms" in s["last"]
     for k in ("calls", "planned", "replanned", "imported", "plan_ns", "evicted", "plan_cache_max",

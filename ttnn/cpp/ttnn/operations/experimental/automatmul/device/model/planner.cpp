@@ -466,6 +466,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         const auto& [t, det, v, sh] = st.at(key);
         BandsCand c;
         c.t_us = t;
+        c.det = det;  // USE2: the reported terms (from_bands; never read by the walk)
         c.v = v;
         c.th = sh.th;
         c.Mt = sh.Mt;
