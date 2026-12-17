@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -31,6 +33,7 @@ from models.tt_dit.utils import tensor
 from models.tt_dit.utils.conv3d import conv3d_configs
 from models.tt_dit.utils.dbcache import DBCacheConfig
 from models.tt_dit.utils.hf_local_mirror import ensure_cached
+from models.tt_dit.utils.size_free_programs import size_free_eltwise_programs
 from models.tt_dit.utils.tensor import float32_tensor
 from models.tt_dit.utils.torch_threads import cap_torch_threads_to_half_the_cpus
 from models.tt_dit.utils.tracing import Tracer
@@ -48,6 +51,10 @@ _DEFAULT_CHECKPOINT = "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
 # 720p sizes. Each size is padded to the smallest that fits it, so sizes with the same token count
 # share traces and buffers.
 _SPATIAL_BUCKETS_PER_FRAME = (1560, 3600)
+
+# Downsampling factors of the Wan VAE in time and space, as in its config; the pipeline checks them.
+_VAE_SCALE_FACTOR_TEMPORAL = 4
+_VAE_SCALE_FACTOR_SPATIAL = 8
 
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
     (2, 4): {
@@ -154,6 +161,12 @@ class WanPipelineConfig:
     # uncached; pass ``cache_config`` there explicitly to override either way.
     cache_config: WanDBCacheConfig | None = None
 
+    # If set, an untraced call also accepts any other size and frame count with at most this many
+    # tokens (latent frames times latent patches per frame). The transformer runs all such lengths
+    # with one program per op and one set of buffers (see `row_capacity` of
+    # `WanTransformer3DModel`). If None, only `resolutions` at `num_frames` are accepted.
+    max_tokens: int | None = None
+
     @classmethod
     def default(
         cls,
@@ -181,6 +194,7 @@ class WanPipelineConfig:
         max_sequence_length: int = 512,
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
         cache_config: WanDBCacheConfig | DBCacheConfig | None = _UNSET,
+        max_tokens: int | None = None,
     ) -> WanPipelineConfig:
         """The preset for ``mesh_shape``.
 
@@ -265,6 +279,7 @@ class WanPipelineConfig:
             max_sequence_length=max_sequence_length,
             checkpoint_name=ensure_cached(checkpoint_name),
             cache_config=WanDBCacheConfig.coerce(cache_config) if cache_config is not None else None,
+            max_tokens=max_tokens,
         )
 
 
@@ -461,6 +476,9 @@ class WanPipeline(PipelineAPIMixin):
         )
 
         self.lora_enabled = lora_enabled
+        self._max_tokens = config.max_tokens
+        self._patch_size = tuple(self._checkpoint.config.patch_size)
+        row_capacity = self._row_capacity()
 
         self.transformer = self._checkpoint.build(
             ccl_manager=self.dit_ccl_manager,
@@ -468,6 +486,7 @@ class WanPipeline(PipelineAPIMixin):
             is_fsdp=self.is_fsdp,
             model_type=self.model_type,
             lora_enabled=lora_enabled,
+            row_capacity=row_capacity,
         )
 
         self.transformer_2 = self._checkpoint_2.build(
@@ -476,6 +495,7 @@ class WanPipeline(PipelineAPIMixin):
             is_fsdp=self.is_fsdp,
             model_type=self.model_type,
             lora_enabled=lora_enabled,
+            row_capacity=row_capacity,
         )
 
         # The decoder picks its conv3d blockings by size, so each size gets one, but sizes with
@@ -536,6 +556,10 @@ class WanPipeline(PipelineAPIMixin):
         self._last_cache_runners: list[ExpertCacheRunner] = []
         self.vae_scale_factor_temporal = self._vae.config.scale_factor_temporal
         self.vae_scale_factor_spatial = self._vae.config.scale_factor_spatial
+        assert (self.vae_scale_factor_temporal, self.vae_scale_factor_spatial) == (
+            _VAE_SCALE_FACTOR_TEMPORAL,
+            _VAE_SCALE_FACTOR_SPATIAL,
+        ), "the token counts assume the Wan VAE's scale factors"
         self.video_processor = VideoProcessor(vae_scale_factor=self.vae_scale_factor_spatial)
 
         # The spatial sequence each size is padded to. Sizes padded to the same length share
@@ -600,17 +624,31 @@ class WanPipeline(PipelineAPIMixin):
         del width, height
         return {}
 
+    def _tokens(self, width: int, height: int, num_frames: int) -> tuple[int, int]:
+        """Returns the number of latent frames and of latent patches per frame of a video."""
+        pF, pH, pW = self._patch_size
+        frames = ((num_frames - 1) // _VAE_SCALE_FACTOR_TEMPORAL + 1) // pF
+        return frames, (height // _VAE_SCALE_FACTOR_SPATIAL // pH) * (width // _VAE_SCALE_FACTOR_SPATIAL // pW)
+
+    def _row_capacity(self) -> int | None:
+        """Returns the transformer's `row_capacity`: the maximum rows per SP device over all lengths a
+        call can run at, both the configured sizes and those up to `max_tokens`. None without
+        `max_tokens`."""
+        if self._max_tokens is None:
+            return None
+        sp_factor = self.parallel_config.sequence_parallel.factor
+        divisor = ttnn.TILE_SIZE * sp_factor
+        lengths = [self._padded_sequence_length(w, h) for w, h in self._resolutions]
+        lengths.append(-(-self._max_tokens // divisor) * divisor)
+        return max(lengths) // sp_factor
+
     def _padded_sequence_length(self, width: int, height: int) -> int:
         """The spatial sequence length a size runs at: padded to its bucket, and to whole tiles on
         each sequence-parallel device.
 
         Without sequence parallelism, attention does not mask padding, so sizes are not bucketed.
         """
-        pF, pH, pW = self.transformer.patch_size
-        frames = ((self._num_frames - 1) // self.vae_scale_factor_temporal + 1) // pF
-        tokens_per_frame = (height // self.vae_scale_factor_spatial // pH) * (
-            width // self.vae_scale_factor_spatial // pW
-        )
+        frames, tokens_per_frame = self._tokens(width, height, self._num_frames)
 
         sp_factor = self.parallel_config.sequence_parallel.factor
         if sp_factor > 1:
@@ -622,17 +660,44 @@ class WanPipeline(PipelineAPIMixin):
         return -(-frames * tokens_per_frame // divisor) * divisor
 
     def _resolve_size(self, width: int | None, height: int | None, image_prompt: object) -> tuple[int, int]:
-        """The size of a call: the given one, which must be configured, or by default the first."""
+        """Returns the size of a call: the given one, or the first configured size by default.
+        Without `max_tokens`, the given size must be configured. Other sizes are checked by
+        `_check_new_size`."""
         del image_prompt
         if (width is None) != (height is None):
             msg = "pass both width and height, or neither"
             raise ValueError(msg)
         if width is None or height is None:
             return self._resolutions[0]
-        if (width, height) not in self._padded_sequence_lengths:
+        if (width, height) not in self._padded_sequence_lengths and self._max_tokens is None:
             msg = f"unsupported size {width}x{height}, supported are {list(self._resolutions)}"
             raise ValueError(msg)
         return width, height
+
+    def _check_new_size(self, width: int, height: int, num_frames: int, *, traced: bool) -> None:
+        """Rejects an unconfigured size and frame count unless the call is untraced, the sides are
+        multiples of 16 pixels and the video has at most `max_tokens` tokens."""
+        video = f"{width}x{height} at {num_frames} frames"
+        if self._max_tokens is None:
+            msg = f"{video}: the pipeline takes {list(self._resolutions)} at {self._num_frames} frames"
+            raise ValueError(msg)
+        if traced:
+            msg = f"{video}: traced calls take only the configured sizes and frame count"
+            raise ValueError(msg)
+        if width % 16 or height % 16:
+            msg = f"{width}x{height}: the sides must be multiples of 16 pixels"
+            raise ValueError(msg)
+        frames, tokens_per_frame = self._tokens(width, height, num_frames)
+        if frames * tokens_per_frame > self._max_tokens:
+            msg = f"{video}: {frames * tokens_per_frame} tokens, more than the pipeline's {self._max_tokens}"
+            raise ValueError(msg)
+
+    def _new_size_sequence_length(self, width: int, height: int, num_frames: int) -> int:
+        """Returns the padded spatial sequence length of an unconfigured size. It is only padded to
+        whole tiles per SP device, not to a bucket, since its run shares no trace with other sizes."""
+        frames, tokens_per_frame = self._tokens(width, height, num_frames)
+        divisor = ttnn.TILE_SIZE * self.parallel_config.sequence_parallel.factor
+        return -(-frames * tokens_per_frame // divisor) * divisor
 
     def prepare_text_conditioning(self, tt_model, prompt_embeds, buffer, traced=False):
         prompt_1BLP = tt_model.prepare_text_conditioning(prompt_embeds)
@@ -675,7 +740,10 @@ class WanPipeline(PipelineAPIMixin):
         latents_batch_size: int,
         cfg_enabled: bool,
         traced: bool,
+        valid_rows: ttnn.Tensor,
+        persistent: bool,
     ) -> ttnn.Tensor:
+        del valid_rows  # only DBCache masks the padding
         ts = self.transformer_states[transformer_idx]
         timestep, guidance_scale_tt = self._timestep_and_guidance(
             t=t, ts=ts, mask=mask, latents_batch_size=latents_batch_size, traced=traced
@@ -704,6 +772,7 @@ class WanPipeline(PipelineAPIMixin):
             step=step,
             latent=permuted_latent_tt,
             velocity_pred=permuted_velocity_pred_tt,
+            persistent=persistent,
         )
 
     def _timestep_and_guidance(
@@ -750,10 +819,12 @@ class WanPipeline(PipelineAPIMixin):
         latents_batch_size: int,
         cfg_enabled: bool,
         traced: bool,
+        valid_rows: ttnn.Tensor,
+        persistent: bool,
     ) -> ttnn.Tensor:
         """DBCache variant of `_step`: head -> (body | cached residual) -> tail per CFG branch."""
         ts = self.transformer_states[transformer_idx]
-        runner = ts.cache_runners[padded_sequence_length]
+        runner = self._last_cache_runners[transformer_idx]
 
         timestep, guidance_scale_tt = self._timestep_and_guidance(
             t=t, ts=ts, mask=mask, latents_batch_size=latents_batch_size, traced=traced
@@ -768,7 +839,7 @@ class WanPipeline(PipelineAPIMixin):
             timestep=timestep,
             traced=traced,
             gather_output=False,
-            valid_11N1=self._valid_rows[padded_sequence_length],
+            valid_11N1=valid_rows,
             **rope_args,
         )
 
@@ -785,10 +856,15 @@ class WanPipeline(PipelineAPIMixin):
             step=step,
             latent=permuted_latent_tt,
             velocity_pred=permuted_velocity_pred_tt,
+            persistent=persistent,
         )
 
     def _cache_runners(
-        self, cache_config: WanDBCacheConfig | DBCacheConfig | None, padded_sequence_length: int
+        self,
+        cache_config: WanDBCacheConfig | DBCacheConfig | None,
+        padded_sequence_length: int,
+        *,
+        persistent: bool = True,
     ) -> list[ExpertCacheRunner] | None:
         """Get (or build) the per-expert cache runners of a padded length for ``cache_config`` and
         reset their contexts.
@@ -796,7 +872,8 @@ class WanPipeline(PipelineAPIMixin):
         Returns ``None`` when caching is disabled. Runners are kept on the `TransformerState`s, one
         per padded length, and all of an expert's are rebuilt (releasing their traces) when the
         block split (Fn/Bn) or the TaylorSeer order changes; other knobs are host-side and take
-        effect immediately.
+        effect immediately. With ``persistent=False``, for an unconfigured size, the runners are
+        built for this call only and not kept; the call releases their buffers when it ends.
         """
         if cache_config is None:
             self._last_cache_runners = []
@@ -813,6 +890,13 @@ class WanPipeline(PipelineAPIMixin):
         runners = []
         for idx, ts in enumerate(self.transformer_states):
             expert_cfg = cache_config.for_expert(idx)
+            if not persistent:
+                runner = ExpertCacheRunner(
+                    ts.model, config=expert_cfg, name=("high_noise", "low_noise")[idx], persistent=False
+                )
+                runner.reset()
+                runners.append(runner)
+                continue
             if any(
                 r.config.Fn_compute_blocks != expert_cfg.Fn_compute_blocks
                 or r.config.Bn_compute_blocks != expert_cfg.Bn_compute_blocks
@@ -839,6 +923,19 @@ class WanPipeline(PipelineAPIMixin):
         self._last_cache_runners = runners
         return runners
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _releasing_cache_runners(runners: list[ExpertCacheRunner] | None, *, new_size: bool) -> Iterator[None]:
+        """Drops what the call's cache runners hold for it when the denoising loop ends, also when
+        it raises: the inputs the untraced pieces keep, and for a new size the runners' buffers."""
+        try:
+            yield
+        finally:
+            for runner in runners or []:
+                runner.release_untraced_inputs()
+                if new_size:
+                    runner.release_buffers()
+
     def cache_summary(self) -> list[dict[str, object]]:
         """DBCache statistics (cached steps, residual diffs, optional profile) per expert for the most recent call."""
         out = []
@@ -852,7 +949,7 @@ class WanPipeline(PipelineAPIMixin):
         """Adapter function to enable I2V. For base T2V, just return the latents (cast to bf16)."""
         del cond_latents
         if latents.dtype == ttnn.float32:
-            latents = ttnn.typecast(latents, ttnn.bfloat16)
+            latents = ttnn.typecast(latents, ttnn.bfloat16, runtime_rows=self._max_tokens is not None)
         return latents
 
     def prepare_schedule(self, num_inference_steps: int, *, flow_shift: float | None = None) -> None:
@@ -897,6 +994,9 @@ class WanPipeline(PipelineAPIMixin):
 
     @torch.no_grad()
     @cap_torch_threads_to_half_the_cpus()
+    # With `max_tokens`, sizes and frame counts that weren't warmed up must build no programs, also in
+    # the unary ops of shared layers and of the pipeline itself.
+    @size_free_eltwise_programs(lambda self: self._max_tokens is not None)
     def __call__(
         self,
         *,
@@ -916,27 +1016,49 @@ class WanPipeline(PipelineAPIMixin):
         cache_config: WanDBCacheConfig | DBCacheConfig | None = _UNSET,
         width: int | None = None,
         height: int | None = None,
+        num_frames: int | None = None,
     ):
         """Generates a video from the prompt.
 
-        ``width`` and ``height`` must be one of the configured resolutions, and default to the
-        first.
+        ``width`` and ``height`` default to the first configured resolution, and ``num_frames`` to the
+        configured frame count. Without `max_tokens`, they must be configured. With it, an untraced
+        call also accepts any other size with sides that are multiples of 16 pixels, and any frame
+        count, as long as the video has at most `max_tokens` tokens. Such a call keeps no buffers
+        after it returns.
         """
         on_event = on_event if on_event is not None else null_callback
 
+        num_frames = self._num_frames if num_frames is None else num_frames
+        if num_frames % self.vae_scale_factor_temporal != 1:
+            logger.warning(
+                f"`num_frames - 1` has to be divisible by {self.vae_scale_factor_temporal}. "
+                "Rounding to the nearest number."
+            )
+            num_frames = num_frames // self.vae_scale_factor_temporal * self.vae_scale_factor_temporal + 1
+        num_frames = max(num_frames, 1)
+
         width, height = self._resolve_size(width, height, image_prompt)
-        padded_sequence_length = self._padded_sequence_lengths[width, height]
+        # An unconfigured size or frame count runs untraced and keeps nothing persistent: no per-size
+        # buffers, slots or copies.
+        new_size = (width, height) not in self._padded_sequence_lengths or num_frames != self._num_frames
+        if new_size:
+            self._check_new_size(width, height, num_frames, traced=traced)
+            padded_sequence_length = self._new_size_sequence_length(width, height, num_frames)
+        else:
+            padded_sequence_length = self._padded_sequence_lengths[width, height]
 
         # DBCache: resolve the per-request config (None disables caching for this call) and
-        # start fresh cache contexts for both experts.
+        # start fresh cache contexts for both experts. The runners keep buffers per padded length,
+        # so a new size gets runners of its own that release their buffers when the call ends.
         cache_runners = self._cache_runners(
-            self._cache_config if cache_config is _UNSET else cache_config, padded_sequence_length
+            self._cache_config if cache_config is _UNSET else cache_config,
+            padded_sequence_length,
+            persistent=not new_size,
         )
 
         negative_prompts = (
             negative_prompts if negative_prompts is not None else [self.DEFAULT_NEGATIVE_PROMPT] * len(prompts)
         )
-        num_frames = self._num_frames
 
         # Per-request boundary_ratio overrides the construction-time default. It only affects
         # host-side expert selection (no captured trace depends on it).
@@ -955,14 +1077,6 @@ class WanPipeline(PipelineAPIMixin):
                 "Set it per-request (pass `boundary_ratio=...` to this call) or at construction time."
             )
             raise ValueError(msg)
-
-        if num_frames % self.vae_scale_factor_temporal != 1:
-            logger.warning(
-                f"`num_frames - 1` has to be divisible by {self.vae_scale_factor_temporal}. "
-                "Rounding to the nearest number."
-            )
-            num_frames = num_frames // self.vae_scale_factor_temporal * self.vae_scale_factor_temporal + 1
-        num_frames = max(num_frames, 1)
 
         if effective_boundary_ratio is not None and guidance_scale_2 is None:
             guidance_scale_2 = guidance_scale
@@ -1021,16 +1135,24 @@ class WanPipeline(PipelineAPIMixin):
 
         permuted_latent_tt = None
         rope_args = None
+        cond_latents_tt = None
 
         latent_frames, latent_height, latent_width = latents.shape[2], latents.shape[3], latents.shape[4]
         prepared_prompts = [False, False]
 
-        with tqdm.tqdm(total=num_inference_steps) as progress_bar:
+        with (
+            self._releasing_cache_runners(cache_runners, new_size=new_size),
+            tqdm.tqdm(total=num_inference_steps) as progress_bar,
+        ):
             for i, t in enumerate(timesteps):
                 warmup_t2 = i == 1 and len(timesteps) == 2  # Ensure transformer_2 is also warmed up
 
                 # 0=> wan2.1 or high-noise stage in wan2.2 (transformer) | 1=> low-noise stage in wan2.2 (transformer_2)
                 transformer_idx = 0 if (t >= boundary_timestep) and not warmup_t2 else 1
+                if new_size and cache_runners is not None and transformer_idx == 1:
+                    # The high-noise expert doesn't run again in this call, so its runner's
+                    # buffers go now rather than at the end, which keeps the call's peak lower.
+                    cache_runners[0].release_buffers()
                 self._prepare_transformer(transformer_idx)
                 ts = self.transformer_states[transformer_idx]
                 if not prepared_prompts[transformer_idx]:
@@ -1051,33 +1173,45 @@ class WanPipeline(PipelineAPIMixin):
 
                     if cond_latents is not None:
                         cond_latents, _ = ts.model.preprocess_spatial_input_host(cond_latents, padded_sequence_length)
-                        cond_latents_tt = tensor.from_torch(
-                            cond_latents,
-                            device=self.mesh_device,
-                            mesh_axes=[None, None, sp_axis, None],
-                            dtype=ttnn.bfloat16,
+                        cond_latents_tt = self._sequence_to_device(
+                            self.prepare_condition_host(cond_latents), dtype=ttnn.bfloat16
                         )
-                        self._persist(self._condition_buffers, padded_sequence_length, cond_latents_tt)
+                        if not new_size:
+                            cond_latents_tt = self._persist(
+                                self._condition_buffers, padded_sequence_length, cond_latents_tt
+                            )
 
-                        # Conditioning now lives in the persistent buffer; drop the host copy
-                        # so a later iteration cannot re-enter this branch and redo the work.
+                        # Conditioning now lives on the device; drop the host copy so a later
+                        # iteration cannot re-enter this branch and redo the work.
                         cond_latents = None
 
-                    rope_cos_1HND, rope_sin_1HND, trans_mat = ts.model.get_rope_features(
-                        latents, padded_sequence_length
-                    )
-                    rope_slots = self._rope_slots.get(padded_sequence_length)
-                    if rope_slots is None:
-                        rope_slots = (ttnn.clone(rope_cos_1HND), ttnn.clone(rope_sin_1HND))
-                        self._rope_slots[padded_sequence_length] = rope_slots
+                    if new_size:
+                        # Built for this call only, so not cached and not copied into a slot.
+                        rope_cos_1HND, rope_sin_1HND, trans_mat = ts.model.prepare_rope_features(
+                            latents, padded_sequence_length, on_host=True
+                        )
+                        rope_args = {
+                            "rope_cos_1HND": ttnn.to_device(rope_cos_1HND, self.mesh_device),
+                            "rope_sin_1HND": ttnn.to_device(rope_sin_1HND, self.mesh_device),
+                            "trans_mat": trans_mat,
+                        }
                     else:
+                        rope_cos_1HND, rope_sin_1HND, trans_mat = ts.model.get_rope_features(
+                            latents, padded_sequence_length
+                        )
+                        rope_slots = self._rope_slots.get(padded_sequence_length)
+                        if rope_slots is None:
+                            rope_slots = (ttnn.clone(rope_cos_1HND), ttnn.clone(rope_sin_1HND))
+                            self._rope_slots[padded_sequence_length] = rope_slots
+                        # Also on the call that made the slots, so that the warm-up, which calls
+                        # once per size, compiles the copy that later calls run.
                         ttnn.copy(rope_cos_1HND, rope_slots[0])
                         ttnn.copy(rope_sin_1HND, rope_slots[1])
-                    rope_args = {
-                        "rope_cos_1HND": rope_slots[0],
-                        "rope_sin_1HND": rope_slots[1],
-                        "trans_mat": trans_mat,
-                    }
+                        rope_args = {
+                            "rope_cos_1HND": rope_slots[0],
+                            "rope_sin_1HND": rope_slots[1],
+                            "trans_mat": trans_mat,
+                        }
 
                     ttnn.copy_host_to_device_tensor(
                         tensor.from_torch(
@@ -1091,21 +1225,23 @@ class WanPipeline(PipelineAPIMixin):
                     )
                     valid_rows = torch.zeros([1, 1, padded_sequence_length, 1])
                     valid_rows[:, :, :latents_sequence_length] = 1
-                    ttnn.copy_host_to_device_tensor(
-                        tensor.from_torch(
-                            valid_rows, device=self.mesh_device, mesh_axes=[None, None, sp_axis, None], on_host=True
-                        ),
-                        self._valid_rows[padded_sequence_length],
-                    )
+                    if new_size:
+                        valid_rows_tt = self._sequence_to_device(valid_rows)
+                    else:
+                        valid_rows_tt = self._valid_rows[padded_sequence_length]
+                        ttnn.copy_host_to_device_tensor(
+                            tensor.from_torch(
+                                valid_rows, device=self.mesh_device, mesh_axes=[None, None, sp_axis, None], on_host=True
+                            ),
+                            valid_rows_tt,
+                        )
 
-                    permuted_latent_tt = tensor.from_torch(
-                        permuted_latent,
-                        device=self.mesh_device,
-                        mesh_axes=[None, None, sp_axis, None],
-                        dtype=ttnn.float32,
-                    )
+                    permuted_latent_tt = self._sequence_to_device(permuted_latent, dtype=ttnn.float32)
 
-                latent_buffer = self._persist(self._latent_buffers, padded_sequence_length, permuted_latent_tt)
+                if new_size:
+                    latent_buffer = permuted_latent_tt
+                else:
+                    latent_buffer = self._persist(self._latent_buffers, padded_sequence_length, permuted_latent_tt)
 
                 step_fn = self._step_cached if cache_runners is not None else self._step
                 permuted_latent_tt = step_fn(
@@ -1115,8 +1251,10 @@ class WanPipeline(PipelineAPIMixin):
                     padded_sequence_length=padded_sequence_length,
                     permuted_latent_tt=latent_buffer,
                     mask=mask,
-                    cond_latents=self._condition_buffers.get(padded_sequence_length),
+                    cond_latents=cond_latents_tt,
                     rope_args=rope_args,
+                    valid_rows=valid_rows_tt,
+                    persistent=not new_size,
                     latents_batch_size=latents.shape[0],
                     cfg_enabled=self._cfg_enabled,
                     traced=traced,
@@ -1154,6 +1292,19 @@ class WanPipeline(PipelineAPIMixin):
             return video, last_latent_out
         return video
 
+    def _sequence_to_device(self, t: torch.Tensor, *, dtype: ttnn.DataType = ttnn.bfloat16) -> ttnn.Tensor:
+        """Uploads a [1, 1, N, C] host tensor, sharded on the SP axis along N. It is converted on the
+        host, so no device conversion program depends on N."""
+        sp_axis = self.parallel_config.sequence_parallel.mesh_axis
+        host = tensor.from_torch(
+            t, device=self.mesh_device, mesh_axes=[None, None, sp_axis, None], dtype=dtype, on_host=True
+        )
+        return ttnn.to_device(host, self.mesh_device)
+
+    def prepare_condition_host(self, cond_latents: torch.Tensor) -> torch.Tensor:
+        """Returns the patchified conditioning in the form `get_model_input` takes. I2V overrides it."""
+        return cond_latents
+
     @staticmethod
     def _persist(buffers: dict[int, ttnn.Tensor], key: int, value: ttnn.Tensor) -> ttnn.Tensor:
         """Copies ``value`` into the persistent buffer ``key``; the first value becomes it."""
@@ -1175,7 +1326,8 @@ class WanPipeline(PipelineAPIMixin):
         on_event(SectionStart("vae"))
         # The decoder's CCL buffers are cached by shape, so each size would keep its own; the
         # untraced decode can release them instead.
-        vae = self._vaes[size]
+        # An unconfigured size uses the decoder of the first size.
+        vae = self._vaes.get(size, self._vae)
         self.residency.load(vae.decoder)
         with self.vae_ccl_manager.transient_ping_pong_buffers():
             video_torch = vae.decode(latents, output_type=output_type)

@@ -19,6 +19,7 @@ from PIL import Image
 
 import ttnn
 
+from ...layers.linear import _linear
 from ...models.vae.vae_wan2_1 import WanEncoder
 from ...utils.conv3d import aligned_channels, conv3d_blocking_hash, conv3d_configs, conv_pad_height, conv_pad_width
 from ...utils.tensor import bf16_tensor_2dshard, fast_device_to_host, unflatten
@@ -158,6 +159,51 @@ def _parse_image_prompts(image_prompt, num_frames: int) -> list[ImagePrompt]:
     return resolved
 
 
+def latent_scatter_matrix(num_patches: int, z_dim: int, channels_per_patch: int) -> torch.Tensor:
+    """Returns the 0/1 matrix that maps each patch's ``z_dim`` latent channels to the first
+    ``z_dim`` of its ``channels_per_patch`` model-input channels."""
+    scatter = torch.zeros(num_patches * z_dim, num_patches * channels_per_patch)
+    for p in range(num_patches):
+        for c in range(z_dim):
+            scatter[p * z_dim + c, p * channels_per_patch + c] = 1
+    return scatter
+
+
+def scatter_condition(cond: torch.Tensor, num_patches: int, z_dim: int) -> torch.Tensor:
+    """Places the patchified conditioning at its positions in the model input, after each patch's
+    ``z_dim`` latent channels, which are set to zero."""
+    *lead, width = cond.shape
+    cond = cond.reshape(*lead, num_patches, width // num_patches)
+    latent_slots = torch.zeros(*lead, num_patches, z_dim, dtype=cond.dtype)
+    return torch.cat([latent_slots, cond], dim=-1).reshape(*lead, -1)
+
+
+def interleave_model_input(
+    latents: ttnn.Tensor,
+    scattered_cond: ttnn.Tensor,
+    scatter: ttnn.Tensor,
+    *,
+    mesh_device: ttnn.MeshDevice,
+    compute_kernel_config: ttnn.DeviceComputeKernelConfig,
+) -> ttnn.Tensor:
+    """Builds the I2V model input from the patchified latents, the conditioning from
+    `scatter_condition` and the matrix from `latent_scatter_matrix`. No program depends on the
+    sequence length. Each product is a bfloat16 value times one, accumulated in float32 with zeros,
+    so the result is exactly equal to the concat."""
+    if latents.dtype == ttnn.float32:
+        latents = ttnn.typecast(latents, ttnn.bfloat16, runtime_rows=True)
+    scattered = _linear(
+        latents,
+        scatter,
+        bias=None,
+        mesh_device=mesh_device,
+        compute_kernel_config=compute_kernel_config,
+        dtype=ttnn.bfloat16,
+        row_independent_matmul_config=True,
+    )
+    return ttnn.add(scattered, scattered_cond)
+
+
 class WanPipelineI2V(WanPipeline):
     @classmethod
     def _config_overrides(cls) -> dict[str, object]:
@@ -178,6 +224,28 @@ class WanPipelineI2V(WanPipeline):
     ) -> None:
         # initialize without warmup; we warm up below with a sample image_prompt.
         super().__init__(device=device, config=config, scheduler=scheduler, run_warmup=False, lora_enabled=lora_enabled)
+
+        # With `max_tokens`, `get_model_input` interleaves the latents into the conditioning with a
+        # 0/1 matrix instead of concatenating reshapes that change the last dim. This way no program
+        # depends on the sequence length.
+        self._latent_scatter = None
+        if self._max_tokens is not None:
+            self._latent_scatter = ttnn.from_torch(
+                latent_scatter_matrix(
+                    math.prod(self._patch_size), self._vae.config.z_dim, self._checkpoint.config.in_channels
+                ),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh_device,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+            )
+            self._latent_scatter_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+                self.mesh_device.arch(),
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=True,
+            )
 
         # Like the decoder, one image encoder per size, shared by sizes with the same blockings.
         self._vae_encoders: dict[tuple[int, int], WanEncoder] = {}
@@ -281,10 +349,28 @@ class WanPipelineI2V(WanPipeline):
         logger.info(f"Image encoder: conv3d blockings for {width}x{height} T={chunk}")
         return height, width, chunk
 
+    def prepare_condition_host(self, cond_latents: torch.Tensor) -> torch.Tensor:
+        """With `max_tokens`, returns the conditioning at its positions in the model input, with zeros
+        at the latent positions (see `get_model_input`). Otherwise returns it unchanged."""
+        if self._latent_scatter is None:
+            return cond_latents
+        return scatter_condition(cond_latents, math.prod(self._patch_size), self._vae.config.z_dim)
+
     def get_model_input(self, latents, cond_latents):
         """
         Adapter function to enable I2V. For base T2V, just return the latents.
+
+        With `max_tokens`, the input is built by `interleave_model_input` with a matmul and an add.
         """
+        if self._latent_scatter is not None:
+            return interleave_model_input(
+                latents,
+                cond_latents,
+                self._latent_scatter,
+                mesh_device=self.mesh_device,
+                compute_kernel_config=self._latent_scatter_compute_kernel_config,
+            )
+
         latents = super().get_model_input(latents, None)
         z_dim = self._vae.config.z_dim
         t_size = latents.shape[-1]
@@ -406,7 +492,9 @@ class WanPipelineI2V(WanPipeline):
         # untraced encode releases them once the latents are on the host.
         with self.vae_ccl_manager.transient_ping_pong_buffers():
             pc_before = self.mesh_device.num_program_cache_entries()
-            encoded_BCTHW, new_logical_h, new_logical_w = self._vae_encoders[width, height](
+            # A size that was not configured takes the first size's encoder.
+            encoder = self._vae_encoders.get((width, height), self._vae_encoders[self._resolutions[0]])
+            encoded_BCTHW, new_logical_h, new_logical_w = encoder(
                 tt_video_BTHWC, logical_h, logical_w=logical_w, encoder_t_chunk_size=chunk
             )
             pc_after = self.mesh_device.num_program_cache_entries()
