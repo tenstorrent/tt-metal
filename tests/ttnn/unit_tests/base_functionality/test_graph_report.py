@@ -8865,68 +8865,137 @@ def test_tensor_summary_on_one_device_lists_its_coordinate(device):
     assert "mesh_coords=['MeshCoordinate([0, 0])']" in ttnn.graph._ttnn_tensor_summary(tensor)
 
 
-@pytest.mark.parametrize("detailed_buffer_tracing", [False, True], ids=["plain", "detailed_buffers"])
-def test_capture_survives_a_device_opened_and_closed_inside_it(tmp_path, detailed_buffer_tracing):
+@pytest.fixture
+def owned_capture_stack():
+    """Skips under a session-wide report capture, and ends whatever capture a failed test leaves active, with detailed
+    buffer tracing off again, so later tests don't inherit either."""
+    if ttnn.graph.is_graph_capture_active():
+        pytest.skip("graph reporting is already on for this run, so this capture would nest inside the fixture's")
+    yield
+    try:
+        while ttnn.graph.is_graph_capture_active():
+            ttnn.graph.end_graph_capture()
+    finally:
+        ttnn.graph.disable_detailed_buffer_tracing()
+
+
+def _l1_tensor_on(mesh_device):
+    return ttnn.from_torch(
+        torch.rand((32, 32), dtype=torch.bfloat16),
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+
+
+@pytest.mark.parametrize(
+    "detailed_buffer_tracing, destroy_device",
+    [(False, False), (True, False), (True, True)],
+    ids=["plain", "detailed_buffers", "detailed_buffers_destroyed"],
+)
+def test_capture_survives_a_device_opened_and_closed_inside_it(
+    owned_capture_stack, tmp_path, detailed_buffer_tracing, destroy_device
+):
     """The report fixture's capture wraps the whole test, so a test that opens and closes its own device does so inside
     it. Opening a device puts its memory tracker above the capture on the processor stack, and closing it leaves the
     capture holding a device it can no longer read: ending the capture, and with detailed buffer tracing freeing a
-    tensor after the close, must still work."""
-    if ttnn.graph.is_graph_capture_active():
-        pytest.skip("graph reporting is already on for this run, so this capture would nest inside the fixture's")
+    tensor after the close, must still work. With destroy_device the last reference to the closed device is dropped
+    before the capture ends, so the capture's handle to it has expired, not just closed."""
     if detailed_buffer_tracing:
         ttnn.graph.enable_detailed_buffer_tracing()
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
     try:
-        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-        mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
-        try:
-            tensor = ttnn.from_torch(
-                torch.rand((32, 32), dtype=torch.bfloat16),
-                layout=ttnn.TILE_LAYOUT,
-                device=mesh_device,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
-            )
-        finally:
-            ttnn.close_mesh_device(mesh_device)
-        del tensor
-        ttnn.graph.end_graph_capture_to_file(tmp_path / "report.json")
+        mesh_device_id = mesh_device.id()
+        tensor = _l1_tensor_on(mesh_device)
     finally:
-        if detailed_buffer_tracing:
-            ttnn.graph.disable_detailed_buffer_tracing()
+        ttnn.close_mesh_device(mesh_device)
+    del tensor
+    if destroy_device:
+        del mesh_device
+        gc.collect()
+    ttnn.graph.end_graph_capture_to_file(tmp_path / "report.json")
+
     assert not ttnn.graph.is_graph_capture_active()
     report = json.loads((tmp_path / "report.json").read_text())
     assert report["graph"][0]["node_type"] == "capture_start" and report["graph"][-1]["node_type"] == "capture_end"
+    if detailed_buffer_tracing:
+        # Recorded while it was open, and its tensor's pages read then, even though the report can't read it now.
+        assert mesh_device_id in [device["device_id"] for device in report["devices"]]
+        assert report.get("buffer_pages_by_address")
+        assert "buffer_pages" not in report
 
 
-def test_capture_survives_a_closed_device_collected_inside_it():
+def test_capture_reads_a_device_opened_after_another_closed_inside_it(owned_capture_stack, tmp_path):
+    """A device closed inside a detailed capture stays in its list of devices. Allocating, running an operation and
+    ending the capture after that must skip it and still read the device opened after it."""
+    ttnn.graph.enable_detailed_buffer_tracing()
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    first = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+    try:
+        first_id = first.id()
+        first_tensor = _l1_tensor_on(first)
+    finally:
+        ttnn.close_mesh_device(first)
+    del first_tensor
+
+    second = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+    try:
+        second_id = second.id()
+        tensor = _l1_tensor_on(second)
+        output = ttnn.relu(tensor)
+        ttnn.graph.end_graph_capture_to_file(tmp_path / "report.json")
+        del tensor, output
+    finally:
+        ttnn.close_mesh_device(second)
+
+    report = json.loads((tmp_path / "report.json").read_text())
+    device_ids = [device["device_id"] for device in report["devices"]]
+    assert first_id in device_ids and second_id in device_ids
+    # The second device's allocations (track_allocate), its snapshot after relu (the operation's end) and its live
+    # pages when the report is built (get_report) are all read.
+    assert report.get("buffer_pages_by_address")
+    assert any(report.get("per_operation_buffers", {}).values())
+    assert report.get("buffer_pages")
+
+
+def test_capture_survives_a_closed_device_collected_inside_it(owned_capture_stack):
     """A closed device whose program cache outlives it, freed by a garbage collection during a capture.
 
     The root conftest's device fixture sets device.cache_entries_counter = CacheEntriesCounter(device), a reference
     cycle, so the closed device's program cache is freed only by a later collection, which can run while a capture is
     active. ttnn.add's program has circular buffers, so freeing it tracks their deallocation on a device the capture
     hasn't seen, and the capture used to read that closed device's allocator and segfault.
+
+    Under pytest the session keeps the device's MetalContext, so the per-chip Device objects outlive the close and the
+    capture reads a closed device, not a freed one.
     """
+    import weakref
+
     from tests.tests_common.cache_entries_counter import CacheEntriesCounter
 
-    if ttnn.graph.is_graph_capture_active():
-        pytest.skip("graph reporting is already on for this run, so this capture would nest inside the fixture's")
     gc_was_enabled = gc.isenabled()
     gc.disable()  # keep the cycle alive until the capture is active
     try:
         device = ttnn.CreateDevice(0)
-        device.cache_entries_counter = CacheEntriesCounter(device)
-        a = ttnn.from_torch(torch.rand((32, 32), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
-        b = ttnn.add(a, a)
-        del a, b
-        ttnn.close_device(device)
-        del device
-        ttnn.graph.begin_graph_capture()
         try:
-            gc.collect()
+            device.cache_entries_counter = CacheEntriesCounter(device)
+            counter = weakref.ref(device.cache_entries_counter)
+            a = ttnn.from_torch(torch.rand((32, 32), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+            b = ttnn.add(a, a)
+            del a, b
         finally:
-            ttnn.graph.end_graph_capture()
+            ttnn.close_device(device)
+        del device
+        assert counter() is not None, "the cycle should keep the closed device until the collection"
+        ttnn.graph.begin_graph_capture()
+        gc.collect()
+        graph = ttnn.graph.end_graph_capture()
     finally:
         if gc_was_enabled:
             gc.enable()
+    assert counter() is None, "the collection should have freed the closed device"
+    assert any(node["node_type"] == "circular_buffer_deallocate_all" for node in graph)
     assert not ttnn.graph.is_graph_capture_active()
 
 
