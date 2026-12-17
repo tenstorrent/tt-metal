@@ -706,11 +706,37 @@ def test_refiner_memory_after_preview(mesh_device):
                 f"vae {_ccl_caches(pipe.vae_ccl)}")  # fmt: skip
     # refine after the preview with prompts of 766 (T2V), 2,048 (the last 256-row K chunk, 65,536 rows per shard),
     # 2,048 with 512-row K chunks forced (65,536 rows) and 2,049 tokens (512-row K chunks, 66,560 rows): K chunk vs rows
+    import traceback
+
     from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as tr
 
     gen = torch.Generator().manual_seed(3)
     k_chunk = tr.window_k_chunk
-    for n, force512 in ((766, False), (2048, False), (2048, True), (2049, False), (2525, False)):
+    # DRAM after each step of the refiner's first layers and around the pre / post adapters (allocator queries)
+    gib = lambda v: v / 2**30  # noqa: E731
+
+    def mem():
+        view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+        return (round(gib(view.total_bytes_allocated_per_bank * view.num_banks), 3),
+                round(gib(view.largest_contiguous_bytes_free_per_bank * view.num_banks), 3))  # fmt: skip
+
+    trace_mem = []
+    originals = {}
+    for name in ("matmul", "all_gather", "reduce_scatter", "_ag_matmul_rows", "_mmrs_rows", "refiner_window_attention",
+                 "qkv_heads_norm_rope", "add_sumsq", "swiglu7", "_text_input", "_patch_text"):  # fmt: skip
+        fn = getattr(tr, name, None)
+        if fn is None:
+            continue
+        originals[name] = fn
+
+        def wrapped(*a, _fn=fn, _name=name, **k):
+            out = _fn(*a, **k)
+            if len(trace_mem) < 400:
+                trace_mem.append((_name, *mem()))
+            return out
+
+        setattr(tr, name, wrapped)
+    for n, force512 in ((2048, False), (2049, False)):
         txt = (torch.randn(n, 5120, generator=gen) * 0.5).bfloat16()
         tr.window_k_chunk = (lambda rows, k: 512) if force512 else k_chunk
         name = f"{n} tokens{' K 512' if force512 else ''}"
@@ -720,11 +746,17 @@ def test_refiner_memory_after_preview(mesh_device):
                         f"K {pipe.run_info.get('refiner_k_chunk')}")  # fmt: skip
         except Exception as e:  # noqa: BLE001
             logger.info(f"REFINER MEMORY refine with {name}: {str(e).splitlines()[0][:300]}")
+            logger.info("REFINER MEMORY traceback: " + " | ".join(
+                f"{f.name}:{f.lineno}" for f in traceback.extract_tb(e.__traceback__)[-8:]))  # fmt: skip
         finally:
             tr.window_k_chunk = k_chunk
+            logger.info(f"REFINER MEMORY trace {name} (op, used GiB, largest free GiB): {trace_mem}")
+            trace_mem.clear()
         release_pool(pipe.layout.ccl_manager)
         gc.collect()
         log_dram(mesh_device, f"after refine ({name})")
+    for name, fn in originals.items():
+        setattr(tr, name, fn)
     # does the program cache hold the preview's leftover? (diagnostic: the next call rebuilds every program)
     mesh_device.disable_and_clear_program_cache()
     mesh_device.enable_program_cache()
