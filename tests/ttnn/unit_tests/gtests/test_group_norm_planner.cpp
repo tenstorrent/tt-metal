@@ -9,12 +9,15 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
 
 #include "ttnn/operations/normalization/groupnorm/device/groupnorm_planner.hpp"
 
@@ -28,18 +31,20 @@ using ttnn::operations::normalization::group_norm::PlanNotImplemented;
 constexpr uint64_t KiB = 1024;
 constexpr uint64_t MiB = 1024 * KiB;
 
+// formats_of for an input of `in_dtype` with a bf16 ROW_MAJOR gamma / beta.
 planner::Formats formats(DataType in_dtype) {
     const bool f32 = in_dtype == DataType::FLOAT32;
     planner::Formats f;
     f.in_dtype = in_dtype;
     f.aff_dtype = DataType::BFLOAT16;
     f.aff_tile = false;
-    f.in_tile = f32 ? planner::F32_TILE_BYTES : planner::BF16_TILE_BYTES;
-    f.in_elem = f32 ? 4 : 2;
+    f.in_bfp8 = in_dtype == DataType::BFLOAT8_B;
+    f.in_tile = tt::tt_metal::tile_size(in_dtype);
+    f.in_elem = f32 ? 4 : (f.in_bfp8 ? 0 : 2);
     f.amap_dtype = DataType::BFLOAT16;
     f.amap_tile = planner::BF16_TILE_BYTES;
     f.aff_elem = 2;
-    f.pilot_tile_stage = groupnorm_kernel_args::tile_stage_bytes(false);
+    f.pilot_tile_stage = groupnorm_kernel_args::tile_stage_bytes(f.in_bfp8);
     f.aff_tile_stage = groupnorm_kernel_args::tile_stage_bytes(false);
     return f;
 }
@@ -99,7 +104,7 @@ struct Shape {
     planner::PlanInputs in;
 };
 
-// One case per layout the planner solves differently; each plans at 1.5 MiB.
+// One case per layout or geometry branch the planner solves differently; each plans at 1.5 MiB.
 std::vector<Shape> shapes() {
     std::vector<Shape> out;
     out.push_back({"tile_interleaved", interleaved(0)});
@@ -132,6 +137,36 @@ std::vector<Shape> shapes() {
     }
     // Two 1024-row images over 16 cores of 128 rows: each core holds one image segment.
     out.push_back({"tile_height_sharded_n2", sharded(2, 1024, 320, 32, true, 128, 320, 8, 2, 0)});
+    // bfloat8_b input: the pilot's 3-row tile stage (with the exponent section) and 1088 B input / output tiles.
+    out.push_back({"tile_interleaved_bfp8", interleaved(0, DataType::BFLOAT8_B)});
+    // H*W % 32 != 0: three 1000-row images padded to 1024 rows over 8 cores of 384 rows, so images end mid-shard and
+    // each image's last tile row is flagged OP_PAD_END on the core that ends it (pad_hr = 8).
+    out.push_back({"tile_height_sharded_padded", sharded(3, 1000, 64, 8, true, 384, 64, 8, 1, 0)});
+    {
+        // COL_MAJOR block grid, 4 wide and 8 tall: the 8 shard columns run down y and the 4 shard rows along x. Read
+        // row major, the same grid holds 4 shard columns, half the channels, and is refused.
+        planner::PlanInputs in = sharded(1, 4096, 256, 32, false, 1024, 32, 4, 8, 0);
+        in.col_major = true;
+        out.push_back({"tile_block_sharded_col_major", in});
+    }
+    {
+        // COL_MAJOR height grid, 4 wide and 8 tall: consecutive shards run down a column.
+        planner::PlanInputs in = sharded(1, 4096, 320, 32, true, 128, 320, 4, 8, 0);
+        in.col_major = true;
+        out.push_back({"tile_height_sharded_col_major", in});
+    }
+    // 48-channel groups over 32-channel shard columns (shard_w % Cg != 0): groups straddle shard columns, so a
+    // statistic unit spans the whole shard row (split_cols false, cl_cols = gx = 6).
+    out.push_back({"tile_block_sharded_groups_span_columns", sharded(1, 4096, 192, 4, false, 512, 32, 6, 8, 0)});
+    // 4000 rows over 32 shards of 128: the last shard holds 32 rows.
+    out.push_back({"tile_height_sharded_partial", sharded(1, 4000, 320, 32, true, 128, 320, 8, 4, 0)});
+    {
+        // Two 96-row images over 3 shards of 80 rows: the last shard holds 32 rows, and the middle one stages the
+        // tile rows that the image boundary and its 80-row end split.
+        planner::PlanInputs in = sharded(2, 96, 64, 8, true, 80, 64, 3, 1, 0);
+        in.is_rm = true;
+        out.push_back({"rm_height_sharded_partial", in});
+    }
     return out;
 }
 
@@ -165,6 +200,7 @@ void check_plan(const planner::PlanInputs& in, const planner::Plan& plan) {
     EXPECT_EQ(plan.stream, plan.K_alloc < plan.B_max);
     EXPECT_LE(plan.G_core, planner::MAX_GROUP_LANES);
     EXPECT_EQ(plan.Cg, in.C / in.G);
+    EXPECT_EQ(plan.pad_hr, (plan.sharded && !plan.is_rm) ? in.HW % 32 : 0u);
 
     const std::vector<planner::CoreWork> work = planner::distribute_work(plan, in);
     ASSERT_FALSE(work.empty());
@@ -202,17 +238,50 @@ void check_plan(const planner::PlanInputs& in, const planner::Plan& plan) {
             }
         }
     } else {
-        // Sharded: the shard grid, one core per shard. TILE: each shard column's segments cover every image's tile
-        // rows once (the shapes here have no partial last shard).
+        // Sharded: the shard grid, one core per shard, listed shard row by shard row (gx cores each). Shard row y
+        // holds rows [y * shard_h, y * shard_h + vrows) of the N images' shard rows (a TILE image keeps its pad rows,
+        // ceil(HW / 32) * 32), so vrows is shard_h except on a partial last shard row. Each core's ops cover exactly
+        // its vrows: whole tile rows of `tr` sticks (32 on TILE), plus on ROW_MAJOR the staged sticks of the tile rows
+        // a segment fills only partly. TILE: each shard column's segments cover every image's tile rows once.
+        namespace args = groupnorm_kernel_args;
+        constexpr uint32_t TILE_DIM = 32;
         EXPECT_EQ(work.size(), static_cast<size_t>(in.shard_bw) * in.shard_bh);
+        const uint64_t rows_per_image = plan.is_rm ? in.HW : ((in.HW + TILE_DIM - 1) / TILE_DIM) * TILE_DIM;
+        const uint64_t NHW = in.N * rows_per_image;
+        const uint64_t tr = plan.is_rm ? TILE_DIM * (std::lcm(in.shard_w, TILE_DIM) / in.shard_w) : TILE_DIM;
         std::map<uint32_t, uint32_t> rows_per_column;
-        for (const auto& w : work) {
+        std::map<uint32_t, uint32_t> pad_ends_per_column;
+        for (size_t i = 0; i < work.size(); ++i) {
+            const auto& w = work[i];
+            const uint64_t y = i / plan.gx;
+            SCOPED_TRACE(y);
+            ASSERT_LT(y * in.shard_h, NHW) << "shard row without rows";
+            const uint64_t vrows = std::min<uint64_t>(in.shard_h, NHW - (y * in.shard_h));
+            uint64_t whole_rows = 0;
+            pad_ends_per_column.try_emplace(w.xs, 0);
             for (const uint32_t op : w.ops) {
-                rows_per_column[w.xs] += op & groupnorm_kernel_args::OP_ROWS;
+                rows_per_column[w.xs] += op & args::OP_ROWS;
+                if ((op & (args::OP_STAGED | args::OP_SKIP)) == 0) {
+                    whole_rows += op & args::OP_ROWS;
+                }
+                if ((op & args::OP_PAD_END) != 0) {
+                    ++pad_ends_per_column[w.xs];
+                }
             }
+            uint64_t staged_sticks = 0;
+            for (const auto& st : w.staged) {
+                staged_sticks += st[2];
+            }
+            EXPECT_EQ((whole_rows * tr) + staged_sticks, vrows);
+            EXPECT_LE(w.rows_core, plan.rows_core_max);
             if (!plan.is_rm) {
                 EXPECT_EQ(w.ops.size(), w.n_seg);  // one op word per image segment
+                EXPECT_TRUE(w.staged.empty());
+                EXPECT_EQ(w.rows_core, whole_rows);
             }
+            // The core's first group lane and the lanes of its statistic unit.
+            EXPECT_LT(w.l0, w.g_unit);
+            EXPECT_LE(w.g_unit, plan.G_core);
             EXPECT_LE(w.n_seg, plan.NSEG);
             EXPECT_LE(w.n_img, plan.NU);
         }
@@ -221,6 +290,10 @@ void check_plan(const planner::PlanInputs& in, const planner::Plan& plan) {
             for (const auto& [xs, rows] : rows_per_column) {
                 EXPECT_EQ(rows, plan.N * plan.Ht) << "shard column at channel " << xs;
             }
+        }
+        // Each image's last, partly padded tile row is flagged once per shard column.
+        for (const auto& [xs, pad_ends] : pad_ends_per_column) {
+            EXPECT_EQ(pad_ends, plan.pad_hr != 0 ? plan.N : 0u) << "shard column at channel " << xs;
         }
     }
 }
@@ -403,6 +476,22 @@ TEST(GroupNormPlanner, MoreShardsThanCoresIsRefused) {
     EXPECT_THROW(planner::solve_plan(sharded(1, 4096, 320, 32, true, 128, 320, 8, 2, 1 * MiB)), PlanNotImplemented);
     // 256 channels as shard columns of 16 on 8 cores: half the channels.
     EXPECT_THROW(planner::solve_plan(sharded(1, 4096, 256, 32, false, 512, 16, 8, 8, 1 * MiB)), PlanNotImplemented);
+}
+
+// bfloat8_b is TILE interleaved only, and a sharded plan sizes its output shard from element bytes bfloat8_b does not
+// have: a sharded bfloat8_b input is a broken input (fatal), not an L1 refusal, on a geometry that plans in bf16.
+TEST(GroupNormPlanner, ShardedBfloat8bIsFatal) {
+    const std::array<planner::PlanInputs, 2> geometries{
+        sharded(1, 4096, 320, 32, true, 128, 320, 8, 4, 1536 * KiB),
+        sharded(1, 4096, 256, 32, false, 512, 32, 8, 8, 1536 * KiB),
+    };
+    for (planner::PlanInputs in : geometries) {
+        SCOPED_TRACE(in.height_sharded ? "height-sharded" : "block-sharded");
+        EXPECT_TRUE(planner::try_solve_plan(in).has_value());
+        in.fmt = formats(DataType::BFLOAT8_B);
+        EXPECT_ANY_THROW(planner::solve_plan(in));
+        EXPECT_ANY_THROW(planner::try_solve_plan(in)) << "a sharded bfloat8_b input must not read as an L1 refusal";
+    }
 }
 
 // A streamed ROW_MAJOR shard tries smaller chunk heights before refusing: 8192-row shards stream at 64 KiB with a

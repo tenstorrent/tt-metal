@@ -44,7 +44,8 @@ struct SupportRefusal : std::runtime_error {
 struct UnsupportedAxisValue : SupportRefusal {
     using SupportRefusal::SupportRefusal;
 };
-// Reachable: e.g. BLOCK_SHARDED with a bfloat8_b input passes SUPPORTED and hits EXCLUSIONS.
+// Reachable: a sharded input whose axes each pass SUPPORTED but whose combination is in EXCLUSIONS, e.g. a bfloat8_b
+// input or a TILE gamma / beta, either of which is excluded on HEIGHT_SHARDED and BLOCK_SHARDED alike.
 struct ExcludedCell : SupportRefusal {
     using SupportRefusal::SupportRefusal;
 };

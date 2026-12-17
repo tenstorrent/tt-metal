@@ -764,6 +764,10 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows, bool sfpu_shift, bo
 Plan plan_for(const PlanInputs& in, int64_t gather_rows, int64_t in_depth, bool sfpu_shift, bool map_aliased) {
     if (in.sharded) {
         TT_FATAL(!in.out_l1, "group_norm: a sharded input's output keeps the input's shard spec");
+        // The output shard and the RM sticks are sized from the element bytes, which bfloat8_b does not have.
+        TT_FATAL(
+            in.fmt.in_elem > 0,
+            "group_norm: a sharded input must be bfloat16 or float32 (bfloat8_b is TILE interleaved only)");
         return plan_sharded(in, gather_rows, sfpu_shift, map_aliased);
     }
     TT_FATAL(!map_aliased, "group_norm: the group map is aliased on sharded inputs only");
