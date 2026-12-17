@@ -13,7 +13,10 @@ import pytest
 import ttnn
 from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 from models.experimental.ops.quasar.gpt_oss.tt.experts import decode as experts_decode
+from models.experimental.ops.quasar.gpt_oss.tt.experts import prefill as experts_prefill
+from models.experimental.ops.quasar.gpt_oss.tt.experts.config import ProgramConfig as ExpertProgramConfig
 from models.experimental.ops.quasar.gpt_oss.tt.experts.weights import _pad_sharded_dim
+from models.experimental.ops.quasar.gpt_oss.tt.model_config import resolve_max_prefill_chunk_size
 from models.experimental.ops.quasar.gpt_oss.utils import quasar_dtype
 
 _MIB = 1 << 20
@@ -460,3 +463,281 @@ def test_topk_router_keeps_interleaved_weight_when_fused_op_enabled(monkeypatch)
     router_32 = TopKRouter(fake_dev, hf_32, state_dict=None)
     assert router_32.use_fused_op is False
     assert as_tensor_mem_cfgs[0] is fake_nd_mem
+
+
+def test_prefill_chunk_and_routed_env_resolution(monkeypatch, expect_error):
+    for var in (
+        "GPT_OSS_MAX_PREFILL_CHUNK_SIZE",
+        "GPT_OSS_ROUTED_PREFILL",
+        "GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE",
+        "GPT_OSS_EXPERT_DOWN_SPLIT_SIZE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # Defaults: Quasar caps prefill chunks to 1024 and enables dynamic group-sparse MoE prefill.
+    assert resolve_max_prefill_chunk_size(quasar=True) == 1024
+    assert resolve_max_prefill_chunk_size(quasar=False) == 128 * 1024
+    assert experts_prefill.routed_prefill_enabled(quasar=True) is True
+    assert experts_prefill.routed_prefill_enabled(quasar=False) is False
+
+    cfg = ExpertProgramConfig(sequence_chunk_size=4096, base_down_split_size=1024)
+    assert experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=True) == 1024
+    assert experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=False) == 4096
+    assert experts_prefill.resolve_expert_down_split_size(cfg, seq_len=1024) == 1024
+
+    # Explicit overrides take precedence.
+    monkeypatch.setenv("GPT_OSS_MAX_PREFILL_CHUNK_SIZE", "256")
+    monkeypatch.setenv("GPT_OSS_ROUTED_PREFILL", "0")
+    monkeypatch.setenv("GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE", "128")
+    monkeypatch.setenv("GPT_OSS_EXPERT_DOWN_SPLIT_SIZE", "64")
+    assert resolve_max_prefill_chunk_size(quasar=True) == 256
+    assert experts_prefill.routed_prefill_enabled(quasar=True) is False
+    assert experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=True) == 128
+    assert experts_prefill.resolve_expert_down_split_size(cfg, seq_len=1024) == 64
+
+    # Non-multiple of 32 is rejected.
+    monkeypatch.setenv("GPT_OSS_MAX_PREFILL_CHUNK_SIZE", "50")
+    with expect_error(ValueError, "multiple of 32"):
+        resolve_max_prefill_chunk_size(quasar=True)
+
+    monkeypatch.setenv("GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE", "48")
+    with expect_error(ValueError, "multiple of 32"):
+        experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=True)
+
+    monkeypatch.setenv("GPT_OSS_EXPERT_DOWN_SPLIT_SIZE", "0")
+    with expect_error(ValueError, "multiple of 32"):
+        experts_prefill.resolve_expert_down_split_size(cfg, seq_len=1024)
+
+
+def test_saturn_prefill_37mib_intermediate_budget(monkeypatch):
+    """Verify resolved Quasar defaults for 1K attention + 120B TP=8 MoE prefill fit Saturn's 37 MiB L1+L3 budget."""
+    for var in ("GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE", "GPT_OSS_EXPERT_DOWN_SPLIT_SIZE"):
+        monkeypatch.delenv(var, raising=False)
+
+    saturn_l1_l3_budget = 37 * _MIB
+    bf16_tile_bytes = 2048
+    mxfp8_tile_bytes = 1056
+    cfg = ExpertProgramConfig(sequence_chunk_size=4096, base_down_split_size=1024)
+    prefill_chunk = resolve_max_prefill_chunk_size(quasar=True)
+    assert prefill_chunk == 1024
+
+    # GPT-OSS-120B TP=8 per-device dims: hidden=2880, intermediate=384 (360 padded to tile),
+    # local_qkv = (64 + 2*8) * 64 / 8 = 640, E=128 experts.
+    for tile_bytes in (bf16_tile_bytes, mxfp8_tile_bytes):
+        expert_chunk = experts_prefill.resolve_expert_prefill_chunk_size(
+            cfg,
+            quasar=True,
+            prefill_chunk_tokens=prefill_chunk,
+            num_experts=128,
+            intermediate_per_device=384,
+            hidden_size=2880,
+            activation_tile_bytes=tile_bytes,
+        )
+        down_split = experts_prefill.resolve_expert_down_split_size(
+            cfg,
+            expert_chunk,
+            quasar=True,
+            prefill_chunk_tokens=prefill_chunk,
+            num_experts=128,
+            intermediate_per_device=384,
+            hidden_size=2880,
+            activation_tile_bytes=tile_bytes,
+        )
+        assert expert_chunk % 32 == 0 and expert_chunk >= 32
+        assert down_split % 32 == 0 and down_split >= 32
+        budget = experts_prefill.estimate_prefill_peak_intermediate_bytes(
+            prefill_chunk_tokens=prefill_chunk,
+            expert_chunk_tokens=expert_chunk,
+            down_split_tokens=down_split,
+            num_experts=128,
+            intermediate_per_device=384,
+            hidden_size=2880,
+            local_qkv_dim=640,
+            activation_tile_bytes=tile_bytes,
+        )
+        assert budget["attention_bytes"] < 15 * _MIB
+        assert budget["peak_bytes"] <= saturn_l1_l3_budget
+        # Verify the down-routing stage (which explicitly counts the tile-padded [1, E, split, 32]
+        # routing buffer after down_input_split is freed) also stays within budget.
+        assert budget["moe_down_bytes"] <= saturn_l1_l3_budget
+
+    # Realistic lifetime accounting: with retained 1K outer input + residual + 3x gate buffers,
+    # 128-token BF16 chunks and 256-token MXFP8 chunks both exceed 37 MiB.
+    too_large_bf16 = experts_prefill.estimate_prefill_peak_intermediate_bytes(
+        prefill_chunk_tokens=1024,
+        expert_chunk_tokens=128,
+        down_split_tokens=32,
+        num_experts=128,
+        intermediate_per_device=384,
+        hidden_size=2880,
+        local_qkv_dim=640,
+        activation_tile_bytes=bf16_tile_bytes,
+    )
+    assert too_large_bf16["moe_gate_up_bytes"] > saturn_l1_l3_budget
+
+    too_large_mxfp8 = experts_prefill.estimate_prefill_peak_intermediate_bytes(
+        prefill_chunk_tokens=1024,
+        expert_chunk_tokens=256,
+        down_split_tokens=64,
+        num_experts=128,
+        intermediate_per_device=384,
+        hidden_size=2880,
+        local_qkv_dim=640,
+        activation_tile_bytes=mxfp8_tile_bytes,
+    )
+    assert too_large_mxfp8["moe_gate_up_bytes"] > saturn_l1_l3_budget
+
+    # Sanity check: legacy unchunked 4096-token MoE chunk overflows Saturn's 37 MiB envelope.
+    legacy_4k = experts_prefill.estimate_prefill_peak_intermediate_bytes(
+        prefill_chunk_tokens=4096,
+        expert_chunk_tokens=4096,
+        down_split_tokens=1024,
+        num_experts=128,
+        intermediate_per_device=384,
+        hidden_size=2880,
+        local_qkv_dim=640,
+        activation_tile_bytes=mxfp8_tile_bytes,
+    )
+    assert legacy_4k["peak_bytes"] > saturn_l1_l3_budget
+
+
+def test_generator_chunk_sizing_supports_1k_quasar_and_preserves_2k_default(expect_error):
+    """get_max_prefill_chunk_size and Generator.prefill_forward_single_user_text support 1K and
+    non-power-of-two chunk overrides via gcd(2048, max_chunk) while keeping the 2048 default."""
+    import torch
+
+    from models.experimental.ops.quasar.gpt_oss.tt.model_config import resolve_min_prefill_chunk_size
+    from models.ttt_compat.tt.common import get_max_prefill_chunk_size
+    from models.ttt_compat.tt.generator import Generator
+
+    # Default contract for other models still enforces 2048 alignment.
+    assert get_max_prefill_chunk_size(4096, 4096) == 4096
+    with expect_error(ValueError, "multiple of 2048"):
+        get_max_prefill_chunk_size(4096, 1024)
+
+    # Quasar GPT-OSS derives min_prefill_chunk_size = gcd(2048, max_prefill_chunk_size).
+    assert resolve_min_prefill_chunk_size(1024) == 1024
+    assert get_max_prefill_chunk_size(4096, 1024, min_chunk_size=1024) == 1024
+    assert get_max_prefill_chunk_size(128 * 1024, 1024, min_chunk_size=1024) == 1024
+    assert get_max_prefill_chunk_size(2048, 1024, min_chunk_size=1024) == 1024
+
+    # Non-power-of-two overrides (e.g. 1536, 3072) pick the largest valid divisor of padded 4096.
+    assert resolve_min_prefill_chunk_size(1536) == 512
+    assert get_max_prefill_chunk_size(4096, 1536, min_chunk_size=512) == 1024
+    assert resolve_min_prefill_chunk_size(3072) == 1024
+    assert get_max_prefill_chunk_size(4096, 3072, min_chunk_size=1024) == 2048
+    assert resolve_min_prefill_chunk_size(128 * 1024) == 2048
+
+    # Exercise Generator.prefill_forward_single_user_text end-to-end for a 4096-token prompt with 1K chunks.
+    seen_chunks = []
+
+    class _FakeModel:
+        def prepare_inputs_prefill(self, chunk_tokens, *, start_pos, page_table, chunk_page_table, **kwargs):
+            return (chunk_tokens, None, None, page_table, chunk_page_table, start_pos)
+
+        def ttnn_prefill_forward(self, chunk_tokens, *, chunk_start_idx, chunk_page_table, **kwargs):
+            seen_chunks.append((chunk_tokens.shape[1], chunk_start_idx, chunk_page_table.shape[1]))
+            return "logits"
+
+    gen = Generator.__new__(Generator)
+    gen.model = [_FakeModel()]
+    gen.model_args = [SimpleNamespace(max_prefill_chunk_size=1024, min_prefill_chunk_size=1024)]
+    gen._chunk_prefill_page_table = lambda pt, **kwargs: (pt, 64)
+    gen._chunk_prefill_get_last_token = lambda **kwargs: -1
+
+    tokens = torch.zeros(1, 4096, dtype=torch.int32)
+    page_table = torch.arange(64, dtype=torch.int32).unsqueeze(0)
+    out = gen.prefill_forward_single_user_text(
+        tokens,
+        page_table=page_table,
+        user_id=0,
+        last_token_idx=4095,
+        kv_cache=[SimpleNamespace()],
+    )
+    assert out == "logits"
+    assert seen_chunks == [(1024, 0, 16), (1024, 1024, 16), (1024, 2048, 16), (1024, 3072, 16)]
+
+
+def test_chunk_page_table_preserves_users_row_sharded_isolation(monkeypatch):
+    """Write tables keep -1 on padded tails & inactive rows; chunked SDPA read tables clamp <0 to 0."""
+    import torch
+
+    from models.experimental.ops.quasar.gpt_oss.tt.model import Model
+
+    def _fake_from_torch(tensor, **kwargs):
+        return SimpleNamespace(
+            tensor=tensor.clone(),
+            mapper=kwargs.get("mesh_mapper"),
+            deallocate=lambda *a, **k: None,
+        )
+
+    monkeypatch.setattr(ttnn, "from_torch", _fake_from_torch)
+    monkeypatch.setattr(ttnn, "ShardTensor2dMesh", lambda dev, dims, mesh_shape: ("shard2d", dims, mesh_shape))
+    monkeypatch.setattr(ttnn, "ReplicateTensorToMesh", lambda dev: ("replicate",))
+    monkeypatch.setattr(ttnn, "embedding", lambda toks, w, **kwargs: SimpleNamespace(shape=(1, 1, 64, 16)))
+
+    def _make_model(users_row_sharded):
+        m = Model.__new__(Model)
+        m.mesh_device = SimpleNamespace(shape=(4, 2))
+        m.users_row_sharded = users_row_sharded
+        m.args = SimpleNamespace(max_local_batch_size=8, max_batch_size=32, max_seq_len=256)
+        m._prefill_rope_slices = {}
+        cos = torch.zeros(1, 1, 256, 64)
+        sin = torch.zeros(1, 1, 256, 64)
+        m.rope_setup = SimpleNamespace(cos_matrix_prefill=cos, sin_matrix_prefill=sin)
+        m.embedding_weight = None
+        return m
+
+    tokens = torch.zeros(1, 64, dtype=torch.int32)
+    # Padded prompt tail: last entry is -1 (write sentinel).
+    full_pt = torch.tensor([[10, 11, 12, -1]], dtype=torch.int32)
+    chunk_pt = torch.tensor([[12, -1]], dtype=torch.int32)
+
+    # 1. Chunked users_row_sharded=True, global_user_id=17 -> target_row = 17 // 8 = 2.
+    #    - tt_chunk_page_table (cache fill): keeps -1 on padded tail AND on inactive rows 0, 1, 3.
+    #    - tt_page_table (SDPA read): clamps -1 -> 0 on padded tail AND uses 0 on inactive rows.
+    m_sharded = _make_model(users_row_sharded=True)
+    _, _, _, tt_pt, tt_cpt, _ = m_sharded.prepare_inputs_prefill(
+        tokens,
+        start_pos=64,
+        page_table=full_pt,
+        chunk_page_table=chunk_pt,
+        global_user_id=17,
+    )
+    assert tt_pt.mapper == ("shard2d", (0, None), (4, 2))
+    assert tt_cpt.mapper == ("shard2d", (0, None), (4, 2))
+    assert tt_cpt.tensor.shape == (4, 2)
+    assert torch.equal(tt_cpt.tensor[2], chunk_pt[0])
+    for inactive_row in (0, 1, 3):
+        assert torch.all(tt_cpt.tensor[inactive_row] == -1)
+    assert torch.all(tt_pt.tensor >= 0)
+    assert torch.equal(tt_pt.tensor[2], torch.tensor([10, 11, 12, 0], dtype=torch.int32))
+    for inactive_row in (0, 1, 3):
+        assert torch.all(tt_pt.tensor[inactive_row] == 0)
+
+    # 2. Chunked users_row_sharded=False -> chunk_page_table preserves -1, page_table clamps -1 -> 0.
+    m_rep = _make_model(users_row_sharded=False)
+    _, _, _, tt_pt_r, tt_cpt_r, _ = m_rep.prepare_inputs_prefill(
+        tokens,
+        start_pos=64,
+        page_table=full_pt,
+        chunk_page_table=chunk_pt,
+    )
+    assert tt_pt_r.mapper == ("replicate",)
+    assert tt_cpt_r.mapper == ("replicate",)
+    assert torch.equal(tt_cpt_r.tensor, chunk_pt)
+    assert torch.equal(tt_pt_r.tensor, torch.tensor([[10, 11, 12, 0]], dtype=torch.int32))
+
+    # 3. Unchunked users_row_sharded=True (chunk_page_table=None) -> page_table is used for cache fill
+    #    and therefore preserves -1 on padded tail and inactive rows.
+    _, _, _, tt_pt_u, tt_cpt_u, _ = m_sharded.prepare_inputs_prefill(
+        tokens,
+        start_pos=0,
+        page_table=full_pt,
+        chunk_page_table=None,
+        global_user_id=17,
+    )
+    assert tt_cpt_u is None
+    assert torch.equal(tt_pt_u.tensor[2], full_pt[0])
+    for inactive_row in (0, 1, 3):
+        assert torch.all(tt_pt_u.tensor[inactive_row] == -1)

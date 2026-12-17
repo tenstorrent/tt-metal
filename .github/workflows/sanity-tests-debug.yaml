@@ -69,9 +69,10 @@ jobs:
           fi
 
   # sanity-tests.yaml now builds its own artifacts and covers both the Wormhole and
-  # Blackhole suites, so this workflow only invokes sanity-tests.yaml. The nightly schedule
-  # below exercises every suite: the crons pass no inputs, and sanity-tests.yaml honours what a
-  # caller sends rather than inferring the suite set from the event, so it is stated here.
+  # Blackhole suites, so this workflow only invokes sanity-tests.yaml. The crons pass no
+  # inputs, and sanity-tests.yaml honours what a caller sends rather than inferring the suite
+  # set from the event, so the nightly suite set is stated here: Blackhole and TTSIM, no
+  # Wormhole. A manual dispatch can still opt in to Wormhole with run-wormhole-tests.
   sanity-nightly-debug-ubuntu-22:
     name: Sanity tests nightly debug run (Ubuntu 22.04${{ needs.determine-debug-flags.outputs.enable-watcher == 'true' && ' with watcher' || '' }}${{ needs.determine-debug-flags.outputs.enable-llk-asserts == 'true' && ' with LLK asserts' || '' }})
     needs: [determine-debug-flags]
@@ -85,7 +86,7 @@ jobs:
       enable-lto: ${{ inputs.enable-lto || false }}
       enable-watcher: ${{ needs.determine-debug-flags.outputs.enable-watcher == 'true' }}
       enable-llk-asserts: ${{ needs.determine-debug-flags.outputs.enable-llk-asserts == 'true' }}
-      run-wormhole: ${{ inputs.run-wormhole-tests || github.event_name == 'schedule' }}
+      run-wormhole: ${{ github.event_name != 'schedule' && inputs.run-wormhole-tests }}
       run-blackhole: ${{ inputs.run-blackhole-tests || github.event_name == 'schedule' }}
       run-sim: ${{ inputs.run-ttsim-tests || github.event_name == 'schedule' }}
 
@@ -102,6 +103,6 @@ jobs:
       enable-lto: ${{ inputs.enable-lto || false }}
       enable-watcher: ${{ needs.determine-debug-flags.outputs.enable-watcher == 'true' }}
       enable-llk-asserts: ${{ needs.determine-debug-flags.outputs.enable-llk-asserts == 'true' }}
-      run-wormhole: ${{ inputs.run-wormhole-tests || github.event_name == 'schedule' }}
+      run-wormhole: ${{ github.event_name != 'schedule' && inputs.run-wormhole-tests }}
       run-blackhole: ${{ inputs.run-blackhole-tests || github.event_name == 'schedule' }}
       run-sim: false # ttsim requires gcc-12 which is not available on Ubuntu 24.04

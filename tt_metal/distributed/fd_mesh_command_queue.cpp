@@ -21,8 +21,8 @@
 #include <utility>
 
 #include <tt_stl/assert.hpp>
-#include "tt-metalium/memory/buffer/buffer.hpp"
-#include "tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "impl/device/device_impl.hpp"
 #include "llrt.hpp"
 #include "impl/context/metal_context.hpp"
@@ -32,13 +32,13 @@
 #include "dispatch/device_command_calculator.hpp"
 #include "event/dispatch.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include "tt-metalium/mesh/mesh_config.hpp"
-#include "tt-metalium/vocabulary/mesh_coord.hpp"
+#include <tt-metalium/mesh/mesh_config.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include "mesh_coord_utils.hpp"
-#include "tt-metalium/workload/mesh_workload.hpp"
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include "mesh_workload_impl.hpp"
 #include "sub_device/sub_device_manager_tracker.hpp"
-#include "tt-metalium/workload/program.hpp"
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/strong_type.hpp>
 #include "dispatch/host_cq.hpp"
 #include "trace/trace_buffer.hpp"

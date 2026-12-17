@@ -209,10 +209,9 @@ inline uint32_t lane_nonzero(uint32_t inst, uint32_t iterations) {
 namespace fds_filter {
 constexpr uint32_t kTokenLaneKnown = 12;
 constexpr uint32_t kTokenArmed = 8;
-constexpr uint32_t kTokenPulseChecked = 9;
 constexpr uint32_t kTokenRearmed = 10;
 constexpr uint32_t kTokenDone = 11;
-constexpr uint32_t kStepTokens[] = {kTokenLaneKnown, kTokenArmed, kTokenPulseChecked, kTokenRearmed, kTokenDone};
+constexpr uint32_t kStepTokens[] = {kTokenLaneKnown, kTokenArmed, kTokenRearmed, kTokenDone};
 constexpr uint32_t kPayloadGo = 2;
 }  // namespace fds_filter
 
