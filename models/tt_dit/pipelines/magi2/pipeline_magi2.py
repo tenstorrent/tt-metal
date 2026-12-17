@@ -150,6 +150,7 @@ class Magi2RefinerConfig:
     # sequence reserves the cond's text rows (empty text blocks, masked), so both share one layout and one set of
     # per-shape buffers; else each forward's buffers are freed after it (a device sync between them)
     equal_layouts: bool = False
+    warm_max_rows: int = 4096  # the largest text bucket whose programs the load-time warm-up builds
 
 
 def zero_snr_sigmas(
@@ -483,7 +484,9 @@ class Magi2Pipeline:
             (self.null_text,) = self.encode_prompts([NEGATIVE_PROMPT])
         (t_len, h, w), _ = self.latent_shape(c.seconds, c.width, c.height)
         latent = torch.zeros(1, c.z_dim, t_len, h, w)
-        buckets = [b for b in TEXT_BUCKETS if b <= text_slots(c.text_max_length)]
+        # 8192 (prompts past 4,096 tokens) is left out for now: its warm step ran out of DRAM with every model
+        # resident (job 289102, 4.0 GiB largest free block); such a prompt builds its refiner programs on its call
+        buckets = [b for b in TEXT_BUCKETS if b <= min(text_slots(c.text_max_length), self.refiner_config.warm_max_rows)]
         for rows in buckets:
             self.refine(latent, torch.zeros(rows, self.null_text.shape[-1], dtype=torch.bfloat16), self.null_text,
                         seed=0, steps=1)  # fmt: skip
