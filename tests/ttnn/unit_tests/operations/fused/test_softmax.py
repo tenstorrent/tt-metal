@@ -1689,6 +1689,77 @@ def test_softmax_large_kernel_mask_padded(device, shape, dim):
     )
 
 
+@pytest.mark.parametrize(
+    "variant, shape",
+    [
+        ("softmax", (1, 1, 33, 45)),
+        ("softmax", (1, 1, 33, 48)),  # half a tile of padding
+        ("softmax", (1, 1, 33, 57)),  # fewer than 16 padding columns, odd start
+        ("softmax_dim_-2", (1, 1, 33, 45)),
+        ("softmax_dim_-2", (1, 1, 4001, 45)),  # too tall for L1: the large dim=-2 kernel
+        ("softmax_in_place", (1, 1, 33, 45)),
+        ("scale_mask_softmax", (1, 1, 33, 45)),
+        ("softmax_large_kernel", (1, 1, 33, 6800)),
+        ("sharded_softmax_in_place", (1, 1, 64, 45)),
+        ("sharded_scale_mask_softmax_in_place", (1, 1, 64, 45)),
+    ],
+)
+@pytest.mark.parametrize("fill", [float("nan"), float("inf")], ids=["nan", "inf"])
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16], ids=["float32", "bfloat16"])
+def test_softmax_nonfinite_tile_padding(device, variant, shape, fill, dtype):
+    """NaN or inf in the tile padding (what ttnn.divide leaves there for 0 / 0) must not change the result:
+    the padding is masked with -inf, and inf + -inf or NaN + -inf is NaN."""
+    torch.manual_seed(0)
+    torch_dtype = torch.float32 if dtype == ttnn.float32 else torch.bfloat16
+    torch_input = torch.randn(shape, dtype=torch_dtype)
+    torch_mask = torch.zeros((1, 1, 32, shape[-1]), dtype=torch.bfloat16)
+    torch_mask[..., shape[-1] * 4 // 5 :] = -1e4
+    ttnn_mask = ttnn.from_torch(torch_mask, layout=ttnn.TILE_LAYOUT, device=device)
+
+    H, Wp = shape[-2], (shape[-1] + 31) // 32 * 32
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    shard_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [H, Wp], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    sharded = dict(
+        program_config=ttnn.SoftmaxShardedMultiCoreProgramConfig(
+            compute_with_storage_grid_size=(1, 1), subblock_w=1, block_h=H // 32, block_w=Wp // 32
+        ),
+        compute_kernel_config=ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=dtype == ttnn.float32
+        ),
+    )
+
+    def run(padding):
+        tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+        tt_input = ttnn.fill_implicit_tile_padding(tt_input, padding)
+        if variant.startswith("sharded"):
+            tt_input = ttnn.to_memory_config(tt_input, shard_config)
+        if variant == "softmax":
+            out = ttnn.softmax(tt_input, dim=-1)
+        elif variant == "softmax_dim_-2":
+            out = ttnn.softmax(tt_input, dim=-2)
+        elif variant == "softmax_in_place":
+            out = ttnn.softmax_in_place(tt_input)
+        elif variant == "scale_mask_softmax":
+            out = ttnn.scale_mask_softmax(tt_input, 0.5, ttnn_mask)
+        elif variant == "softmax_large_kernel":
+            out = ttnn.softmax(tt_input, dim=-1, numeric_stable=True)
+        elif variant == "sharded_softmax_in_place":
+            out = ttnn.softmax_in_place(tt_input, numeric_stable=True, **sharded)
+        else:
+            out = ttnn.scale_mask_softmax_in_place(tt_input, 0.5, ttnn_mask, numeric_stable=True, **sharded)
+        return ttnn.to_torch(ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG))
+
+    expected = run(0.0)
+    output = run(fill)
+    assert not output.isnan().any(), f"{int(output.isnan().sum())} NaN of {output.numel()}"
+    max_diff = (output.double() - expected.double()).abs().max().item()
+    assert torch.equal(output, expected), f"padding {fill}: max abs diff {max_diff} vs zero padding"
+
+
 # The dim range check used size_t arithmetic and ran before the rank-0 exit, so a 0-D input always
 # threw with a wrapped dim, and an out-of-range dim was reported as 18446744073709551613.
 @pytest.mark.parametrize("op", [ttnn.softmax, ttnn.softmax_in_place], ids=["softmax", "softmax_in_place"])

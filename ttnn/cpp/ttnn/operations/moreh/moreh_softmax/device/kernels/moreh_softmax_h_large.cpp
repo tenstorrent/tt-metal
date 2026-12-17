@@ -100,8 +100,9 @@ ALWI void combine_partial_max(DFBMax& dfb_max_obj) {
     pack_dst0(dfb_max_obj, dfb::max);
 }
 
-// Packs in0 tile itile with its padding lanes at -inf, for the max: adds log(mask), which is 0 on data and -inf on
-// padding. A 0-padded tile would make the max 0 for a column of logits below about -88, where exp then underflows.
+// Packs in0 tile itile with its padding lanes at -inf, for the max: zeroes the padding, then adds log(mask), which is
+// 0 on data and -inf on padding. Zeroing first keeps inf or NaN in the padding from turning the sum into NaN.
+// A 0-padded tile would make the max 0 for a column of logits below about -88, where exp then underflows.
 template <typename DFBIn0, typename DFBOut>
 ALWI void mask_neginf_tile_to_dfb(
     DFBIn0& dfb_in0_obj, DFBOut& dfb_out_obj, std::uint32_t dfb_out, std::uint32_t itile, std::uint32_t pop) {
@@ -111,6 +112,8 @@ ALWI void mask_neginf_tile_to_dfb(
     copy_tile(dfb::in0, itile, 0);
     copy_init(dfb::mask);
     copy_tile(dfb::mask, 0, 1);
+    mask_tile_init();
+    mask_tile(0, 1);
     log_tile_init();
     log_tile(1);
     add_binary_tile_init();

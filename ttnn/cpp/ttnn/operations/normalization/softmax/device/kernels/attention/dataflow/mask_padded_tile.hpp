@@ -6,7 +6,9 @@
 
 #include <cstdint>
 
+#include "api/core_local_mem.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/noc.h"
 #include "../../../../../../kernel_helper_functions/pad_tile.hpp"
 
 // Pushes the tile the compute adds to the last tile of every row when the last dimension is not a multiple of
@@ -44,4 +46,63 @@ void push_mask_padded_tile(DFB& dfb_mask_padded) {
     }
     fill_pad_tile<std::uint16_t, num_datum_unpadded, 32>(ptr, mask_val);
     dfb_mask_padded.push_back(1);
+}
+
+// Zeroes the num_datum_padded padding columns of a 32x32 input tile in L1. The compute adds -inf to those columns,
+// which gives -inf from any finite value but NaN from inf or NaN, and a NaN there spreads to the whole row.
+// Block-float tiles are left alone: their shared exponents can't hold inf or NaN.
+template <std::uint32_t num_datum_padded, std::uint32_t tile_hw, DataFormat data_format>
+void zero_padded_columns(std::uint32_t l1_tile_addr) {
+    constexpr std::uint32_t datum_bytes = data_format == DataFormat::Float32 ? 4
+                                          : (data_format == DataFormat::Float16_b || data_format == DataFormat::Float16)
+                                              ? 2
+                                              : 0;
+    if constexpr (num_datum_padded > 0 && num_datum_padded < 32 && tile_hw == 32 * 32 && datum_bytes > 0) {
+        constexpr std::uint32_t row_bytes = 16 * datum_bytes;  // one row of a 16x16 face
+        constexpr std::uint32_t face_bytes = 16 * row_bytes;
+        constexpr std::uint32_t num_unpadded = 32 - num_datum_padded;
+        // Columns [col, 16) of each row of a face, in word stores (a halfword first if col is odd in 16-bit data).
+        auto zero_columns = [](std::uint32_t face_addr, std::uint32_t col) {
+            const std::uint32_t start = col * datum_bytes;
+            for (std::uint32_t r = 0; r < 16; ++r) {
+                const std::uint32_t row = face_addr + r * row_bytes;
+                std::uint32_t b = start;
+                if (b % 4 != 0) {
+                    *reinterpret_cast<volatile tt_l1_ptr std::uint16_t*>(row + b) = 0;
+                    b += 2;
+                }
+                for (; b < row_bytes; b += 4) {
+                    *reinterpret_cast<volatile tt_l1_ptr std::uint32_t*>(row + b) = 0;
+                }
+            }
+        };
+        // Faces 0 and 1 hold columns 0-15 and 16-31 of rows 0-15, faces 2 and 3 of rows 16-31. A right face that is
+        // all padding is zeroed by the NoC, which is faster than word stores.
+        const Noc noc;
+        for (std::uint32_t left = l1_tile_addr; left < l1_tile_addr + 4 * face_bytes; left += 2 * face_bytes) {
+            if constexpr (num_unpadded <= 16) {
+                noc.async_write_zeros(CoreLocalMem<std::uint32_t>(left + face_bytes), face_bytes);
+                if constexpr (num_unpadded < 16) {
+                    zero_columns(left, num_unpadded);
+                }
+            } else {
+                zero_columns(left + face_bytes, num_unpadded - 16);
+            }
+        }
+        if constexpr (num_unpadded != 16) {
+            // Read back the last word stored (row 15, column 15 of face 2 or 3) so the stores reach L1 before the
+            // tile is handed on.
+            constexpr std::uint32_t last_stored_face = num_unpadded < 16 ? 2 : 3;
+            volatile tt_l1_ptr std::uint32_t* last = reinterpret_cast<volatile tt_l1_ptr std::uint32_t*>(
+                l1_tile_addr + (last_stored_face + 1) * face_bytes - 4);
+#if defined(ARCH_QUASAR)
+            (void)*last;
+#else
+            (void)ckernel::load_blocking(last);
+#endif
+        }
+        if constexpr (num_unpadded <= 16) {
+            noc.write_zeros_l1_barrier();
+        }
+    }
 }
