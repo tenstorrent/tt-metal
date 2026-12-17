@@ -1,31 +1,32 @@
-# Task 2021 (H3 two-pass step loop: overlap host and device work): worker notes
+# Task 2021 notes (state of 18:40 PST 12-16, run 8221)
 
-Times PST. Run 8221 started 18:07 12-16.
+Worktree is on local measure branch `t2021-marks` (never pushed): ltx-rt tip 82482c13efa1 + task 1996's marks + my marks
+of the hand-off and refine scale_noise (db9c8dcfac1f). Push branch `ttp/t2021-h3-two-pass-step-loop-overlap-host-and-d`
+is clean at 82482c13efa1 (no code yet).
 
-## State (18:33 PST 12-16)
-- Worktree is on local measure branch `t2021-marks` (82482c13efa1 + task 1996's marks + db9c8dcfac1f my marks). Never pushed.
-  Push branch `ttp/t2021-h3-two-pass-step-loop-overlap-host-and-d` is clean at 82482c13efa1 (no code yet).
-- Driver and job body: project root `tt-project/t2021/` (drive2021.py, drive1998.py, fasth3_ab.py, run2021-box.sh,
-  stage2021-box.sh), root commit c0f5703ed7f4. Staged on the lane `/mnt/raid/smarton/fasth3-c21u08/t2021` (ledger #11247),
-  tree `tree-db9c8dcfac1f`, collect-only check passed.
-- Retime job sent 18:32 PST: detached `t2021-retime` (run 8221), broker JOB 365, tag `retime-1`.
-  rc file: tt-project/state/runs/8221/t2021-retime.rc; record: tt-project/t2021/broker/retime-1.rec (line 1 `RC <code> SECONDS <n>`).
-  Rows on the lane: t2021/out/retime/rows.jsonl (sides p1 = STEP_PARTS 1, p2 = STEP_PARTS 2; each 1 untimed + seeds 42-44).
-- Driver uses serving's request steps 8/4/3 with MINIMAX_H3_LCM_DEVICE_STEP unset (the tree's table picks the device step).
-- Order 6956 (18:09 PST): picker first+last 10 s comes off the device-step table (task 2032); my picker43 cell is measured on
-  the tip's default path. No HyperFlow pins/precision arm here.
-- o1095 progress recorded 18:33 PST.
+## Done
+- Lane yyz2-c21u08 staged: `tree-db9c8dcfac1f` (marks), job files in `$L/t2021/job` (`tt-project/t2021/stage2021-box.sh`).
+  Ledger entry #11247.
+- Job `retime-1` (broker job 365, 218 s, RC 0): WRONG RECIPE, rows dropped. I had set request steps 8; serving passes 9
+  (scheduler runs one fewer). With 8 the clip ran one pass of 7 full forwards with the host step (16.0 s).
+- Fixed driver (request steps 9 / 5 / 4 as drive1998), job renamed `retime2`, restaged.
+- `retime2-1` sent 18:33 PST: broker job 369, detached as `t2021-retime2`
+  (rc file `tt-project/state/runs/8221/t2021-retime2.rc`, record `tt-project/t2021/broker/retime2-1.rec`).
+- Reader: `python3 tt-project/t2021/read2021.py /home/smarton/fasth3/data/t2021/out/retime2 parts`.
 
-## Next steps
-1. Read retime-1: copy rows back (`rsync -a --max-size=400m -e "ssh -o BatchMode=yes -o ConnectTimeout=30"
-   yyz2-c21u08:/mnt/raid/smarton/fasth3-c21u08/t2021/out/retime/ /home/smarton/fasth3/data/t2021/out/retime/`), bucket table from
-   `parts` (upload = preamble_s - m_index_end_s per stage; static_s; refine scale_noise_s + clone_s; handoff_s - upscale_s;
-   ops_dev per step from p2). Sum under 0.1 s a clip -> stop, report rows, build nothing.
-2. Else build key (working name MINIMAX_H3_STEP_OVERLAP, on by default, "0" = today's loop) on the push branch; policy.py
-   declaration + one no-device test; stage its tree (`stage1593.sh tree <commit> 91b739f8f40b` detached), job `web`
-   (unset/on/off; byte-equal sha/audio_sha; misses 0), then p43, f31; other recipes need their env in run2021-box.sh.
-3. checks, ponytail review (opus), land via -land branch + `ttp push --detach`, landed note, sulphur note, gap row, o1095 receipt.
-4. tp-commit new files under tt-project/t2021/ (broker/*.rec, *.job, reader) and `tp-commit --check`.
+## Orders that changed the plan
+- 6956 (18:09 PST): the picker first + last 10 s cell comes off the device-step table (task 2032); I measure the
+  overlap there on the tip's default path. No HyperFlow pins / precision arm from me.
+- 6976 (18:35 PST): until 19:45 PST read the box's broker status before each new submit
+  (`ssh yyz2-c21u08 "tt-device-mcp status"`); wait while a t2035 job is queued. Never kill or cancel a job.
 
-## Results
-(none yet)
+## Next
+1. When `retime2-1.rec` line 1 says `RC 0`: copy rows back
+   (`rsync -a --max-size=400m -e "ssh -o BatchMode=yes -o ConnectTimeout=30" yyz2-c21u08:/mnt/raid/smarton/fasth3-c21u08/t2021/out/retime2/ /home/smarton/fasth3/data/t2021/out/retime2/`),
+   run the reader. Pieces: upload = `preamble_s - m_index_end_s` per stage, `static_s`, refine `scale_noise_s`, LCM
+   `ops_dev` (side p2) x steps, preamble per stage. Sum under 0.1 s a clip: stop, report rows, build nothing.
+2. Else build on the push branch: key `MINIMAX_H3_STEP_OVERLAP` (on by default, "0" = today's loop) in policy.py; host
+   bf16 conversion of the latent rows (`tensor.from_torch(..., on_host=True)`) before the static block's
+   `ttnn.synchronize_device`, `to_device` + `update` after; refine scale_noise overlap. One no-device test of the key.
+3. Stage its tree (`bash tt-project/t1593/stage1593.sh tree <commit> 91b739f8f40b`, detached), job `web`
+   (unset / on / off, byte-equal, misses), then checks, review, land, cells p43 / f31 / others, notes to sulphur.
