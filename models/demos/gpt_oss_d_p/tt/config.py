@@ -98,21 +98,7 @@ class MeshConfig:
             tensor = tensor_padded
             padded = True
 
-        # Reduce-scatter along TP axis
-        scattered = ttnn.experimental.reduce_scatter_minimal_async(
-            tensor,
-            dim=3,
-            multi_device_global_semaphore=ccl_manager.get_rs_ping_pong_semaphore(),
-            num_links=ccl_manager.num_links,
-            memory_config=memory_config,
-            topology=ccl_manager.topology,
-            cluster_axis=axis,
-            barrier_semaphore=ccl_manager.get_barrier_semaphore(),
-        )
-        # Free the full-size input before the all-gather allocates its full-size output,
-        # to keep peak live DRAM bounded under long-context prefill. Callers must NOT use
-        # `tensor` after this returns (apply_allreduce assigns the return value).
-        tensor.deallocate(True)
+        scattered = self.reduce_scatter(tensor, ccl_manager, memory_config=memory_config, axis=axis)
 
         # All-gather back
         gathered = ttnn.experimental.all_gather_async(
@@ -134,6 +120,22 @@ class MeshConfig:
             gathered.deallocate(True)
             gathered = gathered_sliced
         return gathered
+
+    def reduce_scatter(self, tensor, ccl_manager, memory_config=None, axis=0):
+        """Sum partials over ``axis`` and keep this device's hidden slice; frees ``tensor``."""
+        scattered = ttnn.experimental.reduce_scatter_minimal_async(
+            tensor,
+            dim=3,
+            multi_device_global_semaphore=ccl_manager.get_rs_ping_pong_semaphore(),
+            num_links=ccl_manager.num_links,
+            memory_config=memory_config or ttnn.DRAM_MEMORY_CONFIG,
+            topology=ccl_manager.topology,
+            cluster_axis=axis,
+            barrier_semaphore=ccl_manager.get_barrier_semaphore(),
+        )
+        # Free the input early to bound peak DRAM.
+        tensor.deallocate(True)
+        return scattered
 
     def allgather(self, tensor, ccl_manager, memory_config=None, axis=0, dim=3, linear=False):
         """
