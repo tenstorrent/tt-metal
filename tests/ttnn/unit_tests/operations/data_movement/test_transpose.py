@@ -2,15 +2,26 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import math
+
 import pytest
 import torch
 
 import ttnn
+from tt_py_test_utils_common.utility_functions import is_quasar
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_dram_sharded_on_banks,
+    bfloat16_with_special_bits,
     height_sharded_l1_config,
     int8_with_min_value,
 )
+
+
+def _ramp_bf16(shape):
+    # Multiples of 1/8 in [-6, 6], exact in bfloat16, with a period that does not divide the row lengths used here.
+    return ((torch.arange(torch.Size(shape).numel()) % 97 - 48) / 8).reshape(shape).to(torch.bfloat16)
+
 
 # 4D shapes cover tile-aligned and unaligned H (40); the rank 3 shape goes through the unsqueeze/squeeze to 4D.
 _DIMS_4D = [(1, 2), (0, 2), (0, 3), (1, 3), (2, 3), (0, 1)]
@@ -46,7 +57,6 @@ def test_transpose_block_float_tile(device, shape, dims, dtype):
         assert_equal(expected, output)
 
 
-# INT8 -128 regression (#67429): the Int8 CB format is sign-magnitude, so unpack/pack turned -128 into 0.
 # Factories reached by ttnn.transpose of the last two dims:
 #   tile_interleaved, tile_interleaved_unaligned: TransposeWHProgramFactory (Wormhole and Blackhole).
 #   tile_height_sharded: TransposeWHShardedProgramFactory (Wormhole and Blackhole).
@@ -56,25 +66,18 @@ def test_transpose_block_float_tile(device, shape, dims, dtype):
 #     covers that path. Blackhole moves sharded 8-bit row-major input to interleaved L1 first (pack_untilize_dest
 #     truncation in the sharded RM factory) and reaches prim::permute MultiCoreBlockedGeneric. Both architectures
 #     therefore run a factory that needed the fix.
-@pytest.mark.parametrize(
-    "shape, layout, num_shard_cores",
-    [
-        ([1, 1, 64, 64], ttnn.TILE_LAYOUT, None),
-        ([1, 1, 50, 70], ttnn.TILE_LAYOUT, None),
-        ([1, 2, 64, 64], ttnn.TILE_LAYOUT, 2),
-        ([1, 1, 64, 64], ttnn.ROW_MAJOR_LAYOUT, None),
-        ([1, 2, 64, 64], ttnn.ROW_MAJOR_LAYOUT, 2),
-        ([1, 2, 288, 64], ttnn.ROW_MAJOR_LAYOUT, 2),
-    ],
-    ids=[
-        "tile_interleaved",
-        "tile_interleaved_unaligned",
-        "tile_height_sharded",
-        "row_major_interleaved",
-        "row_major_height_sharded",
-        "row_major_height_sharded_staged",
-    ],
-)
+_WH_FACTORY_ROUTES = [
+    pytest.param([1, 1, 64, 64], ttnn.TILE_LAYOUT, None, id="tile_interleaved"),
+    pytest.param([1, 1, 50, 70], ttnn.TILE_LAYOUT, None, id="tile_interleaved_unaligned"),
+    pytest.param([1, 2, 64, 64], ttnn.TILE_LAYOUT, 2, id="tile_height_sharded"),
+    pytest.param([1, 1, 64, 64], ttnn.ROW_MAJOR_LAYOUT, None, id="row_major_interleaved"),
+    pytest.param([1, 2, 64, 64], ttnn.ROW_MAJOR_LAYOUT, 2, id="row_major_height_sharded"),
+    pytest.param([1, 2, 288, 64], ttnn.ROW_MAJOR_LAYOUT, 2, id="row_major_height_sharded_staged"),
+]
+
+
+# INT8 -128 regression (#67429): the Int8 CB format is sign-magnitude, so unpack/pack turned -128 into 0.
+@pytest.mark.parametrize("shape, layout, num_shard_cores", _WH_FACTORY_ROUTES)
 def test_transpose_wh_int8_min_value(device, shape, layout, num_shard_cores):
     x = int8_with_min_value(shape)
     in_config = out_config = ttnn.DRAM_MEMORY_CONFIG
@@ -86,3 +89,122 @@ def test_transpose_wh_int8_min_value(device, shape, layout, num_shard_cores):
     got = ttnn.to_torch(ttnn.from_device(ttnn.transpose(t, -2, -1, memory_config=out_config)).to(ttnn.ROW_MAJOR_LAYOUT))
 
     assert torch.equal(got, x.transpose(-2, -1))
+
+
+# A specless DRAM-sharded output makes transpose synthesize the shard grid; it must stay on DRAM
+# banks for every sharding kind, else allocation hits a "no DRAM bank" fatal (only block fails pre-fix).
+@pytest.mark.parametrize(
+    "layout, shape",
+    [
+        (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, [1, 1, 256, 64]),
+        (ttnn.TensorMemoryLayout.WIDTH_SHARDED, [1, 1, 64, 256]),
+        (ttnn.TensorMemoryLayout.BLOCK_SHARDED, [1, 1, 320, 320]),
+    ],
+    ids=["height", "width", "block"],
+)
+def test_transpose_wh_rm_into_specless_dram_shards(device, layout, shape):
+    x = _ramp_bf16(shape)
+    t = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    out = ttnn.transpose(t, -2, -1, memory_config=ttnn.MemoryConfig(layout, ttnn.BufferType.DRAM))
+
+    assert out.memory_config().memory_layout == layout
+    assert_dram_sharded_on_banks(out, device)
+    assert_equal(x.transpose(-2, -1), ttnn.to_torch(out))
+
+
+# L1-sharded input on a 2-row grid → specless DRAM output must re-synthesize onto DRAM banks, not
+# reuse the input's L1 grid (which would land a DRAM shard on a bankless core).
+def test_transpose_wh_rm_l1_sharded_in_specless_dram_out(device):
+    shape = [1, 1, 256, 64]
+    x = _ramp_bf16(shape)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 1))})
+    in_spec = ttnn.ShardSpec(grid, (16, shape[-1]), ttnn.ShardOrientation.ROW_MAJOR)
+    l1_in = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, in_spec)
+    t = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=l1_in)
+
+    out = ttnn.transpose(
+        t, -2, -1, memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.DRAM)
+    )
+
+    assert_dram_sharded_on_banks(out, device)
+    assert_equal(x.transpose(-2, -1), ttnn.to_torch(out))
+
+
+# BFLOAT16 NaN and -0.0 regression (#67719): the compute kernels turned NaN into inf and -0.0 into +0.0. The output
+# is converted to ROW_MAJOR on the host, since a device untilize would change them again.
+@pytest.mark.skipif(
+    is_quasar(), reason="Quasar keeps BFLOAT16 on SrcA in these kernels; NaN and -0.0 there are unverified (#67719)"
+)
+@pytest.mark.parametrize("shape, layout, num_shard_cores", _WH_FACTORY_ROUTES)
+def test_transpose_wh_bfloat16_keeps_bits(device, shape, layout, num_shard_cores):
+    x = bfloat16_with_special_bits(shape)
+    in_config = out_config = ttnn.DRAM_MEMORY_CONFIG
+    if num_shard_cores is not None:
+        in_config = height_sharded_l1_config(shape, num_shard_cores)
+        out_config = height_sharded_l1_config(shape[:2] + [shape[3], shape[2]], num_shard_cores)
+    t = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=layout, device=device, memory_config=in_config)
+
+    got = ttnn.to_torch(ttnn.from_device(ttnn.transpose(t, -2, -1, memory_config=out_config)).to(ttnn.ROW_MAJOR_LAYOUT))
+
+    assert torch.equal(got.view(torch.int16), x.transpose(-2, -1).contiguous().view(torch.int16))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32], ids=["bfloat16", "float32"])
+@pytest.mark.parametrize("w", [32, 40, 64])
+@pytest.mark.parametrize("h", [4, 8, 12, 16, 17, 20, 24, 28, 31, 32, 40, 50])
+def test_transpose_wh_sharded_rm_output_row_widths(device, h, w, dtype):
+    """Row-major height-sharded WH transpose with whole HxW planes in each shard, for output rows of
+    every width class: H % 32 up to one face, wider than one face (#24095), above one tile, and W % 32
+    both zero and nonzero."""
+    # The sharded row-major factory needs shard elements to be a multiple of a tile.
+    planes_per_shard = 1024 // math.gcd(h * w, 1024)
+    torch.manual_seed(0)
+    torch_input = torch.randn((1, 2 * planes_per_shard, h, w), dtype=torch.float32).to(
+        torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32
+    )
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    sharded_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(shard_grid, (planes_per_shard * h, w), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_input = ttnn.from_torch(
+        torch_input, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=sharded_mem_config
+    )
+
+    tt_output = ttnn.transpose(tt_input, 2, 3)
+
+    assert tt_output.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+    assert_equal(torch_input.transpose(2, 3), ttnn.to_torch(tt_output))
+
+
+@pytest.mark.parametrize(
+    "h, dtype", [(2304, ttnn.float32), (4608, ttnn.bfloat16)], ids=["float32-2304", "bfloat16-4608"]
+)
+def test_transpose_wh_sharded_rm_output_rows_longer_than_a_noc_burst(device, h, dtype):
+    """Row-major WH transpose of one [h, 8] plane, height sharded on one core, into a WIDTH_SHARDED output on the
+    same core. Each output row of h datums is 9216 B, more than one NoC burst on Wormhole (8192 B)."""
+    torch.manual_seed(0)
+    torch_input = torch.randn((1, 1, h, 8), dtype=torch.float32).to(
+        torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32
+    )
+    core = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    input_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(core, (h, 8), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    output_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(core, (8, h), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_input = ttnn.from_torch(
+        torch_input, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=input_mem_config
+    )
+
+    tt_output = ttnn.transpose(tt_input, 2, 3, memory_config=output_mem_config)
+
+    assert tt_output.memory_config().memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
+    assert_equal(torch_input.transpose(2, 3), ttnn.to_torch(tt_output))

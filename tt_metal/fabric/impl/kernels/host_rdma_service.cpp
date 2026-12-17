@@ -22,6 +22,15 @@ namespace {
 
 constexpr uint32_t HEADER_BYTES = sizeof(PACKET_HEADER_TYPE);
 static_assert(HEADER_BYTES % abi::NOC_ALIGNMENT == 0);
+// Puts each packet's payload at the DRAM read alignment in its staging slot, which a NoC read out of DRAM needs.
+constexpr uint32_t HEADER_PAD =
+    (NOC_DRAM_READ_ALIGNMENT_BYTES - HEADER_BYTES % NOC_DRAM_READ_ALIGNMENT_BYTES) % NOC_DRAM_READ_ALIGNMENT_BYTES;
+
+#ifdef COMPILE_FOR_DRISC
+constexpr ProgrammableCoreType SERVICE_CORE_TYPE = ProgrammableCoreType::DRAM;
+#else
+constexpr ProgrammableCoreType SERVICE_CORE_TYPE = ProgrammableCoreType::TENSIX;
+#endif
 
 struct ChannelState {
     tt::tt_fabric::WorkerToFabricEdmSender conn;
@@ -31,6 +40,7 @@ struct ChannelState {
     bool packetizing;
     uint32_t bytes_packetized;
     abi::Request req;
+    abi::Domain dom;  // the entry of req.domain, as loaded with it
 };
 
 struct Packet {
@@ -40,7 +50,11 @@ struct Packet {
 };
 
 volatile tt_l1_ptr abi::Header* header;
+volatile tt_l1_ptr abi::Domain* domains;
 volatile tt_l1_ptr abi::Channel* channels;
+#ifdef COMPILE_FOR_DRISC
+const tt_l1_ptr tt::tt_fabric::routing_l1_info_t* routing_table;
+#endif
 // Kernels run no static constructors: each state is constructed in open_channel().
 alignas(ChannelState) uint8_t state_storage[sizeof(ChannelState) * abi::MAX_CHANNELS];
 bool initialized[abi::MAX_CHANNELS];
@@ -60,7 +74,9 @@ uint32_t writes_issued = 0;
 uint32_t next_channel = 0;
 
 FORCE_INLINE uint32_t trid_of(uint32_t index) { return index + 1; }
-FORCE_INLINE uint32_t staging_of(uint32_t index) { return header->staging_addr + index * header->staging_stride; }
+FORCE_INLINE uint32_t staging_of(uint32_t index) {
+    return header->staging_addr + index * header->staging_stride + HEADER_PAD;
+}
 
 // Blackhole's BabyRISCV can perform a later load before the stores that issued a NoC request, so a poll of the
 // request's transaction ID could otherwise see nothing outstanding.
@@ -79,29 +95,40 @@ FORCE_INLINE abi::Endpoint load_endpoint(const volatile abi::Endpoint& e) {
     return out;
 }
 
+FORCE_INLINE abi::Domain load_domain(const volatile abi::Domain& d) {
+    abi::Domain out{};
+    out.completion_row_addr = d.completion_row_addr;
+    out.completion_x = d.completion_x;
+    out.completion_y = d.completion_y;
+    return out;
+}
+
 FORCE_INLINE abi::Request load_request(const volatile abi::Request& r) {
     abi::Request q{};
     q.src = load_endpoint(r.src);
     q.dst = load_endpoint(r.dst);
-    q.completion = load_endpoint(r.completion);
     q.size = r.size;
-    q.completion_inc = r.completion_inc;
     q.dst_dev_id = r.dst_dev_id;
     q.dst_mesh_id = r.dst_mesh_id;
+    q.domain = r.domain;
+    q.flow = r.flow;
     return q;
 }
 
 FORCE_INLINE void form_header(uint32_t addr, const ChannelState& s, uint32_t payload, bool last) {
     auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(addr);
+#ifdef COMPILE_FOR_DRISC
+    fabric_set_unicast_route(hdr, s.req.dst_dev_id, s.req.dst_mesh_id, routing_table);
+#else
     fabric_set_unicast_route(hdr, s.req.dst_dev_id, s.req.dst_mesh_id);
+#endif
     const uint64_t dst = get_noc_addr(s.req.dst.x, s.req.dst.y, s.req.dst.addr + s.bytes_packetized);
-    if (last && s.req.completion_inc != 0) {
+    if (last) {
+        const abi::Domain& d = s.dom;
+        const uint32_t counter = d.completion_row_addr + s.req.flow * sizeof(uint32_t);
         hdr->to_noc_fused_unicast_write_atomic_inc(
             tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
-                dst,
-                get_noc_addr(s.req.completion.x, s.req.completion.y, s.req.completion.addr),
-                s.req.completion_inc,
-                /*flush=*/true},
+                dst, get_noc_addr(d.completion_x, d.completion_y, counter), 1, /*flush=*/true},
             payload);
     } else {
         hdr->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst}, payload);
@@ -165,6 +192,7 @@ void start_packets_round_robin() {
                     break;
                 }
                 s.req = load_request(ch.queue[s.loaded & (abi::QUEUE_DEPTH - 1)]);
+                s.dom = load_domain(domains[s.req.domain]);
                 s.loaded++;
                 s.bytes_packetized = 0;
                 s.packetizing = true;
@@ -204,7 +232,7 @@ void open_channel(uint32_t c) {
     ChannelState& s = *new (&state(c)) ChannelState{};
     s.loaded = ch.consumed;
     s.consumed = ch.consumed;
-    s.conn.init<ProgrammableCoreType::TENSIX>(
+    s.conn.init<SERVICE_CORE_TYPE>(
         /*connected_to_persistent_fabric=*/true,
         static_cast<uint8_t>(ch.router_x),
         static_cast<uint8_t>(ch.router_y),
@@ -245,11 +273,23 @@ void open_or_close_channels_by_active_flag() {
 
 void kernel_main() {
     header = reinterpret_cast<volatile tt_l1_ptr abi::Header*>(get_arg_val<uint32_t>(0));
-    channels =
-        reinterpret_cast<volatile tt_l1_ptr abi::Channel*>(reinterpret_cast<uint32_t>(header) + sizeof(abi::Header));
+    domains = reinterpret_cast<volatile tt_l1_ptr abi::Domain*>(
+        reinterpret_cast<uint32_t>(header) + offsetof(abi::Layout, domains));
+    channels = reinterpret_cast<volatile tt_l1_ptr abi::Channel*>(
+        reinterpret_cast<uint32_t>(header) + offsetof(abi::Layout, channels));
     for (uint32_t c = 0; c < abi::MAX_CHANNELS; c++) {
         initialized[c] = false;
     }
+#ifdef COMPILE_FOR_DRISC
+    // The control plane gives every Tensix core this chip's routing table, and a DRAM core none.
+    noc_async_read(
+        get_noc_addr(header->routing_table_src_x, header->routing_table_src_y, MEM_TENSIX_ROUTING_TABLE_BASE),
+        header->routing_table_addr,
+        sizeof(tt::tt_fabric::routing_l1_info_t));
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    routing_table = reinterpret_cast<const tt_l1_ptr tt::tt_fabric::routing_l1_info_t*>(header->routing_table_addr);
+#endif
 
     uint32_t pass = 0;
     while (true) {

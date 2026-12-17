@@ -93,6 +93,13 @@ class PrefillRunParams:
     mtp_decode_levels: int = 0
     # Chunks per forward, PREFILL_FORWARD_TOKENS_BUDGET // chunk_size.
     forward_chunks: int = 1
+    # A looped model (pipeline_schedule() not None): the loop passes this rank runs its loop layers in, from the
+    # rank's position range (PassSchedule.rank_slice). None for a model without a loop.
+    loop_passes: Optional[tuple] = None
+    # Most media refs per forward in the first rank's H2D metadata, PREFILL_MEDIA_MAX_REFS; 0 = no media.
+    media_max_refs: int = 0
+    # Sparse indexer keys only. None preserves the adapter's default, independently of the primary KV cache.
+    indexer_cache_dtype: Optional[ttnn.DataType] = None
 
     @property
     def sp_factor(self) -> int:
@@ -253,6 +260,11 @@ class PrefillModelAdapter(ABC):
         return os.environ.get("PREFILL_HF_MODEL") or self.hf_model_default
 
     @property
+    def indexer_cache_dtypes(self) -> dict[str, ttnn.DataType]:
+        """Supported PREFILL_INDEXER_CACHE_DTYPE overrides. Empty for a fixed or absent index cache."""
+        return {}
+
+    @property
     def default_sparse_kv_cache_format(self) -> Optional[object]:
         """Semantic primary-cache format used when the runner builds ``PrefillRunParams``.
 
@@ -278,6 +290,12 @@ class PrefillModelAdapter(ABC):
         place a model's KV layout is defined; the engine OWNS the returned handle's lifetime (see
         ``KvCaches``). ``params`` carries the per-rank knobs (max_seq_len, mesh_shape, this rank's
         num_layers, num_users, …)."""
+
+    def pipeline_schedule(self):
+        """A looped model's pipeline positions, one per layer pass (``runners.pass_schedule.PassSchedule``), which
+        the runner splits over ranks instead of the layers. ``None`` (default): every layer runs once, positions are
+        layers."""
+        return None
 
     def layer_split_boundaries(self, num_layers: int) -> Optional[set]:
         """Layer indices at which a pipeline rank may START (its ``first_layer_idx`` must be one of
@@ -401,6 +419,8 @@ ADAPTER_PATHS = {
     # GLM-5.2: runnable through the runner only (no tests / CI); same architecture as GLM-5.3.
     "glm_5_2": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_2:GLM52Adapter",
     "glm_5_3": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3:GLM53Adapter",
+    # GLM-5.4: GLM-5.3 with L27-54 looped twice (damp gates, two-bank pass 2); reads GLM-5.3's weights and cache.
+    "glm_5_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4:GLM54Adapter",
     # GPT-OSS-120B: GQA (not MLA) + attention sinks + sliding/full alternation + EP MoE.
     "gpt_oss_d_p": "models.demos.gpt_oss_d_p.tt.runners.adapters.gpt_oss:GptOssPrefillAdapter",
     # Kimi-K2.7-Code: DeepSeek-V3 architecture (MLA + MoE), single expert group (adapters/kimi_k2_7.py).
@@ -411,6 +431,7 @@ ADAPTER_PATHS = {
     "minimax_m3": "models.demos.minimax_m3.tt.runners.adapters.minimax_m3:MiniMaxM3PrefillAdapter",
     # Mistral-Small-4-119B: dense MLA + MoE; config hand-built (transformers 5.x rope_parameters).
     "mistral_small_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_small_4:MistralSmall4Adapter",
+    "mistral_large_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4:MistralLarge4PrefillAdapter",
 }
 
 _ADAPTER_INSTANCES: dict = {}

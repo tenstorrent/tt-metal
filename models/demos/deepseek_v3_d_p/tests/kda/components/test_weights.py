@@ -13,13 +13,9 @@ from models.demos.deepseek_v3_d_p.reference.kda import kda_forward_reference
 from models.demos.deepseek_v3_d_p.reference.kda.config import KDAConfig
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    assert_accurate,
-    assert_equal,
-    decode_tail,
-    make_actual_start,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import decode_tail, make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import make_small_kda_test_config, random_weights
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda.kda import ttKDA
 from models.demos.deepseek_v3_d_p.tt.kda.weights import load_kda_weights
 from models.tt_transformers.tt.ccl import TT_CCL
@@ -44,8 +40,8 @@ def _fabric_2d() -> dict:
     "mesh_device,tensor_parallel_axis,device_params",
     [
         pytest.param((1, 8), 1, _fabric_2d(), id="tp8-fabric2d"),
-        pytest.param((2, 4), 0, _fabric_2d(), id="tp2-axis0"),
-        pytest.param((2, 4), 1, _fabric_2d(), id="tp4-axis1"),
+        pytest.param((4, 2), 1, _fabric_2d(), id="tp2-4x2"),
+        pytest.param((2, 4), 1, _fabric_2d(), id="tp4-2x4"),
         pytest.param(
             (8, 4),
             1,
