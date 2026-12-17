@@ -4,6 +4,8 @@
 
 """Host work per EngramInputs call, after tokenizer and table setup and before device upload."""
 
+import os
+
 import pytest
 import torch
 from tokenizers import Tokenizer
@@ -112,5 +114,6 @@ def test_engram_host_performance(capsys):
             f"copy model {model_ms:.3f} ms at {payload / model_ms / 1e6:.2f} GB/s, "
             f"{model_ms / best_ms:.2%} of same-run copy throughput for equal logical bytes"
         )
-        # Collect the runner baseline before enabling the time band. Utilization is diagnostic.
-        gate("Engram host 5120, 4 threads", {"untraced": (samples, best_ms, None, MARGIN["untraced"])})
+        # Blaze run 50065619948, minimum of ten warm calls. Other hosts only report.
+        target_ms = 173.346 if os.environ.get("DSV41_GATE_ENGRAM_CPU") == "1" else None
+        gate("Engram 5120, 4 threads", {"CPU wall": (samples, best_ms, target_ms, MARGIN["untraced"])})
