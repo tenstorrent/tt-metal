@@ -173,23 +173,24 @@ std::vector<float> pair_columns(const std::vector<float>& g, const std::vector<f
     return out;
 }
 
-// HRV: the true physical NoC0 column of each logical column of the planner's die (the mesh's first device), from
-// tt-metal's harvest-aware hop distances: NoC0 runs east on Blackhole's 17-column torus, so the hops from logical (0, 0)
+// HRV: the true physical NoC0 column of each logical column of the mesh's device at `coord`, from tt-metal's
+// harvest-aware hop distances. HRV2 (DESIGN.md 2.50): no plan, price, placement or key reads it; the K5 / K6 / K7 guard
+// (a hang-safety check, per die like the DRAM door tables) checks every die's columns, and it is a diagnostic
+// (WeightLayout::die_phys_x). The rule: NoC0 runs east on Blackhole's 17-column torus, so the hops from logical (0, 0)
 // to (x, 0) are (phys(x) - phys(0)) mod 17. Tensix columns are 1-7 and 10-16 (0 and 9: DRAM, 8: L2CPU / ARC), so the
 // offsets fix phys(0) once every column must be a Tensix column and the columns ascend; when more than one phys(0)
 // fits, the one whose west count equals tt-metal's east DRAM anchor (the logical x of its first east worker). Empty
-// when the API is not available or no single answer exists: the model then infers from the anchor (as before).
-static std::vector<int> probe_phys_x(distributed::MeshDevice* device, uint32_t gx, std::optional<uint32_t> east_anchor) {
+// when the API is not available or no single answer exists.
+static std::vector<int> probe_phys_x(
+    distributed::MeshDevice* device, const distributed::MeshCoordinate& coord, uint32_t gx) {
     namespace ed = tt::tt_metal::experimental::Device;
     std::vector<int> d(gx, 0);
     try {
-        const auto first = distributed::MeshCoordinate::zero_coordinate(device->shape().dims());
         for (uint32_t x = 1; x < gx; ++x) {
-            d[x] = int(ed::get_worker_noc_hop_distance(device, first, CoreCoord{0, 0}, CoreCoord{x, 0}, NOC::NOC_0));
+            d[x] = int(ed::get_worker_noc_hop_distance(device, coord, CoreCoord{0, 0}, CoreCoord{x, 0}, NOC::NOC_0));
         }
     } catch (const std::exception& e) {
-        log_warning(tt::LogOp, "automatmul: no NoC hop distances on this device ({}): the die's physical columns are "
-                    "inferred from the DRAM anchor (planner prices may misplace a harvested die)", e.what());
+        log_debug(tt::LogOp, "automatmul: no NoC hop distances on this device ({}): its columns not probed", e.what());
         return {};
     }
     auto tensix = [](int c) { return (c >= 1 && c <= 7) || (c >= 10 && c <= 16); };
@@ -209,6 +210,16 @@ static std::vector<int> probe_phys_x(distributed::MeshDevice* device, uint32_t g
             fits.push_back(px);
         }
     }
+    std::optional<uint32_t> east_anchor;  // (asked only to break a tie)
+    if (fits.size() > 1) {
+        try {
+            const auto a = device->get_optimal_dram_bank_to_logical_worker_assignment(NOC::NOC_0, coord);
+            if (const auto it = a.find(4); it != a.end()) {
+                east_anchor = uint32_t(it->second.x);
+            }
+        } catch (const std::exception&) {
+        }
+    }
     if (fits.size() > 1 && east_anchor) {
         std::vector<std::vector<int>> keep;
         for (const auto& px : fits) {
@@ -219,8 +230,8 @@ static std::vector<int> probe_phys_x(distributed::MeshDevice* device, uint32_t g
         fits = keep;
     }
     if (fits.size() != 1) {
-        log_warning(tt::LogOp, "automatmul: {} physical column layouts fit this die's NoC hop distances: its columns are "
-                    "inferred from the DRAM anchor (planner prices may misplace a harvested die)", fits.size());
+        log_debug(tt::LogOp, "automatmul: {} physical column layouts fit this die's NoC hop distances: its columns "
+                  "not probed", fits.size());
         return {};
     }
     return fits[0];
@@ -238,21 +249,33 @@ void probe_geometry(distributed::MeshDevice* device, prim::WeightLayout& w) {
             w.co[{x, y}] = {uint32_t(v.x), uint32_t(v.y), uint32_t(v.x), uint32_t(v.y)};
         }
     }
+    // HRV2 (DESIGN.md 2.50): planning does not depend on the die's harvest. The planner prices and places on the column
+    // model (hw::model_columns), the same on every die; the readers' rows are tt-metal's (the die's DRAM view), their
+    // columns fixed: a west bank's (tt-metal anchor x 0) from x 0, an east bank's from hw::model_east_anchor (7), east of
+    // the DRAM column on every die. The dies' own columns are probed for the broadcast guard and as a diagnostic.
     w.readers.clear();
     const auto anchors = device->get_optimal_dram_bank_to_logical_worker_assignment(NOC::NOC_0);
+    const uint32_t east_model = prim::hw::model_east_anchor(g.x);
     for (uint32_t b = 0; b < anchors.size(); ++b) {
         const auto& a = anchors[b];
-        TT_FATAL(a.x + SPB <= g.x, "automatmul: bank {} anchor x={} leaves too few columns east", b, a.x);
+        const uint32_t x0 = a.x == 0 ? 0 : east_model;
+        TT_FATAL(x0 + SPB <= g.x, "automatmul: bank {} reader column x={} leaves too few columns east", b, x0);
         for (uint32_t j = 0; j < SPB; ++j) {
-            w.readers.push_back({uint32_t(a.x + j), uint32_t(a.y), b, j});
+            w.readers.push_back({x0 + j, uint32_t(a.y), b, j});
+        }
+        if (b < w.bank_row.size()) {
+            w.bank_row[b] = int32_t(a.y);
         }
     }
-    // HRV: the die's true physical columns (the east anchor: banks 4-7's reader column, as cost::east_anchor_of)
-    std::optional<uint32_t> east;
-    if (anchors.size() > 4) {
-        east = uint32_t(anchors[4].x);
+    w.phys_x = prim::hw::model_columns(g.x);
+    // every die's true physical columns, distinct, the first device's first (the broadcast guard's and a diagnostic)
+    w.die_phys_x.clear();
+    for (const auto& c : distributed::MeshCoordinateRange(device->shape())) {
+        auto px = probe_phys_x(device, c, g.x);
+        if (!px.empty() && std::find(w.die_phys_x.begin(), w.die_phys_x.end(), px) == w.die_phys_x.end()) {
+            w.die_phys_x.push_back(std::move(px));
+        }
     }
-    w.phys_x = probe_phys_x(device, g.x, east);
 }
 
 std::pair<Tensor, LayoutPtr> prepare_weight(

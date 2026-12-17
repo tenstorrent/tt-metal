@@ -57,8 +57,8 @@ struct Geometry {
     std::map<Core, XY> phys;
     std::map<XY, Core> inv;  // translated NoC0 (x, y) -> logical core
 
-    // phys_x: the die's true physical column of each logical column (WeightLayout::phys_x, probed); empty: inferred
-    // from east_anchor (phys_columns), as offline records without the field are
+    // phys_x: the NoC0 column of each logical column (WeightLayout::phys_x: the column model; a die's for the guard);
+    // empty: inferred from east_anchor (phys_columns), as offline records without the field are
     Geometry(int east_anchor, int gx, int gy, const std::map<Core, std::array<uint32_t, 4>>& co,
              const std::vector<int>& phys_x = {});
     XY ph(const Core& c) const { return phys.at(c); }
@@ -71,6 +71,11 @@ std::vector<int> phys_columns(int east_anchor, int gx, const std::map<Core, std:
 int east_anchor_of(const WeightLayout& w);
 Geometry geometry(const WeightLayout& w);
 const Geometry& geometry_ref(const WeightLayout& w);  // P7: per-thread memo of geometry(w)
+// HRV2 (DESIGN.md 2.50): the geometries the K5 / K6 / K7 broadcast guard checks (amm_guard.hpp: the planner's BANDS
+// filter and every launch check). A broadcast tree's links and hops are physical, so hang safety is checked per die like
+// the DRAM door tables: the column model's geometry (geometry(w), the plan's own) and each probed die's
+// (WeightLayout::die_phys_x) that differs from it. Per-thread memo
+std::shared_ptr<const std::vector<Geometry>> guard_geometries(const WeightLayout& w);
 // ISR: the static request VC of each bank's weight readers for one program (_cost_bands.door_vcs): noc::assign_vcs
 // over the program's (logical reader core, bank) request routes on noc_w. -> bank -> vc
 std::map<uint32_t, uint32_t> door_vcs(const WeightLayout& w, const std::vector<std::pair<Core, uint32_t>>& readers,

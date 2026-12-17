@@ -271,6 +271,20 @@ double in_scale(Dt idt) { return double(dt_tile_bytes(idt, 32)) / 2048.0; }
 
 uint32_t out_tile_bytes(uint32_t th, Dt odt) { return dt_tile_bytes(odt, th); }
 
+std::vector<int> model_columns(uint32_t gx) {  // HRV2: 6 west columns, then 10, 11, ... (amm_hw.hpp)
+    std::vector<int> c;
+    const int west = std::max(6, int(gx) - 7);  // (an unharvested 14-column grid: all 7)
+    for (int x = 1; x <= west && c.size() < gx; ++x) {
+        c.push_back(x);
+    }
+    for (int x = 10; c.size() < gx; ++x) {
+        c.push_back(x);
+    }
+    return c;
+}
+
+uint32_t model_east_anchor(uint32_t gx) { return std::min<uint32_t>(gx, 7); }
+
 std::vector<Core> bbox_cores(const std::vector<Core>& cores) {
     TT_FATAL(!cores.empty(), "automatmul: bbox of no cores");
     uint32_t x0 = UINT32_MAX, y0 = UINT32_MAX, x1 = 0, y1 = 0;
