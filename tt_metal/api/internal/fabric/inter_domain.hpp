@@ -74,8 +74,9 @@ uint32_t get_inter_domain_oversized_drops(const InterDomainPort& port);
 // A failed precondition throws std::runtime_error without modifying the port.
 // Both routers must finish initialization before either host calls. The application supplies the same nonzero
 // connection_id on both ends of the link, fresh for every attempt including retries and relaunches.
-// Before connecting, wait for senders on the port's chip to finish. Packets published after the last drain
-// pass can reach the new peer.
+// Before connecting, wait for all sends on the port's chip to finish. A worker may stay open if it has
+// recovered every credit and cannot publish again until both hosts confirm success. Packets published
+// after the last drain pass can reach the new peer.
 //
 // On timeout, requests ABORT and waits up to 5 s. Without acknowledgment, throws std::runtime_error with the
 // outcome unresolved. After acknowledgment, SERVICE_TRAFFIC means success even after ABORT. In DRAIN, the call

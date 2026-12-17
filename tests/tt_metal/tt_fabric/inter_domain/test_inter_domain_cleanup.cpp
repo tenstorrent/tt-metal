@@ -51,6 +51,8 @@ constexpr uint32_t kSenderBytes = kPacketsPerSender * kPacketSize;
 constexpr uint32_t kHeaderOffset = 0;
 // The sender's progress and hold words, past its packet header.
 constexpr uint32_t kProgressOffset = 1024;
+constexpr uint32_t kCapacityOffset = kProgressOffset + 4;
+constexpr uint32_t kFreeSlotsOffset = kProgressOffset + 8;
 constexpr uint32_t kHoldOffset = kProgressOffset + 16;
 constexpr uint32_t kSrcOffset = 4096;
 constexpr uint32_t kDstOffset = 4096;
@@ -64,12 +66,23 @@ uint32_t pattern(uint32_t domain, uint64_t from, uint32_t batch, uint32_t word) 
     return (domain << 24) ^ (batch << 20) ^ static_cast<uint32_t>(from * 2654435761u) ^ (word * 0x9E3779B9u);
 }
 
+// Address of the region's fused arrival counter before the payloads. Throws if it would precede L1 storage.
+uint32_t counter_addr(const RxInfo& rx, uint32_t region) {
+    constexpr uint32_t stride = 16;
+    if (region >= kDstOffset / stride) {
+        throw std::out_of_range(fmt::format("no space for arrival counter of region {}", region));
+    }
+    return rx.addr - (region + 1) * stride;
+}
+
 // What a run of the sender kernel does beyond Domain::start_senders' defaults.
 struct Requests {
     uint32_t count = 1;         // destinations per sender: regions first_region onward
     uint32_t first_region = 0;  // a region is a kSenderBytes slot per sending chip at the peer's receive address
     bool progress = false;      // each sender counts the packets it published (Domain::published_when_still)
     bool hold = false;          // each sender holds between requests and before its close (Domain::held, release)
+    bool fused = false;         // each packet increments its region's arrival counter
+    bool halve_second_request_packets = false;  // same byte count with twice as many writes
 };
 
 class Domain {
@@ -99,8 +112,15 @@ public:
     }
 
     // Opens this host's mesh and collects its ports and receive addresses. Returns false if the test cannot run on it.
-    bool open() {
-        SetFabricConfig(FabricConfig::FABRIC_2D);
+    bool open(const FabricRouterConfig& router_config) {
+        SetFabricConfig(
+            FabricConfig::FABRIC_2D,
+            FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
+            std::nullopt,
+            FabricTensixConfig::DISABLED,
+            FabricUDMMode::DISABLED,
+            FabricManagerMode::DEFAULT,
+            router_config);
         mesh =
             distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
         const auto& control_plane = MetalContext::instance().get_control_plane();
@@ -248,14 +268,6 @@ public:
         step("done");
     }
 
-    // Both sides step `what`; the failed domain first counts the whole packets of `batch` from the peer in `region`
-    // once they stop arriving (landed_when_still) and sends the count with the step. Returns that count on both sides.
-    uint32_t landed_at_failed(std::string_view what, uint32_t batch, uint32_t region = 0) {
-        const uint32_t n = is_failed() ? landed_when_still(batch, region) : 0;
-        const uint32_t theirs = step(what, n);
-        return is_failed() ? n : theirs;
-    }
-
     // Sends PAUSE or RUN to all named routers and waits up to five seconds for them to reach that state.
     void set_routers(const std::vector<size_t>& cables, RouterCommand command) const {
         FabricCommandInterface routers(MetalContext::instance().get_control_plane());
@@ -293,6 +305,9 @@ public:
     // Enqueues sender work and returns its packet count, including packets that do not land.
     // Wait for the work to finish before enqueueing another batch or closing.
     uint32_t start_senders(size_t cable, uint32_t batch, bool from_exit_chip = false, Requests requests = {}) {
+        if (requests.halve_second_request_packets && (requests.count != 2 || !requests.hold)) {
+            throw std::invalid_argument("halving the packet size requires two requests with a hold between them");
+        }
         const auto& port = ports[cable];
         const uint64_t exit_asic = mine[cable].asic;
         const RxInfo& to = peer_rx.front();
@@ -313,7 +328,7 @@ public:
             }
             std::vector<uint32_t> data(requests.count * kSenderBytes / 4);
             for (uint32_t w = 0; w < data.size(); ++w) {
-                data[w] = pattern(id, asic, batch, w % (kSenderBytes / 4));
+                data[w] = pattern(id, asic, batch, requests.first_region * (kSenderBytes / 4) + w);
             }
             tt::tt_metal::detail::WriteToDeviceL1(dev, kTxCore, base + kSrcOffset, data);
             Program program = CreateProgram();
@@ -324,13 +339,15 @@ public:
                 DataMovementConfig{
                     .processor = DataMovementProcessor::RISCV_0,
                     .noc = NOC::RISCV_0_default,
-                    .defines = {{"FABRIC_2D", "1"}}});
+                    .defines = {
+                        {"FABRIC_2D", "1"},
+                        {"HALVE_SECOND_REQUEST_PACKETS", requests.halve_second_request_packets ? "1" : "0"}}});
             std::vector<uint32_t> args = {
                 base + kSrcOffset,
                 base + kHeaderOffset,
                 kPacketsPerSender,
                 kPacketSize,
-                0,  // not fused
+                static_cast<uint32_t>(requests.fused),
                 on_exit_chip ? 0u : 1u,
                 port.node.chip_id,
                 *port.node.mesh_id,
@@ -347,7 +364,7 @@ public:
                      to.addr + (region * static_cast<uint32_t>(device_of.size()) + slot) * kSenderBytes,
                      to.mesh,
                      to.chip,
-                     0});  // no semaphore
+                     requests.fused ? counter_addr(to, region) : 0u});
             }
             if (on_exit_chip) {
                 append_inter_domain_connection_rt_args(port, program, kTxCore, args);
@@ -358,6 +375,9 @@ public:
             SetRuntimeArgs(program, kernel, kTxCore, args);
             workload.add_program(distributed::MeshCoordinateRange(coord_of.at(asic)), std::move(program));
             started += requests.count * kPacketsPerSender;
+            if (requests.halve_second_request_packets && requests.count > 1) {
+                started += kPacketsPerSender;
+            }
             ++slot;
         }
         distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, false);
@@ -384,23 +404,26 @@ public:
         return got[0];
     }
 
-    // What `probe` returns once it has returned the same for 250 ms. Polls without a deadline.
-    template <typename Probe>
-    static uint32_t when_still(Probe probe) {
-        uint32_t n = probe();
-        for (int still = 0; still < 5;) {
+    // Sample exit-worker progress until it advances past previous and stays fixed for 250 ms.
+    // Throws if progress fails to advance and stabilize within kFinishDeadline.
+    uint32_t published_when_still(size_t cable, uint32_t previous = 0) const {
+        const auto deadline = Clock::now() + kFinishDeadline;
+        uint32_t published = previous;
+        int still = 0;
+        while (Clock::now() < deadline) {
+            const uint32_t count = exit_chip_sender_word(cable, kProgressOffset);
+            if (count == published && count > previous) {
+                if (++still == 5) {
+                    return count;
+                }
+            } else {
+                published = count;
+                still = 0;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            const uint32_t m = probe();
-            still = m == n ? still + 1 : 0;
-            n = m;
         }
-        return n;
-    }
-
-    // Requests::progress: the data packets the run on `cable`'s exit chip has published, once the count has not
-    // changed for 250 ms.
-    uint32_t published_when_still(size_t cable) const {
-        return when_still([&] { return exit_chip_sender_word(cable, kProgressOffset); });
+        throw std::runtime_error(
+            fmt::format("domain {} cable {}: sender progress stuck at {} after {}", id, cable, published, previous));
     }
 
     // Requests::hold: whether the run on `cable`'s exit chip reached its hold `n` (from 1) within kFinishDeadline.
@@ -423,9 +446,18 @@ public:
             dev, kTxCore, dev->allocator()->get_base_allocator_addr(HalMemType::L1) + kHoldOffset + 4, word);
     }
 
+    // Snapshot of the fused increments for all senders into `region` since clear_rx.
+    uint32_t arrivals(uint32_t region) const {
+        const RxInfo& rx = my_rx.front();
+        std::vector<uint32_t> got;
+        tt::tt_metal::detail::ReadFromDeviceL1(device_of.at(rx.asic), kRxCore, counter_addr(rx, region), 4, got);
+        return got.at(0);
+    }
+
     // Whole packets of `batch` from each of the peer's chips in its slot of `region` (Requests).
     uint32_t landed(uint32_t batch, uint32_t region = 0) const {
         const RxInfo& rx = my_rx.front();
+        const uint32_t first_word = region * (kSenderBytes / 4);
         uint32_t n = 0;
         for (size_t slot = 0; slot < peer_rx.size(); ++slot) {
             std::vector<uint32_t> got;
@@ -438,7 +470,7 @@ public:
             for (uint32_t p = 0; p < kPacketsPerSender; ++p) {
                 bool whole = true;
                 for (uint32_t w = p * kPacketSize / 4; w < (p + 1) * kPacketSize / 4; ++w) {
-                    whole = whole && got[w] == pattern(peer, peer_rx[slot].asic, batch, w);
+                    whole = whole && got[w] == pattern(peer, peer_rx[slot].asic, batch, first_word + w);
                 }
                 n += whole;
             }
@@ -446,7 +478,7 @@ public:
         return n;
     }
 
-    // Zeroes `regions` regions (Requests) at the receive address; throws when they do not fit the core's L1.
+    // Zeroes `regions` regions (Requests) and their counters. Throws when they do not fit the core's L1.
     void clear_rx(uint32_t regions = 1) const {
         const RxInfo& rx = my_rx.front();
         IDevice* dev = device_of.at(rx.asic);
@@ -462,12 +494,20 @@ public:
                 rx.addr,
                 available));
         }
-        std::vector<uint32_t> zeros(kSenderBytes / 4 * peer_rx.size() * regions, 0);
-        tt::tt_metal::detail::WriteToDeviceL1(dev, kRxCore, rx.addr, zeros);
+        const uint32_t start = regions == 0 ? rx.addr : counter_addr(rx, regions - 1);
+        std::vector<uint32_t> zeros((rx.addr - start + needed) / 4, 0);
+        tt::tt_metal::detail::WriteToDeviceL1(dev, kRxCore, start, zeros);
     }
 
-    uint32_t landed_when_still(uint32_t batch, uint32_t region = 0) const {
-        return when_still([&] { return landed(batch, region); });
+    // Wait up to kFinishDeadline for the fused writes in a cleared region, then verify complete kPacketSize blocks.
+    void expect_batch(uint32_t batch, uint32_t region, uint32_t expected, uint32_t writes_per_block = 1) const {
+        const uint32_t writes = expected * writes_per_block;
+        const auto deadline = Clock::now() + kFinishDeadline;
+        while (arrivals(region) < writes && Clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_EQ(arrivals(region), writes) << "region " << region;
+        EXPECT_EQ(landed(batch, region), expected) << "region " << region;
     }
 };
 
@@ -501,7 +541,11 @@ protected:
         ASSERT_NE(d.failed, 0u) << "TT_INTER_DOMAIN_FAILED_ID must be 1 or 2, got " << failed;
         ASSERT_EQ(peer_failed, d.failed) << "TT_INTER_DOMAIN_FAILED_ID must agree on both hosts";
 
-        const bool ready = d.open();
+        FabricRouterConfig router_config{};
+        if (std::string_view(test->name()) == "BlockedWorkerWithFragmentedWrites") {
+            router_config.max_packet_payload_size_bytes = d.is_failed() ? kPacketSize / 2 : kPacketSize;
+        }
+        const bool ready = d.open(router_config);
         const bool peer_ready = d.step("domain-ready", ready) != 0;
         if (!ready || !peer_ready) {
             GTEST_SKIP() << "needs one mesh with a trained inter-domain router and receive cores on each rank";
@@ -527,7 +571,6 @@ TEST_F(InterDomainCleanup, CleanupAfterReceiverStall) {
     d.hang(cables);
 
     uint32_t sent = 0;
-    uint32_t drained_before = 0;
     if (!d.is_failed()) {
         sent = d.start_senders(cable, 0);
         const uint32_t peer_slots = d.peer_end(cable)->md.vc2_receiver_channel_slots;
@@ -536,31 +579,23 @@ TEST_F(InterDomainCleanup, CleanupAfterReceiverStall) {
         EXPECT_FALSE(d.finished_within(kSettle)) << "nothing stalled: the peer still consumes";
         const auto before = get_inter_domain_control(d.ports[cable]);
         EXPECT_EQ(before.state, InterDomainState::SERVICE_TRAFFIC);
-        drained_before = before.sender_drained_packets;
         d.disconnect_all(cables, true);
         ASSERT_TRUE(d.finished_within(kFinishDeadline)) << "the forwarded run did not finish with the peer parked";
+        const auto stalled = d.control_when(d.ports[cable], [&](const auto& c) {
+            return c.sender_drained_packets - before.sender_drained_packets >= sent - peer_slots;
+        });
+        ASSERT_TRUE(stalled.has_value()) << "too few drops for the stalled peer's VC2 capacity";
+        EXPECT_LE(stalled->sender_drained_packets - before.sender_drained_packets, sent);
     }
     d.step("forced");
-
-    uint32_t landed = 0;
     if (d.is_failed()) {
         d.set_routers(cables, RouterCommand::RUN);
-        landed = d.landed_when_still(0);
         d.disconnect_all(cables, true);
     }
-    const uint32_t from_failed = d.step("both-drained", landed);
+    d.step("both-drained");
 
     if (!d.is_failed()) {
-        EXPECT_LT(from_failed, sent) << "the stalled run did not drop any packets";
-        ASSERT_LE(from_failed, sent);
         const auto& port = d.ports[cable];
-        const auto accounted = d.control_when(port, [expected = drained_before + sent - from_failed](const auto& c) {
-            return c.sender_drained_packets == expected;
-        });
-        EXPECT_TRUE(accounted.has_value())
-            << "landed " << from_failed << ", dropped "
-            << get_inter_domain_control(port).sender_drained_packets - drained_before << " of " << sent;
-
         const uint32_t before = get_inter_domain_control(port).sender_drained_packets;
         const uint32_t late = d.start_senders(cable, 1);
         ASSERT_TRUE(d.finished_within(kFinishDeadline)) << "forwarded traffic into DRAIN never finished";
@@ -571,58 +606,54 @@ TEST_F(InterDomainCleanup, CleanupAfterReceiverStall) {
     }
     d.step("late-dropped");
 
-    d.clear_rx(2);
-    d.step("cleared");
     d.connect_all(cables, d.protocol.begin_attempt());
     d.step("reconnected");
     if (!d.is_failed()) {
-        sent = d.start_senders(cable, 2, false, {.first_region = 1});
+        sent = d.start_senders(cable, 2, false, {.first_region = 1, .fused = true});
         ASSERT_TRUE(d.finished_within(kFinishDeadline)) << "traffic after the reconnect never finished";
     }
-    d.step("resent");
-    landed = d.landed_at_failed("relanded", 2, 1);
+    const uint32_t fresh = d.step("resent", sent);
     if (d.is_failed()) {
-        for (uint32_t batch = 0; batch < 2; ++batch) {
-            EXPECT_EQ(d.landed(batch, 0), 0u) << "a packet of batch " << batch << " landed after the force";
-        }
-    } else {
-        EXPECT_EQ(landed, sent);
+        d.expect_batch(2, 1, fresh);
+        EXPECT_EQ(d.landed(1), 0u) << "a packet published in DRAIN reached the peer";
     }
     d.done(cables);
 }
 
 // A worker keeps one connection through a graceful disconnect and reconnect. After a force, its next
-// request is dropped and counted in DRAIN and its close is served. A new run lands after both ends reconnect.
+// request is dropped and counted in DRAIN and its close is served.
 TEST_F(InterDomainCleanup, WorkerKeepsItsConnection) {
     constexpr uint32_t kRequests = 3;
     const auto cables = d.connect(kRequests);
     const size_t cable = cables.front();
     const auto& port = d.ports[cable];
     if (!d.is_failed()) {
-        d.start_senders(cable, 0, true, {.count = kRequests, .progress = true, .hold = true});
-        ASSERT_TRUE(d.held(cable, 1)) << "the first request never finished";
+        d.start_senders(cable, 0, true, {.count = kRequests, .progress = true, .hold = true, .fused = true});
+        ASSERT_TRUE(d.held(cable, 1)) << "the first request did not recover all credits";
+    } else {
+        d.expect_batch(0, 0, kPacketsPerSender);
     }
-    d.step("first-sent");
-    uint32_t landed = d.landed_at_failed("first-landed", 0, 0);
+    d.step("first-verified");
+
     d.disconnect_all(cables);
     d.step("disconnected");
     d.connect_all(cables, d.protocol.begin_attempt());
     d.step("reconnected");
     if (!d.is_failed()) {
-        EXPECT_EQ(landed, kPacketsPerSender) << "the request before the disconnect";
         d.release(cable, 1);
-        ASSERT_TRUE(d.held(cable, 2)) << "the request after the reconnect never finished";
+        ASSERT_TRUE(d.held(cable, 2)) << "the second request did not recover all credits";
+    } else {
+        d.expect_batch(0, 1, kPacketsPerSender);
     }
-    d.step("second-sent");
-    landed = d.landed_at_failed("second-landed", 0, 1);
+    d.step("second-verified");
+
     if (!d.is_failed()) {
-        EXPECT_EQ(landed, kPacketsPerSender) << "the request after the reconnect";
         d.disconnect_all(cables, true);
         const auto before = get_inter_domain_control(port);
         EXPECT_EQ(before.state, InterDomainState::DRAIN);
         d.release(cable, kRequests);
         ASSERT_TRUE(d.finished_within(kFinishDeadline)) << "the worker did not close in DRAIN";
-        EXPECT_EQ(d.published_when_still(cable), kRequests * kPacketsPerSender);
+        EXPECT_EQ(d.exit_chip_sender_word(cable, kProgressOffset), kRequests * kPacketsPerSender);
         EXPECT_TRUE(d.control_when(
                          port,
                          [&](const InterDomainRouterControl& c) {
@@ -635,24 +666,92 @@ TEST_F(InterDomainCleanup, WorkerKeepsItsConnection) {
     }
     d.step("forced");
     if (d.is_failed()) {
+        EXPECT_EQ(d.arrivals(2), 0u);
         EXPECT_EQ(d.landed(0, 2), 0u) << "traffic sent in DRAIN was delivered";
         d.disconnect_all(cables, true);
     }
-    d.step("both-drained");
+    d.done();
+}
+
+// The sending rank issues two requests on one open worker connection. With fragmentation the second uses whole
+// peer slots so a stale piece count cannot be overwritten by another split before the first completion.
+void check_blocked_worker(Domain& d, bool fragmented) {
+    const auto cables = d.connect(2);
+    const size_t cable = cables.front();
+    const auto& port = d.ports[cable];
+    if (fragmented) {
+        const auto header = get_tt_fabric_packet_header_size_bytes();
+        const auto payload = d.is_failed() ? kPacketSize / 2 : kPacketSize;
+        ASSERT_EQ(d.mine[cable].md.max_packet_size_bytes, header + payload);
+    }
+    d.hang(cables);
+
+    uint32_t expected_arrivals = 0;
+    if (!d.is_failed()) {
+        const auto before = get_inter_domain_control(port);
+        d.start_senders(
+            cable,
+            0,
+            true,
+            {.count = 2, .progress = true, .hold = true, .fused = true, .halve_second_request_packets = fragmented});
+        const uint32_t published = d.published_when_still(cable);
+        const uint32_t capacity = d.exit_chip_sender_word(cable, kCapacityOffset);
+        ASSERT_GT(capacity, 0u);
+        ASSERT_GE(published, capacity) << "the worker never filled its ring";
+        ASSERT_LT(published, kPacketsPerSender) << "the peer did not stall the first request";
+        ASSERT_EQ(d.exit_chip_sender_word(cable, kFreeSlotsOffset), 0u);
+        ASSERT_FALSE(d.finished_within(std::chrono::seconds(0)));
+        ASSERT_EQ(get_inter_domain_control(port).state, InterDomainState::SERVICE_TRAFFIC);
+
+        d.disconnect_all(cables, true);
+        ASSERT_TRUE(d.held(cable, 1)) << "the first request did not recover all credits";
+        ASSERT_EQ(d.exit_chip_sender_word(cable, kProgressOffset), kPacketsPerSender);
+        const auto after = get_inter_domain_control(port);
+        ASSERT_EQ(after.state, InterDomainState::DRAIN);
+        const uint32_t dropped = after.sender_drained_packets - before.sender_drained_packets;
+        ASSERT_GT(dropped, 0u);
+        ASSERT_LE(dropped, kPacketsPerSender);
+        expected_arrivals = kPacketsPerSender - dropped;
+        if (fragmented) {
+            ASSERT_GT(expected_arrivals, 0u) << "no fragmented write entered the link before reset";
+            const auto peer = d.peer_end(cable);
+            ASSERT_TRUE(peer.has_value());
+            EXPECT_LE(2 * expected_arrivals, peer->md.vc2_receiver_channel_slots);
+        }
+    }
+    const uint32_t peer_arrivals = d.step("held-in-drain", expected_arrivals);
+
+    if (d.is_failed()) {
+        d.set_routers(cables, RouterCommand::RUN);
+        d.expect_batch(0, 0, peer_arrivals);
+        d.disconnect_all(cables, true);
+    }
+    d.step("both-clean");
+
     d.connect_all(cables, d.protocol.begin_attempt());
-    d.step("connected-again");
-    uint32_t sent = 0;
+    d.step("reconnected");
+    const uint32_t writes_per_block = fragmented ? 2 : 1;
     if (!d.is_failed()) {
-        sent = d.start_senders(cable, 1, true, {.first_region = 2});
-        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "a run after the force never finished";
+        d.release(cable, 1);
+        ASSERT_TRUE(d.held(cable, 2)) << "the second request did not recover all credits";
+        EXPECT_EQ(d.exit_chip_sender_word(cable, kProgressOffset), (1 + writes_per_block) * kPacketsPerSender);
+    } else {
+        d.expect_batch(0, 1, kPacketsPerSender, writes_per_block);
+        EXPECT_EQ(d.arrivals(0), peer_arrivals);
+        EXPECT_EQ(d.landed(0, 0), peer_arrivals);
     }
-    d.step("resent");
-    landed = d.landed_at_failed("relanded", 1, 2);
+    d.step("verified");
     if (!d.is_failed()) {
-        EXPECT_EQ(landed, sent) << "the run after the force";
+        d.release(cable, 2);
+        ASSERT_TRUE(d.finished_within(kFinishDeadline)) << "the worker did not close";
     }
+    d.step("closed");
     d.done(cables);
 }
+
+TEST_F(InterDomainCleanup, BlockedWorkerKeepsItsConnection) { check_blocked_worker(d, false); }
+
+TEST_F(InterDomainCleanup, BlockedWorkerWithFragmentedWrites) { check_blocked_worker(d, true); }
 
 }  // namespace
 }  // namespace tt::tt_fabric::inter_domain_cleanup_test

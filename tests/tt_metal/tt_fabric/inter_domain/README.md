@@ -133,10 +133,25 @@ The hosts exchange port and receive metadata, synchronize named steps and compar
 even when a test pauses the fabric routers. Both peers check the attempt, epochs, step number and name.
 A missing peer times out after five minutes per cleanup exchange. The overall job timeout still applies.
 
+For delivery checks, the worker tests wait for the expected fused arrival count and verify the payloads.
+Requests across a reset use separate regions. A pause in incoming traffic alone cannot establish completion.
+
+`BlockedWorkerWithFragmentedWrites` sets both payload limits itself. The smaller limit follows
+`TT_INTER_DOMAIN_FAILED_ID`. Run both directions with one chip or two chips per domain.
+
+```bash
+for failed in 1 2; do
+    TT_INTER_DOMAIN_FAILED_ID=$failed TEST=InterDomainCleanup.BlockedWorkerWithFragmentedWrites \
+        tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0 1
+done
+```
+
 | Case | What it checks |
 | --- | --- |
 | `CleanupAfterReceiverStall` | Forwarded sends finish while the peer routers are paused. The healthy side needs at least two chips. |
-| `WorkerKeepsItsConnection` | A worker held open across a link reset sends again after reconnect. |
+| `BlockedWorkerKeepsItsConnection` | A direct worker exhausts its credits while the peer is paused. On one open connection it recovers all credits in drain, delivers a second request exactly once after reconnect and closes. |
+| `BlockedWorkerWithFragmentedWrites` | With the peer paused, 1,024-byte fused writes split across two 512-byte slots each. Force must unblock the worker in drain. On the same open connection, 128 whole 512-byte writes must land after reconnect and return every credit. |
+| `WorkerKeepsItsConnection` | A worker recovers all credits, stays open across a graceful reset and sends again. After a forced reset the router drops its last request and the worker closes. |
 
 ### Environment
 
@@ -156,7 +171,7 @@ A missing peer times out after five minutes per cleanup exchange. The overall jo
 | `TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES` | unset | `RelayingPlanes`: planes whose inter-domain links are taken down, e.g. `2,3` with 4 links per chip pair. Each end numbers its planes in its own channel order, so the value names the same cable at both ends only where the wiring keeps that order (a Galaxy); a cross-wired P300 QuietBox reverses it. |
 | `TT_INTER_DOMAIN_ROUTING_PLANES_<domain>` | unset | Every case: domain 0 or 1 routes on this many planes (1 to 255); `RelayingPlanes` runs scenarios 3 and 4 with it. |
 | `PAYLOAD_A`, `PAYLOAD_B` | unset | Set `TT_INTER_DOMAIN_PAYLOAD_BYTES_0` and `_1`. |
-| `TT_INTER_DOMAIN_PAYLOAD_BYTES_<domain>` | unset (the fabric's default) | Every case: domain 0 or 1's packet payload in bytes. Each domain sends packets of its own payload; where the peer's are smaller, the cable routers split them. |
+| `TT_INTER_DOMAIN_PAYLOAD_BYTES_<domain>` | unset (the fabric's default) | For the traffic and recovery suites, domain 0 or 1's packet payload in bytes. Each domain sends packets of its own payload; where the peer's are smaller, the cable routers split them. |
 | `FUSED` | `0` | Value of `TT_INTER_DOMAIN_FUSED`. |
 | `TT_INTER_DOMAIN_FUSED` | `0` | Traffic cases and `RelayingPlanes` with `1`: each packet's write is fused with a semaphore increment, and the semaphore must equal the packets sent (with `0`, it must stay 0). |
 | `TT_INTER_DOMAIN_AS_FOUND` | unset | `RelayingPlanes` with `1`: the topology's own mismatches, no knob. |
