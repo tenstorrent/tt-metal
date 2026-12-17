@@ -193,12 +193,12 @@ def sharded_norm_program_config(grid: tuple[int, int], block_h: int, block_w: in
     )
 
 
-def norm_compute_config(device):
+def norm_compute_config(device, fp32_accumulation: bool = True):
     return ttnn.init_device_compute_kernel_config(
         device.arch(),
         math_fidelity=ttnn.MathFidelity.HiFi2,
         math_approx_mode=False,
-        fp32_dest_acc_en=True,
+        fp32_dest_acc_en=fp32_accumulation,
         packer_l1_acc=False,
     )
 

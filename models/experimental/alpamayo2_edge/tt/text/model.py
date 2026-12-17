@@ -19,6 +19,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     decode_norm_kwargs,
     decode_residual_memory_config,
     lm_head_matmul,
+    logit_row_selector_matmul,
     prefill_chunk_rows,
     prefill_chunk_spans,
 )
@@ -169,8 +170,16 @@ class TtLanguageModel(LightweightModule):
             if chunk is not chunks[-1]:
                 ttnn.deallocate(h)
         ttnn.deallocate(x)
+        chunk_rows = h.shape[-2]
+        grid = h.device().compute_with_storage_grid_size()
         last = ttnn.matmul(
-            logit_row_selector, h, memory_config=DECODE_MEMORY_CONFIG, compute_kernel_config=self.compute_config
+            logit_row_selector,
+            h,
+            program_config=logit_row_selector_matmul(chunk_rows).program_config(
+                logit_row_selector.shape[-2], hidden, ttnn.CoreGrid(x=grid.x, y=grid.y)
+            ),
+            memory_config=DECODE_MEMORY_CONFIG,
+            compute_kernel_config=self.compute_config,
         )
         ttnn.deallocate(h)
         last_sharded = ttnn.interleaved_to_sharded(last, self.residual_memory_config)

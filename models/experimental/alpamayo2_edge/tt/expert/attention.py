@@ -12,6 +12,7 @@ from models.experimental.alpamayo2_edge.tt.expert.model_config import (
     EXPERT_MEMORY_CONFIG,
     EXPERT_O_PROJ_MATMUL,
     EXPERT_QKV_MATMUL,
+    expert_residual_memory_config,
     sdpa_expert_program_config,
 )
 from models.experimental.alpamayo2_edge.tt.model_config import Precision, matmul_compute_config, sdpa_compute_config
@@ -50,7 +51,7 @@ class TtExpertAttention(LightweightModule):
 
     def forward(self, x, cos, sin, mask, cache: TtLayerKVCache):
         """``x`` ``[1, 1, n_waypoints, hidden]``; ``cos``, ``sin`` ``[1, 1, n_waypoints, head_dim]``; ``mask``
-        ``[1, 1, n_waypoints, cache rows]`` (``TtExpertInputs``). Does not consume ``x``."""
+        ``[1, 1, query rows per KV head, cache rows]`` (``TtExpertInputs``). Does not consume ``x``."""
         rows = x.shape[-2]
         qkv = ttnn.linear(
             x,
@@ -67,11 +68,12 @@ class TtExpertAttention(LightweightModule):
             memory_config=EXPERT_MEMORY_CONFIG,
         )
         ttnn.deallocate(qkv)
+        # Decode attention reads its queries from DRAM.
         q_rot, k_rot = (
             ttnn.experimental.rotary_embedding_llama(
-                t, cos, sin, self.trans_mat, compute_kernel_config=self.rotary_compute_config
+                t, cos, sin, self.trans_mat, compute_kernel_config=self.rotary_compute_config, memory_config=memory
             )
-            for t in (q, k)
+            for t, memory in ((q, ttnn.DRAM_MEMORY_CONFIG), (k, EXPERT_MEMORY_CONFIG))
         )
         ttnn.deallocate(q)
         ttnn.deallocate(k)
@@ -79,25 +81,30 @@ class TtExpertAttention(LightweightModule):
         cache.fill(k_rot, v, start)
         ttnn.deallocate(k_rot)
         ttnn.deallocate(v)
-        attn = ttnn.transformer.scaled_dot_product_attention(
-            q_rot,
-            cache.keys,
-            cache.values,
+        # Each KV head is one decode user, its query rows the action tokens of the query heads sharing it, which
+        # are consecutive; ``[1, kv_heads, rows, head_dim]`` and ``[kv_heads, 1, rows, head_dim]`` are one layout.
+        group = self.num_heads // self.num_kv_heads
+        heads, cache_rows, head_dim = q_rot.shape[1], cache.keys.shape[2], cache.keys.shape[3]
+        attn = ttnn.transformer.scaled_dot_product_attention_decode(
+            ttnn.reshape(q_rot, (1, self.num_kv_heads, group * rows, head_dim)),
+            ttnn.reshape(cache.keys, (self.num_kv_heads, 1, cache_rows, head_dim)),
+            ttnn.reshape(cache.values, (self.num_kv_heads, 1, cache_rows, head_dim)),
             is_causal=False,
             attn_mask=mask,
             scale=1.0,
-            program_config=sdpa_expert_program_config(self.device, rows),
+            program_config=sdpa_expert_program_config(self.device),
             compute_kernel_config=self.sdpa_compute_config,
             memory_config=EXPERT_MEMORY_CONFIG,
         )
         ttnn.deallocate(q_rot)
+        attn = ttnn.reshape(attn, (1, heads, rows, head_dim))
         concat = ttnn.experimental.nlp_concat_heads(attn, memory_config=EXPERT_MEMORY_CONFIG)
         ttnn.deallocate(attn)
         out = ttnn.linear(
             concat,
             self.o_proj,
             program_config=EXPERT_O_PROJ_MATMUL.program_config(rows, self.o_proj.shape[-1]),
-            memory_config=EXPERT_MEMORY_CONFIG,
+            memory_config=expert_residual_memory_config(rows, self.o_proj.shape[-1]),
             compute_kernel_config=self.matmul_compute_config,
         )
         ttnn.deallocate(concat)

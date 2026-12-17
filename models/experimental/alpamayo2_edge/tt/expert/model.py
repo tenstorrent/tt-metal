@@ -8,7 +8,11 @@ from models.experimental.alpamayo2_edge.common.config import ActionConfig, Alpam
 from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tt.expert.action_in_proj import TtActionInProj
 from models.experimental.alpamayo2_edge.tt.expert.decoder_layer import TtExpertDecoderLayer
-from models.experimental.alpamayo2_edge.tt.expert.model_config import ACTION_DTYPE, EXPERT_MEMORY_CONFIG
+from models.experimental.alpamayo2_edge.tt.expert.model_config import (
+    ACTION_DTYPE,
+    EXPERT_MEMORY_CONFIG,
+    expert_residual_memory_config,
+)
 from models.experimental.alpamayo2_edge.tt.expert.rmsnorm import TtExpertRMSNorm
 from models.experimental.alpamayo2_edge.tt.model_config import Precision, matmul_compute_config
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
@@ -57,7 +61,9 @@ class TtActionExpert(LightweightModule):
     def velocity(self, x, step: int, cos, sin, mask, caches: list[TtLayerKVCache]):
         """The flow's velocity ``[1, 1, n_waypoints, action_dim]`` fp32 at actions ``x`` (fp32) and Euler step
         ``step``; ``cos``, ``sin`` and ``mask`` from ``tt/expert/inputs.py``. Does not consume ``x``."""
-        h = self.action_in_proj(x, step)
+        projected = self.action_in_proj(x, step)
+        h = ttnn.to_memory_config(projected, expert_residual_memory_config(projected.shape[-2], projected.shape[-1]))
+        ttnn.deallocate(projected)
         for layer, cache in zip(self.layers, caches, strict=True):
             h = layer(h, cos, sin, mask, cache)
         normed = self.norm(h)

@@ -4,17 +4,19 @@
     Blackhole (P100)
 
 ## Introduction
-NVIDIA [Alpamayo 2 Edge](https://huggingface.co/nvidia/Alpamayo2-Edge) on one Blackhole P100. From 22 frames of six cameras, a navigation instruction and the ego history, the model writes a short chain-of-causation (CoT) text and predicts 64 waypoints over 6.4 s.
+[Alpamayo 2 Edge](https://huggingface.co/nvidia/Alpamayo2-Edge) on one Blackhole P100. From 22 frames of six cameras, a navigation instruction and the ego history, the model writes a short chain-of-causation (CoT) text and predicts 64 waypoints over 6.4 s.
 
 The whole forward runs on the device as three traces:
 
 | Trace | Runs |
 |---|---|
-| Prefill | SigLIP2 vision tower and projector, the 28-layer Cosmos3 Edge LM over the prompt, the first CoT token |
+| Prefill | SigLIP2 vision tower and projector, the 28-layer Cosmos3 Edge LM over the prompt, the first CoT token; with a CoT draft, the draft's tokens and their check |
 | Decode step | one CoT token through the LM, the next token sampled on the device |
 | Flow | the 28-layer action expert over the LM cache, 5 Euler steps (the checkpoint's config runs 10) |
 
 The host prepares the inputs with the official package, reads each sampled token back to stop at the end of the CoT, and converts the actions to a trajectory.
+
+A stream of prompts runs faster with two options of `run`. `frame_keys` keeps the image tokens of the frames already seen on the device, so the prefill encodes only the new frames. `cot_draft`, such as the previous prompt's CoT, is decoded in the prefill and checked against the tokens the decode steps would draw: the tokens it gets right need no decode step, and the CoT stays the one drawn without a draft.
 
 ## Prerequisites
 
@@ -52,11 +54,15 @@ python models/experimental/alpamayo2_edge/demo/demo.py --inputs inputs.pt --seed
 
 ## Performance
 
-One forward on the synthetic sample (6-token CoT), P100, device time from Tracy, from the first op of a stage to its last:
+One tick of a stream on the synthetic sample, P100, from Tracy: each stage's span from its first kernel to its last. With `frame_keys` the vision tower encodes only the tick's new frames, one per camera; the previous tick's CoT is the `cot_draft`.
 
-| Vision | LM prefill | Decode, per token | Flow | Forward |
-|---|---|---|---|---|
-| 113 ms | 78 ms | 8.9 ms | 101 ms | **346 ms** |
+| Vision | LM prefill, with the draft | Flow | Forward, draft kept |
+|---|---|---|---|
+| 20 ms | 47 ms | 26 ms | **93 ms** |
+
+The forward's 93 ms span includes the gaps between kernels; its kernels alone run 90.6 ms of device time.
+
+When the draft is wrong, the prefill still yields the CoT up to and including its first wrong token, drawn anew; each later CoT token takes one decode step of 6.8 ms.
 
 ## Testing
 
@@ -74,6 +80,9 @@ Without the capture, the tests that need it skip. `ALPAMAYO_NUM_LAYERS=N` builds
 | `pcc/test_token_sampler.py` | device sampling: only tokens the official sampler keeps, seeds, settings, the CoT cap |
 | `pcc/test_expert.py` | expert mask and positions, action in-proj, velocity at each flow step, the 10-step flow |
 | `e2e/test_e2e.py` | the whole model with a forced 128-token CoT; a free-running smoke run |
+| `e2e/test_frame_store.py` | a stream with frame keys against the same prompts encoded whole |
+| `e2e/test_cot_draft.py` | whole, wrong and empty CoT drafts against the same prompt without a draft, sampled and greedy |
+| `perf/test_e2e_perf.py` | wall time of single prompts and of a stream, with and without a draft |
 
 The teacher-forced tests force the same CoT and flow noise through both models, so the outputs differ only by the TT numerics. Gates: PCC ≥ 0.99, CCC ≥ 0.99 on the actions, and a trajectory error below 0.12 m, at `FULL_PRECISION` (`tt/model_config.py`). Where a test's blocks run below it, as they do by default (see Details), the outputs that compound many layers are gated lower on purpose: the vision tower at 0.96; decode logits at 0.90; late decoded K/V rows at 0.93; on random weights, single expert velocity steps at PCC 0.80 and CCC 0.60; the 10-step flow's CCC at 0.97; the end-to-end actions at PCC 0.98 and CCC 0.90; and a trajectory error below 0.5 m. Single vision blocks, the projector, the prompt's K/V and the checkpoint's velocity keep 0.99. The block tests also run on seeded random weights (`-k random`), which can expose numerics problems the trained weights hide.
 
@@ -103,7 +112,7 @@ Full depth, checkpoint weights:
 |---|---|
 | Vision tower + projector (16:9 / 4:3) | 98.17 % / 97.54 % |
 | Decode logits, 128 forced steps, min / mean | 92.83 % / 97.86 % |
-| Actions after the flow | 99.23 % |
+| Actions after the flow | 99.35 % |
 | Trajectory | 34 cm max error at 6.4 s |
 
 At the default low precision TT and the official model pick the same token on 76.6 % of the forced decode steps. With `ALPAMAYO_PRECISION=full` (bf8 weights, a bf16 cache, bf16 vision activations, HiFi2 with fp32 accumulation everywhere), the tower reaches 99.22 % / 99.03 %, the logits 99.74 % / 99.94 %, the actions 99.92 %, the trajectory error 3.45 cm, and the token agreement 96.9 %.
@@ -234,7 +243,7 @@ Alpamayo2Edge(
 
 ## Details
 
-- Entry point: `Alpamayo2EdgeTT.from_pretrained(device)` in `tt/model.py`; `infer(inputs, seed=...)` runs one prompt. Use it as a context manager, so its traces are freed.
+- Entry point: `Alpamayo2EdgeTT.from_pretrained(device)` in `tt/model.py`; `run(inputs, seed=..., frame_keys=..., cot_draft=...)` runs one prompt and `infer(inputs, ...)` returns only its prediction. Use it as a context manager, so its traces are freed.
 - Batch 1, one trajectory per prompt.
 - Precision (`Precision` in `tt/model_config.py`, `LOW_PRECISION` by default): bfloat4_b weights in the decode step, the vocabulary head and the expert layers, bfloat8_b in the prefill, the vision tower and the expert's action projections; a bfloat8_b KV cache; bf8 vision activations, bf16 elsewhere; LoFi matmuls with bf16 accumulation, except the vocabulary head's, the last-token selector's and the action projections', which stay at HiFi2 with fp32 accumulation; norms, SDPA and the rotary embedding at HiFi2. The flow's actions stay fp32. `ALPAMAYO_PRECISION`, read when the model is built, takes a preset (`low` or `full`) and then single knobs: `vision_act`, `kv` (bf16, bf8); `decode_w`, `lm_head_w`, `expert_w` (bf8, bf4); `vision_fid`, `prefill_fid`, `decode_fid`, `expert_fid` (hifi2, lofi); `vision_acc`, `prefill_acc`, `decode_acc`, `expert_acc` (fp32, bf16). For example `ALPAMAYO_PRECISION=decode_w=bf8,kv=bf16` or `ALPAMAYO_PRECISION=full,decode_w=bf4`.
 

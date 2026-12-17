@@ -42,6 +42,13 @@ def as_bias(tensor, device):
     )
 
 
+def as_row_major_norm_weight(tensor, device):
+    """An RMSNorm's ``[hidden]`` weight as ``[1, 1, hidden / 32, 32]`` row-major bf16 in L1. Every core of a norm
+    reads the whole weight; in this layout that is one tile's worth of bytes per 32 columns, not a 32-row tile."""
+    host = ttnn.from_torch(tensor.reshape(1, 1, -1, TILE), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    return ttnn.to_device(host, device, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+
 def as_norm_weight(tensor, device):
     """A norm's ``[hidden]`` weight or bias as one bf16 tile row in DRAM, which the norm kernels
     broadcast over the sequence."""

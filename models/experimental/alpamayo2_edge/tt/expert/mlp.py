@@ -9,6 +9,7 @@ from models.experimental.alpamayo2_edge.tt.expert.model_config import (
     EXPERT_FC1_MATMUL,
     EXPERT_FC2_MATMUL,
     EXPERT_MEMORY_CONFIG,
+    expert_residual_memory_config,
 )
 from models.experimental.alpamayo2_edge.tt.model_config import RELU_SQUARE, Precision
 from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
@@ -42,7 +43,7 @@ class TtExpertMLP(LightweightModule):
             h,
             self.fc2,
             program_config=EXPERT_FC2_MATMUL.program_config(rows, self.fc2.shape[-1]),
-            memory_config=EXPERT_MEMORY_CONFIG,
+            memory_config=expert_residual_memory_config(rows, self.fc2.shape[-1]),
             compute_kernel_config=self.compute_config,
         )
         ttnn.deallocate(h)

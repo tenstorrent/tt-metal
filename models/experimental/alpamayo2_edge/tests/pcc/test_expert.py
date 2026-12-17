@@ -24,7 +24,7 @@ from models.experimental.alpamayo2_edge.tests._util import (
     traced_model,
 )
 from models.experimental.alpamayo2_edge.tt.expert.action_in_proj import TtActionInProj
-from models.experimental.alpamayo2_edge.tt.expert.inputs import TtExpertInputs, expert_cache_start
+from models.experimental.alpamayo2_edge.tt.expert.inputs import MASKED_SCORE, TtExpertInputs, expert_cache_start
 from models.experimental.alpamayo2_edge.tt.expert.model import TtActionExpert
 from models.experimental.alpamayo2_edge.tt.expert.model_config import ACTION_DTYPE
 from models.experimental.alpamayo2_edge.tt.expert.traced_flow import TtTracedFlow
@@ -41,9 +41,12 @@ from models.tt_dit.utils.check import assert_quality
 POISON = 1000.0
 # Lowered on purpose below the standard cases.PCC when the expert runs below FULL_PRECISION. At the default
 # precision, single velocity steps on random weights drop to a PCC of about 0.94 and a CCC of about 0.87, and the
-# 10-step flow's CCC to about 0.979. The checkpoint's velocity and the flow's PCC keep the standard gate.
+# 10-step flow's CCC to about 0.979. The checkpoint's single velocity steps on a one-layer expert drop to a PCC of
+# about 0.986 and a CCC of about 0.978. The flow's PCC keeps the standard gate.
 RANDOM_VELOCITY_PCC = gate(PCC, 0.80, EXPERT_PRECISION)
 RANDOM_VELOCITY_CCC = gate(PCC, 0.60, EXPERT_PRECISION)
+VELOCITY_PCC = gate(PCC, 0.98, EXPERT_PRECISION)
+VELOCITY_CCC = gate(PCC, 0.95, EXPERT_PRECISION)
 FLOW_CCC = gate(PCC, 0.97, EXPERT_PRECISION)
 
 
@@ -68,7 +71,7 @@ def prefix_caches(device, cfg, official) -> tuple[list[TtLayerKVCache], int]:
 def _expert_inputs(device, cfg) -> TtExpertInputs:
     """As the model builds them, over the language model's rotary table."""
     rope = TtDecodeRope(device, cfg.text, MAX_CACHE_LEN)
-    return TtExpertInputs(device, rope, MAX_CACHE_LEN, cfg.action.n_waypoints)
+    return TtExpertInputs(device, rope, MAX_CACHE_LEN, cfg.action.n_waypoints, cfg.expert.heads // cfg.expert.kv_heads)
 
 
 # Weight-independent.
@@ -88,12 +91,14 @@ def test_expert_inputs(device, cfg, sample_inputs, official):
     assert (ttnn.to_torch(positions.rope_position) == prefix_len + rope_delta).all()
 
     cos, sin, mask = (ttnn.to_torch(t)[0, 0].float() for t in _expert_inputs(device, cfg)(positions))
+    # One block of rows per query head sharing a KV head, all alike.
+    assert torch.equal(mask, mask[:n].repeat(cfg.expert.heads // cfg.expert.kv_heads, 1))
     official_visible = official["expert_attention_mask"][0, 0] == 0
-    visible = mask == 0
+    visible = mask[:n] == 0
     assert torch.equal(visible[:, :prefix_len], official_visible[:, :prefix_len])
     assert torch.equal(visible[:, -n:], official_visible[:, prefix_len:])
     assert not visible[:, prefix_len:-n].any()
-    assert (mask[~visible] == torch.finfo(torch.bfloat16).min).all()
+    assert (mask[:n][~visible] == MASKED_SCORE).all()
     golden_cos, golden_sin = mrope_pair_tables(cfg.expert, official["expert_position_ids"][:, 0])
     # Both sides are bf16 rows of the same fp32 tables.
     torch.testing.assert_close(cos, golden_cos.bfloat16().float(), rtol=0, atol=0)
@@ -133,7 +138,9 @@ def test_velocity_every_step(device, cfg, weights, sample_inputs, official, pref
         )
         velocities.append(v)
     # Every step is measured and logged before the first failing one stops the test.
-    pcc_gate, ccc_gate = (PCC, PCC) if weights == "checkpoint" else (RANDOM_VELOCITY_PCC, RANDOM_VELOCITY_CCC)
+    pcc_gate, ccc_gate = (
+        (VELOCITY_PCC, VELOCITY_CCC) if weights == "checkpoint" else (RANDOM_VELOCITY_PCC, RANDOM_VELOCITY_CCC)
+    )
     for golden, v in zip(official["flow_v"], velocities):
         assert v.shape == golden[:1].shape
         assert_quality(golden[:1], v, pcc=pcc_gate, ccc=ccc_gate)

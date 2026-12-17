@@ -23,23 +23,29 @@ def expert_cache_start(cache_len: int, n_waypoints: int) -> int:
     return cache_len - n_waypoints
 
 
+# Exact in bf4, and far enough below any score that its softmax weight is zero.
+MASKED_SCORE = -8192.0
+
+
 class TtExpertInputs:
     """The action tokens' rotary ``cos``, ``sin`` ``[1, 1, n_waypoints, head_dim]`` at
-    ``TtDecodePositions.expert_positions``, and their additive mask ``[1, 1, n_waypoints, cache_len]`` bf16: zero on
-    the cache rows before ``TtDecodePositions.cache_index``, the prompt and its chain of thought, and on their own rows,
-    bf16's lowest value between. Built on device once the anchor is decoded, so the flow's trace reads where the chain
-    of thought ended without the host.
+    ``TtDecodePositions.expert_positions``, and their additive mask ``[1, 1, query_group * n_waypoints, cache_len]``
+    bf4, one row per query row of a KV head's decode user (``TtExpertAttention``): zero on the cache rows before
+    ``TtDecodePositions.cache_index``, the prompt and its chain of thought, and on their own rows, ``MASKED_SCORE``
+    between. Built on device once the anchor is decoded, so the flow's trace reads where the chain of thought ended
+    without the host.
     """
 
-    def __init__(self, device, rope: TtDecodeRope, cache_len: int, n_waypoints: int):
+    def __init__(self, device, rope: TtDecodeRope, cache_len: int, n_waypoints: int, query_group: int):
         # The prefix ends by the action rows and the rope delta is at most 0, so a table of cache_len positions
         # holds every action token's position.
         assert rope.max_position >= cache_len, f"a {rope.max_position}-position table does not cover the cache"
         self.rope = rope
         start = expert_cache_start(cache_len, n_waypoints)
+        rows = query_group * n_waypoints
         # Finite, unlike -inf: the mask multiplies it by zero on the rows it shows.
-        gap_value = torch.zeros(n_waypoints, cache_len)
-        gap_value[:, :start] = torch.finfo(torch.bfloat16).min
+        gap_value = torch.zeros(rows, cache_len)
+        gap_value[:, :start] = MASKED_SCORE
 
         def upload(t):
             return ttnn.from_torch(
@@ -51,7 +57,7 @@ class TtExpertInputs:
             )
 
         # fp32, which holds every cache index exactly.
-        self.columns = upload(torch.arange(cache_len, dtype=torch.float32).expand(n_waypoints, -1))
+        self.columns = upload(torch.arange(cache_len, dtype=torch.float32).expand(rows, -1))
         self.gap_value = upload(gap_value)
 
     def __call__(self, positions: TtDecodePositions) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
@@ -64,6 +70,6 @@ class TtExpertInputs:
         ttnn.deallocate(prefix_len)
         mask_fp32 = ttnn.multiply(past_prefix, self.gap_value)
         ttnn.deallocate(past_prefix)
-        mask = ttnn.typecast(mask_fp32, ttnn.bfloat16)
+        mask = ttnn.typecast(mask_fp32, ttnn.bfloat4_b)
         ttnn.deallocate(mask_fp32)
         return cos, sin, mask
