@@ -80,3 +80,20 @@ Write an own short driver in `tt-project/t2069/`:
 ## Next step
 Write the module, hooks, overrides and `tests/models/minimax_h3/test_c2s_minimax_h3.py`; commit;
 `ttp obligation progress o1132`; driver + job; submit; FIRST note + thread note (b).
+
+## Step 2 design (12:30 PST 12-17, run 8438, no step 2 code yet at this line)
+- Mode `full` = coarse stage as landed in 2e7c94ca15d4, then forwards 3-6 on the full grid in the VSA tile layout
+  (`pipelines/minimax_h3/vsa_geometry.py`, 4x4x4 cube-major tiles, prefix chunks at the front of every shard) with a
+  FIXED host-built block mask on `ttnn.transformer.sparse_ring_sdpa`, kept blocks only (no pooled branch, no top-k,
+  no VSA coarse output, transformer NOT built with vsa_config).
+- Mask rule: video Q tile keeps every prefix tile (text, anchors, voice, target audio) and the video K tiles of all
+  frames within a spatial tile radius; prefix Q tiles keep every real block; pad Q blocks keep nothing; pad K never.
+- Window: the paper (arXiv 2612.10446) floors the window at the token count of the lowest-res latent (here 72x16x28 of
+  72x24x42 = 44%); fixed window = coarse spatial extent centred on the tile, all frames -> tile radius (h 2, w 4),
+  kept video-video pairs about 43.5%. ltx-rt-mac's screen for 8 s needs <= 9.7%: not reachable with the paper's floor.
+  Per-forward formula (sigma .9146/.6748/.3852/.1591 -> spatial G/1.13, G/4.2, G/10.9, G/28.5 before the floor) not done.
+- Pieces: c2s module (mode `full`, mask builder + stats), attention branch `local_routing` + module-level dispatch
+  record, transformer `set_local_routing` + trace-key flag, pipeline hooks (tile grid without vsa_config on the
+  full-grid stage; bind routing instead of VSAPrepass; `_after_step`), Flash per-forward dispatch log.
+- Control rung 79872 (9984 rows/device); tile layout needs >= 76032 video rows + prefix chunks -> a higher rung.
+- Forwards 3-6 video sigmas: 0.9146 -> 0.6748 -> 0.3852 -> 0.1591 -> 0 (packet schedule-contract.json).
