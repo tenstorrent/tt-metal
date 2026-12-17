@@ -52,7 +52,10 @@ void bind_padded_slice(nb::module_& mod) {
                 padded_slice_end: End indices of input tensor. Values along each dim must be < input_tensor_shape[i].
                 padded_slice_step: (Optional[List[int[tensor rank]]) Step size for each dim. Default is None, which works out be 1 for each dimension.
                 memory_config: Memory Config of the output tensor. This must be either height or block sharded.
-                runtime_shape: (bool) For a row-major interleaved input, one program serves every start and input size for slices of the same extent and channel range, and the H and W ends may lie past the input, where the slice reads zeros. Costs host time on every call. Default is False.
+                runtime_shape: (bool) For a row-major interleaved input, use one program for
+                    every start and input size with the same slice extent, and read zeros
+                    where the H and W ends lie past the input. Costs host time per call.
+                    Default is False.
 
             Returns:
                 ttnn.Tensor: the output tensor.
