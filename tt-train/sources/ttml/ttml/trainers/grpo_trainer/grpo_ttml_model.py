@@ -58,7 +58,7 @@ from ttml.modules.lora import LoraConfig, LoraModel, merge_lora_weight
 from .distributed import resolve_batch_layout
 from .peft_export import resolve_lora_target_modules
 
-_SUPPORTED_KINDS = ("llama", "qwen3")
+_SUPPORTED_KINDS = ("llama", "qwen3", "qwen38")
 
 CHECKPOINT_FILE = "checkpoint.pkl"
 
@@ -149,6 +149,8 @@ def setup_ttml_model(
     open_device(model_kind, device_config, num_command_queues)
     if model_kind == "llama":
         tt_model, tokenizer = _build_llama(transformer_config, device_config, model_source, precision)
+    elif model_kind == "qwen38":
+        tt_model, tokenizer = _build_qwen38(transformer_config, device_config, model_source, precision)
     else:
         tt_model, tokenizer = _build_qwen3(transformer_config, device_config, model_source, precision)
 
@@ -269,6 +271,55 @@ def _load_qwen3_weights(tt_model: Any, model_source: str, qwen_config: Any, tie:
     load_weights_from_hf(tt_model, hf_state_dict, qwen_config, tie_word_embeddings=tie, sharded=sharded)
 
 
+def _build_qwen38(
+    tf_config: Any, device_config: DeviceConfig, model_source: str, precision: Optional[dict]
+) -> Tuple[Any, Any]:
+    """Build a Qwen3.8 hybrid Gated DeltaNet / Gated Attention model for GRPO."""
+    from pathlib import Path
+    from transformers import AutoTokenizer
+    from ttml.models.qwen38 import Qwen38Config, Qwen38Transformer
+    from ttml.models.qwen38.loading import load_from_safetensors as load_qwen38_from_safetensors
+
+    tokenizer = AutoTokenizer.from_pretrained(model_source, trust_remote_code=True)
+
+    explicit_cfg = getattr(tf_config, "qwen38_config", None)
+    if explicit_cfg is not None:
+        qwen38_cfg = explicit_cfg
+    else:
+        hf_path = Path(model_source if os.path.isdir(model_source) else _download_hf_repo(model_source))
+        qwen38_cfg = Qwen38Config.from_hf_json(hf_path / "config.json")
+
+    if getattr(tf_config, "recompute_layers", None) is not None:
+        qwen38_cfg.recompute_layers = bool(tf_config.recompute_layers)
+    if getattr(tf_config, "recompute_deltanet", None) is not None:
+        qwen38_cfg.recompute_deltanet = bool(tf_config.recompute_deltanet)
+    if getattr(tf_config, "delta_rule_impl", None) is not None:
+        qwen38_cfg.delta_rule_impl = str(tf_config.delta_rule_impl)
+    if getattr(tf_config, "conv_impl", None) is not None:
+        qwen38_cfg.conv_impl = str(tf_config.conv_impl)
+    if getattr(tf_config, "sequence_parallel", None) is not None:
+        qwen38_cfg.sequence_parallel = bool(tf_config.sequence_parallel)
+    qwen38_cfg.use_tp = bool(getattr(device_config, "enable_tp", False))
+
+    logging.info(
+        "Building ttml Qwen3.8 hybrid model (layers=%d, hidden=%d, delta_rule=%s, recompute_layers=%s)",
+        qwen38_cfg.num_hidden_layers,
+        qwen38_cfg.hidden_size,
+        qwen38_cfg.delta_rule_impl,
+        qwen38_cfg.recompute_layers,
+    )
+    tt_model = Qwen38Transformer(qwen38_cfg)
+    apply_precision(tt_model, precision)
+
+    load_weights = bool(getattr(tf_config, "load_pretrained_weights", True))
+    if load_weights:
+        hf_dir = Path(model_source if os.path.isdir(model_source) else _download_hf_repo(model_source))
+        if list(hf_dir.glob("*.safetensors")):
+            stats = load_qwen38_from_safetensors(tt_model, hf_dir, qwen38_cfg)
+            logging.info("Loaded %d Qwen3.8 tensors from %s", stats.get("loaded", 0), hf_dir)
+    return tt_model, tokenizer
+
+
 def _fully_shard(tt_model: Any, replicate: list[str]) -> None:
     """Wrap each block, then the root, with FSDP; params matching ``replicate`` are not sharded."""
     for block in tt_model.blocks:
@@ -306,9 +357,44 @@ def weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
     base = model.model if isinstance(model, LoraModel) else model
     if isinstance(base, Qwen3):
         return _qwen3_weights_ref_hf_dict(base)
+    if type(base).__name__ == "Qwen38Transformer":
+        return _qwen38_weights_ref_hf_dict(base)
     if isinstance(base, Llama):
         return _llama_weights_ref_hf_dict(base)
-    raise TypeError(f"weights_ref_hf_dict supports ttml Llama and Qwen3 models, got {type(model).__name__}")
+    raise TypeError(f"weights_ref_hf_dict supports ttml Llama, Qwen3, and Qwen38 models, got {type(model).__name__}")
+
+
+def _qwen38_weights_ref_hf_dict(model: Any) -> dict[str, ttnn.Tensor]:
+    """Export Qwen3.8 hybrid weights (merging any active LoRA adapters on device without mutating base W)."""
+    out: dict[str, ttnn.Tensor] = {
+        "model.embed_tokens.weight": model.embed_tokens.weight.tensor.get_value(),
+        "model.norm.weight": model.norm.weight.tensor.get_value(),
+        "lm_head.weight": model.lm_head.weight.tensor.get_value(),
+    }
+    for i, layer in enumerate(model.layers):
+        p = f"model.layers.{i}"
+        out[f"{p}.input_layernorm.weight"] = layer.input_layernorm.weight.tensor.get_value()
+        out[f"{p}.post_attention_layernorm.weight"] = layer.post_attention_layernorm.weight.tensor.get_value()
+        if layer.is_full_attention:
+            attn = layer.self_attn
+            for leaf in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                mod = getattr(attn, leaf)
+                out[f"{p}.self_attn.{leaf}.weight"] = _effective_layer_weight(mod, mod.weight.tensor.get_value())
+            out[f"{p}.self_attn.q_norm.weight"] = attn.q_norm.weight.tensor.get_value()
+            out[f"{p}.self_attn.k_norm.weight"] = attn.k_norm.weight.tensor.get_value()
+        else:
+            gdn = layer.linear_attn
+            for leaf in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"):
+                mod = getattr(gdn, leaf)
+                out[f"{p}.linear_attn.{leaf}.weight"] = _effective_layer_weight(mod, mod.weight.tensor.get_value())
+            out[f"{p}.linear_attn.A_log"] = gdn.A_log.tensor.get_value()
+            out[f"{p}.linear_attn.dt_bias"] = gdn.dt_bias.tensor.get_value()
+            out[f"{p}.linear_attn.norm.weight"] = gdn.norm_weight.tensor.get_value()
+        mlp = layer.mlp
+        for leaf in ("gate_proj", "up_proj", "down_proj"):
+            mod = getattr(mlp, leaf)
+            out[f"{p}.mlp.{leaf}.weight"] = _effective_layer_weight(mod, mod.weight.tensor.get_value())
+    return out
 
 
 def push_weights(client: Any, model: Any, version: int) -> float:
