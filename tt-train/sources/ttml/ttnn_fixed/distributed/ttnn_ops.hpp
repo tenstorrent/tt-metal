@@ -25,15 +25,34 @@ ttnn::Tensor all_gather_matmul(
     int32_t dim = -2,
     bool transpose_b = true);
 
-// Whether reduce_scatter(input^T @ weight) along the product's rows can run as one fused op on cluster_axis: the axis
-// has to be a ring, or hold 2 devices, and the product [M, N] has to split into whole tiles per device.
-bool supports_matmul_reduce_scatter(uint32_t M, uint32_t N, const std::optional<uint32_t> cluster_axis = std::nullopt);
+// Whether reduce_scatter of a matmul's product [M, N] along its rows can run as one fused op on cluster_axis: the axis
+// has to be a ring, or hold 2 devices, and the product has to split into whole tiles per device. When rows_are_sharded
+// is true, M is already one device's stripe of rows rather than the whole product.
+bool supports_matmul_reduce_scatter(
+    uint32_t M, uint32_t N, const std::optional<uint32_t> cluster_axis = std::nullopt, bool rows_are_sharded = false);
 
-// input^T @ weight for input [1, 1, K, M] and weight [1, 1, K, N], summed over the devices of cluster_axis, with every
-// device keeping its slice of the rows M: reduce_scatter of the whole product along its rows, done while the matmul
-// runs.
+// The product of input and weight, summed over the devices of cluster_axis, with every device keeping its slice of
+// the product's rows M: reduce_scatter of the whole product along its rows, done while the matmul runs. input is
+// stored [1, 1, K, M] (transpose_a) or [1, 1, M, K], weight [1, 1, K, N] or, with transpose_b, [1, 1, N, K]. Dims
+// of input before its last two are batch entries of the product: every device keeps its slice of each one's rows.
 ttnn::Tensor matmul_reduce_scatter(
-    const ttnn::Tensor& input, const ttnn::Tensor& weight, const std::optional<uint32_t> cluster_axis = std::nullopt);
+    const ttnn::Tensor& input,
+    const ttnn::Tensor& weight,
+    const std::optional<uint32_t> cluster_axis = std::nullopt,
+    bool transpose_a = true,
+    bool transpose_b = false);
+
+// gathered @ weight^T, or with transpose_b false gathered @ weight, where every device holds its stripe of
+// `gathered`'s rows, [1, 1, M / n, K], and `weight` is whole on every device. The rows are gathered over fabric while
+// the matmul runs, so no whole copy of `gathered` is built first. The result is [1, 1, M, N] on every device.
+// With `keep_gathered`, the op also returns the gathered tensor, [1, 1, M, K], in its gather buffer. With
+// batch entries, [batch, 1, M / n, K], every one of them is gathered: the result and the buffer keep the batch dims.
+std::pair<ttnn::Tensor, std::optional<ttnn::Tensor>> all_gather_rows_matmul(
+    const ttnn::Tensor& gathered,
+    const ttnn::Tensor& weight,
+    const std::optional<uint32_t> cluster_axis = std::nullopt,
+    bool transpose_b = true,
+    bool keep_gathered = false);
 
 // Local, communication-free per-device shard extraction along `dim` on `cluster_axis`.
 // Each device slices out its own `size(dim) / axis_size` partition based on its mesh
