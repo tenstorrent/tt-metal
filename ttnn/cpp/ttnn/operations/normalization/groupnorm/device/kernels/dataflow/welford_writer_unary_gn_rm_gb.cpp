@@ -51,7 +51,6 @@ void kernel_main() {
 
     constexpr uint32_t num_cols_tile_gamma_beta = get_named_compile_time_arg_val("num_cols_tile_gamma_beta");
 
-    constexpr uint32_t per_core_M = get_named_compile_time_arg_val("per_core_M");
     constexpr uint32_t per_core_N = get_named_compile_time_arg_val("per_core_N");
     constexpr uint32_t per_core_N_bytes = get_named_compile_time_arg_val("per_core_N_bytes");
     constexpr uint32_t per_core_N_bytes_with_stride = get_named_compile_time_arg_val("per_core_N_bytes_with_stride");
@@ -75,9 +74,10 @@ void kernel_main() {
     constexpr uint32_t num_tiles_per_batch = get_named_compile_time_arg_val("num_tiles_per_batch");
     constexpr uint32_t num_out_blocks = get_named_compile_time_arg_val("num_out_blocks");
     constexpr uint32_t block_h = get_named_compile_time_arg_val("block_h");
+    constexpr uint32_t per_core_M = get_named_compile_time_arg_val("per_core_M");
+    constexpr uint32_t block_hw = get_named_compile_time_arg_val("block_hw");
 #endif
     constexpr uint32_t block_w = get_named_compile_time_arg_val("block_w");
-    constexpr uint32_t block_hw = get_named_compile_time_arg_val("block_hw");
 
     constexpr bool use_welford = get_named_compile_time_arg_val("groupnorm_mode") > 0;
 

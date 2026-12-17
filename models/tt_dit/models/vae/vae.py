@@ -48,9 +48,9 @@ class VaeContext:
     local_query_attention: bool = False
     group_norm_max_block_rows: int | None = None
     # Layout conversions of interleaved bfloat16 and float32 activations,
-    # row-major upsamples, the convs' halo exchange and the conv3d convs use one program for every
-    # image size (`runtime_rows=True` of `ttnn.to_layout`, `runtime_shape=True` of `ttnn.upsample`,
-    # `ttnn.experimental.neighbor_pad_async` and `ttnn.experimental.conv3d`), at more host time per call.
+    # row-major upsamples and the convs' halo exchange use one program for every
+    # image size (`runtime_rows=True` of `ttnn.to_layout`, `runtime_shape=True` of `ttnn.upsample` and
+    # `ttnn.experimental.neighbor_pad_async`), at more host time per call.
     # Sharded and other activations keep a program per size.
     runtime_shape: bool = False
 
@@ -208,12 +208,6 @@ def _get_neighbor_pad_num_links(ccl_manager: CCLManager, input_tensor: ttnn.Tens
     return min(upper_dims, ccl_manager.num_links)
 
 
-# The rows per chip the VAE's local RMS norm takes with runtime_shape. Without a cluster axis the norm sizes
-# only its worker count by the capacity, and that is the whole grid at any capacity past it, so the capacity
-# is just a bound on the rows, far past any image.
-_RMS_NORM_ROW_CAPACITY = 1 << 24
-
-
 class VaeRmsNorm(Module):
     def __init__(self, num_channels: int, *, eps: float, ctx: VaeContext, activation_fn: str | None = None) -> None:
         super().__init__()
@@ -252,9 +246,6 @@ class VaeRmsNorm(Module):
         self._ccl_manager = ctx.ccl_manager
         self._device = ctx.device
         self._tp_axis_size = tp_axis_size
-        # The local norm keys its program by the row width only, so with runtime_shape one program serves
-        # every image size.
-        self._row_capacity = _RMS_NORM_ROW_CAPACITY if ctx.runtime_shape and tp_axis_size == 1 else None
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if "gamma" in state:
@@ -267,11 +258,7 @@ class VaeRmsNorm(Module):
         if not self._use_rms_workaround:
             # Both norms take the 4D tensor as is. Flattening it would be a costly tiled reshape
             # whenever w is not a multiple of the tile size.
-            if self._row_capacity is not None:
-                x = self.inner.forward(x, folded_row_capacity=self._row_capacity)
-            else:
-                x = self.inner.forward(x)
-            return _apply_activation_fn(x, self.activation_fn)
+            return _apply_activation_fn(self.inner.forward(x), self.activation_fn)
 
         norm = ttnn.mean(ttnn.pow(x, 2), dim=-1, keepdim=True)
 
@@ -392,7 +379,6 @@ class _VaeConv2dConv3d(Module):
             padding_mode="zeros",
             dtype=ttnn.bfloat16,
             compute_kernel_config=self.compute_kernel_config,
-            runtime_shape=self._ctx.runtime_shape,
         )
 
         # [N, 1, H_out, W_out, C_out] → [N, H_out, W_out, C_out]
@@ -1040,8 +1026,7 @@ class _VaeSpatialGroupNorm(Module):
             eps=eps,
             mesh_axis=ctx.tp_axis,
             mesh_device=ctx.device,
-            cluster_axis=cluster_axis,
-            second_cluster_axis=ctx.w_mesh_axis if h_sp and w_sp else None,
+            cluster_axes=[cluster_axis, ctx.w_mesh_axis] if h_sp and w_sp else [cluster_axis],
             ccl_manager=ctx.ccl_manager,
             activation_fn=activation_fn,
         )

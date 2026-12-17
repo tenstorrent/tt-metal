@@ -21,7 +21,7 @@ ttnn::Tensor dit_fused_distributed_groupnorm_wrapper(
     const ttnn::Tensor& input_tensor,
     int num_groups,
     float epsilon,
-    uint32_t cluster_axis,
+    const std::vector<uint32_t>& cluster_axes,
     const MeshDevice& mesh_device,
     const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
     ttnn::ccl::Topology topology,
@@ -33,7 +33,6 @@ ttnn::Tensor dit_fused_distributed_groupnorm_wrapper(
     const std::optional<ttnn::Tensor>& persistent_output_buffer,
     std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
     const std::optional<std::string>& activation,
-    std::optional<uint32_t> second_cluster_axis,
     float padded_to_real_ratio) {
     std::optional<ttnn::operations::unary::UnaryWithParam> act_param = std::nullopt;
     if (activation.has_value()) {
@@ -43,7 +42,7 @@ ttnn::Tensor dit_fused_distributed_groupnorm_wrapper(
         input_tensor,
         num_groups,
         epsilon,
-        cluster_axis,
+        cluster_axes,
         mesh_device,
         multi_device_global_semaphore,
         topology,
@@ -55,7 +54,6 @@ ttnn::Tensor dit_fused_distributed_groupnorm_wrapper(
         persistent_output_buffer,
         subdevice_id,
         act_param,
-        second_cluster_axis,
         padded_to_real_ratio);
 }
 
@@ -66,10 +64,14 @@ void bind_dit_fused_distributed_groupnorm(nb::module_& mod) {
             Fused distributed GroupNorm for spatially sharded activations.
 
             Same contract as ``ttnn.group_norm`` (Welford, DRAM-packed RM γ/β +
-            ``input_mask``), plus fabric all-gather of per-group stats on
-            ``cluster_axis`` (PRE → AG → POST). When mesh width on that axis is
-            1, runs local PRE+POST with no fabric. The all-gather always uses a
-            single fabric link.
+            ``input_mask``), plus fabric all-gathers of per-group stats
+            (PRE → AG → POST), one per entry of ``cluster_axes`` and in that
+            order. Each merges the stats gathered so far over its axis, so
+            input sharded on both mesh axes passes both. Axes of width 1 are
+            skipped; with none left, PRE+POST run locally with no fabric.
+            ``multi_device_global_semaphore`` holds one semaphore per gather,
+            and the stats buffer must be created with the same
+            ``cluster_axes``. Each all-gather uses a single fabric link.
 
             ``activation`` optionally fuses a unary activation (e.g. ``"silu"``)
             into the output stage, equivalent to
@@ -77,12 +79,6 @@ void bind_dit_fused_distributed_groupnorm(nb::module_& mod) {
             without the extra full-tensor DRAM read/write. The activation
             consumes the fp32 DEST value (after gamma/beta), so it is applied
             before the output is rounded to the output dtype.
-
-            ``second_cluster_axis`` is for input sharded on both mesh axes. The
-            stats merged over ``cluster_axis`` are then exchanged and merged
-            over this axis too. It needs two semaphores in
-            ``multi_device_global_semaphore`` and a stats buffer created with
-            the same ``second_cluster_axis``.
 
             ``padded_to_real_ratio`` is for input whose spatial extent the
             caller padded with zeros, such as an image extended to split evenly
@@ -95,7 +91,7 @@ void bind_dit_fused_distributed_groupnorm(nb::module_& mod) {
         nb::kw_only(),
         nb::arg("num_groups"),
         nb::arg("epsilon") = 1e-5,
-        nb::arg("cluster_axis"),
+        nb::arg("cluster_axes"),
         nb::arg("mesh_device"),
         nb::arg("multi_device_global_semaphore"),
         nb::arg("topology") = ttnn::ccl::Topology::Ring,
@@ -107,27 +103,23 @@ void bind_dit_fused_distributed_groupnorm(nb::module_& mod) {
         nb::arg("persistent_output_buffer") = nb::none(),
         nb::arg("subdevice_id") = nb::none(),
         nb::arg("activation") = nb::none(),
-        nb::arg("second_cluster_axis") = nb::none(),
         nb::arg("padded_to_real_ratio") = 1.0f);
 
     ttnn::bind_function<"dit_fused_distributed_groupnorm_create_stats_buffer", "ttnn.experimental.">(
         mod,
         R"doc(
             Allocate the persistent DRAM stats scratch buffer for
-            `dit_fused_distributed_groupnorm`'s all-gather path (cluster width > 1).
+            `dit_fused_distributed_groupnorm`'s all-gathers over ``cluster_axes``.
 
-            Returns None when cluster width is 1 (no AG); a ``second_cluster_axis``
-            wider than 1 then fails, so pass the wide axis as ``cluster_axis``.
-            The caller must hold the
+            Returns None when every axis has width 1 (no AG). The caller must hold the
             tensor across launches and pass it via `persistent_output_buffer`.
             Always sized for a single fabric link.
         )doc",
         &ttnn::experimental::dit_fused_distributed_groupnorm_create_stats_buffer,
         nb::arg("input_tensor"),
         nb::arg("num_groups"),
-        nb::arg("cluster_axis"),
-        nb::arg("mesh_device"),
-        nb::arg("second_cluster_axis") = nb::none());
+        nb::arg("cluster_axes"),
+        nb::arg("mesh_device"));
 }
 
 }  // namespace ttnn::operations::experimental::ccl

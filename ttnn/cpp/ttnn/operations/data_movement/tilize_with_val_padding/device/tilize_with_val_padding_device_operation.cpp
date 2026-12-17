@@ -103,27 +103,6 @@ TilizeWithValPaddingDeviceOperation::program_factory_t TilizeWithValPaddingDevic
 }
 
 // The block factory sizes its buffers from the free L1, so its split is part of the key.
-namespace {
-
-// Keys the input by its row width, leaving out an alignment that pads no dim but the last (see
-// tilize_with_val_padding_input_alignment_is_free).
-ttsl::hash::hash_t input_row_width_hash(const Tensor& input_tensor) {
-    if (!tilize_with_val_padding_input_alignment_is_free(input_tensor)) {
-        return ttnn::operations::common::hash_spec_row_width(input_tensor);
-    }
-    const auto& spec = input_tensor.tensor_spec();
-    const auto& layout = spec.tensor_layout();
-    return ttsl::hash::hash_objects_with_default_seed(
-        layout.get_data_type(),
-        layout.get_page_config(),
-        layout.get_memory_config(),
-        spec.logical_shape().rank(),
-        spec.logical_shape()[-1],
-        spec.padded_shape()[-1]);
-}
-
-}  // namespace
-
 ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
     const operation_attributes_t& operation_attributes, const tensor_args_t& input_tensor) {
     const auto full_hash = [&] {
@@ -156,7 +135,7 @@ ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
         operation_attributes.enough_space_height,
         operation_attributes.sub_core_grids,
         operation_attributes.runtime_rows,
-        input_row_width_hash(input_tensor));
+        ttnn::operations::common::hash_spec_row_width(input_tensor));
 }
 
 void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
