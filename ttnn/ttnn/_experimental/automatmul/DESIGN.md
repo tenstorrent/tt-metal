@@ -10605,9 +10605,9 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   gating door (N14-2); the closed form adds max over links of E[1 / share] (<= E[max]) and the competitors at their
   channel share. The held slots (DOOR_RD per door, each held until its response's tail leaves) are priced by neither.
   Next data: per-door stamps of the coupled doors on C++-priced configurations (none on record).
-- **PLN-3: trb_m32's in-place 1D (the il TRB8 read) rises in AICLK cycles from 0.9 to 0.8 GHz (+7.4 %, open).** Found
-  by PLN's monotonicity scan (§2.50); not door_kresp. A lower clock cannot slow a schedule in cycles (links per cycle
-  fixed, channels faster): a term of the il price is not in cycles where it should be, or a clock-dependent branch.
+- **PLN-3: trb_m32's in-place 1D rose in AICLK cycles from 0.9 to 0.8 GHz (+7.4 %).** CLOSED (PLN2, §2.51): il_starve's
+  queue capacity at the served rate and its feasibility bound over a 25 MHz grid; with it door_kresp's factor between
+  its grid points (the same saw at every half step). 0 rises over 105 1D cases x 23 clocks.
 - **PLN-4: the tile-read trb at ibw < 8 (open; FIT-2, §2.46).** trb_n2k_m32 with the stock reader (1D_ILNOC1=0, no
   TRB8): each K block of 4 rows reads banks 0-3 or 4-7 only, alternating. Priced (ILCF2, the busiest bank's reads over
   the whole read): QB2 pcn 14 ibw 4 1x2 41.11 us, Galaxy pcn 3 ibw 4 40.40; measured 50.70 / 55.13 (288011, BLK).
@@ -10621,9 +10621,8 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   the device runs near / amm 0.5-1.8 % faster (§2.50, 289411 / 289412). The sub-device rectangle concentrates the doors'
   responses (NAT-4's converging links) in a way the stationary pair model with competitors at their channel share
   over-weights. Next: per-door stamps on the sub-device (HRV2's sub-device run 289344 has the cells).
-- **PLN-2: the fused bias read itself is unpriced in 2D / 1D / GATHER (open).** The in1 sender reads its pcn bias tiles
-  after the K loop and holds its RISC on their barrier before the multicast (2D), the slice core its own (1D); assumed
-  hidden behind the last block's compute. PLN prices only the split's increment under the fabric bit (§2.50).
+- **PLN-2: the fused bias read itself was unpriced in 2D / 1D / GATHER.** CLOSED (PLN2, §2.51): priced from its data
+  movement in all three; hidden behind the last block on every suite cell (no price moves).
 - **PF-1: 2D fp32 ibw 4, the absolute time and the prefetch loss (open; not release-blocking: the pick side is
   unaffected).** ctl_dn_fp32_ibw4 (M 1024 as two Mt 16 chunks, K 4096, N 2048, fp32 in, bf8 HiFi2, pcm 2 pcn 6 sub
   1x2): the model prices today's kernel at 184.9 us, measured 140.1 (-24 %; the ibw 8 cases are within 2 %), and

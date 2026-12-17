@@ -2756,8 +2756,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const IlLoad& ld = il_load(*cfg.geo, Nt, pcn, w_tb, Kt, xnoc1, im);
         const int64_t rd_b = im.q ? im.q * w_tb : w_tb;              // bytes per read
         const int64_t rq_blk = im.q ? 8 * ld.ncmax : ibw * ld.ncmax;  // the widest reader's reads per block
-        // the door channel's time per read: rd_b bytes at CH_GBPS (fixed in ns: CH_GBPS / f B per cycle)
-        const double door_cyc = double(rd_b) / (noc::CH_GBPS / f);
+        // (the door channel's time per read: rd_b bytes at CH_GBPS / g B per cycle, in rb_at / stv_at below)
         const double FLc = double(rd_b / 64 + 1);  // flits per response packet (64 B flits + the header)
         const double nbmax = *std::max_element(ld.bank.begin(), ld.bank.end());
         // R: three hard bounds on the read, maxed: the busiest response link's packets x FL cycles each; the busiest
