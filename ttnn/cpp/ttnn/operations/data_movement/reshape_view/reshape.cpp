@@ -754,7 +754,11 @@ ttnn::Tensor reshape_dispatch(
     // for bfloat4_b) where a view would have read the wrong tiles, and its intermediates take the input's memory
     // config, so an L1 input briefly needs about twice its size in L1. A caller asking for a non-default output
     // padding manages the padding itself, so its request is left as it was.
-    if (layout == ttnn::TILE_LAYOUT && !tensor.is_sharded() && !same_logical_and_padded) {
+    // The rebuild's untilize and tilize take 32x32 tiles only, so a tensor of smaller tiles keeps the view.
+    const auto& input_tile = tensor.tensor_spec().tile();
+    const bool default_tile =
+        input_tile.get_height() == tt::constants::TILE_HEIGHT && input_tile.get_width() == tt::constants::TILE_WIDTH;
+    if (layout == ttnn::TILE_LAYOUT && default_tile && !tensor.is_sharded() && !same_logical_and_padded) {
         // The padded shape a tensor of this layout gets by default. TensorLayout lays out ranks 0 and 1 as one
         // 2D tile row, which compute_padded_shape does not model.
         const auto default_tile_padded_shape = [&](const ttnn::Shape& shape) {
