@@ -9712,7 +9712,36 @@ fresh threads in reverse and interleaved order; every pick and candidate price c
   refusals; batched 192 clean both.
 - Planning (332 release runs, one thread, cold, merged base): median 5.8 -> 5.8 ms, p90 15.0 -> 14.4, max 82.3 -> 66.2 ms.
 
-**Device check.** DEVICE_RESULTS
+**Device check (exabox 289411 QB2 qb2-120-p03t06 dies 0-3, 289412 Galaxy bh-glx-110-a09u20 die 1 (0x3ffb); tree
+pln_98cd43efd11 = this branch on 1719f25f096, fresh clone, gated build, -Werror; template v2 (FAB's fab_ibw15w.sbatch),
+reset first, every reset rc 0, host reset on exit rc 0; scripts `scratchpad/pln/job`, outputs `scratchpad/pln/job/
+out_289411`, `out_289412`, table by `job/ab.py`).** Tests: test_automatmul_plan_determinism 1 passed (QB2, Galaxy),
+test_automatmul_door_clock 6 passed (QB2, Galaxy), test_automatmul_1d 82 passed, test_automatmul_io 610 passed / 2
+skipped (QB2 d0). No kernel changed: no race run. Picks ABBA (cmp4r, prep weights, sustained us a / b; new = the PLN
+planner's pick on that die, old = the pick before PLN forced by one AMM_1D_* switch, tt = tt-metal's screened best):
+
+| die | cell | new | old | tt | new / old | new / tt |
+|---|---|---|---|---|---|---|
+| QB2 d0 | il_q27_inproj_m128 | 1D 2/16 1x2 tt near: 57.02 / 57.01 | amm near: 59.87 / 59.87 | 70.89 / 70.89 | **0.952** | 0.804 |
+| QB2 d1 | il_q27_inproj_m128 | 57.52 / 57.50 | 59.14 / 59.14 | 67.88 / 67.84 | **0.972** | 0.848 |
+| QB2 d2 | il_q27_inproj_m128 | 57.38 / 57.37 | 59.06 / 59.06 | 67.91 / 67.90 | **0.971** | 0.845 |
+| QB2 d3 | il_q27_inproj_m128 | 57.10 / 57.10 | 58.94 / 58.94 | 67.92 / 67.92 | **0.969** | 0.841 |
+| QB2 d1 | t5120_m128 | 1D 2/8 amm near: 62.89 / 62.91 | 2/10: 64.62 / 64.62 | 80.03 / 80.13 | **0.973** | 0.786 |
+| QB2 d2 | t5120_m128 | 63.53 / 63.57 | 65.26 / 65.25 | 80.21 / 80.36 | **0.974** | 0.792 |
+| QB2 d3 | t5120_m128 | 63.73 / 63.69 | 65.05 / 65.05 | 80.26 / 80.30 | **0.979** | 0.794 |
+| QB2 d1 | sub86o_m32 | 1D 2/16 tt blind: 13.225 / 13.226 | 2/8 near: 13.163 / 13.164 | 14.34 / 14.36 | 1.005 | 0.922 |
+| QB2 d2 | sub86o_m32 | 13.250 / 13.242 | 13.018 / 13.014 | 14.32 / 14.36 | 1.018 | 0.925 |
+| QB2 d3 | sub86o_m32 | 13.242 / 13.247 | 13.027 / 13.023 | 14.40 / 14.31 | 1.017 | 0.926 |
+| Galaxy | sub84_m32 | 1D 2/8 tt near: 13.078 / 13.077 | amm near: 12.964 / 12.967 | 14.22 / 14.23 | 1.009 | 0.920 |
+| Galaxy | sub86o_m32 | 1D 2/16 tt blind: 13.374 / 13.379 | 2/8 amm near: 13.153 / 13.161 | 14.37 / 14.36 | 1.017 | 0.932 |
+| QB2 d0 | t5120_m128, sub86o_m32 | no move on this die (the same config both arms): 65.09 / 64.97, 13.21 / 13.20 | | | 1.00 | 0.76 / 0.91 |
+
+Every pick is below tt-metal's best (0.76-0.93). On the full die the moves are faster (il_q27_inproj 2.8-4.8 %,
+t5120 2.1-2.7 %): the closed form's door factor is the sampled model's mean, where the 32 draws had it light on those
+layouts. On the two sub-device cells (sub84 / sub86o, NAT-4's sub-device rectangle) the moves are 0.5-1.8 % slower: there
+the coupled near layout is priced heavier than the device runs it (the old near / amm configs were the samples' light
+draws, and the device prefers them), the known gap of the sub-device door model (§2.46 "Still open: sub84", HRV2's
+sub-device work); not a release blocker (each stays 0.92-0.93 of tt), recorded §4 PLN-5. PCC 0.999963-0.999965 every arm.
 
 **Code.** cost1d_kresp.cpp rewritten (PyRandom, the draws, pf_solve and the rr form gone); cost1d.hpp KRESP_SAMPLES /
 KRESP_PASSES removed; noc.cpp door_hol_frac(k) exact, portfair / portfair_finish removed; cost1d.cpp door_fluid;
@@ -10124,6 +10153,11 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   the time (§2.46 zones: the fast rows run up to 4 blocks ahead, the slow ones finish alone), and how much is the missing
   mechanism; a weighted mean of the two would be a fit. Next: zone stamps of a tile-read ibw 4 run (each row's block
   landings per door column). No release pick or accuracy record is a tile read at ibw < 8.
+- **PLN-5: the sub-device cells' door coupling (open).** sub84_m32 / sub86o_m32 prep (sub-device [0,0]-[7,3] /
+  [2,2]-[9,7]): with door_kresp's closed form the near layout prices 2.4 % over blind and the tt / amm senders tie, but
+  the device runs near / amm 0.5-1.8 % faster (§2.49, 289411 / 289412). The sub-device rectangle concentrates the doors'
+  responses (NAT-4's converging links) in a way the stationary pair model with competitors at their channel share
+  over-weights. Next: per-door stamps on the sub-device (HRV2's sub-device run 289344 has the cells).
 - **PLN-2: the fused bias read itself is unpriced in 2D / 1D / GATHER (open).** The in1 sender reads its pcn bias tiles
   after the K loop and holds its RISC on their barrier before the multicast (2D), the slice core its own (1D); assumed
   hidden behind the last block's compute. PLN prices only the split's increment under the fabric bit (§2.49).
