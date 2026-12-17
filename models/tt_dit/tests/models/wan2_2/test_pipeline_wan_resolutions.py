@@ -48,7 +48,7 @@ from .common import DEMO_PROMPT, check_first_frame_matches_seed, check_output_sa
 
 # Per spatial bucket, each expert has one trace without DBCache and three with it. The DBCache test
 # fits both sets of one bucket in 256 MB.
-_TRACE_REGION_SIZE_PER_BUCKET = 256 * 1024 * 1024
+_TRACE_PER_BUCKET = 256 * 1024 * 1024
 
 
 def _parse_size(text: str) -> tuple[int, int]:
@@ -60,19 +60,11 @@ def _parse_size(text: str) -> tuple[int, int]:
     "mesh_device, device_params, pipeline_overrides",
     [
         # One bucket, 480p.
-        [
-            (2, 2),
-            WanPipeline.get_device_params((2, 2), trace_region_size=_TRACE_REGION_SIZE_PER_BUCKET, **REQ_EXACT),
-            {},
-        ],
+        [(2, 2), WanPipeline.get_device_params((2, 2), trace_region_size=_TRACE_PER_BUCKET, **REQ_EXACT), {}],
         # Two buckets, 480p and 720p.
-        [
-            (4, 8),
-            WanPipeline.get_device_params((4, 8), trace_region_size=2 * _TRACE_REGION_SIZE_PER_BUCKET, **REQ_EXACT),
-            {},
-        ],
+        [(4, 8), WanPipeline.get_device_params((4, 8), trace_region_size=2 * _TRACE_PER_BUCKET, **REQ_EXACT), {}],
     ],
-    ids=["bh_2x2sp0tp1nl2_linear", "bh_4x8sp1tp0nl2_ring"],
+    ids=["2x2", "4x8_ring"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("model", ["t2v", "i2v"])

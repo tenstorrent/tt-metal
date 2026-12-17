@@ -101,8 +101,8 @@ for f in [
 
 | System | Mesh | Topology | Test ID |
 |---|---|---|---|
-| BH Loud Box | 2x4 | Linear | `bh_2x4sp1tp0` |
-| BH Galaxy | 4x8 | Ring | `bh_4x8sp1tp0_ring` |
+| BH Loud Box | 2x4 | Linear | `2x4` |
+| BH Galaxy | 4x8 | Ring | `4x8_ring` |
 
 ## How to Run
 
@@ -124,7 +124,7 @@ export PROMPT="A subject moving naturally through the scene"
 export SVI_NUM_CLIPS=10
 
 pytest models/tt_dit/experimental/tests/test_pipeline_wan_svi.py \
-  -v -k "bh_2x4sp1tp0 and resolution_480p and comfyui" \
+  -v -k "2x4 and resolution_480p and comfyui" \
   --timeout 3600 -s
 ```
 
@@ -200,5 +200,5 @@ defaults are the intended starting point.
 - **Per-clip latency** (BH-LB 2x4, 480p, with anchor VAE-encode cache hit
   after clip 1): `comfyui` regime ~63 s/clip; `python` regime not yet
   measured end-to-end on this branch.
-- `bh_2x4sp1tp0` (BH-LB) is the primary tested config; `bh_4x8sp1tp0_ring`
+- `2x4` (BH-LB) is the primary tested config; `4x8_ring`
   (Galaxy) is parameterized but not yet exercised.

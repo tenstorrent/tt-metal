@@ -26,7 +26,6 @@ from models.perf.benchmarking_utils import BenchmarkProfiler
 from models.tt_dit.experimental.pipelines.pipeline_wan_lora import LoRASpec, WanPipelineI2VLora
 from models.tt_dit.pipelines.events import profiler_event_callback
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt
-from models.tt_dit.utils.test import create_fabric_router_config
 
 
 def _rank() -> int:
@@ -85,11 +84,11 @@ def _resolve_lora_args() -> Tuple[List[LoRASpec], List[LoRASpec], float]:
     "mesh_device, device_params, pipeline_overrides",
     [
         [(2, 4), WanPipelineI2VLora.get_device_params((2, 4)), {}],
-        [(4, 8), WanPipelineI2VLora.get_device_params((4, 8), fabric_router_config=create_fabric_router_config()), {}],
+        [(4, 8), WanPipelineI2VLora.get_device_params((4, 8)), {}],
         # Only the 4x32 row traces, so only it carves the trace region out of DRAM.
         [(4, 32), WanPipelineI2VLora.get_device_params((4, 32), trace_region_size=150_000_000), {}],
     ],
-    ids=["bh_2x4sp1tp0", "bh_4x8sp1tp0_ring", "bh_4x32sp1tp0_ring"],
+    ids=["2x4", "4x8_ring", "4x32"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(

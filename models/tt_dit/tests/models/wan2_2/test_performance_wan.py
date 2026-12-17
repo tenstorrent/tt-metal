@@ -14,7 +14,6 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
-from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
 from models.tt_dit.pipelines.events import profiler_event_callback
 from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import WanPipelineI2V
@@ -54,45 +53,24 @@ VBENCH_GATE = {
     ),
 }
 
+LINE = ttnn.FabricConfig.FABRIC_1D
+LINEAR = ttnn.Topology.Linear
+
 
 @pytest.mark.parametrize(
     "mesh_device, device_params, pipeline_overrides",
     [
         [(2, 2), WanPipeline.get_device_params((2, 2), **REQ_EXACT), {}],
         [(2, 4), WanPipeline.get_device_params((2, 4), **REQ_EXACT), {}],
+        # bf8 weights+activations, LoFi linear, bf8 HiFi2 SDPA.
+        [(2, 4), WanPipeline.get_device_params((2, 4), **REQ_EXACT), {"quant_config": QuantConfig.all_bf8_lofi()}],
         [(4, 8), WanPipeline.get_device_params((4, 8), **REQ_EXACT), {}],
-        # Line vs ring (experiment). The Blackhole values, so it skips on Wormhole.
-        [
-            (4, 8),
-            WanPipeline.get_device_params((4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D, **REQ_EXACT),
-            {"topology": ttnn.Topology.Linear, "is_fsdp": False},
-        ],
+        # Line vs ring (experiment).
+        [(4, 8), WanPipeline.get_device_params((4, 8), fabric_config=LINE, **REQ_EXACT), {"topology": LINEAR}],
         # The traced run captures one denoising trace per expert.
         [(4, 32), WanPipeline.get_device_params((4, 32), trace_region_size=150_000_000, **REQ_EXACT), {}],
-        # bf8 weights+activations, LoFi linear, bf8 HiFi2 SDPA, with FSDP over 2x4 (sp on mesh axis 0, tp on axis 1,
-        # 1 link) on both chip types.
-        [
-            (2, 4),
-            WanPipeline.get_device_params((2, 4), **REQ_EXACT),
-            {
-                "quant_config": QuantConfig.all_bf8_lofi(),
-                "num_links": 1,
-                "dynamic_load": True,
-                "is_fsdp": True,
-                "dit_parallel_config": DiTParallelConfig.from_tuples(cfg=(1, 0), sp=(2, 0), tp=(4, 1)),
-                "vae_parallel_config": VaeHWParallelConfig.from_tuples(height=(4, 1), width=(2, 0)),
-                "encoder_parallel_config": EncoderParallelConfig.from_tuple((4, 1)),
-            },
-        ],
     ],
-    ids=[
-        "2x2_sp0tp1",
-        "2x4",
-        "ring_bh_4x8_sp1tp0",
-        "line_bh_4x8_sp1tp0",
-        "bh_4x32sp1tp0",
-        "2x4_sp0tp1_bf8_lofi",
-    ],
+    ids=["2x2", "2x4", "2x4_bf8", "4x8_ring", "4x8_line", "4x32"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(

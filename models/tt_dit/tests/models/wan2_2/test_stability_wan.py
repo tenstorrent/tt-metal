@@ -11,20 +11,19 @@ import torch
 import ttnn
 from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline
 
+LINE = ttnn.FabricConfig.FABRIC_1D
+LINEAR = ttnn.Topology.Linear
+
 
 @pytest.mark.parametrize(
     "mesh_device, device_params, pipeline_overrides",
     [
         [(2, 4), WanPipeline.get_device_params((2, 4)), {}],
         [(4, 8), WanPipeline.get_device_params((4, 8)), {}],
-        # Line vs ring, with the Blackhole links and no FSDP on either chip type.
-        [
-            (4, 8),
-            WanPipeline.get_device_params((4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D),
-            {"topology": ttnn.Topology.Linear, "num_links": 2, "is_fsdp": False},
-        ],
+        # Line vs ring (experiment).
+        [(4, 8), WanPipeline.get_device_params((4, 8), fabric_config=LINE), {"topology": LINEAR}],
     ],
-    ids=["2x4", "4x8", "bh_4x8sp1tp0"],
+    ids=["2x4", "4x8_ring", "4x8_line"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(

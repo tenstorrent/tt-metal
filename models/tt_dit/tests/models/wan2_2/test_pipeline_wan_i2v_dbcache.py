@@ -149,49 +149,32 @@ def _flow_shifts() -> list[float | None]:
     return [float(x) for x in raw.split(",") if x.strip()]
 
 
+LINE = ttnn.FabricConfig.FABRIC_1D
+LINEAR = ttnn.Topology.Linear
+DP = WanPipelineI2V.get_device_params
+TRACE = _TRACE_REGION_SIZE
+# sp on mesh axis 0 (2 chips), tp on axis 1 (4 chips), 1 link, FSDP.
+LOUDBOX_FSDP = {
+    "num_links": 1,
+    "is_fsdp": True,
+    "dit_parallel_config": DiTParallelConfig.from_tuples(cfg=(1, 0), sp=(2, 0), tp=(4, 1)),
+    "vae_parallel_config": VaeHWParallelConfig.from_tuples(height=(4, 1), width=(2, 0)),
+    "encoder_parallel_config": EncoderParallelConfig.from_tuple((4, 1)),
+}
+
+
 @pytest.mark.parametrize(
     "mesh_device, device_params, pipeline_overrides, traced",
     [
-        # The only 4x8 Blackhole config test_pipeline_wan.py runs I2V on (it skips the 4x8 ring for I2V).
-        [
-            (4, 8),
-            WanPipelineI2V.get_device_params((4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D, **REQ_EXACT),
-            {"topology": ttnn.Topology.Linear},
-            False,
-        ],
-        [
-            (4, 8),
-            WanPipelineI2V.get_device_params(
-                (4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D, trace_region_size=_TRACE_REGION_SIZE, **REQ_EXACT
-            ),
-            {"topology": ttnn.Topology.Linear},
-            True,
-        ],
-        [(4, 8), WanPipelineI2V.get_device_params((4, 8), **REQ_EXACT), {}, False],
-        [(2, 4), WanPipelineI2V.get_device_params((2, 4), **REQ_EXACT), {}, False],
-        # FSDP over all 8 chips (3.5 GB/chip per expert instead of 14 GB): 832x1104 on the Loudbox
-        # OOMs in the transformer with the TP-2 layout even with the T5 encoder swapped out.
-        # sp on mesh axis 0 (2 chips), tp on axis 1 (4 chips), 1 link.
-        [
-            (2, 4),
-            WanPipelineI2V.get_device_params((2, 4), **REQ_EXACT),
-            {
-                "num_links": 1,
-                "is_fsdp": True,
-                "dit_parallel_config": DiTParallelConfig.from_tuples(cfg=(1, 0), sp=(2, 0), tp=(4, 1)),
-                "vae_parallel_config": VaeHWParallelConfig.from_tuples(height=(4, 1), width=(2, 0)),
-                "encoder_parallel_config": EncoderParallelConfig.from_tuple((4, 1)),
-            },
-            False,
-        ],
+        # I2V's Blackhole 4x8 config (test_pipeline_wan.py skips the 4x8 ring for I2V).
+        [(4, 8), DP((4, 8), fabric_config=LINE, **REQ_EXACT), {"topology": LINEAR}, False],
+        [(4, 8), DP((4, 8), fabric_config=LINE, trace_region_size=TRACE, **REQ_EXACT), {"topology": LINEAR}, True],
+        [(4, 8), DP((4, 8), **REQ_EXACT), {}, False],
+        [(2, 4), DP((2, 4), **REQ_EXACT), {}, False],
+        # FSDP over all 8 chips: 832x1104 on the Loudbox OOMs in the transformer with the TP-2 layout.
+        [(2, 4), DP((2, 4), **REQ_EXACT), LOUDBOX_FSDP, False],
     ],
-    ids=[
-        "bh_4x8sp1tp0nl2_linear",
-        "bh_4x8sp1tp0nl2_traced_linear",
-        "bh_4x8sp1tp0nl2_ring",
-        "bh_2x4sp1tp0nl2_linear",
-        "bh_2x4sp0tp1nl1_linear_fsdp",
-    ],
+    ids=["4x8_line", "4x8_traced_line", "4x8_ring", "2x4", "2x4_fsdp"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("width, height", [(832, 480), (1280, 720)], ids=["480p", "720p"])

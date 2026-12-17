@@ -188,7 +188,7 @@ def _touch(path) -> str:
         [(2, 4), WanPipelineSVI.get_device_params((2, 4)), {}],
         [(4, 8), WanPipelineSVI.get_device_params((4, 8)), {}],
     ],
-    ids=["bh_2x4sp1tp0", "bh_4x8sp1tp0_ring"],
+    ids=["2x4", "4x8_ring"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(

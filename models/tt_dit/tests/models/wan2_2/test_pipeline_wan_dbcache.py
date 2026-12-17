@@ -142,22 +142,20 @@ def _psnr(a: np.ndarray, b: np.ndarray) -> float:
 # Baseline needs 2 traces (one per expert), DBCache 3 per expert; other tt_dit pipelines use 26-60 MB.
 _TRACE_REGION_SIZE = 256 * 1024 * 1024
 
+LINE = ttnn.FabricConfig.FABRIC_1D
+LINEAR = ttnn.Topology.Linear
+
 
 @pytest.mark.parametrize(
     "mesh_device, device_params, pipeline_overrides, traced",
     [
         [(4, 8), WanPipeline.get_device_params((4, 8), **REQ_EXACT), {}, False],
         [(4, 8), WanPipeline.get_device_params((4, 8), trace_region_size=_TRACE_REGION_SIZE, **REQ_EXACT), {}, True],
-        # experiment: line vs ring
-        [
-            (4, 8),
-            WanPipeline.get_device_params((4, 8), fabric_config=ttnn.FabricConfig.FABRIC_1D, **REQ_EXACT),
-            {"topology": ttnn.Topology.Linear},
-            False,
-        ],
+        # Line vs ring (experiment).
+        [(4, 8), WanPipeline.get_device_params((4, 8), fabric_config=LINE, **REQ_EXACT), {"topology": LINEAR}, False],
         [(2, 4), WanPipeline.get_device_params((2, 4), **REQ_EXACT), {}, False],
     ],
-    ids=["bh_4x8sp1tp0nl2_ring", "bh_4x8sp1tp0nl2_traced_ring", "bh_4x8sp1tp0nl2_linear", "bh_2x4sp1tp0nl2_linear"],
+    ids=["4x8_ring", "4x8_traced_ring", "4x8_line", "2x4"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("width, height", [(832, 480), (1280, 720)], ids=["480p", "720p"])
