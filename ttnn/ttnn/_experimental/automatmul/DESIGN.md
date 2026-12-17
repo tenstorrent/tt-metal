@@ -9825,6 +9825,16 @@ larger of the reader and the channel term, so every 1D strip candidate with a do
 low or pinned clocks. door_kresp is PLN's (cost1d_kresp.cpp); forwarded (coordinator, 2026-12-17) for its closed-form
 rewrite.
 
+- **Counted (FIT, 2026-12-17): the fence's code footprint.** A mock-device JIT build (TT_METAL_MOCK_CLUSTER_DESC_PATH =
+  umd's blackhole_P150.yaml, sandbox tree fc582c0ae97; no hardware) gives astream_out's BRISC ELF; objdump -dl places
+  finish()'s read loop (amm_ow_fence.h 128-135, the inlined set_state / with_state) at 0x5d4c-0x5df8: 43 instructions
+  over 12 16-byte lines, two NOC_CMD_CTRL polls (NoC register loads, >= 7 cycles each, ISA README), five NoC register
+  stores, the 8-bank mask loop. Cold, with the prefetcher off and the cache invalidated at launch, fetch stalls a line
+  at a time on L1 (>= 8 cycles, the ISA's L1 load latency): 12 x 8 + 2 x 7 = 110 cycles for a one-read round before
+  the mask loop's further iterations, against 107 (finish(), F_RD) and 114 (issue(), F_ISS) stamped. The mechanism
+  holds to within the stamps; FE_ROUND_CYC stays the stamp (class K) because the line-fill time is documented only as
+  a lower bound (>= 8) and issue()'s own ELF needs the FENCE_EARLY=all build. Tools: scratchpad/fit/mockjit.py,
+  mockrun.sh (a mock device JIT-builds every kernel of a call, useful for any code-count derivation).
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
   release early round with two or more reads is hidden by the writer's wait for its last subblock); 551-config
