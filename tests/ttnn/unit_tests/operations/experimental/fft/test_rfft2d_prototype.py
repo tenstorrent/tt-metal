@@ -138,8 +138,8 @@ def scipy2d_to_torch_rfft2(out_re: torch.Tensor, out_im: torch.Tensor) -> torch.
     X_nyq = -1j * (Y - Y_rev) / 2.0
 
     full = torch.zeros(B, N1, half2 + 1, dtype=torch.complex64)
-    full[:, :, 0]      = X_0
-    full[:, :, half2]  = X_nyq
+    full[:, :, 0] = X_0
+    full[:, :, half2] = X_nyq
     full[:, :, 1:half2] = torch.complex(
         out_re[:, :, 1:half2].to(torch.float32),
         out_im[:, :, 1:half2].to(torch.float32),
