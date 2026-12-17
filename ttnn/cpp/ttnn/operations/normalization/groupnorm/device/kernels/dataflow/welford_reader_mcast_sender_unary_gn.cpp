@@ -63,8 +63,9 @@ void kernel_main() {
     constexpr auto src0_args = TensorAccessorArgs<0>();
 
 #ifdef GN_DISTRIBUTED_AG
-    // Fabric all-gather (cross-device Chan merge over cluster_axis). ring_size == 1 never sets
-    // GN_DISTRIBUTED_AG, so the fused op's local path compiles this file's stock text verbatim.
+    // Fabric all-gather (cross-device Chan merge over gather 0's axis). With no gathers,
+    // GN_DISTRIBUTED_AG is never set, so the fused op's local path compiles this file's stock
+    // text verbatim.
     constexpr uint32_t ring_size = get_named_compile_time_arg_val("ring_size");
     constexpr uint32_t stick_bytes = get_named_compile_time_arg_val("stick_bytes");
     constexpr uint32_t num_chunks_per_device = get_named_compile_time_arg_val("num_chunks_per_device");
@@ -565,7 +566,7 @@ void kernel_main() {
         }
 
 #ifdef GN_DISTRIBUTED_AG
-        // ---- Cross-device all-gather + Welford (Chan) merge over cluster_axis ----
+        // ---- Cross-device all-gather + Welford (Chan) merge over cluster_axes ----
         // dfb_ex_global holds this device's per-group DEVICE-GLOBAL (mean, var). Publish this
         // master's sub-stick, ring-gather every device's, and Chan-merge into the GLOBAL stat.
 

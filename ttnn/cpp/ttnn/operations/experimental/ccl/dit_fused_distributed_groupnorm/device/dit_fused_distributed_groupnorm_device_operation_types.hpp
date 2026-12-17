@@ -95,12 +95,12 @@ struct DitFusedDistributedGroupnormSizing {
     uint32_t page_size_bytes = 0;        // = num_masters * stick_bytes
 };
 
-// Single source of truth for the stats-buffer geometry. Used by create_stats_buffer (host
-// allocation), compute_output_specs, validate, and the program factory so they cannot drift.
 // The gathers over cluster_axes, in order, leaving out axes of width 1.
 std::vector<DitFusedDistributedGroupnormGather> gn_make_gathers(
     const Tensor& input_tensor, const std::vector<uint32_t>& cluster_axes, ttnn::ccl::Topology topology);
 
+// Single source of truth for the stats-buffer geometry. Used by create_stats_buffer (host
+// allocation), compute_output_specs, validate, and the program factory so they cannot drift.
 // ring_sizes holds the gathers' ring sizes, in order.
 DitFusedDistributedGroupnormSizing gn_make_sizing(
     uint32_t num_groups, const std::vector<uint32_t>& ring_sizes, uint32_t channels, uint32_t grid_x);
