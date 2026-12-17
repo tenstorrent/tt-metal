@@ -9130,6 +9130,18 @@ Priced 98.0 (10 % over the device); the forced 2D neighbours are priced within 0
   38.91, unmeasured). Per-die sets (d1-d3): only the trb cells. Accuracy set (551 configs): identical (its trb records
   are tile reads, outside the scope). Warm planning <= 81 ms. DRAM audit (830 runs): 0 exposed, doors OK; trb_n2k's
   audited program is now pcn 3 ibw 16.
+- **Device (exabox 288182, QB2 p01t01 d0, the 288011 die; tree w3_f4367922492 = this branch's code, fresh clone,
+  -Werror; template v2, reset first, end reset served, host reset on exit rc 0).** io (test_io_transpose_b +
+  weight_tiles): 11 passed. Race (p_race.py on the new picks, trb pcn 1 ibw 16 / trbn pcn 3 ibw 16): 100 k producer
+  calls each, both consumer NoCs, comparator check 1, 0 bad words. PCC 0.999969 on every amm arm; AICLK 1.350 on every
+  arm. Sustained us (cmp4r, ABBA a / b):
+
+  | cell | new pick (il_starve) | old pick (1D_ILSTV=0) | tt (ds) | new / tt | priced new |
+  |---|---|---|---|---|---|
+  | trb_m32 | pcn 1 ibw 16 amm: 27.877 / 27.874 | the same config: 27.877 / 27.882 | 31.676 / 31.681 | 0.880 | 26.69 (-4.3 %) |
+  | trb_n2k_m32 | **pcn 3 ibw 16: 37.212 / 37.219** | pcn 3 ibw 8: 39.919 / 39.899 | 42.135 / 42.139 | **0.883** | 38.57 (+3.6 %) |
+
+  trb_n2k's new pick is 6.8 % faster than the old pick (0.948 -> 0.883 of tt); trb_m32 unchanged.
 - Still open: sub84 (the sub-device stays on CH_MED; its per-core chain, §2.46 zones) and the tile-read trb configs
   (pcn 14 ibw 4 1 x 2 50.70 measured vs 41.25 priced; Galaxy pcn 3 ibw 4 55.13 vs 40.40): with q 0 at ibw < 8 each
   block reads only half the banks (K rows k0..k0 + 3 sit in banks 0-3 or 4-7), so the per-block door load is twice
