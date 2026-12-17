@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host-only checks for the multi-run plumbing of tests/galaxy_prefill_kv_pcc.py: spec parsing, the batch /
-stdin / fifo spec iterator, isl tiling, chunk planning, and the bounded block-cyclic slot read that
-check_kv_pcc relies on (read_slot_kv(n_tokens=...) + naturalize_kv_block). No device."""
+stdin / fifo spec iterator, isl tiling, chunk planning, the bounded block-cyclic slot read that
+check_kv_pcc relies on (read_slot_kv(n_tokens=...) + naturalize_kv_block), and where a trace's image rows land.
+No device."""
 
 import json
 import os

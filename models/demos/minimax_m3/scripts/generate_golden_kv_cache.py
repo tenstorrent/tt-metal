@@ -252,10 +252,6 @@ def main():
     kv_cache_dir = out_dir / "kv_cache"
     kv_cache_dir.mkdir(exist_ok=True)
 
-    # Load tokenizer
-    print(f"[load] loading tokenizer from {model_path}...", flush=True)
-    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-
     if args.token_ids_from:
         source = json.loads((args.token_ids_from / "metadata.json").read_text())
         prompt, prompt_length_chars = source["prompt"], source["prompt_length_chars"]
@@ -268,6 +264,8 @@ def main():
         prompt = load_prompt(args)
         prompt_length_chars = len(prompt)
         print(f"[load] prompt length: {prompt_length_chars} characters", flush=True)
+        print(f"[load] loading tokenizer from {model_path}...", flush=True)
+        tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
         use_chat_template = not args.no_chat_template
         token_ids, seq_len = tokenize_prompt(tokenizer, prompt, args.max_tokens, use_chat_template)
         print(f"[load] tokenized to {seq_len} tokens", flush=True)
