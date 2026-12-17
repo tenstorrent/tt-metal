@@ -262,7 +262,7 @@ This task gives rows and pairs only: no verdict here lands anything.
   hand-off carries the full answer; handoff1998.py has no short second form.
 - The CPU rows cannot change a verdict: each arm misses other lines on every seed or swims. They are reported as rows.
 
-### Run 8217, 18:10 PST 12-16: CPU rescore in, handed off done
+### Run 8217, 18:05 PST 12-16: CPU rescore in, handed off done
 
 - The CPU rescore `t1998-cpu2` ended rc=0 (15 of 15 rows on yyz2-c31u02, 1477 s). `finish1998.sh` reran the writers:
   ROWS (pair folder `ROWS.txt`, task folder, commit 151dc2e5688f) and INDEX.txt now carry the CPU lines.
