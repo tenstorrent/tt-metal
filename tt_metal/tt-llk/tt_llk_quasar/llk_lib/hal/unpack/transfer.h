@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "../tdma/buffer_descriptor.h"
 #include "../tdma/counters.h"
@@ -37,93 +38,85 @@ inline constexpr std::uint32_t MISC_DST_TILE_MAX = 0x3u;
 /** @brief Tile offsets (non-incrementing mode) or post-increments (increment mode) for `tile` / `tile_inc` and `.to_metadata()`. */
 struct Tile
 {
-    std::uint32_t src_tile = 0u; ///< Source L1 tile offset / post-increment (`0..255`; `0..31` on `.to_metadata()`).
-    std::uint32_t dst_tile = 0u; ///< Destination register tile offset / post-increment (`0..511`; `0..3` on `.to_metadata()`).
+    std::uint32_t src_tile = 0u; ///< Source L1 tile offset / post-increment (`0..255`; `0..31` on metadata and row broadcasts).
+    std::uint32_t dst_tile = 0u; ///< Destination register tile offset / post-increment (`0..511`; `0..3` on metadata and row broadcasts).
 };
 
-/** @brief Face offsets / post-increments and power-of-2 tile-offset steps for `face` / `face_inc`. */
+/** @brief Compile-time face offsets / post-increments for `face` / `face_inc`. */
 struct Face
 {
-    std::uint32_t src_face              = 0u;                            ///< Source face offset / post-increment (`0..3`).
-    std::uint32_t dst_face              = 0u;                            ///< Destination face offset / post-increment (`0..3`).
-    hal::tdma::L1TileStep src_tile_inc  = hal::tdma::L1TileStep::Step0;  ///< Post-transfer L1 source tile-offset step (`{0, 1, 2, 4, 8, 16, 32, 64}`).
-    hal::tdma::RegTileStep dst_tile_inc = hal::tdma::RegTileStep::Step0; ///< Post-transfer register destination tile-offset step (`{0, 1, 2, 4}`).
+    std::uint32_t src_face = 0u; ///< Source face offset / post-increment (`0..3`).
+    std::uint32_t dst_face = 0u; ///< Destination face offset / post-increment (`0..3`).
 };
 
-/** @brief Row and face offsets / post-increments and power-of-2 tile-offset steps for `row` / `row_inc`. */
+/** @brief Compile-time row and face offsets / post-increments for `row` / `row_inc`. */
 struct Row
 {
-    std::uint32_t src_row               = 0u;                            ///< Source row offset / post-increment (`0..15`).
-    std::uint32_t dst_row               = 0u;                            ///< Destination row offset / post-increment (`0..15`).
-    std::uint32_t src_face              = 0u;                            ///< Source face offset / post-increment (`0..3`).
-    std::uint32_t dst_face              = 0u;                            ///< Destination face offset / post-increment (`0..3`).
-    hal::tdma::L1TileStep src_tile_inc  = hal::tdma::L1TileStep::Step0;  ///< Post-transfer L1 source tile-offset step (`{0, 1, 2, 4, 8, 16, 32, 64}`).
-    hal::tdma::RegTileStep dst_tile_inc = hal::tdma::RegTileStep::Step0; ///< Post-transfer register destination tile-offset step (`{0, 1, 2, 4}`).
+    std::uint32_t src_row  = 0u; ///< Source row offset / post-increment (`0..15`).
+    std::uint32_t dst_row  = 0u; ///< Destination row offset / post-increment (`0..15`).
+    std::uint32_t src_face = 0u; ///< Source face offset / post-increment (`0..3`).
+    std::uint32_t dst_face = 0u; ///< Destination face offset / post-increment (`0..3`).
 };
 
-/** @brief Runtime arguments for non-incrementing-tile `stride` (`Tile_Idx_Inc = 0`). */
+/** @brief Live L1 offsets for `stride`. */
 struct Stride
 {
-    std::uint32_t l1_row      = 0u; ///< Starting 16-datum L1 row index (`0..63`).
-    std::uint32_t l1_tile     = 0u; ///< Non-incrementing L1 tile offset added onto the source tile counter (`0..7`).
-    std::uint32_t dst_row_inc = 0u; ///< Destination row/Y counter update (`0` resets to 0, `1..15` increments).
+    std::uint32_t l1_row  = 0u; ///< Starting 16-datum L1 row (`0..63`).
+    std::uint32_t l1_tile = 0u; ///< Source tile offset (`0..7`).
 };
 
-/** @brief Runtime arguments for incrementing-tile `stride_inc` (`Tile_Idx_Inc = 1`). */
+/** @brief Live L1 row for `stride_inc`. */
 struct StrideInc
 {
-    std::uint32_t l1_row                  = 0u;                               ///< Starting 16-datum L1 row index (`0..63`).
-    hal::tdma::StrideTileStep l1_tile_inc = hal::tdma::StrideTileStep::Step1; ///< Post-transfer L1 tile increment (`Step1..Step128`).
-    std::uint32_t dst_row_inc             = 0u;                               ///< Destination row/Y counter update (`0` resets to 0, `1..15` increments).
+    std::uint32_t l1_row = 0u; ///< Starting 16-datum L1 row (`0..63`).
 };
 
-/** @brief Tile and source face/row selection for `row_broadcast` / `row_broadcast_inc` (`UNPACR_TILE_MISC`). */
-struct RowBroadcast
+/** @brief Programmed source row for `row_broadcast` and `row_broadcast_inc`. */
+struct BroadcastRow
 {
-    std::uint32_t src_tile = 0u; ///< Source L1 tile offset / post-increment (`0..31`, 5-bit field).
-    std::uint32_t dst_tile = 0u; ///< Destination tile offset / post-increment (`0..3`).
     std::uint32_t src_face = 0u; ///< Source face containing the broadcast row (`0..3`).
     std::uint32_t src_row  = 0u; ///< Source row within @ref src_face (`0..15`).
 };
 
 /**
- * @brief Descriptor for a whole-tile `RV_UNPACR` transfer (`rv_unpack` / `rv_unpack_inc`).
- *
- * - `rv_unpack`: @ref l1_addr_16b is the direct L1 tile address; @ref dst_row is explicit.
- * - `rv_unpack_inc`: @ref l1_addr_16b is the L1 buffer base indexed by TDMA counters (@ref dst_row must be 0).
+ * @brief Direct operands for `rv_unpack<DV, Config>` (see @ref hal::tdma::RvConfig).
  *
  * @note `RV_UNPACR` cannot be recorded in `REPLAY` or `MOP` buffers.
  */
 struct RvTile
 {
-    std::uint32_t l1_addr_16b     = 0u;                             ///< 16B L1 tile address (`rv_unpack`) or base (`rv_unpack_inc`).
-    std::uint32_t dst_row         = 0u;                             ///< Destination start row in 16-datum units (`0..1023`; 0 for `_inc`).
-    DataFormat src_format         = DataFormat::Float16_b;          ///< Legal Quasar L1 source format.
-    DataFormat dst_format         = DataFormat::Float16_b;          ///< Legal Quasar unpacker output format (route- and pair-validated).
-    hal::tdma::TileSize tile_size = hal::tdma::TileSize::Tile32x32; ///< Hardware tile dimensions.
-    bool inc_src                  = false;                          ///< Post-increment source tile counter by 1.
-    bool inc_dst                  = false;                          ///< Post-increment destination tile counter by 1.
+    std::uint32_t l1_addr_16b = 0u; ///< 16B L1 tile address.
+    std::uint32_t dst_row     = 0u; ///< Destination start row in 16-datum units (`0..1023`).
+};
+
+/** @brief `rv_unpack_inc` indexes the L1 base and destination via TDMA counters. */
+struct RvTileInc
+{
+    std::uint32_t l1_addr_16b              = 0u;
+    static constexpr std::uint32_t dst_row = 0u;
 };
 
 /**
- * @brief Descriptor for a tilize `RV_UNPACR` transfer (`rv_tilize` / `rv_tilize_inc`, `Unpacker0`/`Unpacker1` only, `Tile32x32`).
- *
- * - `rv_tilize`: writes to explicit @ref dst_row.
- * - `rv_tilize_inc`: writes via the TDMA destination counter (@ref dst_row must be 0); @ref l1_row_offset remains active on top of @ref l1_base_addr_16b.
+ * @brief Direct operands for `rv_tilize<DV, Config>` (`Unpacker0`/`Unpacker1` only, `Tile32x32`).
  *
  * @note @ref l1_row_offset and @ref tilize_stride are in 16-datum row units (not 16-byte L1 lines).
  * @note `RV_UNPACR` cannot be recorded in `REPLAY` or `MOP` buffers.
  */
 struct RvTilize
 {
-    std::uint32_t l1_base_addr_16b = 0u;                    ///< 16B L1 buffer base address (`<= hal::tdma::RV_L1_ADDR_16B_MAX`).
-    std::uint32_t l1_row_offset    = 0u;                    ///< Starting L1 row offset from base in 16-datum units (`<= hal::tdma::RV_L1_ROW_OFFSET_MAX`).
-    std::uint32_t dst_row          = 0u;                    ///< Destination start row in 16-datum units (`0..1023`; 0 for `_inc`).
-    DataFormat src_format          = DataFormat::Float16_b; ///< Legal Quasar L1 source format.
-    DataFormat dst_format          = DataFormat::Float16_b; ///< Legal Quasar unpacker output format (route- and pair-validated).
-    std::uint32_t tilize_stride    = 0u;                    ///< Tilize row stride in 16-datum units (`0..65535`).
-    bool inc_src                   = false;                 ///< Post-increment source tile counter by 1.
-    bool inc_dst                   = false;                 ///< Post-increment destination tile counter by 1.
+    std::uint32_t l1_base_addr_16b = 0u; ///< 16B L1 buffer base address (`<= hal::tdma::RV_L1_ADDR_16B_MAX`).
+    std::uint32_t l1_row_offset    = 0u; ///< Starting L1 row offset from base in 16-datum units (`<= hal::tdma::RV_L1_ROW_OFFSET_MAX`).
+    std::uint32_t dst_row          = 0u; ///< Destination start row in 16-datum units (`0..1023`).
+    std::uint32_t tilize_stride    = 0u; ///< Physical row stride of the bound L1 buffer in 16-datum units (`0..65535`).
+};
+
+/** @brief `rv_tilize_inc` takes its destination from the counter; the L1 row offset and physical stride remain live. */
+struct RvTilizeInc
+{
+    std::uint32_t l1_base_addr_16b         = 0u;
+    std::uint32_t l1_row_offset            = 0u;
+    std::uint32_t tilize_stride            = 0u;
+    static constexpr std::uint32_t dst_row = 0u;
 };
 
 namespace detail
@@ -168,236 +161,71 @@ constexpr hal::tdma::counters::Target counter_target(const Engine engine)
 inline constexpr std::uint32_t MISC_TYPE_METADATA   = 0u;
 inline constexpr std::uint32_t MISC_TYPE_BCAST_BASE = 3u; // 3 = SrcA, 4 = SrcB, 5 = SrcS, 6 = Dest.
 
-template <Route R, DataValid DV, bool Increment>
-inline constexpr __attribute__((always_inline)) hal::Operation encode_tile(const hal::tdma::BufferDescriptorId bd, const Tile params)
-{
-    static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
-    hal::tdma::detail::validate_bd(bd);
-    hal::detail::require(params.src_tile <= hal::tdma::L1_TILE_IDX_MAX, "UNPACR TILE src_tile must fit in 8 bits (<= 255)");
-    hal::detail::require(params.dst_tile <= hal::tdma::REG_TILE_IDX_MAX, "UNPACR TILE dst_tile must fit in 9 bits (<= 511)");
-
-    const std::uint32_t bd_bits     = hal::to_underlying(bd);
-    constexpr std::uint32_t dv_bits = hal::to_underlying(DV);
-
-    if constexpr (Increment)
-    {
-        if constexpr (R == Route::SrcA)
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR0_TILE_INC(params.dst_tile, params.src_tile, bd_bits, dv_bits));
-        }
-        else if constexpr (R == Route::SrcB)
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR1_TILE_INC(params.dst_tile, params.src_tile, bd_bits, dv_bits));
-        }
-        else if constexpr (R == Route::SrcS)
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR2_TILE_INC(params.dst_tile, params.src_tile, bd_bits, dv_bits));
-        }
-        else
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR_DEST_TILE_INC(params.dst_tile, params.src_tile, bd_bits, dv_bits));
-        }
-    }
-    else
-    {
-        if constexpr (R == Route::SrcA)
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR0_TILE(params.dst_tile, params.src_tile, bd_bits, dv_bits));
-        }
-        else if constexpr (R == Route::SrcB)
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR1_TILE(params.dst_tile, params.src_tile, bd_bits, dv_bits));
-        }
-        else if constexpr (R == Route::SrcS)
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR2_TILE(params.dst_tile, params.src_tile, bd_bits, dv_bits));
-        }
-        else
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR_DEST_TILE(params.dst_tile, params.src_tile, bd_bits, dv_bits));
-        }
-    }
-}
-
-template <Route R, DataValid DV, bool Increment>
-inline constexpr __attribute__((always_inline)) hal::Operation encode_face(const hal::tdma::BufferDescriptorId bd, const Face params)
-{
-    static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
-    hal::tdma::detail::validate_bd(bd);
-    hal::detail::require(params.src_face <= hal::tdma::FACE_IDX_MAX, "UNPACR FACE src_face must be in [0, 3]");
-    hal::detail::require(params.dst_face <= hal::tdma::FACE_IDX_MAX, "UNPACR FACE dst_face must be in [0, 3]");
-    hal::detail::require(hal::tdma::detail::is_valid(params.src_tile_inc), "UNPACR FACE src_tile_inc must be a valid hal::tdma::L1TileStep");
-    hal::detail::require(hal::tdma::detail::is_valid(params.dst_tile_inc), "UNPACR FACE dst_tile_inc must be a valid hal::tdma::RegTileStep");
-
-    const std::uint32_t bd_bits     = hal::to_underlying(bd);
-    const std::uint32_t src_step    = hal::to_underlying(params.src_tile_inc);
-    const std::uint32_t dst_step    = hal::to_underlying(params.dst_tile_inc);
-    constexpr std::uint32_t dv_bits = hal::to_underlying(DV);
-
-    if constexpr (Increment)
-    {
-        if constexpr (R == Route::SrcA)
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR0_FACE_INC(params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-        else if constexpr (R == Route::SrcB)
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR1_FACE_INC(params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-        else if constexpr (R == Route::SrcS)
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR2_FACE_INC(params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-        else
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR_DEST_FACE_INC(params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-    }
-    else
-    {
-        if constexpr (R == Route::SrcA)
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR0_FACE(params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-        else if constexpr (R == Route::SrcB)
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR1_FACE(params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-        else if constexpr (R == Route::SrcS)
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR2_FACE(params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-        else
-        {
-            return hal::detail::make_operation(TT_OP_UNPACR_DEST_FACE(params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-    }
-}
-
-template <Route R, DataValid DV, bool Increment>
-inline constexpr __attribute__((always_inline)) hal::Operation encode_row(const hal::tdma::BufferDescriptorId bd, const Row params)
-{
-    static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
-    hal::tdma::detail::validate_bd(bd);
-    hal::detail::require(params.src_row <= hal::tdma::ROW_IDX_MAX, "UNPACR ROW src_row must be in [0, 15]");
-    hal::detail::require(params.dst_row <= hal::tdma::ROW_IDX_MAX, "UNPACR ROW dst_row must be in [0, 15]");
-    hal::detail::require(params.src_face <= hal::tdma::FACE_IDX_MAX, "UNPACR ROW src_face must be in [0, 3]");
-    hal::detail::require(params.dst_face <= hal::tdma::FACE_IDX_MAX, "UNPACR ROW dst_face must be in [0, 3]");
-    hal::detail::require(hal::tdma::detail::is_valid(params.src_tile_inc), "UNPACR ROW src_tile_inc must be a valid hal::tdma::L1TileStep");
-    hal::detail::require(hal::tdma::detail::is_valid(params.dst_tile_inc), "UNPACR ROW dst_tile_inc must be a valid hal::tdma::RegTileStep");
-
-    const std::uint32_t bd_bits     = hal::to_underlying(bd);
-    const std::uint32_t src_step    = hal::to_underlying(params.src_tile_inc);
-    const std::uint32_t dst_step    = hal::to_underlying(params.dst_tile_inc);
-    constexpr std::uint32_t dv_bits = hal::to_underlying(DV);
-
-    if constexpr (Increment)
-    {
-        if constexpr (R == Route::SrcA)
-        {
-            return hal::detail::make_operation(
-                TT_OP_UNPACR0_ROW_INC(params.dst_row, params.src_row, params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-        else if constexpr (R == Route::SrcB)
-        {
-            return hal::detail::make_operation(
-                TT_OP_UNPACR1_ROW_INC(params.dst_row, params.src_row, params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-        else if constexpr (R == Route::SrcS)
-        {
-            return hal::detail::make_operation(
-                TT_OP_UNPACR2_ROW_INC(params.dst_row, params.src_row, params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-        else
-        {
-            return hal::detail::make_operation(
-                TT_OP_UNPACR_DEST_ROW_INC(params.dst_row, params.src_row, params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-    }
-    else
-    {
-        if constexpr (R == Route::SrcA)
-        {
-            return hal::detail::make_operation(
-                TT_OP_UNPACR0_ROW(params.dst_row, params.src_row, params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-        else if constexpr (R == Route::SrcB)
-        {
-            return hal::detail::make_operation(
-                TT_OP_UNPACR1_ROW(params.dst_row, params.src_row, params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-        else if constexpr (R == Route::SrcS)
-        {
-            return hal::detail::make_operation(
-                TT_OP_UNPACR2_ROW(params.dst_row, params.src_row, params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-        else
-        {
-            return hal::detail::make_operation(
-                TT_OP_UNPACR_DEST_ROW(params.dst_row, params.src_row, params.dst_face, params.src_face, dst_step, src_step, bd_bits, dv_bits));
-        }
-    }
-}
-
-template <Route R, DataValid DV, std::uint32_t RowMaskReg, std::uint32_t TileIdxInc>
-inline constexpr __attribute__((always_inline)) hal::Operation encode_stride_raw(
-    const hal::tdma::BufferDescriptorId bd, const std::uint32_t l1_row, const std::uint32_t l1_tile_field, const std::uint32_t dst_row_inc)
+template <Route R, DataValid DV, std::uint32_t RowMaskReg, std::uint32_t DstRowInc, bool Increment, hal::tdma::StrideTileStep Step, std::uint32_t Id>
+inline constexpr __attribute__((always_inline)) hal::Operation encode_stride(
+    hal::tdma::BufferDescriptorSlot<Id>, const std::conditional_t<Increment, StrideInc, Stride> params)
 {
     static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
     static_assert(RowMaskReg <= STRIDE_ROW_MASK_REG_MAX, "UNPACR STRIDE RowMaskReg must be in [0, 7]");
-    hal::tdma::detail::validate_bd(bd);
-    hal::detail::require(l1_row <= hal::tdma::STRIDE_L1_ROW_MAX, "UNPACR STRIDE l1_row must be in [0, 63]");
-    hal::detail::require(dst_row_inc <= STRIDE_DST_ROW_INC_MAX, "UNPACR STRIDE dst_row_inc must be in [0, 15]");
+    static_assert(DstRowInc <= STRIDE_DST_ROW_INC_MAX, "UNPACR STRIDE DstRowInc must be in [0, 15]");
+    hal::detail::require(params.l1_row <= hal::tdma::STRIDE_L1_ROW_MAX, "UNPACR STRIDE l1_row must be in [0, 63]");
 
-    const std::uint32_t bd_bits     = hal::to_underlying(bd);
-    constexpr std::uint32_t dv_bits = hal::to_underlying(DV);
-
-    if constexpr (R == Route::SrcA)
+    std::uint32_t tile = 0u;
+    if constexpr (Increment)
     {
-        return hal::detail::make_operation(TT_OP_UNPACR0_STRIDE(dst_row_inc, l1_tile_field, TileIdxInc, RowMaskReg, l1_row, bd_bits, dv_bits));
-    }
-    else if constexpr (R == Route::SrcB)
-    {
-        return hal::detail::make_operation(TT_OP_UNPACR1_STRIDE(dst_row_inc, l1_tile_field, TileIdxInc, RowMaskReg, l1_row, bd_bits, dv_bits));
-    }
-    else if constexpr (R == Route::SrcS)
-    {
-        return hal::detail::make_operation(TT_OP_UNPACR2_STRIDE(dst_row_inc, l1_tile_field, TileIdxInc, RowMaskReg, l1_row, bd_bits, dv_bits));
+        static_assert(hal::tdma::detail::is_valid(Step), "UNPACR STRIDE Step must be a valid hal::tdma::StrideTileStep");
+        tile = hal::to_underlying(Step);
     }
     else
     {
-        return hal::detail::make_operation(TT_OP_UNPACR_DEST_STRIDE(dst_row_inc, l1_tile_field, TileIdxInc, RowMaskReg, l1_row, bd_bits, dv_bits));
+        hal::detail::require(params.l1_tile <= hal::tdma::STRIDE_L1_TILE_MAX, "UNPACR STRIDE l1_tile must be in [0, 7]");
+        tile = params.l1_tile;
+    }
+    constexpr std::uint32_t dv_bits  = hal::to_underlying(DV);
+    constexpr std::uint32_t tile_inc = Increment ? 1u : 0u;
+
+    if constexpr (R == Route::SrcA)
+    {
+        return hal::detail::make_operation(TT_OP_UNPACR0_STRIDE(DstRowInc, tile, tile_inc, RowMaskReg, params.l1_row, Id, dv_bits));
+    }
+    else if constexpr (R == Route::SrcB)
+    {
+        return hal::detail::make_operation(TT_OP_UNPACR1_STRIDE(DstRowInc, tile, tile_inc, RowMaskReg, params.l1_row, Id, dv_bits));
+    }
+    else if constexpr (R == Route::SrcS)
+    {
+        return hal::detail::make_operation(TT_OP_UNPACR2_STRIDE(DstRowInc, tile, tile_inc, RowMaskReg, params.l1_row, Id, dv_bits));
+    }
+    else
+    {
+        return hal::detail::make_operation(TT_OP_UNPACR_DEST_STRIDE(DstRowInc, tile, tile_inc, RowMaskReg, params.l1_row, Id, dv_bits));
     }
 }
 
-template <DataValid DV, std::uint32_t UnpackType, bool Increment>
-inline constexpr __attribute__((always_inline)) hal::Operation encode_tile_misc(
-    const hal::tdma::BufferDescriptorId bd, const std::uint32_t src_tile, const std::uint32_t dst_tile, const std::uint32_t row_bcast_idx)
+template <BroadcastRow Source>
+constexpr std::uint32_t broadcast_index()
+{
+    static_assert(Source.src_face <= hal::tdma::FACE_IDX_MAX, "UNPACR_TILE_MISC src_face must be in [0, 3]");
+    static_assert(Source.src_row <= hal::tdma::ROW_IDX_MAX, "UNPACR_TILE_MISC src_row must be in [0, 15]");
+    return (Source.src_row << 2u) | Source.src_face;
+}
+
+template <DataValid DV, std::uint32_t UnpackType, std::uint32_t RowIndex, std::uint32_t Id>
+inline constexpr __attribute__((always_inline)) hal::Operation encode_tile_misc(hal::tdma::BufferDescriptorSlot<Id>, const Tile params)
 {
     static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
-    hal::tdma::detail::validate_bd(bd);
-    hal::detail::require(src_tile <= MISC_SRC_TILE_MAX, "UNPACR_TILE_MISC src_tile must fit in 5 bits (<= 31)");
-    hal::detail::require(dst_tile <= MISC_DST_TILE_MAX, "UNPACR_TILE_MISC dst_tile must fit in 2 bits (<= 3)");
-
-    return hal::detail::make_operation(
-        TT_OP_UNPACR_TILE_MISC(UnpackType, row_bcast_idx, Increment ? 1u : 0u, dst_tile, src_tile, hal::to_underlying(bd), hal::to_underlying(DV)));
+    hal::detail::require(params.src_tile <= MISC_SRC_TILE_MAX, "UNPACR_TILE_MISC src_tile must fit in 5 bits (<= 31)");
+    hal::detail::require(params.dst_tile <= MISC_DST_TILE_MAX, "UNPACR_TILE_MISC dst_tile must fit in 2 bits (<= 3)");
+    return hal::detail::make_operation(TT_OP_UNPACR_TILE_MISC(UnpackType, RowIndex, 0u, params.dst_tile, params.src_tile, Id, hal::to_underlying(DV)));
 }
 
-template <Route R, DataValid DV, bool Increment>
-inline constexpr __attribute__((always_inline)) hal::Operation encode_row_broadcast(const hal::tdma::BufferDescriptorId bd, const RowBroadcast params)
+template <DataValid DV, std::uint32_t UnpackType, std::uint32_t RowIndex, Tile Inc, std::uint32_t Id>
+constexpr hal::Operation encode_tile_misc_inc(hal::tdma::BufferDescriptorSlot<Id>)
 {
-    hal::detail::require(params.src_face <= hal::tdma::FACE_IDX_MAX, "UNPACR_TILE_MISC src_face must be in [0, 3]");
-    hal::detail::require(params.src_row <= hal::tdma::ROW_IDX_MAX, "UNPACR_TILE_MISC src_row must be in [0, 15]");
-
-    constexpr std::uint32_t unpack_type = MISC_TYPE_BCAST_BASE + hal::to_underlying(R);
-    const std::uint32_t row_bcast_idx   = (params.src_row << 2u) | params.src_face;
-    return encode_tile_misc<DV, unpack_type, Increment>(bd, params.src_tile, params.dst_tile, row_bcast_idx);
-}
-
-template <DataValid DV, bool Increment>
-inline constexpr __attribute__((always_inline)) hal::Operation encode_metadata(const hal::tdma::BufferDescriptorId bd, const Tile params)
-{
-    return encode_tile_misc<DV, MISC_TYPE_METADATA, Increment>(bd, params.src_tile, params.dst_tile, 0u /*Row_Bcast_Row_Idx*/);
+    static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
+    static_assert(Inc.src_tile <= MISC_SRC_TILE_MAX, "UNPACR_TILE_MISC src_tile increment must fit in 5 bits (<= 31)");
+    static_assert(Inc.dst_tile <= MISC_DST_TILE_MAX, "UNPACR_TILE_MISC dst_tile increment must fit in 2 bits (<= 3)");
+    return hal::detail::make_operation(TT_OP_UNPACR_TILE_MISC(UnpackType, RowIndex, 1u, Inc.dst_tile, Inc.src_tile, Id, hal::to_underlying(DV)));
 }
 
 /** @brief Return whether `(src, dst)` is a hardware-legal Quasar unpacker gasket format conversion for @p route. */
@@ -469,71 +297,34 @@ constexpr bool is_valid_unpack_conversion(const Route route, const DataFormat sr
     return (dst_bit & allowed) != 0u;
 }
 
-template <Route R, DataValid DV, bool Tilize>
+template <Route R, DataValid DV, hal::tdma::RvConfig Config, bool Tilize, bool Increment>
 inline constexpr __attribute__((always_inline)) RvWords encode_rv_common(
-    const std::uint32_t l1_base_addr_16b,
-    const std::uint32_t l1_addr_or_row_offset,
-    const std::uint32_t dst_row,
-    const DataFormat src_format,
-    const DataFormat dst_format,
-    const hal::tdma::TileSize tile_size,
-    const std::uint32_t tilize_stride,
-    const bool inc_mode,
-    const bool inc_src,
-    const bool inc_dst)
+    const std::uint32_t l1_base_addr_16b, const std::uint32_t l1_addr_or_row_offset, const std::uint32_t dst_row, const std::uint32_t tilize_stride)
 {
+    static_assert(R <= Route::Dest, "RV_UNPACR route must be SrcA, SrcB, SrcS, or Dest");
     static_assert(is_valid(DV), "RV_UNPACR DataValid must be Keep or Set");
     static_assert(!Tilize || R != Route::SrcS, "RV_UNPACR tilize does not support Unpacker2 (SrcS)");
-    hal::detail::require(
-        is_valid_unpack_conversion(R, src_format, dst_format),
+    static_assert(
+        is_valid_unpack_conversion(R, Config.src_format, Config.dst_format),
         "RV_UNPACR (src_format, dst_format) pair is not a legal Quasar unpacker conversion for this route");
-    hal::detail::require(tile_size != hal::tdma::TileSize::Face1x16 || !is_2x_format(dst_format), "RV_UNPACR 2x output formats cannot use TileSize::Face1x16");
+    static_assert(
+        Config.tile_size != hal::tdma::TileSize::Face1x16 || !is_2x_format(Config.dst_format), "RV_UNPACR 2x output formats cannot use TileSize::Face1x16");
 
-    return hal::tdma::detail::encode_rv_words<Tilize>(
-        l1_base_addr_16b,
-        l1_addr_or_row_offset,
-        dst_row,
-        hal::to_underlying(DV),
-        src_format /*l1_format*/,
-        dst_format /*reg_format*/,
-        tile_size,
-        tilize_stride,
-        inc_mode,
-        inc_src /*inc_l1*/,
-        inc_dst /*inc_reg*/,
-        hal::to_underlying(R));
+    return hal::tdma::detail::encode_rv_words<hal::tdma::detail::RvDirection::Unpack, Config, Tilize, Increment, hal::to_underlying(DV), hal::to_underlying(R)>(
+        l1_base_addr_16b, l1_addr_or_row_offset, dst_row, tilize_stride);
 }
 
-template <Route R, DataValid DV, bool Increment>
-inline constexpr __attribute__((always_inline)) RvWords encode_rv_tile(const RvTile transfer)
+template <Route R, DataValid DV, hal::tdma::RvConfig Config, bool Increment>
+inline constexpr __attribute__((always_inline)) RvWords encode_rv_tile(const std::conditional_t<Increment, RvTileInc, RvTile> transfer)
 {
-    return encode_rv_common<R, DV, false>(
-        Increment ? transfer.l1_addr_16b : 0u,
-        Increment ? 0u : transfer.l1_addr_16b,
-        transfer.dst_row,
-        transfer.src_format,
-        transfer.dst_format,
-        transfer.tile_size,
-        0u /*tilize_stride*/,
-        Increment,
-        transfer.inc_src,
-        transfer.inc_dst);
+    return encode_rv_common<R, DV, Config, false, Increment>(
+        Increment ? transfer.l1_addr_16b : 0u, Increment ? 0u : transfer.l1_addr_16b, transfer.dst_row, 0u);
 }
 
-template <Route R, DataValid DV, bool Increment>
-inline constexpr __attribute__((always_inline)) RvWords encode_rv_tilize(const RvTilize transfer)
+template <Route R, DataValid DV, hal::tdma::RvConfig Config, bool Increment>
+inline constexpr __attribute__((always_inline)) RvWords encode_rv_tilize(const std::conditional_t<Increment, RvTilizeInc, RvTilize> transfer)
 {
-    return encode_rv_common<R, DV, true>(
-        transfer.l1_base_addr_16b,
-        transfer.l1_row_offset,
-        transfer.dst_row,
-        transfer.src_format,
-        transfer.dst_format,
-        hal::tdma::TileSize::Tile32x32,
-        transfer.tilize_stride,
-        Increment,
-        transfer.inc_src,
-        transfer.inc_dst);
+    return encode_rv_common<R, DV, Config, true, Increment>(transfer.l1_base_addr_16b, transfer.l1_row_offset, transfer.dst_row, transfer.tilize_stride);
 }
 
 /** @brief Shared transfer surface for one Quasar unpack write route (SrcA, SrcB, SrcS, or Dest). */
@@ -546,66 +337,244 @@ public:
     {
     public:
         /** @brief Encode a non-incrementing tile transfer (`UNPACR{0,1,2,_DEST}_TILE`). */
-        template <DataValid DV>
-        constexpr __attribute__((always_inline)) hal::Operation tile(const hal::tdma::BufferDescriptorId bd, const Tile params = {}) const
+        template <DataValid DV, std::uint32_t Id>
+        constexpr __attribute__((always_inline)) hal::Operation tile(hal::tdma::BufferDescriptorSlot<Id>, const Tile params = {}) const
         {
-            return encode_tile<R, DV, false>(bd, params);
+            static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
+            hal::detail::require(params.src_tile <= hal::tdma::L1_TILE_IDX_MAX, "UNPACR TILE src_tile must fit in 8 bits (<= 255)");
+            hal::detail::require(params.dst_tile <= hal::tdma::REG_TILE_IDX_MAX, "UNPACR TILE dst_tile must fit in 9 bits (<= 511)");
+
+            constexpr std::uint32_t dv_bits = hal::to_underlying(DV);
+
+            if constexpr (R == Route::SrcA)
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR0_TILE(params.dst_tile, params.src_tile, Id, dv_bits));
+            }
+            else if constexpr (R == Route::SrcB)
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR1_TILE(params.dst_tile, params.src_tile, Id, dv_bits));
+            }
+            else if constexpr (R == Route::SrcS)
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR2_TILE(params.dst_tile, params.src_tile, Id, dv_bits));
+            }
+            else
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR_DEST_TILE(params.dst_tile, params.src_tile, Id, dv_bits));
+            }
         }
 
         /** @brief Encode an incrementing-index tile transfer (`UNPACR{0,1,2,_DEST}_TILE_INC`). */
-        template <DataValid DV>
-        constexpr __attribute__((always_inline)) hal::Operation tile_inc(const hal::tdma::BufferDescriptorId bd, const Tile params = {}) const
+        template <DataValid DV, Tile Inc = Tile {}, std::uint32_t Id>
+        constexpr hal::Operation tile_inc(hal::tdma::BufferDescriptorSlot<Id>) const
         {
-            return encode_tile<R, DV, true>(bd, params);
+            static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
+            static_assert(Inc.src_tile <= hal::tdma::L1_TILE_IDX_MAX, "UNPACR TILE src_tile increment must fit in 8 bits (<= 255)");
+            static_assert(Inc.dst_tile <= hal::tdma::REG_TILE_IDX_MAX, "UNPACR TILE dst_tile increment must fit in 9 bits (<= 511)");
+
+            constexpr std::uint32_t dv_bits = hal::to_underlying(DV);
+
+            if constexpr (R == Route::SrcA)
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR0_TILE_INC(Inc.dst_tile, Inc.src_tile, Id, dv_bits));
+            }
+            else if constexpr (R == Route::SrcB)
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR1_TILE_INC(Inc.dst_tile, Inc.src_tile, Id, dv_bits));
+            }
+            else if constexpr (R == Route::SrcS)
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR2_TILE_INC(Inc.dst_tile, Inc.src_tile, Id, dv_bits));
+            }
+            else
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR_DEST_TILE_INC(Inc.dst_tile, Inc.src_tile, Id, dv_bits));
+            }
         }
 
         /** @brief Encode a non-incrementing face transfer (`UNPACR{0,1,2,_DEST}_FACE`). */
-        template <DataValid DV>
-        constexpr __attribute__((always_inline)) hal::Operation face(const hal::tdma::BufferDescriptorId bd, const Face params = {}) const
+        template <
+            DataValid DV,
+            Face Offset                    = Face {},
+            hal::tdma::L1TileStep SrcStep  = hal::tdma::L1TileStep::Step0,
+            hal::tdma::RegTileStep DstStep = hal::tdma::RegTileStep::Step0,
+            std::uint32_t Id>
+        constexpr hal::Operation face(hal::tdma::BufferDescriptorSlot<Id>) const
         {
-            return encode_face<R, DV, false>(bd, params);
+            static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
+            static_assert(Offset.src_face <= hal::tdma::FACE_IDX_MAX, "UNPACR FACE src_face must be in [0, 3]");
+            static_assert(Offset.dst_face <= hal::tdma::FACE_IDX_MAX, "UNPACR FACE dst_face must be in [0, 3]");
+            static_assert(hal::tdma::detail::is_valid(SrcStep), "UNPACR FACE SrcStep must be a valid hal::tdma::L1TileStep");
+            static_assert(hal::tdma::detail::is_valid(DstStep), "UNPACR FACE DstStep must be a valid hal::tdma::RegTileStep");
+
+            constexpr std::uint32_t src_step = hal::to_underlying(SrcStep);
+            constexpr std::uint32_t dst_step = hal::to_underlying(DstStep);
+            constexpr std::uint32_t dv_bits  = hal::to_underlying(DV);
+
+            if constexpr (R == Route::SrcA)
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR0_FACE(Offset.dst_face, Offset.src_face, dst_step, src_step, Id, dv_bits));
+            }
+            else if constexpr (R == Route::SrcB)
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR1_FACE(Offset.dst_face, Offset.src_face, dst_step, src_step, Id, dv_bits));
+            }
+            else if constexpr (R == Route::SrcS)
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR2_FACE(Offset.dst_face, Offset.src_face, dst_step, src_step, Id, dv_bits));
+            }
+            else
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR_DEST_FACE(Offset.dst_face, Offset.src_face, dst_step, src_step, Id, dv_bits));
+            }
         }
 
         /** @brief Encode an incrementing-index face transfer (`UNPACR{0,1,2,_DEST}_FACE_INC`). */
-        template <DataValid DV>
-        constexpr __attribute__((always_inline)) hal::Operation face_inc(const hal::tdma::BufferDescriptorId bd, const Face params = {}) const
+        template <
+            DataValid DV,
+            Face Inc                       = Face {},
+            hal::tdma::L1TileStep SrcStep  = hal::tdma::L1TileStep::Step0,
+            hal::tdma::RegTileStep DstStep = hal::tdma::RegTileStep::Step0,
+            std::uint32_t Id>
+        constexpr hal::Operation face_inc(hal::tdma::BufferDescriptorSlot<Id>) const
         {
-            return encode_face<R, DV, true>(bd, params);
+            static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
+            static_assert(Inc.src_face <= hal::tdma::FACE_IDX_MAX, "UNPACR FACE src_face increment must be in [0, 3]");
+            static_assert(Inc.dst_face <= hal::tdma::FACE_IDX_MAX, "UNPACR FACE dst_face increment must be in [0, 3]");
+            static_assert(hal::tdma::detail::is_valid(SrcStep), "UNPACR FACE SrcStep must be a valid hal::tdma::L1TileStep");
+            static_assert(hal::tdma::detail::is_valid(DstStep), "UNPACR FACE DstStep must be a valid hal::tdma::RegTileStep");
+
+            constexpr std::uint32_t src_step = hal::to_underlying(SrcStep);
+            constexpr std::uint32_t dst_step = hal::to_underlying(DstStep);
+            constexpr std::uint32_t dv_bits  = hal::to_underlying(DV);
+
+            if constexpr (R == Route::SrcA)
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR0_FACE_INC(Inc.dst_face, Inc.src_face, dst_step, src_step, Id, dv_bits));
+            }
+            else if constexpr (R == Route::SrcB)
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR1_FACE_INC(Inc.dst_face, Inc.src_face, dst_step, src_step, Id, dv_bits));
+            }
+            else if constexpr (R == Route::SrcS)
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR2_FACE_INC(Inc.dst_face, Inc.src_face, dst_step, src_step, Id, dv_bits));
+            }
+            else
+            {
+                return hal::detail::make_operation(TT_OP_UNPACR_DEST_FACE_INC(Inc.dst_face, Inc.src_face, dst_step, src_step, Id, dv_bits));
+            }
         }
 
         /** @brief Encode a non-incrementing 16-datum row transfer (`UNPACR{0,1,2,_DEST}_ROW`). */
-        template <DataValid DV>
-        constexpr __attribute__((always_inline)) hal::Operation row(const hal::tdma::BufferDescriptorId bd, const Row params = {}) const
+        template <
+            DataValid DV,
+            Row Offset                     = Row {},
+            hal::tdma::L1TileStep SrcStep  = hal::tdma::L1TileStep::Step0,
+            hal::tdma::RegTileStep DstStep = hal::tdma::RegTileStep::Step0,
+            std::uint32_t Id>
+        constexpr hal::Operation row(hal::tdma::BufferDescriptorSlot<Id>) const
         {
-            return encode_row<R, DV, false>(bd, params);
+            static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
+            static_assert(Offset.src_row <= hal::tdma::ROW_IDX_MAX, "UNPACR ROW src_row must be in [0, 15]");
+            static_assert(Offset.dst_row <= hal::tdma::ROW_IDX_MAX, "UNPACR ROW dst_row must be in [0, 15]");
+            static_assert(Offset.src_face <= hal::tdma::FACE_IDX_MAX, "UNPACR ROW src_face must be in [0, 3]");
+            static_assert(Offset.dst_face <= hal::tdma::FACE_IDX_MAX, "UNPACR ROW dst_face must be in [0, 3]");
+            static_assert(hal::tdma::detail::is_valid(SrcStep), "UNPACR ROW SrcStep must be a valid hal::tdma::L1TileStep");
+            static_assert(hal::tdma::detail::is_valid(DstStep), "UNPACR ROW DstStep must be a valid hal::tdma::RegTileStep");
+
+            constexpr std::uint32_t src_step = hal::to_underlying(SrcStep);
+            constexpr std::uint32_t dst_step = hal::to_underlying(DstStep);
+            constexpr std::uint32_t dv_bits  = hal::to_underlying(DV);
+
+            if constexpr (R == Route::SrcA)
+            {
+                return hal::detail::make_operation(
+                    TT_OP_UNPACR0_ROW(Offset.dst_row, Offset.src_row, Offset.dst_face, Offset.src_face, dst_step, src_step, Id, dv_bits));
+            }
+            else if constexpr (R == Route::SrcB)
+            {
+                return hal::detail::make_operation(
+                    TT_OP_UNPACR1_ROW(Offset.dst_row, Offset.src_row, Offset.dst_face, Offset.src_face, dst_step, src_step, Id, dv_bits));
+            }
+            else if constexpr (R == Route::SrcS)
+            {
+                return hal::detail::make_operation(
+                    TT_OP_UNPACR2_ROW(Offset.dst_row, Offset.src_row, Offset.dst_face, Offset.src_face, dst_step, src_step, Id, dv_bits));
+            }
+            else
+            {
+                return hal::detail::make_operation(
+                    TT_OP_UNPACR_DEST_ROW(Offset.dst_row, Offset.src_row, Offset.dst_face, Offset.src_face, dst_step, src_step, Id, dv_bits));
+            }
         }
 
         /** @brief Encode an incrementing-index 16-datum row transfer (`UNPACR{0,1,2,_DEST}_ROW_INC`). */
-        template <DataValid DV>
-        constexpr __attribute__((always_inline)) hal::Operation row_inc(const hal::tdma::BufferDescriptorId bd, const Row params = {}) const
+        template <
+            DataValid DV,
+            Row Inc                        = Row {},
+            hal::tdma::L1TileStep SrcStep  = hal::tdma::L1TileStep::Step0,
+            hal::tdma::RegTileStep DstStep = hal::tdma::RegTileStep::Step0,
+            std::uint32_t Id>
+        constexpr hal::Operation row_inc(hal::tdma::BufferDescriptorSlot<Id>) const
         {
-            return encode_row<R, DV, true>(bd, params);
+            static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
+            static_assert(Inc.src_row <= hal::tdma::ROW_IDX_MAX, "UNPACR ROW src_row increment must be in [0, 15]");
+            static_assert(Inc.dst_row <= hal::tdma::ROW_IDX_MAX, "UNPACR ROW dst_row increment must be in [0, 15]");
+            static_assert(Inc.src_face <= hal::tdma::FACE_IDX_MAX, "UNPACR ROW src_face increment must be in [0, 3]");
+            static_assert(Inc.dst_face <= hal::tdma::FACE_IDX_MAX, "UNPACR ROW dst_face increment must be in [0, 3]");
+            static_assert(hal::tdma::detail::is_valid(SrcStep), "UNPACR ROW SrcStep must be a valid hal::tdma::L1TileStep");
+            static_assert(hal::tdma::detail::is_valid(DstStep), "UNPACR ROW DstStep must be a valid hal::tdma::RegTileStep");
+
+            constexpr std::uint32_t src_step = hal::to_underlying(SrcStep);
+            constexpr std::uint32_t dst_step = hal::to_underlying(DstStep);
+            constexpr std::uint32_t dv_bits  = hal::to_underlying(DV);
+
+            if constexpr (R == Route::SrcA)
+            {
+                return hal::detail::make_operation(
+                    TT_OP_UNPACR0_ROW_INC(Inc.dst_row, Inc.src_row, Inc.dst_face, Inc.src_face, dst_step, src_step, Id, dv_bits));
+            }
+            else if constexpr (R == Route::SrcB)
+            {
+                return hal::detail::make_operation(
+                    TT_OP_UNPACR1_ROW_INC(Inc.dst_row, Inc.src_row, Inc.dst_face, Inc.src_face, dst_step, src_step, Id, dv_bits));
+            }
+            else if constexpr (R == Route::SrcS)
+            {
+                return hal::detail::make_operation(
+                    TT_OP_UNPACR2_ROW_INC(Inc.dst_row, Inc.src_row, Inc.dst_face, Inc.src_face, dst_step, src_step, Id, dv_bits));
+            }
+            else
+            {
+                return hal::detail::make_operation(
+                    TT_OP_UNPACR_DEST_ROW_INC(Inc.dst_row, Inc.src_row, Inc.dst_face, Inc.src_face, dst_step, src_step, Id, dv_bits));
+            }
         }
 
         /**
          * @brief Encode a non-incrementing-tile strided transfer (`UNPACR{0,1,2,_DEST}_STRIDE`, `Tile_Idx_Inc = 0`).
          *
+         * @tparam DstRowInc: Advance the destination row by `1..15`, or reset it with `0`.
          * @tparam RowMaskReg: Index into `THCON_UNPACKER*_REG1.UnpackStrideRowMask` (`0..7`).
          * @note Does not consume `ArgFifo`; disables Y/Z wraparound (tile counters still wrap at `WrapTileDim` when non-zero).
          */
-        template <DataValid DV, std::uint32_t RowMaskReg = 0u>
-        constexpr __attribute__((always_inline)) hal::Operation stride(const hal::tdma::BufferDescriptorId bd, const Stride params = {}) const
+        template <DataValid DV, std::uint32_t RowMaskReg = 0u, std::uint32_t DstRowInc = 0u, std::uint32_t Id>
+        constexpr __attribute__((always_inline)) hal::Operation stride(hal::tdma::BufferDescriptorSlot<Id> bd, const Stride params = {}) const
         {
-            hal::detail::require(params.l1_tile <= hal::tdma::STRIDE_L1_TILE_MAX, "UNPACR STRIDE l1_tile must be in [0, 7]");
-            return encode_stride_raw<R, DV, RowMaskReg, 0u>(bd, params.l1_row, params.l1_tile, params.dst_row_inc);
+            return encode_stride<R, DV, RowMaskReg, DstRowInc, false, hal::tdma::StrideTileStep::Step1>(bd, params);
         }
 
         /** @brief Encode an incrementing-tile strided transfer (`UNPACR{0,1,2,_DEST}_STRIDE`, `Tile_Idx_Inc = 1`; see @ref stride). */
-        template <DataValid DV, std::uint32_t RowMaskReg = 0u>
-        constexpr __attribute__((always_inline)) hal::Operation stride_inc(const hal::tdma::BufferDescriptorId bd, const StrideInc params = {}) const
+        template <
+            DataValid DV,
+            std::uint32_t RowMaskReg       = 0u,
+            hal::tdma::StrideTileStep Step = hal::tdma::StrideTileStep::Step1,
+            std::uint32_t DstRowInc        = 0u,
+            std::uint32_t Id>
+        constexpr __attribute__((always_inline)) hal::Operation stride_inc(hal::tdma::BufferDescriptorSlot<Id> bd, const StrideInc params = {}) const
         {
-            hal::detail::require(hal::tdma::detail::is_valid(params.l1_tile_inc), "UNPACR STRIDE l1_tile_inc must be a valid hal::tdma::StrideTileStep");
-            return encode_stride_raw<R, DV, RowMaskReg, 1u>(bd, params.l1_row, hal::to_underlying(params.l1_tile_inc), params.dst_row_inc);
+            return encode_stride<R, DV, RowMaskReg, DstRowInc, true, Step>(bd, params);
         }
 
         /**
@@ -617,34 +586,38 @@ public:
          * @tparam Reset: Z-counter reset mask applied after the transfer.
          * @tparam SrcZInc: Source Z-counter post-increment (`0..3`).
          * @tparam DstZInc: Destination Z-counter post-increment (`0..3`).
-         * @note Requires @p bd to be configured with `hal::tdma::TileSize::Tile32x32`; disables face/row (Y/Z) counter wraparound.
+         * @note Requires slot @p Id to be configured with `hal::tdma::TileSize::Tile32x32`; disables face/row (Y/Z) counter wraparound.
          */
-        template <DataValid DV, hal::tdma::ZCounterReset Reset = hal::tdma::ZCounterReset::None, std::uint32_t SrcZInc = 0u, std::uint32_t DstZInc = 0u>
-        constexpr __attribute__((always_inline)) hal::Operation tilize(const hal::tdma::BufferDescriptorId bd) const
+        template <
+            DataValid DV,
+            hal::tdma::ZCounterReset Reset = hal::tdma::ZCounterReset::None,
+            std::uint32_t SrcZInc          = 0u,
+            std::uint32_t DstZInc          = 0u,
+            std::uint32_t Id>
+        constexpr hal::Operation tilize(hal::tdma::BufferDescriptorSlot<Id>) const
         {
             static_assert(R != Route::SrcS, "UNPACR_TILIZE does not support Unpacker2 (SrcS)");
             static_assert(is_valid(DV), "UNPACR_TILIZE DataValid must be Keep or Set");
             static_assert(hal::tdma::detail::is_valid(Reset), "UNPACR_TILIZE ZCounterReset must be None, SrcZ, DstZ, or Both");
             static_assert(SrcZInc <= hal::tdma::Z_INC_MAX, "UNPACR_TILIZE SrcZInc must be in [0, 3]");
             static_assert(DstZInc <= hal::tdma::Z_INC_MAX, "UNPACR_TILIZE DstZInc must be in [0, 3]");
-            hal::tdma::detail::validate_bd(bd);
 
-            return hal::detail::make_operation(TT_OP_UNPACR_TILIZE(
-                0u /*Reserved*/, hal::to_underlying(Reset), DstZInc, SrcZInc, hal::to_underlying(R), hal::to_underlying(bd), hal::to_underlying(DV)));
+            return hal::detail::make_operation(
+                TT_OP_UNPACR_TILIZE(0u /*Reserved*/, hal::to_underlying(Reset), DstZInc, SrcZInc, hal::to_underlying(R), Id, hal::to_underlying(DV)));
         }
 
         /** @brief Encode a non-incrementing row broadcast (`UNPACR_TILE_MISC`, modes 3..6). */
-        template <DataValid DV>
-        constexpr __attribute__((always_inline)) hal::Operation row_broadcast(const hal::tdma::BufferDescriptorId bd, const RowBroadcast params = {}) const
+        template <DataValid DV, BroadcastRow Source = BroadcastRow {}, std::uint32_t Id>
+        constexpr __attribute__((always_inline)) hal::Operation row_broadcast(hal::tdma::BufferDescriptorSlot<Id> bd, const Tile params = {}) const
         {
-            return encode_row_broadcast<R, DV, false>(bd, params);
+            return encode_tile_misc<DV, MISC_TYPE_BCAST_BASE + hal::to_underlying(R), broadcast_index<Source>()>(bd, params);
         }
 
         /** @brief Encode an incrementing-index row broadcast (`UNPACR_TILE_MISC`, modes 3..6). */
-        template <DataValid DV>
-        constexpr __attribute__((always_inline)) hal::Operation row_broadcast_inc(const hal::tdma::BufferDescriptorId bd, const RowBroadcast params = {}) const
+        template <DataValid DV, BroadcastRow Source = BroadcastRow {}, Tile Inc = Tile {}, std::uint32_t Id>
+        constexpr hal::Operation row_broadcast_inc(hal::tdma::BufferDescriptorSlot<Id> bd) const
         {
-            return encode_row_broadcast<R, DV, true>(bd, params);
+            return encode_tile_misc_inc<DV, MISC_TYPE_BCAST_BASE + hal::to_underlying(R), broadcast_index<Source>(), Inc>(bd);
         }
     };
 
@@ -655,111 +628,141 @@ public:
     }
 
     /** @brief Issue a non-incrementing tile transfer (`UNPACR{0,1,2,_DEST}_TILE`). */
-    template <DataValid DV>
-    inline __attribute__((always_inline)) void tile(const hal::tdma::BufferDescriptorId bd, const Tile params = {}) const
+    template <DataValid DV, std::uint32_t Id>
+    inline __attribute__((always_inline)) void tile(hal::tdma::BufferDescriptorSlot<Id> bd, const Tile params = {}) const
     {
         hal::run(Operations {}.template tile<DV>(bd, params));
     }
 
     /** @brief Issue an incrementing-index tile transfer (`UNPACR{0,1,2,_DEST}_TILE_INC`). */
-    template <DataValid DV>
-    inline __attribute__((always_inline)) void tile_inc(const hal::tdma::BufferDescriptorId bd, const Tile params = {}) const
+    template <DataValid DV, Tile Inc = Tile {}, std::uint32_t Id>
+    inline __attribute__((always_inline)) void tile_inc(hal::tdma::BufferDescriptorSlot<Id> bd) const
     {
-        hal::run(Operations {}.template tile_inc<DV>(bd, params));
+        hal::detail::run_immediate<Operations {}.template tile_inc<DV, Inc>(bd)>();
     }
 
     /** @brief Issue a non-incrementing face transfer (`UNPACR{0,1,2,_DEST}_FACE`). */
-    template <DataValid DV>
-    inline __attribute__((always_inline)) void face(const hal::tdma::BufferDescriptorId bd, const Face params = {}) const
+    template <
+        DataValid DV,
+        Face Offset                    = Face {},
+        hal::tdma::L1TileStep SrcStep  = hal::tdma::L1TileStep::Step0,
+        hal::tdma::RegTileStep DstStep = hal::tdma::RegTileStep::Step0,
+        std::uint32_t Id>
+    inline __attribute__((always_inline)) void face(hal::tdma::BufferDescriptorSlot<Id> bd) const
     {
-        hal::run(Operations {}.template face<DV>(bd, params));
+        hal::detail::run_immediate<Operations {}.template face<DV, Offset, SrcStep, DstStep>(bd)>();
     }
 
     /** @brief Issue an incrementing-index face transfer (`UNPACR{0,1,2,_DEST}_FACE_INC`). */
-    template <DataValid DV>
-    inline __attribute__((always_inline)) void face_inc(const hal::tdma::BufferDescriptorId bd, const Face params = {}) const
+    template <
+        DataValid DV,
+        Face Inc                       = Face {},
+        hal::tdma::L1TileStep SrcStep  = hal::tdma::L1TileStep::Step0,
+        hal::tdma::RegTileStep DstStep = hal::tdma::RegTileStep::Step0,
+        std::uint32_t Id>
+    inline __attribute__((always_inline)) void face_inc(hal::tdma::BufferDescriptorSlot<Id> bd) const
     {
-        hal::run(Operations {}.template face_inc<DV>(bd, params));
+        hal::detail::run_immediate<Operations {}.template face_inc<DV, Inc, SrcStep, DstStep>(bd)>();
     }
 
     /** @brief Issue a non-incrementing 16-datum row transfer (`UNPACR{0,1,2,_DEST}_ROW`). */
-    template <DataValid DV>
-    inline __attribute__((always_inline)) void row(const hal::tdma::BufferDescriptorId bd, const Row params = {}) const
+    template <
+        DataValid DV,
+        Row Offset                     = Row {},
+        hal::tdma::L1TileStep SrcStep  = hal::tdma::L1TileStep::Step0,
+        hal::tdma::RegTileStep DstStep = hal::tdma::RegTileStep::Step0,
+        std::uint32_t Id>
+    inline __attribute__((always_inline)) void row(hal::tdma::BufferDescriptorSlot<Id> bd) const
     {
-        hal::run(Operations {}.template row<DV>(bd, params));
+        hal::detail::run_immediate<Operations {}.template row<DV, Offset, SrcStep, DstStep>(bd)>();
     }
 
     /** @brief Issue an incrementing-index 16-datum row transfer (`UNPACR{0,1,2,_DEST}_ROW_INC`). */
-    template <DataValid DV>
-    inline __attribute__((always_inline)) void row_inc(const hal::tdma::BufferDescriptorId bd, const Row params = {}) const
+    template <
+        DataValid DV,
+        Row Inc                        = Row {},
+        hal::tdma::L1TileStep SrcStep  = hal::tdma::L1TileStep::Step0,
+        hal::tdma::RegTileStep DstStep = hal::tdma::RegTileStep::Step0,
+        std::uint32_t Id>
+    inline __attribute__((always_inline)) void row_inc(hal::tdma::BufferDescriptorSlot<Id> bd) const
     {
-        hal::run(Operations {}.template row_inc<DV>(bd, params));
+        hal::detail::run_immediate<Operations {}.template row_inc<DV, Inc, SrcStep, DstStep>(bd)>();
     }
 
     /** @brief Issue a non-incrementing-tile strided transfer (`UNPACR{0,1,2,_DEST}_STRIDE`, `Tile_Idx_Inc = 0`). */
-    template <DataValid DV, std::uint32_t RowMaskReg = 0u>
-    inline __attribute__((always_inline)) void stride(const hal::tdma::BufferDescriptorId bd, const Stride params = {}) const
+    template <DataValid DV, std::uint32_t RowMaskReg = 0u, std::uint32_t DstRowInc = 0u, std::uint32_t Id>
+    inline __attribute__((always_inline)) void stride(hal::tdma::BufferDescriptorSlot<Id> bd, const Stride params = {}) const
     {
-        hal::run(Operations {}.template stride<DV, RowMaskReg>(bd, params));
+        hal::run(Operations {}.template stride<DV, RowMaskReg, DstRowInc>(bd, params));
     }
 
     /** @brief Issue an incrementing-tile strided transfer (`UNPACR{0,1,2,_DEST}_STRIDE`, `Tile_Idx_Inc = 1`). */
-    template <DataValid DV, std::uint32_t RowMaskReg = 0u>
-    inline __attribute__((always_inline)) void stride_inc(const hal::tdma::BufferDescriptorId bd, const StrideInc params = {}) const
+    template <
+        DataValid DV,
+        std::uint32_t RowMaskReg       = 0u,
+        hal::tdma::StrideTileStep Step = hal::tdma::StrideTileStep::Step1,
+        std::uint32_t DstRowInc        = 0u,
+        std::uint32_t Id>
+    inline __attribute__((always_inline)) void stride_inc(hal::tdma::BufferDescriptorSlot<Id> bd, const StrideInc params = {}) const
     {
-        hal::run(Operations {}.template stride_inc<DV, RowMaskReg>(bd, params));
+        hal::run(Operations {}.template stride_inc<DV, RowMaskReg, Step, DstRowInc>(bd, params));
     }
 
     /** @brief Issue a multi-cycle hardware tilize transfer (`UNPACR_TILIZE`; `Unpacker0` / `.to_dest()` / `Unpacker1` only). */
-    template <DataValid DV, hal::tdma::ZCounterReset Reset = hal::tdma::ZCounterReset::None, std::uint32_t SrcZInc = 0u, std::uint32_t DstZInc = 0u>
-    inline __attribute__((always_inline)) void tilize(const hal::tdma::BufferDescriptorId bd) const
+    template <
+        DataValid DV,
+        hal::tdma::ZCounterReset Reset = hal::tdma::ZCounterReset::None,
+        std::uint32_t SrcZInc          = 0u,
+        std::uint32_t DstZInc          = 0u,
+        std::uint32_t Id>
+    inline __attribute__((always_inline)) void tilize(hal::tdma::BufferDescriptorSlot<Id> bd) const
     {
-        hal::run(Operations {}.template tilize<DV, Reset, SrcZInc, DstZInc>(bd));
+        hal::detail::run_immediate<Operations {}.template tilize<DV, Reset, SrcZInc, DstZInc>(bd)>();
     }
 
     /** @brief Issue a non-incrementing row broadcast (`UNPACR_TILE_MISC`, modes 3..6). */
-    template <DataValid DV>
-    inline __attribute__((always_inline)) void row_broadcast(const hal::tdma::BufferDescriptorId bd, const RowBroadcast params = {}) const
+    template <DataValid DV, BroadcastRow Source = BroadcastRow {}, std::uint32_t Id>
+    inline __attribute__((always_inline)) void row_broadcast(hal::tdma::BufferDescriptorSlot<Id> bd, const Tile params = {}) const
     {
-        hal::run(Operations {}.template row_broadcast<DV>(bd, params));
+        hal::run(Operations {}.template row_broadcast<DV, Source>(bd, params));
     }
 
     /** @brief Issue an incrementing-index row broadcast (`UNPACR_TILE_MISC`, modes 3..6). */
-    template <DataValid DV>
-    inline __attribute__((always_inline)) void row_broadcast_inc(const hal::tdma::BufferDescriptorId bd, const RowBroadcast params = {}) const
+    template <DataValid DV, BroadcastRow Source = BroadcastRow {}, Tile Inc = Tile {}, std::uint32_t Id>
+    inline __attribute__((always_inline)) void row_broadcast_inc(hal::tdma::BufferDescriptorSlot<Id> bd) const
     {
-        hal::run(Operations {}.template row_broadcast_inc<DV>(bd, params));
+        hal::detail::run_immediate<Operations {}.template row_broadcast_inc<DV, Source, Inc>(bd)>();
     }
 
     /** @brief Issue direct whole-tile `RV_UNPACR` (`ttrv_unpacr`; see @ref RvTile). */
-    template <DataValid DV>
+    template <DataValid DV, hal::tdma::RvConfig Config>
     inline __attribute__((always_inline)) void rv_unpack(const RvTile transfer) const
     {
-        const RvWords words = encode_rv_tile<R, DV, false>(transfer);
+        const RvWords words = encode_rv_tile<R, DV, Config, false>(transfer);
         asm volatile("ttrv_unpacr %0, %1, %2" : : "r"(words.word0), "r"(words.word1), "r"(words.word2));
     }
 
-    /** @brief Issue counter-indexed whole-tile `RV_UNPACR` (`ttrv_unpacr`; see @ref RvTile). */
-    template <DataValid DV>
-    inline __attribute__((always_inline)) void rv_unpack_inc(const RvTile transfer) const
+    /** @brief Issue counter-indexed whole-tile `RV_UNPACR` (`ttrv_unpacr`; see @ref RvTileInc). */
+    template <DataValid DV, hal::tdma::RvConfig Config>
+    inline __attribute__((always_inline)) void rv_unpack_inc(const RvTileInc transfer) const
     {
-        const RvWords words = encode_rv_tile<R, DV, true>(transfer);
+        const RvWords words = encode_rv_tile<R, DV, Config, true>(transfer);
         asm volatile("ttrv_unpacr %0, %1, %2" : : "r"(words.word0), "r"(words.word1), "r"(words.word2));
     }
 
     /** @brief Issue direct-destination tilize `RV_UNPACR` (`ttrv_unpacr`, `Unpacker0`/`Unpacker1` only; see @ref RvTilize). */
-    template <DataValid DV>
+    template <DataValid DV, hal::tdma::RvConfig Config>
     inline __attribute__((always_inline)) void rv_tilize(const RvTilize transfer) const
     {
-        const RvWords words = encode_rv_tilize<R, DV, false>(transfer);
+        const RvWords words = encode_rv_tilize<R, DV, Config, false>(transfer);
         asm volatile("ttrv_unpacr %0, %1, %2" : : "r"(words.word0), "r"(words.word1), "r"(words.word2));
     }
 
-    /** @brief Issue counter-indexed tilize `RV_UNPACR` (`ttrv_unpacr`, `Unpacker0`/`Unpacker1` only; see @ref RvTilize). */
-    template <DataValid DV>
-    inline __attribute__((always_inline)) void rv_tilize_inc(const RvTilize transfer) const
+    /** @brief Issue counter-indexed tilize `RV_UNPACR` (`ttrv_unpacr`, `Unpacker0`/`Unpacker1` only; see @ref RvTilizeInc). */
+    template <DataValid DV, hal::tdma::RvConfig Config>
+    inline __attribute__((always_inline)) void rv_tilize_inc(const RvTilizeInc transfer) const
     {
-        const RvWords words = encode_rv_tilize<R, DV, true>(transfer);
+        const RvWords words = encode_rv_tilize<R, DV, Config, true>(transfer);
         asm volatile("ttrv_unpacr %0, %1, %2" : : "r"(words.word0), "r"(words.word1), "r"(words.word2));
     }
 };
@@ -795,17 +798,17 @@ public:
     {
     public:
         /** @brief Encode a non-incrementing metadata tile unpack (`UNPACR_TILE_MISC`, mode 0). */
-        template <DataValid DV>
-        constexpr __attribute__((always_inline)) hal::Operation tile(const hal::tdma::BufferDescriptorId bd, const Tile params = {}) const
+        template <DataValid DV, std::uint32_t Id>
+        constexpr __attribute__((always_inline)) hal::Operation tile(hal::tdma::BufferDescriptorSlot<Id> bd, const Tile params = {}) const
         {
-            return detail::encode_metadata<DV, false>(bd, params);
+            return detail::encode_tile_misc<DV, detail::MISC_TYPE_METADATA, 0u>(bd, params);
         }
 
         /** @brief Encode an incrementing-index metadata tile unpack (`UNPACR_TILE_MISC`, mode 0). */
-        template <DataValid DV>
-        constexpr __attribute__((always_inline)) hal::Operation tile_inc(const hal::tdma::BufferDescriptorId bd, const Tile params = {}) const
+        template <DataValid DV, Tile Inc = Tile {}, std::uint32_t Id>
+        constexpr hal::Operation tile_inc(hal::tdma::BufferDescriptorSlot<Id> bd) const
         {
-            return detail::encode_metadata<DV, true>(bd, params);
+            return detail::encode_tile_misc_inc<DV, detail::MISC_TYPE_METADATA, 0u, Inc>(bd);
         }
     };
 
@@ -816,17 +819,17 @@ public:
     }
 
     /** @brief Issue a non-incrementing metadata tile unpack (`UNPACR_TILE_MISC`, mode 0). */
-    template <DataValid DV>
-    inline __attribute__((always_inline)) void tile(const hal::tdma::BufferDescriptorId bd, const Tile params = {}) const
+    template <DataValid DV, std::uint32_t Id>
+    inline __attribute__((always_inline)) void tile(hal::tdma::BufferDescriptorSlot<Id> bd, const Tile params = {}) const
     {
         hal::run(Operations {}.template tile<DV>(bd, params));
     }
 
     /** @brief Issue an incrementing-index metadata tile unpack (`UNPACR_TILE_MISC`, mode 0). */
-    template <DataValid DV>
-    inline __attribute__((always_inline)) void tile_inc(const hal::tdma::BufferDescriptorId bd, const Tile params = {}) const
+    template <DataValid DV, Tile Inc = Tile {}, std::uint32_t Id>
+    inline __attribute__((always_inline)) void tile_inc(hal::tdma::BufferDescriptorSlot<Id> bd) const
     {
-        hal::run(Operations {}.template tile_inc<DV>(bd, params));
+        hal::detail::run_immediate<Operations {}.template tile_inc<DV, Inc>(bd)>();
     }
 };
 
@@ -840,11 +843,13 @@ public:
  *
  * @tparam Eng: Physical unpacker engine (@ref Engine::Unpacker0, Unpacker1, or Unpacker2).
  *
- * @note Addressing convention: non-`_inc` ops (`tile`, `face`, `row`, `stride`, `row_broadcast`)
- *       add their operand as a non-persistent offset onto the engine's current TDMA counter without
- *       modifying that counter. `*_inc` ops address at the current TDMA counter and apply their
- *       operand as a post-increment afterward (`0` holds the counter in place, except `stride_inc`
- *       whose minimum `StrideTileStep` is `Step1`). When `EnableArgFifo` is set in CFG, `ArgFifo`
+ * @note Pass `hal::tdma::buffer_descriptor<Id>` to select the hardware slot. Offsets are
+ *       relative to the current counters. `tile` takes live offsets; `face` and `row` take
+ *       template offsets (default zero), e.g. `face<DataValid::Keep, Face {.src_face = 1u}>(bd)`.
+ *       The `_inc` forms take post-increments as template arguments. Face and row transfers
+ *       also program independent source and destination tile steps in either mode.
+ *       `stride_inc` always advances the L1 tile by at least `StrideTileStep::Step1`.
+ * @note When `EnableArgFifo` is set in CFG, `ArgFifo`
  *       entries are consumed by non-incrementing `tile`, `face`, `row`, and `UNPACR_TILE_MISC`
  *       (`row_broadcast` / `to_metadata()`) — not by `stride` / `stride_inc`.
  * @note Output data formats, transpose, `WrapTileDim`, `Unpacker2` auto-loop, stride row masks /

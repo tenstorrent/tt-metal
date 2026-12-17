@@ -41,20 +41,24 @@ namespace tdma = hal::tdma;
 extern "C" __attribute__((noinline, used)) void pack_constants_packer0()
 {
     pack::Packer0.tile<pack::DataValid::Clear>(tdma::buffer_descriptor<0>, {.src_tile = 12u, .dst_tile = 5u});
-    pack::Packer0.tile_inc<pack::DataValid::Keep>(tdma::buffer_descriptor<1>, {.src_tile = 2u, .dst_tile = 1u});
-    pack::Packer0.face<pack::DataValid::Keep>(
-        tdma::buffer_descriptor<2>, {.src_face = 2u, .dst_face = 1u, .src_tile_inc = tdma::RegTileStep::Step2, .dst_tile_inc = tdma::L1TileStep::Step4});
-    pack::Packer0.face_inc<pack::DataValid::Clear>(
-        tdma::buffer_descriptor<3>, {.src_face = 1u, .dst_face = 0u, .src_tile_inc = tdma::RegTileStep::Step0, .dst_tile_inc = tdma::L1TileStep::Step1});
-    pack::Packer0.row<pack::DataValid::Keep>(
-        tdma::buffer_descriptor<4>,
-        {.src_row = 7u, .dst_row = 3u, .src_face = 1u, .dst_face = 2u, .src_tile_inc = tdma::RegTileStep::Step1, .dst_tile_inc = tdma::L1TileStep::Step8});
-    pack::Packer0.row_inc<pack::DataValid::Clear>(
-        tdma::buffer_descriptor<5>,
-        {.src_row = 1u, .dst_row = 1u, .src_face = 0u, .dst_face = 0u, .src_tile_inc = tdma::RegTileStep::Step4, .dst_tile_inc = tdma::L1TileStep::Step64});
+    pack::Packer0.tile_inc<pack::DataValid::Keep, pack::Tile {.src_tile = 2u, .dst_tile = 1u}>(tdma::buffer_descriptor<1>);
+    pack::Packer0.face<pack::DataValid::Keep, pack::Face {.src_face = 2u, .dst_face = 1u}, tdma::RegTileStep::Step2, tdma::L1TileStep::Step4>(
+        tdma::buffer_descriptor<2>);
+    pack::Packer0.face_inc<pack::DataValid::Clear, pack::Face {.src_face = 1u, .dst_face = 0u}, tdma::RegTileStep::Step0, tdma::L1TileStep::Step1>(
+        tdma::buffer_descriptor<3>);
+    pack::Packer0.row<
+        pack::DataValid::Keep,
+        pack::Row {.src_row = 7u, .dst_row = 3u, .src_face = 1u, .dst_face = 2u},
+        tdma::RegTileStep::Step1,
+        tdma::L1TileStep::Step8>(tdma::buffer_descriptor<4>);
+    pack::Packer0.row_inc<
+        pack::DataValid::Clear,
+        pack::Row {.src_row = 1u, .dst_row = 1u, .src_face = 0u, .dst_face = 0u},
+        tdma::RegTileStep::Step4,
+        tdma::L1TileStep::Step64>(tdma::buffer_descriptor<5>);
     pack::Packer0.stride<pack::DataValid::Keep, pack::StrideSrcRowMode::Offset>(tdma::buffer_descriptor<6>, {.l1_row = 16u, .l1_tile = 5u, .src_row_mul4 = 8u});
-    pack::Packer0.stride_inc<pack::DataValid::Clear, pack::StrideSrcRowMode::Increment>(
-        tdma::buffer_descriptor<7>, {.l1_row = 0u, .l1_tile_inc = tdma::StrideTileStep::Step16, .src_row_mul4 = 0u});
+    pack::Packer0.stride_inc<pack::DataValid::Clear, pack::StrideSrcRowMode::Increment, tdma::StrideTileStep::Step16, 0u>(
+        tdma::buffer_descriptor<7>, {.l1_row = 0u});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_pack_constants_packer0()
@@ -72,15 +76,15 @@ extern "C" __attribute__((noinline, used)) void reference_pack_constants_packer0
 extern "C" __attribute__((noinline, used)) void pack_constants_packer1()
 {
     pack::Packer1.tile<pack::DataValid::Keep>(tdma::buffer_descriptor<8>, {.src_tile = 511u, .dst_tile = 255u});
-    pack::Packer1.tile_inc<pack::DataValid::Clear>(tdma::buffer_descriptor<9>, {.src_tile = 0u, .dst_tile = 4u});
-    pack::Packer1.face<pack::DataValid::Clear>(tdma::buffer_descriptor<10>, {.src_face = 3u, .dst_face = 2u});
-    pack::Packer1.face_inc<pack::DataValid::Keep>(tdma::buffer_descriptor<11>, {.src_face = 1u, .dst_face = 1u, .dst_tile_inc = tdma::L1TileStep::Step32});
-    pack::Packer1.row<pack::DataValid::Clear>(tdma::buffer_descriptor<12>, {.src_row = 15u, .dst_row = 0u, .src_face = 3u, .dst_face = 0u});
-    pack::Packer1.row_inc<pack::DataValid::Keep>(tdma::buffer_descriptor<13>, {.src_row = 2u, .dst_row = 4u, .src_face = 1u, .dst_face = 1u});
-    pack::Packer1.stride<pack::DataValid::Clear, pack::StrideSrcRowMode::Increment>(
-        tdma::buffer_descriptor<14>, {.l1_row = 63u, .l1_tile = 7u, .src_row_mul4 = 63u});
-    pack::Packer1.stride_inc<pack::DataValid::Keep, pack::StrideSrcRowMode::Offset>(
-        tdma::buffer_descriptor<15>, {.l1_row = 4u, .l1_tile_inc = tdma::StrideTileStep::Step128, .src_row_mul4 = 4u});
+    pack::Packer1.tile_inc<pack::DataValid::Clear, pack::Tile {.src_tile = 0u, .dst_tile = 4u}>(tdma::buffer_descriptor<9>);
+    pack::Packer1.face<pack::DataValid::Clear, pack::Face {.src_face = 3u, .dst_face = 2u}>(tdma::buffer_descriptor<10>);
+    pack::Packer1.face_inc<pack::DataValid::Keep, pack::Face {.src_face = 1u, .dst_face = 1u}, tdma::RegTileStep::Step0, tdma::L1TileStep::Step32>(
+        tdma::buffer_descriptor<11>);
+    pack::Packer1.row<pack::DataValid::Clear, pack::Row {.src_row = 15u, .dst_row = 0u, .src_face = 3u, .dst_face = 0u}>(tdma::buffer_descriptor<12>);
+    pack::Packer1.row_inc<pack::DataValid::Keep, pack::Row {.src_row = 2u, .dst_row = 4u, .src_face = 1u, .dst_face = 1u}>(tdma::buffer_descriptor<13>);
+    pack::Packer1.stride<pack::DataValid::Clear, pack::StrideSrcRowMode::Increment, 63u>(tdma::buffer_descriptor<14>, {.l1_row = 63u, .l1_tile = 7u});
+    pack::Packer1.stride_inc<pack::DataValid::Keep, pack::StrideSrcRowMode::Offset, tdma::StrideTileStep::Step128>(
+        tdma::buffer_descriptor<15>, {.l1_row = 4u, .src_row_mul4 = 4u});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_pack_constants_packer1()
@@ -117,37 +121,41 @@ extern "C" __attribute__((noinline, used)) void reference_pack_untilize_and_coun
 }
 
 // -----------------------------------------------------------------------------
-// Runtime BufferDescriptorId, indices, and step enums must match TT_PACR* cleanly
+// Live tile offsets alongside immediate face and row transfers.
 // -----------------------------------------------------------------------------
-extern "C" __attribute__((noinline, used)) void pack_runtime_tile_inc(
-    const tdma::BufferDescriptorId bd, const std::uint32_t src_tile, const std::uint32_t dst_tile)
+extern "C" __attribute__((noinline, used)) void pack_runtime_offsets(const std::uint32_t tile)
 {
-    pack::Packer0.tile_inc<pack::DataValid::Clear>(bd, {.src_tile = src_tile, .dst_tile = 1u});
-    pack::Packer1.tile_inc<pack::DataValid::Clear>(bd, {.src_tile = 0u, .dst_tile = dst_tile});
+    constexpr auto bd = tdma::buffer_descriptor<13>;
+    pack::Packer0.tile<pack::DataValid::Clear>(bd, {.src_tile = tile, .dst_tile = 1u});
+    pack::Packer1.face<pack::DataValid::Keep, pack::Face {.dst_face = 1u}, tdma::RegTileStep::Step2>(bd);
+    pack::Packer0.row<pack::DataValid::Clear, pack::Row {.src_row = 9u}, tdma::RegTileStep::Step0, tdma::L1TileStep::Step4>(bd);
+    pack::Packer0.face<pack::DataValid::Keep>(bd);
+    pack::Packer1.row<pack::DataValid::Clear>(bd);
 }
 
-extern "C" __attribute__((noinline, used)) void reference_pack_runtime_tile_inc(
-    const std::uint32_t bd, const std::uint32_t src_tile, const std::uint32_t dst_tile)
+extern "C" __attribute__((noinline, used)) void reference_pack_runtime_offsets(const std::uint32_t tile)
 {
-    TT_PACR0_TILE_INC(1u, src_tile, bd, 1u);
-    TT_PACR1_TILE_INC(dst_tile, 0u, bd, 1u);
+    TT_PACR0_TILE(1u, tile, 13u, 1u);
+    TTI_PACR1_FACE(1u, 0u, 0u, 2u, 13u, 0u);
+    TTI_PACR0_ROW(0u, 9u, 0u, 0u, 3u, 0u, 13u, 1u);
+    TTI_PACR0_FACE(0u, 0u, 0u, 0u, 13u, 0u);
+    TTI_PACR1_ROW(0u, 0u, 0u, 0u, 0u, 0u, 13u, 1u);
 }
 
-extern "C" __attribute__((noinline, used)) void pack_runtime_stride_and_untilize(
-    const tdma::BufferDescriptorId bd, const std::uint32_t src_row_mul4, const tdma::StrideTileStep step)
+extern "C" __attribute__((noinline, used)) void pack_runtime_stride(const std::uint32_t l1_row, const std::uint32_t tile, const std::uint32_t src_row_mul4)
 {
-    pack::Packer0.stride_inc<pack::DataValid::Clear, pack::StrideSrcRowMode::Increment>(
-        bd, {.l1_row = 0u, .l1_tile_inc = tdma::StrideTileStep::Step1, .src_row_mul4 = src_row_mul4});
-    pack::Packer1.stride_inc<pack::DataValid::Keep, pack::StrideSrcRowMode::Offset>(bd, {.l1_row = 0u, .l1_tile_inc = step, .src_row_mul4 = 0u});
-    pack::Packer0.untilize<pack::DataValid::Keep, tdma::ZCounterReset::SrcZ, 1u, 1u>(bd);
+    constexpr auto bd = tdma::buffer_descriptor<5>;
+    pack::Packer0.stride_inc<pack::DataValid::Clear, pack::StrideSrcRowMode::Increment, tdma::StrideTileStep::Step1, 2u>(bd, {.l1_row = l1_row});
+    pack::Packer1.stride_inc<pack::DataValid::Keep>(bd, {.src_row_mul4 = src_row_mul4});
+    pack::Packer0.stride<pack::DataValid::Keep, pack::StrideSrcRowMode::Increment, 4u>(bd, {.l1_tile = tile});
 }
 
-extern "C" __attribute__((noinline, used)) void reference_pack_runtime_stride_and_untilize(
-    const std::uint32_t bd, const std::uint32_t src_row_mul4, const std::uint32_t step)
+extern "C" __attribute__((noinline, used)) void reference_pack_runtime_stride(
+    const std::uint32_t l1_row, const std::uint32_t tile, const std::uint32_t src_row_mul4)
 {
-    TT_PACR_STRIDE(src_row_mul4, 1u, 0u, 1u, 0u, bd, 0u, 1u);
-    TT_PACR_STRIDE(0u, 0u, step, 1u, 0u, bd, 1u, 0u);
-    TT_PACR_UNTILIZE(0u, 1u, 1u, 1u, 0u, bd, 0u);
+    TT_PACR_STRIDE(2u, 1u, 0u, 1u, l1_row, 5u, 0u, 1u);
+    TT_PACR_STRIDE(src_row_mul4, 0u, 0u, 1u, 0u, 5u, 1u, 0u);
+    TT_PACR_STRIDE(4u, 1u, tile, 0u, 0u, 5u, 0u, 0u);
 }
 
 // -----------------------------------------------------------------------------
@@ -155,13 +163,8 @@ extern "C" __attribute__((noinline, used)) void reference_pack_runtime_stride_an
 // -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void rv_pack_tile(const std::uint32_t tile_addr, const std::uint32_t src_row)
 {
-    pack::Packer0.rv_pack<pack::DataValid::Clear>(pack::RvTile {
-        .l1_addr_16b = tile_addr,
-        .src_row     = src_row,
-        .src_format  = DataFormat::Float32,
-        .dst_format  = DataFormat::Float16_b,
-        .tile_size   = tdma::TileSize::Tile32x32,
-    });
+    constexpr auto config = tdma::RvConfig {.src_format = DataFormat::Float32, .dst_format = DataFormat::Float16_b, .tile_size = tdma::TileSize::Tile32x32};
+    pack::Packer0.rv_pack<pack::DataValid::Clear, config>({.l1_addr_16b = tile_addr, .src_row = src_row});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_rv_pack_tile(const std::uint32_t tile_addr, const std::uint32_t src_row)
@@ -174,14 +177,13 @@ extern "C" __attribute__((noinline, used)) void reference_rv_pack_tile(const std
 
 extern "C" __attribute__((noinline, used)) void rv_pack_inc_mode(const std::uint32_t base_addr)
 {
-    pack::Packer1.rv_pack_inc<pack::DataValid::Clear>(pack::RvTile {
-        .l1_addr_16b = base_addr,
-        .src_format  = DataFormat::Float32,
-        .dst_format  = DataFormat::Tf32,
-        .tile_size   = tdma::TileSize::Face16x16,
-        .inc_src     = false,
-        .inc_dst     = true,
-    });
+    constexpr tdma::RvConfig config {
+        .src_format = DataFormat::Float32,
+        .dst_format = DataFormat::Tf32,
+        .tile_size  = tdma::TileSize::Face16x16,
+        .inc_dst    = true,
+    };
+    pack::Packer1.rv_pack_inc<pack::DataValid::Clear, config>({.l1_addr_16b = base_addr});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_rv_pack_inc_mode(const std::uint32_t base_addr)
@@ -192,22 +194,16 @@ extern "C" __attribute__((noinline, used)) void reference_rv_pack_inc_mode(const
     asm volatile("ttrv_pacr %0, %1, %2" : : "r"(word0), "r"(word1), "r"(word2));
 }
 
-extern "C" __attribute__((noinline, used)) void rv_pack_untilize(const std::uint32_t base_addr, const std::uint32_t stride)
+extern "C" __attribute__((noinline, used)) void rv_pack_untilize(const std::uint32_t base_addr, const std::uint32_t offset, const std::uint32_t stride)
 {
-    pack::Packer0.rv_untilize_inc<pack::DataValid::Keep>(pack::RvUntilize {
-        .l1_base_addr_16b = base_addr,
-        .l1_row_offset    = 0u,
-        .src_format       = DataFormat::Float16_b,
-        .dst_format       = DataFormat::Float16_b,
-        .untilize_stride  = stride,
-        .inc_src          = true,
-        .inc_dst          = true,
-    });
+    constexpr tdma::RvConfig config {.inc_src = true, .inc_dst = true};
+    pack::Packer0.rv_untilize_inc<pack::DataValid::Keep, config>({.l1_base_addr_16b = base_addr, .l1_row_offset = offset, .untilize_stride = stride});
 }
 
-extern "C" __attribute__((noinline, used)) void reference_rv_pack_untilize(const std::uint32_t base_addr, const std::uint32_t stride)
+extern "C" __attribute__((noinline, used)) void reference_rv_pack_untilize(
+    const std::uint32_t base_addr, const std::uint32_t offset, const std::uint32_t stride)
 {
-    const std::uint32_t word0 = 0u;
+    const std::uint32_t word0 = offset << 11u;
     const std::uint32_t word1 = (stride << 16u) | (static_cast<std::uint32_t>(DataFormat::Float16_b) << 8u) | static_cast<std::uint32_t>(DataFormat::Float16_b);
     const std::uint32_t word2 = (1u << 26u) | (1u << 25u) | (1u << 24u) | (1u << 23u) | (base_addr << 2u) | 0u;
     asm volatile("ttrv_pacr %0, %1, %2" : : "r"(word0), "r"(word1), "r"(word2));
@@ -223,8 +219,8 @@ extern "C" __attribute__((noinline, used)) void program_mop_with_pack()
         pack::Packer0.counters().operation().reset_src(),
         hal::mop::loop(
             4u,
-            pack::Packer0.operation().tile_inc<pack::DataValid::Clear>(tdma::buffer_descriptor<0>, {.src_tile = 1u, .dst_tile = 1u}),
-            pack::Packer1.operation().face_inc<pack::DataValid::Clear>(tdma::buffer_descriptor<1>, {.dst_face = 1u})),
+            pack::Packer0.operation().tile_inc<pack::DataValid::Clear, pack::Tile {.src_tile = 1u, .dst_tile = 1u}>(tdma::buffer_descriptor<0>),
+            pack::Packer1.operation().face_inc<pack::DataValid::Clear, pack::Face {.dst_face = 1u}>(tdma::buffer_descriptor<1>)),
         pack::Packer0.operation().untilize<pack::DataValid::Clear, tdma::ZCounterReset::DstZ>(tdma::buffer_descriptor<0>)));
 }
 
@@ -261,31 +257,29 @@ namespace tdma = hal::tdma;
 extern "C" __attribute__((noinline, used)) void assert_valid_constants()
 {
     pack::Packer0.tile<pack::DataValid::Clear>(tdma::buffer_descriptor<31>, {.src_tile = 511u, .dst_tile = 255u});
-    pack::Packer1.face_inc<pack::DataValid::Keep>(
-        tdma::buffer_descriptor<0>, {.src_face = 3u, .dst_face = 3u, .src_tile_inc = tdma::RegTileStep::Step4, .dst_tile_inc = tdma::L1TileStep::Step64});
-    pack::Packer0.row<pack::DataValid::Clear>(tdma::buffer_descriptor<1>, {.src_row = 15u, .dst_row = 15u, .src_face = 3u, .dst_face = 3u});
-    pack::Packer1.stride<pack::DataValid::Keep, pack::StrideSrcRowMode::Increment>(
-        tdma::buffer_descriptor<2>, {.l1_row = 63u, .l1_tile = 7u, .src_row_mul4 = 63u});
-    pack::Packer0.rv_untilize<pack::DataValid::Clear>(pack::RvUntilize {
+    pack::Packer1.face_inc<pack::DataValid::Keep, pack::Face {.src_face = 3u, .dst_face = 3u}, tdma::RegTileStep::Step4, tdma::L1TileStep::Step64>(
+        tdma::buffer_descriptor<0>);
+    pack::Packer0.row<pack::DataValid::Clear, pack::Row {.src_row = 15u, .dst_row = 15u, .src_face = 3u, .dst_face = 3u}>(tdma::buffer_descriptor<1>);
+    pack::Packer1.stride<pack::DataValid::Keep, pack::StrideSrcRowMode::Increment, 63u>(tdma::buffer_descriptor<2>, {.l1_row = 63u, .l1_tile = 7u});
+    constexpr auto config = tdma::RvConfig {.src_format = DataFormat::Float32, .dst_format = DataFormat::MxFp4};
+    pack::Packer0.rv_untilize<pack::DataValid::Clear, config>({
         .l1_base_addr_16b = tdma::L1_ADDR_16B_MAX,
         .l1_row_offset    = tdma::RV_L1_ROW_OFFSET_MAX,
         .src_row          = tdma::RV_REG_ROW_MAX,
-        .src_format       = DataFormat::Float32,
-        .dst_format       = DataFormat::MxFp4,
         .untilize_stride  = tdma::RV_STRIDE_MAX,
     });
 }
 
 // ASSERT-LABEL: <checked_runtime_tile>:
 // ASSERT: ebreak
-extern "C" __attribute__((noinline, used)) void checked_runtime_tile(const tdma::BufferDescriptorId bd, const std::uint32_t dst_tile)
+extern "C" __attribute__((noinline, used)) void checked_runtime_tile(const std::uint32_t dst_tile)
 {
-    pack::Packer0.tile<pack::DataValid::Clear>(bd, {.dst_tile = dst_tile});
+    pack::Packer0.tile<pack::DataValid::Clear>(tdma::buffer_descriptor<0>, {.dst_tile = dst_tile});
 }
 
 // ASSERT-LABEL: <checked_runtime_rv_pack>:
 // ASSERT: ebreak
 extern "C" __attribute__((noinline, used)) void checked_runtime_rv_pack(const std::uint32_t src_row)
 {
-    pack::Packer0.rv_pack<pack::DataValid::Keep>(pack::RvTile {.src_row = src_row});
+    pack::Packer0.rv_pack<pack::DataValid::Keep, tdma::RvConfig {}>({.src_row = src_row});
 }

@@ -30,17 +30,15 @@
 namespace cfg  = hal::cfg;
 namespace tdma = hal::tdma;
 
+constexpr tdma::BufferLayout bf16 {DataFormat::Float16_b, tdma::TileSize::Tile32x32};
+constexpr tdma::BufferLayout fp8_row {DataFormat::Fp8R, tdma::TileSize::Face1x16};
+
 //--- codegen.cpp
 #include "common.h"
 
 extern "C" __attribute__((noinline, used)) void write_mmio_constant_tile32x32()
 {
-    tdma::buffer_descriptor<0>.write({
-        .l1_base_addr_16b  = 0x1234u,
-        .format            = DataFormat::Float16_b,
-        .tile_size         = tdma::TileSize::Tile32x32,
-        .l1_limit_addr_16b = 0u,
-    });
+    tdma::buffer_descriptor<0>.write<bf16>({0x1234u});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_write_mmio_constant_tile32x32()
@@ -56,12 +54,7 @@ extern "C" __attribute__((noinline, used)) void reference_write_mmio_constant_ti
 
 extern "C" __attribute__((noinline, used)) void write_mmio_runtime_base_and_limit(const std::uint32_t base, const std::uint32_t limit)
 {
-    tdma::buffer_descriptor<16>.write({
-        .l1_base_addr_16b  = base,
-        .format            = DataFormat::Fp8R,
-        .tile_size         = tdma::TileSize::Face1x16,
-        .l1_limit_addr_16b = limit,
-    });
+    tdma::buffer_descriptor<16>.write<fp8_row>({base, limit});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_write_mmio_runtime_base_and_limit(const std::uint32_t base, const std::uint32_t limit)
@@ -79,12 +72,8 @@ extern "C" __attribute__((noinline, used)) void reference_write_mmio_runtime_bas
 // RV: ttrv_wrcfg {{.*}},3,0
 extern "C" __attribute__((noinline, used)) void write_rv_wrcfg_constant()
 {
-    tdma::buffer_descriptor<2>.write<cfg::Access::RvWrcfg>({
-        .l1_base_addr_16b  = 0x0400u,
-        .format            = DataFormat::MxFp8P,
-        .tile_size         = tdma::TileSize::Face8x16,
-        .l1_limit_addr_16b = 0x07ffu,
-    });
+    constexpr tdma::BufferLayout layout {DataFormat::MxFp8P, tdma::TileSize::Face8x16};
+    tdma::buffer_descriptor<2>.write<layout, cfg::Access::RvWrcfg>({0x0400u, 0x07ffu});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_write_rv_wrcfg_constant()
@@ -104,12 +93,8 @@ extern "C" __attribute__((noinline, used)) void reference_write_rv_wrcfg_constan
 // RV: ttrv_wrcfg {{.*}},3,0
 extern "C" __attribute__((noinline, used)) void write_rv_wrcfg_runtime(const std::uint32_t base, const std::uint32_t limit)
 {
-    tdma::buffer_descriptor<24>.write<cfg::Access::RvWrcfg>({
-        .l1_base_addr_16b  = base,
-        .format            = DataFormat::Float32,
-        .tile_size         = tdma::TileSize::Tile32x32,
-        .l1_limit_addr_16b = limit,
-    });
+    constexpr tdma::BufferLayout layout {DataFormat::Float32, tdma::TileSize::Tile32x32};
+    tdma::buffer_descriptor<24>.write<layout, cfg::Access::RvWrcfg>({base, limit});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_write_rv_wrcfg_runtime(const std::uint32_t base, const std::uint32_t limit)
@@ -125,24 +110,50 @@ extern "C" __attribute__((noinline, used)) void reference_write_rv_wrcfg_runtime
 
 extern "C" __attribute__((noinline, used)) void write_rmwcib_constant()
 {
-    tdma::buffer_descriptor<6>.write<cfg::Access::TensixCfgUnit>({
-        .l1_base_addr_16b  = 0x01234u,
-        .format            = DataFormat::Float16_b,
-        .tile_size         = tdma::TileSize::Tile32x32,
-        .l1_limit_addr_16b = 0x05678u,
-    });
+    tdma::buffer_descriptor<6>.write<bf16, cfg::Access::TensixCfgUnit>({0x01234u, 0x05678u});
 }
 
 extern "C" __attribute__((noinline, used)) void reference_write_rmwcib_constant()
 {
-    constexpr auto bd = cfg::BufferDescriptorTable[6];
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<bd.L1BaseAddr>(0x01234u),
-        cfg::set<bd.TileFormat>(static_cast<std::uint32_t>(DataFormat::Float16_b)),
-        cfg::set<bd.L1LimitAddr>(0x05678u),
-        cfg::set<bd.TileXDim>(16u),
-        cfg::set<bd.TileYDim>(16u),
-        cfg::set<bd.TileZDim>(4u));
+    constexpr auto w0 = BUFFER_DESCRIPTOR_TABLE_REG6_L1_BASE_ADDR_ADDR32;
+    constexpr auto w1 = BUFFER_DESCRIPTOR_TABLE_REG6_L1_LIMIT_ADDR_ADDR32;
+    constexpr auto w2 = BUFFER_DESCRIPTOR_TABLE_REG6_TILE_Y_DIM_ADDR32;
+    TTI_RMWCIB0(w0, 0xff, 0x34);
+    TTI_RMWCIB1(w0, 0xff, 0x12);
+    TTI_RMWCIB2(w0, 0xff, static_cast<std::uint32_t>(DataFormat::Float16_b) << 4u);
+    TTI_RMWCIB3(w0, 0x0f, 0x00);
+    TTI_RMWCIB0(w1, 0xff, 0x78);
+    TTI_RMWCIB1(w1, 0xff, 0x56);
+    TTI_RMWCIB2(w1, 0xff, 0x00);
+    TTI_RMWCIB3(w1, 0x0f, 0x01);
+    TTI_RMWCIB0(w2, 0xff, 16u);
+    TTI_RMWCIB1(w2, 0xff, 4u);
+}
+
+extern "C" __attribute__((noinline, used)) void write_rmwcib_runtime(const std::uint32_t base, const std::uint32_t limit)
+{
+    tdma::buffer_descriptor<6>.write<bf16, cfg::Access::TensixCfgUnit>({base, limit});
+}
+
+extern "C" __attribute__((noinline, used)) void reference_write_rmwcib_runtime(const std::uint32_t base, const std::uint32_t limit)
+{
+    constexpr auto w0 = BUFFER_DESCRIPTOR_TABLE_REG6_L1_BASE_ADDR_ADDR32;
+    constexpr auto w1 = BUFFER_DESCRIPTOR_TABLE_REG6_L1_LIMIT_ADDR_ADDR32;
+    constexpr auto w2 = BUFFER_DESCRIPTOR_TABLE_REG6_TILE_Y_DIM_ADDR32;
+    // CFG groups the fields by word before extracting the RMWCIB byte lanes.
+    const auto base_word = (base & BUFFER_DESCRIPTOR_TABLE_REG6_L1_BASE_ADDR_MASK) |
+                           (static_cast<std::uint32_t>(DataFormat::Float16_b) << BUFFER_DESCRIPTOR_TABLE_REG6_TILE_FORMAT_SHAMT);
+    const auto limit_word = (limit & BUFFER_DESCRIPTOR_TABLE_REG6_L1_LIMIT_ADDR_MASK) | (16u << BUFFER_DESCRIPTOR_TABLE_REG6_TILE_X_DIM_SHAMT);
+    TT_RMWCIB0(w0, 0xff, base_word & 0xffu);
+    TT_RMWCIB1(w0, 0xff, (base_word >> 8u) & 0xffu);
+    TT_RMWCIB2(w0, 0xff, (base_word >> 16u) & 0xffu);
+    TTI_RMWCIB3(w0, 0x0f, 0x00);
+    TT_RMWCIB0(w1, 0xff, limit_word & 0xffu);
+    TT_RMWCIB1(w1, 0xff, (limit_word >> 8u) & 0xffu);
+    TT_RMWCIB2(w1, 0xff, (limit_word >> 16u) & 0xffu);
+    TTI_RMWCIB3(w1, 0x0f, 0x01);
+    TTI_RMWCIB0(w2, 0xff, 16u);
+    TTI_RMWCIB1(w2, 0xff, 4u);
 }
 
 extern "C" __attribute__((noinline, used)) void write_base_addr_mmio(const std::uint32_t base)
@@ -177,25 +188,36 @@ extern "C" __attribute__((noinline, used)) void reference_write_limit_addr_mmio(
     cfg::write<cfg::Access::MMIO, cfg::BufferDescriptorTable[3].L1LimitAddr>(limit);
 }
 
-extern "C" __attribute__((noinline, used)) void write_format_mmio(const DataFormat format)
+extern "C" __attribute__((noinline, used)) void write_layout_mmio()
 {
-    tdma::buffer_descriptor<4>.write_format(format);
+    tdma::buffer_descriptor<4>.write_layout<fp8_row>();
 }
 
-extern "C" __attribute__((noinline, used)) void reference_write_format_mmio(const DataFormat format)
+extern "C" __attribute__((noinline, used)) void reference_write_layout_mmio()
 {
-    cfg::write<cfg::Access::MMIO, cfg::BufferDescriptorTable[4].TileFormat>(static_cast<std::uint32_t>(format));
+    auto *const regs  = reinterpret_cast<volatile std::uint32_t tt_reg_ptr *>(TENSIX_CFG_BASE);
+    constexpr auto w0 = BUFFER_DESCRIPTOR_TABLE_REG4_TILE_FORMAT_ADDR32;
+    constexpr auto w1 = BUFFER_DESCRIPTOR_TABLE_REG4_TILE_X_DIM_ADDR32;
+    constexpr auto w2 = BUFFER_DESCRIPTOR_TABLE_REG4_TILE_Y_DIM_ADDR32;
+    regs[w0]          = (regs[w0] & ~BUFFER_DESCRIPTOR_TABLE_REG4_TILE_FORMAT_MASK) |
+               (static_cast<std::uint32_t>(DataFormat::Fp8R) << BUFFER_DESCRIPTOR_TABLE_REG4_TILE_FORMAT_SHAMT);
+    regs[w1] = (regs[w1] & ~BUFFER_DESCRIPTOR_TABLE_REG4_TILE_X_DIM_MASK) | (16u << BUFFER_DESCRIPTOR_TABLE_REG4_TILE_X_DIM_SHAMT);
+    regs[w2] = (1u << BUFFER_DESCRIPTOR_TABLE_REG4_TILE_Y_DIM_SHAMT) | (1u << BUFFER_DESCRIPTOR_TABLE_REG4_TILE_Z_DIM_SHAMT);
 }
 
-extern "C" __attribute__((noinline, used)) void write_tile_size_mmio()
+extern "C" __attribute__((noinline, used)) void write_layout_rmwcib()
 {
-    tdma::buffer_descriptor<5>.write_tile_size(tdma::TileSize::Face1x16);
+    tdma::buffer_descriptor<5>.write_layout<bf16, cfg::Access::TensixCfgUnit>();
 }
 
-extern "C" __attribute__((noinline, used)) void reference_write_tile_size_mmio()
+extern "C" __attribute__((noinline, used)) void reference_write_layout_rmwcib()
 {
-    constexpr auto bd = cfg::BufferDescriptorTable[5];
-    cfg::write<cfg::Access::MMIO>(cfg::set<bd.TileXDim>(16u), cfg::set<bd.TileYDim>(1u), cfg::set<bd.TileZDim>(1u));
+    TTI_RMWCIB2(BUFFER_DESCRIPTOR_TABLE_REG5_TILE_FORMAT_ADDR32, 0xf0, static_cast<std::uint32_t>(DataFormat::Float16_b) << 4u);
+    TTI_RMWCIB3(BUFFER_DESCRIPTOR_TABLE_REG5_TILE_FORMAT_ADDR32, 0x0f, 0u);
+    TTI_RMWCIB2(BUFFER_DESCRIPTOR_TABLE_REG5_TILE_X_DIM_ADDR32, 0xf0, 0u);
+    TTI_RMWCIB3(BUFFER_DESCRIPTOR_TABLE_REG5_TILE_X_DIM_ADDR32, 0x0f, 1u);
+    TTI_RMWCIB0(BUFFER_DESCRIPTOR_TABLE_REG5_TILE_Y_DIM_ADDR32, 0xff, 16u);
+    TTI_RMWCIB1(BUFFER_DESCRIPTOR_TABLE_REG5_TILE_Z_DIM_ADDR32, 0xff, 4u);
 }
 
 //--- asserts.cpp
@@ -203,12 +225,7 @@ extern "C" __attribute__((noinline, used)) void reference_write_tile_size_mmio()
 
 extern "C" __attribute__((noinline, used)) void assert_valid_constant_write()
 {
-    tdma::buffer_descriptor<0>.write({
-        .l1_base_addr_16b  = 0x100u,
-        .format            = DataFormat::Float16_b,
-        .tile_size         = tdma::TileSize::Tile32x32,
-        .l1_limit_addr_16b = 0x200u,
-    });
+    tdma::buffer_descriptor<0>.write<bf16>({0x100u, 0x200u});
 }
 
 // ASSERT-LABEL: <assert_valid_constant_write>:
@@ -219,8 +236,7 @@ extern "C" __attribute__((noinline, used)) void assert_valid_constant_fields()
 {
     tdma::buffer_descriptor<0>.write_base_addr(0x100u);
     tdma::buffer_descriptor<0>.write_limit_addr(0x200u);
-    tdma::buffer_descriptor<0>.write_format(DataFormat::Float16_b);
-    tdma::buffer_descriptor<0>.write_tile_size(tdma::TileSize::Face4x16);
+    tdma::buffer_descriptor<0>.write_layout<fp8_row>();
 }
 
 // ASSERT-LABEL: <assert_valid_constant_fields>:
@@ -229,7 +245,7 @@ extern "C" __attribute__((noinline, used)) void assert_valid_constant_fields()
 
 extern "C" __attribute__((noinline, used)) void assert_runtime_base(const std::uint32_t base)
 {
-    tdma::buffer_descriptor<0>.write({.l1_base_addr_16b = base, .format = DataFormat::Float16_b, .tile_size = tdma::TileSize::Tile32x32});
+    tdma::buffer_descriptor<0>.write<bf16>({base});
 }
 
 // ASSERT-LABEL: <assert_runtime_base>:
@@ -237,27 +253,18 @@ extern "C" __attribute__((noinline, used)) void assert_runtime_base(const std::u
 
 extern "C" __attribute__((noinline, used)) void assert_runtime_limit(const std::uint32_t limit)
 {
-    tdma::buffer_descriptor<0>.write(
-        {.l1_base_addr_16b = 0x100u, .format = DataFormat::Float16_b, .tile_size = tdma::TileSize::Tile32x32, .l1_limit_addr_16b = limit});
+    tdma::buffer_descriptor<0>.write<bf16>({0x100u, limit});
 }
 
 // ASSERT-LABEL: <assert_runtime_limit>:
 // ASSERT: ebreak
 
-extern "C" __attribute__((noinline, used)) void assert_runtime_format(const DataFormat format)
+extern "C" __attribute__((noinline, used)) void assert_runtime_range_rmwcib(const std::uint32_t base, const std::uint32_t limit)
 {
-    tdma::buffer_descriptor<0>.write({.l1_base_addr_16b = 0x100u, .format = format, .tile_size = tdma::TileSize::Tile32x32});
+    tdma::buffer_descriptor<0>.write<bf16, cfg::Access::TensixCfgUnit>({base, limit});
 }
 
-// ASSERT-LABEL: <assert_runtime_format>:
-// ASSERT: ebreak
-
-extern "C" __attribute__((noinline, used)) void assert_runtime_tile_size(const tdma::TileSize size)
-{
-    tdma::buffer_descriptor<0>.write({.l1_base_addr_16b = 0x100u, .format = DataFormat::Float16_b, .tile_size = size});
-}
-
-// ASSERT-LABEL: <assert_runtime_tile_size>:
+// ASSERT-LABEL: <assert_runtime_range_rmwcib>:
 // ASSERT: ebreak
 
 extern "C" __attribute__((noinline, used)) void assert_runtime_base_addr_only(const std::uint32_t base)
@@ -268,10 +275,10 @@ extern "C" __attribute__((noinline, used)) void assert_runtime_base_addr_only(co
 // ASSERT-LABEL: <assert_runtime_base_addr_only>:
 // ASSERT: ebreak
 
-extern "C" __attribute__((noinline, used)) void assert_runtime_format_only(const DataFormat format)
+extern "C" __attribute__((noinline, used)) void assert_runtime_limit_addr_only(const std::uint32_t limit)
 {
-    tdma::buffer_descriptor<1>.write_format(format);
+    tdma::buffer_descriptor<1>.write_limit_addr(limit);
 }
 
-// ASSERT-LABEL: <assert_runtime_format_only>:
+// ASSERT-LABEL: <assert_runtime_limit_addr_only>:
 // ASSERT: ebreak

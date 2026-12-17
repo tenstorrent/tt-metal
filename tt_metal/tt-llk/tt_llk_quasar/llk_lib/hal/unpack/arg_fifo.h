@@ -43,16 +43,17 @@ struct IndexOverride
 };
 
 /**
- * @brief Argument-FIFO Mode 1 entry (`ArgFifoMode = 1`): L1 tile address and format override.
+ * @brief Argument-FIFO Mode 1 entry (`ArgFifoMode = 1`): live L1 tile address with a fixed operand format.
  *
  * Overrides the L1 source address and format on non-increment whole-tile `TILE` instructions
  * (`UNPACR{0,1,2,_DEST}_TILE`) when `THCON_UNPACKER*_REG0.EnableArgFifo` and `ArgFifoMode = 1`
  * are set. Mode 1 is not supported on `FACE`, `ROW`, or `UNPACR_TILE_MISC`.
  */
+template <DataFormat Format>
 struct AddressOverride
 {
-    std::uint32_t l1_addr_16b = 0u;                  ///< L1 address in 16-byte units (`<= hal::tdma::L1_ADDR_16B_MAX`).
-    DataFormat format         = DataFormat::Float32; ///< Hardware-legal Quasar L1 data format.
+    static_assert(hal::tdma::is_valid_l1_format(Format), "ArgFifo AddressOverride format must be a valid Quasar L1 DataFormat");
+    std::uint32_t l1_addr_16b = 0u; ///< L1 address in 16-byte units (`<= hal::tdma::L1_ADDR_16B_MAX`).
 };
 
 /** @brief Pack an @ref IndexOverride into the 32-bit Mode 0 argument-FIFO word. */
@@ -65,12 +66,12 @@ constexpr std::uint32_t encode(const IndexOverride entry)
 }
 
 /** @brief Pack an @ref AddressOverride into the 32-bit Mode 1 argument-FIFO word. */
-constexpr std::uint32_t encode(const AddressOverride entry)
+template <DataFormat Format>
+constexpr std::uint32_t encode(const AddressOverride<Format> entry)
 {
     hal::detail::require(
         entry.l1_addr_16b <= hal::tdma::L1_ADDR_16B_MAX, "ArgFifo AddressOverride l1_addr_16b must lie within Quasar L1 (<= hal::tdma::L1_ADDR_16B_MAX)");
-    hal::detail::require(hal::tdma::is_valid_l1_format(entry.format), "ArgFifo AddressOverride format must be a valid Quasar L1 DataFormat");
-    return (static_cast<std::uint32_t>(hal::to_underlying(entry.format)) << 20u) | entry.l1_addr_16b;
+    return (static_cast<std::uint32_t>(hal::to_underlying(Format)) << 20u) | entry.l1_addr_16b;
 }
 
 namespace detail
@@ -105,7 +106,7 @@ constexpr std::uintptr_t arg_fifo_base(const Engine engine)
  *
  * @note Enable/disable and Mode 0 vs. Mode 1 selection are programmed via `hal::cfg::Unpacker*.Reg0`
  *       (`EnableArgFifo`, `ArgFifoMode`) so callers can coalesce them with sibling Reg0 fields.
- * @note Scalar `push` / `push_raw` write to `BASE + 0x30` (`vector_write_port<1>()`) so a single
+ * @note Scalar `push` writes to `BASE + 0x30` (`vector_write_port<1>()`) so a single
  *       32-bit store pushes exactly 1 entry on both vector-capable TRISC0 and scalar TRISC1..3.
  *       Use `vector_write_port<Count>()` (`Count` in `[1, 4]`) only with 128-bit RVV vector stores
  *       on TRISC0; a scalar store to a `Count > 1` port on TRISC0 pushes `Count` entries.
@@ -142,7 +143,7 @@ public:
      * `2` to `BASE + 0x20`, and `1` to `BASE + 0x30`. On scalar TRISC1..3 every port pushes 1 word.
      *
      * @tparam Count: Required number of valid 32-bit words per store (`1..4`).
-     * @note For scalar 32-bit writes, use @ref push or @ref push_raw instead of `vector_write_port`.
+     * @note For scalar 32-bit writes, use @ref push instead of `vector_write_port`.
      */
     template <std::uint32_t Count>
     static inline __attribute__((always_inline)) volatile std::uint32_t* vector_write_port()
@@ -151,22 +152,17 @@ public:
         return reinterpret_cast<volatile std::uint32_t*>(base_address() + (ARG_FIFO_MAX_VECTOR_WORDS - Count) * detail::ARG_FIFO_VECTOR_STRIDE_BYTES);
     }
 
-    /** @brief Push one raw 32-bit argument-FIFO word (safe single-word push on all TRISCs). */
-    inline __attribute__((always_inline)) void push_raw(const std::uint32_t word) const
-    {
-        *vector_write_port<1u>() = word;
-    }
-
     /** @brief Encode and push one Mode 0 @ref IndexOverride entry. */
     inline __attribute__((always_inline)) void push(const IndexOverride entry) const
     {
-        push_raw(encode(entry));
+        *vector_write_port<1u>() = encode(entry);
     }
 
     /** @brief Encode and push one Mode 1 @ref AddressOverride entry. */
-    inline __attribute__((always_inline)) void push(const AddressOverride entry) const
+    template <DataFormat Format>
+    inline __attribute__((always_inline)) void push(const AddressOverride<Format> entry) const
     {
-        push_raw(encode(entry));
+        *vector_write_port<1u>() = encode(entry);
     }
 
     /** @brief Return whether this TRISC's argument FIFO for @p Eng is currently empty. */
