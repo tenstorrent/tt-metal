@@ -92,6 +92,18 @@ static bool eltwise_binary_reuse_move_free = false;
 inline thread_local bool eltwise_binary_reuse_move_free = false;
 #endif
 
+/// The tile shape the move-free whole-tile MOP of the last init covers: rows per face (padded) and number of faces. The MOP runs the face count and row groups
+/// init programmed, so execute asserts that the shape it is given has the same values, as the HiFi path does. Read only by that assert, so a build with asserts
+/// off carries the init store and nothing else. Every init of ELWADD/ELWSUB with DEST_TO_SRCA writes them with @ref eltwise_binary_reuse_move_free. Declared
+/// like it.
+#ifdef ENV_LLK_INFRA
+static std::uint8_t eltwise_binary_reuse_move_free_face_rows = 0;
+static std::uint8_t eltwise_binary_reuse_move_free_num_faces = 0;
+#else
+inline thread_local std::uint8_t eltwise_binary_reuse_move_free_face_rows = 0;
+inline thread_local std::uint8_t eltwise_binary_reuse_move_free_num_faces = 0;
+#endif
+
 /// ELWADD/ELWSUB with DEST_TO_SRCA can skip the Dest->SrcA move: the unpacker zeroes SrcA, so the op accumulates SrcB straight into Dest.
 template <EltwiseBinaryType ELTWISE_BINARY_TYPE, EltwiseBinaryReuseDestType reuse_dest>
 constexpr bool eltwise_binary_reuse_dest_move_free()
@@ -827,6 +839,8 @@ inline void _llk_math_eltwise_binary_init_(
         // Every init of this op and reuse type stores the decision (false with direct indexing), so execute never reads one an earlier init left.
         eltwise_binary_reuse_move_free =
             _llk_math_eltwise_binary_reuse_dest_move_free_selected_<ELTWISE_BINARY_TYPE, reuse_dest, ENABLE_DIRECT_INDEXING>(acc_to_dest);
+        eltwise_binary_reuse_move_free_face_rows = static_cast<std::uint8_t>(padded_face_rows(tensor_shape));
+        eltwise_binary_reuse_move_free_num_faces = static_cast<std::uint8_t>(tensor_shape.total_num_faces());
     }
 
     if constexpr (reuse_dest != EltwiseBinaryReuseDestType::NONE)
@@ -883,6 +897,11 @@ inline void _llk_math_eltwise_binary_(const std::uint32_t tile_idx, const ckerne
         {
             if (eltwise_binary_reuse_move_free)
             {
+                // The MOP init programmed runs init's face count and row groups whatever shape execute is given, so the shapes must agree.
+                LLK_ASSERT(
+                    padded_face_rows(tensor_shape) == eltwise_binary_reuse_move_free_face_rows &&
+                        tensor_shape.total_num_faces() == eltwise_binary_reuse_move_free_num_faces,
+                    "Eltwise binary move-free reuse needs the tile shape init was given");
                 // Whole-tile MOP programmed by init: no Dest->SrcA move, no drain
                 ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
                 _reset_counters_<p_setrwc::SET_ABD_F>();
