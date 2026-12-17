@@ -1,0 +1,91 @@
+TREE tree-4f60c90b109a loader=f6f350795b text_sources=1 vision_sources=1 host_enc_calls=0 spec_sources=0 mtime=12-16
+TREE tree-77a54c85f2b5 loader=f6f350795b text_sources=1 vision_sources=1 host_enc_calls=0 spec_sources=0 mtime=12-09
+TREE tree-a29b7b89691c loader=f6f350795b text_sources=1 vision_sources=1 host_enc_calls=0 spec_sources=0 mtime=12-09
+TREE tree-acdc76cfa3ad loader=f6f350795b text_sources=1 vision_sources=1 host_enc_calls=0 spec_sources=0 mtime=12-16
+TREE tree-b3c81d4fdda5 loader=f6f350795b text_sources=1 vision_sources=1 host_enc_calls=0 spec_sources=0 mtime=12-09
+TREE tree-b8e76868a126 loader=f6f350795b text_sources=1 vision_sources=1 host_enc_calls=0 spec_sources=0 mtime=12-16
+TREE tree-ba296b215de6 loader=f6f350795b text_sources=1 vision_sources=1 host_enc_calls=0 spec_sources=0 mtime=12-09
+TREE tree-ba296b215de6h1 loader=f6f350795b text_sources=1 vision_sources=1 host_enc_calls=1 spec_sources=0 mtime=12-09
+== lane scripts that name the raw text encoder
+bin/box1593.sh:34:    RE='  \./(text_encoder|vae|audio_vae|processor|tokenizer|scheduler|audio_scheduler)/|  \./(model_index|modular_model_index)\.json$' ;;
+bin/box1593.sh:55:  @base) RE='  \./(text_encoder|vae|audio_vae|processor|tokenizer|scheduler|audio_scheduler)/|  \./(model_index|modular_model_index)\.json$' ;;
+t1895/drive1895.py:736:        and sub.startswith(("transformer", "text_encoder"))
+t1895/drive1895.py:1147:        weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
+t1971/job/drive1971.py:651:        parts = ("transformer", "text_encoder", "vae", "audio_vae")
+t2019/job/drive2019.py:209:        weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
+t2003/job/drive1808.py:304:            mesh_device=mesh_device, weights_dir=weights_dir("text_encoder", "vae", "audio_vae"), task=TASK,
+t2028/job/drive2028.py:137:        weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
+t2010/job/drive2010.py:164:        weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
+t1661/drive_flash1661.py:394:        and sub.startswith(("transformer", "text_encoder"))
+t1661/drive_flash1661.py:675:        weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
+t1999/job/drive1999.py:512:        parts = ("transformer", "text_encoder", "vae", "audio_vae")
+in/drive1637.py:375:    if not BUILD and sub.startswith(("transformer", "text_encoder")) and kw.get("get_torch_state_dict") is not None and not tt_model.is_loaded():
+in/drive1637.py:599:        weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
+in/drive_flash.py:311:    if not BUILD and sub.startswith(("transformer", "text_encoder")) and kw.get("get_torch_state_dict") is not None and not tt_model.is_loaded():
+in/drive_flash.py:483:        weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
+in/drive_flash1617.py:330:        and sub.startswith(("transformer", "text_encoder"))
+in/drive_flash1617.py:542:        weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
+in/t1592/drive_t1592.py:142:        if not sub.startswith(("transformer", "comfy_pruned", "text_encoder")) or get0 is None or tt_model.is_loaded():
+in/t1592/drive_t1592.py:159:            **common, weights_dir=weights_dir("text_encoder", "vae", "audio_vae"), dit_fsdp=False, flash_path=FLASH
+in/t1592/drive_t1592.py:163:            **common, weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"), bucket_ladder=LADDER
+in/drive_flash1603.py:241:    if not CONVERT and sub.startswith(("transformer", "text_encoder")) and kw.get("get_torch_state_dict") is not None and not tt_model.is_loaded():
+in/drive_flash1603.py:413:        weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
+in/t1713/drive_flash1713.py:415:    if not BUILD and sub.startswith(("transformer", "text_encoder")) and kw.get("get_torch_state_dict") is not None and not tt_model.is_loaded():
+in/t1713/drive_flash1713.py:625:        weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
+in/drive1612.py:351:    if not BUILD and sub.startswith(("transformer", "text_encoder")) and kw.get("get_torch_state_dict") is not None and not tt_model.is_loaded():
+in/drive1612.py:570:        weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
+== text-encoder device cache variants
+total 48
+drwxrwxrwx  3 smarton smarton  4096 Dec  9 06:18 .
+drwxrwxrwx 13 smarton smarton  4096 Dec 16 23:12 ..
+drwxrwxrwx  2 smarton smarton 40960 Dec  9 06:18 TP4_0_SP8_1_mesh4x8_bf16_FSDP
+total 36
+drwxrwxrwx  3 smarton smarton  4096 Dec  9 06:22 .
+drwxrwxrwx 13 smarton smarton  4096 Dec 16 23:12 ..
+drwxrwxrwx  2 smarton smarton 28672 Dec  9 06:22 TP4_0_SP8_1_mesh4x8_bf16_ca83b56ad1eaa
+== download records of the raw folder
+168
+models/minimax-h3/.cache/huggingface/download/text_encoder
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00007-of-00014.safetensors.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/model.safetensors.index.json.metadata
+models/minimax-h3/.cache/huggingface/download/text_encoder/preprocessor_config.json.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00003-of-00014.safetensors.metadata
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00006-of-00014.safetensors.metadata
+models/minimax-h3/.cache/huggingface/download/text_encoder/model.safetensors.index.json.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00004-of-00014.safetensors.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00011-of-00014.safetensors.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00001-of-00014.safetensors.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/tokenizer_config.json.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/config.json.metadata
+models/minimax-h3/.cache/huggingface/download/text_encoder/chat_template.json.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00011-of-00014.safetensors.metadata
+models/minimax-h3/.cache/huggingface/download/text_encoder/config.json.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00001-of-00014.safetensors.metadata
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00010-of-00014.safetensors.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00005-of-00014.safetensors.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00009-of-00014.safetensors.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00014-of-00014.safetensors.metadata
+models/minimax-h3/.cache/huggingface/download/text_encoder/chat_template.json.metadata
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00006-of-00014.safetensors.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/tokenizer_config.json.metadata
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00012-of-00014.safetensors.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00004-of-00014.safetensors.metadata
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00010-of-00014.safetensors.metadata
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00012-of-00014.safetensors.metadata
+models/minimax-h3/.cache/huggingface/download/text_encoder/model-00008-of-00014.safetensors.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/video_preprocessor_config.json.lock
+models/minimax-h3/.cache/huggingface/download/text_encoder/tokenizer.json.lock
+META /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/.cache/huggingface/download/text_encoder/model-00001-of-00014.safetensors.metadata
+12253298adb81e36757eabebb81d2ba1c0cc70cc
+6b9dfbc930e505402ae9d7e5091a9d7d656cda5f34614f01cfe70bfb0cca27cb
+1796795646.9747317
+== tools
+/usr/bin/sha256sum /usr/bin/dd /usr/bin/ionice /usr/bin/nice 
+64
+ 01:46:39 up 2 days, 10:33,  0 users,  load average: 14.13, 10.31, 8.93
+== jobs of the last 3 h by task folder and tree
+      7 t1971 tree-4f60c90b109a
+      2 t1999 tree-b8e76868a126
+      1 t2003 tree-b8e76868a126
+      4 t2010 tree-b8e76868a126
+LOOKC_DONE

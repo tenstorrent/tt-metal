@@ -1,0 +1,61 @@
+=== t1971/out/j20/run-j20-c1-1216-173354.log lines=1327
+2:Config{cache_path=/mnt/raid/smarton/fasth3-c21u08/home/.cache/ttnn,model_cache_path=/mnt/raid/smarton/fasth3-c21u08/home/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_o
+84:2026-12-17 01:34:04.571 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1619 - building the Qwen3-VL text encoder
+90:2026-12-17 01:34:09.847 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1619 - building the Qwen3-VL vision tower (tp4_sp8)
+95:2026-12-17 01:34:10.004 | INFO     | models.tt_dit.layers.module:load:279 - loading 530 cached weight tensors from '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16'...
+98:2026-12-17 01:34:18.494 | INFO     | models.tt_dit.utils.cache:load_model:412 - loading cache at '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP'.
+99:2026-12-17 01:34:18.494 | INFO     | models.tt_dit.layers.module:load:279 - loading 452 cached weight tensors from '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP'...
+100:2026-12-17 01:34:25.831 | INFO     | models.tt_dit.utils.progress:__exit__:62 - load-cache Qwen3VlTextEncoder: done in 7s
+102:2026-12-17 01:34:25.837 | INFO     | models.tt_dit.layers.module:load:279 - loading 534 cached weight tensors from '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32'...
+105:2026-12-17 01:34:26.498 | INFO     | models.tt_dit.layers.module:load:279 - loading 369 cached weight tensors from '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_cdf37e39efc14'...
+110:2026-12-17 01:34:30.632 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1619 - encoding 2491 presentation tokens on device (2016 of them vision, 2 keyframe(s))
+111:2026-12-17 01:34:30.645 | INFO     | models.tt_dit.utils.cache:load_model:412 - loading cache at '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_ca83b56ad1eaa'.
+112:2026-12-17 01:34:30.646 | INFO     | models.tt_dit.layers.module:load:279 - loading 350 cached weight tensors from '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_ca83b56ad1eaa'...
+113:2026-12-17 01:34:31.135 | INFO     | models.tt_dit.utils.progress:__exit__:62 - load-cache Qwen3VlVisionModel: done in 0s
+126:2026-12-17 01:34:32.857 | INFO     | models.tt_dit.layers.module:load:279 - loading 166 cached weight tensors from '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_c477bd5cb1a55'...
+183:2026-12-17 01:34:54.404 | warning  |              Op | all_gather of tensor dim 0 along mesh axis 0 would interleave the shards of a tensor that shards dim 0 on more than one axis of mesh MeshShape([4, 8]) (label TensorTopology(distribution_shape=MeshShape
+185:2026-12-17 01:34:54.501 | error    |              Op | mesh_partition of tensor dim 3 along mesh axis 0, which already shards dim 0 (label TensorTopology(distribution_shape=MeshShape([32]), placements=SmallVector([PlacementShard(0)]), mesh_coords=MeshCoord
+234:2026-12-17 01:34:56.401 | INFO     | mnt.raid.smarton.fasth3-c21u08.t1971.job.drive1971:_append:426 - T1971 ROW {"at": "2026-12-17T01:34:56Z", "label": "j20-c1", "job": "354", "row": "clip", "cell": "fl10p4x", "arm": "fl10p4x-off", "side": "off", "kind": "
+236:2026-12-17 01:34:56.447 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1619 - encoding 2491 presentation tokens on device (2016 of them vision, 2 keyframe(s))
+309:2026-12-17 01:35:08.045 | INFO     | mnt.raid.smarton.fasth3-c21u08.t1971.job.drive1971:_append:426 - T1971 ROW {"at": "2026-12-17T01:35:08Z", "label": "j20-c1", "job": "354", "row": "clip", "cell": "fl10p4x", "arm": "fl10p4x-off", "side": "off", "kind": "
+311:2026-12-17 01:35:08.110 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1619 - encoding 2491 presentation tokens on device (2016 of them vision, 2 keyframe(s))
+385:2026-12-17 01:35:20.102 | INFO     | mnt.raid.smarton.fasth3-c21u08.t1971.job.drive1971:_append:426 - T1971 ROW {"at": "2026-12-17T01:35:20Z", "label": "j20-c1", "job": "354", "row": "clip", "cell": "fl10p4x", "arm": "fl10p4x-off", "side": "off", "kind": "
+387:2026-12-17 01:35:20.142 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1619 - encoding 2491 presentation tokens on device (2016 of them vision, 2 keyframe(s))
+461:2026-12-17 01:35:31.935 | INFO     | mnt.raid.smarton.fasth3-c21u08.t1971.job.drive1971:_append:426 - T1971 ROW {"at": "2026-12-17T01:35:31Z", "label": "j20-c1", "job": "354", "row": "clip", "cell": "fl10p4x", "arm": "fl10p4x-off", "side": "off", "kind": "
+463:2026-12-17 01:35:31.970 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1619 - encoding 2491 presentation tokens on device (2016 of them vision, 2 keyframe(s))
+537:2026-12-17 01:35:43.787 | INFO     | mnt.raid.smarton.fasth3-c21u08.t1971.job.drive1971:_append:426 - T1971 ROW {"at": "2026-12-17T01:35:43Z", "label": "j20-c1", "job": "354", "row": "clip", "cell": "fl10p4x", "arm": "fl10p4x-off", "side": "off", "kind": "
+539:2026-12-17 01:35:43.829 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1619 - encoding 2491 presentation tokens on device (2016 of them vision, 2 keyframe(s))
+=== t2003/out/default/run-1216-130944.log lines=1841
+2:Config{cache_path=/mnt/raid/smarton/fasth3-c21u08/home/.cache/ttnn,model_cache_path=/mnt/raid/smarton/fasth3-c21u08/home/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_o
+172:2026-12-16 21:09:59.744 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1618 - building the Qwen3-VL text encoder
+175:2026-12-16 21:10:00.117 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1618 - building the Qwen3-VL vision tower (tp4_sp8)
+180:2026-12-16 21:10:00.310 | INFO     | models.tt_dit.layers.module:load:279 - loading 500 cached weight tensors from '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9/TP4_0_SP8_1_mesh4x8_bf16'...
+241:2026-12-16 21:10:31.864 | INFO     | models.tt_dit.utils.cache:load_model:412 - loading cache at '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP'.
+242:2026-12-16 21:10:31.865 | INFO     | models.tt_dit.layers.module:load:279 - loading 452 cached weight tensors from '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP'...
+243:2026-12-16 21:10:40.887 | INFO     | models.tt_dit.utils.progress:__exit__:62 - load-cache Qwen3VlTextEncoder: done in 9s
+245:2026-12-16 21:10:40.888 | INFO     | models.tt_dit.layers.module:load:279 - loading 534 cached weight tensors from '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32'...
+248:2026-12-16 21:10:41.522 | INFO     | models.tt_dit.layers.module:load:279 - loading 369 cached weight tensors from '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_cdf37e39efc14'...
+1635:2026-12-16 21:13:57.184 | warning  |              Op | all_gather of tensor dim 0 along mesh axis 0 would interleave the shards of a tensor that shards dim 0 on more than one axis of mesh MeshShape([4, 8]) (label TensorTopology(distribution_shape=MeshShap
+1653:2026-12-16 21:14:01.070 | error    |              Op | mesh_partition of tensor dim 3 along mesh axis 0, which already shards dim 0 (label TensorTopology(distribution_shape=MeshShape([32]), placements=SmallVector([PlacementShard(0)]), mesh_coords=MeshCoor
+=== t2010/out/hf/run-1216-152536.log lines=531
+2:Config{cache_path=/mnt/raid/smarton/fasth3-c21u08/home/.cache/ttnn,model_cache_path=/mnt/raid/smarton/fasth3-c21u08/home/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_o
+84:2026-12-16 23:25:49.216 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1618 - building the Qwen3-VL text encoder
+87:2026-12-16 23:25:49.548 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1618 - building the Qwen3-VL vision tower (tp4_sp8)
+92:2026-12-16 23:25:49.742 | INFO     | models.tt_dit.layers.module:load:279 - loading 534 cached weight tensors from '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0/TP4_0_SP8_1
+145:2026-12-16 23:26:06.725 | INFO     | models.tt_dit.utils.cache:load_model:412 - loading cache at '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP'.
+146:2026-12-16 23:26:06.725 | INFO     | models.tt_dit.layers.module:load:279 - loading 452 cached weight tensors from '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP'...
+147:2026-12-16 23:26:14.013 | INFO     | models.tt_dit.utils.progress:__exit__:62 - load-cache Qwen3VlTextEncoder: done in 7s
+149:2026-12-16 23:26:14.014 | INFO     | models.tt_dit.layers.module:load:279 - loading 534 cached weight tensors from '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32'...
+152:2026-12-16 23:26:14.621 | INFO     | models.tt_dit.layers.module:load:279 - loading 369 cached weight tensors from '/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_cdf37e39efc14'...
+257:2026-12-16 23:26:53.394 | warning  |              Op | all_gather of tensor dim 0 along mesh axis 0 would interleave the shards of a tensor that shards dim 0 on more than one axis of mesh MeshShape([4, 8]) (label TensorTopology(distribution_shape=MeshShape
+259:2026-12-16 23:26:53.504 | error    |              Op | mesh_partition of tensor dim 3 along mesh axis 0, which already shards dim 0 (label TensorTopology(distribution_shape=MeshShape([32]), placements=SmallVector([PlacementShard(0)]), mesh_coords=MeshCoord
+375:2026-12-16 23:27:14.781 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1618 - prompt encode reused: 237 presentation tokens uploaded
+440:2026-12-16 23:27:34.264 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1618 - prompt encode reused: 237 presentation tokens uploaded
+=== trees and job env of the newest jobs
+TREE /mnt/raid/smarton/fasth3-c21u08/tree-4f60c90b109a
+TREE /mnt/raid/smarton/fasth3-c21u08/tree-acdc76cfa3ad
+TREE /mnt/raid/smarton/fasth3-c21u08/tree-b8e76868a126
+TREE /mnt/raid/smarton/fasth3-c21u08/tree-77a54c85f2b5
+TREE /mnt/raid/smarton/fasth3-c21u08/tree-a29b7b89691c
+TREE /mnt/raid/smarton/fasth3-c21u08/tree-b3c81d4fdda5
+LOOKB_DONE

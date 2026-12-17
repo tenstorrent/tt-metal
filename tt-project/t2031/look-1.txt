@@ -1,0 +1,128 @@
+DF avail_mib=213184 epoch=1797471757 2026-12-17 01:42:37 UTC
+MNT /dev/nvme5n1 ext4 rw,noatime
+== text_encoder files: bytes atime_age_min mtime name
+TE d 4096 a=11268min m=2026-12-09 
+TE f 5499 a=11268min m=2026-12-09 chat_template.json
+TE f 1474 a=11268min m=2026-12-09 config.json
+TE f 1671839 a=11268min m=2026-12-09 merges.txt
+TE f 4932328944 a=11268min m=2026-12-09 model-00001-of-00014.safetensors
+TE f 4875990528 a=11268min m=2026-12-09 model-00002-of-00014.safetensors
+TE f 4875990552 a=11268min m=2026-12-09 model-00003-of-00014.safetensors
+TE f 4875990584 a=11268min m=2026-12-09 model-00004-of-00014.safetensors
+TE f 4875990584 a=11268min m=2026-12-09 model-00005-of-00014.safetensors
+TE f 4875990584 a=11268min m=2026-12-09 model-00006-of-00014.safetensors
+TE f 4875990584 a=11268min m=2026-12-09 model-00007-of-00014.safetensors
+TE f 4875990584 a=11268min m=2026-12-09 model-00008-of-00014.safetensors
+TE f 4875990584 a=11268min m=2026-12-09 model-00009-of-00014.safetensors
+TE f 4875990584 a=11267min m=2026-12-09 model-00010-of-00014.safetensors
+TE f 4875990584 a=11267min m=2026-12-09 model-00011-of-00014.safetensors
+TE f 4875990584 a=11267min m=2026-12-09 model-00012-of-00014.safetensors
+TE f 4875990584 a=11267min m=2026-12-09 model-00013-of-00014.safetensors
+TE f 3270697008 a=11267min m=2026-12-09 model-00014-of-00014.safetensors
+TE f 97831 a=11267min m=2026-12-09 model.safetensors.index.json
+TE f 390 a=11267min m=2026-12-09 preprocessor_config.json
+TE f 7032403 a=11267min m=2026-12-09 tokenizer.json
+TE f 11003 a=11267min m=2026-12-09 tokenizer_config.json
+TE f 385 a=11267min m=2026-12-09 video_preprocessor_config.json
+TE f 2776833 a=11267min m=2026-12-09 vocab.json
+TE_LINKS 0 TE_MIB 63635
+== shards by tower (model.safetensors.index.json)
+SHARD model-00001-of-00014.safetensors visual=0 other=43
+SHARD model-00002-of-00014.safetensors visual=0 other=55
+SHARD model-00003-of-00014.safetensors visual=0 other=55
+SHARD model-00004-of-00014.safetensors visual=0 other=55
+SHARD model-00005-of-00014.safetensors visual=0 other=55
+SHARD model-00006-of-00014.safetensors visual=0 other=55
+SHARD model-00007-of-00014.safetensors visual=0 other=55
+SHARD model-00008-of-00014.safetensors visual=0 other=55
+SHARD model-00009-of-00014.safetensors visual=0 other=55
+SHARD model-00010-of-00014.safetensors visual=0 other=55
+SHARD model-00011-of-00014.safetensors visual=0 other=55
+SHARD model-00012-of-00014.safetensors visual=0 other=55
+SHARD model-00013-of-00014.safetensors visual=0 other=55
+SHARD model-00014-of-00014.safetensors visual=351 other=4
+== sibling folders of the raw weights
+MP total 52
+MP drwxrwxr-x 11 smarton smarton 4096 Dec 15 22:27 .
+MP drwxrwxr-x  7 smarton smarton 4096 Dec 16 20:46 ..
+MP drwxrwxr-x  3 smarton smarton 4096 Dec  9 05:53 .cache
+MP drwxrwxr-x  2 smarton smarton 4096 Dec  9 05:53 audio_scheduler
+MP drwxrwxr-x  2 smarton smarton 4096 Dec  9 05:53 audio_vae
+MP -rwxr-sr-x  1 smarton smarton 2936 Sep 24 15:59 model_index.json
+MP -rwxr-sr-x  1 smarton smarton 2935 Sep 24 15:59 modular_model_index.json
+MP drwxrwxr-x  2 smarton smarton 4096 Dec  9 05:53 processor
+MP drwxrwxr-x  2 smarton smarton 4096 Dec  9 05:53 scheduler
+MP drwxrwxr-x  2 smarton smarton 4096 Dec  9 05:55 text_encoder
+MP drwxrwxr-x  2 smarton smarton 4096 Dec  9 05:55 tokenizer
+MP drwxrwxr-x  2 smarton smarton 4096 Dec  9 06:07 transformer
+MP drwxrwxr-x  2 smarton smarton 4096 Dec  9 05:55 vae
+== open files under the lane's raw weights and caches (lsof, every visible process)
+OPEN total=79701 text_encoder_raw=0
+== processes that name the lane (args only)
+PS 2898124      68 smarton  /bin/bash -c  _ttdev_record_exit() { printf '%s' "$?" > '/run/tt-device-broker/jobexit/355.exit' 2>/dev/null || true; } trap _ttdev_record_exit EXIT trap 'exit 143' TERM trap 'exit 130' INT set -e export T
+PS 2898126      67 smarton  bash /mnt/raid/smarton/fasth3-c21u08/t1758/job.sh run list-j2.txt-24a19bc9-1 570 /mnt/raid/smarton/fasth3-c21u08/t1758 -- bash /mnt/raid/smarton/fasth3-c21u08/t1758/drv/box1758.sh folder 1 /mnt/raid/smarto
+PS 2898141      67 smarton  bash /mnt/raid/smarton/fasth3-c21u08/t1758/drv/box1758.sh folder 1 /mnt/raid/smarton/fasth3-c21u08/t1758/in-list-j2.txt-24a19bc9 570
+PS 2898192      67 smarton  /mnt/raid/smarton/fasth3-c21u08/venv/bin/python -u /mnt/raid/smarton/fasth3-c21u08/t1758/drv/score1758.py --backend tt --clips /mnt/raid/smarton/fasth3-c21u08/t1758/out/in-list-j2.txt-24a19bc9/clips.txt --
+== device caches: MiB, newest atime and mtime age
+CACHE cache/dit/minimax-h3 mib=258901 files=4320 a=148min m=148min
+CACHE cache/dit/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0 mib=63577 files=535 a=11090min m=11090min
+CACHE cache/dit/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0 mib=63577 files=535 a=5457min m=5457min
+CACHE cache/dit/minimax-h3/text_encoder mib=48017 files=453 a=11244min m=11244min
+CACHE cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln mib=39542 files=531 a=148min m=148min
+CACHE cache/dit/minimax-h3/transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9 mib=36705 files=501 a=11246min m=11246min
+CACHE cache/dit/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm mib=4690 files=370 a=11239min m=11239min
+CACHE cache/dit/minimax-h3/vision_tower mib=1283 files=352 a=11239min m=11239min
+CACHE cache/dit/minimax-h3/audio_encoder_split-weight_wp3 mib=616 files=174 a=918min m=918min
+CACHE cache/dit/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3 mib=533 files=535 a=11242min m=11242min
+CACHE cache/dit/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc mib=236 files=167 a=11238min m=11238min
+CACHE cache/dit/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44 mib=120 files=167 a=10611min m=10611min
+== newest job logs under the lane (age min, bytes, path)
+LOGS last24h=20
+LOG age=4min kib=265 te=3 raw=9 host=0 miss=15 hit=6 prompt=0 t1971/out/j20/run-j20-c1-1216-173354.log
+LOG age=10min kib=355 te=3 raw=7 host=0 miss=21 hit=4 prompt=0 t1971/out/j19/run-j19-c3-1216-172748.log
+LOG age=23min kib=363 te=3 raw=9 host=0 miss=21 hit=6 prompt=0 t1971/out/j19/run-j19-c2-1216-171419.log
+LOG age=63min kib=513 te=3 raw=9 host=0 miss=41 hit=6 prompt=0 t1971/out/j19/run-j19-c1-1216-163353.log
+LOG age=75min kib=135 te=3 raw=7 host=0 miss=9 hit=4 prompt=0 t1971/out/j17/run-j17-c3-1216-162440.log
+LOG age=84min kib=278 te=3 raw=8 host=0 miss=17 hit=5 prompt=0 t1971/out/j17/run-j17-c2-1216-161330.log
+LOG age=95min kib=182 te=3 raw=8 host=0 miss=9 hit=5 prompt=0 t1971/out/j17/run-j17-c1-1216-160341.log
+LOG age=132min kib=79 te=3 raw=7 host=0 miss=4 hit=4 prompt=0 t2010/out/hfx/run-1216-152801.log
+LOG age=134min kib=93 te=3 raw=7 host=0 miss=4 hit=4 prompt=0 t2010/out/hf/run-1216-152536.log
+LOG age=142min kib=152 te=3 raw=8 host=0 miss=3 hit=5 prompt=0 t1999/out/j1/run-p1-1216-151647.log
+LOG age=147min kib=33 te=3 raw=6 host=0 miss=1 hit=4 prompt=0 t1999/out/j1/run-b1-1216-151135.log
+LOG age=160min kib=57 te=3 raw=7 host=0 miss=2 hit=4 prompt=0 t2003/out/lofi6/run-1216-150021.log
+LOG age=258min kib=56 te=3 raw=7 host=0 miss=2 hit=4 prompt=0 t2003/out/fast/run-1216-132232.log
+LOG age=268min kib=323 te=3 raw=7 host=0 miss=2 hit=4 prompt=0 t2003/out/default/run-1216-130944.log
+== FastH3 folders outside the lane
+OUT /mnt/raid/smarton/c21u08-0100-1209 mib=1 entries=16 newest=10735min notours=0
+OUT /mnt/raid/smarton/cache mib=25983 entries=181398 newest=315min notours=0
+OUT /mnt/raid/smarton/fasth3-c21u08 mib=528299 entries=774020 newest=0min notours=0
+OUT /mnt/raid/smarton/fasth3-checks mib=4783 entries=89940 newest=3263min notours=0
+OUT /mnt/raid/smarton/fasth3-score mib=4712 entries=74987 newest=381min notours=0
+OUT /mnt/raid/smarton/fasth3-t1895 mib=1518 entries=625 newest=1418min notours=0
+OUT /mnt/raid/smarton/fasth3-t1932 mib=4 entries=59 newest=2177min notours=0
+OUT /mnt/raid/smarton/home-moved-t15373 mib=5062 entries=101352 newest=11556min notours=0
+OUT /mnt/raid/smarton/leftover-logs mib=35 entries=5 newest=13181min notours=0
+OUT /mnt/raid/smarton/pip-cache mib=18 entries=261 newest=9594min notours=0
+OUT /mnt/raid/smarton/quad-suite mib=255 entries=9585 newest=3268min notours=0
+OUT /mnt/raid/smarton/rel-t15905-a1 mib=54 entries=324 newest=4256min notours=0
+OUT /mnt/raid/smarton/t mib=0 entries=1 newest=4382min notours=0
+OUT /mnt/raid/smarton/t11811 mib=0 entries=18 newest=5548min notours=0
+OUT /mnt/raid/smarton/t15428 mib=0 entries=7 newest=11464min notours=0
+OUT /mnt/raid/smarton/t15765 mib=548 entries=15078 newest=3514min notours=16
+OUT /mnt/raid/smarton/tmp mib=0 entries=1 newest=3840min notours=0
+OUT /mnt/raid/smarton/traytest-land-out-sudo mib=0 entries=15 newest=4334min notours=0
+OUT /mnt/raid/smarton/ttdiag mib=29 entries=28 newest=10353min notours=0
+OUT /mnt/raid/smarton/ttp-bench-coreprobe mib=0 entries=5 newest=3870min notours=0
+OUT /mnt/raid/smarton/ttp-bench-gsplat mib=55783 entries=234201 newest=1min notours=0
+OUT /mnt/raid/smarton/ttp-bench-optb mib=75392 entries=1925447 newest=151min notours=0
+OUT /mnt/raid/smarton/ttp-checks-env mib=313 entries=17981 newest=4093min notours=0
+OUT /mnt/raid/smarton/ttproject-cache mib=0 entries=4 newest=4382min notours=0
+IN /mnt/raid/smarton/fasth3-c21u08/uv-cache mib=3286 entries=78151 newest_m=11272min newest_a=11272min
+IN /mnt/raid/smarton/fasth3-c21u08/t1758 mib=13711 entries=154073 newest_m=0min newest_a=0min
+IN /mnt/raid/smarton/fasth3-c21u08/t1758/cache/jit mib=10025 entries=116481 newest_m=0min newest_a=0min
+IN /mnt/raid/smarton/fasth3-c21u08/cache/jit mib=28103 entries=225247 newest_m=6min newest_a=6min
+IN /mnt/raid/smarton/fasth3-c21u08/home mib=0 entries=22 newest_m=11260min newest_a=11260min
+IN /mnt/raid/smarton/fasth3-c21u08/venv mib=3073 entries=80927 newest_m=23min newest_a=23min
+IN /mnt/raid/smarton/fasth3-c21u08/out mib=307 entries=256 newest_m=25min newest_a=5362min
+IN /mnt/raid/smarton/fasth3-c21u08/tmp mib=0 entries=51 newest_m=25min newest_a=285min
+LOOK_DONE
