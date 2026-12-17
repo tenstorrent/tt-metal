@@ -507,34 +507,6 @@ def select_bucket(seq_len: int, ladder: tuple[int, ...]) -> int:
     )
 
 
-class _StepWaits:
-    """A stage's waits for its steps on the device. With `ahead`, step i is waited for only once step i + 1 is
-    queued: an event recorded behind step i's ops marks its end, so the device runs on while the host queues.
-    The stage's last step, and every step without `ahead`, is waited for with a full device sync.
-    `done(index, sigma, began)` is called once the device has finished that step."""
-
-    def __init__(self, mesh_device, total: int, ahead: bool, done: Callable[[int, float, float], None]) -> None:
-        self._mesh_device, self._total, self._ahead, self._done = mesh_device, total, ahead, done
-        self._held = None  # the step the device still runs: its index, sigma, event and when its queuing began
-
-    def queued(self, index: int, sigma: float, began: float) -> None:
-        """Call once step `index` is queued whole, the next step's uploads included."""
-        mark = ttnn.record_event(self._mesh_device, 0) if self._ahead and index + 1 < self._total else None
-        if self._held is not None:
-            self._wait(*self._held)
-        self._held = (index, sigma, mark, began)
-        if mark is None:
-            self._wait(*self._held)
-
-    def _wait(self, index: int, sigma: float, mark: object, began: float) -> None:
-        self._held = None
-        if mark is None:
-            ttnn.synchronize_device(self._mesh_device)
-        else:
-            ttnn.event_synchronize(mark)
-        self._done(index, sigma, began)
-
-
 class SeqLen(NamedTuple):
     padded: int
     logical: int
@@ -5623,11 +5595,17 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 # waits for this one only then, so the device does not idle on the host between two steps. The ops
                 # and their order are the same, and a stage's last step is waited for in full, as with `off`.
                 ahead = step_overlap(os.environ) and step_cache is None and not ttnn.using_distributed_env()
+                queued = None  # the step the device still runs: its index, sigma, event and when its queuing began
                 ended = 0.0  # when the device finished the step before
 
-                def step_done(index: int, sigma: float, began: float) -> None:
-                    """Reports step `index`, which the device has finished."""
+                def step_done(index: int, sigma: float, mark: object, began: float) -> None:
+                    """Waits for step `index` on the device (`mark`: its event, None for all queued work), then
+                    reports it."""
                     nonlocal t_first, t_steady, ended
+                    if mark is None:
+                        ttnn.synchronize_device(self.mesh_device)
+                    else:
+                        ttnn.event_synchronize(mark)
                     if ttnn.using_distributed_env():
                         ttnn.distributed_context_barrier()
                     if index == 0:
@@ -5640,7 +5618,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                         t_steady += took
                     on_event(DenoiseStep(step=index + 1, total=len(timesteps), sigma=float(sigma)))
 
-                waits = _StepWaits(self.mesh_device, len(timesteps), ahead, step_done)
                 for i, t in enumerate(
                     tqdm.tqdm(
                         timesteps,
@@ -5731,7 +5708,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                                 )
                     if i + 1 < len(timesteps):
                         upload_levels(i + 1)
-                    waits.queued(i, t, t_step)
+                    mark = ttnn.record_event(self.mesh_device, 0) if ahead and i + 1 < len(timesteps) else None
+                    if queued is not None:
+                        step_done(*queued)
+                    queued = (i, t, mark, t_step)
+                    if mark is None:
+                        step_done(*queued)
+                        queued = None
             finally:
                 if precompute_adaln_modulation:
                     transformer.release_modulation()

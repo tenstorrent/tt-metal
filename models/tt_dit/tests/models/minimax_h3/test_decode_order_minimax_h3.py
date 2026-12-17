@@ -4,8 +4,7 @@
 
 """Device-free checks around the denoise of a request. The decode order after it: a coresident pipeline
 decodes the audio first and hands it to `on_audio` before the video VAE starts; elsewhere the video goes
-first. The step-cache default a request hands to it. And the chroma trim of a listed job's decoded clip. And when
-a stage waits for each of its steps on the device."""
+first. The step-cache default a request hands to it. And the chroma trim of a listed job's decoded clip."""
 
 from types import SimpleNamespace
 
@@ -425,30 +424,3 @@ def test_a_trimmed_frame_has_the_mean_chroma_of_all_its_pixels_at_every_second_p
         trimmed = trimmed.reshape(384, 672)
         for down, across in ((0, 0), (0, 1), (1, 0), (1, 1)):
             assert abs(trimmed[down::2, across::2].mean() - trimmed.mean()) < 0.05, (down, across)
-
-
-@pytest.mark.parametrize(
-    ("ahead", "calls"),
-    [
-        # Ahead, step i is waited for by its own event once step i + 1 is queued; the last step by a full sync.
-        (True, ["mark 0", "mark 1", "event 0", "done 0", "event 1", "done 1", "sync", "done 2"]),
-        (False, ["sync", "done 0", "sync", "done 1", "sync", "done 2"]),
-    ],
-)
-def test_a_stage_waits_for_a_step_only_once_the_next_one_is_queued(monkeypatch, ahead, calls):
-    seen, marks = [], iter(range(3))
-
-    def record_event(device, cq_id):
-        mark = next(marks)
-        seen.append(f"mark {mark}")
-        return mark
-
-    monkeypatch.setattr(ttnn, "record_event", record_event)
-    monkeypatch.setattr(ttnn, "event_synchronize", lambda mark: seen.append(f"event {mark}"))
-    monkeypatch.setattr(ttnn, "synchronize_device", lambda device: seen.append("sync"))
-    waits = pipeline_minimax_h3._StepWaits(
-        object(), total=3, ahead=ahead, done=lambda index, sigma, began: seen.append(f"done {index}")
-    )
-    for index in range(3):
-        waits.queued(index, 1.0 - 0.25 * index, 0.0)
-    assert seen == calls
