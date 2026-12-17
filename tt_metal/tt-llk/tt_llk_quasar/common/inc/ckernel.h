@@ -376,7 +376,11 @@ __attribute__((always_inline)) inline void load_replay_buf(
     // Send in the user's desired instructions
     fn();
 
+    // AIHWE-8776: the TRISC instruction cache can give Tensix a stale instruction, so it stays off unless the build
+    // asks for it.
+#ifdef ENABLE_GATHERING
     enable_gathering();
+#endif
 }
 
 enum class CSR : std::uint16_t
