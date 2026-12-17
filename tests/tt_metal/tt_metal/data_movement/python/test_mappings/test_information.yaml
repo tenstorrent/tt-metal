@@ -1347,6 +1347,45 @@ tests:
       full TL1 latency per access; cached+flush amortizes writes but pays
       ceil(N/64) line flushes.
 
+  913:
+    name: "Quasar IDMA Sweep - Single Core"
+    directory: "quasar_idma_perf"
+    comment: |
+      One DM core copies tiles L1 -> L1 through the IDMA, one transaction per tile,
+      addresses from the hardware address generator, request VC rotating over the 8 IDMA VCs.
+      All tiles issued, then one wait. Bandwidth (bytes/DM cycle) vs tile size 16B..64KB.
+      Timed with rdcycle in the kernel (not the profiler); CSV + plot via
+      quasar_idma_perf/plot_idma_perf.py.
+
+  914:
+    name: "Quasar IDMA Sweep - All Cores"
+    directory: "quasar_idma_perf"
+    comment: |
+      Same as 913 with all 6 user DM cores (DM2..DM7) issuing concurrently, each from its
+      own src/dst region.
+
+  915:
+    name: "Quasar IDMA Packet Sweep - Single Core"
+    directory: "quasar_idma_perf"
+    comment: |
+      One DM core, pipelined IDMA copies as in 913, with MAX_BYTES_IN_PACKET swept per tile
+      size (16B..tile, 1KB..tile for tiles >= 8KB) and the request VC advancing per packet, so
+      one tile is spread over several IDMA engines. Finds the best packet size per tile size.
+
+  916:
+    name: "Quasar IDMA Packet Sweep - All Cores"
+    directory: "quasar_idma_perf"
+    comment: |
+      Same packet-size sweep as 915 with all 6 user DM cores issuing concurrently.
+
+  917:
+    name: "Quasar IDMA Serialized - Single Core"
+    directory: "quasar_idma_perf"
+    comment: |
+      One DM core issues one IDMA transaction, spins on its ack, then issues the next
+      (one transaction in flight): latency per transaction and latency-bound bandwidth vs
+      tile size 16B..64KB, for the default packet size and every MAX_BYTES_IN_PACKET.
+
   918:
     name: "Quasar Narrow-Row Pack Untilize via IDMA"
     directory: "quasar_narrow_row"
@@ -1359,6 +1398,28 @@ tests:
       EngineParity runs the same shapes through the current workaround (one NOC read per
       row) so the comparison in the directory README is like-for-like. Correctness only;
       every shape is checked datum for datum.
+
+  919:
+    name: "Quasar NOC Serialized - Single Core"
+    directory: "quasar_idma_perf"
+    comment: |
+      NOC counterpart of 917: noc_async_write of each tile to the core's own L1 (loopback)
+      followed by noc_async_write_barrier, one transaction in flight. Default write
+      configuration plus a MAX_BYTES_IN_PACKET sweep.
+
+  920:
+    name: "Quasar NOC Sweep - Single Core"
+    directory: "quasar_idma_perf"
+    comment: |
+      NOC counterpart of 913: one DM core issues a loopback noc_async_write per tile, then
+      one write barrier. Bandwidth vs tile size 16B..64KB.
+
+  921:
+    name: "Quasar NOC Sweep - All Cores"
+    directory: "quasar_idma_perf"
+    comment: |
+      NOC counterpart of 914: all 6 user DM cores issue loopback noc_async_writes
+      concurrently.
 
 
   1012:

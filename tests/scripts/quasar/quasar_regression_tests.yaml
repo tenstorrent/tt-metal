@@ -952,6 +952,29 @@ unit_tests_data_movement:
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
+# IDMA performance sweeps (quasar_idma_perf, test ids 913-917, 919-921). One worker core is enough, so they run on 1x3.
+# Emulator bring-up takes 70-130 s of the 180 s session cap; every entry below is sized to 20-60 s of test time, so
+# each runs in its own session (no back2back).
+  - filter: "QuasarIdmaPerf.IDMA_Sweep_SingleCore:QuasarIdmaPerf.IDMA_Sweep_AllCores:QuasarIdmaPerf.IDMA_PacketSweep_SingleCore:QuasarIdmaPerf.IDMA_PacketSweep_AllCores"
+    config: 1x3
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
+  - filter: "QuasarIdmaPerf.IDMA_Serialized_SingleCore:QuasarIdmaPerf.NOC_Serialized_SingleCore:QuasarIdmaPerf.NOC_Sweep_SingleCore:QuasarIdmaPerf.NOC_Sweep_AllCores"
+    config: 1x3
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
+  - filter: "QuasarIdmaPerf.IDMA_Sweep_*_LargeTiles:QuasarIdmaPerf.NOC_Sweep_*_LargeTiles:QuasarIdmaPerf.IDMA_PacketSweep_*_LargeTiles"
+    config: 1x3
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
+  - filter: "QuasarIdmaPerf.IDMA_Serialized_SingleCore_LargeTiles:QuasarIdmaPerf.NOC_Serialized_SingleCore_LargeTiles"
+    config: 1x3
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
 # TensorAccessor transfers through the HW address generator. Needs the 2x3 ATT map (2 workers, DRAM selectors); emu
 # boot does not program the tables, so firmware does. Disabled: the suite (~440 tests) is too long for the emulator
 # regression budget.
