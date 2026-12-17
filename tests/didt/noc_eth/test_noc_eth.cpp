@@ -3,11 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // NOC data integrity from Ethernet sources: the C++ twin of tests/didt/test_noc_integrity.py for the cases
-// from_eth_unicast_burst8, from_eth_unicast_burst1 and from_eth_multicast, run by the didt runner as gtest steps. Same
-// device kernel (tests/tt_metal/tt_metal/deployment/kernels/noc_integrity_kernel.cpp), same NOC_TEST_* settings and
-// the same log lines as the Python test, whose docstring describes the screen. One deliberate difference: when chips
-// do not finish a launch, every one of them is named before the process exits (the Python test names the first such
-// chip).
+// from_eth_unicast (every transaction type at burst 1, then at burst 8) and from_eth_multicast, run by the didt runner
+// as gtest steps. Same device kernel (tests/tt_metal/tt_metal/deployment/kernels/noc_integrity_kernel.cpp), same
+// NOC_TEST_* settings and the same log lines as the Python test, whose docstring describes the screen. Two deliberate
+// differences: when chips do not finish a launch, every one of them is named before the process exits (the Python test
+// names the first such chip); and from_eth_unicast runs two bursts, so its failure, timeout and wedged-chip lines name
+// the burst, and its link report adds "burst N only" when every failing pair failed at one burst.
 
 #include <gtest/gtest.h>
 #include <tt-logger/tt-logger.hpp>
@@ -123,9 +124,7 @@ void NocFromEth::run(noc_eth::Case test_case) {
     }
 }
 
-TEST_F(NocFromEth, UnicastBurst8) { run(noc_eth::Case::UNICAST_BURST8); }
-
-TEST_F(NocFromEth, UnicastBurst1) { run(noc_eth::Case::UNICAST_BURST1); }
+TEST_F(NocFromEth, Unicast) { run(noc_eth::Case::UNICAST); }
 
 TEST_F(NocFromEth, Multicast) { run(noc_eth::Case::MULTICAST); }
 

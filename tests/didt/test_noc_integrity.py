@@ -4,9 +4,9 @@
 
 """NOC data integrity on OpTestBase: finds NOC paths that corrupt data or hang, and names the chip, source, destination
 and NOC affected. It replaces the deployment C++ NOC test (its Noc01 case is the from_tensix_unicast_burst8 case
-here). The Ethernet-source cases, from_eth_unicast_burst8 (the C++ test's Noc00), from_eth_unicast_burst1 and
-from_eth_multicast, moved to the C++ gtest tests/didt/noc_eth (NocFromEth.UnicastBurst8, NocFromEth.UnicastBurst1 and
-NocFromEth.Multicast), with the same settings and log lines.
+here). The Ethernet-source cases moved to the C++ gtest tests/didt/noc_eth, with the same settings and log lines:
+from_eth_unicast (NocFromEth.Unicast: the C++ test's Noc00 and the full transaction-type matrix in one, every type at
+burst 1, then at burst 8) and from_eth_multicast (NocFromEth.Multicast).
 
 On OpTestBase the screen gets the didt harness: determinism checks against a reference and the VF
 sweep (--didt-vf-sweep, --enable-vdd-offsets). Each pass is also judged on its own (status and mismatch counts in every

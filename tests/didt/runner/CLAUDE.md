@@ -133,17 +133,17 @@ Read by the tests the runner launches, never imported by `runner/`:
   (`mla_determinism`) has none: no OpTestBase ND lines to sweep, and config validation refuses fallbacks on it.
   install = weekly (a test keeps the files
   equal). Both end with the NOC integrity steps, named for who sends, unicast or multicast, and the burst
-  (`nd:noc-from-eth-unicast-burst8`, `nd:noc-from-tensix-unicast-burst8`, `nd:noc-from-eth-unicast-burst1`,
+  (`nd:noc-from-eth-unicast`, which runs every type at burst 1 and at burst 8, `nd:noc-from-tensix-unicast-burst8`,
   `nd:noc-from-tensix-unicast-burst1`, `nd:noc-from-tensix-multicast`, `nd:noc-from-eth-multicast`,
   `nd:noc-from-host-multicast`): `vf_sweep` (throttle does not slow a NOC test), then
   diagnostic `env` reruns on a FAIL, except for the multicast steps, which already run all their types from every
   sender. The reruns never
   change the step's status: `noc_all_txns` (`NOC_TEST_TXN_MASK=0xffff`: all 16 transaction types at the step's own
-  burst, for the two burst-8 unicast steps, which run one type) and `noc_every_tensix` (`NOC_TEST_EVERY_TENSIX=1`, 5
-  passes: every Tensix core as a source to every destination, for more routes into each tile; the Python steps only, as
-  the C++ Ethernet steps run no Tensix sources). After the sweep, so it sweeps the
+  burst, for `nd:noc-from-tensix-unicast-burst8`, which runs one type) and `noc_every_tensix`
+  (`NOC_TEST_EVERY_TENSIX=1`, 5 passes: every Tensix core as a source to every destination, for more routes into each
+  tile; the Python steps only, as the C++ Ethernet steps run no Tensix sources). After the sweep, so it sweeps the
   screen's own load. In the weekly health check `vf_sweep` sweeps their ND (`nd:noc-from-tensix-unicast-burst8`); a
-  hang (`nd:noc-from-eth-unicast-burst8`) is reported as HANG on its chip, not swept: slow dispatch runs no triage, so
+  hang (`nd:noc-from-eth-unicast`) is reported as HANG on its chip, not swept: slow dispatch runs no triage, so
   `runner/noc_hang.py` reads the test's own lines (`NOC integrity: chip N (...) timed out|failed pass`,
   `wedged chips: chip N (...)`), joins each named chip on the BDF in its parenthesis (else its metal id) as a `hung`
   device, reason `NOC hang on chip N (<bdf>)`.
