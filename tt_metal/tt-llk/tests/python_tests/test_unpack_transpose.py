@@ -43,6 +43,11 @@ UNPACK_TRANSPOSE_SWEEP = {
         [DataFormat.Bfp8_b, DataFormat.Float16_b],
     )
     + [
+        # Float16 pairs only with Float16_b, the other 16-bit float CB format,
+        # so Float16 CBs are covered without a full cross product.
+        InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
+        InputOutputFormat(DataFormat.Float16, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16),
         InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
         InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
         InputOutputFormat(DataFormat.Int32, DataFormat.Int32),
