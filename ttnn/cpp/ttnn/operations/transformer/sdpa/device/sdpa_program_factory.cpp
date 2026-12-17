@@ -1522,7 +1522,7 @@ void sdpa_core_args(
     writer(a.cu_window);                                        // 9: windowed mask src, or nullptr
     writer(a.cu_window_seqlens_eles);                           // 10: window count + 1
     writer(a.windowed_q_token_offset);                          // 11: global origin of this Q shard
-    writer(a.windowed_q_offset);                                // 12: same, per device, or nullptr
+    writer(a.windowed_q_offset);                                // 12: per device; nullptr: use 11
     // Causal chain tail, parsed by the writer at 13..15.
     if (s.kv_chain_mode >= 2) {
         writer(static_cast<uint32_t>(chain.participates));
