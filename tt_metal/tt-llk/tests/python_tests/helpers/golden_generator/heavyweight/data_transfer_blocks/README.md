@@ -523,7 +523,7 @@ Quasar's L1-to-src mapping in full:
 | `Float32` and `Tf32` | `Tf32` | 8-bit exponent, 10-bit mantissa |
 | all six MX formats | `Float16_b` | **whatever you pack to** |
 | `Int8` `Int16` `Int32` `UInt8` | unchanged | |
-| `Int4` | `Int8` | sign-magnitude S1.3, two per byte with the even datum in the low nibble. The unpacker widens it. |
+| `Int4` | `Int8` | sign-magnitude, bit 3 sign and bits 2:0 magnitude (-7..7), two per byte with the even datum in the low nibble. The unpacker widens it. |
 
 ---
 
