@@ -295,7 +295,8 @@ SparseLayout sparse_make_layout(
         recipes::set_named_arg(layout.compute.named_compile_time_args, "recipe_k_rope_d0", d.vDHt);
     }
     const tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(out_dtype);
-    add_cb(sparse_cb::out_rm, tt::tile_size(out_df), q_tiles * d.vDHt, out_df);
+    // Row-major output: one tile row of heads (compute pushes and the writer drains a tile row at a time).
+    add_cb(sparse_cb::out_rm, tt::tile_size(out_df), d.vDHt, out_df);
     add_cb(sparse_cb::idx, d.topk * t.indices.element_size(), 1, bf);
     add_cb(sparse_cb::ctrl, ::sparse_sdpa::control_message::PAGE_BYTES, ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH, bf);
     add_cb(sparse_cb::kreq, ::sparse_sdpa::gather_request::PAGE_BYTES, ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH, bf);
@@ -421,17 +422,20 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan sparse_resolve_plan_for(
     Plan plan{.split_k = false, .num_used = attrs.worker_core_grid.num_cores()};
     bool found = false;
     // K row staging: one step's rows when the default holds less (compute tilizes a step's rows before its step, so the
-    // reader then gathers the next step's while compute runs this one), the default (one chunk; scaled KV two slabs),
-    // then (unscaled KV) 64 or 32 rows. With less than a step staged the gather serialized with the step (Qwen 3.8 QSA
-    // decode, four 32-key chunks per step: 190 -> 148 us; GLM S40 scaled: 319 -> 294 us). Two steps' rows measured the
-    // same or slower (Kimi K3.1 FP8 H64 S160: 870 vs 837 us).
+    // reader then gathers the next step's while compute runs this one), then (scaled KV) its halvings down to the
+    // default (one chunk; scaled KV two slabs), then (unscaled KV) 64 or 32 rows. With less than a step staged the
+    // gather serialized with the step (Qwen 3.8 QSA decode, four 32-key chunks per step: 190 -> 148 us; GLM S40 scaled:
+    // 319 -> 294 us; Kimi K3.1 scaled H96 k_chunk 256, a chunk's rows instead of two slabs: 641 -> 593 us). Two steps'
+    // rows measured the same or slower (Kimi K3.1 FP8 H64 S160: 870 vs 837 us).
     const auto k_rm_options = [&](uint32_t g) {
         std::vector<uint32_t> options;
         const uint32_t step_rows = g * d.k_chunk;
         const uint32_t default_rows =
             d.scaled_kv ? ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH * tt::constants::TILE_HEIGHT : d.k_chunk;
-        if (step_rows > default_rows && d.paged_pool == 0) {
-            options.push_back(step_rows);
+        for (uint32_t rows = step_rows; rows > default_rows && d.paged_pool == 0; rows /= 2) {
+            if (rows == step_rows || (d.scaled_kv && rows % tt::constants::TILE_HEIGHT == 0)) {
+                options.push_back(rows);
+            }
         }
         options.push_back(0);
         for (const uint32_t rows : {2 * tt::constants::TILE_HEIGHT, tt::constants::TILE_HEIGHT}) {
@@ -445,8 +449,11 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan sparse_resolve_plan_for(
     // KV in Q's row format: a K row stage holds at least one tile row of Q) at the L1 floor. With at most one token per
     // core its Q read is on the critical path, so every tile row of a pass is staged at once (one read barrier, issued
     // with the index row's): H128 S4 sink 32.8 -> 30.5 us. With several tokens per core the reader reads ahead anyway
-    // and the L1 went to K staging (H128 S640 sink 2.66 ms, 2.79 with all of Q staged).
-    std::vector<uint32_t> q_rm_options{2, 1};
+    // and the L1 went to K staging (H128 S640 sink 2.66 ms, 2.79 with all of Q staged). Scaled FP8 row-major KV stages
+    // one: the L1 goes to the K row ring and the KV staging (GLM-5.3 H64 S160 k_chunk 128: 414 vs 426 us; Kimi K3.1 H96
+    // k_chunk 256: two left nothing staged, 499 vs 806 us).
+    std::vector<uint32_t> q_rm_options =
+        d.scaled_kv && d.paged_pool == 0 ? std::vector<uint32_t>{1} : std::vector<uint32_t>{2, 1};
     if (d.Sqt > 2 && d.S <= attrs.worker_core_grid.num_cores()) {
         q_rm_options.insert(q_rm_options.begin(), d.Sqt);
     }
@@ -461,9 +468,10 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan sparse_resolve_plan_for(
         }
         for (const uint32_t g : {group, 1u}) {
             for (const bool fused : {true, false}) {
-                for (const uint32_t q_rm_rows : q_rm_options) {
-                    const auto k_options = k_rm_options(g);
-                    for (const uint32_t k_rm_rows : k_options) {
+                // The deeper K row staging before the Q run-ahead: K is gathered every step, Q once per token.
+                const auto k_options = k_rm_options(g);
+                for (const uint32_t k_rm_rows : k_options) {
+                    for (const uint32_t q_rm_rows : q_rm_options) {
                         // Every Q tile row staged at once only beside the deepest K staging.
                         if (q_rm_rows > 2 && k_rm_rows != k_options.front()) {
                             continue;
