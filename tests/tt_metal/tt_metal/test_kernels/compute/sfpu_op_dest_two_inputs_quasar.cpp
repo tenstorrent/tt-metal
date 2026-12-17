@@ -9,7 +9,7 @@
 //   SFPU_TEST_OP           the op tag, e.g. op::CompFloat<SfpuType::lt>
 //   SFPU_TEST_DEST_LAYOUT  the layout of integer Dest tiles, e.g. sfpi::DataLayout::SM32; float tiles are named by
 //                          their DFBs
-//   SFPU_TEST_OUT_TILE     the Dest tile of the result; 2 unless stated (op::Mask and op::MaskPosinf need 0)
+//   SFPU_TEST_OUT_TILE     the Dest tile of the result; 2 unless stated (the op::Mask and op::MaskPosinf cases state 0)
 //   SFPU_TEST_INIT_VALUES  the values init() takes, if the op has any
 //   SFPU_TEST_TILE_VALUES  the run-time values tile() takes, if the op has any
 

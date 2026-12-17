@@ -34,7 +34,6 @@ inline void _calculate_typecast_fp16b_to_uint16_rows() {
     TTI_SFPSTORE(p_sfpu::LREG1, p_sfpu::sfpmem::UINT16, ADDR_MOD_7, 0, 0);  // Store from lreg[1] into dest register
 }
 
-// Nothing calls this.
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_typecast_fp16b_to_uint16_() {
 #pragma GCC unroll 8

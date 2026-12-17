@@ -27,7 +27,6 @@ struct math_for<op::TypecastInt32ToFp32, LAYOUT> {
 };
 
 // Cast a Dest span in place from sign-magnitude Int32 to Float32.
-// Nothing calls this.
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_typecast_int32_to_fp32_() {
     // Own loop, not SfpuDestOp: this header is included before ckernel_sfpu_dest.h declares SfpuDestOp.

@@ -535,7 +535,7 @@ constexpr auto unary_float_op_tag()
     }
     else if constexpr (OPERATION == SfpuType::prelu)
     {
-        return op::LeakyRelu {};
+        return op::Prelu {};
     }
     else if constexpr (OPERATION == SfpuType::selu)
     {

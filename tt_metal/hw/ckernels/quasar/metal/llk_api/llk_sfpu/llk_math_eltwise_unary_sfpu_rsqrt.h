@@ -9,7 +9,6 @@
 
 namespace ckernel {
 
-// Nothing calls this.
 template <bool APPROXIMATE>
 inline void llk_math_eltwise_unary_sfpu_rsqrt_init() {
     // Run the global SFPU config init followed by rsqrt_init, which programs the full-precision
@@ -17,7 +16,6 @@ inline void llk_math_eltwise_unary_sfpu_rsqrt_init() {
     llk_math_eltwise_unary_sfpu_init<SfpuType::rsqrt>(sfpu::rsqrt_init<APPROXIMATE>);
 }
 
-// Nothing calls this.
 template <
     bool APPROXIMATE,
     bool is_fp32_dest_acc_en,

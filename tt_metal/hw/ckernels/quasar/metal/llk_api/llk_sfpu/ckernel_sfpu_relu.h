@@ -65,7 +65,7 @@ inline std::uint32_t _relu_threshold_bits_(T threshold) {
     }
 }
 
-/** @brief Leaky ReLU / PReLU math policy, out = x for x >= 0, x * slope for x < 0; shared by Dest and SrcS. */
+/** @brief Leaky ReLU math policy, out = x where the sign bit is clear, else x * slope; shared by Dest and SrcS. */
 struct LeakyReluMath {
     using value_type = sfpi::vFloat;
 
@@ -78,7 +78,9 @@ struct LeakyReluMath {
     sfpi_inline static Setup setup(const std::uint32_t slope) { return {Converter::as_float(slope)}; }
 
     sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat in) {
-        v_if(in < 0.0f) { in = in * setup.slope; }
+        // nearby(): a plain sign-bit test (SFPSETCC), so -0.0 and a negative NaN take the multiply too.
+        // The + 0.0f keeps the product in one SFPMAD (x * slope + 0).
+        v_if(sfpi::nearby(sfpi::as<sfpi::vInt>(in) < 0)) { in = in * setup.slope + 0.0f; }
         v_endif;
         return in;
     }

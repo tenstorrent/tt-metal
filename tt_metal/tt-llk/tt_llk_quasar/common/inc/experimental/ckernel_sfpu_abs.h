@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 // AI-generated — run_id: 2026-04-08_abs_quasar_2f52d870
-// Nothing calls this.
 #pragma once
 
 #include "ckernel_trisc_common.h"

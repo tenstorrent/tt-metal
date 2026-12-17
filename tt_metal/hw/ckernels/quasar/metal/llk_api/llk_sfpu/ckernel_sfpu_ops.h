@@ -354,11 +354,14 @@ struct TanhDerivative {};
 /** @brief max(0, x). */
 struct Relu {};
 
-/** @brief x for x >= 0, x * slope below, also prelu. Values: slope as an fp32 bit pattern. */
+/** @brief x where the sign bit is clear, else x * slope. Values: slope as an fp32 bit pattern. */
 struct LeakyRelu {};
 
 /** @brief max(0, min(x, threshold)). Values: threshold as an fp32 bit pattern. */
 struct ReluMax {};
+
+/** @brief x for x >= 0, x * slope below. Values: slope as an fp32 bit pattern. */
+struct Prelu {};
 
 /** @brief x for x >= 0, slope * (exp(x) - 1) below. Values: slope as an fp32 bit pattern. */
 struct Elu {};
@@ -471,10 +474,10 @@ struct CopyDestValue {};
 /** @brief out = x on a float layout. */
 struct Identity {};
 
-/** @brief in0 where the mask in1 is not zero, else 0: float or Int32. On Dest the output tile is in0's. */
+/** @brief in0 where the mask in1 is not zero, else 0: float or Int32. */
 struct Mask {};
 
-/** @brief in0 where the float mask in1 is not zero, else +inf. On Dest the output tile is in0's. */
+/** @brief in0 where the float mask in1 is not zero, else +inf. */
 struct MaskPosinf {};
 
 /** @brief Cast the input layout to TO. An Int32 result is I32 (two's complement) or SM32 (sign-magnitude, SrcS). */

@@ -134,6 +134,35 @@ inline void tanh_init() {
     sfpi::vConstFloatPrgm2 = 0.281917631626129150390625;
 }
 
+// Passes are pipelined (3 slots each): the next pass's load and the previous pass's store sit
+// between an SFPNONLINEAR and its consumer. The store advances Dest through ADDR_MOD_6, set by
+// tanh_init.
+// Values carried between passes are pinned through l_reg[] so the recorded body ends in the state it
+// starts in. Quasar cannot execute while recording, so the body is recorded, then replayed per pass.
+inline constexpr sfpi::LRegs TANH_RESULT_LREG = sfpi::LRegs::LReg1;
+inline constexpr unsigned TANH_REPLAY_START = 0;
+inline constexpr unsigned TANH_REPLAY_LEN = 3;
+
+template <int ITERATIONS = SFPU_ITERATIONS>
+inline void calculate_tanh() {
+    static_assert(ITERATIONS >= 1, "calculate_tanh needs at least one pass");
+
+    sfpi::l_reg[TANH_RESULT_LREG] = sfpi::approx_tanh(sfpi::dst_reg[0]);
+    // Body for pass r: load pass r+1, store pass r (Dest += SFP_ROWS), tanh pass r+1.
+    TTI_REPLAY(TANH_REPLAY_START, TANH_REPLAY_LEN, 0, 0, 0, 1);
+    {
+        sfpi::vFloat result = sfpi::l_reg[TANH_RESULT_LREG];
+        sfpi::vFloat next = sfpi::dst_reg[1];
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = result;
+        sfpi::l_reg[TANH_RESULT_LREG] = sfpi::approx_tanh(next);
+    }
+#pragma GCC unroll 8
+    for (int d = 1; d < ITERATIONS; d++) {
+        TTI_REPLAY(TANH_REPLAY_START, TANH_REPLAY_LEN, 0, 0, 0, 0);
+    }
+    sfpi::dst_reg[0].mode(ADDR_MOD_6) = sfpi::vFloat(sfpi::l_reg[TANH_RESULT_LREG]);
+}
+
 /** @brief Tanh math policy, shared by Dest and SrcS: the tanh of the SFPU nonlinear unit, which needs no init. */
 struct TanhMath {
     using value_type = sfpi::vFloat;
@@ -147,34 +176,40 @@ struct math_for<op::Tanh, LAYOUT> {
     using type = TanhMath;
 };
 
-// Tanh of a Dest span in place: TanhMath, software-pipelined across the passes; stores through ADDR_MOD_6.
-template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
-inline void calculate_tanh() {
-    static_assert(ITERATIONS >= 1, "calculate_tanh needs at least one pass");
-    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
-
-    sfpi::vFloat result = TanhMath::apply(Input{}.load(0));
-    // Pass r: load pass r+1, store pass r (Dest += SFP_ROWS), tanh pass r+1.
-#pragma GCC unroll 8
-    for (int d = 1; d < ITERATIONS; d++) {
-        sfpi::vFloat next = Input{}.load(1);
-        Output{}.store(0, result);
-        result = TanhMath::apply(next);
-    }
-    Output{}.store(0, result);
-}
-
-/** @brief Dest tanh op type: the pipelined loop of @ref calculate_tanh. */
+/** @brief Dest tanh op type: TanhMath in a pipelined loop; it stores through the ADDR_MOD_6 of the common SFPU init. */
 template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<TanhMath, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<TanhMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
     static_assert(
         std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+    static_assert(ITERATIONS >= 1, "the Dest tanh op needs at least one pass");
 
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
-    static void calculate() { calculate_tanh<ITERATIONS, LAYOUT>(); }
+    static void calculate() {
+        using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
+        constexpr sfpi::LRegs result_lreg = sfpi::LRegs::LReg1;
+        constexpr unsigned replay_start = 0;
+        constexpr unsigned replay_len = 3;  // load, store, and the one instruction of TanhMath::apply
+
+        sfpi::l_reg[result_lreg] = TanhMath::apply(Input{}.load(0));
+        // Software-pipelined pass of three instructions: load the next rows, store the previous result (ADDR_MOD_6
+        // advances Dest by SFP_ROWS), tanh the next rows; the load sits between a tanh and the store of its result.
+        // The pass is recorded once and replayed, so it must end in the state it starts in: one LREG holds the result.
+        TTI_REPLAY(replay_start, replay_len, 0, 0, 0, 1);
+        {
+            sfpi::vFloat result = sfpi::l_reg[result_lreg];
+            sfpi::vFloat next = Input{}.load(1);
+            Output{}.store(0, result);
+            sfpi::l_reg[result_lreg] = TanhMath::apply(next);
+        }
+#pragma GCC unroll 8
+        for (int d = 1; d < ITERATIONS; d++) {
+            TTI_REPLAY(replay_start, replay_len, 0, 0, 0, 0);
+        }
+        Output{}.store(0, sfpi::vFloat(sfpi::l_reg[result_lreg]));
+    }
 };
 
 }  // namespace sfpu

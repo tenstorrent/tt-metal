@@ -32,7 +32,7 @@ struct MaskFloatMath {
     template <typename Input0, typename Input1, typename Output>
     sfpi_inline static void apply(const Input0& input0, const Input1& input1, const Output& output, const int index) {
         vFloat mask = input1.load(index);
-        if constexpr (!IN_PLACE) {  // SrcS only: the Dest op type of this math runs the in-place one
+        if constexpr (!IN_PLACE) {  // the mask is loaded first: on Dest the output tile may be the mask tile
             output.store_noinc(index, input0.load(index));
         }
         constexpr float fill = POSINF ? std::numeric_limits<float>::infinity() : 0.0f;
@@ -50,7 +50,7 @@ struct MaskIntMath {
     template <typename Input0, typename Input1, typename Output>
     sfpi_inline static void apply(const Input0& input0, const Input1& input1, const Output& output, const int index) {
         vInt mask = input1.load(index);
-        if constexpr (!IN_PLACE) {  // SrcS only: the Dest op type of this math runs the in-place one
+        if constexpr (!IN_PLACE) {  // the mask is loaded first: on Dest the output tile may be the mask tile
             output.store_noinc(index, input0.load(index));
         }
         if constexpr (SIGN_MAGNITUDE_FORMAT) {
@@ -79,7 +79,7 @@ inline void calculate_int_mask() {
 }
 
 // Math of op::Mask (inputs: data, mask): float layouts, I32 (two's-complement mask) and SM32 (sign-magnitude mask).
-// In place on Dest, copying on SrcS.
+// Copying on SrcS. On Dest: in place when the output tile is the data tile, else copying.
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::Mask, LAYOUT> {
     using type = std::conditional_t<
@@ -91,7 +91,8 @@ struct math_for<op::Mask, LAYOUT> {
             NoMath>>;
 };
 
-// Dest op type of the copying mask maths (op::Mask, op::MaskPosinf): in place, so a row is load mask, test, store fill.
+// Dest op type of the copying mask maths (op::Mask, op::MaskPosinf). Output tile == data tile: the in-place math, so a
+// row is load mask, test, store fill. Any other output tile: the copying math.
 template <bool POSINF, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<MaskFloatMath<POSINF, false /*IN_PLACE*/>, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<MaskFloatMath<POSINF, false /*IN_PLACE*/>, LAYOUT, ITERATIONS, TILE_SHAPE>, 2> {
@@ -102,9 +103,13 @@ struct SfpuDestOp<MaskFloatMath<POSINF, false /*IN_PLACE*/>, LAYOUT, ITERATIONS,
 
     static void calculate(
         const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-        LLK_ASSERT(dst_index_out == dst_index_in0, "a Dest mask is in place: the output tile is the data tile");
-        SfpuDestOp<MaskFloatMath<POSINF, true /*IN_PLACE*/>, LAYOUT, ITERATIONS, TILE_SHAPE>::calculate(
-            dst_index_in0, dst_index_in1, dst_index_out);
+        if (dst_index_out == dst_index_in0) {
+            SfpuDestOp<MaskFloatMath<POSINF, true /*IN_PLACE*/>, LAYOUT, ITERATIONS, TILE_SHAPE>::calculate(
+                dst_index_in0, dst_index_in1, dst_index_out);
+        } else {
+            detail::DestLoop<2, MaskFloatMath<POSINF, false /*IN_PLACE*/>, LAYOUT, LAYOUT, ITERATIONS, TILE_SHAPE>::
+                calculate(dst_index_in0, dst_index_in1, dst_index_out);
+        }
     }
 };
 
@@ -121,12 +126,21 @@ struct SfpuDestOp<MaskIntMath<false /*IN_PLACE*/, SIGN_MAGNITUDE_FORMAT>, sfpi::
 
     static void calculate(
         const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-        LLK_ASSERT(dst_index_out == dst_index_in0, "a Dest mask is in place: the output tile is the data tile");
-        SfpuDestOp<
-            MaskIntMath<true /*IN_PLACE*/, SIGN_MAGNITUDE_FORMAT>,
-            sfpi::DataLayout::I32,
-            ITERATIONS,
-            TILE_SHAPE>::calculate(dst_index_in0, dst_index_in1, dst_index_out);
+        if (dst_index_out == dst_index_in0) {
+            SfpuDestOp<
+                MaskIntMath<true /*IN_PLACE*/, SIGN_MAGNITUDE_FORMAT>,
+                sfpi::DataLayout::I32,
+                ITERATIONS,
+                TILE_SHAPE>::calculate(dst_index_in0, dst_index_in1, dst_index_out);
+        } else {
+            detail::DestLoop<
+                2,
+                MaskIntMath<false /*IN_PLACE*/, SIGN_MAGNITUDE_FORMAT>,
+                sfpi::DataLayout::I32,
+                sfpi::DataLayout::I32,
+                ITERATIONS,
+                TILE_SHAPE>::calculate(dst_index_in0, dst_index_in1, dst_index_out);
+        }
     }
 };
 
@@ -137,7 +151,7 @@ inline void calculate_mask_posinf() {
     SfpuDestOp<Math, sfpi::DataLayout::Default, ITERATIONS>::calculate(0 /*data*/, 1 /*mask*/, 0 /*out*/);
 }
 
-/** @brief Math of op::MaskPosinf (inputs: data, mask); float layouts only. In place on Dest, copying on SrcS. */
+/** @brief Math of op::MaskPosinf (inputs: data, mask); float layouts only. In place or copying as op::Mask. */
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::MaskPosinf, LAYOUT> {
     using type = MaskFloatMath<true /*POSINF*/, false /*IN_PLACE*/>;

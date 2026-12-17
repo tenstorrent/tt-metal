@@ -26,7 +26,6 @@ inline void _calculate_typecast_int32_to_fp16b_rows() {
         sfpi::convert<sfpi::vFloat16b>(value, sfpi::RoundMode::NearestEven);
 }
 
-// Nothing calls this.
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_typecast_int32_to_fp16b_() {
 #pragma GCC unroll 8
