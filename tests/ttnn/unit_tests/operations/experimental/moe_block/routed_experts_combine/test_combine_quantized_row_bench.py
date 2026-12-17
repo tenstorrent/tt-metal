@@ -86,7 +86,7 @@ def wire_rows(y, gates, fmt, block):
     return rows
 
 
-def golden(y, gates, fmt, block, n_rows):
+def golden(y, gates, fmt, block, n_rows, *, accumulator=False):
     """The accumulator's output (bf16 [TOKENS, H]) and the unquantized reference sum (fp64)."""
     if fmt == "fp8":
         codes, e16, _ = quantize(y, fmt, block)
@@ -102,7 +102,13 @@ def golden(y, gates, fmt, block, n_rows):
     ref = torch.zeros(TOKENS, H, dtype=torch.float64)
     for n in range(n_rows):
         s, t = n % POOL, n % TOKENS
-        counts[t] += torch.round((rows[s] * factor[s]).float()).to(torch.int64)  # (fp32 product, ties to even)
+        scaled = (rows[s] * factor[s]).float()
+        # The production BF16 accumulator snaps ties away from zero. RowWeigher uses ties to even.
+        if accumulator and fmt == "bf16":
+            rounded = torch.copysign(torch.floor(scaled.abs() + 0.5), scaled)
+        else:
+            rounded = torch.round(scaled)
+        counts[t] += rounded.to(torch.int64)
         ref[t] += y[s].double() * gates[s].double()
     return (counts.float() * Q).to(torch.bfloat16), ref
 
@@ -149,6 +155,8 @@ def run(device, fmt, block=32, n_rows=256, fidelity=ttnn.MathFidelity.HiFi4, see
         cb(1, ttnn.bfloat16, 2048, 2),
         cb(2, ttnn.uint16, 2048, 2 * ROW_TILES),  # (fp8's FP16 factors: the JIT takes no FP16 CB next to BF16 ones)
         cb(3, ttnn.uint32, 64, 4),
+        cb(7, ttnn.uint32, 32, 2),  # completed token indices
+        cb(9, ttnn.uint32, 32, 1),  # pack to unpack synchronization
         cb(10, ttnn.uint32, sb, POOL + 1),  # (the pool, then the reader's cells scratch)
         cb(16, ttnn.bfloat16, 2048, 2 * ROW_TILES),
         cb(24, ttnn.int32, 4096, TOKENS * ROW_TILES),
@@ -174,7 +182,8 @@ def run(device, fmt, block=32, n_rows=256, fidelity=ttnn.MathFidelity.HiFi4, see
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNELS}/combine_consume_writer.cpp",
             core_ranges=core,
-            compile_time_args=[ROW_TILES, TOKENS] + ttnn.TensorAccessorArgs(t_out).get_compile_time_args(),
+            compile_time_args=[ROW_TILES, TOKENS, int(accumulator)]
+            + ttnn.TensorAccessorArgs(t_out).get_compile_time_args(),
             runtime_args=writer_rt,
             config=ttnn.WriterConfigDescriptor(),
         ),
@@ -187,6 +196,7 @@ def run(device, fmt, block=32, n_rows=256, fidelity=ttnn.MathFidelity.HiFi4, see
         ),
     ]
     if accumulator:
+        assert n_rows % TOKENS == 0 and 0 < n_rows // TOKENS < 256
         compute = ttnn.KernelDescriptor(
             kernel_source=ACCUMULATOR_COMPUTE,
             core_ranges=core,
@@ -200,6 +210,9 @@ def run(device, fmt, block=32, n_rows=256, fidelity=ttnn.MathFidelity.HiFi4, see
             ("factor_cb", 2),
             ("meta_cb", 3),
             ("output_cb", 16),
+            ("finished_cb", 7),
+            ("sync_cb", 9),
+            ("top_k", n_rows // TOKENS),
             ("accumulator_cb", 24),
             ("row_tiles", ROW_TILES),
             ("max_tokens_per_accumulator", TOKENS),
@@ -209,7 +222,7 @@ def run(device, fmt, block=32, n_rows=256, fidelity=ttnn.MathFidelity.HiFi4, see
         kernels[2] = compute
     ttnn.generic_op([t_in, t_out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     got = ttnn.to_torch(t_out)
-    want, ref = golden(y, gates, fmt, block, n_rows)
+    want, ref = golden(y, gates, fmt, block, n_rows, accumulator=accumulator)
     return got, want, ref
 
 
