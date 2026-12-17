@@ -54,12 +54,20 @@
      "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
     },
     {
+     "original_first_line": " * @tparam dest_max_tiles: The 32x32 tiles DEST holds in the kernel's sync and accumulation mode (get_dest_max_tiles), which",
+     "copy_first_line": "",
+     "original_lines": 3,
+     "copy_lines": 0,
+     "sha256": "c9bddc2eff8baab8",
+     "reason": "[LLK][BH][MATMUL] Context 1 unpack covers 16 tiles: in config context 1 the unpack MOP runs with the full 16-bit zmask where DEST holds 16 tiles (max_row_tiles up to the DEST capacity, 16 at most). A row above max_row_tiles asserts. With main's 0xff, a full-sync block that streams 9 to 16 tiles unpacked every tile past the eighth from the wrong address on every other call (every 1x16 and 16x1 block). The call asserts that a row fits DEST."
+    },
+    {
      "original_first_line": " * @tparam auto_ttsync: A mode, not a flag (0 is LLK_UNPACK_AUTO_TTSYNC_OFF); reserved, not read by any kernel in this change.",
      "copy_first_line": "",
      "original_lines": 2,
      "copy_lines": 0,
-     "sha256": "c21d5c368d32ddd5",
-     "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
+     "sha256": "d3b2b6d53e8a2b11",
+     "reason": "[LLK][BH][MATMUL] Context 1 unpack covers 16 tiles: in config context 1 the unpack MOP runs with the full 16-bit zmask where DEST holds 16 tiles (max_row_tiles up to the DEST capacity, 16 at most). A row above max_row_tiles asserts. With main's 0xff, a full-sync block that streams 9 to 16 tiles unpacked every tile past the eighth from the wrong address on every other call (every 1x16 and 16x1 block). The call asserts that a row fits DEST."
     },
     {
      "original_first_line": "template <",
@@ -68,6 +76,22 @@
      "copy_lines": 1,
      "sha256": "a90825e62143029e",
      "reason": "the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures"
+    },
+    {
+     "original_first_line": "    static_assert(",
+     "copy_first_line": "",
+     "original_lines": 5,
+     "copy_lines": 0,
+     "sha256": "2c04b8f5a6b7226c",
+     "reason": "[LLK][BH][MATMUL] Context 1 unpack covers 16 tiles: in config context 1 the unpack MOP runs with the full 16-bit zmask where DEST holds 16 tiles (max_row_tiles up to the DEST capacity, 16 at most). A row above max_row_tiles asserts. With main's 0xff, a full-sync block that streams 9 to 16 tiles unpacked every tile past the eighth from the wrong address on every other call (every 1x16 and 16x1 block). The call asserts that a row fits DEST."
+    },
+    {
+     "original_first_line": "        hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>((reuse_a ? ct_dim : rt_dim), unp_cfg_context == 0 ? 0 : context_1_zmask);",
+     "copy_first_line": "        hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>((reuse_a ? ct_dim : rt_dim), unp_cfg_context == 0 ? 0 : 0xff);",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "bfe2b43d4a8172ad",
+     "reason": "[LLK][BH][MATMUL] Context 1 unpack covers 16 tiles: in config context 1 the unpack MOP runs with the full 16-bit zmask where DEST holds 16 tiles (max_row_tiles up to the DEST capacity, 16 at most). A row above max_row_tiles asserts. With main's 0xff, a full-sync block that streams 9 to 16 tiles unpacked every tile past the eighth from the wrong address on every other call (every 1x16 and 16x1 block). The call asserts that a row fits DEST."
     },
     {
      "original_first_line": "",
@@ -130,6 +154,14 @@
      "copy_lines": 4,
      "sha256": "cc959bd0caa14488",
      "reason": "the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it)"
+    },
+    {
+     "original_first_line": "    // max_row_tiles keeps its default, the DEST capacity: a row of 9 to 16 tiles gets the full context 1 mask",
+     "copy_first_line": "    _llk_unpack_AB_matmul_(",
+     "original_lines": 7,
+     "copy_lines": 1,
+     "sha256": "b59efbd962bed6bc",
+     "reason": "[LLK][BH][MATMUL] Context 1 unpack covers 16 tiles: the compute API's run-time blocks take the DEST capacity as max_row_tiles, so they run the full mask where DEST holds 16 tiles (full sync, 16-bit DEST) and main's 8-tile mask otherwise."
     },
     {
      "original_first_line": "}",
