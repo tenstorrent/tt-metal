@@ -156,7 +156,8 @@ class TtGlm54Runtime(TtPrefillRuntime):
             data.update(
                 history=list(window.history.shape),
                 workspace=list(window.workspace.shape),
-                persistent_semaphores=1,
+                local_history=window.layout.local_history,
+                persistent_semaphores=int(window.semaphore is not None),
             )
         for name in ("DRAM", "L1", "L1_SMALL", "TRACE"):
             view = ttnn.get_memory_view(self.mesh_device, getattr(ttnn.BufferType, name))

@@ -254,15 +254,22 @@ def _check_g2_completion(rig):
     def check_history(first, last, slot, start, end):
         assert not pending and last == first + 1
         layer = ACKS["G2"].index(first)
-        owner, base = window.layout.entry(slot, layer)
+
+        def saved(index, positions):
+            if window.layout.local_history:
+                owner = positions // 160 % 32
+                base = (slot * window.layout.layers + index) * 128
+            else:
+                owner, base = window.layout.entry(slot, index)
+            return history[owner, base + positions % 128]
+
         history = _bytes(window.history, rig.mesh)
         scratch = _bytes(window.workspace, rig.mesh)
         current = torch.arange(end - 128, end)
-        assert torch.equal(history[owner, base + current % 128], scratch[_rows(start, current)])
+        assert torch.equal(saved(layer, current), scratch[_rows(start, current)])
         if window.lookahead and layer == 0 and start:
-            owner, base = window.layout.entry(slot, 1)
             carry = torch.arange(start - 127, start)
-            assert torch.equal(history[owner, base + carry % 128], scratch[_rows(start, carry)])
+            assert torch.equal(saved(1, carry), scratch[_rows(start, carry)])
         pending.append(first)
         complete(first, last, slot, start, end)
 

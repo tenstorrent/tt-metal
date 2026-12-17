@@ -83,7 +83,9 @@ def test_window_allocation(mesh_device):
                 bank_a=bank_a,
                 candidate=candidate,
                 saving_bytes=saving,
-                history=list(state.shards(32, 27)),
+                local_history=state.layout.local_history,
+                history_rows=state.layout.history_rows,
+                history=None if state.layout.local_history else list(state.shards(32, 27)),
             )
         ),
     )

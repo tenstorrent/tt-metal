@@ -421,6 +421,9 @@ class _Stage:
     def history_rows(self):
         state = self.window
         raw = striped_cache_to_host(state.history, self.mesh, SP_AXIS).reshape(32, state.layout.history_rows, -1)
+        if state.layout.local_history:
+            # Compare all physical copies, even stale rows on other chips.
+            return raw.reshape(32, NUM_SLOTS, len(LOOP_LAYERS), 128, -1).permute(1, 2, 0, 3, 4).flatten(2, 3)
         slices = []
         for slot in range(NUM_SLOTS):
             for layer in range(len(LOOP_LAYERS)):
@@ -610,7 +613,10 @@ def test_two_bank_device(mesh_device, window_format, schedule):
             cache = after[slot, LOOP_LAYERS.index(L)]
             if stage.window:
                 q = torch.arange(max(0, end - 128), end)
-                saved = stage.logical(cache[RING_BASE + q % 128])
+                offsets = q % 128
+                if stage.window.layout.local_history:
+                    offsets += (q // 160 % 32) * 128
+                saved = stage.logical(cache[RING_BASE + offsets])
                 assert torch.equal(saved, torch.cat(rings[(slot, L)])[-len(q) :])
             else:
                 rings[(slot, L)].append(stage.logical(cache[[ring_id(q, RING_BASE, CHUNK) for q in range(start, end)]]))
@@ -784,8 +790,6 @@ def test_two_bank_traced(mesh_device, window_format):
         for mla in stage.pass2.values():
             mla.set_trace_controller(controller)
 
-    ring = torch.zeros(RING_BASE + 128 if stage.window else stage.capacity, dtype=torch.bool)
-    ring[RING_BASE:] = True
     stage.fill_rings(RING_SENTINEL_BYTE)
     eager = []
     for slot, start, end in schedule:
@@ -795,6 +799,7 @@ def test_two_bank_traced(mesh_device, window_format):
         eager.append([stage.output_to_torch(t, start) for t in outputs])
     ttnn.synchronize_device(mesh_device)
     eager_cache = _byte_rows(stage.persistent_cache())
+    ring = torch.arange(eager_cache.shape[2]) >= RING_BASE
     assert (eager_cache[:, :, ring] != RING_SENTINEL_BYTE).any(), "the eager schedule wrote no ring row"
     # Persistent inputs the capture reads; their contents change between replays.
     slot0, start0, end0 = schedule[0]

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
@@ -21,6 +23,7 @@ Tensor window_history_transfer(
     uint32_t layers,
     uint32_t slots,
     uint32_t sp_axis,
-    const GlobalSemaphore& semaphore);
+    const std::optional<GlobalSemaphore>& semaphore,
+    bool local_history = false);
 
 }  // namespace ttnn::operations::experimental::sparse_kv_dispatch

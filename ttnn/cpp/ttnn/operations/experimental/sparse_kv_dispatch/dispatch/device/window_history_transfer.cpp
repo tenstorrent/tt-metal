@@ -23,7 +23,7 @@ const CoreCoord core{0, 0};
 struct Params {
     WindowTransfer mode;
     uint32_t layer, layers, slots, sp_axis;
-    // Reflection needs a default-constructible attribute. The binding requires this value.
+    bool local_history;
     std::optional<GlobalSemaphore> semaphore;
 };
 struct Inputs {
@@ -42,16 +42,14 @@ struct Factory {
         auto& mesh = *t.workspace.device();
         ProgramDescriptor desc;
         KernelDescriptor k;
-        k.kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/sparse_kv_dispatch/dispatch/device/kernels/"
-            "window_history_transfer.cpp";
+        k.kernel_source = p.local_history ? "ttnn/cpp/ttnn/operations/experimental/sparse_kv_dispatch/dispatch/device/"
+                                            "kernels/local_window_history.cpp"
+                                          : "ttnn/cpp/ttnn/operations/experimental/sparse_kv_dispatch/dispatch/device/"
+                                            "kernels/window_history_transfer.cpp";
         k.source_type = KernelDescriptor::SourceType::FILE_PATH;
         k.core_ranges = CoreRangeSet(CoreRange(core));
         k.config =
             DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default};
-        for (const auto& define : internal::get_fabric_kernel_defines(mesh)) {
-            k.defines.push_back(define);
-        }
         for (auto x : {&t.workspace, &t.history, &t.slot}) {
             TensorAccessorArgs(x->mesh_tensor()).append_to(k.compile_time_args);
         }
@@ -61,12 +59,11 @@ struct Factory {
             {"paired", p.mode == WindowTransfer::SAVE_RESTORE},
             {"stripe", t.workspace.logical_shape()[2] / 2},
             {"stride", stride},
-            {"rows_per_packet", std::min<uint32_t>(32, tt::tt_fabric::get_tt_fabric_max_payload_size_bytes() / stride)},
             {"payload", t.workspace.logical_shape()[3] * t.workspace.element_size()},
             {"layers", p.layers},
             {"slots", p.slots}};
-        // One outgoing area and one independent landing area per direction.
-        const uint32_t buffers = p.mode == WindowTransfer::SAVE_RESTORE ? 3 : 2;
+        // The fabric path also needs an independent receive buffer per direction.
+        const uint32_t buffers = p.local_history ? 1 : (p.mode == WindowTransfer::SAVE_RESTORE ? 3 : 2);
         desc.cbs.push_back(CBDescriptor{
             .total_size = buffers * window * stride + 256,
             .core_ranges = k.core_ranges,
@@ -77,6 +74,20 @@ struct Factory {
             common.push_back(x->buffer());
         }
         common.push_back(p.layer);
+        const uint32_t tp = mesh.shape()[1 - p.sp_axis];
+        KernelDescriptor::RTArgList rt;
+        rt.push_back(static_cast<uint32_t>(coord[p.sp_axis] * tp + coord[1 - p.sp_axis]));
+        if (p.local_history) {
+            k.emplace_common_runtime_args(common);
+            k.emplace_runtime_args(core, rt);
+            desc.kernels.push_back(std::move(k));
+            return desc;
+        }
+        for (const auto& define : internal::get_fabric_kernel_defines(mesh)) {
+            k.defines.push_back(define);
+        }
+        k.named_compile_time_args.emplace_back(
+            "rows_per_packet", std::min<uint32_t>(32, tt::tt_fabric::get_tt_fabric_max_payload_size_bytes() / stride));
         common.push_back(static_cast<uint32_t>(p.semaphore->address()));  // smuggled-rta-ok: semaphore
         k.emplace_common_runtime_args(common);
 
@@ -85,7 +96,6 @@ struct Factory {
         std::vector<CoreCoord> hops;
         std::vector<tt::tt_fabric::FabricNodeId> peers;
         std::vector<uint32_t> routes;
-        const uint32_t tp = mesh.shape()[1 - p.sp_axis];
         for (uint32_t i = 0; i < chips; ++i) {
             auto target = coord;
             target[p.sp_axis] = i / tp;
@@ -113,8 +123,6 @@ struct Factory {
             }
         }
         auto connections = internal::compute_fabric_connection_rt_args(mesh, source, peers, {0}, teardown, indices);
-        KernelDescriptor::RTArgList rt;
-        rt.push_back(static_cast<uint32_t>(coord[p.sp_axis] * tp + coord[1 - p.sp_axis]));
         rt.push_back(static_cast<uint32_t>(peers.size()));
         rt.append(connections);
         rt.append(routes);
@@ -151,7 +159,9 @@ struct Factory {
                 args[i++] = x->buffer()->address();
             }
             args[i++] = p.layer;
-            args[i] = p.semaphore->address();
+            if (!p.local_history) {
+                args[i] = p.semaphore->address();
+            }
         }
     }
 };
@@ -168,6 +178,7 @@ struct Operation {
         const auto& mesh = *t.workspace.device();
         return operation::hash_operation<Operation>(
             p.mode,
+            p.local_history,
             p.layers,
             p.slots,
             p.sp_axis,
@@ -181,9 +192,14 @@ struct Operation {
         auto* mesh = t.workspace.device();
         TT_FATAL(p.layer < p.layers, "Invalid history layer");
         TT_FATAL(p.mode != WindowTransfer::SAVE_RESTORE || p.layer + 1 < p.layers, "Missing successor history");
-        TT_FATAL(
-            p.semaphore && p.semaphore->device() == mesh && std::get<0>(p.semaphore->attribute_values()).contains(core),
-            "Expected a persistent history semaphore on core (0,0)");
+        if (p.local_history) {
+            TT_FATAL(!p.semaphore, "Chip-local history does not use a fabric semaphore");
+        } else {
+            TT_FATAL(
+                p.semaphore && p.semaphore->device() == mesh &&
+                    std::get<0>(p.semaphore->attribute_values()).contains(core),
+                "Expected a persistent history semaphore on core (0,0)");
+        }
         std::vector<const Buffer*> buffers;
         for (auto x : {&t.workspace, &t.history, &t.slot, &t.start, &t.end}) {
             const auto* b = x->buffer();
@@ -245,11 +261,12 @@ struct Operation {
             (w.dtype() == DataType::FP8_E4M3 && w.logical_shape()[3] == 656) ||
                 (w.dtype() == DataType::BFLOAT16 && w.logical_shape()[3] == 576),
             "Expected GLM scaled FP8 or BF16 rows");
+        const uint64_t entries = uint64_t{p.layers} * p.slots;
+        const auto entries_per_chip = p.local_history ? entries : (entries + chips - 1) / chips;
         TT_FATAL(
-            p.slots > 0 && uint64_t{p.layers} * p.slots <= UINT32_MAX / window &&
-                h.logical_shape()[2] == window * ((p.slots * p.layers + chips - 1) / chips) &&
+            p.slots > 0 && entries <= UINT32_MAX / window && h.logical_shape()[2] == window * entries_per_chip &&
                 w.logical_shape()[2] >= 2 * window && w.logical_shape()[2] % 64 == 0,
-            "Invalid packed history or workspace capacity");
+            "Invalid history or workspace capacity for selected layout");
         TT_FATAL(
             w.dtype() == h.dtype() && w.logical_shape()[3] == h.logical_shape()[3] &&
                 stride == h.buffer()->aligned_page_size() && stride % 64 == 0 &&
@@ -275,9 +292,10 @@ Tensor window_history_transfer(
     uint32_t layers,
     uint32_t slots,
     uint32_t sp_axis,
-    const GlobalSemaphore& semaphore) {
+    const std::optional<GlobalSemaphore>& semaphore,
+    bool local_history) {
     return ttnn::device_operation::launch<history::Operation>(
-        history::Params{mode, layer, layers, slots, sp_axis, semaphore},
+        history::Params{mode, layer, layers, slots, sp_axis, local_history, semaphore},
         history::Inputs{workspace, history, slot, start, end});
 }
 }  // namespace ttnn::operations::experimental::sparse_kv_dispatch

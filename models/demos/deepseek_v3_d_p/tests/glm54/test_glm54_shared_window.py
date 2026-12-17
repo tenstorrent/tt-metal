@@ -117,9 +117,9 @@ def test_snapshot_reuse():
                     assert np.all(h[end:] == -1)
 
 
-def _state(mesh, fmt="scaled_fp8", slots=33):
+def _state(mesh, fmt="scaled_fp8", slots=33, layers=28):
     config = _config(fmt)
-    config.loop_first_layer, config.loop_last_layer = 26, 53
+    config.loop_first_layer, config.loop_last_layer = 26, 26 + layers - 1
     return SharedWindow(
         SimpleNamespace(
             config=config,
@@ -143,10 +143,124 @@ def _rows(start, positions):
     return r // 160 % 32, r // CHUNK * 160 + r % 160
 
 
+def _poison_workspace(state, mesh, gen):
+    bf16 = state.workspace.dtype == ttnn.bfloat16
+    row_bytes = 1152 if bf16 else 656
+    for a in (0, CHUNK):
+        pattern = torch.randint(256, (1, 1, 32 * 160, row_bytes), generator=gen, dtype=torch.uint8)
+        rows = ttnn.from_torch(
+            pattern.view(torch.bfloat16) if bf16 else pattern,
+            dtype=ttnn.bfloat16 if bf16 else ttnn.uint8,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2),
+        )
+        rows.update_tensor_topology(state.workspace.tensor_topology())
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+            state.workspace, rows, slot_idx=0, layer_idx=0, num_layers=1, kv_actual_global=a, cluster_axis=None
+        )
+    return _bytes(state.workspace, mesh)
+
+
 @pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
 @pytest.mark.timeout(300)
-def test_history_transfer(mesh_device):
+def test_history_placement_cache_identity(mesh_device, monkeypatch, expect_error):
+    """One entry gives both placements the same tensor geometry but different owners."""
+    mesh = mesh_device
+    monkeypatch.delenv("TT_GLM54_WINDOW_LOCAL_HISTORY", raising=False)
+    fixed = _state(mesh, slots=1, layers=1)
+    monkeypatch.setenv("TT_GLM54_WINDOW_LOCAL_HISTORY", "1")
+    local = _state(mesh, slots=1, layers=1)
+    assert fixed.workspace is local.workspace
+    assert fixed.history.shape == local.history.shape
+    assert fixed.semaphore is not None and local.semaphore is None
+    with expect_error(ValueError, "no single source"):
+        list(local.shards(0, 0))
+
+    meta = [_scalar(mesh, v) for v in (0, 0, 2048)]
+    gen = torch.Generator().manual_seed(543)
+    for state, owner in ((fixed, 0), (local, 12), (fixed, 0), (local, 12)):
+        source = _poison_workspace(state, mesh, gen)
+        state.transfer(meta, 0, ttnn.experimental.WindowTransfer.SAVE)
+        result = _bytes(state.history, mesh)
+        expected = torch.zeros_like(result)
+        expected[owner] = source[12, :128]
+        assert torch.equal(result, expected)
+
+
+@pytest.mark.parametrize("window_format", ["scaled_fp8", "bf16"])
+@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
+@pytest.mark.timeout(600)
+def test_local_history_transfer(mesh_device, monkeypatch, window_format):
+    """Check all physical rows, including unowned rows on chips with stale histories."""
+    monkeypatch.setenv("TT_GLM54_WINDOW_LOCAL_HISTORY", "1")
+    mesh = mesh_device
+    state = _state(mesh, window_format, slots=2, layers=2)
+    assert state.layout.local_history and state.semaphore is None
+    mode = ttnn.experimental.WindowTransfer
+    gen = torch.Generator().manual_seed(542)
+    expected = _bytes(state.history, mesh)
+    assert expected.shape[:2] == (32, 4 * 128) and not expected.any()
+    meta = [_scalar(mesh, 0) for _ in range(3)]
+
+    def check(slot, start, end, layer, op, replay=None):
+        for dst, value in zip(meta, (slot, start, end), strict=True):
+            ttnn.copy(_scalar(mesh, value), dst)
+        scratch = _poison_workspace(state, mesh, gen)
+        if replay is None:
+            state.transfer(meta, layer, op)
+        else:
+            ttnn.execute_trace(mesh, replay, cq_id=0, blocking=True)
+        if slot < 2 and start <= end <= start + CHUNK:
+            base = (slot * 2 + layer) * 128
+            if op != mode.RESTORE:
+                q = torch.arange(max(start, end - 128), end)
+                expected[q // 160 % 32, base + q % 128] = scratch[_rows(start, q)]
+            if op != mode.SAVE:
+                if op == mode.SAVE_RESTORE:
+                    base += 128
+                if not start:
+                    expected[:, base : base + 128].zero_()
+                q = torch.arange(max(0, start - 127), start)
+                scratch[_rows(start, q)] = expected[q // 160 % 32, base + q % 128]
+        label = (slot, start, end, layer, op)
+        assert torch.equal(_bytes(state.history, mesh), expected), ("history", label)
+        assert torch.equal(_bytes(state.workspace, mesh), scratch), ("workspace", label)
+
+    # Warm up and capture a single producer/consumer boundary. The first two
+    # chunks end on two chips (48+80 rows) and one chip (128 rows), respectively.
+    check(0, 0, 0, 0, mode.SAVE_RESTORE)
+    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+    state.transfer(meta, 0, mode.SAVE_RESTORE)
+    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+    try:
+        for slot, start, end in [
+            (0, 0, 2000),
+            (1, 0, 2048),
+            (0, 2000, 2048),
+            (1, 2048, 2049),
+            (0, 2048, 5152),
+            (1, 2049, 5120),
+            (0, 5152, 10272),
+            (1, 5120, 10240),
+            (0, 0, 1),
+        ]:
+            check(slot, start, end, 0, mode.RESTORE)
+            check(slot, start, end, 0, mode.SAVE_RESTORE, tid)
+            check(slot, start, end, 1, mode.SAVE)
+        for args in [(2, 0, 32), (0, 32, 0), (0, 0, CHUNK + 1)]:
+            check(*args, 0, mode.SAVE_RESTORE, tid)
+    finally:
+        ttnn.release_trace(mesh, tid)
+
+
+@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
+@pytest.mark.timeout(300)
+def test_history_transfer(mesh_device, monkeypatch):
+    monkeypatch.delenv("TT_GLM54_WINDOW_LOCAL_HISTORY", raising=False)
     mesh = mesh_device
     state = _state(mesh)
     mode = ttnn.experimental.WindowTransfer
@@ -157,20 +271,7 @@ def test_history_transfer(mesh_device):
     gen = torch.Generator().manual_seed(542)
 
     def poison():
-        for a in (0, CHUNK):
-            pattern = torch.randint(256, (1, 1, 32 * 160, 656), generator=gen, dtype=torch.uint8)
-            rows = ttnn.from_torch(
-                pattern,
-                dtype=ttnn.uint8,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=mesh,
-                mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2),
-            )
-            rows.update_tensor_topology(state.workspace.tensor_topology())
-            ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-                state.workspace, rows, slot_idx=0, layer_idx=0, num_layers=1, kv_actual_global=a, cluster_axis=None
-            )
-        return _bytes(state.workspace, mesh)
+        return _poison_workspace(state, mesh, gen)
 
     # The production runtime includes a fourth, unrelated RoPE field.
     for slot, layer, s, e in [

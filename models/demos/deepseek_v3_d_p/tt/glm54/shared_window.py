@@ -10,6 +10,8 @@ building the model and keep it fixed through trace replay. The default
 four-chunk ring and the fixed histories have different physical slot strides.
 With shared storage, TT_GLM54_WINDOW_OVERLAP=1 and TT_GLM54_WINDOW_FUSE=1
 independently schedule history alongside SDPA and pair consecutive transfers.
+TT_GLM54_WINDOW_LOCAL_HISTORY=1 reserves each entry on every chip and
+copies only the rows owned by that chip. Unset it for fixed-owner history.
 TT_GLM54_WINDOW_METRICS=1 prints allocator snapshots around capture.
 """
 
@@ -24,6 +26,10 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 )
 
 
+def local_history_enabled() -> bool:
+    return os.getenv("TT_GLM54_WINDOW_LOCAL_HISTORY") == "1"
+
+
 @dataclass(frozen=True)
 class WindowLayout:
     slots: int
@@ -31,6 +37,7 @@ class WindowLayout:
     chunk: int
     chips: int = 32
     window: int = 128
+    local_history: bool = False
 
     def __post_init__(self):
         if self.slots < 1 or self.layers < 1 or self.chips != 32 or self.window != 128:
@@ -40,9 +47,12 @@ class WindowLayout:
 
     @property
     def history_rows(self):
-        return -(-(self.slots * self.layers) // self.chips) * self.window
+        entries = self.slots * self.layers
+        return (entries if self.local_history else -(-entries // self.chips)) * self.window
 
     def entry(self, slot, layer):
+        if self.local_history:
+            raise ValueError("Chip-local history has no single source for a slot and layer")
         if not (0 <= slot < self.slots and 0 <= layer < self.layers):
             raise IndexError((slot, layer))
         local, owner = divmod(slot * self.layers + layer, self.chips)
@@ -70,6 +80,7 @@ class SharedWindow:
             mla.active_seq_len,
             mesh.get_num_devices(),
             config.loop_window_size,
+            local_history=local_history_enabled(),
         )
         self.sp_axis = mla.sp_axis
         if mla.tp_shard_kv_axis is None:
@@ -91,7 +102,7 @@ class SharedWindow:
         self.history = allocate(layout.history_rows * layout.chips)
         key = ("glm54_workspace", self.sp_axis, layout.chunk, self.history.dtype, self.history.shape[-1])
         self.workspace = mla.tt_ccl.get_layer_shared(key, lambda: allocate(2 * layout.chunk))
-        self.semaphore = mla.tt_ccl.get_window_history_semaphore()
+        self.semaphore = None if layout.local_history else mla.tt_ccl.get_window_history_semaphore()
 
         self.fuse = os.getenv("TT_GLM54_WINDOW_FUSE") == "1"
         grid = mesh.compute_with_storage_grid_size()
@@ -130,6 +141,7 @@ class SharedWindow:
             slots=self.layout.slots,
             sp_axis=self.sp_axis,
             semaphore=self.semaphore,
+            local_history=self.layout.local_history,
         )
 
     def write(self, values, metadata, tp_axis):

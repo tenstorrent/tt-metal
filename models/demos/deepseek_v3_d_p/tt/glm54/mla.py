@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import SharedWindow
+from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import SharedWindow, local_history_enabled
 from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep, SparseKvDispatchPart
 from models.demos.deepseek_v3_d_p.tt.mla.two_bank import (
@@ -36,7 +36,7 @@ class _HistoryPrefetch:
     prefix: Callable | None
 
     def __call__(self) -> None:
-        # Both fabric users run in order on the same communication sub-device.
+        # History and the optional bank A send run in order on the same communication sub-device.
         self.save_and_restore()
         if self.prefix is not None:
             self.prefix()
@@ -55,6 +55,7 @@ class TtGlm54LoopMLA(ttMLA):
             if window_factory is None:
                 key = (
                     "glm54_history",
+                    local_history_enabled(),
                     self._two_bank,
                     self.slot_num,
                     self.config.loop_first_layer,
