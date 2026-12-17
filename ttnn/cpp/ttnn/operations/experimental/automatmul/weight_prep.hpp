@@ -49,6 +49,9 @@ std::pair<Tensor, LayoutPtr> prepare_weight_dies(
     uint32_t N, tt::tt_metal::DataType dtype, ttnn::experimental::prim::automatmul::Fidelity fid, bool pairs = false,
     uint32_t n_half = 0);
 // an existing DRAM WIDTH_SHARDED (tt-metal's DRAM-sharded) or DRAM-interleaved (Nt % 8 == 0) weight, read in place
-LayoutPtr wrap_weight(const Tensor& t, ttnn::experimental::prim::automatmul::Fidelity fid, bool transposed = false);
+// sparse (SPM2): sparse_matmul's experts [1, E, K, N]: also L1-sharded in any layout (read tile by tile through the
+// TensorAccessor, as tt-metal's sparse in1 reader; not the NWT-3 in-place batched layout matmul refuses)
+LayoutPtr wrap_weight(
+    const Tensor& t, ttnn::experimental::prim::automatmul::Fidelity fid, bool transposed = false, bool sparse = false);
 
 }  // namespace ttnn::experimental::automatmul

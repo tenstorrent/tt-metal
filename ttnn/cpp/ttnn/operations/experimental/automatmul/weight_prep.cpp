@@ -287,7 +287,7 @@ std::pair<Tensor, LayoutPtr> prepare_swiglu_weight(
     return {W, w};
 }
 
-LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
+LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool sparse) {
     auto w = std::make_shared<prim::WeightLayout>();
     const auto mc = t.memory_config();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
@@ -316,13 +316,13 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
     const char* nwt3_env = std::getenv("AMM_NWT3");  // (temporary during NWT-3's device rounds)
     // NWT-3 (DESIGN 2.43): interleaved L1 batched weights (a GDN recurrence's state, attention's K) run natively; a
     // batch-sharded one (P V's V, HEIGHT / BLOCK_SHARDED) stays refused until it is at or below tt-metal's reuse program
-    if (batch > 1 && in_l1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
+    if (batch > 1 && in_l1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED && !sparse &&
         !(nwt3_env && std::string(nwt3_env) == "1")) {
         refuse("a batched second operand L1-sharded by batch ([..., B, K, N], e.g. attention's V HEIGHT_SHARDED) is refused for now (NWT-3, DESIGN 2.43: 1.36x tt-metal's reuse program on P V, exabox 286156); keep it L1 interleaved or in DRAM, or use ttnn.matmul");
     }
     if (batch > 1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
         mc.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED &&
-        !(in_l1 && mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED)) {
+        !(in_l1 && (sparse || mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED))) {
         refuse("a batched weight [..., B, K, N] is read in place when interleaved (DRAM or L1), DRAM HEIGHT_SHARDED by "
                "batch, or L1 HEIGHT / BLOCK_SHARDED with whole batches per shard");
     }
@@ -402,6 +402,16 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
         if (in_l1) {  // NWT R3: its L1 banks serve the reads (plan_batched prices them, kw.l1b)
             if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED) {
                 w->l1_banks = t.device()->allocator()->get_num_banks(BufferType::L1);
+            } else if (sparse) {
+                // SPM2: sparse_matmul's experts L1-sharded in any layout: read tile by tile through the accessor (the
+                // in1 reader-writer, as tt-metal's); its shard cores serve the tiles (plan_sparse: the busiest one)
+                if (transposed || !mc.shard_spec().has_value()) {
+                    refuse("sparse_matmul's L1-sharded experts need a shard spec (and no transpose_b)");
+                }
+                const auto& ss = *mc.shard_spec();
+                w->l1_banks = ss.grid.num_cores();
+                w->l1_shr = (ss.shape[0] + 31) / 32;
+                w->l1_shc = (ss.shape[1] + 31) / 32;
             } else {
                 const auto& ss = *mc.shard_spec();
                 if (transposed || ss.shape[1] < Np || ss.shape[0] % K) {

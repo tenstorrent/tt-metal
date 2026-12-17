@@ -46,7 +46,8 @@ std::pair<Tensor, AutomatmulLayout> automatmul_prepare_swiglu_weight(
 std::pair<Tensor, AutomatmulLayout> automatmul_prepare_weight_dies(
     tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
     const std::string& fidelity, bool pairs, uint32_t n_half);
-AutomatmulLayout automatmul_wrap_weight(const Tensor& weight, const std::string& fidelity, bool transposed = false);
+AutomatmulLayout automatmul_wrap_weight(
+    const Tensor& weight, const std::string& fidelity, bool transposed = false, bool sparse = false);
 
 Tensor automatmul_matmul(
     const Tensor& a,

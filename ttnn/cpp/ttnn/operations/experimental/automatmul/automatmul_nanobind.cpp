@@ -844,8 +844,9 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("fidelity") = "LoFi", nb::arg("pairs") = false, nb::arg("n_half") = 0);
     ttnn::bind_function<"automatmul_wrap_weight", "ttnn.experimental.">(
         mod,
-        R"doc(The layout of a ttnn weight read in place (DRAM interleaved or WIDTH_SHARDED, [N, K] with transposed=True, transposed 32x32 tiles, L1 interleaved / WIDTH / BLOCK_SHARDED, fp32, batched DRAM or L1-interleaved; README "Inputs and outputs").)doc",
-        &ops::automatmul_wrap_weight, nb::arg("weight"), nb::arg("fidelity") = "HiFi2", nb::arg("transposed") = false);
+        R"doc(The layout of a ttnn weight read in place (DRAM interleaved or WIDTH_SHARDED, [N, K] with transposed=True, transposed 32x32 tiles, L1 interleaved / WIDTH / BLOCK_SHARDED, fp32, batched DRAM or L1-interleaved; sparse=True: sparse_matmul's experts [1, E, K, N], also L1-sharded in any layout; README "Inputs and outputs").)doc",
+        &ops::automatmul_wrap_weight, nb::arg("weight"), nb::arg("fidelity") = "HiFi2", nb::arg("transposed") = false,
+        nb::arg("sparse") = false);
     mod.def(
         "automatmul_layout_dst",
         [](const std::shared_ptr<const prim::WeightLayout>& layout, bool dst_fp32) {

@@ -22,6 +22,8 @@
 // row (amm_sparse.h, one command per page up to AMM_SP_RD_MAX). Writes: output and zero tiles, posted with the fence
 // when the output is in DRAM (response-VC lock rule (b)); an L1 output is written acked (no DRAM door).
 //
+// SPM2: AMM_OUT_DSH (a DRAM-sharded output: the fence's bank per page from the accessor), AMM_OUT_TB (block-float
+// tiny output tiles: the 64 B-aligned page size).
 // Compile-time args: TensorAccessorArgs of the weight, then of the mask / index tensor, then of the output (from 0);
 // the rest named. Runtime args: 0 weight address, 1 first weight column (x pcn), 2 output address, 3 first output column
 // (x pcn), 4 mask / index address, 5 group g.
@@ -66,7 +68,12 @@ void kernel_main() {
     const uint32_t sp_addr = get_arg_val<uint32_t>(4), g = get_arg_val<uint32_t>(5);
     const auto s1 = TensorAccessor(w_args, w_addr);
     const auto so = TensorAccessor(o_args, o_addr);
+#ifdef AMM_OUT_TB
+    // SPM2: block-float th-row output tiles move as whole 64 B-aligned pages (the CB slot and the buffer's page stride)
+    const uint32_t tb1 = get_tile_size(cb_in1), tbo = AMM_OUT_TB;
+#else
     const uint32_t tb1 = get_tile_size(cb_in1), tbo = get_tile_size(cb_out);
+#endif
 
     // 1. the item lists (scratch: the rows, then each item's slot and expert, then the inactive slots)
     const uint32_t scratch = get_write_ptr(cb_sp);
@@ -128,9 +135,19 @@ void kernel_main() {
 
 #ifdef AMM_OUT_POSTED
     AmmOwFence fence;
+#ifdef AMM_OUT_DSH
+    // SPM2: a DRAM-sharded output: page p's bank from the accessor's page map (the bank id, packed in its coordinate
+    // table as the accessor's own get_noc_addr reads it: the same bank-id address, this NoC's door), fenced per bank
+    auto owrite = [&](uint32_t src, uint32_t p) {
+        const auto pm = so.get_bank_and_offset(p);
+        const uint32_t bank = (uint32_t(so.dspec().packed_xy_coords()[pm.bank_id]) >> 8) & 0xFFu;
+        fence.write(src, so.get_noc_addr(p), tbo, bank, NOC_UNICAST_WRITE_VC);
+    };
+#else
     auto owrite = [&](uint32_t src, uint32_t p) {
         fence.write(src, so.get_noc_addr(p), tbo, p % NUM_DRAM_BANKS, AMM_OWVC(p));
     };
+#endif
 #else
     auto owrite = [&](uint32_t src, uint32_t p) { noc_async_write(src, so.get_noc_addr(p), tbo); };
 #endif

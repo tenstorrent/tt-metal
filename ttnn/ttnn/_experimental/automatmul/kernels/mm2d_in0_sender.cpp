@@ -55,7 +55,13 @@ void kernel_main() {
 #define AMM_NOBW 1  // PF: of them along N (the same activation rows for each)
 #endif
 
+#ifdef AMM_IN0_TB
+    // SPM2 (sparse, tt-metal's tiny tiles): a block-float th-row tile is read as its whole 64 B-aligned page (the
+    // buffer's page stride and the CB slot)
+    const uint32_t tb = AMM_IN0_TB;
+#else
     const uint32_t tb = get_tile_size(cb_in0);
+#endif
 #ifdef AMM_IN0_ACC
     // NAT-13 (the batched mode): a sharded activation read in place through its TensorAccessor (args from ct 29)
     constexpr auto in0_acc_args = TensorAccessorArgs<29>();

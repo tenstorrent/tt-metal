@@ -57,12 +57,15 @@ def active(mask):
 def tt_cfg(device, Mt, Kt, Nt):
     """a valid MatmulMultiCoreReuseMultiCast1DProgramConfig for ttnn.sparse_matmul on these shapes (the reference)"""
     g = device.compute_with_storage_grid_size()
-    pcn = max(1, math.ceil(Nt / (g.x * g.y)))
-    while Nt % pcn:
-        pcn += 1
-    nc = Nt // pcn
-    gx = min(g.x, nc)
-    gy = math.ceil(nc / gx)
+    # tt-metal's sparse factory needs the working cores to fill a rectangle (num_cores_with_work == its bounding box):
+    # the smallest per-core width whose core count Nt / pcn factors as gx x gy within the grid
+    pcn, gx, gy = Nt, 1, 1
+    for p in range(1, Nt + 1):
+        nc = Nt // p
+        fx = [d for d in range(1, g.x + 1) if Nt % p == 0 and nc % d == 0 and nc // d <= g.y]
+        if fx:
+            pcn, gx, gy = p, max(fx), nc // max(fx)
+            break
     ibw = max(d for d in range(1, 5) if Kt % d == 0)
     return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
         compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy), in0_block_w=ibw, out_subblock_h=1, out_subblock_w=1,
@@ -70,7 +73,9 @@ def tt_cfg(device, Mt, Kt, Nt):
         mcast_in0=True)
 
 
-def to_dev(device, t, dtype, mc=ttnn.DRAM_MEMORY_CONFIG, layout=ttnn.TILE_LAYOUT):
+def to_dev(device, t, dtype, mc=ttnn.DRAM_MEMORY_CONFIG, layout=ttnn.TILE_LAYOUT, tile=None):
+    if tile is not None:
+        return ttnn.from_torch(t, dtype=dtype, layout=layout, device=device, memory_config=mc, tile=tile)
     return ttnn.from_torch(t, dtype=dtype, layout=layout, device=device, memory_config=mc)
 
 
@@ -103,15 +108,17 @@ def expected(a_q, b_q, mask, ids, a_sparse, b_sparse):
 
 def run_case(device, a_shape, E, K, N, mask_shape=None, kind="topk", k=2, a_sparse=False, b_sparse=True, ids=None,
              wdt="bf8", idt="bf16", odt=None, nnz=None, out_mc=ttnn.DRAM_MEMORY_CONFIG, a_mc=ttnn.DRAM_MEMORY_CONFIG,
-             w_mc=ttnn.DRAM_MEMORY_CONFIG, compact=False, check_tt=True, seed=0):
+             w_mc=ttnn.DRAM_MEMORY_CONFIG, compact=False, check_tt=True, seed=0, th=32, w_tr=False):
+    """th: the activation's tile height (tt-metal's tiny tiles; the output in th x 32 tiles); w_tr: the experts in
+    transposed 32x32 tiles (transpose_tile=True). check_tt "if_accepted": compare with ttnn.sparse_matmul where it runs."""
     torch.manual_seed(seed)
     a = torch.randn(*a_shape)
     b = torch.randn(1, E, K, N) / math.sqrt(K)
     if mask_shape is None:
         mask_shape = (1, 1, 1, E)
     mask = mask_of(mask_shape, kind, k, seed) if kind else torch.zeros(mask_shape, dtype=torch.bfloat16)
-    a_t = to_dev(device, a, DT[idt], a_mc)
-    b_t = to_dev(device, b, DT[wdt], w_mc)
+    a_t = to_dev(device, a, DT[idt], a_mc, tile=ttnn.Tile([th, 32]) if th != 32 else None)
+    b_t = to_dev(device, b, DT[wdt], w_mc, tile=ttnn.Tile([32, 32], transpose_tile=True) if w_tr else None)
     m_t = to_dev(device, mask, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
     ix_t = None
     if ids is not None:
@@ -123,7 +130,7 @@ def run_case(device, a_shape, E, K, N, mask_shape=None, kind="topk", k=2, a_spar
     a_q, b_q = ttnn.to_torch(a_t).float(), ttnn.to_torch(b_t).float()
     ref, act_slots = expected(a_q, b_q, mask, ids, a_sparse, b_sparse)
     M = a_shape[-2]
-    Mt, Kt, Nt = math.ceil(M / 32), math.ceil(K / 32), math.ceil(N / 32)
+    Mt, Kt, Nt = math.ceil(M / th), math.ceil(K / 32), math.ceil(N / 32)
     pc = tt_cfg(device, Mt, Kt, Nt)
     ckc = ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
                                                  fp32_dest_acc_en=True, packer_l1_acc=True)
@@ -132,13 +139,14 @@ def run_case(device, a_shape, E, K, N, mask_shape=None, kind="topk", k=2, a_spar
     out_t = None
     if compact:
         odtype = DT[odt] if odt else DT[idt]
-        out_t = ttnn.from_torch(torch.full((1, nnz, M, N), 7.0), dtype=odtype, layout=ttnn.TILE_LAYOUT, device=device,
-                                memory_config=out_mc)
+        out_t = to_dev(device, torch.full((1, nnz, M, N), 7.0), odtype, out_mc,
+                       tile=ttnn.Tile([th, 32]) if th != 32 else None)
         kw["optional_output_tensor"] = out_t
     y = amm.sparse_matmul(a_t, b_t, **kw)
     info = amm.last_info(b_t)
     assert info.get("mode") == "sparse_matmul" and not info.get("fallback"), info
     yt = ttnn.to_torch(y).float()
+    assert list(y.tile.tile_shape) == [th, 32], y.tile.tile_shape  # tt-metal's output tile: {a's tile height, 32}
     floor = PCC_W[wdt] if odt not in ("bf8", "bf4") else min(PCC_W[wdt], 0.995 if odt == "bf8" else 0.97)
     if compact:
         rows = ref.reshape(-1, M, N)[active(mask).reshape(-1)][:nnz]
@@ -155,7 +163,12 @@ def run_case(device, a_shape, E, K, N, mask_shape=None, kind="topk", k=2, a_spar
         assert p >= floor, p
     if check_tt:
         kw.pop("optional_output_tensor", None)
-        yr = ttnn.to_torch(ttnn.sparse_matmul(a_t, b_t, **kw)).float().reshape(-1, M, N)
+        try:
+            yr = ttnn.to_torch(ttnn.sparse_matmul(a_t, b_t, **kw)).float().reshape(-1, M, N)
+        except Exception:  # noqa: BLE001
+            if check_tt == "if_accepted":  # (torch above is the reference; tt-metal may refuse this placement)
+                return
+            raise
         if act_f.any():
             assert pcc(flat_y[act_f], yr[act_f]) >= floor
         assert torch.all(yr[~act_f] == 0)
@@ -266,11 +279,114 @@ def test_sparse_fallback(device):
     b_t = to_dev(device, torch.randn(1, 4, 64, 64), ttnn.bfloat8_b)
     m_t = to_dev(device, torch.tensor([[[[1.0, 0.0, 0.5, 0.0]]]]).to(torch.bfloat16), ttnn.bfloat16,
                  layout=ttnn.ROW_MAJOR_LAYOUT)
-    pc = tt_cfg(device, 1, 2, 2)
-    kw = dict(sparsity=m_t, program_config=pc, core_grid=ttnn.CoreGrid(y=1, x=2))
+    # (tt-metal refuses core_grid together with a program config, so the call passes core_grid alone; whatever
+    # ttnn.sparse_matmul does with it, the fallback does the same)
+    kw = dict(sparsity=m_t, core_grid=ttnn.CoreGrid(y=1, x=2))
     with pytest.raises(ValueError, match="core_grid"):
         amm.sparse_matmul(a_t, b_t, **kw)
+    try:
+        yr = ttnn.sparse_matmul(a_t, b_t, **kw)
+    except Exception as e:  # noqa: BLE001
+        with pytest.raises(type(e)):
+            amm.sparse_matmul(a_t, b_t, fallback=True, **kw)
+        return
     y = amm.sparse_matmul(a_t, b_t, fallback=True, **kw)
-    yr = ttnn.sparse_matmul(a_t, b_t, **kw)
     assert torch.equal(ttnn.to_torch(y), ttnn.to_torch(yr))
     assert amm.last_info(b_t)["mode"] == "ttnn.sparse_matmul"
+
+
+def _l1_shard(kind, E, K, N, grid=(8, 1)):
+    """an L1 sharded memory config for the experts [1, E, K, N] (2D view [E K, N]): height by expert (one expert per
+    core), width (N over the cores), block (K over rows, N over columns)"""
+    gx, gy = grid
+    crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))})
+    if kind == "height":
+        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
+                                 ttnn.ShardSpec(crs, [E * K // (gx * gy), N], ttnn.ShardOrientation.ROW_MAJOR))
+    if kind == "width":
+        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1,
+                                 ttnn.ShardSpec(crs, [E * K, N // (gx * gy)], ttnn.ShardOrientation.ROW_MAJOR))
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1,
+                             ttnn.ShardSpec(crs, [E * K // gy, N // gx], ttnn.ShardOrientation.ROW_MAJOR))
+
+
+def _dram_shard(rows, N, layout="width"):
+    """a DRAM-sharded output memory config over the 8 banks (2D view [rows, N]): width (N / 8 per bank) or height"""
+    crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+    if layout == "width":
+        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM,
+                                 ttnn.ShardSpec(crs, [rows, N // 8], ttnn.ShardOrientation.ROW_MAJOR))
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.DRAM,
+                             ttnn.ShardSpec(crs, [rows // 8, N], ttnn.ShardOrientation.ROW_MAJOR))
+
+
+@pytest.mark.parametrize("th", [1, 4, 8, 16])
+@pytest.mark.parametrize("mode", ["b", "a", "idx"])
+def test_sparse_tiny_tiles(device, th, mode):
+    """SPM2: activations in th x 32 tiles (tt-metal's tiny tiles; the output in th x 32 tiles, as ttnn.sparse_matmul)"""
+    if mode == "b":
+        run_case(device, (1, 1, th, 512), 16, 512, 512, mask_shape=(1, 1, 1, 16), k=4, th=th, nnz="exact")
+    elif mode == "a":
+        run_case(device, (1, 8, th, 256), 8, 256, 512, mask_shape=(1, 1, 1, 8), k=3, a_sparse=True, b_sparse=False,
+                 th=th)
+    else:
+        run_case(device, (1, 1, th, 256), 8, 256, 512, mask_shape=(1, 1, 1, 8), kind=None, ids=[5, 1, 6], th=th)
+
+
+@pytest.mark.parametrize("idt,odt", [("bf8", None), ("bf16", "bf8"), ("fp32", "fp32"), ("bf16", "bf4")])
+def test_sparse_tiny_tile_dtypes(device, idt, odt):
+    """SPM2: 16 x 32 tiles in block-float / fp32 (64 B-aligned pages: bf8 16 x 32 = 544 B in a 576 B slot)"""
+    run_case(device, (1, 2, 16, 256), 8, 256, 256, mask_shape=(1, 2, 1, 8), k=3, idt=idt, odt=odt, th=16)
+
+
+def test_sparse_tiny_tile_compact(device):
+    """SPM2: a compact [1, nnz, M, N] output in 16 x 32 tiles"""
+    run_case(device, (1, 4, 16, 256), 8, 256, 512, mask_shape=(1, 4, 1, 8), k=2, nnz="exact", compact=True,
+             check_tt=False, th=16)
+
+
+@pytest.mark.parametrize("mode", ["b", "a", "idx"])
+@pytest.mark.parametrize("wdt", ["bf8", "bf4"])
+def test_sparse_transposed_tiles(device, mode, wdt):
+    """SPM2: experts stored in transposed 32 x 32 tiles (transpose_tile=True, gpt-oss's packed experts): the unpacker
+    transposes them back (matmul_block)"""
+    if mode == "b":
+        run_case(device, (1, 1, 32, 512), 16, 512, 512, mask_shape=(1, 1, 1, 16), k=4, wdt=wdt, w_tr=True,
+                 check_tt="if_accepted")
+    elif mode == "a":
+        run_case(device, (1, 8, 32, 256), 8, 256, 512, mask_shape=(1, 1, 1, 8), k=3, a_sparse=True, b_sparse=False,
+                 wdt=wdt, w_tr=True, check_tt="if_accepted")
+    else:
+        run_case(device, (1, 1, 32, 256), 8, 256, 512, mask_shape=(1, 1, 1, 8), kind=None, ids=[5, 1, 6], wdt=wdt,
+                 w_tr=True, check_tt="if_accepted")
+
+
+@pytest.mark.parametrize("kind", ["height", "width", "block"])
+@pytest.mark.parametrize("mode", ["b", "a"])
+def test_sparse_l1_sharded_experts(device, kind, mode):
+    """SPM2: the experts L1-sharded (by expert, by column, by block), read tile by tile through their TensorAccessor"""
+    E, K, N = 8, 256, 512
+    mc = _l1_shard(kind, E, K, N, grid=(4, 2) if kind == "block" else (8, 1))
+    if mode == "b":
+        run_case(device, (1, 2, 32, K), E, K, N, mask_shape=(1, 2, 1, E), k=3, w_mc=mc, check_tt="if_accepted")
+    else:
+        run_case(device, (1, E, 32, K), E, K, N, mask_shape=(1, 1, 1, E), k=3, a_sparse=True, b_sparse=False, w_mc=mc,
+                 check_tt="if_accepted")
+
+
+@pytest.mark.parametrize("layout", ["width", "height"])
+@pytest.mark.parametrize("mode", ["b", "a", "idx", "tiny"])
+def test_sparse_dram_sharded_output(device, layout, mode):
+    """SPM2: a DRAM-sharded output (posted writes, each page's bank from the accessor for the fence); zero fill too"""
+    if mode == "b":  # output [1, 2, 8, 32, 256]: 2D [512, 256]
+        run_case(device, (1, 2, 32, 256), 8, 256, 256, mask_shape=(1, 2, 1, 8), k=3,
+                 out_mc=_dram_shard(512, 256, layout), check_tt="if_accepted")
+    elif mode == "a":  # output [1, 8, 32, 256]: 2D [256, 256]
+        run_case(device, (1, 8, 32, 256), 8, 256, 256, mask_shape=(1, 1, 1, 8), k=3, a_sparse=True, b_sparse=False,
+                 out_mc=_dram_shard(256, 256, layout), check_tt="if_accepted")
+    elif mode == "idx":  # output [1, 1, 8, 32, 256] (k 8): 2D [256, 256]
+        run_case(device, (1, 1, 32, 256), 8, 256, 256, mask_shape=(1, 1, 1, 8), kind=None, ids=list(range(8)),
+                 out_mc=_dram_shard(256, 256, layout), check_tt="if_accepted")
+    else:  # 16 x 32 tiles: output [1, 2, 8, 16, 256]: 2D [256, 256]
+        run_case(device, (1, 2, 16, 256), 8, 256, 256, mask_shape=(1, 2, 1, 8), k=3, th=16,
+                 out_mc=_dram_shard(256, 256, layout), check_tt="if_accepted")

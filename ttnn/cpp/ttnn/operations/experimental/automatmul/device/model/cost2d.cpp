@@ -5382,6 +5382,22 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     if (T <= 0) {
         return std::nullopt;
     }
+    // SPM2: th-row activation / output tiles (tt-metal's tiny tiles): the caller's atb / ocb are th-row pages, the fp32
+    // partials th x 32 x 4 B, and the pair cycles hw::mm_pair_cycles' at th (matmul_block: no row loop below 32 rows)
+    const uint32_t th = sp.th ? sp.th : 32;
+    const double ptb = double(th) * 32.0 * 4.0;
+    const Fidelity fid_e = fid == "HiFi4" ? Fidelity::HiFi4 : (fid == "HiFi2" ? Fidelity::HiFi2 : Fidelity::LoFi);
+    // SPM2: an L1 weight sharded over cores (l1shr x l1shc tiles per shard of the [E K, N] tile matrix): an expert's
+    // tiles on one shard core are at most min(Kt, shr) x min(Nt, shc), and one shard holds tiles of at most
+    // ceil((shr - 1) / Kt) + 1 experts (shr / Kt when its rows are whole experts), so the busiest shard core serves at
+    // most min(A, that) active experts' tiles (the mask is runtime data: the bound, as the DRAM banks' below)
+    const bool l1sh = kw.l1b && kw.l1shr && kw.l1shc;
+    const int64_t sh_rows = int64_t(kw.l1shr), sh_cols = int64_t(kw.l1shc);
+    const int64_t sh_exp = !l1sh ? 0
+                           : (sh_rows % int64_t(Kt) == 0 || int64_t(Kt) % sh_rows == 0)
+                               ? std::max<int64_t>(1, sh_rows / int64_t(Kt))
+                               : (sh_rows - 1) / int64_t(Kt) + 2;
+    const int64_t sh_tiles = !l1sh ? 0 : std::min<int64_t>(Kt, sh_rows) * std::min<int64_t>(Nt, sh_cols);
     // startup: the mask pages (or the index row) and the in1 reader-writer's scan (the in0 sender's, without zero
     // fill, is no longer). Indexed: every item visited once by the index loop (SP_SCAN each).
     const double pages = sp.mask_pages ? double(sp.mask_pages) : 1.0;
@@ -5445,7 +5461,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     // scratch (build_sparse_program, sparse_scratch_bytes) and one zero tile for the fill
                     // (SPM: the indexed bias, two items' bias rows and the bias pass's fp32 scratch)
                     const double cb = double(Mt * ibw * s0) * atb + double(pcn * ibw * s1 * w_tb) +
-                                      double(Mt * pcn) * (ocb + 4096.0) + sp_cb + (sp.zero_fill ? ocb : 0.0) +
+                                      double(Mt * pcn) * (ocb + ptb) + sp_cb + (sp.zero_fill ? ocb : 0.0) +
                                       (kw.bias ? double(2 * pcn * kw.bias_tb + sh * sw * 4096) : 0.0);
                     if (cb > double(budget)) {
                         continue;
@@ -5458,7 +5474,8 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                                                              double(Mt * ibw) * atb / C::LINK_B_CLK)
                                                   : C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1) / fk;
                     const double cyc =
-                        internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16, kw.mmb);  // CMO
+                        th == 32 ? internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16, kw.mmb)  // CMO
+                                 : hw::mm_pair_cycles(th, uint32_t(sh), uint32_t(sw), fid_e, w_tb, uint32_t(ibw), false);
                     const double comp_us = (double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false)) / fk;
                     const double blk = std::max({in1_us, in0_us, comp_us});
                     const double blk_rep = std::max(in1_us, comp_us);  // a replayed activation block: no read
@@ -5500,12 +5517,18 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         const double wbank = kw.l1b  ? 0.0
                                              : kw.bpb ? double(std::min<int64_t>(Av, kw.bpb)) * double(KtNt)
                                                       : double(Av) * double((KtNt + 7) / 8);
-                        const double dram_us = (wbank * w_tb + dram_b / 8.0) / (C::CH_PG_GBPS * 1e3);
-                        // an L1 weight's banks serve its pages one read at a time (plan_batched's serve_w_us)
+                        // (SPM2: the output's pages at its busiest bank's share, sp.out_share: 1 / 8 interleaved)
+                        const double out_b = io.dout ? double(Av + Zv) * Mt * Nt * ocb : 0.0;
+                        const double dram_us =
+                            (wbank * w_tb + (dram_b - out_b) / 8.0 + out_b * sp.out_share) / (C::CH_PG_GBPS * 1e3);
+                        // an L1 weight's banks serve its pages one read at a time (plan_batched's serve_w_us); SPM2:
+                        // sharded over cores, the busiest shard core's active experts' tiles
+                        const double svc = (double(noc::T_SVC_L1) + double(noc::flits(double(w_tb)))) / fk;
                         const double serve_w_us =
-                            kw.l1b ? double(Av) * double(KtNt) / double(kw.l1b) *
-                                         (double(noc::T_SVC_L1) + double(noc::flits(double(w_tb)))) / fk
-                                   : 0.0;
+                            !kw.l1b ? 0.0
+                            : l1sh  ? std::max(double(Av) * double(KtNt) / double(kw.l1b),
+                                               double(std::min<int64_t>(Av, sh_exp) * sh_tiles)) * svc
+                                    : double(Av) * double(KtNt) / double(kw.l1b) * svc;
                         return period(std::max({core, dram_us + lat0 + tail, serve_w_us + lat0 + tail}),
                                       uint32_t(cores));
                     };

@@ -206,6 +206,8 @@ struct SparseShape {
     bool indexed = false;  // SPM: the index row (every item active)
     bool mask_l1 = false;  // SPM: the mask / index row in L1
     uint32_t in0_rows = 0;  // SPM: the activation row blocks the items share (b-sparse: a's batches; 0: none shared)
+    uint32_t th = 32;         // SPM2: the activation's (and the output's) tile height (Mt counts th-row tiles)
+    double out_share = 0.125;  // SPM2: the output pages' share on the busiest DRAM bank (1 / 8: interleaved)
 };
 std::optional<std::pair<double, Chunk>> plan_sparse(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const SparseShape& sp, const std::string& dtype, const std::string& fid,
