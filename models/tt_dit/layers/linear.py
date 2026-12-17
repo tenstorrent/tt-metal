@@ -9,7 +9,9 @@ import torch
 import ttnn
 from models.common.utility_functions import is_blackhole
 
+from ..parallel.manager import CCLOp
 from ..utils.matmul import (
+    agmm_shape_buffers,
     get_1d_matmul_config,
     get_agmm_config,
     get_fabric_agmm_config,
@@ -90,8 +92,11 @@ class Linear(Module):
         # Branch addition kept over main: the H3 / Qwen3-VL layers pass an explicit config for
         # the sites that need more precision than the shared default.
         compute_kernel_config=None,
+        row_independent_matmul_config: bool = False,
     ):
         super().__init__()
+
+        self._row_independent_matmul_config = row_independent_matmul_config
 
         self.in_features = in_features
         self.out_features = out_features
@@ -150,6 +155,7 @@ class Linear(Module):
             fused_activation=self.fused_activation_fn,
             fuse_swiglu=self.fuse_swiglu,
             matmul_config=matmul_config,
+            row_independent_matmul_config=self._row_independent_matmul_config,
         )
 
         return _apply_activation_fn(output, self.activation_fn)
@@ -192,8 +198,11 @@ class ColParallelLinear(Module):
         # the sites that need more precision than the shared default.
         compute_kernel_config=None,
         pin_output_bf16=False,
+        row_independent_matmul_config: bool = False,
     ):
         super().__init__()
+
+        self._row_independent_matmul_config = row_independent_matmul_config
 
         self.in_features = in_features
         self.out_features = out_features
@@ -332,7 +341,7 @@ class ColParallelLinear(Module):
             strided_all_gather_core_grid_offset=fabric_cfg.ag_core_grid_offset,
             num_links=self.ccl_manager.num_links,
             memory_config_ag=dram,
-            topology=self.ccl_manager.topology,
+            topology=self.ccl_manager.get_topology(mesh_axis),
             cluster_axis=mesh_axis,
             bias=self.bias.data if self.bias is not None else None,
             fused_activation=self.fused_activation_fn,
@@ -377,7 +386,9 @@ class ColParallelLinear(Module):
 
         `persistent_buffer_rows` sizes the persistent all-gather pair's rows above `x`'s, so every row count up
         to it shares one pair (the dynamic-length path); it keeps the layer off the strided op, which sizes its
-        gather on the buffer.
+        gather on the buffer. The unfused gather returns its buffer as the activation, so it cannot take a
+        larger one; there `persistent_buffer_rows` turns the persistent pair off instead of keeping one per row
+        count.
 
         `addcmul_a` / `addcmul_b` fuse a gated residual into the matmul epilogue, returning
         `addcmul_a + addcmul_scalar * matmul_result * addcmul_b`. Both must already be at the
@@ -418,7 +429,8 @@ class ColParallelLinear(Module):
 
         parallel_config_tp = parallel_config.tensor_parallel.factor if parallel_config is not None else 1
         needs_gather = x.padded_shape[-1] != weight.padded_shape[-2]  # If gathered, switch to non fused AGMM
-        if parallel_config_tp > 1 and self.ccl_manager.topology == ttnn.Topology.Ring and needs_gather:
+        # the request, not get_topology(axis): a TP pair never rings, yet a non-Linear request takes the fused op
+        if parallel_config_tp > 1 and self.ccl_manager.topology != ttnn.Topology.Linear and needs_gather:
             if not use_persistent_buffer:
                 ttnn.synchronize_device(self.mesh_device)
             M, K, N = x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1]
@@ -488,7 +500,7 @@ class ColParallelLinear(Module):
                 persistent_output_buffer=ag_persistent_buffer,
                 multi_device_global_semaphore=ag_global_semaphores,
                 num_links=self.ccl_manager.num_links,
-                topology=self.ccl_manager.topology,
+                topology=self.ccl_manager.get_topology(parallel_config.tensor_parallel.mesh_axis),
                 cluster_axis=parallel_config.tensor_parallel.mesh_axis,
                 barrier_semaphore=(
                     None if use_persistent_buffer else self.ccl_manager.get_barrier_semaphore(tp_mesh_axis)
@@ -496,7 +508,8 @@ class ColParallelLinear(Module):
                 force_transpose=force_transpose,
                 transpose_core_grid=transpose_core_grid,
                 num_workers_per_link=num_workers_per_link,
-                num_buffers_per_channel=48 if not is_blackhole() else 24,
+                num_buffers_per_channel=agmm_shape_buffers(M, K, N, parallel_config.tensor_parallel.factor)
+                or (48 if not is_blackhole() else 24),
                 chunks=self.chunks if self.chunks is not None else 1,
                 # Op's N is per-device, so pass per-device widths (each global width is % TP == 0).
                 chunk_sizes=(
@@ -514,7 +527,8 @@ class ColParallelLinear(Module):
             else:
                 output = outputs[0]
         else:
-            M, K, N = x.padded_shape[-2], x.padded_shape[-1], weight.padded_shape[-1]
+            # Taken before x is gathered below.
+            M, K, N = x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1]
             core_grid = get_matmul_core_grid(self.mesh_device)
 
             # Gather if needed here. Helps cleanup upstream code
@@ -524,11 +538,14 @@ class ColParallelLinear(Module):
                     dim=-1,
                     mesh_axis=parallel_config.tensor_parallel.mesh_axis,
                     use_hyperparams=True,
-                    use_persistent_buffer=use_persistent_buffer,
+                    use_persistent_buffer=use_persistent_buffer and persistent_buffer_rows is None,
+                    hyperparam_rows=persistent_buffer_rows,
                 )
 
             if self.chunks is not None:
-                matmul_config = matmul_config or get_matmul_config(M, K, N, core_grid, default_block_size)
+                matmul_config = matmul_config or _matmul_config(
+                    self.mesh_device, M, K, N, core_grid, default_block_size, self._row_independent_matmul_config
+                )
                 outputs = ttnn.experimental.minimal_matmul_split(
                     x,
                     weight,
@@ -548,8 +565,8 @@ class ColParallelLinear(Module):
                 if self.fused_activation_fn is not None or self.fuse_swiglu:
                     msg = "fused addcmul is not supported alongside a fused activation on the minimal_matmul path"
                     raise ValueError(msg)
-                matmul_config = matmul_config or get_matmul_config(
-                    M, x.padded_shape[-1], N, core_grid, default_block_size
+                matmul_config = matmul_config or _matmul_config(
+                    self.mesh_device, M, K, N, core_grid, default_block_size, self._row_independent_matmul_config
                 )
                 output = ttnn.experimental.dit_minimal_matmul_addcmul_fused(
                     x,
@@ -574,6 +591,7 @@ class ColParallelLinear(Module):
                     fused_activation=self.fused_activation_fn,
                     fuse_swiglu=self.fuse_swiglu,
                     matmul_config=matmul_config,
+                    row_independent_matmul_config=self._row_independent_matmul_config,
                 )
 
         return _apply_activation_fn(output, self.activation_fn)
@@ -598,8 +616,11 @@ class RowParallelLinear(Module):
         # the sites that need more precision than the shared default.
         compute_kernel_config=None,
         mm_memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
+        row_independent_matmul_config: bool = False,
     ):
         super().__init__()
+
+        self._row_independent_matmul_config = row_independent_matmul_config
 
         self.in_features = in_features
         self.out_features = out_features
@@ -661,6 +682,7 @@ class RowParallelLinear(Module):
         gather_output: bool = False,
         reduce_scatter_dim: int = -1,
         matmul_config=None,
+        persistent_buffer_rows: int | None = None,
     ) -> ttnn.Tensor:
         """
         Expects x to be column fractured.
@@ -669,6 +691,13 @@ class RowParallelLinear(Module):
 
         `reduce_scatter_dim` selects the reduce-scatter axis (default -1, hidden); -2 splits on the sequence dim.
         `matmul_config` is a frozen `MinimalMatmulConfig` that bypasses the shape-keyed table.
+
+        `persistent_buffer_rows` is the largest row count `x` takes. With it,
+        every row count up to it shares one persistent reduce-scatter
+        intermediate on the line topology (see `CCLManager.reduce_scatter`), and
+        the output gather of `gather_output` keeps no persistent pair. Unset
+        (default), with `use_persistent_buffer` each row count gets its own
+        persistent reduce-scatter intermediate and gather pair.
         """
         if self.fsdp_mesh_axis is not None and self.mesh_device.shape[self.fsdp_mesh_axis] > 1:
             unsqueezed_weight = ttnn.unsqueeze_to_4D(self.weight.data)
@@ -687,7 +716,9 @@ class RowParallelLinear(Module):
 
             if matmul_config is None:
                 core_grid = get_matmul_core_grid(self.mesh_device)
-                matmul_config = get_matmul_config(M, K, N, core_grid, default_block_size)
+                matmul_config = _matmul_config(
+                    self.mesh_device, M, K, N, core_grid, default_block_size, self._row_independent_matmul_config
+                )
             output = ttnn.experimental.minimal_matmul(
                 input_tensor=list(x),
                 weight_tensor=weight,
@@ -706,6 +737,7 @@ class RowParallelLinear(Module):
                 dtype=dtype,
                 default_block_size=default_block_size,
                 matmul_config=matmul_config,
+                row_independent_matmul_config=self._row_independent_matmul_config,
             )
 
         if self._mesh_axis_size > 1:
@@ -716,6 +748,7 @@ class RowParallelLinear(Module):
                 dim=dim,
                 mesh_axis=self.mesh_axis,
                 use_persistent_buffer=use_persistent_buffer,
+                rows=persistent_buffer_rows if dim != -2 else None,
             )
             if gather_output:
                 output = self.ccl_manager.all_gather(
@@ -723,7 +756,7 @@ class RowParallelLinear(Module):
                     dim=dim,
                     mesh_axis=self.mesh_axis,
                     use_hyperparams=True,
-                    use_persistent_buffer=use_persistent_buffer,
+                    use_persistent_buffer=use_persistent_buffer and persistent_buffer_rows is None,
                 )
 
         return output
@@ -742,6 +775,8 @@ class RowParallelLinear(Module):
     ) -> ttnn.Tensor:
         """Fused RowParallel matmul + reduce-scatter + addcmul at the RS final write step.
 
+        Ring only: raises on an axis whose reduce-scatter is not Ring (``CCLManager.get_topology``).
+
         Computes: output = addcmul_a + scalar * rs_result * addcmul_b
 
         ``x`` may be a single tensor or a 2-element list ``[prefix, suffix]`` for fused concat over K.
@@ -756,6 +791,11 @@ class RowParallelLinear(Module):
         a caller serving varying lengths passes ``use_persistent_buffer=False`` (the op then allocates its exact
         output and uses the barrier semaphore) rather than pinning a pair per length.
         """
+        rs_topology = self.ccl_manager.get_topology(self.mesh_axis, CCLOp.REDUCE_SCATTER)
+        if rs_topology != ttnn.Topology.Ring:
+            raise ValueError(
+                f"the fused matmul + reduce-scatter runs Ring only, mesh axis {self.mesh_axis} is {rs_topology}"
+            )
         if self.fsdp_mesh_axis is not None and self.mesh_device.shape[self.fsdp_mesh_axis] > 1:
             unsqueezed_weight = ttnn.unsqueeze_to_4D(self.weight.data)
             weight = self.ccl_manager.all_gather_persistent_buffer(
@@ -811,7 +851,7 @@ class RowParallelLinear(Module):
             else self.mm_memory_config,
             rs_intermediate_mem_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
             rs_output_mem_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
-            topology=self.ccl_manager.topology,
+            topology=rs_topology,
             cluster_axis=self.mesh_axis,
             compute_kernel_config=compute_kernel_config or self.compute_config,
             barrier_semaphore=None if use_persistent_buffer else self.ccl_manager.get_barrier_semaphore(self.mesh_axis),
@@ -834,6 +874,12 @@ class RowParallelLinear(Module):
 MAX_1D_MATMUL_ROWS = 128
 
 
+def _matmul_config(mesh_device, M, K, N, core_grid, default_block_size, row_independent):
+    return get_matmul_config(
+        M, K, N, core_grid, default_block_size, row_independent=row_independent, mesh_shape=tuple(mesh_device.shape)
+    )
+
+
 def _linear(
     x: ttnn.Tensor,
     weight: ttnn.Tensor,
@@ -846,7 +892,14 @@ def _linear(
     fused_activation: ttnn.UnaryOpType | tuple[ttnn.UnaryOpType, bool] | None = None,
     fuse_swiglu: bool = False,
     matmul_config=None,
+    row_independent_matmul_config: bool = False,
 ) -> ttnn.Tensor:
+    """Off (default): the config chosen for this row count, or ttnn.linear's 1D
+    kernel where it applies. With `row_independent_matmul_config` the row count
+    follows the input size, so take the shape's one config for every row count
+    (see `get_matmul_config`) and skip the 1D kernel, whose program depends on it.
+    The layers' minimal_matmul paths honour the flag too; their Ring paths (fused
+    all-gather and reduce-scatter matmuls) pick their own configs."""
     core_grid = get_matmul_core_grid(mesh_device)
     *_, rows, in_features = x.padded_shape
     *_, out_features = weight.padded_shape
@@ -858,6 +911,7 @@ def _linear(
         and not fuse_swiglu
         and default_block_size is None
         and matmul_config is None
+        and not row_independent_matmul_config
     ):
         return ttnn.linear(
             x,
@@ -872,7 +926,10 @@ def _linear(
         input_tensor=x,
         weight_tensor=weight,
         bias_tensor=bias,
-        config=matmul_config or get_matmul_config(rows, in_features, out_features, core_grid, default_block_size),
+        config=matmul_config
+        or _matmul_config(
+            mesh_device, rows, in_features, out_features, core_grid, default_block_size, row_independent_matmul_config
+        ),
         fused_activation=fused_activation,
         compute_kernel_config=compute_kernel_config,
         dtype=dtype,

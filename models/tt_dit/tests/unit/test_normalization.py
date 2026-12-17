@@ -554,14 +554,19 @@ def test_dram_group_norm_core_grid_none() -> None:
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
-    ("group_count", "input_shape"),
+    ("group_count", "input_shape", "offset"),
     [
         # NCHW; H must be divisible by cluster width. C % 32 == 0 for fused v1.
-        (32, (1, 128, 64, 64)),
-        (32, (1, 256, 128, 128)),
-        (8, (1, 64, 64, 64)),
+        (32, (1, 128, 64, 64), 0.0),
+        (32, (1, 256, 128, 128), 0.0),
+        (8, (1, 64, 64, 64), 0.0),
+        # Each device's H*W is not whole tiles, so the last tile row holds
+        # padding rows, 23 of 64 rows on 8 devices (1 x 41), 24 of 352 on one.
+        # The offset makes padding counted as data shift the statistics well
+        # beyond the bfloat16 error.
+        (32, (1, 128, 8, 41), 1.0),
     ],
-    ids=["c128_h64", "c256_h128", "c64_g8"],
+    ids=["c128_h64", "c256_h128", "c64_g8", "c128_h8w41_padded"],
 )
 @pytest.mark.parametrize("activation_fn", [None, "silu"], ids=["no_act", "silu"])
 def test_distributed_group_norm(
@@ -570,6 +575,7 @@ def test_distributed_group_norm(
     cluster_axis: int,
     input_shape: tuple[int, int, int, int],
     group_count: int,
+    offset: float,
     activation_fn: str | None,
 ) -> None:
     """Spatially shard H on cluster_axis; match torch GroupNorm on the full tensor."""
@@ -585,7 +591,7 @@ def test_distributed_group_norm(
     torch.nn.init.normal_(torch_model.bias)
     torch_model.eval()
 
-    torch_input = torch.randn(input_shape, dtype=torch_dtype)
+    torch_input = torch.randn(input_shape, dtype=torch_dtype) + offset
     with torch.no_grad():
         torch_output = torch_model(torch_input)
         if activation_fn == "silu":
@@ -608,6 +614,101 @@ def test_distributed_group_norm(
     tt_output = tt_model(tt_input)
 
     tt_torch = _gather_group_norm_output(tt_output, mesh_device, cluster_axis, torch_output.shape[0])
+
+    assert_quality(torch_output, tt_torch, pcc=0.999_300)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, h_axis, device_params",
+    [
+        pytest.param(
+            (2, 4),
+            1,
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_num_devices": True},
+            id="mesh2x4_h1w0",
+        ),
+        pytest.param(
+            (2, 4),
+            0,
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_num_devices": True},
+            id="mesh2x4_h0w1",
+        ),
+        pytest.param(
+            (4, 8),
+            1,
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_num_devices": True},
+            id="mesh4x8_h1w0",
+        ),
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.parametrize(
+    ("group_count", "input_shape", "offset"),
+    [
+        (32, (1, 128, 64, 64), 0.0),
+        (32, (1, 512, 128, 96), 0.0),
+        # Each device's H*W is not whole tiles, 2 x 42 or 4 x 21 (12 of 96 rows
+        # padding) on 2x4, 1 x 21 (11 of 32) on 4x8.
+        (32, (1, 128, 8, 84), 1.0),
+    ],
+    ids=["c128_h64w64", "c512_h128w96", "c128_h8w84_padded"],
+)
+@pytest.mark.parametrize("activation_fn", [None, "silu"], ids=["no_act", "silu"])
+def test_distributed_group_norm_2d(
+    *,
+    mesh_device: ttnn.MeshDevice,
+    h_axis: int,
+    input_shape: tuple[int, int, int, int],
+    group_count: int,
+    offset: float,
+    activation_fn: str | None,
+) -> None:
+    """Shard H on h_axis and W on the other mesh axis; match torch GroupNorm on
+    the full tensor."""
+    torch.manual_seed(0)
+    w_axis = 1 - h_axis
+
+    torch_model = torch.nn.GroupNorm(num_groups=group_count, num_channels=input_shape[1])
+    torch.nn.init.normal_(torch_model.weight)
+    torch.nn.init.normal_(torch_model.bias)
+    torch_model.eval()
+
+    torch_input = torch.randn(input_shape, dtype=torch.bfloat16) + offset
+    with torch.no_grad():
+        torch_output = torch_model(torch_input)
+        if activation_fn == "silu":
+            torch_output = torch.nn.functional.silu(torch_output)
+
+    ccl_manager = CCLManager(mesh_device=mesh_device, topology=ttnn.Topology.Linear)
+    tt_model = DistributedGroupNorm.from_torch(
+        torch_ref=torch_model,
+        mesh_device=mesh_device,
+        cluster_axis=h_axis,
+        second_cluster_axis=w_axis,
+        mesh_axis=None,
+        ccl_manager=ccl_manager,
+        activation_fn=activation_fn,
+    )
+
+    # The tensor is NHWC. Mesh axis h_axis shards H (dim 1), and w_axis shards W
+    # (dim 2).
+    dims = [None, None]
+    dims[h_axis] = 1
+    dims[w_axis] = 2
+    nhwc = torch_input.permute(0, 2, 3, 1).contiguous()
+    tt_input = ttnn.from_torch(
+        nhwc,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=dims),
+    )
+
+    tt_output = tt_model(tt_input)
+    tt_torch = ttnn.to_torch(
+        tt_output,
+        mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=dims, mesh_shape=tuple(mesh_device.shape)),
+    ).permute(0, 3, 1, 2)
 
     assert_quality(torch_output, tt_torch, pcc=0.999_300)
 
@@ -833,3 +934,216 @@ def test_rmsnorm_row_capacity(
     assert added == 1, f"{added} row-capacity norm programs"
     with expect_error(ValueError, "program_config"):
         tt_model(tt_x, program_config=ttnn.LayerNormDefaultProgramConfig(), row_capacity=row_capacity)
+
+
+def _spatial_chunks_to_mesh(x: torch.Tensor, mesh_device: ttnn.MeshDevice, h_axis: int) -> ttnn.Tensor:
+    """Split an NCHW tensor into one flattened [1, 1, h*w, C] chunk per device,
+    with H split over h_axis and W over the other mesh axis."""
+    mesh_shape = tuple(mesh_device.shape)
+    h_parts, w_parts = mesh_shape[h_axis], mesh_shape[1 - h_axis]
+    nhwc = x.permute(0, 2, 3, 1)[0]
+    rows = []
+    for r in range(mesh_shape[0]):
+        cols = []
+        for c in range(mesh_shape[1]):
+            hi, wi = (c, r) if h_axis == 1 else (r, c)
+            chunk = nhwc.tensor_split(h_parts, dim=0)[hi].tensor_split(w_parts, dim=1)[wi]
+            cols.append(chunk.reshape(-1, chunk.shape[-1]))
+        rows.append(torch.stack(cols))
+    return ttnn.from_torch(
+        torch.stack(rows),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_shape, dims=(0, 1)),
+    )
+
+
+def _mesh_to_spatial(t: ttnn.Tensor, mesh_device: ttnn.MeshDevice, h_axis: int, h: int, w: int) -> torch.Tensor:
+    """Invert _spatial_chunks_to_mesh and return an NCHW tensor."""
+    mesh_shape = tuple(mesh_device.shape)
+    h_parts, w_parts = mesh_shape[h_axis], mesh_shape[1 - h_axis]
+    stacked = ttnn.to_torch(
+        t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(0, 1), mesh_shape=mesh_shape)
+    ).float()
+    hc, wc = h // h_parts, w // w_parts
+    out = torch.empty(h, w, stacked.shape[-1])
+    for r in range(mesh_shape[0]):
+        for c in range(mesh_shape[1]):
+            hi, wi = (c, r) if h_axis == 1 else (r, c)
+            out[hi * hc : (hi + 1) * hc, wi * wc : (wi + 1) * wc] = stacked[r, c, : hc * wc].reshape(hc, wc, -1)
+    return out.permute(2, 0, 1).unsqueeze(0)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, h_axis, device_params",
+    [
+        pytest.param(
+            (1, 1),
+            1,
+            {"fabric_config": None, "require_exact_physical_num_devices": False},
+            id="local_1x1",
+        ),
+        pytest.param(
+            (2, 4),
+            1,
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_num_devices": True},
+            id="mesh2x4_h1w0",
+        ),
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.parametrize(
+    ("channels", "sizes", "small_sizes"),
+    [
+        # On a Wormhole grid with two forwarders, 128 channels take 14 cores per
+        # group column and 512 channels 7. The sizes give tile rows per device
+        # that the column does not divide evenly, including ones that are not
+        # whole tiles (28 of 448 rows padding at 40x84, 28 of 928 at 72x100 on
+        # 2x4). small_sizes have fewer tile rows per device than a column has
+        # cores.
+        (128, [(64, 64), (96, 80), (40, 84), (128, 128), (72, 100), (64, 64)], [(16, 64), (8, 84)]),
+        (512, [(64, 64), (56, 60), (96, 80)], [(32, 48)]),
+    ],
+    ids=["c128", "c512"],
+)
+def test_distributed_group_norm_sizes_one_program(
+    *,
+    mesh_device: ttnn.MeshDevice,
+    h_axis: int,
+    channels: int,
+    sizes: list[tuple[int, int]],
+    small_sizes: list[tuple[int, int]],
+) -> None:
+    """One program serves every spatial size. After the first size no program
+    cache entry is added.
+
+    Each device gets its spatial chunk already flattened to [1, 1, h*w, C], so
+    the layer's reshape is a view and the group norm is the only op that could
+    add entries.
+    """
+    torch.manual_seed(0)
+    w_axis = 1 - h_axis
+    two_axes = tuple(mesh_device.shape)[w_axis] > 1
+
+    torch_model = torch.nn.GroupNorm(num_groups=32, num_channels=channels)
+    torch.nn.init.normal_(torch_model.weight)
+    torch.nn.init.normal_(torch_model.bias)
+    torch_model.eval()
+
+    ccl_manager = CCLManager(mesh_device=mesh_device, topology=ttnn.Topology.Linear)
+    tt_model = DistributedGroupNorm.from_torch(
+        torch_ref=torch_model,
+        mesh_device=mesh_device,
+        cluster_axis=h_axis,
+        second_cluster_axis=w_axis if two_axes else None,
+        mesh_axis=None,
+        ccl_manager=ccl_manager,
+        activation_fn="silu",
+    )
+
+    def run(h: int, w: int) -> int:
+        """Check the output against torch and return the program cache entries
+        the group norm added."""
+        # The offset makes padding rows counted as data shift the statistics
+        # well beyond the bfloat16 error.
+        torch_input = torch.randn((1, channels, h, w), dtype=torch.bfloat16) + 1.0
+        with torch.no_grad():
+            torch_output = torch.nn.functional.silu(torch_model(torch_input.float()))
+        tt_input = _spatial_chunks_to_mesh(torch_input, mesh_device, h_axis)
+        entries_before = mesh_device.num_program_cache_entries()
+        tt_output = tt_model(tt_input)
+        added = mesh_device.num_program_cache_entries() - entries_before
+        logger.info(f"{h}x{w}, {tt_input.shape[2]} rows per device, {added} program cache entries added:")
+        assert_quality(torch_output, _mesh_to_spatial(tt_output, mesh_device, h_axis, h, w), pcc=0.999_300)
+        return added
+
+    added = [run(h, w) for h, w in sizes]
+    assert added[0] >= 1 and all(a == 0 for a in added[1:]), f"program cache entries added per size: {added}"
+
+    for h, w in small_sizes:
+        run(h, w)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, h_axis, device_params",
+    [
+        pytest.param(
+            (1, 8),
+            1,
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_num_devices": True},
+            id="mesh1x8_h1",
+        ),
+        pytest.param(
+            (2, 4),
+            1,
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_num_devices": True},
+            id="mesh2x4_h1w0",
+        ),
+        pytest.param(
+            (4, 8),
+            1,
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_num_devices": True},
+            id="mesh4x8_h1w0",
+        ),
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+def test_distributed_group_norm_image_padding(*, mesh_device: ttnn.MeshDevice, h_axis: int) -> None:
+    """An image extended with zeros to split over the devices gives the
+    statistics of the real image with `padded_to_real_ratio`. On 1x8 only the
+    rows pad, and one merge covers them. On 2x4 and 4x8 (a Galaxy, as FLUX.2
+    maps it) the sizes pad the rows, the columns or both, and the correction
+    follows the second merge."""
+    torch.manual_seed(0)
+    channels = 128
+    w_axis = 1 - h_axis
+    mesh_shape = tuple(mesh_device.shape)
+    h_parts, w_parts = mesh_shape[h_axis], mesh_shape[w_axis]
+    two_axes = w_parts > 1
+
+    torch_model = torch.nn.GroupNorm(num_groups=32, num_channels=channels)
+    torch.nn.init.normal_(torch_model.weight)
+    torch.nn.init.normal_(torch_model.bias)
+    torch_model.eval()
+
+    ccl_manager = CCLManager(mesh_device=mesh_device, topology=ttnn.Topology.Linear)
+    tt_model = DistributedGroupNorm.from_torch(
+        torch_ref=torch_model,
+        mesh_device=mesh_device,
+        cluster_axis=h_axis,
+        second_cluster_axis=w_axis if two_axes else None,
+        mesh_axis=None,
+        ccl_manager=ccl_manager,
+        activation_fn="silu",
+    )
+
+    # (real H, real W). On 1x8, 15% and 6% of the rows are padding. On 2x4 the
+    # sizes pad 6% of the rows, 6% of the columns, and both; on 4x8, 15% of the
+    # rows, 6% of the columns, and both. A column of padding is a share well
+    # above the bfloat16 error only in a narrow image.
+    sizes = [(34, 64), (60, 48)] if not two_axes else [(34, 64), (64, 15), (62, 15)]
+    for h, w in sizes:
+        padded_h, padded_w = -(-h // h_parts) * h_parts, -(-w // w_parts) * w_parts
+        ratio = (padded_h * padded_w) / (h * w)
+        # The offset makes padding counted as data shift the statistics well
+        # beyond the bfloat16 error.
+        torch_input = torch.randn((1, channels, h, w), dtype=torch.bfloat16) + 1.0
+        with torch.no_grad():
+            torch_output = torch.nn.functional.silu(torch_model(torch_input.float()))
+        padded = torch.nn.functional.pad(torch_input, (0, padded_w - w, 0, padded_h - h))
+        tt_input = _spatial_chunks_to_mesh(padded, mesh_device, h_axis)
+
+        def real(tt_output: ttnn.Tensor) -> torch.Tensor:
+            return _mesh_to_spatial(tt_output, mesh_device, h_axis, padded_h, padded_w)[:, :, :h, :w]
+
+        uncorrected = real(tt_model(tt_input))
+        corrected = real(tt_model(tt_input, padded_to_real_ratio=ratio))
+        error = (corrected - torch_output).abs().mean().item()
+        uncorrected_error = (uncorrected - torch_output).abs().mean().item()
+        logger.info(
+            f"{h}x{w} padded to {padded_h}x{padded_w} (ratio {ratio:.3f}): mean error {error:.4f}, "
+            f"{uncorrected_error:.4f} without the ratio"
+        )
+        assert_quality(torch_output, corrected, pcc=0.999_300)
+        assert error < uncorrected_error / 4, "the padding still shifts the statistics"
