@@ -96,3 +96,22 @@ candidate: a level step behind an off key), the fix + CPU test, ROWS note, revie
 - Exit 7 = send the same spec again (clips on disk are skipped). Phase default1 = control only (for a later head).
 - After it: control vs job 432 (wav sha 89566dea..., frames sha 3531904d..., audio.npy equal); level = control x one gain;
   sig2073.py rows + spectrograms for each arm; ROWS note; obligation receipt sound-fix-pair; box-hours add.
+
+## 13:40 PST: job 445 done, results; review passed; land head 294cf432c9e8; default1 job to send
+- Job 445 (13:27:55-13:30:55 PST, 180 s, box-hours logged): outputs /home/smarton/fasth3/data/t2073/out/sound1/.
+  control == job 432's control: audio.npy equal, wav sha 89566dea, frames sha 3531904d, mp4 sha 29659dd7 (default path
+  unchanged on tree 8fb77309b502). level -18.3: control x 0.51287 (-5.80 dB), max dev 0.0, frames equal, peak 0.513,
+  0 at full scale, -15.0 LUFS (control -9.2). clamp (authors' scaling): 110 samples at full scale, -8.6 LUFS, frames equal.
+  ownlen (authors' encode): -8.8 LUFS, rec1 "cardots grow instantly", rec2 "cardets grow instinctly", likeness 0.06,
+  pitch 276 Hz, hedgehog-rabbit 0.72. bind: -9.1 LUFS, rec1 "carrots grow instantly" (carrots alone: "cards"), rec2
+  "carts grow instinctly", likeness 0.09, pitch 267 Hz, hh-rabbit 0.62. No arm repairs word endings or likeness.
+  Signal rows: sig2073.py printed (spec-j445-*.png in /home/smarton/fasth3/private/t2073-flash-sound/).
+  Word rows: $TTP_RUN_DIR/words445.log (run 8445) and yyz2-c31u02:/mnt/raid/smarton/fasth3-t1735/t2073/rows-words-j445.jsonl.
+- basecheck: "base fail, head pass". Ponytail on c6d1d33ebc0c: pass, 3 notes; notes 1 (NaN) and 3 (comment) applied in
+  code commit c9fccd287003; note 2 (validate at call start) not taken (sibling key fails at the same point).
+- Land branch ...-land = 294cf432c9e8e848030357367e54199211aa7c13 (one commit on 11f4a10239ba, 65 added lines). Tree
+  staged: /home/smarton/fasth3/data/t2073/tree-294cf432c9e8. Spec tt-project/t2073/job-default1-1.spec (TIMEOUT 160).
+  First submit 13:35 PST refused: another FastH3 job on blx04. NEXT: resend (same command as sound1 with the default1
+  spec); then control of default1 must equal job 432 (out/default1/); ponytail re-confirm on 294cf432c9e8 ->
+  ponytail.json; ttp checks --target origin/ltx-rt; check out land branch, ttp push, back; ROWS note; obligation
+  receipt sound-fix-pair; result.json.
