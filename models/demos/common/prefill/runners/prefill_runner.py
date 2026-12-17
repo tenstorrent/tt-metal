@@ -136,7 +136,7 @@ def _local_first_shard() -> int:
     if _LOCAL_FIRST_SHARD is None:
         layout = StageLayout.from_env(int(ttnn.distributed_context_get_size()))
         rank = int(ttnn.distributed_context_get_rank())
-        _LOCAL_FIRST_SHARD = layout.host_rows(rank, GLOBAL_MESH_SHAPE[0])[0] * GLOBAL_MESH_SHAPE[1]
+        _LOCAL_FIRST_SHARD = layout.first_local_shard(rank, GLOBAL_MESH_SHAPE)
     return _LOCAL_FIRST_SHARD
 
 

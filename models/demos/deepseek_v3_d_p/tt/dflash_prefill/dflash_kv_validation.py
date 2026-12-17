@@ -397,11 +397,8 @@ def read_slot_dflash_latent(
     token order, undoing the user-major slot fold, the block-cyclic SP layout and (when deduped) the TP split.
 
     For a replicated snapshot return only the last min(sliding_window, out_len) real rows.
-    Per-device reconstruction (the cache's declared topology differs between the replicated and deduped
-    allocations, so a mesh composer cannot cover both): chip (row r, col c) of an sp x tp mesh holds, per
-    chunk, the ``chunk_local / cols`` tokens starting at ``chunk * chunk_global + r * chunk_local + c * width``,
-    where ``cols`` is tp when deduped and 1 (any column is a full replica) otherwise. Requires the production
-    (sp_axis=0, tp_axis=1) layout, as the deduped table builder does."""
+    Linear caches use the production SP axis 0 and TP axis 1 layout."""
+    from models.demos.common.prefill.runners.stage_layout import StageLayout, has_multi_host_stage
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import is_tp_deduped_kv_cache
 
     sp, tp = tuple(mesh_device.shape)
@@ -413,31 +410,27 @@ def read_slot_dflash_latent(
         [(slot_id + 1) * num_layers, s[1], s[2], s[3]],
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    shards = ttnn.get_device_tensors(sl)  # row-major over the mesh
     if sliding_window is not None:
         if s[2] != sliding_window:
             raise ValueError(f"Expected a {sliding_window}-row drafter ring, got {s[2]} rows")
         rows = _snapshot_indices(out_len, sliding_window)
-        # All chips hold the same snapshot. Read a single local replica.
-        return ttnn.to_torch(shards[0])[:, 0].float().index_select(1, rows)
-    deduped = is_tp_deduped_kv_cache(cache, (sp, tp))
-    cols = tp if deduped else 1
-    chunk_local = chunk_size_global // sp
-    assert chunk_local % cols == 0, f"chunk_local {chunk_local} does not split across {cols} TP columns"
-    width = chunk_local // cols
-    rows_local = s[2]
-    assert rows_local % width == 0, f"per-device rows {rows_local} are not whole {width}-token chunk slices"
-    cache_len = rows_local * sp * cols
-    assert out_len <= cache_len, f"out_len {out_len} exceeds drafter latent cache_len {cache_len}"
+        # All chips hold the same snapshot, but a split stage can have remote shards first.
+        local = 0
+        if has_multi_host_stage():
+            layout = StageLayout.from_env(int(ttnn.distributed_context_get_size()))
+            local = layout.first_local_shard(int(ttnn.distributed_context_get_rank()), (sp, tp))
+        shard = ttnn.get_device_tensors(sl)[local]
+        return ttnn.to_torch(shard)[:, 0].float().index_select(1, rows)
 
-    natural = torch.zeros(num_layers, cache_len, s[3], dtype=torch.float32)
-    lr = torch.arange(rows_local)
-    for r in range(sp):
-        for c in range(cols):
-            host = ttnn.to_torch(shards[r * tp + c]).float()[:, 0]  # [layers, rows_local, latent_dim]
-            pos = (lr // width) * chunk_size_global + r * chunk_local + c * width + lr % width
-            natural[:, pos, :] = host
-    return natural[:, :out_len, :]
+    from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural, unrotate_cache_layer
+
+    deduped = is_tp_deduped_kv_cache(cache, (sp, tp))
+    raw, stripes = gather_cache_natural(sl, mesh_device, tp_shard_kv=deduped)
+    cache_len = raw.shape[1]
+    assert chunk_size_global % stripes == 0 and cache_len % chunk_size_global == 0
+    assert out_len <= cache_len, f"out_len {out_len} exceeds drafter latent cache_len {cache_len}"
+    positions = blockcyclic_positions(stripes, chunk_size_global, cache_len)
+    return torch.stack([unrotate_cache_layer(layer, positions, out_len) for layer in raw])
 
 
 def _load_golden_latent(
@@ -464,13 +457,13 @@ def _load_golden_latent(
 
 def _pcc_latent(tag: str, expected, actual, kv_lora_rank: int, threshold: float, failures: list) -> dict:
     """Per-layer PCC of the c_kv half, then the k_pe half; returns the worst of each."""
-    from tt_py_test_utils_common.utils_for_testing import comp_pcc
+    from models.demos.deepseek_v3_d_p.utils.test_utils import cache_half_pccs
 
     worst = {"c_kv": 1.0, "k_pe": 1.0}
     for i in range(expected.shape[0]):
         line = []
-        for part, cols in (("c_kv", slice(0, kv_lora_rank)), ("k_pe", slice(kv_lora_rank, None))):
-            _, pcc = comp_pcc(expected[i, :, cols], actual[i, :, cols])
+        scores = cache_half_pccs(expected[i], actual[i], kv_lora_rank, pe_interleave=False)
+        for part, pcc in zip(("c_kv", "k_pe"), scores):
             worst[part] = min(worst[part], pcc)
             line.append(f"{part}={pcc:.6f}")
             if pcc <= threshold:

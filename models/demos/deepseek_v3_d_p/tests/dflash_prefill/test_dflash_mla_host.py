@@ -36,6 +36,8 @@ def _hf_dflash2(**overrides):
         architectures=["DFlash2DraftModel"],
         attention_mode="mla",
         hidden_size=7168,
+        layer_types=["sliding_attention"] * 4 + ["full_attention"],
+        sliding_window=4096,
         num_attention_heads=64,
         num_key_value_heads=64,
         num_hidden_layers=5,
@@ -115,6 +117,76 @@ def test_k3_tap_ownership_uses_next_attention_input(expect_error):
     rt.config.kv_only_last_layer = False
     with expect_error(ValueError, "unavailable verifier layer 93"):
         rt._dflash_owned_targets(kimi_k3_dflash2_mla_config(target_layer_ids=(7, 92)))
+
+
+@pytest.mark.parametrize("has_indexer", [False, True])
+def test_k3_drafter_declared_parent(tmp_path, has_indexer, expect_error):
+    import json
+
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+
+    rt = TtKimiK3Runtime.__new__(TtKimiK3Runtime)
+    rt.hf_config = SimpleNamespace(has_indexer=has_indexer, num_hidden_layers=93, hidden_size=7168)
+    rt.config = SimpleNamespace(first_layer_idx=12, num_layers=12, is_last_rank=False, kv_only_last_layer=False)
+    for parent, k31 in (("moonshotai/Kimi-K3-2.8T", False), ("moonshotai/Kimi-K3.1-Pro", True)):
+        (tmp_path / "config.json").write_text(json.dumps(vars(_hf_dflash2(base_model=parent))))
+        cfg = DFlashDrafterConfig.from_pretrained(str(tmp_path))
+        if k31 == has_indexer:
+            assert rt._dflash_owned_targets(cfg) == (19,)
+        else:
+            with expect_error(ValueError, "base_model"):
+                rt._dflash_owned_targets(cfg)
+
+
+def test_k3_pp8_first_stage_forwards_zero_partial(monkeypatch):
+    import ttnn
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_drafter import TtDFlashDrafter
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+
+    rt = TtKimiK3Runtime.__new__(TtKimiK3Runtime)
+    rt.hf_config = SimpleNamespace(num_hidden_layers=93)
+    rt.config = SimpleNamespace(
+        first_layer_idx=0,
+        num_layers=12,
+        is_first_rank=True,
+        is_last_rank=False,
+        kv_only_last_layer=False,
+        dflash_enabled=True,
+        mtp_levels=0,
+        forward_chunks=1,
+        chunk_size=2560,
+        max_seq_len=5120,
+        num_users=1,
+        use_trace=False,
+    )
+    rt.drafter = TtDFlashDrafter.__new__(TtDFlashDrafter)
+    rt.drafter.owned_target_layer_ids = rt._dflash_owned_targets(kimi_k3_dflash2_mla_config())
+    assert rt.drafter.owned_target_layer_ids == ()
+    rt.drafter._running_sharded = rt.drafter._reduced_accum = None
+    hidden = object()
+    rt.model_built = True
+    rt.model = SimpleNamespace(receives_indexer_indices=False, forward=lambda *args, **kwargs: hidden)
+    rt.mtp_predictor = rt._on_layer_complete = rt._on_layer_hidden = rt._layer_completion_sink = None
+    rt._trace_d2h_service = (
+        rt._trace_metadata_msg
+    ) = rt._trace_metadata = rt._trace_indices_in = rt._trace_mtp_geometry = None
+    rt.make_chunk_input = lambda tokens: tokens
+    rt._make_partial_placeholder = lambda: torch.zeros(1, 1, 32, 32)
+    freed = []
+    monkeypatch.setattr(ttnn, "deallocate", freed.append)
+    caches = SimpleNamespace(kvpe=None, index=None)
+
+    out, partial = rt.prefill_chunk(object(), caches, slot_id=0, actual_start=0, actual_end=2560)
+    assert out is hidden and partial.count_nonzero() == 0
+
+    rt.config.use_trace = True
+    rt._prepare_trace_inputs()
+    zero = rt._trace_partial_in
+    assert zero.count_nonzero() == 0
+    for _ in range(2):  # warm compile and capture
+        assert rt._forward_traced(caches) is hidden
+        assert rt._trace_partial_out is zero
+    assert all(t is not zero for t in freed)
 
 
 def test_output_tap_requires_a_full_final_layer(expect_error):
@@ -455,6 +527,10 @@ def test_mla_config_parses_sliding_windows_and_fails_closed(expect_error):
     assert mixed.layer_sliding_windows == (4096, 4096, 4096, 4096, None)
     assert mixed.context_len == 4096
 
+    with expect_error(ValueError, "layer_types or sliding_window"):
+        DFlashDrafterConfig.from_hf_config(SimpleNamespace(**base))
+    assert DFlashDrafterConfig.from_hf_config(SimpleNamespace(**base, sliding_window=1024)) == k31
+
     with expect_error(ValueError, "layer_types length"):
         DFlashDrafterConfig.from_hf_config(
             SimpleNamespace(**base, layer_types=["sliding_attention"] * 3, sliding_window=1024)
@@ -465,6 +541,49 @@ def test_mla_config_parses_sliding_windows_and_fails_closed(expect_error):
         )
     with expect_error(ValueError, "unknown layer_type"):
         DFlashDrafterConfig.from_hf_config(SimpleNamespace(**base, layer_types=["bogus"] * 5, sliding_window=1024))
+
+
+def test_missing_checkpoint_window_policy(tmp_path, expect_error):
+    import json
+
+    config = vars(_hf_dflash2(model_type="llama"))
+    del config["layer_types"], config["sliding_window"]
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    with expect_error(ValueError, "layer_types or sliding_window"):
+        DFlashDrafterConfig.from_pretrained(str(tmp_path))
+
+
+def test_checkpoint_key_uses_staged_checksum(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    from pathlib import Path
+
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    key = TtPrefillRuntime._dflash_checkpoint_key
+    config = tmp_path / "config.json"
+    config.write_text("{}")
+    weights = tmp_path / "model.safetensors"
+    weights.write_bytes(b"weights")
+    original = key(tmp_path)
+    manifest = tmp_path / "SHA256SUMS"
+    manifest.write_text(f"{hashlib.sha256(b'weights').hexdigest()}  model.safetensors\n")
+    path_open = Path.open
+
+    def no_weight_reads(path, *args, **kwargs):
+        assert path != weights
+        return path_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", no_weight_reads)
+        assert key(tmp_path) == original
+        config.write_text('{"revision": 2}')
+        assert key(tmp_path) != original
+
+    config.write_text("{}")
+    weights.write_bytes(b"changed")
+    os.utime(manifest, (1, 1))
+    assert key(tmp_path) != original
 
 
 def test_drafter_weight_cache_complete_and_resolver(tmp_path, expect_error):

@@ -189,6 +189,28 @@ def test_dflash_latent_table_pcc_skips_gqa_golden_dir(tmp_path):
     )
 
 
+def test_snapshot_readback_uses_local_shard(monkeypatch):
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_kv_validation import read_slot_dflash_latent
+
+    monkeypatch.setenv("PREFILL_STAGE_HOSTS", "1,2,1")
+    monkeypatch.setattr(ttnn, "distributed_context_get_size", lambda: 4)
+    monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 2)
+    monkeypatch.setattr(ttnn, "slice", lambda t, *args, **kw: t)
+    monkeypatch.setattr(ttnn, "get_device_tensors", lambda t: [None] * 8 + [t] * 8)
+    monkeypatch.setattr(ttnn, "to_torch", lambda t: t)
+    cache = torch.randn(1, 1, 64, 576)
+    actual = read_slot_dflash_latent(
+        SimpleNamespace(shape=(4, 4)),
+        cache,
+        chunk_size_global=2560,
+        num_layers=1,
+        slot_id=0,
+        out_len=17,
+        sliding_window=64,
+    )
+    assert torch.equal(actual, cache[:, 0, :17])
+
+
 @pytest.mark.parametrize("end", [17, 64, 101])
 @pytest.mark.parametrize("masked", [False, True])
 def test_dflash_snapshot_scores_only_resident_suffix(tmp_path, monkeypatch, expect_error, end, masked):

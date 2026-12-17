@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 
 ATTENTION_MODES = ("gqa", "mla")
 
@@ -49,6 +50,7 @@ class DFlashDrafterConfig:
     # would satisfy that check (61 is Kimi-K2.x's own depth, i.e. exactly the answer being verified). None is
     # falsy, so the build guard (`assert num_target_layers`) rejects a checkpoint that omits the key.
     num_target_layers: int | None = None
+    base_model: str | None = None
     rms_norm_eps: float = 1e-5
     initializer_range: float = 0.02  # std for random-weight tests (config.json initializer_range)
     block_size: int = 8  # speculative block (decode-time)
@@ -197,9 +199,8 @@ class DFlashDrafterConfig:
         ``dflash_config``, MLA widths and ``num_target_layers`` at the top level, and YaRN under
         ``rope_scaling`` / ``rope_parameters``.
 
-        ``num_target_layers`` and ``target_layer_ids`` are fail-closed (missing ``target_layer_ids`` raises
-        ``ValueError`` rather than silently substituting K3's 5 taps). Any other key absent from the checkpoint
-        falls back to the K3 DFlash2 preset and is logged."""
+        Require the tap list and the attention window policy. They determine which layers contribute
+        and whether migration exports a Snapshot or full-history KV. Log other preset defaults."""
         from loguru import logger
 
         rs = dict(getattr(c, "rope_scaling", None) or getattr(c, "rope_parameters", None) or {})
@@ -260,14 +261,12 @@ class DFlashDrafterConfig:
                 raise ValueError(f"MLA drafter sliding_window={raw_sliding_window!r} must be positive")
             layer_sliding_windows = (int(raw_sliding_window),) * num_layers
         else:
-            fallback_fields.append("layer_types")
-            layer_sliding_windows = (
-                d.layer_sliding_windows if len(d.layer_sliding_windows) == num_layers else (None,) * num_layers
-            )
+            raise ValueError("MLA drafter config.json must declare layer_types or sliding_window")
         sliding_vals = [w for w in layer_sliding_windows if w is not None]
         context_len = max(sliding_vals) if sliding_vals else d.context_len
         cfg = cls(
             attention_mode="mla",
+            base_model=getattr(c, "base_model", None),
             hidden_size=int(get("hidden_size", d.hidden_size)),
             head_dim=int(get("v_head_dim", d.head_dim)),
             num_attention_heads=int(get("num_attention_heads", d.num_attention_heads)),
@@ -302,10 +301,13 @@ class DFlashDrafterConfig:
 
     @classmethod
     def from_pretrained(cls, path: str) -> "DFlashDrafterConfig":
-        """Build the device drafter config from a HF checkpoint dir (``$DFLASH_HF_MODEL``): reads
-        ``config.json`` via ``AutoConfig`` and extracts dims + rope params through :meth:`from_hf_config`."""
-        from transformers import AutoConfig
+        """Read the declared MLA window policy before AutoConfig can synthesize layer_types."""
+        from transformers import AutoConfig, PretrainedConfig
 
+        raw, _ = PretrainedConfig.get_config_dict(path)
+        config = SimpleNamespace(**raw)
+        if cls.hf_attention_mode(config) == "mla":
+            return cls.from_hf_config(config)
         return cls.from_hf_config(AutoConfig.from_pretrained(path, trust_remote_code=True))
 
 

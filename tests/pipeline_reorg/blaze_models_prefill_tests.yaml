@@ -715,7 +715,7 @@
           models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla.py \
           models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla_trace.py \
           models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_sliding_window_snapshot.py \
-          -k "torus-x-4x4 and not chunk5120 and not chunk10240" -vvv --tb=short --timeout=600
+          -k "torus-x-4x4" -vvv --tb=short --timeout=600
       '
     )
 
@@ -723,7 +723,7 @@
     k3_dspark_drafter || exit $?
     echo "===== [2/3] (Kimi-K3-2.8T) DSpark taps L25 vs GPU trace ====="
     k3_dspark_taps || exit $?
-    echo "===== [3/3] (Kimi-K3.1) DFlash2 4x4 real-weight PCC + trace + chunk-2560 perf ====="
+    echo "===== [3/3] (Kimi-K3.1) DFlash2 4x4 real-weight PCC + trace + 2560/5120/10240 perf ====="
     k31_dflash2_4x4 || exit $?
     echo "===== all three sections passed ====="
   test_type: k3_dspark_suite
@@ -732,7 +732,7 @@
   skus:
     bh_sc1:
       # DSpark baseline on main runs 13-29 min end to end; 8x4 DFlash2 synthetic PCC/trace + 4x4 K3.1
-      # real-weight PCC/trace/chunk-2560 perf add ~5-7 min (~3-4 min warm on bh-glx-120-c01u02, ~2x cold JIT).
+      # real-weight PCC/trace/2560/5120/10240 perf add ~5-7 min (~3-4 min warm on bh-glx-120-c01u02, ~2x cold JIT).
       timeout: 45
       tier: 2
       release_ready: false

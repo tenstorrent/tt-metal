@@ -272,7 +272,7 @@ class TtPrefillRuntime:
         self._metadata_staged = False
         self._trace_d2h_service = None
         self._trace_output = None
-        self._trace_partial_in = None  # DFlash, non-first rank: persistent home of the imported drafter partial
+        self._trace_partial_in = None  # Persistent upstream partial, or zero on a tap-free first stage
         self._trace_partial_out = None  # DFlash separate-segment: persistent partial forwarded downstream
         self._trace_mtp_tokens = None  # MTP: persistent home of the lookahead ids
         self._trace_mtp_chunk_ids = None  # MTP, non-first rank: persistent home of the chunk ids
@@ -699,10 +699,26 @@ class TtPrefillRuntime:
         cfg_file = root / "config.json"
         if cfg_file.is_file():
             h.update(cfg_file.read_bytes())
-        # The drafter loader consumes only model.safetensors. Stream it to bound host memory.
-        with (root / "model.safetensors").open("rb") as weights:
-            for block in iter(lambda: weights.read(4 * 1024 * 1024), b""):
-                h.update(block)
+        # Weka staging verifies the checkpoint and publishes SHA256SUMS last. Read that digest
+        # instead of streaming the same multi-GB file on every rank. A newer weights file invalidates it.
+        weights_path = root / "model.safetensors"
+        sums = root / "SHA256SUMS"
+        digest = None
+        if sums.is_file() and sums.stat().st_mtime_ns >= weights_path.stat().st_mtime_ns:
+            for line in sums.read_text().splitlines():
+                fields = line.split(maxsplit=1)
+                if len(fields) == 2 and Path(fields[1].lstrip("*")) in (Path(weights_path.name), weights_path):
+                    digest = bytes.fromhex(fields[0])
+                    if len(digest) != hashlib.sha256().digest_size:
+                        raise ValueError(f"Invalid model.safetensors SHA256 in {sums}")
+                    break
+        if digest is None:
+            weights_hash = hashlib.sha256()
+            with weights_path.open("rb") as weights:
+                for block in iter(lambda: weights.read(4 * 1024 * 1024), b""):
+                    weights_hash.update(block)
+            digest = weights_hash.digest()
+        h.update(digest)
         return h.hexdigest()[:16]
 
     def _resolve_dflash_weight_cache(
@@ -995,10 +1011,12 @@ class TtPrefillRuntime:
             ),
         )
 
-    def _first_rank_past_layer_0(self) -> bool:
-        """A first rank that starts mid-model: only the runner's PREFILL_PP_LAYER_OFFSET (capacity probes)
-        builds one. It takes tokens, so nothing upstream sends what a later stage normally receives."""
-        return self.config.is_first_rank and self.config.first_layer_idx > 0
+    def _needs_zero_dflash_partial(self) -> bool:
+        # K3 PP8 starts with layers 0..11, before the first tap at layer 20. A capacity
+        # probe starting mid-model also lacks an upstream sender.
+        return self.config.is_first_rank and (
+            self.config.first_layer_idx > 0 or not self.drafter.owned_target_layer_ids
+        )
 
     def _make_partial_placeholder(self) -> ttnn.Tensor:
         """Trace buffer for the upstream drafter partial: the hidden-only placeholder, which is the partial's
@@ -1902,7 +1920,7 @@ class TtPrefillRuntime:
         dflash = self.config.dflash_enabled
         if dflash:
             self.drafter.reset()
-            if not self.config.is_first_rank or self._first_rank_past_layer_0():
+            if self._trace_partial_in is not None:
                 self.drafter.import_partial(self._trace_partial_in, owned=False)
         model_input = self._trace_input
         union = None
@@ -1997,25 +2015,27 @@ class TtPrefillRuntime:
             f"{(time.perf_counter() - t0) * 1000.0:.0f} ms"
         )
 
+    def _prepare_trace_inputs(self) -> None:
+        """Allocate persistent token or activation buffers and any incoming DFlash partial."""
+        receives_partial = self.config.dflash_enabled and not self.config.is_first_rank
+        if receives_partial:
+            self._trace_packed_input = (
+                None if self.dflash_partial_separate_segment else self.make_placeholder_activation(dflash_packed=True)
+            )
+            self._trace_input = self.make_placeholder_activation(dflash_packed=False)
+        else:
+            self._trace_packed_input = None
+            self._trace_input = self.make_chunk_input([0] * self.config.chunk_size)
+        if receives_partial or (self.config.dflash_enabled and self._needs_zero_dflash_partial()):
+            # On the first stage no D2D receive overwrites this zero between replays.
+            self._trace_partial_in = self._make_partial_placeholder()
+
     def _prepare_trace(self, kv_caches: MlaKvCaches) -> None:
         """Set up the persistent input + per-element metadata buffers and the controller, then warm-compile
         the metadata-variant programs (a full forward). Does NOT begin/end the capture — the driver calls
         capture_trace() later, once any ack/completion callback is registered. Called once from compile()."""
         chunk = self.config.chunk_size
-        if self.config.dflash_enabled and not self.config.is_first_rank:
-            self._trace_packed_input = (
-                None if self.dflash_partial_separate_segment else self.make_placeholder_activation(dflash_packed=True)
-            )
-            self._trace_input = self.make_placeholder_activation(dflash_packed=False)
-            # The capture reads the upstream partial here.
-            self._trace_partial_in = self._make_partial_placeholder()
-        else:
-            self._trace_packed_input = None
-            self._trace_input = self.make_chunk_input([0] * chunk)
-            if self.config.dflash_enabled and self._first_rank_past_layer_0():
-                # Capacity probes only (the runner's PREFILL_PP_LAYER_OFFSET): no upstream rank sends a drafter
-                # partial, so the capture imports this placeholder instead.
-                self._trace_partial_in = self._make_partial_placeholder()
+        self._prepare_trace_inputs()
         if self.config.mtp_levels:
             if self.config.is_first_rank:
                 self._trace_mtp_tokens = self.make_mtp_tokens_input([0] * (chunk + self._num_mtp_tokens()))
@@ -2468,7 +2488,7 @@ class TtPrefillRuntime:
                     model_input, partial = self._unpack_activation(input_tensor)
                     ttnn.deallocate(input_tensor)
                     self.drafter.import_partial(partial)
-            elif self._first_rank_past_layer_0():
+            elif self._needs_zero_dflash_partial():
                 self.drafter.import_partial(self._make_partial_placeholder())
         elif self.config.mtp_levels:
             mtp_union, model_input, mtp_ids_fwd = self._mtp_prepare_input(input_tensor, mtp_tokens, mtp_id_segments)

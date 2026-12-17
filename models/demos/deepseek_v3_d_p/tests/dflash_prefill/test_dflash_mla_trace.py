@@ -22,6 +22,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.reference.dflash_prefill.mla_latent import synthetic_prefill_state_dict
 from models.demos.deepseek_v3_d_p.tests.dflash_prefill.test_dflash_mla import _bank_aligned_cache_seq
+from models.demos.deepseek_v3_d_p.tests.dflash_prefill.trace_helpers import eager_and_traced_caches
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import (
     kimi_k3_1_dflash2_mla_config,
@@ -36,18 +37,6 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 )
 
 TRACE_REGION_SIZE = 64 * 1024 * 1024
-
-
-def _meta_scalar(mesh_device, val: int):
-    """A 1-element uint32 replicated-DRAM tensor, matching the runtime's traced metadata scalars."""
-    return ttnn.from_torch(
-        torch.tensor([val], dtype=torch.int64).reshape(1, 1, 1, 1),
-        device=mesh_device,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    )
 
 
 def _raw_device_shards(cache) -> list[torch.Tensor]:
@@ -92,14 +81,15 @@ def test_dflash_mla_finalize_trace_matches_eager(mesh_device, device_params, num
     tp_shard_kv = cache_mode != "tp-replicated"
     cfg = kimi_k3_1_dflash2_mla_config() if snapshot else kimi_k3_dflash2_mla_config()
     sd = synthetic_prefill_state_dict(cfg)
-    mesh_shape = tuple(mesh_device.shape)
     sp_axis, tp_axis = 0, 1
     n_chunks = 3
     ctx_len = n_chunks * chunk_global
     cache_seq = _bank_aligned_cache_seq(mesh_device, ctx_len, chunk_global, tp_shard_kv=tp_shard_kv)
     num_users, slot = 2, 1
     windows = [(c * chunk_global, (c + 1) * chunk_global) for c in range(n_chunks)]
-    windows[-1] = (windows[-1][0], windows[-1][1] - 100)
+    # A short snapshot tail must preserve 859 rows from the previous replay.
+    last_start = windows[-1][0]
+    windows[-1] = (last_start, last_start + 165 if snapshot else windows[-1][1] - 100)
 
     gen = torch.Generator().manual_seed(0)
     taps = [torch.randn(ctx_len, cfg.hidden_size, generator=gen) for _ in cfg.target_layer_ids]
@@ -118,21 +108,9 @@ def test_dflash_mla_finalize_trace_matches_eager(mesh_device, device_params, num
         sliding_window=cfg.uniform_sliding_window if snapshot else None,
     )
 
-    mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_shape, dims=(2, 3))
-
     def host_hidden(chunk_idx: int, tap_idx: int):
         lo = chunk_idx * chunk_global
         return taps[tap_idx][lo : lo + chunk_global].to(torch.bfloat16).reshape(1, 1, chunk_global, cfg.hidden_size)
-
-    def to_device(t):
-        return ttnn.from_torch(
-            t,
-            device=mesh_device,
-            layout=ttnn.TILE_LAYOUT,
-            dtype=ttnn.bfloat16,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=mapper,
-        )
 
     def alloc_cache():
         if snapshot:
@@ -150,64 +128,9 @@ def test_dflash_mla_finalize_trace_matches_eager(mesh_device, device_params, num
             bank_aligned=True,
         )
 
-    # ---------------- pass A: eager, host scalars ----------------
-    cache_a = alloc_cache()
-    for c, (lo, hi) in enumerate(windows):
-        drafter.reset()
-        for j, tid in enumerate(cfg.target_layer_ids):
-            h = to_device(host_hidden(c, j))
-            drafter.tap(h, tid)
-            ttnn.deallocate(h)
-        drafter.forward(cache_a, lo, slot_idx=slot, actual_end=hi)
-    ttnn.synchronize_device(mesh_device)
-    eager_shards = _raw_device_shards(cache_a)
-    ttnn.deallocate(cache_a)
-
-    # ---------------- pass B: taps + finalize captured, metadata-driven ----------------
-    cache_b = alloc_cache()
-    persistent = [to_device(host_hidden(0, j)) for j in range(len(cfg.target_layer_ids))]
-    # Seeded with values no real chunk uses, so a replay that ignores refresh cannot match pass A.
-    metadata = tuple(_meta_scalar(mesh_device, v) for v in (0, 0, chunk_global))
-
-    def captured_region():
-        drafter.reset()
-        for j, tid in enumerate(cfg.target_layer_ids):
-            drafter.tap(persistent[j], tid)
-        drafter.forward(cache_b, metadata=metadata)
-
-    # Warm on a scratch cache so warmup cannot pre-populate cache_b.
-    cache_w = alloc_cache()
-    drafter.reset()
-    for j, tid in enumerate(cfg.target_layer_ids):
-        drafter.tap(persistent[j], tid)
-    drafter.forward(cache_w, metadata=metadata)
-    ttnn.synchronize_device(mesh_device)
-    ttnn.deallocate(cache_w)
-
-    tid_trace = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    captured_region()
-    ttnn.end_trace_capture(mesh_device, tid_trace, cq_id=0)
-    ttnn.synchronize_device(mesh_device)
-    logger.info(f"captured MLA taps + {cfg.num_hidden_layers}-layer finalize (tp_shard_kv={tp_shard_kv})")
-
-    try:
-        for c, (lo, hi) in enumerate(windows):
-            for j in range(len(cfg.target_layer_ids)):
-                fresh = to_device(host_hidden(c, j))
-                ttnn.copy(fresh, persistent[j])
-                ttnn.deallocate(fresh)
-            for dst, val in zip(metadata, (slot, lo, hi)):
-                fresh = _meta_scalar(mesh_device, val)
-                ttnn.copy(fresh, dst)
-                ttnn.deallocate(fresh)
-            ttnn.execute_trace(mesh_device, tid_trace, cq_id=0, blocking=False)
-        ttnn.synchronize_device(mesh_device)
-        traced_shards = _raw_device_shards(cache_b)
-    finally:
-        ttnn.release_trace(mesh_device, tid_trace)
-        for t in (*persistent, *metadata, cache_b):
-            ttnn.deallocate(t)
-
+    eager_shards, traced_shards = eager_and_traced_caches(
+        mesh_device, drafter, windows, slot, host_hidden, lambda: (alloc_cache(),), _raw_device_shards
+    )
     total_written = sum(s.abs().sum().item() for s in traced_shards)
     assert total_written > 0, "the traced MLA pass wrote nothing at all"
 

@@ -31,6 +31,7 @@ from models.demos.deepseek_v3_d_p.reference.dflash_prefill.mla_latent import (
     synthetic_prefill_state_dict,
 )
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import (
     DFlashDrafterConfig,
     kimi_k3_1_dflash2_mla_config,
@@ -305,26 +306,17 @@ def test_dflash_mla_k31_4x4_perf(mesh_device, device_params, num_links, chunk_gl
     mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_shape, dims=(2, 3))
 
     def _time_traced(step_fn, warmup=5, iters=20):
-        # Two eager warmup calls before capture: call 1 allocates persistent buffers (_reduced_accum,
-        # _tap_scratch, _target_hidden_gathered); call 2 compiles the steady-state in-place (out=) programs.
-        for _ in range(2):
-            step_fn()
-        ttnn.synchronize_device(mesh_device)
-        tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-        step_fn()
-        ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
-        ttnn.synchronize_device(mesh_device)
-        try:
+        # First allocate persistent buffers, then compile the steady-state in-place programs.
+        with TracedStep(mesh_device, step_fn, compile_runs=2) as traced:
+            traced.capture()
             for _ in range(warmup):
-                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+                traced.replay()
             samples = []
             for _ in range(iters):
                 t0 = time.perf_counter()
-                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+                traced.replay()
                 samples.append((time.perf_counter() - t0) * 1000.0)
             return samples
-        finally:
-            ttnn.release_trace(mesh_device, tid)
 
     gen = torch.Generator().manual_seed(0)
     h_dev = ttnn.from_torch(

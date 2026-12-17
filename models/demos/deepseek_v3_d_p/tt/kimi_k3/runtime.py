@@ -73,6 +73,15 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         ttnn.deallocate(hidden)
         return partial
 
+    def _dflash_owned_targets(self, dcfg):
+        # Both verifiers have 93 layers of width 7168. Only K3.1 has a DSA indexer.
+        if dcfg.base_model:
+            parent = dcfg.base_model.rstrip("/").split("/")[-1].lower()
+            expected = "kimi-k3.1" if self._has_index_cache else "kimi-k3"
+            if parent != expected and not parent.startswith(expected + "-"):
+                raise ValueError(f"DFlash base_model {dcfg.base_model!r} does not match verifier {expected}")
+        return super()._dflash_owned_targets(dcfg)
+
     def _dflash_tap_layer(self, target_layer_idx: int) -> int:
         """DSpark and DFlash2 (MLA, K3.1 taps 7/23/51/67/83/91) tap target t at layer t+1's attention input
         (``aggregate_stream``, verified against blaze ``generate_k31_mla_trace.py`` and SGLang's K3 attn_res

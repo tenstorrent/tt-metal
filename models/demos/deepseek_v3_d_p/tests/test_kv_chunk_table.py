@@ -120,8 +120,8 @@ def _k31_stage(layout, rank, first_layer, count, base_addr):
     }
 
 
-def _k31_table(tmp_path, monkeypatch, layout, name, *, index, kda):
-    """Build and round-trip a merged table over kvpe (+ the DSA index cache) (+ the KDA slabs)."""
+def _k31_table(tmp_path, monkeypatch, layout, name, *, index, kda, snapshot=False):
+    """Build and round-trip a merged table over kvpe (+ the DSA index cache) (+ the KDA slabs) (+ DFlash2)."""
     from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_kda_config
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry
 
@@ -179,6 +179,16 @@ def _k31_table(tmp_path, monkeypatch, layout, name, *, index, kda):
         stage_layouts=stage_layouts,
         layer_rows=_K31_MLA_ROWS,
         kda=kda_spec,
+        dflash_spec=kv_chunk_table.dflash_mla_spec(
+            num_layers=5,
+            latent_dim=576,
+            stage_layout=[_k31_stage(layout, 1, 7, 5, 0x5000_0000)],
+            tp_deduped=layout.tp_deduped,
+            sliding_window=1024,
+        )
+        if snapshot
+        else None,
+        dflash_first_layer=7,
         **index_kwargs,
     )
     return ttnn.experimental.disaggregation.import_from_protobuf_file(path)
@@ -214,6 +224,30 @@ def _config_contents(table, config_id):
         cfg.tensor_type,
     )
     return geometry, rows
+
+
+@pytest.mark.parametrize("layout", _K31_LAYOUTS)
+def test_k31_dflash_snapshot_addresses(tmp_path, monkeypatch, layout):
+    verifier = _k31_table(tmp_path, monkeypatch, layout, "verifier", index=True, kda=True)
+    table = _k31_table(tmp_path, monkeypatch, layout, "dflash", index=True, kda=True, snapshot=True)
+    assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01", "02", "03", "dflash_latent"]
+    for i in range(4):
+        assert _config_contents(table, i) == _config_contents(verifier, i)
+
+    geometry, rows = _config_contents(table, 4)
+    # One 32-token block contains 18 BFP8 tiles (576 / 32).
+    block_bytes = 18 * 1088
+    assert geometry == (12, 1024, 2, 32, block_bytes, ttnn.experimental.disaggregation.KvChunkTensorType.Snapshot)
+    source = ((repr(ttnn.FabricNodeId(ttnn.MeshId(1), 0)), "host-0abc0001"),)
+    for slot in range(2):
+        for layer in range(7, 12):
+            blocks = rows[layer, slot]
+            assert len(blocks) == 32
+            for block, loc in enumerate(blocks):
+                # The ring interleaves pages across 8 banks in slot, layer, block order.
+                page = (slot * 5 + layer - 7) * 32 + block
+                address = ((page % 8) << 32) | (0x5000_0000 + page // 8 * block_bytes)
+                assert loc == (address, block_bytes, source)
 
 
 @pytest.mark.parametrize("layout", _K31_LAYOUTS)

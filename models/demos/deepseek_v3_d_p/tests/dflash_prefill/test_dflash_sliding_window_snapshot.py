@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Silicon tests for DFlash 2 MLA sliding-window ring write and Snapshot table export.
+"""Silicon tests for DFlash 2 MLA sliding-window ring write.
 
 Exercises ``ttnn.experimental.deepseek_prefill.write_sliding_window_kv_cache`` (both scalar and
 traceable 1-element tensor metadata forms) across:
@@ -9,9 +9,7 @@ traceable 1-element tensor metadata forms) across:
   - exact window (1024),
   - wrapped full chunks (2560 -> 5120) and short non-32-aligned tail (e.g. 2560 + 165, 99840 + 165),
   - bit-exact BFP8 preservation of older in-window rows sharing the partial boundary tile,
-  - multi-slot / multi-layer isolation,
-  - ``allocate_dflash_mla_sliding_window_kv_cache`` + ``populate_kv_chunk_address_table_dflash_snapshot``
-    emitting a ``Snapshot`` config with ``max_sequence_length = 1024`` matching ``tt-blaze`` decode.
+  - multi-slot / multi-layer isolation.
 """
 
 from __future__ import annotations
@@ -21,15 +19,10 @@ import torch
 
 import ttnn
 from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
-from models.demos.common.prefill.runners.migration import allgather_kv_stage_layout
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import kimi_k3_1_dflash2_mla_config
-from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
-    allocate_dflash_mla_sliding_window_kv_cache,
-    populate_kv_chunk_address_table_dflash_snapshot,
-)
-
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import allocate_dflash_mla_sliding_window_kv_cache
 
 pytestmark = [
     pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
@@ -173,36 +166,6 @@ def test_write_sliding_window_kv_cache_bit_exact(mesh_device, device_params, chu
                 continue
             assert chip0[s * num_layers + l].abs().max().item() == 0.0, f"clobbered slot={s} layer={l}"
 
-    # Verify Snapshot table export.
-    layout = allgather_kv_stage_layout(
-        mesh_device, int(cache.buffer_address()), tuple(mesh_device.shape), 93, num_layers
-    )
-    disagg = ttnn.experimental.disaggregation
-    tcfg = disagg.KvChunkAddressTableConfig()
-    tcfg.num_layers = 98
-    tcfg.max_sequence_length = ring_size
-    tcfg.num_slots = num_users
-    tcfg.chunk_n_tokens = 32
-    tcfg.chunk_size_bytes = (width // 32) * 1088
-    tcfg.tensor_type = disagg.KvChunkTensorType.Snapshot
-    table = disagg.KvChunkAddressTable({"dflash_latent": tcfg})
-    populate_kv_chunk_address_table_dflash_snapshot(
-        table,
-        ring_size=ring_size,
-        chunk_size_bytes=tcfg.chunk_size_bytes,
-        num_users=num_users,
-        config_id=table.config_id_of("dflash_latent"),
-        stage_layout=layout,
-    )
-    pub = table.config(0)
-    assert pub.tensor_type == disagg.KvChunkTensorType.Snapshot
-    assert pub.max_sequence_length == 1024
-    assert pub.num_slots == num_users
-    assert pub.chunk_size_bytes == 19584
-    loc0 = table.lookup(93, 0, 0, 0)
-    loc31 = table.lookup(97, 992, num_users - 1, 0)
-    assert loc0.size_bytes == 19584 and loc31.size_bytes == 19584
-    assert loc0.device_group_index == loc31.device_group_index
     ttnn.deallocate(cache)
 
 
