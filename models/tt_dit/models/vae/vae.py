@@ -797,8 +797,14 @@ class VaeAttention(Module):
 
         n, h, w, _ = x.shape  # the local spatial extent when SP is active
 
+        # Both reshapes move data whenever w is not whole tiles. With runtime_shape, one program serves
+        # every size.
+        reshape_mode = (
+            ttnn.TileReshapeMapMode.RUNTIME_ROWS if self._ctx.runtime_shape else ttnn.TileReshapeMapMode.CACHE
+        )
+
         # convert to 1d sequence and insert head dimension; there is only one head
-        x = x.reshape([n, 1, h * w, -1])
+        x = ttnn.reshape(x, (n, 1, h * w, x.shape[-1]), reshape_tile_mode=reshape_mode)
 
         # ColParallelLinear expects replicated input on K. AG manually here (rather than
         # passing parallel_config and letting the linear gather) because on Ring topology
@@ -861,7 +867,7 @@ class VaeAttention(Module):
         x = self.to_out.forward(x, compute_kernel_config=self._mm_compute_kernel_config)
 
         # convert back to 2d
-        x = x.reshape([n, h, w, -1])
+        x = ttnn.reshape(x, (n, h, w, x.shape[-1]), reshape_tile_mode=reshape_mode)
 
         return x + identity
 
