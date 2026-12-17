@@ -28,20 +28,40 @@ void require_dram(const Tensor& t, const char* name) {
         "mla.qkv_decode: {} must be DRAM interleaved",
         name);
 }
+// A weight the kernels only read, page by page through a TensorAccessor: DRAM or L1 interleaved (L1 keeps a layer's
+// weights resident, read without a DRAM round trip).
+void require_weight(const Tensor& t, const char* name) {
+    TT_FATAL(t.storage_type() == StorageType::DEVICE, "mla.qkv_decode: {} must be on device", name);
+    TT_FATAL(
+        t.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
+        "mla.qkv_decode: {} must be DRAM or L1 interleaved",
+        name);
+}
+// w_qkv_a, w_q_b and w_uk may instead be L1 WIDTH_SHARDED in the op's core layout (is_core_sharded_weight): each
+// core's shard is exactly the tiles it multiplies, and its circular buffer is the shard (no reads). The factory checks
+// the shard shapes, which follow from the core roles.
+void require_weight_or_core_sharded(const Tensor& t, const char* name) {
+    TT_FATAL(t.storage_type() == StorageType::DEVICE, "mla.qkv_decode: {} must be on device", name);
+    TT_FATAL(
+        t.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED || is_core_sharded_weight(t),
+        "mla.qkv_decode: {} must be DRAM or L1 interleaved, or L1 WIDTH_SHARDED in the op's core layout",
+        name);
+}
 }  // namespace
 
 void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_attributes_t& a, const tensor_args_t& t) {
     for (const auto& [tensor, name] :
          {std::pair{&t.x, "x"},
-          {&t.w_q_b, "w_q_b"},
-          {&t.kv_gamma, "kv_gamma"},
           {&t.cos, "cos"},
           {&t.sin, "sin"},
-          {&t.trans_mat, "trans_mat"},
           {&t.kv_cache, "kv_cache"},
           {&t.cache_pos, "cache_pos"}}) {
         require_dram(*tensor, name);
     }
+    for (const auto& [tensor, name] : {std::pair{&t.kv_gamma, "kv_gamma"}, {&t.trans_mat, "trans_mat"}}) {
+        require_weight(*tensor, name);
+    }
+    require_weight_or_core_sharded(t.w_q_b, "w_q_b");
     TT_FATAL(
         a.q_lora_rank % kTileDim == 0 && a.kv_lora_rank % kTileDim == 0 && a.qk_head_dim % kTileDim == 0,
         "mla.qkv_decode: q_lora_rank {}, kv_lora_rank {} and qk_head_dim {} must be multiples of {}",
@@ -123,9 +143,13 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
             "mla.qkv_decode: qkv_a_split gathers over a line: the mesh {} must have only cluster_axis {}",
             mesh->shape(),
             a.cluster_axis);
-        require_dram(*t.w_qkv_a, "w_qkv_a");
-        const auto& wa = t.w_qkv_a->logical_shape();
+        require_weight_or_core_sharded(*t.w_qkv_a, "w_qkv_a");
+        const auto& wa_shape = t.w_qkv_a->logical_shape();
         const uint32_t ring = mesh->shape()[a.cluster_axis];
+        // core-sharded: the chip's slice is div_up(row tiles, ring) columns, laid out per core (factory-checked)
+        const bool w_sharded = is_core_sharded_weight(*t.w_qkv_a);
+        const ttnn::Shape wa =
+            w_sharded ? ttnn::Shape({k, ((n_row / kTileDim + ring - 1) / ring) * kTileDim}) : wa_shape;
         TT_FATAL(
             t.w_qkv_a->layout() == Layout::TILE && wa[-2] == k && wa[-1] % kTileDim == 0 && wa[-1] * ring >= n_row &&
                 wa.volume() == wa[-2] * wa[-1],
@@ -147,10 +171,11 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
             wa[-1] / kTileDim * 64 * tokens,
             tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
     } else if (!a.precomputed_qkv_a) {
-        require_dram(*t.w_qkv_a, "w_qkv_a");
+        require_weight_or_core_sharded(*t.w_qkv_a, "w_qkv_a");
         const auto& wa = t.w_qkv_a->logical_shape();
         TT_FATAL(
-            t.w_qkv_a->layout() == Layout::TILE && wa[-2] == k && wa[-1] == n_qkv && wa.volume() == wa[-2] * wa[-1],
+            is_core_sharded_weight(*t.w_qkv_a) || (t.w_qkv_a->layout() == Layout::TILE && wa[-2] == k &&
+                                                   wa[-1] == n_qkv && wa.volume() == wa[-2] * wa[-1]),
             "mla.qkv_decode: w_qkv_a must be TILE [{}, {}] ([q_a | kv_a]^T), got {}",
             k,
             n_qkv,
@@ -158,7 +183,8 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
     }
     const auto& wb = t.w_q_b.logical_shape();
     TT_FATAL(
-        t.w_q_b.layout() == Layout::TILE && wb[-2] == a.q_lora_rank && wb[-1] == a.num_heads * a.qk_head_dim &&
+        t.w_q_b.layout() == Layout::TILE && wb[-2] == a.q_lora_rank &&
+            (is_core_sharded_weight(t.w_q_b) || wb[-1] == a.num_heads * a.qk_head_dim) &&
             wb.volume() == wb[-2] * wb[-1],
         "mla.qkv_decode: w_q_b must be TILE [{}, {}], got {}",
         a.q_lora_rank,
@@ -211,7 +237,7 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
         "mla.qkv_decode: idx_wq_b is given exactly when idx_q_heads > 0");
     if (a.idx_q_heads > 0) {
         const auto& w = *t.idx_wq_b;
-        require_dram(w, "idx_wq_b");
+        require_weight(w, "idx_wq_b");
         const auto& s = w.logical_shape();
         TT_FATAL(
             w.layout() == Layout::TILE && w.dtype() == t.w_q_b.dtype() && s[-2] == a.q_lora_rank &&
@@ -233,7 +259,7 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
             "mla.qkv_decode: idx_w_heads {} must be a positive multiple of {}",
             a.idx_w_heads,
             kTileDim);
-        require_dram(*t.idx_k_norm, "idx_k_norm");
+        require_weight(*t.idx_k_norm, "idx_k_norm");
         require_dram(*t.idx_key_cache, "idx_key_cache");
         require_dram(*t.idx_page_table, "idx_page_table");
         const auto& kn = t.idx_k_norm->logical_shape();
@@ -329,9 +355,12 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
             a.q_heads_tiled && !t.q_rope_out.has_value(),
             "mla.qkv_decode: w_uk needs q_heads_tiled (and no q_rope_out: q's rope part lands in the MQA query)");
         TT_FATAL(
-            t.w_uk->layout() == Layout::TILE && t.w_uk->buffer()->buffer_type() == BufferType::DRAM && wu.rank() == 4 &&
-                wu[0] == 1 && wu[1] == 1 && wu[2] == nope && wu[3] == a.num_heads * a.kv_lora_rank,
-            "mla.qkv_decode: w_uk must be TILE DRAM [1, 1, {}, {}], got {}",
+            t.w_uk->layout() == Layout::TILE &&
+                (t.w_uk->memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED ||
+                 is_core_sharded_weight(*t.w_uk)) &&
+                wu.rank() == 4 && wu[0] == 1 && wu[1] == 1 && wu[2] == nope &&
+                (is_core_sharded_weight(*t.w_uk) || wu[3] == a.num_heads * a.kv_lora_rank),
+            "mla.qkv_decode: w_uk must be TILE [1, 1, {}, {}], interleaved (DRAM or L1) or core-sharded, got {}",
             nope,
             a.num_heads * a.kv_lora_rank,
             wu);

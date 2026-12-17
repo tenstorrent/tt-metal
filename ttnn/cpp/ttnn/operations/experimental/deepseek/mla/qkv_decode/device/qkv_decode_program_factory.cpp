@@ -108,7 +108,9 @@ struct Gather {
     uint32_t num_backward = 0;  // chips before it
     std::optional<ttnn::MeshCoordinate> forward, backward;
     const tt::tt_metal::GlobalSemaphore* chips_sem = nullptr;      // core 0: the other chips' query heads arrived
-    const tt::tt_metal::GlobalSemaphore* row_chips_sem = nullptr;  // core 0: the other chips' row columns arrived
+    // core 0: chip r's row columns arrived (one flag per sender: core 0 forwards each chip's run as it lands, in a
+    // fixed order per chip, so the q matmul can add q_a a chip at a time)
+    std::vector<uint32_t> row_flags;
     uint32_t row_landing = 0;  // core 0: the other chips' row columns land here (persistent: a fast chip may send
                                // before this chip's program has started, when the row buffer is another op's L1)
 };
@@ -197,7 +199,13 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
     const uint32_t n_cores = cores.size();
     const CoreRangeSet all_cores(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
     // qkv_a_split: this chip's per_t columns of the row, which then has ring * per_t slots (chip r's at r * per_t)
-    const uint32_t per_t = a.qkv_a_split ? t.w_qkv_a->logical_shape()[-1] / TILE : 0u;
+    const bool local_w1 = !a.precomputed_qkv_a && t.w_qkv_a.has_value() && is_core_sharded_weight(*t.w_qkv_a);
+    const bool local_wqb = is_core_sharded_weight(t.w_q_b);
+    const bool local_wuk = a.absorb && is_core_sharded_weight(*t.w_uk);
+    // core-sharded w_qkv_a: the chip's slice is ceil(row tiles / ring) columns (validated)
+    const uint32_t per_t = !a.qkv_a_split ? 0u
+                           : local_w1     ? tt::div_up(n_row, gather->ring_size)
+                                          : t.w_qkv_a->logical_shape()[-1] / TILE;
     const uint32_t row_slots = a.qkv_a_split ? gather->ring_size * per_t : n_row;
     const uint32_t w1_cols = a.qkv_a_split ? per_t : n1;  // the phase-1 weight's width in tiles
     // Phase 1 is unpack bound (~150 ns per weight tile): with few columns (a chip's slice under qkv_a_split) each
@@ -220,21 +228,63 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
         kv_t,
         n_cores);
 
+    // A core-sharded weight: L1 WIDTH_SHARDED over the whole grid in core order, shard [rows_t, cols_t] tiles.
+    const auto check_core_sharded = [&](const Tensor& w, uint32_t rows_t, uint32_t cols_t, const char* name) {
+        const auto& spec = w.memory_config().shard_spec();
+        const auto& shape = w.logical_shape();
+        TT_FATAL(
+            spec.has_value() && spec->grid == all_cores && spec->orientation == ShardOrientation::ROW_MAJOR &&
+                spec->shape[0] == rows_t * TILE && spec->shape[1] == cols_t * TILE && shape[-2] == rows_t * TILE &&
+                shape[-1] == n_cores * cols_t * TILE && shape.volume() == shape[-2] * shape[-1],
+            "mla.qkv_decode: core-sharded {} must be [{}, {}] L1 WIDTH_SHARDED (row major) on the whole {}-core grid, "
+            "shard [{}, {}]; got {} sharded as {}",
+            name,
+            rows_t * TILE,
+            n_cores * cols_t * TILE,
+            n_cores,
+            rows_t * TILE,
+            cols_t * TILE,
+            shape,
+            w.memory_config());
+    };
+    if (local_w1) {
+        TT_FATAL(p1_max == 1, "mla.qkv_decode: core-sharded w_qkv_a needs one phase-1 column per core, got {}", p1_max);
+        check_core_sharded(*t.w_qkv_a, ks > 1 ? k_piece : k_tiles, 1, "w_qkv_a");
+    }
+    if (local_wqb) {
+        check_core_sharded(t.w_q_b, q_lora_t, t_q, "w_q_b");
+    }
+    if (local_wuk) {
+        check_core_sharded(*t.w_uk, nope_t, t_a, "w_uk");
+    }
+
     const tt::DataFormat w1_format = t.w_qkv_a.has_value()
                                          ? tt::tt_metal::datatype_to_dataformat_converter(t.w_qkv_a->dtype())
                                          : tt::DataFormat::Float16_b;
     const tt::DataFormat wqb_format = tt::tt_metal::datatype_to_dataformat_converter(t.w_q_b.dtype());
+    // w_q_b in L1 reads fast, so CB_WQB holds a quarter of it and is refilled as compute drains it,
+    // freeing L1 for resident weights; from DRAM it is prefetched whole to hide the latency
+    const uint32_t wqb_chunks =
+        (!local_wqb && t.w_q_b.buffer()->buffer_type() == tt::tt_metal::BufferType::L1 && q_lora_t % 4 == 0) ? 4u : 1u;
     constexpr tt::DataFormat bf16 = tt::DataFormat::Float16_b;
     constexpr tt::DataFormat fp32 = tt::DataFormat::Float32;
 
+    // a core-sharded weight's CB is its shard
+    const auto on_shard = [](CBDescriptor cb, const Tensor& w) {
+        cb.buffer = w.buffer();
+        return cb;
+    };
     tt::tt_metal::ProgramDescriptor desc;
     desc.cbs = {
         make_cb(CB_X, bf16, k_tiles, all_cores, tokens),
-        make_cb(CB_W1, w1_format, a.precomputed_qkv_a ? 1u : (ks > 1 ? k_piece : p1_max * k_tiles), all_cores),
+        local_w1
+            ? on_shard(make_cb(CB_W1, w1_format, ks > 1 ? k_piece : k_tiles, all_cores), *t.w_qkv_a)
+            : make_cb(CB_W1, w1_format, a.precomputed_qkv_a ? 1u : (ks > 1 ? k_piece : p1_max * k_tiles), all_cores),
         make_cb(CB_P1_OUT, bf16, 2, all_cores, tokens),
         make_cb(CB_ROW, bf16, std::max(n_row, row_slots), all_cores, tokens),
         make_cb(CB_QA, bf16, q_lora_t, all_cores),
-        make_cb(CB_WQB, wqb_format, q_lora_t * t_q, all_cores),
+        local_wqb ? on_shard(make_cb(CB_WQB, wqb_format, q_lora_t * t_q, all_cores), t.w_q_b)
+                  : make_cb(CB_WQB, wqb_format, q_lora_t * t_q / wqb_chunks, all_cores),
         make_cb(CB_SCALE_Q, fp32, 1, all_cores),
         make_cb(CB_MM, fp32, t_q, all_cores),
         make_cb(CB_TMP, fp32, 1, all_cores),
@@ -271,8 +321,9 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
     if (a.absorb) {
         desc.cbs.push_back(make_cb(CB_QN_ROW, bf16, a.num_heads * nope_t, all_cores, tokens));
         desc.cbs.push_back(make_cb(CB_QN, bf16, nope_t, all_cores));
-        desc.cbs.push_back(
-            make_cb(CB_WUK, tt::tt_metal::datatype_to_dataformat_converter(t.w_uk->dtype()), nope_t * t_a, all_cores));
+        auto cb_wuk =
+            make_cb(CB_WUK, tt::tt_metal::datatype_to_dataformat_converter(t.w_uk->dtype()), nope_t * t_a, all_cores);
+        desc.cbs.push_back(local_wuk ? on_shard(cb_wuk, *t.w_uk) : cb_wuk);
         desc.cbs.push_back(make_cb(CB_A_OUT, bf16, 2, all_cores));
         for (uint32_t id : {kQnSem, kQnFlag}) {
             desc.semaphores.push_back(SemaphoreDescriptor{
@@ -351,16 +402,25 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
         {"k_tiles", k_tiles},
         {"n1", n1},
         {"w1_cols", w1_cols},
-        {"row_wait", a.qkv_a_split ? row_slots : n1},  // the arrived count once every row slot has landed
+        // qkv_a_split: `arrived` counts the chips' runs core 0 has forwarded (whole row: ring_size); the phase-2
+        // weights start at the first; otherwise it counts the row's tiles
+        {"row_wait", a.qkv_a_split ? gather->ring_size : n1},
         {"row_sem", kRowSem},
         {"per_t", per_t},
-        {"p2_gate", per_t},
+        {"p2_gate", a.qkv_a_split ? 1u : per_t},
+        // q_a reaches the q matmul a chip's run at a time (in the order core 0 forwards them)
+        {"qa_stream", a.qkv_a_split && wqb_chunks == 1 ? 1u : 0u},
         {"q_lora_t", q_lora_t},
         {"kv_lora_t", kv_lora_t},
         {"rope_t", rope_t},
         {"kv_t", kv_t},
         {"head_t", head_t},
         {"t_q", t_q},
+        {"wqb_chunks", wqb_chunks},
+        // core-sharded weights: the CB is the shard, the reader only pushes it
+        {"w1_local", local_w1 ? 1u : 0u},
+        {"wqb_local", local_wqb ? 1u : 0u},
+        {"wuk_local", local_wuk ? 1u : 0u},
         {"q_tiles", q_tiles},
         {"max_p1", kMaxP1},
         {"max_q", kMaxQ},
@@ -522,6 +582,7 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
         const auto owner_noc = device->worker_core_from_logical_core(cores[owner[i]]);
         args.push_back(static_cast<uint32_t>(owner_noc.x));
         args.push_back(static_cast<uint32_t>(owner_noc.y));
+        args.push_back(gather != nullptr ? gather->ring_index : 0u);  // this chip's place on the line
         desc.kernels[kCompute].emplace_runtime_args(cores[i], args);
 
         // Each buffer bound once (a cached program re-patches only buffers that sit in one slot): unused slots (the
@@ -559,11 +620,13 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
             }
             writer_args.push_back(gather->ring_index * a.idx_q_heads);
             const uint32_t chips_sem = gather->chips_sem->address();
-            const uint32_t row_sem = gather->row_chips_sem->address();
             writer_args.push_back(a.idx_gather ? chips_sem : 0u);  // smuggled-rta-ok: global semaphore
-            writer_args.push_back(a.qkv_a_split ? row_sem : 0u);   // smuggled-rta-ok: global semaphore
             writer_args.push_back(gather->ring_index * per_t);
             writer_args.push_back(gather->row_landing);
+            for (uint32_t r = 0; r < gather->ring_size; ++r) {
+                // smuggled-rta-ok: global semaphores
+                writer_args.push_back(a.qkv_a_split ? gather->row_flags.at(r) : 0u);
+            }
             std::vector<uint32_t> route = {i == 0 ? 1u : 0u, gather->num_forward, gather->num_backward};
             std::vector<tt::tt_fabric::FabricNodeId> dst_nodes;
             if (i == 0) {
@@ -612,15 +675,39 @@ tt::tt_metal::WorkloadDescriptor QkvDecodeDeviceOperation::WorkloadFactory::crea
     // core 0's cross-chip semaphores (the query heads', the row's -- separate: a fast chip's query can arrive while
     // this one still waits for a slow chip's row): kept by the workload (the program cache), never reinitialized by
     // a launch, so an early chip's increment cannot be lost; core 0 resets each once it has seen every chip
-    for (int s = 0; s < 2; ++s) {
-        workload.semaphores.push_back(ttnn::global_semaphore::create_global_semaphore(
-            mesh_device, CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, grid.y - 1})), 0, tt::tt_metal::BufferType::L1));
-    }
+    // Like width_sharded_all_reduce's scratch: what the workload keeps goes to L1_SMALL when it fits there, so a
+    // program created mid-step (transients below the weights) leaves no long-lived L1 buffer under the next
+    // program's circular buffers.
+    const auto& allocator = mesh_device->allocator();
+    const auto persistent_type = [&](uint64_t bytes_per_bank) {
+        return allocator->get_bank_size(BufferType::L1_SMALL) > 0 &&
+                       allocator->get_statistics(BufferType::L1_SMALL).largest_free_block_bytes >=
+                           tt::align(bytes_per_bank, allocator->get_alignment(BufferType::L1_SMALL))
+                   ? BufferType::L1_SMALL
+                   : BufferType::L1;
+    };
     const uint32_t ring_size = mesh_device->shape()[a.cluster_axis];
+    // [0]: the query heads' count; then (qkv_a_split) one row flag per sending chip
+    const uint32_t num_sems = 1 + (a.qkv_a_split ? ring_size : 0u);
+    for (uint32_t s = 0; s < num_sems; ++s) {
+        workload.semaphores.push_back(ttnn::global_semaphore::create_global_semaphore(
+            mesh_device, CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, grid.y - 1})), 0, persistent_type(4)));
+    }
+    std::vector<uint32_t> row_flags;
+    for (uint32_t s = 1; s < num_sems; ++s) {
+        row_flags.push_back(static_cast<uint32_t>(workload.semaphores[s].address()));
+    }
     uint32_t row_landing = 0;
     if (a.qkv_a_split) {
         // the row landing area: an L1 shard on core 0 only, held by the workload (same address on every chip)
-        const uint32_t bytes = ring_size * (t.w_qkv_a->logical_shape()[-1] / TILE) * 64 * a.num_tokens;
+        // the chip's row columns: the weight's width, or (core-sharded) ceil(row tiles / ring), as build_descriptor
+        uint32_t per_t = t.w_qkv_a->logical_shape()[-1] / TILE;
+        if (is_core_sharded_weight(*t.w_qkv_a)) {
+            const uint32_t idx_t = a.idx_key ? (a.idx_head_dim + a.idx_w_heads) / TILE : 0u;
+            const uint32_t row_t = (a.q_lora_rank + a.kv_lora_rank + a.rope_dim) / TILE + idx_t;
+            per_t = tt::div_up(row_t, ring_size);
+        }
+        const uint32_t bytes = ring_size * per_t * 64 * a.num_tokens;
         const tt::tt_metal::TensorSpec spec(
             ttnn::Shape({1, 1, 1, bytes / 2}),
             tt::tt_metal::TensorLayout(
@@ -628,7 +715,7 @@ tt::tt_metal::WorkloadDescriptor QkvDecodeDeviceOperation::WorkloadFactory::crea
                 tt::tt_metal::PageConfig(Layout::ROW_MAJOR),
                 MemoryConfig(
                     TensorMemoryLayout::HEIGHT_SHARDED,
-                    BufferType::L1,
+                    persistent_type(bytes),
                     tt::tt_metal::ShardSpec(
                         CoreRangeSet(CoreRange({0, 0}, {0, 0})), {1, bytes / 2}, ShardOrientation::ROW_MAJOR))));
         auto owner = std::make_shared<Tensor>(create_device_tensor(spec, mesh_device));
@@ -641,7 +728,7 @@ tt::tt_metal::WorkloadDescriptor QkvDecodeDeviceOperation::WorkloadFactory::crea
             .coord = coord,
             .ring_size = ring_size,
             .chips_sem = &workload.semaphores[0],
-            .row_chips_sem = &workload.semaphores[1],
+            .row_flags = row_flags,
             .row_landing = row_landing};
         g.ring_index = ::ttnn::ccl::get_linearized_index_from_physical_coord(t.x, coord, a.cluster_axis);
         g.forward = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(

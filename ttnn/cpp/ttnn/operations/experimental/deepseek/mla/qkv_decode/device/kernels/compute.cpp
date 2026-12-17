@@ -188,6 +188,9 @@ void kernel_main() {
     constexpr uint32_t kv_t = get_named_compile_time_arg_val("kv_t");
     constexpr uint32_t head_t = get_named_compile_time_arg_val("head_t");
     constexpr uint32_t t_q = get_named_compile_time_arg_val("t_q");
+    constexpr uint32_t wuk_local = get_named_compile_time_arg_val("wuk_local");
+    constexpr uint32_t wqb_chunks = get_named_compile_time_arg_val("wqb_chunks");
+    constexpr uint32_t wqb_kc = q_lora_t / wqb_chunks;
     constexpr uint32_t max_p1 = get_named_compile_time_arg_val("max_p1");
     constexpr uint32_t max_kv = get_named_compile_time_arg_val("max_kv");
     constexpr uint32_t inv_q_bits = get_named_compile_time_arg_val("inv_q_bits");
@@ -206,6 +209,11 @@ void kernel_main() {
     constexpr uint32_t nope_t = get_named_compile_time_arg_val("nope_t");
     constexpr uint32_t ks = get_named_compile_time_arg_val("ks");  // phase-1 K split (1: whole columns)
     constexpr uint32_t tokens = get_named_compile_time_arg_val("tokens");
+    // q_a arrives a chip's run at a time (chip + 1, chip + 2, ... mod ring; this chip's last): the matmul adds each as
+    // it lands, the norm's scale (a per-token scalar: w_q_b carries q_a_norm's weight) applies after
+    constexpr uint32_t qa_stream = get_named_compile_time_arg_val("qa_stream");
+    constexpr uint32_t per_t = get_named_compile_time_arg_val("per_t");
+    constexpr uint32_t ring = get_named_compile_time_arg_val("idx_ring_size");
 
     uint32_t arg = 0;
     const uint32_t num_p1 = get_arg_val<uint32_t>(arg++);
@@ -227,6 +235,8 @@ void kernel_main() {
     const uint32_t k0 = get_arg_val<uint32_t>(arg++);
     const uint32_t k1 = get_arg_val<uint32_t>(arg++);
     const uint32_t part = get_arg_val<uint32_t>(arg++);  // > 0: K piece `part` of a column, summed by its owner
+    arg += 2;                                            // the owner's NoC x / y
+    const uint32_t chip = get_arg_val<uint32_t>(arg++);  // this chip's place on the line
 
     CircularBuffer cb_x(CB_X), cb_w1(CB_W1), cb_p1(CB_P1_OUT), cb_qa(CB_QA), cb_wqb(CB_WQB), cb_sq(CB_SCALE_Q),
         cb_mm(CB_MM), cb_tmp(CB_TMP), cb_cs(CB_CS), cb_trans(CB_TRANS), cb_kv(CB_KV), cb_gamma(CB_GAMMA),
@@ -286,19 +296,26 @@ void kernel_main() {
         }
 
         // ---- phase 2: q ----
-        if (num_q > 0) {
-            cb_qa.wait_front(q_lora_t);
-            rms_scale<q_lora_t, tokens>(CB_QA, CB_SCALE_Q, inv_q_bits, eps_bits);
-
+        if (num_q > 0 && qa_stream) {
             cb_wqb.wait_front(q_lora_t * t_q);
             reconfig_full_operand(CB_WQB, CB_QA);
             pack_reconfig_data_format<true>(CB_MM);
             matmul_init(CB_QA, CB_WQB, /*transpose=*/0);
             cb_mm.reserve_back(num_q);
             tile_regs_acquire();
-            for (uint32_t k = 0; k < q_lora_t; ++k) {
-                for (uint32_t j = 0; j < num_q; ++j) {
-                    matmul_tiles(CB_QA, CB_WQB, k, k * t_q + j, j);
+            uint32_t have = 0;  // q_a tiles landed (each at its place k in CB_QA)
+            for (uint32_t m = 0; m < ring; ++m) {
+                const uint32_t lo = ((chip + 1 + m) % ring) * per_t;
+                const uint32_t hi = lo + per_t < q_lora_t ? lo + per_t : q_lora_t;
+                if (lo >= hi) {
+                    continue;
+                }
+                have += hi - lo;
+                cb_qa.wait_front(have);
+                for (uint32_t k = lo; k < hi; ++k) {
+                    for (uint32_t j = 0; j < num_q; ++j) {
+                        matmul_tiles(CB_QA, CB_WQB, k, k * t_q + j, j);
+                    }
                 }
             }
             tile_regs_commit();
@@ -308,7 +325,38 @@ void kernel_main() {
             }
             tile_regs_release();
             cb_mm.push_back(num_q);
+            cb_wqb.pop_front(q_lora_t * t_q);
+            rms_scale<q_lora_t, tokens>(CB_QA, CB_SCALE_Q, inv_q_bits, eps_bits);
+        } else if (num_q > 0) {
+            cb_qa.wait_front(q_lora_t);
+            rms_scale<q_lora_t, tokens>(CB_QA, CB_SCALE_Q, inv_q_bits, eps_bits);
 
+            cb_wqb.wait_front(wqb_kc * t_q);
+            reconfig_full_operand(CB_WQB, CB_QA);
+            pack_reconfig_data_format<true>(CB_MM);
+            matmul_init(CB_QA, CB_WQB, /*transpose=*/0);
+            cb_mm.reserve_back(num_q);
+            tile_regs_acquire();
+            for (uint32_t c = 0; c < wqb_chunks; ++c) {
+                if (c > 0) {
+                    cb_wqb.wait_front(wqb_kc * t_q);
+                }
+                for (uint32_t kk = 0; kk < wqb_kc; ++kk) {
+                    for (uint32_t j = 0; j < num_q; ++j) {
+                        matmul_tiles(CB_QA, CB_WQB, c * wqb_kc + kk, kk * t_q + j, j);
+                    }
+                }
+                cb_wqb.pop_front(wqb_kc * t_q);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < num_q; ++j) {
+                pack_tile(j, CB_MM);
+            }
+            tile_regs_release();
+            cb_mm.push_back(num_q);
+        }
+        if (num_q > 0) {
             cb_sq.wait_front(1);
             cb_mm.wait_front(num_q);
             for (uint32_t j = 0; j < num_q; ++j) {
@@ -335,7 +383,6 @@ void kernel_main() {
             }
             cb_mm.pop_front(num_q);
             cb_sq.pop_front(1);
-            cb_wqb.pop_front(q_lora_t * t_q);
             cb_qa.pop_front(q_lora_t);
         }
 
@@ -451,7 +498,8 @@ void kernel_main() {
                 cb_out.reserve_back(1);
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < nope_t; ++k) {
-                    matmul_tiles(CB_QN, CB_WUK, k, j * nope_t + k, 0);
+                    // core-sharded W_uk: the shard is [nope_t, t_a] tiles row major (k-major)
+                    matmul_tiles(CB_QN, CB_WUK, k, wuk_local ? k * t_a + j : j * nope_t + k, 0);
                 }
                 tile_regs_commit();
                 tile_regs_wait();

@@ -16,6 +16,21 @@
 
 namespace ttnn::operations::experimental::deepseek::mla::qkv_decode {
 
+// A weight held L1 WIDTH_SHARDED over the op's whole grid, each core's shard the tiles that core multiplies, in the
+// order its compute reads them (w_qkv_a, w_q_b, w_uk; see the factory's core roles). The core's circular buffer is
+// placed on its shard, so the weight is neither read nor copied:
+//   w_q_b  [q_lora, n_cores * t_q * 32]: [w_q_b | idx_wq_b], zero-padded; core i's shard its t_q q tiles
+//          [i * t_q, (i + 1) * t_q) (t_q = ceil(q + indexer query tiles / n_cores)). idx_wq_b is then not read.
+//   w_uk   [1, 1, nope, n_cores * t_a * 32]: W_uk_cat zero-padded; core i's shard its t_a q_lat tiles.
+//   w_qkv_a (one phase-1 column per core) [rows, n_cores * 32]: core i's shard its column's K range [k0, k1) in rows
+//          [0, k1 - k0) -- with qkv_a_split and K split ks ways, core c * ks + s holds rows [s * k_piece, ...) of the
+//          chip's column c (rows = k_piece * 32; the chip's slice is ceil(row tiles / ring) columns).
+inline bool is_core_sharded_weight(const Tensor& t) {
+    return t.storage_type() == StorageType::DEVICE && t.buffer() != nullptr &&
+           t.buffer()->buffer_type() == tt::tt_metal::BufferType::L1 &&
+           t.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED;
+}
+
 struct QkvDecodeDeviceOperation {
     using operation_attributes_t = qkv_decode::operation_attributes_t;
     using tensor_args_t = qkv_decode::tensor_args_t;
