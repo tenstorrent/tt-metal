@@ -52,6 +52,11 @@ public:
         return vc == 0 || (vc == 2 && !options_.vc_config.vc2_forwards);
     }
 
+    // every router with a VC0 worker, the perimeter's included: a service on an exit chip sends out of its domain
+    bool has_host_rdma(const Port& port) const override {
+        return options_.vc_config.requires_host_rdma && carries(port, 0) && has_worker(port, 0);
+    }
+
     // a perimeter router's VC0 only sends, into the peer's VC2
     bool has_receiver(const Port& port, uint32_t vc) const override {
         return vc != 0 || port.capability != EdgeCapability::INTERDOMAIN;
