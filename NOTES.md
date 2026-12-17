@@ -85,3 +85,14 @@ candidate: a level step behind an off key), the fix + CPU test, ROWS note, revie
   fasth3_ab.py, blx04-submit.sh from the harness template): being adapted to drive2073.py / job2073.sh.
 - Next: adapt, stage tree under /home/smarton/fasth3/data/t2073/tree-8fb77309b502, device-lint, submit, note the job
   id here, hand off waiting if it is not back; then ROWS note, checks, review lane, push from a -land branch.
+
+## 13:26 PST: blx04 job 445 submitted
+
+- `tt-project/t2073/blx04-submit.sh /home/smarton/fasth3/data/t2073/kit/job-sound1-1.spec` -> job 445, log
+  /var/log/tt-device-broker/2026-12-17_212459_445.log; out /home/smarton/fasth3/data/t2073/out/sound1/
+  (`<arm>-s42.{mp4,wav,audio.npy,json}`, frames/, results.jsonl, setup.jsonl, complete-sound1 / failed-sound1).
+- Arms (drive2073.py): control, level (MINIMAX_H3_FLASH_AUDIO_LEVEL=-18.3), ownlen (MINIMAX_H3_FLASH_VOICE_OWN_LENGTH=1),
+  clamp (MINIMAX_H3_FLASH_AUDIO_LIMIT=off), bind (prompt + " <Audio 1> is the voice-timbre reference for the hedgehog.").
+- Exit 7 = send the same spec again (clips on disk are skipped). Phase default1 = control only (for a later head).
+- After it: control vs job 432 (wav sha 89566dea..., frames sha 3531904d..., audio.npy equal); level = control x one gain;
+  sig2073.py rows + spectrograms for each arm; ROWS note; obligation receipt sound-fix-pair; box-hours add.
