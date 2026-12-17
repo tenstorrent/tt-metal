@@ -14,7 +14,6 @@
 #include "ttnn/tensor/tensor_ops.hpp"
 #include <tt-metalium/discovery/hal.hpp>
 #include "ttnn/tensor/tensor_utils.hpp"
-#include "ttnn/operations/common/hash_without_rows.hpp"
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::constants;
@@ -42,36 +41,7 @@ std::tuple<uint32_t, uint32_t, uint32_t> compute_output_dims(
     uint32_t W_out = ((W_in + 2 * padding[2] - (dilation[2] * (kernel_size[2] - 1)) - 1) / stride[2]) + 1;
     return {T_out, H_out, W_out};
 }
-
-bool conv3d_is_shape_free(const Conv3dParams& operation_attributes, const Conv3dInputs& tensor_args) {
-    const auto& input_tensor = tensor_args.input_tensor;
-    return operation_attributes.runtime_shape && !input_tensor.memory_config().is_sharded() &&
-           !operation_attributes.output_mem_config.is_sharded() && !tensor_args.halo_buffer.has_value() &&
-           !tensor_args.pad_offset_tensor.has_value() && operation_attributes.logical_h_mask == 0 &&
-           operation_attributes.logical_w_mask == 0;
-}
 }  // namespace detail
-
-ttsl::hash::hash_t Conv3dDeviceOperation::compute_program_hash(
-    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    if (!detail::conv3d_is_shape_free(args, tensor_args)) {
-        return ttsl::hash::hash_objects_with_default_seed(
-            ttsl::hash::type_hash<Conv3dDeviceOperation>, args, tensor_args);
-    }
-    // H and W reach the kernels only as runtime args, and the H and W work split follows the core
-    // grid alone, so of the input's shape only N, T and the row width (C) stay in. T stays in because
-    // the split across T is the original's.
-    const auto& input = tensor_args.input_tensor;
-    const auto& shape = input.logical_shape();
-    return tt::tt_metal::operation::hash_operation<Conv3dDeviceOperation>(
-        args,
-        shape[0],
-        shape[1],
-        ttnn::operations::common::hash_spec_row_width(input),
-        tensor_args.weight_tensor,
-        tensor_args.bias_tensor,
-        tensor_args.weight_lo_tensor);
-}
 
 void Conv3dDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
@@ -481,8 +451,7 @@ ttnn::experimental::prim::Conv3dDeviceOperation::tensor_return_value_t conv3d(
     const std::optional<Tensor>& pad_offset_tensor,
     uint32_t output_pad_h,
     uint32_t output_pad_w,
-    const std::optional<Tensor>& weight_lo_tensor,
-    bool runtime_shape) {
+    const std::optional<Tensor>& weight_lo_tensor) {
     using OperationType = ttnn::experimental::prim::Conv3dDeviceOperation;
 
     auto kernel_config_val = init_device_compute_kernel_config(
@@ -506,8 +475,7 @@ ttnn::experimental::prim::Conv3dDeviceOperation::tensor_return_value_t conv3d(
         .logical_h_mask = logical_h_mask,
         .logical_w_mask = logical_w_mask,
         .output_pad_h = output_pad_h,
-        .output_pad_w = output_pad_w,
-        .runtime_shape = runtime_shape};
+        .output_pad_w = output_pad_w};
     TT_FATAL(
         config.dilation == default_dilation || dilation_ == default_dilation || config.dilation == dilation_,
         "dilation in Conv3dConfig and op args must match when both are set. config=({}, {}, {}), args=({}, {}, {})",

@@ -162,7 +162,13 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
             },
         .compile_time_args =
             {
+                {"N", static_cast<uint32_t>(N + front_pad[-4])},
+                {"H", static_cast<uint32_t>(H + front_pad[-2])},
+                {"C", static_cast<uint32_t>(C + front_pad[-3])},
                 {"stick_size_bytes", static_cast<uint32_t>(stick_size)},
+                {"N_padded", N_padded},
+                {"H_padded", H_padded},
+                {"C_padded", C_padded},
                 {"stick_size_padded", static_cast<uint32_t>(stick_size_padded)},
                 {"stick_size_padded_front", static_cast<uint32_t>(stick_size_padded_front)},
                 {"not_pad_by_zero", static_cast<uint32_t>(not_pad_by_zero)},
@@ -182,13 +188,7 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
                      "front_pad_h",
                      "start_dim_offset_h",
                      "start_dim_offset_c",
-                     "start_dim_offset_n",
-                     "N",
-                     "H",
-                     "C",
-                     "N_padded",
-                     "H_padded",
-                     "C_padded"},
+                     "start_dim_offset_n"},
             },
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
@@ -265,14 +265,7 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
              {"front_pad_h", static_cast<uint32_t>(front_pad[-2])},
              {"start_dim_offset_h", curr_h},
              {"start_dim_offset_c", curr_c},
-             {"start_dim_offset_n", curr_n},
-             // The sizes are runtime args so that the binary does not follow them.
-             {"N", static_cast<uint32_t>(N + front_pad[-4])},
-             {"H", static_cast<uint32_t>(H + front_pad[-2])},
-             {"C", static_cast<uint32_t>(C + front_pad[-3])},
-             {"N_padded", N_padded},
-             {"H_padded", H_padded},
-             {"C_padded", C_padded}});
+             {"start_dim_offset_n", curr_n}});
 
         AddRuntimeArgsForNode(
             writer_run_args.runtime_arg_values,

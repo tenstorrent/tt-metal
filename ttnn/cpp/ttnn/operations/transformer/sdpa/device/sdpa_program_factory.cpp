@@ -1143,22 +1143,18 @@ KvChains build_kv_chains(
     return result;
 }
 
-// These helpers compute what follows the sequence lengths. SdpaSeqDims holds
-// the padded lengths and the tile and chunk counts, SdpaQSchedule holds the
-// split of the Q chunks over the cores and the K/V chains between them, and
-// sdpa_core_args derives each core's runtime args from those. create_descriptor
-// takes them from here, and so does a runtime_seq_len cache hit
-// (SDPARuntimeSeqLenFactory::override_runtime_arguments), which rewrites the
-// args for new lengths.
+// The sequence lengths and the counts that follow from them. create_descriptor and a
+// runtime_seq_len cache hit (SDPARuntimeSeqLenFactory::override_runtime_arguments) both compute
+// them here.
 struct SdpaSeqDims {
-    uint32_t padded_Sq = 0;
-    uint32_t padded_Sk = 0;
-    uint32_t Sqt = 0;
-    uint32_t Skt = 0;
-    uint32_t valid_Sqt = 0;
-    uint32_t valid_Skt = 0;
-    uint32_t q_num_chunks = 0;
-    uint32_t k_num_chunks = 0;
+    uint32_t padded_Sq = 0;     // rows, Sq rounded up to the Q chunk
+    uint32_t padded_Sk = 0;     // rows, Sk rounded up to the K chunk
+    uint32_t Sqt = 0;           // tiles, padded_Sq
+    uint32_t Skt = 0;           // tiles, padded_Sk
+    uint32_t valid_Sqt = 0;     // tiles, Sq rounded up to a tile
+    uint32_t valid_Skt = 0;     // tiles, Sk rounded up to a tile
+    uint32_t q_num_chunks = 0;  // Q chunks per head
+    uint32_t k_num_chunks = 0;  // K chunks per head
 };
 
 SdpaSeqDims sdpa_seq_dims(uint32_t Sq, uint32_t Sk, std::size_t q_chunk_size, std::size_t k_chunk_size) {
@@ -1188,8 +1184,6 @@ struct SdpaQScheduleInputs {
     uint32_t NQH = 0;
     uint32_t NKH = 0;
     uint32_t NVH = 0;
-    // Q heads packed into the sequence (gqa_crossing_factor); NQH and Sq count
-    // after the packing.
     uint32_t gqa_pack = 1;
     uint32_t Sq = 0;
     uint32_t Sk = 0;
@@ -1319,7 +1313,8 @@ SdpaQSplit sdpa_q_split(const SdpaQScheduleInputs& in) {
     return s;
 }
 
-// The schedule extends the Q split, which the program hash also uses.
+// The split of the Q chunks over the cores and the K/V chains between them. It extends the Q
+// split, which the program hash also uses.
 struct SdpaQSchedule : SdpaQSplit {
     uint32_t first_extra_core = 0;
     uint32_t kv_retain = 0;
@@ -1385,9 +1380,7 @@ SdpaQSchedule sdpa_q_schedule(const SdpaQScheduleInputs& in) {
     // With K/V retention (one K chunk) a unicast chain cannot pipeline: each core takes the whole K/V before passing it
     // on, and the members reach the key at different points in their work, so they wait on each other. Chains then pay
     // only for the DRAM reads they save (K/V in DRAM) or when they multicast, and stop paying once a core holds many
-    // Q chunks of a key. Blackhole 32/8 S=512 k512: chains win 1-14% at bs2-4 (DRAM), tie at bs8, and lose up to
-    // 40% at bs16-32 (11x8, 12x10) and 13-14% at bs1 with L1-resident K/V and unicast chains. (Causal chains are
-    // already off under retention, see kv_chain_mode_for.)
+    // Q chunks of a key. (Causal chains are already off under retention, see kv_chain_mode_for.)
     constexpr uint32_t kMaxRetainChainBatch = 8;
     const bool retain_skips_chains = s.kv_retain != 0 && B > kMaxRetainChainBatch;
     if (s.kv_chain_mode != 0 && !retain_skips_chains) {
@@ -1460,14 +1453,14 @@ struct SdpaCoreArgValues {
 // Passes core i's reader, writer and compute runtime args in order to `reader`,
 // `writer` and `compute` as uint32_t values or Buffer*. For a Buffer*, the arg
 // holds its address, or 0 for nullptr.
-template <typename ReaderSink, typename WriterSink, typename ComputeSink>
+template <typename ReaderArgsConsumer, typename WriterArgsConsumer, typename ComputeArgsConsumer>
 void sdpa_core_args(
     const SdpaCoreArgValues& a,
     const SdpaQSchedule& s,
     uint32_t i,
-    ReaderSink&& reader,
-    WriterSink&& writer,
-    ComputeSink&& compute) {
+    ReaderArgsConsumer&& reader,
+    WriterArgsConsumer&& writer,
+    ComputeArgsConsumer&& compute) {
     // Global Q scheduling per-core range: contiguous slice of the flat (B, NQH, q_num_chunks) space.
     const auto [global_q_start, global_q_count] = s.q_range(i);
     const CoreChainInfo& chain = s.core_chain_info[i];
@@ -1517,25 +1510,19 @@ void sdpa_core_args(
         reader(chain.next_seg_global_start);
     }
 
-    writer(a.out);
+    writer(a.out);                                              // 0
     writer(a.num_phases);                                       // 1
     writer(static_cast<uint32_t>(a.flexible_chunked ? 1 : 0));  // 2
     writer(a.chunked_q_chunk_offset);                           // 3: phase_1
     writer(a.write_offset);                                     // 4
-    // 5: phase_2 chunk_start (unused, num_phases==1)
-    writer(0u);
-    // 6: phase_2 write_offset (unused, num_phases==1)
-    writer(0u);
-    writer(global_q_start);  // 7
-    writer(global_q_count);  // 8
-    // 9: windowed mask src (nullptr if unused)
-    writer(a.cu_window);
-    // 10: window count + 1
-    writer(a.cu_window_seqlens_eles);
-    // 11: global origin of this Q shard (scalar)
-    writer(a.windowed_q_token_offset);
-    // 12: same, per-device (nullptr => use 11)
-    writer(a.windowed_q_offset);
+    writer(0u);                                                 // 5: phase_2 chunk_start (unused)
+    writer(0u);                                                 // 6: phase_2 write_offset (unused)
+    writer(global_q_start);                                     // 7
+    writer(global_q_count);                                     // 8
+    writer(a.cu_window);                                        // 9: windowed mask src, or nullptr
+    writer(a.cu_window_seqlens_eles);                           // 10: window count + 1
+    writer(a.windowed_q_token_offset);                          // 11: global origin of this Q shard
+    writer(a.windowed_q_offset);                                // 12: per device; nullptr: use 11
     // Causal chain tail, parsed by the writer at 13..15.
     if (s.kv_chain_mode >= 2) {
         writer(static_cast<uint32_t>(chain.participates));
@@ -1546,10 +1533,9 @@ void sdpa_core_args(
     compute(a.num_phases);                                       // 0
     compute(static_cast<uint32_t>(a.flexible_chunked ? 1 : 0));  // 1
     compute(a.chunked_q_chunk_offset);                           // 2: phase_1
-    // 3: phase_2 chunked offset (unused, num_phases==1)
-    compute(0u);
-    compute(global_q_start);  // 4
-    compute(global_q_count);  // 5
+    compute(0u);                                                 // 3: phase_2 chunk offset (unused)
+    compute(global_q_start);                                     // 4
+    compute(global_q_count);                                     // 5
 }
 
 // Writes args over a cached program's args in order, refusing to change their
@@ -1585,10 +1571,8 @@ private:
 
 }  // namespace
 
-ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
-    const operation_attributes_t& operation_attributes,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
+ProgramDescriptor SDPAProgramFactory::create_descriptor(
+    const SDPAParams& operation_attributes, const SDPAInputs& tensor_args, Tensor& tensor_return_value) {
     // Windowed (block-diagonal) attention reuses the regular reader/writer/compute kernels. The mask is
     // synthesized on-device in the writer from cu_window_seqlens (reader streams Q/K/V only) and consumed
     // by the compute via the provided-mask path. Like regular SDPA it honors the streaming-vs-standard
@@ -1688,12 +1672,6 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     - If no mask provided: writer generates a mask with 0 for valid K and -inf for padded K
     In causal case, the causal mask naturally handles masking of padded K tokens.
     */
-    // With runtime_seq_len the kernels take the lengths at run time, so every
-    // choice that would make the compiled kernels depend on the length is
-    // fixed. The padding mask stays on (its contents are generated at run time
-    // from the unpadded K length; without padding it is all zeros), and the
-    // length-dependent compile-time args are 0, their values passed as common
-    // runtime args (sdpa_runtime_seq_len_args.hpp).
     const bool runtime_seq_len = operation_attributes.runtime_seq_len;
     const bool use_padded_mask = (!use_causal_kernel) && (runtime_seq_len || (padded_Sk != Sk) || (padded_Sq != Sq));
 
@@ -1981,8 +1959,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     reader_compile_time_args.push_back(kv_chain_mode);                                // arg 34
     reader_compile_time_args.push_back(static_cast<uint32_t>(use_mask_block_map));    // arg 35
     reader_compile_time_args.push_back(kv_slots);                                     // arg 36: K/V CB depth in chunks
-    // arg 37: fwd_done_semaphore_id placeholder
-    reader_compile_time_args.push_back(0);
+    reader_compile_time_args.push_back(0);          // arg 37: fwd_done_semaphore_id placeholder
     reader_compile_time_args.push_back(kv_retain);  // arg 38: K/V retention, Q heads per retention key (0 = off)
 
     TensorAccessorArgs(input_tensor_q.buffer()).append_to(reader_compile_time_args);
@@ -2122,9 +2099,6 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     }
     if (program_config.has_value() && program_config->min_blocked_pack_tiles.has_value()) {
         defines_map["SDPA_MIN_BLOCKED_PACK_TILES"] = std::to_string(*program_config->min_blocked_pack_tiles);
-    }
-    if (runtime_seq_len) {
-        defines_map["SDPA_RUNTIME_SEQ_LEN"] = "1";
     }
     log_debug(tt::LogOp, "use_zigzag_balancing: {}", use_zigzag_balancing);
 
@@ -2331,6 +2305,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     reader_desc.core_ranges = core_grid;
     reader_desc.compile_time_args = reader_compile_time_args;
     reader_desc.defines = defines;
+    reader_desc.named_compile_time_args = {{"runtime_seq_len", runtime_seq_len ? 1u : 0u}};
     reader_desc.config = ReaderConfigDescriptor{};
 
     KernelDescriptor writer_desc;
@@ -2340,6 +2315,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     writer_desc.core_ranges = core_grid;
     writer_desc.compile_time_args = writer_compile_time_args;
     writer_desc.defines = defines;
+    writer_desc.named_compile_time_args = {{"runtime_seq_len", runtime_seq_len ? 1u : 0u}};
     writer_desc.config = WriterConfigDescriptor{};
 
     KernelDescriptor compute_desc;
@@ -2348,6 +2324,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     compute_desc.core_ranges = core_grid;
     compute_desc.compile_time_args = compute_compile_time_args;
     compute_desc.defines = defines;
+    compute_desc.named_compile_time_args = {{"runtime_seq_len", runtime_seq_len ? 1u : 0u}};
     compute_desc.config = ComputeConfigDescriptor{
         .math_fidelity = math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,
@@ -2433,18 +2410,16 @@ uint32_t sdpa_q_buffer_factor(const SDPAParams& operation_attributes, const SDPA
     return sdpa_q_split(sdpa_q_schedule_inputs(operation_attributes, tensor_args)).max_chunks_per_core > 1 ? 2 : 1;
 }
 
-ProgramDescriptor SDPAOperation::SDPARuntimeSeqLenFactory::create_descriptor(
-    const operation_attributes_t& operation_attributes,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
+ProgramDescriptor SDPARuntimeSeqLenFactory::create_descriptor(
+    const SDPAParams& operation_attributes, const SDPAInputs& tensor_args, Tensor& tensor_return_value) {
     return SDPAProgramFactory::create_descriptor(operation_attributes, tensor_args, tensor_return_value);
 }
 
-void SDPAOperation::SDPARuntimeSeqLenFactory::override_runtime_arguments(
+void SDPARuntimeSeqLenFactory::override_runtime_arguments(
     tt::tt_metal::Program& program,
-    const operation_attributes_t& operation_attributes,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value,
+    const SDPAParams& operation_attributes,
+    const SDPAInputs& tensor_args,
+    Tensor& tensor_return_value,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_coordinate*/) {
     // Programs shared under runtime_seq_len differ in the sequence lengths and
     // the buffers only, since validation rules out masks, windows, chunks,

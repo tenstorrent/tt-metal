@@ -62,14 +62,13 @@ void kernel_main() {
     auto front_pad_c = get_arg(args::front_pad_c);
     auto front_pad_h = get_arg(args::front_pad_h);
 
-    // The sizes are runtime args, so one binary serves every size with the same row width and padding.
-    const auto N = get_arg(args::N);
-    const auto H = get_arg(args::H);
-    const auto C = get_arg(args::C);
+    constexpr auto N = get_arg(args::N);
+    constexpr auto H = get_arg(args::H);
+    constexpr auto C = get_arg(args::C);
     constexpr auto stick_size_bytes = get_arg(args::stick_size_bytes);
-    const auto N_padded = get_arg(args::N_padded);
-    const auto H_padded = get_arg(args::H_padded);
-    const auto C_padded = get_arg(args::C_padded);
+    constexpr auto N_padded = get_arg(args::N_padded);
+    constexpr auto H_padded = get_arg(args::H_padded);
+    constexpr auto C_padded = get_arg(args::C_padded);
     constexpr auto stick_size_padded = get_arg(args::stick_size_padded);
     constexpr auto stick_size_padded_front = get_arg(args::stick_size_padded_front);
     constexpr auto stick_size_padded_aligned = get_arg(args::stick_size_padded_aligned);

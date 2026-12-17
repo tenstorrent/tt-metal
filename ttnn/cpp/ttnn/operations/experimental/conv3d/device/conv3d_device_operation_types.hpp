@@ -104,11 +104,6 @@ struct Conv3dParams {
     // 0 == compact output.
     uint32_t output_pad_h = 0;
     uint32_t output_pad_w = 0;
-    // One program for every input size with the same T (runtime_shape=True of ttnn.experimental.conv3d): the
-    // kernels take the spatial sizes and their output ranges as runtime args, and the H and W work split
-    // follows the core grid only. Taken for an interleaved input and output without halo, masking or a
-    // pad offset; otherwise ignored.
-    bool runtime_shape = false;
 };
 
 struct Conv3dInputs {
@@ -129,10 +124,6 @@ std::tuple<uint32_t, uint32_t, uint32_t> compute_output_dims(
     const std::array<uint32_t, 3>& stride,
     const std::array<uint32_t, 3>& kernel_size,
     const std::array<uint32_t, 3>& dilation);
-
-// Whether this call takes the runtime_shape path: the flag is set, the input and output are interleaved,
-// and there is no halo, masking or pad offset, whose kernels and buffers follow the spatial size.
-bool conv3d_is_shape_free(const Conv3dParams& operation_attributes, const Conv3dInputs& tensor_args);
 }  // namespace detail
 
 }  // namespace ttnn::experimental::prim
