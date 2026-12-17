@@ -62,3 +62,12 @@ the same forwards as the picture (also across the low-res first stage), sound de
 - Suspects: 0ef5cfaa8ead (voice encoded at own length), dc803793a692/bf22c029ac1b (short 8192 condition rows), a3d221d5324c (floor at 10 s rung).
 - Bisect arms on blx04 (same box as voice job 215): voicepad, voicerows, voicenofloor; chain t2003-arms6 (state data/t2003/<form>.state, log data/t2003/chain-steps.log).
 - Next: read each arm's audio with read2003.py on c31u02, compare to old clip; fix or follow-up; ROWS.md, wav pairs, INDEX; receipt o1079.
+
+## Bisect result (16:00 PST 12-16)
+Same noise (seed 42, a2), same box, words understood / likeness (read2003 on c31u02, out3.jsonl):
+old clip (steve_raw) 1.0 / 0.5297; re-render on tip (voice_new) 0.0 / 0.5208; voicepad (pad to 604 hops) 1.0 / 0.5288;
+voicerows (short condition rows off) 0.0 / 0.5208; voicenofloor (table floor off) 0.0 / 0.5208.
+=> cause: 0ef5cfaa8ead (Flash encodes the voice at its own length). Decoder not at fault (corr 0.9999998 against authors').
+Fix: d672f3b92c34 (pad back, off key MINIMAX_H3_FLASH_VOICE_OWN_LENGTH=1). CPU test: test_flash_minimax_h3.py
+test_a_built_pipeline_adopts_flash_and_release_puts_it_back (fails on b520c9c6f33d). Head device job: voicefix (chain
+t2003-voicefix, expect audio equal to voicepad). Then: ponytail review, ttp checks, land on -land branch from origin/ltx-rt.
