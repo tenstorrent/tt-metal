@@ -3771,13 +3771,13 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
             continue;  // P8: priced above the threshold at any clock it can run at
         }
         auto [t, tm] = estimate(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, 0.0, act_cyc);
-        // FIT2 (DESIGN.md 2.48 piece 9): the harvest margin on sub-device views. The price on HRV2's column model (6 west
-        // columns) and on its 5- and 7-west variants (placed on the model, routed on the variant), the largest: a
-        // sub-device pick safe whatever the die's west column count (289930: blind readers 31 % slower on the 7-west die,
-        // 3 % faster on 6-west); planning stays harvest-free; the model price's terms are kept. Full-die candidates keep
-        // the model (the variant over-prices full-die near layouts, piece 8). Debug hook 1D_HMARGIN=0: off; =5 / =7: one
-        // variant (A / B only)
-        if (c.subdev && c.geo && c.geo->phys_x && hmargin_enabled()) {  // sub-device views only (the blind loss's scope)
+        // FIT2 (DESIGN.md 2.48 piece 9): the harvest margin where its loss was measured: a sub-device candidate reading
+        // prepared strips in a placement other than Near (289930: sub86o prep blind 31 % slower on the 7-west die, 3 %
+        // faster on 6-west; Near the same on both). Its price on HRV2's column model (6 west columns) and on its 5- and
+        // 7-west variants (placed on the model, routed on the variant), the largest; planning stays harvest-free; the
+        // model price's terms are kept. Full-die candidates keep the model (the variant over-prices full-die near
+        // layouts, piece 8). Debug hook 1D_HMARGIN=0: off; =5 / =7: one variant (A / B only)
+        if (c.subdev && !c.w_interleaved && c.place != Place::Near && c.geo && c.geo->phys_x && hmargin_enabled()) {
             for (const auto& px : west_variants(*c.geo->phys_x)) {
                 Cfg cv = c;
                 cv.geo->place_x = cv.geo->phys_x;  // placed on the model, routed on the variant
