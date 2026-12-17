@@ -14,8 +14,8 @@ FLOOR=205824 # MiB: 201 GiB
 free() { df --output=avail -BM /mnt/raid | tail -n 1 | tr -dc 0-9; }
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "T2021: budget $BUDGET is outside 150..570"; exit 2; }
 J=${L%-*}
-case "$J" in retime|web|p43|f31) ;; *) echo "T2021: label $L is not <retime|web|p43|f31>-<try>"; exit 2 ;; esac
-[ "$J" != "$L" ] || { echo "T2021: label $L is not <retime|web|p43|f31>-<try>"; exit 2; }
+case "$J" in retime2|web|p43|f31) ;; *) echo "T2021: label $L is not <retime2|web|p43|f31>-<try>"; exit 2 ;; esac
+[ "$J" != "$L" ] || { echo "T2021: label $L is not <retime2|web|p43|f31>-<try>"; exit 2; }
 for f in $DRV $Q/job/drive1998.py $Q/job/fasth3_ab.py $W/COMMIT $W/pytest.ini $B/build_Release/lib $PY/python $IN/home.png $IN/prompt.txt \
     $V/v1t.safetensors $V/upscaler.safetensors $MP $LEAFS/text_encoder $T/home; do
   [ -e $f ] || { echo "T2021: missing $f"; exit 3; }
