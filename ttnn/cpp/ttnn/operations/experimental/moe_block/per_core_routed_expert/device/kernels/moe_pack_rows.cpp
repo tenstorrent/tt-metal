@@ -16,11 +16,11 @@
 void kernel_main() {
     constexpr uint32_t cb_buf = get_named_compile_time_arg_val("cb_buf");
     constexpr uint32_t DT = get_named_compile_time_arg_val("d_tiles");
-    constexpr uint32_t num_units = get_named_compile_time_arg_val("num_units");  // tile-rows
+    const uint32_t num_units = get_common_arg_val<uint32_t>(3);  // tile-rows (a runtime word: one program per width)
     constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
     constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
     constexpr uint32_t risc = get_named_compile_time_arg_val("risc");
-    constexpr uint32_t split_units = get_named_compile_time_arg_val("split_units");  // tile-rows of the first output
+    const uint32_t split_units = get_common_arg_val<uint32_t>(4);  // tile-rows of the first output
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto rest_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
@@ -29,7 +29,7 @@ void kernel_main() {
     constexpr uint32_t ROW_BYTES = DT * 64;  // one row-major row
 
     const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
-    constexpr uint32_t BASE = num_units / num_cores, REM = num_units % num_cores;
+    const uint32_t BASE = num_units / num_cores, REM = num_units % num_cores;
     const uint32_t core_count = BASE + (me < REM ? 1 : 0);
     const uint32_t core_start = me * BASE + (me < REM ? me : REM);
     const uint32_t first_half = (core_count + 1) / 2;
