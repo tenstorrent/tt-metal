@@ -9,7 +9,11 @@
 #include <type_traits>
 #include <utility>
 
+#include <tt-metalium/data_formats/bfloat16.hpp>
+
 #include "ttnn/command_list_params.hpp"
+#include "ttnn/compiled_program.hpp"
+#include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/api.hpp"
 #include "ttnn/distributed/distributed_tensor.hpp"
 #include "ttnn/mesh_device_operation_adapter.hpp"
@@ -875,6 +879,46 @@ TEST_F(LaunchOperationMeshTest, CanonicalKeySeparatesTensorAliasingPatternsWithC
     const auto aliased = key(x, x);
     EXPECT_NE(aliased, op_name);
     EXPECT_EQ(key(y, y), aliased);
+}
+
+// device_operation::compile uses the program cache's workload for its key, as launch does, instead of building its own.
+TEST_F(LaunchOperationMeshTest, CompileSharesTheCachedWorkload) {
+    using Op = ttnn::prim::ProdAllDeviceOperation;
+    auto& program_cache = mesh_device_->get_program_cache();
+    program_cache.clear();
+
+    const auto shape = ttnn::Shape{1, 1, 32, 32};
+    auto buffer = std::make_shared<std::vector<bfloat16>>(shape.volume(), bfloat16(1.0f));
+    auto input = distributed::create_distributed_tensor(
+        ttsl::make_span(*buffer),
+        shape,
+        tt::tt_metal::MemoryPin{buffer},
+        tt::tt_metal::TensorLayout(DataType::BFLOAT16, Layout::TILE, MemoryConfig{}),
+        *distributed::replicate_tensor_to_mesh_mapper(*mesh_device_),
+        *mesh_device_);
+    const Op::operation_attributes_t attrs{.output_mem_config = MemoryConfig{}};
+    const Op::tensor_args_t tensor_args{.input = input};
+
+    // A miss caches the workload compile built.
+    auto compiled = device_operation::compile<Op>(attrs, tensor_args);
+    ASSERT_EQ(program_cache.num_entries(), 1);
+    auto* cached = &program_cache.get(compiled.key());
+    EXPECT_EQ(&compiled.cached_program_factory(), cached);
+
+    // A hit reuses it, from compile and from launch.
+    auto again = device_operation::compile<Op>(attrs, tensor_args);
+    EXPECT_EQ(&again.cached_program_factory(), cached);
+    ttnn::prim::prod_all(input, MemoryConfig{});
+    EXPECT_EQ(program_cache.num_entries(), 1);
+    EXPECT_EQ(&program_cache.get(compiled.key()), cached);
+
+    // A compile after a launch built the entry reuses the launch's.
+    program_cache.clear();
+    ttnn::prim::prod_all(input, MemoryConfig{});
+    ASSERT_EQ(program_cache.num_entries(), 1);
+    auto after_launch = device_operation::compile<Op>(attrs, tensor_args);
+    EXPECT_EQ(&after_launch.cached_program_factory(), &program_cache.get(after_launch.key()));
+    EXPECT_NE(&after_launch.cached_program_factory(), &compiled.cached_program_factory());
 }
 
 }  // namespace

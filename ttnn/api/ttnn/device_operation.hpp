@@ -376,18 +376,6 @@ const typename mesh_device_operation_t::SpecSharedVariablesMap* spec_shared_vari
     }
 }
 
-// Validates an operation whose program is cached, with validate_on_program_cache_hit if it has one.
-template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t>
-void validate_for_cached_program(
-    const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
-    const typename mesh_device_operation_t::tensor_args_t& tensor_args) {
-    if constexpr (HasValidateOnProgramCacheHit<mesh_device_operation_t>) {
-        mesh_device_operation_t::validate_on_program_cache_hit(operation_attributes, tensor_args);
-    } else {
-        mesh_device_operation_t::validate_on_program_cache_miss(operation_attributes, tensor_args);
-    }
-}
-
 // Applies this invocation's runtime arguments to `cached_program_factory`'s workload, a workload the operation's
 // program factory built for the same program cache key, and passes the workload to `use_workload`.
 template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t, typename UseWorkload>
@@ -397,7 +385,11 @@ void use_cached_mesh_workload(
     typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
     tt::tt_metal::program_cache::detail::CachedProgramFactory& cached_program_factory,
     const UseWorkload& use_workload) {
-    validate_for_cached_program<mesh_device_operation_t>(operation_attributes, tensor_args);
+    if constexpr (HasValidateOnProgramCacheHit<mesh_device_operation_t>) {
+        mesh_device_operation_t::validate_on_program_cache_hit(operation_attributes, tensor_args);
+    } else {
+        mesh_device_operation_t::validate_on_program_cache_miss(operation_attributes, tensor_args);
+    }
 
     auto program_factory_index = cached_program_factory.program_factory_index;
     auto program_factory = map_index_to_variant(
@@ -480,7 +472,8 @@ CachedProgramFactory create_mesh_workload(
     return std::move(*created);
 }
 
-// Helper for creating and caching a mesh workload
+// Helper for creating and caching a mesh workload. Stores the created entry in `entry` when given, whether or not it is
+// cached.
 template <DeviceOperationConcept mesh_device_operation_t, typename UseWorkload>
 void create_and_cache_mesh_workload(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
@@ -489,11 +482,12 @@ void create_and_cache_mesh_workload(
     ttnn::MeshDevice* mesh_device,
     tt::tt_metal::program_cache::detail::ProgramCache& program_cache,
     const ProgramCacheKey& program_key,
-    const UseWorkload& use_workload) {
-    auto created = create_mesh_workload<mesh_device_operation_t>(
-        operation_attributes, tensor_args, tensor_return_value, mesh_device);
+    const UseWorkload& use_workload,
+    std::shared_ptr<CachedProgramFactory>* entry) {
+    auto created = std::make_shared<CachedProgramFactory>(create_mesh_workload<mesh_device_operation_t>(
+        operation_attributes, tensor_args, tensor_return_value, mesh_device));
     // Cached only after this use returns, so a use that throws leaves the cache unchanged.
-    visit_cached_workload<mesh_device_operation_t>(created, use_workload);
+    visit_cached_workload<mesh_device_operation_t>(*created, use_workload);
 
     // Don't cache programs during NO_DISPATCH graph capture mode because
     // buffer addresses are invalid (address=0). Caching such programs would
@@ -501,7 +495,10 @@ void create_and_cache_mesh_workload(
     // In NORMAL capture mode, the hook exists but is non-blocking, so caching is safe.
     bool should_cache = program_cache.is_enabled() && !graph_capture_blocks_dispatch();
     if (should_cache) {
-        program_cache.insert(program_key, std::move(created));
+        program_cache.insert(program_key, created);
+    }
+    if (entry != nullptr) {
+        *entry = std::move(created);
     }
 }
 
@@ -516,7 +513,8 @@ template <DeviceOperationConcept mesh_device_operation_t, typename UseWorkload>
     ttnn::MeshDevice* mesh_device,
     tt::tt_metal::program_cache::detail::ProgramCache& program_cache,
     const ProgramCacheKey& program_key,
-    const UseWorkload& use_workload) {
+    const UseWorkload& use_workload,
+    std::shared_ptr<CachedProgramFactory>* entry) {
     auto op_name = get_operation_name<mesh_device_operation_t>(operation_attributes);
     std::string alloc_ctx =
         std::string(tt::tt_metal::kProgramCacheAllocationContextPrefix) + " " + std::string(op_name);
@@ -525,7 +523,14 @@ template <DeviceOperationConcept mesh_device_operation_t, typename UseWorkload>
     }
     tt::tt_metal::AllocationContextGuard ctx_guard(alloc_ctx);
     create_and_cache_mesh_workload<mesh_device_operation_t>(
-        operation_attributes, tensor_args, tensor_return_value, mesh_device, program_cache, program_key, use_workload);
+        operation_attributes,
+        tensor_args,
+        tensor_return_value,
+        mesh_device,
+        program_cache,
+        program_key,
+        use_workload,
+        entry);
 }
 
 // The cache key is the 64-bit hash plus an exact canonical encoding; a hash collision is
@@ -569,7 +574,8 @@ ProgramCacheLookup look_up_program_cache(
 
 // Passes the operation's mesh workload to `use_workload`: on a hit, the cached workload with this invocation's runtime
 // arguments applied; on a miss, a newly created workload, which is cached once `use_workload` returns. The second
-// argument is the workload's shared variables when a spec adapter built it, else nullptr.
+// argument is the workload's shared variables when a spec adapter built it, else nullptr. Stores the workload's entry
+// in `entry` when given, including a created one that is not cached.
 template <DeviceOperationWithMeshDeviceAdapter mesh_device_operation_t, typename UseWorkload>
 void use_mesh_workload(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
@@ -577,11 +583,15 @@ void use_mesh_workload(
     typename mesh_device_operation_t::tensor_return_value_t& tensor_return_value,
     ttnn::MeshDevice* mesh_device,
     const ProgramCacheLookup& lookup,
-    const UseWorkload& use_workload) {
+    const UseWorkload& use_workload,
+    std::shared_ptr<CachedProgramFactory>* entry = nullptr) {
     auto& program_cache = mesh_device->get_program_cache();
     if (lookup.hit) {
         use_cached_mesh_workload<mesh_device_operation_t>(
             operation_attributes, tensor_args, tensor_return_value, program_cache.get(lookup.key), use_workload);
+        if (entry != nullptr) {
+            *entry = program_cache.get_shared(lookup.key);
+        }
     } else if (tt::tt_metal::trace_allocation_tracking_enabled()) [[unlikely]] {
         create_and_cache_mesh_workload_with_allocation_context<mesh_device_operation_t>(
             operation_attributes,
@@ -590,7 +600,8 @@ void use_mesh_workload(
             mesh_device,
             program_cache,
             lookup.key,
-            use_workload);
+            use_workload,
+            entry);
     } else {
         create_and_cache_mesh_workload<mesh_device_operation_t>(
             operation_attributes,
@@ -599,7 +610,8 @@ void use_mesh_workload(
             mesh_device,
             program_cache,
             lookup.key,
-            use_workload);
+            use_workload,
+            entry);
     }
 }
 
@@ -871,10 +883,11 @@ void prepare(
  * Compile an operation into a CompiledProgram, without dispatching it.
  *
  * Validates the operation as `launch` does and compiles and lays out its mesh workload as its launch will
- * (tt::tt_metal::experimental::program_preparation::compile). The workload comes from the program cache as in a
- * launch: a cached one is reused, and one built here is inserted. The CompiledProgram shares the cache entry and keeps
- * it alive if the cache drops it. With the cache disabled, or during a NO_DISPATCH graph capture, the workload is built
- * and not cached. Unlike `launch`, a miss does not throw when cache misses are forbidden.
+ * (tt::tt_metal::experimental::program_preparation::compile). Gets the workload from the program cache through the
+ * same path as `launch` (use_mesh_workload): a cached workload is reused with these arguments' runtime arguments
+ * applied, and one built here is cached. The CompiledProgram shares the cache entry and keeps it alive if the cache
+ * drops it. With the cache disabled, or during a NO_DISPATCH graph capture, the workload is built and not cached.
+ * Unlike `launch`, a miss does not throw when cache misses are forbidden.
  *
  * In slow dispatch the kernel-configuration blocks are not checked against the KERNEL_CONFIG window here: `run` checks
  * them against the window, and the kernel binaries against the kernel config buffer when it runs from one. Throws for
@@ -903,33 +916,32 @@ CompiledProgram compile(
     detail::place_output_tensors<device_operation_t>(
         operation_attributes, tensor_args, input_tensors, mesh_device, tensor_return_value);
 
-    auto key =
+    // Looked up as launch does, except that a miss does not throw while cache misses are forbidden.
+    detail::ProgramCacheLookup lookup;
+    lookup.key =
         detail::compute_program_cache_key<mesh_device_operation_t>(operation_attributes, tensor_args, mesh_device);
     auto& program_cache = mesh_device->get_program_cache();
-    const bool use_cache = program_cache.is_enabled() && !detail::graph_capture_blocks_dispatch();
-    const bool hit = use_cache && program_cache.contains(key);
-    std::shared_ptr<CachedProgramFactory> cached_program_factory;
-    if (hit) {
-        detail::validate_for_cached_program<mesh_device_operation_t>(operation_attributes, tensor_args);
-        cached_program_factory = program_cache.get_shared(key);
-    } else {
-        cached_program_factory =
-            std::make_shared<CachedProgramFactory>(detail::create_mesh_workload<mesh_device_operation_t>(
-                operation_attributes, tensor_args, tensor_return_value, mesh_device));
-    }
-    CompiledProgram compiled(
-        cached_program_factory,
+    lookup.hit = program_cache.is_enabled() && program_cache.contains(lookup.key);
+
+    std::shared_ptr<CachedProgramFactory> entry;
+    detail::use_mesh_workload<mesh_device_operation_t>(
+        operation_attributes,
+        tensor_args,
+        tensor_return_value,
+        mesh_device,
+        lookup,
+        [&](tt::tt_metal::distributed::MeshWorkload& workload,
+            const typename mesh_device_operation_t::SpecSharedVariablesMap* /*spec_shared_variables*/) {
+            // No-op for a cached workload that is already compiled.
+            tt::tt_metal::experimental::program_preparation::compile(*mesh_device, workload);
+        },
+        &entry);
+    return CompiledProgram(
+        std::move(entry),
         &detail::get_cached_workload<mesh_device_operation_t>,
-        key,
+        std::move(lookup.key),
         operation_name,
         mesh_device->id());
-    // No-op for programs that are already compiled.
-    tt::tt_metal::experimental::program_preparation::compile(*mesh_device, compiled.workload());
-    // Inserted after compiling, so a compile that throws leaves the cache unchanged.
-    if (use_cache && !hit) {
-        program_cache.insert(key, std::move(cached_program_factory));
-    }
-    return compiled;
 }
 
 /**
