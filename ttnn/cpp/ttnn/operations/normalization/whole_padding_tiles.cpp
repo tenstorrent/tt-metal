@@ -112,13 +112,22 @@ Tensor mask_on_input_grid(const Tensor& mask, const Tensor& input_arg, const Ten
                 ends[i] = std::min(ends[i], static_cast<int32_t>(*extent));
             }
         }
-        const Tensor trimmed =
+        Tensor trimmed =
             std::equal(ends.begin(), ends.end(), shape.cbegin()) ? mask : ttnn::slice(mask, begins, ends, steps);
+        // Padded batches past the rebuilt input's batch extent are dropped with a view of the first pages.
+        if (const auto extent = input_extent(0, shape.rank()); shape.rank() > 2 && extent &&
+                                                               trimmed.padded_shape()[0] > *extent &&
+                                                               trimmed.logical_shape()[0] <= *extent) {
+            auto capped = trimmed.padded_shape();
+            capped[0] = *extent;
+            trimmed = trimmed.reshape(trimmed.logical_shape(), capped);
+        }
         // Softmax tilizes a row-major mask to its padded width with -inf past its logical width. A mask padded past
-        // its logical width is tilized here to the rebuilt input's width instead, with the same fill.
+        // its logical width is tilized here to the rebuilt input's width instead, with the same fill. The slice above
+        // drops the padding, so it is read from the mask as given.
         const auto& trimmed_logical = trimmed.logical_shape();
         const auto& trimmed_padded = trimmed.padded_shape();
-        if (trimmed_padded[-1] != trimmed_logical[-1] && static_cast<int32_t>(trimmed_padded[-1]) != width &&
+        if (mask.padded_shape()[-1] != shape[-1] && static_cast<int32_t>(trimmed_padded[-1]) != width &&
             static_cast<int32_t>(trimmed_logical[-1]) <= width) {
             auto target = trimmed_padded;
             target[-1] = width;

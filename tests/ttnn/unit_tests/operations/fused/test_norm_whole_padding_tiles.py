@@ -391,3 +391,42 @@ def test_norm_row_major_affine_padded_past_its_logical_width(device, norm):
         norm(_padded(device, torch_input, [1, 1, 64, 128]), weight=padded_rm(torch_gamma), bias=padded_rm(torch_beta))
     )
     assert_equal(expected, result)
+
+
+def _host_padded_row_major(device, torch_full, logical_shape):
+    host = ttnn.reshape(
+        ttnn.from_torch(torch_full, layout=ttnn.ROW_MAJOR_LAYOUT),
+        ttnn.Shape(logical_shape),
+        ttnn.Shape(list(torch_full.shape)),
+    )
+    return ttnn.to_device(host, device)
+
+
+def test_scale_mask_softmax_row_major_mask_with_a_padded_batch(device):
+    """A row-major mask whose second batch is padding only follows the input down to one batch."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 32, 96]).bfloat16()
+    torch_mask = torch.where(torch.rand([2, 1, 1, 96]) < 0.3, -1e4, 0.0).bfloat16()
+    mask = _host_padded_row_major(device, torch_mask, [1, 1, 1, 96])
+    assert list(mask.padded_shape) == [2, 1, 1, 96]
+
+    plain = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    rm = ttnn.from_torch(torch_mask[:1], layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    expected = ttnn.to_torch(ttnn.scale_mask_softmax(plain, scale=0.5, mask=rm))
+    result = ttnn.to_torch(ttnn.scale_mask_softmax(_padded(device, torch_input, [2, 1, 32, 96]), scale=0.5, mask=mask))
+    assert_equal(expected, result)
+
+
+def test_scale_mask_softmax_row_major_mask_batch_trim_and_width_padding(device):
+    """A row-major mask logical [2, 1, 1, 80] padded to [2, 1, 1, 128] loses its second batch and is padded with -inf
+    to the rebuilt input's width."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 32, 96]).bfloat16()
+    torch_mask = torch.where(torch.rand([2, 1, 1, 128]) < 0.3, -1e4, 0.0).bfloat16()
+    mask = _host_padded_row_major(device, torch_mask, [2, 1, 1, 80])
+
+    plain = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    expected_mask = _neg_inf_padded_mask(device, torch_mask[:1, :, :, :80], [1, 1, 32, 96])
+    expected = ttnn.to_torch(ttnn.scale_mask_softmax(plain, scale=0.5, mask=expected_mask))
+    result = ttnn.to_torch(ttnn.scale_mask_softmax(_padded(device, torch_input, [2, 1, 32, 128]), scale=0.5, mask=mask))
+    assert_equal(expected, result)
