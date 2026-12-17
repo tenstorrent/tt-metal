@@ -18,6 +18,9 @@
 #include "api/dataflow/endpoints.h"
 #include "api/tensor/local_tensor_accessor.h"
 #include "experimental/kernel_args.h"
+#ifdef IN0_LAST_KTILE_W
+#include "ttnn/operations/kernel_helper_functions/pad_tile.hpp"
+#endif
 
 void kernel_main() {
     // COMPILE TIME ARGS
@@ -56,6 +59,17 @@ void kernel_main() {
                 in0_shard, dfb_in0, in0_block_size_bytes, {.offset_bytes = read_offset}, {.offset_bytes = 0});
             noc.async_read_barrier();
 
+#ifdef IN0_LAST_KTILE_W
+            if (block == num_blocks - 1) {
+                // pad_last_ktile drains the stores before push_back publishes the block to compute.
+                constexpr uint32_t tile_height = get_tile_hw(dfb::in0) / tt::constants::TILE_WIDTH;
+                const uint32_t addr = dfb_in0.get_write_ptr();
+                for (uint32_t tile = IN0_BLOCK_W - 1; tile < in0_block_num_tiles; tile += IN0_BLOCK_W) {
+                    pad_last_ktile<get_dataformat(dfb::in0), IN0_LAST_KTILE_W, tile_height>(
+                        addr + tile * get_tile_size(dfb::in0));
+                }
+            }
+#endif
             dfb_in0.push_back(in0_block_num_tiles);
         }
     }
