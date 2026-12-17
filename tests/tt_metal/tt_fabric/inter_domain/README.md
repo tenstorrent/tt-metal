@@ -151,7 +151,21 @@ done
 | `CleanupAfterReceiverStall` | Forwarded sends finish while the peer routers are paused. The healthy side needs at least two chips. |
 | `BlockedWorkerKeepsItsConnection` | A direct worker exhausts its credits while the peer is paused. On one open connection it recovers all credits in drain, delivers a second request exactly once after reconnect and closes. |
 | `BlockedWorkerWithFragmentedWrites` | With the peer paused, 1,024-byte fused writes split across two 512-byte slots each. Force must unblock the worker in drain. On the same open connection, 128 whole 512-byte writes must land after reconnect and return every credit. |
-| `WorkerKeepsItsConnection` | A worker recovers all credits, stays open across a graceful reset and sends again. After a forced reset the router drops its last request and the worker closes. |
+| `WorkerKeepsItsConnection` | A worker recovers all credits, stays open across a graceful reset and sends again. A worker blocked in `NOTIFY_HOST` closes after force. With a parked peer, blocked exit and forwarding workers also close. |
+| `CallsInDrainChangeNothing` | Cleanup ignores an unknown peer before and during service. Cleanup and disconnect leave never-connected and gracefully disconnected ports unchanged. |
+| `CleanupIdle` | Idle cleanup preserves drop counts. |
+| `CleanupRefusesASubmesh` | Passing a submesh fails before any port changes. |
+| `DisconnectTimeoutNotifiesTheHost` | A missing peer marker puts the router in `NOTIFY_HOST`. A late marker cannot release it. |
+| `CleanupConfirmsWithMarkers` | Reconnect stays blocked until all markers arrive and the host records the drain. The healthy side needs at least two chips. |
+| `CleanupCountsPacketsFromTheFailedDomain` | Incoming traffic in `DRAIN` raises the receiver drop count and blocks reconnect. The failed side needs at least two chips. |
+| `ReconnectWhileThePeerStillSends` | The receiver counts old-session drops in `CONNECT` while it waits for the peer handshake. |
+| `DisconnectWaitsForTheNewSessionsPeer` | A stale marker cannot finish a new session's disconnect. |
+
+`BlockedWorkerKeepsItsConnection` uses one cable. The other chips in the healthy domain post their drain
+markers while the exit worker holds its connection open with all credits returned.
+
+Drain confirmation covers outbound traffic. Incoming writes already forwarded by the receiver can still land.
+Wait for separate evidence of completion before reusing those buffers or completion counters.
 
 ### Environment
 
@@ -229,7 +243,8 @@ Each connection in `Sanity`, `AllPairs`, `AllAtOnce`, `PeerDrops*` and the lifec
 planned transfers before dispatch. Each receiver compares the submissions with the plan and checks every payload against
 the sequence, both epochs, round, sending domain and full 64-bit endpoint IDs. The first idle flow counts for
 each local ASIC and channel apply until that mesh closes. For `TEST=RepeatedReconnect`, check sequences 1, 2 and 3 with both epochs fixed at 1.
-The launcher fails if any rank logs `no disconnect from the peer, forcing`, even if gtest passes.
+A disconnect that gets no marker from the peer does not force: `disconnect_inter_domain` throws with the router in
+`NOTIFY_HOST`, so the case fails.
 
 A run passes only if all of these hold:
 

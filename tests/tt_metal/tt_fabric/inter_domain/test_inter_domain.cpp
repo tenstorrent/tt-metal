@@ -756,6 +756,12 @@ protected:
                 dst.chip,
                 dst.mesh,
                 0,
+                0,  // no drain marker
+                0,
+                0,
+                0,
+                0,
+                0,
                 0,  // test hooks off
                 0,
                 1,
@@ -1212,6 +1218,12 @@ protected:
                 0,
                 0,
                 0,
+                0,  // no drain marker
+                0,
+                0,
+                0,
+                0,
+                0,
                 0,  // test hooks off
                 0,
                 1,
@@ -1388,6 +1400,12 @@ protected:
                         behind ? behind->chip_id : 0,
                         behind ? *behind->mesh_id : 0,
                         out_cable,
+                        0,  // no drain marker
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
                         0,  // test hooks off
                         0,
                         1,  // one destination
@@ -1955,6 +1973,12 @@ private:
             exit.chip,
             exit.mesh,
             exit.action,
+            0,  // no drain marker
+            0,
+            0,
+            0,
+            0,
+            0,
             0,  // test hooks off
             0,
             static_cast<uint32_t>(send.to.size())};
