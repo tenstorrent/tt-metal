@@ -1091,6 +1091,36 @@ def test_flash_decodes_audio_with_the_clamp_left_off_only_for_the_call_and_the_o
         flash._decode_audio(decoder, None, 1)
 
 
+def test_flash_turns_a_loud_waveform_down_to_the_level_key_and_leaves_it_bit_for_bit_with_the_key_unset(
+    monkeypatch, expect_error
+):
+    loud = torch.tensor([[[0.5, -0.5, 0.5, -0.5], [0.5, -0.5, 0.5, -0.5]]])  # mean square 0.25: -6.02 dB
+    assert pf.level_waveform(loud, None) is loud
+    assert pf.level_waveform(loud, -6.0) is loud and pf.level_waveform(loud, 0.0) is loud, "never turned up"
+    down = pf.level_waveform(loud, -18.0)
+    assert torch.allclose(10 * torch.log10(down.square().mean()), torch.tensor(-18.0), atol=1e-4)
+    assert torch.allclose(down / loud, (down / loud).flatten()[0].expand_as(down)), "one gain: the shape is kept"
+
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_decode_audio", lambda self, audio_decoder, *a, **k: loud * 3.2)
+    decoder = SimpleNamespace(pre_clamp=False)
+    flash = object.__new__(MiniMaxH3FlashPipeline)
+    monkeypatch.setattr(flash, "_prepare_audio_decoder", lambda: decoder, raising=False)
+    monkeypatch.delenv(pf.FLASH_AUDIO_LIMIT_ENV, raising=False)
+    monkeypatch.delenv(pf.FLASH_AUDIO_LEVEL_ENV, raising=False)
+    limited = pf.limit_waveform(loud * 3.2, "scale")
+    assert torch.equal(flash._decode_audio(decoder, None, 1), limited), "unset: the limit's waveform, bit for bit"
+    monkeypatch.setenv(pf.FLASH_AUDIO_LEVEL_ENV, " ")
+    assert torch.equal(flash._decode_audio(decoder, None, 1), limited), "empty counts as unset"
+    monkeypatch.setenv(pf.FLASH_AUDIO_LEVEL_ENV, "-18.3")
+    out = flash._decode_audio(decoder, None, 1)
+    assert torch.allclose(10 * torch.log10(out.square().mean()), torch.tensor(-18.3), atol=1e-4)
+    assert torch.allclose(out, limited * (out.flatten()[0] / limited.flatten()[0])), "after the limit, one gain"
+    for bad in ("3", "-61", "loud", "nan"):
+        monkeypatch.setenv(pf.FLASH_AUDIO_LEVEL_ENV, bad)
+        with expect_error(ValueError, pf.FLASH_AUDIO_LEVEL_ENV):
+            flash._decode_audio(decoder, None, 1)
+
+
 def test_flash_warms_and_captures_the_audio_decode_with_the_clamp_left_off_like_the_serving_call(monkeypatch):
     seen = []
     decoder = SimpleNamespace(pre_clamp=False)
