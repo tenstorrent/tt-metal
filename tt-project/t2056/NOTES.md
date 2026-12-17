@@ -1,5 +1,39 @@
 # Task 2056 notes (decode tile overlap 32 on Flash voice + picture, LightX2V h3-fast, HyperFlow)
 
+## State 2026-12-17 01:13 PST (run 8344, hand-off `waiting`; read this first)
+Done in this run after the section below:
+- Flash (a) CPU rescore done (yyz2-d26u08): subject 0.91290 (bar 0.90960), background 0.94084 (bar 0.94015), motion
+  smoothness 0.99466 (bar 0.99451): all hold. With (b) and (c): go ahead under rule 3135, line 4 stays a MISS in every
+  table. ROWS note for Flash sent 01:09 PST.
+- Flash 10-at-once: `job2056-b10.sh`, `chain2056-b10.sh` (copies of the pair kit; out/flash-b10, state flash-b10.state,
+  done file chain-flash-b10.done), detached as `flashb10` 01:09 PST. Its first submits were refused by the lint while
+  another owner's job waited on blx04 (the log's `submit refused (try N)` lines). Rows: out/flash-b10/rows.jsonl,
+  `batch` row per arm (dev_per_clip_s, ready_per_clip_s). If the chain ended without a job: start it again when
+  blx04 has no other owner's job waiting (same detach line, another name).
+- lx pair (lane job of send lx-2, complete 01:07:32 PST, chain rc 0): decode 1.399 s at 64, 1.193 s at 32 (0.206 s);
+  clip 11.145 against 10.946 s (0.199 s); 4 forwards, per forward 2.294 / 2.298 s. Readers, judge and device VBench
+  run detached as `afterlx` (`after2056.sh lx`: read/lx/judge.txt, then judge-vb.txt).
+- hf: every line but 8 holds; `vbhf` (device VBench) still out at 01:10 PST.
+Exact next steps:
+1. hf: when vbhf.rc is 0: `cat read/hf/vb/*.log > read/hf/vb.all` (under /home/smarton/fasth3/data/t2056),
+   `fasth3-cpu python_env/bin/python tt-project/t2056/judge2056.py hf --vbench .../vb.all | grep -E '^\| *8 \||VERDICT'`;
+   a line within 0.002 of its bar: CPU rescore (`FASTH3_SCORE_BEAN_HOST=yyz2-d26u08 fasth3-score --bean --list`, list
+   like read/flash/vbcpu.list). ROWS note for hf. On a pass: `ttp detach lane2056c --step none --idle-ok "waits on the
+   yyz2-c21u08 broker" -- bash tt-project/t2056/chain2056-box.sh hf-b10` (about 502 s of 540: tight; exit 7 = cut,
+   the chain sends again).
+2. lx: read read/lx/judge.txt and judge-vb.txt (afterlx.log has the verdict lines); looks: private/t2056/lx/seam-s*-*.png
+   (line 3) and worst-s*.png (line 10); hair pairs (hair2056.py) only if line 4 misses; ROWS note; on a pass
+   `chain2056-box.sh lx-b10` (after hf-b10, one lane job at a time).
+3. Flash b10 rows when flashb10.rc exists (check the job: exit 0, both arms' `batch` rows, 0 cache misses).
+4. HANDOVER.md in tt-project/t2056 (not sent): per passing model the key `H3_VAE_TILE_OVERLAP=32` per worker type,
+   lowest ltx-rt commit 86f0e94e2667 (+ a40c38868afc, db64696263a9, a55b182e028f, 91179de6a19a), `git merge-base
+   --is-ancestor 86f0e94e2667 <commit of the tree serving runs>` (still to read), serving pins nothing off for these
+   workers (h3.py:273 EROS_V1_VAE_ENV only for ErosMax V1; hotswap.py:437,520-530 sets, worker.py:8072-8090 unsets on
+   a switch), warm one decode at 32 (first decode: Flash 2.5 s against 1.2 s, hf 1.33 against 1.20 s). Flash: the
+   line-4 miss and its numbers in the first lines.
+5. PASSLINE.md "After the clips": add lx and hf outcomes with their times. Box-hours rows for the lane jobs and
+   blx04 jobs. Machine ledger entry #11409 (lane folder) stays open while the lane folder is needed.
+
 ## State 2026-12-17 01:09 PST (run 8344, after its 7th compaction)
 - hf pair (lane job 435, 275 s): judge says pass-so-far, no deciding miss. Lines 1, 2 hold (own luma x srv: columns
   1.007 / 1.009 / 1.021, rows 1.010 / 1.009 / 1.003; d widest step columns 1.224 / 1.339 / 1.481, rows 1.633 / 1.730 /

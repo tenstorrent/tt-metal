@@ -95,3 +95,13 @@ The coordinator's three conditions for going ahead under the rule of message id 
   like 64. Line 10 (worst-s<seed>.png, the frame of lowest PSNR per seed, 41.22 / 41.67 / 41.57 dB): no visible
   difference at full frame. Holds.
 - (a) VBench on the device backend: sent 00:47 PST (detached `vbflash`), not read yet.
+
+### 01:12 PST 12-17: Flash line 8 on CPU, and the first HyperFlow and LightX2V reads (lines above unchanged)
+- Flash line 8, CPU scorer (yyz2-d26u08; the device read had background consistency and motion smoothness within
+  0.002 of their bars): subject consistency mean 0.91387 at 64, 0.91290 at 32, bar 0.90960; background consistency
+  0.94328, 0.94084, bar 0.94015; motion smoothness 0.99469, 0.99466, bar 0.99451. All hold. Flash's verdict stays
+  `miss (4)`; the three checks of the 00:38 PST update hold, so the 10-at-once job is sent and the hand-over file
+  will name the miss first.
+- HyperFlow (lane job 435): lines 1-7, 9 and 10 hold (line 3: nine seam pictures, no visible seam; line 10: the three
+  lowest-PSNR frames side by side, no visible difference); line 8 waits on its VBench rows.
+- LightX2V (lane send lx-2): seconds read (decode 1.399 s at 64, 1.193 s at 32); lines not judged yet.
