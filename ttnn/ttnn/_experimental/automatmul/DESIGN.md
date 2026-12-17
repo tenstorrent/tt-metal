@@ -7869,14 +7869,16 @@ program config keeps NWT-3's `bl1` and R1's `sparse`; `Planner::cand_kw` takes H
 | sparsity | ROW_MAJOR, one page of E 16-bit entries per outer batch (any non-zero pattern active, -0.0 too); volume = batch_length; in indexed mode checked, not read | the same checks; bf16 or uint16 entries; any memory config (read by page id through its TensorAccessor) |
 | nnz | optional; must equal the mask's count (else tt hangs, #45943); `nnz` + an optional output [1, nnz, M, N] = the compact output (no zero fill) | optional, priced exactly when given (None: priced at every item, an upper bound); a wrong nnz cannot hang (the item count comes from the mask); compact output native (item of rank r at slot r) |
 | expanded output's inactive slots | zeros: a separate `ttnn.fill` / `zeros_like` op before the matmul | zeros written by the same program (the in1 reader-writer's zero tiles, inside its waits) |
-| a | TILE (any tile height dividing), any float dtype, any memory config (TensorAccessor) | TILE 32x32, bf16 / bf8 / bf4 / fp32, interleaved or sharded (AMM_IN0_ACC). Tiles other than 32x32: refused (fallback) |
-| b | TILE, any float dtype, [.., E, K, N] (B's batch dims), any memory config (TensorAccessor) | [1, E, K, N] read in place: DRAM interleaved, DRAM HEIGHT_SHARDED by expert, L1 interleaved; bf16 / bf8 / bf4 / fp32. L1-sharded by expert (wrap's NWT-3 refusal), transposed tiles: refused (fallback) |
-| output | memory_config (default DRAM interleaved), dtype (default a's), output_tile {a's tile h, 32} | DRAM interleaved (posted + fence), L1 interleaved or L1 sharded (accessor). DRAM-sharded output: refused (fallback: the posted fence needs the interleaved bank map) |
+| a | TILE (any tile height dividing), any float dtype, any memory config (TensorAccessor) | TILE th x 32 (th 1 / 2 / 4 / 8 / 16 / 32; SPM2), bf16 / bf8 / bf4 / fp32, interleaved or sharded (AMM_IN0_ACC) |
+| b | TILE, any float dtype, [.., E, K, N] (B's batch dims), any memory config (TensorAccessor) | [1, E, K, N] read in place: DRAM interleaved, DRAM HEIGHT_SHARDED by expert, L1 interleaved or sharded in any layout (SPM2); natural or transposed 32x32 tiles (SPM2); bf16 / bf8 / bf4 / fp32 |
+| output | memory_config (default DRAM interleaved), dtype (default a's), output_tile {a's tile h, 32} | th x 32 tiles; DRAM interleaved or sharded (posted + fence; SPM2: a sharded page's bank from the accessor), L1 interleaved or sharded (accessor) |
 | program_config | required, MultiCast1D mcast_in0 (validated) | a tuning field: planned on the whole grid / the sub-device's rectangle (coordinator 2026-12-17, below) |
 | compute_kernel_config | fidelity (default with a program config: LoFi; fp32 a and b: HiFi4), fp32 acc, packer l1 acc | fidelity honoured (same default); fp32 Dst always (accuracy, as or more accurate); packer / approx ignored |
 | sub_device_id | the program on the sub-device's cores | planned and run on its worker rectangle (NAT-4's sub_view) |
 | indexed per-group bias | TILE bf16 interleaved [E, 32, N], tile row ids[j] added row-broadcast (FUSE_BIAS / BIAS_PER_GROUP) | native: the in1 reader-writer reads tile row ids[j] per item (two rows deep, NoC0), mm2d_compute's bias pass (AMM_BIAS) popped per phase (AMM_BIAS_PH); priced (each item's row read + bias_sub_cycles per subblock) |
-| core_grid, global_cb, prefetcher_pipes | accepted | refused (ValueError); `fallback=True` runs ttnn.sparse_matmul. No model call on main passes any of them (survey) |
+| core_grid | refused together with the program config sparse_matmul requires (matmul_device_operation.cpp "Cannot use both user core grid/coordinates and a program config") | refused (user decision, 2026-12-17) |
+| global_cb, prefetcher_pipes | accepted | refused (ValueError) until agent GCB's prefetcher support (all of automatmul); `fallback=True` runs ttnn.sparse_matmul. Model calls: Quasar gpt-oss only |
+| indexed bias with tiles below 32 rows | accepted | refused (ValueError; mm2d_compute's bias pass adds a 32-row bias tile row). No model call |
 
 *Model call sites (origin/main 2e81da46e58, survey):* gpt-oss (decode gate / up b-sparse M 1, down a-sparse; prefill
 grouped [1, G, 32, H] and down M <= 1024, bf4), Quasar gpt-oss (prefetcher_pipes: fallback), qwen36 (BH P150x4: gate|up
@@ -7921,6 +7923,25 @@ cores. SPM keeps the upper bound as the reported price but picks by minimax regr
 candidate is priced at A_lo = one per mask row, at sqrt(A_lo T) and at T, and the candidate whose largest ratio to the
 best price at that count is smallest wins (a decision rule for runtime data, no constant; nnz given: its own price).
 830 regular picks unchanged (bit-identical prices).
+
+*SPM2 (2026-12-17): the refusals tt-metal accepts, closed.* (1) **Tiny activation tiles** (th 1 .. 16, any float dtype):
+the in0 CB, the output CB, the partials CB (th x 32 x 4 B) and the zero tile carry TileDescriptor(th, 32), as BANDS' tiny
+plans; the compute runs matmul_block (the mm_fast.h row loop takes 32-row tiles only, hw::fast_mm_defines); the output in
+th x 32 tiles as tt-metal's sparse factory (output tile {a's tile height, 32}). Block-float th-row tiles are not 64 B
+multiples (bf8 16 x 32 = 544 B): their pages sit at the 64 B-aligned size in DRAM and in the CB slots (tt-metal's
+aligned tile size), so the in0 sender and the writer move whole aligned pages (AMM_IN0_TB / AMM_OUT_TB). Price: th-row
+pages (atb / ocb aligned), th x 32 x 4 B partials and hw::mm_pair_cycles at th (the unpack-bound 16.5 + 0.6 per pair below
+32 rows). (2) **Transposed-tile experts** (transpose_tile=True): AMM_IN1_TR (matmul_block transposes each in1 tile, as
+the batched mode's NWT R2), priced by kw.mmb as before. (3) **L1-sharded experts** in any layout: wrap_weight(sparse=True)
+skips matmul's NWT-3 refusal (that refusal is about the in-place P V program; sparse reads tile by tile through the
+accessor, as tt-metal's in1 reader); price: the busiest shard core serves min(A, experts per shard) x its tiles of each
+(min(Kt, shr) x min(Nt, shc); experts per shard shr / Kt for whole-expert rows, else ceil((shr - 1) / Kt) + 1), as the
+DRAM banks' per-expert bound. (4) **DRAM-sharded output**: posted writes + the fence, each page's bank from the accessor's
+page map (AMM_OUT_DSH: get_bank_and_offset, the bank id packed in its coordinate table; the same bank-id door as
+get_noc_addr); price: every slot is written each call (zeros included), so the busiest bank's share follows the layout
+(sparse_matmul.cpp sp_out_bank_share: the busiest bank's shards, round robin, over the pages; 1 / 8 interleaved).
+Audit (krn_audit, 13 new cases: th 1 / 4 / 8 / 16 incl. bf8 tiny, transposed tiles, L1 width / block-sharded experts,
+DRAM-sharded output on QB2 / Galaxy geometry) clean fabric off and FABRIC_BIT=1; regular picks unchanged.
 
 *Tests* (`test_automatmul_sparse.py`): b-sparse every mask (top-k, all-zero, all-active, one, -0.0) with and without
 nnz; decode bf16 / bf8 / bf4 weights, DRAM / L1 output; a-sparse [1, 8] / [2, 8] batches; a and b sparse; indexed (b, b

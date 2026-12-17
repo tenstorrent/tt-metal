@@ -467,7 +467,7 @@ The conversion ops alone (traced, us):
 | configuration | why |
 |---|---|
 | a batched second operand in L1 sharded by batch (attention P·V's V) | 1.36x tt-metal's reuse program on P V (exabox 286156): refused until it is at or below tt (NWT-3, DESIGN §2.43). L1 interleaved batched operands and every runtime DRAM operand are native |
-| sparse_matmul with core_grid, global_cb / prefetcher_pipes, non-32x32 input tiles, a transposed-tile or L1-sharded expert weight, a DRAM-sharded output | not native yet (ValueError; `fallback=True` runs ttnn.sparse_matmul). No model call site on main passes any of them (SPM survey, DESIGN §2.43 R1). Every other sparse_matmul call is native: `amm.sparse_matmul` (SPM) |
+| sparse_matmul with core_grid, global_cb / prefetcher_pipes, or the indexed bias with input tiles below 32 rows | ValueError (`fallback=True` runs ttnn.sparse_matmul). core_grid: tt-metal refuses it with the required program config; prefetcher: agent GCB. Every other sparse_matmul call is native, incl. tiny input tiles, transposed-tile / L1-sharded experts and DRAM-sharded outputs (SPM2, DESIGN §2.43 R1) |
 | core_grid | automatmul plans its own grid (USE); a rectangular sub_device_id or ttnn.matmul |
 | global_cb | the prefetcher's ring is another program shape; tt-metal refuses a worker-sender global CB on BH (sub_device_id is native since NAT-4) |
 | a plain ttnn weight not readable in place (L1 HEIGHT_SHARDED, row-major, height-sharded / ND in DRAM, another tile) | no hidden weight copy (DESIGN §2.2 / §2.22): `prepare_weight(device, w)` converts it once, the message says so; an L1 HEIGHT_SHARDED weight is refused by tt-metal too (and its tile read gave wrong data) |

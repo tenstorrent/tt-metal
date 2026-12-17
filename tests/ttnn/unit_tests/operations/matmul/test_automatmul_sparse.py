@@ -214,7 +214,9 @@ def test_sparse_indexed(device, variant):
     if variant == "ab":
         run_case(device, (1, 3, 32, 256), 8, 256, 512, mask_shape=(1, 1, 1, 8), kind=None, ids=ids, a_sparse=True)
     elif variant == "b_batched":
-        run_case(device, (1, 2, 32, 256), 8, 256, 512, mask_shape=(1, 2, 1, 8), kind=None, ids=ids)
+        # (no ttnn.sparse_matmul reference: with indices and a's outer batches > 1 its in0 sender multicasts batchA x k
+        # blocks while its compute loops num_active = k batches, so it hangs: exabox 289366, 2026-12-17; torch only)
+        run_case(device, (1, 2, 32, 256), 8, 256, 512, mask_shape=(1, 2, 1, 8), kind=None, ids=ids, check_tt=False)
     else:
         run_case(device, (1, 1, 32, 256), 8, 256, 512, mask_shape=(1, 1, 1, 8), kind=None, ids=ids)
 
@@ -336,7 +338,10 @@ def test_sparse_tiny_tiles(device, th, mode):
 @pytest.mark.parametrize("idt,odt", [("bf8", None), ("bf16", "bf8"), ("fp32", "fp32"), ("bf16", "bf4")])
 def test_sparse_tiny_tile_dtypes(device, idt, odt):
     """SPM2: 16 x 32 tiles in block-float / fp32 (64 B-aligned pages: bf8 16 x 32 = 544 B in a 576 B slot)"""
-    run_case(device, (1, 2, 16, 256), 8, 256, 256, mask_shape=(1, 2, 1, 8), k=3, idt=idt, odt=odt, th=16)
+    # (ttnn.sparse_matmul fails a bf4 16 x 32 output in its zero fill's host copy, "Host tensor has different page
+    # config": compared where it runs)
+    run_case(device, (1, 2, 16, 256), 8, 256, 256, mask_shape=(1, 2, 1, 8), k=3, idt=idt, odt=odt, th=16,
+             check_tt="if_accepted")
 
 
 def test_sparse_tiny_tile_compact(device):

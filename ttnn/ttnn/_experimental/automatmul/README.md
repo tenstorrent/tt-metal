@@ -77,7 +77,7 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
 | call | error | instead |
 |---|---|---|
 | a batched second operand L1-sharded by batch (attention P·V's V, HEIGHT / BLOCK_SHARDED) | ValueError: `a batched second operand L1-sharded by batch ([..., B, K, N], e.g. attention's V HEIGHT_SHARDED) is refused for now (NWT-3, DESIGN 2.43: 1.36x tt-metal's reuse program on P V, exabox 286156); keep it L1 interleaved or in DRAM, or use ttnn.matmul` | L1 interleaved or DRAM; refused until it is at or below tt-metal (DESIGN §2.43 NWT-3) |
-| `amm.sparse_matmul` with `core_grid`, `global_cb` / `prefetcher_pipes`, input tiles other than 32x32, a transposed-tile or L1-sharded expert weight, or a DRAM-sharded output | ValueError naming it (`fallback=True` runs `ttnn.sparse_matmul`) | `fallback=True`, or ttnn.sparse_matmul |
+| `amm.sparse_matmul` with `core_grid` (ttnn.sparse_matmul refuses it with the program config it requires), `global_cb` / `prefetcher_pipes`, or the indexed bias with input tiles below 32 rows | ValueError naming it (`fallback=True` runs `ttnn.sparse_matmul`) | `fallback=True`, or ttnn.sparse_matmul |
 | `core_grid` | ValueError: `automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. ...` | a rectangular `sub_device_id`, or ttnn.matmul |
 | `program_config` with `compute_with_storage_grid_size` smaller than the device's worker grid (tt_transformers' 8 x 8 on 11 x 10) | ValueError: `automatmul: program_config.compute_with_storage_grid_size (x, y) is smaller than the device's X x Y worker grid: ...` (not checked with a `sub_device_id`) | drop the config, give it the whole grid, or pass a `sub_device_id` |
 | `global_cb`; a non-empty `prefetcher_pipes` | ValueError: `automatmul: global_cb (the DRAM prefetcher's global circular buffer) is not supported; ...` / `automatmul: prefetcher_pipes (the DRAM prefetcher) is not supported; ...` | drop the prefetcher for this call |
@@ -198,7 +198,9 @@ o_partial = amm.matmul(attn, w_o)                              # then all-reduce
 * **sparse_matmul (MoE experts).** `amm.sparse_matmul(a, experts, sparsity=..., program_config=..., nnz=...,
   is_input_a_sparse=..., is_input_b_sparse=..., indices=..., ...)` takes `ttnn.sparse_matmul`'s arguments: b-sparse,
   a-sparse, both, indexed; the expanded output (inactive slots zero, written by the same program: no separate fill
-  op), the indexed output and the compact `[1, nnz, M, N]` output; the experts `[1, E, K, N]` read in place. Unlike
+  op), the indexed output and the compact `[1, nnz, M, N]` output; the experts `[1, E, K, N]` read in place (DRAM
+  interleaved / height-sharded, L1 interleaved or sharded, natural or transposed 32x32 tiles); activations in any
+  th x 32 tiles (th 1 .. 32, the output in the same tiles); outputs in DRAM or L1, interleaved or sharded. Unlike
   ttnn.sparse_matmul, a wrong `nnz` cannot hang (the item count comes from the mask on device). The required
   `program_config` is a tuning field here: its grid (models pass 3 x 4 .. 11 x 8) is overridden, planned on the whole
   grid or on a `sub_device_id`'s rectangle, and logged once per grid. The indexed mode's per-group `bias` is fused.
