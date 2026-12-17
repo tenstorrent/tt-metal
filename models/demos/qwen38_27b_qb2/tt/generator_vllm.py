@@ -77,6 +77,7 @@ class Qwen38ForCausalLM:
         self.device_grammar_enabled = False
         self._pending_deferred_decode = None
         self._deferred_sampling_failed = False
+        self._grammar_sampler_warmed = False
 
     # vLLM inspects this protocol before selecting the TT loader. Execution is
     # through the TT plugin's prefill/decode APIs, never the GPU forward API.
@@ -428,9 +429,13 @@ class Qwen38ForCausalLM:
             self.device_grammar_enabled = True
         return self.device_grammar_enabled
 
-    def warmup_model_decode(self, **kwargs):
+    def warmup_model_decode(self, *, can_sample_device_grammar=False, **kwargs):
         # Warmup/capture restores request state; first decode uses that same path.
-        pass
+        # The masked sampler is compiled here so the first capture does not pay for it.
+        if can_sample_device_grammar and self.device_grammar_enabled and not self._grammar_sampler_warmed:
+            self.generator.warm_grammar_sampler()
+            self._grammar_sampler_warmed = True
+            self._decode_bound = False
 
     def teardown(self):
         self.close()
