@@ -912,8 +912,8 @@ def test_sampler_is_euler_unless_the_switch_or_a_listed_job_says_lcm(monkeypatch
 
 def test_the_lcm_step_runs_on_the_device_by_default_only_for_the_listed_erosmax_job(expect_error):
     """Unset, only ErosMax's 10 s 3 + 2 and 8 + 3 LCM first+last-frame jobs, its 10 s 8 + 3 start-frame and text-only
-    jobs, its 5 s 8 + 3 start-frame and text-only jobs and its 10 s 4 + 3 first+last-frame job, its 6 s 8 + 3
-    start-frame job and its 15 s 8 + 3 first+last-frame job, from 2/3 size steps, run on the device. `=0` turns it off
+    jobs, its 5 s 8 + 3 start-frame and text-only jobs, its 6 s 8 + 3 start-frame job and its 15 s 8 + 3
+    first+last-frame job, from 2/3 size steps, run on the device. `=0` turns it off
     there too, `=1` on for any job; any other value raises."""
     env = {policy.SAMPLER_ENV: "lcm", policy.LOWRES_SCALE_ENV: "2/3", policy.LOWRES_UPSCALE_ENV: "learned"}
     five, ten, six, fifteen, four, eight = (
@@ -927,7 +927,6 @@ def test_the_lcm_step_runs_on_the_device_by_default_only_for_the_listed_erosmax_
         (ten, (), (8, 8, 3)),
         (five, ("first",), (8, 8, 3)),
         (five, (), (8, 8, 3)),
-        (ten, both, (4, 4, 3)),
         (six, ("first",), (8, 8, 3)),
         (fifteen, both, (8, 8, 3)),
     ):
@@ -937,12 +936,13 @@ def test_the_lcm_step_runs_on_the_device_by_default_only_for_the_listed_erosmax_
     with expect_error(ValueError, "MINIMAX_H3_LCM_DEVICE_STEP is '0' or '1'"):
         policy.lcm_device_step({**env, policy.LCM_DEVICE_STEP_ENV: "true"}, eros, both, (3, 3, 2), size, ten)
     # A reference request names no weights. Mystic, the Euler step, other recipes, 6 s first+last and a start frame alone
-    # were not judged.
+    # were not judged; the picker's 10 s 4 + 3 first+last job missed the flicker line and is off.
     for other_env, *other in (
         (env, None, both, (3, 3, 2), size, ten),
         (env, policy.EROS_MAX_V1_TURBO_MYSTIC, both, (3, 3, 2), size, ten),
         ({**env, policy.SAMPLER_ENV: "euler"}, eros, both, (3, 3, 2), size, ten),
         (env, eros, both, (4, 4, 3), size, five),
+        (env, eros, both, (4, 4, 3), size, ten),
         (env, eros, both, (8, 8, 3), size, six),
         (env, eros, ("first",), (3, 3, 2), size, ten),
         (env, eros, (), (3, 3, 2), size, ten),
