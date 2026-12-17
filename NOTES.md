@@ -112,3 +112,25 @@ Inputs: ex4 picture /home/smarton/fasth3/data/t1444/frames/ex4-first.png, prompt
 - By the rule arm B misses both scenes at the first stage. Not yet known: which setting (C and C2 unread), whether arm A
   repeats bit for bit between jobs (compare the `sha` of j2/A's rows with j1/A's), the look, VBench, picture and sound lines.
 - The reader ran on real clips without an error up to the first table (pairs 6 of 6, flicker 30 s, background 13-21 s a clip).
+
+## Result (run 8213, 12-17): every arm misses, nothing lands
+- Arm A repeats bit for bit between job 334 and job 344 (ex4 s42, ex4 s43, home s42: picture and audio sha equal).
+- Verdicts by RULE.md (tables `/home/smarton/fasth3/data/t2019/read/TABLE-{B,C,C2}.txt`): B, C and C2 each MISS on
+  ex4 and on home. First stage: C and C2 hold flicker and background, B misses both (LoFi attention: B against C2).
+  - C2: ex4 detail f24 s42 -3.5, s43 -4.5 (1.6, 2.0 x bar 2.2), hair share f24 1.4, 2.0 x; home detail f8 on 3 seeds
+    (-1.6 -1.6 -1.8), hair f8 1.3-2.0 x; home imaging_quality 0.7124 against bar 0.7145 (A 0.7171).
+  - C: ex4 luma f0 on 3 seeds (+0.11 +0.17 +0.13, bar 0.10), detail f24 on 3 seeds (-3.6 -2.6 -2.6); home hair f8 on
+    3 seeds (1.1-2.1 x), imaging_quality 0.7116.
+  - B: ex4 flicker s43 2.10 x bar, home background s42 1.291 (limit 1.25), detail f0 4.5-6.3 x bar, detail f24
+    2.7-3.0 x, home loudness -1.18 -1.22 LU, imaging_quality 0.7113.
+- Seconds: job 334 A 2.2775 s a forward, B 1.8152: 0.462 x 8 = 3.70 s a clip (clip rows 21.00 with one slow-encoder
+  clip, 20.05 without it, against 16.43). Job 344: A 2.2754 / 20.352 s, C 2.2269 / 19.741 s (0.39 s by forwards),
+  C2 2.1818 / 19.338 s (0.75 s by forwards). Host load 4-13: not clean rows.
+- Fix in the kit: `judge2019.py` read the score logs' `VB {json}` first line as a CSV header, so VBench stayed
+  "pending"; one line changed (`"{" not in head`).
+- Look: stills only (sheets f0/8/24/120 of all seeds, eight 2x crops, one worst frame): no seam or artifact; fine
+  texture softer than A at 2x on B and C, a little on C2. No clip played, no sound heard: `speech` stays pending in
+  the tables; the measured sound lines are there. `read/look-<arm>.tsv` written.
+- Not run: CPU rescoring of the ex4 VBench lines within 0.002 of their bars (no verdict depends on it).
+- No code change, no default, no job for the other served cells, no further arm (update of 15:52 PST).
+- ROWS and VERDICT notes posted; o1092 progress recorded; box hours booked (jobs 334, 344, 350, 355); ledger #11230.

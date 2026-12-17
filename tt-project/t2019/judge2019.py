@@ -120,7 +120,7 @@ def vb_records(path):
     except ValueError:
         pass
     head = text.splitlines()[0] if text.strip() else ""
-    if any(d in head for d in DIMS) and not head.lstrip().startswith("{"):
+    if any(d in head for d in DIMS) and "{" not in head:
         return [dict(r) for r in csv.DictReader(text.splitlines(), delimiter="\t" if "\t" in head else ",")]
     out = []
     for l in text.splitlines():
