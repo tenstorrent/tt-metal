@@ -1,6 +1,6 @@
 # Task 2069: C2S on HyperFlow-Flash (first + last with a voice)
 
-State at 11:13 PST 12-17 (run 8431, after 3 compactions): design done, no code yet.
+State at 11:18 PST 12-17 (run 8431, after 4 compactions): design done, packet CPU check passed, no code yet.
 
 ## Scene (coordinator update 10:58 PST)
 Hedgehog first + last + voice packet of task 1870: `/home/smarton/fasth3/data/flash-fl-voice-packet/`
@@ -12,14 +12,28 @@ Control is rendered fresh in the same job (old v6-s42.mp4 predates the voice pac
 ## Design, step 1 (coarse)
 - Key `MINIMAX_H3_FLASH_C2S` = off | coarse | full (unset = off = path untouched; other values raise).
 - `pipelines/minimax_h3/c2s_minimax_h3.py`: `c2s_mode`, `coarse_sigmas(s, r) = s / (r - (r - 1) s)`,
-  `c2s_restore_rows` = `s*noise + (r-(r-1)s) * U(low - t*P(noise))`, `t = s/(r-(r-1)s)`; P = `lowres_noise_rows`;
-  U = zero-pad of the low spectrum with P's Nyquist multipliers so P(U(g)) = g.
-- Base hooks (defaults unchanged): `_lowres_keyed()` (ref2va gate L3268), `_lowres_window(scheduler, steps)`,
-  `_lowres_handoff(...)` in `_denoise_lowres`.
+  `fourier_resize` (torch port of the packet's separable real Fourier `resize_basis`; differs from the tree's
+  `lowres_noise_rows` at one corner Nyquist bin, so C2S uses its own for start noise and restore),
+  `c2s_noise_rows`, `c2s_restore_rows` = `s*noise + gain*R_up(low - t*R_down(noise))`, `t = s/(r-(r-1)s)`,
+  `gain = r/(1+(r-1)t)`.
+- Base hooks (defaults unchanged): `_lowres_keyed()` (ref2va gate L3268), `_lowres_noise(video_rows, video_shape)`,
+  `_lowres_window(scheduler, steps)`, `_lowres_handoff(...)` in `_denoise_lowres` (L4951, L4955, handoff call).
 - Flash overrides: `_lowres_stage` -> (2, h*2/3, w*2/3) on a 6-forward request with references; window with
   coarse sigmas (t, r and Euler interval mapped; packet: 1 -> .9742075862 -> .8772046080; restore at .9146425724);
   audio window unchanged; full anchor blocks come back untouched.
 - Job env of task 2064 exports MINIMAX_H3_LOWRES_STEPS=0: C2S must not read that key.
+
+## Coordinator update 11:11 PST (acked)
+- ltx-rt-mac's packet `/home/smarton/work/ltx-rt-mac/t543/run2917/c2s-inputs` (read only) is the reference for the
+  transition and schedule; four hashes checked, match. Copy: `/home/smarton/fasth3/data/t2069/packet-copy` (read-only).
+- CPU check before the first device job: DONE 11:13 PST, passed. Record `/home/smarton/fasth3/data/t2069/packet-check/result.txt`
+  (interpreter python_env 3.10.19, numpy 1.26.4, scipy 1.15.3; package list sha256 caebe903ed18...; command and cwd inside).
+- Thread notes to ltx-rt-mac: `ttp note --reply d78e3f3d5f85a3c6 "..."` (fallback `--reply 342856cd46f8b8bb`), first line
+  names thread 342856cd46f8b8bb: (a) acceptance now [SENT? see below], (b) with FIRST, (c) with ROWS, (d) on a blocker.
+- 'No duplicate render': the control of the coarse job is reused for the full pair if inputs, noise, settings are equal.
+- Obligation o1132: `ttp obligation progress o1132 "<evidence>"` every 2 h; milestone coarse-pair due 14:00 PST:
+  `ttp obligation receipt o1132 "<evidence>" --milestone coarse-pair` after the FIRST note and thread note.
+- Message 7176 vs packet: 'both video endpoints' = both sigma endpoints (t, r) AND both picture anchors: do both.
 
 ## Step 2 (late local attention)
 Authors' Flash file (`hyperflow_h3_flash_transformer.py`) has no C2S/local attention: follow the method text.
