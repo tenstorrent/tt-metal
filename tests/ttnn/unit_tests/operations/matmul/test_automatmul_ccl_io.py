@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""GCL2 (DESIGN.md 2.50): the fused collectives' I/O as tt-metal's fused ops take it, on QB2's (1, 4) ring (FABRIC_1D)
+"""GCL2 (DESIGN.md 2.52): the fused collectives' I/O as tt-metal's fused ops take it, on QB2's (1, 4) ring (FABRIC_1D)
 and a Galaxy's 8 x 4 mesh (either axis; FABRIC_1D_RING rings, FABRIC_1D lines):
 
 - ttnn weights read in place (natural K order; no torch-side preparation): bf16 / bf8_b / bf4_b / fp32, DRAM
@@ -193,7 +193,7 @@ def test_ag_x_dtype(mesh_device, device_params, axis, path, xdt, w):
     else:
         wt = amm().prepare_ag_weight(mesh_device, Ws, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2", cluster_axis=axis)
         Wr = {r: Ws[r] for r in range(n)}
-    # GCL3 (DESIGN.md 2.51): a float32 x is gathered by automatmul's gather in 1-tile packets, fused or split, with
+    # GCL3 (DESIGN.md 2.54): a float32 x is gathered by automatmul's gather in 1-tile packets, fused or split, with
     # either weight kind
     with forced(AG_PATH=path):
         y = amm().all_gather_matmul(x, wt, cluster_axis=axis, dtype=ttnn.bfloat16)

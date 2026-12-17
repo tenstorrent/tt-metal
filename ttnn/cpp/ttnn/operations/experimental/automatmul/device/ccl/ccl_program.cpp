@@ -497,7 +497,7 @@ void check_m_chunks(const std::vector<cost2d::Chunk>& chunks, uint32_t Nbt, uint
 AgPlan plan_fused_ag(
     const WeightLayout& w, const cost::CostEpi& epi, uint32_t kbw, uint32_t S, const RingGeo& ring,
     const cost::Geometry& geo, bool out_l1, uint32_t ilv) {
-    // GCL3 (DESIGN.md 2.51): the plan price_ag prices the fused path with (the matmul-cheapest 2D plan or the one-chunk
+    // GCL3 (DESIGN.md 2.54): the plan price_ag prices the fused path with (the matmul-cheapest 2D plan or the one-chunk
     // plan, the cheaper fused price); its split part is not needed here
     const auto pr = price_ag(
         w, epi, w.Kt / ring.n, kbw, ilv, S, [](uint32_t) -> cost::PlanC { throw std::runtime_error("fused plan only"); },
@@ -667,7 +667,7 @@ std::vector<CclLaunch> build_fused_ag(
     const uint32_t L = env.ring.L;
     std::vector<CclLaunch> out;
     TT_FATAL(!io.nat || ilv == 2, "automatmul CCL: the natural G layout runs the full interleave");
-    // GCL2 (DESIGN.md 2.50): a natural-K weight (read in place): the in0 sender maps this die's ring K order onto the
+    // GCL2 (DESIGN.md 2.52): a natural-K weight (read in place): the in0 sender maps this die's ring K order onto the
     // natural G (XAG_NAT, XAG_ORD), the in1 senders read the natural weight rows of each ring-order K block (AMM_KMAP)
     auto nat_defines = [&](KernelDescriptor& in0, Kernels& ks, uint32_t r) {
         const auto ord = ring_order(env.ring, r);

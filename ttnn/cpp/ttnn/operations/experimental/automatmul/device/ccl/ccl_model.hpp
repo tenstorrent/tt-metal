@@ -49,7 +49,7 @@ inline constexpr double T_WIRE_US = 4160.0 / 52.0e3;
 // X9: FusedAG's workers (gather mode) priced with the gather's own loops
 inline constexpr double XAG_SND_US = 0.161, XAG_RD_US = 0.21;
 inline constexpr std::array<double, 2> XAG_RET_US{0.0, 0.0};
-// GCL3 (DESIGN.md 2.51): 4-tile gather packets (xag_common.h XAG_TPP). FAB_PAYLOAD_B: the BH fabric's packet payload
+// GCL3 (DESIGN.md 2.54): 4-tile gather packets (xag_common.h XAG_TPP). FAB_PAYLOAD_B: the BH fabric's packet payload
 // (erisc_datamover_builder.hpp default_packet_payload_size_bytes) [S]; FAB_HDR_B: the 1D packet header
 // (LowLatencyPacketHeaderT<0>) [S]. The gather loops at 1 / 4 tiles per packet are priced as the stamped 2-tile loops
 // (XAG_RD_US / XAG_SND_US) times the ratio of the instruction counts of their typical per-packet paths, counted from the
@@ -78,7 +78,7 @@ inline constexpr double WR_DOOR_CYC = 45.8;  // _mode1d.WR_DOOR_CYC (a DRAM door
 inline constexpr std::array<uint32_t, 3> XRD_CBS{24, 25, 26};
 inline constexpr uint32_t XRD_NSP = 24, XRD_DEPTH = 8, XRD_NSO = 8;
 inline constexpr uint32_t L1_CB_BUDGET_2D = 1400 * 1024;
-// GCL2 (DESIGN.md 2.50): the CB room of the device a collective is planned for (ccl_ops sets it from the allocator,
+// GCL2 (DESIGN.md 2.52): the CB room of the device a collective is planned for (ccl_ops sets it from the allocator,
 // as native_matmul's cb_room: the L1 below the lowest occupied address, e.g. the argument-table store), less the 2D
 // writers' fence CB (FENCE_CB, 128 B on every core, added by program_2d). The fused programs' CB budget (plan_2d, the
 // RS stash) is min(L1_CB_BUDGET_2D, this); unset (offline): L1_CB_BUDGET_2D, as before
@@ -237,7 +237,7 @@ using AmmPlan = std::function<cost::PlanC(uint32_t S)>;
 struct AgPrice {
     double fused = INF, split = INF, amm_full = INF, amm_grid = INF, gather = 0, stall = 0, clk = 0;
     bool planned = false;  // a reduced-grid plan exists (else only fused / split / gather are set)
-    // GCL3 (DESIGN.md 2.51): the fused path's 2D plan (the cheaper fused price of the matmul-cheapest plan and the
+    // GCL3 (DESIGN.md 2.54): the fused path's 2D plan (the cheaper fused price of the matmul-cheapest plan and the
     // one-chunk plan) and its gather's tiles per packet; plan_fused_ag builds this plan
     std::optional<Plan2D> plan;
     uint32_t tpp = 2;

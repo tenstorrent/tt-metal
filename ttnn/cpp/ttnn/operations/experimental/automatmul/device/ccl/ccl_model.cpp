@@ -357,7 +357,7 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
     kw.rem = a.rem;
     kw.amm_only = true;
     kw.one_chunk = a.one_chunk;  // GCL3
-    // GCL2 (DESIGN.md 2.50): the call's activation dtype, fused bias, Dst format and an in-place weight, as
+    // GCL2 (DESIGN.md 2.52): the call's activation dtype, fused bias, Dst format and an in-place weight, as
     // Planner::plan2d_kw sets them; for a prepared bf16 call every value is the CandKw default (prices unchanged)
     kw.atb = hw::dt_tile_bytes(epi.idt, 32);
     kw.bias = epi.bias && !hw::is_pair(epi.act);
@@ -375,7 +375,7 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
     }
     std::optional<Plan2D> best;
     const std::string dt = cost::dtype_name(w), fid = cost::fid_name(w.fidelity);
-    // GCL2 (FAB's open item, DESIGN.md 2.50): a collective always runs with fabric enabled, and its 2D programs' NoC1
+    // GCL2 (FAB's open item, DESIGN.md 2.52): a collective always runs with fabric enabled, and its 2D programs' NoC1
     // in0 reads are split to <= 1 KiB (xfu_in0_sender's amm_dram_read; program_2d's AMM_RD1 on mm2d_in0_sender): price
     // them under the fabric bit, as cost2d prices the split reads of any program built under it
     const FabricScope fab_scope(true);
@@ -442,7 +442,7 @@ LoopCosts LoopCosts::ag(uint32_t tpp, uint32_t tb) {
     if (tpp == 2) {
         return c;  // the stamped 2-tile loops (X8-3), unchanged
     }
-    // GCL3 (DESIGN.md 2.51): the loops at tpp tiles per packet: the stamped 2-tile loop times the ratio of the counted
+    // GCL3 (DESIGN.md 2.54): the loops at tpp tiles per packet: the stamped 2-tile loop times the ratio of the counted
     // typical-path instructions, on the same NoC with the same read commands per tile (a NoC1 reader issues ceil(tb /
     // 1 KiB) commands per tile under the fabric bit, amm_rd1.h; NoC0 one): ret_us[1] carries the NoC1 reader's difference
     const double cm = double((tb + 1023) / 1024) - 1.0;
@@ -692,7 +692,7 @@ AgPrice price_ag(
     a.grid = mm_grid(ring);
     a.out_l1 = out_l1;  // GCL2: an L1 interleaved output
     const auto p_best = plan_2d(w, epi, S, a);
-    // GCL3 (DESIGN.md 2.51): the matmul-cheapest plan may chunk M (or N); a later chunk's program starts only when the
+    // GCL3 (DESIGN.md 2.54): the matmul-cheapest plan may chunk M (or N); a later chunk's program starts only when the
     // first program (which carries the gather workers) ends, i.e. after the whole gather, so a gather-bound call pays
     // its later chunks after the gather. The one-chunk plan, where one exists, is priced too; the fused price takes the
     // cheaper of the two (the matmul-cheapest on a tie)

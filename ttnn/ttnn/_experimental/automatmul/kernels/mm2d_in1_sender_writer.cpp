@@ -145,7 +145,7 @@ void kernel_main() {
     constexpr uint32_t num_blocks_w_dim = get_compile_time_arg_val(8);
     constexpr uint32_t num_blocks_h_dim = get_compile_time_arg_val(9);
 #ifdef AMM_KMAP
-    // GCL2 (DESIGN.md 2.50): the fused all-gather's matmul runs K in this die's ring order (own slice, then gather K
+    // GCL2 (DESIGN.md 2.52): the fused all-gather's matmul runs K in this die's ring order (own slice, then gather K
     // block kb of each remote slice in G block order: xfu_in0_sender.cpp); a weight read in place keeps its natural K
     // order, so K block blk reads the natural rows that block holds. AMM_KMAP_ORD: ring_order(rank), own slice first.
 #if defined(AMM_IN1_COLREAD) || defined(AMM_IN1_PIPE) || defined(AMM_IN1_SPLIT) || defined(IN1_KPERM) || \

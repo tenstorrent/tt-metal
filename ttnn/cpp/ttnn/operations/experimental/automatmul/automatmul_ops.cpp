@@ -61,6 +61,9 @@ std::pair<Tensor, AutomatmulLayout> automatmul_prepare_swiglu_weight(
 std::pair<Tensor, AutomatmulLayout> automatmul_prepare_weight_dies(
     tt::tt_metal::distributed::MeshDevice* mesh, const std::vector<Tensor>& per_die, tt::tt_metal::DataType dtype,
     const std::string& fidelity, bool pairs, uint32_t n_half) {
+    if (per_die.empty()) {  // USE2: user input
+        throw std::invalid_argument("automatmul: prepare_weight_dies needs one weight per device, got none");
+    }
     const auto& sh = per_die.at(0).logical_shape();
     return unconst(amm::prepare_weight_dies(mesh, hosts(per_die), sh[-2], sh[-1], dtype, fid_of(fidelity), pairs,
                                             n_half));

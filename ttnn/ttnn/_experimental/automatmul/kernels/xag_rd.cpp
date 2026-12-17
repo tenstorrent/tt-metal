@@ -117,7 +117,7 @@ void kernel_main() {
                 riscv_wait(rd_delay);  // slack probe (runtime arg 3): RISC cycles added per packet
             }
 #if defined(XAG_TPP) && XAG_TPP == 1
-            // GCL3 (DESIGN.md 2.51): a float32 x, one 4 KiB tile per packet: a plain write, every CH-th and each
+            // GCL3 (DESIGN.md 2.54): a float32 x, one 4 KiB tile per packet: a plain write, every CH-th and each
             // segment's last fused with the arrival increment (NocUnicastAtomicIncFused: one write + the increment);
             // the destination page in word LC_DST (the sender patches the write address at offset 0 of both headers)
             {
@@ -153,7 +153,7 @@ void kernel_main() {
                 }
             }
 #elif defined(XAG_TPP)
-            // GCL3 (DESIGN.md 2.51): TPP tiles per packet, a plain TPP-chunk scatter; the increment (when due) is the
+            // GCL3 (DESIGN.md 2.54): TPP tiles per packet, a plain TPP-chunk scatter; the increment (when due) is the
             // sender's separate packet (slot word LC_INC). Destination pages in words LC_DST.., local-copy pages in 0..
             {
                 static_assert(TPP == 4, "XAG_TPP is the 4-tile packet");

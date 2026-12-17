@@ -303,7 +303,7 @@ void kernel_main() {
             // command fields in both the plain and the fused-increment scatter headers)
             volatile tt_l1_ptr uint32_t* lc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot);
 #if defined(XAG_TPP) && XAG_TPP == 1
-            // GCL3 (DESIGN.md 2.51): a float32 x, 1-tile packets: the write address (offset 0 of the plain and the
+            // GCL3 (DESIGN.md 2.54): a float32 x, 1-tile packets: the write address (offset 0 of the plain and the
             // fused write + increment headers) from word LC_DST; the local copy of the tile
             {
                 const uint64_t a0 = fab_page_noc(g_addr, lc[LC_DST]);  // X7: NoC1 doors
@@ -323,7 +323,7 @@ void kernel_main() {
                 }
             }
 #elif defined(XAG_TPP)
-            // GCL3 (DESIGN.md 2.51): TPP destination pages (words LC_DST..) -> the TPP-chunk scatter's addresses; the
+            // GCL3 (DESIGN.md 2.54): TPP destination pages (words LC_DST..) -> the TPP-chunk scatter's addresses; the
             // data packet, then (when the reader asked for one, word LC_INC) the arrival increment as its own flushed
             // packet behind it on the same channel; the local copy of TPP tiles
             {
