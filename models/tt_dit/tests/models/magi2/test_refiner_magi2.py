@@ -410,7 +410,9 @@ def test_mm_linear(mesh_device):
 
 @GALAXY
 @pytest.mark.timeout(900)
-def test_prepare_text_text_rows(mesh_device):
+@pytest.mark.parametrize(("latent", "n_text"), [(LATENT, N_TEXT), pytest.param((63, 68, 120), 766, marks=FULL_SIZE)],
+                         ids=["test-size", "1088x1920"])  # fmt: skip
+def test_prepare_text_text_rows(mesh_device, latent, n_text):
     """prepare_text (the text blocks' rows only) vs the whole sequence's input through the text embedder and the text
     mask: the same row-split values."""
     layout = mesh_layout(mesh_device)
@@ -421,8 +423,8 @@ def test_prepare_text_text_rows(mesh_device):
         state[f"pre_adapter.{name}.weight"] = torch.randn(tr.HIDDEN, c, generator=gen) / c**0.5
         state[f"pre_adapter.{name}.bias"] = 0.1 * torch.randn(tr.HIDDEN, generator=gen)
     model.load_torch_state_dict(state, strict=False)
-    seq = model.sequence(LATENT, N_TEXT)
-    text = torch.randn(N_TEXT, 5120, generator=gen).bfloat16()
+    seq = model.sequence(latent, n_text)
+    text = torch.randn(n_text, 5120, generator=gen).bfloat16()
     axes = tr.rs_axes(layout)
     got = tensor.to_torch(model.prepare_text(seq, text), mesh_axes=axes)
     x = torch.zeros(seq.n, model.pre_adapter.channels[2])

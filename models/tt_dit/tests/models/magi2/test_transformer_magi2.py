@@ -1066,7 +1066,9 @@ def test_preview_real_step(mesh_device):
 @GALAXY
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("ref_hw", [[], [(30, 56)]], ids=["t2v", "1-original"])
-def test_prepare_text_tail_rows(mesh_device, ref_hw):
+@pytest.mark.parametrize(("video", "n_audio", "n_text"), [(VIDEO_1S, AUDIO_1S, PREVIEW_TEXT),
+                         pytest.param((32, 32, 56), 250, 766, marks=FULL_SIZE)], ids=["1s", "10s"])  # fmt: skip
+def test_prepare_text_tail_rows(mesh_device, ref_hw, video, n_audio, n_text):
     """prepare_text (the tail rows only) vs the whole sequence's input through the text embedder and the text mask:
     the text rows' values (the embedder's rows: the same products, other matmul blocking)."""
     P, _ = shim.load()
@@ -1076,8 +1078,8 @@ def test_prepare_text_tail_rows(mesh_device, ref_hw):
     shim.randomize_(ref_pre, gen)
     model = tm.Magi2PreviewTransformer(layout, num_layers=0)
     model.load_torch_state_dict({f"pre_adapter.{k}": v for k, v in ref_pre.state_dict().items()}, strict=False)
-    seq = model.sequence(VIDEO_1S, AUDIO_1S, PREVIEW_TEXT, ref_hw)
-    text = torch.randn(PREVIEW_TEXT, 5120, generator=gen).bfloat16()
+    seq = model.sequence(video, n_audio, n_text, ref_hw)
+    text = torch.randn(n_text, 5120, generator=gen).bfloat16()
     special = torch.randn(len(ref_hw), 5120, generator=gen).bfloat16() if ref_hw else None
     got = seq.to_host(model.prepare_text(seq, text, special))
     x = torch.zeros(seq.n, model.pre_adapter.channels[2])
