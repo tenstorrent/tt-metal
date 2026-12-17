@@ -98,6 +98,8 @@ class PrefillRunParams:
     loop_passes: Optional[tuple] = None
     # Most media refs per forward in the first rank's H2D metadata, PREFILL_MEDIA_MAX_REFS; 0 = no media.
     media_max_refs: int = 0
+    # Sparse indexer keys only. None preserves the adapter's default, independently of the primary KV cache.
+    indexer_cache_dtype: Optional[ttnn.DataType] = None
 
     @property
     def sp_factor(self) -> int:
@@ -256,6 +258,11 @@ class PrefillModelAdapter(ABC):
         """The checkpoint this model serves from: PREFILL_HF_MODEL, else ``hf_model_default``. An adapter that
         resolves its checkpoint another way overrides this with that precedence."""
         return os.environ.get("PREFILL_HF_MODEL") or self.hf_model_default
+
+    @property
+    def indexer_cache_dtypes(self) -> dict[str, ttnn.DataType]:
+        """Supported PREFILL_INDEXER_CACHE_DTYPE overrides. Empty for a fixed or absent index cache."""
+        return {}
 
     @property
     def default_sparse_kv_cache_format(self) -> Optional[object]:
