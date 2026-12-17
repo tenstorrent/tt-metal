@@ -39,9 +39,12 @@ def check_config(B: int, K: int) -> None:
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface
 
     B, K = int(B), int(K)
-    if (B, K) not in iface.SERVED:
+    if (
+        B,
+        K,
+    ) not in iface.served_pairs():  # K-V: SERVED + the QWEN4_K7_ROWS pairs; the drafter guard below still refuses K > lane_rows - 1 until the multi-tile drafter (K-E) lands
         raise ValueError(
-            f"B = {B}, QWEN4_DFL_K={K}: not a compiled verify geometry; served (B, K): {iface.SERVED} (K-H: iface.SERVED; B x (K + 1) <= {iface.TILE_ROWS} rows)"
+            f"B = {B}, QWEN4_DFL_K={K}: not a compiled verify geometry; served (B, K): {iface.served_pairs()} (K-H: iface.SERVED; B x (K + 1) <= {iface.TILE_ROWS} rows)"
         )
     rows = lane_rows(B)
     if B * rows > iface.TILE_ROWS or K > rows - 1:

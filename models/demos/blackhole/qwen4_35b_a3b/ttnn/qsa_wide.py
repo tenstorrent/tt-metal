@@ -67,13 +67,18 @@ def ring_pos_required(rpu: int) -> bool:
     return rpu > 2
 
 
+def lanes_cap(env=None) -> int:
+    """Lanes of one pair: 16 (two pairs share one lane tile); K-V (``QWEN4_K7_ROWS`` = 1 / 2): a pair owns whole 32-lane tiles, up to rows_cap / 2 lanes (32 at B = 8 K = 7, 64 at B = 16 K = 7)."""
+    return LANES_PER_PAIR if I.k7_rows_level(env) == 0 else I.rows_cap(env) // I.PAIRS
+
+
 def check_rows(rpu: int, users_per_pair: int, cap: int | None = None, k2: bool | None = None) -> None:
-    """``qsa_flag.check_rows_per_user`` for the wide cap: rpu in 1..cap, lanes of a pair <= 16, rpu > 2 only with K2."""
+    """``qsa_flag.check_rows_per_user`` for the wide cap: rpu in 1..cap, lanes of a pair <= ``lanes_cap()`` (16; K-V flag: 32 / 64), rpu > 2 only with K2."""
     cap = rows_cap() if cap is None else cap
     k2 = k2_on() if k2 is None else k2
-    if rpu not in range(1, cap + 1) or users_per_pair * rpu > LANES_PER_PAIR:
+    if rpu not in range(1, cap + 1) or users_per_pair * rpu > lanes_cap():
         raise ValueError(
-            f"rows_per_user 1..{cap} with at most {LANES_PER_PAIR} lanes per pair, got {rpu} x {users_per_pair}"
+            f"rows_per_user 1..{cap} with at most {lanes_cap()} lanes per pair, got {rpu} x {users_per_pair}"
         )
     if ring_pos_required(rpu) and not k2:
         raise ValueError(
@@ -253,6 +258,23 @@ def pack_lane_vectors(vecs: dict) -> np.ndarray:
         if v.size != TILE:
             raise ValueError(f"{name}: {v.size} entries, expected {TILE}")
         out[k] = v.astype(np.uint32)
+    return out
+
+
+def lane_vector_tiles(cfg: I.Cfg, vecs: dict) -> list:
+    """K-V: per-lane vectors of a multi-tile round (``vecs[name]`` = ``cfg.lane_rows`` entries, lane row ``lanes_per_pair pair + W i + j``) -> one ``pack_lane_vectors`` buffer per 32-lane tile (``[8, 32]`` each,
+    the page a kernel reads; the lane tile ``k`` is pair ``k // (lanes_per_pair / 32)``'s).  A one-tile round returns the single ``pack_lane_vectors(vecs)``.
+    """
+    n = cfg.lane_rows // TILE
+    out = []
+    for k in range(n):
+        part = {}
+        for name in PACK_NAMES:
+            v = np.asarray(vecs[name]).reshape(-1)
+            if v.size != cfg.lane_rows:
+                raise ValueError(f"{name}: {v.size} entries, expected {cfg.lane_rows}")
+            part[name] = v[TILE * k : TILE * (k + 1)]
+        out.append(pack_lane_vectors(part))
     return out
 
 
