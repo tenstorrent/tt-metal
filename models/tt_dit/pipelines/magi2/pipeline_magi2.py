@@ -232,6 +232,7 @@ class Magi2Pipeline:
         self.text_encoder_dir = text_encoder_dir or os.path.join(checkpoint_dir, "text_encoder")
         self.low_precision = low_precision
         self.trace = trace
+        self.step_callback = None  # tests: called after each preview step with (step, velocity, latent)
         ccl = CCLManager(mesh_device=mesh_device, num_links=2, topology=ttnn.Topology.Ring)
         self.layout = MeshLayout(mesh_device, ccl, sp_axis=1, tp_axis=0)
         self.preview_cache_dir, self.refiner_cache_dir = preview_cache_dir, refiner_cache_dir
@@ -425,6 +426,8 @@ class Magi2Pipeline:
                 v = v.reshape(t_len, h, w, c.z_dim).permute(3, 0, 1, 2).unsqueeze(0)
                 latent = v_sched.step(v, t, latent, return_dict=False)[0]
                 audio = a_sched.step(a.unsqueeze(0), t, audio, return_dict=False)[0]
+                if self.step_callback is not None:  # tests: the step's velocity and latent
+                    self.step_callback(i, v, latent)
                 if i == 0:
                     self.timings["preview_first_step_s"] = time.time() - t0
                 logger.info(f"step {i + 1}/{steps} t={int(t)}: {(time.time() - t0) / (i + 1):.2f} s/step")

@@ -459,6 +459,64 @@ def test_moe_chunks_latent(mesh_device, n_images, monkeypatch):
 
 
 @MESH_PRODUCTION
+@pytest.mark.timeout(7200)
+def test_split_embed_drift(mesh_device, monkeypatch):
+    """Is the split-vs-whole-row latent difference after 100 steps amplification or a bug? T2V full size, lossless,
+    preview only, same prompt and seed. Variants: A whole-row (the base path), B the row-split embedding (production),
+    C whole-row with the text rows from the whole sequence's input (d401b1ef5b's earlier text-embedder rows: a known
+    fp32 ordering change, the noise floor). B and C each vs A: the step-1 velocity and the latent after 1, 5, 20 and
+    100 steps (PCC, max |diff|); the final frames' CLIP for A and B (frames saved)."""
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
+                         preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"))  # fmt: skip
+    pipe.load(refine=False)
+    model = pipe.transformer
+    run_text = model.prepare_run_text
+
+    def whole_input_text(pair, feats, special=None):  # the whole sequence's [rows, 5120] through the embedder
+        xs = []
+        for q, f in zip(pair.seqs, feats):
+            x = torch.zeros(q.n, model.pre_adapter.channels[2])
+            nva = q.n_video + q.n_audio
+            x[nva : nva + q.n_text, : f.shape[-1]] = f.float()
+            xs.append(x)
+        y = model.pre_adapter.text_embedder(pair.rows(xs), dtype=ttnn.float32)
+        return ttnn.multiply(y, pair.masks[2])
+
+    def pcc(a, b):
+        a, b = a.double().flatten(), b.double().flatten()
+        return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
+
+    marks = (0, 4, 19, 99)
+    runs = {}
+    for name, split, text_fn in (("A", False, run_text), ("B", True, run_text), ("C", False, whole_input_text)):
+        model.split_embed = split
+        monkeypatch.setattr(model, "prepare_run_text", text_fn)
+        rec = {}
+
+        def cb(i, v, latent, rec=rec):
+            if i == 0:
+                rec["v1"] = v.clone()
+            if i in marks:
+                rec[i] = latent.clone()
+
+        pipe.step_callback = cb
+        result = pipe(PROMPT, seed=SEED, refine=False, decode_audio=False)
+        out_dir = output_dir(None, f"drift_{name}")
+        rec["clip"] = check_frames(result["video"], out_dir, PROMPT)
+        logger.info(f"SPLIT DRIFT {name} CLIP {rec['clip']:.2f}, frames in {out_dir}")
+        runs[name] = rec
+    pipe.step_callback = None
+    model.split_embed = True
+    monkeypatch.setattr(model, "prepare_run_text", run_text)
+    for name in ("B", "C"):
+        r, a = runs[name], runs["A"]
+        line = {"v1": [round(pcc(r["v1"], a["v1"]), 7), float((r["v1"] - a["v1"]).abs().max())]}
+        for i in marks:
+            line[f"latent{i + 1}"] = [round(pcc(r[i], a[i]), 7), float((r[i] - a[i]).abs().max())]
+        logger.info(f"SPLIT DRIFT {name} vs A (PCC, max |diff|): {json.dumps(line)}")
+
+
+@MESH_PRODUCTION
 @pytest.mark.timeout(5400)
 def test_moe_chunk_speed(mesh_device, monkeypatch):
     """The steady preview CFG step (untraced, lossless, real weights, the pipeline's layout) per MoE row chunk size
