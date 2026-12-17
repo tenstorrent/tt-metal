@@ -321,14 +321,12 @@ def _wrap_checks(t, transposed=False):
             raise ValueError("an L1 HEIGHT_SHARDED weight is not supported (tt-metal refuses it too); use L1 "
                              "interleaved, WIDTH or BLOCK_SHARDED, or ttnn.experimental.automatmul.prepare_weight(device, w)")
         return "l1_tiles" if mc.buffer_type == ttnn.BufferType.L1 else "interleaved_tiles"
-    if (batched and mc.buffer_type == ttnn.BufferType.L1 and mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
-            and os.environ.get("AMM_NWT3", "0") != "1"):  # NWT-3: only the batch-sharded layout stays refused
-        raise ValueError("a batched second operand L1-sharded by batch ([..., B, K, N], e.g. attention's V HEIGHT_SHARDED) is refused for now (NWT-3, DESIGN 2.43: 1.36x tt-metal's reuse program on P V, exabox 286156); keep it L1 interleaved or in DRAM, or use ttnn.matmul")
     if batched and t.layout == ttnn.TILE_LAYOUT and list(t.tile.tile_shape) == [32, 32] and (
             t.dtype in _DTYPES or t.dtype == ttnn.float32) and (
-            mc.memory_layout in (ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.HEIGHT_SHARDED)):
+            (mc.memory_layout in (ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.HEIGHT_SHARDED) or
+             (mc.buffer_type == ttnn.BufferType.L1 and mc.memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED))):
         # NAT round 3: a batched weight [..., B, K, N] (per head / per expert) in DRAM, any float dtype: read in place
-        # by the batched mode (L1: NWT-3, refused above)
+        # by the batched mode (L1 interleaved or sharded by batch: NWT-3 / PV)
         return "batched"
     if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout not in (
             ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.WIDTH_SHARDED) + (

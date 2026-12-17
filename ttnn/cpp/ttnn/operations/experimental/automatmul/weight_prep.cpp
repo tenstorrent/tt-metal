@@ -313,13 +313,8 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
     // TensorAccessor) when DRAM interleaved / HEIGHT_SHARDED by batch, or (NWT R3: runtime operands such as attention's
     // or a GDN recurrence's state, tt-metal's reuse config) L1 interleaved / HEIGHT or BLOCK_SHARDED with whole
     // batches per shard (shard width N, shard height a multiple of K: matmul_device_operation.cpp:2205-2236)
-    const char* nwt3_env = std::getenv("AMM_NWT3");  // (temporary during NWT-3's device rounds)
-    // NWT-3 (DESIGN 2.43): interleaved L1 batched weights (a GDN recurrence's state, attention's K) run natively; a
-    // batch-sharded one (P V's V, HEIGHT / BLOCK_SHARDED) stays refused until it is at or below tt-metal's reuse program
-    if (batch > 1 && in_l1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
-        !(nwt3_env && std::string(nwt3_env) == "1")) {
-        refuse("a batched second operand L1-sharded by batch ([..., B, K, N], e.g. attention's V HEIGHT_SHARDED) is refused for now (NWT-3, DESIGN 2.43: 1.36x tt-metal's reuse program on P V, exabox 286156); keep it L1 interleaved or in DRAM, or use ttnn.matmul");
-    }
+    // NWT-3 / PV (DESIGN 2.43): batched weights in L1, interleaved or sharded by batch (P V's V, HEIGHT / BLOCK_SHARDED),
+    // run natively (PV lifted the batch-sharded refusal: the NoCs swapped, P V 0.97x tt-metal's reuse program)
     if (batch > 1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
         mc.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED &&
         !(in_l1 && mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED)) {

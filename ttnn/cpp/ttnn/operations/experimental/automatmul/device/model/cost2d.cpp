@@ -4990,7 +4990,15 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
                     for (int64_t n = x * pcn; n < (x + 1) * pcn; ++n) {
                         const int64_t p = trb ? (b * Nt + n) * Kt + k : (b * Kt + k) * Nt + n;
                         const int noc = split && (((k % ibw) * pcn + (n - x * pcn)) & 1) ? n0 : n1;
-                        add(noc, xy(bank[size_t(p % nbk)]), me, fw);
+                        // PV: a weight sharded by whole batches serves batch b from its shard core (WeightLayout::
+                        // l1_shard_cores[b / l1_bps]); interleaved: page p's bank
+                        const bool shw = !kw.l1wil && kw.l1bps && kw.l1_cores && size_t(b / kw.l1bps) < kw.l1_cores->size();
+                        if (shw) {
+                            const auto& c = (*kw.l1_cores)[size_t(b / kw.l1bps)];
+                            add(noc, {px[size_t(c.first) % px.size()], int(c.second) + 2}, me, fw);
+                        } else {
+                            add(noc, xy(bank[size_t(p % nbk)]), me, fw);
+                        }
                     }
                 }
             }
@@ -5053,7 +5061,9 @@ std::optional<std::pair<double, Chunk>> plan_batched(
     const bool inplace = (bl1 & BL1_INPLACE) && kw.l1bps > 0;
     std::map<std::tuple<int64_t, int64_t, int64_t, bool, bool, bool>, L1Links> link_cache;  // NWT-3: l1_link_flits
     for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
-        if (Nt % pcn || pcn > 16 || (f_pcn && pcn != f_pcn) || (inplace && pcn != int64_t(Nt))) {  // (pcn, ibw <= 16: search limits, PROVENANCE UNKNOWN)
+        // (PV: the in-place batch-sharded weight needs pcn = N, also above 16: Q K^T with K^T sharded, N = S)
+        const bool pcn_inplace = kw.l1b && kw.l1bps && pcn == int64_t(Nt);
+        if (Nt % pcn || (pcn > 16 && !pcn_inplace) || (f_pcn && pcn != f_pcn) || (inplace && pcn != int64_t(Nt))) {  // (pcn, ibw <= 16: search limits, PROVENANCE UNKNOWN)
             continue;
         }
         const int64_t s = Nt / pcn;
@@ -5126,9 +5136,22 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         // output) and the writer's fence closes it once
                         const bool pw = posted_out(io, io.dout);
                         const double out = double(Mt * pcn) * fo + ((v_wf || pw) ? 0.0 : nsub * lat);
-                        const double tail = comp + double(Mt * pcn) * act_cyc + out;
-                        const double core =
-                            lat_first + double(q) * (double(nb) * blk + tail) + (pw ? fence_cycles(Mt, pcn) : 0.0);
+                        // PV: more than one K block spills the fp32 partials, and the last block reloads them before
+                        // its matmul (mm2d_compute; the measured reload, internal::reload_cycles: 379 cycles at 4 tiles;
+                        // exabox 288959 P V 4:8:2 N0, the unpacker idles 725-870 cycles before the last block)
+                        const double rl = nb >= 2 ? internal::reload_cycles(Mt * pcn, kw.dst16) : 0.0;
+                        const double tail = comp + rl + double(Mt * pcn) * act_cyc + out;
+                        // PV: the core's q nb blocks are one pipeline (both readers one block ahead, the next batch's
+                        // first block included): the first block's read, then each further block at the slowest of its
+                        // read and the previous block's compute, then the last block's compute and the output. (The
+                        // form before charged nb blk + the last compute per batch: one compute twice when compute
+                        // binds; P V 4:8:8 priced 3.27 us, measured 2.84.) Each batch's reload; with an in1 read (TT2 /
+                        // SPLIT) the in1 RISC writes a batch before it reads the next (NWT-3 mechanism 1): that write
+                        // is serial, per batch; INPLACE's in1 RISC only writes, under the next batch's blocks.
+                        const double first = (v_tt2 || v_split) ? in1 : in0;
+                        const double wser = (v_tt2 || v_split) ? out : 0.0;
+                        const double core = lat_first + first + double(q * nb - 1) * blk + double(q) * rl +
+                                            double(q - 1) * wser + tail + (pw ? fence_cycles(Mt, pcn) : 0.0);
                         const double dram_b = (io.din ? double(B) * Mt * Kt * atb * s : 0.0) +
                                               (io.dout ? double(B) * Mt * Nt * ocb : 0.0);
                         const double dram_c = dram_b / (8.0 * C::CH_PG_GBPS) * f + tail;
@@ -5141,12 +5164,21 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         // the activation and SPLIT's odd half; PV: swapped with BL1_N0)
                         const double n1b_ = (v_split ? wb / 2 : wb) + ob, n0b_ = ab + (v_split ? wb / 2 : 0.0);
                         const double sat = lat + std::max(n1b_, n0b_) / L1_SAT_B_CLK + comp;
-                        double tc = std::max({core, dram_c, sat});
+                        // PV: the weight's L1 banks serve its B Kt Nt pages (each read once), one read at a time per bank:
+                        // the L1 target service then the response's flits on the bank's port (NWT R3's serve term, the
+                        // lone-read decomposition, MEAS_dm s10.6), over the l1b banks (interleaved: every bank; sharded
+                        // by batch: the shard cores, each read by the s column cores of its batches). INPLACE reads none.
+                        const double serve = v_in ? 0.0
+                                                  : lat + double(B) * Kt * Nt / double(std::max<uint32_t>(1, kw.l1b)) *
+                                                              (double(noc::T_SVC_L1) + fw) + tail;
+                        double tc = std::max({core, dram_c, sat, serve});
                         if (!best || batched_period(tc, fk, uint32_t(cores), 4) < best->first * (1 - TIE)) {
                             const auto key = std::make_tuple(pcn, G, v_split ? ibw : 0, v_split, v_in, v_n0);
                             auto it = link_cache.find(key);
                             if (it == link_cache.end()) {
-                                it = link_cache.emplace(key, l1_link_flits(kw, Mt, Kt, Nt, B, pcn, G, ibw, !v_in && kw.l1wil,
+                                // (PV: a batch-sharded weight read by TT2 / SPLIT is routed from its shard cores)
+                                const bool w_routed = !v_in && (kw.l1wil || (kw.l1bps && kw.l1_cores && !kw.l1_cores->empty()));
+                                it = link_cache.emplace(key, l1_link_flits(kw, Mt, Kt, Nt, B, pcn, G, ibw, w_routed,
                                                                            !io.din && !io.in_mh, !io.dout, v_split,
                                                                            kw.trb, double(w_tb), atb, ocb,
                                                                            v_n0 ? 0 : 1, v_in)).first;
@@ -5158,7 +5190,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             // next one, so the two phases do not overlap
                             const L1Links& lk = it->second;
                             const double ph = lat + double(q) * (std::max(lk.rd / double(q), double(nb - 1) * comp) +
-                                                                 comp + lk.wr / double(q));
+                                                                 comp + rl + lk.wr / double(q));
                             tc = std::max(tc, ph);
                         }
                         return batched_period(tc, fk, uint32_t(cores), 4);  // in0, in1, out, partials
