@@ -3945,9 +3945,11 @@ def test_interrupted_preflight_never_starts_workload(wrapper, tmp_path, target):
     # fixed paths from this checkout and PATH, nothing user-supplied: resolved and checked before any process sees them
     mpirun, wrapper = os.path.realpath(mpirun), os.path.realpath(wrapper)
     assert os.path.isabs(wrapper) and os.access(wrapper, os.X_OK), wrapper
-    if "libpmix" not in subprocess.check_output(
-        [shutil.which("ldd") or "/usr/bin/ldd", wrapper], text=True
-    ):  # nosec B603
+    ldd = shutil.which("ldd")
+    if ldd is None:
+        pytest.skip("requires ldd")
+    linked = subprocess.check_output([ldd, wrapper], text=True)  # nosec B603: fixed list, resolved paths, no shell
+    if "libpmix" not in linked:
         pytest.skip("requires a PMIx-enabled tt-run-rank")
     pid_file, started = tmp_path / "wrapper.pid", tmp_path / "started"
     # Only rank 0 joins preflight. Its advertised world also contains a missing rank 1.

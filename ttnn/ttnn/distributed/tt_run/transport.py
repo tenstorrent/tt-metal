@@ -203,10 +203,12 @@ class RoceTransport(Transport):
     def wrapper_has_pmix(wrapper: str) -> bool:
         """Whether this tt-run-rank links PMIx (ldd lists libpmix); True when ldd cannot tell or there is no file to ask
         about (a bare name on a --dry-run line)."""
-        if not os.path.isfile(wrapper):
+        ldd = shutil.which("ldd")
+        wrapper = os.path.realpath(wrapper)  # a path tt-run resolved itself, not a user string
+        if ldd is None or not os.path.isfile(wrapper) or not os.access(wrapper, os.X_OK):
             return True
         try:
-            out = subprocess.run(["ldd", wrapper], capture_output=True, text=True, timeout=30)
+            out = subprocess.run([ldd, wrapper], capture_output=True, text=True, timeout=30)  # nosec B603
         except (OSError, subprocess.SubprocessError):
             return True
         return out.returncode != 0 or "libpmix" in out.stdout
