@@ -47,7 +47,7 @@ void kernel_main() {
     const uint64_t arr_noc = safe_get_noc_addr(my_x[0], my_y[0], get_arg_val<uint32_t>(2), FAB_NOC);
 #endif
     uint32_t last_inc = 0;
-#ifdef XAG_TPP
+#if defined(XAG_TPP) && XAG_TPP == 4
     // GCL3: every 4-tile data packet has the same header (1 hop, a 4-chunk scatter of PKT bytes; the sender patches the
     // 4 destination addresses): built once per ring slot here, not per packet
     for (uint32_t k = 0; k < NSLOT; ++k) {
@@ -116,7 +116,43 @@ void kernel_main() {
             if (rd_delay) {
                 riscv_wait(rd_delay);  // slack probe (runtime arg 3): RISC cycles added per packet
             }
-#ifdef XAG_TPP
+#if defined(XAG_TPP) && XAG_TPP == 1
+            // GCL3 (DESIGN.md 2.51): a float32 x, one 4 KiB tile per packet: a plain write, every CH-th and each
+            // segment's last fused with the arrival increment (NocUnicastAtomicIncFused: one write + the increment);
+            // the destination page in word LC_DST (the sender patches the write address at offset 0 of both headers)
+            {
+                volatile tt_l1_ptr uint32_t* lc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot);
+#ifdef XAG_NAT
+                const uint32_t pg = fromx ? cur.xp() : cur.gn(nat_slice(sk));
+                lc[LC_DST] = cur.gn(nat_slice(sk));
+                if constexpr (LOCAL_COPY) {
+                    lc[0] = lcopy ? cur.gn(NAT_RANK) : 0xffffffffu;
+                }
+                (void)phoff;
+#else
+                const uint32_t pg = (fromx ? cur.xp() : cur.gp(g.src)) + phoff;
+                lc[LC_DST] = cur.gp(g.dst) + phoff;
+                if constexpr (LOCAL_COPY) {
+                    lc[0] = lcopy ? cur.gp(0) : 0xffffffffu;
+                }
+#endif
+                noc_async_read_set_trid(itrid);
+                amm_dram_read(page_noc(base, pg, noc_index), slot + POFF, TB);
+                noc_async_read_set_trid(0);
+                itrid = itrid == 15 ? 1 : itrid + 1;
+                volatile PACKET_HEADER_TYPE* h = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(slot + POFF - HSZ);
+                h->to_chip_unicast(1);
+                if ((j + 1 - last_inc) >= CH || j + 1 == seg_end) {
+                    h->to_noc_fused_unicast_write_atomic_inc(
+                        tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                            0, arr_noc, static_cast<uint16_t>(j + 1 - last_inc), true},
+                        PKT);
+                    last_inc = j + 1;
+                } else {
+                    h->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{0}, PKT);
+                }
+            }
+#elif defined(XAG_TPP)
             // GCL3 (DESIGN.md 2.51): TPP tiles per packet, a plain TPP-chunk scatter; the increment (when due) is the
             // sender's separate packet (slot word LC_INC). Destination pages in words LC_DST.., local-copy pages in 0..
             {

@@ -6,7 +6,8 @@ and a Galaxy's 8 x 4 mesh (either axis; FABRIC_1D_RING rings, FABRIC_1D lines):
 
 - ttnn weights read in place (natural K order; no torch-side preparation): bf16 / bf8_b / bf4_b / fp32, DRAM
   interleaved or DRAM width-sharded, tt-metal's fuse_swiglu tile-pair weight;
-- every x dtype tt-metal accepts (bf16, bf8_b, bf4_b gathered as they are; fp32 through ttnn.all_gather);
+- every x dtype tt-metal accepts (bf16, bf8_b, bf4_b, fp32 gathered as they are; GCL3: 4-tile packets for bf8_b / bf4_b,
+  1-tile packets for fp32);
 - output dtype and memory_config, a fused bias, a persistent output, the caller's gather buffer, batch-folded x;
 - tt-metal's signatures (all_gather_minimal_matmul_async, all_gather_matmul_async,
   minimal_matmul_strided_reduce_scatter_async, matmul_reduce_scatter_async), and the ValueError refusals.
@@ -190,15 +191,10 @@ def test_ag_x_dtype(mesh_device, device_params, axis, path, xdt, w):
         wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
         Wr = {rank_of(axis, e): t.reshape(K, Nn) for e, t in enumerate(device_rounded(wt))}
     else:
-        if xdt == "fp32":
-            pytest.skip("a float32 x needs the natural-K weight (ttnn.all_gather): ValueError tested below")
         wt = amm().prepare_ag_weight(mesh_device, Ws, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2", cluster_axis=axis)
         Wr = {r: Ws[r] for r in range(n)}
-    if xdt == "fp32" and path == "fused":
-        with pytest.raises(ValueError):
-            with forced(AG_PATH=path):
-                amm().all_gather_matmul(x, wt, cluster_axis=axis)
-        return
+    # GCL3 (DESIGN.md 2.51): a float32 x is gathered by automatmul's gather in 1-tile packets, fused or split, with
+    # either weight kind
     with forced(AG_PATH=path):
         y = amm().all_gather_matmul(x, wt, cluster_axis=axis, dtype=ttnn.bfloat16)
     assert y.dtype == ttnn.bfloat16

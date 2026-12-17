@@ -417,6 +417,9 @@ RTerms rounded_terms(const cost2d::Chunk& c) {
 // ------------------------------------------------------------------------------------------------ prices
 uint32_t gather_tpp(uint32_t tb, uint32_t Ktl, uint32_t kbw, const std::vector<uint32_t>& row_ends, bool mc) {
     kbw = kbw ? kbw : Ktl;  // (Spec: no K blocks = one of the slice's width)
+    if (2 * tb > FAB_PAYLOAD_B) {
+        return 1;  // GCL3: a float32 x, one 4 KiB tile per packet (the multicast gather does not take it: the caller)
+    }
     if (mc || 4 * tb > FAB_PAYLOAD_B || debug::get_or("CCL_TPP", "") == "2" || kbw == 0 || Ktl % kbw) {
         return 2;
     }
@@ -439,12 +442,16 @@ LoopCosts LoopCosts::ag(uint32_t tpp, uint32_t tb) {
     if (tpp == 2) {
         return c;  // the stamped 2-tile loops (X8-3), unchanged
     }
-    // GCL3 (DESIGN.md 2.51): the 4-tile loops at the stamped 2-tile loops' cycles per counted instruction; a NoC1
-    // reader issues ceil(tb / 1 KiB) commands per tile under the fabric bit (amm_rd1.h), each further one 14 instructions
-    const double cmd1 = double((tb + 1023) / 1024);
-    c.rd_us = XAG_RD_US * XAG4_RD_INS / XAG_RD_INS2;
-    c.ret_us = {0.0, XAG_RD_US * double(tpp) * (cmd1 - 1.0) * XAG_RD_CMD_INS / XAG_RD_INS2};
-    c.snd_us = XAG_SND_US * (XAG4_SND_INS + XAG4_INC_INS / XAG_CH) / XAG_SND_INS2;
+    // GCL3 (DESIGN.md 2.51): the loops at tpp tiles per packet: the stamped 2-tile loop times the ratio of the counted
+    // typical-path instructions, on the same NoC with the same read commands per tile (a NoC1 reader issues ceil(tb /
+    // 1 KiB) commands per tile under the fabric bit, amm_rd1.h; NoC0 one): ret_us[1] carries the NoC1 reader's difference
+    const double cm = double((tb + 1023) / 1024) - 1.0;
+    const double n0 = XAG_RD_US * XAG_RD_INS[tpp] / XAG_RD_INS[2];
+    const double n1 = XAG_RD_US * (XAG_RD_INS[tpp] + double(tpp) * cm * XAG_RD_CMD_INS[tpp]) /
+                      (XAG_RD_INS[2] + 2.0 * cm * XAG_RD_CMD_INS[2]);
+    c.rd_us = n0;
+    c.ret_us = {0.0, n1 - n0};
+    c.snd_us = XAG_SND_US * (XAG_SND_INS[tpp] + (tpp == 4 ? XAG4_INC_INS / XAG_CH : 0.0)) / XAG_SND_INS[2];
     c.pkt_flits = gather_pkt_flits(tpp, tb);
     return c;
 }
@@ -707,10 +714,11 @@ AgPrice price_ag(
     // plan's row chunks as plan_fused_ag sets them (contiguous M chunks, else one)
     const uint32_t tb = hw::dt_tile_bytes(epi.idt, 32);
     const uint32_t tpp_s = gather_tpp(tb, Ktl, kbw, {Mt}, false);
-    // GCL3: a 4-tile packet's added reader / sender work (LoopCosts::ag(4, tb)) on top of the 2-tile packet time
-    auto pkt4 = [&](double t2, int rd_noc) {
-        const LoopCosts a2 = LoopCosts::ag(), a4 = LoopCosts::ag(4, tb);
-        return pmax(t2 + (a4.rd_us - a2.rd_us) + a4.ret_us[rd_noc], a4.snd_us);
+    // GCL3: the standalone gather's packet time (senders on NoC0, readers on NoC1: build_all_gather's swap; offline the
+    // fused gather's too): its 4-stream cap T_PKT_US (X3), or the loops at tpp tiles per packet, the slower
+    auto pkt_t = [&](uint32_t tpp) {
+        const LoopCosts a = LoopCosts::ag(tpp, tb);
+        return pmax(pmax(T_PKT_US, a.rd_us + a.ret_us[1]), a.snd_us);
     };
     uint32_t npk = gather_stream_packets(Mt, Ktl, 2, tpp_s);
     if (gn) {  // the longest worker sequence over the group's dies (store-and-forward)
@@ -720,7 +728,7 @@ AgPrice price_ag(
         }
     }
     // the split's standalone gather, as before (senders on NoC0, readers on NoC1: build_all_gather's swap)
-    const double t_g = T0_US + npk * (tpp_s == 2 ? T_PKT_US : pkt4(T_PKT_US, 1));
+    const double t_g = T0_US + npk * pkt_t(tpp_s);
     AgPrice out;
     out.gather = t_g;
     out.split = t_g + t_full;
@@ -749,7 +757,7 @@ AgPrice price_ag(
                 npk_f = std::max(npk_f, gate_arrivals_gen(*ring, r, Ktl, kbw, Mt, Mt, ring->L, mc, tpp_f).seq);
             }
         }
-        double tp = tpp_f == 2 ? T_PKT_US : pkt4(T_PKT_US, 1);  // X9: the FusedAG placement's packet time; offline T_PKT_US
+        double tp = pkt_t(tpp_f);  // X9: the FusedAG placement's packet time; offline the standalone form
         if (ring != nullptr && geo != nullptr) {
             uint32_t gx = 0, gy = 0;
             for (const auto& c : chunks) {

@@ -302,7 +302,27 @@ void kernel_main() {
             // the two destination pages (words 2 / 3 of the slot) -> the header's scatter addresses (offset 0 of the
             // command fields in both the plain and the fused-increment scatter headers)
             volatile tt_l1_ptr uint32_t* lc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot);
-#ifdef XAG_TPP
+#if defined(XAG_TPP) && XAG_TPP == 1
+            // GCL3 (DESIGN.md 2.51): a float32 x, 1-tile packets: the write address (offset 0 of the plain and the
+            // fused write + increment headers) from word LC_DST; the local copy of the tile
+            {
+                const uint64_t a0 = fab_page_noc(g_addr, lc[LC_DST]);  // X7: NoC1 doors
+                volatile tt_l1_ptr uint32_t* na = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot + POFF - HSZ);
+                na[0] = static_cast<uint32_t>(a0);
+                na[1] = static_cast<uint32_t>(a0 >> 32);
+            }
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_flush_non_blocking_from_address(slot + POFF - HSZ, HSZ + PKT);
+            if constexpr (LOCAL_COPY) {
+                if (lc[0] != 0xffffffffu) {
+#ifdef AMM_OUT_POSTED
+                    amm_fence.write(slot + POFF, page_noc(g_addr, lc[0], noc_index), TB, lc[0] & 7u, NOC_UNICAST_WRITE_VC);
+#else
+                    noc_async_write(slot + POFF, page_noc(g_addr, lc[0], noc_index), TB);
+#endif
+                }
+            }
+#elif defined(XAG_TPP)
             // GCL3 (DESIGN.md 2.51): TPP destination pages (words LC_DST..) -> the TPP-chunk scatter's addresses; the
             // data packet, then (when the reader asked for one, word LC_INC) the arrival increment as its own flushed
             // packet behind it on the same channel; the local copy of TPP tiles

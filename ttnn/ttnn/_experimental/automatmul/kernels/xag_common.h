@@ -72,7 +72,9 @@ constexpr bool LOCAL_COPY = (MODE & 1) != 0;
 constexpr bool GATES = (MODE & 2) != 0;
 constexpr bool PROBE = (MODE & 4) != 0;
 constexpr uint32_t T = Mt * Ktl;
-// GCL3 (DESIGN.md 2.51): tiles per packet. 2 (default, every path before GCL3); XAG_TPP 4 for an x of <= 1088 B tiles
+// GCL3 (DESIGN.md 2.51): tiles per packet. 2 (default, every path before GCL3); XAG_TPP 1 for a float32 x (4096 B tiles:
+// two exceed the payload; a 1-tile packet is a plain write, every CH-th fused with the increment); XAG_TPP 4 for an x of
+// <= 1088 B tiles
 // (bf8_b / bf4_b: 4 x 1088 = 4352 B, the fabric's payload): the packet count, which the workers' and routers' per-packet
 // loops pay, halves with the bytes. The 4-tile packet is a plain 4-chunk scatter (the fused scatter + increment header
 // carries 2 chunks: NOC_SCATTER_WRITE_ATOMIC_INC_FUSED_WRITE_CHUNKS); its arrival increment, when due, follows as its own
@@ -83,14 +85,14 @@ constexpr uint32_t TPP = XAG_TPP;
 #else
 constexpr uint32_t TPP = 2;
 #endif
-static_assert(TPP == 2 || TPP == 4, "2- or 4-tile packets");
+static_assert(TPP == 1 || TPP == 2 || TPP == 4, "1-, 2- or 4-tile packets");
 static_assert(TPP == 2 || (!RS && !PROBE), "GCL3: the RS and probe modes keep 2-tile packets");
 constexpr uint32_t PKT = TPP * TB;
 // Ring slot (X2): [local-copy pages (4 TPP B) | destination pages (4 TPP B) | (TPP 4: the separate increment, 4 B) | pad
 // | fabric packet header | payload (TPP tiles)]: the reader builds each packet's header in its slot, so the sender ships
 // header and payload as one NoC write to the router's buffer slot (header first: the router's layout). POFF: payload
 // offset (64 B aligned for the DRAM reads into it).
-constexpr uint32_t POFF = TPP == 2 ? 64 : 128;
+constexpr uint32_t POFF = TPP <= 2 ? 64 : 128;
 constexpr uint32_t SLOT = POFF + PKT;
 constexpr uint32_t LC_DST = TPP;      // slot word of the first destination page
 constexpr uint32_t LC_INC = 2 * TPP;  // TPP 4: slot word of the separate increment (0: none)

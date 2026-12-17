@@ -51,15 +51,19 @@ inline constexpr double XAG_SND_US = 0.161, XAG_RD_US = 0.21;
 inline constexpr std::array<double, 2> XAG_RET_US{0.0, 0.0};
 // GCL3 (DESIGN.md 2.51): 4-tile gather packets (xag_common.h XAG_TPP). FAB_PAYLOAD_B: the BH fabric's packet payload
 // (erisc_datamover_builder.hpp default_packet_payload_size_bytes) [S]; FAB_HDR_B: the 1D packet header
-// (LowLatencyPacketHeaderT<0>) [S]. The 4-tile loops are priced as the stamped 2-tile loops (XAG_SND_US / XAG_RD_US)
-// scaled by their typical per-packet path's instruction counts, counted from the disassembly of the two builds (K,
-// DESIGN 2.48; scratchpad gcl3/dis: riscv-tt-elf-g++ -O2 of xag_rd / xag_wr with the Galaxy gdn_out CT args):
-// reader, one read command per tile (the code XAG_RD_US was stamped on): 183 (2 tiles) / 245 (4 tiles, the header built
-// once per slot); a further 1 KiB command per tile of a NoC1 reader under the fabric bit (amm_rd1.h): 14; sender:
-// 153 / 204, plus the separate increment packet (93) once per CH = 8 packets.
+// (LowLatencyPacketHeaderT<0>) [S]. The gather loops at 1 / 4 tiles per packet are priced as the stamped 2-tile loops
+// (XAG_RD_US / XAG_SND_US) times the ratio of the instruction counts of their typical per-packet paths, counted from the
+// disassembly of each build (K, DESIGN 2.48; riscv-tt-elf-g++ -O2 of xag_rd / xag_wr with the Galaxy gdn_out kernel's
+// CT args, scratchpad gcl3/dis, cnt.py), on the same NoC with the same read commands per tile: reader with one read
+// command per tile (NoC0, or a NoC1 tile <= 1 KiB): 101 / 163 / 235 instructions at 1 / 2 / 4 tiles; each further 1 KiB
+// command per tile of a NoC1 reader under the fabric bit (amm_rd1.h; bf16 / bf8 tiles 2 commands, fp32 4): + 25.67 /
+// 25 / 16.5 (140 -> 178 for fp32, 163 -> 213, 235 -> 301); sender 140 / 153 / 204, + 93 for the 4-tile packets'
+// separate increment once per CH = 8 packets. The 2-tile prices are unchanged.
 inline constexpr uint32_t FAB_PAYLOAD_B = 4352, FAB_HDR_B = 48;
-inline constexpr double XAG_RD_INS2 = 183, XAG4_RD_INS = 245, XAG_RD_CMD_INS = 14;
-inline constexpr double XAG_SND_INS2 = 153, XAG4_SND_INS = 204, XAG4_INC_INS = 93, XAG_CH = 8;
+inline constexpr std::array<double, 5> XAG_RD_INS{0, 101, 163, 0, 235};
+inline constexpr std::array<double, 5> XAG_RD_CMD_INS{0, 77.0 / 3.0, 25, 0, 16.5};
+inline constexpr std::array<double, 5> XAG_SND_INS{0, 140, 153, 0, 204};
+inline constexpr double XAG4_INC_INS = 93, XAG_CH = 8;
 // the gather's tiles per packet: 4 where 4 x-tiles fit the payload (bf8_b, bf4_b), every sub-block's tile count is a
 // multiple of 4 (each row chunk's rows x kbw) and the gather is store-and-forward (the multicast gather keeps 2: its
 // increments ride the fused 2-chunk header); else 2. Debug hook CCL_TPP=2 forces 2 (A / B).
@@ -155,7 +159,8 @@ struct LoopCosts {  // choose_workers' snd_us / rd_us / ret_us (defaults: the de
     std::array<double, 2> ret_us{XRD_RD_NOC0_US, XRD_RD_NOC1_US};
     static LoopCosts rs1() { return {XRS_SND_US, XRS_RD_US, XRS_RET_US}; }
     static LoopCosts ag() { return {XAG_SND_US, XAG_RD_US, XAG_RET_US}; }
-    // GCL3: the gather's loops at tpp tiles per packet of tb bytes (ret_us[k]: the reader on NoC k's added commands)
+    // GCL3: the gather's loops at tpp tiles per packet of tb bytes (ret_us[k]: the reader on NoC k's added commands:
+    // the NoC1 split under the fabric bit, KRN; unpriced before GCL3)
     static LoopCosts ag(uint32_t tpp, uint32_t tb);
     int pkt_flits = noc::ETH_PKT_FLITS;  // GCL3: a packet's flits on the sender's NoC route (eth_stream_times)
 };

@@ -1004,18 +1004,19 @@ Tensor all_gather_matmul(
         }
         check_bias(*o.bias, L.N);
     }
-    // fp32 x: two fp32 tiles (8 KiB) exceed the fabric's 4352 B packet payload of the gather's 2-tile packets; a 2D
-    // fabric config (GCL-6): the gather kernels use the 1D fabric API. Both: tt-metal's all_gather (natural K order),
-    // then automatmul's matmul (DESIGN.md 2.50)
-    const bool x32 = idt == prim::Dt::FP32 || ring.geo.L == 0;
+    // A 2D fabric config (GCL-6): the gather kernels use the 1D fabric API: tt-metal's all_gather (natural K order),
+    // then automatmul's matmul (DESIGN.md 2.50). GCL3 (DESIGN.md 2.51): a float32 x is gathered by automatmul's gather
+    // in 1-tile packets (fused or split, priced); only under the multicast debug hook (CCL_MC, 2-tile packets) does it
+    // keep GCL2's tt-metal all_gather
+    const bool x32 = ring.geo.L == 0 || (idt == prim::Dt::FP32 && ccl::mc_ok(ring.geo));
     if (x32 && !w.natural) {
         throw std::invalid_argument(std::string("automatmul: ") +
-                                    (ring.geo.L == 0 ? "under a 2D fabric config" : "a float32 x") +
+                                    (ring.geo.L == 0 ? "under a 2D fabric config" : "a float32 x under CCL_MC") +
                                     " is gathered by ttnn.all_gather in natural K order: pass the weight as a ttnn "
                                     "tensor (read in place), not prepare_ag_weight's K-permuted copy");
     }
     if (x32 && path && *path == "fused") {
-        throw std::invalid_argument("automatmul: a float32 x or a 2D fabric config runs the split path only");
+        throw std::invalid_argument("automatmul: a 2D fabric config runs the split path only");
     }
     const uint32_t gw = ring.n * w.Ktl * 32;  // the gathered width
     if (o.gather_buffer) {

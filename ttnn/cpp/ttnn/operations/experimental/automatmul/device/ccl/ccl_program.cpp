@@ -179,7 +179,7 @@ std::vector<ProgramDescriptor> die_programs(
     const auto [arr, rdy] = env.sems(s.cores);
     const std::vector<uint32_t> cnt = s.mc ? env.sems_n(s.cores, env.ring.n) : std::vector<uint32_t>{};
     const auto crs = one_each(s.cores);
-    const uint32_t slot = (s.tpp == 2 ? 64 : 128) + s.tpp * s.tb;  // xag_common.h SLOT (GCL3: POFF 128 for TPP 4)
+    const uint32_t slot = (s.tpp <= 2 ? 64 : 128) + s.tpp * s.tb;  // xag_common.h SLOT (GCL3: POFF 128 for TPP 4)
     CBs wcbs{cb_bf16(s.nslot * slot, crs, uint8_t(s.ring_cb), slot)};
     Sems wsems;
     for (uint32_t i = 0; i < 3; ++i) {
@@ -511,7 +511,8 @@ AgPlan plan_fused_ag(
     out.chunks = p->chunks;
     // X9 (X8-3): the gather workers placed by choose_workers with the gather's loops (distinct rows + NoC0 senders
     // where the plan leaves a free column)
-    const auto pl = choose_workers(ring, geo, used_of(p->chunks), ring.L, LoopCosts::ag());
+    // GCL3: the loops at the plan's packet size and x's tile bytes (the price's placement)
+    const auto pl = choose_workers(ring, geo, used_of(p->chunks), ring.L, LoopCosts::ag(pr.tpp, hw::dt_tile_bytes(epi.idt, 32)));
     out.cores = pl.cores;
     out.noc = pl.noc;
     out.t_pkt = pl.t_pair;
