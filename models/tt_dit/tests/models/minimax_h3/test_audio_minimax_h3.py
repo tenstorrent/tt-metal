@@ -642,6 +642,9 @@ def test_audio_decode_t_parallel(mesh_device, num_latent_frames):
     # Only sharded factors that pad exercise the tail path; one that pads nothing (e.g. 4 at 192 latents,
     # 48 rows/shard) decodes bit-identically to unsharded and would only add a cold compile.
     factors = [(f, a) for f, a in factors if f == 1 or _shards_pad(num_latent_frames, f)]
+    if all(f == 1 for f, _ in factors):
+        # e.g. a 2x2 at 192 latents: 96 rows per shard, nothing padded, so there is no tail path to gate.
+        pytest.skip(f"no sharded factor of this mesh pads {num_latent_frames} latents")
 
     baseline_out = None
     baseline_s = None
