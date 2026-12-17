@@ -135,8 +135,8 @@ PLAUSIBLE = {
     "current": (1.0, 2000.0),
     "voltage": (0.3, 1.5),
 }
-# C8 WARN thresholds: max temperature, power, current and min vcore.
-C8_TEMP_C, C8_POWER_W, C8_CURRENT_A, C8_VCORE_V = 75.0, 320.0, 400.0, 0.66
+# Telemetry WARN thresholds: max temperature, power, current and min vcore.
+TELEMETRY_TEMP_C, TELEMETRY_POWER_W, TELEMETRY_CURRENT_A, TELEMETRY_VCORE_V = 75.0, 320.0, 400.0, 0.66
 
 
 def _reading(d: dict, key: str) -> float | None:
@@ -150,7 +150,7 @@ def _reading(d: dict, key: str) -> float | None:
 
 
 def _thermal_and_telemetry(devs: list[dict], phase: Phase) -> None:
-    """``asic_thermal_precheck`` (FAIL at a chip's thermal limit, WARN within 20 C of it) and ``c8_telemetry`` (WARN)."""
+    """``asic_thermal_precheck`` (FAIL at a chip's thermal limit, WARN within 20 C of it) and ``telemetry_ranges`` (WARN)."""
     # 14. ASIC thermal pre-check (JSON only). Each chip is judged against its own
     # thm_limit (110 °C when missing): FAIL at or over it, WARN within 20 °C below it.
     # Readings outside 1-150 °C are torn reads and are ignored, with a WARN naming the chip.
@@ -158,7 +158,7 @@ def _thermal_and_telemetry(devs: list[dict], phase: Phase) -> None:
     for d in devs:
         tel = d.get("telemetry", {})
         bdf = d["board_info"]["bus_id"]
-        # a reading that is there but implausible is ignored (per reading, as the C8 check does)
+        # a reading that is there but implausible is ignored (per reading, as the telemetry check does)
         ignored += [
             {"bdf": bdf, **chip(bdf), "reading": k}
             for k in PLAUSIBLE
@@ -207,7 +207,7 @@ def _thermal_and_telemetry(devs: list[dict], phase: Phase) -> None:
             )
         )
 
-    # C8 telemetry: WARN on a hot, high-power, high-current or low-vcore reading; implausible readings are ignored.
+    # Telemetry: WARN on a hot, high-power, high-current or low-vcore reading; implausible readings are ignored.
     rows = []
     for d in devs:
         bdf = d["board_info"]["bus_id"]
@@ -216,20 +216,20 @@ def _thermal_and_telemetry(devs: list[dict], phase: Phase) -> None:
         {"bdf": r["bdf"], **chip(r["bdf"]), "why": why}
         for r in rows
         for why in (
-            *(["temperature"] if (r["asic_temperature"] or 0) >= C8_TEMP_C else []),
-            *(["power"] if (r["power"] or 0) >= C8_POWER_W else []),
-            *(["current"] if (r["current"] or 0) >= C8_CURRENT_A else []),
-            *(["vcore"] if r["voltage"] is not None and r["voltage"] < C8_VCORE_V else []),
+            *(["temperature"] if (r["asic_temperature"] or 0) >= TELEMETRY_TEMP_C else []),
+            *(["power"] if (r["power"] or 0) >= TELEMETRY_POWER_W else []),
+            *(["current"] if (r["current"] or 0) >= TELEMETRY_CURRENT_A else []),
+            *(["vcore"] if r["voltage"] is not None and r["voltage"] < TELEMETRY_VCORE_V else []),
         )
     ]
-    c8_ignored = [{"bdf": r["bdf"], "reading": k} for r in rows for k in PLAUSIBLE if r[k] is None]
+    unreadable = [{"bdf": r["bdf"], "reading": k} for r in rows for k in PLAUSIBLE if r[k] is None]
     phase.add(
         Check(
-            name="c8_telemetry",
+            name="telemetry_ranges",
             status=WARN if flagged else PASS,
             details="; ".join(f"{format_bdf(f['bdf'])} {f['why']}" for f in flagged)
             or f"temperature, power, current and vcore in range on {len(rows)} chips",
-            data={"flagged": flagged, "ignored": c8_ignored},
+            data={"flagged": flagged, "ignored": unreadable},
             ip="asic",
             parts=_parts(f["bdf"] for f in flagged),
         )
@@ -923,7 +923,7 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             )
         )
 
-    # 14. ASIC thermal pre-check and C8 telemetry (JSON only).
+    # 14. ASIC thermal pre-check and telemetry (JSON only).
     _thermal_and_telemetry(devs, phase)
 
     return rev

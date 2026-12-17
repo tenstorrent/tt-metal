@@ -109,9 +109,9 @@ class FirmwareTest(unittest.TestCase):
         self.assertTrue(any(DO_BY_IP["fw"] in ln for ln in lines), lines)
 
     def test_firmware_check_fails_on_a_fail_line(self):
-        lines = ["C1 SPI FAIL 46:00.0 tray 1 image one: crc read 0x12345678 stored 0x9abcdef0"]
+        lines = ["firmware SPI FAIL 46:00.0 tray 1 image one: crc read 0x12345678 stored 0x9abcdef0"]
         with mock.patch.object(firmware, "_step", lambda *a: None), mock.patch.object(
-            firmware.subprocess, "run", return_value=mock.Mock(stdout="\n".join(lines + ["C1 firmware reads: x"]))
+            firmware.subprocess, "run", return_value=mock.Mock(stdout="\n".join(lines + ["firmware reads: x"]))
         ):
             c = firmware.firmware_check(Path(tempfile.mkdtemp()))
         self.assertEqual(c.status, FAIL)

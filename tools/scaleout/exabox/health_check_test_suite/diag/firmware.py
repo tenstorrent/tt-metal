@@ -41,7 +41,7 @@ def firmware_check(d: Path) -> Check:
     argv = [sys.executable, prog, "judge", *(str(d / f) for f in ("trays.txt", "spi.jsonl", "eth.jsonl"))]
     judged = subprocess.run(argv, capture_output=True, text=True, timeout=FW_READ_S).stdout.splitlines()
     found = [ln for ln in judged if " FAIL " in ln or " WARN " in ln]
-    summary = next((ln.split(": ", 1)[1] for ln in judged if ln.startswith("C1 firmware reads: ")), "not checked")
+    summary = next((ln.split(": ", 1)[1] for ln in judged if ln.startswith("firmware reads: ")), "not checked")
     status = FAIL if any(" FAIL " in ln for ln in found) else WARN if found else PASS if "ok" in summary else SKIP
     data = {"findings": found, "not_checked": [ln for ln in judged if " INFO " in ln], "dir": str(d)}
     return Check(name="firmware_reads", status=status, details="; ".join([summary, *found])[:400], data=data, ip="fw")

@@ -180,8 +180,8 @@ def errlines(what, errs, n, at, dflt):
     by = {}
     for r in errs:
         by.setdefault(r.get("err") or dflt, []).append(r["bdf"])
-    return [f"C1 INFO {what} on {at(b)}: {TIMEOUT}" for b in by.pop(TIMEOUT, [])] + [
-        f"C1 INFO {what} not checked"
+    return [f"firmware INFO {what} on {at(b)}: {TIMEOUT}" for b in by.pop(TIMEOUT, [])] + [
+        f"firmware INFO {what} not checked"
         + ("" if len(bs) == n else " on " + ", ".join(at(b) for b in sorted(bs)))
         + f": {why}"
         for why, bs in by.items()
@@ -201,7 +201,7 @@ def judge_spi(recs, at):
         return out, "SPI images not checked"
     if all(a != b for c in rows.values() for a, b in c["it"].values()):
         out.append(
-            "C1 INFO not checked: layout not recognised (SPI boot-fs: every descriptor and image on every chip "
+            "firmware INFO not checked: layout not recognised (SPI boot-fs: every descriptor and image on every chip "
             "mismatched)"
         )
         return out, "SPI images not checked (layout not recognised)"
@@ -211,10 +211,12 @@ def judge_spi(recs, at):
         name = k[0] + (" " + k[1] if k[1] else "")
         if bad and len(bad) == len(has):
             out.append(
-                f"C1 INFO SPI image {name}: checksum differs from the stored one on all {len(has)} chips, not judged"
+                f"firmware INFO SPI image {name}: checksum differs from the stored one on all {len(has)} chips, not judged"
             )
             continue
-        out += [f"C1 SPI FAIL {at(b)} image {name}: crc read 0x{has[b][0]:08x} stored 0x{has[b][1]:08x}" for b in bad]
+        out += [
+            f"firmware SPI FAIL {at(b)} image {name}: crc read 0x{has[b][0]:08x} stored 0x{has[b][1]:08x}" for b in bad
+        ]
     img = [v for c in rows.values() for k, v in c["it"].items() if not k[1]]
     nd = [v for c in rows.values() for k, v in c["it"].items() if k[1]]
     voted = differ = 0  # the stored image checksums voted across the chips, board-specific tags left out
@@ -225,13 +227,16 @@ def judge_spi(recs, at):
             continue
         voted, off = voted + 1, [b for b in sorted(v) if v[b] != m]
         differ += len(off)
-        out += [f"C1 WARN {at(b)} image {t}: stored crc 0x{v[b]:08x}, {cnt}/{len(v)} chips have 0x{m:08x}" for b in off]
+        out += [
+            f"firmware WARN {at(b)} image {t}: stored crc 0x{v[b]:08x}, {cnt}/{len(v)} chips have 0x{m:08x}"
+            for b in off
+        ]
     ts = {b: tuple(fd["tag"] for fd in c["fds"]) for b, c in rows.items()}
     m, cnt = majority(list(ts.values()))
     for b, mine in sorted(ts.items()):
         if m is not None and mine != m:
             out.append(
-                f"C1 WARN {at(b)}: boot-fs image list differs from {cnt}/{len(ts)} chips (missing "
+                f"firmware WARN {at(b)}: boot-fs image list differs from {cnt}/{len(ts)} chips (missing "
                 f"{','.join(t for t in m if t not in mine) or '-'}, extra {','.join(t for t in mine if t not in m) or '-'})"
             )
     late = f", {late} not read in time" if late else ""
@@ -250,40 +255,40 @@ def judge_eth(recs, at):
         es = "ETH mailboxes not checked"
     elif not any(sane(e) for e in cores):
         out.append(
-            "C1 INFO not checked: layout not recognised (ETH mailbox: no core reads a known version and "
+            "firmware INFO not checked: layout not recognised (ETH mailbox: no core reads a known version and "
             "heartbeat signature)"
         )
         es = "ETH mailboxes not checked (layout not recognised)"
     else:
         out += [
-            f"C1 WARN {at(r['bdf'])}: ETH mailbox not sane on cores {b} (version or heartbeat signature)"
+            f"firmware WARN {at(r['bdf'])}: ETH mailbox not sane on cores {b} (version or heartbeat signature)"
             for r in ok
             if (b := names(r, lambda e: not sane(e)))
         ]
         vs = {r["bdf"]: max(set(vl := [e[2] & 0xFFFFFF for e in r["eth"]]), key=vl.count) for r in ok}
         m, cnt = majority(list(vs.values()))
         out += [
-            f"C1 WARN {at(b)}: ETH firmware {ver_s(vs[b])}, {cnt}/{len(vs)} chips have {ver_s(m)}"
+            f"firmware WARN {at(b)}: ETH firmware {ver_s(vs[b])}, {cnt}/{len(vs)} chips have {ver_s(m)}"
             for b in sorted(vs)
             if m is not None and vs[b] != m
         ]
         out += [
-            f"C1 WARN {at(r['bdf'])}: ETH firmware differs between cores ({b} not {ver_s(vs[r['bdf']])})"
+            f"firmware WARN {at(r['bdf'])}: ETH firmware differs between cores ({b} not {ver_s(vs[r['bdf']])})"
             for r in ok
             if (b := names(r, lambda e: sane(e) and e[2] & 0xFFFFFF != vs[r["bdf"]]))
         ]
         hb = [e for e in cores if e[5] == PORT_UP]  # heartbeat: only cores whose port is up
         stuck = sum(e[3] == e[4] for e in hb)
         if not hb:
-            out.append(f"C1 INFO ETH heartbeat not judged: no port up on any of {len(cores)} cores")
+            out.append(f"firmware INFO ETH heartbeat not judged: no port up on any of {len(cores)} cores")
         elif stuck == len(hb):
             out.append(
-                f"C1 INFO ETH heartbeat did not advance on any of {len(hb)} cores between two reads, not "
+                f"firmware INFO ETH heartbeat did not advance on any of {len(hb)} cores between two reads, not "
                 f"judged (the firmware may not update it)"
             )
         else:
             out += [
-                f"C1 WARN {at(r['bdf'])}: ETH heartbeat not advancing on cores {b}"
+                f"firmware WARN {at(r['bdf'])}: ETH heartbeat not advancing on cores {b}"
                 for r in ok
                 if (b := names(r, lambda e: e[5] == PORT_UP and e[3] == e[4]))
             ]
@@ -294,17 +299,19 @@ def judge_eth(recs, at):
     tl = [r for r in ok if r.get("tlb")]
     if not tl:
         why = next((r["tlb_err"] for r in ok if r.get("tlb_err")), "no register read")
-        return out + [f"C1 INFO TLB not checked: {why}"], es, "TLB not checked"
+        return out + [f"firmware INFO TLB not checked: {why}"], es, "TLB not checked"
     win = lambda w: ((v := w[0] | w[1] << 32 | w[2] << 64) >> 43 & 63, v >> 49 & 63, v & (1 << 43) - 1)  # noqa: E731
     hit = {r["bdf"]: (*r["tlb_req"][:2], r["tlb_req"][2] >> 21) in map(win, r["tlb"]) for r in tl}
     if not any(hit.values()):
-        out.append("C1 INFO not checked: layout not recognised (TLB: no config register holds the reader's window)")
+        out.append(
+            "firmware INFO not checked: layout not recognised (TLB: no config register holds the reader's window)"
+        )
         return out, es, "TLB not checked (layout not recognised)"
     for r in sorted(tl, key=lambda r: r["bdf"]):
         if not hit[r["bdf"]]:
             x, y, a = r["tlb_req"]
             out.append(
-                f"C1 WARN {at(r['bdf'])}: no TLB config register reads back the window requested ({x},{y} 0x{a:x})"
+                f"firmware WARN {at(r['bdf'])}: no TLB config register reads back the window requested ({x},{y} 0x{a:x})"
             )
     return out, es, f"TLB {sum(hit.values())}/{len(hit)} match"
 
@@ -322,12 +329,12 @@ def judge(trays, spi_p, eth_p):
     ):
         recs, why = load(p)
         try:
-            o, *s = fn(recs) if recs else ([f"C1 INFO {what} not checked: {why}"], *dflt)
+            o, *s = fn(recs) if recs else ([f"firmware INFO {what} not checked: {why}"], *dflt)
         except Exception as e:
-            o, *s = [f"C1 INFO {what} not checked: {_err(e)}"], *dflt
+            o, *s = [f"firmware INFO {what} not checked: {_err(e)}"], *dflt
         lines += o
         sums += s
-    print("".join(f"{l}\n" for l in lines) + "C1 firmware reads: " + ", ".join(sums))
+    print("".join(f"{l}\n" for l in lines) + "firmware reads: " + ", ".join(sums))
 
 
 if __name__ == "__main__":
@@ -340,4 +347,4 @@ if __name__ == "__main__":
         else:
             sys.exit("usage: fw_reads.py spi|eth <chips.txt> | judge <trays.txt> <spi.jsonl> <eth.jsonl>")
     except Exception as e:  # never a crash: a device step's error line, the judge's INFO line
-        print(json.dumps({"err": _err(e)}) if a[:1] != ["judge"] else f"C1 INFO firmware reads not checked: {_err(e)}")
+        print(json.dumps({"err": _err(e)}) if a[:1] != ["judge"] else f"firmware INFO reads not checked: {_err(e)}")

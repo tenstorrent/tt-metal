@@ -121,7 +121,7 @@ DETAIL_RICH = {
     "hsc_input_status",
     "pcie_enum_count_after_tests",
     "pcie_aer_delta",
-    "c8_telemetry",
+    "telemetry_ranges",
     "erisc_debug",
 }
 

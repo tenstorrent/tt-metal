@@ -92,7 +92,7 @@ class TestThermalAndTelemetry(unittest.TestCase):
     def test_healthy_unit_passes(self):
         out = _checks([_good(b) for b in all_bdfs()])
         self.assertEqual(out["asic_thermal_precheck"].status, PASS)
-        self.assertEqual(out["c8_telemetry"].status, PASS)
+        self.assertEqual(out["telemetry_ranges"].status, PASS)
         self.assertEqual(out["asic_thermal_precheck"].data["ignored"], [])
 
     def test_garbage_readings_are_ignored_not_judged(self):
@@ -101,7 +101,7 @@ class TestThermalAndTelemetry(unittest.TestCase):
             devs[0]["board_info"]["bus_id"], asic_temperature="65535", power="0", current="n/a", voltage="-1"
         )
         out = _checks(devs)
-        self.assertEqual(out["c8_telemetry"].status, PASS)
+        self.assertEqual(out["telemetry_ranges"].status, PASS)
         self.assertEqual(len(out["asic_thermal_precheck"].data["ignored"]), 4)
         self.assertIn("4 implausible readings ignored", out["asic_thermal_precheck"].details)
 
@@ -153,10 +153,10 @@ class TestThermalAndTelemetry(unittest.TestCase):
         self.assertIn("0000:01:00.0 (UBB1/U1)", c.details)
         self.assertIn("0000:42:00.0 (UBB2/U2)", c.details)
 
-    def test_c8_flags_each_reading_with_tray_and_asic(self):
+    def test_telemetry_flags_each_reading_with_tray_and_asic(self):
         devs = [_good(b) for b in all_bdfs()]
         devs[0] = _dev("0000:01:00.0", asic_temperature="76", power="321", current="401", voltage="0.60")
-        c = _checks(devs)["c8_telemetry"]
+        c = _checks(devs)["telemetry_ranges"]
         self.assertEqual(c.status, WARN)
         self.assertEqual(
             [(f["bdf"], f["tray"], f["asic"], f["why"]) for f in c.data["flagged"]],

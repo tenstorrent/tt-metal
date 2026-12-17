@@ -390,12 +390,12 @@ class TestHscJudge(unittest.TestCase):
         self.assertTrue(
             out[1].startswith("HSC FAIL tray 4 (81:00.0-88:00.0) HSC 0x40: VIN_UV_WARN latched during busbar")
         )
-        self.assertEqual(self.f.run("stage-end", "C9"), [])  # already named
+        self.assertEqual(self.f.run("stage-end", "heavy"), [])  # already named
         self.f.set(1, 0x40, 0x7C, "10")
         self.assertEqual(
-            self.f.run("stage-end", "C9"),
+            self.f.run("stage-end", "heavy"),
             [
-                "HSC FAIL tray 1 (01:00.0-08:00.0) HSC 0x40: VIN_UV_FAULT latched during C9 "
+                "HSC FAIL tray 1 (01:00.0-08:00.0) HSC 0x40: VIN_UV_FAULT latched during heavy "
                 "(clear before; STATUS_INPUT 0x00 -> 0x10, STATUS_WORD 0x0000 -> 0x0000)"
             ],
         )
@@ -412,8 +412,8 @@ class TestHscJudge(unittest.TestCase):
         self.assertEqual(list(end[0]["unread"]), ["4:0x42"])
         self.assertNotIn("4:0x42", end[0]["read"])
         self.assertIn("2:0x40", end[0]["read"])
-        self.f.run("stage-end", "C9")  # a stage end of its own: one more record
-        self.assertEqual([r["step"] for r in captures.hsc_record(self.f.d / "out")], ["busbar", "C9"])
+        self.f.run("stage-end", "heavy")  # a stage end of its own: one more record
+        self.assertEqual([r["step"] for r in captures.hsc_record(self.f.d / "out")], ["busbar", "heavy"])
 
     def test_a_trip_is_kept_with_the_part_whose_read_set_it(self):
         self.f.run("stage-start")
@@ -432,19 +432,21 @@ class TestHscJudge(unittest.TestCase):
         self.f.set(1, 0x40, 0xA6, "b8 0b")  # 3000 x 1/16 = 187.5 A, under the 219 A warn
         self.f.set(1, 0x42, 0xA6, "d8 0d")  # 221.5 A, over the warn
         with mock.patch.object(captures, "log") as lg:
-            found = self.f.run("stage-end", "C9")
+            found = self.f.run("stage-end", "heavy")
         self.assertFalse([x for x in found if "HSC peak" in x], found)  # information: never a finding of the run
         live = (self.f.d / "out" / "captures" / "peaks.live").read_text().splitlines()  # what the caller's run log gets
         self.assertEqual(len(live), 2, live)
-        self.assertTrue(live[0].startswith("stage-end\tC9\tHSC peak after C9: IOUT peak A (A6h) t1/0x40 187.5 "), live)
         self.assertTrue(
-            live[1].startswith("stage-end\tC9\tHSC peak vs limits after C9, A (A6h of 4Ah warn / 46h trip): ")
+            live[0].startswith("stage-end\theavy\tHSC peak after heavy: IOUT peak A (A6h) t1/0x40 187.5 "), live
+        )
+        self.assertTrue(
+            live[1].startswith("stage-end\theavy\tHSC peak vs limits after heavy, A (A6h of 4Ah warn / 46h trip): ")
         )
         said = [c.args[0] for c in lg.call_args_list]
-        peak = [x for x in said if x.startswith("HSC peak after C9: IOUT peak A (A6h) ")]
+        peak = [x for x in said if x.startswith("HSC peak after heavy: IOUT peak A (A6h) ")]
         self.assertEqual(len(peak), 1, said)
         self.assertRegex(peak[0], r"IOUT peak A \(A6h\) t1/0x40 187\.5 t1/0x42 221\.5 .*; TEMP peak C \(AFh\) t1/0x40 ")
-        vs = [x for x in said if x.startswith("HSC peak vs limits after C9")]
+        vs = [x for x in said if x.startswith("HSC peak vs limits after heavy")]
         self.assertEqual(len(vs), 1, said)
         self.assertIn("t1/0x40 187.5 of warn 219 / trip 228.0 (82% of trip)", vs[0])
         self.assertIn("t1/0x42 221.5 of warn 219 / trip 228.0 (97% of trip)", vs[0])
@@ -516,12 +518,12 @@ class TestHscJudge(unittest.TestCase):
         self.f.run("stage-start")
         self.assertFalse(self.f.clears())  # off by default
         f2 = Fake(self)
-        f2.run("reset", "C2", hsc_clear=True)
+        f2.run("reset", "restart", hsc_clear=True)
         f2.run("stage-start", hsc_clear=True)
         self.assertEqual(len(f2.clears()), 8)
         f3 = Fake(self)
         f3.set(2, 0x40, 0x79, "40 00")
-        f3.run("reset", "C2", hsc_clear=True)
+        f3.run("reset", "restart", hsc_clear=True)
         self.assertFalse(f3.clears())
 
     def test_no_route_reads_nothing(self):
@@ -696,7 +698,7 @@ class TestWrites(unittest.TestCase):
         self.f.drop("0000:02:00.0")
         with mock.patch.object(captures, "root_cmd", lambda c: (c, "")):
             self.f.run("after", "mix", "fail")
-            self.f.run("reset", "C2")
+            self.f.run("reset", "restart")
             self.f.run("stage-end")
         writes = [c for c in self.f.calls if c.startswith("raw 0x06 0x52") and c.split()[5] == "0x00"]
         self.assertEqual(writes, [])
@@ -949,7 +951,7 @@ class TestJudgeBounds(unittest.TestCase):
                 f = self.fake()
                 f.run("stage-start")
                 if reset:
-                    f.run("reset", "C2")
+                    f.run("reset", "restart")
                 (f.d / "out" / "captures" / "power.tsv").write_text(rows(time.time()))
                 with mock.patch.object(captures, "log"):
                     out = [x for x in f.run("stage-end") if x.startswith("12V FAIL")]
@@ -975,15 +977,15 @@ class TestJudgeBounds(unittest.TestCase):
                     for a in captures.HSC_ADDRS:
                         f.set(t, a, 0xA6, "40 06")
                 f.set(1, 0x40, 0xA6, peak)
-                out = [x for x in f.run("stage-end", "C9") if "above the median" in x]
+                out = [x for x in f.run("stage-end", "heavy") if "above the median" in x]
                 self.assertEqual(len(out), want, out)
 
     def test_peak_at_warn_limit_warns(self):
         f = self.fake()
         f.run("stage-start")
         f.set(1, 0x42, 0xA6, "c0 0d")  # 3520 x 1/16 = 220 A
-        out = " | ".join(f.run("stage-end", "C9"))
-        self.assertIn("HSC WARN tray 1 (01:00.0-08:00.0) HSC 0x42: IOUT peak 220.0 A during C9", out)
+        out = " | ".join(f.run("stage-end", "heavy"))
+        self.assertIn("HSC WARN tray 1 (01:00.0-08:00.0) HSC 0x42: IOUT peak 220.0 A during heavy", out)
         self.assertIn("margin to the trip 8.0 A; WARN only, not a tray verdict", out)
         self.assertNotIn("marginal", out)
 
@@ -1022,7 +1024,7 @@ class TestJudgeBounds(unittest.TestCase):
 
     def test_stage_start_read_clears_the_peak_registers(self):
         f = self.fake()
-        f.run("reset", "C2")  # the run start reads READ_IOUT_PEAK too
+        f.run("reset", "restart")  # the run start reads READ_IOUT_PEAK too
         f.calls.clear()
         f.run("stage-start")
         for code in ("0xa6", "0xaf"):
@@ -1041,12 +1043,12 @@ class TestJudgeBounds(unittest.TestCase):
                 f = self.fake(warn=f"{warn & 255:02x} {warn >> 8:02x}")
                 f.run("stage-start")
                 f.set(1, 0x40, 0xA6, "80 3e")  # 1000 A
-                out = [x for x in f.run("stage-end", "C9") if "IOUT_OC_WARN_LIMIT" in x]
+                out = [x for x in f.run("stage-end", "heavy") if "IOUT_OC_WARN_LIMIT" in x]
                 self.assertEqual(len(out), want, out)
         f = self.fake(trip="88 13")  # 5000 A: an implausible fault limit reads as not read
         f.run("stage-start")
         f.set(1, 0x40, 0xA6, "c0 0d")  # 220 A, over the 219 A warn limit
-        out = [x for x in f.run("stage-end", "C9") if "IOUT_OC_WARN_LIMIT" in x]
+        out = [x for x in f.run("stage-end", "heavy") if "IOUT_OC_WARN_LIMIT" in x]
         self.assertEqual(len(out), 1, out)
         self.assertIn("IOUT_OC_FAULT_LIMIT (46h) not read", out[0])
 
@@ -1156,7 +1158,7 @@ class TestOnceAndFlags(unittest.TestCase):
             f.run("after", "mix", "-")
         ev.assert_not_called()
         self.assertNotIn("chips lost", " ".join(c.args[0] for c in log.call_args_list))
-        f.run("reset", "C2")
+        f.run("reset", "restart")
         self.assertFalse((cap / "removed.txt").exists())  # the reset brings it back
 
     def test_the_hang_guard_is_on_by_default_and_has_an_opt_out(self):
@@ -1254,10 +1256,10 @@ class TestOnceAndFlags(unittest.TestCase):
             (bad / "config").write_bytes(b"\xff" * 6)
             f.run("after", "mix", "-")
             f.run("after", "mix", "-")  # the same tray: not again
-            f.run("reset", "C2")
-            f.run("reset", "C2")  # the same reset step: not again
+            f.run("reset", "restart")
+            f.run("reset", "restart")  # the same reset step: not again
         self.assertEqual(order[0], ("evidence", "the end of mix", [1]))
-        self.assertEqual([o[1] for o in order if o[0] == "evidence"], ["the end of mix", "the C2 reset"])
+        self.assertEqual([o[1] for o in order if o[0] == "evidence"], ["the end of mix", "the restart reset"])
 
 
 class TestTripDump(unittest.TestCase):
