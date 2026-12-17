@@ -361,9 +361,21 @@ static Mm2dProgram build_sparse_program(
     const uint32_t stride = sparse_stride(sp);
     const uint32_t sp_cb0 = sparse_scratch_bytes(sp, false);
     const uint32_t sp_cb1 = sparse_scratch_bytes(sp, true);
+    // SPM2: the multicast activation (sp.mc): each group's s column parts on one row segment (gpr groups per row), its
+    // first core reads the item's activation blocks and multicasts them to the other s - 1 (mm2d_in0_sender's row
+    // multicast, as tt-metal's in0 sender); the receivers run amm_sp_in0r.cpp (the same item list, tt-metal's
+    // receiver handshake). Without it core i = g s + x row-major, every core its own reader.
+    const bool mc = sp.mc && s > 1;
+    const uint32_t gpr = std::max<uint32_t>(1, w.gx / s);
+    TT_FATAL(!mc || (s <= w.gx && G <= gpr * w.gy), "automatmul sparse: {} groups of {} on rows of {}", G, s, w.gx);
     std::vector<Core> cores;
     for (uint32_t i = 0; i < s * G; ++i) {
-        cores.emplace_back(i % w.gx, i / w.gx);
+        const uint32_t x = i % s, g = i / s;
+        cores.push_back(mc ? Core{(g % gpr) * s + x, g / gpr} : Core{i % w.gx, i / w.gx});
+    }
+    std::vector<Core> snd_cores, rcv_cores;
+    for (uint32_t i = 0; i < s * G; ++i) {
+        (!mc || i % s == 0 ? snd_cores : rcv_cores).push_back(cores[i]);
     }
     const CoreRangeSet all = hw::rects_crs(cores);
     // amm_sparse.h build_list's arguments: entries per row (E, or k for the index row), indexed, in0 batch = t
@@ -375,7 +387,7 @@ static Mm2dProgram build_sparse_program(
     const std::string sp_rd = LOCK_RD_SPLIT ? "1024" : "16384";
     // in0: as the batched mode's (ct 0-27 tt-metal's layout, IN0_DRAM at 28), then the mask accessor
     std::vector<uint32_t> in0_ct{1, Kt, ibw, pcm * Kt, ibw, pcm, pcm * ibw, 0, 0, 0, 0, 0, nb, 1, 1, SEM_IN0_S, SEM_IN0_R,
-                                 0, 0, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
+                                 mc ? s - 1 : 0, mc ? s - 1 : 0, Mt * Kt, 1, 1, 0, 0, 0, 1, 0, 0};
     in0_ct.push_back(io.in_l1 ? 0 : 1);  // IN0_DRAM
     if (io.in_sharded) {  // SPM: AMM_IN0_ACC's accessor args at ct 29
         in0_ct.insert(in0_ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
@@ -392,19 +404,36 @@ static Mm2dProgram build_sparse_program(
     std::vector<uint32_t> comp_ct{ibw, pcm / sh, pcm * ibw, sh * ibw, nsw, pcn * ibw, pcn, nb, 1,
                                   1,   sh,       sw,        sh * sw,  1,   pcm * pcn, 0,   0,  0};
     using RT = std::map<Core, std::vector<uint32_t>>;
-    RT rt0, rt1;
+    RT rt0, rt1, rtr;
     Mm2dProgram out;
     for (uint32_t i = 0; i < s * G; ++i) {
         const uint32_t x = i % s, g = i / s;
         const Core cc = cores[i];
-        rt0[cc] = {io.a_addr, 0, 0, 0, 0, 0, Mt, io.sp_addr, g};
+        if (mc && x > 0) {  // SPM2: a receiver: its group's sender (NoC coordinates), the mask, the group
+            const Core sc = cores[i - x];
+            const auto& v = w.co.at({sc.first, sc.second});
+            rtr[cc] = {v[0], v[1], io.sp_addr, g};
+            out.io_slots.push_back(IoSlot{3, cc, 2, 4, 0});
+        } else {
+            uint32_t r[4] = {0, 0, 0, 0};
+            if (mc) {  // the receivers' row segment on NoC1: from its east end to the core after the sender
+                const Core e0 = cores[i + s - 1], e1 = cores[i + 1];
+                const auto& ve = w.co.at({e0.first, e0.second});
+                const auto& vb = w.co.at({e1.first, e1.second});
+                r[0] = ve[0];
+                r[1] = ve[1];
+                r[2] = vb[0];
+                r[3] = vb[1];
+            }
+            rt0[cc] = {io.a_addr, 0, r[0], r[1], r[2], r[3], Mt, io.sp_addr, g};
+            out.io_slots.push_back(IoSlot{0, cc, 0, 0, 0});
+            out.io_slots.push_back(IoSlot{0, cc, 7, 4, 0});
+        }
         rt1[cc] = {io.w_addr, x * pcn, io.out_addr, x * pcn, io.sp_addr, g};
         if (bias) {
             rt1[cc].push_back(io.bias_addr);
             out.io_slots.push_back(IoSlot{1, cc, 6, 3, 0});
         }
-        out.io_slots.push_back(IoSlot{0, cc, 0, 0, 0});
-        out.io_slots.push_back(IoSlot{0, cc, 7, 4, 0});
         out.io_slots.push_back(IoSlot{1, cc, 0, 1, 0});
         out.io_slots.push_back(IoSlot{1, cc, 2, 2, 0});
         out.io_slots.push_back(IoSlot{1, cc, 4, 4, 0});
@@ -422,11 +451,14 @@ static Mm2dProgram build_sparse_program(
     {
         KernelDescriptor k;
         k.kernel_source = kdir + "/mm2d_in0_sender.cpp";
-        k.core_ranges = all;
+        k.core_ranges = hw::rects_crs(snd_cores);
         k.compile_time_args = in0_ct;
         k.runtime_args = to_rt(rt0);
-        k.defines = {{"SKIP_MCAST", "1"}, {"IN0_NSLOT", std::to_string(dbuf0)}, {"IN0_PFCAP", "32"}, {"IN0_PFMIN", "48"},
+        k.defines = {{"IN0_NSLOT", std::to_string(dbuf0)}, {"IN0_PFCAP", "32"}, {"IN0_PFMIN", "48"},
                      {"AMM_SPARSE", "1"}, {"AMM_SP_ACC_OFF", std::to_string(sp_acc_off)}, {"AMM_SP_RD_MAX", sp_rd}};
+        if (!mc) {
+            k.defines.emplace(k.defines.begin(), "SKIP_MCAST", "1");
+        }
         if (sp.res) {
             k.defines.emplace_back("AMM_SP_RES", "1");
         }
@@ -504,6 +536,32 @@ static Mm2dProgram build_sparse_program(
                                      {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
         k.config = cc;
         pd.kernels.push_back(std::move(k));
+    }
+    if (mc) {  // SPM2: the receivers (kernel 3): the item list, then tt-metal's in0 receiver handshake per block
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/amm_sp_in0r.cpp";
+        k.core_ranges = hw::rects_crs(rcv_cores);
+        k.compile_time_args = {pcm * ibw, nb, SEM_IN0_S, SEM_IN0_R};
+        k.compile_time_args.insert(k.compile_time_args.end(), io.sp_accessor_ct.begin(), io.sp_accessor_ct.end());
+        k.runtime_args = to_rt(rtr);
+        k.defines = {{"AMM_SP_RD_MAX", sp_rd}};
+        if (sp.res) {
+            k.defines.emplace_back("AMM_SP_RES", "1");
+        }
+        if (LOCK_RD_SPLIT) {
+            k.defines.emplace_back("AMM_RD1", "1");
+        }
+        k.named_compile_time_args = {{"cb_in0", 0}, {"cb_sparsity", 6}};
+        k.named_compile_time_args.insert(k.named_compile_time_args.end(), sp_named.begin(), sp_named.end());
+        k.config = dm(DataMovementProcessor::RISCV_1, NOC::NOC_1);
+        pd.kernels.push_back(std::move(k));
+        for (uint32_t i = 0; i < 2; ++i) {  // SEM_IN0_S (0), SEM_IN0_R (1)
+            SemaphoreDescriptor sd;
+            sd.id = i;
+            sd.core_ranges = all;
+            sd.initial_value = 0;
+            pd.semaphores.push_back(sd);
+        }
     }
     pd.cbs.push_back(cb(pcm * ibw * dbuf0 * in0_tb, all, 0, hw::dt_format(epi.idt), in0_tb, tdesc));
     pd.cbs.push_back(cb(pcn * ibw * dbuf1 * in1_tb, all, 1, weight_format(w.wdtype), in1_tb));

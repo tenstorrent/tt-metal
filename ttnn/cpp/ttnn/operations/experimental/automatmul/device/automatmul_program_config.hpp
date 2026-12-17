@@ -62,11 +62,12 @@ struct AutomatmulSparse {
     uint32_t cap = 0;         // a compact output [1, nnz, M, N]: nnz slots, item j of group g at slot g + j G
     bool res = false;         // SPM: the resident activation (the in0 CB holds the row block; same-row items replay)
     uint32_t in1_slots = 0;   // SPM2: the weight's read-ahead slots (plan_sparse; 0: sparse_in1_slots' default)
+    bool mc = false;          // SPM2: the activation multicast along each group's row segment (one reader per group)
 
     static constexpr auto attribute_names = std::forward_as_tuple(
-        "T", "E", "D0", "pages", "page_bytes", "k", "a_sparse", "zero_fill", "cap", "res", "in1_slots");
+        "T", "E", "D0", "pages", "page_bytes", "k", "a_sparse", "zero_fill", "cap", "res", "in1_slots", "mc");
     auto attribute_values() const {
-        return std::forward_as_tuple(T, E, D0, pages, page_bytes, k, a_sparse, zero_fill, cap, res, in1_slots);
+        return std::forward_as_tuple(T, E, D0, pages, page_bytes, k, a_sparse, zero_fill, cap, res, in1_slots, mc);
     }
 };
 // the scratch layout of kernels/amm_sparse.h build_list (build_sparse_program's CBs 6 / 7, cost2d::plan_sparse's L1):
