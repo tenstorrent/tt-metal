@@ -187,7 +187,8 @@ void MoeRoutingIndexAllGatherMeshWorkloadFactory::override_runtime_arguments(
     const auto grid = t.x.device()->compute_with_storage_grid_size();
     const CoreCoord index_grid(grid.x, grid.y - all_gather_rows(op.all_gather, t.x, out[4]));
     const auto words =
-        routing_index_row_words({.indices = t.indices, .global_expert_idx_table = t.global_expert_idx_table}, index_grid);
+        routing_index_row_words(
+            op.index, {.indices = t.indices, .global_expert_idx_table = t.global_expert_idx_table}, index_grid);
     const uint32_t rows_arg = routing_index_rows_arg(index_grid);
     for (auto& [range, program] : cached_workload.workload.get_programs()) {
         apply_all_gather_part_runtime_args(program, op.all_gather, op.all_gather_inputs.input_tensor, kIndexKernels);
@@ -273,6 +274,7 @@ ttsl::hash::hash_t MoeRoutingIndexAllGatherDeviceOperation::compute_program_hash
         op.index.ring_size,
         op.index.experts_per_device,
         op.index.row_capacity,
+        op.index.entries_capacity,
         ag.dim,
         ag.num_links,
         ag.ring_size,
@@ -305,7 +307,8 @@ std::vector<ttnn::Tensor> moe_routing_index_all_gather(
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
     std::optional<uint32_t> num_buffers_per_channel,
-    uint32_t row_capacity) {
+    uint32_t row_capacity,
+    uint32_t entries_capacity) {
     namespace pc = ttnn::operations::experimental::moe_block::per_core_routed_expert;
     using Op = pc::MoeRoutingIndexAllGatherDeviceOperation;
     auto [ag, ag_inputs] = pc::all_gather_part_args(
@@ -325,7 +328,8 @@ std::vector<ttnn::Tensor> moe_routing_index_all_gather(
                 {.num_experts = num_experts,
                  .ring_size = ring_size,
                  .experts_per_device = experts_per_device,
-                 .row_capacity = row_capacity},
+                 .row_capacity = row_capacity,
+                 .entries_capacity = entries_capacity},
             .all_gather = std::move(ag),
             .all_gather_inputs = std::move(ag_inputs)},
         Op::tensor_args_t{.indices = indices, .global_expert_idx_table = global_expert_idx_table, .x = x});

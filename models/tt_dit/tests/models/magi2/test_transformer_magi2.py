@@ -441,18 +441,18 @@ def test_moe_row_chunks(mesh_device, chunk_rows):
                     f"max |diff| {(a - b).abs().max():.3g}")  # fmt: skip
         assert same > 0.9999, (i, same)
     (full, (r_full,), _), (chunked, r_chunks, plan) = outs[True, 0], outs[True, chunk_rows]
-    assert plan is not None and len(r_chunks) == len(plan.starts), (len(r_chunks), plan and plan.starts)
-    rl, c = rows // tp, plan.c
+    assert plan is not None and len(r_chunks) == len(plan.chunks), (len(r_chunks), plan and plan.chunks)
+    rl = rows // tp
     r_full = r_full.view(r_full.shape[1], sp, rows, -1)
-    for start, r in zip(plan.starts, r_chunks):
-        idx = torch.cat([t * rl + start + torch.arange(c) for t in range(tp)])
-        r = r.view(r.shape[1], sp, tp * c, -1)
+    for (start, n), r in zip(plan.chunks, r_chunks):
+        idx = torch.cat([t * rl + start + torch.arange(n) for t in range(tp)])
+        r = r.view(r.shape[1], sp, tp * n, -1)
         differ = int((r != r_full[:, :, idx]).sum())
         assert differ == 0, f"chunk at {start}: {differ} routing values differ"
     for i, (a, b) in enumerate(zip(full, chunked)):
         same = (a.view(-1) == b.view(-1)).float().mean().item()
-        logger.info(f"MOE CHUNKS {chunk_rows} sequence {i}: {len(plan.starts)} chunks of {c * tp} rows (starts "
-                    f"{plan.starts}), bit-identical values {same:.6f}, max |diff| {(a - b).abs().max():.3g}")  # fmt: skip
+        logger.info(f"MOE CHUNKS {chunk_rows} sequence {i}: chunks (first local row, rows) {plan.chunks}, "
+                    f"bit-identical values {same:.6f}, max |diff| {(a - b).abs().max():.3g}")  # fmt: skip
         assert_quality(a, b, pcc=0.99999, relative_rmse=0.004)
     block.release_masks()
 
@@ -553,6 +553,50 @@ def test_ag_matmul_chunks(mesh_device):
     a, b = outs
     logger.info(f"AG CHUNKS bit-identical {(a == b).float().mean().item():.6f}, max |diff| {(a - b).abs().max():.3g}")
     assert_quality(a, b, **BF16)
+
+
+@GALAXY
+@pytest.mark.timeout(2400)
+def test_moe_load_capacity(mesh_device):
+    """The MoE layers' expert output sized by the load capacity (CoreMultiHeadMoE.load_capacity) vs every route's:
+    bit-identical model output; with routing skewed onto a few experts (their router bias raised) a call needs more
+    rows than the capacity, the forward is run again with every route's rows, and the output is again the same."""
+    P, _ = shim.load()
+    gen = torch.Generator().manual_seed(61)
+    layout = mesh_layout(mesh_device)
+    acfg = _adapter_config(P)
+    ref_pre, ref_post = P.PreAdapter(acfg).eval(), P.PostAdapter(acfg).eval()
+    shim.randomize_(ref_pre, gen)
+    shim.randomize_(ref_post, gen)
+    state = {f"pre_adapter.{k}": v for k, v in ref_pre.state_dict().items()}
+    state.update({f"post_adapter.{k}": v for k, v in ref_post.state_dict().items()})
+    for i in range(3):
+        state.update({f"block.layers.{i}.{k}": v for k, v in _ref_layer(P, i, gen).state_dict().items()})
+    model = tm.Magi2PreviewTransformer(layout, num_layers=3)
+    model.load_torch_state_dict(state)
+    moe = list(model.block.layers)[2].mlp.moe_mlp
+    seq = model.sequence(PREVIEW_VIDEO, PREVIEW_AUDIO, PREVIEW_TEXT)
+    video = torch.randn(seq.n_video, 48, generator=gen)
+    audio = torch.randn(PREVIEW_AUDIO, 64, generator=gen)
+    rows = model.prepare_text(seq, torch.randn(PREVIEW_TEXT, 5120, generator=gen))
+
+    def run(capacity):
+        moe.load_capacity = capacity
+        out = model.forward(seq, rows, video, audio, 700.0)
+        return out, model.last_moe_load
+
+    for skew in (False, True):
+        if skew:  # a few experts of every head win every row: one device's load far past the mean
+            bias = tensor.to_torch(moe.expert_bias.data, mesh_axes=[layout.tp_axis, None, None]).float()
+            bias[:, :, :6] += 100.0
+            moe.expert_bias.data = tensor.from_torch(bias, device=mesh_device, dtype=ttnn.float32,
+                                                     mesh_axes=[layout.tp_axis, None, None])  # fmt: skip
+        full, _ = run(None)
+        capped, load = run(2.0)
+        logger.info(f"MOE CAPACITY skew {skew}: fullest call needed {load:.3f} x its capacity")
+        assert (load > 1.0) == skew, load
+        for a, b in zip(full, capped):
+            assert torch.equal(a, b), f"skew {skew}: max |diff| {(a - b).abs().max():.3g}"
 
 
 @GALAXY

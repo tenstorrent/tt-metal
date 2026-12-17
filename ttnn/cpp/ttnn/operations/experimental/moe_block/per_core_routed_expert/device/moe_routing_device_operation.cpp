@@ -621,11 +621,16 @@ uint32_t index_rows(const Tensor& indices) {
 // k: a third of the routing's width (ids, then the weights' two halves)
 uint32_t index_top_k(const Tensor& indices) { return indices.logical_shape()[-1] / 3; }
 
-uint32_t x_row_index_entries(uint32_t rows, uint32_t top_k, uint32_t local) {
-    return tt::round_up(rows * top_k, REGION_ALIGN) + REGION_ALIGN * local;
+uint32_t x_row_index_entries(uint32_t rows, uint32_t top_k, uint32_t local, uint32_t capacity = 0) {
+    const uint32_t all = tt::round_up(rows * top_k, REGION_ALIGN) + REGION_ALIGN * local;
+    return capacity > 0 ? std::min(all, capacity) : all;
 }
 
 }  // namespace
+
+uint32_t routing_index_counts_width(const MoeRoutingIndexDeviceOperation::operation_attributes_t& op) {
+    return op.num_experts + (op.entries_capacity > 0 ? 16 : 0);
+}
 
 void MoeRoutingIndexDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& op, const tensor_args_t& t) {
@@ -640,6 +645,15 @@ void MoeRoutingIndexDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(op.num_experts > 0 && op.num_experts < 0xFFFF, "num_experts ({}) must be in [1, 65535)", op.num_experts);
     TT_FATAL(
         t.global_expert_idx_table.logical_shape()[-1] < 0xFFFF, "global_expert_idx_table has too many local experts");
+    TT_FATAL(
+        op.entries_capacity % REGION_ALIGN == 0,
+        "entries_capacity ({}) must be a multiple of {}",
+        op.entries_capacity,
+        REGION_ALIGN);
+    TT_FATAL(
+        op.entries_capacity == 0 || op.num_experts % 16 == 0,
+        "entries_capacity needs num_experts ({}) a multiple of 16",
+        op.num_experts);
     if (op.ring_size > 1) {
         TT_FATAL(op.ring_size <= 32, "ring_size ({}) must be at most 32", op.ring_size);
         TT_FATAL(op.experts_per_device > 0, "ring balancing needs experts_per_device");
@@ -649,14 +663,15 @@ void MoeRoutingIndexDeviceOperation::validate_on_program_cache_miss(
 MoeRoutingIndexDeviceOperation::spec_return_value_t MoeRoutingIndexDeviceOperation::compute_output_specs(
     const operation_attributes_t& op, const tensor_args_t& t) {
     const uint32_t top_k = index_top_k(t.indices);
-    const uint32_t entries =
-        x_row_index_entries(index_rows(t.indices), top_k, t.global_expert_idx_table.logical_shape()[-1]);
+    const uint32_t entries = x_row_index_entries(
+        index_rows(t.indices), top_k, t.global_expert_idx_table.logical_shape()[-1], op.entries_capacity);
     ttnn::Shape cri_shape = t.indices.logical_shape();
     cri_shape[-1] = top_k;
+    const uint32_t width = routing_index_counts_width(op);
     // combine_row_index is tiled like the routing, written and read a tile face at a time
     return {
-        rows_spec(ttnn::Shape({1, op.num_experts}), DataType::UINT32),
-        rows_spec(ttnn::Shape({1, op.num_experts}), DataType::UINT32),
+        rows_spec(ttnn::Shape({1, width}), DataType::UINT32),
+        rows_spec(ttnn::Shape({1, width}), DataType::UINT32),
         rows_spec(ttnn::Shape({1, entries}), DataType::UINT32),
         tiles_spec(cri_shape, DataType::UINT32)};
 }
@@ -687,7 +702,9 @@ uint32_t index_chunk_rows(uint32_t rows, uint32_t workers, bool ids_faces) {
 uint32_t routing_index_rows_arg(CoreCoord grid_size) { return 6 + grid_size.x * grid_size.y; }
 
 std::array<uint32_t, 5> routing_index_row_words(
-    const MoeRoutingIndexDeviceOperation::tensor_args_t& t, CoreCoord grid_size) {
+    const MoeRoutingIndexDeviceOperation::operation_attributes_t& op,
+    const MoeRoutingIndexDeviceOperation::tensor_args_t& t,
+    CoreCoord grid_size) {
     const uint32_t rows = index_rows(t.indices);
     const uint32_t workers = 2 * grid_size.x * grid_size.y;
     const uint32_t chunk_rows =
@@ -697,7 +714,8 @@ std::array<uint32_t, 5> routing_index_row_words(
         chunk_rows,
         tt::div_up(rows, chunk_rows),
         static_cast<uint32_t>(t.indices.logical_shape()[-2]),
-        x_row_index_entries(rows, index_top_k(t.indices), t.global_expert_idx_table.logical_shape()[-1])};
+        x_row_index_entries(
+            rows, index_top_k(t.indices), t.global_expert_idx_table.logical_shape()[-1], op.entries_capacity)};
 }
 
 ProgramDescriptor routing_index_descriptor(
@@ -736,7 +754,7 @@ ProgramDescriptor routing_index_descriptor(
         bytes += tt::round_up(static_cast<uint32_t>(size), 64);
         return at;
     };
-    const uint32_t counts_stride = tt::round_up(experts * 4, 64);
+    const uint32_t counts_stride = tt::round_up(routing_index_counts_width(op) * 4, 64);
     const uint32_t list_bytes = chunk_rows * top_k * 2 + 64;
     const uint32_t o_counts = region(count_row_words * 4);
     const uint32_t o_starts = region(tt::round_up(local, 4) * 4);
@@ -809,6 +827,7 @@ ProgramDescriptor routing_index_descriptor(
         {"sem_arrive", SEM_ARRIVE},
         {"sem_go", SEM_GO},
         {"counts_stride", counts_stride},
+        {"counts_width", routing_index_counts_width(op)},
         {"ids_page_bytes", static_cast<uint32_t>(t.indices.buffer()->aligned_page_size())},
         {"ids_faces", ids_faces ? 1u : 0u},
         {"rows_arg", routing_index_rows_arg(grid_size)},
@@ -835,7 +854,7 @@ ProgramDescriptor routing_index_descriptor(
             args.push_back(static_cast<uint32_t>(core.x | (core.y << 16)));
         }
     }
-    for (const uint32_t w : routing_index_row_words(t, grid_size)) {
+    for (const uint32_t w : routing_index_row_words(op, t, grid_size)) {
         args.push_back(w);
     }
     for (uint32_t risc = 0; risc < 2; ++risc) {

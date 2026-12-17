@@ -33,6 +33,8 @@ from .layer_kernels import swiglu7
 from .layers_magi2 import (
     TILE,
     MagiLinear,
+    concat_chunks,
+    row_chunks,
     MeshLayout,
     ModalityMasks,
     MultiModalityRMSNorm,
@@ -45,6 +47,9 @@ from .layers_magi2 import (
 HIDDEN = 3072
 SHARED = 1280  # the shared and the per-modality shared expert's intermediate
 EXPERT_BLOCK = 128  # hidden columns per gate / up weight block of the expert op (contiguous per expert)
+# The experts' output rows per device: this many times the expected routes (the ring balancing keeps every device near
+# the mean); past it the call is run again with every route's rows (CoreMultiHeadMoE.load_capacity).
+LOAD_CAPACITY = 2.0
 
 moe_ops = ttnn.experimental.moe_block
 
@@ -102,6 +107,11 @@ class CoreMultiHeadMoE(Module):
         # the most rows per device a call takes: the routing ops then build one program for every row count up to it;
         # None: one per row count
         self.capacity_rows: int | None = None
+        # the experts' output sized for this many times the expected routes per device (all of a call's rows x 6
+        # routes x the local heads / SP devices), not for every route on one device; a call past it is detected
+        # (`needed`) and run again without it (Magi2PreviewTransformer). None: every route's.
+        self.load_capacity: float | None = LOAD_CAPACITY
+        self.needed: list | None = None  # set by the model: per call (counts' needed-entries slice, capacity)
         # False: no ring balancing, every expert on its own SP device only (the previous group's copies unused; for
         # comparisons: the per-call plan then never moves an expert)
         self.ring_balance = True
@@ -269,14 +279,22 @@ class CoreMultiHeadMoE(Module):
         routing_all = all_gather(ccl, routing, dim=2, mesh_axis=sa, use_hyperparams=True)
         ttnn.deallocate(routing)
         table = self._table()
+        g = hl * self.num_experts
+        cap = 0
+        # x_row_index entries: the expected routes x load_capacity plus each region's alignment; only in a checked
+        # forward (`needed` set: an overflow is detected there and the forward run again)
+        if self.load_capacity and self.needed is not None:
+            cap = 16 * -(-int(self.load_capacity * hl * r * k) // 16) + 16 * table.shape[-1]
         counts, offsets, x_row_index, combine_row_index, x_b_all = moe_ops.moe_routing_index_all_gather(
             routing_all, table, hl * self.num_experts, x_b, 2, sa,
             ccl.get_ag_ping_pong_semaphore(sa), barrier_semaphore=ccl.get_barrier_semaphore(sa),
             num_links=ccl.num_links, topology=ccl.topology, ring_size=lay.sp if self.ring_balance else 1,
             experts_per_device=self.local_experts,
             **ccl.get_ag_hyperparams(x_b.shape),
-            row_capacity=hl * self.capacity_rows * lay.sp if self.capacity_rows else 0,
+            row_capacity=hl * self.capacity_rows * lay.sp if self.capacity_rows else 0, entries_capacity=cap,
         )  # fmt: skip
+        if cap:  # the entries the call needed, checked after the forward
+            self.needed.append((ttnn.slice(counts, [0, g], [1, g + 16]), cap))
         ttnn.deallocate(x_b)
         gate, up, down = self._experts
         y = moe_ops.per_core_routed_expert_moe(
@@ -310,7 +328,7 @@ class CoreMultiHeadMoE(Module):
 
 class RowChunks:
     """The row chunks of the row-split residual's MoE layers (MultiHeadMoELayer.forward_chunks): `c` rows per TP
-    device a chunk (C = tp * c gathered), the chunks' first local rows `starts` (the last one at R / tp - c), per chunk
+    device a chunk (C = tp * c gathered), the chunks' (first local row, rows) `chunks` (the last the remainder), per chunk
     its gathered rows' masks (modality masks with their bf16 copies, `pad_rows`, the tail row-tiles holding the whole
     input's tail rows, `tail_cfg_rows`), and `cfg_rows` = R (the matmul blockings). Made once per sequence (host
     work and small uploads); its masks hold the shared padding-id masks the MoE layers make."""
@@ -320,13 +338,13 @@ class RowChunks:
         rl, c = rows // tp, chunk_rows // tp
         assert rl * tp == rows and c * tp == chunk_rows and c % TILE == 0 and rl % TILE == 0 and c < rl, (rows, c)
         self.c, self.cfg_rows = c, rows
-        self.starts = list(range(0, rl - c, c)) + [rl - c]
+        self.chunks = row_chunks(rl, c)
         modality = masks.modality.view(sp, rows)
         tail = masks.tail or []
         tail_rows = TILE * sum(b - a for a, b in tail)
         self.masks = []
-        for start in self.starts:
-            idx = torch.cat([t * rl + start + torch.arange(c) for t in range(tp)])  # the chunk's rows in R
+        for start, n in self.chunks:
+            idx = torch.cat([t * rl + start + torch.arange(n) for t in range(tp)])  # the chunk's rows in R
             mod = modality[:, idx].reshape(-1)
             host = [(mod == m).float().view(1, 1, -1, 1) for m in range(3)]
             cm = ModalityMasks(layout.rows(h, dtype=ttnn.float32) for h in host)
@@ -335,11 +353,11 @@ class RowChunks:
             # the whole input's tail row-tiles among the chunk's, in chunk row-tiles (merged where adjacent)
             ranges = []
             for t in range(tp):
-                p0 = (t * rl + start) // TILE  # piece t: R row-tiles p0 .. p0 + c / 32
+                p0 = (t * rl + start) // TILE  # piece t: R row-tiles p0 .. p0 + n / 32
                 for a, b in tail:
-                    lo, hi = max(a, p0), min(b, p0 + c // TILE)
+                    lo, hi = max(a, p0), min(b, p0 + n // TILE)
                     if lo < hi:
-                        r0 = t * (c // TILE) + lo - p0
+                        r0 = t * (n // TILE) + lo - p0
                         if ranges and ranges[-1][1] == r0:
                             ranges[-1] = (ranges[-1][0], r0 + hi - lo)
                         else:
@@ -413,34 +431,26 @@ class MultiHeadMoELayer(Module):
         device's rows, pre-normed) -> the layer's output rows [1, 1, R / tp, 3072] bf16 (summed over TP). Per chunk
         every TP device's rows start .. start + c are gathered over TP (C = tp * c rows: the MoE ops all-gather those
         over SP), run through the layer with the chunk's masks and the whole input's matmul blockings, and the
-        row-parallel output comes back reduce-scattered to each device's c rows. Every row's routing, experts and
+        row-parallel output comes back reduce-scattered to each device's rows. Every row's routing, experts and
         products are its own: the same as one pass over all rows, but for the ring balancing's plan (per call, from
         the call's expert loads): an expert moved to the next SP device there changes which device's bf16 partial sum
-        of the combine holds that row's term. The last chunk ends at R / tp (it overlaps the one before)."""
-        lay, c = self.layout, plan.c
-        outs, done = [], 0
+        of the combine holds that row's term. The last chunk is the remainder (the MoE ops take its rows at run time:
+        one program for both chunk sizes)."""
+        lay = self.layout
+        outs = []
         lay.rs_rows, lay.cfg_rows = True, plan.cfg_rows
+        self.moe_mlp.capacity_rows = plan.c * lay.tp  # one routing / expert program for the whole and last chunks
         try:
-            for start, masks in zip(plan.starts, plan.masks):
-                part = ttnn.slice(xn, [0, 0, start, 0], [1, 1, start + c, xn.shape[-1]])
+            for (start, n), masks in zip(plan.chunks, plan.masks):
+                part = ttnn.slice(xn, [0, 0, start, 0], [1, 1, start + n, xn.shape[-1]])
                 x = lay.rows_full(part)
                 ttnn.deallocate(part)
-                y = self(x, masks)
+                outs.append(self(x, masks))
                 ttnn.deallocate(x)
-                if start < done:  # the overlapping last chunk: its new rows only
-                    tail = ttnn.slice(y, [0, 0, done - start, 0], [1, 1, c, y.shape[-1]])
-                    ttnn.deallocate(y)
-                    y = tail
-                outs.append(y)
-                done = start + c
         finally:
             lay.rs_rows, lay.cfg_rows = False, None
-        if len(outs) == 1:
-            return outs[0]
-        out = ttnn.concat(outs, dim=2)
-        for t in outs:
-            ttnn.deallocate(t)
-        return out
+            self.moe_mlp.capacity_rows = None
+        return concat_chunks(outs)
 
     def forward(self, x: ttnn.Tensor, masks: list[ttnn.Tensor]) -> ttnn.Tensor:
         """x [1, 1, R, 3072] bf16 (pre_norm's output, applied by PreviewLayer) -> [1, 1, R, 3072] bf16; `masks` with

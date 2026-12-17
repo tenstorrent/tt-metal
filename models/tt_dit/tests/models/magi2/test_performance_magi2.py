@@ -472,7 +472,7 @@ def test_moe_chunk_speed(mesh_device, monkeypatch):
         texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in (n_text, 429)]
         refs = [torch.randn(a * b, cfg.z_dim, generator=gen) for a, b in ref_hw]
         special = torch.randn(len(ref_hw), 5120, generator=gen).bfloat16() if ref_hw else None
-        for chunk, split in ((2048, True), (4096, True), (8192, True), (0, True), (0, False)):
+        for chunk, split in ((tm.MOE_CHUNK_ROWS, True), (8192, True), (4096, True), (0, True), (0, False)):
             model.block.moe_chunk_rows, model.split_embed = chunk, split
             key = f"{name} chunk {chunk} split {split}"
             try:
