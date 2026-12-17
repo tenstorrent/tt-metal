@@ -1,0 +1,379 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Online expert re-placement between Ergo prefill chunks: plan expert swaps and hot-expert replicas from routed
+counts, apply them.
+
+Per MoE layer the chip with the most routed rows sets the time: its column's dispatch and combine wait for it, its
+experts and their norm run longest, and every other chip waits in the reduce-scatter. ``layer_us`` models that with
+the PF-LAYERPROBE-C fit (fixed us plus us per row for each phase; dispatch and combine follow the column's busiest
+chip, experts and norm the chip itself). Every term grows with rows, so the layer time is the fixed part plus
+``US_PER_ROW`` times the busiest chip's rows.
+
+A layer's placement is its label table [slices, experts] (``moe.py``); ``owners`` gives the expert each label serves,
+-1 for a free spare slot. An expert's labels, home first and then its replicas in label order, cycle over the slices,
+and the gate deals token row t to slice t % slices, so label i of an expert's n takes ceil((slices - i) / n) of the
+slices and that share of its rows (``_shares``, the planner's load model); ``label_rows`` builds the table from the
+owners in the same order, so the table is a function of the placement alone.
+
+``plan_moves`` first frees every replica whose removal does not raise its layer's modeled time (a label-table change
+only), then lowers each layer's busiest chip greedily, up to ``STEPS_PER_LAYER`` steps that each gain more than
+``MIN_GAIN_US``. A step is the best of: a copy of one of the ``REPLICA_CANDIDATES`` heaviest experts on the busiest
+chip from its home slot into a free spare slot of a partner chip that does not hold it yet, and a swap of a home
+expert of the busiest chip with a home expert of a partner chip. Steps of all layers are admitted by descending gain
+while each chip has joined fewer than ``MOVES_PER_CHIP`` moves at this boundary (a swap joins both chips, a copy its
+source and target), which bounds the boundary's move time on every chip; a refused step ends its layer's plan.
+
+Partners share a mesh column (``PARTNER_AXES``), so an expert and its replicas stay in its home column and its rows
+still go back to its tokens' chips in that column, which sum the token's local experts in top-k order before the
+reduce-scatter across columns: a token's MoE output is bit-identical in every placement. Moving across columns would
+regroup those sums.
+
+The model's route ledger holds per-label counts [MoE layers, labels]; each mesh column counts its own labels, so the
+8 column shards add to the totals, and the label table in force for that chunk maps them to expert ids by summing
+each expert's labels (``expert_counts``). The model's ``label_table`` is the only copy of the placement; the planner
+reads it and returns the next one.
+
+``OnlineExpertSwaps`` is the boundary step with lag 2: after chunk k it enqueues a non-blocking read of chunk k's
+ledger, then waits for chunk k-1's (finished on device, since chunk k is queued behind it) and plans from it while
+chunk k runs; before chunk k+1 it applies that plan, all moves and then one label-table write on the one command
+queue, so chunk k+1 sees new weights and new labels together.
+"""
+
+import heapq
+import time
+
+import torch
+from loguru import logger
+
+import ttnn
+
+# Swaps and copies per chip per boundary.
+MOVES_PER_CHIP = 4
+STEPS_PER_LAYER = 24
+MIN_GAIN_US = 20.0
+# Busiest chip's heaviest experts tried as replicas.
+REPLICA_CANDIDATES = 3
+# Mesh axes a partner may differ along; (0,) keeps columns.
+PARTNER_AXES = (0,)
+# A replica saving no more than this is freed.
+DROP_TOLERANCE_US = 1e-6
+# (fixed us, us per row) per phase.
+DISPATCH_US = (401.2, 0.1852)
+EXPERTS_US = (1014.4, 0.3071)
+EXPERT_NORM_US = (79.2, 0.0692)
+COMBINE_US = (-144.4, 0.5962)
+FIXED_US = DISPATCH_US[0] + COMBINE_US[0] + EXPERTS_US[0] + EXPERT_NORM_US[0]
+US_PER_ROW = DISPATCH_US[1] + COMBINE_US[1] + EXPERTS_US[1] + EXPERT_NORM_US[1]
+
+
+def layer_us(rows: torch.Tensor) -> torch.Tensor:
+    """Modeled MoE time of a layer from routed rows per chip [..., chips]: set by the busiest chip."""
+    return FIXED_US + US_PER_ROW * rows.amax(-1)
+
+
+def owners(labels: torch.Tensor, num_labels: int) -> torch.Tensor:
+    """Expert served under each label [..., num_labels] of table ``labels`` [..., slices, experts]; -1 if none."""
+    experts = torch.arange(labels.shape[-1]).expand(labels.shape)
+    owner = torch.full((*labels.shape[:-2], num_labels), -1, dtype=torch.long)
+    return owner.scatter_(-1, labels.flatten(-2).long(), experts.flatten(-2))
+
+
+def expert_counts(column_counts: list[torch.Tensor], labels: torch.Tensor) -> torch.Tensor:
+    """Routed rows per expert [layers, experts] from the ledger's column shards and that chunk's label table."""
+    layers, _, experts = labels.shape
+    by_label = torch.stack([c.long().reshape(layers, -1) for c in column_counts]).sum(0)
+    owner = owners(labels, by_label.shape[-1])
+    counts = torch.zeros(layers, experts + 1, dtype=torch.long)
+    return counts.scatter_add_(1, owner.where(owner >= 0, experts), by_label)[:, :experts]
+
+
+def _placement(owner: torch.Tensor, num_experts: int, experts_per_chip: int) -> tuple[torch.Tensor, ...]:
+    """Each label's position in its expert's cycle [layers, labels]; each expert's label count and home label."""
+    layers, num_labels = owner.shape
+    homes = num_experts * experts_per_chip // num_labels
+    label = torch.arange(num_labels)
+    spare_labels, home_labels = label[label % experts_per_chip >= homes], label[label % experts_per_chip < homes]
+    spare_owner = owner[:, spare_labels]
+    position = torch.zeros_like(owner)
+    size = torch.ones(layers, num_experts + 1, dtype=torch.long)
+    if len(spare_labels):
+        grouped, order = spare_owner.sort(dim=-1, stable=True)
+        index = torch.arange(len(spare_labels)).expand_as(grouped)
+        starts = torch.ones_like(grouped, dtype=torch.bool)
+        starts[:, 1:] = grouped[:, 1:] != grouped[:, :-1]
+        rank = torch.empty_like(order).scatter_(-1, order, index - index.where(starts, 0).cummax(-1).values)
+        position[:, spare_labels] = torch.where(spare_owner >= 0, 1 + rank, 0)
+        size.scatter_add_(1, spare_owner.where(spare_owner >= 0, num_experts), torch.ones_like(spare_owner))
+    home = torch.empty(layers, num_experts, dtype=torch.long).scatter_(
+        1, owner[:, home_labels], home_labels.expand(layers, -1)
+    )
+    return position, size[:, :num_experts], home
+
+
+def _expert_labels(
+    owner: torch.Tensor, home: torch.Tensor, experts: torch.Tensor, experts_per_chip: int
+) -> torch.Tensor:
+    """Labels of ``experts`` [layers, k] in cycle order (home, then replicas by label), -1 padded [layers, k, n]."""
+    num_labels, homes = owner.shape[-1], home.shape[-1] * experts_per_chip // owner.shape[-1]
+    label = torch.arange(num_labels)
+    spare_labels = label[label % experts_per_chip >= homes]
+    mine = owner[:, None, spare_labels] == experts[..., None]
+    width = int(mine.sum(-1).max()) if len(spare_labels) else 0
+    spares = spare_labels.where(mine, num_labels).sort(-1).values[..., :width]
+    return torch.cat([home.gather(1, experts)[..., None], spares.where(spares < num_labels, -1)], -1)
+
+
+def label_rows(owner: torch.Tensor, num_experts: int, experts_per_chip: int, slices: int) -> torch.Tensor:
+    """Label table [layers, slices, experts] of placement ``owner``: each expert cycles its labels over the slices."""
+    position, size, _ = _placement(owner, num_experts, experts_per_chip)
+    layers, num_labels = owner.shape
+    width = int(size.max())
+    labels = torch.full((layers, (num_experts + 1) * width), -1, dtype=torch.long)
+    labels.scatter_(
+        1, owner.where(owner >= 0, num_experts) * width + position, torch.arange(num_labels).expand_as(owner)
+    )
+    labels = labels.reshape(layers, num_experts + 1, width)[:, :num_experts]
+    return labels.gather(-1, torch.arange(slices) % size[..., None]).transpose(-1, -2)
+
+
+def _shares(
+    owner: torch.Tensor, counts: torch.Tensor, experts_per_chip: int, slices: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rows each label takes [layers, labels] (its slices' share of its expert's), and each expert's home label."""
+    position, size, home = _placement(owner, counts.shape[-1], experts_per_chip)
+    served = owner.where(owner >= 0, 0)
+    n = size.gather(-1, served)
+    share = counts.gather(-1, served) * ((slices - position + n - 1) // n) / slices
+    return share.where(owner >= 0, 0), home
+
+
+def _chip_rows(shares: torch.Tensor, experts_per_chip: int) -> torch.Tensor:
+    """Routed rows per chip [..., chips] from rows per label [..., labels]."""
+    chip = (torch.arange(shares.shape[-1]) // experts_per_chip).expand_as(shares)
+    rows = torch.zeros(*shares.shape[:-1], shares.shape[-1] // experts_per_chip, dtype=shares.dtype)
+    return rows.scatter_add_(-1, chip, shares)
+
+
+def _contribution(
+    labels: torch.Tensor, counts: torch.Tensor, num_chips: int, experts_per_chip: int, slices: int
+) -> torch.Tensor:
+    """Rows per chip [..., chips] of an expert with ``counts`` rows served under cycle-ordered ``labels``."""
+    held = labels >= 0
+    n = held.sum(-1, keepdim=True).clamp(min=1)
+    share = counts[..., None] * ((slices - torch.arange(labels.shape[-1]) + n - 1) // n) / slices
+    rows = torch.zeros(*labels.shape[:-1], num_chips, dtype=counts.dtype)
+    return rows.scatter_add_(-1, (labels // experts_per_chip).where(held, 0), share.where(held, 0))
+
+
+def _cycle_order(labels: torch.Tensor) -> torch.Tensor:
+    """``labels`` [..., n] with the first (the home) kept first, the rest sorted and -1 moved last."""
+    last = torch.iinfo(torch.long).max
+    rest = labels[..., 1:].where(labels[..., 1:] >= 0, last).sort(-1).values
+    return torch.cat([labels[..., :1], rest.where(rest != last, -1)], -1)
+
+
+def _drop_cold(
+    owner: torch.Tensor, counts: torch.Tensor, experts_per_chip: int, slices: int
+) -> tuple[torch.Tensor, int]:
+    """Frees, in label order, each replica whose removal keeps its layer's modeled time; returns owners, count."""
+    layers, num_labels = owner.shape
+    num_experts, chips = counts.shape[-1], num_labels // experts_per_chip
+    homes = num_experts // chips
+    share, home = _shares(owner, counts, experts_per_chip, slices)
+    load = _chip_rows(share, experts_per_chip)
+    owner, rows, dropped = owner.clone(), torch.arange(layers), 0
+    for label in range(num_labels):
+        expert = owner[:, label]
+        held = expert >= 0
+        if label % experts_per_chip < homes or not held.any():
+            continue
+        served = expert.where(held, 0)
+        mine, rows_of = _expert_labels(owner, home, served[:, None], experts_per_chip)[:, 0], counts[rows, served]
+        kept = _cycle_order(mine.where(mine != label, -1))
+        trial = load - _contribution(mine, rows_of, chips, experts_per_chip, slices)
+        trial += _contribution(kept, rows_of, chips, experts_per_chip, slices)
+        drop = held & (layer_us(trial) <= layer_us(load) + DROP_TOLERANCE_US)
+        owner[drop, label] = -1
+        load = torch.where(drop[:, None], trial, load)
+        dropped += int(drop.sum())
+    return owner, dropped
+
+
+def _layer_steps(
+    owner: torch.Tensor, counts: torch.Tensor, mesh_shape: tuple[int, int], experts_per_chip: int, slices: int
+) -> list[list[tuple]]:
+    """Each layer's greedy steps [(gain us, "copy" or "swap", label a, label b, chip a, chip b)], in order."""
+    layers = owner.shape[0]
+    num_experts = counts.shape[1]
+    mesh_rows, mesh_cols = mesh_shape
+    chip = torch.arange(mesh_rows * mesh_cols)
+    homes = num_experts // len(chip)
+    coords = torch.stack([chip % mesh_rows, chip // mesh_rows], dim=-1)
+    same = coords[:, None, :] == coords[None, :, :]
+    partners = torch.stack([same[..., 1 - axis] for axis in PARTNER_AXES]).any(0) & (chip[:, None] != chip[None, :])
+    partner_chips = torch.nonzero(partners)[:, 1].reshape(len(chip), -1)
+    home_slots, spare_slots = torch.arange(homes), torch.arange(homes, experts_per_chip)
+    rows = torch.arange(layers)
+    owner = owner.clone()
+    active = torch.ones(layers, dtype=torch.bool)
+    steps = [[] for _ in range(layers)]
+    for _ in range(STEPS_PER_LAYER):
+        share, home = _shares(owner, counts, experts_per_chip, slices)
+        load = _chip_rows(share, experts_per_chip)
+        busiest = load.argmax(1)
+
+        mine = busiest[:, None] * experts_per_chip + home_slots
+        theirs = (partner_chips[busiest][..., None] * experts_per_chip + home_slots).flatten(1)
+        their_chip = theirs // experts_per_chip
+        delta = share.gather(1, theirs)[:, None, :] - share.gather(1, mine)[:, :, None]
+        others = load.scatter(1, busiest[:, None], -torch.inf).topk(2, dim=1)
+        rest = torch.where(their_chip == others.indices[:, :1], others.values[:, 1:], others.values[:, :1])
+        peak = torch.maximum(
+            load.gather(1, busiest[:, None])[..., None] + delta, load.gather(1, their_chip)[:, None] - delta
+        )
+        peaks = [torch.maximum(peak, rest[:, None, :]).flatten(1)]
+        label_a = [mine[:, :, None].expand_as(peak).flatten(1)]
+        label_b = [theirs[:, None, :].expand_as(peak).flatten(1)]
+
+        if len(spare_slots):
+            held = busiest[:, None] * experts_per_chip + torch.arange(experts_per_chip)
+            top = share.gather(1, held).topk(REPLICA_CANDIDATES, dim=1)
+            expert = owner.gather(1, held.gather(1, top.indices))
+            served = expert.where(expert >= 0, 0)
+            labels, rows_of = _expert_labels(owner, home, served, experts_per_chip), counts.gather(1, served)
+            target = partner_chips[labels[..., 0] // experts_per_chip]
+            spare = target[..., None] * experts_per_chip + spare_slots
+            free = owner.gather(1, spare.flatten(1)).reshape(spare.shape) < 0
+            spare = spare.gather(-1, free.long().argmax(-1, keepdim=True))[..., 0]
+            holds = (labels[:, :, None, :] // experts_per_chip == target[..., None]).any(-1)
+            valid = free.any(-1) & ~holds & (top.values > 0)[..., None]
+            grown = _cycle_order(torch.cat([labels[:, :, None, :].expand(*target.shape, -1), spare[..., None]], -1))
+            trial = _contribution(grown, rows_of[..., None], len(chip), experts_per_chip, slices) + load[:, None, None]
+            trial -= _contribution(labels, rows_of, len(chip), experts_per_chip, slices)[:, :, None]
+            peaks.insert(0, trial.amax(-1).where(valid, torch.inf).flatten(1))
+            label_a.insert(0, labels[..., :1].expand_as(target).flatten(1))
+            label_b.insert(0, spare.flatten(1))
+
+        copies = peaks[0].shape[1] if len(spare_slots) else 0
+        peak, label_a, label_b = (torch.cat(t, 1) for t in (peaks, label_a, label_b))
+        best = peak.argmin(1)
+        gain = layer_us(load) - layer_us(peak[rows, best][:, None])
+        active &= gain > MIN_GAIN_US
+        if not active.any():
+            break
+        is_copy = best < copies
+        a, b = label_a[rows, best], label_b[rows, best]
+        held_a, held_b = owner[rows, a], owner[rows, b]
+        fields = (gain, is_copy, a, b, a // experts_per_chip, b // experts_per_chip)
+        for row, (g, copy, *step) in zip(rows[active].tolist(), zip(*(t[active].tolist() for t in fields))):
+            steps[row].append((g, "copy" if copy else "swap", *step))
+        owner[rows[active], b[active]] = held_a[active]
+        owner[rows[active], a[active]] = torch.where(is_copy, held_a, held_b)[active]
+    return steps
+
+
+def plan_moves(
+    labels: torch.Tensor, counts: torch.Tensor, mesh_shape: tuple[int, int], experts_per_chip: int
+) -> tuple[list[tuple[int, str, int, int]], torch.Tensor, torch.Tensor, int]:
+    """Moves [(layer row, kind, label a, label b)] in order, the label table after them, moves per chip, freed."""
+    layers, slices, num_experts = labels.shape
+    chips = mesh_shape[0] * mesh_shape[1]
+    counts = counts.double()
+    owner, dropped = _drop_cold(owners(labels, experts_per_chip * chips), counts, experts_per_chip, slices)
+    steps = _layer_steps(owner, counts, mesh_shape, experts_per_chip, slices)
+    joined = [0] * chips
+    taken = [0] * layers
+    heap = [(-layer[0][0], row) for row, layer in enumerate(steps) if layer]
+    heapq.heapify(heap)
+    moves = []
+    while heap:
+        _, row = heapq.heappop(heap)
+        _, kind, a, b, chip_a, chip_b = steps[row][taken[row]]
+        if joined[chip_a] >= MOVES_PER_CHIP or joined[chip_b] >= MOVES_PER_CHIP:
+            continue
+        joined[chip_a] += 1
+        joined[chip_b] += 1
+        moves.append((row, kind, a, b))
+        held_a, held_b = int(owner[row, a]), int(owner[row, b])
+        owner[row, b] = held_a
+        owner[row, a] = held_b if kind == "swap" else held_a
+        taken[row] += 1
+        if taken[row] < len(steps[row]):
+            heapq.heappush(heap, (-steps[row][taken[row]][0], row))
+    return moves, label_rows(owner, num_experts, experts_per_chip, slices), torch.tensor(joined), dropped
+
+
+class OnlineExpertSwaps:
+    """The lag-2 chunk boundary step on an ErgoModel built with ``movable_experts``; one record per boundary."""
+
+    def __init__(self, model):
+        self.model = model
+        self.boundaries = []
+        self._read = None
+        self._plan = None
+
+    def reset(self) -> None:
+        """Drops the pending ledger read and plan, so the chunks run so far (a warm-up) place nothing."""
+        if self._read is not None:
+            ttnn.event_synchronize(self._read[1])
+        self._read = None
+        self._plan = None
+
+    def before_chunk(self) -> None:
+        """Applies the pending plan: every move, then one label-table write."""
+        plan, self._plan = self._plan, None
+        if plan is None:
+            return
+        start = time.perf_counter()
+        labels = plan.pop("labels")
+        if plan["moves"] or plan["dropped"]:
+            self.model.move_experts(plan["moves"], labels)
+        plan["boundary_ms"] = plan.pop("planning_ms") + (time.perf_counter() - start) * 1e3
+        self.boundaries.append(plan)
+        copies = sum(kind == "copy" for _, kind, _, _ in plan["moves"])
+        logger.info(
+            f"[ergo-pf] expert moves at boundary {len(self.boundaries)}: {len(plan['moves']) - copies} swaps, "
+            f"{copies} replica copies, {plan['dropped']} replicas freed, busiest chip {plan['busiest']}, plan "
+            f"{plan['plan_ms']:.2f} ms, boundary {plan['boundary_ms']:.2f} ms"
+        )
+
+    def after_chunk(self) -> None:
+        """Enqueues the ledger read of the chunk just queued, then plans from the previous chunk's counts."""
+        start = time.perf_counter()
+        model = self.model
+        shards = ttnn.get_device_tensors(model.route_ledger)[: model.mesh_device.shape[1]]
+        read = [ttnn.from_device(shard, blocking=False) for shard in shards]
+        previous, self._read = self._read, (read, ttnn.record_event(model.mesh_device), model.label_table.clone())
+        if previous is None:
+            return
+        hosts, event, labels = previous
+        ttnn.event_synchronize(event)
+        counts = expert_counts([ttnn.to_torch(host) for host in hosts], labels)
+        planned = time.perf_counter()
+        moves, labels, joined, dropped = plan_moves(
+            model.label_table, counts, tuple(model.mesh_device.shape), model.moes[0].experts_per_chip
+        )
+        end = time.perf_counter()
+        self._plan = {
+            "moves": [(model.moe_layer_ids[row], kind, a, b) for row, kind, a, b in moves],
+            "labels": labels,
+            "dropped": dropped,
+            "busiest": int(joined.max()),
+            "plan_ms": (end - planned) * 1e3,
+            "planning_ms": (end - start) * 1e3,
+        }
+
+    def totals(self, first: int = 0) -> dict:
+        """Moves and host time summed over the boundaries from ``first`` on."""
+        records = self.boundaries[first:]
+        kinds = [kind for r in records for _, kind, _, _ in r["moves"]]
+        return {
+            "boundaries": len(records),
+            "swaps": kinds.count("swap"),
+            "copies": kinds.count("copy"),
+            "dropped": sum(r["dropped"] for r in records),
+            "busiest_chip_max": max((r["busiest"] for r in records), default=0),
+            "plan_ms": round(sum(r["plan_ms"] for r in records), 2),
+            "boundary_ms": round(sum(r["boundary_ms"] for r in records), 2),
+        }

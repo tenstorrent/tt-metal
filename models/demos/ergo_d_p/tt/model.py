@@ -1,0 +1,327 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Ergo prefill model on one Blackhole galaxy: embedding -> 64 decoder layers -> final norm -> LM head.
+
+The 4x8 mesh runs TP=8 on the columns, SP=4 on the rows and EP=32 for the routed experts; the residual stream
+is sharded on hidden over TP. A prompt is prefilled in chunks; each chunk is split evenly over the SP rows, every
+layer writes its K/V into the block-cyclic SP cache, and the chunk attends to the cached prefix through the ring
+SDPA. The chunk's slot and real-token range live in persistent device scalars (``ChunkMetadata``) the forward reads
+on device, so the same forward runs eagerly or as one captured trace replayed for every chunk. Capture and replay go
+through ``trace_controller``, which splits the trace wherever a MoE layer loads or clears its sub-devices: that
+cannot happen inside a capture.
+
+Weights convert once into a tensor cache keyed on the checkpoint fingerprint, the mesh, the expert dtype
+and ``CACHE_VERSION``; a layer whose cache is complete is built from the cache alone, without reading the
+checkpoint. Bump ``CACHE_VERSION`` whenever a weight transform changes.
+
+``movable_experts`` lets experts change slots between chunks (see ``moe.py``). Everything a move touches exists
+before a trace is captured: the label table, one scratch tensor per routed-expert tensor spec (up, down, gamma),
+the spare slots and the two move semaphores. A swap of two experts moves their up, down and gamma through the scratch
+tensor of each spec with ``move_expert_slot``; a replica copy moves them straight into a spare slot, which no label
+names until the boundary's table write. The two slots of a move share a mesh row or column (1D fabric).
+The label table is written once after all of a boundary's moves, all on the one command queue, so the next chunk
+sees new weights and new labels together. ``warm_expert_moves`` builds every move program before capture: a program
+built later would allocate its kernel binaries where a replay writes. Each forward ends with the MoE layers' per-label
+counts concatenated into ``route_ledger``, one row per MoE layer, which a captured trace keeps writing.
+A model without MoE layers has no experts to move and builds none of this.
+
+The label table holds ``LABEL_SLICES`` rows per MoE layer, [MoE layers, slices, experts] on the host: token row t of
+a chip uses slice t % LABEL_SLICES, so an expert whose slices cycle over several labels has its tokens dealt over
+them. ``expert_replicas`` spare slots per chip are added to every MoE layer for such replicas (``moe.py``).
+"""
+
+from functools import partial
+from pathlib import Path
+
+import torch
+from loguru import logger
+
+import ttnn
+from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata
+from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
+from models.demos.gpt_oss_d_p.tt.config import MeshConfig
+from models.demos.gpt_oss_d_p.tt.rope import build_transformation_mat
+from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
+
+from .layer import ErgoDecoderLayer
+from .moe import ErgoMoE, label_slot
+
+CACHE_VERSION = 3
+COMPLETE_MARKER = ".complete"
+# Fabric links (lanes) per expert move.
+MOVE_LINKS = 2
+# Label rows per MoE layer, dealt by token row.
+LABEL_SLICES = 8
+
+
+def weight_cache_dir(cache_root, config, mesh_shape, expert_dtype) -> Path:
+    rows, cols = mesh_shape
+    return Path(cache_root) / f"{config.fingerprint}-mesh{rows}x{cols}-{expert_dtype.name.lower()}-v{CACHE_VERSION}"
+
+
+def allocate_chunk_metadata(mesh_device) -> ChunkMetadata:
+    """Persistent device scalars for one chunk's slot and real-token range, rewritten per chunk."""
+
+    def scalar():
+        return ttnn.from_torch(
+            torch.zeros(1, 1, 1, 1, dtype=torch.int32),
+            device=mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+
+    return ChunkMetadata(slot_id=scalar(), actual_start=scalar(), actual_end=scalar())
+
+
+class ErgoModel:
+    def __init__(
+        self,
+        mesh_device,
+        config,
+        checkpoint,
+        ccl_manager,
+        chunk_size,
+        cache_root,
+        layer_ids=None,
+        with_embedding=True,
+        with_head=True,
+        expert_dtype=ttnn.bfloat4_b,
+        movable_experts=True,
+        expert_replicas=1,
+    ):
+        assert movable_experts or not expert_replicas, "expert replicas need movable experts"
+        self.mesh_device = mesh_device
+        self.config = config
+        self.ccl = ccl_manager
+        self.mesh_config = MeshConfig(mesh_device.shape, tp=mesh_device.shape[1])
+        self.seq_len_per_chip = chunk_size // self.mesh_config.sp
+        # Before any forward: trace capture must not allocate.
+        ccl_manager.preallocate_fused_rmsnorm_resources(
+            [1, 1, self.seq_len_per_chip, self.mesh_config.shard_size(config.hidden_size)],
+            ttnn.bfloat16,
+            self.mesh_config.tp_axis,
+        )
+        self.cache_dir = weight_cache_dir(cache_root, config, tuple(mesh_device.shape), expert_dtype)
+        self.transformation_mat = build_transformation_mat(mesh_device)
+        self.layer_ids = list(range(config.num_hidden_layers)) if layer_ids is None else list(layer_ids)
+        self.cache_hits = []
+        self.trace_controller = SubDeviceTraceController(mesh_device)
+        self.expert_labels = None
+        self.route_ledger = None
+        labels_rows = {}
+        spare_slots = int(expert_replicas)
+        self.moe_layer_ids = [i for i in self.layer_ids if not config.is_dense(i)]
+        movable_experts = movable_experts and bool(self.moe_layer_ids)
+        if movable_experts:
+            labels_rows = {layer_id: row * LABEL_SLICES for row, layer_id in enumerate(self.moe_layer_ids)}
+            homes_per_chip = config.num_experts // mesh_device.get_num_devices()
+            home = torch.arange(config.num_experts)
+            home += home // homes_per_chip * spare_slots
+            self.label_table = home.repeat(len(self.moe_layer_ids), LABEL_SLICES, 1)
+            self.expert_labels = ttnn.from_torch(
+                self.label_table.flatten(0, 1),
+                device=mesh_device,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
+
+        if with_embedding:
+            state = self._state("embedding", lambda: checkpoint.tensors(["tok_embeddings.weight"]))
+            table = state["tok_embeddings.weight"].to(torch.bfloat16)[None, None] if state else None
+            del state
+            self.embedding = ttnn.as_tensor(
+                table,
+                device=mesh_device,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=self.mesh_config.column_parallel(mesh_device),
+                cache_file_name=get_cache_file_name(self.cache_dir / "embedding", "table"),
+            )
+            del table
+            self._mark_complete("embedding")
+        if with_head:
+            state = self._state("head", lambda: checkpoint.tensors(["norm.weight", "output.weight"]))
+            norm = state["norm.weight"].float().reshape(1, 1, 1, -1) if state else None
+            head = state["output.weight"].T.contiguous()[None, None] if state else None
+            del state
+            self.final_norm = ttnn.as_tensor(
+                norm,
+                device=mesh_device,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+                cache_file_name=get_cache_file_name(self.cache_dir / "head", "final_norm"),
+            )
+            self.lm_head = ttnn.as_tensor(
+                head,
+                device=mesh_device,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=self.mesh_config.column_parallel(mesh_device),
+                cache_file_name=get_cache_file_name(self.cache_dir / "head", "lm_head"),
+            )
+            del head
+            self._mark_complete("head")
+
+        self.layers = []
+        for layer_idx in self.layer_ids:
+            name = f"layer_{layer_idx:02d}"
+            state = self._state(name, lambda i=layer_idx: checkpoint.layer(i))
+            self.layers.append(
+                ErgoDecoderLayer(
+                    mesh_device,
+                    config,
+                    state,
+                    layer_idx,
+                    ccl_manager,
+                    self.mesh_config,
+                    self.seq_len_per_chip,
+                    self.cache_dir / name,
+                    self.trace_controller,
+                    expert_dtype=expert_dtype,
+                    expert_labels=self.expert_labels,
+                    labels_row=labels_rows.get(layer_idx, 0),
+                    label_slices=LABEL_SLICES if movable_experts else 1,
+                    spare_slots=spare_slots,
+                )
+            )
+            del state
+            self._mark_complete(name)
+        self.head_compute = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )
+        if movable_experts:
+            self.moes = [layer.ffn for layer in self.layers if isinstance(layer.ffn, ErgoMoE)]
+            self.move_temps = [
+                ttnn.allocate_tensor_on_device(t.spec, mesh_device)
+                for t in (self.moes[0].up[0], self.moes[0].down[0], self.moes[0].expert_norm[0])
+            ]
+            grid = mesh_device.compute_with_storage_grid_size()
+            cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+            ready, done = (ttnn.create_global_semaphore(mesh_device, cores, 0) for _ in range(2))
+            self.move = partial(
+                ttnn.experimental.deepseek_prefill.move_expert_slot,
+                ready_semaphore=ready,
+                done_semaphore=done,
+                num_links=MOVE_LINKS,
+            )
+
+    def _state(self, name, read) -> dict:
+        """The checkpoint tensors of ``name``, or {} when its cache is complete (load from cache only)."""
+        hit = (self.cache_dir / name / COMPLETE_MARKER).exists()
+        self.cache_hits.append((name, hit))
+        logger.info(f"[ergo-pf] weight cache {'hit' if hit else 'miss'}: {self.cache_dir / name}")
+        if hit:
+            return {}
+        (self.cache_dir / name).mkdir(parents=True, exist_ok=True)
+        return read()
+
+    def _mark_complete(self, name) -> None:
+        (self.cache_dir / name / COMPLETE_MARKER).touch()
+
+    def embed(self, tokens):
+        """SP-sharded uint32 tokens [1, 1, chunk/SP] -> the bf16 residual stream [1, 1, chunk/SP, hidden/TP]."""
+        x = ttnn.embedding(tokens, self.embedding, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+        return ttnn.unsqueeze_to_4D(x)
+
+    def prefill_forward(
+        self,
+        x,
+        rope_mats,
+        kv_cache,
+        metadata: ChunkMetadata,
+        slot_start: tuple[int, int],
+        skip_lm_head=True,
+        on_layer_complete=None,
+    ) -> ttnn.Tensor:
+        """One chunk of the residual stream through every built layer, then the head unless skipped."""
+        for i, layer in enumerate(self.layers):
+            out = layer(x, rope_mats, self.transformation_mat, kv_cache, metadata, i, slot_start)
+            x.deallocate(True)
+            x = out
+            if on_layer_complete is not None:
+                on_layer_complete(i)
+        if self.expert_labels is not None:
+            self.route_ledger = ttnn.concat(
+                [moe.route_counts for moe in self.moes], dim=0, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+        if skip_lm_head:
+            return x
+        logits = self.head(x)
+        x.deallocate(True)
+        return logits
+
+    def head(self, x):
+        """Final norm + LM head: [1, 1, chunk/SP, hidden/TP] -> logits [1, 1, chunk/SP, vocab/TP]."""
+        full = self.mesh_config.allgather(x, self.ccl, axis=self.mesh_config.tp_axis, dim=3)
+        normed = ttnn.rms_norm(
+            full, weight=self.final_norm, epsilon=self.config.rms_norm_eps, compute_kernel_config=self.head_compute
+        )
+        full.deallocate(True)
+        logits = ttnn.matmul(normed, self.lm_head, dtype=ttnn.bfloat16, compute_kernel_config=self.head_compute)
+        normed.deallocate(True)
+        return logits
+
+    def _write_labels(self) -> None:
+        """Copies the host label table into the device table every MoE gate reads."""
+        host = ttnn.from_torch(
+            self.label_table.flatten(0, 1),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+        )
+        ttnn.copy_host_to_device_tensor(host, self.expert_labels)
+
+    def warm_expert_moves(self) -> None:
+        """Runs every chip pair's move (row or column, each spec) once, so swap and copy programs precede capture."""
+        rows, cols = tuple(self.mesh_device.shape)
+        coords = [ttnn.MeshCoordinate(r, c) for r in range(rows) for c in range(cols)]
+        moe = self.moes[0]
+        for src in coords:
+            for dst in coords:
+                if src[0] != dst[0] and src[1] != dst[1]:
+                    continue
+                for slot, temp in zip((moe.up[0], moe.down[0], moe.expert_norm[0]), self.move_temps):
+                    self.move(slot, temp, src, dst)
+
+    def move_experts(self, moves, labels: torch.Tensor) -> None:
+        """Runs slot moves [(layer id, "swap" or "copy", label a, label b)] in order, then writes table ``labels``."""
+        shape = tuple(self.mesh_device.shape)
+        for layer_id, kind, label_a, label_b in moves:
+            moe = self.moes[self.moe_layer_ids.index(layer_id)]
+            coord_a, local_a = label_slot(label_a, shape, moe.experts_per_chip)
+            coord_b, local_b = label_slot(label_b, shape, moe.experts_per_chip)
+            for tensors, temp in zip((moe.up, moe.down, moe.expert_norm), self.move_temps):
+                slot_a, slot_b = tensors[local_a], tensors[local_b]
+                if kind == "copy":
+                    self.move(slot_a, slot_b, coord_a, coord_b)
+                elif coord_a == coord_b:
+                    self.move(slot_a, temp, coord_a, coord_a)
+                    self.move(slot_b, slot_a, coord_a, coord_a)
+                    self.move(temp, slot_b, coord_a, coord_a)
+                else:
+                    self.move(slot_a, temp, coord_a, coord_b)
+                    self.move(slot_b, temp, coord_b, coord_a)
+                    self.move(temp, slot_b, coord_b, coord_b)
+                    self.move(temp, slot_a, coord_a, coord_a)
+        self.label_table = labels.clone()
+        self._write_labels()
+
+    def place_experts(self, labels: torch.Tensor) -> None:
+        """Places experts from the weight cache in label table ``labels``, then writes the table."""
+        for row, moe in enumerate(self.moes):
+            moe.place_experts(labels[row], self.label_table[row])
+        self.label_table = labels.clone()
+        self._write_labels()
