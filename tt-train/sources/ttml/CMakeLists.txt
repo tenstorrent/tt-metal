@@ -196,6 +196,11 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_bw/device/sdpa_bw_kv_program_factory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_bw/device/sdpa_bw_q_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_bw/device/sdpa_bw_q_program_factory.cpp
+    # Relay SDPA Backward
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/relay_sdpa_bw/relay_sdpa_bw.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/relay_sdpa_bw/device/relay_layout.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/relay_sdpa_bw/device/relay_sdpa_bw_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/relay_sdpa_bw/device/relay_sdpa_bw_program_factory.cpp
     # SGD Optimizer
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/optimizers/sgd/sgd.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/optimizers/sgd/device/sgd_device_operation.cpp

@@ -9,7 +9,7 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_unary/exp.h"
 
-#ifdef TRISC_MATH
+#if defined(TRISC_MATH) || defined(TRISC_PACK)
 #ifdef ARCH_BLACKHOLE
 
 // Blackhole TTI exp body: exp(x) over ITERATIONS SFPU lanes. Scale is either
@@ -87,8 +87,9 @@ inline void sdpa_calculate_exponential_first_column() {
 }
 
 #endif  // ARCH_BLACKHOLE
+#endif  // defined(TRISC_MATH) || defined(TRISC_PACK)
 
-#ifdef ARCH_WORMHOLE
+#if defined(TRISC_MATH) && defined(ARCH_WORMHOLE)
 // Wormhole scaled exp workaround: pre-multiply by the scaler in sfpi inline,
 // then call the sfpi accurate exp path directly, avoiding the TTI variant.
 namespace _sdpa_detail {
@@ -124,9 +125,7 @@ inline void mul_then_sfpi_exp() {
 }
 
 }  // namespace _sdpa_detail
-#endif  // ARCH_WORMHOLE
-
-#endif  // TRISC_MATH
+#endif  // defined(TRISC_MATH) && defined(ARCH_WORMHOLE)
 
 // Full-tile exp (8 SFPU face groups, VectorMode::RC).
 // WH uses sfpi accurate exp; BH uses the TTI path configured by sdpa_exp_tile_init.
