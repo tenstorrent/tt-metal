@@ -19,7 +19,7 @@ from quasar.test_eltwise_bcast_col_custom_quasar import (
 
 # The functional sweep narrowed to what the Quasar SDPA runs: Float16_b operands at a 16-bit
 # Dest, DestSync.Half, and the PERF_TILE_SIZES tile (32x32). Every block shape that fits the
-# section is kept, so the SDPA sub blocks (sbw in {1, 2, 4, 8} at sbh=1, and sbh=2) are measured
+# section is kept, so the SDPA sub blocks (sbw in {1, 2, 4, 8} at sbh=1, and sbh in {2, 4, 8}) are measured
 # with and without the per-block reinit SDPA issues.
 
 
