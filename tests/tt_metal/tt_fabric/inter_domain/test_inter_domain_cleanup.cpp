@@ -361,7 +361,8 @@ public:
         const uint64_t exit_asic = mine[cable].asic;
         const RxRecord& to = peer_rx.front();
         const auto& control_plane = MetalContext::instance().get_control_plane();
-        const uint32_t out_cable = 1u << control_plane.routing_direction_to_eth_direction(port.direction);
+        const uint32_t out_cable =
+            Routing2DCodec::action_bit(control_plane.routing_direction_to_eth_direction(port.direction));
         distributed::MeshWorkload workload;
         uint32_t started = 0;
         uint32_t slot = 0;
