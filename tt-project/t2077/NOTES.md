@@ -55,3 +55,13 @@ State at 13:25 PST 12-17 (run 8454).
 - Left after it ends: rows-sync.jsonl has 76 rows; `fasth3-cpu $V -I looksync2077.py look/sync-crops.png` and read the 19 new crops; one
   look.json line for them; table2077.py; commit look.json and NOTES.md (tp-commit); `ttp note "ROWS: ..."`; `ttp note --to ltx-rt-mac`;
   `ttp obligation receipt o1134`; result.json (message = table, no AI tag, no verdict; cells; no_push). No words column.
+
+## State at 14:16 PST (run 8464, after its 2nd compaction)
+- Delivery scripts (new this run): `msg2077.py` (short table lines), `deliver2077.py` (writes message.txt, rows-note.txt and
+  mac-note.txt to /home/smarton/fasth3/data/t2077/out; the ltx-rt-mac note stays under 4,000 characters) and `handoff2077.py <result.json> <mac note id> <sent|...>`
+  (writes the hand-off; `@MACNOTE@` in message.txt is replaced by the note id). All run as
+  `cd /tmp && /home/smarton/fasth3/data/t2077/venv/bin/python -I /home/smarton/fasth3/tt-metal/tt-project/t2077/<script>`.
+- Order of the last steps once `t2077-sync3` has ended with 76 rows in rows-sync.jsonl: crop sheet (`looksync2077.py`) and one
+  look.json lip-sync line for the 19 new rows; `table2077.py`; `deliver2077.py`; tp-commit; `ttp note "$(cat out/rows-note.txt)"`;
+  `ttp note --to ltx-rt-mac "$(cat out/mac-note.txt)"`; `ttp obligation receipt o1134`; `handoff2077.py`.
+- Coordinator update 14:13 PST (inv-sync.tsv and run-sync.sh uncommitted): both were already committed (0bb6b07036e6); acked.
