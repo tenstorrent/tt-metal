@@ -372,6 +372,7 @@ constexpr std::uint32_t TWO_PASS_ACC_REG = p_sfpu::LREG5;                       
 constexpr std::uint32_t TWO_PASS_ACC2_REG = p_sfpu::LREG6;                          // dual accumulator (odd rows)
 constexpr std::uint32_t TWO_PASS_ANCHOR_REG = p_sfpu::LREG7;                        // retained anchor
 constexpr std::uint32_t TWO_PASS_ANCHOR_STATE_OFFSET = 1U << WELFORDS_GROUP_SHIFT;  // unused slot 1 of the mean tile
+constexpr std::uint32_t TWO_PASS_COMPACT_M2_OFFSET = TWO_PASS_ANCHOR_STATE_OFFSET;  // M2 rides the freed anchor slot
 constexpr std::uint32_t TWO_PASS_SFPU_COLUMNS = 8;
 constexpr std::uint32_t TWO_PASS_SFPSHFT2_ROTATE = 3;             // column X -> X+1, wrapping
 constexpr std::uint32_t TWO_PASS_SFPSHFT2_SHIFT_ZERO_FILL = 4;    // column X -> X+1, column 0 <- 0
@@ -493,9 +494,13 @@ inline void _two_pass_accumulate_m2_row_if_(const std::uint32_t first, const std
     }
 }
 
-/** @brief Load quad (I, J) and run pass one, or pass two when ACCUMULATE_M2, over its rows in the window. */
-template <bool ACCUMULATE_M2, bool DUAL, std::uint32_t I, std::uint32_t J>
+/**
+ * @brief Load quad (I, J) and run pass one, or pass two when ACCUMULATE_M2, over its rows in the window.
+ * @tparam SUBTRACT_ANCHOR: Centre pass two on the shared anchor as well as on the shard's mean offset.
+ */
+template <bool ACCUMULATE_M2, bool DUAL, bool SUBTRACT_ANCHOR, std::uint32_t I, std::uint32_t J>
 inline void _two_pass_block_rows_(const std::uint32_t start_row, const std::uint32_t end_row) {
+    static_assert(ACCUMULATE_M2 || !SUBTRACT_ANCHOR, "pass one subtracts its anchor through its own helpers");
     constexpr std::uint32_t LO = (I * FACE_R_DIM) + (J * WELFORDS_QUAD_ROWS);
     constexpr std::uint32_t HI = LO + WELFORDS_QUAD_ROWS;
     if (start_row >= HI || end_row <= LO) {
@@ -506,6 +511,15 @@ inline void _two_pass_block_rows_(const std::uint32_t start_row, const std::uint
 
     _welfords_load_quad_<I, J>();
     if constexpr (ACCUMULATE_M2) {
+        if constexpr (SUBTRACT_ANCHOR) {
+            static_assert(DUAL, "anchored M2 requires the dual accumulators");
+            // Not x - (anchor + offset): that sum rounds the small offset away at the anchor's
+            // exponent, and the residual it leaves is the whole result.
+            TTI_SFPMAD(p_sfpu::LCONST_neg1, TWO_PASS_ANCHOR_REG, p_sfpu::LREG0, p_sfpu::LREG0, 0 /* instr_mod1 */);
+            TTI_SFPMAD(p_sfpu::LCONST_neg1, TWO_PASS_ANCHOR_REG, p_sfpu::LREG1, p_sfpu::LREG1, 0 /* instr_mod1 */);
+            TTI_SFPMAD(p_sfpu::LCONST_neg1, TWO_PASS_ANCHOR_REG, p_sfpu::LREG2, p_sfpu::LREG2, 0 /* instr_mod1 */);
+            TTI_SFPMAD(p_sfpu::LCONST_neg1, TWO_PASS_ANCHOR_REG, p_sfpu::LREG3, p_sfpu::LREG3, 0 /* instr_mod1 */);
+        }
         if (first == 0 && last == WELFORDS_QUAD_ROWS) {
             if constexpr (DUAL) {
                 _two_pass_accumulate_m2_dual_block_();
@@ -563,7 +577,7 @@ inline void _two_pass_shifted_block_rows_(const std::uint32_t start_row, const s
             return;
         }
     }
-    _two_pass_block_rows_<false /* ACCUMULATE_M2 */, DUAL, I, J>(start_row, end_row);
+    _two_pass_block_rows_<false /* ACCUMULATE_M2 */, DUAL, false /* SUBTRACT_ANCHOR */, I, J>(start_row, end_row);
 }
 
 /** @brief Pass one over every quad of the tile (Q is the flat quad index). */
@@ -580,15 +594,16 @@ inline void _two_pass_all_shifted_blocks_(const std::uint32_t start_row, const s
 }
 
 /** @brief Pass two over every quad of the tile (Q is the flat quad index). */
-template <bool DUAL, std::uint32_t Q = 0>
+template <bool DUAL, bool SUBTRACT_ANCHOR, std::uint32_t Q = 0>
 inline void _two_pass_all_m2_blocks_(const std::uint32_t start_row, const std::uint32_t end_row) {
     if constexpr (Q < WELFORDS_QUADS_PER_TILE) {
         _two_pass_block_rows_<
             true /* ACCUMULATE_M2 */,
             DUAL,
+            SUBTRACT_ANCHOR,
             Q / WELFORDS_QUADS_PER_FACE_PAIR /* I */,
             Q % WELFORDS_QUADS_PER_FACE_PAIR /* J */>(start_row, end_row);
-        _two_pass_all_m2_blocks_<DUAL, Q + 1>(start_row, end_row);
+        _two_pass_all_m2_blocks_<DUAL, SUBTRACT_ANCHOR, Q + 1>(start_row, end_row);
     }
 }
 
@@ -601,10 +616,10 @@ inline void _two_pass_update_rows_(const std::uint32_t start_row, const std::uin
     LLK_ASSERT(num_rows <= TILE_R_DIM && start_row <= TILE_R_DIM - num_rows, "two-pass: row window runs past the tile");
     if (start_row == 0 && num_rows == TILE_R_DIM) {
         // Constant bounds let the compiler drop the per-quad window checks.
-        _two_pass_all_m2_blocks_<dual_m2>(0, TILE_R_DIM);
+        _two_pass_all_m2_blocks_<dual_m2, false /* SUBTRACT_ANCHOR */>(0, TILE_R_DIM);
         return;
     }
-    _two_pass_all_m2_blocks_<dual_m2>(start_row, start_row + num_rows);
+    _two_pass_all_m2_blocks_<dual_m2, false /* SUBTRACT_ANCHOR */>(start_row, start_row + num_rows);
 }
 
 /**
@@ -650,6 +665,66 @@ inline void _two_pass_finish_shifted_mean_(const std::uint32_t reciprocal_bits) 
     _two_pass_zero_<TWO_PASS_ACC2_REG>();
 }
 
+/**
+ * @brief Finish a shard's shifted sum as a mean offset, keeping the shared anchor out of the rounding.
+ *
+ * Shards of one row share an anchor, so a shard must not fold it back into its mean before the merge.
+ * Leaves the offset in LREG4 and the anchor in LREG7.
+ * @note Use the dual accumulators for every shifted update of the shard, anchor initialisation included.
+ *       Uses LREG0 as scratch for the reciprocal.
+ * @param reciprocal_bits: FP32 bit pattern for the reciprocal of the shard's sample count.
+ */
+inline void _two_pass_finish_mean_offset_(const std::uint32_t reciprocal_bits) {
+    TTI_SFPMOV(TWO_PASS_MEAN_REG, TWO_PASS_ANCHOR_REG, 0 /* instr_mod1: plain copy */);
+    _two_pass_fold_dual_();
+    _two_pass_load_fp32_<p_sfpu::LREG0>(reciprocal_bits);
+    TTI_SFPMUL(TWO_PASS_ACC_REG, p_sfpu::LREG0, p_sfpu::LCONST_0, TWO_PASS_MEAN_REG, 0 /* instr_mod1 */);
+    _two_pass_zero_<TWO_PASS_ACC_REG>();
+    _two_pass_zero_<TWO_PASS_ACC2_REG>();
+}
+
+/**
+ * @brief Accumulate ((x - anchor) - mean_offset)^2 over the tile's first num_rows rows.
+ * @note Call @ref _two_pass_finish_mean_offset_ first. Pairing this with
+ *       `_two_pass_finish_shifted_mean_<true, true>` would subtract the anchor twice.
+ * @param num_rows: Valid rows from the start of the tile; the last tile of an uneven shard is short.
+ */
+inline void _two_pass_accumulate_anchored_m2_tile_(const std::uint32_t num_rows) {
+    if (num_rows == 0) {
+        return;
+    }
+    LLK_ASSERT(num_rows <= TILE_R_DIM, "two-pass: anchored M2 row count runs past the tile");
+    if (num_rows == TILE_R_DIM) {
+        // Constant bounds let the compiler drop the per-quad window checks.
+        _two_pass_all_m2_blocks_<true /* DUAL */, true /* SUBTRACT_ANCHOR */>(0, TILE_R_DIM);
+        return;
+    }
+    _two_pass_all_m2_blocks_<true /* DUAL */, true /* SUBTRACT_ANCHOR */>(0, num_rows);
+}
+
+/**
+ * @brief Fold both accumulators of one block into a running total at raw offset 0 of this tile.
+ *
+ * Call once per block of either pass, in order, so a long shard accumulates in bounded blocks
+ * instead of one chain that an outlier can dominate.
+ * @note Quasar interlocks a dependent consumer of a 2-cycle MAD, so the scratch add needs no SFPNOP
+ *       before the store that reads it. LREG4 and LREG7 stay live across blocks.
+ * @param first: Skip the scratch read for the first block of a pass.
+ * @param last: Leave the total in LREG5, with LREG6 zero, for the last block of a pass.
+ */
+inline void _two_pass_fold_accumulator_block_(const bool first, const bool last) {
+    _two_pass_fold_dual_();
+    _two_pass_zero_<TWO_PASS_ACC2_REG>();
+    if (!first) {
+        TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0 /* dest_reg_addr */);
+        TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, TWO_PASS_ACC_REG, TWO_PASS_ACC_REG, 0 /* instr_mod1 */);
+    }
+    if (!last) {
+        TTI_SFPSTORE(TWO_PASS_ACC_REG, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0 /* dest_reg_addr */);
+        _two_pass_zero_<TWO_PASS_ACC_REG>();
+    }
+}
+
 /** @brief Zero LREG4-LREG6. */
 inline void _two_pass_clear_stats_() {
     _two_pass_zero_<TWO_PASS_MEAN_REG>();
@@ -677,15 +752,26 @@ inline void _two_pass_load_anchor_from_state_dst_() {
     TTI_SFPLOAD(TWO_PASS_ANCHOR_REG, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, TWO_PASS_ANCHOR_STATE_OFFSET);
 }
 
-/** @brief Spill mean to this tile and M2 to the next, raw layout. */
-template <bool dual_m2>
+/**
+ * @brief Spill mean to this tile and M2 to the next, raw layout.
+ * @tparam dual_m2: Fold LREG6 into LREG5 before the spill.
+ * @tparam compact: Put M2 in this tile's anchor slot, so one tile carries the whole shard state.
+ */
+template <bool dual_m2, bool compact = false>
 inline void _two_pass_store_mean_m2_to_dst_() {
+    constexpr std::uint32_t m2_offset = compact ? TWO_PASS_COMPACT_M2_OFFSET : WELFORDS_TILE_STRIDE;
     if constexpr (dual_m2) {
         _two_pass_fold_dual_();
     }
     TTI_SFPSTORE(TWO_PASS_MEAN_REG, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0 /* dest_reg_addr */);
-    TTI_SFPSTORE(TWO_PASS_ACC_REG, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, WELFORDS_TILE_STRIDE);
+    TTI_SFPSTORE(TWO_PASS_ACC_REG, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, m2_offset);
     _two_pass_zero_<TWO_PASS_ACC2_REG>();
+}
+
+/** @brief Restore the mean offset and M2 that @ref _two_pass_store_mean_m2_to_dst_ left in one tile. */
+inline void _two_pass_load_compact_state_() {
+    TTI_SFPLOAD(TWO_PASS_MEAN_REG, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0 /* dest_reg_addr */);
+    TTI_SFPLOAD(TWO_PASS_ACC_REG, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, TWO_PASS_COMPACT_M2_OFFSET);
 }
 
 /**
@@ -712,7 +798,9 @@ inline void _two_pass_combine_block_to_dst_(
     TTI_SFPMAD(p_sfpu::LCONST_neg1, p_sfpu::LREG0, TWO_PASS_MEAN_REG, p_sfpu::LREG7, 0 /* instr_mod1 */);  // delta
     TTI_SFPADD(p_sfpu::LREG1, p_sfpu::LCONST_1, TWO_PASS_ACC_REG, TWO_PASS_ACC_REG, 0 /* instr_mod1 */);
     TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG2, p_sfpu::LREG0, TWO_PASS_MEAN_REG, 0 /* instr_mod1 */);
-    TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG7, 0 /* instr_mod1 */);
+    // Weight delta before squaring it: delta^2 can flush to zero while the weighted M2 correction
+    // (n_a n_b / (n_a + n_b)) * delta^2 is still a normal fp32. Same instruction count either way.
+    TTI_SFPMUL(p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LCONST_0, p_sfpu::LREG3, 0 /* instr_mod1 */);
     TTI_SFPSTORE(TWO_PASS_MEAN_REG, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0 /* dest_reg_addr */);
     TTI_SFPMUL(p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LCONST_0, p_sfpu::LREG7, 0 /* instr_mod1 */);
     _two_pass_zero_<TWO_PASS_ACC2_REG>();

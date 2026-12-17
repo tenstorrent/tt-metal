@@ -259,6 +259,88 @@ inline void llk_math_two_pass_sfpu_finish_shifted_mean(const std::uint32_t recip
 }
 
 /**
+ * @brief Finish a shard's shifted sum as a mean offset and keep the shared anchor for pass two.
+ *
+ * @param reciprocal_bits: FP32 bit pattern for the reciprocal of the shard's sample count.
+ *
+ * @note Use dual accumulators for every shifted update of the shard, anchor initialisation included.
+ *       Follow with @ref llk_math_two_pass_sfpu_accumulate_anchored_m2_tile;
+ *       @ref llk_math_two_pass_sfpu_finish_shifted_mean would leave a full mean instead.
+ */
+inline void llk_math_two_pass_sfpu_finish_mean_offset(const std::uint32_t reciprocal_bits) {
+    sfpu::_two_pass_finish_mean_offset_(reciprocal_bits);
+}
+
+/**
+ * @brief Accumulate squared residuals of one DST tile against the retained anchor and the mean offset.
+ *
+ * @param input_dst_idx: DST tile containing the transposed input.
+ * @param num_rows: Valid rows from the start of the tile; a shard's last tile may be partly filled.
+ *
+ * @note Call @ref llk_math_two_pass_sfpu_finish_mean_offset before this pass.
+ */
+inline void llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(
+    const std::uint32_t input_dst_idx, const std::uint32_t num_rows) {
+    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        _two_pass_accumulate_anchored_m2_tile_,
+        input_dst_idx,
+        VectorMode::RC_custom,
+        num_rows);
+}
+
+/**
+ * @brief Fold both accumulators of one block into the running sum or M2 of this pass.
+ *
+ * @param scratch_dst_idx: DST tile reserved for the running total throughout the pass.
+ * @param first: Skip the scratch read for the first block of the pass.
+ * @param last: Leave the total in the primary accumulator for the last block of the pass.
+ *
+ * @note Use dual accumulators and call once per block, in order, from first to last.
+ */
+inline void llk_math_two_pass_sfpu_fold_accumulator_block(
+    const std::uint32_t scratch_dst_idx, const bool first, const bool last) {
+    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        _two_pass_fold_accumulator_block_,
+        scratch_dst_idx,
+        VectorMode::RC_custom,
+        first,
+        last);
+}
+
+/**
+ * @brief Store a shard's mean offset and M2 in a single DST tile after pass two.
+ *
+ * @tparam dual_m2: Fold the secondary M2 accumulator before storing.
+ * @param state_dst_idx: Destination tile for the two vectors.
+ *
+ * @note The M2 takes the anchor slot, which pass two no longer needs.
+ */
+template <bool dual_m2>
+inline void llk_math_two_pass_sfpu_store_compact_state(const std::uint32_t state_dst_idx) {
+    SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        _two_pass_store_mean_m2_to_dst_,
+        (dual_m2, true /*compact*/),
+        state_dst_idx,
+        VectorMode::RC_custom);
+}
+
+/**
+ * @brief Restore a shard's mean offset and folded M2 for merging.
+ *
+ * @param state_dst_idx: Source tile written by @ref llk_math_two_pass_sfpu_store_compact_state.
+ */
+inline void llk_math_two_pass_sfpu_load_compact_state(const std::uint32_t state_dst_idx) {
+    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+        DST_SYNC_MODE, DST_ACCUM_MODE, _two_pass_load_compact_state_, state_dst_idx, VectorMode::RC_custom);
+}
+
+/**
  * @brief Spill the current mean and M2 into two consecutive DST tiles.
  *
  * @tparam dual_m2: Fold the secondary M2 accumulator before storing.
