@@ -53,9 +53,15 @@ class Deferred:
         return qk_heads(self.kvn, self.q, self.ch, self.sh, self.T)
 
 
-def qkh_kv_step(d, pool, lat, pos, page_table, ids, *, ring_base, layer_key, ratio, src_off, topk_out, ring_rows, nq):
+def qkh_kv_step(
+    d, pool, lat, pos, page_table, ids, *, ring_base, layer_key, ratio, src_off, topk_out, ring_rows, nq, qks=None
+):
     """``qk_heads(d...)`` + ``paged_kv_step(pool, q_rot, lat, pos, page_table, ids, ...)`` (kv_mode 0, default window / page
     tokens, write_kv) as one program -> (q_rot, indices), or None when not covered (the caller runs the two stock ops).
+
+    qks (DSV41_KF_ATTN_QKS, tt/kf_attn_qks.py): the core layout from kf_attn_qks.choose_layout; the program's parts are
+    returned (dict) instead of run, the copy / rope / KV kernels with the signals to the sparse SDPA cores of the same
+    program.
     """
     kvn, q, ch, sh, T = d.kvn, d.q, d.ch, d.sh, d.T
     md = pool.device()
@@ -72,7 +78,15 @@ def qkh_kv_step(d, pool, lat, pos, page_table, ids, *, ring_base, layer_key, rat
         why = f"pool {pool.dtype}"
     elif has_lat and (lat.dtype != bf or lat.layout != ttnn.TILE_LAYOUT):
         why = "latent layout"
-    if why is None:
+    if why is None and qks is not None:
+        # the layout of kf_attn_qks.choose_layout (same per-tile arithmetic, same KV-step values for any split)
+        upc, upr, nsplit = qks["upc"], qks["upr"], qks["nsplit"]
+        ca_, cb_, kv_cores = qks["ca"], qks["cb"], qks["kv"]
+        grid = md.compute_with_storage_grid_size()
+        jobs_a = [(n, t0, min(upc, T - t0)) for n in range(14) for t0 in range(0, T, upc)]
+        jobs_b = [(n, t0, min(upr, T - t0)) for n in (14, 15) for t0 in range(0, T, upr)]
+        assert (len(jobs_a), len(jobs_b), len(kv_cores)) == (len(ca_), len(cb_), rows * nsplit)
+    if why is None and qks is None:
         # qk_heads layout (as tt/attn_pre.qk_heads)
         upc = max(1, min(T, int(os.environ.get("DSV41_QKH_UPC", "8"))))
         upr = max(1, min(T, int(os.environ.get("DSV41_QKH_UPR", "4"))))
@@ -85,7 +99,7 @@ def qkh_kv_step(d, pool, lat, pos, page_table, ids, *, ring_base, layer_key, rat
         na, nb = len(jobs_a), len(jobs_b)
         if upc > 8 or upr > 8 or na + nb > len(allc):
             why = f"qk_heads layout upc {upc} upr {upr}"
-    if why is None:
+    if why is None and qks is None:
         ca_, cb_ = allc[:na], allc[na : na + nb]
         # KV split (as paged_kv_step), then halved while the KV cores do not fit beside the rope cores
         nsplit = int(os.environ.get("DSV41_KVSTEP_SPLIT", "1"))
@@ -96,7 +110,7 @@ def qkh_kv_step(d, pool, lat, pos, page_table, ids, *, ring_base, layer_key, rat
             nsplit //= 2
         if nsplit not in (2, 4, 8) or rows * nsplit > cap or topk_out % (16 * nsplit):
             why = f"single-core KV step (split {nsplit})"
-    if why is None:
+    if why is None and qks is None:
         free = allc[na + nb :] + ca_  # idle cores first, then BRISC of the copy cores
         while nsplit in (4, 8) and rows * nsplit > len(free):
             nsplit //= 2
@@ -113,7 +127,8 @@ def qkh_kv_step(d, pool, lat, pos, page_table, ids, *, ring_base, layer_key, rat
         cset = lambda cs: ttnn.CoreRangeSet(
             [ttnn.CoreRange(ttnn.CoreCoord(cx, cy), ttnn.CoreCoord(cx, cy)) for cx, cy in cs]
         )
-    kv_cores = free[: rows * nsplit]  # core i: row i // nsplit, part i % nsplit
+    if qks is None:
+        kv_cores = free[: rows * nsplit]  # core i: row i // nsplit, part i % nsplit
     seta, setb, setk = cset(ca_), cset(cb_), cset(kv_cores)
 
     # ---- outputs (as qk_heads / paged_kv_step)
@@ -156,7 +171,14 @@ def qkh_kv_step(d, pool, lat, pos, page_table, ids, *, ring_base, layer_key, rat
     tens = [kvn, q, qrot, ch, sh]
     common = [t.buffer_address() for t in tens]
     accs = sum([_acc(t) for t in tens], [])
-    rdA = _kernel("qkh_reader.cpp", seta, [0, SRC, X, R, S] + accs, rta, ttnn.ReaderConfigDescriptor(), common)
+    # qks: the copy cores and the rope writers count q_rot tile columns on the SDPA cores of their rows (sem_q)
+    s2sig = []
+    if qks is not None:
+        s2sig = [("QKH_S2SIG", "1"), ("QKH_S2_G", str(qks["G"])), ("QKH_S2_W", str(qks["w"]))]
+        s2sig.append(("QKH_S2_SEM", str(qks["sem_q"])))
+    rdA = _kernel(
+        "qkh_reader.cpp", seta, [0, SRC, X, R, S] + accs, rta, ttnn.ReaderConfigDescriptor(), common, defines=s2sig
+    )
     rdB = _kernel("qkh_reader.cpp", setb, [1, SRC, X, R, S] + accs, rtb, ttnn.ReaderConfigDescriptor(), common)
     wrB = _kernel(
         "qkh_writer.cpp",
@@ -165,7 +187,7 @@ def qkh_kv_step(d, pool, lat, pos, page_table, ids, *, ring_base, layer_key, rat
         rtb,
         ttnn.WriterConfigDescriptor(),
         common,
-        defines=[("QKH_KVSIG", "1")],
+        defines=[("QKH_KVSIG", "1")] + s2sig,
     )
     cpB = _kernel(
         "qkh_compute.cpp",
@@ -214,6 +236,23 @@ def qkh_kv_step(d, pool, lat, pos, page_table, ids, *, ring_base, layer_key, rat
     rtk = ttnn.RuntimeArgs()
     for i, (cx, cy) in enumerate(kv_cores):
         rtk[cx][cy] = [i]
+    # qks: each KV core counts its index slice on the SDPA cores of its row and its pool writes at the hub (KV core
+    # qks["hub"]), which then sets the SDPA cores' pool semaphore with one multicast per rectangle of their layout
+    kv_s2, kv_s2_common, hub_set = [], [], None
+    if qks is not None:
+        hub_xy = kv_cores[qks["hub"]]
+        hv = md.worker_core_from_logical_core(ttnn.CoreCoord(*hub_xy))
+        kv_s2 = [("KVS_S2", "1")] + [
+            (f"KVS_S2_{k.upper()}", str(int(qks[k])))
+            for k in ("G", "w", "sem_idx", "sem_hub", "sem_one", "sem_pool", "hub")
+        ]
+        kv_s2.append(("KVS_S2_NKV", str(len(kv_cores))))
+        kv_s2_common = [hv.x, hv.y, len(qks["rects"])]
+        for x0, y0, x1, y1 in qks["rects"]:
+            a = md.worker_core_from_logical_core(ttnn.CoreCoord(x0, y0))
+            b = md.worker_core_from_logical_core(ttnn.CoreCoord(x1, y1))
+            kv_s2_common += [a.x, a.y, b.x, b.y, (x1 - x0 + 1) * (y1 - y0 + 1)]
+        hub_set = cset([hub_xy])
     kvk = ttnn.KernelDescriptor(
         kernel_source=f"{P.KDIR}/paged_kv_step_split.cpp",
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -221,7 +260,8 @@ def qkh_kv_step(d, pool, lat, pos, page_table, ids, *, ring_base, layer_key, rat
         compile_time_args=ct,
         defines=[("KVS_QKH", "1")]
         + ([("KVS_PT_PREFIX", "1")] if pt_prefix else [])
-        + ([("KVS_FAST", "1")] if kv_fast else []),
+        + ([("KVS_FAST", "1")] if kv_fast else [])
+        + kv_s2,
         runtime_args=rtk,
         common_runtime_args=[
             qrot.buffer_address(),
@@ -233,10 +273,26 @@ def qkh_kv_step(d, pool, lat, pos, page_table, ids, *, ring_base, layer_key, rat
             idx.buffer_address(),
             ring_base,
             kvn.buffer_address(),
-        ],
+        ]
+        + kv_s2_common,
         config=ttnn.WriterConfigDescriptor(),
     )
     sem = ttnn.SemaphoreDescriptor(id=0, core_ranges=cset(cb_ + kv_cores), initial_value=0)
+    if qks is not None:
+        # (the hub's count of the other KV cores, and a word holding 1: the source of its multicast set)
+        sems = [
+            sem,
+            ttnn.SemaphoreDescriptor(id=qks["sem_hub"], core_ranges=hub_set, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=qks["sem_one"], core_ranges=hub_set, initial_value=1),
+        ]
+        io = []
+        for t in [kvn, q, ch, sh, lat_t, pos, page_table, ids_t, pool, qrot, idx]:
+            if not any(t is u for u in io):
+                io.append(t)
+        key = (T, upc, upr, nsplit, tuple(accs), tuple(ct), layer_key, l4_ranges, pt_prefix, kv_fast)
+        key += (int(grid.x), int(grid.y))
+        key += (tuple(ca_), tuple(cb_), tuple(kv_cores), tuple(s2sig), tuple(kv_s2), tuple(kv_s2_common))
+        return dict(kernels=[rdA, rdB, wrB, cpB, kvk], cbs=cbs, sems=sems, io=io, qrot=qrot, idx=idx, key=key)
     prog = ttnn.ProgramDescriptor(kernels=[rdA, rdB, wrB, cpB, kvk], semaphores=[sem], cbs=cbs)
     prog.custom_program_hash = _hash(
         0xA7B,

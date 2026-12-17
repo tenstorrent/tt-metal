@@ -10,6 +10,9 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
+#ifdef QKH_S2SIG
+#include "internal/firmware_common.h"
+#endif
 
 typedef volatile tt_l1_ptr uint32_t* PW32;
 
@@ -111,5 +114,18 @@ void kernel_main() {
                 cbx, o_acc, 2048, {.offset_bytes = i * 2048}, {.page_id = (t0 + i) * 16 + n, .offset_bytes = 0});
         }
         noc.async_write_barrier();
+#ifdef QKH_S2SIG
+        // DSV41_KF_ATTN_QKS (tt/kf_attn_qks.py, QKH_S2SIG): column n of the rows t0 .. t0+nt-1 is in q_rot: count it on
+        // the QKH_S2_G sparse SDPA cores of each of those rows (row-major layout of width QKH_S2_W from core (0, 0)),
+        // which read Q once all 16 columns of their row are counted
+        for (uint32_t i = 0; i < nt; ++i) {
+            for (uint32_t g = 0; g < QKH_S2_G; ++g) {
+                const uint32_t j = (t0 + i) * QKH_S2_G + g;
+                const coord_t c = get_virtual_coord_from_worker_logical_coord(j % QKH_S2_W, j / QKH_S2_W);
+                noc_semaphore_inc(get_noc_addr(c.x, c.y, get_semaphore(QKH_S2_SEM)), 1);
+            }
+        }
+        noc_async_atomic_barrier();
+#endif
     }
 }

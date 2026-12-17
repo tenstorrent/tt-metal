@@ -21,10 +21,21 @@
 // row 0: the chunks c < 14 (copied bits) are read from it at the start, the chunks 14 and 15 (RoPE'd by the qk_heads
 // rope cores) from q_rot once both rope cores of the row have written their tiles and incremented semaphore 0 (the
 // last part only). The index build and the latent write run first, the ring write last; same values in every write.
+//
+// KVS_S2 (with KVS_QKH; DSV41_KF_ATTN_QKS, tt/kf_attn_qks.py): the sparse SDPA (sdpa2_kernels/s2_reader.cpp, S2_QKS)
+// runs in the same program on other cores (row-major layout of width KVS_S2_W from core (0, 0), KVS_S2_G cores per row)
+// and reads what this kernel writes. Once its index slice has landed, each core counts it on the row's SDPA cores
+// (semaphore KVS_S2_SEM_IDX); once all its writes have landed, it counts at the hub (KV core KVS_S2_HUB, semaphore
+// KVS_S2_SEM_HUB), which waits for the other KVS_S2_NKV - 1 cores and then sets every SDPA core's KVS_S2_SEM_POOL (one
+// multicast per rectangle of the layout; common args 9.. = hub x, y, rectangle count, then x0, y0, x1, y1, cores per
+// rectangle).
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
+#ifdef KVS_S2
+#include "internal/firmware_common.h"
+#endif
 
 // KVS_FAST: the scratch rows are plain (not volatile) pointers, so the copy / convert / index loops keep values in
 // registers; KVS_SYNC is a compiler barrier after every NoC read barrier and before every NoC write of that data.
@@ -372,6 +383,14 @@ void kernel_main() {
     KVS_SYNC();
     noc.async_write(
         cb, out_acc, OUT_PER * 4, {.offset_bytes = B_OUT + lo * 4}, {.page_id = row, .offset_bytes = lo * 4});
+#ifdef KVS_S2
+    noc.async_write_barrier();
+    for (uint32_t g = 0; g < KVS_S2_G; ++g) {
+        const uint32_t j = row * KVS_S2_G + g;
+        const coord_t c = get_virtual_coord_from_worker_logical_coord(j % KVS_S2_W, j / KVS_S2_W);
+        noc_semaphore_inc(get_noc_addr(c.x, c.y, get_semaphore(KVS_S2_SEM_IDX)), 1);
+    }
+#endif
 #ifdef KVS_QKH
     // ---- 1. (deferred) slice of the ring row; the rope chunks come from q_rot once both rope cores of the row
     // are done
@@ -413,4 +432,26 @@ void kernel_main() {
     }
 #endif
     noc.async_write_barrier();
+#ifdef KVS_S2
+    if (id == KVS_S2_HUB) {
+        noc_semaphore_wait(
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(KVS_S2_SEM_HUB)), KVS_S2_NKV - 1);
+        const uint32_t nrect = get_common_arg_val<uint32_t>(11);
+        for (uint32_t r = 0; r < nrect; ++r) {
+            const uint32_t x0 = get_common_arg_val<uint32_t>(12 + 5 * r), y0 = get_common_arg_val<uint32_t>(13 + 5 * r);
+            const uint32_t x1 = get_common_arg_val<uint32_t>(14 + 5 * r), y1 = get_common_arg_val<uint32_t>(15 + 5 * r);
+            const uint32_t sem = get_semaphore(KVS_S2_SEM_POOL);
+            const uint64_t dst = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, sem)
+                                                : get_noc_multicast_addr(x1, y1, x0, y0, sem);
+            noc_semaphore_set_multicast(get_semaphore(KVS_S2_SEM_ONE), dst, get_common_arg_val<uint32_t>(16 + 5 * r));
+        }
+        noc_async_write_barrier();
+    } else {
+        noc_semaphore_inc(
+            get_noc_addr(
+                get_common_arg_val<uint32_t>(9), get_common_arg_val<uint32_t>(10), get_semaphore(KVS_S2_SEM_HUB)),
+            1);
+        noc_async_atomic_barrier();
+    }
+#endif
 }

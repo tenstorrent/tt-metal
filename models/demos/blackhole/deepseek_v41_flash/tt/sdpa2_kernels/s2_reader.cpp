@@ -70,6 +70,25 @@ void kernel_main() {
     idx_cb.reserve_back(1);
     const uint32_t idx_l1 = idx_cb.get_write_ptr();
     volatile tt_l1_ptr uint32_t* idx_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
+#ifdef S2_QKS
+    // DSV41_KF_ATTN_QKS (tt/kf_attn_qks.py): q_rot, the index rows and the pool's new rows are written by the qk_heads
+    // + KV-step cores of this same program. The index row is read once the QKS_KVSPLIT KV cores of this row have
+    // written their slices (semaphore QKS_SEM_IDX); Q once the 16 tile columns of the row are in q_rot (QKS_SEM_Q); a K
+    // slab that may hold a pool row this program writes once every KV core's writes have landed (QKS_SEM_POOL, set by
+    // the hub). The pos row gives those slabs: in the index row (paged_kv_step_split.cpp) entry o < nr is the ring row
+    // of position p - (nr - 1) + o of this row's user, entries o >= nr are page rows.
+    constexpr auto pos_args = TensorAccessorArgs<QKS_POS_CTA, QKS_POS_CRTA>();
+    experimental::CB pos_cb(QKS_CB_POS);
+    volatile tt_l1_ptr uint32_t* sem_q = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(QKS_SEM_Q));
+    volatile tt_l1_ptr uint32_t* sem_pool = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(QKS_SEM_POOL));
+    pos_cb.reserve_back(1);
+    {
+        const auto pos_acc = TensorAccessor(pos_args, get_common_arg_val<uint32_t>(QKS_POS_ADDR), QKS_ROWS * 4);
+        noc.async_read(pos_acc, pos_cb, QKS_ROWS * 4, {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = 0});
+        DeviceZoneScopedN("S2_QKS_WIDX");
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(QKS_SEM_IDX)), QKS_KVSPLIT);
+    }
+#endif
     {
         DeviceZoneScopedN("S2_RIDX");
         noc.async_read(idx, idx_cb, idx_row_bytes, {.page_id = tok}, {.offset_bytes = 0});
@@ -89,6 +108,40 @@ void kernel_main() {
         }
         nv = lo == 0 ? 1 : lo;
     }
+#ifdef S2_QKS
+    // entries that may be rows written by this program: ring entries [hz_lo, hz_nr) (the ring rows of this user's
+    // active rows that fall in the window; other users' rings are disjoint), and every page entry o >= hz_nr when any
+    // row of the program writes a latent (QKS_LAT; which page row it lands in is not checked)
+    uint32_t hz_lo, hz_nr;
+    bool hz_lat = false;
+    {
+        volatile tt_l1_ptr int32_t* pb = reinterpret_cast<volatile tt_l1_ptr int32_t*>(pos_cb.get_write_ptr());
+        const uint32_t p = pb[tok] >= 0 ? (uint32_t)pb[tok] : 0u;  // (an inactive row's index row is built from p = 0)
+        hz_nr = (p + 1 < QKS_WIN) ? (p + 1) : QKS_WIN;
+        hz_lo = hz_nr;
+        const uint32_t u0 = (tok / QKS_NQ) * QKS_NQ;
+        const uint32_t u1 = (u0 + QKS_NQ < QKS_ROWS) ? (u0 + QKS_NQ) : QKS_ROWS;
+        for (uint32_t r = u0; r < u1; ++r) {
+            if (pb[r] < 0) {
+                continue;  // an inactive row writes no ring row
+            }
+            const uint32_t pr = (uint32_t)pb[r];
+            // entry o holds position p - d, d = nr - 1 - o: it is row r's slot when d = (p - pr) mod RING
+            const uint32_t d = p >= pr ? (p - pr) % QKS_RING : (QKS_RING - (pr - p) % QKS_RING) % QKS_RING;
+            if (d < hz_nr && hz_nr - 1 - d < hz_lo) {
+                hz_lo = hz_nr - 1 - d;
+            }
+        }
+        if constexpr (QKS_LAT) {
+            for (uint32_t r = 0; r < QKS_ROWS; ++r) {
+                if (pb[r] >= 0 && ((uint32_t)pb[r] + 1) % QKS_RATIO == 0) {
+                    hz_lat = true;
+                }
+            }
+        }
+    }
+    bool pool_ok = false;
+#endif
     const uint32_t n_active = (nv + k_chunk - 1) / k_chunk;
     const uint32_t c_base = n_active / NSPLIT, c_extra = n_active % NSPLIT;
     const uint32_t my_cnt = c_base + (split_g < c_extra ? 1u : 0u);
@@ -150,6 +203,17 @@ void kernel_main() {
                 rows = valid > row_base ? (valid - row_base < 32 ? valid - row_base : 32) : 0;
                 const uint32_t split = rows >> 1;
                 const uint32_t dst = k_wr + row_base * k_row_bytes;
+#ifdef S2_QKS
+                {
+                    // entries [e0, e1) of this slab (both halves: the writer reads its half after the request below)
+                    const uint32_t e0 = base + row_base, e1 = e0 + rows;
+                    if (!pool_ok && rows > 0 && ((e0 < hz_nr && e1 > hz_lo) || (hz_lat && e1 > hz_nr))) {
+                        DeviceZoneScopedN("S2_QKS_WPOOL");
+                        noc_semaphore_wait(sem_pool, 1);
+                        pool_ok = true;
+                    }
+                }
+#endif
                 kreq_cb.reserve_back(1);
                 {
                     volatile tt_l1_ptr uint32_t* request =
@@ -176,7 +240,11 @@ void kernel_main() {
                 }
                 experimental::set_read_trid(noc, 0);
                 ++sc;
+#ifdef S2_QKS
+                if (q_state == 0 && s == 1 && *sem_q >= QKS_NQSIG) {  // (not ready yet: issued before the push below)
+#else
                 if (q_state == 0 && s == 1) {  // Q behind the first two slabs (needed at the first QK only)
+#endif
                     issue_q();
                 }
             }
@@ -192,6 +260,13 @@ void kernel_main() {
                         {.offset_bytes = prev_rows * k_row_bytes});  // wr ptr = start of slab ps
                     noc.write_zeros_l1_barrier();
                 }
+#ifdef S2_QKS
+                if (Skt > 1 && ps == Skt - 1 && q_state == 0) {  // (the stock push point of Q)
+                    DeviceZoneScopedN("S2_QKS_WQ");
+                    noc_semaphore_wait(sem_q, QKS_NQSIG);
+                    issue_q();
+                }
+#endif
                 if (ps == Skt - 1 && q_state == 1) {
                     push_q();
                 }
@@ -215,6 +290,9 @@ void kernel_main() {
         }
     }
     if (q_state == 0) {  // a core without chunks still owns a Q page set (compute pops it)
+#ifdef S2_QKS
+        noc_semaphore_wait(sem_q, QKS_NQSIG);
+#endif
         issue_q();
     }
     if (q_state == 1) {

@@ -110,6 +110,12 @@ class _PagedMixin:
         )
         fused = None
         if isinstance(q, QKF.Deferred):
+            from models.demos.blackhole.deepseek_v41_flash.tt import kf_attn_qks as KQS
+
+            if KQS.enabled():  # DSV41_KF_ATTN_QKS: qk_heads + KV step + sparse SDPA (+ post) as one program
+                o = KQS.attend_layer(self, q, lat, st, ids, kvs)
+                if o is not None:
+                    return o
             fused = QKF.qkh_kv_step(q, self.kv.pool, lat, st["pos"], self.kv.page_table, ids, **kvs)
             q = q.run() if fused is None else fused[0]
         if fused is not None:

@@ -97,6 +97,7 @@ def sparse_sdpa_v2(
     stream=True,
     fuse_m=True,
     post=None,
+    qks=None,
 ):
     """Variant 2: same inputs / outputs as sparse_split.sparse_sdpa_split (q must be the [1,S,32,512] TILE layout), kernels sdpa2_kernels/s2_*.cpp.
 
@@ -104,6 +105,9 @@ def sparse_sdpa_v2(
     or T <= 8) done by the mergers: the slice-3 merger rotates the tiles of dims 448..511 (x @ R, R built by its reader from row 0 of the cos /
     negated-sin table tiles exactly as attn_kernels/post_reader.cpp), and every merger writes its slice of the nh head rows straight into
     rope_concat's output layout (compact tiny tiles or the [1,1,32,nh*512] TILE tensor). Returns that output instead of [1,H,S,512].
+
+    qks (DSV41_KF_ATTN_QKS, tt/kf_attn_qks.py): the program's parts are returned (dict) instead of run, the reader with define
+    S2_QKS (waits for the index row, q_rot and the pool writes of the qk_heads + KV-step cores of the same program).
     """
     md = q.device()
     H, S, D = 32, int(q.shape[1]), int(q.shape[3])
@@ -196,6 +200,9 @@ def sparse_sdpa_v2(
     if post is not None:
         RT, ROT, RSC = K_ROPE_RM, K_SCALE_BC, K_LAT_T  # (ids < 32: matmul operands)
         cbs += [cb(RT, TILE, 2, bf), cb(ROT, TILE, 2, bf), cb(RSC, 512, 1, bf)]
+    QKS_POS = 35  # (qks: the pos row of the KV step, for the reader's hazard bounds)
+    if qks is not None:
+        cbs.append(cb(QKS_POS, (qks["rows"] * 4 + 63) // 64 * 64, 1, bf))
     reader_ct = (
         [S, topk, k_chunk, D, K_RM, MASK_PART, IDX, CTRL, kv_b, KREQ, KACK, G, Q_IN, qface]
         + _acc(q)
@@ -237,15 +244,31 @@ def sparse_sdpa_v2(
             extra += [mn.x, mn.y]
         rt_w[cx][cy] = [t, g, ln.x, ln.y] + extra
         rt_c[cx][cy] = [t, g]
+    reader_common = [q.buffer_address(), kv.buffer_address(), idx.buffer_address()] + (
+        [post["c"].buffer_address(), post["s"].buffer_address()] if post is not None else []
+    )
+    qks_def = []
+    if qks is not None:
+        qks_def = [
+            ("S2_QKS", "1"),
+            ("QKS_POS_CTA", str(len(reader_ct))),
+            ("QKS_POS_ADDR", str(len(reader_common))),
+            ("QKS_POS_CRTA", str(len(reader_common) + 1)),
+            ("QKS_CB_POS", str(QKS_POS)),
+        ] + [
+            (f"QKS_{k.upper()}", str(int(qks[k])))
+            for k in ("rows", "nq", "ring", "win", "lat", "ratio", "kvsplit", "sem_idx", "sem_q", "sem_pool", "nqsig")
+        ]
+        reader_ct = reader_ct + _acc(qks["pos"])
+        reader_common = reader_common + [qks["pos"].buffer_address()]
     reader = ttnn.KernelDescriptor(
         kernel_source=f"{KDIR}/s2_reader.cpp",
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_set,
         compile_time_args=reader_ct,
         runtime_args=rt_r,
-        common_runtime_args=[q.buffer_address(), kv.buffer_address(), idx.buffer_address()]
-        + ([post["c"].buffer_address(), post["s"].buffer_address()] if post is not None else []),
-        defines=nr_def + po_def,
+        common_runtime_args=reader_common,
+        defines=nr_def + po_def + qks_def,
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -273,18 +296,30 @@ def sparse_sdpa_v2(
         defines=po_def,
         config=cc,
     )
-    prog = ttnn.ProgramDescriptor(
-        kernels=[reader, writer, compute],
-        semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(G + 1)],
-        cbs=cbs,
-    )
-    prog.custom_program_hash = (0x5C3 << 40) | (
-        hash((tag, W, out_l1, out_rows, stream, fuse_m, S, G, k_chunk, topk, int(fp8), str(fid), int(approx), int(fp32), _bits(scale), qface, tuple(_acc(q)),
-              tuple(_acc(kv)), tuple(_acc(idx)), tuple(_acc(out)), tuple(_acc(sink)))
-             + ((gw,) if gw else ()) + (("norta",) if norta else ())
-             + (("post", post["nh"], bool(post["compact"]), tuple(_acc(post["c"])), tuple(_acc(post["s"]))) if post is not None else ()))
-        & ((1 << 40) - 1)
-    )  # fmt: skip
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(G + 1)]
+    key = ((tag, W, out_l1, out_rows, stream, fuse_m, S, G, k_chunk, topk, int(fp8), str(fid), int(approx), int(fp32), _bits(scale), qface, tuple(_acc(q)),
+            tuple(_acc(kv)), tuple(_acc(idx)), tuple(_acc(out)), tuple(_acc(sink)))
+           + ((gw,) if gw else ()) + (("norta",) if norta else ())
+           + (("post", post["nh"], bool(post["compact"]), tuple(_acc(post["c"])), tuple(_acc(post["s"]))) if post is not None else ()))  # fmt: skip
+    if qks is not None:
+        assert min(qks["sem_idx"], qks["sem_q"], qks["sem_pool"]) > G  # (0..G: the merge semaphores)
+        sems += [
+            ttnn.SemaphoreDescriptor(id=qks[k], core_ranges=core_set, initial_value=0)
+            for k in ("sem_idx", "sem_q", "sem_pool")
+        ]
+        io = [kv, idx, sink] + ([post["c"], post["s"]] if post is not None else []) + [out]  # (q: the caller's q_rot)
+        return dict(
+            kernels=[reader, writer, compute],
+            cbs=cbs,
+            sems=sems,
+            io=io,
+            out=out,
+            cores=cores,
+            G=G,
+            key=key + (tuple(qks_def), tuple(_acc(qks["pos"]))),
+        )
+    prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
+    prog.custom_program_hash = (0x5C3 << 40) | (hash(key) & ((1 << 40) - 1))
     if post is not None:
         return ttnn.generic_op([q, kv, idx, sink, post["c"], post["s"], out], prog)
     return ttnn.generic_op([q, kv, idx, sink, out], prog)
