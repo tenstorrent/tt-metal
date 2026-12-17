@@ -1,5 +1,7 @@
 dest_acc: true
-skip_for_perf: true
+# At the default loop_factor 16 the Wormhole L1_TO_L1 pack.elf
+# overflows TRISC2_CODE; 32 fits.
+loop_factor: 32
 
 indexes:
   tiles:
