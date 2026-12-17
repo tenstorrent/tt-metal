@@ -68,3 +68,38 @@ Inputs: ex4 picture /home/smarton/fasth3/data/t1444/frames/ex4-first.png, prompt
   The env keys still win. Test in `models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py` (and `..._agmm_pins.py`).
 - The settings are fixed at model build, so the default cannot be limited to the judged cell (10 s, 1344x768, start
   picture): before the landing one more short job per arm for the other served cells (5 s text, 5 s first+last, portrait).
+
+## State 17:10 PST 12-16 (run 8159, 8 compactions: this run hands off `waiting`)
+- Seconds of J1 (job 334, both arms in one job, same noise, 4 timed clips an arm, QUIET row `clean: no`: clean_clips 3 of 10,
+  host load 5.9-11.1, so not a clean seconds row; posted as a ROWS note at 17:05 PST):
+  A 2.279 s a forward (sd 0.007), first forward 2.415, denoising 18.39 s, clip 20.05 s (19.86-20.27);
+  B 1.816 s a forward (sd 0.003), first forward 1.946, denoising 14.67 s, clip 16.34 s (16.18-16.52);
+  saved 0.463 s a forward, 3.71 s a clip (clean row on record: task 2010's job 325, text clips, 3.81 s a clip).
+  Reconcile, last clip (home, seed 44): A 2.415 + 7 x 2.279 = 18.37 (section 18.358) + encoder 0.012 + vae_encode 0.003
+  + audio 0.057 + vae 1.393 + 0.046 outside = 19.869; B 1.946 + 7 x 1.816 = 14.66 (14.661) + 0.012 + 0.004 + 0.057 + 1.392
+  + 0.053 outside = 16.179. Export 0.22-0.23 s, outside the wall. Gap for B: 8.3 s to 8.0 s, 12.6 s to 3.7 s.
+  `python tt-project/t2019/secs2019.py B` prints this again from the rows.
+- Copies: `t2019-pull1` and `t2019-pull1b` both ran at once (the first was not dead) and cut each other and every other ssh
+  of mine to the box; both ended rc 0 at 17:08 PST, `out/j1` is complete here (A 6, B 6 clips). Rule: one ssh or rsync to
+  the box at a time; none while the chain copies. Pid 291037's rsync is task 1971's: not mine.
+- J2 (broker job 344, send tag `j2b`): its send ended rc 0 at about 17:08 PST; the chain reads the box's `rc/j2` and sends
+  `j2r` once if it is 7, then copies `out/j2` and reads C and C2. /mnt/raid free was 206230 MiB at 17:03 PST (floor 205824
+  in the job guard): the chain's `unbox` removes `out/j1` and `out/j2` from the box once the copy compares equal.
+- The chain (`t2019-chain`, log and rc in the run folder 8159) said at 17:08 PST "J1 here: A 6, B 6 clips" and reads arm B.
+- Ledger entry of the folders on blx04: change #11230 (7 days). Obligation o1092: progress recorded 17:04 PST, next before
+  19:04 PST (the chain reports with `ttp progress report result`); the receipt only with the checked deliverable.
+- Updates 16:10-17:08 PST (orders o1093, o1095, o1097, o1099 and the blx04 reason line) are for other tasks: acked, nothing
+  changed here. No job of this task went to blx04.
+- Budget: about $26.5 of $45 spent at 17:10 PST.
+- Wake check: `tt-project/t2019/wake2019.sh` (0 once the chain's rc file exists, or after 18:45 PST).
+
+### Next step for the wake
+1. `cat /home/smarton/fasth3/data/t2019/chain/*.log | tail`, the chain's log, `read/FIRST-<arm>.txt`, `read/TABLE-<arm>.txt`
+   (flicker and background first; B against C2 names LoFi attention, C2 against C the pins, C against A the feed-forward).
+   A reader step that failed on real clips: fix it in the kit, `FORCE=1 bash tt-project/t2019/post2019.sh <arm>`.
+2. Post `ttp note "ROWS ..."`; look at the sheets, 2x crops and diff videos under
+   /home/smarton/fasth3/private/t2019-hyperflow-matmul/<arm>/, write `read/look-<arm>.tsv`, run post2019.sh again;
+   a VBench line within 0.002 of its bar gets a CPU row (`fasth3-score`, no switch of my own).
+3. `ttp note "VERDICT ..."` per cell; then the short job for the other served cells (5 s text, 5 s first+last, portrait)
+   for the arm that holds, the code change of the plan above, its test, the device proof with `BROKER_BOX_QUIET=1`.
+   All arms miss: land nothing, rows and pairs to the user, say what B missed, no further arm.
