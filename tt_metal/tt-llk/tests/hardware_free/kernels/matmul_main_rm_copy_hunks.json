@@ -1,0 +1,97 @@
+{
+ "comment": "Difference between each namespace copy of main's matmul LLK and its original, one entry per line-diff hunk (see matmul_copy_drift.py).",
+ "pairs": {
+  "math_lib": {
+   "original": "tt-llk/tt_llk_blackhole/llk_lib/llk_math_matmul.h",
+   "copy": "tt-llk/tt_llk_blackhole/llk_lib/llk_math_matmul_main_rm_lib.h",
+   "hunks": [
+    {
+     "original_first_line": "",
+     "copy_first_line": "// main's matmul math LLK (llk_math_matmul.h at 12b92d233e), verbatim in its own namespace less matmul_mop_throttle_level and the hal_lib",
+     "original_lines": 0,
+     "copy_lines": 3,
+     "sha256": "e5ed8103550ff74c",
+     "reason": "header comment of the copy: main's matmul math LLK at 12b92d233e, verbatim in its own namespace, less matmul_mop_throttle_level and the hal_lib MVMUL helpers, which it shares with main's copy"
+    },
+    {
+     "original_first_line": "#include \"ckernel_include.h\"",
+     "copy_first_line": "#include \"llk_math_matmul.h\"",
+     "original_lines": 12,
+     "copy_lines": 1,
+     "sha256": "37f43e45ddcc58b5",
+     "reason": "includes: the copy includes llk_math_matmul.h (which carries the original's includes) instead of repeating its own"
+    },
+    {
+     "original_first_line": "#ifndef HF",
+     "copy_first_line": "namespace mm_main_rm",
+     "original_lines": 7,
+     "copy_lines": 1,
+     "sha256": "960bfc6576378c78",
+     "reason": "the HF default of the original is not repeated; the copy opens namespace mm_main_rm"
+    },
+    {
+     "original_first_line": "template <hal::AddressModifier AddrMode, hal::fpu::SourceRelease Release = hal::fpu::SourceRelease::None>",
+     "copy_first_line": "// The ct_dim / rt_dim the row MOP was built for by _llk_math_matmul_init_, which every _llk_math_matmul_ must pass. This namespace keeps",
+     "original_lines": 17,
+     "copy_lines": 2,
+     "sha256": "3e31e898a52b6917",
+     "reason": "the original's using namespace ckernel and its hal_lib MVMUL helpers are not repeated (the copy uses the original's); the comment on the row MOP ct_dim / rt_dim counters adds that this namespace keeps its own counters, so the init and the calls of a row MOP kernel must all come from this copy"
+    },
+    {
+     "original_first_line": "namespace ckernel::math",
+     "copy_first_line": "",
+     "original_lines": 7,
+     "copy_lines": 0,
+     "sha256": "cd9a3ae118dc2cb0",
+     "reason": "matmul_mop_throttle_level (ckernel::math) stays in the original and is shared with the copy, as the header comment of the copy says"
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": "",
+     "original_lines": 0,
+     "copy_lines": 2,
+     "sha256": "5b72667fbbfaff7d",
+     "reason": "closing of namespace mm_main_rm"
+    }
+   ]
+  },
+  "math_api": {
+   "original": "hw/ckernels/blackhole/metal/llk_api/llk_math_matmul_api.h",
+   "copy": "hw/ckernels/blackhole/metal/llk_api/llk_math_matmul_main_rm.h",
+   "hunks": [
+    {
+     "original_first_line": "// SPDX-FileCopyrightText: \u00a9 2023 Tenstorrent USA, Inc.",
+     "copy_first_line": "// SPDX-FileCopyrightText: \u00a9 2026 Tenstorrent USA, Inc.",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "c099fcd35979d29d",
+     "reason": "the copy is a new file: its copyright line is of 2026"
+    },
+    {
+     "original_first_line": "#include <cstdint>",
+     "copy_first_line": "",
+     "original_lines": 4,
+     "copy_lines": 10,
+     "sha256": "b0fd70de0f911b63",
+     "reason": "header comment and includes of the copy: main's matmul math init and call (llk_math_matmul.h, llk_math_matmul_api.h and the compute API's dynamic throttle at 12b92d233e) in their own namespace for the row MOP calls; it includes llk_math_matmul_api.h and the lib copy and opens namespace mm_main_rm"
+    },
+    {
+     "original_first_line": "        in0_tensor_shape, in1_tensor_shape, transpose, ct_dim, rt_dim);",
+     "copy_first_line": "",
+     "original_lines": 21,
+     "copy_lines": 0,
+     "sha256": "a16f137a7b1804b9",
+     "reason": "the llk_math_matmul_init_impl overload kept for the experimental/2_0 callers is not copied: the copy serves the row MOP calls (row_mop, matmul_block_k), the plain calls stay on llk_math_matmul_api.h"
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": "",
+     "original_lines": 0,
+     "copy_lines": 34,
+     "sha256": "d0a0cbf2966bd1c5",
+     "reason": "matmul_block_math_dynamic_throttle of the compute API, copied in as main's dynamic throttle for the row MOP calls, and the closing of namespace mm_main_rm"
+    }
+   ]
+  }
+ }
+}

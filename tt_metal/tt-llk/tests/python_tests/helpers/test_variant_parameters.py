@@ -157,6 +157,20 @@ class REINIT_PER_ROW(TemplateParameter):
 
 
 @dataclass
+class MATMUL_MAIN_RM_COPY(TemplateParameter):
+    """Blackhole matmul math: run main's matmul from its copy in namespace mm_main_rm (llk_math_matmul_main_rm_lib.h) instead of llk_math_matmul.h."""
+
+    use_copy: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return (
+            "#define MATMUL_MAIN_RM_COPY"
+            if self.use_copy
+            else "// MATMUL_MAIN_RM_COPY off"
+        )
+
+
+@dataclass
 class ADDRMOD_CALLER_SCOPED(TemplateParameter):
     """Scalar-block multiply: the kernel brackets its executes with the addrmod set/restore helpers."""
 
