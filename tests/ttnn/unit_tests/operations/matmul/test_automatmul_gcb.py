@@ -225,19 +225,22 @@ DEVICE_PARAMS = [{"dispatch_core_axis": ttnn.DispatchCoreAxis.COL, "trace_region
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
 @pytest.mark.parametrize("who", ["amm", "mix"])
 @pytest.mark.parametrize(
-    "kind, rpb, shapes, wdts, layers",
+    "kind, rpb, shapes, wdts, layers, gcb_tensors",
     [
-        ("qb", 1, [(512, 1024)], ["bf8"], 3),
-        ("qb", 2, [(1024, 2048), (2048, 512)], ["bf8", "bf4"], 3),
-        ("qb", 2, [(256 + 32, 512 + 224), (128, 128 + 64), (512 + 256, 224)], ["bf4", "bf8", "bf4"], 2),  # padding
-        ("qb", 3, [(2048, 1536)], ["bf16"], 2),
-        ("glx", 3, [(2304, 3840)], ["bf8"], 2),  # Llama-70B TG FF1 per device (model_config: padded K / N)
-        ("glx", 3, [(2304, 1536), (1280, 2304), (3584, 2304)], ["bf8", "bf8", "bf8"], 2),  # TG QKV, WO, FF2
-        ("qb", 8, [(2048, 3072)], ["bf8"], 2),  # Llama-3.2-1B QKV, ring 64
+        ("qb", 1, [(512, 1024)], ["bf8"], 3, 1.0),
+        # two slices: with one slice this stream (a larger GCB page after a smaller one, the larger tensor's slice
+        # exactly the GCB) returns NaN for tensor 0 in layers >= 1 with tt-metal's own matmul too (GCB2 diag 290776,
+        # DESIGN.md 2.54 Validation): the prefetcher's limitation, not the consumer's
+        ("qb", 2, [(1024, 2048), (2048, 512)], ["bf8", "bf4"], 3, 2.0),
+        ("qb", 2, [(256 + 32, 512 + 224), (128, 128 + 64), (512 + 256, 224)], ["bf4", "bf8", "bf4"], 2, 1.0),  # padding
+        ("qb", 3, [(2048, 1536)], ["bf16"], 2, 1.0),
+        ("glx", 3, [(2304, 3840)], ["bf8"], 2, 1.0),  # Llama-70B TG FF1 per device (model_config: padded K / N)
+        ("glx", 3, [(2304, 1536), (1280, 2304), (3584, 2304)], ["bf8", "bf8", "bf8"], 2, 2.0),  # TG QKV, WO, FF2 (mixed pages: 2 slices)
+        ("qb", 8, [(2048, 3072)], ["bf8"], 2, 1.0),  # Llama-3.2-1B QKV, ring 64
     ],
 )
-def test_gcb_stream(device, kind, rpb, shapes, wdts, layers, who):
-    res, infos = run_stream(device, kind, rpb, shapes, wdts, layers, who)
+def test_gcb_stream(device, kind, rpb, shapes, wdts, layers, gcb_tensors, who):
+    res, infos = run_stream(device, kind, rpb, shapes, wdts, layers, who, gcb_tensors=gcb_tensors)
     assert infos and infos[0].get("mode") == "GCB"
 
 
