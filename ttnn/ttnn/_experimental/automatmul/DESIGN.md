@@ -10052,9 +10052,11 @@ weight's activation pages at the channel rate. CH_MED (F) and the 1D_SDDOOR hook
   (the sub-device's columns miss the row-11 link, FIT-3), and the door model prices pcn 2 ibw 8 at 13.82 (measured
   13.9; was 14.43 on CH_MED) and ibw 16 at 13.49: at ibw 8 the in0 chain binds per block (cl1 1806 vs the strip's
   1728 cycles; its per-block part, the in0 read's first response, the multicast's reservation, flag and credits, is
-  ~740 cycles), at ibw 16 the strip (3456 vs 2869): fewer blocks pay that part fewer times. This is the move to measure.
-Offline (against piece 2): picks move 3 of 332 and 6 of 498, all FIT-3's predicted moves: Galaxy sub84 / sub86o in
-place pcn 2 ibw 8 -> ibw 16 (14.43 -> 13.28 us priced), QB2 sub86o in place and QB2 d1-d3 sub84 / sub86o in place in0 tt
+  ~740 cycles), at ibw 16 the strip (3456 vs 2869): fewer blocks pay that part fewer times. The planner's pick there is
+  pcn 2 ibw 8 with the amm in0 sender (13.28: three in0 slots hide that per-block part), which is the move to measure,
+  with forced ibw 16 tt beside it.
+Offline (against piece 2): picks move 3 of 332 and 6 of 498, FIT-3's predicted cells: Galaxy sub84 / sub86o in
+place pcn 2 ibw 8 in0 tt -> in0 amm (14.43 -> 13.28 us priced), QB2 sub86o in place and QB2 d1-d3 sub84 / sub86o in place in0 tt
 -> amm (14.42 -> 13.27). 551-config accuracy: Galaxy sub84 in place pcn 2 ibw 8, its three records +0.031 / +0.038 /
 +0.036 -> -0.052 / -0.005 / -0.007; the set stamped -0.0077 / 0.0669 -> -0.0080 / 0.0669, solved +0.0046 -> +0.0043 /
 0.0569. Device: the moved cells, Galaxy forced pcn 2 ibw 8 vs ibw 16 beside the picks.
