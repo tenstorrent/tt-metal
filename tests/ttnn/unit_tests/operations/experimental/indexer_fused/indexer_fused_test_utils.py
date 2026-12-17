@@ -274,6 +274,7 @@ def pytorch_indexer_fused(
     epsilon,
     rope=None,
     rotation=None,
+    projected_q=None,
 ):
     """Reference of one chunk.
 
@@ -288,6 +289,7 @@ def pytorch_indexer_fused(
         w   = sum_t hidden[s,t] @ weights_proj[s,t]; device (s, t) gets rows t*S/G .. (t+1)*S/G.
         q   = qr[s,t] @ wq_b split into H heads of D (head h = columns h*D .. (h+1)*D), (1, H, S/G, D); rope at the
               positions of rows t*S/G .. of chip s, then @ rotation, when given.
+        With projected_q, qr @ wq_b instead supplies SSMax factors. NoPE queries already include the rotation.
     Returns (q stacked, weights stacked, keys = {s: (positions [S], k [S, D])}).
     """
     R, C = hidden.shape[:2]
@@ -315,10 +317,13 @@ def pytorch_indexer_fused(
         for t, d in enumerate(devs):
             rows = slice(t * r, (t + 1) * r)
             w_out[d][0, 0] = wsum[rows]
-            q = (qr[d][0, 0].float() @ wq).reshape(r, H, D).permute(1, 0, 2)
+            q = qr[d][0, 0].float() @ wq
+            if projected_q is not None:
+                q = projected_q[d][0, 0].float() * q
+            q = q.reshape(r, H, D).permute(1, 0, 2)
             if rope is not None:
                 q = apply_rope(q, positions[s][rows], *rope)
-            if rot is not None:
+            if rot is not None and (rope is not None or projected_q is None):
                 q = q @ rot
             q_out[d][0] = q
     return q_out, w_out, keys
@@ -745,6 +750,8 @@ class IndexerCase:
             self.rotation = (
                 random_orthogonal(seed=self.seed + 600) if self.extras.get("rotation") == "orthogonal" else hadamard()
             )
+        elif variant == "nope_hadamard":
+            self.rotation = hadamard()
         elif variant != "nope":
             raise ValueError(f"unknown variant {variant!r}")
 
@@ -770,6 +777,7 @@ class IndexerCase:
             self.tt_rotation = None
             if self.rope is not None:
                 self.tt_rope = create_rope_tables(*self.rope, mesh_device, sp_axis=sp_axis, chunk_local=S)
+            if self.rotation is not None:
                 self.tt_rotation = create_ttnn_replicated(
                     self.rotation.reshape(1, 1, D, D), mesh_device, dtype=ttnn.bfloat16
                 )
@@ -879,7 +887,7 @@ class IndexerCase:
                 **{**self._kwargs(), "ready_semaphore": self.ready_semaphore, **overrides},
             )
 
-    def reference(self, chunk):
+    def reference(self, chunk, *, projected_q=None):
         kv, valid = self.schedule[chunk]
         q, w, keys = pytorch_indexer_fused(
             self.hidden,
@@ -894,6 +902,7 @@ class IndexerCase:
             epsilon=self.epsilon,
             rope=self.rope,
             rotation=self.rotation,
+            projected_q=projected_q,
         )
         writes = cache_writes(keys, sp_axis=self.sp_axis, mesh_shape=self.mesh_shape, kv_actual=kv, valid_global=valid)
         return q, w, writes
@@ -901,8 +910,8 @@ class IndexerCase:
     def read_cache(self):
         return device_torch(self.tt_cache, self.mesh_shape)
 
-    def check(self, output, chunk, cache_before):
-        q, w, writes = self.reference(chunk)
+    def check(self, output, chunk, cache_before, *, projected_q=None):
+        q, w, writes = self.reference(chunk, projected_q=projected_q)
         check_outputs(
             output,
             q,

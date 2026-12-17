@@ -317,6 +317,9 @@ class RunTimeOptions {
 
     bool enable_host_transfer_stats = false;
 
+    // Generate the fabric manifest
+    bool generate_fabric_manifest = false;
+
     // HW can clear Blackhole's L1 data cache psuedo-randomly once every 128 transactions
     // This option will enable this feature to help flush out whether there is a missing cache invalidation
     bool enable_hw_cache_invalidation = false;
@@ -412,6 +415,9 @@ class RunTimeOptions {
 
     // Enable fabric VC2 (neighbour exchange, single-hop)
     bool enable_fabric_vc2 = false;
+
+    // EXPERIMENTAL (Blackhole): bypass the Ethernet RX FEC decoder on fabric links while the fabric runs
+    bool fabric_eth_fec_decoder_bypass = false;
 
     // Add a host_rdma sender channel to every fabric router's VC0 (host-initiated RDMA)
     bool enable_fabric_host_rdma = false;
@@ -932,6 +938,9 @@ public:
     bool get_host_transfer_stats_enabled() const { return enable_host_transfer_stats; }
     void set_host_transfer_stats_enabled(bool enable) { enable_host_transfer_stats = enable; }
 
+    bool get_generate_fabric_manifest() const { return generate_fabric_manifest; }
+    void set_generate_fabric_manifest(bool enable) { generate_fabric_manifest = enable; }
+
     bool get_hw_cache_invalidation_enabled() const { return this->enable_hw_cache_invalidation; }
 
     bool get_relaxed_memory_ordering_disabled() const { return this->disable_relaxed_memory_ordering; }
@@ -1079,6 +1088,8 @@ public:
 
     // Fabric VC2 enable
     bool get_enable_fabric_vc2() const { return enable_fabric_vc2; }
+    bool get_fabric_eth_fec_decoder_bypass() const { return fabric_eth_fec_decoder_bypass; }
+    void set_fabric_eth_fec_decoder_bypass(bool enable) { fabric_eth_fec_decoder_bypass = enable; }
     void set_enable_fabric_vc2(bool enable) { enable_fabric_vc2 = enable; }
 
     // Fabric host_rdma sender channel enable
