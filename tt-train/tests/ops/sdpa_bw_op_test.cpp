@@ -736,7 +736,7 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
     // whether the kernel is the outlier (vs composite which is also bf16).
     const bool fw_attn_output_matches_float =
         xt::allclose(kernel_attn_output_cpu, expected_float_attn_output, fw_rtol, fw_atol);
-    // Compare kernel intermediates (FP32 logsumexp) vs float reference (value at pos 0 only)
+    // Compare kernel intermediates (FP32 logsumexp) vs float reference, all 32 columns (the lse fills each)
     const bool fw_intermediates_matches = xt::allclose(kernel_intermediates_cpu, float_intermediates, fw_rtol, fw_atol);
 
     // Backward pass checks
