@@ -359,3 +359,52 @@ Obligation o1130: progress per job is reported by the chain; receipt only when t
 - At 06:08 PST the next submit (`ovd vr`) was refused once: "blx04 held by a live stream". The chain tries again every
   30 s by itself (up to 600 tries); nothing to do.
 - Next step unchanged: when `$Q/chain2064.done` exists, `rows2064.py --table` and `--json`, then the answer.
+
+### Task 2064, 07:55 PST 12-17 (run 8410): all single-clip rows in; the two 10 at once jobs sent
+
+Single clips (blx04, 1350 MHz, Flash 6 forwards, 10 s 1344x768, seeds 42-44, same start noise across arms, each job one
+try and exit 0; host load 37-64 on every row: not clean-host rows). `rows2064.py --table` prints them.
+
+| arm | mode | job | s a clip (42, 43, 44) | s a forward | forwards + set-up + text + ref/picture encode + sound + decode + residue | W a chip | load |
+|---|---|---|---|---|---|---|---|
+| proxy (hvs) | picture references | 418 | 13.92 (13.76, 14.12, 13.92) | 1.660 | 9.96 + 1.04 + 0.48 + 0.18 + 0.07 + 2.12 + 0.07 | 137.1 | 49-51 |
+| proxy (hvs) | first + last with a voice | - | unsupported (pipeline_minimax_h3.py:1525 and 1720) | | | | |
+| proxy (hvs) | text | 420 | 10.26 (10.11, 10.31, 10.26) | 1.307 | 7.84 + 0.27 + 0.18 + 0 + 0.06 + 1.84 + 0.07 | 145.0 | 61-64 |
+| ours, proxy's Sol (ovc) | picture references | 410 | 13.47 (13.48, 13.47, 13.44) | 1.856 | 11.14 + 0.13 + 0.40 + 0.23 + 0.06 + 1.42 + 0.10 | 144.7 | 47-48 |
+| ours, proxy's Sol (ovc) | first + last with a voice | 414 | 12.99 (12.99, 12.95, 13.01) | 1.664 | 9.98 + 0.16 + 0.42 + 0.91 + 0.07 + 1.42 + 0.02 | 151.4 | 57-61 |
+| ours, proxy's Sol (ovc) | text | 422 | 9.49 (9.49, 9.61, 9.45) | 1.266 | 7.60 + 0.16 + 0.21 + 0 + 0.07 + 1.43 + 0.01 | 157.1 | 48-51 |
+| ours, proxy's Sol (ovc) | first + last | 422 | 11.19 (11.19, 11.19, 11.20) | 1.492 | 8.95 + 0.15 + 0.39 + 0.19 + 0.07 + 1.42 + 0.01 | 148.2 | 48-51 |
+| ours as served (ovd) | picture references | 413 | 17.27 (17.17, 17.31, 17.27) | 2.488 | 14.93 + 0.12 + 0.41 + 0.23 + 0.06 + 1.42 + 0.10 | 161.0 | 52-55 |
+| ours as served (ovd) | first + last with a voice | 415 | 17.18 (17.20, 17.18, 17.18) | 2.362 | 14.17 + 0.15 + 0.44 + 0.92 + 0.07 + 1.43 + 0.02 | 160.1 | 41-43 |
+| ours as served (ovd) | text | 425 | 14.16 (14.15, 14.16, 14.18) | 2.054 | 12.32 + 0.11 + 0.21 + 0 + 0.07 + 1.43 + 0.01 | 157.7 | 37-42 |
+| ours as served (ovd) | first + last | 425 | 15.16 (15.15, 15.16, 15.16) | 2.157 | 12.94 + 0.13 + 0.39 + 0.19 + 0.07 + 1.43 + 0.01 | 157.5 | 44-47 |
+
+- Every proxy row is "proxy; Console deployed identity unverified". Console itself: not measured.
+- Tokens: references 77510 logical (the proxy pads to 90368 rows, ours to 77824 with 4934 reference tokens in the
+  sink); first + last with a voice 78025 logical, 5449 in the sink, padded 79872; text 73462 (proxy 76800, ours 73728).
+- Reads, no verdict: on picture references ours with the proxy's Sol settings is 0.45 s a clip under the proxy, though
+  our forward is 0.196 s longer (1.18 s a clip; cause not isolated); the proxy's other stages are 1.62 s longer (set-up
+  1.04 against 0.13, decode 2.12 against 1.42, text encode 0.48 against 0.40). Over the text twin: proxy +3.66 s, ours
+  Sol +3.98 s, ours served +3.11 s. First + last with a voice over its first + last twin: Sol +1.80 s, served +2.02 s.
+- Gap to 8.0 s: ours Sol references 5.5 s, ours Sol first + last with a voice 5.0 s, served 9.3 and 9.2 s, the proxy
+  on references 5.9 s.
+- ab-check: stage splits only, no profiler bucket. Against task 2058's rows of the same stages on its scenes: ours
+  served text 14.11 (job 398) against 14.16 here; ours Sol text 9.5 against 9.49; first + last 15.2 / 11.2 against
+  15.16 / 11.19. They agree.
+- rows2064.py quirk: the `ovc` text row (job 422) prints the attention line of the same job's first + last clip
+  ("logical 77510, sink 4934"); its own tokens are 73462.
+- Pair folders: /home/smarton/fasth3/private/t2058/pairs/vo-n243-{r,t,v,e}-s{42,43,44} (12 folders; r and t hold hvs,
+  ovc, ovd; v and e hold ovd, ovc; same_noise True, lossless True).
+
+10 at once on the two reference modes (the coordinator's updates of 06:20 and 07:51 PST): kit change e98b14de91bf
+(job phases `br` picture references and `bw` first + last with a voice on arm `bf`; drive2058.py's `_run_batch` builds
+`references` like `_clip`; b10rows2058.py reads `bf br` and `bf bw`). Chain `chain2064b` (detached, run 8410, pid
+2189071, `T2064_STEPS="bf:br bf:bw"`): log `tt-project/state/runs/8410/chain2064b.log`, rc `.../chain2064b.rc`. First
+broker job 427 (`bf br` try 1) submitted 07:53 PST; `bf bw` follows. Sub-arms `served` and `hissol` in one job on one
+model load, one untimed clip, then N requests back to back from seed 42 (N = 10 unless the driver lowers it to fit
+570 s). The proxy at 10 at once stays "not measured" (its runner is a one-clip test, task 2058's record).
+
+Next step: when `chain2064b.rc` exists: `python_env/bin/python tt-project/t2058/b10rows2058.py bf br` and `... bf bw`
+(and `--json`), check them against `grep -a "^T2058" $Q/out/bf/run-br-*.log` / `run-bw-*.log`, then the hand-off
+(message = the full answer; no_push; `ttp obligation receipt o1130`). A failed step: last 20 lines and first error line
+of its run log first.
