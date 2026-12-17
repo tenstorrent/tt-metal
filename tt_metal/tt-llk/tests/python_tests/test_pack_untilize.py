@@ -142,8 +142,8 @@ def pack_untilize_block_ct_dim(formats, dest_acc, full_ct_dim, dest_sync=DestSyn
     dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
     tile_dimensions=pack_untilize_tile_dimensions,
     input_dimensions=pack_untilize_input_dimensions,
-    #  TODO add DestSync::Full tests when we have a solution for the static_assert in _llk_pack_untilize_init_ that requires block_ct_dim to be less or equal to 8,
-    #  which is currently a limitation for testing DestSync::Full with the Untilize blocks calculation algorithm.
+    # pack_untilize_block_ct_dim caps blocks at 8 tiles, so Full sync fits the kernel's
+    # static_assert; test_pack_untilize_wide_blocks runs it with a 32-bit Dest.
     dest_sync=[DestSync.Half],
     tile_dst_ct_offset=[0],  # Non-zero offsets are tracked in #1449
 )
@@ -341,12 +341,11 @@ def test_pack_untilize(
 
 # Rows split into blocks of 6 and 8 tiles of 4-byte output datums (tt-llk#1405): Float32
 # out of a 16-bit Dest in Half sync, and Float32 and Int32 out of a 32-bit Dest, which
-# only reaches blocks this wide in Full sync.
+# only reaches blocks this wide in Full sync. test_pack_untilize already runs Float16_b
+# and Bfp8_b to Float32 at these dimensions; Float16 is not in its format sweep.
 @parametrize(
     formats=[
-        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
         InputOutputFormat(DataFormat.Float16, DataFormat.Float32),
-        InputOutputFormat(DataFormat.Bfp8_b, DataFormat.Float32),
         InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
         InputOutputFormat(DataFormat.Int32, DataFormat.Int32),
     ],
@@ -370,4 +369,33 @@ def test_pack_untilize_wide_blocks(formats, dest_acc, dest_sync, input_dimension
         input_dimensions,
         dest_sync,
         0,
+    )
+
+
+# Two blocks per row on each side of PACK_UNTILIZE_FP32_MAX_UNDRAINED_BLOCK_CT_DIM
+# (tt-llk#1405): blocks of 4 tiles pack Float32 out of a 16-bit Dest without draining
+# the packer between rows, blocks of 5 tiles drain it. The block sizes are forced, as
+# pack_untilize_block_ct_dim would pick 8 and 5 for these rows.
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Float16, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Bfp8_b, DataFormat.Float32),
+    ],
+    dest_acc=[DestAccumulation.No],
+    dest_sync=[DestSync.Half],
+    input_dimensions=[[64, 256], [64, 320]],
+    block_ct_dim=lambda input_dimensions: [input_dimensions[1] // 64],
+)
+def test_pack_untilize_fp32_block_boundary(
+    formats, dest_acc, dest_sync, input_dimensions, block_ct_dim
+):
+    test_pack_untilize(
+        formats,
+        dest_acc,
+        PACK_UNTILIZE_FULL_TILE,
+        input_dimensions,
+        dest_sync,
+        0,
+        block_ct_dim=block_ct_dim,
     )
