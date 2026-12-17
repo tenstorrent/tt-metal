@@ -163,3 +163,8 @@ Write the module, hooks, overrides and `tests/models/minimax_h3/test_c2s_minimax
   frames before ROWS; still-region flicker rows; dense control = local control only; sound labels; live kept-pair
   counts beside the estimate 44.9% video pairs / 52.54% row pairs; then one full-arm-only job for the late forward's
   split and the ranked cuts as a second ROWS note).
+
+## 13:15 PST 12-17: job 442 done (full pair on tree 237ff7bee8f8)
+- blx04 job 442 exit 0, 144.3 s. Out: /home/smarton/fasth3/data/t2069/out/full1 (control-s42, full-s42: mp4, wav, audio.npy, audio-latents.npz, json; frames/*.yuv; log run-full1-1217-130803.log).
+- Next: box hours (144 s), read the log's C2S lines (dispatch, kept pairs), control frames_sha256 against 3531904d..., pair2069.sh full, look2069.py full, look at the sheets, ROWS note (chat message + ltx-rt-mac thread d78e3f3d5f85a3c6), then step 2b (profile job, kit not yet written: prof2069.py, driver hooks, split2069.py, phase prof1), step 3 (10 at once), step 4 (checks, ponytail, push).
+- Step 2b facts (from t1675): Flash forwards run untraced (eager) unless preset trace_denoise; forward k = op ids between DenoiseStep marks; sparse op name ttnn.transformer.sparse_ring_sdpa; ff1 all_gather_minimal_matmul_async, ff2 minimal_matmul_strided_reduce_scatter_async; profiled arm needs own JIT cache (cold compile 227-285 s), FIFO 32 MiB, close about 130-190 s, stop before audio decode.
