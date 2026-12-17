@@ -365,6 +365,7 @@ class TTTRolloutSampler(RolloutSampler):
             enable_trace or max_new_tokens <= 2
         ), "untraced decode re-feeds the prefill token; use at most 1 decode step"
 
+        self._histories = None
         if enable_trace and not self._sampling_warmed_up:
             self._warm_up_sampling(prompts, max_new_tokens=max_new_tokens, stop_at_eos=stop_at_eos)
 

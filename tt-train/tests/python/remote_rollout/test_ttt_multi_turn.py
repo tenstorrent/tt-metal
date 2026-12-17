@@ -263,7 +263,8 @@ def test_tokenize_prompts_writes_tool_schemas(qwen3_tokenizer):
     assert prompts == [qwen3_tokenizer.encode("plain text", add_special_tokens=False)]
 
 
-def test_every_row_reserves_the_largest_limit(expect_error):
+def _stub_sampler():
+    """The host state of a 2-slot TTTRolloutSampler; any device call fails."""
     from ttml.trainers.grpo_trainer.remote_rollout.ttt_rollout_sampler import TTTRolloutSampler
 
     sampler = types.SimpleNamespace(
@@ -278,6 +279,13 @@ def test_every_row_reserves_the_largest_limit(expect_error):
         _seed_rng=None,
     )
     sampler._prepare_prompt_batch = lambda *args: TTTRolloutSampler._prepare_prompt_batch(sampler, *args)
+    return sampler
+
+
+def test_every_row_reserves_the_largest_limit(expect_error):
+    from ttml.trainers.grpo_trainer.remote_rollout.ttt_rollout_sampler import TTTRolloutSampler
+
+    sampler = _stub_sampler()
     # Decode runs every row for the largest limit, so row 0 needs 1000 + 400 positions, not 1000 + 10.
     with expect_error(ValueError, "longer than 944 tokens"):
         TTTRolloutSampler._generate_impl(
@@ -289,6 +297,18 @@ def test_every_row_reserves_the_largest_limit(expect_error):
             collect_logprobs=True,
             row_max_new_tokens=[10, 400],
         )
+
+
+def test_a_failed_call_clears_the_row_histories(expect_error):
+    from ttml.trainers.grpo_trainer.remote_rollout.ttt_rollout_sampler import TTTRolloutSampler
+
+    sampler = _stub_sampler()
+    sampler._histories = [[1, 2], [3]]
+    with expect_error(AttributeError, "_reset_kv_cache"):
+        TTTRolloutSampler._generate_impl(
+            sampler, [[1], [2]], max_new_tokens=4, enable_trace=True, stop_at_eos=True, collect_logprobs=True
+        )
+    assert sampler._histories is None
 
 
 # ---------------------------------------------------------------- device tests (one Blackhole chip)
