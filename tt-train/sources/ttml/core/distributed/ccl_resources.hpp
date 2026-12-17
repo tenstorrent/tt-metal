@@ -4,6 +4,9 @@
 #pragma once
 
 #include <core/ttnn_all_includes.hpp>
+#include <map>
+#include <utility>
+#include <vector>
 
 namespace ttml::core::distributed {
 
@@ -24,6 +27,14 @@ public:
 
     std::vector<tt::tt_metal::GlobalSemaphore> get_all_reduce_barrier_semaphores();
 
+    const std::vector<tt::tt_metal::GlobalSemaphore>& get_all_gather_matmul_semaphores(uint32_t cluster_axis);
+
+    ttnn::Tensor get_all_gather_matmul_buffer(const ttnn::Shape& gathered_shape, uint32_t cluster_axis);
+
+    const std::vector<tt::tt_metal::GlobalSemaphore>& get_matmul_reduce_scatter_semaphores(uint32_t cluster_axis);
+
+    ttnn::Tensor get_matmul_reduce_scatter_buffer(const ttnn::Shape& product_shape, uint32_t cluster_axis);
+
 private:
     static constexpr uint32_t kNumSemaphoresPairs = 2U;
     static constexpr uint32_t kNumSemaphoresPerAllGather = 2U;
@@ -39,6 +50,23 @@ private:
     std::vector<tt::tt_metal::GlobalSemaphore> all_gather_semaphores;
     std::vector<tt::tt_metal::GlobalSemaphore> reduce_scatter_semaphores;
     std::vector<tt::tt_metal::GlobalSemaphore> all_reduce_barrier_semaphores;
+
+    struct LastBuffer {
+        std::vector<uint32_t> shape;
+        uint32_t index = 0U;
+    };
+
+    ttnn::Tensor next_fused_matmul_buffer(const ttnn::Shape& shape, uint32_t cluster_axis);
+
+    std::map<uint32_t, std::vector<tt::tt_metal::GlobalSemaphore>> all_gather_matmul_semaphores;
+
+    // Workspace of the fused matmuls, per (cluster axis, shape). The ops need consecutive calls on a ring to use
+    // different buffers: a shape gets its second buffer only once it is asked for twice in a row on its axis.
+    std::map<std::pair<uint32_t, std::vector<uint32_t>>, std::vector<ttnn::Tensor>> fused_matmul_buffers;
+
+    std::map<uint32_t, LastBuffer> last_fused_matmul_buffer;
+
+    std::map<uint32_t, std::vector<tt::tt_metal::GlobalSemaphore>> matmul_reduce_scatter_semaphores;
 };
 
 }  // namespace ttml::core::distributed

@@ -13,6 +13,28 @@ ttnn::Tensor all_reduce(const ttnn::Tensor& tensor, const std::optional<uint32_t
 ttnn::Tensor reduce_scatter(
     const ttnn::Tensor& tensor, const int dim, const std::optional<uint32_t> cluster_axis = std::nullopt);
 
+// input @ gathered^T, or with transpose_b false input @ gathered, where every device holds its stripe of `gathered`
+// along `dim` (-2 or -1) and `input` is whole on every device. For a linear weight [output features, input features]
+// that covers the forward (transpose_b) and the activation's grad in the backward (no transpose_b), whichever of its
+// dims is sharded. The stripes are gathered over fabric while the matmul runs, so no whole copy of `gathered` is built
+// first. The stripe must be a whole number of tiles.
+ttnn::Tensor all_gather_matmul(
+    const ttnn::Tensor& input,
+    const ttnn::Tensor& gathered,
+    const std::optional<uint32_t> cluster_axis = std::nullopt,
+    int32_t dim = -2,
+    bool transpose_b = true);
+
+// Whether reduce_scatter(input^T @ weight) along the product's rows can run as one fused op on cluster_axis: the axis
+// has to be a ring, or hold 2 devices, and the product [M, N] has to split into whole tiles per device.
+bool supports_matmul_reduce_scatter(uint32_t M, uint32_t N, const std::optional<uint32_t> cluster_axis = std::nullopt);
+
+// input^T @ weight for input [1, 1, K, M] and weight [1, 1, K, N], summed over the devices of cluster_axis, with every
+// device keeping its slice of the rows M: reduce_scatter of the whole product along its rows, done while the matmul
+// runs.
+ttnn::Tensor matmul_reduce_scatter(
+    const ttnn::Tensor& input, const ttnn::Tensor& weight, const std::optional<uint32_t> cluster_axis = std::nullopt);
+
 // Local, communication-free per-device shard extraction along `dim` on `cluster_axis`.
 // Each device slices out its own `size(dim) / axis_size` partition based on its mesh
 // coordinate — the inverse of all_gather with NO collective. Only correct/meaningful
