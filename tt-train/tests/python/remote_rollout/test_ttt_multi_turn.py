@@ -227,6 +227,28 @@ def test_generate_tool_turns_stops_at_max_turns(qwen3_tokenizer):
     assert qwen3_tokenizer.decode(completions[0]).count("<tool_call>") == 2
 
 
+def test_generate_tool_turns_stops_when_tool_responses_do_not_fit(qwen3_tokenizer):
+    tok = qwen3_tokenizer
+    parser = Qwen3ToolCallParser(tok)
+    turn = CALC + "<|im_end|>"
+    sampler = _ScriptedSampler(tok, [[turn, "ok<|im_end|>"], ["x" + turn, None], ["x y" + turn, None]])
+    assert [len(row[0]) for row in sampler.turns] == [len(sampler.turns[0][0]) + k for k in range(3)]
+    response = tok.encode(parser.tool_response_text(["391"]), add_special_tokens=False)
+    W = len(sampler.turns[1][0]) + len(response)  # row 0 leaves one token, row 1 fills W, row 2 is one token over
+    completions, _, _ = generate_tool_turns(
+        sampler,
+        [[1], [2], [3]],
+        tools={"calculator": calculator},
+        parser=parser,
+        max_turns=2,
+        max_tool_response_chars=2048,
+        max_completion_length=W,
+    )
+    assert sampler.calls[1] == ([response, [], []], [1, 0, 0], True)
+    assert len(completions[0]) == W
+    assert completions[1:] == [sampler.turns[1][0], sampler.turns[2][0]]
+
+
 def test_tokenize_prompts_writes_tool_schemas(qwen3_tokenizer):
     from datasets import Dataset
     from ttml.trainers.grpo_trainer.rollout_batch_source import tokenize_prompts
