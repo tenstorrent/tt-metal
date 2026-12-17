@@ -1,0 +1,93 @@
+# Task 2054: ErosMax web default (two passes), decode tile overlap 32 and decoder `attn` precision off
+
+Times are PST. Cell: ErosMax v1t, web default (8 small 896x512 + 3 full 1344x768 forwards, LCM, learned upscaler), 10 s
+(243 frames), task 2040's clip (first + last pictures from home.png, its prompt), seeds 42-44. Base on record: 13.45 s
+single clip (task 1998: decode 1.196 s of it), target 8.0 s (message id 3131).
+
+## Step 0, from code and records (22:15 PST 12-16, before any job)
+
+1. Tile overlap 32 in the tree: on by default only for the one-pass first+last jobs that `policy.VAE_TILE_OVERLAP_32`
+   lists (commit 91179de6a19a, task 1316: decode 1.287 -> 1.114 s). A two-pass job never matches (`forwards` is None for
+   it): it was never judged, not left out for a defect. The table's comment warns: ErosMax 10 s 768x768 decodes the same
+   at both, and its 15 s 1344x768 clip failed the head row on one seed.
+2. Tile overlap 32 in serving: ALREADY ON for this cell. Serving sets `H3_VAE_TILE_OVERLAP=32` in the worker env of every
+   10Eros-Max V1 worker (`/home/sulphur/ltx-server/ltx_server/h3.py:273` `EROS_V1_VAE_ENV`, `config.py:2483-2488`; serving
+   commit cf35b886990 of 12-06), and the env key wins for every decode (`policy.vae_tile_overlap`). The jobs behind the
+   13.45 s base ran with it too (`t1998/run1998-box.sh:45`, `t2021/run2021-box.sh:36`, `t2040/run2040-box.sh`). So the
+   spec's arm 'overlap 32' IS 'as served', its saving against as served is 0 s by construction, and row 1 of task 2053's
+   table (0.17 s) is not an open cut. By the stop rule (under 0.05 s lands nothing) nothing lands for it.
+3. Decoder `attn` precision: it WAS set to fix a defect users saw, the fine-text flicker (the sign text). Commits
+   ba296b215de6 (HiFi4 on every decoder matmul), 2b2e9aef9905 (narrowed to `attn`), a13bd8d408b1 (stream jobs too), all
+   12-09, task 1549 on the rule clip of task 1546 (Mystic, hedgehog ex4, seed 44, 4 s): text flicker off 0.4205, attn
+   0.3924, rule <= 0.4038; decode off 1.142 s, attn 1.242 s. Serving does not set `H3_VAE_DECODER_MM_FIDELITY`, so this
+   arm is open (estimate 0.10 s). By the spec's Step 0 rule the arm stays in the job, this is said beside its rows, and
+   its pass line gets the defect's own line (fine text, below).
+
+## Arms of the one job (one model load, serving's worker env as task 2040's job set it)
+
+- `srv`: as served: `H3_VAE_TILE_OVERLAP=32`, decoder precision unset (= `attn`). This is the spec's arm 'overlap 32'.
+- `off`: `srv` + `H3_VAE_DECODER_MM_FIDELITY=off`. This is the spec's arm 'overlap 32 + attn off'.
+- `ov64`: `srv` with the overlap key taken away for the clip (the tree's own 64 px, 4x7 tiles): what the spec took for
+  'as served'. It gives the measured worth of the key serving already sets and the seam line of 32 against 64.
+- Fine-text cell `x`: the hedgehog ex4 start picture (the picture of the defect) with its prompt, same recipe, 10 s,
+  start picture only, seeds 42-44, `srv` against `off`, plus one repeat of `srv` on seed 44 for the noise. Not timed.
+Order: untimed clips first (srv, srv, ov64, off), then per seed srv, off, ov64 alternated (exported), then a second
+round of srv, off per seed (seconds only), then the fine-text cell.
+
+## PASSLINE (written 22:15 PST 12-16, before any clip of this task exists; never rewritten)
+
+Seconds: saving of `off` = mean of `srv` minus mean of `off` over the timed clips of the same job, for decode seconds
+and for whole-clip seconds; worth of overlap 32 = `ov64` minus `srv`. A seconds row counts as clean only with the QUIET
+row `clean: yes`; else it is posted as not clean with both loads. Stop rule (spec): a saving under 0.05 s a clip lands
+nothing whatever the lines say.
+
+Lines for `off` against `srv` (arm minus as served of the SAME job, same seed, same noise and pictures; as served's own
+seed spread over seeds 42-44 is the yardstick). These are task 2040's written bars for this clip
+(`tt-project/t2040/NOTES.md` lines 8-41), unchanged:
+- VBench subject, background and motion: the arm's mean of each dimension not below as served's mean by more than as
+  served's seed SD. Scored on the scorer's device backend; a line within 0.002 of its bar is rescored on CPU.
+- Dynamic degree: the arm's mean not below as served's mean by more than as served's seed SD.
+- Background stability (bg.left.swim_mean): ratio arm / as served per seed inside 1 +- twice as served's seed spread
+  (SD / mean), never over 1.25. A cell that swims does not land (message id 1532).
+- Still-pixel flicker with its own mask, and still-quarter flicker on the common mask: arm per seed not above as served
+  by more than as served's seed SD.
+- Detail (Laplacian) and hair band at frames 0 / 8 / 24 / 120 against the start picture: arm not below as served by
+  more than as served's seed spread.
+- Luma at frames 0 / 8 / 24 / 120 against the start picture and the last frame against the last picture (raw clips):
+  the arm's offset not larger than as served's by more than as served's seed SD; last-frame PSNR against the last
+  picture not below as served's by more than 0.5 dB a seed.
+- Head shift in frames 1-8: the arm's largest luma shift against frame 0 not above as served's by more than 1.0 grey
+  level.
+- Sound, by its own quality: loudness within 1 LU of as served per seed, no new clipping.
+- Look: worst frame of each pair (lowest frame PSNR) and the 2x crops of a still background region and of the subject:
+  no seam, tile edge, banding, smear, shimmer or artifact that as served lacks; visibly softer texture at 2x is a miss.
+- PSNR / PCC against as served, audio cosine: a first pass only; a miss is a row, never a drop.
+Added for `off`, the defect its precision was set for (task 1546's rule, its measure and its factors, with `srv` of the
+same seed as control and reference): on the fine-text cell `x`, frames 24-106 (the rule's frames; 24-242 is reported
+beside it), windows text (1150, 300, 192) and leaves (0, 270, 192):
+- text flicker of `off` <= 1.03 x `srv`'s, or `srv` + the noise (|srv repeat - srv| on seed 44) where that is larger;
+- leaves flicker of `off` <= 1.005 x `srv`'s, or `srv` + the noise where that is larger;
+- sharpness (Laplacian variance of the text window) of `off` >= 0.97 x `srv`'s;
+- mean luma of `off` not more than 0.5 grey level under `srv`'s.
+
+Seam line for overlap 32 (`srv`) against 64 (`ov64`), same seed and noise: task 1066's step measure (`seamcols.py`:
+luma of srv minus ov64 on every 4th frame, step across each edge between the means of the 4 columns on either side,
+time mean, in 64-row pieces; the same along rows). At the 32 px decode's own tile borders (columns 208-256, 416-464,
+640-672, 864-896, 1088-1120; rows 160-256, 336-416, 512-592):
+- the widest time-mean step of a piece not above 2.0 grey levels on any seed (the one-pass record that passed read
+  1.74), and the border bands' mean step not above 2 x the median of all edges (the floor);
+- look at 2x at the three widest places: no visible seam; luma PSNR of srv against ov64 is a row (first pass only).
+A miss of the seam line cannot un-land anything here (32 is serving's own env key): it is reported to the serving
+project and the coordinator as a finding on what is served.
+
+Verdict and landing (spec): an arm passes only when every line holds on every seed (the look and the background on
+every seed without exception); it then is timed 10 at once against as served in one job and lands alone, on by default
+for exactly this cell, with an off key. A miss lands nothing. The counting rule of message id 6722 (a single-seed miss
+under 1.5 x its bar is a letter miss) is reported beside each miss with its bar and ratio but does not make a landing.
+Luma lines are read on raw clips; the serving host corrects them for users.
+
+## State (append only)
+
+- 22:15 PST 12-16: Step 0 done, pass line written, no clip exists, no job sent. yyz2-c21u08: the broker reset the mesh
+  at 21:59 after another project's bench job hung a chip (coordinator update 22:05); submit only when the broker shows
+  no hold and 32 chips, else blx04's broker behind the fast-recipes job of message id 7046.
