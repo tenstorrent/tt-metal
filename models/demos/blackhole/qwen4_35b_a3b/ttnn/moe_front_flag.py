@@ -230,6 +230,10 @@ def share_outputs(build, blk) -> None:
     """
     if blk.front is not None:
         _alias(build.shared, "front_out", blk.front, OUTPUTS)
+    for t, f in enumerate(
+        getattr(getattr(blk, "front_tiles", None), "fronts", ())
+    ):  # K-V (D-796): tile t of every layer -> tile t of the first (4 x 512 B L1 shards per layer otherwise: 156 of them put the persistent L1 into the GDN CB region, boot16_b8_1217_1054Z)
+        _alias(build.shared, ("front_out_tile", t), f, OUTPUTS)
     if blk.tail is not None:
         _alias(build.shared, ("tail_out", build.chip), blk.tail, ("out",))
     if (

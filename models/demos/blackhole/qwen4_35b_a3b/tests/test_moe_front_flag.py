@@ -76,3 +76,27 @@ def test_r1_fold_is_off_by_default_and_needs_r1_and_small_b(monkeypatch):
     assert F.block_opts(9).r1_fold == 0 and F.block_opts(32).r1_fold == 0 and F.block_opts(None).r1_fold == 0
     SET(monkeypatch, **{F.ENV_R1: "0"})
     assert F.block_opts(4).r1_fold == 0  # no tail, nothing to fold into
+
+
+def test_share_outputs_aliases_the_tile_fronts_of_a_multi_tile_round():
+    """K-V: tile t of every layer -> tile t of the first (boot16_b8_1217_1054Z: 4 x 512 B L1 routing shards per layer pushed the persistent L1 into the GDN CB region)."""
+    import ttnn
+
+    freed, orig = [], ttnn.deallocate
+    ttnn.deallocate = freed.append
+    try:
+        build = SimpleNamespace(shared={}, chip=0)
+        mk = lambda tag: SimpleNamespace(  # noqa: E731
+            front=None,
+            tail=None,
+            front_tiles=SimpleNamespace(
+                fronts=[SimpleNamespace(**{n: f"{tag}{t}{n}" for n in F.OUTPUTS}) for t in range(2)]
+            ),
+        )
+        a, b = mk("a"), mk("b")
+        F.share_outputs(build, a)
+        F.share_outputs(build, b)
+    finally:
+        ttnn.deallocate = orig
+    assert len(freed) == 2 * len(F.OUTPUTS)
+    assert all(getattr(b.front_tiles.fronts[t], n) == f"a{t}{n}" for t in range(2) for n in F.OUTPUTS)

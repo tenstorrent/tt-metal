@@ -516,6 +516,11 @@ class Qwen4MTPForCausalLM:
 
             drafter, carry = spec_build.attach(model, mesh, driver, B, wide.spec_k())
         boot_facts.note(logger, mesh, "drafter_built")
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import chunk_plan as CP
+
+        logger.info(
+            "[qwen4] persistent L1 vs the GDN CB region: %s", CP.check_persistent_l1(boot_facts.views(mesh, ttnn)["L1"])
+        )
         prefix = cls._make_prefix(model, driver, context, draft=carry) if prefix_enabled() else None
         if boot_facts.on():
             boot_facts.note(

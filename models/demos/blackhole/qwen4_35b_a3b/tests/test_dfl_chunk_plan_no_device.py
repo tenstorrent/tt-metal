@@ -562,3 +562,13 @@ def test_half_tile_kernels_are_default_off_and_keep_the_lane_layout_args():
     assert "* 64 + " in (KDIR / "reader.cpp").read_text()
     host = (Path(gs.__file__)).read_text()
     assert 'head_defines.append(("GDN_TILE_LANES", str(tl)))' in host and "if tl:" in host
+
+
+def test_check_persistent_l1_catches_the_boot16_clash(expect_error):
+    """boot16_b8_1217_1054Z: 64-row build, 775,168 B/bank allocated, largest free block 555,072 < the half-tile kernel's 702,528 B of static CBs (D-110 / D-111 / D-795)."""
+    bad = {"allocated": 775168, "largest_free": 555072}
+    with expect_error(ValueError, match="persistent L1 clash before boot.*555072.*702528"):
+        CP.check_persistent_l1(bad, 702528)
+    ok = CP.check_persistent_l1({"allocated": 698624, "largest_free": 751424}, 702528)
+    assert ok["margin_l1"] == 48896
+    assert CP.check_persistent_l1(bad, 0) == {}  # no chunked build in this process: nothing to check

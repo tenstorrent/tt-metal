@@ -317,6 +317,7 @@ def check_build(gs, B: int, W: int, env=None) -> dict:
         raise ValueError(
             f"the chunked round's static CBs need {need} B per core, over the model's L1 budget {L1_BUDGET} B by {need - L1_BUDGET} B"
         )
+    CB_NEED[0] = need
     out = {"cb_bytes": need, "budget": L1_BUDGET, "margin": L1_BUDGET - need, "kernel_real": bool(gs.KERNEL_REAL)}
     tl = tile_lanes(env)
     if (
@@ -327,4 +328,30 @@ def check_build(gs, B: int, W: int, env=None) -> dict:
                 f"the half-tile chunked round's static CBs need {need} B per core, over the measured L1 budget {L1_BUDGET_MEASURED} B (D-795) by {need - L1_BUDGET_MEASURED} B"
             )
         out |= {"tile_lanes": tl, "budget_measured": L1_BUDGET_MEASURED, "margin_measured": L1_BUDGET_MEASURED - need}
+    return out
+
+
+L1_PERSISTENT_MARGIN = (
+    8192  # B per bank the free block under the persistent buffers must keep above the static CB region
+)
+CB_NEED = [
+    0
+]  # the static CB bytes of the last ``check_build`` (allocator coordinates: the CB region is [0, need) of the L1 allocator, whose base is 112,576 B into the core's L1)
+
+
+def check_persistent_l1(l1: dict, need: int | None = None, margin: int = L1_PERSISTENT_MARGIN) -> dict:
+    """The class of clash boot16_b8_1217_1054Z died of (D-110 / D-111 / D-795): the static CBs of a program occupy [0, ``need``) of every core's L1 allocator, so the LARGEST free block per bank
+    (``boot_facts.views(...)["L1"]``: ``largest_free``; the free block under the lowest persistent buffer) must be >= need + margin right after the model is built, before any warmup program is launched.
+    Measured: the 64-row build with the 4 x 512 B routing shards per layer unshared 775,168 B allocated, largest free 555,072 < 702,528 (CBs of the half-tile GDN kernel); never raise l1_small to fit.
+    """
+    need = CB_NEED[0] if need is None else need
+    if not need:
+        return {}
+    free = int(l1["largest_free"])
+    out = {"cb_bytes": need, "largest_free": free, "margin_l1": free - need, "allocated": int(l1["allocated"])}
+    if free < need + margin:
+        raise ValueError(
+            f"persistent L1 clash before boot: the lowest persistent buffer leaves {free} B under it per bank, the static CBs need {need} B (+ {margin} B margin): "
+            f"{need + margin - free} B of persistent L1 ({int(l1['allocated'])} B/bank allocated) sit in the CB region"
+        )
     return out
