@@ -12,6 +12,9 @@
 #   max_rounds_per_pr  verification rounds per PR, one per pushed head, to protect the runners.
 #   shared_paths       code many features share; an autofix PR that touches it is at most pr-risk:medium, so it
 #                      waits for a person before leaving draft.
+#   issue_pipelines    pipelines whose job regression issues (unit, sanity) may get an AI-drafted fix. Its PR always
+#                      runs the issue's own pipeline on the issue's SKU, on top of what the rules add, and passes
+#                      only when that job succeeds and no job newly fails against main.
 #
 # Pipelines: perf (runtime-perf-tests.yaml), unit (runtime-unit-tests.yaml),
 # integration (runtime-integration-tests.yaml), sanity (runtime-sanity-tests.yaml).
@@ -27,6 +30,7 @@ skus:
   wormhole: [wh_n150_civ2, wh_n300_civ2]
   blackhole: [bh_p150b_civ2]
 max_rounds_per_pr: 3
+issue_pipelines: [unit, sanity]
 shared_paths:
   - tt_metal/impl/dispatch/**
   - tt_metal/impl/allocator/**

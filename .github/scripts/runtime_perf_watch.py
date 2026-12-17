@@ -50,6 +50,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
@@ -64,7 +65,7 @@ PERF_WORKFLOW = "runtime-perf-tests.yaml"
 BISECT_WORKFLOW = "bisect-dispatch.yaml"
 ISSUE_LABEL = "runtime-perf-regression"
 STALE_LABEL = "runtime-perf-golden-update"
-LABEL_COLORS = {ISSUE_LABEL: "d93f0b", STALE_LABEL: "0e8a16"}
+LABEL_COLORS = {ISSUE_LABEL: "d93f0b", STALE_LABEL: "0e8a16", "runtime-ci-regression": "b60205"}
 AUTOFIX_WORKFLOW = "runtime-perf-autofix-agent.yaml"
 AUTOFIX_BRANCH_PREFIX = "auto/runtime-perf-autofix-"
 VERIFY_WORKFLOW = "runtime-perf-autofix-verify.yaml"
@@ -619,7 +620,7 @@ def load_pipeline_map(text: str, accepted: dict[str, dict[str, list[str]]]) -> d
 
     data = yaml.safe_load(text) or {}
     errors = []
-    unknown = set(data) - {"rules", "always", "skus", "max_rounds_per_pr", "shared_paths"}
+    unknown = set(data) - {"rules", "always", "skus", "max_rounds_per_pr", "shared_paths", "issue_pipelines"}
     if unknown:
         errors.append(f"unknown keys {sorted(unknown)}")
 
@@ -652,6 +653,13 @@ def load_pipeline_map(text: str, accepted: dict[str, dict[str, list[str]]]) -> d
         errors.append("max_rounds_per_pr: needs a positive integer")
     if "shared_paths" in data:
         globs("shared_paths", data["shared_paths"])
+    if "issue_pipelines" in data:
+        pipelines("issue_pipelines", data["issue_pipelines"])
+        errors.extend(
+            f"issue_pipelines: {n!r} gets no regression issues"
+            for n in data["issue_pipelines"] or []
+            if n in PIPELINES and n not in JOB_PIPELINES
+        )
     if errors:
         raise ValueError("; ".join(errors))
     return data
@@ -682,13 +690,20 @@ def architecture(environment: str) -> str | None:
 
 
 def verification_plan(
-    changed: list[str], mapping: dict, environment: str, accepted: dict[str, dict[str, list[str]]]
+    changed: list[str],
+    mapping: dict,
+    environment: str,
+    accepted: dict[str, dict[str, list[str]]],
+    issue_pipeline: str | None = None,
 ) -> tuple[list[dict], list[str]]:
-    """(the pipelines to dispatch on the PR branch with their inputs, notes on pipelines left out)."""
+    """(the pipelines to dispatch on the PR branch with their inputs, notes on pipelines left out).
+
+    ``issue_pipeline`` is the unit or sanity pipeline of a job regression issue: it always runs, on the issue's
+    SKU (``environment``) as well as the mapped ones."""
     arch = architecture(environment)
     if arch is None:
         raise ValueError(f"no architecture for environment {environment!r}")
-    names = set(mapping.get("always") or [])
+    names = set(mapping.get("always") or []) | ({issue_pipeline} if issue_pipeline else set())
     for rule in mapping.get("rules") or []:
         if any(path_matches(path, rule["paths"]) for path in changed):
             names |= set(rule["pipelines"])
@@ -700,6 +715,11 @@ def verification_plan(
             inputs = {"wormhole": str(arch == "wormhole").lower(), "blackhole": str(arch == "blackhole").lower()}
         else:
             skus = [sku for sku in (mapping.get("skus") or {}).get(arch, []) if sku in accepted[name].get(arch, [])]
+            if name == issue_pipeline and environment not in skus:
+                if environment in accepted[name].get(arch, []):
+                    skus.append(environment)
+                else:
+                    notes.append(f"{name}: the issue's SKU `{environment}` cannot be dispatched, so it is not verified")
             if not skus:
                 notes.append(f"{name}: none of the mapped {arch} SKUs runs in this pipeline, so it is not run")
                 continue
@@ -749,7 +769,9 @@ def judge_perf(
     has a REGRESSION that main's latest run with results does not have."""
     problems, new = [], []
     evaluation = pr.get((suite, environment))
-    if evaluation is None:
+    if suite is None:
+        pass
+    elif evaluation is None:
         problems.append(f"no results for `{suite}` on `{environment}`")
     else:
         for case, metric in cases:
@@ -857,6 +879,331 @@ def checks_text(failed: list[dict]) -> str:
         + f" ({f['reason']})"
         for f in failed
     )
+
+
+# ---------------------------------------------------------------- unit and sanity regressions
+
+# Pipeline -> (workflow file, workflow name, test registry). Integration stays alert-only (health).
+JOB_PIPELINES = {
+    "unit": ("runtime-unit-tests.yaml", "(Runtime) Unit Tests", "tests/pipeline_reorg/runtime_unit_tests.yaml"),
+    "sanity": (
+        "runtime-sanity-tests.yaml",
+        "(Runtime) Sanity Tests",
+        "tests/pipeline_reorg/runtime_sanity_tests.yaml",
+    ),
+}
+JOB_LABEL = "runtime-ci-regression"
+JOB_MARKER = "runtime-ci-job"
+TRIAGE_LABEL = "CI auto triage"
+SKU_CONFIG = REPO_ROOT / ".github" / "sku_config.yaml"
+# The runners bisect-dispatch.yaml can use for a SKU, by the SKU's runs_on label in sku_config.yaml. A SKU whose
+# runner is not here gets its issue without a bisect.
+JOB_BISECT_RUNNERS = {
+    "tt-ubuntu-2204-N150-viommu-stable": "N150-civ2",
+    "tt-ubuntu-2204-N300-viommu-stable": "N300-civ2",
+    "tt-ubuntu-2204-P150b-stable": "P150b-civ2",
+}
+# Bisects started by one watcher run, perf included; the rest wait for the next run.
+BISECT_CAP = 3
+BISECT_QUEUED = "runtime-ci-bisect-queued"
+BISECT_STARTED = "runtime-ci-bisect-started"
+JOB_LOOKBACK_RUNS = 14
+JOB_LOG_LINES = 60
+JOB_FAILED_RESULT = ("failure", "timed_out")
+
+
+class BisectBudget:
+    """How many more bisects this watcher run may start."""
+
+    def __init__(self, cap: int = BISECT_CAP):
+        self.left = cap
+
+    def take(self) -> bool:
+        if self.left <= 0:
+            return False
+        self.left -= 1
+        return True
+
+
+def job_marker(pipeline: str, job: str) -> str:
+    return f"<!-- {JOB_MARKER}:{pipeline}/{urllib.parse.quote(job, safe='')} -->"
+
+
+def job_keys(text: str) -> list[tuple[str, str]]:
+    """The (pipeline, job name) of every runtime-ci-job marker in ``text``."""
+    out = []
+    for value in markers_in(text, JOB_MARKER):
+        pipeline, _, job = value.partition("/")
+        out.append((pipeline, urllib.parse.unquote(job)))
+    return out
+
+
+def job_sku(job: str) -> str:
+    found = re.search(r"\[([^\]]+)\]\s*$", job)
+    return found.group(1) if found else ""
+
+
+def job_test(job: str) -> str:
+    """The registry name of a matrix job: `runtime-unit-tests / runtime_x [sku]` -> `runtime_x`."""
+    return re.sub(r"\s*\[[^\]]+\]\s*$", "", job.split(" / ", 1)[-1])
+
+
+def is_test_step(step: str, job: str) -> bool:
+    """The impl names its test step like the matrix leg (the job name after the caller's prefix)."""
+    leg = job.split(" / ", 1)[-1]
+    return step in (leg, f"{leg} (simulator)")
+
+
+def job_arch_name(pipeline: str, sku: str) -> str:
+    """ARCH_NAME as the pipeline's impl workflow sets it in the test container."""
+    if pipeline == "sanity" and "quasar" in sku:
+        return "quasar"
+    if "bh_" in sku or (pipeline == "sanity" and "blackhole" in sku):
+        return "blackhole"
+    return "wormhole_b0"
+
+
+def classify_jobs(pipeline: str, run: Run, jobs: list[dict], history: list[tuple[Run, list[dict]]]) -> dict:
+    """Regressions in a scheduled run of a unit or sanity pipeline: test jobs that failed (failure or timed_out) in
+    this run and in the previous scheduled run that ran them. A job whose failing step is not its test step failed
+    on the runner or the setup: infra, reported but never an issue. ``history`` is the earlier runs, newest first.
+    """
+
+    def link(r: Run, job: dict | None = None) -> dict:
+        return {"id": r.id, "sha": r.sha, "url": r.url, "job_id": (job or {}).get("id")}
+
+    out = {"pipeline": pipeline, "run": dataclasses.asdict(run), "regressions": [], "infra": [], "first_night": []}
+    out["recovered"] = []
+    for job in jobs:
+        name = job["name"]
+        if not job_sku(name):
+            continue
+        earlier = [
+            (r, j)
+            for r, run_jobs in history
+            for j in run_jobs
+            if j["name"] == name and j.get("conclusion") not in (None, "skipped", "cancelled")
+        ]
+        previous = earlier[0] if earlier else None
+        if job.get("conclusion") in JOB_FAILED_RESULT:
+            step = failed_step(job)
+            if step is None or not is_test_step(step["name"], name):
+                out["infra"].append(
+                    {"job": name, "step": step["name"] if step else "no step", "url": job.get("html_url")}
+                )
+                continue
+            if previous is None or previous[1].get("conclusion") not in JOB_FAILED_RESULT:
+                out["first_night"].append(name)
+                continue
+            first, last_pass = (run, job), None
+            for r, j in earlier:
+                if j["conclusion"] in JOB_FAILED_RESULT:
+                    first = (r, j)
+                elif j["conclusion"] == "success":
+                    last_pass = (r, j)
+                    break
+            out["regressions"].append(
+                {
+                    "pipeline": pipeline,
+                    "job": name,
+                    "test": job_test(name),
+                    "sku": job_sku(name),
+                    "step": step["name"],
+                    "conclusion": job["conclusion"],
+                    "job_id": job.get("id"),
+                    "url": job.get("html_url", ""),
+                    "run": link(run, job),
+                    "previous": link(*previous),
+                    "first_failing": link(*first),
+                    "last_passing": link(*last_pass) if last_pass else None,
+                }
+            )
+        elif job.get("conclusion") == "success" and previous and previous[1].get("conclusion") == "success":
+            out["recovered"].append(name)
+    return out
+
+
+def job_priority(regression: dict, failing_skus: set[str]) -> str:
+    """p1 for any sanity job, or a test failing on two or more SKUs; p2 otherwise."""
+    return "p1" if regression["pipeline"] == "sanity" or len(failing_skus | {regression["sku"]}) >= 2 else "p2"
+
+
+def job_priority_reason(priority: str) -> str:
+    if priority == "p1":
+        return "a sanity job, or a test that fails on two or more SKUs"
+    return "a unit job failing on one SKU"
+
+
+def registry_entry(pipeline: str, job: str, registry_text: str, sku_config_text: str) -> dict | None:
+    """The job's matrix entry as prepare_test_matrix.py renders it: comments dropped, placeholders filled."""
+    import yaml
+
+    sys.path.insert(0, str(REPO_ROOT / ".github" / "scripts" / "utils"))
+    import prepare_test_matrix
+
+    sku = job_sku(job)
+    tests = yaml.safe_load(registry_text) or []
+    sku_config = (yaml.safe_load(sku_config_text) or {}).get("skus", {})
+    candidates = [t for t in tests if t.get("name") == job_test(job) and sku in (t.get("skus") or {})]
+    if not candidates or sku not in sku_config:
+        return None
+    entries = prepare_test_matrix.build_test_matrix(candidates[:1], [sku], sku_config)
+    return entries[0] if entries else None
+
+
+def bisect_runner(sku: str, sku_config_text: str) -> str | None:
+    import yaml
+
+    labels = ((yaml.safe_load(sku_config_text) or {}).get("skus", {}).get(sku) or {}).get("runs_on") or []
+    found = [JOB_BISECT_RUNNERS[label] for label in labels if label in JOB_BISECT_RUNNERS]
+    return found[0] if len(labels) == 1 and found else None
+
+
+def job_bisect_script(pipeline: str, entry: dict) -> str:
+    """The test command of a registry entry, with ARCH_NAME set as the impl workflow sets it."""
+    return f"export ARCH_NAME={job_arch_name(pipeline, entry['sku'])}\n{entry['cmd'].strip()}\n"
+
+
+def failing_action(text: str) -> str:
+    """A composite test step's log up to the end of its first failed action; the steps that upload reports
+    after it would otherwise fill the excerpt."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("##[end-action") and "outcome=failure" in line:
+            return "\n".join(lines[: i + 1])
+    return text
+
+
+def log_excerpt(log: str, lines: int = JOB_LOG_LINES) -> str:
+    """The end of a test step's log, safe to post: colour codes stripped, mentions and HTML comments defused,
+    and no code fence that could close ours."""
+    text = "\n".join(ANSI.sub("", log).splitlines()[-lines:]).replace("```", "'''")
+    return clean_text(text, 20000)
+
+
+def triage_metadata(body: str) -> tuple[str, str] | None:
+    """(workflow, job name) of tt-auto-triage's metadata block, or None."""
+    block = re.search(r"<!-- AUTO-TRIAGE-METADATA-START -->(.*?)<!-- AUTO-TRIAGE-METADATA-END -->", body or "", re.S)
+    if not block:
+        return None
+    workflow = re.search(r"`Auto-triage-workflow: ([^`]*)`", block.group(1))
+    job = re.search(r"`Auto-triage-job-name: ([^`]*)`", block.group(1))
+    return (workflow.group(1).strip(), job.group(1).strip()) if workflow and job else None
+
+
+def triage_issue_for(issues: list[dict], workflow_name: str, job: str) -> dict | None:
+    """The open tt-auto-triage issue about the same workflow and job, if there is one."""
+    for issue in issues:
+        if issue.get("state", "OPEN").upper() != "OPEN":
+            continue
+        if triage_metadata(issue.get("body", "")) == (workflow_name, job):
+            return issue
+    return None
+
+
+def job_issue_title(regression: dict) -> str:
+    return f"[runtime-ci] {regression['test']} fails on {regression['sku']} ({regression['pipeline']})"
+
+
+def short(sha: str | None) -> str:
+    return (sha or "")[:11]
+
+
+def job_issue_body(regression: dict, entry: dict | None, log: str, sig: str, priority: str, next_steps: str) -> str:
+    """The issue (or, for an adopted tt-auto-triage issue, our comment on it) for a unit or sanity regression."""
+    pipeline, job = regression["pipeline"], regression["job"]
+    workflow_file, workflow_name, registry_path = JOB_PIPELINES[pipeline]
+    run, previous = regression["run"], regression["previous"]
+    first, last = regression["first_failing"], regression["last_passing"]
+    lines = [
+        job_marker(pipeline, job),
+        f"<!-- runtime-perf-priority:{priority} -->",
+        f"<!-- runtime-ci-error:{sig} -->",
+        f"<!-- runtime-ci-step:{urllib.parse.quote(regression['step'], safe='')} -->",
+        f"`{job}` failed its test step in two scheduled runs of {workflow_name} on main in a row: "
+        f"[run {previous['id']}]({previous['url']}) and [run {run['id']}]({run['url']}).",
+        "",
+        f"- SKU: `{regression['sku']}`",
+        f"- Failing step: `{regression['step']}` ({regression['conclusion']})",
+        f"- First failing commit: {first['sha']} ([run {first['id']}]({first['url']}))",
+        "- Last passing commit: "
+        + (
+            f"{last['sha']} ([run {last['id']}]({last['url']}))"
+            if last
+            else f"none in the last {JOB_LOOKBACK_RUNS} runs"
+        ),
+        f"- Team: {clean_text(str((entry or {}).get('team', 'unknown')), 100)}",
+        f"- Priority **{priority}** ({job_priority_reason(priority)}).",
+        "",
+        f"Command, from `{registry_path}`:",
+        "",
+        "```bash",
+        ((entry or {}).get("cmd") or "(not found in the registry)").strip().replace("```", "'''"),
+        "```",
+        "",
+        f"<details><summary>Last {JOB_LOG_LINES} lines of the test step</summary>",
+        "",
+        "```text",
+        log or "(the log is no longer available)",
+        "```",
+        "",
+        "</details>",
+        "",
+        "### What happens next",
+        next_steps,
+        "",
+        f"Opened by `runtime-perf-watch.yaml` from `{workflow_file}`. It closes after two passing nights.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def job_next_steps(regression: dict, runner: str | None, priority: str) -> str:
+    sku = regression["sku"]
+    if runner is None:
+        return (
+            f"No bisect: `{sku}` has no runner that `bisect-dispatch.yaml` can use, so a person finds the culprit. "
+            "Once a bisect or a person names it, the usual autofix flow applies."
+        )
+    if regression["last_passing"] is None:
+        return f"No bisect: no passing run in the last {JOB_LOOKBACK_RUNS} nights to start from."
+    return (
+        f"The failing job is rerun at the first failing commit to confirm it fails; if it then passes, it is "
+        f"reported as not reproducible (likely flaky) and nothing more happens. Otherwise a bisect on `{runner}` "
+        f"looks for the culprit between {short(regression['last_passing']['sha'])} and "
+        f"{short(regression['first_failing']['sha'])}, and its author is assigned. If nobody acts within "
+        f"{grace_hours(priority)} working hours, an AI agent may draft a fix PR that a code owner must review; "
+        "it changes no test."
+    )
+
+
+def is_watcher(user: dict | None) -> bool:
+    """Comments by the workflows' own token; the only ones whose markers are trusted."""
+    return (user or {}).get("login") in ("github-actions[bot]", "app/github-actions")
+
+
+def job_issue_text(issue: dict, comments: list[dict]) -> str:
+    """The issue body with the watcher's comments on it: where an adopted tt-auto-triage issue keeps our markers.
+    The body only counts when the watcher opened the issue."""
+    own = is_watcher(issue.get("user") or issue.get("author"))
+    return "\n".join(
+        [issue.get("body", "") if own else ""] + [c["body"] for c in comments if is_watcher(c.get("user"))]
+    )
+
+
+def queued_bisects(texts: list[str]) -> list[str]:
+    """Queued bisects (runner:good..bad) not started yet."""
+    started = {v for t in texts for v in markers_in(t, BISECT_STARTED)}
+    return [v for t in texts for v in markers_in(t, BISECT_QUEUED) if v not in started]
+
+
+def judge_issue_job(pr_jobs: list[dict], job: str) -> list[str]:
+    """Problems with the regression issue's own job in a verification run."""
+    found = next((j for j in pr_jobs if j["name"] == job), None)
+    if found is None:
+        return [f"`{job}` did not run"]
+    if found.get("conclusion") != "success":
+        return [f"`{job}` is {found.get('conclusion') or 'not finished'}"]
+    return []
 
 
 # ---------------------------------------------------------------- repair loop
@@ -1076,7 +1423,15 @@ class GitHub:
         self.repo = repo
 
     def gh(self, *args: str) -> str:
-        return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
+        """Run gh; a GitHub server error (HTTP 5xx) is tried three times before it raises."""
+        for attempt in range(3):
+            try:
+                return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
+            except subprocess.CalledProcessError as error:
+                if attempt == 2 or not re.search(r"HTTP 5\d\d", error.stderr or ""):
+                    raise
+                SLEEP(10 * (attempt + 1))
+        raise AssertionError("unreachable")
 
     def api(self, path: str, *args: str) -> object:
         return json.loads(self.gh("api", f"repos/{self.repo}/{path}", *args) or "null")
@@ -1133,9 +1488,14 @@ class GitHub:
             "--limit",
             "100",
             "--json",
-            "number,title,body,labels",
+            "number,title,body,labels,author,state",
         )
         return json.loads(out or "[]")
+
+    def issue_labels(self, number: int, add: list[str], remove: list[str]) -> None:
+        args = [a for label in add for a in ("--add-label", label)]
+        args += [a for label in remove for a in ("--remove-label", label)]
+        self.gh("issue", "edit", str(int(number)), "--repo", self.repo, *args)
 
     def issues(self, state: str, *args: str) -> list[dict]:
         out = self.gh(
@@ -1181,7 +1541,9 @@ class GitHub:
     def close(self, number: int, body: str) -> None:
         self.gh("issue", "close", str(number), "--repo", self.repo, "--comment", body)
 
-    def dispatch_bisect(self, runner_label: str, good: str, bad: str, script: str, issue: int) -> None:
+    def dispatch_bisect(
+        self, runner_label: str, good: str, bad: str, script: str, issue: int, tracy: bool = False, timeout: int = 60
+    ) -> None:
         self.gh(
             "workflow",
             "run",
@@ -1191,7 +1553,7 @@ class GitHub:
             "--ref",
             "main",
             "-f",
-            "tracy=false",
+            f"tracy={str(tracy).lower()}",
             "-f",
             "nd-mode=false",
             "-f",
@@ -1201,7 +1563,7 @@ class GitHub:
             "-f",
             f"test-script={script}",
             "-f",
-            "timeout=60",
+            f"timeout={int(timeout)}",
             "-f",
             "attempts=3",
             "-f",
@@ -1258,6 +1620,9 @@ class GitHub:
     def edit_comment(self, comment_id: int, body: str) -> None:
         self.gh("api", "-X", "PATCH", f"repos/{self.repo}/issues/comments/{int(comment_id)}", "-f", f"body={body}")
 
+    def issue(self, number: int) -> dict:
+        return self.api(f"issues/{int(number)}")
+
     def issue_body(self, number: int) -> str:
         return self.gh("issue", "view", str(int(number)), "--repo", self.repo, "--json", "body", "--jq", ".body")
 
@@ -1290,7 +1655,8 @@ class GitHub:
         return self.api(query)["workflow_runs"]
 
     def jobs(self, run_id: int) -> list[dict]:
-        return self.paginate(f"actions/runs/{int(run_id)}/jobs?filter=latest&per_page=100", ".jobs[]")
+        # Pages of 100 jobs time out (HTTP 502) on large runs such as the unit matrix.
+        return self.paginate(f"actions/runs/{int(run_id)}/jobs?filter=latest&per_page=50", ".jobs[]")
 
     def set_labels(self, number: int, add: list[str], remove: list[str]) -> None:
         for label in remove:
@@ -1493,6 +1859,8 @@ def cmd_act(args) -> int:
     if not dry:
         gh.ensure_label(ISSUE_LABEL)
         gh.ensure_label(STALE_LABEL)
+    budget = BisectBudget()
+    drain_bisect_queue(gh, budget, dry, actions)
     runs = None
     # Suite -> environments with an open regression issue or regressed in this run, for the priority.
     regressed: dict[str, set[str]] = {}
@@ -1521,10 +1889,9 @@ def cmd_act(args) -> int:
             bodies.append((issue_title(suite, environment), body))
             number = 0 if dry else gh.create_issue(issue_title(suite, environment), body)
             if bisects:
-                actions.append(f"bisect `{rng[0][:11]}..{rng[1][:11]}` on `{runner_label}`")
-                if not dry:
-                    script = bisect_script(suites[suite], environment, cases, rng[1])
-                    gh.dispatch_bisect(runner_label, rng[0], rng[1], script, number)
+                spec = {"runner": runner_label, "good": rng[0], "bad": rng[1], "tracy": False, "timeout": 60}
+                spec["script"] = bisect_script(suites[suite], environment, cases, rng[1])
+                start_bisect(gh, budget, number, spec, dry, actions)
             if not dry:
                 slack(f"Runtime perf regression: `{suite}` on `{environment}`, {len(cases)} cases. {issue_url(number)}")
             continue
@@ -1590,10 +1957,24 @@ def cmd_act(args) -> int:
                 issue["number"],
                 f"No STALE cases in [run {previous.id}]({previous.url}) and [run {run.id}]({run.url}); closing.",
             )
+    live = [(i, issue_priority(i["body"]) or "p2") for i in {i["number"]: i for i in open_issues.values()}.values()]
+    start_autofixes(gh, [(i, p) for i, p in live if i["number"] not in closed], dry, actions)
+    heading = "Would" if dry else "Did"
+    write_summary(
+        f"### {heading}\n"
+        + ("\n".join(f"- {a}" for a in actions) if actions else "- nothing")
+        + ("\n\nDry run: set the repository variable RUNTIME_PERF_WATCH_LIVE to true to act." if dry else "")
+    )
+    if dry:
+        for title, body in bodies:
+            write_summary(f"<details><summary>Issue: {title}</summary>\n\n{body}\n</details>\n")
+    return 0
+
+
+def start_autofixes(gh: GitHub, issues: list[tuple[dict, str]], dry: bool, actions: list[str]) -> None:
+    """Start the autofix agent on each (issue, priority) whose culprit nobody acted on within the grace period."""
     now = dt.datetime.now(dt.timezone.utc)
-    for issue in {i["number"]: i for i in open_issues.values()}.values():
-        if issue["number"] in closed:
-            continue
+    for issue, priority in issues:
         try:
             timeline = gh.timeline(issue["number"])
         except subprocess.CalledProcessError as error:
@@ -1602,7 +1983,6 @@ def cmd_act(args) -> int:
             print(f"could not read the timeline of #{issue['number']} in dry run: {error}")
             continue
         labels = {label["name"] for label in issue.get("labels", [])}
-        priority = issue_priority(issue["body"]) or "p2"
         state, reason, culprit, hours = autofix_state(labels, timeline, now, grace_hours(priority))
         if state != "start":
             continue
@@ -1615,9 +1995,323 @@ def cmd_act(args) -> int:
                 "autofix agent was started. It may draft a fix or revert PR, which stays a draft until it passes "
                 "verification and a code owner reviews it.",
             )
-    heading = "Would" if dry else "Did"
+
+
+def queue_value(spec: dict) -> str:
+    return base64.urlsafe_b64encode(json.dumps(spec, sort_keys=True).encode()).decode().rstrip("=")
+
+
+def queue_spec(value: str) -> dict | None:
+    try:
+        spec = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
+    except (ValueError, TypeError):
+        return None
+    keys = {"runner", "good", "bad", "script", "tracy", "timeout"}
+    if not isinstance(spec, dict) or set(spec) != keys:
+        return None
+    if not all(re.fullmatch(r"[0-9a-f]{7,40}", str(spec[k])) for k in ("good", "bad")):
+        return None
+    return spec
+
+
+def start_bisect(gh: GitHub, budget: BisectBudget, issue: int, spec: dict, dry: bool, actions: list[str]) -> bool:
+    """Dispatch a bisect within this run's budget, or queue it on the issue for a later watcher run."""
+    rng = f"`{short(spec['good'])}..{short(spec['bad'])}` on `{spec['runner']}`"
+    value = queue_value(spec)
+    if budget.take():
+        actions.append(f"bisect {rng} for #{issue}")
+        if not dry:
+            gh.dispatch_bisect(
+                spec["runner"], spec["good"], spec["bad"], spec["script"], issue, spec["tracy"], spec["timeout"]
+            )
+            gh.comment(issue, f"<!-- {BISECT_STARTED}:{value} -->\nStarted a bisect of {rng}.")
+        return True
+    actions.append(f"queue the bisect of {rng} for #{issue}: {BISECT_CAP} bisects already started in this run")
+    if not dry:
+        gh.comment(
+            issue,
+            f"<!-- {BISECT_QUEUED}:{value} -->\nThe bisect of {rng} is queued: one watcher run starts at most "
+            f"{BISECT_CAP} bisects to keep runners free. A later run starts it.",
+        )
+    return False
+
+
+def drain_bisect_queue(gh: GitHub, budget: BisectBudget, dry: bool, actions: list[str]) -> None:
+    """Start the bisects queued by earlier watcher runs, oldest issue first, within this run's budget."""
+    try:
+        issues = gh.open_issues(ISSUE_LABEL) + gh.open_issues(JOB_LABEL)
+    except subprocess.CalledProcessError as error:
+        if not dry:
+            raise
+        print(f"could not list issues in dry run: {error}")
+        return
+    for issue in sorted({i["number"]: i for i in issues}.values(), key=lambda i: i["number"]):
+        texts = [c["body"] for c in gh.comments(issue["number"]) if is_watcher(c.get("user"))]
+        for value in queued_bisects(texts):
+            spec = queue_spec(value)
+            if spec is None or not budget.left:
+                continue
+            budget.take()
+            rng = f"`{short(spec['good'])}..{short(spec['bad'])}` on `{spec['runner']}`"
+            actions.append(f"start the queued bisect of {rng} for #{issue['number']}")
+            if not dry:
+                gh.dispatch_bisect(
+                    spec["runner"],
+                    spec["good"],
+                    spec["bad"],
+                    spec["script"],
+                    issue["number"],
+                    spec["tracy"],
+                    spec["timeout"],
+                )
+                gh.comment(issue["number"], f"<!-- {BISECT_STARTED}:{value} -->\nStarted the queued bisect of {rng}.")
+
+
+def job_pipeline_of(raw_run: dict) -> str | None:
+    path = (raw_run.get("path") or "").split("@", 1)[0]
+    return next((p for p, (file, _, _) in JOB_PIPELINES.items() if path == f".github/workflows/{file}"), None)
+
+
+def cmd_classify_jobs(args) -> int:
+    """Classify the jobs of a scheduled unit or sanity run on main into a decision file for act-jobs."""
+    gh = GitHub(args.repo)
+    raw = gh.run_raw(args.run_id)
+    pipeline = job_pipeline_of(raw)
+    decision: dict = {"skip": None}
+    if pipeline is None:
+        decision["skip"] = f"run {args.run_id} is not a unit or sanity run"
+    elif raw.get("event") != "schedule" or raw.get("head_branch") != "main":
+        decision["skip"] = f"run {args.run_id} is not a scheduled run on main"
+    if decision["skip"]:
+        Path(args.out).write_text(json.dumps(decision, indent=1) + "\n")
+        write_summary(decision["skip"] + "; nothing to do.")
+        return 0
+    run = Run.from_api(raw)
+    jobs = gh.jobs(run.id)
+    workflow = JOB_PIPELINES[pipeline][0]
+    # A run that never started has no jobs: it neither confirms nor clears a failure (the health job alerts on it).
+    runs = [r for r in gh.scheduled_runs(100, workflow) if r.conclusion and r.conclusion != "startup_failure"]
+    newest = max(runs, key=lambda r: parse_time(r.created_at), default=run)
+    decision["confirm"] = {
+        "run_id": run.id,
+        "jobs": {j["name"]: j.get("conclusion") for j in jobs if job_sku(j["name"])},
+    }
+    if newest.id != run.id:
+        # A rerun of an older night: only confirms a bad end; it says nothing about main now.
+        decision.update({"pipeline": pipeline, "run": dataclasses.asdict(run), "regressions": [], "infra": []})
+        decision.update({"first_night": [], "recovered": []})
+        Path(args.out).write_text(json.dumps(decision, indent=1) + "\n")
+        write_summary(f"Run [{run.id}]({run.url}) is an older night; checking only bisect confirmations.")
+        return 0
+    earlier = [r for r in runs if parse_time(r.created_at) < parse_time(run.created_at)]
+    earlier.sort(key=lambda r: parse_time(r.created_at), reverse=True)
+    past = [(r, gh.jobs(r.id)) for r in earlier[:JOB_LOOKBACK_RUNS]]
+    decision.update(classify_jobs(pipeline, run, jobs, past))
+    for regression in decision["regressions"]:
+        job = next(j for j in jobs if j["name"] == regression["job"])
+        step = failed_step(job)
+        whole = step_log(gh.job_log(job["id"]), step, 1_000_000)
+        regression["log"] = log_excerpt(failing_action(whole))
+        regression["signature"] = error_signature(regression["log"])
+    Path(args.out).write_text(json.dumps(decision, indent=1) + "\n")
+    write_outputs(regressions=str(len(decision["regressions"])))
+    lines = [f"[Run {run.id}]({run.url}) of {JOB_PIPELINES[pipeline][1]}:"]
+    lines += [f"- regression: `{r['job']}` in `{r['step']}`" for r in decision["regressions"]]
+    lines += [f"- infra, not filed: `{i['job']}` failed in `{i['step']}`" for i in decision["infra"]]
+    lines += [f"- first failing night, waiting for a second: `{name}`" for name in decision["first_night"]]
+    if decision["recovered"]:
+        lines.append(f"- {len(decision['recovered'])} jobs passed two nights in a row")
+    write_summary("\n".join(lines if len(lines) > 1 else lines + ["- nothing failed twice"]))
+    return 0
+
+
+def tracked_job_issues(gh: GitHub) -> dict[tuple[str, str], dict]:
+    """(pipeline, job) -> {"issue", "text", "own"} for every open issue the watcher tracks a job on."""
+    out = {}
+    for issue in gh.open_issues(JOB_LABEL):
+        text = job_issue_text(issue, gh.comments(issue["number"]))
+        for key in job_keys(text):
+            out[key] = {"issue": issue, "text": text, "own": is_watcher(issue.get("author") or issue.get("user"))}
+    return out
+
+
+def last_marker(text: str, name: str) -> str | None:
+    found = markers_in(text, name)
+    return found[-1] if found else None
+
+
+def cmd_act_jobs(args) -> int:
+    """File, update and close unit and sanity regression issues; confirm, bisect and autofix them."""
+    gh = GitHub(args.repo)
+    decision = json.loads(Path(args.decision).read_text())
+    if decision.get("skip"):
+        write_summary(decision["skip"] + "; nothing to do.")
+        return 0
+    dry, actions, bodies = args.dry_run, [], []
+    pipeline = decision["pipeline"]
+    workflow_file, workflow_name, registry_path = JOB_PIPELINES[pipeline]
+    registry_text = (REPO_ROOT / registry_path).read_text()
+    sku_config_text = SKU_CONFIG.read_text()
+    run = decision["run"]
+    try:
+        tracked = tracked_job_issues(gh)
+    except subprocess.CalledProcessError as error:
+        if not dry:
+            raise
+        print(f"could not list issues in dry run: {error}")
+        tracked = {}
+    if not dry:
+        gh.ensure_label(JOB_LABEL)
+    budget = BisectBudget()
+    drain_bisect_queue(gh, budget, dry, actions)
+    failing: dict[tuple[str, str], set[str]] = {}
+    recovered = set(decision["recovered"])
+    for p, job in tracked:
+        if job not in recovered:
+            failing.setdefault((p, job_test(job)), set()).add(job_sku(job))
+    for r in decision["regressions"]:
+        failing.setdefault((pipeline, r["test"]), set()).add(r["sku"])
+    triage = None
+    for r in decision["regressions"]:
+        key = (pipeline, r["job"])
+        entry = registry_entry(pipeline, r["job"], registry_text, sku_config_text)
+        runner = bisect_runner(r["sku"], sku_config_text)
+        priority = job_priority(r, failing[(pipeline, r["test"])])
+        body = job_issue_body(r, entry, r["log"], r["signature"], priority, job_next_steps(r, runner, priority))
+        found = tracked.get(key)
+        if found is None:
+            if triage is None:
+                try:
+                    triage = gh.open_issues(TRIAGE_LABEL)
+                except subprocess.CalledProcessError as error:
+                    if not dry:
+                        raise
+                    print(f"could not list triage issues in dry run: {error}")
+                    triage = []
+            adopt = triage_issue_for(triage, workflow_name, r["job"])
+            bodies.append((job_issue_title(r), body))
+            if adopt:
+                number = adopt["number"]
+                actions.append(
+                    f"comment on tt-auto-triage #{number} for `{r['job']}` ({priority}) instead of a new issue"
+                )
+                if not dry:
+                    gh.comment(number, body)
+                    gh.issue_labels(number, [JOB_LABEL], [])
+            else:
+                actions.append(f"open a {priority} issue for `{r['job']}`")
+                number = 0 if dry else gh.create_issue(job_issue_title(r), body, JOB_LABEL)
+            if runner is None:
+                actions.append(f"no bisect for `{r['job']}`: `{r['sku']}` has no bisect runner")
+            elif r["last_passing"] is None:
+                actions.append(f"no bisect for `{r['job']}`: no passing run in the last {JOB_LOOKBACK_RUNS}")
+            else:
+                bad = r["first_failing"]
+                actions.append(f"rerun `{r['job']}` in run {bad['id']} to confirm the bad end fails")
+                if not dry:
+                    try:
+                        gh.rerun_job(int(bad["job_id"]))
+                    except subprocess.CalledProcessError as error:
+                        gh.comment(number, f"No bisect: GitHub refused to rerun the job at the bad end ({error}).")
+                        continue
+                    gh.comment(
+                        number,
+                        f"<!-- runtime-ci-confirm:{bad['id']} -->\n"
+                        f"<!-- runtime-ci-range:{r['last_passing']['sha']}..{bad['sha']} -->\n"
+                        f"Rerunning `{r['job']}` at the first failing commit ({short(bad['sha'])}, "
+                        f"[run {bad['id']}]({bad['url']})) to confirm it fails before bisecting.",
+                    )
+            continue
+        text = found["text"]
+        step = urllib.parse.unquote(last_marker(text, "runtime-ci-step") or "")
+        what = []
+        if step != r["step"]:
+            what.append(f"it now fails in `{r['step']}` (was `{step or 'unknown'}`)")
+        elif last_marker(text, "runtime-ci-error") != r["signature"]:
+            what.append("the error changed; see the log")
+        old_priority = last_marker(text, "runtime-perf-priority")
+        if old_priority != priority:
+            what.append(f"priority is now {priority} (was {old_priority or 'not set'})")
+        if not what:
+            continue
+        number = found["issue"]["number"]
+        actions.append(f"update #{number} (`{r['job']}`): {'; '.join(what)}")
+        bodies.append((job_issue_title(r), body))
+        if not dry:
+            note = f"In [run {run['id']}]({run['url']}): {'; '.join(what)}."
+            if found["own"]:
+                gh.edit_issue(number, body)
+                gh.comment(number, note)
+            else:
+                gh.comment(number, note + "\n\n" + body)
+    closed = set()
+    for job in decision["recovered"]:
+        found = tracked.get((pipeline, job))
+        if found is None:
+            continue
+        number = found["issue"]["number"]
+        closed.add(number)
+        note = f"`{job}` passed in two scheduled runs in a row, the latest [run {run['id']}]({run['url']})."
+        if found["own"]:
+            actions.append(f"close #{number}: `{job}` passed twice")
+            if not dry:
+                gh.close(number, note + " Closing.")
+        else:
+            actions.append(f"stop tracking tt-auto-triage #{number}: `{job}` passed twice")
+            if not dry:
+                gh.comment(number, note + " The runtime watcher stops tracking it; closing is left to its owner.")
+                gh.issue_labels(number, [], [JOB_LABEL])
+    confirm = decision.get("confirm") or {}
+    for (p, job), found in tracked.items():
+        text, number = found["text"], found["issue"]["number"]
+        run_id = str(confirm.get("run_id", ""))
+        if p != pipeline or run_id not in markers_in(text, "runtime-ci-confirm"):
+            continue
+        if run_id in markers_in(text, "runtime-ci-confirmed"):
+            continue
+        conclusion = confirm["jobs"].get(job)
+        rng = last_marker(text, "runtime-ci-range") or ""
+        good, _, bad = rng.partition("..")
+        if conclusion == "success":
+            actions.append(f"#{number}: `{job}` passed when rerun at the bad end; not reproducible, likely flaky")
+            if not dry:
+                gh.comment(
+                    number,
+                    f"<!-- runtime-ci-confirmed:{run_id} -->\n<!-- runtime-ci-flaky:{run_id} -->\n"
+                    f"`{job}` passed when rerun at the first failing commit {short(bad)}: not reproducible, likely "
+                    "flaky. No bisect was started.",
+                )
+            continue
+        entry = registry_entry(pipeline, job, registry_text, sku_config_text)
+        runner = bisect_runner(job_sku(job), sku_config_text)
+        if conclusion not in JOB_FAILED_RESULT or entry is None or runner is None or not (good and bad):
+            why = (
+                f"the rerun ended {conclusion or 'without a result'}"
+                if conclusion not in JOB_FAILED_RESULT
+                else ("the job has no registry entry or bisect runner on main")
+            )
+            actions.append(f"#{number}: could not confirm the bad end of `{job}` ({why}); no bisect")
+            if not dry:
+                gh.comment(number, f"<!-- runtime-ci-confirmed:{run_id} -->\nNo bisect: {why}. A person decides.")
+            continue
+        if not dry:
+            gh.comment(number, f"<!-- runtime-ci-confirmed:{run_id} -->\nThe rerun at {short(bad)} failed too.")
+        spec = {"runner": runner, "good": good, "bad": bad, "script": job_bisect_script(pipeline, entry)}
+        spec.update({"tracy": pipeline == "unit", "timeout": int(entry.get("timeout") or 60)})
+        start_bisect(gh, budget, number, spec, dry, actions)
+    live = [
+        (found["issue"], last_marker(found["text"], "runtime-perf-priority") or "p2")
+        for found in {f["issue"]["number"]: f for f in tracked.values()}.values()
+        if found["issue"]["number"] not in closed
+    ]
+    mapping = load_pipeline_map(PIPELINE_MAP.read_text(), pipeline_skus())
+    if pipeline in (mapping.get("issue_pipelines") or []):
+        start_autofixes(gh, live, dry, actions)
+    else:
+        actions.append(f"no autofix: `{pipeline}` is not in issue_pipelines of `{PIPELINE_MAP.name}`")
+    actions += [f"infra, not filed: `{i['job']}` failed in `{i['step']}`" for i in decision["infra"]]
     write_summary(
-        f"### {heading}\n"
+        f"### {'Would' if dry else 'Did'}\n"
         + ("\n".join(f"- {a}" for a in actions) if actions else "- nothing")
         + ("\n\nDry run: set the repository variable RUNTIME_PERF_WATCH_LIVE to true to act." if dry else "")
     )
@@ -1689,6 +2383,11 @@ def cmd_autofix_labels(args) -> int:
     complexity = pr_complexity(decision.get("decision", ""), args.lines, args.files, max_lines(), max_files())
     body = gh.issue_body(args.issue)
     priority, source = issue_priority(body), "from the issue"
+    if priority is None and not markers_in(body, "runtime-perf"):
+        # A tt-auto-triage issue keeps the watcher's priority in the watcher's comment on it.
+        own = "\n".join(c["body"] for c in gh.comments(args.issue) if is_watcher(c.get("user")))
+        if JOB_MARKER in own:
+            priority = issue_priority(own) or "p2"
     if priority is None:
         # Issues opened before the watcher wrote a priority.
         suite = next(iter(markers_in(body, "runtime-perf")), ":").split(":", 1)[0]
@@ -1760,19 +2459,18 @@ def autofix_context(gh: GitHub, number: int) -> dict | None:
     issue, culprit = signatures[-1].split(":", 1)
     if pr["headRefName"] != f"{AUTOFIX_BRANCH_PREFIX}{issue}" or not re.fullmatch(r"[0-9a-f]{40}", culprit):
         return None
-    body = gh.issue_body(int(issue))
-    keys = markers_in(body, "runtime-perf")
-    if not keys:
+    raw = gh.issue(int(issue))
+    body = raw.get("body") or ""
+    keys = markers_in(body, "runtime-perf") if is_watcher(raw.get("user")) else []
+    base = {"pr": pr, "issue": int(issue), "culprit": culprit}
+    if keys:
+        suite, environment = keys[0].split(":", 1)
+        return {**base, "kind": "perf", "suite": suite, "environment": environment, "cases": issue_cases(body)}
+    jobs = job_keys(job_issue_text(raw, gh.comments(int(issue))))
+    if not jobs or jobs[-1][0] not in JOB_PIPELINES:
         return None
-    suite, environment = keys[0].split(":", 1)
-    return {
-        "pr": pr,
-        "issue": int(issue),
-        "culprit": culprit,
-        "suite": suite,
-        "environment": environment,
-        "cases": issue_cases(body),
-    }
+    pipeline, job = jobs[-1]
+    return {**base, "kind": "job", "pipeline": pipeline, "job": job, "environment": job_sku(job)}
 
 
 def find_dispatched_runs(gh: GitHub, plan: list[dict], branch: str, head: str, since: dt.datetime) -> dict[str, int]:
@@ -1821,7 +2519,11 @@ def cmd_verify_start(args) -> int:
                 f"`gh workflow run {VERIFY_WORKFLOW} -f pr-number={number}` after raising the limit.",
             )
         return 0
-    plan, notes = verification_plan(gh.pr_files(number), mapping, context["environment"], accepted)
+    issue_pipeline = context.get("pipeline")
+    if issue_pipeline and issue_pipeline not in (mapping.get("issue_pipelines") or []):
+        write_summary(f"#{number} fixes a {issue_pipeline} issue, which is not in issue_pipelines; not verified.")
+        return 0
+    plan, notes = verification_plan(gh.pr_files(number), mapping, context["environment"], accepted, issue_pipeline)
     steps = [f"run {s['pipeline']} (`{s['workflow']}`) on `{branch}` with {s['inputs']}" for s in plan]
     write_summary(
         f"### {'Would' if dry else 'Did'} verify #{number} at `{head[:11]}` (round {len(rounds) + 1} of {limit})\n"
@@ -1949,11 +2651,22 @@ def cmd_verify_collect(args) -> int:
             if main_perf is None:
                 main_perf = latest_main_evaluations(gh, cache, suites)
             current = evaluate(gh.records(run["id"], cache), suites)
-            result = judge_perf(current, main_perf, context["suite"], context["environment"], context["cases"])
+            result = judge_perf(
+                current, main_perf, context.get("suite"), context["environment"], context.get("cases") or []
+            )
         else:
             main_runs = [r for r in gh.scheduled_runs(VERIFY_LOOKBACK_RUNS, PIPELINES[name]) if r.conclusion]
-            result = judge_jobs(gh.jobs(run["id"]), [gh.jobs(r.id) for r in main_runs])
+            pr_jobs = gh.jobs(run["id"])
+            result = judge_jobs(pr_jobs, [gh.jobs(r.id) for r in main_runs])
+            if name == context.get("pipeline"):
+                result["problems"] = judge_issue_job(pr_jobs, context["job"])
+                result["passed"] = result["passed"] and not result["problems"]
         results.append({"pipeline": name, "url": (run or {}).get("html_url", ""), **result})
+    if context.get("pipeline") and context["pipeline"] not in {name for name, _ in runs}:
+        results.append(
+            {"pipeline": context["pipeline"], "url": "", "passed": False, "new": [], "already": [], "unknown": []}
+            | {"problems": [f"`{context['job']}` did not run: its pipeline was not dispatched"]}
+        )
     passed = bool(results) and all(r["passed"] for r in results)
     mapping = load_pipeline_map(PIPELINE_MAP.read_text(), pipeline_skus())
     revert = bool(re.search(r"^Decision: \*\*revert\*\*", pr.get("body", ""), re.MULTILINE))
@@ -2273,6 +2986,14 @@ def main(argv=None) -> int:
     p.add_argument("--out", default="decision.json")
     p.add_argument("--cache", default="perf-artifacts")
     p.set_defaults(func=cmd_classify)
+    p = sub.add_parser("classify-jobs", help="write the decision file for a scheduled unit or sanity run")
+    p.add_argument("--run-id", type=int, required=True)
+    p.add_argument("--out", default="jobs-decision.json")
+    p.set_defaults(func=cmd_classify_jobs)
+    p = sub.add_parser("act-jobs", help="issues, confirmations, bisects and autofix for a jobs decision file")
+    p.add_argument("--decision", default="jobs-decision.json")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_act_jobs)
     p = sub.add_parser("act", help="issues, Slack and bisects for decision.json")
     p.add_argument("--decision", default="decision.json")
     p.add_argument("--cache", default="perf-artifacts")

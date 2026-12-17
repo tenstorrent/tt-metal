@@ -28,6 +28,11 @@ on:
           # Bare-metal perf runners (sku_config.yaml wh_n300_perf, bh_p150_perf), for perf bisects.
           - N300-perf
           - P150-perf
+          # The runners of sku_config.yaml wh_n150_civ2, wh_n300_civ2 and bh_p150b_civ2, for runtime unit and
+          # sanity bisects.
+          - N150-civ2
+          - N300-civ2
+          - P150b-civ2
         description: "Runner Type Label"
       commit-range:
         required: true
@@ -81,12 +86,18 @@ jobs:
     steps:
       - id: config
         shell: bash
+        env:
+          RUNNER_LABEL: ${{ inputs.runner-label }}
         run: |
-          RUNNER_LABEL="${{ inputs.runner-label }}"
-
           # Determine runs-on labels based on runner type
 
-          if [[ "$RUNNER_LABEL" == "N300-perf" ]]; then
+          if [[ "$RUNNER_LABEL" == "N150-civ2" ]]; then
+            RUNS_ON='["tt-ubuntu-2204-N150-viommu-stable"]'
+          elif [[ "$RUNNER_LABEL" == "N300-civ2" ]]; then
+            RUNS_ON='["tt-ubuntu-2204-N300-viommu-stable"]'
+          elif [[ "$RUNNER_LABEL" == "P150b-civ2" ]]; then
+            RUNS_ON='["tt-ubuntu-2204-P150b-stable"]'
+          elif [[ "$RUNNER_LABEL" == "N300-perf" ]]; then
             # Same labels as the wh_n300_perf SKU in .github/sku_config.yaml, so a perf bisect
             # measures on the machine class its golden was recorded on.
             RUNS_ON='["N300", "in-service", "bare-metal", "pipeline-perf"]'
@@ -107,7 +118,7 @@ jobs:
           fi
 
           # Determine architecture name based on runner type
-          if [[ "$RUNNER_LABEL" =~ ^(N150|N300|N300-perf|config-t3000|topology-6u)$ ]] || [[ "$RUNNER_LABEL" == *"wormhole_b0"* ]]; then
+          if [[ "$RUNNER_LABEL" =~ ^(N150|N300|N300-perf|N150-civ2|N300-civ2|config-t3000|topology-6u)$ ]] || [[ "$RUNNER_LABEL" == *"wormhole_b0"* ]]; then
             ARCH_NAME="wormhole_b0"
           else
             ARCH_NAME="blackhole"
@@ -227,10 +238,11 @@ jobs:
       - name: Download Gist Script
         if: ${{ contains(inputs.test-script, 'gist.github.com') || contains(inputs.test-script, 'gist.githubusercontent.com') }}
         shell: bash
+        env:
+          GIST_URL: ${{ inputs.test-script }}
         run: |
           set -euo pipefail
-          echo "Downloading gist from ${{ inputs.test-script }}"
-          GIST_URL="${{ inputs.test-script }}"
+          echo "Downloading gist from ${GIST_URL}"
 
           # Extract gist ID and filename from various URL formats
           if [[ "$GIST_URL" =~ gist\.github\.com/([^/]+)/([a-f0-9]+) ]]; then
@@ -274,11 +286,15 @@ jobs:
       - name: Validate Inputs
         id: validate
         shell: bash
+        env:
+          COMMIT_RANGE: ${{ inputs.commit-range }}
+          TIMEOUT: ${{ inputs.timeout }}
+          ATTEMPTS: ${{ inputs.attempts }}
+          TEST_SCRIPT: ${{ inputs.test-script }}
         run: |
           set -euo pipefail
 
           # Parse commit range from combined input
-          COMMIT_RANGE='${{ inputs.commit-range }}'
           IFS=', ' read -r GOOD_COMMIT BAD_COMMIT <<< "$COMMIT_RANGE"
 
           # Validate parsed values
@@ -314,9 +330,6 @@ jobs:
           echo "✓ Good commit is an ancestor of bad commit"
 
           # Validate timeout and attempts
-          TIMEOUT='${{ inputs.timeout }}'
-          ATTEMPTS='${{ inputs.attempts }}'
-
           if [ -z "$TIMEOUT" ]; then
             echo "ERROR: Timeout must be provided"
             exit 1
@@ -353,7 +366,6 @@ jobs:
           echo "✓ Attempts: $ATTEMPTS"
 
           # Validate test-script is provided
-          TEST_SCRIPT='${{ inputs.test-script }}'
           if [ -z "$TEST_SCRIPT" ]; then
             echo "ERROR: test-script must be provided"
             exit 1
@@ -380,6 +392,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GIT_COMMITTER_NAME: "GitHub Actions"
           GIT_COMMITTER_EMAIL: "actions@github.com"
+          GOOD_COMMIT: ${{ steps.validate.outputs.good-commit }}
+          BAD_COMMIT: ${{ steps.validate.outputs.bad-commit }}
+          TIMEOUT: ${{ inputs.timeout }}
+          ATTEMPTS: ${{ inputs.attempts }}
+          TEST_SCRIPT: ${{ inputs.test-script }}
+          TRACY: ${{ inputs.tracy }}
+          ND_MODE: ${{ inputs.nd-mode }}
+          DOWNLOAD_ARTIFACTS: ${{ inputs.download-artifacts }}
+          SKIP_COMMITS: ${{ inputs.skip-commits }}
         run: |
           set -euo pipefail
           trap 'rm -rf ./build_bisect' EXIT
@@ -389,27 +410,15 @@ jobs:
           chmod +x ./build_bisect/tt_bisect.sh
           chmod +x ./build_bisect/download_artifacts.sh
 
-          # Use parsed values from validation step
-          GOOD_COMMIT='${{ steps.validate.outputs.good-commit }}'
-          BAD_COMMIT='${{ steps.validate.outputs.bad-commit }}'
-          TIMEOUT='${{ inputs.timeout }}'
-          ATTEMPTS='${{ inputs.attempts }}'
-
           # Determine which script to run based on test-script input
           SCRIPT_PATH=""
-          TEST_SCRIPT='${{ inputs.test-script }}'
 
           if [[ "$TEST_SCRIPT" == *"gist.github.com"* ]] || [[ "$TEST_SCRIPT" == *"gist.githubusercontent.com"* ]]; then
             # It's a gist URL, use the downloaded gist script
             SCRIPT_PATH="/work/bisect_gist_script.sh"
           else
-            # It's an inline command, write it to a temporary script to avoid quoting issues
-            # Note: using heredoc with 'EOF' prevents variable expansion
-            cat > /work/bisect_command_script.sh << 'EOF'
-          #!/bin/bash
-          set -eo pipefail
-          ${{ inputs.test-script }}
-          EOF
+            # It's an inline command; written verbatim from the environment, so quotes in it survive
+            printf '#!/bin/bash\nset -eo pipefail\n%s\n' "$TEST_SCRIPT" > /work/bisect_command_script.sh
             chmod +x /work/bisect_command_script.sh
             SCRIPT_PATH="/work/bisect_command_script.sh"
           fi
@@ -421,18 +430,18 @@ jobs:
           bisect_args+=(-g "$GOOD_COMMIT")
           bisect_args+=(-r "$ATTEMPTS")
 
-          if [[ "${{ inputs.tracy }}" == 'true' ]]; then
+          if [[ "$TRACY" == 'true' ]]; then
             bisect_args+=(-p)
           fi
-          if [[ "${{ inputs.nd-mode }}" == 'true' ]]; then
+          if [[ "$ND_MODE" == 'true' ]]; then
             bisect_args+=(-n)
           fi
-          if [[ "${{ inputs.download-artifacts }}" == 'true' ]]; then
+          if [[ "$DOWNLOAD_ARTIFACTS" == 'true' ]]; then
             bisect_args+=(-a)
           fi
 
-          if [[ "${{ inputs.skip-commits }}" != '' ]]; then
-            bisect_args+=(-c "${{ inputs.skip-commits }}")
+          if [[ -n "$SKIP_COMMITS" ]]; then
+            bisect_args+=(-c "$SKIP_COMMITS")
           fi
 
           bisect_args+=(-s "$SCRIPT_PATH")

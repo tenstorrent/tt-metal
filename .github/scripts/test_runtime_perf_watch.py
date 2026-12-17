@@ -216,6 +216,9 @@ class FakeGitHub:
     def timeline(self, number):
         return self.timelines.get(number, []) if hasattr(self, "timelines") else []
 
+    def comments(self, number):
+        return getattr(self, "comment_lists", {}).get(number, [])
+
     def __getattr__(self, name):
         if name in {
             "ensure_label",
@@ -850,6 +853,9 @@ class VerifyGitHub:
 
     def issue_body(self, number):
         return f"{watch.marker(*KEY)}\n| `a` | t | 1 | 1.2 | +20.0% | 1.2 |\n"
+
+    def issue(self, number):
+        return {"body": self.issue_body(number), "user": {"login": "github-actions[bot]", "type": "Bot"}}
 
     def comments(self, number):
         return self.bot_comments
@@ -1741,3 +1747,451 @@ def test_autofix_labels_count_the_suite_environments_with_open_issues(monkeypatc
     fake.issue_body = lambda number: f"{watch.marker(*KEY)}\n<!-- runtime-perf-priority:p2 -->\n"
     assert watch.cmd_autofix_labels(args) == 0
     assert fake.writes[1] == (5, ["pr-priority:p2"], ["pr-priority:p3"])
+
+
+# ---------------------------------------------------------------- unit and sanity regressions
+
+UNIT_JOB = "runtime-unit-tests / runtime_fast_dispatch_multi_cq [wh_n150_civ2]"
+UNIT_STEP = "runtime_fast_dispatch_multi_cq [wh_n150_civ2]"
+REGISTRY = """
+- name: runtime_fast_dispatch_multi_cq
+  # A whole-line comment is dropped.
+  cmd: TT_METAL_GTEST_NUM_HW_CQS=2 ./build/test/tt_metal/unit_tests_dispatch --gtest_filter='UnitMeshMultiCQ*Fixture.*'
+  skus:
+    wh_n150_civ2:
+      timeout: 5
+    bh_p150b_civ2:
+      timeout: 7
+    wh_galaxy:
+      timeout: 9
+  owner_id: U1
+  team: runtime
+"""
+SKU_CONFIG = """
+skus:
+  wh_n150_civ2:
+    runs_on: [tt-ubuntu-2204-N150-viommu-stable]
+  bh_p150b_civ2:
+    runs_on: [tt-ubuntu-2204-P150b-stable]
+  wh_galaxy:
+    runs_on: [arch-wormhole_b0, topology-6u, in-service]
+"""
+
+
+def matrix_job(conclusion, step=UNIT_STEP, name=UNIT_JOB, job_id=1):
+    """A unit matrix job; a failure fails in ``step``."""
+    steps = [{"name": "Set up job", "conclusion": "success"}]
+    if conclusion == "success":
+        steps.append({"name": step, "conclusion": "success"})
+    elif conclusion:
+        steps.append({"name": step, "conclusion": "failure", "started_at": T0, "completed_at": T1})
+    return {"name": name, "id": job_id, "conclusion": conclusion, "html_url": f"https://x/job/{job_id}", "steps": steps}
+
+
+def nights(*conclusions):
+    """(run, jobs) newest first, one night per conclusion of UNIT_JOB."""
+    return [(run(n + 1), [matrix_job(c, job_id=100 + n)]) for n, c in enumerate(conclusions)]
+
+
+def test_a_job_regresses_only_when_it_fails_its_test_step_two_nights_in_a_row():
+    today = matrix_job("failure", job_id=9)
+    decision = watch.classify_jobs("unit", run(9), [today], nights("failure", "failure", "success"))
+    [regression] = decision["regressions"]
+    assert regression["sku"] == "wh_n150_civ2" and regression["test"] == "runtime_fast_dispatch_multi_cq"
+    assert regression["previous"]["id"] == 1
+    assert regression["first_failing"]["id"] == 2 and regression["last_passing"]["id"] == 3
+    # One failing night only: wait for the second.
+    decision = watch.classify_jobs("unit", run(9), [today], nights("success"))
+    assert decision["regressions"] == [] and decision["first_night"] == [UNIT_JOB]
+    # A night that skipped or cancelled the job does not count either way.
+    decision = watch.classify_jobs("unit", run(9), [today], nights("skipped", "timed_out", "success"))
+    assert decision["regressions"][0]["previous"]["id"] == 2
+
+
+def test_two_passing_nights_close_the_issue():
+    decision = watch.classify_jobs("unit", run(9), [matrix_job("success")], nights("success"))
+    assert decision["recovered"] == [UNIT_JOB]
+    assert watch.classify_jobs("unit", run(9), [matrix_job("success")], nights("failure"))["recovered"] == []
+
+
+@pytest.mark.parametrize(
+    "step, infra",
+    [
+        (UNIT_STEP, False),
+        (f"{UNIT_STEP} (simulator)", False),
+        ("Set up job", True),
+        ("Ensure weka mount is active", True),
+        ("Download build artifact", True),
+    ],
+)
+def test_a_job_that_fails_before_its_test_step_is_infra(step, infra):
+    today = matrix_job("failure", step=step)
+    decision = watch.classify_jobs("unit", run(9), [today], [(run(1), [matrix_job("failure", step=step)])])
+    assert bool(decision["infra"]) is infra and bool(decision["regressions"]) is not infra
+    if infra:
+        assert decision["infra"][0]["step"] == step
+
+
+def test_a_job_that_failed_without_a_failed_step_is_infra():
+    lost = {"name": UNIT_JOB, "id": 1, "conclusion": "failure", "steps": []}
+    decision = watch.classify_jobs("unit", run(9), [lost], nights("failure"))
+    assert decision["infra"][0]["step"] == "no step" and decision["regressions"] == []
+
+
+def triage_issue(number, workflow, job_name, state="OPEN"):
+    body = (
+        "Auto triage.\n<!-- AUTO-TRIAGE-METADATA-START -->\n"
+        f"`Auto-triage-workflow: {workflow}`\n`Auto-triage-job-name: {job_name}`\n<!-- AUTO-TRIAGE-METADATA-END -->\n"
+    )
+    return {"number": number, "body": body, "state": state, "labels": [{"name": watch.TRIAGE_LABEL}]}
+
+
+def test_triage_dedup_finds_only_an_open_issue_about_the_same_workflow_and_job():
+    same = triage_issue(7, "(Runtime) Unit Tests", UNIT_JOB)
+    assert watch.triage_issue_for([same], "(Runtime) Unit Tests", UNIT_JOB) == same
+    assert watch.triage_issue_for([], "(Runtime) Unit Tests", UNIT_JOB) is None
+    closed = triage_issue(7, "(Runtime) Unit Tests", UNIT_JOB, state="CLOSED")
+    assert watch.triage_issue_for([closed], "(Runtime) Unit Tests", UNIT_JOB) is None
+    other_job = triage_issue(8, "(Runtime) Unit Tests", UNIT_JOB.replace("wh_n150", "bh_p150b"))
+    other_workflow = triage_issue(9, "(Runtime) Sanity Tests", UNIT_JOB)
+    assert watch.triage_issue_for([other_job, other_workflow], "(Runtime) Unit Tests", UNIT_JOB) is None
+
+
+def test_priority_is_p1_for_sanity_or_a_test_failing_on_two_skus():
+    unit = {"pipeline": "unit", "sku": "wh_n150_civ2"}
+    assert watch.job_priority(unit, {"wh_n150_civ2"}) == "p2"
+    assert watch.job_priority(unit, {"wh_n150_civ2", "bh_p150b_civ2"}) == "p1"
+    assert watch.job_priority({"pipeline": "sanity", "sku": "wh_n150_civ2"}, set()) == "p1"
+
+
+def test_the_bisect_script_comes_from_the_registry_entry_with_arch_name():
+    entry = watch.registry_entry("unit", UNIT_JOB, REGISTRY, SKU_CONFIG)
+    assert entry["timeout"] == 5 and entry["team"] == "runtime"
+    script = watch.job_bisect_script("unit", entry)
+    assert script.splitlines() == [
+        "export ARCH_NAME=wormhole_b0",
+        "TT_METAL_GTEST_NUM_HW_CQS=2 ./build/test/tt_metal/unit_tests_dispatch "
+        "--gtest_filter='UnitMeshMultiCQ*Fixture.*'",
+    ]
+    bh = watch.registry_entry("unit", UNIT_JOB.replace("wh_n150_civ2", "bh_p150b_civ2"), REGISTRY, SKU_CONFIG)
+    assert watch.job_bisect_script("unit", bh).startswith("export ARCH_NAME=blackhole\n")
+    assert watch.job_arch_name("sanity", "quasar_sim") == "quasar"
+    assert watch.registry_entry("unit", UNIT_JOB.replace("multi_cq", "gone"), REGISTRY, SKU_CONFIG) is None
+
+
+def test_skus_without_a_bisect_runner_get_no_bisect():
+    assert watch.bisect_runner("wh_n150_civ2", SKU_CONFIG) == "N150-civ2"
+    assert watch.bisect_runner("bh_p150b_civ2", SKU_CONFIG) == "P150b-civ2"
+    assert watch.bisect_runner("wh_galaxy", SKU_CONFIG) is None
+    regression = {"sku": "wh_galaxy", "last_passing": {"sha": "a"}, "first_failing": {"sha": "b"}}
+    assert "No bisect" in watch.job_next_steps(regression, None, "p2")
+
+
+def test_the_bisect_runners_exist_in_bisect_dispatch_with_the_sku_runner():
+    workflow = (watch.REPO_ROOT / ".github" / "workflows" / "bisect-dispatch.yaml").read_text()
+    options = workflow_data("bisect-dispatch.yaml")[True]["workflow_dispatch"]["inputs"]["runner-label"]["options"]
+    for runs_on, label in watch.JOB_BISECT_RUNNERS.items():
+        assert label in options
+        assert re.search(rf'"{re.escape(label)}" \]\]; then\n\s+RUNS_ON=\'\["{re.escape(runs_on)}"\]\'', workflow)
+    # Registry commands quote their gtest filters: the script reaches the shell only through env.
+    for name, step in workflow_steps("bisect-dispatch.yaml"):
+        assert "inputs." not in step.get("run", ""), name
+
+
+def job_regression(**overrides):
+    regression = watch.classify_jobs("unit", run(9), [matrix_job("failure", job_id=9)], nights("failure", "success"))[
+        "regressions"
+    ][0]
+    regression.update({"log": "E   assert 1 == 2", "signature": "s1", **overrides})
+    return regression
+
+
+class JobsGitHub(FakeGitHub):
+    """FakeGitHub for act-jobs: issues by label, comments by issue, and rerun_job recorded."""
+
+    def __init__(self, issues=None, comment_lists=None):
+        super().__init__(issues)
+        self.comment_lists = comment_lists or {}
+
+    def __getattr__(self, name):
+        if name in {"rerun_job", "issue_labels"}:
+            return lambda *args: self.writes.append((name, *args))
+        return super().__getattr__(name)
+
+
+def act_jobs(monkeypatch, tmp_path, decision, fake, dry_run=False):
+    monkeypatch.setattr(watch, "GitHub", lambda repo: fake)
+    monkeypatch.setattr(watch, "registry_entry", lambda p, j, r, s: REAL_REGISTRY_ENTRY(p, j, REGISTRY, SKU_CONFIG))
+    monkeypatch.setattr(watch, "bisect_runner", lambda sku, text: {"wh_n150_civ2": "N150-civ2"}.get(sku))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    full = {"skip": None, "pipeline": "unit", "run": vars(run(9)), "regressions": [], "infra": []}
+    full.update({"first_night": [], "recovered": [], "confirm": {"run_id": 9, "jobs": {}}}, **decision)
+    path = tmp_path / "jobs-decision.json"
+    path.write_text(json.dumps(full))
+    assert watch.cmd_act_jobs(argparse.Namespace(repo="o/r", decision=str(path), dry_run=dry_run)) == 0
+    return (tmp_path / "summary.md").read_text()
+
+
+REAL_REGISTRY_ENTRY = watch.registry_entry
+
+
+@pytest.fixture
+def real_registry_entry():
+    yield
+
+
+WATCHER = {"login": "app/github-actions", "is_bot": True}
+
+
+def test_a_new_job_regression_opens_an_issue_and_reruns_the_bad_end(monkeypatch, tmp_path, real_registry_entry):
+    fake = JobsGitHub()
+    act_jobs(monkeypatch, tmp_path, {"regressions": [job_regression()]}, fake)
+    [create] = [w for w in fake.writes if w[0] == "create_issue"]
+    title, body, label = create[1:]
+    assert label == watch.JOB_LABEL and "fails on wh_n150_civ2" in title
+    assert watch.job_keys(body) == [("unit", UNIT_JOB)]
+    assert "runtime-perf-priority:p2" in body and "Team: runtime" in body and "assert 1 == 2" in body
+    assert "--gtest_filter='UnitMeshMultiCQ*Fixture.*'" in body
+    # Last night (run 1, job 100) is the first failing one; the night before (run 2) passed.
+    assert ("rerun_job", 100) in fake.writes
+    confirm = [w for w in fake.writes if w[0] == "comment" and "runtime-ci-confirm:1" in w[2]]
+    assert confirm and f"runtime-ci-range:{run(2).sha}..{run(1).sha}" in confirm[0][2]
+    assert not [w for w in fake.writes if w[0] == "dispatch_bisect"]
+
+
+def test_an_open_triage_issue_gets_one_comment_instead_of_a_second_issue(monkeypatch, tmp_path, real_registry_entry):
+    triage = triage_issue(7, "(Runtime) Unit Tests", UNIT_JOB)
+    fake = JobsGitHub({watch.TRIAGE_LABEL: [triage]})
+    act_jobs(monkeypatch, tmp_path, {"regressions": [job_regression()]}, fake)
+    assert not [w for w in fake.writes if w[0] == "create_issue"]
+    assert ("issue_labels", 7, [watch.JOB_LABEL], []) in fake.writes
+    ours = [w for w in fake.writes if w[0] == "comment" and w[1] == 7 and watch.JOB_MARKER in w[2]]
+    assert len(ours) == 1
+    # From then on it is the issue: the next night updates nothing and files nothing.
+    fake = JobsGitHub(
+        {watch.JOB_LABEL: [dict(triage, labels=[{"name": watch.JOB_LABEL}])]},
+        {7: [{"user": {"login": "github-actions[bot]"}, "body": ours[0][2]}]},
+    )
+    act_jobs(monkeypatch, tmp_path, {"regressions": [job_regression()]}, fake)
+    assert [w for w in fake.writes if w[0] in ("create_issue", "comment", "edit_issue")] == []
+
+
+def test_a_closed_triage_issue_does_not_stop_a_new_issue(monkeypatch, tmp_path, real_registry_entry):
+    closed = triage_issue(7, "(Runtime) Unit Tests", UNIT_JOB, state="CLOSED")
+    fake = JobsGitHub({watch.TRIAGE_LABEL: [closed]})
+    act_jobs(monkeypatch, tmp_path, {"regressions": [job_regression()]}, fake)
+    assert [w[0] for w in fake.writes].count("create_issue") == 1
+
+
+def tracked_issue(number=11, extra="", job_name=UNIT_JOB):
+    regression = job_regression(job=job_name)
+    body = watch.job_issue_body(regression, None, "log", "s1", "p2", "next") + extra
+    return {"number": number, "body": body, "labels": [{"name": watch.JOB_LABEL}], "author": WATCHER}
+
+
+def test_a_changed_error_updates_the_issue_and_two_passing_nights_close_it(monkeypatch, tmp_path, real_registry_entry):
+    fake = JobsGitHub({watch.JOB_LABEL: [tracked_issue()]})
+    act_jobs(monkeypatch, tmp_path, {"regressions": [job_regression(signature="s2")]}, fake)
+    assert [w[0] for w in fake.writes if w[1] == 11] == ["edit_issue", "comment"]
+    assert "the error changed" in fake.writes[-1][2]
+    fake = JobsGitHub({watch.JOB_LABEL: [tracked_issue()]})
+    act_jobs(monkeypatch, tmp_path, {"recovered": [UNIT_JOB]}, fake)
+    assert [w[0] for w in fake.writes] == ["ensure_label", "close"]
+
+
+def test_a_bad_end_that_passes_when_rerun_is_reported_flaky(monkeypatch, tmp_path, real_registry_entry):
+    extra = f"\n<!-- runtime-ci-confirm:2 -->\n<!-- runtime-ci-range:{'a' * 40}..{'b' * 40} -->\n"
+    fake = JobsGitHub({watch.JOB_LABEL: [tracked_issue(extra=extra)]})
+    act_jobs(monkeypatch, tmp_path, {"confirm": {"run_id": 2, "jobs": {UNIT_JOB: "success"}}}, fake)
+    [comment] = [w for w in fake.writes if w[0] == "comment"]
+    assert "likely flaky" in comment[2] and "runtime-ci-flaky:2" in comment[2]
+    assert not [w for w in fake.writes if w[0] == "dispatch_bisect"]
+    # A rerun that could not run is no confirmation: no bisect either (fail closed).
+    fake = JobsGitHub({watch.JOB_LABEL: [tracked_issue(extra=extra)]})
+    act_jobs(monkeypatch, tmp_path, {"confirm": {"run_id": 2, "jobs": {UNIT_JOB: "cancelled"}}}, fake)
+    assert not [w for w in fake.writes if w[0] == "dispatch_bisect"]
+    assert "No bisect" in [w for w in fake.writes if w[0] == "comment"][0][2]
+
+
+def test_a_confirmed_bad_end_starts_one_bisect_with_the_registry_script(monkeypatch, tmp_path, real_registry_entry):
+    extra = f"\n<!-- runtime-ci-confirm:2 -->\n<!-- runtime-ci-range:{'a' * 40}..{'b' * 40} -->\n"
+    fake = JobsGitHub({watch.JOB_LABEL: [tracked_issue(extra=extra)]})
+    act_jobs(monkeypatch, tmp_path, {"confirm": {"run_id": 2, "jobs": {UNIT_JOB: "failure"}}}, fake)
+    [bisect] = [w for w in fake.writes if w[0] == "dispatch_bisect"]
+    assert bisect[1:4] == ("N150-civ2", "a" * 40, "b" * 40)
+    assert bisect[4].startswith("export ARCH_NAME=wormhole_b0\n") and bisect[5:] == (11, True, 5)
+    # Confirmed once: a second event for the same rerun does nothing.
+    done = extra + "\n<!-- runtime-ci-confirmed:2 -->\n"
+    fake = JobsGitHub({watch.JOB_LABEL: [tracked_issue(extra=done)]})
+    act_jobs(monkeypatch, tmp_path, {"confirm": {"run_id": 2, "jobs": {UNIT_JOB: "failure"}}}, fake)
+    assert not [w for w in fake.writes if w[0] in ("dispatch_bisect", "comment")]
+
+
+def test_at_most_three_bisects_start_per_run_and_the_rest_queue(monkeypatch, tmp_path, real_registry_entry):
+    extra = f"\n<!-- runtime-ci-confirm:2 -->\n<!-- runtime-ci-range:{'a' * 40}..{'b' * 40} -->\n"
+    names = [UNIT_JOB.replace("multi_cq", f"multi_cq{i}") for i in range(4)]
+    registry = REGISTRY + "".join(
+        REGISTRY.replace("name: runtime_fast_dispatch_multi_cq", f"name: runtime_fast_dispatch_multi_cq{i}")
+        for i in range(4)
+    )
+    monkeypatch.setattr(watch, "registry_entry", lambda p, j, r, s: REAL_REGISTRY_ENTRY(p, j, registry, SKU_CONFIG))
+    issues = [tracked_issue(20 + i, extra, name) for i, name in enumerate(names)]
+    fake = JobsGitHub({watch.JOB_LABEL: issues})
+    full = {"skip": None, "pipeline": "unit", "run": vars(run(9)), "regressions": [], "infra": [], "first_night": []}
+    full.update(recovered=[], confirm={"run_id": 2, "jobs": {n: "failure" for n in names}})
+    monkeypatch.setattr(watch, "GitHub", lambda repo: fake)
+    monkeypatch.setattr(watch, "bisect_runner", lambda sku, text: "N150-civ2")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    (tmp_path / "d.json").write_text(json.dumps(full))
+    watch.cmd_act_jobs(argparse.Namespace(repo="o/r", decision=str(tmp_path / "d.json"), dry_run=False))
+    assert len([w for w in fake.writes if w[0] == "dispatch_bisect"]) == watch.BISECT_CAP == 3
+    [queued] = [w for w in fake.writes if w[0] == "comment" and watch.BISECT_QUEUED in w[2]]
+    assert queued[1] == 23
+    # The next watcher run, perf or jobs, starts the queued one first.
+    fake = JobsGitHub(
+        {watch.JOB_LABEL: [issues[3]]}, {23: [{"user": {"login": "github-actions[bot]"}, "body": queued[2]}]}
+    )
+    budget = watch.BisectBudget()
+    actions = []
+    watch.drain_bisect_queue(fake, budget, False, actions)
+    assert [w[0] for w in fake.writes] == ["dispatch_bisect", "comment"] and budget.left == 2
+    assert watch.BISECT_STARTED in fake.writes[1][2]
+    # A queue entry written by anyone but the watcher is ignored.
+    fake = JobsGitHub({watch.JOB_LABEL: [issues[3]]}, {23: [{"user": {"login": "someone"}, "body": queued[2]}]})
+    watch.drain_bisect_queue(fake, watch.BisectBudget(), False, [])
+    assert fake.writes == []
+
+
+def test_the_perf_watcher_shares_the_bisect_budget(monkeypatch, tmp_path):
+    budget = watch.BisectBudget()
+    for _ in range(3):
+        assert budget.take()
+    fake = FakeGitHub()
+    spec = {"runner": "N300-perf", "good": "a" * 40, "bad": "b" * 40, "script": "x", "tracy": False, "timeout": 60}
+    assert watch.start_bisect(fake, budget, 4, spec, False, []) is False
+    assert (
+        fake.writes[0][0] == "comment"
+        and watch.queue_spec(watch.markers_in(fake.writes[0][2], watch.BISECT_QUEUED)[0]) == spec
+    )
+
+
+def test_infra_failures_are_only_in_the_summary(monkeypatch, tmp_path, real_registry_entry):
+    fake = JobsGitHub()
+    summary = act_jobs(monkeypatch, tmp_path, {"infra": [{"job": UNIT_JOB, "step": "Set up job", "url": ""}]}, fake)
+    assert "infra, not filed" in summary and [w[0] for w in fake.writes] == ["ensure_label"]
+
+
+def test_job_issue_text_trusts_only_the_watcher():
+    marker = watch.job_marker("unit", UNIT_JOB)
+    forged = {"body": marker, "author": {"login": "someone"}}
+    assert watch.job_keys(watch.job_issue_text(forged, [{"user": {"login": "someone"}, "body": marker}])) == []
+    assert watch.job_keys(watch.job_issue_text(forged, [{"user": {"login": "github-actions[bot]"}, "body": marker}]))
+
+
+def test_the_log_excerpt_is_defused():
+    text = watch.log_excerpt("\x1b[31m@someone broke it\x1b[0m <!-- runtime-perf-culprit:x -->\n```\n::error::x")
+    assert "\x1b" not in text and "@someone" not in text and "<!--" not in text and "```" not in text
+    assert not re.search(r"^::", text, re.MULTILINE)
+
+
+def test_a_job_fix_that_touches_tests_is_refused():
+    decision = {"decision": "fix", "confidence": "high"}
+    reasons = watch.easy_gate(decision, 5, 1, ["tests/tt_metal/tt_metal/dispatch/test_x.cpp"], 60, 3)
+    assert any("protected" in r for r in reasons)
+
+
+JOB_ACCEPTED = {"unit": {"wormhole": ["wh_n150_civ2", "wh_n300_civ2", "wh_galaxy"]}, "integration": {}, "sanity": {}}
+
+
+def test_the_issue_pipeline_always_runs_on_the_issue_sku():
+    mapping = {"always": ["perf"], "skus": {"wormhole": ["wh_n300_civ2"]}}
+    plan, _ = watch.verification_plan(["docs/x.md"], mapping, "wh_galaxy", JOB_ACCEPTED, "unit")
+    unit = next(p for p in plan if p["pipeline"] == "unit")
+    assert unit["inputs"]["skus"] == "wh_n300_civ2,wh_galaxy"
+    plan, notes = watch.verification_plan(["docs/x.md"], mapping, "wh_llmbox", JOB_ACCEPTED, "unit")
+    assert "cannot be dispatched" in " ".join(notes)
+
+
+def test_the_pipeline_map_checks_issue_pipelines():
+    accepted = {"unit": {}, "integration": {}, "sanity": {}}
+    assert watch.load_pipeline_map("issue_pipelines: [unit, sanity]\n", accepted)["issue_pipelines"] == [
+        "unit",
+        "sanity",
+    ]
+    with pytest.raises(ValueError, match="gets no regression issues"):
+        watch.load_pipeline_map("issue_pipelines: [integration]\n", accepted)
+    with pytest.raises(ValueError, match="unknown pipeline"):
+        watch.load_pipeline_map("issue_pipelines: [nightly]\n", accepted)
+    data = watch.load_pipeline_map(watch.PIPELINE_MAP.read_text(), watch.pipeline_skus())
+    assert set(data["issue_pipelines"]) == set(watch.JOB_PIPELINES)
+
+
+class JobVerifyGitHub(VerifyGitHub):
+    def issue(self, number):
+        body = watch.job_issue_body(
+            job_regression(job="runtime-unit-tests / a [wh_n150_civ2]"), None, "", "s", "p2", ""
+        )
+        return {"body": body, "user": {"login": "github-actions[bot]"}}
+
+
+@pytest.mark.parametrize(
+    "pr_jobs, main_jobs, passed",
+    [
+        ([job("runtime-unit-tests / a [wh_n150_civ2]", "success")], [[]], True),
+        # The issue's job still fails (as on main): not fixed.
+        (
+            [job("runtime-unit-tests / a [wh_n150_civ2]", "failure")],
+            [[job("runtime-unit-tests / a [wh_n150_civ2]", "failure")]],
+            False,
+        ),
+        # The issue's job passes but another one newly fails.
+        (
+            [job("runtime-unit-tests / a [wh_n150_civ2]", "success"), job("b", "failure")],
+            [[job("b", "success")]],
+            False,
+        ),
+        # The issue's job did not run.
+        ([job("other", "success")], [[]], False),
+    ],
+)
+def test_job_issue_verification(monkeypatch, tmp_path, pr_jobs, main_jobs, passed):
+    fake = JobVerifyGitHub([(21, "unit")], {21: pr_jobs, **{900 + i: j for i, j in enumerate(main_jobs)}}, main_jobs)
+    fake.runs_state = {21: ("completed", "success")}
+    collect(monkeypatch, tmp_path, fake)
+    assert ("ready" in [w[0] for w in fake.writes]) is passed
+
+
+def test_job_verification_fails_when_the_issue_pipeline_was_not_dispatched(monkeypatch, tmp_path):
+    fake = JobVerifyGitHub([(21, "integration")], {21: [job("x", "success")], 900: []}, [[]])
+    fake.runs_state = {21: ("completed", "success")}
+    collect(monkeypatch, tmp_path, fake)
+    assert "ready" not in [w[0] for w in fake.writes]
+    assert "pipeline was not dispatched" in [w for w in fake.writes if w[0] == "comment" and w[1] == 11][0][2]
+
+
+def test_the_jobs_watcher_runs_from_main_with_least_privilege():
+    data = workflow_data("runtime-perf-watch.yaml")
+    jobs = data["jobs"]["jobs"]
+    assert jobs["permissions"] == {"contents": "read", "actions": "write", "issues": "write"}
+    checkout = jobs["steps"][0]
+    assert checkout["with"]["ref"] == "main" and checkout["with"]["persist-credentials"] is False
+    assert "(Runtime) Unit Tests" in data[True]["workflow_run"]["workflows"]
+    assert "(Runtime) Integration Tests" not in data[True]["workflow_run"]["workflows"]
+    assert "Performance Tests" in data["jobs"]["watch"]["if"]
+
+
+def test_the_excerpt_ends_at_the_failed_action_of_a_composite_test_step():
+    text = "\n".join(
+        [
+            "##[start-action display=Run tests;id=a]",
+            "[  FAILED  ] Fixture.Test",
+            "##[end-action id=a;outcome=failure;conclusion=failure;duration_ms=5]",
+            "##[start-action display=Upload reports;id=b]",
+            "uploading",
+        ]
+    )
+    assert watch.failing_action(text).splitlines()[-2:] == [
+        "[  FAILED  ] Fixture.Test",
+        "##[end-action id=a;outcome=failure;conclusion=failure;duration_ms=5]",
+    ]
+    assert watch.failing_action("plain\nlog") == "plain\nlog"
