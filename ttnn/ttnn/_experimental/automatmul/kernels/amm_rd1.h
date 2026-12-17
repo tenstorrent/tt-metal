@@ -22,16 +22,24 @@
 #define AMM_RD1_MAX 1024u
 #endif
 
+// ICACHE (DESIGN.md 2.51): one noc_async_read call site per use (it is inlined into per-block loops that must fit RISCV
+// NC's 512 B instruction cache); the same commands in the same order as the loop-and-tail form: AMM_RD1_MAX-byte
+// reads, then the remainder (<= AMM_RD1_MAX).
 FORCE_INLINE void amm_dram_read(uint64_t src, uint32_t dst, uint32_t bytes) {
     if constexpr (noc_index == 1) {
-        while (bytes > AMM_RD1_MAX) {
-            noc_async_read(src, dst, AMM_RD1_MAX);
-            src += AMM_RD1_MAX;
-            dst += AMM_RD1_MAX;
-            bytes -= AMM_RD1_MAX;
+        while (true) {
+            const uint32_t n = bytes > AMM_RD1_MAX ? AMM_RD1_MAX : bytes;
+            noc_async_read(src, dst, n);
+            if (n == bytes) {
+                break;
+            }
+            src += n;
+            dst += n;
+            bytes -= n;
         }
+    } else {
+        noc_async_read(src, dst, bytes);
     }
-    noc_async_read(src, dst, bytes);
 }
 
 #ifdef AMM_RD1  // (FAB: only kernels built under the fabric bit use these; the others compile as before)

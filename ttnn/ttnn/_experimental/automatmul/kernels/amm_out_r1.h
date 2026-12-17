@@ -21,6 +21,11 @@
 // before it returns (amm_ow_fence.h: one 64 B read per bank of the last write there, same door and VC). Fence-early:
 // the banks written before the last subblock are fenced while the compute packs it, the last subblock's banks right
 // behind its writes, and the read barrier is at exit (close()).
+// ICACHE (DESIGN.md 2.51): RISCV NC's instruction cache is 512 B and Blackhole runs it without the prefetcher, so a
+// loop whose executed code is larger is refetched line by line on every iteration, and which lines miss depends on the
+// compiler's layout. The subblock loop keeps only the per-subblock path: the last subblock's fence issue and the padded
+// pops are cold out-of-line helpers, and amm_out_r1 itself is out of line (noinline), so its code is never interleaved
+// with the in0 block loop of the kernel that calls it.
 #pragma once
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -34,20 +39,58 @@
 #include "amm_ow_fence.h"
 #endif
 
+// ICACHE: once-per-program / rare paths, out of the subblock loop's lines
+__attribute__((noinline, cold)) static void amm_cold_ow_skip(uint32_t cb, uint32_t n) {
+    cb_wait_front(cb, n);
+    cb_pop_front(cb, n);
+}
+#if defined(AMM_OUT_POSTED) && defined(AMM_FENCE_EARLY)
+__attribute__((noinline, cold)) static void amm_cold_ow_issue(AmmOwFence& f) { f.issue(); }
+#endif
+
 #ifdef AMM_OUT_PERM_WB
 #define AMM_OPAGE_R1(p, nf) ((p) / (nf) * (nf) + (((p) % (nf)) % AMM_OUT_PERM_WB) * 8 + ((p) % (nf)) / AMM_OUT_PERM_WB)
 #else
 #define AMM_OPAGE_R1(p, nf) (p)
 #endif
 
-inline void amm_out_r1(uint32_t rt0) {
+// one subblock's page writes (rows h < h_, w < w_ pages each, L1 skip after each row)
+#ifdef AMM_OUT_POSTED
+FORCE_INLINE void amm_ow_sub(uint32_t l1, uint32_t row, uint32_t h_, uint32_t w_, uint32_t skip,
+                                                 uint32_t addr, AmmOwFence& fence) {
+#else
+FORCE_INLINE void amm_ow_sub(uint32_t l1, uint32_t row, uint32_t h_, uint32_t w_, uint32_t skip,
+                                                 uint32_t addr) {
+#endif
+    constexpr uint32_t NF = AMM_OW_NF, TB = AMM_OW_TB;
+    constexpr uint32_t NB = AMM_OW_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
+    for (uint32_t h = 0; h < h_; ++h) {
+        uint32_t t = row;
+        for (uint32_t w = 0; w < w_; ++w) {
+            const uint32_t p = AMM_OPAGE_R1(t, NF);
+#ifdef AMM_OUT_POSTED
+            static_assert(AMM_OW_DRAM == 1, "AMM_OUT_POSTED: DRAM outputs only");
+            fence.write(l1, get_noc_addr_from_bank_id<true>(p % NB, addr + (p / NB) * TB), TB, p % NB,
+                        (p % NB) >= 4 ? 3 : NOC_UNICAST_WRITE_VC);
+#else
+            noc_async_write(l1, get_noc_addr_from_bank_id<AMM_OW_DRAM == 1>(p % NB, addr + (p / NB) * TB), TB,
+                            noc_index, AMM_OW_DRAM && (p % NB) >= 4 ? 3 : NOC_UNICAST_WRITE_VC);
+#endif
+            l1 += TB;
+            ++t;
+        }
+        l1 += skip;
+        row += NF;
+    }
+}
+
+__attribute__((noinline)) void amm_out_r1(uint32_t rt0) {
 #if defined(PROFILE_KERNEL)
     DeviceZoneScopedN("O1_OUT");
 #endif
     constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
-    constexpr uint32_t NF = AMM_OW_NF, SW = AMM_OW_SW, SH = AMM_OW_SH, TB = AMM_OW_TB;
+    constexpr uint32_t NF = AMM_OW_NF, SW = AMM_OW_SW, SH = AMM_OW_SH;
     constexpr uint32_t SUB = SW * SH;
-    constexpr uint32_t NB = AMM_OW_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
     const uint32_t addr = get_arg_val<uint32_t>(rt0 + 0);
     const uint32_t tile0 = get_arg_val<uint32_t>(rt0 + 1);
     const uint32_t nsbh = get_arg_val<uint32_t>(rt0 + 2);
@@ -57,86 +100,77 @@ inline void amm_out_r1(uint32_t rt0) {
     const uint32_t last_w = get_arg_val<uint32_t>(rt0 + 6);
     const uint32_t skip_addr = get_arg_val<uint32_t>(rt0 + 7);
     const uint32_t skip_w = get_arg_val<uint32_t>(rt0 + 8);
-    uint32_t sbh_start = tile0;
 #ifdef AMM_OUT_POSTED
     AmmOwFence fence;
 #endif
-    for (uint32_t sbh = 0; sbh < nsbh; ++sbh) {
-        uint32_t sbw_start = sbh_start;
-        for (uint32_t sbw = 0; sbw < nsbw; ++sbw) {
-            const uint32_t h_ = sbh == nsbh - 1 ? last_h : SH;
-            const bool lastw = sbw == nsbw - 1;
-            const uint32_t w_ = lastw ? last_w : SW;
-            const uint32_t skip = lastw ? skip_addr : 0;
+    // ICACHE (DESIGN.md 2.51): one flat loop over the nsbh x nsbw subblocks (row-major, as the two nested loops before:
+    // the same waits, writes, fences, flushes and pops in the same order), so the loop that repeats is one short body.
+    const uint32_t nsb = nsbh * nsbw;
+    uint32_t sbw = 0, sbh = 0, sbw_start = tile0, sbh_start = tile0;
+    for (uint32_t i = 0; i < nsb; ++i) {
+        const bool lasth = sbh == nsbh - 1;
+        const bool lastw = sbw == nsbw - 1;
+        const uint32_t h_ = lasth ? last_h : SH;
+        const uint32_t w_ = lastw ? last_w : SW;
+        const uint32_t skip = lastw ? skip_addr : 0;
 #ifdef AMM_FENCE_EARLY
-            const bool lastsb = lastw && sbh == nsbh - 1;
-            if (lastsb) {
-                // fence-early (DESIGN.md 2.41): every bank written so far gets its read now, while the compute packs
-                // the last subblock (the CB holds the whole block: the landings are never refilled in this run)
-                fence.issue();
-            }
+        const bool lastsb = lastw && lasth;
+        if (lastsb) {
+            // fence-early (DESIGN.md 2.41): every bank written so far gets its read now, while the compute packs
+            // the last subblock (the CB holds the whole block: the landings are never refilled in this run)
+            amm_cold_ow_issue(fence);
+        }
 #endif
 #if defined(PROFILE_KERNEL)
-            if (lastw && sbh == nsbh - 1) {
-                DeviceZoneScopedN("O1_LWAIT");
-                cb_wait_front(cb_out, SUB);
-            } else {
-                cb_wait_front(cb_out, SUB);
-            }
-#else
+        if (lastw && lasth) {
+            DeviceZoneScopedN("O1_LWAIT");
             cb_wait_front(cb_out, SUB);
-#endif
-            uint32_t l1 = get_read_ptr(cb_out);
-            uint32_t row = sbw_start;
-            for (uint32_t h = 0; h < h_; ++h) {
-                uint32_t t = row;
-                for (uint32_t w = 0; w < w_; ++w) {
-                    const uint32_t p = AMM_OPAGE_R1(t, NF);
-#ifdef AMM_OUT_POSTED
-                    static_assert(AMM_OW_DRAM == 1, "AMM_OUT_POSTED: DRAM outputs only");
-                    fence.write(l1, get_noc_addr_from_bank_id<true>(p % NB, addr + (p / NB) * TB), TB, p % NB,
-                                (p % NB) >= 4 ? 3 : NOC_UNICAST_WRITE_VC);
+        } else {
+            cb_wait_front(cb_out, SUB);
+        }
 #else
-                    noc_async_write(l1, get_noc_addr_from_bank_id<AMM_OW_DRAM == 1>(p % NB, addr + (p / NB) * TB), TB,
-                                    noc_index, AMM_OW_DRAM && (p % NB) >= 4 ? 3 : NOC_UNICAST_WRITE_VC);
+        cb_wait_front(cb_out, SUB);
 #endif
-                    l1 += TB;
-                    ++t;
-                }
-                l1 += skip;
-                row += NF;
-            }
+#ifdef AMM_OUT_POSTED
+        amm_ow_sub(get_read_ptr(cb_out), sbw_start, h_, w_, skip, addr, fence);
+#else
+        amm_ow_sub(get_read_ptr(cb_out), sbw_start, h_, w_, skip, addr);
+#endif
 #ifdef AMM_OUT_POSTED
 #ifdef AMM_FENCE_EARLY
-            if (lastsb) {
-                fence.issue();  // the last subblock's banks, right behind its writes on their VCs (no flush wait)
-            }
+        if (lastsb) {
+            amm_cold_ow_issue(fence);  // the last subblock's banks, right behind its writes on their VCs (no flush wait)
+        }
 #endif
 #if defined(PROFILE_KERNEL)
-            if (lastw && sbh == nsbh - 1) {
-                DeviceZoneScopedN("O1_LFLUSH");
-                fence.flushed();
-            } else {
-                fence.flushed();
+        if (lastw && lasth) {
+            DeviceZoneScopedN("O1_LFLUSH");
+            fence.flushed();
+        } else {
+            fence.flushed();
+        }
+#else
+        fence.flushed();  // the posted data has left L1: the slot can be reused
+#endif
+#else
+        noc_async_writes_flushed();  // the data has left L1: the slot can be reused
+#endif
+        cb_pop_front(cb_out, SUB);
+        if (lastw) {  // the row's end
+            if (skip_w) {  // fully padded subblocks along the row
+                amm_cold_ow_skip(cb_out, skip_w);
             }
-#else
-            fence.flushed();  // the posted data has left L1: the slot can be reused
-#endif
-#else
-            noc_async_writes_flushed();  // the data has left L1: the slot can be reused
-#endif
-            cb_pop_front(cb_out, SUB);
+            sbw = 0;
+            ++sbh;
+            sbh_start += SH * NF;
+            sbw_start = sbh_start;
+        } else {
+            ++sbw;
             sbw_start += SW;
         }
-        if (skip_w) {  // fully padded subblocks along the row
-            cb_wait_front(cb_out, skip_w);
-            cb_pop_front(cb_out, skip_w);
-        }
-        sbh_start += SH * NF;
     }
     if (skip_h) {
-        cb_wait_front(cb_out, skip_h);
-        cb_pop_front(cb_out, skip_h);
+        amm_cold_ow_skip(cb_out, skip_h);
     }
 #ifdef AMM_OUT_POSTED
 #ifdef AMM_FENCE_EARLY

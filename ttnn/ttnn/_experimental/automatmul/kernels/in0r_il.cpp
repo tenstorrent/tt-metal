@@ -55,7 +55,9 @@
 #define AMM_IL_RD(src, dst, n) noc_async_read(src, dst, n)
 #endif
 
-void kernel_main() {
+// ICACHE (DESIGN.md 2.51): the receiver loop is its own out-of-line function, apart from the writer (amm_out_r1, also
+// out of line), so the block loop's code is contiguous and not interleaved with once-per-program code.
+__attribute__((noinline)) static void amm_il_recv() {
     const uint32_t in0_mcast_sender_noc_x = get_arg_val<uint32_t>(0);
     const uint32_t in0_mcast_sender_noc_y = get_arg_val<uint32_t>(1);
     constexpr uint32_t in0_block_num_tiles = get_compile_time_arg_val(0);
@@ -97,22 +99,25 @@ void kernel_main() {
         static_assert(in1_stride_h == 1 && in1_block_w >= 1, "AMM_IL_TRB8: K rows are consecutive pages");
         for (uint32_t w = 0; w < active_w; ++w) {
             const uint32_t tid = blk_tile0 + w * AMM_IL_KT;
-            for (uint32_t r = 0; r < 8; ++r) {
-                if ((tid + r) % nbanks == xbank) {
-                    AMM_IL_RD(s1.get_noc_addr(tid + r), l1_base + (w * in1_block_h + r * AMM_IL_TRB8) * in1_aligned,
-                              AMM_IL_TRB8 * in1_tile_bytes);
-                }
+            // the r < 8 with (tid + r) % nbanks == xbank, in increasing order (ICACHE: no test per r)
+            for (uint32_t r = (xbank + nbanks - tid % nbanks) % nbanks; r < 8; r += nbanks) {
+                AMM_IL_RD(s1.get_noc_addr(tid + r), l1_base + (w * in1_block_h + r * AMM_IL_TRB8) * in1_aligned,
+                          AMM_IL_TRB8 * in1_tile_bytes);
             }
         }
 #else
-        uint32_t row = blk_tile0;
+        uint32_t row = blk_tile0, dst_row = l1_base;
         for (uint32_t h = 0; h < in1_block_h; ++h) {
-            // the first column of this row whose tile sits in xbank, then every nbanks-th
+            // the first column of this row whose tile sits in xbank, then every nbanks-th (ICACHE: the L1 address by
+            // increments, l1_base + (h * in1_block_w + w) * in1_aligned as before)
             const uint32_t w0 = (xbank + nbanks - row % nbanks) % nbanks;
+            uint32_t dst = dst_row + w0 * in1_aligned;
             for (uint32_t w = w0; w < active_w; w += nbanks) {
-                AMM_IL_RD(s1.get_noc_addr(row + w), l1_base + (h * in1_block_w + w) * in1_aligned, in1_tile_bytes);
+                AMM_IL_RD(s1.get_noc_addr(row + w), dst, in1_tile_bytes);
+                dst += nbanks * in1_aligned;
             }
             row += in1_stride_h;
+            dst_row += in1_block_w * in1_aligned;
         }
 #endif
     };
@@ -128,19 +133,26 @@ void kernel_main() {
         sender_sem.up(noc, in0_mcast_sender_noc_x, in0_mcast_sender_noc_y, 1);
     };
 #if AMM_IL_ORDER == 0
-    for (uint32_t block = 0; block < num_blocks_inner_dim; ++block) {
-        dfb_in0.reserve_back(in0_block_num_tiles);
-        credit();
-        if (xbank < nbanks) {
-            issue_cross(block);
+    // ICACHE (DESIGN.md 2.51): one loop per role, the same operations in the same order as before; each loop holds only
+    // its own path (the cross-bank core's per-block code fits RISCV NC's 512 B instruction cache).
+    if (xbank >= nbanks) {
+        for (uint32_t block = 0; block < num_blocks_inner_dim; ++block) {
+            dfb_in0.reserve_back(in0_block_num_tiles);
+            credit();
+            receiver_sem.wait(VALID);
+            dfb_in0.push_back(in0_block_num_tiles);
         }
-        receiver_sem.wait(VALID);
-        dfb_in0.push_back(in0_block_num_tiles);
-        if (xbank < nbanks) {
+    } else {
+        for (uint32_t block = 0; block < num_blocks_inner_dim; ++block) {
+            dfb_in0.reserve_back(in0_block_num_tiles);
+            credit();
+            issue_cross(block);
+            receiver_sem.wait(VALID);
+            dfb_in0.push_back(in0_block_num_tiles);
             noc_async_read_barrier();
             *il_done = block + 1;
+            blk_tile0 += in1_next_block;
         }
-        blk_tile0 += in1_next_block;
     }
 #else
     dfb_in0.reserve_back(in0_block_num_tiles);
@@ -213,6 +225,10 @@ void kernel_main() {
     }
 #endif
     noc.async_atomic_barrier();
+}
+
+void kernel_main() {
+    amm_il_recv();
 #ifdef AMM_OUT_R1
     amm_out_r1(2);
 #endif
