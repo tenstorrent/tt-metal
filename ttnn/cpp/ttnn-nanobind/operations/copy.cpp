@@ -28,7 +28,7 @@ void bind_global_typecast(nb::module_& mod) {
         Keyword Args:
             memory_config (Optional[ttnn.MemoryConfig]): Memory configuration for the operation.
             output_tensor (Optional[ttnn.Tensor]): Preallocated tensor to store the output.
-            runtime_rows (bool, optional): for a non-empty, unpadded interleaved ROW_MAJOR device tensor with an interleaved output and without sub_core_grids or a preallocated output, one program serves every row count of the same row width and rank from one row per core up, and a cache hit rewrites its per-core runtime args. Has no effect on other tensors. Defaults to `False`.
+            runtime_rows (bool, optional): for a non-empty, unpadded interleaved device tensor with an interleaved output and without sub_core_grids or a preallocated output, one program serves every shape of the same rank and layout, and a cache hit rewrites its per-core runtime args. A ROW_MAJOR program serves every row count of the same row width from one row per core up, and a TILE program every tile count from one tile per core up. Has no effect on other tensors. Defaults to `False`.
 
         Returns:
             ttnn.Tensor: The tensor with the updated data type. The output tensor will be in the same layout as the input tensor and have the given data type.
