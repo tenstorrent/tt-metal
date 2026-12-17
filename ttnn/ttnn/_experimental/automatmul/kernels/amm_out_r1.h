@@ -24,6 +24,12 @@
 #pragma once
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+// KRN7 zone stamps (device-profiler builds only; the code is absent otherwise): O1_OUT (the writer), O1_LWAIT (the
+// last subblock's wait), O1_LFLUSH (its posted flush), O1_WBAR (the closing write barrier), and amm_ow_fence.h's F_*
+#if defined(PROFILE_KERNEL)
+#include "api/debug/kernel_profiler.hpp"
+#define AMM_OW_ZONES 1
+#endif
 #ifdef AMM_OUT_POSTED
 #include "amm_ow_fence.h"
 #endif
@@ -35,6 +41,9 @@
 #endif
 
 inline void amm_out_r1(uint32_t rt0) {
+#if defined(PROFILE_KERNEL)
+    DeviceZoneScopedN("O1_OUT");
+#endif
     constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
     constexpr uint32_t NF = AMM_OW_NF, SW = AMM_OW_SW, SH = AMM_OW_SH, TB = AMM_OW_TB;
     constexpr uint32_t SUB = SW * SH;
@@ -67,7 +76,16 @@ inline void amm_out_r1(uint32_t rt0) {
                 fence.issue();
             }
 #endif
+#if defined(PROFILE_KERNEL)
+            if (lastw && sbh == nsbh - 1) {
+                DeviceZoneScopedN("O1_LWAIT");
+                cb_wait_front(cb_out, SUB);
+            } else {
+                cb_wait_front(cb_out, SUB);
+            }
+#else
             cb_wait_front(cb_out, SUB);
+#endif
             uint32_t l1 = get_read_ptr(cb_out);
             uint32_t row = sbw_start;
             for (uint32_t h = 0; h < h_; ++h) {
@@ -94,7 +112,16 @@ inline void amm_out_r1(uint32_t rt0) {
                 fence.issue();  // the last subblock's banks, right behind its writes on their VCs (no flush wait)
             }
 #endif
+#if defined(PROFILE_KERNEL)
+            if (lastw && sbh == nsbh - 1) {
+                DeviceZoneScopedN("O1_LFLUSH");
+                fence.flushed();
+            } else {
+                fence.flushed();
+            }
+#else
             fence.flushed();  // the posted data has left L1: the slot can be reused
+#endif
 #else
             noc_async_writes_flushed();  // the data has left L1: the slot can be reused
 #endif
@@ -118,5 +145,12 @@ inline void amm_out_r1(uint32_t rt0) {
     fence.finish(get_write_ptr(cb_out));  // every output page popped: the CB's free space takes the fence reads
 #endif
 #endif
+#if defined(PROFILE_KERNEL)
+    {
+        DeviceZoneScopedN("O1_WBAR");  // its own scope: O1_OUT holds the function's
+        noc_async_write_barrier();
+    }
+#else
     noc_async_write_barrier();
+#endif
 }

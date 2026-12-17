@@ -35,10 +35,22 @@ inline bool out_posted() { return LOCK_SCHEME == LockScheme::PostedFence && debu
 // posted-flush wait (the banks done before the last subblock while it is packed) and barriers once at exit (kernel define
 // AMM_FENCE_EARLY, amm_ow_fence.h issue() / close()). KRN7 (exabox 287787): 1D only. The BANDS / ROWS writer
 // (astream_out.cpp, fused MLP phase B) measured 0.6-1.7 % slower with it (13 / 13 BANDS cells, noise <= 0.23 %) and keeps
-// the flush-first finish(). Debug hook FENCE_EARLY: 1 (default) the 1D writer only; 0 none, the flush-first fence of
-// 22c9168b6ff everywhere (kernels and prices); all: the 1D and BANDS / ROWS writers (092b064748b, the zone probe's arm).
-inline bool fence_early() { return out_posted() && debug::get_or("FENCE_EARLY", "1") != "0"; }
-inline bool fence_early_astream() { return out_posted() && debug::get_or("FENCE_EARLY", "1") == "all"; }
+// the flush-first finish(). KRN7 round 2 (coordinator, 2026-12-17): the 1D writer's fence is a per-program pick by price
+// (cost1d simulate: Terms::fence_early, carried as Automatmul1DProgramConfig::fence_early into the kernel define and
+// the program hash). Debug hook FENCE_EARLY (A / B only): unset the priced pick; 0 flush-first everywhere (=
+// 22c9168b6ff); 1 fence-early in every 1D writer; all: also the BANDS / ROWS writers (092b064748b, the zone probe's arm).
+enum class FenceEarly { Priced, Off, On1D, All };
+inline FenceEarly fence_early_mode() {
+    if (!out_posted()) {
+        return FenceEarly::Off;
+    }
+    const auto v = debug::get("FENCE_EARLY");
+    if (!v) {
+        return FenceEarly::Priced;
+    }
+    return *v == "0" ? FenceEarly::Off : (*v == "all" ? FenceEarly::All : FenceEarly::On1D);
+}
+inline bool fence_early_astream() { return fence_early_mode() == FenceEarly::All; }
 
 // Every DRAM read on NoC1 at most RD1_MAX bytes per command (GLM QB2 hang session, 2026-12-16: the fabric routers'
 // local writes are acked on NoC1, so NoC1 carries acks whatever automatmul does; reads above 1 KiB stay on NoC0).

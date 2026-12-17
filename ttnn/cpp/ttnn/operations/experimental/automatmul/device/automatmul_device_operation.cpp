@@ -216,7 +216,8 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
         for (uint64_t v : {uint64_t(c1->Mt), uint64_t(c1->pcn), uint64_t(c1->ibw), uint64_t(c1->sub_h),
                            uint64_t(c1->sub_w), uint64_t(c1->nslot0), uint64_t(c1->nslot1), uint64_t(c1->in0_amm),
                            uint64_t(c1->corner), uint64_t(c1->place), uint64_t(int64_t(c1->east_anchor)),
-                           uint64_t(c1->geo_gx), uint64_t(c1->geo_gy), uint64_t(c1->w_interleaved)}) {
+                           uint64_t(c1->geo_gx), uint64_t(c1->geo_gy), uint64_t(c1->w_interleaved),
+                           uint64_t(c1->fence_early)}) {
             combine(h, v);
         }
         for (int x : c1->phys_x) {

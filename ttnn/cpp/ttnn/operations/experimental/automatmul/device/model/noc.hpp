@@ -122,6 +122,18 @@ inline double fence_cyc(int nbanks) {
     return double(nbanks) * C_ISS_FLOOR + 2.0 * (L_INJ + L_EJ) + double(L_HOP * FENCE_RT_HOPS) + T_SVC_L1 + T_SVC_DRAM_X +
            2.0;
 }
+// KRN7 (DESIGN.md 2.41 "fence-early, priced"): fence-early's early round (amm_ow_fence.h issue() before the writer's
+// wait for its last subblock / tile: one 64 B read per bank written so far, then the wait for the command buffer to take
+// the last read and the read VC's restore). STAMPED MEASUREMENTS, not derived (like DOOR_LAT_CYC): the round is not
+// C_ISS_FLOOR per read; its fixed part is not yet decomposed into counted pieces (the RISC's NoC register writes behind
+// the writer's posted 2 KB writes in the NIU are the candidate, unmeasured). FE_ROUND_CYC: one round of one read,
+// device-profiler zone F_ISS less the zone's own 38 cycles (O_WBAR / F_FLUSH around non-waiting statements): BANDS
+// l70_wo in place, exabox 288194 / 288345, 152 / 150 -> 114 (QB2 p01t01 die 0, AICLK 1.35 GHz). FE_READ_CYC: each
+// further read in the round: 1D sub84_m32 prep (a two-read early round), exabox 288412, 197 - 38 = 159 -> 45.
+inline constexpr double FE_ROUND_CYC = 114.0, FE_READ_CYC = 45.0;
+inline double fence_early_round_cyc(int nbanks) {
+    return nbanks <= 0 ? 0.0 : FE_ROUND_CYC + double(nbanks - 1) * FE_READ_CYC;
+}
 // astream_out's row prologue per row and K block, cycles: 23 instructions incl. 6 chained loads + mul + mispredicted
 // exit. Measured: MEAS_dm s18.1 (34 per row x block); N1 disassembly. DESIGN §2.18 N1.
 inline constexpr double C_ROW = 34.0;

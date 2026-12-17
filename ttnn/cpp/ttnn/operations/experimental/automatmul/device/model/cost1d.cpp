@@ -2606,20 +2606,31 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double p_act = double(sh * sw) * act_cyc / fk +
                          (cfg.bias ? cost2d::bias_sub_cycles(double(sh * sw)) / fk : 0.0);  // NAT: + the bias pass
     // KRN (DESIGN.md 2.41): a DRAM output goes posted; the writer's closing step is the fence in place of the last
-    // subblock's ack round trip. Fence-early (amm_out_r1.h): the banks written before the last subblock are fenced while
-    // the compute packs it (issue hidden behind that subblock's matmul), so only the last subblock's pages (its
-    // last_h x last_w, <= 8 banks) are read after its writes: noc::fence_cyc over those
+    // subblock's ack round trip. KRN7 (DESIGN.md 2.41 "fence-early, priced"): the writer's fence is priced both ways and
+    // the cheaper is the program's (Terms::fence_early; the debug hook FENCE_EARLY forces one). Flush-first: after the
+    // last subblock's writes, one read per bank the core wrote (min(8, Mt pcn)): noc::fence_cyc. Fence-early
+    // (amm_out_r1.h): the early round (the banks written before the last subblock, fe_nb0) is issued before the writer
+    // waits for the last subblock, on the writer's chain (noc::fence_early_round_cyc, stamped), hidden only by that
+    // wait; after the last subblock's writes only its pages' banks (last_h x last_w, <= 8) are read: noc::fence_cyc
     const int64_t l_h = Mt - ((Mt - 1) / std::max<int64_t>(sh, 1)) * sh;
     const int64_t l_w = pcn - ((pcn - 1) / std::max<int64_t>(sw, 1)) * sw;
-    const double rtt = !dout ? C::RTT_W_L1_CYC
-                             : (out_posted() ? noc::fence_cyc(int(std::min<int64_t>(
-                                                   8, fence_early() ? std::max<int64_t>(1, l_h * l_w) : Mt * pcn)))
-                                             : C::RTT_W_DRAM_CYC);
+    const bool fe_any = dout && out_posted();
+    const int fe_nb0 = int(std::min<int64_t>(8, std::max<int64_t>(0, Mt * pcn - l_h * l_w)));
+    const double fe_round = noc::fence_early_round_cyc(fe_nb0);
+    const double rtt_ff = !dout ? C::RTT_W_L1_CYC
+                                : (out_posted() ? noc::fence_cyc(int(std::min<int64_t>(8, Mt * pcn))) : C::RTT_W_DRAM_CYC);
+    const double rtt_fe = noc::fence_cyc(int(std::min<int64_t>(8, std::max<int64_t>(1, l_h * l_w))));
+    const FenceEarly fe_mode = fence_early_mode();
+    // the arm the sub-prices use before the pick (the il T_of closure): forced, else fence-early (the usual pick)
+    bool fe = fe_any && fe_mode != FenceEarly::Off;
+    auto rtt_of = [&](bool e) { return e ? rtt_fe : rtt_ff; };
     // the kernel span from the last block's compute end: each subblock of the last block is packed at its share of the
     // block (+ the epilogue p_act) and written one at a time (w each); the DRAM doors' paced phase from the first
     // packed subblock; the closing ack one write round trip after the last subblock (rtt + C_WPG per page). Summed
     // along the writer's chain, maxed against the door pace (both bound the same writes)
-    auto span_of = [&](double C_last, double r1v) {
+    // KRN7: fence-early's early round sits on the writer's chain just before its wait for the last subblock
+    auto span_of = [&](double C_last, double r1v, std::optional<bool> fe_arm = std::nullopt) {
+        const bool e = fe_arm.value_or(fe);
         const double last_start = C_last - t_blk - reload;
         const double per_sub = (t_blk + reload) / double(nsub);
         double wr = std::max(r1v, last_start);
@@ -2630,12 +2641,15 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             if (!first) {
                 first = avail;
             }
+            if (e && j == nsub - 1) {
+                wr += fe_round / fk;
+            }
             wr = std::max(wr, avail) + w;
         }
         if (door_cyc != 0.0) {  // the DRAM doors' write service from the first packed subblock on
             wr = std::max(wr, *first + door_cyc / fk);
         }
-        wr = std::max(wr, avail + (rtt + C::C_WPG * double(sh) * double(sw) * osc) / fk);
+        wr = std::max(wr, avail + (rtt_of(e) + C::C_WPG * double(sh) * double(sw) * osc) / fk);
         return std::max({wr, C_last, avail});
     };
 
@@ -3158,19 +3172,29 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // ---- output
     // P8: the writer's tail over the last block's subblocks in closed form (avail_j and wr_j are maxima of lines in j:
     // largest at j = 0 or nsub - 1)
-    auto span_closed = [&](double C_last) {
+    // KRN7: fence-early's early round before the last subblock's write: max(chain to it + round, avail(n - 1)) + w
+    auto span_closed = [&](double C_last, bool e) {
         const double last_start = C_last - t_blk - reload;
         const double ns = double(nsub), per_sub = (t_blk + reload) / ns;
         auto avail = [&](double j) { return last_start + std::max((j + 1.0) * per_sub + p_act, per_sub + (j + 1.0) * p_act); };
         const double a0 = avail(0.0), an = avail(ns - 1.0);
-        double wr = std::max({last_start + ns * w, a0 + ns * w, an + w});
+        const double er = e ? fe_round / fk : 0.0;
+        double wr = std::max({last_start + ns * w + er, a0 + ns * w + er, an + w});
         if (door_cyc != 0.0) {
             wr = std::max(wr, a0 + door_cyc / fk);
         }
-        wr = std::max(wr, an + (rtt + C::C_WPG * double(sh) * double(sw) * osc) / fk);
+        wr = std::max(wr, an + (rtt_of(e) + C::C_WPG * double(sh) * double(sw) * osc) / fk);
         return std::max({wr, C_last, an});
     };
-    const double span = closed ? span_closed(C_last_c) : span_of(C_end.back(), r1);
+    // KRN7: the fence pick. Priced: fence-early unless flush-first prices strictly lower; a tie goes to fence-early
+    // (MODELLING CHOICE on stamps, not a priced term: the 1D zone probe, exabox 288412, measured fence-early's writer
+    // tail (the last subblock's wait to the writer's end) 9-243 cycles shorter in 5 / 5 cells, including the
+    // one-subblock ones where both arms price the same: the read round trip overlaps the last subblock's posted drain)
+    auto span_arm = [&](bool e) { return closed ? span_closed(C_last_c, e) : span_of(C_end.back(), r1, e); };
+    if (fe_any && fe_mode == FenceEarly::Priced) {
+        fe = span_arm(true) <= span_arm(false);
+    }
+    const double span = span_arm(fe);
     const double c_last_v = closed ? C_last_c : C_end.back();
 
     // ---- TDP activity: compute busy cycles + DRAM bytes + NoC-only bytes
@@ -3210,6 +3234,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     tm.out_tail = span - c_last_v;
     tm.cyc = cyc;
     tm.busy = busy;
+    tm.fence_early = fe;
     return {span, tm};
 }
 

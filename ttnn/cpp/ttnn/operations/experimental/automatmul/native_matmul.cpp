@@ -420,6 +420,7 @@ Tensor launch(
         k.in0_amm = c.in0_amm;
         k.corner = c.corner;
         k.w_interleaved = c.w_interleaved;
+        k.fence_early = c.fence_early;
         k.place = c.place == prim::cost1d::Place::Rows
                       ? prim::Placement1D::Rows
                       : (c.place == prim::cost1d::Place::Near ? prim::Placement1D::Near : prim::Placement1D::Blind);
@@ -824,6 +825,7 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
         ci.pcn = c.pcn;
         ci.cores = c.n;
         ci.w_read = c.w_interleaved ? "interleaved" : "strips";
+        ci.fence = c.fence_early ? "early" : "flush";
     }
     return ci;
 }

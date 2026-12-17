@@ -8476,6 +8476,51 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
       C_ISS_FLOOR (32).** A price for fence-early must add one issue round (~110 cycles) per early round unless a
       compute wait covers it. The model has no term for the writer's wait at the last tile, so it cannot tell. BANDS
       and ROWS stay flush-first.
+- **Fence-early, priced (KRN7 round 2, coordinator 2026-12-17: option (b)).** Branch `tcheda/automatmul-krn7`, merged with
+  tcheda/automatmul ce00a59c296.
+  - issue() keeps its trailing wait for the command buffer and its read-VC restore (76f3010df6c's removal reverted: it
+    saved ~15 cycles in the BANDS probe and needed an invariant).
+  - 1D zone stamps (amm_out_r1.h O1_OUT / O1_LWAIT / O1_LFLUSH / O1_WBAR, profiler builds only), exabox 288412 (QB2
+    p01t01 die 0, 76f3010df6c's tree with the stamped kernels via AMM_KERNEL_DIR; fe = default, ff = FENCE_EARLY=0; 5
+    calls x 2 tags per arm). Medians over cores and calls, cycles (zone cost 38-44 each):
+    | cell | subblocks / early banks | O1_LWAIT fe / ff | early F_ISS | writer tail fe / ff | span fe / ff |
+    |---|---|---|---|---|---|
+    | sub84_m32 in place | 1 / 0 | 4770 / 4952 | (empty) | 1277 / 1323 | 23196 / 23307 |
+    | sub84_m32 prep | 3 / 2 | 162 / 402 | 197 | 862 / 1105 | 20616 / 20896 |
+    | sub86o_m32 prep | 1 / 0 | 1071 / 1125 | (empty) | 1230 / 1239 | 16630 / 16638 |
+    | tra_m32 prep | 1 / 0 | 4380 / 4446 | (empty) | 980 / 1095 | 17412 / 17626 |
+    | wl1_m32 in place | 1 / 0 | 1577 / 1633 | (empty) | 1199 / 1232 | 13018 / 13106 |
+    (writer tail: the last subblock's wait ends to the writer's end.) The 1D writer waits for the compute at its last
+    subblock in every cell (162-4952 cycles), so an early round there is hidden; fence-early's tail is 9-243 cycles
+    shorter in 5 / 5 cells, wl1_m32 included: its sustained +0.24 % (287787, 288194, 288345) is **not** in the writer's
+    tail (unexplained; the isolation 288291 showed inert kernel-source changes moving cells by up to 0.8 %, so code
+    layout in the in0 kernel that inlines amm_out_r1 is the candidate, unmeasured).
+  - Price (cost1d simulate, both arms every candidate): flush-first's tail as before (fence_cyc over min(8, Mt pcn)
+    banks); fence-early's early round (the banks of the subblocks before the last, fe_nb0) is put on the writer's chain
+    right before its wait for the last subblock (span_of / span_closed: wr + round, then max with that subblock's
+    availability), and its tail reads only the last subblock's banks. The round: noc::fence_early_round_cyc(nb) =
+    FE_ROUND_CYC + (nb - 1) FE_READ_CYC, **stamped measurements, not derived** (like DOOR_LAT_CYC): FE_ROUND_CYC 114
+    (BANDS l70_wo, one read, 288194 / 288345: F_ISS 152 / 150 less the zone's 38), FE_READ_CYC 45 (sub84_m32 prep's
+    two-read round, 288412: 197 - 38 = 159). Not yet decomposed into counted parts: the candidate is the RISC's NoC
+    register writes waiting behind the writer's posted 2 KB writes in the NIU (unmeasured).
+  - The pick: fence-early unless flush-first prices strictly lower. A tie (one subblock per core, the early round empty,
+    both arms read the same banks) goes to fence-early: a MODELLING CHOICE on the stamps above (fence-early's tail
+    shorter in 5 / 5 cells), not a priced term; the tail's overlap of the reads with the last subblock's posted drain
+    is not priced yet. The pick is the plan's (cost1d::Terms::fence_early -> Cfg::fence_early ->
+    Automatmul1DProgramConfig::fence_early, in native_launch_hash, -> the AMM_FENCE_EARLY define; CallInfo "fence":
+    "early" | "flush"). Debug hook FENCE_EARLY (A / B only): unset the pick; 0 flush-first; 1 fence-early in every 1D
+    writer; all: also BANDS / ROWS.
+  - BANDS / ROWS / fused MLP phase B: fence-early not offered. Their writer never waits at its last tile (O_LWAIT =
+    the zone cost, 288194 / 288345), so the early round is always exposed (FE_ROUND_CYC + per read), and after the last
+    write a read issued behind the posted write costs as much as flush-first's flush plus reads (190 vs 53 + 145): no
+    term makes it cheaper.
+  - Offline (830 runs, against ce00a59c296; pharn / krn_audit from this tree): 0 pick changes; 19 prices change, all 1D,
+    all lower (0.9967-0.9999): the 15 of 7b1c53bb665 plus trb_n2k_m32 in place (BLK-1b's pick, pcn 3, 3 -> 1 banks:
+    38.743 -> 38.696 glx, 38.569 -> 38.562 / 38.522 qb2). Picks: every DRAM-output 1D run takes fence-early (75 / 75;
+    the 10 flush ones are t5120_m128's L1 output: no fence). FENCE_EARLY=0 prices = ce00a59c296's on all 830; the
+    priced pick = FENCE_EARLY=1 on all 830 (the 1D writer always waits at its last subblock in the model, as on
+    device). Audit: 858 release programs clean (doors, 0 lock exposures, fence check); coverage 268 clean + the 12 GCL
+    refusals. Planning: median 5.4 ms, p99 55 ms, max 82 ms (q27_qkvg_p128 prep).
 - **Full device suite on the merged tree 22c9168b6ff (KRN, 2026-12-16; in progress).** `krn/jobb/krn_suite.sh` through
   ibw17.sbatch (IBW_TREE = IBW_TREE_K = /data/tcheda/dbkx/22c9168b6ff/krn_tree.tar; 22c9 is code-identical to a6cf497e8d2,
   the diff is DESIGN only). Order: reset first, health and tree check, then `test_automatmul_io.py -k batched -rA` with

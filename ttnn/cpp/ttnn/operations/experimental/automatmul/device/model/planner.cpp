@@ -183,6 +183,7 @@ std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::o
             q.blocks = 1;
             q.P = 0;
             q.cfg1d = r->cfg;
+            q.cfg1d->fence_early = r->terms.fence_early;  // KRN7: the fence pick (DESIGN.md 2.41)
             p = q;
         }
         it = plans1d_.emplace(key, p).first;

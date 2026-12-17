@@ -114,6 +114,9 @@ struct Cfg {
     uint32_t l1b = 0;   // NAT-4: an L1 weight's banks (0: DRAM)
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: an L1-sharded weight's shard in tiles (0: interleaved)
     bool subdev = false;  // NAT-4: planned on a sub-device's rectangle (WeightLayout::subdev)
+    // KRN7: the plan's fence pick (an output of pricing, Terms::fence_early, set by the planner on the chosen cfg; never
+    // an input of the price)
+    bool fence_early = false;
 };
 
 struct Terms {
@@ -121,6 +124,7 @@ struct Terms {
     double exp_in0 = 0, exp_in1 = 0, out_w = 0, out_tail = 0, cyc = 0, busy = 0;
     std::optional<dispatch::Terms> disp;  // TRC: the dispatch terms (disp in the price as a floor)
     uint32_t cores = 0, nb = 0;
+    bool fence_early = false;  // KRN7: the DRAM output's fence priced cheaper early (DESIGN.md 2.41)
 };
 
 struct Io {

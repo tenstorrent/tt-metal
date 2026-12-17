@@ -128,14 +128,17 @@ struct Automatmul1DProgramConfig {
     // N14: an in-place DRAM-interleaved weight read tile by tile through its tensor accessor (tt-metal's read), output
     // in natural column order (no strip permutation); else the strip reads
     bool w_interleaved = false;
+    // KRN7 (DESIGN.md 2.41): a DRAM output's fence: early (AMM_FENCE_EARLY: the banks written before the last subblock
+    // fenced before its wait, no flush wait, one read barrier at exit) or flush-first; the planner's pick by price
+    bool fence_early = false;
 
     static constexpr auto attribute_names = std::forward_as_tuple(
         "Mt", "pcn", "ibw", "sub_h", "sub_w", "nslot0", "nslot1", "in0_amm", "corner", "place", "east_anchor",
-        "geo_gx", "geo_gy", "phys_x", "w_interleaved");
+        "geo_gx", "geo_gy", "phys_x", "w_interleaved", "fence_early");
     auto attribute_values() const {
         return std::forward_as_tuple(
             Mt, pcn, ibw, sub_h, sub_w, nslot0, nslot1, in0_amm, corner, place, east_anchor, geo_gx, geo_gy, phys_x,
-            w_interleaved);
+            w_interleaved, fence_early);
     }
 };
 

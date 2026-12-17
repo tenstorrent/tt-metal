@@ -80,12 +80,10 @@ struct AmmOwFence {
 #ifdef AMM_FENCE_EARLY
     // fence-early: one 64 B read per bank written since the last issue(), at land[b], no flush wait, no barrier. One
     // command-buffer poll per read (set_state + with_state poll twice): the read's static VC, then
-    // ncrisc_noc_fast_read (dedicated NoC: no NOC_CTRL write of its own, MID 0 for a DRAM bank, the issued count).
-    // KRN7: no wait for the buffer to take the last read and no VC restore here (the BANDS zone probe, exabox 288194:
-    // that trailing poll made one issue() of 1 read cost as much as finish()'s 2 reads); close() restores the VC
-    // after its barrier, as finish() does. So between the first issue() and close() this RISC issues no other read
-    // on its read command buffer (it would take the fence's VC): every caller writes only in between (amm_out_r1.h,
-    // astream_out.cpp: the writer's last phase).
+    // ncrisc_noc_fast_read (dedicated NoC: no NOC_CTRL write of its own, MID 0 for a DRAM bank, the issued count), and
+    // the read VC back once the buffer has taken the last read, so no other read of this RISC ever takes the fence's
+    // VC (KRN7: dropping that trailing wait saved ~15 cycles in the BANDS zone probe, exabox 288345, and is not worth
+    // the invariant it needs: kept)
     FORCE_INLINE void issue() {
         AMM_OWZ("F_ISS");
         if (mask == 0) {
@@ -100,6 +98,11 @@ struct AmmOwFence {
                 ncrisc_noc_fast_read(noc_index, read_cmd_buf, last[b], land[b], 64);
             }
         }
+        // the firmware's read VC back on this RISC's read command buffer (noc_init: static VC 1), once the buffer has
+        // taken the last read
+        while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
+        NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CTRL,
+                              NOC_CMD_CPY | NOC_CMD_RD | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(1));
         mask = 0;
     }
     // the exit: the banks still unfenced, then the one read barrier (every fence read's response is in: every write
@@ -110,10 +113,6 @@ struct AmmOwFence {
             AMM_OWZ("F_RBAR");
             noc_async_read_barrier();
         }
-        // the firmware's read VC back on this RISC's read command buffer (noc_init: static VC 1): every read has
-        // returned, so the buffer is idle (finish()'s order)
-        NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CTRL,
-                              NOC_CMD_CPY | NOC_CMD_RD | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(1));
         {
             AMM_OWZ("F_FLUSH");
             noc_async_posted_writes_flushed();

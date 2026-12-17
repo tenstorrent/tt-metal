@@ -519,9 +519,10 @@ void bind_automatmul(nb::module_& mod) {
             [](prim::Automatmul1DProgramConfig* self, uint32_t Mt, uint32_t pcn, uint32_t ibw, uint32_t sub_h,
                uint32_t sub_w, uint32_t nslot0, uint32_t nslot1, const std::string& in0, bool corner,
                const std::string& place, int east_anchor, uint32_t geo_gx, uint32_t geo_gy,
-               const std::vector<int>& phys_x, bool w_interleaved) {
+               const std::vector<int>& phys_x, bool w_interleaved, bool fence_early) {
                 new (self) prim::Automatmul1DProgramConfig{};
                 self->w_interleaved = w_interleaved;
+                self->fence_early = fence_early;
                 self->Mt = Mt;
                 self->pcn = pcn;
                 self->ibw = ibw;
@@ -541,7 +542,7 @@ void bind_automatmul(nb::module_& mod) {
             nb::arg("Mt"), nb::arg("pcn"), nb::arg("ibw"), nb::arg("sub_h"), nb::arg("sub_w"), nb::arg("nslot0"),
             nb::arg("nslot1"), nb::arg("in0") = "tt", nb::arg("corner") = true, nb::arg("place") = "blind",
             nb::arg("east_anchor") = 6, nb::arg("geo_gx") = 11, nb::arg("geo_gy") = 10,
-            nb::arg("phys_x") = std::vector<int>{}, nb::arg("w_interleaved") = false);
+            nb::arg("phys_x") = std::vector<int>{}, nb::arg("w_interleaved") = false, nb::arg("fence_early") = false);
 
     mod.def(
         "automatmul_1d",
@@ -942,6 +943,7 @@ void bind_automatmul(nb::module_& mod) {
             put("in0", ci->in0);
             put("place", ci->place);
             put("w_read", ci->w_read);
+            put("fence", ci->fence);
             put("act_groups", ci->act_groups);
             if (ci->sub) {
                 d["sub"] = nb::make_tuple(ci->sub->first, ci->sub->second);

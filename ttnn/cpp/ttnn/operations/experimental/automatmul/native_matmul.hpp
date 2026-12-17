@@ -127,6 +127,7 @@ struct CallInfo {
     std::optional<uint32_t> P, cs, ks, tile_h, wslot, m_r, kb, NB, chunks, pcn, ibw, cores, s_force;
     std::optional<bool> spill, half32, corner, swap, compact;
     std::optional<std::string> in0, place, w_read, act_groups;
+    std::optional<std::string> fence;  // KRN7: 1D DRAM output's fence, "early" | "flush" (the planner's pick)
     std::optional<std::pair<uint32_t, uint32_t>> sub;
     std::vector<std::string> io;  // the conversions matmul_io ran around the call (empty: all native)
 };
