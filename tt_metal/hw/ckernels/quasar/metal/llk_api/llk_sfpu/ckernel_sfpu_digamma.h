@@ -104,7 +104,7 @@ inline void calculate_digamma() {
         sfpi::vFloat q = numer * y;
         sfpi::vFloat result = q * (1.0f - denom * y) + q;
 
-        // Large x (issue #45520): digamma(x) = ln(x) - 1/(2x) - 1/(12x^2) + 1/(120x^4) - ..., truncation 2e-13 at
+        // Large x: digamma(x) = ln(x) - 1/(2x) - 1/(12x^2) + 1/(120x^4) - ..., truncation 2e-13 at
         // 51.005, with an fp32 log.
         v_if(x >= DIGAMMA_ASYMPTOTIC_LO) {
             sfpi::vFloat log_x = digamma_log_fp32(x);
@@ -150,7 +150,7 @@ inline void calculate_digamma() {
         sfpi::vFloat q = numer * y;
         sfpi::vFloat result = q * (1.0f - denom * y) + q;
 
-        // Large x (issue #45520): digamma(x) = ln(x - 1/2) + 1/(24x^2) - ..., 4e-6 at x = 102, far below half a bf16
+        // Large x: digamma(x) = ln(x - 1/2) + 1/(24x^2) - ..., 4e-6 at x = 102, far below half a bf16
         // ulp of ln(x) >= 4.6.
         v_if(x > 102.0f) {
             sfpi::vFloat xs = x - 0.5f;
