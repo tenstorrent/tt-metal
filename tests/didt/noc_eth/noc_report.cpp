@@ -274,7 +274,7 @@ std::string wedged_line(
     uint32_t wave,
     uint32_t batch,
     int64_t passes,
-    int64_t burst,
+    std::string_view round,
     std::string_view what) {
     return fmt::format(
         "NOC FAILURE SUMMARY: wedged chips: {} noc {} {}{} (pass {}{}): {}",
@@ -283,14 +283,14 @@ std::string wedged_line(
         plan.num_waves > 1 ? fmt::format("wave {}/{} ", wave + 1, plan.num_waves) : "",
         plan.batch_str(nocs.front(), batch),
         passes,
-        burst > 0 ? fmt::format(", burst {}", burst) : "",
+        round.empty() ? std::string() : fmt::format(", {}", round),
         what);
 }
 
 std::vector<bool> Report::output_failures(
     const std::vector<std::vector<uint32_t>>& outputs,
     int64_t passes,
-    const std::map<PairKey, std::set<int64_t>>* bursts) {
+    const std::map<PairKey, std::set<int64_t>>* rounds) {
     std::vector<bool> bad;
     uint32_t logged = 0;
     Pairs pairs;  // (device, NOC) -> failing (source, destination) pairs, unused channels left out
@@ -314,16 +314,15 @@ std::vector<bool> Report::output_failures(
                     pairs[{device, noc}].emplace_back(s.name, t.dest->label + t.dest->via);
                     const PairKey key{device, i, noc, k};
                     run_failures_[key] |= record_types(record);
-                    std::string at_burst;  // the bursts the pair failed at, for a case that runs more than one
-                    if (bursts != nullptr && bursts->contains(key)) {
-                        const std::set<int64_t>& failed_at = bursts->at(key);
-                        run_bursts_[key].insert(failed_at.begin(), failed_at.end());
-                        at_burst = fmt::format(
-                            " at burst{} {}", failed_at.size() > 1 ? "s" : "", fmt::join(failed_at, " and "));
+                    std::string at_round;  // the rounds the pair failed in, for a case that runs more than one
+                    if (rounds != nullptr && rounds->contains(key)) {
+                        const std::set<int64_t>& failed_in = rounds->at(key);
+                        run_rounds_[key].insert(failed_in.begin(), failed_in.end());
+                        at_round = rounds_suffix(plan_.p, failed_in);
                     }
                     if (logged < MAX_LOGGED_FAILURES) {
                         logged++;
-                        log_error(tt::LogTest, "{}{}", pair_line(plan_, device, s, t, noc, record), at_burst);
+                        log_error(tt::LogTest, "{}{}", pair_line(plan_, device, s, t, noc, record), at_round);
                     }
                 }
             }
@@ -410,14 +409,15 @@ void Report::log_link_report() const {
         uint32_t k = 0;      // failing pairs
         uint32_t n = 0;      // pairs
         uint32_t types = 0;  // OR of the failing records' transaction types
-        std::set<int64_t> bursts;  // the bursts its failing pairs failed at (cases that run more than one)
+        std::set<int64_t> rounds;  // the rounds its failing pairs failed in (cases that run more than one)
     };
     using Endpoint = std::pair<std::string, std::string>;  // ("dst" or "src", label)
     const int64_t packet = plan_.p.packet_size;
     const auto tail = [&](const Count& c) {
-        // a case that runs several bursts says when its failures came at one burst only
-        const std::string only =
-            plan_.p.bursts.size() > 1 && c.bursts.size() == 1 ? fmt::format(", burst {} only", *c.bursts.begin()) : "";
+        std::string only;  // a case that runs several rounds says when its failures came in one round only
+        if (plan_.p.rounds.size() > 1 && c.rounds.size() == 1) {
+            only = fmt::format(", {} only", round_name(plan_.p, static_cast<size_t>(*c.rounds.begin())));
+        }
         return fmt::format(
             "{}/{} pairs fail; types {:#06x}: {}{}",
             c.k,
@@ -446,8 +446,8 @@ void Report::log_link_report() const {
                         if (failure != run_failures_.end()) {
                             c.k++;
                             c.types |= failure->second;
-                            if (const auto b = run_bursts_.find(failure->first); b != run_bursts_.end()) {
-                                c.bursts.insert(b->second.begin(), b->second.end());
+                            if (const auto b = run_rounds_.find(failure->first); b != run_rounds_.end()) {
+                                c.rounds.insert(b->second.begin(), b->second.end());
                             }
                         }
                     };

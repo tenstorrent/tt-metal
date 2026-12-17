@@ -55,6 +55,14 @@ std::string_view case_name(Case test_case);
 
 // The NOC_TEST_* settings the case reads, named, defaulted, parsed (Python's int(text, 0)) and checked as
 // test_noc_integrity.py does
+// A round of a pass: the burst (how many times a slice is written before its barrier), and whether a multicast round
+// sends back to back (NOC_MCAST_SYNC_BACK_TO_BACK: several in flight, one barrier per chain)
+struct Round {
+    int64_t burst = 1;
+    bool back_to_back = false;
+    bool operator==(const Round&) const = default;
+};
+
 struct Settings {
     Case test_case = Case::UNICAST;
     // from_eth_multicast: the NOC_MCAST_SYNC_* its multicasts send around their data (NOC_TEST_MCAST_FLAGS, _ATOMICS)
@@ -63,8 +71,9 @@ struct Settings {
     int64_t slice_size = 4096;
     int64_t timeout_ms = 2000;
     int64_t packet_size = 2048;
-    // Each pass runs every launch at each burst in turn: how many times a slice is written before its barrier
-    std::vector<int64_t> bursts = {1, 8};
+    // Each pass runs every launch in each round in turn: from_eth_unicast at burst 1, then at burst 8;
+    // from_eth_multicast one at a time, then back to back
+    std::vector<Round> rounds = {{1, false}, {8, false}};
     int64_t vc = 2;
     int64_t tensix_rows = 0;
     int64_t dram_all_nius = 0;
@@ -83,6 +92,13 @@ struct Settings {
 
 // Throws on a value Python's int() rejects and on a failed check, with the Python test's message
 Settings read_settings(Case test_case);
+// Round r of a pass: "burst <n>", or "one at a time" and "back to back" in a case with a back-to-back round
+std::string round_name(const Settings& p, size_t r);
+// A pass's rounds for the plan line: "burst 1 and 8", or "burst 1, one at a time, then again back to back (...)"
+std::string rounds_str(const Settings& p);
+// What a failure line adds about the rounds (indices into p.rounds) its pair failed in: " at burst 8", " at bursts 1
+// and 8", or " back to back only", " one at a time only", " in both rounds"
+std::string rounds_suffix(const Settings& p, const std::set<int64_t>& rounds);
 
 // NOC_TEST_WAIT_S as Python's float() reads it, or none when unset or empty
 std::optional<double> read_wait_s();

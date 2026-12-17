@@ -3,12 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // NOC data integrity from Ethernet sources: the C++ twin of tests/didt/test_noc_integrity.py for the cases
-// from_eth_unicast (every transaction type at burst 1, then at burst 8) and from_eth_multicast, run by the didt runner
-// as gtest steps. Same device kernel (tests/tt_metal/tt_metal/deployment/kernels/noc_integrity_kernel.cpp), same
-// NOC_TEST_* settings and the same log lines as the Python test, whose docstring describes the screen. Two deliberate
-// differences: when chips do not finish a launch, every one of them is named before the process exits (the Python test
-// names the first such chip); and from_eth_unicast runs two bursts, so its failure, timeout and wedged-chip lines name
-// the burst, and its link report adds "burst N only" when every failing pair failed at one burst.
+// from_eth_unicast (every transaction type at burst 1, then at burst 8) and from_eth_multicast (one at a time, then
+// back to back), run by the didt runner as gtest steps. Same device kernel
+// (tests/tt_metal/tt_metal/deployment/kernels/noc_integrity_kernel.cpp), same NOC_TEST_* settings and the same log
+// lines as the Python test, whose docstring describes the screen: both cases run two rounds, so their failure, timeout
+// and wedged-chip lines name the round, and their link reports add "burst N only" or "back to back only" when every
+// failing pair failed in one. One deliberate difference: when chips do not finish a launch, every one of them is named
+// before the process exits (the Python test names the first such chip).
 
 #include <gtest/gtest.h>
 #include <tt-logger/tt-logger.hpp>
