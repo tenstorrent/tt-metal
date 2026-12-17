@@ -51,6 +51,7 @@
 #include "device/model/plan_json.hpp"
 #include "die_contour.hpp"
 #include "device/l1s/l1s_geometry.hpp"
+#include "die_contour.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 
@@ -68,9 +69,10 @@ struct Entry {
 // (M, th, tile width, in L1, out L1, in sharded, out sharded, activation, output dtype, plan, the preallocated output's
 // shape / dtype / tile ("" when allocated by the call): FIX-5; input dtype (NAT); a fused bias and its dtype (NAT);
 // the L1-sharded output's geometry (ISR-5))
-// (+ NAT-4: transpose_a; + CLK: the pinned clock in GHz, 0 when none, and whether every die is pinned)
+// (+ NAT-4: transpose_a; + CLK: the pinned clock in GHz, 0 when none, and whether every die is pinned; + CAL: the
+// device's contour id, clk::Model::cid)
 using Key = std::tuple<uint32_t, uint32_t, uint32_t, bool, bool, bool, bool, std::string, uint8_t, std::string, std::string,
-                       uint8_t, bool, uint8_t, std::string, bool, bool, double, bool>;  // (FAB: the fabric bit; CLK: the pin)
+                       uint8_t, bool, uint8_t, std::string, bool, bool, double, bool, uint64_t>;  // (FAB: the fabric bit; CLK: the pin)
 struct Last {
     std::shared_ptr<const Entry> e;
     uint32_t M = 0, th = 32;
@@ -568,6 +570,9 @@ Tensor matmul(
     bool tra) {
     const auto& shape = a.logical_shape();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
+    // CAL (DESIGN §2.57): every price of this call under the weight's device's clock model (its contour and pin only)
+    const auto mdl = layout->clock ? layout->clock->get() : model_of(a.device());
+    const prim::clk::ModelScope clk_scope(mdl);
     if (shape.rank() < 2) {
         refuse("input must be [..., M, K]");
     }
@@ -680,7 +685,7 @@ Tensor matmul(
     const auto pin = prim::clk::pin();
     const Key key{Mp, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), uint8_t(odt),
                   force.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig, tra, fab,
-                  pin ? pin->f : 0.0, pin ? pin->all : true};
+                  pin ? pin->f : 0.0, pin ? pin->all : true, prim::clk::model().cid};
     auto plan_timed = [&]() {
         const auto t0 = std::chrono::steady_clock::now();
         auto en = std::make_shared<const Entry>(
@@ -814,6 +819,8 @@ Tensor mlp(
         const bool in_l1 = a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
         const bool out_l1 = omc.buffer_type() == tt::tt_metal::BufferType::L1;
         const prim::FabricScope fab_scope(fabric_enabled(a.device()));  // FAB: mlp_price under the fabric bit
+        // CAL (DESIGN §2.57): mlp_price under the weights' device's clock model
+        const prim::clk::ModelScope clk_scope(layout_gu->clock ? layout_gu->clock->get() : model_of(a.device()));
         // the CB room the caller leaves (_cb_room(a, dn, M, th, omc, None): an L1 output about to be allocated)
         uint32_t out_pb = 0;
         if (out_l1) {
@@ -1038,6 +1045,8 @@ std::string contour_fp() {
 
 nlohmann::json plan_identity(tt::tt_metal::distributed::MeshDevice* device) {
     new_device(device);  // (the die's contour installed: the identity reads the contour in use)
+    // CAL (DESIGN §2.57): the contour in use is the device's own model's
+    const prim::clk::ModelScope clk_scope(model_of(device));
     nlohmann::json env = nlohmann::json::object();
     // the AMM_* switches (paths that do not change a plan are left out: kernel / cache directories, the contour file,
     // whose contents the contour fingerprint covers, and the fallback switch)
@@ -1222,6 +1231,8 @@ std::pair<PlanInfo, std::vector<PlanInfo>> plan_info(
     cost::CostEpi epi;
     epi.act = prim::hw::act_key(activation);  // as given (the weight's act; no implementation bits added)
     epi.odt = fp32_out ? prim::Dt::FP32 : prim::Dt::BF16;
+    // CAL (DESIGN §2.57): the weight's device's clock model (the default model for a weight without a device)
+    const prim::clk::ModelScope clk_scope(w.clock ? w.clock->get() : nullptr);
     cost::Planner pl(w, epi, cb_room);
     const auto [pick, cands] = pl.plan(M, th, force_of(force), in_l1, out_l1);
     auto info = [](const cost::PlanC& p) {
