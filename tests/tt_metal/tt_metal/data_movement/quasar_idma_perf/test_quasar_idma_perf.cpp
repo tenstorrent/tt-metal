@@ -326,7 +326,8 @@ bool run_points(
 std::vector<PointConfig> sweep_points(
     uint32_t num_threads, const std::vector<uint32_t>& tile_sizes, uint32_t max_bytes_per_thread, bool use_noc) {
     std::vector<PointConfig> points;
-    for (uint32_t tile_size : tile_sizes) {
+    points.reserve(tile_sizes.size());
+for (uint32_t tile_size : tile_sizes) {
         points.push_back(
             {.num_threads = num_threads,
              .tile_size = tile_size,
