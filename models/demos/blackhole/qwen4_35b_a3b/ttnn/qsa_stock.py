@@ -725,10 +725,8 @@ class QsaChipStock:
                 )
             if self.tail_fuse or self.one_index:
                 raise ValueError("the paged index writer (tile_ids) is not wired to TAILFUSE / ONE_INDEX")
-            if self.nl >= TILE:
-                raise ValueError(
-                    f"the paged index scorer pads {self.nl} lane rows to {TILE}: needs fewer than {TILE} lanes"
-                )
+            if self.nl > TILE:  # nl == TILE (K=7 64-row path: one full lane tile) needs no pad
+                raise ValueError(f"the paged index scorer has {self.nl} lane rows: at most {TILE} lanes (one tile)")
             if (
                 self.row0 != 0
             ):  # the S1 output rows [nl,1,1,W] are padded to [1,1,32,W] with lane l at tile row l (f_s1_sel): only the canonical row0 = 0 chain is wired
@@ -988,6 +986,12 @@ class QsaChipStock:
         self.t["ids"] = self._paged.remap(old)
         ttnn.deallocate(old)
 
+    def _pad_lanes(self, r, val):
+        """[1,1,nl,W] -> a fresh [1,1,32,W] (the callers free it; ``r`` views a shared persistent buffer, so nl == 32 must copy, not alias)."""
+        if self.nl == TILE:
+            return ttnn.clone(r, memory_config=DRAM)
+        return ttnn.pad(r, [(0, 0), (0, 0), (0, TILE - self.nl), (0, 0)], val, memory_config=DRAM)
+
     def _free(self, *names):
         for n in names:
             x = self.t.pop(n, None)
@@ -1123,7 +1127,7 @@ class QsaChipStock:
                         valid=I["valid_rows"],
                     )
                     r = ttnn.reshape(ids, (1, 1, self.nl, s.topk))
-                    T["ids"] = ttnn.pad(r, [(0, 0), (0, 0), (0, TILE - self.nl), (0, 0)], 0, memory_config=DRAM)
+                    T["ids"] = self._pad_lanes(r, 0)
                     T.pop("sel", None)  # the shared score buffer: never freed
                     return
                 T["ids"] = paged_idx.topk(T["sel"], s.topk)
@@ -1437,7 +1441,7 @@ class QsaChipStock:
                     T["sel"] = T.pop("scores")
                     return
                 r = ttnn.reshape(T.pop("scores"), (1, 1, self.nl, self.s1_width))
-                T["sel"] = ttnn.pad(r, [(0, 0), (0, 0), (0, TILE - self.nl), (0, 0)], 0.0, memory_config=DRAM)
+                T["sel"] = self._pad_lanes(r, 0.0)
 
             def f_main_tail():
                 if self.kv_mode == "row":
