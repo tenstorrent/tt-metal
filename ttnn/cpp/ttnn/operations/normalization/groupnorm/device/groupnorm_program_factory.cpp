@@ -57,8 +57,8 @@ std::string upper(std::string s) {
     return s;
 }
 
-// Kernel names. The cache hit names kernels again (compute's eps_bits; interleaved: every kernel's addresses), so these
-// must match what the miss created.
+// Kernel names. An interleaved cache hit names the compute kernels again (their per-node eps_bits), so these must match
+// what the miss created.
 std::string reader_name(uint32_t sw) { return sw != 0 ? "reader_swapped" : "reader"; }
 std::string writer_name(uint32_t role, uint32_t sw) {
     return std::string(role == 0 ? "writer_root" : "writer_member") + (sw != 0 ? "_swapped" : "");
@@ -92,23 +92,9 @@ std::vector<NodeRole> interleaved_node_roles(const planner::Plan& plan) {
     return roles;
 }
 
-// Per-node tensor addresses of an interleaved plan (the cache hit sets them again every call). A tensor binding's
-// address would be a common runtime arg, which dispatch writes once per core rectangle of each kernel group, behind
-// a NoC write barrier each; an interleaved plan's swapped columns make tens of rectangles.
-struct TensorAddrs {
-    uint32_t in, out, gamma, beta;
-};
-TensorAddrs tensor_addrs(const GroupNormInputs& t, const Tensor& output) {
-    return TensorAddrs{
-        .in = static_cast<uint32_t>(t.input.buffer()->address()),
-        .out = static_cast<uint32_t>(output.buffer()->address()),
-        .gamma = t.gamma.has_value() ? static_cast<uint32_t>(t.gamma->buffer()->address()) : 0u,
-        .beta = t.beta.has_value() ? static_cast<uint32_t>(t.beta->buffer()->address()) : 0u};
-}
-
-// An interleaved plan's cache-hit run args with every value 0: each kernel's per-node address args and compute's
-// eps_bits. Memoized by core layout: a hit copies it and writes the values in place, because building the entries by
-// name costs tens of us per call on a 96-core plan.
+// An interleaved plan's cache-hit run args with every value 0: compute's per-node eps_bits. Memoized by core layout: a
+// hit copies it and writes the values in place, because building the entries by name costs tens of us per call on a
+// 96-core plan.
 ProgramRunArgs hit_run_args(const planner::Plan& plan) {
     using Key = std::array<uint32_t, 4>;
     static std::mutex mutex;
@@ -127,13 +113,7 @@ ProgramRunArgs hit_run_args(const planner::Plan& plan) {
         return it->second;
     };
     for (const NodeRole& node : interleaved_node_roles(plan)) {
-        const uint32_t sw = noc_swap(false, node.is_root, node.core);
         const uint32_t role = node.is_root ? 0 : 1;
-        AddRuntimeArgsForNode(
-            run_of(reader_name(sw)).runtime_arg_values,
-            node.core,
-            {{"in_addr", 0u}, {"out_addr", 0u}, {"gamma_addr", 0u}, {"beta_addr", 0u}});
-        AddRuntimeArgsForNode(run_of(writer_name(role, sw)).runtime_arg_values, node.core, {{"out_addr", 0u}});
         AddRuntimeArgsForNode(run_of(compute_name(role)).runtime_arg_values, node.core, {{"eps_bits", 0u}});
     }
     ProgramRunArgs args;
@@ -378,37 +358,21 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
     }
 
     // ---------------- Tensor parameters ----------------
-    // Sharded plans bind the tensors; interleaved plans take addresses as per-node runtime args (TensorAddrs).
-    if (sharded) {
-        spec.tensor_parameters.push_back(TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()});
-        spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()});
-        if (t.gamma.has_value()) {
-            spec.tensor_parameters.push_back(
-                TensorParameter{.unique_id = TensorParamName("gamma"), .spec = t.gamma->tensor_spec()});
-        }
-        if (t.beta.has_value()) {
-            spec.tensor_parameters.push_back(
-                TensorParameter{.unique_id = TensorParamName("beta"), .spec = t.beta->tensor_spec()});
-        }
-        add_tensor_args(run_args, t, output);
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()});
+    if (t.gamma.has_value()) {
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = TensorParamName("gamma"), .spec = t.gamma->tensor_spec()});
     }
-    const TensorAddrs addrs = tensor_addrs(t, output);
-    auto accessor_varargs = [](std::initializer_list<const Buffer*> buffers) {
-        std::vector<uint32_t> words;
-        for (const Buffer* b : buffers) {
-            const auto cta = TensorAccessorArgs(b).get_compile_time_args();
-            words.insert(words.end(), cta.begin(), cta.end());
-        }
-        return words;
-    };
-    const Buffer* gamma_buffer = t.gamma.has_value() ? t.gamma->buffer() : nullptr;
-    const Buffer* beta_buffer = t.beta.has_value() ? t.beta->buffer() : nullptr;
+    if (t.beta.has_value()) {
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = TensorParamName("beta"), .spec = t.beta->tensor_spec()});
+    }
+    add_tensor_args(run_args, t, output);
 
     // ---------------- Kernel arguments ----------------
     const auto in_page_bytes = static_cast<uint32_t>(input.buffer()->page_size());
     const auto out_page_bytes = static_cast<uint32_t>(output.buffer()->page_size());
-    const std::optional<Tensor>& aff_ref = t.gamma.has_value() ? t.gamma : t.beta;
-    const uint32_t aff_page_bytes = aff_ref.has_value() ? static_cast<uint32_t>(aff_ref->buffer()->page_size()) : 0u;
     const uint32_t vc_last = plan.vc_last != 0 ? plan.vc_last : map_period;
 
     KernelSpec::CompileTimeArgs reader_ct = {
@@ -430,7 +394,6 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
         {"in_tile_bytes", in_tile},
         {"aff_elem", fmt.aff_elem},
         {"aff_tile", fmt.aff_tile ? 1u : 0u},
-        {"aff_page_bytes", aff_page_bytes},
         {"hw", plan.HW},
         {"vc_last", vc_last},
         {"in_bfp8", fmt.in_bfp8 ? 1u : 0u},
@@ -617,23 +580,14 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
             bind(k, "output_b", CONSUMER);
             bind(k, "out_seq_b", CONSUMER);
         }
-        if (sharded) {
-            bind_tensor(k, "input", "in");
-            if (t.gamma.has_value()) {
-                bind_tensor(k, "gamma", "gamma");
-            }
-            if (t.beta.has_value()) {
-                bind_tensor(k, "beta", "beta");
-            }
-            bind_tensor(k, "output", "out");
-        } else {
-            k.compiler_options.defines.emplace("GN_ADDR_RTA", "1");
-            for (const char* name : {"in_addr", "out_addr", "gamma_addr", "beta_addr"}) {
-                k.runtime_arg_schema.runtime_arg_names.push_back(name);
-            }
-            k.advanced_options.compile_time_varargs =
-                accessor_varargs({input.buffer(), output.buffer(), gamma_buffer, beta_buffer});
+        bind_tensor(k, "input", "in");
+        if (t.gamma.has_value()) {
+            bind_tensor(k, "gamma", "gamma");
         }
+        if (t.beta.has_value()) {
+            bind_tensor(k, "beta", "beta");
+        }
+        bind_tensor(k, "output", "out");
 
         KernelRunArgs run{.kernel = k.unique_id};
         for (const auto* wk : reader_work[sw]) {
@@ -657,15 +611,6 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
                     {"n_cols", static_cast<uint32_t>(wk->pilot_cores.size())},
                     {"n_staged", static_cast<uint32_t>(wk->staged.size())},
                 });
-            if (!sharded) {
-                AddRuntimeArgsForNode(
-                    run.runtime_arg_values,
-                    wk->core,
-                    {{"in_addr", addrs.in},
-                     {"out_addr", addrs.out},
-                     {"gamma_addr", addrs.gamma},
-                     {"beta_addr", addrs.beta}});
-            }
             // The unit's core columns: the band-first core of each (pilot sources), virtual (x, y) pairs.
             std::vector<uint32_t> pilot(pilot_size, 0u);
             for (size_t i = 0; i < wk->pilot_cores.size(); ++i) {
@@ -736,13 +681,7 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
             if (!sharded) {
                 bind(k, "out_seq_a", CONSUMER);
             }
-            if (sharded) {
-                bind_tensor(k, "output", "out");
-            } else {
-                k.compiler_options.defines.emplace("GN_ADDR_RTA", "1");
-                k.runtime_arg_schema.runtime_arg_names.push_back("out_addr");
-                k.advanced_options.compile_time_varargs = accessor_varargs({output.buffer()});
-            }
+            bind_tensor(k, "output", "out");
             k.semaphore_bindings.push_back(
                 SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName("gather"), .accessor_name = "gather"});
 
@@ -769,9 +708,6 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
                         {"rm_credit_pages", wk->rm_credit_pages},
                         {"n_staged", static_cast<uint32_t>(wk->staged.size())},
                     });
-                if (!sharded) {
-                    AddRuntimeArgsForNode(run.runtime_arg_values, wk->core, {{"out_addr", addrs.out}});
-                }
                 std::vector<uint32_t> staged(staged_size, 0u);
                 for (size_t i = 0; i < wk->staged.size(); ++i) {
                     for (size_t j = 0; j < args::STAGED_ROW_WORDS; ++j) {
@@ -871,8 +807,9 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
             bind(k, "out_seq_b", PRODUCER);
         }
 
-        // eps is left out of the program key: a hit rewrites it. Per node where the addresses are (interleaved), for
-        // the same reason as TensorAddrs.
+        // eps is left out of the program key: a hit rewrites it. An interleaved plan passes it per node: a common
+        // runtime arg is written once per core rectangle of each kernel group, and an interleaved plan's swapped
+        // columns make tens of rectangles.
         if (sharded) {
             k.runtime_arg_schema.common_runtime_arg_names.push_back("eps_bits");
         } else {
@@ -1012,22 +949,13 @@ ProgramRunArgs GroupNormProgramFactory::override_runtime_arguments(
         return run_args;
     }
 
-    const TensorAddrs addrs = tensor_addrs(t, output);
     run_args = hit_run_args(plan);
+    add_tensor_args(run_args, t, output);
     for (auto& run : run_args.kernel_run_args) {
         for (auto& [name, per_node] : run.runtime_arg_values) {
-            TT_FATAL(
-                name == "in_addr" || name == "out_addr" || name == "gamma_addr" || name == "beta_addr" ||
-                    name == "eps_bits",
-                "group_norm: no cache-hit value for runtime argument {}",
-                name);
-            const uint32_t value = name == "in_addr"      ? addrs.in
-                                   : name == "out_addr"   ? addrs.out
-                                   : name == "gamma_addr" ? addrs.gamma
-                                   : name == "beta_addr"  ? addrs.beta
-                                                          : eps_bits;
+            TT_FATAL(name == "eps_bits", "group_norm: no cache-hit value for runtime argument {}", name);
             for (auto& [node, v] : per_node) {
-                v = value;
+                v = eps_bits;
             }
         }
     }
