@@ -377,12 +377,14 @@ class Golden:
         reads: Sequence[Slot] = (Reg.SRC_A,),
         into: Slot = Dest(),
         accumulate: bool = False,
+        mov: bool = False,
         name: Optional[str] = None,
     ) -> Step:
         """Math from the src registers into Dest, computed by `fn`.
 
         `name` labels the step in a trace. With `accumulate` the result adds
-        onto Dest, rounding to Dest precision.
+        onto Dest, rounding to Dest precision. `mov` marks the write as a MOV,
+        which truncates on an architecture whose FPU says so.
         """
 
         # Accumulating reads Dest, so declare it for dry_run.
@@ -393,7 +395,9 @@ class Golden:
         def run(regs: Registers) -> None:
             # Subscript, so accumulating before any write raises.
             current = regs[into] if accumulate else None
-            regs[into] = self.blocks.src_to_dest(fn(regs), cfg.dest_format, current)
+            regs[into] = self.blocks.src_to_dest(
+                fn(regs), cfg.dest_format, current, mov=mov
+            )
 
         if name is None:
             name = f"{self.op_name}+=" if accumulate else self.op_name

@@ -131,7 +131,7 @@ argument fails where it is written:
 
 | Spec | Fields |
 |---|---|
-| `DataCopySpec()` | none |
+| `DataCopySpec` | `data_copy_type`, optional |
 | `EltwiseBinarySpec` | `operation`, `math_fidelity` |
 | `MatmulSpec` | `math_fidelity` |
 | `EltwiseBinaryReuseDestSpec` | `operation`, `math_fidelity`, `reuse_dest_type` |
