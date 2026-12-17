@@ -20,7 +20,12 @@ set(ULFM_PREFIX /opt/openmpi-v5.0.7-ulfm)
 # Check if distributed is enabled and ULFM MPI exists, otherwise use system MPI, or fall back to single host
 if(ENABLE_DISTRIBUTED AND EXISTS ${ULFM_PREFIX}/lib/libmpi.so.40)
     message(STATUS "Using ULFM MPI from ${ULFM_PREFIX}")
-    list(APPEND DISTRIBUTED_SRC multihost/mpi_distributed_context.cpp)
+    list(
+        APPEND
+        DISTRIBUTED_SRC
+        multihost/mpi_distributed_context.cpp
+        multihost/mpi_wait.cpp
+    )
     set(ULFM_LIB ${ULFM_PREFIX}/lib/libmpi.so.40)
     set(USE_MPI TRUE)
 
@@ -57,7 +62,12 @@ elseif(ENABLE_DISTRIBUTED)
         )
         add_library(OpenMPI::MPI ALIAS MPI::MPI_C)
         set(USE_MPI TRUE)
-        list(APPEND DISTRIBUTED_SRC multihost/mpi_distributed_context.cpp)
+        list(
+            APPEND
+            DISTRIBUTED_SRC
+            multihost/mpi_distributed_context.cpp
+            multihost/mpi_wait.cpp
+        )
     else()
         message(
             FATAL_ERROR
@@ -70,8 +80,6 @@ else()
 endif()
 # Also used by MPI builds when the process was not launched as part of an MPI job.
 list(APPEND DISTRIBUTED_SRC multihost/single_host_context.cpp)
-# The timed barrier's protocol: transport-independent, over a context's own point-to-point calls.
-list(APPEND DISTRIBUTED_SRC multihost/timed_barrier.cpp)
 
 # The host-to-host hop is MPI one-sided RMA and there is no version of it without one, so
 # these two follow USE_MPI while the device legs build unconditionally.
