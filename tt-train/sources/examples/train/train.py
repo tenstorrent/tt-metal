@@ -887,6 +887,14 @@ def main() -> None:
             )
         model_cfg.spec.embedding_placement = placement
 
+    if args.sdpa_backward is not None:
+        if not isinstance(model_cfg.spec, LlamaSpec):
+            raise SystemExit("error: --sdpa-backward is only supported for model_type=llama")
+        try:
+            model_cfg.spec.sdpa_backward = ttml.ops.attention.SDPABackward.from_string(args.sdpa_backward)
+        except ValueError as e:
+            raise SystemExit(f"error: {e}")
+
     if args.checkpoint_dir:
         os.makedirs(args.checkpoint_dir, exist_ok=True)
 

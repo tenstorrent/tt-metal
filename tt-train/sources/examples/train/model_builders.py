@@ -52,6 +52,7 @@ class LlamaSpec:
     low_freq_factor: float = 1.0
     original_context_length: int = 0
     embedding_placement: ttml.models.EmbeddingPlacement = ttml.models.EmbeddingPlacement.Replicated
+    sdpa_backward: ttml.ops.attention.SDPABackward = ttml.ops.attention.SDPABackward.Default
 
 
 @dataclass
@@ -179,6 +180,8 @@ def _parse_llama(tc: dict) -> LlamaSpec:
         spec.original_context_length = rope.get("original_context_length", spec.original_context_length)
     if "embedding_placement" in tc:
         spec.embedding_placement = ttml.models.EmbeddingPlacement.from_string(tc["embedding_placement"])
+    if "sdpa_backward" in tc:
+        spec.sdpa_backward = ttml.ops.attention.SDPABackward.from_string(tc["sdpa_backward"])
     return spec
 
 
@@ -211,6 +214,7 @@ def _build_llama(cfg: ModelConfig, tp_strategy: TPStrategy) -> Model:
             ),
             tp_strategy=tp_strategy,
             embedding_placement=spec.embedding_placement,
+            sdpa_backward=spec.sdpa_backward,
         )
     )
 

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Callable, Optional
 
 import ttnn
@@ -43,6 +44,7 @@ class GroupedQueryAttention(AbstractModuleBase):
         tp_strategy: TPStrategy = TPStrategy.NONE,
         out_proj_init: Optional[Callable] = None,
         use_composite_sdpa: bool = False,
+        sdpa_backward: ttml.ops.attention.SDPABackward = ttml.ops.attention.SDPABackward.Default,
     ) -> None:
         super().__init__()
 
@@ -61,9 +63,15 @@ class GroupedQueryAttention(AbstractModuleBase):
         if context_parallel_axis() is not None:
             if use_composite_sdpa:
                 raise ValueError("use_composite_sdpa is not supported under context parallelism")
+            if sdpa_backward != ttml.ops.attention.SDPABackward.Default:
+                raise ValueError("sdpa_backward=Relay is not supported under context parallelism")
             self.sdpa_op = ttml.ops.distributed.ring_attention_sdpa
         elif use_composite_sdpa:
+            if sdpa_backward != ttml.ops.attention.SDPABackward.Default:
+                raise ValueError("sdpa_backward=Relay is not supported with use_composite_sdpa")
             self.sdpa_op = ttml.ops.attention.scaled_dot_product_attention_composite
+        elif sdpa_backward != ttml.ops.attention.SDPABackward.Default:
+            self.sdpa_op = partial(ttml.ops.attention.scaled_dot_product_attention, backward=sdpa_backward)
         else:
             self.sdpa_op = ttml.ops.attention.scaled_dot_product_attention
 
