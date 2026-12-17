@@ -294,13 +294,15 @@ struct NoOp {
 /**
  * @brief The VectorMode that covers exactly the DST rows a reduce writes, for SFPU ops on its result
  *
- * A REDUCE_ROW writes faces 0 and 2 (the tile's left column of faces) and nothing else. The other DST rows still hold
- * an earlier tile's data on silicon: ZEROACC only clears their valid bits, which SFPLOAD ignores. REDUCE_COL and
- * REDUCE_SCALAR write only the first rows of a face, which no VectorMode selects on its own, so they keep RC.
+ * On a 32x32 tile, a REDUCE_ROW writes faces 0 and 2 (the tile's left column of faces) and nothing else. The other DST
+ * rows still hold an earlier tile's data on silicon: ZEROACC only clears their valid bits, which SFPLOAD ignores. On a
+ * 32x16 (narrow) tile, REDUCE_ROW moves DST by 16 rows between face rows, so its result is in faces 0 and 1: pass
+ * narrow_tile = true for VectorMode::R. Other tile shapes are not covered. REDUCE_COL and REDUCE_SCALAR write only the
+ * first rows of a face, which no VectorMode selects on its own, so they keep RC.
  */
-template <ReduceDim reduce_dim>
+template <ReduceDim reduce_dim, bool narrow_tile = false>
 inline constexpr VectorMode reduce_output_vector_mode =
-    reduce_dim == ReduceDim::REDUCE_ROW ? VectorMode::C : VectorMode::RC;
+    reduce_dim != ReduceDim::REDUCE_ROW ? VectorMode::RC : (narrow_tile ? VectorMode::R : VectorMode::C);
 
 // =============================================================================
 // Main Reduce Function
