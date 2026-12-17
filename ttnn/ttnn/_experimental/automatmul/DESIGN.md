@@ -9744,6 +9744,21 @@ natural-weight AG +0.4-2.4 %); audit clean (doors, 0 lock exposures with the EDM
   bytes per bank subtracted; the call key carries it), less the 2D writers' 128 B fence CB: plan_2d's budget, the RS
   stash checks (stash_fits, stash_bytes) take ccl_cb_budget() = min(1400 KB, room - 128 B). Offline (no device: the
   full budget) unchanged. Device recheck: below.
+- **Exabox Galaxy 289179** (bh-glx-110-a09u02, 75 W; the 8 x 4 mesh under FABRIC_1D_RING, every group at once; tree
+  32a1696fff9): the drop-in bench, Qwen3.8-27B TP8 (axis 0, rings of 8) and Llama-70B FF1 / FF2 (axis 1, rings of 4),
+  S 128-4096, rounds a / b each side: **65 points, geomean 0.800, 11 over tt-metal** (release blockers):
+  - x bf16: 0.27-0.97 except q_gdn_out 4096 (split 1000 vs tt_fused 856: 1.169) and q_mlp_gu (bf4_b) 4096 (1.000, a
+    tie); the RS signature (split) 0.49-0.91 against tt's MMRS / split.
+  - x bf8 (QWEN36_AGMM_BF8 on both sides): q_gdn_out 512-4096 1.05-1.54, q_gdn_in / q_attn_qkv 1024-4096 1.00-1.10,
+    l70_ff2 1024 1.06; the rest 0.27-0.99.
+  - Mechanism (stamps and the candidates): tt-metal's gather gains 15-35 % from a bf8 x (its link time halves: tt_split =
+    ttnn.all_gather + linear runs gdn_out 2048 in 333 us at bf8, 441 at bf16), automatmul's does not: the store-and-
+    forward gather moves 2-tile packets whatever the dtype (1088 B tiles: 2176 B of the 4352 B payload) and its time is
+    per packet (the workers' loops, §2.23 X9), so a bf8 x keeps the packet count; gdn_out (N 640 per die, 7/8 of x
+    gathered over a ring of 8) is gather-bound. Fix candidates (not built): 4-tile bf8 packets (a 4-chunk scatter write
+    plus a separate counter increment every CH packets: the fused scatter-with-increment header carries 2 chunks), the
+    multicast gather on gather-bound shapes (§2.23 GCL-1: gdn_out 4096 811 vs 925 us at bf16), or tt-metal's
+    all_gather in the split where its link time binds (needs a price for tt's gather: none from first principles).
 
 ## 3. Rejected or removed: do not retry
 
