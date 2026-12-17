@@ -11139,6 +11139,24 @@ clock pcn 2 ibw 8 is priced 13.75 us (measured 13.78) and pcn 1 ibw 16 13.82 (13
 fill). The pair is a cross-platform near-tie (QB2 d0 measured pcn 1 ibw 16 1.0 % slower, §2.33 NTQ-1); no stamp reaches
 the 0.2 us. Default "1" (the duty form; coordinator, 2026-12-17: the measured clock over the head's accidental pick); "0" for A / B. Open: §4 FIT2-4.
 
+**FIT2 piece 11 (2026-12-17): piece 7's stamped C_BLK_FB / C_REM_SWITCH off by default (debug hook 2D_CBLK=1 prices
+them).** Device ABBA exabox 290810 (QB2 qb2-120-p03t06 d0, tree 0fbc1c2aa6a: piece 7 default vs 2D_CBLK=0, the earlier
+constants; a / b arms, sustained us): dt_dn_bf16_bf16_m1024 in place 115.40 / 113.97 (+1.3 %) and prep 116.61 / 114.29
+(+2.0 %), dt_dn_bf8_bf8_m1024 in place 109.77 / 106.74 (+2.8 %) and prep 108.38 / 106.78 (+1.5 %), dt_dn_bf16_bf4_m1024
+prep +0.9 % (in place -0.6 %), q27_qkvg_p2k prep +1.0 %, ws_p512 prep +0.4 % (in place -1.5 %), trb_m1024 in place
+-0.4 %, ttt8_ff1_p512 and q27_down_p4k prep equal (q27_down in place one outlier arm, spread 100 us). The stamped block
+costs move picks toward wider subblocks / more cores (1 x 3 pcm 4 -> 1 x 4 trpcm 3) that run slower: the 2D block model
+that consumes C_BLK_FB is not right enough for the measured constants to improve the picks, so the earlier constants stay
+the default (no pick slower than the head) and FIT2-2 stays open with this data. With the flip the default is
+bit-identical to 2D_CBLK=0 on the 830 (32 + 36 picks differ from piece 7's default). Against the head (cccb3843987) the
+branch now moves 7 of 332 and 3 of 498 picks: QB2 sub86o_m32 prep on every die (the hotfix, 289930), the Galaxy's
+il_q27_inproj / tra_m32 / wl1 / wl1ws / sub86o prep (290747, piece 10), and Galaxy tra_m128_k4096 prep 2D 1 x 3 pad ->
+1 x 1 (25.62 -> 25.58 priced; FIT2c's per-subblock call; unmeasured, a device ABBA follows).
+- **290810's rows arms hung.** sub86o_m32 prep forced 1D pcn 2 ibw 8 1 x 2 tt rows (AMM_1D_PLACE=rows) on the [2,2]-[9,7]
+  sub-device hung both arms (the 12-min hang guard, a / b, a reset between). No pick on the 830 is a rows layout on a
+  sub-device, but the planner prices rows candidates there (sub86o prep 2/16 rows 12.72 us, within 1 % of the pick).
+  Open: §4 FIT2-5.
+
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
 Branch `tcheda/automatmul-r2d`. Tools: `scratchpad/r2d/` (`h/`: FIT's harness copy with `nat=1`, an in-place weight
@@ -13716,6 +13734,11 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the other way (pcn 1 ibw 16 1.0 % slower, §2.33 NTQ-1), priced 13.75 / 13.55. Next (FIT2): zone stamps of both
   configs on QB2 d0 and the Galaxy (the reader's per-block issue and landing, the compute's in1 waits, the first block's
   fill) to find which 1D cycle term flips with the platform.
+- **FIT2-5 (2026-12-17, §2.48 FIT2 piece 11): a rows layout on a sub-device hangs (290810).** sub86o_m32 prep forced 1D
+  pcn 2 ibw 8 1 x 2 tt rows on the [2,2]-[9,7] sub-device: both arms hung (hang guard). The planner offers Place::Rows
+  for sub-device candidates (layout_impl's rows rows are die rows of the bank endpoints, clamped into the sub-device
+  grid); none is a pick on the 830. Next: exclude rows for sub-device candidates (as the dedicated-sender case does) or
+  find the hang; a device repro with the watcher.
 - **FIT2c-1 (2026-12-17, §2.48): the compute rows no stamp or count reaches yet; one CMO-style probe job closes
   them** (cmo_mm.cpp / cmo_feed.cpp, one core, operands resident, per-thread stamps; no device setting changes):
   (a) C_REM_SWITCH: AMM_REM_W r = 1-3 on a 1 x 4 row loop, kd 1 / 2 / 4 / 8, LoFi and HiFi2; per subblock row the

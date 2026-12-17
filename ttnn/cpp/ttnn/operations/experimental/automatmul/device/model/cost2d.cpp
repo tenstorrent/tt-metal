@@ -132,7 +132,7 @@ constexpr double MC_RX_S = 0.13, C_ISS1_BLK = 270.0, C_ISS1_REQ = 30.0, MC_COL_A
 // Measured: MEAS_cp s4 (137-163 / 320-340 / 385-396). C_BLK_FB_1 / 2 / 4 60 / 130 / 75: the same with AMM_FASTBLK at
 // nb > 2. FIT2 (DESIGN §2.48 piece 7, FIT2c's probe, exabox 289682 QB2 p03t06 d0, the op's own compute zones: the block
 // boundary gap less the in-block gap, HiFi2 ibw 8): 95 / 97 / 79 / 80 at 1 / 2 / 3 / 4 tiles (K, stamped; was MEAS_cp
-// s10's 60 / 130 / 75 with 3 tiles their mean [A]; debug hook 2D_CBLK=0: those, A / B only).
+// s10's 60 / 130 / 75 with 3 tiles their mean [A], still the default: debug hook 2D_CBLK=1 prices these, A / B).
 constexpr double C_BLK_1 = 150.0, C_BLK_2 = 330.0, C_BLK_4 = 390.0, C_BLK_FB_1 = 95.0, C_BLK_FB_2 = 97.0, C_BLK_FB_3 = 79.0;
 constexpr double C_BLK_FB_1_OLD = 60.0, C_BLK_FB_2_OLD = 130.0, C_BLK_FB_4_OLD = 75.0, C_REM_SWITCH_OLD = 60.0;
 // C_NOCW 100 cycles / K block: compute slowdown while NoC writes land in the core's L1 (L1 port shared with unpack /
@@ -140,7 +140,7 @@ constexpr double C_BLK_FB_1_OLD = 60.0, C_BLK_FB_2_OLD = 130.0, C_BLK_FB_4_OLD =
 // with two (in0 and in1: 100); PRV (DESIGN §2.42) retagged it from "measured lumped / COMP".
 // C_REM_SWITCH: the two re-programs around a remainder subblock per subblock row and K block. FIT2 (piece 7): 0, K
 // (stamped, 289682: a 1 x 4 + 1 x 3 row costs 1636 cycles against its subblocks' periods 1037 + 781, no switch cost
-// visible); was 60, an unmeasured prediction [NM] (DESIGN §2.12); 2D_CBLK=0: 60.
+// visible), priced only with 2D_CBLK=1; default 60, an unmeasured prediction [NM] (DESIGN §2.12).
 constexpr double C_BLK_FB_4 = 80.0, C_NOCW = 100.0, C_REM_SWITCH = 0.0;
 constexpr double C_POP = 20.5;  // CMO (_cost2d C_POP): one partials handshake on the unpack thread [M] exabox 267377 / 267397
 // IN0_PFCAP 32 / IN0_PFMIN 48 pages: the amm in0 sender's prefetch split (32 pages before the multicast, the rest after
@@ -252,9 +252,11 @@ double reload_cycles(int64_t tiles, bool dst16) {
 // FASTBLK the 3-tile value stays the mean of the 2- and 4-tile values [A]: CMO's probe puts the FASTBLK block at
 // nsub x period within 0-40 cycles for 2-4 tiles alike, against MEAS_cp s10's 130 / 75; open (§4 FIT2c-1).
 double pack_sub_cycles(int64_t tiles, bool dst16);
-// FIT2 piece 7: debug hook 2D_CBLK (_debug.py): "0" prices FASTBLK's block and the remainder switch at the earlier
-// constants (MEAS_cp s10, the [NM] 60; A / B only); default the measured ones
-bool cblk_measured() { return debug::get_or("2D_CBLK", "") != "0"; }
+// FIT2 piece 7: debug hook 2D_CBLK (_debug.py): "1" prices FASTBLK's block and the remainder switch at FIT2c's stamped
+// constants; default "0", the earlier ones (MEAS_cp s10, the [NM] 60): the stamped ones moved QB2 picks 1-3 % slower on
+// device (exabox 290810, DESIGN §2.48 FIT2 piece 11, §4 FIT2-2), so they stay an A / B arm until the 2D block model
+// that reads them is right
+bool cblk_measured() { return debug::get_or("2D_CBLK", "0") == "1"; }
 double rem_switch() { return cblk_measured() ? C::C_REM_SWITCH : C::C_REM_SWITCH_OLD; }
 // the least FASTBLK block over subblock sizes (the lower bounds' c_blk)
 double cblk_fb_min() { return cblk_measured() ? std::min({C::C_BLK_FB_1, C::C_BLK_FB_2, C::C_BLK_FB_3, C::C_BLK_FB_4}) : C::C_BLK_FB_1_OLD; }
