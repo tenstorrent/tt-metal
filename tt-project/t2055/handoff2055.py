@@ -21,9 +21,9 @@ r = {
         "6.73 s (1.27 s under 8.0 s) and 3 + 2 8.66 s (0.66 s over); single clip 13.66 / 6.48 / 8.34 s. "
         "None of fast 3 + 1, 3 + 2 or 3 + 2 with the colour step and the refine pass's sound holds every written line "
         "against 8 + 3 from the same noise on seeds 42-44: each misses detail and hair against the start picture on all "
-        "seeds, luma in the first frames, loudness, the sound floor and the look; fast 3 + 1 misses the most (detail 14 to "
-        "22 under a bar of 1.0 at frames 0 and 8, invented background lights), 3 + 2 about half of that at frames 0 and 8 "
-        "but adds a last-frame PSNR miss and VBench background_consistency. " + a.cpu_line + " "
+        "seeds, luma in the first frames, loudness, the sound floor and the look; fast 3 + 1 loses the most detail (14 to "
+        "22 under a bar of 1.0 at frames 0 and 8) and invents background lights; 3 + 2 loses about half of that at frames "
+        "0 and 8 but misses last-frame PSNR on all seeds and VBench background_consistency (on both backends). " + a.cpu_line + " "
         "Pass lines were committed at 22:11:14 PST 12-16 (72637aba0cbb, local on fasth3-opt), before any clip. "
         "Nothing landed, nothing changed on serving; the look was a model's read of stills and frame sheets, not a "
         "person's."),

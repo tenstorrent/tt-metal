@@ -180,3 +180,6 @@ Rescore not done when the rest is ready: hand off `waiting` on the rc file, the 
   3 + 2 and on the extra arm misses on both backends (CPU 0.9711 and 0.9714 against a bar of 0.9741). The verdict is
   unchanged: no recipe holds every written line. TABLE.md (271 lines) is final, a copy is in the pairs folder.
 - Left: tp-commit, `tp-commit --check`, the obligation receipt, `handoff2055.py $TTP_RUN_DIR --cpu-line "..."`.
+- 23:40 PST: a read-through of TABLE.md found 10 wording slips (the "misses the most" sentence, a look finding on fast
+  3 + 1 seed 44 not in its cell, one miss without its size, three bare task numbers); all fixed in `mktable2055.sh`,
+  `misses2055.py` and `read/look-j1.md` (copied to the pairs folder as LOOK.md), table rebuilt (274 lines).

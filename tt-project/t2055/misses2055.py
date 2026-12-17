@@ -32,7 +32,7 @@ for spec in a.arms:
             L[i] = c
             L = [x for x in L if not (x.startswith(" ") and "VBench " + dim in x)]
             L += [x for x in C if re.match(r"\s+miss: VBench " + dim, x)]
-        src = "%s, the near VBench lines from %s" % (f.name, fc.name)
+        src = "%s`, the near VBench lines from `%s" % (f.name, fc.name)
     ratio = {}
     for x in L:
         m = re.match(r"\s+miss: (.*?): (.*)$", x)
@@ -77,6 +77,11 @@ for spec in a.arms:
         r = ratio.get(key) or ratio.get(name) or next((v for k, v in ratio.items() if k.startswith(key.split(" fast")[0])), p[-1])
         m = re.match(r".*?srv: (.*)$", p[0])
         if m and len(p) >= 5 and p[1].startswith(arm + ":") and p[2].startswith("diff"):
+            if "x its bar" not in r and re.fullmatch(r"[0-9.]+", p[3][4:].strip()):
+                # the judge file names the seeds only: the size is the seed's difference over the bar
+                df_, bar_ = [float(v) for v in p[2][5:].split()], float(p[3][4:])
+                sz = ["s%s %.2fx its bar" % (q, abs(df_[int(q) - 42]) / bar_) for q in re.findall(r"s(4[234])", r)]
+                r = ", ".join(sz) if sz and bar_ > 0 else r
             print("| %s | %s | %s | %s | %s | %s |" % (name, m.group(1).replace(" ", " / "), p[1].split(": ", 1)[1].replace(" ", " / "),
                                                   p[2][5:].replace(" ", " / "), p[3][4:], r))
         else:

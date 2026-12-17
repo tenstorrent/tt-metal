@@ -21,19 +21,20 @@ seeds 42-44, the same noise per seed in every arm. Pass lines: \`tt-project/t205
 (commit 72637aba0cbb on fasth3-opt), before any clip was rendered. Nothing landed, nothing changed on serving.
 
 **Which recipes hold every written line: none.** Fast 3 + 1 is the only one under 8.0 s (6.73 s a clip, 10 at once) and it
-misses the most; 3 + 2 misses less but is 0.66 s over 8.0 s.
+loses the most detail (about twice 3 + 2's at frames 0 and 8) and invents background lights; 3 + 2 misses about as
+many lines (last-frame PSNR on all seeds and VBench background_consistency among them) and is 0.66 s over 8.0 s.
 
 ## The table
 
 | recipe | s a clip, 10 at once: to end of device work / to finished video | single clip | against 8.0 s (10 at once) | written lines against 8 + 3 | the look (a model's read of stills and frame sheets) |
 |---|---|---|---|---|---|
 | 8 + 3 LCM (web default, the reference) | 14.03 / 14.10 | 13.66 | 6.03 s over | the reference | its own flaws: seed 44 a lamp pops on by the bear in frames 4-8 and the bear is repainted at frame 24; seed 43 two wall lamps that are not in the start picture |
-| fast 3 + 1 Euler (the Fast checkbox, as served) | 6.73 / 6.80 | 6.48 | 1.27 s under | MISSED. Detail and hair against the start picture on all 3 seeds at frames 0, 8, 24 and 120 (detail 14 to 22 below a bar of 1.0 at frames 0 and 8); luma at frames 0 and 8 on all seeds, at frame 24 on seeds 43 and 44; last-frame luma all seeds; loudness +1.5 / +1.8 / +2.6 LU (bar 1); still-quarter flicker seed 44 (5.7x); background ratio seed 44 (1.286, limit 1.250); sound floor seed 43 (+2.0 dB, bar 1.96) and seed 44 (+4.8 dB); last-frame PSNR seed 43 (-0.76 dB, bar 0.5) | MISSED. Invents background lights and objects: clear on seed 42 (frames 24, 120) and seed 44 (a new light string from frame 42); fingers streaky and see-through in fast gestures: clear on seed 43 (frame 72), slight on seed 42 |
+| fast 3 + 1 Euler (the Fast checkbox, as served) | 6.73 / 6.80 | 6.48 | 1.27 s under | MISSED. Detail and hair against the start picture on all 3 seeds at frames 0, 8, 24 and 120 (detail 14 to 22 below a bar of 1.0 at frames 0 and 8); luma at frames 0 and 8 on all seeds, at frame 24 on seeds 43 and 44; last-frame luma all seeds; loudness +1.5 / +1.8 / +2.6 LU (bar 1); still-quarter flicker seed 44 (5.7x); background ratio seed 44 (1.286, limit 1.250); sound floor seed 43 (+2.0 dB, bar 1.96) and seed 44 (+4.8 dB); last-frame PSNR seed 43 (-0.76 dB, bar 0.5) | MISSED. Invents background lights and objects: clear on seed 42 (frames 24, 120) and seed 44 (a new light string from frame 42); fingers streaky and see-through in fast gestures: clear on seed 43 (frame 72), slight on seed 42; hands and sleeves smeared on seed 44 (frame 42, where 8 + 3 is at rest, so not like for like) |
 | 3 + 2 Euler (as the tree runs it: first pass's sound, no colour step; not served) | 8.66 / 8.73 | 8.34 | 0.66 s over | MISSED. Detail and hair on all 3 seeds at frames 0, 8, 24 (hair: seeds 42, 43) and 120, about half of 3 + 1's loss at frames 0 and 8; luma at frames 0 and 8 on all seeds, at frame 24 on seeds 43 and 44; last-frame luma all seeds; last-frame PSNR -1.3 dB on all seeds (bar 0.5); VBench background_consistency 0.9711 (bar 0.9741); loudness seed 43 (+1.6 LU) and seed 44 (+3.4 LU); still-quarter flicker seed 44 (3.6x); sound floor seed 44 (+3.05 dB) | MISSED. Hands and sleeves smeared in fast gestures: clear on seed 44 (frame 42), slight on seeds 42 and 43; background comparable to 8 + 3's |
 | 3 + 2 Euler with the colour step and the refine pass's sound (extra arm; not servable from request keys alone) | not timed | 8.29 | single clip 0.29 s over | MISSED. Detail and hair on all 3 seeds at frames 0, 8, 24, 120; luma at frame 0 all seeds, frame 8 seed 44; head shift in frames 1-8 on seeds 42 and 43 (+1.2 grey levels, bar 1.0); VBench background_consistency 0.9708 (bar 0.9741); background ratio seed 44 (1.256, limit 1.250); loudness all seeds (+1.7 to +2.0 LU); still-quarter flicker seed 44; sound floor seeds 43 (+3.0 dB) and 44 (+7.1 dB). Last-frame PSNR and last-frame luma pass (better than 8 + 3) | MISSED. Background repaint clear on seed 42; hands clear on seed 44 (frame 42), slight on seeds 42 and 43 |
 
 Words of the spoken line understood: 10 of 10 on every seed in every arm, nothing invented (line holds everywhere).
-First-pass numbers against 8 + 3 (PSNR 20.8-23.4 dB, PCC 0.86-0.92, audio cosine about 0) only say the fast clips are
+First-pass numbers against 8 + 3 (PSNR 20.8-23.6 dB, PCC 0.86-0.92, audio cosine about 0) only say the fast clips are
 different clips from the same noise; they count for nothing here.
 $VBNOTE
 The look was read by a model on stills, 2x crops and frame sheets, not by a person watching the clips; the pairs are in
@@ -59,11 +60,11 @@ for l in open(Q + "/read/secs-j1.txt"):
 PYX
 cat <<TXT
 
-Reconcile: forwards x their seconds plus the other stages give the wall to within 0.03 s in every arm (the residues above:
+Reconcile: forwards x their seconds plus the other stages give the wall to within 0.05 s in every arm (the residues above:
 a few hundredths of a second of sampler and call overhead). A small forward costs 0.66-0.67 s, a full forward 1.91-1.92 s;
 the first full forward carries the learned upscale (0.30-0.34 s) and the stage's set-up. So 3 + 2 is 3 + 1 plus one full
 forward (1.91 s), and 8 + 3 is 3 + 2 plus five small forwards (3.3 s) and one full forward (1.9 s).
-Earlier records of 3 + 2 on a single clip, 8.32-8.45 s (tasks #1954, #1962, #1965), agree with 8.34 s here.
+Earlier records of 3 + 2 on a single clip, 8.32-8.45 s (task #1954, task #1962, task #1965), agree with 8.34 s here.
 The host was loaded by other work during both jobs (load 60-140 on 64 threads); the seeds' SD stayed at 0.05-0.10 s.
 
 ## Seconds: 10 at once (job 315)
@@ -145,14 +146,14 @@ So neither fast recipe is a card recipe: both run 3 first-pass steps where the c
 
 ## Speed defaults on, per recipe (serve line 0f426385c2fe, keys as serving sends them)
 
-- On in all three, exact or near-exact: prompt reuse, keyframe reuse, short condition rows, AdaLN tables kept on the
-  device (128 rows), norm weights folded (bf16 rounding), picture decode joined beside the decode, yuv420 export from the
+- On in 8 + 3, fast 3 + 1 and 3 + 2 alike, exact or near-exact: prompt reuse, keyframe reuse, short condition rows, AdaLN tables kept on the
+  device (128 rows), norm weights folded (bf16 rounding), the picture decode's chunks joined on the host while the device decodes the next ones, yuv420 export from the
   device, dynamic length per mesh preset, the audio time factor, decode tile overlap 32 (in the base since task #2054).
 - Only 8 + 3 LCM: the LCM step on the device (latents rounded to bf16 each step).
 - 8 + 3 and fast 3 + 1 return the second pass's sound (their rows are in the tree's table); 3 + 2 Euler has no row, so
   the tree returns the first pass's sound for it. Only fast 3 + 1 gets the colour hold of the second pass (a picture
   setting, not a speed item); 3 + 2 has none. The extra arm switched both on in the job's own process.
-- Off in all three: Sol sparse attention (H3_SOL_ATTN=0), the pruned low-fidelity matmul defaults (not on for this
+- Off in 8 + 3, fast 3 + 1 and 3 + 2 alike: Sol sparse attention (H3_SOL_ATTN=0), the pruned low-fidelity matmul defaults (not on for this
   file), the step cache. The text-only prompt default would list fast 3 + 1, but the request's PROMPT_KEYFRAMES=1
   overrides it.
 
