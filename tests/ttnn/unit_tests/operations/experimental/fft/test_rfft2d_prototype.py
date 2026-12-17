@@ -304,8 +304,12 @@ def test_rfft2d_perf_cryoem_batched(device, B, N1, N2):
     print(f"  torch batched rfft2 (CPU, threaded)       {torch_batched_ms:9.2f} ms  ({torch_batched_ms/B:6.2f} ms/frame)")
     print(f"  torch serial rfft2 (CPU, frame-by-frame)  {torch_serial_ms:9.2f} ms  ({torch_serial_ms/B:6.2f} ms/frame)")
     print(f"  ttnn rfft2d_proto (batched)               {ttnn_ms:9.2f} ms  ({ttnn_ms/B:6.2f} ms/frame)")
-    print(f"  vs torch batched : {torch_batched_ms/ttnn_ms:5.2f}x  ({'US FASTER' if ttnn_ms < torch_batched_ms else 'CPU faster'})")
-    print(f"  vs torch serial  : {torch_serial_ms/ttnn_ms:5.2f}x  ({'US FASTER' if ttnn_ms < torch_serial_ms else 'CPU faster'})")
+    print(
+        f"  vs torch batched : {torch_batched_ms/ttnn_ms:5.2f}x  ({'US FASTER' if ttnn_ms < torch_batched_ms else 'CPU faster'})"
+    )
+    print(
+        f"  vs torch serial  : {torch_serial_ms/ttnn_ms:5.2f}x  ({'US FASTER' if ttnn_ms < torch_serial_ms else 'CPU faster'})"
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────
