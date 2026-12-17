@@ -7,14 +7,28 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <list>
 #include <map>
 #include <mutex>
 #include <regex>
+#include <set>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 
+#include <unistd.h>  // (environ: the AMM_* switches in an exported plan file's identity)
+
+#include <nlohmann/json.hpp>
+#include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
+#if __has_include(<tt_metal/impl/version.hpp>)  // USE2: the tree's identity in exported plans (generated at configure)
+#include <tt_metal/impl/version.hpp>
+#define AMM_TREE_SHA std::string(tt::tt_metal::kGitSha) + (tt::tt_metal::kGitDirty ? "-dirty" : "")
+#else
+#define AMM_TREE_SHA std::string("unknown")
+#endif
 #if __has_include(<tt-metalium/mesh/allocator.hpp>)  // tt-metal main (the old path warns there)
 #include <tt-metalium/mesh/allocator.hpp>
 #else
@@ -28,10 +42,14 @@
 
 #include "automatmul.hpp"
 #include "device/amm_hw.hpp"
+#include "device/amm_debug.hpp"
 #include "device/amm_lock_scheme.hpp"
+#include "device/arg_tables.hpp"
 #include "device/bands/bands_program.hpp"
 #include "device/model/call_path.hpp"
 #include "device/model/clock.hpp"
+#include "device/model/plan_json.hpp"
+#include "die_contour.hpp"
 #include "device/l1s/l1s_geometry.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
@@ -72,6 +90,7 @@ struct CallCache {
     using EntryPtr = std::shared_ptr<const ttnn::experimental::automatmul::native_detail::Entry>;
     std::mutex mu;
     uint64_t gen = 0;
+    uint64_t fp = 0;       // USE2: the weight layout's plan fingerprint (layout_fp; exported plans are keyed on it)
     std::list<Key> order;  // most recently used first
     std::map<Key, std::pair<EntryPtr, std::list<Key>::iterator>> plans;
     std::optional<ttnn::experimental::automatmul::native_detail::Last> last;
@@ -122,13 +141,68 @@ namespace cost = prim::cost;
 std::mutex g_mu;
 MatmulStats g_stats;
 std::atomic<size_t> g_plan_cache_max{PLAN_CACHE_MAX};
+// USE2 (DESIGN.md 2.53): every weight layout's call cache (export_plans walks them); the devices logged on first sight
+std::vector<std::weak_ptr<prim::CallCache>> g_caches;
+std::set<int> g_seen_devices;
+
+void fp_combine(uint64_t& h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); }
+
+// USE2: what a plan depends on in a weight layout: its content hash (shape, dtype, strips, grid, NoC coordinates,
+// columns, ...; the program-cache key's) and the members the hash leaves out but the planner reads (CLK's act_exact:
+// the activation form its epilogue is priced with)
+uint64_t layout_fp(const prim::WeightLayout& w) {
+    uint64_t h = w.content_hash();
+    fp_combine(h, w.num_devices);
+    fp_combine(h, w.act_exact);
+    for (auto b : w.l1_bank_core) {
+        fp_combine(h, b);
+    }
+    return h;
+}
 
 prim::CallCache& cache_of(const prim::WeightLayout& w) {
     std::lock_guard<std::mutex> lock(g_mu);
     if (!w.call_cache) {
         w.call_cache = std::make_shared<prim::CallCache>();
+        w.call_cache->fp = layout_fp(w);
+        if (g_caches.size() >= 1024) {  // (drop the caches of weights that are gone)
+            std::erase_if(g_caches, [](const auto& c) { return c.expired(); });
+        }
+        g_caches.push_back(w.call_cache);
     }
     return *w.call_cache;
+}
+
+// USE2: plans read by import_plans, by (layout fingerprint, key); valid for the generation they were imported in (a
+// debug hook, a new die's contour or a pinned clock since then: none is used)
+std::mutex g_imp_mu;
+std::map<std::pair<uint64_t, Key>, std::shared_ptr<const Entry>> g_imported;
+uint64_t g_imported_gen = 0;
+
+std::shared_ptr<const Entry> imported_entry(uint64_t fp, const Key& key) {
+    std::lock_guard<std::mutex> lock(g_imp_mu);
+    if (g_imported.empty() || g_imported_gen != generation()) {
+        return nullptr;
+    }
+    const auto it = g_imported.find({fp, key});
+    return it == g_imported.end() ? nullptr : it->second;
+}
+
+// USE2: a conversion route ran (one ttnn op around the call): logged once per kind and process (last_info()["io"]
+// lists every call's); views (a batch folded into M) are not conversions
+void log_conversions(const std::vector<std::string>& io) {
+    static std::mutex mu;
+    static std::set<std::string> seen;
+    for (const auto& s : io) {
+        if (s.find("view)") != std::string::npos) {
+            continue;
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        if (seen.size() < 512 && seen.insert(s).second) {
+            log_info(tt::LogOp, "automatmul: a converted call (one ttnn op): {} (logged once per kind; "
+                     "last_info()['io'] lists each call's)", s);
+        }
+    }
 }
 
 // "gather" | "gather:P=..,cs=..,ks=..,S=.." (_l1s.matmul's experiments) -> overrides; nullopt: not a gather plan
@@ -197,12 +271,10 @@ cost::Force force_of(const std::optional<std::string>& f) {
     return *f;
 }
 
-Entry plan_entry(
-    const Tensor& a, const prim::WeightLayout& w, const cost::CostEpi& epi, uint32_t M, uint32_t th, bool in_l1,
-    bool out_l1, bool in_sh, bool out_sh, bool out_given, const std::optional<std::string>& force,
-    const tt::tt_metal::MemoryConfig& omc) {
-    const auto ov = gather_overrides(force);
-    Entry e;
+// the bytes per L1 bank of an output the call is about to allocate (its CB room is planned below them)
+uint32_t pending_out_bytes(
+    const Tensor& a, const prim::WeightLayout& w, const cost::CostEpi& epi, uint32_t M, uint32_t th, bool out_l1,
+    bool out_sh, bool out_given, const tt::tt_metal::MemoryConfig& omc) {
     auto* dev = a.device();
     uint32_t out_pb = 0;
     if (!out_given && out_l1 && !out_sh) {  // an L1 interleaved output about to be allocated (_cb_room)
@@ -220,7 +292,24 @@ Entry plan_entry(
             out_pb = ((sh[0] + th - 1) / th) * ((sh[1] + 31) / 32) * prim::hw::out_tile_bytes(th, epi.odt);
         }
     }
-    e.cb_room = cost::call_cb_room(cost::cb_room_from_allocator(dev, out_pb));
+    return out_pb;
+}
+
+// USE2 (DESIGN.md 2.53): whether the caller's L1 now leaves less CB room than the plan was made in (cb_room: the
+// planned room, nullopt for at least both full budgets; now: the room the allocator leaves now). A plan never uses more
+// than its room, so a launch failure with the room intact is not a CB clash.
+bool room_shrank(const std::optional<uint32_t>& planned, uint32_t now) {
+    return planned.has_value() ? now < *planned : cost::call_cb_room(now).has_value();
+}
+
+Entry plan_entry(
+    const Tensor& a, const prim::WeightLayout& w, const cost::CostEpi& epi, uint32_t M, uint32_t th, bool in_l1,
+    bool out_l1, bool in_sh, bool out_sh, bool out_given, const std::optional<std::string>& force,
+    const tt::tt_metal::MemoryConfig& omc) {
+    const auto ov = gather_overrides(force);
+    Entry e;
+    e.cb_room = cost::call_cb_room(
+        cost::cb_room_from_allocator(a.device(), pending_out_bytes(a, w, epi, M, th, out_l1, out_sh, out_given, omc)));
     // PRVB2 (DESIGN §2.45): the L1-sharded output's shard geometry for its routed writes (cost2d::out_l1_link_cycles,
     // debug hook 2D_OWL1): the given output config, else the one the call allocates; a grid not anchored at (0, 0): none
     uint64_t out_sg = 0;
@@ -443,7 +532,10 @@ Tensor launch(
         return automatmul_rows(a, w, layout, prim::AutomatmulRowsProgramConfig{}, activation, odt, bt, e.cb_room,
                                kernel_dir, output, arg_tables);
     }
-    TT_THROW("automatmul: no C++ launch for plan mode {}", p.mode);
+    // USE2: a forced plan that left no program this path builds (user input: std::invalid_argument)
+    throw std::invalid_argument("automatmul: plan " + (force ? "'" + *force + "'" : std::string("(priced)")) +
+                                " gave mode " + p.mode +
+                                ", which has no program for this call; pass plan=None (or another plan)");
 }
 
 }  // namespace
@@ -588,6 +680,21 @@ Tensor matmul(
         return en;
     };
     auto& cache = cache_of(*layout);
+    {  // USE2 (DESIGN.md 2.53): the device's store and plan-cache sizes, logged once per device
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> g(g_mu);
+            first = g_seen_devices.insert(a.device()->id()).second;
+        }
+        if (first) {
+            auto& st = prim::argtab::Store::of(a.device());
+            log_info(tt::LogOp,
+                     "automatmul: device {}: argument-table store {} KB of L1 per worker core held ({} KB used, grows "
+                     "to 64 KB; amm.release(device) frees it); call plans cached per weight, at most {} signatures "
+                     "(least recently used dropped; amm.stats())",
+                     a.device()->id(), st.bytes_per_core() / 1024, st.used_bytes_per_core() / 1024, plan_cache_max());
+        }
+    }
     std::shared_ptr<const Entry> e;
     {
         std::lock_guard<std::mutex> lock(cache.mu);
@@ -601,11 +708,17 @@ Tensor matmul(
         }
         e = cache.find(key);
         if (!e) {
-            {
+            e = imported_entry(cache.fp, key);  // USE2: a plan read by import_plans (no planning)
+            if (e) {
                 std::lock_guard<std::mutex> g(g_mu);
-                ++g_stats.planned;
+                ++g_stats.imported;
+            } else {
+                {
+                    std::lock_guard<std::mutex> g(g_mu);
+                    ++g_stats.planned;
+                }
+                e = plan_timed();
             }
-            e = plan_timed();
             const uint64_t dropped = cache.put(key, e);
             std::lock_guard<std::mutex> g(g_mu);
             g_stats.evicted += dropped;
@@ -625,11 +738,21 @@ Tensor matmul(
     };
     try {
         return launch_rec(*e);
-    } catch (const std::exception& ex) {
-        if (std::string(ex.what()).find("ircular buffer") == std::string::npos) {
+    } catch (const std::exception&) {
+        // USE2 (DESIGN.md 2.53; was a match on the message's "ircular buffer"): the room check through tt-metal's
+        // allocator decides. A plan's circular buffers never exceed the room it was planned in, so with that room still
+        // free the failure is not a CB clash and propagates; with less room left (the caller's L1 tensors grew into it)
+        // the call is planned again for the room left and launched once more.
+        const uint32_t now = cost::cb_room_from_allocator(
+            a.device(), pending_out_bytes(a, *layout, epi, Mp, th, out_l1, out_sh, output.has_value(), omc));
+        if (!room_shrank(e->cb_room, now)) {
             throw;
         }
-        // the caller's L1 reached the planned CB region: plan again with the room it leaves now
+        log_warning(tt::LogOp,
+                    "automatmul: the caller's L1 tensors now reach into the CB room a {} x {} call (M = {}) was "
+                    "planned in ({} KB per core; {} KB left): planned again for the room left (amm.stats()['replanned']). "
+                    "Allocate long-lived L1 tensors before a signature's first call, or warm it up with them in place",
+                    layout->K, layout->N, M, e->cb_room ? *e->cb_room / 1024 : 1400u, now / 1024);
         {
             std::lock_guard<std::mutex> lock(cache.mu);
             {
@@ -658,23 +781,26 @@ Tensor mlp(
     const std::optional<std::string>& plan,
     const std::string& kernel_dir,
     bool arg_tables) {
-    // FIX-7: the fused program reads x without matmul's checks
-    if (a.logical_shape()[-1] != layout_gu->K) {
-        throw std::invalid_argument("automatmul: input K = " + std::to_string(a.logical_shape()[-1]) +
-                                    " does not match the MLP's K = " + std::to_string(layout_gu->K));
-    }
-    if (a.dtype() != tt::tt_metal::DataType::BFLOAT16 || a.layout() != tt::tt_metal::Layout::TILE ||
-        a.tensor_spec().tile().get_width() != 32) {
-        throw std::invalid_argument("automatmul: input must be bfloat16 in TILE layout with [8|16|32, 32] tiles");
-    }
-    const uint32_t M = a.logical_shape()[-2];
-    const uint32_t th = a.tensor_spec().tile().get_height();
+    // USE2 (DESIGN.md 2.53; DROPIN_AUDIT item 22): the input goes through matmul_io's checks and conversions as every
+    // automatmul call does. The fused program (plan="fused") reads a bf16 TILE interleaved [1, .., M, K] input with an
+    // interleaved output as it is; any other input or output runs the split pair, each half through matmul_io.
     const auto omc = memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
-    const bool in_l1 = a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
-    const bool out_l1 = omc.buffer_type() == tt::tt_metal::BufferType::L1;
     const bool fused = plan.has_value() && *plan == "fused";  // FUSED_AUTO off
-    const prim::FabricScope fab_scope(fabric_enabled(a.device()));  // FAB: mlp_price under the fabric bit
-    if (fused && !sharded(a.memory_config()) && !sharded(omc)) {
+    const auto& sh = a.logical_shape();
+    bool lead1 = sh.rank() >= 2;
+    for (size_t i = 0; lead1 && i + 2 < sh.rank(); ++i) {
+        lead1 = sh[i] == 1;
+    }
+    const bool fused_reads = a.is_allocated() && a.storage_type() == StorageType::DEVICE && lead1 &&
+                             a.device() == w_gu.device() && sh[-1] == layout_gu->K &&
+                             a.dtype() == tt::tt_metal::DataType::BFLOAT16 && a.layout() == tt::tt_metal::Layout::TILE &&
+                             a.tensor_spec().tile().get_width() == 32 && !sharded(a.memory_config()) && !sharded(omc);
+    if (fused && fused_reads) {
+        const uint32_t M = sh[-2];
+        const uint32_t th = a.tensor_spec().tile().get_height();
+        const bool in_l1 = a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
+        const bool out_l1 = omc.buffer_type() == tt::tt_metal::BufferType::L1;
+        const prim::FabricScope fab_scope(fabric_enabled(a.device()));  // FAB: mlp_price under the fabric bit
         // the CB room the caller leaves (_cb_room(a, dn, M, th, omc, None): an L1 output about to be allocated)
         uint32_t out_pb = 0;
         if (out_l1) {
@@ -698,13 +824,23 @@ Tensor mlp(
             return y;
         }
     }
-    Tensor h = matmul(a, w_gu, layout_gu, std::string("swiglu"), prim::Dt::BF16, ttnn::L1_MEMORY_CONFIG, std::nullopt,
-                      std::nullopt, kernel_dir, arg_tables);
-    Tensor y = matmul(h, w_dn, layout_dn, std::nullopt, prim::Dt::BF16, omc, std::nullopt, std::nullopt, kernel_dir, arg_tables);
+    auto last_io = [](const prim::WeightLayout& w) {
+        auto& c = cache_of(w);
+        std::lock_guard<std::mutex> lock(c.mu);
+        return c.last ? c.last->io : std::vector<std::string>{};
+    };
+    Tensor h = matmul_io(a, w_gu, layout_gu, std::string("swiglu"), tt::tt_metal::DataType::BFLOAT16,
+                         ttnn::L1_MEMORY_CONFIG, std::nullopt, std::nullopt, false, std::nullopt, kernel_dir, arg_tables);
+    std::vector<std::string> io = last_io(*layout_gu);
+    Tensor y = matmul_io(h, w_dn, layout_dn, std::nullopt, tt::tt_metal::DataType::BFLOAT16, omc, std::nullopt,
+                         std::nullopt, false, std::nullopt, kernel_dir, arg_tables);
+    for (const auto& s : last_io(*layout_dn)) {
+        io.push_back("down: " + s);
+    }
     h.deallocate(true);
     auto& cache = cache_of(*layout_gu);
     std::lock_guard<std::mutex> lock(cache.mu);
-    cache.last = Last{nullptr, M, th, {}, "MLP_SPLIT"};
+    cache.last = Last{nullptr, uint32_t(y.logical_shape()[-2]), y.tensor_spec().tile().get_height(), {}, "MLP_SPLIT", io};
     return y;
 }
 
@@ -733,6 +869,7 @@ void set_last_io(const prim::WeightLayout& w, const std::vector<std::string>& io
         std::vector<std::string> all(io);
         all.insert(all.end(), cache.last->io.begin(), cache.last->io.end());
         cache.last->io = std::move(all);
+        log_conversions(cache.last->io);  // USE2: once per kind
     }
 }
 
@@ -758,6 +895,14 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
     }
     CallInfo ci;
     ci.io = L->io;
+    if (L->e) {  // USE2: the price's terms of the plan that ran (none for GATHER and the fused MLP)
+        const Entry& en = *L->e;
+        if (!en.l1s) {
+            ci.terms = en.call.plan.terms;
+        } else if (en.l1s_choice.native2d && en.l1s_choice.interleaved) {
+            ci.terms = en.l1s_choice.interleaved->terms;
+        }
+    }
     if (!L->mlp_mode.empty()) {
         ci.mode = L->mlp_mode;
         return ci;
@@ -841,6 +986,220 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
         ci.fence = c.fence_early ? "early" : "flush";
     }
     return ci;
+}
+
+// ------------------------------------------------------------------------------------------------ plan export / import
+// USE2 (DESIGN.md 2.53): every planned call signature as JSON, so a deployment loads the plans instead of planning on
+// its first calls. A file holds the planning identity it was written under; import_plans refuses a file whose identity
+// differs in any field (another tree, firmware, clock contour, debug hooks, AMM_* switches, Galaxy setting), and the
+// plans it reads are used only in the generation they were read in. Plans are keyed by (weight-layout fingerprint, call
+// key): a call whose signature is not in the file is planned as usual.
+namespace {
+
+constexpr const char* PLAN_FORMAT = "automatmul-plans";
+constexpr int PLAN_FORMAT_VERSION = 1;
+
+std::string hex64(uint64_t v) {
+    char b[17];
+    std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v));
+    return b;
+}
+
+// the clock contour in use (every (dtype, fidelity) curve's points), hashed
+std::string contour_fp() {
+    uint64_t h = 0xC0;
+    for (const auto& [k, pts] : prim::clk::tdp()) {
+        for (char c : k.first + "/" + k.second) {
+            fp_combine(h, uint64_t(uint8_t(c)));
+        }
+        for (const auto& [f, g] : pts) {
+            uint64_t bf = 0, bg = 0;
+            std::memcpy(&bf, &f, sizeof f);
+            std::memcpy(&bg, &g, sizeof g);
+            fp_combine(h, bf);
+            fp_combine(h, bg);
+        }
+    }
+    return hex64(h);
+}
+
+nlohmann::json plan_identity(tt::tt_metal::distributed::MeshDevice* device) {
+    new_device(device);  // (the die's contour installed: the identity reads the contour in use)
+    nlohmann::json env = nlohmann::json::object();
+    // the AMM_* switches (paths that do not change a plan are left out: kernel / cache directories, the contour file,
+    // whose contents the contour fingerprint covers, and the fallback switch)
+    static const std::set<std::string> skip{"AMM_KERNEL_DIR", "AMM_CACHE_DIR", "AMM_DIE_CONTOUR", "AMM_FALLBACK"};
+    for (char** e = environ; e && *e; ++e) {
+        const std::string kv(*e);
+        const auto eq = kv.find('=');
+        if (kv.rfind("AMM_", 0) == 0 && eq != std::string::npos && !skip.count(kv.substr(0, eq))) {
+            env[kv.substr(0, eq)] = kv.substr(eq + 1);
+        }
+    }
+    const auto g = device->compute_with_storage_grid_size();
+    return nlohmann::json{{"tree", AMM_TREE_SHA},
+                          {"firmware", firmware_version(device).value_or("unknown")},
+                          {"grid", std::to_string(g.x) + "x" + std::to_string(g.y)},
+                          {"galaxy", galaxy()},
+                          {"glx_wlat", cost::wlat_start()},
+                          {"contour", contour_fp()},
+                          {"debug", prim::debug::key()},
+                          {"env", env}};
+}
+
+template <size_t I = 0>
+void key_to_json(const Key& k, nlohmann::json& out) {
+    if constexpr (I < std::tuple_size_v<Key>) {
+        out.push_back(std::get<I>(k));
+        key_to_json<I + 1>(k, out);
+    }
+}
+
+template <size_t I = 0>
+void key_from_json(const nlohmann::json& j, Key& k) {
+    if constexpr (I < std::tuple_size_v<Key>) {
+        using T = std::tuple_element_t<I, Key>;
+        const auto& v = j.at(I);
+        const bool ok = std::is_same_v<T, bool>             ? v.is_boolean()
+                        : std::is_same_v<T, std::string>    ? v.is_string()
+                        : std::is_floating_point_v<T>       ? v.is_number()
+                                                            : v.is_number_integer();
+        if (!ok) {
+            throw std::invalid_argument("automatmul: plan file: call key element " + std::to_string(I) +
+                                        " has the wrong type");
+        }
+        std::get<I>(k) = v.get<T>();
+        key_from_json<I + 1>(j, k);
+    }
+}
+
+nlohmann::json entry_to_json(uint64_t fp, const Key& key, const Entry& e) {
+    nlohmann::json k = nlohmann::json::array();
+    key_to_json(key, k);
+    return nlohmann::json{{"layout", hex64(fp)},
+                          {"key", k},
+                          {"cb_room", e.cb_room ? nlohmann::json(*e.cb_room) : nlohmann::json(nullptr)},
+                          {"l1s", e.l1s},
+                          {"call", cost::plan_json::encode(e.call)},
+                          {"l1s_choice", cost::plan_json::encode(e.l1s_choice)}};
+}
+
+}  // namespace
+
+std::string export_plans(tt::tt_metal::distributed::MeshDevice* device) {
+    const auto id = plan_identity(device);
+    const uint64_t gen = generation();
+    std::map<std::pair<uint64_t, Key>, std::shared_ptr<const Entry>> all;
+    std::vector<std::shared_ptr<prim::CallCache>> caches;
+    {
+        std::lock_guard<std::mutex> g(g_mu);
+        for (const auto& w : g_caches) {
+            if (auto c = w.lock()) {
+                caches.push_back(std::move(c));
+            }
+        }
+    }
+    for (const auto& c : caches) {
+        std::lock_guard<std::mutex> lock(c->mu);
+        if (c->gen != gen) {
+            continue;
+        }
+        for (const auto& [k, v] : c->plans) {
+            all[{c->fp, k}] = v.first;
+        }
+    }
+    {  // plans imported in this generation and not called since are kept too
+        std::lock_guard<std::mutex> lock(g_imp_mu);
+        if (g_imported_gen == gen) {
+            for (const auto& [k, e] : g_imported) {
+                all.emplace(k, e);
+            }
+        }
+    }
+    nlohmann::json plans = nlohmann::json::array();
+    for (const auto& [k, e] : all) {
+        plans.push_back(entry_to_json(k.first, k.second, *e));
+    }
+    return nlohmann::json{{"format", PLAN_FORMAT},
+                          {"version", PLAN_FORMAT_VERSION},
+                          {"identity", id},
+                          {"plans", plans}}
+        .dump(1);
+}
+
+size_t import_plans(tt::tt_metal::distributed::MeshDevice* device, const std::string& text) {
+    auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul.import_plans: " + m); };
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(text);
+    } catch (const std::exception& ex) {
+        refuse(std::string("not a JSON plan file (") + ex.what() + ")");
+    }
+    if (!j.is_object() || j.value("format", std::string()) != PLAN_FORMAT) {
+        refuse("not an automatmul plan file (format != \"" + std::string(PLAN_FORMAT) + "\")");
+    }
+    if (!j.contains("version") || !j["version"].is_number_integer() || j["version"].get<int>() != PLAN_FORMAT_VERSION) {
+        refuse("plan file format version " + (j.contains("version") ? j["version"].dump() : std::string("(none)")) +
+               ", this tree reads version " + std::to_string(PLAN_FORMAT_VERSION));
+    }
+    const auto here = plan_identity(device);
+    const auto& there = j.contains("identity") ? j["identity"] : nlohmann::json::object();
+    std::string diff;
+    for (auto it = here.begin(); it != here.end(); ++it) {
+        const std::string k = it.key();
+        if (!there.contains(k) || there.at(k) != it.value()) {
+            diff += "\n  " + k + ": file " + (there.contains(k) ? there.at(k).dump() : std::string("(none)")) +
+                    ", here " + it.value().dump();
+        }
+    }
+    if (there.is_object()) {
+        for (auto it = there.begin(); it != there.end(); ++it) {
+            if (!here.contains(it.key())) {
+                diff += "\n  " + it.key() + ": file " + it.value().dump() + ", here (none)";
+            }
+        }
+    }
+    if (!diff.empty()) {
+        refuse("the file was written under another planning identity; its plans would not be this process's plans. "
+               "Differences:" + diff + "\nPlan here (amm.warmup) and export again");
+    }
+    if (!j.contains("plans") || !j["plans"].is_array()) {
+        refuse("no plans array");
+    }
+    std::map<std::pair<uint64_t, Key>, std::shared_ptr<const Entry>> read;
+    for (const auto& p : j["plans"]) {
+        if (!p.is_object() || !p.contains("layout") || !p["layout"].is_string() || !p.contains("key") || !p["key"].is_array() ||
+            p["key"].size() != std::tuple_size_v<Key>) {
+            refuse("a plan without its layout fingerprint or call key (or a key of another length)");
+        }
+        Key key;
+        key_from_json(p["key"], key);
+        Entry e;
+        const auto& cr = p.value("cb_room", nlohmann::json(nullptr));
+        if (!cr.is_null()) {
+            if (!cr.is_number_unsigned()) {
+                refuse("cb_room is not a number");
+            }
+            e.cb_room = cr.get<uint32_t>();
+        }
+        if (!p.contains("l1s") || !p["l1s"].is_boolean() || !p.contains("call") || !p.contains("l1s_choice")) {
+            refuse("a plan without l1s / call / l1s_choice");
+        }
+        e.l1s = p["l1s"].get<bool>();
+        e.call = cost::plan_json::decode_call(p["call"]);
+        e.l1s_choice = cost::plan_json::decode_l1s(p["l1s_choice"]);
+        const uint64_t fp = std::stoull(p["layout"].get<std::string>(), nullptr, 16);
+        read[{fp, key}] = std::make_shared<const Entry>(std::move(e));
+    }
+    std::lock_guard<std::mutex> lock(g_imp_mu);
+    if (g_imported_gen != generation()) {
+        g_imported.clear();
+        g_imported_gen = generation();
+    }
+    for (auto& [k, e] : read) {
+        g_imported[k] = std::move(e);
+    }
+    return read.size();
 }
 
 std::pair<PlanInfo, std::vector<PlanInfo>> plan_info(

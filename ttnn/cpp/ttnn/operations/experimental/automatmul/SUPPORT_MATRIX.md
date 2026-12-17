@@ -101,6 +101,7 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 
 ## Validation
 
+* USE2 (DESIGN §2.53), one pytest process per file, reset first: QB2 (exabox 289377, qb2-120-p01t01, tree 1dd31aedead): use2 6 passed; use 12 passed; io 610 passed, 2 skipped; guard 5 passed; l1room 11 passed; mlp 17 passed. Galaxy chip 0 (exabox 289378, bh-glx-110-a09u20, 75 W, tree 1dd31aedead): use2 6 passed; io 610 passed, 2 skipped
 * **Full suite on ed7043f203c (2026-12-17, KRN8)**, every test_automatmul*.py file in its own process, reset first:
   QB2 exabox 288885 (qb2-120-p03t06) and Galaxy exabox 288884 (bh-glx-110-a09u02). Every group passed on both: io 610
   passed / 2 skipped, test_automatmul 177 / 2, act_fast 242, act 127, raw 132 / 1, epi 118, 1d 82, l1s 81 / 2, mlp 17,
@@ -312,7 +313,7 @@ the fallback).
 | config | status | how | serving mode | conversion cost (traced, us over native) | before IO | model rows | test |
 |---|---|---|---|---|---|---|---|
 | mlp(): x bf16 TILE, interleaved; fused path only M <= 32 and interleaved I/O | **native** | else the split pair (two matmuls) | MLP_FUSED (plan='fused') / MLP_SPLIT | - | native | - | `test_automatmul_mlp.py` |
-| mlp(): bf8 / fp32 / row-major / batched x | **refused** | ValueError (mlp does not run matmul_io's input conversions) | - | - | refused | - | `test_automatmul_mlp.py` |
+| mlp(): any x / output matmul takes (bf8 / bf4 / fp32, row-major, tiny tiles, sharded, batch dims; sharded output) | as matmul (native or converted) | USE2 (DESIGN §2.53): the split pair, each half a matmul call through matmul_io (its checks and conversions; last_info io, the down call's prefixed "down: ") | MLP_SPLIT | as matmul's | refused | - | `test_automatmul_use2.py::test_use2_mlp_conversions`, `test_automatmul_mlp.py::test_mlp_input_checked` |
 
 ### Fused collectives (GCL's entry points)
 
@@ -549,8 +550,10 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
     tt_transformers configs carry an 8 x 8 grid, so those calls are refused on Blackhole until the config is dropped,
     widened or replaced by a sub_device_id (or `fallback=True`).
 11. **Error types and messages.** Argument refusals are ValueError with the fix named, the trace-capture case (USE) and
-    unsupported hardware (USE) included. The collectives' shape check, the launch check and a few deep builder checks
-    (weight_prep, forced plans) are still RuntimeError (TT_FATAL) without an automatmul fix hint.
+    unsupported hardware (USE) included; USE2 (DESIGN §2.53): weight preparation's checks, a forced plan with no
+    program, and operands on different devices too. RuntimeError remains for internal invariants and the launch check
+    (hang safety). The collectives' checks: GCL2. The CB-clash retry no longer reads error messages: tt-metal's
+    allocator decides whether the caller's L1 took the plan's room (README "Stats, price terms and plan files").
 12. **Documentation and discoverability.** automatmul is ttnn.experimental.automatmul with its own README /
     SUPPORT_MATRIX, not in the ttnn docs site; ttnn.linear does not dispatch to it, so each call site is edited
     (amm.linear has ttnn.linear's signature). README "Migrating from ttnn.linear" is the bring-up guide (USE).

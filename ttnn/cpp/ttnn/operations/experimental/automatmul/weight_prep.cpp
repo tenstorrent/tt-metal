@@ -49,7 +49,8 @@ prim::WeightDtype wdt(DataType d) {
         case DataType::BFLOAT8_B: return prim::WeightDtype::BF8;
         case DataType::BFLOAT4_B: return prim::WeightDtype::BF4;
         case DataType::FLOAT32: return prim::WeightDtype::FP32;  // NAT-4: a float32 weight read in place
-        default: TT_THROW("automatmul: weight dtype must be bfloat16, bfloat8_b, bfloat4_b or float32");
+        default:  // USE2: user input (std::invalid_argument -> ValueError)
+            throw std::invalid_argument("automatmul: weight dtype must be bfloat16, bfloat8_b, bfloat4_b or float32");
     }
 }
 
@@ -98,7 +99,10 @@ Tensor upload(const std::vector<float>& host, uint32_t rows, DataType dtype, con
 }  // namespace
 
 prim::WeightLayout strip_layout(uint32_t K, uint32_t N, DataType dtype, prim::Fidelity fid, bool pairs, uint32_t n_half) {
-    TT_FATAL(K % 32 == 0, "automatmul: K must be a multiple of 32");
+    if (K % 32 != 0) {  // USE2: user input (ValueError, not a TT_FATAL)
+        throw std::invalid_argument("automatmul: the weight's K = " + std::to_string(K) +
+                                    " must be a multiple of 32 (per device); pad it with zero rows");
+    }
     prim::WeightLayout w;
     w.K = K;
     w.N = N;
@@ -109,7 +113,10 @@ prim::WeightLayout strip_layout(uint32_t K, uint32_t N, DataType dtype, prim::Fi
     w.tb = prim::hw::tile_bytes(w.wdtype);
     w.pairs = pairs;
     w.n_half = n_half;
-    TT_FATAL(!pairs || N % 64 == 0, "automatmul: a paired weight needs N = 2 x whole tiles");
+    if (pairs && N % 64 != 0) {  // USE2: user input
+        throw std::invalid_argument("automatmul: a SwiGLU-paired weight needs N = 2 x whole tiles (gate and up widths "
+                                    "padded to multiples of 32), got N = " + std::to_string(N));
+    }
     const auto widths = pairs ? prim::hw::pair_widths(w.Nt) : prim::hw::strip_widths(w.Nt);
     std::map<std::pair<uint32_t, uint32_t>, uint32_t> c0s;
     uint32_t c0 = 0;
@@ -133,7 +140,10 @@ prim::WeightLayout strip_layout(uint32_t K, uint32_t N, DataType dtype, prim::Fi
 }
 
 std::vector<float> to_strips(const prim::WeightLayout& w, const std::vector<float>& wt) {
-    TT_FATAL(wt.size() == size_t(w.K) * w.N, "automatmul: weight data is not K x N");
+    if (wt.size() != size_t(w.K) * w.N) {  // USE2: user input (a host weight of another size)
+        throw std::invalid_argument("automatmul: the weight data holds " + std::to_string(wt.size()) +
+                                    " values, not K x N = " + std::to_string(w.K) + " x " + std::to_string(w.N));
+    }
     std::array<uint32_t, NB> bank_tiles{};
     for (const auto& s : w.strips) {
         bank_tiles[s.bank] = std::max(bank_tiles[s.bank], s.off_tiles + s.w * w.Kt);
@@ -511,7 +521,10 @@ std::pair<Tensor, LayoutPtr> prepare_weight_dies(
     distributed::MeshDevice* device, const std::vector<std::vector<float>>& per_die, uint32_t K, uint32_t N,
     DataType dtype, prim::Fidelity fid, bool pairs, uint32_t n_half) {
     const uint32_t nd = device->num_devices();
-    TT_FATAL(per_die.size() == nd, "automatmul: need {} per-die weights, got {}", nd, per_die.size());
+    if (per_die.size() != nd) {  // USE2: user input
+        throw std::invalid_argument("automatmul: need one weight per device of the mesh (" + std::to_string(nd) +
+                                    "), got " + std::to_string(per_die.size()));
+    }
     auto w = std::make_shared<prim::WeightLayout>(strip_layout(K, N, dtype, fid, pairs, n_half));
     new_device(device);
     std::vector<float> host;

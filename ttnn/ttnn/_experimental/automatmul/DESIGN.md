@@ -10396,6 +10396,87 @@ is priced here. The candidate that was left (K_RESP with 120-flit packets) was r
 row multicast and the in1 column multicast share. FIT2 derives it for MC_2S / MC_RECV_SLOW, and the 2D terms take the
 same form when it is forwarded. Not changed here.
 
+### 2.53 Logging, errors, price terms, plan files, the CB room check (USE2, 2026-12-17)
+
+DROPIN_AUDIT items 8, 16-18, 20 and 22 (release_2026-11-27/docs/DROPIN_AUDIT.md, status 2026-12-17), what CLK (the
+contour-source log, `_debug.KNOWN`) and GCL2 (the collectives) do not cover. Files: native_matmul.cpp / .hpp,
+matmul_io.cpp, weight_prep.cpp, automatmul_ops.cpp, device/model/planner.*, device/model/plan_json.* (new),
+automatmul_nanobind.cpp, CMakeLists.txt, `__init__.py`, README ("Benchmarking", "Stats, price terms and plan files"),
+tests test_automatmul_use2.py (new), test_automatmul_mlp.py.
+
+1. **Logging (item 17).** log_info once per device at its first call: the argument-table store held and the plan-cache
+   bound. log_info once per kind and process when a conversion route runs (`set_last_io` sees every call's io list,
+   the L1S route's included; views are not conversions; the package's own slice / trailing activation likewise, in
+   Python). log_warning on every re-plan after a CB room loss (rare by construction: a key re-plans only when the room
+   falls below its last plan's room). The refused table growth already warned once per store (USE). `amm.stats()` is
+   public and documented; it gains `imported`, `store_l1_bytes_total` and `stats(device, w)["last"]`.
+2. **Price terms (item 17).** `PlanC::terms`, a list of (name, value) filled where each mode's model returns its
+   candidate (BANDS: `estimate_plan`'s Detail; 2D: each chunk's `cost2d::Terms`, prefixed `chunk<i>.` when there are
+   several; 1D: `cost1d::Terms`; ROWS: `RowsDetail`), reported as `last_info()["terms"]`. Reported only: no price or
+   pick reads it, so picks are unchanged (no 830 / 332 pick diff is possible from it).
+3. **The CB room check (item 18).** The retry matched "ircular buffer" in any exception text. Now, when a launch fails,
+   the room is asked of tt-metal's allocator (`cb_room_from_allocator`, the same rule the plan used, the pending output
+   included): a plan's CBs never exceed the room it was planned in, so with that room intact the failure is not a CB
+   clash and propagates unchanged; with less room (the caller's L1 grew into it) the call is planned for the room
+   left and launched once more. Why after a failure and not before every launch: a pre-launch re-plan whenever the
+   room shrank would re-plan plans that still fit (their CBs below the new room), and inside a trace capture that
+   re-plan is a new program, which tt-metal refuses: a warmed signature whose plan fits would then fail in the
+   capture. The exact CB region end of a built program is tt-metal's (its CB allocator over core ranges), not
+   reproduced here. Typed error not used: tt-metal raises a plain TT_THROW for the clash.
+4. **Errors (item 18).** User input raises std::invalid_argument (ValueError): weight_prep's weight dtype, K % 32, a
+   SwiGLU pair of odd tiles, a host weight of the wrong size, a per-device list of the wrong length (and an empty one,
+   automatmul_ops.cpp); native_matmul's forced plan with no launch (was TT_THROW "no C++ launch for plan mode");
+   matmul_io now refuses an input, output or bias on another device than the weight (the device operation's TT_FATAL
+   before). Left as TT_FATAL, as internal invariants: weight_prep's host-dtype switch and "strips do not cover N"
+   (unreachable from user input), the reader-column check (HRV2 rewrites that line: with the model columns it is an
+   invariant of the 11 / 12-wide grids `check_supported` admits), the program factories' and the launch check's
+   (hang safety, RuntimeError by design). The collectives' checks are GCL2's.
+5. **mlp() through matmul_io (item 22).** The split pair runs as two `matmul_io` calls (SwiGLU into L1 bf16, then the
+   down projection), so mlp takes every input and output matmul takes (row-major, bf8 / bf4 / fp32, tiny tiles,
+   sharded, batch dims) with the same checks and conversions, recorded in last_info io (the down call's prefixed
+   "down: "). The fused program still needs a bf16 TILE interleaved [1, .., M, K] input and an interleaved output;
+   plan="fused" with anything else runs the pair (it refused a non-bf16 input before).
+6. **Plan files (export_plans / import_plans).** JSON: `format` "automatmul-plans", `version` 1, `identity`, `plans`.
+   The identity is what a plan depends on outside the weight and the call: the tree (`kGitSha` of
+   tt_metal/impl/version.hpp, "-dirty" appended for a dirty tree; the op's CMake target gains the generated include
+   directory, as ttnn_core has), the firmware bundle (`firmware_version`, the first die's), the worker grid, the Galaxy
+   setting and the GLX first-fill wait, a fingerprint of the clock contour in use (`clk::tdp()`'s points: every source
+   in the contour chain, the TDP cap's choice included), the debug-hook key and the `AMM_*` environment switches other
+   than paths. import refuses any difference (all fields compared, all listed), reading nothing. A plan is keyed by
+   (the weight layout's fingerprint, the call key). The fingerprint is `WeightLayout::content_hash()` (the program
+   cache's) plus the members it leaves out that the planner reads (num_devices, l1_bank_core, act_exact). The call key is
+   `native_detail::Key`, serialized element by element (a tuple of any length and element types: CLK's pin elements
+   follow automatically); an entry stores everything `Entry` holds (cb_room, the L1S flag, CallPlan, L1sChoice).
+   Exactness: `plan_json.cpp` lists every member of every plan struct through a structured binding of the whole
+   struct, so a member added later fails to compile there until it is listed (the binding's count); doubles
+   round-trip (max_digits10), non-finite ones as strings. Imported plans serve their keys in the generation they were
+   read in (a debug hook, a new die's contour or a pinned clock afterwards: dropped); `stats()["imported"]` counts the
+   signatures they served. The programs are still built per process (their kernels disk-cached), so warm-up before a
+   capture stays necessary. Portability: the layout fingerprint holds the NoC coordinates, the grid and the model
+   columns (HRV2: harvest-free), so a file serves every die of the same kind; before HRV2 a die with other harvested
+   columns would not match its layouts (planned afresh, never misapplied).
+7. **Footprint and release (item 8).** `stats(device)["store_bytes_per_core"]` / `["store_l1_bytes_total"]`; README
+   documents the L1 store, CB room and DRAM copies. `release()` with traces: a captured trace replays its programs
+   with their table addresses, so release the traces first; test_use2_release_with_trace covers capture, release,
+   rebuild, re-capture.
+8. **Limiter effects (item 20).** README "Benchmarking: burst and sustained times": burst vs sustained, the DVFS-loop
+   lock (k x T, the 0.12 % flag), data-dependent power, what the planner assumes, the protocol (§0.1). No code.
+
+Checks. Offline (krn tools, this tree vs 491ebfadc3f): the 830 cases' picks and prices identical (0 of 830 changed;
+the 332 release cases' prices B/A 1.0000); planning median 5.9 / p90 14.9 / max 80.6 ms (base 5.8 / 14.7 / 79.8, the
+same within run noise); the DRAM audit clean with fabric off (858 programs) and under the fabric bit (857: doors OK, no
+response-VC exposure). Device (exabox, tree 1dd31aedead): QB2 289377 (qb2-120-p01t01): use2 6 passed, use 12, io 610
+passed / 2 skipped, guard 5, l1room 11, mlp 17; the log lines seen (store / plan cache once per device, a conversion
+once), an export / import round trip in one process (planned 0, imported 1), and test_use2_cb_room_replan's call
+re-planned once after the caller's L1 filler took its room (the warning logged, the result right). Galaxy 289378
+(bh-glx-110-a09u20, 75 W): use2 6 passed, io 610 passed / 2 skipped. Fixed after them (f2ab26b73b8): the planner's
+walk built its BANDS candidates without their Detail, so a BANDS pick's terms read zeros (the test now checks values).
+
+Open (§4): USE2-1 a dirty tree's plans are accepted by another dirty build of the same commit (the identity cannot see
+uncommitted edits); USE2-2 the firmware field reads the first die only (a mesh of mixed firmware is not refused);
+USE2-3 the env snapshot refuses a file whose `AMM_*` debugging variables differ even where they do not change a plan
+(conservative by choice).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.

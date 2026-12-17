@@ -14,6 +14,9 @@
     y = amm.matmul(a, w_ttnn)                              # a ttnn weight on device, read in place (README)
     y = amm.linear(x, w_ttnn, fallback=True)               # calls automatmul refuses run ttnn.linear (last_info says why)
     amm.warmup(w, [32, 128, 1024])                         # plan and build signatures before a trace capture
+    amm.export_plans("plans.json", device)                 # ... and save the plans; a deployment then loads them:
+    amm.import_plans("plans.json", device)                 # first calls skip planning (same tree / firmware / setup)
+    amm.stats(device), amm.last_info(w)["terms"]           # counters, store size; the last plan's price terms
     y = amm.linear(x, w, bias=b, dtype=ttnn.bfloat8_b, memory_config=mc, program_config=pc, compute_kernel_config=ckc)
                                                            # ttnn.linear's arguments (SUPPORT_MATRIX.md)
     wm = amm.prepare_mlp(device, w_gate, w_up, w_down); y = amm.mlp(a, wm)
@@ -59,7 +62,8 @@ if _N is not None and _debug._CUR:
 
 __all__ = ["prepare_weight", "matmul", "linear", "AutoMatmulWeight", "input_tile_height", "prepare_mlp", "mlp",
            "MLPWeight", "prepare_ag_weight", "prepare_rs_weight", "all_gather_matmul", "matmul_reduce_scatter",
-           "CollectiveWeight", "warmup", "reserve", "release", "stats", "last_info", "set_clock", "clock"]
+           "CollectiveWeight", "warmup", "reserve", "release", "stats", "last_info", "set_clock", "clock",
+           "export_plans", "import_plans"]
 
 KDIR = os.environ.get("AMM_KERNEL_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 _DTYPES = (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b)
@@ -238,7 +242,9 @@ class AutoMatmulWeight:
     def last_info(self):
         """What the last call on this weight ran (mode, P / cs / ks, wslot, the 1D config, ...), or None. USE: after a
         fallback, {"mode": "ttnn.linear" | "ttnn.matmul", "fallback": the refusal}; the package's own conversions
-        (in0_column_offset, a following activation) lead its "io" list."""
+        (in0_column_offset, a following activation) lead its "io" list. USE2: "terms", the plan's price terms as its
+        model reports them ({name: value}, us unless noted; README "Logging, stats and last_info"), and "t_us", the
+        price."""
         extra = self.__dict__.get("_py_last")
         if extra is not None and extra.get("fallback"):
             return dict(extra)
@@ -546,6 +552,23 @@ def _raw_weight(t, fidelity, transposed=False):
     return w
 
 
+_IO_LOGGED = set()  # USE2: the package's own conversions, logged once per kind
+
+
+def _log_io(entries):
+    """USE2 (DESIGN.md §2.53): a conversion the package ran around the call (a slice, an activation after it), logged once
+    per kind (the C++ op logs its own); last_info()["io"] lists every call's."""
+    for e in entries:
+        kind = e.split(" by ")[0].split("=")[0] if e.startswith("in0_column_offset") else e
+        if kind in _IO_LOGGED or len(_IO_LOGGED) > 512:
+            continue
+        _IO_LOGGED.add(kind)
+        from loguru import logger
+
+        logger.info(f"automatmul: a converted call (one ttnn op): {e} (logged once per kind; last_info()['io'] lists "
+                    "each call's)")
+
+
 def _ckc_fidelity(ckc):
     f = getattr(ckc, "math_fidelity", None) if ckc is not None else None
     return None if f is None else _fid_name(f)
@@ -831,6 +854,8 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         if trail is not None:
             py_io.append(f"activation {trail} after the call by ttnn.unary_chain (not fused, as ttnn.linear)")
         w._py_last = w0._py_last = {"io": py_io} if py_io else None
+        if py_io:
+            _log_io(py_io)
         y = _op().automatmul_matmul(a, w.W, w.layout, activation=act, dtype=dtype, memory_config=memory_config,
                                     output_tensor=out_mm, plan=None if plan is None else str(plan),
                                     kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0", bias=bias,
@@ -936,20 +961,28 @@ def reserve(device, kb=16):
 
 def release(device):
     """USE: free the device's argument-table store (16-64 KB of L1 per core) when the model is done with automatmul.
-    Programs built before are never launched again (they are rebuilt, with new tables, on their next call); release
-    every trace that holds an automatmul call first. Refused (ValueError) inside a trace capture and on a device that
-    ran a fused collective. -> bytes per core freed."""
+    Programs built before are never launched again (the release epoch is in their program-cache key: they are rebuilt,
+    with new tables, on their next call). A captured trace replays its programs as they were, table addresses
+    included: release (ttnn.release_trace) every trace that holds an automatmul call before release(device), and
+    capture again after it (warm the signatures first: the rebuilt programs place new tables). Refused (ValueError)
+    inside a trace capture and on a device that ran a fused collective. -> bytes per core freed."""
     return _op().automatmul_argtab_release(device)
 
 
-def stats(device=None):
-    """USE: the op's counters: calls, planned, replanned, plan_ns / plan_max_ns (host planning time), evicted (plan
-    cache LRU), plan_cache_max; with a device, its argument-table store too (store_* keys: bytes_per_core held,
-    used_bytes_per_core, max_bytes_per_core, chunks, writes, write_ns, refused_n13 / refused_full, converted /
-    kept_store / kept_unwrappable kernels, release_epoch)."""
+def stats(device=None, w=None):
+    """USE: the op's counters: calls, planned, replanned (a call planned again because the caller's L1 tensors grew
+    into its CB room; logged as a warning), imported (USE2: signatures served by import_plans' plans, not planned),
+    plan_ns / plan_max_ns (host planning time), evicted (plan cache LRU), plan_cache_max (signatures kept per weight).
+    With a device, its argument-table store too (store_* keys: bytes_per_core held on every worker core,
+    l1_bytes_total over the device's cores and dies, used_bytes_per_core, max_bytes_per_core, chunks, writes, write_ns,
+    refused_n13 / refused_full, converted / kept_store / kept_unwrappable kernels, release_epoch). USE2: with a weight w
+    (an AutoMatmulWeight, or a ttnn weight tensor passed to matmul), "last": last_info(w), the last plan with its price
+    "terms"."""
     s = dict(_op().automatmul_matmul_stats())
     if device is not None:
         s.update({f"store_{k}": v for k, v in _op().automatmul_argtab_stats(device).items()})
+    if w is not None:
+        s["last"] = last_info(w)
     return s
 
 
@@ -968,6 +1001,41 @@ def clock(device):
     "model_all_pinned": every seen device pinned (else the pin caps the contour: the slowest die)}."""
     _op().automatmul_new_device(device)
     return dict(_op().automatmul_clock(device))
+
+
+def export_plans(path, device):
+    """USE2 (DESIGN.md §2.53): write every call signature planned in this process (this generation) to `path` as JSON,
+    with the planning identity of this process on `device`: the tree it was built from, the firmware bundle, the grid
+    and Galaxy settings, the clock contour's fingerprint, the debug hooks and the AMM_* switches. Plans are keyed by the
+    weight layout's fingerprint and the call key (M in whole tiles, tile, placements, activation, dtypes, bias, ...), so
+    one file serves every weight of the same layout. Run the model's calls (or warmup(w, Ms, ...)) first.
+    -> plans written.
+
+        for w in weights: amm.warmup(w, Ms, **call_kwargs)       # once, on a machine like the deployment's
+        amm.export_plans("plans.json", device)
+        # deployment, after opening the device and before the first call:
+        amm.import_plans("plans.json", device)"""
+    import json
+
+    text = _op().automatmul_export_plans(device)
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+    return len(json.loads(text)["plans"])
+
+
+def import_plans(path, device):
+    """USE2 (DESIGN.md §2.53): read a file export_plans wrote. Its call signatures then skip planning on their first
+    calls (stats()["imported"] counts them); the programs are still built (their kernels compiled, disk-cached) on the
+    first call, so warm up before a trace capture as usual. ValueError, reading nothing, when the file's format version
+    or any identity field (tree, firmware, grid, Galaxy settings, clock contour, debug hooks, AMM_* switches) differs
+    from this process's on `device`: plans made under another identity are not this process's plans. Import after
+    opening every device the model uses: a debug hook, a newly seen die or a pinned clock afterwards drops the imported
+    plans (planned again). Signatures not in the file are planned as usual. -> plans read."""
+    with open(path) as f:
+        text = f.read()
+    return _op().automatmul_import_plans(device, text)
 
 
 # ------------------------------------------------------------------------------------------------ fused decode MLP
@@ -998,8 +1066,11 @@ def prepare_mlp(device, w_gate, w_up, w_down, *, dtype=ttnn.bfloat8_b, down_dtyp
 
 
 def mlp(a, wm, *, memory_config=None, plan=None):
-    """y = (silu(a @ W_gate) * (a @ W_up)) @ W_down. a: [1, 1, M, K] bf16 TILE, DRAM or L1 interleaved. memory_config:
-    output placement (interleaved; default DRAM). plan: None (priced), "fused" or "split" (experiments)."""
+    """y = (silu(a @ W_gate) * (a @ W_up)) @ W_down, bfloat16. a: [..., M, K], anything matmul takes (USE2: the input
+    goes through matmul's checks and conversions; last_info io lists them). memory_config: the output placement
+    (default DRAM interleaved; anything matmul takes). plan: None or "split" (the pair: SwiGLU into L1, then down, each
+    one matmul call), "fused" (the fused decode program, for a bf16 TILE interleaved [1, 1, M, K] input with an
+    interleaved output where it fits; otherwise the pair)."""
     if not isinstance(wm, MLPWeight):
         raise TypeError("wm must come from automatmul.prepare_mlp")
     return _op().automatmul_mlp_call(a, wm.gu.W, wm.gu.layout, wm.dn.W, wm.dn.layout, memory_config=memory_config,
