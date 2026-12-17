@@ -13,6 +13,18 @@ Records (not in git): /home/smarton/fasth3/data/t2067/record/ (inventory, box sh
 - 10 ledger entries closed (below). No result file lost: every result file removed had a copy on the project host with
   the same sha256 before its removal.
 
+## State at 15:35 PST 12-17 (run 8481)
+
+- The first phase 2 driver (`R/rm/phase2.sh`) stopped at 15:02 PST with `PHASE2 STOP: copy job not finished after 4 h;
+  nothing removed`: the copy route gave 0.2-0.6 MB/s and cut rsync 8 times. The copy job `copy2067` (pid 3543881) still
+  runs: t1917 and t1659 are copied and checked, t1895 is at 68 of 359 files, t1631 (36 files, 2.26 GB) comes last.
+- Phase 2b runs detached from run 8481: `tt-project/t2067/p2b.sh`, log and rc `W/p2b.log`, `W/p2b.rc`
+  (W = tt-project/state/runs/8481). Stage d removes fasth3-t1659 and fasth3-t1917 at once and closes #8772 and #10693;
+  stage e waits for the copy job (7 h cap), then does the same for fasth3-t1895 (#10538) and fasth3-t1631 (#8559).
+  Added check: every file matched to a host copy still has that copy at its size.
+- The wait's `on_pass_cmd` is `python3 tt-project/t2067/finish.py`: on `PHASE2B OK` it copies the logs to the record
+  folder, appends "## Phase 2 result" to this file, commits it and writes the `done` hand-off.
+
 ## Method
 
 1. All 18 candidate tasks are `done` (`ttp task FastH3 show`); only queued task 1556 names any of them.
@@ -60,17 +72,14 @@ Records (not in git): /home/smarton/fasth3/data/t2067/record/ (inventory, box sh
 Copies made (all `COPY rc=0`, `CHECK rc=0 bad=0`): /home/smarton/fasth3/data/t<id>/from-c31u02/ for t1785 (6 files),
 t1793 (6), t1809 (5), t2052 (1), t1603 (72), t1686 (55), t1693 (49), t1700 (33), t1756 (49), t1908 (7).
 
-## Next step (the wake after phase 2)
+## Next step (only if a wake comes: the driver failed or finish.py refused)
 
-1. `ttp detach --check R/phase2.rc`, then read `R/phase2.log` (about 40 lines). Expected: `COPYRC 0`, four `CHECK ... rc=0 ... bad=0`,
-   verify-cover totals with UNCOVERED 0, four `REMOVED fasth3-t.... rc=0`, `FINAL ... avail=`, the df line, `LEFT` lines
-   (fasth3-checks, fasth3-score, fasth3-t1735, fasth3-t1678 only), four `closed machine change`, last line `PHASE2 OK`.
-2. Lines `KEEP`, `SKIP`, `PHASE2 STOP`, `NOTCLOSED` or `PHASE2 PARTIAL` name what stayed: report those folders as kept with
-   the line's reason. One more try of `R/rm/phase2.sh` (detached) only for a plain ssh failure; never an undo twice.
-3. Copy `R/phase2.log R/rm2.log R/copy2067.log R/rm/final.txt R/copy/*` to the record folder, fill this table's phase 2
-   cells and the final df, commit this file with `tt-project/harness/bin/tp-commit "tt-project: t2067 final" tt-project/t2067/NOTES.md`.
-4. result.json `done`, `no_push` "clean-up and notes only, no code", outcome kept, follow-ups:
-   (a) t1678's 23.76 GB of results on the box (ref, tf24, tf36: the saved per-block states of the authors' CPU forward):
-       copy them to the project host or drop them; entry #8809 stays open until then;
-   (b) task 1556 must not run the undo of the 14 entries closed here (#8494, #8552, #8857, #9088, #9918, #10015, #10136,
-       #10162, #10237, #10605 and, after phase 2, #8559, #8772, #10538, #10693).
+1. Read `W/p2b.log` (short). `KEEP`, `SKIP`, `STAGE .. STOP`, `NOTCLOSED`, `PHASE2B STOP` or `PHASE2B PARTIAL` name what
+   stayed and why. A plain route fault: start `tt-project/t2067/p2b.sh` detached once more with `--idle-ok` (a folder
+   already gone logs `GONE`, a closed entry is left alone; finish.py reads `W/p2b.log`, so copy the new log there).
+   Never an undo twice.
+2. A folder whose copy check did not pass stays on the box: report it as kept with the reason, its entry left open.
+3. `python3 tt-project/t2067/finish.py --dry` prints the notes section and the hand-off from the logs; without `--dry`
+   and with TTP_RESULT set it writes them (it needs all four folders removed and their entries closed).
+4. Hand-off `done`, `no_push` "clean-up and notes only, no code", outcome kept; follow-up: fasth3-t1678's 23.76 GB of
+   results on the box (ref, tf24, tf36) with no host copy; entry #8809 stays open until that is decided.
