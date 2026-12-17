@@ -12,6 +12,13 @@ fp32_dest_acc_en and math_fidelity) must still key the cache.
 The cache assertions also run on a mock device (set TT_METAL_MOCK_CLUSTER_DESC_PATH to a Wormhole or Blackhole
 cluster descriptor), so no hardware is needed for them. The output checks need a real device.
 
+The one case that cannot run on every backend is the 2D pre-all-gather op (rms_norm, "2d", stage "pre"): its reader
+merges the per-core stats with a multicast semaphore atomic, which ttsim does not implement. That case is never
+launched. It runs under a NO_DISPATCH graph capture, which builds the op without enqueueing it, and compares what the
+capture records of the device op's attributes, the inputs of the default program hash. Two configs whose recorded
+attributes are equal share one program cache key, and a consumed setting must make them differ. Its outputs are not
+checked here.
+
 The ops run on a single device: the stats tensor produced by the pre-all-gather op is passed straight to
 the post-all-gather op, which is the one-device case of the all-gather in between.
 
@@ -19,7 +26,9 @@ Each test exercises exactly one op (stage "pre" or "post"). For "post" the stats
 with a fixed config, so only the post op's program cache entry can change between the two calls.
 """
 
+import json
 import os
+from typing import Callable, NamedTuple
 
 import pytest
 import torch
@@ -75,8 +84,46 @@ def _config(device, fp32_dest_acc_en=False, math_fidelity=ttnn.MathFidelity.HiFi
 
 
 def _assert_same_output(first, second, message):
-    if not MOCK_DEVICE:
+    # A mock device computes no results and the captured 2D pre-all-gather case launches nothing (output is None).
+    if not MOCK_DEVICE and first is not None:
         assert torch.equal(first, second), message
+
+
+class _Runner(NamedTuple):
+    """run(compute_kernel_config) executes only the op under test and returns a torch tensor (None if nothing is
+    launched); check(output) validates that output against torch; cache_entries() counts the program cache keys the
+    runs so far have used."""
+
+    run: Callable
+    check: Callable
+    cache_entries: Callable[[], int]
+
+
+def _make_capture_runner(pre_op, tt_input, pre_kwargs):
+    """Runner for the 2D pre-all-gather op, which must not be launched on ttsim (see the module docstring).
+
+    Each run builds the op under a NO_DISPATCH graph capture. The capture holds one device-op node whose arguments are
+    the op attributes after the op wrapper has cleared the fields it ignores, i.e. what the default program hash is
+    computed from, so the number of distinct recorded attribute sets is the number of program cache keys used."""
+    keys = set()
+
+    def run(compute_kernel_config):
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
+        try:
+            pre_op(tt_input, dtype=ttnn.bfloat16, compute_kernel_config=compute_kernel_config, **pre_kwargs)
+        finally:
+            captured = ttnn.graph.end_graph_capture()
+        device_ops = [
+            node
+            for node in captured
+            if node.get("node_type") == "function_start" and "program_factory_type" in node.get("params", {})
+        ]
+        assert len(device_ops) == 1, f"expected one device op in the capture, got {len(device_ops)}"
+        factory = device_ops[0]["params"]["program_factory_type"]
+        assert "2D" in factory, f"use_2d_core_grid=True must build the 2D program factory, got {factory}"
+        keys.add(json.dumps(device_ops[0]["arguments"]))
+
+    return _Runner(run=run, check=lambda output: None, cache_entries=lambda: len(keys))
 
 
 def _reference(torch_input, torch_weight, is_rms):
@@ -88,8 +135,7 @@ def _reference(torch_input, torch_weight, is_rms):
 
 
 def _make_runner(device, norm, variant, stage):
-    """Returns (run, check): run(compute_kernel_config) executes only the op under test and returns a torch
-    tensor; check(output) validates that output against torch (Welford stats: sanity check only)."""
+    """Returns a _Runner for the op under test (Welford stats: sanity check only)."""
     assert stage in ("pre", "post")
     torch.manual_seed(0)
     torch_input = torch.randn((1, 1, H, W), dtype=torch.bfloat16)
@@ -127,6 +173,9 @@ def _make_runner(device, norm, variant, stage):
         columns = [0] if is_rms else [0, TILE]
         return stats[..., columns]
 
+    if stage == "pre" and variant == "2d":
+        return _make_capture_runner(pre_op, tt_input, pre_kwargs)
+
     if stage == "pre":
 
         def run(compute_kernel_config):
@@ -147,10 +196,13 @@ def _make_runner(device, norm, variant, stage):
             if not is_rms:
                 torch.testing.assert_close(output[..., 1], x.sum(-1), rtol=5e-2, atol=1.0)
 
-        return run, check
+        return _Runner(run, check, device.num_program_cache_entries)
 
-    # Fixed config, computed once, so the post op is the only thing the two calls differ on.
-    tt_stats = pre_op(tt_input, dtype=ttnn.bfloat16, compute_kernel_config=_config(device), **pre_kwargs)
+    # Fixed config, computed once, so the post op is the only thing the two calls differ on. The stats come from the
+    # default (1D) pre-all-gather op even for the 2D variant: the 2D pre op merges its partial stats with a multicast
+    # semaphore atomic, which ttsim does not implement, and the 2D post op accepts stats from either layout.
+    stats_kwargs = {key: value for key, value in pre_kwargs.items() if key != "use_2d_core_grid"}
+    tt_stats = pre_op(tt_input, dtype=ttnn.bfloat16, compute_kernel_config=_config(device), **stats_kwargs)
 
     def run(compute_kernel_config):
         out = post_op(
@@ -168,7 +220,7 @@ def _make_runner(device, norm, variant, stage):
             return
         assert_with_pcc(_reference(torch_input, torch_weight, is_rms), output.float(), 0.99)
 
-    return run, check
+    return _Runner(run, check, device.num_program_cache_entries)
 
 
 @pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["fp32_dest_off", "fp32_dest_on"])
@@ -179,15 +231,15 @@ def test_ignored_field_does_not_change_program_cache(
     device, isolate_program_cache, norm, variant, stage, field, default_value, other_value, fp32_dest_acc_en
 ):
     """Default value then a different value of an ignored field: one cache entry, identical output."""
-    run, check = _make_runner(device, norm, variant, stage)
+    runner = _make_runner(device, norm, variant, stage)
 
-    out_default = run(_config(device, fp32_dest_acc_en=fp32_dest_acc_en, **{field: default_value}))
-    check(out_default)
-    entries = device.num_program_cache_entries()
+    out_default = runner.run(_config(device, fp32_dest_acc_en=fp32_dest_acc_en, **{field: default_value}))
+    runner.check(out_default)
+    entries = runner.cache_entries()
     assert entries > 0
 
-    out_other = run(_config(device, fp32_dest_acc_en=fp32_dest_acc_en, **{field: other_value}))
-    assert device.num_program_cache_entries() == entries, f"{field} must not create a new program cache entry"
+    out_other = runner.run(_config(device, fp32_dest_acc_en=fp32_dest_acc_en, **{field: other_value}))
+    assert runner.cache_entries() == entries, f"{field} must not create a new program cache entry"
     _assert_same_output(out_default, out_other, f"{field} must not change the output")
 
 
@@ -198,15 +250,15 @@ def test_ignored_field_non_default_first_does_not_change_program_cache(
     device, isolate_program_cache, norm, variant, stage, field, default_value, other_value
 ):
     """Reverse order: the cached program was first built from a config with a non-default ignored field."""
-    run, check = _make_runner(device, norm, variant, stage)
+    runner = _make_runner(device, norm, variant, stage)
 
-    out_other = run(_config(device, **{field: other_value}))
-    check(out_other)
-    entries = device.num_program_cache_entries()
+    out_other = runner.run(_config(device, **{field: other_value}))
+    runner.check(out_other)
+    entries = runner.cache_entries()
     assert entries > 0
 
-    out_default = run(_config(device, **{field: default_value}))
-    assert device.num_program_cache_entries() == entries, f"{field} must not create a new program cache entry"
+    out_default = runner.run(_config(device, **{field: default_value}))
+    assert runner.cache_entries() == entries, f"{field} must not create a new program cache entry"
     _assert_same_output(out_other, out_default, f"{field} must not change the output")
 
 
@@ -223,10 +275,10 @@ def test_consumed_compute_config_fields_still_key_the_cache(
     """Control: the hash must still distinguish settings the factories use, so the tests above are not vacuous
     and the helper that clears the ignored fields does not clear more than those. For "post" only the post op runs
     inside the measured calls, so this exercises the post op's own hash."""
-    run, _ = _make_runner(device, norm, variant, stage)
+    runner = _make_runner(device, norm, variant, stage)
 
-    run(_config(device))
-    entries = device.num_program_cache_entries()
+    runner.run(_config(device))
+    entries = runner.cache_entries()
 
-    run(_config(device, **other_config))
-    assert device.num_program_cache_entries() > entries, f"{other_config} must still create a new cache entry"
+    runner.run(_config(device, **other_config))
+    assert runner.cache_entries() > entries, f"{other_config} must still create a new cache entry"
