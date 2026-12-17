@@ -8012,6 +8012,21 @@ handshake, and the same replay rule for the resident activation. In plan_sparse 
 activation's DRAM bytes / s; the sender's block max(read, loop + row multicast: C_LOOP0 + MC_COL_A + MC_COL_PKT per 16
 KB, measured). The audit is clean with the receivers (mask rows only); regular picks are unchanged.
 
+*SPM2 round 3 (Galaxy 290514, tree 8c2485a986c): the multicast and the forced-plan sweep.* Tests 73 / 73 (and under
+FABRIC_BIT=1), race clean on both NoCs (also FABRIC_BIT=1). The activation multicast takes gemma4's dense prefill chunk
+from 1.016 to 0.555 of tt; q36 prefill 0.355, glm down 0.695, glm gate_up 0.779. The decode cells' picks did not move
+(gemma4 decode gate_up 1.31, the QB2 indexed 1.50, kolibri 1.36, q36 decode B=8 1.12). The sweep (sp_sweep.py, debug
+hook SP_FORCE = pcn:G:ibw:res:mc:s1 over the five cells; 299 configs) shows that the resident activation is what those
+picks lacked: at the planner's own pcn / ibw, res 1 against res 0 runs gemma4 102.3 / 153.3 us, the indexed 102.3 /
+153.9, kolibri 43.1 / 63.4, q36 B=8 217 / 492. With an L1 activation, res does not change a single priced term (the
+in0 reads are not the bound), so the two price exactly the same and the tie kept the first candidate generated, res 0.
+plan_sparse now generates res 1 first, the measured preference at a tie (DESIGN 2.0 "Ties"); no price changes. Open:
+the sweep's faster configs are not the planner's picks (4 column parts x 8 groups: gemma4 93.5 us, the indexed 91.2,
+q36 B=8 176; 2 x 6 kolibri 35.2). In the model those differ from the picks by 0.01-1.4 % (all DRAM-bound at the same
+bytes), while the measured per-block time grows with ibw at res 0 (kolibri 43 / 63 / 97 / 112 us at ibw 2 / 5 / 10 /
+16): an in0 / in1 per-block mechanism the price lacks (to be measured: zone stamps on the in0 sender and the in1
+reader-writer).
+
 *tt-metal hang (SPM2, exabox 289366):* ttnn.sparse_matmul with indices and a's outer batches > 1 (e.g. a [1, 2, 32, K],
 3 ids) hangs: its in0 sender multicasts batchA x k batches, its compute loops num_active = k (sparse factory
 num_batch_compute). automatmul serves that mode (every outer batch takes the k slots); its tests compare it with torch

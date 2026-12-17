@@ -5960,7 +5960,9 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                 const int mc_max = (s > 1 && s <= int64_t(grid.first) &&
                                     G <= (int64_t(grid.first) / s) * int64_t(grid.second)) ? 1 : 0;
                 for (int mc = 0; mc <= mc_max; ++mc) {
-                for (int res = 0; res <= res_max; ++res) {
+                // (res first: tied prices keep the first candidate, and the resident activation is the measured
+                // preference at a tie: Galaxy 290514's forced-plan sweep, DESIGN 2.43 R1 round 3)
+                for (int res = res_max; res >= 0; --res) {
                 if (!spf.ok(pcn, G, ibw, res, mc)) {
                     continue;
                 }
