@@ -60,10 +60,10 @@ struct AllGatherMinimalMatmulAsyncParams {
     std::optional<float> situ_beta;
     std::optional<float> situ_linear_beta;
 
-    // Core-grid orientation: nullopt keeps the legacy `force_transpose || M > N` rule, a value pins it
-    // so the program (and its cache entry) does not depend on M. Neither this nor force_transpose is in
-    // attribute_values(): the program hash keys on the resolved orientation (resolve_transpose_core_grid),
-    // so a pinned and an unpinned call that resolve alike share one program.
+    // Core-grid orientation: nullopt keeps the legacy `force_transpose || M > N` rule (`force_transpose` alone on
+    // Fabric2D), a value pins it so the program (and its cache entry) does not depend on M. Neither this nor
+    // force_transpose is in attribute_values(): the program hash keys on the resolved orientation
+    // (resolve_transpose_core_grid), so a pinned and an unpinned call that resolve alike share one program.
     std::optional<bool> transpose_core_grid;
 
     // Input blocks reach their whole row or column of the matmul grid in one NoC multicast instead of a core-to-core
@@ -204,8 +204,8 @@ struct AllGatherMinimalMatmulAsyncParams {
     }
 };
 
-// The orientation the program is built with. M and N are the matmul's padded row count and weight width. Fabric2D
-// only runs the untransposed grid, so it is not picked there automatically.
+// The orientation the program is built with. M and N are the matmul's padded row count and weight width. On Fabric2D
+// the transposed grid keeps the core-to-core relay instead of the multicast, so it runs only when asked for.
 inline bool resolve_transpose_core_grid(
     const AllGatherMinimalMatmulAsyncParams& params, uint32_t M, uint32_t N, bool fabric_2d) {
     return params.transpose_core_grid.value_or(params.force_transpose || (M > N && !fabric_2d));
