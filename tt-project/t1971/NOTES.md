@@ -976,3 +976,23 @@ Order o1080 (12:52 PST, user msg 6773) changed nothing in this task.
   After a job's cells are done: `fasth3-cpu python_env/bin/python tt-project/t1971/sound1971.py c21-j17` (c21-j19) and
   post 'ROWS lcm cells sound on 4f60c90b109a (yyz2-c21u08)' and the VERDICT lines myself (the posters read only blx04's
   out/j17..j19).
+
+## State 16:00 PST 12-16 (run 8152, after the 4th compaction: lane chain ready to launch)
+
+- Done since 15:58 PST: `chain1971-box.sh` written (killscan clean); `stage1971-box.sh job` ran, rc 0: the job folder
+  `/mnt/raid/smarton/fasth3-c21u08/t1971` on yyz2-c21u08 holds `job/{drive1971.py e20451585d8a, fasth3_ab.py
+  63b3c38c51ae, run1971-box.sh 39418fb1a5ed}`, `in/{home.png, prompt.txt}`, `job.env`, and `out/j17/done-{st6s,fl15s,
+  fl10s,fl6s}` (their rows are posted from blx04). Ledger entry 11220 of yyz2-c21u08 names the folder and its undo.
+  All paths the body needs are on the box (checked 15:59 PST), free 208206 MiB, no HOLD file.
+- Nothing is sent to the broker yet. Launch (one chain, one job at a time, tasks 2010 and 2017 go first):
+  `ttp detach t1971-c21 --step none --idle-ok "waits on the yyz2-c21u08 broker" -- bash tt-project/t1971/chain1971-box.sh j17:5 j19:7`
+  State lines: `/home/smarton/fasth3/data/t1971/c21.state`; a try's sender log `c21-chain-<tag>.log` there; the sender's
+  records `tt-project/t1971/broker/<tag>.{job,rec}`; what comes back: `/home/smarton/fasth3/data/t1971/out/c21-<job>/`.
+- Chain exit: 0 all done, 7 tries used up (launch again with more tries: finished cells are skipped), 75 nothing sent
+  (room under 202 GiB, chips, hold, no answer: launch again later), 6 a job failed (read `c21-chain-<tag>.log`:
+  the body prints the first error lines and the last 20 log lines).
+- After a job's cells are done the chain writes `c21-<job>.sound.txt` (sound1971.py): post its `ROWS` lines as
+  'ROWS lcm cells sound on 4f60c90b109a (yyz2-c21u08)' and the VERDICT lines by the written lines (1 LU a seed; a
+  single-seed miss at 1.5x its bar or more is a real miss; tx10p4: 'proposal' or 'miss', never 'go'). A seconds row
+  from the lane carries aiclk and load1 and is never set beside a blx04 row.
+- If the driver or the body is edited: `bash tt-project/t1971/stage1971-box.sh job` again before the next send.
