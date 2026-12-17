@@ -72,3 +72,31 @@ Next:
   deliver again), write the chat message (result.json `message`) and `ttp obligation receipt o1099 "<evidence>"`.
 - Ledger entries left open: #11233 (blx04 data folder and delivery folder), #11236 (lane job folder), #11240 (reader
   folder on yyz2-c31u02, expires in 2 d).
+
+## State at 18:13 PST (coordinator update of 18:04 PST: lane route for the last two arms)
+- 6 of 8 arms + reference delivered (ROWS 2/n note, deliver log /home/smarton/fasth3/data/t2028/deliver-180156.log).
+- Update of 18:04 PST (wins over the spec): if blx04's stream still holds the chain at 18:25 PST, say in a note what the
+  two cache entries need and, where they fit with 200 G free on the lane, copy them to our lane folder and run the
+  arms through the lane's broker (600 s a job at most; split the 50-step arm only if it cannot fit); deliver each arm
+  as it is read with a `ROWS mallow harry (k/n)` note. Acked and the sizes note is posted (18:12 PST).
+- Measured: base full H3 entry /home/smarton/fasth3/data/t1981/dit_cache/minimax-h3/transformer_resident_adaln
+  (dir TP4_0_SP8_1_mesh4x8_bf16) 63 GiB, 535 files; old 10Eros entry comfy_pruned_q7a_40265608072_resident_adaln
+  39 GiB, 531 files, and its file /home/sulphur/models/q7/q7a.safetensors (40265608072 bytes) is not on the lane.
+  Lane /mnt/raid: 268 G free at 18:10 PST (floor 200 G): base fits alone (205 G left); old 10Eros with its file does not.
+- Copy from blx04 to the lane is too slow: one 147 MiB cache file did not finish in 100 s (under 1.5 MiB/s). No copy.
+- Route left for full H3 50 on the lane (not started): the lane has the base weights ($T/models/minimax-h3/transformer),
+  so a lane job can build its own `transformer_resident_adaln` entry (63 GiB) at first load. Needed in run2028m.sh:
+  a `base` stage (leaf: $CM/transformer_resident_adaln, need none, env as run2028.sh `base)`: nothing set, arm full50,
+  STEP_CACHE=0 comes from the arm), no refusal when the cache leaf is missing for base, and the end-of-job step that
+  removes a new cache folder of 1 G or more must keep this one (else each job starts over). Check free space before:
+  refuse under 265 G. The cache build may not fit one 570 s job: tensor files already written are reused, so send
+  again (chainm2028.sh form: tag c21-base-<n>, stages base:full50:42; rc 7 = out of time, send again). The first clip
+  of full50 needs 230 s after the load. After the clip is fetched: remove the lane's transformer_resident_adaln entry
+  (ours, 63 GiB) so the lane is back at its free space, and say so in the ledger (#11236).
+  Lane clips are labelled tree 4f60c90b109a. If blx04's stream ends first, the blx04 chain renders both (its jobs skip
+  clips that are there).
+- Old 10Eros: stays on the blx04 chain (t2028-chain, pid 2142402), users first.
+- When chain.done exists or an arm is in:
+  `bash tt-project/t2028/after2028.sh /home/smarton/fasth3/data/t2028/chain.done 3/n "c-old10eros-4 f-h3-full-50" 60`
+  (for a lane arm use its own marker file and name; arms.tsv row f gets yyz2-c21u08 / 4f60c90b109a only by hand:
+  after2028.sh maps rows d, e, h only).
