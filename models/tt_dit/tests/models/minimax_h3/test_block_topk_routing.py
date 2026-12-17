@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """BlockTopKRouting (models/tt_dit/layers/block_topk_routing.py) on device vs its torch mirror, on VSA geometries at
-64- and 128-token tiles, with and without reference-video regions.
+64-, 128- and 256-token tiles, with and without reference-video regions.
 
 `test_pool`: tile means vs the mirror, and their gather: every device holds every shard. `test_route`: the tile mask
 against tie-robust top-k bounds in every region, with exact ties in the data, `k = k_max`, a cached second call, and
@@ -12,7 +12,9 @@ row counts, each as the instance built at its rows, bit for bit, with no new pro
 call, a two-call capture replayed back to back and a following all-gather complete. `test_traced_replays`: two
 consecutive calls captured once and replayed back to back reproduce eager, also after an in-place request swap.
 `test_repeated_calls`: many eager calls and trace replays all reproduce the first call (the per-call unit claims, unit
-pages and completion flags).
+pages and completion flags). `test_capacity_budget`: VSAPrepass at the ref2va top rung with a reference keep rate fits
+the route's L1 budget and routes as an instance at the request's rows. `test_eager_width_follows_request`: an eager
+pre-pass call sorts as wide as its request's regions, a traced one as wide as any request of its rows.
 
 Run (Galaxy): pytest models/tt_dit/tests/models/minimax_h3/test_block_topk_routing.py -k 4x8 -s --tb=short
 """
@@ -28,7 +30,14 @@ from loguru import logger
 import ttnn
 
 from ....layers.block_topk_routing import BlockTopKRouting, RoutingRegion, RoutingRequest, torch_reference
-from ....models.transformers.minimax_h3.vsa_prepass import MAX_REGIONS, _round_up, compute_topk, vsa_routing_request
+from ....models.transformers.minimax_h3.vsa_prepass import (
+    MAX_REGIONS,
+    MiniMaxH3VSAConfig,
+    VSAPrepass,
+    _round_up,
+    compute_topk,
+    vsa_routing_request,
+)
 from ....parallel.manager import CCLManager
 from ....pipelines.minimax_h3.vsa_geometry import build_vsa_geometry, vsa_min_padded_len
 from ....utils.tensor import from_torch
@@ -80,12 +89,15 @@ SWAPPED_IN = (300, 0, 200, (8, 32, 32))
 # SWAPPED_IN with a reference-video region: the same number of regions as REGIONS, a different k in each.
 SWAPPED_IN_REGIONS = (300, (2, 8, 8), 200, (8, 32, 32))
 TAU_OF_ROW_SCALE = 2.0**-10
-TILE_TOKENS = pytest.mark.parametrize("tile_tokens", [64, 128])
+TILE_TOKENS = pytest.mark.parametrize("tile_tokens", [64, 128, 256])
+REF2VA_TOP_RUNG = 326656
 
 QUICK = [
     pytest.param((512, 0, 0, (8, 16, 16)), 18944, id="quick-aligned"),
     pytest.param((70, 5, 130, (9, 10, 13)), 20224, id="quick-ragged-straggler"),
 ]
+# 2432 rows per shard, 9.5 tiles of 256; at 256-token tiles the video's last tile holds 224 tokens.
+RAGGED_256 = [pytest.param((70, 5, 130, (8, 16, 15)), 19456, id="quick-ragged-256")]
 # Two regions: a ragged reference video between dense runs, and the 15 s served request with its reference video.
 REGIONS = [
     pytest.param((70, 5, (5, 12, 14), 130, (9, 10, 13)), 20224, id="quick-regions"),
@@ -117,14 +129,16 @@ def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
 class _Case:
     """One geometry on the mesh: its routing request, sharded Q/K/V on host and device, and readback helpers."""
 
-    def __init__(self, mesh_device, sp_axis, tp_axis, geometry, *, seed: int, tie: bool) -> None:
+    def __init__(
+        self, mesh_device, sp_axis, tp_axis, geometry, *, seed: int, tie: bool, ref_keep_rate: float = REF_KEEP_RATE
+    ) -> None:
         self.mesh_device, self.sp_axis, self.tp_axis = mesh_device, sp_axis, tp_axis
         self.geometry = geometry
         sp = geometry.sp_factor
         self.rows = geometry.rows_per_shard
         self.tile_tokens = geometry.tile_size
         self.nb_pad = _round_up(geometry.tiles_per_shard, 32)
-        self.request = vsa_routing_request(geometry, self.nb_pad, SPARSITY, REF_KEEP_RATE)
+        self.request = vsa_routing_request(geometry, self.nb_pad, SPARSITY, ref_keep_rate)
         self.k = max(region.k for region in self.request.regions)
         self.k_max = compute_topk(SPARSITY, geometry.n_tiles)
 
@@ -146,8 +160,10 @@ class _Case:
     def reference(self) -> dict:
         return torch_reference(*self.shards, self.request, self.tile_tokens)
 
-    def to_host(self, t: ttnn.Tensor) -> torch.Tensor:
-        """Per-device [1, ...] -> [S, TP, ...], replicas along TP checked identical, first replica returned."""
+    def to_host(self, t: ttnn.Tensor, rows: int | None = None) -> torch.Tensor:
+        """Per-device [1, ...] -> [S, TP, ...], replicas along TP checked identical, first replica returned. With
+        ``rows``, only the first ``rows`` of dim -2 are checked and returned (a capacity call leaves the rest unwritten).
+        """
         dims = [None, None]
         dims[self.sp_axis] = 0
         dims[self.tp_axis] = 1
@@ -158,7 +174,7 @@ class _Case:
             ),
         )
         tp = tuple(self.mesh_device.shape)[self.tp_axis]
-        out = out.reshape(out.shape[0], tp, out.shape[1] // tp, *out.shape[2:])
+        out = out.reshape(out.shape[0], tp, out.shape[1] // tp, *out.shape[2:])[..., :rows, :]
         assert all(torch.equal(out[:, 0], out[:, i]) for i in range(1, tp)), "TP replicas differ"
         return out[:, 0]
 
@@ -252,7 +268,7 @@ def _tile_rows(case: _Case) -> tuple[torch.Tensor, torch.Tensor]:
 
 @GALAXY_RING
 @TILE_TOKENS
-@pytest.mark.parametrize(("segments", "rung"), QUICK + REGIONS[:1])
+@pytest.mark.parametrize(("segments", "rung"), QUICK + RAGGED_256 + REGIONS[:1])
 def test_pool(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, segments, rung, tile_tokens, reset_seeds):
     sp = tuple(mesh_device.shape)[sp_axis]
     case = _Case(mesh_device, sp_axis, tp_axis, _geometry(segments, sp, rung, tile_tokens), seed=0, tie=False)
@@ -281,7 +297,7 @@ def test_pool(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, segme
 
 @GALAXY_RING
 @TILE_TOKENS
-@pytest.mark.parametrize(("segments", "rung"), QUICK + REGIONS)
+@pytest.mark.parametrize(("segments", "rung"), QUICK + RAGGED_256 + REGIONS)
 def test_route(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, segments, rung, tile_tokens, reset_seeds):
     sp = tuple(mesh_device.shape)[sp_axis]
     case = _Case(mesh_device, sp_axis, tp_axis, _geometry(segments, sp, rung, tile_tokens), seed=0, tie=True)
@@ -327,7 +343,7 @@ def test_route(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, segm
 
 @GALAXY_RING
 @TILE_TOKENS
-@pytest.mark.parametrize(("segments", "rung"), QUICK + REGIONS[:1])
+@pytest.mark.parametrize(("segments", "rung"), QUICK + RAGGED_256 + REGIONS[:1])
 def test_coarse(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, segments, rung, tile_tokens, reset_seeds):
     sp = tuple(mesh_device.shape)[sp_axis]
     case = _Case(mesh_device, sp_axis, tp_axis, _geometry(segments, sp, rung, tile_tokens), seed=0, tie=False)
@@ -360,9 +376,9 @@ def test_runtime_rows(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsd
     """The QUICK geometries (two row counts of one nb_pad) through one instance built at the larger: each call's mask
     and coarse output equal the instance built at its own rows (same nb_pad and k_max) bit for bit, the mask passes
     the top-k bounds, the coarse output matches the mirror, and the second row count compiles nothing. The same calls
-    through an instance at twice the larger rows (a wider nb_pad, of which a call computes the first tiles per shard,
-    with the call's own k_max): the coarse output and the mask's computed rows and columns equal the per-rows instance
-    bit for bit, the other columns of those rows are zero, and the second row count compiles nothing."""
+    through an instance at 32 tiles more than the larger rows (a wider nb_pad, of which a call computes the first tiles
+    per shard, with the call's own k_max): the coarse output and the mask's computed rows and columns equal the per-rows
+    instance bit for bit, the other columns of those rows are zero, and the second row count compiles nothing."""
     sp = tuple(mesh_device.shape)[sp_axis]
     geometries = [_geometry(segments, sp, rung, tile_tokens) for segments, rung in (p.values for p in QUICK)]
     capacity = max(g.rows_per_shard for g in geometries)
@@ -389,7 +405,8 @@ def test_runtime_rows(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsd
         return mask, coarse
 
     shared = build(capacity)
-    wide = build(2 * capacity)
+    wide_rows = capacity + 32 * tile_tokens
+    wide = build(wide_rows)
     assert wide.nb_pad > shared.nb_pad, (wide.nb_pad, shared.nb_pad)
     assert len({g.rows_per_shard for g in geometries}) == 2, "the QUICK geometries must differ in rows"
     for i, geometry in enumerate(geometries):
@@ -415,7 +432,7 @@ def test_runtime_rows(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsd
         wide_mask, wide_coarse = case.to_host(out["block_mask"]).long(), case.to_host(out["coarse_out"]).float()
         ttnn.deallocate(out["block_mask"])
         ttnn.deallocate(out["coarse_out"])
-        wide_label = f"rows {case.rows} of {2 * capacity}"
+        wide_label = f"rows {case.rows} of {wide_rows}"
         logger.info(f"{wide_label}: {added} new programs")
         assert i == 0 or added == 0, f"{wide_label}: {added} new programs on a second row count"
         nb = case.nb_pad
@@ -580,3 +597,87 @@ def test_repeated_calls(mesh_device, sp_axis, tp_axis, num_links, topology, is_f
             assert torch.equal(mask, expected[j][d][0]), f"replay {i}, call {j}, device {d}: mask differs"
             assert torch.equal(coarse, expected[j][d][1]), f"replay {i}, call {j}, device {d}: coarse differs"
     ttnn.release_trace(mesh_device, trace_id)
+
+
+def _prepass(mesh_device, sp_axis, ccl_manager, rung: int, ref_keep_rate: float) -> VSAPrepass:
+    return VSAPrepass(
+        rung=rung,
+        sp_factor=tuple(mesh_device.shape)[sp_axis],
+        config=MiniMaxH3VSAConfig(sparsity=SPARSITY, tile_size=64, ref_keep_rate=ref_keep_rate),
+        num_heads=HEADS,
+        head_dim=HEAD_DIM,
+        mesh_device=mesh_device,
+        ccl_manager=ccl_manager,
+        sp_axis=sp_axis,
+    )
+
+
+@TRACED_RING
+@pytest.mark.parametrize("ref_keep_rate", [0.1, 1.0])
+def test_capacity_budget(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, ref_keep_rate, reset_seeds):
+    """The pre-pass at the ref2va top rung sorts no wider than the generated video, so its first call fits the route's
+    L1 budget. Its mask of the quick-regions request equals an instance's at the request's rows on the computed rows
+    and columns, and that mask passes the top-k bounds; a keep-all reference region keeps all its candidates."""
+    sp = tuple(mesh_device.shape)[sp_axis]
+    if sp != 8:
+        pytest.skip("the ref2va top rung is the 4x8 mesh's")
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    prepass = _prepass(mesh_device, sp_axis, ccl_manager, REF2VA_TOP_RUNG, ref_keep_rate)
+    logger.info(f"k_max {prepass.k_max} ({prepass.routing.kt} sorted tiles), reference {prepass.reference_tiles_max}")
+    assert prepass.k_max == compute_topk(SPARSITY, sp * prepass.tiles_per_shard), prepass.k_max
+
+    segments, rung = REGIONS[0].values
+    case = _Case(
+        mesh_device, sp_axis, tp_axis, _geometry(segments, sp, rung), seed=0, tie=False, ref_keep_rate=ref_keep_rate
+    )
+    assert case.request.regions[0].dense == (ref_keep_rate == 1.0), case.request.regions[0].k
+    prepass.update(case.geometry, traced=False)
+    out = prepass(*case.device)
+    nb = case.nb_pad
+    mask = case.to_host(out["block_mask"], rows=nb).long()
+    ttnn.deallocate(out["block_mask"])
+    ttnn.deallocate(out["coarse_out"])
+
+    own = _routing(case, ccl_manager)
+    own.update(case.request, traced=False)
+    own_mask = _routed_mask(case, own)
+    computed = mask.unflatten(-1, (sp, prepass.nb_pad))
+    assert torch.equal(computed[..., :nb], own_mask.unflatten(-1, (sp, nb))), "differs from the instance at its rows"
+    assert not computed[..., nb:].any(), "a column past the computed tiles is kept"
+    _check_mask(own_mask, _mirror_scores(case, own), case.request, f"ref_keep_rate {ref_keep_rate}")
+
+
+@GALAXY_RING
+def test_eager_width_follows_request(
+    mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, monkeypatch, reset_seeds
+):
+    """With a reference keep rate configured, a request without a reference sorts eagerly at its generated video's
+    ``k``, and after a traced update at the width of any request of the call's rows; both route the same mask."""
+    sp = tuple(mesh_device.shape)[sp_axis]
+    segments, rung = QUICK[0].values
+    case = _Case(mesh_device, sp_axis, tp_axis, _geometry(segments, sp, rung), seed=0, tie=False)
+    (region,) = case.request.regions
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    prepass = _prepass(mesh_device, sp_axis, ccl_manager, case.geometry.padded_len, REF_KEEP_RATE)
+
+    widths = []
+    call = BlockTopKRouting.__call__
+
+    def spy(self, *args, **kwargs):
+        widths.append(kwargs["k_max"])
+        return call(self, *args, **kwargs)
+
+    monkeypatch.setattr(BlockTopKRouting, "__call__", spy)
+
+    def routed(traced: bool) -> torch.Tensor:
+        prepass.update(case.geometry, traced=traced)
+        out = prepass(*case.device, coarse=False)
+        mask = case.to_host(out["block_mask"])
+        ttnn.deallocate(out["block_mask"])
+        return mask
+
+    eager, traced = routed(traced=False), routed(traced=True)
+    logger.info(f"sort widths: eager {widths[0]}, traced {widths[1]}")
+    assert widths == [region.k, prepass.k_max], (widths, region.k, prepass.k_max)
+    assert region.k < prepass.k_max, "the request must sort narrower than the rows allow"
+    assert torch.equal(eager, traced), "the sort width must not change the mask"

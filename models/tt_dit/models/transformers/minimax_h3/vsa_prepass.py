@@ -8,8 +8,9 @@ One instance per ladder rung, or one at the longest served length on the dynamic
 hold fewer rows (``BlockTopKRouting`` takes them at run time). Every buffer has a shape fixed by the rung, the SP factor
 and the local heads, and ``update`` writes a request's geometry into them in place, so the rung's trace replays for
 every request it serves.
-Each region's top-k ``k`` is data too: the selection is sized for the widest ``k`` at the call's rows (the rung's at
-the rung's rows) and reads each region's ``k`` from a device buffer.
+Each region's top-k ``k`` is data too: the selection is sized for the widest ``k`` any request at the call's rows can
+sort (the rung's at the rung's rows) and reads each region's ``k`` from a device buffer; an eager call sorts only as
+wide as its own request needs.
 
 Per device, from the local Q/K/V shards [1, H, rows, D] laid out by ``vsa_geometry`` (one tile slot per
 ``tile_size`` rows, ``rows = rung / S``), the fused ``BlockTopKRouting`` op (``models/tt_dit/layers/block_topk_routing.py``)
@@ -35,7 +36,15 @@ import torch
 import ttnn
 
 from ....layers.block_topk_routing import BlockTopKRouting, RoutingRegion, RoutingRequest
-from ....pipelines.minimax_h3.packing_ref2va import MINIMAX_H3_MAX_REFERENCE_VIDEOS
+from ....pipelines.minimax_h3.packing import (
+    MINIMAX_H3_CANVAS_MULTIPLE,
+    MINIMAX_H3_FPS,
+    MINIMAX_H3_MAX_ASPECT_RATIO,
+    MINIMAX_H3_MAX_PIXELS,
+    align_num_frames,
+    video_latent_num_frames,
+)
+from ....pipelines.minimax_h3.packing_ref2va import MINIMAX_H3_MAX_REFERENCE_VIDEOS, MINIMAX_H3_REFERENCE_CLIPS_MAX_S
 from ....pipelines.minimax_h3.vsa_geometry import VSA_BLOCK_ROWS, MiniMaxH3VSAGeometry, vsa_tile_shape
 from ....utils.torch_threads import cap_torch_threads_to_half_the_cpus
 
@@ -81,6 +90,21 @@ def region_sparsities(n_regions: int, sparsity: float, ref_keep_rate: float | No
 
 def _round_up(value: int, multiple: int) -> int:
     return -(-value // multiple) * multiple
+
+
+def reference_video_tiles_max(tile_size: int) -> int:
+    """Tiles of the largest reference-video region: MINIMAX_H3_REFERENCE_CLIPS_MAX_S seconds of video on any token grid
+    of at most the canvas area cap within the reference aspect limits, each axis rounded by up to one token."""
+    tile_t, tile_h, tile_w = vsa_tile_shape(tile_size)
+    frames = video_latent_num_frames(align_num_frames(round(MINIMAX_H3_REFERENCE_CLIPS_MAX_S * MINIMAX_H3_FPS)))
+    area = MINIMAX_H3_MAX_PIXELS // MINIMAX_H3_CANVAS_MULTIPLE**2
+    spatial = max(
+        math.ceil(h / tile_h) * math.ceil(w / tile_w)
+        for h in range(1, area + 1)
+        for w in range(1, area // h + 1)
+        if max(h, w) <= MINIMAX_H3_MAX_ASPECT_RATIO * (min(h, w) + 1) + 1
+    )
+    return math.ceil(frames / tile_t) * spatial
 
 
 def vsa_routing_request(
@@ -138,8 +162,10 @@ class VSAPrepass:
         self.tiles_per_shard = self._tiles(self.rows)
         self.nb_pad = _round_up(self.tiles_per_shard, TILE)
         self.n_blocks_pad = sp_factor * self.nb_pad
-        # The widest top-k any geometry in the rung can need: every tile a candidate of the least sparse region.
+        self.reference_tiles_max = reference_video_tiles_max(config.tile_size)
         self.k_max = self._k_max(self.rows)
+        self._request: RoutingRequest | None = None
+        self._traced = False
 
         self.routing = BlockTopKRouting(
             mesh_device=mesh_device,
@@ -162,18 +188,25 @@ class VSAPrepass:
         return -(-rows // self.config.tile_size)
 
     def _k_max(self, rows: int) -> int:
-        sparsities = [self.config.sparsity]
-        if self.config.ref_keep_rate is not None:
-            sparsities.append(1.0 - self.config.ref_keep_rate)
-        return compute_topk(min(sparsities), self.sp_factor * self._tiles(rows))
+        """The widest top-k a region of a geometry of `rows` can sort: the generated video's over every tile, a
+        reference video's over at most `reference_tiles_max`. A region that keeps every candidate does not sort."""
+        sparsity, keep_rate = self.config.sparsity, self.config.ref_keep_rate
+        if sparsity <= 0.0:
+            return 1
+        tiles = self.sp_factor * self._tiles(rows)
+        widths = [compute_topk(sparsity, tiles)]
+        if keep_rate is not None and keep_rate < 1.0:
+            widths.append(compute_topk(1.0 - keep_rate, min(self.reference_tiles_max, tiles)))
+        return max(widths)
 
     @cap_torch_threads_to_half_the_cpus()
     def update(self, geometry: MiniMaxH3VSAGeometry, *, traced: bool) -> None:
         """Write one request's geometry into the rung's buffers; in place when `traced`, so a captured trace replays."""
         assert geometry.padded_len <= self.rung and geometry.sp_factor == self.sp_factor, "the geometry must fit"
         assert geometry.tile_size == self.config.tile_size, (geometry.tile_size, self.config.tile_size)
-        request = vsa_routing_request(geometry, self.nb_pad, self.config.sparsity, self.config.ref_keep_rate)
-        self.routing.update(request, traced=traced)
+        self._request = vsa_routing_request(geometry, self.nb_pad, self.config.sparsity, self.config.ref_keep_rate)
+        self._traced = traced
+        self.routing.update(self._request, traced=traced)
 
     def __call__(
         self,
@@ -185,5 +218,9 @@ class VSAPrepass:
     ) -> dict:
         rows = q.shape[2]
         assert rows <= self.rows and q.shape[1] == self.num_heads, (q.shape, self.rows, self.num_heads)
-        # The widest top-k a geometry of these rows can need, so the sort follows the call's rows.
-        return self.routing(q, k, v, coarse=coarse, k_max=self._k_max(rows))
+        # A captured call replays for every request of these rows, so it sorts as wide as any of them can need.
+        if self._traced:
+            k_max = self._k_max(rows)
+        else:
+            k_max = max((region.k for region in self._request.regions if not region.dense), default=1)
+        return self.routing(q, k, v, coarse=coarse, k_max=k_max)

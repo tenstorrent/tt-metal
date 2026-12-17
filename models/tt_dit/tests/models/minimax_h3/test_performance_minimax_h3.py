@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 
 import pytest
@@ -157,13 +158,13 @@ REF2VA_MESHES = [
 ]
 
 
-def _reference_video(width: int, height: int, duration_s: float, *, with_audio: bool = True) -> MiniMaxH3Reference:
+def _reference_video(width: int, height: int, duration_s: float) -> MiniMaxH3Reference:
     """The clip at `REFERENCE_PATH` when set, else a synthetic fractal clip at the canvas size."""
     if REFERENCE_PATH is None:
-        return create_fractal_video(width, height, duration_s, with_audio=with_audio)
+        return create_fractal_video(width, height, duration_s)
     if not os.path.isfile(REFERENCE_PATH):
         pytest.fail(f"REFERENCE_PATH={REFERENCE_PATH} is not a file")
-    return reference_from_video_file(REFERENCE_PATH, with_audio=with_audio)
+    return reference_from_video_file(REFERENCE_PATH)
 
 
 def ref2va_references(ref_set: str, width: int, height: int, duration_s: float) -> list[MiniMaxH3Reference]:
@@ -176,7 +177,7 @@ def ref2va_references(ref_set: str, width: int, height: int, duration_s: float) 
         sounded = _reference_video(width, height, duration_s)
         return [
             MiniMaxH3Reference(image=create_fractal_image(512, 512)),
-            _reference_video(width, height, duration_s, with_audio=False),
+            dataclasses.replace(sounded, audio=None, sample_rate=None),
             MiniMaxH3Reference(audio=sounded.audio, sample_rate=sounded.sample_rate),
         ]
     raise ValueError(ref_set)

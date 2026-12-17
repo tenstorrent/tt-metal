@@ -26,6 +26,7 @@ from tracy import signpost
 import ttnn
 from models.common.utility_functions import is_blackhole
 
+from ....models.transformers.minimax_h3.agmm_config import agmm_pins
 from ....models.transformers.minimax_h3.attention_minimax_h3 import MiniMaxH3Attention, prepare_rope_tables
 from ....models.transformers.minimax_h3.token_refiner_minimax_h3 import MiniMaxH3TokenRefiner
 from ....models.transformers.minimax_h3.transformer_block_minimax_h3 import MiniMaxH3TransformerBlock
@@ -46,6 +47,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import MINIMAX_H3_BUCKET_LADDE
 from ....pipelines.minimax_h3.policy import align_num_frames
 from ....pipelines.minimax_h3.vsa_geometry import build_vsa_geometry, vsa_min_padded_len
 from ....utils.check import assert_quality
+from ....utils.device_constants import WORMHOLE_COMPUTE_GRID
 from ....utils.tensor import bf16_tensor, bf16_tensor_2dshard, from_torch, local_device_to_torch
 from ....utils.test import skip_if_unsupported_num_links
 from .common import (
@@ -614,6 +616,18 @@ def test_minimax_h3_transformer_dynamic_length_rejects_trace(
     )
     with expect_error(RuntimeError, "eager-only"):
         tt_model(**inputs.tt, traced=True)
+
+
+def test_agmm_pins_optional_layer_missing_on_wormhole(expect_error) -> None:
+    """VSA's gate projection has no Wormhole pin: an optional lookup returns None, a required one raises."""
+    kwargs = dict(
+        full_grid=ttnn.CoreCoord(*WORMHOLE_COMPUTE_GRID),
+        num_links=2,
+        compute_kernel_config=ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi2),
+    )
+    assert agmm_pins(5376, 1792, required=False, **kwargs) is None
+    with expect_error(ValueError, r"no pinned AGMM blocking for \(K, N\)=\(5376, 1792\)"):
+        agmm_pins(5376, 1792, **kwargs)
 
 
 # ---- full-depth run with the real checkpoint ----

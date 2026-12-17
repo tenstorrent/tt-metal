@@ -268,7 +268,7 @@ class MiniMaxH3Attention(Module):
             self._qkv_pins = agmm_pins(hidden_size, 3 * self.inner_dim // tp_factor, **pin_kwargs)
             self._out_pins = agmm_pins(self.inner_dim, hidden_size // tp_factor, **pin_kwargs)
             if vsa_config is not None:
-                self._gate_pins = agmm_pins(hidden_size, self.inner_dim // tp_factor, **pin_kwargs)
+                self._gate_pins = agmm_pins(hidden_size, self.inner_dim // tp_factor, required=False, **pin_kwargs)
         if dynamic_length and self.use_ring:
             grid = compute_grid_key(full_grid)
             if grid not in DYNAMIC_RING_SDPA_CHUNKS:

@@ -25,7 +25,8 @@ candidate tiles with its own ``k``. A scored Q tile keeps, in every region, each
 reaches its k-th largest score in that region (ties at the k-th value are all kept), plus every exempt tile; an
 unscored Q tile keeps every tile (a dense row) when it holds a real token, and nothing when it is a pad tile. A call
 runs the program once with the pool phase and the first region, then a route-only program per further region on the
-same pooled tensors, and ORs the masks.
+same pooled tensors, and ORs the masks. A dense region, one that keeps all its candidates (``k`` equal to their
+count), is not sorted: its candidates are kept as exempt tiles.
 
 ``update`` writes a request's geometry and each region's ``k`` into buffers whose shapes depend only on the constructor
 arguments, in place when traced, so one capture replays for every request with the same number of regions; the sort
@@ -83,6 +84,10 @@ class RoutingRegion:
 
     candidate: torch.Tensor
     k: int
+
+    @property
+    def dense(self) -> bool:
+        return self.k == int(self.candidate.sum())
 
 
 @dataclass(frozen=True)
@@ -262,8 +267,9 @@ class BlockTopKRouting:
         n_regions = len(request.regions)
         assert 1 <= n_regions <= self.max_regions, (n_regions, self.max_regions)
         for region in request.regions:
-            assert 1 <= region.k <= min(self.k_max, int(region.candidate.sum())), (region.k, self.k_max)
-        self._k = max(region.k for region in request.regions)
+            assert 1 <= region.k <= int(region.candidate.sum()), region.k
+            assert region.dense or region.k <= self.k_max, (region.k, self.k_max)
+        self._k = max((region.k for region in request.regions if not region.dense), default=1)
         self._n_regions = n_regions
         device = self.mesh_device
         sharded = [self.sp_axis, None, None, None]
@@ -288,10 +294,12 @@ class BlockTopKRouting:
             mesh_axes=sharded,
         )
         for r, region in enumerate(request.regions):
-            cand_bias = torch.where(region.candidate.reshape(-1), 0.0, EXCLUDED)
-            col_bias = torch.where(exempt, INCLUDED, cand_bias)
+            candidate = region.candidate.reshape(-1)
+            cand_bias = torch.where(candidate, 0.0, EXCLUDED)
+            included = exempt | candidate if region.dense else exempt
+            col_bias = torch.where(included, INCLUDED, cand_bias)
             kth_index = torch.zeros(1, 1, 1, KTH_INDEX_WORDS, dtype=torch.int32)
-            kth_index[..., 0] = region.k - 1
+            kth_index[..., 0] = 0 if region.dense else region.k - 1
             upload(self.cand_t[r], cand_bias.reshape(1, 1, nbg, 1).expand(1, 1, nbg, TILE).contiguous())
             upload(self.col_bias[r], col_bias.reshape(1, 1, 1, nbg).expand(1, 1, TILE, nbg).contiguous())
             upload(self.kth_index[r], kth_index, dtype=ttnn.uint32, layout=rm)
@@ -727,8 +735,8 @@ class BlockTopKRouting:
         """``block_mask`` uint32 [1, H, nb_pad, S * nb_pad] (tiles), ``block_counts`` uint32
         [1, 1, 1, S * nb_pad * tile_tokens / 64] (64-row blocks) and ``coarse_out`` [1, 1, rows, H * D] at the call's
         rows (each tile's coarse output on all its rows, heads concatenated; None without ``coarse``). The caller owns
-        and deallocates ``block_mask`` and ``coarse_out``. ``k_max`` bounds the top-k of this call (at least every
-        region's ``k``; default the constructor's).
+        and deallocates ``block_mask`` and ``coarse_out``. ``k_max`` bounds the top-k of this call (at least the ``k``
+        of every region that is not dense; default the constructor's).
 
         The gathered ``kv_g`` is the CCL manager's ping-pong buffer, fetched once per call (the route-only passes of
         further regions reuse it): consecutive calls alternate between its two buffers, so a peer's push for the next

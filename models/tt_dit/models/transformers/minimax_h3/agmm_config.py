@@ -216,16 +216,20 @@ def agmm_pins(
     num_links: int,
     compute_kernel_config: ttnn.WormholeComputeKernelConfig,
     mode: AgmmMode | str | None = None,
-) -> dict[str, AgmmPin]:
+    required: bool = True,
+) -> dict[str, AgmmPin] | None:
     """The AGMM program of a `(K, N)` layer per length class in `mode` (`resolve_agmm_mode`): the mode's pin for
     the layer, else its ACCURATE pin. `compute_kernel_config` is the caller's, with the pin's Dst accumulation.
-    Classes with the same blocking share one pin."""
+    Classes with the same blocking share one pin. A layer the grid's table does not pin raises, or returns None
+    when not `required`."""
     device_grid = compute_grid_key(full_grid)
     if device_grid not in AGMM_PINS:
         raise ValueError(f"dynamic_length has no pinned AGMM blockings for the {device_grid} compute grid")
     pins_by_mode = AGMM_PINS[device_grid]
     layer = pins_by_mode.get(resolve_agmm_mode(mode), {}).get((k, n)) or pins_by_mode[AgmmMode.ACCURATE].get((k, n))
     if layer is None:
+        if not required:
+            return None
         raise ValueError(f"dynamic_length has no pinned AGMM blocking for (K, N)={(k, n)}; TP=4 layouts only")
     layer = _pin_override(k, n, layer)
     grid = agmm_worker_grid(full_grid, layer.transpose_core_grid, num_links)
