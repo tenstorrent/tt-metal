@@ -10359,6 +10359,17 @@ F = the fast readers, S = the slowest, the busiest door's FIFO):
   fabric on, 551: no price moves. On every suite cell the read is hidden behind the last block (2D bias_m32 forced: the
   bias lands 0.72 us after the last in1 block, against 0.70 us of the first subblock's compute; the writers' tail binds).
 
+**Merged with tcheda/automatmul 5ae5e0daca8 (HRV2, FIT3, R2D, USE2, GCL2; b80cbb15745).** One conflict (cost1d.cpp
+span_closed: FIT-3's posted-output tail beside PLN2's bias wait, both kept); this section renumbered 2.51 -> 2.54
+(USE2 2.51, GCL2 2.52, HRV2 2.53). Offline against 5ae5e0daca8: 332 runs 1 pick / 8 prices, 498 per-die 3 / 9 (qb2
+sub86o d1-d3, measured above), fabric on 3 / 7 (glx il_q27_inproj, qb2 sub86o (measured above), glx tra_m32). The one
+move the base's changes add: **glx tra_m32 prep pcn 1 ibw 16 -> pcn 2 ibw 16 1x2** (both tt near; 13.865 -> 13.819, the
+door factor between grid points at the 75 W Galaxy's solved clock; FIT3 measured the pair a tie, §2.48); its forced
+ABBA is in the Galaxy job (290746). Accuracy (551): stamped -0.00744 / 0.06446 -> -0.00747 / 0.06438 (glx
+il_q27_inproj +0.026 / +0.011, glx sub84 -0.015, glx tra_m32 -0.008 closer), solved +0.00617 / 0.05576 -> +0.00612 /
+0.05584. krn audit fabric off 830 / 858 clean, on 830 / 857 clean, batched 192 clean both, coverage clean but the 12
+GCL refusals; determinism bit-identical (reps, fresh threads, fabric on, per-die); planning max 68 ms (cold).
+
 **PLN-4: the tile-read trb at ibw < 8 (zone stamps; not landed).** QB2 290745 (qb2-120-p03t06 d0; tree pln2_02c54d88e11,
 the stock tile reader forced by 1D_ILNOC1=0; pln2_zones.py = BLK2's zones without the output writer's; blk_cap.py
 timed a / b / c and 4 profiled calls; `scratchpad/pln2/dev/out_290745`, tools blk3 `zl.py`, `blkz_an.py`). Sustained us:
