@@ -57,9 +57,7 @@ ALWI void tile_regs_acquire() { MATH((llk_math_wait_for_dest_available())); }
  * It waits for the MATH thread to commit the DST register.
  * This is a blocking function, i.e. this function will wait until the lock is acquired.
  */
-ALWI void tile_regs_wait() {
-    PACK((llk_packer_wait_for_math_done()));
-}
+ALWI void tile_regs_wait() { PACK((llk_packer_wait_for_math_done())); }
 
 /**
  * @deprecated This function is deprecated, please use `tile_regs_release()` instead.
@@ -116,7 +114,8 @@ enum class DstClient : std::uint8_t {
  * Lends the current Dest section from its owner FROM to TO (Quasar only). FROM is MATH between
  * tile_regs_acquire and tile_regs_commit, or PACK between tile_regs_wait and tile_regs_release.
  * TO is UNPACK, for unpack-to-dest copies, or SFPU. Call it on every thread, like the other
- * tile_regs_* calls; only FROM and TO do any work.
+ * tile_regs_* calls; only FROM and TO do any work. The loan always runs, whether or not the kernel
+ * unpacks to Dest (UnpackToDestEn): the API that writes Dest picks its route, not the kernel.
  *
  * NOTE: Until tile_regs_return, FROM must not touch Dest, and no thread can start a second loan.
  *
@@ -126,9 +125,7 @@ enum class DstClient : std::uint8_t {
 template <DstClient FROM, DstClient TO>
 ALWI void tile_regs_borrow() {
 #ifdef ARCH_QUASAR
-    if constexpr (TO != DstClient::UNPACK || UnpackToDestEn) {
-        _llk_tile_regs_borrow_<FROM, TO>();
-    }
+    _llk_tile_regs_borrow_<FROM, TO>();
 #endif
 }
 
@@ -140,9 +137,7 @@ ALWI void tile_regs_borrow() {
 template <DstClient FROM, DstClient TO>
 ALWI void tile_regs_return() {
 #ifdef ARCH_QUASAR
-    if constexpr (TO != DstClient::UNPACK || UnpackToDestEn) {
-        _llk_tile_regs_return_<FROM, TO>();
-    }
+    _llk_tile_regs_return_<FROM, TO>();
 #endif
 }
 

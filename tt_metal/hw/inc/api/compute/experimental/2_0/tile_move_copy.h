@@ -45,14 +45,6 @@ constexpr void copy_check() {
         !direct || llk_direct_path_format<Format, is_fp32_dest_acc_en>(),
         "copy_direct_to_dest: unpack-to-Dest takes only a 32-bit register format (Blackhole: Float32 at fp32 Dest, "
         "Int32, UInt32; Quasar: Float32 at a 32-bit Dest); use copy_src_to_dest_*.");
-#ifdef ARCH_QUASAR
-    // tile_regs_borrow<MATH, UNPACK> is a no-op unless the kernel unpacks to Dest, so the caller's borrow would not
-    // sync the unpacker's Dest writes.
-    static_assert(
-        !direct || UnpackToDestEn,
-        "copy_direct_to_dest (Quasar): the kernel must unpack to Dest: give the source DFB UnpackMode::UnpackToDest "
-        "on the host.");
-#endif
 }
 
 template <bool direct, bool is_fp32_dest_acc_en, DataFormat Format, TensorShape Shape>
@@ -144,9 +136,10 @@ ALWI void copy_src_to_dest_init(
  *
  * Blackhole: only a 32-bit register format: Float32 at fp32 Dest, Int32, UInt32 (compile-time checked).
  * Quasar: the unpacker writes Dest through the UNP_DEST MOP; no math side. Float32 at a 32-bit Dest only
- * (static_assert); full 32x32 tiles only; no transpose. The source DFB must be UnpackMode::UnpackToDest on the host
- * (static_assert on UnpackToDestEn). Re-init when another op ran in between (Quasar rule). No uninit. For any other
- * format use copy_src_to_dest_init.
+ * (static_assert); full 32x32 tiles only; no transpose. This API picks the unpack-to-Dest route, whatever the
+ * host's UnpackMode for the source DFB (the kernel-wide UnpackToDestEn flag is not used), so a kernel can mix it with
+ * Src-path ops and the source can be a LocalTensorAccessor. Re-init when another op ran in between (Quasar rule). No
+ * uninit. For any other format use copy_src_to_dest_init.
  *
  * The copies do not borrow Dest. The caller must wrap them in ONE tile_regs_borrow<DstClient::MATH,
  * DstClient::UNPACK>() / tile_regs_return<DstClient::MATH, DstClient::UNPACK>() pair (a no-op on Blackhole), then run
