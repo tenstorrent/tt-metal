@@ -913,8 +913,8 @@ def test_sampler_is_euler_unless_the_switch_or_a_listed_job_says_lcm(monkeypatch
 def test_the_lcm_step_runs_on_the_device_by_default_only_for_the_listed_erosmax_job(expect_error):
     """Unset, only ErosMax's 10 s 3 + 2 and 8 + 3 LCM first+last-frame jobs, its 10 s 8 + 3 start-frame and text-only
     jobs, its 5 s 8 + 3 start-frame and text-only jobs and its 10 s 4 + 3 first+last-frame job, its 6 s 8 + 3
-    start-frame job and its 15 s 8 + 3 first+last-frame job, from 2/3 size steps, run on the device. `=0` turns it off
-    there too, `=1` on for any job; any other value raises."""
+    start-frame job, its 15 s 8 + 3 first+last-frame job and its 10 s 4 + 3 start-frame job, from 2/3 size steps,
+    run on the device. `=0` turns it off there too, `=1` on for any job; any other value raises."""
     env = {policy.SAMPLER_ENV: "lcm", policy.LOWRES_SCALE_ENV: "2/3", policy.LOWRES_UPSCALE_ENV: "learned"}
     five, ten, six, fifteen, four, eight = (
         p.video_latent_num_frames(policy.get_num_frames(seconds)) for seconds in (5, 10, 6, 15, 4, 8)
@@ -930,6 +930,7 @@ def test_the_lcm_step_runs_on_the_device_by_default_only_for_the_listed_erosmax_
         (ten, both, (4, 4, 3)),
         (six, ("first",), (8, 8, 3)),
         (fifteen, both, (8, 8, 3)),
+        (ten, ("first",), (4, 4, 3)),
     ):
         assert policy.lcm_device_step(env, eros, anchors, recipe, size, frames)
         off = {**env, policy.LCM_DEVICE_STEP_ENV: "0"}
@@ -950,6 +951,9 @@ def test_the_lcm_step_runs_on_the_device_by_default_only_for_the_listed_erosmax_
         (env, eros, both, (3, 3, 2), size, five),
         (env, eros, (), (8, 8, 3), size, six),
         *((env, eros, ("first",), (8, 8, 3), size, frames) for frames in (four, eight, fifteen)),
+        *((env, eros, ("first",), (4, 4, 3), size, frames) for frames in (five, six, fifteen)),
+        (env, eros, (), (4, 4, 3), size, ten),
+        ({**env, policy.SAMPLER_ENV: "euler"}, eros, ("first",), (4, 4, 3), size, ten),
     ):
         assert not policy.lcm_device_step(other_env, *other), other
         assert policy.lcm_device_step({**other_env, policy.LCM_DEVICE_STEP_ENV: "1"}, *other), other
