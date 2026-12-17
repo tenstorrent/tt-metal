@@ -53,7 +53,7 @@ void SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
     const uint32_t kv_rows_per_item = operation_attributes.kv_rows_per_item;
     const uint32_t St = query.padded_shape()[2] / tt::constants::TILE_HEIGHT;
     TT_FATAL(
-        kv_rows_per_item == 0U || ttml::metal::sdpa_bw_grouping::valid_kv_rows_per_item(kv_rows_per_item, St),
+        kv_rows_per_item <= 1U || ttml::metal::sdpa_bw_grouping::valid_kv_rows_per_item(kv_rows_per_item, St),
         "SDPABackwardKV: kv_rows_per_item {} must divide the {} sequence tiles into an even number of items",
         kv_rows_per_item,
         St);

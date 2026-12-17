@@ -703,13 +703,23 @@ void SDPABackwardQProgramFactory::override_runtime_arguments(
     const auto* grad_gate_buffer = get_buffer_or_null(grad_gate_tensor);
     const auto* gated_grad_output_buffer = get_buffer_or_null(gated_grad_output_tensor);
 
-    const auto grid = tensor_args.query.device()->compute_with_storage_grid_size();
-    const QLayout row_split = plan_q(args, tensor_args);
+    // The cores with work are the ones create_descriptor() gave runtime args; re-planning here would re-run the
+    // grouping pick and the L1 query on every cache hit.
 
     auto& reader_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kReaderKernel);
     auto& writer_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kWriterKernel);
 
-    for_each_core(row_split.num_cores, static_cast<uint32_t>(grid.y), [&](const tt::tt_metal::CoreCoord& core) {
+    // The table spans the bounding box of the kernel's cores; a core in it without work has no runtime args.
+    const auto for_each_core_with_args = [&](auto&& fn) {
+        for (uint32_t x = 0; x < reader_runtime_args.size(); ++x) {
+            for (uint32_t y = 0; y < reader_runtime_args[x].size(); ++y) {
+                if (reader_runtime_args[x][y].size() != 0U) {
+                    fn(tt::tt_metal::CoreCoord{x, y});
+                }
+            }
+        }
+    };
+    for_each_core_with_args([&](const tt::tt_metal::CoreCoord& core) {
         // Update input buffers for reader kernel
         {
             auto& runtime_args = reader_runtime_args[core.x][core.y];

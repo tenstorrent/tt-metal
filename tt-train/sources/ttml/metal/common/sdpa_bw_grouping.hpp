@@ -19,9 +19,9 @@
 // ceil(pairs / cores) light/heavy pairs, a pair stepping over about St rows. Candidates must fit their circular
 // buffers in L1 (`fits`, from the program factory's CB plan); 1 is main's layout.
 //
-// Constants fitted on Blackhole p150b, 110 cores (tt-metal#69454; sdpa_bw_benchmark sweeps at Hq/Hkv/D = 6/1/256,
-// S = 2k..16k, and 8/2/128, 8/1/128 at 8k): DRAM streams at about 360 GB/s; a row step costs a little per tile
-// read plus about 2-3 us per head (dQ) or per K/V row (dK/dV), nearly independent of the head dim.
+// Constants fitted on Blackhole p300c (QuietBox 2, one chip, 110 cores) (tt-metal#69454; sdpa_bw_benchmark sweeps at
+// Hq/Hkv/D = 6/1/256, S = 2k..16k, and 8/2/128, 8/1/128 at 8k): DRAM streams at about 360 GB/s; a row step costs a
+// little per tile read plus about 2-3 us per head (dQ) or per K/V row (dK/dV), nearly independent of the head dim.
 namespace ttml::metal::sdpa_bw_grouping {
 
 constexpr double kDramBytesPerUs = 360.0e3;

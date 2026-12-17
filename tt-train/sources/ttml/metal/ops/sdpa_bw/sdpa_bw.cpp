@@ -70,7 +70,8 @@ sdpa_bw(
             /*preallocated_u_scaler=*/std::nullopt,
             gate,
             preallocated_grad_gate,
-            program_config.heads_per_item);
+            // Grouping only shares grad_Q's K/V loop; without grad_Q the Q kernel is one head per row.
+            compute_grad_q ? program_config.heads_per_item : 1U);
     }
 
     std::optional<ttnn::Tensor> grad_K;

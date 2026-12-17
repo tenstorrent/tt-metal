@@ -520,12 +520,13 @@ void compute_attn_weights_transposed(
     cb_push_back(cb_attn_weights_transposed, onetile);
 }
 
-// One row of a gradient accumulator: accum[accum_tile_base + t] (+)= A @ B[b_tile_base + t] for t in [0,
-// tiles_per_row), with A the fronted tile of cb_a, which this pops. Used for dQ += dS @ K, dV += P^T @ dO and dK +=
-// dS^T @ Q. The caller reserves cb_accum once per work item (a row per head or per K/V row) and pushes it after the
-// last update, so the row is packed out of order at its tile index (pack_l1_acc_block): plainly on its first update,
-// with the packer's L1 accumulation afterwards. cb_prev_srca is the actual previous UNPACK-A operand, so the
-// conditional reconfig skips when the formats match.
+// One row of a gradient accumulator: accum[accum_tile_base + t] (+)= A @ B[t] for t in [0, tiles_per_row), with A
+// the fronted tile of cb_a, which this pops. Used for dQ += dS @ K, dV += P^T @ dO and dK += dS^T @ Q. The caller
+// reserves cb_accum once per work item (a row per head or per K/V row) and pushes it after the last update, so the
+// row is packed out of order at its tile index: plainly on its first update, with the packer's L1 accumulation
+// afterwards. cb_prev_srca and cb_prev_pack are the actual previous UNPACK-A operand and PACK target, so the
+// conditional reconfigs skip when the formats match; the pack format and the L1-accumulate flag are set once for the
+// whole row.
 void update_grad_row(
     const uint32_t cb_a,
     const uint32_t cb_b,
@@ -533,46 +534,31 @@ void update_grad_row(
     const uint32_t tiles_per_row,
     const uint32_t block_size,
     const uint32_t accum_tile_base,
-    const uint32_t b_tile_base,
     const uint32_t cb_prev_srca,
+    const uint32_t cb_prev_pack,
     const bool do_accumulate) {
     cb_wait_front(cb_a, onetile);
 
+    pack_reconfig_data_format(cb_prev_pack, cb_accum);
+    if (do_accumulate) {
+        pack_reconfig_l1_acc(1U);
+    }
     for (uint32_t tile_idx = 0; tile_idx < tiles_per_row; tile_idx += block_size) {
         tile_regs_acquire();
         reconfig_data_format_srca(cb_prev_srca, cb_b);
         matmul_init(cb_a, cb_b, /*transpose*/ 0);
         for (uint32_t block_idx = 0; block_idx < block_size; ++block_idx) {
-            matmul_tiles(
-                cb_a,
-                cb_b,
-                /* tile_idx */ 0,
-                /* tile_idx */ b_tile_base + tile_idx + block_idx,
-                /* dst_reg_idx*/ block_idx);
+            matmul_tiles(cb_a, cb_b, /* tile_idx */ 0, /* tile_idx */ tile_idx + block_idx, /* dst_reg_idx*/ block_idx);
         }
         tile_regs_commit();
-        pack_l1_acc_block(cb_accum, /* first_block */ !do_accumulate, block_size, accum_tile_base + tile_idx);
-    }
-    cb_pop_front(cb_a, onetile);
-}
-
-// Copies num_tiles tiles from tile_base of the fronted fp32 accumulator to cb_output (in its format). The caller
-// waits for and pops the accumulator.
-void pack_accum_row_to_output(
-    const uint32_t cb_accum, const uint32_t cb_output, const uint32_t tile_base, const uint32_t num_tiles) {
-    cb_reserve_back(cb_output, num_tiles);
-
-    pack_reconfig_data_format(cb_output);
-    reconfig_data_format(cb_accum, cb_accum);
-
-    copy_init(cb_accum);
-    for (uint32_t tile_idx = 0; tile_idx < num_tiles; ++tile_idx) {
-        tile_regs_acquire();
-        copy_tile(cb_accum, tile_base + tile_idx, /* register idx */ 0);
-        tile_regs_commit();
         tile_regs_wait();
-        pack_tile(/* register idx */ 0, cb_output);
+        for (uint32_t block_idx = 0; block_idx < block_size; ++block_idx) {
+            pack_tile</* out_of_order_output = */ true>(block_idx, cb_accum, accum_tile_base + tile_idx + block_idx);
+        }
         tile_regs_release();
     }
-    cb_push_back(cb_output, num_tiles);
+    if (do_accumulate) {
+        pack_reconfig_l1_acc(0U);
+    }
+    cb_pop_front(cb_a, onetile);
 }

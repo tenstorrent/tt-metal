@@ -263,8 +263,8 @@ FORCE_INLINE void process_kv_loop(uint32_t q_row_tile) {
                 qk_tiles,
                 block_size,
                 /* accum_tile_base */ j * qk_tiles,
-                /* b_tile_base */ 0U,
                 /* cb_prev_srca */ cb_grad_query_accum,
+                /* cb_prev_pack */ cb_grad_scores,
                 /* do_accumulate */ h > 0);
 
             cb_pop_front(cb_attention_weights, onetile);
@@ -278,7 +278,7 @@ FORCE_INLINE void process_kv_loop(uint32_t q_row_tile) {
     cb_push_back(cb_grad_query_accum, q_tiles_per_item);
     cb_wait_front(cb_grad_query_accum, q_tiles_per_item);
     for (uint32_t j = 0; j < heads_per_item; ++j) {
-        pack_accum_row_to_output(cb_grad_query_accum, cb_grad_query, j * qk_tiles, qk_tiles);
+        copy_tiles_to_output(cb_grad_query_accum, cb_grad_query, j * qk_tiles, qk_tiles);
     }
     cb_pop_front(cb_grad_query_accum, q_tiles_per_item);
 
@@ -390,6 +390,7 @@ void kernel_main() {
         process_item(pair_in_seq);           // light
     }
 #else
+    static_assert(heads_per_item == 1U, "Several heads per item need light/heavy pairing");
     for (uint32_t row = 0; row < num_rows_per_core; ++row) {
         const uint32_t global_row_idx = start_idx + row;
         process_item(global_row_idx % Ht);

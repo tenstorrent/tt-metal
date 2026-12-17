@@ -140,7 +140,7 @@ FORCE_INLINE void process_item(uint32_t k_row_tile) {
         cb_wait_front(cb_value, v_tiles_per_item);
     }
 
-    // The last PACK targets of the previous item are the BF16 outputs (pack_accum_row_to_output),
+    // The last PACK targets of the previous item are the BF16 outputs (copy_tiles_to_output),
     // while every PACK target inside the loop below is Float32. Reconfigure once per item here
     // so the 2-arg (conditional) pack_reconfig calls in the loop can skip the reprogram — the
     // 1-arg form would pay an unconditional reprogram (and implicit SFPU drain) every iteration.
@@ -255,8 +255,8 @@ FORCE_INLINE void process_item(uint32_t k_row_tile) {
                         v_tiles,
                         block_size_v,
                         /* accum_tile_base */ r * v_tiles,
-                        /* b_tile_base */ 0U,
                         /* cb_prev_srca */ cb_grad_value_accum,
+                        /* cb_prev_pack */ cb_attn_weights_transposed,
                         do_accumulate);
                 }
 
@@ -270,8 +270,9 @@ FORCE_INLINE void process_item(uint32_t k_row_tile) {
                         qk_tiles,
                         block_size_q,
                         /* accum_tile_base */ r * qk_tiles,
-                        /* b_tile_base */ 0U,
                         /* cb_prev_srca */ compute_grad_value ? cb_grad_output : cb_attention_weights,
+                        // The previous PACK target: grad_V's accumulator, otherwise dS^T.
+                        /* cb_prev_pack */ compute_grad_value ? cb_grad_value_accum : cb_grad_scores_transposed,
                         do_accumulate);
                     cb_pop_front(cb_grad_attn_weights, onetile);
                 }
@@ -299,10 +300,10 @@ FORCE_INLINE void process_item(uint32_t k_row_tile) {
     // Row by row, grad_V then grad_K: the writer's order.
     for (uint32_t r = 0; r < kv_rows_per_item; ++r) {
         if constexpr (compute_grad_value) {
-            pack_accum_row_to_output(cb_grad_value_accum, cb_grad_value, r * v_tiles, v_tiles);
+            copy_tiles_to_output(cb_grad_value_accum, cb_grad_value, r * v_tiles, v_tiles);
         }
         if constexpr (compute_grad_key) {
-            pack_accum_row_to_output(cb_grad_key_accum, cb_grad_key, r * qk_tiles, qk_tiles);
+            copy_tiles_to_output(cb_grad_key_accum, cb_grad_key, r * qk_tiles, qk_tiles);
         }
     }
     if constexpr (compute_grad_value) {

@@ -67,11 +67,6 @@ const std::vector<Scenario> kScenarios = {
     {"llama70b_tp8_h8kv1d128_s8k", 1U, 8U, 1U, 8192U, 128U},
 };
 
-uint32_t env_or(const char* name, uint32_t fallback) {
-    const char* value = std::getenv(name);
-    return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : fallback;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -94,8 +89,8 @@ int main(int argc, char** argv) {
             filter = arg;
         }
     }
-    const uint32_t num_warmup = env_or("TTML_SDPA_BW_BENCH_WARMUP", 2U);
-    const uint32_t num_measure = env_or("TTML_SDPA_BW_BENCH_MEASURE", 10U);
+    const uint32_t num_warmup = benchmark_utils::env_or("TTML_SDPA_BW_BENCH_WARMUP", 2U);
+    const uint32_t num_measure = benchmark_utils::env_or("TTML_SDPA_BW_BENCH_MEASURE", 10U);
 
     autograd::ctx().open_device();
     auto* device = &autograd::ctx().get_device();
@@ -122,7 +117,9 @@ int main(int argc, char** argv) {
         const auto& attn_output = fw[0].value();
         const auto& intermediates = fw[1].value();
 
-        std::vector<double> times;
+        // Speedups are against the one-head, one-row row; the pick runs first, so its speedup prints after it.
+        std::optional<double> pick_us;
+        std::optional<double> reference_us;
         for (const auto& config : configs) {
             const auto run = [&] {
                 (void)metal::sdpa_bw(
@@ -147,25 +144,24 @@ int main(int argc, char** argv) {
             try {
                 us = benchmark_utils::time_device_avg_us(*device, num_warmup, num_measure, run);
             } catch (const std::exception& e) {
-                // A forced config the shape cannot use (validation names why).
-                fmt::print("{:<30} {:>8} {:>12}\n", sc.name, label, "rejected");
+                // A forced config the shape cannot use: validation says why.
+                const std::string what = e.what();
+                fmt::print("{:<30} {:>8} {:>12}  {}\n", sc.name, label, "rejected", what.substr(0, what.find('\n')));
                 continue;
             }
-            times.push_back(us);
-            // The pick (row 0) is timed before the one-head, one-row reference (row 1).
-            const double reference = times.size() > 1U ? times[1] : 0.0;
+            if (label == "pick") {
+                pick_us = us;
+            } else if (label == "1,1") {
+                reference_us = us;
+            }
             fmt::print("{:<30} {:>8} {:>12.1f}", sc.name, label, us);
-            if (times.size() > 1U) {
-                fmt::print(" {:>8.2f}x", benchmark_utils::speedup_x(reference, us));
+            if (reference_us.has_value()) {
+                fmt::print(" {:>8.2f}x", benchmark_utils::speedup_x(*reference_us, us));
             }
             fmt::print("\n");
-            if (times.size() == 2U) {
+            if (label == "1,1" && pick_us.has_value()) {
                 fmt::print(
-                    "{:<30} {:>8} {:>12} {:>8.2f}x\n",
-                    sc.name,
-                    "pick",
-                    "",
-                    benchmark_utils::speedup_x(times[1], times[0]));
+                    "{:<30} {:>8} {:>12} {:>8.2f}x\n", sc.name, "pick", "", benchmark_utils::speedup_x(us, *pick_us));
             }
         }
     }
