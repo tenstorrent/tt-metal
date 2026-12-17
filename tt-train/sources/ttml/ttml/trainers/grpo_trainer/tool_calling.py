@@ -84,8 +84,20 @@ class Qwen3ToolCallParser(ToolCallParser):
         return calls
 
     def tool_response_text(self, results: List[str]) -> str:
-        body = "".join(f"\n<tool_response>\n{result}\n</tool_response>" for result in results)
-        return f"\n<|im_start|>user{body}<|im_end|>\n<|im_start|>assistant\n"
+        # The reasoning block makes the template render the dummy turn the same with and without the tool messages.
+        call = {"type": "function", "function": {"name": "f", "arguments": {}}}
+        turn = [
+            {"role": "user", "content": "x"},
+            {"role": "assistant", "content": "<think>\nr\n</think>\n\n", "tool_calls": [call]},
+        ]
+        prefix = self.tokenizer.apply_chat_template(turn, tokenize=False)
+        prefix = prefix[: prefix.rindex("<|im_end|>") + len("<|im_end|>")]
+        full = self.tokenizer.apply_chat_template(
+            turn + [{"role": "tool", "content": r} for r in results], add_generation_prompt=True, tokenize=False
+        )
+        if not full.startswith(prefix):
+            raise ValueError("the chat template renders the turn differently before the tool messages")
+        return full[len(prefix) :]
 
 
 def run_tool_calls(calls: List[ToolCall], tools: Mapping[str, Tool], max_chars: int) -> List[str]:
