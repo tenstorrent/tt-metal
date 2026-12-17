@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/core_local_mem.h"
+#include "api/tensor/noc_traits.h"
 
 // Repack into a persistent padded buffer [outer, Hp, Wp, C]: fill the INTERIOR from the unpadded activation `x`
 void kernel_main() {
@@ -38,23 +42,13 @@ void kernel_main() {
     constexpr uint32_t bb2 = bb1 + h_sec;        // end of H-bot
     constexpr uint32_t bb3 = bb2 + w_sec;        // end of W-left
 
-    const uint32_t l1_base = get_write_ptr(cb_id);
+    Noc noc;
+    CircularBuffer staging(cb_id);
+    const uint32_t l1_base = staging.get_write_ptr();
     const uint32_t end = stick_start + stick_count;
 
-    // Map a global stick index to (src noc addr, dst page).
-    auto src_noc = [&](uint32_t gi) -> uint64_t {
-        if (gi < n_int) {
-            return get_noc_addr(gi, x_src);
-        } else if (gi < bb1) {
-            return get_noc_addr(gi - n_int, compact);
-        } else if (gi < bb2) {
-            return get_noc_addr(h_sec + (gi - bb1), compact);
-        } else if (gi < bb3) {
-            return get_noc_addr(2 * h_sec + (gi - bb2), compact);
-        } else {
-            return get_noc_addr(2 * h_sec + w_sec + (gi - bb3), compact);
-        }
-    };
+    // Map a global stick index to its padded-buffer page. Border sticks sit in the compact buffer in global order,
+    // so a border stick's compact page is gi - n_int.
     auto dst_page = [&](uint32_t gi) -> uint32_t {
         if (gi < n_int) {
             const uint32_t t = gi / (Hd * Wd);
@@ -95,15 +89,21 @@ void kernel_main() {
 
     for (uint32_t gi = stick_start; gi < end; gi += batch) {
         const uint32_t n = (end - gi < batch) ? (end - gi) : batch;
-        // Batch of reads: src -> L1 ring slots, one barrier.
+        // Batch of reads: src -> staging entries, one barrier.
         for (uint32_t k = 0; k < n; k++) {
-            noc_async_read(src_noc(gi + k), l1_base + k * page_size, page_size);
+            const CoreLocalMem<uint8_t> entry(l1_base + k * page_size);
+            if (gi + k < n_int) {
+                noc.async_read(x_src, entry, page_size, {.page_id = gi + k}, {});
+            } else {
+                noc.async_read(compact, entry, page_size, {.page_id = gi + k - n_int}, {});
+            }
         }
-        noc_async_read_barrier();
-        // Batch of writes: L1 ring slots -> padded pages, one barrier.
+        noc.async_read_barrier();
+        // Batch of writes: staging entries -> padded pages, one barrier.
         for (uint32_t k = 0; k < n; k++) {
-            noc_async_write(l1_base + k * page_size, get_noc_addr(dst_page(gi + k), dst), page_size);
+            noc.async_write(
+                CoreLocalMem<uint8_t>(l1_base + k * page_size), dst, page_size, {}, {.page_id = dst_page(gi + k)});
         }
-        noc_async_write_barrier();
+        noc.async_write_barrier();
     }
 }
