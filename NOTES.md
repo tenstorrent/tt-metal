@@ -192,3 +192,22 @@ Raw frames and mp4-decoded frames are not comparable: say which one a row is.
   veryfast-like, zero latency, crf 17; the tree's export writes core 165); HyperFlow 8 raw frames on this
   picture (its served clip reads 3, 0.225, 0.158/0.137 | 4, 0.332, 0.814/0.470 after serving's encoder);
   why the voice form's latents step more than the twin's. No export time measured (not allowed here).
+
+## State at 14:45 PST (run 8466): ROWS note sent, last proof cell in, hand-off
+
+- ROWS note sent 14:40 PST (text: `tmp/rows-note.txt`; its first line says 14:50 PST by mistake, corrected by a note).
+  Receipt for milestone flicker-device-rows and a progress entry recorded on o1133.
+- Authors' fp32 VAE on CPU on v6's latents (frames 0-67, yyz2-d26u08): the 46.7 MB regions.npz did not cross the link
+  (stalled at 27 MB), so the host reduced it to luma (`/tmp/t2075-reduce.py`, the same to_y as cmp2075.py; RGB scale
+  0..1, min -0.028, max 0.958) and `scratch/cmpy2075.py` compares that with the device frames:
+  rail d2 at 17k 2.155 / elsewhere 1.032 (device 2.146 / 1.060), PSNR device to authors at 17k 52.23 51.47 51.59 dB,
+  other frames median 51.32, min 49.08; reel 3.252 / 1.627 (device 3.242 / 1.657), at 17k 50.38 50.77 50.85 dB, others
+  median 50.22, min 45.42.  File `/home/smarton/fasth3/data/t2075/out/authors-v6-regions-y.npz`
+  (sha256 1c483c866066afdf9572b4126c0e0b0909f8eb1fe30e276e8c70e6922959ed2e), rows `out/reads/authors-vae-on-v6.txt`.
+  Crops `authors-vae-v6-{rail,reel}-diff.png` (`scratch/cropy2075.py`; top row authors, bottom row device, frames
+  16 17 18 19 34 35): both rows look the same, quiet at 16 and 19, thin changes on the edges at 17, 18, 34, 35.
+- `/home/smarton/fasth3-t2075` on yyz2-d26u08 removed (306 MB, all mine); no ledger entry existed for it.  The kit's
+  `read2075.sh` step authors-vae-on-v6 can no longer pull regions.npz: use the luma file above.
+- No code change: the opt-in key exists on ltx-rt (`LTX_EXPORT_PRESET=veryfast`, `LTX_EXPORT_CRF`), its test passes.
+- Next step: none in this task.  Follow-ups in result.json (why the voice form steps more; HyperFlow 8 raw frames;
+  a frames-side opt-in only with the owner's yes).
