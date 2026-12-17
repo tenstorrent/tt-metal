@@ -494,6 +494,53 @@ public:
         return num_entries;
     }
 
+#if defined(ARCH_QUASAR) && !defined(COMPILE_FOR_TRISC)
+    // Where a receiver's ring and credit words are, for a sender that writes and credits that receiver itself on a
+    // hot path instead of through write_to_receiver_head and push_back_to_receiver, which find all of this again on
+    // every call. Such a sender keeps the receiver's protocol exactly:
+    //   - A write lands at ring_noc_addr + the write cursor, after every write not credited yet, and never crosses
+    //     usable_bytes; a write that reaches usable_bytes is credited the rest of ring_bytes too, and the next one
+    //     starts at offset 0.
+    //   - A credit of `units` (L1_ALIGNMENT bytes each) adds them to the units sent and advances the write cursor by
+    //     them (modulo ring_bytes), and then increments the receiver's sent count at sent_noc_addr by them with a
+    //     posted noc_fast_atomic_increment on NOC_UNICAST_WRITE_VC, after the payload on the same VC, whose last
+    //     packet carries the NoC flush tag (issue_flush_tagged).
+    //   - The sent word (sent_addr) and cursor word (cursor_addr) hold the units sent and the cursor after the last
+    //     credit by the time the pipe is destroyed. Nothing reads them while such a sender runs, so it may keep both
+    //     itself and write them once, before the destructor.
+    //   - Free units are ring_bytes / L1_ALIGNMENT less (sent - acked) and less what is written and not credited;
+    //     the acked word is written by the receiver over the NoC, so it is read through acked_addr, the uncached
+    //     alias, and it only grows.
+    // The sent and cursor words are this core's own, cached as every credit word this class writes; the destructor
+    // writes them back to L1. Sender only, single credit lane, a receiver this core owns, and only while this pipe is
+    // alive and no other call writes or credits the receiver.
+    struct ReceiverRing {
+        uint64_t ring_noc_addr = 0;
+        uint64_t sent_noc_addr = 0;
+        uint32_t sent_addr = 0;
+        uint32_t cursor_addr = 0;
+        uint32_t acked_addr = 0;
+        uint32_t usable_bytes = 0;
+        uint32_t ring_bytes = 0;
+    };
+    FORCE_INLINE ReceiverRing receiver_ring(uint32_t receiver_idx, const Noc& noc) const {
+        ASSERT(num_credit_lanes() == 1);
+        ASSERT(owns_receiver(receiver_idx));
+        const CrossNodeSenderDFBInterface& iface = interface_.sender;
+        const uint64_t noc_base = receiver_noc_base(iface, receiver_idx, noc.get_noc_id());
+        return {
+            .ring_noc_addr = noc_base + iface.fifo_start_addr,
+            .sent_noc_addr = noc_base + remote_sent_ptr(iface, receiver_idx),
+            .sent_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(local_sent_ptr(iface, receiver_idx))),
+            .cursor_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(local_wr_offset_ptr(iface, receiver_idx))),
+            .acked_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(local_acked_ptr(iface, receiver_idx))) +
+                          MEM_L1_UNCACHED_BASE,
+            .usable_bytes = usable_offset(iface),
+            .ring_bytes = fifo_size(),
+        };
+    }
+#endif
+
 #if !defined(COMPILE_FOR_TRISC)
 
     // ------------------------------------------------------------------
@@ -890,7 +937,9 @@ public:
     // Partition-R ownership from the kernel thread config (get_num_threads / get_my_thread_id).
     // Hart tid owns receivers where r % P == tid. WH/BH report P=1, tid=0: every receiver is owned.
     FORCE_INLINE bool owns_receiver(uint32_t receiver_idx) const {
-        return (receiver_idx % get_num_threads()) == get_my_thread_id();
+        // One thread owns every receiver, without the division, which costs tens of cycles on a data-movement core.
+        const uint32_t num_threads = get_num_threads();
+        return num_threads == 1 || (receiver_idx % num_threads) == get_my_thread_id();
     }
 
     // Lock entries at the receiver's current front for direct CPU access. The pointer covers
