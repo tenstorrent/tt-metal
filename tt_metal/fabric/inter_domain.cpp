@@ -19,6 +19,7 @@
 #include "fabric_builder_context.hpp"
 #include "fabric_context.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/context/metal_env_impl.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/tt_cluster.hpp"
@@ -188,11 +189,8 @@ bool drained(const InterDomainRouterControl& c) { return !request_pending(c) && 
 
 std::vector<InterDomainPort> get_inter_domain_ports(const tt::tt_metal::distributed::MeshDevice& mesh_device) {
     const auto context = mesh_device.impl().get_context_id();
-    auto ports = tt::tt_metal::MetalContext::instance(context)
-                     .get_control_plane()
-                     .get_fabric_context()
-                     .get_builder_context()
-                     .get_inter_domain_ports();
+    const auto& fabric = mesh_device.impl().metal_env().get_control_plane().get_fabric_context();
+    auto ports = fabric.get_builder_context().get_inter_domain_ports();
     for (auto& port : ports) {
         port.context = context.get();
     }

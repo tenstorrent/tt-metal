@@ -149,7 +149,8 @@ public:
                     .mesh = *port.node.mesh_id,
                     .chip = port.node.chip_id,
                     .plane = port.plane,
-                    .action = 1u << control_plane.routing_direction_to_eth_direction(port.direction)});
+                    .action =
+                        Routing2DCodec::action_bit(control_plane.routing_direction_to_eth_direction(port.direction))});
             }
         }
         for (const auto& [asic, dev] : device_of) {
