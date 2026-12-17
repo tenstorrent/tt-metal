@@ -33,6 +33,7 @@ import ttnn
 # Reference helpers
 # ─────────────────────────────────────────────────────────────────────
 
+
 def scipy_packed_to_full(out_re: torch.Tensor, out_im: torch.Tensor) -> torch.Tensor:
     """
     Convert our scipy-packed (B, N/2) output back to a torch-style
