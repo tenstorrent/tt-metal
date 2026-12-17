@@ -503,14 +503,18 @@ def test_eltwise_binary_reuse_dest_wide_dest_quasar(
     )
 
 
-# Add and subtract into a 32-bit Dest. With DEST_TO_SRCA they keep the Dest-to-SrcA move (the move-free path is for a 16-bit Dest only): the move narrows the
-# Dest operand to the source register format, which the golden models, and a move-free add would not.
+# Add and subtract into a 32-bit Dest. With DEST_TO_SRCA, and Elwadd with DEST_TO_SRCB, they keep the Dest-to-source move (the move-free path is for a 16-bit
+# Dest only): the move narrows the Dest operand to the source register format, which the golden models, and a move-free add would not. The unpack of these
+# ids keeps the dummy dvalid (32-bit Dest), so a source register left zeroed or stale by a mismatch between the unpack and the math gate shows as a wrong sum.
 @pytest.mark.quasar
 @parametrize(
     formats=REUSE_DEST_WIDE_DEST_FORMATS,
     mathop=[MathOperation.Elwadd, MathOperation.Elwsub],
     math_fidelity=[MathFidelity.LoFi],
-    reuse_dest_type=[EltwiseBinaryReuseDestType.DEST_TO_SRCA],
+    reuse_dest_type=[
+        EltwiseBinaryReuseDestType.DEST_TO_SRCA,
+        EltwiseBinaryReuseDestType.DEST_TO_SRCB,
+    ],
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
     dest_acc=[DestAccumulation.Yes],
     tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),

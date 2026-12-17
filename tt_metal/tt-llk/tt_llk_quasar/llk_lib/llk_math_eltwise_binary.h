@@ -82,10 +82,10 @@ inline void eltwise_di_binary_func(
     }
 }
 
-/// Whether the execute of ELWADD/ELWSUB with DEST_TO_SRCA that the last @ref _llk_math_eltwise_binary_init_ on this Neo set up runs the move-free whole-tile
-/// MOP (no Dest->SrcA move). Init decides it (@ref _llk_math_eltwise_binary_reuse_dest_move_free_selected_) and execute only reads it, so an acc_to_dest or a
-/// Dest width that differs after init cannot send execute down a MOP init did not program. Per Neo like @ref eltwise_binary_issue_phase0, zero-initialised
-/// kernel thread bss.
+/// Whether the execute of ELWADD/ELWSUB with DEST_TO_SRCA, or ELWADD with DEST_TO_SRCB, that the last @ref _llk_math_eltwise_binary_init_ on this Neo set up
+/// runs the move-free whole-tile MOP (no Dest->SrcA/SrcB move). Init decides it (@ref _llk_math_eltwise_binary_reuse_dest_move_free_selected_) and execute only
+/// reads it, so an acc_to_dest or a Dest width that differs after init cannot send execute down a MOP init did not program. Per Neo like @ref
+/// eltwise_binary_issue_phase0, zero-initialised kernel thread bss.
 #ifdef ENV_LLK_INFRA
 static bool eltwise_binary_reuse_move_free = false;
 #else
@@ -93,20 +93,26 @@ inline thread_local bool eltwise_binary_reuse_move_free = false;
 #endif
 
 /// ELWADD/ELWSUB with DEST_TO_SRCA can skip the Dest->SrcA move: the unpacker zeroes SrcA, so the op accumulates SrcB straight into Dest.
+/// ELWADD with DEST_TO_SRCB can skip the Dest->SrcB move the same way, because addition commutes: the unpacker keeps the operand in SrcA and zeroes SrcB, so
+/// the op adds SrcA to Dest. ELWSUB with DEST_TO_SRCB computes operand - Dest, which has no such form, and ELWMUL has none, so they keep the move.
 template <EltwiseBinaryType ELTWISE_BINARY_TYPE, EltwiseBinaryReuseDestType reuse_dest>
 constexpr bool eltwise_binary_reuse_dest_move_free()
 {
-    return reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA &&
-           (ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWADD || ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWSUB);
+    return (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA &&
+            (ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWADD || ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWSUB)) ||
+           (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB && ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWADD);
 }
 
 /**
- * @brief The one gate for the move-free ELWADD/ELWSUB with DEST_TO_SRCA. Init asks it and stores the answer in @ref eltwise_binary_reuse_move_free.
+ * @brief The one gate for the move-free reuse-Dest ELWADD/ELWSUB with DEST_TO_SRCA and ELWADD with DEST_TO_SRCB. Init asks it and stores the answer in @ref
+ * eltwise_binary_reuse_move_free.
  *
- * Move-free needs the whole-tile MOP of @ref _llk_math_eltwise_binary_reuse_dest_move_free_mop_config_ and a SrcA the unpacker zeroed
- * (@ref _llk_unpack_unary_operand_reuse_dest_mop_config_, 16-bit Dest only). It is not taken
+ * Move-free needs the whole-tile MOP of @ref _llk_math_eltwise_binary_reuse_dest_move_free_mop_config_ and the source register that the move would fill
+ * (SrcA for DEST_TO_SRCA, SrcB for DEST_TO_SRCB) zeroed by the unpacker (@ref _llk_unpack_unary_operand_reuse_dest_mop_config_, 16-bit Dest only). The operand
+ * stays in the register the reuse type documents for it: SrcB for DEST_TO_SRCA, SrcA for DEST_TO_SRCB, so the unpacker formats are the ones callers already
+ * program. It is not taken
  * - with direct indexing, whose init programs only the DI replay;
- * - with acc_to_dest, which means Dest plus Dest plus SrcB and has no move-free form;
+ * - with acc_to_dest, which means Dest plus Dest plus the operand and has no move-free form (the fallback is the move of the reuse type, over the zeros);
  * - with a 32-bit Dest (Float32 or Int32), where the MOVD2A narrows the operand to the source register format and the move-free add would not, so those keep
  *   the move and their results. The Dest width is the one this thread last gave @ref _llk_math_srcAB_hw_configure_; before that call it is unknown and the
  *   move is kept.
@@ -564,9 +570,11 @@ inline void _llk_math_eltwise_binary_mop_config_(const MathFidelitySchedule fide
 }
 
 /**
- * @brief Sets up the whole-tile MOP of the move-free ELWADD/ELWSUB with DEST_TO_SRCA (see @ref _llk_math_eltwise_binary_reuse_dest_move_free_selected_).
+ * @brief Sets up the whole-tile MOP of the move-free ELWADD/ELWSUB with DEST_TO_SRCA and ELWADD with DEST_TO_SRCB (see @ref
+ * _llk_math_eltwise_binary_reuse_dest_move_free_selected_).
  *
- * One MOP run per tile: faces x row groups of ELW accumulating into Dest on the SrcA the unpacker zeroed, CLR_AB closes each face.
+ * One MOP run per tile: faces x row groups of ELW accumulating into Dest, the source register the move would fill zeroed by the unpacker, CLR_AB closes each
+ * face.
  *
  * @tparam ELTWISE_BINARY_TYPE: ELWADD or ELWSUB
  * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc
@@ -733,10 +741,11 @@ inline void _llk_math_eltwise_di_binary_addrmod_(const MathFidelitySchedule fide
  * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc
  * @param acc_to_dest: When true, accumulate the result into the destination register instead of overwriting
  * @note On the unpack thread (T0): for reuse_dest == NONE pair with @ref _llk_unpack_binary_operands_init_; for DEST_TO_SRCA/DEST_TO_SRCB pair with
- *       @ref _llk_unpack_unary_operand_init_ with the same Dest width. For DEST_TO_SRCB and for DEST_TO_SRCA with a 32-bit Dest its NOP only sets the dvalid of
- *       the source register that MOVD2A/B fill from Dest. For DEST_TO_SRCA with a 16-bit Dest it zeroes SrcA, and ELWADD/ELWSUB without acc_to_dest rely on
- *       that: they add SrcB into Dest with no move (@ref _llk_math_eltwise_binary_reuse_dest_move_free_selected_), so a dvalid-only unpack would add stale SrcA
- *       into Dest. On the pack thread, pair with @ref _llk_pack_init_ (T2).
+ *       @ref _llk_unpack_unary_operand_init_ with the same Dest width. With a 32-bit Dest its NOP only sets the dvalid of the source register that MOVD2A/B
+ * fill from Dest. With a 16-bit Dest it zeroes that register (SrcA for DEST_TO_SRCA, SrcB for DEST_TO_SRCB), and ELWADD/ELWSUB with DEST_TO_SRCA and ELWADD
+ * with DEST_TO_SRCB without acc_to_dest rely on that: they add the operand into Dest with no move (@ref
+ * _llk_math_eltwise_binary_reuse_dest_move_free_selected_), so a dvalid-only unpack would add a stale register into Dest. On the pack thread, pair with @ref
+ * _llk_pack_init_ (T2).
  * @note @ref _llk_math_eltwise_binary_ runs the configured op with matching template args.
  * @note Pass the source register formats: for ELWMUL, init lowers the fidelity to the highest one they can use and skips phases they
  *       cannot use. Run init again whenever either format changes: init stores the schedule it programmed (@ref eltwise_binary_issue_phase0) and
@@ -832,18 +841,19 @@ inline void _llk_math_eltwise_binary_init_(
  * @tparam ELTWISE_BINARY_TYPE: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
  * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity, must match @ref _llk_math_eltwise_binary_init_, values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @tparam reuse_dest: When not NONE, reuses the destination register as SrcA or SrcB. The MOVD2A/B instruction copies a face from dest to the source register
- * before each MOP run, except for ELWADD/ELWSUB with DEST_TO_SRCA that init ran move-free (16-bit Dest, no acc_to_dest, no direct indexing): those run one
- * whole-tile MOP with no move, on the zeroed SrcA of the unpack. For HiFi ELWMUL on 16-row faces without acc_to_dest, the loop also issues the non-accumulating
- * phase 0 of both row groups after that copy, through the ADDR_MOD_0 and ADDR_MOD_2 that init programs, and the MOP runs the remaining phases. Plain HiFi
- * ELWMUL on a four-face tile of 16-row faces without acc_to_dest does the same for phase 0 of every row group, through ADDR_MOD_0 and ADDR_MOD_3, values =
- * <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
+ * before each MOP run, except for ELWADD/ELWSUB with DEST_TO_SRCA and ELWADD with DEST_TO_SRCB that init ran move-free (16-bit Dest, no acc_to_dest, no direct
+ * indexing): those run one whole-tile MOP with no move, on the source register the unpack zeroed (SrcA for DEST_TO_SRCA, SrcB for DEST_TO_SRCB). For HiFi
+ * ELWMUL on 16-row faces without acc_to_dest, the loop also issues the non-accumulating phase 0 of both row groups after that copy, through the ADDR_MOD_0 and
+ * ADDR_MOD_2 that init programs, and the MOP runs the remaining phases. Plain HiFi ELWMUL on a four-face tile of 16-row faces without acc_to_dest does the same
+ * for phase 0 of every row group, through ADDR_MOD_0 and ADDR_MOD_3, values = <NONE/DEST_TO_SRCA/DEST_TO_SRCB>
  * @tparam ENABLE_DIRECT_INDEXING: Must match @ref _llk_math_eltwise_binary_init_
  * @param tile_idx: Tile index into the destination register. If dest reg in 16-bit mode -> values = [0 - 8] in double buffering mode, values = [0 - 16] in
  * full mode. If dest reg in 32-bit mode -> values = [0 - 4] in double buffering mode, values = [0 - 8] in full mode
  * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc. Must be the shape init was given.
  * @note Call @ref _llk_math_eltwise_binary_init_ with matching template args and arguments before this function. The HiFi schedule is the one init chose from
  * its source formats and acc_to_dest (@ref eltwise_binary_issue_phase0), so a format that changes after init needs a new init to change the schedule. The same
- * holds for ELWADD/ELWSUB with DEST_TO_SRCA, which run move-free or with the move as init chose (@ref eltwise_binary_reuse_move_free).
+ * holds for ELWADD/ELWSUB with DEST_TO_SRCA and ELWADD with DEST_TO_SRCB, which run move-free or with the move as init chose (@ref
+ * eltwise_binary_reuse_move_free).
  */
 template <
     EltwiseBinaryType ELTWISE_BINARY_TYPE,
