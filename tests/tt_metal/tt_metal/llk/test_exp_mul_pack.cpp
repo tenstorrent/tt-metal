@@ -290,7 +290,11 @@ std::pair<std::vector<float>, std::vector<float>> make_stimulus(uint32_t num_til
 
     for (size_t i = 0; i < kEdges.size() && x.size() < total; ++i) {
         const float sx = kEdges[i].first;
-        x.push_back(std::isinf(sx) ? (scale > 0.0f ? sx : -sx) : sx * inv_scale);
+        if (std::isinf(sx)) {
+            x.push_back(scale > 0.0f ? sx : -sx);
+        } else {
+            x.push_back(sx * inv_scale);
+        }
         y.push_back(kEdges[i].second);
     }
     for (int k = -125; k <= 127 && x.size() < total; ++k) {
