@@ -322,7 +322,8 @@ class RowChunks:
                             ranges[-1] = (ranges[-1][0], r0 + hi - lo)
                         else:
                             ranges.append((r0, r0 + hi - lo))
-            cm.tail, cm.tail_cfg_rows = ranges, tail_rows
+            # no tail on the input: its multi-modality linears run K-concatenated on every row, the chunk's too
+            cm.tail, cm.tail_cfg_rows = (ranges if masks.tail is not None else None), tail_rows
             self.masks.append(cm)
 
     def release(self) -> None:
