@@ -25,14 +25,14 @@ constexpr uint32_t derived_k_chunk(uint32_t rows, uint32_t block) {
 }
 
 // Kernels: a call's K chunk in tiles, derived from its per-device tiles when the program derives it (the
-// "derived_k_chunk" named arg), else the program's Sk_max.
-template <bool kDerived, uint32_t Sk_max, uint32_t kBlockTiles>
+// "derived_k_chunk" named arg), else the program's Sk_max_t.
+template <bool kDerived, uint32_t Sk_max_t, uint32_t kBlockTiles>
 constexpr uint32_t call_k_chunk_tiles(uint32_t shard_tiles) {
     if constexpr (kDerived) {
         constexpr uint32_t kTileRows = 32;
         return derived_k_chunk(shard_tiles * kTileRows, kBlockTiles * kTileRows) / kTileRows;
     } else {
-        return Sk_max;
+        return Sk_max_t;
     }
 }
 

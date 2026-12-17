@@ -110,11 +110,11 @@ void kernel_main() {
 #if defined(SPARSE_LOGICAL_N_TENSOR)
     {
         // cb_col_identity is free until generated below. K/V and Q have the same per-device rows (validated).
-        constexpr uint32_t Sk_max = get_compile_time_arg_val(5);
+        constexpr uint32_t Sk_max_t = get_compile_time_arg_val(5);
         constexpr bool derived_k_chunk = get_named_compile_time_arg_val("derived_k_chunk") == 1;
         constexpr uint32_t block_tiles = get_named_compile_time_arg_val("block_tiles");
-        const uint32_t Sk =
-            sparse_ring_k_chunk::call_k_chunk_tiles<derived_k_chunk, Sk_max, block_tiles>(q_local_padded_Nt);
+        const uint32_t Sk_chunk_t =
+            sparse_ring_k_chunk::call_k_chunk_tiles<derived_k_chunk, Sk_max_t, block_tiles>(q_local_padded_Nt);
         constexpr bool full_mesh_rank_mapping = get_compile_time_arg_val(32) == 1;
         constexpr auto snake_orientation =
             static_cast<ttnn::ccl::snake_ring::Orientation>(get_compile_time_arg_val(33));
@@ -130,8 +130,8 @@ void kernel_main() {
                                     mesh_cols,
                                     snake_orientation,
                                     q_local_padded_Nt,
-                                    Sk,
-                                    (q_local_padded_Nt + Sk - 1) / Sk)
+                                    Sk_chunk_t,
+                                    (q_local_padded_Nt + Sk_chunk_t - 1) / Sk_chunk_t)
                                     .active_ring_iter_mask;
     }
 #endif

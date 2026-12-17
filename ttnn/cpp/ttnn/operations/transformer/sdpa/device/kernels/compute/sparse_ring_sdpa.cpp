@@ -29,12 +29,12 @@ void kernel_main() {
     constexpr uint32_t DHt = get_compile_time_arg_val(1);
     constexpr uint32_t vDHt = get_compile_time_arg_val(2);
     constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(3);
-    // K chunk ceiling in tiles: the K/V CB entry. Sk below is the call's chunk.
-    constexpr uint32_t Sk_max = get_compile_time_arg_val(4);
+    // K chunk ceiling in tiles (the K/V CB entry); Sk_chunk_t below is the call's chunk in tiles.
+    constexpr uint32_t Sk_max_t = get_compile_time_arg_val(4);
     // Mask block size in tiles; the Q block is the q chunk (one mask row each).
     constexpr uint32_t block_tiles = get_named_compile_time_arg_val("block_tiles");
     static_assert(Sq_chunk_t == block_tiles, "one Q block (q chunk) per mask row");
-    static_assert(Sk_max % block_tiles == 0, "a K/V piece holds whole blocks");
+    static_assert(Sk_max_t % block_tiles == 0, "a K/V piece holds whole blocks");
     constexpr uint32_t q_local_padded_Nt = get_compile_time_arg_val(5);
     constexpr uint32_t kv_local_padded_Nt_ct = get_compile_time_arg_val(6);
     constexpr uint32_t logical_n_compile = get_compile_time_arg_val(7);
@@ -61,24 +61,30 @@ void kernel_main() {
     // dynamic_args (Q and K/V share the rows).
     constexpr bool dynamic_local_n = get_named_compile_time_arg_val("dynamic_local_n") == 1;
     constexpr uint32_t dynamic_args = get_named_compile_time_arg_val("dynamic_args");
-    const uint32_t kv_local_padded_Nt =
-        dynamic_local_n ? get_common_arg_val<uint32_t>(dynamic_args) : kv_local_padded_Nt_ct;
-    // The call's K chunk: Sk_max, or derived from the call's rows (derived_k_chunk), as the reader derives it.
+    // The call's K chunk: Sk_max_t, or derived from the call's rows (derived_k_chunk), as the reader derives it.
     constexpr bool derived_k_chunk = get_named_compile_time_arg_val("derived_k_chunk") == 1;
-    const uint32_t Sk =
-        sparse_ring_k_chunk::call_k_chunk_tiles<derived_k_chunk, Sk_max, block_tiles>(kv_local_padded_Nt);
-    const uint32_t num_local_k_chunks = dynamic_local_n ? (kv_local_padded_Nt + Sk - 1) / Sk : num_local_k_chunks_ct;
-    const uint32_t num_q_chunks =
-        dynamic_local_n ? (kv_local_padded_Nt + Sq_chunk_t - 1) / Sq_chunk_t : num_q_chunks_ct;
+    uint32_t kv_local_padded_Nt = kv_local_padded_Nt_ct;
+    uint32_t Sk_chunk_t =
+        sparse_ring_k_chunk::call_k_chunk_tiles<derived_k_chunk, Sk_max_t, block_tiles>(kv_local_padded_Nt_ct);
+    uint32_t num_local_k_chunks = num_local_k_chunks_ct;
+    uint32_t num_q_chunks = num_q_chunks_ct;
+    if constexpr (dynamic_local_n) {
+        kv_local_padded_Nt = get_common_arg_val<uint32_t>(dynamic_args);
+        Sk_chunk_t =
+            sparse_ring_k_chunk::call_k_chunk_tiles<derived_k_chunk, Sk_max_t, block_tiles>(kv_local_padded_Nt);
+        num_local_k_chunks = (kv_local_padded_Nt + Sk_chunk_t - 1) / Sk_chunk_t;
+        num_q_chunks = (kv_local_padded_Nt + Sq_chunk_t - 1) / Sq_chunk_t;
+    }
 
     // Padding of the last K chunk of a shard (local padded tail) and of the shard holding logical_n. Under
     // dynamic_local_n the tail is masked whenever the call's rows leave one.
-    constexpr bool local_n_has_padding = dynamic_local_n || kv_local_padded_Nt_ct % Sk_max != 0;
+    constexpr bool local_n_has_padding = dynamic_local_n || kv_local_padded_Nt_ct % Sk_max_t != 0;
     constexpr bool global_n_has_padding =
-        logical_n_compile % (Sk_max * tt::constants::TILE_HEIGHT) != 0 || kLogicalNTensor;
+        logical_n_compile % (Sk_max_t * tt::constants::TILE_HEIGHT) != 0 || kLogicalNTensor;
     constexpr uint32_t local_n_padded_tiles_ct =
-        kv_local_padded_Nt_ct % Sk_max != 0 ? Sk_max - (kv_local_padded_Nt_ct % Sk_max) : 0;
-    const uint32_t local_n_padded_tiles = kv_local_padded_Nt % Sk != 0 ? Sk - (kv_local_padded_Nt % Sk) : 0;
+        kv_local_padded_Nt_ct % Sk_max_t != 0 ? Sk_max_t - (kv_local_padded_Nt_ct % Sk_max_t) : 0;
+    const uint32_t local_n_padded_tiles =
+        kv_local_padded_Nt % Sk_chunk_t != 0 ? Sk_chunk_t - (kv_local_padded_Nt % Sk_chunk_t) : 0;
 
     uint32_t argidx = 0;
     // With load balancing, replaced by positions in the core's unit table.
@@ -207,20 +213,22 @@ void kernel_main() {
             const bool global_n_is_within_ring_iter =
                 global_nt_within_ring_iter > 0 && global_nt_within_ring_iter <= (int32_t)kv_local_padded_Nt;
             const uint32_t global_n_mask_chunk_id =
-                global_n_is_within_ring_iter ? (uint32_t)(global_nt_within_ring_iter - 1) / Sk : 0;
+                global_n_is_within_ring_iter ? (uint32_t)(global_nt_within_ring_iter - 1) / Sk_chunk_t : 0;
             const uint32_t global_n_valid_tiles_in_chunk =
-                global_n_is_within_ring_iter ? (uint32_t)global_nt_within_ring_iter - global_n_mask_chunk_id * Sk : 0;
+                global_n_is_within_ring_iter
+                    ? (uint32_t)global_nt_within_ring_iter - global_n_mask_chunk_id * Sk_chunk_t
+                    : 0;
             const uint32_t global_n_padded_tiles_iter =
-                global_n_is_within_ring_iter ? Sk - global_n_valid_tiles_in_chunk : 0;
+                global_n_is_within_ring_iter ? Sk_chunk_t - global_n_valid_tiles_in_chunk : 0;
             const bool ring_iter_needs_global_n_mask =
                 global_n_is_within_ring_iter && (global_n_padded_tiles_iter > 0 || global_n_partial_col > 0);
             const uint32_t global_n_padded_tiles = ring_iter_needs_global_n_mask ? global_n_padded_tiles_iter : 0;
             // Local padded tail of the shard (masked whenever local_n_has_padding).
-            const uint32_t local_n_mask_chunk_id = kv_local_padded_Nt / Sk;
+            const uint32_t local_n_mask_chunk_id = kv_local_padded_Nt / Sk_chunk_t;
 
             sdpa_ring_resident<
                 Sq_chunk_t,
-                Sk_max,
+                Sk_max_t,
                 DHt,
                 vDHt,
                 NH,
@@ -269,7 +277,7 @@ void kernel_main() {
                 num_q_chunks,
                 ring_id,
                 num_local_k_chunks,
-                Sk,
+                Sk_chunk_t,
                 logical_nt,
                 ring_iter_needs_global_n_mask,
                 global_n_mask_chunk_id,

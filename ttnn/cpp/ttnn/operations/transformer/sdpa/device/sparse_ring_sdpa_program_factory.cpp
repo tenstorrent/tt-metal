@@ -344,7 +344,7 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
     bool fit = false;
     if (args.dynamic_local_n) {
         const uint32_t largest_q_blocks = tt::div_up(largest_dynamic_call_tiles(args, tensor_args), args.block_tiles());
-        // max_bins is the most over every smaller count too, so it bounds every call the kernel balances.
+        // bins is the running maximum over 1..q, so the program's max_bins bounds every call with fewer Q blocks.
         uint32_t bins = 0;
         for (uint32_t q = 1; q <= largest_q_blocks; ++q) {
             bins = std::max(bins, sparse_balance::StaticSplit{heads * q, c.cores, q}.max_bins());
@@ -357,7 +357,6 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
         c.swappable = c.q_blocks;
         fit = c.q_blocks > 0;
     } else {
-        // Logical, as the work split.
         const uint32_t q_tiles = tt::div_up(tensor_args.input_q.logical_shape()[2], tt::constants::TILE_HEIGHT);
         c.q_blocks = tt::div_up(q_tiles, args.block_tiles());
         c.swappable = q_tiles / args.block_tiles();
@@ -401,8 +400,7 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
     return c;
 }
 
-// dynamic_local_n: whether a call of q_blocks Q blocks per head runs balanced, i.e. within the bounds the program was
-// sized for.
+// Whether a call of q_blocks Q blocks per head runs balanced, i.e. within the bounds the program was sized for.
 bool balances_call(const BalanceConfig& c, uint32_t heads, uint32_t q_blocks) {
     if (!c.on || q_blocks > c.q_blocks) {
         return false;

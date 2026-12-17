@@ -133,10 +133,10 @@ void kernel_main() {
     constexpr uint32_t DHt = get_compile_time_arg_val(3);
     constexpr uint32_t vDHt = get_compile_time_arg_val(4);
     constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(5);
-    // K chunk ceiling in tiles: the K/V CB entry. Sk below is the call's chunk.
-    constexpr uint32_t Sk_max = get_compile_time_arg_val(6);
+    // K chunk ceiling in tiles: the K/V CB entry. Sk_chunk_t below is the call's chunk.
+    constexpr uint32_t Sk_max_t = get_compile_time_arg_val(6);
     static_assert(Sq_chunk_t == pooled_bias_gen::kBlockTiles, "one Q block (q chunk) per mask row");
-    static_assert(Sk_max % pooled_bias_gen::kBlockTiles == 0, "a K/V piece holds whole blocks");
+    static_assert(Sk_max_t % pooled_bias_gen::kBlockTiles == 0, "a K/V piece holds whole blocks");
     constexpr uint32_t q_local_padded_Nt_ct = get_compile_time_arg_val(7);
     constexpr uint32_t kv_local_padded_Nt_ct = get_compile_time_arg_val(8);
     // Slots 9-12 and 14 are the joint-token sizes (no joint tokens), 17-19 the subblock and causal flags.
@@ -161,17 +161,19 @@ void kernel_main() {
     const uint32_t q_local_padded_Nt =
         dynamic_local_n ? get_common_arg_val<uint32_t>(dynamic_args) : q_local_padded_Nt_ct;
     const uint32_t kv_local_padded_Nt = dynamic_local_n ? q_local_padded_Nt : kv_local_padded_Nt_ct;
-    // The call's K chunk: Sk_max, or derived from the call's rows (derived_k_chunk). A piece fills the first Sk rows of
-    // its Sk_max-row CB entry.
+    // The call's K chunk: Sk_max_t, or derived from the call's rows (derived_k_chunk). A piece fills the first
+    // Sk_chunk_t rows of its Sk_max_t-row CB entry.
     constexpr bool derived_k_chunk = get_named_compile_time_arg_val("derived_k_chunk") == 1;
-    const uint32_t Sk = sparse_ring_k_chunk::call_k_chunk_tiles<derived_k_chunk, Sk_max, pooled_bias_gen::kBlockTiles>(
-        kv_local_padded_Nt);
-    const uint32_t num_local_k_chunks = dynamic_local_n ? (kv_local_padded_Nt + Sk - 1) / Sk : num_local_k_chunks_ct;
+    const uint32_t Sk_chunk_t =
+        sparse_ring_k_chunk::call_k_chunk_tiles<derived_k_chunk, Sk_max_t, pooled_bias_gen::kBlockTiles>(
+            kv_local_padded_Nt);
+    const uint32_t num_local_k_chunks =
+        dynamic_local_n ? (kv_local_padded_Nt + Sk_chunk_t - 1) / Sk_chunk_t : num_local_k_chunks_ct;
     ASSERT(
-        Sk <= Sk_max && Sk % pooled_bias_gen::kBlockTiles == 0 &&
+        Sk_chunk_t <= Sk_max_t && Sk_chunk_t % pooled_bias_gen::kBlockTiles == 0 &&
         num_local_k_chunks <= sparse_ring_k_chunk::kMaxPieces);
     const uint32_t num_q_chunks = dynamic_local_n ? (q_local_padded_Nt + Sq_chunk_t - 1) / Sq_chunk_t : num_q_chunks_ct;
-    const uint32_t chunk_size_rt = q_local_padded_Nt * ring_size;
+    const uint32_t call_chunk_size_t = q_local_padded_Nt * ring_size;
     const uint32_t kv_region_Nt = q_local_padded_Nt / kv_stripe_split;
     // Slots 24, 25, 27-29 are KV-cache, KV-pad rotation, latent V, attention sink and sliding window (all off).
     constexpr uint32_t NHV = get_compile_time_arg_val(26);
@@ -342,10 +344,10 @@ void kernel_main() {
     constexpr uint32_t v_tile_bytes = get_tile_size(cb_v_in);
 
     // CB pages of a K/V entry, and the tiles a piece fills (and moves between cores).
-    constexpr uint32_t k_chunk_tiles = Sk_max * DHt;
-    constexpr uint32_t v_chunk_tiles = Sk_max * vDHt;
-    const uint32_t k_piece_tiles = Sk * DHt;
-    const uint32_t v_piece_tiles = Sk * vDHt;
+    constexpr uint32_t k_chunk_tiles = Sk_max_t * DHt;
+    constexpr uint32_t v_chunk_tiles = Sk_max_t * vDHt;
+    const uint32_t k_piece_tiles = Sk_chunk_t * DHt;
+    const uint32_t v_piece_tiles = Sk_chunk_t * vDHt;
 
     Noc noc;
 
@@ -365,7 +367,7 @@ void kernel_main() {
             mesh_cols,
             snake_orientation,
             kv_local_padded_Nt,
-            Sk,
+            Sk_chunk_t,
             num_local_k_chunks);
         logical_n_tokens = len.logical_n;
         logical_nt = len.logical_nt;
@@ -690,7 +692,7 @@ void kernel_main() {
             // blocks that hold a real token, so a (Q chunk, shard) may keep none (compute creates a chunk's state at
             // its first kept block, wherever that is).
             constexpr uint32_t kBlockWords = plan_block_words;
-            const uint32_t blocks_per_piece = Sk / pooled_bias_gen::kBlockTiles;
+            const uint32_t blocks_per_piece = Sk_chunk_t / pooled_bias_gen::kBlockTiles;
             uint32_t live_bits[kBlockWords];  // the shard's blocks holding a real token, once per ring iteration
             sparse_ring_bits::live_bits<kBlockWords, has_block_counts>(live_bits, geo, counts_table, ring_id);
             const auto row_block_bits = [&](uint32_t(&words)[kBlockWords]) {
@@ -799,8 +801,8 @@ void kernel_main() {
             const auto stream_piece = [&](uint32_t nb, uint32_t nq, uint32_t k, bool has_next) {
                 const uint32_t nk = nq / q_heads_per_k;
                 const uint32_t nv = nq / q_heads_per_v;
-                const uint32_t row0 = (source_is_local ? 0 : source_start_tile) + k * Sk;
-                const Slice k_slice(nb, nk, row0, row0 + Sk, 0, DHt);
+                const uint32_t row0 = (source_is_local ? 0 : source_start_tile) + k * Sk_chunk_t;
+                const Slice k_slice(nb, nk, row0, row0 + Sk_chunk_t, 0, DHt);
                 const bool k_rx = k_chain_moves && k_chain.should_receive(nq);
                 const bool v_rx = v_chain_moves && v_chain.should_receive(nv);
                 CircularBuffer cb_k(cb_k_in);
@@ -828,7 +830,7 @@ void kernel_main() {
                 // Safe to push before forwarding: the page is not reused before piece p+2's reserve.
                 cb_k.push_back(k_chunk_tiles);
                 // Arm V(p) (reserve its page, signal ready) before forwarding K(p) when the page is free.
-                const Slice v_slice(nb, nv, row0, row0 + Sk, v_col_offset_t, v_col_offset_t + vDHt);
+                const Slice v_slice(nb, nv, row0, row0 + Sk_chunk_t, v_col_offset_t, v_col_offset_t + vDHt);
                 CircularBuffer cb_v(cb_v_in);
                 uint32_t v_addr = 0;
                 bool v_reserved = false;
@@ -958,9 +960,9 @@ void kernel_main() {
                 // Producer.
                 const uint32_t nk = nq / q_heads_per_k;
                 const uint32_t nv = nq / q_heads_per_v;
-                const uint32_t row0 = (source_is_local ? 0 : source_start_tile) + k * Sk;
-                const Slice k_slice(nb, nk, row0, row0 + Sk, 0, DHt);
-                const Slice v_slice(nb, nv, row0, row0 + Sk, v_col_offset_t, v_col_offset_t + vDHt);
+                const uint32_t row0 = (source_is_local ? 0 : source_start_tile) + k * Sk_chunk_t;
+                const Slice k_slice(nb, nk, row0, row0 + Sk_chunk_t, 0, DHt);
+                const Slice v_slice(nb, nv, row0, row0 + Sk_chunk_t, v_col_offset_t, v_col_offset_t + vDHt);
                 cb_k.reserve_back(k_chunk_tiles);
                 cb_v.reserve_back(v_chunk_tiles);
                 const uint32_t k_addr = cb_k.get_write_ptr();
@@ -1033,11 +1035,11 @@ void kernel_main() {
                         if (!chunked_kv_chunk_is_live<false /* no KV-pad rotation */, chunked_enabled>(
                                 ring_id,
                                 k,
-                                Sk,
+                                Sk_chunk_t,
                                 logical_nt,
                                 logical_nt,
                                 kv_local_padded_Nt,
-                                chunk_size_rt,
+                                call_chunk_size_t,
                                 kv_region_Nt)) {
                             continue;
                         }
@@ -1094,8 +1096,8 @@ void kernel_main() {
                         }
                         const uint32_t nq = res_nq[i0];
                         for (uint32_t pc = 0; pc < pooled_chunks; ++pc) {
-                            const uint32_t tiles = pc + 1 == pooled_chunks ? pooled_last_tiles : Sk_max;
-                            const uint32_t row0 = pc * Sk_max;
+                            const uint32_t tiles = pc + 1 == pooled_chunks ? pooled_last_tiles : Sk_max_t;
+                            const uint32_t row0 = pc * Sk_max_t;
                             CircularBuffer cb_k(cb_k_in);
                             cb_k.reserve_back(k_chunk_tiles);
                             pooled_k_generator.issue_reads(
@@ -1104,7 +1106,7 @@ void kernel_main() {
                                 cb_k_in,
                                 cb_k.get_write_ptr(),
                                 k_tile_bytes,
-                                k_tile_bytes * Sk_max,
+                                k_tile_bytes * Sk_max_t,
                                 0);
                             noc.async_read_barrier();
                             noc.write_zeros_l1_barrier();
@@ -1144,7 +1146,7 @@ void kernel_main() {
                                     read_chunk_row(i);
                                 }
                                 CircularBuffer cb_bias(cb_pooled_bias);
-                                cb_bias.reserve_back(Sk_max);
+                                cb_bias.reserve_back(Sk_max_t);
                                 // Block-form row: exact iff the block's own bit is set on a block with a real token.
                                 if (from_lut) {
                                     pooled_bias_gen::generate_rows<pooled_bias_tile_bytes>(
@@ -1160,7 +1162,7 @@ void kernel_main() {
                                         pooled_bias_table_base,
                                         counts_table);
                                 }
-                                cb_bias.push_back(Sk_max);
+                                cb_bias.push_back(Sk_max_t);
                             }
                         }
                         i0 = i1;
