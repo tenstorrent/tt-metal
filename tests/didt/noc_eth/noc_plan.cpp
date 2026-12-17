@@ -176,8 +176,7 @@ std::vector<std::shared_ptr<const Dest>> eth_mcast_entries(
 
 std::string_view case_name(Case test_case) {
     switch (test_case) {
-        case Case::UNICAST_BURST8: return "from_eth_unicast_burst8";
-        case Case::UNICAST_BURST1: return "from_eth_unicast_burst1";
+        case Case::UNICAST: return "from_eth_unicast";
         case Case::MULTICAST: return "from_eth_multicast";
     }
     TT_THROW("unknown NOC integrity case {}", static_cast<int>(test_case));
@@ -197,7 +196,13 @@ Settings read_settings(Case test_case) {
     p.slice_size = env_int("NOC_TEST_SLICE_SIZE", 4096);
     p.timeout_ms = env_int("NOC_TEST_TIMEOUT_MS", 2000);
     p.packet_size = env_int("NOC_TEST_PACKET_SIZE", 2048);
-    p.burst = env_int("NOC_TEST_BURST", test_case == Case::UNICAST_BURST8 ? 8 : 1);
+    // from_eth_unicast runs every launch at burst 1, then at burst 8 (each slice written 8 times before the barrier,
+    // more packets in flight, as fabric forwards to local cores); NOC_TEST_BURST=n runs burst n only
+    if (const char* burst = std::getenv("NOC_TEST_BURST"); burst != nullptr && *burst != '\0') {
+        p.bursts = {env_int("NOC_TEST_BURST", 1)};
+    } else {
+        p.bursts = mcast ? std::vector<int64_t>{1} : std::vector<int64_t>{1, 8};
+    }
     p.vc = env_int("NOC_TEST_VC", 2);
     p.tensix_rows = env_int("NOC_TEST_TENSIX_ROWS", 0);
     p.dram_all_nius = env_int("NOC_TEST_DRAM_ALL_NIUS", 0);
@@ -216,16 +221,12 @@ Settings read_settings(Case test_case) {
     TT_FATAL(p.iterations >= 1, "NOC_TEST_ITERATIONS must be at least 1");
     TT_FATAL(p.slice_size > 0 && p.slice_size % ALIGN == 0, "NOC_TEST_SLICE_SIZE must be a positive multiple of 64");
     TT_FATAL(p.packet_size > 0 && p.packet_size % 16 == 0, "NOC_TEST_PACKET_SIZE must be a positive multiple of 16");
-    TT_FATAL(p.burst >= 1, "NOC_TEST_BURST must be at least 1");
-    TT_FATAL(0 <= p.vc && p.vc < 4, "NOC_TEST_VC must be a unicast VC (0-3)");
-    // from_eth_unicast_burst8 keeps the original screen, one transaction type (NOC_TEST_VC, unlinked, full packet);
-    // from_eth_unicast_burst1 runs all 16, from_eth_multicast the 8 multicast types without loopback
-    int64_t default_mask = MCAST_ETH_TXNS;
-    if (test_case == Case::UNICAST_BURST8) {
-        default_mask = int64_t{1} << p.vc;
-    } else if (test_case == Case::UNICAST_BURST1) {
-        default_mask = ALL_TXNS;
+    for (const int64_t burst : p.bursts) {
+        TT_FATAL(burst >= 1, "NOC_TEST_BURST must be at least 1");
     }
+    TT_FATAL(0 <= p.vc && p.vc < 4, "NOC_TEST_VC must be a unicast VC (0-3)");
+    // from_eth_unicast runs all 16 types at each burst, from_eth_multicast the 8 multicast types without loopback
+    const int64_t default_mask = mcast ? int64_t{MCAST_ETH_TXNS} : int64_t{ALL_TXNS};
     p.txn_mask = env_int("NOC_TEST_TXN_MASK", default_mask);
     const int64_t case_txns = mcast ? int64_t{MCAST_TXNS} : int64_t{ALL_TXNS};
     TT_FATAL(p.txn_mask != 0 && (p.txn_mask & ~case_txns) == 0, "NOC_TEST_TXN_MASK must select from {:#x}", case_txns);
@@ -667,7 +668,7 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
             slice,
             p.packet_size,
             static_cast<uint32_t>(NOC_SMALL_PACKET),
-            p.burst,
+            fmt::join(p.bursts, " and "),
             txns_str(plan.txn_mask, plan.txn_mask, p.packet_size),
             p.iterations);
         return plan;
@@ -688,7 +689,7 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
         slice,
         p.packet_size,
         static_cast<uint32_t>(NOC_SMALL_PACKET),
-        p.burst,
+        fmt::join(p.bursts, " and "),
         txns_str(plan.txn_mask, plan.txn_mask, p.packet_size),
         p.iterations);
     return plan;

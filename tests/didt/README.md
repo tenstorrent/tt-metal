@@ -171,8 +171,9 @@ gate step: the MLA path has no OpTestBase ND lines, so no core attribution, swee
 as is. Its DRAM check is the GDDR EDC read from tt-smi after the step, as for every step.
 
 The NOC steps are named `nd:noc-from-<eth|tensix|host>-<unicast|multicast>[-burst1|-burst8]`: who sends, unicast or
-multicast, and how many writes are in flight before the acks (burst). `nd:noc-from-eth-unicast-burst8`,
-`nd:noc-from-eth-unicast-burst1` and `nd:noc-from-eth-multicast` run `unit_tests_didt_noc_eth` (gtest runner, check
+multicast, and how many writes are in flight before the acks (burst); `nd:noc-from-eth-unicast` runs every
+transaction type at burst 1 and then at burst 8 in one step, its failure lines naming the burst.
+`nd:noc-from-eth-unicast` and `nd:noc-from-eth-multicast` run `unit_tests_didt_noc_eth` (gtest runner, check
 `nd_report`, needs `--build-metal-tests`): the Ethernet-source cases of `test_noc_integrity.py` in C++, on Ethernet
 kernels the runtime does not offer through `ProgramDescriptor`. They take the same `--didt-*` flags and print the same
 lines, so the runner treats them as the Python steps, `vf_sweep` included; a wedged chip ends the run with its hang
