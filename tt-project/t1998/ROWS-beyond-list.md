@@ -22,7 +22,8 @@ VB background_consistency srv mean 0.9761 sd 0.0019 | sol3 mean 0.9760 | bar 0.9
 VB motion_smoothness srv mean 0.9936 sd 0.0003 | sol3 mean 0.9932 | bar 0.9933 | MISS NEAR (within 0.002 of its bar: CPU rescore) [device]
 VB dynamic_degree srv mean 1.0000 sd 0.0000 | sol3 mean 1.0000 | bar 1.0000 | pass [device]
 VB imaging_quality srv mean 0.7359 sd 0.0224 | sol3 mean 0.7358 | bar 0.7135 | pass [device]
-CPU rescore of the two VBench lines within 0.002 of their bars: not in yet (as served 0, sol3 0 of 3 clips)
+CPU background_consistency: as served 0.9755 0.9745 0.9784 (mean 0.9761, sd 0.0021) | sol3 0.9764 0.9774 0.9745 (mean 0.9761) | bar 0.9741 | pass
+CPU motion_smoothness: as served 0.9932 0.9938 0.9938 (mean 0.9936, sd 0.0003) | sol3 0.9929 0.9934 0.9934 (mean 0.9932) | bar 0.9933 | MISS
 first pass: PSNR 36.60 / 37.07 / 36.90 (worst frame 116 / 67 / 112) | PCC 0.9976 / 0.9980 / 0.9976 | audio cosine 0.94 / 0.93 / 0.97
 
 ## qkv: to_qkv matmul at lofi (MINIMAX_H3_QKV_MM_FIDELITY=lofi at load; served hifi2)
@@ -44,7 +45,8 @@ VB background_consistency srv mean 0.9761 sd 0.0019 | qkv mean 0.9756 | bar 0.97
 VB motion_smoothness srv mean 0.9936 sd 0.0003 | qkv mean 0.9936 | bar 0.9933 | pass NEAR (within 0.002 of its bar: CPU rescore) [device]
 VB dynamic_degree srv mean 1.0000 sd 0.0000 | qkv mean 1.0000 | bar 1.0000 | pass [device]
 VB imaging_quality srv mean 0.7359 sd 0.0224 | qkv mean 0.7369 | bar 0.7135 | pass [device]
-CPU rescore of the two VBench lines within 0.002 of their bars: not in yet (as served 0, qkv 0 of 3 clips)
+CPU background_consistency: as served 0.9755 0.9745 0.9784 (mean 0.9761, sd 0.0021) | qkv 0.9760 0.9745 0.9776 (mean 0.9760) | bar 0.9741 | pass
+CPU motion_smoothness: as served 0.9932 0.9938 0.9938 (mean 0.9936, sd 0.0003) | qkv 0.9933 0.9936 0.9938 (mean 0.9936) | bar 0.9933 | pass
 first pass: PSNR 31.76 / 33.40 / 31.57 (worst frame 161 / 125 / 62) | PCC 0.9879 / 0.9929 / 0.9885 | audio cosine 0.46 / 0.45 / 0.53
 
 ## sol3qkv: Sol on the 3 full forwards + to_qkv lofi
@@ -64,7 +66,8 @@ VB background_consistency srv mean 0.9761 sd 0.0019 | sol3qkv mean 0.9759 | bar 
 VB motion_smoothness srv mean 0.9936 sd 0.0003 | sol3qkv mean 0.9932 | bar 0.9933 | MISS NEAR (within 0.002 of its bar: CPU rescore) [device]
 VB dynamic_degree srv mean 1.0000 sd 0.0000 | sol3qkv mean 1.0000 | bar 1.0000 | pass [device]
 VB imaging_quality srv mean 0.7359 sd 0.0224 | sol3qkv mean 0.7373 | bar 0.7135 | pass [device]
-CPU rescore of the two VBench lines within 0.002 of their bars: not in yet (as served 0, sol3qkv 0 of 3 clips)
+CPU background_consistency: as served 0.9755 0.9745 0.9784 (mean 0.9761, sd 0.0021) | sol3qkv 0.9759 0.9738 0.9780 (mean 0.9759) | bar 0.9741 | pass
+CPU motion_smoothness: as served 0.9932 0.9938 0.9938 (mean 0.9936, sd 0.0003) | sol3qkv 0.9930 0.9932 0.9935 (mean 0.9932) | bar 0.9933 | MISS
 first pass: PSNR 31.15 / 32.60 / 31.05 (worst frame 161 / 125 / 62) | PCC 0.9873 / 0.9922 / 0.9879 | audio cosine 0.48 / 0.49 / 0.51
 
 ## small05: half-size first pass 672x384 (MINIMAX_H3_LOWRES_SCALE=1/2; served 2/3), the stand-in for the card's 0.3 MP first pass, which cannot be set
@@ -90,7 +93,8 @@ VB background_consistency srv mean 0.9761 sd 0.0019 | small05 mean 0.9756 | bar 
 VB motion_smoothness srv mean 0.9936 sd 0.0003 | small05 mean 0.9936 | bar 0.9933 | pass NEAR (within 0.002 of its bar: CPU rescore) [device]
 VB dynamic_degree srv mean 1.0000 sd 0.0000 | small05 mean 0.6667 | bar 1.0000 | MISS [device]
 VB imaging_quality srv mean 0.7359 sd 0.0224 | small05 mean 0.7280 | bar 0.7135 | pass [device]
-CPU rescore of the two VBench lines within 0.002 of their bars: not in yet (as served 0, small05 0 of 3 clips)
+CPU background_consistency: as served 0.9755 0.9745 0.9784 (mean 0.9761, sd 0.0021) | small05 0.9752 0.9740 0.9782 (mean 0.9758) | bar 0.9741 | pass
+CPU motion_smoothness: as served 0.9932 0.9938 0.9938 (mean 0.9936, sd 0.0003) | small05 0.9937 0.9934 0.9937 (mean 0.9936) | bar 0.9933 | pass
 first pass: PSNR 22.98 / 21.87 / 21.91 (worst frame 137 / 67 / 52) | PCC 0.9175 / 0.8960 / 0.8782 | audio cosine -0.00 / 0.03 / 0.02
 
 ## Cells that could not run
