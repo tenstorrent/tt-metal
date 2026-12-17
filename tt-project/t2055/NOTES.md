@@ -54,3 +54,37 @@ Next:
    flk, background tool, fasth3-score --device --list, pairs under /home/smarton/fasth3/private/fast-recipes-table/,
    words by t2047/read2047.py), `ttp note "ROWS ..."` per recipe.
 3. After j2: batch rows (t2021/read2021.py), TABLE.md, obligation o1126 receipt, result.json.
+
+## State 22:32 PST 12-16 (run 8317, before the hand-off `waiting`)
+
+Launched, both detached from run 8317 (they outlive the run):
+- `t2055-c1` (about 22:26 PST): `chain2055.sh c1 j1:...` then, only if it exits 0, `chain2055.sh c2 j2:...`.
+  Markers `$Q/c1.done`, `$Q/c2.done` hold the exit code (Q=/home/smarton/fasth3/data/t2055).
+  Logs `$Q/chain.log`, `$Q/chain-steps.log` (job id and exit per try), state `$Q/c1.state`.
+  At 22:31 PST still "submit refused (try 10)": blx04's broker runs task 2049's job 310 and two
+  jobs of the serving project wait (311, 312); other owners go first. No job of mine accepted, no clip yet.
+- `t2055-seq` (about 22:29 PST): `seq2055.sh` waits for `c1.done`, runs `secs2055.py` and `gate2055.py`
+  on j1, then `after2055.sh j1 fast31a fast32a fast32r` (remote parts at once, local parts after `c2.done`),
+  marker `$Q/seq.done` (0 ok, 2 a judge failed, 4 no c1 in 4 h, 5 c1 failed, 6 gate missed), log `$Q/seq.log`,
+  `$Q/after-j1.log`.
+
+Where results land:
+- j1: `$Q/out/j1/{rows.jsonl,clips.jsonl,clip-<arm>-s<seed>.mp4,audio-...}`; seconds `$Q/read/secs-j1.txt`.
+- reads: `$Q/read/<arm>/{pairs-srv-<arm>.tsv,rows-<arm>.jsonl,flk-<arm>.jsonl,bgstab-<arm>.jsonl,judge-<arm>.txt}`,
+  VBench logs `$Q/score/j1-<arm>-s<seed>.log`, route `$Q/read/vbench-route-j1.txt`,
+  sheets and pairs `/home/smarton/fasth3/private/fast-recipes-table/t2055-<arm>`.
+- j2: `$Q/out/j2/rows.jsonl` (rows with "row": "batch"); reader `tt-project/t2021/read2021.py`.
+
+Next steps, in order:
+1. On `c1.done` = 0: `ttp note "FIRST: ..."` within 10 minutes from `$Q/read/secs-j1.txt` (single-clip
+   seconds and stage split of srv, fast31a, fast32a, fast32r; tree 0f426385c2fe, box blx04, job id, AICLK, load);
+   `fasth3-box-hours add blx04 2055 <seconds> <what>`; `ttp obligation progress o1126 ...`.
+2. On `seq.done`: judge files, the look on the pairs (seed, frame, crop file), words by
+   `t2047/read2047.py` on yyz2-c31u02 (or say the line is not judged), `ttp note "ROWS ..."` per recipe.
+3. On `c2.done`: batch rows (dev_per_clip_s, ready_per_clip_s), AICLK and 1-minute load; box hours.
+4. TABLE.md (first line on luma), per-seed table in the pairs folder, tp-commit, obligation receipt,
+   result.json with `cells`, `message` (the table), `no_push`.
+Fallback named by the spec: blx04 held more than 15 minutes (from about 22:26 PST, so 22:45 PST on) and
+yyz2-c21u08's broker not held with its full mesh: send the jobs there through the broker kit
+(templates/broker-box/send.sh, BROKER_BOX_QUIET=1, device-lint first, -t 600). At 22:11 PST that box was
+held by its health gate, so not usable then.
