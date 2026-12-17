@@ -2829,7 +2829,7 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_eltwise_binary_sfpu_quasar": {
-        "version": 7,
+        "version": 8,
         "columns": [
             "approx_mode",
             "data_copy_type",
@@ -2862,6 +2862,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "tile_cnt",
             "unpack_to_dest",
             "unpacker_engine_sel",
+            "vector_mode",
             "zero_point_bits",
         ],
         "aliases": {
@@ -2872,6 +2873,8 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {
             "perf_eltwise_binary_sfpu_quasar": "perf_eltwise_binary_sfpu_quasar"
         },
+        # A baseline without the column ran VectorMode.RC, so the perf gate matches it there.
+        "column_defaults": {"vector_mode": "VectorMode.RC"},
     },
     "perf_eltwise_unary_datacopy_quasar": {
         "version": 6,
@@ -2993,6 +2996,45 @@ PERF_TEST_SCHEMAS_QSR = {
         ],
         "aliases": {},
         "test_name_aliases": {"perf_fused_quasar": "perf_fused_quasar"},
+    },
+    "perf_matmul_custom_no_mop_quasar": {
+        "version": 1,
+        "columns": [
+            "c_dimm",
+            "dest_acc",
+            "dest_sync",
+            "enable_2x_format",
+            "formats.input_A",
+            "formats.input_B",
+            "formats.output",
+            "formats.register_A",
+            "formats.register_B",
+            "formats.sfpu_src",
+            "formats.sfpu_dst",
+            "in0_face_c_dim",
+            "in0_face_r_dim",
+            "in1_face_c_dim",
+            "in1_face_r_dim",
+            "k_dimm",
+            "loop_factor",
+            "marker",
+            "math_fidelity",
+            "num_faces",
+            "num_faces_A",
+            "num_faces_B",
+            "num_faces_c_dim_A",
+            "num_faces_c_dim_B",
+            "num_faces_r_dim_A",
+            "num_faces_r_dim_B",
+            "r_dimm",
+            "tile_cnt",
+            "unpack_to_dest",
+            "unpack_transpose_faces",
+        ],
+        "aliases": {},
+        "test_name_aliases": {
+            "perf_matmul_custom_no_mop_quasar": "perf_matmul_custom_no_mop_quasar"
+        },
     },
     "perf_matmul_int4_dequant_quasar": {
         "version": 2,
