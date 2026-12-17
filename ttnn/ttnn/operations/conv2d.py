@@ -69,8 +69,8 @@ def prepare_conv_transpose2d_weights(
 
     Prepare the weights once and pass the result as `weight_tensor` to each ``ttnn.conv_transpose2d`` call with the
     same arguments: the same input memory configuration, layout and data type, the same sizes, and the same
-    `conv_config`, `compute_config`, `dram_slice_config` and `mirror_kernel`. With a bias, pass a bias prepared by
-    ``ttnn.prepare_conv_transpose2d_bias`` with them.
+    `conv_config`, `compute_config`, `dram_slice_config` and `mirror_kernel`. With a bias, set `conv_config.weights_dtype`,
+    and pass a bias prepared by ``ttnn.prepare_conv_transpose2d_bias`` with the same arguments, including `conv_config`.
 
     Keyword Args:
         weight_tensor (ttnn.Tensor): the weights, in [in_channels, out_channels // groups, kernel_height, kernel_width] format on the host in ROW_MAJOR layout.
