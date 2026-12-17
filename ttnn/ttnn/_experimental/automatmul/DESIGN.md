@@ -10619,17 +10619,17 @@ open (§4 NWT-3b).
 | GX, GY, FLIT, LINK_B, PKT_MAX, EP_NOC0/1, PHYS_TENSIX_COLS, ETH_X, ETH_Y, ETH_PKT_FLITS, N_VC_*, N_REQ_VC | geometry, 64 B, 64 B/clk, 16 KB | S | ISA NoC README, SoC descriptor | |
 | L_INJ, L_HOP, L_EJ | 5, 9, 5 | S + H | ISA "Performance"; HOP re-measured PRV-10 (9.2-9.3 per hop) | |
 | T_SVC_L1, T_SVC_DRAM_X | 40, 132 | H | MEAS_dm s10.6 lone reads less counted pieces; DRAM - L1 128-136 | |
-| CH_GBPS (noc 63.3, bands 63.4, call_path 63.4) | GB/s per channel | H | DRM-2, IBW 267697 / 269155 one door alone | three copies of one number: keep one |
+| CH_GBPS (noc 63.3, bands 63.4, call_path 63.4) | GB/s per channel | H | DRM-2, IBW 267697 / 269155 one door alone | one copy (FIT2): BANDS and call_path read noc::CH_GBPS (63.4 -> 63.3) |
 | CH_GBPS_NOC1 | 58.5 | H | CAT DRM-7 (one run) | weak source (one run) |
 | T_REQ_MIN, door_read_floor points | 18.0; 15.77 / 16.50 / 18.04 / 23.23 | H | IBW 269155; PRV-10 285773 one saturated door | the NoC1 door's own floor (RDP 285845) is not priced apart (§2.42) |
 | DOOR_LAT_CYC | 144 | H | PRV-10, 285773 | allowed (decision above) |
 | DOOR_RD | 8 | H | NTP 266622 queue | |
 | REQ_DOOR_ACC | 6.5 | H | N9 probe P13 (234433) | |
 | REQ_VC_BUF, NOC_LOW, NOC_CREDIT, IL_BUF | 16, 48, 7, 16 | H / S | N10 P16 plateau; ttsim noc_perf.h (RTL-level) | |
-| K_RESP (noc 1, cost1d 2), DOOR_KRESP | 1 / 2 | H / F | N1 P3 (one response at a time); cost1d's K = 2 "fits sq4k / gdn blind doors" (N14) | cost1d::K_RESP = 2 is F (chosen by fit); PLN owns door_kresp |
-| REQ_A (noc), REQ_A_CYC (bands) | 5 | F | MEAS_dm s2 run A affine intercept (link sharing in the intercept) | open: the per-request channel slot (door_read_floor gives it for reads; writes: WR_DOOR) |
+| K_RESP (noc 1, cost1d 2), DOOR_KRESP | 1 / 2 | H / F | N1 P3 (one response at a time); cost1d's K = 2 "fits sq4k / gdn blind doors" (N14) | cost1d::K_RESP = 2 is F (chosen by fit); read only by door_kresp (cost1d_kresp.cpp): PLN's closed-form rewrite |
+| REQ_A (noc), REQ_A_CYC (bands) | 5 | F | MEAS_dm s2 run A affine intercept (link sharing in the intercept) | REQ_A (noc): removed (FIT2) with door_share, never called; the tie key's per-request occupancy is door_read_floor less the bytes (D, 0 from 576 B). REQ_A_CYC: replaced (FIT2b): NoC1 weight reads `req_a_rd1` (D), output writes wr_door_cyc |
 | REQ_A_RD, REQ_B | 0.5, 47 | H | MEAS_dm s10.6 | |
-| WR_DOOR_PKT, WR_DOOR_FLIT | 4.22, 1.315 | F (held, WRDOOR=1 only) | least squares over the WRDOOR probe | the per-packet 4.22's cause is open (§2.33 round 16) |
+| WR_DOOR_PKT, WR_DOOR_FLIT | 4.22, 1.315 | F (held, WRDOOR=1 only) | least squares over the WRDOOR probe | the per-packet 4.22's cause is open (§2.33 round 16). FIT2: kept held; the default's byte scaling of N14's 2 KB point is itself A below 2 KB (the probe: -9 % at 1088 B, -24 % at 576 B): the choice between them is DBK2's device check, not a constant to derive |
 | WR_DOOR_CYC (cost2d, the default) | 45.8 per 2 KB | H | N14 one door alone | |
 | C_ISS_FLOOR, C_ROW, c_iss table | 32, 34, per kernel | K (counted) | N1 disassembly + zones | |
 | FENCE_RT_HOPS, fence_cyc | 17 + 12 | D | lat_read's pieces; checked on ORD 285654 | |
@@ -10640,9 +10640,9 @@ open (§4 NWT-3b).
 | DELIVER, NIU_Q, HOP (il_req) | 14, 20, 9 | S (ttsim, RTL-level) | noc_perf.h | A / B only |
 | IL_SKEW | 740 | H | first-stamp spread 267265 / 267045 | fluid path only |
 | IL_DT, IL_T_REF, IL_NPH, DOOR_HOL_N, KRESP_SAMPLES / PASSES, KRESP_F_STEP | numerics | M | | |
-| CH_SHARED_BCLK | 34.8 | F | median of 26 placement-blind configs (w2_rd1d) | open: strip_hol_cyc's piece time on a shared response link (the link's flits, as il_load does) |
+| CH_SHARED_BCLK | 34.8 | F | median of 26 placement-blind configs (w2_rd1d) | removed (FIT2): the piece takes max(bytes at the channel, flits x the doors sharing its busiest response link) (D) |
 | DOOR_REF_BCLK, AXI_BURST | 47, 8192 | D / S | CH_GBPS / 1.35; the GDDR burst | |
-| CH_MED (cost1d) | 34.0-42.05 B/clk by request size | F | MEAS_dm s2 run A medians, placement-blind | open: still prices tt_cfg, L1, the sub-device il read (sub84, FIT-3; its busiest response link binds there) and 1D_ILQ=0 |
+| CH_MED (cost1d) | 34.0-42.05 B/clk by request size | F | MEAS_dm s2 run A medians, placement-blind | removed (FIT2 piece 3): every interleaved / no-geometry read through noc::door_read_cycles at k = 4 (FIT-3's 1D_SDDOOR, now the only form) |
 
 *1D (cost1d.cpp) and 2D (cost2d.cpp)*
 
@@ -10652,20 +10652,20 @@ open (§4 NWT-3b).
 | L_PAGE_DRAM | 0.43 us | H | MEAS_dm s4 / s10.6 lone page | a time in us, not cycles |
 | L_PAGE_L1 | 0.37 us | F | intercept of 500 + 34 x pages (MEAS_dm s10D) | open: lat_read's pieces at the page's hops (as fence_cyc) |
 | C_PG_L1, C_PG_L1_TT, C_ISS0_BLK, C_ISS1_BLK, C_ISS1_REQ, C_LOOP0 | 34, 44.7, 106, 270, 30, 200 | K (stamped) | N14, W4d2, MEAS_dm s10B / s16 | the s10B stamps include 20-40 cycles of zone cost each |
-| CH_PG_GBPS | 54.5 | F | MEAS_dm s2 run A median channel | open: the in0 page read through the door model (door_read_floor at 2 KB, the busiest door) |
+| CH_PG_GBPS | 54.5 | F | MEAS_dm s2 run A median channel | replaced (FIT2): noc::CH_GBPS x REQ_EFF(2 KB) 0.99 = 62.7 (D; the door floor binds only below 576 B); ccl_model's dram_bw copy is GCL2's |
 | L_RD_IN1 | 0.32 us | F | MEAS_dm s2 run B intercept | open: lat_read + the block's last request's service |
-| C_REQ_IN1 | 66 | F | W4d in situ (fallback only: never read while IN1_CH_SHARE is on) | dead in the default price: remove |
-| C_REQ1_ALONE | 52.8 | F | W8 in situ ((I1_RD + I1_BAR - L) / 64) | open: the door's per-read time at the strip request size + the reader's issue |
-| RD1_GBPS | 30 GB/s | F | MEAS_dm s2B / s10C in situ | open: the reader's own issue chain (C_ISS) and round trip, as IL0's reader chain |
-| CH0_GBPS, REQ_A_NS | 65.6, 5 ns | H / F | MEAS_dm s2B; s2A affine intercept | REQ_A_NS: as REQ_A |
+| C_REQ_IN1 | 66 | F | W4d in situ (fallback only: never read while IN1_CH_SHARE is on) | removed (FIT2) |
+| C_REQ1_ALONE | 52.8 | F | W8 in situ ((I1_RD + I1_BAR - L) / 64) | cost1d's lower bound: C_ISS1_REQ (K, FIT2). cost2d's copy (in1_req_us, the 2D strips) open: W32B / R2D |
+| RD1_GBPS | 30 GB/s | F | MEAS_dm s2B / s10C in situ | removed (FIT2): the reader's issue chain C_ISS1_BLK + requests x C_ISS1_REQ (K) |
+| CH0_GBPS, REQ_A_NS | 65.6, 5 ns | H / F | MEAS_dm s2B; s2A affine intercept | REQ_A_NS removed (FIT2): a request holds its bank max(bytes / CH0_GBPS, door_read_floor / F_MAX) (door_req_ns, D) |
 | H_WRONG, MC_WRONG_H | 27 | D | torus ring 16 + 11; MEAS_dm s3 | |
 | Q_RD | 48 | F | MEAS_dm s10A | the derivation exists behind 2D_QPATH=1 (PRVB), held: its per-path Q is too small (both measured moves fail, the arms move away from the device; §2.49, §4 R2D-3) |
 | MC_RESP_SLOW | 1.0 | H (neutral) | MEAS_dm s10B | |
-| MC_2S (1D) | 160 | F | MEAS_dm s10B ratio form | open: the receivers' NIU port shared by the multicast and the strip stream (the port's flits, a link load) |
+| MC_2S (1D) | 160 | F | MEAS_dm s10B ratio form | replaced (FIT2): the receiver-port law 0.5 x 256 x min(1, B1 / B0) per 16 KB packet, n >= 2 (H law, D overlap; see FIT2 piece 2) |
 | MC_RX_S (2D) | 0.13 | F | median in-situ ratio (W4 zones) | open: the same NIU-port mechanism (R2D's; takes FIT2's form for MC_2S, §2.49) |
 | MC_COL_A, MC_COL_PKT, MC_COL_RX | 265, 270, 18 | K / H / F | W5, NOC-21, W4d | MC_COL_RX: as MC_RX_S |
-| C1_BCLK, C1_BCLK_8 | 180, 164 B/clk | F | MEAS_dm s5 lumped cap of the column-0 NoC1 readers | open: their busiest link / door at the readers' placement |
-| C_BLK_1 / 2 / 4, C_BLK_FB_* | 150 / 330 / 390, 60 / 130 / 75 | K (stamped) | MEAS_cp s4 / s10 | 3 tiles = the mean of 2 and 4: A |
+| C1_BCLK, C1_BCLK_8 | 180, 164 B/clk | F | MEAS_dm s5 lumped cap of the column-0 NoC1 readers | open. FIT2 trial (not landed): the readers' busiest NoC1 link at equal reader rates over the 8 NoC1 doors gives 178 / 213 B/clk at 8 / 10 rows (measured 164 / 180), and 4 rows 157: 10 + 18 picks move and the 551 set worsens (stamped mean -0.0080 -> -0.0109): the link bound is not the binding mechanism; the next candidate is the doors' NoC1 response order (one response stream per door, §2.18 N14 K_RESP) |
+| C_BLK_1 / 2 / 4, C_BLK_FB_* | 150 / 330 / 390, 60 / 130 / 75 | K (stamped) | MEAS_cp s4 / s10 | FIT2c: 3 tiles without FASTBLK = C_BLK_2 + pack_sub_cycles(3) - (2) (D, 370); with FASTBLK still the mean of 2 and 4: A (§4 FIT2c-1) |
 | C_NOCW | 100 | H | MEAS_cp s4 direct probe (retagged PRV) | |
 | C_REM_SWITCH | 60 | A | never measured ([NM]) | |
 | C_POP, RELOAD_D16_SAVE | 20.5, 113 | K (stamped) | 267377 / 267397, 257781 | |
@@ -10673,12 +10673,12 @@ open (§4 NWT-3b).
 | RTT_W_DRAM_CYC, RTT_W_L1_CYC, C_WPG, C_WPAGE0, C_WPAGE | 389, 373, 48, 66, 48 | H / K | MEAS_dm s1 | |
 | WR_FLIT_CYC | 33 | D | | |
 | FLOOR_A / B, OVH_A / B | 3.23 + 0.0384 / core, 1.5 + 0.0016 / core us | F | MEAS_dm s6 affine laws | open: the dispatch terms (dispatch.hpp, TRC) price the same thing per command; FIT3: parts T_LAUNCH_CYC 911 + replay share 317 + ~840 unattributed (FIT-3b) |
-| power_ratio (PR_LOFI_1x1) | 0.75 / 0.91 | F | MEAS_cp s2 lumped ratio | open: the duty form (clk::duty_k, as 2D), measured not landed (§2.28 ACT) |
-| mm_pair_cycles per-call terms (0.1 + (4 / kd)(4 / sw); 2.2 + (3.5 / kd)(4 / sw); 16 + 10 / sh; act tile 16.5 + 0.6) | | F | least squares over the p5 probe | open (§4 PRV-4): the MOP's instruction count per call and per subblock |
+| power_ratio (PR_LOFI_1x1) | removed | (was F) | | FIT2c: every 1D plan's activity x clk::duty_k at its FPU duty (the il table, H) |
+| mm_pair_cycles per-call terms | C_SUB_CALL 16 / subblock, C_MMB_PAIR 2.2 / pair; tall unpack 16 + 9 / sh | K (stamped) / D | CMO 267377 / 267397 (14-18 per subblock, every shape); mm_fast.h probe; the +9 re-unpack | FIT2c (replaces the p5 least squares); 8 / 16-row tiles: max(weight unpack, MVMUL) + the same call (D; was 16.5 + 0.6, F; probe batch 2 checks it) |
 | MVMUL cycles, phases | 16 x phases | S | ISA | |
 | unpack 16 / 17, +9 for sw = 1 | | H | p5 one-core probe | |
 | C_TR_TILE, C_TR_BLK | 59, 120 | K / A | MEAS_cp (C_TR_BLK not isolated) | weak (PRV sensitivity) |
-| act / SFPU cycles (amm_hw.cpp) | per op | K (stamped; form H counted) + F (the (a, b) least squares over r) | act_probe 220411 / 220456 / 232591 | the per-row form is counted (instructions per row), the affine fit over r is F |
+| act / SFPU cycles (amm_hw.cpp) | per op | K (stamped) | act_probe 219932 / 220411 / 220456 / 232591 | FIT2c: (a, b) from two stamps at the rows the price uses (32 / 16; _BF3 8 / 4), not least squares; RELU6 / HARDSIGMOID / HARDTANH one 32-row stamp, proportional to rows: A (probe batch 2) |
 | L1_SAT_B_CLK | 590 B/clk | F | 286127 one point | PV owns (NWT-3a) |
 | RD1_L1_B_CLK | 10 B/clk | F | 286023 / 286127 zones, cause open | NWT-3b |
 | SP_SCAN, NS, IN0_WARM | | M | numerics | |
@@ -10694,29 +10694,29 @@ open (§4 NWT-3b).
 | L_PAGE_DRAM_US | 0.5 us | H (initial value only) | MEAS_dm s4 | PAGE_NOC replaces it on every DRAM-input path |
 | T_LAUNCH_CYC, T_PRE_W_CYC, REPLAY_US, DISP_N / DISP_E / DISP_CB | 911, 330, 2.35 us, points | H / K (stamped) | BSM, empty_pt.py | DISP_* beyond 110 cores: A (binds on nothing) |
 | ROWS_FIXED_US | 1.45 us | F | inherited T_GAP + T_START | open: stamp a ROWS program (BSM did BANDS only) |
-| C_PAGE_DRAM / _8 | 78.5 / 88 | K + A (linear between 1 and 8 senders) | MEAS_dm s4 | unused on DRAM-input paths |
-| C_PAGE_L1 / _8 | 77 / 73 | F | "the fitted landing" (§2.18 R1) | open: the L1 page's issue (34) + its landing at the sender's link load |
-| BW_W_L1 | 700 B/clk | F | MEAS_dm s1 aggregate | open: the busiest link of the L1 output writes (out_l1_link_cycles, as 2D_OWL1) |
-| MC_RECV_SLOW | 1.2 | F | MEAS_dm s4 ratio; cancels in BANDS, still read by ROWS' wdist | open: as MC_2S |
+| C_PAGE_DRAM / _8 | 78.5 / 88 | K + A (linear between 1 and 8 senders) | MEAS_dm s4 | removed (FIT2b): never read on a DRAM-input path |
+| C_PAGE_L1 / _8 | 77 / 73 | F | "the fitted landing" (§2.18 R1) | replaced (FIT2b): `l1_page_cyc`, the page's busiest shared link (D) |
+| BW_W_L1 | 700 B/clk | F | MEAS_dm s1 aggregate | replaced (FIT2b): the L1-interleaved writes' busiest link (D) |
+| MC_RECV_SLOW | 1.2 | F | MEAS_dm s4 ratio; cancels in BANDS, still read by ROWS' wdist | removed (FIT2b): BANDS bare (as it was in effect); ROWS wdist the receiver law 1 + 0.5 f (H law, D f) |
 | MC_LINK_FIX, MC_LINK_DEST, MC_FIX, MC_HOP, UC_FIX | 11, 0.9, 14, 16.06, 12 | H | NOC-19 / 21 / 22 | |
 | C_BLK_NOC | 100 | H | MEAS_cp s4 (= C_NOCW) | |
 | C_ISS_ROW, C_ISS_PIECE, T_RESP_MIN | 32, 238, 32 | K (counted) / K (stamped) / H | ISR disassembly, probes | |
-| C_RD1_16K, FWD_CYC_16K | 811, 370 | F | MEAS_dm s9B in-situ composites | open: the one-in-flight read = lat_read + the 16 KB's door time; the forward = the RISC's issue + the link |
+| C_RD1_16K, FWD_CYC_16K | 811, 370 | F | MEAS_dm s9B in-situ composites | replaced (FIT2b): `rd1_us` (lat_read + channel streaming), `fwd_cyc` / `fwd_ack_cyc` (D) |
 | XCH_FIX, XCH_PER_2K | 205, 33 | H | MEAS_dm s9C | |
-| XCH_SEM | 220 | A | estimated, not measured | |
-| XCH_WORST | 1.52-2.30 by payload | F | MEAS_dm s9C load factor | open: the exchange's link share under the reader load (maxmin) |
-| MC_RR_SPLIT_K, MC_CONFLICT_K | 1.17, 1.04 | F | MEAS_dm s10.5 ratios | inert on the release suite (PRV sensitivity); open: the crossing routes' link shares |
+| XCH_SEM | 220 | A | estimated, not measured | replaced (FIT2b): the atomic's issue + one-way trip + target (D) |
+| XCH_WORST | 1.52-2.30 by payload | F | MEAS_dm s9C load factor | replaced (FIT2b): the exchange flow's link share under the readers' responses (D) |
+| MC_RR_SPLIT_K, MC_CONFLICT_K | 1.17, 1.04 | F | MEAS_dm s10.5 ratios | MC_CONFLICT_K removed (FIT2b: serial, factor 1). MC_RR_SPLIT_K replaced (FIT2b): `soft_kf`, the stall behind the crossing linked run, from exabox 290775's per-packet stamps (D + K) |
 | MC_SAME_RECT_K | 1.0 | M (off) | | |
 | C_RES_PRE / POST, C_RING_POST, C_RING_TOP, C_RA_STEP, C_RING_PRE | 120 / 70, 143, 45, 70, 250 | K (stamped) | R1 / W10 zones | |
 | C_PG_ISSUE_DRAM / L1, C_ROW_ISSUE | 34.2, 32, 34 | K (stamped) | W10 s18.1 | |
-| C_VALID_FIRST / LAST, C_MEMB_CRED, C_CRED_RET, C_CRED_RECV, C_CRED_RET1, C_CRED_SEEN | 80 / 280, 114, 266, 10.3, 320, 47 | H / K (stamped) | W10 s18.2, s17.5 | C_CRED_RET is an intercept after 10.3 x nrecv: F-leaning |
+| C_VALID_FIRST / LAST, C_MEMB_CRED, C_CRED_RET, C_CRED_RECV, C_CRED_RET1, C_CRED_SEEN | 80 / 280, 114, 266, 10.3, 320, 47 | H / K (stamped) | W10 s18.2, s17.5 | C_CRED_RET replaced (FIT2b): `cred_ret_cyc`, the farthest member's credit atomic (D; 269-278 on the measured shapes) |
 | L_WR_US | 0.3 us | H | MEAS_dm s1 | |
 | L_NOC_US | 0.1 us | A | never measured | weak (PRV sensitivity: <= 1.3 % on 12-14 prices); replace by lat_oneway |
-| C_PACK_*, C_COPY, C_COPY_PASS | 25 / 100 / 43.3, 59, 370 | K (stamped) | MEAS_cp s5 | C_COPY_ACC 102: D from two stamps, not measured |
+| C_PACK_*, C_COPY, C_COPY_PASS | 25 / 100 / 43.3, 59, 370 | K (stamped) | MEAS_cp s5 | FIT2c: C_COPY_ACC = 16 + 59 + 43.3 = 118.3 (D: + the partial tile's unpack; in situ 124 / tile, QKV zones) |
 | C_BIAS_UNPACK | 16 | H + A (bf16 SrcB taken equal to SrcA) | mm_fast.h probe | |
-| DRAM_CYC_PER_B, NOC_CYC_PER_B | 0.022, 0.011 | H | MEAS_cp s3 (AICLK slope vs paced traffic) | NOC_CYC_PER_B = half of DRAM: A |
-| ROWS_DRAM_GBPS | 365 GB/s | F | probe_row.py aggregate cap | open: door model at ROWS' placement |
-| C_WDIST_RD, C_WDIST_RD_L1 | 95, 47 | F / K | MEAS_dm s10.17 (prices the multicast twice, QKV-3), QKV 238958 | |
+| DRAM_CYC_PER_B, NOC_CYC_PER_B | 0.022, 0.011 | H | MEAS_cp s3 (AICLK slope vs paced traffic) | FIT2c: NOC_CYC_PER_B is measured too (MEAS_cp s3 L1 -> L1 unicast writes, 297 / 586 GB/s: -1.9 / -3.5 % AICLK), not half of DRAM; open: a multicast counted once [A] (probe batch 2) |
+| ROWS_DRAM_GBPS | 365 GB/s | F | probe_row.py aggregate cap | replaced (FIT2b): 8 channels at the page's rate (+ REQ_A_RD) or 8 doors' ejection (D) |
+| C_WDIST_RD, C_WDIST_RD_L1 | 95, 47 | F / K | MEAS_dm s10.17 (prices the multicast twice, QKV-3), QKV 238958 | C_WDIST_RD removed (FIT2b): both inputs C_WDIST_RD_L1 + the multicast once |
 
 *Clock, dispatch, call path*
 
@@ -10955,6 +10955,291 @@ audit needed).
   under it (487 / 519 / 583): the two errors cancel in part. Re-derive both once the cold fetch is counted (the
   round trip at the core's own hops to each door, + the fixed part).
 
+**FIT2b (2026-12-17, branch `tcheda/automatmul-fit2b`): the BANDS / ROWS F / A rows replaced.** Offline (harness
+`scratchpad/fit2/b`, 830 runs and the 551-config accuracy against 6e990c6c715): **0 picks move**; 8 of 332 prices (+ 9
+of 498 die copies) move by -0.6 .. +1.0 %, all BANDS P = 2 (the forwarding terms); 551-config accuracy stamped -0.0071 /
+0.0669 -> -0.0069 / 0.0669, solved unchanged (+0.0058 / 0.0569), 13 records move, all BANDS P2 (q27_qkvg / q27_inproj
+p128, notra_m128_k4096; 10 of 13 closer). Warm planning <= 85 ms (block-sharded cases 12 -> 18 ms: the L1 page term,
+cached per plan). Per row (class of the replacement in brackets):
+- C_PAGE_DRAM / _8: dead (PAGE_NOC prices DRAM pages): removed.
+- C_PAGE_L1 / _8 (77 / 73, fitted) -> `l1_page_cyc` [D]: an L1 input page is one response of flits(page) from the core
+  holding it, pages taken uniform over the die's cores (the allocator's shuffled bank map is not read); per sender
+  flits x (1 + E_source[max over its route's links of the other senders' expected flows]), the larger of that and
+  page_terms' ejection share. A lone reader: 33 cycles per 2 KB page = N3 probe P8 (33.3, astream_out's own loop); the
+  77 came from dm_read's 70-cycle loop. Forced L1-input BANDS -0.7 % (q27_inproj_p128 P1c1k1 59.14 -> 58.74); no pick.
+- BW_W_L1 (700 B/clk aggregate) -> the L1-interleaved output writes' busiest link [D]: every member's bytes over its
+  routes to all cores (1 / N each, uniform bank map), its injection and the cores' ejection included, at 64 B/clk
+  (BSM2's DRAM write phase, ISR-5's sharded form). t5120_m128 P1c1k1 108.38 -> 108.29.
+- MC_RECV_SLOW 1.2: BANDS already priced every multicast bare (rings divided it out and multiplied it back, resident
+  RES_LINKED used 1): the dance removed, prices identical. ROWS' wdist (both inputs): the receiver law of N6-N8 (P5f-P5i:
+  1 + 0.5 f, 1.43-1.53 at full overlap, single uncontended flows 1.00) [H, probe-isolated] with f the busiest receiver's
+  activation landing rate over its 64 B/clk port [D]. N8 found the door-pair form over-pricing BANDS resident multicasts
+  in situ (+7 % measured vs +20 % priced); ROWS is inert here (no ROWS pick in the sets), not device-checked.
+- C_WDIST_RD 95 (DRAM input, an in-situ composite that held the multicast too, QKV-3): removed; both inputs take
+  C_WDIST_RD_L1 (wdist's loop, 47; P9 alone 47) + the multicast once.
+- C_RD1_16K 811 -> `rd1_us` [D]: the one-in-flight read after a forward = noc::lat_read (reader -> its bank's door,
+  wstream's issue) + the response streaming at the channel rate beyond its flits; 16 KB blocks 573 + 9.2 x round-trip
+  hops (~660-830; s9B 811), per block (8.7 KB blocks: 565-676, was 431 scaled linearly).
+- FWD_CYC_16K 370 -> `fwd_cyc` + `fwd_ack_cyc` [D]: per partner each 16 KB packet's issue (C_ISS_FLOOR) + its flits + UC_FIX,
+  then the valid word; per round the write barrier (the farthest partner's ack: 2 x lat_oneway + T_SVC_L1). s9B write
+  phases P = 2 / 3 / 4: 392 / 724 / 1056 derived vs 472 / 744 / 1117-1223 measured (the composites gave 383 / 766 /
+  1149). Open: ~80 cycles per round at P = 2 and 4 (a single acked 16 KB write's zones would settle it).
+- XCH_SEM 220 (estimate) -> C_ATOM_ISS + lat_oneway(member -> band 0's core) + ATOM_TGT [D] (as xchg_cycles' sig).
+  XCH_WORST (s9C's slowest-core ratios) -> the exchange's data at its max-min share of the busiest route link under the
+  weight readers' response flows (each at its stream rate; >= one round-robin turn) [D]; only while a reader streams
+  (XCH_LOAD_T), flows on the other NoC share nothing. Forced K-split -0.1 .. -0.5 % (l70_ff2 P1c1k2 19.82 -> 19.73).
+- MC_CONFLICT_K 1.04 -> 1 (s10.5: one stream holds its reservation for its whole stream, the other waits: serial; the
+  4 % residue has no mechanism). MC_RR_SPLIT_K 1.17 -> `soft_kf` from the per-packet stamps of exabox 290775 (below).
+- C_CRED_RET 266 (intercept) -> `cred_ret_cyc` [D]: the farthest member's credit atomic, C_ATOM_ISS + lat_oneway(hops
+  on the activation NoC): 269-278 cycles on l70_ff2 / q27_down / l70_wo groups (h 26-27).
+- ROWS_DRAM_GBPS 365 -> min(8 channels at CH_GBPS x page / (page + REQ_A_RD x channel rate), 8 doors' ejection at 64 B
+  x f) [D]: 2 KB pages 501 GB/s at 1.35 GHz; probe_row's 388 included link sharing, which each core's t_link prices.
+- REQ_A_CYC 5 -> NoC1 weight reads `req_a_rd1` = max(REQ_A_RD, door_read_floor(piece) - piece / channel) [H floor, D]:
+  576 B pieces keep ~5.8 at 1.35 GHz (ISR-4's kv512_bf4 k2 swap stays where it was), 1 KB+ pay REQ_A_RD; the wr_delay
+  detail (WR_CHAN, not in the price) takes each page's door ingest (noc::wr_door_cyc) or its channel bytes, the larger.
+Device: no BANDS / ROWS pick moves, so no ABBA cell; the moved P2 prices (q27_qkvg_p128, q27_inproj_p128,
+notra_m128_k4096, in place and prep, QB2 and Galaxy) are already in the accuracy records (13 samples above).
+
+**FIT2c, the compute-side rows (FIT2's fork, 2026-12-17; branch `tcheda/automatmul-fit2c`).** Offline only; the
+moved picks wait for FIT2's device job.
+- **mm_pair_cycles' per-call terms, counted from stamps.** CMO's one-core probe (267377 / 267397; 667 configurations,
+  per-thread stamps of every subblock) puts the math thread's subblock at pairs x max(unpack, MVMUL) + 14-18 cycles for
+  every row-loop shape (1 x 1-8, 2 x 2-4, kd 1-16; full kernel median 16, math alone 14): one fixed call per subblock
+  (Dst acquire, the commit's math-idle stall, the Dst flip and address; CMO already named it "the call's ~16"), not the
+  p5 fit's 0.1 per pair + 16 / (kd sw) per pair (which is 16 sh per subblock and 6 cycles more at 1 x 4 kd 16).
+  matmul_block (tall subblocks, transposed in1) pays 2.2 per pair over the row MOP (mm_fast.h's own probe; CMO's 2 x 1
+  / 4 x 1 slopes 2.25-2.5) and, with sw < sh, unpacks the activation per pair at 16 + 9 / sh (the +9 re-unpack once per
+  sh pairs, in place of the fitted 10 / sh). Both copies (cost2d::mm_pair_cycles, hw::mm_pair_cycles; constants
+  hw::C_SUB_CALL / C_MMB_PAIR). Against CMO's measured subblock periods (max with the pack thread): wide shapes mean
+  |error| 0.027 -> 0.024, 1 x 1 0.049 -> 0.047, tall 0.070 -> 0.063 (math alone: tall 0.123 -> 0.039).
+- **C_BLK at 3 tiles (no FASTBLK), derived.** The block's drain ends with its last subblock's pack, so 3 tiles = the
+  2-tile value + one tile of the pack thread (pack_sub_cycles(3) - (2) = 40): 370 (was the mean 360). CMO's block
+  stamps step +44 / +35 from 1 x 2 to 1 x 3 to 1 x 4 against the pack's +40 / +41. With FASTBLK the 3-tile value stays
+  the mean [A]: CMO's probe puts the FASTBLK block at nsub x period within 0-40 cycles for 2, 3 and 4 tiles alike,
+  which contradicts MEAS_cp s10's 130 / 75, so neither source places 3 tiles (§4 FIT2c-1). Choosing 133 or 75 moves
+  20-25 of 830 picks.
+- **power_ratio removed.** The 1D activity of every plan is weighted by clk::duty_k at its FPU duty (the il table, ACT's
+  measured points below the 2D range), as il already was: the same mechanism the FITTED PR_LOFI_1x1 lumped.
+- **C_COPY_ACC = the partial tile's SrcA unpack (16) + the copy (59) + the accumulating pack (43.3) = 118.3** (was
+  102, the unpack left out); in situ (QKV zones) 124 per tile for a 4-tile partial. Inert on the 830.
+- **Offline (830 = 332 + 498; harness scratchpad/fit2/c, base = 6e990c6c715).** 551-config accuracy: stamped -0.0071 /
+  0.0669 -> -0.0081 / 0.0670, solved +0.0058 / 0.0569 -> +0.0044 / 0.0569 (prices fall ~0.1-0.3 % with the 0.1-per-pair
+  intercept gone). 10 picks move, all near-ties (<= 2 %): Galaxy sub84_m32 / sub86o_m32 prep in0 amm -> tt (12.62 ->
+  12.53, 12.28 -> 12.19 us; the duty form raises the 75 W clock of these low-duty decode plans), tra_m32 prep pcn 1 ibw
+  16 1 x 1 -> pcn 2 ibw 8 1 x 2 (13.47 -> 13.41), wl1_m32 / wl1ws_m32 in place ibw 32 tt -> ibw 16 amm (9.93 -> 9.73),
+  tra_m128_k4096 prep 2D 1 x 3 pad -> 1 x 1 (25.62 -> 25.58: the call per subblock instead of 16 / (kd sw) per pair);
+  QB2 w32_m1024 in place 2D ibw 8 1 x 2 -> ibw 16 1 x 3 pad (98.40 -> 98.31), d1 sub86o_m32 prep ibw 16 -> 8 Near
+  (12.38 -> 12.26), d1 / d2 t5120_m128 prep 1D ibw 10 -> 8 (64.98 -> 64.65, 64.90 -> 64.57). Device ABBA (new / old /
+  tt) needed on all ten before landing.
+- **act (a, b) from two stamps (piece 2).** Each op's per-row cost and per-tile fixed part are read off two act_probe
+  stamps at the rows the price uses: 32 and 16 for the whole-tile forms (219932), 8 and 4 for the rows form _BF3
+  (220411), instead of a least-squares fit over the four row counts (the other rows sit on the line within 1-4 cycles).
+  Inert on the 830.
+- **8 / 16-row activation tiles (piece 2):** hw::mm_pair_cycles th < 32 = max(weight-tile unpack, MVMUL) + C_SUB_CALL
+  over the subblock's pairs (was 16.5 + 0.6, FITTED). 16 + 24 BANDS prices move (<= 1 %), no pick, accuracy unchanged.
+- **NOC_CYC_PER_B is H** (MEAS_cp s3 measured L1 -> L1 unicast writes: 0.011); only a multicast's count (once, not per
+  receiver) is an assumption.
+- **Not replaced yet (device probes, §4 FIT2c-1; batch 1 staged for FIT2's job, batch 2 below):** C_REM_SWITCH,
+  C_TR_BLK, C_BLK_FB at 3 tiles, reload above 48 tiles, C_BIAS_UNPACK, RELU6 / HARDSIGMOID / HARDTANH per row, a
+  multicast's NoC activity, DUTY_K between points (batches staged: /data/tcheda/ibwx/scripts_fit2c, scripts_fit2c2).
+
+**FIT2 piece 1 (2026-12-17, branch `tcheda/automatmul-fit2`): dead and duplicate constants.** C_REQ_IN1 66 (F) removed:
+it was read only as the fallback when no request time is passed, and NOC1D / IN1_CH_SHARE (both constexpr on) always pass
+cost2d's in1_req_us. REQ_A 5 (noc, F) removed with its only reader `noc::door_share` (never called, N10's X4-1 scaffold);
+the 1D tie key (`pref`, door_fluid) takes each request's occupancy beyond its bytes from the measured door floor
+(max(0, door_read_floor(tile) - tile / DOOR_REF_BCLK): 0 from 576 B up, 5.8 cycles at 576 B; D). REQ_A_NS 5 ns (cost2d,
+F) replaced by `door_req_ns` = max(bytes / CH0_GBPS, door_read_floor / F_MAX) per request (D; the floor binds only
+below 576 B). CH_GBPS: one copy (noc::CH_GBPS 63.3; BANDS and call_path had 63.4). Offline (FIT2 harness, against the
+merged FIT2b + FIT2c tree b25a6bc6e0e): 0 picks move of 830; 118 + 178 prices move, all BANDS / ROWS by the 63.4 -> 63.3
+channel (+0.16 %); 551-config accuracy stamped -0.0080 / 0.0670 -> -0.0076 / 0.0668, solved +0.0044 / 0.0569 ->
++0.0048 / 0.0568. No device cell (no pick moves).
+
+**FIT2 piece 2 (2026-12-17): the 1D strip read's fitted rates.**
+- **MC_2S 160 (F) -> the receiver-port law.** A multicast whose receivers also take a link-shared read-response stream
+  lands its data at S = 1 + 0.5 f of its unloaded time, f the share of its time during which a response packet
+  interleaves at the receiver's NIU (N6-N8: probes P5h / P5i, 1.43-1.53 at full overlap for 2-4 contended flows, 4-16 KB
+  packets; any single uncontended flow 1.00; posted and non-posted alike; the trigger is two flows' packets interleaved on
+  one link). In the 1D price the in0 multicast's extra per 16 KB packet is 0.5 x 256 x f with f = min(1, B1 / B0) (the
+  block's strip bytes against the multicast's, both landing on the receivers' port in the same block) whenever two or
+  more readers share the doors' response links (n >= 2); the old n / nbox scaling had no mechanism (the slowest
+  receiver gates a linked multicast). MEAS_dm s10B's +150 per 16 KB (418-459 vs 268-305) at full overlap vs the law's
+  +128. Class: the 0.5 is a measured law from isolated probes (H), f is derived (D). N8 found the law over-prices
+  BANDS' resident multicasts in situ (+7 % measured vs +20 %): there the response bursts are door-paced; the 1D strip
+  stream is continuous, as in the probes. For R2D (MC_RX_S / MC_COL_RX, 2D): the same law, f = the in1 column
+  multicast's (or the strip stream's) duty over the in0 multicast's time at the receivers.
+- **CH_PG_GBPS 54.5 (F, cost1d and cost2d) -> 62.7 = noc::CH_GBPS x REQ_EFF(2 KB) (D):** a 2 KB page holds its channel
+  for its bytes (PRV-10's floor binds only below 576 B; REQ_EFF's 0.99 at 2 KB, MEAS_dm s10.6). ccl_model.cpp's
+  dram_bw() copy (8 x 54.5) is GCL2's file: forwarded.
+- **RD1_GBPS 30 (F) -> the reader's issue chain** C_ISS1_BLK + requests x C_ISS1_REQ (K), beside its response link and
+  its requests x the request time.
+- **CH_SHARED_BCLK 34.8 (F) -> strip_hol_cyc's piece time from its mechanism:** the larger of the piece's bytes at the
+  channel (noc::ch_bclk at F_MAX; the N10 waits are cycles at the reference clock) and its flits x s, s the most doors
+  whose NoC0 responses cross one link of this door's routes (per-packet round robin).
+- **C_REQ1_ALONE (cost1d's lower bound) -> C_ISS1_REQ** (K): a bound on any request time. cost2d's copy (in1_req_us,
+  the 2D strip request) stays for W32B / R2D.
+Offline (against piece 1): picks move 2 of 332 and 6 of 498; prices 20 + 30.
+- QB2 sub84_m32 in place: pcn 4 ibw 16 -> ibw 8 (16.219 -> 16.215; CH_PG_GBPS: the activation pages' share of the
+  door). Measured before (286847 / 288011): ibw 8 17.21 < ibw 16 17.56 / 17.55: the move is toward the faster config.
+- sub86o_m32 prep, Galaxy and QB2 d1-d3: pcn 2 ibw 8 Near in0 tt -> blind in0 amm (12.19 -> 12.00, 12.26 / 12.12 /
+  12.12 -> 12.00): RD1_GBPS and CH_SHARED_BCLK both capped the Near candidate's reader; to measure.
+- QB2 q27_qkvg_p2k prep d1-d3: a 2D split (264.535 -> 264.495, 0.015 %): a tie; to measure.
+551-config accuracy: stamped -0.0076 / 0.0668 -> -0.0077 / 0.0669, solved +0.0048 / 0.0568 -> +0.0046 / 0.0569: the
+law lowers the 1D in0 multicast where the records are already under-priced (il_q27 m128 2 / 16, t5120 m128, q27_inproj
+p128 4 / 8: DBK-1 / C7's missing per-block mechanism); MC_2S at 160 was absorbing part of that miss.
+
+**FIT2 piece 3 (2026-12-17): CH_MED retired; FIT-3's held 1D_SDDOOR is the only form.** ch_time_us prices every
+interleaved or no-geometry read (tt_cfg, trb tile reads, L1 / sub-device weights, 1D_ILQ=0) through the door model:
+the busiest bank's reads at noc::door_read_cycles(request, f, 4) (the channel behind the column FIFO's head-of-line with
+the column's four doors busy, the per-request floor, the flits), its activation pages at the channel rate; an L1
+weight's activation pages at the channel rate. CH_MED (F) and the 1D_SDDOOR hook are removed.
+- **The block-depth loss (QB2 ibw 16 2.8 % slower than ibw 8) is priced already; it is the drain, not the read.** From
+  288011's zones (blk3 out_288011, QB2 p01t01 d0, sub84_m32 in place, pcn 4 ibw 8 vs 16, the last two profiled runs):
+  every reader keeps one block in flight (its next block issues ~100 cycles after its own landing), the read phase is
+  link-bound at the same rate for both depths (2.08 k cycles per 8 K rows; BRISC kernel end 19.36-19.82 k vs
+  19.51-19.54 k), and the difference is after the last landing: the last block's unpack / math / pack and the writer end
+  0.8-1.2 k cycles later at ibw 16 (TRISC_2 end 21.3-21.8 k vs 22.5 k; NCRISC 22.4-22.9 k vs 23.6-23.7 k). The price has
+  that drain (t_blk 1530 vs 2554 cycles at pcn 4) and the same order on QB2: pcn 4 ibw 8 / 16 16.215 / 16.219 us
+  (measured 17.21 / 17.56), pcn 2 16.60 / 16.98 (18.08 / 18.58). On the Galaxy the read is door-bound, not link-bound
+  (the sub-device's columns miss the row-11 link, FIT-3), and the door model prices pcn 2 ibw 8 at 13.82 (measured
+  13.9; was 14.43 on CH_MED) and ibw 16 at 13.49: at ibw 8 the in0 chain binds per block (cl1 1806 vs the strip's
+  1728 cycles; its per-block part, the in0 read's first response, the multicast's reservation, flag and credits, is
+  ~740 cycles), at ibw 16 the strip (3456 vs 2869): fewer blocks pay that part fewer times. The planner's pick there is
+  pcn 2 ibw 8 with the amm in0 sender (13.28: three in0 slots hide that per-block part), which is the move to measure,
+  with forced ibw 16 tt beside it.
+Offline (against piece 2): picks move 3 of 332 and 6 of 498, FIT-3's predicted cells: Galaxy sub84 / sub86o in
+place pcn 2 ibw 8 in0 tt -> in0 amm (14.43 -> 13.28 us priced), QB2 sub86o in place and QB2 d1-d3 sub84 / sub86o in place in0 tt
+-> amm (14.42 -> 13.27). 551-config accuracy: Galaxy sub84 in place pcn 2 ibw 8, its three records +0.031 / +0.038 /
++0.036 -> -0.052 / -0.005 / -0.007; the set stamped -0.0077 / 0.0669 -> -0.0080 / 0.0669, solved +0.0046 -> +0.0043 /
+0.0569. Device: the moved cells, Galaxy forced pcn 2 ibw 8 vs ibw 16 beside the picks.
+
+**FIT2 piece 4 (2026-12-17): on PLN's closed form and HRV2's column model; the sub-device read's ILNOC1 term
+(HRV2-1).** The branch merges tcheda/automatmul-pln (db3f2740460) and tcheda/automatmul-hrv2 (d8e517c2e9f). With
+HRV2's WeightLayout::bank_row a sub-device view keeps the die's ILNOC1 pair, so mode1d_program.cpp gives every reader of
+the rectangle but the sender a cross bank read on NoC1 (west cores, phys x < 9, the east bank; east cores the west
+bank). l1_resp_link_row_bytes (NAT-4's busiest response link of the sub-device read, the bound the door model is maxed
+with) now routes those responses on NoC1 (Y then X from the bank's NoC1 door, noc::EP_NOC1) and the rest on NoC0 (X
+then Y from EP_NOC0), each tile at its flits; the bound is the busiest link of either NoC (the pair from the legacy
+door table's shared row, banks 0 / 4, as il_tail_frac; on HRV2's column model). The m32 sub-device picks on the column
+model (FIT2's harness with HRV2's geometry: model columns, the die's bank rows), the same on every die: in place pcn 2
+ibw 8 amm blind (13.16 us priced; the head's tt blind 14.44-14.76), sub84 prep pcn 2 ibw 8 tt near (QB2 12.79, Galaxy
+13.01), sub86o prep pcn 2 ibw 8 amm blind (12.00).
+- **PLN-5 (FIT2 owns it): open until the device ABBA.** On the prep cells PLN's door factor makes the tt and amm in0
+  senders tie (the strip door binds both: Galaxy sub84 prep near 2 / 8: strip period 1661 cycles, the in0 chain 1535 tt
+  / 1271 amm) and the tie order (§2.0) takes tt; PLN measured amm near 0.9 % faster there (289412). The same structure
+  (in0 chain at 92 % / 77 % of the strip period) on il_q27_inproj_m128 prep measured the other way (tt 4.8 % faster,
+  289411), so the tie order is not changed on this evidence. The near layout prices 4 % over blind on sub86o prep
+  (amm 12.48 / 12.00): the coupling term (door_kresp: doors whose responses share links) charges the near layout's
+  converging responses; the ABBA measures near / blind x tt / amm at 2 / 8 (and PLN's 2 / 16 tt blind) on QB2 d0-d1 and
+  the Galaxy against the head's picks on every die.
+
+**FIT2 piece 5 (2026-12-17): FIT2c's probes (exabox 289682, QB2 qb2-120-p03t06 d0, tree 1719f25f096, the op's own
+zones; batch 1 `fit2c_inner.sh`, batch 2 `fit2c2_inner.sh`; analysis fit2c_an.py (an empty-arm guard added) /
+fit2c2_an.py; outputs /data/tcheda/ibwx/out_289682/fit2c*).**
+- **Landed: RELU6 / HARDSIGMOID / HARDTANH per tile (K, stamped):** 218 / 274 / 210 cycles at 32, 16, 8 and 4 rows
+  alike (act_probe), i.e. tt-metal's whole-tile forms as SELU / SOFTPLUS; was one 32-row stamp taken proportional to
+  the rows (A). Inert on the 830 set and the 551 records (no 8 / 16-row tile with these activations there).
+- **Measured, not landed (each moves too many picks to measure today):** C_REM_SWITCH: a 1 x 4 + 1 x 3 remainder row
+  costs 1636 cycles against 1037 + 781 for its two subblocks' periods (-182: no switch cost visible; HiFi2, ibw 8): at
+  0 the 830 set moves 48 + 66 picks and the 551 stamped mean -0.0079 -> -0.0109 (rms equal). C_BLK_FB (FASTBLK, per
+  K block, boundary gap less the in-block gap): 95 / 97 / 79 / 80 cycles at 1 / 2 / 3 / 4 tiles (MEAS_cp s10: 60 / 130
+  / - / 75; CMO 0-40): with these 33 + 39 picks move, stamped mean -0.0110. Both lower 2D prices that the 551 set
+  already has near 0 / slightly under, so neither lands without its device ABBA (§4 FIT2-2).
+- **Not isolated by these probes:** the bias pass (0-1 cycles per subblock), transpose_a (-68 .. -116 per block) and the
+  fused activations at r = 32 (0-0.7 per tile) are hidden in these shapes (the math period, 781 cycles at 1 x 3, binds;
+  pack has 83 cycles of slack): C_BIAS_UNPACK, C_TR_BLK / C_TR_TILE stay (A) and need a pack-bound probe. The
+  multicast NoC-activity arms (mc m75 / m150) recorded 0 GB/s (the stream did not run; the unicast arms 76 / 194 GB/s
+  moved f_sust by < 0.1 %, below the probe's resolution): NOC_CYC_PER_B's multicast count stays [A]. The duty sweep's
+  points (f_sust at bf8 LoFi / HiFi2, bf16 HiFi4, sub 1 x 1-4, ibw 2 / 8: 0.85-1.28 GHz) are recorded for DUTY_K's
+  interpolation (not changed: the points sit between the existing ones within the probe's spread).
+- **Batch 2's BANDS 8 / 16 / 32-row tiles:** math per weight block 698-712 cycles at every tile height (LoFi / HiFi2):
+  FIT2c's max(weight unpack, MVMUL) form (unpack-bound) holds.
+
+**FIT2 piece 6 (2026-12-17): the QB2 device check (exabox 289930, qb2-120-p03t06 dies 0-3, tree 4ca86947dea = pieces
+1-4 + PLN + HRV2; template v2, reset first, every reset served, io subset 11 passed; cmp4r ABBA, sustained us a / b;
+new = the planner's pick, old = the head's (b10086ad493) pick on that die forced, tt = tt-metal's best) and what it
+reverted.**
+
+| die | cell | new | old (head) | tt | new / old |
+|---|---|---|---|---|---|
+| d0 | il_q27_inproj_m128 prep | 2/16 tt near 57.55 | amm near 59.95 | 70.92 | 0.960 |
+| d0 | l70_wo_p1k in place (HRV2's move) | 30.07 | 31.81 | 34.68 | 0.945 |
+| d0 | notra_m1024 in place (HRV2's move) | 2D ibw 8 61.44 | ibw 16 60.85 | 69.79 | **1.010** |
+| d0 | t5120_m128 prep | 2/8 amm near 64.31 | 3/10 tt near 67.85 | 85.22 | 0.948 |
+| d0 | tra_m32 prep | 2/8 tt near 13.67 | 2/16 rows 14.88 | 15.52 | 0.918 |
+| d0 | w32_m1024 in place | 89.51 | 89.74 (same config) | 89.84 | 0.998 |
+| d0 | sub84_m32 prep | 2/8 tt near 14.37 | 3/8 1x1 near 16.65 | 17.71 | 0.863 |
+| d0 | sub86o_m32 prep | 2/8 amm blind **17.47** | 2/8 tt near 13.29 | 14.70 | **1.315** |
+| d1-d3 | sub86o_m32 prep | 2/8 amm blind 12.64-12.67 | near tt 13.02-13.23 | 14.33-14.50 | 0.958-0.971 |
+| d0-d3 | sub86o_m32 in place | 2/8 amm blind 13.76-13.90 | tt blind 13.54-13.61 | 14.29-14.72 | **1.015-1.022** |
+| d1-d3 | sub84_m32 in place | amm blind 13.17-13.18 | tt blind 13.04-13.05 | 14.21-14.27 | **1.009-1.010** |
+| d0 | sub84_m32 in place | amm blind 14.29 | 4/16 tt 14.70 (2/8 tt 14.64) | 17.59 | 0.972 |
+| d1-d2 | q27_qkvg_p2k prep | 2D split 256.7 / 259.1 | 250.2 / 250.2 | 314 / 334 | **1.026 / 1.036** |
+| d1-d2 | t5120_m128 prep | 63.43 / 63.47 | 64.87 / 65.14 | 80.3 / 80.4 | 0.978 / 0.974 |
+
+Every pick is under tt but one: sub86o_m32 prep on d0 (a 7-west die), where the blind layout's readers run 31 % slower
+than near (blind 2/8 17.1-17.5 on d0 for both sub cells and both senders, 12.6-12.8 on the 6-west dies d1-d3): the
+blind sub-device readers' rate depends on the die's columns, which harvest-free planning must not see. The losses trace
+to piece 2 (RD1_GBPS and CH_SHARED_BCLK's replacements made the blind sub-device candidates cheap; CH_PG_GBPS's moved
+q27_qkvg_p2k to the slower split) and piece 3 (the door model makes the tt sender's in0 chain bind on the sub-device
+in-place read, so the amm sender wins on price; measured 1-2 % slower). **Reverted: RD1_GBPS, CH_SHARED_BCLK and
+CH_PG_GBPS keep their fitted values (F, open: the derived forms lack the blind readers' mechanism); piece 3 is reverted
+(CH_MED and the held 1D_SDDOOR hook back).** Kept: piece 1, MC_2S's receiver law, the lower bound's request, piece 4's
+ILNOC1 link term, piece 5. After the revert (FIT2's harness on HRV2's column model) the QB2 sub cells pick 2/8 tt
+blind in place (head's d1-d3; d0 measured 14.64 vs the head's 14.70) and 2/8 tt near prep (d0 14.37 vs 16.65; d1-d3
+the head's or 13.17 vs 13.23); the Galaxy prep cells keep PLN's picks (sub84 tt near, sub86o 2/16 tt blind: PLN-5).
+notra_m1024 (+1.0 %) is HRV2's column-model move, forwarded. The Galaxy job (289931) found no 0x3ffb chip on
+bh-glx-110-a08u02 and ran nothing; rerun on any chip (planning is harvest-free).
+
+**FIT2 piece 8 (2026-12-17): the harvest margin (min-max over 5 / 6 / 7 west columns), tried offline, not landed.**
+On the die's real columns the planner already prices the blind sub-device read's loss on the 7-west die (sub86o prep
+on QB2 d0's columns: blind 2/8 16.01 us, near 12.98; measured 17.47 / 13.29, 289930): only HRV2's 6-west column model
+hides it. Trial (scratchpad/fit2/hmargin_trial.patch): in cost1d::choose every priced candidate takes the largest of
+its price on the column model and on the 5- and 7-west variants of the same die columns (X + 1 below w, then from 10 /
+11), the placement decided on the model and the routes on the variant (Geo::place_x, as the program places on the model
+and runs on the die; HRV2's harness hook). Offline (HRV2 column model): 5 + 6 picks move and every one is away from a
+config the device measured fast: QB2 il_q27_inproj_m128 prep 2/16 tt near -> 2/8 amm near (the 2/16 pick ran 57.55 us
+on the 7-west d0 under HRV2's model placement, 289930, against 60.99 priced on the 7-west variant), t5120_m128 prep (QB2
+and Galaxy) 1D 2/8 amm near (64.31 / 63.43-63.47 measured on d0 / d1-d2) -> BANDS 67.6 / 97.0, Galaxy il_q27_inproj
+prep, Galaxy sub86o prep 2/16 tt blind -> 2/8 tt near (the one move the device data supports). The 7-west variant alone
+moves the same il_q27 / t5120 cells: the model-placement / variant-route price over-states the full-die near layouts,
+so a min-max on it costs measured speed; not landed. The variant's east columns are not the dies' either (d0: 11, 12,
+13, 15, 16 against the variant's 11-14). What stays: pieces 2 / 3 reverted (piece 6), so no pick depends on the blind
+sub-device price. Open (with HRV2's column model): a variant price that reproduces 289930's d0 runs before any
+min-max over it.
+
+**FIT2 piece 9 (2026-12-17): the harvest margin on sub-device views (coordinator, after piece 8).** cost1d::choose prices
+a sub-device candidate (Cfg::subdev) on HRV2's column model and on the 5- and 7-west variants of the same die columns
+(placed on the model, Geo::place_x; routed on the variant) and keeps the largest; full-die candidates keep the model
+price. Debug hook 1D_HMARGIN (0 off; 5 / 7 one variant). Offline (HRV2 column model): 1 pick of 332, 0 of 498: Galaxy
+sub86o_m32 prep 2/16 tt blind -> 2/8 tt near (12.38 -> 12.95 priced; PLN's 289412 measured 2/8 amm near 13.153 against
+2/16 tt blind 13.374: the move goes toward the faster layout); the QB2 sub cells keep their picks, now priced with the
+margin (sub86o prep near 12.34 -> 12.65). Warm planning max 72 ms. With the margin, RD1_GBPS's issue-chain form still
+moves no further pick, but CH_SHARED_BCLK's shared-link form moves sub86o prep (QB2 and Galaxy) to the rows placement
+(12.62 / 12.93, a 0.25 % tie with near) which no job has measured: both stay F until 290810 / 290811's rows arms (open).
+- **Open (column model): the 7-west variant over-prices full-die near layouts.** il_q27_inproj_m128 prep 2/16 tt near
+  ran 57.55 us on QB2 d0 (7-west, HRV2's model placement, 289930); the 7-west variant (model placement, 7-west routes)
+  prices it ~61 (the 2/8 amm near alternative at 60.99), the model 58.99, d0's own columns 59.88. The variant's east
+  columns (11-14) are not d0's (11, 12, 13, 15, 16) either. Until a variant reproduces d0, the margin stays off the
+  full die.
+
+**FIT2b, MC_RR_SPLIT_K from its per-packet timeline (2026-12-17; exabox 290775, qb2-120-p03t06 d0, reset first,
+rc 0).** Probe `dm_mclpk.cpp` / `dm_lab_pk.py` (`scratchpad/fit2/b/probe`): s10.5's dm_mcl.cpp with every 16 KB packet's
+issue return, the valid word and every receiver's slice landing stamped (chunks 16-31, (chunk, packet) tags in the
+data); analysis `pk_an.py`. s10.5 reproduced: split alone 2981 / 2996 cycles a chunk, stacked 3481 (x 1.17), stacked
+with B east-first 3595 (x 1.20), bands stacked 3452 (serial, one stream starved: 91.5 k-cycle chunks).
+- The two split senders settle in anti-phase: A's first (west) run overlaps B's second (east) run and vice versa
+  (1063-1070 cycles of each 1165-cycle east run). The west run issues two packets (the second's call returns at +60:
+  the command buffer's depth) and then waits until the crossing east run's linked packets have gone (its next issue
+  ~250 cycles after the east run's third); the east run is not slowed (1161-1165, as alone). Only the overlapped run
+  stalls, by 288-408 cycles a chunk; the period grows by the stall.
+- (The model's route rule calls all four runs crossing, route-route on column 1; the stamps show the stall only where a
+  run overlaps the other sender's run, so the price takes the stall per chunk, not per run.)
+- Price (`Sim::soft_kf`, replaces MC_RR_SPLIT_K): a soft group stalls per chunk for the crossing group's longest soft
+  run's link time (npk packets x (PKT / 64 + MC_LINK_FIX + MC_LINK_DEST D), NOC-21) less two of its own packets,
+  spread over its soft runs' linked cost: kf = 1 + stall / sum cy [D; the two-packet depth K, stamped here]. The case:
+  4 x 285 - 2 x 285 = 570 over 2 x 1589 -> x 1.18 (measured 1.17; east-first 1.20).
+- Offline: inert (830: no price moves against FIT2b's previous head; 551 unchanged), as MC_RR_SPLIT_K was.
+
 **FIT2 piece 9 hotfix (2026-12-17, branch `tcheda/automatmul-fit2-margin`): the harvest margin on sub-device views.**
 With HRV2's column model (6 west columns) and PLN's door factor the planner picks sub86o_m32 prep pcn 2 ibw 16 tt blind on
 every QB2 die; exabox 289930 (qb2-120-p03t06) measured that layout at 17.94 us on the 7-west die 0 (2/8 tt near 13.29,
@@ -10974,6 +11259,48 @@ picks move, all sub86o_m32 prep: QB2 (every die) 2/16 tt blind -> 2/8 tt near (1
 Galaxy 2/16 tt blind -> 2/8 amm near (12.76 -> 12.92; PLN's 289412: 13.153 vs 13.374, the head's earlier pick). krn
 audit 830 runs / 858 programs clean, fabric off and FABRIC_BIT=1; picks identical over three runs (14 / 3 threads);
 warm planning max 70 ms. plan_json serializes Geo::place_x (unset in a plan).
+
+**FIT2 landing check, Galaxy (exabox 290747, bh-glx-110-a09u02 chip 6, mask 0x3ffb, tree 46ef12f78ee; cmp4r ABBA new /
+old = the head's pick forced / tt; io 11 / 11).** Every pick is under tt-metal. Sustained us, new / old / tt:
+wl1_m32 in place 9.883 / 10.096 / 13.327 (0.979 of old), wl1ws_m32 in place 10.865 / 11.957 / 38.504 (0.909),
+sub86o_m32 prep 2/8 tt near 13.087 / 2/8 amm near 13.153 / 14.401 (0.995), sub86o / sub84 in place unchanged (1.000),
+sub84_m32 prep 2/8 tt near 13.063 / 2/8 amm near 12.942 / 14.236 (1.009: PLN's tie, PLN-5, owned by PLN3),
+tra_m32 prep 2/8 1 x 2 tt near 13.784 / 1/16 1 x 1 tt near 13.633 / 14.265 (1.011), il_q27_inproj_m128 prep ibw 16 /
+ibw 20 67.93 / 67.61 / 82.87 (the TDP-limited sustained window, E 2.7-4.7 against 0.1-0.5; burst 61.43 / 61.45, the
+40-call window +0.1 %: a tie, as 290057 measured it), tra_m128_k4096 prep the same config both arms (+0.37 %, noise).
+- **The Galaxy sub86o_m32 prep near pick is a margin over-price.** On chip 6 the blind arms ran 2/8 amm 12.676 and 2/8
+  tt 12.784 against the near pick's 13.087 (2/16 tt blind 13.319): blind amm is ~3 % faster on the Galaxy, while the
+  margin (piece 9) prices every blind sub-device candidate at its 7-west variant, which the Galaxy's 12-column dies do
+  not have. Kept (QB2's 7-west d0 is the release-bar case); recorded open (§4 FIT2-3).
+
+**FIT2 piece 10 (2026-12-17): FIT2c's 1D duty form behind debug hook 1D_DUTY.** FIT2c prices every 1D plan's TDP
+activity at its FPU duty (clk::duty_k, the il table) instead of full activity x power_ratio. Against 1D_DUTY=0 (the
+earlier form, restored exactly) 5 of 830 picks move, all on the Galaxy at 75 W and none from FIT2c's mm_pair / C_BLK
+terms: wl1 / wl1ws in place ibw 32 tt -> ibw 16 amm (measured -2.1 / -9.1 %), sub86o prep amm near -> tt near
+(-0.5 %), il_q27_inproj prep ibw 20 -> 16 (a tie), tra_m32 prep pcn 1 ibw 16 1 x 1 -> pcn 2 ibw 8 1 x 2 (+1.1 %). The
+duty form is right on the clock: 290747 ran both tra_m32 arms at 1.346-1.348 GHz and 12.8 W, where the earlier form
+throttled pcn 1 ibw 16 to 1.325 and pcn 2 ibw 8 to 1.303 GHz, so the head's pick was right by that error. At the measured
+clock pcn 2 ibw 8 is priced 13.75 us (measured 13.78) and pcn 1 ibw 16 13.82 (13.63, +1.4 %: its exposed in1 wait and
+fill). The pair is a cross-platform near-tie (QB2 d0 measured pcn 1 ibw 16 1.0 % slower, §2.33 NTQ-1); no stamp reaches
+the 0.2 us. Default "1" (the duty form; coordinator, 2026-12-17: the measured clock over the head's accidental pick); "0" for A / B. Open: §4 FIT2-4.
+
+**FIT2 piece 11 (2026-12-17): piece 7's stamped C_BLK_FB / C_REM_SWITCH off by default (debug hook 2D_CBLK=1 prices
+them).** Device ABBA exabox 290810 (QB2 qb2-120-p03t06 d0, tree 0fbc1c2aa6a: piece 7 default vs 2D_CBLK=0, the earlier
+constants; a / b arms, sustained us): dt_dn_bf16_bf16_m1024 in place 115.40 / 113.97 (+1.3 %) and prep 116.61 / 114.29
+(+2.0 %), dt_dn_bf8_bf8_m1024 in place 109.77 / 106.74 (+2.8 %) and prep 108.38 / 106.78 (+1.5 %), dt_dn_bf16_bf4_m1024
+prep +0.9 % (in place -0.6 %), q27_qkvg_p2k prep +1.0 %, ws_p512 prep +0.4 % (in place -1.5 %), trb_m1024 in place
+-0.4 %, ttt8_ff1_p512 and q27_down_p4k prep equal (q27_down in place one outlier arm, spread 100 us). The stamped block
+costs move picks toward wider subblocks / more cores (1 x 3 pcm 4 -> 1 x 4 trpcm 3) that run slower: the 2D block model
+that consumes C_BLK_FB is not right enough for the measured constants to improve the picks, so the earlier constants stay
+the default (no pick slower than the head) and FIT2-2 stays open with this data. With the flip the default is
+bit-identical to 2D_CBLK=0 on the 830 (32 + 36 picks differ from piece 7's default). Against the head (cccb3843987) the
+branch now moves 7 of 332 and 3 of 498 picks: QB2 sub86o_m32 prep on every die (the hotfix, 289930), the Galaxy's
+il_q27_inproj / tra_m32 / wl1 / wl1ws / sub86o prep (290747, piece 10), and Galaxy tra_m128_k4096 prep 2D 1 x 3 pad ->
+1 x 1 (25.62 -> 25.58 priced; FIT2c's per-subblock call; unmeasured, a device ABBA follows).
+- **290810's rows arms hung.** sub86o_m32 prep forced 1D pcn 2 ibw 8 1 x 2 tt rows (AMM_1D_PLACE=rows) on the [2,2]-[9,7]
+  sub-device hung both arms (the 12-min hang guard, a / b, a reset between). No pick on the 830 is a rows layout on a
+  sub-device, but the planner priced rows candidates there (sub86o prep 2/16 rows 12.72 us, within 1 % of the pick).
+  Guarded in piece 12 (no rows on a sub-device, planner and launch); root cause open, §4 FIT2-5.
 
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
@@ -13513,6 +13840,84 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   +0.31): with many shallow blocks the starvation regime test fires on every block, which the device does not show.
   il_starve stays trb-only; DBK-1's replacement for [K, N] needs the run-ahead window measured per regime (zones of
   il_head at ibw 1 and q27 at ibw 5), not this form.
+  **FIT2 (2026-12-17): what the data says about the tail; still F, not replaced.**
+  - The loss is ILNOC1's. il_head (M 32, K 5120, N 62080) on the Galaxy: with ILNOC1 off the run sits ~10 % over its
+    response-link bound at every depth (ibw 1-16: 1121-1180 k cycles vs 1048 k); with it on the door bound (897 k) is
+    the bound and the excess grows with the depth (ibw 1 / 2 / 4 / 8 / 16: +7 / +12 / +22 / +36 / +45 %; per block
+    boundary 0.1 / 0.6 / 3.1 / 13.3 / 36.8 k cycles = 2 / 5 / 14 / 30 / 41 % of the block's door time). QB2 (exabox
+    289682, p03t06 d0, pcn 20 1 x 4): on 816 / 881 / 891 us at ibw 4 / 8 / 16, off 902 / 907 / 915 (bound ~683 on).
+    ILNOC1 is also what makes edge (a): RISCV_0 pushes in1 block k only after the NoC1 RISC's count, which follows
+    in0 block k's arrival, and posts block k + 1's address after that push (in0r_il.cpp order 0), so without ILNOC1 the
+    readers run ahead freely within their slots and with it every reader issues block k + 1 after in0 block k.
+  - Each reader keeps one block in flight (its next block issues ~100 cycles after its own landing; 288011, 273902,
+    289682 zones), so the run-ahead is in blocks, bounded by the credit window (credit k + 1 waits for the reader's
+    NoC0 landing of k - 1, in0r_il.cpp).
+  - The rows upstream of the doors' merges are starved by blocks, not by a share of one block: 289682's per-request
+    stamps (block 1, first 64 requests per core) put the start of block 1 (= the core's block-0 landing) at 9 k .. 154 k
+    cycles with ILNOC1 (rows 2-4, the farthest upstream of the row-11 doors, at 136-151 k; rows 6-10 at 54-63 k) and
+    9 k .. 225 k without (rows 2-4 at 184-213 k), against a ~58 k-cycle block: ~2.5 blocks of skew under the credit
+    window with ILNOC1, ~3.7 without. In 273902 (q27 m128 2 / 16) the starved row (y 2) lands blocks 2-4 behind the
+    others' next blocks and the in0 credit stalls (I0_RECV 4.4-5.0 k cycles every 4 blocks) let it catch up.
+  - Tried and rejected (offline): (i) the block's response-link flow shop (each door's merge order, the responses
+    through their links): 0 with ILNOC1, i.e. the opposite of the data; (ii) BLK-1b's il_starve on [K, N] (FIT's try),
+    with and without order 0's credit edge (credit k + 1 after the landing of k - 1): its all-or-nothing queue test
+    (S enters only when the backlog falls to Cw) spirals through the in0 block's door reads and starves S for 3 blocks
+    on q27 m128 2 / 16 (S's block 0 at 25.8 k vs 8.3 k measured); il_head 18 / 4, 8, 16 drops to 763 / 739 / 734
+    (measured 813 / 908 / 968).
+  - Next: the per-block zones were lost to the profiler buffer (block 1-2 stamps of 64 requests per core fill it before
+    block 1's I1_BAR); rerun with 16 stamped requests per core and blocks 0-3 zoned only, then price the rows' share of
+    the doors with the credit window as the slot count (a closed form in the window, not a queue test).
+- **FIT2-2 (2026-12-17, §2.48 FIT2 piece 5): C_REM_SWITCH -> 0 and C_BLK_FB from 289682.** Measured; 48 + 66 and 33 +
+  39 pick moves offline: land with their own device ABBA.
+- **FIT2-3 (2026-12-17, §2.48 290747): the harvest margin over-prices the Galaxy's blind sub-device reads.** sub86o_m32
+  prep on chip 6: blind 2/8 amm 12.676 / tt 12.784 us, the near pick 13.087 (about 3 % behind). The 7-west variant the
+  margin charges does not exist on the Galaxy's dies; a per-platform variant set would be planning by platform (the
+  Galaxy's column model is known harvest-free); open, not release-blocking (0.909 of tt).
+- **FIT2-4 (2026-12-17, §2.48 FIT2 piece 10): Galaxy tra_m32 prep, the 1D in1 wait / fill over-price of pcn 1 ibw 16.**
+  With the duty form's (measured) clock the pick is pcn 2 ibw 8 1 x 2 tt near, priced 13.75 us, measured 13.78; the
+  head's pcn 1 ibw 16 1 x 1 is priced 13.82 and measured 13.63 (+1.4 % over; its exposed in1 wait 2.17 us and fill
+  2.49 us in the price), so the pick runs +1.1 % slower than the head's (0.966 of tt). On QB2 d0 the same pair measured
+  the other way (pcn 1 ibw 16 1.0 % slower, §2.33 NTQ-1), priced 13.75 / 13.55. Next (FIT2): zone stamps of both
+  configs on QB2 d0 and the Galaxy (the reader's per-block issue and landing, the compute's in1 waits, the first block's
+  fill) to find which 1D cycle term flips with the platform.
+- **FIT2-5 (2026-12-17, §2.48 FIT2 pieces 11-12): a rows layout on a sub-device hangs (290810); guarded, root cause
+  open.** What is known:
+  - Shape and plan: sub86o_m32 prep (M 32, K 2048, N 2048, bf16 activation in DRAM, prepared bf8 strips, HiFi2, fp32
+    Dst, bf16 DRAM output), sub-device rectangle [2,2]-[9,7] (8 x 6 workers, the view's oy = 2), forced
+    AMM_1D=1 AMM_1D_CORNER=1 AMM_1D_PCN=2 AMM_1D_IBW=8 AMM_1D_SUB=1x2 AMM_1D_IN0=tt AMM_1D_PLACE=rows (32 slice cores,
+    8 K blocks, IN1_NSLOT 2). Kernels: mm2d_in1_sender_writer.cpp (BRISC, -DIN1_STRIPS=1 -DSKIP_MCAST=1
+    -DAMM_OUT_R1=1 -DIN1_NSLOT=2 -DIN1_MAXSEG=1), mm2d_in0_sender.cpp (the tt in0 sender and receivers),
+    mm2d_compute.cpp.
+  - Evidence (exabox 290810, qb2-120-p03t06 d0, tree 0fbc1c2aa6a, cmp4r one-cell runs): the rows arm compiled its
+    kernels (log ends after the JIT build) and never returned; the hang guard killed it at 12 min (rc 137), the
+    host-served reset (tt-smi -r) recovered the chip, and the next arm (2/8 tt near, same cell) ran 13.29 us. The b arm
+    (rows again, after a near arm) hung the same way; reset served again; the job's end reset was clean. tt-metal's
+    own reference attempt in the same process refused the shape before (TT_FATAL "grid_size 11-10 anchored at
+    sub-device start 2-2 extends past the sub-device's worker bounding box"), as in the near arms that ran; no watcher.
+  - Suspect (unverified): the rows branch of the slice placement (mode1d_program.cpp place_slices, cost1d.cpp
+    layout_impl) puts bank b's slices in row = EP_NOC0[b].y - 2, a die row, used as the view's local row (clamped to
+    gy - 1); on a sub-device with oy = 2 that is two die rows off the banks, and the slice box (bx x by from the
+    holders) can contain rows with no slice core between the sender and the receivers of the in0 multicast. Near and
+    blind compact the slices into the box's first rows; rows is the only placement that leaves holes.
+  - Guard (FIT2 piece 12): cost1d no longer offers Place::Rows for a sub-device candidate (kw.subdev), and
+    build_1d_program refuses a rows config on a sub-device view (TT_FATAL, before any program is built), so neither a
+    forced environment nor an explicit Automatmul1DProgramConfig reaches it. No pick moves on the 830 (no sub-device
+    pick was rows). Test: test_automatmul_io.py::test_io_sub_device_no_rows (both rectangles, two shapes, with and
+    without AMM_1D_PLACE=rows). Next (root cause, another agent): a watcher-enabled repro of the forced plan above and
+    the rows layout's holder map on the view.
+- **FIT2c-1 (2026-12-17, §2.48): the compute rows no stamp or count reaches yet; one CMO-style probe job closes
+  them** (cmo_mm.cpp / cmo_feed.cpp, one core, operands resident, per-thread stamps; no device setting changes):
+  (a) C_REM_SWITCH: AMM_REM_W r = 1-3 on a 1 x 4 row loop, kd 1 / 2 / 4 / 8, LoFi and HiFi2; per subblock row the
+  period less q full subblocks and r remainder pairs is the two width switches (the math MOP re-program after
+  mop_sync, the unpacker's wait_for_next_context(1) drain); (b) the FASTBLK block at 1 x 2 / 1 x 3 / 1 x 4 with the
+  in0 / in1 CBs fed per block as in MEAS_cp s10 (CMO's resident operands give 0-40 cycles, s10 130 / 75); (c) the
+  transpose_a pass (tra_pass_cycles) at 4 / 8 / 16 tiles: slope C_TR_TILE, intercept C_TR_BLK; (d) the reload at
+  48 / 64 / 96 tiles (MEAS_cp s12's form); (e) the bias pass per subblock at 1 / 2 / 4 tiles with a bf16 bias (the
+  SrcB unpack, C_BIAS_UNPACK); (f) 8 / 16-row activation tiles (hw::mm_pair_cycles th < 32: 16.5 + 0.6). Counted,
+  not probed: the act (a, b) per SFPU row from the compiled ELFs (mock-device JIT, as FIT-1). NOC_CYC_PER_B needs
+  MEAS_cp s3's AICLK-vs-paced-traffic probe with L1 sources instead of DRAM (the limiter's response, no TDP change).
+  DUTY_K between its points stays linear [A] (power per busy cycle vs FPU duty is not linear across the table, so
+  no law replaces the interpolation without more points).
 - **FIT-3 (2026-12-17, §2.48): the sub-device il read (sub84).** Priced on CH_MED (F) with NAT-4's busiest response
   link (L1W). Part 1 landed: the link counts flits (header included), see §2.48 FIT-3. Part 2 held (1D_SDDOOR=1, the
   door model in place of CH_MED: Galaxy +6 % -> +2 %; 3 + 6 pick moves to measure). Open: the remaining ~1 us

@@ -44,7 +44,7 @@ namespace ttnn::experimental::prim::automatmul::cost {
 
 namespace {
 constexpr uint32_t L1_BUDGET5 = 1400 * 1024, L1_CB_BUDGET_2D = 1400 * 1024;
-constexpr double CH_GBPS = 63.4;  // _cost_bands.C.CH_GBPS
+constexpr double CH_GBPS = noc::CH_GBPS;  // FIT2 (DESIGN §2.48): one copy of the measured channel rate
 constexpr uint32_t ACT_AHEAD = 2;
 constexpr std::array<double, 6> ROOM_SPLITS{0.2, 0.25, 0.3, 0.35, 0.4, 0.5};
 }  // namespace

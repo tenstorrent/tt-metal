@@ -92,15 +92,17 @@ constexpr double F_MAX = 1.35, FLOOR_A = 3.23, FLOOR_B = 0.0384, OVH_A = 1.5, OV
 // The transposed in1 readers share the same cap (DESIGN §2.4 PF).
 constexpr double L_PAGE_DRAM = 0.43, L_PAGE_L1 = 0.37, C_PG_L1 = 34.0, C1_BCLK = 180.0, C1_BCLK_8 = 164.0;
 // CH_PG_GBPS 54.5 GB/s / channel: in0 bank-balance cap (8 x 54.5 x balance) and an in0 page's channel service in
-// in1_req_us. Measured lumped: MEAS_dm s2 run A, median channel of placement-blind readers; register COMP.
+// in1_req_us. Measured lumped: MEAS_dm s2 run A, median channel of placement-blind readers; register COMP. (FIT2 piece 6:
+// the derived 62.7 measured slower picks, kept; DESIGN §2.48.)
 // L_RD_IN1 0.32 us: first response + barrier of an in1 strip-row block. FITTED: MEAS_dm s2 run B intercept (328-482
 // cycles); register COMP. A time in us.
 // C_REQ1_ALONE 52.8 cycles / request: an in1 strip-row request with no in0 DRAM stream. Measured: W8 job 221532
 // ((I1_RD + I1_BAR - L) / 64), W8c 53.0, MEAS_dm s2B 50; DESIGN §2.4 (IN1_CH_SHARE).
-// CH0_GBPS 65.6 GB/s + REQ_A_NS 5.0 ns / request: busiest-bank occupancy per request (affine). Measured: MEAS_dm s2B
-// (CH0) and FITTED: MEAS_dm s2A affine fit (REQ_A_NS, 3-7 ns). Used by the il strip shape always, and by the strip
+// CH0_GBPS 65.6 GB/s: busiest-bank occupancy per request byte. Measured: MEAS_dm s2B (CH0). Each request holds its bank
+// for the larger of its bytes at CH0_GBPS and the door's measured per-read floor (door_req_ns; FIT2, DESIGN §2.48:
+// replaces REQ_A_NS 5 ns, MEAS_dm s2A's affine intercept, FITTED). Used by the il strip shape always, and by the strip
 // shape only under AMM_DEBUG=CMO=0 (else the door model, in1_door_us; DESIGN §2.32 CMO-3 round 4).
-constexpr double CH_PG_GBPS = 54.5, L_RD_IN1 = 0.32, C_REQ1_ALONE = 52.8, CH0_GBPS = 65.6, REQ_A_NS = 5.0;
+constexpr double CH_PG_GBPS = 54.5, L_RD_IN1 = 0.32, C_REQ1_ALONE = 52.8, CH0_GBPS = 65.6;
 // H_WRONG 27 hops: the path reservation of a multicast from the wrong corner of the 17 x 12 torus (16 + 11).
 // Measured: MEAS_dm s3 (705-714 cycles / 16 KB), N1 probe P6 (wrong corner 27 hops, priced within 1 %); DESIGN §2.4,
 // §2.18 (Multicast).
@@ -128,14 +130,18 @@ constexpr double Q_RD = 48, MC_RESP_SLOW = 1.0, C_ISS0_BLK = 106.0, C_LOOP0 = 20
 constexpr double MC_RX_S = 0.13, C_ISS1_BLK = 270.0, C_ISS1_REQ = 30.0, MC_COL_A = 265.0, MC_COL_PKT = 270.0;
 // C_BLK_1 / 2 / 4 150 / 330 / 390 cycles: fixed compute cost per K block by subblock tiles (pack + handshake drain).
 // Measured: MEAS_cp s4 (137-163 / 320-340 / 385-396). C_BLK_FB_1 / 2 / 4 60 / 130 / 75: the same with AMM_FASTBLK at
-// nb > 2. Measured: MEAS_cp s10 (55-70 / 127-141 / 63-86); DESIGN §2.4 (FASTBLK). 3 tiles: the mean of 2 and 4 [A].
-constexpr double C_BLK_1 = 150.0, C_BLK_2 = 330.0, C_BLK_4 = 390.0, C_BLK_FB_1 = 60.0, C_BLK_FB_2 = 130.0;
+// nb > 2. FIT2 (DESIGN §2.48 piece 7, FIT2c's probe, exabox 289682 QB2 p03t06 d0, the op's own compute zones: the block
+// boundary gap less the in-block gap, HiFi2 ibw 8): 95 / 97 / 79 / 80 at 1 / 2 / 3 / 4 tiles (K, stamped; was MEAS_cp
+// s10's 60 / 130 / 75 with 3 tiles their mean [A], still the default: debug hook 2D_CBLK=1 prices these, A / B).
+constexpr double C_BLK_1 = 150.0, C_BLK_2 = 330.0, C_BLK_4 = 390.0, C_BLK_FB_1 = 95.0, C_BLK_FB_2 = 97.0, C_BLK_FB_3 = 79.0;
+constexpr double C_BLK_FB_1_OLD = 60.0, C_BLK_FB_2_OLD = 130.0, C_BLK_FB_4_OLD = 75.0, C_REM_SWITCH_OLD = 60.0;
 // C_NOCW 100 cycles / K block: compute slowdown while NoC writes land in the core's L1 (L1 port shared with unpack /
 // pack); multicore programs only. Measured: MEAS_cp s4's direct probe, +90 per K block with one landing stream, 95-113
 // with two (in0 and in1: 100); PRV (DESIGN §2.42) retagged it from "measured lumped / COMP".
-// C_REM_SWITCH 60 cycles per subblock row and K block: the two re-programs around a remainder subblock (mop_sync drain
-// + 9 MOP config writes). Not measured: [NM] prediction, DESIGN §2.12.
-constexpr double C_BLK_FB_4 = 75.0, C_NOCW = 100.0, C_REM_SWITCH = 60.0;
+// C_REM_SWITCH: the two re-programs around a remainder subblock per subblock row and K block. FIT2 (piece 7): 0, K
+// (stamped, 289682: a 1 x 4 + 1 x 3 row costs 1636 cycles against its subblocks' periods 1037 + 781, no switch cost
+// visible), priced only with 2D_CBLK=1; default 60, an unmeasured prediction [NM] (DESIGN §2.12).
+constexpr double C_BLK_FB_4 = 80.0, C_NOCW = 100.0, C_REM_SWITCH = 0.0;
 constexpr double C_POP = 20.5;  // CMO (_cost2d C_POP): one partials handshake on the unpack thread [M] exabox 267377 / 267397
 // IN0_PFCAP 32 / IN0_PFMIN 48 pages: the amm in0 sender's prefetch split (32 pages before the multicast, the rest after
 // the flag; only DRAM blocks above 48 pages). A kernel setting chosen by A/B: W5, DESIGN §2.4 (PFCAP).
@@ -240,13 +246,33 @@ double reload_cycles(int64_t tiles, bool dst16) {
 // The fixed compute cycles per K block by subblock tiles (C_BLK_* / C_BLK_FB_*; MEAS_cp s4 / s10): with AMM_FASTBLK
 // (nb > 2) the partials CB is reserved once and the per-block drain goes (DESIGN §2.4 FASTBLK). power: the TDP
 // activity keeps the base cycles (FB_POWER_SAME, MEAS_cp s11: the removed drain becomes a wait at the same power).
-// 3 tiles: the mean of the 2- and 4-tile values [A].
+// 3 tiles (FIT2c, DESIGN §2.48): without FASTBLK the block's drain ends with its last subblock's pack, so a 3-tile
+// subblock's block costs the 2-tile value plus one more tile of the pack thread, pack_sub_cycles(3) - (2) = 40 (D; CMO
+// 267377 / 267397 stamps the drain's steps 1 x 2 -> 1 x 3 -> 1 x 4 at +44 / +35 against the pack's +40 / +41). With
+// FASTBLK the 3-tile value stays the mean of the 2- and 4-tile values [A]: CMO's probe puts the FASTBLK block at
+// nsub x period within 0-40 cycles for 2-4 tiles alike, against MEAS_cp s10's 130 / 75; open (§4 FIT2c-1).
+double pack_sub_cycles(int64_t tiles, bool dst16);
+// FIT2 piece 7: debug hook 2D_CBLK (_debug.py): "1" prices FASTBLK's block and the remainder switch at FIT2c's stamped
+// constants; default "0", the earlier ones (MEAS_cp s10, the [NM] 60): the stamped ones moved QB2 picks 1-3 % slower on
+// device (exabox 290810, DESIGN §2.48 FIT2 piece 11, §4 FIT2-2), so they stay an A / B arm until the 2D block model
+// that reads them is right
+bool cblk_measured() { return debug::get_or("2D_CBLK", "0") == "1"; }
+double rem_switch() { return cblk_measured() ? C::C_REM_SWITCH : C::C_REM_SWITCH_OLD; }
+// the least FASTBLK block over subblock sizes (the lower bounds' c_blk)
+double cblk_fb_min() { return cblk_measured() ? std::min({C::C_BLK_FB_1, C::C_BLK_FB_2, C::C_BLK_FB_3, C::C_BLK_FB_4}) : C::C_BLK_FB_1_OLD; }
+
 double c_blk(int64_t tiles_per_sub, int64_t nb, bool power = false) {
     const int64_t t = std::max<int64_t>(1, std::min<int64_t>(4, tiles_per_sub));
     if (nb > 2 && !power) {  // FASTBLK (FB_POWER_SAME: the power path keeps the base cycles)
-        return t == 1 ? C::C_BLK_FB_1 : (t == 2 ? C::C_BLK_FB_2 : (t == 3 ? (C::C_BLK_FB_2 + C::C_BLK_FB_4) / 2 : C::C_BLK_FB_4));
+        if (!cblk_measured()) {
+            return t == 1 ? C::C_BLK_FB_1_OLD : (t == 2 ? C::C_BLK_FB_2_OLD : (t == 3 ? (C::C_BLK_FB_2_OLD + C::C_BLK_FB_4_OLD) / 2 : C::C_BLK_FB_4_OLD));
+        }
+        return t == 1 ? C::C_BLK_FB_1 : (t == 2 ? C::C_BLK_FB_2 : (t == 3 ? C::C_BLK_FB_3 : C::C_BLK_FB_4));
     }
-    return t == 1 ? C::C_BLK_1 : (t == 2 ? C::C_BLK_2 : (t == 3 ? (C::C_BLK_2 + C::C_BLK_4) / 2 : C::C_BLK_4));
+    if (t == 3) {
+        return C::C_BLK_2 + pack_sub_cycles(3, false) - pack_sub_cycles(2, false);
+    }
+    return t == 1 ? C::C_BLK_1 : (t == 2 ? C::C_BLK_2 : C::C_BLK_4);
 }
 
 // The kernel's TDP activity in busy core-cycles: per core the pair cycles, the per-block cycles (c_blk + C_NOCW) and
@@ -261,27 +287,28 @@ double kernel_busy(const std::string& dtype, const std::string& fid, int64_t sh,
     return double(cores) * per_core * clk::duty_k(dtype, fid, d);
 }
 
-// Cycles per tile pair of the matmul in the K loop: max(unpack, MVMUL) + the per-call cost spread over its pairs.
-// MVMUL: 4 face pairs x 4 cycles x phases (Spec: ISA, 8-row groups). Unpack of the weight tile 17 (bf16) / 16 cycles
-// (Measured: exabox_llk p5 one-core probe, MEAS_cp s7); +9 for one-column subblocks (re-unpack of the activation per
-// pair; p5, MEAS_cp s7 measures +4.5 / +6.9 / +11.9 by format). The per-call terms 0.1 + (4 / kd)(4 / sw) (mm_fast row
-// loop, sw >= sh) and 2.2 + (3.5 / kd)(4 / sw), unpack 16 + 10 / sh (matmul_block, sw < sh): FITTED to the p5 probe
-// (register: COMP, "fitted, p5").
-// mmb (NWT R2): transposed in1 tiles run matmul_block whatever the subblock shape (the row loop does not transpose):
-// its per-call term and unpack rule, hw::mm_pair_cycles' fast = false branch.
+// Cycles per tile pair of the matmul in the K loop: max(unpack, MVMUL) + the per-subblock call spread over its pairs
+// (hw::mm_pair_cycles is the same form; FIT2c, DESIGN §2.48). MVMUL: 4 face pairs x 4 cycles x phases (Spec: ISA, 8-row
+// groups). Unpack of the weight tile 17 (bf16) / 16 cycles (Measured: exabox_llk p5 one-core probe, MEAS_cp s7); +9 for
+// one-column subblocks (re-unpack of the activation per pair; p5, MEAS_cp s7 measures +4.5 / +6.9 / +11.9 by format).
+// matmul_block with sw < sh reuses the weight tile down the column and unpacks the activation per pair: 16 + 9 / sh
+// (the same +9 re-unpack, once per sh pairs; D). The call: hw::C_SUB_CALL 16 cycles per subblock (Dst acquire, the
+// commit's math-idle stall, Dst flip and address; K, stamped: CMO 267377 / 267397 one-core probe, math per subblock =
+// pairs x pair + 14-18 for every shape, kd 1-16, 1 x 1-8 / 2 x 2-4); matmul_block (tt-metal's LLK, one MOP per tile)
+// also hw::C_MMB_PAIR 2.2 per pair (K, stamped: mm_fast.h's one-core probe, matmul_block vs the row MOP: HiFi2
+// 34.3-34.9 vs 32.1-32.6, HiFi4 66.3 vs 64.1; CMO's 2 x 1 / 4 x 1 subblocks 2.25-2.5 per pair). Replaces the p5
+// least-squares per-call terms 0.1 + (4 / kd)(4 / sw) and 2.2 + (3.5 / kd)(4 / sw), unpack 16 + 10 / sh (F).
+// mmb (NWT R2): transposed in1 tiles run matmul_block whatever the subblock shape (the row loop does not transpose).
 double mm_pair_cycles(int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth, bool mmb = false) {
     const double mv = double(4 * 4 * phases(fid));
     const double ua = w_tb >= 2048 ? 17.0 : 16.0;
-    if (mmb) {
-        const double un = sw >= sh ? (ua + (sw == 1 ? 9.0 : 0.0)) : 16.0 + 10.0 / sh;
-        return std::max(un, mv) + 2.2 + (3.5 / kdepth) * (4.0 / std::max<int64_t>(sw, 1));
-    }
-    if (sw >= sh) {
+    const double call = hw::C_SUB_CALL / double(std::max<int64_t>(1, sh * sw * kdepth));
+    if (!mmb && sw >= sh) {
         const double un = ua + (sw == 1 ? 9.0 : 0.0);
-        return std::max(un, mv) + 0.1 + (4.0 / kdepth) * (4.0 / sw);
+        return std::max(un, mv) + call;
     }
-    const double un = 16.0 + 10.0 / sh;
-    return std::max(un, mv) + 2.2 + (3.5 / kdepth) * (4.0 / std::max<int64_t>(sw, 1));
+    const double un = sw >= sh ? (ua + (sw == 1 ? 9.0 : 0.0)) : 16.0 + 9.0 / double(sh);
+    return std::max(un, mv) + hw::C_MMB_PAIR + call;
 }
 
 // 1x1 subblocks: the 1x4 pair cost + the measured in-place extra of a 1x1 over a 1x4 subblock per (dtype, fid)
@@ -379,7 +406,7 @@ double cfg_pair_cycles(const std::string& dtype, const Cfg& cfg, const std::stri
     const int64_t pcm = cfg.pcm, pcn = cfg.pcn;
     const double cyc_r = eff_pair_cycles(dtype, cfg.sh, r, fid, w_tb, kdepth, cfg.dst16, cfg.mmb);
     return (double(pcn - r) * cyc + double(r) * cyc_r) / double(pcn) +
-           C::C_REM_SWITCH * double(pcm / cfg.sh) / double(pcm * pcn * kdepth);
+           rem_switch() * double(pcm / cfg.sh) / double(pcm * pcn * kdepth);
 }
 
 int64_t n_subblocks(const Cfg& c) { return int64_t(c.pcm / c.sh) * cdiv(c.pcn, c.sw); }
@@ -681,6 +708,13 @@ In1Shape in1_shape_l1(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t
     return {double(link), nreq_max, double(tot), *std::max_element(occ.begin(), occ.end())};
 }
 
+// FIT2 (DESIGN §2.48): a request's bank occupancy, ns: its bytes at the channel (CH0_GBPS, scaled by the request-size
+// efficiency ratio eff) or the door's per-read floor (PRV-10, noc::door_read_floor, AICLK cycles taken at F_MAX: the
+// GDDR-side ns a cycle count gives at the clock it was measured at), the larger; 0 extra from 576 B up
+static double door_req_ns(double nbytes, double eff = 1.0) {
+    return std::max(nbytes / (C::CH0_GBPS * eff), noc::door_read_floor(nbytes) / C::F_MAX);
+}
+
 In1Shape in1_shape_il(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
                       bool trb, int64_t Kt) {
     std::array<double, 8> occ{};
@@ -690,7 +724,7 @@ In1Shape in1_shape_il(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t
         int64_t nreq = 0, b = 0;
         for (int64_t n = n0; n < n1; ++n) {
             for (int64_t k = 0; k < ibw; ++k) {
-                occ[(trb ? n * Kt + k : k * Nt_full + n) % 8] += (C::REQ_A_NS + double(w_tb) / C::CH0_GBPS) * 1e-3;
+                occ[(trb ? n * Kt + k : k * Nt_full + n) % 8] += door_req_ns(double(w_tb)) * 1e-3;
                 nreq += 1;
                 b += w_tb;
             }
@@ -703,8 +737,7 @@ In1Shape in1_shape_il(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t
 }
 
 // One K block of in1 strip reads, per column reader: link = the widest reader's bytes (its own column link), nreq_max
-// its requests, tot = all readers' bytes, occ = the busiest bank's occupancy (ibw x (REQ_A_NS + bytes / CH0_GBPS) per
-// strip segment; MEAS_dm s2's affine form)
+// its requests, tot = all readers' bytes, occ = the busiest bank's occupancy (ibw x door_req_ns per strip segment)
 In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
                    bool il = false, bool trb = false, int64_t Kt = 0, uint32_t l1b = 0, double f = 1.0,
                    uint32_t shr = 0, uint32_t shc = 0, uint32_t perm = 0) {
@@ -724,7 +757,7 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
             const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + w);
             if (lo < hi) {
                 const int64_t sz = (hi - lo) * w_tb;
-                occ[bank] += double(ibw) * (C::REQ_A_NS + double(sz) / C::CH0_GBPS) * 1e-3;
+                occ[bank] += double(ibw) * door_req_ns(double(sz)) * 1e-3;
                 nreq += ibw;
                 b += ibw * sz;
             }
@@ -1029,7 +1062,7 @@ struct In1Pre {
                             double o = 0.0;
                             for (double left = double(w_tb); left > 0.0; left -= RD1_MAX) {
                                 const double pc = std::min<double>(left, RD1_MAX);
-                                o += C::REQ_A_NS + pc / (C::CH0_GBPS * req_eff(pc) / req_eff(double(w_tb)));
+                                o += door_req_ns(pc, req_eff(pc) / req_eff(double(w_tb)));
                             }
                             occ[(trb ? n * Kt + k : k * Nt_full + n) % 8] += o * 1e-3;
                         }
@@ -4403,8 +4436,8 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
     const double nocw = cores > 1 ? C::C_NOCW : 0.0;
     const double tra = kw.tra ? tra_pass_cycles(double(pcm)) : 0.0;
     const double rl = nb_lo >= 2 ? reload_cycles(pcm * pcn, dst16) : 0.0;
-    b.comp = double(nob) * (double(Kt * pcm * pcn) * cyc + double(nb_lo) * (C::C_BLK_FB_1 + nocw + tra) + rl);
-    b.blk = double(pcm * pcn) * cyc + C::C_BLK_FB_1 + nocw + tra;
+    b.comp = double(nob) * (double(Kt * pcm * pcn) * cyc + double(nb_lo) * (cblk_fb_min() + nocw + tra) + rl);
+    b.blk = double(pcm * pcn) * cyc + cblk_fb_min() + nocw + tra;
     b.atb = double(kw.atb);
     b.L0 = io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1;
     b.cap0 = in0_cap_bclk(nby, G.tr);
@@ -4426,7 +4459,7 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
                   double(Kt * pcn * w_tb) / 16384 * (C::MC_COL_PKT + C::MC_PKT_DEST * double(nby - 1 - 7));
     }
     // busy_lo (lower_bound's busy: nob kernel_busy + the grid's byte terms)
-    const double u_lo = double(pcm * pcn * Kt) * cyc + double(nb_lo) * (C::C_BLK_FB_1 + C::C_NOCW) + rl;
+    const double u_lo = double(pcm * pcn * Kt) * cyc + double(nb_lo) * (cblk_fb_min() + C::C_NOCW) + rl;
     const double cc = double(16 * phases(fid) * pcm * pcn * Kt);
     double g = u_lo * clk::duty_k(dt, fid, cc / u_lo);
     for (size_t i = 0; i < knots.size(); ++i) {  // (P7: duty_k at the knots once per chunk shape: knot_k)
