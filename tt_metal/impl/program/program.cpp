@@ -369,6 +369,7 @@ KernelCompileDescriptor build_kernel_descriptor(
             device->build_id(), core_type, proc_class, kernel->get_kernel_processor_type(i));
         desc.request.targets.push_back(bs.export_target_recipe(kernel.get()));
         desc.expected_elf_paths.push_back(bs.get_target_out_path(kernel->get_full_kernel_name()));
+        desc.expected_elf_is_xip.push_back(bs.is_xip());
     }
 
     // Preprocess-and-ship (TT_METAL_JIT_PREPROCESS=1): run each source through the preprocessor (-E)
@@ -3922,11 +3923,6 @@ uint32_t kernel_text_footprint(const KernelGroup& kernel_group, const ProgramCon
 
 bool detail::ProgramImpl::is_finalized() const { return this->finalized_; }
 void detail::ProgramImpl::set_finalized() { this->finalized_ = true; }
-
-void detail::ProgramImpl::set_program_binary_status(ChipId device_id, ProgramBinaryStatus status) {
-    Inspector::program_set_binary_status(this, device_id, status);
-    this->binaries_on_device_[device_id] = status;
-}
 
 const ProgramTransferInfo& detail::ProgramImpl::get_program_transfer_info() const noexcept {
     return program_transfer_info;

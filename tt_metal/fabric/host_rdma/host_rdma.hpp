@@ -123,6 +123,8 @@ private:
     uint64_t l1_noc_offset_ = 0;
     std::unique_ptr<ServiceKernel> kernel_;
     uint32_t layout_addr_ = 0;
+    // The staging buffer's size: the core's L1 past the control blocks.
+    uint32_t staging_bytes_ = 0;
     std::vector<Channel> channels_;
     std::vector<std::optional<DomainId>> domain_entries_;
     std::unique_ptr<HostRdmaClient> client_;

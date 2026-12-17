@@ -33,15 +33,6 @@ wormhole_b0:
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_gated_delta_attn_seq_vs_golden[s0=rand-NC3]
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_gated_delta_attn_seq_vs_golden[s0=rand-NC4]
 
-  # ttsim: noc_cmd_ctrl: multicast atomics (UnsupportedFunctionality on Wormhole, UnimplementedFunctionality on
-  # Blackhole). The 2D grid kernels of the distributed rmsnorm increment a semaphore by multicast, so every
-  # rms_norm-2d case crashes its worker.
-  # Issue: https://github.com/tenstorrent/tt-metal/issues/69971
-  # exit: ttsim models multicast atomics
-  - "tests/ttnn/unit_tests/operations/fused/test_distributed_norm_ignored_compute_config_cache.py::test_ignored_field_does_not_change_program_cache[rms_norm-2d-"
-  - "tests/ttnn/unit_tests/operations/fused/test_distributed_norm_ignored_compute_config_cache.py::test_ignored_field_non_default_first_does_not_change_program_cache[rms_norm-2d-"
-  - "tests/ttnn/unit_tests/operations/fused/test_distributed_norm_ignored_compute_config_cache.py::test_consumed_compute_config_fields_still_key_the_cache[rms_norm-2d-"
-
 blackhole:
   # Job-level timeouts
   - tests/ttnn/unit_tests/operations/conv/test_conv2d.py
@@ -130,15 +121,6 @@ blackhole:
   - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_slices_equal_whole_head[ring-
   - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_slices_equal_whole_head[zero-
   - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gdn_mesh.py::test_every_device_runs_its_own_rows
-
-  # ttsim: noc_cmd_ctrl: multicast atomics (UnsupportedFunctionality on Wormhole, UnimplementedFunctionality on
-  # Blackhole). The 2D grid kernels of the distributed rmsnorm increment a semaphore by multicast, so every
-  # rms_norm-2d case crashes its worker.
-  # Issue: https://github.com/tenstorrent/tt-metal/issues/69971
-  # exit: ttsim models multicast atomics
-  - "tests/ttnn/unit_tests/operations/fused/test_distributed_norm_ignored_compute_config_cache.py::test_ignored_field_does_not_change_program_cache[rms_norm-2d-"
-  - "tests/ttnn/unit_tests/operations/fused/test_distributed_norm_ignored_compute_config_cache.py::test_ignored_field_non_default_first_does_not_change_program_cache[rms_norm-2d-"
-  - "tests/ttnn/unit_tests/operations/fused/test_distributed_norm_ignored_compute_config_cache.py::test_consumed_compute_config_fields_still_key_the_cache[rms_norm-2d-"
 
 quasar:
   # ttsim: rv32_v_alu baby-RISC V extension is out of scope.
