@@ -210,7 +210,7 @@ Each tier runs the load at its own length, `load_mode` in `tiers.py`:
 | any, under `smoke` | `smoke` | about 1 min | `weekly`'s steps at 1 s quiets and loads of a few seconds: checks that the loads run |
 
 The daily list is the shortest that covers every fault the load has caught on
-real boxes (the table is `CATCHES` in `tests/test_diag_tiers.py`); none of them
+real boxes (the table is `CATCHES` in `tests/test_diag_busbar_plan.py`); none of them
 fell in a max-util, CCL or PCIe bandwidth step alone. The max-util steps' math
 check is a vote across chips: every worker core prints its output hash, and a
 chip outvoted on a core that at least 3 chips report, by a majority of them, is
@@ -393,7 +393,7 @@ pytest invocations themselves are `TESTS` / `BENCHES` / `PYTESTS` in `diag/devic
 ## Bus-bar stage
 
 After the tests, `daily`, `weekly` and `full` run `diag/busbar.py`, the steps of `BUSBAR_STEPS[load_mode]` in
-`tiers.py` (smoke ~1 min, daily ~14, weekly ~36, full ~104), or a stage config's `busbar_steps`, then its
+`diag/busbar_plan.py` (smoke ~1 min, daily ~14, weekly ~36, full ~104), or a stage config's `busbar_steps`, then its
 `busbar_extra`: the `galaxy/` parts with their math checks, metal's didt max-util (its output hashes voted across
 chips) and didt matmul (the `diag.xchip` plugin names a chip whose output differs from the rest), the all-gather matmul, PCIe
 bandwidth, a caller's `part` programs, and `hook:<name>` loads through `--hook` (else a SKIP). The bricks are read once at idle (under 12.1 V is a
@@ -422,7 +422,7 @@ After the bus-bar stage, `daily`, `weekly` and `full` run `diag/links.py`:
 ### Stage config and hook events
 
 `--stage-config FILE` takes a caller's knobs as one JSON object, each key optional; an unknown key or bad value stops
-the run before any stage (`tiers.stage_config`):
+the run before any stage (`diag/stage_config.py`):
 
 - `busbar_steps`: a list of `{"name", "quiet_s", "load", "load_s", "env", "argv"}` that replaces the tier's bus-bar
   steps; `load` is a key of `busbar.LOADS` or `hook:<name>` (`[a-z0-9_]+`), a load the `--hook` runs; `env` is merged
@@ -438,7 +438,7 @@ the run before any stage (`tiers.stage_config`):
   tier. `busbar_steps` still replaces them, `smoke` still wins, and a tier without the load refuses it.
 - `smoke`: `true` shortens a run to seconds without dropping a code path: the tier's pre-test resets become its first
   one and the retest is not run (the end reset stays), each bus-bar step's wait for idle clocks is capped at
-  `tiers.SMOKE_S` (a chip still over the idle clock is logged, not a WARN), and the links stage's pair test and sweep
+  `busbar_plan.SMOKE_S` (a chip still over the idle clock is logged, not a WARN), and the links stage's pair test and sweep
   run their first round only.
 - `galaxy_dir`: a directory whose programs a caller's `part` steps run in place of `galaxy/`, for a caller that
   keeps its own; the tier's own parts name their `galaxy/` program by its full path and run from `galaxy/` still.
@@ -475,7 +475,7 @@ the run before any stage (`tiers.stage_config`):
 - `ipmitool`: the ipmitool command as is for the capture reads (else `ipmitool`, or `sudo -n ipmitool`).
 
 `--hook SCRIPT` is called as `SCRIPT <event> <step> <status> <outdir>` for each event of `HOOK_EVENTS` in
-`diag/common.py`: `stage-start` and `stage-end` (status: the stage's worst check) around the reset, tests, busbar,
+`diag/hooks.py`: `stage-start` and `stage-end` (status: the stage's worst check) around the reset, tests, busbar,
 links, end and eth stages; `before` each bus-bar step (exit 1 skips it), `load` for a step whose load is the hook's (`hook:<name>`; status: its seconds; env `HC_HOOK_LOAD`
 the name, plus the step's `env`; exit 0 passes, else it fails; no `--hook`: a SKIP; the recount and power checks
 still follow it), `after` each step
@@ -1344,7 +1344,9 @@ tools/scaleout/exabox/health_check_test_suite/
 │   ├── resets.py           # phase 2: pre-test reset loop; phase 4: post-test reset
 │   ├── device_tests.py     # phase 3: deployment gtests (TESTS), pytests (PYTESTS), DIDT runner (DIDT_RUNNERS)
 │   ├── hsc.py              # phase 3: tray HSC input-voltage flags, read before and after the tests
-│   ├── busbar.py           # phase 3: the galaxy load's bus-bar test (LOAD_TESTS), its plan and steps
+│   ├── busbar.py           # the bus-bar stage: runs each step, polls the HSCs, judges the loads
+│   ├── busbar_plan.py      # the bus-bar steps of each load_mode (BUSBAR_STEPS) and the galaxy/ programs' arguments
+│   ├── stage_config.py     # --stage-config: the caller's JSON knobs, checked before any stage
 │   ├── links.py            # phase 3: the galaxy load's links test: pair test, sweep, fabric open/close
 │   ├── retest.py           # phase 3b: test -> reset -> snapshot -> test for Tier.retest, a round per extra boot
 │   ├── aer.py              # phase 10: PCIe AER errors over the run (pcie_aer_delta)

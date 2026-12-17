@@ -13,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "health_check_test_suite"))
 
 import diag_runner  # noqa: E402
+from diag.stage_config import with_trays  # noqa: E402
 
 LOADED = next(n for n, t in diag_runner.TIERS.items() if t.load_mode)
 STEPS = [
@@ -26,7 +27,7 @@ def _with_trays(cfg, *argv):
         json.dump(cfg, f)
     args = diag_runner.build_diag_arg_parser().parse_args(["--tier", LOADED, "--stage-config", f.name, *argv])
     try:
-        return json.loads(diag_runner._with_trays(args))
+        return json.loads(with_trays(args.stage_config, args.trays))
     finally:
         Path(f.name).unlink()
 

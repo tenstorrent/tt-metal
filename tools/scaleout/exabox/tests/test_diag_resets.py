@@ -27,7 +27,7 @@ SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 sys.path.insert(0, str(TESTS_DIR))
 
-from diag import common, resets, snapshot  # noqa: E402
+from diag import common, hooks, resets, snapshot, sudo  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 from diag.verdict import verdict_lines  # noqa: E402
 
@@ -100,9 +100,9 @@ class TestResetLoop(unittest.TestCase):
 
     def test_each_reset_and_hook_event_runs_the_captures(self):
         seen = []
-        with mock.patch.object(common, "CAPTURE", lambda *a: seen.append((*a, len(self.calls)))):
+        with mock.patch.object(hooks, "CAPTURE", lambda *a: seen.append((*a, len(self.calls)))):
             self._loop(("-glx_reset",))
-            self.assertEqual(common.call_hook(None, "stage-end", "reset", PASS, self.root, True), 0)
+            self.assertEqual(hooks.call_hook(None, "stage-end", "reset", PASS, self.root, True), 0)
         self.assertEqual((seen[0][0], *seen[0][2:]), ("reset", "-", 0), "captured before the reset ran")
         self.assertTrue(self.calls)
         self.assertEqual(seen[-1][:3], ("stage-end", "reset", PASS), "with no hook too")
@@ -179,7 +179,7 @@ class TestResetLoop(unittest.TestCase):
             ),
         ):
             with self.subTest(name), mock.patch.object(os, "geteuid", return_value=1000), mock.patch.object(
-                common, "sudo_rules", return_value=rules
+                sudo, "sudo_rules", return_value=rules
             ):
                 self.calls.clear()
                 (check,) = self._loop(("-glx_reset",)).checks
@@ -248,10 +248,10 @@ class TestResetLoop(unittest.TestCase):
     def test_a_hung_hook_times_out_and_a_missing_hook_does_not_crash(self):
         hook = script(self.root / "slow-hook.sh", "exec sleep 5\n")
         out = self.root / "o"
-        with mock.patch.object(common, "HOOK_TIMEOUT_S", 0.2), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(common.call_hook(hook, "after", "x", FAIL, out, False), 124)
+        with mock.patch.object(hooks, "HOOK_TIMEOUT_S", 0.2), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(hooks.call_hook(hook, "after", "x", FAIL, out, False), 124)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(common.call_hook(str(self.root / "no-such-hook"), "after", "x", FAIL, out, False), 127)
+            self.assertEqual(hooks.call_hook(str(self.root / "no-such-hook"), "after", "x", FAIL, out, False), 127)
 
     def test_a_command_that_cannot_start_is_a_fail_with_the_error_in_its_log(self):
         log = self.root / "run.log"

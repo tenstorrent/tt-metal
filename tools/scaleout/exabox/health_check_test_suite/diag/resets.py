@@ -11,23 +11,13 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Callable, Sequence
 
-from .common import (
-    call_hook,
-    capture,
-    emit_result,
-    emit_running,
-    log,
-    print_phase_summary,
-    root_cmd,
-    run,
-    run_with_timeout,
-    sudo_allows_ipmi_reset_step,
-    write_command_log,
-)
+from .common import emit_result, emit_running, log, print_phase_summary, run, run_with_timeout, write_command_log
 from .eth_status import read_pcie_functions
 from .galaxy import EXPECTED_BDFS, EXPECTED_CHIP_COUNT, format_bdf, parse_bdf_physical
+from .hooks import call_hook, capture
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 from .snapshot import resolve_tt_smi, take_snapshot
+from .sudo import root_cmd, sudo_allows_ipmi_reset_step
 from .snapshot_checks import PCIE_ENUM_COUNT, pcie_enum_check, validate_snapshot
 
 # The tt-smi flags a tier's reset plan may name. Only the Galaxy reset: `tt-smi -r`

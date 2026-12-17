@@ -29,13 +29,14 @@ REPO_ROOT = TESTS_DIR.parents[3]
 sys.path.insert(0, str(SUITE_DIR))
 sys.path.insert(0, str(TESTS_DIR))
 
-from diag import busbar, captures, common, sensors, xchip  # noqa: E402
+from diag import busbar, captures, hooks, sensors, xchip  # noqa: E402
 from diag.galaxy import expected_bdf, format_bdf  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.verdict import ROWS, verdict_lines  # noqa: E402
 from test_diag_resets import fake_sysfs  # noqa: E402
 from test_diag_sensors import SensorCase  # noqa: E402
-from tiers import BUSBAR_STEPS, TIERS, Step, select_stages  # noqa: E402
+from diag.busbar_plan import BUSBAR_STEPS, Step  # noqa: E402
+from tiers import TIERS, select_stages  # noqa: E402
 
 qc = busbar._quiet_clock()  # the parts' own quiet check, whose arc_send the quiets send through
 
@@ -678,7 +679,7 @@ class TestStage(BusbarCase):
         hook.write_text('#!/bin/sh\n[ "$1" = load ] || exit 0\nexec sleep "${NAP:-0}"\n')
         hook.chmod(0o755)
         step = lambda nap: (Step("heavy", 0, "hook:heavy", 1, env={"NAP": nap}),)  # noqa: E731
-        with mock.patch.object(common, "HOOK_TIMEOUT_S", 0.2):  # bound 0.2 s, the step's 1 s on top
+        with mock.patch.object(hooks, "HOOK_TIMEOUT_S", 0.2):  # bound 0.2 s, the step's 1 s on top
             _, by = self.run_stage(step("0.6"), hook=str(hook))
             self.assertEqual(by["busbar_heavy"].status, PASS)  # past the bound, within bound + step length
             _, by = self.run_stage(step("5"), hook=str(hook))
@@ -696,7 +697,7 @@ class TestStage(BusbarCase):
 
     def test_a_load_that_is_not_the_hooks_says_when_it_starts_to_the_captures(self):
         seen = []
-        with mock.patch.object(common, "CAPTURE", lambda *a: seen.append(a)):
+        with mock.patch.object(hooks, "CAPTURE", lambda *a: seen.append(a)):
             self.run_stage(STEPS[:1])
         self.assertEqual([e for e in seen if e[0] == "load"], [("load", "burst1", "1")])
 

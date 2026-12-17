@@ -36,7 +36,8 @@ from diag.links import (
     umd_index,
 )  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
-from tiers import TIERS, select_stages, stage_config  # noqa: E402
+from diag.stage_config import stage_config  # noqa: E402
+from tiers import TIERS, select_stages  # noqa: E402
 
 BDFS = {0: "0000:01:00.0", 1: "0000:02:00.0", 2: "0000:03:00.0", 3: "0000:04:00.0"}
 

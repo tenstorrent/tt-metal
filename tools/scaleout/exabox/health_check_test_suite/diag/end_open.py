@@ -111,6 +111,13 @@ def judge_open(rc: int, out: str, hung: bool, bound_s: float, sys_root: Path = P
     )
 
 
+def end_delay(cfg: dict, dry_run: bool) -> None:
+    """The end stage's wait after its tt-smi -glx_reset (--stage-config end_delay_s), before the tray power read."""
+    if cfg.get("end_delay_s"):
+        log(f"end: waiting {cfg['end_delay_s']} s after the reset (end_delay_s)" + (" (dry)" if dry_run else ""))
+        time.sleep(0 if dry_run else cfg["end_delay_s"])
+
+
 def run_end_open(
     tt_metal: Path,
     cfg: dict,
