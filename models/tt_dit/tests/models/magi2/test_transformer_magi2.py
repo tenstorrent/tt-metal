@@ -1092,3 +1092,10 @@ def test_prepare_text_tail_rows(mesh_device, ref_hw, video, n_audio, n_text):
     logger.info(f"prepare_text tail rows vs whole input: max |diff| {(got - expected).abs().max():.3g}, "
                 f"bit-identical {torch.equal(got, expected)}")  # fmt: skip
     assert_quality(expected, got, **FP32)
+    # the pair's text rows straight into one tensor == the two sequences' prepare_text concatenated per device
+    seqs = model.cfg_sequences(video, n_audio, (n_text, n_text + 40), ref_hw)
+    texts = (text, torch.randn(n_text + 40, 5120, generator=gen).bfloat16())
+    pair = tm.PreviewSequencePair(*seqs)
+    both = model.prepare_pair_text(pair, texts, special)
+    singles = model.pair_text_rows([model.prepare_text(s_, t_, special) for s_, t_ in zip(seqs, texts)])
+    _bitwise(both, singles)

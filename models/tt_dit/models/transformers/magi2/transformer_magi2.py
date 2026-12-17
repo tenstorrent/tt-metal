@@ -800,6 +800,24 @@ class Magi2PreviewTransformer(Module):
         device's tail rows (`masks.tail`: from the first row past the video on some device to the end, which holds
         every text row) go to the device and through the embedder, masked to the text rows and patched into a zero
         tensor made on device: not the whole sequence's [rows, 5120] input."""
+        local = seq.padded // self.layout.sp
+        out = ttnn.moreh_full([1, 1, local, HIDDEN * MHC_STREAMS], 0.0, self.layout.mesh_device, dtype=ttnn.float32)
+        self._patch_text_rows(out, 0, seq, text_feat, ref_special)
+        return out
+
+    def prepare_pair_text(self, pair: PreviewSequencePair, text_feats, ref_special=None) -> ttnn.Tensor:
+        """prepare_text of both CFG sequences straight into one pair tensor (each device: its rows of the first
+        sequence, then of the second; as pair_text_rows of the two), without the two sequences' own tensors."""
+        r0, r1 = pair.local
+        out = ttnn.moreh_full([1, 1, r0 + r1, HIDDEN * MHC_STREAMS], 0.0, self.layout.mesh_device,
+                              dtype=ttnn.float32)  # fmt: skip
+        for offset, seq, feat in zip((0, r0), pair.seqs, text_feats):
+            self._patch_text_rows(out, offset, seq, feat, ref_special)
+        return out
+
+    def _patch_text_rows(self, out: ttnn.Tensor, offset: int, seq: PreviewSequence, text_feat: torch.Tensor,
+                         ref_special: torch.Tensor | None) -> None:  # fmt: skip
+        """Writes seq's text rows of the PreAdapter output into out's rows offset ... (each device's rows)."""
         lay, nva = self.layout, seq.n_video + seq.n_audio
         sp, local = lay.sp, seq.padded // lay.sp
         first, end = seq.masks.tail[0]
@@ -820,10 +838,8 @@ class Magi2PreviewTransformer(Module):
         y = ttnn.multiply(yt, mt)
         for t in (yt, mt):
             ttnn.deallocate(t)
-        out = ttnn.moreh_full([1, 1, local, y.shape[-1]], 0.0, lay.mesh_device, dtype=ttnn.float32)
-        patch_row_blocks(out, y, [first], end - first)
+        patch_row_blocks(out, y, [offset // TILE + first], end - first)
         ttnn.deallocate(y)
-        return out
 
     @staticmethod
     def pair_text_rows(rows: list[ttnn.Tensor]) -> ttnn.Tensor:

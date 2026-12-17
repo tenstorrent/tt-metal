@@ -404,9 +404,7 @@ class Magi2Pipeline:
             ref_tokens = refs.tokens() if refs else ()
             seqs = model.cfg_sequences((t_len, h, w), n_audio, [x.shape[0] for x in (text, null_text)], ref_hw)
             pair = PreviewSequencePair(*seqs)
-            text_rows = model.pair_text_rows(
-                [model.prepare_text(s, x, special) for s, x in zip(seqs, (text, null_text))]
-            )
+            text_rows = model.prepare_pair_text(pair, (text, null_text), special)
             self.run_info.update(preview_tokens=[s.n for s in seqs], preview_rows=[s.padded for s in seqs],
                                  text_tokens=[x.shape[0] for x in (text, null_text)])  # fmt: skip
             logger.info(f"preview: latent {tuple(latent.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond), "
