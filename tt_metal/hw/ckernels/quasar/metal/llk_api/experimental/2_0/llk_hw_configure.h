@@ -84,7 +84,6 @@ inline void tdma_guard_note() {
  */
 template <bool EN_32BIT_DEST>
 inline void math_alu_formats(const DataFormat srca, const DataFormat srcb) {
-    TTI_STALLWAIT(p_stall::STALL_CFG, 0, p_stall::WAIT_SFPU, p_stall::MATH);
     _configure_alu_cfg_<AluCfgType::DEFAULT, EN_32BIT_DEST>(srca, srcb);
 }
 #endif
