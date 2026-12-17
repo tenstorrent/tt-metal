@@ -334,14 +334,14 @@ def test_rfft2d_profile_cryoem(device, B, N1, N2):
     half2 = N2 // 2
 
     steps = [
-        "reshape_in",   # (B,N1,N2) -> (B*N1, N2) — view, should be free
-        "row_rfft",     # ttnn.experimental.rfft(tx_flat)   ← the row pass
-        "reshape_mid1", # row rfft outputs back to 3D — view
-        "transpose1",   # 2× transpose_rm (real + imag)    ← corner-turn A
-        "reshape_mid2", # transposed to col-flat — view
-        "col_fft",      # ttnn.experimental.fft(re_t, im_t) ← the column pass (r4!)
-        "reshape_out1", # col fft output back to 3D — view
-        "transpose2",   # 2× transpose_rm (real + imag)    ← corner-turn B
+        "reshape_in",  # (B,N1,N2) -> (B*N1, N2) — view, should be free
+        "row_rfft",  # ttnn.experimental.rfft(tx_flat)   ← the row pass
+        "reshape_mid1",  # row rfft outputs back to 3D — view
+        "transpose1",  # 2× transpose_rm (real + imag)    ← corner-turn A
+        "reshape_mid2",  # transposed to col-flat — view
+        "col_fft",  # ttnn.experimental.fft(re_t, im_t) ← the column pass (r4!)
+        "reshape_out1",  # col fft output back to 3D — view
+        "transpose2",  # 2× transpose_rm (real + imag)    ← corner-turn B
     ]
     acc = {k: 0.0 for k in steps}
 
