@@ -4,9 +4,9 @@
 # One job of this task at a time, each through tt-buddy's broker with templates/broker-box/send.sh (which runs
 # device-lint.sh and `ttp occupancy` itself), 570 s, BROKER_BOX_QUIET=1 (timed clips). A job that ends with 7 (out of
 # time: kernels of a new shape compile on its first try) is sent again as <job>-<next try>; its done-<cell> files skip
-# what is finished. Jobs of tasks 2010 and 2017 that run or wait in the broker go first: this chain waits for them.
+# what is finished. Jobs of tasks 2010, 2017 and 2019 that run or wait in the broker go first: this chain waits for them.
 # After each job the rows, logs and exported clips come back to blx04 and the exports leave the box.
-# Order: j1 (srv, sol3, srv2, sol3r) -> gate -> pairs j1 -> j2 (srv, qkv, sol3qkv) -> gate -> j3 (srv, small05) -> gate,
+# Order: j4 (srv, sol3, srv2, sol3r; j1 of 12-16 was this job before the driver's _sol_on_refine) -> gate -> pairs j1 -> j2 (srv, qkv, sol3qkv) -> gate -> j3 (srv, small05) -> gate,
 # then the readers of each finished job (after1998.sh: sheets, flicker, background, VBench, rule lines, seconds).
 # Exit: 0 all three jobs and readers ran, 5 a gate missed, 6 a job failed, 7 a job not done in its tries,
 # 75 the box cannot take a job now (no answer, HOLD, broker hold, room, chips), 3 the lane lacks the leaf.
@@ -17,20 +17,20 @@ SEND=tt-project/harness/templates/broker-box/send.sh
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=30"
 LEAF=cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln
 NEED=206848 # MiB: 202 GiB free before a send (the job's own guard is 201 GiB)
-export T1998_STAMP="yyz2-c21u08 12-16 4f60c90b109a"
+export T1998_STAMP="yyz2-c21u08 $(TZ=America/Los_Angeles date +%m-%d) 4f60c90b109a"
 mkdir -p $D/out $D/box $H/broker
 say() { echo "$(TZ=America/Los_Angeles date '+%m-%d %H:%M:%S PST') $*" | tee -a $D/box-chain.state; }
 code() { sed -n '1s/^RC \([0-9]*\) .*/\1/p' $H/broker/$1.rec 2> /dev/null; }
-box() { # one read: MiB free, chips, leaf folders, staging folders, HOLD files, broker hold, load1, jobs of tasks 2010/2017 running or waiting
-  local c="S=\$(tt-device-mcp status 2>&1); echo \$(df --output=avail -BM /mnt/raid | tail -n 1 | tr -dc 0-9) \$(ls /sys/class/tenstorrent 2> /dev/null | wc -l) \$(ls -d $L/$LEAF/[!.]*/ 2> /dev/null | wc -l) \$(ls -d $L/$LEAF/.*.staging-* 2> /dev/null | wc -l) \$(ls -d $L/HOLD* /mnt/raid/smarton/HOLD* 2> /dev/null | wc -l) \$(echo \"\$S\" | grep -m1 ' hold ' | grep -c HELD) \$(cut -d' ' -f1 /proc/loadavg) \$(echo \"\$S\" | sed -n '/^RUNNING/,/^RECENT/p' | grep -c 'fasth3-c21u08/t20\\(10\\|17\\)/')"
+box() { # one read: MiB free, chips, leaf folders, staging folders, HOLD files, broker hold, load1, jobs of tasks 2010/2017/2019 running or waiting
+  local c="S=\$(tt-device-mcp status 2>&1); echo \$(df --output=avail -BM /mnt/raid | tail -n 1 | tr -dc 0-9) \$(ls /sys/class/tenstorrent 2> /dev/null | wc -l) \$(ls -d $L/$LEAF/[!.]*/ 2> /dev/null | wc -l) \$(ls -d $L/$LEAF/.*.staging-* 2> /dev/null | wc -l) \$(ls -d $L/HOLD* /mnt/raid/smarton/HOLD* 2> /dev/null | wc -l) \$(echo \"\$S\" | grep -m1 ' hold ' | grep -c HELD) \$(cut -d' ' -f1 /proc/loadavg) \$(echo \"\$S\" | sed -n '/^RUNNING/,/^RECENT/p' | grep -c 'fasth3-c21u08/t20\\(10\\|17\\|19\\)/')"
   timeout 60 $SSH $B "$c" 2> /dev/null || { sleep 20; timeout 60 $SSH $B "$c" 2> /dev/null; }
 }
 OTHERS=0
-pre() { # $1 tag -> 0 the box can take the job (OTHERS: jobs of tasks 2010/2017 in the broker), 75 not now, 3 the lane lacks something
+pre() { # $1 tag -> 0 the box can take the job (OTHERS: jobs of tasks 2010/2017/2019 in the broker), 75 not now, 3 the lane lacks something
   local t=$1 r; r=$(box) || { say "$t: $B does not answer: not sent"; return 75; }
   set -- $r
   [ $# = 8 ] || { say "$t: the box read is not 8 fields ($r): not sent"; return 75; }
-  say "$t pre: free $1 MiB, chips $2, leaf $3, staging $4, HOLD $5, broker hold $6, load1 $7, jobs of tasks 2010/2017 in the broker $8"
+  say "$t pre: free $1 MiB, chips $2, leaf $3, staging $4, HOLD $5, broker hold $6, load1 $7, jobs of tasks 2010/2017/2019 in the broker $8"
   [ "$2" = 32 ] || { say "$t: $2 chips, not 32: not sent"; return 75; }
   { [ "$5" = 0 ] && [ "$6" = 0 ]; } || { say "$t: a HOLD file or a broker hold: not sent"; return 75; }
   [ "$1" -ge $NEED ] || { say "$t: $1 MiB free, under $NEED (202 GiB): not sent"; return 75; }
@@ -59,7 +59,7 @@ runjob() { # $1 job, $2 tries, $3 what -> 0 done; 6, 7, 75 or 3 as in the head
         while :; do
           pre $tag || return $?
           [ "$OTHERS" = 0 ] && break
-          w=$((w + 1)); [ $w -le 40 ] || { say "$tag: jobs of tasks 2010/2017 still in the broker after 40 min: not sent"; return 75; }
+          w=$((w + 1)); [ $w -le 40 ] || { say "$tag: jobs of tasks 2010/2017/2019 still in the broker after 40 min: not sent"; return 75; }
           sleep 60
         done
       fi
@@ -75,9 +75,9 @@ runjob() { # $1 job, $2 tries, $3 what -> 0 done; 6, 7, 75 or 3 as in the head
 }
 J1=${1:-4}; J2=${2:-3}; J3=${3:-2}; rc=0
 say "chain start (tries $J1 $J2 $J3), stamp '$T1998_STAMP'"
-runjob j1 "$J1" "ErosMax web default 10 s: as served against Sol on the 3 full forwards, same noise" || { c=$?; say "j1 ended with $c: stop"; exit $c; }
-python3 $H/gate1998.py $D/out/j1 sol3 srv srv2 >> $D/box-chain.state 2>&1 || { say "gate j1 missed: j2 not sent"; exit 5; }
-AFTER_PARTS=local bash $H/after1998.sh j1 sol3 >> $D/after-j1.log 2>&1; say "after1998 j1 local rc=$?"
+runjob j4 "$J1" "ErosMax web default 10 s: as served against Sol on the 3 full forwards, same noise" || { c=$?; say "j4 ended with $c: stop"; exit $c; }
+python3 $H/gate1998.py $D/out/j4 sol3 srv srv2 >> $D/box-chain.state 2>&1 || { say "gate j4 missed: j2 not sent"; exit 5; }
+AFTER_PARTS=local bash $H/after1998.sh j4 sol3 >> $D/after-j4.log 2>&1; say "after1998 j4 local rc=$?"
 G2=1; G3=1
 runjob j2 "$J2" "ErosMax web default 10 s: as served against to_qkv lofi and Sol + to_qkv lofi, same noise"; c=$?
 if [ $c = 0 ]; then
@@ -90,7 +90,7 @@ if [ $c = 0 ] || [ $c = 6 ] || [ $c = 7 ]; then # the box still takes jobs: the 
   else say "j3 ended with $c"; [ $rc != 0 ] || rc=$c; fi
 fi
 # the readers, one job's set at a time (their scoring goes through the same broker)
-bash $H/after1998.sh j1 sol3 >> $D/after-j1.log 2>&1; say "after1998 j1 rc=$?"
+bash $H/after1998.sh j4 sol3 >> $D/after-j4.log 2>&1; say "after1998 j4 rc=$?"
 [ $G2 != 0 ] || { bash $H/after1998.sh j2 qkv sol3qkv >> $D/after-j2.log 2>&1; say "after1998 j2 rc=$?"; }
 [ $G3 != 0 ] || { bash $H/after1998.sh j3 small05 >> $D/after-j3.log 2>&1; say "after1998 j3 rc=$?"; }
 say "chain done rc=$rc"

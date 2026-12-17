@@ -16,4 +16,4 @@ LOCAL=$(sha256sum $F $IN/home.png $IN/prompt.txt | cut -c1-16 | tr '\n' ' ')
 REMOTE=$($SSH $BOX "cd $Q && sha256sum job/drive1998.py job/fasth3_ab.py job/run1998-box.sh in/home.png in/prompt.txt | cut -c1-16 | tr '\n' ' '")
 [ "$LOCAL" = "$REMOTE" ] || { echo "stage1998: hashes differ: local $LOCAL remote $REMOTE"; exit 6; }
 echo "stage1998: 5 files on $BOX:$Q, hashes equal ($LOCAL)"
-$SSH $BOX "cd $Q && bash -n job/run1998-box.sh && echo 'body syntax ok'; cut -c1-120 job.env; nice -n 19 timeout 240 bash job/run1998-box.sh 570 j1-0 check 2>&1 | tail -n 4 | cut -c1-240; rm -rf $Q/out/j1/check; df --output=avail -BM /mnt/raid | tail -n 1"
+$SSH $BOX "cd $Q && bash -n job/run1998-box.sh && echo 'body syntax ok'; cut -c1-120 job.env; nice -n 19 timeout 240 bash job/run1998-box.sh 570 j4-0 check 2>&1 | tail -n 4 | cut -c1-240; rm -rf $Q/out/j4/check; df --output=avail -BM /mnt/raid | tail -n 1"

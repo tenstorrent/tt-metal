@@ -4,8 +4,10 @@
 # Task 1998's arms, all on the web default first + last 10 s clip (8 small + 3 full LCM, device LCM step on), each a
 # single block with the attention schedule sent per request as serving would send it:
 #   srv      as served: H3_SOL_ATTN=0 (dense ring), to_qkv hifi2
-#   sol3     H3_SOL_ATTN=1 H3_SOL_DENSE_STEPS=0: Sol (the preset's tau 1.13) on the 3 full forwards; the small pass
-#            runs dense whatever the schedule says (pipeline _is_sol_dense_step, first_stage)
+#   sol3     H3_SOL_ATTN=1 H3_SOL_DENSE_STEPS=0 and _sol_on_refine: Sol (the preset's tau 1.13, every block) on the
+#            3 full forwards, the 8 small forwards dense. At tip 4f60c90b109a no switch does this: the refine pass
+#            calls _denoise(first_stage=True) and a first stage runs every forward dense (job j1 of 12-16, sent with
+#            the two keys alone, rendered srv's frames). _sol_on_refine patches this process only, not the tree.
 #   qkv      as served with to_qkv lofi; sol3qkv: both
 # to_qkv's fidelity is read at the model's build (MINIMAX_H3_QKV_MM_FIDELITY), so a job with qkv arms runs two
 # processes: part h (hifi2, as served) and part l (lofi); run1998.sh sets the env of each. A change of attention
@@ -179,14 +181,17 @@ def _web(name, extra, **kw):
     return _cell(name, 10, "l83", "fl", "1", pair=False, on=True, extra=extra, **kw)
 
 
+_J1 = [
+    _web("srv", DENSE),
+    _web("sol3", SOL3),
+    _web("srv2", DENSE, export=False),
+    _web("sol3r", SOL3, export=False),
+]
 JOBS = {
     # one load: as served then Sol on the full forwards (exported), then both again (seconds only, the other order)
-    "j1": [
-        _web("srv", DENSE),
-        _web("sol3", SOL3),
-        _web("srv2", DENSE, export=False),
-        _web("sol3r", SOL3, export=False),
-    ],
+    # j1 ran on 12-16 before _sol_on_refine: its sol3 cells are as served again. j4 is the same job with the patch.
+    "j1": _J1,
+    "j4": _J1,
     # two loads in one job: as served (hifi2), then to_qkv lofi alone and with Sol
     "j2": [
         _web("srv", DENSE),
@@ -437,6 +442,42 @@ def _serve_ladder(pipeline):
     return list(pipeline.bucket_ladder)
 
 
+def _sol_on_refine(pipeline):
+    """Let a request that sends H3_SOL_ATTN=1 run its refine pass (the 3 full forwards) under the Sol schedule.
+    The tip's _denoise_refine calls _denoise(first_stage=True), and _set_sol_attention and _is_sol_dense_step keep a
+    first stage dense, so no switch reaches those forwards. Here the two see first_stage=False while the refine pass
+    of such a request runs, and nothing else changes: _denoise itself still gets first_stage=True (the sampler
+    choice, the prompt left in place, no step cache default). The small pass and every other request are untouched.
+    A patch of this process for task 1998's rows; a landing needs the switch in the tree."""
+    inside = [False]
+    refine, set_sol, is_dense = pipeline._denoise_refine, pipeline._set_sol_attention, pipeline._is_sol_dense_step
+
+    def sol():
+        return inside[0] and os.environ.get("H3_SOL_ATTN") == "1"
+
+    def refine_(*args, **kw):
+        inside[0] = True
+        try:
+            return refine(*args, **kw)
+        finally:
+            inside[0] = False
+
+    def set_sol_(transformer, rung, logical_n, sink_tokens, *, first_stage=False):
+        return set_sol(transformer, rung, logical_n, sink_tokens, first_stage=first_stage and not sol())
+
+    def is_dense_(step, first_stage=False, **kw):
+        return is_dense(step, first_stage and not sol(), **kw)
+
+    pipeline._denoise_refine, pipeline._set_sol_attention, pipeline._is_sol_dense_step = refine_, set_sol_, is_dense_
+
+
+def _forwards(cell):
+    """Which of the recipe's forwards run dense and which sparse (the label of the cell's rows)."""
+    small, full = RECIPES[cell["recipe"]]["stages"]
+    sol = cell["extra"].get("H3_SOL_ATTN") == "1"
+    return "%d small dense + %d full %s" % (small, full, "Sol tau 1.13 every block" if sol else "dense")
+
+
 def _forget(pipeline):
     """Before each untimed clip: as a process that has seen no request, no kept prompt encode, no kept picture rows.
     After a block's last untimed clip the pipeline reuses as serving's does (a repeated text-only prompt uploads
@@ -652,6 +693,7 @@ def _run(mesh_device):
             warmup=False,
         )
         pipeline._prepare_transformer()
+        _sol_on_refine(pipeline)
         ladder = _serve_ladder(pipeline)
         # the switch's name: the pipeline module up to head 02551066d492, policy.py from the tip that lists the jobs
         dev_env = getattr(pme, "_LCM_DEVICE_STEP_ENV", None)
@@ -693,7 +735,8 @@ def _run(mesh_device):
         with open(ROOT / "clips.jsonl", "a") as f:
             f.writelines(json.dumps(r) + "\n" for r in rows)
         (ROOT / f"done-{cell['name']}").touch()
-        _append({"row": "cell", "cell": cell["name"], "clips": len(rows), "cell_s": round(time.perf_counter() - t, 2)})
+        took = round(time.perf_counter() - t, 2)
+        _append({"row": "cell", "cell": cell["name"], "forwards": _forwards(cell), "clips": len(rows), "cell_s": took})
     if all((ROOT / f"done-{c['name']}").exists() for c in cells):
         (ROOT / "done").touch()
     _append({"row": "done", "part": PART, "total_s": round(time.perf_counter() - t0, 2), **_host()})
