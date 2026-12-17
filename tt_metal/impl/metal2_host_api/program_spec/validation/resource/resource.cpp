@@ -13,6 +13,7 @@ void ValidateResourceBindings(const KernelSpec& kernel, const ValidationContext&
     ValidateTensorBindings(kernel);
     ValidateGlobalSemaphoreBindings(kernel);
     ValidateFabricConnectionBindings(kernel);
+    ValidateMeshSocketBindings(kernel);
     ValidatePrefetcherPipeBindings(kernel);
 }
 
@@ -56,6 +57,7 @@ void ValidateResourceUsage(const ValidationContext& ctx, tt::ARCH arch) {
     ValidatePerNodeTensorPlacement(ctx);
     ValidateGlobalSemaphoreParametersUsed(ctx);
     ValidateFabricConnectionsUsed(ctx);
+    ValidateMeshSocketParametersUsed(ctx);
     ValidatePrefetcherPipesUsed(ctx);
     experimental::ValidateSRAMArenaParametersUsed(ctx);
 }

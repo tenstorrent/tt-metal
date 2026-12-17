@@ -16,12 +16,14 @@ import os
 
 from gate_slack_notify import (
     MODULE_KEY,
+    _bold,
     _config_of,
     _cycles,
     _emit_outputs,
     _escape,
     _pct,
     _subject,
+    payload,
     regression_body,
 )
 
@@ -129,8 +131,11 @@ def _section(part, others):
     ]
 
 
-def build_text(parts, points_by_arch):
-    """The one post. ``points_by_arch`` maps an arch to its ``.points.csv`` path."""
+def build_text(parts, points_by_arch, short=False):
+    """The one post. ``points_by_arch`` maps an arch to its ``.points.csv`` path.
+
+    ``short``: the first line of each arch only, for the channel; the full post then goes in a reply.
+    """
     parts = sorted(parts, key=lambda p: (_ORDER.get(p["status"], 9), p["ctx"]["arch"]))
     ctx = parts[0]["ctx"]
     subject, byline, _ = _subject(ctx)
@@ -147,9 +152,11 @@ def build_text(parts, points_by_arch):
         head = f":white_check_mark: *{gate} passed* {subject}"
     lines = [head, byline]
     if ctx.get("pr_title"):
-        lines.append(f"_{_escape(ctx['pr_title'])}_")
+        lines.append(_escape(_bold(ctx["pr_title"])))
     if worst == "skipped":
         lines.append("*A green check here does not mean anything was checked.*")
+    if short:
+        lines.append("")
 
     for part in parts:
         others = []
@@ -159,7 +166,10 @@ def build_text(parts, points_by_arch):
                     continue
                 path = points_by_arch.get(other["ctx"].get("arch"))
                 others.append((other, find_points(path, part["rows"])))
-        lines += ["", *_section(part, others)]
+        section = _section(part, others)
+        if short and part["status"] == "regressed":
+            section[0] += f", *{len(part['rows'])} point(s)*"
+        lines += section[:1] if short else ["", *section]
     return "\n".join(lines)
 
 
@@ -222,7 +232,14 @@ def main(argv=None):
     text = build_text(parts, points_by_arch)
     should_post = any(p.get("should_post") for p in parts)
     with open(a.out, "w") as fh:
-        json.dump({"channel": a.channel, "text": text}, fh)
+        if any(p["status"] == "regressed" for p in parts):
+            short = (
+                build_text(parts, points_by_arch, short=True)
+                + "\n_Details in the thread._"
+            )
+            json.dump(payload(a.channel, short, text.partition("\n\n")[2]), fh)
+        else:
+            json.dump(payload(a.channel, text), fh)
     _emit_outputs(should_post=str(should_post).lower())
     print(f"should_post={should_post}")
     print(text)
