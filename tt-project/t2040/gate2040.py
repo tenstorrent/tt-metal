@@ -2,7 +2,8 @@
 """Task 2040: the mechanical checks of a finished job, before its readers run. Exit 0 = every check holds.
 python3 gate2040.py <out/jN dir> <arm> [<arm> ...]       (srv is always checked)
 Checks: the job's `done` file; 3 timed clips an arm; timed clips have no program cache misses; each arm's forwards ran
-dense or sparse as its WANT entry says (the row's sol_steps, which is the pipeline's own rule per forward) and its
+dense or sparse as its WANT entry says (the row's sol_steps, which is the pipeline's own rule per forward; the lists'
+lengths are the forwards of each stage; a row with sound_listed returns its refine pass's sound) and its
 first pass ran at its latent size (the `low-res first stage` log line); a Sol arm logs `attention: Sol-Attn (tau 1.13,
 dense steps 2` and a dense arm never logs Sol; every arm's frames differ from srv's on each seed."""
 import json, sys
@@ -14,6 +15,10 @@ WANT = {  # arm: (dense per small forward, dense per full forward, first pass la
     "small03": ([D] * 8, [D] * 3, "26x46", False),
     "ssmall": ([D, D] + [S] * 6, [D] * 3, "32x56", True),
     "scard": ([D, D] + [S] * 6, [S] * 3, "32x56", True),
+    # job j3, the count of forwards (no size, no Sol): the lists' lengths are the forwards a stage ran
+    "w73a": ([D] * 7, [D] * 3, "32x56", False),
+    "w63a": ([D] * 6, [D] * 3, "32x56", False),
+    "w82a": ([D] * 8, [D] * 2, "32x56", False),
 }
 out, arms = Path(sys.argv[1]), ["srv"] + [a for a in sys.argv[2:] if a != "srv"]
 rows = [json.loads(l) for l in open(out / "clips.jsonl")]
@@ -36,6 +41,11 @@ for arm in arms:
         seen = ([d for s, d in got if s == "small"], [d for s, d in got if s == "full"])
         if seen != (small, full):
             bad.append("%s seed %s %s: forwards dense %s, wanted %s" % (arm, r.get("seed"), r.get("kind"), seen, (small, full)))
+            break
+    for r in by.get(arm, []):  # job j3's rows: the pipeline's own answer on whose sound the clip returns
+        sl = r.get("sound_listed")
+        if sl is not None and not (sl and all(x[1] for x in sl)):
+            bad.append("%s seed %s %s: the refine pass's sound is not listed (%s)" % (arm, r.get("seed"), r.get("kind"), sl))
             break
     text = " ".join(str(l) for r in by.get(arm, []) for l in (r.get("log") or []))
     if "forwards at latent %s" % latent not in text:

@@ -6,7 +6,8 @@
 # time: kernels of a new shape compile on its first try) is sent again as <job>-<next try>; its done-<cell> files skip
 # what is finished. Jobs of tasks 2010, 2017 and 2019 that run or wait in the broker go first: this chain waits for them.
 # After each job the rows, logs and exported clips come back to blx04 and the exports leave the box.
-# Order: j1 (srv, small03, ssmall) -> gate per arm -> [j3 (srv, ssmall) only when j1 failed] -> j2 (srv, scard) -> gate.
+# Order: j1 (srv, small03, ssmall) -> gate per arm -> j2 (srv, scard) -> gate.
+# T2040_ONLY=j3: only job j3 (srv 8 + 3, w73a 7 + 3, w63a 6 + 3, w82a 8 + 2) and its gates.
 # The readers (sheets, flicker, background, VBench, rule lines, seconds) are not run here: they are run once the rows are in.
 # Exit: 0 the jobs ran and their gates passed, 5 a gate missed, 6 a job failed, 7 a job not done in its tries,
 # 75 the box cannot take a job now (no answer, HOLD, broker hold, room, chips), 3 the lane lacks the leaf.
@@ -77,15 +78,18 @@ J1=${1:-4}; J2=${2:-3}; J3=${3:-3}; rc=0
 gate() { # $1 job, $2 arm -> 0 and a gate-<job>-<arm>.ok file when the job ran what the arm names
   if python3 $H/gate2040.py $D/out/$1 $2 >> $D/box-chain.state 2>&1; then : > $D/gate-$1-$2.ok; else say "gate $1 $2 missed"; return 1; fi
 }
+if [ "${T2040_ONLY:-}" = j3 ]; then # the count of forwards (coordinator update 20:55 PST 12-16): one job with its as-served arm
+  say "chain start, j3 only (tries $J3), stamp '$T2040_STAMP'"
+  runjob j3 "$J3" "ErosMax web default 10 s: as served 8 + 3 against 7 + 3, 6 + 3 and 8 + 2 forwards, same noise"; c=$?
+  if [ $c = 0 ]; then for a in w73a w63a w82a; do gate j3 $a || rc=5; done; else say "j3 ended with $c"; rc=$c; fi
+  say "chain done rc=$rc"
+  exit $rc
+fi
 say "chain start (tries $J1 $J2 $J3), stamp '$T2040_STAMP'"
 runjob j1 "$J1" "ErosMax web default 10 s: as served against the card's 736x416 first pass and against Sol on small forwards 3-8, same noise"; c=$?
 if [ $c = 0 ]; then
   for a in small03 ssmall; do gate j1 $a || rc=5; done
 else say "j1 ended with $c"; rc=$c; fi
-if [ $c = 6 ]; then # j1 failed in one of its arms: the Sol arm gets a job of its own with its as-served side
-  runjob j3 "$J3" "ErosMax web default 10 s: as served against Sol on small forwards 3-8, same noise"; c=$?
-  if [ $c = 0 ]; then gate j3 ssmall || rc=5; else say "j3 ended with $c"; fi
-fi
 if [ $c = 0 ] || [ $c = 6 ] || [ $c = 7 ]; then # the box still takes jobs
   runjob j2 "$J2" "ErosMax web default 10 s: as served against the card's whole Sol wiring (small forwards 3-8 and the full forwards), same noise"; c=$?
   if [ $c = 0 ]; then gate j2 scard || { [ $rc != 0 ] || rc=5; }; else say "j2 ended with $c"; [ $rc != 0 ] || rc=$c; fi

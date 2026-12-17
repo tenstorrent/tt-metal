@@ -86,6 +86,9 @@ RECIPES = {
     "l42": {"sampler": "lcm", "stages": [4, 2], "steps": 5, "clip_s": 9.5},
     # task 1994: 8 small + 2 full beside 8 + 3
     "l82": {"sampler": "lcm", "stages": [8, 2], "steps": 9, "clip_s": 12.0},
+    # job j3 (coordinator update 20:55 PST 12-16): the count of small forwards beside 8 + 3, steps = small + 1
+    "l73": {"sampler": "lcm", "stages": [7, 3], "steps": 8, "clip_s": 13.3},
+    "l63": {"sampler": "lcm", "stages": [6, 3], "steps": 7, "clip_s": 12.7},
     # a stream's text clip today: one pass of 4 at full size, the worker's sampler (Euler); serving sends
     # LOWRES_STEPS=0 (LOWRES_OFF_CELLS, h3.py:367, 945) and steps = forwards + 1 (job_steps, h3.py:575)
     "p4": {"sampler": None, "stages": [0, 4], "steps": 5, "clip_s": 10.5},
@@ -183,14 +186,15 @@ SCARD = {"H3_SOL_ATTN": "1", "H3_SOL_DENSE_STEPS": "2", SOL_STAGES: "small,full"
 PARTS = {"h": "hifi2", "l": "lofi"}  # MINIMAX_H3_QKV_MM_FIDELITY of each part's process
 
 
-def _web(name, extra, **kw):
-    return _cell(name, 10, "l83", "fl", "1", pair=False, on=True, extra=extra, **kw)
+def _web(name, extra, recipe="l83", **kw):
+    return _cell(name, 10, recipe, "fl", "1", pair=False, on=True, extra=extra, **kw)
 
 
 JOBS = {  # each job: as served, then its arms, from the same noise per seed in one process
     "j1": [_web("srv", DENSE), _web("small03", SMALL03), _web("ssmall", SSMALL)],
     "j2": [_web("srv", DENSE), _web("scard", SCARD)],
-    "j3": [_web("srv", DENSE), _web("ssmall", SSMALL)],  # only when j1 failed in an arm
+    # j3: the count of forwards, no size and no Sol switch: as served 8 + 3, then 7 + 3, 6 + 3 and 8 + 2
+    "j3": [_web("srv", DENSE), _web("w73a", DENSE, "l73"), _web("w63a", DENSE, "l63"), _web("w82a", DENSE, "l82")],
 }
 
 
@@ -474,6 +478,38 @@ def _sol_on_stages(pipeline):
     pipeline._set_sol_attention, pipeline._is_sol_dense_step = set_sol_, is_dense_
 
 
+SOUND_SEEN = []  # [recipe, listed] of each refine_sound_listed call of the clip in hand: its row's sound_listed
+
+
+def _refine_sound_rows(pipeline, cells):
+    """Job j3: every arm returns its refine pass's sound, as 8 + 3 does. policy.REFINE_SOUND_ON lists (8, 8, 3, lcm)
+    of these recipes only, so another count of forwards would return its first pass's sound with request keys alone.
+    This adds each cell's row for the loaded transformer file in this process (a pass needs the row on ltx-rt) and
+    records what the pipeline's own call answered for each clip."""
+    from models.tt_dit.pipelines.minimax_h3 import policy
+
+    weights = pipeline._tile_overlap_weights()
+    rows = list(policy.REFINE_SOUND_ON.get(weights, ()))
+    assert (8, 8, 3, "lcm") in rows, (weights, rows)
+    added = []
+    for c in cells:
+        r = RECIPES[c["recipe"]]
+        row = (r["stages"][0], r["steps"] - 1, r["stages"][1], r["sampler"])
+        if row not in rows:
+            rows.append(row)
+            added.append(list(row))
+    policy.REFINE_SOUND_ON = {**policy.REFINE_SOUND_ON, weights: tuple(rows)}
+    inner = pme.refine_sound_listed
+
+    def listed(env, w, recipe):
+        got = inner(env, w, recipe)
+        SOUND_SEEN.append([list(recipe), bool(got)])
+        return got
+
+    pme.refine_sound_listed = listed
+    return added
+
+
 def _forwards(cell):
     """Which of the recipe's forwards run dense and which sparse, and the first pass's size (the label of the
     cell's rows)."""
@@ -513,6 +549,7 @@ def _clip(pipeline, prompt, pictures, cell, clip):
     os.environ.update(env)
     _side(clip["side"])
     SOL_SEEN.clear()
+    SOUND_SEEN.clear()
     sent = {k: os.environ[k] for k in REQUEST_KEYS if k in os.environ}
     lines, sections, opened, step_end = [], {}, {}, []
 
@@ -580,6 +617,7 @@ def _clip(pipeline, prompt, pictures, cell, clip):
         "step_end_s": step_end,
         "stage_steps": recipe["stages"],
         "sol_steps": [list(x) for x in SOL_SEEN],
+        "sound_listed": [list(x) for x in SOUND_SEEN],
         "upscale_s": round(sum(upscale), 3) if upscale else None,
         "decode_device_s": phase.get("device (dispatch)"),
         "decode_join_s": phase.get("blend"),
@@ -707,6 +745,7 @@ def _run(mesh_device):
         )
         pipeline._prepare_transformer()
         _sol_on_stages(pipeline)
+        sound_rows = _refine_sound_rows(pipeline, cells)
         ladder = _serve_ladder(pipeline)
         # the switch's name: the pipeline module up to head 02551066d492, policy.py from the tip that lists the jobs
         dev_env = getattr(pme, "_LCM_DEVICE_STEP_ENV", None)
@@ -726,6 +765,7 @@ def _run(mesh_device):
                 "qkv_env": os.environ.get(K + "QKV_MM_FIDELITY"),
                 "qkv_built": _qkv_built(pipeline),
                 "cells": [c["name"] for c in todo],
+                "refine_sound_rows_added": sound_rows,
                 "skipped": [c["name"] for c in cells if c not in todo],
                 "ladder_near": [r for r in ladder if 75000 <= r <= 84000],
                 "ladder_len": len(ladder),
