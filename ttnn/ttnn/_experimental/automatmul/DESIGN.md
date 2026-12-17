@@ -10345,6 +10345,21 @@ power model does with them.**
   cycles per pair. Until then the model keeps its form: its large errors are on the safe side (QB2 1.0-1.3 GHz and the
   Galaxy in-place reads are priced below the measured clock), but fp32-input plans (+3.6 / +9.8 %) and QB2 below
   1.0 GHz (+2.7 %) are priced at a clock above the measured one; those are the first terms CAL-1 must measure.
+- The validation set CAL-1 must order correctly (both Galaxy, 75 W, bh-glx-110-a09u20; offline: pharn on this tree,
+  `scratchpad/cal/tools/pharn_cal.cpp glxrec=`, with the GLX default record and with a09u20 chip 0's own record from
+  `amm.calibrate`, exabox 289365):
+  - **q27_o_p512 prep (W32B, §2.46): two configs whose measured order the model flips.** Measured (289386, die 1):
+    10x8 2/16 ibw 12 read-ahead 50.81 us at 0.965 GHz; 12x8 2/14 ibw 16 stock 52.35 us at 0.80. On the GLX default
+    record (a08u02) the model prices the 80-core config at 0.862 GHz (54.85 us) and the 96-core one at 0.80 (54.31):
+    the slower one is picked (1.030). On a09u20's own calibrated record the planner picks the 80-core grid (10x8 2/16
+    ibw 16 stock, 0.908 GHz, 51.33 us; the read-ahead config 0.917 GHz, 51.70 us): the order is right, because most of
+    the miss is the die (a09u20 bf4 LoFi 55 cores 0.958 GHz against a08u02's 0.899; on a08u02 itself the 96-core pick
+    is the faster one, 52.73 vs 54.93-55.37 us, exabox 258194). The clock is still 5 % under the measured 0.965 (the
+    per-activity part).
+  - **ws_p512 in place vs prep (R2D C7): the same plan (2D 11x8 2/6 ibw 16), the same busy count and period within
+    5 %, 1.00 GHz in place against 0.817 prepared.** The model prices both at the 0.80 floor on either record: no
+    contour can tell them apart, only a per-activity term (what the in-place reads do per cycle against the strips).
+    This is the pair the role-pure probes must explain.
 - Part of QB2's offset is the die: R2D's records ran on p03t06 and are priced on p03t08's contour, 1.6-4 % slower. By
   the user's rule this is not a per-die default: `amm.calibrate(device)` measures the die (its cache record then
   prices it), and without it the default contour is the margin.
@@ -12176,6 +12191,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   (R2D C7: Galaxy ws_p512 1.00 vs 0.817 GHz at one G; QB2 1.0-1.3 GHz reads 6.5 % low). Measure c_r / c_fpu for DRAM
   streaming, NoC flits, SFPU, unpacker-bound fp32 input and FPU duty with role-pure kernels on calibrate.cpp's program
   factory (one die, ratios die-independent), and form each plan's busy count from its per-role cycles and bytes.
+  Validation pairs (§2.50 item 5): Galaxy q27_o_p512 prep 10x8 read-ahead (0.965 GHz) vs 12x8 stock (0.80), ordered
+  right only with the die's calibrated record today; Galaxy ws_p512 in place 1.00 vs prep 0.817 GHz at one busy count.
 - **NPY-1 (2026-12-11, §2.34): what only the removed Python planner had.** None of it is on the call path; each is
   a tool or an inspection aid with no C++ equivalent yet:
   - `calibrate_clock(device)` (`_clockcal`): the per-die contour probe that writes the cache `die_contour.cpp` reads
