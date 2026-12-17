@@ -50,7 +50,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "api/core_local_mem.h"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
@@ -519,10 +519,10 @@ FORCE_INLINE void slot_acquire() {
 // -> SlotInfo -> push. The slot that exhausts the builder ends the pass (iter_end), and an empty pass pushes none.
 // local_copy also writes every packet into our own output, on a second VC so the writes do not queue behind the fabric
 // traffic on this NOC; the caller's final write barrier acks them.
-template <class Builder, class Wait>
+template <class Dfb, class Builder, class Wait>
 FORCE_INLINE void fill_slots(
     Noc& noc,
-    CircularBuffer& cb,
+    Dfb& dfb,
     const SlotLayout& slot_layout,
     uint32_t unit_bytes,
     Builder& builder,
@@ -537,8 +537,8 @@ FORCE_INLINE void fill_slots(
     uint32_t consumed = 0;
     for (bool iter_end = false; !iter_end;) {
         wait(consumed);
-        cb.reserve_back(1);
-        const uint32_t slot = cb.get_write_ptr();
+        dfb.reserve_back(1);
+        const uint32_t slot = dfb.get_write_ptr();
         uint32_t packets = 0, units = 0;
         for (; packets < slot_layout.packets; ++packets) {
             auto* rec = reinterpret_cast<PacketRecord*>(slot_layout.record(slot, packets));
@@ -575,7 +575,7 @@ FORCE_INLINE void fill_slots(
         *reinterpret_cast<SlotInfo*>(slot) =
             SlotInfo{static_cast<uint16_t>(packets), static_cast<uint16_t>(iter_end ? 1 : 0), units};
         slot_publish();
-        cb.push_back(1);
+        dfb.push_back(1);
     }
 }
 
