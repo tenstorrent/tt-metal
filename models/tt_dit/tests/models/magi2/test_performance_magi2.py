@@ -453,6 +453,56 @@ def test_moe_chunks_latent(mesh_device, n_images, monkeypatch):
         assert pcc > 0.99, (name, pcc)
 
 
+@MESH_PRODUCTION
+@pytest.mark.timeout(5400)
+def test_moe_chunk_speed(mesh_device, monkeypatch):
+    """The steady preview CFG step (untraced, lossless, real weights, the pipeline's layout) per MoE row chunk size
+    (0: all rows at once) and whole-row vs split embedding, for T2V and 10 original-size images: s/step and DRAM at
+    the MoE peak (DramPeak), the speed / memory trade of the chunk size."""
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir())
+    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
+    model, cfg = pipe.transformer, pipe.config
+    (t_len, h, w), n_audio = pipe.latent_shape(cfg.seconds, cfg.width, cfg.height)
+    gen = torch.Generator().manual_seed(SEED)
+    tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
+    ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
+    probe = DramPeak(mesh_device, monkeypatch)
+    results = {}
+    for name, n_text, ref_hw in (("t2v", 18, []), ("ref10", 2100, [(30, 56)] * 10)):
+        texts = [torch.randn(n, 5120, generator=gen) * 0.5 for n in (n_text, 429)]
+        refs = [torch.randn(a * b, cfg.z_dim, generator=gen) for a, b in ref_hw]
+        special = torch.randn(len(ref_hw), 5120, generator=gen).bfloat16() if ref_hw else None
+        for chunk, split in ((2048, True), (4096, True), (8192, True), (0, True), (0, False)):
+            model.block.moe_chunk_rows, model.split_embed = chunk, split
+            key = f"{name} chunk {chunk} split {split}"
+            try:
+                with pipe.layout.ccl_manager.transient_ping_pong_buffers():
+                    seqs = model.cfg_sequences((t_len, h, w), n_audio, (n_text, 429), ref_hw, equal_layouts=True)
+                    pair = PreviewSequencePair(*seqs, release_parts=True)
+                    rows = model.prepare_run_text(pair, texts, special)
+                    times = []
+                    probe.start()
+                    for _ in range(4):
+                        t0 = time.time()
+                        model.forward_cfg(pair, rows, tv, ta, 500.0, refs)
+                        ttnn.synchronize_device(mesh_device)
+                        times.append(time.time() - t0)
+                    padded = [s.padded for s in seqs]
+                    if hasattr(rows, "release"):
+                        rows.release()
+                    del pair, rows, seqs
+                    ttnn.synchronize_device(mesh_device)
+                results[key] = {"rows": padded, "steady_s": round(min(times[1:]), 4), "dram": probe.summary()}
+            except Exception as e:  # noqa: BLE001  (out of memory: the row says so)
+                results[key] = {"failed": str(e).splitlines()[0][:200]}
+            finally:
+                model.release_run_buffers()
+                release_pool(pipe.layout.ccl_manager)
+            logger.info(f"CHUNK SPEED {key} {json.dumps(results[key])}")
+    model.block.moe_chunk_rows, model.split_embed = tm.MOE_CHUNK_ROWS, True
+    logger.info(f"CHUNK SPEED all {json.dumps(results)}")
+
+
 # (name, cond text tokens, cond text rows, reference images' latent (h, w), reference rows, padding rows to no expert):
 # the step cost by layout.
 STEP_LAYOUTS = [
