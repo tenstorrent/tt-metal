@@ -91,10 +91,12 @@ def stage_rows(stage: torch.Tensor, rows: np.ndarray) -> None:
 
 
 def pack_rows(stage: torch.Tensor, rows: np.ndarray) -> torch.Tensor:
-    """``stage`` int16 [32, C] (persistent): compact row ``j n + u`` = ``rows[u, j]`` (the verify ids' layout), the rest zero; returns ``stage``."""
+    """``stage`` int16 [32, C] (persistent): compact row ``j n + u`` = ``rows[u, j]`` (the verify ids' layout), the rest zero; returns ``stage``.
+    K-V (QWEN4_K7_ROWS): a multi-tile ``stage`` is ``[32 tiles, C]`` (``stage.shape[0]`` rows, a multiple of 32): tile t = rows 32 t .. 32 t + 31, one persistent PLE row tensor per tile on the device.
+    """
     n, w, c = rows.shape
-    if w * n > ROWS:
-        raise ValueError(f"{n} users x {w} rows exceed the {ROWS} lanes of the PLE row tensor")
+    if w * n > stage.shape[0]:
+        raise ValueError(f"{n} users x {w} rows exceed the {stage.shape[0]} lanes of the PLE row tensor")
     stage[: w * n] = torch.from_numpy(np.ascontiguousarray(rows.transpose(1, 0, 2))).reshape(w * n, c)
     stage[w * n :] = 0
     return stage
@@ -123,12 +125,13 @@ def rot_const(o: int) -> torch.Tensor:
     return torch.from_numpy(np.broadcast_to(col.reshape(SLOTS, 1, 1, 1), (SLOTS, 1, ROWS, 1)).copy()).bfloat16()
 
 
-def select_matrix(c: int, n: int) -> torch.Tensor:
-    """[1, 1, 32, 32] bf16 ``S_c[u, c n + u] = 1`` (u < n): ``S_c @ P`` picks the compact rows of call c into the lanes 0 .. n - 1 (the layout of the old per-call PLE row buffer)."""
-    s = np.zeros((1, 1, ROWS, ROWS), dtype=np.float32)
+def select_matrix(c: int, n: int, rows: int = ROWS) -> torch.Tensor:
+    """[1, 1, 32, rows] bf16 ``S_c[u, c n + u] = 1`` (u < n): ``S_c @ P`` picks the compact rows of call c into the lanes 0 .. n - 1 (the layout of the old per-call PLE row buffer).
+    ``rows`` = the compact rows of the round (K-V: 64 / 128; the lanes stay 32)."""
+    s = np.zeros((1, 1, ROWS, rows), dtype=np.float32)
     u = np.arange(n)
-    if c * n + n > ROWS:
-        raise ValueError(f"call {c} x {n} users does not fit the {ROWS} compact rows")
+    if c * n + n > rows:
+        raise ValueError(f"call {c} x {n} users does not fit the {rows} compact rows")
     s[0, 0, u, c * n + u] = 1
     return torch.from_numpy(s).bfloat16()
 
@@ -146,7 +149,9 @@ def derive_writes(rot: list, adv32: torch.Tensor, w: int) -> list:
 
 def select_rows(packed: torch.Tensor, c: int, n: int) -> torch.Tensor:
     """``S_c @ P`` in fp32 (what the HiFi4 / fp32-accumulate matmul computes: one 1.0 product per output element, the rest exact zeros): [32, C] of the lanes of call c."""
-    return (select_matrix(c, n).float().reshape(ROWS, ROWS) @ packed.float().reshape(ROWS, -1)).bfloat16()
+    return (
+        select_matrix(c, n, packed.shape[-2]).float().reshape(ROWS, -1) @ packed.float().reshape(packed.shape[-2], -1)
+    ).bfloat16()
 
 
 # ---- QWEN4_WIDE_PLE_BATCH (D-732): ONE PLE pass over the compact rows -----------------------------------------------------------------------------------
@@ -165,45 +170,47 @@ def ple_batch(env=None) -> bool:
     return mode
 
 
-def slot9_carrier_host(pos, w: int, slot_offset: int = 0) -> torch.Tensor:
-    """[9, 1, 32, 1] bf16: row ``j B + u`` (j < w) = the slot ``(pos[u] + slot_offset) % 9`` of user u's position (the slot x_{t-9} lives in), -1 on every other row (no slot matches)."""
+def slot9_carrier_host(pos, w: int, slot_offset: int = 0, rows: int = ROWS) -> torch.Tensor:
+    """[9, 1, rows, 1] bf16 (rows = 32 unless K-V's multi-tile round): row ``j B + u`` (j < w) = the slot ``(pos[u] + slot_offset) % 9`` of user u's position (the slot x_{t-9} lives in), -1 on every other row (no slot matches)."""
     pos = np.asarray(pos, dtype=np.int64)
     n = pos.size
-    if w * n > ROWS:
-        raise ValueError(f"{n} users x {w} rows exceed the {ROWS} compact rows")
-    col = np.full(ROWS, -1.0, dtype=np.float32)
+    if w * n > rows:
+        raise ValueError(f"{n} users x {w} rows exceed the {rows} compact rows")
+    col = np.full(rows, -1.0, dtype=np.float32)
     col[: w * n] = np.tile((pos + int(slot_offset)) % SLOTS, w)
-    return torch.from_numpy(np.broadcast_to(col.reshape(1, 1, ROWS, 1), (SLOTS, 1, ROWS, 1)).copy()).bfloat16()
+    return torch.from_numpy(np.broadcast_to(col.reshape(1, 1, rows, 1), (SLOTS, 1, rows, 1)).copy()).bfloat16()
 
 
-def tap_const(i: int, n: int) -> torch.Tensor:
+def tap_const(i: int, n: int, rows: int = ROWS) -> torch.Tensor:
     """[9, 1, 32, 1] bf16 ``K_i[s, 0, r, 0]``: ``slot9_carrier == K_i`` is the one-hot of slot ``(slot + j + 3 i) % 9`` for the ring rows of tap i (call j = r // n reads the position p + j - 9 + 3 i, a ring slot while
     ``j + 3 i < 9``), and 9 (never equal to a slot or to -1) for the rows whose tap is a row of the same round."""
     s = np.arange(SLOTS)[:, None]
-    j = np.arange(ROWS)[None, :] // n
+    j = np.arange(rows)[None, :] // n
     k = np.where(j + DIL * i < SLOTS, (s - j - DIL * i) % SLOTS, SLOTS).astype(np.float32)
-    return torch.from_numpy(k.reshape(SLOTS, 1, ROWS, 1)).bfloat16()
+    return torch.from_numpy(k.reshape(SLOTS, 1, rows, 1)).bfloat16()
 
 
-def bcast_matrix(n: int) -> torch.Tensor:
-    """[32, 32] bf16 ``Bc[r, r % n] = 1``: ``Bc @ ring_row`` repeats the lane rows 0 .. n - 1 over every compact group (row ``j n + u`` = lane u)."""
-    m = torch.zeros(ROWS, ROWS)
-    r = torch.arange(ROWS)
+def bcast_matrix(n: int, rows: int = ROWS) -> torch.Tensor:
+    """[rows, 32] bf16 ``Bc[r, r % n] = 1``: ``Bc @ ring_row`` repeats the lane rows 0 .. n - 1 over every compact group (row ``j n + u`` = lane u)."""
+    m = torch.zeros(rows, ROWS)
+    r = torch.arange(rows)
     m[r, r % n] = 1
     return m.bfloat16()
 
 
-def shift_back_matrix(back: int, n: int) -> torch.Tensor:
-    """[32, 32] bf16 ``S[r, r - back n] = 1`` (r >= back n): ``S @ xn`` = the normalised row of call ``j - back`` in the rows of call j (zero for j < back): the same-round conv tap."""
-    m = torch.zeros(ROWS, ROWS)
-    r = torch.arange(back * n, ROWS)
+def shift_back_matrix(back: int, n: int, rows: int = ROWS) -> torch.Tensor:
+    """[rows, rows] bf16 ``S[r, r - back n] = 1`` (r >= back n): ``S @ xn`` = the normalised row of call ``j - back`` in the rows of call j (zero for j < back): the same-round conv tap.
+    Multi-tile: block (t, t') of 32 x 32 is non-zero only for t' <= t (``tile_blocks``): a tap may read a row of the PREVIOUS tile.
+    """
+    m = torch.zeros(rows, rows)
+    r = torch.arange(back * n, rows)
     m[r, r - back * n] = 1
     return m.bfloat16()
 
 
-def live_col(rows: int) -> torch.Tensor:
-    """[1, 1, 32, 1] bf16: 1 on the compact rows < ``rows``, 0 on the dead rows (the per-call path zeroes them)."""
-    c = torch.zeros(1, 1, ROWS, 1)
+def live_col(rows: int, total: int = ROWS) -> torch.Tensor:
+    """[1, 1, total, 1] bf16 (total = 32 unless multi-tile): 1 on the compact rows < ``rows``, 0 on the dead rows (the per-call path zeroes them)."""
+    c = torch.zeros(1, 1, total, 1)
     c[:, :, :rows] = 1
     return c.bfloat16()
 
@@ -215,25 +222,28 @@ def same_round_taps(w: int) -> tuple:
 
 # numpy models of the batched device math (the host tests prove them equal to the per-call taps / stash)
 def batched_ring_taps(ring: torch.Tensor, slot9c: torch.Tensor, n: int) -> list:
-    """The ring part of the three taps, [4, 32, H] each: ``rep = Bc @ ring`` (per slot and stream), ``sum_s rep[s] * (slot9c == K_i)[s]``."""
-    bc = bcast_matrix(n).float()
+    """The ring part of the three taps, [4, rows, H] each (rows = ``slot9c.shape[-2]``): ``rep = Bc @ ring`` (per slot and stream), ``sum_s rep[s] * (slot9c == K_i)[s]``."""
+    rows = int(slot9c.shape[-2])
+    bc = bcast_matrix(n, rows).float()
     rep = torch.einsum("rl,sklh->skrh", bc, ring.float())
-    return [(rep * (slot9c == tap_const(i, n)).float()).sum(0) for i in range(3)]
+    return [(rep * (slot9c == tap_const(i, n, rows)).float()).sum(0) for i in range(3)]
 
 
 def batched_taps(ring: torch.Tensor, slot9c: torch.Tensor, xn: torch.Tensor, n: int, w: int) -> list:
     """The three conv taps of the compact rows: the ring part + ``S_back @ xn`` where the tap is a row of the same round, [4, 32, H] each."""
     out = batched_ring_taps(ring, slot9c, n)
     for i in same_round_taps(w):
-        out[i] = out[i] + torch.einsum("rl,klh->krh", shift_back_matrix(SLOTS - DIL * i, n).float(), xn.float())
+        out[i] = out[i] + torch.einsum(
+            "rl,klh->krh", shift_back_matrix(SLOTS - DIL * i, n, int(xn.shape[-2])).float(), xn.float()
+        )
     return out
 
 
 def batched_stash(xn: torch.Tensor, c: int, n: int) -> torch.Tensor:
     """``stash_buf[c]`` = ``S_c @ xn``: the normalised rows of call c in the lanes 0 .. n - 1 (zero elsewhere; call 0 is ``xn`` itself)."""
     if c == 0:
-        return xn.float()
-    return torch.einsum("rl,klh->krh", select_matrix(c, n).float().reshape(ROWS, ROWS), xn.float())
+        return xn.float()[:, :ROWS]  # the lanes 0 .. n - 1 are rows 0 .. n - 1 (tile 0 of a multi-tile xn)
+    return torch.einsum("rl,klh->krh", select_matrix(c, n, int(xn.shape[-2])).float().reshape(ROWS, -1), xn.float())
 
 
 # ---- QWEN4_WIDE_COMMIT_BATCH (D-734): the commit's ring write as ONE gather matmul + ONE where -------------------------------------------------------------------
@@ -259,20 +269,20 @@ def commit_batch_explicit(env=None) -> bool:
     return commit_batch(env) and str((os.environ if env is None else env).get(ENV_COMMIT_BATCH, "")).strip() != ""
 
 
-def bcast_t_matrix(n: int) -> torch.Tensor:
-    """[32, 32] bf16 ``BcT[l, r] = (r % n == l)`` for l < n: row l of the gather matrix picks the compact rows ``j n + l`` of lane l (the transpose of ``bcast_matrix``)."""
-    return bcast_matrix(n).t().contiguous()
+def bcast_t_matrix(n: int, rows: int = ROWS) -> torch.Tensor:
+    """[32, rows] bf16 ``BcT[l, r] = (r % n == l)`` for l < n: row l of the gather matrix picks the compact rows ``j n + l`` of lane l (the transpose of ``bcast_matrix``)."""
+    return bcast_matrix(n, rows).t().contiguous()
 
 
-def commit_masks_host(pos, adv, w: int) -> tuple:
+def commit_masks_host(pos, adv, w: int, rows: int = ROWS) -> tuple:
     """The two per-round commit tensors of ``QWEN4_WIDE_COMMIT_BATCH`` (both from ``write_slots``: the slots the old write masks one-hot):
     ``wrow`` [9, 1, 1, 32] bf16 ``wrow[s, 0, 0, j B + u] = 1`` iff call j writes the slot s of lane u (row layout: broadcast along the gather matrix's rows), ``anyc`` [9, 1, 32, 1] bf16 ``anyc[s, 0, u, 0] = 1`` iff ANY call
     writes the slot s of lane u (the ``where`` condition; the slots of one lane are distinct: w <= 8 < 9)."""
     slots = write_slots(w, pos, adv)  # [w, B]
     n = slots.shape[1]
-    if w * n > ROWS:
-        raise ValueError(f"{n} users x {w} rows exceed the {ROWS} compact rows")
-    wrow = np.zeros((SLOTS, 1, 1, ROWS), dtype=np.float32)
+    if w * n > rows:
+        raise ValueError(f"{n} users x {w} rows exceed the {rows} compact rows")
+    wrow = np.zeros((SLOTS, 1, 1, rows), dtype=np.float32)
     anyc = np.zeros((SLOTS, 1, ROWS, 1), dtype=np.float32)
     c, u = np.nonzero(slots >= 0)
     wrow[slots[c, u], 0, 0, c * n + u] = 1
@@ -284,6 +294,34 @@ def batched_commit(
     ring: torch.Tensor, xn: torch.Tensor, wrow: torch.Tensor, anyc: torch.Tensor, n: int
 ) -> torch.Tensor:
     """numpy model of the device math: ``G[s, l, r] = BcT[l, r] * wrow[s, r]``, ``U[s, k, l] = sum_r G[s, l, r] xn[k, r]`` (one 1.0 product per element: exact), ``ring' = where(anyc, U, ring)``; ring [9, 4, 32, H], xn [4, 32, H]."""
-    g = bcast_t_matrix(n).float()[None] * wrow.float().reshape(SLOTS, 1, ROWS)
+    g = bcast_t_matrix(n, int(xn.shape[-2])).float()[None] * wrow.float().reshape(SLOTS, 1, -1)
     u = torch.einsum("slr,krh->sklh", g, xn.float())
     return torch.where(anyc.float() > 0, u, ring.float())
+
+
+# ---- K-V (D-796, QWEN4_K7_ROWS): the same matrices over 64 / 128 compact rows, as the 32 x 32 blocks one tile of the device chain runs ---------------------------------
+def tile_blocks(m: torch.Tensor) -> dict:
+    """A 2-D matrix ``[A, B]`` (both multiples of 32) -> ``{(i, j): block [32, 32]}`` of its NON-zero 32 x 32 blocks.  ``(m @ x)[32 i : 32 i + 32] = sum_j block[i, j] @ x[32 j : 32 j + 32]``: a multi-tile round
+    runs every row-wise op per 32-row tile and every row-mixing matrix (``bcast`` / ``shift_back`` / ``select`` / ``bcast_t``) as these blocks.
+    """
+    m = m.float()
+    if m.ndim != 2 or m.shape[0] % ROWS or m.shape[1] % ROWS:
+        raise ValueError(f"tile_blocks takes a 2-D matrix in whole 32-row tiles, got {tuple(m.shape)}")
+    out = {}
+    for i in range(m.shape[0] // ROWS):
+        for j in range(m.shape[1] // ROWS):
+            b = m[ROWS * i : ROWS * (i + 1), ROWS * j : ROWS * (j + 1)]
+            if b.any():
+                out[(i, j)] = b.clone()
+    return out
+
+
+def apply_blocks(blocks: dict, x: torch.Tensor, out_tiles: int) -> torch.Tensor:
+    """``(m @ x)`` from ``tile_blocks(m)``; ``x`` [..., rows, H] (rows = 32 x the column tiles): the sum over column tiles of block matmuls, per output tile (bit-equal to the dense matmul for the 0/1 matrices above)."""
+    h = x.shape[-1]
+    out = torch.zeros(*x.shape[:-2], ROWS * out_tiles, h)
+    for (i, j), b in blocks.items():
+        out[..., ROWS * i : ROWS * (i + 1), :] += torch.einsum(
+            "rl,...lh->...rh", b, x[..., ROWS * j : ROWS * (j + 1), :].float()
+        )
+    return out

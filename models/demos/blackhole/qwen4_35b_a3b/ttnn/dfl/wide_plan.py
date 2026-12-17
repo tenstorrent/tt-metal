@@ -140,7 +140,10 @@ def paged_extra(base: int, env=None) -> int:
 def moe_stream_forced_off(env=None) -> bool:
     """K-C finding: ``model_build.stream_rows`` accepts {2, 4, 8, 16, 32} live rows only (B W = 20 | 24 at W = 5 | 6 refuse at build) and rows >= 16 run the STOCK block anyway (D-253), so the wide path
     never builds the stream experts (``QWEN4_MOE_STREAM=1`` of the B = 4 server spec is ignored there, not an error)."""
-    return active(env)
+    env_ = os.environ if env is None else env
+    return (
+        active(env) and env_.get("QWEN4_MOE32") != "1"
+    )  # K-M: the row-group kernel builds the stream at B W = 32 (other widths: stream_rows refuses at build)
 
 
 # ---- row maps beyond mtp_k's k <= 3 --------------------------------------------------------------------------------------------------------------------------
@@ -151,10 +154,13 @@ def cfg_of(B: int, W: int) -> I.Cfg:
 def shift_matrices(cfg: I.Cfg) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor]:
     """``(ups, downs, keep)`` as ``mtp_k.shift_matrices`` for W groups: ``ups[j-1] @ x`` moves compact rows ``j B .. j B + B - 1`` to ``0 .. B - 1`` (rest zero), ``downs[j-1] @ x`` the reverse, ``keep`` [32, 1]
     = 1 on rows < B.  Bit-equal to ``mtp_k.shift_matrices(k, B)`` at W <= 4 (tests)."""
-    B, W, T = cfg.B, cfg.W, cfg.tile_rows
+    B, W, T = cfg.B, cfg.W, I.TILE_ROWS
+    R = (
+        cfg.padded_rows
+    )  # K-V: [32, R] ups / [R, 32] downs over the compact rows of a multi-tile round (R = 32 in every frozen geometry: the same [32, 32] matrices)
     ups, downs = [], []
     for j in range(1, W):
-        up, dn = torch.zeros(T, T), torch.zeros(T, T)
+        up, dn = torch.zeros(T, R), torch.zeros(R, T)
         for u in range(B):
             up[u, I.compact_row(cfg, u, j)] = 1
             dn[I.compact_row(cfg, u, j), u] = 1
@@ -169,7 +175,7 @@ def dead_fill_matrix(cfg: I.Cfg) -> torch.Tensor:
     """0/1 [32, 32]: identity on the live rows ``< B W``, compact row 0 on the padded rows (K-C: the MoE input of a padded row IS live row 0's, so it routes by row 0's logits and adds no expert).  Equals
     ``mtp_vk.dead_fill_matrix(k, B)`` (tests); the identity at B W = 32 ((4, 8), (8, 4): no padded row, the fill is off).
     """
-    T, n = cfg.tile_rows, cfg.rows
+    T, n = cfg.padded_rows, cfg.rows  # K-V: padded_rows = 32 in every frozen geometry
     fill = torch.zeros(T, T)
     fill[:n, :n] = torch.eye(n)
     fill[n:, I.PAD_SOURCE_ROW] = 1
@@ -179,7 +185,9 @@ def dead_fill_matrix(cfg: I.Cfg) -> torch.Tensor:
 def lane_perm_canonical(cfg: I.Cfg, pair: int) -> np.ndarray:
     """0/1 [32, 32] composite of the canonical-rows 1x4 chain (row0 = 0 on every chip: lane row ``W i + j`` of user i of the pair, NO ``16 pair`` offset; ``mtp_v2.lane_perm_matrix(canonical=True)``'s
     generalisation): ``(P @ x)[lane row] = x[compact row j B + u]``, every other row zero."""
-    P = np.zeros((cfg.tile_rows, cfg.tile_rows), dtype=np.float32)
+    P = np.zeros(
+        (I.TILE_ROWS if cfg.tiles == 1 else cfg.lanes_per_pair, cfg.padded_rows), dtype=np.float32
+    )  # K-V: a multi-tile pair has its own lane tile(s), no pair offset
     for i, u in enumerate(I.users_of_pair(cfg, pair)):
         for j in range(cfg.W):
             P[cfg.W * i + j, I.compact_row(cfg, u, j)] = 1
@@ -212,7 +220,7 @@ def stash_taps(W: int) -> int:
 
 # ---- opts / sizes ---------------------------------------------------------------------------------------------------------------------------------------------
 def check_served(B: int, W: int) -> I.Cfg:
-    """(B, W) must be a compile target of the frozen contract (``iface.SERVED``): B = 4 with W in {4, 5, 6, 8}, B = 8 with W = 4, B = 16 with W = 2; with ``QWEN4_WIDE_ROWS64=1`` also (8, W = 8), with ``QWEN4_WIDE_ROWS128=1`` (16, W = 8) (D-796)."""
+    """(B, W) must be a compile target of the frozen contract (``iface.SERVED``): B = 4 with W in {4, 5, 6, 8}, B = 8 with W = 4, B = 16 with W = 2."""
     return I.compile_cfg(B, W - 1)
 
 

@@ -15,6 +15,7 @@ non-robust branches (one device, mesh (1, 1)).
 
 from __future__ import annotations
 
+import random
 import struct
 from pathlib import Path
 
@@ -159,13 +160,80 @@ def row_placement(mesh, per_bank: int, exclude=()):
     return out
 
 
+EXCLUDE_EXTRA: list = []  # logical cores every placement keeps free (bench hook: an emulated harvested column)
+
+
+def group_placement(opt, grid, noc, per_bank: int, group: int, exclude=()):
+    """K-M: `per_bank` row-group windows per DRAM bank.  A window = `group` adjacent logical cores of ONE grid row whose NoC (virtual) x
+    are consecutive (a multicast rectangle must not span a non-worker column), sender = the end nearest the bank's optimal worker
+    (it reads DRAM), the other cores = receivers (block 1 .. group - 1 by increasing x); the sender is ALWAYS the low-x end: the NoC0 multicast
+    then runs east (+x, the NoC0 direction) over the receivers only; a sender at the high-x end would send west on NoC0 and wrap round the
+    whole row (audit D-790 finding 2).  Nearest row first (the bank's own row, then y -/+ 1, 2 ...), then the sender x nearest the bank's worker.  opt: [(x, y)] per bank; grid: (gx, gy); noc: (x, y) -> (nx, ny).
+    Returns {bank: [[(x, y)] * group, ...]}: every group sender first (block 0)."""
+    gx, gy = grid
+    used = {tuple(c) for c in exclude}
+
+    def ok(y, x0):
+        cells = [(x0 + i, y) for i in range(group)]
+        if any(c in used for c in cells):
+            return False
+        n = [noc(c) for c in cells]
+        return all(n[i + 1][0] == n[i][0] + 1 and n[i + 1][1] == n[i][1] for i in range(group - 1))
+
+    def greedy(order):
+        used.clear()
+        used.update(tuple(c) for c in exclude)
+        out = {b: [] for b in range(len(opt))}
+        for _ in range(per_bank):
+            for b in order:
+                wx, wy = opt[b]
+                best = None
+                for dy in sorted(range(-gy + 1, gy), key=lambda d: (abs(d), d)):
+                    if not 0 <= wy + dy < gy:
+                        continue
+                    for x0 in range(gx - group + 1):
+                        if ok(wy + dy, x0):
+                            d = abs(x0 - wx)  # the sender is cells[0] = x0
+                            if best is None or (d, x0) < best[:2]:
+                                best = (d, x0, wy + dy)
+                    if best:
+                        break  # the nearest row with a free window
+                if not best:
+                    return None, b
+                _, x0, y = best
+                cells = [(x0 + i, y) for i in range(group)]  # sender first (low x), receivers east of it
+                used.update(cells)
+                out[b].append(cells)
+        return out, None
+
+    # greedy in bank order; if that fragments the rows (a later bank finds no free window) retry with other bank orders (fallback)
+    order = list(range(len(opt)))
+    rnd = random.Random(0)
+    tries = [order] + [order[i:] + order[:i] for i in range(1, len(order))] + [order[::-1]]
+    out, bad = None, None
+    for k in range(400):
+        out, bad = greedy(tries[k] if k < len(tries) else rnd.sample(order, len(order)))
+        if out is not None:
+            return out
+    assert False, f"group placement: no free window of {group} cores for bank {bad} (greedy + {k + 1} bank orders)"
+
+
 class _BankStreamOp:
     """`readers` cores per DRAM bank (row_placement), each with a NOC virtual channel distinct from earlier cores on the
-    same row (as the DeepSeek DRAM-streaming matmul assigns them), coalesced into one CoreRangeSet."""
+    same row (as the DeepSeek DRAM-streaming matmul assigns them), coalesced into one CoreRangeSet.
 
-    def __init__(self, mesh, readers: int, exclude=()):
-        self.mesh, self.readers = mesh, readers
+    `group` > 1 (K-M, 32 rows): every reader is the SENDER of a row group of `group` cores (``group_placement``): it streams its
+    weights from DRAM, the other cores of the group get every chunk by multicast and compute the other row blocks.  ``assignments``
+    then lists ALL cores (sender first per group), ``blk[(x, y)]`` is the core's row block, ``rg_args[(x, y)]`` its 8 multicast
+    runtime args (``rg_mc.h``)."""
+
+    def __init__(self, mesh, readers: int, exclude=(), group: int = 1):
+        self.mesh, self.readers, self.group = mesh, readers, group
         self.banks = mesh.dram_grid_size().x
+        self.blk, self.rg_args = {}, {}
+        if group > 1:
+            self._group_assignments(mesh, readers, group, list(exclude) + EXCLUDE_EXTRA)
+            return
         placed = row_placement(mesh, readers, exclude)
         placed = [(c, b, r) for b in range(self.banks) for r, c in enumerate(placed[b])]
         vcs = []
@@ -176,9 +244,40 @@ class _BankStreamOp:
                     vc = (vc + 1) & 0x3
             vcs.append(vc)
         self.assignments = [(c, b, r, v) for (c, b, r), v in zip(placed, vcs)]
+        self._merge_cores()
+
+    def _merge_cores(self):
         self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(self.assignments[0][0], self.assignments[0][0])])
         for c, *_ in self.assignments[1:]:
             self.cores = self.cores.merge(ttnn.CoreRangeSet([ttnn.CoreRange(c, c)]))
+
+    def _group_assignments(self, mesh, readers, group, exclude):
+        opt = [(int(c.x), int(c.y)) for c in bank_workers(mesh)]
+        g = mesh.compute_with_storage_grid_size()
+
+        def noc(c):
+            w = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c))
+            return int(w.x), int(w.y)
+
+        placed = group_placement(opt, (g.x, g.y), noc, readers, group, exclude)
+        self.groups, self.assignments, vcs = [], [], {}
+        for b in range(self.banks):
+            for r, cells in enumerate(placed[b]):
+                s = cells[0]  # sender: a distinct VC among the senders of its row (as the K2a placement)
+                vc = (b + r) & 0x3
+                while any(k[1] == s[1] and v == vc for k, v in vcs.items()):
+                    vc = (vc + 1) & 0x3
+                vcs[s] = vc
+                rx = [noc(c) for c in cells[1:]]
+                rect = (min(p[0] for p in rx), min(p[1] for p in rx), max(p[0] for p in rx), max(p[1] for p in rx))
+                sx, sy = noc(s)
+                self.groups.append(dict(bank=b, r=r, cells=cells, rect=rect, sender_noc=(sx, sy)))
+                for m, c in enumerate(cells):
+                    cc = ttnn.CoreCoord(*c)
+                    self.assignments.append((cc, b, r, vcs[s]))
+                    self.blk[c] = m
+                    self.rg_args[c] = [m, group - 1, *rect, sx, sy]
+        self._merge_cores()
 
     def _cb(self, index, dtype, page, pages, tile=None):
         kwargs = dict(buffer_index=index, data_format=dtype, page_size=page)

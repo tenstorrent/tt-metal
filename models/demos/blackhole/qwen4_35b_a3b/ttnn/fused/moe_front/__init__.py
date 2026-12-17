@@ -776,3 +776,35 @@ class MoeFront:
             idx=self.idx, scores=self.scores, idx_l1=self.idx_l1, scores_l1=self.scores_l1, x_rows=self.x_rows, shared=self.shared,
             dbg=self.dbg, status=self.status,
         )  # fmt: skip
+
+
+class MoeFrontTiles:
+    """K-V (D-796, ``QWEN4_K7_ROWS``, default OFF): the front over ``tiles`` 32-row tiles of a 64 / 128-row round.  ``tiles`` ``MoeFront`` programs that SHARE the one weight upload (``weights``)
+    and the NoC layout, each with its own persistent outputs (``idx_l1`` / ``scores_l1`` / ``shared`` ... of tile t are what ``StreamExpertsTiles`` part t reads).  Every router row is independent, so
+    tile t's outputs are bit-identical to the 32-row front run on that tile.  ``__call__(xs)`` takes / returns per-tile lists.
+    """
+
+    def __init__(
+        self, mesh, weights: dict, routing_l1, tiles: int, opts: FrontOpts = FrontOpts(), layout=None, drain=None
+    ):
+        if not 2 <= tiles <= 4:
+            raise ValueError(f"MoeFrontTiles: tiles must be 2..4, got {tiles}")
+        first = MoeFront(mesh, weights, routing_l1, opts, layout, drain)
+        self.fronts = [first] + [
+            MoeFront(mesh, weights, routing_l1, opts, first.layout, drain) for _ in range(tiles - 1)
+        ]
+        self.tiles = tiles
+
+    def set_live_rows(self, rows: int) -> None:
+        """The dead-row fold per tile (``wide.tile_live_tokens``): the padded rows of the last tile route by that tile's row 0.  Not trace-safe: before the capture."""
+        from .wide import tile_count, tile_live_tokens
+
+        if tile_count(rows) != self.tiles:
+            raise ValueError(f"{rows} rows need {tile_count(rows)} tiles, built for {self.tiles}")
+        for t, f in enumerate(self.fronts):
+            f.set_live_tokens(tile_live_tokens(rows, t))
+
+    def __call__(self, xs):
+        if len(xs) != self.tiles:
+            raise ValueError(f"MoeFrontTiles: {len(xs)} input tiles, built for {self.tiles}")
+        return [f(x) for f, x in zip(self.fronts, xs)]

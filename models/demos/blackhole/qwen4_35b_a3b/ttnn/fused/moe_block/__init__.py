@@ -120,6 +120,8 @@ class BlockOpts:
     stream_drop_xrm: bool = False  # stream: the front does not write moe_compute's x rows (the stock fallback then runs the untilize op): False keeps the front IDENTICAL to the shipped one (the in-situ A/B), True = the final config
     stream_only: bool = False  # stream: the moe_compute weights are not uploaded (``FileExperts(stream_only)``): the stream copy is the only one; ``use_stream`` cannot be turned off
     stream_off_rows: int = 0  # the stream was requested for this many live rows (> STREAM_MAX_ROWS) and is OFF (D-253): the stock block runs; read by the effective-flag print only
+    stream32: bool = False  # K-M (``QWEN4_MOE32``, default OFF): stream_rows = 32 runs the row-group kernel (``cmm`` rows 32); without it rows > STREAM_MAX_ROWS is refused
+    tiles: int = 1  # K-V (D-796, QWEN4_K7_ROWS): 32-row tiles of the round; > 1 needs stream32: the front runs per tile (``MoeFrontTiles``) and the experts as ``tiles`` row-group calls on ONE weight copy (``StreamExpertsTiles``); driven by ``MoeBlock.block_tiles``
     stream_rows: int = 8  # live rows the stream ops compute, (k + 1) B in {2, 4, 8, 16}; the rows >= stream_rows of the block partial hold only the shared partial
 
 
@@ -189,7 +191,7 @@ class MoeBlock:
     ):
         """``routed_weights`` = (w0, w1, w2) ``[E, H, I]`` / ``[E, I, H]`` of THIS chip's slice for ``opts.stream``, or a ``experts_stream.cache.StreamWeights`` (default: the host weights of ``experts``)."""
         if (
-            opts.stream and opts.stream_rows > STREAM_MAX_ROWS
+            opts.stream and opts.stream_rows > STREAM_MAX_ROWS and not (opts.stream32 and opts.stream_rows == 32)
         ):  # before anything is built: the model never builds the NBLK = 2 program (D-253)
             raise ValueError(
                 f"BlockOpts.stream with {opts.stream_rows} rows: the stream path is a rows <= {STREAM_MAX_ROWS} lever only (D-253: rows 16 loses to the stock block); "
@@ -248,6 +250,19 @@ class MoeBlock:
             weights = mf.upload_weights(mesh, w.router, w.sh_gate[a:b], w.sh_up[a:b], w.sh_sg, w.sh_down[:, a:b], fo)
             self.front = mf.MoeFront(mesh, weights, experts.routing_l1, fo)
         self.use_front = self.front is not None
+        self.front_tiles = self.stream_tiles = None
+        if (
+            o.tiles > 1
+        ):  # K-V: 64 / 128-row rounds = one front + one row-group call per 32-row tile, sharing the weights (all flag-gated: tiles == 1 builds nothing extra)
+            assert (
+                o.fused_front and o.stream and o.stream32 and o.stream_rows == 32
+            ), "BlockOpts.tiles > 1 needs the fused front and the 32-row row-group stream (QWEN4_MOE32)"
+            self.front_tiles = mf.MoeFrontTiles(mesh, weights, experts.routing_l1, o.tiles, fo)
+            if routed_weights is not None:
+                rw = routed_weights if isinstance(routed_weights, tuple) else (routed_weights,)
+                self.stream_tiles = xb.StreamExpertsTiles(mesh, g, *rw, tiles=o.tiles, trim=o.r1_trim)
+            else:
+                self.stream_tiles = xb.StreamExpertsTiles.from_stock(mesh, experts, tiles=o.tiles, trim=o.r1_trim)
         self.stream = None
         if o.stream:
             assert o.fused_front, "BlockOpts.stream needs the fused front (the routing L1 shards are its outputs)"
@@ -405,6 +420,19 @@ class MoeBlock:
         if not self.opts.x_sharded:
             ttnn.deallocate(xs)
         return out
+
+    def block_tiles(self, xs):
+        """K-V (``BlockOpts.tiles`` > 1): ``xs`` = the ``tiles`` block-input tiles ``[1,1,32,H]`` -> the per-tile block partials (``StreamExpertsTiles.outs``).  Tile t is the 32-row ``_block_fused`` stream path on tile t."""
+        assert self.front_tiles is not None, "built without BlockOpts.tiles > 1"
+        fs = self.front_tiles(xs)
+        return self.stream_tiles(xs, [f["shared"] for f in fs], [f["idx_l1"] for f in fs], [f["scores_l1"] for f in fs])
+
+    def set_dead_live_rows(self, rows: int) -> bool:
+        """``set_dead_live`` of a multi-tile round (``rows`` = the live compact rows, per-tile fold in ``MoeFrontTiles.set_live_rows``)."""
+        if self.front_tiles is None:
+            return False
+        self.front_tiles.set_live_rows(rows)
+        return True
 
     def _block_fused(self, x, keep_routing: bool, red):
         """The fused front: ONE program for router + shared (+ x rows); its outputs are persistent tensors (not deallocated)."""

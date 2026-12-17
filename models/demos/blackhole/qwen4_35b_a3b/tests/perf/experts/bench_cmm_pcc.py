@@ -105,6 +105,11 @@ ap.add_argument(
     help="mutant probe (audit N5 / A8): with --route both, rewrite the routing shards with another routing between the device-routed xg and xd calls (must FAIL the dev-vs-host compare, no hang)",
 )
 ap.add_argument(
+    "--vs_k2a8",
+    action="store_true",
+    help="K-M, rows 32 + --shared: the exact gate. For each 8-row block m run the SHIPPED K2a rows-8 program (readers 2) on x rows 8m..8m+7 with the SAME ids page and the block's score columns + shared rows; the act pages and the out rows of block m must be BIT-equal to the row-group result",
+)
+ap.add_argument(
     "--max_cases",
     type=int,
     default=0,
@@ -196,11 +201,13 @@ if a.exclude_col >= 0:
     xs.row_placement = lambda m, per_bank, exclude=(): _orig_placement(
         m, per_bank, list(exclude) + [(a.exclude_col, y) for y in range(10)]
     )
+    xs.EXCLUDE_EXTRA[:] = [(a.exclude_col, y) for y in range(10)]  # the K-M row-group placement
 mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=96 << 20)
 rep = ttnn.ReplicateTensorToMesh(mesh)
 rec(ev="open", actives=a.actives, readers=a.readers)
 rc = 0
 SAVED, MISMATCH, ROUTE_MISMATCH = [], [], []
+K8 = {}
 try:
     R, H, I = a.rows, geo.hidden, geo.inter
     TL, NB = cmm._geom(R)  # short tile height, row blocks (16 rows = 2 blocks of 8)
@@ -570,6 +577,62 @@ try:
                 row.update(route_dev_equal=bool(same), A=A)
                 if not same:
                     ROUTE_MISMATCH.append(name)
+            if a.vs_k2a8:
+                assert (
+                    R == 32 and a.shared and a.stage == "both" and a.trim == 1.0
+                ), "--vs_k2a8: rows 32, --shared, both stages, trim 1"
+                if not K8:
+                    K8.update(
+                        gu=cmm.GateUpStreamCmm(mesh, H, I, geo.local_experts, rows=8, readers=2),
+                        dn=cmm.DownStreamCmm(mesh, H, I, geo.local_experts, rows=8, readers=2),
+                        x=up(torch.zeros(1, 1, 32, H), ttnn.bfloat16, ttnn.TILE_LAYOUT),
+                        sc=up(torch.zeros(geo.local_experts, 32), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
+                        sh=up(torch.zeros(1, 1, 32, H), ttnn.bfloat16, ttnn.TILE_LAYOUT),
+                        act=cmm.act_tensor(mesh, I, 8),
+                        out=cmm.block_out_tensor(mesh, H),
+                    )
+                    K8["dn"].gu = K8["gu"]
+                rg_act = act_pages[: A * NB * (I // 32)].to(torch.bfloat16).view(torch.int16)
+                rg_out = out_bits.view(torch.int16).reshape(32, H)
+                eq = []
+                for m in range(NB):
+                    xm = x.clone()
+                    xm[:8] = x[8 * m : 8 * m + 8]
+                    sm = torch.zeros_like(S32)
+                    sm[:, :8] = S32[:, 8 * m : 8 * m + 8]
+                    shm = shr.clone()
+                    shm[:8] = shr[8 * m : 8 * m + 8]
+                    for dst, src, dt, lay in (
+                        (K8["x"], xm.reshape(1, 1, 32, H), ttnn.bfloat16, ttnn.TILE_LAYOUT),
+                        (K8["sc"], sm, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
+                        (K8["sh"], shm.reshape(1, 1, 32, H), ttnn.bfloat16, ttnn.TILE_LAYOUT),
+                    ):
+                        ttnn.copy_host_to_device_tensor(
+                            ttnn.from_torch(src, dtype=dt, layout=lay, mesh_mapper=rep), dst
+                        )
+                    K8["gu"](K8["x"], ids_t, K8["sc"], w_gu, ident, K8["act"])
+                    ttnn.synchronize_device(mesh)
+                    a8 = ttnn.to_torch(K8["act"]).float().reshape(xs.MAX_ACTIVE * (I // 32), 8 * 32)
+                    a8 = a8[: A * (I // 32)].to(torch.bfloat16).view(torch.int16)
+                    ttnn.copy_host_to_device_tensor(
+                        ttnn.from_torch(
+                            (torch.randn(1, 1, 32, H, generator=gj_out) * 30).to(torch.bfloat16),
+                            dtype=ttnn.bfloat16,
+                            layout=ttnn.TILE_LAYOUT,
+                            mesh_mapper=rep,
+                        ),
+                        K8["out"],
+                    )
+                    K8["dn"](K8["act"], ids_t, w_dn, K8["out"], shared=K8["sh"])
+                    ttnn.synchronize_device(mesh)
+                    o8 = ttnn.to_torch(K8["out"]).float().to(torch.bfloat16).view(torch.int16).reshape(32, H)
+                    # row-group act pages (j * NB + m) * it + c  <->  K2a-8 pages j * it + c
+                    ra = torch.cat([rg_act[(j * NB + m) * (I // 32) : (j * NB + m + 1) * (I // 32)] for j in range(A)])
+                    eq.append((bool(torch.equal(ra, a8)), bool(torch.equal(rg_out[8 * m : 8 * m + 8], o8[:8]))))
+                row.update(vs_k2a8_act_out_equal=eq)
+                assert all(
+                    u and v for u, v in eq
+                ), f"{name}: row-group result differs from the K2a rows-8 program per block: {eq}"
             SAVED.append(bits)
             if ref is not None:
                 same = len(ref) > len(SAVED) - 1 and all(torch.equal(u, v) for u, v in zip(bits, ref[len(SAVED) - 1]))

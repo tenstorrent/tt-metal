@@ -4,7 +4,7 @@
 
 One round at ``B`` users and ``W = K + 1`` rows per user (``K`` drafts), see ``INTERFACE.md`` for the prose, DFLASH2_PLAN.md section 2 for the dataflow:
 
-  I1  row / lane layout      compact carrier row ``j * B + u`` of the 32-row tile; QSA lanes ``pair_lanes * pair + W i + j`` (16 per tile); padded rows replicate compact row 0
+  I1  row / lane layout      compact carrier row ``j * B + u`` of the 32-row tile; QSA lanes ``16 pair + W i + j``; padded rows replicate compact row 0
   I2  verdict + commit       ``adv = a + 1`` in [1, W]; conv ring roles ``A B C W1..W_W`` (W + 3 pages); PLE 9-slot ring commit rule "write row c iff adv >= c + 1"
   I3  TAPS buffer            [5, 32, 2048] bf16, tap k = the ``hc_read('attn')`` block of target layer k + 1, row order = compact verify rows
   I4  draft ring             RS = 2080 slots per (layer, lane, kv head), slot = position % RS, DLEN counter, append W rows / advance ADV, record = ring image + DLEN
@@ -45,30 +45,41 @@ SERVED = (
     (8, 3),
     (16, 1),
 )  # (B, K) pairs that get a compiled program: B = 4 any K, B = 8 only K = 3, B = 16 only K = 1 (W = 2, drafter-fed: QWEN4_DFL_DRAFTER=1)
-# D-796: multi-tile verify, DEFAULT OFF.  QWEN4_WIDE_ROWS64=1 adds the 64-row geometry (8, 7) (2 tiles); QWEN4_WIDE_ROWS128=1 also (16, 7) (4 tiles).  Flags off = the tables above, byte for byte.
-ENV_ROWS64 = "QWEN4_WIDE_ROWS64"
-ENV_ROWS128 = "QWEN4_WIDE_ROWS128"
-SERVED_ROWS64 = ((8, 7),)
-SERVED_ROWS128 = ((16, 7),)
-
-
-def max_rows(env=None) -> int:
-    """Rows the verify round may hold: 32 (one tile, today), 64 with ``QWEN4_WIDE_ROWS64=1``, 128 with ``QWEN4_WIDE_ROWS128=1``."""
-    env = os.environ if env is None else env
-    on = lambda k: str(env.get(k, "")).strip() == "1"  # noqa: E731
-    return 128 if on(ENV_ROWS128) else 64 if on(ENV_ROWS64) else TILE_ROWS
-
-
-def served(env=None) -> tuple:
-    """``SERVED`` plus the multi-tile geometries the flags enable."""
-    n = max_rows(env)
-    return SERVED + (SERVED_ROWS64 if n >= 64 else ()) + (SERVED_ROWS128 if n >= 128 else ())
-
-
 SERVED_K = tuple(
     sorted({k for _, k in SERVED})
 )  # every K some served B compiles (1 | 3 | 4 | 5 | 7): the widths QWEN4_WIDE may name
 VOCAB = 248320
+
+# ---- K-V (D-796): multi-tile rows ------------------------------------------------------------------------------------------------------
+ENV_ROWS64 = "QWEN4_WIDE_ROWS64"  # K-H flags, same levels as QWEN4_K7_ROWS = 1 / 2
+ENV_ROWS128 = "QWEN4_WIDE_ROWS128"
+ENV_K7_ROWS = "QWEN4_K7_ROWS"  # default OFF (unset / 0): B W <= 32 as frozen.  1 = up to 64 compact rows (2 tiles: (8, 7) is a compile target), 2 = up to 128 (4 tiles: (16, 7) too)
+SERVED_MULTI = {1: ((8, 7),), 2: ((8, 7), (16, 7))}  # extra (B, K) compile targets per flag level (``served_pairs``)
+
+
+def k7_rows_level(env=None) -> int:
+    """Row-cap level: 0 (off, the frozen 32-row contract), 1 (64 rows, B = 8 K = 7) or 2 (128 rows, + B = 16 K = 7).  ``QWEN4_K7_ROWS`` (0/1/2) or the K-H flags ``QWEN4_WIDE_ROWS64`` / ``QWEN4_WIDE_ROWS128`` (=1) open it; the max wins.  Read on every call (never at import)."""
+    env = os.environ if env is None else env
+    v = str(env.get(ENV_K7_ROWS, "0")).strip() or "0"
+    if v not in ("0", "1", "2"):
+        raise ValueError(f"{ENV_K7_ROWS}={v!r}: 0 (off), 1 (64 rows, B = 8 K = 7) or 2 (128 rows, + B = 16 K = 7)")
+    on = lambda k: str(env.get(k, "")).strip() == "1"  # noqa: E731
+    return max(int(v), 2 if on(ENV_ROWS128) else 1 if on(ENV_ROWS64) else 0)
+
+
+def rows_cap(env=None) -> int:
+    """Largest ``B W`` a ``Cfg`` accepts: 32 unless a rows flag raises it."""
+    return TILE_ROWS * (1, 2, 4)[k7_rows_level(env)]
+
+
+max_rows = rows_cap  # K-H name
+
+
+def served_pairs(env=None) -> tuple:
+    """``SERVED`` + the multi-tile compile targets the flag opens (``SERVED`` itself stays the frozen tuple)."""
+    return SERVED + (SERVED_MULTI.get(k7_rows_level(env), ()) if k7_rows_level(env) else ())
+
+
 PAD_SOURCE_ROW = 0  # host-built data of the padded compact rows (>= B W) replicate compact row 0; the MoE guarantee (no extra experts) is the front's fold / table / fill (moe_front/wide.py), NOT this padding; their outputs are never read
 
 
@@ -87,15 +98,19 @@ class Cfg:
             raise ValueError(f"K = {K}: draft count must be in 1..{MAX_K}")
         if not 1 <= B <= TILE_ROWS // 2:
             raise ValueError(f"B = {B}: users must be in 1..{TILE_ROWS // 2}")
-        cap = max_rows()
+        cap = rows_cap()
         if B * self.W > cap:
             raise ValueError(
-                f"B = {B}, W = {self.W}: {B * self.W} rows do not fit the {cap}-row verify limit ({TILE_ROWS} per tile)"
+                f"B = {B}, W = {self.W}: {B * self.W} rows do not fit the {cap}-row carrier"
+                + ("" if cap > TILE_ROWS else f" ({ENV_K7_ROWS}=1 / 2 opens 64 / 128 rows)")
             )
-        if self.h * self.W > self.pair_lanes:
-            raise ValueError(
-                f"B = {B}, W = {self.W}: {self.h} users per pair need {self.h * self.W} lanes > {self.pair_lanes}"
-            )
+        if self.tiles == 1:
+            if self.h * self.W > LANES_PER_PAIR:
+                raise ValueError(
+                    f"B = {B}, W = {self.W}: {self.h} users per pair need {self.h * self.W} lanes > {LANES_PER_PAIR}"
+                )
+        elif TILE_ROWS % self.W:  # a user's W rows must sit in ONE 32-lane QSA tile of its pair
+            raise ValueError(f"B = {B}, W = {self.W}: a multi-tile round needs W | {TILE_ROWS} (W = 2, 4, 8)")
 
     @property
     def W(self) -> int:
@@ -108,21 +123,34 @@ class Cfg:
 
     @property
     def tiles(self) -> int:
-        """32-row tiles of the carrier (1 today; 2 at (8, 7); 4 at (16, 7))."""
-        return -(-self.B * self.W // TILE_ROWS)
+        """32-row carrier tiles: 1 for every frozen geometry, 2 at B = 8 K = 7 (64 rows), 4 at B = 16 K = 7.  Tile t holds compact rows 32 t .. 32 t + 31 = rows ``j`` in 32 t / B ..: whole round groups (B | 32)."""
+        return -(-self.rows // TILE_ROWS)
 
     @property
-    def tile_rows(self) -> int:
+    def padded_rows(self) -> int:
         return TILE_ROWS * self.tiles
 
     @property
-    def pair_lanes(self) -> int:
-        """QSA lanes per DP pair: 16 per tile (one lane tile per pair at 64 rows)."""
-        return LANES_PER_PAIR * self.tiles
+    def tile_rows(self) -> int:  # K-H alias of padded_rows
+        return self.padded_rows
+
+    @property
+    def pair_lanes(self) -> int:  # K-H alias of lanes_per_pair
+        return self.lanes_per_pair
 
     @property
     def pad_rows(self) -> int:
-        return self.tile_rows - self.rows
+        return self.padded_rows - self.rows
+
+    @property
+    def lanes_per_pair(self) -> int:
+        """QSA lanes per DP pair: 16 (two pairs share one 32-lane tile) in a one-tile round; a multi-tile round gives every pair whole 32-lane tiles (B = 8 K = 7: h = 4 users x 8 = 32 = ONE tile per pair)."""
+        return LANES_PER_PAIR if self.tiles == 1 else TILE_ROWS * -(-self.h * self.W // TILE_ROWS)
+
+    @property
+    def lane_rows(self) -> int:
+        """Rows of the QSA lane layout (all pairs): 32 in a one-tile round, 64 at B = 8 K = 7, 128 at B = 16 K = 7."""
+        return PAIRS * self.lanes_per_pair
 
     @property
     def h(self) -> int:
@@ -131,13 +159,16 @@ class Cfg:
 
     @property
     def served(self) -> bool:
-        return (self.B, self.K) in served()
+        return (self.B, self.K) in served_pairs()
+
+
+served = served_pairs  # K-H name
 
 
 def compile_cfg(B: int, K: int) -> Cfg:
     """The geometry of a compiled wide program: ``(B, K)`` must be one of ``SERVED``."""
-    if (int(B), int(K)) not in served():
-        raise ValueError(f"(B, K) = ({B}, {K}) is not a compile target; served: {served()}")
+    if (int(B), int(K)) not in served_pairs():
+        raise ValueError(f"(B, K) = ({B}, {K}) is not a compile target; served: {served_pairs()}")
     return Cfg(B, K)
 
 
@@ -168,8 +199,8 @@ def compact_row(cfg: Cfg, u: int, j: int) -> int:
 
 def compact_user_row(cfg: Cfg, r: int):
     """Inverse of ``compact_row``: ``(u, j)``; ``None`` for a padded row."""
-    if not 0 <= r < cfg.tile_rows:
-        raise ValueError(f"row {r} outside the tile")
+    if not 0 <= r < cfg.padded_rows:
+        raise ValueError(f"row {r} outside the {cfg.padded_rows}-row carrier")
     return None if r >= cfg.rows else (r % cfg.B, r // cfg.B)
 
 
@@ -178,13 +209,13 @@ def users_of_pair(cfg: Cfg, pair: int) -> list[int]:
 
 
 def lane_row(cfg: Cfg, pair: int, i: int, j: int) -> int:
-    """Tile row of (user ``i`` of the pair, row ``j``) in the QSA lanes layout: ``pair_lanes * pair + W i + j`` (16 per tile)."""
-    return cfg.pair_lanes * pair + cfg.W * i + j
+    """Row of (user ``i`` of the pair, row ``j``) in the QSA lanes layout: ``lanes_per_pair * pair + W i + j`` (16 pair + W i + j in a one-tile round; row // 32 = the lane tile, row % 32 its row)."""
+    return cfg.lanes_per_pair * pair + cfg.W * i + j
 
 
 def lane_to_compact(cfg: Cfg) -> np.ndarray:
-    """int64 [32]: for every QSA lane tile row the compact row that feeds it, -1 for a dead lane."""
-    t = np.full(cfg.tile_rows, -1, np.int64)
+    """int64 [lane_rows] (32 in a one-tile round): for every QSA lane row the compact row that feeds it, -1 for a dead lane."""
+    t = np.full(cfg.lane_rows, -1, np.int64)
     for pair in range(PAIRS):
         for i, u in enumerate(users_of_pair(cfg, pair)):
             for j in range(cfg.W):
@@ -193,8 +224,8 @@ def lane_to_compact(cfg: Cfg) -> np.ndarray:
 
 
 def lane_perm_matrix(cfg: Cfg, pair: int) -> np.ndarray:
-    """0/1 float32 [32, 32]: ``(P @ x)[lane row] = x[compact row]`` for the users of ``pair``; every other row zero."""
-    P = np.zeros((cfg.tile_rows, cfg.tile_rows), np.float32)
+    """0/1 float32 [lane_rows, padded_rows] ([32, 32] in a one-tile round): ``(P @ x)[lane row] = x[compact row]`` for the users of ``pair``; every other row zero."""
+    P = np.zeros((cfg.lane_rows, cfg.padded_rows), np.float32)
     for i, u in enumerate(users_of_pair(cfg, pair)):
         for j in range(cfg.W):
             P[lane_row(cfg, pair, i, j), compact_row(cfg, u, j)] = 1
@@ -202,8 +233,8 @@ def lane_perm_matrix(cfg: Cfg, pair: int) -> np.ndarray:
 
 
 def lane_positions(cfg: Cfg, pos) -> list[int]:
-    """The 32 per-lane QSA positions: user u row j at ``pos[u] + j`` (the row's own position, so a row sees keys <= its position); dead lanes 0."""
-    lp = [0] * cfg.tile_rows
+    """The ``lane_rows`` per-lane QSA positions: user u row j at ``pos[u] + j`` (the row's own position, so a row sees keys <= its position); dead lanes 0."""
+    lp = [0] * cfg.lane_rows
     for pair in range(PAIRS):
         for i, u in enumerate(users_of_pair(cfg, pair)):
             for j in range(cfg.W):
@@ -212,18 +243,18 @@ def lane_positions(cfg: Cfg, pos) -> list[int]:
 
 
 def pad_compact(cfg: Cfg, rows_arr) -> np.ndarray:
-    """``[..., B W]`` or ``[..., 32]`` compact data -> ``[..., 32]`` with the padded rows replicating compact row ``PAD_SOURCE_ROW``."""
+    """``[..., B W]`` or ``[..., 32 tiles]`` compact data -> ``[..., padded_rows]`` (32 in a one-tile round) with the padded rows replicating compact row ``PAD_SOURCE_ROW``."""
     a = np.asarray(rows_arr)
-    if a.shape[-1] not in (cfg.rows, cfg.tile_rows):
-        raise ValueError(f"last dim {a.shape[-1]} is neither B W = {cfg.rows} nor {cfg.tile_rows}")
-    out = np.empty(a.shape[:-1] + (cfg.tile_rows,), a.dtype)
+    if a.shape[-1] not in (cfg.rows, cfg.padded_rows):
+        raise ValueError(f"last dim {a.shape[-1]} is neither B W = {cfg.rows} nor {cfg.padded_rows}")
+    out = np.empty(a.shape[:-1] + (cfg.padded_rows,), a.dtype)
     out[..., : cfg.rows] = a[..., : cfg.rows]
     out[..., cfg.rows :] = a[..., PAD_SOURCE_ROW : PAD_SOURCE_ROW + 1]
     return out
 
 
 def pack_ids(cfg: Cfg, x, d) -> np.ndarray:
-    """Verify input ids, uint32 [32]: row ``u`` = anchor ``x[u]``, row ``j B + u`` = draft ``d[u, j - 1]``, padding per ``pad_compact``."""
+    """Verify input ids, uint32 [padded_rows] (32 in a one-tile round; tile t = words 32 t .. 32 t + 31): row ``u`` = anchor ``x[u]``, row ``j B + u`` = draft ``d[u, j - 1]``, padding per ``pad_compact``."""
     x, d = np.asarray(x, np.int64), np.asarray(d, np.int64)
     _shape("x", x, (cfg.B,))
     _shape("d", d, (cfg.B, cfg.K))
@@ -231,9 +262,9 @@ def pack_ids(cfg: Cfg, x, d) -> np.ndarray:
 
 
 def unpack_rows(cfg: Cfg, v) -> np.ndarray:
-    """Per-row result vector [32] (compact) -> [B, W] (``out[u, j]`` = row ``j`` of user ``u``)."""
+    """Per-row result vector [padded_rows] (compact) -> [B, W] (``out[u, j]`` = row ``j`` of user ``u``)."""
     v = np.asarray(v)
-    _shape("rows", v, (cfg.tile_rows,))
+    _shape("rows", v, (cfg.padded_rows,))
     return v[: cfg.rows].reshape(cfg.W, cfg.B).T.copy()
 
 
@@ -376,10 +407,10 @@ def ple_write_slots(W: int, pos, adv) -> list[np.ndarray]:
     return [np.where(adv >= c + 1, (pos + c) % PLE_SLOTS, -1) for c in range(check_w(W))]
 
 
-def ple_onehot(slots, rows: int = TILE_ROWS) -> np.ndarray:
-    """[9, 1, rows (32), 1] float32 one-hot of ``slots[lane]`` (negative / None = no slot)."""
+def ple_onehot(slots) -> np.ndarray:
+    """[9, 1, 32, 1] float32 one-hot of ``slots[lane]`` (negative / None = no slot)."""
     s = np.array([-1 if x is None else int(x) for x in slots], dtype=np.int64)
-    m = np.zeros((PLE_SLOTS, 1, rows, 1), dtype=np.float32)
+    m = np.zeros((PLE_SLOTS, 1, TILE_ROWS, 1), dtype=np.float32)
     lanes = np.flatnonzero(s >= 0)
     m[s[lanes] % PLE_SLOTS, 0, lanes, 0] = 1
     return m
@@ -396,19 +427,24 @@ FC_IN = NUM_TAPS * HIDDEN
 TAPS_DTYPE = "bfloat16"
 
 
-def taps_shape(rows: int = TILE_ROWS) -> tuple[int, int, int]:
+def taps_shape() -> tuple[int, int, int]:
     """The persistent TAPS buffer: replicated on the 4 chips, DRAM, stable address allocated before any trace capture; row r = verify row r (compact layout), padded rows hold garbage."""
-    return (NUM_TAPS, rows, HIDDEN)
+    return (NUM_TAPS, TILE_ROWS, HIDDEN)
 
 
 def taps_bytes() -> int:
     return NUM_TAPS * TILE_ROWS * HIDDEN * 2
 
 
+def taps_shape_for(cfg: Cfg) -> tuple[int, int, int]:
+    """``taps_shape`` of a (possibly multi-tile) round: ``padded_rows`` rows (= ``taps_shape()`` in a one-tile round)."""
+    return (NUM_TAPS, cfg.padded_rows, HIDDEN)
+
+
 def taps_user_rows(cfg: Cfg, taps, u: int) -> np.ndarray:
     """[5, W, 2048] taps of user ``u`` in row order j = 0..W-1 (``taps[:, j B + u]``)."""
     taps = np.asarray(taps)
-    _shape("taps", taps, taps_shape(cfg.tile_rows))
+    _shape("taps", taps, taps_shape_for(cfg))
     return taps[:, [compact_row(cfg, u, j) for j in range(cfg.W)], :]
 
 
@@ -607,7 +643,7 @@ def check_draft_output(cfg: Cfg, draft_token_ids, num_valid) -> None:
 
 def d2h_words(cfg: Cfg) -> int:
     """One int32 buffer per round, read with one sync: ``X' [B] | D' [K B, compact] | ADV [B] | Y [32]`` = 68 words at B = 4, K = 7.  The first ``B W`` words ARE the next round's verify ids."""
-    return cfg.rows + cfg.B + cfg.tile_rows
+    return cfg.rows + cfg.B + cfg.padded_rows
 
 
 def pack_d2h(cfg: Cfg, x_next, d_next, adv, y_rows) -> np.ndarray:
@@ -615,7 +651,7 @@ def pack_d2h(cfg: Cfg, x_next, d_next, adv, y_rows) -> np.ndarray:
     _shape("x_next", x, (cfg.B,))
     _shape("d_next", d, (cfg.B, cfg.K))
     _shape("adv", adv, (cfg.B,))
-    _shape("y_rows", y, (cfg.tile_rows,))
+    _shape("y_rows", y, (cfg.padded_rows,))
     return np.concatenate([x, d.T.reshape(-1), adv, y]).astype(np.int32)
 
 
@@ -632,7 +668,7 @@ def unpack_d2h(cfg: Cfg, buf) -> dict:
 
 
 def next_ids(cfg: Cfg, buf) -> np.ndarray:
-    """The next round's verify ids (uint32 [32]) straight from the D2H buffer prefix (device-side: one copy; host-side: what ``pack_ids(x_next, d_next)`` gives)."""
+    """The next round's verify ids (uint32 [padded_rows]) straight from the D2H buffer prefix (device-side: one copy; host-side: what ``pack_ids(x_next, d_next)`` gives)."""
     b = np.asarray(buf)
     _shape("d2h", b, (d2h_words(cfg),))
     return pad_compact(cfg, b[: cfg.rows].astype(np.uint32))
@@ -650,3 +686,30 @@ def spec_plan_fields(cfg: Cfg) -> dict:
         "supports_narrow_decode": False,
         "k_by_rows": ((cfg.B, cfg.K),),
     }
+
+
+# ---- K-V: per-tile views of the multi-tile maps -------------------------------------------------------------------------------------------
+def tile_of_row(r: int) -> tuple[int, int]:
+    """Compact (or lane) row -> (tile, row in the tile)."""
+    return divmod(int(r), TILE_ROWS)
+
+
+def split_tiles(v, cfg: Cfg) -> list:
+    """A per-row vector / row-major array ``[padded_rows, ...]`` -> ``cfg.tiles`` views of 32 rows (what every 32-row op sees)."""
+    a = np.asarray(v)
+    _shape("rows", a[..., 0] if a.ndim > 1 else a, (cfg.padded_rows,))
+    return [a[TILE_ROWS * t : TILE_ROWS * (t + 1)] for t in range(cfg.tiles)]
+
+
+def lane_perm_blocks(cfg: Cfg, pair: int) -> dict:
+    """``lane_perm_matrix`` as the 32 x 32 blocks a device matmul chain runs: ``{(lane tile lt, compact tile ct): block}`` of the NON-zero blocks only; lane tile ``lt`` = ``lane row // 32``
+    (the pair's own tiles in a multi-tile round), ``(P @ x)[lt] = sum_ct block[lt, ct] @ x[ct]``.  A one-tile round has the single block (0, 0).
+    """
+    P = lane_perm_matrix(cfg, pair)
+    out = {}
+    for lt in range(P.shape[0] // TILE_ROWS):
+        for ct in range(cfg.tiles):
+            b = P[TILE_ROWS * lt : TILE_ROWS * (lt + 1), TILE_ROWS * ct : TILE_ROWS * (ct + 1)]
+            if b.any():
+                out[(lt, ct)] = b.copy()
+    return out

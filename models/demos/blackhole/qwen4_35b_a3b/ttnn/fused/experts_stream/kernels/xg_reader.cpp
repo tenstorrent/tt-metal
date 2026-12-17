@@ -15,11 +15,30 @@
 #ifdef XS_ROUTE_DEV
 #include "xs_route.h"
 #endif
+#ifdef RG_BLOCKS
+#include "rg_mc.h"  // K-M: 32 live rows = RG_BLOCKS row blocks, one core each; one reader per group streams, the rest receive by multicast
+#endif
+
+#ifndef XG_BUFS
+#define XG_BUFS \
+    3  // NBLK > 1: 4 (the compute keeps a (gate, up) column pair, 2 blocks, resident for all NBLK row blocks)
+#endif
 
 #ifndef NBLK
 #define NBLK \
     1  // K2a-2: row blocks of ROWS rows each (ROWS = 8, NBLK = 2: 16 live rows); one block = the original single short
        // tile
+#endif
+
+#ifdef RG_BLOCKS
+constexpr uint32_t kTot = RG_BLOCKS;  // total row blocks of the group's rows (the route covers ROWS * kTot rows)
+#ifdef COMPUTE_ONLY
+#error "RG_BLOCKS: no COMPUTE_ONLY"
+#endif
+#define RG_SEND(t) rg_mc::send(grp, rg_base, cb_base + ((t) - 1) * col_bytes, col_bytes)
+#else
+constexpr uint32_t kTot = NBLK;
+#define RG_SEND(t)
 #endif
 
 void kernel_main() {
@@ -48,10 +67,10 @@ void kernel_main() {
     const uint32_t idx_l1 = get_write_ptr(cb_idx);
 #ifdef XS_ROUTE_DEV  // K2a R-A1: decode the active ids on device from moe_front's idx / scores shards (xs_route.h);
                      // extra runtime args [drain_x, drain_y, local_lo, scores_addr] after the 5 above
-    xs_route::issue<ROWS * NBLK>(
+    xs_route::issue<ROWS * kTot>(
         idx_l1, get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(6), idx_addr, get_arg_val<uint32_t>(8));
     noc_async_read_barrier();
-    xs_route::decode<ROWS * NBLK, XS_E_LOCAL>(idx_l1, get_arg_val<uint32_t>(7));
+    xs_route::decode<ROWS * kTot, XS_E_LOCAL>(idx_l1, get_arg_val<uint32_t>(7));
 #else
     const auto s_idx = TensorAccessor(idx_args, idx_addr, idx_page_bytes);
     noc_async_read(s_idx.get_noc_addr(0), idx_l1, idx_page_bytes);
@@ -68,10 +87,19 @@ void kernel_main() {
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = num_sel;
     cb_push_back(cb_meta, 1);
 
-#ifndef XG_BUFS
-#define XG_BUFS \
-    3  // NBLK > 1: 4 (the compute keeps a (gate, up) column pair, 2 blocks, resident for all NBLK row blocks)
+#ifdef RG_BLOCKS
+    constexpr uint32_t rg_base = 5
+#ifdef XS_ROUTE_DEV
+                                 + 4
 #endif
+        ;
+    rg_mc::Group grp = rg_mc::make(rg_base);
+    if (!grp.sender) {  // receiver: no DRAM read, every chunk of the sender lands in the same slot of this core's cb_w
+        rg_mc::receive<XG_BUFS>(grp, cb_w, kt, num_sel * cols);
+        return;
+    }
+#endif
+
     constexpr uint32_t num_buffers = XG_BUFS;
     constexpr uint32_t extra_in_flight = 1;
 #ifdef COMPUTE_ONLY
@@ -113,6 +141,7 @@ void kernel_main() {
             }
             if (free_blocks == num_buffers - extra_in_flight) {
                 noc_async_read_barrier_with_trid(trid_to_wait);
+                RG_SEND(trid_to_wait);
                 cb_push_back(cb_w, kt);
                 trid_to_wait = trid_to_wait == num_buffers ? 1 : trid_to_wait + 1;
                 cb_reserve_back(cb_w, kt * (extra_in_flight + 1));
@@ -127,8 +156,13 @@ void kernel_main() {
     }
     for (uint32_t i = 0; i < extra_in_flight; ++i) {
         noc_async_read_barrier_with_trid(trid_to_wait);
+        RG_SEND(trid_to_wait);
         cb_push_back(cb_w, kt);
         trid_to_wait = trid_to_wait == num_buffers ? 1 : trid_to_wait + 1;
     }
+#ifdef RG_BLOCKS
+    noc_async_write_barrier();  // audit: the last multicast (acks by 3 receivers) must be complete before the kernel
+                                // ends (FW issues no barrier)
+#endif
 #endif
 }
