@@ -5,10 +5,11 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/global_semaphore.h"
 
 #include <cstdint>
 
-#include "all_gather_common.hpp"
+#include "all_gather_common_metal2.hpp"
 
 using address_t = uint32_t;
 namespace ag = ttnn::operations::ccl::all_gather_walk;
@@ -67,8 +68,7 @@ void kernel_main() {
     ///////////////////////////////////////////////////
 
     // Every other device's done credit has landed (each follows that device's data); take only this launch's.
-    ag::wait_and_consume(done_sem, num_done_credits);
-    noc.async_atomic_barrier();
+    GlobalSemaphore(done_sem).down(num_done_credits);
     // The local copy has landed in our output before the op completes.
     noc.async_write_barrier();
 }
