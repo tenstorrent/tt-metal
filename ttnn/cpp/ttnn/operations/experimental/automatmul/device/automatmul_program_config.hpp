@@ -57,6 +57,10 @@ inline constexpr uint32_t BL1_N0 = 16;
 // Y then X) or columns (NoC0: X then Y); row-major placement packs 32 readers into three rows. Not with INPLACE (the
 // shard cores). Priced per placement (cost2d l1_link_flits).
 inline constexpr uint32_t BL1_DIAG = 32;
+// L1SAT: the batched program's cores strided over the rows: core i = j gx + x at (x, (st j + x) mod gy), st =
+// gy / ceil(n / gx) for n cores, so a column's readers sit st rows apart (NoC0 brings responses down the reader's
+// column) and a row's readers spread over the columns (NoC1 along the reader's row). Not with INPLACE.
+inline constexpr uint32_t BL1_STRIDE = 64;
 
 // One program of a 2D multicast call (_mm2d.program_2d; tt-metal's MatmulMultiCoreReuseMultiCastProgramConfig program
 // reading the weight from the strip layout). A call runs its chunks as consecutive programs into one output.

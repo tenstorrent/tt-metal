@@ -105,6 +105,8 @@ Mm2dProgram build_batched_program(
     // the door of the NoC it travels on (KRN's audit reads the NoC from these descriptors)
     const bool n0 = (c.bl1 & BL1_N0) && w_l1;
     const bool diag = (c.bl1 & BL1_DIAG) && w_l1;
+    const bool strd = (c.bl1 & BL1_STRIDE) && w_l1 && !diag;
+    const uint32_t st = std::max<uint32_t>(1u, w.gy / std::max<uint32_t>(1u, (s * G + w.gx - 1) / w.gx));
     if (inplace) {
         TT_FATAL(pcn == NF && q == w.l1_bps && G == w.l1_shard_cores.size() && !w.trb,
                  "automatmul batched: the in-place weight needs pcn = N, its batches per shard and its shard cores");
@@ -124,6 +126,7 @@ Mm2dProgram build_batched_program(
         // NWT-3: on the shard cores; L1SAT BL1_DIAG: on the grid's diagonals (automatmul_program_config.hpp)
         cores.push_back(inplace ? w.l1_shard_cores[i]
                         : diag  ? Core{(i % w.gy + i / w.gy) % w.gx, i % w.gy}
+                        : strd  ? Core{i % w.gx, (st * (i / w.gx) + i % w.gx) % w.gy}
                                 : Core{i % w.gx, i / w.gx});
     }
     const CoreRangeSet all = hw::rects_crs(cores);
