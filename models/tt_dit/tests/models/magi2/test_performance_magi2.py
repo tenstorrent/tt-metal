@@ -244,11 +244,13 @@ def test_pipeline_full_size(mesh_device, low_precision, tmp_path):
 # refmax: the supported maximum of 896 x 896 "original" images (the most tokens per image): 4 fit the preview at full
 # size with every model resident, 5 do not (test_ref_image_capacity, job 288199); Magi2Config.ref_max_tokens.
 REFMAX_IMAGES = 4  # with the text encoder's prefill buffers freed after encoding (out of DRAM before: job 289076)
-FULL_MODES = {"t2v": 0, "i2v": 1, "ref2vid": 2, "ref4": 4, "refmax": REFMAX_IMAGES}
+# ref10: 10 "original" images, the samples as <Figure 1> / <Figure 2> and 8 frames of other MAGI-2 clips
+# ($MAGI2_REF_FRAMES) as <Figure 3> ... <Figure 10>
+FULL_MODES = {"t2v": 0, "i2v": 1, "ref2vid": 2, "ref4": 4, "refmax": REFMAX_IMAGES, "ref10": 10}
 FULL_CONFIGS = [
     (mode, kind, precision, refine)
     for mode, n in FULL_MODES.items()
-    for kind in (("original",) if mode in ("t2v", "refmax") else ("original", "square"))
+    for kind in (("original",) if mode in ("t2v", "refmax", "ref10") else ("original", "square"))
     for precision in ("lossless", "low_precision")
     for refine in (True, False)
 ]
@@ -352,7 +354,10 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
     results_path = os.path.join(os.environ.get("MAGI2_OUTPUT") or str(tmp_path), "results.jsonl")
     failures, clip_timings = [], {}
     if n_images:
-        prompt, images = ref2vid_inputs(1, n_images, square=mode == "refmax")  # the samples' own prompts
+        frames = os.environ.get("MAGI2_REF_FRAMES") if mode == "ref10" else None
+        assert frames or mode != "ref10", "ref10 needs MAGI2_REF_FRAMES (a directory of 8 images)"
+        # the samples' own prompts
+        prompt, images = ref2vid_inputs(1, n_images, square=mode == "refmax", frames_dir=frames)
         n_tokens = len(pipe._tokenizer()([normalize_prompt(ensure_figure_tokens(prompt))])["input_ids"][0])
         logger.info(f"prompt: {n_tokens} tokens with the hint")
     else:

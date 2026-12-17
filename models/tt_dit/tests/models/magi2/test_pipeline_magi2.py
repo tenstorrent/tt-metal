@@ -267,12 +267,14 @@ def sample_image(name: str) -> str:
     return os.path.join(code_dir(), "assets", name)
 
 
-def ref2vid_inputs(clip: int, n_images: int, square: bool = False, fits=None) -> tuple[str, dict]:
+def ref2vid_inputs(clip: int, n_images: int, square: bool = False, fits=None, frames_dir: str | None = None
+                   ) -> tuple[str, dict]:  # fmt: skip
     """(prompt, images) of a reference-image clip: clip 1 the reference repo's sample 0 (its prompt, its image as
     <Figure 1>), clip 2 its sample 1; with more images the other sample (and repeats) as <Figure 2>, ... named in the
     prompt. Both samples are 16:9: every image gives the same latent size at either ref_image_type. `square`: 896 x 896
     crops instead (PIL images; each image another crop position), the largest "original" reference image. `fits`
-    (prompt -> bool): the sample prompt's last lines dropped until the prompt fits."""
+    (prompt -> bool): the sample prompt's last lines dropped until the prompt fits. `frames_dir`: <Figure 3> on are
+    its images in name order (frames of other MAGI-2 clips: other scenes) instead of repeats of the samples."""
     names = ["sample_000", "sample_001"] if clip == 1 else ["sample_001", "sample_000"]
     lines = sample_prompt(f"{names[0]}.txt").splitlines()
     suffix = ""
@@ -283,7 +285,11 @@ def ref2vid_inputs(clip: int, n_images: int, square: bool = False, fits=None) ->
     while fits is not None and not fits(prompt) and len(lines) > 1:
         lines = lines[:-1]
         prompt = "\n".join(lines).rstrip() + suffix
-    paths = [sample_image(f"{names[i % 2]}.jpeg") for i in range(n_images)]
+    paths = [sample_image(f"{names[i % 2]}.jpeg") for i in range(min(n_images, 2) if frames_dir else n_images)]
+    if frames_dir:
+        extra = sorted(os.path.join(frames_dir, f) for f in os.listdir(frames_dir) if f.endswith((".jpeg", ".jpg")))
+        assert len(extra) >= n_images - 2, f"{frames_dir}: {len(extra)} images, {n_images - 2} needed"
+        paths += extra[: n_images - 2]
     if square:
         crops = []
         for i, path in enumerate(paths):
