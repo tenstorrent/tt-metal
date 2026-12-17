@@ -1,9 +1,17 @@
 # moe_head
 
-The MoE block's head as one program for the mesh: the x all-gather over TP straight into the shared expert's
-matmul cores, the shared expert's down + reduce-scatter, the router (logits, top-K, the joint routing rows), the
-routing exchange + the combine planner (into the exchange's plan tensors), the dispatch prep and, with a latent, the
-latent down + all-to-all.
+The MoE head runs routing and the shared expert in one mesh program. Each tensor-parallel
+(TP) rank starts with a slice of the input columns. Three tasks overlap on each chip.
+
+- **Routing.** Matrix cores compute partial logits from local input. Fabric ports deliver the
+  partials to the ranks that own the tokens. Router cores sum in a fixed FP32 order, select
+  the top experts and build the route and combine plans.
+- **Shared expert.** Ports gather the remaining input columns. Matrix cores can start gate
+  and up as groups arrive. Each rank projects its local activated columns through its share of
+  the down weights, then reduce-scatter sums the partial outputs.
+- **Dispatch input.** For a latent model such as Kimi K3.1, the matrix cores also project the
+  input and ports exchange the latent slices. GLM 5.3 uses the original input. On the last
+  live chunk of each row block the engine prepares dispatch rows for all live chunks.
 
 ## Pieces
 
@@ -12,8 +20,10 @@ latent down + all-to-all.
 | Layout planner and its sizing | `device/head_plan.*`, `device/head_sizing.*` |
 | Block-level plan (`model_checks`, the shape, `plan_moe_head`) cached in `MoEBlockResources` | `moe_head.*` |
 | Kernels | `device/kernels/` |
-| Host model + the program (per-chip args in DRAM tables) | `device/head_program.*` |
-| Device operation (cached mesh workload, address-only cache hits), host entry, weights | `device/moe_head_device_operation.*`, `moe_head.*` |
+| Mesh coordinates, core placement and gather schedules | `device/head_model.*` |
+| Per-chip kernel arguments and shared program | `device/head_{engine,gather,router}_program.cpp`, `device/head_program.cpp` |
+| Bank layout and packing | `device/head_weights.cpp` |
+| Device operation (cached mesh workload, address-only cache hits) and host entry | `device/moe_head_device_operation.*`, `moe_head.*` |
 
 ## The device operation
 
@@ -37,10 +47,18 @@ Reuse the pack on the same mesh and layer when the engine grid, tiles per core, 
 and weight dtype match. Changing only the row chunks or router iterations does not
 require another pack. Keep the tensors alive while any captured trace references them.
 
-For example, Kimi K3.1 on an eight-bank Blackhole 4×4 Ring × Ring mesh uses the
-same 11×10 grid, two tile rows per core and 14-tile K step for one, two or four
-packed requests of 2,560 tokens. Together they retain 41.85 MiB per chip per layer
-for the combined BF8 tensor. This excludes router tensors, routed experts and workspace.
+On an eight-bank Blackhole 4×4 Ring × Ring mesh, both examples use an 11×10 matrix grid
+and two tile rows per core. The table gives the combined BF8 pack per chip per layer,
+including bank padding. Each model keeps one pack across one, two and four requests of
+2,560 tokens. Router tensors, routed experts and workspace are separate.
+
+| Model | K step in tiles | BF8 tiles per bank | Resident MiB |
+|---|---:|---:|---:|
+| Kimi K3.1 | 14 | 5,042 | 41.85 |
+| GLM 5.3 | 6 | 1,208 | 10.03 |
+
+Each BF8 tile occupies 1,088 bytes. Multiply the tiles per bank by eight banks and the tile
+size to get the allocation. Changing lengths adds no weight storage when the pack is reused.
 
 Design notes:
 - the arena is an L1 tensor given to the op (`arena=`; by default one the resources keep, which holds that L1 for
@@ -153,6 +171,12 @@ grid / fabric payload and caches the answer in the resources, so a program-cache
 the lowest occupied address, less the planner's margin `kL1Margin`); `kL1Free - kL1Margin` only for host-only plans
 (no device).
 
+Each router core handles one owned tile of 32 tokens per iteration. The planner first tries
+the column shared with the ports and watcher. If those cells are full, it places the router
+cores together in the rows below the matrix grid. The TP coordinate sets each rank's
+position in the gather schedule. A line ends at the outer ranks. On an even ring with
+more than two ranks, the two directions split the opposite rank's shard.
+
 ## Kernels
 
 The kernels, all under `device/kernels/` (one program a chip; a builder a core role builds every kernel's compile-time
@@ -218,6 +242,11 @@ For multi-pass gate/up with partial sums in L1, the planner can transfer two K s
 It prefers the wider layout when both fit, their predicted costs tie, each original X step fills a
 packet, both layouts retain X for every pass, and the gather segments and router chunks cover the
 same K tiles. A single chunk on a TP line keeps the smaller step for earlier relays.
+
+A shard contains one or more K segments. The engine finishes all gate/up passes for a segment
+before moving to the next. A gather group is the set of K steps released together within a
+segment. The engine and data movement kernels derive the total step count from the same
+segment count and length.
 
 The gather uses the same row order for every shard. For each group the watcher waits for all incoming
 lanes, notifies any relaying ports and releases the first K-step owner on each engine row. Padding advances
@@ -316,5 +345,9 @@ everything after it reconfigures with the specific `*_init` / `reconfig_data_for
 
 ## Tests
 
+- `models/demos/deepseek_v3_d_p/tests/moe_block/test_moe_block_ffn_packing.py` checks packing and cache reuse.
+- In the same directory, `test_moe_block_models.py::test_moe_block_chunk_switch` compares a reused
+  adapter with a freshly packed one. The `xy4` cases cover Kimi K3.1 and GLM 5.3 on 4×4 Ring × Ring.
+  `test_moe_block_perf` times the head inside a traced MoE block.
 - `tests/ttnn/unit_tests/operations/experimental/moe_block/test_moe_head_lb.py` (a LoudBox, SP 2 x TP 4; GLM-5.3 and Kimi-K3): accuracy vs torch,
   determinism and traced device time.
