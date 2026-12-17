@@ -112,7 +112,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             kw.ocb = uint32_t(2048 * osc);
         }
         kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
-        kw.tt_only = tt_only || epi_.coff;  // NAT5: in0_column_offset: the tt in0 sender's row stride
+        kw.tt_only = tt_only;
         kw.bias = epi_.bias && !hw::is_pair(epi_.act);  // NAT: 2D fuses a bias
         kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32);
         kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
@@ -241,7 +241,8 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
             out.push_back(*p1);
         }
     }
-    if ((!th || *th == 32) && !(w_.il || epi_.tra || epi_.coff || w_.subdev)) {  // (NAT-4: not with transpose_a / a sub-device)
+    // (NAT-4: not with transpose_a / a sub-device; NAT5: in0_column_offset only on a natural-K-order weight)
+    if ((!th || *th == 32) && !(w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev)) {
         auto pr = rows(M, in_l1, out_l1);
         if (pr) {
             out.push_back(*pr);
@@ -267,7 +268,9 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     const bool fnone = std::holds_alternative<std::monostate>(force);
     // NAT: a weight read tile by tile (w.il: interleaved with ceil(N / 32) % 8 != 0, or [N, K]) has no strips: 1D / 2D.
     // NAT-4: so do transpose_a (the tt in0 sender's swapped strides) and a sub-device (no bank-anchored placement)
-    const bool tiles_only = w_.il || epi_.tra || epi_.coff || w_.subdev;  // (NAT5: in0_column_offset: 1D / 2D)
+    // (NAT5: in0_column_offset: BANDS / ROWS read the window through astream_out's Kt_in / AMM_IN_KOFF on a natural-K-order
+    // weight; a bank-major one (kt8) keeps 1D / 2D)
+    const bool tiles_only = w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev;
     if (tiles_only && (fP || (fs && *fs != "1D" && *fs != "2D"))) {
         throw std::invalid_argument(w_.il ? "this weight is read tile by tile in place (1D / 2D plans only)"
                                           : "transpose_a / in0_column_offset / a sub-device: 1D / 2D plans only");

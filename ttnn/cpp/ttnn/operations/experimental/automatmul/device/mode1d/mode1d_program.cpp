@@ -330,11 +330,11 @@ Mode1DProgram build_1d_program(
         in0_s_ct[2] = ibw * Mt;
         in0_s_ct[3] = Mt;
     }
-    // NAT5 in0_column_offset: a is [.., M, ktf tiles]: tile (m, k) is page m ktf + koff + k (the tt sender's row stride,
-    // next row block, batch stride; start tile koff)
+    // NAT5 in0_column_offset: a is [.., M, ktf tiles]: tile (m, k) is page m ktf + koff + k (every in0 sender's /
+    // reader's row stride, compile arg 1: tt_mm2d_in0_sender, mm2d_in0_sender, in0d_rd; the tt sender's next row block /
+    // batch stride; start tile koff)
     const uint32_t koff = epi.ktf ? epi.koff : 0;
-    TT_FATAL(!epi.ktf || (!cfg.in0_amm && !tra && koff + Kt <= epi.ktf),
-             "automatmul 1D: in0_column_offset needs the tt in0 sender");
+    TT_FATAL(!epi.ktf || (!tra && koff + Kt <= epi.ktf), "automatmul 1D: in0_column_offset outside the input");
     if (epi.ktf) {
         in0_s_ct[1] = epi.ktf;
         in0_s_ct[3] = Mt * epi.ktf;

@@ -413,11 +413,11 @@ Mm2dProgram build_mm2d_program(
         in0_s_ct[2] = ibw * MtF;
         in0_s_ct[3] = pcm;
     }
-    // NAT5 in0_column_offset: a is [.., M, ktf tiles]: tile (m, k) is page m ktf + koff + k (the tt sender's row stride,
-    // next row block, batch stride; the start tile below)
+    // NAT5 in0_column_offset: a is [.., M, ktf tiles]: tile (m, k) is page m ktf + koff + k (both in0 senders' row
+    // stride, compile arg 1; the tt sender's next row block / batch stride; the start tile below)
     const uint32_t ktf = epi.ktf ? epi.ktf : Kt, koff = epi.ktf ? epi.koff : 0;
-    TT_FATAL(!epi.ktf || (!c.in0_amm && !io.in_sharded && !tra && koff + Kt <= ktf),
-             "automatmul 2D: in0_column_offset needs the tt in0 sender on an interleaved input");
+    TT_FATAL(!epi.ktf || (!io.in_sharded && !tra && koff + Kt <= ktf),
+             "automatmul 2D: in0_column_offset needs an interleaved input");
     if (epi.ktf) {
         in0_s_ct[1] = ktf;
         in0_s_ct[3] = pcm * ktf;

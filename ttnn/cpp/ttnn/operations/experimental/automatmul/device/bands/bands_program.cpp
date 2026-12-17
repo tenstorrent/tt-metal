@@ -507,7 +507,10 @@ BandsProgram build_bands_program(
         a_ct.insert(a_ct.end(), itab.begin(), itab.end());
         a_ct.insert(a_ct.end(), otab.begin(), otab.end());
     } else {
-        a_ct = {cb_in0, cb_out, w.Kt, out_Nt, Da, SEM_AV0, SEM_AC, act_skip, no_out, in_dram, w.kt8, w.kr};
+        // NAT5 in0_column_offset: Kt_in (compile arg 2) is the wider activation's width, AMM_IN_KOFF the window's start
+        TT_FATAL(!epi.ktf || (w.kt8 == 0 && th == 32 && !io.in_sharded),
+                 "automatmul BANDS: in0_column_offset needs natural K order, 32-row tiles, an interleaved input");
+        a_ct = {cb_in0, cb_out, epi.ktf ? epi.ktf : w.Kt, out_Nt, Da, SEM_AV0, SEM_AC, act_skip, no_out, in_dram, w.kt8, w.kr};
         a_ct.insert(a_ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
         a_ct.insert(a_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
         a_ct.insert(a_ct.end(), {cb_part, cb_recv, SEM_AV0 + S_MAX});
@@ -531,6 +534,9 @@ BandsProgram build_bands_program(
     }
     if (epi.bias) {
         ak.defines.emplace_back("AMM_BIAS", std::to_string(cb_bias));
+    }
+    if (epi.ktf && !gather) {
+        ak.defines.emplace_back("AMM_IN_KOFF", std::to_string(epi.koff));  // NAT5
     }
     if (otb != otb_raw) {
         ak.defines.emplace_back("AMM_OUT_DSTRIDE", std::to_string(otb));

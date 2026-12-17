@@ -239,7 +239,9 @@ RowsProgram build_rows_program(
         a_rt[c] = a;
     }
     const uint32_t in_dram = io.in_l1 ? 0 : 1;
-    std::vector<uint32_t> a_ct{cb_in0, cb_out, Kt, out_Nt, Da, SEM_AV0, SEM_AC, 0, 0, in_dram, w.kt8, w.kr};
+    // NAT5 in0_column_offset: Kt_in (compile arg 2) is the wider activation's width, AMM_IN_KOFF the window's start
+    TT_FATAL(!epi.ktf || w.kt8 == 0, "automatmul ROWS: in0_column_offset needs natural K order");
+    std::vector<uint32_t> a_ct{cb_in0, cb_out, epi.ktf ? epi.ktf : Kt, out_Nt, Da, SEM_AV0, SEM_AC, 0, 0, in_dram, w.kt8, w.kr};
     a_ct.insert(a_ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
     a_ct.insert(a_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
     a_ct.insert(a_ct.end(), {cb_part, cb_recv, SEM_AV0 + S_MAX_AST});
@@ -362,6 +364,9 @@ RowsProgram build_rows_program(
             k.defines.emplace_back("AMM_OUT_PAIR", "1");
         }
         k.defines.emplace_back("ACT_RA", std::to_string(cfg.act_ra));
+        if (epi.ktf) {
+            k.defines.emplace_back("AMM_IN_KOFF", std::to_string(epi.koff));  // NAT5
+        }
         if (!io.out_l1 && !io.out_sharded && out_posted()) {  // KRN (DESIGN.md 2.41): posted output, own fence
             k.defines.emplace_back("AMM_OUT_POSTED", "1");
             if (fence_early_astream()) {  // KRN7: ROWS keeps the flush-first fence by default (DESIGN.md 2.41)

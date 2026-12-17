@@ -5,7 +5,8 @@
 ttnn.matmul / ttnn.linear on the same tensors (PCC) and against torch:
 
 * a row bias on a ROWS plan: fused (wdist distributes the bias as one more block; compute.cpp adds it after all of K);
-* in0_column_offset (ttnn.linear's wider-input read): the 1D / 2D tt in0 sender reads the K-column window in place;
+* in0_column_offset (ttnn.linear's wider-input read): the K-column window read in place (1D / 2D: the tt in0 sender's
+  row stride; BANDS / ROWS: astream_out's row stride Kt_in and AMM_IN_KOFF);
 * float32 activations in 16x32 / 8x32 tiles: read by the tiny-tile plans as they are (a Float32 in0 CB).
 
 Every case asserts that last_info()["io"] lists no conversion.
@@ -128,14 +129,17 @@ def test_nat5_rows_bias_inplace_perm(device):
 # --------------------------------------------------------------------------------------------- in0_column_offset
 @pytest.mark.parametrize("M", [32, 128, 512, 1024])
 @pytest.mark.parametrize("off, extra", [(0, 64), (96, 128), (256, 512)])
-@pytest.mark.parametrize("plan", [None, "2D", "1D"])
+@pytest.mark.parametrize("plan", [None, "2D", "1D", "BANDS"])
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_nat5_in0_column_offset(device, M, off, extra, plan, with_bias):
     """ttnn.linear's in0_column_offset read in place (1D / 2D: the tt in0 sender's row stride = a's width, start tile +
-    offset / 32): no slice; vs ttnn.linear with a 2D config (the only config tt-metal reads the window with) and torch"""
+    offset / 32; BANDS: astream_out's Kt_in = a's width, AMM_IN_KOFF): no slice; vs ttnn.linear with a 2D config (the
+    only config tt-metal reads the window with) and torch"""
     K, N = 1024, 1024
-    if plan == "1D" and M > 512:
-        pytest.skip("1D serves M <= 512")
+    if plan == "1D" and (M > 512 or M < 64):
+        pytest.skip("1D serves 64 <= M <= 512 here")
+    if plan == "BANDS" and M > 256:
+        pytest.skip("BANDS serves M <= 256")
     w_t, w = ttw(device, K, N)
     a, a_q = act(device, (1, 1, M, off + K + extra))
     kw = {}
@@ -144,7 +148,9 @@ def test_nat5_in0_column_offset(device, M, off, extra, plan, with_bias):
         kw["bias"], b_q = bias_t(device, N)
     y = amm.linear(a, w, in0_column_offset=off, plan=plan, activation="silu", compute_kernel_config=ckc(), **kw)
     li = amm.last_info(w)
-    assert li["mode"] in ("2D", "1D") and no_conv(li) == [], li
+    assert li["mode"] in ("2D", "1D", "BANDS", "ROWS") and no_conv(li) == [], li
+    if plan is not None:
+        assert li["mode"] == plan, li
     ref = torch.nn.functional.silu(a_q[..., off:off + K] @ w_t + b_q)
     got = ttnn.to_torch(y).float().reshape(ref.shape)
     assert list(y.shape) == [1, 1, M, N]
@@ -152,6 +158,19 @@ def test_nat5_in0_column_offset(device, M, off, extra, plan, with_bias):
     yt = ttnn.linear(a, w, in0_column_offset=off, program_config=cfg2d(device, M, N, K, ttnn.UnaryWithParam(
         ttnn.UnaryOpType.SILU)), compute_kernel_config=ckc(), **kw)
     assert pcc(got, ttnn.to_torch(yt).float().reshape(ref.shape)) >= 0.998
+
+
+def test_nat5_in0_column_offset_rows(device):
+    """the window on a ROWS plan (astream_out's Kt_in / AMM_IN_KOFF on every core's own rows) with a fused bias"""
+    M, K, N, off = 4096, 1024, 256, 160
+    w_t, w = ttw(device, K, N)
+    a, a_q = act(device, (1, 1, M, off + K + 96))
+    b, b_q = bias_t(device, N)
+    y = amm.linear(a, w, bias=b, in0_column_offset=off, plan="ROWS", compute_kernel_config=ckc())
+    li = amm.last_info(w)
+    assert li["mode"] == "ROWS" and no_conv(li) == [], li
+    ref = a_q[..., off:off + K] @ w_t + b_q
+    assert pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref) >= 0.998
 
 
 def test_nat5_in0_column_offset_refused(device):
