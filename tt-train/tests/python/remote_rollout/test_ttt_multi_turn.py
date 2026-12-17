@@ -400,6 +400,8 @@ def test_max_new_tokens_per_row(sampler):
     completions, logprobs = sampler.generate_and_get_log_probs(prompts, [5, 17])
     assert [len(c) for c in completions] == [5, 17]
     assert [len(lp) for lp in logprobs] == [5, 17]
+    completions, logprobs = sampler.generate_and_get_log_probs(prompts, [0, 5])
+    assert [len(c) for c in completions] == [0, 5] and [len(lp) for lp in logprobs] == [0, 5]
 
 
 @pytest.mark.timeout(0)

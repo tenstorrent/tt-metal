@@ -433,7 +433,7 @@ class TTTRolloutSampler(RolloutSampler):
 
         completions: List[List[int]] = [[] for _ in range(batch_size)]
         logprobs: Optional[List[List[float]]] = [[] for _ in range(batch_size)] if collect_logprobs else None
-        user_done = [u >= active_batch_size or finished[u] for u in range(batch_size)]
+        user_done = [u >= active_batch_size or finished[u] or limits[u] == 0 for u in range(batch_size)]
         stop_ids = self._stop_token_ids if stop_at_eos else frozenset()
 
         def _collect_step(step_tokens: List[int], step_logprobs: Optional[List[float]] = None) -> None:
