@@ -26,15 +26,8 @@ def test_the_served_geometry_is_iface_served_and_the_drafters_tile(expect_error,
         sb.check_config(8, 7)
     with expect_error(ValueError, "B = 16, QWEN4_DFL_K=1.*not a compiled verify geometry"):
         sb.check_config(16, 1)
-    # D-759 B = 8: the verify (8, 3) is compiled, the drafter's fixed 8-row block is the missing piece: 8 x 8 = 64 rows
-    assert (8, 3) in iface.SERVED and sb.lane_rows(8) == 8
-    with expect_error(ValueError, "B = 8, K = 3: the drafter builds 8 block rows per lane = 64 rows.*lane_rows"):
-        sb.check_config(8, 3)
-    # K-E ships lane_rows (D-760): the refusal lifts by itself for (8, 3), (4, K) are unchanged
-    from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft import mesh as dm
-
-    monkeypatch.setattr(dm, "build_mesh_drafter", lambda mesh, raw, cfg, embed, head, *, lane_rows=None, **kw: None)
-    assert sb.lane_rows(8) == 4 and sb.lane_rows(16) == 2 and sb.lane_rows(4) == 8
+    # K-E lane_rows (D-760) is in this tree (merged): B = 8 builds R = 4 rows per lane, 8 x 4 = 32 rows; the refusal is lifted
+    assert (8, 3) in iface.SERVED and sb.lane_rows(8) == 4 and sb.lane_rows(16) == 2 and sb.lane_rows(4) == 8
     sb.check_config(8, 3)
     for K in (3, 4, 5, 7):
         sb.check_config(4, K)
