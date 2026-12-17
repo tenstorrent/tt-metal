@@ -90,7 +90,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(LLK_PROFILER)
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
-            llk_barrier::rendezvous(false /* is_action_thread */);
+            llk_profiler::sync_threads();
         }
 #endif
     }
@@ -202,7 +202,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(LLK_PROFILER)
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
-            llk_barrier::rendezvous(false /* is_action_thread */);
+            llk_profiler::sync_threads();
         }
 #endif
     }
@@ -277,7 +277,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(LLK_PROFILER)
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
-            llk_barrier::rendezvous(true /* is_action_thread */);
+            llk_profiler::sync_threads();
         }
 #endif
     }
