@@ -496,10 +496,6 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, TestSubDeviceManagerSwitching) {
 // grid; unless they get the unused go index they answer sub-device 0's go, its done count runs ahead of the real
 // worker, and a read queued after the program sees L1 before the kernel's last write.
 TEST_F(QuasarMeshDeviceSingleCardFixture, TestSubDeviceReducedGridReadAfterProgram) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        GTEST_SKIP() << "This test can only be run under the simulator or emulator. "
-                        "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
     if (!MetalContext::instance().rtoptions().get_fast_dispatch()) {
         GTEST_SKIP() << "Only fast dispatch waits for the workers before a read";
     }
