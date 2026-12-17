@@ -71,9 +71,12 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_END_FOLD,
     MATMUL_IN1_ALT,
     MATMUL_LLK_ROW,
     MATMUL_PHASE_ELIDE,
+    MATMUL_REUSE_DIR,
+    MATMUL_ROW_END_FOLD,
     MATMUL_ROW_MOP,
     MATMUL_TINY_ROWS,
     NUM_BLOCKS,
@@ -160,6 +163,8 @@ def test_matmul(
     dest_sync=DestSync.Half,
     source="sources/matmul_test.cpp",
     llk_row=False,
+    end_fold=False,
+    reuse_dir=0,
 ):
     torch_format = format_dict[formats.output_format]
 
@@ -220,6 +225,9 @@ def test_matmul(
             THROTTLE_LEVEL(),
             *([MATMUL_ROW_MOP()] if row_mop else []),
             *([MATMUL_LLK_ROW()] if llk_row else []),
+            *([MATMUL_END_FOLD()] if end_fold else []),
+            *([MATMUL_REUSE_DIR(reuse_dir)] if reuse_dir else []),
+            *MATMUL_ROW_END_FOLD.for_block(matmul_dims.ct_dim, matmul_dims.rt_dim),
             LOOP_FACTOR(1),
             UNPACK_TRANS_FACES(Transpose.No),
             NUM_FACES(),
@@ -501,6 +509,71 @@ def test_matmul_dyn_switch_llk_row(math_fidelity, formats, dims, dest_sync):
     _dyn_switch(math_fidelity, formats, dims, dest_sync, False, llk_row=True)
 
 
+# Nightly: the tile MOP end fold (end_fold of the init: the last MVMUL of every tile runs through ADDR_MOD_3), at the high fidelities it applies to,
+# full sync. MATMUL_ROW_END_FOLD above is the row form's fold, a different one.
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi4],
+    formats=DYN_SWITCH_FORMATS,
+    dims=DYN_SWITCH_BLOCKS,
+    row_mop=[False, True],
+)
+def test_matmul_dyn_switch_end_fold(math_fidelity, formats, dims, row_mop):
+    _dyn_switch(
+        math_fidelity,
+        formats,
+        dims,
+        DestSync.Full,
+        row_mop,
+        end_fold=True,
+    )
+
+
+# The end fold at half sync, where the metal init passes it for the half_end_fold cells (the row MOP has no end fold).
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    formats=DYN_SWITCH_FORMATS,
+    dims=DYN_SWITCH_BLOCKS,
+)
+def test_matmul_dyn_switch_end_fold_half_sync(math_fidelity, formats, dims):
+    _dyn_switch(
+        math_fidelity,
+        formats,
+        dims,
+        DestSync.Half,
+        False,
+        end_fold=True,
+    )
+
+
+# The end fold with a forced reuse direction: 1 clears SrcA on the tile's last MVMUL, 2 clears SrcB, on a wide and on a tall block. Float16_b: the
+# clear is the math thread's, whatever the operand format.
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi4],
+    formats=DYN_SWITCH_FORMATS[:1],
+    dims=[DYN_SWITCH_BLOCKS[1], DYN_SWITCH_BLOCKS[2], DYN_SWITCH_BLOCKS[3]],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    reuse_dir=[1, 2],
+)
+def test_matmul_dyn_switch_end_fold_reuse_dir(
+    math_fidelity, formats, dims, dest_sync, reuse_dir
+):
+    _dyn_switch(
+        math_fidelity,
+        formats,
+        dims,
+        dest_sync,
+        False,
+        end_fold=True,
+        reuse_dir=reuse_dir,
+    )
+
+
 def _dyn_switch(
     math_fidelity,
     formats,
@@ -509,6 +582,8 @@ def _dyn_switch(
     row_mop,
     dest_acc=DestAccumulation.No,
     llk_row=False,
+    end_fold=False,
+    reuse_dir=0,
 ):
     rt_dim, kt_dim = (d // TILE_DIM for d in dims[0])
     ct_dim = dims[1][1] // TILE_DIM
@@ -523,6 +598,8 @@ def _dyn_switch(
         dest_sync=dest_sync,
         source="sources/matmul_dyn_switch_test.cpp",
         llk_row=llk_row,
+        end_fold=end_fold,
+        reuse_dir=reuse_dir,
     )
 
 
@@ -864,6 +941,74 @@ def test_math_matmul_in1_alt_forced(
     )
 
 
+# The tile MOP end fold on non-full tiles: one in0 x in1 tile pair per replay buffer length of matmul_configure_mop (4, 8 and 16 MVMULs,
+# partial faces included), on a wide block (SrcA cleared by the fold) and a tall one (SrcB cleared), two K steps, at both DEST syncs.
+END_FOLD_TILE_PAIRS = [
+    ((32, 32), (32, 32)),  # 16
+    ((32, 32), (32, 16)),  # 8
+    ((16, 32), (32, 32)),  # 8
+    ((32, 16), (16, 32)),  # 8
+    ((16, 16), (16, 32)),  # 8
+    ((16, 32), (32, 16)),  # 4
+    ((8, 32), (32, 32)),  # 4, partial faces
+    ((8, 32), (32, 16)),  # 4, partial faces
+]
+END_FOLD_COMBINATIONS = [
+    config
+    for dest_sync in DEST_SYNC_MODES
+    for ct_dim, rt_dim in ((2, 1), (1, 2))
+    for config in sweep_matmul_tile_shape_pairs(
+        input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True),
+        DEST_ACC_MODES,
+        END_FOLD_TILE_PAIRS,
+        ct_dims=(ct_dim,),
+        kt_dims=(2,),
+        dest_sync=dest_sync,
+        rt_dims=(rt_dim,),
+    )
+]
+
+
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    **flat_axes(
+        ("math_fidelity", *MATMUL_CONFIG_AXES),
+        [
+            (fidelity, *matmul_config_columns(config))
+            for config in END_FOLD_COMBINATIONS
+            for fidelity in (MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4)
+        ],
+    )
+)
+def test_math_matmul_end_fold(
+    math_fidelity,
+    formats,
+    dest_acc,
+    dest_sync,
+    stochastic_rnd,
+    dst_index,
+    input_tile_dimensions,
+    ct_dim,
+    rt_dim,
+    kt_dim,
+    unpack_transpose_faces,
+):
+    matmul_config = matmul_config_from_axes(
+        formats,
+        dest_acc,
+        dest_sync,
+        stochastic_rnd,
+        dst_index,
+        input_tile_dimensions,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        unpack_transpose_faces,
+    )
+    run_math_matmul(math_fidelity, matmul_config, 0, False, end_fold=True)
+
+
 def run_math_matmul(
     math_fidelity,
     matmul_config,
@@ -871,6 +1016,7 @@ def run_math_matmul(
     row_mop,
     tiny_rows=False,
     in1_alt_forced=False,
+    end_fold=False,
 ):
     formats = matmul_config.formats
     in0_dimensions = matmul_config.tile_dimensions.in0_dimensions
@@ -1028,6 +1174,7 @@ def run_math_matmul(
                 MATH_FIDELITY(math_fidelity),
                 THROTTLE_LEVEL(throttle),
                 MATMUL_ROW_MOP(mop_per_row),
+                *([MATMUL_END_FOLD()] if end_fold else []),
                 *(
                     [
                         MATMUL_TINY_ROWS(

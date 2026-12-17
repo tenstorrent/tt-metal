@@ -310,12 +310,20 @@
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
     },
     {
+     "original_first_line": " * phases. For high fidelity the end op (end_fold false) or the MVMUL the fold ends on (end_fold true) clears the source the tile consumes: SrcA when",
+     "copy_first_line": " * phases. For high fidelity the end op clears the reused source register (SrcA or SrcB).",
+     "original_lines": 2,
+     "copy_lines": 1,
+     "sha256": "21c03f7099469662",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
+    },
+    {
      "original_first_line": " * @tparam in1_order: 1 records the alternating body of in1 32x16 tiles (the four DEST row groups in turn, so a group is rewritten four MVMULs later",
      "copy_first_line": " * @tparam ROW_MOP: Build the per-reuse-row MOP of @ref matmul_runs_row_mop; the tile's last MVMUL is loop_op1 / the",
-     "original_lines": 3,
+     "original_lines": 8,
      "copy_lines": 2,
-     "sha256": "a81f52fd9fbefdad",
-     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
+     "sha256": "087ded1941765f8b",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
     },
     {
      "original_first_line": "template <MathFidelity math_fidelity, int in1_order = 0, bool load_only = false, bool end_fold = false, std::uint32_t reuse_dir = 0>",
@@ -326,11 +334,11 @@
      "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
-     "original_first_line": "    // main's ROW_MOP is fixed false here and its arms below are compiled out: the row MOP of this stack is built by matmul_configure_row_mop and",
+     "original_first_line": "    static_assert(!matmul_two_row<reuse_dir>() || !high_fidelity, \"the two-row scheme is LoFi\");",
      "copy_first_line": "",
-     "original_lines": 4,
+     "original_lines": 1,
      "copy_lines": 0,
-     "sha256": "f82ccfd4976f8a02",
+     "sha256": "7eb0472e1cea12c3",
      "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
     },
     {
@@ -343,11 +351,19 @@
     },
     {
      "original_first_line": "    static_assert(in1_order == 0 || in1_order == 1, \"in1_order is 0 (pair order) or 1 (alternating DEST row groups)\");",
-     "copy_first_line": "",
+     "copy_first_line": "    // The row MOP issues the tile's last MVMUL itself (loop_op1 or a last-loop instruction), so it is not replayed",
      "original_lines": 3,
-     "copy_lines": 0,
-     "sha256": "9e4255e2021f3e40",
-     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
+     "copy_lines": 4,
+     "sha256": "7e55157fcac6a74b",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
+    },
+    {
+     "original_first_line": "    const std::uint32_t replay_buf_len =",
+     "copy_first_line": "    const hal::replay::BufferRange replay_range {ckernel::math::replay_buf_offset, replay_buf_len};",
+     "original_lines": 11,
+     "copy_lines": 1,
+     "sha256": "1d9a827be64b0d49",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
     },
     {
      "original_first_line": "        [high_fidelity, reuse_a, partial_face, is_in1_32x16, in1_alt, is_in0_16x32, is_in0_32x16, is_in1_16x32, t_dim]",
@@ -366,44 +382,76 @@
      "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
     },
     {
-     "original_first_line": "                else if constexpr (matmul_two_row<reuse_dir>())",
-     "copy_first_line": "                else if (reuse_a)",
+     "original_first_line": "            if constexpr (high_fidelity)",
+     "copy_first_line": "            // With ROW_MOP the tile's last MVMUL (B3A3) is loop_op1 / a last-loop op of the MOP, not replayed",
      "original_lines": 1,
-     "copy_lines": 1,
-     "sha256": "321465acd2c45052",
-     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+     "copy_lines": 2,
+     "sha256": "cb0a6ceef0511d09",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
     },
     {
-     "original_first_line": "                    // the streamed tile is multiplied twice; _llk_math_matmul_ clears the sources",
+     "original_first_line": "                // with end_fold the MOP issues the tile's last MVMUL through ADDR_MOD_3 (see endfold above), so the replay ends one MVMUL early",
+     "copy_first_line": "                if constexpr (high_fidelity)",
+     "original_lines": 2,
+     "copy_lines": 1,
+     "sha256": "860078e93c871b1a",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
+    },
+    {
+     "original_first_line": "            }",
+     "copy_first_line": "                else if (reuse_a)",
+     "original_lines": 9,
+     "copy_lines": 1,
+     "sha256": "4da23b050400c934",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
+    },
+    {
+     "original_first_line": "                        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>(); // B3A3 or B3A2 // reset srca/srcb/dest, increment",
      "copy_first_line": "                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>(); // B3A3 or B3A2 // reset srca/srcb/dest, increment",
      "original_lines": 2,
      "copy_lines": 2,
-     "sha256": "99d592bc440d74ee",
-     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
+     "sha256": "05110be803dbd6e5",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
     },
     {
-     "original_first_line": "                    if (reuse_a)",
+     "original_first_line": "                        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB>(); // B3A3 or B2A1 // reset srca/srcb/dest, increment",
      "copy_first_line": "                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB>(); // B3A3 or B2A1 // reset srca/srcb/dest, increment",
-     "original_lines": 10,
+     "original_lines": 2,
      "copy_lines": 2,
-     "sha256": "5050852a97473958",
-     "reason": "[LLK][BH][MATMUL] Two-row Float32 LoFi blocks: the two-row scheme for LoFi Float32 blocks (reuse_dir 4 and 6): the streamed tile is multiplied into two rows of DEST, and the run clears the sources. The LLK run drops its k loop (one K step per call) and its 4th parameter is the held operand; main's row-MOP path goes. The DEST half base is branch-free on LoFi half-sync one-tile blocks."
-    },
-    {
-     "original_first_line": "    if constexpr (load_only)",
-     "copy_first_line": "    if constexpr (ROW_MOP)",
-     "original_lines": 1,
-     "copy_lines": 1,
-     "sha256": "b7fc4759fb9a96f6",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+     "sha256": "c8779e33decb6bf3",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
     },
     {
      "original_first_line": "",
+     "copy_first_line": "",
+     "original_lines": 5,
+     "copy_lines": 0,
+     "sha256": "9a80591185ecc189",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
+    },
+    {
+     "original_first_line": "    if constexpr (endfold)",
+     "copy_first_line": "    if constexpr (ROW_MOP)",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "c21c83c52623d8ce",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
+    },
+    {
+     "original_first_line": "        hal::mop::program(hal::mop::loop(1 /* outer loop */, hal::mop::loop(inner_loops, replay_op, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5>))",
      "copy_first_line": "        // Outer loop: the tiles of the reuse row. Inner loop: their fidelity phases, each ending in B3A3",
-     "original_lines": 0,
+     "original_lines": 5,
      "copy_lines": 12,
-     "sha256": "13e0d7a5961cd41e",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+     "sha256": "e5ec4d21a07b5039",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
+    },
+    {
+     "original_first_line": "",
+     "copy_first_line": "",
+     "original_lines": 0,
+     "copy_lines": 1,
+     "sha256": "55a06e8f55129891",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
     },
     {
      "original_first_line": "    }",
@@ -472,10 +520,10 @@
     {
      "original_first_line": " * @param held_a: The operand a reuse_dir 3 block holds, 0 in1 (SrcA) or 1 in0 (SrcB); read only with reuse_dir 3. It is kept for this",
      "copy_first_line": "",
-     "original_lines": 13,
+     "original_lines": 19,
      "copy_lines": 0,
-     "sha256": "b12a256024445e33",
-     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
+     "sha256": "b5709b4242aa527a",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
     },
     {
      "original_first_line": " * @note @ref _llk_math_matmul_ runs the configured matmul with matching template args.",
@@ -504,10 +552,10 @@
     {
      "original_first_line": "    LLK_ASSERT(reuse_dir != 3 || held_a <= 1, \"matmul: a reuse_dir 3 init is given the held operand as held_a (0 holds in1, 1 holds in0)\");",
      "copy_first_line": "",
-     "original_lines": 10,
+     "original_lines": 11,
      "copy_lines": 0,
-     "sha256": "aff7909954f5a4bc",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3).; the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+     "sha256": "d7d29d7c0e7313f7",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init, the non-full-tile init arm and the throttle switch (matmul_configure_mop_switch, which calls matmul_configure_mop and so writes ADDR_MOD_3 again) program it.; the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
     },
     {
      "original_first_line": "    LLK_ASSERT(",
@@ -562,8 +610,8 @@
      "copy_first_line": "        matmul_configure_mop<math_fidelity, row_mop>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);",
      "original_lines": 21,
      "copy_lines": 1,
-     "sha256": "f774abf3f7b9ffe7",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+     "sha256": "675d87846158a7be",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
     },
     {
      "original_first_line": "    matmul_record_init_reuse_a<reuse_dir>(blk_ct, blk_rt);",
@@ -579,7 +627,7 @@
      "original_lines": 18,
      "copy_lines": 0,
      "sha256": "ac2a12872a1c8558",
-     "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: with end_fold, the last phase of a HiFi tile ends on an MVMUL that clears the held source and resets the fidelity phase through ADDR_MOD_3 (the MOP's last outer loop instruction), so the MOP needs no end op slot and the replay buffer holds one MVMUL less. The tile MOP init and the non-full-tile init arm program it; the throttle switch re-runs the full init, so it does too."
     },
     {
      "original_first_line": "// The held operand of an _llk_math_matmul_ call (read only with reuse_dir 3; the other directions fold it away). A type of its own, so an integer",
@@ -822,10 +870,10 @@
     {
      "original_first_line": "    const std::uint32_t rt_dim,",
      "copy_first_line": "",
-     "original_lines": 38,
+     "original_lines": 39,
      "copy_lines": 0,
-     "sha256": "46f55d8f4b79b01f",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the init passes row_mop, tile_mop, the tiny-row bound, the row end fold, the block keys and the bias word (llk_math_matmul_bias_class: a keyed HiFi2 half-sync fp32 init of one tile row or column keeps the bias word).; the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures; the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it); the original gains llk_math_matmul_init_switch, the init of the dynamic throttle switch; the copy keeps main's init (the hunk may also hold the changes of the nodes below it); the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+     "sha256": "a4e4a38539aaca9f",
+     "reason": "[LLK][BH][MATMUL] HiFi phase end op on the last MVMUL: the init passes the fold at full sync with block keys, or with half_end_fold.; the original gains the lever template parameters with their comments (tile_mop, in1_order, auto_ttsync, reuse_dir and others, reserved and not read) and the keyed overloads of the entry points; the copy keeps main's signatures; the original gains the constexpr readers the front end uses (llk_math_matmul.h default-path row form reader, llk_math_matmul_api.h tile MOP, half end fold and row form readers, llk_unpack_AB_matmul_api.h kernel ttsync reader); the copy keeps main's code (the hunk may also hold the changes of the nodes below it); [LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the init passes row_mop, tile_mop, the tiny-row bound, the row end fold, the block keys and the bias word (llk_math_matmul_bias_class: a keyed HiFi2 half-sync fp32 init of one tile row or column keeps the bias word).; the original gains llk_math_matmul_init_switch, the init of the dynamic throttle switch; the copy keeps main's init (the hunk may also hold the changes of the nodes below it); the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
     },
     {
      "original_first_line": "    const ckernel::TensorShape in0_tensor_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);",

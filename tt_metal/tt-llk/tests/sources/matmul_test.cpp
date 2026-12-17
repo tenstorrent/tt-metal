@@ -135,6 +135,12 @@ constexpr bool matmul_rows_form = MATMUL_FORCE_FORM_CHAR == 'r' || MATMUL_FORCE_
 #else
 constexpr bool matmul_rows_form = false;
 #endif
+// the tile MOP's end fold (end_fold of the init; python MATMUL_END_FOLD)
+#ifdef MATMUL_END_FOLD
+constexpr bool matmul_end_fold_k = true;
+#else
+constexpr bool matmul_end_fold_k = false;
+#endif
 // Wormhole and Quasar take main's template arguments: the row MOP, in1 order, reuse direction and fold parameters are Blackhole's
 
 #ifdef LLK_TRISC_MATH
@@ -210,7 +216,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             !matmul_row_mop && !matmul_rows_form /* tile_mop */,
             matmul_in1_order,
             matmul_rows_form /* tiny_16_rows */,
-            false /* end_fold */,
+            matmul_end_fold_k /* end_fold */,
             0 /* reuse_dir */,
             matmul_rows_form && matmul_row_end_fold_k /* row_end_fold */>(
 #else

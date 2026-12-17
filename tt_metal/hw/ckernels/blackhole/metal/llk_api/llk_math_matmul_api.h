@@ -59,7 +59,8 @@ inline void llk_math_matmul_init_impl(
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim,
     const matmul_held_a_arg<reuse_dir> held_a = {}) {
-    // an unkeyed caller (no block keys) gets main's init exactly: tile MOP, no end fold, the bias word written; the keyed forms keep their opt-ins
+    // an unkeyed caller (no block keys) gets main's init: tile MOP, the bias word written, and the end fold only where
+    // half_end_fold holds (a HiFi2 half sync cell needs no block keys); the keyed forms keep their opt-ins
     constexpr bool bias_write = llk_math_matmul_bias_write<math_fidelity, key_ct, key_rt>();
     _llk_math_matmul_init_<
         math_fidelity,
@@ -68,7 +69,7 @@ inline void llk_math_matmul_init_impl(
         tile_mop || LLK_SIZE_MODE,
         /*in1_order=*/in1_order,
         /*tiny_16_rows=*/!(DST_SYNC_MODE == DstSync::SyncHalf && DST_ACCUM_MODE),
-        /*end_fold=*/false,
+        /*end_fold=*/(DST_SYNC_MODE == DstSync::SyncFull && key_ct != 0 && key_rt != 0) || half_end_fold,
         matmul_lib_reuse_dir<reuse_dir, LLK_SIZE_MODE>,
         row_end_fold,
         key_ct,
