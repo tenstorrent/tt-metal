@@ -2415,8 +2415,7 @@ std::vector<std::shared_ptr<MeshDevice>> MeshDevice::create_submeshes(const Mesh
 }
 MeshCommandQueue& MeshDevice::mesh_command_queue(uint8_t cq_id) const { return pimpl_->mesh_command_queue(cq_id); }
 MeshCommandQueue& MeshDevice::mesh_command_queue(std::optional<uint8_t> cq_id) const {
-    // Deprecated implicit selection; the thread-local lookup lives only here and is removed with this overload.
-    return pimpl_->mesh_command_queue(cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread());
+    return pimpl_->mesh_command_queue(cq_id.value_or(0));
 }
 void MeshDevice::enqueue_to_thread_pool(ttsl::move_only_function<void()>&& f) {
     pimpl_->enqueue_to_thread_pool(std::move(f));

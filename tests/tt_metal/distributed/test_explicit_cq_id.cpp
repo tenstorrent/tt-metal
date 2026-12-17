@@ -213,27 +213,6 @@ TEST_F(ExplicitCqTest, AddressBackedGlobalSemaphoreByCqId) {
         *mesh_device, cores, /*initial_value=*/6, BufferType::L1, address, kOutOfRangeCqId));
 }
 
-// Compatibility test for the deprecated thread-local queue selection (removed after the deprecation window).
-// Out-of-tree callers that only use Metal keep the old behavior; an explicit id always wins.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-TEST_F(ExplicitCqTest, DeprecatedThreadLocalSelectionStillHonoredWhenIdOmitted) {
-    auto mesh_device = get_mesh_device();
-    ASSERT_EQ(GetCurrentCommandQueueIdForThread(), 0);
-    EXPECT_EQ(mesh_device->mesh_command_queue().id(), 0);
-
-    PushCurrentCommandQueueIdForThread(1);
-    EXPECT_EQ(GetCurrentCommandQueueIdForThread(), 1);
-    EXPECT_EQ(mesh_device->mesh_command_queue().id(), 1);
-    EXPECT_EQ(mesh_device->mesh_command_queue(0).id(), 0);  // explicit id wins
-    EXPECT_EQ(mesh_device->mesh_command_queue(std::nullopt).id(), 1);
-    EXPECT_EQ(mesh_device->mesh_command_queue(std::optional<uint8_t>{0}).id(), 0);
-    EXPECT_EQ(PopCurrentCommandQueueIdForThread(), 1);
-
-    EXPECT_EQ(mesh_device->mesh_command_queue().id(), 0);
-}
-#pragma GCC diagnostic pop
-
 TEST_F(ExplicitCqTest, GlobalCircularBufferByCqId) {
     auto mesh_device = get_mesh_device();
     const std::vector<std::pair<CoreCoord, CoreRangeSet>> mapping = {
