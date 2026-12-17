@@ -2446,21 +2446,27 @@ void SDPAOperation::SDPARuntimeSeqLenFactory::override_runtime_arguments(
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_coordinate*/) {
-    // Programs shared under runtime_seq_len differ in the sequence lengths and
-    // the buffers only, since validation rules out masks, windows, chunks,
-    // paging, attention sinks, MLA and causal calls, whose args
+    // Programs shared under runtime_seq_len differ in the sequence lengths,
+    // the window bounds and the buffers only, since validation rules out masks,
+    // chunks, paging, attention sinks, MLA and causal calls, whose args
     // create_descriptor sets to fixed values. A hit takes the schedule from the
     // same helpers as create_descriptor and writes every core's args, buffer
-    // addresses included, over the cached ones.
+    // addresses and window count included, over the cached ones.
     const SdpaQScheduleInputs schedule_inputs = sdpa_q_schedule_inputs(operation_attributes, tensor_args);
     const SdpaQSchedule schedule = sdpa_q_schedule(schedule_inputs);
     const CoreCoord grid_size = schedule_inputs.grid_size;
     const uint32_t num_cores = schedule_inputs.num_cores;
+    // The window values as setup_windowed_cbs gives them to create_descriptor.
+    const bool is_windowed = is_windowed_mode(operation_attributes.windowed_mode);
     const SdpaCoreArgValues core_arg_values{
         .q = tensor_args.q.buffer(),
         .k = tensor_args.k.buffer(),
         .v = tensor_args.v.value_or(tensor_args.k).buffer(),
         .out = tensor_return_value.buffer(),
+        .cu_window = is_windowed ? tensor_args.cu_window_seqlens.value().buffer() : nullptr,
+        .windowed_q_offset = is_windowed ? buffer_or_null(tensor_args.windowed_q_token_offset_tensor) : nullptr,
+        .cu_window_seqlens_eles = is_windowed ? tensor_args.cu_window_seqlens.value().logical_shape()[-1] : 0u,
+        .windowed_q_token_offset = is_windowed ? operation_attributes.windowed_q_token_offset : 0u,
     };
 
     // create_descriptor pushes the kernels as reader, writer, compute.

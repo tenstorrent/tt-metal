@@ -9,8 +9,8 @@ Each case runs a sequence of (Sq, Sk) pairs against the same configuration in
 one process and compares every output with torch. A new length adds a program
 only where it changes whether a core may get more than one Q chunk, which sizes
 the Q buffer. The lengths cover whole and partial tiles and chunks, Sq != Sk,
-fewer Q chunks than cores and more, and a GQA case whose K/V chains span several
-Q heads.
+fewer Q chunks than cores and more, a GQA case whose K/V chains span several
+Q heads, and windowed attention whose window count changes with the length.
 """
 
 import os
@@ -22,6 +22,7 @@ import torch
 
 import ttnn
 from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_pcc
+from tests.ttnn.unit_tests.operations.sdpa.windowed_sdpa_test_utils import to_cu_tensor, windowed_mask
 
 PCC_MIN = 0.999
 
@@ -45,8 +46,20 @@ def _sdpa_kernel_builds() -> set[Path]:
 
 
 def _run(
-    device, *, b: int, nh: int, nkv: int, d: int, lengths: list[tuple[int, int]], q_chunk: int, k_chunk: int
+    device,
+    *,
+    b: int,
+    nh: int,
+    nkv: int,
+    d: int,
+    lengths: list[tuple[int, int]],
+    q_chunk: int,
+    k_chunk: int,
+    window: int | None = None,
 ) -> None:
+    """With `window`, the tokens attend within windows of `window` tokens, the
+    last one shorter where the length is not a multiple. Windowed lengths need
+    Sq == Sk."""
     torch.manual_seed(1234)
     program_config = ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
@@ -67,10 +80,14 @@ def _run(
     def inputs(sq: int, sk: int) -> tuple[torch.Tensor, ...]:
         return torch.randn(b, nh, sq, d), torch.randn(b, nkv, sk, d), torch.randn(b, nkv, sk, d)
 
+    def windows(sq: int) -> list[int] | None:
+        return None if window is None else [*range(0, sq, window), sq]
+
     def sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> ttnn.Tensor:
         tt_q, tt_k, tt_v = (
             ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device) for t in (q, k, v)
         )
+        cu = windows(q.shape[2])
         return ttnn.transformer.scaled_dot_product_attention(
             tt_q,
             tt_k,
@@ -79,6 +96,7 @@ def _run(
             scale=scale,
             program_config=program_config,
             compute_kernel_config=compute_kernel_config,
+            cu_window_seqlens=None if cu is None else to_cu_tensor(cu, device),
             runtime_seq_len=True,
         )
 
@@ -120,8 +138,14 @@ def _run(
 
         got = ttnn.to_torch(out)[:, :, :sq, :]
         rep = nh // nkv
+        cu = windows(sq)
         expected = torch.nn.functional.scaled_dot_product_attention(
-            q, k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1), is_causal=False, scale=scale
+            q,
+            k.repeat_interleave(rep, dim=1),
+            v.repeat_interleave(rep, dim=1),
+            attn_mask=None if cu is None else windowed_mask(sq, cu),
+            is_causal=False,
+            scale=scale,
         )
         passing, pcc = comp_pcc(expected, got, PCC_MIN)
         assert passing, f"Sq {sq}, Sk {sk}: {pcc}"
@@ -151,6 +175,20 @@ def test_sdpa_runtime_seq_len_single_head(device, lengths: list[tuple[int, int]]
 )
 def test_sdpa_runtime_seq_len_gqa(device, lengths: list[tuple[int, int]]) -> None:
     _run(device, b=2, nh=8, nkv=2, d=128, lengths=lengths, q_chunk=128, k_chunk=256)
+
+
+# The shape of the Qwen2.5-VL vision tower's windowed layers, whose head dim is
+# padded to 96. Its windows hold 64 patches, so the window count follows the
+# length.
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        [(4096, 4096), (6144, 6144), (2016, 2016), (5000, 5000)],
+    ],
+    ids=["vision"],
+)
+def test_sdpa_runtime_seq_len_windowed(device, lengths: list[tuple[int, int]]) -> None:
+    _run(device, b=1, nh=4, nkv=4, d=96, lengths=lengths, q_chunk=64, k_chunk=960, window=64)
 
 
 def test_sdpa_runtime_seq_len_rejects_causal(device, expect_error) -> None:
