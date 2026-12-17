@@ -135,10 +135,10 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
 
     const uint32_t block_size = args.block_size;
     TT_FATAL(
-        block_size == kSupportedBlockSize,
-        "SparseRingSDPA: block_size must be {} (only {} is supported for now), got {}",
+        block_size == kSupportedBlockSize || block_size == 2 * kSupportedBlockSize,
+        "SparseRingSDPA: block_size must be {} or {}, got {}",
         kSupportedBlockSize,
-        kSupportedBlockSize,
+        2 * kSupportedBlockSize,
         block_size);
     TT_FATAL(
         args.get_q_chunk_size() == block_size,
@@ -273,15 +273,19 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
         args.logical_n,
         N_global);
 
-    // MHA only: a K/V chain must stream one piece schedule on every member, and GQA / shared-K chains span query
-    // heads whose masks differ.
-    TT_FATAL(
-        NQH == NKH && NKH == NVH,
-        "SparseRingSDPA supports MHA only (NQH == NKH == NVH); GQA and shared-K heads are not supported. Got NQH: {}, "
-        "NKH: {}, NVH: {}",
-        NQH,
-        NKH,
-        NVH);
+    // MHA, or GQA without K/V chains: a K/V chain must stream one piece schedule on every member, and GQA / shared-K
+    // chains span query heads whose masks differ. One K head would take the shared-K chain.
+    TT_FATAL(NKH == NVH, "SparseRingSDPA: K and V must have the same number of heads, got {} and {}", NKH, NVH);
+    if (NQH != NKH) {
+        TT_FATAL(
+            !args.kv_chains && NKH > 1 && NQH % NKH == 0 && !tensor_args.pooled_route(),
+            "SparseRingSDPA GQA needs kv_chains=False, more than one K/V head, NQH a multiple of NKH and no pooled K / "
+            "V. Got kv_chains: {}, NQH: {}, NKH: {}, pooled: {}",
+            args.kv_chains,
+            NQH,
+            NKH,
+            tensor_args.pooled_route());
+    }
 
     const auto& mask = tensor_args.block_mask;
     TT_FATAL(
@@ -345,7 +349,7 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
         n_blocks_pad,
         mask.logical_shape());
     const uint32_t nkc_local = tt::div_up(N_local_kv, args.get_k_chunk_size());
-    TT_FATAL(nkc_local <= 64, "SparseRingSDPA: at most 64 K pieces per shard ({} given)", nkc_local);
+    TT_FATAL(nkc_local <= 256, "SparseRingSDPA: at most 256 K pieces per shard ({} given)", nkc_local);
     if (tensor_args.logical_n_tensor.has_value()) {
         const auto& t = *tensor_args.logical_n_tensor;
         TT_FATAL(
@@ -460,6 +464,7 @@ ttsl::hash::hash_t SparseRingSDPADeviceOperation::compute_program_hash(
         args.all_gather_tensor_args,
         args.block_size,
         args.q_blocks_per_pass,
+        args.kv_chains,
         tensor_args.pooled_k.has_value(),
         tensor_args.pooled_v.has_value(),
         tensor_args.block_counts.has_value(),
@@ -528,7 +533,8 @@ SparseRingSDPAResult sparse_ring_sdpa(
     const uint32_t block_size,
     const std::optional<uint32_t> q_blocks_per_pass,
     const std::optional<ttnn::Tensor>& block_counts,
-    const std::optional<ttnn::Tensor>& logical_n_tensor) {
+    const std::optional<ttnn::Tensor>& logical_n_tensor,
+    const bool kv_chains) {
     using OperationType = ttnn::prim::SparseRingSDPADeviceOperation;
     // Checked before the launch: a cache hit skips the miss-path validation.
     TT_FATAL(
@@ -592,7 +598,8 @@ SparseRingSDPAResult sparse_ring_sdpa(
         std::move(all_gather_tensor_args),
         ccl_core_grid_offset,
         block_size,
-        q_blocks_per_pass);
+        q_blocks_per_pass,
+        kv_chains);
 
     auto tensor_args = OperationType::tensor_args_t{
         .input_q = input_tensor_q,

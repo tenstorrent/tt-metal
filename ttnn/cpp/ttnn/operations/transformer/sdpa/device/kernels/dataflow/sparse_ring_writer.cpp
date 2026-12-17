@@ -85,6 +85,8 @@ void kernel_main() {
     constexpr bool balance = get_named_compile_time_arg_val("balance") == 1;
     constexpr bool balance_remote = get_named_compile_time_arg_val("balance_remote") == 1;
     const uint32_t balance_base = argidx;
+    // GQA's (K/V head, Q block, query head) unit order (see the reader); 1 for MHA.
+    constexpr uint32_t gqa_group = get_named_compile_time_arg_val("gqa_group");
 
     constexpr uint32_t cb_identity_scale_in = get_compile_time_arg_val(cb_arg_offset + 5);
     constexpr uint32_t cb_col_identity = get_compile_time_arg_val(cb_arg_offset + 8);
@@ -202,7 +204,9 @@ void kernel_main() {
                                                                    (pos % num_q_chunks * q_perm_stride) % num_q_chunks;
                 const bool exported = balance_remote && sparse_balance::is_imported(unit_table[1 + pos]);
                 n_exported += exported ? 1u : 0u;
-                const auto decoded_q = decompose_global_q_index(q_flat, num_q_chunks, NH, use_zigzag_balancing);
+                const auto decoded_q =
+                    gqa_group > 1 ? decompose_global_q_index_gqa(q_flat, num_q_chunks, NH, gqa_group)
+                                  : decompose_global_q_index(q_flat, num_q_chunks, NH, use_zigzag_balancing);
                 write_block_row_grouped_trid<output_has_no_padding>(
                     noc,
                     exported ? export_generator : out_generator,
