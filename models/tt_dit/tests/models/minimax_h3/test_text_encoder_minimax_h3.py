@@ -116,7 +116,9 @@ def test_minimax_h3_text_conditioner(
         hidden_size=cfg.hidden_size,
         intermediate_size=cfg.intermediate_size,
         hidden_act=cfg.hidden_act,
-        num_hidden_layers=cfg.num_hidden_layers,
+        # Only the layers up to the tap: the rest are never read, and on a 2x2 (TP=2) the full 64-layer stack
+        # (~32 GB per chip) does not fit a 32 GB Blackhole chip.
+        num_hidden_layers=TAP + 1,
         num_attention_heads=cfg.num_attention_heads,
         num_key_value_heads=cfg.num_key_value_heads,
         rms_norm_eps=cfg.rms_norm_eps,
@@ -129,7 +131,8 @@ def test_minimax_h3_text_conditioner(
         parallel_config=EncoderParallelConfig(tensor_parallel=ParallelFactor(factor=tp_factor, mesh_axis=tp_axis)),
         ccl_manager=CCLManager(submesh, num_links=num_links, topology=ttnn.Topology.Linear),
     )
-    enc.load_torch_state_dict(lm.state_dict())
+    unbuilt = tuple(f"layers.{i}." for i in range(TAP + 1, cfg.num_hidden_layers))
+    enc.load_torch_state_dict({k: v for k, v in lm.state_dict().items() if not k.startswith(unbuilt)})
 
     cos, sin = create_rope_tensors(1, seq_len, None, head_dim, rope_theta, mrope_section)
     tt_ids = ttnn.from_torch(ids, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=submesh)
