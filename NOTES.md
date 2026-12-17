@@ -133,3 +133,8 @@ candidate: a level step behind an off key), the fix + CPU test, ROWS note, revie
   `ttp/t2073-sound-of-the-dense-hyperflow-flash-first-land` (294cf432c9e8, ponytail pass on that head) with
   `ttp push`, then `ttp note "landed: <sha> ..."`. If origin/ltx-rt moved off 11f4a10239ba, rebuild the land commit
   on the new tip (the two code files only) and rerun the ponytail lane on the new head.
+- Compare script for job 449's clip: `tt-project/t2073/cmp-default1.sh` (ends "DEFAULT1 equal" exit 0, "differs"
+  exit 1, 2 = no clip yet). Tried on job 445's control: equal on wav, mp4, audio array, frames.
+- Hand-off of run 8445: `waiting` on job 449 (`tt-device-mcp status -j 449`). If the job ended with exit 7 or was
+  preempted (no `complete-default1`), send the same spec again through `blx04-submit.sh` (reason and due lines are
+  in the spec; `FASTH3_BLX04_REASON`, `FASTH3_BLX04_DUE`, `FASTH3_BLX04_TASK=2073` on the call).
