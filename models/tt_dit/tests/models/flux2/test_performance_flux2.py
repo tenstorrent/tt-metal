@@ -15,7 +15,7 @@ from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 from models.tt_dit.pipelines.events import profiler_event_callback
 
 from ....pipelines.flux2.pipeline_flux2 import Flux2Pipeline
-from .device_params import line_params_8k_flux2_perf, line_params_flux2_perf, ring_params_8k_flux2_perf
+from .device_params import FLUX2_2X2, FLUX2_2X4, FLUX2_4X8_LINE_8K, FLUX2_4X8_RING_8K
 
 NUM_INFERENCE_STEPS = 50
 NUM_PERF_RUNS = 3
@@ -65,12 +65,12 @@ _STEP_TO_METRIC = {
     "mesh_device, sp_axis, tp_axis, encoder_tp_axis, vae_tp_axis, topology, num_links, is_fsdp, dynamic_load, device_params",
     [
         # Without dynamic_load the encoder OOMs during weight conversion on 4 chips.
-        [(2, 2), 0, 1, 1, 1, ttnn.Topology.Linear, 2, True, True, line_params_flux2_perf],
-        [(2, 4), 0, 1, 1, 1, ttnn.Topology.Linear, 2, False, False, line_params_flux2_perf],
-        [(4, 8), 0, 1, 1, 0, ttnn.Topology.Linear, 2, False, False, line_params_8k_flux2_perf],
-        [(4, 8), 0, 1, 1, 0, ttnn.Topology.Ring, 2, False, False, ring_params_8k_flux2_perf],
-        [(4, 8), 1, 0, 1, 0, ttnn.Topology.Ring, 2, False, False, ring_params_8k_flux2_perf],
-        [(4, 8), 0, 1, 1, 0, ttnn.Topology.Ring, 2, True, False, ring_params_8k_flux2_perf],
+        [(2, 2), 0, 1, 1, 1, ttnn.Topology.Linear, 2, True, True, FLUX2_2X2],
+        [(2, 4), 0, 1, 1, 1, ttnn.Topology.Linear, 2, False, False, FLUX2_2X4],
+        [(4, 8), 0, 1, 1, 0, ttnn.Topology.Linear, 2, False, False, FLUX2_4X8_LINE_8K],
+        [(4, 8), 0, 1, 1, 0, ttnn.Topology.Ring, 2, False, False, FLUX2_4X8_RING_8K],
+        [(4, 8), 1, 0, 1, 0, ttnn.Topology.Ring, 2, False, False, FLUX2_4X8_RING_8K],
+        [(4, 8), 0, 1, 1, 0, ttnn.Topology.Ring, 2, True, False, FLUX2_4X8_RING_8K],
     ],
     ids=[
         "bh_qb",

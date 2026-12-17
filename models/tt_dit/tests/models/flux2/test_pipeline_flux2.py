@@ -16,31 +16,26 @@ from models.common.utility_functions import is_blackhole
 
 from ....pipelines.flux2.pipeline_flux2 import Flux2Pipeline
 from ....utils.test import skip_if_unsupported_num_links
-from .device_params import line_params_flux2, line_params_flux2_klein
+from .device_params import FLUX2_1X8, FLUX2_2X2, FLUX2_2X2_SIZES, FLUX2_2X4_SIZES, FLUX2_4X8, FLUX2_4X8_SIZES
 
 
 @pytest.mark.parametrize(
     "no_prompt",
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), False)],
 )
-@pytest.mark.parametrize(
-    "device_params",
-    [line_params_flux2],
-    indirect=True,
-)
 @pytest.mark.parametrize(("width", "height"), [(1024, 1024)])
 @pytest.mark.parametrize(
     "variant, num_inference_steps, mesh_device, sp_axis, tp_axis, encoder_tp_axis, vae_tp_axis, topology, "
-    "num_links, is_fsdp, dynamic_load, traced",
+    "num_links, is_fsdp, dynamic_load, traced, device_params",
     [
         # is_fsdp and dynamic_load are both mandatory for 2x2 -- the 32B transformer, the 24B encoder and the VAE
         # cannot be co-resident on 4 chips.
-        ["dev", 12, (2, 2), 0, 1, 1, 1, ttnn.Topology.Linear, 2, True, True, False],
-        ["dev", 12, (1, 8), 0, 1, 1, 1, ttnn.Topology.Linear, 1, False, True, False],
-        ["dev", 12, (4, 8), 0, 1, 1, 0, ttnn.Topology.Linear, 4, True, False, True],
-        ["dev", 12, (4, 8), 0, 1, 1, 0, ttnn.Topology.Linear, 2, False, False, True],
-        ["klein-4B", 4, (2, 2), 0, 1, 1, 1, ttnn.Topology.Linear, 2, False, False, True],
-        ["klein-4B", 4, (4, 8), 0, 1, 1, 0, ttnn.Topology.Linear, 2, False, False, True],
+        ["dev", 12, (2, 2), 0, 1, 1, 1, ttnn.Topology.Linear, 2, True, True, False, FLUX2_2X2],
+        ["dev", 12, (1, 8), 0, 1, 1, 1, ttnn.Topology.Linear, 1, False, True, False, FLUX2_1X8],
+        ["dev", 12, (4, 8), 0, 1, 1, 0, ttnn.Topology.Linear, 4, True, False, True, FLUX2_4X8],
+        ["dev", 12, (4, 8), 0, 1, 1, 0, ttnn.Topology.Linear, 2, False, False, True, FLUX2_4X8],
+        ["klein-4B", 4, (2, 2), 0, 1, 1, 1, ttnn.Topology.Linear, 2, False, False, True, FLUX2_2X2],
+        ["klein-4B", 4, (4, 8), 0, 1, 1, 0, ttnn.Topology.Linear, 2, False, False, True, FLUX2_4X8],
     ],
     ids=[
         "dev-2x2sp0tp1vaetp1nl2_linear_is_fsdp1",
@@ -50,7 +45,7 @@ from .device_params import line_params_flux2, line_params_flux2_klein
         "klein-4B-2x2sp0tp1vaetp1nl2_linear_is_fsdp0",
         "klein-4B-4x8sp0tp1vaetp0nl2_linear_is_fsdp0",
     ],
-    indirect=["mesh_device"],
+    indirect=["mesh_device", "device_params"],
 )
 def test_pipeline(
     *,
@@ -141,9 +136,9 @@ def test_pipeline(
 @pytest.mark.parametrize(
     "mesh_device, device_params",
     [
-        [(2, 4), line_params_flux2_klein],
-        [(2, 2), line_params_flux2_klein],
-        [(4, 8), line_params_flux2_klein],
+        [(2, 4), FLUX2_2X4_SIZES],
+        [(2, 2), FLUX2_2X2_SIZES],
+        [(4, 8), FLUX2_4X8_SIZES],
     ],
     ids=["2x4", "2x2", "4x8"],
     indirect=["mesh_device", "device_params"],

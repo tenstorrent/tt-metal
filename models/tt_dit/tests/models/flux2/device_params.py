@@ -2,20 +2,17 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared ``device_params`` dicts for the Flux2 test suite.
+"""Shared ``device_params`` for the Flux2 tests.
 
-Every Flux2 test parametrizes the repo-global ``device_params`` fixture (indirect) with one of
-these. They build on the fabric/topology base dicts in ``models/tt_dit/utils/test.py`` and layer on
-the three knobs Flux2 needs: an L1_SMALL region for the VAE conv2d, a trace region for the
-transformer denoising loop, and ``require_exact_physical_num_devices`` so one CI command self-selects
-the right mesh per SKU. Centralizing them here keeps the L1_SMALL value and the req-exact overlay
-defined once instead of copy-pasted across the five test modules.
+The pipeline and performance tests open the mesh with the ``FLUX2_*`` dicts: the pipeline's own device params plus
+``REQ_EXACT``. The component tests parametrize the repo-global ``device_params`` fixture (indirect) with one of the
+dicts here, built on the fabric/topology base dicts in ``models/tt_dit/utils/test.py`` plus the knobs Flux2 needs: an
+L1_SMALL region for the VAE conv2d and a trace region for the transformer denoising loop.
 """
 
-from ....utils.test import line_params_8k, line_params_req_exact_devices, ring_params_8k
+from ....pipelines.flux2.pipeline_flux2 import Flux2Pipeline
+from ....utils.test import REQ_EXACT, line_params_8k, line_params_req_exact_devices, ring_params_8k
 
-# Applied to a row so it self-skips unless the mesh it asks for is exactly what the machine has.
-REQ_EXACT = {"require_exact_physical_num_devices": True}
 # The Flux2 VAE uses conv2d, which needs L1_SMALL buffers on every mesh.
 L1_SMALL_SIZE = 65536
 # The transformer traces the denoising loop.
@@ -24,22 +21,11 @@ TRACE_REGION_SIZE = 31_000_000
 # Base fabric/topology params + L1_SMALL for the VAE conv2d. line_params_flux2 already carries
 # require_exact (via line_params_req_exact_devices).
 line_params_flux2 = {**line_params_req_exact_devices, "l1_small_size": L1_SMALL_SIZE}
-line_params_8k_flux2 = {**line_params_8k, "l1_small_size": L1_SMALL_SIZE}
 ring_params_8k_flux2 = {**ring_params_8k, "l1_small_size": L1_SMALL_SIZE}
 ring_params_8k_flux2_req_exact = {**ring_params_8k_flux2, **REQ_EXACT}
 
 # Transformer: base + trace region.
 line_params_flux2_transformer = {**line_params_flux2, "trace_region_size": TRACE_REGION_SIZE}
-
-# Klein with its default resolutions, with and without a reference image: one denoising trace per
-# size and reference, plus the VAE traces. They take 42.2 MB on BH 2x2.
-KLEIN_TRACE_REGION_SIZE = 50_000_000
-line_params_flux2_klein = {**line_params_flux2, "trace_region_size": KLEIN_TRACE_REGION_SIZE}
-
-# Performance: base + req-exact so each row self-selects its mesh.
-line_params_flux2_perf = {**line_params_flux2, **REQ_EXACT}
-line_params_8k_flux2_perf = {**line_params_8k_flux2, **REQ_EXACT}
-ring_params_8k_flux2_perf = {**ring_params_8k_flux2, **REQ_EXACT}
 
 # VAE single-device row: L1_SMALL only, no fabric and no require_exact.
 # Don't set require_exact so it runs on every machine rather than only on a literal one-chip host, which doesn't exist.
@@ -57,3 +43,14 @@ single_device_params_flux2 = {"l1_small_size": L1_SMALL_SIZE}
 # Prompt encoder: fabric + req-exact, no L1_SMALL (it has no conv2d). Same shape as
 # line_params_req_exact_devices; aliased here so all Flux2 device params have one home.
 prompt_encoder_params_flux2 = line_params_req_exact_devices
+
+FLUX2_1X8 = {**Flux2Pipeline.get_device_params((1, 8)), **REQ_EXACT}
+FLUX2_2X2 = {**Flux2Pipeline.get_device_params((2, 2)), **REQ_EXACT}
+FLUX2_2X4 = {**Flux2Pipeline.get_device_params((2, 4)), **REQ_EXACT}
+FLUX2_4X8 = {**Flux2Pipeline.get_device_params((4, 8)), **REQ_EXACT}
+FLUX2_4X8_LINE_8K = {**FLUX2_4X8, **line_params_8k}  # the Galaxy performance rows send 8 KB packets
+FLUX2_4X8_RING_8K = {**FLUX2_4X8, **ring_params_8k}
+# test_pipeline_sizes_and_editing traces every default size, with and without a reference image.
+FLUX2_2X2_SIZES = {**Flux2Pipeline.get_device_params((2, 2), trace_every_size=True), **REQ_EXACT}
+FLUX2_2X4_SIZES = {**Flux2Pipeline.get_device_params((2, 4), trace_every_size=True), **REQ_EXACT}
+FLUX2_4X8_SIZES = {**Flux2Pipeline.get_device_params((4, 8), trace_every_size=True), **REQ_EXACT}

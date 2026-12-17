@@ -63,7 +63,7 @@ depend on it, so they are captured again on the next traced call.
 
 The device's `trace_region_size` must hold all traces at once: for Klein's default resolutions, four
 denoising traces and the VAE traces. They take 42.2 MB on a BH QuietBox 2 and fit in 31 MB on a T3K.
-The Klein tests reserve 50 MB (`line_params_flux2_klein`), which is enough on a BH Galaxy.
+`Flux2Pipeline.get_device_params(mesh_shape, trace_every_size=True)` reserves 50 MB, which is enough on a BH Galaxy.
 
 ## Tests
 

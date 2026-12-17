@@ -28,6 +28,7 @@ from ...parallel.manager import CCLManager
 from ...utils import cache
 from ...utils.padding import PaddingConfig
 from ...utils.tensor import fast_device_to_host, float_to_uint8, from_torch, to_torch
+from ...utils.test import line_params, ring_params
 from ...utils.tracing import StateTensor, Tracer
 from ..pipeline_api import PipelineAPIMixin
 from .prompt_encoder import PromptEncoder
@@ -97,6 +98,12 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
     },
 }
 
+# The VAE's conv2d needs L1_SMALL buffers.
+_L1_SMALL_SIZE = 65536
+# Klein with its default resolutions, with and without a reference image: one denoising trace per size and reference,
+# plus the VAE traces. They take 42.2 MB on BH 2x2.
+_EVERY_SIZE_TRACE_REGION_SIZE = 50_000_000
+
 
 class Flux2TransformerState:
     def __init__(self) -> None:
@@ -126,6 +133,20 @@ class _DenoiseState:
 
 
 class Flux2Pipeline(PipelineAPIMixin):
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], *, trace_every_size: bool = False, **variant) -> dict:
+        """The fabric of the mesh's preset on either architecture, and L1_SMALL for the VAE; with
+        ``trace_every_size``, a trace region for every default size with and without a reference image."""
+        preset = _PRESETS_BH.get(tuple(mesh_shape)) or _PRESETS_WH.get(tuple(mesh_shape))
+        if preset is None:
+            msg = f"there is no FLUX.2 preset for mesh shape {mesh_shape}"
+            raise ValueError(msg)
+        fabric = ring_params if preset["topology"] == ttnn.Topology.Ring else line_params
+        params = {**fabric, "l1_small_size": _L1_SMALL_SIZE}
+        if trace_every_size:
+            params["trace_region_size"] = _EVERY_SIZE_TRACE_REGION_SIZE
+        return params
+
     def __init__(
         self,
         *,
