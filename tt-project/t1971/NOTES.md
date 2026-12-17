@@ -1017,3 +1017,23 @@ Order o1080 (12:52 PST, user msg 6773) changed nothing in this task.
   4. Chain still running: hand off `waiting` on the same probe. 5. All done: the table a cell and the chat message;
   remove nothing on the box but the exports the chain already moved (the job folder stays until the task ends:
   ledger 11220 has its undo).
+
+## Seeds 45-50 on the two seed-43 lines: the pass/miss lines (written 16:22 PST 12-16, before the job exists; never rewritten, message id 1701)
+
+Updates 16:03 and 16:08 PST (review task 2017; the owner's agent, message id 6880: 'Keep the seed 45-50 reads for the
+two seed-43 lines; if either line still misses there, take that cell off by default.'). Rule of message id 6722: 'a
+flicker miss nearly twice the bar is not a letter miss.' The bars stay the ones the seed 42-44 read used (the off
+arm's sample SD over seeds 42-44): 0.004 for fl10p4's still-quarter flicker (0.00384), 0.034 for st6's hair share at
+frame 120 (0.03386). Arms: key unset (on, as the tree's table has it) against MINIMAX_H3_LCM_DEVICE_STEP=0, same
+noise, both arms in one job on one box (yyz2-c21u08, tree-4f60c90b109a). Same form as fl6's group line (11:10 PST).
+
+- fl10p4 flicker 45-50 (ErosMax picker 4 + 3 LCM, first + last, 10 s; pic1971.py 'flick1923 still quarter', higher is
+  worse): "over the six seeds 45-50, on minus off: mean within +0.004, at most 1 of the 6 seeds over +0.004 (with seed
+  43 that is the group's 2 of 9), and no seed over +0.008 (twice the bar)." All three hold: the line passes. Any one
+  fails: the line misses; I post the per-seed table with playable pairs (off left, on right) and change no table entry.
+- st6 hair 45-50 (ErosMax 8 + 3 LCM, start picture, 6 s; pic1971.py 'hair share f120', lower is worse): "over the six
+  seeds 45-50, on minus off: mean not under -0.034, at most 1 of the 6 seeds under -0.034 (with seed 43 that is the
+  group's 2 of 9), and no seed under -0.068 (twice the bar)." All three hold: the line passes. Any one fails: the line
+  misses; per-seed table with playable pairs (off left, on right), no table entry changed by me.
+- A seed whose clip is missing or whose arms did not start from the same noise is rendered again, not dropped.
+- Point (3) of the 16:03 update (background against dense at full resolution) is dropped by the 16:08 update: no job.
