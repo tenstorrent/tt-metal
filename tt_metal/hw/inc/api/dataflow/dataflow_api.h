@@ -12,6 +12,7 @@
 
 #include <stdint.h>
 
+#include "internal/dataflow/bank_address.h"
 #include "internal/dataflow/dataflow_api_addrgen.h"
 #include "internal/dataflow/dataflow_api_raw.h"
 #include "core_config.h"
@@ -591,19 +592,19 @@ FORCE_INLINE void noc_async_read_one_packet_set_state(
  *
  * Return value: None
  *
- * | Argument                          | Description                                        | Data type | Valid range         | required |
- * |-----------------------------------|----------------------------------------------------|-----------|-------------------- |----------|
- * | src_local_l1_addr                 | Address in local L1 memory on source core          | uint32_t  | 0..1MB              | True     |
- * | dst_local_l1_addr                 | Address in local L1 memory on destination core     | uint32_t  | 0..L1 size          | True     |
- * | vc                                | Which VC to use for the transaction                | uint32_t  | 0-3 (Unicast VCs)   | False    |
- * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1   | False    |
- * | inc_num_issued (template argument)| Whether issued read counter should be incremented  | bool      | true or false       | False    |
- * | use_vc (template argument)        | Enable custom VC usage                             | bool      | True or False       | False    |
+ * | Argument                           | Description                                       | Data type      | Valid range       | required |
+ * |------------------------------------|---------------------------------------------------|----------------|-------------------|----------|
+ * | src_local_l1_addr                  | Address in the source L1 or DRAM bank             | bank_address_t | 0..bank size      | True     |
+ * | dst_local_l1_addr                  | Address in local L1 memory on destination core    | uint32_t       | 0..L1 size        | True     |
+ * | vc                                 | Which VC to use for the transaction               | uint32_t       | 0-3 (Unicast VCs) | False    |
+ * | noc                                | Which NOC to use for the transaction              | uint8_t        | 0 to NUM_NOCS - 1 | False    |
+ * | inc_num_issued (template argument) | Whether issued read counter should be incremented | bool           | true or false     | False    |
+ * | use_vc (template argument)         | Enable custom VC usage                            | bool           | True or False     | False    |
  */
 // clang-format on
 template <bool inc_num_issued = true, bool use_vc = false>
 FORCE_INLINE void noc_async_read_one_packet_with_state(
-    uint32_t src_local_l1_addr, uint32_t dst_local_l1_addr, const uint32_t vc = 0, uint8_t noc = noc_index) {
+    bank_address_t src_local_l1_addr, uint32_t dst_local_l1_addr, const uint32_t vc = 0, uint8_t noc = noc_index) {
     /*
         Read requests - use static VC
         Read responses - assigned VCs dynamically
@@ -668,14 +669,14 @@ FORCE_INLINE void noc_async_read_set_state(uint64_t src_noc_addr, uint8_t noc = 
  *
  * Return value: None
  *
- * | Argument                          | Description                                        | Data type | Valid range         | required |
- * |-----------------------------------|----------------------------------------------------|-----------|-------------------- |----------|
- * | src_local_l1_addr                 | Address in local L1 memory on source core          | uint32_t  | 0..1MB              | True     |
- * | dst_local_l1_addr                 | Address in local L1 memory on destination core     | uint32_t  | 0..L1 size          | True     |
- * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..L1 size          | True     |
- * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1   | False    |
- * | inc_num_issued (template argument)| Whether issued read counter should be incremented  | bool      | true or false       | False    |
- * | skip_cmdbuf_chk (template arg)    | Skip the cmd buf ready poll on the first burst (Blackhole only) | bool | true or false | False |
+ * | Argument                           | Description                                                     | Data type      | Valid range       | required |
+ * |------------------------------------|-----------------------------------------------------------------|----------------|-------------------|----------|
+ * | src_local_l1_addr                  | Address in the source L1 or DRAM bank                           | bank_address_t | 0..bank size      | True     |
+ * | dst_local_l1_addr                  | Address in local L1 memory on destination core                  | uint32_t       | 0..L1 size        | True     |
+ * | size                               | Size of data transfer in bytes                                  | uint32_t       | 0..L1 size        | True     |
+ * | noc                                | Which NOC to use for the transaction                            | uint8_t        | 0 to NUM_NOCS - 1 | False    |
+ * | inc_num_issued (template argument) | Whether issued read counter should be incremented               | bool           | true or false     | False    |
+ * | skip_cmdbuf_chk (template arg)     | Skip the cmd buf ready poll on the first burst (Blackhole only) | bool           | true or false     | False    |
  *
  * Set skip_cmdbuf_chk only when read_cmd_buf is known to be ready: on the first call after
  * \a noc_async_read_set_state or \a noc_async_read_set_pcie_state (those wait for read_cmd_buf and then write
@@ -686,7 +687,7 @@ FORCE_INLINE void noc_async_read_set_state(uint64_t src_noc_addr, uint8_t noc = 
 // clang-format on
 template <bool inc_num_issued = true, bool skip_cmdbuf_chk = false>
 FORCE_INLINE void noc_async_read_with_state(
-    uint32_t src_local_l1_addr, uint32_t dst_local_l1_addr, uint32_t size, uint8_t noc = noc_index) {
+    bank_address_t src_local_l1_addr, uint32_t dst_local_l1_addr, uint32_t size, uint8_t noc = noc_index) {
     /*
         Read requests - use static VC
         Read responses - assigned VCs dynamically
@@ -1027,17 +1028,17 @@ FORCE_INLINE void noc_async_write_one_packet_set_state(
  *
  * Return value: None
  *
- * | Argument                       | Description                                        | Data type | Valid range   | required |
- * |--------------------------------|----------------------------------------------------|-----------|---------------|----------|
- * | src_local_l1_addr              | Address in local L1 memory on source core          | uint32_t  | 0..L1 size    | True     |
- * | dst_local_l1_addr              | Address in local L1 memory on destination core     | uint32_t  | 0..1MB        | True     |
- * | noc                            | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1 | False    |
- * | posted (template argument)     | Whether the write is posted (i.e. no ack required) | bool      | true or false | False    |
+ * | Argument                   | Description                                        | Data type      | Valid range       | required |
+ * |----------------------------|----------------------------------------------------|----------------|-------------------|----------|
+ * | src_local_l1_addr          | Address in local L1 memory on source core          | uint32_t       | 0..L1 size        | True     |
+ * | dst_local_l1_addr          | Address in the destination L1 or DRAM bank         | bank_address_t | 0..bank size      | True     |
+ * | noc                        | Which NOC to use for the transaction               | uint8_t        | 0 to NUM_NOCS - 1 | False    |
+ * | posted (template argument) | Whether the write is posted (i.e. no ack required) | bool           | true or false     | False    |
  */
 // clang-format on
 template <bool posted = false>
 FORCE_INLINE void noc_async_write_one_packet_with_state(
-    uint32_t src_local_l1_addr, uint32_t dst_local_l1_addr, uint8_t noc = noc_index) {
+    uint32_t src_local_l1_addr, bank_address_t dst_local_l1_addr, uint8_t noc = noc_index) {
     RECORD_NOC_EVENT_WITH_ADDR(
         NocEventType::WRITE_WITH_STATE,
         src_local_l1_addr,
@@ -1092,22 +1093,22 @@ FORCE_INLINE void noc_async_write_set_state(
 /**
  * Initiates an asynchronous write of any size to the destination programmed by a preceding
  * \a noc_async_write_set_state call. Only the source address, destination address and size are written here;
- * the NOC coordinate and PCIe routing come from the state, which is why the addresses are 32-bit locals
+ * the NOC coordinate and PCIe routing come from the state, which is why the addresses are local
  * rather than a full NOC address. Transfers larger than NOC_MAX_BURST_SIZE are split into bursts internally.
  *
  * The write side counterpart to \a noc_async_read_with_state. See \a noc_async_write_barrier.
  *
  * Return value: None
  *
- * | Argument                            | Description                                        | Data type | Valid range         | required |
- * |-------------------------------------|----------------------------------------------------|-----------|---------------------|----------|
- * | src_local_l1_addr                   | Address in local L1 memory on source core          | uint32_t  | 0..L1 size          | True     |
- * | dst_local_l1_addr                   | Address in local L1 memory on destination core     | uint32_t  | 0..1MB              | True     |
- * | size                                | Size of data transfer in bytes                     | uint32_t  | 0..L1 size          | True     |
- * | noc                                 | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1   | False    |
- * | posted (template argument)          | Whether the write is posted (i.e. no ack required) | bool      | true or false       | False    |
- * | update_counter (template argument)  | Whether to increment write counters                | bool      | true or false       | False    |
- * | skip_cmdbuf_chk (template argument) | Skip the cmd buf ready poll on the first burst (Blackhole only) | bool | true or false | False |
+ * | Argument                            | Description                                                     | Data type      | Valid range       | required |
+ * |-------------------------------------|-----------------------------------------------------------------|----------------|-------------------|----------|
+ * | src_local_l1_addr                   | Address in local L1 memory on source core                       | uint32_t       | 0..L1 size        | True     |
+ * | dst_local_l1_addr                   | Address in the destination L1 or DRAM bank                      | bank_address_t | 0..bank size      | True     |
+ * | size                                | Size of data transfer in bytes                                  | uint32_t       | 0..L1 size        | True     |
+ * | noc                                 | Which NOC to use for the transaction                            | uint8_t        | 0 to NUM_NOCS - 1 | False    |
+ * | posted (template argument)          | Whether the write is posted (i.e. no ack required)              | bool           | true or false     | False    |
+ * | update_counter (template argument)  | Whether to increment write counters                             | bool           | true or false     | False    |
+ * | skip_cmdbuf_chk (template argument) | Skip the cmd buf ready poll on the first burst (Blackhole only) | bool           | true or false     | False    |
  *
  * Set skip_cmdbuf_chk only when write_cmd_buf is known to be ready: on the first call after
  * \a noc_async_write_set_state or \a noc_async_write_set_pcie_state (those wait for write_cmd_buf and then write
@@ -1118,7 +1119,7 @@ FORCE_INLINE void noc_async_write_set_state(
 // clang-format on
 template <bool posted = false, bool update_counter = true, bool skip_cmdbuf_chk = false>
 FORCE_INLINE void noc_async_write_with_state(
-    uint32_t src_local_l1_addr, uint32_t dst_local_l1_addr, uint32_t size, uint8_t noc = noc_index) {
+    uint32_t src_local_l1_addr, bank_address_t dst_local_l1_addr, uint32_t size, uint8_t noc = noc_index) {
     RECORD_NOC_EVENT_WITH_ADDR(
         NocEventType::WRITE_WITH_STATE,
         src_local_l1_addr,
@@ -2601,22 +2602,22 @@ inline void RISC_POST_HEARTBEAT(uint32_t& heartbeat) {
  *
  * Return value: None
  *
- * | Argument                            | Description                                    | Data type | Valid range   | required |
- * |-------------------------------------|------------------------------------------------|-----------|---------------|----------|
- * | src_base_addr                       | Base address on the source endpoint that the saved read state selects | uint32_t | See \a src_addr | True |
- * | src_addr                            | Byte offset added to \a src_base_addr (see the notes below) | uint32_t | \a src_base_addr + \a src_addr is an address on the source endpoint | True |
- * | dest_addr                           | Address in local L1 memory on destination core | uint32_t  | 0..L1 size    | True     |
- * | trid                                | Transaction id to throttle on before the read is issued (see the notes below) | uint32_t | 0x0 - 0xF (0x0 - 0x7 on Quasar) | False |
- * | noc                                 | Which NOC to use for the transaction           | uint8_t   | 0 to NUM_NOCS - 1 | False    |
- * | skip_ptr_update (template argument) | Leave the read out of the issued-read count (see the notes below) | bool | true or false | False |
- * | skip_cmdbuf_chk (template argument) | Skip waiting for read_cmd_buf to be ready, only when the caller knows it is (see the notes below) | bool | true or false | False |
+ * | Argument                            | Description                                                                                       | Data type      | Valid range                                                         | required |
+ * |-------------------------------------|---------------------------------------------------------------------------------------------------|----------------|---------------------------------------------------------------------|----------|
+ * | src_base_addr                       | Base address on the source endpoint that the saved read state selects                             | bank_address_t | See \a src_addr                                                     | True     |
+ * | src_addr                            | Byte offset added to \a src_base_addr (see the notes below)                                       | bank_address_t | \a src_base_addr + \a src_addr is an address on the source endpoint | True     |
+ * | dest_addr                           | Address in local L1 memory on destination core                                                    | uint32_t       | 0..L1 size                                                          | True     |
+ * | trid                                | Transaction id to throttle on before the read is issued (see the notes below)                     | uint32_t       | 0x0 - 0xF (0x0 - 0x7 on Quasar)                                     | False    |
+ * | noc                                 | Which NOC to use for the transaction                                                              | uint8_t        | 0 to NUM_NOCS - 1                                                   | False    |
+ * | skip_ptr_update (template argument) | Leave the read out of the issued-read count (see the notes below)                                 | bool           | true or false                                                       | False    |
+ * | skip_cmdbuf_chk (template argument) | Skip waiting for read_cmd_buf to be ready, only when the caller knows it is (see the notes below) | bool           | true or false                                                       | False    |
  *
  * Notes:
- * - \a src_addr: the 32-bit sum \a src_base_addr + \a src_addr gives the low 32 bits of the address on the source
- *   endpoint and cannot carry past them. On Wormhole, Blackhole and Quasar NoC API v1, the higher address bits
- *   (including PCIe routing) come from the address given to the set_state call. On Quasar NoC API v2 and v3, the
- *   saved state keeps only the endpoint, and with v3 the sum must also fit in the endpoint window's local-address
- *   field.
+ * - \a src_addr: on Wormhole, Blackhole and Quasar NoC API v1, the sum \a src_base_addr + \a src_addr gives the low
+ *   32 bits of the address on the source endpoint and cannot carry past them; the higher address bits (including
+ *   PCIe routing) come from the address given to the set_state call. On Quasar NoC API v2 and v3, the saved state
+ *   keeps only the endpoint and the sum gives the whole address on it, which can be past 4 GB; with v3 the sum must
+ *   also fit in the endpoint window's local-address field.
  * - \a trid: before it issues the read, the call waits until at most 128 requests with this id are outstanding on
  *   this NoC (8 on Quasar). Non-posted writes that use the id count too. It does not wait for them to complete (see
  *   \a noc_async_read_barrier_with_trid). The read itself uses the id set by \a noc_async_read_set_trid; pass that id
@@ -2630,7 +2631,11 @@ inline void RISC_POST_HEARTBEAT(uint32_t& heartbeat) {
 // clang-format on
 template <bool skip_ptr_update = false, bool skip_cmdbuf_chk = false>
 FORCE_INLINE void noc_async_read_one_packet_with_state_with_trid(
-    uint32_t src_base_addr, uint32_t src_addr, uint32_t dest_addr, uint32_t trid = 0, uint8_t noc = noc_index) {
+    bank_address_t src_base_addr,
+    bank_address_t src_addr,
+    uint32_t dest_addr,
+    uint32_t trid = 0,
+    uint8_t noc = noc_index) {
     RECORD_NOC_EVENT_WITH_ADDR(
         NocEventType::READ_WITH_STATE_AND_TRID, dest_addr, static_cast<uint64_t>(src_addr), 0, -1, false, noc);
 
@@ -2792,22 +2797,22 @@ FORCE_INLINE void noc_async_write_one_packet_with_trid_set_state(
  *
  * Return value: None
  *
- * | Argument                           | Description                                        | Data type | Valid range   | required |
- * |------------------------------------|----------------------------------------------------|-----------|---------------|----------|
- * | src_local_l1_addr                  | Address in local L1 memory on source core          | uint32_t  | 0..L1 size    | True     |
- * | dst_local_l1_addr                  | Address in local L1 memory on destination core     | uint32_t  | 0..1MB        | True     |
- * | size                               | Size of the data transfer in bytes                 | uint32_t  | 0..NOC_MAX_BURST_SIZE | True     |
- * | trid                               | Transaction ID to be used for the transaction      | uint32_t  | 0-15          | True     |
- * | cmd_buf                            | Command buffer to use for the transaction          | uint8_t   | 0-3           | False    |
- * | noc                                | NOC to use for the transaction                     | uint8_t   | 0 to NUM_NOCS - 1 | False    |
- * | update_counter (template argument) | Whether to update write counters (always on Blackhole) | bool | true or false | False    |
- * | posted (template argument)         | Whether the write is posted (i.e. ack requirement) | bool      | true or false | False    |
+ * | Argument                           | Description                                            | Data type      | Valid range           | required |
+ * |------------------------------------|--------------------------------------------------------|----------------|-----------------------|----------|
+ * | src_local_l1_addr                  | Address in local L1 memory on source core              | uint32_t       | 0..L1 size            | True     |
+ * | dst_local_l1_addr                  | Address in the destination L1 or DRAM bank             | bank_address_t | 0..bank size          | True     |
+ * | size                               | Size of the data transfer in bytes                     | uint32_t       | 0..NOC_MAX_BURST_SIZE | True     |
+ * | trid                               | Transaction ID to be used for the transaction          | uint32_t       | 0-15                  | True     |
+ * | cmd_buf                            | Command buffer to use for the transaction              | uint8_t        | 0-3                   | False    |
+ * | noc                                | NOC to use for the transaction                         | uint8_t        | 0 to NUM_NOCS - 1     | False    |
+ * | update_counter (template argument) | Whether to update write counters (always on Blackhole) | bool           | true or false         | False    |
+ * | posted (template argument)         | Whether the write is posted (i.e. ack requirement)     | bool           | true or false         | False    |
  */
 // clang-format on
 template <bool update_counter = true, bool posted = false>
 FORCE_INLINE void noc_async_write_one_packet_with_trid_with_state(
     uint32_t src_local_l1_addr,
-    uint32_t dst_local_l1_addr,
+    bank_address_t dst_local_l1_addr,
     uint32_t size,
     uint32_t trid,
     uint8_t cmd_buf = write_cmd_buf,
