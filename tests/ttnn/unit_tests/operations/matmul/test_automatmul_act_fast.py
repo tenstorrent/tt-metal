@@ -430,20 +430,29 @@ def test_math_approx_mode(device, act, M, approx):
     yt = ttnn.linear(a, t, activation=act, compute_kernel_config=ckc)
     tt = ttnn.to_torch(yt).float().reshape(M, -1)
     ttnn.deallocate(yt)
-    # the form that ran: the same program as the debug hook's reference (ACT_FAST=0) or the default (form H)
-    if approx:
-        ref = amm_call(compute_kernel_config=None)
-    else:
-        with Env(fast=0):
-            ref = amm_call(compute_kernel_config=None)
+    ckc_o = ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
+                                                   math_approx_mode=not approx, fp32_dest_acc_en=True, packer_l1_acc=True)
+    yo = ttnn.linear(a, t, activation=act, compute_kernel_config=ckc_o)
+    tt_same = torch.equal(tt, ttnn.to_torch(yo).float().reshape(M, -1))  # (information: does ttnn.linear's differ?)
+    ttnn.deallocate(yo)
+    # the form that ran: the same program as the debug hook's reference (ACT_FAST=0) or the default (form H), both
+    # with the config's fidelity and Dst and math_approx_mode=True (no layout copy)
+    ckc_h = ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
+                                                   math_approx_mode=True, fp32_dest_acc_en=True, packer_l1_acc=True)
+    ref_h = amm_call(compute_kernel_config=ckc_h)
+    with Env(fast=0):
+        ref_0 = amm_call(compute_kernel_config=ckc_h)
+    ref, other = (ref_h, ref_0) if approx else (ref_0, ref_h)
     w = amm._raw_weight(t, "HiFi4")
     copies = w.__dict__.get("_dst_copies", {})
     assert (copies.get((True, True)) is not None) == (not approx), copies
     if not approx:
         assert copies[(True, True)].layout.act_exact
     s, r, q = ulp_stats(got, g), ulp_stats(ref, g), ulp_stats(tt, g)
-    print(f"APPROX {act} M={M} approx={approx}: amm {s} | ref form {r} | ttnn.linear {q}")
+    print(f"APPROX {act} M={M} approx={approx}: amm {s} | ref form {r} | ttnn.linear {q} | ttnn.linear same bits "
+          f"under the other math_approx_mode: {tt_same}")
     assert torch.equal(got, ref), f"math_approx_mode={approx} did not run the expected form"
+    assert not torch.equal(got, other), "form H and tt-metal's form gave the same bits: the forms were not told apart"
     assert s["nonfinite"] == 0, s
     assert s["exact"] >= q["exact"] - 0.025, (s, q)
     assert s["rel_rms"] <= q["rel_rms"] * 1.12, (s, q)

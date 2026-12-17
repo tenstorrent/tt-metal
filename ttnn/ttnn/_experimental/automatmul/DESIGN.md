@@ -9520,6 +9520,10 @@ contour's clock is below 1.35 on most loaded cells), so it needs its own measure
   QB2 harvests of the suite).
 - DRAM audit (krn_audit, 830 runs): no pin 858 programs, pinned 1350 / 800 856 each: doors OK under both tables,
   0 response-VC lock exposures, fences OK.
+- After merging 491ebfadc3f (FAB, the fabric bit): no pin the 830 runs bit-identical to 491ebfadc3f (and to
+  ed7043f203c); pinned 1350 identical to the pre-merge pinned run; FAB's krn_audit (fabric=1 plans and builds under the
+  fabric bit and counts the routers' acked NoC1 writes) clean with and without the fabric bit, unpinned and pinned at
+  800 / 1350 (855-858 programs each: doors OK, every program rvl SAFE).
 - Planning, cold, 8 runs in parallel on the Mac: no pin median 5.8 ms, p90 14.3, max 79.9; pinned 1350 4.4 / 10.1 /
   53.5; 800 6.0 / 12.2 / 64.0 (a flat curve skips the fixed-point brackets).
 
