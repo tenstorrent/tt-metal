@@ -184,6 +184,30 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
             tt::tt_metal::CircularBufferConfig(pt_bytes, {{cb_pt, tt::DataFormat::Int32}})
                 .set_page_size(cb_pt, pt_bytes));
     }
+
+    // Length-aware scoring (optional valid_length_tensor): two one-page mailbox CBs (reader -> compute, reader ->
+    // writer) hold the per-lane bounds in tiles. Absent: no CB, and every length arg stays 0.
+    const bool has_len = tensors.has_valid_length();
+    uint32_t len_lanes = 0;
+    uint32_t cb_len_compute = 0;
+    uint32_t cb_len_writer = 0;
+    if (has_len) {
+        len_lanes = static_cast<uint32_t>(tensors.valid_length_tensor->logical_volume());
+        const auto make_len_cb = [&]() {
+            const uint32_t idx = next_cb_index++;
+            tt::tt_metal::CreateCircularBuffer(
+                program,
+                core_ranges,
+                tt::tt_metal::CircularBufferConfig(128, {{idx, tt::DataFormat::UInt32}}).set_page_size(idx, 128));
+            return idx;
+        };
+        cb_len_compute = make_len_cb();
+        cb_len_writer = make_len_cb();
+    }
+    // Key tiles per lane: valid_length_lane_rows / 32, or all of K when there is a single lane (rows 0 = off).
+    const uint32_t lane_rows_tiles =
+        args.valid_length_lane_rows != 0 ? args.valid_length_lane_rows / tt::constants::TILE_WIDTH : 0u;
+
     // chunk_t stays a runtime arg.
     const std::vector<uint32_t> common_ct =
         common_compile_args(cb_id, Hi, Sqt, Tt, Dt, QC, KC, G, block_tiles, args.key_compression_ratio);
@@ -204,6 +228,9 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     }
     // Page table (last positional accessor; the ring factory appends a q placeholder here).
     tt::tt_metal::TensorAccessorArgs(paged ? tensors.page_table->mesh_tensor() : q.mesh_tensor())
+        .append_to(reader_ct);
+    // Valid-length tensor (after the page table; the ring factory appends a q placeholder here).
+    tt::tt_metal::TensorAccessorArgs(has_len ? tensors.valid_length_tensor->mesh_tensor() : q.mesh_tensor())
         .append_to(reader_ct);
     std::vector<uint32_t> writer_ct = common_ct;
     tt::tt_metal::TensorAccessorArgs(out.mesh_tensor()).append_to(writer_ct);
@@ -236,6 +263,12 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     kernel_args.paged_pt_row_entries = pt_row_entries;
     kernel_args.paged_user_tiles = paged_user_tiles;
     kernel_args.cb_pt = cb_pt;
+    kernel_args.len_lanes = len_lanes;
+    kernel_args.len_lane_tiles = has_len ? (lane_rows_tiles != 0 ? lane_rows_tiles : Tt) : 0u;
+    kernel_args.cb_len_compute = cb_len_compute;
+    kernel_args.cb_len_writer = cb_len_writer;
+    kernel_args.row_write = args.consumed_rows;
+    kernel_args.row_lane_tiles = lane_rows_tiles;
     const auto named = kernel_args.named();
     const std::unordered_map<std::string, uint32_t> named_args(named.begin(), named.end());
     const std::string kdir = "ttnn/cpp/ttnn/operations/experimental/indexer_score/device/kernels/";
@@ -275,6 +308,9 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     std::copy(reader_prefix.begin(), reader_prefix.end(), reader_values.begin());
     if (paged) {
         reader_values[indexer_common::reader::PageTable] = tensors.page_table->mesh_buffer().address();
+    }
+    if (has_len) {
+        reader_values[indexer_common::reader::ValidLength] = tensors.valid_length_tensor->mesh_buffer().address();
     }
     append_multicast_axes(reader_values, phys);
     tt::tt_metal::SetCommonRuntimeArgs(program, reader_id, reader_values);
@@ -350,6 +386,10 @@ void IndexerScoreProgramFactory::override_runtime_arguments(
         kv_len_tiles};
     if (tensors.has_page_table()) {
         reader_values[indexer_common::reader::PageTable] = tensors.page_table->mesh_buffer().address();
+    }
+    if (tensors.has_valid_length()) {
+        // A cache hit may hand a different length tensor.
+        reader_values[indexer_common::reader::ValidLength] = tensors.valid_length_tensor->mesh_buffer().address();
     }
     const uint32_t out_address = out.mesh_buffer().address();
     for (auto& [range, shared] : cached.shared_variables) {

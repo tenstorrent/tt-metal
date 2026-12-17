@@ -43,8 +43,8 @@ constexpr uint32_t k_tile_bytes = get_tile_size(cb_k);     // k: bf16, bfp8_b or
 
 // Positional compile-time args after the common ones are the TensorAccessors: q, k, w, the fused ring's local K
 // shard (a q placeholder on the classic path), then the chunk-start metadata, cache-slot metadata and
-// real-token end accessors (placeholders when unused), then the page table (a placeholder unless paged).
-// Everything else is a named arg.
+// real-token end accessors (placeholders when unused), then the page table (a placeholder unless paged), then the
+// valid-length tensor (a placeholder unless length-aware). Everything else is a named arg.
 constexpr auto q_args = TensorAccessorArgs<num_common_ct_args>();
 constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
 constexpr auto w_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
@@ -55,6 +55,7 @@ constexpr auto meta_args = TensorAccessorArgs<kl_args.next_compile_time_args_off
 constexpr auto slot_meta_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
 constexpr auto vend_args = TensorAccessorArgs<slot_meta_args.next_compile_time_args_offset()>();
 constexpr auto pt_args = TensorAccessorArgs<vend_args.next_compile_time_args_offset()>();
+constexpr auto vlen_args = TensorAccessorArgs<pt_args.next_compile_time_args_offset()>();
 
 constexpr uint32_t k_mcast_on = get_named_compile_time_arg_val("k_mcast");
 constexpr uint32_t q_mcast_on = get_named_compile_time_arg_val("q_mcast");  // covers q and w (shared row mcast)
@@ -745,6 +746,9 @@ void kernel_main() {
         paged_k.window_l1 = (cb_pt_scratch.get_write_ptr() + 63) & ~63u;
     }
 
+    // Length-aware lanes: per-lane live-tile bounds, filled below (before run()) from the valid-length tensor.
+    [[maybe_unused]] uint32_t idx_bounds[len_bounds_cap] = {};
+
     // The gate exists only on the fused branch. Passing a pointer into one shared loop keeps all fused runtime
     // argument reads behind if constexpr, so the regular binary never touches the fused-only tail.
     const auto run = [&](const FusedRingGate* gate) {
@@ -758,6 +762,9 @@ void kernel_main() {
 
         WorkUnitSpan span;
         span.set_valid_k_len_tiles(kv_len_tiles);
+        if constexpr (len_enabled) {
+            span.lane_bounds = idx_bounds;
+        }
         ShardMajorWorkUnitSpan<block_cyclic, bc_chunk_local, bc_sp, fused_physical_sp> shard_span;
         shard_span.set_valid_k_len_tiles(kv_len_tiles);
         for (uint32_t phase = 0; phase < group_phases; ++phase) {
@@ -900,6 +907,35 @@ void kernel_main() {
         CircularBuffer cb_wmeta(cb_meta_writer);
         cb_wmeta.reserve_back(1);
         publish_bounds(cb_wmeta, bounds);
+    }
+
+    if constexpr (len_enabled) {
+        // Read the per-lane valid lengths ONCE (same discipline as the metadata read above), convert to per-lane
+        // live-tile bounds = min((len >> 5) + 1, tiles per lane) -- top-k searches block columns [0, len + 32), i.e.
+        // tiles [0, len/32 + 1) -- and publish them to compute and writer through two one-page mailbox CBs, so all
+        // three kernels apply the identical skip rule.
+        CircularBuffer cb_len_c(cb_len_compute);
+        cb_len_c.reserve_back(1);
+        const uint32_t len_l1 = cb_len_c.get_write_ptr();
+        const auto len_acc = TensorAccessor(
+            vlen_args, get_common_arg_val<uint32_t>(indexer_common::reader::ValidLength), len_lanes * sizeof(uint32_t));
+        noc.async_read(len_acc, CoreLocalMem<uint8_t>(len_l1), len_lanes * sizeof(uint32_t), {.page_id = 0}, {});
+        noc.async_read_barrier();
+        invalidate_l1_cache();
+        CircularBuffer cb_len_w(cb_len_writer);
+        cb_len_w.reserve_back(1);
+        CoreLocalMem<volatile uint32_t> len_c(len_l1);
+        CoreLocalMem<volatile uint32_t> len_w(cb_len_w.get_write_ptr());
+        for (uint32_t i = 0; i < len_lanes; ++i) {
+            uint32_t bound = (len_c[i] >> 5) + 1;
+            bound = bound < len_lane_tiles ? bound : len_lane_tiles;
+            idx_bounds[i] = bound;
+            len_c[i] = bound;
+            len_w[i] = bound;
+        }
+        clobber_all_memory();
+        cb_len_c.push_back(1);
+        cb_len_w.push_back(1);
     }
 
     if constexpr (fused_ring_enabled) {
