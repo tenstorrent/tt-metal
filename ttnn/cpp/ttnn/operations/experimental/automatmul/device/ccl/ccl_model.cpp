@@ -416,6 +416,7 @@ RTerms rounded_terms(const cost2d::Chunk& c) {
 
 // ------------------------------------------------------------------------------------------------ prices
 uint32_t gather_tpp(uint32_t tb, uint32_t Ktl, uint32_t kbw, const std::vector<uint32_t>& row_ends, bool mc) {
+    kbw = kbw ? kbw : Ktl;  // (Spec: no K blocks = one of the slice's width)
     if (mc || 4 * tb > FAB_PAYLOAD_B || debug::get_or("CCL_TPP", "") == "2" || kbw == 0 || Ktl % kbw) {
         return 2;
     }
