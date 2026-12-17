@@ -3269,7 +3269,7 @@ def _dit_stats_buffer(ctx, args, kwargs):
     None); that helper returns None where the op needs none."""
     kind = ctx.op_name.rsplit("_", 1)[-1]
     create = getattr(ttnn.experimental, f"dit_fused_distributed_{kind}_create_stats_buffer")
-    names = ("input_tensor", "num_groups", "cluster_axis") if kind == "groupnorm" else ("input_tensor", "cluster_axis")
+    names = ("input_tensor", "num_groups", "cluster_axes") if kind == "groupnorm" else ("input_tensor", "cluster_axis")
     vals = [args[i] if i < len(args) else kwargs.get(n) for i, n in enumerate(names)]
     if kind == "groupnorm":
         return create(*vals, ctx.mesh_device)
