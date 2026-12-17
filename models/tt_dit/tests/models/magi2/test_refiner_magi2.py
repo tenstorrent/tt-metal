@@ -52,6 +52,7 @@ from models.tt_dit.tests.models.magi2.common import (
     tie_k_to_q,
 )
 from models.tt_dit.utils import tensor
+from models.tt_dit.utils.check import assert_quality
 
 LATENT, N_TEXT = (16, 16, 24), 100
 
@@ -405,3 +406,30 @@ def test_mm_linear(mesh_device):
             # the fused matmul + reduce-scatter rounds its partial sums differently: within bf16's 0.4 %
             rmse = 0.004 if name in ("proj", "down") and label == "video" else 0.002
             check(f"mm_linear {name} {label} rows", got[sel], exp[sel], pcc=0.99999, rmse=rmse)
+
+
+@GALAXY
+@pytest.mark.timeout(900)
+def test_prepare_text_text_rows(mesh_device):
+    """prepare_text (the text blocks' rows only) vs the whole sequence's input through the text embedder and the text
+    mask: the same row-split values."""
+    layout = mesh_layout(mesh_device)
+    gen = torch.Generator().manual_seed(81)
+    model = tr.Magi2RefinerTransformer(layout, num_layers=0)
+    state = {}
+    for name, c in (("video_embedder", 48), ("audio_embedder", 64), ("text_embedder", 5120)):
+        state[f"pre_adapter.{name}.weight"] = torch.randn(tr.HIDDEN, c, generator=gen) / c**0.5
+        state[f"pre_adapter.{name}.bias"] = 0.1 * torch.randn(tr.HIDDEN, generator=gen)
+    model.load_torch_state_dict(state, strict=False)
+    seq = model.sequence(LATENT, N_TEXT)
+    text = torch.randn(N_TEXT, 5120, generator=gen).bfloat16()
+    axes = tr.rs_axes(layout)
+    got = tensor.to_torch(model.prepare_text(seq, text), mesh_axes=axes)
+    x = torch.zeros(seq.n, model.pre_adapter.channels[2])
+    x[seq.n_video :, :5120] = text.float()
+    full = model.pre_adapter.text_embedder(tr.rs_upload(layout, seq.to_rows(x)), dtype=ttnn.float32)
+    expected = tensor.to_torch(ttnn.multiply(full, seq.masks[2]), mesh_axes=axes)
+    logger.info(f"refiner prepare_text text rows vs whole input: max |diff| {(got - expected).abs().max():.3g}, "
+                f"bit-identical {torch.equal(got, expected)}")  # fmt: skip
+    assert got.shape == expected.shape
+    assert_quality(expected, got, pcc=0.99999, relative_rmse=0.005)
