@@ -2873,10 +2873,10 @@ class WELFORDS_EXCHANGE(TemplateParameter):
 
     units: int = 4
     accurate_rsqrt: bool = True
-    eps: float = 1e-5
+    exchange_eps: float = 1e-5
 
     def convert_to_cpp(self) -> str:
-        eps_bits = struct.unpack("<I", struct.pack("<f", self.eps))[0]
+        eps_bits = struct.unpack("<I", struct.pack("<f", self.exchange_eps))[0]
         lines: list[str] = [
             f"constexpr std::uint32_t WELFORDS_EXCHANGE_UNITS = {self.units};",
             f"constexpr bool WELFORDS_EXCHANGE_ACCURATE_RSQRT = {str(self.accurate_rsqrt).lower()};",

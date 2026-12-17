@@ -432,7 +432,7 @@ def test_sfpu_welfords_exchange_quasar(units, accurate_rsqrt):
             UNPACKER_ENGINE_SEL(UnpackerEngine.UnpDest),
             DEST_SYNC(),
             WELFORDS_EXCHANGE(
-                units=units, accurate_rsqrt=accurate_rsqrt, eps=EXCHANGE_EPS
+                units=units, accurate_rsqrt=accurate_rsqrt, exchange_eps=EXCHANGE_EPS
             ),
         ],
         runtimes=[
