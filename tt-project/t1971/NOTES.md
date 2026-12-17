@@ -1211,3 +1211,42 @@ Next steps (a later wake), each alone as the probe names it:
 4. All three in: fill the placeholders of MESSAGE-draft.md and the `pending` cells of TABLE-draft.md, save them as
    TABLE.md and the hand-off's `message`, tp-commit, hand off `done` with `no_push` and the follow-up for the 109 CPU
    lines with no scoring route.
+
+## State, run 8205, 17:38 PST 12-16 (after the 17:28 PST update, turn 8206.3)
+
+The update's changes: (1) st10p4 goes ahead by the coordinator's call under message id 3135 (a separate code task lands
+its entry); my lines stay as read ('CELL st10p4: miss', seed 42 head shift at 1.83 times its bar); I owe only its rows
+and seconds row in the table. (2) st5p4 and fl5p4 do not land yet; added with no device job (below). (3) Order stays:
+tx10p4, j20 (fl10p4 flicker and st6 hair on seeds 45-50, promised 19:00 PST), j21 (tx10 sound 45-50), then (2).
+
+Done for (2), host only:
+- `tt-project/t1971/dir1971.py <cell>`: from the rows, clip luma minus the start picture at frames 0, 1, 2, 4, 8, 24, off
+  and on, and the signed head shift. Outputs: /home/smarton/fasth3/private/lcm-device-step-picker/st5p4-luma-direction.md
+  and fl5p4-luma-direction.md.
+  - st5p4 (raw clips, grey levels): both arms start 4.3-4.9 under the picture and rise. On minus off at frame 8, seeds
+    42-50: -0.20 +0.07 +0.58 +0.19 +0.25 +0.37 +0.25 +0.21 +0.08 (mean +0.20); at frame 24: +2.92 +0.04 +1.71 +0.59
+    +0.23 +0.28 +1.29 +0.05 -0.40 (mean +0.75). On is brighter on 8 of 9 seeds at both frames. Seed 42 frame 24: off
+    +0.21, on +3.12 against the picture (on over-shoots). Seed 44 frame 24: off -1.91, on -0.20 (on closer). Head shifts
+    all upward, off / on: 42 .40/.40, 43 .40/.48, 44 .62/1.05, 45 .34/.50, 46 .22/.33, 47 .22/.30, 48 1.04/1.32,
+    49 .33/.48, 50 .36/.45.
+  - fl5p4: on minus off at frame 8: -0.17 -0.36 +1.00 +0.09 +0.15 +0.11 -0.26 +0.17 +0.11 (mean +0.09); at frame 24:
+    -0.58 +0.98 +3.44 -0.06 -0.06 -0.40 -0.51 +0.08 -0.13 (mean +0.31). Seed 43: frame 8 off -3.65 / on -4.00 (on 0.36
+    darker), frame 24 off -1.76 / on -0.78. Seed 44: frame 8 off -3.88 / on -2.88, frame 24 off +3.09 / on +6.53 (on
+    3.44 brighter, over the picture), head shift off +1.04 / on +1.96.
+- `tt-project/t1971/blindpairs1971.sh NAME CELL JOB_A JOB_B "SEEDS" "FRAMES;FRAMES"` (through fasth3-cpu): label-free,
+  side-shuffled sheets in /home/smarton/fasth3/data/t1971/look/blind-NAME/, key in look/blind-NAME.key.tsv.
+  - st5p4, nine pairs blind (two subagents, unblinded after): 9 of 9 'same', no worse side, neither side unacceptable.
+    Small notes that fall on the on arm: seed 44 warm glow at the window sill stronger and the lamp starts slightly
+    earlier at frame 24; seed 42 hand blur a bit larger at frame 24; seed 50 shelf glow a bit stronger.
+  - fl5p4, seeds 43 and 44 blind: both 'on slightly worse', both serveable. Seed 43: the plant on the window sill has a
+    yellow glow at frames 36-84 in on only. Seed 44: both arms light a candle at frames 12-72; on also has a glowing
+    wall lamp right of the chair from frame 8 to 72 (the background ratio 1.604 is that light).
+- fl5p4 dynamic degree on seed 46, CPU: detached `t1971-dd46` (list /home/smarton/fasth3/data/t1971/score/list-dd46.txt,
+  logs score/cpudd-fl5p4n-{off,on}-s46.log); check
+  `tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/8205/t1971-dd46.rc`.
+
+Owed for (2): copy the missing seeds' labelled pairs (st5p4: 42, 44, 45, 48, 49; fl5p4: 43, 44, 46, 48) from
+/home/smarton/fasth3/private/lcm-device-step-cells/<cell>[n]/ into /home/smarton/fasth3/private/lcm-device-step-picker/
+with the per-seed tables; notes 'ROWS look st5p4 ...' and 'ROWS look fl5p4 ...' (the second with the dd46 rows).
+Then: MESSAGE-draft.md and TABLE-draft.md say st10p4 goes ahead by the coordinator's call; result.json of 17:29 PST is
+stale and is rewritten at the end of the run.
