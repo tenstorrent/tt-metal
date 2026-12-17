@@ -113,6 +113,9 @@ uint64_t WeightLayout::content_hash() const {
             combine(h, x);
         }
     }
+    for (int32_t r : bank_row) {  // HRV2: the die's bank rows (ILNOC1's pair on a sub-device view)
+        combine(h, uint64_t(int64_t(r)));
+    }
     for (const auto& s : strips) {
         for (uint64_t x : {s.bank, s.j, s.w, s.c0, s.off_tiles, s.row_stride}) {
             combine(h, x);

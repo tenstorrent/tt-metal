@@ -263,6 +263,9 @@ void probe_geometry(distributed::MeshDevice* device, prim::WeightLayout& w) {
         for (uint32_t j = 0; j < SPB; ++j) {
             w.readers.push_back({x0 + j, uint32_t(a.y), b, j});
         }
+        if (b < w.bank_row.size()) {
+            w.bank_row[b] = int32_t(a.y);
+        }
     }
     w.phys_x = prim::hw::model_columns(g.x);
     // every die's true physical columns, distinct, the first device's first (the broadcast guard's and a diagnostic)

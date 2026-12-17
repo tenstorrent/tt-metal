@@ -92,6 +92,10 @@ struct WeightLayout {
     // (x, y, bank, j): bank's reader j. y: tt-metal's per-bank anchor row; x: the anchor's side on the column model
     // (HRV2: west banks from x 0, east banks from hw::model_east_anchor), + j
     std::vector<std::array<uint32_t, 4>> readers;
+    // HRV2: the die row (logical) of each bank's tt-metal anchor, i.e. the die's DRAM view (-1: unknown). Unlike readers a
+    // sub-device view keeps it whole: ILNOC1's row-sharing bank pair (mode1d_program.cpp) is the die's, not the
+    // rectangle's
+    std::array<int32_t, 8> bank_row{-1, -1, -1, -1, -1, -1, -1, -1};
     // HRV2 (DESIGN.md 2.47): the NoC0 column of each logical column x every plan is priced and placed on (a logical
     // core (x, y) at (phys_x[x], y + 2)): the column model hw::model_columns, the same on every die (planning does not
     // depend on the harvest). Empty (an offline record): cost::phys_columns' anchor rule. A sub-device view carries its
