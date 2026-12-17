@@ -7,7 +7,7 @@
 #include <mpi.h>
 #include <optional>
 #include <string_view>
-#include "api/tt-metalium/mesh/multihost/distributed_context.hpp"
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 
 namespace tt::tt_metal::distributed::multihost {
 

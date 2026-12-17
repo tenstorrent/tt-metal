@@ -8,36 +8,32 @@
 #include <cstdint>
 
 #include "api/core_local_mem.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/debug/assert.h"
+#include "api/scratchpad.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 
 using namespace tt::data_movement::common;
 
 void kernel_main() {
-    const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t start_batch = get_arg_val<uint32_t>(0);
-    const uint32_t end_batch = get_arg_val<uint32_t>(1);
+    const uint32_t start_batch = get_arg(args::start_batch);
+    const uint32_t end_batch = get_arg(args::end_batch);
 
-    constexpr uint32_t tile_bytes = get_named_compile_time_arg_val("tile_bytes");
-    constexpr uint32_t face_row_bytes = get_named_compile_time_arg_val("face_row_bytes");
-    constexpr uint32_t plan_cb = get_named_compile_time_arg_val("plan_cb");
-    constexpr uint32_t input_cb = get_named_compile_time_arg_val("input_cb");
-    constexpr uint32_t ring_cb = get_named_compile_time_arg_val("ring_cb");
-    constexpr uint32_t zero_cb = get_named_compile_time_arg_val("zero_cb");
-    constexpr uint32_t in_slots = get_named_compile_time_arg_val("in_slots");
-    constexpr uint32_t entry_words = get_named_compile_time_arg_val("entry_words");
-    constexpr uint32_t write_group = get_named_compile_time_arg_val("write_group");
-    constexpr uint32_t header_words = get_named_compile_time_arg_val("header_words");
-    constexpr uint32_t entry_header_words = get_named_compile_time_arg_val("entry_header_words");
-    constexpr uint32_t zero_slot = get_named_compile_time_arg_val("zero_slot");
-    constexpr uint32_t slot_shift = get_named_compile_time_arg_val("slot_shift");
-    constexpr uint32_t src_row_shift = get_named_compile_time_arg_val("src_row_shift");
-    constexpr uint32_t dst_row_shift = get_named_compile_time_arg_val("dst_row_shift");
-    constexpr uint32_t row_mask = get_named_compile_time_arg_val("row_mask");
-    constexpr auto output_args = TensorAccessorArgs<0>();
+    constexpr uint32_t tile_bytes = get_arg(args::tile_bytes);
+    constexpr uint32_t face_row_bytes = get_arg(args::face_row_bytes);
+    constexpr uint32_t in_slots = get_arg(args::in_slots);
+    constexpr uint32_t entry_words = get_arg(args::entry_words);
+    constexpr uint32_t write_group = get_arg(args::write_group);
+    constexpr uint32_t header_words = get_arg(args::header_words);
+    constexpr uint32_t entry_header_words = get_arg(args::entry_header_words);
+    constexpr uint32_t zero_slot = get_arg(args::zero_slot);
+    constexpr uint32_t slot_shift = get_arg(args::slot_shift);
+    constexpr uint32_t src_row_shift = get_arg(args::src_row_shift);
+    constexpr uint32_t dst_row_shift = get_arg(args::dst_row_shift);
+    constexpr uint32_t row_mask = get_arg(args::row_mask);
 
     // 32x32 tiles of four 16x16 faces; the host rejects any other tile shape.
     constexpr uint32_t face_rows = 16;
@@ -48,18 +44,17 @@ void kernel_main() {
     static_assert(zero_slot >= in_slots, "zero_slot never names a real slot");
     static_assert(row_mask >= 2 * face_rows - 1, "row fields hold a tile row index");
 
-    const auto output_accessor = TensorAccessor(output_args, output_addr);
+    const auto output_accessor = TensorAccessor(tensor::output);
     Noc noc;
-    CircularBuffer plan_buffer(plan_cb);
-    CircularBuffer input_buffer(input_cb);
-    CircularBuffer ring(ring_cb);
-    CircularBuffer zero_tile(zero_cb);
+    DataflowBuffer plan_buffer(dfb::plan);
+    DataflowBuffer input_buffer(dfb::input);
+    Scratchpad<uint8_t> ring(scratch::ring);
+    Scratchpad<uint8_t> zero_tile(scratch::zero);
 
-    // Both are private scratch that is never pushed, so the write pointer stays at the buffer base.
-    const uint32_t zero_l1 = zero_tile.get_write_ptr();
+    const uint32_t zero_l1 = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(zero_tile.local_mem()));
     noc.async_write_zeros(zero_tile, tile_bytes);
     noc.write_zeros_l1_barrier();
-    const uint32_t ring_l1 = ring.get_write_ptr();
+    const uint32_t ring_l1 = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(ring.local_mem()));
 
     uint32_t group_size = 0;
     uint32_t group_pages[write_group];
