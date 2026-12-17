@@ -414,3 +414,25 @@ def test_binary_relational_bf16_nan_scalar_with_dtype(device, ttnn_function, out
     expected = golden_function(torch_a.float(), scalar)
     wrong = (output.double() != expected.double()).sum().item()
     assert wrong == 0, f"{wrong} of 1024 wrong"
+
+
+# A preallocated 32-bit output takes the same compare-at-bfloat16 path.
+@pytest.mark.parametrize("ttnn_function", [ttnn.eq, ttnn.ne, ttnn.lt, ttnn.le, ttnn.gt, ttnn.ge])
+@pytest.mark.parametrize("out_dtype", [ttnn.float32, ttnn.int32, ttnn.uint32])
+@pytest.mark.parametrize("scalar_rhs", [False, True], ids=["tensor", "scalar"])
+def test_binary_relational_bf16_nan_preallocated_output(device, ttnn_function, out_dtype, scalar_rhs):
+    vals = torch.tensor(BF16_NAN_COMPARE_BITS, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    idx = torch.arange(32) % len(vals)
+    torch_a = vals[idx].reshape(32, 1).expand(32, 32).contiguous()
+    torch_b = 0.0 if scalar_rhs else vals[idx].reshape(1, 32).expand(32, 32).contiguous()
+
+    a = ttnn.from_torch(torch_a, layout=ttnn.TILE_LAYOUT, device=device)
+    b = torch_b if scalar_rhs else ttnn.from_torch(torch_b, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.from_torch(torch.full((32, 32), 5), dtype=out_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    ttnn_function(a, b, output_tensor=out)
+    output = ttnn.to_torch(out)
+
+    golden_function = ttnn.get_golden_function(ttnn_function)
+    expected = golden_function(torch_a.float(), torch_b if scalar_rhs else torch_b.float())
+    wrong = (output.double() != expected.double()).sum().item()
+    assert wrong == 0, f"{wrong} of 1024 wrong"

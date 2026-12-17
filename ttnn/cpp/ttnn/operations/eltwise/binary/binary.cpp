@@ -18,6 +18,7 @@
 #include "ttnn/operations/data_movement/repeat/repeat.hpp"
 #include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
 #include "ttnn/operations/eltwise/binary_ng/device/binary_ng_device_operation.hpp"
+#include "ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
@@ -991,15 +992,44 @@ inline auto invoke_binary_ng_impl(
                 tt::tt_metal::HalProgrammableCoreType::TENSIX, device->get_sub_device_ids().front());
             return workers.num_cores() == grid.x * grid.y;
         };
-        // A preallocated output keeps the direct path: binary_ng accepts output shapes and tiles typecast does not.
+        // typecast writes a preallocated output page by page, so it must have the intermediate's exact logical
+        // shape, default tile and default padding. binary_ng also accepts extra leading 1s, other tiles and
+        // custom padding; those keep the direct path.
+        const auto output_fits_cast = [&] {
+            if (!output_preallocated) {
+                return true;
+            }
+            const auto rhs_shape = [&] {
+                if constexpr (requires { rhs_eff.logical_shape(); }) {
+                    return rhs_eff.logical_shape();
+                } else {
+                    return ttnn::Shape{};
+                }
+            }();
+            const tt::tt_metal::TensorSpec default_spec(
+                output->logical_shape(),
+                tt::tt_metal::TensorLayout(out_dtype, tt::tt_metal::PageConfig(Layout::TILE), output->memory_config()));
+            return output->layout() == Layout::TILE && output->tensor_spec().tile() == tt::tt_metal::Tile() &&
+                   output->padded_shape() == default_spec.padded_shape() &&
+                   output->logical_shape() ==
+                       operations::binary_ng::compute_broadcasted_output(lhs_eff.logical_shape(), rhs_shape);
+        };
         return is_compare && lhs_eff.dtype() == DataType::BFLOAT16 && rhs_bf16 &&
-               (out_dtype == DataType::FLOAT32 || is_32bit_int(out_dtype)) && !output_preallocated &&
-               lhs_activations.empty() && rhs_activations.empty() && post_activations.empty() && default_grids_match();
+               (out_dtype == DataType::FLOAT32 || is_32bit_int(out_dtype)) && lhs_activations.empty() &&
+               rhs_activations.empty() && post_activations.empty() && default_grids_match() && output_fits_cast();
     }();
-    // The cast takes the intermediate's memory config, which carries the shard spec binary_ng resolved.
+    // The cast takes the intermediate's memory config, which carries the shard spec binary_ng resolved. A
+    // preallocated output gives the intermediate its memory config and receives the cast.
     const auto compare_then_cast = [&](const auto& a, const auto& b, const std::optional<CoreRangeSet>& cast_grids) {
-        const auto intermediate = dispatch(a, b, DataType::BFLOAT16, std::nullopt, memory_config);
-        return ttnn::typecast(intermediate, out_dtype, intermediate.memory_config(), std::nullopt, cast_grids);
+        const auto intermediate = dispatch(
+            a,
+            b,
+            DataType::BFLOAT16,
+            std::nullopt,
+            output_preallocated ? std::optional<MemoryConfig>{output->memory_config()} : memory_config);
+        const auto cast_memory_config =
+            output_preallocated ? std::nullopt : std::optional<MemoryConfig>{intermediate.memory_config()};
+        return ttnn::typecast(intermediate, out_dtype, cast_memory_config, output, cast_grids);
     };
 
     if (input_a_rm and input_b_rm and not input_a_sharded and not input_b_sharded) {
