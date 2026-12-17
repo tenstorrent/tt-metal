@@ -192,4 +192,29 @@ class Qwen35TextEncoderMagi2:
         # The TP residual stream is fractured along hidden: [1, 1, T_pad, dim / tp] per device, each row a replica.
         mesh_shape = tuple(self.mesh_device.shape)
         full = ttnn.to_torch(x, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh_device, mesh_shape, dims=(0, 3)))
+        ttnn.deallocate(x)
+        self._release_prefill_buffers()
         return full[0, :, :T]
+
+    # qwen36's per-shape prefill buffers, cached on its TT_CCL: the gather buffers of the all-gather matmuls and the
+    # fused out-projection's outputs, about 0.2 GiB per chip for a 4,096-token bucket
+    _PREFILL_CACHES = ("_agmm_gather_buffers", "_qwen36_mmrs_prefill_bufs")
+
+    def _release_prefill_buffers(self) -> None:
+        """Frees the prefill's per-shape buffers after an encode (the device is idle: the output was read): kept, they
+        stay beside the DiTs for the whole call, more for a longer prompt. The next encode makes them again."""
+        ccl = getattr(self.model, "tt_ccl", None)
+        if ccl is None:
+            return
+
+        def free(v):
+            if isinstance(v, ttnn.Tensor):
+                ttnn.deallocate(v)
+            elif isinstance(v, (list, tuple)):
+                for item in v:
+                    free(item)
+
+        ttnn.synchronize_device(self.mesh_device)
+        for name in self._PREFILL_CACHES:
+            for entry in ccl.__dict__.pop(name, {}).values():
+                free(entry)
