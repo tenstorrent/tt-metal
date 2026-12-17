@@ -12,6 +12,7 @@ import pytest
 import torch
 
 import ttnn
+from tests.ttnn.utils_for_testing import assert_program_cache_miss, program_cache_misses_forbidden
 
 MARKER = 0xC0FFEE01
 CORE = ttnn.CoreCoord(0, 0)
@@ -199,19 +200,18 @@ def test_reload_table_address_is_part_of_the_program_cache_key(mesh_device):
     """Two descriptors that differ only in reload_table_addr are two cached programs: the address
     is baked into the cached launch message, so a program first run without a table must not keep
     running without one. Stock firmware ignores the field, so setting it here is inert."""
-    mesh_device.enable_program_cache()
     scratch, other = _l1_words(mesh_device), _l1_words(mesh_device)
-    base = mesh_device.num_program_cache_entries()
 
     plain = _marker_program(scratch)
     ttnn.generic_op([other, scratch], plain)
-    assert mesh_device.num_program_cache_entries() == base + 1
-    ttnn.generic_op([other, scratch], plain)
-    assert mesh_device.num_program_cache_entries() == base + 1, "same descriptor: a cache hit"
+    # Same descriptor: a cache hit.
+    with program_cache_misses_forbidden(mesh_device):
+        ttnn.generic_op([other, scratch], plain)
 
+    # A reload table address is a different program.
     tabled = _marker_program(scratch)
     tabled.reload_table_addr = 0x1000
+    assert_program_cache_miss(mesh_device, lambda: ttnn.generic_op([other, scratch], tabled))
     ttnn.generic_op([other, scratch], tabled)
-    assert mesh_device.num_program_cache_entries() == base + 2, "a reload table address is a different program"
     ttnn.deallocate(scratch)
     ttnn.deallocate(other)

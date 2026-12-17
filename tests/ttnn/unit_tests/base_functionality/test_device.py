@@ -9,6 +9,8 @@ import pytest
 import ttnn
 import torch
 
+from tests.ttnn.utils_for_testing import assert_program_cache_miss, program_cache_misses_forbidden
+
 
 def test_open_device():
     """Simple unit test to test device open/close APIs"""
@@ -261,10 +263,14 @@ def test_deallocate_buffers_clears_program_cache(device):
         return ttnn.to_torch(op(input_tensor))
 
     relu_before = run(ttnn.relu)
-    assert device.num_program_cache_entries() > 0
+    # relu hits the cache before DeallocateBuffers and misses after it.
+    input_tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    with program_cache_misses_forbidden(device):
+        ttnn.relu(input_tensor)
 
     ttnn.device.DeallocateBuffers(device)
-    assert device.num_program_cache_entries() == 0
+    input_tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    assert_program_cache_miss(device, lambda: ttnn.relu(input_tensor))
 
     run(ttnn.sqrt)
     relu_after = run(ttnn.relu)

@@ -250,17 +250,17 @@ class MulUnaryScalarCacheFixture : public TTNNFixtureWithSuiteDevice<MulUnarySca
 TEST_F(MulUnaryScalarCacheFixture, FloatTensorSharesProgramAcrossScalarTypes) {
     auto& device = *device_;
     const auto input_tensor = ttnn::full(ttnn::Shape({32, 64}), 3.0f, DataType::BFLOAT16, ttnn::TILE_LAYOUT, device);
-    device.enable_program_cache();
     device.clear_program_cache();
 
     ttnn::mul_sfpu(input_tensor, 2.0f);
-    const auto entries = device.num_program_cache_entries();
-    ttnn::mul_sfpu(input_tensor, 2);
-    ttnn::mul_sfpu(input_tensor, 2u);
-    ttnn::mul_sfpu(2.0f, input_tensor);
-    const auto output = ttnn::mul_sfpu(input_tensor, 5).cpu().to_vector<bfloat16>();
-
-    EXPECT_EQ(device.num_program_cache_entries(), entries);
+    std::vector<bfloat16> output;
+    {
+        const auto forbid = forbid_program_cache_misses(device);
+        ttnn::mul_sfpu(input_tensor, 2);
+        ttnn::mul_sfpu(input_tensor, 2u);
+        ttnn::mul_sfpu(2.0f, input_tensor);
+        output = ttnn::mul_sfpu(input_tensor, 5).cpu().to_vector<bfloat16>();
+    }
     for (const auto value : output) {
         ASSERT_EQ(static_cast<float>(value), 15.0f);
     }

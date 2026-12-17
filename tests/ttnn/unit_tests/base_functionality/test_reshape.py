@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import math
 import pytest
 import torch
@@ -9,7 +10,12 @@ import torch
 import ttnn
 from ttnn.tools import trace_allocation_tracker
 
-from tests.ttnn.utils_for_testing import assert_with_pcc, assert_equal
+from tests.ttnn.utils_for_testing import (
+    assert_equal,
+    assert_program_cache_miss,
+    assert_with_pcc,
+    program_cache_misses_forbidden,
+)
 from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
@@ -61,11 +67,7 @@ def test_view_buffer_unique_id_after_root_force_deallocated(device, expect_error
         ((10, 20), (20, 10)),
     ],
 )
-@pytest.mark.parametrize("enable_cache", [True])
-def test_ttnn_reshape_with_cache(device, enable_cache, input_shape, output_shape):
-    if not enable_cache:
-        device.disable_program_cache()
-
+def test_ttnn_reshape_with_cache(device, input_shape, output_shape):
     a = torch.randn(input_shape, dtype=torch.bfloat16)
     b = torch.randn(input_shape, dtype=torch.bfloat16)
 
@@ -88,11 +90,7 @@ def test_ttnn_reshape_with_cache(device, enable_cache, input_shape, output_shape
         ((10, 20), (20, 10)),
     ],
 )
-@pytest.mark.parametrize("enable_cache", [True])
-def test_tensor_reshape_with_cache(device, enable_cache, input_shape, output_shape):
-    if not enable_cache:
-        device.disable_and_clear_program_cache()
-
+def test_tensor_reshape_with_cache(device, input_shape, output_shape):
     a = torch.randn(input_shape, dtype=torch.bfloat16)
     b = torch.randn(output_shape, dtype=torch.bfloat16)
 
@@ -433,8 +431,7 @@ def run_reshape_hw_rm_with_program_cache(device, n, c, h, w):
     input_tensor = ttnn.from_torch(
         torch_input_tensor, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
     )
-    with device.cache_entries_counter.measure():
-        output_tensor = ttnn.reshape_on_device(input_tensor, n, c, h // 2, w * 2, memory_config=ttnn.L1_MEMORY_CONFIG)
+    output_tensor = ttnn.reshape_on_device(input_tensor, n, c, h // 2, w * 2, memory_config=ttnn.L1_MEMORY_CONFIG)
     output_tensor = ttnn.to_torch(output_tensor)
 
     assert_equal(torch_output_tensor, output_tensor)
@@ -445,8 +442,10 @@ def run_reshape_hw_rm_with_program_cache(device, n, c, h, w):
 @pytest.mark.parametrize("h", [256])
 @pytest.mark.parametrize("w", [8])
 def test_reshape_hw_rm_with_program_cache(device, n, c, h, w):
-    for _ in range(2):
-        run_reshape_hw_rm_with_program_cache(device, n, c, h, w)
+    for i in range(2):
+        # The second run must hit the program cached by the first.
+        with program_cache_misses_forbidden(device) if i > 0 else contextlib.nullcontext():
+            run_reshape_hw_rm_with_program_cache(device, n, c, h, w)
         # dummy tensor to change tensor alloc
         dummy_shape = [1, 1, 32, 32]
         py_dummy_tensor = torch.randn(dummy_shape)
@@ -457,7 +456,6 @@ def test_reshape_hw_rm_with_program_cache(device, n, c, h, w):
             device=device,
             memory_config=ttnn.L1_MEMORY_CONFIG,
         )
-    assert device.cache_entries_counter.total == 1
 
 
 def test_reshape_on_device_tile_same_padded_shape_different_alignment(device):
@@ -483,9 +481,9 @@ def test_reshape_on_device_tile_same_padded_shape_different_alignment(device):
     expected = [ttnn.to_torch(ttnn.reshape_on_device(t, 1, 1, 15, 128)) for t in (tt_default, tt_explicit)]
     device.enable_program_cache()
 
-    with device.cache_entries_counter.measure():
-        outputs = [ttnn.to_torch(ttnn.reshape_on_device(t, 1, 1, 15, 128)) for t in (tt_default, tt_explicit)]
-    assert device.cache_entries_counter.total == 1
+    outputs = [ttnn.to_torch(ttnn.reshape_on_device(tt_default, 1, 1, 15, 128))]
+    with program_cache_misses_forbidden(device):
+        outputs.append(ttnn.to_torch(ttnn.reshape_on_device(tt_explicit, 1, 1, 15, 128)))
     for output, reference in zip(outputs, expected):
         assert torch.equal(output, reference)
 
@@ -1317,11 +1315,11 @@ def test_reshape_rm_padded_shape_is_new_program(device, padded_widths):
     )
     logical_shape = ttnn.Shape([1, 1, 32, 30])
     expected = torch_input.reshape(1, 1, 32, 30)
-    entries = device.num_program_cache_entries()
-    for i, padded_width in enumerate(padded_widths):
-        tt_out = ttnn.reshape(tt_input, logical_shape, ttnn.Shape([1, 1, 32, padded_width]))
+    for padded_width in padded_widths:
+        padded_shape = ttnn.Shape([1, 1, 32, padded_width])
+        assert_program_cache_miss(device, lambda: ttnn.reshape(tt_input, logical_shape, padded_shape))
+        tt_out = ttnn.reshape(tt_input, logical_shape, padded_shape)
         assert list(tt_out.padded_shape) == [1, 1, 32, padded_width]
-        assert device.num_program_cache_entries() == entries + i + 1
         assert_equal(expected, ttnn.to_torch(tt_out))
 
 
@@ -1349,7 +1347,6 @@ def test_reshape_rm_nonclean_dest_slots_track_l1_pressure(device):
         ttnn.deallocate(tt_out)
 
     run()
-    entries = device.num_program_cache_entries()
 
     view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
     tiles_per_bank = (view.largest_contiguous_bytes_free_per_bank - 40 * 1024) // (32 * 32 * 2)
@@ -1364,13 +1361,13 @@ def test_reshape_rm_nonclean_dest_slots_track_l1_pressure(device):
     )
     try:
         # Only ~3 slots fit now: a different program, not a hit on the 8-slot one.
+        assert_program_cache_miss(device, run)
         run()
-        assert device.num_program_cache_entries() == entries + 1
     finally:
         ttnn.deallocate(hog)
     # With L1 free again the 8-slot program is a hit.
-    run()
-    assert device.num_program_cache_entries() == entries + 1
+    with program_cache_misses_forbidden(device):
+        run()
 
 
 def test_quasar_reshape_rm_unit_last_dim(device):
@@ -1413,7 +1410,6 @@ def test_quasar_reshape_rm_nonclean_dest_slots_track_l1_pressure(device):
         ttnn.deallocate(tt_out)
 
     run()
-    entries = device.num_program_cache_entries()
 
     view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
     tiles_per_bank = (view.largest_contiguous_bytes_free_per_bank - 40 * 1024) // (32 * 32 * 2)
@@ -1428,13 +1424,13 @@ def test_quasar_reshape_rm_nonclean_dest_slots_track_l1_pressure(device):
     )
     try:
         # Only ~3 slots fit now: a different program, not a hit on the 8-slot one.
+        assert_program_cache_miss(device, run)
         run()
-        assert device.num_program_cache_entries() == entries + 1
     finally:
         ttnn.deallocate(hog)
     # With L1 free again the 8-slot program is a hit.
-    run()
-    assert device.num_program_cache_entries() == entries + 1
+    with program_cache_misses_forbidden(device):
+        run()
 
 
 def test_reshape_rejects_overflowing_volume(device, expect_error):

@@ -128,11 +128,10 @@ TEST_F(ScalarLhsBinaryFixture, OmittedFastApproximateModeMatchesTensorFirstDefau
     // overloads must default it the same way as their tensor-first counterparts. Python cannot show
     // this: its bindings always pass an explicit value.
     //
-    // Asserted on program-cache entries rather than output values. The mode selects a different
-    // compiled kernel, so an omitted mode sharing an entry with an explicit true is exact evidence
+    // Asserted on program-cache hits rather than output values. The mode selects a different
+    // compiled kernel, so an omitted mode hitting the explicit-true program is exact evidence
     // that it resolved to true, whereas comparing outputs would pass even if FPU and SFPU happen to
     // agree bit-for-bit on this operand pair.
-    device.enable_program_cache();
     device.clear_program_cache();
 
     const auto input_tensor = ttnn::full(shape, 3.0f, DataType::BFLOAT16, ttnn::TILE_LAYOUT, device);
@@ -140,34 +139,27 @@ TEST_F(ScalarLhsBinaryFixture, OmittedFastApproximateModeMatchesTensorFirstDefau
 
     ttnn::subtract(
         scalar, input_tensor, std::nullopt, std::nullopt, std::nullopt, {}, {}, {}, /*fast_and_approximate_mode=*/true);
-    const auto after_explicit_true = device.num_program_cache_entries();
 
-    ttnn::subtract(scalar, input_tensor);
-    TT_FATAL(
-        device.num_program_cache_entries() == after_explicit_true,
-        "an omitted fast_and_approximate_mode must reuse the explicit-true program, got {} entries vs {}",
-        device.num_program_cache_entries(),
-        after_explicit_true);
+    // An omitted fast_and_approximate_mode must reuse the explicit-true program.
+    {
+        const auto forbid = forbid_program_cache_misses(device);
+        ttnn::subtract(scalar, input_tensor);
+    }
 
-    // The counterpart: an explicit false is a different kernel, so it must add an entry. Without this
-    // the assertion above would also hold if the mode had stopped affecting kernel selection at all.
-    ttnn::subtract(
-        scalar,
-        input_tensor,
-        std::nullopt,
-        std::nullopt,
-        std::nullopt,
-        {},
-        {},
-        {},
-        /*fast_and_approximate_mode=*/false);
-    TT_FATAL(
-        device.num_program_cache_entries() == after_explicit_true + 1,
-        "an explicit false must compile its own program, got {} entries vs {}",
-        device.num_program_cache_entries(),
-        after_explicit_true + 1);
-
-    device.disable_and_clear_program_cache();
+    // The counterpart: an explicit false is a different kernel, so it must miss. Without this
+    // the check above would also hold if the mode had stopped affecting kernel selection at all.
+    expect_program_cache_miss(device, [&] {
+        ttnn::subtract(
+            scalar,
+            input_tensor,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            {},
+            {},
+            {},
+            /*fast_and_approximate_mode=*/false);
+    });
 }
 
 using ScalarLhsCompare = std::function<Tensor(float, const Tensor&)>;

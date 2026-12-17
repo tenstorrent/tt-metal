@@ -282,69 +282,73 @@ Then you can **omit** `compute_program_hash` entirely. The default implementatio
 
 ## Testing Your Hash Implementation
 
-### Test Pattern 1: Cache Hit Test (Same Structure, Different Addresses)
+Check what the op computes and whether a call hits or misses the cache, not how many entries the cache
+holds. Entry counts depend on what ran earlier on the same device and on how the op splits into programs.
+Use the helpers in `tests/ttnn/utils_for_testing.py`:
 
-Test that programs with the same structure but different buffer addresses reuse the cache:
+- `program_cache_misses_forbidden(device)`: a context manager. An op that misses inside it throws and
+  names itself.
+- `assert_program_cache_miss(device, run)`: requires `run()` to miss. The miss throws before any program
+  is built, so call `run()` again afterwards to build it and check its output.
+
+In C++ gtests, `forbid_program_cache_misses(device)` and `expect_program_cache_miss(device, run)` in
+`tests/ttnn/unit_tests/gtests/ttnn_test_fixtures.hpp` do the same.
+
+### Test Pattern 1: Cache Hit Test (Same Structure, Different Addresses and Values)
+
+Run the op twice on fresh tensors of the same spec holding different values, with the first call's
+tensors still alive, and check both outputs. The second call runs with misses forbidden:
 
 ```python
 def test_operation_cache_address(device, ...):
-    # Test that program cache updates the addresses of the inputs
-    grid_size = device.compute_with_storage_grid_size()
-    dummy = []
-    for _ in range(3):
-        # Create new tensors with different addresses but same structure
-        dummy.append(ttnn.from_torch(torch.randn(input_shape), device=device, layout=ttnn.TILE_LAYOUT))
-        run_operation_test(device, ...)
-
-    # Should have only 1 cache entry (same program structure)
-    assert device.num_program_cache_entries() == 1
+    keep = []  # the first call's tensors stay allocated, so the second call gets other addresses
+    for i in range(2):
+        torch_input = torch.randn(input_shape)
+        input_tensor = ttnn.from_torch(torch_input, device=device, layout=ttnn.TILE_LAYOUT)
+        with program_cache_misses_forbidden(device) if i > 0 else contextlib.nullcontext():
+            output_tensor = ttnn.my_op(input_tensor, ...)
+        keep += [input_tensor, output_tensor]
+        assert_with_pcc(torch_my_op(torch_input), ttnn.to_torch(output_tensor))
 ```
+
+Only comparing the second call's output with the reference catches a hit that replays stale addresses
+or scalars.
 
 ### Test Pattern 2: Cache Miss Test (Different Structure)
 
-Test that programs with different structure create separate cache entries:
+A change that affects program structure must miss:
 
 ```python
 def test_operation_cache_hash(device, ...):
-    # Test that program cache does not reuse the same program for different inputs
-    grid_size = device.compute_with_storage_grid_size()
-    dummy = []
-    for i in range(2):
-        # Change something that affects program structure
-        new_shape = (input_shape[0], input_shape[1] * (i + 1), ...)
-        dummy.append(ttnn.from_torch(torch.randn(new_shape), device=device, layout=ttnn.TILE_LAYOUT))
-        run_operation_test(device, new_shape, ...)
-
-    # Should have 2 cache entries (different program structures)
-    assert device.num_program_cache_entries() == 2
+    ttnn.my_op(make_input(device, input_shape), ...)
+    new_shape = (input_shape[0], input_shape[1] * 2, ...)
+    new_input = make_input(device, new_shape)
+    assert_program_cache_miss(device, lambda: ttnn.my_op(new_input, ...))
+    check_output(ttnn.my_op(new_input, ...))
 ```
 
 ### Test Pattern 3: Runtime-Only Changes (Cache Hit)
 
-Test that changing runtime-only values (like seed) doesn't create new cache entries:
+Changing a runtime-only value (like a seed) must hit, and the new value must take effect:
 
 ```python
 def test_operation_cache_runtime_only(device, ...):
-    # Test that changing runtime-only values doesn't create new cache entries
-    for seed in [42, 123, 456]:
-        run_operation_test(device, ..., seed=seed)
-
-    # Should have only 1 cache entry (seed doesn't affect program structure)
-    assert device.num_program_cache_entries() == 1
+    run_operation_test(device, ..., seed=42)
+    with program_cache_misses_forbidden(device):
+        for seed in [123, 456]:
+            run_operation_test(device, ..., seed=seed)  # checks the output for this seed
 ```
 
 ### Test Pattern 4: Compile-Time Changes (Cache Miss)
 
-Test that changing compile-time values creates new cache entries:
+Changing a compile-time value must miss:
 
 ```python
 def test_operation_cache_compile_time(device, ...):
-    # Test that changing compile-time values creates new cache entries
-    for prob in [0.1, 0.5, 0.9]:
+    run_operation_test(device, ..., prob=0.1)
+    for prob in [0.5, 0.9]:
+        assert_program_cache_miss(device, lambda: run_operation_test(device, ..., prob=prob))
         run_operation_test(device, ..., prob=prob)
-
-    # Should have 3 cache entries (prob affects compile-time args)
-    assert device.num_program_cache_entries() == 3
 ```
 
 ## Checklist
@@ -375,7 +379,7 @@ Use this checklist to verify your hash implementation:
 - [ ] Verified `compute_program_hash` includes `program_factory.index()`
 - [ ] Verified each factory's hash includes all its structure-affecting values
 - [ ] Written tests for each factory variant
-- [ ] Written test that verifies different factories create different cache entries
+- [ ] Written test that verifies switching factories misses the cache
 
 ## Common Issues
 

@@ -5,10 +5,14 @@
 #pragma once
 
 #include <algorithm>
+#include <exception>
 #include <functional>
 #include <random>
+#include <string_view>
 
 #include "gtest/gtest.h"
+
+#include <tt_stl/cleanup.hpp>
 
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/discovery/cluster.hpp>
@@ -169,5 +173,26 @@ protected:
         }
     }
 };
+
+// Forbids program cache misses until the returned object goes out of scope: an op that misses throws and names
+// itself. Use it around a call that must reuse a cached program.
+[[nodiscard]] inline auto forbid_program_cache_misses(MeshDevice& device) {
+    device.set_program_cache_misses_allowed(false);
+    return ttsl::make_cleanup([&device] { device.set_program_cache_misses_allowed(true); });
+}
+
+// Requires run() to miss the program cache. It runs with misses forbidden, so the miss throws before any program
+// is built or launched; call run() again afterwards to build and check it.
+template <typename Run>
+void expect_program_cache_miss(MeshDevice& device, Run&& run) {
+    try {
+        const auto forbid = forbid_program_cache_misses(device);
+        run();
+    } catch (const std::exception& e) {
+        EXPECT_NE(std::string_view(e.what()).find("cache misses are forbidden"), std::string_view::npos) << e.what();
+        return;
+    }
+    ADD_FAILURE() << "expected a program cache miss, but every op hit the cache";
+}
 
 }  // namespace ttnn

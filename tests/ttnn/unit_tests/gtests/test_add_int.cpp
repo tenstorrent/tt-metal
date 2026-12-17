@@ -223,24 +223,29 @@ class AddUnaryScalarCacheFixture : public TTNNFixtureWithSuiteDevice<AddUnarySca
 TEST_F(AddUnaryScalarCacheFixture, FloatTensorSharesProgramAcrossScalarTypes) {
     auto& device = *device_;
     const auto input_tensor = ttnn::full(ttnn::Shape({32, 64}), 3.0f, DataType::BFLOAT16, ttnn::TILE_LAYOUT, device);
-    device.enable_program_cache();
     device.clear_program_cache();
 
     ttnn::add_sfpu(input_tensor, 128.0f);
-    const auto entries = device.num_program_cache_entries();
-    ttnn::add_sfpu(input_tensor, 128);
-    ttnn::add_sfpu(input_tensor, 128u);
+    {
+        const auto forbid = forbid_program_cache_misses(device);
+        ttnn::add_sfpu(input_tensor, 128);
+        ttnn::add_sfpu(input_tensor, 128u);
+    }
+    expect_program_cache_miss(device, [&] { ttnn::sub_sfpu(input_tensor, 128.0f); });
     ttnn::sub_sfpu(input_tensor, 128.0f);
-    const auto entries_with_sub = device.num_program_cache_entries();
-    ttnn::sub_sfpu(input_tensor, 128);
+    {
+        const auto forbid = forbid_program_cache_misses(device);
+        ttnn::sub_sfpu(input_tensor, 128);
+    }
+    expect_program_cache_miss(device, [&] { ttnn::sub_sfpu(128.0f, input_tensor); });
     ttnn::sub_sfpu(128.0f, input_tensor);
-    const auto entries_with_rsub = device.num_program_cache_entries();
-    ttnn::sub_sfpu(128, input_tensor);
-    const auto output = ttnn::add_sfpu(input_tensor, 5).cpu().to_vector<bfloat16>();
+    std::vector<bfloat16> output;
+    {
+        const auto forbid = forbid_program_cache_misses(device);
+        ttnn::sub_sfpu(128, input_tensor);
+        output = ttnn::add_sfpu(input_tensor, 5).cpu().to_vector<bfloat16>();
+    }
 
-    EXPECT_EQ(device.num_program_cache_entries(), entries_with_rsub);
-    EXPECT_EQ(entries_with_rsub, entries_with_sub + 1);
-    EXPECT_EQ(entries_with_sub, entries + 1);
     for (const auto value : output) {
         ASSERT_EQ(static_cast<float>(value), 8.0f);
     }
