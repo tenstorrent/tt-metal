@@ -3470,6 +3470,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """Whether a full-grid stage lays its rows out in VSA's 4x4x4 tiles though VSA is off."""
         return False
 
+    def _tile_warm(self, geometry) -> bool:
+        """Whether the programs of the routing `_tile_stage` binds for this geometry are compiled at its rung."""
+        return True
+
     def _tile_stage(self, transformer, geometry, traced: bool) -> None:
         """Called once per denoising stage, before its forwards, with its tile geometry (None: the packed order)."""
 
@@ -5349,9 +5353,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # The table's programs at the pinned rows are not the pins': the first request `_balanced_pins_at` turns down
         # at a warm rung compiles them untraced, as a cold rung does, before `block_stack` captures its trace key.
         # So does the first request of a condition-video buffer: it binds the buffer and compiles its programs.
+        # And the first stage of a tile routing a subclass binds (`_tile_warm`): its attention runs other programs.
         cond_video, cond_rows = self._condition_video_buffer(num_cond, caps.condition_video_rows)
         cond_bound = cond_video.value is not None
-        warm = (state.warm if rows_pins else state.warm_table) and cond_bound
+        warm = (state.warm if rows_pins else state.warm_table) and cond_bound and self._tile_warm(vsa_geometry)
         traced = self.trace_denoise and warm
         if self.trace_denoise and not warm:
             self._release_traces_for_recapture()

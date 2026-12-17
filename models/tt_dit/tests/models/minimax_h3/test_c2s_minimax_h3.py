@@ -520,6 +520,7 @@ def test_c2s_full_default_path_is_untouched():
     assert MiniMaxH3Pipeline._tile_layout(SimpleNamespace()) is False
     assert MiniMaxH3FlashPipeline._c2s == "off" and MiniMaxH3FlashPipeline._c2s_late is False
     stage = SimpleNamespace(_c2s_late=False, _c2s_bound=False)
+    assert MiniMaxH3FlashPipeline._tile_warm(stage, object()) and MiniMaxH3Pipeline._tile_warm(stage, object())
     assert MiniMaxH3FlashPipeline._tile_stage(stage, object(), None, False) is None
     assert MiniMaxH3Pipeline._tile_stage(SimpleNamespace(), object(), None, False) is None
 
@@ -542,6 +543,7 @@ def test_c2s_full_keeps_one_buffer_pair_and_one_trace_key_per_rung(monkeypatch, 
         _c2s_bound=False,
         _c2s_held=None,
         _c2s_host=None,
+        _c2s_warm=frozenset(),
         transformer_config={"num_attention_heads": 6},
         tp_factor=2,
         sp_factor=_SMALL_SP,
@@ -561,6 +563,7 @@ def test_c2s_full_keeps_one_buffer_pair_and_one_trace_key_per_rung(monkeypatch, 
         assert torch.equal(bound[-1][1]["block_mask"], expected[0])
         assert torch.equal(bound[-1][1]["block_counts"], expected[1])
     assert len(stage._c2s_held) == 1 and len({key for key, _routing in bound}) == 1
+    assert stage._c2s_warm == {small_geometry.padded_len}
     assert sum("C2S local window" in line for line in lines) == 2  # the host mask is built once per geometry
     stage._c2s_late = False
     MiniMaxH3FlashPipeline._tile_stage(stage, transformer, small_geometry, True)

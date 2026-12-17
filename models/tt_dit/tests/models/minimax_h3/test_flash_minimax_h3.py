@@ -387,6 +387,19 @@ def test_a_file_model_that_adopts_flash_drops_its_file_until_release(tmp_path):
     assert vars(pipeline) == before, "the file, its layout, time table and step heads are the model's own again"
 
 
+def test_release_drops_what_c2s_mode_full_kept(tmp_path, monkeypatch):
+    """Mode full keeps a host mask, device buffers and the attention's dispatch record: none outlives Flash."""
+    pipeline = _built_base_pipeline()
+    before = dict(vars(pipeline))
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
+    pipeline._c2s, pipeline._c2s_late, pipeline._c2s_bound = "full", True, True
+    pipeline._c2s_host, pipeline._c2s_held, pipeline._c2s_warm = object(), {(): object()}, frozenset({1024})
+    monkeypatch.setattr(ta, "dispatch_record", [])
+
+    MiniMaxH3FlashPipeline.release(pipeline)
+    assert vars(pipeline) == before and ta.dispatch_record is None
+
+
 class _Embedder:
     def __init__(self, **kwargs):
         self.linear_1 = SimpleNamespace(in_features=256, out_features=40)

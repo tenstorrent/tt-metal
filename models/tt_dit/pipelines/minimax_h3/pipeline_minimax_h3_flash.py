@@ -114,6 +114,7 @@ _ADOPT_SAVES = (
     "video_shift audio_shift transformer_file transformer_layout _adaln_t_table _pdd _pdd_active bucket_ladder".split()
 )
 _FLASH_STATE = "flash_subfolder flash_dir flash_layout _flash_config _flash_digest _flash_time_embedding".split()
+_C2S_STATE = "_c2s _c2s_late _c2s_host _c2s_held _c2s_bound _c2s_warm".split()
 
 
 @dataclass(frozen=True)
@@ -318,6 +319,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _c2s_host = None  # mode full: (`local_mask_key`, host mask, host counts) of the latest full-grid stage
     _c2s_held = None  # mode full: buffer shapes -> the mask's and the counts' device buffers, one pair per rung
     _c2s_bound = False  # mode full: whether the transformer holds a local routing from an earlier stage
+    _c2s_warm: frozenset[int] = frozenset()  # mode full: the rungs whose local attention programs are compiled
 
     # A reference voice is encoded zero-padded to the fixed 604 hops, as the base pipeline does. Its own-length rows
     # (the authors' encode, commit 0ef5cfaa8ead) made Flash's voice clips unintelligible from the same noise (task
@@ -458,6 +460,9 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         previous, overwritten = pipeline._adopted_from
         for name in (*_FLASH_STATE, "_adopted_from"):
             delattr(pipeline, name)
+        for name in _C2S_STATE:  # mode full's host mask, its device buffers and what it bound: set only once it ran
+            vars(pipeline).pop(name, None)
+        attention_minimax_h3.dispatch_record = None
         for name, value in overwritten.items():
             setattr(pipeline, name, value)
         pipeline.__class__ = previous
@@ -588,6 +593,12 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def _tile_layout(self) -> bool:
         return self._c2s_late
 
+    def _tile_warm(self, geometry) -> bool:
+        """Mode `full`: the local attention's programs are not the dense ones, and its routing is a trace key of its
+        own. The first full-grid stage at a rung compiles them untraced, as a cold rung does, before `block_stack`
+        captures that key."""
+        return not self._c2s_late or geometry is None or geometry.padded_len in self._c2s_warm
+
     def _tile_stage(self, transformer, geometry, traced: bool) -> None:
         """Mode `full`: bind the late local attention's block mask for a full-grid stage, unbind it for any other.
 
@@ -621,6 +632,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             state.update(on_device, traced=traced)
         transformer.set_local_routing({"block_mask": mask_state.value, "block_counts": counts_state.value}, shapes)
         self._c2s_bound = True
+        self._c2s_warm |= {geometry.padded_len}
         self._log(
             f"C2S full-grid stage at rung {geometry.padded_len}: local attention bound ({'traced' if traced else 'untraced'})"
         )

@@ -60,6 +60,7 @@ def _fake_pipeline(*, trace_denoise):
         _padded_length=lambda seq_len: seq_len,
         _step_endpoints=lambda scheduler, audio_scheduler: None,
         _before_denoise=lambda rung, canvas, steps: None,
+        _tile_warm=lambda geometry: True,
         _tile_stage=lambda transformer, geometry, traced: None,
         _set_sol_attention=lambda *args, **kwargs: None,
         _is_sol_dense_step=lambda *args, **kwargs: False,
@@ -220,6 +221,78 @@ def test_the_first_request_of_a_condition_video_buffer_on_a_warm_rung_runs_untra
     assert traced == [True, False, True]
     assert transformer.release_traces.call_count == 1
     assert pm.ttnn.copy.call_args_list.count(((bound, bound),)) == 1
+
+
+def test_the_first_local_stage_of_c2s_full_on_a_warm_rung_runs_untraced_once(monkeypatch, expect_error):
+    """Mode full's late local attention runs the sparse op's programs under a trace key of its own, and `block_stack`
+    captures a new trace key with no prep run: the first full-grid stage at a warm rung releases the denoise traces
+    and runs untraced, as a cold rung. The next is traced, and so is a request with the key off."""
+    from ....pipelines.minimax_h3 import pipeline_minimax_h3_flash as pf
+    from ....pipelines.minimax_h3.vsa_geometry import build_vsa_geometry, vsa_min_padded_len
+
+    monkeypatch.delenv(pm._RECAPTURE_KEEPS_AUDIO_ENV, raising=False)
+    monkeypatch.setattr(pm, "ttnn", MagicMock())
+    monkeypatch.setattr(pf, "StateTensor", MagicMock)
+    monkeypatch.setattr(pf, "from_torch", lambda host, **kwargs: host)
+    stub, traced, bound = MagicMock(), [], []
+
+    def log(message):
+        if message.startswith("denoise breakdown"):  # the line `_denoise` logs once its steps have run
+            raise LookupError("steps ran")
+        if message.startswith("C2S full-grid stage"):
+            bound.append(message.rsplit("(", 1)[1])
+
+    class Geometry:  # a real tile geometry; the stubbed slot routing has no rows to permute
+        def __init__(self, real):
+            self.real = real
+
+        def __getattr__(self, name):
+            return getattr(self.real, name)
+
+        def permute_metadata(self, rows):
+            return rows
+
+    grid, segments = (8, 8, 8), (40,)
+    padded = vsa_min_padded_len(segments, grid, 4)
+    geometry = Geometry(build_vsa_geometry(segments, grid, sp_factor=4, padded_len=padded))
+    fake = _fake_pipeline(trace_denoise=True)
+    fake._request_state = MagicMock(warm=True, warm_table=True, tile_rows=False)
+    transformer = fake._transformer = MagicMock(
+        side_effect=lambda **inputs: traced.append(inputs["traced"]) or (stub, stub)
+    )
+    stubbed = "_tt_cond_video _tt_video _tt_audio _tt_timestep _tt_logical_n _tt_video_out_idx _tt_audio_out_idx"
+    vars(fake).update(
+        dict.fromkeys(f"{stubbed} _pad_host_rows _logical_length _output_indices _before_step".split(), stub),
+        _balanced_pins_at=lambda rung, canvas: True,
+        _log=log,
+        mesh_device=None,
+        use_persistent_ccl_buffers=True,
+        _index_shape_key=None,
+        _adaln_segment=lambda *args: None,
+        _timestep_inputs=lambda levels: (stub, None),
+        _step_cache=lambda *args: (None, None),
+        vsa_config=None,
+        _vsa_geometry=lambda *args: geometry,
+        _tile_warm=lambda geometry: pf.MiniMaxH3FlashPipeline._tile_warm(fake, geometry),
+        _tile_stage=lambda *args: pf.MiniMaxH3FlashPipeline._tile_stage(fake, *args),
+        _c2s_late=True,
+        _c2s_bound=False,
+        _c2s_held=None,
+        _c2s_host=None,
+        _c2s_warm=frozenset(),
+        transformer_config={"num_attention_heads": 8},
+        tp_factor=2,
+        sp_axis=0,
+    )
+    request = dict(vsa_grid=grid, steps=1, stops=(LookupError, "steps ran"))
+    for late in (True, True, False):
+        fake._c2s_late = late
+        _denoise_until_metadata(fake, monkeypatch, expect_error, **request)
+    assert traced == [False, True, True]
+    assert bound == ["untraced)", "traced)"]
+    assert transformer.release_traces.call_count == 1
+    assert transformer.set_local_routing.call_args_list[-1].args == (None,)
+    assert fake._c2s_warm == {padded}
 
 
 def test_release_traces_still_drops_the_audio_tpad_masks():
