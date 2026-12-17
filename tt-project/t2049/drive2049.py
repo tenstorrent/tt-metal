@@ -69,6 +69,10 @@ REQUEST_KEYS = ("MINIMAX_H3_FLASH_LOWRES_JOB", "MINIMAX_H3_LOWRES_STEPS", "MINIM
                 "MINIMAX_H3_FLASH_STEPS_JOB", "H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_DENSE_LAYERS",
                 "H3_SOL_SPARSE_STEPS", "H3_SOL_SPARSE_STEPS_JOB", "H3_SOL_DENSE_JOB", "H3_SOL_DENSE_STEPS_JOB",
                 "H3_SOL_POOLED", "H3_SOL_SINKS", "H3_SOL_PRESET", "H3_SOL_COUNT_LOWRES")
+# Stage diag (the arm's clips of the pair job broke): the arm again after a dense clip, and the arm with a host
+# bicubic hand-off in place of the device upscaler.
+ARMS["S2"] = dict(ARMS["S"])
+ARMS["SB"] = {**ARMS["S"], "MINIMAX_H3_LOWRES_UPSCALE": "bicubic"}
 CELLS = [(c.split(":")[0], int(s)) for c in os.environ["T2049_CELLS"].split() for s in c.split(":")[1].split(",")]
 assert CELLS and all(a in ARMS for a, _ in CELLS), CELLS
 ENV_KEYS = ("TT_METAL_HOME", "LD_LIBRARY_PATH", "PYTHONPATH", "TT_DIT_CACHE_DIR", "MINIMAX_H3_MODEL_PATH",
@@ -85,7 +89,7 @@ NOISE_KEYS = ("video", "audio", "cond_anchor", "cond_first", "cond_rows", "shape
 
 # What the small stage did in the request being rendered: the pipeline's two noise helpers are wrapped. The tensors
 # are copied inside the clip's seconds (probe_s says how long that took) and hashed after the clip returned.
-SEEN = {"noise": [], "handoff": [], "probe_s": 0.0}
+SEEN = {"noise": [], "handoff": [], "probe_s": 0.0, "latent": None}
 _NOISE_ROWS, _HANDOFF_ROWS = pm.lowres_noise_rows, pm.lowres_handoff_rows
 
 
@@ -118,6 +122,33 @@ def _handoff_rows(*a, **kw):
 pm.lowres_noise_rows, pm.lowres_handoff_rows = _noise_rows, _handoff_rows
 
 
+def _frame_stats(t, frames):
+    """Per latent frame, the largest magnitude and the spread of a block of rows: where a latent goes out of range."""
+    try:
+        x = t.detach().float().reshape(frames, -1)
+        return {"absmax": [round(float(v), 3) for v in x.abs().amax(dim=1)],
+                "std": [round(float(v), 4) for v in x.std(dim=1)], "finite": bool(pm.torch.isfinite(x).all())}
+    except Exception as exc:  # noqa: BLE001 (a probe never breaks a render)
+        return {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+
+
+_DECODE_VIDEO = pm.MiniMaxH3Pipeline._decode_video
+
+
+def _decode_video(self, vae, rows, num_latent_frames, *a, **kw):
+    """Stage diag: the rows the decoder gets, per latent frame (its leading condition rows left out)."""
+    try:
+        cond = int(a[2]) if len(a) > 2 else int(kw.get("num_condition_video_rows", 0))
+        SEEN["latent"] = _frame_stats(rows[cond:] if rows.ndim == 2 else rows[:, cond:], int(num_latent_frames))
+    except Exception as exc:  # noqa: BLE001
+        SEEN["latent"] = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    return _DECODE_VIDEO(self, vae, rows, num_latent_frames, *a, **kw)
+
+
+if STAGE == "diag":
+    pm.MiniMaxH3Pipeline._decode_video = _decode_video
+
+
 def _hash(t):
     try:
         return d._sha(t)
@@ -136,8 +167,12 @@ def _small(lines):
     for c in calls["noise"]:  # the small rows are cut from the request's own draw: which block, and is it that tensor
         c["of"] = "video" if c["frames"] == frames else "condition"
         c["in_is_request_video"], c["in_is_request_cond_first"] = c["in_sha"] == video, c["in_sha"] == cond
-    for c in calls["handoff"]:
+    for c, raw in zip(calls["handoff"], SEEN["handoff"]):
         c["noise_is_request_video"] = c["noise_sha"] == video
+        if STAGE == "diag":  # the small stage's estimate, the upscaled latent (taken back out of the hand-off) and the hand-off
+            up = (raw["_out"].float() - raw["sigma"] * raw["_noise"].float()) / (1.0 - raw["sigma"])
+            c["stats"] = {"small": _frame_stats(raw["_small"], raw["frames"]), "up": _frame_stats(up, raw["frames"]),
+                          "out": _frame_stats(raw["_out"], raw["frames"])}
     pic = [[c["frames"], *c["to"]] for c in calls["noise"] if c["of"] == "condition"]
     vid = [[c["frames"], *c["to"]] for c in calls["noise"] if c["of"] == "video"]
     m = next(filter(None, map(SMALL_LINE.search, lines)), None)
@@ -163,7 +198,7 @@ def _reject(arm, row, dense):
     h = small["handoff"][0]
     if small["stage"][0] != 1 or small["stage"][2:] != SMALL_HW:
         return f"the small stage is not the arm's: {small['line']}"
-    if h["from"] != SMALL_HW or h["to"] != FULL_HW or h["mode"] != "learned" or abs(h["sigma"] - SIGMA) > 1e-4:
+    if h["from"] != SMALL_HW or h["to"] != FULL_HW or h["mode"] != ARMS[arm]["MINIMAX_H3_LOWRES_UPSCALE"] or abs(h["sigma"] - SIGMA) > 1e-4:
         return f"the hand-off is not the arm's: {h['from']} to {h['to']}, mode {h['mode']}, sigma {h['sigma']}"
     if small["picture_shape"] not in (None, [1, *SMALL_HW]):
         return f"the start picture's small rows are {small['picture_shape']}, not {[1, *SMALL_HW]}"
@@ -285,7 +320,7 @@ def _run(mesh_device):
     if bad:
         return refuse(f"arm {' '.join(bad)} is marked failed by an earlier job: read its results.jsonl, then remove "
                       f"{base}/<arm>/failed to run it again")
-    wants_small = any(a == "S" for a, _ in todo)
+    wants_small = any(a != "D" for a, _ in todo)
     up = os.environ.get(UPSCALER_ENV, "")
     if wants_small and not (up and Path(up).is_file()):
         return refuse(f"{UPSCALER_ENV} is not set to a file ({up!r}): arm S needs the learned upscaler at the load")
@@ -344,7 +379,7 @@ def _run(mesh_device):
         root = d.ROOT = base / arm
         root.mkdir(parents=True, exist_ok=True)
         need = 90.0 if not state["calls"] else (state["wall"] or 20.0) * 1.3 + 30.0
-        need += 40.0 if arm == "S" and warm else 0.0  # the small forward's and the upscaler's first run in a process
+        need += 40.0 if arm != "D" and warm else 0.0  # the small forward's and the upscaler's first run in a process
         left = d.DEADLINE - time.time() if d.DEADLINE else None
         if d._stop_asked() or (left is not None and left < need):
             why = "stop asked" if d._stop_asked() else f"{left:.0f} s left, {need:.0f} needed"
@@ -352,7 +387,7 @@ def _run(mesh_device):
             (base / "stopped").write_text(f"before arm {arm} seed {seed}: {why}\n")
             return "stop"
         _set_env(arm)
-        SEEN.update(noise=[], handoff=[], probe_s=0.0)
+        SEEN.update(noise=[], handoff=[], probe_s=0.0, latent=None)
         st.clear()
         st.update(steps=[], sections=[], t1=time.time())
         del d.KEPT[:]
@@ -402,6 +437,10 @@ def _run(mesh_device):
                                      "same" if all(row["noise"].get(k) == dense.get(k) for k in NOISE_KEYS) else "differs")
         if why is not None:
             row["rejected"] = "prerequisite missing: " + why
+        row["latent"] = SEEN.get("latent")
+        if STAGE == "diag" and frames.ndim == 3 and frames.shape[1] >= d.H:  # where frames break, unsaved clips too
+            row["y"] = [round(float(v), 3) for v in frames[:, :d.H].mean(axis=(1, 2), dtype=np.float64)]
+            row["hf"] = [round(float(np.abs(np.diff(f[:d.H:4].astype(np.int16), axis=1)).mean()), 3) for f in frames]
         if not warm:  # a kept clip: frames (they stay on the box) and sound; a rejected one keeps them too
             out = root / f"s{seed}"
             out.mkdir(parents=True, exist_ok=True)
@@ -424,12 +463,13 @@ def _run(mesh_device):
         return "ok"
 
     for arm, seed in todo:
-        for s, warm in ([] if arm in state["warm"] else [(d.WARM_SEED, True)]) + [(seed, False)]:
+        fam = "D" if arm == "D" else "S"  # S, S2 and SB run the same programs: one unsaved first clip for them
+        for s, warm in ([] if fam in state["warm"] else [(d.WARM_SEED, True)]) + [(seed, False)]:
             got = one(arm, s, warm)
             d.ROOT = base
             if got != "ok":
                 return
-            state["warm"].add(arm)
+            state["warm"].add(fam)
     done_file.write_text("all cells\n")
 
 
