@@ -24,6 +24,8 @@ struct DitFusedDistributedGroupnormGrid {
     uint32_t num_virtual_rows = 1;
     uint32_t num_actual_rows = 1;
     uint32_t col_replication = 1;
+
+    bool operator==(const DitFusedDistributedGroupnormGrid&) const = default;
 };
 
 struct DitFusedDistributedGroupnormSharedVariables {

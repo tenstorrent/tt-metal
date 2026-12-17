@@ -204,8 +204,8 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
 
     const bool is_local = args.gathers.empty();
     const bool use_mux = !is_local;
-    // With two gathers, the second forwarder exchanges the stats already
-    // merged over the first gather's axis.
+    // With two gathers, gather 1's forwarder exchanges the stats already
+    // merged over gather 0's axis.
     const bool two_axes = args.gathers.size() == 2;
     const auto num_forwarders = static_cast<uint32_t>(args.gathers.size());
 
@@ -564,7 +564,7 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     constexpr uint32_t reserved_packet_header_cb_id = tt::CBIndex::c_11;
     if (use_mux) {
         create_cb(stats_local_cb_id, program, mcast_sender_cores, stick_bytes, 2, fp32_df);
-        // The second exchange's sticks follow the first's, as a reserve cannot
+        // Gather 1's sticks follow gather 0's, as a reserve cannot
         // wrap, so the CB holds both back to back.
         const uint32_t gathered_pages = sizing.total_pages;
         create_cb(stats_gathered_cb_id, program, mcast_sender_cores, stick_bytes, gathered_pages, fp32_df);
@@ -672,13 +672,13 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         sender_reader_named_ct.emplace("stats_local_cb_id", stats_local_cb_id);
         sender_reader_named_ct.emplace("stats_gathered_cb_id", stats_gathered_cb_id);
     }
-    // Only the master runs the exchanges, so only it gets the second one.
+    // Only the master runs the exchanges, so only it gets gather 1.
     std::map<std::string, std::string> sender_reader_defines = reader_defines;
     if (two_axes) {
         sender_reader_defines["GN_DISTRIBUTED_AG_2D"] = "1";
-        sender_reader_named_ct.emplace("second_ring_size", args.gathers[1].ring_size);
-        sender_reader_named_ct.emplace("second_arrival_sem_id", arrival_sem_ids[1]);
-        sender_reader_named_ct.emplace("second_go_sem_id", go_sem_ids[1]);
+        sender_reader_named_ct.emplace("gather1_ring_size", args.gathers[1].ring_size);
+        sender_reader_named_ct.emplace("gather1_arrival_sem_id", arrival_sem_ids[1]);
+        sender_reader_named_ct.emplace("gather1_go_sem_id", go_sem_ids[1]);
     }
     std::vector<uint32_t> sender_reader_ct;
     TensorAccessorArgs(input_tensor.buffer()).append_to(sender_reader_ct);
@@ -1177,10 +1177,7 @@ void DitFusedDistributedGroupnormMeshWorkloadFactory::override_runtime_arguments
     for (auto& [range, program] : cached_workload.workload.get_programs()) {
         const auto& shared = cached_workload.shared_variables.at(range);
         TT_FATAL(
-            grid.num_virtual_cols == shared.grid.num_virtual_cols &&
-                grid.num_virtual_rows == shared.grid.num_virtual_rows &&
-                grid.num_actual_rows == shared.grid.num_actual_rows &&
-                grid.col_replication == shared.grid.col_replication,
+            grid == shared.grid,
             "internal: a program cache hit chose the grid {}x{} ({} actual rows, column replication {}), but the "
             "program was built on {}x{} ({}, {})",
             grid.num_virtual_cols,
