@@ -45,7 +45,7 @@ RebankRmMergeDeviceOperation::spec_return_value_t RebankRmMergeDeviceOperation::
     const uint32_t cpm = attrs.chunks_per_merge;
 
     // Output: (B, N1*cpm) where B = rows/cpm.
-    const ttnn::Shape out_shape{ttnn::SmallVector<uint32_t>{rows / cpm, N1 * cpm}};
+    const ttnn::Shape out_shape{ttsl::SmallVector<uint32_t>{rows / cpm, N1 * cpm}};
 
     TensorLayout layout(in.dtype(), PageConfig(in.layout()), in.memory_config());
     return tt::tt_metal::TensorSpec(out_shape, std::move(layout));

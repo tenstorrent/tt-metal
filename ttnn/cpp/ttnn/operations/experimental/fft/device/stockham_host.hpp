@@ -27,9 +27,9 @@
 
 #pragma once
 
-#include "tt-metalium/host_api.hpp"
-#include "tt-metalium/distributed.hpp"
-#include "tt-metalium/mesh_device.hpp"
+#include "tt-metalium/workload/legacy/host_api.hpp"
+#include "tt-metalium/execution/distributed.hpp"
+#include "tt-metalium/mesh/mesh_device.hpp"
 #include "fft_inner_host.hpp"  // fft_example::{log2u, kTileElems}
 #include "ttnn/operations/experimental/fft/device/leak_static_cache.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -142,7 +142,7 @@ inline std::shared_ptr<BatchFFTPlan> make_batch_plan(std::shared_ptr<MeshDevice>
     const uint32_t log2_sub_N = log2u(sub_N);
 
     auto [tw_r_data, tw_i_data] = batch_twiddles(sub_N, log2_sub_N);
-    const ttnn::Shape shape{ttnn::SmallVector<uint32_t>{log2_sub_N, kTileElems}};
+    const ttnn::Shape shape{ttsl::SmallVector<uint32_t>{log2_sub_N, kTileElems}};
     const TensorSpec spec(shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
     bp->tw_r = ttnn::Tensor::from_vector(std::move(tw_r_data), spec, md.get());
     bp->tw_i = ttnn::Tensor::from_vector(std::move(tw_i_data), spec, md.get());
@@ -261,7 +261,7 @@ inline std::shared_ptr<SinglePassLargePlan> make_single_pass_large_plan(
     const uint32_t tiles_per_stage = (N / 2u) / kTileElems;  // exact in supported range
 
     auto [tw_r_data, tw_i_data] = single_pass_large_twiddles(N, log2_N);
-    const ttnn::Shape shape{ttnn::SmallVector<uint32_t>{log2_N * tiles_per_stage, kTileElems}};
+    const ttnn::Shape shape{ttsl::SmallVector<uint32_t>{log2_N * tiles_per_stage, kTileElems}};
     const TensorSpec spec(
         shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
     plan->tw_r = ttnn::Tensor::from_vector(std::move(tw_r_data), spec, md.get());
@@ -311,7 +311,7 @@ inline std::shared_ptr<ZeroImagPlan> get_cached_zero_imag(
 
     auto plan = std::make_shared<ZeroImagPlan>();
     plan->device_weak = md;
-    const ttnn::Shape shape{ttnn::SmallVector<uint32_t>{batch, kTileElems}};
+    const ttnn::Shape shape{ttsl::SmallVector<uint32_t>{batch, kTileElems}};
     const TensorSpec spec(shape, TensorLayout(dtype, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
     if (dtype == DataType::BFLOAT16) {
         plan->zero = ttnn::Tensor::from_vector(
@@ -352,7 +352,7 @@ inline std::shared_ptr<ZeroImagPlan> get_cached_zero_imag_n(
 
     auto plan = std::make_shared<ZeroImagPlan>();
     plan->device_weak = md;
-    const ttnn::Shape shape{ttnn::SmallVector<uint32_t>{batch, N}};
+    const ttnn::Shape shape{ttsl::SmallVector<uint32_t>{batch, N}};
     const TensorSpec spec(shape, TensorLayout(dtype, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
     const size_t total = static_cast<size_t>(batch) * N;
     if (dtype == DataType::BFLOAT16) {
@@ -520,7 +520,7 @@ inline std::shared_ptr<Radix4TwiddlesPlan> make_radix4_plan(
     plan->has_r2_cleanup = data.has_r2_cleanup;
 
     const ttnn::Shape shape{
-        ttnn::SmallVector<uint32_t>{data.num_r4_stages * data.tiles_per_stage, kTileElems}};
+        ttsl::SmallVector<uint32_t>{data.num_r4_stages * data.tiles_per_stage, kTileElems}};
     const TensorSpec spec(
         shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
 
@@ -535,7 +535,7 @@ inline std::shared_ptr<Radix4TwiddlesPlan> make_radix4_plan(
         // r2 cleanup twiddle: N/2 values, padded to next multiple of kTileElems.
         const uint32_t stride_r2 = N / 2u;
         const uint32_t r2_tiles = (stride_r2 + kTileElems - 1u) / kTileElems;
-        const ttnn::Shape r2_shape{ttnn::SmallVector<uint32_t>{r2_tiles, kTileElems}};
+        const ttnn::Shape r2_shape{ttsl::SmallVector<uint32_t>{r2_tiles, kTileElems}};
         const TensorSpec r2_spec(
             r2_shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
         // Pad up to the tile boundary.
@@ -623,7 +623,7 @@ inline std::shared_ptr<OuterRfftTwiddlesPlan> make_outer_rfft_twiddles_plan(
     // Store as (num_tiles_inner, kTileElems) so the reader/writer can do
     // page-aligned DMA using the same TensorAccessor pattern as SPL twiddles.
     const uint32_t num_tiles_inner = N_inner / kTileElems;
-    const ttnn::Shape shape{ttnn::SmallVector<uint32_t>{num_tiles_inner, kTileElems}};
+    const ttnn::Shape shape{ttsl::SmallVector<uint32_t>{num_tiles_inner, kTileElems}};
     const TensorSpec spec(
         shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
     plan->outer_tw_r = ttnn::Tensor::from_vector(std::move(r_data), spec, md.get());

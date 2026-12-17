@@ -5,7 +5,7 @@
 #include "ttnn/device_operation.hpp"
 
 #include "ttnn/tensor/layout/tensor_layout.hpp"
-#include "ttnn/types.hpp"  // ttnn::Shape, ttnn::SmallVector
+#include "ttnn/types.hpp"  // ttnn::Shape, ttsl::SmallVector
 
 namespace ttnn::experimental::prim {
 
@@ -50,7 +50,7 @@ TransposeRmDeviceOperation::spec_return_value_t TransposeRmDeviceOperation::comp
     const auto& in_shape = in.padded_shape();
 
     // Output shape: same except last two dims swapped.
-    ttnn::SmallVector<uint32_t> out_dims;
+    ttsl::SmallVector<uint32_t> out_dims;
     out_dims.reserve(in_shape.size());
     for (int d = 0; d < static_cast<int>(in_shape.size()) - 2; ++d) {
         out_dims.push_back(static_cast<uint32_t>(in_shape[d]));

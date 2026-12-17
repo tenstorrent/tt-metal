@@ -97,7 +97,7 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeR4Factory::create_progra
     auto r4_data = fft_stockham::radix4_twiddles(N);
 
     const ttnn::Shape tw_shape{
-        ttnn::SmallVector<uint32_t>{r4_data.num_r4_stages * r4_data.tiles_per_stage, spec::kTileElems}};
+        ttsl::SmallVector<uint32_t>{r4_data.num_r4_stages * r4_data.tiles_per_stage, spec::kTileElems}};
     const TensorSpec tw_spec(
         tw_shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
 
@@ -122,7 +122,7 @@ ttnn::device_operation::ProgramArtifacts SinglePassLargeR4Factory::create_progra
     // stable across N.
     const uint32_t r2_tile_count =
         has_r2_cleanup ? ((N / 2u + spec::kTileElems - 1u) / spec::kTileElems) : 1u;
-    const ttnn::Shape r2_shape{ttnn::SmallVector<uint32_t>{r2_tile_count, spec::kTileElems}};
+    const ttnn::Shape r2_shape{ttsl::SmallVector<uint32_t>{r2_tile_count, spec::kTileElems}};
     const TensorSpec r2_tw_spec(
         r2_shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
     if (has_r2_cleanup) {

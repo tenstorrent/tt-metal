@@ -51,7 +51,7 @@ RebankRmDeviceOperation::spec_return_value_t RebankRmDeviceOperation::compute_ou
     }
 
     // Output is always 2D: (B_total * N/chunk, chunk).
-    const ttnn::Shape out_shape{ttnn::SmallVector<uint32_t>{B_total * (N / chunk), chunk}};
+    const ttnn::Shape out_shape{ttsl::SmallVector<uint32_t>{B_total * (N / chunk), chunk}};
 
     TensorLayout layout(in.dtype(), PageConfig(in.layout()), in.memory_config());
     return tt::tt_metal::TensorSpec(out_shape, std::move(layout));

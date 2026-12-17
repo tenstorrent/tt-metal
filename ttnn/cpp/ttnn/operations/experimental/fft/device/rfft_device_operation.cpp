@@ -76,7 +76,7 @@ RfftDeviceOperation::spec_return_value_t RfftDeviceOperation::compute_output_spe
     const uint32_t N_inner = N_logical / 2u;
 
     // Output shape: same as input but last dim = N_inner.
-    ttnn::SmallVector<uint32_t> out_dims(in_shape.cbegin(), in_shape.cend());
+    ttsl::SmallVector<uint32_t> out_dims(in_shape.cbegin(), in_shape.cend());
     out_dims[out_dims.size() - 1] = N_inner;
     const ttnn::Shape out_shape{std::move(out_dims)};
 

@@ -19,7 +19,7 @@
 #include "ttnn/operations/data_movement/pad/pad.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
 #include "ttnn/operations/core/to_layout/to_layout_op.hpp"
-#include "ttnn/types.hpp"  // ttnn::Shape, ttnn::SmallVector
+#include "ttnn/types.hpp"  // ttnn::Shape, ttsl::SmallVector
 
 // Bluestein: included after fft.hpp to avoid circular dependency
 #include "ttnn/operations/experimental/fft/bluestein.hpp"
@@ -93,7 +93,7 @@ std::pair<uint32_t, uint32_t> pick_factorization(uint32_t N) {
 }
 
 ttnn::Shape make_shape(std::initializer_list<uint32_t> dims) {
-    ttnn::SmallVector<uint32_t> v;
+    ttsl::SmallVector<uint32_t> v;
     v.reserve(dims.size());
     for (auto d : dims) {
         v.push_back(d);
@@ -701,7 +701,7 @@ static std::tuple<ttnn::Tensor, ttnn::Tensor> fft_three_pass_auto(
     // Restore the caller's original rank: 2-D (B, N) inputs stay 2-D; multi-dim
     // inputs (e.g. (b0, b1, N)) are reshaped back so we don't silently flatten
     // the leading dims (matches bluestein_dispatch's restore behaviour).
-    ttnn::SmallVector<uint32_t> out_dims;
+    ttsl::SmallVector<uint32_t> out_dims;
     for (int d = 0; d < static_cast<int>(shape.size()) - 1; ++d) {
         out_dims.push_back(static_cast<uint32_t>(shape[d]));
     }
@@ -746,7 +746,7 @@ static std::tuple<ttnn::Tensor, ttnn::Tensor> bluestein_dispatch(
 
     // Restore original leading dims if they were multi-dim
     if (shape.size() != 2u) {
-        ttnn::SmallVector<uint32_t> orig_dims;
+        ttsl::SmallVector<uint32_t> orig_dims;
         for (int d = 0; d < static_cast<int>(shape.size()) - 1; ++d) {
             orig_dims.push_back(static_cast<uint32_t>(shape[d]));
         }
@@ -1066,7 +1066,7 @@ static std::tuple<ttnn::Tensor, ttnn::Tensor> restore_layout(
 }
 
 struct BatchPadInfo {
-    ttnn::SmallVector<uint32_t> orig_leading;  // leading-dim shape of the caller's input
+    ttsl::SmallVector<uint32_t> orig_leading;  // leading-dim shape of the caller's input
     uint32_t orig_batch{1u};                    // product of orig_leading
     uint32_t padded_batch{1u};                  // next_pow2(orig_batch)
     uint32_t N{0u};                             // last-dim length
@@ -1100,7 +1100,7 @@ static BatchPadInfo normalize_batch_to_pow2(ttnn::Tensor& real, std::optional<tt
     }
 
     const uint32_t pad_rows = info.padded_batch - info.orig_batch;
-    const ttnn::SmallVector<std::array<uint32_t, 2>> padding = {
+    const ttsl::SmallVector<std::array<uint32_t, 2>> padding = {
         {{0u, pad_rows}},
         {{0u, 0u}},
     };
@@ -1118,13 +1118,13 @@ static std::tuple<ttnn::Tensor, ttnn::Tensor> restore_batch(
     }
     // Slice the padded rows off the (padded_batch, N) outputs.
     const auto mc = out_r.memory_config();
-    const ttnn::SmallVector<uint32_t> begins = {0u, 0u};
-    const ttnn::SmallVector<uint32_t> ends = {info.orig_batch, info.N};
-    const ttnn::SmallVector<uint32_t> step = {1u, 1u};
+    const ttsl::SmallVector<uint32_t> begins = {0u, 0u};
+    const ttsl::SmallVector<uint32_t> ends = {info.orig_batch, info.N};
+    const ttsl::SmallVector<uint32_t> step = {1u, 1u};
     out_r = ttnn::slice(out_r, begins, ends, step, mc);
     out_i = ttnn::slice(out_i, begins, ends, step, mc);
     // Restore the caller's original leading-dim shape.
-    ttnn::SmallVector<uint32_t> out_dims(info.orig_leading);
+    ttsl::SmallVector<uint32_t> out_dims(info.orig_leading);
     out_dims.push_back(info.N);
     out_r = ttnn::reshape(out_r, ttnn::Shape{out_dims});
     out_i = ttnn::reshape(out_i, ttnn::Shape{out_dims});
