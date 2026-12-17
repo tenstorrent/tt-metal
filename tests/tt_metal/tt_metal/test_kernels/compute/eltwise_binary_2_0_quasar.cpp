@@ -46,9 +46,9 @@ void binary_sections(Dfb& a, Dfb& b, Dfb& out) {
         } else if constexpr (OP == 5) {
             ex::bcast_init<EltwiseBinaryType::ELWMUL, BroadcastType::ROW>(a.template front<A>(), b.template front<B>());
         } else if constexpr (OP == 6) {
-            ex::unary_bcast_src_to_dest_init<BroadcastType::ROW>(a.template front<A>());
+            ex::unary_bcast_init<BroadcastType::ROW>(a.template front<A>());
         } else {
-            ex::unary_bcast_src_to_dest_init<BroadcastType::COL>(a.template front<A>());
+            ex::unary_bcast_init<BroadcastType::COL>(a.template front<A>());
         }
         ex::pack_init(out.template back<Out>());
     };
@@ -65,9 +65,9 @@ void binary_sections(Dfb& a, Dfb& b, Dfb& out) {
         } else if constexpr (OP == 5) {
             ex::mul_tiles_bcast<BroadcastType::ROW>(a.template front<A>(), b.template front<B>(), 0, 0, 0);
         } else if constexpr (OP == 6) {
-            ex::unary_bcast_src_to_dest_tile<BroadcastType::ROW>(a.template front<A>(), 0);
+            ex::unary_bcast_tile<BroadcastType::ROW>(a.template front<A>(), 0);
         } else if constexpr (OP == 7) {
-            ex::unary_bcast_src_to_dest_tile<BroadcastType::COL>(a.template front<A>(), 0);
+            ex::unary_bcast_tile<BroadcastType::COL>(a.template front<A>(), 0);
         } else if constexpr (OP == 0) {
             ex::add_block<TPS, 1>(a.template front<A>(), b.template front<B>(), 0, 0);
         } else if constexpr (OP == 1) {

@@ -26,6 +26,10 @@ template <
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
     ckernel::experimental::LLKMemDescriptor DESC_B = DESC_A>
 inline void llk_math_eltwise_binary_init(const std::uint32_t acc_to_dest = 0) {
+    static_assert(
+        ckernel::experimental::llk_fpu_operand_format<DESC_A.format, DST_ACCUM_MODE>() &&
+            ckernel::experimental::llk_fpu_operand_format<DESC_B.format, DST_ACCUM_MODE>(),
+        "binary op (Quasar): unsupported operand format (Float16_b / Float32 / MxFp8R / MxFp8P / MxInt8).");
     static_assert(binary_reuse_dest == EltwiseBinaryReuseDestType::NONE, "Quasar 2.0 eltwise binary: no Dest reuse.");
     namespace qd = ckernel::experimental::llk_detail;
     constexpr MathFidelity fidelity =
