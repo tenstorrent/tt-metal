@@ -1105,14 +1105,14 @@
             "chunk_time_ms": 557
           },
           "@512k": {
-            "throughput_tok_s": 29800,
+            "throughput_tok_s": 31343,
             "ttft_s": 16.25,
-            "chunk_time_ms": 628
+            "chunk_time_ms": 575
           },
           "@1M": {
-            "throughput_tok_s": 24854,
-            "ttft_s": 35.75,
-            "chunk_time_ms": 769
+            "throughput_tok_s": 28437,
+            "ttft_s": 33.73,
+            "chunk_time_ms": 660
           }
         }
       },
