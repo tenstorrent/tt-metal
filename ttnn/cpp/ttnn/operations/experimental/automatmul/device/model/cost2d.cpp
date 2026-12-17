@@ -129,14 +129,18 @@ constexpr double Q_RD = 48, MC_RESP_SLOW = 1.0, C_ISS0_BLK = 106.0, C_LOOP0 = 20
 constexpr double MC_RX_S = 0.13, C_ISS1_BLK = 270.0, C_ISS1_REQ = 30.0, MC_COL_A = 265.0, MC_COL_PKT = 270.0;
 // C_BLK_1 / 2 / 4 150 / 330 / 390 cycles: fixed compute cost per K block by subblock tiles (pack + handshake drain).
 // Measured: MEAS_cp s4 (137-163 / 320-340 / 385-396). C_BLK_FB_1 / 2 / 4 60 / 130 / 75: the same with AMM_FASTBLK at
-// nb > 2. Measured: MEAS_cp s10 (55-70 / 127-141 / 63-86); DESIGN §2.4 (FASTBLK). 3 tiles: the mean of 2 and 4 [A].
-constexpr double C_BLK_1 = 150.0, C_BLK_2 = 330.0, C_BLK_4 = 390.0, C_BLK_FB_1 = 60.0, C_BLK_FB_2 = 130.0;
+// nb > 2. FIT2 (DESIGN §2.48 piece 7, FIT2c's probe, exabox 289682 QB2 p03t06 d0, the op's own compute zones: the block
+// boundary gap less the in-block gap, HiFi2 ibw 8): 95 / 97 / 79 / 80 at 1 / 2 / 3 / 4 tiles (K, stamped; was MEAS_cp
+// s10's 60 / 130 / 75 with 3 tiles their mean [A]; debug hook 2D_CBLK=0: those, A / B only).
+constexpr double C_BLK_1 = 150.0, C_BLK_2 = 330.0, C_BLK_4 = 390.0, C_BLK_FB_1 = 95.0, C_BLK_FB_2 = 97.0, C_BLK_FB_3 = 79.0;
+constexpr double C_BLK_FB_1_OLD = 60.0, C_BLK_FB_2_OLD = 130.0, C_BLK_FB_4_OLD = 75.0, C_REM_SWITCH_OLD = 60.0;
 // C_NOCW 100 cycles / K block: compute slowdown while NoC writes land in the core's L1 (L1 port shared with unpack /
 // pack); multicore programs only. Measured: MEAS_cp s4's direct probe, +90 per K block with one landing stream, 95-113
 // with two (in0 and in1: 100); PRV (DESIGN §2.42) retagged it from "measured lumped / COMP".
-// C_REM_SWITCH 60 cycles per subblock row and K block: the two re-programs around a remainder subblock (mop_sync drain
-// + 9 MOP config writes). Not measured: [NM] prediction, DESIGN §2.12.
-constexpr double C_BLK_FB_4 = 75.0, C_NOCW = 100.0, C_REM_SWITCH = 60.0;
+// C_REM_SWITCH: the two re-programs around a remainder subblock per subblock row and K block. FIT2 (piece 7): 0, K
+// (stamped, 289682: a 1 x 4 + 1 x 3 row costs 1636 cycles against its subblocks' periods 1037 + 781, no switch cost
+// visible); was 60, an unmeasured prediction [NM] (DESIGN §2.12); 2D_CBLK=0: 60.
+constexpr double C_BLK_FB_4 = 80.0, C_NOCW = 100.0, C_REM_SWITCH = 0.0;
 constexpr double C_POP = 20.5;  // CMO (_cost2d C_POP): one partials handshake on the unpack thread [M] exabox 267377 / 267397
 // IN0_PFCAP 32 / IN0_PFMIN 48 pages: the amm in0 sender's prefetch split (32 pages before the multicast, the rest after
 // the flag; only DRAM blocks above 48 pages). A kernel setting chosen by A/B: W5, DESIGN §2.4 (PFCAP).
@@ -247,10 +251,20 @@ double reload_cycles(int64_t tiles, bool dst16) {
 // FASTBLK the 3-tile value stays the mean of the 2- and 4-tile values [A]: CMO's probe puts the FASTBLK block at
 // nsub x period within 0-40 cycles for 2-4 tiles alike, against MEAS_cp s10's 130 / 75; open (§4 FIT2c-1).
 double pack_sub_cycles(int64_t tiles, bool dst16);
+// FIT2 piece 7: debug hook 2D_CBLK (_debug.py): "0" prices FASTBLK's block and the remainder switch at the earlier
+// constants (MEAS_cp s10, the [NM] 60; A / B only); default the measured ones
+bool cblk_measured() { return debug::get_or("2D_CBLK", "") != "0"; }
+double rem_switch() { return cblk_measured() ? C::C_REM_SWITCH : C::C_REM_SWITCH_OLD; }
+// the least FASTBLK block over subblock sizes (the lower bounds' c_blk)
+double cblk_fb_min() { return cblk_measured() ? std::min({C::C_BLK_FB_1, C::C_BLK_FB_2, C::C_BLK_FB_3, C::C_BLK_FB_4}) : C::C_BLK_FB_1_OLD; }
+
 double c_blk(int64_t tiles_per_sub, int64_t nb, bool power = false) {
     const int64_t t = std::max<int64_t>(1, std::min<int64_t>(4, tiles_per_sub));
     if (nb > 2 && !power) {  // FASTBLK (FB_POWER_SAME: the power path keeps the base cycles)
-        return t == 1 ? C::C_BLK_FB_1 : (t == 2 ? C::C_BLK_FB_2 : (t == 3 ? (C::C_BLK_FB_2 + C::C_BLK_FB_4) / 2 : C::C_BLK_FB_4));
+        if (!cblk_measured()) {
+            return t == 1 ? C::C_BLK_FB_1_OLD : (t == 2 ? C::C_BLK_FB_2_OLD : (t == 3 ? (C::C_BLK_FB_2_OLD + C::C_BLK_FB_4_OLD) / 2 : C::C_BLK_FB_4_OLD));
+        }
+        return t == 1 ? C::C_BLK_FB_1 : (t == 2 ? C::C_BLK_FB_2 : (t == 3 ? C::C_BLK_FB_3 : C::C_BLK_FB_4));
     }
     if (t == 3) {
         return C::C_BLK_2 + pack_sub_cycles(3, false) - pack_sub_cycles(2, false);
@@ -389,7 +403,7 @@ double cfg_pair_cycles(const std::string& dtype, const Cfg& cfg, const std::stri
     const int64_t pcm = cfg.pcm, pcn = cfg.pcn;
     const double cyc_r = eff_pair_cycles(dtype, cfg.sh, r, fid, w_tb, kdepth, cfg.dst16, cfg.mmb);
     return (double(pcn - r) * cyc + double(r) * cyc_r) / double(pcn) +
-           C::C_REM_SWITCH * double(pcm / cfg.sh) / double(pcm * pcn * kdepth);
+           rem_switch() * double(pcm / cfg.sh) / double(pcm * pcn * kdepth);
 }
 
 int64_t n_subblocks(const Cfg& c) { return int64_t(c.pcm / c.sh) * cdiv(c.pcn, c.sw); }
@@ -4045,8 +4059,8 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
     const double nocw = cores > 1 ? C::C_NOCW : 0.0;
     const double tra = kw.tra ? tra_pass_cycles(double(pcm)) : 0.0;
     const double rl = nb_lo >= 2 ? reload_cycles(pcm * pcn, dst16) : 0.0;
-    b.comp = double(nob) * (double(Kt * pcm * pcn) * cyc + double(nb_lo) * (C::C_BLK_FB_1 + nocw + tra) + rl);
-    b.blk = double(pcm * pcn) * cyc + C::C_BLK_FB_1 + nocw + tra;
+    b.comp = double(nob) * (double(Kt * pcm * pcn) * cyc + double(nb_lo) * (cblk_fb_min() + nocw + tra) + rl);
+    b.blk = double(pcm * pcn) * cyc + cblk_fb_min() + nocw + tra;
     b.atb = double(kw.atb);
     b.L0 = io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1;
     b.cap0 = in0_cap_bclk(nby, G.tr);
@@ -4068,7 +4082,7 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
                   double(Kt * pcn * w_tb) / 16384 * (C::MC_COL_PKT + C::MC_PKT_DEST * double(nby - 1 - 7));
     }
     // busy_lo (lower_bound's busy: nob kernel_busy + the grid's byte terms)
-    const double u_lo = double(pcm * pcn * Kt) * cyc + double(nb_lo) * (C::C_BLK_FB_1 + C::C_NOCW) + rl;
+    const double u_lo = double(pcm * pcn * Kt) * cyc + double(nb_lo) * (cblk_fb_min() + C::C_NOCW) + rl;
     const double cc = double(16 * phases(fid) * pcm * pcn * Kt);
     double g = u_lo * clk::duty_k(dt, fid, cc / u_lo);
     for (size_t i = 0; i < knots.size(); ++i) {  // (P7: duty_k at the knots once per chunk shape: knot_k)
