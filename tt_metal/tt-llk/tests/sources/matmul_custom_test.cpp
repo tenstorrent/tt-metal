@@ -37,6 +37,51 @@ inline void sync_reinit_zone()
 #include "llk_unpack_common.h"
 #include "params.h"
 
+#ifdef ARCH_BLACKHOLE
+// The cells that run main's unpack, on the CB formats the JIT would give this kernel (every CB format of the kernel): a LoFi half sync kernel of
+// Float16_b operands in CBs 0 and 1 whose other CBs are Bfp8_b, where main's unpack read faster than the matmul LLK's. A production kernel
+// chooses its unpack with the main_unpack argument of the calls of matmul_custom.h; this test takes the cell's choice from python
+// (MATMUL_CUSTOM_MAIN_UNPACK) and checks it against this rule.
+template <std::size_t N>
+constexpr bool matmul_custom_main_unpack_cell(const MathFidelity fidelity, const bool half_sync, const std::uint8_t (&formats)[N])
+{
+    if (fidelity != MathFidelity::LoFi || !half_sync || N < 3 || static_cast<DataFormat>(formats[0]) != DataFormat::Float16_b ||
+        static_cast<DataFormat>(formats[1]) != DataFormat::Float16_b)
+    {
+        return false;
+    }
+    bool out = false;
+    for (std::size_t i = 2; i < N; i++)
+    {
+        const DataFormat f = static_cast<DataFormat>(formats[i]);
+        if (f != DataFormat::Invalid && f != DataFormat::Bfp8_b)
+        {
+            return false;
+        }
+        out = out || f == DataFormat::Bfp8_b;
+    }
+    return out;
+}
+
+static_assert(
+    matmul_custom_main_unpack_cell(MATH_FIDELITY, dest_sync == ckernel::DstSync::SyncHalf, matmul_custom_cb_formats) == MATMUL_CUSTOM_MAIN_UNPACK,
+    "MATMUL_CUSTOM_CB_FORMATS must mirror matmul_custom_main_unpack_cell");
+#endif
+#if defined(ARCH_BLACKHOLE) && MATMUL_CUSTOM_MAIN_UNPACK
+#include "llk_unpack_AB_matmul_main_lib.h"
+#define MATMUL_CUSTOM_UNPACK mm_main::
+#define MATMUL_CUSTOM_UNPACK_ARGS
+#elif defined(ARCH_BLACKHOLE)
+// max_row_tiles keeps its default (the DEST capacity), as the production wrapper passes it
+#define MATMUL_CUSTOM_UNPACK
+#define MATMUL_CUSTOM_UNPACK_ARGS \
+    0 /* kernel_broadcast_a */, 0 /* kernel_broadcast_b */, false /* auto_ttsync */, \
+        get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>() /* dest_max_tiles */, false /* hoist_rows */
+#else
+#define MATMUL_CUSTOM_UNPACK
+#define MATMUL_CUSTOM_UNPACK_ARGS
+#endif
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -67,7 +112,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             num_faces_B,
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B);
-        _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
+        MATMUL_CUSTOM_UNPACK _llk_unpack_AB_matmul_init_<>(
+            UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
     }
     // Out of line so the REINIT zone cannot change register allocation of the TILE_LOOP below.
@@ -75,7 +121,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         // mm_no_mop_reinit_short: SDPA re-arms the matmul per subblock after other ops ran in between.
         START_PERF_MEASURE("REINIT")
-        _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
+        MATMUL_CUSTOM_UNPACK _llk_unpack_AB_matmul_init_<>(
+            UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
         sync_reinit_zone<PERF_RUN_TYPE>();
     }();
@@ -95,7 +142,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t j = 0; j < KT_DIM; j++)
                 {
-                    _llk_unpack_AB_matmul_<>(
+                    MATMUL_CUSTOM_UNPACK _llk_unpack_AB_matmul_<MATMUL_CUSTOM_UNPACK_ARGS>(
                         L1_ADDRESS(buffer_A[0]),
                         L1_ADDRESS(buffer_B[0]),
                         j,
@@ -190,6 +237,46 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_lib_pack_wrappers.h"
 #include "llk_pack_common.h"
 #include "params.h"
+
+#ifdef ARCH_BLACKHOLE
+// The pack traits a production kernel gets from compute/experimental/matmul_custom.h and pack_math_context.h; the 32 bit operand and
+// output traits as llk_pack_common_api.h derives them (llk_pack_in32_api, llk_pack_out32_api), checked below against the CB formats.
+namespace ckernel::packer
+{
+template <>
+struct llk_pack_matmul_api<3>
+{
+    static constexpr bool value = true;
+};
+template <>
+struct llk_pack_lofi_api<1>
+{
+    static constexpr bool value = MATH_FIDELITY == ckernel::MathFidelity::LoFi;
+};
+#ifdef MATMUL_CUSTOM_IN32
+template <>
+struct llk_pack_in32_api<1>
+{
+    static constexpr bool value = true;
+};
+#endif
+#ifdef MATMUL_CUSTOM_OUT32
+template <>
+struct llk_pack_out32_api<1>
+{
+    static constexpr bool value = true;
+};
+#endif
+} // namespace ckernel::packer
+// llk_pack_common_api.h: in32 is either operand CB being 32 bit, out32 the output CB being 32 bit; the python side passes both as defines.
+static_assert(
+    ckernel::packer::llk_pack_in32_api<1>::value ==
+        (ckernel::packer::llk_pack_out32(matmul_custom_cb_formats[0]) || ckernel::packer::llk_pack_out32(matmul_custom_cb_formats[1])),
+    "MATMUL_CUSTOM_PACK32 in32 must follow llk_pack_out32 of the operand CB formats");
+static_assert(
+    ckernel::packer::llk_pack_out32_api<1>::value == ckernel::packer::llk_pack_out32(matmul_custom_cb_formats[2]),
+    "MATMUL_CUSTOM_PACK32 out32 must follow llk_pack_out32 of the output CB format");
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
