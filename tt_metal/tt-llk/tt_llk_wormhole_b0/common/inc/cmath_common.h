@@ -50,8 +50,9 @@ constexpr std::uint32_t replay_buf_offset = 16; // split replay buffer usage bet
 // stays coherent. A raw cfg write that bypasses the setter must call _invalidate_src_zero_flag_state_().
 // ---------------------------------------------------------------------------------------------
 static std::uint32_t src_zero_flag_hw       = 0xff; // last value written to the flag; 0xff = unknown
-static std::uint32_t src_zero_flag_srca_fmt = 0xff; // cached operand formats feeding the compute default
-static std::uint32_t src_zero_flag_srcb_fmt = 0xff;
+constexpr std::uint32_t src_zero_flag_fmt_untracked = 0xff; // no hw_configure/reconfig on this thread yet
+static std::uint32_t src_zero_flag_srca_fmt         = src_zero_flag_fmt_untracked; // cached operand formats feeding the compute default
+static std::uint32_t src_zero_flag_srcb_fmt         = src_zero_flag_fmt_untracked;
 
 // The one writer. Loop and reconfig sites call its out-of-line copy so the STALLWAIT + RMW exist in a single
 // copy there (code size: a matmul kernel otherwise overflows its slot); inits write inline (ZeroFlagAt).
@@ -196,12 +197,15 @@ inline void _configure_preserve_zero_flag_state_()
 // 16-bit integer datums survive the move. Exception: fp8 (e4m3 / e5m2) sources widen into a SrcA datum
 // whose zero carries a nonzero high residual, so preserve would read it back as ~2^-15; those must be
 // flushed (zero-substituted) to produce a clean 0. Src format carries extra high bits, so mask to 0x1F.
-inline void _configure_copy_zero_flag_state_(const std::uint32_t src_dst_format)
+// preserve = false flushes float -0.0 and subnormals to +0.0 for callers that want them gone; UInt16 is
+// kept regardless, since zero-substitution would wipe every value with a zero low byte.
+inline void _configure_copy_zero_flag_state_(const std::uint32_t src_dst_format, const bool preserve = true)
 {
     const std::uint32_t fmt = src_dst_format & 0x1F;
     // Wormhole fp8 is Lf8 (e5m2) only; Fp8_e4m3 is a Blackhole-only DataFormat.
     const bool flush_fp8 = (fmt == static_cast<std::uint32_t>(DataFormat::Lf8));
-    _configure_src_zero_flag_<ZeroFlagAt::init_either>(!flush_fp8); // copy_init: once or more in a kernel's init
+    _configure_src_zero_flag_<ZeroFlagAt::init_either>(
+        (preserve || fmt == static_cast<std::uint32_t>(DataFormat::UInt16)) && !flush_fp8); // copy_init: once or more in a kernel's init
 }
 
 // After a raw cfg write that bypassed the setter, mark the tracked value unknown so the next

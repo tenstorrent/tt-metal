@@ -79,8 +79,7 @@ class Pack:
         # bits, rather than converting straight to the output width.
         self.block_float_via_bfp8 = block_float_via_bfp8
 
-        # What the early conversion keeps, by output format: explicit mantissa
-        # bits, and whether getting there rounds.
+        # What the early conversion keeps, by output format.
         self.early_conversion = early_conversion or {}
 
         # Must match the Fpu's setting. Two units on one architecture rounding

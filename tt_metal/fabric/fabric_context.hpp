@@ -27,6 +27,7 @@ namespace tt::tt_fabric {
 // Forward declarations
 class ControlPlane;
 class FabricBuilderContext;
+struct PacketHeaderConfig;
 
 /**
  * FabricContext
@@ -116,6 +117,8 @@ public:
         TT_FATAL(is_2D_routing_enabled(), "Cannot query 2D route buffer size in 1D routing mode");
         return routing_2d_buffer_size_;
     }
+    // What picks the run's packet header type (visit_packet_header_type).
+    PacketHeaderConfig get_packet_header_config() const;
 
     // Configuration-wide kernel defines. Exact 2D mesh shape is runtime routing metadata; express
     // capacity is enabled for all local kernels when any locally bound mesh uses express routing.
@@ -127,6 +130,8 @@ public:
         TT_FATAL(inter_domain_mesh_.has_value(), "no inter-domain mesh: inter-domain is off");
         return *inter_domain_mesh_;
     }
+    // Once the control plane's routing plane count is set: VC2-only links beyond it carry nothing
+    void keep_vc2_links_on_planes();
 
     // ============ Builder Context Access ============
     // For build-time operations (config selection, per-device state, router addresses)
