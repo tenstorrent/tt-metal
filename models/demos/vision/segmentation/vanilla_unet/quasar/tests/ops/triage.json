@@ -1,0 +1,12 @@
+[
+ {
+  "platform": "ttsim",
+  "op": "max_pool2d",
+  "error": "max diff",
+  "area": "ttnn op",
+  "verified": false,
+  "cause": "A 2x2 window (4 sticks) gives the input tile a face_r_dim of 4 (pool_multi_core_program_factory.cpp rounds the window up to a power of 2, not to 16): an 8x32 tile, which the Quasar reduce-col strided tilize does not take (it needs a full 32x32 tile, as the factory's own comment states). Only the first face column of each tile pair comes out right: channels 0-15 (C=32), 0-15 and 32-47 (C=64); the rest are 0 or stale values. Windows of 9 and 16 (face_r_dim 16) are right, and the same op is right on Blackhole.",
+  "fix": "In the Quasar pool factory, give the input tile face_r_dim 16 for every window up to 16 (the in_cb page is already padded to a full tile and its padding rows hold the pool identity).",
+  "evidence": "Probe on ttsim 7e1b7027, 16x16 input, fork max_pool2d: kernel 2 stride 2 -> right channels 0-15 of 32 and 64; kernel 3 stride 2/1 and kernel 4 stride 4 -> all channels right; DRAM and L1 inputs alike. The model cases fail the same on ttsim v1.18.0 (tt_metal/ttsim-version). Not proven by a factory change."
+ }
+]
