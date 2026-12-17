@@ -19,6 +19,7 @@ from models.experimental.swin_s.tests.pcc.test_ttnn_patchmerging import (
 )
 from models.experimental.swin_s.common import load_torch_model, SWIN_S_L1_SMALL_SIZE
 from models.experimental.swin_s.tt.common import (
+    input_memory_config,
     preprocess_layernorm_parameter,
     preprocess_linear_bias,
     preprocess_linear_weight,
@@ -182,11 +183,7 @@ def test_swin_s_transformer(device, use_pretrained_weight, reset_seeds, model_lo
     n, c, h, w = torch_input_tensor.shape
     if c < 16:
         c = 16
-    input_mem_config = ttnn.create_sharded_memory_config(
-        [n, c, h, w],
-        ttnn.CoreGrid(x=8, y=8),
-        ttnn.ShardStrategy.HEIGHT,
-    )
+    input_mem_config = input_memory_config(device, [n, c, h, w])
     input_tensor = ttnn.from_torch(
         torch_input_tensor,
         dtype=ttnn.bfloat16,

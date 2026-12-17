@@ -12,6 +12,7 @@ from models.experimental.swin_s.reference.patchmerging import PatchMerging
 from models.experimental.swin_s.tt.tt_patchmerging import TtPatchMerging
 from models.experimental.swin_s.common import load_torch_model, SWIN_S_L1_SMALL_SIZE
 from models.experimental.swin_s.tt.common import (
+    activation_memory_config,
     preprocess_layernorm_parameter,
     preprocess_linear_weight,
 )
@@ -76,10 +77,14 @@ def test_patchmerging(device, batch_size, dim, seq_len, i, reset_seeds, model_lo
     )
 
     # Convert the model to TTNN
-    ttnn_model = TtPatchMerging(device, parameters, dim)
+    # Activations in L1, or in DRAM when the grid's L1 cannot hold them.
+    memory_config = activation_memory_config(device, batch_size * seq_len * seq_len, dim)
+    ttnn_model = TtPatchMerging(device, parameters, dim, memory_config=memory_config)
 
     # Convert input tensor to TTNN format
-    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
+    input_tensor = ttnn.from_torch(
+        torch_input_tensor, dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT, memory_config=memory_config
+    )
 
     # Apply TTNN model
     output_tensor = ttnn_model(input_tensor)

@@ -12,6 +12,7 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 from ttnn.model_preprocessing import preprocess_model_parameters, preprocess_linear_weight, preprocess_linear_bias
 from models.experimental.swin_s.common import load_torch_model, SWIN_S_L1_SMALL_SIZE
 from models.experimental.swin_s.tt.common import (
+    activation_memory_config,
     preprocess_linear_bias,
     preprocess_linear_weight,
 )
@@ -143,11 +144,15 @@ def test_shifted_window_attention(
         device=device,
     )
 
+    # Activations in L1, or in DRAM when the grid's L1 cannot hold them.
+    memory_config = activation_memory_config(device, batch_size * seq_len * seq_len, dim)
     ttnn_model = TtShiftedWindowAttention(
-        parameters, device, dim, window_size, shift_size, num_heads, attn_mask=attn_mask
+        parameters, device, dim, window_size, shift_size, num_heads, attn_mask=attn_mask, memory_config=memory_config
     )
 
-    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    input_tensor = ttnn.from_torch(
+        torch_input_tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
 
     tt_output = ttnn_model(input_tensor)
 
