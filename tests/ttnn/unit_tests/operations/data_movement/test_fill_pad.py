@@ -455,10 +455,11 @@ def _block_shard_grid(shard_counts, orientation, extra_cores=(0, 0)):
     "shape, shard_shape, extra_cores",
     [
         ((1, 1, 100, 256), (64, 128), (0, 0)),
+        ((1, 1, 100, 288), (64, 96), (0, 0)),
         ((1, 1, 33, 17), (32, 32), (0, 0)),
         ((1, 1, 1, 33), (32, 32), (1, 1)),
     ],
-    ids=["100x256_2x2_shards", "33x17_2x1_shards", "1x33_1x2_shards_with_empty_cores"],
+    ids=["100x256_2x2_shards", "100x288_2x3_shards", "33x17_2x1_shards", "1x33_1x2_shards_with_empty_cores"],
 )
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.uint32])
 @SHARD_ORIENTATIONS
