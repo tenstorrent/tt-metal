@@ -64,3 +64,8 @@
 - Box-hours already recorded for j1-j4 (jobs 140,145,150,174,178); ledger entry #11136 exists.
 - Open: fl15 (8cd2ea22cf38) waits for its CPU motion row (partial: off 43, on 42). Probe tt-project/t1991/wait4.sh. On pass: from worktrees/t1991-land new branch off origin/ltx-rt, cherry-pick 8cd2ea22cf38 (--no-verify commit), ttp checks --detach, ponytail lane (opus subagent, write $TTP_RUN_DIR/ponytail.json), push-script like push-st6.sh, landed note. Row under bar: do not land.
 - Then: ROWS note "ROWS web default st5 tx5 default-on" (st5 43af2ee2c2d5, tx5 b8e76868a126, fl10p4 1fc7ecd1a7bc, st6 a24e689d67af, fl15 if landed), tp-commit, result.json.
+
+## 16:05 PST (run 8164)
+- fl15 motion row passes (0.99347 vs bar 0.99292), background passes; no STOP line. j3 rows: 23.753 / 23.649 / 24.818 s unset / =1 / =0, unset==on byte-identical, 0 misses, aiclk 1350, load1 36-38.
+- Land branch ttp/t1991-land-fl15 in worktrees/t1991-land, head b583dde65f83 (cherry-pick of 8cd2ea22cf38). Ponytail pass (ponytail.json in run 8164). `ttp checks --detach` in runs/8164 (waiting on host load gate).
+- Next: when checks.rc = 0: tt-project/t1991/push-fl15.sh, then `ttp note "landed: <sha> fl15 <time PST>"`, short correction note to sulphur (fl15 now landed), ROWS note, tp-commit, result.json.
