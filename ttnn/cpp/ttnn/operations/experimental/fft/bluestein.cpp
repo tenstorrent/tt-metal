@@ -82,7 +82,7 @@ ttnn::Tensor shrink_reshape(const ttnn::Tensor& t, uint32_t new_cols) {
             total *= static_cast<uint32_t>(dim);
         }
         const uint32_t new_rows = total / new_cols;
-        return ttnn::reshape(t, ttnn::Shape{ttnn::SmallVector<uint32_t>{new_rows, new_cols}});
+        return ttnn::reshape(t, ttnn::Shape{ttsl::SmallVector<uint32_t>{new_rows, new_cols}});
     }
 
     // Large source page: prefer rebank_rm (DRAM-to-DRAM, CB = 8 KB).
