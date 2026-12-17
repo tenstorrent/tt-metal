@@ -35,8 +35,8 @@ constexpr uint32_t FP32_TILE_BYTES = TILE * TILE * 4;
 constexpr uint32_t MAX_UNIT_TILES = 32;
 constexpr uint32_t L1_MARGIN = 16 * 1024;
 // L1 left (at the top) for other ops' long-lived L1 buffers (global semaphores, counters): the circular buffers are
-// planned for the L1 above the allocator's base less this, a fixed budget, so the program (and its hash) does not
-// depend on what else is allocated in L1 at the call; every launch checks the buffers fit what is free then.
+// planned for the L1 above the allocator's base less this (a fixed budget), or for the L1 free at the call where a
+// caller keeps more than this in L1. Small L1 allocations elsewhere then change neither the program nor its hash.
 constexpr uint32_t L1_RESERVE = 32 * 1024;
 // Cores per team (kernels/expert_team.hpp): only a team's leader reads the weights from DRAM, the other members read
 // them from its L1, so the weight bytes per call fall by about this factor. Teams pay off where the weight reads pace
@@ -105,8 +105,10 @@ UnitPlan plan_units(const PerCoreRoutedExpertFfnInputs& t) {
     };
     const uint32_t base = device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
     const uint32_t size = device->l1_size_per_core();
+    const uint64_t pinned = size > base + L1_RESERVE ? size - base - L1_RESERVE : 0;
+    const uint64_t usable = std::min<uint64_t>(pinned, PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(t));
     UnitPlan plan;
-    plan.budget = size > base + L1_RESERVE + L1_MARGIN ? size - base - L1_RESERVE - L1_MARGIN : 0;
+    plan.budget = usable > L1_MARGIN ? usable - L1_MARGIN : 0;
     plan.unit_tiles = MAX_UNIT_TILES;
     while (plan.unit_tiles > 0 && footprint(plan.unit_tiles) > plan.budget) {
         --plan.unit_tiles;
@@ -119,6 +121,10 @@ UnitPlan plan_units(const PerCoreRoutedExpertFfnInputs& t) {
 
 uint32_t PerCoreRoutedExpertFfnProgramFactory::cb_bytes(const PerCoreRoutedExpertFfnInputs& t) {
     return static_cast<uint32_t>(plan_units(t).cb_bytes);
+}
+
+uint32_t PerCoreRoutedExpertFfnProgramFactory::unit_tiles(const PerCoreRoutedExpertFfnInputs& t) {
+    return plan_units(t).unit_tiles;
 }
 
 uint32_t PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(const PerCoreRoutedExpertFfnInputs& t) {

@@ -142,8 +142,9 @@ void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_hit(
 
 ttsl::hash::hash_t PerCoreRoutedExpertFfnDeviceOperation::compute_program_hash(
     const operation_attributes_t& op, const tensor_args_t& t) {
-    // the circular buffers come from a pinned L1 budget (a device constant): no live allocator state in the hash
-    return tt::tt_metal::operation::hash_operation<PerCoreRoutedExpertFfnDeviceOperation>(op, t);
+    // the unit size (pinned L1 budget, or the free L1 where that is less), not the free L1 itself
+    return tt::tt_metal::operation::hash_operation<PerCoreRoutedExpertFfnDeviceOperation>(
+        op, t, PerCoreRoutedExpertFfnProgramFactory::unit_tiles(t));
 }
 
 PerCoreRoutedExpertFfnDeviceOperation::spec_return_value_t PerCoreRoutedExpertFfnDeviceOperation::compute_output_specs(

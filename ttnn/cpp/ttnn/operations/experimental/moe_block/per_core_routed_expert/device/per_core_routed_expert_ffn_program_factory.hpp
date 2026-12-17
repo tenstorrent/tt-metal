@@ -18,12 +18,15 @@ struct PerCoreRoutedExpertFfnProgramFactory {
 
     // L1 bytes free for the circular buffers now: from the allocator's base up to the lowest L1 buffer alive (the
     // model keeps L1 tensors across the call), or the whole L1. Checked at every launch against the program's
-    // circular buffers, which are sized from a pinned budget (not from this, so live L1 allocations elsewhere do not
-    // change the program or its hash).
+    // circular buffers.
     static uint32_t l1_free_bytes(const PerCoreRoutedExpertFfnInputs& tensor_args);
 
-    // L1 bytes of the program's circular buffers: the largest unit (row tiles per weight pass) whose buffers fit the
-    // pinned budget, the L1 above the allocator's base less L1_RESERVE for other ops' long-lived L1 buffers.
+    // The unit (row tiles per weight pass): the largest whose circular buffers fit the L1 above the allocator's base
+    // less L1_RESERVE for other ops' long-lived L1 buffers, or the L1 free now if less (a caller keeping more in L1).
+    // It sets the program, so it is in the program hash (the free L1 itself is not).
+    static uint32_t unit_tiles(const PerCoreRoutedExpertFfnInputs& tensor_args);
+
+    // L1 bytes of the program's circular buffers (at unit_tiles).
     static uint32_t cb_bytes(const PerCoreRoutedExpertFfnInputs& tensor_args);
 };
 
