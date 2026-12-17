@@ -65,7 +65,7 @@ def front_job(mhc, T):
         return None
     lp = os.environ.get("DSV41_MHC_LANEPAR", "0") == "1"
     ff = os.environ.get("DSV41_MHC_FRONT_FAST", "0") == "1" or lp
-    if not ff or mhc_pre.mhc_front_xfirst() or mhc_pre.mhc_front_wbf16():
+    if not ff or mhc_pre.mhc_front_wbf16():
         return None
     Ti = 4 if T <= 4 else 8 if T <= 8 else -(-T // 4) * 4
     tg = 4 if Ti >= 8 and os.environ.get("DSV41_MHC_MIXES_T4", "1") == "1" else 8

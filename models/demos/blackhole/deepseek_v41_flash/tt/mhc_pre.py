@@ -227,7 +227,9 @@ def mhc_mixes_cn(
     rdef = ([("MHC_XFIRST", "1")] + ([("MHC_WBANK", "1")] if wbank else [])) if xf else []
     rdef += [("MHC_WBF16", "1")] if wbf16 else []
     if resident is not None:
-        assert ff and not xf and not wbf16, "DSV41_KF_TAIL_FPF: the stock-order FRONT_FAST reader only"
+        assert (
+            ff and not wbank and not wbf16
+        ), "DSV41_KF_TAIL_FPF: the FRONT_FAST reader with interleaved fp32 weights only"
         rdef += [("KFT_FPF", "1")]
     if rdef:
         proj_reader.defines = rdef
