@@ -17,3 +17,21 @@ Pass lines: tt-project/t2055/PASS-LINES.md (committed before any clip; commit ti
 
 ## State (append only)
 - 22:11 PST 12-16: pass lines and look rule written and committed (72637aba0cbb, 22:11:14 PST); no clip exists, no job sent.
+
+## State 22:18 PST 12-16 (kit copied, not yet edited or run)
+
+- Kit in this folder: drive2055.py + readers (sed copies of task 2040's), run2055.sh / chain2055.sh / env2055.yaml
+  (sed copies of task 1998's blx04 files), fasth3_ab.py, blx04-submit.sh (template + reason and due lines).
+- Arms of the one same-noise job (j1): srv = 8 + 3 LCM (recipe l83), fast31 = 3 + 1 Euler (e31), fast32 = 3 + 2 Euler
+  (e32, to add). Request keys only; tree defaults pick the rest (device LCM step key left unset, no rows added to
+  REFINE_SOUND_ON by the driver: "as the tree runs it by default").
+- Tree defaults on 0f426385c2fe (models/.../policy.py) for 10 s 1344x768 first + last:
+  8 + 3 LCM: device LCM step on (LCM_DEVICE_STEP_ON), refine pass's sound (REFINE_SOUND_ON), no colour const.
+  3 + 1 Euler: refine pass's sound, colour const on (REFINE_COLOR_CONST), pictures in the prompt (PROMPT_KEYFRAMES=1 sent).
+  3 + 2 Euler: in no table: first pass's sound, no colour const. Named difference beside 3 + 1; follow-up: 3 + 2 with
+  a REFINE_SOUND_ON row and MINIMAX_H3_REFINE_COLOR=const.
+- 10-at-once driver: task 2021's drive2021.py (imports the single-clip driver, overrides _side/_clip/_run_cell).
+- Next: edit drive2055.py (e32, JOBS j1, sound hook record-only), run2055.sh (W default
+  /home/smarton/fasth3/data/t2055/tree-0f426385c2fe); make /home/smarton/fasth3/data/t2055/{job,cwd,tmp,out} and the
+  tree snapshot (git archive 0f426385c2fe conftest.py models pytest.ini tests tt_py_test_utils_common; COMMIT);
+  `python drive2055.py plan j1`; `bash run2055.sh 570 j1-1 check`; ledger entry; scale note; chain detached.
