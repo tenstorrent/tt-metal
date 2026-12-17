@@ -78,6 +78,55 @@ def test_padded_slice_cache_hit(layout, shape, slice_ends, device):
     assert_equal(reference(src_b), ttnn.to_torch(tt_out_b))
 
 
+# 8 and 24 bf16 channels give rows of 16 and 48 B, not a multiple of the DRAM
+# alignment, so the reader takes its non-aligned path. 64 channels give 128 B,
+# the aligned path.
+@pytest.mark.parametrize("channels", [8, 24, 64])
+def test_padded_slice_runtime_shape(device, channels):
+    """With runtime_shape, a row-major interleaved input's slices of one extent
+    at several starts and input sizes use one program, and read zeros where the
+    slice reaches past the input's H or W.
+
+    This is how conv2d's fixed 2D DRAM slices read each slice's input.
+    """
+    slice_h, slice_w, num_cores = 4, 8, 4
+    shard_height = slice_h * slice_w // num_cores
+    output_mem_config = _height_sharded_memory_config(device, shard_height, channels, num_cores)
+    # (input H, input W, H start, W start). The first and last lie inside the
+    # input, the others reach past its H, its W or both.
+    cases = [(8, 16, 0, 0), (8, 16, 6, 0), (6, 12, 0, 8), (5, 10, 3, 6), (12, 20, 8, 12)]
+    entries = []
+    for i, (in_h, in_w, h_start, w_start) in enumerate(cases):
+        src = _bf16_pattern((1, in_h, in_w, channels), 7 * i + 1)
+        tt_in = ttnn.from_torch(
+            src,
+            device=device,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            dtype=ttnn.bfloat16,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        before = device.num_program_cache_entries()
+        tt_out = ttnn.experimental.padded_slice(
+            tt_in,
+            [0, h_start, w_start, 0],
+            [1, h_start + slice_h, w_start + slice_w, channels],
+            [1, 1, 1, 1],
+            memory_config=output_mem_config,
+            runtime_shape=True,
+        )
+        entries.append(device.num_program_cache_entries() - before)
+        padded = torch.zeros((1, h_start + slice_h, w_start + slice_w, channels), dtype=torch.bfloat16)
+        valid_h = min(in_h, h_start + slice_h)
+        valid_w = min(in_w, w_start + slice_w)
+        padded[:, :valid_h, :valid_w, :] = src[:, :valid_h, :valid_w, :]
+        expected = padded[:, h_start:, w_start:, :].reshape(1, 1, slice_h * slice_w, channels)
+        assert list(tt_out.shape) == [1, 1, slice_h * slice_w, channels]
+        assert torch.equal(expected, ttnn.to_torch(tt_out)), f"case {i} {(in_h, in_w, h_start, w_start)}"
+        ttnn.deallocate(tt_out)
+        ttnn.deallocate(tt_in)
+    assert entries[1:] == [0] * (len(entries) - 1), entries
+
+
 def _last_dim_padded_slice_setup(device, begins, ends, shard_shape, core_grid):
     requested_num_cores = core_grid.num_cores()
     device_num_cores = device.compute_with_storage_grid_size().x * device.compute_with_storage_grid_size().y
