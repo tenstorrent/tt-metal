@@ -9569,6 +9569,23 @@ natural-weight AG +0.4-2.4 %); audit clean (doors, 0 lock exposures with the EDM
   gather buffer, batch-folded x, the default output dtype of a bf8 x; the fuse_swiglu tile-pair weight; the tt-metal
   signatures (all_gather_minimal_matmul_async with chunks 1 / 2, minimal_matmul_strided_reduce_scatter_async,
   matmul_reduce_scatter_async with both persistent buffers); the RS options; the ValueError refusals.
+- TTOP QB2 qb2-120-p04t01, tree 289d1638572 (pre-check; scratchpad gcl2/ttop/rb_out_0841):
+  - word-compare race (p_race_gcl2.py, every call's whole per-die output read back and compared with the first call's,
+    the planted check per path): 9 paths x 5000 calls (natural fused tile by tile and strips, natural split, bf8 / bf4
+    x fused, bf8 x split, bias, L1 output, bf8 output): 0 changed words, comparator check 1, PCC >= 0.99997 each;
+  - the drop-in bench (gcl2_bench.py: amm.all_gather_minimal_matmul_async / minimal_matmul_strided_reduce_scatter_async
+    on the same ttnn weight, x and arguments as tt-metal's op; one side per process, rounds a / b; sustained 10-call trace
+    and the in-replay P), Qwen3.8-27B TP4 per-die shapes, S 128-4096, x bf16 and bf8: **50 / 50 points at or below
+    tt-metal's strongest candidate, geomean 0.678** (AG bf16 0.56-0.90, bf8 0.21-0.91 (mlp_gu 128: tt's fused SwiGLU
+    AGMM 418 us); RS split vs tt split / split_mm 0.58-0.71; tt's MMRS refused the (0, 8) core offset on QB2's grid
+    (TT_FATAL in ccl_common.cpp:495), so its points are tt's split candidates). The last RS amm round (b) was cut by the
+    sandbox pod restart (09:20 UTC), so the RS rows are round a only. Official: the exabox jobs on 32a1696fff9.
+- TTOP QB2 qb2-120-p04t01, tree 32a1696fff9: **the landing race** (p_race_gcl2c.py, KRN's p_race.py method with the
+  collective as the producer: a traced loop of (producer, consumer NoC0, producer, consumer NoC1), race_c.cpp SPMD on
+  every die reading the fresh per-die output in 1 KiB pieces and comparing it with the first call's copy): 7 new kernel
+  paths (natural fused, strips and tile by tile; natural split; bf8 / bf4 x fused; bias; bf8 output) x **100 k producer
+  calls**: 0 mismatching words on both consumer NoCs, warm pass 0, comparator check >= 1 every path, PCC >= 0.99997.
+  Reset first and last rc 0.
 
 ## 3. Rejected or removed: do not retry
 
