@@ -133,3 +133,16 @@ Landing (the worktree stays on the land branch until the push has started):
 - After the landing: `tt-project/t2029/after-land.sh <landed sha>` (the `landed:` note, the note to sulphur, the
   receipt of o1100), then `git switch ttp/t2029-sol-sparse-attention-on-ltx-rt-a-key-tha` and the final hand-off
   with `no_push` naming the landed commit.
+
+## Landed 18:50 PST 12-16 (run 8231): the task is finished
+- `ttp checks --target origin/ltx-rt` passed on 46d172a0a88f (4 checks, the 2 added tests 5 times each; run on blx04:
+  yyz2-c31u02 over its load line, yyz2-d26u08 not taken by its pre-run hook). `ttp push --detach` at 18:48 PST:
+  **pushed 46d172a0a88f47d57f604835bc21345568ed8bb5 to origin/ltx-rt** (no rebase; ltx-rt was still 44077ab2fda3).
+- `tt-project/t2029/after-land.sh 46d172a0a88f...` (root tp-commit fd7537ba8a10) posted the `landed:` note, the note
+  to sulphur (54acfaabda273961: nothing to do, the key is off unless set, served tree 82482c13efa1 lacks it) and the
+  receipt of o1100. Marker: `/home/smarton/fasth3/data/t2029/after-land.done`.
+- Not landed, on this branch only: the Flash preset (cdcdbb73a174, f543bd5433b5, 990423e8a34c). Follow-up in the
+  hand-off: default-on (add 'hyperflow-flash' to SOL_DEFAULT_ON, off switch H3_SOL_ATTN=0) only once a sparse arm
+  passes seed 52.
+- No arm was handed over by ltx-rt-mac after N-E4; no device job after job 262.
+- Hand-off: `state/runs/8231/result.json` (written by `state/runs/8231/final-result.py <sha>`). Nothing is left.
