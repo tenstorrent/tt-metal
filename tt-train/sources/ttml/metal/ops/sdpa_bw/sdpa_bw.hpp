@@ -40,6 +40,9 @@ sdpa_bw(
         std::nullopt,  // grad_gate output buffer, shape (B, H, S, Dv); may alias attn_output; needs grads.gate
     const SDPABackwardGrads& grads = {},
     // Key-tile ranges per query tile, as given to sdpa_fw (4 values per query tile); empty visits every tile.
-    const std::vector<uint32_t>& kv_tile_ranges = {});
+    const std::vector<uint32_t>& kv_tile_ranges = {},
+    // High-precision mode for very large attention scores; pair with sdpa_fw's high_precision (the intermediates must
+    // hold lse in every column, and without a gate attn_output is FP32). Costs step time and L1.
+    const bool high_precision = false);
 
 }  // namespace ttml::metal

@@ -49,6 +49,7 @@ const std::string kUseAttnMaskDefKey = "USE_ATTN_MASK";
 const std::string kCausalMaskDefKey = "CAUSAL_MASK";
 
 const std::string kHasGateDefKey = "HAS_GATE";
+const std::string kHighPrecisionDefKey = "SDPA_HIGH_PRECISION";
 
 }  // namespace
 
@@ -82,7 +83,8 @@ SDPAForwardPlan plan_of(const operation_attributes_t& args, const tensor_args_t&
         tensor_args.value,
         args.mask_type,
         args.has_gate,
-        args.return_intermediates);
+        args.return_intermediates,
+        args.high_precision);
     const SDPAForwardChunks chunks =
         resolve_chunks(args.program_config, shape, available_l1_bytes(*device), num_available_cores);
     return SDPAForwardPlan{
@@ -376,6 +378,9 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     if (args.has_gate) {
         defines[kHasGateDefKey] = "1";
     }
+    if (shape.high_precision) {
+        defines[kHighPrecisionDefKey] = "1";
+    }
 
     if (!args.kv_tile_ranges.empty()) {
         defines["KV_RANGES"] = "1";
@@ -427,13 +432,17 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     // UnpackToDestFp32 for mm_out accum buffers and broadcast scratch:
     // copy_tile from these CBs bypasses SrcA and DMAs directly to DST at full FP32.
     // Only SFPU operations (mul_binary_tile, etc.) may be used on data loaded this way.
-    auto create_unpack_to_dest_mode = []() {
+    auto create_unpack_to_dest_mode = [high_precision = shape.high_precision]() {
         std::vector<tt::tt_metal::UnpackToDestMode> mode(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         mode[kPrevMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         mode[kCurMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         // The running exp sums, so they are rescaled and read back as exactly as the output accumulator.
         mode[kPrevSumExpCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         mode[kCurSumExpCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        if (high_precision) {
+            // The scores' FP32 copy: the exp step subtracts the row max from them in FP32.
+            mode[kExactScoresCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        }
         return mode;
     };
 

@@ -95,7 +95,8 @@ constexpr uint32_t cb_cur_mm_out = tt::CBIndex::c_14;    // used for holding cur
 
 constexpr uint32_t cb_output = tt::CBIndex::c_15;
 constexpr uint32_t cb_gate = tt::CBIndex::c_16;
-constexpr uint32_t cb_sum_reduce = tt::CBIndex::c_17;  // default-mode copy of the exp sums for their row reduce
+constexpr uint32_t cb_sum_reduce = tt::CBIndex::c_17;    // default-mode copy of the exp sums for their row reduce
+constexpr uint32_t cb_exact_scores = tt::CBIndex::c_18;  // SDPA_HIGH_PRECISION: FP32 copy of one step's scores
 
 // Finalize a chunk from its running state: out = (O / sum) [* sigmoid(gate)], and lse for the backward
 // pass. Consumes (pops) the three state CBs and the gate.
@@ -230,6 +231,9 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
             /* rt_dim */ qk_block_h,
             /* kt_dim */ qWt);
         cb_reserve_back(cb_attention_weights, score_tiles);
+#ifdef SDPA_HIGH_PRECISION
+        cb_reserve_back(cb_exact_scores, score_tiles);
+#endif
         for (uint32_t row0 = 0; row0 < rows; row0 += qk_block_h) {
             for (uint32_t col0 = 0; col0 < Sk_chunk_t; col0 += qk_block_w) {
                 tile_regs_acquire();
@@ -259,10 +263,24 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
                             i * qk_block_w + j, cb_attention_weights, /* offset */ (row0 + i) * Sk_chunk_t + col0 + j);
                     }
                 }
+#ifdef SDPA_HIGH_PRECISION
+                // The same FP32 scores into their exact copy (both CBs are FP32, so the packer keeps its format).
+                pack_to(cb_exact_scores);
+                for (uint32_t i = 0; i < qk_block_h; ++i) {
+                    for (uint32_t j = 0; j < qk_block_w; ++j) {
+                        pack_tile</* out_of_order */ true>(
+                            i * qk_block_w + j, cb_exact_scores, /* offset */ (row0 + i) * Sk_chunk_t + col0 + j);
+                    }
+                }
+                pack_to(cb_attention_weights);
+#endif
                 tile_regs_release();
             }
         }
         cb_push_back(cb_attention_weights, score_tiles);
+#ifdef SDPA_HIGH_PRECISION
+        cb_push_back(cb_exact_scores, score_tiles);
+#endif
 
 #ifdef CAUSAL_MASK
         if (k_step >= first_masked_step) {
@@ -288,6 +306,26 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
             }
             packer_cb = cb_attention_weights;  // the helper set the packer itself
             cb_push_back(cb_attention_weights, score_tiles);
+#ifdef SDPA_HIGH_PRECISION
+            // The same stamps onto the exact copy, which the exp step reads in place of the scores.
+            cb_wait_front(cb_exact_scores, score_tiles);
+            cb_pop_front(cb_exact_scores, score_tiles);
+            cb_reserve_back(cb_exact_scores, score_tiles);
+            for (uint32_t h = 0; h < heads_per_item; ++h) {
+                ttml::sdpa_fw::apply_causal_mask_l1_acc<sm_block_size>(
+                    cb_attn_mask,
+                    /* neginf_idx */ 1U,
+                    /* diag_idx */ 0U,
+                    cb_exact_scores,
+                    /* q_start_tile */ first_row_tile,
+                    /* k_start_tile */ k_step * Sk_chunk_t,
+                    /* num_rows */ Sq_chunk_t,
+                    /* num_cols */ Sk_chunk_t,
+                    /* row_base */ h * Sq_chunk_t);
+            }
+            packer_cb = cb_exact_scores;
+            cb_push_back(cb_exact_scores, score_tiles);
+#endif
         }
 #endif
 #ifdef USE_ATTN_MASK
@@ -298,6 +336,11 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
         cb_wait_front(cb_attention_weights, score_tiles);
         cb_pop_front(cb_attention_weights, score_tiles);
         cb_reserve_back(cb_attention_weights, score_tiles);
+#ifdef SDPA_HIGH_PRECISION
+        cb_wait_front(cb_exact_scores, score_tiles);
+        cb_pop_front(cb_exact_scores, score_tiles);
+        cb_reserve_back(cb_exact_scores, score_tiles);
+#endif
         // Only mask stamps run in this loop, so the SFPU init and the L1-accumulate toggle (a packer stall
         // each) bracket it, as apply_causal_mask_l1_acc does.
         copy_init(cb_attn_mask);
@@ -318,12 +361,18 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
             for (uint32_t i = 0; i < n; ++i) {
                 for (uint32_t h = 0; h < heads_per_item; ++h) {
                     pack_tile</* out_of_order */ true>(i, cb_attention_weights, /* offset */ h * mask_tiles + t0 + i);
+#ifdef SDPA_HIGH_PRECISION
+                    pack_tile</* out_of_order */ true>(i, cb_exact_scores, /* offset */ h * mask_tiles + t0 + i);
+#endif
                 }
             }
             tile_regs_release();
         }
         pack_reconfig_l1_acc(0);
         cb_push_back(cb_attention_weights, score_tiles);
+#ifdef SDPA_HIGH_PRECISION
+        cb_push_back(cb_exact_scores, score_tiles);
+#endif
         cb_pop_front(cb_attn_mask, mask_tiles);
 #endif
 
@@ -370,8 +419,14 @@ FORCE_INLINE void process_q_chunk(uint32_t item, uint32_t num_kv_steps) {
         cb_pop_front(cb_attention_weights, score_tiles);
         cb_reserve_back(cb_attention_weights, score_tiles);
         cb_reserve_back(alias_cb_cur_sum_exp, rows);
+#ifdef SDPA_HIGH_PRECISION
+        apply_exact_exp_inplace_and_find_exp_sum<scaler_bits, rows, Sk_chunk_t, sm_block_size>(
+            cb_attention_weights, cb_exact_scores, alias_cb_cur_max, alias_cb_cur_sum_exp);
+        cb_pop_front(cb_exact_scores, score_tiles);
+#else
         apply_exp_inplace_and_find_exp_sum<scaler_bits, scaler_bf16_bits, rows, Sk_chunk_t, sm_block_size>(
             cb_attention_weights, alias_cb_cur_max, alias_cb_cur_sum_exp);
+#endif
         cb_push_back(cb_attention_weights, score_tiles);
         cb_push_back(alias_cb_cur_sum_exp, rows);
 

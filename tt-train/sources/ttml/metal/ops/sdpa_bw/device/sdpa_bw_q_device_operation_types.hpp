@@ -27,6 +27,9 @@ struct SDPABackwardQParams {
     // Optional tile ranges, 4 values per row: [start0, end0, start1, end1) of key tiles for each query tile (see
     // SDPAForwardParams::kv_tile_ranges). Runtime arguments: compute_program_hash keys only on whether they are given.
     std::vector<uint32_t> tile_ranges{};
+    // High-precision mode for very large attention scores (see sdpa_bw.hpp): lse read at full FP32, the accurate exp,
+    // u = rowsum(dO * O) and dP - u formed exactly, and each row of dS corrected to sum to zero.
+    bool high_precision{false};
 };
 
 struct SDPABackwardQInputs {

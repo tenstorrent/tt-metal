@@ -21,6 +21,10 @@ struct SDPAForwardParams {
     // ranges must cover every key tile the mask leaves visible. Empty: every key tile. The values are runtime
     // arguments: compute_program_hash keys only on whether ranges are given.
     std::vector<uint32_t> kv_tile_ranges{};
+    // High-precision mode for very large attention scores (see sdpa_fw.hpp): FP32 score - max and the accurate exp
+    // and, without a gate, the output in FP32 (the backward computes u = rowsum(dO * O) from it). Part of the program
+    // hash, as every attribute is.
+    bool high_precision{false};
 };
 
 struct SDPAForwardInputs {

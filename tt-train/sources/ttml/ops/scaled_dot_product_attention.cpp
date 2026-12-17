@@ -255,7 +255,8 @@ autograd::TensorPtr scaled_dot_product_attention(
     const std::optional<autograd::TensorPtr>& mask,
     float dropout_probability,
     const std::optional<autograd::TensorPtr>& gate,
-    const std::vector<uint32_t>& kv_tile_ranges) {
+    const std::vector<uint32_t>& kv_tile_ranges,
+    bool high_precision) {
     validate_qkv_shapes(query, key, value);
     if (!kv_tile_ranges.empty() && !(mask.has_value() && mask.value())) {
         throw std::invalid_argument("scaled_dot_product_attention: kv_tile_ranges need a mask");
@@ -288,12 +289,18 @@ autograd::TensorPtr scaled_dot_product_attention(
         /*return_intermediates=*/true,  // Need intermediates for backward pass
         gate_tensor,
         /*program_config=*/{},
-        kv_tile_ranges);
+        kv_tile_ranges,
+        high_precision);
 
+    // In high-precision mode without a gate the forward writes O in FP32: the backward computes u = rowsum(dO * O) from
+    // it (bf16 O skews the gradient where the softmax is peaked and the scores large), and the graph continues on a
+    // copy in the query's dtype. With a gate the backward reuses O's buffer for grad_gate, so O stays in that dtype.
     auto attn_output = fw_result[0].value();    // (B, H, S, D), gated when a gate is given
     auto intermediates = fw_result[1].value();  // (B, H, S, 32) FP32 logsumexp per row for softmax
 
-    auto out = ttml::autograd::create_tensor(attn_output);
+    auto out = ttml::autograd::create_tensor(
+        attn_output.dtype() == query->get_value().dtype() ? attn_output
+                                                          : ttnn::typecast(attn_output, query->get_value().dtype()));
 
     // ========== Register Backward Function using sdpa_bw kernel ==========
     // When the gate requires grad, sdpa_bw writes grad_gate into Y (attn_output): the Q reader reads each row of Y
@@ -309,7 +316,8 @@ autograd::TensorPtr scaled_dot_product_attention(
                                          intermediates,
                                          dropout_probability,
                                          gate_ptr,
-                                         kv_tile_ranges]() mutable {
+                                         kv_tile_ranges,
+                                         high_precision]() mutable {
         const bool compute_grad_q = query->get_requires_grad();
         const bool compute_grad_k = key->get_requires_grad();
         const bool compute_grad_v = value->get_requires_grad();
@@ -348,7 +356,8 @@ autograd::TensorPtr scaled_dot_product_attention(
             /*preallocated_grad_gate=*/compute_grad_gate ? std::make_optional(attn_output) : std::nullopt,
             ttml::metal::SDPABackwardGrads{
                 .query = compute_grad_q, .key = compute_grad_k, .value = compute_grad_v, .gate = compute_grad_gate},
-            kv_tile_ranges);
+            kv_tile_ranges,
+            high_precision);
 
         if (compute_grad_q) {
             query->add_grad(dL_dQ.value());

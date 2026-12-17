@@ -317,14 +317,16 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation::tensor_return_
     const ttml::metal::ops::sdpa_bw::device::kv::SDPABackwardKVOutputs& outputs,
     const std::optional<ttnn::Tensor>& preallocated_grad_key,
     const std::optional<ttnn::Tensor>& preallocated_grad_value,
-    const std::vector<uint32_t>& tile_ranges) {
+    const std::vector<uint32_t>& tile_ranges,
+    const bool high_precision) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
         .mask_type = mask_type,
         .dropout_probability = dropout_probability,
         .outputs = outputs,
-        .tile_ranges = tile_ranges};
+        .tile_ranges = tile_ranges,
+        .high_precision = high_precision};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,

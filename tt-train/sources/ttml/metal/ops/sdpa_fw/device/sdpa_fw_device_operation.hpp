@@ -43,6 +43,7 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
     const std::optional<ttnn::Tensor>& preallocated_intermediate = std::nullopt,
     const std::optional<ttnn::Tensor>& preallocated_output = std::nullopt,
     const std::optional<ttnn::Tensor>& gate = std::nullopt,
-    const std::vector<uint32_t>& kv_tile_ranges = {});
+    const std::vector<uint32_t>& kv_tile_ranges = {},
+    const bool high_precision = false);
 
 }  // namespace ttnn::prim

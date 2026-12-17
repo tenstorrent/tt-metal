@@ -47,6 +47,7 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
     const std::optional<ttnn::Tensor>& preallocated_u_scaler = std::nullopt,
     const std::optional<ttnn::Tensor>& gate = std::nullopt,
     const std::optional<ttnn::Tensor>& preallocated_grad_gate = std::nullopt,
-    const std::vector<uint32_t>& tile_ranges = {});
+    const std::vector<uint32_t>& tile_ranges = {},
+    const bool high_precision = false);
 
 }  // namespace ttnn::prim

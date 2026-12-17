@@ -22,6 +22,8 @@ struct SDPABackwardKVParams {
     // Optional tile ranges, 4 values per row: [start0, end0, start1, end1) of query tiles for each key tile (see
     // SDPAForwardParams::kv_tile_ranges). Runtime arguments: compute_program_hash keys only on whether they are given.
     std::vector<uint32_t> tile_ranges{};
+    // High-precision mode (see sdpa_bw.hpp): lse and dP - u read at full FP32, u in every column, the accurate exp.
+    bool high_precision{false};
 };
 
 struct SDPABackwardKVInputs {
