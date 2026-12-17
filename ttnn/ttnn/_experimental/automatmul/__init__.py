@@ -422,7 +422,8 @@ def prepare_weight(device, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi"
                              "mesh_shard_dim instead")
         if any(d != 1 for d in list(weight.shape)[:-2]):
             raise ValueError(f"weight must be [1, 1, K, N] or [K, N], got {list(weight.shape)}: a batched second "
-                             "operand is ttnn.matmul's")
+                             "operand is not a prepared weight: pass it to amm.matmul(a, w_batched) as it is (DRAM "
+                             "interleaved / height-sharded by batch or L1 interleaved, read in place)")
         host = ttnn.to_torch(weight).reshape(weight.shape[-2], weight.shape[-1])
         wdt = weight.dtype if (weight.dtype in _DTYPES or weight.dtype == ttnn.float32) else dtype
         return prepare_weight(device, host, dtype=wdt, math_fidelity=math_fidelity, transpose_b=transpose_b)
