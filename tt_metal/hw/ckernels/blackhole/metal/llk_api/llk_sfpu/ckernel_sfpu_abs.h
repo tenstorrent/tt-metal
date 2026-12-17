@@ -15,10 +15,24 @@ namespace ckernel {
 namespace sfpu {
 
 inline void abs_init() {
-    // calculate_abs_int32 advances dest through ADDR_MOD_6 on its store (Blackhole has no addr_mod base,
-    // so the store names the physical slot). Float abs does not read it.
+    // calculate_abs_int32 advances dest through ADDR_MOD_6 on its macro load (Blackhole has no addr_mod base,
+    // so the load names the physical slot). Float abs does not read it.
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
+    // InstructionTemplate[0]: SFPABS (int); the macro fills in VC and VD.
+    TTI_SFPABS(0, 0, 12, sfpi::SFPABS_MOD1_INT);
+    {
+        // Slot bits: [6] VD=LREG16, [5:3] delay, [2:0] template select (simple: 4 + index; store: 3).
+        constexpr uint simple_bits = 0x40 | (0 << 3) | 4;
+        constexpr uint mad_bits = 0;
+        constexpr uint round_bits = 0;
+        constexpr uint store_bits = 0x40 | (1 << 3) | 3;
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
+        TTI_SFPCONFIG(0, 4 + 0, 0);
+    }
+    // The store reuses the load Mod0 (INT32).
+    TTI_SFPCONFIG(0x110, 8, 1);
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
@@ -31,38 +45,15 @@ inline void calculate_abs() {
     }
 }
 
-// Unless ENABLE_GATHERING, records the row body into replay slots [0, 3) on every call, so an op
-// that records into those slots at init time must be re-initialised after this one. Needs
-// ADDR_MOD_6 = {dest.incr = 2} from abs_init().
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_abs_int32() {
-    static_assert(ITERATIONS >= 1, "the row body is recorded while executing the first row");
-    constexpr std::uint32_t replay_start = 0;
-    constexpr std::uint32_t replay_len = 3;
-    static_assert(
-        replay_start + replay_len <= ckernel::math::replay_buf_offset,
-        "the row body must stay in the SFPU half of the replay buffer");
-    // Raw TTI: SFPABS computes the int32 abs in one SFPU op; the store advances dest by one row (two
-    // dest counter steps) through ADDR_MOD_6. INT32 load/store is the two's-complement layout.
-#if defined(ENABLE_GATHERING)
-    // Gathering is incompatible with recording, so each row is issued directly, without replay.
+    // SFPLOADMACRO schedules SFPABS (simple slot, result in LREG16) and the INT32 store of each row.
+#pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::INT32, ADDR_MOD_7, 0 /*dest_reg_addr*/);
-        TTI_SFPABS(0 /*imm12_math*/, p_sfpu::LREG1, p_sfpu::LREG0, sfpi::SFPABS_MOD1_INT);
-        TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_6, 0 /*dest_reg_addr*/);
+        TTI_SFPLOADMACRO((0 << 2) | 0, InstrModLoadStore::INT32, ADDR_MOD_6, 0);
     }
-#else
-    // The row body is recorded (and executed) once and replayed for the remaining rows.
-    // replay_len must match the instruction count below.
-    load_replay_buf<Exec>(replay_start, replay_len, [] {
-        TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::INT32, ADDR_MOD_7, 0 /*dest_reg_addr*/);
-        TTI_SFPABS(0 /*imm12_math*/, p_sfpu::LREG1, p_sfpu::LREG0, sfpi::SFPABS_MOD1_INT);
-        TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_6, 0 /*dest_reg_addr*/);
-    });
-    for (int d = 1; d < ITERATIONS; d++) {
-        lltt::replay(replay_start, replay_len);
-    }
-#endif
+    TTI_SFPNOP;
+    TTI_SFPNOP;
 }
 
 }  // namespace sfpu
