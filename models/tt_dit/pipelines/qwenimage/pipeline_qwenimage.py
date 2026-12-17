@@ -42,6 +42,7 @@ from models.tt_dit.utils import tensor
 from models.tt_dit.utils.dbcache import DBCacheConfig
 from models.tt_dit.utils.dbcache_runner import DBCache, ResidualForecaster
 from models.tt_dit.utils.padding import torch_pad
+from models.tt_dit.utils.test import line_params
 from models.tt_dit.utils.tracing import Tracer
 
 _VAE_SCALE_FACTOR = 8
@@ -190,6 +191,14 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "num_links": 2,
     },
 }
+
+# The warm-up traces every resolution of the preset. Measured per chip: BH 2x2 759 MB, BH 2x4 738 MB, BH 4x8 779 MB,
+# WH 2x4 (1024² only) 108 MB, WH 4x8 555 MB.
+_BH_TRACE_REGION_SIZE = 790_000_000
+_WH_TRACE_REGION_SIZES = {(2, 4): 110_000_000, (4, 8): 560_000_000}
+# The edit checkpoints trace one spatial bucket per number of input images (up to 3 for Edit-2509 and 2511) instead of
+# one per resolution. Measured on WH 2x4: Edit 95 MB, Edit-2509 187 MB. WH 4x8 is not measured.
+_WH_EDIT_TRACE_REGION_SIZES = {(2, 4): 200_000_000, (4, 8): 600_000_000}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -368,6 +377,24 @@ class QwenImagePipeline(PipelineAPIMixin):
     Dynamic loading is controlled by the initialization state. During inference, modules
     will be loaded/offloaded as needed.
     """
+
+    @classmethod
+    def get_device_params(
+        cls, mesh_shape: tuple[int, ...], *, edit: bool = False, dbcache: bool = False, **variant
+    ) -> dict:
+        """The preset's linear fabric and a trace region for its warm-up; ``edit`` for an edit checkpoint, ``dbcache``
+        for DBCache, which traces the leading block and the epilogue separately from the remaining blocks."""
+        shape = tuple(mesh_shape)
+        if shape not in _PRESETS_BH and shape not in _PRESETS_WH:
+            msg = f"there is no Qwen-Image preset for mesh shape {shape}"
+            raise ValueError(msg)
+        if ttnn.device.is_blackhole():
+            trace_region_size = _BH_TRACE_REGION_SIZE
+        else:
+            trace_region_size = (_WH_EDIT_TRACE_REGION_SIZES if edit else _WH_TRACE_REGION_SIZES).get(shape, 0)
+        if dbcache:
+            trace_region_size = int(trace_region_size * 1.1)
+        return {**line_params, "trace_region_size": trace_region_size}
 
     @classmethod
     def create_pipeline(
