@@ -104,9 +104,17 @@ inline constexpr Field kPairBlock0{0, kCountBits}, kPairCount0{kPairBlock0.end()
     kPairBlock1{kPairCount0.end(), kCountBits}, kPairCount1{kPairBlock1.end(), kCountBits};
 inline constexpr uint32_t kCountsNoBlock = kPairBlock0.mask();  // 0xFF
 
-// (a down / reduce-scatter op word: kind | a deferred relay finish << 7 | index << 8)
+// The engine runs this sequence in order. The index addresses a down pass, a
+// reduce-scatter entry (handoff or final), or the dispatch prep argument table.
+enum class Operation : uint8_t { Pass = 0, Handoff = 1, Final = 2, DispatchPrep = 3 };
 inline constexpr Field kOperationKind{0, 7}, kOperationDeferred{kOperationKind.end(), 1},
     kOperationIndex{kOperationDeferred.end(), 24};
+constexpr Operation operation_kind(uint32_t word) { return static_cast<Operation>(kOperationKind.get(word)); }
+constexpr uint32_t pack_operation(Operation kind, uint32_t index, bool deferred = false) {
+    return kOperationKind.pack(static_cast<uint32_t>(kind)) | kOperationDeferred.pack(deferred) |
+           kOperationIndex.pack(index);
+}
+
 // (a hand-offs word: hand-offs a chunk | how many of the last are deferred relays' << 16)
 inline constexpr Field kHandoffCount{0, 16}, kHandoffsDeferred{kHandoffCount.end(), 16};
 

@@ -45,7 +45,7 @@ Args ChipProgram::latent_row_dataflow_args(uint32_t core_x, uint32_t core_y) con
         mailbox + model.handoff_bytes * sizing.engine_columns * sizing.engine_rows + kLatentHandoffsGap;
     Args out = {u32(peer_positions.size()), latent_words + model.handoff_bytes * core_index};
     for (uint32_t peer_position : peer_positions) {
-        const XDirection direction = latent_direction(position, peer_position);
+        const XDirection direction = model.direction_toward(position, peer_position);
         const auto& port_core = port_virtual_cores.at({direction, core_index % reduce_scatter.links});
         out.emplace_back(u32(port_core.x));
         out.emplace_back(u32(port_core.y));
@@ -114,7 +114,7 @@ Args ChipProgram::reduce_scatter_column_dataflow_args(uint32_t core_x, uint32_t 
              facing(0),
              facing(1),
              zone_free,
-             engine_arrival_words.size() > 3 ? engine_arrival_words[3] : Arg(0u),
+             engine_arrival_words[3],
              u32(reduce_scatter.final_block_readers(position, core_x, core_y).size())}) {
         out.push_back(value);
     }
@@ -205,13 +205,13 @@ std::vector<uint32_t> ChipProgram::prep_compute(size_t num_prefix_args, uint32_t
     namespace words = moe_head_reduce_scatter_words;
     uint32_t insert_at = 1;
     for (uint32_t i = 1; i <= out.front(); ++i) {
-        if (words::kOperationKind.get(out[i]) == 0) {
+        if (words::operation_kind(out[i]) == words::Operation::Pass) {
             insert_at = i + 1;
         }
     }
     const uint32_t prep_units_index = u32(num_prefix_args + out.size() + 1);
     ++out.front();
-    out.insert(out.begin() + insert_at, words::kOperationKind.pack(3) | words::kOperationIndex.pack(prep_units_index));
+    out.insert(out.begin() + insert_at, words::pack_operation(words::Operation::DispatchPrep, prep_units_index));
     const auto units = prep_units(core_x, core_y);
     TT_FATAL(units.size() % sizing.row_chunks == 0, "moe_head: dispatch prep units not whole chunks");
     out.push_back(u32(units.size() / sizing.row_chunks));
@@ -399,7 +399,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     std::vector<uint32_t> x_accessor_args, y_accessor_args;
     append_accessor(x_accessor_args, x_buffer);
     append_accessor(y_accessor_args, buffers[SOURCE_Y]);
-    const auto shard_order = model.segment_order(coord);
+    const auto segment_order = model.segment_order(coord);
     // the gather's ports (NoC) to tell once my own-shard x is loaded, their counter, my X-loaded semaphore id, the
     // "router done" word
     const Arg router_done = sizing.router_overlay ? zone_free + kRouterDoneWord : Arg(0u);
@@ -481,7 +481,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                 const uint32_t owner = (row + engine_rows - shift) % engine_rows;
                 add(ncrisc_args, u32(model.engine_virtual_core(core_x, owner).y));
             }
-            add(ncrisc_args, shard_order);
+            add(ncrisc_args, segment_order);
             add(ncrisc_args, tail);
             add(ncrisc_args, router_done);
             add(ncrisc_args, reduce_scatter_column_dataflow_args(core_x, core_y));
@@ -509,7 +509,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kRowTilesPerCore, row_tiles_per_core},
         {names::kKStepTiles, sizing.k_step_tiles},
         {names::kGateUpAccumulationTiles, model.config.layout.gate_up_accumulation_tiles},
-        {names::kGateUpKSteps, sizing.num_k_steps},
         {names::kXStepsCached, x_steps},
         {names::kGateUpPasses, sizing.gate_up_passes},
         {names::kRowChunks, sizing.row_chunks},
@@ -526,8 +525,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kWValidSemaphoreId, kWValidSemaphore},
         {names::kWFreeSemaphoreId, kWFreeSemaphore},
         // (the compute's accumulation units: the segments and their K steps)
-        {names::kKShards, u32(shard_order.size())},
-        {names::kKStepsPerShard, model.x_segment_steps},
+        {names::kXSegments, u32(segment_order.size())},
+        {names::kXSegmentSteps, model.x_segment_steps},
         {names::kXSegmentsPerShard, model.x_segments_per_shard},
         {names::kXGatherSteps, model.x_gather_steps()},
         // (the shared expert's sizes; global_row_tile's owner form - row chunks over TP shards - or its chunk-major
@@ -540,7 +539,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kSharedExpertOwnerRowTiles, owner_form ? sizing.rows / 32 / sizing.shards : 0},
         {names::kSharedExpertChunkRowTiles, owner_form ? 0 : sizing.chunk_row_tiles},
         {names::kSharedExpertWRingSlots, sizing.w_ring_slots},
-        {names::kDispatchPrepLast, sizing.row_chunks > 1},
         // (the reduce-scatter; pass-major scatter passes, 0: none)
         {names::kReduceScatterEntries, reduce_scatter.tp_size},
         {names::kReduceScatterHoldCb, kReduceScatterHoldCb},

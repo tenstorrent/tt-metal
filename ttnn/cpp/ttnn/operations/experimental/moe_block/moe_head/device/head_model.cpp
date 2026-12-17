@@ -11,26 +11,18 @@ namespace ttnn::operations::experimental::moe_block::moe_head {
 namespace head_program_detail {
 
 // The gather's schedule: (shards toward position + 1, toward position - 1), own first: (position, part)
-std::pair<std::vector<Coord>, std::vector<Coord>> gather_schedule(
-    uint32_t position, uint32_t tp_size, bool ring, bool balance) {
-    std::vector<Coord> forward, backward;
-    if (ring && balance && tp_size % 2 == 0 && tp_size >= 4) {
+std::array<std::vector<Coord>, 2> gather_schedule(uint32_t position, uint32_t tp_size, bool ring) {
+    std::array<std::vector<Coord>, 2> schedule;
+    auto& [forward, backward] = schedule;
+    if (ring) {
+        // Even rings split the opposite rank's shard across both directions.
         const uint32_t half = tp_size / 2;
         for (uint32_t i = 0; i < half; ++i) {
-            forward.emplace_back(positive_modulo(int64_t(position) - i, tp_size), i == half - 1 ? 1 : 0);
-            backward.emplace_back(positive_modulo(int64_t(position) + i, tp_size), i == half - 1 ? 2 : 0);
+            const bool split = tp_size % 2 == 0 && i + 1 == half;
+            forward.emplace_back(positive_modulo(int64_t(position) - i, tp_size), split ? 1 : 0);
+            backward.emplace_back((position + i) % tp_size, split ? 2 : 0);
         }
-        return {forward, backward};
-    }
-    if (ring) {
-        const uint32_t forward_count = tp_size / 2, backward_count = tp_size - 1 - forward_count;
-        for (uint32_t i = 0; i < forward_count; ++i) {
-            forward.emplace_back(positive_modulo(int64_t(position) - i, tp_size), 0);
-        }
-        for (uint32_t i = 0; i < backward_count; ++i) {
-            backward.emplace_back(positive_modulo(int64_t(position) + i, tp_size), 0);
-        }
-        return {forward, backward};
+        return schedule;
     }
     if (position < tp_size - 1) {
         for (uint32_t i = 0; i <= position; ++i) {
@@ -42,7 +34,7 @@ std::pair<std::vector<Coord>, std::vector<Coord>> gather_schedule(
             backward.emplace_back(position + i, 0);
         }
     }
-    return {forward, backward};
+    return schedule;
 }
 
 }  // namespace head_program_detail
@@ -60,11 +52,9 @@ uint32_t HeadModel::chunk_packets(uint32_t link, uint32_t part) const {
 std::pair<std::vector<uint32_t>, std::map<uint32_t, std::vector<std::tuple<XDirection, uint32_t, uint32_t, uint32_t>>>>
 HeadModel::shard_order(const Coord& coord) const {
     const auto& gather_ring = chips.at(coord).gather_ring;
-    const uint32_t own =
-        (!gather_ring.schedule[0].empty() ? gather_ring.schedule[0] : gather_ring.schedule[1])[0].first;
     std::map<uint32_t, std::vector<std::tuple<XDirection, uint32_t, uint32_t, uint32_t>>> carry;
     for (XDirection direction : {XDirection::Forward, XDirection::Backward}) {
-        const auto& upstream = direction == XDirection::Forward ? gather_ring.previous : gather_ring.next;
+        const auto& upstream = gather_ring.peer(opposite(direction));
         if (!upstream) {
             continue;
         }
@@ -91,7 +81,7 @@ HeadModel::shard_order(const Coord& coord) const {
         return std::make_pair(last_index, shard);
     };
     std::stable_sort(rest.begin(), rest.end(), [&](uint32_t left, uint32_t right) { return key(left) < key(right); });
-    std::vector<uint32_t> out = {own};
+    std::vector<uint32_t> out = {coord.second};
     out.insert(out.end(), rest.begin(), rest.end());
     return {out, carry};
 }
@@ -187,20 +177,6 @@ std::vector<uint32_t> HeadModel::arrival_order(uint32_t receiver) const {
     return out;
 }
 
-std::map<uint32_t, XDirection> HeadModel::x_directions(const Coord& chip_coord) const {
-    std::map<uint32_t, XDirection> out;
-    const auto& gather_ring = chips.at(chip_coord).gather_ring;
-    for (XDirection direction : {XDirection::Forward, XDirection::Backward}) {
-        const auto& peer = gather_ring.peer(direction);
-        if (peer && !gather_ring.links[static_cast<int>(direction)].empty()) {
-            const bool forward = ring ? positive_modulo(int64_t(peer->second) - chip_coord.second, mesh_columns) == 1
-                                      : peer->second > chip_coord.second;
-            out[forward ? 0 : 1] = direction;
-        }
-    }
-    return out;
-}
-
 // The sender of chip source_chip's packet to chip destination_chip: the one whose fabric connection the fabric's first
 // hop from source_chip toward destination_chip leaves by (HeadShape.first_hops, asked of the fabric) - a Y sender, or
 // the gather's X port that way (link destination_chip % gather_links). The packet goes in one fabric send, the fabric
@@ -217,16 +193,15 @@ SendKey HeadModel::sender(uint32_t source_chip, uint32_t destination_chip) const
         return SendKey{true, first_hop, 0};
     }
     const Coord source_coord{source_chip / mesh_columns, source_chip % mesh_columns};
-    const auto port_directions = x_directions(source_coord);
+    const auto direction = first_hop == 0 ? XDirection::Forward : XDirection::Backward;
     TT_FATAL(
-        port_directions.count(first_hop),
+        !chip(source_coord).gather_ring.links[static_cast<int>(direction)].empty(),
         "moe_head: chip ({}, {}): no X port toward {}",
         source_coord.first,
         source_coord.second,
         destination_chip);
     return SendKey::x(
-        port_directions.at(first_hop),
-        (destination_chip % routing_links) < gather_links ? destination_chip % routing_links : 0);
+        direction, (destination_chip % routing_links) < gather_links ? destination_chip % routing_links : 0);
 }
 
 std::map<SendKey, std::vector<uint32_t>> HeadModel::serve(const Coord& chip_coord) const {
@@ -331,56 +306,52 @@ std::shared_ptr<const HeadModel> make_head_model(
 
     // the movers: ports, the watcher, the router cores - a router core a row tile of one router iteration
     model.router_iterations = layout.router_iterations;
-    const uint32_t router_cores_needed = shape.rows / 32 / tp_size / layout.router_iterations;
-    if (router_cores_needed + 2 * model.gather_links + 1 <= model.grid.y) {
+    model.router_row_tiles = shape.tokens_per_chip() / 32;
+    TT_FATAL(
+        model.router_row_tiles % model.router_iterations == 0,
+        "moe_head: {} router iterations do not divide {} row tiles",
+        model.router_iterations,
+        model.router_row_tiles);
+    model.router_row_tiles_per_iteration = model.router_row_tiles / model.router_iterations;
+    const uint32_t router_cores_needed = model.router_row_tiles_per_iteration;
+    const bool in_mover_column = shape.routers_in_mover_column(router_cores_needed);
+    if (in_mover_column) {
         for (uint32_t core_y = model.grid.y - router_cores_needed; core_y < model.grid.y; ++core_y) {
             model.router_cores.emplace_back(model.mover_column, core_y);
         }
         model.watcher = CoreCoord(model.mover_column, model.grid.y - router_cores_needed - 1);
     } else {
-        std::vector<CoreCoord> free_cells;
-        for (uint32_t y = engine_rows; y < model.grid.y; ++y) {
-            for (uint32_t column = 0; column < engine_columns; ++column) {
-                free_cells.emplace_back(column, y);
-            }
-        }
         TT_FATAL(
-            router_cores_needed <= free_cells.size(), "moe_head: no cells for {} router cores", router_cores_needed);
-        model.router_cores.assign(free_cells.begin(), free_cells.begin() + router_cores_needed);
+            engine_rows < model.grid.y && router_cores_needed <= (model.grid.y - engine_rows) * engine_columns,
+            "moe_head: no cells for {} router cores",
+            router_cores_needed);
+        for (uint32_t i = 0; i < router_cores_needed; ++i) {
+            model.router_cores.emplace_back(i % engine_columns, engine_rows + i / engine_columns);
+        }
         model.watcher = CoreCoord(model.mover_column, model.grid.y - 1);
     }
 
     // the gather: the TP rings, simple placement in the mover column
-    model.k_shard_tiles = sizing.hidden_tiles / tp_size;
-    model.k_steps_per_shard = model.k_shard_tiles / sizing.k_step_tiles;
+    model.k_steps_per_shard = sizing.k_steps_per_shard;
     model.x_segment_steps = sizing.x_segment_steps();
     model.x_segments_per_shard = model.k_steps_per_shard / model.x_segment_steps;
     model.group = port_group(shape);
     for (uint32_t row = 0; row < model.mesh_rows; ++row) {
         for (uint32_t ring_position = 0; ring_position < tp_size; ++ring_position) {
-            GatherChip gather_chip;
-            gather_chip.gather_ring.position = ring_position;
+            auto& gather_ring = model.chips[{row, ring_position}].gather_ring;
             if (model.ring || ring_position < tp_size - 1) {
-                gather_chip.gather_ring.next = Coord{row, u32(positive_modulo(ring_position + 1, tp_size))};
+                gather_ring.next = Coord{row, (ring_position + 1) % tp_size};
             }
             if (model.ring || ring_position > 0) {
-                gather_chip.gather_ring.previous =
-                    Coord{row, u32(positive_modulo(int64_t(ring_position) - 1, tp_size))};
+                gather_ring.previous = Coord{row, (ring_position + tp_size - 1) % tp_size};
             }
-            auto [forward, backward] = gather_schedule(ring_position, tp_size, model.ring, model.ring);
-            gather_chip.gather_ring.schedule = {forward, backward};
-            model.chips[{row, ring_position}] = gather_chip;
+            gather_ring.schedule = gather_schedule(ring_position, tp_size, model.ring);
         }
     }
     for (auto& [coord, gather_chip] : model.chips) {
         for (XDirection direction : {XDirection::Forward, XDirection::Backward}) {
             const auto& peer = gather_chip.gather_ring.peer(direction);
             if (!peer) {
-                continue;
-            }
-            const bool needs_ready =
-                !model.chips.at(*peer).gather_ring.schedule[static_cast<int>(opposite(direction))].empty();
-            if (gather_chip.gather_ring.schedule[static_cast<int>(direction)].empty() && !needs_ready) {
                 continue;
             }
             auto links = tt::tt_fabric::get_forwarding_link_indices(mesh, model.node(coord), model.node(*peer));
@@ -413,35 +384,17 @@ std::shared_ptr<const HeadModel> make_head_model(
             }
         }
     }
-    // (the ring's far side: the way the fabric's routing sends a packet: the ties ring_direction reads)
+    // On an even ring the fabric selects the direction to the opposite rank.
     if (model.ring && tp_size % 2 == 0) {
         for (const auto& [coord, gather_chip] : model.chips) {
             const auto next_direction = tt::tt_fabric::get_eth_forwarding_direction(
                 model.node(coord), model.node(*gather_chip.gather_ring.next));
-            for (const auto& [other_coord, other_chip] : model.chips) {
-                if (other_coord.first != coord.first ||
-                    positive_modulo(
-                        int64_t(other_chip.gather_ring.position) - gather_chip.gather_ring.position, tp_size) *
-                            2 !=
-                        tp_size) {
-                    continue;
-                }
-                const XDirection direction = tt::tt_fabric::get_eth_forwarding_direction(
-                                                 model.node(coord), model.node(other_coord)) == next_direction
-                                                 ? XDirection::Forward
-                                                 : XDirection::Backward;
-                auto [tie, inserted] = model.ties.emplace(
-                    std::make_pair(gather_chip.gather_ring.position, other_chip.gather_ring.position), direction);
-                TT_FATAL(inserted || tie->second == direction, "moe_head: ring ties differ between mesh rows");
-            }
+            const Coord opposite_chip{coord.first, (coord.second + tp_size / 2) % tp_size};
+            const auto hop = tt::tt_fabric::get_eth_forwarding_direction(model.node(coord), model.node(opposite_chip));
+            const auto direction = hop == next_direction ? XDirection::Forward : XDirection::Backward;
+            auto [tie, inserted] = model.ties.emplace(std::make_pair(coord.second, opposite_chip.second), direction);
+            TT_FATAL(inserted || tie->second == direction, "moe_head: ring ties differ between mesh rows");
         }
-    }
-
-    // the arena: the engine's, grown to what the router cores need
-    model.arena_bytes = sizing.arena_bytes;
-    const int64_t need = align_to_64(router_min_bytes(tp_size, shape.router_candidates, shape.top_k));
-    if (model.arena_bytes < need && need <= sizing.args.arena_max) {
-        model.arena_bytes = need;
     }
 
     // the mailbox words
@@ -450,38 +403,25 @@ std::shared_ptr<const HeadModel> make_head_model(
     const uint32_t handoff_words = 2 * engine_columns * engine_rows * model.handoff_bytes / 4 + kLatentHandoffsGap / 4;
     model.logits_words_offset = (handoff_words + kFlagWords - 1) / kFlagWords * kFlagWords;
     // the router cores
-    model.router_row_tiles = shape.rows / 32 / tp_size;
-    TT_FATAL(
-        model.router_row_tiles % model.router_iterations == 0,
-        "moe_head: {} router iterations do not divide {} row tiles",
-        model.router_iterations,
-        model.router_row_tiles);
-    model.router_row_tiles_per_iteration = model.router_row_tiles / model.router_iterations;
-    model.router_k_tiles = shape.hidden_dim / tp_size / 32;
+    model.router_k_tiles = sizing.hidden_tiles / tp_size;
     model.expert_tiles = shape.router_candidates / 32;
     model.top_k = shape.top_k;
+    int64_t router_bytes = 0;
+    std::tie(model.router_offsets, router_bytes) =
+        router_layout(tp_size, model.expert_tiles, model.top_k, shape.row_blocks > 1);
+    model.arena_bytes = std::max(sizing.arena_bytes, router_bytes);
     TT_FATAL(
-        model.router_cores.size() >= model.router_row_tiles_per_iteration,
-        "moe_head: {} router cores < {}",
-        model.router_cores.size(),
-        model.router_row_tiles_per_iteration);
-    model.router_cores.resize(model.router_row_tiles_per_iteration);
-    {
-        std::tie(model.router_offsets, model.router_bytes) =
-            router_layout(tp_size, model.expert_tiles, model.top_k, shape.row_blocks > 1);
-        TT_FATAL(
-            model.router_bytes <= model.arena_bytes,
-            "moe_head: router cores need {} B of the arena's {}",
-            model.router_bytes,
-            model.arena_bytes);
-    }
+        model.arena_bytes <= sizing.args.arena_max,
+        "moe_head: router cores need {} B of the arena's {}",
+        router_bytes,
+        sizing.args.arena_max);
     // Link zero carries the largest stripe. Reserve space for the busiest direction.
     const auto logits = model.logits_layout(max_direction_destinations(tp_size, model.ring));
     model.port_words = std::max(1u, logits.slots(0, 1));
-    model.logits_partials_bytes = int64_t(logits.slots(0, 1)) * model.expert_tiles * kFp32TileBytes;
+    int64_t logits_partials_bytes = int64_t(logits.slots(0, 1)) * model.expert_tiles * kFp32TileBytes;
 
     // the routing exchange
-    model.tokens_per_chip = shape.rows / tp_size;
+    model.tokens_per_chip = shape.tokens_per_chip();
     model.tokens_per_chip_all_blocks =
         shape.tokens_per_chip_all_blocks();  // (the planner and the exchange: every row block's tokens)
     model.row_blocks = shape.row_blocks;
@@ -498,7 +438,7 @@ std::shared_ptr<const HeadModel> make_head_model(
             model.grid.y,
             sizing.engine_columns,
             sizing.engine_rows,
-            router_core_count + 2 * model.gather_links + 1 > model.grid.y ? router_core_count : 0);
+            in_mover_column ? 0 : router_core_count);
         const uint32_t num_planner_only = planner_only_cores(model.row_blocks, free_cells.size());
         model.planner_cores = model.router_cores;
         model.num_planner_only_cores = num_planner_only;
@@ -507,7 +447,7 @@ std::shared_ptr<const HeadModel> make_head_model(
         }
         const int64_t bias = region_bytes(model.router_offsets, "bias");
         const auto placement =
-            place_planner(routing, router_core_count, bias, model.router_bytes, model.arena_bytes, num_planner_only);
+            place_planner(routing, router_core_count, bias, router_bytes, model.arena_bytes, num_planner_only);
         TT_FATAL(placement.ok, "moe_head: routing planner: no room ({})", placement.sizes.reason);
         model.planner_instances = placement.planner_instances;
         model.entries_capacity = u32(placement.sizes.entries_capacity);
@@ -531,17 +471,18 @@ std::shared_ptr<const HeadModel> make_head_model(
             coord.first,
             coord.second);
     }
+    uint32_t max_x_packets = 0;
     for (const auto& [_, chip_serves] : model.serves) {
         for (const auto& [key, targets] : chip_serves) {
-            (key.y ? model.max_y_packets : model.max_x_packets) =
-                std::max<uint32_t>(key.y ? model.max_y_packets : model.max_x_packets, u32(targets.size()));
+            auto& packets = key.y ? model.max_y_packets : max_x_packets;
+            packets = std::max(packets, u32(targets.size()));
         }
     }
     // A second set of slots lets each engine publish both iterations before starting gate/up.
     // Count destinations per direction, then stripe the two iterations as one sequence of rows.
     // Each link must stay active in both iterations for the existing peer credits to apply.
-    model.x_gather_cb_bytes = 2 * int64_t(model.group) * model.tiles_per_packet * kBf16TileBytes;
-    const int64_t routing_bytes = int64_t(model.max_x_packets) * model.routing_slot_capacity_bytes;
+    model.x_gather_cb_bytes = port_cb_bytes(layout.k_step_tiles, model.payload, model.group);
+    const int64_t routing_bytes = int64_t(max_x_packets) * model.routing_slot_capacity_bytes;
     // A single gate/up pass has little weight traffic left to overlap with the second send.
     if (sizing.gate_up_passes > 1 && model.router_iterations == 2 && sizing.row_chunks == model.router_iterations &&
         tp_size >= 3 && model.router_cores.size() >= model.gather_links && sizing.router_out_deferred) {
@@ -549,13 +490,13 @@ std::shared_ptr<const HeadModel> make_head_model(
         const int64_t bytes = int64_t(slots) * model.expert_tiles * kFp32TileBytes;
         if (align_to_64(bytes + routing_bytes) + model.x_gather_cb_bytes <= model.arena_bytes) {
             model.buffered_logits = true;
-            model.logits_partials_bytes = bytes;
+            logits_partials_bytes = bytes;
             model.port_words = slots;
         }
     }
     model.zone_words_offset = model.logits_words_offset + kFlagWords * model.port_words;
     model.mailbox_words = model.zone_words_offset + kZoneWordsBytes / 4;
-    model.port_routing_offset = align_to_64(model.logits_partials_bytes);
+    model.port_routing_offset = align_to_64(logits_partials_bytes);
     // (the arena grows to the ports' logits partials + routing buffers, and to the watcher's Y buffers, up to its cap -
     // head_plan's cores_check)
     for (const int64_t grown :
@@ -591,7 +532,7 @@ std::shared_ptr<const HeadModel> make_head_model(
 }
 
 std::vector<HeadWordsSpec> head_words(const HeadModel& model) {
-    const auto ports = cells(model.all_ports());
+    const auto ports = model.all_ports();
     auto union_of = [](const std::vector<CoreCoord>& first, const std::vector<CoreCoord>& second) {
         std::vector<CoreCoord> cores = first;
         for (const auto& core : second) {
@@ -601,11 +542,11 @@ std::vector<HeadWordsSpec> head_words(const HeadModel& model) {
         }
         return cores;
     };
-    const auto ports_and_watcher = union_of(model.all_ports(), {model.watcher});
+    const auto ports_and_watcher = union_of(ports, {model.watcher});
     // (sizes in uint32 words; kFlagWords x N: N flag words, 16 B apart - their offsets: head_chip_program.hpp)
     std::vector<HeadWordsSpec> out = {
         // (the mailbox: hand-off, logits, port and zone words - make_head_model's offsets)
-        {"mbox", ports, model.mailbox_words},
+        {"mbox", cells(ports), model.mailbox_words},
         // (the engine's arrival words: 3, a 4th with row chunks)
         {"arr", model.engine_cores(), kFlagWords * 4},
         // (the x gather's: arrival, ready, a watch word a direction and link, X loaded)
@@ -629,7 +570,7 @@ std::vector<HeadWordsSpec> head_words(const HeadModel& model) {
     // router iterations: [0] router core 0's count of the chip's router cores / ports done with an iteration, [16] a
     // port's count of the chip's router cores done
     if (model.router_iterations > 1) {
-        out.push_back({"rit", cells(union_of(model.router_cores, model.all_ports())), kFlagWords * 2});
+        out.push_back({"rit", cells(union_of(model.router_cores, ports)), kFlagWords * 2});
     }
     // row blocks in one program: the block words of every core the program runs on (row_block.hpp: 5 done
     // words, the go word, the coordinator's count, 16 B apart)

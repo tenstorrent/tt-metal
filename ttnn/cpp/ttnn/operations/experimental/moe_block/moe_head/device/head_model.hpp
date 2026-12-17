@@ -19,7 +19,6 @@ namespace ttnn::operations::experimental::moe_block::moe_head {
 
 // A gather ring a chip.
 struct GatherRing {
-    uint32_t position = 0;
     std::optional<Coord> next, previous;
     std::array<std::vector<Coord>, 2> schedule;  // [forward, backward]: (position, part)
     std::array<std::vector<uint32_t>, 2> links;  // fabric link indices a direction (empty: no port traffic)
@@ -70,7 +69,7 @@ public:
     uint32_t weight_bank_pages = 0;
     tt::tt_metal::TensorSpec weight_spec() const;
     // gather
-    uint32_t k_shard_tiles = 0, k_steps_per_shard = 0, tiles_per_packet = 0, group = 0;
+    uint32_t k_steps_per_shard = 0, tiles_per_packet = 0, group = 0;
     // The engine processes all passes of a segment before advancing to the next
     // one. A gather can release smaller groups of steps without changing this order.
     uint32_t x_segments_per_shard = 1, x_segment_steps = 0;
@@ -115,7 +114,6 @@ public:
     uint32_t router_iterations = 1, router_row_tiles_per_iteration = 0;
     Regions router_offsets;
     bool buffered_logits = false;
-    int64_t router_bytes = 0, logits_partials_bytes = 0;
     // the mailbox words
     uint32_t handoff_bytes = 16, logits_words_offset = 0, port_words = 1, zone_words_offset = 0, mailbox_words = 0;
     // routing
@@ -127,7 +125,7 @@ public:
     int64_t port_routing_offset = 0;
     int64_t x_gather_cb_offset = 0,
             x_gather_cb_bytes = 0;  // the x-gather packet staging on the port cores (kXGatherCb), arena offset / bytes
-    uint32_t max_x_packets = 0, max_y_packets = 0;
+    uint32_t max_y_packets = 0;
     PortLuts luts;
     std::map<uint32_t, std::map<SendKey, std::vector<uint32_t>>> serves;  // per chip index
     int64_t arena_bytes = 0;  // the arena's bytes a core (the engine's, grown to the router cores')
@@ -155,15 +153,6 @@ public:
         TT_FATAL(found != names.end(), "moe_head: no persistent words '{}'", name);
         return u32(found - names.begin());
     }
-    Coord coord_of_position(const Coord& row_chip, uint32_t ring_position) const {
-        for (const auto& [candidate_coord, gather_chip] : chips) {
-            if (candidate_coord.first == row_chip.first && gather_chip.gather_ring.position == ring_position) {
-                return candidate_coord;
-            }
-        }
-        TT_THROW("moe_head: no chip at position {}", ring_position);
-    }
-    uint32_t position(const Coord& chip_coord) const { return chips.at(chip_coord).gather_ring.position; }
     // the Y hello (routing_exchange_y_sender): a chip with a remote Y destination sends one to its first Y direction's
     // neighbour (the row the BRISC's fabric connection reaches) and waits for the ones that land on it. The row it
     // sends to, if any:
@@ -192,19 +181,16 @@ public:
     CoreRangeSet engine_cores() const {
         return CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(sizing->engine_columns - 1, sizing->engine_rows - 1)));
     }
+    // All chips use the same mover column. Persistent words use logical row order,
+    // independent of the virtual NoC order used to assign links.
     std::vector<CoreCoord> all_ports() const {
-        std::set<std::pair<size_t, size_t>> port_cells;
-        for (const auto& [_, gather_chip] : chips) {
-            for (const auto& [direction, link, core] : gather_chip.ports) {
-                port_cells.insert({core.x, core.y});
-            }
+        std::vector<CoreCoord> ports;
+        ports.reserve(2 * gather_links);
+        for (const auto& [direction, link, core] : chip({0, 0}).ports) {
+            ports.push_back(core);
         }
-        std::vector<CoreCoord> out;
-        out.reserve(port_cells.size());
-        for (const auto& [x, y] : port_cells) {
-            out.emplace_back(x, y);
-        }
-        return out;
+        std::sort(ports.begin(), ports.end(), [](const CoreCoord& a, const CoreCoord& b) { return a.y < b.y; });
+        return ports;
     }
 
     // ---- the x gather ----
@@ -261,7 +247,6 @@ public:
     std::vector<uint32_t> destinations(uint32_t from, XDirection direction) const;
     std::vector<uint32_t> arrival_order(uint32_t receiver) const;
     // ---- the routing exchange ----
-    std::map<uint32_t, XDirection> x_directions(const Coord& chip_coord) const;
     SendKey sender(uint32_t source_chip, uint32_t destination_chip) const;
     std::map<SendKey, std::vector<uint32_t>> serve(const Coord& chip_coord) const;
     CoreCoord core_of(const Coord& chip_coord, const SendKey& key) const {

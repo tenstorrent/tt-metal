@@ -5,15 +5,11 @@
 #include "head_sizing.hpp"
 #include "ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
 #include "ttnn/operations/experimental/moe_block/common/kernels/combine_plan_words.hpp"
-#include "ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_shared_words.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdio>
-#include <functional>
 #include <numeric>
-#include <set>
 #include <tuple>
 
 using moe_block_tiles::kBf16TileBytes;
@@ -227,18 +223,6 @@ int64_t arena_cap_of(int64_t l1_free, int64_t cb_floor) {
     // cb_floor, stay below it)
     // (the args region past it: kHeadArgsBytes, 64 B aligned)
     return std::min(kArenaMax, floor_div(l1_free - cb_floor - 1024 - kHeadArgsBytes, 64) * 64);
-}
-
-std::vector<uint32_t> column_split(uint32_t total, uint32_t parts, uint32_t unit) {
-    if (total % unit) {
-        fail("(" + std::to_string(total) + ", " + std::to_string(unit) + ")");
-    }
-    uint32_t base = total / unit / parts, remainder = total / unit % parts;
-    std::vector<uint32_t> out(parts);
-    for (uint32_t i = 0; i < parts; ++i) {
-        out[i] = (base + (i < remainder ? 1 : 0)) * unit;
-    }
-    return out;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1020,10 +1004,7 @@ std::vector<uint32_t> ReduceScatterPlan::compute_args(uint32_t position, uint32_
     const auto deferred = deferred_relays(position, core_x, core_y);
     for (uint32_t i = 0; i < core_operations.size(); ++i) {
         const auto& [operation, index] = core_operations[i];
-        out.push_back(
-            moe_head_reduce_scatter_words::kOperationKind.pack(static_cast<uint32_t>(operation)) |
-            moe_head_reduce_scatter_words::kOperationDeferred.pack(deferred[i] ? 1 : 0) |
-            moe_head_reduce_scatter_words::kOperationIndex.pack(index));
+        out.push_back(moe_head_reduce_scatter_words::pack_operation(operation, index, deferred[i]));
     }
     for (const auto& [width, bases] : pass_bases(position, core_x, core_y)) {
         out.push_back(width);
@@ -1071,8 +1052,6 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
     row_tiles_per_core(sizing_args.row_tiles_per_core),
     chunk_row_tiles(sizing_args.engine_rows * sizing_args.row_tiles_per_core),
     rows(sizing_args.rows),
-    hidden_dim(sizing_args.hidden_dim),
-    shared_expert_dim(sizing_args.shared_expert_dim),
     shards(sizing_args.shards) {
     if (sizing_args.rows % (32 * chunk_row_tiles) != 0) {
         fail(
@@ -1104,7 +1083,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
     for (uint32_t column = engine_columns - family1_size; column < engine_columns; ++column) {
         family1_columns.push_back(column);
     }
-    auto pairs = column_split(shared_expert_tiles, engine_columns, 1);
+    auto pairs = split_even(shared_expert_tiles, engine_columns);
     // The row sends H in K order. Give the first senders less activation work
     // unless the latent projection already fills their spare slots.
     if (!sizing_args.latent) {
@@ -1132,7 +1111,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
     // Fill unused gate/up slots with latent tiles to save X and weight rounds, even for a single chunk.
     latent_tiles = sizing_args.latent.value_or(0);
     if (sizing_args.latent) {
-        latent_column_tiles = column_split(*sizing_args.latent, engine_columns, 1);
+        latent_column_tiles = split_even(*sizing_args.latent, engine_columns);
         // (mixed: a latent tile a column, the rest each to the column with the fewest tiles - the totals level; then a
         // column's units - pairs (2 tiles), then latent tiles - fill its passes in order, leaving a unit for each pass
         // still to come; nothing: a layout that does not fit, the latent-only passes then)
@@ -1193,7 +1172,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
             return out;
         }();
         if (mixed) {
-            latent_column_tiles = mixed->latent_column_tiles;
+            latent_column_tiles = std::move(mixed->latent_column_tiles);
         }
         latent_column_first_tile = prefix_sums(latent_column_tiles);
         if (min_of(latent_column_tiles) < 1) {
@@ -1204,8 +1183,8 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
         max_latent_column_tiles = max_of(latent_column_tiles);
         if (mixed) {
             gate_up_passes = mixed->passes;
-            gate_up_pass_widths = mixed->widths;
-            gate_up_pass_latent = mixed->latent;
+            gate_up_pass_widths = std::move(mixed->widths);
+            gate_up_pass_latent = std::move(mixed->latent);
         } else {
             const uint32_t latent_passes = ceil_div(max_latent_column_tiles, gate_up_pass_width);
             for (uint32_t column = 0; column < engine_columns; ++column) {
@@ -1321,7 +1300,6 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
     }
 
     // the reduce-scatter's regions: the same at every W ring / h slot count
-    Regions reduce_scatter_regions;
     {
         uint32_t max_hold_tiles = 0, max_final_block_tiles = 0;
         size_t max_handoffs = 0;
@@ -1340,7 +1318,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
                     std::max(max_final_block_tiles, reduce_scatter.final_block_tiles(core_x, core_y));
             }
         }
-        reduce_scatter_regions = {
+        reduce_scatter_sizes = {
             {"hold", int64_t(std::max(1u, max_hold_tiles)) * kFp32TileBytes},
             {"finb", int64_t(std::max(1u, max_final_block_tiles)) * kBf16TileBytes},
             {"arrf", int64_t(reduce_scatter.zone_tiles(ReduceScatterDirection::Forward)) * kBf16TileBytes},
@@ -1350,10 +1328,15 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
             {"psync", kFlagBytes * int64_t(std::max<uint32_t>(8, down_passes))},
         };
         if (row_chunks > 1) {
-            reduce_scatter_regions.emplace_back("ffree", kFlagBytes * int64_t(std::max<uint32_t>(2, row_chunks - 1)));
+            reduce_scatter_sizes.emplace_back("ffree", kFlagBytes * int64_t(std::max<uint32_t>(2, row_chunks - 1)));
         }
     }
-    reduce_scatter_sizes = reduce_scatter_regions;
+    uint32_t busiest = 0;
+    for (const auto& widths : gate_up_pass_widths) {
+        busiest = std::max(busiest, sum_of(widths));
+    }
+    // (whole wide-pass slots: the down's fp32 scratch too)
+    accumulator_pages = ceil_div(int64_t(row_tiles_per_core) * busiest, int64_t(kWidePassTiles)) * kWidePassTiles;
     const std::vector<std::pair<uint32_t, uint32_t>> attempts =
         row_chunks == 1 ? std::vector<std::pair<uint32_t, uint32_t>>{{0, 1}, {5, 1}, {4, 1}, {3, 1}}
                         : std::vector<std::pair<uint32_t, uint32_t>>{{0, 2}, {5, 2}, {5, 1}, {4, 1}, {3, 1}};
@@ -1361,15 +1344,9 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
     for (const auto& [ring_slots, h_slot_count] : attempts) {
         w_ring_slots = ring_slots;
         h_slots = h_slot_count;
-        uint32_t busiest = 0;
-        for (const auto& widths : gate_up_pass_widths) {
-            busiest = std::max(busiest, sum_of(widths));
-        }
-        // (whole wide-pass slots: the down's fp32 scratch too)
-        accumulator_pages = ceil_div(int64_t(row_tiles_per_core) * busiest, int64_t(kWidePassTiles)) * kWidePassTiles;
         offsets.clear();
         arena_end = 0;
-        Regions reduce_scatter_sequential = reduce_scatter_regions;
+        Regions reduce_scatter_sequential = reduce_scatter_sizes;
         Regions low_overlays, hold_overlay;
         if (!reduce_scatter_sequential.empty() && row_chunks == 1) {
             low_overlays.assign(reduce_scatter_sequential.begin(), reduce_scatter_sequential.begin() + 2);
@@ -1400,7 +1377,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
         }
         sequential.emplace_back("po", int64_t(2) * prep_full_column_tiles * kBf16TileBytes);
         if (sizing_args.latent) {
-            sequential.emplace_back("lrdy", kFlagBytes * int64_t(std::max<uint32_t>(4, row_chunks)));
+            sequential.emplace_back("lrdy", latent_ready_bytes());
         }
         for (const auto& [name, bytes] : sequential) {
             set_region(offsets, name, arena_end);
@@ -1503,14 +1480,6 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
         if (arena_end <= arena_max) {
             break;
         }
-    }
-    std::set<int64_t> ends{arena_end};
-    for (const auto& [_, offset] : offsets) {
-        ends.insert(offset);
-    }
-    sizes.clear();
-    for (const auto& [name, offset] : offsets) {
-        sizes.emplace_back(name, offset < arena_end ? *ends.upper_bound(offset) - offset : 0);
     }
     {  // (the router's buffers over a region another chip writes: those writes wait for "router done")
         const int64_t router_low = at("rx"),
@@ -1666,11 +1635,6 @@ std::pair<Regions, int64_t> router_layout(
     return {offsets, end};
 }
 
-int64_t router_min_bytes(uint32_t tp_size, uint32_t experts, uint32_t top_k) {
-    const uint32_t expert_tiles = experts / 32;
-    return router_layout(tp_size, expert_tiles, top_k).second;
-}
-
 int64_t routing_header_bytes(uint32_t experts_per_chip, uint32_t instances) {
     return align_to_64(
         64 + align_to_16(2 * int64_t(experts_per_chip)) +
@@ -1759,7 +1723,7 @@ RoutingSizes RoutingShape::sizes(uint32_t instances) const {
     for (size_t i = 0; i < reasons.size(); ++i) {
         reason += (i ? "; " : "") + reasons[i];
     }
-    return RoutingSizes{instances, entries_capacity, planner_l1_bytes, port_l1_bytes, reasons.empty(), reason};
+    return RoutingSizes{entries_capacity, planner_l1_bytes, reasons.empty(), std::move(reason)};
 }
 
 PlannerPlace place_planner(
@@ -1784,7 +1748,6 @@ PlannerPlace place_planner(
             return place;
         }
     }
-    place.planner_instances = instances;
     return place;
 }
 
@@ -1798,13 +1761,6 @@ enum : int { kForward = 1, kBackward = 0 };  // (x sender keys sort "bwd" < "fwd
 // A sender key, ordered ("x", "bwd" | "fwd", link) < ("y", 2) < ("y", 3).
 using SenderKey = std::tuple<int, int, int>;  // (0 x | 1 y, x: direction / y: 2 | 3, link)
 
-struct HostChip {
-    std::optional<std::pair<int, int>> next, previous;
-    bool sends[2] = {
-        false, false};  // [kBackward], [kForward]: the gather's schedule toward previous / next is non-empty
-    bool links[2] = {false, false};  // a direction carries links
-};
-
 std::string coord_string(int row, int column) {
     return "(" + std::to_string(row) + ", " + std::to_string(column) + ")";
 }
@@ -1815,56 +1771,10 @@ std::variant<RoutingPaths, std::string> routing_paths(
     uint32_t mesh_rows, uint32_t mesh_columns, bool ring, uint32_t links, const std::vector<uint8_t>& first_hops) {
     const int port_links = 2;  // (ROUTING_L: the routing exchange's port tables)
     const int num_chips = int(mesh_rows * mesh_columns);
-    std::map<std::pair<int, int>, HostChip> chips;
-    for (int row = 0; row < int(mesh_rows); ++row) {
-        for (int column = 0; column < int(mesh_columns); ++column) {
-            HostChip chip;
-            if (ring || column < int(mesh_columns) - 1) {
-                chip.next = std::make_pair(row, int(positive_modulo(column + 1, mesh_columns)));
-            }
-            if (ring || column > 0) {
-                chip.previous = std::make_pair(row, int(positive_modulo(column - 1, mesh_columns)));
-            }
-            // the gather's schedule: which directions send shards
-            int gather_size = int(mesh_columns);
-            if (ring && gather_size % 2 == 0 && gather_size >= 4) {
-                chip.sends[kForward] = gather_size / 2 > 0;
-                chip.sends[kBackward] = gather_size / 2 > 0;
-            } else if (ring) {
-                chip.sends[kForward] = gather_size / 2 > 0;
-                chip.sends[kBackward] = gather_size - 1 - gather_size / 2 > 0;
-            } else {
-                chip.sends[kForward] = column < gather_size - 1;
-                chip.sends[kBackward] = column > 0;
-            }
-            chips[{row, column}] = chip;
-        }
-    }
-    for (auto& [coord, chip] : chips) {
-        for (int direction : {kForward, kBackward}) {
-            const auto& peer = direction == kForward ? chip.next : chip.previous;
-            // (needs_ready, as in head_model.cpp: the peer's opposite-direction port sends to this chip)
-            if (peer && (chip.sends[direction] || chips.at(*peer).sends[1 - direction])) {
-                chip.links[direction] = links > 0;
-            }
-        }
-    }
     if (first_hops.size() != size_t(num_chips) * size_t(num_chips)) {
         return "the fabric's first hops: " + std::to_string(first_hops.size()) + " entries for " +
                std::to_string(num_chips) + " chips";
     }
-    auto x_directions = [&](int row, int column) {
-        std::map<int, int> directions;  // 0 (X+) | 1 (X-) -> the gather's direction toward it
-        const auto& host_chip = chips.at({row, column});
-        for (int direction : {kForward, kBackward}) {
-            const auto& peer = direction == kForward ? host_chip.next : host_chip.previous;
-            if (peer && host_chip.links[direction]) {
-                bool forward = ring ? positive_modulo(peer->second - column, mesh_columns) == 1 : peer->second > column;
-                directions[forward ? 0 : 1] = direction;
-            }
-        }
-        return directions;
-    };
     // the sender of chip source's packet to chip destination: the one the fabric's first hop from source toward
     // destination leaves by (HeadShape.first_hops: asked of the fabric, never derived) - a Y sender, or the gather's X
     // port that way (link destination % port_links); one fabric send, the fabric routing every hop to destination
@@ -1875,18 +1785,20 @@ std::variant<RoutingPaths, std::string> routing_paths(
             return SenderKey{1, first_hop, 0};
         }
         const int row = source / int(mesh_columns), column = source % int(mesh_columns);
-        auto directions = x_directions(row, column);
-        if (!directions.contains(first_hop)) {
+        // With TP > 2 a ring has both neighbors. On a line, each existing
+        // neighbor carries the gather in its own direction.
+        const bool forward = first_hop == 0;
+        const bool has_peer = ring || (forward ? column + 1 < int(mesh_columns) : column > 0);
+        if (!links || !has_peer) {
             throw SizingError(
                 "chip " + coord_string(row, column) + ": no X port toward " + std::to_string(destination));
         }
         const int link = (destination % port_links) < int(links) ? destination % port_links : 0;
-        return SenderKey{0, directions[first_hop], link};
+        return SenderKey{0, forward ? kForward : kBackward, link};
     };
     try {
         uint32_t max_x_packets = 0, max_y_packets = 0, max_senders = 0;
-        for (const auto& [coord, _] : chips) {
-            int my_chip = coord.first * int(mesh_columns) + coord.second;
+        for (int my_chip = 0; my_chip < num_chips; ++my_chip) {
             std::map<SenderKey, uint32_t> packets;
             for (int destination = 0; destination < num_chips; ++destination) {
                 if (destination != my_chip) {
@@ -1902,8 +1814,8 @@ std::variant<RoutingPaths, std::string> routing_paths(
             ++packets[y_keys.empty() ? packets.begin()->first : y_keys[0]];  // (my own chip)
             if (y_keys.size() > 2) {
                 throw SizingError(
-                    "chip " + coord_string(coord.first, coord.second) + ": " + std::to_string(y_keys.size()) +
-                    " Y directions");
+                    "chip " + coord_string(my_chip / int(mesh_columns), my_chip % int(mesh_columns)) + ": " +
+                    std::to_string(y_keys.size()) + " Y directions");
             }
             for (const auto& [key, count] : packets) {
                 (std::get<0>(key) == 0 ? max_x_packets : max_y_packets) =

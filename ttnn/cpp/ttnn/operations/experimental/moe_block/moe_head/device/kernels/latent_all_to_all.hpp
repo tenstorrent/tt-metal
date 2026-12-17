@@ -35,7 +35,7 @@ struct LatentTransfer {
 };
 
 // ChipProgram::latent_block writes the destination routes, transfer list,
-// eight fixed arguments and the ports to notify at startup.
+// six fixed arguments and one startup notification target per destination.
 struct LatentAllToAllArgs {
     uint32_t num_units;
     volatile tt_l1_ptr uint32_t* units;  // in place: num_units x (word, mesh id)
@@ -47,7 +47,6 @@ struct LatentAllToAllArgs {
     uint32_t arrival_counter_address;      // a destination core's latent arrival counter
     uint32_t max_column_tiles;             // a latent row's tiles (LWMAX)
     uint32_t fence_address;                // my end-to-end fence word: the destinations' "started"
-    uint32_t fence_count;                  // the "started"s my sends need (one a destination chip)
     FabricStartedTargets started_targets;  // the chips I tell "started" (their latent ports toward me)
 
     LatentAllToAllUnit unit(uint32_t i) const { return {units[2 * i], units[2 * i + 1]}; }
@@ -68,8 +67,7 @@ FORCE_INLINE LatentAllToAllArgs read_latent_all_to_all_args(uint32_t& arg_index)
     args.arrival_counter_address = moe_block_args::arg(arg_index++);
     args.max_column_tiles = moe_block_args::arg(arg_index++);
     args.fence_address = moe_block_args::arg(arg_index++);
-    args.fence_count = moe_block_args::arg(arg_index++);
-    args.started_targets.count = moe_block_args::arg(arg_index++);
+    args.started_targets.count = args.num_units;
     args.started_targets.words = moe_block_args::arg_pointer(arg_index);
     arg_index += 2 * args.started_targets.count;
     return args;
@@ -112,18 +110,11 @@ FORCE_INLINE void latent_all_to_all_send(
     }
     const uint32_t latent_zone_address = args.latent_zone_address + chunk * latent_chunk_bytes;
     const uint32_t tiles_per_row = args.max_column_tiles;
-    while (*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.fence_address) < args.fence_count) {
+    while (*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.fence_address) < args.num_units) {
         invalidate_l1_cache();
         poll_interleaved_sends();
     }
-    uint32_t batch_packets = 0, batch_capacity = packets_per_group - packets_popped % packets_per_group;
-    auto pop_batch = [&]() {
-        noc_async_writes_flushed();
-        cb_pop_front(staging_cb, batch_packets * tiles_per_packet);
-        packets_popped += batch_packets;
-        batch_packets = 0;
-        batch_capacity = packets_per_group - packets_popped % packets_per_group;
-    };
+    StagedPackets packets{packets_popped};
     for (uint32_t i = 0; i < args.num_transfers; ++i) {
         const auto transfer = args.transfer(i);
         const uint32_t unit = transfer.destination();
@@ -134,7 +125,7 @@ FORCE_INLINE void latent_all_to_all_send(
         const uint32_t destination_address = latent_zone_address + (zone_slot * row_tiles_per_core + first_row) *
                                                                        tiles_per_row * moe_block_tiles::kBf16TileBytes;
         for (uint32_t first_tile = 0; first_tile < tiles; first_tile += tiles_per_packet) {
-            const uint32_t source_address = wait_for_staged_packet(batch_packets, poll_interleaved_sends);
+            const uint32_t source_address = packets.wait(poll_interleaved_sends);
             const uint32_t packet_tiles = tiles - first_tile < tiles_per_packet ? tiles - first_tile : tiles_per_packet;
             const uint64_t destination_noc_address =
                 get_noc_addr(noc_x, noc_y, destination_address + first_tile * moe_block_tiles::kBf16TileBytes);
@@ -152,12 +143,8 @@ FORCE_INLINE void latent_all_to_all_send(
             connection.wait_for_empty_write_slot();
             connection.send_current_slot_non_blocking(
                 source_address, packet_tiles * moe_block_tiles::kBf16TileBytes, reinterpret_cast<uint32_t>(header));
-            if (++batch_packets == batch_capacity) {
-                pop_batch();
-            }
+            packets.sent();
         }
     }
-    if (batch_packets > 0) {
-        pop_batch();
-    }
+    packets.flush();
 }

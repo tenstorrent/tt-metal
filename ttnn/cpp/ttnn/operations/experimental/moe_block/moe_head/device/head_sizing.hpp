@@ -5,7 +5,7 @@
 // The MoE head's host sizing, no device: the pieces head_plan_fit needs to decide whether a layout builds.
 //  * ReduceScatterPlan: the SE down + reduce-scatter's tiling and transport schedule (over plan_transport).
 //  * SharedExpertSizing: the matmul cores' arena plan.
-//  * router_layout / router_min_bytes: the router cores' arena regions.
+//  * router_layout: the router cores' arena regions.
 //  * RoutingShape: the routing exchange's buffers.
 //  * routing_paths: the routing exchange's senders.
 // A requirement a layout does not meet is a SizingError saying which one, with its numbers.
@@ -23,6 +23,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include "kernels/head_shared_words.hpp"
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
 
@@ -110,10 +112,6 @@ int64_t port_cb_bytes(uint32_t k_step_tiles, uint32_t payload, uint32_t group);
 // the kernels' args region (kHeadArgsBytes).
 int64_t arena_cap_of(int64_t l1_free, int64_t cb_floor);
 
-// `total` into `parts` widths, multiples of unit, as even as possible (the first total / unit % parts one unit
-// wider).
-std::vector<uint32_t> column_split(uint32_t total, uint32_t parts, uint32_t unit);
-
 // ---- the reduce-scatter's transport schedule (mirror off, one wave) ----
 enum class ReduceScatterKind : uint8_t { Line, RingBalanced, RingUnbalanced };
 enum class ReduceScatterDirection : uint8_t { Forward = 0, Backward = 1, Final = 2 };
@@ -146,7 +144,7 @@ public:
         uint32_t width;
         std::optional<uint32_t> entry;
     };
-    enum class Operation : uint8_t { Pass, Handoff, Final };
+    using Operation = moe_head_reduce_scatter_words::Operation;
 
     ReduceScatterPlan(
         uint32_t tp_size,
@@ -269,8 +267,7 @@ struct SharedExpertSizing {
 
     SharedExpertArgs args;
     bool scatter_columns;
-    uint32_t engine_columns, engine_rows, row_tiles_per_core, chunk_row_tiles, rows, hidden_dim, shared_expert_dim,
-        shards;
+    uint32_t engine_columns, engine_rows, row_tiles_per_core, chunk_row_tiles, rows, shards;
     uint32_t row_chunks, hidden_tiles, shared_expert_tiles, k_step_tiles, num_k_steps, k_steps_per_shard, family0_size,
         family1_size, gate_up_passes, down_passes, down_k_step_tiles, down_k_steps, w_blocks_per_chunk, w_slot_tiles,
         w_tile_bytes;
@@ -303,7 +300,6 @@ struct SharedExpertSizing {
     Regions reduce_scatter_sizes;  // the reduce-scatter's regions
     int64_t arena_bytes = 0;
     Regions offsets;  // region offsets, arena order
-    Regions sizes;    // each region's bytes (overlays share their host's)
 
     int64_t dram_w_bytes() const {
         return int64_t(hidden_tiles * 2 * shared_expert_tiles + shared_expert_tiles * hidden_tiles) * w_tile_bytes;
@@ -324,7 +320,7 @@ struct SharedExpertSizing {
     uint32_t global_row_tile(uint32_t chunk, uint32_t local_row_tile) const;
     // (first local row, rows) of core row core_y's row_tiles_per_core row tiles in owner block `block` (latent / prep)
     std::pair<uint32_t, uint32_t> latent_rows(uint32_t core_y, uint32_t block) const;
-    int64_t latent_ready_bytes() const { return 16 * int64_t(std::max<uint32_t>(4, row_chunks)); }
+    int64_t latent_ready_bytes() const { return kFlagBytes * int64_t(std::max<uint32_t>(4, row_chunks)); }
     bool final_rows() const;
 };
 
@@ -335,13 +331,11 @@ struct SharedExpertSizing {
 // one block ahead can already be writing the next logits there.
 std::pair<Regions, int64_t> router_layout(
     uint32_t tp_size, uint32_t expert_tiles, uint32_t top_k, bool arrivals_first = false);
-int64_t router_min_bytes(uint32_t tp_size, uint32_t experts, uint32_t top_k);
 
 // ---- the routing exchange ----
 int64_t routing_header_bytes(uint32_t experts_per_chip, uint32_t instances);
 struct RoutingSizes {
-    uint32_t planner_instances;
-    int64_t entries_capacity, planner_l1_bytes, port_l1_bytes;
+    int64_t entries_capacity, planner_l1_bytes;
     bool fits;
     std::string reason;
 };

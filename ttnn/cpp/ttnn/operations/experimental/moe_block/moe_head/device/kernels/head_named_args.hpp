@@ -57,8 +57,6 @@ inline constexpr const char* kGateUpAccumulationTiles = "gate_up_accumulation_ti
 inline constexpr const char* kRowTilesPerCore = "row_tiles_per_core";
 inline constexpr const char* kXStepsCached = "x_steps_cached";
 inline constexpr const char* kKStepsPerShard = "k_steps_per_shard";
-// the x segments a shard: a shard is gathered, counted ready and processed in segments of k_steps_per_shard / it K
-// steps (HeadModel::x_segments_per_shard)
 inline constexpr const char* kXDirectPackets = "x_direct_packets";
 inline constexpr const char* kXGatherSteps = "x_gather_steps";
 inline constexpr const char* kXSegmentsPerShard = "x_segments_per_shard";
@@ -114,7 +112,6 @@ inline constexpr const char* kRouterIterations = "router_iterations";  // the ro
 inline constexpr const char* kRouterRowTilesPerIteration = "router_row_tiles_per_iteration";
 inline constexpr const char* kRouterGoFlagId = "router_go_flag_id";           // router core 0's go word in the ewords
 inline constexpr const char* kRouterIterationArgs = "router_iteration_args";  // the writer's iteration args' count
-inline constexpr const char* kRouterScoreStride = "router_score_stride";
 inline constexpr const char* kRouterRoutePageBytes = "router_route_page_bytes";
 inline constexpr const char* kRouterRouteAccessorOffset = "router_route_accessor_compile_time_args_offset";
 inline constexpr const char* kRouteWordsPerToken = "route_words_per_token";
@@ -123,7 +120,8 @@ inline constexpr const char* kRouteWordsWrapX = "route_words_wrap_x";
 inline constexpr const char* kRouteWordsWrapY = "route_words_wrap_y";
 
 // ---- the shared expert's matmul cores (shared_expert.hpp, the engine's three kernels) ----
-inline constexpr const char* kGateUpKSteps = "gate_up_k_steps";
+inline constexpr const char* kXSegments = "x_segments";
+inline constexpr const char* kXSegmentSteps = "x_segment_steps";
 inline constexpr const char* kGateUpPasses = "gate_up_passes";
 inline constexpr const char* kMaxColumnPairs = "max_column_pairs";
 inline constexpr const char* kXReadySemaphoreId = "x_ready_semaphore_id";
@@ -135,11 +133,10 @@ inline constexpr const char* kWSlotTiles = "w_slot_tiles";
 inline constexpr const char* kWTileBytes = "w_tile_bytes";
 inline constexpr const char* kWValidSemaphoreId = "w_valid_semaphore_id";
 inline constexpr const char* kWFreeSemaphoreId = "w_free_semaphore_id";
-inline constexpr const char* kKShards = "k_shards";
 inline constexpr const char* kSharedExpertHSlots = "shared_expert_h_slots";
 inline constexpr const char* kSharedExpertAccumulatorPages = "shared_expert_accumulator_pages";
 inline constexpr const char* kSharedExpertDestTiles = "shared_expert_dest_tiles";
-// gate / up holds a DEST window over a shard's K (else wide passes)
+// gate / up holds a DEST window over a segment's K (else wide passes)
 inline constexpr const char* kGateUpHoldsDest = "gate_up_holds_dest";
 // (0: chunk-major)
 inline constexpr const char* kSharedExpertOwnerChunkRowTiles = "shared_expert_owner_chunk_row_tiles";
@@ -148,8 +145,6 @@ inline constexpr const char* kSharedExpertChunkRowTiles = "shared_expert_chunk_r
 inline constexpr const char* kSharedExpertWRingSlots = "shared_expert_w_ring_slots";  // 0: no W ring
 // (0: no passes)
 inline constexpr const char* kSharedExpertReduceScatterPasses = "shared_expert_reduce_scatter_passes";
-// (1: the dispatch prep runs after the last chunk)
-inline constexpr const char* kDispatchPrepLast = "dispatch_prep_last";
 inline constexpr const char* kReduceScatterEntries = "reduce_scatter_entries";
 inline constexpr const char* kReduceScatterHoldCb = "reduce_scatter_hold_cb";
 inline constexpr const char* kReduceScatterFinalBlockCb = "reduce_scatter_final_block_cb";

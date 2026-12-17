@@ -96,21 +96,44 @@ struct PacketStager {
     }
 };
 
-// The latent and reduce-scatter sends share the staging buffer. Service logits,
-// routing and credits once per packet group. A producer can publish a partial
-// group before waiting on a handoff, so keep polling while any packet is missing.
-template <typename Poll>
-FORCE_INLINE uint32_t wait_for_staged_packet(uint32_t packet, Poll& poll) {
-    if (packet == 0) {
-        poll();
+// The sender drains the same staging ring for latent and reduce-scatter packets.
+// A partial batch ends at a unit boundary or at the next packet group boundary.
+struct StagedPackets {
+    uint32_t& popped;
+    uint32_t pending = 0;
+    uint32_t capacity = packets_per_group - popped % packets_per_group;
+
+    // Service logits, routing and credits at the start of each batch and while
+    // waiting for a packet. The producer may be waiting on a handoff.
+    template <typename Poll>
+    FORCE_INLINE uint32_t wait(Poll& poll) const {
+        if (!pending) {
+            poll();
+        }
+        const uint32_t pages = tiles_per_packet * (pending + 1);
+        while (!cb_pages_available_at_front(staging_cb, pages)) {
+            poll();
+        }
+        cb_wait_front(staging_cb, pages);
+        return get_read_ptr(staging_cb) + pending * tiles_per_packet * moe_block_tiles::kBf16TileBytes;
     }
-    const uint32_t pages = tiles_per_packet * (packet + 1);
-    while (!cb_pages_available_at_front(staging_cb, pages)) {
-        poll();
+
+    FORCE_INLINE void flush() {
+        if (pending) {
+            noc_async_writes_flushed();
+            cb_pop_front(staging_cb, pending * tiles_per_packet);
+            popped += pending;
+            pending = 0;
+            capacity = packets_per_group - popped % packets_per_group;
+        }
     }
-    cb_wait_front(staging_cb, pages);
-    return get_read_ptr(staging_cb) + packet * tiles_per_packet * moe_block_tiles::kBf16TileBytes;
-}
+
+    FORCE_INLINE void sent() {
+        if (++pending == capacity) {
+            flush();
+        }
+    }
+};
 
 // the matmul cores' columns / rows
 constexpr uint32_t engine_columns = get_named_compile_time_arg_val(x_gather_names::kEngineColumns);

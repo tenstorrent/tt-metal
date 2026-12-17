@@ -227,15 +227,8 @@ FORCE_INLINE void reduce_scatter_send(
             poll_interleaved_sends();
         }
     }
-    uint32_t batch_packets = 0, batch_capacity = packets_per_group - packets_popped % packets_per_group,
-             next_header = 0;
-    auto pop_batch = [&]() {
-        noc_async_writes_flushed();
-        cb_pop_front(staging_cb, batch_packets * tiles_per_packet);
-        packets_popped += batch_packets;
-        batch_packets = 0;
-        batch_capacity = packets_per_group - packets_popped % packets_per_group;
-    };
+    StagedPackets packets{packets_popped};
+    uint32_t next_header = 0;
     for (uint32_t unit_index = 0; unit_index < args.num_units; ++unit_index) {
         const ReduceScatterUnit unit = args.unit(unit_index);
         const uint32_t block = unit.block();
@@ -266,7 +259,7 @@ FORCE_INLINE void reduce_scatter_send(
                 constexpr uint32_t prefix = (window + tiles_per_packet - 1) / tiles_per_packet * tiles_per_packet;
                 const uint32_t early_tiles = live && tail && passes == 1 && tiles > prefix ? prefix : 0;
                 for (uint32_t first_tile = 0; first_tile < tiles; first_tile += tiles_per_packet) {
-                    const uint32_t source_address = wait_for_staged_packet(batch_packets, poll_interleaved_sends);
+                    const uint32_t source_address = packets.wait(poll_interleaved_sends);
                     const uint32_t packet_tiles =
                         tiles - first_tile < tiles_per_packet ? tiles - first_tile : tiles_per_packet;
                     const bool last_packet = last_piece && first_tile + packet_tiles == tiles;
@@ -299,13 +292,9 @@ FORCE_INLINE void reduce_scatter_send(
                         connection.send_payload_flush_blocking_from_address(
                             reinterpret_cast<uint32_t>(packet_headers[packets_per_group]), sizeof(PacketHeader));
                     }
-                    if (++batch_packets == batch_capacity) {
-                        pop_batch();
-                    }
+                    packets.sent();
                 }
             });
-        if (batch_packets > 0) {
-            pop_batch();
-        }
+        packets.flush();
     }
 }

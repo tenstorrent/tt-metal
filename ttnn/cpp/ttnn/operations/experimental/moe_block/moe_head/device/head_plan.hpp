@@ -2,12 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The MoE head's layout planner: every candidate layout of the shape (matmul cores engine_columns x engine_rows,
-// row_tiles_per_core row tiles a core row, row_chunks row chunks, K step k_step_tiles, the router's logits on the
-// matmul cores or on router cores, P-tile or compact RS zones), the ones whose L1 fits and whose per-core requirements
-// hold (head_sizing.hpp), ranked by a cost model calibrated on measured heads. Rows no layout fits at once run as row
-// blocks (plan_moe_head picks the count, HeadFit.row_blocks). fit() is the head's whole host plan: a shape it accepts
-// builds; a shape it refuses says which requirement failed, with the numbers and what would fit. Host only.
+// The host planner ranks layouts that satisfy the L1 and per-core limits in head_sizing.hpp.
+// plan_moe_head splits rows into blocks when a single block does not fit. HeadFit reports
+// the chosen layouts or the requirements that prevented a fit.
 
 #pragma once
 
@@ -81,6 +78,8 @@ struct HeadShape {
     uint32_t forward_chunks = 1;
 
     int reduce_scatter_dim() const { return latent ? -1 : -2; }
+    // Two ports per link and the watcher share the mover column with the routers.
+    bool routers_in_mover_column(uint32_t cores) const { return cores + 2 * links + 1 <= grid[1]; }
     uint32_t num_chips() const { return sp_rows * tp_size; }
     uint32_t tokens_per_chip() const { return rows / tp_size; }
     uint32_t tokens_per_chip_all_blocks() const {
@@ -101,7 +100,7 @@ struct HeadShape {
 inline constexpr uint32_t kMaxPortGroup = 8;
 uint32_t port_group(const HeadShape& shape);
 
-// A layout of the head; ordered field by field (the planner's tie order).
+// A candidate layout of the head.
 struct HeadLayout {
     uint32_t engine_rows = 0;
     uint32_t row_tiles_per_core = 0;

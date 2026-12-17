@@ -37,7 +37,7 @@ constexpr uint32_t max_packet_payload_bytes =
 // ---- the router's logits stream ----
 
 // A port's logits block (head_gather_program.cpp ChipProgram::port_block): num_units, num_units x (unit word, mesh id),
-// num_slots, num_slots x destination and core NoC word, the 8 words from partials_address on, then the router
+// num_slots, num_slots x destination and core NoC word, the 7 words from partials_address on, then the router
 // iterations' 3 words. Read once in kernel_main (read_router_logits_stream_args).
 struct RouterLogitsStreamArgs {
     uint32_t num_units;  // the owner chips of my direction
@@ -49,9 +49,8 @@ struct RouterLogitsStreamArgs {
     uint32_t handoff_words_address;      // a sub-block's hand-off word: 16 B apart, unit-major
     uint32_t arrival_zone_address;       // the owner's router cores' arrival zone ("arr")
     uint32_t arrival_counter_address;    // their arrival counters: 16 B a slot
-    uint32_t tiles_per_sub_block;        // a sub-block's fp32 tiles
+    uint32_t tiles_per_sub_block;        // FP32 tiles and expected handoff count per sub-block
     uint32_t packet_bytes;               // a packet's payload: the fabric's, 64 B aligned (a sub-block's bytes split)
-    uint32_t handoff_target;             // a sub-block's hand-off word when it is in
     uint32_t first_bank_slots;           // number of entries in the first iteration's bank
     // (router iterations) my "rit" word (my count of the chip's router cores done at + 16), router core 0's NoC x | y
     // << 16, the router cores' counts an iteration (host: router_row_tiles_per_iteration)
@@ -74,7 +73,6 @@ FORCE_INLINE RouterLogitsStreamArgs read_router_logits_stream_args(uint32_t& arg
     args.arrival_counter_address = moe_block_args::arg(arg_index++);
     args.tiles_per_sub_block = moe_block_args::arg(arg_index++);
     args.packet_bytes = moe_block_args::arg(arg_index++);
-    args.handoff_target = moe_block_args::arg(arg_index++);
     args.first_bank_slots = moe_block_args::arg(arg_index++);
     args.iteration_word_address = moe_block_args::arg(arg_index++);
     args.router_core_0_noc = moe_block_args::arg(arg_index++);
@@ -106,11 +104,11 @@ struct RouterLogitsStream {
             volatile tt_l1_ptr uint32_t* handoff =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.handoff_words_address + 16 * slot);
             invalidate_l1_cache();
-            if (*handoff < args.handoff_target) {
+            if (*handoff < args.tiles_per_sub_block) {
                 if (!blocking) {
                     return;
                 }
-                noc_semaphore_wait_min(handoff, args.handoff_target);
+                noc_semaphore_wait_min(handoff, args.tiles_per_sub_block);
             }
             const uint32_t noc_x = moe_head_port_words::kNocX.get(core_noc),
                            noc_y = moe_head_port_words::kNocY.get(core_noc);

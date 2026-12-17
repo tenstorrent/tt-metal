@@ -30,7 +30,6 @@ namespace names = moe_head_named_args;
 constexpr uint32_t engine_rows = get_named_compile_time_arg_val(names::kEngineRows);
 constexpr uint32_t row_tiles_per_core = get_named_compile_time_arg_val(names::kRowTilesPerCore);
 constexpr uint32_t k_step_tiles = get_named_compile_time_arg_val(names::kKStepTiles);
-constexpr uint32_t gate_up_k_steps = get_named_compile_time_arg_val(names::kGateUpKSteps);
 constexpr uint32_t gate_up_passes = get_named_compile_time_arg_val(names::kGateUpPasses);
 constexpr uint32_t row_chunks = get_named_compile_time_arg_val(names::kRowChunks);
 constexpr uint32_t down_k_step_tiles = get_named_compile_time_arg_val(names::kDownKStepTiles);
@@ -84,9 +83,8 @@ constexpr uint32_t reduce_scatter_zone_tiles_forward =
     get_named_compile_time_arg_val(names::kReduceScatterZoneTilesForward);
 constexpr uint32_t reduce_scatter_zone_tiles_backward =
     get_named_compile_time_arg_val(names::kReduceScatterZoneTilesBackward);
-// the latent (K3's all-to-all; 1: on, its CB and its "arrivals counted" CB)
+// The latent all-to-all signals completion through the ready CB.
 constexpr bool latent_enabled = get_named_compile_time_arg_val(names::kLatentEnabled) != 0;
-constexpr uint32_t latent_cb = get_named_compile_time_arg_val(names::kLatentCb);
 constexpr uint32_t latent_ready_cb = get_named_compile_time_arg_val(names::kLatentReadyCb);
 // the dispatch prep (the compute's rows into the dispatch buffer in DRAM)
 constexpr uint32_t dispatch_prep_out_cb = get_named_compile_time_arg_val(names::kDispatchPrepOutCb);
@@ -138,7 +136,7 @@ struct ColumnDataflowArgs {
     uint32_t w_valid_word;            // source of the W-valid multicast
     uint32_t y_address;               // y (row block 0's)
     ArgTable weight_row_noc_y_table;  // NoC y by logical weight row [engine_rows]
-    ArgTable shard_order_table;
+    ArgTable segment_order_table;
     // then the gather's ports: their count, (their "x loaded" word: not read here), (NoC x, y) a port, my x-loaded
     // semaphore id, the "router done" word
     uint32_t ports;
@@ -189,7 +187,7 @@ struct ColumnDataflowArgs {
     uint32_t gate_up_pass_width(uint32_t pass) const { return gate_up_pass_width_table[pass] & 0xFF; }
     uint32_t down_pass_width(uint32_t pass) const { return down_pass_width_table[pass]; }
     uint32_t weight_row_noc_y(uint32_t row_index) const { return weight_row_noc_y_table[row_index]; }
-    uint32_t shard_order(uint32_t rank) const { return shard_order_table[rank]; }
+    uint32_t segment_order(uint32_t rank) const { return segment_order_table[rank]; }
     uint32_t port_noc_x(uint32_t port) const { return port_table[2 * port]; }
     uint32_t port_noc_y(uint32_t port) const { return port_table[2 * port + 1]; }
     uint32_t final_chunk_first_y_tile(uint32_t chunk) const { return final_chunk_table[chunk - 1]; }  // (chunk >= 1)
@@ -225,8 +223,8 @@ ColumnDataflowArgs read_column_dataflow_args() {
     args.y_address = moe_block_args::arg(column_at + 6);
     constexpr uint32_t row_noc_y_at = column_at + 7;
     args.weight_row_noc_y_table = moe_block_args::arg_pointer(row_noc_y_at);
-    args.shard_order_table = moe_block_args::arg_pointer(row_noc_y_at + engine_rows);
-    constexpr uint32_t ports_at = row_noc_y_at + engine_rows + get_named_compile_time_arg_val(names::kKShards);
+    args.segment_order_table = moe_block_args::arg_pointer(row_noc_y_at + engine_rows);
+    constexpr uint32_t ports_at = row_noc_y_at + engine_rows + x_segments;
     args.ports = moe_block_args::arg(ports_at);
     args.port_table = moe_block_args::arg_pointer(ports_at + 2);
     args.x_loaded_semaphore_id = moe_block_args::arg(ports_at + 2 + 2 * args.ports);
@@ -327,7 +325,6 @@ struct WeightProgress {
 void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightProgress& weights) {
     auto w_slot_of = [&](uint32_t round) { return (weights.rounds + round) % w_slots; };
     const uint32_t y_address = args.y_address + block * row_block::kYStrideBytes;  // (block b's y)
-    constexpr uint32_t steps_per_shard = get_named_compile_time_arg_val(names::kKStepsPerShard);
     // Row w % engine_rows owns weight block w. The column consumes gate/up steps
     // in the chip's processing order, followed by down steps. Receivers may
     // reserve the following slot while the current multicast is in flight.
@@ -360,10 +357,10 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
         }
         ++mapped;
     };
-    for (uint32_t rank = 0; rank < gate_up_k_steps / steps_per_shard; ++rank) {
-        const uint32_t first = args.shard_order(rank) * steps_per_shard;
+    for (uint32_t rank = 0; rank < x_segments; ++rank) {
+        const uint32_t first = args.segment_order(rank) * x_segment_steps;
         for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
-            for (uint32_t step = 0; step < steps_per_shard; ++step) {
+            for (uint32_t step = 0; step < x_segment_steps; ++step) {
                 append_round(pass * gate_up_k_steps + first + step);
             }
         }

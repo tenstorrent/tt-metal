@@ -30,10 +30,7 @@ namespace names = moe_head_named_args;
 constexpr uint32_t engine_columns = get_named_compile_time_arg_val(names::kEngineColumns);
 constexpr uint32_t row_tiles_per_core = get_named_compile_time_arg_val(names::kRowTilesPerCore);
 constexpr uint32_t k_step_tiles = get_named_compile_time_arg_val(names::kKStepTiles);
-constexpr uint32_t steps_per_shard = get_named_compile_time_arg_val(names::kKStepsPerShard);
-constexpr uint32_t shards = get_named_compile_time_arg_val(names::kKShards);
 constexpr uint32_t x_steps_cached = get_named_compile_time_arg_val(names::kXStepsCached);
-constexpr uint32_t gate_up_k_steps = get_named_compile_time_arg_val(names::kGateUpKSteps);
 constexpr bool gate_up_holds_dest = get_named_compile_time_arg_val(names::kGateUpHoldsDest) != 0;
 constexpr uint32_t gate_up_passes = get_named_compile_time_arg_val(names::kGateUpPasses);
 constexpr uint32_t row_chunks = get_named_compile_time_arg_val(names::kRowChunks);
@@ -70,7 +67,7 @@ constexpr uint32_t live_chunks_flag_id = get_named_compile_time_arg_val(names::k
 constexpr auto x_args = TensorAccessorArgs<0>();
 // Circular buffers
 constexpr uint32_t cb_x = 0, cb_h_local = 2, cb_h_gathered = 3;
-// x position j (the j-th K step this chip processes: its own shard's first, then each shard as it lands): family j % 2,
+// x position j (the j-th K step this chip processes: its own shard's first, then remote segments): family j % 2,
 // owner = the family's subset[(j / 2) % family columns], its local index (j / 2) / family columns; a receiver names the
 // round by position (j / 2), so every position has one owner whatever the order rounds run in
 FORCE_INLINE uint32_t owner_slot(uint32_t position) {
@@ -303,7 +300,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
     constexpr uint32_t step_bytes = row_tiles_per_core * k_step_tiles * moe_block_tiles::kBf16TileBytes;
     // HeadModel::segment_order puts our shard first in K order. Only these steps
     // come from local DRAM. Gather ports deliver all later steps directly to their owners.
-    constexpr uint32_t local_steps = x_segments_per_shard * steps_per_shard;
+    constexpr uint32_t local_steps = x_segments_per_shard * x_segment_steps;
     constexpr uint32_t local_tiles = local_steps * k_step_tiles;
     auto load_owned_step = [&](const auto& x_accessor, uint32_t chunk, uint32_t position, bool ahead) {
         if (owners[position] != args.column) {
@@ -410,29 +407,29 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                 cb_reserve_back(cb_h_gathered, shared_expert_h_slots * h_gathered_tiles);
             }
             // segment-major: each segment (own first, then as each lands) through every pass before the next
-            for (uint32_t shard = 0; shard < shards; ++shard) {
+            for (uint32_t segment = 0; segment < x_segments; ++segment) {
                 for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
                     if constexpr (latent_enabled && gate_up_holds_dest) {
-                        if (shard + 1 == shards && latent_pending &&
+                        if (segment + 1 == x_segments && latent_pending &&
                             cb_pages_available_at_front(latent_cb, (chunk + 1) * latent_pages)) {
                             send_latent();
                         }
                     }
-                    // Poll while feeding the second shard. The H exchange
+                    // Poll while feeding the second segment. The H exchange
                     // drains any handoff that is still pending.
                     if constexpr (gate_up_holds_dest && row_chunks > 1) {
-                        if (shard == 1) {
+                        if (segment == 1) {
                             send_deferred_handoffs(args, deferred_next, deferred_end, false);
                         }
                     }
-                    for (uint32_t step = 0; step < steps_per_shard; ++step) {
-                        const uint32_t position = shard * steps_per_shard + step;
+                    for (uint32_t step = 0; step < x_segment_steps; ++step) {
+                        const uint32_t position = segment * x_segment_steps + step;
                         cb_reserve_back(cb_x, row_tiles_per_core * k_step_tiles);
                         // The UNPACK thread consumes the segment once per pass, wrapping
                         // back to its first page. The data stays resident through all passes.
-                        // The router has already populated the first local shard.
-                        const bool from_router = reuse_x && chunk == 0 && shard == 0;
-                        if (from_router || (pass != 0 && x_steps_cached == steps_per_shard)) {
+                        // The router has already populated the first local segment.
+                        const bool from_router = reuse_x && chunk == 0 && segment == 0;
+                        if (from_router || (pass != 0 && x_steps_cached == x_segment_steps)) {
                             cb_push_back(cb_x, row_tiles_per_core * k_step_tiles);
                             continue;
                         }
@@ -442,7 +439,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                         if (args.column == sender) {
                             // The watcher releases a complete group. Every later sender
                             // has already waited for the preceding multicast on this row.
-                            if (pass == 0 && shard >= x_segments_per_shard && step % x_gather_steps == 0) {
+                            if (pass == 0 && segment >= x_segments_per_shard && step % x_gather_steps == 0) {
                                 noc_semaphore_wait_min(x_ready, ++remote_groups);
                             }
                             multicast_row(own_address(chunk, position), get_write_ptr(cb_x), step_bytes, slot);

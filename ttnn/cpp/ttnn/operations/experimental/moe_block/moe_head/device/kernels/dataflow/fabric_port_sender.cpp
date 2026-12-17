@@ -44,20 +44,18 @@ struct RouterLogitsFenceArgs {
     FabricStartedTargets started_targets;
 };
 
-// This kernel's runtime args (head_gather_program.cpp ChipProgram::gather, `args`), read once in kernel_main. Words [4
-// .. 12] are 0 on a port without a peer (no neighbour in its direction).
+// ChipProgram::gather writes nine zero words after ready_address for a port without a peer.
 struct FabricPortSenderArgs {
-    uint32_t x_own_address;  // [0] the matmul cores' x-own L1 (the neighbour's: the same address)
-    uint32_t gather_link;    // [1] my fabric link
-    uint32_t ready_address;  // [2] the "ready" fence word
-    uint32_t wait_ready;     // [3] wait for my neighbour's "ready" (I have entries to send)
-    uint32_t send_ready;     // [4] tell the neighbour's port facing me "ready" (it has entries to send)
-    uint32_t facing_port_noc_x, facing_port_noc_y;  // [5], [6] the neighbour's port facing me
-    uint16_t neighbour_mesh_id, neighbour_chip_id;  // [7], [8]
-    uint32_t watcher_noc_x, watcher_noc_y;          // [9], [10] the neighbour's watcher core
-    uint32_t watcher_counter_address;               // [11] my counter there
-    uint32_t num_entries;                           // [12]
-    XGatherEntries entries;                         // [13 ..] num_entries x 3 words
+    uint32_t x_own_address;                         // [0] the neighbour's matmul cores use the same x-own address
+    uint32_t gather_link;                           // [1] my fabric link
+    uint32_t ready_address;                         // [2] the "ready" fence word
+    uint32_t send_ready;                            // [3] the neighbour's facing port has entries to send
+    uint32_t facing_port_noc_x, facing_port_noc_y;  // [4], [5]
+    uint16_t neighbour_mesh_id, neighbour_chip_id;  // [6], [7]
+    uint32_t watcher_noc_x, watcher_noc_y;          // [8], [9] the neighbour's watcher core
+    uint32_t watcher_counter_address;               // [10] my counter there
+    uint32_t num_entries;                           // [11]
+    XGatherEntries entries;                         // [12 ..] num_entries x 3 words
     XGatherDestinationTables destination_tables;    // then: the neighbour's (HeadModel::tables)
     ReduceScatterArgs reduce_scatter;               // then: reduce_scatter_block
     RouterLogitsStreamArgs logits;                  // then: port_block
@@ -76,7 +74,6 @@ FORCE_INLINE FabricPortSenderArgs read_fabric_port_sender_args() {
     args.x_own_address = moe_block_args::arg(arg_index++);
     args.gather_link = moe_block_args::arg(arg_index++);
     args.ready_address = moe_block_args::arg(arg_index++);
-    args.wait_ready = moe_block_args::arg(arg_index++);
     args.send_ready = moe_block_args::arg(arg_index++);
     args.facing_port_noc_x = moe_block_args::arg(arg_index++);
     args.facing_port_noc_y = moe_block_args::arg(arg_index++);
@@ -102,7 +99,6 @@ FORCE_INLINE FabricPortSenderArgs read_fabric_port_sender_args() {
     // (the fabric connection's args: runtime args - kept from the block, from index 0; their eth channel differs by
     // chip, a per-device runtime arg)
     args.fabric_connection_arg = moe_block_args::kEnabled ? 0 : arg_index;
-    arg_index += 3;
     if constexpr (skip_padding_chunks) {
         args.live_chunks = read_x_gather_live_chunk_args();
     }
@@ -185,8 +181,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
     bool router_done_told = router_done_count == 0;
     uint32_t zone_credits_forwarded = 0;
     RouterLogitsStream<get_named_compile_time_arg_val(names::kLogitsPrefixTiles)> logits_stream{args.logits};
-    // (the latent's end-to-end fence: my fence word, the "started" count my sends need (one a destination chip), then
-    // the chips I tell "started" - their latent ports toward me)
+    // Each latent destination both sends and receives a startup notification.
     const FabricStartedTargets& latent_started_targets = latent.started_targets;
     // (the logits' end-to-end fence: my fence word, the "started" count my logits need (one an owner chip I send to),
     // then the chips whose logits come to me through this port's direction and link)
@@ -195,8 +190,8 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(logits_fence.fence_address);
     RoutingExchangeSend routing_exchange{args.routing_exchange};
     if (args.num_entries > 0 || args.send_ready || reduce_scatter.num_units > 0 || args.logits.num_units > 0 ||
-        latent.num_units > 0 || latent_started_targets.count > 0 || logits_started_targets.count > 0 ||
-        !routing_exchange.done || zone_credits_to_forward || (router_done_gates_zone && zone_free_signals)) {
+        latent.num_units > 0 || logits_started_targets.count > 0 || !routing_exchange.done || zone_credits_to_forward ||
+        (router_done_gates_zone && zone_free_signals)) {
         // All buffer credits and ready messages still belong to this block.
         // Only connection state and header storage survive the chip barrier.
         port.open(args);
@@ -258,7 +253,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
                 ++logits_started_rounds;  // (no chip sends me logits through this port)
             }
         };
-        if (args.wait_ready) {
+        if (args.num_entries) {
             DeviceZoneScopedN("SE-RDYWAIT");  // (its end: the neighbour's port started - launch skew + a hop)
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.ready_address), 1);
             noc_semaphore_inc(get_noc_addr(args.ready_address), 0u - 1u);
@@ -502,8 +497,8 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
             noc_semaphore_inc(get_noc_addr(zone_credit_address), 0u - zone_credits_expected);
         }
         logits_stream.rearm();
-        if (latent.fence_count) {  // (re-arm: a next call's early "started" stays)
-            noc_semaphore_inc(get_noc_addr(latent.fence_address), 0u - latent.fence_count);
+        if (latent.num_units) {  // (re-arm: a next call's early "started" stays)
+            noc_semaphore_inc(get_noc_addr(latent.fence_address), 0u - latent.num_units);
         }
         // (a "started" a router iteration from each owner I send to)
         constexpr uint32_t logits_started_rounds_per_call = router_logits_iterations;

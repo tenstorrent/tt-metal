@@ -137,7 +137,7 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
                 }
                 *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ready)) = live_tiles;
             }
-            {  // (this chip's index and TP position for the compute: one program for the mesh - the per-chip defines)
+            if (iteration == 0) {  // Compute reads chip metadata once per row block.
                 volatile tt_l1_ptr uint32_t* ready_page =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ready));
                 ready_page[1] = ROUTER_MY_CHIP;

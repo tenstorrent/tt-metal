@@ -8,6 +8,8 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/router_common.hpp"
 
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
+
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/matmul.h"
@@ -45,7 +47,7 @@ constexpr uint32_t router_row_tiles_per_iteration = get_named_compile_time_arg_v
 // (a padded forward: an all-padding row tile computes no sums, top-K, rows or route words)
 constexpr bool padded_chunk = get_named_compile_time_arg_val(names::kPaddedChunk) != 0;
 constexpr uint32_t router_math_sync_offset = get_named_compile_time_arg_val(names::kRouterMathSyncOffset);
-constexpr uint32_t router_score_stride = get_named_compile_time_arg_val(names::kRouterScoreStride);
+constexpr uint32_t router_score_stride = expert_tiles * moe_block_tiles::kFp32TileBytes;
 
 // Circular buffers (head_program_common.hpp RouterCb)
 constexpr uint32_t cb_logits = 2;          // fp32 logits^T, local partials and activated scores
@@ -151,6 +153,7 @@ constexpr uint32_t kSoftplusBetaBits = __builtin_bit_cast(uint32_t, kSoftplusBet
 
 // Expert tiles are transposed. Each column represents a token. The runtime
 // arguments start with one arrival slot per remote source in reduction order.
+static_assert(tp_size >= 2);
 constexpr uint32_t remote_sources = tp_size - 1;
 struct RouterComputeArgs {
     const volatile tt_l1_ptr uint32_t* arrival_order;
@@ -178,12 +181,11 @@ RouterComputeArgs read_router_compute_args(
     result.math_sync_address = common_args.arena_base + router_math_sync_offset;
     return result;
 }
-uint32_t router_tp_position = 0;  // (this chip's TP position, from the cb_ready page)
-
 // One row block of this kernel's work: kernel_main below runs it once per block (row_block.hpp).
 void process_row_block(const RouterComputeArgs& args) {
     // (the PACK -> MATH word: zero before anything - L1 scratch, PACK sets it only after the top-K)
     MATH((*reinterpret_cast<volatile uint32_t*>(args.math_sync_address) = 0));
+    uint32_t router_tp_position = 0;
     pack_reconfig_data_format(cb_logits);
     for (uint32_t iteration = 0; iteration < router_iterations; ++iteration) {
         // (the engine's partial logits are in my cb_logits - UNPACK; PACK on done word kPartialsIn)
@@ -219,7 +221,7 @@ void process_row_block(const RouterComputeArgs& args) {
             cb_reserve_back(cb_scores, expert_tiles);
             cb_wait_front(cb_expert_index, expert_tiles);
             pack_reconfig_data_format(cb_logits);
-            uint32_t offsets[tp_size];
+            uint32_t offsets[remote_sources];
             for (uint32_t src = 0; src < remote_sources; ++src) {
                 offsets[src] = args.arrival_order[src] * expert_tiles;
             }
@@ -241,10 +243,8 @@ void process_row_block(const RouterComputeArgs& args) {
                 reconfig_data_format_srca(cb_logits);
                 copy_init(cb_logits);
                 copy_tile(cb_logits, owner_block * expert_tiles + tile, 0);
-                if constexpr (remote_sources > 0) {
-                    reconfig_data_format_srca(cb_logits, cb_arrivals);
-                    add_router_partials<remote_sources>(offsets, tile);
-                }
+                reconfig_data_format_srca(cb_logits, cb_arrivals);
+                add_router_partials<remote_sources>(offsets, tile);
                 {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus), ROUTER_SOFTMAX: exp),
                    // biased = scores + bias (bias^T: per row)
 #ifdef ROUTER_SQRTSOFTPLUS
@@ -261,7 +261,7 @@ void process_row_block(const RouterComputeArgs& args) {
                     sigmoid_tile_init();
                     sigmoid_tile(0);
 #endif
-                    reconfig_data_format_srca(remote_sources ? cb_arrivals : cb_logits, cb_bias);
+                    reconfig_data_format_srca(cb_arrivals, cb_bias);
                     copy_init(cb_bias);
                     copy_tile(cb_bias, tile, 2);
                     add_binary_tile_init();

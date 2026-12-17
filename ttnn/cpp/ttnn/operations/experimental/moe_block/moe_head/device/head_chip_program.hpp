@@ -8,6 +8,7 @@
 // moe_head.
 #pragma once
 
+#include <array>
 #include <functional>
 #include <optional>
 #include <set>
@@ -25,12 +26,12 @@ public:
         reduce_scatter(*model.reduce_scatter),
         buffers(buffers),
         coord(coord),
-        position(model.position(coord)),
+        position(coord.second),
         my_chip(coord.first * model.mesh_columns + coord.second) {
         arena_base = source_arg(SOURCE_ARENA);
         mailbox = word("mbox");
         for (uint32_t i = 0; i < (sizing.row_chunks > 1 ? 4u : 3u); ++i) {
-            engine_arrival_words.push_back(word("arr") + kFlagBytes * i);
+            engine_arrival_words[i] = word("arr") + kFlagBytes * i;
         }
         zone_free = mailbox + 4 * model.zone_words_offset;
         const Arg x_gather_word = word("xg");
@@ -82,7 +83,7 @@ private:
     Coord coord;
     uint32_t position = 0, my_chip = 0;
     Arg arena_base, mailbox, zone_free, arrival, ready, x_loaded, router_arrival0, local_logit_counters;
-    std::vector<Arg> engine_arrival_words;
+    std::array<Arg, 4> engine_arrival_words{};  // The fourth word is unused for a single chunk.
     std::map<std::pair<XDirection, uint32_t>, Arg> watch;
     std::map<std::string, Arg> routing_words;
     // the address args of each kernel: by its (local) descriptor's address while it is built, then - push moves it into
@@ -154,7 +155,6 @@ private:
         uint32_t core_x, uint32_t core_y) const;
     std::vector<uint32_t> prep_compute(size_t num_prefix_args, uint32_t core_x, uint32_t core_y) const;
     std::vector<Args> engine_destinations() const;
-    XDirection latent_direction(uint32_t from, uint32_t to) const;
     // (push peer_coord's (direction, link) port: its fabric chip/mesh word, then its noc word)
     void add_peer_port(
         std::vector<uint32_t>& sends, const Coord& peer_coord, XDirection direction, uint32_t link) const;

@@ -16,6 +16,13 @@
 #endif
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_named_args.hpp"
 
+// Each TP shard contributes one or more segments. Every engine kernel processes
+// all gate/up passes of a segment before advancing to the next segment.
+constexpr uint32_t x_segments = get_named_compile_time_arg_val(moe_head_named_args::kXSegments);
+constexpr uint32_t x_segment_steps = get_named_compile_time_arg_val(moe_head_named_args::kXSegmentSteps);
+constexpr uint32_t gate_up_k_steps = x_segments * x_segment_steps;
+static_assert(x_segments > 1, "gate/up accumulates across at least two X segments");
+
 // The global row tile of chunk `chunk`'s chunk-local row tile local_row_tile. With row chunks over TP shards
 // (row_chunks > 1 and shards > 1) a chunk is a block of every owner, so the owners' rows stay contiguous: the host
 // names shared_expert_owner_chunk_row_tiles = chunk row tiles / shards and shared_expert_owner_row_tiles =

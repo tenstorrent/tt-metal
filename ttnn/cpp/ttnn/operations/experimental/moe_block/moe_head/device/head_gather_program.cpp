@@ -108,7 +108,7 @@ Args ChipProgram::reduce_scatter_block(XDirection direction, uint32_t link) cons
              mailbox,
              direction_index == 0 ? arena_arg("arrf") : arena_arg("arrb"),
              engine_arrival_words[direction_index],
-             engine_arrival_words.size() > 3 ? engine_arrival_words[3] : Arg(0u),
+             engine_arrival_words[3],
              zone_free + kZoneCreditWord,
              zone_free + kZoneFreeWord,
              zones_needed,
@@ -124,11 +124,6 @@ Args ChipProgram::reduce_scatter_block(XDirection direction, uint32_t link) cons
     return out;
 }
 
-XDirection ChipProgram::latent_direction(uint32_t from, uint32_t to) const {
-    return reduce_scatter.kind == ReduceScatterKind::Line ? (to > from ? XDirection::Forward : XDirection::Backward)
-                                                          : model.ring_direction(from, to);
-}
-
 void ChipProgram::add_peer_port(
     std::vector<uint32_t>& sends, const Coord& peer_coord, XDirection direction, uint32_t link) const {
     const auto peer_port = model.virtual_core(model.chip(peer_coord).port(direction, link));
@@ -141,11 +136,11 @@ void ChipProgram::add_peer_port(
 
 Args ChipProgram::latent_block(XDirection direction, uint32_t link) const {
     if (!sizing.latent_tiles) {
-        return Args{0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        return Args(8, 0u);  // Two empty lists and six fixed words.
     }
     std::vector<uint32_t> peer_positions;
     for (uint32_t peer_position = 0; peer_position < model.tp_size; ++peer_position) {
-        if (peer_position != position && latent_direction(position, peer_position) == direction) {
+        if (peer_position != position && model.direction_toward(position, peer_position) == direction) {
             peer_positions.push_back(peer_position);
         }
     }
@@ -157,7 +152,7 @@ Args ChipProgram::latent_block(XDirection direction, uint32_t link) const {
         moe_head_port_headers::kHeadersPerRisc);
     Args out = {u32(peer_positions.size())};
     for (uint32_t peer_position : peer_positions) {
-        const auto destination_node = model.node(model.coord_of_position(coord, peer_position));
+        const auto destination_node = model.node(Coord{coord.first, peer_position});
         out.push_back(
             port_words::kLatentUnitZoneSlot.pack(position < peer_position ? position : position - 1) |
             port_words::kLatentUnitChipId.pack(u32(destination_node.chip_id)));
@@ -201,8 +196,7 @@ Args ChipProgram::latent_block(XDirection direction, uint32_t link) const {
     const Arg fence = mailbox + model.handoff_bytes * sizing.engine_columns * sizing.engine_rows;
     std::vector<uint32_t> sends;
     for (uint32_t peer_position : peer_positions) {
-        add_peer_port(
-            sends, model.coord_of_position(coord, peer_position), latent_direction(peer_position, position), link);
+        add_peer_port(sends, Coord{coord.first, peer_position}, model.direction_toward(peer_position, position), link);
     }
     for (const Arg& value : std::initializer_list<Arg>{
              arena_arg("lat"),
@@ -210,9 +204,7 @@ Args ChipProgram::latent_block(XDirection direction, uint32_t link) const {
              arena_arg("latz"),
              engine_arrival_words[2],
              sizing.max_latent_column_tiles,
-             fence,
-             u32(peer_positions.size()),
-             u32(sends.size() / 2)}) {
+             fence}) {
         out.push_back(value);
     }
     out.insert(out.end(), sends.begin(), sends.end());
@@ -229,9 +221,9 @@ Args ChipProgram::port_block(XDirection direction, uint32_t link) const {
         iteration_args = Args{word("rit"), noc_xy_word(first_router_core), model.router_row_tiles_per_iteration};
     }
     if (!model.chip(coord).gather_ring.peer(direction)) {
-        // (no peer: no destination, no router core, then the 8 words from partials_address on, all 0 -
+        // (no peer: no destination, no router core, then the 7 words from partials_address on, all 0 -
         // router_fabric_sends.hpp RouterLogitsStreamArgs)
-        constexpr size_t kNoPeerArgs = 1 + 1 + 8;
+        constexpr size_t kNoPeerArgs = 1 + 1 + 7;
         Args out(kNoPeerArgs, 0u);
         add(out, iteration_args);
         return out;
@@ -239,7 +231,7 @@ Args ChipProgram::port_block(XDirection direction, uint32_t link) const {
     const auto destination_positions = model.destinations(position, direction);
     Args out = {u32(destination_positions.size())};
     for (uint32_t destination : destination_positions) {
-        const auto destination_node = model.node(model.coord_of_position(coord, destination));
+        const auto destination_node = model.node(Coord{coord.first, destination});
         out.push_back(
             port_words::kLogitsUnitChipId.pack(u32(destination_node.chip_id)) |
             port_words::kLogitsUnitSlot.pack(position < destination ? position : position - 1));
@@ -266,7 +258,6 @@ Args ChipProgram::port_block(XDirection direction, uint32_t link) const {
              router_arrival0,
              model.expert_tiles,
              packet_bytes,
-             model.expert_tiles,
              layout.slots(link, 1)}) {
         out.push_back(value);
     }
@@ -286,7 +277,7 @@ Args ChipProgram::logits_block(XDirection direction, uint32_t link) const {
             !model.sends_logits(link)) {
             continue;
         }
-        const Coord peer_coord = model.coord_of_position(coord, peer_position);
+        const Coord peer_coord{coord.first, peer_position};
         const XDirection peer_direction = model.direction_toward(peer_position, position);
         if (!model.chip(peer_coord).gather_ring.peer(peer_direction)) {
             continue;
@@ -387,22 +378,23 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
             entries.insert(entries.end(), {shard, part, model.chunk_packets(link, part)});
         }
         const Args reduce_scatter_args = reduce_scatter_block(direction, link);
+        const Args latent_args = latent_block(direction, link);
         Args reader_args = {source_arg(SOURCE_X)};
         add(reader_args, Args{x_own_address, link, arrival, u32(schedule.size())});
         add(reader_args, entries);
         add(reader_args, tables);
         add(reader_args, Args{x_loaded, sizing.engine_columns * sizing.engine_rows});
         add(reader_args, reduce_scatter_args);
-        add(reader_args, latent_block(direction, link));
+        add(reader_args, latent_args);
         set_runtime_args(reader, core, reader_args);
 
         Args blocks;
         add(blocks, reduce_scatter_args);
         add(blocks, port_block(direction, link));
-        add(blocks, latent_block(direction, link));
+        add(blocks, latent_args);
         add(blocks, logits_block(direction, link));
         add(blocks, send_block(SendKey::x(direction, link)));
-        Args args = {x_own_address, link, ready, u32(!schedule.empty())};
+        Args args = {x_own_address, link, ready};
         const auto& peer = gather_ring.peer(direction);
         if (peer && !gather_ring.links[static_cast<int>(direction)].empty()) {
             const auto& peer_chip = model.chip(*peer);
@@ -474,12 +466,13 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
     }
     for (XDirection direction : {XDirection::Forward, XDirection::Backward}) {
         const auto& upstream = direction == XDirection::Forward ? gather_ring.previous : gather_ring.next;
-        if (upstream && !model.chip(*upstream).gather_ring.schedule[static_cast<int>(direction)].empty()) {
+        if (!upstream) {
+            continue;
+        }
+        const auto& schedule = model.chip(*upstream).gather_ring.schedule[static_cast<int>(direction)];
+        if (!schedule.empty()) {
             for (uint32_t link = 0; link < model.gather_links; ++link) {
-                finals.emplace_back(
-                    watch.at({direction, link}),
-                    sizing.row_chunks * groups_per_shard *
-                        u32(model.chip(*upstream).gather_ring.schedule[static_cast<int>(direction)].size()));
+                finals.emplace_back(watch.at({direction, link}), groups_per_shard * u32(schedule.size()));
             }
         }
     }

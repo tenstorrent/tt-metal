@@ -80,8 +80,7 @@ HeadDeviceWeights prepare_head_weights(
         tt::tt_metal::TensorLayout(DataType::UINT16, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
     std::vector<Tensor> shards;
     for (uint32_t chip_index = 0; chip_index < model.num_chips; ++chip_index) {
-        const uint32_t mesh_row = chip_index / model.mesh_columns, mesh_column = chip_index % model.mesh_columns;
-        const uint32_t ring_position = model.chips.at({mesh_row, mesh_column}).gather_ring.position;
+        const uint32_t mesh_column = chip_index % model.mesh_columns;
         // (the chip's gate / up as glu_weight's [H, 2 Ic]: tile column 2 i gate i, 2 i + 1 up i; down [Ic, H]; latent
         // [H, latent / TP] - its position's rows of the latent down, transposed)
         auto gate_up_value = [&](uint32_t k_row, uint32_t w_column) {
@@ -93,7 +92,7 @@ HeadDeviceWeights prepare_head_weights(
             return down[size_t(w_column) * intermediate + mesh_column * intermediate_per_chip + k_row];
         };
         auto latent_value = [&](uint32_t k_row, uint32_t w_column) {
-            return latent_down[size_t(ring_position * latent / tp_size + w_column) * hidden_dim + k_row];
+            return latent_down[size_t(mesh_column * latent / tp_size + w_column) * hidden_dim + k_row];
         };
         std::vector<float> host(size_t(bank_pages) * 32 * host_columns);
         // Blocks in each column are dealt round-robin to the rows. Write each block directly
@@ -150,7 +149,7 @@ HeadDeviceWeights prepare_head_weights(
                 }
                 latent_column += latent_width;
             }
-            for (const auto& pass : model.reduce_scatter->column_passes(ring_position, x)) {
+            for (const auto& pass : model.reduce_scatter->column_passes(mesh_column, x)) {
                 pack_pass(down_value, sizing.down_k_steps, sizing.down_k_step_tiles, pass.first_column, pass.width);
             }
         }

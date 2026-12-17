@@ -33,14 +33,14 @@ using namespace tt::tt_fabric;
 // Each incoming stream counts groups in wire order. Wait for all streams
 // carrying a group, then notify its relay ports and the first sender in each row.
 struct XGatherWatcherArgs {
-    uint32_t num_chunks;                        // [0] the call's row chunks
-    uint32_t x_ready_semaphore_address;         // [1] XREADY (its semaphore id: get_semaphore)
-    uint32_t num_groups;                        // [2] the remote groups of steps per chunk
-    uint32_t engine_rows;                       // [3]
-    uint32_t num_counters;                      // [4]
-    uint32_t relay_address;                     // [5] local port readiness counter
-    volatile tt_l1_ptr uint32_t* counters;      // in place: num_counters x (counter address, its count a call)
-    volatile tt_l1_ptr uint32_t* row_y;         // engine_rows NoC y coordinates
+    uint32_t num_chunks;                    // [0] the call's row chunks
+    uint32_t x_ready_semaphore_address;     // [1] XREADY (its semaphore id: get_semaphore)
+    uint32_t num_groups;                    // [2] the remote groups of steps per chunk
+    uint32_t engine_rows;                   // [3]
+    uint32_t num_counters;                  // [4]
+    uint32_t relay_address;                 // [5] local port readiness counter
+    volatile tt_l1_ptr uint32_t* counters;  // in place: num_counters x (counter address, groups per chunk)
+    volatile tt_l1_ptr uint32_t* row_y;     // engine_rows NoC y coordinates
     // in place, per peer group: its streams n, then n x (the stream's counter address, its count's index in a
     // chunk, its counts a chunk), the number of relays and their (x, y) pairs, then the owner NoC x.
     volatile tt_l1_ptr uint32_t* rank_streams;
@@ -86,7 +86,6 @@ FORCE_INLINE XGatherWatcherArgs read_x_gather_watcher_args() {
         // (the fabric connection's args: runtime args - kept from the block, from index 0; their eth channel differs
         // by chip, a per-device runtime arg)
         args.fabric_connection_arg = moe_block_args::kEnabled ? 0 : arg_index;
-        arg_index += 3;
     }
 #endif
     return args;
@@ -129,8 +128,7 @@ void process_row_block(uint32_t block, const XGatherWatcherArgs& args) {
         }
     }
     for (uint32_t i = 0; i < args.num_counters; ++i) {  // (re-arm)
-        noc_semaphore_inc(
-            get_noc_addr(args.counters[2 * i]), 0u - args.counters[2 * i + 1] / args.num_chunks * num_live_chunks);
+        noc_semaphore_inc(get_noc_addr(args.counters[2 * i]), 0u - args.counters[2 * i + 1] * num_live_chunks);
     }
     noc_async_atomic_barrier();
 #ifdef WATCHER_ROUTING_ARGS_OFFSET

@@ -4,6 +4,8 @@
 
 // The router cores' kernels and the routing exchange / planner arg blocks: ChipProgram::router, routing_args,
 // planner_args_named, send_block, planner_args.
+#include <bit>
+
 #include "head_chip_program.hpp"
 #include "kernels/head_shared_words.hpp"
 
@@ -160,15 +162,13 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
         };
     add_cb(ROUTER_CB_LOGITS, "hold", tp_size * expert_tiles * kFp32TileBytes, fp32, kFp32TileBytes);
     add_cb(ROUTER_CB_ARRIVALS, "arr", (tp_size - 1) * expert_tiles * kFp32TileBytes, fp32, kFp32TileBytes);
-    add_cb(ROUTER_CB_BIAS, "bias", model.expert_tiles * kFp32TileBytes, fp32, kFp32TileBytes);
+    add_cb(ROUTER_CB_BIAS, "bias", expert_tiles * kFp32TileBytes, fp32, kFp32TileBytes);
     add_cb(ROUTER_CB_SCORES, "sc", expert_tiles * kFp32TileBytes, fp32, kFp32TileBytes);
     add_cb(ROUTER_CB_EXPERT_INDEX, "idx", expert_tiles * kBf16TileBytes, tt::DataFormat::UInt16, kBf16TileBytes);
     add_cb(ROUTER_CB_BEST, "best", kFp32TileBytes, fp32, kFp32TileBytes);
     add_cb(ROUTER_CB_PACK_TO_UNPACK, "psync", kFlagBytes * 2, bf16, kFlagBytes);
     add_cb(ROUTER_CB_READY, "rdy", kFlagBytes * 2, bf16, kFlagBytes);
-    float scale = model.config.route_scale;
-    uint32_t scale_bits;
-    std::memcpy(&scale_bits, &scale, 4);
+    const auto scale_bits = std::bit_cast<uint32_t>(model.config.route_scale);
     const Args tail = {router_arena_arg("words"), router_arena_arg("best"), router_arena_arg("out"), scale_bits};
     const auto score_block = router_score_block(position, tp_size, model.router_iterations);
     const Arg scores = router_arena_arg("hold") + score_block * expert_tiles * kFp32TileBytes;
@@ -204,8 +204,6 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
             add(iteration_args, u32(model.virtual_core(CoreCoord(0, core_y)).y));
         }
     }
-    std::vector<std::pair<CoreCoord, Args>> input_feeder_runtime_args, router_compute_runtime_args,
-        output_writer_runtime_args;
     const auto [planner_head, planner_tail] = planner_args();
     Args planner_coordinates;
     for (const auto& core : model.planner_cores) {
@@ -227,58 +225,6 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
             add(args, u32(router));
         }
     };
-    for (uint32_t router_core_index = 0; router_core_index < model.router_cores.size(); ++router_core_index) {
-        const CoreCoord core = model.router_cores[router_core_index];
-        Args feeder_args = {source_arg(SOURCE_ROUTER_BIAS), source_arg(SOURCE_ROUTER_INDEX), router_arrival0};
-        add(feeder_args, tail);
-        add(feeder_args, scores);
-        add(feeder_args, u32(model.instance_at(router_core_index) >= 0));
-        input_feeder_runtime_args.emplace_back(core, feeder_args);
-        // Each owner reduces its local logits and one partial from each remote rank.
-        // The fabric can deliver the partials in any order. The FP32 adds use this fixed order.
-        Args compute_args;
-        add(compute_args, order);
-        add(compute_args, tail);
-        add(compute_args,
-            Args{
-                router_arena_arg("hold"),
-                router_arena_arg("route"),
-                32 * (router_core_index % router_row_tiles)});  // (HOLD base for local logits and scores)
-        router_compute_runtime_args.emplace_back(core, compute_args);
-        const uint32_t router_row_tile = router_core_index % router_row_tiles;
-        Args writer_args = {source_arg(SOURCE_ROWS)};
-        add(writer_args,
-            router_row_tile +
-                buffers.block * router_row_tiles);  // (row blocks: this block's owned rows after the earlier blocks')
-        add(writer_args,
-            Args{
-                scale_bits,
-                router_arena_arg("out"),
-                router_arena_arg("words"),
-                router_arena_arg("best"),
-                router_arena_arg("route")});
-        writer_args.push_back(
-            source_arg(SOURCE_ROUTE) + buffers.block * model.tokens_per_chip * 4 *
-                                           route_words(model.num_chips));  // (one page: this block's words on)
-        add(writer_args, Args{32 * router_row_tile, scores});
-        if (model.router_iterations > 1) {  // (router iterations: router_iteration_args args before the planner's - am
-                                            // I router core 0, then iteration_args)
-            add(writer_args, u32(router_core_index == 0));
-            add(writer_args, iteration_args);
-        }
-        append_planner(writer_args, router_core_index);
-        output_writer_runtime_args.emplace_back(core, writer_args);
-    }
-    for (const auto& runtime_args_list :
-         {input_feeder_runtime_args, router_compute_runtime_args, output_writer_runtime_args}) {
-        for (const auto& [core, args] : runtime_args_list) {
-            TT_FATAL(
-                args.size() <= tt::tt_metal::max_runtime_args,
-                "moe_head: router core runtime args {} > {}",
-                args.size(),
-                tt::tt_metal::max_runtime_args);
-        }
-    }
     namespace names = moe_head_named_args;
     // (the router's kernels' values are named args; their positional compile-time args are the accessors' alone)
     auto router_named_args = [&](KernelDescriptor& kernel_descriptor) {
@@ -362,12 +308,6 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
     };
     std::vector<KernelDescriptor> kernels;
     {
-        auto set_core_runtime_args = [&](const std::vector<std::pair<CoreCoord, Args>>& runtime_args_list,
-                                         KernelDescriptor& kernel_descriptor) {
-            for (const auto& [core, args] : runtime_args_list) {
-                set_runtime_args(kernel_descriptor, core, args);
-            }
-        };
         auto input_feeder = kernel(
             "dataflow/router_input_feeder.cpp",
             router_core_set,
@@ -376,7 +316,6 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
         planner_args_named(input_feeder, feeder_routing_accessor_offset);
         router_planner_none(input_feeder);
         input_feeder.compile_time_args = feeder_compile_time_args;
-        set_core_runtime_args(input_feeder_runtime_args, input_feeder);
         padded_chunk_args(input_feeder, padded);
         set_common(input_feeder, common_with_padding);
         routing_accessors(input_feeder);
@@ -398,7 +337,6 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
             "ROUTER_MY_CHIP",
             integer_literal(my_chip));  // (the compute's chip index and TP position, through the RDY page: one program
         define(input_feeder, "ROUTER_TP_POSITION", integer_literal(position));  // for the mesh)
-        named_arg(router_compute, names::kRouterScoreStride, int64_t(expert_tiles) * kFp32TileBytes);
         named_arg(router_compute, names::kRouteWordsPerToken, route_words(model.num_chips));
         named_arg(router_compute, names::kRouteWordsExperts, model.expert_tiles * 32 / model.config.shape.fold);
         named_arg(router_compute, names::kRouteWordsWrapX, spans.wrap_x);
@@ -413,7 +351,6 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
             expert_chips.push_back(expert / model.experts_per_chip);
         }
         define(router_compute, "ROUTE_WORDS_EXPERT_CHIPS_INIT", join(expert_chips));
-        set_core_runtime_args(router_compute_runtime_args, router_compute);
         set_common(router_compute, common);
         auto output_writer = kernel(
             "dataflow/router_output_writer.cpp",
@@ -430,10 +367,54 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
         append_accessor(output_writer.compile_time_args, buffers[SOURCE_ROUTE]);
         planner_args_named(output_writer, writer_routing_accessor_offset);
         router_planner_none(output_writer);
-        set_core_runtime_args(output_writer_runtime_args, output_writer);
         padded_chunk_args(output_writer, padded);
         set_common(output_writer, common_with_padding);
         routing_accessors(output_writer);
+
+        auto set_router_args = [&](KernelDescriptor& descriptor, const CoreCoord& core, const Args& args) {
+            TT_FATAL(
+                args.size() <= tt::tt_metal::max_runtime_args,
+                "moe_head: router core runtime args {} > {}",
+                args.size(),
+                tt::tt_metal::max_runtime_args);
+            set_runtime_args(descriptor, core, args);
+        };
+        for (uint32_t router_core_index = 0; router_core_index < model.router_cores.size(); ++router_core_index) {
+            const CoreCoord core = model.router_cores[router_core_index];
+            Args feeder_args = {source_arg(SOURCE_ROUTER_BIAS), source_arg(SOURCE_ROUTER_INDEX), router_arrival0};
+            add(feeder_args, tail);
+            add(feeder_args, scores);
+            add(feeder_args, u32(model.instance_at(router_core_index) >= 0));
+            set_router_args(input_feeder, core, feeder_args);
+
+            // Each owner reduces its local logits and one partial from each remote rank.
+            // The fabric can deliver the partials in any order. The FP32 adds use this fixed order.
+            Args compute_args;
+            add(compute_args, order);
+            add(compute_args, tail);
+            add(compute_args, Args{router_arena_arg("hold"), router_arena_arg("route"), 32 * router_core_index});
+            set_router_args(router_compute, core, compute_args);
+
+            const auto block_offset =
+                buffers.block * model.tokens_per_chip * sizeof(uint32_t) * route_words(model.num_chips);
+            Args writer_args = {
+                source_arg(SOURCE_ROWS),
+                router_core_index + buffers.block * router_row_tiles,
+                scale_bits,
+                router_arena_arg("out"),
+                router_arena_arg("words"),
+                router_arena_arg("best"),
+                router_arena_arg("route"),
+                source_arg(SOURCE_ROUTE) + u32(block_offset),
+                32 * router_core_index,
+                scores};
+            if (iterating) {
+                add(writer_args, u32(router_core_index == 0));
+                add(writer_args, iteration_args);
+            }
+            append_planner(writer_args, router_core_index);
+            set_router_args(output_writer, core, writer_args);
+        }
         push(kernels, input_feeder);
         push(kernels, router_compute);
         push(kernels, output_writer);
