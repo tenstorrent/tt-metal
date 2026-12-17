@@ -16,19 +16,7 @@ constexpr uint32_t cb_output_id = get_compile_time_arg_val(0);
 constexpr uint32_t stick_size = get_compile_time_arg_val(1);
 // TensorAccessorArgs at index 2 (variable length)
 constexpr auto dst_args = TensorAccessorArgs<2>();
-
-template <uint32_t stick_size_bytes>
-inline void zeroWrite(uint64_t dst_noc_addr) {
-    constexpr uint32_t num_full_writes = stick_size_bytes / MEM_ZEROS_SIZE;
-    constexpr uint32_t partial_write_size = stick_size_bytes % MEM_ZEROS_SIZE;
-    for (uint32_t i = 0; i < num_full_writes; ++i) {
-        noc_async_write((uint32_t)MEM_ZEROS_BASE, dst_noc_addr, MEM_ZEROS_SIZE);
-        dst_noc_addr += MEM_ZEROS_SIZE;
-    }
-    if constexpr (partial_write_size > 0) {
-        noc_async_write((uint32_t)MEM_ZEROS_BASE, dst_noc_addr, partial_write_size);
-    }
-}
+constexpr uint32_t zero_cb_id = get_compile_time_arg_val(dst_args.next_compile_time_args_offset());
 
 void kernel_main() {
     // Common runtime args (multicast once per kernel, not unicast per core)
@@ -56,12 +44,17 @@ void kernel_main() {
 
     Noc noc_obj;
     CircularBuffer cb_output(cb_output_id);
+    // One zeroed stick: the source of the zero sticks this kernel writes to the output.
+    CircularBuffer zero_stick(zero_cb_id);
+    if (zero_fill_count > 0 || do_masking) {
+        noc_obj.async_write_zeros(zero_stick, stick_size);
+        noc_obj.write_zeros_l1_barrier();
+    }
 
     // Phase A: zero-fill this core's slice of the T-front output region.
     // Covers all H positions (interior + H-halo) at T < t_front_pad.
     for (uint32_t s = 0; s < zero_fill_count; ++s) {
-        uint64_t dst_noc_addr = dst_accessor.get_noc_addr(zero_fill_start + s);
-        zeroWrite<stick_size>(dst_noc_addr);
+        noc_obj.async_write(zero_stick, dst_accessor, stick_size, {}, {.page_id = zero_fill_start + s});
         noc_obj.async_write_barrier();
     }
 
@@ -78,8 +71,7 @@ void kernel_main() {
         for (uint32_t iter = 0; iter < num_sticks_to_read; ++iter) {
             cb_output.wait_front(1);
             if (masked) {
-                uint64_t dst_noc_addr = dst_accessor.get_noc_addr(dst_stick_id);
-                zeroWrite<stick_size>(dst_noc_addr);
+                noc_obj.async_write(zero_stick, dst_accessor, stick_size, {}, {.page_id = dst_stick_id});
             } else {
                 noc_obj.async_write(cb_output, dst_accessor, stick_size, {}, {.page_id = dst_stick_id});
             }

@@ -6,6 +6,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
+#include "api/core_local_mem.h"
 #include <cstdint>
 #include "api/tensor/noc_traits.h"
 
@@ -138,8 +139,8 @@ void kernel_main() {
                     // num_sticks_to_read (full row width) for the L1 recv path.
                     for (uint32_t iter = 0; iter < num_l1_recv_sticks_per_row; iter++) {
                         cb_output.reserve_back(1);
-                        uint32_t dst_l1_addr = cb_output.get_write_ptr();
-                        noc_async_read(get_noc_addr(recv_buf_addr + buf_offset), dst_l1_addr, stick_size);
+                        noc_obj.async_read(
+                            CoreLocalMem<uint8_t>(recv_buf_addr + buf_offset), cb_output, stick_size, {}, {});
                         noc_obj.async_read_barrier();
                         cb_output.push_back(1);
                         buf_offset += stick_size;
