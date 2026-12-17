@@ -1,0 +1,13 @@
+{
+ "quality-predictor": [
+  "Lowest scores of both predictors are the coffee clips (DNSMOS OVRL 0.84-1.57, NISQA MOS 0.77-1.83): the VAD finds no speech in them (room and machine sound only). They are outside what both were validated on; their rows say 'no speech', not 'bad sound'.",
+  "Among the 72 clips with 3 s of speech or more: DNSMOS OVRL lowest = master-console-momo-s42 (2.21); its spectrogram shows clean harmonics, dark pauses, a steady low band under about 500 Hz and 3 s of near silence at the end, no visible hiss. DNSMOS OVRL highest = master-erosmax-web-mallow-s43 (3.42); its spectrogram shows dense harmonics and a visible haze in the 2.3-3.0 s pause.",
+  "NISQA MOS highest = master-erosmax-fast-mallow-s42 (4.59): the same scene with darker pauses, so NISQA's top follows what is seen there. DNSMOS's order does not simply follow the visible noise floor; the two predictors agree only loosely on the speech clips (r = 0.52).",
+  "NISQA reads the momo and streamer scenes (a human-sounding woman, fast speech) at 1.5-3.4 on every model, Console included, and the cartoon hedgehog and anime scenes at 2.6-4.6: the scene moves its score more than the model does. Compare arms inside one scene only.",
+  "Mallow clips are 5 s: DNSMOS loops them to its 9.01 s window (one window), as the authors' script does."
+ ],
+ "loudness-noise": [
+  "The two extra rows reproduce the FFmpeg R128 read of job 432: raw sound -9.2 (control) and -9.0 LUFS (coarse); FFmpeg ebur128 on the mp4 files -9.3 and -9.1; master-console-hedgehog-s42 -17.1 (read by the owner's agent: -9.2, -9.1, -17.0).",
+  "flrq (level of the stretches the VAD calls non-speech) is not a hiss floor where the scene has other sound between the words (momo, streamer, coffee: -18 to -46 dBFS); the 10th-percentile floor is the steadier number."
+ ]
+}

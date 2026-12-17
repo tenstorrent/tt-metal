@@ -25,3 +25,9 @@ State at 13:25 PST 12-17 (run 8454).
 - Left: sync look; look.json; merge; `ttp note "ROWS: ..."`; `ttp note --to ltx-rt-mac`; `ttp obligation receipt o1134`; result.json with
   `message` (table, no AI tag, no verdict), `cells`, `no_push`. No words column (coordinator update 12:55 PST).
 - Arm meanings: in table2077.py (ARMS, ARM_NOTES).
+- Found 13:20 PST: on the momo and streamer clips Silero VAD marks only 1-6 s of the 10 s as speech and the rest reads -16 to -35 dBFS
+  (flrq), far above the 10th-percentile floor (-50 to -75). So flrq is no hiss floor there. At the wake, once the sync run is over (one
+  scoring process of mine at a time): print the VAD stretches and the 0.5 s level envelope of master-console-momo-s42 and set them beside
+  look/spec-console-momo-s42.png, to say whether the VAD misses voice or the scene has other sound; put one line in look.json.
+- look.json (quality-predictor and loudness-noise lines) is written; add "lip-sync" and "speaker-similarity" lines after the crop sheet.
+- Chat reply rule: the message answers in its first sentence (replies over 800 characters are checked for it).
