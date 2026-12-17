@@ -38,7 +38,9 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
+#ifdef AMM_RD1
 #include "amm_rd1.h"  // FAB: amm_read / amm_read_page, NoC1 DRAM reads <= 1 KiB per command under AMM_RD1
+#endif
 #ifdef AMM_OUT_PERM_WB
 #define AMM_OCOL(c) ((((c) % AMM_OUT_PERM_WB) << 3) + (c) / AMM_OUT_PERM_WB)
 #else
@@ -140,7 +142,11 @@ void kernel_main() {
         cb_reserve_back(cb_bias, w);
         const uint32_t l1b = get_write_ptr(cb_bias);
         for (uint32_t n = 0; n < w; ++n) {
+#ifdef AMM_RD1
             amm_read_page(AMM_OCOL(c0 + n), s_bias, l1b + n * btb);  // FAB
+#else
+            noc_async_read_page(AMM_OCOL(c0 + n), s_bias, l1b + n * btb);
+#endif
         }
         noc_async_read_barrier();
         cb_push_back(cb_bias, w);
@@ -201,17 +207,29 @@ void kernel_main() {
                                 const uint32_t u = mt0 + m;
                                 uint32_t a_ = in_addr + ((u >> 1) * KT8 + j) * 2048 + (u & 1) * 1024;
                                 for (uint32_t i = 0; i < nt; ++i, a_ += 2048) {
+#ifdef AMM_RD1
                                     amm_read<true>(get_noc_addr_from_bank_id<true>(dbank, a_), l1, 1024);
+#else
+                                    noc_async_read(get_noc_addr_from_bank_id<true>(dbank, a_), l1, 1024);
+#endif
                                     l1 += act_tb;
                                 }
 #elif defined(AMM_IN_PSTRIDE)
                                 uint32_t a_ = in_addr + ((mt0 + m) * KT8 + j) * a_ps;
                                 for (uint32_t i = 0; i < nt; ++i, a_ += a_ps) {
+#ifdef AMM_RD1
                                     amm_read<true>(get_noc_addr_from_bank_id<true>(dbank, a_), l1, act_tb);
+#else
+                                    noc_async_read(get_noc_addr_from_bank_id<true>(dbank, a_), l1, act_tb);
+#endif
                                     l1 += act_tb;
                                 }
 #else
+#ifdef AMM_RD1
                                 amm_read<true>(  // FAB: a KT8 run, <= 1 KiB commands on NoC1 under AMM_RD1
+#else
+                                noc_async_read(
+#endif
                                     get_noc_addr_from_bank_id<true>(dbank, in_addr + ((mt0 + m) * KT8 + j) * act_tb),
                                     l1,
                                     nt * act_tb);
@@ -230,7 +248,11 @@ void kernel_main() {
                                 uint32_t bank = page0 % IN_NBANKS, off = in_addr + (page0 / IN_NBANKS) * a_ps;
 #endif
                                 for (uint32_t i = 0; i < nt; ++i) {
+#ifdef AMM_RD1
                                     amm_read<IN_DRAM == 1>(get_noc_addr_from_bank_id < IN_DRAM == 1 > (bank, off), l1,
+#else
+                                    noc_async_read(get_noc_addr_from_bank_id < IN_DRAM == 1 > (bank, off), l1,
+#endif
                                                    pg ? 1024 : act_tb);
                                     l1 += act_tb;
                                     bank += 8;
@@ -252,7 +274,11 @@ void kernel_main() {
                         uint32_t bank = page % IN_NBANKS;
                         uint32_t off = in_addr + (page / IN_NBANKS) * 2048 + (u & 1) * 1024;
                         for (uint32_t k = 0; k < kb; ++k) {
+#ifdef AMM_RD1
                             amm_read<IN_DRAM == 1>(get_noc_addr_from_bank_id < IN_DRAM == 1 > (bank, off), l1, 1024);
+#else
+                            noc_async_read(get_noc_addr_from_bank_id < IN_DRAM == 1 > (bank, off), l1, 1024);
+#endif
                             l1 += act_tb;
                             if (++bank == IN_NBANKS) {
                                 bank = 0;
@@ -264,7 +290,11 @@ void kernel_main() {
                         uint32_t bank = page % IN_NBANKS;
                         uint32_t off = in_addr + (page / IN_NBANKS) * a_ps;
                         for (uint32_t k = 0; k < kb; ++k) {
+#ifdef AMM_RD1
                             amm_read<IN_DRAM == 1>(get_noc_addr_from_bank_id < IN_DRAM == 1 > (bank, off), l1, act_tb);
+#else
+                            noc_async_read(get_noc_addr_from_bank_id < IN_DRAM == 1 > (bank, off), l1, act_tb);
+#endif
                             l1 += act_tb;
                             if (++bank == IN_NBANKS) {
                                 bank = 0;

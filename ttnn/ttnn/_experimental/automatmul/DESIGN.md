@@ -8612,8 +8612,18 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
     K5-K7 broadcast launch check):** 830 runs / 857 programs clean (doors under both tables, 0 lock exposures with the
     routers' writes counted, fence, K5-K7 including the 26 DED programs); coverage 55 cases clean (the 12 GCL split
     refusals as before); 192 batched cases clean. Fabric off: 858 / 858 clean, as before.
-  - Not changed: the collectives' planning (ccl_model prices their 2D in0 reads unsplit; their kernels already split);
-    the bias reads' split (once per program) is not priced.
+  - **Open (a separate small commit):** the collectives' planning (ccl_model prices their 2D in0 reads unsplit; their
+    kernels already split); the bias reads' split (once per program) is not priced.
+  - **Fabric off, kernel sources (coordinator 2026-12-17; KRN7 saw inert edits move cells through code layout).** Every
+    kernel edit is under `#ifdef AMM_RD1` (the include of amm_rd1.h, each split call site with the original call in its
+    `#else`, amm_rd1.h's new helpers), so without the bit the sources are the earlier ones. Checked with KRN7's
+    knorm.py (unifdef under the program's defines and -UAMM_RD1, comments and whitespace out, tokens compared;
+    scratchpad/fab/tools/krn/kcmp_fab.py): every kernel define set of the fabric-off programs (krn_audit dumpk=1 over
+    the 830 runs, the 55 coverage cases with the collectives and the 192 batched cases: 389 sets), every changed source
+    the kernel includes (astream_out, l1s_astream, mlp_astream, wdist, mm2d_in1_sender_writer, tt_mm2d_in0_sender via
+    in0s_tt_wr, amm_rd1.h via every includer: mm2d_in0_sender / in0s_wr, in0r_il, xag_rd, xrd_rd, xfu_in0_sender,
+    xrs_in0_receiver): token-identical to ed7043f203c in all 389. (The collectives' mm2d_in0_sender has AMM_RD1 since
+    KRN: there amm_rd1.h adds the three uninstantiated helper templates, no code.)
   - **Device check, Galaxy exabox 288962** (bh_110a_sc16 bh-glx-110-a09u20, die 1 = the 0x3ffb chip; tree
     6143b47df66 = this branch's code, fresh clone, -Werror, 0 warnings in automatmul; template v2 (fab_ibw15w.sbatch, BLK3's
     blk3_ibw15w), reset first, every reset rc 0, host reset on exit rc 0; scripts scratchpad/fab/job, output

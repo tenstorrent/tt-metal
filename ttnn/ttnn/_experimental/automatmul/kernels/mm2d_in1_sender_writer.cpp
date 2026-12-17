@@ -31,7 +31,9 @@
 #include "api/tensor/noc_traits.h"
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
+#ifdef AMM_RD1
 #include "amm_rd1.h"  // FAB (DESIGN.md 2.41 item 4): under AMM_RD1 the weight / bias DRAM reads <= 1 KiB per command on NoC1
+#endif
 // AMM_OUT_PERM_WB (automatmul define, = Wb): the weight is a DRAM-interleaved tensor read in place as a DRAM-sharded
 // one, so the program computes the output columns in bank-major order: computed column c = b * Wb + j is output column
 // b + 8 j. Every output page id (row * NF + c, NF = out_tensor_stride_h) is remapped before the write.
@@ -492,14 +494,16 @@ void kernel_main() {
                 get_noc_addr_from_bank_id<true>(bank, base), nbytes, (AMM_IN1_VCMAP >> (2 * bank)) & 3);
 #endif
             for (uint32_t h = 0; h < in1_block_h; ++h) {
-#if defined(AMM_RD1)
+#ifdef AMM_RD1
                 // FAB: the transposed program's strips on NoC1 in <= 1 KiB plain reads (NOC_CTRL keeps the VC set above)
                 amm_read<true>(get_noc_addr_from_bank_id<true>(bank, base + row * stride), l1, nbytes);
-#elif defined(AMM_IN1_VCMAP)
+#else
+#ifdef AMM_IN1_VCMAP
                 noc_async_read_one_packet_with_state<true>(
                     static_cast<uint32_t>(get_noc_addr_from_bank_id<true>(bank, base + row * stride)), l1);
 #else
                 noc_async_read(get_noc_addr_from_bank_id<true>(bank, base + row * stride), l1, nbytes);
+#endif
 #endif
                 l1 += in1_block_w * in1_aligned_tile_size_bytes;
 #ifdef IN1_KPERM
@@ -533,8 +537,13 @@ void kernel_main() {
         for (uint32_t w = 0; w < in1_block_w; ++w) {
             uint32_t tid = tile0 + w * in1_tensor_stride_w;
             for (uint32_t h = 0; h < in1_block_h; ++h) {
+#ifdef AMM_RD1
                 amm_read_acc(s1, tid, l1 + (h * in1_block_w + w) * in1_aligned_tile_size_bytes,
                              in1_single_tile_size_bytes);  // (FAB: amm_rd1.h)
+#else
+                noc_async_read(s1.get_noc_addr(tid), l1 + (h * in1_block_w + w) * in1_aligned_tile_size_bytes,
+                               in1_single_tile_size_bytes);
+#endif
                 tid += in1_tensor_stride_h;
             }
         }
@@ -542,7 +551,11 @@ void kernel_main() {
         for (uint32_t h = 0; h < in1_block_h; ++h) {
             uint32_t tid = tile0;
             for (uint32_t w = 0; w < in1_block_w; ++w) {
+#ifdef AMM_RD1
                 amm_read_acc(s1, tid, l1, in1_single_tile_size_bytes);  // (FAB: amm_rd1.h)
+#else
+                noc_async_read(s1.get_noc_addr(tid), l1, in1_single_tile_size_bytes);
+#endif
                 l1 += in1_aligned_tile_size_bytes;
                 tid += in1_tensor_stride_w;
             }

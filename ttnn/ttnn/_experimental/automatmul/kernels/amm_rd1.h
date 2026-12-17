@@ -34,6 +34,7 @@ FORCE_INLINE void amm_dram_read(uint64_t src, uint32_t dst, uint32_t bytes) {
     noc_async_read(src, dst, bytes);
 }
 
+#ifdef AMM_RD1  // (FAB: only kernels built under the fabric bit use these; the others compile as before)
 // FAB: a read the kernel issues on its NoC; DRAM: the source is a DRAM bank (compile time)
 template <bool DRAM>
 FORCE_INLINE void amm_read(uint64_t src, uint32_t dst, uint32_t bytes) {
@@ -61,3 +62,4 @@ template <typename Acc>
 FORCE_INLINE void amm_read_acc(const Acc& s, uint32_t id, uint32_t dst, uint32_t bytes) {
     amm_read<Acc::is_dram>(s.get_noc_addr(id), dst, bytes);
 }
+#endif  // AMM_RD1
