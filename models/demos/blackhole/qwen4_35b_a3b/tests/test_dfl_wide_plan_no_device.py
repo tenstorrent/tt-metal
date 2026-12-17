@@ -22,6 +22,10 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import wide_plan as WP
         ({"QWEN4_DFL_K": "7"}, 8),
         ({"QWEN4_DFL_K": "3"}, 4),
         ({"QWEN4_DFL_K": "1"}, None),  # K = 1 is today's width-2 round
+        ({"QWEN4_DFL_K": "1", "QWEN4_DFL_DRAFTER": "0"}, None),
+        ({"QWEN4_DFL_K": "1", "QWEN4_DFL_DRAFTER": "1"}, 2),  # D-792: the drafter-fed W = 2 round (B = 16)
+        ({"QWEN4_DFL_DRAFTER": "1"}, None),
+        ({"QWEN4_WIDE": "2", "QWEN4_DFL_K": "1", "QWEN4_DFL_DRAFTER": "1"}, 2),
         ({"QWEN4_DFL_K": "0"}, None),
         ({"QWEN4_DFL_K": ""}, None),
         ({"QWEN4_WIDE": "6", "QWEN4_DFL_K": "5"}, 6),

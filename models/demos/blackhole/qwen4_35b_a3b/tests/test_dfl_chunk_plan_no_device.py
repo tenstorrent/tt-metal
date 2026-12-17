@@ -95,6 +95,18 @@ def test_check_shape(expect_error):
             CP.check_shape(B, W)
 
 
+def test_check_shape_b16_needs_two_items_per_core(expect_error):
+    """D-760: B = 16 W = 2 is 128 items (> 110 cores) = 2 per core on some: only behind QWEN4_GDN_CHUNK_ITEMS=2; B W = 64 (B = 16 W = 4) stays refused (one 32-row tile)."""
+    with expect_error(ValueError, match="B 8 <= 110"):
+        CP.check_shape(16, 2, {})
+    CP.check_shape(16, 2, {"QWEN4_GDN_CHUNK_ITEMS": "2"})
+    CP.check_shape(8, 4, {})
+    with expect_error(ValueError, match="B W <= 32"):
+        CP.check_shape(16, 4, {"QWEN4_GDN_CHUNK_ITEMS": "2"})
+    with expect_error(ValueError, match="must be 1 or 2"):
+        CP.check_shape(16, 2, {"QWEN4_GDN_CHUNK_ITEMS": "3"})
+
+
 # ---- buffers --------------------------------------------------------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("B,W", SERVED)
 def test_buffer_shapes_agree_with_the_contract_and_the_committer(B, W):
@@ -428,3 +440,20 @@ def test_check_flags_real_round_needs_the_writer_built_chunk_inputs(expect_error
         with expect_error(ValueError, match="needs QWEN4_GDN_CHUNK_OPT & 3 == 3"):
             CP.check_flags(env, kernel_real=True)
         CP.check_flags({**env, "QWEN4_WIDE_TIMING_ONLY": "1"})  # the stub does not care
+
+
+def test_b16_w2_chunk_shape_and_cb_depth(monkeypatch, expect_error):
+    # D-792: B = 16 W = 2 = 128 items on 110 cores: refused without QWEN4_GDN_CHUNK_ITEMS=2, accepted with it; the CB check sizes the state depth by items per core
+    monkeypatch.delenv("QWEN4_GDN_CHUNK_ITEMS", raising=False)
+    with expect_error(ValueError, match="B 8 <= 110"):
+        CP.check_shape(16, 2)
+    monkeypatch.setenv("QWEN4_GDN_CHUNK_ITEMS", "2")
+    CP.check_shape(16, 2)
+    with expect_error(ValueError, match="B W <= 32"):
+        CP.check_shape(16, 3)
+    seen = []
+    gs16 = fake_gs()
+    gs16.chunk_l1_bytes = lambda depth, packed=True, real=None: seen.append(depth) or 700000
+    CP.check_build(gs16, 16, 2)
+    CP.check_build(gs16, 8, 4)
+    assert seen == [2, 1]

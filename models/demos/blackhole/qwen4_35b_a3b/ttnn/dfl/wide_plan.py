@@ -23,6 +23,7 @@ import torch
 from . import iface as I
 
 ENV_WIDE = "QWEN4_WIDE"
+ENV_DRAFTER = "QWEN4_DFL_DRAFTER"  # 1 with QWEN4_DFL_K=1: the drafter-fed W = 2 round (B = 16), the one K = 1 that is a wide round (ttnn/server/wide.py ENV_DRAFTER)
 ENV_DFL_K = "QWEN4_DFL_K"  # K-F's adapter flag (ttnn/server/wide.py ENV); same width, K = W - 1
 ENV_K2 = "QWEN4_QSA_INDEX_K2"  # K-D: the position-keyed index program; the legacy 4-slot ring corrupts at rpu >= 3 (K-D audit F1)
 ENV_WIDTHS = "QWEN4_WIDE_WIDTHS"  # extra compiled round widths of ONE process (<= the compile width), e.g. "4,6,8"
@@ -42,14 +43,14 @@ def _dfl_k(env) -> int | None:
 def width_from_env(env=None) -> int | None:
     """The compiled round width W in {4, 5, 6, 8} the environment asks for, or None (= the production path, every wide code path off).
 
-    ``QWEN4_WIDE`` = W (``iface.wide_from_env``, a compile width) or ``QWEN4_DFL_K`` = K (W = K + 1); K = 1 means width 2 = today's MTP round, which is not a wide round (None); both set must agree.  A K that is
+    ``QWEN4_WIDE`` = W (``iface.wide_from_env``, a compile width) or ``QWEN4_DFL_K`` = K (W = K + 1); K = 1 means width 2 = today's MTP round, which is not a wide round (None) unless QWEN4_DFL_DRAFTER=1 (the drafter-fed W = 2 round of B = 16); both set must agree.  A K that is
     not a compile target of the frozen contract (``iface.SERVED``) is NOT refused here (K-F's adapter serves any K the tile holds, and this is read at import / option time): ``check_served`` refuses it when the
     wide model is built."""
     env = os.environ if env is None else env
     w = I.wide_from_env(env)
     k = _dfl_k(env)
     kw = None
-    if k is not None and k != 1:
+    if k is not None and (k != 1 or str(env.get(ENV_DRAFTER, "0")).strip() == "1"):
         kw = k + 1
     if w is not None and kw is not None and w != kw:
         raise ValueError(f"{ENV_WIDE}={w} and {ENV_DFL_K}={k} disagree (W = K + 1)")
@@ -89,8 +90,10 @@ def apply_env(env=None) -> dict:
     w = width_from_env(env)
     if w is None:
         return {}
-    if w - 1 not in I.K_SET:
-        raise ValueError(f"W = {w}: the wide model compiles W in {tuple(k + 1 for k in I.K_SET)} only (iface.K_SET)")
+    if w - 1 not in I.SERVED_K:
+        raise ValueError(
+            f"W = {w}: the wide model compiles W in {tuple(k + 1 for k in I.SERVED_K)} only (iface.SERVED)"
+        )
     if env.get(ENV_K2) == "0":
         raise ValueError(
             f"{ENV_K2}=0 with {ENV_WIDE} / {ENV_DFL_K} (W = {w}): the legacy index ring corrupts at rows_per_user >= 3 (K-D audit F1)"
@@ -209,7 +212,7 @@ def stash_taps(W: int) -> int:
 
 # ---- opts / sizes ---------------------------------------------------------------------------------------------------------------------------------------------
 def check_served(B: int, W: int) -> I.Cfg:
-    """(B, W) must be a compile target of the frozen contract (``iface.SERVED``): B = 4 with W in {4, 5, 6, 8}, B = 8 with W = 4."""
+    """(B, W) must be a compile target of the frozen contract (``iface.SERVED``): B = 4 with W in {4, 5, 6, 8}, B = 8 with W = 4, B = 16 with W = 2."""
     return I.compile_cfg(B, W - 1)
 
 

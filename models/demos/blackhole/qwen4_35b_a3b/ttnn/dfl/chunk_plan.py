@@ -138,12 +138,25 @@ def check_flags(env=None, kernel_real: bool = False) -> None:
             raise ValueError(f"{name} is set per launch by gdn_step.chunk_round: unset it under {ENV_GDN}=chunk")
 
 
-def check_shape(B: int, W: int) -> None:
-    """The chunked kernel's shape: one item per core (B 8 <= 110 cores) and the B W rows of the round in one projection tile (the stub's lane x row blocks)."""
+ENV_ITEMS = "QWEN4_GDN_CHUNK_ITEMS"  # gdn_step.CHUNK_ITEMS_ENV (D-760): items per core, 1 (default) or 2 (B = 16)
+GRID_CORES = 110  # the compute grid of the product chip (11 x 10)
+
+
+def items_max(env=None) -> int:
+    n = int((os.environ if env is None else env).get(ENV_ITEMS, "1"))
+    if n not in (1, 2):
+        raise ValueError(f"{ENV_ITEMS} must be 1 or 2, got {n}")
+    return n
+
+
+def check_shape(B: int, W: int, env=None) -> None:
+    """The chunked kernel's shape: one item per core (B 8 <= 110 cores; B = 16 needs ``QWEN4_GDN_CHUNK_ITEMS=2``: 128 items, 2 on some cores) and the B W rows of the round in one projection tile (the stub's lane x row blocks;
+    B W > 32 is a different kernel layout, see KA_B8_B16_GDN.md)."""
     I.check_w(W)
-    if W < 2 or B < 1 or B * W > TILE_ROWS or B * HEADS > 110:
+    cap = GRID_CORES * items_max(env)
+    if W < 2 or B < 1 or B * W > TILE_ROWS or B * HEADS > cap:
         raise ValueError(
-            f"the chunked GDN round needs 2 <= W <= {I.MAX_W}, B W <= {TILE_ROWS} and B 8 <= 110 items, got B = {B}, W = {W}"
+            f"the chunked GDN round needs 2 <= W <= {I.MAX_W}, B W <= {TILE_ROWS} and B 8 <= {cap} items ({ENV_ITEMS} = {items_max(env)}), got B = {B}, W = {W}"
         )
 
 
@@ -239,7 +252,7 @@ def ring_write_roles(n_cores: int, rank: int, W: int) -> int:
 def check_build(gs, B: int, W: int, env=None) -> dict:
     """Facts + refusals of the chunked build against the ``gdn_step`` module ``gs``: its import-time constants must be the contract's (``apply_env`` ran before the import), the static CBs of one core must fit the model's L1
     (``L1_BUDGET``).  Returns {cb_bytes, budget, margin, kernel_real} for the phase log."""
-    check_shape(B, W)
+    check_shape(B, W, env)
     if gs.DEPTH_OUT != 1:
         raise ValueError(
             f"{ENV_GDN}=chunk needs gdn_step.DEPTH_OUT == 1 (QWEN4_GDN_DEPTH_OUT is read at import: set it before gdn_step is imported), got {gs.DEPTH_OUT}"
@@ -248,7 +261,9 @@ def check_build(gs, B: int, W: int, env=None) -> dict:
         raise ValueError(
             f"{ENV_GDN}=chunk needs the packed taps (QWEN4_GDN_TAPS_PACKED=1 and the p3 preset): the plain taps' CBs ({gs.chunk_l1_bytes(1, False)} B) exceed the model's L1 budget {L1_BUDGET} B"
         )
-    need = gs.chunk_l1_bytes(1, True)
+    need = gs.chunk_l1_bytes(
+        -(-B * HEADS // GRID_CORES), True
+    )  # state CBs are one deep per item a core carries: 1 item at B <= 13, 2 at B = 16 (QWEN4_GDN_CHUNK_ITEMS=2)
     if need > L1_BUDGET:
         raise ValueError(
             f"the chunked round's static CBs need {need} B per core, over the model's L1 budget {L1_BUDGET} B by {need - L1_BUDGET} B"

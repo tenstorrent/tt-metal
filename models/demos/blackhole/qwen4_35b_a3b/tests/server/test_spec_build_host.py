@@ -24,17 +24,17 @@ def test_the_served_geometry_is_iface_served_and_the_drafters_tile(expect_error,
         sb.check_config(4, 2)
     with expect_error(ValueError, "B = 8, QWEN4_DFL_K=7.*not a compiled verify geometry"):
         sb.check_config(8, 7)
-    with expect_error(ValueError, "B = 16, QWEN4_DFL_K=1.*not a compiled verify geometry"):
-        sb.check_config(16, 1)
+    with expect_error(ValueError, "B = 16, QWEN4_DFL_K=3.*not a compiled verify geometry"):
+        sb.check_config(16, 3)
     # K-E lane_rows (D-760) is in this tree (merged): B = 8 builds R = 4 rows per lane, 8 x 4 = 32 rows; the refusal is lifted
     assert (8, 3) in iface.SERVED and sb.lane_rows(8) == 4 and sb.lane_rows(16) == 2 and sb.lane_rows(4) == 8
     sb.check_config(8, 3)
     for K in (3, 4, 5, 7):
         sb.check_config(4, K)
-    with expect_error(ValueError, "B = 16, QWEN4_DFL_K=1"):  # still not a verify geometry until K-H adds (16, 1)
-        sb.check_config(16, 1)
-    monkeypatch.setattr(iface, "SERVED", iface.SERVED + ((16, 1),))
-    sb.check_config(16, 1)  # 16 x 2 rows fit the tile
+    assert (16, 1) in iface.SERVED  # D-792: the B = 16 W = 2 geometry (drafter-fed)
+    sb.check_config(16, 1)  # 16 x 2 rows fit the tile, lane_rows(16) = 2
+    with expect_error(ValueError, "B = 16, QWEN4_DFL_K=2.*not a compiled verify geometry"):
+        sb.check_config(16, 2)
 
 
 def test_spec_k_is_the_one_predicate_of_the_drafter_fed_round():

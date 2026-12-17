@@ -59,6 +59,27 @@ def test_stub_needs_one_item_per_core_and_one_deep_state_cbs(monkeypatch, expect
         gs.check_rows_stub(4, 1)
 
 
+def test_two_items_per_core_only_behind_the_knob(monkeypatch, expect_error):
+    """B = 16 (D-760): 128 items on 13 x 8 cores = 2 per core on some; default refused, QWEN4_GDN_CHUNK_ITEMS=2 allows 2 (never 3), the depth rules stay."""
+    monkeypatch.setenv("QWEN4_GDN_DEPTH_IN_ITEMS", "1")
+    monkeypatch.setattr(gs, "DEPTH_OUT", 1)
+    monkeypatch.delenv("QWEN4_GDN_CHUNK_ITEMS", raising=False)
+    assert gs.chunk_items_max() == 1
+    with expect_error(ValueError, "one item per core"):
+        gs.check_rows_stub(2, 2)
+    monkeypatch.setenv("QWEN4_GDN_CHUNK_ITEMS", "2")
+    gs.check_rows_stub(2, 2)
+    gs.check_rows_stub(2, 1)
+    with expect_error(ValueError, "one item per core"):
+        gs.check_rows_stub(2, 3)
+    monkeypatch.setattr(gs, "DEPTH_OUT", 2)
+    with expect_error(ValueError, "one item per core"):
+        gs.check_rows_stub(2, 2)
+    monkeypatch.setenv("QWEN4_GDN_CHUNK_ITEMS", "3")
+    with expect_error(ValueError, "must be 1 or 2"):
+        gs.chunk_items_max()
+
+
 def test_kernel_off_path_is_the_old_code():
     assert re.search(r"#ifndef GDN_ROWS_STUB\s+#define GDN_ROWS_STUB 1\s+#endif", COMPUTE)
     assert "constexpr bool stub = rows_stub > 1;" in FLAT

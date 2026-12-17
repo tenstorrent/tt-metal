@@ -22,7 +22,11 @@ SPECIAL = [0, 1, I.VOCAB - 1, I.MASK_TOKEN_ID, 151645]  # specials: first / last
 # ---- constants and sizes (golden) -------------------------------------------------------------------------------------------------------
 def test_constants_golden():
     assert (I.IFACE_VERSION, I.TILE_ROWS, I.LANES_PER_PAIR, I.MAX_W) == (1, 32, 16, 8)
-    assert I.K_SET == (3, 4, 5, 7) and I.SERVED == ((4, 3), (4, 4), (4, 5), (4, 7), (8, 3))
+    assert (
+        I.K_SET == (3, 4, 5, 7)
+        and I.SERVED == ((4, 3), (4, 4), (4, 5), (4, 7), (8, 3), (16, 1))
+        and I.SERVED_K == (1, 3, 4, 5, 7)
+    )
     assert I.TAP_TARGET_LAYERS == (19, 23, 27, 31, 35) and I.TAP_READ_LAYERS == (20, 24, 28, 32, 36)
     assert (I.taps_shape(), I.taps_bytes(), I.FC_IN) == ((5, 32, 2048), 655360, 10240)
     assert I.KV_BYTES_PER_TOKEN == 5120 and I.ring_slot(2080) == 0 and I.ring_slot(2079) == 2079
@@ -55,6 +59,7 @@ def test_cfg_table():
         (24, 8, 2),
         (32, 0, 2),
         (32, 0, 4),
+        (32, 0, 8),
     ]
     assert all(I.compile_cfg(*bk).served for bk in I.SERVED)
     for bad in ((4, 1), (4, 2), (4, 6), (8, 4), (8, 7), (5, 5)):
@@ -68,8 +73,8 @@ def test_cfg_table():
 
 def test_wide_from_env():
     assert I.wide_from_env({}) is None and I.wide_from_env({"QWEN4_WIDE": ""}) is None
-    assert [I.wide_from_env({"QWEN4_WIDE": str(w)}) for w in (4, 5, 6, 8)] == [4, 5, 6, 8]
-    for bad in ("2", "7", "9", "x", "-4", "1"):
+    assert [I.wide_from_env({"QWEN4_WIDE": str(w)}) for w in (2, 4, 5, 6, 8)] == [2, 4, 5, 6, 8]
+    for bad in ("3", "7", "9", "x", "-4", "1"):
         with pytest.raises(ValueError):  # allow-pytest.raises: run with --noconftest
             I.wide_from_env({"QWEN4_WIDE": bad})
 
@@ -124,7 +129,7 @@ def test_lane_maps_are_injective_and_consistent(B, K):
             for j in range(c.W):
                 assert y[I.lane_row(c, pair, i, j)] == I.compact_row(c, u, j) + 1
         assert int(P.sum()) == len(I.users_of_pair(c, pair)) * c.W
-    pos = np.array([10, 20, 30, 40, 50, 60, 70, 80])[:B]
+    pos = np.arange(1, B + 1) * 10
     lp = I.lane_positions(c, pos)
     for pair in range(2):
         for i, u in enumerate(I.users_of_pair(c, pair)):

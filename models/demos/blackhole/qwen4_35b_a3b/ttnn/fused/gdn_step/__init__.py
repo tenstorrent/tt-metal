@@ -163,10 +163,23 @@ def rows_stub() -> int:
     return n
 
 
+CHUNK_ITEMS_ENV = "QWEN4_GDN_CHUNK_ITEMS"
+
+
+def chunk_items_max() -> int:
+    """K-A (D-760, B = 16): items per core the chunked / rows round accepts, default 1 (B <= 13: one (lane, head) item per core; refused otherwise, as before).  ``QWEN4_GDN_CHUNK_ITEMS=2`` lets B = 16 run (128 items on
+    the 13 x 8 grid cores: 24 cores carry 2): the compute loop already runs the recurrence per item (front end and gated norm once per core), the state CBs are ``depth_in_items`` deep (2: 768,064 B of the 770,112 B budget).
+    """
+    n = int(os.environ.get(CHUNK_ITEMS_ENV, "1"))
+    if n not in (1, 2):
+        raise ValueError(f"{CHUNK_ITEMS_ENV} must be 1 or 2, got {n}")
+    return n
+
+
 def check_rows_stub(stub: int, max_items: int, snap_only: bool = False) -> None:
     """``snap_only`` (G-A0b V1: every repetition hands its state to the writer, so snew and outs advance together): the output CBs may be two items deep."""
     depth_out_ok = DEPTH_OUT == 1 or (snap_only and DEPTH_OUT in (1, 2))
-    if stub > 1 and not (max_items == 1 and depth_out_ok and depth_in_items_enabled()):
+    if stub > 1 and not (max_items <= chunk_items_max() and depth_out_ok and depth_in_items_enabled()):
         raise ValueError(
             f"{ROWS_STUB_ENV}={stub} needs one item per core (got {max_items}), QWEN4_GDN_DEPTH_OUT=1 (got {DEPTH_OUT}) and QWEN4_GDN_DEPTH_IN_ITEMS=1"
         )
@@ -389,8 +402,8 @@ def check_rows_full(
         raise ValueError(
             f"{ROWS_REPLAY_ENV}={replay}: the replay reads the first P records of the previous round, P < R = {stub}"
         )
-    if max_items != 1:
-        raise ValueError(f"G-A0b needs one item per core, got {max_items}")
+    if max_items > chunk_items_max():
+        raise ValueError(f"G-A0b needs one item per core, got {max_items} ({CHUNK_ITEMS_ENV}=2 allows two: B = 16)")
     if full & FULL_REC or replay:
         if (
             rec is None

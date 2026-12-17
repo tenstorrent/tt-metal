@@ -43,7 +43,11 @@ SERVED = (
     (4, 5),
     (4, 7),
     (8, 3),
-)  # (B, K) pairs that get a compiled program: B = 4 any K, B = 8 only K = 3
+    (16, 1),
+)  # (B, K) pairs that get a compiled program: B = 4 any K, B = 8 only K = 3, B = 16 only K = 1 (W = 2, drafter-fed: QWEN4_DFL_DRAFTER=1)
+SERVED_K = tuple(
+    sorted({k for _, k in SERVED})
+)  # every K some served B compiles (1 | 3 | 4 | 5 | 7): the widths QWEN4_WIDE may name
 VOCAB = 248320
 PAD_SOURCE_ROW = 0  # host-built data of the padded compact rows (>= B W) replicate compact row 0; the MoE guarantee (no extra experts) is the front's fold / table / fill (moe_front/wide.py), NOT this padding; their outputs are never read
 
@@ -108,12 +112,12 @@ def check_w(W: int) -> int:
 
 
 def wide_from_env(env=None) -> int | None:
-    """``QWEN4_WIDE`` = W in {4, 5, 6, 8} selects the compiled width (K = W - 1); unset / empty = the production path (returns None, every wide code path stays off)."""
+    """``QWEN4_WIDE`` = W in {2 (B = 16 only), 4, 5, 6, 8} selects the compiled width (K = W - 1); unset / empty = the production path (returns None, every wide code path stays off)."""
     v = (os.environ if env is None else env).get("QWEN4_WIDE", "").strip()
     if not v:
         return None
-    if not v.isdigit() or int(v) - 1 not in K_SET:
-        raise ValueError(f"QWEN4_WIDE={v!r}: W must be one of {tuple(k + 1 for k in K_SET)}")
+    if not v.isdigit() or int(v) - 1 not in SERVED_K:
+        raise ValueError(f"QWEN4_WIDE={v!r}: W must be one of {tuple(k + 1 for k in SERVED_K)}")
     return int(v)
 
 
