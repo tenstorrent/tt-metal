@@ -282,7 +282,6 @@ def test_pack_quasar(
     if pack_block_tiles is not None:
         # One block per DEST section, so block packs reach the section capacity.
         num_blocks, tiles_in_block = tile_cnt_A // pack_block_tiles, pack_block_tiles
-    # Same method as test_pack.py for original ReLu testing and threshold tolerance issue
     unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
     data_formats = infer_data_formats(
         input_format=formats.input_format,
