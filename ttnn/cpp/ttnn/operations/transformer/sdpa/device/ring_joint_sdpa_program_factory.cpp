@@ -2022,11 +2022,12 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         return {};
     };
 
-    // K split: when the (head, Q chunk) units leave the grid idle, the rows are divided into bands that each hold
+    // K split: when the Q units leave the grid idle, the rows are divided into bands that each hold
     // every unit once and attend to a slice of every ring iteration's K chunks; the last band merges. Bands are whole
     // rows so each row still consumes one K sequence through its multicast. See kernels/ring_joint_ksplit.hpp.
     uint32_t ksplit_count = 1;
     uint32_t ksplit_rows_per_split = 0;
+    uint32_t ksplit_units = all_heads_num_q_chunks;
     const uint32_t ksplit_requested = args.program_config.has_value() ? args.program_config->k_splits : 1;
     if (ksplit_requested > 1 && kernel_chunked) {
         const std::string blocker = single_q_chunk_blocker();
@@ -2043,7 +2044,25 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             "k_splits={} cannot be applied: kv_stripe_split is {}. Set k_splits=1.",
             ksplit_requested,
             args.kv_stripe_split);
-        ksplit_rows_per_split = tt::div_up(all_heads_num_q_chunks, grid_size.x);
+        if (ring_joint::ksplit_packs_q_rows(ksplit_requested, sliding_window_size)) {
+            TT_FATAL(
+                Sq_chunk_t <= q_local_padded_Nt,
+                "k_splits={} cannot be applied: the {}-tile Q chunk is longer than a head's {} local Q tiles, so a "
+                "unit would span more than two heads. Set q_chunk_size <= {}.",
+                ksplit_requested,
+                Sq_chunk_t,
+                q_local_padded_Nt,
+                q_local_padded_Nt * tt::constants::TILE_HEIGHT);
+            TT_FATAL(
+                !use_attention_sink || q_local_padded_Nt % Sq_chunk_t == 0,
+                "k_splits={} cannot be applied: the attention sink is per head, but the {}-tile Q chunk does not "
+                "divide a head's {} local Q tiles, so a unit would hold two heads' rows.",
+                ksplit_requested,
+                Sq_chunk_t,
+                q_local_padded_Nt);
+            ksplit_units = tt::div_up(NH * q_local_padded_Nt, Sq_chunk_t);
+        }
+        ksplit_rows_per_split = tt::div_up(ksplit_units, grid_size.x);
         uint32_t max_ksplit = std::min(uint32_t(grid_size.y) / ksplit_rows_per_split, ring_joint::kKSplitMaxCount);
         std::string sliding_limit;
         if (has_sliding_window) {
@@ -2058,11 +2077,11 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         }
         TT_FATAL(
             ksplit_requested <= max_ksplit,
-            "k_splits={}, but at most {} can be applied: {} (head, Q chunk) units take {} rows per band of the "
+            "k_splits={}, but at most {} can be applied: {} Q units take {} rows per band of the "
             "{}x{} grid; the kernel caps it at {}{}.",
             ksplit_requested,
             max_ksplit,
-            all_heads_num_q_chunks,
+            ksplit_units,
             ksplit_rows_per_split,
             grid_size.x,
             grid_size.y,
@@ -2722,10 +2741,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     // flag is compile-time, so dynamic_local_n keeps the chains unicast at every length it serves.
     const std::vector<CoreCoord> physical_cores = sdpa_physical_cores(device, sdpa_cores);
     const HeadMcastPolicy head_mcast_policy = dynamic_local_n ? HeadMcastPolicy::Never : HeadMcastPolicy::IfEligible;
-    const uint32_t total_q_chunks = B * NH * num_q_chunks;
     RingJointQWorkPlan q_work_plan;
     if (ksplit_count > 1) {
-        q_work_plan.split = flat_q_split(total_q_chunks, num_cores, enable_zigzag_balancing);
+        q_work_plan.split = flat_q_split(ksplit_units, num_cores, enable_zigzag_balancing);
         q_work_plan.core_work.resize(num_cores);
         q_work_plan.head_segments.resize(use_head_chain ? NH : 0);
         q_work_plan.head_chain_configs.resize(use_head_chain ? num_cores : 0);
@@ -2753,6 +2771,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
 
     // K split: core (x, y) is in band y / rows_per_split and owns unit (y % rows_per_split) * grid.x + x. Idle cores
     // of rows past the last band report band 0; they own no unit.
+    const bool ksplit_packed = ring_joint::ksplit_packs_q_rows(ksplit_count, sliding_window_size);
     auto ksplit_band = [&](uint32_t core_idx) {
         const uint32_t band = core_idx / grid_size.x / ksplit_rows_per_split;
         return band < ksplit_count ? band : 0;
@@ -2767,12 +2786,15 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         const uint32_t x = i % grid_size.x;
         const uint32_t y = i / grid_size.x;
         const uint32_t unit = (y % ksplit_rows_per_split) * grid_size.x + x;
-        const bool owns_unit = y / ksplit_rows_per_split < ksplit_count && unit < total_q_chunks;
+        const bool owns_unit = y / ksplit_rows_per_split < ksplit_count && unit < ksplit_units;
         auto& work = core_work.at(i);
         work.physical_core = physical_cores[i];
-        work.global_q_start = owns_unit ? unit : total_q_chunks;
+        work.global_q_start = owns_unit ? unit : ksplit_units;
         work.global_q_count = owns_unit ? 1 : 0;
-        if (owns_unit && enable_kv_chains) {
+        if (owns_unit && enable_kv_chains && ksplit_packed) {
+            // Every packed row reads the one K/V head.
+            work.head_work.push_back(CoreHeadWork{.head = unit * Sq_chunk_t / q_local_padded_Nt, .q_chunk_count = 1});
+        } else if (owns_unit && enable_kv_chains) {
             append_head_work(q_work_plan, i, unit, 1, NH, num_q_chunks);
         }
     }

@@ -443,7 +443,7 @@ _BATCHED_PATH_ROUTED_EXPERTS = 64  # experts [0, 32) are local, [32, 64) are not
 
 def _batched_path_indices(num_tokens, num_experts, mode):
     """Per-token expert ids. 'all_local' / 'all_nonlocal' draw every token from one half; 'mixed' draws
-    from both halves and makes every fourth token all non-local, which takes the writer's zero-weight
+    from both halves and makes every fourth token all non-local, which takes the compute's zero-fill
     path, and every fourth token (offset 1) all local."""
     half = _BATCHED_PATH_ROUTED_EXPERTS // 2
     rows = []

@@ -682,7 +682,8 @@ void kernel_main() {
                 rotated_q_split_enabled,
                 dense_causal_skip,
                 kv_region_Nt_ct,
-                (GROUPED_KV_SOURCE_COUNT > 1)>(
+                (GROUPED_KV_SOURCE_COUNT > 1),
+                ring_joint::ksplit_packs_q_rows(ksplit_count, sliding_window_size)>(
                 // Rotated: iterate [0, my_count) as POSITIONS, each mapped to its flat chunk id via
                 // the fixed base range or moving remainder ID. Static: [start, end) is already flat.
                 rotated_q_split_enabled ? 0u : global_q_start,
@@ -713,8 +714,7 @@ void kernel_main() {
                 logical_lt,
                 /*q_base_tiles=*/0,
                 rotated_slots,
-                ksplit_k_range.begin,
-                ksplit_k_range.end,
+                ksplit_k_range,
                 ksplit_active ? ksplit_idx : 0,
                 ksplit_active ? ksplit_count : 1,
                 packed_sources ? packed_source_ids : nullptr,
@@ -874,7 +874,7 @@ void kernel_main() {
                 CircularBuffer(cb_signal).reserve_back(1);
                 CircularBuffer(cb_signal).push_back(1);
             } else {
-                // Reducer: its slice holds the diagonal chunk, so its own state always exists.
+                // Reducer: owns chunk 0, so its state exists.
                 ASSERT(seen_active_iter);
                 constexpr uint32_t dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
                 const AccumulatorHalf incoming = {ksplit_cb_sum_in, cb_max_in, cb_prev_out};

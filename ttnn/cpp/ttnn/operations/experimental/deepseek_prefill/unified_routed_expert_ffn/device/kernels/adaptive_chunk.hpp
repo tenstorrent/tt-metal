@@ -150,6 +150,12 @@ inline uint32_t clamp_count_tiles(
     return (count_tiles < cap) ? count_tiles : cap;
 }
 
+// Rows left in the buffer from `start`: dispatch drops the overflow.
+inline uint32_t clip_to_buffer(uint32_t count, uint32_t start, uint32_t buffer_rows) {
+    const uint32_t room = start < buffer_rows ? buffer_rows - start : 0;
+    return count < room ? count : room;
+}
+
 // Active-token band, applied to the RAW token count before it becomes tiles.
 //
 // A hybrid dispatch runs this op and moe_fused_swiglu over the SAME counts vector and
@@ -160,6 +166,11 @@ inline uint32_t clamp_count_tiles(
 // cannot separate 300 from 320.
 inline uint32_t count_in_band(uint32_t count_value, uint32_t min_tokens, uint32_t max_tokens) {
     return (count_value < min_tokens || count_value > max_tokens) ? 0u : count_value;
+}
+
+// Split-K expert: one chunk, all rows per core.
+inline bool split_k(uint32_t count_tiles, uint32_t per_core_M_max) {
+    return count_tiles >= 1 && count_tiles <= per_core_M_max;
 }
 
 // Number of chunks for `count_tiles`: full chunks of max_chunk + one tail chunk.

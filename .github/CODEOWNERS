@@ -845,6 +845,7 @@ models/demos/deepseek_v3_b1 @tt-aho @TT-BrianLiu @sjameelTT @tt-asaigal @tenstor
 models/demos/deepseek_v3_b1/demo @esmalTT @tt-aho @TT-BrianLiu @sjameelTT @tt-asaigal @tenstorrent/metalium-models-maintainers
 models/demos/deepseek_v3_b1/weights @esmalTT @tt-aho @TT-BrianLiu @sjameelTT @tt-asaigal @tenstorrent/metalium-models-maintainers
 models/demos/deepseek_v3_d_p @tenstorrent/metalium-developers-ds-prefill
+models/demos/ergo_d_p @yalrawwashTT @tenstorrent/metalium-developers-ds-prefill
 models/demos/gemma4 @handrewsTT @mtairum @uaydonat @dwadhwaniTT @arginugaTT
 models/demos/gemma4_31b_qb2 @tenstorrent/metalium-models-maintainers @handrewsTT @dwadhwaniTT @arginugaTT
 models/demos/gemma4_d_p @svuckovicTT @amilovanovicTT @sdjordjevicTT

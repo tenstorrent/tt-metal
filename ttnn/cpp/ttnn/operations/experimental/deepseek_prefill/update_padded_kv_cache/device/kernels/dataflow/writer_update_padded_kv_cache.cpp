@@ -25,7 +25,9 @@ inline void write_quantized_units(
     CircularBuffer& latent_cb,
     uint32_t num_units,
     uint32_t first_unit,
-    uint32_t start_idx,
+    uint32_t slot_page,
+    uint32_t first_row,
+    uint32_t cache_Ht,
     uint32_t input_Ht,
     uint32_t cache_HtWt,
     uint32_t rows_to_write) {
@@ -49,7 +51,8 @@ inline void write_quantized_units(
         const uint32_t column_block = unit % blocks_per_row;
         const bool writes_rope = column_block == 0;
         const uint32_t row = block % input_Ht;
-        const uint32_t first_page = (start_idx + (block / input_Ht) * cache_HtWt + row) * tile_height;
+        const uint32_t cache_row = first_row + row < cache_Ht ? first_row + row : first_row + row - cache_Ht;
+        const uint32_t first_page = (slot_page + (block / input_Ht) * cache_HtWt + cache_row) * tile_height;
         const bool keep = row < rows_to_write;
 
         latent_cb.wait_front(block_wt);
@@ -213,7 +216,10 @@ static void run_writer() {
         }
     }
 
-    const uint32_t start_idx = batch_idx * cache_CHtWt + update_idxt * Wt;
+    const uint32_t slot_page = batch_idx * cache_CHtWt;
+    // Circular caches wrap rows modulo the slot length.
+    const uint32_t cache_Ht = cache_HtWt / Wt;
+    const uint32_t first_row = update_idxt % cache_Ht;
 
     const uint32_t page_bytes = get_local_cb_interface(cb_id_out).fifo_page_size;
     CircularBuffer cb(cb_id_out);
@@ -224,7 +230,17 @@ static void run_writer() {
 
     if constexpr (Quantize) {
         write_quantized_units(
-            noc, s, cb, num_pages, core_blocks_written, start_idx, input_Ht, cache_HtWt, rows_to_write);
+            noc,
+            s,
+            cb,
+            num_pages,
+            core_blocks_written,
+            slot_page,
+            first_row,
+            cache_Ht,
+            input_Ht,
+            cache_HtWt,
+            rows_to_write);
         return;
     }
 
@@ -238,7 +254,8 @@ static void run_writer() {
     for (uint32_t blk = 0; blk < num_blocks; ++blk) {
         const uint32_t block = core_blocks_written + blk;
         const uint32_t row = block % input_Ht;
-        const uint32_t page0 = start_idx + (block / input_Ht) * cache_HtWt + row * Wt;
+        const uint32_t cache_row = first_row + row < cache_Ht ? first_row + row : first_row + row - cache_Ht;
+        const uint32_t page0 = slot_page + (block / input_Ht) * cache_HtWt + cache_row * Wt;
         const bool keep = !HasValid || row < rows_to_write;
         // The copy path consumes one page at a time; untilize publishes a complete tile-row block.
         constexpr uint32_t pages_per_batch = HasRope ? get_compile_time_arg_val(6) : onepage;

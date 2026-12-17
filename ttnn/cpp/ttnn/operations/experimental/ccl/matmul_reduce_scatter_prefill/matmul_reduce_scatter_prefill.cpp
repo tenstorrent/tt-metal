@@ -134,6 +134,23 @@ void canonicalize_budget(detail::PlanInputs& in) {
     }
 }
 
+// The op's worker grid: the whole grid, or a sub-device's rectangle.
+CoreRange worker_box(
+    tt::tt_metal::distributed::MeshDevice* mesh, const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id) {
+    if (!subdevice_id.has_value()) {
+        const CoreCoord grid = mesh->compute_with_storage_grid_size();
+        return CoreRange(CoreCoord(0, 0), CoreCoord(grid.x - 1, grid.y - 1));
+    }
+    const CoreRangeSet cores = mesh->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *subdevice_id);
+    const CoreRange box = cores.bounding_box();
+    TT_FATAL(
+        cores.num_cores() == box.size(),
+        "matmul_reduce_scatter_prefill: sub-device {} worker cores {} are not a rectangle",
+        **subdevice_id,
+        cores);
+    return box;
+}
+
 // Everything a call resolves before launch: the checks, the links, the plan's inputs.
 MatmulReduceScatterPrefillParams resolve_params(
     const Tensor& input_tensor,
@@ -148,6 +165,7 @@ MatmulReduceScatterPrefillParams resolve_params(
     bool use_column_major_ccl,
     uint32_t split_width,
     const std::optional<MemoryConfig>& split_memory_config,
+    const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id,
     bool output_preallocated) {
     using tt::constants::TILE_HEIGHT;
     using tt::constants::TILE_WIDTH;
@@ -196,7 +214,8 @@ MatmulReduceScatterPrefillParams resolve_params(
     const uint32_t Mt = M / TILE_HEIGHT;
     const uint32_t Kt = K / TILE_WIDTH;
     const uint32_t Nt = N / TILE_WIDTH;
-    const CoreCoord grid = mesh->compute_with_storage_grid_size();
+    const CoreRange box = worker_box(mesh, subdevice_id);
+    const CoreCoord grid = box.grid_size();
     const uint64_t l1_bank = mesh->allocator()->get_bank_size(tt::tt_metal::BufferType::L1);
     const uint64_t headroom = l1_headroom.value_or(detail::kL1Headroom);
     TT_FATAL(
@@ -248,6 +267,7 @@ MatmulReduceScatterPrefillParams resolve_params(
         .output_memory_config = out_mem,
         .split_width = split_width,
         .split_memory_config = split_mem,
+        .grid_start = box.start_coord,
         .plan_inputs = plan_inputs,
     };
 }
@@ -267,7 +287,8 @@ Tensor experimental::matmul_reduce_scatter_prefill(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output_tensor,
     const std::optional<uint32_t>& l1_headroom,
-    bool use_column_major_ccl) {
+    bool use_column_major_ccl,
+    const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id) {
     using namespace ttnn::operations::experimental::ccl::matmul_reduce_scatter_prefill;
     const MatmulReduceScatterPrefillParams params = resolve_params(
         input_tensor,
@@ -282,6 +303,7 @@ Tensor experimental::matmul_reduce_scatter_prefill(
         use_column_major_ccl,
         /*split_width=*/0,
         /*split_memory_config=*/std::nullopt,
+        subdevice_id,
         output_tensor.has_value());
     record_last_plan(params);
     return ttnn::prim::matmul_reduce_scatter_prefill(input_tensor, weight, output_tensor, params).front();
@@ -299,7 +321,8 @@ std::vector<Tensor> experimental::matmul_reduce_scatter_prefill_split(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<MemoryConfig>& split_memory_config,
     const std::optional<uint32_t>& l1_headroom,
-    bool use_column_major_ccl) {
+    bool use_column_major_ccl,
+    const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id) {
     using namespace ttnn::operations::experimental::ccl::matmul_reduce_scatter_prefill;
     TT_FATAL(split_width > 0, "matmul_reduce_scatter_prefill_split: split_width must be positive");
     const MatmulReduceScatterPrefillParams params = resolve_params(
@@ -315,6 +338,7 @@ std::vector<Tensor> experimental::matmul_reduce_scatter_prefill_split(
         use_column_major_ccl,
         split_width,
         split_memory_config,
+        subdevice_id,
         /*output_preallocated=*/false);
     record_last_plan(params);
     return ttnn::prim::matmul_reduce_scatter_prefill(input_tensor, weight, std::nullopt, params);

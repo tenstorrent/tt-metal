@@ -3,10 +3,37 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "moe_grouped_topk_device_operation.hpp"
+#include <limits>
+
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::operations::experimental::deepseek_prefill::moe_grouped_topk {
+
+namespace {
+
+void validate_labels_row(
+    const MoeGroupedTopkDeviceOperation::operation_attributes_t& attributes,
+    const MoeGroupedTopkDeviceOperation::tensor_args_t& tensor_args) {
+    if (!tensor_args.expert_labels.has_value()) {
+        return;
+    }
+    const auto& labels = *tensor_args.expert_labels;
+    const auto rows = static_cast<uint32_t>(labels.logical_volume() / labels.logical_shape()[-1]);
+    TT_FATAL(
+        attributes.labels_row + attributes.label_slices <= rows,
+        "labels_row {} + label_slices {} is outside the {} label rows",
+        attributes.labels_row,
+        attributes.label_slices,
+        rows);
+}
+
+}  // namespace
+
+void MoeGroupedTopkDeviceOperation::validate_on_program_cache_hit(
+    const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
+    validate_labels_row(attributes, tensor_args);
+}
 
 void MoeGroupedTopkDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
@@ -77,6 +104,28 @@ void MoeGroupedTopkDeviceOperation::validate_on_program_cache_miss(
 
     const uint32_t experts = scores.logical_shape()[-1];
 
+    TT_FATAL(
+        attributes.sentinel <= std::numeric_limits<uint16_t>::max(),
+        "sentinel {} does not fit the UINT16 indices",
+        attributes.sentinel);
+    TT_FATAL(attributes.label_slices >= 1, "label_slices must be at least 1, got {}", attributes.label_slices);
+
+    // Optional label table, label_slices rows per layer.
+    if (tensor_args.expert_labels.has_value()) {
+        const auto& labels = *tensor_args.expert_labels;
+        TT_FATAL(labels.storage_type() == ttnn::StorageType::DEVICE, "expert_labels tensor must be on device");
+        TT_FATAL(labels.is_allocated(), "expert_labels tensor must be allocated");
+        TT_FATAL(labels.dtype() == tt::tt_metal::DataType::UINT32, "expert_labels tensor must be UINT32");
+        TT_FATAL(labels.layout() == tt::tt_metal::Layout::ROW_MAJOR, "expert_labels tensor must be ROW_MAJOR layout");
+        TT_FATAL(!labels.memory_config().is_sharded(), "expert_labels tensor must be interleaved");
+        TT_FATAL(
+            labels.logical_shape()[-1] == experts,
+            "expert_labels rows must hold one label per expert ({}), got {}",
+            experts,
+            labels.logical_shape()[-1]);
+        validate_labels_row(attributes, tensor_args);
+    }
+
     if (attributes.n_groups == 1) {
         // Single expert group: grouped routing collapses to a plain top-k over all experts.
         // topk_groups / summed_experts_per_group are unused by the kernel on this path. The expert
@@ -135,6 +184,21 @@ MoeGroupedTopkDeviceOperation::spec_return_value_t MoeGroupedTopkDeviceOperation
                 attributes.output_mem_config))};
 }
 
+std::vector<tt::tt_metal::DynamicRuntimeArg> MoeGroupedTopkDeviceOperation::get_dynamic_runtime_args(
+    const operation_attributes_t& attributes,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& /*tensor_return_value*/,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_coordinate*/) {
+    if (!tensor_args.expert_labels.has_value()) {
+        return {};
+    }
+    return {
+        {.kernel_idx = ProgramFactory::kWriterKernel,
+         .arg_idx = ProgramFactory::kLabelsRowArg,
+         .value = attributes.labels_row,
+         .is_common = true}};
+}
+
 MoeGroupedTopkDeviceOperation::tensor_return_value_t MoeGroupedTopkDeviceOperation::create_output_tensors(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
     auto specs = compute_output_specs(attributes, tensor_args);
@@ -162,7 +226,11 @@ moe_grouped_topk(
     const std::optional<tt::tt_metal::MemoryConfig>& output_mem_config,
     const std::optional<Tensor>& padding_config,
     const std::optional<Tensor>& biased_scores,
-    tt::tt_metal::Layout weights_layout) {
+    tt::tt_metal::Layout weights_layout,
+    const std::optional<Tensor>& expert_labels,
+    uint32_t labels_row,
+    uint32_t label_slices,
+    const std::optional<uint32_t>& sentinel) {
     using OperationType =
         ttnn::operations::experimental::deepseek_prefill::moe_grouped_topk::MoeGroupedTopkDeviceOperation;
 
@@ -176,8 +244,11 @@ moe_grouped_topk(
         stable_sort,
         score_func,
         output_mem_config.value_or(scores.memory_config()),
-        weights_layout};
-    auto tensor_args = OperationType::tensor_args_t{scores, bias, padding_config, biased_scores};
+        weights_layout,
+        label_slices,
+        sentinel.value_or(scores.logical_shape()[-1]),
+        labels_row};
+    auto tensor_args = OperationType::tensor_args_t{scores, bias, padding_config, biased_scores, expert_labels};
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }

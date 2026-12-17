@@ -21,7 +21,7 @@ namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cac
 // Cache slot is addressed with users-outer, layers-inner linearization — the op composes
 // `batch_idx = slot_idx * num_layers + layer_idx`. `slot_idx` and `kv_actual_global` (tokens,
 // tile-aligned) stay out of the program hash either way, so successive users/chunks reuse one cached
-// program (per layer).
+// program (per layer). Destination rows wrap modulo the slot length, so a slot can be a circular cache.
 //
 // Supports TILE and ROW_MAJOR layouts (the op is a pure page copy; the per-chip offset math is
 // expressed in 32-row-aligned page units, identical for both). `cache` and `input` must share

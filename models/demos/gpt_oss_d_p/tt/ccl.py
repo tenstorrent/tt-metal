@@ -4,9 +4,10 @@
 """GPT-OSS CCL manager. Mirrors ``minimax_m3/tt/ccl.py``.
 
 Owns the CCL sub-device, the reduce-scatter / all-gather ping-pong semaphores, the barrier
-semaphores, the four ring-attention semaphores, and the reusable ring-gather scratch buffers. The
-attention + MoE modules take a ``CCLManager`` and pull semaphores / buffers from it per call, so all
-persistent CCL state is allocated ONCE here (not per layer / per chunk).
+semaphores, the four ring-attention semaphores, the reusable ring-gather scratch buffers and the
+fused distributed RMSNorm's semaphore / stats buffer pairs. The attention + MoE modules take a
+``CCLManager`` and pull semaphores / buffers from it per call, so all persistent CCL state is
+allocated ONCE here (not per layer / per chunk).
 """
 
 import torch
@@ -27,6 +28,9 @@ class CCLManager:
         # Persistent ring-gather scratch buffers for ring SDPA, allocated once and reused across
         # every layer/chunk (key -> tensor). See get_ring_gather_buffer.
         self._ring_gather_buffers = {}
+
+        # Fused RMSNorm (semaphores, stats) pairs per input geometry.
+        self._fused_rmsnorm_resources = {}
 
         # Setup semaphores
         self._init_subdevice()
@@ -124,6 +128,36 @@ class CCLManager:
                 mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=(rows, cols), dims=[None, 1]),
             )
         return self._ring_gather_buffers[cache_key]
+
+    def get_fused_rmsnorm_resources(self, x, cluster_axis):
+        """The two (semaphores, stats buffer) pairs of ``dit_fused_distributed_rmsnorm`` for ``x``'s geometry.
+
+        Created on first use, so a traced caller preallocates them first (``preallocate_fused_rmsnorm_resources``).
+        Mirrors deepseek_v3_d_p TT_CCL's fused RMSNorm entry; the caller picks the pair."""
+        key = (tuple(x.shape), tuple(x.padded_shape), x.dtype, cluster_axis)
+        pairs = self._fused_rmsnorm_resources.get(key)
+        if pairs is None:
+            pairs = [
+                (
+                    [ttnn.create_global_semaphore(self.mesh_device, self.ccl_cores, 0)],
+                    ttnn.experimental.dit_fused_distributed_rmsnorm_create_stats_buffer(
+                        x, cluster_axis, self.mesh_device, num_links=self.num_links
+                    ),
+                )
+                for _ in range(2)
+            ]
+            # Every chip zeroes its semaphores before any peer increments them.
+            ttnn.synchronize_device(self.mesh_device)
+            self._fused_rmsnorm_resources[key] = pairs
+        return pairs
+
+    def preallocate_fused_rmsnorm_resources(self, shape, dtype, cluster_axis):
+        """Create the fused RMSNorm pairs for a DRAM TILE input of ``shape`` before any forward or trace capture."""
+        x = ttnn.empty(
+            shape, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=self.mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        self.get_fused_rmsnorm_resources(x, cluster_axis)
+        ttnn.deallocate(x)
 
     def reset_global_semaphores(self):
         """Reset the reduce-scatter / all-gather ping-pong semaphores to 0.

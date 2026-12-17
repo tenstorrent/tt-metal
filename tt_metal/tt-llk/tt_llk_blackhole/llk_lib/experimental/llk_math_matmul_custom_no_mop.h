@@ -611,7 +611,7 @@ inline void _llk_math_matmul_no_mop_(
                     // Replay num_fidelity_phases times
                     for (std::uint32_t phase = 0; phase < num_fidelity_phases; phase++)
                     {
-                        TTI_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len, 0, 0);
+                        TT_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len, 0, 0);
                     }
                     // Final clear after all fidelity phases
                     if (reuse_a)
@@ -626,7 +626,7 @@ inline void _llk_math_matmul_no_mop_(
                 else
                 {
                     // Just replay once
-                    TTI_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len, 0, 0);
+                    TT_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len, 0, 0);
                 }
             }
 

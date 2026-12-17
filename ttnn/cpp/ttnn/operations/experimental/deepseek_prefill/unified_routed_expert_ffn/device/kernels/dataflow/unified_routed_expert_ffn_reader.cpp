@@ -14,7 +14,8 @@
 //     gx=0 NoC-mcasts the x K-block to its M-row receivers (in0 mcast);
 //     sender at gy=0 NoC-mcasts the gate+up K-block to its N-col
 //     receivers (in1 mcast). Handshakes are per-K-block ready/valid
-//     sems (in0_*_sem, in1_*_sem).
+//     sems (in0_*_sem, in1_*_sem). UNGATED (one projection) moves only
+//     up: no gate read, multicast or cb_in1_gate, same handshakes.
 //   - Phase 4 (down matmul): per K-block kb, exactly one core in the
 //     M-row (gx==kb) is the "activated sender" — it L1-mcasts its
 //     cb_activated tiles to all M-row cores' cb_in0_down_full (with
@@ -152,8 +153,14 @@ void kernel_main() {
     constexpr uint32_t TILE_HEIGHT = get_compile_time_arg_val(28);
     // Byte size of one row-major x element: x is bf16 in the row-major path.
     constexpr uint32_t X_RM_ELEM_BYTES = get_compile_time_arg_val(29);
+#ifdef UNGATED
+    // No gate read here, so this RISC reads `up`.
+    constexpr bool reads_up = true;
+#else
+    constexpr bool reads_up = reader_reads_up != 0;
+#endif
     // UP_SPLIT iff the reader multicasts up but does not read it from DRAM.
-    constexpr bool up_split = (reader_mcasts_up != 0) && (reader_reads_up == 0);
+    constexpr bool up_split = (reader_mcasts_up != 0) && !reads_up;
 
     constexpr uint32_t g_in1_block_num_tiles = per_core_N_gu * in0_block_w_gu;
     // CB block sizes are the compile-time MAX and never vary with the runtime
@@ -175,12 +182,21 @@ void kernel_main() {
     // DOWN_SPLIT: K-rows of each down block this RISC reads on NoC 0; the writer reads
     // [down_split_k, in0_block_w_d) on NoC 1. Equals in0_block_w_d when the split is off.
     constexpr uint32_t down_split_k = get_compile_time_arg_val(30);
-    constexpr bool split_down = down_split_k < in0_block_w_d;
     // IN1_WRITER_MCAST: 1 => the WRITER runs the gate/up multicast on its own NoC 1
     // and this RISC only reads gate from DRAM, so the read overlaps the multicast.
     constexpr bool writer_mcasts_in1 = get_compile_time_arg_val(31) != 0;
+#ifdef UNGATED
+    // Reader reads down blocks whole; writer multicasts.
+    constexpr bool writer_mcasts_down = writer_mcasts_in1 && down_split_k < in0_block_w_d;
+#else
+    constexpr bool writer_mcasts_down = false;
+#endif
+    constexpr bool split_down = !writer_mcasts_down && down_split_k < in0_block_w_d;
+    constexpr uint32_t reader_down_rows = writer_mcasts_down ? in0_block_w_d : down_split_k;
     constexpr uint32_t min_active_tokens = get_compile_time_arg_val(32);
     constexpr uint32_t max_active_tokens = get_compile_time_arg_val(33);
+    // Rows the expert regions may span.
+    constexpr uint32_t buffer_rows = get_named_compile_time_arg_val("buffer_rows");
     // Tile columns per DRAM ND shard of the weight tensors, 0 when they are DRAM-interleaved.
     // A core's per_core_N-wide slice of one K-row is exactly one shard, so it reads as a single
     // NoC transaction instead of per_core_N of them; see weight_runs.hpp. gate and up share one
@@ -209,10 +225,14 @@ void kernel_main() {
     // gate/up/down accessor LAYOUT descriptors (compile-time). All experts share
     // one layout; the per-expert accessor is built inside the expert loop from
     // the descriptor + that expert's base address (runtime args).
+#ifdef UNGATED
+    constexpr uint32_t up_accessor_offset = x_args.next_compile_time_args_offset();
+#else
     constexpr uint32_t gate_accessor_offset = x_args.next_compile_time_args_offset();
     constexpr auto gate_args = TensorAccessorArgs<gate_accessor_offset>();
 
     constexpr uint32_t up_accessor_offset = gate_args.next_compile_time_args_offset();
+#endif
     constexpr auto up_args = TensorAccessorArgs<up_accessor_offset>();
 
     constexpr uint32_t down_accessor_offset = up_args.next_compile_time_args_offset();
@@ -235,8 +255,14 @@ void kernel_main() {
 
     // Per-expert weight base addresses follow start_addr in three contiguous
     // common-runtime-arg blocks of experts_per_chip each: gate[0..N), up[0..N),
-    // down[0..N). gate_addr(e) = arg[COMMON_WEIGHTS + e], etc.
+    // down[0..N). gate_addr(e) = arg[COMMON_WEIGHTS + e], etc. UNGATED has no gate block.
     constexpr uint32_t COMMON_WEIGHTS = 4;
+#ifdef UNGATED
+    constexpr uint32_t COMMON_UP = COMMON_WEIGHTS;
+#else
+    constexpr uint32_t COMMON_UP = COMMON_WEIGHTS + experts_per_chip;
+#endif
+    constexpr uint32_t COMMON_DOWN = COMMON_UP + experts_per_chip;
 
 #ifdef FUSE_BIAS
     // gpt-oss expert biases. CT bias CB ids + accessor descriptors follow the
@@ -244,7 +270,7 @@ void kernel_main() {
     // three further runtime-arg blocks (gate_bias[0..N), up_bias, down_bias)
     // starting at COMMON_BIAS. Read per expert in the loop, added by the compute
     // kernel (gate/up before the activation, down after the down matmul).
-    constexpr uint32_t COMMON_BIAS = COMMON_WEIGHTS + 3 * experts_per_chip;
+    constexpr uint32_t COMMON_BIAS = COMMON_DOWN + experts_per_chip;
     constexpr uint32_t bias_cb_offset = start_args.next_compile_time_args_offset();
     constexpr uint32_t cb_gate_bias = get_compile_time_arg_val(bias_cb_offset + 0);
     constexpr uint32_t cb_up_bias = get_compile_time_arg_val(bias_cb_offset + 1);
@@ -262,7 +288,7 @@ void kernel_main() {
     constexpr uint32_t COMMON_ROW_IDX = COMMON_BIAS + 3 * experts_per_chip;
 #else
     constexpr uint32_t idx_rows_accessor_offset = start_args.next_compile_time_args_offset();
-    constexpr uint32_t COMMON_ROW_IDX = COMMON_WEIGHTS + 3 * experts_per_chip;
+    constexpr uint32_t COMMON_ROW_IDX = COMMON_DOWN + experts_per_chip;
 #endif
     // x_row_index (x_indexed): one ROW_MAJOR page of UINT32 x-row ids, read in per-chunk slices.
     uint32_t row_idx_l1 = 0;
@@ -282,7 +308,9 @@ void kernel_main() {
     // D2.0 CircularBuffer wrappers for method-form access. Compile-time CB
     // indices are unchanged.
     CircularBuffer cb_in0_x_obj(cb_in0_x);
+#ifndef UNGATED
     CircularBuffer cb_in1_gate_obj(cb_in1_gate);
+#endif
     CircularBuffer cb_in1_up_obj(cb_in1_up);
     CircularBuffer cb_in1_down_obj(cb_in1_down);
     CircularBuffer cb_in0_down_full_obj(cb_in0_down_full);
@@ -418,7 +446,9 @@ void kernel_main() {
     const volatile tt_l1_ptr uint32_t* start_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(start_l1);
 
     const uint32_t x_tile_bytes = get_tile_size(cb_in0_x);
+#ifndef UNGATED
     const uint32_t gate_tile_bytes = get_tile_size(cb_in1_gate);
+#endif
     const uint32_t up_tile_bytes = get_tile_size(cb_in1_up);
     const uint32_t down_tile_bytes = get_tile_size(cb_in1_down);
 
@@ -441,6 +471,17 @@ void kernel_main() {
     Semaphore<> mcast_done_sem(get_arg_val<uint32_t>(MCAST_SEM_RT + 1));
     uint32_t mc_seq = 0;
 
+    // Split-K: sems, then the N-column NoC table.
+    constexpr bool split_k = get_named_compile_time_arg_val("split_k") != 0;
+    constexpr uint32_t SK_RT = M_ROW_NOC_RT_OFFSET + 2 * GRID_X_NOC;
+    constexpr uint32_t SK_PEERS_RT = SK_RT + 2;
+    constexpr uint32_t sk_land_tiles = per_core_M_max * per_core_N_d;
+    CircularBuffer cb_partials_up_obj(get_named_compile_time_arg_val("cb_partials_up"));
+    CircularBuffer cb_sk_land_obj(get_named_compile_time_arg_val("cb_sk_land"));
+    CircularBuffer cb_sk_token_obj(get_named_compile_time_arg_val("cb_sk_token"));
+    uint32_t sk_invites = 0;
+    uint32_t sk_landed = 0;
+
     // ======================= per-local-expert loop =======================
     // Per expert we resolve its global id (idx_table[e]), token count
     // (counts[global_id]), region offset (start[global_id]) and per-expert
@@ -448,21 +489,22 @@ void kernel_main() {
     for (uint32_t local_expert_id = 0; local_expert_id < experts_per_chip; ++local_expert_id) {
         // Per-expert weight accessors, built from the shared layout descriptors
         // and this expert's base addresses (runtime-arg arrays after start).
-        const uint32_t gate_addr_e =
-            get_common_arg_val<uint32_t>(COMMON_WEIGHTS + 0 * experts_per_chip + local_expert_id);
-        const uint32_t up_addr_e =
-            get_common_arg_val<uint32_t>(COMMON_WEIGHTS + 1 * experts_per_chip + local_expert_id);
-        const uint32_t down_addr_e =
-            get_common_arg_val<uint32_t>(COMMON_WEIGHTS + 2 * experts_per_chip + local_expert_id);
+#ifndef UNGATED
+        const uint32_t gate_addr_e = get_common_arg_val<uint32_t>(COMMON_WEIGHTS + local_expert_id);
         const auto gate_acc = TensorAccessor(gate_args, gate_addr_e, gate_tile_bytes);
+#endif
+        const uint32_t up_addr_e = get_common_arg_val<uint32_t>(COMMON_UP + local_expert_id);
+        const uint32_t down_addr_e = get_common_arg_val<uint32_t>(COMMON_DOWN + local_expert_id);
         const auto up_acc = TensorAccessor(up_args, up_addr_e, up_tile_bytes);
         const auto down_acc = TensorAccessor(down_args, down_addr_e, down_tile_bytes);
 
         const uint32_t global_expert_id = idx_ptr[local_expert_id];
         // Hybrid dispatch: experts outside this op's band belong to the other routed-expert
         // op and are dropped here exactly like a zero count.
-        const uint32_t count_value =
-            adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens);
+        const uint32_t count_value = adaptive_chunk::clip_to_buffer(
+            adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens),
+            start_ptr[global_expert_id],
+            buffer_rows);
         // counts[] is device-produced and unvalidated: bound it by the capacity
         // this program was built for (num_chunks_max * chunk_M_max tile-rows)
         // BEFORE deriving anything from it. The clamp is arithmetic so it also
@@ -480,6 +522,7 @@ void kernel_main() {
         // per_core_M to the remainder, so per_core_M is per-chunk (see the chunk
         // loop) and adapts to each expert's own load with minimal phantom work.
         const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_max);
+        const bool sk = split_k && adaptive_chunk::split_k(count_tiles, per_core_M_max);
 
         // x-read row offset: this expert's rows begin at start[global_id].
         // Convert the token row to a tile-page offset (row_tile * K_gate_tiles)
@@ -566,6 +609,11 @@ void kernel_main() {
         // are max_chunk; the tail is last, so its start is num_full*max_chunk too).
         const uint32_t per_core_M = adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_max);
         const uint32_t this_core_first_row = chunk * chunk_M_max + my_mt * per_core_M;
+        // Split-K: all rows, this grid row's K-blocks.
+        const uint32_t x_first_row = sk ? 0 : this_core_first_row;
+        const uint32_t x_rows_max = sk ? count_tiles : per_core_M;
+        const uint32_t up_blocks = sk ? num_blocks_gu / adaptive_chunk::kGridY : num_blocks_gu;
+        const uint32_t up_block0 = sk ? my_mt * up_blocks : 0;
 
         // x_indexed: this M-row's x-row ids for the chunk, read once and reused by every gate/up K-block. x_indexed
         // needs a ROW_MAJOR x (tilize_once), whose K-block owner rotates over the M-row's cores, so every core reads
@@ -574,10 +622,10 @@ void kernel_main() {
         // vector's length: a region offset + count past it is a caller bug, and the rows it would cover keep stale
         // ids (checked against x_rows below, and their output tiles fall outside the output).
         if constexpr (x_indexed) {
-            const uint32_t first_entry = x_start_stick + this_core_first_row * TILE_HEIGHT;
-            if (this_core_first_row < count_tiles && first_entry < x_row_index_len) {
-                const uint32_t remaining_tile_rows = count_tiles - this_core_first_row;
-                const uint32_t index_tile_rows = remaining_tile_rows < per_core_M ? remaining_tile_rows : per_core_M;
+            const uint32_t first_entry = x_start_stick + x_first_row * TILE_HEIGHT;
+            if (x_first_row < count_tiles && first_entry < x_row_index_len) {
+                const uint32_t remaining_tile_rows = count_tiles - x_first_row;
+                const uint32_t index_tile_rows = remaining_tile_rows < x_rows_max ? remaining_tile_rows : x_rows_max;
                 const uint32_t wanted_entries = index_tile_rows * TILE_HEIGHT;
                 const uint32_t left_entries = x_row_index_len - first_entry;
                 ASSERT(wanted_entries <= left_entries);
@@ -609,8 +657,8 @@ void kernel_main() {
         // are dropped downstream. A fully padding M-row multicasts no data, only the
         // valid sem, so receivers still advance.
         const uint32_t valid_tile_rows =
-            (this_core_first_row < count_tiles)
-                ? ((count_tiles - this_core_first_row < per_core_M) ? (count_tiles - this_core_first_row) : per_core_M)
+            (x_first_row < count_tiles)
+                ? ((count_tiles - x_first_row < x_rows_max) ? (count_tiles - x_first_row) : x_rows_max)
                 : 0;
         // tilize_once: read gate/up K-block b's bf16 sticks into this core's cb_x_rm for
         // its compute to tilize. Only rows < count_tiles are read, and within the last
@@ -625,11 +673,11 @@ void kernel_main() {
         // than the tilize it saved at small per_core_M.
         auto issue_x_rm_block = [&](uint32_t b) {
             constexpr uint32_t rm_kblock_bytes = in0_block_w_gu * TILE_HEIGHT * X_RM_ELEM_BYTES;
-            const uint32_t col_off_bytes = b * rm_kblock_bytes;
+            const uint32_t col_off_bytes = (up_block0 + b) * rm_kblock_bytes;
             cb_x_rm_obj.reserve_back(g_in0_block_tiles_max);
             uint32_t l1_x = cb_x_rm_obj.get_write_ptr();
             for (uint32_t m = 0; m < valid_tile_rows; ++m) {
-                const uint32_t row_base = (this_core_first_row + m) * TILE_HEIGHT;
+                const uint32_t row_base = (x_first_row + m) * TILE_HEIGHT;
                 const uint32_t real_r =
                     (row_base + TILE_HEIGHT <= count_value) ? TILE_HEIGHT : (count_value - row_base);
                 for (uint32_t r = 0; r < real_r; ++r) {
@@ -662,7 +710,7 @@ void kernel_main() {
         };
         const uint32_t x_period = adaptive_chunk::x_owner_period(GRID_X_NOC, my_mt);
         const auto x_owner_of = [&](uint32_t b) { return adaptive_chunk::x_owner_col(b, GRID_X_NOC, my_mt, x_period); };
-        const auto owns_x = [&](uint32_t b) { return b < num_blocks_gu && x_owner_of(b) == my_nt_gu; };
+        const auto owns_x = [&](uint32_t b) { return b < up_blocks && x_owner_of(b) == my_nt_gu; };
         constexpr uint32_t kAhead = adaptive_chunk::kXTilizeLookahead;
         if constexpr (tilize_once) {
             // Blocks below A have nothing to hide behind: their owners read them to
@@ -677,7 +725,21 @@ void kernel_main() {
             }
         }
 
-        for (uint32_t kb = 0; kb < num_blocks_gu; ++kb) {
+        // N-OOB hidden padding columns (col >= N_gate_tiles_full == down's K_down_tiles)
+        // are left UNWRITTEN: their gate output lands on a down K position the down
+        // matmul never reduces (see the compute's real_k_tiles bound), so the stale L1
+        // is dropped. Mirrors the down-weight K-OOB skip below.
+        const uint32_t gate_col0 = my_nt_gu * per_core_N_gu;
+        const uint32_t gate_col_end =
+            (gate_col0 + per_core_N_gu < N_gate_tiles_full) ? gate_col0 + per_core_N_gu : N_gate_tiles_full;
+        if constexpr (writer_mcasts_in1) {
+            // Writer may still multicast from cb_in1_up.
+            if (sk && is_in1_sender) {
+                mcast_done_sem.wait_min(mc_seq);
+            }
+        }
+
+        for (uint32_t kb = 0; kb < up_blocks; ++kb) {
             // tilize_once ownership of this K-block.
             const uint32_t x_owner_gx = x_owner_of(kb);
             const bool is_x_owner = tilize_once && (my_nt_gu == x_owner_gx);
@@ -687,7 +749,9 @@ void kernel_main() {
                 }
             }
             x_stage_obj.reserve_back(g_in0_block_tiles_max);
+#ifndef UNGATED
             cb_in1_gate_obj.reserve_back(g_in1_block_num_tiles);
+#endif
             if constexpr (reader_mcasts_up) {
                 cb_in1_up_obj.reserve_back(g_in1_block_num_tiles);
             }
@@ -720,7 +784,7 @@ void kernel_main() {
                     in0_ready_sem.up(noc, in0_sender_nx, in0_sender_ny, 1);
                 }
             }
-            if (!is_in1_sender) {
+            if (!sk && !is_in1_sender) {
                 in1_valid_sem.set(0);
                 in1_ready_sem.up(noc, in1_sender_nx, in1_sender_ny, 1);
             }
@@ -776,9 +840,9 @@ void kernel_main() {
                 // row, and the writer drops every row >= count_tiles (its
                 // `row < count_tiles` guard), so it never reaches the output.
                 for (uint32_t m = 0; m < valid_tile_rows; ++m) {
-                    const uint32_t row = this_core_first_row + m;
+                    const uint32_t row = x_first_row + m;
                     for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
-                        const uint32_t col = kb * in0_block_w_gu + k;
+                        const uint32_t col = (up_block0 + kb) * in0_block_w_gu + k;
                         // x_start_tile_idx offsets into this expert's region
                         // of a shared buffer (0 when x is per-expert).
                         const uint32_t tile_idx = x_start_tile_idx + row * K_gate_tiles + col;
@@ -823,7 +887,24 @@ void kernel_main() {
                     noc, in0_mcast_nx_start, in0_mcast_ny_start, in0_mcast_nx_end, in0_mcast_ny_end, in0_num_receivers);
             }
 
-            if (is_in1_sender) {
+            if (sk) {
+                // Own K-slice; rows rotated per grid row.
+                const uint32_t l1_w_up = cb_in1_up_obj.get_write_ptr();
+                for (uint32_t i = 0; i < in0_block_w_gu; ++i) {
+                    const uint32_t k = (i + my_mt) % in0_block_w_gu;
+                    GuRuns::read(
+                        noc_read,
+                        up_acc,
+                        (up_block0 + kb) * in0_block_w_gu + k,
+                        N_gate_tiles_full,
+                        gate_col0,
+                        gate_col_end,
+                        l1_w_up + k * per_core_N_gu * up_tile_bytes,
+                        up_tile_bytes);
+                }
+                noc_read.async_read_barrier();
+                cb_in1_up_obj.push_back(g_in1_block_num_tiles);
+            } else if (is_in1_sender) {
                 if constexpr (writer_mcasts_in1) {
                     // The writer multicasts, so it owns the receivers' ready handshake. This
                     // RISC only needs its own slot back: cb_in1_* is double-buffered, so the
@@ -840,16 +921,10 @@ void kernel_main() {
                     in1_ready_sem.set(0);
                 }
 
+#ifndef UNGATED
                 // DRAM read gate region first.
                 uint32_t l1_w_gate = cb_in1_gate_obj.get_write_ptr();
                 const uint32_t gate_block_start = l1_w_gate;
-                // N-OOB hidden padding columns (col >= N_gate_tiles_full == down's K_down_tiles)
-                // are left UNWRITTEN: their gate output lands on a down K position the down
-                // matmul never reduces (see the compute's real_k_tiles bound), so the stale L1
-                // is dropped. Mirrors the down-weight K-OOB skip below.
-                const uint32_t gate_col0 = my_nt_gu * per_core_N_gu;
-                const uint32_t gate_col_end =
-                    (gate_col0 + per_core_N_gu < N_gate_tiles_full) ? gate_col0 + per_core_N_gu : N_gate_tiles_full;
                 for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
                     GuRuns::read(
                         noc_read,
@@ -862,6 +937,7 @@ void kernel_main() {
                         gate_tile_bytes);
                     l1_w_gate += per_core_N_gu * gate_tile_bytes;
                 }
+#endif
                 // `up` slot. LEGACY: reader reads it on NoC 0. UP_SPLIT: writer
                 // already read it on NoC 1; reader just takes the L1 start and
                 // waits on up_done (below) before mcasting.
@@ -869,7 +945,7 @@ void kernel_main() {
                 if constexpr (reader_mcasts_up) {
                     up_block_start = cb_in1_up_obj.get_write_ptr();
                 }
-                if constexpr (reader_reads_up) {
+                if constexpr (reads_up) {
                     uint32_t l1_w_up = up_block_start;
                     // N-OOB hidden padding columns left unwritten: same rationale as the gate
                     // read above, and `up` shares gate's N split so it shares the bounds.
@@ -903,6 +979,7 @@ void kernel_main() {
                 // locally-read weights go straight to compute via cb_push_back.
                 // IN1_WRITER_MCAST moves this whole multicast to the writer's NoC 1.
                 if (!writer_mcasts_in1 && in1_num_receivers > 0) {
+#ifndef UNGATED
                     const uint32_t gate_block_bytes = g_in1_block_num_tiles * gate_tile_bytes;
                     // The LAST in1 data multicast before the in1_valid sem must
                     // be linked=true so the (posted) valid-sem multicast travels
@@ -928,6 +1005,7 @@ void kernel_main() {
                          .noc_x_end = in1_mcast_nx_end,
                          .noc_y_end = in1_mcast_ny_end},
                         /*linked=*/true);
+#endif
 
                     if constexpr (reader_mcasts_up) {
                         const uint32_t up_block_bytes = g_in1_block_num_tiles * up_tile_bytes;
@@ -944,7 +1022,9 @@ void kernel_main() {
                             /*linked=*/true);
                     }
                 }
+#ifndef UNGATED
                 cb_in1_gate_obj.push_back(g_in1_block_num_tiles);
+#endif
                 if constexpr (reader_mcasts_up) {
                     cb_in1_up_obj.push_back(g_in1_block_num_tiles);
                 }
@@ -966,9 +1046,11 @@ void kernel_main() {
                 in0_valid_sem.wait(IN0_VALID);
                 x_stage_obj.push_back(g_in0_block_tiles_max);
             }
-            if (!is_in1_sender) {
+            if (!sk && !is_in1_sender) {
                 in1_valid_sem.wait(IN1_VALID);
+#ifndef UNGATED
                 cb_in1_gate_obj.push_back(g_in1_block_num_tiles);
+#endif
                 if constexpr (reader_mcasts_up) {
                     cb_in1_up_obj.push_back(g_in1_block_num_tiles);
                 }
@@ -980,16 +1062,122 @@ void kernel_main() {
             }
         }
 
+        // Row m's fp32 partials go to row m.
+        if (sk) {
+            Semaphore<> sk_invite_sem(get_arg_val<uint32_t>(SK_RT));
+            Semaphore<> sk_landed_sem(get_arg_val<uint32_t>(SK_RT + 1));
+            const uint32_t slice_bytes = per_core_N_gu * cb_partials_up_obj.get_tile_size();
+            // Partials final, previous down phase done.
+            cb_sk_token_obj.wait_front(1);
+            cb_sk_token_obj.pop_front(1);
+            const bool sk_worker = my_mt < count_tiles;
+            if (sk_worker) {
+                cb_sk_land_obj.reserve_back(sk_land_tiles);
+                for (uint32_t r = 0; r < adaptive_chunk::kGridY; ++r) {
+                    sk_invite_sem.up(
+                        noc,
+                        get_arg_val<uint32_t>(SK_PEERS_RT + 2 * r + 0),
+                        get_arg_val<uint32_t>(SK_PEERS_RT + 2 * r + 1),
+                        1);
+                }
+            }
+            sk_invites += count_tiles;
+            sk_invite_sem.wait_min(sk_invites);
+            const uint32_t dst = cb_sk_land_obj.get_write_ptr() + my_mt * slice_bytes;
+            for (uint32_t m = 0; m < count_tiles; ++m) {
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(cb_partials_up_obj.get_write_ptr() + m * slice_bytes),
+                    UnicastEndpoint{},
+                    slice_bytes,
+                    {},
+                    {.noc_x = get_arg_val<uint32_t>(SK_PEERS_RT + 2 * m + 0),
+                     .noc_y = get_arg_val<uint32_t>(SK_PEERS_RT + 2 * m + 1),
+                     .addr = dst});
+            }
+            // Slices land before their arrival counts.
+            noc.async_write_barrier();
+            for (uint32_t m = 0; m < count_tiles; ++m) {
+                sk_landed_sem.up(
+                    noc,
+                    get_arg_val<uint32_t>(SK_PEERS_RT + 2 * m + 0),
+                    get_arg_val<uint32_t>(SK_PEERS_RT + 2 * m + 1),
+                    1);
+            }
+            if (sk_worker) {
+                sk_landed += adaptive_chunk::kGridY;
+                sk_landed_sem.wait_min(sk_landed);
+                cb_sk_land_obj.push_back(sk_land_tiles);
+            }
+        }
+
         // IN1_WRITER_MCAST: drain the decoupled weight-multicast pipeline before phase 4.
         // in1_ready_sem is SHARED by phase 3 (gate/up mcast) and phase 4 (down mcast):
         // receivers up() it in both. Once the phase-3 multicast runs on the writer it can
         // lag into the window where receivers are already acking for phase 4, and the writer
         // then consumes acks meant for the down multicast -- after which the reader's
         // phase-4 mcast waits forever for acks that were eaten.
-        if constexpr (writer_mcasts_in1) {
+        if constexpr (writer_mcasts_in1 && !writer_mcasts_down) {
             if (is_in1_sender) {
                 mcast_done_sem.wait_min(mc_seq);
             }
+        }
+
+        // Split-K phase 4: core (kb, m) sends row m.
+        if (sk) {
+            const uint32_t grid_nx_start = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 1);
+            const uint32_t grid_ny_start = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 2);
+            const uint32_t grid_nx_end = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 3);
+            const uint32_t grid_ny_end = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 4);
+            const uint32_t grid_peers = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 6);
+            const uint32_t act_row_bytes = in0_block_w_d * cb_in0_down_full_obj.get_tile_size();
+            for (uint32_t kb = 0; kb < num_blocks_d; ++kb) {
+                const bool is_act_sender = my_nt_d == kb && my_mt < count_tiles;
+                cb_in0_down_full_obj.reserve_back(d_in0_block_num_tiles);
+                act_valid_sem.set(0);
+                // Core (kb, m): column kb's x, row m's y.
+                for (uint32_t m = 0; m < count_tiles; ++m) {
+                    if (my_nt_d != kb || my_mt != m) {
+                        act_ready_sem.up(
+                            noc,
+                            get_arg_val<uint32_t>(M_ROW_NOC_RT_OFFSET + 2 * kb + 0),
+                            get_arg_val<uint32_t>(SK_PEERS_RT + 2 * m + 1),
+                            1);
+                    }
+                }
+                if (my_nt_d == kb) {
+                    cb_activated_obj.wait_front(act_tiles_max);
+                    if (is_act_sender) {
+                        act_ready_sem.wait(grid_peers);
+                        act_ready_sem.set(0);
+                        noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
+                            CoreLocalMem<uint32_t>(cb_activated_obj.get_read_ptr()),
+                            cb_in0_down_full_obj,
+                            act_row_bytes,
+                            grid_peers + 1,
+                            {.offset_bytes = 0},
+                            {.noc_x_start = grid_nx_start,
+                             .noc_y_start = grid_ny_start,
+                             .noc_x_end = grid_nx_end,
+                             .noc_y_end = grid_ny_end,
+                             .offset_bytes = my_mt * act_row_bytes});
+                        // Count valid: data lands first, loopback too.
+                        noc.async_write_barrier();
+                        act_valid_sem.inc_multicast(
+                            noc, grid_nx_start, grid_ny_start, grid_nx_end, grid_ny_end, 1, grid_peers);
+                    }
+                    cb_activated_obj.pop_front(act_tiles_max);
+                }
+                // A cb_in1_down slot holds kGridY K-blocks.
+                if (kb % adaptive_chunk::kGridY == 0) {
+                    ++down_seq;
+                    cb_in1_down_obj.reserve_back(d_in1_block_num_tiles);
+                    down_done_sem.wait_min(down_seq);
+                    cb_in1_down_obj.push_back(d_in1_block_num_tiles);
+                }
+                act_valid_sem.wait_min(is_act_sender ? count_tiles - 1 : count_tiles);
+                cb_in0_down_full_obj.push_back(d_in0_block_num_tiles);
+            }
+            continue;
         }
 
         // -------- PHASE 4 — down matmul feed via L1 mcast of activated + down weight mcast --
@@ -1025,6 +1213,15 @@ void kernel_main() {
                     down_go_sem.set(down_seq);
                 }
             }
+            // Slot reuse: writer has multicast block s-2.
+            if constexpr (writer_mcasts_down) {
+                if (is_in1_sender) {
+                    ++down_seq;
+                    if (down_seq > 2) {
+                        down_done_sem.wait_min(down_seq - 2);
+                    }
+                }
+            }
 
             // Step 1: receivers ack BOTH senders (in1_down and act) at the
             // top of the K-block iter. The in1_down ack lets the in1_down
@@ -1048,8 +1245,10 @@ void kernel_main() {
             // below on NoC 1.
             uint32_t in1_block_start = 0;
             if (is_in1_sender) {
-                in1_ready_sem.wait(in1_num_receivers);
-                in1_ready_sem.set(0);
+                if constexpr (!writer_mcasts_down) {
+                    in1_ready_sem.wait(in1_num_receivers);
+                    in1_ready_sem.set(0);
+                }
                 uint32_t l1_w = cb_in1_down_obj.get_write_ptr();
                 in1_block_start = l1_w;
                 // DOWN_SPLIT: only the rows this RISC keeps; the writer reads the rest on
@@ -1064,7 +1263,7 @@ void kernel_main() {
                 const uint32_t down_col0 = my_nt_d * per_core_N_d;
                 const uint32_t down_col_end =
                     (down_col0 + per_core_N_d < N_down_tiles_full) ? down_col0 + per_core_N_d : N_down_tiles_full;
-                for (uint32_t k = 0; k < down_split_k; ++k) {
+                for (uint32_t k = 0; k < reader_down_rows; ++k) {
                     const uint32_t row = kb * in0_block_w_d + k;
                     if (row < K_down_tiles) {
                         DRuns::read(
@@ -1088,9 +1287,12 @@ void kernel_main() {
                 if constexpr (split_down) {
                     down_done_sem.wait_min(down_seq);
                 }
+                if constexpr (writer_mcasts_down) {
+                    down_go_sem.set(down_seq);
+                }
                 // GRID_Y == 1: no column receivers — skip mcast/valid-sem; this
                 // core consumes the locally-read down weight directly.
-                if (in1_num_receivers > 0) {
+                if (!writer_mcasts_down && in1_num_receivers > 0) {
                     const uint32_t block_bytes = d_in1_block_num_tiles * down_tile_bytes;
                     // linked=true so the in1_valid-sem multicast is ordered behind
                     // the weight data on the same reserved path (see the activated

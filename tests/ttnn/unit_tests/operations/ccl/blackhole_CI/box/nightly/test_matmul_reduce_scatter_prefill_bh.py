@@ -116,6 +116,8 @@ def run_case(
     memory_config=None,
     split_width=None,
     split_memory_config=None,
+    use_column_major_ccl=False,
+    subdevice_id=None,
 ):
     mesh_shape = tuple(mesh_device.shape)
     a = random_stacked(mesh_shape, a_shape, seed=0)
@@ -131,6 +133,8 @@ def run_case(
         compute_kernel_config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi2),
         l1_headroom=l1_headroom,
         memory_config=memory_config,
+        use_column_major_ccl=use_column_major_ccl,
+        subdevice_id=subdevice_id,
     )
     preallocated = None
     if output_tensor:
@@ -364,6 +368,37 @@ def test_line(mesh_device, scatter_dim, num_links):
         topology=ttnn.Topology.Linear,
         num_links=num_links,
     )
+
+
+@skip_for_wormhole_b0()
+@pytest.mark.parametrize("device_params", [line_device_params()], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("use_column_major_ccl", [False, True], ids=["row_strip", "col_strip"])
+def test_sub_device(mesh_device, use_column_major_ccl):
+    """On a sub-device of every row but the first, as Ergo's shared expert runs beside MoE dispatch."""
+    grid = mesh_device.compute_with_storage_grid_size()
+    first_row, other_rows = (
+        ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, y0), ttnn.CoreCoord(grid.x - 1, y1))})
+        for y0, y1 in ((0, 0), (1, grid.y - 1))
+    )
+    manager = mesh_device.create_sub_device_manager([ttnn.SubDevice([first_row]), ttnn.SubDevice([other_rows])], 0)
+    mesh_device.load_sub_device_manager(manager)
+    try:
+        run_case(
+            mesh_device,
+            (1, 1, 1280, 1024),
+            (1024, 8192),
+            cluster_axis=1,
+            scatter_dim=-1,
+            topology=ttnn.Topology.Linear,
+            weight_dtype=ttnn.bfloat16,
+            use_column_major_ccl=use_column_major_ccl,
+            subdevice_id=ttnn.SubDeviceId(1),
+        )
+        assert last_plan()["grid_start"] == (0, 1)
+    finally:
+        mesh_device.clear_loaded_sub_device_manager()
+        mesh_device.remove_sub_device_manager(manager)
 
 
 @skip_for_wormhole_b0()

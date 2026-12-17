@@ -69,8 +69,10 @@ def dense_sp_attention(
 
     tt_q              [1, n_q_local, chunk_global, head_dim]  block-cyclic over the chunk, SP×TP sharded
     cache_k, cache_v  the block-cyclic SP KV caches (GptOssKVCache.k/.v), bf8
-    kv_actual         valid prefix length already in the cache before this chunk (drives on-device rotation)
-    logical_n         total valid prefix length (q attends causally over [0:logical_n])
+    kv_actual         valid prefix length already in the cache before this chunk (drives on-device rotation);
+                      a 1-element uint32 device tensor, with ``slot_idx`` one too, is the trace-safe form
+    logical_n         total valid prefix length (q attends causally over [0:logical_n]); the cache capacity in
+                      the trace-safe form, where the kernels derive the extent from kv_actual
     attention_sink    per-query-head sink (weights.sinks, bf16); sliding_window_size None on full layers
     circular_kv_cache the sliding cache is a circular buffer of whole chunk slabs; the ring read
                       wraps its local slab addressing (chunk group g in slab g mod n_slabs, slab count
@@ -85,6 +87,19 @@ def dense_sp_attention(
     )
     # Ring gather-buffer seq: full cache for full-attn layers; two bounded halos for sliding layers.
     _bufseq = _gather_seq_len(sliding_window_size, program_config.k_chunk_size, cache_global)
+    if isinstance(kv_actual, ttnn.Tensor):
+        # Device scalars: the op folds slot * num_layers + layer.
+        cache_slot = dict(
+            slot_id=slot_idx,
+            kv_actual_isl_tensor=kv_actual,
+            kv_cache_num_layers=num_layers,
+            kv_cache_layer_idx=layer_idx,
+        )
+    else:
+        # Fold the layer into the cache batch index, matching update_padded_kv_cache's write
+        # (batch_idx = slot*num_layers + layer). Passing slot alone makes every layer read layer 0's
+        # cache (L0 correct by coincidence, L1+ read stale -> attn corruption).
+        cache_slot = dict(kv_cache_batch_idx=slot_idx * num_layers + layer_idx, kv_actual_isl=kv_actual)
     # Full-attn layers pass sliding_window_size=None -> non-sliding full-causal ring path (sinks now
     # allowed after the device-op assert relax). Sliding layers pass 128. Buffer handles None (full).
     out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
@@ -119,11 +134,7 @@ def dense_sp_attention(
         is_causal=True,
         scale=scale,
         is_balanced=False,
-        # Fold the layer into the cache batch index, matching update_padded_kv_cache's write
-        # (batch_idx = slot*num_layers + layer). Passing slot alone makes every layer read layer 0's
-        # cache (L0 correct by coincidence, L1+ read stale -> attn corruption).
-        kv_cache_batch_idx=slot_idx * num_layers + layer_idx,
-        kv_actual_isl=kv_actual,
+        **cache_slot,
         # GPT-OSS additions (Pavle's sinks+sliding branch):
         attention_sink=attention_sink,
         sliding_window_size=sliding_window_size,

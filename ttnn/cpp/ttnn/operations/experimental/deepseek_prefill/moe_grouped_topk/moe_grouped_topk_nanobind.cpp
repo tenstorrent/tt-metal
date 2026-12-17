@@ -57,6 +57,15 @@ void bind_moe_grouped_topk(nb::module_& mod) {
                 weights_layout (ttnn.Layout, optional): Layout of the BFLOAT16 weights. Defaults to TILE.
                     ROW_MAJOR supports interleaved L1/DRAM output and at most 32 activated experts.
                     Indices remain TILE in either case.
+                expert_labels (ttnn.Tensor, optional): Interleaved ROW_MAJOR UINT32 label table [rows, E]. When
+                    given, expert id e selected for token row t (row within the sequence) is output as
+                    ``expert_labels[labels_row + t % label_slices, e]``; selection, the score gather and the
+                    weights use the ids, and padded rows still get the sentinel. Defaults to None (ids are output).
+                labels_row (int, optional): First row of ``expert_labels`` to apply. A runtime argument: every row
+                    runs the same cached program. Defaults to 0.
+                label_slices (int, optional): Rows of ``expert_labels`` applied from ``labels_row``, dealt over
+                    token rows. Defaults to 1.
+                sentinel (int, optional): Index written to padded token rows. Defaults to None (E).
 
             Returns:
                 Tuple[ttnn.Tensor, ttnn.Tensor]: A tuple containing the scaled expert scores (dtype BFLOAT16) and selected expert indices (dtype UINT16). The shape of the scores tensor should be [N, B, S, 8]. The shape of the indices tensor should be [N, B, S, 8]. N, B and S can be any value. 8 is the number of experts in the final selected groups.
@@ -76,7 +85,11 @@ void bind_moe_grouped_topk(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("padding_config") = nb::none(),
         nb::arg("biased_scores") = nb::none(),
-        nb::arg("weights_layout") = tt::tt_metal::Layout::TILE);
+        nb::arg("weights_layout") = tt::tt_metal::Layout::TILE,
+        nb::arg("expert_labels") = nb::none(),
+        nb::arg("labels_row") = 0,
+        nb::arg("label_slices") = 1,
+        nb::arg("sentinel") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::moe_grouped_topk::detail
