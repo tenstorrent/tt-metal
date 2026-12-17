@@ -184,6 +184,21 @@ def _schedule1_media(mesh_device):
     return [(0, C - 96, 256, 0), (1, 64, 200, 1)]
 
 
+def _schedule1_video(mesh_device):
+    """A video for `_schedule1`, as (user, start, tokens, seed): user 0's two chunks filled with segments, each its
+    timestamp's text tokens then its pads, SINGLE_CHUNK_MEDIA_MAX_REFS of them a chunk at 2560 positions a chunk
+    (MoonViT's 64-position segment: 7 text tokens, 57 pads). User 1 stays text-only, so its forwards follow a forward
+    that staged a full set of refs."""
+    C = stage_layout(mesh_device).chunk
+    period = max(5, -(-C // SINGLE_CHUNK_MEDIA_MAX_REFS))
+    text = max(2, 7 * period // 64)
+    blocks = [(0, lo + text, period - text, 100 + i) for i, lo in enumerate(range(0, 2 * C - period + 1, period))]
+    per_chunk = max(sum(lo < k * C + C and lo + n > k * C for _, lo, n, _ in blocks) for k in range(2))
+    assert per_chunk <= SINGLE_CHUNK_MEDIA_MAX_REFS, per_chunk
+    assert C != 2560 or per_chunk == SINGLE_CHUNK_MEDIA_MAX_REFS, per_chunk
+    return blocks
+
+
 def _received_metadata(mesh_device, chunks, refs):
     """The first rank's H2D metadata for a forward: its chunk records followed by SINGLE_CHUNK_MEDIA_MAX_REFS ref
     slots."""
@@ -859,6 +874,20 @@ def test_k31_single_chunk_traced_media_matches_eager(mesh_device, device_params)
     every user with media must hold KV that differs from a text-only run of the same tokens."""
     _traced_matches_eager(
         mesh_device, device_params, _schedule1, NUM_LAYERS, DENSE_FFN_CONFIG, images=_schedule1_media(mesh_device)
+    )
+
+
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    placements(trace_region_size=TRACE_REGION_SIZE),
+    indirect=["mesh_device", "device_params"],
+)
+def test_k31_single_chunk_traced_video_matches_eager(mesh_device, device_params):
+    """test_k31_single_chunk_traced_media_matches_eager with a video's segments (`_schedule1_video`): every ref slot
+    of the received metadata in use in each of user 0's forwards, then text-only forwards that must clear them."""
+    _traced_matches_eager(
+        mesh_device, device_params, _schedule1, NUM_LAYERS, DENSE_FFN_CONFIG, images=_schedule1_video(mesh_device)
     )
 
 
