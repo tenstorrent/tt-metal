@@ -11,6 +11,7 @@
 #include "perf.h"
 #include "profiler.h"
 #include "quasar_test_common.h"
+#define LLK_PERF_HW_STARTUP_ZONE // every thread of this kernel opens a HW_STARTUP zone, the SFPU stub included
 #include "sfpu_stub.h"
 
 using namespace ckernel;
@@ -72,6 +73,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t section_tiles = reduce_section_tiles(TILE_CNT);
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
 
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+        _llk_unpack_configure_unary_<UNPACKER_ENGINE_SEL>(static_cast<DataFormat>(formats.unpack_A_dst));
+        _llk_unpack_dest_init_();
+    }
     {
         START_PERF_MEASURE("INIT")
 
@@ -81,9 +88,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
         constexpr std::uint8_t bfd_unpack = ckernel::trisc::BFD_ID_UNP0;
 
-        // Configure the unpacker and set it up to unpack into Dest; the tile loop pulls the whole bank in.
-        _llk_unpack_configure_unary_<UNPACKER_ENGINE_SEL>(static_cast<DataFormat>(formats.unpack_A_dst));
-        _llk_unpack_dest_init_();
+        // Set the unpacker up to unpack into Dest; the tile loop pulls the whole bank in.
         _llk_unpack_unary_operand_to_dest_init_(bfd_unpack);
 
         // UNPACK is the producer in the chain.
@@ -150,12 +155,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t section_tiles = reduce_section_tiles(TILE_CNT);
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
 
+    const DataFormat math_format = static_cast<DataFormat>(formats.math);
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
-        START_PERF_MEASURE("INIT")
-
-        const DataFormat math_format = static_cast<DataFormat>(formats.math);
+        ZONE_SCOPED("HW_STARTUP")
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
         _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
+    }
+    {
+        START_PERF_MEASURE("INIT")
 
         _llk_math_eltwise_sfpu_init_();
         ckernel::sfpu::init_reduce<POOL_TYPE, REDUCE_MATH_FORMAT, is_fp32_dest_acc_en>();
@@ -250,18 +258,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t section_tiles = reduce_section_tiles(TILE_CNT);
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
 
+    constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
-        START_PERF_MEASURE("INIT")
-
+        ZONE_SCOPED("HW_STARTUP")
         // Where to write to: buffer_Res in L1, holding pack_dst, with the harness's face geometry.
         // pack_src below is the Dest-side format the packer reads.
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
             ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
-        constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
-
         // Configure pack engine 0 and set it up for one section of tiles.
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
         _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, section_tiles);
+    }
+    {
+        START_PERF_MEASURE("INIT")
 
         // PACK is the consumer at the end of the chain.
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)

@@ -13,6 +13,19 @@
 #include "tensor_shape.h"
 
 /**
+ * @brief Source register format the startup configure programs: the 2x MxFp4 formats start as Float16_b, as in production.
+ *
+ * The matmul and reduce inits switch the operands to the 2x format afterwards, so that switch belongs in INIT.
+ *
+ * @param format: The DataFormat value of the harness register format.
+ */
+inline DataFormat startup_src_format(const std::uint32_t format)
+{
+    const auto fmt = static_cast<DataFormat>(format);
+    return _is_mxfp4x2_src_fmt_(fmt) ? DataFormat::Float16_b : fmt;
+}
+
+/**
  * @brief Tiles per Dest section when a run of tile_cnt 32x32 tiles is split into full sections.
  *
  * @tparam DST_SYNC: Destination synchronization mode, values = <SyncHalf/SyncFull>

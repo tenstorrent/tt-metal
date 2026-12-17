@@ -99,6 +99,18 @@ shape, `rt/ct/kt`, transpose and `NUM_BLOCKS` agree.
 - Use the target Quasar correctness kernel for current LLK signatures and
   `TensorShape` APIs. Generic and older-architecture perf kernels use other
   APIs; do not copy their calls.
+- `INIT` holds the op's init only. What production runs in
+  `compute_kernel_hw_startup` runs in its own `HW_STARTUP` zone just before the
+  `INIT` zone: unpack `_llk_unpack_configure_binary_` (and
+  `_llk_unpack_dest_init_`), math `_llk_math_srcAB_hw_configure_` and
+  `_llk_sfpu_hw_configure_`, pack `_llk_pack_hw_configure_` and, unless
+  the op's own init reprograms the packer (`pack_untilize_init`,
+  `tilize_init`), the PACK0 `program_bfd` and `_llk_pack_init_`.
+- `HW_STARTUP` is a bare `ZONE_SCOPED`, opened once on every thread. A kernel
+  that includes `sfpu_stub.h` defines `LLK_PERF_HW_STARTUP_ZONE` before the
+  include, so the SFPU stub opens its empty zone too; a kernel with a real
+  SFPU thread opens the zone there itself. Every zone must be on all four
+  threads, or the report rejects the run.
 - Quasar Dest dvalid handshakes are configured per thread, and CFG state can
   persist between run types. `quasar_test_common.h` has the helpers:
   - the chains `set_up_fpu_to_pack_dest_dvalid_chain<thread>()`,
