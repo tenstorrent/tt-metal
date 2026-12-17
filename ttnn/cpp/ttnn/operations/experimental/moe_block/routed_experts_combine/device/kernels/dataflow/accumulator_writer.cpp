@@ -26,7 +26,7 @@
 constexpr uint32_t cb_out = get_named_compile_time_arg_val(combine_names::kOutputCb);
 // each finished row's accumulator-local token index, in the order the rows come out of cb_out
 constexpr uint32_t cb_finished = get_named_compile_time_arg_val(combine_names::kFinishedCb);
-constexpr uint32_t row_bytes = get_named_compile_time_arg_val(combine_names::kRowBytes);
+constexpr uint32_t row_bytes = get_named_compile_time_arg_val(combine_names::kOutRowBytes);
 constexpr uint32_t NT = get_named_compile_time_arg_val(combine_names::kRowTiles);
 constexpr uint32_t A = get_named_compile_time_arg_val(combine_names::kAccumulatorCount);
 constexpr auto o_args =

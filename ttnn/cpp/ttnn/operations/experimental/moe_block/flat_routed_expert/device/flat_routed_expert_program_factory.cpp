@@ -410,6 +410,10 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["x_row_tiles"] = XR;
     options["y_row_major"] = cfg.y_row_major ? 1 : 0;
     options["y_row_major_rows"] = 0;  // (the down kernels': their column width's)
+    options["y_quant"] = static_cast<uint32_t>(cfg.y_quant);
+    options["y_quant_block_tiles"] = cfg.y_quant_block / 32;  // (0: the pass width)
+    options["y_quant_producers"] = quantized_row::is_quantized(cfg.y_quant) ? ND : 0;
+    options["y_row_stride_tiles"] = 0;  // (the down kernels': their column width's)
     options["down_core_count"] = ND;
     options["h_arrived_sem"] = HARR;
     options["h_slot_free_sem"] = HSFREE;
@@ -522,9 +526,25 @@ FlatProgramHandles add_flat_routed_expert_program(
     // margin kDownOutMarginBytes is kept), at most 2 MT (a virtual expert ahead: kYRowsAheadSubBlocks) and 8 (the
     // writers' transaction ids 8..15: kYRowsMax)
     constexpr uint32_t kYRowsAheadSubBlocks = 2, kYRowsMax = 8;
+    // quantized y (cfg.y_quant): a pass of the down compute is at most 3 fp32 tiles (half sync: 4, one spare for the
+    // scales), the out CB's rows padded by a pass when it is odd (y_quant.hpp), and a cells CB (512 B a row tile)
+    const bool yq = quantized_row::is_quantized(cfg.y_quant);
+    auto largest_divisor = [](uint32_t value, uint32_t cap) {
+        for (uint32_t divisor = std::min(cap, value); divisor > 1; --divisor) {
+            if (value % divisor == 0) {
+                return divisor;
+            }
+        }
+        return 1u;
+    };
+    auto yq_stride = [&](uint32_t pw) {
+        const uint32_t pass = largest_divisor(pw, 3);
+        return pw + (pass % 2 ? pass : 0);
+    };
+    auto yrm_row_tile_bytes = [&](uint32_t pw) { return yq ? yq_stride(pw) * 1024 + 32 * 16 : pw * 2048; };
     auto yrm_rows = [&](uint32_t pw) {
         const uint32_t room = p.schedule_page_offset - p.down_output_offset - kDownOutMarginBytes;
-        return std::min({room / (pw * kBf16TileBytes), kYRowsAheadSubBlocks * MT, kYRowsMax});
+        return std::min({room / yrm_row_tile_bytes(pw), kYRowsAheadSubBlocks * MT, kYRowsMax});
     };
     // x feeders: 4 symmetric direct feeders (read / tilize one quarter of x each, inject directly into both snake
     // heads)
@@ -698,6 +718,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         const Options down_options = with(
             options,
             {{"y_row_major_rows", yrm ? yrm_rows(pw) : 0u},
+             {"y_row_stride_tiles", yq ? yq_stride(pw) : 0u},
              {"down_weight_ring_blocks", ring},
              {"down_columns", pw},
              {"down_k_block_tiles", kd},
@@ -724,7 +745,8 @@ FlatProgramHandles add_flat_routed_expert_program(
                 writer_options(down_options, w_widx),
                 {{"down_weight_cb", 1}, {"weight_tile_bytes", w_tile}, {"down_weight_reads_per_barrier", DW_BATCH}}));
         program.kernels[kr].common_runtime_args = gu_xy;  // (the gate/up cores' xy: the same on every down core)
-        const auto kc = cp("down_compute.cpp", cores, down_options, cfg.down_fp32, cfg.down_fp32);
+        // (quantized y: half sync - the quantize of a pass on the PACK thread overlaps the next pass's matmul)
+        const auto kc = cp("down_compute.cpp", cores, down_options, cfg.down_fp32, cfg.down_fp32 && !yq);
         for (uint32_t d : ds) {
             const CoreCoord dc = p.down_cores[d];
             const uint32_t pred =
@@ -808,6 +830,18 @@ FlatProgramHandles add_flat_routed_expert_program(
             return;
         }
         TT_FATAL(yrm_rows(pw) >= 1, "flat_routed_expert: row-major y: no room for one row tile");
+        if (yq) {  // the values (UInt8 tiles of the padded row stride), then the cells
+            TT_FATAL(
+                2 * pw <= 16 && largest_divisor(pw, 3) % std::max(1u, cfg.y_quant_block / 32) == 0,
+                "flat_routed_expert: quantized y: {} columns a down core (at most 8; a scale block of {} values must "
+                "divide the pass width)",
+                pw,
+                cfg.y_quant_block);
+            const uint32_t values = yrm_rows(pw) * yq_stride(pw) * 1024;
+            arena_cb(16, p.down_output_offset, values, cores, tt::DataFormat::UInt8, 1024);
+            arena_cb(17, p.down_output_offset + values, yrm_rows(pw) * 512, cores, tt::DataFormat::UInt8, 512);
+            return;
+        }
         arena_cb(
             16,
             p.down_output_offset,

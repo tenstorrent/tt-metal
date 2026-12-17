@@ -25,6 +25,7 @@
 #include "flat_options.hpp"
 #include "schedule_meta.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
+#include "y_quant.hpp"
 
 namespace {
 
@@ -32,6 +33,7 @@ constexpr uint32_t weight_cb = tt::CBIndex::c_1;
 constexpr uint32_t h_cb = tt::CBIndex::c_2;
 constexpr uint32_t schedule_cb = tt::CBIndex::c_6;
 constexpr uint32_t out_cb = tt::CBIndex::c_16;
+constexpr uint32_t cells_cb = tt::CBIndex::c_17;  // (quantized y: each row tile's 32 rows' cells)
 
 constexpr uint32_t row_tiles = flat_options::row_tiles_per_sub_block;
 constexpr uint32_t k_tiles = flat_options::intermediate_tiles;
@@ -74,16 +76,29 @@ FORCE_INLINE uint32_t slot_tile_offset(uint32_t slot) {
            block_tiles;
 }
 
+// quantized y (flat_options::y_quant, y_quant.hpp): each pass quantized on the PACK thread into the UInt8 out CB, with
+// a spare DEST tile for the scales (a pass at most dest_tiles - 1 wide); the out CB's rows y_row_stride_tiles apart
+constexpr auto y_format = static_cast<quantized_row::Format>(flat_options::y_quant);
+constexpr bool quantized_y = y_format != quantized_row::Format::Bf16;
+
 template <bool row_major_y>
 void compute_schedule() {
     // y columns per pass (DST holds dest_tiles outputs; the K loop runs once per pass over the same h and weights).
     // Row-major y: pack_untilize places pass c's columns at c x the pass width, so every pass has the same width.
-    constexpr uint32_t pass_columns =
-        row_major_y ? largest_divisor(columns, dest_tiles) : (columns < dest_tiles ? columns : dest_tiles);
+    constexpr uint32_t pass_columns = row_major_y ? largest_divisor(columns, quantized_y ? dest_tiles - 1 : dest_tiles)
+                                                  : (columns < dest_tiles ? columns : dest_tiles);
     static_assert(!row_major_y || columns % pass_columns == 0);
+    // the out CB's row stride (tiles) and pages a row tile
+    constexpr uint32_t row_stride = quantized_y ? flat_options::y_row_stride_tiles : columns;
+    constexpr uint32_t quant_block_tiles =
+        flat_options::y_quant_block_tiles ? flat_options::y_quant_block_tiles : pass_columns;
+    static_assert(
+        !quantized_y || (row_major_y && row_stride >= columns && row_stride % pass_columns == 0 &&
+                         pass_columns % quant_block_tiles == 0 && 2 * columns <= quantized_row::kCellBytes),
+        "quantized y: the host's stride / block / cell sizes");
 
-    constexpr bool batch_two_rows =
-        (row_tiles >= 2) && (2 * pass_columns <= dest_tiles) && (!row_major_y || pass_columns == columns);
+    constexpr bool batch_two_rows = !quantized_y && (row_tiles >= 2) && (2 * pass_columns <= dest_tiles) &&
+                                    (!row_major_y || pass_columns == columns);
 #ifdef ARCH_BLACKHOLE
     // On Blackhole: matmul_block_k<true> (row MOP) with coalesced K runs for single-row passes.
     constexpr bool use_row_mop = !batch_two_rows;
@@ -92,10 +107,13 @@ void compute_schedule() {
 #endif
     uint32_t configured_row_batch = batch_two_rows ? 2u : 1u;
     compute_kernel_hw_startup<SrcOrder::Reverse>(h_cb, weight_cb, out_cb);
+    if constexpr (quantized_y) {
+        y_quant::init();
+    }
     matmul_block_init<use_row_mop>(
         h_cb, weight_cb, false, pass_columns, configured_row_batch, batch_two_rows ? 1u : in0_block_k_tiles);
     if constexpr (row_major_y) {
-        pack_untilize_dest_init<pass_columns, columns>(out_cb);
+        pack_untilize_dest_init<pass_columns, row_stride>(out_cb);
     }
     cb_wait_front(schedule_cb, 1);
     auto page_word = [](uint32_t word) { return read_tile_value(schedule_cb, 0, word); };
@@ -128,8 +146,19 @@ void compute_schedule() {
         for (uint32_t row = 0; row < rows;) {
             const uint32_t row_batch = (batch_two_rows && row + 2 <= rows) ? 2u : 1u;
             const bool last_row_batch = (row + row_batch == rows);
+            uint32_t cells = 0;  // (quantized y: this row tile's cells, L1)
             if constexpr (row_major_y && !batch_two_rows) {
-                cb_reserve_back(out_cb, columns);
+                cb_reserve_back(out_cb, row_stride);
+            }
+            if constexpr (quantized_y) {
+                cb_reserve_back(cells_cb, 1);
+                PACK((cells = get_local_cb_interface(cells_cb).fifo_wr_ptr << 4));
+                PACK(({  // (the cells' spare bytes: 0)
+                    volatile uint32_t* c = reinterpret_cast<volatile uint32_t*>(cells);
+                    for (uint32_t i = 0; i < 32 * quantized_row::kCellBytes / 4; ++i) {
+                        c[i] = 0;
+                    }
+                }));
             }
             for (uint32_t first_column = 0; first_column < columns; first_column += pass_columns) {
                 const uint32_t width = columns - first_column < pass_columns ? columns - first_column : pass_columns;
@@ -209,6 +238,10 @@ void compute_schedule() {
                 }
                 tile_regs_commit();
                 tile_regs_wait();
+                if constexpr (quantized_y) {  // (PACK work: y_quant.hpp)
+                    y_quant::quantize_pass<y_format, pass_columns, quant_block_tiles>(
+                        cells, quantized_row::kCellBytes, first_column / pass_columns);
+                }
                 if constexpr (row_major_y) {
                     if constexpr (batch_two_rows) {
                         for (uint32_t r = 0; r < row_batch; ++r) {
@@ -217,7 +250,7 @@ void compute_schedule() {
                             cb_push_back(out_cb, columns);
                         }
                     } else {
-                        pack_untilize_dest<pass_columns, columns>(out_cb, 1, first_column / pass_columns);
+                        pack_untilize_dest<pass_columns, row_stride>(out_cb, 1, first_column / pass_columns);
                     }
                 } else {
                     for (uint32_t r = 0; r < row_batch; ++r) {
@@ -229,7 +262,10 @@ void compute_schedule() {
                 tile_regs_release();
             }
             if constexpr (row_major_y && !batch_two_rows) {
-                cb_push_back(out_cb, columns);
+                cb_push_back(out_cb, row_stride);
+            }
+            if constexpr (quantized_y) {
+                cb_push_back(cells_cb, 1);
             }
             row += row_batch;
         }

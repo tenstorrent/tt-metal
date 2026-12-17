@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "combine_program.hpp"
+#include "ttnn/operations/experimental/moe_block/common/kernels/quantized_row.hpp"
 #include <tuple>
 #include <optional>
 #include <map>
@@ -208,7 +209,7 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
         plan->top_k);
     const uint32_t N = mesh.topo.num_chips();
     TT_FATAL(N <= kMaxChips, "routed_experts_combine: {} chips > {}", N, kMaxChips);
-    plan->row_slot = row_slot(in.row_elements);
+    plan->row_slot = row_slot(in.row_elements, in.row_format, in.row_producers);
     // (the L1 hand-off's y writers write a row's columns at slot + column offset and its trailer at slot + row bytes)
     // Split rows: a row goes as row_pieces fabric packets on its one route, equal 64 B-multiple pieces, the trailer
     // with the last (in order on the route, so the trailer lands last): 1 when a row + 32 B fit the payload, else the
@@ -308,7 +309,9 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
             in.mode,
             l,
             pool_slots,
-            plan->row_headers);
+            plan->row_headers,
+            in.row_format,
+            in.row_producers);
     };
     // no landing given: the rings in the accumulators' L1 or on the flat expert cores, whichever ranks higher
     // (combine_choice_key). 2x4 GLM-5.3-Flash experts + combine: chunk 5120 with 1 landing slot a source and an 8-slot
@@ -448,7 +451,7 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     plan->state = state_layout(N, A, plan->shared_landing ? kGrants : 0, plan->row_headers);
     const uint32_t slot_bytes = plan->row_slot.slot_bytes;
     plan->row_depth = landing_on_flat_expert_cores ? kPoolRows : 2u;
-    uint32_t accumulator_cb_bytes = acc_cb_bytes(in.home_tokens, A, plan->row_slot.row_tiles, plan->row_depth);
+    uint32_t accumulator_cb_bytes = acc_cb_bytes(in.home_tokens, A, plan->row_slot, plan->row_depth);
     const uint32_t injection_ring_slots_wanted = au.best->injection_ring_slots,
                    local_ring_slots_reserved = au.best->local_ring_slots_reserved;
     const int64_t kept =
@@ -472,7 +475,7 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     plan->landing_slots_per_accumulator = static_cast<uint32_t>(landing_slots);
     plan->accumulator_table_cb_bytes = acc_tab_bytes(plan->shared_landing, plan->landing_slots_per_accumulator);
     accumulator_cb_bytes =
-        acc_cb_bytes(in.home_tokens, A, plan->row_slot.row_tiles, plan->row_depth, plan->accumulator_table_cb_bytes);
+        acc_cb_bytes(in.home_tokens, A, plan->row_slot, plan->row_depth, plan->accumulator_table_cb_bytes);
     plan->landing_slots_per_source = N > 1 ? plan->landing_slots_per_accumulator / (N - 1) : 0;
     plan->credit_policy = credit_policy(N, plan->landing_slots_per_source, plan->shared_landing, in.credit_batch);
     const uint32_t accumulator_area =
@@ -521,13 +524,16 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     };
     const uint32_t row_tiles = plan->row_slot.row_tiles;
     plan->accumulator_table_cb_offset = take(plan->accumulator_table_cb_bytes);
-    plan->row_cb_offset = take(plan->row_depth * row_tiles * kTile);
+    plan->row_cb_offset = take(plan->row_depth * row_tiles * plan->row_slot.row_page_bytes);
     plan->meta_cb_offset = take(plan->row_depth * 32);
     plan->accumulator_fp32_offset = take(plan->max_tokens_per_accumulator * row_tiles * 4096);
     plan->output_cb_offset = take(2 * row_tiles * kTile);
     plan->weight_cb_offset = take(plan->row_depth * kTile);
     plan->finished_cb_offset = take(kFinishedCbPages * 32);
     plan->sync_cb_offset = take(32);
+    plan->factor_cb_offset = take(plan->row_depth * row_tiles * plan->row_slot.factor_page_bytes);
+    // (a row in flight's cells each, and one more for a row taken from this core's own L1 meanwhile)
+    plan->cells_scratch_offset = take((plan->row_depth + 1) * plan->row_slot.cells_bytes);
     plan->local_ring_offset = e;
     TT_FATAL(
         std::max(e, plan->accumulators_on_ports ? 0u : plan->port_table_cb_offset + kTabCbBytes) <= in.arena_bytes,
@@ -666,7 +672,22 @@ CombineHandles add_combine_program(
         plan.accumulator_table_cb_bytes,
         tt::DataFormat::UInt32,
         plan.accumulator_table_cb_bytes);
-    arena_cb(kCbRow, aset, plan.row_cb_offset, plan.row_depth * NT * kTile, tt::DataFormat::Float16_b, kTile);
+    {  // (the rows as flat tiles: bf16, e4m3, or int8 rows as Bfp8_b tiles - quantized_row.hpp)
+        const auto row_format = static_cast<quantized_row::Format>(pc.format);
+        const auto row_df = row_format == quantized_row::Format::Fp8E4m3 ? tt::DataFormat::Fp8_e4m3
+                            : row_format == quantized_row::Format::Int8  ? tt::DataFormat::Bfp8_b
+                                                                         : tt::DataFormat::Float16_b;
+        arena_cb(kCbRow, aset, plan.row_cb_offset, plan.row_depth * NT * pc.row_page_bytes, row_df, pc.row_page_bytes);
+        if (pc.factor_page_bytes) {  // (FP16 in the kernel: the JIT takes no FP16 CB next to the BF16 ones)
+            arena_cb(
+                kCbFac,
+                aset,
+                plan.factor_cb_offset,
+                plan.row_depth * NT * pc.factor_page_bytes,
+                tt::DataFormat::UInt16,
+                pc.factor_page_bytes);
+        }
+    }
     arena_cb(kCbMeta, aset, plan.meta_cb_offset, plan.row_depth * 32, tt::DataFormat::UInt32, 32);
     // (the sums: int32 counts of q with the snap - the packer's INT32 L1 accumulation, exact in any order - else fp32;
     // 4 B a value either way)
@@ -810,6 +831,7 @@ CombineHandles add_combine_program(
             {names::kAccumulatorTableBytes, plan.accumulator_table_bytes},
             {names::kOutputCb, kCbOut},
             {names::kFinishedCb, kCbFinished},
+            {names::kOutRowBytes, pc.out_row_bytes},
             {names::kRowTiles, NT}};
         // (positional compile-time args: the accessor args - the output's, the device plan's, the routed-header
         // cache's and the per-chip accumulator table's; without per_chip_accumulator_table the plan's stands in,
@@ -954,6 +976,11 @@ CombineHandles add_combine_program(
             {names::kRingsOffset, st.rings_offset},
             {names::kRingLayoutsToForwardOffset, st.ring_layouts_to_forward_offset},
             {names::kWeightCb, kCbW},
+            {names::kRowFormat, pc.format},
+            {names::kRowElements, plan.row_elements},
+            {names::kRowProducers, pc.producers},
+            {names::kFactorCb, kCbFac},
+            {names::kCellsScratchOffset, plan.cells_scratch_offset},
             {names::kLocalRingLandedWord, combine_formats::acc_landed_word(plan.accumulators_on_ports)},
             {names::kLocalRingHandoffBaseWord, combine_formats::acc_handoff_base_word(plan.accumulators_on_ports)},
             {names::kLocalRingOffset, plan.local_ring_offset},
@@ -986,6 +1013,8 @@ CombineHandles add_combine_program(
             {names::kRowTiles, NT},
             {names::kMaxTokensPerAccumulator, plan.max_tokens_per_accumulator},
             {names::kWeightCb, kCbW},
+            {names::kRowFormat, pc.format},
+            {names::kFactorCb, kCbFac},
             {names::kSnapStepBits, plan.snap_step_bits},
             {names::kTopK, plan.top_k},
             {names::kFinishedCb, kCbFinished},
@@ -1000,6 +1029,7 @@ CombineHandles add_combine_program(
             {names::kOutputCb, kCbOut},
             {names::kFinishedCb, kCbFinished},
             {names::kRowBytes, pc.row_bytes},
+            {names::kOutRowBytes, pc.out_row_bytes},
             {names::kRowTiles, NT},
             {names::kAccumulatorCount, A}};
         append_accessor(
