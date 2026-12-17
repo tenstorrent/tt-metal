@@ -6,9 +6,14 @@
 #include <gtest/gtest.h>
 #include <sys/types.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <functional>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <vector>
 #include <xtensor-blas/xlinalg.hpp>
 
 #include "autograd/auto_context.hpp"
@@ -1274,18 +1279,41 @@ TEST_F(SDPABackwardTest, Validation_RejectsFP32Inputs) {
         metal::AttentionMaskType::None))
         << "sdpa_bw should reject FP32 query (input CBs are sized for BFLOAT16 tiles)";
 
-    EXPECT_ANY_THROW(metal::sdpa_bw(
-        in.grad_output,
-        fp32_tensor,
-        in.query,
-        in.key,
-        in.value,
-        in.intermediates,
-        metal::AttentionMaskType::None,
-        /*mask=*/std::nullopt,
-        /*dropout_probability=*/0.0F,
-        /*gate=*/in.attn_output))
-        << "sdpa_bw should reject FP32 attn_output unless high_precision is set without a gate";
+    // An FP32 attn_output is only accepted in high-precision mode without a gate.
+    const auto rejects_fp32_attn_output = ::testing::ThrowsMessage<std::runtime_error>(
+        ::testing::HasSubstr("an FP32 attn_output is supported only in high-precision mode without a gate"));
+    EXPECT_THAT(
+        [&] {
+            metal::sdpa_bw(
+                in.grad_output,
+                fp32_tensor,
+                in.query,
+                in.key,
+                in.value,
+                in.intermediates,
+                metal::AttentionMaskType::None);
+        },
+        rejects_fp32_attn_output)
+        << "sdpa_bw should reject FP32 attn_output in the default mode";
+    EXPECT_THAT(
+        [&] {
+            metal::sdpa_bw(
+                in.grad_output,
+                fp32_tensor,
+                in.query,
+                in.key,
+                in.value,
+                in.intermediates,
+                metal::AttentionMaskType::None,
+                /*attn_mask=*/std::nullopt,
+                /*dropout_probability=*/0.0F,
+                /*gate=*/in.attn_output,
+                /*preallocated_grad_gate=*/std::nullopt,
+                /*grads=*/{},
+                /*high_precision=*/true);
+        },
+        rejects_fp32_attn_output)
+        << "sdpa_bw should reject a gated FP32 attn_output in high-precision mode";
 }
 
 TEST_F(SDPABackwardTest, Validation_RejectsMalformedGate) {
@@ -2078,6 +2106,145 @@ TEST_F(SDPABackwardTest, Validation_CompositeRejectsMissingMask) {
         ops::scaled_dot_product_attention_composite(query, key, value, autograd::TensorPtr{}), std::invalid_argument);
 }
 
+namespace {
+
+xt::xarray<float> round_to_bf16(xt::xarray<float> arr) {
+    for (auto& v : arr) {
+        v = static_cast<float>(bfloat16(v));
+    }
+    return arr;
+}
+
+// Inputs near a large constant: q, k = offset + U(-0.5, 0.5), rounded to bf16 (the device's input dtype) so the FP64
+// reference sees the same values. Raw scores are about offset^2 * D and the softmax is sharply peaked.
+struct LargeScoreInputs {
+    xt::xarray<float> q, k, v, dout, gate;
+};
+
+LargeScoreInputs make_large_score_inputs(
+    std::size_t B, std::size_t qH, std::size_t kvH, std::size_t S, std::size_t D, float offset, uint32_t seed) {
+    const std::array<std::size_t, 4> q_shape{B, qH, S, D};
+    const std::array<std::size_t, 4> kv_shape{B, kvH, S, D};
+    return LargeScoreInputs{
+        .q = round_to_bf16(offset + ttml::test_utils::make_uniform_xarray<float>(q_shape, -0.5F, 0.5F, seed)),
+        .k = round_to_bf16(offset + ttml::test_utils::make_uniform_xarray<float>(kv_shape, -0.5F, 0.5F, seed + 1U)),
+        .v = round_to_bf16(ttml::test_utils::make_uniform_xarray<float>(kv_shape, -1.0F, 1.0F, seed + 2U)),
+        .dout = round_to_bf16(ttml::test_utils::make_uniform_xarray<float>(q_shape, -8.0F, 8.0F, seed + 3U)),
+        .gate = round_to_bf16(ttml::test_utils::make_uniform_xarray<float>(q_shape, -2.0F, 2.0F, seed + 4U))};
+}
+
+struct Fp64SdpaReference {
+    xt::xarray<float> out, dq, dk, dv, dgate;
+};
+
+// Causal SDPA forward and backward in FP64 on the host. Query head h uses K/V head h / (qH / kvH). With a gate,
+// out = O * sigmoid(gate) and dO = dout * sigmoid(gate).
+Fp64SdpaReference fp64_causal_sdpa(const LargeScoreInputs& in, bool gated) {
+    const std::size_t B = in.q.shape(0);
+    const std::size_t qH = in.q.shape(1);
+    const std::size_t S = in.q.shape(2);
+    const std::size_t D = in.q.shape(3);
+    const std::size_t kvH = in.k.shape(1);
+    const std::size_t group = qH / kvH;
+    const double scale = 1.0 / std::sqrt(static_cast<double>(D));
+    const auto at = [D, S](std::size_t b, std::size_t h, std::size_t heads, std::size_t i) {
+        return ((b * heads + h) * S + i) * D;
+    };
+
+    std::vector<double> dk(in.k.size(), 0.0);
+    std::vector<double> dv(in.v.size(), 0.0);
+    Fp64SdpaReference ref{
+        .out = xt::zeros<float>(in.q.shape()),
+        .dq = xt::zeros<float>(in.q.shape()),
+        .dk = xt::zeros<float>(in.k.shape()),
+        .dv = xt::zeros<float>(in.v.shape()),
+        .dgate = xt::zeros<float>(in.q.shape())};
+    std::vector<double> p(S), o(D), d_o(D), dq(D);
+    for (std::size_t b = 0; b < B; ++b) {
+        for (std::size_t h = 0; h < qH; ++h) {
+            const std::size_t g = h / group;
+            for (std::size_t i = 0; i < S; ++i) {
+                const float* q = in.q.data() + at(b, h, qH, i);
+                double row_max = -std::numeric_limits<double>::infinity();
+                for (std::size_t j = 0; j <= i; ++j) {
+                    const float* k = in.k.data() + at(b, g, kvH, j);
+                    double dot = 0.0;
+                    for (std::size_t d = 0; d < D; ++d) {
+                        dot += static_cast<double>(q[d]) * static_cast<double>(k[d]);
+                    }
+                    p[j] = dot * scale;
+                    row_max = std::max(row_max, p[j]);
+                }
+                double sum = 0.0;
+                for (std::size_t j = 0; j <= i; ++j) {
+                    p[j] = std::exp(p[j] - row_max);
+                    sum += p[j];
+                }
+                std::fill(o.begin(), o.end(), 0.0);
+                for (std::size_t j = 0; j <= i; ++j) {
+                    p[j] /= sum;
+                    const float* v = in.v.data() + at(b, g, kvH, j);
+                    for (std::size_t d = 0; d < D; ++d) {
+                        o[d] += p[j] * static_cast<double>(v[d]);
+                    }
+                }
+                const std::size_t row = at(b, h, qH, i);
+                double u = 0.0;
+                for (std::size_t d = 0; d < D; ++d) {
+                    const double dout = in.dout.data()[row + d];
+                    if (gated) {
+                        const double sig = 1.0 / (1.0 + std::exp(-static_cast<double>(in.gate.data()[row + d])));
+                        ref.out.data()[row + d] = static_cast<float>(o[d] * sig);
+                        ref.dgate.data()[row + d] = static_cast<float>(dout * o[d] * sig * (1.0 - sig));
+                        d_o[d] = dout * sig;
+                    } else {
+                        ref.out.data()[row + d] = static_cast<float>(o[d]);
+                        d_o[d] = dout;
+                    }
+                    u += d_o[d] * o[d];
+                }
+                std::fill(dq.begin(), dq.end(), 0.0);
+                for (std::size_t j = 0; j <= i; ++j) {
+                    const float* k = in.k.data() + at(b, g, kvH, j);
+                    const float* v = in.v.data() + at(b, g, kvH, j);
+                    double dp = 0.0;
+                    for (std::size_t d = 0; d < D; ++d) {
+                        dp += d_o[d] * static_cast<double>(v[d]);
+                    }
+                    const double ds = p[j] * (dp - u) * scale;
+                    double* dk_j = dk.data() + at(b, g, kvH, j);
+                    double* dv_j = dv.data() + at(b, g, kvH, j);
+                    for (std::size_t d = 0; d < D; ++d) {
+                        dq[d] += ds * static_cast<double>(k[d]);
+                        dk_j[d] += ds * static_cast<double>(q[d]);
+                        dv_j[d] += p[j] * d_o[d];
+                    }
+                }
+                for (std::size_t d = 0; d < D; ++d) {
+                    ref.dq.data()[row + d] = static_cast<float>(dq[d]);
+                }
+            }
+        }
+    }
+    std::copy(dk.begin(), dk.end(), ref.dk.begin());
+    std::copy(dv.begin(), dv.end(), ref.dv.begin());
+    return ref;
+}
+
+// Relative L2 error ||got - want|| / ||want||.
+double relative_l2_error(const xt::xarray<float>& got, const xt::xarray<float>& want) {
+    double num = 0.0;
+    double den = 0.0;
+    for (std::size_t i = 0; i < want.size(); ++i) {
+        const double d = static_cast<double>(got.flat(i)) - static_cast<double>(want.flat(i));
+        num += d * d;
+        den += static_cast<double>(want.flat(i)) * static_cast<double>(want.flat(i));
+    }
+    return std::sqrt(num / den);
+}
+
+}  // namespace
+
 TEST_F(SDPABackwardTest, HighPrecision_HighScoreMagnitudeAndFp32Output) {
     using namespace ttml;
     auto* device = &autograd::ctx().get_device();
@@ -2088,8 +2255,6 @@ TEST_F(SDPABackwardTest, HighPrecision_HighScoreMagnitudeAndFp32Output) {
     constexpr uint32_t S = 128U;
     constexpr uint32_t D = 64U;
 
-    // Large Q/K magnitudes produce large LSE and sharply peaked softmax where TF32 truncation of
-    // lse, u = rowsum(dO*O), and dP - u previously skewed dQ/dK/dV.
     const auto q_data =
         ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{B, qH, S, D}, -2.5F, 2.5F, 101U);
     const auto k_data =
@@ -2119,7 +2284,9 @@ TEST_F(SDPABackwardTest, HighPrecision_HighScoreMagnitudeAndFp32Output) {
         EXPECT_EQ(fw[0]->dtype(), tt::tt_metal::DataType::FLOAT32);
     }
 
-    // 2. Compare fused scaled_dot_product_attention forward + backward against causal composite.
+    // 2. Fused scaled_dot_product_attention forward + backward against the causal composite, at normal magnitudes:
+    // with q and k in [-2.5, 2.5] at D=64 the scaled scores have a std of about 2 and lse stays under about 8. Part 3
+    // and HighPrecision_LargeScoresMatchFp64Reference cover large scores.
     xt::xarray<float> causal_mask = xt::zeros<float>({1U, 1U, S, S});
     for (uint32_t r = 0; r < S; ++r) {
         for (uint32_t c = 0; c <= r; ++c) {
@@ -2157,109 +2324,101 @@ TEST_F(SDPABackwardTest, HighPrecision_HighScoreMagnitudeAndFp32Output) {
     // relative L2 error. On Blackhole high_precision measures 0.6% (out), 2.9% (dQ), 2.8% (dK) and 0.5% (dV); the
     // default mode measures 9%, 126x, 7.8x and 4.8x at this shape.
     {
-        auto round_bf16 = [](xt::xarray<float> arr) {
-            for (auto& v : arr) {
-                v = static_cast<float>(bfloat16(v));
-            }
-            return arr;
-        };
-        const xt::xarray<float> q_hi = round_bf16(
-            16.0F + ttml::test_utils::make_uniform_xarray<float>(
-                        std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -0.5F, 0.5F, 201U));
-        const xt::xarray<float> k_hi = round_bf16(
-            16.0F + ttml::test_utils::make_uniform_xarray<float>(
-                        std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -0.5F, 0.5F, 202U));
-        const auto v_hi = round_bf16(ttml::test_utils::make_uniform_xarray<float>(
-            std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -1.0F, 1.0F, 203U));
-        const auto dout_hi = round_bf16(ttml::test_utils::make_uniform_xarray<float>(
-            std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -8.0F, 8.0F, 204U));
+        const auto in = make_large_score_inputs(1U, 2U, 2U, 64U, 64U, /*offset=*/16.0F, /*seed=*/201U);
+        const auto ref = fp64_causal_sdpa(in, /*gated=*/false);
 
-        // Compute FP64 CPU reference for causal SDPA forward + backward.
-        constexpr uint32_t Sh = 64U;
-        const double inv_sqrt_d = 1.0 / std::sqrt(64.0);
-        xt::xarray<float> ref_out = xt::zeros<float>({1U, 2U, Sh, 64U});
-        xt::xarray<float> ref_dq = xt::zeros<float>({1U, 2U, Sh, 64U});
-        xt::xarray<float> ref_dk = xt::zeros<float>({1U, 2U, Sh, 64U});
-        xt::xarray<float> ref_dv = xt::zeros<float>({1U, 2U, Sh, 64U});
-        for (uint32_t h = 0; h < 2U; ++h) {
-            std::vector<double> P(Sh * Sh, 0.0);
-            for (uint32_t i = 0; i < Sh; ++i) {
-                double rmax = -1e300;
-                std::vector<double> scores(i + 1, 0.0);
-                for (uint32_t j = 0; j <= i; ++j) {
-                    double dot = 0.0;
-                    for (uint32_t d = 0; d < 64U; ++d) {
-                        dot += static_cast<double>(q_hi(0, h, i, d)) * static_cast<double>(k_hi(0, h, j, d));
-                    }
-                    scores[j] = dot * inv_sqrt_d;
-                    rmax = std::max(rmax, scores[j]);
-                }
-                double sum = 0.0;
-                for (uint32_t j = 0; j <= i; ++j) {
-                    P[i * Sh + j] = std::exp(scores[j] - rmax);
-                    sum += P[i * Sh + j];
-                }
-                for (uint32_t j = 0; j <= i; ++j) {
-                    P[i * Sh + j] /= sum;
-                }
-                for (uint32_t d = 0; d < 64U; ++d) {
-                    double acc = 0.0;
-                    for (uint32_t j = 0; j <= i; ++j) {
-                        acc += P[i * Sh + j] * static_cast<double>(v_hi(0, h, j, d));
-                    }
-                    ref_out(0, h, i, d) = static_cast<float>(acc);
-                }
-            }
-            for (uint32_t i = 0; i < Sh; ++i) {
-                double u = 0.0;
-                for (uint32_t d = 0; d < 64U; ++d) {
-                    u += static_cast<double>(dout_hi(0, h, i, d)) * static_cast<double>(ref_out(0, h, i, d));
-                }
-                for (uint32_t j = 0; j <= i; ++j) {
-                    double dp = 0.0;
-                    for (uint32_t d = 0; d < 64U; ++d) {
-                        dp += static_cast<double>(dout_hi(0, h, i, d)) * static_cast<double>(v_hi(0, h, j, d));
-                    }
-                    const double ds = P[i * Sh + j] * (dp - u) * inv_sqrt_d;
-                    for (uint32_t d = 0; d < 64U; ++d) {
-                        ref_dq(0, h, i, d) += static_cast<float>(ds * static_cast<double>(k_hi(0, h, j, d)));
-                        ref_dk(0, h, j, d) += static_cast<float>(ds * static_cast<double>(q_hi(0, h, i, d)));
-                        ref_dv(0, h, j, d) +=
-                            static_cast<float>(P[i * Sh + j] * static_cast<double>(dout_hi(0, h, i, d)));
-                    }
-                }
-            }
-        }
-
-        auto q = autograd::create_tensor(core::from_xtensor(q_hi, device), /*requires_grad=*/true);
-        auto k = autograd::create_tensor(core::from_xtensor(k_hi, device), /*requires_grad=*/true);
-        auto v = autograd::create_tensor(core::from_xtensor(v_hi, device), /*requires_grad=*/true);
+        auto q = autograd::create_tensor(core::from_xtensor(in.q, device), /*requires_grad=*/true);
+        auto k = autograd::create_tensor(core::from_xtensor(in.k, device), /*requires_grad=*/true);
+        auto v = autograd::create_tensor(core::from_xtensor(in.v, device), /*requires_grad=*/true);
         auto out =
             ops::scaled_dot_product_attention(q, k, v, std::nullopt, 0.0F, std::nullopt, /*high_precision=*/true);
-        out->set_grad(core::from_xtensor(dout_hi, device));
+        out->set_grad(core::from_xtensor(in.dout, device));
         out->backward();
         const auto got_out = core::to_xtensor(out->get_value());
         const auto got_dq = core::to_xtensor(q->get_grad());
         const auto got_dk = core::to_xtensor(k->get_grad());
         const auto got_dv = core::to_xtensor(v->get_grad());
         autograd::ctx().reset_graph();
-        auto rel_err = [](const xt::xarray<float>& got, const xt::xarray<float>& want) {
-            double num = 0.0, den = 0.0;
-            for (std::size_t i = 0; i < want.size(); ++i) {
-                const double d = static_cast<double>(got.flat(i)) - static_cast<double>(want.flat(i));
-                num += d * d;
-                den += static_cast<double>(want.flat(i)) * static_cast<double>(want.flat(i));
-            }
-            return std::sqrt(num / den);
-        };
 
-        EXPECT_FALSE(xt::allclose(xt::zeros<float>(ref_dv.shape()), ref_dv, 1e-1F, 1e-1F));
-        EXPECT_FALSE(xt::allclose(xt::zeros<float>(ref_dq.shape()), ref_dq, 2e-1F, 1e-1F));
-        EXPECT_FALSE(xt::allclose(xt::zeros<float>(ref_dk.shape()), ref_dk, 2e-1F, 1e-1F));
-        EXPECT_LT(rel_err(got_out, ref_out), 2e-2);
-        EXPECT_LT(rel_err(got_dq, ref_dq), 6e-2);
-        EXPECT_LT(rel_err(got_dk, ref_dk), 6e-2);
-        EXPECT_LT(rel_err(got_dv, ref_dv), 2e-2);
+        EXPECT_FALSE(xt::allclose(xt::zeros<float>(ref.dv.shape()), ref.dv, 1e-1F, 1e-1F));
+        EXPECT_FALSE(xt::allclose(xt::zeros<float>(ref.dq.shape()), ref.dq, 2e-1F, 1e-1F));
+        EXPECT_FALSE(xt::allclose(xt::zeros<float>(ref.dk.shape()), ref.dk, 2e-1F, 1e-1F));
+        EXPECT_LT(relative_l2_error(got_out, ref.out), 2e-2);
+        EXPECT_LT(relative_l2_error(got_dq, ref.dq), 6e-2);
+        EXPECT_LT(relative_l2_error(got_dk, ref.dk), 6e-2);
+        EXPECT_LT(relative_l2_error(got_dv, ref.dv), 2e-2);
+    }
+}
+
+TEST_F(SDPABackwardTest, HighPrecision_LargeScoresMatchFp64Reference) {
+    // The large-score case at a training-like shape: D=128, grouped heads (8 query heads on 4 K/V heads), 128-row q
+    // and k chunks pinned in program_config (forward items of 4 tile rows with 8 K/V steps each), and more backward
+    // rows than cores; without a gate (FP32 output) and with one (output in bf16). Raw scores are about 32,000 and
+    // the scaled scores about 2,900.
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+    constexpr std::size_t B = 1U, qH = 8U, kvH = 4U, S = 1024U, D = 128U;
+    const auto grid = device->compute_with_storage_grid_size();
+    ASSERT_GT(B * qH * S / 32U, grid.x * grid.y) << "the backward should have more query rows than cores";
+    const metal::SDPAForwardProgramConfig program_config{.q_chunk_size = 128U, .k_chunk_size = 128U};
+
+    const auto in = make_large_score_inputs(B, qH, kvH, S, D, /*offset=*/16.0F, /*seed=*/301U);
+    for (const bool gated : {false, true}) {
+        SCOPED_TRACE(gated ? "gated" : "no gate");
+        const auto ref = fp64_causal_sdpa(in, gated);
+
+        const auto q = core::from_xtensor(in.q, device);
+        const auto k = core::from_xtensor(in.k, device);
+        const auto v = core::from_xtensor(in.v, device);
+        const auto dout = core::from_xtensor(in.dout, device);
+        const auto gate = gated ? std::make_optional(core::from_xtensor(in.gate, device)) : std::nullopt;
+        const auto fw = metal::sdpa_fw(
+            q,
+            k,
+            v,
+            metal::AttentionMaskType::Causal,
+            /*mask=*/std::nullopt,
+            /*dropout_probability=*/0.0F,
+            /*return_intermediates=*/true,
+            gate,
+            program_config,
+            /*high_precision=*/true);
+        ASSERT_TRUE(fw[0].has_value() && fw[1].has_value());
+        EXPECT_EQ(fw[0]->dtype(), gated ? tt::tt_metal::DataType::BFLOAT16 : tt::tt_metal::DataType::FLOAT32);
+        const auto got_out = core::to_xtensor(fw[0].value());
+        const auto [dq, dk, dv, dgate] = metal::sdpa_bw(
+            dout,
+            fw[0].value(),
+            q,
+            k,
+            v,
+            fw[1].value(),
+            metal::AttentionMaskType::Causal,
+            /*attn_mask=*/std::nullopt,
+            /*dropout_probability=*/0.0F,
+            gate,
+            /*preallocated_grad_gate=*/std::nullopt,
+            /*grads=*/{},
+            /*high_precision=*/true);
+        ASSERT_TRUE(dq.has_value() && dk.has_value() && dv.has_value());
+
+        const double err_out = relative_l2_error(got_out, ref.out);
+        const double err_dq = relative_l2_error(core::to_xtensor(dq.value()), ref.dq);
+        const double err_dk = relative_l2_error(core::to_xtensor(dk.value()), ref.dk);
+        const double err_dv = relative_l2_error(core::to_xtensor(dv.value()), ref.dv);
+        std::cout << "[hp-fp64] " << (gated ? "gated" : "no-gate") << " out " << err_out << " dq " << err_dq << " dk "
+                  << err_dk << " dv " << err_dv;
+        if (gated) {
+            ASSERT_TRUE(dgate.has_value());
+            const double err_dgate = relative_l2_error(core::to_xtensor(dgate.value()), ref.dgate);
+            std::cout << " dgate " << err_dgate;
+            EXPECT_LT(err_dgate, 2e-2);
+        }
+        std::cout << std::endl;
+        EXPECT_LT(err_out, 2e-2);
+        EXPECT_LT(err_dq, 6e-2);
+        EXPECT_LT(err_dk, 6e-2);
+        EXPECT_LT(err_dv, 2e-2);
     }
 }
 
@@ -2289,7 +2448,9 @@ TEST_F(SDPABackwardTest, HighPrecision_IsPartOfTheProgramHash) {
 
     const auto after_off = step(/*high_precision=*/false);
     const auto after_on = step(/*high_precision=*/true);
-    EXPECT_GT(after_on, after_off) << "high_precision=true reused the default mode's programs";
+    // One new entry each for the forward, the typecast of its FP32 output for the graph, the Q backward (whose FP32
+    // attn_output would also miss on its own) and the K/V backward (whose inputs are the same in both modes).
+    EXPECT_EQ(after_on - after_off, 4U) << "high_precision=true reused some of the default mode's programs";
     EXPECT_EQ(step(/*high_precision=*/false), after_on) << "the default mode missed its own cache entries";
     EXPECT_EQ(step(/*high_precision=*/true), after_on) << "high_precision missed its own cache entries";
 }
