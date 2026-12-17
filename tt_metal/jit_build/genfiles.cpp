@@ -250,18 +250,21 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
         std::optional<LLKMetadata> metadata;
         uint8_t pap;
         uint8_t cap;
+        uint8_t trisc_roles;
         std::vector<NodeRange> watcher_node_ranges;
     };
     vector<DfbEntry> dfb_entries;
-    settings.process_dataflow_buffer_binding_handles(
-        [&dfb_entries](
-            const string& name,
-            uint16_t id,
-            bool is_relay,
-            uint8_t prefetcher_pipe_id,
-            const std::optional<LLKMetadata>& metadata,
-            uint8_t pap,
-            uint8_t cap) { dfb_entries.push_back({name, id, is_relay, prefetcher_pipe_id, metadata, pap, cap, {}}); });
+    settings.process_dataflow_buffer_binding_handles([&dfb_entries](
+                                                         const string& name,
+                                                         uint16_t id,
+                                                         bool is_relay,
+                                                         uint8_t prefetcher_pipe_id,
+                                                         const std::optional<LLKMetadata>& metadata,
+                                                         uint8_t pap,
+                                                         uint8_t cap,
+                                                         uint8_t trisc_roles) {
+        dfb_entries.push_back({name, id, is_relay, prefetcher_pipe_id, metadata, pap, cap, trisc_roles, {}});
+    });
     sort(dfb_entries.begin(), dfb_entries.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
 
     // Get the semaphore bindings from the settings callback
@@ -397,6 +400,23 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     ostringstream content;
     content << "// AUTO-GENERATED — do not edit.\n\n"
                "#pragma once\n\n";
+
+    // Quasar: DFB_TRISC_ROLE_* bits per DFB slot, ahead of the includes so dataflow_buffer.inl sees them when parsed.
+    if (arch == tt::ARCH::QUASAR && !dfb_entries.empty()) {
+        const uint16_t max_slot = std::ranges::max_element(dfb_entries, {}, &DfbEntry::id)->id;
+        vector<uint8_t> roles(max_slot + 1, 0);
+        for (const auto& entry : dfb_entries) {
+            roles[entry.id] = entry.trisc_roles;
+        }
+        content << "#include <cstdint>\n"
+                   "// DFB_TRISC_ROLE_* bits per DFB slot; 0 means use the runtime mask.\n"
+                   "#define KERNEL_DFB_TRISC_ROLES 1\n"
+                << fmt::format(
+                       "namespace dfb_roles {{\nconstexpr std::uint8_t kernel_trisc_roles[{}] = {{{}}};\n}}\n\n",
+                       roles.size(),
+                       fmt::join(
+                           roles | std::views::transform([](uint8_t r) { return fmt::format("0x{:x}u", r); }), ", "));
+    }
 
     // Emit Includes:
     // Support get_token_if_present() helper.

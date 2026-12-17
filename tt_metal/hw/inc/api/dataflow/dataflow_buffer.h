@@ -490,6 +490,10 @@ private:
     void pop_front_impl(uint16_t num_entries);
     uint32_t get_write_ptr_impl() const;
     uint32_t get_read_ptr_impl()  const;
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_TRISC) && !DFB_IS_COMPUTE_MATH
+    // DFB_TRISC_ROLE_* bits: the kernel's compile-time table when it has this DFB, else the runtime mask.
+    uint8_t trisc_roles() const;
+#endif
 
     // On a TRISC, set this thread's counters to the PrefetcherPipe's saved position.
     template <dfb::AccessPattern TokPap, dfb::AccessPattern TokCap>

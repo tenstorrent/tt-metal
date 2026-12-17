@@ -115,7 +115,8 @@ KernelResourceBindings ResolveKernelResourceBindings(
             resources.dfbs.relay_pipe_id,
             collected.dfb_by_name,
             resources.dfbs.id,
-            resources.dfbs.patterns),
+            resources.dfbs.patterns,
+            resources.dfbs.trisc_roles),
         .semaphores = MakeSemaphoreBindingHandles(
             kernel_spec, collected.semaphore_binders, resources.semaphores.id, resources.semaphores.scope),
         .prefetcher_pipes = {}};

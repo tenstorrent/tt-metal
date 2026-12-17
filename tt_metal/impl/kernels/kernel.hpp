@@ -126,6 +126,8 @@ struct DataflowBufferBindingHandle {
     bool consumes = false;
     uint8_t pap = 0;
     uint8_t cap = 0;
+    // DFB_TRISC_ROLE_* bits (Quasar): which TRISC consumes and which produces the DFB.
+    uint8_t trisc_roles = 0;
     // Watcher: the nodes the DFB's address is reserved on, as rectangles in NoC coordinates. Empty without Watcher NoC
     // sanitizing, and for a DFB borrowed from an interleaved tensor: that tensor holds the address in every L1 bank, so
     // no node set narrower than the whole grid limits a multicast into it.
@@ -395,7 +397,8 @@ public:
                                                      uint8_t prefetcher_pipe_id,
                                                      const std::optional<LLKMetadata>&,
                                                      uint8_t pap,
-                                                     uint8_t cap)>&) const override;
+                                                     uint8_t cap,
+                                                     uint8_t trisc_roles)>&) const override;
     void process_semaphore_binding_handles(
         std::function<
             void(const std::string& accessor_name, uint16_t semaphore_id, SemScope scope, uint32_t total_binder_harts)>)

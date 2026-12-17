@@ -178,6 +178,9 @@ void verify_dfb_global_header_participation(
 void verify_dfb_hart_blobs(
     std::span<const uint8_t> config_bytes, const std::vector<std::shared_ptr<DataflowBufferImpl>>& dfbs_on_core);
 
+// DFB_TRISC_ROLE_* bits for this config: which TRISC consumes and which produces the DFB (Quasar).
+uint8_t tensix_trisc_mask_for(const DataflowBufferConfig& config);
+
 // Packed Quasar config size for [prefix | DM1 blobs | DM0 blobs | layouts], including L1 transfer padding.
 uint32_t compute_dfb_config_serialized_size(
     const std::vector<std::shared_ptr<DataflowBufferImpl>>& dfbs_on_core);
