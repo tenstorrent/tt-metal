@@ -5060,6 +5060,10 @@ std::optional<std::pair<double, Chunk>> plan_batched(
     const uint32_t bl1 = f_bl1 >= 0 ? uint32_t(f_bl1) : 0u;
     const bool inplace = (bl1 & BL1_INPLACE) && kw.l1bps > 0;
     std::map<std::tuple<int64_t, int64_t, int64_t, bool, bool, bool>, L1Links> link_cache;  // NWT-3: l1_link_flits
+    // PV: an L1 weight's tie preference (DESIGN §2.0 "Ties"): within TIE, the lower per-core critical path (core, below).
+    // At a die-wide bound (L1_SAT, the links) every candidate prices the same; measured on GDN B384: SPLIT on 96 cores
+    // 28.4 us (286156) vs 64 cores 30.8 (288959), the 96-core one's cores have less own work
+    double last_core = 0.0, best_core = 0.0;
     for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
         // (PV: the in-place batch-sharded weight needs pcn = N, also above 16: Q K^T with K^T sharded, N = S)
         const bool pcn_inplace = kw.l1b && kw.l1bps && pcn == int64_t(Nt);
@@ -5171,6 +5175,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         const double serve = v_in ? 0.0
                                                   : lat + double(B) * Kt * Nt / double(std::max<uint32_t>(1, kw.l1b)) *
                                                               (double(noc::T_SVC_L1) + fw) + tail;
+                        last_core = core;
                         double tc = std::max({core, dram_c, sat, serve});
                         if (!best || batched_period(tc, fk, uint32_t(cores), 4) < best->first * (1 - TIE)) {
                             const auto key = std::make_tuple(pcn, G, v_split ? ibw : 0, v_split, v_in, v_n0);
@@ -5287,7 +5292,9 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                                                           serve_w_us + lat0 + tail}),
                                                 uint32_t(cores));
                     }
-                    if (!best || t < best->first * (1 - TIE)) {
+                    const bool l1_tie = kw.l1b && best && t <= best->first * (1 + TIE) && last_core < best_core * (1 - TIE);
+                    if (!best || t < best->first * (1 - TIE) || l1_tie) {
+                        best_core = last_core;
                         Chunk ch;
                         ch.cfg.grid_x = uint32_t(s);
                         ch.cfg.grid_y = uint32_t(G);
