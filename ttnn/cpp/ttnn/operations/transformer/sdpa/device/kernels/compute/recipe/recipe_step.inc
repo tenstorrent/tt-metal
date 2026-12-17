@@ -614,7 +614,7 @@ ALWI void normalize_row_streaming_body(uint32_t cur_sum_cb, uint32_t cur_out_cb,
 
                 CircularBuffer(scratch_cb).reserve_back(1);
                 tile_regs_acquire();
-                matmul_block_no_mop(norm_sum_cb, col_identity_cb, 0, 0, 0, false, N, 1, N);
+                recipe_matmul_block_no_mop(norm_sum_cb, col_identity_cb, 0, 0, 0, false, N, 1, N);
                 if constexpr (recipe::sink) {
                     recipe_sink_load_max(recipe_sink_max_cb, 1);
                     MATH((SFPU_UNARY_CALL(
@@ -1674,13 +1674,12 @@ static SDPA_RECIPE_COLD bool sdpa_inner_loop_step(
                 for (uint32_t row = 0; row < Sq_chunk_t; row += 4) {
                     const uint32_t rows = Sq_chunk_t - row < 4 ? Sq_chunk_t - row : 4;
                     if (rows != 4) {
-                        UNPACK((llk_unpack_AB_matmul_init(cb_qkt_im, cb_col_identity, 0, 1, rows, KT_stride)));
+                        recipe_unpack_mm_init(cb_qkt_im, cb_col_identity, false, 1, rows, KT_stride);
                         denominator_init(rows);
                     }
                     tile_regs_acquire();
                     for (uint32_t col = 0; col < active_Sk; ++col) {
-                        UNPACK((llk_unpack_AB_matmul(
-                            cb_qkt_im, cb_col_identity, row * KT_stride + col, 0, 1, rows, KT_stride)));
+                        recipe_unpack_mm(cb_qkt_im, cb_col_identity, row * KT_stride + col, 0, 1, rows, KT_stride);
                         MATH((llk_math_matmul<denom_fidelity, MM_THROTTLE>(0, 1, rows)));
                     }
                     tile_regs_commit();

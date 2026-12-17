@@ -272,17 +272,24 @@ static SDPA_FUSED_CHUNK_ATTR void sdpa_fused_chunk(
                 uint32_t in0_index = row0 * DHt;
                 uint32_t in1_index = col0;
                 srcb_to_q();
+                if constexpr (kRecipeUnpackK) {
+                    recipe_unpack_mm_k(cb_q_in, cb_kt_in, in0_index, in1_index, w, h, DHt, DHt, KT);
+                }
                 for (uint32_t inner = 0; inner < DHt; ++inner) {
                     if constexpr (!recipe::lofi && recipe::qk_short_srca_tiles > 0) {
                         // srcA without low mantissa bits (recipe_config.hpp): one fidelity phase on those inner tiles.
-                        UNPACK((llk_unpack_AB_matmul(cb_q_in, cb_kt_in, in0_index, in1_index, w, h, DHt)));
+                        if constexpr (!kRecipeUnpackK) {
+                            recipe_unpack_mm(cb_q_in, cb_kt_in, in0_index, in1_index, w, h, DHt);
+                        }
                         if (inner < recipe::qk_short_srca_tiles) {
                             MATH((llk_math_matmul_no_mop<MATH_FIDELITY, MM_THROTTLE, 1>(cb_q_in, cb_kt_in, 0, w, h)));
                         } else {
                             MATH((llk_math_matmul_no_mop<MATH_FIDELITY, MM_THROTTLE>(cb_q_in, cb_kt_in, 0, w, h)));
                         }
+                    } else if constexpr (kRecipeUnpackK) {
+                        MATH((llk_math_matmul_no_mop<MATH_FIDELITY, MM_THROTTLE>(cb_q_in, cb_kt_in, 0, w, h)));
                     } else {
-                        matmul_block_no_mop(cb_q_in, cb_kt_in, in0_index, in1_index, 0, true, w, h, DHt);
+                        recipe_matmul_block_no_mop(cb_q_in, cb_kt_in, in0_index, in1_index, 0, true, w, h, DHt);
                     }
                     in0_index++;
                     in1_index += KT;
@@ -291,7 +298,7 @@ static SDPA_FUSED_CHUNK_ATTR void sdpa_fused_chunk(
                 // - m_ref: M (row r's m in column 0) x (-e0 transposed: -1 in row 0). Both operands are exact in one
                 // fidelity phase (m_ref has 7 significant bits for srcB, -1 has one for srcA), so a HiFi build replays
                 // its image once here, and only its inner 0-15 half (the rest multiplies zeros).
-                UNPACK((llk_unpack_AB_matmul(prev.max, neg_unit_cb, row0, 0, w, h, 1)));
+                recipe_unpack_mm(prev.max, neg_unit_cb, row0, 0, w, h, 1);
                 // A LoFi image has no halves; this keeps FAST's matmul instantiations (and code size) as they were.
                 constexpr bool m_inner_half = !recipe::lofi;
                 MATH((llk_math_matmul_no_mop<MATH_FIDELITY, MM_THROTTLE, 1, m_inner_half>(
