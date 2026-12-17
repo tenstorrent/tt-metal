@@ -27,7 +27,7 @@ MINIMAX_H3_LCM_DEVICE_STEP unset.
   them needs a `REFINE_SOUND_ON` row (4,4,1,"euler") / (5,5,1,"euler") on ltx-rt (a follow-up of a landing, not done here).
   In the job the driver answers `refine_sound_listed` with yes for a cell that sends T2062_SOUND_ROW=1.
 
-## Jobs (yyz2-c21u08, tt-buddy's broker, send.sh, each 570 s, preemptable, BROKER_BOX_QUIET=1)
+## Jobs (planned for yyz2-c21u08; sent on blx04 through its broker, each 570 s, preemptable: see State)
 
 - j1: srv, fast31a, e41, e51, e31cs; seeds 42-44 single clips, exported with sound (15 kept clips; about 449 s planned).
 - j2: fast31x10, e41x10, e51x10: 10 requests at once each, seeds 42-51 (about 414 s planned).
@@ -42,7 +42,31 @@ drive2062.py (cells, single clips), b10_2062.py (10 at once), run2062-box.sh (th
 (job files, inputs, tree-0f426385c2fe as hard links of the lane's tree-d6bd9cd803a3 + 4 files), chain2062-box.sh
 (j1 -> j2 -> j3, copy back to /home/smarton/fasth3/data/t2062/out/<job>, state file box-chain.state there).
 
-## State
+## State (03:20 PST 12-17)
+- Box: blx04, through its broker (coordinator update 03:10 PST: the route to yyz2-c21u08 is down, loopback forward
+  refused; tests 03:05, 03:10 and 03:14 PST). Nothing of this task was staged on the lane (stage job rc 7, no ledger
+  entry needed). yyz2-c31u02's route is down too.
+- blx04 kit (copies in /home/smarton/fasth3/data/t2062/job/): run2062.sh (the job body: `bash run2062.sh <budget s>
+  <job>-<try> [check]`, exit 0 done, 7 cut: send again, 6 failed, 3 missing file), blx04-submit.sh (the template,
+  names changed), chain2062.sh (`bash chain2062.sh <name> j1:3 j2:3 j3:3`), env2062.yaml. Tree
+  /home/smarton/fasth3/data/t2055/tree-0f426385c2fe, build 91b739f8f40b. Collect-only check of j1, j2, j3 passed there.
+- Chain: detach name `t2062-blx04` of run 8367 (`bash chain2062.sh c1 j1:3 j2:3 j3:3`), due 07:15, reason line as the
+  coordinator wrote it. State: /home/smarton/fasth3/data/t2062/{c1.state, chain.log, chain-steps.log, c1.done (the
+  chain's rc)}; rows and clips: /home/smarton/fasth3/data/t2062/out/<job>/.
+- Read kit (copies of task 2055's, names changed): after2062.sh, gate2062.py, pairs2062.py, judge2062.py, secs2062.py,
+  rows2062.py, pic2062.py, misses2062.py, crop2062.py, flk2062.py, flkframes2062.py, stage-pic2062.sh,
+  stage-flk2062.sh, words2062.sh; PASS-LINES.md is task 2055's written lines, unchanged.
 
-- 03:05 PST 12-17: kit written, nothing staged or sent yet. Next: stage under `ttp lock --cpu yyz2-c21u08`, ledger
-  entries, first reply to 66b2e2f9d47efc9b, scale note, `ttp detach t2062-box ... chain2062-box.sh`.
+## Next step
+1. When j1 is done (`out/j1/done`): `python3 tt-project/t2062/gate2062.py /home/smarton/fasth3/data/t2062/out/j1
+   fast31a e41 e51 e31cs`; pairs first (pairs2062.py, 8 + 3 left, recipe right) into
+   /home/smarton/fasth3/private/t2062/pairs/, `sha256sum` of the raw clips there, then `ttp note "FIRST: ..."`.
+2. Reads: `STAMP="blx04 12-17 0f426385c2fe" AFTER_PARTS=local bash tt-project/t2062/after2062.sh j1 fast31a e41 e51
+   e31cs` (the remote parts need yyz2-c31u02's route; if it stays down those CPU reads go one at a time through
+   harness/bin/fasth3-cpu here; no CPU job on yyz2-d26u08 03:45-08:15 PST). VBench: `fasth3-score --device --list`.
+3. After j2 and j3: batch rows with tt-project/t2021/read2021.py (10 at once, e2e/10), secs2062.py, chip clock and
+   load1 from each run log; run-to-run figure from the two 3 + 1 blocks with the same settings (fast31a, e31cs).
+4. Second reply to note 66b2e2f9d47efc9b with the rows, the pairs folder and the result paths; receipts for o1128 and
+   o1129; result.json with `message`, `cells`, `no_push`.
+- A landing of 4 + 1 or 5 + 1 would need REFINE_SOUND_ON rows (4,4,1,"euler") / (5,5,1,"euler") and a colour row or
+  the key MINIMAX_H3_REFINE_COLOR=const (a follow-up, not part of this task).
