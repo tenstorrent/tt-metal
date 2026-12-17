@@ -9353,6 +9353,86 @@ Priced 98.0 (10 % over the device); the forced 2D neighbours are priced within 0
   block reads only half the banks (K rows k0..k0 + 3 sit in banks 0-3 or 4-7), so the per-block door load is twice
   Rb / nb on alternating door halves, a mechanism neither price has.
 
+### 2.47 A pinned clock; math_approx_mode honoured (CLK / PIN, 2026-12-17)
+
+**Why.** Some models run prefill with AICLK forced (tt_umd `arc_msg 0x33`, the method of the forced-clock power study).
+The die then runs at that clock whatever its load, so the TDP contour (§2.10: f as a function of activity) is the wrong
+model: the planner must price every candidate at the forced clock.
+
+**Decision.**
+- `amm.set_clock(device, mhz)` (binding `automatmul_set_clock`; `None` clears) and `AMM_AICLK_MHZ=<mhz>` (read at a
+  device's first sight, `die_contour.cpp new_device`). Precedence: the API pin, then the environment, then the contour
+  chain (AMM_DIE_CONTOUR, the cache, the 75 W Galaxy record, the QB2 default). Range F_MIN..F_MAX (800..1350 MHz);
+  anything else, or a value that is not a number, is a ValueError. `amm.clock(device)` reports the pin and its source.
+  Setting a pin does not touch the device's clock.
+- The model is process-wide, as the contour (`clk::set_pin`): every seen device pinned -> the clock is the lowest pin,
+  flat (`clk::clock` returns it, `clk::curve` is one flat piece, `fixed_clock` returns it at once); some seen device not
+  pinned -> the slowest die, min(pin, contour) (`cap_curve`: each contour piece split where it crosses the pin). The
+  regula falsi (`solve_clock`) needs no case: act() returns the pin p, so below F_MAX the bracket's low end is p with
+  g(p) = 0 after two runs (F_MAX, then p), the same path as a contour flat at p; at F_MAX one run. That matters:
+  BANDS and ROWS carry state from one clock iteration to the next (each bank's busy fraction ub, §2.38), so a one-run
+  shortcut gave other prices (l70_wo prep 6.773 one run vs 6.689 two runs at 1.35 GHz).
+- The pin (GHz and the all-pinned flag) is in the plan-cache keys (native_matmul `Key`, ccl `call_key`): a new pin
+  re-plans on the next call, a switch back is a cache hit; no generation bump. Program keys change only through the
+  plan (the pin is in no program). No pin: every key, plan and price is the earlier tree's.
+- Logging (DROPIN_AUDIT item 17): log_info once per device at first sight: the pinned clock and its source, or the
+  contour's source (AMM_DIE_CONTOUR, the die's cache record, the Galaxy default, the QB2 default; a cache record that is
+  present but rejected for its firmware / TDP / format is named), and the TDP limit read; every set_clock change.
+
+**What runs on which clock (the check).** Every cycle term of the cost models (Tensix, NoC links and flits, request
+issue, door ingest, dispatch cycles) is converted at the clock being tried, so it follows the pin through the `clk::`
+lookups. Two places priced at F_MAX outside a solve now take `clk::price_clock()` (the pin, else F_MAX, so no change
+without a pin): the batched and sparse prices (`cost2d plan_batched / plan_sparse`) and the CCL worker placement's
+Ethernet stream rates (`ccl::choose_workers`, which defaulted to 1.35). Bounds evaluated at F_MAX stay valid lower
+bounds at any pin (every term is a + b / f, b >= 0). The GDDR side runs on its own clock and is priced in time, as it
+should be: the channel rate CH_GBPS (B per AICLK cycle = CH_GBPS / f, `noc::ch_bclk`), CH_GBPS_NOC1, CH_PG_GBPS,
+CH0_GBPS + REQ_A_NS (per-request bank occupancy), the il door's channel time (`il_req` door_gbps), door_kresp's N15
+grid. Not converted (open, §4 PIN-1): measured latencies and floors kept in microseconds although most of their
+mechanism is on AICLK (L_L1_US 0.25, L_PAGE_DRAM(_US) 0.43 / 0.5, L_PAGE_L1 0.37, L_RD_IN1 0.32, L_WR_US 0.3,
+L_NOC_US 0.1, ROWS_FIXED_US 1.45, the launch floors DISP_E / DISP_CB and FLOOR_A / B, OVH_A / B, XRD_LOOP_US 0.126,
+CONV_FIXED_US; the aggregate ROWS_DRAM_GBPS 365). They were measured at ~1.35 GHz; under a pin below it they are
+under-priced by up to (1.35 / f - 1) of their AICLK share. Converting them to cycles moves default prices too (the
+contour's clock is below 1.35 on most loaded cells), so it needs its own measured A / B, not this change.
+
+**Offline (krn7's pharn / krn_audit built from this tree, stub headers; scratchpad clk/tools).**
+- No pin: the 830 runs (332 release + 498 per-die) bit-identical to d931bc7f9ec (= ed7043f203c's planner): every pick
+  and every price as hex floats.
+- Pinned 1350 vs the default contour, the 332 release runs: 57 picks change (35 2D, 13 1D, 6 2D native, 3 BANDS; no mode
+  change); price pin / default median 0.868 (QB2 0.941, Galaxy 0.718: the 75 W Galaxy contour sits near 0.8 GHz under
+  load), min 0.594, max 1.013 (l70_wo prep: one run at F_MAX against the contour path's two, the ub iteration above).
+  Pinned 800: 71 picks change (1 mode: t5120_m128 prep BANDS -> 1D at 1350, BANDS at 800), median x1.27, max x1.68.
+  Pinned 1000: 77 change (5 modes). Per-file list: scratchpad clk/tools/rel332_pin1350.txt.
+- 800 vs 1350 MHz on the same signatures: prices x1.25 (DRAM-bound decode: il_head prep) to x1.68 (compute-bound:
+  q27_gateup_p4k); one above the clock ratio 1350 / 800 = 1.6875: sub84_m32 prep x1.6893 (1D pcn 3 at 1350, pcn 4 at
+  800, so the 1350 pick's own price at 800 rises more than 1 / f: some 1D term is not of the a + b / f form, +0.1 %,
+  not traced); picks move (K 5120 N 5120 bf8 prep at M 128 / 192: the 1D configuration, pcn / ibw / cores, on all four
+  QB2 harvests of the suite).
+- DRAM audit (krn_audit, 830 runs): no pin 858 programs, pinned 1350 / 800 856 each: doors OK under both tables,
+  0 response-VC lock exposures, fences OK.
+- Planning, cold, 8 runs in parallel on the Mac: no pin median 5.8 ms, p90 14.3, max 79.9; pinned 1350 4.4 / 10.1 /
+  53.5; 800 6.0 / 12.2 / 64.0 (a flat curve skips the fixed-point brackets).
+
+**Tests.** `test_automatmul_use.py::test_use_pinned_clock` (device; planner only, the clock untouched): 800 vs 1350 on
+K 5120 N 5120 at M 128 / 192: every price rises by at most 1350 / 800, a pick moves, the pin is in the plan-cache key
+(no re-plan on a switch back), None restores the contour's plans, 799 / 1351 / NaN raise ValueError.
+
+**math_approx_mode (task 2).** A fused silu / sigmoid / gelu / gelu_tanh / SwiGLU on a bf16 (bf8 / bf4) output ran
+form H whatever the caller's compute_kernel_config said (DROPIN_AUDIT item 19). Now `math_approx_mode=False` runs
+tt-metal's fp32-accurate SFPU code (the ACT_FAST=0 form: `hw::act_variant(key, odt, exact)`), True runs form H.
+- Default (no compute_kernel_config): form H. tt-metal's matmul treats no config as math_approx_mode=False
+  (`matmul_device_operation.cpp`: init_device_compute_kernel_config(..., default_approx_mode=false)), and a
+  WormholeComputeKernelConfig defaults to True. Form H is within 1 bf16 ulp of fp32-accurate and as accurate as
+  tt-metal's accurate code on the release suite (`test_fast_accuracy`: correctly rounded share within 2.5 points, rms
+  within 12 %, max ulp within 2), and far more accurate than its approximate code, so it stays the default (and the
+  release's prices and programs do not move).
+- Keyed like fp32_dest_acc_en (ISR-7): a layout copy with `act_exact` (`automatmul_layout_numerics`, Python
+  `with_numerics(dst_fp32, act_exact)`), its own plan cache; not in the layout's content hash: the activation's form
+  bits (epi.act p2) are already in the program hash, and the pricing reads them (the accurate forms' SFPU cycles).
+- `test_automatmul_act_fast.py::test_math_approx_mode`: silu / sigmoid / gelu at M 32 / 256, approx False / True,
+  automatmul vs ttnn.linear with the same config on the same tensors (bf16 ulps against the fp64 golden), and each
+  output bit-identical to its reference program (ACT_FAST=0, or the default call).
+- packer_l1_acc and dst_full_sync_en stay accepted and ignored (coordinator's decision pending).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -11283,6 +11363,17 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   read the same within-bank offset from pcn banks instead of pcn offsets from one bank, or permute the shard
   assignment of the writers) would remove the 2 x link load; the read side then reads from more banks per sender
   (the 2D_RESP link term prices that trade). Price both with out_l1_link_cycles before building.
+
+- **PIN-1 (2026-12-17, §2.47): microsecond latencies with an AICLK mechanism.** L_L1_US, L_PAGE_DRAM(_US), L_PAGE_L1,
+  L_RD_IN1, L_WR_US, L_NOC_US, ROWS_FIXED_US, the launch floors (DISP_E / DISP_CB, FLOOR_A / B, OVH_A / B),
+  XRD_LOOP_US, CONV_FIXED_US were measured at ~1.35 GHz and are priced as fixed times; NoC hops, L1 access, the
+  dispatcher and the RISC loops in them run on AICLK. Under a pin below 1.35 (and on the contour, where the clock is
+  usually below 1.35 under load) they are under-priced by up to 1.35 / f - 1 of their AICLK share. Fix: split each into
+  its GDDR / host part (time) and its AICLK part (cycles), measured at two pinned clocks (a device clock change: needs
+  the user's OK). It moves default prices, so it lands with its own offline diff and A / B.
+- **PIN-2 (2026-12-17, §2.47): no measurement at a pinned clock yet.** The CLK device check ran at the default clock (the
+  user had not approved clock changes): the pinned plan at the cell's stamped clock against the measured time. Pinned
+  800 / 1000 / 1350 against measured needs a job that forces AICLK (arc_msg 0x33) and releases it, with the user's OK.
 
 ## 5. Contradictions between sources (latest state)
 

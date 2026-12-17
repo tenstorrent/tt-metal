@@ -398,3 +398,54 @@ def test_swiglu_matches_unfused(device, M, wdt, fid):
     rel = float(d.norm() / ref.double().norm())
     print(f"SWIGLU_FOLD {wdt} M={M}: rel {rel:.2e}")
     assert rel < 4e-3, rel  # bf16 output rounding (~1.7e-3 rms) + the fast sigmoid
+
+
+# ---------------------------------------------------------------------------------------------- math_approx_mode (CLK)
+@pytest.mark.parametrize("act", ["silu", "sigmoid", "gelu"])
+@pytest.mark.parametrize("M", [32, 256])
+@pytest.mark.parametrize("approx", [False, True])
+def test_math_approx_mode(device, act, M, approx):
+    """CLK task 2 (DESIGN.md §2.47): compute_kernel_config.math_approx_mode is honoured for a fused activation on a bf16
+    output. False runs tt-metal's fp32-accurate forms (the ACT_FAST=0 program: bit-identical to it); True runs form H
+    (the default program: bit-identical to a call without a config). Each against ttnn.linear with the same config on
+    the same tensors: automatmul as accurate or more (bf16 ulps against the fp64 golden, as test_fast_accuracy)."""
+    K, N = 2560, 2048  # N tiles % 8 == 0: the plain DRAM-interleaved bf16 weight is read in place
+    torch.manual_seed(0)
+    w_t = (torch.randn(K, N) / math.sqrt(K)).bfloat16().float()
+    t = ttnn.from_torch(w_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    torch.manual_seed(1)
+    a_t = (torch.randn(1, 1, M, K) * 2.0).bfloat16().float()
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    ckc = ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
+                                                 math_approx_mode=approx, fp32_dest_acc_en=True, packer_l1_acc=True)
+    g = gold64(act, a_t.reshape(M, K).double() @ w_t.double())
+
+    def amm_call(**kw):
+        y = amm.linear(a, t, activation=act, **kw)
+        out = ttnn.to_torch(y).float().reshape(M, -1)
+        ttnn.deallocate(y)
+        return out
+
+    got = amm_call(compute_kernel_config=ckc)
+    yt = ttnn.linear(a, t, activation=act, compute_kernel_config=ckc)
+    tt = ttnn.to_torch(yt).float().reshape(M, -1)
+    ttnn.deallocate(yt)
+    # the form that ran: the same program as the debug hook's reference (ACT_FAST=0) or the default (form H)
+    if approx:
+        ref = amm_call(compute_kernel_config=None)
+    else:
+        with Env(fast=0):
+            ref = amm_call(compute_kernel_config=None)
+    w = amm._raw_weight(t, "HiFi4")
+    copies = w.__dict__.get("_dst_copies", {})
+    assert (copies.get((True, True)) is not None) == (not approx), copies
+    if not approx:
+        assert copies[(True, True)].layout.act_exact
+    s, r, q = ulp_stats(got, g), ulp_stats(ref, g), ulp_stats(tt, g)
+    print(f"APPROX {act} M={M} approx={approx}: amm {s} | ref form {r} | ttnn.linear {q}")
+    assert torch.equal(got, ref), f"math_approx_mode={approx} did not run the expected form"
+    assert s["nonfinite"] == 0, s
+    assert s["exact"] >= q["exact"] - 0.025, (s, q)
+    assert s["rel_rms"] <= q["rel_rms"] * 1.12, (s, q)
+    assert s["max_ulp"] <= q["max_ulp"] + 2, (s, q)
+    ttnn.deallocate(a)
