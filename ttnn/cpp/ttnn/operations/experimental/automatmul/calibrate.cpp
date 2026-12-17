@@ -55,7 +55,8 @@ namespace ttnn::experimental::automatmul {
 namespace clk = ttnn::experimental::prim::automatmul::clk;
 using namespace tt::tt_metal;
 
-namespace {
+// CAL: a named namespace (unity builds put this file in one translation unit with others: NB, upload, ...)
+namespace cal_detail {
 // the probe's blocking (_clockcal._Probe): one output block of pcm x pcn tiles per core, K = ibw x nb tiles, 1x4 subblocks
 constexpr uint32_t PCM = 4, PCN = 8, IBW = 8, NB = 8, SH = 1, SW = 4, NS = 2;
 constexpr uint32_t KT = IBW * NB, ABLK = PCM * IBW, WBLK = IBW * PCN, NOUT = PCM * PCN;
@@ -306,7 +307,7 @@ double round_to(double v, int digits) {
     const double s = std::pow(10.0, digits);
     return std::round(v * s) / s;
 }
-}  // namespace
+}  // namespace cal_detail
 
 const std::vector<std::pair<std::string, std::string>>& calibrate_precisions() {
     // _clockcal.PRECISIONS: the six fp32-Dst precisions, then their bf16-Dst ("|d16", ISR-7) probes
@@ -325,8 +326,8 @@ std::string calibrate(tt::tt_metal::distributed::MeshDevice* device, const Calib
     const auto& precs = opt.precisions.empty() ? calibrate_precisions() : opt.precisions;
     std::vector<int> ns;
     for (int n : opt.cores.empty() ? std::vector<int>{16, 32, 55, 66, 77, 88, 99, 110, 120} : opt.cores) {
-        auto it = grids().find(n);
-        if (it == grids().end()) {
+        auto it = cal_detail::grids().find(n);
+        if (it == cal_detail::grids().end()) {
             throw std::invalid_argument("automatmul.calibrate: core count " + std::to_string(n) +
                                         " is not a probe point (16, 32, 55, 66, 77, 88, 99, 110, 120)");
         }
@@ -339,12 +340,12 @@ std::string calibrate(tt::tt_metal::distributed::MeshDevice* device, const Calib
         if (dt != "bf16" && dt != "bf8" && dt != "bf4") {
             throw std::invalid_argument("automatmul.calibrate: dtype must be bf16, bf8 or bf4, got " + dt);
         }
-        fidelity_of(fid.substr(0, fid.find('|')));
+        cal_detail::fidelity_of(fid.substr(0, fid.find('|')));
     }
     if (ns.empty()) {
         throw std::invalid_argument("automatmul.calibrate: no probe point fits this device's grid");
     }
-    Probe pr{device, opt.kernel_dir, {}, std::nullopt};
+    cal_detail::Probe pr{device, opt.kernel_dir, {}, std::nullopt};
     nlohmann::json pts = nlohmann::json::object();
     if (opt.warm_s > 0 && !precs.empty()) {  // full-grid load before the first point (a cold die reads fast, §1.8)
         pr.point(*std::max_element(ns.begin(), ns.end()), precs[0].first, precs[0].second,
@@ -355,7 +356,7 @@ std::string calibrate(tt::tt_metal::distributed::MeshDevice* device, const Calib
         row = nlohmann::json::array();
         for (int n : ns) {
             const auto [f, cyc] = pr.point(n, dt, fid, secs, settle);
-            row.push_back({n, round_to(f, 5), round_to(cyc, 4)});
+            row.push_back({n, cal_detail::round_to(f, 5), cal_detail::round_to(cyc, 4)});
             if (opt.verbose) {
                 log_info(tt::LogOp, "automatmul calibrate: {} {} {} cores {:.4f} GHz {:.3f} cycles per pair", dt, fid, n, f,
                          cyc);
@@ -409,9 +410,9 @@ std::string calibrate(tt::tt_metal::distributed::MeshDevice* device, const Calib
     }
     rec["tdps_w"] = tj;
     rec["devices"] = device->num_devices();
-    rec["created"] = now_utc();
-    rec["probe"] = {{"kernel", "clk_mm2d.cpp"}, {"pcm", PCM}, {"pcn", PCN}, {"ibw", IBW}, {"nb", NB},
-                    {"sub", {SH, SW}}, {"secs", {secs.first, secs.second}}, {"settle", settle}, {"init", "randn"},
+    rec["created"] = cal_detail::now_utc();
+    rec["probe"] = {{"kernel", "clk_mm2d.cpp"}, {"pcm", cal_detail::PCM}, {"pcn", cal_detail::PCN}, {"ibw", cal_detail::IBW}, {"nb", cal_detail::NB},
+                    {"sub", {cal_detail::SH, cal_detail::SW}}, {"secs", {secs.first, secs.second}}, {"settle", settle}, {"init", "randn"},
                     {"by", "amm.calibrate (C++)"}};
     rec["points"] = pts;
     const auto c = clk::contour_from_record_json(rec.dump());
