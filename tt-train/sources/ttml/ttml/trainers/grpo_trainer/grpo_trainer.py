@@ -65,12 +65,17 @@ class RolloutBatch:
             log pi_old(a_t | s_t): the full-vocab log_softmax of logits / temperature
             (unscaled at temperature 0), without top_k/top_p. Padding positions are don't-care; the
             trainer masks them out.
+        loss_mask: Optional [B, max_completion_length] float32 binary mask
+            (1.0 for model-generated assistant tokens, 0.0 for environment/tool
+            observation tokens and padding). When ``None``, every completion
+            token is treated as model-generated (single-turn behavior).
     """
 
     weight_version: int
     prompts: List[List[int]]
     completions: List[List[int]]
     logprobs: np.ndarray
+    loss_mask: Optional[np.ndarray] = None
 
 
 class RolloutSampler(ABC):
@@ -941,6 +946,7 @@ def layout_microbatch(
     prompts: List[List[int]],
     completions: List[List[int]],
     pad_token: int,
+    loss_mask_rows: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     """Right-padded next-token layout for one micro-batch.
 
@@ -948,9 +954,11 @@ def layout_microbatch(
     prediction: ``inputs[i, :L] = seq[:-1]`` and ``targets[i, :L] = seq[1:]``
     with ``L = len(seq) - 1``; pad tokens fill ``[L, Tp)``. Completion token
     ``j`` is therefore predicted at column ``len(prompts[i]) - 1 + j``, which is
-    where ``mask`` is 1.0. ``Tp`` is the tile-rounded max ``L`` over the
-    micro-batch. Padding only on the right means a plain causal mask keeps real
-    tokens from attending to pads.
+    where ``mask`` is 1.0 (or ``loss_mask_rows[i, j]`` for multi-turn rollouts,
+    masking out tool/environment observation tokens while keeping them in causal
+    context). ``Tp`` is the tile-rounded max ``L`` over the micro-batch.
+    Padding only on the right means a plain causal mask keeps real tokens from
+    attending to pads.
 
     Returns ``(inputs [B, Tp] uint32, targets [B, Tp] uint32, mask [B, Tp] float32, Tp)``.
     """
@@ -969,7 +977,11 @@ def layout_microbatch(
         L = len(seq) - 1
         inputs[i, :L] = np.asarray(seq[:-1], dtype=np.uint32)
         targets[i, :L] = np.asarray(seq[1:], dtype=np.uint32)
-        mask[i, len(p) - 1 : len(p) - 1 + len(c)] = 1.0
+        start = len(p) - 1
+        if loss_mask_rows is not None:
+            mask[i, start : start + len(c)] = loss_mask_rows[i, : len(c)]
+        else:
+            mask[i, start : start + len(c)] = 1.0
     return inputs, targets, mask, Tp
 
 
@@ -1630,7 +1642,8 @@ class GRPOTrainer:
         micro_batch_logprobs = []
         for i, (p, c) in enumerate(iter_micro_batch(batch.prompts, batch.completions, mb)):
             rows = slice(i * mb, i * mb + len(c))
-            inputs, targets, mask_np, Tp = layout_microbatch(p, c, self._pad_token)
+            loss_mask_rows = batch.loss_mask[rows] if batch.loss_mask is not None else None
+            inputs, targets, mask_np, Tp = layout_microbatch(p, c, self._pad_token, loss_mask_rows=loss_mask_rows)
             old_np = place_old_nlog_probs(p, c, batch.logprobs[rows], Tp)
             nlog_new = self._compute_policy_nlog_probs(inputs, targets)
             self._compute_loss_and_backward(nlog_new, mask_np, old_np, advantages_np[rows], global_len)
