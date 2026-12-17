@@ -112,6 +112,11 @@ T text, FL first + last, V voice. Seconds are per 10 s clip at 6 forwards unless
 
 Never run and with no device path: the card's INT8 weights (W8A8 + low-rank). Fewer than 4 forwards: not on record.
 
+Correction ([task 2050](http://127.0.0.1:18701/#task=2050), 21:00 PST 12-16, [sizing](../t2050/EXACT-CUTS.md)): row 5 is not
+byte-equal (task 1809 job 5: pair PSNR 25.5-30.1 dB with the pins on the voice form); row 9's exact part is
+0.02-0.03 s (0.15-0.19 s is the phase's ceiling); row 11 is at most 0.05 s, new inputs only. Exact levers together:
+about 0.15-0.4 s, not 0.5-1.0 s; the lines below are 0.3-0.6 s too kind.
+
 gap: 15.40 s against 8.0 s = 7.40 s. Every byte-equal lever together (rows 5, 9-13): about 0.5-1.0 s. With the
 small first forward on top (*est* 1.0-1.4 s): about 13.0-13.9 s on the voice form. **Gap left: 5.0-5.9 s.**
 
