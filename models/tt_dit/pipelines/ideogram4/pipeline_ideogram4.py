@@ -133,7 +133,7 @@ from ...reference.ideogram4.constants import IMAGE_POSITION_OFFSET, QWEN3_VL_ACT
 from ...reference.ideogram4.dequant import dequant_fp8_state_dict
 from ..cfg import create_submeshes
 from ..events import DenoiseStep, PipelineEventCallback, SectionEnd, SectionStart, null_callback
-from ..pipeline_api import PipelineAPIMixin
+from ..pipeline_api import PipelineAPIMixin, base_device_params, finish_device_params, lookup_preset
 from . import policy
 
 # Opt-out switch for the bf16 dequant cache (default on). Dequantizing the fp8
@@ -246,11 +246,7 @@ _PRESETS: dict[tuple[int, ...], dict] = {
 
 
 def _preset(mesh_shape) -> dict:
-    preset = _PRESETS.get(tuple(mesh_shape))
-    if preset is None:
-        known = ", ".join(map(str, sorted(_PRESETS)))
-        raise ValueError(f"no Ideogram4 preset for mesh shape {tuple(mesh_shape)}; known: {known}")
-    return preset
+    return lookup_preset(mesh_shape, wh={}, bh=_PRESETS, pipeline="Ideogram4")
 
 
 def required_trace_region_size(mesh_shape) -> int:
@@ -374,14 +370,16 @@ class Ideogram4Pipeline(PipelineAPIMixin):
     """
 
     @classmethod
-    def get_device_params(cls, mesh_shape: tuple[int, ...], **variant) -> dict:
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
         ring = _preset(mesh_shape)["topology"] == ttnn.Topology.Ring
-        return {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D,
+        params = base_device_params()
+        params.update(
+            fabric_config=ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D,
             # Only the VAE conv draws from L1_SMALL; 64 KB made the SP4 x TP2 ring buffers clash with the matmul CBs.
-            "l1_small_size": 32768,
-            "trace_region_size": required_trace_region_size(mesh_shape),
-        }
+            l1_small_size=32768,
+            trace_region_size=required_trace_region_size(mesh_shape),
+        )
+        return finish_device_params(params, overrides)
 
     def __init__(self, *, device: ttnn.MeshDevice, config: Ideogram4PipelineConfig, run_warmup: bool = True) -> None:
         if run_warmup and config.resolutions:

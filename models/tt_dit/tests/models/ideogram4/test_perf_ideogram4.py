@@ -28,8 +28,8 @@ _NEEDS_WEIGHTS = pytest.mark.skipif(
 
 PROMPT = "a watercolor painting of a red panda reading a book under a cherry tree, soft morning light"
 
-_LINE_PIPE = {**Ideogram4Pipeline.get_device_params((2, 4)), "trace_region_size": 60000000}
-_RING_PIPE = {**Ideogram4Pipeline.get_device_params((4, 8)), "trace_region_size": 60000000}
+_LINE_PIPE = Ideogram4Pipeline.get_device_params((2, 4), trace_region_size=60000000)
+_RING_PIPE = Ideogram4Pipeline.get_device_params((4, 8), trace_region_size=60000000)
 
 # Conservative upper-bound targets (seconds), program-cache warm, 512px V4_TURBO_12. Generous
 # placeholders that catch a gross (>~2x) regression without flaking; tighten once stable CI

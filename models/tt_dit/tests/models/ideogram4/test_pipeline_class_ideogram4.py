@@ -91,8 +91,8 @@ PROMPT = _typography_prompt_json()
 # 60MB headroom; bump if "trace region" OOM at higher resolution.
 # These tests run untraced (traced=False, run_warmup=False), so the trace region is unused. Serving
 # warms and keeps traces: open the mesh with required_trace_region_size(mesh_shape) for that.
-_LINE_PIPE = {**Ideogram4Pipeline.get_device_params((2, 4)), "trace_region_size": 60000000}
-_RING_PIPE = {**Ideogram4Pipeline.get_device_params((4, 8)), "trace_region_size": 60000000}
+_LINE_PIPE = Ideogram4Pipeline.get_device_params((2, 4), trace_region_size=60000000)
+_RING_PIPE = Ideogram4Pipeline.get_device_params((4, 8), trace_region_size=60000000)
 
 
 # Pipeline mesh configs: the parallel config (tp/sp/num_links/topology) is DISCOVERED from the

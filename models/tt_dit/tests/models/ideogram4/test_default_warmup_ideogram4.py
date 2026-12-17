@@ -40,7 +40,7 @@ _NEEDS_WEIGHTS = pytest.mark.skipif(
 # The trace region a server must open the mesh with for the default warmup, as published.
 _SERVE_PIPE = Ideogram4Pipeline.get_device_params((4, 8))
 # What test_pipeline_class opens the mesh with: too small for the default warmup's kept traces.
-_SMALL_TRACE_PIPE = {**_SERVE_PIPE, "trace_region_size": 60000000}
+_SMALL_TRACE_PIPE = Ideogram4Pipeline.get_device_params((4, 8), trace_region_size=60000000)
 
 PROMPT = "A red apple on a wooden table."
 SEED = 123
