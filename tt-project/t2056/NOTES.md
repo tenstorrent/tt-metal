@@ -1,5 +1,24 @@
 # Task 2056 notes (decode tile overlap 32 on Flash voice + picture, LightX2V h3-fast, HyperFlow)
 
+## State 2026-12-17 00:56 PST (run 8344, after its 4th compaction)
+
+- lx send 1 (lane broker job 428, 00:44:50-00:47:58 PST, exit 6, 182 s) FAILED by the driver's own guard, no device
+  error: `RuntimeError: srv s41: overlap {'tile_overlap': 64, ...} (want 64), 49 forwards`. drive2056.py passed no step
+  count and a plain LightX2V adapter then runs the base default of 50 steps. Serving passes NFE + 1 = 5
+  (ltx-server h3.py TURBO_ADAPTERS, turbo_steps). Fix: `num_inference_steps=FORWARDS + 1` for lx in `_build`
+  (HyperFlow keeps None: its own grid of 8 forwards). Then: `broker/lx-1.skip`, remove `out/lx/failed` on the lane
+  and locally, stage again (only after chain `lane2056` has ended: its pre-check compares the staged hashes), then
+  `ttp detach lane2056b --step none --idle-ok "waits on the yyz2-c21u08 broker" -- bash tt-project/t2056/chain2056-box.sh lx`.
+- hf send 1 went out 00:48 PST in chain `lane2056` (rc file tt-project/state/runs/8344/lane2056.rc when it ends; the
+  chain ends with 6 because lx failed, even when hf completes).
+- Flash (a): `vbflash` ended rc 0 at about 00:53 PST; logs read/flash/vb/*.log. Next: judge with --vbench.
+- 10 at once (the meaning of task 2055, tt-project/t2055/b10_2055.py): `T2056_BATCH=10` mode of drive2056.py with
+  its own root out/<m>-b10: per arm one untimed clip (seed 41), then 10 timed clips (seeds 42-51) back to back with
+  the kept encodes cleared, dev_end_s per clip since the arm's t0, sha and YUV export on one host thread behind it,
+  one `batch` row an arm (dev_per_clip_s, ready_per_clip_s); an arm is cut before it starts, never inside. Body
+  variants: run2056-box.sh <m> <budget> b10 (lane), job2056.sh 570 b10 and chain2056.sh b10 (blx04, Flash).
+  Estimate Flash: load 63 + first clip 43 + 10 x 16.3 + 17 + 10 x 16.1 = about 450 s of 570.
+
 ## State 2026-12-17 00:50 PST (run 8344)
 
 - Lane staged 00:40 PST without the cpu lock (coordinator's 00:38 PST update; nice 19, noted). Ledger entry of the
