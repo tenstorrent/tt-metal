@@ -35,6 +35,9 @@ TEST(RelayScheduleTest, CausalVisitsEveryPairOnceWithSwitchesAndNeighbors) {
             ASSERT_EQ(s.snake_core_at(k), c);
             ASSERT_EQ(s.prev_neighbor(c), k > 0U ? s.snake_core_at(k - 1U) : kNoCore);
             ASSERT_EQ(s.next_neighbor(c), k + 1U < C ? s.snake_core_at(k + 1U) : kNoCore);
+            const uint32_t sw = s.first_column_switch(c);
+            ASSERT_TRUE(sw >= 1U && sw <= s.last_step());
+            ASSERT_NE(s.pair(c, sw).j, s.pair(c, 0U).j);
             ASSERT_EQ(s.pair(c, s.last_step()).j, s.pair(c, 0U).j);
         }
         for (uint32_t t = 0U; t <= s.T(); ++t) {
@@ -82,6 +85,7 @@ TEST(RelayScheduleTest, FullVisitsEveryPairOnceOnFoldedRing) {
         const RelaySchedule s(C, RelayScheduleMode::Full);
         std::vector<uint32_t> visits((C + 1U) * (C + 1U), 0U);
         for (uint32_t c = 1U; c <= C; ++c) {
+            ASSERT_EQ(s.first_column_switch(c), s.last_step() + 1U);
             ASSERT_EQ(s.next_neighbor(s.prev_neighbor(c)), c);
             ASSERT_EQ(s.prev_neighbor(s.next_neighbor(c)), c);
         }
@@ -204,14 +208,22 @@ TEST(RelayScheduleTest, DramBytesExactAndRooflineSensitive) {
         /*block_tiles=*/4U,
         /*query_heads=*/16U,
         /*kv_units=*/8U,
-        RelayScheduleMode::Full);
+        RelayScheduleMode::Full,
+        /*dual_column=*/false);
     EXPECT_EQ(full_sp, 20971520ULL + 12582912ULL);
+
+    // Dual-column L1 residency strictly cuts single-pass causal DRAM bytes vs single-column fallback.
+    const uint64_t causal_dual =
+        relay_dram_bytes(4U, 32U, 4U, 4U, 128U, 96U, RelayScheduleMode::Causal, /*dual_column=*/true);
+    const uint64_t causal_single =
+        relay_dram_bytes(4U, 32U, 4U, 4U, 128U, 96U, RelayScheduleMode::Causal, /*dual_column=*/false);
+    EXPECT_LT(causal_dual, causal_single);
 
     // Narrow multi-pass causal (4k, C=3) moves far more DRAM bytes than single-pass (C=13).
     const uint64_t mp_narrow =
-        relay_dram_bytes(3U, 128U, 4U, 5U, 32U, 24U, RelayScheduleMode::Causal);
+        relay_dram_bytes(3U, 128U, 4U, 5U, 32U, 24U, RelayScheduleMode::Causal, /*dual_column=*/false);
     const uint64_t sp_wide =
-        relay_dram_bytes(13U, 128U, 4U, 5U, 32U, 24U, RelayScheduleMode::Causal);
+        relay_dram_bytes(13U, 128U, 4U, 5U, 32U, 24U, RelayScheduleMode::Causal, /*dual_column=*/false);
     EXPECT_GT(mp_narrow, 2U * sp_wide);
 }
 

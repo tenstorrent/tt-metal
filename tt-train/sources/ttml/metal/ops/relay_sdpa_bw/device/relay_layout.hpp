@@ -51,16 +51,18 @@ struct RelayCbSpec {
 };
 
 // The relay addresses a peer's slots from its own CB bases, so every core must have this exact layout: all CBs go on
-// the same CoreRangeSet.
+// the same CoreRangeSet. When dual_column is true (single-pass causal), both paired columns stay resident in L1
+// (slot 0 in kKey/kValue/kKeyT/kGradKeyAccum/kGradValueAccum, slot 1 in kKeySlot1..kGradValueAccum1), dK is written
+// directly from its accumulators (no kGradKeySeed/kGradKeyOut), and kGradValueOut is not aliased to kGradValueSeed.
 template <typename Fn>
-void for_each_relay_cb(uint32_t Bt, uint32_t Wt, Fn&& fn) {
+void for_each_relay_cb(uint32_t Bt, uint32_t Wt, bool dual_column, Fn&& fn) {
     constexpr auto kBf16 = tt::DataFormat::Float16_b;
     constexpr auto kFp32 = tt::DataFormat::Float32;
     const uint32_t bf = tt::tile_size(kBf16);
     const uint32_t f32 = tt::tile_size(kFp32);
     const uint32_t token_page_bytes = static_cast<uint32_t>(tt::tt_metal::hal::get_dram_alignment());
     const uint32_t rowT = Bt * Wt;
-    const std::array<RelayCbSpec, 22> specs = {{
+    const std::array<RelayCbSpec, 20> common = {{
         {cb::kQuery, kNoAlias, kBf16, bf, 2U * rowT},
         {cb::kKey, kNoAlias, kBf16, bf, rowT},
         {cb::kValue, kNoAlias, kBf16, bf, rowT},
@@ -81,15 +83,24 @@ void for_each_relay_cb(uint32_t Bt, uint32_t Wt, Fn&& fn) {
         {cb::kGradValueAccum, kNoAlias, kFp32, f32, rowT},
         {cb::kNegDLo, kNoAlias, kBf16, bf, 2U * Bt},
         {cb::kStatsReady, kNoAlias, kBf16, token_page_bytes, 2U},
-        {cb::kGradValueSeed, cb::kGradValueOut, kFp32, f32, rowT},
-        {cb::kGradKeySeed, cb::kGradKeyOut, kFp32, f32, rowT},
     }};
-    for (const auto& spec : specs) {
+    for (const auto& spec : common) {
         fn(spec);
+    }
+    if (dual_column) {
+        fn(RelayCbSpec{cb::kGradValueOut, kNoAlias, kFp32, f32, rowT});
+        fn(RelayCbSpec{cb::kKeySlot1, kNoAlias, kBf16, bf, rowT});
+        fn(RelayCbSpec{cb::kValueSlot1, kNoAlias, kBf16, bf, rowT});
+        fn(RelayCbSpec{cb::kKeyTSlot1, kNoAlias, kBf16, bf, rowT});
+        fn(RelayCbSpec{cb::kGradKeyAccum1, kNoAlias, kFp32, f32, rowT});
+        fn(RelayCbSpec{cb::kGradValueAccum1, kNoAlias, kFp32, f32, rowT});
+    } else {
+        fn(RelayCbSpec{cb::kGradValueSeed, cb::kGradValueOut, kFp32, f32, rowT});
+        fn(RelayCbSpec{cb::kGradKeySeed, cb::kGradKeyOut, kFp32, f32, rowT});
     }
 }
 
-uint64_t relay_cb_bytes(uint32_t Bt, uint32_t Wt);
+uint64_t relay_cb_bytes(uint32_t Bt, uint32_t Wt, bool dual_column = false);
 
 // Groups sit end to end on one serpentine path over the active CoreRange (row-major, alternating direction each row),
 // group g taking cells g * C to (g + 1) * C - 1. Single-pass causal lays the parity snake along the run (1-hop edges);
@@ -116,6 +127,8 @@ struct RelayPlan {
 
 std::optional<tt::tt_metal::CoreRange> resolve_relay_core_grid(
     const ttnn::distributed::MeshDevice& device, std::optional<tt::tt_metal::CoreRange> sub_core_grid = std::nullopt);
+
+bool relay_uses_dual_column(const ttnn::distributed::MeshDevice& device, const RelayPlan& plan);
 
 // At most kGroupRects rectangles covering group g's cells, in path order: optional partial first row, optional block of
 // full rows, optional partial last row.

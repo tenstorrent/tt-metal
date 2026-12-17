@@ -410,7 +410,8 @@ void relay_expect_default_plan_least_modeled_time(uint32_t S, uint32_t heads, At
                 .capacity = grid_cores / C,
                 .mask_type = mask_type,
             };
-            const uint64_t time = device::relay_modeled_time(cand, heads, S / 32U, heads);
+            const bool dual_column = causal && !cand.multi_pass();
+            const uint64_t time = device::relay_modeled_time(cand, heads, S / 32U, heads, dual_column);
             const bool prefer_on_tie = best.has_value() && time == best_time && best->block_tiles == Bt &&
                                        best->multi_pass() && !cand.multi_pass();
             if (time < best_time || prefer_on_tie) {
@@ -457,9 +458,15 @@ INSTANTIATE_TEST_SUITE_P(
             {.B = 1, .H = 1, .S = 384, .d = 64, .block_tiles = 4, .mask_type = AttentionMaskType::None}}),
     [](const ::testing::TestParamInfo<RelayShapeCase>& info) { return info.param.name; });
 
-// Exercises Wt = 7 (block_size = 1) with Bt = 4.
+// Exercises causal single-column mode (dual_column == false) together with Wt = 7 (block_size = 1).
 TEST_F(RelaySdpaBwTest, CausalSingleColumnAndWideHeadLoop) {
-    relay_check_against_fp64({.B = 1, .H = 1, .S = 512, .d = 224, .block_tiles = 4});
+    namespace device = ttml::metal::ops::relay_sdpa_bw::device;
+    const RelayShape s{.B = 1, .H = 1, .S = 512, .d = 224, .block_tiles = 4};
+    const auto& dev = ttml::autograd::ctx().get_device();
+    const auto plan = device::plan_relay_layout(dev, s.S, s.d, s.block_tiles, s.B * s.H, s.mask_type);
+    ASSERT_FALSE(device::relay_uses_dual_column(dev, plan))
+        << "S=512, d=224, Bt=4 must exercise causal single-column mode";
+    relay_check_against_fp64(s);
 }
 
 TEST_F(RelaySdpaBwTest, NIGHTLY_FullAttentionEightKNoWorseThanSdpaBw) {
@@ -1045,15 +1052,17 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidDtypesMasksStatsAndPreallocated) {
 }
 
 TEST_F(RelaySdpaBwTest, OverwritesSentinelPreallocatedOutputs) {
+    namespace device = ttml::metal::ops::relay_sdpa_bw::device;
     auto& dev = ttml::autograd::ctx().get_device();
     const auto sentinel = [&](const ttnn::Shape& shape) {
         return ttml::core::from_xtensor<float, tt::tt_metal::DataType::FLOAT32>(
             xt::xarray<float>(std::vector<std::size_t>{shape[0], shape[1], shape[2], shape[3]}, 1234.5F), &dev);
     };
-    for (const auto& s : std::array<RelayShape, 2>{{
-             {.B = 1, .H = 2, .S = 256, .d = 64, .block_tiles = 1},
-             {.B = 1, .H = 1, .S = 512, .d = 224, .block_tiles = 4},
+    for (const auto& [s, expect_dual] : std::array<std::pair<RelayShape, bool>, 2>{{
+             {{.B = 1, .H = 2, .S = 256, .d = 64, .block_tiles = 1}, true},
+             {{.B = 1, .H = 1, .S = 512, .d = 224, .block_tiles = 4}, false},
          }}) {
+        ASSERT_EQ(device::relay_uses_dual_column(dev, device::plan_relay_layout(dev, s.S, s.d, s.block_tiles, s.B * s.H, s.mask_type)), expect_dual);
         const auto p = relay_problem(s, kSeed);
         const auto ref = relay_run(p, s.block_tiles, s.mask_type);
         const auto [seed, row] = relay_make_prim_stats(p, s.d);

@@ -11,6 +11,8 @@
 #include <tt-metalium/utils/math.hpp>
 #include <vector>
 
+#include "metal/common/program_utils.hpp"
+
 namespace ttml::metal::ops::relay_sdpa_bw::device {
 
 namespace {
@@ -60,13 +62,18 @@ std::optional<tt::tt_metal::CoreRange> resolve_relay_core_grid(
 }
 
 // The allocator starts every CB at a DRAM-aligned address.
-uint64_t relay_cb_bytes(uint32_t Bt, uint32_t Wt) {
+uint64_t relay_cb_bytes(uint32_t Bt, uint32_t Wt, bool dual_column) {
     const uint64_t alignment = tt::tt_metal::hal::get_dram_alignment();
     uint64_t total = 0U;
-    for_each_relay_cb(Bt, Wt, [&](const RelayCbSpec& spec) {
+    for_each_relay_cb(Bt, Wt, dual_column, [&](const RelayCbSpec& spec) {
         total += tt::align(static_cast<uint64_t>(spec.page_bytes) * spec.pages, alignment);
     });
     return total;
+}
+
+bool relay_uses_dual_column(const ttnn::distributed::MeshDevice& device, const RelayPlan& plan) {
+    return !plan.is_full() && !plan.multi_pass() &&
+           relay_cb_bytes(plan.block_tiles, plan.head_dim_tiles, /*dual_column=*/true) <= available_l1_bytes(device);
 }
 
 tt::tt_metal::CoreCoord relay_path_cell(const RelayPlan& plan, uint32_t g, uint32_t pos) {

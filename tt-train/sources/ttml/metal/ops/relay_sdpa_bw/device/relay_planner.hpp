@@ -14,7 +14,11 @@ namespace ttml::metal::ops::relay_sdpa_bw::device {
 
 // Modeled time (in nanoseconds) of one launch via the L3 smooth compute/DRAM roofline.
 uint64_t relay_modeled_time(
-    const RelayPlan& plan, uint32_t heads, uint32_t seq_tiles, uint32_t total_key_heads = 0U);
+    const RelayPlan& plan,
+    uint32_t heads,
+    uint32_t seq_tiles,
+    uint32_t total_key_heads = 0U,
+    bool dual_column = false);
 
 // Over block_tiles 1 to 5 and group widths C >= 2, the plan with the least modeled time, the smallest Bt on a tie;
 // nullopt when none fits.

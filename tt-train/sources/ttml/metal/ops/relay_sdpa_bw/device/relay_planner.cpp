@@ -32,6 +32,11 @@ constexpr double kDramBandwidthBytesPerUs = 260e3;
 constexpr uint32_t kMaxAutoBlockTiles = 5U;
 constexpr uint32_t kTile = tt::constants::TILE_HEIGHT;
 
+bool use_dual_column(const RelayPlan& plan, uint64_t l1_budget) {
+    return !plan.is_full() && !plan.multi_pass() &&
+           relay_cb_bytes(plan.block_tiles, plan.head_dim_tiles, /*dual_column=*/true) <= l1_budget;
+}
+
 // Single-pass full needs C >= 3 (on a 2-core ring prev and next share one credit word); causal and multi-pass linear
 // pipelines work for any C >= 2.
 std::optional<RelayPlan> try_plan(
@@ -89,7 +94,8 @@ std::optional<RelayPlan> best_plan_for_block_tiles(
         if (!plan.has_value() || tt::div_up(heads, plan->capacity) > relay_max_heads_per_group(plan->multi_pass())) {
             continue;
         }
-        const uint64_t time = relay_modeled_time(*plan, heads, seq_tiles, total_key_heads);
+        const uint64_t time =
+            relay_modeled_time(*plan, heads, seq_tiles, total_key_heads, use_dual_column(*plan, l1_budget));
         const bool prefer_on_tie = best.has_value() && time == best_time && best->multi_pass() && !plan->multi_pass();
         if (time < best_time || prefer_on_tie) {
             best_time = time;
@@ -183,7 +189,7 @@ uint32_t relay_grad_copies(uint32_t capacity, uint32_t batch, uint32_t heads, ui
 }
 
 uint64_t relay_modeled_time(
-    const RelayPlan& plan, uint32_t heads, uint32_t seq_tiles, uint32_t total_key_heads) {
+    const RelayPlan& plan, uint32_t heads, uint32_t seq_tiles, uint32_t total_key_heads, bool dual_column) {
     const RelayScheduleMode mode = relay_schedule_mode(plan.mask_type);
     const RelayHeadPlan hp(plan.cores, plan.seq_blocks, mode);
     const double per_head_steps =
@@ -198,8 +204,8 @@ uint64_t relay_modeled_time(
     const uint32_t key_heads = (total_key_heads > 0U && heads % total_key_heads == 0U) ? total_key_heads : heads;
     const uint32_t copies = relay_grad_copies(plan.capacity, 1U, heads, key_heads);
     const uint32_t kv_units = std::min(heads, copies * key_heads);
-    const uint64_t dram_bytes =
-        relay_dram_bytes(plan.cores, seq_tiles, plan.head_dim_tiles, plan.block_tiles, heads, kv_units, mode);
+    const uint64_t dram_bytes = relay_dram_bytes(
+        plan.cores, seq_tiles, plan.head_dim_tiles, plan.block_tiles, heads, kv_units, mode, dual_column);
     const double t_dram_us = static_cast<double>(dram_bytes) / kDramBandwidthBytesPerUs;
     const double modeled_us = std::cbrt(t_comp_us * t_comp_us * t_comp_us + t_dram_us * t_dram_us * t_dram_us);
     return static_cast<uint64_t>(std::llround(modeled_us * 1000.0));
@@ -230,7 +236,8 @@ std::optional<RelayPlan> find_relay_plan(
         if (!plan.has_value()) {
             continue;
         }
-        const uint64_t time = relay_modeled_time(*plan, heads, seq_tiles, total_key_heads);
+        const uint64_t time =
+            relay_modeled_time(*plan, heads, seq_tiles, total_key_heads, use_dual_column(*plan, l1_budget));
         if (time < best_time) {
             best_time = time;
             best = plan;
