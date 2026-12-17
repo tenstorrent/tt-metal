@@ -171,14 +171,20 @@ inline void _llk_math_reduce_row_max_addrmod_(const TensorShape& tensor_shape)
  *
  * @tparam EN_32BIT_DEST: 16-bit Dest copies the transposed rows with MOVB2D; 32-bit Dest keeps ZEROSRC + ELWADDDI
  *         (MOVB2D skips the SrcB-to-fp32 conversion GMPOOL needs, and a 32-bit MOVB2D at Dest bank 1 writes bank 0).
+ * @note The 16-bit Dest MOP holds no non-max ALU instruction (the copy-back is a move), so it does not refresh the Fp32-Dest mode that the max
+ *       compare reads. Known limit of #60241 item 2, which the 32-bit Dest ELWADDDI refreshed once the first tile had run.
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  */
 template <bool EN_32BIT_DEST>
 inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape)
 {
-    // 16-bit Dest: no SrcA read after the pools, so the last GMPOOL frees SrcA and ZEROSRC goes.
-    constexpr std::uint32_t pool_ops = EN_32BIT_DEST ? 5 : 4;
-    load_replay_buf<0, pool_ops + 2 + REDUCE_ROW_GROUPS>(
+    // 16-bit Dest: nothing reads SrcA after the pools, so the last GMPOOL frees it.
+    // The 32-bit Dest sequence has one more op, the ZEROSRC after the pools.
+    constexpr std::uint32_t zerosrc_ops = EN_32BIT_DEST ? 1 : 0;
+    constexpr std::uint32_t movd2b_idx  = 4 + zerosrc_ops; // replay index of the first MOVD2B
+    // The copy-back MOVB2D moves FPU_MOV_ROWS rows, the same width as the ADDR_MOD_4/5 strides (ELTWISE_MATH_ROWS): an 8-row move on the
+    // 4-row FPU would break the transfer-size alignment rule of MOVB2D.
+    load_replay_buf<0, movd2b_idx + 2 + REDUCE_ROW_GROUPS>(
         []
         {
             TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0 /*dst*/);
@@ -211,7 +217,7 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
                 }
                 else
                 {
-                    TTI_MOVB2D(p_mov::DEST_NORM, p_mov_src_to_dest::SRC_ROW32_OFFSET, ADDR_MOD_4, p_mov_src_to_dest::MOV_8_ROWS, p_movb2d::BCAST_OFF, 0 /*dst*/);
+                    TTI_MOVB2D(p_mov::DEST_NORM, p_mov_src_to_dest::SRC_ROW32_OFFSET, ADDR_MOD_4, FPU_MOV_ROWS, p_movb2d::BCAST_OFF, 0 /*dst*/);
                 }
             }
             if constexpr (EN_32BIT_DEST)
@@ -220,7 +226,7 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
             }
             else
             {
-                TTI_MOVB2D(p_mov::DEST_NORM, p_mov_src_to_dest::SRC_ROW32_OFFSET, ADDR_MOD_5, p_mov_src_to_dest::MOV_8_ROWS, p_movb2d::BCAST_OFF, 0 /*dst*/);
+                TTI_MOVB2D(p_mov::DEST_NORM, p_mov_src_to_dest::SRC_ROW32_OFFSET, ADDR_MOD_5, FPU_MOV_ROWS, p_movb2d::BCAST_OFF, 0 /*dst*/);
             }
         });
 
@@ -230,9 +236,9 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
     ckernel_template temp(
         1 /*outer loop*/,
         tensor_shape.num_faces_r_dim,
-        TT_OP_REPLAY(pool_ops /*start_idx*/, 2, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
-        TT_OP_REPLAY(pool_ops + 2 + REDUCE_ROW_GROUPS - row_groups, row_groups, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
-    temp.set_start_op(TT_OP_REPLAY(4 - num_faces, num_faces + pool_ops - 4, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+        TT_OP_REPLAY(movd2b_idx /*start_idx*/, 2, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
+        TT_OP_REPLAY(movd2b_idx + 2 + REDUCE_ROW_GROUPS - row_groups, row_groups, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+    temp.set_start_op(TT_OP_REPLAY(4 - num_faces, num_faces + zerosrc_ops, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
     temp.set_end_op(TT_OP_SETRWC(EN_32BIT_DEST ? p_setrwc::CLR_A : p_setrwc::CLR_NONE, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F));
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
