@@ -61,7 +61,7 @@ ones this package applies (the ops' arguments):
   1D_ILSTV=0          C++: an in-place [N, K] weight's (trb) 1D read priced with DBK-1's barrier tail instead of
                       BLK-1b's share starvation (il_starve; DESIGN.md 2.46; A / B only)
   1D_SDDOOR=1         C++: a sub-device's interleaved 1D weight read priced through the door model (door_read_cycles)
-                      instead of CH_MED (DESIGN.md 2.47 FIT-3; held off until its pick moves are measured)
+                      instead of CH_MED (DESIGN.md 2.48 FIT-3; held off until its pick moves are measured)
   2D_RESP=1           C++: the 2D in1 block read also bounded by its busiest response link's flits on the die's
                       routes (DESIGN.md 2.45 PRV-2; held off until its pick moves are measured)
   2D_QPATH=1          C++: the 2D in1 issue pacing (IN1_PACED) from each request path's queue, NIU_Q + (DOOR_RD +

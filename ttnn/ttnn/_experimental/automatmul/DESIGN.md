@@ -49,7 +49,7 @@ tags to list a file's fitted or unsourced terms. Every `debug::get_or` site name
 | `model/dispatch.cpp/.hpp`, `cost1d_dispatch.cpp` | launch and dispatch floors | §2.16, §2.27, §2.31 |
 | `device/amm_hw.cpp/.hpp` | compute cycles per tile pair, epilogue (act) cycles | §1.6, §1.7, §2.8, §2.15 |
 
-**Known fitted or unsourced terms** are tagged in place; §2.47 (FIT) classifies every price constant (S / D / H / K /
+**Known fitted or unsourced terms** are tagged in place; §2.48 (FIT) classifies every price constant (S / D / H / K /
 M allowed as inputs; F / A not) and lists each F / A one with the mechanism that should replace it.
 
 ## 0. Conventions
@@ -9464,7 +9464,7 @@ Priced 98.0 (10 % over the device); the forced 2D neighbours are priced within 0
   block reads only half the banks (K rows k0..k0 + 3 sit in banks 0-3 or 4-7), so the per-block door load is twice
   Rb / nb on alternating door halves, a mechanism neither price has.
 
-### 2.47 Every price constant classified; what counts as a first-principles input (FIT, 2026-12-17)
+### 2.48 Every price constant classified; what counts as a first-principles input (FIT, 2026-12-17)
 
 Branch `tcheda/automatmul-fit`. Scope: every numeric constant the planner's price reads (`device/model/*`,
 `device/amm_hw.cpp`, the clock contour). The user's rule is no fitted constants: a miss is a missing mechanism. This
@@ -11638,12 +11638,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   assignment of the writers) would remove the 2 x link load; the read side then reads from more banks per sender
   (the 2D_RESP link term prices that trade). Price both with out_l1_link_cycles before building.
 
-- **FIT-1 (2026-12-17, §2.47): the fence-early round's fixed part.** FE_ROUND_CYC 114 is stamped (class K). The
+- **FIT-1 (2026-12-17, §2.48): the fence-early round's fixed part.** FE_ROUND_CYC 114 is stamped (class K). The
   stamps refute the posted-write candidate; the fixed ~80 cycles per round appear on code that runs once per program
   (BH: instruction prefetcher off, cache invalidated at launch). Next: count the 16 B lines of the built fence code
   (mock-device JIT build) and price FE_ROUND = C_ISS_FLOOR + lines x 8 (L1 load latency, ISA); then fence_cyc with the
   same fixed part and the core's own hops.
-- **FIT-2 (2026-12-17, §2.47): DBK-1's tail and the tile-read trb.** DBK-1 (il_tail_frac's median reader and overlap)
+- **FIT-2 (2026-12-17, §2.48): DBK-1's tail and the tile-read trb.** DBK-1 (il_tail_frac's median reader and overlap)
   is F; it still prices every [K, N] il candidate and the stock reader's trb. The tile-read trb at ibw < 8 reads half
   the banks per block, alternating (pcn 14 ibw 4 1 x 2: 50.70 measured, 41.25 priced; Galaxy pcn 3 ibw 4 55.13 vs
   40.40): the door bound per block is max over banks of that block's reads, summed over blocks, not the busiest bank's
@@ -11654,8 +11654,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   +0.31): with many shallow blocks the starvation regime test fires on every block, which the device does not show.
   il_starve stays trb-only; DBK-1's replacement for [K, N] needs the run-ahead window measured per regime (zones of
   il_head at ibw 1 and q27 at ibw 5), not this form.
-- **FIT-3 (2026-12-17, §2.47): the sub-device il read (sub84).** Priced on CH_MED (F) with NAT-4's busiest response
-  link (L1W). Part 1 landed: the link counts flits (header included), see §2.47 FIT-3. Part 2 held (1D_SDDOOR=1, the
+- **FIT-3 (2026-12-17, §2.48): the sub-device il read (sub84).** Priced on CH_MED (F) with NAT-4's busiest response
+  link (L1W). Part 1 landed: the link counts flits (header included), see §2.48 FIT-3. Part 2 held (1D_SDDOOR=1, the
   door model in place of CH_MED: Galaxy +6 % -> +2 %; 3 + 6 pick moves to measure). Open: the remaining ~1 us
   (QB2 -6 %: fill and tail), the block-depth loss that makes ibw 16 look cheaper than ibw 8, and the term's
   dependence on the readers' physical columns (east or west of the x = 9 doors), which the harvest-free planning

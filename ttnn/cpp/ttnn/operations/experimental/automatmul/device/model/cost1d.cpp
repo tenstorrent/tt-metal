@@ -547,7 +547,7 @@ double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, d
                   double act_b, bool lb) {
     const double fk = f * 1e3;
     if (cfg.subdev && cfg.w_interleaved && cfg.geo && req_bytes > 0.0 && debug::get_or("1D_SDDOOR", "") == "1") {
-        // FIT-3 (DESIGN.md 2.47): a sub-device's interleaved read through the door model (as the 2D strip's
+        // FIT-3 (DESIGN.md 2.48): a sub-device's interleaved read through the door model (as the 2D strip's
         // in1_door_us): the busiest bank's reads at noc::door_read_cycles (the channel behind the column FIFO's
         // head-of-line with all four doors of each column busy, the per-request floor, the flits), its activation
         // pages at the channel rate, instead of CH_MED (FITTED). Debug hook 1D_SDDOOR (_debug.py): "1" opts in
@@ -651,7 +651,7 @@ double l1_resp_link_row_bytes(const Cfg& cfg, int64_t Nt, int64_t w_tb) {
                 y = (y + 1) % noc::GY;
             }
         };
-        // FIT (DESIGN.md 2.47 FIT-3): a tile's response occupies the link for its flits, header included (noc::flits:
+        // FIT (DESIGN.md 2.48 FIT-3): a tile's response occupies the link for its flits, header included (noc::flits:
         // 1088 B = 17 data flits + 1), not its bytes / 64; "bytes" below are flit-bytes (flits x FLIT)
         const double tile_b = double(noc::flits(double(w_tb)) * noc::FLIT);
         for (int64_t i = 0; i < n; ++i) {
