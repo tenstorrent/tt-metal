@@ -2206,9 +2206,10 @@ targets:
             seq_len: 128
             status: active
             perf:
-              prefill_time_to_first_token: 116.0
-              decode_t/s: 26.0
-              decode_t/s/u: 26.0
+              # Measured in CI run 49932562555 (2026-12-17).
+              prefill_time_to_first_token: 119.9
+              decode_t/s: 25.70
+              decode_t/s/u: 25.70
               tolerance: 0.2
             accuracy: {}
             owner_id: U08HL8X1ECD # Aniruddha Tupe
@@ -2290,9 +2291,19 @@ targets:
             accuracy: {}
             owner_id: U08HL8X1ECD # Aniruddha Tupe
             team: models
-          # Qwen3.8-27B measured 95.90 / 100.00 (accuracy_512, TP=8 Blackhole Galaxy column, bf8 KV + bfp8 MLP, 2026-12-16); TP=4 not measured yet.
+          # accuracy_512 (text_demo.py): Qwen3.8-27B measured 95.90 / 100.00 (TP=8 Galaxy column, 2026-12-16); TP=4 not measured at 512.
           - batch_size: 1
             seq_len: 512
+            status: active
+            perf: {}
+            accuracy:
+              top1: 94
+              top5: 99
+            owner_id: U08HL8X1ECD # Aniruddha Tupe
+            team: models
+          # Qwen3.8-27B measured 95.31 / 100.00 on bh_quietbox_2 (TP=4, CI run 49932562555, 2026-12-17) and 95.90 / 100.00 on a Galaxy column (TP=8).
+          - batch_size: 1
+            seq_len: 1024
             status: active
             perf: {}
             accuracy:
