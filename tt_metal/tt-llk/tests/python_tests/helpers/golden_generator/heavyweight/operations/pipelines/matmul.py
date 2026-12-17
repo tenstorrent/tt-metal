@@ -31,10 +31,7 @@ K_FACE_DIM = MAX_FACE_R_DIM
 
 
 #: The src family each modelled 2x src format, the harness's
-#: ``register_format_hint``, stores its expanded datums in. A 16-bit Dest
-#: follows it, so ``MxFp4_2x_A`` runs a Float16 Dest where plain MxFp4 runs
-#: Float16_b. ``Int8_2x`` exists only on the 4-row arch and ``MxFp4_2x_A/B``
-#: only on the 8-row one. The tests pick which runs where.
+#: ``register_format_hint``, stores its expanded datums in.
 SRC_2X_FAMILY = {
     DataFormat.MxFp4_2x_A: DataFormat.Float16,
     DataFormat.MxFp4_2x_B: DataFormat.Float16_b,
@@ -167,10 +164,6 @@ class MatmulGolden(Golden):
     ``D[8,16] += B[8,16] * A[16,16]``, so a 32-wide K takes two. Hence one
     ``src_to_dest`` per (phase, K face). See `README.md`, "Accumulation: exact
     within one MVMUL, rounded at every Dest write".
-
-    `register_format_hint` is one of :data:`SRC_2X_FAMILY`. Both inputs
-    then land in its family, Dest follows it, and one MVMUL covers the whole
-    32-wide K. See `README.md`, "2x register formats".
     """
 
     op_name = "matmul"
@@ -243,11 +236,7 @@ class MatmulGolden(Golden):
         return super()._resolve_dest_format(dest_format, in_format, dest_acc)
 
     def _check_register_format(self, cfg: OpConfig) -> None:
-        """Refuse what the 2x path cannot run: a tile other than 32x32.
-
-        Which L1 formats a hint expands is the harness's check, made before
-        the golden is built.
-        """
+        """Refuse what the 2x path cannot run: a tile other than 32x32."""
         if self.register_format_hint is None:
             return
         layout = cfg.layout
