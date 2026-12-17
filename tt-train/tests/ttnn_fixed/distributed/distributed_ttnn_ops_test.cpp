@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
@@ -213,16 +214,18 @@ std::set<tt::tt_metal::DeviceAddr> semaphore_addresses(
 
 TEST_F(Mesh2x2CclResourcesTest, EachClusterAxisHasItsOwnSemaphores) {
     auto& ccl_resources = ttml::autograd::ctx().get_ccl_resources();
-    const auto no_axis = semaphore_addresses(ccl_resources, std::nullopt);
     const auto dp = semaphore_addresses(ccl_resources, kDpAxis);
     const auto tp = semaphore_addresses(ccl_resources, kTpAxis);
 
-    std::set<tt::tt_metal::DeviceAddr> all = no_axis;
-    all.insert(dp.begin(), dp.end());
+    EXPECT_EQ(dp.size(), 16U);
+    EXPECT_EQ(tp.size(), 16U);
+    auto all = dp;
     all.insert(tp.begin(), tp.end());
-    EXPECT_EQ(all.size(), no_axis.size() + dp.size() + tp.size());
+    EXPECT_EQ(all.size(), 32U);
 
+    EXPECT_THROW(ccl_resources.get_barrier_semaphore(), std::invalid_argument);
     EXPECT_THROW(ccl_resources.get_barrier_semaphore(2U), std::out_of_range);
+    EXPECT_THROW(ccl_resources.get_barrier_semaphore(std::numeric_limits<uint32_t>::max()), std::out_of_range);
 }
 
 // A training step runs tp collectives (axis 1) and then the dp gradient all-reduce (axis 0), with nothing syncing the

@@ -21,8 +21,9 @@ CCLResources::CCLResources() {
     auto core_range_set = tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange{
         tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{num_cores_x - 1U, num_cores_y - 1U}});
 
-    // Allocated up front: the axis-less pools and one set per mesh axis.
-    m_pools.resize(device.shape().dims() + 1U);
+    const auto& mesh_shape = device.shape();
+    m_num_axes = mesh_shape.dims();
+    m_pools.resize(m_num_axes + (mesh_shape.is_line_topology() ? 1U : 0U));
     for (auto& p : m_pools) {
         p.barrier_semaphores.reserve(kNumSemaphoresPairs);
         p.all_gather_semaphores.reserve(kNumSemaphoresPairs * kNumSemaphoresPerAllGather);
@@ -49,15 +50,16 @@ CCLResources::CCLResources() {
 
 CCLResources::Pools& CCLResources::pools(std::optional<uint32_t> cluster_axis) {
     if (!cluster_axis.has_value()) {
-        return m_pools.front();
+        if (m_pools.size() == m_num_axes) {
+            throw std::invalid_argument("CCLResources: cluster axis is required for non-line meshes");
+        }
+        return m_pools.back();
     }
-    if (*cluster_axis + 1U >= m_pools.size()) {
+    if (*cluster_axis >= m_num_axes) {
         throw std::out_of_range(fmt::format(
-            "CCLResources: cluster axis {} is out of range for a mesh with {} axes",
-            *cluster_axis,
-            m_pools.size() - 1U));
+            "CCLResources: cluster axis {} is out of range for a mesh with {} axes", *cluster_axis, m_num_axes));
     }
-    return m_pools[*cluster_axis + 1U];
+    return m_pools[*cluster_axis];
 }
 
 tt::tt_metal::GlobalSemaphore CCLResources::get_barrier_semaphore(std::optional<uint32_t> cluster_axis) {

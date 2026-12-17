@@ -4,15 +4,16 @@
 #pragma once
 
 #include <core/ttnn_all_includes.hpp>
+#include <cstddef>
 #include <optional>
 #include <vector>
 
 namespace ttml::core::distributed {
 
-// Global semaphores for the async collectives, rotated per call. Collectives on each cluster axis, and those without
-// one, get their own pools, so a semaphore only ever receives increments from collectives over one set of devices.
-// With shared pools, a collective on one axis can increment a semaphore that a lagging device's collective on another
-// axis still waits on; that collective's wait-then-reset erases the increment and the first collective deadlocks.
+// Global semaphores for the async collectives, allocated up front and rotated per call. Each cluster axis has its own
+// pools. Line meshes also have pools for collectives without an axis. With shared pools, a collective on one axis
+// can increment a semaphore that a lagging device's collective on another axis still waits on. That collective's
+// wait-then-reset erases the increment and the first collective deadlocks.
 class CCLResources {
 public:
     CCLResources();
@@ -48,7 +49,8 @@ private:
 
     Pools& pools(std::optional<uint32_t> cluster_axis);
 
-    // Index 0 holds the pools for collectives without a cluster axis, index axis + 1 those for that axis.
+    std::size_t m_num_axes = 0;
+    // Indexed by cluster axis, with an extra entry for axis-less collectives on line meshes.
     std::vector<Pools> m_pools;
 };
 
