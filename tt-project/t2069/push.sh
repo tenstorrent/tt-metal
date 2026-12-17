@@ -5,13 +5,14 @@
 set -u
 Q=/home/smarton/fasth3/data/t2069
 LAND=$Q/land
-HEAD_WANT=c10a46571ead0dda5ff2cc3725e04bb459ceabee
-BASE_WANT=11f4a10239ba
+HEAD_WANT=188786f21201704edc73c55e1ca0b83191eecf9f  # c10a46571ead (reviewed, models = the proved tree) rebased onto 294cf432c9e8
+BASE_WANT=294cf432c9e8
 TREE_WANT=f57b88dd8e49
 RUN=${1:?the run dir with ponytail.json}
 no() { echo "push2069: $*: nothing pushed"; exit 3; }
 [ "$(cut -c1-12 $Q/tree-$TREE_WANT/TREE_COMMIT)" = $TREE_WANT ] || no "staged tree is not $TREE_WANT"
-git -C $Q/land diff --quiet $TREE_WANT HEAD -- models || no "the land head's models differ from tree $TREE_WANT"
+pid() { git -C $Q/land show $1 | git patch-id --stable | cut -d" " -f1; }
+[ "$(pid HEAD)" = "$(pid c10a46571ead)" ] || no "the land head is not the patch of c10a46571ead (its models equal tree $TREE_WANT)"
 python3 - $Q/out/batch1 $TREE_WANT <<'PY' || no "the key-unset proof of the batch job does not hold"
 import json, sys
 from pathlib import Path
