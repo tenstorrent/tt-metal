@@ -27,7 +27,7 @@ namespace ttnn::experimental {
 using IndexerFusedPosition = std::variant<Tensor, uint32_t>;
 
 // The fused DSA indexer stem. Per device (s, t), D = 128, r = S / G:
-//   k       = layer_norm(sum_t' hidden @ wk, eps) * k_norm_weight + k_norm_bias -> index_kv_cache (bf8)
+//   k       = layer_norm(sum_t' hidden @ wk, eps) * k_norm_weight + k_norm_bias -> index_kv_cache (bf8 or bf4)
 //   weights = (sum_t' hidden @ weights_proj)[t * r : (t + 1) * r]               (1, 1, r, H) bf16
 //   q       = heads(qr @ wq_b)                                                  (1, H, r, 128) bf8
 // rope_hadamard (rope_tensors {cos_matrix, sin_matrix, trans_matrix} + rotation): interleaved RoPE then @ rotation.
