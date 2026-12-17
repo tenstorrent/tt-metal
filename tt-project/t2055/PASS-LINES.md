@@ -67,7 +67,7 @@ Written before any clip. Per seed, the arm is compared with 8 + 3 on the same se
   1-8, the last frame not meeting the last picture, lip motion that does not follow the spoken line.
 A look finding on any seed is a miss for that recipe and is written with seed, frame number and the crop file that shows it.
 
-## Arm names in the job (added 22:26 PST 12-16, before any clip; no line changed)
+## Arm names in the job (added 22:25 PST 12-16, before any clip; no line changed)
 
 - The job's cells `fast31a` and `fast32a` are the arms `fast31` and `fast32` of this file (the driver does not
   export an arm whose name ends in 2). `srv` is 8 + 3 as served, the reference.

@@ -36,7 +36,7 @@ Pass lines: tt-project/t2055/PASS-LINES.md (committed before any clip; commit ti
   tree snapshot (git archive 0f426385c2fe conftest.py models pytest.ini tests tt_py_test_utils_common; COMMIT);
   `python drive2055.py plan j1`; `bash run2055.sh 570 j1-1 check`; ledger entry; scale note; chain detached.
 
-## State 22:27 PST 12-16 (run 8317, after the 4th compaction)
+## State 22:25 PST 12-16 (run 8317, after the 4th compaction)
 
 Done:
 - Kit edited: drive2055.py (recipe e32 = Euler 3 + 2; job j1 = srv, fast31a, fast32a, fast32r on seeds 42-44, 17 clips,
