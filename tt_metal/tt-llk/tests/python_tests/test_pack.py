@@ -509,7 +509,7 @@ def test_pack_block(
         relu_type,
         dest_sync,
         dest_index,
-        pack_block=PACK_BLOCK_PLAIN,
+        pack_block=True,
     )
 
 
@@ -574,6 +574,157 @@ def test_pack_tf32_output(
     )
 
 
+@skip_for_wormhole
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Float32]),
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=[[32, 64], [64, 64]],
+    relu_type=[PackerReluType.NoRelu],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    dest_index=[0],
+)
+def test_pack_block_w_smoke(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+):
+    """A fixed slice of test_pack_block_w that runs without LLK_SWEEP_ALL: the W offset block packs of 2 and 4 tiles, both syncs, Float16_b and Float32 with an FP32 DEST.
+
+    On ttsim (TT_METAL_TTSIM) llk_pack_ch1_w_modeled is false, so the W form packs per tile there: a green ttsim run does not exercise the W form silicon takes.
+    """
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        pack_block=3,
+    )
+
+
+@pytest.mark.nightly
+@pytest.mark.llk_sweep  # study sweep: LLK_SWEEP_ALL=1 or LLK_SWEEP_STRIDE=n runs it
+@skip_for_wormhole
+@parametrize(**PACK_BLOCK_SWEEP)
+def test_pack_block_w(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+):
+    """The W offset block packs: one output address programmed up front, a call moves it with the packer W counter.
+
+    On ttsim (TT_METAL_TTSIM) llk_pack_ch1_w_modeled is false, so the W form packs per tile there: a green ttsim run does not exercise the W form silicon takes.
+    """
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        pack_block=3,
+    )
+
+
+@pytest.mark.nightly
+@pytest.mark.llk_sweep  # study sweep: LLK_SWEEP_ALL=1 or LLK_SWEEP_STRIDE=n runs it
+@skip_for_wormhole
+@parametrize(**PACK_BLOCK_SWEEP)
+def test_pack_block_plain(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+):
+    """The plain block and the closed block of llk_pack_block that program the output on every call (the first block of an output)."""
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        pack_block=PACK_BLOCK_PLAIN,
+    )
+
+
+@skip_for_wormhole
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Float32]),
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=[[32, 2304]],
+    relu_type=[PackerReluType.NoRelu],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    dest_index=[0],
+    block_tiles=[4, 6, 8],
+)
+def test_pack_block_w_far(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+    block_tiles,
+):
+    """W offset block packs of 72 tiles: the blocks from output tile 64 on sit 256 KB or more past the base of a 32 bit output, where the channel-1 W offset wraps.
+
+    On ttsim (TT_METAL_TTSIM) llk_pack_ch1_w_modeled is false, so the W form packs per tile there: a green ttsim run does not exercise the W form silicon takes.
+    """
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        pack_block=6,
+        block_tiles=block_tiles,
+    )
+
+
+@skip_for_wormhole
+@parametrize(
+    formats=InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp8_b),
+    dest_acc=get_valid_dest_accumulation_modes,
+    input_dimensions=[[32, 512]],
+    relu_type=[PackerReluType.NoRelu],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    dest_index=[0],
+    block_tiles=[4, 8],
+)
+def test_pack_block_closed_w_far(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+    block_tiles,
+):
+    """Closed W offset blocks of Bfp8_b tiles in 20 KB pages: the blocks that reach output tile 13 sit 256 KB or more past the base."""
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        pack_block=6,
+        block_tiles=block_tiles,
+        res_page_bytes=20480,
+    )
+
+
 @pytest.mark.nightly
 @pytest.mark.llk_sweep  # study sweep: LLK_SWEEP_ALL=1 or LLK_SWEEP_STRIDE=n runs it
 @skip_for_wormhole
@@ -585,7 +736,7 @@ def test_pack_tf32_output(
     dest_sync=[DestSync.Half, DestSync.Full],
     dest_index=[0, 1, 3],
     block_tiles=[2, 3, 5, 6, 7],
-    pack_block=[PACK_BLOCK_PLAIN],
+    pack_block=[PACK_BLOCK_CALLS, PACK_BLOCK_PLAIN],
 )
 def test_pack_block_tiles(
     formats,
@@ -597,7 +748,7 @@ def test_pack_block_tiles(
     block_tiles,
     pack_block,
 ):
-    """Blocks of 2 to 7 tiles from dest index 0, 1 and 3 (a two tile block of tiles 3 and 4 straddles a four tile boundary of DEST), the plain and closed blocks (5)."""
+    """Blocks of 2 to 7 tiles from dest index 0, 1 and 3 (a two tile block of tiles 3 and 4 straddles a four tile boundary of DEST), the default W offset forms (2) and the plain and closed blocks (5)."""
     test_pack(
         formats,
         dest_acc,
@@ -620,7 +771,7 @@ def test_pack_block_tiles(
     dest_sync=[DestSync.Half, DestSync.Full],
     dest_index=[0, 3],
     block_tiles=[2, 3, 7],
-    pack_block=[PACK_BLOCK_PLAIN],
+    pack_block=[PACK_BLOCK_CALLS, PACK_BLOCK_PLAIN],
 )
 def test_pack_block_tiles_smoke(
     formats,

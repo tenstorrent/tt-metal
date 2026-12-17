@@ -4,16 +4,23 @@
 import pytest
 from conftest import blackhole_only
 from helpers.constraints import get_valid_dest_accumulation_modes
+from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat, InputOutputFormat
-from helpers.golden_generators import FACES_PER_TILE
+from helpers.golden_generators import (
+    FACES_PER_TILE,
+    DataCopyGolden,
+    get_golden_generator,
+)
 from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     MathFidelity,
     PackerReluType,
 )
-from helpers.param_config import parametrize
+from helpers.param_config import DEST_SYNC_TILE_LIMITS, parametrize
 from helpers.perf.core import create_test_or_perf_config
+from helpers.stimuli_config import StimuliConfig
+from helpers.stimuli_generator import generate_stimuli
 from helpers.test_variant_parameters import (
     DEST_INDEX,
     DEST_SYNC,
@@ -29,6 +36,7 @@ from helpers.test_variant_parameters import (
     TILIZE,
     generate_input_dim,
 )
+from helpers.utils import passed_test, result_tensor
 from test_pack import test_pack as run_pack
 
 
@@ -52,7 +60,7 @@ def pack_api_config(
             TILE_COUNT(v["tile_cnt"]),
             DEST_INDEX(v["dest_index"]),
             RELU_CONFIG(v["relu_config"]),
-            NUM_FACES(num_faces=FACES_PER_TILE),
+            NUM_FACES(num_faces=(api_opts or {}).get("api_num_faces", FACES_PER_TILE)),
             NUM_BLOCKS(v["num_blocks"]),
             NUM_TILES_IN_BLOCK(v["num_tiles_in_block"]),
         ]
@@ -192,4 +200,98 @@ def test_pack_api_production(cell, api_arm):
         make_config=pack_api_config(
             api_arm, [128, 64], c["dest_sync"], api_opts=c["opts"]
         ),
+    )
+
+
+# Tiles of fewer faces (one face: 16x16, two faces: 16x32, 16 rows each): the W arm runs the W offset form of llk_pack_block on
+# them, arm 0 the form tables, which pack these cells per tile or as blocks. The tile slot in L1 stays the full 32x32 slot, as
+# test_pack_l1_acc lays out its tiles of fewer faces.
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    ],
+    dest_acc=get_valid_dest_accumulation_modes,
+    input_dimensions=[[128, 64]],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    num_faces=[1, 2],
+    block_tiles=[2, 4],
+    api_arm=["0", "W"],
+)
+def test_pack_api_tiny_tiles(
+    formats, dest_acc, input_dimensions, dest_sync, num_faces, block_tiles, api_arm
+):
+    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_dimensions,
+    )
+    section_tiles = DEST_SYNC_TILE_LIMITS[dest_sync] // (
+        2 if dest_acc == DestAccumulation.Yes or formats.input_format.is_32_bit() else 1
+    )
+    if tile_cnt_A % block_tiles != 0 or block_tiles > section_tiles:
+        pytest.skip(
+            f"A block of {block_tiles} tiles does not fit tile count {tile_cnt_A} and {section_tiles} tiles per section."
+        )
+    golden_tensor = get_golden_generator(DataCopyGolden)(
+        src_A, formats.output_format, num_faces, input_dimensions
+    )
+    configuration = pack_api_config(
+        api_arm,
+        input_dimensions,
+        dest_sync,
+        api_opts=dict(api_num_faces=num_faces),
+    )(
+        {
+            "formats": formats,
+            "variant_stimuli": StimuliConfig(
+                src_A,
+                formats.input_format,
+                src_B,
+                formats.input_format,
+                formats.output_format,
+                tile_count_A=tile_cnt_A,
+                tile_count_B=tile_cnt_B,
+                tile_count_res=tile_cnt_A,
+                num_faces=num_faces,
+            ),
+            "dest_acc": dest_acc,
+            "unpack_to_dest": unpacks_to_dest(formats.input_format, dest_acc),
+        },
+        dict(
+            tile_cnt=tile_cnt_A,
+            dest_index=0,
+            relu_config=0,
+            num_blocks=tile_cnt_A // block_tiles,
+            num_tiles_in_block=block_tiles,
+            loop_factor=1,
+        ),
+    )
+    res_from_L1 = configuration.run().result
+    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
+    assert passed_test(golden_tensor, res_tensor, formats.output_format)
+
+
+# A 72 tile Float32 output through the shim's W arm: pack_block<N, acc, kt, 'W'> is llk_pack_block, so the production llk_pack_w_take.
+# A 32 bit tile page is 256 words and the channel-1 W offset reaches 64 of them, so the block that crosses tile 64 must program
+# the output base again; test_pack's pack_block=6 is the library level form of this (it rebases in the test, not in llk_pack_w_take).
+# Without the limit the later tiles land outside the W reach and the golden fails.
+# On ttsim (TT_METAL_TTSIM) llk_pack_ch1_w_modeled is false and the block packs per tile, so a green ttsim run does not exercise the W form.
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(dest_sync=[DestSync.Half, DestSync.Full], block_tiles=[2, 4])
+def test_pack_api_w_far(dest_sync, block_tiles):
+    dims = [96, 768]  # 72 tiles
+    run_pack(
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        DestAccumulation.Yes,
+        dims,
+        PackerReluType.NoRelu,
+        dest_sync,
+        0,
+        block_tiles=block_tiles,
+        make_config=pack_api_config("W", dims, dest_sync),
     )

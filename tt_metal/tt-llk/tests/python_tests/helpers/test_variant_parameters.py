@@ -1585,6 +1585,7 @@ class PACK_API(TemplateParameter):
     api_sfpu: bool = False
     api_dst: int = -1
     api_partial_face: bool = False
+    api_num_faces: int = 0  # 0: the shim's default of four faces
 
     def convert_to_cpp(self) -> str:
         arm = "0" if self.api_arm == "0" else f"'{self.api_arm}'"
@@ -1602,6 +1603,8 @@ class PACK_API(TemplateParameter):
             lines.append(f"#define PACK_API_DST {self.api_dst}")
         if self.api_partial_face:
             lines.append("#define PACK_API_SHIM_PARTIAL_FACE 1")
+        if self.api_num_faces:
+            lines.append(f"#define PACK_API_SHIM_NUM_FACES {self.api_num_faces}")
         return "\n".join(lines)
 
 
@@ -1634,6 +1637,21 @@ class PACK_SRC_FROM_OUTPUT(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return ""
+
+
+@dataclass
+class PACK_BLOCK_ALT(TemplateParameter):
+    """pack_block_alt_test.cpp: pack_block_alt is "<alt format>/<l1 acc: a|n>/<form: h|m>": the second output's format, packer L1 accumulate on it, and head (llk_pack_block's form of the first block of an output) or main (every tile one by one)."""
+
+    pack_block_alt: str
+
+    def convert_to_cpp(self) -> str:
+        fmt, acc, form = self.pack_block_alt.split("/")
+        return (
+            f"constexpr DataFormat alt_pack_dst = DataFormat::{fmt};\n"
+            f"constexpr bool alt_l1_acc = {str(acc == 'a').lower()};\n"
+            f"constexpr bool alt_head_form = {str(form == 'h').lower()};"
+        )
 
 
 @dataclass

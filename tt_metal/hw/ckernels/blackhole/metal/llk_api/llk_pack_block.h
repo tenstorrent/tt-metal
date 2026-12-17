@@ -55,6 +55,8 @@ constexpr std::uint32_t LLK_PACK_PAGE_WORDS_NARROW = 128;
 static_assert(16 * LLK_PACK_PAGE_WORDS_WIDE <= PACK_W_REACH_WORDS);
 constexpr std::uint32_t LLK_PACK_W_MAX_TILES_WIDE = PACK_W_REACH_WORDS / LLK_PACK_PAGE_WORDS_WIDE;
 
+// ttsim models no packer channel-1 W offset (PCK0_ADDR_CTRL_ZW_REG_1_Wstride, the ch1 W counter): there the closed and
+// W offset forms, which move the output with it, pack per tile and as blocks.
 #if defined(TT_METAL_TTSIM)
 inline constexpr bool llk_pack_ch1_w_modeled = false;
 #else
@@ -244,18 +246,18 @@ constexpr char llk_pack_reconf_form[12][4][17] = {
 // clang-format on
 // clang-format off
 constexpr char llk_pack_next_form[12][4][17] = {
-    {"TTTTTTTTTTTTTTTT", "TTTTTTTTTTTTTTTT", "TTTBBBBTBBBBBBBB", "TTTBBBBBBBBBBBBB"},  // tile 16x16
-    {"TTTTBTTTTTTTTTTT", "TTTTTTTTTTTTTTTT", "TTTBBBBBBBBTTTTT", "TTTBBBBBBBBBBBBB"},  // tile 16x32
-    {"TTTTTTTTTTTTTTTT", "TTTTTTTTTTTTTTTT", "TTTBBBTTBBBBBBBB", "TTTBBBBBBBBBBBBB"},  // tile 8x32
-    {"TTTTTTTTTTTTTTTT", "TTTTTTTTTTTTTTTT", "TTTBBBTTBBBBBBBB", "TTTBBBBBBBBBBBBB"},  // tile 4x32
-    {"TTTTTTTTTTTTTTTT", "TTTTTTTTTTTTTTTT", "TTTBBBTTBBBBBBBB", "TTTBBBBTTTTTTTTT"},  // tile 1x32
-    {"TTBBBBTTTTTTTTTT", "TBTTTTTTTTTTTTTT", "TTTTTTTTTTTTTTTT", "TTTTTTTTTTTTTTTT"},  // Bfp8_b, Bfp8
-    {"TTBBTTTTTTTTTTTT", "TBBTBBBBBBBBBBBB", "TTTTTTTTTTTTTTTT", "TBTTTTTTTTTTTTTT"},  // Bfp4_b, Bfp2_b
-    {"TTBBTTTTTTTTTTTT", "TTTTTTTTTTTTTTTT", "TTTTTTTTTTTTTTTT", "TTTTTTTTTTTTTTTT"},  // Bfp4, Bfp2
-    {"BTTTBBBBBBBBBBBB", "TBTBBBBBBBBBBBBB", "BTTTTTTTTTTTTTTT", "TTTTTTTTTTTTTTTT"},  // other 4 byte datums
-    {"BBBTTTTTTTTTTTTT", "TBTTTTTTTTTTTTTT", "BBBTTTTTTTTTTTTT", "TTTTTTTTTTTTTTTT"},  // other plain formats
-    {"TTTTTTTTTTTTTTTT", "TBBBBBBBBBBBBBBB", "TTTTTTTTTTTTTTTT", "TTTTTTTTTTTTTTTT"},  // Float16_b
-    {"TTTTBBBBBBBBBBBB", "TBTBBBBBBBBBBBBB", "TTTTTTTTTTTTTTTT", "TTTTTTTTTTTTTTTT"},  // Float32
+    {"TWWWWWWWWWWWWWWW", "TWWWWWWWWWWWWWWW", "TWWBBBBWBBBBBBBB", "TWWBBBBBBBBBBBBB"},  // tile 16x16
+    {"TWWWBWWWWWWWWWWW", "TWWWWWWWWWWWWWWW", "TWWBBBBBBBBWWWWW", "TWWBBBBBBBBBBBBB"},  // tile 16x32
+    {"TWWWWWWWWWWWWWWW", "TWWWWWWWWWWWWWWW", "TWWBBBWWBBBBBBBB", "TWWBBBBBBBBBBBBB"},  // tile 8x32
+    {"TWWWWWWWWWWWWWWW", "TWWWWWWWWWWWWWWW", "TWWBBBWWBBBBBBBB", "TWWBBBBBBBBBBBBB"},  // tile 4x32
+    {"TWWWWWWWWWWWWWWW", "TWWWWWWWWWWWWWWW", "TWWBBBWWBBBBBBBB", "TWWBBBBWWWWWWWWW"},  // tile 1x32
+    {"TWBBBBWWWWWWWWWW", "TBWTTTTTTTTTTTTT", "TWWWWWWWWWWWWWWW", "TWWWWWWWWWWWWWWW"},  // Bfp8_b, Bfp8
+    {"TWBBWWWWWWWWWWWW", "TBBTBBBBBBBBBBBB", "TWWWWWWWWWWWWWWW", "TBWWWWWWWWWWWWWW"},  // Bfp4_b, Bfp2_b
+    {"TWBBWWWWWWWWWWWW", "TWWWWWWWWWWWWWWW", "TWWWWWWWWWWWWWWW", "TWWWWWWWWWWWWWWW"},  // Bfp4, Bfp2
+    {"BWWWBBBBBBBBBBBB", "TBWBBBBBBBBBBBBB", "BWWWWWWWWWWWWWWW", "WWWWWWWWWWWWWWWW"},  // other 4 byte datums
+    {"BBBWWWWWWWWWWWWW", "TBWWWWWWWWWWWWWW", "BBBWWWWWWWWWWWWW", "WWWWWWWWWWWWWWWW"},  // other plain formats
+    {"WWWWWWWWWWWWWWWW", "TBBBBBBBBBBBBBBB", "WWWWWWWWWWWWWWWW", "WWWWWWWWWWWWWWWW"},  // Float16_b
+    {"WWWWBBBBBBBBBBBB", "TBWBBBBBBBBBBBBB", "WWWWWWWWWWWWWWWW", "WWWWWWWWWWWWWWWW"},  // Float32
 };
 // clang-format on
 // clang-format off
@@ -813,11 +815,11 @@ __attribute__((always_inline)) inline void llk_pack_block_per_tile(
     {
         // Only the first tile can find its destination written, and only the last sets the next: no per-tile bookkeeping.
         std::uint32_t pack_tile_addr = get_output_tile_address<false, PackMode::Default>(output_id, 0);
-        llk_pack_tile_of_output<is_fp32_dest_acc_en, PackMode::Default>(start_tile_index, pack_tile_addr, output_id);
+        llk_pack_tile_of_output<is_fp32_dest_acc_en, PackMode::Default, false>(start_tile_index, pack_tile_addr, output_id);
         for (std::uint32_t tile_index = start_tile_index + 1; tile_index < start_tile_index + ntiles; tile_index++)
         {
             pack_tile_addr = get_output_tile_address<false, PackMode::Default>(output_id, 0);
-            llk_pack_impl<is_fp32_dest_acc_en, PackMode::Default>(tile_index, pack_tile_addr);
+            llk_pack_impl<is_fp32_dest_acc_en, PackMode::Default, false>(tile_index, pack_tile_addr);
         }
         llk_pack_pre_set<is_fp32_dest_acc_en>(pack_tile_addr + get_local_cb_interface(output_id).fifo_page_size);
     }
@@ -826,7 +828,7 @@ __attribute__((always_inline)) inline void llk_pack_block_per_tile(
         for (std::uint32_t tile_index = start_tile_index; tile_index < start_tile_index + ntiles; tile_index++)
         {
             std::uint32_t pack_tile_addr = get_output_tile_address<false, PackMode::Default>(output_id, 0);
-            llk_pack_tile_of_output<is_fp32_dest_acc_en, PackMode::Default, size>(tile_index, pack_tile_addr, output_id);
+            llk_pack_tile_of_output<is_fp32_dest_acc_en, PackMode::Default, false, size>(tile_index, pack_tile_addr, output_id);
         }
     }
 }
@@ -857,7 +859,7 @@ __attribute__((always_inline)) inline void llk_pack_block_tiles(const std::uint3
     {
         // The second tile's address is in hand with the first's: its high byte is written only if it differs.
         const std::uint32_t addr0 = get_output_tile_address<false, PackMode::Default>(output_id, 0);
-        llk_pack_tile_of_output<is_fp32_dest_acc_en, PackMode::Default>(start_tile_index, addr0, output_id);
+        llk_pack_tile_of_output<is_fp32_dest_acc_en, PackMode::Default, false>(start_tile_index, addr0, output_id);
         const std::uint32_t addr1 = get_output_tile_address<false, PackMode::Default>(output_id, 0);
         _llk_pack_next_<DST_SYNC_MODE, false>(start_tile_index + 1, addr1, addr0);
         llk_pack_pre_set<is_fp32_dest_acc_en>(addr1 + get_local_cb_interface(output_id).fifo_page_size);
