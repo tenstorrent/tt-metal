@@ -75,8 +75,8 @@ serving worker has its own figure for that. Every clip of each batch was complet
 Counting (message id 6722, as written in PASS-LINES.md): a line misses on a seed when over its bar there; a recipe holds
 when no line misses on more than one seed and no miss is at 1.5 times its bar or more; background outside its limits on
 any seed, or a look miss on any seed, is a miss whatever the other lines say. "lap" is fine detail (Laplacian energy)
-against the start picture, "hair share" the hair-scale part of it, "|luma - picture|" the brightness distance to the
-start picture in grey levels; f0, f8, f24, f120 are frame numbers. Differences are arm minus 8 + 3 from the same noise.
+against the start picture, "hair share" the hair-scale part of it, "luma distance" the absolute brightness difference to the
+picture in grey levels; f0, f8, f24, f120 are frame numbers. Differences are arm minus 8 + 3 from the same noise.
 
 ### fast 3 + 1: missed lines (from `judge-fast31a.txt`)
 
@@ -86,21 +86,21 @@ start picture in grey levels; f0, f8, f24, f120 are frame numbers. Differences a
 | flick1923 still quarter | 0.204 / 0.186 / 0.190 | 0.199 / 0.192 / 0.243 | -0.005 / +0.006 / +0.054 | 0.009 | s44 5.73x its bar |
 | lap f0 | 76.2 / 74.2 / 74.9 | 61.9 / 57.2 / 61.0 | -14.3 / -17.0 / -13.9 | 1.0 | s42 14.09x its bar, s43 16.75x its bar, s44 13.70x its bar |
 | hair share f0 | 1.009 / 0.995 / 1.001 | 0.864 / 0.825 / 0.856 | -0.145 / -0.170 / -0.145 | 0.007 | s42 20.64x its bar, s43 24.20x its bar, s44 20.64x its bar |
-| |luma - picture| f0 | 5.03 / 5.02 / 4.95 | 6.52 / 6.35 / 6.45 | +1.49 / +1.33 / +1.50 | 0.04 | s42 34.18x its bar, s43 30.51x its bar, s44 34.41x its bar |
+| luma distance to the start picture f0 | 5.03 / 5.02 / 4.95 | 6.52 / 6.35 / 6.45 | +1.49 / +1.33 / +1.50 | 0.04 | s42 34.18x its bar, s43 30.51x its bar, s44 34.41x its bar |
 | lap f8 | 85.9 / 84.1 / 84.1 | 67.8 / 61.6 / 67.0 | -18.1 / -22.5 / -17.1 | 1.0 | s42 17.42x its bar, s43 21.65x its bar, s44 16.45x its bar |
 | hair share f8 | 1.093 / 1.084 / 1.075 | 0.914 / 0.861 / 0.913 | -0.179 / -0.223 / -0.162 | 0.009 | s42 19.89x its bar, s43 24.78x its bar, s44 18.00x its bar |
-| |luma - picture| f8 | 4.38 / 4.46 / 3.98 | 4.90 / 4.79 / 5.23 | +0.52 / +0.33 / +1.25 | 0.26 | s42 2.02x its bar, s43 1.28x its bar, s44 4.86x its bar |
+| luma distance to the start picture f8 | 4.38 / 4.46 / 3.98 | 4.90 / 4.79 / 5.23 | +0.52 / +0.33 / +1.25 | 0.26 | s42 2.02x its bar, s43 1.28x its bar, s44 4.86x its bar |
 | lap f24 | 88.7 / 91.1 / 86.2 | 52.4 / 60.4 / 64.3 | -36.3 / -30.7 / -21.9 | 2.5 | s42 14.82x its bar, s43 12.53x its bar, s44 8.94x its bar |
 | hair share f24 | 1.100 / 1.123 / 1.018 | 0.737 / 0.831 / 0.881 | -0.363 / -0.292 / -0.137 | 0.055 | s42 6.58x its bar, s43 5.29x its bar, s44 2.48x its bar |
-| |luma - picture| f24 | 0.26 / 0.67 / 3.51 | 0.27 / 2.52 / 5.82 | +0.01 / +1.85 / +2.31 | 1.77 | s43 1.05x its bar, s44 1.31x its bar |
+| luma distance to the start picture f24 | 0.26 / 0.67 / 3.51 | 0.27 / 2.52 / 5.82 | +0.01 / +1.85 / +2.31 | 1.77 | s43 1.05x its bar, s44 1.31x its bar |
 | lap f120 | 61.4 / 67.6 / 56.4 | 47.3 / 48.5 / 42.4 | -14.1 / -19.1 / -14.0 | 5.6 | s42 2.51x its bar, s43 3.40x its bar, s44 2.50x its bar |
 | hair share f120 | 0.742 / 0.815 / 0.656 | 0.597 / 0.601 / 0.507 | -0.145 / -0.214 / -0.149 | 0.080 | s42 1.82x its bar, s43 2.69x its bar, s44 1.87x its bar |
-| |luma - last pic| last | 4.23 / 4.25 / 4.21 | 4.58 / 4.83 / 4.28 | +0.35 / +0.58 / +0.07 | 0.02 | s42 17.50x its bar, s43 29.00x its bar, s44 3.50x its bar |
+| luma distance to the last picture, last frame | 4.23 / 4.25 / 4.21 | 4.58 / 4.83 / 4.28 | +0.35 / +0.58 / +0.07 | 0.02 | s42 17.50x its bar, s43 29.00x its bar, s44 3.50x its bar |
 | last frame PSNR | 32.65 / 32.66 / 32.71 | 32.18 / 31.90 / 32.45 | -0.47 / -0.76 / -0.26 | 0.50 (0.5 dB) | s43 1.52x its bar |
 | loudness LUFS | -17.32 / -16.96 / -18.13 | -15.81 / -15.18 / -15.56 | +1.51 / +1.78 / +2.57 | 1.00 (1 LU) | s42 1.51x its bar, s43 1.78x its bar, s44 2.57x its bar |
 | sound floor dBFS | -67.14 / -68.17 / -70.93 | -67.08 / -66.17 / -66.16 | +0.06 / +2.00 / +4.77 | 1.96 dB (8 + 3's seed SD), never 3 dB or more | s43 1.02x its bar, s44 2.43x its bar (3 dB or more) |
 
-Lines that pass: VBench subject_consistency, VBench background_consistency (near its bar), VBench motion_smoothness (near its bar), VBench dynamic_degree, flicker h3 (own mask), |luma - picture| f120, head shift f1-8, clipping share.
+Lines that pass: VBench subject_consistency, VBench background_consistency (near its bar), VBench motion_smoothness (near its bar), VBench dynamic_degree, flicker h3 (own mask), luma distance to the start picture f120, head shift f1-8, clipping share.
 
 - NOT FINAL: VBench background_consistency within 0.002 of its bar on the device backend: CPU rescore
 - NOT FINAL: VBench motion_smoothness within 0.002 of its bar on the device backend: CPU rescore
@@ -114,21 +114,21 @@ Lines that pass: VBench subject_consistency, VBench background_consistency (near
 | flick1923 still quarter | 0.204 / 0.186 / 0.190 | 0.175 / 0.178 / 0.223 | -0.029 / -0.009 / +0.034 | 0.009 | s44 3.58x its bar |
 | lap f0 | 76.2 / 74.2 / 74.9 | 69.7 / 65.3 / 66.9 | -6.5 / -8.9 / -8.0 | 1.0 | s42 6.40x its bar, s43 8.77x its bar, s44 7.88x its bar |
 | hair share f0 | 1.009 / 0.995 / 1.001 | 0.937 / 0.905 / 0.922 | -0.072 / -0.090 / -0.079 | 0.007 | s42 10.25x its bar, s43 12.81x its bar, s44 11.25x its bar |
-| |luma - picture| f0 | 5.03 / 5.02 / 4.95 | 6.35 / 6.01 / 6.08 | +1.32 / +0.99 / +1.13 | 0.04 | s42 30.28x its bar, s43 22.71x its bar, s44 25.92x its bar |
+| luma distance to the start picture f0 | 5.03 / 5.02 / 4.95 | 6.35 / 6.01 / 6.08 | +1.32 / +0.99 / +1.13 | 0.04 | s42 30.28x its bar, s43 22.71x its bar, s44 25.92x its bar |
 | lap f8 | 85.9 / 84.1 / 84.1 | 77.3 / 71.2 / 74.4 | -8.6 / -12.9 / -9.7 | 1.0 | s42 8.28x its bar, s43 12.41x its bar, s44 9.33x its bar |
 | hair share f8 | 1.093 / 1.084 / 1.075 | 1.001 / 0.956 / 0.994 | -0.092 / -0.128 / -0.081 | 0.009 | s42 10.22x its bar, s43 14.22x its bar, s44 9.00x its bar |
-| |luma - picture| f8 | 4.38 / 4.46 / 3.98 | 5.47 / 5.28 / 5.51 | +1.09 / +0.82 / +1.53 | 0.26 | s42 4.24x its bar, s43 3.19x its bar, s44 5.95x its bar |
+| luma distance to the start picture f8 | 4.38 / 4.46 / 3.98 | 5.47 / 5.28 / 5.51 | +1.09 / +0.82 / +1.53 | 0.26 | s42 4.24x its bar, s43 3.19x its bar, s44 5.95x its bar |
 | lap f24 | 88.7 / 91.1 / 86.2 | 59.2 / 71.0 / 72.6 | -29.5 / -20.1 / -13.6 | 2.5 | s42 12.04x its bar, s43 8.20x its bar, s44 5.55x its bar |
 | hair share f24 | 1.100 / 1.123 / 1.018 | 0.815 / 0.939 / 0.973 | -0.285 / -0.184 / -0.045 | 0.055 | s42 5.16x its bar, s43 3.33x its bar |
-| |luma - picture| f24 | 0.26 / 0.67 / 3.51 | 0.75 / 3.24 / 5.78 | +0.49 / +2.57 / +2.27 | 1.77 | s43 1.45x its bar, s44 1.28x its bar |
+| luma distance to the start picture f24 | 0.26 / 0.67 / 3.51 | 0.75 / 3.24 / 5.78 | +0.49 / +2.57 / +2.27 | 1.77 | s43 1.45x its bar, s44 1.28x its bar |
 | lap f120 | 61.4 / 67.6 / 56.4 | 51.3 / 54.2 / 48.0 | -10.1 / -13.4 / -8.4 | 5.6 | s42 1.80x its bar, s43 2.39x its bar, s44 1.50x its bar |
 | hair share f120 | 0.742 / 0.815 / 0.656 | 0.650 / 0.667 / 0.570 | -0.092 / -0.148 / -0.086 | 0.080 | s42 1.16x its bar, s43 1.86x its bar, s44 1.08x its bar |
-| |luma - last pic| last | 4.23 / 4.25 / 4.21 | 5.48 / 5.46 / 5.37 | +1.25 / +1.21 / +1.16 | 0.02 | s42 62.50x its bar, s43 60.50x its bar, s44 58.00x its bar |
+| luma distance to the last picture, last frame | 4.23 / 4.25 / 4.21 | 5.48 / 5.46 / 5.37 | +1.25 / +1.21 / +1.16 | 0.02 | s42 62.50x its bar, s43 60.50x its bar, s44 58.00x its bar |
 | last frame PSNR | 32.65 / 32.66 / 32.71 | 31.36 / 31.34 / 31.46 | -1.29 / -1.32 / -1.25 | 0.50 (0.5 dB) | s42 2.58x its bar, s43 2.64x its bar, s44 2.50x its bar |
 | loudness LUFS | -17.32 / -16.96 / -18.13 | -16.51 / -15.39 / -14.71 | +0.81 / +1.57 / +3.42 | 1.00 (1 LU) | s43 1.57x its bar, s44 3.42x its bar |
 | sound floor dBFS | -67.14 / -68.17 / -70.93 | -66.82 / -66.62 / -67.88 | +0.32 / +1.55 / +3.05 | 1.96 dB (8 + 3's seed SD), never 3 dB or more | s44 1.56x its bar (3 dB or more) |
 
-Lines that pass: VBench subject_consistency, VBench motion_smoothness (near its bar), VBench dynamic_degree, background ratio (arm's swim over 8 + 3's), flicker h3 (own mask), |luma - picture| f120, head shift f1-8, clipping share.
+Lines that pass: VBench subject_consistency, VBench motion_smoothness (near its bar), VBench dynamic_degree, background ratio (arm's swim over 8 + 3's), flicker h3 (own mask), luma distance to the start picture f120, head shift f1-8, clipping share.
 
 - NOT FINAL: VBench motion_smoothness within 0.002 of its bar on the device backend: CPU rescore
 - first pass: PSNR 22.01 / 20.79 / 23.41 (worst frame 84 / 66 / 42) | PCC 0.9033 / 0.8646 / 0.9177 | audio cosine -0.00 / -0.00 / -0.02 (first pass only: these never count as a drop)
@@ -142,10 +142,10 @@ Lines that pass: VBench subject_consistency, VBench motion_smoothness (near its 
 | flick1923 still quarter | 0.204 / 0.186 / 0.190 | 0.169 / 0.172 / 0.221 | -0.035 / -0.014 / +0.031 | 0.009 | s44 3.32x its bar |
 | lap f0 | 76.2 / 74.2 / 74.9 | 68.5 / 64.6 / 66.8 | -7.7 / -9.6 / -8.1 | 1.0 | s42 7.59x its bar, s43 9.46x its bar, s44 7.98x its bar |
 | hair share f0 | 1.009 / 0.995 / 1.001 | 0.925 / 0.896 / 0.912 | -0.084 / -0.099 / -0.089 | 0.007 | s42 11.96x its bar, s43 14.09x its bar, s44 12.67x its bar |
-| |luma - picture| f0 | 5.03 / 5.02 / 4.95 | 5.77 / 5.34 / 5.55 | +0.74 / +0.32 / +0.60 | 0.04 | s42 16.98x its bar, s43 7.34x its bar, s44 13.76x its bar |
+| luma distance to the start picture f0 | 5.03 / 5.02 / 4.95 | 5.77 / 5.34 / 5.55 | +0.74 / +0.32 / +0.60 | 0.04 | s42 16.98x its bar, s43 7.34x its bar, s44 13.76x its bar |
 | lap f8 | 85.9 / 84.1 / 84.1 | 73.6 / 68.3 / 71.3 | -12.3 / -15.8 / -12.8 | 1.0 | s42 11.84x its bar, s43 15.20x its bar, s44 12.32x its bar |
 | hair share f8 | 1.093 / 1.084 / 1.075 | 0.961 / 0.919 / 0.952 | -0.132 / -0.165 / -0.123 | 0.009 | s42 14.67x its bar, s43 18.33x its bar, s44 13.67x its bar |
-| |luma - picture| f8 | 4.38 / 4.46 / 3.98 | 3.96 / 3.55 / 4.27 | -0.42 / -0.91 / +0.29 | 0.26 | MISS s44 |
+| luma distance to the start picture f8 | 4.38 / 4.46 / 3.98 | 3.96 / 3.55 / 4.27 | -0.42 / -0.91 / +0.29 | 0.26 | MISS s44 |
 | lap f24 | 88.7 / 91.1 / 86.2 | 55.9 / 66.7 / 67.6 | -32.8 / -24.4 / -18.6 | 2.5 | s42 13.39x its bar, s43 9.96x its bar, s44 7.59x its bar |
 | hair share f24 | 1.100 / 1.123 / 1.018 | 0.775 / 0.892 / 0.915 | -0.325 / -0.231 / -0.103 | 0.055 | s42 5.89x its bar, s43 4.19x its bar, s44 1.87x its bar |
 | lap f120 | 61.4 / 67.6 / 56.4 | 48.6 / 51.1 / 45.2 | -12.8 / -16.5 / -11.2 | 5.6 | s42 2.28x its bar, s43 2.94x its bar, s44 2.00x its bar |
@@ -154,7 +154,7 @@ Lines that pass: VBench subject_consistency, VBench motion_smoothness (near its 
 | loudness LUFS | -17.32 / -16.96 / -18.13 | -15.29 / -15.27 / -16.38 | +2.03 / +1.69 / +1.75 | 1.00 (1 LU) | s42 2.03x its bar, s43 1.69x its bar, s44 1.75x its bar |
 | sound floor dBFS | -67.14 / -68.17 / -70.93 | -66.56 / -65.16 / -63.87 | +0.58 / +3.01 / +7.06 | 1.96 dB (8 + 3's seed SD), never 3 dB or more | s43 1.54x its bar (3 dB or more), s44 3.60x its bar (3 dB or more) |
 
-Lines that pass: VBench subject_consistency, VBench motion_smoothness (near its bar), VBench dynamic_degree, flicker h3 (own mask), |luma - picture| f24, |luma - picture| f120, |luma - last pic| last, last frame PSNR, clipping share.
+Lines that pass: VBench subject_consistency, VBench motion_smoothness (near its bar), VBench dynamic_degree, flicker h3 (own mask), luma distance to the start picture f24, luma distance to the start picture f120, luma distance to the last picture, last frame, last frame PSNR, clipping share.
 
 - NOT FINAL: VBench motion_smoothness within 0.002 of its bar on the device backend: CPU rescore
 - first pass: PSNR 22.09 / 20.85 / 23.58 (worst frame 84 / 66 / 42) | PCC 0.9040 / 0.8656 / 0.9182 | audio cosine 0.01 / 0.04 / -0.00 (first pass only: these never count as a drop)

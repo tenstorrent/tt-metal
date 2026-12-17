@@ -7,6 +7,7 @@ Reads DIR/read/<arm>/judge-<arm>.txt (with --cpu: judge-<arm>-cpu.txt where it e
 the 8 + 3 values and the arm's values for seeds 42 / 43 / 44, the difference, the bar, the seeds that miss and
 how many times the bar each miss is (the judge file's own `miss:` line). Lines that pass are listed by name."""
 import argparse
+import builtins
 import re
 from pathlib import Path
 
@@ -22,10 +23,8 @@ for spec in a.arms:
         m = re.match(r"\s+miss: (.*?): (.*)$", x)
         if m:
             ratio[m.group(1).strip()] = m.group(2)
-    _print = print
-
     def print(*a):  # a name with bars in it would break the table
-        _print(*[x.replace("|luma - picture|", "luma distance to the start picture").replace("|luma - last pic| last", "luma distance to the last picture, last frame") for x in a])
+        builtins.print(*[x.replace("|luma - picture|", "luma distance to the start picture").replace("|luma - last pic| last", "luma distance to the last picture, last frame") for x in a])
     print("### %s: missed lines (from `%s`)\n" % (label, f.name))
     print("| line | 8 + 3, seeds 42 / 43 / 44 | %s | difference | bar | misses, times the bar |" % label)
     print("|---|---|---|---|---|---|")
