@@ -171,17 +171,26 @@ if(NOT TT_USE_SYSTEM_SFPI)
         "${SFPI_BASE}/sfpi/compiler/bin/*"
         "${SFPI_BASE}/sfpi/compiler/libexec/gcc/riscv-tt-elf/*/*"
     )
+    # Without these the pipeline below finds nothing and the check passes silently
+    find_program(SFPI_CHECK_FILE file NO_CACHE)
+    find_program(SFPI_CHECK_LDD ldd NO_CACHE)
+    if(NOT SFPI_CHECK_FILE OR NOT SFPI_CHECK_LDD)
+        message(
+            FATAL_ERROR
+            "The SFPI dependency check needs file(1) and ldd(1). Install the missing one (install_dependencies.sh installs file)."
+        )
+    endif()
     execute_process(
         COMMAND
             echo ${SFPI_BINARIES}
         COMMAND
             sed "s/;/ /g"
         COMMAND
-            xargs file
+            xargs ${SFPI_CHECK_FILE}
         COMMAND
             sed -e "/ELF ..-bit .SB executable,/{s/:.*//;p}" -e d
         COMMAND
-            xargs ldd -d
+            xargs ${SFPI_CHECK_LDD} -d
         COMMAND
             sed -e "/=> not found/p" -e "/undefined symbol/{s/\t(.*)$//;p}" -e d
         COMMAND
