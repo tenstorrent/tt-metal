@@ -27,6 +27,7 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
     WELFORDS,
+    WELFORDS_EXCHANGE,
 )
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import passed_test, result_tensor
@@ -360,3 +361,125 @@ def test_sfpu_welfords_quasar(formats, scenario_name):
         ):
             failed.append(name)
     assert not failed, f"Welford {scenario_name}: {failed} mismatch against golden"
+
+
+# ---- Combine of per-unit statistics (ckernel_sfpu_welfords_exchange.h) ----
+
+EXCHANGE_TILES = (
+    4  # the combine's Dest tiles: one per unit, and tiles 2 and 3 are its scratch
+)
+EXCHANGE_MEAN_GROUP = 0  # slot of a unit's mean in its tile
+EXCHANGE_VAR_GROUP = 1  # slot of its variance: the next 4 Dest rows
+EXCHANGE_EPS = 1e-5
+# The refined reciprocal square root is near fp32; the approximate one is the reciprocal and square
+# root instructions as they come.
+EXCHANGE_RTOL = {True: 1e-4, False: 2.0**-6}
+
+
+def exchange_stimuli(units):
+    """Per-unit mean and variance of every column, away from zero and different per unit and column."""
+    torch.manual_seed(0)
+    column = torch.arange(TILE_DIM, dtype=torch.float64)
+    means = torch.stack(
+        [(column - 15.5) * 0.25 + 0.5 * t + torch.rand(TILE_DIM) for t in range(units)]
+    )
+    variances = torch.stack(
+        [
+            0.5 + column / TILE_DIM + 0.25 * t + torch.rand(TILE_DIM)
+            for t in range(units)
+        ]
+    )
+    return means.to(torch.float32).to(torch.float64), variances.to(torch.float32).to(
+        torch.float64
+    )
+
+
+@pytest.mark.quasar
+@pytest.mark.parametrize("accurate_rsqrt", [True, False], ids=["accurate", "approx"])
+@pytest.mark.parametrize("units", [2, 3, 4])
+def test_sfpu_welfords_exchange_quasar(units, accurate_rsqrt):
+    """Statistics of a row from the statistics of equal shares of it, one share per unit."""
+    formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
+    dims = [TILE_DIM, EXCHANGE_TILES * TILE_DIM]
+
+    means, variances = exchange_stimuli(units)
+    block = torch.zeros(TILE_DIM, EXCHANGE_TILES * TILE_DIM, dtype=torch.float32)
+    for unit in range(units):
+        tile = tile_view(block, unit)
+        for group, stat in (
+            (EXCHANGE_MEAN_GROUP, means[unit]),
+            (EXCHANGE_VAR_GROUP, variances[unit]),
+        ):
+            for row, col, stat_column in face_slot_positions(group):
+                tile[row, col] = stat[stat_column]
+
+    # Equal shares: the row's mean is the mean of the units' means, and its variance the mean of
+    # their variances plus the variance of their means.
+    mean = means.mean(dim=0)
+    var = variances.mean(dim=0) + ((means - mean) ** 2).mean(dim=0)
+    rstd = torch.rsqrt(var + EXCHANGE_EPS)
+    shift = mean * rstd
+
+    src_A = tilize_block(
+        block.flatten(), dims, stimuli_format=formats.input_format
+    ).flatten()
+    src_B = torch.zeros_like(src_A)
+
+    configuration = TestConfig(
+        "sources/quasar/sfpu_welfords_exchange_quasar_test.cpp",
+        formats,
+        templates=[
+            UNPACKER_ENGINE_SEL(UnpackerEngine.UnpDest),
+            DEST_SYNC(),
+            WELFORDS_EXCHANGE(
+                units=units, accurate_rsqrt=accurate_rsqrt, eps=EXCHANGE_EPS
+            ),
+        ],
+        runtimes=[
+            TILE_COUNT(EXCHANGE_TILES),
+            NUM_FACES(4),
+            TEST_FACE_DIMS(),
+            DEST_INDEX(0),
+        ],
+        variant_stimuli=StimuliConfig(
+            src_A,
+            formats.input_format,
+            src_B,
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=EXCHANGE_TILES,
+            tile_count_B=EXCHANGE_TILES,
+            tile_count_res=EXCHANGE_TILES,
+            num_faces=4,
+        ),
+        unpack_to_dest=True,
+        dest_acc=dest_acc_for(formats.input_format),
+    )
+
+    res_from_L1 = configuration.run().result
+    res = untilize_block(
+        result_tensor(res_from_L1, formats.output_format),
+        formats.output_format,
+        dims,
+    ).to(torch.float64)
+
+    rstd_tile = tile_view(res, 0)
+    shift_tile = tile_view(res, 1)
+    checks = [
+        ("rstd", *row_slot(rstd_tile, rstd)),
+        ("shift", shift.repeat(TILE_DIM, 1).flatten(), shift_tile.flatten()),
+    ]
+    rtol = EXCHANGE_RTOL[accurate_rsqrt]
+    failed = []
+    for name, golden_lanes, device_lanes in checks:
+        if not passed_test(
+            golden_lanes.to(torch.float32),
+            device_lanes.to(torch.float32),
+            DataFormat.Float32,
+            custom_atol=floor_atol(golden_lanes, rtol),
+            custom_rtol=rtol,
+        ):
+            failed.append(name)
+    assert (
+        not failed
+    ), f"Welford exchange, {units} units: {failed} mismatch against golden"

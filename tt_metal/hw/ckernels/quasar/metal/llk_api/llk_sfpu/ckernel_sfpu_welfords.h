@@ -267,8 +267,7 @@ inline void _calculate_welfords_all_quads_(
 
 /**
  * @brief Table-free fold of one tile whose sample counts do not all fit one SFPLOADI immediate.
- * @note A run-time loop, kept out of line: it only runs once a stream passes 65503 samples, and unrolled
- *       beside the NARROW body it cost every table-free kernel a second tile body on the math thread.
+ * @note A run-time loop, kept out of line: it only runs once a stream passes 65503 samples.
  */
 __attribute__((noinline)) inline void _calculate_welfords_tile_looped_(const std::uint32_t start_idx) {
     constexpr std::array<std::uint32_t, 0> no_lut{};

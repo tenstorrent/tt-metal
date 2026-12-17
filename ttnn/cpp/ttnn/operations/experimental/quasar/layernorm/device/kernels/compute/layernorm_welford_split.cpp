@@ -62,102 +62,8 @@
 #include "ttnn/operations/experimental/quasar/layernorm/device/kernels/layernorm_welford_common.hpp"
 
 #ifdef TRISC_MATH
-// The statistics exchange, in the vector unit's own layout. Dest addresses are in Dest rows; the sfpi dst_reg
-// index counts two Dest rows.
-namespace qsr_layernorm_stats {
-constexpr std::uint32_t TILE = 64;     // Dest rows per 32x32 tile
-constexpr std::uint32_t VAR_SLOT = 4;  // Dest row of the variance slot (the mean slot is row 0)
-constexpr std::uint32_t EVEN = p_sfpu::col_offset::EVEN_COL;
-constexpr std::uint32_t ODD = p_sfpu::col_offset::ODD_COL;
-constexpr std::uint32_t RIGHT = FACE_R_DIM;  // face 1 of the pair
-
-// After welford_finalize_to_face the mean is in the tile's slot 0 and the variance is still in the Welford M2
-// register: store it next to the mean, in the same tile.
-inline void store_var_slot() {
-    TTI_SFPSTORE(ckernel::sfpu::WELFORDS_M2_REG, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, VAR_SLOT);
-}
-
-// Dest tile t holds unit t's slots. Leaves rstd in slot 0 of tile 0 and shift = mean * rstd in slot 0 of tile 1
-// (tiles 2 and 3 are scratch). ACCURATE_RSQRT selects what rsqrt_tile would run; rsqrt_tile_init comes first.
-template <std::uint32_t C, bool ACCURATE_RSQRT>
-inline void combine(const std::uint32_t eps_bits) {
-    constexpr std::uint32_t T = TILE / 2;
-    constexpr std::uint32_t V = VAR_SLOT / 2;
-    {
-        sfpi::vFloat mean = sfpi::dst_reg[0];
-        sfpi::vFloat var = sfpi::dst_reg[V];
-        sfpi::vFloat sum = 0.0f;  // sum of d_t
-#pragma GCC unroll 4
-        for (std::uint32_t t = 1; t < C; ++t) {
-            sfpi::vFloat d = sfpi::dst_reg[t * T];
-            sfpi::vFloat var_t = sfpi::dst_reg[t * T + V];
-            d = d - mean;  // mean is still mean_0
-            var = var + var_t;
-            sum = sum + d;
-            var = var + d * d;
-        }
-        const sfpi::vFloat inv_c = 1.0f / static_cast<float>(C);
-        sum = sum * inv_c;
-        var = var * inv_c;
-        mean = mean + sum;
-        var = var - sum * sum;
-        const sfpi::vFloat eps = __builtin_bit_cast(float, eps_bits);
-        var = var + eps;
-        // Parked in the scratch tiles: the rsqrt needs the registers. The variance goes first: it is reloaded
-        // straight away, and Quasar needs one instruction between a Dest store and a reload of the same slot
-        // (tenstorrent/tt-metal#51345), which the mean's store provides.
-        sfpi::dst_reg[3 * T] = var;
-        sfpi::dst_reg[2 * T] = mean;
-    }
-    {
-        sfpi::vFloat x = sfpi::dst_reg[3 * T];
-        sfpi::vFloat rstd;
-        if constexpr (ACCURATE_RSQRT) {
-            rstd = ckernel::sfpu::_sfpu_rsqrt_body_(x);
-        } else {
-            rstd = sfpi::approx_recip(sfpi::approx_sqrt(x));
-        }
-        sfpi::vFloat mean = sfpi::dst_reg[2 * T];
-        sfpi::dst_reg[0] = rstd;
-        sfpi::dst_reg[T] = mean * rstd;
-    }
-}
-
-// Slot layout -> tile rows (the Row layout of welford_finalize_to_row): rstd to row 0 of tile 0, shift to every
-// row of tile 1. transpose_dest then gives rstd as column 0 and shift broadcast along its columns.
-inline void slots_to_rows() {
-    // rstd first: combine() ends by storing rstd and then shift, and this runs right after it in one
-    // instruction stream, so each reload has one instruction after the store to its slot (#51345).
-    TTI_SFPLOAD(p_sfpu::LREG4, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0);     // rstd
-    TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, TILE);  // shift
-    TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG1, 0 /* instr_mod1: plain copy */);
-    TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG2, 0 /* instr_mod1: plain copy */);
-    TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG3, 0 /* instr_mod1: plain copy */);
-    TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATB, 0);
-    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, 0);
-    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATB, 0);
-    TTI_SFPTRANSP;  // lane values -> rows: LREG0-3 hold shift in each of their 4 rows, LREG4-7 rstd in row 0
-#pragma GCC unroll 8
-    for (std::uint32_t g = 0; g < 2 * FACE_R_DIM; g += 4) {
-        // Rows g..g+3 of faces 0 and 1, then of faces 2 and 3.
-        const std::uint32_t base = TILE + (g < FACE_R_DIM ? g : g + FACE_R_DIM);
-        TTI_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, base + EVEN);
-        TTI_SFPSTORE(p_sfpu::LREG1, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, base + ODD);
-        TTI_SFPSTORE(p_sfpu::LREG2, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, base + RIGHT + EVEN);
-        TTI_SFPSTORE(p_sfpu::LREG3, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, base + RIGHT + ODD);
-    }
-    TTI_SFPSTORE(p_sfpu::LREG4, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, EVEN);
-    TTI_SFPSTORE(p_sfpu::LREG5, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, ODD);
-    TTI_SFPSTORE(p_sfpu::LREG6, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, RIGHT + EVEN);
-    TTI_SFPSTORE(p_sfpu::LREG7, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, RIGHT + ODD);
-}
-
-template <std::uint32_t C, bool ACCURATE_RSQRT>
-inline void combine_to_rows(const std::uint32_t eps_bits) {
-    combine<C, ACCURATE_RSQRT>(eps_bits);
-    slots_to_rows();
-}
-}  // namespace qsr_layernorm_stats
+// The statistics exchange between the compute units (slot layout, combine, rows): vector-unit code in the LLK.
+#include "ckernel_sfpu_welfords_exchange.h"
 #endif  // TRISC_MATH
 
 // flatten: every helper is inlined into the row loop, so no call or return sits between the instructions issued
@@ -304,7 +210,7 @@ __attribute__((flatten)) void kernel_main() {
         // relay.
         welford_finalize_to_face<0 /*reciprocal_size*/>(stats_dst, W - 1 /*scale_idx*/, no_lut);
         MATH((_llk_math_eltwise_unary_sfpu_params_(
-            qsr_layernorm_stats::store_var_slot, stats_dst, VectorMode::RC_custom)));
+            ckernel::sfpu::welfords_exchange_store_var_slot, stats_dst, VectorMode::RC_custom)));
         tile_regs_commit();
         pstat.reserve_back(1);
         tile_regs_wait();
@@ -339,7 +245,7 @@ __attribute__((flatten)) void kernel_main() {
             pall.pop_front(1);
         }
         MATH((_llk_math_eltwise_unary_sfpu_params_(
-            qsr_layernorm_stats::combine_to_rows<C, accurate_rsqrt>,
+            ckernel::sfpu::welfords_exchange_combine_to_rows<C, accurate_rsqrt>,
             0 /*dst_index*/,
             VectorMode::RC_custom,
             eps_bits)));

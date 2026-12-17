@@ -2868,6 +2868,24 @@ class WELFORDS(TemplateParameter):
 
 
 @dataclass
+class WELFORDS_EXCHANGE(TemplateParameter):
+    """Compile-time settings of sfpu_welfords_exchange_quasar_test.cpp: units combined, rsqrt path, epsilon."""
+
+    units: int = 4
+    accurate_rsqrt: bool = True
+    eps: float = 1e-5
+
+    def convert_to_cpp(self) -> str:
+        eps_bits = struct.unpack("<I", struct.pack("<f", self.eps))[0]
+        lines: list[str] = [
+            f"constexpr std::uint32_t WELFORDS_EXCHANGE_UNITS = {self.units};",
+            f"constexpr bool WELFORDS_EXCHANGE_ACCURATE_RSQRT = {str(self.accurate_rsqrt).lower()};",
+            f"constexpr std::uint32_t WELFORDS_EXCHANGE_EPS_BITS = {eps_bits:#010x};",
+        ]
+        return "\n".join(lines)
+
+
+@dataclass
 class TWO_PASS_STATS(TemplateParameter):
     """Compile-time schedule of sfpu_welfords_two_pass_quasar_test.cpp.
 

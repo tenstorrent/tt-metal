@@ -164,6 +164,16 @@ def test_quasar_layer_norm_rejects_empty_input(device, expect_error):
         ttnn.experimental.quasar.layer_norm(x)
 
 
+# Wider than the fused kernel's row-sized rings allow even with one compute unit per node (672 tiles with
+# gamma and beta): rejected, not handed to the untested per-stage kernel.
+def test_quasar_layer_norm_rejects_row_too_wide(device, expect_error):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    x = torch.zeros((1, 1, 32, 21504), dtype=torch.bfloat16)
+    with expect_error(RuntimeError, "is too wide"):
+        _run_layer_norm(device, x, "gamma_beta")
+
+
 def test_quasar_layer_norm_rejects_residual(device, expect_error):
     x = ttnn.from_torch(torch.randn((1, 1, 32, 64), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "does not support residual_input_tensor"):
