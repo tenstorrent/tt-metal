@@ -204,6 +204,7 @@ def test_rfft2d_perf_cryoem(device, B, N1, N2):
 
     # ── 2. Naive composition with complex FFT (no rfft) ──
     tx = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
     def naive_complex_2d(tx_):
         shape = tx_.shape
         B_, N1_, N2_ = int(shape[0]), int(shape[1]), int(shape[2])
