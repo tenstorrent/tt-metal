@@ -1,144 +1,41 @@
 # Trial: check that TT_LLK_NULL (drop the LLK work of compute kernels, keep the CB and dest syncs) builds,
 # does not hang and makes compute-bound ops faster. Base and null runs use separate kernel caches.
 
-- name: LLK null smoke
+- name: chunk_gdn_prep in isolation
   cmd: |
-    out=$PWD/generated/test_reports/llk_null_smoke
-    mkdir -p $out
-    TT_METAL_CACHE=/tmp/cache_base python llk_null_smoke.py 2>&1 | tee $out/base.txt | grep SMOKE || true
-    TT_METAL_CACHE=/tmp/cache_null TT_LLK_NULL=. TT_LLK_NULL_SKIP="sdpa|cq_|dispatch" python llk_null_smoke.py > $out/null.txt 2>&1 || true
-    grep -E "SMOKE|error|TT_LLK_NULL" $out/null.txt | head -100
     export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
-    export HF_MODEL=meta-llama/Llama-3.1-8B-Instruct
-    export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.1-8B-Instruct
+    out=$PWD/generated/test_reports/gdn_prep_isolation
+    # The op on its own, on one card: minutes instead of hours, real host inputs, and a hang cannot
+    # poison anything else. base first, then the null arm.
     for arm in base null; do
-      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch|gdn|deltanet|conv1d"; fi
-      for m in decode prefill; do
-        k=$([ $m = prefill ] && echo "prefill-llama3_8b-2-131072-2-2-1-1-False" || echo "decode-llama3_8b-2-131072-2-10-1-1-False")
-        tt-smi -r > /dev/null 2>&1 || true
-        TT_METAL_CACHE=/tmp/cache8b_$arm timeout -k 30 900 pytest --timeout 800 models/ttt_compat/tests/test_device_perf.py -k "$k" > $out/llama8b_${arm}_$m.txt 2>&1 || true
-        mkdir -p $out/$arm/$m; cp generated/profiler/ttt-device-perf-$m/reports/*/ops_perf_results_*.csv $out/$arm/$m/ || true
-        rm -rf generated/profiler/ttt-device-perf-$m
-        echo "== $arm $m"; grep -E "passed|failed|Timeout|TT_THROW" $out/llama8b_${arm}_$m.txt | tail -3
-      done
+      unset TT_LLK_NULL TT_LLK_NULL_MATH
+      if [ $arm = null ]; then export TT_LLK_NULL=chunk_gdn_prep; fi
+      mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true; sleep 5
+      TT_METAL_CACHE=/tmp/cache_iso_$arm timeout -k 30 600 python -m tracy -r -p -v -o $out/$arm/profiler gdn_prep_isolation.py > $out/$arm/run.log 2>&1 || echo "ARM $arm DID NOT FINISH" >> $out/$arm/run.log
+      find $out/$arm/profiler -name "ops_perf_results_*.csv" -exec cp {} $out/$arm/ \; || true
+      find generated/profiler $out/$arm/profiler -name "profile_log_device.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
+      find generated/profiler $out/$arm/profiler -name "*device_perf_report*.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
+      rm -rf $out/$arm/profiler
+      echo "=== arm $arm: nulled $(grep -c TT_LLK_NULL $out/$arm/run.log || true)"
+      grep -E "SHAPE|DONE|ISOLATION OK|DID NOT FINISH|Timeout" $out/$arm/run.log | head -20
     done
-    # Job 2 input: disassemble the math ELF of the SFPU-heavy kernels from the base arm cache.
-    # No device time; the container ships the sfpi objdump.
+    # Job 2 input: the math ELF of the SFPU-heavy kernels, from the base cache. No device time.
     OBJ=/opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-objdump
     dis=$out/elf; mkdir -p $dis
-    for k in layernorm_sharded sigmoid_gated_rms_norm eltwise_binary_sfpu_no_bcast eltwise_sfpu_metal2 compute; do
+    for k in chunk_gdn_prep layernorm_sharded sigmoid_gated_rms_norm eltwise_binary_sfpu_no_bcast eltwise_sfpu_metal2; do
       i=0
-      for e in $(find /tmp/cache_pk3_base -path "*/$k/*" -name "*trisc1*.elf" 2>/dev/null | head -3); do
-        i=$((i+1))
-        $OBJ -d "$e" > "$dis/${k}_$i.dis" 2>/dev/null || true
+      for e in $(find /tmp/cache_iso_base -path "*/$k/*" -name "*trisc1*.elf" 2>/dev/null | head -2); do
+        i=$((i+1)); $OBJ -d "$e" > "$dis/${k}_$i.dis" 2>/dev/null || true
       done
-      echo "elf $k: $i listing(s)"
+      echo "elf $k: $i listing"
     done
-    # instruction histogram per listing, so the counts are readable without the full dump
-    for f in $dis/*.dis; do
-      echo "=== $(basename $f) $(grep -cE "^ +[0-9a-f]+:" $f) instructions"
-      grep -oE "\tSFP[A-Z_0-9]*|\tsfp[a-z_0-9]*" $f | sort | uniq -c | sort -rn | head -25
-    done > $dis/histogram.txt 2>&1 || true
-    tar -czf $out/elf.tgz -C $out elf || true
-    rm -rf $dis
+    tar -czf $out/elf.tgz -C $out elf || true; rm -rf $dis
     ls -R $out
   model: llk-null-smoke
   skus:
     bh_p150:
       timeout: 60
-  owner_id: U08GELBB1AP
-  team: models
-  budget_type: device_perf
-
-- name: Qwen3.8-27B LLK math-only null
-  cmd: |
-    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
-    export HF_HOME=/mnt/MLPerf/huggingface
-    export TT_MESH_GRAPH_DESC_PATH=$PWD/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto
-    export QWEN_DECODE_BUCKETS=1 QWEN_COMPACT_DECODE_RESIDUAL=1 QWEN_COMPACT_DECODE_MLP=1
-    export QWEN_BATCHED_DECODE_ROPE=1 QWEN_COMPACT_DECODE_ATTENTION=1
-    out=$PWD/generated/test_reports/null_qwen38_mathonly
-    # Round 3: math-only null. Unpack and pack still move their tiles, so every counter and hand-off
-    # stays intact; only the FPU and SFPU work goes. chunk_gdn_prep hangs two cores under the full
-    # null, so this is the way to get a number for it, and it splits the LLK time of the other ops in two.
-    # Arm order matters: a hung card poisons every later arm with the same timeout on the same cores,
-    # and tt-smi -r does not always clear it. The arm that is known to work under the full null goes
-    # first and validates the math-only path; the kernel that hangs goes last. Two failures in a row
-    # stop the run, so a dead card cannot burn the whole timeout budget.
-    fails=0
-    for arm in base conv1d_math topk_math gdn_prep_math; do
-      if [ $fails -ge 2 ]; then echo "SKIPPING $arm: two arms failed in a row, the card is not healthy"; continue; fi
-      unset TT_LLK_NULL TT_LLK_NULL_MATH TT_LLK_NULL_SKIP
-      case $arm in
-        base) ;;
-        conv1d_math)   export TT_LLK_NULL_MATH=qkv_causal_conv1d_silu ;;
-        topk_math)     export TT_LLK_NULL_MATH="^compute/" ;;
-        gdn_prep_math) export TT_LLK_NULL_MATH=chunk_gdn_prep ;;
-      esac
-      mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true; sleep 5
-      TT_METAL_CACHE=/tmp/cache_pk3_$arm timeout -k 30 900 python -m tracy -r -p -v -o $out/$arm/profiler models/demos/qwen38_27b_qb2/demo/text_demo.py --profile --length 128 --generate 4 --output $out/$arm/demo.json > $out/$arm/run.log 2>&1 || { echo "ARM $arm DID NOT FINISH" >> $out/$arm/run.log; fails=$((fails+1)); tt-smi -r > /dev/null 2>&1 || true; sleep 20; tt-smi -r > /dev/null 2>&1 || true; }
-      find $out/$arm/profiler -name "ops_perf_results_*.csv" -exec cp {} $out/$arm/ \; || true
-      # Tracy post-processing asserts when one op has no device data; keep the raw device log so the arm is still readable.
-      find generated/profiler $out/$arm/profiler -name "profile_log_device.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
-      find generated/profiler $out/$arm/profiler -name "*device_perf_report*.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
-      rm -rf $out/$arm/profiler
-      grep -q "DID NOT FINISH" $out/$arm/run.log || fails=0
-      echo "=== arm $arm nulled kernels: $(grep -c "TT_LLK_NULL" $out/$arm/run.log || true)"
-      grep -o "TT_LLK_NULL[A-Z_]*: [^/]*" $out/$arm/run.log | sort -u || true
-      tail -3 $out/$arm/run.log
-    done
-    # Job 2 input: disassemble the math ELF of the SFPU-heavy kernels from the base arm cache.
-    # No device time; the container ships the sfpi objdump.
-    OBJ=/opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-objdump
-    dis=$out/elf; mkdir -p $dis
-    for k in layernorm_sharded sigmoid_gated_rms_norm eltwise_binary_sfpu_no_bcast eltwise_sfpu_metal2 compute; do
-      i=0
-      for e in $(find /tmp/cache_pk3_base -path "*/$k/*" -name "*trisc1*.elf" 2>/dev/null | head -3); do
-        i=$((i+1))
-        $OBJ -d "$e" > "$dis/${k}_$i.dis" 2>/dev/null || true
-      done
-      echo "elf $k: $i listing(s)"
-    done
-    # instruction histogram per listing, so the counts are readable without the full dump
-    for f in $dis/*.dis; do
-      echo "=== $(basename $f) $(grep -cE "^ +[0-9a-f]+:" $f) instructions"
-      grep -oE "\tSFP[A-Z_0-9]*|\tsfp[a-z_0-9]*" $f | sort | uniq -c | sort -rn | head -25
-    done > $dis/histogram.txt 2>&1 || true
-    tar -czf $out/elf.tgz -C $out elf || true
-    rm -rf $dis
-    ls -R $out
-  model: llk-null
-  skus:
-    bh_quietbox_2:
-      timeout: 180
   owner_id: U08BGTAMU1W
   team: models
   budget_type: device_perf
 
-- name: GLM-5.3-Flash LLK null
-  cmd: |
-    export HF_MODEL={hf_model}
-    export TT_CACHE_PATH={tt_cache_path}
-    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
-    export TT_VISIBLE_DEVICES=27,26,31,30,23,22,19,18 MESH_DEVICE=P150x8 GLM53_PERF_MESH_SHAPE=2,4 GLM53_PERF_B=4 GLM53_STREAM_SPLITK=0
-    export TT_MESH_GRAPH_DESC_PATH=tt_metal/fabric/mesh_graph_descriptors/p150_x8_mesh_graph_descriptor.textproto
-    out=$PWD/generated/test_reports/null_glm53
-    for arm in base null; do
-      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch|gdn|deltanet|conv1d|kda|dsa|sparse|indexer|mhc|router|recur|scan"; fi
-      for layer in 3 4; do
-        mkdir -p $out/$arm/layer$layer; rm -rf generated/profiler/reports
-        GLM53_PERF_LAYER=$layer TT_METAL_CACHE=/tmp/cache_$arm timeout -k 30 1100 python -m tracy -r -p -v -m pytest --timeout 1000 models/demos/glm53_flash/tests/test_perf_mesh.py > $out/$arm/layer$layer/run.log 2>&1 || true
-        cp generated/profiler/reports/*/ops_perf_results_*.csv $out/$arm/layer$layer/ || true
-        grep -c "TT_LLK_NULL:" $out/$arm/layer$layer/run.log || true; tail -3 $out/$arm/layer$layer/run.log
-      done
-    done
-    ls -R $out
-  model: glm53-flash
-  skus:
-    bh_galaxy:
-      timeout: 75
-      tt_cache_path: /mnt/MLPerf/huggingface/tt_cache/zai-org/GLM-5.3-Flash
-      hf_model: zai-org/GLM-5.3-Flash
-  owner_id: U08GELBB1AP
-  team: models
-  budget_type: device_perf
