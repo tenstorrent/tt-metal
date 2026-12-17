@@ -923,4 +923,77 @@ TEST_F(McastHostFixture, ChainSignalSourceAllocationAndWire) {
     EXPECT_EQ(compile_args(dense).size(), 4u);
 }
 
+TEST_F(McastHostFixture, RotatingFlagAllocatesDistinctSignalSource) {
+    const GroupInput rotating(grid({0, 0}, {3, 0}), {{0, 0}, {1, 0}});
+    auto flag = make_mcast(device_, {rotating});
+    const auto ct = compile_args(flag);
+    EXPECT_EQ(allocated_semaphores(flag).size(), 3u);
+    const std::set<uint32_t> roles{
+        emitted_semaphore(ct, wire::DATA_READY),
+        emitted_semaphore(ct, wire::CONSUMER_READY),
+        emitted_semaphore(ct, wire::SIGNAL_SOURCE)};
+    EXPECT_EQ(roles, (std::set<uint32_t>{0, 1, 2}));
+    EXPECT_EQ(wire::CompileTimeLayout(ct.front()).semaphore(wire::SIGNAL_SOURCE), 3u);
+
+    // Counter senders and fixed Flag senders keep their two-semaphore layout.
+    auto counter = make_mcast(device_, {rotating}, {.data_ready = dataflow_kernel_lib::DataReadySignal::Counter});
+    EXPECT_EQ(allocated_semaphores(counter).size(), 2u);
+    EXPECT_EQ(emitted_semaphore(compile_args(counter), wire::SIGNAL_SOURCE), UNUSED_SEM_ID);
+    auto fixed = make_mcast(device_, {GroupInput(grid({0, 0}, {3, 0}), {{0, 0}})});
+    EXPECT_EQ(allocated_semaphores(fixed).size(), 2u);
+    EXPECT_EQ(emitted_semaphore(compile_args(fixed), wire::SIGNAL_SOURCE), UNUSED_SEM_ID);
+}
+
+TEST_F(McastHostFixture, RotatingFlagChannelsShareBoundSignalSource) {
+    using namespace tt::tt_metal;
+    const auto line = grid({0, 0}, {3, 0});
+    const GroupInput rotating(line, {{0, 0}, {1, 0}, {2, 0}, {3, 0}});
+    ProgramDescriptor desc;
+    KernelDescriptor kernel;
+    kernel.core_ranges = line;
+    kernel.config = ReaderConfigDescriptor{};
+    desc.kernels.push_back(kernel);
+    const std::array targets{std::ref(desc.kernels[0])};
+
+    auto owner = make_mcast(device_, {rotating});
+    owner.attach(desc, "owner", targets, 8);
+    ASSERT_EQ(owner.signal_source_semaphore_id(), std::optional<uint32_t>(10u));
+    EXPECT_EQ(owner.next_semaphore_id(), 11u);
+
+    // A borrower allocates only its own data-ready and consumer-ready cells.
+    auto borrower = make_mcast(device_, {rotating}, {.signal_source_semaphore_id = 10u});
+    const auto ct_offset = desc.kernels[0].compile_time_args.size();
+    borrower.attach(desc, "borrower", targets, owner.next_semaphore_id());
+    EXPECT_EQ(borrower.next_semaphore_id(), 13u);
+    EXPECT_EQ(borrower.signal_source_semaphore_id(), std::optional<uint32_t>(10u));
+    EXPECT_EQ(desc.semaphores.size(), 5u);
+    const auto& ct = desc.kernels[0].compile_time_args;
+    EXPECT_EQ(emitted_semaphore(ct, wire::DATA_READY, ct_offset), 11u);
+    EXPECT_EQ(emitted_semaphore(ct, wire::CONSUMER_READY, ct_offset), 12u);
+    EXPECT_EQ(emitted_semaphore(ct, wire::SIGNAL_SOURCE, ct_offset), 10u);
+
+    // The binding must name an existing semaphore on the senders, of a rotating Flag channel.
+    auto missing = make_mcast(device_, {rotating}, {.signal_source_semaphore_id = 15u});
+    EXPECT_ANY_THROW(missing.attach(desc, "missing", targets, 13));
+    auto fixed = make_mcast(device_, {GroupInput(line, {{0, 0}})}, {.signal_source_semaphore_id = 10u});
+    EXPECT_ANY_THROW(fixed.attach(desc, "fixed", targets, 13));
+    auto counter = make_mcast(
+        device_,
+        {rotating},
+        {.data_ready = dataflow_kernel_lib::DataReadySignal::Counter, .signal_source_semaphore_id = 10u});
+    EXPECT_ANY_THROW(counter.attach(desc, "counter", targets, 13));
+    desc.semaphores.push_back({.id = 15, .core_ranges = grid({0, 0}, {0, 0}), .initial_value = 0});
+    auto uncovered = make_mcast(device_, {rotating}, {.signal_source_semaphore_id = 15u});
+    EXPECT_ANY_THROW(uncovered.attach(desc, "uncovered", targets, 13));
+    EXPECT_EQ(desc.semaphores.size(), 6u);
+
+    // Other construction paths own their resources and reject the descriptor binding.
+    auto program_binding = make_mcast(device_, {rotating}, {.signal_source_semaphore_id = 10u});
+    Program program = CreateProgram(*device_);
+    EXPECT_ANY_THROW(attach_unplaced(program_binding, program));
+    m2::ProgramSpec spec = spec_pair();
+    m2::ProgramRunArgs run_args;
+    EXPECT_ANY_THROW(program_binding.attach(spec, run_args, "spec", spec_targets));
+}
+
 }  // namespace ttnn::kernel_lib::host::test

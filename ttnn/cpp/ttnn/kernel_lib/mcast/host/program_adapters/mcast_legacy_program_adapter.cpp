@@ -81,6 +81,8 @@ void McastImpl::attach(
     insert_offsets(staged_config, prefix, static_cast<uint32_t>(rt_offset.value_or(0)));
 
     // The first attachment binds the channel to `program` and creates its semaphores there.
+    TT_FATAL(
+        !cfg_.signal_source_semaphore_id, "Mcast: signal_source_semaphore_id requires ProgramDescriptor attachment");
     if (bound_program_ == nullptr) {
         std::array<uint32_t, 3> ids{UNUSED_SEM_ID, UNUSED_SEM_ID, UNUSED_SEM_ID};
         for (uint32_t role = 0; role < required_semaphores_(); ++role) {

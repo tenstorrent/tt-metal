@@ -280,20 +280,34 @@ void attach_engine_mcasts(const HeadModel& model, ProgramDescriptor& program_des
         return kernel_lib_host::McastFixedSenderConfig{.sender_index = family[0]};
     };
     uint32_t next_id = kNumOwnSemaphores;
-    for (const auto& [name, sender_config] : std::vector<std::pair<std::string, kernel_lib_host::McastSenderConfig>>{
-             {"x0", owners(sizing.family0_columns)},
-             {"x1", owners(sizing.family1_columns)},
-             {"h", kernel_lib_host::McastRotatingSenderConfig{}}}) {
+    // The rotating channels share the first one's immutable VALID source: 8 + 2 + 2 + 3 = 15 semaphores, not 17.
+    std::optional<uint32_t> signal_source;
+    struct Channel {
+        std::string name;
+        kernel_lib_host::McastSenderConfig sender_config;
+        bool rotating;
+    };
+    for (const auto& [name, sender_config, rotating] : std::vector<Channel>{
+             {"x0", owners(sizing.family0_columns), sizing.family0_columns.size() > 1},
+             {"x1", owners(sizing.family1_columns), sizing.family1_columns.size() > 1},
+             {"h", kernel_lib_host::McastRotatingSenderConfig{}, sizing.engine_columns > 1}}) {
         kernel_lib_host::Mcast mcast(
             *model.mesh,
-            kernel_lib_host::McastConfig{.noc = NOC::NOC_0, .handshake = true},
+            kernel_lib_host::McastConfig{
+                .noc = NOC::NOC_0,
+                .handshake = true,
+                .signal_source_semaphore_id = rotating ? signal_source : std::nullopt},
             engine_rectangle,
             sizing.engine_columns,
             sender_config);
         const std::array kernels{std::ref(*engine_kernel)};
         mcast.attach(program_descriptor, name, kernels, next_id);
         next_id = mcast.next_semaphore_id();
+        if (!signal_source) {
+            signal_source = mcast.signal_source_semaphore_id();
+        }
     }
+    TT_FATAL(next_id <= 16, "moe_head: {} semaphores exceed the 16 available", next_id);
 }
 
 HeadWorkload build_head_workload(

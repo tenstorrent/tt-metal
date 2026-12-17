@@ -128,7 +128,8 @@ def inspect_mcast_ct(kernel, prefix="mcast"):
     fields["data_ready"] = take()
     if fields["flags"] & 1:
         fields["consumer_ready"] = take()
-    if (fields["flags"] >> 3) & 3:
+    # Chain relays and rotating Flag senders (bit 19 without the Counter bit) carry a signal source.
+    if (fields["flags"] >> 3) & 3 or (control & (1 << 19) and not fields["flags"] & 2):
         fields["signal_source"] = take()
     if control & (1 << 18):
         fields["remote"] = take()
@@ -216,6 +217,7 @@ def run_mcast_groups_case(
     mixed_events=False,
     delayed=False,
     min_rectangles=None,
+    control_value=7,
 ):
     """Build a unified multicast channel, then exercise its attached kernel arguments."""
     specs = [Group(*group) for group in specs]
@@ -239,6 +241,7 @@ def run_mcast_groups_case(
                 mixed_events=mixed_events,
                 delayed=delayed,
                 min_rectangles=min_rectangles,
+                control_value=control_value,
             )
         return
     chained = chain_link and any(
@@ -269,6 +272,7 @@ def run_mcast_groups_case(
         delayed=delayed,
         expected_chain=chained if chain_link else None,
         min_rectangles=min_rectangles,
+        control_value=control_value,
     )
 
 

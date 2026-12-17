@@ -137,6 +137,7 @@ void Mcast::attach(
 }
 
 uint32_t Mcast::next_semaphore_id() const { return impl_->next_semaphore_id(); }
+std::optional<uint32_t> Mcast::signal_source_semaphore_id() const { return impl_->signal_source_semaphore_id(); }
 
 void Mcast::attach(
     tt::tt_metal::ProgramSpec& spec,

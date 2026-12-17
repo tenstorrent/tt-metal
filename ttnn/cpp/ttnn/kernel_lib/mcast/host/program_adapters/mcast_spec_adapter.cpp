@@ -190,6 +190,8 @@ void McastImpl::attach(
     prepare_arguments_();
     require_unbound_();
     const auto indices = validate_targets(spec, prefix, targets);
+    TT_FATAL(
+        !cfg_.signal_source_semaphore_id, "Mcast: signal_source_semaphore_id requires ProgramDescriptor attachment");
     const auto count = required_semaphores_();
     // Native value objects provide the transaction boundary; no retained invocation state.
     auto staged = spec;

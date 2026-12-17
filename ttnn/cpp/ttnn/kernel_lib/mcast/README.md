@@ -35,6 +35,11 @@ The decoded channel selects the pipe implementation from the host-configured `Tr
 hardware multicast uses `SenderPipe` and `ReceiverPipe`. `TransferMode::ChainUnicast` uses `ChainSenderPipe` and
 `ChainReceiverPipe`; a chain receiver calls `receive_and_forward()` so intermediate receivers relay the payload.
 
+A rotating hardware-multicast Flag channel uses a third semaphore, a sender-local signal source that holds VALID for
+the kernel's lifetime, so the NoC never reads the data-ready cell the sender clears and receives on. Values above VALID
+still use the data-ready cell. ProgramDescriptor channels whose senders share cores and a RISC can share that source
+through `McastConfig::signal_source_semaphore_id` and `Mcast::signal_source_semaphore_id()`.
+
 ## File map
 
 ### Host

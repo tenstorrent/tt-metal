@@ -62,9 +62,31 @@ void McastImpl::attach(
     auto semaphores = descriptor.semaphores;
     std::array<uint32_t, 3> ids{UNUSED_SEM_ID, UNUSED_SEM_ID, UNUSED_SEM_ID};
     const auto count = required_semaphores_();
+    const bool shared_source = cfg_.signal_source_semaphore_id.has_value();
     TT_FATAL(
-        first_semaphore_id <= std::numeric_limits<uint32_t>::max() - count, "Multicast semaphore ID range overflows");
-    for (uint32_t role = 0; role < count; ++role) {
+        !shared_source || (count == 3 && wire::transfer_mode(layout_.flags) == TransferMode::Multicast),
+        "Mcast: signal_source_semaphore_id requires a rotating hardware-multicast Flag channel");
+    // A shared signal source occupies the last positional role and is not allocated here.
+    const uint32_t allocated = shared_source ? count - 1 : count;
+    if (shared_source) {
+        ids[wire::SIGNAL_SOURCE] = *cfg_.signal_source_semaphore_id;
+        const auto bound = std::find_if(semaphores.begin(), semaphores.end(), [&](const auto& sem) {
+            return sem.core_type == tt::CoreType::WORKER && sem.id == ids[wire::SIGNAL_SOURCE];
+        });
+        TT_FATAL(bound != semaphores.end(), "Mcast: the shared signal-source semaphore does not exist");
+        for (const auto& group : groups_) {
+            for (const auto& sender : group.senders_) {
+                TT_FATAL(
+                    bound->core_ranges.contains(sender),
+                    "Mcast: the shared signal-source semaphore must exist on sender core {}",
+                    sender);
+            }
+        }
+    }
+    TT_FATAL(
+        first_semaphore_id <= std::numeric_limits<uint32_t>::max() - allocated,
+        "Multicast semaphore ID range overflows");
+    for (uint32_t role = 0; role < allocated; ++role) {
         ids[role] = first_semaphore_id + role;
         const bool collision = std::any_of(semaphores.begin(), semaphores.end(), [&](const auto& sem) {
             return sem.core_type == tt::CoreType::WORKER && sem.id == ids[role] &&
@@ -156,7 +178,16 @@ void McastImpl::attach(
     for (size_t i = 0; i < all.size(); ++i) {
         all[i].get() = std::move(kernels[i]);
     }
-    descriptor_next_semaphore_id_ = first_semaphore_id + count;
+    descriptor_next_semaphore_id_ = first_semaphore_id + allocated;
+    descriptor_signal_source_id_ =
+        ids[wire::SIGNAL_SOURCE] == UNUSED_SEM_ID || chain ? std::nullopt : std::optional(ids[wire::SIGNAL_SOURCE]);
+}
+
+std::optional<uint32_t> McastImpl::signal_source_semaphore_id() const {
+    TT_FATAL(
+        descriptor_next_semaphore_id_.has_value(),
+        "signal_source_semaphore_id() requires a successful ProgramDescriptor attachment");
+    return descriptor_signal_source_id_;
 }
 
 uint32_t McastImpl::next_semaphore_id() const {

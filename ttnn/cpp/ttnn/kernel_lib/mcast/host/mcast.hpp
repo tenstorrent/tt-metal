@@ -102,6 +102,10 @@ struct McastConfig {
     std::optional<tt::tt_metal::CoreRangeSet> handshake_cores = std::nullopt;
     dataflow_kernel_lib::DataReadySignal data_ready = dataflow_kernel_lib::DataReadySignal::Flag;
     dataflow_kernel_lib::TransferMode irregular_receiver_set_mode = dataflow_kernel_lib::TransferMode::Multicast;
+    // ProgramDescriptor only: bind a rotating Flag channel's signal source to this existing semaphore instead of
+    // allocating one, so channels whose senders run on the same cores and RISC share one immutable VALID cell.
+    // Usually another channel's signal_source_semaphore_id(); it must cover this channel's sender cores.
+    std::optional<uint32_t> signal_source_semaphore_id = std::nullopt;
 };
 
 // One in-group sender per receiver group, optionally staggered across groups.
@@ -155,6 +159,8 @@ public:
         std::span<const std::reference_wrapper<tt::tt_metal::KernelDescriptor>> observers = {}) const;
     // Valid only after a successful ProgramDescriptor attachment.
     uint32_t next_semaphore_id() const;
+    // After a ProgramDescriptor attachment: the semaphore bound as this channel's signal source, if it has one.
+    std::optional<uint32_t> signal_source_semaphore_id() const;
 
     // Metal 2.0 adapter: adds named semaphore bindings and named compile-time/runtime
     // arguments to ProgramSpec and ProgramRunArgs.

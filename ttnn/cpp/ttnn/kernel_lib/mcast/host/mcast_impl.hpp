@@ -32,6 +32,7 @@ public:
         uint32_t first_semaphore_id,
         std::span<const std::reference_wrapper<tt::tt_metal::KernelDescriptor>> observers = {}) const;
     uint32_t next_semaphore_id() const;
+    std::optional<uint32_t> signal_source_semaphore_id() const;
     void attach(
         tt::tt_metal::ProgramSpec& spec,
         tt::tt_metal::ProgramRunArgs& run_args,
@@ -132,6 +133,7 @@ private:
     const tt::tt_metal::Program* bound_program_ = nullptr;
     std::array<uint32_t, 3> program_semaphore_ids_{UNUSED_SEM_ID, UNUSED_SEM_ID, UNUSED_SEM_ID};
     mutable std::optional<uint32_t> descriptor_next_semaphore_id_;
+    mutable std::optional<uint32_t> descriptor_signal_source_id_;
     const Group* group_for_core_(const tt::tt_metal::CoreCoord& core) const;
     std::vector<Group> groups_;
     McastConfig cfg_;
