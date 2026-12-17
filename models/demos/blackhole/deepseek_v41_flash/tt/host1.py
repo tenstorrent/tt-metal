@@ -16,6 +16,9 @@
                               about to wait for the device), with CPython's own generation thresholds. Entries outside the round loop collect
                               only past DSV41_HOST1_GC_CAP x threshold0 pending allocations (default 20), so a stretch without rounds cannot grow
                               the young generation without bound.
+                              The one-time freeze (~90 ms at ~1.5 M objects) runs in ``pre_round`` when the caller times its rounds (the vLLM adapter
+                              calls it before it starts the round clock), else in ``round_begin``; ``round_ms`` gives the caller its round time minus
+                              any pause ``round_begin`` itself spent, so the adaptive verification length never sees a GC pause as a slow round.
 """
 
 import gc
@@ -67,6 +70,8 @@ class GcCtl:
         self.thr = None  # CPython's thresholds, saved before gc.disable()
         self._t0 = None
         self._ph0 = None
+        # s of host pause spent inside this round's round_begin (device idle: on the round's critical path)
+        self.excl = 0.0
         self._cur = []  # pauses of the round in flight: (generation, ms, phase, explicit)
         self._explicit = False
         self._lock = threading.Lock()
@@ -123,15 +128,30 @@ class GcCtl:
         self.phase = p
 
     # ---- round boundary ------------------------------------------------------------------------------------------------------------------------
+    def _freeze_due(self, rounds):
+        return self.freeze and not self.frozen and rounds >= self.freeze_at
+
+    def pre_round(self):
+        """Before the caller starts timing the next round: the one-time freeze, if that round would run it, happens here instead."""
+        if self._freeze_due(self.rounds + 1):
+            self._freeze()
+
+    def round_ms(self, t0, t1):
+        """Round time (ms) of a round timed t0 .. t1 (``clock`` seconds), without the pause its ``round_begin`` spent."""
+        return 1e3 * (t1 - t0) - 1e3 * self.excl if self.excl > 0.0 else 1e3 * (t1 - t0)
+
     def round_begin(self):
+        self.excl = 0.0
         if not self.active:
             return
         if self.probe:
             self._close_round()
         self.rounds += 1
         self.phase = "pre"
-        if self.freeze and not self.frozen and self.rounds >= self.freeze_at:
+        if self._freeze_due(self.rounds):
+            t = self.clock()
             self._freeze()
+            self.excl += self.clock() - t
         if self.probe and self.every > 0 and self.rounds % self.every == 0:
             self._summary()
 

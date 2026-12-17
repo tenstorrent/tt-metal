@@ -2586,6 +2586,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             if gpk is not None:
                 self.spec_stats["masked_rounds"] = self.spec_stats.get("masked_rounds", 0) + 1
                 self.spec_stats["perm_ms"] = self.spec_stats.get("perm_ms", 0.0) + 1e3 * (time.perf_counter() - t_gm)
+        if host1.GC.active:
+            host1.GC.pre_round()  # (a one-time GC freeze outside the timed round: the adaptive-k table must not see it)
         t0 = time.perf_counter()
         runner.sample_cfg = cfg  # None = greedy rows (the traced sampler then holds / gets greedy parameters)
         if (
@@ -2616,12 +2618,13 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 kv=kv,
                 t0=t0,
                 t1=t1,
+                ms=host1.GC.round_ms(t0, t1),
                 bucket=None if runner is base_runner else Ub,
                 pp=None if not rows else torch.tensor([x[1] for x in rows]),
                 rr=None if not rows else torch.tensor([x[3] for x in rows]),
             )
         elif self.spec_adapt is not None:
-            self.spec.note_round(kv, 1e3 * (t1 - t0), bucket=None if runner is base_runner else Ub)
+            self.spec.note_round(kv, host1.GC.round_ms(t0, t1), bucket=None if runner is base_runner else Ub)
         self.timing["decode"] = t1 - t0
         self._calls["decode"] += 1
         if rows:
@@ -2744,7 +2747,7 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 x = 1e3 * (tr1 - pend["t1"])
                 dm = x if dm is None else 0.8 * dm + 0.2 * x
                 self._drafter_ms = dm
-            ms = 1e3 * (pend["t1"] - pend["t0"]) + (dm if dm is not None else 0.0)
+            ms = pend["ms"] + (dm if dm is not None else 0.0)
             self.spec.note_round(pend["kv"], ms, bucket=pend["bucket"])
         lo = getattr(self, "_lazy_offer", None)
         if lo is not None:
