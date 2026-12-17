@@ -26,6 +26,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_command_list.cpp
     test_command_list_tensor_prefetcher.cpp
     test_tensor_prefetcher_dispatch_engine.cpp
+    test_tensor_prefetcher_worker_dm.cpp
     test_convert_to_hwc_gather.cpp
     test_eltwise.cpp
     test_gelu_bw_ulp.cpp

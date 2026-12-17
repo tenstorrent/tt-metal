@@ -16,6 +16,7 @@
 #include "impl/buffers/tensor_prefetcher_fifo.hpp"
 #include "impl/dispatch/dispatch_core_manager.hpp"
 #include "impl/dispatch/dispatch_mem_map.hpp"
+#include "llrt/hal.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/tt_cluster.hpp"
 
@@ -158,6 +159,9 @@ void TensorPrefetcherKernel::CreateKernel() {
         {"TENSOR_PREFETCHER_STATE_SIZE", std::to_string(kernels[k].state_bytes)},
         {"TENSOR_PREFETCHER_TRID_OFFSET", std::to_string(trid_offset)},
         {"TENSOR_PREFETCHER_TRIDS", std::to_string(kernels[k].trids)},
+        {"TENSOR_PREFETCHER_WORKER_REGION_BASE",
+         std::to_string(descriptor_.metal_context().hal().get_dev_addr(
+             HalProgrammableCoreType::TENSIX, HalL1MemAddrType::TENSOR_PREFETCHER_WORKER))},
     };
     // Built for speed, as the CQ prefetch and dispatch kernels are: the reader and pusher loops run once per NoC
     // transfer, and at -Os their bookkeeping costs as much core time as the transfers they issue.

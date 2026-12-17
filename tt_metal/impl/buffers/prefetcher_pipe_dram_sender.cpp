@@ -96,6 +96,8 @@ std::vector<TensorPrefetcherReceiverShard> GetTensorPrefetcherReceiverShards(
 
 DeviceAddr sender_state_drisc_l1_base(const PrefetcherPipe& pipe) { return pipe.impl().sender_state_drisc_l1_base(); }
 
+DeviceAddr receiver_tile_sender_page(const PrefetcherPipe& pipe) { return pipe.impl().receiver_tile_sender_page(); }
+
 std::shared_ptr<DriscL1Allocation> sender_state_drisc_l1_allocation(const PrefetcherPipe& pipe) {
     return pipe.impl().sender_state_drisc_l1_allocation();
 }
