@@ -249,8 +249,14 @@ void kernel_main() {
             read_bias(j);
         }
 #endif
-        cb_reserve_back(cb_in1, blk_tiles);
-        issue_ahead(gb);  // (block gb itself first when it is not in flight yet: its slot is free now)
+        {
+            DeviceZoneScopedN("SP_RSV");  // (SPM2 zones: the slot wait, then the issue; profiler builds only)
+            cb_reserve_back(cb_in1, blk_tiles);
+        }
+        {
+            DeviceZoneScopedN("SP_ISS");
+            issue_ahead(gb);  // (block gb itself first when it is not in flight yet: its slot is free now)
+        }
         {
             DeviceZoneScopedN("SP_RD");
             const uint32_t trid = (gb % 15) + 1;

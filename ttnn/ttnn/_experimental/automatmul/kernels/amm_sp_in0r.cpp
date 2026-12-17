@@ -16,6 +16,7 @@
 // coordinates, 2 the mask / index address, 3 the group g.
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"
 #if defined(AMM_RD1) && !defined(AMM_SP_RD_MAX)
 #define AMM_SP_RD_MAX 1024
 #endif
@@ -63,6 +64,7 @@ void kernel_main() {
             continue;
         }
 #endif
+        DeviceZoneScopedN("I0R_WAIT");
         noc_semaphore_set(sem_r, INVALID);
         noc_semaphore_inc(snd_sem, 1);
         noc_semaphore_wait(sem_r, VALID);
