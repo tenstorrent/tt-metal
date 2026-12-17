@@ -30,14 +30,14 @@ BUDGET=570 # s, the body's; the broker's limit is 600
 SENDS=3
 NEED=206848 # MiB: 202 GiB free before a send (the job's own guard is 201 GiB)
 MODELS=${*:-lx hf}
-for m in $MODELS; do case $m in lx | hf) ;; *) echo "chain2056-box: model '$m' is not lx or hf"; exit 2 ;; esac; done
+for m in $MODELS; do case $m in lx | hf | lx-b10 | hf-b10) ;; *) echo "chain2056-box: model '$m' is not lx or hf"; exit 2 ;; esac; done
 for f in $KIT; do [ -s $H/$f ] || { echo "chain2056-box: missing $H/$f"; exit 3; }; done
 [ -x $SEND ] || { echo "chain2056-box: missing $SEND"; exit 3; }
 mkdir -p $D/out $D/box $H/broker
 HERE=$(cd $H && cat $KIT | sha256sum | cut -c1-16)
 say() { echo "$(TZ=America/Los_Angeles date '+%m-%d %H:%M:%S PST') $*" | tee -a $D/lane-chain.state; }
 code() { sed -n '1s/^RC \([0-9]*\) .*/\1/p' $H/broker/$1.rec 2> /dev/null; }
-leaf() { case $1 in lx) echo transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16 ;; hf) echo transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0 ;; esac; }
+leaf() { case ${1%-b10} in lx) echo transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16 ;; hf) echo transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0 ;; esac; }
 box() { # $1 model; one read: MiB free, chips, the model's leaf folders, HOLD files, broker hold, load1, the tree's COMMIT file, complete, failed, clips there, job.env, the staged files' hash
   local o=$Q/out/$1 lf=$L/$LEAFS/$(leaf $1)
   local c="S=\$(tt-device-mcp status 2>&1); echo \$(df --output=avail -BM /mnt/raid | tail -n 1 | tr -dc 0-9) \$(ls /sys/class/tenstorrent 2> /dev/null | wc -l) \$(ls -d ${lf}_*/[!.]*/ 2> /dev/null | wc -l) \$(ls -d $L/HOLD* $L/NOT-USABLE $Q/HOLD $Q/NOT-USABLE /mnt/raid/smarton/HOLD* 2> /dev/null | wc -l) \$(echo \"\$S\" | grep -m1 ' hold ' | grep -c HELD) \$(cut -d' ' -f1 /proc/loadavg) \$(ls $L/$TREE/COMMIT 2> /dev/null | wc -l) \$(ls $o/complete 2> /dev/null | wc -l) \$(ls $o/failed 2> /dev/null | wc -l) \$(ls $o 2> /dev/null | grep -c '^clip-.*mp4\$') \$(ls $Q/job.env 2> /dev/null | wc -l) \$({ cd $Q/job 2> /dev/null && cat $KIT 2> /dev/null; } | sha256sum | cut -c1-16)"
@@ -82,7 +82,7 @@ clips() { # $1 model, complete: its six clips come here, and the arrays when cli
   rsync -a --include='rows.jsonl' --include='complete' "${inc[@]}" --exclude='*' -e "$SSH" $B:$Q/out/$m/ $o/ || return 1
   n=$(ls $o | grep -c '^clip-.*\.mp4$')
   say "$m: $n clips in $o, $(ls $o | grep -c '^\(audio\|ykeys\)-.*\.npy$') arrays (clips and arrays on the lane: ${mb:-?} MB; the arrays come under 200 MB)"
-  [ "$n" = 6 ]
+  [ "$n" = 6 ] || [ "${m%-b10}" != "$m" ] # a 10-at-once job keeps rows only
 }
 finish() { # $1 model
   clips $1 || { sleep 30; clips $1; } || { say "$1: complete on the lane, but its six clips are not all here"; return 6; }
@@ -92,6 +92,8 @@ runmodel() { # $1 model -> 0 complete and copied; 6, 7, 75 or 3 as in the head
   case $m in
     lx) what="LightX2V h3-fast 10 s 4 forwards, decode tile overlap 64 as served against 32, same noise, timed pair" ;;
     hf) what="HyperFlow h3-hyperflow 10 s 8 forwards, decode tile overlap 64 as served against 32, same noise, timed pair" ;;
+    lx-b10) what="LightX2V h3-fast 10 s 4 forwards, 10 requests at once per arm, decode tile overlap 64 as served against 32" ;;
+    hf-b10) what="HyperFlow h3-hyperflow 10 s 8 forwards, 10 requests at once per arm, decode tile overlap 64 as served against 32" ;;
   esac
   while :; do
     n=$((n + 1)); tag=$m-$n; sent=

@@ -44,6 +44,9 @@ ORDER = {42: ("srv", "ov32"), 43: ("ov32", "srv"), 44: ("srv", "ov32")}
 WARM_SEED, WARM_ROUNDS = 41, int(os.environ.get("T2056_WARM", "2"))
 W, H, FRAMES = 1344, 768, 243
 FORWARDS = {"flash": 6, "lx": 4, "hf": 8}[MODEL]
+BATCH = int(os.environ.get("T2056_BATCH", "0"))  # 10: the 10-at-once job (task 2055's meaning), see _run_batch
+PATH = ("driver queue: the arm's requests are queued at once and one worker calls the pipeline back to back; "
+        "sha and YUV export on one host thread behind it; no server")
 KEEP = ("packed sequence", "low-res first stage", "learned latent upscale", "refine pass", "denoise breakdown",
         "sampler:", "attention:", "adaLN", "program cache misses", "encode reused", "is ignored", "does not run",
         "tile overlap", "released", "releasing", "re-captur", "recaptur")
@@ -122,11 +125,30 @@ def _build(mesh_device):
             **common, weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"), task="t2va",
             lora_path=os.environ["T2056_ADAPTER"], lora_strength=1.0)
         ladder = None
-        kw = dict(image=Image.open(IN / "home.png").convert("RGB"))  # the adapter's own grid
+        kw = dict(image=Image.open(IN / "home.png").convert("RGB"))  # hf: the adapter's own grid (8 forwards)
+        if MODEL == "lx":  # a plain LightX2V adapter publishes no grid: serving passes its NFE + 1 (h3.py turbo_steps)
+            kw["num_inference_steps"] = FORWARDS + 1
     return pipeline, prompt, kw, ladder
 
 
-def _clip(pipeline, prompt, kw, arm, seed, kind, rnd):
+def _ready(result, tag, t0):  # host thread of a batch clip: sha, YUV export; the file is timed, not kept
+    t = time.perf_counter()
+    frames = np.asarray(result.video)
+    audio = result.audio[0]
+    wave = audio.detach().cpu().float().numpy() if hasattr(audio, "detach") else np.asarray(audio, dtype=np.float32)
+    out = {"video_shape": list(frames.shape), "sha": _sha(frames), "audio_sha": _sha(wave)}
+    part = ROOT / f"part-{tag}.mp4"
+    te = time.perf_counter()
+    export_video_audio_yuv(np.ascontiguousarray(frames), str(part), fps=24,
+                           audio=Audio(waveform=audio, sampling_rate=int(result.sampling_rate)))
+    out["export_s"] = round(time.perf_counter() - te, 3)
+    part.unlink()
+    out["host_s"] = round(time.perf_counter() - t, 3)
+    out["ready_s"] = round(time.perf_counter() - t0, 3)
+    return out
+
+
+def _clip(pipeline, prompt, kw, arm, seed, kind, rnd, batch=None):
     value = ARMS[arm]
     os.environ.pop(KEY, None)
     if value is not None:
@@ -157,25 +179,32 @@ def _clip(pipeline, prompt, kw, arm, seed, kind, rnd):
     finally:
         logger.remove(handle)
         os.environ.pop(KEY, None)
-    frames = np.asarray(result.video)
-    audio = result.audio[0]
-    wave = audio.detach().cpu().float().numpy() if hasattr(audio, "detach") else np.asarray(audio, dtype=np.float32)
+    want = 64 if value is None else int(value)
+    seen = _vae_seen(pipeline)
     phase = {}
     for m in filter(None, map(fasth3_ab.PHASE.search, lines)):
         phase[m.group(1)] = round(phase.get(m.group(1), 0.0) + float(m.group(2)), 3)
     seq = getattr(pipeline, "last_seq_len", None)
-    row = _append({
+    row = {
         "row": "clip", "arm": arm, "cell": arm, "kind": kind, "round": rnd, "seed": seed, "vae_env": value,
-        "vae_seen": _vae_seen(pipeline), "forgot": forgot, "forwards": len(step_end), "wall_s": round(wall, 3),
+        "vae_seen": seen, "forgot": forgot, "forwards": len(step_end), "wall_s": round(wall, 3),
         "sections_s": sections, "step_end_s": step_end, "decode_device_s": phase.get("device (dispatch)"),
-        "decode_join_s": phase.get("blend"), "video_shape": list(frames.shape), "sha": _sha(frames),
-        "audio_sha": _sha(wave), "seq": [int(seq.logical), int(seq.padded)] if seq is not None else None,
-        "misses": dict(getattr(pipeline, "last_program_cache_misses", {}) or {}), "before": before, "log": lines,
-        **_host()})
-    want = 64 if value is None else int(value)
-    if row["vae_seen"]["tile_overlap"] != want or len(step_end) != FORWARDS:
-        raise RuntimeError(f"{arm} s{seed}: overlap {row['vae_seen']} (want {want}), {len(step_end)} forwards")
-    if kind == "timed":
+        "decode_join_s": phase.get("blend"), "seq": [int(seq.logical), int(seq.padded)] if seq is not None else None,
+        "misses": dict(getattr(pipeline, "last_program_cache_misses", {}) or {}), "before": before, "log": lines}
+    if batch is not None and kind == "timed":  # the host stage runs behind the device on the batch's one thread
+        row["dev_end_s"] = round(t0 + wall - batch["t0"], 3)
+        batch["futs"].append((seed, batch["pool"].submit(_ready, result, f"{arm}-s{seed}", batch["t0"])))
+        _append({**row, **_host()})
+        if seen["tile_overlap"] != want or len(step_end) != FORWARDS:
+            raise RuntimeError(f"{arm} s{seed}: overlap {seen} (want {want}), {len(step_end)} forwards")
+        return wall
+    frames = np.asarray(result.video)
+    audio = result.audio[0]
+    wave = audio.detach().cpu().float().numpy() if hasattr(audio, "detach") else np.asarray(audio, dtype=np.float32)
+    _append({**row, "video_shape": list(frames.shape), "sha": _sha(frames), "audio_sha": _sha(wave), **_host()})
+    if seen["tile_overlap"] != want or len(step_end) != FORWARDS:
+        raise RuntimeError(f"{arm} s{seed}: overlap {seen} (want {want}), {len(step_end)} forwards")
+    if kind == "timed" and not BATCH:
         tag = f"{arm}-s{seed}"
         keys = sorted({0, 8, 24, 120, 242, len(frames) - 1})
         np.save(ROOT / f"ykeys-{tag}.npy", frames[keys, :H, :])
@@ -187,12 +216,53 @@ def _clip(pipeline, prompt, kw, arm, seed, kind, rnd):
     return wall
 
 
+def _run_batch(pipeline, prompt, kw):
+    """10 at once (task 2055's b10_2055.py): per arm one untimed clip of that arm, then BATCH requests back to back
+    from seed 42 on, the kept encodes cleared before each; the clock of an arm starts at its first timed clip. Both
+    arms in this one job (no resume across jobs); an arm is cut before it starts, never inside, but a stop ends it."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    seeds = list(range(42, 42 + BATCH))
+    clip_s, first = float(os.environ.get("T2056_CLIP_S", "17")), 30.0  # the process's first clip costs about 30 s more
+    got = 0
+    with ThreadPoolExecutor(1) as pool:
+        for arm in ARMS:
+            need = 1.04 * (1 + BATCH) * clip_s + first + 8
+            if (ROOT / "stop").exists() or time.time() + need > DEADLINE:
+                _append({"row": "cut", "at_arm": arm, "need_s": round(need, 1), "left_s": round(DEADLINE - time.time(), 1)})
+                return
+            _clip(pipeline, prompt, kw, arm, WARM_SEED, "warm", 0)
+            first = 0.0
+            batch = {"pool": pool, "t0": time.perf_counter(), "futs": []}
+            walls = []
+            for seed in seeds:
+                if (ROOT / "stop").exists():
+                    _append({"row": "cut", "at_arm": arm, "inside": True, "at_seed": seed})
+                    return
+                walls.append(_clip(pipeline, prompt, kw, arm, seed, "timed", 0, batch))
+            dev_s = time.perf_counter() - batch["t0"]
+            ready = [{"row": "ready", "arm": arm, "seed": seed, **fut.result()} for seed, fut in batch["futs"]]
+            for r in ready:
+                _append(r)
+            clip_s = max(walls)
+            _append({"row": "batch", "arm": arm, "requests": len(walls), "dev_s": round(dev_s, 3),
+                     "ready_s": ready[-1]["ready_s"], "dev_per_clip_s": round(dev_s / len(walls), 3),
+                     "ready_per_clip_s": round(ready[-1]["ready_s"] / len(walls), 3), "wall_sum_s": round(sum(walls), 3),
+                     "wall_min_s": round(min(walls), 3), "wall_max_s": round(max(walls), 3), "path": PATH, **_host()})
+            got += 1
+    if got == len(ARMS):
+        (ROOT / "complete").write_text(TAG + "\n")
+        _append({"row": "complete"})
+
+
 def _run(mesh_device):
     cache._publish_cache = _no_leaf
     t0 = time.perf_counter()
     pipeline, prompt, kw, ladder = _build(mesh_device)
     _append({"row": "load", "load_s": round(time.perf_counter() - t0, 1), "ladder": ladder, "forwards": FORWARDS,
              "left_s": round(DEADLINE - time.time(), 1), **_host()})
+    if BATCH:
+        return _run_batch(pipeline, prompt, kw)
     if os.environ.get("T2056_PLAN", "blocks") == "alternate":  # the Flash job of 12-16 (broker job 325) ran this
         todo = [s for s, arms in ORDER.items() if not all((ROOT / f"clip-{a}-s{s}.mp4").exists() for a in arms)]
         plan = [("warm", a, WARM_SEED, r) for r in range(WARM_ROUNDS) for a in ARMS]

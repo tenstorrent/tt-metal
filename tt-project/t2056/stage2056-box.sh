@@ -24,7 +24,7 @@ for f in $F $I; do [ -s $f ] || { echo "stage2056: missing $f"; exit 3; }; done
 bash -n $H/run2056-box.sh || { echo "stage2056: run2056-box.sh does not parse"; exit 6; }
 $SSH $BOX "for f in $T/tree-d6bd9cd803a3/COMMIT $T/tree-d6bd9cd803a3/pytest.ini $T/build-91b739f8f40b/build_Release/lib $T/venv/bin/python $T/models/minimax-h3 $A/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors $A/minimax_h3_hyperflow_8step_v1.0.safetensors; do [ -e \$f ] || { echo \"the lane lacks \$f\"; exit 3; }; done" \
   || { echo "stage2056: the lane lacks its tree, build or an adapter file, or gave no answer"; exit 3; }
-$SSH $BOX "mkdir -p $Q/job $Q/in $Q/out/lx $Q/out/hf $Q/tmp $Q/cwd && cat $T/t2003/job.env > $Q/job.env.new && grep -q '^TT_METAL_HOME=$T/build-91b739f8f40b' $Q/job.env.new && mv $Q/job.env.new $Q/job.env" || { echo "stage2056: folders or job.env failed"; exit 7; }
+$SSH $BOX "mkdir -p $Q/job $Q/in $Q/out/lx $Q/out/hf $Q/out/lx-b10 $Q/out/hf-b10 $Q/tmp $Q/cwd && cat $T/t2003/job.env > $Q/job.env.new && grep -q '^TT_METAL_HOME=$T/build-91b739f8f40b' $Q/job.env.new && mv $Q/job.env.new $Q/job.env" || { echo "stage2056: folders or job.env failed"; exit 7; }
 $SCP $F $BOX:$Q/job/ || { echo "stage2056: scp job failed"; exit 7; }
 # the inputs: the lane's own copy when it has one with our bytes, else from blx04
 SRC=$($SSH $BOX "if [ -s $T/t2054/in/home.png ] && [ -s $T/t2054/in/prompt.txt ]; then cp -f $T/t2054/in/home.png $T/t2054/in/prompt.txt $Q/in/ && echo lane; else echo none; fi")

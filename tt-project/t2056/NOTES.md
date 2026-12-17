@@ -1,5 +1,26 @@
 # Task 2056 notes (decode tile overlap 32 on Flash voice + picture, LightX2V h3-fast, HyperFlow)
 
+## State 2026-12-17 01:08 PST (run 8344, after its 5th compaction)
+
+- hf pair DONE on the lane: broker job 435 (yyz2-c21u08), exit 0, 275 s, 00:51-00:56 PST, 8 forwards, each arm a block,
+  0 cache misses on timed clips, warm twins bit-equal. Decode 1.394 s (64: 1.401 / 1.393 / 1.389) against 1.201 s
+  (32: 1.195 / 1.212 / 1.197): saving 0.193 s. Clip 20.314 against 20.138 s. FIRST note written. Readers started
+  (`readhf`, detached); then judge2056.py hf, the looks, vblist2056.sh hf + fasth3-score --device.
+- lx send 1 failed by the driver's guard (49 forwards); `broker/lx-1.skip` written, `failed` removed on the lane and
+  here, driver fixed (num_inference_steps = 5 for lx), files staged again (no cpu lock: Quad held it; note written),
+  chain `lane2056b` (models: lx) launched 01:06 PST: rc file tt-project/state/runs/8344/lane2056b.rc.
+- 10 at once WRITTEN (not run yet): drive2056.py `T2056_BATCH=10` (`_run_batch`: per arm one untimed clip, then seeds
+  42-51 back to back, arm order srv then ov32, `ready` rows from one host thread, one `batch` row per arm, `complete`
+  only with both arms); run2056-box.sh takes `lx-b10` / `hf-b10` (out/<model>-b10, rows only); chain2056-box.sh takes
+  them too: `ttp detach <name> --step none --idle-ok "waits on the yyz2-c21u08 broker" -- bash
+  tt-project/t2056/chain2056-box.sh hf-b10`. Flash b10 on blx04 still needs job2056.sh / chain2056.sh variants.
+- Flash (a): device VBench: subject consistency holds; background consistency (0.94213 against bar 0.94111) and motion
+  smoothness (0.99466 against 0.99451) are within 0.002 of their bars: CPU rescore `vbflashcpu` on yyz2-d26u08 out
+  (rc file tt-project/state/runs/8344/vbflashcpu.rc; logs read/flash/vbcpu/*.log). When 0: cat vb/*.log vbcpu/*.log
+  > vb.all (CPU last), judge2056.py flash --vbench vb.all. (b), (c) hold. All three hold -> Flash b10 on blx04 and
+  the hand-over file with the line-4 miss in its first lines; else Flash closed.
+- Next: judge hf; lx reads when lane2056b ends; b10 jobs for the models that pass; hand-over file; result.json.
+
 ## State 2026-12-17 00:56 PST (run 8344, after its 4th compaction)
 
 - lx send 1 (lane broker job 428, 00:44:50-00:47:58 PST, exit 6, 182 s) FAILED by the driver's own guard, no device

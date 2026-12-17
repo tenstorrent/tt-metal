@@ -1,0 +1,1 @@
+lx send 1 (broker job 428, exit 6 after 182 s, 12-17 00:44:50-00:47:58 PST) failed by drive2056.py own guard: no step count was passed, so the plain LightX2V adapter ran the base default (49 forwards, wanted 4). No device error. Fixed in the driver (num_inference_steps = 5, as serving h3.py turbo_steps); the chain sends lx-2.
