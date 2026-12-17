@@ -162,13 +162,52 @@ python3 ../convert_ttml_ckpt_to_hf.py <run dir>/checkpoints/grpo_step_300 <out d
 python3 eval_calc_gsm8k.py --models Qwen/Qwen3-1.7B-Base=base ichovpanTT/qwen3-1.7b-calc-gsm8k-sft40=sft <out dir>=grpo300
 ```
 
-Reference pass@1 of a similar recipe on a GPU (TRL, LoRA r=32 and lr 2e-5, Dr. GRPO loss), 1,319 questions x 16 samples:
+#### Results
 
-| Model | Calc-gsm8k test | gsm-hard |
+All runs start from the same 40-step SFT checkpoint. pass@1 on all 1,319 questions of each dataset, 16 samples per
+question, T 1.0, at most 1,024 tokens and 16 turns per sample. A sample is correct if the gold answer is the number in
+`<answer>`, or the last number of the text. The TT sampler uses top-k 32; the GPU reference (vLLM) uses no top-k.
+
+![pass@1 per checkpoint](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300/resolve/main/assets/pass1_vs_step.png)
+
+| Checkpoint | Calc-gsm8k test: TT, decoupled TIS | GPU reference | TT, PPO-IS seed 42 | TT, PPO-IS seed 43 | gsm-hard: TT, decoupled TIS | GPU reference | TT, PPO-IS seed 42 | TT, PPO-IS seed 43 |
+|---|---|---|---|---|---|---|---|---|
+| SFT | 39.6% | 39.6% | 39.4% | 39.4% | 22.5% | 22.8% | 22.6% | 22.6% |
+| GRPO step 50 | 57.9% | 51.3% | 48.6% | 49.0% | 36.2% | 30.7% | 27.4% | 28.6% |
+| GRPO step 100 | 71.6% | 65.4% | 51.9% | 58.2% | 44.8% | 41.9% | 28.9% | 35.8% |
+| GRPO step 150 | 74.3% | 73.3% | 55.7% | 68.9% | 48.4% | 47.2% | 30.9% | 41.3% |
+| GRPO step 200 | 75.5% | 74.6% | 62.0% | 70.4% | 47.9% | 48.2% | 35.5% | 42.0% |
+| GRPO step 250 | 78.4% | 76.7% | 64.4% | 69.8% | 48.9% | 49.5% | 36.3% | 41.0% |
+| GRPO step 300 | **78.6%** | 76.7% | 68.5% | 69.0% | **48.6%** | 49.4% | 40.3% | 39.7% |
+
+- TT, decoupled TIS: the async config with `importance_sampling: "decoupled-tis"`, seed 100, on 2 Blackhole p150b
+  chips (1 trainer + 1 rollout). The step-300 checkpoint is
+  [ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300).
+- TT, PPO-IS seeds 42 and 43: `importance_sampling: "ppo-is"`, before the no-answer and repeated-call penalties.
+- GPU reference: TRL, LoRA r 32 / alpha 64, lr 2e-5, Dr. GRPO loss, epsilon 0.2, colocated vLLM. Qwen3-1.7B-Base with
+  the tool prompt and no training scores 28.3% / 12.1%.
+
+PPO-IS against decoupled TIS ([Importance sampling](../../../docs/GRPO_TRAINER.md#importance-sampling)): 20 runs on
+one Blackhole Galaxy, 2 chips per run, {async, sync} rollouts × {PPO-IS, decoupled TIS} × seeds 1–5. Thin line: each
+step; thick line: 10-step mean; "end": mean of the last 10 steps.
+
+![total reward per step, 20 runs](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300/resolve/main/assets/galaxy_reward_curves_20runs.png)
+
+| | PPO-IS | decoupled TIS |
 |---|---|---|
-| Qwen3-1.7B-Base, tool prompt | 28.3% | 12.1% |
-| Base + SFT (40 steps) | 39.6% | 22.8% |
-| Base + SFT + GRPO (300 steps) | 76.7% | 49.4% |
+| Runs that collapsed (reward stuck at about −0.3: no answer) | **4 of 10** (async s2, sync s3, s4, s5) | **0 of 10** |
+| End reward, mean | 0.81 (6 runs that did not collapse) | **0.94** (10 runs) |
+
+The training-inference mismatch of the same runs: for each step, the mean and the max over the completion tokens of
+|trainer log-prob − rollout log-prob|. With decoupled TIS the mean falls from about 0.05 to 0.02–0.03 in every run.
+
+![logprob mismatch mean per step, 20 runs](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300/resolve/main/assets/galaxy_logprob_mismatch_mean_20runs.png)
+
+![logprob mismatch max per step, 20 runs](https://huggingface.co/ichovpanTT/qwen3-1.7b-calc-gsm8k-grpo300/resolve/main/assets/galaxy_logprob_mismatch_max_20runs.png)
+
+Settings of the 20 runs: the calc-gsm8k configs with epsilon 0.4 (the committed configs have 0.2), `tis_cap: 2.0`,
+`training_config.seed` = `remote_rollout_config.seed` = 1..5; async: `weight_sync_every: 1`, `max_staleness: 1`,
+`rollout_queue_capacity: 2`.
 
 ---
 
