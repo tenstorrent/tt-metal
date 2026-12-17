@@ -76,11 +76,10 @@ def test_mhc_performance(device, handoff, request, capsys):
     # the compulsory I/O floor with synchronized wall time, including dispatch.
     floor_ms = payload / (512 * 1e6)
     samples = {"untraced": eager, "traced": replay}
-    # Blaze bh_sc1_high_power, 2026-12-17. Gate the medians of six processes from two jobs:
-    # run 50113671675 job 154523482565 (first) and run 50117658582 job 154537194458 (remaining five).
-    # Eager minima (10 timed after 10 warm): 4.016, 4.057, 4.125, 4.037, 4.017, 4.041 ms.
-    # Single synchronized replays: 1.796, 1.805, 1.800, 1.804, 1.811, 1.802 ms.
-    targets = {"untraced": 4.039, "traced": 1.803} if os.getenv("DSV41_GATE_MHC") == "1" else {}
+    # Grouped coefficient split, Blaze bh_sc1_high_power run 50138716420 job 154611602168.
+    # Medians of five processes. Eager minima (10 timed after 10 warm): 3.485, 3.480, 3.577, 3.459, 3.489 ms.
+    # Single synchronized replays: 1.496, 1.496, 1.495, 1.489, 1.495 ms.
+    targets = {"untraced": 3.485, "traced": 1.495} if os.getenv("DSV41_GATE_MHC") == "1" else {}
     results = {mode: (times, min(times), targets.get(mode), MARGIN[mode]) for mode, times in samples.items()}
     with capsys.disabled():
         print(
