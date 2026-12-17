@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import hashlib
 import os
 import time
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from models.demos.common.prefill.runners.layer_completion_ring_writer import Nul
 from models.demos.common.prefill.runners.runner_utils import d2d_activation_width, num_mtp_tokens
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import DFlashDrafterConfig
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_drafter import TtDFlashDrafter
+from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_mla_drafter import TtDFlashMlaDrafter
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.utils import load_drafter_state_dict
 from models.demos.deepseek_v3_d_p.tt.mla.rope import (
     ChunkMetadata,
@@ -54,7 +56,12 @@ from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
-from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, allocate_dflash_kv_cache
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
+    MlaKvCacheFormat,
+    allocate_dflash_kv_cache,
+    allocate_dflash_mla_kv_cache,
+    allocate_dflash_mla_sliding_window_kv_cache,
+)
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import per_rank_cache_dumps
 from models.demos.minimax_m3.tt.packed_rows import packed_real_row_mask, packed_real_rows
@@ -223,6 +230,8 @@ class TtPrefillRuntime:
         self.drafter = None
         self._dflash_k_cache = None
         self._dflash_v_cache = None
+        # MLA (DFlash2) drafter: ONE latent cache instead of K and V (last rank only).
+        self._dflash_latent_cache = None
         self.mtp_predictor = None
 
         budget = config.forward_tokens_budget
@@ -262,7 +271,9 @@ class TtPrefillRuntime:
         #                       captured callback reads them.
         self._controller = None
         self._trace_input = None
+        self._trace_packed_input = None
         self._input_is_caller_filled = False
+        self._packed_input_is_caller_filled = False
         self._mtp_is_caller_filled = False
         self._extras_are_caller_filled = False
         self._trace_metadata = None
@@ -270,7 +281,8 @@ class TtPrefillRuntime:
         self._metadata_staged = False
         self._trace_d2h_service = None
         self._trace_output = None
-        self._trace_partial_in = None  # DFlash, non-first rank: persistent home of the imported drafter partial
+        self._trace_partial_in = None  # Persistent upstream partial, or zero on a tap-free first stage
+        self._trace_partial_out = None  # DFlash separate-segment: persistent partial forwarded downstream
         self._trace_mtp_tokens = None  # MTP: persistent home of the lookahead ids
         self._trace_mtp_chunk_ids = None  # MTP, non-first rank: persistent home of the chunk ids
         self._trace_mtp_geometry = None  # MTP, last rank: per-chunk level geometry the replay reads
@@ -385,7 +397,8 @@ class TtPrefillRuntime:
             )
 
         if self.config.dflash_enabled:
-            self._build_dflash_drafter()
+            with per_rank_cache_dumps(enabled=multi_rank):
+                self._build_dflash_drafter()
 
     def _build_model_layers(self, model_cfg, state_dict) -> None:
         """Build the MTP predictor (last rank) and this rank's trunk, writing any missing cache files."""
@@ -615,32 +628,26 @@ class TtPrefillRuntime:
             f"{self.hf_config.hidden_size}. Wrong DFLASH_HF_MODEL for this model."
         )
 
-        first = self.config.first_layer_idx
-        last_excl = first + self.config.num_layers
-        owned = tuple(t for t in dcfg.target_layer_ids if first <= self._dflash_tap_layer(t) < last_excl)
-        # A kv-only last layer returns before its post-FFN tap fires, so a target layer at that index would
-        # be silently dropped. Kimi is safe (targets <= 58); assert so a future layout can't regress it.
-        if self.config.kv_only_last_layer and self.config.is_last_rank and self.config.num_layers > 0:
-            kv_only_idx = last_excl - 1
-            assert kv_only_idx not in dcfg.target_layer_ids, (
-                f"drafter target layer {kv_only_idx} coincides with the kv-only last layer; its post-FFN tap "
-                "never fires. Move the tap off the last layer."
-            )
-
+        owned = self._dflash_owned_targets(dcfg)
         logger.info(
             f"Building DFlash drafter: owned_target_layers={owned} of {tuple(dcfg.target_layer_ids)}, "
             f"build_kv_tail={self.config.is_last_rank}, "
             f"checkpoint={path}"
         )
-        state_dict = load_drafter_state_dict(path, build_kv_tail=self.config.is_last_rank)
-        # The drafter's context cache and rope table span the FULL per-user sequence, like the verifier's
-        # kvpe cache: chunked prefill writes chunk c at global offset actual_start, and multi-turn resumes a
-        # slot mid-sequence, so neither can be expressed by a chunk_size-deep cache (issue #50725).
+        drafter_cls = TtDFlashMlaDrafter if dcfg.is_mla else TtDFlashDrafter
+        dflash_cache_path, cache_complete = self._resolve_dflash_weight_cache(
+            path, dcfg, drafter_cls, owned_target_layer_ids=owned
+        )
+        state_dict = (
+            None
+            if cache_complete
+            else load_drafter_state_dict(
+                path, build_kv_tail=self.config.is_last_rank, attention_mode=dcfg.attention_mode
+            )
+        )
+        # RoPE uses global positions even when the context cache is a fixed-size ring.
         dflash_seq = self.config.max_seq_len
-        self.drafter = TtDFlashDrafter(
-            self.mesh_device,
-            dcfg,
-            state_dict=state_dict,
+        drafter_kwargs = dict(
             sp_axis=self.config.sp_axis,
             tp_axis=self.config.tp_axis,
             max_seq_len=dflash_seq,
@@ -649,7 +656,21 @@ class TtPrefillRuntime:
             topology=self.config.topology,
             owned_target_layer_ids=owned,
             build_kv_tail=self.config.is_last_rank,
+            weight_cache_path=dflash_cache_path,
         )
+        if dcfg.is_mla:
+            # The latent cache follows the verifier KVPE's dedup so both block-cyclic configs of the merged
+            # migration table share one device-group layout (asserted when the table is built).
+            self.drafter = TtDFlashMlaDrafter(
+                self.mesh_device,
+                dcfg,
+                state_dict=state_dict,
+                tp_shard_kv=self._dflash_tp_shard_kv(),
+                sliding_window=self._dflash_sliding_window(dcfg),
+                **drafter_kwargs,
+            )
+        else:
+            self.drafter = TtDFlashDrafter(self.mesh_device, dcfg, state_dict=state_dict, **drafter_kwargs)
 
         owned_set = set(owned)
 
@@ -661,7 +682,26 @@ class TtPrefillRuntime:
         self._on_layer_hidden = on_layer_hidden
 
         # Only the last rank finalizes the drafter KV → allocate the caller-owned context caches it fills.
-        if self.config.is_last_rank:
+        if self.config.is_last_rank and dcfg.is_mla:
+            ring_window = self.drafter.sliding_window
+            if ring_window is not None:
+                self._dflash_latent_cache = allocate_dflash_mla_sliding_window_kv_cache(
+                    self.mesh_device,
+                    dcfg,
+                    ring_window,
+                    num_users=self.config.num_users,
+                )
+            else:
+                self._dflash_latent_cache = allocate_dflash_mla_kv_cache(
+                    self.mesh_device,
+                    dcfg,
+                    dflash_seq,  # max_seq_len — MUST match the drafter's cache_seq/rope (see note above)
+                    sp_axis=self.config.sp_axis,
+                    tp_axis=self.config.tp_axis,
+                    num_users=self.config.num_users,
+                    tp_shard_kv=self._dflash_tp_shard_kv(),
+                )
+        elif self.config.is_last_rank:
             self._dflash_k_cache, self._dflash_v_cache = allocate_dflash_kv_cache(
                 self.mesh_device,
                 dcfg,
@@ -670,6 +710,146 @@ class TtPrefillRuntime:
                 tp_axis=self.config.tp_axis,
                 num_users=self.config.num_users,  # user-major slots, like the verifier's kvpe cache
             )
+
+    @staticmethod
+    def _dflash_checkpoint_key(ckpt_path: str) -> str:
+        """Hash the config and weights. Two training revisions can have identical file sizes."""
+        root = Path(ckpt_path)
+        h = hashlib.sha256()
+        cfg_file = root / "config.json"
+        if cfg_file.is_file():
+            h.update(cfg_file.read_bytes())
+        # Weka staging verifies the checkpoint and publishes SHA256SUMS last. Read that digest
+        # instead of streaming the same multi-GB file on every rank. A newer weights file invalidates it.
+        weights_path = root / "model.safetensors"
+        sums = root / "SHA256SUMS"
+        digest = None
+        if sums.is_file() and sums.stat().st_mtime_ns >= weights_path.stat().st_mtime_ns:
+            for line in sums.read_text().splitlines():
+                fields = line.split(maxsplit=1)
+                if len(fields) == 2 and Path(fields[1].lstrip("*")) in (Path(weights_path.name), weights_path):
+                    digest = bytes.fromhex(fields[0])
+                    if len(digest) != hashlib.sha256().digest_size:
+                        raise ValueError(f"Invalid model.safetensors SHA256 in {sums}")
+                    break
+        if digest is None:
+            weights_hash = hashlib.sha256()
+            with weights_path.open("rb") as weights:
+                for block in iter(lambda: weights.read(4 * 1024 * 1024), b""):
+                    weights_hash.update(block)
+            digest = weights_hash.digest()
+        h.update(digest)
+        return h.hexdigest()[:16]
+
+    def _resolve_dflash_weight_cache(
+        self,
+        ckpt_path: str,
+        dcfg: DFlashDrafterConfig,
+        drafter_cls,
+        *,
+        owned_target_layer_ids: tuple,
+    ) -> Tuple[Optional[Path], bool]:
+        """Resolve the drafter TTNN weight cache directory and whether all weights for this rank are cached.
+
+        Uses ``$PREFILL_DFLASH_TTNN_CACHE`` when set, else derives a sibling directory beside the verifier's
+        ``weight_cache_path`` keyed by checkpoint hash, attention mode, and mesh/TP layout. When the cache is
+        incomplete on a read-only mount, logs a warning and falls back to uncached host loading."""
+        override = os.environ.get("PREFILL_DFLASH_TTNN_CACHE", "").strip()
+        if not override and self.config.weight_cache_path is None:
+            return None, False
+        ckpt_key = self._dflash_checkpoint_key(ckpt_path)
+        r, c = self.config.mesh_shape
+        mesh_tag = f"mesh{r}x{c}.tpaxis{self.config.tp_axis}"
+        if override:
+            cache_dir = Path(override) / f"{ckpt_key}_{dcfg.attention_mode}" / mesh_tag
+        else:
+            eff = Path(self.config.weight_cache_path)
+            cache_dir = eff.parent.parent / f"dflash_cache_{ckpt_key}_{dcfg.attention_mode}" / mesh_tag
+        complete = drafter_cls.check_cache_complete(
+            cache_dir,
+            dcfg,
+            owned_target_layer_ids=owned_target_layer_ids,
+            build_kv_tail=self.config.is_last_rank,
+            tp_factor=self.config.tp_factor,
+            tp_axis=self.config.tp_axis,
+        )
+        if complete:
+            # Caches populated before FC validation may have silently discarded extra columns.
+            from safetensors import safe_open
+
+            with safe_open(Path(ckpt_path) / "model.safetensors", framework="pt") as weights:
+                dcfg.validate_fc_shape(weights.get_slice("fc.weight").get_shape())
+            logger.info(f"DFlash TTNN weight cache complete at {cache_dir}; loading from disk")
+            return cache_dir, True
+        if len(self.mesh_device.get_device_ids()) < r * c:
+            # A multi-host seam stage (e.g. sc4_rr) only holds half the mesh's chips locally, so
+            # DumpTensorMode.LOCAL would write an incomplete shard set into the shared mesh cache.
+            logger.info(
+                f"DFlash TTNN weight cache miss at {cache_dir} on multi-host seam stage "
+                f"({len(self.mesh_device.get_device_ids())}/{r * c} local devices); loading from checkpoint without writing cache"
+            )
+            return None, False
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            if not os.access(cache_dir, os.W_OK):
+                raise PermissionError(f"{cache_dir} is not writable")
+        except OSError as exc:
+            logger.warning(f"DFlash TTNN weight cache at {cache_dir} is not writable ({exc}); loading without cache")
+            return None, False
+        logger.info(f"DFlash TTNN weight cache miss at {cache_dir}; populating from {ckpt_path}")
+        return cache_dir, False
+
+    @property
+    def dflash_partial_separate_segment(self) -> bool:
+        """Whether the drafter partial travels as its own D2D segment (zero-copy; no hidden concat/slice).
+        Overridden by multi-plane models (Kimi-K3 / K3.1) whose hidden already spans multiple AttnRes planes."""
+        return False
+
+    def _dflash_tp_shard_kv(self) -> bool:
+        """Whether the MLA drafter's latent cache is TP-deduped: follows the verifier MLA's resolved setting.
+
+        On a DSA model (K3.1), ``MLA.set_tp_shard_kv(None)`` dedups whenever ``tp_factor > 1`` even if
+        ``config.tp_shard_kv`` is left ``None``. Read the resolved flag off the built verifier MLA when present
+        (so a model built with ``None`` agrees with the drafter), falling back to ``resolve_has_indexer`` on
+        ranks without MLA layers."""
+        for layer in getattr(self.model, "layers", ()) or ():
+            attn = getattr(layer, "attention", None)
+            mla = getattr(attn, "mla", attn)
+            if mla is not None and hasattr(mla, "tp_shard_kv"):
+                return bool(mla.tp_shard_kv)
+        tp_multi = self.config.mesh_shape[self.config.tp_axis] > 1
+        if self.config.tp_shard_kv is None:
+            from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
+
+            return bool(self.hf_config is not None and resolve_has_indexer(self.hf_config)) and tp_multi
+        return bool(self.config.tp_shard_kv) and tp_multi
+
+    def _dflash_caches(self) -> tuple:
+        """The drafter's caller-owned caches, positionally, as its ``forward`` takes them: ``(latent,)`` for an
+        MLA drafter, ``(k, v)`` for GQA."""
+        if self._dflash_latent_cache is not None:
+            return (self._dflash_latent_cache,)
+        return (self._dflash_k_cache, self._dflash_v_cache)
+
+    def _dflash_owns_caches(self) -> bool:
+        return self._dflash_latent_cache is not None or self._dflash_k_cache is not None
+
+    def _dflash_owned_targets(self, dcfg: DFlashDrafterConfig) -> tuple[int, ...]:
+        first = self.config.first_layer_idx
+        last_excl = first + self.config.num_layers
+        # K3 reads target t at the input of layer t+1. Validate against the entire verifier
+        # before selecting this stage's taps, so a missing read site cannot silently drop an FC block.
+        owned = []
+        for target in dcfg.target_layer_ids:
+            tap_layer = self._dflash_tap_layer(target)
+            if not 0 <= tap_layer < self.hf_config.num_hidden_layers:
+                raise ValueError(f"DFlash target {target} maps to unavailable verifier layer {tap_layer}")
+            if first <= tap_layer < last_excl:
+                owned.append(target)
+        # A KV-only final layer still exposes its attention input, but never produces a post-FFN output.
+        if self.config.kv_only_last_layer and self.config.is_last_rank and last_excl - 1 in owned:
+            raise ValueError(f"DFlash target {last_excl - 1} requires the missing output of the KV-only last layer")
+        return tuple(owned)
 
     def _dflash_tap_layer(self, target_layer_idx: int) -> int:
         """The layer whose forward fires the drafter tap for ``target_layer_idx``; the rank holding it owns
@@ -851,10 +1031,12 @@ class TtPrefillRuntime:
             ),
         )
 
-    def _first_rank_past_layer_0(self) -> bool:
-        """A first rank that starts mid-model: only the runner's PREFILL_PP_LAYER_OFFSET (capacity probes)
-        builds one. It takes tokens, so nothing upstream sends what a later stage normally receives."""
-        return self.config.is_first_rank and self.config.first_layer_idx > 0
+    def _needs_zero_dflash_partial(self) -> bool:
+        # K3 PP8 starts with layers 0..11, before the first tap at layer 20. A capacity
+        # probe starting mid-model also lacks an upstream sender.
+        return self.config.is_first_rank and (
+            self.config.first_layer_idx > 0 or not self.drafter.owned_target_layer_ids
+        )
 
     def _make_partial_placeholder(self) -> ttnn.Tensor:
         """Trace buffer for the upstream drafter partial: the hidden-only placeholder, which is the partial's
@@ -901,8 +1083,9 @@ class TtPrefillRuntime:
     def claim_persistent_input(self) -> ttnn.Tensor | None:
         """Hand the traced forward's input buffer to the caller, which then fills it directly.
         None when this runtime is not tracing, or keeps no single buffer for the whole input."""
-        if self.config.dflash_enabled and not self.config.is_first_rank:
-            return None
+        if self.config.dflash_enabled and not self.config.is_first_rank and not self.dflash_partial_separate_segment:
+            self._packed_input_is_caller_filled = self._trace_packed_input is not None
+            return self._trace_packed_input
         self._input_is_caller_filled = self._trace_input is not None
         return self._trace_input
 
@@ -915,8 +1098,9 @@ class TtPrefillRuntime:
 
     def claim_persistent_extras(self, backings: list) -> list | None:
         """The :meth:`claim_persistent_input` counterpart for a non-first rank's inbound D2D extra
-        segments: the persistent MTP ids, then the indexer top-k, in segment order. None when they do
-        not match ``backings`` one for one, since the drain writes them page for page."""
+        segments: the persistent MTP ids, separate-segment DFlash partial, then the indexer top-k, in
+        segment order. None when they do not match ``backings`` one for one, since the drain writes them
+        page for page."""
         buffers = self._persistent_extras()
         if (
             self.config.is_first_rank
@@ -932,6 +1116,8 @@ class TtPrefillRuntime:
         buffers = []
         if self.config.mtp_levels:
             buffers += [self._trace_mtp_chunk_ids, self._trace_mtp_tokens]
+        if self.dflash_partial_separate_segment and not self.config.is_first_rank:
+            buffers.append(self._trace_partial_in)
         if self.receives_indexer_indices:
             buffers.append(self._trace_indices_in)
         return buffers
@@ -1073,6 +1259,8 @@ class TtPrefillRuntime:
 
     def _warm_chunk_kwargs(self) -> dict:
         """Extra prefill_chunk arguments of the eager warm-up chunk (a model variant's inbound handoff)."""
+        if self.dflash_partial_separate_segment and not self.config.is_first_rank:
+            return {"dflash_partial": self._make_partial_placeholder()}
         return {}
 
     def _compile_packed(self, kv_caches: MlaKvCaches) -> None:
@@ -1343,6 +1531,7 @@ class TtPrefillRuntime:
         mtp_id_segments: tuple,
         indexer_indices: Optional[ttnn.Tensor],
         actual_start: Optional[int],
+        dflash_partial: Optional[ttnn.Tensor] = None,
     ) -> None:
         """Every copy a traced one-chunk prefill_chunk runs before its replay: the chunk offset's pre-built query-scale
         buffer, the inputs (_stage_trace_inputs) and the received top-k. _prepare_trace runs the same with chunk 0's
@@ -1373,7 +1562,7 @@ class TtPrefillRuntime:
                     f"_prepare_llama4_scale_offsets)."
                 )
             ttnn.copy(src, self._trace_metadata.llama4_scale)
-        self._stage_trace_inputs(input_tensor, metadata_msg, mtp_tokens, mtp_id_segments)
+        self._stage_trace_inputs(input_tensor, metadata_msg, mtp_tokens, mtp_id_segments, dflash_partial=dflash_partial)
         if indexer_indices is not None:
             if self._extras_are_caller_filled:
                 assert (
@@ -1389,6 +1578,7 @@ class TtPrefillRuntime:
         metadata_msg: ttnn.Tensor,
         mtp_tokens: Optional[ttnn.Tensor] = None,
         mtp_id_segments: tuple = (),
+        dflash_partial: Optional[ttnn.Tensor] = None,
     ) -> None:
         """Copy one chunk's inputs into the captured persistent buffers before the replay, freeing only
         the operands this runtime owns."""
@@ -1411,10 +1601,23 @@ class TtPrefillRuntime:
                 ttnn.deallocate(src)
         model_input = input_tensor
         if self.config.dflash_enabled and not self.config.is_first_rank:
-            model_input, partial = self._unpack_activation(input_tensor)
-            ttnn.deallocate(input_tensor)
-            ttnn.copy(partial, self._trace_partial_in)
-            ttnn.deallocate(partial)
+            if self.dflash_partial_separate_segment:
+                assert (
+                    dflash_partial is not None
+                ), "DFlash separate-segment handoff is on but dflash_partial did not arrive with this chunk"
+                if self._extras_are_caller_filled:
+                    assert _same_buffer(
+                        dflash_partial, self._trace_partial_in
+                    ), "claimed DFlash partial must be the persistent buffer the drain writes"
+                else:
+                    ttnn.copy(dflash_partial, self._trace_partial_in)
+                    ttnn.deallocate(dflash_partial)
+            else:
+                model_input, partial = self._unpack_activation(input_tensor)
+                if not (self._packed_input_is_caller_filled and _same_buffer(input_tensor, self._trace_packed_input)):
+                    ttnn.deallocate(input_tensor)
+                ttnn.copy(partial, self._trace_partial_in)
+                ttnn.deallocate(partial)
         if not self._input_is_caller_filled:
             ttnn.copy(model_input, self._trace_input)
             ttnn.deallocate(model_input)
@@ -1432,12 +1635,16 @@ class TtPrefillRuntime:
     @property
     def trace_send_segments(self) -> Optional[list]:
         """Every D2D segment the traced send forwards, in the order the next rank receives them: the
-        activation, then under MTP the persistent id buffers. None where :attr:`trace_output` is None."""
+        activation, then under MTP the persistent id buffers, then any separate-segment DFlash partial.
+        None where :attr:`trace_output` is None."""
         if self._trace_output is None:
             return None
+        segments = [self._trace_output]
         if self.config.mtp_levels:
-            return [self._trace_output, *self._mtp_id_buffers()]
-        return [self._trace_output]
+            segments.extend(self._mtp_id_buffers())
+        if self.dflash_partial_separate_segment and self._trace_partial_out is not None:
+            segments.append(self._trace_partial_out)
+        return segments
 
     @property
     def trace_metadata_msg(self) -> Optional[ttnn.Tensor]:
@@ -1450,15 +1657,20 @@ class TtPrefillRuntime:
 
     def send_warmup_inputs(self, words: tuple) -> Optional[tuple]:
         """Pre-capture operands with the traced send's specs, to compile the send once: ``(segments,
-        metadata)``, where segments is the activation, or under MTP the activation and the id segments.
-        Caller frees them all; None on the last rank or once taken."""
+        metadata)``, where segments is the activation, or under MTP / separate-segment DFlash the list of
+        segments. Caller frees them all; None on the last rank or once taken."""
         activation, self._send_warmup_activation = self._send_warmup_activation, None
         if activation is None:
             return None
         md = self._meta_words_dev(tuple(w & 0xFFFFFFFF for w in words))
-        if not self.config.mtp_levels:
+        extras = []
+        if self.config.mtp_levels:
+            extras.extend(ttnn.zeros_like(b) for b in self._mtp_id_buffers())
+        if self.dflash_partial_separate_segment and self._trace_partial_out is not None:
+            extras.append(ttnn.zeros_like(self._trace_partial_out))
+        if not extras:
             return activation, md
-        return [activation, *(ttnn.zeros_like(b) for b in self._mtp_id_buffers())], md
+        return [activation, *extras], md
 
     def _real_counts_with_empty_tail(self) -> list:
         """Real-chunk counts 1..F-1 that get a capture of their own besides the full one, for a traced packed forward
@@ -1896,6 +2108,7 @@ class TtPrefillRuntime:
         self._trace_input = self._packed_warm_input([empty] * n)
         self._trace_indices_in = self.make_placeholder_indices() if self.receives_indexer_indices else None
         self._input_is_caller_filled = False
+        self._packed_input_is_caller_filled = False
         self._mtp_is_caller_filled = False
         warm_blocks = [torch.zeros(cfg.sp_factor, self._num_mtp_tokens(), dtype=torch.int64)] * n
         mtp_first = bool(cfg.mtp_levels) and cfg.is_first_rank
@@ -1979,7 +2192,7 @@ class TtPrefillRuntime:
         dflash = self.config.dflash_enabled
         if dflash:
             self.drafter.reset()
-            if not self.config.is_first_rank or self._first_rank_past_layer_0():
+            if self._trace_partial_in is not None:
                 self.drafter.import_partial(self._trace_partial_in, owned=False)
         model_input = self._trace_input
         union = None
@@ -2026,8 +2239,7 @@ class TtPrefillRuntime:
             return out
         if self.config.is_last_rank:
             self.drafter.forward(
-                self._dflash_k_cache,
-                self._dflash_v_cache,
+                *self._dflash_caches(),
                 d2h_service=self._trace_d2h_service,
                 metadata_msg=self._trace_metadata_msg,
                 on_layer_complete=self._on_layer_complete,
@@ -2036,6 +2248,9 @@ class TtPrefillRuntime:
                 trace_controller=self._controller,
             )
             return None
+        if self.dflash_partial_separate_segment:
+            self._trace_partial_out = self.drafter.export_partial(in_place=True)
+            return out
         return self._pack_activation(out, self.drafter.export_partial())
 
     def _prepare_llama4_scale_offsets(self, chunk: int) -> None:
@@ -2076,21 +2291,27 @@ class TtPrefillRuntime:
             f"{(time.perf_counter() - t0) * 1000.0:.0f} ms"
         )
 
+    def _prepare_trace_inputs(self) -> None:
+        """Allocate persistent token or activation buffers and any incoming DFlash partial."""
+        receives_partial = self.config.dflash_enabled and not self.config.is_first_rank
+        if receives_partial:
+            self._trace_packed_input = (
+                None if self.dflash_partial_separate_segment else self.make_placeholder_activation(dflash_packed=True)
+            )
+            self._trace_input = self.make_placeholder_activation(dflash_packed=False)
+        else:
+            self._trace_packed_input = None
+            self._trace_input = self.make_chunk_input([0] * self.config.chunk_size)
+        if receives_partial or (self.config.dflash_enabled and self._needs_zero_dflash_partial()):
+            # On the first stage no D2D receive overwrites this zero between replays.
+            self._trace_partial_in = self._make_partial_placeholder()
+
     def _prepare_trace(self, kv_caches: MlaKvCaches) -> None:
         """Set up the persistent input + per-element metadata buffers and the controller, then warm-compile
         the metadata-variant programs (a full forward). Does NOT begin/end the capture — the driver calls
         capture_trace() later, once any ack/completion callback is registered. Called once from compile()."""
         chunk = self.config.chunk_size
-        if self.config.dflash_enabled and not self.config.is_first_rank:
-            self._trace_input = self.make_placeholder_activation(dflash_packed=False)
-            # The capture reads the upstream partial here.
-            self._trace_partial_in = self._make_partial_placeholder()
-        else:
-            self._trace_input = self.make_chunk_input([0] * chunk)
-            if self.config.dflash_enabled and self._first_rank_past_layer_0():
-                # Capacity probes only (the runner's PREFILL_PP_LAYER_OFFSET): no upstream rank sends a drafter
-                # partial, so the capture imports this placeholder instead.
-                self._trace_partial_in = self._make_partial_placeholder()
+        self._prepare_trace_inputs()
         if self.config.mtp_levels:
             if self.config.is_first_rank:
                 self._trace_mtp_tokens = self.make_mtp_tokens_input([0] * (chunk + self._num_mtp_tokens()))
@@ -2108,6 +2329,7 @@ class TtPrefillRuntime:
             )
         self._trace_indices_in = self.make_placeholder_indices() if self.receives_indexer_indices else None
         self._input_is_caller_filled = False
+        self._packed_input_is_caller_filled = False
         self._mtp_is_caller_filled = False
         self._extras_are_caller_filled = False
         # Per-element metadata: (slot_id, actual_start, actual_end), seeded for chunk 0.
@@ -2143,6 +2365,11 @@ class TtPrefillRuntime:
             else:
                 warm_mtp_id_segments = self._mtp_zero_ids()
         warm_metadata_msg = self._warm_metadata_msg(words)
+        warm_dflash_partial = (
+            self._make_partial_placeholder()
+            if self.dflash_partial_separate_segment and not self.config.is_first_rank
+            else None
+        )
         # Chunk 0's: the warm forward then reads offset 0's real query-scale terms.
         self._stage_chunk(
             self.make_chunk_input([0] * chunk),
@@ -2151,6 +2378,7 @@ class TtPrefillRuntime:
             warm_mtp_id_segments,
             self.make_placeholder_indices() if self.receives_indexer_indices else None,
             actual_start=0,
+            dflash_partial=warm_dflash_partial,
         )
         ttnn.deallocate(warm_metadata_msg)
         self._warm_dispatching(kv_caches)
@@ -2338,6 +2566,7 @@ class TtPrefillRuntime:
         provided_levels: int = 0,
         indexer_indices: Optional[ttnn.Tensor] = None,
         mtp_id_segments: tuple = (),
+        dflash_partial: Optional[ttnn.Tensor] = None,
     ) -> Union[None, ttnn.Tensor, list]:
         """Prefill ONE chunk into user `slot_id`'s slice of the engine-owned `kv_caches`.
 
@@ -2481,7 +2710,15 @@ class TtPrefillRuntime:
                 mtp_variant = None
             # The scalars are consumed on-device from metadata_msg; the host ints are not read for
             # the softmax bound.
-            self._stage_chunk(input_tensor, metadata_msg, mtp_tokens, mtp_id_segments, indexer_indices, actual_start)
+            self._stage_chunk(
+                input_tensor,
+                metadata_msg,
+                mtp_tokens,
+                mtp_id_segments,
+                indexer_indices,
+                actual_start,
+                dflash_partial=dflash_partial,
+            )
             controller = self._dispatch_captures[0] if self._replays_dispatching(actual_start) else self._controller
             controller.replay(variant=mtp_variant)
 
@@ -2489,7 +2726,7 @@ class TtPrefillRuntime:
             # driver to forward downstream over D2D. Last/single rank: the populated KV cache is the output.
             if self.config.is_last_rank:
                 return None
-            if self.config.mtp_levels:
+            if self.config.mtp_levels or self.dflash_partial_separate_segment:
                 return self.trace_send_segments
             return self._trace_output
 
@@ -2501,10 +2738,16 @@ class TtPrefillRuntime:
         if self.config.dflash_enabled:
             self.drafter.reset()
             if not self.config.is_first_rank:
-                model_input, partial = self._unpack_activation(input_tensor)
-                ttnn.deallocate(input_tensor)
-                self.drafter.import_partial(partial)
-            elif self._first_rank_past_layer_0():
+                if self.dflash_partial_separate_segment:
+                    assert (
+                        dflash_partial is not None
+                    ), "DFlash separate-segment handoff is on but dflash_partial did not arrive with this chunk"
+                    self.drafter.import_partial(dflash_partial)
+                else:
+                    model_input, partial = self._unpack_activation(input_tensor)
+                    ttnn.deallocate(input_tensor)
+                    self.drafter.import_partial(partial)
+            elif self._needs_zero_dflash_partial():
                 self.drafter.import_partial(self._make_partial_placeholder())
         elif self.config.mtp_levels:
             mtp_union, model_input, mtp_ids_fwd = self._mtp_prepare_input(input_tensor, mtp_tokens, mtp_id_segments)
@@ -2539,8 +2782,7 @@ class TtPrefillRuntime:
                 # migration). Same (offset, slot) the verifier's kvpe write uses, so the drafter cache stays
                 # positionally aligned with it across chunks and users.
                 self.drafter.forward(
-                    self._dflash_k_cache,
-                    self._dflash_v_cache,
+                    *self._dflash_caches(),
                     actual_start,
                     slot_idx=slot_id,
                     actual_end=actual_end,
@@ -2552,7 +2794,9 @@ class TtPrefillRuntime:
                     layer_ack_base=self.config.first_layer_idx + self.config.num_layers,
                 )
                 return None
-            # Non-last rank: pack this rank's finalized FC partial alongside the hidden for the next rank.
+            # Non-last rank: forward this rank's finalized FC partial alongside the hidden for the next rank.
+            if self.dflash_partial_separate_segment:
+                return [out, self.drafter.export_partial()]
             return self._pack_activation(out, self.drafter.export_partial())
 
         if self.config.mtp_levels:
@@ -2738,7 +2982,8 @@ class TtPrefillRuntime:
         return stages
 
     def _dflash_migration_stages(self, draft_first: int):
-        """The drafter's two stages, K then V, appended LAST to a runtime's stages.
+        """The drafter's stages, appended LAST to a runtime's stages: K then V (GQA), or the single latent
+        cache (MLA). Every rank knows the mode (all load the drafter config), so all emit the same count.
 
         They are distinct allocations, so each needs its own gathered base address. The drafter is built on
         the KV-tail rank alone, so every other rank contributes a null stage — the all-gather is collective
@@ -2751,9 +2996,13 @@ class TtPrefillRuntime:
         """
         from models.demos.common.prefill.runners.migration import KvCacheStage
 
+        draft_layers = self.drafter.config.num_hidden_layers
+        if self.drafter.config.is_mla:
+            if self._dflash_latent_cache is None:
+                return [KvCacheStage(0, 0, 0)]
+            return [KvCacheStage(int(self._dflash_latent_cache.buffer_address()), draft_first, draft_layers)]
         if self._dflash_k_cache is None:
             return [KvCacheStage(0, 0, 0), KvCacheStage(0, 0, 0)]
-        draft_layers = self.drafter.config.num_hidden_layers
         return [
             KvCacheStage(int(self._dflash_k_cache.buffer_address()), draft_first, draft_layers),
             KvCacheStage(int(self._dflash_v_cache.buffer_address()), draft_first, draft_layers),
@@ -2893,6 +3142,8 @@ class TtPrefillRuntime:
         dflash_first_layer = self.config.first_layer_idx + self.config.num_layers
         if not self.config.dflash_enabled:
             return stage_layouts, None, None, dflash_first_layer
+        if self.drafter.config.is_mla:
+            return self._dflash_mla_table_args(stage_layouts, n_block_cyclic, dflash_first_layer)
         if stage_layouts is None:
             # Inline-gather path (single-rank / tests): this rank owns the drafter, so describe it
             # straight from the tensors.
@@ -2923,6 +3174,46 @@ class TtPrefillRuntime:
             "v_stage_layout": v_layout,
         }
         return stage_layouts, None, dflash_spec, dflash_first_layer
+
+    @staticmethod
+    def _dflash_sliding_window(dcfg: DFlashDrafterConfig) -> Optional[int]:
+        """Return the uniform sliding-window ring size (e.g. 1024) unless forced back to linear full-history."""
+        if os.environ.get("PREFILL_DFLASH_LINEAR_CACHE", "0") == "1":
+            return None
+        return dcfg.uniform_sliding_window
+
+    def _dflash_mla_table_args(self, stage_layouts, n_block_cyclic: int, dflash_first_layer: int):
+        """MLA drafter half of ``_dflash_table_args``: one latent stage (not K and V), always passed to the builder
+        as a metadata spec (``dflash_mla_spec``) so single- and multi-rank runs take the same populate path."""
+        from models.demos.common.prefill.runners.migration import allgather_kv_stage_layout
+        from models.demos.deepseek_v3_d_p.tt.runners.kv_chunk_table import dflash_mla_spec
+
+        dcfg = self.drafter.config
+        if stage_layouts is None:
+            # Inline-gather path (single-rank / tests): describe the latent cache with its own gathered layout.
+            (stage,) = self._dflash_migration_stages(dflash_first_layer)
+            latent_layout = allgather_kv_stage_layout(
+                self.mesh_device, stage.base_addr, self.config.mesh_shape, stage.first_layer, stage.count
+            )
+        else:
+            if len(stage_layouts) != n_block_cyclic + 1:
+                raise RuntimeError(
+                    f"MLA dflash is on, so kv_migration_stages emits {n_block_cyclic} stage(s) plus the drafter's "
+                    f"latent cache, but {len(stage_layouts)} layouts were gathered. The caller must gather one "
+                    "layout per stage this runtime declares."
+                )
+            *stage_layouts, latent_layout = stage_layouts
+        owning = [s for s in latent_layout if s["count"] > 0]
+        if owning:
+            dflash_first_layer = owning[0]["first_layer"]
+        spec = dflash_mla_spec(
+            num_layers=dcfg.num_hidden_layers,
+            latent_dim=dcfg.latent_dim,
+            stage_layout=latent_layout,
+            tp_deduped=self._dflash_tp_shard_kv(),
+            sliding_window=self.drafter.sliding_window,
+        )
+        return stage_layouts, None, spec, dflash_first_layer
 
     def read_slot_kv(self, kv_caches: MlaKvCaches, slot: int):
         """Read one slot's KV cache from device to host: the `.kvpe` block as a single host tensor
@@ -3029,15 +3320,31 @@ class TtPrefillRuntime:
 
         Only the last rank builds the drafter KV tail and owns the caches, so every other rank has
         nothing to check and returns 1.0 unmeasured."""
-        if self._dflash_k_cache is None:
+        if not self._dflash_owns_caches():
             logger.info(
                 f"[dflash-pcc] rank owns no drafter KV cache (is_last_rank={self.config.is_last_rank}); "
                 "nothing to check"
             )
             return 1.0
-        from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_kv_validation import dflash_kv_cache_pcc_check
+        from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_kv_validation import (
+            dflash_kv_cache_pcc_check,
+            dflash_latent_cache_pcc_check,
+        )
 
         dcfg = self.drafter.config
+        if dcfg.is_mla:
+            return dflash_latent_cache_pcc_check(
+                self.mesh_device,
+                self._dflash_latent_cache,
+                chunk_size_global=self.config.chunk_size,
+                num_layers=dcfg.num_hidden_layers,
+                kv_lora_rank=dcfg.kv_lora_rank,
+                sliding_window=self.drafter.sliding_window,
+                slot_id=slot_id,
+                out_len=out_len,
+                golden_dir=golden_dir,
+                record_only=os.environ.get("PREFILL_STANDALONE_CHUNKED_RECORD_ONLY", "0") == "1",
+            )
         return dflash_kv_cache_pcc_check(
             self.mesh_device,
             self._dflash_k_cache,
