@@ -31,7 +31,7 @@ import numpy as np
 
 from ..output import Output
 from ..runner import Runner, register
-from ..spec import SpecError, resolve_path, resolve_text
+from ..spec import SpecError, resolve_json, resolve_path, resolve_text
 
 TASKS = ("t2v", "i2v")  # WanPipeline and WanPipelineI2V; each picks its own checkpoint
 
@@ -192,6 +192,11 @@ def _section_means(profiler, iterations: list[int]) -> dict[str, float]:
     return out
 
 
+def _prompt_entries(inputs: dict[str, Any]) -> list[dict[str, Any]]:
+    """A multi-prompt config's prompts: `{"text", "id"?, "vbench"?}` entries, inline or from a JSON file."""
+    return resolve_json(inputs["prompts"])
+
+
 def _to_uint8_clip(frames: Any) -> np.ndarray:
     if hasattr(frames, "detach"):
         frames = frames.detach().cpu().numpy()
@@ -208,6 +213,7 @@ class Wan22PipelineRunner(Runner):
         {
             "task",
             "prompt",
+            "prompts",
             "negative_prompt",
             "seeds",
             "width",
@@ -224,9 +230,15 @@ class Wan22PipelineRunner(Runner):
         super().validate()
         where = self.spec.source or self.spec.id
         inputs = self.spec.input_spec
-        for key in ("task", "prompt", "seeds", "width", "height", "num_frames", "num_inference_steps"):
+        for key in ("task", "seeds", "width", "height", "num_frames", "num_inference_steps"):
             if key not in inputs:
                 raise SpecError(f"{where}: input_spec needs {key!r}")
+        if ("prompt" in inputs) == ("prompts" in inputs):
+            raise SpecError(f"{where}: input_spec needs either 'prompt' or 'prompts'")
+        if "prompts" in inputs:
+            prompts = _prompt_entries(inputs)
+            if not prompts or not all(isinstance(p, dict) and isinstance(p.get("text"), str) for p in prompts):
+                raise SpecError(f"{where}: prompts must be a non-empty list of {{'text': ..., 'vbench'?: ...}}")
         if inputs["task"] not in TASKS:
             raise SpecError(f"{where}: task must be one of {list(TASKS)}")
         if (inputs["task"] == "i2v") != ("image" in inputs):
@@ -296,9 +308,11 @@ class Wan22PipelineRunner(Runner):
         from ...pipelines.events import profiler_event_callback
 
         inputs, timing = self.spec.input_spec, self.spec.output_spec.get("timing", {})
-        prompt = resolve_text(inputs["prompt"])
+        if "prompts" in inputs:
+            entries = _prompt_entries(inputs)
+        else:
+            entries = [{"text": resolve_text(inputs["prompt"])}]
         call = dict(
-            prompts=[prompt],
             image_prompt=self.image,
             traced=self.traced,
             **{k: inputs[k] for k in ("guidance_scale", "guidance_scale_2") if k in inputs},
@@ -308,28 +322,34 @@ class Wan22PipelineRunner(Runner):
 
         for _ in range(timing.get("warmup_runs", 1 if self.traced else 0)):
             with torch.no_grad():
-                self.pipeline(**call, num_inference_steps=2, seed=inputs["seeds"][0])  # compiles, captures traces
+                self.pipeline(  # compiles, captures traces
+                    **call, prompts=[entries[0]["text"]], num_inference_steps=2, seed=inputs["seeds"][0]
+                )
         ttnn.synchronize_device(self.mesh_device)
         if ttnn.using_distributed_env():
             ttnn.distributed_context_barrier()
 
         profiler = BenchmarkProfiler()
-        clips, iterations = [], []
-        for seed in inputs["seeds"]:
-            for _ in range(timing.get("timed_runs", 1)):
-                iteration = len(iterations)
-                iterations.append(iteration)
-                with profiler("run", iteration=iteration):
-                    with torch.no_grad():
-                        frames = self.pipeline(
-                            **call,
-                            num_inference_steps=inputs["num_inference_steps"],
-                            on_event=profiler_event_callback(profiler, iteration),
-                            seed=seed,
-                            output_type="uint8",
-                        )
-                    ttnn.synchronize_device(self.mesh_device)
-            clips.append(_to_uint8_clip(frames[0]))
+        # Prompt-major: each prompt with every seed.
+        clips, iterations, clip_entries = [], [], []
+        for entry in entries:
+            for seed in inputs["seeds"]:
+                for _ in range(timing.get("timed_runs", 1)):
+                    iteration = len(iterations)
+                    iterations.append(iteration)
+                    with profiler("run", iteration=iteration):
+                        with torch.no_grad():
+                            frames = self.pipeline(
+                                **call,
+                                prompts=[entry["text"]],
+                                num_inference_steps=inputs["num_inference_steps"],
+                                on_event=profiler_event_callback(profiler, iteration),
+                                seed=seed,
+                                output_type="uint8",
+                            )
+                        ttnn.synchronize_device(self.mesh_device)
+                clips.append(_to_uint8_clip(frames[0]))
+                clip_entries.append(entry)
 
         extra: dict[str, Any] = {"expected_shape": (inputs["num_frames"], inputs["height"], inputs["width"], 3)}
         if self.image is not None:
@@ -339,8 +359,10 @@ class Wan22PipelineRunner(Runner):
             clips=clips,
             timings=_section_means(profiler, iterations),
             fps=16,
-            prompt=prompt,
+            prompt=entries[0]["text"] if len(entries) == 1 else None,
             seeds=list(inputs["seeds"]),
+            prompts=[e["text"] for e in clip_entries] if "prompts" in inputs else [],
+            vbench_info=[e.get("vbench") for e in clip_entries] if "prompts" in inputs else [],
             extra=extra,
         )
 

@@ -1,0 +1,76 @@
+[
+  {
+    "id": "object_class_329",
+    "text": "a person",
+    "vbench": {
+      "prompt_en": "a person",
+      "dimension": [
+        "object_class"
+      ],
+      "auxiliary_info": {
+        "object_class": {
+          "object": "person"
+        }
+      }
+    }
+  },
+  {
+    "id": "multiple_objects_75",
+    "text": "a bird and a cat",
+    "vbench": {
+      "prompt_en": "a bird and a cat",
+      "dimension": [
+        "multiple_objects"
+      ],
+      "auxiliary_info": {
+        "multiple_objects": {
+          "object": "bird and cat"
+        }
+      }
+    }
+  },
+  {
+    "id": "color_408",
+    "text": "a red bicycle",
+    "vbench": {
+      "prompt_en": "a red bicycle",
+      "dimension": [
+        "color"
+      ],
+      "auxiliary_info": {
+        "color": {
+          "color": "red"
+        }
+      }
+    }
+  },
+  {
+    "id": "spatial_relationship_862",
+    "text": "a bicycle on the left of a car, front view",
+    "vbench": {
+      "prompt_en": "a bicycle on the left of a car, front view",
+      "dimension": [
+        "spatial_relationship"
+      ],
+      "auxiliary_info": {
+        "spatial_relationship": {
+          "spatial_relationship": {
+            "object_a": "bicycle",
+            "object_b": "car",
+            "relationship": "on the left of"
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "human_action_157",
+    "text": "A person is riding a bike",
+    "vbench": {
+      "prompt_en": "A person is riding a bike",
+      "dimension": [
+        "human_action"
+      ]
+    }
+  }
+]

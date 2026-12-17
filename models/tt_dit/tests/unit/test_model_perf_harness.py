@@ -238,7 +238,7 @@ def test_scored_dimensions(monkeypatch, expect_error):
     # VBench is slow, so only a quality.vbench.* pattern asks for it; quality.* means the cheap ones and CLIP.
     assert metrics.scored_dimensions(video_spec(["quality.*"])) == ["clip_score"]
     with expect_error(metrics.MetricError, "unknown VBench dimensions"):
-        metrics.scored_dimensions(video_spec(["quality.vbench.aesthetic_quality"]))
+        metrics.scored_dimensions(video_spec(["quality.vbench.scene"]))
 
     monkeypatch.delenv("VBENCH_SCORER", raising=False)
     assert metrics.scorer_backend({"arch": "blackhole"}) == "tt"
@@ -334,7 +334,7 @@ class FakeVideoRunner(runners.Runner):
     """Four random 5-frame clips at 32x32, with a prompt, like a video pipeline."""
 
     TORCH_ACCURACY_KEYS = frozenset()
-    INPUT_KEYS = frozenset({"seeds"})
+    INPUT_KEYS = frozenset({"seeds", "prompt"})
     SUPPORTS_TORCH = True
 
     def build(self, mesh_device) -> None:
@@ -355,10 +355,13 @@ def fake_scorer(monkeypatch):
 
     calls = {"score": [], "close": []}
 
-    def score_clip(path, *, prompt, dimensions, backend):
+    def score_clip(path, *, prompt, dimensions, backend, info=None):
         calls["score"].append((Path(path).name, prompt, tuple(dimensions), backend))
         index = int(Path(path).stem.split("_")[-1])
-        return {dim: index / 10 for dim in dimensions}
+        # As the scorer: a prompt-suite dimension scores only clips made from its prompts.
+        suite = [d for d in dimensions if d in scorer.PROMPT_SUITE_METRICS]
+        kept = [d for d in dimensions if d not in suite or (info and d in info["dimension"])]
+        return {dim: index / 10 for dim in kept}
 
     monkeypatch.setattr(scorer, "score_clip", score_clip)
     monkeypatch.setattr(scorer, "close_scorer", lambda backend: calls["close"].append(backend))
@@ -436,3 +439,66 @@ def test_video_roundtrip_in_process(tmp_path):
     decoded = video.read_video(path)
     assert decoded.shape == clip.shape and decoded.dtype == np.uint8
     assert metrics.psnr_uint8(clip, decoded) > 25  # yuv420p chroma subsampling bounds the round trip
+
+
+def test_score_averages_prompt_suite_dimensions_over_their_prompts(tmp_path, fake_scorer, monkeypatch):
+    """Each VBench prompt-suite dimension averages only the clips made from its prompts; a dimension no
+    clip scores is left out, and the paired embedding metrics compare clip i with reference clip i."""
+    import torch
+
+    from models.tt_dit.vbench_tt import scorer
+
+    class FakeEmbedder:
+        def embed(self, path):
+            index = int(Path(path).stem.split("_")[-1])
+            angle = 0.1 * index if "scored" in Path(path).name else 0.0
+            vector = torch.tensor([np.cos(angle), np.sin(angle)])
+            return {"viclip": vector, "clip": torch.stack([vector, torch.tensor([1.0, 0.0])])}
+
+    monkeypatch.setattr(scorer, "get_scorer", lambda backend: FakeEmbedder())
+    clips = [tmp_path / f"scored_{i}.mp4" for i in range(3)]
+    references = [tmp_path / f"clip_{i}.mp4" for i in range(3)]
+    info = [
+        {"prompt_en": "a red bicycle", "dimension": ["color"]},
+        {"prompt_en": "a person", "dimension": ["object_class"]},
+        {"prompt_en": "a blue car", "dimension": ["color"]},
+    ]
+    per_clip = []
+    values = metrics.score(
+        clips,
+        ["long a", "long b", "long c"],
+        ["imaging_quality", "color", "object_class", "human_action"],
+        "cpu",
+        info,
+        per_clip,
+        references,
+    )
+    assert values["quality.vbench.imaging_quality"] == pytest.approx(0.1)  # (0 + 0.1 + 0.2) / 3
+    assert values["quality.vbench.color"] == pytest.approx(0.1)  # clips 0 and 2
+    assert values["quality.vbench.object_class"] == pytest.approx(0.1)  # clip 1
+    assert "quality.vbench.human_action" not in values
+    assert values["quality.viclip_cos"] == pytest.approx(np.mean(np.cos([0.0, 0.1, 0.2])))
+    assert values["quality.viclip_cos_worst"] == pytest.approx(np.cos(0.2))
+    assert values["quality.clip_cos"] == pytest.approx(np.mean([*np.cos([0.0, 0.1, 0.2]), 1, 1, 1]))
+    assert values["quality.clip_cos_worst"] == pytest.approx(np.cos(0.2))
+    assert [c.get("color") for c in per_clip] == [0.0, None, 0.2]
+    assert per_clip[2]["viclip_cos"] == pytest.approx(np.cos(0.2))
+
+
+def test_rescore_keeps_per_clip_scores(tmp_path, fake_scorer):
+    """A rescore that scores a new dimension adds it to each clip's recorded scores, keeping the rest."""
+    saved = {"kind": "video", "save": True, "metrics": ["quality.vbench.imaging_quality"]}
+    inputs = {"case": "two", "seeds": [0, 1], "prompt": "a cat"}  # rescore reads the prompt from the config
+    first = harness.run(video_spec(input_spec=inputs, output_spec=saved, perf_spec={}), output_dir=tmp_path)
+    assert first.verdict == "pass", first.errors
+    assert [c["imaging_quality"] for c in first.info["per_clip_scores"]] == [0.0, 0.1]
+    wider = video_spec(
+        input_spec=inputs,
+        output_spec={**saved, "metrics": ["quality.vbench.imaging_quality", "quality.vbench.motion_smoothness"]},
+        perf_spec={},
+    )
+    rescored = harness.rescore(tmp_path, wider)
+    assert rescored.verdict == "pass", rescored.errors
+    per_clip = rescored.info["per_clip_scores"]
+    assert [c["imaging_quality"] for c in per_clip] == [0.0, 0.1]  # kept from the run
+    assert [c["motion_smoothness"] for c in per_clip] == [0.0, 0.1]  # added by the rescore

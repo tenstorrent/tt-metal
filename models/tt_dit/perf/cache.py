@@ -60,6 +60,13 @@ def entry_dir(spec: ReferenceFreeModelPerfSpec) -> Path:
     return cache_root() / "perf_references" / spec.model_name / cache_key(spec)
 
 
+def clip_paths(spec: ReferenceFreeModelPerfSpec) -> list[Path]:
+    """A cached video reference's clip files, in clip order."""
+    directory = entry_dir(spec)
+    meta = json.loads((directory / "meta.json").read_text())
+    return [directory / f"clip_{index}.mp4" for index in range(meta["num_clips"])]
+
+
 def write_video(clip: np.ndarray, path: Path, fps: int) -> None:
     video.write_video(clip, path, fps, crf=VIDEO_CRF, preset=VIDEO_PRESET)
 
@@ -104,6 +111,8 @@ def store(spec: ReferenceFreeModelPerfSpec, output: Output, meta: dict[str, Any]
             "fps": output.fps,
             "prompt": output.prompt,
             "seeds": output.seeds,
+            "prompts": output.prompts,
+            "vbench_info": output.vbench_info,
         }
         (staging / "meta.json").write_text(json.dumps(record, indent=2, default=str))
         if final.exists():
@@ -131,6 +140,8 @@ def load(spec: ReferenceFreeModelPerfSpec) -> tuple[Output, dict[str, Any]]:
         fps=meta.get("fps", 16),
         prompt=meta.get("prompt"),
         seeds=meta.get("seeds", []),
+        prompts=meta.get("prompts", []),
+        vbench_info=meta.get("vbench_info", []),
     )
     if output.kind == "tensor":
         import torch

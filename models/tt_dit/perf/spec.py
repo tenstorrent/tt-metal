@@ -99,6 +99,13 @@ def resolve_text(value: Any) -> Any:
     return value
 
 
+def resolve_json(value: Any) -> Any:
+    """A `{"file": path}` reference as the file's parsed JSON; any other value unchanged."""
+    if isinstance(value, dict) and set(value) == {"file"}:
+        return json.loads(resolve_path(value).read_text())
+    return value
+
+
 def resolve_path(value: dict[str, str]) -> Path:
     """A `{"file": path}` reference as a path. A relative path is looked up under `perf_specs/`, then
     under the repo root (for shared assets such as `sample_data/demo.jpeg`)."""

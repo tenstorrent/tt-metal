@@ -1,0 +1,76 @@
+[
+  {
+    "id": "object_class_329",
+    "text": "CG game concept digital art, a lone figure standing alone in a vast, desolate wasteland. The person has dark hair tied into a messy bun, wearing a tattered cloak made of torn fabric and patches. They stand with their arms crossed over their chest, a look of determination and resilience etched on their face. The backdrop is a desolate, sun-scorched landscape with cracked earth and sparse, withered vegetation. The sky is a dull, oppressive gray. A low-angle, close-up shot emphasizing the person's posture and expression.",
+    "vbench": {
+      "prompt_en": "a person",
+      "dimension": [
+        "object_class"
+      ],
+      "auxiliary_info": {
+        "object_class": {
+          "object": "person"
+        }
+      }
+    }
+  },
+  {
+    "id": "multiple_objects_75",
+    "text": "A whimsical scene captured in a vibrant watercolor style, showcasing a majestic bird perched gracefully atop a slender tree branch, its feathers shimmering in iridescent hues of blue and green. The bird has piercing yellow eyes and a curved beak, its wings slightly spread for balance. Nearby, a curious cat peers over the edge of a nearby roof, its fur a mix of soft gray and black, eyes wide with interest. The cat has tufted ears and a fluffy tail, standing on its hind legs as it investigates the bird. The background is a lush garden filled with blooming flowers and tall grasses, with a gentle sunbeam casting dappled shadows. Soft pastel colors and gentle brushstrokes create a serene and peaceful atmosphere. Medium shot, side-by-side composition.",
+    "vbench": {
+      "prompt_en": "a bird and a cat",
+      "dimension": [
+        "multiple_objects"
+      ],
+      "auxiliary_info": {
+        "multiple_objects": {
+          "object": "bird and cat"
+        }
+      }
+    }
+  },
+  {
+    "id": "color_408",
+    "text": "A vibrant red bicycle stands prominently in the center of a bustling city street at dawn. The bicycle is freshly painted, with glossy red paint that catches the early morning sunlight. It has reflective accents along the rims and tires, enhancing visibility in low-light conditions. The rider, a young woman in her early twenties, is riding the bike confidently with a bright smile. She wears a stylish red helmet with a small emblem, and her jeans are paired with a colorful striped t-shirt. Her hair is tied up in a neat ponytail, flowing slightly behind her as she pedals. She is wearing comfortable cycling shoes and gloves. The background showcases various elements of the urban environment, including parked cars, pedestrians, and tall buildings with modern glass facades. Soft morning light filters through the partially open windows of nearby storefronts. The scene is captured in a dynamic low-angle shot, emphasizing the rider's energy and the vibrant colors of the bicycle.",
+    "vbench": {
+      "prompt_en": "a red bicycle",
+      "dimension": [
+        "color"
+      ],
+      "auxiliary_info": {
+        "color": {
+          "color": "red"
+        }
+      }
+    }
+  },
+  {
+    "id": "spatial_relationship_862",
+    "text": "A sleek black sports car parked on a city street, viewed from the front. The car gleams with polished chrome and has a modern, aerodynamic design. A bright red bicycle stands elegantly on the left side of the car, its tires spinning gently as if about to ride off. The bicycle has intricate details, with a diamond-shaped frame and reflective accents. The background features a bustling urban landscape with tall buildings and passing vehicles. The image captures a moment of transition, blending the static car with the dynamic bicycle. Soft focus and natural sunlight enhance the vibrant colors and textures. Frontal view, medium shot.",
+    "vbench": {
+      "prompt_en": "a bicycle on the left of a car, front view",
+      "dimension": [
+        "spatial_relationship"
+      ],
+      "auxiliary_info": {
+        "spatial_relationship": {
+          "spatial_relationship": {
+            "object_a": "bicycle",
+            "object_b": "car",
+            "relationship": "on the left of"
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "human_action_157",
+    "text": "A person is riding a bike along a winding mountain road under a clear blue sky. The person wears a lightweight biking helmet, snug fitting athletic clothing, and sturdy bike shoes. They lean slightly forward, gripping the handlebars firmly with both hands. The bike has smooth black tires and a sleek silver frame. The person rides steadily, occasionally pedaling harder to maintain speed. Trees and hillsides on both sides of the road blur past, creating a dynamic and scenic landscape. The sun casts golden rays across the rider's face, highlighting their determined expression. The background includes various types of vegetation, from dense forests to open meadows, adding depth and variety to the scene. Soft natural lighting enhances the overall mood, making the ride feel peaceful yet invigorating. Medium shot, tracking shot from the side.",
+    "vbench": {
+      "prompt_en": "A person is riding a bike",
+      "dimension": [
+        "human_action"
+      ]
+    }
+  }
+]

@@ -12,6 +12,7 @@ model's output against the CPU torch model by PCC (plus model-specific error bou
 a regression points at a model. Their thresholds sit below the measured bf16 values with some margin:
 
     dino 0.99994  clip image 0.99976  clip text 0.99998  raft flow 0.9998  amt 0.999996  musiq 0.9993
+    aesthetic (CLIP ViT-L/14) 0.99976  viclip video (cosine) 0.99999
 
 The clip (media/vbench_wan22_t2v_33f.mp4) is the first 33 frames of a Wan2.2 T2V 480p render, cut with
 ``ffmpeg -frames:v 33 -c copy`` so its frames are bit-identical to the render the thresholds were
@@ -196,3 +197,30 @@ def test_musiq(video, cpu, tt):
     assert ((out - ref).abs() / ref.abs()).max() < 0.01
     # imaging_quality is the mean frame score / 100; its tolerance is 0.002 per clip.
     assert abs(out.mean() - ref.mean()) / 100 < 0.002
+
+
+@torch.no_grad()
+def test_aesthetic_clip(video, cpu, tt):
+    """CLIP ViT-L/14 image features for aesthetic_quality (the LAION head runs on the host for both)."""
+    import torch.nn.functional as F
+    from vbench.utils import clip_transform
+
+    x = clip_transform(224)(video.decord_frames[:16])
+    ref, out = cpu.aesthetic_clip(x), tt.aesthetic_clip(x)
+    assert pcc(ref, out) > 0.9995
+    assert F.cosine_similarity(ref, out).min() > 0.999
+    # aesthetic_quality is the mean head score / 10; its tolerance is 0.002 per clip.
+    head = lambda f: cpu.aesthetic_head(F.normalize(f, dim=-1))  # noqa: E731
+    assert abs(head(out).mean() - head(ref).mean()) / 10 < 0.002
+
+
+@torch.no_grad()
+def test_viclip_vision(video_path, cpu, tt):
+    """ViCLIP's video tower for overall_consistency (2049 tokens of joint space-time attention)."""
+    from vbench.utils import clip_transform, read_frames_decord_by_fps
+
+    from models.tt_dit.vbench_tt.scorer import VICLIP_FRAMES
+
+    x = clip_transform(224)(read_frames_decord_by_fps(str(video_path), num_frames=VICLIP_FRAMES, sample="middle"))
+    ref, out = cpu.viclip_vision(x[None]), tt.viclip_vision(x[None])
+    assert torch.nn.functional.cosine_similarity(ref, out).item() > 0.9999

@@ -15,8 +15,33 @@ QuietBox. Gates that render several clips can therefore score them on the device
 | motion_smoothness | AMT frame interpolation | `tt/amt.py` |
 | dynamic_degree | RAFT optical flow | `tt/raft.py` |
 | imaging_quality | MUSIQ | `tt/musiq.py` |
+| temporal_flickering | none (frame differences) | runs on the host for both backends |
+| aesthetic_quality | OpenAI CLIP ViT-L/14 image tower, LAION linear head | `tt/vit_models.py` (the head runs on the host) |
+| overall_consistency | ViCLIP ViT-L/14 video tower (joint space-time attention over 8 frames), CLIP text tower | `tt/vit_models.py` (the text tower runs on the host, once per prompt) |
 
-These are all the metrics tt-dit's tests score.
+These are every VBench dimension that scores a custom prompt meaningfully. The Wan2.2 tests score the
+first five and the CLIP score; the perf harness can ask for any of them
+(`models/tt_dit/perf_specs/README.md`).
+
+VBench's prompt-adherence dimensions check a clip against its VBench prompt's entry in
+`VBench_full_info.json`, so they score only clips made from VBench's own prompts (the scorer's `info`
+argument; `models/tt_dit/perf_specs/wan2_2/prompts/`). They run VBench's models on the CPU on both
+backends; neither model is ported:
+
+| Metric | Model | What counts |
+|---|---|---|
+| object_class | GRiT ViT-B object detector | share of 16 frames whose top detection names the object |
+| multiple_objects | GRiT ViT-B object detector | share of frames whose top detection names both objects |
+| color | GRiT ViT-B dense captioner | among frames captioning the object with a colour, the share with the prompt's colour |
+| spatial_relationship | GRiT ViT-B object detector | VBench's position score for the best pair of the two objects, per frame |
+| human_action | UMT ViT-L/16, Kinetics-400 | 1 if the action is among the top-5 classes at sigmoid >= 0.85 |
+
+GRiT needs detectron2, and its weights come from VBench's Hugging Face mirror
+(`OpenGVLab/VBench_Used_Models`): the Azure URL VBench 0.1.5 downloads from refuses public access.
+
+`temporal_flickering` is VBench's mean frame-to-frame change. VBench means it for static scenes; on
+moving video it mostly measures how much the video moves. The perf harness's `artifact.flicker`
+(temporal second difference) separates jitter from motion.
 
 ## How it works
 

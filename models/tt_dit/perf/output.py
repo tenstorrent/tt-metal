@@ -26,5 +26,17 @@ class Output:
     # The prompt and seeds the clips were made from, for prompt-aware metrics such as CLIP.
     prompt: str | None = None
     seeds: list[int] = field(default_factory=list)
+    # A multi-prompt run: each clip's prompt, and its VBench prompt-suite entry (prompt_en, dimension,
+    # auxiliary_info) or None. Empty when every clip comes from `prompt`.
+    prompts: list[str] = field(default_factory=list)
+    vbench_info: list[dict[str, Any] | None] = field(default_factory=list)
     # Runner-specific values a metric may use, e.g. "expected_shape" or "seed_image".
     extra: dict[str, Any] = field(default_factory=dict)
+
+    def clip_prompts(self) -> list[str | None]:
+        """Each clip's prompt."""
+        return list(self.prompts) if self.prompts else [self.prompt] * len(self.clips)
+
+    def clip_vbench_info(self) -> list[dict[str, Any] | None]:
+        """Each clip's VBench prompt-suite entry, or None."""
+        return list(self.vbench_info) if self.vbench_info else [None] * len(self.clips)
