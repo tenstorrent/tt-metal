@@ -25,6 +25,30 @@ inline void flush_stores(Ptr p, uint32_t i) {
     (void)p[i];
 }
 
+// GQA with side queries: side blocks attend far more keys than the others, so each (side block, query head) unit
+// takes its own evenly spread position in the group instead of sitting on one core, which would set the pace.
+struct SideSpreadUnit {
+    uint32_t nq;
+    uint32_t q_chunk;
+};
+inline SideSpreadUnit gqa_side_spread(uint32_t idx, uint32_t nqc, uint32_t nqh, uint32_t side_first, uint32_t group) {
+    const uint32_t r = idx % (nqh * nqc);
+    const uint32_t n = group * nqc;
+    const uint32_t rg = r % n;
+    const uint32_t head0 = (r / n) * group;
+    const uint32_t ns = group * (nqc - side_first);
+    uint32_t before = 0;  // side positions before rg
+    for (uint32_t j = 0; j < ns; ++j) {
+        const uint32_t p = ((2 * j + 1) * n) / (2 * ns);
+        if (p == rg) {
+            return {head0 + j % group, side_first + j / group};
+        }
+        before += p < rg ? 1u : 0u;
+    }
+    const uint32_t t = rg - before;
+    return {head0 + t % group, t / group};
+}
+
 // A unit's cost: its kept blocks holding a real token plus kUnitCost, capped at kMaxUnitCost.
 constexpr uint32_t kUnitCost = 24;
 constexpr uint32_t kMaxUnitCost = 4095;

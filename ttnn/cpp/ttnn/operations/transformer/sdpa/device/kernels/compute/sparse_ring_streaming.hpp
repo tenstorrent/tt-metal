@@ -39,7 +39,7 @@ ALWI bool should_use_blocked_pack_width(uint32_t pack_width) { return pack_width
 // (cb_stack_scratch, one kSparseRingScratchPerTrisc region per TRISC) instead of on the stack. Blackhole keeps them on
 // the stack. Offsets within a TRISC's region, bytes:
 //   0 W[32]  64 off[32] (u16)  128 ResidentStepState (<= 256)  384 m_chunk[32]  416 m_width[32]  448 m_nruns[32]
-//   512 m_cols[32 * 16]  1024 m_ws[32 * 16]  1536 ks[64]  1600 blk_tiles[32]  1632 bias_cols[32]  (end 1664)
+//   512 m_cols[32 * 16]  1024 m_ws[32 * 16]  1600 blk_tiles[32]  1632 bias_cols[32]  1664 ks[256]  (end 1920)
 #define SPARSE_RING_L1_TABLES 1
 #if defined(TRISC_UNPACK)
 constexpr uint32_t kSparseRingTriscIndex = 0;
@@ -344,6 +344,7 @@ static SR_WH_UNPACK_INLINE void res_s5_flush(ResidentStepState<kDst, kMaxMembers
 // Normalizes one slot from the front of the Float32 output and sum slots into cb_out. Per Q tile row the sum tile is
 // first copied to bf16 in cb_recip_scratch (the matmul cannot unpack Float32 into the 16-bit DEST). Unpacker in the
 // intermediate format and packer in cb_recip_scratch's on entry and exit.
+// With `stats` (a side block), each row first pushes its stored max and its row sum to cb_side_stats for the writer.
 template <
     uint32_t Sq_chunk_t,
     uint32_t vDHt,
@@ -351,8 +352,12 @@ template <
     uint32_t cb_recip_scratch,
     uint32_t cb_out,
     uint32_t cb_sum_in,
-    uint32_t cb_prev_out>
-static __attribute__((noinline, noclone)) void res_normalize_slot() {
+    uint32_t cb_prev_out,
+    uint32_t cb_max_in,
+    uint32_t cb_side_stats,
+    bool side_on>
+static __attribute__((noinline, noclone)) void res_normalize_slot(
+    [[maybe_unused]] const bool stats, [[maybe_unused]] const uint32_t max_row0) {
     constexpr uint32_t kDst = compute_kernel_lib::DEST_AUTO_LIMIT;
     constexpr uint32_t batch = vDHt < kDst ? vDHt : kDst;
     CircularBuffer(cb_col_identity).wait_front(1);
@@ -374,9 +379,33 @@ static __attribute__((noinline, noclone)) void res_normalize_slot() {
         CircularBuffer(cb_recip_scratch).push_back(1);
         CircularBuffer(cb_sum_in).pop_front(1);
 
+        if (side_on && stats) {
+            sdpa_maybe_reconfig_data_format<cb_sum_in, cb_max_in, cb_recip_scratch, cb_recip_scratch>();
+            copy_init(cb_max_in);
+            CircularBuffer(cb_side_stats).reserve_back(2);
+            tile_regs_acquire();
+            copy_tile(cb_max_in, max_row0 + s, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            configure_single_tile_pack(cb_side_stats);
+            pack_tile(0, cb_side_stats);
+            tile_regs_release();
+            sdpa_maybe_reconfig_data_format<cb_max_in, cb_sum_in, cb_recip_scratch, cb_recip_scratch>();
+        }
         sdpa_maybe_reconfig_data_format<cb_sum_in, cb_col_identity, cb_recip_scratch, cb_recip_scratch>();
         matmul_block_init(cb_recip_scratch, cb_col_identity, 0, 1, 1, 1);
         CircularBuffer(cb_recip_scratch).wait_front(1);
+        if (side_on && stats) {
+            // The row sum (column 0) before the reciprocal: the same product as below.
+            tile_regs_acquire();
+            matmul_block(cb_recip_scratch, cb_col_identity, 0, 0, 0, 0, 1, 1, 1);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_side_stats);
+            tile_regs_release();
+            CircularBuffer(cb_side_stats).push_back(2);
+            configure_single_tile_pack(cb_recip_scratch);
+        }
         tile_regs_acquire();
         matmul_block(cb_recip_scratch, cb_col_identity, 0, 0, 0, 0, 1, 1, 1);
         recip_tile_init();
@@ -1142,9 +1171,12 @@ void sdpa_ring_resident(
     constexpr uint32_t kBlockTiles = get_named_compile_time_arg_val("block_tiles");
     constexpr uint32_t kBlocksPerPiece = Sk_chunk_t / kBlockTiles;
     constexpr uint32_t kBW = plan_block_words;
+    // Words of union piece bits per record (piece k: word k/32, bit k%32).
+    constexpr uint32_t kPW = get_named_compile_time_arg_val("plan_piece_words");
     static_assert(Sk_chunk_t % kBlockTiles == 0, "a piece holds whole blocks");
     static_assert(
-        kBW >= 1 && kBW + 3 <= plan_header_words, "the plan header holds the block words, the union bits and the flag");
+        kBW >= 1 && kBW + kPW + 1 <= plan_header_words,
+        "the plan header holds the block words, the union bits and the flag");
     static_assert(kBlocksPerPiece <= 255 && Sk_chunk_t <= 255, "run tables are byte-indexed");
 
     // CB capacities, as the program factory allocates them for resident Q: the score
@@ -1187,13 +1219,13 @@ void sdpa_ring_resident(
     const uint32_t n_res = global_q_end - global_q_start;
     ASSERT(n_res <= resident_slots);
 
-    // Chunk i's plan record: [kBW kept-block words][union lo, hi][do_pooled]. With one plan page per ring iteration
-    // (plan_rec_base != 0) the records are read in place, from L1, for the whole iteration: the page is popped at the
-    // end of this call, and the plan CB holds two pages so the reader fills the next iteration's meanwhile. A stack
-    // copy (kBW + 3 words per slot) would overflow the unpack and pack threads' stack (4 KB shared with their
-    // globals). With a page per chunk (plan_rec_base == 0: a one-shard ring) each record is copied
+    // Chunk i's plan record: [kBW kept-block words][kPW union piece words][do_pooled]. With one plan page per ring
+    // iteration (plan_rec_base != 0) the records are read in place, from L1, for the whole iteration: the page is
+    // popped at the end of this call, and the plan CB holds two pages so the reader fills the next iteration's
+    // meanwhile. A stack copy (kBW + kPW + 1 words per slot) would overflow the unpack and pack threads' stack (4 KB
+    // shared with their globals). With a page per chunk (plan_rec_base == 0: a one-shard ring) each record is copied
     // and its page popped at once.
-    constexpr uint32_t kRec = kBW + 3;
+    constexpr uint32_t kRec = kBW + kPW + 1;
     constexpr bool kPlanInL1 = plan_rec_base != 0;
     [[maybe_unused]] uint32_t plan_copy[kPlanInL1 ? 1 : resident_slots * kRec];
     [[maybe_unused]] const volatile uint32_t* plan_l1 = nullptr;
@@ -1222,19 +1254,40 @@ void sdpa_ring_resident(
         }
     };
     // With load balancing, global_q_start and global_q_end are positions in the core's unit table.
+    // Must group chunks as the reader groups the streamed pieces: by query head, or with GQA by K/V head.
+    constexpr uint32_t gqa_group = get_named_compile_time_arg_val("gqa_group");
     const auto res_head = [&](uint32_t i) -> uint32_t {
-        if constexpr (unit_table_on) {
+        if constexpr (gqa_group > 1) {
+            static_assert(!unit_table_on, "GQA runs without load balancing");
+            return ((global_q_start + i) / (num_q_chunks * gqa_group)) % (NH / gqa_group);
+        } else if constexpr (unit_table_on) {
             return (sparse_balance::unit_of(unit_table[global_q_start + i]) / num_q_chunks) % NH;
         } else {
             return ((global_q_start + i) / num_q_chunks) % NH;
         }
     };
-    const auto union_lo = [&](uint32_t i) -> uint32_t { return plan_word(i, kBW); };
-    const auto union_hi = [&](uint32_t i) -> uint32_t { return plan_word(i, kBW + 1); };
+    constexpr bool side_on = get_named_compile_time_arg_val("side_on") == 1;
+    [[maybe_unused]] constexpr uint32_t side_first = get_named_compile_time_arg_val("side_first");
+    [[maybe_unused]] constexpr uint32_t cb_side_stats = get_named_compile_time_arg_val("cb_side_stats");
+    [[maybe_unused]] const auto res_qchunk = [&](uint32_t i) -> uint32_t {
+        if constexpr (gqa_group > 1) {
+            const uint32_t u = global_q_start + i;
+            return side_on ? sparse_balance::gqa_side_spread(u, num_q_chunks, NH, side_first, gqa_group).q_chunk
+                           : (u % (gqa_group * num_q_chunks)) / gqa_group;
+        } else if constexpr (unit_table_on) {
+            return sparse_balance::unit_of(unit_table[global_q_start + i]) % num_q_chunks;
+        } else {
+            // The factory's static permutation within each head (the reader's unit_at).
+            constexpr uint32_t s = get_named_compile_time_arg_val("q_perm_stride");
+            const uint32_t j = (global_q_start + i) % num_q_chunks;
+            return s == 1 ? j : (j * s) % num_q_chunks;
+        }
+    };
     // The same in every record of the iteration.
-    [[maybe_unused]] const uint32_t do_pooled = n_res > 0 ? plan_word(0, kBW + 2) : 0u;
-    const auto bit = [](uint32_t lo, uint32_t hi, uint32_t k) -> bool {
-        return k < 32 ? ((lo >> k) & 1u) != 0 : ((hi >> (k - 32)) & 1u) != 0;
+    [[maybe_unused]] const uint32_t do_pooled = n_res > 0 ? plan_word(0, kBW + kPW) : 0u;
+    // Is piece k in chunk i's head-segment union?
+    const auto union_bit = [&](uint32_t i, uint32_t k) -> bool {
+        return ((plan_word(i, kBW + (k >> 5)) >> (k & 31)) & 1u) != 0;
     };
     // Does resident chunk i keep local block b (of this ring iteration's shard)?
     const auto block_kept = [&](uint32_t i, uint32_t b) -> bool {
@@ -1494,15 +1547,16 @@ void sdpa_ring_resident(
         // One head, so the reader's entries are this head's streamed pieces in k order. Step them two at a time when
         // neither is a masked tail piece, the pair does not wrap the K/V CB end and at most one of the two has
         // key-bias tiles (a step holds one piece's, contiguous in the CB); otherwise one at a time.
-        constexpr uint32_t kMaxPieces = 64;  // the union words' range
+        constexpr uint32_t kMaxPieces = 32 * kPW;  // the union words' range
+        static_assert(kMaxPieces <= 256, "piece ids are bytes");
 #if defined(SPARSE_RING_L1_TABLES)
-        uint8_t* const ks = sparse_ring_l1_scratch<uint8_t>(1536);
+        uint8_t* const ks = sparse_ring_l1_scratch<uint8_t>(1664);
 #else
         uint8_t ks[kMaxPieces];  // bytes: the compute threads' stack shares 4 KB with their globals
 #endif
         uint32_t n_ks = 0;
         for (uint32_t k = 0; k < num_local_k_chunks && n_ks < kMaxPieces; ++k) {
-            if (piece_live(k) && bit(union_lo(0), union_hi(0), k)) {
+            if (piece_live(k) && union_bit(0, k)) {
                 ks[n_ks++] = static_cast<uint8_t>(k);
             }
         }
@@ -1535,7 +1589,7 @@ void sdpa_ring_resident(
                     }
                 }
                 heads_done |= head_mask;
-                if (!bit(union_lo(i0), union_hi(i0), k)) {
+                if (!union_bit(i0, k)) {
                     continue;  // nobody on this head's chain needs the piece: nothing was pushed
                 }
                 const uint8_t k8 = static_cast<uint8_t>(k);
@@ -1593,17 +1647,34 @@ void sdpa_ring_resident(
         // gets zeros, made as x - x from the identity scale tile (finite, fronted for the whole op), so its rows stay
         // finite for the layers that consume them.
         for (uint32_t i = 0; i < n_res; ++i) {
+            const bool side = side_on && res_qchunk(i) >= side_first;
             if (((initialized >> i) & 1u) == 0) {
                 reconfig_data_format(cb_identity_scale_in, cb_identity_scale_in);
                 pack_reconfig_data_format(cb_out);
                 configure_single_tile_pack(cb_out);
                 zero_block(cb_identity_scale_in, cb_out, out_tiles);
+                if (side) {
+                    // A side block that kept nothing: max 0 and sum 0 (no weight in the merge).
+                    pack_reconfig_data_format(cb_side_stats);
+                    configure_single_tile_pack(cb_side_stats);
+                    zero_block(cb_identity_scale_in, cb_side_stats, 2 * Sq_chunk_t);
+                }
                 pack_reconfig_data_format(cb_recip_scratch);  // res_normalize_slot's exit state
                 sdpa_cb_pop_front_out_of_line(cb_sum_in, Sq_chunk_t);
                 sdpa_cb_pop_front_out_of_line(cb_prev_out, out_tiles);
                 continue;
             }
-            res_normalize_slot<Sq_chunk_t, vDHt, cb_col_identity, cb_recip_scratch, cb_out, cb_sum_in, cb_prev_out>();
+            res_normalize_slot<
+                Sq_chunk_t,
+                vDHt,
+                cb_col_identity,
+                cb_recip_scratch,
+                cb_out,
+                cb_sum_in,
+                cb_prev_out,
+                cb_max_in,
+                cb_side_stats,
+                side_on>(side, i * Sq_chunk_t);
         }
         if (n_res < resident_slots) {
             sdpa_cb_pop_front_out_of_line(cb_sum_in, (resident_slots - n_res) * Sq_chunk_t);
