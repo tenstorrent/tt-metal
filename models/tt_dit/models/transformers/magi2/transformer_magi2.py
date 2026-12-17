@@ -649,9 +649,9 @@ class PreviewSequence:
     def release_device_state(self) -> None:
         """Frees the device RoPE tables, masks and time masks (a pair made from this sequence holds its own)."""
         m = self.masks
-        for t in [self.rope.cos, self.rope.sin_s, *m, *(m.bf16 or []), m.onehot, self.noisy_mask, self.clean_mask]:
-            if t is not None:
-                ttnn.deallocate(t)
+        tensors = [self.rope.cos, self.rope.sin_s, *m, *(m.bf16 or []), m.onehot, self.noisy_mask, self.clean_mask]
+        for t in {id(t): t for t in tensors if t is not None}.values():  # clean_mask is masks[2] without images
+            ttnn.deallocate(t)
 
     def modality_of(self, rows: torch.Tensor) -> torch.Tensor:
         """The modality id of each row (0 video, 1 audio, 2 text; -1 past the tokens)."""

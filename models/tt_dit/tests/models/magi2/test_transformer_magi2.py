@@ -560,6 +560,28 @@ def test_ag_matmul_chunks(mesh_device):
 
 
 @GALAXY
+@pytest.mark.timeout(1800)
+def test_block_local_input(mesh_device):
+    """PreviewBlock on a row-split input and output (local=True, keep_local=True: the split embedding's and
+    PostAdapter's path) vs on whole rows, one forward of an MoE layer past BIG_ROWS rows per device: bit-identical."""
+    P, _ = shim.load()
+    gen = torch.Generator().manual_seed(83)
+    layout = mesh_layout(mesh_device)
+    seqs = [tm.PreviewSequence(layout, (16, 32, 64), PREVIEW_AUDIO, n, ref_hw=[(30, 56)]) for n in (PREVIEW_TEXT, 429)]
+    pair = tm.PreviewSequencePair(*seqs)
+    block = tm.PreviewBlock(layout, [2])
+    list(block.layers)[0].load_torch_state_dict(_ref_layer(P, 2, gen).state_dict())
+    s = ttnn.concat([q.rows(structured_hidden(q.n, tm.HIDDEN * tm.MHC_STREAMS, gen), dtype=ttnn.bfloat16)
+                     for q in seqs], dim=2)  # fmt: skip
+    whole = pair.to_host(block(ttnn.clone(s), pair.rope, pair.masks, pair.segments, free_input=True))
+    local = block(layout.rows_local(s), pair.rope, pair.masks, pair.segments, local=True, keep_local=True)
+    split = pair.to_host(layout.rows_full(local))
+    for a, b in zip(whole, split):
+        assert torch.equal(a, b), f"max |diff| {(a - b).abs().max():.3g}"
+    block.release_masks()
+
+
+@GALAXY
 @pytest.mark.timeout(900)
 def test_preview_adapters(mesh_device):
     P, _ = shim.load()

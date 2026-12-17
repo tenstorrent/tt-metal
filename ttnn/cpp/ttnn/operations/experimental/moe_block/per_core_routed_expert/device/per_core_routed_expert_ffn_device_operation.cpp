@@ -19,14 +19,14 @@ namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 namespace {
 
 // The reader reads each routing vector as page 0 of a row-major tensor: one row holding every entry.
-// The circular buffers (sized from the pinned budget) must fit the L1 free at this launch.
-void validate_l1(const PerCoreRoutedExpertFfnInputs& t) {
-    const uint32_t cbs = PerCoreRoutedExpertFfnProgramFactory::cb_bytes(t);
+// The circular buffers (sized from the budget) must fit the L1 free at this launch.
+void validate_l1(const PerCoreRoutedExpertFfnParams& op, const PerCoreRoutedExpertFfnInputs& t) {
+    const uint32_t cbs = PerCoreRoutedExpertFfnProgramFactory::cb_bytes(op, t);
     const uint32_t free = PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(t);
     TT_FATAL(
         cbs <= free,
         "per_core_routed_expert_moe: its circular buffers need {} B of L1, {} B are free below the live L1 buffers "
-        "(more than the op's L1_RESERVE is allocated in L1)",
+        "(pass a smaller l1_budget)",
         cbs,
         free);
 }
@@ -132,19 +132,19 @@ void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
         t.global_expert_idx_table.logical_shape()[-1],
         num_experts);
     TT_FATAL(op.max_rows_per_expert > 0, "max_dispatched_tokens_per_expert must be > 0");
-    validate_l1(t);
+    validate_l1(op, t);
 }
 
 void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_hit(
-    const operation_attributes_t&, const tensor_args_t& t) {
-    validate_l1(t);
+    const operation_attributes_t& op, const tensor_args_t& t) {
+    validate_l1(op, t);
 }
 
 ttsl::hash::hash_t PerCoreRoutedExpertFfnDeviceOperation::compute_program_hash(
     const operation_attributes_t& op, const tensor_args_t& t) {
     // the unit size (pinned L1 budget, or the free L1 where that is less), not the free L1 itself
     return tt::tt_metal::operation::hash_operation<PerCoreRoutedExpertFfnDeviceOperation>(
-        op, t, PerCoreRoutedExpertFfnProgramFactory::unit_tiles(t));
+        op, t, PerCoreRoutedExpertFfnProgramFactory::unit_tiles(op, t));
 }
 
 PerCoreRoutedExpertFfnDeviceOperation::spec_return_value_t PerCoreRoutedExpertFfnDeviceOperation::compute_output_specs(
@@ -178,12 +178,16 @@ ttnn::Tensor per_core_routed_expert_moe(
     uint32_t max_rows_per_expert,
     ttnn::operations::experimental::moe_block::per_core_routed_expert::RoutedExpertActivation activation,
     tt::tt_metal::MathFidelity math_fidelity,
-    const std::optional<ttnn::Tensor>& x_tail) {
+    const std::optional<ttnn::Tensor>& x_tail,
+    uint32_t l1_budget) {
     using OperationType =
         ttnn::operations::experimental::moe_block::per_core_routed_expert::PerCoreRoutedExpertFfnDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
-            .max_rows_per_expert = max_rows_per_expert, .activation = activation, .math_fidelity = math_fidelity},
+            .max_rows_per_expert = max_rows_per_expert,
+            .activation = activation,
+            .math_fidelity = math_fidelity,
+            .l1_budget = l1_budget},
         OperationType::tensor_args_t{
             .x = x,
             .gate_proj = gate_proj,

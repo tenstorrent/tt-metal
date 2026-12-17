@@ -79,8 +79,9 @@ struct UnitPlan {
     uint64_t budget = 0;
 };
 
-// The largest unit (row tiles per weight pass, up to MAX_UNIT_TILES) whose circular buffers fit the pinned budget.
-UnitPlan plan_units(const PerCoreRoutedExpertFfnInputs& t) {
+// The largest unit (row tiles per weight pass, up to MAX_UNIT_TILES) whose circular buffers fit the budget: the
+// caller's (op.l1_budget), at most the pinned one; never the allocator's live state.
+UnitPlan plan_units(const PerCoreRoutedExpertFfnParams& op, const PerCoreRoutedExpertFfnInputs& t) {
     auto* device = t.x.device();
     const auto& gate_shape = t.gate_proj.padded_shape();
     const uint32_t num_experts = gate_shape[0];
@@ -106,7 +107,7 @@ UnitPlan plan_units(const PerCoreRoutedExpertFfnInputs& t) {
     const uint32_t base = device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
     const uint32_t size = device->l1_size_per_core();
     const uint64_t pinned = size > base + L1_RESERVE ? size - base - L1_RESERVE : 0;
-    const uint64_t usable = std::min<uint64_t>(pinned, PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(t));
+    const uint64_t usable = op.l1_budget > 0 ? std::min<uint64_t>(pinned, op.l1_budget) : pinned;
     UnitPlan plan;
     plan.budget = usable > L1_MARGIN ? usable - L1_MARGIN : 0;
     plan.unit_tiles = MAX_UNIT_TILES;
@@ -119,12 +120,14 @@ UnitPlan plan_units(const PerCoreRoutedExpertFfnInputs& t) {
 
 }  // namespace
 
-uint32_t PerCoreRoutedExpertFfnProgramFactory::cb_bytes(const PerCoreRoutedExpertFfnInputs& t) {
-    return static_cast<uint32_t>(plan_units(t).cb_bytes);
+uint32_t PerCoreRoutedExpertFfnProgramFactory::cb_bytes(
+    const PerCoreRoutedExpertFfnParams& op, const PerCoreRoutedExpertFfnInputs& t) {
+    return static_cast<uint32_t>(plan_units(op, t).cb_bytes);
 }
 
-uint32_t PerCoreRoutedExpertFfnProgramFactory::unit_tiles(const PerCoreRoutedExpertFfnInputs& t) {
-    return plan_units(t).unit_tiles;
+uint32_t PerCoreRoutedExpertFfnProgramFactory::unit_tiles(
+    const PerCoreRoutedExpertFfnParams& op, const PerCoreRoutedExpertFfnInputs& t) {
+    return plan_units(op, t).unit_tiles;
 }
 
 uint32_t PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(const PerCoreRoutedExpertFfnInputs& t) {
@@ -172,7 +175,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const uint32_t num_teams = num_cores > 1 ? (num_cores - 1) / team_size : 1;
 
     // Row tiles per unit: the most (up to MAX_UNIT_TILES) whose circular buffers fit the pinned L1 budget.
-    const UnitPlan plan = plan_units(t);
+    const UnitPlan plan = plan_units(op, t);
     const uint32_t unit_tiles = plan.unit_tiles;
     const uint64_t l1_budget = plan.budget;
     TT_FATAL(

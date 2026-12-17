@@ -435,6 +435,8 @@ class Magi2Pipeline:
             ttnn.synchronize_device(self.mesh_device)  # nothing in flight reads the buffers the scope frees
             if hasattr(text_rows, "release"):
                 text_rows.release()
+            else:
+                ttnn.deallocate(text_rows)
         model.release_run_buffers()
         release_pool(self.layout.ccl_manager)
         self.timings["preview_denoise_s"] = time.time() - t0
@@ -486,9 +488,9 @@ class Magi2Pipeline:
         # the run's activation buffers (CCL gathers) are freed at its end: made again on the next call
         t_noise = time.time()
         with self.layout.ccl_manager.transient_ping_pong_buffers():
-            seqs = [model.sequence(thw, t.shape[0]) for t in (text, null_text)]
-            if rc.equal_layouts and seqs[0].rows.rows_per_shard != seqs[1].rows.rows_per_shard:
-                seqs[1] = model.sequence(thw, null_text.shape[0], text_slots(text.shape[0]))
+            # equal_layouts: the uncond reserves the cond's text rows where they are more (built once)
+            null_rows = max(text_slots(text.shape[0]), text_slots(null_text.shape[0])) if rc.equal_layouts else None
+            seqs = [model.sequence(thw, text.shape[0]), model.sequence(thw, null_text.shape[0], null_rows)]
             t_seqs = time.time()
             text_rows = [model.prepare_text(s, t, blocks_only=True) for s, t in zip(seqs, (text, null_text))]
             ttnn.synchronize_device(self.mesh_device)  # the setup's device work in its own time, not the first step's
@@ -515,10 +517,10 @@ class Magi2Pipeline:
                 outs = []
                 for s, r in zip(seqs, text_rows):
                     if one_set:
-                        outs.append(model.velocity(s, r, tokens))
+                        outs.append(model.velocity(s, r, tokens, text_blocks=True))
                         continue
                     with ccl.transient_ping_pong_buffers():
-                        outs.append(model.velocity(s, r, tokens))
+                        outs.append(model.velocity(s, r, tokens, text_blocks=True))
                         ttnn.synchronize_device(self.mesh_device)  # nothing in flight reads the buffers freed here
                     release_pool(ccl)
                 vc, vu = (s.download_video(o, z) for s, o in zip(seqs, outs))

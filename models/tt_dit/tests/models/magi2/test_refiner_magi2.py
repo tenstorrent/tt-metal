@@ -458,7 +458,7 @@ def test_embed_text_blocks(mesh_device, latent, n_text):
     axes = tr.rs_axes(layout)
     full = tensor.to_torch(model.embed(seq, model.prepare_text(seq, text), tokens), mesh_axes=axes).float()
     blocks = model.prepare_text(seq, text, blocks_only=True)
-    got = tensor.to_torch(model.embed(seq, blocks, tokens), mesh_axes=axes).float()
+    got = tensor.to_torch(model.embed(seq, blocks, tokens, text_blocks=True), mesh_axes=axes).float()
     logger.info(f"REFINER TEXT BLOCKS embedding: blocks rows {blocks.shape[-2]}, equal {torch.equal(full, got)}, "
                 f"max |diff| {(full - got).abs().max():.3g}")  # fmt: skip
     assert torch.equal(full, got)

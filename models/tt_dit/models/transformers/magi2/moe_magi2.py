@@ -385,9 +385,7 @@ class MultiHeadMoELayer(Module):
             kc = MagiLinear.kcat_blocks(ws[2], mod.num_modality)
             self._sum_w = (ws, ttnn.concat([ws[0], ws[1], kc], dim=0))
             ttnn.deallocate(kc)
-            if getattr(mod, "_kcat", None) is not None:
-                ttnn.deallocate(mod._kcat[1])
-                mod._kcat = None
+            mod.drop_derived("kcat")
         return self._sum_w[1]
 
     def keep_forward_weights(self) -> None:

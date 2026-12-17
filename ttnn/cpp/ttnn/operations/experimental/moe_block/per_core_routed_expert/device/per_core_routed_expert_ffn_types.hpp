@@ -21,9 +21,16 @@ struct PerCoreRoutedExpertFfnParams {
     uint32_t max_rows_per_expert = 0;
     RoutedExpertActivation activation = RoutedExpertActivation::SwiGluOai;
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::HiFi2;
+    // L1 bytes per core the circular buffers may take, the caller's (0: the pinned budget, the L1 above the
+    // allocator's base less L1_RESERVE); at most the pinned budget. It sets the unit size, so the program; checked
+    // against the L1 free at every launch. The allocator's live state never enters the plan.
+    uint32_t l1_budget = 0;
 
-    static constexpr auto attribute_names = std::forward_as_tuple("max_rows_per_expert", "activation", "math_fidelity");
-    auto attribute_values() const { return std::forward_as_tuple(max_rows_per_expert, activation, math_fidelity); }
+    static constexpr auto attribute_names =
+        std::forward_as_tuple("max_rows_per_expert", "activation", "math_fidelity", "l1_budget");
+    auto attribute_values() const {
+        return std::forward_as_tuple(max_rows_per_expert, activation, math_fidelity, l1_budget);
+    }
 };
 
 // x: moe_pack_rows's TILE packing of the rows the experts read (as the transport left them).

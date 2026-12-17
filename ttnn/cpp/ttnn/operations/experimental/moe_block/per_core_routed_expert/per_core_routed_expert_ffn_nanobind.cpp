@@ -59,6 +59,9 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
             dispatched_buffer_tail (ttnn.Tensor, optional): more rows of x after dispatched_buffer's, same layout
                 (e.g. the second part of x, moved by a separate transport): x row r >= R (dispatched_buffer's
                 rows) is row r - R of the tail.
+            l1_budget (int, optional): L1 bytes per core its circular buffers may take (0: the pinned budget, the L1
+                above the allocator's base less a reserve; at most that). It sets the program; a launch where they do
+                not fit below the live L1 buffers fails. A caller keeping L1 tensors across the call passes less.
 
         Returns:
             ttnn.Tensor: ROW_MAJOR bf16 (x_row_index entries, d).
@@ -76,7 +79,8 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
         nb::arg("x_row_index").noconvert(),
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("activation") = RoutedExpertActivation::Silu,
-        nb::arg("dispatched_buffer_tail") = nb::none());
+        nb::arg("dispatched_buffer_tail") = nb::none(),
+        nb::arg("l1_budget") = 0);
 
     ttnn::bind_function<"moe_pack_rows", "ttnn.experimental.moe_block.">(
         mod,

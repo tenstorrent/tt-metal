@@ -652,18 +652,21 @@ class Magi2RefinerTransformer(Module):
         ttnn.deallocate(out)
         return v
 
-    def embed(self, seq: RefinerSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor) -> ttnn.Tensor:
+    def embed(self, seq: RefinerSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor, *,
+              text_blocks: bool = False) -> ttnn.Tensor:  # fmt: skip
         """The PreAdapter: video tokens through the video embedder, plus the text rows (prepare_text's row-split rows,
-        or its blocks_only rows added on the text blocks), rounded to bf16: row-split [1, 1, rows / 32, 4096]."""
+        or with `text_blocks` its blocks_only rows, added on the text blocks), rounded to bf16: row-split
+        [1, 1, rows / 32, 4096]."""
         v = self.pre_adapter.video_embedder(seq.upload_video(video_tokens, self.pre_adapter.channels[0]),
                                             dtype=ttnn.float32)  # fmt: skip
         vm = ttnn.multiply(v, seq.masks[0])
         ttnn.deallocate(v)
-        rq = vm.padded_shape[-2]
-        if text_rows.padded_shape[-2] == rq:  # prepare_text's row-split rows
+        if not text_blocks:  # prepare_text's row-split rows
+            assert text_rows.padded_shape[-2] == vm.padded_shape[-2], (text_rows.shape, vm.shape)
             h = to_bf16(ttnn.add(vm, text_rows))  # x.to(params_dtype) after the adapter
         else:  # the text blocks' rows only (prepare_text blocks_only): added on those rows, the rest + 0 as is
             starts = [b * BLOCK for b in seq.rows.tail_local]
+            assert text_rows.padded_shape[-2] == len(starts) * BLOCK, (text_rows.shape, len(starts))
             parts = [ttnn.slice(vm, [0, 0, a, 0], [1, 1, a + BLOCK, vm.shape[-1]]) for a in starts]
             tv = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
             hb = to_bf16(ttnn.add(tv, text_rows))
@@ -675,11 +678,12 @@ class Magi2RefinerTransformer(Module):
         ttnn.deallocate(vm)
         return h
 
-    def velocity(self, seq: RefinerSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor) -> ttnn.Tensor:
+    def velocity(self, seq: RefinerSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor, *,
+                 text_blocks: bool = False) -> ttnn.Tensor:  # fmt: skip
         """`forward` without the download: the velocity's row-split device rows (`seq.download_video` reads them), so
         the device can run the next forward while the host waits for this one's."""
         lay = self.layout
-        h = self.embed(seq, text_rows, video_tokens)
+        h = self.embed(seq, text_rows, video_tokens, text_blocks=text_blocks)
         rows = lay.rows_full(h)
         h = ttnn.mesh_partition(rows, 3, cluster_axis=lay.tp_axis)
         ttnn.deallocate(rows)

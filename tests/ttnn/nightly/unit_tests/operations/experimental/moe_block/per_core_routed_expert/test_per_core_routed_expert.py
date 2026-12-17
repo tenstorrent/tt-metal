@@ -102,6 +102,7 @@ def run_case(
     block=None,
     x_scale=1.0,
     seed=0,
+    l1_budget=0,
 ):
     """Local expert e is global expert e * global_stride. dense_regions: expert regions packed back to back in
     reverse expert order (offsets from the counts) instead of fixed capacity-sized regions. block: the gate / up block
@@ -149,6 +150,7 @@ def run_case(
             math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
         ),
         activation=activation,
+        l1_budget=l1_budget,
     )
     y = ttnn.to_torch(y_tt).float().reshape(out_rows, d)
 
@@ -237,15 +239,17 @@ def test_per_core_routed_expert_program_cache(mesh_device, device_params):
 @pytest.mark.parametrize("weight_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bf16", "bf8"])
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
 def test_per_core_routed_expert_l1_tensor_alive(mesh_device, device_params, weight_dtype):
-    """The op's circular buffers must fit below an L1 tensor alive across the call."""
+    """With an L1 tensor alive across the call the caller passes a smaller l1_budget (the free L1 below it): the
+    program's circular buffers fit; after the tensor is freed the default (pinned) budget."""
     bars = (PCC_BAR, RMSE_BAR) if weight_dtype == ttnn.bfloat16 else (0.999, 0.05)
     case = dict(experts=96, d=256, hidden=1280, tokens=4096, top_k=6, zipf=1.2, global_stride=2)
     act = ACT.SwiGluOai
     # about 600 KB per L1 bank, at the top of L1
     tiles = 300 * mesh_device.compute_with_storage_grid_size().x * mesh_device.compute_with_storage_grid_size().y
     held = ttnn.empty([1, 1, 32, 32 * tiles], ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, ttnn.L1_MEMORY_CONFIG)
+    budget = ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
     for _ in range(2):
-        pcc, rmse = run_case(mesh_device, activation=act, weight_dtype=weight_dtype, **case)
+        pcc, rmse = run_case(mesh_device, activation=act, weight_dtype=weight_dtype, l1_budget=budget, **case)
         assert pcc >= bars[0] and rmse <= bars[1], (pcc, rmse)
     ttnn.deallocate(held)
     pcc, rmse = run_case(mesh_device, activation=act, weight_dtype=weight_dtype, **case)

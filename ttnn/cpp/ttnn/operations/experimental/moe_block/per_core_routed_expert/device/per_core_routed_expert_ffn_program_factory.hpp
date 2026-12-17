@@ -21,13 +21,12 @@ struct PerCoreRoutedExpertFfnProgramFactory {
     // circular buffers.
     static uint32_t l1_free_bytes(const PerCoreRoutedExpertFfnInputs& tensor_args);
 
-    // The unit (row tiles per weight pass): the largest whose circular buffers fit the L1 above the allocator's base
-    // less L1_RESERVE for other ops' long-lived L1 buffers, or the L1 free now if less (a caller keeping more in L1).
-    // It sets the program, so it is in the program hash (the free L1 itself is not).
-    static uint32_t unit_tiles(const PerCoreRoutedExpertFfnInputs& tensor_args);
+    // The unit (row tiles per weight pass): the largest whose circular buffers fit the budget (op.l1_budget, at most
+    // the L1 above the allocator's base less L1_RESERVE). It sets the program, so it is in the program hash.
+    static uint32_t unit_tiles(const PerCoreRoutedExpertFfnParams& op, const PerCoreRoutedExpertFfnInputs& tensor_args);
 
     // L1 bytes of the program's circular buffers (at unit_tiles).
-    static uint32_t cb_bytes(const PerCoreRoutedExpertFfnInputs& tensor_args);
+    static uint32_t cb_bytes(const PerCoreRoutedExpertFfnParams& op, const PerCoreRoutedExpertFfnInputs& tensor_args);
 };
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert

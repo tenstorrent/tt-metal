@@ -90,9 +90,10 @@ def test_preview_step_time(mesh_device, low_precision):
     texts = _text_features(gen)
     tv = torch.randn(t_len * h * w, cfg.z_dim, generator=gen)
     ta = torch.randn(n_audio, cfg.audio_channels, generator=gen)
-    seqs = model.cfg_sequences((t_len, h, w), n_audio, list(TEXT_TOKENS))
-    pair = PreviewSequencePair(*seqs)
-    pair_rows = model.pair_text_rows([model.prepare_text(s, x) for s, x in zip(seqs, texts)])
+    # the pipeline's layout: equal layouts, the row-split embedding's text rows
+    seqs = model.cfg_sequences((t_len, h, w), n_audio, list(TEXT_TOKENS), equal_layouts=True)
+    pair = PreviewSequencePair(*seqs, release_parts=True)
+    pair_rows = model.prepare_run_text(pair, texts)
     logger.info(f"full size {cfg.seconds} s: latent {(t_len, h, w)}, audio {n_audio}, tokens {[s.n for s in seqs]}")
 
     def step():
@@ -432,7 +433,7 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
 @MESH_PRODUCTION
 @pytest.mark.timeout(5400)
 @pytest.mark.parametrize("n_images", [0, 2], ids=["t2v", "ref2vid"])
-def test_moe_chunks_latent(mesh_device, n_images, monkeypatch):
+def test_split_embed_latent(mesh_device, n_images, monkeypatch):
     """The preview's latents (100 steps, full size, lossless) with the row-split embedding and PostAdapter vs on all
     rows, same prompt, images and seed: logged (values bit-identical, max |diff|, PCC; s/step) and close. Differences:
     the embedders' fp32 sums (x @ W, then + bias as an fp32 add, vs ttnn.linear's fused bias)."""
@@ -452,7 +453,7 @@ def test_moe_chunks_latent(mesh_device, n_images, monkeypatch):
     for i, name in enumerate(("video", "audio")):
         a, b = out[1][i].float().flatten(), out[0][i].float().flatten()
         pcc = torch.corrcoef(torch.stack([a, b]))[0, 1].item()
-        logger.info(f"MOE CHUNKS LATENT {n_images} images {name}: bit-identical {(a == b).float().mean().item():.6f}, "
+        logger.info(f"SPLIT LATENT {n_images} images {name}: bit-identical {(a == b).float().mean().item():.6f}, "
                     f"max |diff| {(a - b).abs().max():.4g} (|x| max {b.abs().max():.3g}), PCC {pcc:.6f}; s/step "
                     f"split {out[1][2]:.3f}, all rows {out[0][2]:.3f}")  # fmt: skip
         assert pcc > 0.99, (name, pcc)
@@ -486,9 +487,21 @@ def test_split_embed_drift(mesh_device, monkeypatch):
         a, b = a.double().flatten(), b.double().flatten()
         return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
 
+    encode = pipe.encode_prompts
+    texts_seen = []
+
+    def recorded_encode(prompts, **kw):
+        out = encode(prompts, **kw)
+        texts_seen.append([t.clone() for t in out])
+        return out
+
+    monkeypatch.setattr(pipe, "encode_prompts", recorded_encode)
     marks = (0, 4, 19, 99)
     runs = {}
-    for name, split, text_fn in (("A", False, run_text), ("B", True, run_text), ("C", False, whole_input_text)):
+    # both orders (the first call is the cold one), whole vs whole across calls, and the noise floor
+    variants = (("B", True, run_text), ("A", False, run_text), ("C", False, whole_input_text),
+                ("A2", False, run_text), ("B2", True, run_text))  # fmt: skip
+    for name, split, text_fn in variants:
         model.split_embed = split
         monkeypatch.setattr(model, "prepare_run_text", text_fn)
         rec = {}
@@ -508,12 +521,15 @@ def test_split_embed_drift(mesh_device, monkeypatch):
     pipe.step_callback = None
     model.split_embed = True
     monkeypatch.setattr(model, "prepare_run_text", run_text)
-    for name in ("B", "C"):
-        r, a = runs[name], runs["A"]
+    # the prompt features the calls took: the same tensors (the text encoder runs once per call)
+    for seen in texts_seen[1:]:
+        assert all(torch.equal(a, b) for a, b in zip(texts_seen[0], seen[: len(texts_seen[0])])), "text features"
+    for name, ref in (("B", "A"), ("B2", "A2"), ("A2", "A"), ("C", "A")):
+        r, a = runs[name], runs[ref]
         line = {"v1": [round(pcc(r["v1"], a["v1"]), 7), float((r["v1"] - a["v1"]).abs().max())]}
         for i in marks:
             line[f"latent{i + 1}"] = [round(pcc(r[i], a[i]), 7), float((r[i] - a[i]).abs().max())]
-        logger.info(f"SPLIT DRIFT {name} vs A (PCC, max |diff|): {json.dumps(line)}")
+        logger.info(f"SPLIT DRIFT {name} vs {ref} (PCC, max |diff|): {json.dumps(line)}")
 
 
 @MESH_PRODUCTION
@@ -556,8 +572,6 @@ def test_moe_chunk_speed(mesh_device, monkeypatch):
                     del pair, rows, seqs
                     ttnn.synchronize_device(mesh_device)
                 results[key] = {"rows": padded, "steady_s": round(min(times[1:]), 4), "dram": probe.summary()}
-            except Exception as e:  # noqa: BLE001  (out of memory: the row says so)
-                results[key] = {"failed": str(e).splitlines()[0][:200]}
             finally:
                 model.release_run_buffers()
                 release_pool(pipe.layout.ccl_manager)
@@ -620,9 +634,9 @@ def test_preview_step_layouts(mesh_device):
         special = torch.randn(len(ref_hw), 5120, generator=gen).bfloat16() if ref_hw else None
         with pipe.layout.ccl_manager.transient_ping_pong_buffers():
             seqs = model.cfg_sequences((t_len, h, w), n_audio, (n_text, 429), ref_hw, text_rows=(text_rows, None),
-                                       ref_rows=ref_rows)  # fmt: skip
-            pair = PreviewSequencePair(*seqs)
-            rows = model.pair_text_rows([model.prepare_text(s, x, special) for s, x in zip(seqs, texts)])
+                                       ref_rows=ref_rows, equal_layouts=True)  # fmt: skip
+            pair = PreviewSequencePair(*seqs, release_parts=True)
+            rows = model.prepare_run_text(pair, texts, special)
             times = []
             for _ in range(4):
                 t0 = time.time()
