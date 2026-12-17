@@ -156,13 +156,13 @@ inline bool termination_requested() { return detail::termination_signal != 0; }
     }
 }
 
-// Backstop for a failure that nothing catches: without this, terminate calls abort and teardown dies
-// with it.
+// Backstop for a failure that nothing catches. After a termination signal it parks, so teardown can
+// finish: without this, terminate calls abort and teardown dies with it. Otherwise it aborts, and if
+// an exception is active it first prints its what(), or that the exception is not a std::exception.
 inline void handle_terminate_during_shutdown() {
     if (termination_requested()) {
         park_until_process_exits();
     }
-    // LOCAL (Quasar emulator run): say what is terminating us, as the default handler would have.
     if (std::exception_ptr current = std::current_exception()) {
         try {
             std::rethrow_exception(current);
