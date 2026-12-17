@@ -13,6 +13,7 @@
 #include "tt_stl/small_vector.hpp"
 #include "scatter/scatter_enums.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
 #include "ttnn/operations/reduction/reduction_common/reduction_common.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
@@ -318,16 +319,29 @@ Tensor scatter(
 
     const auto reduction = get_scatter_reduction_type_from_string(opt_reduction_string);
 
+    // The writer writes a whole row per page, which only holds for interleaved or height-sharded outputs.
+    // For a width/block-sharded output (a page is one sub-row) compute interleaved, then reshard the result.
+    const bool rm_sharded_detour =
+        final_memory_config.is_sharded() &&
+        final_memory_config.memory_layout() != tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED;
+    const MemoryConfig prim_memory_config =
+        rm_sharded_detour
+            ? MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED, final_memory_config.buffer_type())
+            : final_memory_config;
+
     Tensor output = ttnn::prim::scatter(
         transformed_input_tensor,
         normalized_dim,
         transformed_index_tensor,
         transformed_source_tensor,
-        final_memory_config,
+        prim_memory_config,
         reduction,
         sub_core_grid);
     output = post_scatter_transform_tensor(
         output, normalized_dim, input_tensor_is_dim_last_idx, original_input_tensor_lshape, original_layout);
+    if (rm_sharded_detour) {
+        output = ttnn::to_memory_config(output, final_memory_config, std::nullopt);
+    }
     return output;
 }
 
