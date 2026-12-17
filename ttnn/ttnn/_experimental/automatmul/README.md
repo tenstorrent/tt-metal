@@ -328,9 +328,10 @@ z = amm.matmul_reduce_scatter(x, w_rs, cluster_axis=0)
   reduce-scatter; bf16 / bf8_b / bf4_b / fp32, DRAM interleaved or DRAM width-sharded. No torch-side preparation. The
   torch-prepared weights (`prepare_ag_weight` / `prepare_rs_weight`) still work with `all_gather_matmul` /
   `matmul_reduce_scatter`.
-* **x**: [..., S, K'] per die (leading dims fold into M), S a multiple of 32, bf16 / bf8_b / bf4_b (gathered as they
-  are: a bf8 x halves the gathered bytes) or fp32 (gathered by ttnn.all_gather); any placement (DRAM interleaved is
-  read in place, others are copied there first).
+* **x**: [..., S, K'] per die (leading dims fold into M), S a multiple of 32, bf16 / bf8_b / bf4_b / fp32, gathered as
+  they are by automatmul's gather (bf16 2 tiles per fabric packet, bf8_b / bf4_b 4, fp32 1: a bf8 x halves the
+  gathered bytes and the packets; DESIGN 2.51); any placement (DRAM interleaved is read in place, others are copied
+  there first). Under a 2D fabric config x is gathered by ttnn.all_gather.
 * **Options**: `dtype` (default x's, as tt-metal), `memory_config` (DRAM / L1 interleaved native, sharded converted),
   `bias` / `bias_tensor` (per die [..., 1, N']; the reduce-scatter adds each die's to its partial, as tt-metal), a
   persistent output (written in place), the gather buffer (`persistent_output_buffer`), `fused_activation`,
