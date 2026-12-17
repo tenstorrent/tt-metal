@@ -332,8 +332,16 @@ State at 06:10 PST: kit written, nothing sent to the device yet.
   over the plain twin; start noise the same across arms or not; the proxy's first + last with a voice = unsupported).
 - Correction to the paths above: there is no `$Q/jit_his` folder; the kernel cache is in the default place and persists.
 
-Next step: no-device check of both trees for `references=`; `cp -al` t2003's ref2va leaf into `$Q/dit_ours/minimax-h3/`
-if the key matches; `ttp detach chain2064 --idle-ok "waits on the blx04 broker" -- bash tt-project/t2058/chain2064.sh`;
-then hand off waiting on `$Q/chain2064.done`. The wake reads `rows2064.py --table`, checks the sparse log lines of the
-`ovc` reference rows, makes the pair folders (the chain does) and writes the answer. Obligation o1130: progress with the
-commit, receipt only when the rows exist and are checked.
+06:05 PST: no-device check passed on both trees (check2064.py: the proxy's MiniMaxH3Reference has fields image, video,
+fps, audio, sample_rate and refuses `anchor`; ours has `anchor`; both Flash calls pass `references` on to the base
+pipeline; ref2va weights on disk; voice.wav reads as 2 x 204000 at 32 kHz). Our ref2va leaf is a copy of task 2003's
+(`$Q/dit_ours/minimax-h3/transformer_ref_resident_adaln_flash_ref2va_bf16_223c9f59da32`, 37 GiB). Chain launched
+detached at 06:05 PST (run 8395, `ttp detach chain2064`; first broker job 410 = ovc vr try 1).
+
+Next step (the wake): `tail $Q/chain2064-steps.log`; when `$Q/chain2064.done` exists run
+`python_env/bin/python tt-project/t2058/rows2064.py --table` (and `--json`), check the sparse log lines and forward
+seconds of the `ovc` reference rows (did H3_SOL_ATTN=1 run sparse on a reference job?), the start-noise line, the pair
+folders under /home/smarton/fasth3/private/t2058/pairs/vo-n243-*, then write the answer with the gap to 8.0 s (3.7 s
+standing) and the ab-check line. A step that failed: read its `$Q/out/<arm>/run-<phase>-*.log` (last 20 lines, first
+error line) before naming a cause; relaunch the chain with T2064_STEPS for what is left (remove `failed-<phase>` first).
+Obligation o1130: progress per job is reported by the chain; receipt only when the rows exist and are checked.
