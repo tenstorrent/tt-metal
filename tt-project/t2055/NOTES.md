@@ -35,3 +35,22 @@ Pass lines: tt-project/t2055/PASS-LINES.md (committed before any clip; commit ti
   /home/smarton/fasth3/data/t2055/tree-0f426385c2fe); make /home/smarton/fasth3/data/t2055/{job,cwd,tmp,out} and the
   tree snapshot (git archive 0f426385c2fe conftest.py models pytest.ini tests tt_py_test_utils_common; COMMIT);
   `python drive2055.py plan j1`; `bash run2055.sh 570 j1-1 check`; ledger entry; scale note; chain detached.
+
+## State 22:27 PST 12-16 (run 8317, after the 4th compaction)
+
+Done:
+- Kit edited: drive2055.py (recipe e32 = Euler 3 + 2; job j1 = srv, fast31a, fast32a, fast32r on seeds 42-44, 17 clips,
+  about 388 s of 570 s; job j2 = web83x10, fast31x10, fast32x10, 10 requests each, about 498 s; no REFINE_SOUND_ON row
+  added, device-step key left unset; fast32r alone gets the refine pass's sound in-process and REFINE_COLOR=const),
+  b10_2055.py (task 2021's batch runner on drive2055), run2055.sh (tree default = the serve line's snapshot, j2 picks
+  b10_2055.py), chain2055.sh (the spec's blx04 reason).
+- Data folder /home/smarton/fasth3/data/t2055 {job,cwd,tmp,out,tree-0f426385c2fe}; ledger entry 11354 (undo rm -rf).
+- Collect-only checks pass: `run2055.sh 570 j1-1 check`, `run2055.sh 570 j2-1 check`.
+Next:
+1. `ttp note "scale: ..."`, then
+   `ttp detach t2055-c1 --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t2055/job/chain2055.sh c1 j1:2:0045 j2:3:0045`
+   done marker /home/smarton/fasth3/data/t2055/c1.done; rows in /home/smarton/fasth3/data/t2055/out/*/rows.jsonl.
+2. After j1: `ttp note "FIRST: ..."` (single-clip seconds and stage split), box-hours, reads (judge2055.py, pic2055.py,
+   flk, background tool, fasth3-score --device --list, pairs under /home/smarton/fasth3/private/fast-recipes-table/,
+   words by t2047/read2047.py), `ttp note "ROWS ..."` per recipe.
+3. After j2: batch rows (t2021/read2021.py), TABLE.md, obligation o1126 receipt, result.json.

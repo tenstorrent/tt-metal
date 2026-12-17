@@ -66,3 +66,12 @@ Written before any clip. Per seed, the arm is compared with 8 + 3 on the same se
 - Also named when seen, each with its seed and frame: flicker of the whole frame, a brightness or colour step in frames
   1-8, the last frame not meeting the last picture, lip motion that does not follow the spoken line.
 A look finding on any seed is a miss for that recipe and is written with seed, frame number and the crop file that shows it.
+
+## Arm names in the job (added 22:26 PST 12-16, before any clip; no line changed)
+
+- The job's cells `fast31a` and `fast32a` are the arms `fast31` and `fast32` of this file (the driver does not
+  export an arm whose name ends in 2). `srv` is 8 + 3 as served, the reference.
+- One more arm, `fast32r`, is judged under the same lines: 3 + 2 run the way 3 + 1 is served (the colour step
+  `MINIMAX_H3_REFINE_COLOR=const` and the refine pass's sound). On the serve-line tree 3 + 2 Euler is in neither
+  table of policy.py, so `fast32a` returns the first pass's sound and has no colour step; no request key gives it
+  the refine pass's sound. `fast32r` is not servable from request keys alone: it would need a row on ltx-rt.

@@ -1,20 +1,18 @@
 # Task 2055 box driver: ErosMax fast (v1t), 1344x768, serving's 2048-row ladder, the long prompt. One process runs
 # the cells of the job T2055_JOB names (JOBS below) whose part is T2055_PART, in order; a cell whose done-<cell> file
 # is in the output root is skipped, so a job that was cut is sent again under the same job name.
-# Task 2055's arms, all on the web default first + last 10 s clip (8 small + 3 full LCM, device LCM step on), each a
-# single block with the attention schedule sent per request as serving would send it:
-#   srv      as served: H3_SOL_ATTN=0 (dense ring), first pass 896x512 (MINIMAX_H3_LOWRES_SCALE=2/3)
-#   small03  srv with MINIMAX_H3_LOWRES_SIZE=736x416: the 10Eros-Max card's 0.3 MP first pass (latent 46x26, 1.83x
-#            through the learned upscaler to 84x48). The key is the branch's (8147c9bed5a3).
-#   ssmall   served sizes, Sol (the preset's tau 1.13, every block, sinks) on small forwards 3-8, small 1-2 and the 3
-#            full forwards dense: H3_SOL_ATTN=1 H3_SOL_DENSE_STEPS=2 and _sol_on_stages (T2055_SOL=small). The card's
-#            node runs sparse from 0.2 of the schedule (sigma under 0.9796 at shift 12): our small forwards 3-8.
-#   scard    the card's whole wiring: ssmall and the 3 full forwards sparse too (T2055_SOL=small,full). Not a landing
-#            arm: the full-forward half was task 1998's arm sol3, which missed the flicker line.
-# At the tip no key runs a forward of a two-pass request sparse: _denoise_lowres and _denoise_refine call
-# _denoise(first_stage=True) and a first stage runs every forward dense. _sol_on_stages patches this process only,
-# not the tree. A change of attention schedule releases the denoise traces, so each block's untimed clip carries the
-# recompile. to_qkv stays hifi2 as served (part h, the one process of each job).
+# Copied from task 2040's driver (drive2040.py), which stays the driver: only the recipe e32, the job and the sound
+# hook changed. Task 2055's arms, all on the first + last 10 s clip of task 2040's job (same pictures, prompt and
+# noise per seed), each a single block with request keys only, on the serve-line tree as it runs them by default:
+#   srv      the web default as served: 8 small + 3 full, LCM (the tree's table turns the device LCM step on; the
+#            refine pass gives the sound)
+#   fast31a  the Fast checkbox as served: 3 small + 1 full, Euler (the refine pass gives the sound; colour const on)
+#   fast32a  the fast recipe with 2 full forwards and nothing else changed: the tree lists (3, 3, 2, euler) in no
+#            table, so the first pass gives the sound and no colour step runs
+#   fast32r  fast32a as 3 + 1 is served: MINIMAX_H3_REFINE_COLOR=const and the refine pass's sound (the sound needs a
+#            REFINE_SOUND_ON row on ltx-rt; here the process answers yes for this cell's clips only). Not servable
+#            from request keys alone.
+# The older arms' helpers below (Sol stages, small first pass) stay unused. to_qkv stays hifi2 as served (part h).
 # A cell is one request serving sends: length, recipe (RECIPES: small forwards + learned upscale + full forwards),
 # pictures (req: fl first + last, st start only, tx none) and the request env serving sends for it (request_env).
 #   pair cell:   MINIMAX_H3_LCM_DEVICE_STEP=1 (side `on`) against the switch unset (side `off`), both in this process
@@ -79,6 +77,8 @@ DENSE = {"H3_SOL_DENSE_JOB": "1"}  # serving: a text job of 8 forwards longer th
 # it, and a steady 10 s clip's rough seconds
 RECIPES = {
     "e31": {"sampler": "euler", "stages": [3, 1], "steps": 4, "clip_s": 6.5},
+    # task 2055: the fast recipe with 2 full forwards and nothing else changed (steps = small + 1, as e31)
+    "e32": {"sampler": "euler", "stages": [3, 2], "steps": 4, "clip_s": 8.5},
     "l83": {"sampler": "lcm", "stages": [8, 3], "steps": 9, "clip_s": 14.0},
     "l43": {"sampler": "lcm", "stages": [4, 3], "steps": 5, "clip_s": 11.5},
     # update 09:04 PST 12-16 (web default forwards): fewer forwards beside 8 + 3, steps = small + 1 as for l83 and l43
@@ -190,12 +190,33 @@ def _web(name, extra, recipe="l83", **kw):
     return _cell(name, 10, recipe, "fl", "1", pair=False, on=True, extra=extra, **kw)
 
 
-JOBS = {  # each job: as served, then its arms, from the same noise per seed in one process
-    "j1": [_web("srv", DENSE), _web("small03", SMALL03), _web("ssmall", SSMALL)],
-    "j2": [_web("srv", DENSE), _web("scard", SCARD)],
-    # j3: the count of forwards, no size and no Sol switch: as served 8 + 3, then 7 + 3, 6 + 3 and 8 + 2
-    "j3": [_web("srv", DENSE), _web("w73a", DENSE, "l73"), _web("w63a", DENSE, "l63"), _web("w82a", DENSE, "l82")],
+SOUND_ROW, COLOR = "T2055_SOUND_ROW", K + "REFINE_COLOR"
+
+
+def _fast(name, recipe, extra=DENSE):
+    """Task 2055: request keys only (serving's worker env and the recipe's keys); MINIMAX_H3_LCM_DEVICE_STEP stays
+    unset, so the tree's own tables pick the sampler step, the pass that gives the sound and the colour step."""
+    return _cell(name, 10, recipe, "fl", "1", pair=False, on=False, extra=extra)
+
+
+# fast32r: 3 + 2 as 3 + 1 is served (the refine pass's sound and the colour const). The tree lists neither for
+# (3, 3, 2, euler): the colour is a request key, the sound needs a REFINE_SOUND_ON row on ltx-rt (this process only).
+ROW32 = {**DENSE, COLOR: "const", SOUND_ROW: "1"}
+# a cell name never ends in 2 (order(): such an arm is not exported): fast31a and fast32a are PASS-LINES.md's fast31, fast32
+JOBS = {  # one job: 8 + 3 as served, then the fast recipes, from the same noise per seed in one process
+    "j1": [_fast("srv", "l83"), _fast("fast31a", "e31"), _fast("fast32a", "e32"), _fast("fast32r", "e32", ROW32)],
 }
+
+
+def _b10(name, recipe):
+    """10 requests of one recipe at once (b10_2055.py runs these cells; its host thread exports and times the file)."""
+    cell = _cell(name, 10, recipe, "fl", "1", pair=False, on=False, export=False, extra=DENSE)
+    cell.update(seeds=tuple(range(42, 52)), batch=10)
+    return cell
+
+
+# j2: the three recipes, 10 at once each, back to back in one process; a cut job is sent again for the cells left
+JOBS["j2"] = [_b10("web83x10", "l83"), _b10("fast31x10", "e31"), _b10("fast32x10", "e32")]
 
 
 def request_env(cell):
@@ -222,7 +243,7 @@ SOL_KEYS = (
     "H3_SOL_COUNT_LOWRES",
 )
 REQUEST_KEYS = (
-    tuple(request_env(JOBS["j1"][0])) + (DEVICE_STEP, SIZE, SOL_STAGES) + SOL_KEYS
+    tuple(request_env(JOBS["j1"][0])) + (DEVICE_STEP, SIZE, SOL_STAGES, SOUND_ROW, COLOR) + SOL_KEYS
 )  # every key a request sets: unset before each clip
 
 
@@ -482,27 +503,19 @@ SOUND_SEEN = []  # [recipe, listed] of each refine_sound_listed call of the clip
 
 
 def _refine_sound_rows(pipeline, cells):
-    """Job j3: every arm returns its refine pass's sound, as 8 + 3 does. policy.REFINE_SOUND_ON lists (8, 8, 3, lcm)
-    of these recipes only, so another count of forwards would return its first pass's sound with request keys alone.
-    This adds each cell's row for the loaded transformer file in this process (a pass needs the row on ltx-rt) and
-    records what the pipeline's own call answered for each clip."""
+    """Task 2055: every arm runs as the tree runs it by default, so no row is added to policy.REFINE_SOUND_ON: this
+    records what the pipeline's own call answered for each clip (its row's sound_listed). Only a cell that sends
+    T2055_SOUND_ROW=1 (fast32r) is answered yes for its own clips, as a row on ltx-rt would."""
     from models.tt_dit.pipelines.minimax_h3 import policy
 
     weights = pipeline._tile_overlap_weights()
     rows = list(policy.REFINE_SOUND_ON.get(weights, ()))
-    assert (8, 8, 3, "lcm") in rows, (weights, rows)
-    added = []
-    for c in cells:
-        r = RECIPES[c["recipe"]]
-        row = (r["stages"][0], r["steps"] - 1, r["stages"][1], r["sampler"])
-        if row not in rows:
-            rows.append(row)
-            added.append(list(row))
-    policy.REFINE_SOUND_ON = {**policy.REFINE_SOUND_ON, weights: tuple(rows)}
+    assert (8, 8, 3, "lcm") in rows and (3, 3, 1, "euler") in rows and (3, 3, 2, "euler") not in rows, (weights, rows)
+    added = [[3, 3, 2, "euler"]] if any(c["extra"].get(SOUND_ROW) == "1" for c in cells) else []
     inner = pme.refine_sound_listed
 
     def listed(env, w, recipe):
-        got = inner(env, w, recipe)
+        got = inner(env, w, recipe) or os.environ.get(SOUND_ROW) == "1"
         SOUND_SEEN.append([list(recipe), bool(got)])
         return got
 

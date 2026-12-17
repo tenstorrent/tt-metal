@@ -1,7 +1,7 @@
 #!/bin/bash
 # Task 2055, body of one blx04 broker job: bash run2055.sh <budget s> <job>-<try> [check]
-# ErosMax fast (v1t), the web default first + last 10 s clip (8 small + 3 full LCM, device LCM step on), 1344x768, on
-# the tree of $W/COMMIT (ltx-rt 02551066d492, build 91b739f8f40b). The env block below is serving's worker env (dense
+# ErosMax fast (v1t), the first + last 10 s clip, 1344x768: the web default 8 + 3 LCM and the fast recipes 3 + 1 and
+# 3 + 2 Euler, on the tree of $W/COMMIT (the serve line's 0f426385c2fe, build 91b739f8f40b). The env block below is serving's worker env (dense
 # attention, to_qkv hifi2, SDPA and FF-up lofi, balanced pins, tile overlap 32); drive2055.py's cells send the rest per
 # request. A job runs one process per part of its cells (drive2055.py JOBS): part h with to_qkv hifi2 as served,
 # part l with MINIMAX_H3_QKV_MM_FIDELITY=lofi (the fidelity is read when the model is built). Rows go to
@@ -13,14 +13,14 @@
 set -uo pipefail
 START=$(date +%s); BUDGET=${1:?budget s}; L=${2:?label <job>-<try>}; CHECK=${3:--}
 Q=/home/smarton/fasth3/data/t2055; T=/home/smarton/fasth3/data/t1942; B=/home/smarton/fasth3/data/builds/91b739f8f40b
-DRV=$Q/job/drive2055.py; W=${T2055_TREE:-/home/smarton/fasth3/data/t1971/tree-02551066d492}
+DRV=$Q/job/drive2055.py; W=${T2055_TREE:-/home/smarton/fasth3/data/t2055/tree-0f426385c2fe}
 IN=/home/smarton/fasth3/data/t1912/in; V=/home/sulphur/models/v1
 LEAF=$T/dit_cache/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "T2055: budget $BUDGET is outside 150..570"; exit 2; }
 J=${L%-*}
 case "$J" in j[1-9]|j1[0-6]) ;; *) echo "T2055: label $L is not <j1..j16>-<try>"; exit 2 ;; esac
 [ "$J" != "$L" ] || { echo "T2055: label $L is not <j1..j16>-<try>"; exit 2; }
-for f in $DRV $Q/job/fasth3_ab.py $W/COMMIT $W/pytest.ini $B/build_Release/lib $IN/home.png $IN/prompt.txt $V/v1t.safetensors \
+for f in $DRV $Q/job/b10_2055.py $Q/job/fasth3_ab.py $W/COMMIT $W/pytest.ini $B/build_Release/lib $IN/home.png $IN/prompt.txt $V/v1t.safetensors \
     $V/upscaler.safetensors $LEAF/proj_in.weight.tensorbin $T/dit_cache/minimax-h3/text_encoder $T/job/unset.inc; do
   [ -e $f ] || { echo "T2055: missing $f"; exit 3; }
 done
@@ -37,7 +37,9 @@ export TT_DIT_HOST_WEIGHT_CACHE=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=60 MINIMAX_
 export MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi MINIMAX_H3_SDPA_MM_FIDELITY=lofi H3_VAE_TILE_OVERLAP=32
 JOB=${TT_DEVICE_MCP_JOB_TAG:-nojob}; JOB=${JOB%%-*}; DL=$((START + BUDGET - 30))
 export PYTHONPATH=$W:$B/ttnn:$B/tools:$B T2055_IN=$IN T2055_ROOT=$O T2055_DEADLINE=$DL T2055_JOB=$J T2055_LABEL=$L T2055_EXPORT=${T2055_EXPORT:-1}
-PYT="python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $DRV -k test_t2055"
+# job j2 (10 requests at once a recipe) runs through the batch runner, which imports the driver beside it
+TEST=$DRV; KT=test_t2055; [ "$J" != j2 ] || { TEST=$Q/job/b10_2055.py; KT=test_b10; }
+PYT="python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $TEST -k $KT"
 if [ "$CHECK" = check ]; then cd $Q/cwd && T2055_ROOT=$O/check exec $PYT --collect-only -q; fi
 [ -e $O/done ] && { echo "T2055 $L: done already"; exit 0; }
 STOP=0
