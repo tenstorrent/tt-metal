@@ -8,6 +8,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/tile_constants.h"
+#include "tt-train/sources/ttml/metal/common/dataflow_utils.hpp"
 #include "tt-train/sources/ttml/metal/ops/relay_sdpa_bw/device/relay_schedule.hpp"
 
 namespace relay_dataflow {
@@ -24,16 +25,27 @@ constexpr uint32_t kStatsReadyCb = ttml::metal::ops::relay_sdpa_bw::cb::kStatsRe
 // Per row tile of a packet: halves 0..31 score_seed hi, 32..63 -D hi, 64..95 score_seed lo, 96..127 -D lo (all bf16).
 constexpr uint32_t kStatBlockBytes = ttml::metal::ops::relay_sdpa_bw::kStatBlockBytes;
 
+// Sequence tiles of 1-based block i before the sequence end; the rest of the block reads as zero.
+constexpr uint32_t live_block_tiles(uint32_t i, uint32_t block_tiles, uint32_t seq_tiles) {
+    const uint32_t first = (i - 1U) * block_tiles;
+    if (first >= seq_tiles) {
+        return 0U;
+    }
+    return seq_tiles - first < block_tiles ? seq_tiles - first : block_tiles;
+}
+
 template <typename Accessor>
-void read_pages(const Accessor& tensor, uint32_t first, uint32_t l1, uint32_t count, uint32_t tile_bytes) {
-    for (uint32_t k = 0U; k < count; ++k) {
+void read_pages_zero_padded(
+    const Accessor& tensor, uint32_t first, uint32_t l1, uint32_t live, uint32_t total, uint32_t tile_bytes) {
+    for (uint32_t k = 0; k < live; ++k) {
         noc_async_read_page(first + k, tensor, l1 + k * tile_bytes);
     }
+    fill_tile_zeros(l1 + live * tile_bytes, (total - live) * tile_bytes);
 }
 
 template <typename Accessor>
 void write_pages(const Accessor& tensor, uint32_t first, uint32_t l1, uint32_t count, uint32_t tile_bytes) {
-    for (uint32_t k = 0U; k < count; ++k) {
+    for (uint32_t k = 0; k < count; ++k) {
         noc_async_write_page(first + k, tensor, l1 + k * tile_bytes);
     }
 }

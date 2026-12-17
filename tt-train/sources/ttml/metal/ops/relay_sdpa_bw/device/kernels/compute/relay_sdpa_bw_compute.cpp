@@ -45,6 +45,10 @@ using ttml::metal::ops::relay_sdpa_bw::kHeadCarryIn;
 using ttml::metal::ops::relay_sdpa_bw::kHeadCarryOut;
 using ttml::metal::ops::relay_sdpa_bw::kHeadSeeded;
 using ttml::metal::ops::relay_sdpa_bw::kNoCore;
+using ttml::metal::ops::relay_sdpa_bw::LinearPipelineSchedule;
+using ttml::metal::ops::relay_sdpa_bw::RelayHeadPlan;
+using ttml::metal::ops::relay_sdpa_bw::RelayPass;
+using ttml::metal::ops::relay_sdpa_bw::RelayPassKind;
 using ttml::metal::ops::relay_sdpa_bw::RelaySchedule;
 using ttml::metal::ops::relay_sdpa_bw::RelayScheduleMode;
 
@@ -55,8 +59,12 @@ constexpr uint32_t block_size = get_compile_time_arg_val(3);
 constexpr uint32_t scaler_bits = get_compile_time_arg_val(4);
 constexpr uint32_t inv_scaler_bits = get_compile_time_arg_val(5);
 constexpr auto kMode = static_cast<RelayScheduleMode>(get_compile_time_arg_val(6));
+constexpr uint32_t kSeqTiles = get_compile_time_arg_val(7);
+constexpr uint32_t kTotalBlocks = (kSeqTiles + Bt - 1U) / Bt;
+constexpr RelayHeadPlan kHeadPlan(kCores, kTotalBlocks, kMode);
+constexpr bool kMultiPass = kHeadPlan.multi_pass();
 
-static_assert(Bt == 1U || Bt == 2U || Bt == 4U, "Bt must be 1, 2 or 4");
+static_assert(Bt >= 1U, "Bt must be at least 1");
 
 constexpr bool kRowMop = true;
 
@@ -66,7 +74,7 @@ constexpr uint32_t kScoreTiles = Bt * Bt;
 // One score group is a query tile against kGroup key tiles: P'^T in DST 0..kGroup-1, dS'^T in kGroup..2kGroup-1,
 // at most four fp32 registers, i.e. half of DST in half-sync mode.
 constexpr uint32_t kGroup = Bt > 2U ? 2U : Bt;
-constexpr uint32_t kGroups = Bt / kGroup;
+constexpr uint32_t kGroups = (Bt + kGroup - 1U) / kGroup;
 constexpr uint32_t score_reg(const uint32_t i) {
     return i;
 }
@@ -323,15 +331,14 @@ void score_group(const uint32_t a, const uint32_t b0, const uint32_t n_live, con
     tile_regs_release();
 }
 
-// On a diagonal pair the score tiles with b > a are wholly masked: never computed, packed or read.
+// On a diagonal pair the score tiles with b > a are wholly masked: never computed, packed or read. An odd Bt leaves
+// a last group of one key tile.
 uint32_t live_tiles(const uint32_t a, const uint32_t b0, const bool skip_masked) {
-    if (!skip_masked) {
-        return kGroup;
-    }
-    if (b0 > a) {
+    const uint32_t end = skip_masked ? a + 1U : Bt;
+    if (b0 >= end) {
         return 0U;
     }
-    return a + 1U - b0 < kGroup ? a + 1U - b0 : kGroup;
+    return end - b0 < kGroup ? end - b0 : kGroup;
 }
 
 void compute_scores(const bool diagonal, const bool skip_masked) {
@@ -485,17 +492,136 @@ void release_packet() {
     cb_push_back(cb_slot_release, onetile);
 }
 
+void align_slot_parity() {
+    cb_wait_front(cb_query, kRowTiles);
+    cb_pop_front(cb_query, kRowTiles);
+    cb_wait_front(cb_grad_output, kRowTiles);
+    cb_pop_front(cb_grad_output, kRowTiles);
+    cb_wait_front(cb_grad_query_seed, kRowTiles);
+    cb_pop_front(cb_grad_query_seed, kRowTiles);
+    cb_reserve_back(cb_grad_query_out, kRowTiles);
+    cb_push_back(cb_grad_query_out, kRowTiles);
+}
+
+void run_causal_diag_compute(
+    uint32_t pos,
+    const RelayPass& pass,
+    bool head_seeded,
+    bool& has_column,
+    bool& column_seeded,
+    uint32_t& local_slots) {
+    const RelaySchedule sched(pass.active_cores, RelayScheduleMode::Causal);
+    const uint32_t c = sched.snake_core_at(pos);
+    for (uint32_t t = 0U; t < pass.steps; ++t) {
+        const auto pair = sched.pair(c, t);
+        const bool diagonal = sched.is_masked_diagonal(pair);
+        const bool skip_masked = Bt > 1U && diagonal;
+        const bool column_starts = (t == 0U && !pass.k_carry_in) || sched.changes_column(c, t);
+        if (column_starts) {
+            begin_column(has_column);
+            has_column = true;
+            column_seeded = head_seeded || sched.revisits_column(c, t);
+        }
+        wait_packet();
+        compute_scores(diagonal, skip_masked);
+        const bool row_seeded =
+            pass.row_seeded || sched.prev_consumer(pair.i, t) != kNoCore || sched.is_later_streak_start(pair.i, t);
+        const bool row_continues =
+            pass.row_continues || sched.next_consumer(pair.i, t) != kNoCore || sched.has_later_active(pair.i, t);
+        update_grad_query(row_seeded, row_continues, skip_masked);
+        update_column_gradients(/*accumulate=*/!column_starts, skip_masked);
+        release_packet();
+        if ((t + 1U == pass.steps && !pass.k_carry_out) ||
+            (t + 1U < pass.steps && sched.changes_column(c, t + 1U))) {
+            handover_column_gradients(column_seeded);
+        }
+        ++local_slots;
+    }
+}
+
+void run_linear_compute(
+    uint32_t pos,
+    const RelayPass& pass,
+    bool head_seeded,
+    bool& has_column,
+    bool& column_seeded,
+    uint32_t& local_slots) {
+    const uint32_t sub_idx = pos / pass.sub_cores;
+    const uint32_t lin_p = (pos % pass.sub_cores) + 1U;
+    const uint32_t n_rows = RelayHeadPlan::sub_strip_rows(pass, sub_idx);
+    const LinearPipelineSchedule lin(pass.sub_cores, n_rows);
+    if (!pass.k_carry_in) {
+        begin_column(has_column);
+        has_column = true;
+        column_seeded = head_seeded || pass.k_seeded_in_head || (sub_idx > 0U);
+    }
+    for (uint32_t t = 0U; t < n_rows; ++t) {
+        wait_packet();
+        compute_scores(/*diagonal=*/false, /*skip_masked=*/false);
+        const bool row_seeded = pass.row_seeded || lin.was_active_before(lin_p, t);
+        const bool row_continues =
+            pass.row_continues || lin.next_consumer(lin_p, t) != kNoCore || lin.has_later_active(lin_p, t);
+        update_grad_query(row_seeded, row_continues, /*skip_masked=*/false);
+        update_column_gradients(/*accumulate=*/pass.k_carry_in || t > 0U, /*skip_masked=*/false);
+        release_packet();
+        if (t + 1U == n_rows && !pass.k_carry_out) {
+            handover_column_gradients(column_seeded);
+        }
+        ++local_slots;
+    }
+}
+
+void run_multi_pass_compute(uint32_t pos, uint32_t heads) {
+    bool has_column = false;
+    bool column_seeded = false;
+    uint32_t s_base = 0U;
+    uint32_t local_slots = 0U;
+    for (uint32_t n = 0U; n < heads; ++n) {
+        const bool head_seeded = (get_arg_val<uint32_t>(2U + n) & kHeadSeeded) != 0U;
+        for (uint32_t p_idx = 0U; p_idx < kHeadPlan.num_passes(); ++p_idx) {
+            const RelayPass pass = kHeadPlan.pass(p_idx);
+            if (pos < pass.active_cores) {
+                if (pass.kind == RelayPassKind::CausalDiag) {
+                    run_causal_diag_compute(pos, pass, head_seeded, has_column, column_seeded, local_slots);
+                } else if (pass.kind == RelayPassKind::LinearFull) {
+                    run_linear_compute(pos, pass, head_seeded, has_column, column_seeded, local_slots);
+                } else {
+                    begin_column(has_column);
+                    has_column = true;
+                    wait_packet();
+                    compute_scores(/*diagonal=*/true, /*skip_masked=*/Bt > 1U);
+                    update_grad_query(pass.row_seeded, pass.row_continues, /*skip_masked=*/Bt > 1U);
+                    update_column_gradients(/*accumulate=*/false, /*skip_masked=*/Bt > 1U);
+                    release_packet();
+                    handover_column_gradients(head_seeded);
+                    ++local_slots;
+                }
+            }
+            s_base += pass.steps;
+            if ((local_slots & 1U) != (s_base & 1U)) {
+                align_slot_parity();
+                ++local_slots;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
     const uint32_t heads = get_arg_val<uint32_t>(1);
-    constexpr RelaySchedule sched(kCores, kMode);
 
     compute_kernel_hw_startup(cb_key, cb_key_t);
     PACK((pack_sfpu::init_exp()));
     cb_wait_front(cb_attn_mask, onetile);
 
+    if constexpr (kMultiPass) {
+        run_multi_pass_compute(core, heads);
+        return;
+    }
+
+    constexpr RelaySchedule sched(kCores, kMode);
     bool column_seeded = false;
     for (uint32_t n = 0U; n < heads; ++n) {
         const uint32_t flags = get_arg_val<uint32_t>(2U + n);

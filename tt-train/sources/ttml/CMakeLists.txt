@@ -205,6 +205,7 @@ set(METAL_OPS_FILES
     # Relay SDPA Backward
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/relay_sdpa_bw/relay_sdpa_bw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/relay_sdpa_bw/device/relay_layout.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/relay_sdpa_bw/device/relay_planner.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/relay_sdpa_bw/device/relay_sdpa_bw_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/relay_sdpa_bw/device/relay_sdpa_bw_program_factory.cpp
     # SGD Optimizer

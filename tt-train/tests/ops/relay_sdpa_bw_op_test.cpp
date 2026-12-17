@@ -12,16 +12,18 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <set>
 #include <string>
 #include <tt-metalium/utils/math.hpp>
 #include <ttnn/operations/data_movement/sharded/interleaved_to_sharded/interleaved_to_sharded.hpp>
+#include <utility>
 #include <vector>
 
 #include "autograd/auto_context.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "metal/common/const_utils.hpp"
 #include "metal/operations.hpp"
-#include "metal/ops/relay_sdpa_bw/device/relay_layout.hpp"
+#include "metal/ops/relay_sdpa_bw/device/relay_schedule.hpp"
 #include "metal/ops/relay_sdpa_bw/device/relay_sdpa_bw_device_operation.hpp"
 #include "metal/ops/relay_sdpa_bw/relay_sdpa_bw.hpp"
 #include "test_utils/program_cache.hpp"
@@ -78,6 +80,7 @@ struct RelayShape {
     std::optional<uint32_t> block_tiles;
     AttentionMaskType mask_type = AttentionMaskType::Causal;
     uint32_t Hk = 0U;  // key and value heads; 0 means H
+    std::optional<tt::tt_metal::CoreRange> sub_core_grid = std::nullopt;
 };
 
 uint32_t relay_key_heads(const RelayShape& s) {
@@ -128,8 +131,9 @@ RelayProblem relay_dummy(uint32_t q_heads, uint32_t kv_heads, uint32_t q_len, ui
 Grads relay_run(
     const RelayProblem& p,
     std::optional<uint32_t> block_tiles,
-    AttentionMaskType mask_type = AttentionMaskType::Causal) {
-    return ttml::metal::relay_sdpa_bw(p.dout, p.out, p.q, p.k, p.v, p.interm, block_tiles, mask_type);
+    AttentionMaskType mask_type = AttentionMaskType::Causal,
+    std::optional<tt::tt_metal::CoreRange> sub_core_grid = std::nullopt) {
+    return ttml::metal::relay_sdpa_bw(p.dout, p.out, p.q, p.k, p.v, p.interm, block_tiles, mask_type, sub_core_grid);
 }
 
 Grads sdpa_bw_run(const RelayProblem& p, AttentionMaskType mask_type = AttentionMaskType::Causal) {
@@ -271,7 +275,7 @@ enum class RelayBar { Fp64, Fp64AndSdpaBw, SdpaBwOnly };
 
 void relay_check_against_fp64(const RelayShape& s, RelayBar bar = RelayBar::Fp64) {
     const auto problem = relay_problem(s, kSeed);
-    const auto got = relay_read(relay_run(problem, s.block_tiles, s.mask_type));
+    const auto got = relay_read(relay_run(problem, s.block_tiles, s.mask_type, s.sub_core_grid));
     const auto ref = relay_reference_fp64(problem, s.mask_type);
     const auto ours = bar == RelayBar::SdpaBwOnly ? relay_errors(got, ref, "relay") : relay_expect_close(got, ref);
     for (std::size_t g = 0; g < 3; ++g) {
@@ -330,12 +334,45 @@ void relay_expect_cache_hit_reads_new_inputs(const RelayShape& s) {
     }
 }
 
+struct RelayGqaLayout {
+    uint32_t copies;
+    uint32_t rounds;
+};
+
+RelayGqaLayout relay_gqa_layout(const RelayShape& s) {
+    namespace device = ttml::metal::ops::relay_sdpa_bw::device;
+    const auto plan =
+        device::plan_relay_layout(ttml::autograd::ctx().get_device(), s.S, s.d, s.block_tiles, s.B * s.H, s.mask_type);
+    const auto assignment = device::relay_assign_heads(plan.capacity, s.B, s.H, relay_key_heads(s));
+    std::size_t rounds = 0U;
+    for (const auto& slots : assignment.groups) {
+        rounds = std::max(rounds, slots.size());
+    }
+    return {assignment.copies, static_cast<uint32_t>(rounds)};
+}
+
+// Two query heads per KV head and one KV head per group: one copy, so each group's second head adds onto its first.
 RelayShape relay_gqa_seeded_shape(uint32_t S, AttentionMaskType mask_type) {
-    const auto capacity =
-        ttml::metal::ops::relay_sdpa_bw::device::plan_relay_layout(
-            ttml::autograd::ctx().get_device(), S, 64U, 1U, mask_type)
-            .capacity;
+    const auto capacity = ttml::metal::ops::relay_sdpa_bw::device::plan_relay_layout(
+                              ttml::autograd::ctx().get_device(), S, 64U, 1U, 1U, mask_type)
+                              .capacity;
     return {.B = 1, .H = 2U * capacity, .S = S, .d = 64, .block_tiles = 1, .mask_type = mask_type, .Hk = capacity};
+}
+
+void relay_check_gqa_seeded(const RelayShape& s) {
+    const auto layout = relay_gqa_layout(s);
+    ASSERT_EQ(layout.copies, 1U);
+    ASSERT_GT(layout.rounds, 1U);
+    relay_check_against_fp64(s);
+}
+
+// Eight query heads per KV head on few KV heads: several copies, and the later heads of each copy are seeded.
+void relay_check_gqa_copies_with_seeds(const RelayShape& s) {
+    const auto layout = relay_gqa_layout(s);
+    ASSERT_GT(layout.copies, 1U);
+    ASSERT_LT(layout.copies, s.H / s.Hk);
+    ASSERT_GT(layout.rounds, 1U);
+    relay_check_against_fp64(s);
 }
 
 uint32_t relay_heads_beyond_grid(uint32_t cores) {
@@ -347,6 +384,46 @@ struct RelayShapeCase {
     RelayShape shape;
     RelayBar bar = RelayBar::Fp64;
 };
+
+void relay_expect_default_plan_least_modeled_time(uint32_t S, uint32_t heads, AttentionMaskType mask_type) {
+    namespace device = ttml::metal::ops::relay_sdpa_bw::device;
+    const bool causal = mask_type == AttentionMaskType::Causal;
+    const auto& mesh = ttml::autograd::ctx().get_device();
+    const auto grid = mesh.compute_with_storage_grid_size();
+    const uint32_t grid_cores = static_cast<uint32_t>(grid.x) * static_cast<uint32_t>(grid.y);
+    std::optional<device::RelayPlan> best;
+    uint64_t best_time = std::numeric_limits<uint64_t>::max();
+    for (uint32_t Bt = 1U; Bt <= std::min(5U, S / 32U); ++Bt) {
+        const uint32_t N = tt::div_up(S / 32U, Bt);
+        const uint32_t single_pass_cores = std::max(causal ? 2U : 3U, causal ? tt::div_up(N, 2U) : N);
+        const uint32_t max_cores = std::min(grid_cores, single_pass_cores);
+        for (uint32_t C = 2U; C <= max_cores; ++C) {
+            if (!causal && N <= C && C < 3U) {
+                continue;
+            }
+            const device::RelayPlan cand{
+                .block_tiles = Bt,
+                .cores = C,
+                .head_dim_tiles = 2U,
+                .seq_blocks = N,
+                .grid_width = static_cast<uint32_t>(grid.x),
+                .capacity = grid_cores / C,
+                .mask_type = mask_type,
+            };
+            const uint64_t time = device::relay_modeled_time(cand, heads, S / 32U, heads);
+            const bool prefer_on_tie = best.has_value() && time == best_time && best->block_tiles == Bt &&
+                                       best->multi_pass() && !cand.multi_pass();
+            if (time < best_time || prefer_on_tie) {
+                best_time = time;
+                best = cand;
+            }
+        }
+    }
+    ASSERT_TRUE(best.has_value()) << "S = " << S << ", causal = " << causal;
+    const auto chosen = device::plan_relay_layout(mesh, S, 64U, std::nullopt, heads, mask_type);
+    EXPECT_EQ(chosen.block_tiles, best->block_tiles) << "S = " << S << ", heads = " << heads << ", causal = " << causal;
+    EXPECT_EQ(chosen.cores, best->cores) << "S = " << S << ", heads = " << heads << ", causal = " << causal;
+}
 
 }  // namespace
 
@@ -366,7 +443,6 @@ INSTANTIATE_TEST_SUITE_P(
             {.B = 1, .H = 1, .S = 256, .d = 128, .block_tiles = 1},
             RelayBar::Fp64AndSdpaBw},
         RelayShapeCase{"Causal_Wt1_BlockSize1", {.B = 1, .H = 1, .S = 128, .d = 32, .block_tiles = 1}},
-        RelayShapeCase{"Causal_Wt7_BlockSize1", {.B = 1, .H = 1, .S = 512, .d = 224, .block_tiles = 4}},
         RelayShapeCase{"Causal_Wt8_BlockSize4", {.B = 1, .H = 1, .S = 128, .d = 256, .block_tiles = 1}},
         RelayShapeCase{"Causal_Bt2", {.B = 1, .H = 1, .S = 512, .d = 64, .block_tiles = 2}},
         RelayShapeCase{"Causal_Bt4_Wt4", {.B = 1, .H = 1, .S = 1024, .d = 128, .block_tiles = 4}},
@@ -381,26 +457,82 @@ INSTANTIATE_TEST_SUITE_P(
             {.B = 1, .H = 1, .S = 384, .d = 64, .block_tiles = 4, .mask_type = AttentionMaskType::None}}),
     [](const ::testing::TestParamInfo<RelayShapeCase>& info) { return info.param.name; });
 
+// Exercises Wt = 7 (block_size = 1) with Bt = 4.
+TEST_F(RelaySdpaBwTest, CausalSingleColumnAndWideHeadLoop) {
+    relay_check_against_fp64({.B = 1, .H = 1, .S = 512, .d = 224, .block_tiles = 4});
+}
+
 TEST_F(RelaySdpaBwTest, NIGHTLY_FullAttentionEightKNoWorseThanSdpaBw) {
     relay_check_against_fp64(
         {.B = 1, .H = 1, .S = 8192, .d = 128, .block_tiles = 4, .mask_type = AttentionMaskType::None},
         RelayBar::SdpaBwOnly);
 }
 
+TEST_F(RelaySdpaBwTest, ThreeTileBlocks) {
+    relay_check_against_fp64({.B = 1, .H = 1, .S = 576, .d = 64, .block_tiles = 3});
+}
+
+TEST_F(RelaySdpaBwTest, FiveTileBlocksWideHead) {
+    relay_check_against_fp64({.B = 1, .H = 1, .S = 640, .d = 128, .block_tiles = 5});
+}
+
+TEST_F(RelaySdpaBwTest, SixTileBlocks) {
+    relay_check_against_fp64({.B = 1, .H = 1, .S = 768, .d = 64, .block_tiles = 6});
+}
+
+TEST_F(RelaySdpaBwTest, SevenTileBlocks) {
+    relay_check_against_fp64({.B = 1, .H = 1, .S = 896, .d = 64, .block_tiles = 7});
+}
+
+TEST_F(RelaySdpaBwTest, FullAttentionThreeTileBlocks) {
+    relay_check_against_fp64({.B = 1, .H = 1, .S = 288, .d = 64, .block_tiles = 3, .mask_type = AttentionMaskType::None});
+}
+
+TEST_F(RelaySdpaBwTest, FullAttentionFiveTileBlocksWideHeadNoWorseThanSdpaBw) {
+    relay_check_against_fp64(
+        {.B = 1, .H = 1, .S = 480, .d = 128, .block_tiles = 5, .mask_type = AttentionMaskType::None},
+        RelayBar::SdpaBwOnly);
+}
+
+TEST_F(RelaySdpaBwTest, PaddedSequenceThreeTileBlocks) {
+    relay_check_against_fp64({.B = 1, .H = 2, .S = 512, .d = 64, .block_tiles = 3});
+}
+
+TEST_F(RelaySdpaBwTest, PaddedSequenceFiveTileBlocksWideHead) {
+    relay_check_against_fp64({.B = 1, .H = 2, .S = 512, .d = 128, .block_tiles = 5});
+}
+
+TEST_F(RelaySdpaBwTest, PaddedSequenceWholePaddingBlockGroupedQuery) {
+    relay_check_against_fp64({.B = 1, .H = 4, .S = 320, .d = 64, .block_tiles = 4, .Hk = 2});
+}
+
+TEST_F(RelaySdpaBwTest, FullAttentionPaddedSequenceThreeTileBlocks) {
+    relay_check_against_fp64({.B = 1, .H = 2, .S = 512, .d = 64, .block_tiles = 3, .mask_type = AttentionMaskType::None});
+}
+
 TEST_F(RelaySdpaBwTest, HeadsBeyondGridRunInRounds) {
     relay_check_against_fp64({.B = 1, .H = relay_heads_beyond_grid(8U), .S = 512, .d = 64, .block_tiles = 1});
 }
 
-TEST_F(RelaySdpaBwTest, DefaultBlockTilesPicksLargestFitting) {
+// The default plan pads S for the block size of least modeled time, the smallest on a tie; heads are b * H + h.
+TEST_F(RelaySdpaBwTest, DefaultBlockTilesOverBatchAndHeads) {
     const RelayShape s{.B = 2, .H = 8, .S = 512, .d = 64, .block_tiles = std::nullopt};
-    const auto& device = ttml::autograd::ctx().get_device();
-    const auto pick = [&](uint32_t seq_len) {
-        return ttml::metal::ops::relay_sdpa_bw::device::plan_relay_layout(device, seq_len, s.d, std::nullopt).block_tiles;
-    };
-    EXPECT_EQ(pick(128U), 1U);
-    EXPECT_EQ(pick(256U), 2U);
-    EXPECT_EQ(pick(512U), 4U);
+    for (const AttentionMaskType mask_type : {AttentionMaskType::Causal, AttentionMaskType::None}) {
+        for (const uint32_t S : {1024U, 2048U, 4096U, 8192U, 16384U}) {
+            for (const uint32_t heads : {1U, 8U, s.B * s.H, 32U}) {
+                relay_expect_default_plan_least_modeled_time(S, heads, mask_type);
+            }
+        }
+    }
     relay_check_against_fp64(s);
+}
+
+TEST_F(RelaySdpaBwTest, DefaultPlanPadsSequence) {
+    const RelayShape s{.B = 1, .H = 8, .S = 2080, .d = 64, .block_tiles = std::nullopt};
+    const auto plan = ttml::metal::ops::relay_sdpa_bw::device::plan_relay_layout(
+        ttml::autograd::ctx().get_device(), s.S, s.d, s.block_tiles, s.H);
+    ASSERT_GT(2U * plan.cores * plan.block_tiles * 32U, s.S);
+    relay_check_against_fp64(s, RelayBar::SdpaBwOnly);
 }
 
 TEST_F(RelaySdpaBwTest, BackToBackLaunchesAreBitwiseIdentical) {
@@ -414,24 +546,26 @@ TEST_F(RelaySdpaBwTest, BackToBackLaunchesAreBitwiseIdentical) {
     relay_expect_close(b1_host, relay_reference_fp64(b));
 }
 
-TEST(RelaySdpaBwAssignmentTest, GqaHeadsNeverRaceAndSeedsComeFromTheSameGroup) {
+TEST(RelaySdpaBwAssignmentTest, GqaCopiesNeverRaceAndSeedsComeFromTheSameGroup) {
     namespace device = ttml::metal::ops::relay_sdpa_bw::device;
     for (uint32_t B = 1U; B <= 3U; ++B) {
         for (uint32_t Hk = 1U; Hk <= 6U; ++Hk) {
             for (uint32_t G = 1U; G <= 8U; ++G) {
                 for (uint32_t cap = 1U; cap <= 40U; ++cap) {
                     const uint32_t H = Hk * G;
-                    const auto groups = device::relay_assign_heads(cap, B, H, Hk);
-                    ASSERT_LE(groups.size(), cap);
+                    const auto assignment = device::relay_assign_heads(cap, B, H, Hk);
+                    const auto summary = device::relay_summarize_head_load(cap, B, H, Hk);
+                    ASSERT_EQ(summary.copies, assignment.copies);
+                    ASSERT_LE(assignment.groups.size(), cap);
                     std::vector<uint32_t> seen(B * H, 0U);
-                    std::vector<uint32_t> owner(B * Hk, std::numeric_limits<uint32_t>::max());
+                    std::vector<uint32_t> owner(assignment.copies * B * Hk, std::numeric_limits<uint32_t>::max());
                     std::size_t rounds = 0U;
-                    for (uint32_t g = 0U; g < groups.size(); ++g) {
-                        rounds = std::max(rounds, groups[g].size());
-                        for (const auto& slot : groups[g]) {
+                    for (uint32_t g = 0U; g < assignment.groups.size(); ++g) {
+                        rounds = std::max(rounds, assignment.groups[g].size());
+                        for (const auto& slot : assignment.groups[g]) {
                             ASSERT_EQ(slot.query_head / H, slot.key_head / Hk);
                             ASSERT_EQ(slot.query_head % H / G, slot.key_head % Hk);
-                            ASSERT_EQ(slot.grad_head, slot.key_head);
+                            ASSERT_EQ(slot.grad_head % (B * Hk), slot.key_head);
                             ++seen[slot.query_head];
                             const uint32_t prev = owner[slot.grad_head];
                             ASSERT_EQ(slot.seeded, prev != std::numeric_limits<uint32_t>::max());
@@ -439,8 +573,12 @@ TEST(RelaySdpaBwAssignmentTest, GqaHeadsNeverRaceAndSeedsComeFromTheSameGroup) {
                             owner[slot.grad_head] = g;
                         }
                     }
-                    ASSERT_EQ(device::relay_max_group_heads(cap, B, H, Hk), static_cast<uint32_t>(rounds));
+                    ASSERT_EQ(summary.max_heads_per_group, static_cast<uint32_t>(rounds));
                     ASSERT_TRUE(std::all_of(seen.begin(), seen.end(), [](uint32_t n) { return n == 1U; }));
+                    if (G == 1U) {
+                        ASSERT_EQ(assignment.copies, 1U);
+                        ASSERT_EQ(rounds, tt::div_up(B * H, cap));
+                    }
                 }
             }
         }
@@ -448,15 +586,144 @@ TEST(RelaySdpaBwAssignmentTest, GqaHeadsNeverRaceAndSeedsComeFromTheSameGroup) {
     EXPECT_THROW((void)device::relay_assign_heads(0U, 1U, 1U, 1U), std::runtime_error);
     EXPECT_THROW((void)device::relay_assign_heads(4U, 0U, 1U, 1U), std::runtime_error);
     EXPECT_THROW((void)device::relay_assign_heads(4U, 1U, 3U, 2U), std::runtime_error);
-    EXPECT_THROW((void)device::relay_max_group_heads(4U, 0U, 2U, 2U), std::runtime_error);
+    EXPECT_THROW((void)device::relay_summarize_head_load(4U, 0U, 2U, 2U), std::runtime_error);
+}
+
+namespace {
+
+using RelayCell = std::pair<std::size_t, std::size_t>;
+
+std::size_t relay_hops(const tt::tt_metal::CoreCoord& a, const tt::tt_metal::CoreCoord& b) {
+    return (a.x > b.x ? a.x - b.x : b.x - a.x) + (a.y > b.y ? a.y - b.y : b.y - a.y);
+}
+
+// No cell holds two cores, a group's rectangles cover exactly its cells, and snake neighbors are one hop apart, ring
+// neighbors at most two.
+void relay_check_layout(
+    const tt::tt_metal::CoreCoord& origin, uint32_t width, uint32_t height, uint32_t C, AttentionMaskType mask_type) {
+    namespace device = ttml::metal::ops::relay_sdpa_bw::device;
+    using ttml::metal::ops::relay_sdpa_bw::kNoCore;
+    using ttml::metal::ops::relay_sdpa_bw::RelayScheduleMode;
+    const bool full = mask_type == AttentionMaskType::None;
+    const device::RelayPlan plan{
+        .block_tiles = 1U,
+        .cores = C,
+        .head_dim_tiles = 4U,
+        .grid_origin = origin,
+        .grid_width = width,
+        .capacity = width * height / C,
+        .mask_type = mask_type};
+    const ttml::metal::ops::relay_sdpa_bw::RelaySchedule sched(
+        C, full ? RelayScheduleMode::Full : RelayScheduleMode::Causal);
+    const auto where =
+        ::testing::Message() << origin.x << "," << origin.y << " " << width << "x" << height << " C=" << C
+                             << " full=" << full;
+    std::set<RelayCell> taken;
+    for (uint32_t g = 0U; g < plan.capacity; ++g) {
+        std::set<RelayCell> cells;
+        for (uint32_t c = 1U; c <= C; ++c) {
+            const auto cell = device::relay_core_of(plan, g, c);
+            ASSERT_GE(cell.x, origin.x) << where;
+            ASSERT_GE(cell.y, origin.y) << where;
+            ASSERT_LT(cell.x, origin.x + width) << where;
+            ASSERT_LT(cell.y, origin.y + height) << where;
+            ASSERT_TRUE(taken.insert({cell.x, cell.y}).second) << where;
+            cells.insert({cell.x, cell.y});
+            const uint32_t next = sched.next_neighbor(c);
+            if (next != kNoCore) {
+                ASSERT_LE(relay_hops(cell, device::relay_core_of(plan, g, next)), full ? 2U : 1U) << where;
+            }
+        }
+        const auto ranges = device::relay_group_ranges(plan, g);
+        ASSERT_LE(ranges.size(), ttml::metal::ops::relay_sdpa_bw::kGroupRects) << where;
+        std::set<RelayCell> covered;
+        for (const auto& range : ranges) {
+            for (auto y = range.start_coord.y; y <= range.end_coord.y; ++y) {
+                for (auto x = range.start_coord.x; x <= range.end_coord.x; ++x) {
+                    ASSERT_TRUE(covered.insert({x, y}).second) << where;
+                }
+            }
+        }
+        ASSERT_EQ(covered, cells) << where;
+    }
+}
+
+}  // namespace
+
+TEST(RelaySdpaBwLayoutTest, GroupsAreRunsOfThePathCoveredByTheirRectangles) {
+    struct GridCase {
+        tt::tt_metal::CoreCoord origin;
+        uint32_t width;
+        uint32_t height;
+    };
+    const std::array<GridCase, 4> cases = {{
+        {{0U, 0U}, 12U, 10U},
+        {{0U, 0U}, 13U, 10U},
+        {{1U, 0U}, 11U, 10U},
+        {{2U, 1U}, 8U, 8U},
+    }};
+    for (const auto& [origin, width, height] : cases) {
+        for (const auto mask_type : {AttentionMaskType::Causal, AttentionMaskType::None}) {
+            const bool full = mask_type == AttentionMaskType::None;
+            for (uint32_t C = full ? 3U : 2U; C <= width * height; ++C) {
+                relay_check_layout(origin, width, height, C, mask_type);
+            }
+        }
+    }
+}
+
+TEST_F(RelaySdpaBwTest, SubCoreGridMatchesFp64) {
+    const auto full_grid = ttml::autograd::ctx().get_device().compute_with_storage_grid_size();
+    ASSERT_GE(full_grid.x, 10U);
+    ASSERT_GE(full_grid.y, 6U);
+    // Offset 8x6 sub-grid (reserving columns for CCL/subdevice workers) and 6x4 sub-grid where groups wrap rows.
+    const tt::tt_metal::CoreRange ring_subgrid({2U, 0U}, {9U, 5U});
+    const tt::tt_metal::CoreRange offset_subgrid({3U, 2U}, {8U, 5U});
+    relay_check_against_fp64(
+        {.B = 1, .H = 4, .S = 512, .d = 64, .block_tiles = 1, .mask_type = AttentionMaskType::Causal, .sub_core_grid = ring_subgrid});
+    relay_check_against_fp64(
+        {.B = 1, .H = 4, .S = 512, .d = 64, .block_tiles = 2, .mask_type = AttentionMaskType::None, .sub_core_grid = ring_subgrid});
+    relay_check_against_fp64(
+        {.B = 1, .H = 4, .S = 896, .d = 64, .block_tiles = 1, .mask_type = AttentionMaskType::Causal, .Hk = 2, .sub_core_grid = offset_subgrid});
+}
+
+// C = 2 * width + 2 cores of 64 rows: three of the four groups span a partial row, a full row and a partial row.
+TEST_F(RelaySdpaBwTest, GroupsSpanThreeRectangles) {
+    namespace device = ttml::metal::ops::relay_sdpa_bw::device;
+    const auto& mesh = ttml::autograd::ctx().get_device();
+    const auto C = 2U * static_cast<uint32_t>(mesh.compute_with_storage_grid_size().x) + 2U;
+    const RelayShape s{.B = 1, .H = 4, .S = C * 64U, .d = 128, .block_tiles = 1U};
+    const auto plan = device::plan_relay_layout(mesh, s.S, s.d, s.block_tiles, s.H);
+    ASSERT_EQ(plan.cores, C);
+    std::size_t most_ranges = 0U;
+    for (uint32_t g = 0U; g < std::min(plan.capacity, s.H); ++g) {
+        most_ranges = std::max(most_ranges, device::relay_group_ranges(plan, g).size());
+    }
+    ASSERT_EQ(most_ranges, ttml::metal::ops::relay_sdpa_bw::kGroupRects);
+    relay_check_against_fp64(s);
 }
 
 TEST_F(RelaySdpaBwTest, GqaSeedsAcrossRounds) {
-    relay_check_against_fp64(relay_gqa_seeded_shape(512U, AttentionMaskType::Causal));
+    relay_check_against_fp64(relay_gqa_seeded_shape(480U, AttentionMaskType::Causal));
+}
+
+TEST_F(RelaySdpaBwTest, GqaCopiesWithSeeds) {
+    relay_check_gqa_copies_with_seeds({.B = 1, .H = 32, .S = 512, .d = 64, .block_tiles = 1, .Hk = 4});
+}
+
+TEST_F(RelaySdpaBwTest, GqaCopiesOnly) {
+    const RelayShape s{.B = 2, .H = 4, .S = 512, .d = 64, .block_tiles = 1, .Hk = 1};
+    ASSERT_EQ(relay_gqa_layout(s).copies, s.H / s.Hk);
+    relay_check_against_fp64(s);
 }
 
 TEST_F(RelaySdpaBwTest, FullAttentionGqaSeedsAcrossRounds) {
     relay_check_against_fp64(relay_gqa_seeded_shape(256U, AttentionMaskType::None));
+}
+
+TEST_F(RelaySdpaBwTest, FullAttentionGqaCopiesWithSeeds) {
+    relay_check_gqa_copies_with_seeds(
+        {.B = 1, .H = 32, .S = 256, .d = 64, .block_tiles = 1, .mask_type = AttentionMaskType::None, .Hk = 4});
 }
 
 TEST_F(RelaySdpaBwCacheTest, CacheHitReadsNewInputs) {
@@ -471,9 +738,14 @@ TEST_F(RelaySdpaBwCacheTest, CacheHitInRoundsReadsNewInputs) {
 }
 
 TEST_F(RelaySdpaBwCacheTest, GqaCacheHitInRoundsReadsNewInputs) {
-    relay_expect_cache_hit_reads_new_inputs(relay_gqa_seeded_shape(512U, AttentionMaskType::Causal));
+    relay_expect_cache_hit_reads_new_inputs(relay_gqa_seeded_shape(480U, AttentionMaskType::Causal));
 }
 
+TEST_F(RelaySdpaBwCacheTest, GqaCopiesCacheHitReadsNewInputs) {
+    relay_expect_cache_hit_reads_new_inputs({.B = 2, .H = 4, .S = 512, .d = 64, .block_tiles = 1, .Hk = 1});
+}
+
+// Direct prim launch keeping all 6 inputs and 3 preallocated outputs of launch 1 alive across launch 2.
 TEST_F(RelaySdpaBwCacheTest, DirectPrimCacheHitRebindsAllNineBuffers) {
     using ttml::test_utils::CacheExpectation;
     const RelayShape s{.B = 1, .H = 2, .S = 256, .d = 64, .block_tiles = 1};
@@ -540,12 +812,158 @@ TEST_F(RelaySdpaBwCacheTest, CacheMissesOnMaskBlockTilesAndL1Placement) {
     relay_expect_bitwise(relay_read({dq_d, dk_d, dv_d}), relay_read({dq_l1, dk_l1, dv_l1}), "L1 vs DRAM");
 }
 
+TEST_F(RelaySdpaBwCacheTest, CacheMissOnSubCoreGridChange) {
+    const RelayShape s{.B = 1, .H = 2, .S = 256, .d = 64, .block_tiles = 1};
+    const auto p = relay_problem(s, kSeed);
+    auto& device = ttml::autograd::ctx().get_device();
+    const tt::tt_metal::CoreRange grid_a({0U, 0U}, {5U, 3U});
+    const tt::tt_metal::CoreRange grid_b({2U, 1U}, {7U, 4U});
+    (void)relay_run(p, s.block_tiles, AttentionMaskType::Causal, std::nullopt);
+    const std::size_t entries_after_full = device.num_program_cache_entries();
+    (void)relay_run(p, s.block_tiles, AttentionMaskType::Causal, grid_a);
+    const std::size_t entries_after_a = device.num_program_cache_entries();
+    EXPECT_GT(entries_after_a, entries_after_full);
+    (void)relay_run(p, s.block_tiles, AttentionMaskType::Causal, grid_b);
+    const std::size_t entries_after_b = device.num_program_cache_entries();
+    EXPECT_GT(entries_after_b, entries_after_a);
+    (void)relay_run(p, s.block_tiles, AttentionMaskType::Causal, grid_b);
+    EXPECT_EQ(device.num_program_cache_entries(), entries_after_b);
+}
+
+TEST_F(RelaySdpaBwTest, RejectsSubCoreGridOutsideDevice) {
+    const auto& mesh = ttml::autograd::ctx().get_device();
+    const auto grid = mesh.compute_with_storage_grid_size();
+    const tt::tt_metal::CoreRange oob({0U, 0U}, {grid.x, grid.y - 1U});
+    EXPECT_THAT(
+        [&] {
+            (void)ttml::metal::ops::relay_sdpa_bw::device::plan_relay_layout(
+                mesh, 256U, 64U, 1U, 1U, AttentionMaskType::Causal, oob);
+        },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("outside the")));
+    const auto p = relay_dummy(1U, 1U, 256U, 256U, 64U);
+    EXPECT_TRUE(
+        ttml::metal::relay_sdpa_bw_unsupported_reason(p.q, p.k, p.v, AttentionMaskType::Causal, oob).has_value());
+}
+
+TEST_F(RelaySdpaBwTest, MultiPassCausalAndFull) {
+    namespace device = ttml::metal::ops::relay_sdpa_bw::device;
+    const auto& mesh = ttml::autograd::ctx().get_device();
+    for (const RelayShape& s :
+         {RelayShape{.B = 1, .H = 16, .S = 1056, .d = 64, .block_tiles = 1, .mask_type = AttentionMaskType::Causal},
+          RelayShape{.B = 1, .H = 16, .S = 1440, .d = 64, .block_tiles = 1, .mask_type = AttentionMaskType::Causal},
+          RelayShape{.B = 1, .H = 16, .S = 1952, .d = 64, .block_tiles = 1, .mask_type = AttentionMaskType::Causal},
+          RelayShape{.B = 1, .H = 16, .S = 544, .d = 64, .block_tiles = 1, .mask_type = AttentionMaskType::None},
+          RelayShape{.B = 1, .H = 16, .S = 992, .d = 64, .block_tiles = 1, .mask_type = AttentionMaskType::None}}) {
+        const auto plan = device::plan_relay_layout(mesh, s.S, s.d, s.block_tiles, s.B * s.H, s.mask_type);
+        ASSERT_TRUE(plan.multi_pass()) << "S=" << s.S << " mask_type=" << static_cast<int>(s.mask_type);
+        relay_check_against_fp64(s, RelayBar::Fp64AndSdpaBw);
+    }
+}
+
+TEST_F(RelaySdpaBwTest, MultiPassPaddedAndGqaAcrossRounds) {
+    namespace device = ttml::metal::ops::relay_sdpa_bw::device;
+    const auto& mesh = ttml::autograd::ctx().get_device();
+    for (const AttentionMaskType mask_type : {AttentionMaskType::Causal, AttentionMaskType::None}) {
+        const RelayShape s{.B = 1, .H = 16, .S = 2080, .d = 128, .block_tiles = 2, .mask_type = mask_type, .Hk = 4};
+        const auto plan = device::plan_relay_layout(
+            mesh, s.S, s.d, s.block_tiles, s.B * s.H, s.mask_type, std::nullopt, s.B * relay_key_heads(s));
+        ASSERT_TRUE(plan.multi_pass()) << "mask_type=" << static_cast<int>(mask_type);
+        relay_check_against_fp64(s, RelayBar::SdpaBwOnly);
+    }
+}
+
+TEST_F(RelaySdpaBwCacheTest, MultiPassCausalCacheHitReadsNewInputs) {
+    const RelayShape s{.B = 1, .H = 16, .S = 1056, .d = 64, .block_tiles = 1, .mask_type = AttentionMaskType::Causal};
+    ASSERT_TRUE(ttml::metal::ops::relay_sdpa_bw::device::plan_relay_layout(
+                    ttml::autograd::ctx().get_device(), s.S, s.d, s.block_tiles, s.B * s.H, s.mask_type)
+                    .multi_pass());
+    relay_expect_cache_hit_reads_new_inputs(s);
+}
+
+TEST_F(RelaySdpaBwCacheTest, MultiPassFullCacheHitReadsNewInputs) {
+    const RelayShape s{.B = 1, .H = 16, .S = 544, .d = 64, .block_tiles = 1, .mask_type = AttentionMaskType::None};
+    ASSERT_TRUE(ttml::metal::ops::relay_sdpa_bw::device::plan_relay_layout(
+                    ttml::autograd::ctx().get_device(), s.S, s.d, s.block_tiles, s.B * s.H, s.mask_type)
+                    .multi_pass());
+    relay_expect_cache_hit_reads_new_inputs(s);
+}
+
+// Sequences longer than one single-pass grid plan cleanly via multi-pass strips.
+TEST_F(RelaySdpaBwTest, PlansSequenceBeyondSinglePassGrid) {
+    namespace device = ttml::metal::ops::relay_sdpa_bw::device;
+    const auto& mesh = ttml::autograd::ctx().get_device();
+    const uint32_t S = 2U * ttml::test_utils::num_worker_cores() * 5U * 32U + 64U;
+    for (const AttentionMaskType mask_type : {AttentionMaskType::Causal, AttentionMaskType::None}) {
+        const auto plan = device::plan_relay_layout(mesh, S, 64U, std::nullopt, 1U, mask_type);
+        EXPECT_TRUE(plan.multi_pass()) << "mask_type=" << static_cast<int>(mask_type);
+        EXPECT_LE(plan.cores, ttml::test_utils::num_worker_cores());
+    }
+}
+
+// Restricting to a small sub_core_grid triggers multi-pass strips on short sequences.
+TEST_F(RelaySdpaBwTest, MultiPassSubCoreGridCausalAndFull) {
+    namespace device = ttml::metal::ops::relay_sdpa_bw::device;
+    const auto& mesh = ttml::autograd::ctx().get_device();
+    const tt::tt_metal::CoreRange small_grid({0U, 0U}, {3U, 1U});  // 8 cores
+    for (const RelayShape& s : {
+             RelayShape{
+                 .B = 1,
+                 .H = 2,
+                 .S = 1056,
+                 .d = 64,
+                 .block_tiles = 1,
+                 .mask_type = AttentionMaskType::Causal,
+                 .sub_core_grid = small_grid},
+             RelayShape{
+                 .B = 1,
+                 .H = 4,
+                 .S = 1440,
+                 .d = 64,
+                 .block_tiles = 1,
+                 .mask_type = AttentionMaskType::Causal,
+                 .Hk = 2,
+                 .sub_core_grid = small_grid},
+             RelayShape{
+                 .B = 1,
+                 .H = 2,
+                 .S = 544,
+                 .d = 64,
+                 .block_tiles = 1,
+                 .mask_type = AttentionMaskType::None,
+                 .sub_core_grid = small_grid},
+         }) {
+        const auto plan = device::plan_relay_layout(
+            mesh, s.S, s.d, s.block_tiles, s.B * s.H, s.mask_type, s.sub_core_grid, s.B * relay_key_heads(s));
+        ASSERT_TRUE(plan.multi_pass()) << "S=" << s.S << " mask_type=" << static_cast<int>(s.mask_type);
+        relay_check_against_fp64(s, RelayBar::Fp64AndSdpaBw);
+    }
+}
+
+// Writer runtime args hold 111 heads per group in single-pass and 110 in multi-pass.
+TEST_F(RelaySdpaBwTest, RejectsMoreHeadsPerGroupThanRuntimeArgs) {
+    namespace device = ttml::metal::ops::relay_sdpa_bw::device;
+    const auto& mesh = ttml::autograd::ctx().get_device();
+    const uint32_t grid_cores = ttml::test_utils::num_worker_cores();
+    const uint32_t max_capacity = grid_cores / 2U;
+
+    const uint32_t single_pass_limit = max_capacity * 111U;
+    ASSERT_FALSE(device::plan_relay_layout(mesh, 128U, 64U, 1U, single_pass_limit).multi_pass());
+    EXPECT_THAT(
+        [&] { (void)device::plan_relay_layout(mesh, 128U, 64U, 1U, single_pass_limit + 1U); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("at most 111")));
+
+    const uint32_t multi_pass_seq = (2U * grid_cores + 2U) * 32U;
+    ASSERT_TRUE(device::plan_relay_layout(mesh, multi_pass_seq, 64U, 1U, 110U).multi_pass());
+    EXPECT_THAT(
+        [&] { (void)device::plan_relay_layout(mesh, multi_pass_seq, 64U, 1U, 111U); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("110 multi-pass")));
+}
+
 TEST_F(RelaySdpaBwTest, RejectsInvalidShapesAndLayouts) {
     namespace device = ttml::metal::ops::relay_sdpa_bw::device;
     const auto expect_throw = [](auto&& fn, const char* substr) {
         EXPECT_THAT(fn, ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr(substr)));
     };
-    expect_throw([] { (void)relay_run(relay_dummy(1U, 1U, 64U, 64U, 64U), 1U, AttentionMaskType::None); }, "C >= 3");
     expect_throw([] { (void)relay_run(relay_dummy(3U, 2U, 128U, 128U, 64U), 1U); }, "a multiple of");
     expect_throw([] { (void)relay_run(relay_dummy(1U, 1U, 128U, 256U, 64U), 1U); }, "key must be");
     expect_throw([] { (void)relay_run(relay_dummy(1U, 1U, 128U, 128U, 48U), 1U); }, "multiples of 32");
@@ -556,42 +974,27 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidShapesAndLayouts) {
     expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(p.dout, bad, p.q, p.k, p.v, p.interm, 1U); }, "attn_output");
     expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(p.dout, p.out, p.q, p.k, bad, p.interm, 1U); }, "value");
 
-    // Sequence not split over >= 2 cores, invalid block_tiles, prime C = 17, L1 overflow (d = 288, Bt = 4).
-    expect_throw([] { (void)relay_run(relay_dummy(1U, 1U, 96U, 96U, 64U), 1U); }, "does not fit block_tiles");
-    expect_throw([] { (void)relay_run(relay_dummy(1U, 1U, 256U, 256U, 64U), 4U); }, "does not fit block_tiles");
-    expect_throw([] { (void)relay_run(relay_dummy(1U, 1U, 384U, 384U, 64U), 0U); }, "block_tiles");
-    expect_throw([] { (void)relay_run(relay_dummy(1U, 1U, 384U, 384U, 64U), 3U); }, "block_tiles");
-    const auto prime_p = relay_dummy(1U, 1U, 1088U, 1088U, 64U);
-    EXPECT_TRUE(ttml::metal::relay_sdpa_bw_unsupported_reason(prime_p.q, prime_p.k, prime_p.v).has_value());
-    expect_throw([&] { (void)relay_run(prime_p, std::nullopt); }, "fits no block_tiles");
-    const auto big_q = relay_empty(ttnn::Shape({1U, 1U, 512U, 288U}));
-    const auto big_stat = relay_empty(ttnn::Shape({1U, 1U, 512U, 32U}), tt::tt_metal::DataType::FLOAT32);
-    expect_throw(
-        [&] { (void)ttnn::prim::ttml_relay_sdpa_bw(big_q, big_q, big_q, big_q, big_stat, big_stat, 4U); },
-        "does not fit block_tiles");
+    // Beyond L1 (Bt = 7, d = 128), block_tiles outside [1, S/32], and fewest cores per head.
+    const auto& mesh = ttml::autograd::ctx().get_device();
+    expect_throw([&] { (void)device::plan_relay_layout(mesh, 896U, 128U, 7U, 1U); }, "does not fit block_tiles = 7");
+    for (const uint32_t Bt : {0U, 5U}) {
+        expect_throw([&] { (void)device::plan_relay_layout(mesh, 128U, 64U, Bt, 1U); }, "must be 1 to S / 32");
+    }
+    EXPECT_EQ(device::plan_relay_layout(mesh, 320U, 64U, 5U, 1U, AttentionMaskType::Causal).cores, 2U);
+    EXPECT_EQ(device::plan_relay_layout(mesh, 320U, 64U, 5U, 1U, AttentionMaskType::None).cores, 3U);
 
     // Empty batch, bad key rank, and runtime-arg head cap.
     const auto valid_q = relay_empty(ttnn::Shape({1U, 1U, 128U, 64U}));
     const auto valid_stat = relay_empty(ttnn::Shape({1U, 1U, 128U, 32U}), tt::tt_metal::DataType::FLOAT32);
     const auto zero_b = relay_empty(ttnn::Shape({0U, 1U, 128U, 64U}));
-    expect_throw(
-        [&] { (void)ttnn::prim::ttml_relay_sdpa_bw(zero_b, zero_b, zero_b, zero_b, valid_stat, valid_stat, 1U); },
-        "non-empty");
-    expect_throw(
-        [&] {
-            (void)ttnn::prim::ttml_relay_sdpa_bw(
-                valid_q, relay_empty(ttnn::Shape({128U, 64U})), valid_q, valid_q, valid_stat, valid_stat, 1U);
-        },
-        "key must be");
+    expect_throw([&] { (void)ttnn::prim::ttml_relay_sdpa_bw(zero_b, zero_b, zero_b, zero_b, valid_stat, valid_stat, 1U); }, "non-empty");
+    expect_throw([&] { (void)ttnn::prim::ttml_relay_sdpa_bw(valid_q, relay_empty(ttnn::Shape({128U, 64U})), valid_q, valid_q, valid_stat, valid_stat, 1U); }, "key must be");
 
-    const auto auto_plan =
-        device::find_relay_plan(ttml::autograd::ctx().get_device(), 4032U, 64U, AttentionMaskType::Causal);
-    ASSERT_TRUE(auto_plan.has_value());
-    const uint32_t overflow_h = auto_plan->capacity * device::kMaxHeadsPerGroup + 1U;
+    const uint32_t overflow_h = auto_plan->capacity * device::relay_max_heads_per_group(auto_plan->multi_pass()) + 1U;
     const auto hq = relay_empty(ttnn::Shape({1U, overflow_h, 4032U, 64U}));
     const auto hs = relay_empty(ttnn::Shape({1U, overflow_h, 4032U, 32U}), tt::tt_metal::DataType::FLOAT32);
     EXPECT_THAT(ttml::metal::relay_sdpa_bw_unsupported_reason(hq, hq, hq).value(), ::testing::HasSubstr("runtime-arg"));
-    expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(hq, hq, hq, hq, hq, hs, auto_plan->block_tiles); }, "runtime args");
+    expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(hq, hq, hq, hq, hq, hs, auto_plan->block_tiles); }, "heads");
 }
 
 TEST_F(RelaySdpaBwTest, RejectsInvalidDtypesMasksStatsAndPreallocated) {
@@ -601,8 +1004,7 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidDtypesMasksStatsAndPreallocated) {
     const auto q = relay_empty(ttnn::Shape({1U, 1U, 256U, 64U}));
     const auto stat = relay_empty(ttnn::Shape({1U, 1U, 256U, 32U}), tt::tt_metal::DataType::FLOAT32);
     const auto fp32_q = relay_empty(ttnn::Shape({1U, 1U, 256U, 64U}), tt::tt_metal::DataType::FLOAT32);
-    const auto rm_q =
-        relay_empty(ttnn::Shape({1U, 1U, 256U, 64U}), tt::tt_metal::DataType::BFLOAT16, tt::tt_metal::Layout::ROW_MAJOR);
+    const auto rm_q = relay_empty(ttnn::Shape({1U, 1U, 256U, 64U}), tt::tt_metal::DataType::BFLOAT16, tt::tt_metal::Layout::ROW_MAJOR);
     const auto sharded_q = ttnn::interleaved_to_sharded(
         q,
         tt::tt_metal::MemoryConfig{
@@ -631,10 +1033,7 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidDtypesMasksStatsAndPreallocated) {
     const auto gqa_k = relay_empty(ttnn::Shape({2U, 1U, 512U, 64U}));
     const auto gqa_s = relay_empty(ttnn::Shape({2U, 4U, 512U, 32U}), tt::tt_metal::DataType::FLOAT32);
     expect_throw(
-        [&] {
-            (void)ttnn::prim::ttml_relay_sdpa_bw(
-                gqa_q, gqa_k, gqa_k, gqa_q, gqa_s, gqa_s, 1U, AttentionMaskType::Causal, gqa_q);
-        },
+        [&] { (void)ttnn::prim::ttml_relay_sdpa_bw(gqa_q, gqa_k, gqa_k, gqa_q, gqa_s, gqa_s, 1U, AttentionMaskType::Causal, gqa_q); },
         "preallocated_grad_query");
     expect_throw(
         [&] {
@@ -651,15 +1050,19 @@ TEST_F(RelaySdpaBwTest, OverwritesSentinelPreallocatedOutputs) {
         return ttml::core::from_xtensor<float, tt::tt_metal::DataType::FLOAT32>(
             xt::xarray<float>(std::vector<std::size_t>{shape[0], shape[1], shape[2], shape[3]}, 1234.5F), &dev);
     };
-    const RelayShape s{.B = 1, .H = 2, .S = 256, .d = 64, .block_tiles = 1};
-    const auto p = relay_problem(s, kSeed);
-    const auto ref = relay_run(p, s.block_tiles, s.mask_type);
-    const auto [seed, row] = relay_make_prim_stats(p, s.d);
-    auto dq = sentinel(p.q.logical_shape()), dk = sentinel(p.k.logical_shape()), dv = sentinel(p.v.logical_shape());
-    const auto [out_dq, out_dk, out_dv] =
-        ttnn::prim::ttml_relay_sdpa_bw(p.q, p.k, p.v, p.dout, seed, row, s.block_tiles, s.mask_type, dq, dk, dv);
-    EXPECT_EQ(out_dq.buffer()->address(), dq.buffer()->address());
-    EXPECT_EQ(out_dk.buffer()->address(), dk.buffer()->address());
-    EXPECT_EQ(out_dv.buffer()->address(), dv.buffer()->address());
-    relay_expect_bitwise(relay_read(ref), relay_read({out_dq, out_dk, out_dv}), "sentinel");
+    for (const auto& s : std::array<RelayShape, 2>{{
+             {.B = 1, .H = 2, .S = 256, .d = 64, .block_tiles = 1},
+             {.B = 1, .H = 1, .S = 512, .d = 224, .block_tiles = 4},
+         }}) {
+        const auto p = relay_problem(s, kSeed);
+        const auto ref = relay_run(p, s.block_tiles, s.mask_type);
+        const auto [seed, row] = relay_make_prim_stats(p, s.d);
+        auto dq = sentinel(p.q.logical_shape()), dk = sentinel(p.k.logical_shape()), dv = sentinel(p.v.logical_shape());
+        const auto [out_dq, out_dk, out_dv] =
+            ttnn::prim::ttml_relay_sdpa_bw(p.q, p.k, p.v, p.dout, seed, row, s.block_tiles, s.mask_type, dq, dk, dv);
+        EXPECT_EQ(out_dq.buffer()->address(), dq.buffer()->address());
+        EXPECT_EQ(out_dk.buffer()->address(), dk.buffer()->address());
+        EXPECT_EQ(out_dv.buffer()->address(), dv.buffer()->address());
+        relay_expect_bitwise(relay_read(ref), relay_read({out_dq, out_dk, out_dv}), "sentinel");
+    }
 }
