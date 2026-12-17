@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <unordered_map>
 #include <string>
 #include <utility>
@@ -46,7 +47,9 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     const uint32_t Hi = q.logical_shape()[1];
     const uint32_t Sq = q.logical_shape()[2];
     const uint32_t D = q.logical_shape()[3];
-    const uint32_t T = k.logical_shape()[2];
+    // Page-table mode: k is the block pool; T (and every k extent below) is the logical k the table presents.
+    const bool paged = args.has_paged_k();
+    const uint32_t T = logical_k_shape(args, tensors)[2];
 
     // This device's SP-ring index and chunk_start (tiles), from the coordinate. chunk_t is a compute RUNTIME
     // arg, so the binary is identical across coords and steps. tp_index = its rank along the TP axis
@@ -156,6 +159,31 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
 
     const uint32_t k_cols_per_pass = k_cols_per_pass_for(KC);
     make_indexer_cbs(make_cb, {Hi, QC, KC, Dt, q_fmt, k_fmt, args.apply_relu, block_tiles, args.key_compression_ratio});
+
+    // Page-table mode: one L1 scratch CB holds the page-table window of the band being read. A band's tiles
+    // touch at most ceil(KC / tpb) + 1 consecutive entries; the DRAM read starts on a 64 B boundary (16 entries),
+    // so the window gets 16 more entries and the base is 64 B aligned in the kernel (+64 B slack).
+    constexpr uint32_t pt_align_entries = 16;
+    uint32_t paged_tpb_log2 = 0;
+    uint32_t pt_row_entries = 0;
+    uint32_t paged_user_tiles = 0;
+    uint32_t cb_pt = 0;
+    if (paged) {
+        const uint32_t tpb = *args.paged_block_rows / tt::constants::TILE_HEIGHT;
+        paged_tpb_log2 = static_cast<uint32_t>(std::countr_zero(tpb));
+        pt_row_entries = tensors.page_table->logical_shape()[-1];
+        paged_user_tiles =
+            args.paged_user_rows.value_or(pt_row_entries * *args.paged_block_rows) / tt::constants::TILE_HEIGHT;
+        const uint32_t window_entries =
+            ((KC + tpb - 1) / tpb + 1 + pt_align_entries + pt_align_entries - 1) / pt_align_entries * pt_align_entries;
+        cb_pt = next_cb_index++;
+        const uint32_t pt_bytes = window_entries * sizeof(uint32_t) + 64;
+        tt::tt_metal::CreateCircularBuffer(
+            program,
+            core_ranges,
+            tt::tt_metal::CircularBufferConfig(pt_bytes, {{cb_pt, tt::DataFormat::Int32}})
+                .set_page_size(cb_pt, pt_bytes));
+    }
     // chunk_t stays a runtime arg.
     const std::vector<uint32_t> common_ct =
         common_compile_args(cb_id, Hi, Sqt, Tt, Dt, QC, KC, G, block_tiles, args.key_compression_ratio);
@@ -174,6 +202,9 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     for (int unused = 0; unused < 4; ++unused) {  // local K shard, chunk-start, cache-slot, real-token end
         tt::tt_metal::TensorAccessorArgs(q.mesh_tensor()).append_to(reader_ct);
     }
+    // Page table (last positional accessor; the ring factory appends a q placeholder here).
+    tt::tt_metal::TensorAccessorArgs(paged ? tensors.page_table->mesh_tensor() : q.mesh_tensor())
+        .append_to(reader_ct);
     std::vector<uint32_t> writer_ct = common_ct;
     tt::tt_metal::TensorAccessorArgs(out.mesh_tensor()).append_to(writer_ct);
     tt::tt_metal::TensorAccessorArgs(out.mesh_tensor()).append_to(writer_ct);  // block maxima off: placeholder accessor
@@ -200,6 +231,11 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     kernel_args.synthesize_gate = args.synthesize_gate;
     kernel_args.gate_scale_bits = gate_scale_bits;
     kernel_args.block_cyclic = block_cyclic_compile_args(args, Tt);
+    kernel_args.paged = paged ? 1u : 0u;
+    kernel_args.paged_tpb_log2 = paged_tpb_log2;
+    kernel_args.paged_pt_row_entries = pt_row_entries;
+    kernel_args.paged_user_tiles = paged_user_tiles;
+    kernel_args.cb_pt = cb_pt;
     const auto named = kernel_args.named();
     const std::unordered_map<std::string, uint32_t> named_args(named.begin(), named.end());
     const std::string kdir = "ttnn/cpp/ttnn/operations/experimental/indexer_score/device/kernels/";
@@ -227,7 +263,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
 
     // One core identity per kernel; geometry and multicast axes are shared.
     // Indexed-cache k page offset + valid kv_len, baked at miss and re-applied each dispatch (both hash-excluded).
-    const auto [k_batch_page_offset, kv_len_tiles] = persistent_cache_args(args, k);
+    const auto [k_batch_page_offset, kv_len_tiles] = persistent_cache_args(args, tensors);
     std::vector<uint32_t> reader_values(indexer_common::reader::Count, 0u);
     const std::array<uint32_t, 6> reader_prefix = {
         q.mesh_buffer().address(),
@@ -237,6 +273,9 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
         k_batch_page_offset,
         kv_len_tiles};
     std::copy(reader_prefix.begin(), reader_prefix.end(), reader_values.begin());
+    if (paged) {
+        reader_values[indexer_common::reader::PageTable] = tensors.page_table->mesh_buffer().address();
+    }
     append_multicast_axes(reader_values, phys);
     tt::tt_metal::SetCommonRuntimeArgs(program, reader_id, reader_values);
     tt::tt_metal::SetCommonRuntimeArgs(
@@ -299,16 +338,19 @@ void IndexerScoreProgramFactory::override_runtime_arguments(
     // Re-apply all hash-excluded runtime values on a hit: buffer addresses, cache_batch_idx / kv_len, and
     // chunk_start (per-coordinate, from the stored device_index).
     const uint32_t Sq = tensors.q.logical_shape()[2];
-    const auto [k_batch_page_offset, kv_len_tiles] = persistent_cache_args(args, tensors.k);
+    const auto [k_batch_page_offset, kv_len_tiles] = persistent_cache_args(args, tensors);
     // Refresh the uniform reader block once per dispatch, then copy it to each program.
     // Fused-only slots stay zero on the single-chip/unfused path.
-    const std::array<uint32_t, indexer_common::reader::Count> reader_values = {
+    std::array<uint32_t, indexer_common::reader::Count> reader_values = {
         tensors.q.mesh_buffer().address(),
         tensors.k.mesh_buffer().address(),
         tensors.weights.mesh_buffer().address(),
         0u,
         k_batch_page_offset,
         kv_len_tiles};
+    if (tensors.has_page_table()) {
+        reader_values[indexer_common::reader::PageTable] = tensors.page_table->mesh_buffer().address();
+    }
     const uint32_t out_address = out.mesh_buffer().address();
     for (auto& [range, shared] : cached.shared_variables) {
         auto& program = cached.workload.get_programs().at(range);

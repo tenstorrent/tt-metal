@@ -43,7 +43,8 @@ constexpr uint32_t k_tile_bytes = get_tile_size(cb_k);     // k: bf16, bfp8_b or
 
 // Positional compile-time args after the common ones are the TensorAccessors: q, k, w, the fused ring's local K
 // shard (a q placeholder on the classic path), then the chunk-start metadata, cache-slot metadata and
-// real-token end accessors (placeholders when unused). Everything else is a named arg.
+// real-token end accessors (placeholders when unused), then the page table (a placeholder unless paged).
+// Everything else is a named arg.
 constexpr auto q_args = TensorAccessorArgs<num_common_ct_args>();
 constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
 constexpr auto w_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
@@ -53,6 +54,7 @@ constexpr auto kl_args = TensorAccessorArgs<w_args.next_compile_time_args_offset
 constexpr auto meta_args = TensorAccessorArgs<kl_args.next_compile_time_args_offset()>();
 constexpr auto slot_meta_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
 constexpr auto vend_args = TensorAccessorArgs<slot_meta_args.next_compile_time_args_offset()>();
+constexpr auto pt_args = TensorAccessorArgs<vend_args.next_compile_time_args_offset()>();
 
 constexpr uint32_t k_mcast_on = get_named_compile_time_arg_val("k_mcast");
 constexpr uint32_t q_mcast_on = get_named_compile_time_arg_val("q_mcast");  // covers q and w (shared row mcast)
@@ -117,6 +119,21 @@ constexpr uint32_t slot_cache_extent = get_named_compile_time_arg_val("slot_cach
 // exactly the scalar path's min(end_pos, ceil32(actual_end)); absent, the bound stays the padded-window end.
 constexpr uint32_t vend_rt_base = get_named_compile_time_arg_val("vend_rt_base");
 
+// Page-table mode (host: indexer_score_dsa page_table). k is a block pool; the logical k tile G = batch_tile_offset +
+// seq_tile (a global tile in the wide form, where batch_tile_offset is 0) splits as user b = G / user_tiles, tile
+// t = G % user_tiles and lives at physical tile pt[b][t >> log2(tpb)] * tpb + (t & (tpb - 1)). paged_pt_row_entries
+// is W, the table stride per user; paged_user_tiles is S/32; cb_pt is the L1 scratch for the table window.
+// Only the k-reading cores load the table. Classic and contiguous only.
+constexpr bool paged = get_named_compile_time_arg_val("paged") != 0;
+constexpr uint32_t paged_tpb_log2 = get_named_compile_time_arg_val("paged_tpb_log2");
+constexpr uint32_t pt_row_entries = get_named_compile_time_arg_val("paged_pt_row_entries");
+// Divisor of the table mapping: 1 when unpaged (the host passes 0) so the unused PagedK members still compile.
+constexpr uint32_t user_tiles = paged ? get_named_compile_time_arg_val("paged_user_tiles") : 1u;
+constexpr uint32_t cb_pt = get_named_compile_time_arg_val("cb_pt");
+constexpr uint32_t null_tile = 0xFFFFFFFFu;  // physical_tile result for a null-block table entry
+constexpr uint32_t pt_align_entries = 16;    // 64 B DRAM read alignment / sizeof(int32)
+static_assert(!paged || (!block_cyclic && !fused_ring_enabled), "page-table mode is classic and contiguous only");
+
 // Thin alias over the shared block-cyclic invP map (tt::block_cyclic, block_cyclic_remap.hpp): identity for
 // contiguous K, invP for the per-SP-shard block-cyclic layout. One name shared between the non-fused reader and
 // the fused dual-source reads (both read byte-identically).
@@ -124,6 +141,71 @@ FORCE_INLINE uint32_t bc_ktile(uint32_t L) {
     return tt::block_cyclic::
         logical_to_physical_page<block_cyclic, bc_chunk_local, bc_sp, bc_shard_stride_gap, bc_slab_stride_gap>(L);
 }
+/** Window of one page-table row covering the entries a band's k tiles touch (one L1 scratch, one read per band).
+ *  A band whose tiles cross a user boundary (wide form) has no single row: its tiles read one aligned entry group
+ *  each instead. Only used when `paged`. */
+struct PagedK {
+    decltype(TensorAccessor(pt_args, 0u, 0u)) pt;
+    uint32_t window_l1;  // 64 B aligned scratch
+    uint32_t origin;     // flat entry index (b * W + col) of window[0]
+    uint32_t batch_tile_offset;
+    bool crosses_users;
+
+    /** Load the entries for logical seq tiles [first_tile, first_tile + n_tiles) of batch offset `batch_off`. */
+    void load(Noc noc, uint32_t batch_off, uint32_t first_tile, uint32_t n_tiles) {
+        batch_tile_offset = batch_off;
+        const uint32_t g0 = batch_off + first_tile;
+        const uint32_t g1 = g0 + n_tiles - 1;
+        const uint32_t b0 = g0 / user_tiles;
+        crosses_users = (g1 / user_tiles) != b0;
+        if (crosses_users) {
+            return;
+        }
+        const uint32_t t0 = g0 - b0 * user_tiles;
+        const uint32_t t1 = g1 - b0 * user_tiles;
+        const uint32_t c0 = t0 >> paged_tpb_log2;
+        uint32_t c1 = t1 >> paged_tpb_log2;
+        c1 = c1 < pt_row_entries ? c1 : pt_row_entries - 1;
+        const uint32_t cs = c0 & ~(pt_align_entries - 1);
+        noc.async_read(
+            pt,
+            CoreLocalMem<uint32_t>(window_l1),
+            (c1 - cs + 1) * sizeof(uint32_t),
+            {.page_id = b0, .offset_bytes = cs * static_cast<uint32_t>(sizeof(uint32_t))},
+            {});
+        noc.async_read_barrier();
+        invalidate_l1_cache();
+        origin = b0 * pt_row_entries + cs;
+    }
+
+    /** Physical k tile of logical seq tile `seq_tile` (inside the loaded band), or null_tile when its table entry is
+     *  0 (vLLM's null block: no data, the flat form held zeros there). */
+    uint32_t physical_tile(Noc noc, uint32_t seq_tile) const {
+        constexpr uint32_t tpb_mask = (1u << paged_tpb_log2) - 1;
+        const uint32_t g = batch_tile_offset + seq_tile;
+        const uint32_t b = g / user_tiles;
+        const uint32_t t = g - b * user_tiles;
+        const uint32_t col = t >> paged_tpb_log2;
+        uint32_t block;
+        if (crosses_users) {
+            const uint32_t cs = col & ~(pt_align_entries - 1);
+            const uint32_t n = pt_row_entries - cs < pt_align_entries ? pt_row_entries - cs : pt_align_entries;
+            noc.async_read(
+                pt,
+                CoreLocalMem<uint32_t>(window_l1),
+                n * sizeof(uint32_t),
+                {.page_id = b, .offset_bytes = cs * static_cast<uint32_t>(sizeof(uint32_t))},
+                {});
+            noc.async_read_barrier();
+            invalidate_l1_cache();
+            block = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(window_l1)[col - cs];
+        } else {
+            block = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(window_l1)[b * pt_row_entries + col - origin];
+        }
+        return block == 0 ? null_tile : (block << paged_tpb_log2) + (t & tpb_mask);
+    }
+};
+
 // Receiver rectangle / sender coordinates derived from the shared physical axes and core identity.
 struct McastDir {
     uint32_t role;            // McastRole: none (DRAM read), sender (read + mcast), receiver (wait for mcast)
@@ -391,6 +473,17 @@ inline void read_ktile_dims(Noc noc, const Acc& acc, uint32_t addr, uint32_t k_c
     }
 }
 
+/** Zero one k tile's head_dim_tiles pages at the k chunk slot of column `k_col` (a null-block tile: no DRAM read). The
+ *  zeros come from the NoC zero-write path (local L1 source), done before returning. A tile's dim pages are
+ *  k_tiles_per_unit slots apart in the chunk (k_chunk_tile), so each is zeroed on its own. */
+inline void zero_ktile_dims(Noc noc, uint32_t addr, uint32_t k_col) {
+    for (uint32_t dim_tile = 0; dim_tile < head_dim_tiles; ++dim_tile) {
+        noc.async_write_zeros(
+            CoreLocalMem<uint32_t>(addr + k_chunk_tile(k_col, dim_tile) * k_tile_bytes), k_tile_bytes);
+    }
+    noc.write_zeros_l1_barrier();
+}
+
 /** k chunk [k_tiles_in_unit][head_dim_tiles], role-aware (k col mcast). ONE chunk / ONE mcast handshake. */
 template <typename KAcc>
 inline void read_k_chunk(
@@ -399,16 +492,30 @@ inline void read_k_chunk(
     uint32_t k_tile_start,
     uint32_t k_tiles_in_unit,
     const McastDir& k_dir,
-    uint32_t k_batch_page_offset) {
+    uint32_t k_batch_page_offset,
+    [[maybe_unused]] PagedK& paged_k) {
     // Reserves/pushes the full k_chunk_tiles (keeps the 2-chunk ring half-aligned) but reads only the
     // k_tiles_in_unit valid cols (pad slots stale, compute masks them). k_batch_page_offset = indexed-cache
     // slot shift; 0 when not indexed.
     read_block_or_mcast<cb_k, k_mcast_on, k_send_sem, k_recv_sem, k_valid_sem>(
         noc, k_chunk_tiles, k_chunk_tiles * k_tile_bytes, k_dir, [&](uint32_t addr) {
+            if constexpr (paged) {
+                // Paged: k_batch_page_offset is the LOGICAL tile offset of the batch; map each tile through the table.
+                paged_k.load(noc, k_batch_page_offset, k_tile_start, k_tiles_in_unit);
+            }
             for (uint32_t k_col = 0; k_col < k_tiles_in_unit; ++k_col) {
                 // bc_ktile: identity for contiguous K; invP(logical seq tile) for the per-SP-shard block-cyclic layout.
                 const uint32_t seq_tile = bc_ktile(k_tile_start + k_col);
-                read_ktile_dims(noc, k_acc, addr, k_col, k_batch_page_offset + seq_tile * head_dim_tiles);
+                if constexpr (paged) {
+                    const uint32_t phys = paged_k.physical_tile(noc, seq_tile);
+                    if (phys == null_tile) {
+                        zero_ktile_dims(noc, addr, k_col);
+                    } else {
+                        read_ktile_dims(noc, k_acc, addr, k_col, phys * head_dim_tiles);
+                    }
+                } else {
+                    read_ktile_dims(noc, k_acc, addr, k_col, k_batch_page_offset + seq_tile * head_dim_tiles);
+                }
             }
         });
 }
@@ -621,6 +728,22 @@ void kernel_main() {
     const auto w_acc = TensorAccessor(w_args, w_addr, bf16_tile_bytes);
 
     Noc noc;
+    // Paged mode only: the page-table window scratch belongs to this reader for the whole run (reserved, never
+    // pushed). Unpaged, the accessor is the unused q placeholder and the window is never touched.
+    PagedK paged_k{
+        TensorAccessor(
+            pt_args,
+            paged ? get_common_arg_val<uint32_t>(indexer_common::reader::PageTable) : 0u,
+            paged ? pt_row_entries * 4 : bf16_tile_bytes),
+        0,
+        0,
+        0,
+        false};
+    if constexpr (paged) {
+        CircularBuffer cb_pt_scratch(cb_pt);
+        cb_pt_scratch.reserve_back(1);
+        paged_k.window_l1 = (cb_pt_scratch.get_write_ptr() + 63) & ~63u;
+    }
 
     // The gate exists only on the fused branch. Passing a pointer into one shared loop keeps all fused runtime
     // argument reads behind if constexpr, so the regular binary never touches the fused-only tail.
@@ -688,7 +811,8 @@ void kernel_main() {
                         read_w_group(noc, w_acc, q_row_start, q_dir);
                     }
                     if (span.k_tiles() != 0) {
-                        read_k_chunk(noc, k_acc, span.k_tile_start(), span.k_tiles(), k_dir, k_batch_page_offset);
+                        read_k_chunk(
+                            noc, k_acc, span.k_tile_start(), span.k_tiles(), k_dir, k_batch_page_offset, paged_k);
                     }
                 }
                 // Expand the gate columns once the group's first k chunk is published (compute's gate fold waits on
