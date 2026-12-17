@@ -9540,6 +9540,77 @@ landed; sub84_m32 and l70_ff2_p4k re-measured.** Branch tcheda/automatmul-w32 (h
   83.4 us), burst 288.7-296.6 against 311.5-312.3 (0.93-0.95); Galaxy in place 400.54 / 400.53 against 434.47 / 434.31
   (0.922), prep 409.89 / 409.93 (0.944).
 
+**W32B (2026-12-17): the stock in1 strips chain priced at its read concurrency (I1CONC); the read-ahead block 0
+(RA0) measured and held.** Branch tcheda/automatmul-w32 (head 81f523e31b1 + this; merged with tcheda/automatmul
+491ebfadc3f, the fabric bit).
+- **Zones on the in1 sender itself (exabox 289020, QB2 p03t06 d0, tree w32b_81f523e31b1; w32bz_zones.py on the
+  container's JIT kernels: I1_RSV slot wait, I1_ISS / I1_ERD / I1_LRD strip issue, I1_BAR read barrier, I1_SEM
+  receivers' semaphore, I1_MC multicast + flush, I1_FLG flag + push; AICLK stamped before and after every profiled
+  arm: 1.350 on all 16).** w32_m1024's stock pick (2D 4/6 ibw 8 1x2, 11 senders), steady blocks (medians over the 11
+  senders, cycles): read 6.56 k (issue start to barrier end), semaphore 42, multicast + flush 3.54 k (priced 3.72 k),
+  flag 53, issue 0.92 k (inside the read), period 10.46 k (wo2, the same arm last: 10.53 k). Priced before: 12.84 k
+  (rd1 8.73 k at all 11 readers' 240 B/clk + mc1 3.72 k + L1 0.38 k). **The missing mechanism: the senders do not read
+  at the same time.** Each sender's read takes rho = read / period of its period (its read duty); while one multicasts
+  the others read, and the time-average number of senders reading during a sender's read is 7.40 (wo2 7.11), not 11.
+  Block 0 alone (every sender starts at once) reads at 10.3 of 11. The other cells: l8_down_p1k stock (compute-bound)
+  6.2-7.1 of 11, l8_qkv_p1k (10 senders) 8.7, w32 forced 8x8 / 6x8 / 4x8 grids 5.4 of 8 / 4.0 of 6 / 2.6 of 4; the
+  read-ahead sender reads ~11 of 11 (its read stream is back to back).
+- **Price (cost2d.cpp `R1Conc`, I1CONC).** rd1 (In1Pre::eval) is the max of terms shared by the readers reading at
+  once (the row-0 aggregate's bytes, the busiest door's and response link's work of every reader's block) and the
+  reader's own (its column link, its requests in series). With c of the nbx readers reading at once, a reader shares
+  the row-0 aggregate with c - 1 others (R0_BCLK at c readers, linear between its entries: the same _noc.Sim table) and
+  the busiest door / response link carries c / nbx of their block's work while it reads; its own terms are unchanged:
+  rd(c) = max(own, tot (c / nbx) / R0(c), occ c / nbx, rl c / nbx), rd(nbx) = rd1. c = 1 + (nbx - 1) rho, rho = rd /
+  lam: IN0_CONC's form for the in0 rows (W7), now for the in1 columns. In simple_span every in1 loop (stock chain 15,
+  its slot loop 16, the read-ahead stream 10 and pacing 12, its last interval) takes rd at the loop's trial period lam
+  (`at_lam`, non-increasing in lam: Lam keeps one root); the fill (block 0) keeps rd1 (all read at once). The fixed
+  point rho = rd(rho) / lam is solved in closed form (`sup_c`: the largest rho with F(rho) >= rho is the largest of each
+  term's, each a quadratic in c per R0_BCLK segment); no constant added. Bounds: simple_lb takes each in1 read at one
+  reader (c = 1) and adds the period's floor (lam >= t_blk and the stock chain's own root, `chain_root`, lam = max(iss1,
+  L1 + rd(lam)) + mc1; read-ahead: rd1): min(A0, B0) + (nbt - 2) lam + 2 t_blk or the slot form fill + (j0 + 1) t_blk +
+  (nbt - 1 - j0) lam, whichever is smaller; the grid bound (lb_span) the same with (nbt - nslot) lam + nslot t_blk.
+  Untransposed strips only (not il, not generic L1 reads); the transposed program and its fabric-bit NoC1 split are
+  unchanged (one door pass gives eval's value and the parts: `R1Conc::of`). Debug hook `2D_I1CONC=0`: as before.
+- **Model against the zones (cycles).** w32 stock: concurrency 7.1 (measured 7.4 / 7.1), read 6.6 k (6.56 k), period
+  10.6 k (10.46-10.53 k; per sender 9.9-12.0 k: the west end x 1 reads slowest, 8.1 k a block, open below). Timed
+  (288857, sustained): w32 stock QB2 89.43 us measured, priced 98.40 -> **89.15**; Galaxy 120.97, 133.97 -> **124.83**;
+  l8_down_p1k QB2 prep stock 112.76 / read-ahead (ibw 14) 114.32: priced 126.03 / 124.64 -> **123.30 / 124.64** (the
+  order now right), Galaxy in place 133.47 / 136.27: 144.58 / 138.38 -> **135.65 / 138.38**, prep 138.45 / 141.06:
+  152.22 / 147.31 -> **143.29 / 147.31**. The read-ahead minus stock difference is now priced as measured (QB2 prep ibw
+  16: +1.47 priced, +1.4 measured; Galaxy in place +2.73 / +2.8 us). Not reproduced: QB2 in place, where the stock
+  sender is the slower one on the device (115.2 vs 113.3-113.7, job 288894) and still priced the faster; the pick
+  there stays the stock one (the head's, not a move). Small grids (forced, w32): 8x8 period priced 12.0 k against 12.7 k,
+  6x8 7.4 k against 8.7 k, 4x8 10.4 k against 12.1 k: at 2.6-5.4 readers reading, each reader moves 38-41 B / clk
+  where R0_BCLK's few-reader entries give 46-51 (open, no pick there: every 2D strips pick has 10-12 senders).
+- **The read-ahead block 0 (RA0).** Its block-0 read end per sender (same job): QB2 l8_down prep ibw 16 the west
+  senders x 1-5 land 6.9-10.5 k later than with the stock sender (x 1: 23.7 k against 13.2 k), the east ones (x 7, 12,
+  13, 15) not later; ibw 14 +4.5 k at most; in place +1.2 k / +3.7 k at most; w32 ibw 4 +1.2 k. Mechanism (BLK-1b's): the
+  read-ahead issues block 1 right after block 0, the row-0 NoC0 requests merge along row 0 toward each door column and
+  each merge's round robin serves its own reader as much as everything before it, so a reader's block 0 is overtaken by
+  the block 1 of the readers between it and the column, less the column's first-in-first-out queue (4 DOOR_RD +
+  REQ_VC_BUF per hop to the door row). Priced as `In1Pre::ra0_frac` (per sender and door column, the downstream block-1
+  bytes less the queue, over the column's block bytes, x rd1) on the read-ahead fill, behind debug hook `2D_RA0=1`,
+  **default off**: on, it adds 3-6 us (QB2) / 10 us (Galaxy) to l8_down's read-ahead prices where the device shows the
+  read-ahead within -1.9 .. +2.8 us of the stock sender, and the accuracy set's read-ahead records move from +0.045 to
+  +0.054 mean |log error| (42 configs); bs_cm_m256 prep would move to GATHER. The block-0 lateness does not reach the
+  span one for one: the stock sender's slowest (west) reader lags every block by the same merge mechanism (8.1 k against
+  6.6 k), a term the one-chain price does not carry either; both are to be priced together (open, W32B-1).
+- **Offline (harness, 332 cases; base = tcheda/automatmul 491ebfadc3f).** Moves: w32_m1024 to the read-ahead pick (as
+  W32: QB2 81.37, Galaxy 107.02 priced; the stock one now 89.15 / 124.83); **l8_down_p1k keeps the head's pick on both
+  platforms and layouts** (2D 4/12 (QB2) / 4/11 (Galaxy) ibw 16 1x4 stock: QB2 122.19 / 123.30, Galaxy 135.65 /
+  143.29); new moves, read-ahead -> stock at pcm 2 (the read-ahead sender's earlier domain): q27_o_p512 QB2 2/15 ibw 12
+  -> ibw 16 (38.62 / 39.79), Galaxy 2/14 ibw 12 -> 16 (49.91; prep from 10x8 2/16 ibw 12: 54.31), ttt8_ff1_p512 Galaxy
+  2/10 ibw 8 -> 16 (125.67), ws_p512 2/6 ibw 16 (QB2 33.51, Galaxy 45.17), q27_qkvg_p2k QB2 in place chunk 0 2/11 ibw 16
+  (265.12). Price-only: ttt8_ff1_p512 QB2 (109.07 -> 107.45, the same stock pick). The old picks are reproduced
+  bit-identically by `AMM_DEBUG=2D_I1CONC=0,2D_RAPCM=0` (332 cases: 0 changed), the device's old arm. Per-die sets (498,
+  d1-d3): the same cells only. Warm planning <= 80 ms (2 parallel; the head 75). DRAM audit (830 runs): 0 exposed,
+  doors OK. Accuracy set (551 configs): **mean |log error| 0.0385 -> 0.0374, rms 0.0570 -> 0.0558**; the 16 configs it
+  changes 0.069 -> 0.032 (w32 stock QB2 +0.10 -> 0.00, Galaxy +0.11 -> +0.04 / +0.07, l8_down +0.02..+0.09 ->
+  -0.02..+0.05); the one worse, w32 ibw 16 1x3 stock QB2 +0.009 -> -0.064. The set's 2D records now pin the in1 sender
+  (AMM_2D_FORCE's tenth field: 0 at pcm > 2, every record ran before W32; at pcm <= 2 the pre-W32 planner's choice):
+  without the pin the reprice let the W32 planner swap in the read-ahead sender (w32 4/6/8 1x2 priced 82.27 against its
+  stock 98.40), which hid the stock chain's +10 % (the W32 accuracy line above is unpinned).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
