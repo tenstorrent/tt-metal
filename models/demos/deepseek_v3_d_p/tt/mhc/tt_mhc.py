@@ -130,9 +130,10 @@ def _streams(x, n):
 
 
 def _cols(t, k):
-    """The k single-column slices of [1,1,T,k], each broadcastable across a stream's C."""
-    T = t.shape[-2]
-    return [ttnn.slice(t, [0, 0, 0, j], [1, 1, T, j + 1]) for j in range(k)]
+    """Split [1,1,T,k] into k broadcastable [1,1,T,1] coefficients."""
+    # Move k outside the tiled dimensions once. Slicing individual columns on
+    # the last axis otherwise untilizes and retilizes every nonzero offset.
+    return ttnn.split(ttnn.permute(t, (0, 3, 2, 1)), [1] * k, dim=1)
 
 
 def _mix(streams, coeffs):
