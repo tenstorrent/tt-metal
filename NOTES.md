@@ -206,3 +206,19 @@ candidate: a level step behind an off key), the fix + CPU test, ROWS note, revie
 - Step 2 DONE: `tt-project/t2073/export2073.py` (committed); copies in the private `listen/` folder; ROWS-export.md sent with `ttp note` (about 14:22 PST). No verdict (files for a listen).
 - Step 3 DONE: ROWS-words.md (from records, recognizer text only, proposals not run) sent with `ttp note` at 14:27 PST.
 - Step 1: blx04 job 461 running; `both` and `plain` rows on disk at 14:26 PST. If it exits 7 with arms missing, send the same spec again (clips on disk are skipped). Then the AFTER THE JOB list above.
+
+## 14:35 PST 12-17 (run 8461): job 461 read; FIRST note sent; step 4 (Flash 8 forwards) ordered
+- Job 461 (voice1): done, exit 0, 207.6 s, box hours recorded. Out: /home/smarton/fasth3/data/t2073/out/voice1/<arm>-s42.*
+  (both = job 432 bit for bit). Reader rows: $P/rows-words-voice1.jsonl (5 arms) + job432-control in $P/rows-words.jsonl;
+  signal rows in $P/rows-signal.json (labels v1-*); frames $P/frames-voice1.png (looked at).
+- Result: every arm at the no-voice level. M4 likeness: both 0.02, plain (authors' supported form) -0.01, first -0.03,
+  last 0.15, nokf 0.02, plainboth 0.07 (no-voice clips read -0.07..0.15); pitch 256-281 Hz against the reference's 125 Hz.
+  No input or placement loses the voice: no key to build. FIRST note sent 14:31 PST.
+- Limits to state: same seed 42 in all arms, same start noise only within (both, nokf) and (plain, first, last): picture
+  noise is drawn first (pipeline_minimax_h3.py:739-779). plain / plainboth run without the balanced pins
+  (pipeline_minimax_h3_flash.py:434, 524). Rungs: both 79872, plain/first/last/nokf 76800, plainboth 81920.
+- read-voice1b.rc is 255 (last ssh session), rows-voice1b.jsonl on the reader host holds 4 whole rows.
+- Update 14:31 PST: step 4 = one blx04 job, Flash at 8 forwards on job 432's form and noise (seed 42 first, 43-44 and the
+  no-voice twin if the limit allows); rows + word-window listening copies; milestone flash-8fwd-rows due 16:30 PST.
+- Left: (1) submit the 8-forward job; (2) ROWS-voice.md note + receipt voice-lost-rows; (3) 8-forward rows note + receipt;
+  (4) rm /home/smarton/fasth3/data/t2073/stage-v1b; tp-commit --check; result.json (see the list in the 14:27 section).
