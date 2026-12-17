@@ -81,12 +81,16 @@ def _resolve_lora_args() -> Tuple[List[LoRASpec], List[LoRASpec], float]:
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), False)],
 )
 @pytest.mark.parametrize(
-    "mesh_device, device_params, pipeline_overrides",
+    "mesh_device, device_params, pipeline_config",
     [
-        [(2, 4), WanPipelineI2VLora.get_device_params((2, 4)), {}],
-        [(4, 8), WanPipelineI2VLora.get_device_params((4, 8)), {}],
+        [(2, 4), WanPipelineI2VLora.get_device_params((2, 4)), WanPipelineI2VLora.get_pipeline_config((2, 4))],
+        [(4, 8), WanPipelineI2VLora.get_device_params((4, 8)), WanPipelineI2VLora.get_pipeline_config((4, 8))],
         # Only the 4x32 row traces, so only it carves the trace region out of DRAM.
-        [(4, 32), WanPipelineI2VLora.get_device_params((4, 32), trace_region_size=150_000_000), {}],
+        [
+            (4, 32),
+            WanPipelineI2VLora.get_device_params((4, 32), trace_region_size=150_000_000),
+            WanPipelineI2VLora.get_pipeline_config((4, 32)),
+        ],
     ],
     ids=["2x4", "4x8_ring", "4x32"],
     indirect=["mesh_device", "device_params"],
@@ -104,7 +108,7 @@ def _resolve_lora_args() -> Tuple[List[LoRASpec], List[LoRASpec], float]:
 )
 def test_pipeline_inference(
     mesh_device,
-    pipeline_overrides,
+    pipeline_config,
     width,
     height,
     no_prompt,
@@ -145,7 +149,8 @@ def test_pipeline_inference(
         width=width,
         num_frames=num_frames,
         cfg_enabled=cfg_enabled,
-        config_overrides={**pipeline_overrides, "boundary_ratio": boundary_ratio},
+        pipeline_config=pipeline_config,
+        config_overrides={"boundary_ratio": boundary_ratio},
     )
     pipeline = WanPipelineI2VLora(
         device=mesh_device,

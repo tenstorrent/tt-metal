@@ -147,13 +147,23 @@ LINEAR = ttnn.Topology.Linear
 
 
 @pytest.mark.parametrize(
-    "mesh_device, device_params, pipeline_overrides, traced",
+    "mesh_device, device_params, pipeline_config, traced",
     [
-        [(4, 8), WanPipeline.get_device_params((4, 8), **REQ_EXACT), {}, False],
-        [(4, 8), WanPipeline.get_device_params((4, 8), trace_region_size=_TRACE_REGION_SIZE, **REQ_EXACT), {}, True],
+        [(4, 8), WanPipeline.get_device_params((4, 8), **REQ_EXACT), WanPipeline.get_pipeline_config((4, 8)), False],
+        [
+            (4, 8),
+            WanPipeline.get_device_params((4, 8), trace_region_size=_TRACE_REGION_SIZE, **REQ_EXACT),
+            WanPipeline.get_pipeline_config((4, 8)),
+            True,
+        ],
         # Line vs ring (experiment).
-        [(4, 8), WanPipeline.get_device_params((4, 8), fabric_config=LINE, **REQ_EXACT), {"topology": LINEAR}, False],
-        [(2, 4), WanPipeline.get_device_params((2, 4), **REQ_EXACT), {}, False],
+        [
+            (4, 8),
+            WanPipeline.get_device_params((4, 8), fabric_config=LINE, **REQ_EXACT),
+            WanPipeline.get_pipeline_config((4, 8), topology=LINEAR),
+            False,
+        ],
+        [(2, 4), WanPipeline.get_device_params((2, 4), **REQ_EXACT), WanPipeline.get_pipeline_config((2, 4)), False],
     ],
     ids=["4x8_ring", "4x8_traced_ring", "4x8_line", "2x4"],
     indirect=["mesh_device", "device_params"],
@@ -163,7 +173,7 @@ LINEAR = ttnn.Topology.Linear
 def test_wan_dbcache_ab(
     *,
     mesh_device: ttnn.MeshDevice,
-    pipeline_overrides: dict,
+    pipeline_config: dict,
     traced: bool,
     width: int,
     height: int,
@@ -179,7 +189,7 @@ def test_wan_dbcache_ab(
 
     config = WanPipelineConfig.default(
         mesh_shape=mesh_device.shape,
-        **pipeline_overrides,
+        pipeline_config=pipeline_config,
         checkpoint_name="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
         height=height,
         width=width,

@@ -37,7 +37,6 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
 from models.tt_dit.pipelines.wan.dbcache import WanDBCacheConfig
 from models.tt_dit.pipelines.wan.pipeline_wan import WanPipelineConfig
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt, WanPipelineI2V
@@ -151,28 +150,45 @@ def _flow_shifts() -> list[float | None]:
 
 LINE = ttnn.FabricConfig.FABRIC_1D
 LINEAR = ttnn.Topology.Linear
-DP = WanPipelineI2V.get_device_params
-TRACE = _TRACE_REGION_SIZE
-# sp on mesh axis 0 (2 chips), tp on axis 1 (4 chips), 1 link, FSDP.
-LOUDBOX_FSDP = {
-    "num_links": 1,
-    "is_fsdp": True,
-    "dit_parallel_config": DiTParallelConfig.from_tuples(cfg=(1, 0), sp=(2, 0), tp=(4, 1)),
-    "vae_parallel_config": VaeHWParallelConfig.from_tuples(height=(4, 1), width=(2, 0)),
-    "encoder_parallel_config": EncoderParallelConfig.from_tuple((4, 1)),
-}
 
 
 @pytest.mark.parametrize(
-    "mesh_device, device_params, pipeline_overrides, traced",
+    "mesh_device, device_params, pipeline_config, traced",
     [
         # I2V's Blackhole 4x8 config (test_pipeline_wan.py skips the 4x8 ring for I2V).
-        [(4, 8), DP((4, 8), fabric_config=LINE, **REQ_EXACT), {"topology": LINEAR}, False],
-        [(4, 8), DP((4, 8), fabric_config=LINE, trace_region_size=TRACE, **REQ_EXACT), {"topology": LINEAR}, True],
-        [(4, 8), DP((4, 8), **REQ_EXACT), {}, False],
-        [(2, 4), DP((2, 4), **REQ_EXACT), {}, False],
+        [
+            (4, 8),
+            WanPipelineI2V.get_device_params((4, 8), fabric_config=LINE, **REQ_EXACT),
+            WanPipelineI2V.get_pipeline_config((4, 8), topology=LINEAR),
+            False,
+        ],
+        [
+            (4, 8),
+            WanPipelineI2V.get_device_params(
+                (4, 8), fabric_config=LINE, trace_region_size=_TRACE_REGION_SIZE, **REQ_EXACT
+            ),
+            WanPipelineI2V.get_pipeline_config((4, 8), topology=LINEAR),
+            True,
+        ],
+        [
+            (4, 8),
+            WanPipelineI2V.get_device_params((4, 8), **REQ_EXACT),
+            WanPipelineI2V.get_pipeline_config((4, 8)),
+            False,
+        ],
+        [
+            (2, 4),
+            WanPipelineI2V.get_device_params((2, 4), **REQ_EXACT),
+            WanPipelineI2V.get_pipeline_config((2, 4)),
+            False,
+        ],
         # FSDP over all 8 chips: 832x1104 on the Loudbox OOMs in the transformer with the TP-2 layout.
-        [(2, 4), DP((2, 4), **REQ_EXACT), LOUDBOX_FSDP, False],
+        [
+            (2, 4),
+            WanPipelineI2V.get_device_params((2, 4), **REQ_EXACT),
+            WanPipelineI2V.get_pipeline_config((2, 4), sp_axis=0, tp_axis=1, num_links=1, is_fsdp=True),
+            False,
+        ],
     ],
     ids=["4x8_line", "4x8_traced_line", "4x8_ring", "2x4", "2x4_fsdp"],
     indirect=["mesh_device", "device_params"],
@@ -182,7 +198,7 @@ LOUDBOX_FSDP = {
 def test_wan_i2v_dbcache_ab(
     *,
     mesh_device: ttnn.MeshDevice,
-    pipeline_overrides: dict,
+    pipeline_config: dict,
     traced: bool,
     width: int,
     height: int,
@@ -212,7 +228,7 @@ def test_wan_i2v_dbcache_ab(
 
     config = WanPipelineConfig.default(
         mesh_shape=mesh_device.shape,
-        **pipeline_overrides,
+        pipeline_config=pipeline_config,
         checkpoint_name="Wan-AI/Wan2.2-I2V-A14B-Diffusers",
         model_type="i2v",
         height=height,

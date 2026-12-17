@@ -16,12 +16,16 @@ LINEAR = ttnn.Topology.Linear
 
 
 @pytest.mark.parametrize(
-    "mesh_device, device_params, pipeline_overrides",
+    "mesh_device, device_params, pipeline_config",
     [
-        [(2, 4), WanPipeline.get_device_params((2, 4)), {}],
-        [(4, 8), WanPipeline.get_device_params((4, 8)), {}],
+        [(2, 4), WanPipeline.get_device_params((2, 4)), WanPipeline.get_pipeline_config((2, 4))],
+        [(4, 8), WanPipeline.get_device_params((4, 8)), WanPipeline.get_pipeline_config((4, 8))],
         # Line vs ring (experiment).
-        [(4, 8), WanPipeline.get_device_params((4, 8), fabric_config=LINE), {"topology": LINEAR}],
+        [
+            (4, 8),
+            WanPipeline.get_device_params((4, 8), fabric_config=LINE),
+            WanPipeline.get_pipeline_config((4, 8), topology=LINEAR),
+        ],
     ],
     ids=["2x4", "4x8_ring", "4x8_line"],
     indirect=["mesh_device", "device_params"],
@@ -37,7 +41,7 @@ LINEAR = ttnn.Topology.Linear
         "resolution_720p",
     ],
 )
-def test_stability(mesh_device, pipeline_overrides, width, height):
+def test_stability(mesh_device, pipeline_config, width, height):
     parent_mesh = mesh_device
     mesh_device = parent_mesh.create_submesh(parent_mesh.shape)
     # Test parameters
@@ -67,7 +71,7 @@ def test_stability(mesh_device, pipeline_overrides, width, height):
         height=height,
         width=width,
         num_frames=num_frames,
-        config_overrides=pipeline_overrides,
+        pipeline_config=pipeline_config,
     )
 
     while True:

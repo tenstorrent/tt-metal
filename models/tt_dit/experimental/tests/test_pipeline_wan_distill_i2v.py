@@ -20,10 +20,10 @@ from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), False)],
 )
 @pytest.mark.parametrize(
-    "mesh_device, device_params, pipeline_overrides",
+    "mesh_device, device_params, pipeline_config",
     [
         # BH Galaxy 4x8 Ring — sole supported config in the first Distill PR.
-        [(4, 8), WanDistillPipelineI2V.get_device_params((4, 8)), {}],
+        [(4, 8), WanDistillPipelineI2V.get_device_params((4, 8)), WanDistillPipelineI2V.get_pipeline_config((4, 8))],
     ],
     ids=["4x8_ring"],
     indirect=["mesh_device", "device_params"],
@@ -41,7 +41,7 @@ from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt
 )
 def test_pipeline_inference(
     mesh_device,
-    pipeline_overrides,
+    pipeline_config,
     width,
     height,
     no_prompt,
@@ -65,7 +65,7 @@ def test_pipeline_inference(
         height=height,
         width=width,
         num_frames=num_frames,
-        config_overrides=pipeline_overrides,
+        pipeline_config=pipeline_config,
     )
 
     prompt = "The cat in the hat runs up the hill to the house."
@@ -134,9 +134,9 @@ def test_pipeline_inference(
 
 
 @pytest.mark.parametrize(
-    "mesh_device, device_params, pipeline_overrides",
+    "mesh_device, device_params, pipeline_config",
     [
-        [(4, 8), WanDistillPipelineI2V.get_device_params((4, 8)), {}],
+        [(4, 8), WanDistillPipelineI2V.get_device_params((4, 8)), WanDistillPipelineI2V.get_pipeline_config((4, 8))],
     ],
     ids=["4x8_ring"],
     indirect=["mesh_device", "device_params"],
@@ -150,7 +150,7 @@ def test_pipeline_inference(
 )
 def test_pipeline_inference_random_weights(
     mesh_device,
-    pipeline_overrides,
+    pipeline_config,
     width,
     height,
 ):
@@ -170,7 +170,7 @@ def test_pipeline_inference_random_weights(
             height=height,
             width=width,
             num_frames=num_frames,
-            config_overrides=pipeline_overrides,
+            pipeline_config=pipeline_config,
         )
     finally:
         os.environ.pop("TT_DIT_RANDOM_WEIGHTS", None)

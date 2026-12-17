@@ -57,12 +57,20 @@ def _parse_size(text: str) -> tuple[int, int]:
 
 
 @pytest.mark.parametrize(
-    "mesh_device, device_params, pipeline_overrides",
+    "mesh_device, device_params, pipeline_config",
     [
         # One bucket, 480p.
-        [(2, 2), WanPipeline.get_device_params((2, 2), trace_region_size=_TRACE_PER_BUCKET, **REQ_EXACT), {}],
+        [
+            (2, 2),
+            WanPipeline.get_device_params((2, 2), trace_region_size=_TRACE_PER_BUCKET, **REQ_EXACT),
+            WanPipeline.get_pipeline_config((2, 2)),
+        ],
         # Two buckets, 480p and 720p.
-        [(4, 8), WanPipeline.get_device_params((4, 8), trace_region_size=2 * _TRACE_PER_BUCKET, **REQ_EXACT), {}],
+        [
+            (4, 8),
+            WanPipeline.get_device_params((4, 8), trace_region_size=2 * _TRACE_PER_BUCKET, **REQ_EXACT),
+            WanPipeline.get_pipeline_config((4, 8)),
+        ],
     ],
     ids=["2x2", "4x8_ring"],
     indirect=["mesh_device", "device_params"],
@@ -74,7 +82,7 @@ def test_wan_resolutions(
     model: str,
     monkeypatch: pytest.MonkeyPatch,
     mesh_device: ttnn.MeshDevice,
-    pipeline_overrides: dict,
+    pipeline_config: dict,
 ) -> None:
     if not ttnn.device.is_blackhole():
         pytest.skip("the resolution presets are for Blackhole meshes")
@@ -101,7 +109,7 @@ def test_wan_resolutions(
     pipeline_class = WanPipelineI2V if i2v else WanPipeline
     config = WanPipelineConfig.default(
         mesh_shape=mesh_device.shape,
-        **pipeline_overrides,
+        pipeline_config=pipeline_config,
         model_type=model,
         checkpoint_name=f"Wan-AI/Wan2.2-{model.upper()}-A14B-Diffusers",
         num_frames=num_frames,

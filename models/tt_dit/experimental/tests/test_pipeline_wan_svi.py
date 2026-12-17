@@ -183,10 +183,10 @@ def _touch(path) -> str:
 
 
 @pytest.mark.parametrize(
-    "mesh_device, device_params, pipeline_overrides",
+    "mesh_device, device_params, pipeline_config",
     [
-        [(2, 4), WanPipelineSVI.get_device_params((2, 4)), {}],
-        [(4, 8), WanPipelineSVI.get_device_params((4, 8)), {}],
+        [(2, 4), WanPipelineSVI.get_device_params((2, 4)), WanPipelineSVI.get_pipeline_config((2, 4))],
+        [(4, 8), WanPipelineSVI.get_device_params((4, 8)), WanPipelineSVI.get_pipeline_config((4, 8))],
     ],
     ids=["2x4", "4x8_ring"],
     indirect=["mesh_device", "device_params"],
@@ -204,7 +204,7 @@ def _touch(path) -> str:
 )
 def test_long_video(
     mesh_device,
-    pipeline_overrides,
+    pipeline_config,
     width,
     height,
     regime,
@@ -218,7 +218,7 @@ def test_long_video(
             height=config.height,
             width=config.width,
             num_frames=config.num_frames,
-            config_overrides=pipeline_overrides,
+            pipeline_config=pipeline_config,
         ),
         **_pipeline_kwargs(config),
     )

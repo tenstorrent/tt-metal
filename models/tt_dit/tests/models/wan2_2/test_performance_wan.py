@@ -17,7 +17,6 @@ from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 from models.tt_dit.pipelines.events import profiler_event_callback
 from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import WanPipelineI2V
-from models.tt_dit.pipelines.wan.quant_config import QuantConfig
 from models.tt_dit.utils import vbench_bundle
 from models.tt_dit.utils.vbench_bundle import GatePrompt
 from models.tt_dit.utils.video import export_to_video
@@ -58,17 +57,29 @@ LINEAR = ttnn.Topology.Linear
 
 
 @pytest.mark.parametrize(
-    "mesh_device, device_params, pipeline_overrides",
+    "mesh_device, device_params, pipeline_config",
     [
-        [(2, 2), WanPipeline.get_device_params((2, 2), **REQ_EXACT), {}],
-        [(2, 4), WanPipeline.get_device_params((2, 4), **REQ_EXACT), {}],
+        [(2, 2), WanPipeline.get_device_params((2, 2), **REQ_EXACT), WanPipeline.get_pipeline_config((2, 2))],
+        [(2, 4), WanPipeline.get_device_params((2, 4), **REQ_EXACT), WanPipeline.get_pipeline_config((2, 4))],
         # bf8 weights+activations, LoFi linear, bf8 HiFi2 SDPA.
-        [(2, 4), WanPipeline.get_device_params((2, 4), **REQ_EXACT), {"quant_config": QuantConfig.all_bf8_lofi()}],
-        [(4, 8), WanPipeline.get_device_params((4, 8), **REQ_EXACT), {}],
+        [
+            (2, 4),
+            WanPipeline.get_device_params((2, 4), **REQ_EXACT),
+            WanPipeline.get_pipeline_config((2, 4), quant="bf8_lofi"),
+        ],
+        [(4, 8), WanPipeline.get_device_params((4, 8), **REQ_EXACT), WanPipeline.get_pipeline_config((4, 8))],
         # Line vs ring (experiment).
-        [(4, 8), WanPipeline.get_device_params((4, 8), fabric_config=LINE, **REQ_EXACT), {"topology": LINEAR}],
+        [
+            (4, 8),
+            WanPipeline.get_device_params((4, 8), fabric_config=LINE, **REQ_EXACT),
+            WanPipeline.get_pipeline_config((4, 8), topology=LINEAR),
+        ],
         # The traced run captures one denoising trace per expert.
-        [(4, 32), WanPipeline.get_device_params((4, 32), trace_region_size=150_000_000, **REQ_EXACT), {}],
+        [
+            (4, 32),
+            WanPipeline.get_device_params((4, 32), trace_region_size=150_000_000, **REQ_EXACT),
+            WanPipeline.get_pipeline_config((4, 32)),
+        ],
     ],
     ids=["2x2", "2x4", "2x4_bf8", "4x8_ring", "4x8_line", "4x32"],
     indirect=["mesh_device", "device_params"],
@@ -96,7 +107,7 @@ def test_pipeline_performance(
     *,
     vbench_after_device: list,  # first, so it is torn down after mesh_device
     mesh_device: ttnn.MeshDevice,
-    pipeline_overrides: dict,
+    pipeline_config: dict,
     model_type: str,
     width: int,
     height: int,
@@ -147,7 +158,7 @@ def test_pipeline_performance(
         height=height,
         width=width,
         num_frames=num_frames,
-        config_overrides=pipeline_overrides,
+        pipeline_config=pipeline_config,
     )
     topology, num_links, is_fsdp = config.topology, config.num_links, config.is_fsdp
 

@@ -21,7 +21,6 @@ import ttnn
 from models.tt_dit.pipelines.events import log_event_section
 from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt, WanPipelineI2V
-from models.tt_dit.pipelines.wan.quant_config import QuantConfig
 from models.tt_dit.tests.dataset_eval.clip_encoder import CLIPEncoder
 from models.tt_dit.utils import vbench_bundle
 from models.tt_dit.utils.vbench import assert_vbench_quality
@@ -115,16 +114,24 @@ LINEAR = ttnn.Topology.Linear
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), False)],
 )
 @pytest.mark.parametrize(
-    "mesh_device, device_params, pipeline_overrides",
+    "mesh_device, device_params, pipeline_config",
     [
-        [(2, 2), WanPipeline.get_device_params((2, 2), **REQ_EXACT), {}],
-        [(2, 4), WanPipeline.get_device_params((2, 4), **REQ_EXACT), {}],
+        [(2, 2), WanPipeline.get_device_params((2, 2), **REQ_EXACT), WanPipeline.get_pipeline_config((2, 2))],
+        [(2, 4), WanPipeline.get_device_params((2, 4), **REQ_EXACT), WanPipeline.get_pipeline_config((2, 4))],
         # bf8 weights+activations, LoFi linear, bf8 HiFi2 SDPA.
-        [(2, 4), WanPipeline.get_device_params((2, 4), **REQ_EXACT), {"quant_config": QuantConfig.all_bf8_lofi()}],
-        [(4, 8), WanPipeline.get_device_params((4, 8), **REQ_EXACT), {}],
+        [
+            (2, 4),
+            WanPipeline.get_device_params((2, 4), **REQ_EXACT),
+            WanPipeline.get_pipeline_config((2, 4), quant="bf8_lofi"),
+        ],
+        [(4, 8), WanPipeline.get_device_params((4, 8), **REQ_EXACT), WanPipeline.get_pipeline_config((4, 8))],
         # Line vs ring (T2V experiment; I2V's Blackhole 4x8 config).
-        [(4, 8), WanPipeline.get_device_params((4, 8), fabric_config=LINE, **REQ_EXACT), {"topology": LINEAR}],
-        [(4, 32), WanPipeline.get_device_params((4, 32), **REQ_EXACT), {}],
+        [
+            (4, 8),
+            WanPipeline.get_device_params((4, 8), fabric_config=LINE, **REQ_EXACT),
+            WanPipeline.get_pipeline_config((4, 8), topology=LINEAR),
+        ],
+        [(4, 32), WanPipeline.get_device_params((4, 32), **REQ_EXACT), WanPipeline.get_pipeline_config((4, 32))],
     ],
     ids=["2x2", "2x4", "2x4_bf8", "4x8_ring", "4x8_line", "4x32"],
     indirect=["mesh_device", "device_params"],
@@ -144,7 +151,7 @@ LINEAR = ttnn.Topology.Linear
 def test_pipeline_inference(
     vbench_after_device: list,  # first, so it is torn down after mesh_device
     mesh_device,
-    pipeline_overrides,
+    pipeline_config,
     width,
     height,
     model_type,
@@ -164,7 +171,7 @@ def test_pipeline_inference(
         height=height,
         width=width,
         num_frames=num_frames,
-        config_overrides=pipeline_overrides,
+        pipeline_config=pipeline_config,
     )
 
     # The BH 4x8 ring and the bf8 LoFi rows were only brought up for T2V.
