@@ -16,6 +16,9 @@
 #include "ckernel.h"
 #include "experimental/kernel_args.h"
 #include "two_pass_read_stats.h"
+#ifdef GN_DISTRIBUTED_AG
+#include "api/scratchpad.h"
+#endif
 
 void kernel_main() {
     constexpr std::uint32_t num_mcast_cores = get_arg(args::num_mcast_cores);
@@ -40,31 +43,18 @@ void kernel_main() {
     constexpr std::uint32_t num_channels_per_group = get_arg(args::num_channels_per_group);
     constexpr std::uint32_t num_rows_per_group = get_arg(args::num_rows_per_group);
 
-    // The GN_DISTRIBUTED_AG blocks in this file are not converted to Metal 2.0 named bindings: no
-    // Metal 2.0 factory defines GN_DISTRIBUTED_AG, and the op that does still binds the legacy copy
-    // of this kernel (welford_reader_mcast_sender_unary_gn.cpp). They keep the legacy positional
-    // argument layout and must be converted when that op moves to this file.
 #ifdef GN_DISTRIBUTED_AG
-    // Fabric all-gather (cross-device Chan merge over cluster_axis). ring_size == 1 never sets
-    // GN_DISTRIBUTED_AG, so the fused op's local path compiles this file's stock text verbatim.
-    constexpr uint32_t ring_size = get_named_compile_time_arg_val("ring_size");
-    constexpr uint32_t stick_bytes = get_named_compile_time_arg_val("stick_bytes");
-    constexpr uint32_t num_chunks_per_device = get_named_compile_time_arg_val("num_chunks_per_device");
-    constexpr uint32_t fwd_arrival_sem_id = get_named_compile_time_arg_val("fwd_arrival_sem_id");
-    constexpr uint32_t go_sem_id = get_named_compile_time_arg_val("go_sem_id");
-    constexpr uint32_t packet_cb_id = get_named_compile_time_arg_val("packet_cb_id");
-    constexpr uint32_t stats_local_cb_id = get_named_compile_time_arg_val("stats_local_cb_id");
-    constexpr uint32_t stats_gathered_cb_id = get_named_compile_time_arg_val("stats_gathered_cb_id");
+    // Fabric all-gather (cross-device Chan merge over cluster_axis), set by
+    // experimental/ccl/dit_fused_distributed_groupnorm for ring_size > 1.
+    constexpr uint32_t ring_size = get_arg(args::ring_size);
+    constexpr uint32_t stick_bytes = get_arg(args::stick_bytes);
+    constexpr uint32_t num_chunks_per_device = get_arg(args::num_chunks_per_device);
     // Per-device element count per group, the per-subgroup COUNT_PER_VALUE for the cross-device
     // combine. num_rows_per_group is PER CORE, so scale by the mcast-group core count.
     constexpr uint32_t count_per_device = num_channels_per_group * num_rows_per_group * num_mcast_cores;
     // The gathered stats sticks are bf16 [mean, var] pairs; an fp32 stats CB would need a different
     // stick layout and stride. Fail the build rather than silently misread the gather.
-    static_assert(
-        get_named_compile_time_arg_val("stats_is_fp32") == 0,
-        "GN_DISTRIBUTED_AG requires bf16 stats CBs (stats_is_fp32 == 0)");
-    // Appended after src0's positional accessor block.
-    constexpr auto stats_dram_args = TensorAccessorArgs<decltype(src0_args)::next_compile_time_args_offset()>();
+    static_assert(get_arg(args::stats_is_fp32) == 0, "GN_DISTRIBUTED_AG requires bf16 stats DFBs (stats_is_fp32 == 0)");
 #endif
 
     const uint32_t start_id = get_arg(args::start_id);
@@ -200,20 +190,21 @@ void kernel_main() {
 
 #ifdef GN_DISTRIBUTED_AG
     // ---- Fabric all-gather setup ----
-    const uint32_t fabric_base = noc_arg_base + 2u * num_mcast_cores;
-    const uint32_t stats_dram_addr = get_arg_val<uint32_t>(fabric_base + 0);
-    const uint32_t fwd_x = get_arg_val<uint32_t>(fabric_base + 1);
-    const uint32_t fwd_y = get_arg_val<uint32_t>(fabric_base + 2);
-    const uint32_t my_slot = get_arg_val<uint32_t>(fabric_base + 3);
-    const uint32_t my_forwarder_index = get_arg_val<uint32_t>(fabric_base + 4);
-    DataflowBuffer dfb_packet(packet_cb_id);
-    DataflowBuffer dfb_stats_local(stats_local_cb_id);
-    DataflowBuffer dfb_stats_gathered(stats_gathered_cb_id);
-    Semaphore<> fwd_arrival_sem(fwd_arrival_sem_id);
-    Semaphore<> go_sem(go_sem_id);
-    // The packet CB is created on the whole grid, so the forwarder's copy is at this same address.
-    const uint32_t fwd_packet_buf_addr = dfb_packet.get_write_ptr();
-    const auto stats_dram = TensorAccessor(stats_dram_args, stats_dram_addr);
+    const uint32_t fwd_x = get_arg(args::fwd_noc_x);
+    const uint32_t fwd_y = get_arg(args::fwd_noc_y);
+    const uint32_t my_slot = get_arg(args::my_slot);
+    const uint32_t my_forwarder_index = get_arg(args::my_forwarder_index);
+    Scratchpad<uint32_t> packet_buf(scratch::packet);
+    Scratchpad<uint32_t> stats_local(scratch::stats_local);
+    Scratchpad<uint32_t> stats_gathered(scratch::stats_gathered);
+    Semaphore<> fwd_arrival_sem(sem::arrival);
+    Semaphore<> go_sem(sem::go);
+    // The packet scratchpad is at the same address on every master and on the forwarder.
+    const uint32_t fwd_packet_buf_addr =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(packet_buf.local_mem()));
+    const uint32_t stats_local_addr =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(stats_local.local_mem()));
+    const auto stats_dram = TensorAccessor(tensor::stats_dram);
 #endif
 
 #if defined(READER_REPACK) and defined(TILIZE_IN)
@@ -322,9 +313,7 @@ void kernel_main() {
 
 #ifdef GN_DISTRIBUTED_AG
         // Per-device stats stick (bf16 [mean, var] per group), staged for the fabric AG.
-        dfb_stats_local.reserve_back(1);
-        volatile tt_l1_ptr uint16_t* stick_u16 =
-            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dfb_stats_local.get_write_ptr());
+        volatile tt_l1_ptr uint16_t* stick_u16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(stats_local_addr);
 
         // Batched intra-device handshake: wait ONCE for every receiver to have published ALL of its
         // groups' partials (each receiver signals once, after its per-group loop). The mcast-back is
@@ -500,26 +489,23 @@ void kernel_main() {
         // master's sub-stick, ring-gather every device's, and Chan-merge into the GLOBAL stat.
 
         // 1. Publish this master's sub-stick to the forwarder packet buffer + signal arrival.
-        dfb_stats_local.push_back(1);
-        dfb_stats_local.wait_front(1);
         UnicastEndpoint fwd_ep;
         noc.async_write(
-            CoreLocalMem<uint32_t>(dfb_stats_local.get_read_ptr()),
+            CoreLocalMem<uint32_t>(stats_local_addr),
             fwd_ep,
             stick_bytes,
             {},
             {.noc_x = fwd_x, .noc_y = fwd_y, .addr = fwd_packet_buf_addr + my_slot * stick_bytes});
         noc.async_write_barrier();
         fwd_arrival_sem.up(noc, fwd_x, fwd_y, 1);
-        dfb_stats_local.pop_front(1);
 
         // 2. Wait for the ring gather to land in DRAM (forwarder increments our go-sem).
         go_sem.wait_min(1);
         go_sem.set(0);
 
-        // 3. Read the ring_size sub-sticks (our slot) from DRAM into the gathered CB.
-        dfb_stats_gathered.reserve_back(ring_size);
-        const uint32_t gbase = dfb_stats_gathered.get_write_ptr();
+        // 3. Read the ring_size sub-sticks (our slot) from DRAM into the gathered scratchpad.
+        const uint32_t gbase =
+            static_cast<uint32_t>(local_mem::detail::AddressAccess::address(stats_gathered.local_mem()));
         for (uint32_t d = 0; d < ring_size; d++) {
             const uint32_t page_idx = d * num_chunks_per_device + my_forwarder_index;
             noc.async_read(
@@ -530,10 +516,8 @@ void kernel_main() {
                 {});
         }
         noc.async_read_barrier();
-        dfb_stats_gathered.push_back(ring_size);
 
         // 4. Chan-merge the ring_size per-device stats per group; overwrite dfb_ex_global.
-        dfb_stats_gathered.wait_front(ring_size);
         auto gathered_u16 = reinterpret_cast<volatile uint16_t*>(gbase);
         constexpr uint32_t stick_stride_u16 = stick_bytes / 2;  // uint16 elements per device stick
         auto out_ptr = global_base_ptr;
@@ -550,7 +534,6 @@ void kernel_main() {
             (void)ckernel::load_blocking(p_out_vars);
             out_ptr += 2 * single_tile_size_bytes;
         }
-        dfb_stats_gathered.pop_front(ring_size);
 
         // Batched mcast-back: broadcast the whole dfb_ex_global region (the GLOBAL stat for every
         // group) to the receiver cores in one shot, then release them with one semaphore multicast.
