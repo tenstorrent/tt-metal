@@ -108,22 +108,13 @@ void apply_statistics_inplace(const uint32_t cb_attention_weights, const uint32_
 // matches the forward's. Leaves SrcA configured for cb_intermediates; the callers reconfigure before their next FPU op.
 // Must be called inside a tile_regs_acquire/commit block, after matmul + mask.
 void apply_softmax_statistics_on_dst(const uint32_t scores_reg, const uint32_t cb_intermediates) {
-#ifdef SDPA_HIGH_PRECISION
     const uint32_t lse_reg = scores_reg + 1U;
 
+#ifdef SDPA_HIGH_PRECISION
     reconfig_data_format_srca(cb_intermediates);
     copy_init(cb_intermediates);
     copy_tile(cb_intermediates, /* tile_idx */ 0, lse_reg);
-
-    sub_binary_tile_init();
-    sub_binary_tile(scores_reg, lse_reg, scores_reg);
-
-    // The accurate FP32 exp, as the forward uses (apply_exp_inplace_and_find_exp_sum), so P here matches the forward's.
-    exp_tile_init</* approx */ false>();
-    exp_tile</* approx */ false>(scores_reg);
 #else
-    const uint32_t lse_reg = scores_reg + 1U;
-
     // Reconfigure only SrcB for the B2D broadcast (Float32 intermediates).
     // SrcA is left as-is from the preceding matmul to preserve its format.
     reconfig_data_format_srcb(cb_intermediates);
@@ -137,10 +128,16 @@ void apply_softmax_statistics_on_dst(const uint32_t scores_reg, const uint32_t c
         cb_intermediates)));
 
     unary_bcast<BroadcastType::COL>(cb_intermediates, /* tile_idx */ 0, lse_reg);
+#endif
 
     sub_binary_tile_init();
     sub_binary_tile(scores_reg, lse_reg, scores_reg);
 
+#ifdef SDPA_HIGH_PRECISION
+    // The accurate FP32 exp, as the forward uses (apply_exp_inplace_and_find_exp_sum), so P here matches the forward's.
+    exp_tile_init</* approx */ false>();
+    exp_tile</* approx */ false>(scores_reg);
+#else
     sdpa_exp_tile_init();
     sdpa_exp_tile(scores_reg);
 #endif
@@ -170,7 +167,7 @@ void compute_u_scalar_row(
     /* their TF32 remainder */ const uint32_t cb_u_lo) {
     static_assert(PackLocal || PackOutput, "compute_u_scalar_row: the result must be packed somewhere");
 #ifdef SDPA_HIGH_PRECISION
-    static_assert(PackLocal, "compute_u_scalar_row: high_precision corrects u in the grad_Q K/V loop");
+    static_assert(PackLocal, "compute_u_scalar_row: high_precision corrects u in the K/V loop");
     const uint32_t accum_register = 0;
     const uint32_t hi_register = 1U;
     // 1. Per-column partial sums of dO * O over the feature tiles, in FP32 DST.
@@ -522,67 +519,25 @@ void load_dp_minus_u_fp32(
 //   - dP = grad_attn_weights (gradient from dO @ V^T)
 //   - u = u_scalar_row (per-row sum: sum(dO * O))
 //   - scale = 1/sqrt(d_k) applied here for numerical stability in subsequent matmuls
-// SDPA_HIGH_PRECISION: dP - u is formed in FP32 on the SFPU (load_dp_minus_u_fp32), and dS is also accumulated over
-// the row's key tiles into cb_ds_sum for finalize_grad_query_row.
+// SDPA_HIGH_PRECISION: dP - u is formed in FP32 on the SFPU (load_dp_minus_u_fp32); cb_u_scalar_row then holds u in
+// every column.
 void compute_grad_scores(
     const uint32_t cb_grad_attn_weights,
     const uint32_t cb_attention_weights,
     const uint32_t cb_u_scalar_row,
     const uint32_t scaler_bits,
-    /* output */ const uint32_t cb_grad_scores,
-    /* running sum of dS over the row's key tiles (L1 accumulate) */ const uint32_t cb_ds_sum,
-    const bool ds_sum_first) {
+    /* output */ const uint32_t cb_grad_scores) {
+    cb_wait_front(cb_grad_attn_weights, onetile);
+    cb_wait_front(cb_u_scalar_row, onetile);
+
+    const uint32_t grad_reg = 0;
+    const uint32_t attn_weights_reg = 1U;
+
+    tile_regs_acquire();
 #ifdef SDPA_HIGH_PRECISION
-    cb_wait_front(cb_grad_attn_weights, onetile);
-    cb_wait_front(cb_u_scalar_row, onetile);
-
-    const uint32_t grad_reg = 0;
-    const uint32_t attn_weights_reg = 1U;
-
-    tile_regs_acquire();
     load_dp_minus_u_fp32(cb_grad_attn_weights, cb_u_scalar_row, grad_reg, attn_weights_reg + 1U, cb_grad_scores);
-
     reconfig_data_format_srca(cb_u_scalar_row, cb_attention_weights);
-    copy_init(cb_attention_weights, /*transpose=*/0);
-    copy_tile(cb_attention_weights, /* tile_idx */ 0, /* register idx */ attn_weights_reg);
-
-    mul_binary_tile_init();
-    mul_binary_tile(grad_reg, attn_weights_reg, grad_reg);
-
-    binop_with_scalar_tile_init();
-    mul_unary_tile(grad_reg, scaler_bits);
-
-    tile_regs_commit();
-
-    tile_regs_wait();
-    cb_reserve_back(cb_grad_scores, onetile);
-    // 2-arg pack_reconfig: skip reprogram if new PACK format matches the previously-configured one.
-    pack_reconfig_data_format(cb_grad_attn_weights, cb_grad_scores);
-    pack_tile(grad_reg, cb_grad_scores);
-    // dS summed over the row's key tiles, elementwise; finalize_grad_query_row reduces it to the row sums.
-    if (ds_sum_first) {
-        cb_reserve_back(cb_ds_sum, onetile);
-        pack_tile(grad_reg, cb_ds_sum);
-    } else {
-        pack_reconfig_l1_acc(true);
-        pack_tile(grad_reg, cb_ds_sum);
-        pack_reconfig_l1_acc(false);
-        cb_pop_front(cb_ds_sum, onetile);
-        cb_reserve_back(cb_ds_sum, onetile);
-    }
-    tile_regs_release();
-    cb_push_back(cb_grad_scores, onetile);
-    cb_push_back(cb_ds_sum, onetile);
 #else
-    (void)cb_ds_sum;  // high-precision mode only
-    (void)ds_sum_first;
-    cb_wait_front(cb_grad_attn_weights, onetile);
-    cb_wait_front(cb_u_scalar_row, onetile);
-
-    const uint32_t grad_reg = 0;
-    const uint32_t attn_weights_reg = 1U;
-
-    tile_regs_acquire();
     reconfig_data_format(cb_grad_attn_weights, cb_u_scalar_row);
     sub_bcast_cols_init(cb_grad_attn_weights, cb_u_scalar_row);
     sub_tiles_bcast_cols(
@@ -593,6 +548,7 @@ void compute_grad_scores(
         grad_reg);
 
     reconfig_data_format_srca(cb_grad_attn_weights, cb_attention_weights);
+#endif
     copy_init(cb_attention_weights, /*transpose=*/0);
     copy_tile(cb_attention_weights, /* tile_idx */ 0, /* register idx */ attn_weights_reg);
 
@@ -611,7 +567,6 @@ void compute_grad_scores(
     pack_tile(grad_reg, cb_grad_scores);
     tile_regs_release();
     cb_push_back(cb_grad_scores, onetile);
-#endif
 }
 
 // KV-kernel variant of the softmax backward: computes dS and, from the same DST acquire
@@ -643,7 +598,6 @@ void compute_grad_scores_and_transposes(
     const uint32_t scaler_bits,
     /* output dS^T */ const uint32_t cb_grad_scores_transposed,
     /* output P^T */ const uint32_t cb_attn_weights_transposed) {
-#ifdef SDPA_HIGH_PRECISION
     cb_wait_front(cb_grad_attn_weights, onetile);
     cb_wait_front(cb_attention_weights, onetile);
     cb_wait_front(cb_u_scalar_row, onetile);
@@ -652,54 +606,11 @@ void compute_grad_scores_and_transposes(
     const uint32_t attn_weights_reg = 1U;
 
     tile_regs_acquire();
+#ifdef SDPA_HIGH_PRECISION
     load_dp_minus_u_fp32(
         cb_grad_attn_weights, cb_u_scalar_row, grad_reg, attn_weights_reg + 1U, cb_grad_scores_transposed);
-
     reconfig_data_format_srca(cb_u_scalar_row, cb_attention_weights);
-    copy_init(cb_attention_weights);
-    copy_tile(cb_attention_weights, /* tile_idx */ 0, /* register idx */ attn_weights_reg);
-
-    mul_binary_tile_init();
-    mul_binary_tile(grad_reg, attn_weights_reg, grad_reg);
-
-    binop_with_scalar_tile_init();
-    mul_unary_tile(grad_reg, scaler_bits);
-
-    // In-place 32-bit tile transposes (DST holds FP32; one init serves both calls).
-    transpose_dest_init</* is_32bit */ true>(cb_attention_weights);
-    transpose_dest</* is_32bit */ true>(grad_reg);  // dS -> dS^T
-    if constexpr (PackAttnWeightsTransposed) {
-        transpose_dest</* is_32bit */ true>(attn_weights_reg);  // P  -> P^T
-    }
-
-    tile_regs_commit();
-
-    tile_regs_wait();
-    cb_reserve_back(cb_grad_scores_transposed, onetile);
-    if constexpr (PackAttnWeightsTransposed) {
-        cb_reserve_back(cb_attn_weights_transposed, onetile);
-    }
-    // 2-arg pack_reconfig: skip reprogram if new PACK format matches the previously-configured one.
-    pack_reconfig_data_format(cb_grad_attn_weights, cb_grad_scores_transposed);
-    pack_tile(grad_reg, cb_grad_scores_transposed);
-    if constexpr (PackAttnWeightsTransposed) {
-        pack_reconfig_data_format(cb_grad_scores_transposed, cb_attn_weights_transposed);
-        pack_tile(attn_weights_reg, cb_attn_weights_transposed);
-    }
-    tile_regs_release();
-    cb_push_back(cb_grad_scores_transposed, onetile);
-    if constexpr (PackAttnWeightsTransposed) {
-        cb_push_back(cb_attn_weights_transposed, onetile);
-    }
 #else
-    cb_wait_front(cb_grad_attn_weights, onetile);
-    cb_wait_front(cb_attention_weights, onetile);
-    cb_wait_front(cb_u_scalar_row, onetile);
-
-    const uint32_t grad_reg = 0;
-    const uint32_t attn_weights_reg = 1U;
-
-    tile_regs_acquire();
     reconfig_data_format(cb_grad_attn_weights, cb_u_scalar_row);
     sub_bcast_cols_init(cb_grad_attn_weights, cb_u_scalar_row);
     sub_tiles_bcast_cols(
@@ -710,6 +621,7 @@ void compute_grad_scores_and_transposes(
         grad_reg);
 
     reconfig_data_format_srca(cb_grad_attn_weights, cb_attention_weights);
+#endif
     copy_init(cb_attention_weights);
     copy_tile(cb_attention_weights, /* tile_idx */ 0, /* register idx */ attn_weights_reg);
 
@@ -745,7 +657,6 @@ void compute_grad_scores_and_transposes(
     if constexpr (PackAttnWeightsTransposed) {
         cb_push_back(cb_attn_weights_transposed, onetile);
     }
-#endif
 }
 
 // grad_V-only counterpart of compute_grad_scores_and_transposes: P^T for dV = P^T @ dO, without dP, u or dS.
@@ -783,6 +694,8 @@ void compute_attn_weights_transposed(
 // Computes gradient w.r.t. Query tensor: dQ = dS @ K
 // where dS = scaled gradient w.r.t. scores (already includes 1/sqrt(d_k) scaling).
 // Uses L1 accumulation to accumulate across sequence blocks (do_accumulate=true).
+// PopScores = false leaves dS in cb_grad_scores for another matmul (SDPA_HIGH_PRECISION's dS row sums).
+template <bool PopScores = true>
 void update_grad_query(
     const uint32_t cb_grad_scores,
     const uint32_t cb_key,
@@ -831,7 +744,9 @@ void update_grad_query(
     }
 
     cb_push_back(cb_grad_query_accum, tiles_per_row);
-    cb_pop_front(cb_grad_scores, onetile);
+    if constexpr (PopScores) {
+        cb_pop_front(cb_grad_scores, onetile);
+    }
 }
 
 // Computes gradient w.r.t. Value tensor: dV = P^T @ dO
@@ -951,17 +866,12 @@ void update_grad_key(
 // End of a query row: make each row of dS sum to zero, as the exact softmax backward does.
 // dS = scale * P (dP - u) with u = rowsum(dO * O) sums to zero per row only if O came from the same P; the forward's
 // P @ V reads P at TF32, so it does not exactly, and in dQ = sum_j dS_j K_j the leftover row sum r multiplies the keys
-// (large in peaked rows). With u' = sum_j P_j dP_j = u + r / scale (sum_j P_j = 1):
-//   dQ' = dQ - r * sum_j P_j K_j        (written to cb_grad_query)
-//   u'  = u + r / scale                 (sent to the KV kernel, so its dS sums to zero too)
-// r is reduced exactly (hi + lo, as in compute_u_scalar_row) into every column. PackU: send u' (only when the KV
-// kernel asked for u).
-template <uint32_t inv_scaler_bits, bool PackU>
+// (large in peaked rows). r is taken as dS @ K reads dS (TF32, through the FPU): dS @ ones per K tile, accumulated in
+// cb_r by the K/V loop, in every column. With u' = sum_j P_j dP_j = u + r / scale (sum_j P_j = 1):
+//   dQ' = dQ - r * sum_j P_j K_j        (written to cb_grad_query; WriteGradQuery)
+//   u'  = u + r / scale                 (sent to the KV kernel, so its dS sums to zero too; PackU)
+template <uint32_t inv_scaler_bits, bool PackU, bool WriteGradQuery>
 void finalize_grad_query_row(
-    const uint32_t cb_ds_sum,            // UnpackToDestFp32: running dS sum
-    const uint32_t cb_ds_default,        // scratch, default unpack mode
-    const uint32_t cb_lo,                // scratch
-    const uint32_t cb_ones,              // all-ones reduction tile
     const uint32_t cb_r,                 // UnpackToDestFp32: r in every column
     const uint32_t cb_u_exact,           // UnpackToDestFp32: u in every column
     const uint32_t cb_u_scaler_output,   // to the KV kernel
@@ -969,60 +879,9 @@ void finalize_grad_query_row(
     const uint32_t cb_pk_accum,          // UnpackToDestFp32: sum_j P_j K_j
     const uint32_t cb_grad_query,        // output dQ
     const uint32_t tiles) {
-    // 1. A default-mode copy of the dS sum (its TF32 value is what the FPU reads).
-    cb_wait_front(cb_ds_sum, onetile);
-    cb_reserve_back(cb_ds_default, onetile);
-    tile_regs_acquire();
-    reconfig_data_format_srca(cb_ds_sum);
-    copy_init(cb_ds_sum);
-    copy_tile(cb_ds_sum, 0, 0);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_reconfig_data_format(cb_ds_default);
-    pack_tile(0, cb_ds_default);
-    tile_regs_release();
-    cb_push_back(cb_ds_default, onetile);
-
-    // 2. lo = exact - TF32 value.
-    cb_wait_front(cb_ds_default, onetile);
-    cb_reserve_back(cb_lo, onetile);
-    tile_regs_acquire();
-    reconfig_data_format_srca(cb_ds_sum);
-    copy_init(cb_ds_sum);
-    copy_tile(cb_ds_sum, 0, 0);
-    reconfig_data_format_srca(cb_ds_sum, cb_ds_default);
-    copy_init(cb_ds_default);
-    copy_tile(cb_ds_default, 0, 1);
-    sub_binary_tile_init();
-    sub_binary_tile(0, 1, 0);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_reconfig_data_format(cb_ds_default, cb_lo);
-    pack_tile(0, cb_lo);
-    tile_regs_release();
-    cb_push_back(cb_lo, onetile);
-    cb_pop_front(cb_ds_sum, onetile);
-
-    // 3. r = rowsum(hi) + rowsum(lo), in every column.
-    cb_wait_front(cb_lo, onetile);
-    cb_reserve_back(cb_r, onetile);
-    tile_regs_acquire();
-    reconfig_data_format(cb_ds_default, cb_ones);
-    matmul_init(cb_ds_default, cb_ones, /* transpose */ 0);
-    matmul_tiles(cb_ds_default, cb_ones, 0, 0, 0);
-    reconfig_data_format_srca(cb_ds_default, cb_lo);
-    matmul_tiles(cb_lo, cb_ones, 0, 0, 0);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_reconfig_data_format(cb_r);
-    pack_tile(0, cb_r);
-    tile_regs_release();
-    cb_push_back(cb_r, onetile);
-    cb_pop_front(cb_ds_default, onetile);
-    cb_pop_front(cb_lo, onetile);
-
-    // 4. u' = u + r / scale for the KV kernel.
     cb_wait_front(cb_r, onetile);
+
+    // u' = u + r / scale for the KV kernel.
     if constexpr (PackU) {
         cb_reserve_back(cb_u_scaler_output, onetile);
         tile_regs_acquire();
@@ -1044,34 +903,36 @@ void finalize_grad_query_row(
         cb_push_back(cb_u_scaler_output, onetile);
     }
 
-    // 5. dQ' = dQ - r * (P K).
-    cb_wait_front(cb_grad_query_accum, tiles);
-    cb_wait_front(cb_pk_accum, tiles);
-    cb_reserve_back(cb_grad_query, tiles);
-    pack_reconfig_data_format(cb_grad_query);
-    for (uint32_t t = 0; t < tiles; ++t) {
-        tile_regs_acquire();
-        reconfig_data_format_srca(cb_grad_query_accum);
-        copy_init(cb_grad_query_accum);
-        copy_tile(cb_grad_query_accum, t, 0);
-        reconfig_data_format_srca(cb_grad_query_accum, cb_pk_accum);
-        copy_init(cb_pk_accum);
-        copy_tile(cb_pk_accum, t, 1);
-        reconfig_data_format_srca(cb_pk_accum, cb_r);
-        copy_init(cb_r);
-        copy_tile(cb_r, 0, 2);
-        mul_binary_tile_init();
-        mul_binary_tile(1, 2, 1);
-        sub_binary_tile_init();
-        sub_binary_tile(0, 1, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, cb_grad_query);
-        tile_regs_release();
+    // dQ' = dQ - r * (P K).
+    if constexpr (WriteGradQuery) {
+        cb_wait_front(cb_grad_query_accum, tiles);
+        cb_wait_front(cb_pk_accum, tiles);
+        cb_reserve_back(cb_grad_query, tiles);
+        pack_reconfig_data_format(cb_grad_query);
+        for (uint32_t t = 0; t < tiles; ++t) {
+            tile_regs_acquire();
+            reconfig_data_format_srca(cb_grad_query_accum);
+            copy_init(cb_grad_query_accum);
+            copy_tile(cb_grad_query_accum, t, 0);
+            reconfig_data_format_srca(cb_grad_query_accum, cb_pk_accum);
+            copy_init(cb_pk_accum);
+            copy_tile(cb_pk_accum, t, 1);
+            reconfig_data_format_srca(cb_pk_accum, cb_r);
+            copy_init(cb_r);
+            copy_tile(cb_r, 0, 2);
+            mul_binary_tile_init();
+            mul_binary_tile(1, 2, 1);
+            sub_binary_tile_init();
+            sub_binary_tile(0, 1, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_grad_query);
+            tile_regs_release();
+        }
+        cb_push_back(cb_grad_query, tiles);
+        cb_pop_front(cb_grad_query_accum, tiles);
+        cb_pop_front(cb_pk_accum, tiles);
     }
-    cb_push_back(cb_grad_query, tiles);
-    cb_pop_front(cb_grad_query_accum, tiles);
-    cb_pop_front(cb_pk_accum, tiles);
     cb_pop_front(cb_r, onetile);
 }
 #endif  // SDPA_HIGH_PRECISION

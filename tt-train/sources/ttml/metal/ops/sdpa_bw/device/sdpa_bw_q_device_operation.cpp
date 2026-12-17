@@ -235,12 +235,6 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         operation_attributes.has_gate ||
             (!operation_attributes.outputs.grad_gate && !operation_attributes.outputs.gated_grad_output),
         "SDPABackwardQ: outputs.grad_gate and outputs.gated_grad_output require a gate tensor");
-    // In high-precision mode u is corrected at the end of the grad_Q K/V loop (dS row-sum correction), so the loop
-    // must run whenever u goes out.
-    TT_FATAL(
-        !operation_attributes.high_precision || !operation_attributes.outputs.u_scaler ||
-            operation_attributes.outputs.grad_query,
-        "SDPABackwardQ: in high-precision mode outputs.u_scaler requires outputs.grad_query");
     TT_FATAL(
         operation_attributes.outputs.grad_query || !tensor_args.preallocated_grad_query.has_value(),
         "SDPABackwardQ: preallocated_grad_query given but outputs.grad_query is false");

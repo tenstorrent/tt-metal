@@ -76,12 +76,19 @@ constexpr uint32_t minus_one_bits = get_compile_time_arg_val(5);   // used to tr
 constexpr uint32_t custom_inf_bits = get_compile_time_arg_val(6);  // used to transform mask from 0/-1 to 0/-inf
 constexpr uint32_t block_size = get_compile_time_arg_val(7);       // block size for update_grad_query (divides qWt)
 
-// Which outputs to produce. Without grad_Q there is no K/V loop and Q, K, V, the mask, the intermediates and the
-// dP/dS/dQ CBs do not exist; u_scaler and the gate outputs only need dY, Y and G.
+// Which outputs to produce. The K/V loop runs for grad_Q and, in high-precision mode, for u_scaler too (it corrects u
+// from the row sums of dS; RUN_KV_LOOP). Without it Q, K, V, the mask, the intermediates and the dP/dS CBs do not
+// exist, and u_scaler and the gate outputs only need dY, Y and G. Without grad_Q there are no dQ CBs.
 #ifdef COMPUTE_GRAD_QUERY
 constexpr bool compute_grad_query = true;
 #else
 constexpr bool compute_grad_query = false;
+#endif
+
+#ifdef RUN_KV_LOOP
+constexpr bool run_kv_loop = true;
+#else
+constexpr bool run_kv_loop = false;
 #endif
 
 #ifdef COMPUTE_U_SCALER
@@ -129,16 +136,18 @@ constexpr uint32_t cb_grad_scores = tt::CBIndex::c_11;        // Gradient w.r.t.
 constexpr uint32_t cb_u_scalar_row = tt::CBIndex::c_12;       // u_scalar per row
 constexpr uint32_t cb_grad_query = tt::CBIndex::c_13;         // Output: grad_Q
 constexpr uint32_t cb_u_scaler_output = tt::CBIndex::c_14;    // Output: u_scaler to DRAM for KV kernel
-// SDPA_HIGH_PRECISION only (c_19 .. c_25):
-constexpr uint32_t cb_u_exact = tt::CBIndex::c_19;     // FP32 partial sums of u (UnpackToDestFp32)
-constexpr uint32_t cb_u_lo = tt::CBIndex::c_20;        // their TF32 remainder
-constexpr uint32_t cb_p_mm = tt::CBIndex::c_21;        // P, default unpack mode, for P @ K
-constexpr uint32_t cb_pk_accum = tt::CBIndex::c_22;    // sum_j P_j K_j (UnpackToDestFp32)
-constexpr uint32_t cb_ds_default = tt::CBIndex::c_23;  // scratch for the dS row sums
-constexpr uint32_t cb_ds_sum = tt::CBIndex::c_24;      // running dS sum (UnpackToDestFp32)
-constexpr uint32_t cb_r = tt::CBIndex::c_25;           // dS row sums in every column (UnpackToDestFp32)
+// SDPA_HIGH_PRECISION only (c_19 .. c_23):
+constexpr uint32_t cb_u_exact = tt::CBIndex::c_19;   // u in every column (UnpackToDestFp32)
+constexpr uint32_t cb_u_lo = tt::CBIndex::c_20;      // TF32 remainder of u's partial sums
+constexpr uint32_t cb_p_mm = tt::CBIndex::c_21;      // P, default unpack mode, for P @ K
+constexpr uint32_t cb_pk_accum = tt::CBIndex::c_22;  // sum_j P_j K_j (UnpackToDestFp32)
+constexpr uint32_t cb_r = tt::CBIndex::c_23;         // dS row sums in every column (UnpackToDestFp32)
 #ifdef SDPA_HIGH_PRECISION
 constexpr uint32_t inv_scaler_bits = INV_SCALER_BITS;  // 1 / scaler
+// The u that dS = P (dP - u) reads: in every column at full FP32 in high-precision mode.
+constexpr uint32_t cb_u_ds = cb_u_exact;
+#else
+constexpr uint32_t cb_u_ds = cb_u_scalar_row;
 #endif
 #ifdef HAS_GATE
 constexpr uint32_t cb_gate = tt::CBIndex::c_15;                     // Input: gate G
@@ -228,46 +237,48 @@ FORCE_INLINE void process_kv_loop(uint32_t global_row_idx) {
         pack_reconfig_data_format(cb_grad_query_accum, cb_attention_weights);
         pack_tile(matmul_accum_reg, cb_attention_weights);
 #ifdef SDPA_HIGH_PRECISION
-        cb_reserve_back(cb_p_mm, onetile);
-        pack_reconfig_data_format(cb_attention_weights, cb_p_mm);
-        pack_tile(matmul_accum_reg, cb_p_mm);
+        if constexpr (compute_grad_query) {
+            cb_reserve_back(cb_p_mm, onetile);
+            pack_reconfig_data_format(cb_attention_weights, cb_p_mm);
+            pack_tile(matmul_accum_reg, cb_p_mm);
+        }
 #endif
         tile_regs_release();
         cb_push_back(cb_attention_weights, onetile);
 #ifdef SDPA_HIGH_PRECISION
-        cb_push_back(cb_p_mm, onetile);
+        if constexpr (compute_grad_query) {
+            cb_push_back(cb_p_mm, onetile);
+        }
 #endif
 
         compute_grad_attn_weights(
             cb_dp_grad_output, cb_value, v_tiles, cb_grad_attn_weights, cb_attention_weights, scaler_bits);
 
+        compute_grad_scores(cb_grad_attn_weights, cb_attention_weights, cb_u_ds, scaler_bits, cb_grad_scores);
+
 #ifdef SDPA_HIGH_PRECISION
-        compute_grad_scores(
-            cb_grad_attn_weights, cb_attention_weights, cb_u_exact, scaler_bits, cb_grad_scores, cb_ds_sum, h == 0);
-#else
-        compute_grad_scores(
-            cb_grad_attn_weights,
-            cb_attention_weights,
-            cb_u_scalar_row,
-            scaler_bits,
-            cb_grad_scores,
-            cb_ds_sum,
-            h == 0);
+        // r = rowsum(dS) as dS @ K reads dS: dS @ ones (every column), accumulated over the row's K tiles, for
+        // finalize_grad_query_row. Without grad_Q it is the only consumer of dS.
+        update_grad_query</* PopScores */ !compute_grad_query>(
+            cb_grad_scores, cb_mat_mul_reduction, cb_r, onetile, /* block_size */ 1U, /* do_accumulate */ (h > 0));
+        cb_wait_front(cb_r, onetile);
 #endif
 
-        update_grad_query(
-            cb_grad_scores,
-            cb_key,
-            cb_grad_query_accum,
-            qk_tiles,
-            block_size,
-            /* do_accumulate */ (h > 0));
-        cb_wait_front(cb_grad_query_accum, qk_tiles);
+        if constexpr (compute_grad_query) {
+            update_grad_query(
+                cb_grad_scores,
+                cb_key,
+                cb_grad_query_accum,
+                qk_tiles,
+                block_size,
+                /* do_accumulate */ (h > 0));
+            cb_wait_front(cb_grad_query_accum, qk_tiles);
 #ifdef SDPA_HIGH_PRECISION
-        // sum_j P_j K_j, for finalize_grad_query_row's row-sum correction.
-        update_grad_query(cb_p_mm, cb_key, cb_pk_accum, qk_tiles, block_size, /* do_accumulate */ (h > 0));
-        cb_wait_front(cb_pk_accum, qk_tiles);
+            // sum_j P_j K_j, for finalize_grad_query_row's row-sum correction.
+            update_grad_query(cb_p_mm, cb_key, cb_pk_accum, qk_tiles, block_size, /* do_accumulate */ (h > 0));
+            cb_wait_front(cb_pk_accum, qk_tiles);
 #endif
+        }
 
         cb_pop_front(cb_key, qk_tiles);
         cb_pop_front(cb_value, v_tiles);
@@ -276,18 +287,8 @@ FORCE_INLINE void process_kv_loop(uint32_t global_row_idx) {
     }
 
 #ifdef SDPA_HIGH_PRECISION
-    finalize_grad_query_row<inv_scaler_bits, /* PackU */ compute_u_scaler>(
-        cb_ds_sum,
-        cb_ds_default,
-        cb_u_lo,
-        cb_mat_mul_reduction,
-        cb_r,
-        cb_u_exact,
-        cb_u_scaler_output,
-        cb_grad_query_accum,
-        cb_pk_accum,
-        cb_grad_query,
-        qk_tiles);
+    finalize_grad_query_row<inv_scaler_bits, /* PackU */ compute_u_scaler, /* WriteGradQuery */ compute_grad_query>(
+        cb_r, cb_u_exact, cb_u_scaler_output, cb_grad_query_accum, cb_pk_accum, cb_grad_query, qk_tiles);
 #else
     pack_tiles_to_output(cb_grad_query_accum, cb_grad_query, qk_tiles);
 #endif
@@ -316,7 +317,7 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
     cb_wait_front(cb_grad_output, v_tiles);
 
 #ifdef COMPUTE_U
-    compute_u_scalar_row</* PackLocal */ compute_grad_query, /* PackOutput */ compute_u_scaler>(
+    compute_u_scalar_row</* PackLocal */ run_kv_loop, /* PackOutput */ compute_u_scaler>(
         cb_grad_output,
         cb_attn_output,
         cb_u_scalar_row,
@@ -330,7 +331,7 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
 
 #ifdef READ_GATE
     compute_gated_grad_output_and_grad_gate<
-        /* PackLocal */ compute_grad_query,
+        /* PackLocal */ run_kv_loop,
         /* PackOutput */ compute_gated_grad_output,
         /* PackGradGate */ compute_grad_gate>(
         cb_grad_output,
@@ -342,7 +343,7 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
         v_tiles);
 #endif
 
-    if constexpr (compute_grad_query) {
+    if constexpr (run_kv_loop) {
         process_kv_loop(global_row_idx);
     }
 
@@ -365,7 +366,7 @@ void kernel_main() {
     const uint32_t num_pairs = get_arg_val<uint32_t>(1);
 #endif
 
-    if constexpr (compute_grad_query) {
+    if constexpr (run_kv_loop) {
         compute_kernel_hw_startup(cb_grad_output, cb_query, cb_key);
         copy_init(cb_query);
     } else {
@@ -377,7 +378,7 @@ void kernel_main() {
 #ifdef COMPUTE_U
     cb_wait_front(cb_mat_mul_reduction, onetile);
 #endif
-    if constexpr (compute_grad_query) {
+    if constexpr (run_kv_loop) {
         // compute_kernel_hw_startup above does the one-time HW config; each matmul site below
         // re-establishes its state with reconfig_data_format + matmul_init.
         matmul_init(cb_query, cb_key);
@@ -389,7 +390,7 @@ void kernel_main() {
 #endif
 
 #ifdef BALANCED_PARALLELISM
-    static_assert(compute_grad_query, "Balanced pairing only balances the grad_Q K/V loop");
+    static_assert(run_kv_loop, "Balanced pairing only balances the K/V loop");
     constexpr uint32_t pairs_per_seq = Ht / 2;
 
     for (uint32_t p = 0; p < num_pairs; ++p) {

@@ -62,8 +62,7 @@ sdpa_bw(
             intermediates,
             dropout_probability,
             ops::sdpa_bw::device::q::SDPABackwardQOutputs{
-                // High precision corrects u in the grad_Q loop, so grad_K runs that loop too (grad_Q is dropped below).
-                .grad_query = compute_grad_q || (high_precision && compute_grad_k),
+                .grad_query = compute_grad_q,
                 .u_scaler = compute_grad_k,
                 .grad_gate = compute_grad_gate,
                 .gated_grad_output = compute_gated_grad_output},
@@ -95,9 +94,6 @@ sdpa_bw(
             high_precision);
     }
 
-    if (!compute_grad_q) {
-        grad_Q.reset();
-    }
     // Each kernel only produces what was requested; the rest is nullopt.
     return {grad_Q, grad_K, grad_V, grad_gate};
 }

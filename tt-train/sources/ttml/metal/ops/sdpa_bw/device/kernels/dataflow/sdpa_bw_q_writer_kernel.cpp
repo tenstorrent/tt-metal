@@ -14,6 +14,13 @@ constexpr bool compute_grad_query = true;
 constexpr bool compute_grad_query = false;
 #endif
 
+// The K/V loop (grad_Q, and u_scaler in high-precision mode); balanced pairing only applies to it.
+#ifdef RUN_KV_LOOP
+constexpr bool run_kv_loop = true;
+#else
+constexpr bool run_kv_loop = false;
+#endif
+
 #ifdef COMPUTE_U_SCALER
 constexpr bool compute_u_scaler = true;
 #else
@@ -56,10 +63,11 @@ void kernel_main() {
     constexpr uint32_t vWt = get_compile_time_arg_val(2);  // V/dO width in tiles (grad_gate / gated dO rows)
 
     // Generate helper tiles once at the start. The row-reduce tile is only consumed by the u reduction (and, with
-    // SDPA_HIGH_PRECISION, by the dS row-sum correction, which only runs alongside it).
+    // SDPA_HIGH_PRECISION, by the dS row sums, which only run alongside it).
 #ifdef COMPUTE_U
 #ifdef SDPA_HIGH_PRECISION
-    generate_matmul_row_sum_all_columns_tile(cb_mat_mul_reduce);  // row sums in every column (exact read back)
+    // All ones (cb_mat_mul_reduce is FP32): the row sums land in every column, so they can be read back with copy_tile.
+    generate_tile_with_uint32_value(cb_mat_mul_reduce, FP32_ONE_BITS);
 #else
     generate_matmul_row_reduce_tile(cb_mat_mul_reduce);  // tile for matmul row reduce
 #endif
@@ -129,7 +137,7 @@ void kernel_main() {
 #endif
 
 #ifdef BALANCED_PARALLELISM
-    static_assert(compute_grad_query, "Balanced pairing only balances the grad_Q K/V loop");
+    static_assert(run_kv_loop, "Balanced pairing only balances the K/V loop");
     constexpr uint32_t pairs_per_seq = Ht / 2;
 
     // Runtime args reuse: num_rows_to_process = num_pairs, start_row = start_pair_idx
