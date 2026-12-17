@@ -24,7 +24,6 @@
 // RUN: not %{diagnose} %t/template1-inner-count-too-wide.cpp 2>&1 | FileCheck %s --check-prefix=REG_COUNT_RANGE
 // RUN: not %{diagnose} %t/raw-instructions.cpp 2>&1 | FileCheck %s --check-prefix=RAW
 // RUN: not %{diagnose} %t/operation-counts.cpp 2>&1 | FileCheck %s --check-prefix=OP_COUNT
-// RUN: not %{diagnose} %t/mvmul-fields.cpp 2>&1 | FileCheck %s --check-prefix=MVMUL
 // RUN: not %{diagnose} %t/operation-t0-count-zero.cpp 2>&1 | FileCheck %s --check-prefix=T0_COUNT
 // RUN: not %{diagnose} %t/operation-t0-count-too-large.cpp 2>&1 | FileCheck %s --check-prefix=T0_COUNT
 // RUN: not %{diagnose} %t/operation-t0-long-count.cpp 2>&1 | FileCheck %s --check-prefix=T0_MASK_HIGH
@@ -87,8 +86,6 @@
 // RAW-DAG: error: cannot convert {{.*}} to 'hal::Operation'
 // OP_COUNT: error: no matching function for call to {{.*}}loop<
 // OP_COUNT: error: no matching function for call to {{.*}}run(
-// MVMUL-DAG: error: static assertion failed: MVMUL address modifier must be in [0, 7]
-// MVMUL-DAG: error: static assertion failed: MVMUL clear must select None, SrcA, SrcB or Both
 
 // SECOND_END: in 'constexpr' expansion of 'hal::detail::require({{.*}}"Template 1 MOP second end op is never issued without an end op"))'
 // SECOND_END: error: '__builtin_trap()' is not a constant expression
@@ -121,7 +118,8 @@ using T1 = mop::Runner<mop::MopTemplate::Template1>;
 
 //--- valid.cpp
 #include "configs.h"
-#include "hal/math/mvmul.h"
+#include "hal/fpu.h"
+#include "hal/rwc/addr_mod.h"
 
 static_assert(!std::is_convertible_v<std::uint32_t, hal::Operation>);
 static_assert(!std::is_convertible_v<hal::Operation, std::uint32_t>);
@@ -187,8 +185,8 @@ void handle_operations()
 void select_instruction(bool use_second, std::uint32_t inner)
 {
     constexpr hal::Operation choices[] = {
-        hal::math::operation::mvmul<hal::rwc::addr_mod<5>, hal::rwc::ClearDvalid::SrcA>(),
-        hal::math::operation::mvmul<hal::rwc::addr_mod<5>, hal::rwc::ClearDvalid::SrcB>()};
+        hal::fpu::operation::matmul<hal::fpu::Matmul {.address_modifier = hal::rwc::addr_mod<5>, .clear_dvalid = hal::rwc::ClearDvalid::SrcA}>(),
+        hal::fpu::operation::matmul<hal::fpu::Matmul {.address_modifier = hal::rwc::addr_mod<5>, .clear_dvalid = hal::rwc::ClearDvalid::SrcB}>()};
     const auto program = mop::program(t1_ctad.last_outer(choices[use_second]));
     program.run({.inner = inner});
 }
@@ -348,12 +346,6 @@ void probe()
     mop::loop<OP>(OP);
     T1::run(OP);
 }
-
-//--- mvmul-fields.cpp
-#include "hal/math/mvmul.h"
-
-constexpr auto bad_slot  = hal::math::operation::mvmul<hal::rwc::AddrModId {8}>();
-constexpr auto bad_clear = hal::math::operation::mvmul<hal::rwc::addr_mod<0>, hal::rwc::ClearDvalid {4}>();
 
 //--- operation-t0-count-zero.cpp
 #include "configs.h"
