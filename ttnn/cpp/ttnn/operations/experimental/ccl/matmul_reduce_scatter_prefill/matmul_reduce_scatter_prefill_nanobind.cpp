@@ -49,6 +49,7 @@ nb::dict last_plan_dict() {
     out["super_block"] = plan.super_block;
     out["hold_depth"] = plan.depth_hold;
     out["grid"] = nb::make_tuple(plan.grid.grid_m, plan.grid.grid_n);
+    out["grid_start"] = nb::make_tuple(recorded->grid_start.x, recorded->grid_start.y);
     out["strip"] = plan.grid.strip == detail::Strip::Row ? "row" : "col";
     out["orient"] = plan.grid.orient == detail::Orient::MOnX ? "m_on_x" : "m_on_y";
     out["half_split"] = half_split_name(plan.half_split);
@@ -98,6 +99,8 @@ void bind_matmul_reduce_scatter_prefill(nb::module_& mod) {
                 room for an L1 output it allocates.
             use_column_major_ccl (bool, optional): put the CCL port cores in the last grid column instead of the first
                 row, so the matmul keeps every row. Defaults to False.
+            subdevice_id (ttnn.SubDeviceId, optional): run on that sub-device's worker cores, which must form a
+                rectangle. Defaults to the whole grid.
 
         Returns:
             ttnn.Tensor: bfloat16 TILE output, the scattered dim divided by the group size.
@@ -118,7 +121,8 @@ void bind_matmul_reduce_scatter_prefill(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("output_tensor") = nb::none(),
         nb::arg("l1_headroom") = nb::none(),
-        nb::arg("use_column_major_ccl") = false);
+        nb::arg("use_column_major_ccl") = false,
+        nb::arg("subdevice_id") = nb::none());
 
     ttnn::bind_function<"matmul_reduce_scatter_prefill_split", "ttnn.experimental.">(
         mod,
@@ -155,7 +159,8 @@ void bind_matmul_reduce_scatter_prefill(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("split_memory_config") = nb::none(),
         nb::arg("l1_headroom") = nb::none(),
-        nb::arg("use_column_major_ccl") = false);
+        nb::arg("use_column_major_ccl") = false,
+        nb::arg("subdevice_id") = nb::none());
 
     mod.def(
         "_matmul_reduce_scatter_prefill_last_plan",

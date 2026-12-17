@@ -32,6 +32,8 @@ namespace ttnn::experimental {
 //                          an L1 output it allocates. The op holds no L1 between calls.
 //   use_column_major_ccl   put the CCL port cores in the last grid column instead of the first row, so the matmul
 //                          keeps every row; default false.
+//   subdevice_id           run on that sub-device's worker cores, which must form a rectangle; default the whole
+//                          grid.
 Tensor matmul_reduce_scatter_prefill(
     const Tensor& input_tensor,
     const Tensor& weight,
@@ -43,7 +45,8 @@ Tensor matmul_reduce_scatter_prefill(
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& output_tensor = std::nullopt,
     const std::optional<uint32_t>& l1_headroom = std::nullopt,
-    bool use_column_major_ccl = false);
+    bool use_column_major_ccl = false,
+    const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id = std::nullopt);
 
 // The same op with each device's output split by columns into two tensors: columns [0, split_width) in memory_config
 // and the rest in split_memory_config (defaults to memory_config).
@@ -59,6 +62,7 @@ std::vector<Tensor> matmul_reduce_scatter_prefill_split(
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<MemoryConfig>& split_memory_config = std::nullopt,
     const std::optional<uint32_t>& l1_headroom = std::nullopt,
-    bool use_column_major_ccl = false);
+    bool use_column_major_ccl = false,
+    const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id = std::nullopt);
 
 }  // namespace ttnn::experimental

@@ -89,15 +89,16 @@ uint32_t mrs_dir_index(Direction dir) { return dir == Direction::Fwd ? kFwd : kB
 using PortKey = std::pair<uint32_t, uint32_t>;  // (direction, link)
 
 // _place_ports: evenly along the strip (row strip) or down the last column (column strip).
-std::map<PortKey, CoreCoord> mrs_spread_ports(detail::Strip strip, uint32_t gx, uint32_t num_links) {
+std::map<PortKey, CoreCoord> mrs_spread_ports(
+    detail::Strip strip, const CoreCoord& start, uint32_t gx, uint32_t num_links) {
     std::map<PortKey, CoreCoord> cores;
     const uint32_t n = 2 * num_links;
     for (uint32_t i = 0; i < n; ++i) {
         const PortKey key{i % 2, i / 2};
         if (strip == detail::Strip::Col) {
-            cores[key] = CoreCoord(gx - 1, i);
+            cores[key] = CoreCoord(start.x + gx - 1, start.y + i);
         } else {
-            cores[key] = CoreCoord(std::min(gx - 1, (2 * i + 1) * gx / (2 * n)), 0);
+            cores[key] = CoreCoord(start.x + std::min(gx - 1, (2 * i + 1) * gx / (2 * n)), start.y);
         }
     }
     return cores;
@@ -110,22 +111,23 @@ std::map<PortKey, CoreCoord> mrs_place_ports(
     distributed::MeshDevice* mesh,
     const MeshCoordinate& coord,
     detail::Strip strip,
+    const CoreCoord& start,
     uint32_t gx,
     uint32_t gy,
     uint32_t num_links,
     const std::array<std::optional<MeshCoordinate>, 2>& peers) {
-    auto fallback = mrs_spread_ports(strip, gx, num_links);
+    auto fallback = mrs_spread_ports(strip, start, gx, num_links);
     if (std::getenv("TT_METAL_EMULE_MODE") != nullptr) {
         return fallback;
     }
     std::vector<CoreCoord> allowed;  // sorted by (x, y)
     if (strip == detail::Strip::Row) {
         for (uint32_t x = 0; x < gx; ++x) {
-            allowed.emplace_back(x, 0);
+            allowed.emplace_back(start.x + x, start.y);
         }
     } else {
         for (uint32_t y = 0; y < gy; ++y) {
-            allowed.emplace_back(gx - 1, y);
+            allowed.emplace_back(start.x + gx - 1, start.y + y);
         }
     }
     std::set<std::pair<size_t, size_t>> taken;
@@ -203,6 +205,7 @@ struct PlacedPort {
 std::vector<std::map<PortKey, PlacedPort>> mrs_place_mesh_ports(
     distributed::MeshDevice* mesh,
     detail::Strip strip,
+    const CoreCoord& start,
     uint32_t gx,
     uint32_t gy,
     uint32_t num_links,
@@ -214,7 +217,7 @@ std::vector<std::map<PortKey, PlacedPort>> mrs_place_mesh_ports(
         *mesh,
         ttnn::operations::ccl::common::mesh_distributed_context(*mesh),
         num_ports * 4,
-        [mesh, strip, gx, gy, num_links, axis, ring, G, num_ports](const MeshCoordinate& coord) {
+        [mesh, strip, start, gx, gy, num_links, axis, ring, G, num_ports](const MeshCoordinate& coord) {
             const uint32_t pos = coord[axis];
             auto coord_at = [&coord, axis](uint32_t at) {
                 MeshCoordinate peer = coord;
@@ -228,7 +231,7 @@ std::vector<std::map<PortKey, PlacedPort>> mrs_place_mesh_ports(
             if (ring || pos > 0) {
                 peers[kBwd] = coord_at((pos + G - 1) % G);
             }
-            const auto logical = mrs_place_ports(mesh, coord, strip, gx, gy, num_links, peers);
+            const auto logical = mrs_place_ports(mesh, coord, strip, start, gx, gy, num_links, peers);
             auto* device = tt::tt_metal::internal::get_device(*mesh, coord);
             ttnn::operations::ccl::common::RecordWriter writer(num_ports * 4);
             for (uint32_t i = 0; i < num_ports; ++i) {
@@ -239,8 +242,9 @@ std::vector<std::map<PortKey, PlacedPort>> mrs_place_mesh_ports(
             return writer.finish();
         },
         fmt::format(
-            "matmul_reduce_scatter_prefill ports strip={} gx={} gy={} links={} axis={} ring={}",
+            "matmul_reduce_scatter_prefill ports strip={} start={} gx={} gy={} links={} axis={} ring={}",
             static_cast<int>(strip),
+            start,
             gx,
             gy,
             num_links,
@@ -464,9 +468,9 @@ ProgramDescriptor MatmulReduceScatterPrefillProgramFactory::create_descriptor(
     const int32_t scatter_dim = attrs.scatter_dim;
     const uint32_t block_m = scatter_dim == -2 ? Mt / G : Mt;
     const uint32_t block_n = scatter_dim == -2 ? Nt : Nt / G;
-    const CoreCoord grid = mesh->compute_with_storage_grid_size();
-    const auto gx = static_cast<uint32_t>(grid.x);
-    const auto gy = static_cast<uint32_t>(grid.y);
+    const CoreCoord& start = attrs.grid_start;
+    const uint32_t gx = attrs.plan_inputs.gx;
+    const uint32_t gy = attrs.plan_inputs.gy;
     const uint32_t W = waves.n;
     const uint32_t win_m = waves.win_m;
     const uint32_t win_n = waves.win_n;
@@ -489,8 +493,8 @@ ProgramDescriptor MatmulReduceScatterPrefillProgramFactory::create_descriptor(
     }
 
     // ---- matmul grid ----
-    const uint32_t x0 = 0;
-    const uint32_t y0 = gd.strip == detail::Strip::Row ? 1 : 0;
+    const auto x0 = static_cast<uint32_t>(start.x);
+    const auto y0 = static_cast<uint32_t>(start.y) + (gd.strip == detail::Strip::Row ? 1 : 0);
     const bool m_on_x = gd.orient == detail::Orient::MOnX;
     auto mm_core = [&](uint32_t gm, uint32_t gn) {
         return m_on_x ? CoreCoord(x0 + gm, y0 + gn) : CoreCoord(x0 + gn, y0 + gm);
@@ -518,7 +522,7 @@ ProgramDescriptor MatmulReduceScatterPrefillProgramFactory::create_descriptor(
     auto link_of = [&](uint32_t k) { return k % L; };
     const CoreRangeSet mm_crs(CoreRange(mm_core(0, 0), mm_core(gd.grid_m - 1, gd.grid_n - 1)));
 
-    const auto mesh_ports = mrs_place_mesh_ports(mesh, gd.strip, gx, gy, L, axis, ring);
+    const auto mesh_ports = mrs_place_mesh_ports(mesh, gd.strip, start, gx, gy, L, axis, ring);
     auto ports_at = [&mesh_ports, &coord_at, mesh](uint32_t pos) -> const std::map<PortKey, PlacedPort>& {
         return mesh_ports.at(coord_at(pos).to_linear_index(mesh->shape()));
     };
