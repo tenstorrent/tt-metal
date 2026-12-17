@@ -1321,3 +1321,25 @@ Exact next steps (a wake does these):
      `out/c21-j21/clips.jsonl`; note 'VERDICT tx10 sound 45-50: pass|miss'. `touch c21-j21.read`.
 2. TABLE-draft.md: replace `{{BG_J20}}` and the `pending` marks (lines 13, 18, 20, 47), save as TABLE.md; fill
    MESSAGE-draft.md with msg1971.py; tp-commit; `tp-commit --check`; write result.json (`no_push`, the `message`).
+
+## State: run 8205, 18:08 PST 12-16: all reads in, the task is at its end
+
+- 17:52 PST update (turn 8214.3) taken: st5p4 stays off, no CPU rescore and no further read; no picker cell is open; no new
+  device job beyond j20 and j21.
+- j20 read at 17:57 PST (lane job on yyz2-c21u08, seeds 45-50): 'VERDICT fl10p4 flicker 45-50: miss' (still-quarter flicker on
+  minus off -0.0090 +0.0045 +0.0130 +0.0246 +0.0063 +0.0016, mean +0.0068 against +0.004, 4 of 6 seeds past the bar); by
+  message id 6880 the cell comes off by default; the commit that takes its entry out is the coordinator's, not this task's.
+  'VERDICT st6 hair 45-50: pass' (-0.004 +0.048 -0.013 -0.033 +0.083 +0.026, mean +0.018): st6 stays on. Background ratios of
+  both cells on seeds 45-50 are 0.92-1.14: no seed past 1.25. Pairs of the fl10p4 miss:
+  /home/smarton/fasth3/private/lcm-device-step-picker/fl10p4-flicker-45-50-pairs/ (README.md there).
+- j21 read at 18:04 PST (tx10 sound, seeds 45-50, broker job 359, 252 s): 'ROWS tx10x: ... +0.97 +0.15 +0.53 -0.25 +0.09 +0.28
+  ...; clip share max off 0, on 0'. Against the line written before the clips (lines 1064-1077 above): mean +0.29 LU, 0 of 6
+  seeds past 1 LU, none at 1.5 LU, no clipping, on arm device step on 6 of 6 timed clips and off arm on none:
+  'VERDICT tx10 sound 45-50: pass'. The seed 44 miss of seeds 42-44 (-1.90 LU) stands as written. The job kept only the sound
+  rows (boxsound.jsonl); its clips stay on the lane box.
+- final1971.py (new) applies that line and fills TABLE-draft.md -> TABLE.md and MESSAGE-draft.md -> the chat message
+  (/home/smarton/fasth3/data/t1971/msg/message-final.md); with --result it writes the hand-off. Run for run 8205: status done.
+- ltx-rt tip at 18:05 PST is still 82482c13efa1: fl10p4's entry is still in the table there.
+- Not done: the 109 CPU VBench lines of /home/smarton/fasth3/data/t1971/score/list-exabox-b.txt (a follow-up in the hand-off;
+  no verdict waits on them). Nothing went to sulphur, no key was handed over, no table entry was changed by this task.
+- Exact next step: none for this task. A later wake only has to check `tt-project/harness/bin/tp-commit --check`.
