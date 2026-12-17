@@ -4,13 +4,10 @@
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_files.hpp"
 
-#include <atomic>
 #include <ios>
 #include <string>
 #include <system_error>
 #include <utility>
-
-#include <unistd.h>
 
 #include <tt_stl/assert.hpp>
 
@@ -21,21 +18,10 @@ namespace tt::tt_fabric::capture {
 
 namespace {
 
-// Where a file is written before it's moved to its name: beside it, so the move stays on one filesystem, and unique
-// per writer so overlapping writers in the same process don't share a temporary file.
-std::filesystem::path make_temporary_path(const std::filesystem::path& path) {
-    static std::atomic<uint64_t> next_id{0};
-    const uint64_t id = next_id.fetch_add(1, std::memory_order_relaxed);
-    return path.string() + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(id);
-}
-
-// Moves `from` to `to`, failing if `to` already exists. A hard link refuses an existing name, where a rename would
-// replace it.
+// Moves `from` to `to`, failing if `to` already exists: a capture never replaces another.
 void move_without_replacing(const std::filesystem::path& from, const std::filesystem::path& to) {
-    std::error_code error;
-    std::filesystem::create_hard_link(from, to, error);
+    const std::error_code error = visualizer::move_into_place(from, to, /*replace=*/false);
     TT_FATAL(!error, "Fabric capture: can't move {} to {}: {}", from.string(), to.string(), error.message());
-    std::filesystem::remove(from);
 }
 
 }  // namespace
@@ -65,7 +51,7 @@ CaptureFilePaths make_capture_file_paths(
 std::string make_capture_id() { return visualizer::get_utc_now_compact(); }
 
 CaptureBinWriter::CaptureBinWriter(std::filesystem::path bin_path) :
-    bin_path_(std::move(bin_path)), temporary_path_(make_temporary_path(bin_path_)) {
+    bin_path_(std::move(bin_path)), temporary_path_(visualizer::make_temporary_path(bin_path_)) {
     std::filesystem::create_directories(bin_path_.parent_path());
     out_.open(temporary_path_, std::ios::binary | std::ios::trunc);
     TT_FATAL(out_.is_open(), "Fabric capture: can't open {} to write", temporary_path_.string());
@@ -129,7 +115,7 @@ visualizer::FileDigest CaptureBinWriter::finish() {
 }
 
 void write_capture_record(const std::filesystem::path& record_path, const CaptureRecord& record) {
-    const std::filesystem::path temporary_path = make_temporary_path(record_path);
+    const std::filesystem::path temporary_path = visualizer::make_temporary_path(record_path);
     try {
         std::ofstream out;
         out.exceptions(std::ios::badbit | std::ios::failbit);

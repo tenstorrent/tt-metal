@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // What a capture's files promise: each read's offset finds its bytes in the .bin, and a capture never replaces another
-// or leaves a half-written one behind. And how a tool run beside a run finds its rank's manifest. No device.
+// or leaves a half-written one behind. And how a tool run beside a run finds its rank's manifest and capture record.
+// No device.
 
 #include <gtest/gtest.h>
 
@@ -304,6 +305,102 @@ TEST_F(CaptureFilesTest, LoadCaptureReportsRecordDigest) {
     EXPECT_EQ(loaded.get_record_digest().file, "capture.json");
     EXPECT_EQ(loaded.get_record_digest().size_bytes, record_bytes.size());
     EXPECT_EQ(loaded.get_record_digest().blake3, compute_blake3_hex(record_bytes));
+}
+
+// Writes an empty file at `path`, and the folders it's in.
+void write_empty_file(const std::filesystem::path& path) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream(path) << "{}";
+}
+
+// A capture id's record is in the newest run that has it, whether or not a newer run has the rank's manifest.
+TEST_F(CaptureFilesTest, FindsACapturesRecordInTheNewestRunHoldingIt) {
+    const visualizer::JobRank rank{.mpi_rank = 1, .world_size = 2};
+    const std::string record_file_name = visualizer::make_capture_record_file_name(rank.mpi_rank, rank.world_size);
+    EXPECT_EQ(record_file_name, "fabric_capture_rank_2_of_2.json");
+    EXPECT_FALSE(visualizer::find_capture_record(directory_, rank, "first").has_value());
+
+    const std::filesystem::path older_run = visualizer::make_run_directory(directory_, "20261101T000000Z-aaaaaaaa");
+    const std::filesystem::path newer_run = visualizer::make_run_directory(directory_, "20261102T000000Z-bbbbbbbb");
+    write_empty_file(visualizer::make_capture_directory(older_run, "first") / record_file_name);
+    write_empty_file(visualizer::make_capture_directory(newer_run, "second") / record_file_name);
+    // Another rank's record of the same capture doesn't count.
+    write_empty_file(
+        visualizer::make_capture_directory(newer_run, "first") / visualizer::make_capture_record_file_name(0, 2));
+
+    EXPECT_EQ(
+        visualizer::find_capture_record(directory_, rank, "first"),
+        visualizer::make_capture_directory(older_run, "first") / record_file_name);
+    EXPECT_EQ(
+        visualizer::find_capture_record(directory_, rank, "second"),
+        visualizer::make_capture_directory(newer_run, "second") / record_file_name);
+    EXPECT_FALSE(visualizer::find_capture_record(directory_, rank, "third").has_value());
+}
+
+// With no capture id, the record is the rank's in the newest capture of the newest run with the rank's manifest: the
+// run capture finds by default. An older run's capture isn't taken when that run has none.
+TEST_F(CaptureFilesTest, FindsTheLatestCaptureRecordInTheNewestRunWithTheRanksManifest) {
+    const visualizer::JobRank rank{.mpi_rank = 1, .world_size = 2};
+    const std::string manifest_file_name = visualizer::make_manifest_file_name(rank.mpi_rank, rank.world_size);
+    const std::string record_file_name = visualizer::make_capture_record_file_name(rank.mpi_rank, rank.world_size);
+    EXPECT_FALSE(visualizer::find_latest_capture_record(directory_, rank).has_value());
+
+    const std::filesystem::path older_run = visualizer::make_run_directory(directory_, "20261101T000000Z-aaaaaaaa");
+    write_empty_file(older_run / manifest_file_name);
+    write_empty_file(visualizer::make_capture_directory(older_run, "20261101T010000Z") / record_file_name);
+    const std::filesystem::path newer_run = visualizer::make_run_directory(directory_, "20261102T000000Z-bbbbbbbb");
+    write_empty_file(newer_run / manifest_file_name);
+    EXPECT_FALSE(visualizer::find_latest_capture_record(directory_, rank).has_value());
+
+    write_empty_file(visualizer::make_capture_directory(newer_run, "20261102T010000Z") / record_file_name);
+    write_empty_file(visualizer::make_capture_directory(newer_run, "20261102T020000Z") / record_file_name);
+    // A newer capture without this rank's record, such as one another rank alone was captured in, is passed over.
+    const std::filesystem::path other_rank_capture = visualizer::make_capture_directory(newer_run, "20261102T030000Z");
+    write_empty_file(other_rank_capture / visualizer::make_capture_record_file_name(0, 2));
+    EXPECT_EQ(
+        visualizer::find_latest_capture_record(directory_, rank),
+        visualizer::make_capture_directory(newer_run, "20261102T020000Z") / record_file_name);
+}
+
+// Changes the working directory until the end of the scope, then puts back what was there.
+class ScopedCurrentPath {
+public:
+    explicit ScopedCurrentPath(const std::filesystem::path& path) : previous_(std::filesystem::current_path()) {
+        std::filesystem::current_path(path);
+    }
+    ~ScopedCurrentPath() { std::filesystem::current_path(previous_); }
+    ScopedCurrentPath(const ScopedCurrentPath&) = delete;
+    ScopedCurrentPath& operator=(const ScopedCurrentPath&) = delete;
+
+private:
+    std::filesystem::path previous_;
+};
+
+TEST_F(CaptureFilesTest, FindsRunDirectoryOfRelativeCaptureRecordPath) {
+    const std::filesystem::path run = visualizer::make_run_directory(directory_, "20261102T000000Z-bbbbbbbb");
+    const std::filesystem::path cap1 = visualizer::make_capture_directory(run, "cap1");
+    const std::filesystem::path cap2 = visualizer::make_capture_directory(run, "cap2");
+    const std::string record_name = visualizer::make_capture_record_file_name(0, 1);
+    write_empty_file(cap1 / record_name);
+    std::filesystem::create_directories(cap2);
+
+    const std::filesystem::path expected_run = std::filesystem::canonical(run);
+    EXPECT_EQ(visualizer::get_run_directory_of_capture_record(expected_run / "captures" / "cap1" / record_name), expected_run);
+    {
+        const ScopedCurrentPath cwd(cap1);
+        EXPECT_EQ(visualizer::get_run_directory_of_capture_record(record_name), expected_run);
+        EXPECT_EQ(visualizer::get_run_directory_of_capture_record(std::filesystem::path(".") / record_name), expected_run);
+    }
+    {
+        const ScopedCurrentPath cwd(visualizer::make_captures_directory(run));
+        EXPECT_EQ(visualizer::get_run_directory_of_capture_record(std::filesystem::path("cap1") / record_name), expected_run);
+    }
+    {
+        const ScopedCurrentPath cwd(cap2);
+        EXPECT_EQ(
+            visualizer::get_run_directory_of_capture_record(std::filesystem::path("..") / "cap1" / record_name),
+            expected_run);
+    }
 }
 
 }  // namespace

@@ -4,8 +4,8 @@
 
 #pragma once
 
-// What the visualizer's walks over a type ask of it, such as the manifest's serializer, which writes the visualizer's
-// own types.
+// What the visualizer's walks over a type ask of it: the manifest's serializer, which writes the visualizer's own
+// types, and decode's default interpreter, which shows device values.
 
 #include <array>
 #include <cstddef>
