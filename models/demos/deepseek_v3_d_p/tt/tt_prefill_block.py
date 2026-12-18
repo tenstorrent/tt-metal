@@ -220,7 +220,7 @@ class TtPrefillBlock(LightweightModule):
             cache_path: Cache directory
             mesh_device: Mesh device reference
             config: Model config
-            model_cfg: Variant static-constants class (DeepSeekV3Config | KimiK27Config)
+            model_cfg: Variant static-constants class (GLM53Config | MistralSmall4Config)
             ... other args for sub-components
         """
         is_moe = layer_idx >= model_cfg.NUM_DENSE_LAYERS
@@ -633,10 +633,10 @@ class TtPrefillBlock(LightweightModule):
             # Same source as the block's attn_norm and ffn_norm, so the three cannot disagree.
             rms_norm_eps=config.rms_norm_eps,
             max_gate_seq_len_per_chip=getattr(model_cfg, "MAX_GATE_SEQ_LEN_PER_CHIP", None),
-            # Only configs that opt in (Kimi K2.7, GLM 5.3, Mistral Small 4) overlap the routed expert with
+            # Only configs that opt in (GLM 5.3, Mistral Small 4) overlap the routed expert with
             # combine_fabric2d.
             overlap_routed_expert_with_combine=routed_expert_combine_overlap_arg(model_cfg),
-            # Likewise only configs that opt in (Kimi K2.7, GLM 5.3) run dispatch_fabric2d / combine_fabric2d.
+            # Likewise only configs that opt in (GLM 5.3) run dispatch_fabric2d / combine_fabric2d.
             moe_transport=moe_transport_arg(model_cfg),
             dispatch_fwd_vc_pages=model_cfg.MOE_FWD_VC_PAGES,
             combine_fwd_vc_pages=model_cfg.MOE_FWD_VC_PAGES,
