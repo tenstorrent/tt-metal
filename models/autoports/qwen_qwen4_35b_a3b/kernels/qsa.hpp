@@ -46,16 +46,12 @@ __attribute__((noinline)) void rnorm(
     uint32_t mean_bits,
     uint32_t eps_bits,
     uint32_t post_bits) {
-    // squares on the SFPU: cb_in is unpacked to DEST as fp32 (an unpack-to-dest CB cannot feed the FPU)
     cb_reserve_back(cb_sq, nt);
-    cfg_un(cb_in, cb_sq);
-    copy_init(cb_in);
+    cfg_bin(cb_in, cb_in, cb_sq);
+    mul_init(cb_in, cb_in);
     for (uint32_t t = 0; t < nt; t++) {
         tile_regs_acquire();
-        copy_tile(cb_in, t, 0);
-        copy_tile(cb_in, t, 1);
-        mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);
+        mul_tiles(cb_in, cb_in, t, t, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_to(0, cb_sq, t);
@@ -68,7 +64,7 @@ __attribute__((noinline)) void rnorm(
     matmul_init(cb_sq, cb_qc);
     tile_regs_acquire();
     for (uint32_t t = 0; t < nt; t++) {
-        matmul_tiles(cb_sq, cb_qc, t, QC_ONE, 0);  // row sums in every column (r is a full tile)
+        matmul_tiles(cb_sq, cb_qc, t, QC_E0, 0);
     }
     binop_with_scalar_tile_init();
     mul_unary_tile(0, mean_bits);
@@ -87,10 +83,8 @@ __attribute__((noinline)) void rnorm(
     cb_pop_front(cb_sq, nt);
 }
 
-// out = rope(x * r * w) over nt tiles, exact fp32 on the SFPU (x, r, w, cos, sin unpacked to DEST as fp32: the FPU
-// would truncate fp32 operands to tf32). r: full tile (row value in every column); w: full tiles cb_w[w0 + t] (weight
-// row replicated over 32 rows); rope (NeoX, 64 dims = tiles 0, 1) with full tiles cos = cs[c0], sin = cs[c0 + 1].
-// cb_in (nt) is popped; cb_out gets nt tiles pushed. cb_tmp needs nt tiles.
+// out = rope(x * r[col] * w[row]) over nt tiles; rope on tiles 0, 1 with cos = cs[c0], sin = cs[c0 + 1] (row 0).
+// cb_in (nt) is popped; cb_out gets nt tiles pushed.
 __attribute__((noinline)) void norm_rope(
     uint32_t cb_in,
     uint32_t nt,
@@ -109,22 +103,13 @@ __attribute__((noinline)) void norm_rope(
     cb_wait_front(cb_in, nt);
     rnorm(cb_in, nt, cb_qc, cb_sq, cb_r, mean_bits, eps_bits, post_bits);
     cb_wait_front(cb_r, 1);
+    // tmp = x * r (bcast cols); then out-ish = tmp * w (bcast rows) back into tmp (second half of the CB)
     cb_reserve_back(cb_tmp, nt);
+    cfg_bin(cb_in, cb_r, cb_tmp);
+    mul_bcast_cols_init(cb_in, cb_r);
     for (uint32_t t = 0; t < nt; t++) {
         tile_regs_acquire();
-        cfg_un(cb_in, cb_tmp);
-        copy_init(cb_in);
-        copy_tile(cb_in, t, 0);
-        cfg_un(cb_r, cb_tmp);
-        copy_init(cb_r);
-        copy_tile(cb_r, 0, 1);
-        mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);
-        cfg_un(cb_w, cb_tmp);
-        copy_init(cb_w);
-        copy_tile(cb_w, w0 + t, 1);
-        mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);
+        mul_tiles_bcast_cols(cb_in, cb_r, t, 0, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_to(0, cb_tmp, t);
@@ -134,27 +119,29 @@ __attribute__((noinline)) void norm_rope(
     cb_pop_front(cb_r, 1);
     cb_pop_front(cb_in, nt);
     cb_wait_front(cb_tmp, nt);
+    cb_reserve_back(cb_tmp, nt);  // cb_tmp holds 2 * nt tiles
+    cfg_bin(cb_tmp, cb_w, cb_tmp);
+    mul_bcast_rows_init(cb_tmp, cb_w);
+    for (uint32_t t = 0; t < nt; t++) {
+        tile_regs_acquire();
+        mul_tiles_bcast_rows(cb_tmp, cb_w, t, w0 + t, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_tmp, t);
+        tile_regs_release();
+    }
+    cb_push_back(cb_tmp, nt);
+    cb_pop_front(cb_tmp, nt);
+    cb_wait_front(cb_tmp, nt);
+    // rope as a matmul with the per-position rotation tiles cs[c0 + 2k + j] (out_j = sum_k n_k @ R_kj):
+    // R00 = R11 = diag(cos), R01 = diag(sin), R10 = -diag(sin)
     cb_reserve_back(cb_out, nt);
-    // out0 = n0 cos - n1 sin; out1 = n1 cos + n0 sin
+    cfg_mm(cb_tmp, cb_cs, cb_out);
+    matmul_init(cb_tmp, cb_cs);
     for (uint32_t j = 0; j < 2; j++) {
         tile_regs_acquire();
-        cfg_un(cb_tmp, cb_out);
-        copy_init(cb_tmp);
-        copy_tile(cb_tmp, j, 0);
-        copy_tile(cb_tmp, 1 - j, 2);
-        cfg_un(cb_cs, cb_out);
-        copy_init(cb_cs);
-        copy_tile(cb_cs, c0, 1);
-        copy_tile(cb_cs, c0 + 1, 3);
-        mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);
-        mul_binary_tile(2, 3, 2);
-        if (j == 0) {
-            sub_binary_tile_init();
-            sub_binary_tile(0, 2, 0);
-        } else {
-            add_binary_tile_init();
-            add_binary_tile(0, 2, 0);
+        for (uint32_t k = 0; k < 2; k++) {
+            matmul_tiles(cb_tmp, cb_cs, k, c0 + 2 * k + j, 0);
         }
         tile_regs_commit();
         tile_regs_wait();

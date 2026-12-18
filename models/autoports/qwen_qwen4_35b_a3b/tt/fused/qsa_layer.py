@@ -64,11 +64,11 @@ def rope_table(maxpos):
 
 
 def norm_weights(L, li):
-    """[32, 768] bf16, every row: 1 + w of q_norm (256) | k_norm (256) | indexer q_layernorm (128) | k_layernorm (128)."""
+    """[32, 768] bf16 row 0: 1 + w of q_norm (256) | k_norm (256) | indexer q_layernorm (128) | k_layernorm (128)."""
     pf = f"layers.{li}.self_attn."
     r = lambda n: L.raw(pf + n).float()  # noqa: E731
     w = torch.zeros(32, 768)
-    w[:] = torch.cat(
+    w[0] = torch.cat(
         [
             1 + r("q_norm.weight"),
             1 + r("k_norm.weight"),
@@ -213,7 +213,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
         ("dm", "bf16", dm_tiles, ATT),
         ("qc", "bf16", 5, ATT),
         ("anw", "bf16", 24, ATT),
-        ("cs", "fp32", 4, ATT),
+        ("cs", "fp32", 8, ATT),
         ("ctl", "bf16", 2, ATT),
         ("gq", "fp32", 28, ATT),
         ("raw4", "bf16", 4, ATT),
@@ -266,8 +266,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
         sem_fsel=2,
     )
     named = (
-        [("fold_rl", int(os.environ.get("QSA_FOLD_RL", "1")))]
-        + la.named_args()
+        la.named_args()
         + list(sems.items())
         + [(f"doff_{k}", v) for k, v in doff.items()]
         + [(f"xoff_{k}", v) for k, v in xoff.items()]
@@ -320,9 +319,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
     )
     modes = [ttnn.UnpackToDestMode.Default] * 64
-    # exact fp32 operands of the SFPU norm / rope / combine: fp32 CBs that are only ever copied to DEST
-    for n in ("xe", "ct", "atmp", "w2", "cs"):
-        modes[la.ids[n]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    modes[la.ids["xe"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
     roles = [
         UnifiedCompileTimeCoreDescriptor("is_hc", crs([core(i) for i in HC]), 1, 0),
