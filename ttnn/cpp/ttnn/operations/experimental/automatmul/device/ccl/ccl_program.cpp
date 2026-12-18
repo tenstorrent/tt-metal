@@ -218,6 +218,9 @@ std::vector<ProgramDescriptor> die_programs(
                 if (s.tpp != 2) {  // GCL3: 4-tile packets (xag_common.h XAG_TPP)
                     rd.back().defines.emplace_back("XAG_TPP", std::to_string(s.tpp));
                 }
+                if (gather_row4(s.tpp, s.kbw)) {  // GCL3: a packet's 4 tiles are consecutive pages (xag_rd.cpp)
+                    rd.back().defines.emplace_back("XAG_ROW4", "1");
+                }
                 std::vector<uint32_t> a{xa, ga, arr, s.delay, rdy, opp.first, opp.second};
                 a.insert(a.end(), gate_flat.begin(), gate_flat.end());
                 wr_args.push_back(a);

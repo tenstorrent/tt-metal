@@ -72,6 +72,7 @@ ones this package applies (the ops' arguments):
                       on NoC0), RD1_ILX=0 (RD1_IL without the split cross-door term), RD1_ILH=1 (RD1_IL in two
                       halves), RD1_IN0N0=1|2 (the 1D in0 pages on NoC0; 2: bound only)
   CCL_DEPTH=n         C++: the gathers' packets of reads in flight per worker (default 8, <= 15; A / B only)
+  CCL_ROW4=0          C++: the 4-tile gather reader without its row form (per-tile cursor; A / B, priced as such)
   CCL_SEGK=0|1        C++: the gathers forward per K block (0) or per row chunk (1) (A / B only)
   CCL_TPP=2           C++: the gathers keep 2-tile packets for a bf8_b / bf4_b x (GCL3's 4-tile packets off; priced as
                       such; DESIGN.md 2.54; A / B only)
@@ -131,7 +132,7 @@ KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_SDDOOR", "PIN1",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
-                   "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP", "CCL_DEPTH", "CCL_SEGK"})
+                   "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP", "CCL_DEPTH", "CCL_SEGK", "CCL_ROW4"})
 
 
 def _check(names, where):
