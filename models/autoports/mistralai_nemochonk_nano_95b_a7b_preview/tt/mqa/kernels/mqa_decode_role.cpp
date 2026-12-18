@@ -1300,8 +1300,10 @@ void kernel_main() {
             tr.mark(0x12);
             // ---- qI = qi_raw rstd - (mu rstd) c1 + c2 on one tile (row 4k + h = head h, d chunk k), bf16 nearest, then
             //      qI_k = PT_k x qI (rows 4k + h -> rows h; exact) -> cb_cout tiles 0..3
+            //      (cb_p in whole-CB steps: LLK tile indices do not wrap at the CB end, so the kI pass's 2 tiles must
+            //      start at its base)
             NL_pack_reconfig_data_format(cb_p);
-            NL_cb_reserve_back(cb_p, 1);
+            NL_cb_reserve_back(cb_p, 2);
             NL_tile_regs_acquire();
             NL_reconfig_data_format_srca(cb_x);
             NL_copy_init(cb_x);
@@ -1327,9 +1329,9 @@ void kernel_main() {
             NL_tile_regs_wait();
             NL_pack_tile(0, cb_p, 0);
             NL_tile_regs_release();
-            NL_cb_push_back(cb_p, 1);
+            NL_cb_push_back(cb_p, 2);
             NL_cb_pop_front(cb_corr, 2);
-            NL_cb_wait_front(cb_p, 1);
+            NL_cb_wait_front(cb_p, 2);
             NL_pack_reconfig_data_format(cb_cout);
             NL_cb_reserve_back(cb_cout, COUT_PAGES);  // the whole CB: the combiner phases start at its base again
             NL_reconfig_data_format(cb_p, cb_const);
@@ -1344,7 +1346,7 @@ void kernel_main() {
                 NL_pack_tile(k, cb_cout, k);
             }
             NL_tile_regs_release();
-            NL_cb_pop_front(cb_p, 1);
+            NL_cb_pop_front(cb_p, 2);
             tr.mark(0x13);
             // ---- kI = LN(ki_raw) gamma + beta over the 128 values (rows 0..3 of x tile 1)
             //      T1 = X x ONES, T2 = (X (.) X) x ONES (row sums), ONES x T -> totals in every element
