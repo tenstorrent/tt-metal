@@ -15594,8 +15594,9 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   call slots) and replace OVH by T_LAUNCH + the replay share + what the 1D launch adds; (b) the last-served reader
   term rides on l1_resp_link, which reads the die's physical columns (HRV2's harvest-free planning must bound it);
   (c) closed: the clock-solve step of QB2 d3 t5120_m128 prep at 1.150 GHz was the base's door term, gone with PLN2.
-  (a) FIT-3b landed for 1D (§2.48 "FIT-3b"): launch gap + disp_bin / 10 in place of OVH; 2D keeps OVH until its own
-  launch gap is stamped.
+  (a) FIT-3b landed for 1D (§2.48 "FIT-3b"): span + the 1D launch gap in place of OVH (the replay boundary is the
+  scorer's: sust - replay10); 2D keeps OVH until its own launch gap is stamped. FIT-3c: re-stamp the 1D launch gap
+  (1107, stamped on a pre-fence tree) on current kernels in the next 1D device job.
 
 - **REL-1 (2026-12-18): open items recorded elsewhere, tracked here for the release (REL audit of 087797f1427).**
   - USE2-1..3 (§2.51): a dirty tree's plans are accepted by another dirty build of the same commit; the plan file's
