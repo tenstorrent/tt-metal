@@ -143,7 +143,7 @@ class MqaMixer:
         p1.enable_trace()
 
         # ---------------- P2: the MQA stage
-        self.stage = MQADecode(mesh, cache, B, max_ctx, ncores=64, io=io, trace=True)  # own program: 64 cores (8x8)
+        self.stage = MQADecode(mesh, cache, B, max_ctx, ncores=32, io=io, trace=True)  # G=32 at B=1 (MQA agent: faster than 64)
 
         # ---------------- P3: wo
         self.p3 = p3 = FusedProgram(mesh, f"mqa_wo.p{parity}")
