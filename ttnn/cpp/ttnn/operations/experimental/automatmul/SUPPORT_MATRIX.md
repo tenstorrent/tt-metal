@@ -79,7 +79,7 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 | L1 block-sharded ROW_MAJOR / COL_MAJOR | native (2D; COL_MAJOR iff transpose_mcast) | **native** (NAT) |
 | DRAM-sharded (any) | refused (the output buffer is bound as L1 [M]) | converted (written DRAM interleaved, then to_memory_config; beyond tt) |
 | bf16 / fp32 | native | **native** |
-| bf8_b / bf4_b | native | **native** in 32x32 tiles (NAT) and 16x32 tiles (64 B-aligned CB slots, NAT-4); 8x32 tiles: packed bf16, typecast |
+| bf8_b / bf4_b | native | **native** in 32x32 tiles (NAT) and 16x32 tiles (64 B-aligned CB slots, NAT-4); 8x32 tiles: refused (NAT11: the bf16 + typecast route overran typecast's buffer, defect T-1) |
 | dtype=None | the input's dtype | the input's dtype |
 | ROW_MAJOR (untilize_out) | accepted in 1D (ttnn.matmul only) but **wrong on BH** (PCC 0.07) [M round 3] | converted (to_layout after the call; the only correct path on BH); recorded in last_info()["io"] and logged (NAT6) |
 | output_tensor of the call's own spec | native (with a bias: fused, written in place) | **native**, also with a row bias (fused, written in place; NAT6: was a copy) |
@@ -284,7 +284,7 @@ the fallback).
 | DRAM block-sharded | **refused** | ValueError (ttnn does not support DRAM block sharding) | - | - | refused | - | `-` |
 | bfloat16 | **native** | packed by the kernels | any | - | native | 90 | `test_automatmul_io.py::test_io_dtypes[*-bf16-*]` |
 | float32 | **native** | the fp32 accumulator packed as is | any | QB2 M=32 2560x4096: +1.18; QB2 M=32 4096x2048: +0.28; QB2 M=512 2560x4096: +13.42; QB2 M=128 2048x3072: -0.2; GLX M=32 2560x4096: +1.08; GLX M=32 4096x2048: +0.31; GLX M=512 2560x4096: +12.48; GLX M=128 2048x3072: +0.51 | native | 3 | `test_automatmul_io.py::test_io_dtypes[*-fp32-*]` |
-| bfloat8_b | **native** | packed from the fp32 Dst by the kernels (cb_out Bfp8_b; 32x32 tiles and, NAT-4, 16x32 tiles in 64 B-aligned slots); 8-row tiles, or with a bias (added after the call): packed bf16, then typecast | any | - (IO: typecast, QB2 M=32 +1.7 .. +2.5, M=512 +15.3) | refused (ValueError) | 31 | `test_automatmul_io.py::test_io_dtypes[*-bf8-*]`, `::test_io_bfp_tiny_out` |
+| bfloat8_b | **native** | packed from the fp32 Dst by the kernels (cb_out Bfp8_b; 32x32 tiles and, NAT-4, 16x32 tiles in 64 B-aligned slots); with a bias added after the call (32x32 tiles): packed bf16, then typecast; 8-row tiles: refused (NAT11, tt-metal defect T-1: typecast writes past its buffer on tiny tiles) | any | - (IO: typecast, QB2 M=32 +1.7 .. +2.5, M=512 +15.3) | refused (ValueError) | 31 | `test_automatmul_io.py::test_io_dtypes[*-bf8-*]`, `::test_io_bfp_tiny_out` |
 | bfloat4_b | **native** | as bfloat8_b (Bfp4_b) | any | - (IO: typecast, as bf8) | refused (ValueError) | - | `test_automatmul_io.py::test_io_dtypes[*-bf4-*]` |
 | dtype=None | **native** | the input's dtype, as ttnn.matmul (bf16 in -> bf16; bf8 in -> bf8 packed by the kernels) | any | - | bf16 always | 40 | `test_automatmul_io.py::test_io_dtypes[*-None-*]` |
 | ROW_MAJOR (program_config.untilize_out) | **converted** | to_layout after the call (Python) | any | see 'Costs' | ignored (no argument) | 2 | `-` |
@@ -487,6 +487,14 @@ The conversion ops alone (traced, us):
 | bias with activation="swiglu" | the bias would have to precede the pair fold |
 | a preallocated output whose shape is not `[..., M, N]` |  |
 | bf8 / bf4 activations in 8x32 tiles; in 16x32 tiles above 256 rows | 8x32: tt-metal refuses them too; 16x32 above 256 rows: the 1D / 2D programs read 32-row tiles only and the retile's typecast returns wrong data on BH (NAT-5) |
+| a bf8 / bf4 output from 8x32-tile input (any dtype conversion of a tiny-tile result) | NAT11 (2026-12-18): it was packed bf16 and converted by ttnn::typecast, which writes past its output buffer on tiny tiles (tt-metal defect T-1 below: silent DRAM corruption of the next buffer). Refused before the matmul runs; bf16 / fp32 outputs are native. TINY2 makes the kernels pack it directly (R10) |
+
+## tt-metal defects found by automatmul (Blackhole; not filed upstream)
+
+| id | op | defect | measured | automatmul |
+|---|---|---|---|---|
+| T-1 | ttnn.typecast on th x 32 tiles (th 16 / 8) | the output is allocated in 32x32 tiles (ceil(M / 32) x Kt pages) but one 32x32 page is written per input tile (M / th x Kt): 32 / th times the buffer. The extra pages overwrite whatever DRAM buffer follows (silent corruption of another tensor). Its own output is also wrong (PCC 0.06-0.50, every tile row but the first) | QB2 292896 (NAT11 diag8, 2026-12-18): fp32 16x32 M 48 / 256 and 8x32 M 32, K 2048: the next buffer (the activation of a later call) changed in exactly 32 / 448 / 192 fp32 pages; diag10 (QB2 292972): per in / out dtype | never runs typecast (or a dtype-changing to_memory_config / copy) on a tiny-tile tensor: refused (matmul_io, NAT11); fp32 tiny tiles are read natively |
+| T-2 | ttnn untilize (to_layout ROW_MAJOR) of 8x32 / 32x16 tiles, and of fp32 16x32 | wrong data | DESIGN §4 IO-4, NAT5 diag4 | no retile of those tiles (refused, or read natively) |
 
 ## ttnn.sparse_matmul defects on BH (automatmul is right in each; SPM2 / SPM4, DESIGN §2.43 R1)
 

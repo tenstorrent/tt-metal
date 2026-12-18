@@ -12630,6 +12630,21 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
   on the same plan (AMM_DEBUG=FP32_TINY=native keeps the native read). The io suite missed the bug: its tiny-tile tests
   use bf16 and its dtype tests 32x32 tiles; test_nat5_fp32_tiny_tiles now covers fp32 16x32 / 8x32, K 1024 / 2048.
   Minimal typecast repro: scratchpad/nat5/tt_typecast_tiny_tiles.md (a possible upstream report).
+- **The wrong native reads were ttnn.typecast writing past its buffer (NAT11, 2026-12-18; SUPPORT_MATRIX defect
+  T-1).** ttnn::typecast of a th x 32-tile tensor allocates its output in 32x32 tiles (ceil(M / 32) x Kt pages) but
+  writes one 32x32 page per input tile (M / th x Kt pages): 32 / th times its buffer. The extra pages land on whatever
+  DRAM buffer follows. In the diag sequence (typecast(a) -> automatmul on its output -> ...) the allocator placed the
+  typecast's output in a hole right below a, so the overrun rewrote a itself; the native call that followed read the
+  corrupted a. nat11_diag8 (QB2 292896): a changed in 32 / 448 / 192 of its pages at 16x32 M 48 / 16x32 M 256 / 8x32
+  M 32, all inside the overrun's span (64 / 512 / 192 extra 32x32 bf16 pages written past the output, less the free gap
+  between the output and a), and the wrong output rows are exactly those pages' rows; every single-step variant in a fresh process (typecast, automatmul on its output,
+  the bf16 plan, a tt op, a 32x32 call before, the program cache cleared) gives 0.99999. So the native fp32 tiny read
+  is right (no sticky unpacker / packer state, no stale program). Consequence for automatmul itself: matmul_io's only
+  tiny-tile typecast, a bf8 / bf4 output from 8x32 input (packed bf16, then ttnn::typecast), would have corrupted the
+  buffer after the output (4x). Hotfix: any dtype conversion of a tiny-tile result is refused before the matmul runs
+  (test_io_tiny_typecast_out_refused, with a sentinel); TINY2 (R10) packs those outputs in the kernels instead. Every
+  other ttnn::typecast in the op sees 32x32 tiles (matmul_io's bias-after route runs on 32x32 tiles: tiny tiles with a
+  bias that cannot fuse are retiled or refused first; ccl_ops' reduce-scatter route takes 32x32-tile x only).
 - **Measured (QB2 qb2-120-p01t01, exabox 289362, tree 5ba104e9667; nat5_cmp.py ABBA, traced, us per call).** ROWS
   bias 4096 x 2560 x 256 bf8 in place: native ROWS 71.59 (priced 71.44) vs the old routes ROWS + ttnn.add 81.86 and
   fused 2D 78.49, tt-metal's best 110.84 (2D ibw 8; default 141.37): 0.646 of tt. fp32 16x32-tile activation, 2048 x
