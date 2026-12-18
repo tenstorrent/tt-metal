@@ -24,7 +24,10 @@ OUT = "/home/ttuser/bringup-gemma4-12b-p150/work/logs/decode/sweep.json"
 
 def kv_read_bytes(ctx):
     """Per user per step: sliding 40 layers x min(ctx, 1024) x 8 heads x 256 x (K+V); full 8 x ctx x 512 x (K+V); bfp8."""
-    return 40 * min(ctx, 1024) * 8 * 256 * 2 * 1.0625 + 8 * ctx * 512 * 2 * 1.0625
+    from ..tt.core import Gemma4Core
+
+    b = Gemma4Core.KV_TILE_BYTES / 1024  # bytes per element in the cache dtype (bfp8 1.0625, bf16 2)
+    return 40 * min(ctx, 1024) * 8 * 256 * 2 * b + 8 * ctx * 512 * 2 * b
 
 
 def tables_for(layout, B, ctx):

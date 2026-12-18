@@ -29,7 +29,7 @@ def main():
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--step-ms", type=float, default=None, help="measured traced step (for the unattributed rest)")
-    ap.add_argument("--kv-tile-bytes", type=int, default=1088)
+    ap.add_argument("--kv-tile-bytes", type=int, default=2048, help="KV cache tile bytes: bf16 2048, bfp8 1088")
     a = ap.parse_args()
     T = torch.load(a.ts)
     base = T[:, :, 0].min()
