@@ -100,8 +100,14 @@ def seg(kind, a, b, nt, kt, j0, ncols, ct):
 class DecodeLayerM:
     """Builds the M-core kernels of one layer program (or the LM head program)."""
 
-    def __init__(self, dev, cfg, bufs: MBuffers, ring_tiles=None):
+    def __init__(self, dev, cfg, bufs: MBuffers, ring_tiles=None, th=None):
         self.dev = dev
+        # activation tile height = rows (users) computed: the decode bucket rounded up to 1/2/4/8/16
+        self.th = th or int(os.environ.get("GEMMA4_TH", "16"))
+        assert self.th in (1, 2, 4, 8, 16)
+        self.tile = ttnn.Tile([self.th, 32])
+        self.atb = self.th * 32 * 2
+        self.ptb = self.th * 32 * 4
         self.cfg = cfg
         self.bufs = bufs
         self.cores = m_cores(dev)
@@ -127,10 +133,10 @@ class DecodeLayerM:
 
     def wv_tensor(self, w_post_attn, w_post_ff):
         """[TH, 256*32]: tiles 0..119 post_attn (all rows equal), 128..247 post_ff."""
-        t = torch.zeros(TH, 256 * 32)
+        t = torch.zeros(self.th, 256 * 32)
         t[:, :3840] = w_post_attn[None, :]
         t[:, 128 * 32 : 128 * 32 + 3840] = w_post_ff[None, :]
-        return ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, tile=ACT_TILE, device=self.dev)
+        return ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, tile=self.tile, device=self.dev)
 
     def segments(self, L, full, half):
         q_nt = 256 if full else 128
@@ -186,8 +192,9 @@ class DecodeLayerM:
         named = [
             ("ring_tiles", self.ring_tiles),
             ("w_tile_bytes", WTILE_BYTES[wdt]),
-            ("act_tile_bytes", ATB),
-            ("part_tile_bytes", PTB),
+            ("act_tile_bytes", self.atb),
+            ("part_tile_bytes", self.ptb),
+            ("th", self.th),
             ("x_from_dram", int(x_from_dram)),  # 0 residual in L1, 1 x tiles in DRAM (tests), 2 embedding gather
             ("attn_from_dram", int(attn_from_dram)),
             ("lmhead", 0),
@@ -247,14 +254,15 @@ class DecodeLayerM:
         named = [
             ("ring_tiles", self.ring_tiles),
             ("w_tile_bytes", WTILE_BYTES[lm_head.dtype]),
-            ("act_tile_bytes", ATB),
-            ("part_tile_bytes", PTB),
+            ("act_tile_bytes", self.atb),
+            ("part_tile_bytes", self.ptb),
+            ("th", self.th),
             ("x_from_dram", 0),
             ("attn_from_dram", 0),
             ("lmhead", 1),
             ("qkv_out", 0),
             ("x_dbg", 0),
-            ("log_page", 2048 if logits.tile.tile_shape[0] == 32 else ATB),
+            ("log_page", 2048 if logits.tile.tile_shape[0] == 32 else self.atb),
             ("ts", 0),
         ]
         rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -275,6 +283,9 @@ class DecodeLayerM:
                 + pages
             )
         return self._program(named, rd, wr, cp, 0, lm_head.dtype, fidelity, lmhead=True)
+
+    def _cbd(self, idx, cores_crs, ntiles, tile=None, **kw):
+        return cbd(idx, cores_crs, ntiles, tile=tile or self.tile, **kw)
 
     def _program(self, named, rd, wr, cp, n_attn, wdt, fidelity, lmhead=False):
         crs = self.crs
@@ -314,30 +325,30 @@ class DecodeLayerM:
         T32 = ttnn.Tile([32, 32])
         b = self.bufs
         cbs = [
-            cbd(CB_IN, crs, N_OWNERS * NSL, tensor=b.xn),
-            cbd(CB_W, crs, self.ring_tiles, dtype=wdt, tile=T32),
-            cbd(CB_TS, crs, 1, tile=T32, page=2048),
+            self._cbd(CB_IN, crs, N_OWNERS * NSL, tensor=b.xn),
+            self._cbd(CB_W, crs, self.ring_tiles, dtype=wdt, tile=T32),
+            self._cbd(CB_TS, crs, 1, tile=T32, page=2048),
         ]
         if lmhead:
-            cbs.append(cbd(CB_LOG, crs, 8))
+            cbs.append(self._cbd(CB_LOG, crs, 8))
         else:
             cbs += [
-                cbd(CB_ATTN, crs, n_attn, tensor=b.big),
-                cbd(CB_ACT, crs, 8 * ACT_PB, tensor=b.big),
-                cbd(CB_QKV, crs, 16),
-                cbd(CB_SL, crs, NSL),
-                cbd(CB_X, crs, NSL, tensor=b.x),
-                cbd(CB_H, crs, NSL),
-                cbd(CB_SQ, crs, NSL),
-                cbd(CB_PART, crs, 1, dtype=ttnn.float32),
-                cbd(CB_PA, crs, N_OWNERS, dtype=ttnn.float32),
-                cbd(CB_PB, crs, N_OWNERS, dtype=ttnn.float32),
-                cbd(CB_XIN, crs, NSL, tensor=b.x),
-                cbd(CB_S, crs, 1, dtype=ttnn.float32),
-                cbd(CB_ONES, crs, 1, tile=T32, page=2048),
-                cbd(CB_WV, crs, 2 * NSL),
-                cbd(CB_XS, crs, NSL),
-                cbd(CB_ACTS, crs, ACT_SL),
+                self._cbd(CB_ATTN, crs, n_attn, tensor=b.big),
+                self._cbd(CB_ACT, crs, 8 * ACT_PB, tensor=b.big),
+                self._cbd(CB_QKV, crs, 16),
+                self._cbd(CB_SL, crs, NSL),
+                self._cbd(CB_X, crs, NSL, tensor=b.x),
+                self._cbd(CB_H, crs, NSL),
+                self._cbd(CB_SQ, crs, NSL),
+                self._cbd(CB_PART, crs, 1, dtype=ttnn.float32),
+                self._cbd(CB_PA, crs, N_OWNERS, dtype=ttnn.float32),
+                self._cbd(CB_PB, crs, N_OWNERS, dtype=ttnn.float32),
+                self._cbd(CB_XIN, crs, NSL, tensor=b.x),
+                self._cbd(CB_S, crs, 1, dtype=ttnn.float32),
+                self._cbd(CB_ONES, crs, 1, tile=T32, page=2048),
+                self._cbd(CB_WV, crs, 2 * NSL),
+                self._cbd(CB_XS, crs, NSL),
+                self._cbd(CB_ACTS, crs, ACT_SL),
             ]
         col_crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in MBuffers.columns(self.dev)])
         sems = [

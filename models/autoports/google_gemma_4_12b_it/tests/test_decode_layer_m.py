@@ -5,13 +5,17 @@ Attention output and x come from DRAM (random); checks q/k/v, x_next and xn_next
   python -m models.autoports.google_gemma_4_12b_it.tests.test_decode_layer_m --layers 0 5
 """
 import argparse
+import os
 import time
 
 import torch
 
 import ttnn
 
-from ..tt.decode_layer import ACT_TILE, NSL, TH, DecodeLayerM, MBuffers
+from ..tt.decode_layer import NSL, DecodeLayerM, MBuffers
+
+TH = int(os.environ.get("GEMMA4_TH", "16"))
+ACT_TILE = ttnn.Tile([TH, 32])
 from ..tt.weights import Checkpoint, Gemma4Config, Gemma4Weights, layer_host_weights
 
 
@@ -22,6 +26,21 @@ def pcc(a, b):
 
 def rms(x, eps):
     return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+
+
+def retile(t16, th, ntiles):
+    """L1 contents read back through a [16,32]-tiled view -> the first ntiles [th,32] tiles, as [th, ntiles*32]."""
+    vals = []
+    for k in range(t16.shape[1] // 32):
+        blk = t16[:16, 32 * k : 32 * k + 32]
+        vals.append(torch.cat([blk[:, :16].reshape(-1), blk[:, 16:].reshape(-1)]))
+    raw = torch.cat(vals)
+    out = torch.zeros(th, ntiles * 32)
+    for k in range(ntiles):
+        c = raw[k * th * 32 : (k + 1) * th * 32]
+        out[:, 32 * k : 32 * k + 16] = c[: th * 16].reshape(th, 16)
+        out[:, 32 * k + 16 : 32 * k + 32] = c[th * 16 :].reshape(th, 16)
+    return out
 
 
 def unpermute_hidden(xn_owner_major):
@@ -117,7 +136,7 @@ def main():
             res["y"] = pcc(d[:, qkv_cols + 256 * 32 : qkv_cols + 256 * 32 + 3840], y)
             res["act"] = pcc(d[:, qkv_cols + 384 * 32 : qkv_cols + 384 * 32 + 15360], act)
             res["x_next"] = pcc(xd, xnext)
-            xb = ttnn.to_torch(bufs.xn).float()[:TH]
+            xb = retile(ttnn.to_torch(bufs.xn).float()[:16], TH, 128)
             xnd = unpermute_hidden(xb)
             res["xn_next"] = pcc(xnd, xn_next)
             rel = (xd - xnext).abs().max() / xnext.abs().max()
@@ -187,7 +206,7 @@ def main():
             )
             kern, cbs, sems = eng.build_lmhead(W.lm_head, logits)
             pd = ttnn.ProgramDescriptor(kernels=kern, cbs=cbs, semaphores=sems)
-            xin = unpermute_hidden(ttnn.to_torch(bufs.xn).float()[:TH])
+            xin = unpermute_hidden(retile(ttnn.to_torch(bufs.xn).float()[:16], TH, 128))
             ttnn.generic_op([logits, logits], pd)
             ttnn.synchronize_device(dev)
             emb = ck.get("embed_tokens.weight").float()

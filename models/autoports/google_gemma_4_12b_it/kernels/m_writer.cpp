@@ -23,6 +23,7 @@ constexpr uint32_t TS = get_named_compile_time_arg_val("ts");
     } while (0)
 static uint32_t ts_i = 32;
 #define TSNEXT() TSMARK(ts_i++)
+constexpr uint32_t TH = get_named_compile_time_arg_val("th");
 constexpr uint32_t LOG_PAGE = get_named_compile_time_arg_val("log_page");  // logits page bytes (2048: 32x32 tiles)
 
 static uint32_t own;
@@ -108,7 +109,20 @@ static void gather_partial(uint32_t parts_cb, uint32_t sem_id) {
 static void gather_slice(uint32_t src_cb, uint32_t n, uint32_t dst_base, uint32_t sem_id) {
     cb_wait_front(src_cb, n);
     TSNEXT();
-    all_gather_mc(get_read_ptr(src_cb), dst_base, n * ATB, sem_id);  // dst_base: this owner's exact slot
+    // dst_base: this owner's exact slot. Probe (gather_probe.py): multicast pays only from ~16 KB per sender.
+    if (n * ATB >= 16384) {
+        all_gather_mc(get_read_ptr(src_cb), dst_base, n * ATB, sem_id);
+    } else {
+        const uint32_t l1 = get_read_ptr(src_cb);
+        for (uint32_t o = 0; o < N_OWNERS; ++o) {
+            noc_async_write(l1, owner_addr(o, dst_base), n * ATB);
+        }
+        noc_async_write_barrier();
+        const uint32_t sem = get_semaphore(sem_id);
+        for (uint32_t o = 0; o < N_OWNERS; ++o) {
+            noc_semaphore_inc(owner_addr(o, sem), 1);
+        }
+    }
     cb_pop_front(src_cb, n);
     wait_sem(sem_id, N_OWNERS);
     TSNEXT();
@@ -148,7 +162,14 @@ void kernel_main() {
         const InterleavedAddrGen<true> gen = {.bank_base_address = dbg_addr, .page_size = LOG_PAGE};
         for (uint32_t i = 0; i < n_out; ++i) {
             cb_wait_front(CB_LOG, 1);
-            noc_async_write(get_read_ptr(CB_LOG), get_noc_addr(get_arg_val<uint32_t>(tbl + i), gen), ATB);
+            const uint64_t dst = get_noc_addr(get_arg_val<uint32_t>(tbl + i), gen);
+            if constexpr (LOG_PAGE == 2048 && TH < 16) {
+                // [TH,32] tile = face0 (TH x 16) then face1; a 32x32 tile's face1 starts at 512 B
+                noc_async_write(get_read_ptr(CB_LOG), dst, TH * 32);
+                noc_async_write(get_read_ptr(CB_LOG) + TH * 32, dst + 512, TH * 32);
+            } else {
+                noc_async_write(get_read_ptr(CB_LOG), dst, ATB);
+            }
             noc_async_writes_flushed();
             cb_pop_front(CB_LOG, 1);
         }

@@ -11,6 +11,7 @@ constexpr uint32_t RING = get_named_compile_time_arg_val("ring_tiles");
 constexpr uint32_t WTB = get_named_compile_time_arg_val("w_tile_bytes");
 constexpr uint32_t ATB = get_named_compile_time_arg_val("act_tile_bytes");
 constexpr uint32_t X_FROM_DRAM = get_named_compile_time_arg_val("x_from_dram");  // 1: x tiles in DRAM, 2: embedding
+constexpr uint32_t TH = get_named_compile_time_arg_val("th");                    // activation tile rows
 constexpr uint32_t EMB_PAGE = 3840 * 2;  // row-major embedding row (bf16, sqrt(hidden) folded)
 constexpr uint32_t ATTN_FROM_DRAM = get_named_compile_time_arg_val("attn_from_dram");
 constexpr uint32_t LMHEAD = get_named_compile_time_arg_val("lmhead");
@@ -162,7 +163,7 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* tok = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
             const InterleavedAddrGen<true> eg = {.bank_base_address = x_addr, .page_size = EMB_PAGE};
             const uint32_t chunk = scratch + 128;  // 16 rows x 8 tiles x 64 B
-            for (uint32_t r = 0; r < 16; ++r) {
+            for (uint32_t r = 0; r < TH; ++r) {
                 const uint32_t row = tok[r];
                 for (uint32_t i = 0; i < NSL; ++i) {
                     noc_async_read(get_noc_addr(row, eg, (first_hid + 8 * i) * 64), chunk + (r * NSL + i) * 64, 64);
@@ -171,14 +172,14 @@ void kernel_main() {
             cb_reserve_back(CB_XIN, NSL);
             noc_async_read_barrier();
             const uint32_t xin = get_write_ptr(CB_XIN);
-            for (uint32_t r = 0; r < 16; ++r) {
+            for (uint32_t r = 0; r < TH; ++r) {
                 for (uint32_t i = 0; i < NSL; ++i) {
                     volatile tt_l1_ptr uint32_t* src =
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(chunk + (r * NSL + i) * 64);
                     volatile tt_l1_ptr uint32_t* f0 =
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(xin + i * ATB + r * 32);
                     volatile tt_l1_ptr uint32_t* f1 =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(xin + i * ATB + 512 + r * 32);
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(xin + i * ATB + TH * 32 + r * 32);
                     for (uint32_t w = 0; w < 8; ++w) {
                         f0[w] = src[w];
                         f1[w] = src[8 + w];
