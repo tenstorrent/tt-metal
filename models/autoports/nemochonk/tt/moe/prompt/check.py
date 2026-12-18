@@ -371,6 +371,7 @@ def main():
     )
     p.add_argument("--networks", type=int, nargs="+", choices=range(4), default=[Pipeline.networks])
     p.add_argument("--balance", type=int, nargs="+", choices=range(17), default=[Pipeline.balance])
+    p.add_argument("--tiled-hidden", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.tiled_hidden)])
     p.add_argument("--normalize-half", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.normalize_half)])
     p.add_argument("--expand-rows", type=int, nargs="+", choices=(0, 32, 64), default=[Prompt.expand_rows])
     p.add_argument("--pair-tail", type=int, choices=(0, 1), nargs="+", default=[int(Prompt.pair_tail)])
@@ -396,6 +397,8 @@ def main():
         or a.fast_dual != [1]
     ):
         p.error("Use --fourth-start 0 384 with --rows 4096 --dual --fast-dual 1 --phases 2 --balance 0")
+    if any(a.tiled_hidden) and (a.tiled_hidden[0] or set(a.rows) - {2048, 4096} or a.compare_prompt):
+        p.error("Use --tiled-hidden 0 1 for staged shared W1 and packed W2")
     if any(a.normalize_half) and (a.normalize_half[0] or set(a.rows) - {2048, 4096} or a.compare_prompt):
         p.error("Use --normalize-half 0 1 on complete 2048 or 4096 row windows")
     if any(a.shared_ahead) and (a.shared_ahead[0] or set(a.rows) - {2048, 4096} or a.compare_prompt):
@@ -468,6 +471,7 @@ def main():
                     routing,
                     diagonals,
                     expand_rows,
+                    tiled_hidden,
                     normalize_half,
                     gate_readers,
                     projection_lead,
@@ -512,6 +516,7 @@ def main():
                     a.routing,
                     a.diagonals,
                     a.expand_rows,
+                    a.tiled_hidden,
                     a.normalize_half,
                     a.gate_readers,
                     a.projection_lead,
@@ -598,6 +603,9 @@ def main():
                     print("routing", routing, flush=True)
                     Prompt.diagonals = diagonals
                     print("diagonals", diagonals, flush=True)
+                    Prompt.tiled_hidden = bool(tiled_hidden)
+                    if any(a.tiled_hidden):
+                        print("tiled hidden", tiled_hidden, flush=True)
                     Prompt.normalize_half = bool(normalize_half)
                     print("normalize half", normalize_half, flush=True)
                     Prompt.expand_rows = expand_rows

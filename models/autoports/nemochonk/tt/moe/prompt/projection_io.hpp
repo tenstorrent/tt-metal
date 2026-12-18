@@ -357,6 +357,21 @@ void run() {
 #endif
 #else
                 auto load_stripe = [&](uint32_t source) {
+#ifdef NEMO_TILED_HIDDEN
+                    if (pass == 1) {
+                        // The W1 completion fence covers all 16 producers.
+                        // A physical page now holds 32 rows of 32 channels.
+                        cb_reserve_back(31, 32);
+                        const auto dst = get_write_ptr(31);
+                        for (uint32_t r = 0; r < 32; ++r) {
+                            const auto column = (r + index) % 32;
+                            noc_async_read_one_packet(x.get_noc_addr(source + column), dst + column * 2048, 2048);
+                        }
+                        noc_async_read_barrier();
+                        cb_push_back(31, 32);
+                        return;
+                    }
+#endif
                     for (uint32_t b = 0; b < blocks; ++b) {
                         for (uint32_t s = 0; s < stripes; ++s) {
                             cb_reserve_back(25, 32);
@@ -409,6 +424,17 @@ void run() {
             for (uint32_t c = 0; c < cols; c += packed) {
                 cb_wait_front(output, blocks * packed);
                 uint32_t tile = get_read_ptr(output);
+#ifdef NEMO_TILED_HIDDEN
+                if (!pass) {
+                    static_assert(shared_workers == 16 && first_cols == 2 && blocks == 1 && batch % 32 == 0);
+                    for (uint32_t j = 0; j < 2; ++j) {
+                        noc_async_write_one_packet(tile + j * 2048, y.get_noc_addr(start + index * 2 + j), 2048);
+                    }
+                    noc_async_write_barrier();
+                    cb_pop_front(output, 2);
+                    continue;
+                }
+#endif
                 for (uint32_t r = 0; r < blocks * 32 && start + r < batch; ++r) {
                     auto dst = y.get_noc_addr(output_row + r) + (index * cols + c) * 2 * half;
 #ifdef NEMO_FAST_PROMPT_PROJECTION

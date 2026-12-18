@@ -54,7 +54,9 @@ void run() {
                 constexpr uint32_t piece = 96 / NEMO_W1_PIECES;
                 static_assert(piece % 8 == 0);
                 matmul_block_init<true>(tilized, weights, 0, 1, 1, 96);
+#ifndef NEMO_TILED_HIDDEN
                 pack_untilize_dest_init<2>(result);
+#endif
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < 96; k += piece) {
                     cb_wait_front(tilized, piece);
@@ -71,10 +73,17 @@ void run() {
                 tile_regs_commit();
                 cb_reserve_back(result, 2);
                 tile_regs_wait();
+#ifdef NEMO_TILED_HIDDEN
+                pack_tile(0, result);
+                pack_tile(1, result);
+#else
                 pack_untilize_dest<2>(result);
+#endif
                 tile_regs_release();
                 cb_push_back(result, 2);
+#ifndef NEMO_TILED_HIDDEN
                 pack_untilize_uninit(result);
+#endif
                 continue;
             }
 #endif
@@ -101,7 +110,11 @@ void run() {
             pack_untilize_dest_init<1>(result);
 #else
 #ifdef NEMO_STAGE_SHARED
+#ifdef NEMO_TILED_HIDDEN
+            if (pass == 2) {
+#else
             if (pass) {
+#endif
 #endif
                 pack_reconfig_data_format(tilized);
 #ifdef NEMO_FAST_PROMPT_PROJECTION
@@ -125,8 +138,13 @@ void run() {
 #ifdef NEMO_STAGE_SHARED
             }
 #endif
-            cb_wait_front(tilized, 32 * stripes * blocks);
-            matmul_block_init<true>(tilized, weights, 0, 1, blocks, 32 * stripes);
+#ifdef NEMO_TILED_HIDDEN
+            const uint32_t projection_input = pass == 1 ? 31 : tilized;
+#else
+                constexpr uint32_t projection_input = tilized;
+#endif
+            cb_wait_front(projection_input, 32 * stripes * blocks);
+            matmul_block_init<true>(projection_input, weights, 0, 1, blocks, 32 * stripes);
 #ifdef NEMO_PACK_SHARED
             // W2 and the latent expansion each own two 96-channel
             // groups. Preserve the original dot order within each tile.
@@ -138,7 +156,8 @@ void run() {
                     tile_regs_acquire();
                     for (uint32_t j = 0; j < 3; ++j) {
                         for (uint32_t off = 0; off < kt; off += 8) {
-                            matmul_block_k<true>(tilized, weights, off, (c + j) * kt + off, j, 0, 1, 1, 32, 8, 1);
+                            matmul_block_k<true>(
+                                projection_input, weights, off, (c + j) * kt + off, j, 0, 1, 1, 32, 8, 1);
                         }
                     }
                     tile_regs_commit();
@@ -149,7 +168,7 @@ void run() {
                     cb_push_back(triplets, 3);
                 }
                 pack_untilize_uninit(triplets);
-                cb_pop_front(tilized, 32);
+                cb_pop_front(projection_input, 32);
                 continue;
             }
 #endif

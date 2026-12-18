@@ -41,6 +41,7 @@ class Prompt:
     feed = 0
     packed_shared = None
     shared_ahead = 0
+    tiled_hidden = False
     early_shared = False
     w1_pieces = None
     split_shared = False
@@ -304,6 +305,11 @@ class Prompt:
         if self.early_shared:
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_SIDE_SHORTCUT", "1")]
+        if self.tiled_hidden:
+            assert self.packed_shared and self.stage_shared and self.w1_pieces
+            assert not (self.split_shared or side or self.share_tiles)
+            for k in ks[1:]:
+                k.defines = [*k.defines, ("NEMO_TILED_HIDDEN", "1")]
         if self.shared_ahead:
             writer = ks[1]
             writer.defines = [*writer.defines, ("NEMO_SHARED_AHEAD", str(self.shared_ahead))]
@@ -347,7 +353,13 @@ class Prompt:
                         k.defines = [*k.defines, ("NEMO_SHARED_CAST", "1")]
             return ks, [*buffers(grid, 0, l1=True), cb(grid, [30], 12, BF16)]
         if self.paired_shared:
-            return ks, [cb(grid, [idx], n, BF16) for idx, n in ((25, 32), (26, 192), (27, 96), (28, 4))] + triplets
+            # W1 and the expansion own CB27. A distinct W2 cursor on the same
+            # bytes avoids realigning the 96-tile ring after one tile per row.
+            panels = [27, 31] if self.tiled_hidden else [27]
+            return (
+                ks,
+                [cb(grid, ids, n, BF16) for ids, n in (([25], 32), ([26], 192), (panels, 96), ([28], 4))] + triplets,
+            )
         return ks, buffers(grid, 0)
 
     def wide_kernels(self, shortcut=False):
