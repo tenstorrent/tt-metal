@@ -52,10 +52,17 @@ void kernel_main() {
             }
             // slots g and g + 1 free (slot of g + 1 last held group g - 2): credit g + 1 before waiting for g, so
             // the forwarder never waits on this core's round trip
+#ifdef PMM_RECV_NOAHEAD
+            cb_reserve_back(CB_IN1, UT);
+            if (g > 0) {
+                noc_semaphore_inc(credit, 1);
+            }
+#else
             cb_reserve_back(CB_IN1, 2 * UT);
             if (g + 1 < G) {
                 noc_semaphore_inc(credit, 1);
             }
+#endif
             noc_semaphore_wait_min(wvalid, g + 1);
             cb_push_back(CB_IN1, UT);
         }

@@ -27,7 +27,11 @@ constexpr uint32_t NS = get_named_compile_time_arg_val("n_senders");
 constexpr uint32_t ATB = 2048;  // bf16 tile
 constexpr uint32_t BLK = MB * BW;
 constexpr uint32_t S = get_named_compile_time_arg_val("in0_slots");
+#ifdef PMM_IN0_NOAHEAD
+constexpr uint32_t A = 0;  // probe: credit a block only once its slot is reserved
+#else
 constexpr uint32_t A = S - 2;  // credit-ahead distance
+#endif
 static_assert(S >= 3 && S <= 4, "in0 slots");
 constexpr uint32_t SEM_READY = 0;
 constexpr uint32_t SEM_TOKEN = 1;   // multicast turn: the previous block's sender hands it on after its acks
