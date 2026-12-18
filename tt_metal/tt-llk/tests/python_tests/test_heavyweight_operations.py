@@ -1087,6 +1087,74 @@ def test_a_tilize_refuses_an_input_that_is_not_whole_rows():
         golden.run(image, DataFormat.Float16_b, DataFormat.Float16_b)
 
 
+@pytest.mark.parametrize(
+    "tile_dimensions", [(32, 32), (1, 32), (8, 32)], ids=["32x32", "1x32", "8x32"]
+)
+def test_an_untilize_copy_writes_tiles_back_as_whole_rows(tile_dimensions):
+    """Two rows of two tiles come out of the packer row-major."""
+    tile_rows, tile_cols = tile_dimensions
+    num_faces = 4 if tile_rows == 32 else 2
+    face_r_dim = tile_rows // 2 if num_faces == 4 else tile_rows
+    dims = [2 * tile_rows, 2 * tile_cols]
+    rows = torch.arange(dims[0] * dims[1], dtype=torch.float32)
+    tiles = tilize_block(
+        rows,
+        dims,
+        stimuli_format=DataFormat.Float32,
+        tile_dimensions=list(tile_dimensions),
+    )
+    golden = get_golden(DataCopySpec(DataCopyType.A2D, untilize_ct_dim=2), QUASAR)
+    (image,) = golden.pack_stimuli(
+        [tiles.flatten()],
+        DataFormat.Float16_b,
+        num_faces=num_faces,
+        face_r_dim=face_r_dim,
+    )
+    out = golden.run(
+        image,
+        DataFormat.Float16_b,
+        DataFormat.Float16_b,
+        num_faces=num_faces,
+        face_r_dim=face_r_dim,
+    )
+    assert torch.equal(out.flatten().float(), rows.to(torch.bfloat16).float())
+
+
+def test_an_untilize_of_32_bit_unpacks_straight_to_dest():
+    """Float32 at dest_acc goes to Dest whole and untilizes on the way out."""
+    rows = torch.arange(2 * TILE, dtype=torch.float32) + 2**-20
+    tiles = tilize_block(rows, [32, 64], stimuli_format=DataFormat.Float32)
+    golden = get_golden(DataCopySpec(untilize_ct_dim=2), QUASAR)
+    (image,) = golden.pack_stimuli([tiles.flatten()], DataFormat.Float32)
+    out = golden.run(image, DataFormat.Float32, DataFormat.Float32, dest_acc=True)
+    assert torch.equal(out.flatten(), rows)
+
+
+def test_an_untilize_shares_each_mx_scale_across_one_row():
+    """The packer encodes MX after the untilize, so a block is 32 datums of one
+    row. Face 0 row 0 of tile 0 holds large values. In tile order its block
+    would also hold face 0 row 1 and flush it. In row order that row has its own
+    block and stays intact."""
+    small = 2.0**-12
+    tiles = torch.full((2, 32, 32), small)
+    tiles[0, 0, :16] = 96.0
+    golden = get_golden(DataCopySpec(DataCopyType.A2D, untilize_ct_dim=2), QUASAR)
+    (image,) = golden.pack_stimuli([tiles.flatten()], DataFormat.Float16_b)
+    out = golden.run(image, DataFormat.Float16_b, DataFormat.MxFp8R)
+    rows = out.flatten().float().reshape(32, 64)
+    assert rows[0, :16].tolist() == [96.0] * 16
+    assert rows[1].tolist() == [small] * 64
+
+
+def test_an_untilize_refuses_tiles_that_are_not_whole_rows():
+    golden = get_golden(DataCopySpec(DataCopyType.A2D, untilize_ct_dim=2), QUASAR)
+    (image,) = golden.pack_stimuli([torch.ones(3 * TILE)], DataFormat.Float16_b)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="not whole rows"
+    ):  # allow-pytest.raises: host-only test
+        golden.run(image, DataFormat.Float16_b, DataFormat.Float16_b)
+
+
 def test_a_second_operand_a_chain_never_reads_is_refused():
     """The single-tile path checks this the way run_l1 and the blocked path do."""
     with pytest.raises(  # allow-pytest.raises: host-only test

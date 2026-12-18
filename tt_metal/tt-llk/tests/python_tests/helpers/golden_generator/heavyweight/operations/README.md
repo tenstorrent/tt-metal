@@ -388,6 +388,10 @@ so an MX datum keeps the block scale of its own row, and the pack then
 requantizes the tiles onto the output lattice. That second quantization is why
 an MX tilize does not simply return its quantized input.
 
+**Untilize.** `DataCopySpec(..., untilize_ct_dim=N)` is the mirror image: the
+copy runs a tile at a time, and the pack takes every Dest tile in one step and
+writes them as whole rows of `N` tiles (`dest_to_l1(out..out_tK)`).
+
 ## `MatmulGolden` — `pipelines/matmul.py`
 
 ```python
