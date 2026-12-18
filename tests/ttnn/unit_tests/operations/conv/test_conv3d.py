@@ -12,6 +12,7 @@ from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
+    docstring_sharded_params,
     interleaved_memory_config,
 )
 from tt_py_test_utils_common.utility_functions import skip_with_watcher
@@ -968,27 +969,21 @@ def test_prepare_conv3d_weights_rejects_zero_alignment(device, expect_error):
         )
 
 
-# Docstring-driven test: runs ttnn.experimental.conv3d on every input dtype, layout and interleaved buffer type its
+# Docstring-driven tests: each one runs ttnn.experimental.conv3d on every case a table or Memory Support item of its
 # docstring lists, and compares the result with torch.
-@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.experimental.conv3d))
-@pytest.mark.parametrize(
-    "dtype, layout", docstring_dtype_layout_params(ttnn.experimental.conv3d, "Supported input dtypes and layouts")
-)
-def test_conv3d_docstring_supported_inputs(device, dtype, layout, buffer_type):
-    """Host weights in the torch.nn.Conv3d format, which the op prepares on the device, and a [1, out_channels] TILE
-    bias, both in the input's dtype. The output is ROW_MAJOR, in the input's dtype."""
-    check_readable(dtype, layout, buffer_type)
+_DOC_BATCH, _DOC_DEPTH, _DOC_HEIGHT, _DOC_WIDTH, _DOC_CHANNELS = 1, 4, 8, 8, 32
+
+
+def _docstring_conv3d(device, *, dtype, layout, input_memory_config):
+    """Host weights in the [out_channels, in_channels, kernel_depth, kernel_height, kernel_width] format, which the op
+    prepares on the device, and a [1, out_channels] TILE bias, both in the input's dtype. The output is ROW_MAJOR, in
+    the input's dtype."""
     torch.manual_seed(0)
-    in_channels, out_channels = 32, 32
-    x = torch.randn(1, in_channels, 4, 8, 8)
-    w = torch.randn(out_channels, in_channels, 3, 3, 3)
-    b = torch.randn(out_channels)
+    x = torch.randn(_DOC_BATCH, _DOC_CHANNELS, _DOC_DEPTH, _DOC_HEIGHT, _DOC_WIDTH)
+    w = torch.randn(_DOC_CHANNELS, _DOC_CHANNELS, 3, 3, 3)
+    b = torch.randn(_DOC_CHANNELS)
     input_tensor = ttnn.from_torch(
-        x.permute(0, 2, 3, 4, 1),
-        dtype=dtype,
-        layout=layout,
-        device=device,
-        memory_config=interleaved_memory_config(buffer_type),
+        x.permute(0, 2, 3, 4, 1), dtype=dtype, layout=layout, device=device, memory_config=input_memory_config
     )
 
     output = ttnn.experimental.conv3d(
@@ -997,7 +992,7 @@ def test_conv3d_docstring_supported_inputs(device, dtype, layout, buffer_type):
         device=device,
         bias_tensor=ttnn.from_torch(b.reshape(1, -1), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device),
         dtype=dtype,
-        output_channels=out_channels,
+        output_channels=_DOC_CHANNELS,
         kernel_size=(3, 3, 3),
         padding=(1, 1, 1),
     )
@@ -1012,3 +1007,31 @@ def test_conv3d_docstring_supported_inputs(device, dtype, layout, buffer_type):
     for channel in range(expected.shape[1]):
         assert_with_pcc(expected[:, channel], actual[:, channel], pcc)
     assert_allclose(expected, actual, rtol=0, atol=tolerance * expected.abs().max().item())
+
+
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.experimental.conv3d))
+@pytest.mark.parametrize(
+    "dtype, layout", docstring_dtype_layout_params(ttnn.experimental.conv3d, "Supported input dtypes and layouts")
+)
+def test_conv3d_docstring_supported_inputs(device, dtype, layout, buffer_type):
+    """Runs every input dtype and layout, in every interleaved buffer type, that the ttnn.experimental.conv3d docstring
+    lists."""
+    check_readable(dtype, layout, buffer_type)
+    _docstring_conv3d(device, dtype=dtype, layout=layout, input_memory_config=interleaved_memory_config(buffer_type))
+
+
+@pytest.mark.parametrize("memory_layout, buffer_type", docstring_sharded_params(ttnn.experimental.conv3d, "Sharded"))
+def test_conv3d_docstring_sharded_inputs(device, memory_layout, buffer_type):
+    """Runs every input shard layout and buffer type the ttnn.experimental.conv3d docstring lists, with the
+    [N * D * H * W, C] rows split over two cores or DRAM banks."""
+    check_readable(memory_layout, buffer_type)
+    assert memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED, "the test builds a HEIGHT_SHARDED shard spec only"
+    rows = _DOC_BATCH * _DOC_DEPTH * _DOC_HEIGHT * _DOC_WIDTH
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    shard_spec = ttnn.ShardSpec(grid, (rows // 2, _DOC_CHANNELS), ttnn.ShardOrientation.ROW_MAJOR)
+    _docstring_conv3d(
+        device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        input_memory_config=ttnn.MemoryConfig(memory_layout, buffer_type, shard_spec),
+    )
