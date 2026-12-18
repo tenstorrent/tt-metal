@@ -500,12 +500,11 @@ void accumulate_zigzag_grads(const ZigZagGradBuffers& buffers, ZigZagGradAccum& 
 
 void zigzag_backward(const ZigZagSaved& saved) {
     using ttnn_fixed::distributed::RingShiftDirection;
-    const ttnn::Tensor global_intermediates = concat_seq(saved.lse);
     const ZigZagBackwardInputs in{
         .query = split_seq(saved.tensors.query->get_value()),
         .attn_output = split_seq(saved.tensors.out->get_value()),
         .grad_output = split_seq(saved.tensors.out->get_grad()),
-        .intermediates = split_seq(global_intermediates)};
+        .intermediates = saved.lse};
     ZigZagGradBuffers buffers =
         make_zigzag_grad_buffers(in.query.first, saved.tensors.key->get_value(), saved.tensors.value->get_value());
     ZigZagGradAccum accum = make_zigzag_grad_accum(buffers);
@@ -527,7 +526,7 @@ void zigzag_backward(const ZigZagSaved& saved) {
         accum.value = ring_shift_halves(accum.value, cp_axis, RingShiftDirection::Forward);
     }
     const RingGrads step0 =
-        ring_backward_step0(saved.tensors, global_intermediates, saved.ring, AttentionMaskType::Causal);
+        ring_backward_step0(saved.tensors, concat_seq(saved.lse), saved.ring, AttentionMaskType::Causal);
     apply_ring_grads(
         saved.tensors,
         {.query = concat_seq(accum.query), .key = concat_seq(accum.key), .value = concat_seq(accum.value)},
