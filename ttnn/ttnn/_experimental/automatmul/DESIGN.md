@@ -12239,6 +12239,11 @@ to a bf8_b / bf4_b output, `to_memory_config` to a sharded placement, `copy` int
   itself, then the caller's tensor; the ring's contiguous staging pair from
   `reduce_scatter_minimal_async_create_intermediate_buffer`), so nothing is copied.
 
+**C1 for the reduce-scatter.** A priced `matmul_reduce_scatter` whose x is not DRAM interleaved (L1 interleaved or
+sharded) takes the split path: its matmul reads x where it is (matmul_io), where the fused programs copied x to DRAM
+first (FIX-1). A forced fused / decoupled path (RS_PATH) still copies. The all-gather's x copy (C1 for the AG) stays:
+the gather kernels read DRAM pages (GCL3's kernels).
+
 **C4 (the RS split path is two ops: automatmul's matmul, then tt-metal's RS): does not count against the bar.** The
 bar's condition is "tt-metal's fused op is one program and faster"; it is one program but slower on every benched RS
 shape. GCL3's ABBA (exabox 290786 Galaxy 8 x 4 ring, 290788 QB2 (1, 4); `scratchpad/gcl3/exa`, gcl3_an.py), the split
