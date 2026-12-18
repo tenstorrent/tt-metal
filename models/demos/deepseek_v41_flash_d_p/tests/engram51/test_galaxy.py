@@ -104,10 +104,7 @@ def test_galaxy(mesh_device, monkeypatch):
             "direct",
             "range",
             "direct48",
-            "direct_pipe",
-            "direct64",
-            "direct96",
-            "direct_dual",
+            "direct_pipeline",
         )
         emit("method", name=method)
         exercise(mesh, h, tables, load, method)
@@ -120,10 +117,8 @@ def exercise(mesh, h, tables, load, method):
         tables,
         N,
         direct=method.startswith("direct"),
-        parallel=method in ("range", "direct48", "direct_pipe", "direct64", "direct96", "direct_dual"),
-        pipeline=method in ("direct_pipe", "direct64", "direct96", "direct_dual"),
-        early_tokens={"direct64": 64, "direct96": 96, "direct_dual": 96}.get(method, 0),
-        dual=method == "direct_dual",
+        parallel=method in ("range", "direct48", "direct_pipeline"),
+        pipeline=method == "direct_pipeline",
     )
     hist = ed.new_history(mesh, 160000)
     inputs = []
@@ -168,7 +163,7 @@ def exercise(mesh, h, tables, load, method):
         return
 
     if os.environ.get("ENGRAM51_TRACE"):
-        assert method in ("direct48", "range", "direct_pipe", "direct64", "direct96", "direct_dual")
+        assert method in ("direct48", "range", "direct_pipeline")
         compare_trace(mesh, lookup, inputs, load, {i: weight(i) for i in tables}, method)
         return
 
@@ -336,8 +331,7 @@ def compare_trace(mesh, lookup, inputs, load, weights, method: str) -> None:
                                 boundaries[mode].append(
                                     [
                                         (critical[14] - critical[10]) % 2**32,
-                                        (critical[11] - (critical[15] if lookup.early_tokens else critical[11]))
-                                        % 2**32,
+                                        (critical[11] - (critical[15] if lookup.pipeline else critical[11])) % 2**32,
                                     ]
                                 )
                             samples[mode].append(

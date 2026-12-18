@@ -174,7 +174,7 @@ void kernel_main() {
     for (uint32_t i = 0; i < n_hash; ++i) {
         const uint32_t xy = get_arg_val<uint32_t>(hash_xy + i);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, go), 1);
-        if constexpr (DUAL) noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, get_semaphore(1)), 1);
+        if constexpr (PIPELINE) noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, get_semaphore(1)), 1);
     }
     noc_async_atomic_barrier();
     // natural-order ids of my mesh row for the embedding (positions >= valid: the clamped pad, VOCAB - 1)
@@ -207,7 +207,7 @@ void kernel_main() {
     }
     noc_async_atomic_barrier();
 #endif
-#if EARLY
+#if PIPELINE
     // First wave uses its own counter. Fast second-wave sources cannot satisfy it.
     const uint32_t early_sem = get_arg_val<uint32_t>(a++);
     if (wait_min(early_sem, NCHIPS)) {
@@ -218,7 +218,7 @@ void kernel_main() {
     for (uint32_t w = 0; w < n_conv; ++w) {
         const uint32_t xy = get_arg_val<uint32_t>(conv_xy + w);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, go), 1);
-        if constexpr (DUAL) noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, get_semaphore(1)), 1);
+        if constexpr (PIPELINE) noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, get_semaphore(1)), 1);
     }
     noc_async_atomic_barrier();
 #endif
@@ -287,7 +287,7 @@ void kernel_main() {
     for (uint32_t i = 0; i < n_conv; ++i) {
         const uint32_t xy = get_arg_val<uint32_t>(conv_xy + i);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, go), 1);
-        if constexpr (DUAL) noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, get_semaphore(1)), 1);
+        if constexpr (PIPELINE) noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, get_semaphore(1)), 1);
     }
     noc_async_atomic_barrier();
 #if PARALLEL && !DIRECT
@@ -403,9 +403,9 @@ void kernel_main() {
     if constexpr (!DIRECT) it[0] = 0;
 #if DIRECT
     // Six independent request lists [count, local rows..., padding].
-    for (uint32_t g = LANE * 3; g < (DUAL ? (LANE + 1) * 3 : 6); ++g) {
+    for (uint32_t g = LANE * 3; g < (PIPELINE ? (LANE + 1) * 3 : 6); ++g) {
         it[g * 176] = 0;
-        if constexpr (EARLY != 0) it[g * 176 + 161] = 0;
+        if constexpr (PIPELINE != 0) it[g * 176 + 161] = 0;
     }
 #endif
     const uint32_t go = get_semaphore(go_sem + LANE);
@@ -489,9 +489,9 @@ void kernel_main() {
                 it[group] = j + 1;
                 // Word 161 in each request stores the prefix length, including zero.
                 uint32_t ordinal = j;
-#if EARLY
-                if (t - lo < EARLY) it[group + 161] = j + 1;
-                else ordinal += EARLY_ROWS - it[group + 161];
+#if PIPELINE
+                if (t - lo < PREFIX_TOKENS) it[group + 161] = j + 1;
+                else ordinal += PREFIX_ROWS - it[group + 161];
 #endif
                 const uint32_t pos = (2 * l + slot % 2) * RESPONSE_ROWS + ordinal;
                 it[2048 + l * Q + t - lo] = (owner << 20) | (pos << 2) | (lr & 3u);
@@ -500,7 +500,7 @@ void kernel_main() {
 #if PIPELINE
             // Each active requester has one slot per layer. Hoist the slot descriptor
             // and compute only its n-gram. The host guarantees at most three owners.
-            for (uint32_t l = LANE; l < (DUAL ? LANE + 1 : NL); ++l) {
+            for (uint32_t l = LANE; l < LANE + 1; ++l) {
                 const size_t la = layers + l * 16;
                 auto wide = [&](uint32_t i) {
                     return static_cast<uint64_t>(get_arg_val<uint32_t>(la + i)) |
@@ -676,7 +676,7 @@ void kernel_main() {
 #if DIRECT
     const uint32_t req_sem = get_arg_val<uint32_t>(a++);
 #endif
-#if EARLY
+#if PIPELINE
     const uint32_t early_sem = get_arg_val<uint32_t>(a++);
 #endif
     const size_t hash_xy = a;
@@ -734,7 +734,7 @@ void kernel_main() {
         }
     }
     const uint32_t done = get_semaphore(done_sem);
-    const bool ok = wait_min(done, n_hash * (DUAL ? 2 : 1));
+    const bool ok = wait_min(done, n_hash * (PIPELINE ? 2 : 1));
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(done), 0);
     // rows -> the owner chip's inbox region of this chip: entries (STAGE_BYTES windows, the row at its 16 B offset)
     // in packets of RPP, then the index words (meta) with the arrival increment; my destinations in item order
@@ -839,7 +839,7 @@ void kernel_main() {
     }
     noc_async_read_barrier();
 #endif
-    for (uint32_t wave = 0; wave < (EARLY ? 2u : 1u); ++wave) {
+    for (uint32_t wave = 0; wave < (PIPELINE ? 2u : 1u); ++wave) {
         // Second half. Read exactly the requested rows. Their final positions
         // follow the request order, so no return-side index parsing is needed.
         for (uint32_t m = 0; m < n_mine; ++m) {
@@ -854,7 +854,7 @@ void kernel_main() {
             uint32_t previous = 0;
             for (uint32_t g = 0; g <= 4; ++g) {
                 const uint32_t total = received && g < 4 && request[g * 176] <= 160 ? request[g * 176] : 0;
-                const uint32_t prefix = EARLY && total ? request[g * 176 + 161] : total;
+                const uint32_t prefix = total ? request[g * 176 + 161] : total;
                 const uint32_t count = wave ? total - prefix : prefix;
                 const uint32_t dst = buf + (g & 1) * 160 * STAGE_BYTES;
                 for (uint32_t j = 0; j < count; ++j) {
@@ -864,7 +864,7 @@ void kernel_main() {
                 }
                 for (uint32_t j = 0; j < previous; j += RPP) {
                     const uint32_t n = previous - j < RPP ? previous - j : RPP;
-                    const uint32_t page = my_q * REGION + META_P + ((g - 1) * RESPONSE_ROWS + (wave ? EARLY_ROWS : 0) + j) / RPP;
+                    const uint32_t page = my_q * REGION + META_P + ((g - 1) * RESPONSE_ROWS + (wave ? PREFIX_ROWS : 0) + j) / RPP;
                     const uint32_t src = buf + (((g - 1) & 1) * 160 + j) * STAGE_BYTES;
                     if constexpr (FABRIC) {
                         const uint32_t index = (j / RPP) % NH;
@@ -901,7 +901,7 @@ void kernel_main() {
             }
 #endif
             uint64_t completion = rows_noc;
-#if EARLY
+#if PIPELINE
             if (!wave) completion = get_noc_addr(hx, hy, early_sem);
 #endif
             send(cur, (my_q + 1) * REGION - 1, meta, 64, true, completion);
@@ -1025,7 +1025,7 @@ void kernel_main() {
     const uint32_t go = get_semaphore(go_sem + LANE);
     const bool ok = wait_min(go, 1);
     // Keep both increments if the second arrives before the converter starts.
-    if constexpr (!EARLY) noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
+    if constexpr (!PIPELINE) noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
     if (!ok) {
         return;
     }
@@ -1066,14 +1066,14 @@ void kernel_main() {
         const uint32_t l = u / (TR * SLOTS);
         const uint32_t tr = PARALLEL ? u % TR : (u / SLOTS) % TR;
         const uint32_t slot = PARALLEL ? (u / TR) % SLOTS : u % SLOTS;
-#if EARLY
-        if (tr * 32 == EARLY) {
+#if PIPELINE
+        if (tr * 32 == PREFIX_TOKENS) {
             if (!wait_min(go, 2)) return;
             noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
         }
 #endif
         // Both processors consume both wakeups, then pack disjoint tile rows.
-        if constexpr (DUAL) {
+        if constexpr (PIPELINE) {
             if ((tr & 1u) != LANE) continue;
         }
         const uint32_t t0 = my_q * Q + tr * 32;  // the tile row's first token (chunk offset)
@@ -1367,7 +1367,13 @@ class EngramLookup:
     """The fused device engram lookup of every engram layer of a model (module docstring). ``__call__(ids_in, hist,
     start, valid)`` -> {layer: rows [1, 1, Q, 6144] bfloat8_b TILE per chip (the chip's own tokens; persistent)} and the
     natural-order ids [1, W] uint32 per chip (mesh row r: chunk offsets [r W, (r + 1) W), pads clamped) for the
-    embedding."""
+    embedding.
+
+    With direct=True, parallel=True, pipeline=True, both data movers on each hash
+    core build layer-specific requests. Owners return tokens 0–95 before 96–159,
+    and the two data movers on each converter pack alternating tile rows.
+    All peers participate in both wave completions, even for padded chunks.
+    """
 
     def __init__(
         self,
@@ -1380,8 +1386,6 @@ class EngramLookup:
         direct: bool = False,
         parallel: bool = False,
         pipeline: bool = False,
-        early_tokens: int = 0,
-        dual: bool = False,
     ):
         from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
 
@@ -1422,17 +1426,11 @@ class EngramLookup:
         L = len(self.layers)
         self.rpp = max(1, min(16, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // STAGE))
         self.pkt = self.rpp * STAGE
-        if pipeline and not (direct and parallel and self.pkt >= 4 * 704):
-            raise ValueError("Pipelining requires parallel direct and a 2816-byte request packet")
+        # With 13 rows per packet, 96 and 64 tokens occupy at most 8 + 5 pages,
+        # the same 13 pages as the unsplit group. Each half starts at a page boundary.
+        if pipeline and not (direct and parallel and self.rpp == 13):
+            raise ValueError("Pipelining requires parallel direct with 13 rows per packet")
         self.pipeline = pipeline
-        if early_tokens and not (pipeline and early_tokens in (64, 96) and self.rpp == 13):
-            raise ValueError(
-                "Early conversion needs two packet-aligned groups of 64 and 96 tokens with 13 rows per packet"
-            )
-        self.early_tokens = early_tokens
-        if dual and not pipeline:
-            raise ValueError("Dual conversion is scoped to the direct pipeline")
-        self.dual = dual
         if parallel and not direct and self.pkt < (4 * self.Q + 1) * 4:
             raise ValueError("Parallel range needs one packet per source for metadata")
         if direct and self.pkt < 704:
@@ -1455,7 +1453,7 @@ class EngramLookup:
         hcrs = _crs([hub])
         self.ids_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
         self.rows_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
-        if early_tokens:
+        if pipeline:
             self.early_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
         if direct:
             self.req_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
@@ -1496,8 +1494,7 @@ class EngramLookup:
 
         def source(kernel):
             return (
-                f"#define DUAL {int(self.dual)}u\n"
-                f"#define EARLY {self.early_tokens}u\n#define EARLY_ROWS {self.rpp * -(-self.early_tokens // self.rpp)}u\n"
+                "#define PREFIX_TOKENS 96u\n#define PREFIX_ROWS 104u\n"
                 f"#define PIPELINE {int(self.pipeline)}u\n"
                 f"#define PARALLEL {int(self.parallel)}u\n"
                 f"#define DIRECT {int(self.direct)}u\n#define RESPONSE_ROWS {self.rpp * -(-self.Q // self.rpp)}u\n"
@@ -1583,12 +1580,12 @@ class EngramLookup:
                     ),
                     "hash": (
                         65536
-                        if self.dual
+                        if self.pipeline
                         else self.chunk * 4 + 2 * (self.chunk // HASH_CORES + 3) * 4 + 6 * 64 + 64 * 64 + 256,
                         hash_cores,
                     ),
                     "conv": (
-                        (2 if self.dual else 1) * (32 * STAGE + 8 * 1088 + 128)
+                        (2 if self.pipeline else 1) * (32 * STAGE + 8 * 1088 + 128)
                         + 64
                         + (self.Q * 4 + 3 * self.pkt if self.parallel and not self.direct else 0),
                         conv_cores,
@@ -1638,7 +1635,7 @@ class EngramLookup:
                     + (
                         [int(ttnn.get_global_semaphore_address(self.req_sem)), len(dirs)]
                         + [_xy(mesh, cc) for cc in send_cores[: len(dirs)]]
-                        + ([int(ttnn.get_global_semaphore_address(self.early_sem))] if self.early_tokens else [])
+                        + ([int(ttnn.get_global_semaphore_address(self.early_sem))] if self.pipeline else [])
                         if self.direct
                         else []
                     )
@@ -1708,7 +1705,7 @@ class EngramLookup:
                         + ([q] if self.direct else dest_sender)
                         + lay
                     )
-                for lane in range(2 if self.dual else 1):
+                for lane in range(2 if self.pipeline else 1):
                     kernels.append(
                         ttnn.KernelDescriptor(
                             kernel_source=f"#define LANE {lane}u\n" + source(_HASH),
@@ -1733,7 +1730,7 @@ class EngramLookup:
                             config=_dm(lane),
                         )
                     )
-                # convert cores (kernel 2)
+                # Converter kernels follow the hash kernels.
                 units = L * (self.Q // 32) * self.slots
                 rt = ttnn.RuntimeArgs()
                 for k, cc in enumerate(conv_cores):
@@ -1757,7 +1754,7 @@ class EngramLookup:
                         nc = self.tables[layer].nc
                         conv_args += [entry[4] // nc, (entry[4] + entry[1] - 1) // nc + 1]
                     rt[cc.x][cc.y] = conv_args
-                for lane in range(2 if self.dual else 1):
+                for lane in range(2 if self.pipeline else 1):
                     kernels.append(
                         ttnn.KernelDescriptor(
                             kernel_source=f"#define LANE {lane}u\n" + source(_CONV),
@@ -1772,7 +1769,7 @@ class EngramLookup:
                             config=_dm(lane),
                         )
                     )
-                # senders (kernels 3..)
+                # Sender kernels carry no per-call scalar arguments.
                 for k, key in enumerate(dirs):
                     cc = send_cores[k]
                     fabric = key != "local"
@@ -1794,7 +1791,7 @@ class EngramLookup:
                     mine = [d for d in range(n) if dest_sender[d] == k]
                     if self.direct:
                         args.append(int(ttnn.get_global_semaphore_address(self.req_sem)))
-                        if self.early_tokens:
+                        if self.pipeline:
                             args.append(int(ttnn.get_global_semaphore_address(self.early_sem)))
                         mine = [self.routes[d] for d in mine]
                     args += hash_xy + [n] + nodes + [len(peers[key])] + peers[key] + [len(mine)] + mine
@@ -1845,11 +1842,12 @@ class EngramLookup:
         io = self._io(ids_in, hist, tail if tail is not None else self.no_tail)
         if self._pp is None:
             md = self._build(io)
+            # Patch start and valid on the hub and every hash and converter kernel.
             self._pp = ttnn.bringup.prepare_program(
-                md, io, value_slots=[(k, i) for k in range(3 + 2 * int(self.dual)) for i in range(2)]
+                md, io, value_slots=[(k, i) for k in range(3 + 2 * int(self.pipeline)) for i in range(2)]
             )
         s, v = int(start), int(valid)
-        ttnn.bringup.run_prepared(self._pp, io, [s, v] * (3 + 2 * int(self.dual)))
+        ttnn.bringup.run_prepared(self._pp, io, [s, v] * (3 + 2 * int(self.pipeline)))
         return {i: self.out[i] for i in L}, self.emb_ids
 
     def read_status(self) -> list:
