@@ -165,22 +165,7 @@ def sft_collate_fn(
     )
 
 
-def causal_lm_collate_fn(
-    examples: list,
-    seq_len: int,
-    mapper: Optional[Any] = None,
-) -> Batch:
-    """Collate causal-LM examples — every position contributes to the loss.
-
-    Each example is a dict with ``"input_ids"`` and ``"labels"`` (already
-    shifted by one for next-token prediction).  Shorter sequences are
-    zero-padded and the padded tail is masked out.  The ``loss_mask`` is
-    renormalised so ``mean(loss * loss_mask)`` equals the per-completion-token
-    loss regardless of batch composition (see :class:`Batch` docstring).
-
-    When ``mapper`` is given (typically ``mesh.axis_mapper("dp", tdim=0)``)
-    all three tensors are sharded across the dp axis.
-    """
+def _causal_lm_arrays(examples: list, seq_len: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     batch_size = len(examples)
 
     input_ids_np = np.zeros((batch_size, 1, 1, seq_len), dtype=np.uint32)
@@ -200,6 +185,26 @@ def causal_lm_collate_fn(
     if total > 0:
         loss_mask_np *= (batch_size * seq_len) / total
 
+    return input_ids_np, labels_np, loss_mask_np
+
+
+def causal_lm_collate_fn(
+    examples: list,
+    seq_len: int,
+    mapper: Optional[Any] = None,
+) -> Batch:
+    """Collate causal-LM examples — every position contributes to the loss.
+
+    Each example is a dict with ``"input_ids"`` and ``"labels"`` (already
+    shifted by one for next-token prediction).  Shorter sequences are
+    zero-padded and the padded tail is masked out.  The ``loss_mask`` is
+    renormalised so ``mean(loss * loss_mask)`` equals the per-completion-token
+    loss regardless of batch composition (see :class:`Batch` docstring).
+
+    When ``mapper`` is given (typically ``mesh.axis_mapper("dp", tdim=0)``)
+    all three tensors are sharded across the dp axis.
+    """
+    input_ids_np, labels_np, loss_mask_np = _causal_lm_arrays(examples, seq_len)
     return Batch(
         input_ids=ttml.autograd.Tensor.from_numpy(
             input_ids_np,
@@ -219,4 +224,16 @@ def causal_lm_collate_fn(
             ttnn.DataType.BFLOAT16,
             mapper,
         ),
+    )
+
+
+def causal_lm_cp_collate_fn(examples: list, seq_len: int) -> Batch:
+    """``causal_lm_collate_fn`` for context parallelism: the tensors take the parallelism context's batch layout
+    (``ttml.core.distributed.shard_sequence``)."""
+    input_ids_np, labels_np, loss_mask_np = _causal_lm_arrays(examples, seq_len)
+    shard = ttml.core.distributed.shard_sequence
+    return Batch(
+        input_ids=shard(input_ids_np, 3, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32),
+        labels=shard(labels_np, 1, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32),
+        loss_mask=shard(loss_mask_np, 2, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16),
     )

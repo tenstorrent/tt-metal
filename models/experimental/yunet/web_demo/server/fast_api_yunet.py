@@ -141,8 +141,9 @@ async def facedetection(file: UploadFile = File(...), input_size: int = 640, con
 
     contents = await file.read()
 
-    # Load and convert the image to RGB
-    image = Image.open(BytesIO(contents)).convert("RGB")
+    # Load and convert the image to RGB. The client sends JPEG; only JPEG and PNG decoders are allowed so an
+    # uploaded file cannot reach Pillow's other (TIFF, FPX, EPS, PDF, ...) decoders.
+    image = Image.open(BytesIO(contents), formats=["JPEG", "PNG"]).convert("RGB")
     orig_w, orig_h = image.size
 
     # Resize to model input size

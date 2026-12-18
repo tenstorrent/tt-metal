@@ -21,6 +21,7 @@ set(UNIT_TESTS_DEBUG_TOOLS_SRC
     device_print/test_print_tiles_multiple.cpp
     device_print/test_checkpoint.cpp
     device_print/test_cb_hash.cpp
+    l1_ecc_halt/test_arc_pmm_core_types.cpp
     l1_ecc_halt/test_l1_ecc_halt.cpp
     watcher/test_assert.cpp
     watcher/test_link_training.cpp
@@ -41,4 +42,7 @@ set(UNIT_TESTS_DEBUG_TOOLS_SRC
     watcher/test_zero_mode_guard.cpp
 )
 
-set(UNIT_TESTS_INSPECTOR_SRC inspector/test_rpc_startup.cpp)
+set(UNIT_TESTS_INSPECTOR_SRC
+    inspector/test_rpc_startup.cpp
+    inspector/test_session_per_context.cpp
+)
