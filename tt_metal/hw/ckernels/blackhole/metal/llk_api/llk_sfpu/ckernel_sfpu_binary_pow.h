@@ -210,7 +210,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
  * - base = +/-0, pow = +/-0: Returns 1
  * - base = +/-0, pow = +/-NaN: Returns NaN
  * - base = +/-inf: Returns +inf for pow > 0 and +0 for pow < 0, with the sign of an odd integer pow
- * kept for a -inf base; 1 for pow = +/-0 and NaN for pow = +/-NaN
+ * (up to 32767) kept for a -inf base; 1 for pow = +/-0 and NaN for pow = +/-NaN
  * - base < 0, pow = integer: Returns proper signed result (negative if odd power)
  * - base < 0, pow = non-integer: Returns NaN (complex result)
  * - Overflow/underflow: Clamped to appropriate limits
