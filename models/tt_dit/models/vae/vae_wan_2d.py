@@ -25,7 +25,6 @@ from models.tt_dit.models.vae.vae import (
     VaeRmsNorm,
     VaeUpBlock,
     fold_quant_conv_mean,
-    warm_token_gather,
 )
 from models.tt_dit.parallel.config import VaeHWParallelConfig
 from models.tt_dit.parallel.manager import CCLManager
@@ -251,9 +250,7 @@ class WanVaeDecoder2D(Module):
         dims = [dim * u for u in [dim_mult[-1], *dim_mult[::-1]]]
         eps = 1e-12
 
-        # The latent's row count follows the image size, so with runtime_shape the matmul takes one config, and
-        # one program, for every row count.
-        self.post_quant_conv = Linear(z_dim, z_dim, mesh_device=device, row_independent_matmul_config=ctx.runtime_shape)
+        self.post_quant_conv = Linear(z_dim, z_dim, mesh_device=device)
         self.conv_in = VaeConv2d(z_dim, dims[0], kernel_size=3, padding=1, ctx=ctx)
         self.mid_block = VaeMidBlock(
             num_channels=dims[0],
@@ -290,11 +287,6 @@ class WanVaeDecoder2D(Module):
 
         self._ctx = ctx
 
-        # Warm the mid block's token gather where the token rows per chip are not whole tiles, which
-        # a warm size such as 1024x1024 does not have.
-        if ctx.runtime_shape:
-            warm_token_gather(ctx, dims[0])
-
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         pop_substate(state, "encoder")
         pop_substate(state, "quant_conv")
@@ -315,8 +307,8 @@ class WanVaeDecoder2D(Module):
             z: Latent of shape (B, h, w, z_dim), spatially sharded.
 
         Returns:
-            The patchified image of shape (B, H, W, C), spatially sharded, in row-major layout. H
-            and W are h and w times 8.
+            The patchified image of shape (B, H, W * C), replicated, in row-major layout. H and W
+            are h and w times 8.
         """
         z = self.post_quant_conv.forward(z)
         z = self.conv_in.forward(z)
@@ -331,9 +323,20 @@ class WanVaeDecoder2D(Module):
         z = ttnn.clamp(z, min=-1.0, max=1.0)
 
         # The host needs row-major data, and untilizing on the device is cheaper than on the host.
-        # The host gathers the devices' parts (see WanVaeDecoder2DAdapter.decode). A gather on the
-        # device, and the reshape to wider pages it needs to be fast, build programs per size.
-        return ttnn.to_layout(z, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=self._ctx.runtime_shape)
+        z = ttnn.to_layout(z, ttnn.ROW_MAJOR_LAYOUT)
+
+        # A row-major page holds one row of the last dimension, and pages of only C elements make
+        # the gather and the read to the host many times slower.
+        b, h, w, c = z.shape
+        z = ttnn.reshape(z, [b, h, w * c])
+
+        ctx = self._ctx
+        if ctx.h_factor > 1:
+            z = ctx.ccl_manager.all_gather(z, dim=1, mesh_axis=ctx.h_mesh_axis, use_hyperparams=True)
+        if ctx.w_factor > 1:
+            z = ctx.ccl_manager.all_gather(z, dim=2, mesh_axis=ctx.w_mesh_axis, use_hyperparams=True)
+
+        return z
 
 
 class WanVaeEncoder2D(Module):
@@ -401,10 +404,6 @@ class WanVaeEncoder2D(Module):
         self.conv_out = VaeConv2d(dims[-1], z_dim, kernel_size=3, padding=1, ctx=ctx)
 
         self._z_dim = z_dim
-
-        # As in the decoder: the mid block's token gather at token rows that are not whole tiles.
-        if ctx.runtime_shape:
-            warm_token_gather(ctx, dims[-1])
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         pop_substate(state, "decoder")
@@ -519,29 +518,20 @@ class WanVaeDecoder2DAdapter:
 
         _check_divisible(self._parallel_config, latents_h=h, latents_w=w)
 
-        # Converted on the host: ttnn converts a float32 tensor on the device otherwise, with a tilize and a
-        # typecast whose programs follow the size.
-        tt_latents = ttnn.to_device(
-            tensor.from_torch(
-                latents,
-                device=self._device,
-                layout=ttnn.TILE_LAYOUT,
-                mesh_axes=_bhwc_mesh_axes(self._parallel_config),
-                on_host=True,
-            ),
-            self._device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        tt_latents = tensor.from_torch(
+            latents,
+            device=self._device,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_axes=_bhwc_mesh_axes(self._parallel_config),
         )
 
         if (h, w) not in self._tracers:
             self._tracers[h, w] = Tracer(self._rescale_and_decode, device=self._device, clone_prep_inputs=False)
         tt_out = self._tracers[h, w](tt_latents, traced=traced)
 
-        concat_dims: list[int | None] = [None, None]
-        for dim, parallel in ((1, self._parallel_config.height_parallel), (2, self._parallel_config.width_parallel)):
-            if parallel.factor > 1:
-                concat_dims[parallel.mesh_axis] = dim
-        torch_out = tensor.fast_device_to_host(tt_out, self._device, concat_dims, ccl_manager=self._ccl_manager)
+        torch_out = tensor.to_torch(tt_out)
+        b, out_h, _ = torch_out.shape
+        torch_out = torch_out.reshape(b, out_h, w * self.spatial_compression_ratio // self.patch_size, -1)
         return _unpatchify(torch_out, patch_size=self.patch_size)
 
 
@@ -634,10 +624,8 @@ class WanVaeEncoder2DAdapter:
         )
         mesh_axes = _bhwc_mesh_axes(self._parallel_config)
 
-        # In bfloat16 already: ttnn converts a float32 tensor on the device otherwise, with a tilize, a typecast
-        # and an untilize whose programs follow the size.
         tt_images = tensor.from_torch(
-            _patchify(images, patch_size=self.patch_size).to(torch.bfloat16),
+            _patchify(images, patch_size=self.patch_size),
             device=self._device,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             mesh_axes=mesh_axes,
@@ -664,7 +652,6 @@ def _vae_context(
         device=device,
         ccl_manager=ccl_manager,
         use_conv3d=True,
-        runtime_shape=True,
     )
 
 

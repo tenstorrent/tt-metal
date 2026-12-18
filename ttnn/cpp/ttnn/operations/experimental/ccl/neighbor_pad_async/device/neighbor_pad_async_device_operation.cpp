@@ -162,12 +162,10 @@ ttsl::hash::hash_t NeighborPadAsyncDeviceOperation::compute_program_hash(
     // The sizes of the padded dims and of the dims between them only reach the
     // kernels as runtime args. The dims before the padded one set the fabric
     // cores' split, and the row width sets the page size, so those stay in.
-    // logical_h reaches the kernels as a runtime arg too, so of it only whether
-    // it masks stays in, and a caller whose logical_h follows the size shares
-    // one program.
+    // logical_h stays in through the attributes, though the kernels take it at
+    // run time too, so a caller that masks with a logical_h that follows the
+    // size gets a program per logical_h.
     const auto& input = tensor_args.input_tensor;
-    NeighborPadAsyncParams key_args = args;
-    key_args.logical_h = key_args.logical_h > 0 ? 1 : 0;
     const auto& shape = input.padded_shape();
     uint32_t outer_dim_size = 1;
     for (uint32_t d = 0; d < args.dim; d++) {
@@ -184,7 +182,7 @@ ttsl::hash::hash_t NeighborPadAsyncDeviceOperation::compute_program_hash(
         corner_sticks_per_row = std::min(args.pad2_left + args.pad2_right, num_sticks_per_halo_dim);
     }
     return tt::tt_metal::operation::hash_operation<NeighborPadAsyncDeviceOperation>(
-        key_args,
+        args,
         outer_dim_size,
         corner_sticks_per_row,
         tensor_args.preallocated_output.has_value(),

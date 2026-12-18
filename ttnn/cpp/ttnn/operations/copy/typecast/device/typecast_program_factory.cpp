@@ -78,77 +78,7 @@ ComputeHardwareConfig make_compute_config(
     };
 }
 
-// The per-core page counts and start pages of the interleaved factory, and the tensors.
-ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& output) {
-    const bool is_row_major = input.layout() == Layout::ROW_MAJOR;
-    const uint32_t num_pages = input.mesh_buffer().num_pages();
-    const CoreCoord grid = input.device()->compute_with_storage_grid_size();
-    auto [num_cores, all_cores, core_group_1, core_group_2, num_items_per_core_group_1, num_items_per_core_group_2] =
-        tt::tt_metal::split_work_to_cores(grid, num_pages, is_row_major);
-    (void)num_cores;
-
-    // Use row_wise=true for row-major layout to match row distribution, false for tile layout
-    const auto cores_vec = corerange_to_cores(all_cores, std::nullopt, is_row_major);
-
-    KernelRunArgs reader_run_args{.kernel = KernelSpecName{"reader"}};
-    KernelRunArgs writer_run_args{.kernel = KernelSpecName{"writer"}};
-    KernelRunArgs compute_run_args{.kernel = KernelSpecName{"compute"}};
-    uint32_t num_items_written = 0;
-    for (const auto& core : cores_vec) {
-        uint32_t num_items_per_core = 0;
-        if (core_group_1.contains(core)) {
-            num_items_per_core = num_items_per_core_group_1;
-        } else if (core_group_2.contains(core)) {
-            num_items_per_core = num_items_per_core_group_2;
-        } else {
-            TT_THROW("Core not in specified core ranges");
-        }
-
-        AddRuntimeArgsForNode(
-            reader_run_args.runtime_arg_values,
-            core,
-            {{"num_pages", num_items_per_core}, {"start_id", num_items_written}});
-        AddRuntimeArgsForNode(
-            writer_run_args.runtime_arg_values,
-            core,
-            {{"num_pages", num_items_per_core}, {"start_id", num_items_written}});
-        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"per_core_block_cnt", num_items_per_core}});
-        num_items_written += num_items_per_core;
-    }
-
-    ProgramRunArgs run_args;
-    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
-    run_args.tensor_args = {
-        {TensorParamName{"input"}, input.mesh_tensor()}, {TensorParamName{"output"}, output.mesh_tensor()}};
-    return run_args;
-}
-
 }  // namespace
-
-bool typecast_tile_is_shape_free(const TypecastParams& args, const TypecastInputs& tensor_args) {
-    const auto& input = tensor_args.input;
-    // A tile-aligned interleaved tensor has the same page for every shape, so only
-    // the page counts change. A padded one keeps the full hash.
-    return args.runtime_rows && input.layout() == Layout::TILE && !input.is_sharded() &&
-           !args.sub_core_grids.has_value() && !args.output_memory_config.is_sharded() &&
-           !tensor_args.preallocated_output.has_value() && input.logical_volume() != 0 &&
-           input.logical_shape() == input.padded_shape();
-}
-
-ProgramRunArgs TypecastProgramFactory::override_runtime_arguments(
-    const TypecastParams& args,
-    const TypecastInputs& tensor_args,
-    Tensor& output,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    if (!typecast_tile_is_shape_free(args, tensor_args)) {
-        // The hash holds the full shapes, so only the tensors change.
-        ProgramRunArgs run_args;
-        run_args.tensor_args.insert({TensorParamName{"input"}, tensor_args.input.mesh_tensor()});
-        run_args.tensor_args.insert({TensorParamName{"output"}, output.mesh_tensor()});
-        return run_args;
-    }
-    return interleaved_run_args(tensor_args.input, output);
-}
 
 ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_artifacts(
     const TypecastParams& args, const TypecastInputs& tensor_args, Tensor& output) {
@@ -218,11 +148,8 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
         .data_format_metadata = cb_data_format_output,
     };
 
-    TensorSpecRelaxations relaxations;
-    relaxations.dynamic_tensor_shape = typecast_tile_is_shape_free(args, tensor_args);
-    relaxations.match_page_size = relaxations.dynamic_tensor_shape;
-    const TensorParameter input_param{.unique_id = INPUT, .spec = input.tensor_spec(), .relaxations = relaxations};
-    const TensorParameter output_param{.unique_id = OUTPUT, .spec = output.tensor_spec(), .relaxations = relaxations};
+    const TensorParameter input_param{.unique_id = INPUT, .spec = input.tensor_spec()};
+    const TensorParameter output_param{.unique_id = OUTPUT, .spec = output.tensor_spec()};
 
     const KernelSpec reader{
         .unique_id = READER,
@@ -279,6 +206,36 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
     Group<WorkUnitSpec> work_units = {
         WorkUnitSpec{.name = "typecast", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores}};
 
+    // Convert CoreRangeSet to vector of cores in the correct order
+    // Use row_wise=true for row-major layout to match row distribution, false for tile layout
+    auto cores_vec = corerange_to_cores(all_cores, std::nullopt, is_row_major);
+
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
+    uint32_t num_items_written = 0;
+    for (const auto& core : cores_vec) {
+        uint32_t num_items_per_core = 0;
+        if (core_group_1.contains(core)) {
+            num_items_per_core = num_items_per_core_group_1;
+        } else if (core_group_2.contains(core)) {
+            num_items_per_core = num_items_per_core_group_2;
+        } else {
+            TT_THROW("Core not in specified core ranges");
+        }
+
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core,
+            {{"num_pages", num_items_per_core}, {"start_id", num_items_written}});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"num_pages", num_items_per_core}, {"start_id", num_items_written}});
+        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"per_core_block_cnt", num_items_per_core}});
+        num_items_written += num_items_per_core;
+    }
+
     ProgramSpec spec{
         .name = "typecast",
         .kernels = std::move(kernels),
@@ -287,8 +244,11 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
         .work_units = std::move(work_units),
     };
 
-    return ttnn::device_operation::ProgramArtifacts{
-        .spec = std::move(spec), .run_params = interleaved_run_args(input, output)};
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
+    run_args.tensor_args = {{INPUT, input.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 // For sub_core_grids

@@ -507,14 +507,13 @@ def as_bf16(t: ttnn.Tensor) -> ttnn.Tensor:
     return t if t.dtype == ttnn.bfloat16 else ttnn.typecast(t, dtype=ttnn.bfloat16)
 
 
-def float_to_unit_range(t: ttnn.Tensor, *, runtime_shape: bool = False) -> ttnn.Tensor:
-    """On-device denormalization: map from [-1.0, 1.0] to [0.0, 1.0].
-    `runtime_shape` goes to its layout conversions."""
-    t = ttnn.to_layout(t, ttnn.TILE_LAYOUT, runtime_rows=runtime_shape)
+def float_to_unit_range(t: ttnn.Tensor) -> ttnn.Tensor:
+    """On-device denormalization: map from [-1.0, 1.0] to [0.0, 1.0]."""
+    t = ttnn.to_layout(t, ttnn.TILE_LAYOUT)
     t = ttnn.add(t, 1.0)
     t = ttnn.multiply(t, 0.5)
     t = ttnn.clamp(t, min=0.0, max=1.0)
-    t = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=runtime_shape)
+    t = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
     return t
 
 
@@ -844,9 +843,8 @@ def upsample(
     runtime_shape: bool = False,
 ) -> ttnn.Tensor:
     """Wrapper around ttnn.upsample that allows for padded tensors.
-    `runtime_shape` goes to its layout conversions and upsample. Only the row-major upsample serves
-    every size, so with `runtime_shape` a tiled input goes through row-major even when unpadded."""
-    change_layout = x.layout == ttnn.TILE_LAYOUT and (x.shape != x.padded_shape or runtime_shape)
+    `runtime_shape` goes to its layout conversions and upsample."""
+    change_layout = x.layout == ttnn.TILE_LAYOUT and x.shape != x.padded_shape
 
     if change_layout:
         x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=runtime_shape)

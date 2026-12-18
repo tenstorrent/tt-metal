@@ -51,7 +51,6 @@ class UniPCSolver(Solver):
         # The buffers of each latent shape, so a pipeline serving several sizes keeps every size's,
         # allocated before any trace capture, instead of reallocating them.
         self._states: dict[tuple[int, ...], _State] = {}
-        self._transient_state: _State | None = None
         self._default_shift = scheduler.config.flow_shift
 
     def set_schedule(
@@ -73,12 +72,8 @@ class UniPCSolver(Solver):
         if self._state is not None:
             self._state = self._states[tuple(self._state.corrected.shape)]
 
-    def step(
-        self, *, step: int, latent: ttnn.Tensor, velocity_pred: ttnn.Tensor, persistent: bool = True
-    ) -> ttnn.Tensor:
+    def step(self, *, step: int, latent: ttnn.Tensor, velocity_pred: ttnn.Tensor) -> ttnn.Tensor:
         clean_pred = latent - self.sigmas[step] * velocity_pred
-        if not persistent:
-            return self._step_transient(step=step, latent=latent, clean_pred=clean_pred)
 
         shape = tuple(latent.shape)
         state = self._states.get(shape) or _State(
@@ -113,37 +108,6 @@ class UniPCSolver(Solver):
         )
 
         self._state = self._states[shape] = _State(state.clean_preds, state.corrected, oldest_idx)
-        return predicted
-
-    def _step_transient(self, *, step: int, latent: ttnn.Tensor, clean_pred: ttnn.Tensor) -> ttnn.Tensor:
-        """`step` keeping its state in the run's own tensors instead of copying it into buffers."""
-        if step == 0:
-            # The taper keeps the unset slots out of use until they are filled.
-            self._transient_state = _State((None,) * self.order, None, 0)
-        state = self._transient_state
-        if step != 0:
-            corrected = self._correct(
-                order=_taper(self.order, step - 1, len(self.sigmas) - 1),
-                latent=state.corrected,
-                step=step - 1,
-                clean_preds=(*_ordered_clean_preds(state.clean_preds, state.oldest_idx), clean_pred),
-            )
-        else:
-            corrected = latent
-
-        clean_preds = list(state.clean_preds)
-        clean_preds[state.oldest_idx] = clean_pred
-        oldest_idx = (state.oldest_idx + 1) % self.order
-        self._transient_state = _State(tuple(clean_preds), corrected, oldest_idx)
-        predicted = self._predict(
-            order=_taper(self.order, step, len(self.sigmas) - 1),
-            latent=corrected,
-            step=step,
-            clean_preds=_ordered_clean_preds(self._transient_state.clean_preds, oldest_idx),
-        )
-        if step == len(self.sigmas) - 2:
-            # The run is over, so its tensors are released rather than held until the next one.
-            self._transient_state = None
         return predicted
 
     def _predict(

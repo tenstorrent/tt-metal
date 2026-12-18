@@ -579,7 +579,7 @@ def run_neighbor_pad_flag_matches_per_shape(
     # calls must add no cache entry after the first size. Where the op isn't
     # shape-free the flag changes nothing, and each size adds one entry. A
     # second flagged call per size, on new data, is a hit in either case, and
-    # must match too. logical_h is one value, or a list of one per size.
+    # must match too.
     mesh_shape = tuple(mesh_device.shape)
     grid = mesh_device.compute_with_storage_grid_size()
     crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
@@ -589,7 +589,7 @@ def run_neighbor_pad_flag_matches_per_shape(
     mesh_device.set_sub_device_stall_group(stall_group)
     mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
 
-    def run(x, runtime_shape, logical_h):
+    def run(x, runtime_shape):
         x_mesh = ttnn.from_torch(
             x,
             device=mesh_device,
@@ -621,20 +621,19 @@ def run_neighbor_pad_flag_matches_per_shape(
     torch.manual_seed(0)
     new_entries = []
     try:
-        for i, shape in enumerate(sizes):
-            size_logical_h = logical_h[i] if isinstance(logical_h, list) else logical_h
+        for shape in sizes:
             x = torch.rand(shape).bfloat16()
             before = mesh_device.num_program_cache_entries()
-            with_flag = run(x, True, size_logical_h)
+            with_flag = run(x, True)
             new_entries.append(mesh_device.num_program_cache_entries() - before)
-            without_flag = run(x, False, size_logical_h)
+            without_flag = run(x, False)
             for device, (a, b) in enumerate(zip(with_flag, without_flag)):
                 assert torch.equal(a, b), f"{shape}, device {device}"
             x = torch.rand(shape).bfloat16()
             before = mesh_device.num_program_cache_entries()
-            with_flag = run(x, True, size_logical_h)
+            with_flag = run(x, True)
             assert mesh_device.num_program_cache_entries() == before, f"{shape}: the second flagged call missed"
-            without_flag = run(x, False, size_logical_h)
+            without_flag = run(x, False)
             for device, (a, b) in enumerate(zip(with_flag, without_flag)):
                 assert torch.equal(a, b), f"{shape}, second call, device {device}"
     finally:
@@ -667,16 +666,6 @@ def test_neighbor_pad_async_runtime_shape_matches_per_shape_program(
     # dim.
     sizes = [[1, 2, 16, 32, 64], [1, 2, 24, 48, 64], [1, 2, 10, 40, 64]]
     run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, dims, pads, axes, num_links, logical_h, t_front_pad)
-
-
-@pytest.mark.timeout(300)
-@pytest.mark.parametrize("mesh_device", [(2, 4)], ids=["2x4"], indirect=True)
-@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
-def test_neighbor_pad_async_runtime_shape_logical_h_follows_size(mesh_device, device_params):
-    # An image's logical_h follows its size, and the sizes still share one
-    # program.
-    sizes = [[1, 2, 16, 32, 64], [1, 2, 24, 48, 64], [1, 2, 10, 40, 64]]
-    run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, [2, 3], [1, 1], [0, 1], [1, 1], [29, 45, 17], 0)
 
 
 @pytest.mark.timeout(300)

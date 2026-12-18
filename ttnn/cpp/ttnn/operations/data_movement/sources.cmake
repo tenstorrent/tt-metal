@@ -133,7 +133,6 @@ set(TTNN_OP_DATA_MOVEMENT_SRCS
     sharded_partial/sharded_to_interleaved_partial/sharded_to_interleaved_partial.cpp
     slice/device/slice_device_operation.cpp
     slice/device/slice_program_factory_rm.cpp
-    slice/device/slice_program_factory_rm_pages.cpp
     slice/device/slice_program_factory_rm_sharded.cpp
     slice/device/slice_program_factory_rm_stride.cpp
     slice/device/slice_program_factory_tile.cpp
@@ -206,7 +205,6 @@ set(TTNN_OP_DATA_MOVEMENT_SRCS
     gather/tosa/gather_tosa.cpp
     concat/device/concat_tiled_unaligned_program_factory.cpp
     concat/device/concat_tiled_row_shift_program_factory.cpp
-    concat/device/concat_rm_flat_program_factory.cpp
     common/synthesize_output_shard_spec.cpp
 )
 

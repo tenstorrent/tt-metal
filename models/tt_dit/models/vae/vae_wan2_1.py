@@ -4,9 +4,7 @@
 
 from __future__ import annotations
 
-import math
 import os
-from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 import torch
@@ -20,7 +18,7 @@ from ...layers.linear import Linear
 from ...layers.module import Module, ModuleList, Parameter
 from ...layers.normalization import RMSNorm
 from ...parallel.config import VaeHWParallelConfig
-from ...parallel.manager import AG_LARGE_ROWS, CCLManager
+from ...parallel.manager import CCLManager
 from ...utils.conv3d import (
     ConvDims,
     _ntuple,
@@ -49,149 +47,10 @@ if TYPE_CHECKING:
 
 CACHE_T = 2
 
-# The rows per chip the local RMS norm takes with runtime_shape. Without a cluster axis the norm sizes only
-# its worker count by the capacity, and that is the whole grid at any capacity past it, so the capacity is
-# just a bound on the rows, far past any video.
-_RMS_NORM_ROW_CAPACITY = 1 << 24
-
-
-def set_runtime_shape(module: Module, runtime_shape: bool) -> None:
-    """Sets `runtime_shape` on `module` and every module below it. With it, the VAE runs every video size
-    and frame count with one program per op: the convs, halo exchanges, layout conversions, norms and the
-    slices and concats of the frame caches take the sizes at run time, at more host time per call, and the
-    halo exchanges and width masks keep no buffers per size."""
-    module.runtime_shape = runtime_shape
-    if isinstance(module, Linear):
-        # One matmul config for every row count.
-        module._row_independent_matmul_config = runtime_shape
-    for _, child in module.named_children():
-        set_runtime_shape(child, runtime_shape)
-
-
-def _runtime_shape(module: Module) -> bool:
-    return getattr(module, "runtime_shape", False)
-
-
-def _to_layout(x: ttnn.Tensor, layout: ttnn.Layout, *, runtime_shape: bool) -> ttnn.Tensor:
-    """`ttnn.to_layout`, with runtime_shape through the conversions that take the row count at run time.
-    Those take up to rank 4, so a [B, T, H, W, C] tensor is converted as [B * T, H, W, C], a view in both
-    layouts."""
-    if not runtime_shape or len(x.shape) <= 4:
-        return ttnn.to_layout(x, layout, runtime_rows=runtime_shape)
-    shape, padded = tuple(x.shape), tuple(x.padded_shape)
-    # The padded shape goes along: a conv output's row-major channels can be padded, and a reshape to the
-    # logical shape alone would read its pages at the logical width.
-    lead = math.prod(shape[:-3])
-    assert lead == math.prod(padded[:-3]), f"padding above dim -3 in {padded}"
-    x = ttnn.reshape(x, (lead, *shape[-3:]), (lead, *padded[-3:]))
-    x = ttnn.to_layout(x, layout, runtime_rows=True)
-    return ttnn.reshape(x, shape, (*shape[:-3], *tuple(x.padded_shape)[-3:]))
-
-
-def _frames(x_BTHWC: ttnn.Tensor, start: int, end: int, *, runtime_shape: bool) -> ttnn.Tensor:
-    """Frames `start` to `end` of `x_BTHWC`, which is `x_BTHWC` itself when they are all of them."""
-    B, T, H, W, C = x_BTHWC.shape
-    if start == 0 and end == T:
-        return x_BTHWC
-    return ttnn.slice(x_BTHWC, [0, start, 0, 0, 0], [B, end, H, W, C], runtime_rows=runtime_shape)
-
-
-def _next_cache(x_BTHWC: ttnn.Tensor, cache_BTHWC, *, runtime_shape: bool) -> ttnn.Tensor:
-    """The frames a causal conv keeps for the next chunk: the last CACHE_T of `x_BTHWC`, behind the last
-    frame of the current cache when `x_BTHWC` has fewer."""
-    T = x_BTHWC.shape[1]
-    next_cache = _frames(x_BTHWC, max(T - CACHE_T, 0), T, runtime_shape=runtime_shape)
-    if next_cache.shape[1] < 2 and cache_BTHWC is not None:
-        T_cache = cache_BTHWC.shape[1]
-        last = _frames(cache_BTHWC, T_cache - 1, T_cache, runtime_shape=runtime_shape)
-        next_cache = ttnn.concat([last, next_cache], dim=1, runtime_rows=runtime_shape)
-    return next_cache
-
-
-def _concat_frames(frames: list[ttnn.Tensor], *, runtime_shape: bool) -> ttnn.Tensor:
-    """Concatenates [B, T, H, W, C] tensors along T. With runtime_shape it joins two at a time, as the
-    concat's program follows its input count, so that one program serves any count. That copies the
-    early frames again at each join, so it suits a few small tensors, such as the encoder's latents."""
-    if not runtime_shape:
-        return frames[0] if len(frames) == 1 else ttnn.concat(frames, dim=1)
-    out = frames[0]
-    for frame in frames[1:]:
-        out = ttnn.concat([out, frame], dim=1, runtime_rows=True)
-    return out
-
-
-def _channels_to_frames(x_BTHWU: ttnn.Tensor, *, runtime_shape: bool) -> ttnn.Tensor:
-    """[B, T, H, W, 2C] to [B, 2T, H, W, C], where frame 2t + s is channels sC to (s + 1)C of frame t: the
-    temporal upsample's doubling. With runtime_shape it takes each frame's half with a slice and joins
-    them with concats, all of which take the sizes at run time, where a reshape and a permute would build
-    programs per size."""
-    B, T, H, W, U = x_BTHWU.shape
-    C = U // 2
-    if not runtime_shape:
-        x_BTHW2C = ttnn.reshape(x_BTHWU, (B, T, H, W, 2, C))
-        x_BT2HWC = ttnn.permute(x_BTHW2C, (0, 1, 4, 2, 3, 5))
-        return ttnn.reshape(x_BT2HWC, (B, T * 2, H, W, C))
-    halves = [
-        ttnn.slice(x_BTHWU, [0, t, 0, 0, s * C], [B, t + 1, H, W, (s + 1) * C], runtime_rows=True)
-        for t in range(T)
-        for s in range(2)
-    ]
-    return _concat_frames(halves, runtime_shape=True)
-
-
-def _rms_norm(norm: RMSNorm, x: ttnn.Tensor, compute_kernel_config, *, runtime_shape: bool) -> ttnn.Tensor:
-    """`norm(x)`, with runtime_shape through the one program that serves every row count. That program
-    takes no fused activation, so a fused SiLU runs after it, and takes tiles only, so a row-major `x` is
-    tilized for it and the result untilized."""
-    if not runtime_shape:
-        return norm(x, compute_kernel_config=compute_kernel_config)
-    activation = norm.fused_activation
-    assert activation in (None, ttnn.UnaryOpType.SILU), f"unsupported fused activation {activation}"
-    row_major = x.layout == ttnn.ROW_MAJOR_LAYOUT
-    if row_major:
-        x = _to_layout(x, ttnn.TILE_LAYOUT, runtime_shape=True)
-    norm.fused_activation = None
-    try:
-        x = norm(x, compute_kernel_config=compute_kernel_config, folded_row_capacity=_RMS_NORM_ROW_CAPACITY)
-    finally:
-        norm.fused_activation = activation
-    if activation is not None:
-        x = ttnn.silu(x)
-    return _to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shape=True) if row_major else x
-
-
-def _fused_logical_h(
-    x_BTHWC: ttnn.Tensor,
-    logical_h: int,
-    h_pad_needed: bool,
-    parallel_config: VaeHWParallelConfig,
-    *,
-    runtime_shape: bool,
-) -> int:
-    """The `logical_h` a conv's halo exchange takes: the image height when the devices' rows pass it, so the
-    rows past it are padding, else 0. With runtime_shape it is always given, at most the rows there are, so
-    every size takes the halo program that handles padding rows rather than build it at the first size with
-    them."""
-    rows = x_BTHWC.shape[2] * parallel_config.height_parallel.factor
-    if not h_pad_needed:
-        return 0
-    if runtime_shape:
-        return min(logical_h, rows)
-    return logical_h if rows > logical_h else 0
-
-
-def _halo(ccl_manager: CCLManager, x_BTHWC: ttnn.Tensor, *, runtime_shape: bool, **kwargs: object) -> ttnn.Tensor:
-    """The halo exchange of a conv: into persistent buffers kept per shape, or with runtime_shape into a
-    fresh output with one program for every size."""
-    if runtime_shape:
-        return ccl_manager.neighbor_pad(x_BTHWC, runtime_shape=True, **kwargs)
-    return ccl_manager.neighbor_pad_persistent_buffer(x_BTHWC, **kwargs)
-
 
 def _get_w_mask(cache, x_BTHWC, logical_w, parallel_config, mesh_device, dtype):
     """
-    Return a cached mask that zeros width-padding columns beyond logical_w. With runtime_shape the
-    decoder and encoder drop the masks after each call (see `_clear_w_masks`).
+    Return a cached mask that zeros width-padding columns beyond logical_w.
     """
     sharded_w = x_BTHWC.shape[3]
     key = (sharded_w, logical_w)
@@ -208,15 +67,6 @@ def _get_w_mask(cache, x_BTHWC, logical_w, parallel_config, mesh_device, dtype):
             dtype=dtype,
         )
     return cache[key]
-
-
-def _clear_w_masks(module: Module) -> None:
-    """Frees the width masks of `module` and every module below it."""
-    cache = getattr(module, "_w_mask_cache", None)
-    if cache is not None:
-        cache.clear()
-    for _, child in module.named_children():
-        _clear_w_masks(child)
 
 
 def conv3d_to_linear_weight(state):
@@ -327,8 +177,6 @@ class WanAttentionBlock(Module):
         """
         assert len(x_BTHWC.shape) == 5
         assert x_BTHWC.layout == ttnn.TILE_LAYOUT
-        if _runtime_shape(self):
-            return self._forward_runtime_shape(x_BTHWC, logical_h, logical_w)
         residual_BTHWC = x_BTHWC
 
         # Gather height and width for replicated attention
@@ -441,78 +289,6 @@ class WanAttentionBlock(Module):
         out_BTHWC = ttnn.to_layout(out_BTHWC, ttnn.TILE_LAYOUT)
         return ttnn.add(out_BTHWC, residual_BTHWC)
 
-    def _forward_runtime_shape(self, x_BTHWC: ttnn.Tensor, logical_h: int, logical_w: int) -> ttnn.Tensor:
-        """`forward` with one program per op for every size, for one frame, as the chunked decoder and
-        encoder give it. Each device attends from its own tokens to all of them, so only K and V are
-        gathered, as token rows, in mesh order: the attention does not depend on the order of the keys.
-        The padding tokens are zero as keys and values, and as keys still take part in the softmax with a
-        score of zero."""
-        B, T, h, w, C = x_BTHWC.shape
-        assert B == 1 and T == 1, f"runtime_shape attention takes one frame, got B={B}, T={T}"
-        rows = ttnn.TileReshapeMapMode.RUNTIME_ROWS
-        x_11NC = ttnn.reshape(x_BTHWC, (1, 1, h * w, C), reshape_tile_mode=rows)
-        x_11NC = _rms_norm(self.norm, x_11NC, self.hifi4_compute_kernel_config, runtime_shape=True)
-        qkv_11ND = self.to_qkv(x_11NC, compute_kernel_config=self.mm_compute_kernel_config)
-        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-            qkv_11ND, num_heads=1, num_kv_heads=1, transpose_k_heads=False, runtime_rows=True
-        )
-        dtype = q.dtype
-        if dtype != ttnn.bfloat16:
-            q, k, v = (ttnn.typecast(t, ttnn.bfloat16, runtime_rows=True) for t in (q, k, v))
-
-        mask = self._padding_mask(h, w, logical_h, logical_w)
-        k = ttnn.multiply(k, mask)
-        v = ttnn.multiply(v, mask)
-        for parallel in (self.parallel_config.height_parallel, self.parallel_config.width_parallel):
-            if parallel.factor > 1:
-                gather = dict(
-                    dim=2,
-                    mesh_axis=parallel.mesh_axis,
-                    use_hyperparams=True,
-                    hyperparam_rows=AG_LARGE_ROWS,
-                    runtime_rows=True,
-                )
-                k = self.ccl_manager.all_gather(k, **gather)
-                v = self.ccl_manager.all_gather(v, **gather)
-
-        out_11NC = ttnn.transformer.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            is_causal=False,
-            program_config=self.sdpa_program_config,
-            compute_kernel_config=self.sdpa_compute_kernel_config,
-            runtime_seq_len=True,
-        )
-        if dtype != ttnn.bfloat16:
-            out_11NC = ttnn.typecast(out_11NC, dtype, runtime_rows=True)
-        out_11NC = self.proj(out_11NC, compute_kernel_config=self.mm_compute_kernel_config)
-        out_BTHWC = ttnn.reshape(out_11NC, (B, T, h, w, C), reshape_tile_mode=rows)
-        return ttnn.add(out_BTHWC, x_BTHWC)
-
-    def _padding_mask(self, h: int, w: int, logical_h: int, logical_w: int) -> ttnn.Tensor:
-        """Per device, 1 for its tokens inside the image and 0 for the padding, as [1, 1, h * w, 1]. It is
-        uploaded from the host for each call, also when no device has padding, so that the masking runs at
-        every size, and its program is built at the first."""
-        hp, wp = self.parallel_config.height_parallel, self.parallel_config.width_parallel
-        if logical_w == 0:
-            logical_w = w * wp.factor
-        mesh_shape = tuple(self.mesh_device.shape)
-        mask = torch.zeros(*mesh_shape, h, w, 1)
-        for i0 in range(mesh_shape[0]):
-            for i1 in range(mesh_shape[1]):
-                coord = (i0, i1)
-                h0 = coord[hp.mesh_axis] * h if hp.factor > 1 else 0
-                w0 = coord[wp.mesh_axis] * w if wp.factor > 1 else 0
-                mask[i0, i1, : max(0, min(h, logical_h - h0)), : max(0, min(w, logical_w - w0))] = 1
-        mask = ttnn.from_torch(
-            mask.reshape(*mesh_shape, h * w, 1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=mesh_shape, dims=(0, 1)),
-        )
-        return ttnn.to_device(mask, self.mesh_device)
-
 
 class WanCausalConv3d(Module):
     def __init__(
@@ -619,12 +395,11 @@ class WanCausalConv3d(Module):
         returns: (B, T, H, W, C) fractured on H and W, ROW_MAJOR layout
         """
         assert x_BTHWC.layout == ttnn.ROW_MAJOR_LAYOUT, f"WanCausalConv3d expects ROW_MAJOR input, got {x_BTHWC.layout}"
-        runtime_shape = _runtime_shape(self)
         # NOTE: T padding is handled explicitly and depends on the cache
         t_front_padding = self.external_padding[0]
         if cache_x_BTHWC is not None and t_front_padding > 0:
             # concat on T
-            x_BTHWC = ttnn.concat([cache_x_BTHWC, x_BTHWC], dim=1, runtime_rows=runtime_shape)
+            x_BTHWC = ttnn.concat([cache_x_BTHWC, x_BTHWC], dim=1)
             t_front_padding -= cache_x_BTHWC.shape[1]
         # Halo exchange (height and/or width padding)
         # Masking (zero rows at/beyond logical_h) is fused into neighbor_pad via logical_h parameter,
@@ -680,13 +455,13 @@ class WanCausalConv3d(Module):
                 )
                 links.append(get_neighbor_pad_num_links(self.ccl_manager, x_BTHWC, 3))
 
-            fused_logical_h = _fused_logical_h(
-                x_BTHWC, logical_h, h_pad_needed, self.parallel_config, runtime_shape=runtime_shape
+            fused_logical_h = (
+                logical_h
+                if h_pad_needed and x_BTHWC.shape[2] * self.parallel_config.height_parallel.factor > logical_h
+                else 0
             )
-            x_BTHWC = _halo(
-                self.ccl_manager,
+            x_BTHWC = self.ccl_manager.neighbor_pad_persistent_buffer(
                 x_BTHWC,
-                runtime_shape=runtime_shape,
                 dims=dims,
                 pad_left=pad_left,
                 pad_right=pad_right,
@@ -711,7 +486,6 @@ class WanCausalConv3d(Module):
             padding_mode="zeros",
             dtype=self.dtype,
             compute_kernel_config=self.compute_kernel_config,
-            runtime_shape=runtime_shape,
         )
 
         return x_BTHWC
@@ -830,22 +604,23 @@ class WanResidualBlock(Module):
         logical_w: int = 0,
     ) -> ttnn.Tensor:
         assert x_BTHWC.layout == ttnn.TILE_LAYOUT, f"WanResidualBlock expects TILE input, got {x_BTHWC.layout}"
-        runtime_shape = _runtime_shape(self)
         h_tile_BTHWC = (
             self.conv_shortcut(x_BTHWC, compute_kernel_config=self.matmul_compute_kernel_config)
             if self.conv_shortcut is not None
             else x_BTHWC
         )
-        x_norm_silu_tile_BTHWC = _rms_norm(
-            self.norm1, x_BTHWC, self.norm_compute_kernel_config, runtime_shape=runtime_shape
-        )
-        x_BTHWC = _to_layout(x_norm_silu_tile_BTHWC, ttnn.ROW_MAJOR_LAYOUT, runtime_shape=runtime_shape)
+        x_norm_silu_tile_BTHWC = self.norm1(x_BTHWC, compute_kernel_config=self.norm_compute_kernel_config)
+        x_BTHWC = ttnn.to_layout(x_norm_silu_tile_BTHWC, ttnn.ROW_MAJOR_LAYOUT)
 
         # Cached conv
         if feat_cache is not None:
             # Prepare to cache the current activation for future use
             idx = feat_idx[0]
-            cache_x_BTHWC = _next_cache(x_BTHWC, feat_cache[idx], runtime_shape=runtime_shape)
+            t_start = x_BTHWC.shape[1] - CACHE_T
+            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
+                # Current activation is too short, so append the cached activation as well
+                cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
 
             x_conv_BTHWC = self.conv1(x_BTHWC, logical_h, feat_cache[idx], logical_w=logical_w)
             # NOTE: Should deallocate feat_cache[idx] after it's reassigned
@@ -854,13 +629,17 @@ class WanResidualBlock(Module):
         else:
             x_conv_BTHWC = self.conv1(x_BTHWC, logical_h, logical_w=logical_w)
 
-        x_BTHWC = _rms_norm(self.norm2, x_conv_BTHWC, self.norm_compute_kernel_config, runtime_shape=runtime_shape)
+        x_BTHWC = self.norm2(x_conv_BTHWC, compute_kernel_config=self.norm_compute_kernel_config)
 
         # Cached conv
         if feat_cache is not None:
             # Prepare to cache the current activation for future use
             idx = feat_idx[0]
-            cache_x_BTHWC = _next_cache(x_BTHWC, feat_cache[idx], runtime_shape=runtime_shape)
+            t_start = x_BTHWC.shape[1] - CACHE_T
+            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
+                # Current activation is too short, so append the cached activation as well
+                cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
 
             x_conv_BTHWC = self.conv2(x_BTHWC, logical_h, feat_cache[idx], logical_w=logical_w)
             # NOTE: Should deallocate feat_cache[idx] after it's reassigned
@@ -870,7 +649,7 @@ class WanResidualBlock(Module):
             x_conv_BTHWC = self.conv2(x_BTHWC, logical_h, logical_w=logical_w)
 
         # Add residual
-        x_tile_BTHWC = _to_layout(x_conv_BTHWC, ttnn.TILE_LAYOUT, runtime_shape=runtime_shape)
+        x_tile_BTHWC = ttnn.to_layout(x_conv_BTHWC, ttnn.TILE_LAYOUT)
         x_tile_BTHWC = ttnn.add(h_tile_BTHWC, x_tile_BTHWC)
         return x_tile_BTHWC
 
@@ -1049,7 +828,6 @@ class WanConv2d(Module):
 
     def forward(self, x_BTHWC: ttnn.Tensor, logical_h: int, logical_w: int = 0) -> ttnn.Tensor:
         assert x_BTHWC.layout == ttnn.ROW_MAJOR_LAYOUT, f"WanConv2d expects ROW_MAJOR input, got {x_BTHWC.layout}"
-        runtime_shape = _runtime_shape(self)
 
         # Halo exchange (height and/or width padding)
         # Masking fused into neighbor_pad via logical_h (see WanCausalConv3d.forward for details).
@@ -1090,13 +868,13 @@ class WanConv2d(Module):
                 )
                 links.append(get_neighbor_pad_num_links(self.ccl_manager, x_BTHWC, 3))
 
-            fused_logical_h = _fused_logical_h(
-                x_BTHWC, logical_h, h_pad_needed, self.parallel_config, runtime_shape=runtime_shape
+            fused_logical_h = (
+                logical_h
+                if h_pad_needed and x_BTHWC.shape[2] * self.parallel_config.height_parallel.factor > logical_h
+                else 0
             )
-            x_BTHWC = _halo(
-                self.ccl_manager,
+            x_BTHWC = self.ccl_manager.neighbor_pad_persistent_buffer(
                 x_BTHWC,
-                runtime_shape=runtime_shape,
                 dims=dims,
                 pad_left=pad_left,
                 pad_right=pad_right,
@@ -1120,7 +898,6 @@ class WanConv2d(Module):
             padding_mode="zeros",
             dtype=self.dtype,
             compute_kernel_config=self.compute_kernel_config,
-            runtime_shape=runtime_shape,
         )
 
         return x_BTHWC
@@ -1192,7 +969,6 @@ class WanResample(Module):
         logical_w: int = 0,
     ) -> tuple[ttnn.Tensor, int, int]:
         assert x_BTHWC.layout == ttnn.ROW_MAJOR_LAYOUT, f"WanResample expects ROW_MAJOR input, got {x_BTHWC.layout}"
-        runtime_shape = _runtime_shape(self)
         B, T, H, W, C = x_BTHWC.shape
         if self.is_3d and self.is_upsample:  # upsample3d
             if feat_cache is not None:
@@ -1201,15 +977,18 @@ class WanResample(Module):
                     feat_idx[0] += 1
                     if T > 2:
                         # Frame 0 passes through; frames 1+ get time_conv + temporal doubling
-                        x_first = _frames(x_BTHWC, 0, 1, runtime_shape=runtime_shape)
-                        x_rest = _frames(x_BTHWC, 1, T, runtime_shape=runtime_shape)
+                        x_first = x_BTHWC[:, :1, :, :, :]
+                        x_rest = x_BTHWC[:, 1:, :, :, :]
                         x_time_rest = self.time_conv(x_rest, logical_h, logical_w=logical_w)
-                        x_rest_doubled = _channels_to_frames(x_time_rest, runtime_shape=runtime_shape)
-                        x_BTHWC = ttnn.concat([x_first, x_rest_doubled], dim=1, runtime_rows=runtime_shape)
+                        T_rest = x_time_rest.shape[1]
+                        x_BTHW2C = ttnn.reshape(x_time_rest, (B, T_rest, H, W, 2, C))
+                        x_BT2HWC = ttnn.permute(x_BTHW2C, (0, 1, 4, 2, 3, 5))
+                        x_rest_doubled = ttnn.reshape(x_BT2HWC, (B, T_rest * 2, H, W, C))
+                        x_BTHWC = ttnn.concat([x_first, x_rest_doubled], dim=1)
                         # Cache last CACHE_T frames from x_rest for the next chunk.
                         # Zero-pad the front if fewer than CACHE_T frames available.
                         cache_start = max(x_rest.shape[1] - CACHE_T, 0)
-                        cache_x = _frames(x_rest, cache_start, x_rest.shape[1], runtime_shape=runtime_shape)
+                        cache_x = x_rest[:, cache_start:, :, :, :]
                         if cache_x.shape[1] < CACHE_T:
                             pad_t = CACHE_T - cache_x.shape[1]
                             cache_x_BNC = ttnn.reshape(cache_x, (B, cache_x.shape[1], H * W, C))
@@ -1219,13 +998,14 @@ class WanResample(Module):
                     else:
                         feat_cache[idx] = "Rep"
                 else:
+                    t_start = x_BTHWC.shape[1] - CACHE_T
+                    cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
                     is_rep = isinstance(feat_cache[idx], str) and feat_cache[idx] == "Rep"
                     assert not (
                         isinstance(feat_cache[idx], str) and not is_rep
                     ), "If feat_cache[idx] is a string, it must be 'Rep'"
-                    cache_x_BTHWC = _next_cache(
-                        x_BTHWC, None if is_rep else feat_cache[idx], runtime_shape=runtime_shape
-                    )
+                    if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None and not is_rep:
+                        cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
 
                     if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None and is_rep:
                         # When feat_cache[idx] is "Rep", we need to pad the cache_x_BTHWC with zeros
@@ -1242,7 +1022,10 @@ class WanResample(Module):
                     feat_cache[idx] = cache_x_BTHWC
                     feat_idx[0] += 1
 
-                    x_BTHWC = _channels_to_frames(x_BTHWU, runtime_shape=runtime_shape)
+                    T1 = x_BTHWU.shape[1]
+                    x_BTHW2C = ttnn.reshape(x_BTHWU, (B, T1, H, W, 2, C))
+                    x_BT2HWC = ttnn.permute(x_BTHW2C, (0, 1, 4, 2, 3, 5))
+                    x_BTHWC = ttnn.reshape(x_BT2HWC, (B, T1 * 2, H, W, C))
             else:
                 # NOTE: This else section was written with the sole objective of
                 # of getting our model to match the reference  model (i.e. huggingface's
@@ -1264,22 +1047,23 @@ class WanResample(Module):
                 # - Frames 1..T-1: time_conv with zero-padded boundary
                 # This gives contexts: frame 1 = [0,0,x_1], frame 2 = [0,x_1,x_2], frame t≥3 = [x_{t-2},x_{t-1},x_t]
                 # which matches the cached path exactly.
-                x_first = _frames(x_BTHWC, 0, 1, runtime_shape=runtime_shape)  # frame 0: identity (T=1)
+                x_first = x_BTHWC[:, :1, :, :, :]  # frame 0: identity (T=1)
                 if T > 2:
-                    x_rest = _frames(x_BTHWC, 1, T, runtime_shape=runtime_shape)  # frames 1..T-1
+                    x_rest = x_BTHWC[:, 1:, :, :, :]  # frames 1..T-1
                     x_time_rest = self.time_conv(
                         x_rest, logical_h, logical_w=logical_w
                     )  # zero-padded: context [0,0,x_1], [0,x_1,x_2], ...
-                    # 2*(T-1) frames
-                    x_rest_doubled = _channels_to_frames(x_time_rest, runtime_shape=runtime_shape)
-                    # 1 + 2*(T-1) = 2*T-1 frames
-                    x_BTHWC = ttnn.concat([x_first, x_rest_doubled], dim=1, runtime_rows=runtime_shape)
+                    T_rest = x_time_rest.shape[1]  # = T-1
+                    x_BTHW2C = ttnn.reshape(x_time_rest, (B, T_rest, H, W, 2, C))
+                    x_BT2HWC = ttnn.permute(x_BTHW2C, (0, 1, 4, 2, 3, 5))
+                    x_rest_doubled = ttnn.reshape(x_BT2HWC, (B, T_rest * 2, H, W, C))  # 2*(T-1) frames
+                    x_BTHWC = ttnn.concat([x_first, x_rest_doubled], dim=1)  # 1 + 2*(T-1) = 2*T-1 frames
                 # If T=1: x_BTHWC = x_first (unchanged), no temporal doubling, same as cached "Rep" path
 
         if self.is_upsample:
             T2 = x_BTHWC.shape[1]
             x_NHWC = ttnn.reshape(x_BTHWC, (B * T2, H, W, C))
-            x_upsamped_NHWC = ttnn.upsample(x_NHWC, scale_factor=2, runtime_shape=runtime_shape)
+            x_upsamped_NHWC = ttnn.upsample(x_NHWC, scale_factor=2)
             logical_h *= 2
             if logical_w > 0:
                 logical_w *= 2
@@ -1288,14 +1072,9 @@ class WanResample(Module):
             x_conv_BTHWC = self.conv(x_BTHWC, logical_h, logical_w=logical_w)
         else:
             x_conv_BTHWC = self.conv(x_BTHWC, logical_h, logical_w=logical_w)
-            # 2x2 strided convolution output to support patched conv, with only right and bottom padding
-            if runtime_shape:
-                B_, T_, H_, W_, C_ = x_conv_BTHWC.shape
-                x_conv_BTHWC = ttnn.slice(
-                    x_conv_BTHWC, [0, 0, 1, 1, 0], [B_, T_, H_, W_, C_], [1, 1, 2, 2, 1], runtime_rows=True
-                )
-            else:
-                x_conv_BTHWC = x_conv_BTHWC[:, :, 1::2, 1::2, :]
+            x_conv_BTHWC = x_conv_BTHWC[
+                :, :, 1::2, 1::2, :
+            ]  # 2x2 strided convolution output to support patched conv, with only right and bottom padding
             logical_h //= 2
             if logical_w > 0:
                 logical_w //= 2
@@ -1305,23 +1084,12 @@ class WanResample(Module):
             if feat_cache is not None:
                 idx = feat_idx[0]
                 if feat_cache[idx] is None:
-                    # Nothing writes the activation in place, so with runtime_shape the cache shares it
-                    # rather than clone it with a program per size.
-                    feat_cache[idx] = x_conv_BTHWC if runtime_shape else ttnn.clone(x_conv_BTHWC)
+                    feat_cache[idx] = ttnn.clone(x_conv_BTHWC)
                     feat_idx[0] += 1
                 else:
-                    T_conv = x_conv_BTHWC.shape[1]
-                    T_cache = feat_cache[idx].shape[1]
-                    if runtime_shape:
-                        cache_x_BTHWC = _frames(x_conv_BTHWC, T_conv - 1, T_conv, runtime_shape=True)
-                    else:
-                        cache_x_BTHWC = ttnn.clone(x_conv_BTHWC[:, -1:, :, :, :])
+                    cache_x_BTHWC = ttnn.clone(x_conv_BTHWC[:, -1:, :, :, :])
                     x_conv_BTHWC = self.time_conv(
-                        ttnn.concat(
-                            [_frames(feat_cache[idx], T_cache - 1, T_cache, runtime_shape=runtime_shape), x_conv_BTHWC],
-                            dim=1,
-                            runtime_rows=runtime_shape,
-                        ),
+                        ttnn.concat([feat_cache[idx][:, -1:, :, :, :], x_conv_BTHWC], dim=1),
                         logical_h,
                         logical_w=logical_w,
                     )
@@ -1419,8 +1187,7 @@ class WanUpBlock(Module):
             x_res_BTHWC = resnet(x_BTHWC, logical_h, feat_cache, feat_idx, logical_w=logical_w)
             x_BTHWC = x_res_BTHWC
         if self.upsamplers is not None:
-            runtime_shape = _runtime_shape(self)
-            x_BTHWC = _to_layout(x_BTHWC, ttnn.ROW_MAJOR_LAYOUT, runtime_shape=runtime_shape)
+            x_BTHWC = ttnn.to_layout(x_BTHWC, ttnn.ROW_MAJOR_LAYOUT)
             x_upsampled_BTHWC, logical_h, logical_w = self.upsamplers(
                 x_BTHWC,
                 logical_h,
@@ -1428,7 +1195,7 @@ class WanUpBlock(Module):
                 feat_idx,
                 logical_w=logical_w,
             )
-            x_BTHWC = _to_layout(x_upsampled_BTHWC, ttnn.TILE_LAYOUT, runtime_shape=runtime_shape)
+            x_BTHWC = ttnn.to_layout(x_upsampled_BTHWC, ttnn.TILE_LAYOUT)
         return x_BTHWC, logical_h, logical_w
 
 
@@ -1585,18 +1352,21 @@ class WanDecoder3d(Module):
         logical_w: int = 0,
     ) -> tuple[ttnn.Tensor, int, int]:
         # NOTE: first_chunk is not used. It would be needed for WanResidualUpBlock.
-        runtime_shape = _runtime_shape(self)
         ## conv1
         if feat_cache is not None:
             idx = feat_idx[0]
-            cache_x_BTHWC = _next_cache(x_BTHWC, feat_cache[idx], runtime_shape=runtime_shape)
+            t_start = x_BTHWC.shape[1] - CACHE_T
+            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
+                # Current activation is too short, so append the cached activation as well
+                cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
             x_BTHWC = self.conv_in(x_BTHWC, logical_h, feat_cache[idx], logical_w=logical_w)
             feat_cache[idx] = cache_x_BTHWC
             feat_idx[0] += 1
         else:
             x_BTHWC = self.conv_in(x_BTHWC, logical_h, logical_w=logical_w)
 
-        x_BTHWC = _to_layout(x_BTHWC, ttnn.TILE_LAYOUT, runtime_shape=runtime_shape)
+        x_BTHWC = ttnn.to_layout(x_BTHWC, ttnn.TILE_LAYOUT)
 
         ## middle
         x_BTHWC = self.mid_block(x_BTHWC, logical_h, feat_cache, feat_idx, logical_w=logical_w)
@@ -1606,12 +1376,16 @@ class WanDecoder3d(Module):
             x_BTHWC, logical_h, logical_w = up_block(x_BTHWC, logical_h, feat_cache, feat_idx, logical_w=logical_w)
 
         ## head
-        x_norm_tile_BTHWC = _rms_norm(self.norm_out, x_BTHWC, None, runtime_shape=runtime_shape)
-        x_BTHWC = _to_layout(x_norm_tile_BTHWC, ttnn.ROW_MAJOR_LAYOUT, runtime_shape=runtime_shape)
+        x_norm_tile_BTHWC = self.norm_out(x_BTHWC)
+        x_BTHWC = ttnn.to_layout(x_norm_tile_BTHWC, ttnn.ROW_MAJOR_LAYOUT)
 
         if feat_cache is not None:
             idx = feat_idx[0]
-            cache_x_BTHWC = _next_cache(x_BTHWC, feat_cache[idx], runtime_shape=runtime_shape)
+            t_start = x_BTHWC.shape[1] - CACHE_T
+            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
+                # Current activation is too short, so append the cached activation as well
+                cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
             x_BTHWC = self.conv_out(x_BTHWC, logical_h, feat_cache[idx], logical_w=logical_w)
             feat_cache[idx] = cache_x_BTHWC
             feat_idx[0] += 1
@@ -1755,26 +1529,16 @@ class WanDecoder(Module):
             None  – full-T single pass, no caching (fastest, most memory)
             1     – one frame at a time with caching (slowest, least memory)
             N > 1 – N frames at a time with caching between chunks
-
-        Returns the video as (B, C, T, H, W), or with runtime_shape as (B, T, H, W, C) joined from
-        `forward_chunks` (whose callers read each chunk instead, so no join builds programs).
         """
         assert t_chunk_size is None or t_chunk_size >= 1, f"t_chunk_size must be None or >= 1, got {t_chunk_size}"
-        runtime_shape = _runtime_shape(self)
         B, T, H, W, C = z_BTHWC.shape
         if logical_w == 0:
             logical_w = W
 
         self.clear_cache()
-        z_tile_BTHWC = _to_layout(z_BTHWC, ttnn.TILE_LAYOUT, runtime_shape=runtime_shape)
+        z_tile_BTHWC = ttnn.to_layout(z_BTHWC, ttnn.TILE_LAYOUT)
         x_tile_BTHWC = self.post_quant_conv(z_tile_BTHWC)
-        x_BTHWC = _to_layout(x_tile_BTHWC, ttnn.ROW_MAJOR_LAYOUT, runtime_shape=runtime_shape)
-
-        if runtime_shape:
-            chunks = list(self.forward_chunks(z_BTHWC, logical_h, t_chunk_size=t_chunk_size, logical_w=logical_w))
-            _, new_logical_h, new_logical_w = chunks[-1]
-            output_BTHWC = _concat_frames([chunk for chunk, _, _ in chunks], runtime_shape=True)
-            return (output_BTHWC, new_logical_h, new_logical_w)
+        x_BTHWC = ttnn.to_layout(x_tile_BTHWC, ttnn.ROW_MAJOR_LAYOUT)
 
         if t_chunk_size is None or t_chunk_size >= T:
             # No-cache full-T single-pass mode
@@ -1816,42 +1580,6 @@ class WanDecoder(Module):
         output_BCTHW = ttnn.clamp(output_tile_BCTHW, min=-1.0, max=1.0)
         output_BCTHW = ttnn.to_layout(output_BCTHW, ttnn.ROW_MAJOR_LAYOUT)
         return (output_BCTHW, new_logical_h, new_logical_w)
-
-    def forward_chunks(
-        self, z_BTHWC: ttnn.Tensor, logical_h: int, *, t_chunk_size: int | None = 1, logical_w: int = 0
-    ) -> Iterator[tuple[ttnn.Tensor, int, int]]:
-        """`forward` with runtime_shape, one chunk of frames at a time: yields each chunk's video as
-        (B, T, H, W, C), clamped, with the logical height and width. A chunk's tensor stays valid while the
-        next one decodes."""
-        assert _runtime_shape(self), "forward_chunks needs runtime_shape"
-        T, W = z_BTHWC.shape[1], z_BTHWC.shape[3]
-        if logical_w == 0:
-            logical_w = W
-
-        self.clear_cache()
-        z_tile_BTHWC = _to_layout(z_BTHWC, ttnn.TILE_LAYOUT, runtime_shape=True)
-        x_tile_BTHWC = self.post_quant_conv(z_tile_BTHWC)
-        x_BTHWC = _to_layout(x_tile_BTHWC, ttnn.ROW_MAJOR_LAYOUT, runtime_shape=True)
-        if t_chunk_size is None or t_chunk_size >= T:
-            chunk_bounds = [(0, T)]
-        else:
-            # Frame 0 first, as in `forward`.
-            chunk_bounds = [(0, 1)] + [(s, min(s + t_chunk_size, T)) for s in range(1, T, t_chunk_size)]
-        for t_start, t_end in chunk_bounds:
-            cached = len(chunk_bounds) > 1
-            self._conv_idx = [0]
-            out_BTHWC, new_logical_h, new_logical_w = self.decoder(
-                _frames(x_BTHWC, t_start, t_end, runtime_shape=True),
-                logical_h,
-                feat_cache=self._feat_cache if cached else None,
-                feat_idx=self._conv_idx if cached else None,
-                logical_w=logical_w,
-            )
-            out_BTHWC = _to_layout(out_BTHWC, ttnn.TILE_LAYOUT, runtime_shape=True)
-            out_BTHWC = ttnn.clamp(out_BTHWC, min=-1.0, max=1.0)
-            yield _to_layout(out_BTHWC, ttnn.ROW_MAJOR_LAYOUT, runtime_shape=True), new_logical_h, new_logical_w
-        self.clear_cache()
-        _clear_w_masks(self)
 
 
 class WanEncoder3D(Module):
@@ -2012,23 +1740,26 @@ class WanEncoder3D(Module):
         feat_idx: list[int] = [0],
         logical_w: int = 0,
     ) -> tuple[ttnn.Tensor, int, int]:
-        runtime_shape = _runtime_shape(self)
         ## conv1
         if feat_cache is not None:
             idx = feat_idx[0]
-            cache_x_BTHWC = _next_cache(x_BTHWC, feat_cache[idx], runtime_shape=runtime_shape)
+            t_start = x_BTHWC.shape[1] - CACHE_T
+            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
+                # Current activation is too short, so append the cached activation as well
+                cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
             x_BTHWC = self.conv_in(x_BTHWC, logical_h, feat_cache[idx], logical_w=logical_w)
             feat_cache[idx] = cache_x_BTHWC
             feat_idx[0] += 1
         else:
             x_BTHWC = self.conv_in(x_BTHWC, logical_h, logical_w=logical_w)
 
-        x_BTHWC = _to_layout(x_BTHWC, ttnn.TILE_LAYOUT, runtime_shape=runtime_shape)
+        x_BTHWC = ttnn.to_layout(x_BTHWC, ttnn.TILE_LAYOUT)
 
         ## downsamples
         for _, down_block in enumerate(self.down_blocks):
             if isinstance(down_block, WanResample):
-                x_BTHWC = _to_layout(x_BTHWC, ttnn.ROW_MAJOR_LAYOUT, runtime_shape=runtime_shape)
+                x_BTHWC = ttnn.to_layout(x_BTHWC, ttnn.ROW_MAJOR_LAYOUT)
                 x_BTHWC, logical_h, logical_w = down_block(
                     x_BTHWC,
                     logical_h,
@@ -2036,7 +1767,7 @@ class WanEncoder3D(Module):
                     feat_idx,
                     logical_w=logical_w,
                 )
-                x_BTHWC = _to_layout(x_BTHWC, ttnn.TILE_LAYOUT, runtime_shape=runtime_shape)
+                x_BTHWC = ttnn.to_layout(x_BTHWC, ttnn.TILE_LAYOUT)
             elif isinstance(down_block, WanResidualBlock):
                 x_BTHWC = down_block(x_BTHWC, logical_h, feat_cache, feat_idx, logical_w=logical_w)
             elif isinstance(down_block, WanAttentionBlock):
@@ -2048,12 +1779,16 @@ class WanEncoder3D(Module):
         x_BTHWC = self.mid_block(x_BTHWC, logical_h, feat_cache, feat_idx, logical_w=logical_w)
 
         ## head
-        x_silu_tile_BTHWC = _rms_norm(self.norm_out, x_BTHWC, None, runtime_shape=runtime_shape)
-        x_BTHWC = _to_layout(x_silu_tile_BTHWC, ttnn.ROW_MAJOR_LAYOUT, runtime_shape=runtime_shape)
+        x_silu_tile_BTHWC = self.norm_out(x_BTHWC)
+        x_BTHWC = ttnn.to_layout(x_silu_tile_BTHWC, ttnn.ROW_MAJOR_LAYOUT)
 
         if feat_cache is not None:
             idx = feat_idx[0]
-            cache_x_BTHWC = _next_cache(x_BTHWC, feat_cache[idx], runtime_shape=runtime_shape)
+            t_start = x_BTHWC.shape[1] - CACHE_T
+            cache_x_BTHWC = x_BTHWC[:, t_start:, :, :, :]
+            if cache_x_BTHWC.shape[1] < 2 and feat_cache[idx] is not None:
+                # Current activation is too short, so append the cached activation as well
+                cache_x_BTHWC = ttnn.concat([feat_cache[idx][:, -1:, :, :, :], cache_x_BTHWC], dim=1)
             x_BTHWC = self.conv_out(x_BTHWC, logical_h, feat_cache[idx], logical_w=logical_w)
             feat_cache[idx] = cache_x_BTHWC
             feat_idx[0] += 1
@@ -2176,15 +1911,10 @@ class WanEncoder(Module):
                                   of (N - 1) frames from the input plus 1 from the cache; trailing
                                   (T-1) % N frames are dropped. This behavior is intended to match
                                   the reference  WAN encoder behavior.
-
-        Returns the latents as (B, z_dim, T, H, W), or with runtime_shape as (B, T, H, W, C) with all of
-        quant_conv's padded channels, which saves a permute and a slice whose programs follow the size,
-        so the caller permutes and trims on the host.
         """
         assert (
             encoder_t_chunk_size is None or encoder_t_chunk_size >= 4
         ), f"encoder_t_chunk_size must be None or >= 4, got {encoder_t_chunk_size}"
-        runtime_shape = _runtime_shape(self)
         B, T, H, W, C = x_BTHWC.shape
         if logical_w == 0:
             logical_w = W
@@ -2205,13 +1935,13 @@ class WanEncoder(Module):
             # Frame 0 alone (required by downsample3d cache initialization)
             self._conv_idx = [0]
             out_BTHWC, new_logical_h, new_logical_w = self.encoder(
-                _frames(x_BTHWC, 0, 1, runtime_shape=runtime_shape),
+                x_BTHWC[:, :1, :, :, :],
                 logical_h,
                 feat_cache=self._feat_cache,
                 feat_idx=self._conv_idx,
                 logical_w=logical_w,
             )
-            outputs = [out_BTHWC]
+            output_BTHWC = out_BTHWC
 
             # The intent here was to match the reference _encode loop in diffusers.AutoencoderKLWan.: frame 0 is
             # processed alone and cached (above), then iterate over groups of encoder_t_chunk_size (with 1 frame
@@ -2232,26 +1962,19 @@ class WanEncoder(Module):
                 t_start = 1 + i * encoder_t_chunk_size
                 t_end = t_start + encoder_t_chunk_size
                 out_BTHWC, new_logical_h, new_logical_w = self.encoder(
-                    _frames(x_BTHWC, t_start, t_end, runtime_shape=runtime_shape),
+                    x_BTHWC[:, t_start:t_end, :, :, :],
                     logical_h,
                     feat_cache=self._feat_cache,
                     feat_idx=self._conv_idx,
                     logical_w=logical_w,
                 )
-                if runtime_shape:
-                    outputs.append(out_BTHWC)
-                else:
-                    outputs = [ttnn.concat([*outputs, out_BTHWC], dim=1)]
+                output_BTHWC = ttnn.concat([output_BTHWC, out_BTHWC], dim=1)
 
             self.clear_cache()
-            output_BTHWC = _concat_frames(outputs, runtime_shape=runtime_shape)
 
-        output_tile_BTHWC = _to_layout(output_BTHWC, ttnn.TILE_LAYOUT, runtime_shape=runtime_shape)
+        output_tile_BTHWC = ttnn.to_layout(output_BTHWC, ttnn.TILE_LAYOUT)
         output_tile_BTHWC = self.quant_conv(output_tile_BTHWC)
-        output_BTHWC = _to_layout(output_tile_BTHWC, ttnn.ROW_MAJOR_LAYOUT, runtime_shape=runtime_shape)
-        if runtime_shape:
-            _clear_w_masks(self)
-            return (output_BTHWC, new_logical_h, new_logical_w)
+        output_BTHWC = ttnn.to_layout(output_tile_BTHWC, ttnn.ROW_MAJOR_LAYOUT)
         # Permute to channel second expected by torch
         output_BCTHW = ttnn.permute(output_BTHWC, (0, 4, 1, 2, 3))
         # Trim padding on output channels. Already normalized by latents_mean/std when
@@ -2362,7 +2085,6 @@ class WanVAEDecoderAdapter:
         latents = latents * self._latents_std + self._latents_mean
 
         tt_latents_BTHWC, logical_h, logical_w = self._decoder.prepare_input(latents)
-        runtime_shape = _runtime_shape(self._decoder)
         tt_latents_BTHWC = typed_tensor_2dshard(
             tt_latents_BTHWC,
             self.device,
@@ -2372,24 +2094,7 @@ class WanVAEDecoderAdapter:
                 self._parallel_config.width_parallel.mesh_axis: 3,
             },
             dtype=self._decoder.dtype,
-            # On the device, the conversion to the decoder's dtype would build programs per size.
-            on_host=runtime_shape,
         )
-        if runtime_shape:
-            tt_latents_BTHWC = ttnn.to_device(tt_latents_BTHWC, self.device)
-            chunks = self._decoder.forward_chunks(
-                tt_latents_BTHWC, logical_h, t_chunk_size=self._t_chunk_size, logical_w=logical_w
-            )
-            # The decoder yields (B, T, H, W, C) chunks. Each is converted for the host as it comes, and
-            # the host reads them all once the last one is queued: a read after each chunk would leave
-            # the device idle while it runs.
-            converted = [(*self._video_for_host(chunk, output_type=output_type), h, w) for chunk, h, w in chunks]
-            video_torch = torch.cat(
-                [self._video_to_host(*args, output_type=output_type) for args in converted],
-                dim=1 if output_type in ("np", "uint8") else 2,
-            )
-            ttnn.deallocate(tt_latents_BTHWC)
-            return video_torch
 
         tt_video_BCTHW, new_logical_h, new_logical_w = self._decoder(
             tt_latents_BTHWC, logical_h, t_chunk_size=self._t_chunk_size, logical_w=logical_w
@@ -2421,36 +2126,3 @@ class WanVAEDecoderAdapter:
             return video_torch[:, :, :new_logical_h, :new_logical_w, :]
         # Output is (B, C, T, H, W) — trim height and width.
         return video_torch[:, :, :, :new_logical_h, :new_logical_w]
-
-    def _video_to_host_btwhc(
-        self, tt_video_BTHWC: ttnn.Tensor, logical_h: int, logical_w: int, *, output_type: str
-    ) -> torch.Tensor:
-        """`decode`'s transfer of a (B, T, H, W, C) video, whose conversions take the size at run time."""
-        tt_video, B, T = self._video_for_host(tt_video_BTHWC, output_type=output_type)
-        return self._video_to_host(tt_video, B, T, logical_h, logical_w, output_type=output_type)
-
-    def _video_for_host(self, tt_video_BTHWC: ttnn.Tensor, *, output_type: str) -> tuple[ttnn.Tensor, int, int]:
-        """Converts a (B, T, H, W, C) video for `output_type` on the device, with conversions that take the
-        size at run time. Those take up to rank 4, so it returns (B * T, H, W, C), with B and T."""
-        B, T, H, W, C = tt_video_BTHWC.shape
-        padded = tuple(tt_video_BTHWC.padded_shape)
-        tt_video = ttnn.reshape(tt_video_BTHWC, (B * T, H, W, C), (B * T, *padded[-3:]))
-        if output_type == "uint8":
-            tt_video = float_to_uint8(tt_video, runtime_shape=True)
-        elif output_type == "np":
-            tt_video = float_to_unit_range(tt_video, runtime_shape=True)
-        return tt_video, B, T
-
-    def _video_to_host(
-        self, tt_video: ttnn.Tensor, B: int, T: int, logical_h: int, logical_w: int, *, output_type: str
-    ) -> torch.Tensor:
-        """Reads a video that `_video_for_host` converted, as (B, T, H, W, C), or (B, C, T, H, W) for
-        output types other than np and uint8."""
-        concat_dims = [None, None]
-        concat_dims[self._parallel_config.height_parallel.mesh_axis] = 1
-        concat_dims[self._parallel_config.width_parallel.mesh_axis] = 2
-        video_torch = fast_device_to_host(tt_video, self.device, concat_dims, ccl_manager=self._ccl_manager)
-        video_torch = video_torch.reshape(B, T, *video_torch.shape[1:])[:, :, :logical_h, :logical_w, :]
-        if output_type in ("np", "uint8"):
-            return video_torch
-        return video_torch.permute(0, 4, 1, 2, 3)
