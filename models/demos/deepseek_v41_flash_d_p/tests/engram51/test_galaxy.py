@@ -126,6 +126,30 @@ def exercise(mesh, h, tables, load, method):
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
+    if os.environ.get("ENGRAM51_TRACE") and os.environ.get("ENGRAM51_TIMELINE"):
+        # Native kernel spans only. Keep tensor reads out of this profiled process.
+        for _ in range(3):
+            lookup(*inputs[0])
+            ttnn.synchronize_device(mesh)
+        tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+        try:
+            lookup(*inputs[0])
+        finally:
+            ttnn.end_trace_capture(mesh, tid, cq_id=0)
+        try:
+            for step in range(12):
+                for traced in (step % 2, 1 - step % 2):
+                    if traced:
+                        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+                    else:
+                        lookup(*inputs[0])
+                    ttnn.synchronize_device(mesh)
+            ttnn.ReadDeviceProfiler(mesh)
+        finally:
+            ttnn.release_trace(mesh, tid)
+        emit("trace_timeline", method=method)
+        return
+
     if os.environ.get("ENGRAM51_TRACE"):
         assert method in ("direct48", "range")
         compare_trace(mesh, lookup, inputs, load, {i: weight(i) for i in tables}, method)

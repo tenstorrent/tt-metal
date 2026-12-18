@@ -1,0 +1,60 @@
+{
+  "first": {
+    "rows": 245760,
+    "unique_by_group_tokens": {
+      "32": 234992,
+      "160": 205232,
+      "5120": 166565
+    },
+    "routes": {
+      "default": {
+        "active_senders": 224,
+        "max_sender_B": 644032,
+        "max_link_B": 1573440
+      },
+      "tie": {
+        "active_senders": 224,
+        "max_sender_B": 580288,
+        "max_link_B": 1314368
+      },
+      "split": {
+        "active_senders": 256,
+        "max_sender_B": 403200,
+        "max_link_B": 1763392
+      }
+    },
+    "mean_active_sender_B": 340336.28571428574,
+    "mean_empty_request_groups": 31.96875,
+    "max_combined_request_B": 1152,
+    "combined_request_B_per_chip": 32196.0
+  },
+  "resume": {
+    "rows": 245760,
+    "unique_by_group_tokens": {
+      "32": 234880,
+      "160": 209584,
+      "5120": 143430
+    },
+    "routes": {
+      "default": {
+        "active_senders": 224,
+        "max_sender_B": 637632,
+        "max_link_B": 1565760
+      },
+      "tie": {
+        "active_senders": 224,
+        "max_sender_B": 563648,
+        "max_link_B": 1314688
+      },
+      "split": {
+        "active_senders": 256,
+        "max_sender_B": 405120,
+        "max_link_B": 1777152
+      }
+    },
+    "mean_active_sender_B": 340417.71428571426,
+    "mean_empty_request_groups": 31.9375,
+    "max_combined_request_B": 1152,
+    "combined_request_B_per_chip": 32194.0
+  }
+}
