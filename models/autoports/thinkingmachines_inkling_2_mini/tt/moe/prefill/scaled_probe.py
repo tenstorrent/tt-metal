@@ -21,7 +21,7 @@ from ..scaled import factor_tile
 from .program import launch, program
 
 
-def decode(mesh, weights, hi, lo, mode, precise_situ=False, precise_norm=False):
+def decode(mesh, weights, hi, lo, mode, precise_situ=False, precise_norm=False, planes=1):
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([144, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
@@ -37,7 +37,9 @@ def decode(mesh, weights, hi, lo, mode, precise_situ=False, precise_norm=False):
         flags = ("SITU",) if precise_situ else ()
         if precise_norm:
             flags = (*flags, "NORM")
-        ttnn.generic_op(tensors, decoder_program(tensors, n, 3, precision=mode.replace("S", ""), diagnostic=flags))
+        ttnn.generic_op(
+            tensors, decoder_program(tensors, n, 3, precision=mode.replace("S", ""), diagnostic=flags, planes=planes)
+        )
         data = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
         all_partials.append(data[:, :72].transpose(1, 2).reshape(4, 32, 2304)[:, :n])
         records = data[:, 72].reshape(4, 2, 16, 2, 16).transpose(2, 3).reshape(4, 64, 16)
@@ -175,6 +177,8 @@ def check(
     precise_norm=False,
     resident=False,
     experiments=("",),
+    planes=1,
+    route_planes=1,
 ):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
@@ -182,7 +186,12 @@ def check(
     g = torch.load(golden / f"layer_{visit:02d}.pt", weights_only=True)
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
     packed, factors = scaled_pack(ckpt, VISITS[visit])
-    weights = [upload(mesh, packed[0][0]), upload(mesh, packed[0][1])]
+    router = packed[0][0]
+    if route_planes == 8:
+        from ..planes import expand
+
+        router = expand(router.transpose(-1, -2).reshape(128, 2304), route_planes)
+    weights = [upload(mesh, router), upload(mesh, packed[0][1])]
     for c in (2, 3):
         weights.append(upload(mesh, torch.cat([p[c] for p in packed]), shard=True))
     weights.append(upload(mesh, factor_tile(factors)))
@@ -193,7 +202,7 @@ def check(
     configured = (dual, reuse, share, spread)
     for mode in modes:
         print("visit", visit, "mode", mode, flush=True)
-        expected, reference = decode(mesh, weights, hi, lo, mode, precise_situ, precise_norm)
+        expected, reference = decode(mesh, weights, hi, lo, mode, precise_situ, precise_norm, planes)
         assert torch.equal(reference, reference[0].expand_as(reference))
         variants = [configured]
         if sweep and mode == "S":
@@ -254,6 +263,7 @@ def check(
                             low_a="A" in mode,
                             fast=fast,
                             team_mesh=mesh,
+                            planes=planes,
                             precise_situ=precise_situ,
                             precise_norm=precise_norm,
                         )
@@ -284,6 +294,7 @@ def check(
                     resident=resident,
                     experiment=experiment,
                     team_mesh=mesh,
+                    planes=planes,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
@@ -335,6 +346,8 @@ def main():
     ap.add_argument("--fast3", action="store_true")
     ap.add_argument("--fast4", action="store_true")
     ap.add_argument("--fast5", action="store_true")
+    ap.add_argument("--planes", type=int, choices=(1, 8), default=1)
+    ap.add_argument("--route-planes", type=int, choices=(1, 8), default=1)
     ap.add_argument("--precise-situ", action="store_true")
     ap.add_argument("--precise-norm", action="store_true")
     ap.add_argument("--resident", action="store_true")
@@ -377,6 +390,8 @@ def main():
                 args.precise_norm,
                 args.resident,
                 ["" if v == "base" else v for v in args.experiments],
+                args.planes,
+                args.route_planes,
             )
     finally:
         ttnn.close_mesh_device(mesh)

@@ -59,6 +59,7 @@ def program(
     resident=False,
     experiment="",
     team_mesh=None,
+    planes=1,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -75,6 +76,10 @@ def program(
         factor = weights[4]
         if tuple(factor.shape) != (32, 32) or factor.dtype != ttnn.float32 or factor.layout != ttnn.TILE_LAYOUT:
             raise ValueError("Expected packed [32,32] FP32 tiled outer factors")
+    if planes not in (1, 8):
+        raise ValueError("Expected 1 or 8 expert planes")
+    if planes == 8 and not (resident and experiment == "TMXACD" and precise_norm and precise_situ):
+        raise ValueError("Eight expert planes require resident TMXACD with corrected SiTU and normalization")
     team = "T" in experiment
     router_pair = "E" in experiment
     dual_route = "Y" in experiment
@@ -159,6 +164,8 @@ def program(
         flags.append(("INK_MOE_RESIDENT", "1"))
         flags.extend(("INK_MOE_" + name, "1") for key, name in test_flags.items() if key in experiment)
         parallel = True
+    if planes == 8:
+        flags.append(("INK_MOE_PLANES", "8"))
     if precise_situ:
         flags.append(("INK_MOE_SITU", "1"))
     if precise_norm:
@@ -260,6 +267,7 @@ def program(
         ],
         cbs=(
             resident_buffers(cores, times, team, transfer, router_pair, dual_route)
+            + ([buffer(cores, 60, ttnn.bfloat16, 16)] if planes == 8 else [])
             if resident
             else [
                 buffer(cores, 0, ttnn.bfloat16, 72),
@@ -302,6 +310,7 @@ def launch(
     team_mesh=None,
     precise_situ=False,
     precise_norm=False,
+    planes=1,
 ):
     """All fast modes preserve ordered FP32 sums.
 
@@ -333,13 +342,17 @@ def launch(
             options.update(exchange="columns", parallel=True, share=low_x is not None or rows >= 512)
         if fast == 3 and low_x is not None and rows <= 1024:
             options.update(dual=True, spread=True)
+    if planes == 8:
+        # Keep one exact accumulation order at every length, including tail chunks.
+        options = dict(resident=True, experiment="TMXACD", team_mesh=team_mesh)
     desc = program(
         x,
         weights,
         out,
         rows,
         records=records,
-        exact=exact or bool(fast),
+        exact=exact or bool(fast) or planes == 8,
+        planes=planes,
         low_x=low_x,
         low_a=low_a,
         precise_situ=precise_situ,

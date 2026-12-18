@@ -13,6 +13,9 @@
 #endif
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
+#ifdef INK_MOE_PLANES
+#include "planes.hpp"
+#endif
 #ifdef INK_MOE_OUTER
 #include "precision.hpp"
 #endif
@@ -21,7 +24,7 @@
 #endif
 
 namespace ink::moe {
-template <uint32_t X, uint32_t W, uint32_t Block>
+template <uint32_t X, uint32_t W, uint32_t Block, bool Expert = false>
 inline void project_into(uint32_t dst, uint32_t k_tiles = 72) {
     DataflowBuffer weights(W);
     for (uint32_t k = 0; k < k_tiles; k += Block) {
@@ -43,7 +46,14 @@ inline void project_into(uint32_t dst, uint32_t k_tiles = 72) {
 #endif
         weights.wait_front(Block);
         for (uint32_t j = 0; j < Block; ++j) {
-            matmul_block(X, W, k + j, j, dst, 0, 1, 1, 1);
+#ifdef INK_MOE_PLANES
+            if constexpr (Expert) {
+                precise_product<X, W>(k + j, j, dst);
+            } else
+#endif
+            {
+                matmul_block(X, W, k + j, j, dst, 0, 1, 1, 1);
+            }
         }
         weights.pop_front(Block);
     }
@@ -88,11 +98,16 @@ inline void store_tiles() {
 
 template <uint32_t Id, uint32_t Block = 8>
 inline void gate_and_up() {
+#ifdef INK_MOE_PLANES
+    reconfig_data_format<SrcOrder::Reverse>(60, Id);
+    matmul_block_init<true>(60, Id, 0, 1, 1, 8);
+#else
     reconfig_data_format<SrcOrder::Reverse>(0, Id);
     matmul_block_init(0, Id);
+#endif
     tile_regs_acquire();
-    project_into<0, Id, Block>(0);
-    project_into<0, Id, Block>(1);
+    project_into<0, Id, Block, true>(0);
+    project_into<0, Id, Block, true>(1);
 }
 
 inline void compute(uint32_t worker) {
@@ -208,12 +223,17 @@ inline void compute(uint32_t worker) {
         if (wave != 0) {
             load_scalar_tile<49>(0);
         }
+#ifdef INK_MOE_PLANES
+        reconfig_data_format<SrcOrder::Reverse>(60, 48);
+        matmul_block_init<true>(60, 48, 0, 1, 1, 8);
+#else
         reconfig_data_format<SrcOrder::Reverse>(47, 48);
         matmul_block_init(47, 48);
+#endif
 #ifdef INK_MOE_TRIM
-        project_into<47, 48, 9>(0, 9 * live);
+        project_into<47, 48, 9, true>(0, 9 * live);
 #else
-        project_into<47, 48, 9>(0);
+        project_into<47, 48, 9, true>(0);
 #endif
         activation.pop_front(72);
         if (wave + 1 == waves) {

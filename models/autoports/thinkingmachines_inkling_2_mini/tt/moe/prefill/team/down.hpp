@@ -136,16 +136,27 @@ inline void project_pair(
                 copy_tile(51, i, i);
             }
             prior.pop_front(pages);
+#ifdef INK_MOE_PLANES
+            reconfig_data_format<SrcOrder::Reverse>(60, 48);
+            matmul_block_init<true>(60, 48, 0, 2, 1, 8);
+#else
             reconfig_data_format<SrcOrder::Reverse>(56, 48);
 #ifdef INK_MOE_ROW_MOP
             matmul_block_init<true>(56, 48, 0, 2, distinct ? 1 : n, 9);
 #else
             matmul_block_init(56, 48);
 #endif
+#endif
             if (load) {
                 weights.wait_front(18);
             }
-#ifdef INK_MOE_ROW_MOP
+#ifdef INK_MOE_PLANES
+            for (uint32_t row = 0; row < n; ++row) {
+                for (uint32_t k = 0; k < 9; ++k) {
+                    precise_product<56, 48, 2>((j + row) * 9 + k, 2 * k, 2 * row);
+                }
+            }
+#elif defined(INK_MOE_ROW_MOP)
 #ifdef INK_MOE_DISJOINT
             if (distinct) {
                 // Separate weights, independent tokens. Keep both results

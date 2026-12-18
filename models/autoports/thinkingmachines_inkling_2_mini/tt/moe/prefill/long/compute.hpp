@@ -37,6 +37,27 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
 #ifdef INK_MOE_PHASES
     lap<1>();
 #endif
+#ifdef INK_MOE_PLANES
+    reconfig_data_format<SrcOrder::Reverse>(60, 1);
+    matmul_block_init<true>(60, 1, 0, 1, 1, 8);
+    tile_regs_acquire();
+    DataflowBuffer weights(1);
+    for (uint32_t half = 0; half < 2; ++half) {
+        for (uint32_t k = 0; k < 72; k += 8) {
+            const uint32_t base = half * 72 + k;
+            if (load) {
+                weights.wait_front(base + 8);
+            }
+            for (uint32_t j = 0; j < 8; ++j) {
+                precise_product<0, 1>(k + j, base + j, half);
+            }
+        }
+    }
+    const bool retire = (factors.read_tile_value<uint32_t>(0, factors_flags + i) & 256u) != 0;
+    if (retire) {
+        weights.pop_front(144);
+    }
+#else
     reconfig_data_format<SrcOrder::Reverse>(0, 1);
 #ifdef INK_MOE_W13_COLUMNS
     matmul_block_init<true>(0, 1, 0, 2, 1, 72);
@@ -96,6 +117,7 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
     if (retire) {
         weights.pop_front(144);
     }
+#endif
 #endif
 #ifdef INK_MOE_PHASES
     lap<2>();

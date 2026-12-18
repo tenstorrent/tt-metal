@@ -74,6 +74,9 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 22:09 | Forward complete activation rows directly into CB47 | 0.14 | 0.04 | Native multicast and unicast builds passed. Simulated 1337 waves at 1–32 active positions. |
 | 22:12 | Batch disjoint W2 projections across expert boundaries | 0.11 | 0.04 | Native compilation and unchanged TMXACD verified. The host schedule test covered 1304 cases and 2248736 token assignments. |
 | 22:15 | B16 activation exchange hardware comparison | 0.08 | 0.016 | 2178331683 passed all 50 comparisons across four ranks at B1 and B16. |
+| 22:20 | Screen BFP8_B coefficient error | 0.04 | 0.02 | Neither orientation was lossless on expert 0 of any checkpoint layer. |
+| 22:21 | Eight masked high terms and one low term for W13 and W2 | 0.3 | 0.07 | Native builds passed at one and eight router planes. Host emulation verified 4096 input tiles. |
+| 22:25 | Extend eight product classes to resident prefill | 0.12 | 0.03 | Native builds passed with one and eight router planes. TMXACD instructions unchanged with the option off. |
 
 ### Device results on 8f3296e606b
 
@@ -449,3 +452,13 @@ Job 2178331683 used XA with NORM and SITU on visits 0, 5, 18, 23 and 47 of micro
 | Main + ROWSEND | 79.46 | 1.73 | 10.05 | 444.18 | 500.14 |
 
 All raw FP32 rank partials and route records matched the corresponding baseline within each batch. The first position matched across batch sizes. Maximum TP-sum relative errors against FP32 were 0.0004374 at B1 and 0.0004429 at B16. At 199 full waves in 2c8aaec2bc, saving 23.97 µs per full gather would yield 4.77 ms before changes in other timings or shorter final waves. This is a projection. No integrated speed was measured in that probe.
+
+### Exact inner coefficients and the masked dot experiment
+
+A CPU test on expert 0 of each layer evaluated the unsigned seven-bit magnitude grid with one shared exponent per 16 elements. Both tensor orientations were tested with the outer factor removed. The fraction of changed coefficients ranged from 7.087% to 9.256% for the twenty NVFP4 layers and from 9.995% to 10.282% for the four MXFP8 layers. No sampled 32×32 tile was lossless. The masked experiment retains the BF16-exact coefficients.
+
+INK_MOE_PLANES=8 assigns the high BF16 component of input column k to class k mod 8 and uses the first pass alone for the low component. Both terms accumulate separately into FP32 before their usual merge. The W13, W2 and router weight layouts stay unchanged. PACK constructs eight input tiles in CB60. Decoder diagnostics can alias this temporary onto CB3 only when ROWCAST and ROWSEND do not use that space. Precision probes use an explicit buffer instead. Router masking is an independent diagnostic with --route-planes 8.
+
+Per full decoder wave the math bound rises from 10.24 to 81.92 µs at 1350 MHz. Local input staging writes 216 × 8 × 2048 bytes per worker, at least another 81.92 µs of L1 service at 32 bytes per cycle, partly overlappable. The DRAM bound for expert weights is unchanged. The target is about 2e-6 relative error on individual products and below 1e-5 at the rank output when holding device routes fixed. Native instructions for the unmasked path match the previous build.
+
+The prefill launch supports planes=8 on exact XA with precise_situ and precise_norm and the validated 108-worker team mesh. It uses one TMXACD schedule for every shape from one through 2048 rows. Both W2 output stripes use the same eight masked input tiles, each in its original K order. CB60 adds 32 KiB in this diagnostic, for 1268 KiB on the instrumented path. At 2048 tokens the masked matrix floor is about 8.2 ms per layer. With 98 gate/up blocks and 410 W2 blocks per worker, staging writes 291.7 MB per worker, or about 6.75 ms of raw L1 service. This is a precision control.

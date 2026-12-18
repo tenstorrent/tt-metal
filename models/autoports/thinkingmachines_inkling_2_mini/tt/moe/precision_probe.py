@@ -84,12 +84,29 @@ def wave_times(timing, selected, flags):
     )
 
 
-def check(mesh, root, ckpt, visit, modes, variants, precise_situ=False, precise_norm=False, batches=(1, 16)):
+def check(
+    mesh,
+    root,
+    ckpt,
+    visit,
+    modes,
+    variants,
+    precise_situ=False,
+    precise_norm=False,
+    batches=(1, 16),
+    planes=1,
+    route_planes=1,
+):
     g = torch.load(root / f"layer_{visit:02d}.pt", weights_only=True)
     packed, factors = scaled_pack(ckpt, VISITS[visit])
     router, bias = packed[0][:2]
     coeff = factor_tile(factors)
-    weights = [upload(mesh, router), upload(mesh, bias)]
+    packed_router = router
+    if route_planes == 8:
+        from .planes import expand
+
+        packed_router = expand(router.transpose(-1, -2).reshape(128, 2304), route_planes)
+    weights = [upload(mesh, packed_router), upload(mesh, bias)]
     for column in (2, 3):
         weights.append(upload(mesh, torch.cat([p[column] for p in packed]), shard=True))
     weights.append(upload(mesh, coeff))
@@ -122,7 +139,13 @@ def check(mesh, root, ckpt, visit, modes, variants, precise_situ=False, precise_
                     flags = (*flags, "NORM")
                 print("visit", visit, "mode", mode, "rows", rows, "version", version, flush=True)
                 desc = program(
-                    tensors, rows, 3, early=len(variants) > 1, precision=mode.replace("S", ""), diagnostic=flags
+                    tensors,
+                    rows,
+                    3,
+                    early=len(variants) > 1,
+                    precision=mode.replace("S", ""),
+                    diagnostic=flags,
+                    planes=planes,
                 )
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=16)
                 data = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
@@ -144,6 +167,10 @@ def check(mesh, root, ckpt, visit, modes, variants, precise_situ=False, precise_
                 assert torch.equal(dev_ids, ids[:rows].expand_as(dev_ids))
                 assert delta < 0.005
                 assert err < 0.015 and abs(gain - 1) < 0.005 and rank < 0.007
+                if baseline is None and planes == 8:
+                    matched = cpu_packed(packed, true_x[:rows], dev_ids[0], dev_scale[0], factors=factors, low_a=True)
+                    isolated, isolated_gain = stats(partials, matched)
+                    print(f"device-route rank {isolated:.7g} gain {isolated_gain:.7g}", flush=True)
                 if rows == 1:
                     phase_times(timing, flags)
                 else:
@@ -169,6 +196,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
     ap.add_argument("--batches", nargs="+", type=int, choices=range(1, 17), default=[1, 16])
+    ap.add_argument("--planes", type=int, choices=(1, 8), default=1)
+    ap.add_argument("--route-planes", type=int, choices=(1, 8), default=1)
     ap.add_argument("--precise-situ", action="store_true")
     ap.add_argument("--precise-norm", action="store_true")
     ap.add_argument("--modes", nargs="+", choices=["S", "A", "X", "XA"], default=["S", "A", "X", "XA"])
@@ -227,6 +256,8 @@ def main():
                 args.precise_situ,
                 args.precise_norm,
                 args.batches,
+                args.planes,
+                args.route_planes,
             )
     finally:
         ttnn.close_mesh_device(mesh)

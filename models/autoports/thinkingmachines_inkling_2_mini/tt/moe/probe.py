@@ -57,7 +57,7 @@ def validate_grid(mesh, root, *, extended=False):
         assert tuple(observed[:2]) == (left + i % 9, origin[1] + i // 9)
 
 
-def program(tensors, rows, writer_rows=0, early=False, *, precision=None, diagnostic=()):
+def program(tensors, rows, writer_rows=0, early=False, *, precision=None, diagnostic=(), planes=1):
     import ttnn
 
     from ..fabric import fp32_compute_config
@@ -75,6 +75,8 @@ def program(tensors, rows, writer_rows=0, early=False, *, precision=None, diagno
         factor = [weights.pop().buffer_address()]
     addresses = [w.buffer_address() for w in weights]
     flags = [("INK_MOE_WRITER_ROWS", str(writer_rows))] if writer_rows else []
+    if tuple(weights[0].shape) == (32, 2304, 32):
+        flags.append(("INK_ROUTE_PLANES", "8"))
     if writer_rows:
         flags.append(("INK_MOE_TRIM", "1"))
     if precision is not None:
@@ -85,6 +87,11 @@ def program(tensors, rows, writer_rows=0, early=False, *, precision=None, diagno
     flags.extend(("INK_MOE_" + name, "1") for name in diagnostic)
     extra = [addresses[2]] if writer_rows else []
     scratch = [buffer(cores, 51, ttnn.bfloat16, 16)] if writer_rows else []
+    if planes != 1:
+        if planes != 8 or precision != "XA" or {"TWIN", "TANDEM"}.intersection(diagnostic):
+            raise ValueError("Expert planes require XA and unsplit gate/up readers")
+        flags.append(("INK_MOE_PLANES", "8"))
+        scratch.append(buffer(cores, 60, ttnn.bfloat16, 24))
     if {"ROWCAST", "ROWSEND"}.intersection(diagnostic) and "FORWARD" not in diagnostic:
         if not writer_rows:
             raise ValueError("Row exchange requires trimmed waves")
