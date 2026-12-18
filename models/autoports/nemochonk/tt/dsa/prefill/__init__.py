@@ -37,10 +37,11 @@ def bind(
     full_stripe=False,
     direct=False,
     probe=None,
-    refine=False,
+    refine=None,
     split_index=False,
     share_cutoff=False,
     fine_cutoff=False,
+    trim_merge=False,
     prefetch_index=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
@@ -58,20 +59,22 @@ def bind(
     grid = mesh.compute_with_storage_grid_size()
     assert queries in (1, 2, 4, 8)
     if queries == 8:
-        assert compact and shards in (4, 8)
+        assert compact and shards in (4, 6, 8)
     pt_bytes = table.shape[-1] * 4
-    assert shards in (1, 2, 4, 8) and shards <= 2 * queries
+    if shards == 6:
+        assert queries == 8 and own_queries
+    assert shards in (1, 2, 4, 6, 8) and shards <= 2 * queries
     if shards > 1:
         assert fabric
     elif not own_queries:
         queries = min(queries, 2 if tokens < 440 or (fabric and pt_bytes > 65536) else 4)
     ranks = 4 if fabric else 1
-    group_size = ranks * queries // shards
-    n = min(110, worker_limit, grid.x * grid.y - int(fabric), (tokens + group_size - 1) // group_size)
+    cluster = ranks * queries
+    n = min(110, worker_limit, grid.x * grid.y - int(fabric), (tokens + cluster - 1) // cluster * shards)
     n = min(n + (-n % shards), min(worker_limit, grid.x * grid.y - int(fabric)) // shards * shards)
     assert n > 0
     if own_queries:
-        assert fabric and group_size * n == tokens
+        assert fabric and n // shards * cluster == tokens
         assert tokens <= 512
     workers = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
     physical = [mesh.worker_core_from_logical_core(c) for c in workers]
@@ -99,7 +102,7 @@ def bind(
             aliases[base] = [norm]
 
     if split_index:
-        assert queries == 8 and compact and not paired and group_size * n >= tokens
+        assert queries == 8 and compact and not paired and n // shards * cluster >= tokens
         aliases.setdefault(7, []).append(34)
 
     def cb(index, tiles, fp=False):
@@ -122,11 +125,11 @@ def bind(
         )
 
     stripe = {1: 30720, 2: 26624, 4: 14336, 8: 6144}[queries]
-    local_rows = max(1, queries // shards)
+    local_rows = (queries + shards - 1) // shards
     slots = local_rows if queries == 8 else queries
     cbs = [
         # Keep the ID exchange CB first, with one common base address.
-        cb(9, 4 * (slots + local_rows if own_queries else max(ranks, group_size))),
+        cb(9, 4 * (slots + local_rows if own_queries else max(ranks, cluster // shards))),
         cb(0, 1),
         cb(1, 4 + (pt_bytes + 2047) // 2048),
         cb(2, 4),
@@ -156,14 +159,21 @@ def bind(
     if prefetch_index:
         assert split_index
         cache_options.append(("PREFETCH_INDEX", "1"))
+    if trim_merge:
+        assert share_cutoff
+        cache_options.append(("TRIM_MERGE", "1"))
     if fine_cutoff:
         assert share_cutoff
         cache_options.append(("FINE_CUTOFF", "1"))
     if share_cutoff:
-        assert own_queries and split_index and shards == 4
+        assert own_queries and split_index and shards in (4, 6)
         cache_options.append(("SHARED_CUTOFF", "1"))
     if split_index:
         cache_options.append(("SPLIT_INDEX", "1"))
+    if refine is None:
+        # Below this threshold the kernel uses the original FP32
+        # score order. A raw-score probe must reflect that same order.
+        refine = shards > 1 and table.shape[-1] * block_size >= 262144 and probe is None
     if refine:
         assert shards > 1 and probe is None
         cache_options.append(("REFINE_INDEX", "1"))
@@ -175,7 +185,7 @@ def bind(
         assert own_queries and queries == 4 and shards == 2
         cache_options.append(("DIRECT_MERGE", "1"))
     if paired:
-        assert group_size * n >= tokens
+        assert n // shards * cluster >= tokens
         cache_options.append(("PAIRED_SCORES", "1"))
     if full_stripe:
         assert not (prune or compact)

@@ -100,9 +100,14 @@ void kernel_main() {
 #endif
 #ifdef NEMO_GDP_K_BLOCK
             {
+#ifdef NEMO_ORDERED_K
+                cb_reserve_back(2, 192);
+#endif
                 for (uint32_t block = 0; block < 8; ++block) {
                     constexpr uint32_t slices = 4 * NEMO_GDP_K_BLOCK;
+#ifndef NEMO_ORDERED_K
                     cb_reserve_back(2, 3 * slices);
+#endif
                     for (uint32_t r = 0; r < slices; ++r) {
                         uint32_t i = (index + r) % slices;
                         uint32_t page = start / 32 + i / 4;
@@ -112,11 +117,23 @@ void kernel_main() {
                         uint32_t helper = (block * 4 + i % 4 + page * 8) % 32;
                         uint32_t xy = get_arg_val<uint32_t>(7 + helper);
                         auto addr = get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(52) + (page % 16) * 6144);
-                        noc_async_read(addr, get_write_ptr(2) + i * 6144, 6144);
+#ifdef NEMO_ORDERED_K
+                        // Consecutive groups of 3 K tiles per M row.
+                        const uint32_t dst = (i / 4) * 32 + 4 * block + i % 4;
+#else
+                        const uint32_t dst = i;
+#endif
+                        noc_async_read(addr, get_write_ptr(2) + dst * 6144, 6144);
                     }
+#ifndef NEMO_ORDERED_K
                     noc_async_read_barrier();
                     cb_push_back(2, 3 * slices);
+#endif
                 }
+#ifdef NEMO_ORDERED_K
+                noc_async_read_barrier();
+                cb_push_back(2, 192);
+#endif
             }
 #else
                 for (uint32_t i = 0; i < m; ++i) {

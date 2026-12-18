@@ -254,7 +254,11 @@ inline void index(
         for (uint32_t r = 0; r < nr; ++r) {
             auto target = words(data + r * TOP * 8 + TOP * 4);
             auto source = words(positions + r * TOP * 4 + (SPLIT_INDEX_ROWS && r >= 4 ? 32768 : 0));
-            const auto n = length(first + r + 1 < end ? first + r + 1 : end);
+            auto n = length(first + r + 1 < end ? first + r + 1 : end);
+#ifdef TRIM_MERGE
+            const auto available = words(lengths(get_arg_val<uint32_t>(0) % SHARDS))[r];
+            n = n < available ? n : available;
+#endif
             for (uint32_t j = 0; j < n; ++j) {
                 target[j] = origin + source[j];
             }
@@ -275,12 +279,24 @@ inline void merge(uint32_t id, uint32_t first, uint32_t nr, uint32_t local) {
         const auto xy = get_arg_val<uint32_t>(9 + start + j);
         return get_noc_addr(xy >> 16, xy & 65535, addr);
     };
+#ifdef TRIM_MERGE
+    const auto own = lengths(id % SHARDS);
+    for (uint32_t j = 0; j < SHARDS; ++j) {
+        if (j != id % SHARDS) {
+            noc_async_write(own, peer(j, own), 32);
+        }
+    }
+    noc_async_write_barrier();
+#endif
     for (uint32_t j = 0; j < SHARDS; ++j) {
         noc_semaphore_inc(peer(j, sem), 1);
     }
     noc_async_atomic_barrier();
     noc_semaphore_wait(words(sem), SHARDS);
     noc_semaphore_set(words(sem), 0);
+#ifdef TRIM_MERGE
+    invalidate_l1_cache();
+#endif
     // The global fabric barrier after this merge protects every list from
     // being reused by softmax until its last remote read has completed.
     const auto scores = get_write_ptr(CUTOFF);
@@ -297,7 +313,14 @@ inline void merge(uint32_t id, uint32_t first, uint32_t nr, uint32_t local) {
         for (uint32_t j = 0; j < SHARDS; ++j) {
             const auto lo = boundary(end, j);
             const auto hi = boundary(end, j + 1);
-            const auto rows = length((hi > first + r + 1 ? first + r + 1 : hi) - lo);
+            auto rows = length((hi > first + r + 1 ? first + r + 1 : hi) - lo);
+#ifdef TRIM_MERGE
+            const auto available = words(lengths(j))[r];
+            rows = rows < available ? rows : available;
+            if (!rows) {
+                continue;
+            }
+#endif
             const auto src = peer(j, storage + 2 * page * r);
             noc_async_read(src, scores + 4 * count, rows * 4);
             noc_async_read(src + page, ids + 4 * count, rows * 4);

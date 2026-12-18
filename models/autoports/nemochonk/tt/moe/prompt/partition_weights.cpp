@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "route_rows.hpp"
 
+#include "partition_probe.hpp"
 void kernel_main() {
     constexpr uint32_t stride = (MOE_GROUP + 17) / 16 * 16;
     const auto bank = get_arg_val<uint32_t>(0);
@@ -22,8 +23,10 @@ void kernel_main() {
             get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(2 + id / 64)) + (id % 64) * 96 * 1088;
         cb_reserve_back(1, 96);
         const uint32_t dst = get_write_ptr(1);
-        for (uint32_t i = 0; i < 96 * 1088; i += 4352) {
-            noc_async_read_one_packet(src + i, dst + i, 4352);
+        if (!(NEMO_TIMING_MASK & 1) || g < 6) {
+            for (uint32_t i = 0; i < 96 * 1088; i += 4352) {
+                noc_async_read_one_packet(src + i, dst + i, 4352);
+            }
         }
         noc_async_read_barrier();
         cb_push_back(1, 96);

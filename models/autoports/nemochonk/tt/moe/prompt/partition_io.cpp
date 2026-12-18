@@ -25,6 +25,7 @@ constexpr uint32_t row_offset(uint32_t i) { return i / 16 * 1024 + (i % 16) * 32
 auto count(uint32_t bank) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + bank * 16); }
 uint64_t remote(uint32_t xy, uint32_t offset) { return get_noc_addr(xy >> 16, xy & 65535, offset); }
 
+#include "partition_probe.hpp"
 void kernel_main() {
     events::stamp(0);
 #ifdef MOE_PAYLOAD
@@ -67,7 +68,7 @@ void kernel_main() {
     auto record = [&](uint32_t g) { return records + stride * (1 + g * 3 + lane); };
     auto reorder = [&](uint32_t g) {
         auto entry = record(g);
-        const uint32_t n = entry[1];
+        const uint32_t n = (NEMO_TIMING_MASK & 16) && g >= ring ? 0 : entry[1];
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t row = entry[2 + i] / 10;
             const uint32_t dst = tiles + (g % ring) * 3 * bytes + row_offset(i);
@@ -131,7 +132,9 @@ void kernel_main() {
         for (uint32_t j = 0; j < 8; ++j) {
             uint32_t c = (j + bank) % 8;
             noc_semaphore_wait_min(count(c), g + 1);
-            noc_async_read(remote(get_arg_val<uint32_t>(4 + c), base), dst + c * cols * bytes, cols * bytes);
+            if (!(NEMO_TIMING_MASK & (2 | (k == 24 ? 64 : 128))) || g < 2) {
+                noc_async_read(remote(get_arg_val<uint32_t>(4 + c), base), dst + c * cols * bytes, cols * bytes);
+            }
         }
         noc_async_read_barrier();
         cb_push_back(0, k);
@@ -145,7 +148,7 @@ void kernel_main() {
             }
             cb_wait_front(17, 3);
             auto entry = record(g);
-            const uint32_t n = entry[1];
+            const uint32_t n = (NEMO_TIMING_MASK & 32) && g >= ring ? 0 : entry[1];
             for (uint32_t i = 0; i < n; ++i) {
                 auto addr = out.get_noc_addr(entry[2 + i]) + 192 * bank;
                 uint32_t src = get_read_ptr(17) + row_offset(i);

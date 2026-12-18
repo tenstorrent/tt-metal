@@ -19,14 +19,14 @@ inline uint32_t cutoff_edge(uint32_t bin) {
     return digit ? (cutoff_anchor(sign) + digit) << 18 : sign << 31;
 }
 #endif
-// If every shard has at least TOP/SHARDS keys in or above a bucket,
+// If every shard has at least ceil(TOP/SHARDS) keys in or above a bucket,
 // the global top-k can only use that bucket and higher ones. An earlier
 // cutoff stays safe as additional keys arrive. Each processor handles
 // four rows independently and uses a private monotone counter.
 template <uint32_t Half>
 inline void share_cutoff(
     uint32_t id, uint32_t processed, uint32_t total, uint32_t rows, uint32_t* sizes, uint32_t* threshold) {
-    static_assert(QUERIES == 8 && SHARDS == 4 && SPLIT_INDEX_ROWS && ALL_HEADS);
+    static_assert(QUERIES == 8 && (SHARDS == 4 || SHARDS == 6) && SPLIT_INDEX_ROWS && ALL_HEADS);
     if (processed % 2048 || rows != 8 || total <= SHARDS * (processed + 32)) {
         return;
     }
@@ -42,7 +42,7 @@ inline void share_cutoff(
     const auto base = Half ? get_read_ptr(CUTOFF) + 131072 : get_read_ptr(SORT);
     // The sender's Q packets use the inbox beyond the final IDs.
     // Until selection finishes, ID slots are free for the small bounds.
-    const auto inbox_addr = get_read_ptr(IDS) + 256 * (round - 1) + 128 * Half;
+    const auto inbox_addr = get_read_ptr(IDS) + 512 * (round - 1) + 256 * Half;
     const auto own = inbox_addr + 32 * (id % SHARDS);
     for (uint32_t r = 0; r < 4; ++r) {
         const auto keys = words(base + r * 32768);
@@ -55,7 +55,7 @@ inline void share_cutoff(
             add(hist, keys[i]);
 #endif
         }
-        uint32_t bucket = 2047, take = TOP / SHARDS;
+        uint32_t bucket = 2047, take = (TOP + SHARDS - 1) / SHARDS;
         while (bucket && words(hist)[bucket] < take) {
             take -= words(hist)[bucket];
             --bucket;
@@ -76,9 +76,9 @@ inline void share_cutoff(
         }
     }
     noc_async_write_barrier();
-    // One base-four digit per round, oldest most significant. A fast
+    // One base-eight digit per round, oldest most significant. A fast
     // peer's next update cannot hide a late update from another peer.
-    const auto increment = 1u << (8 - 2 * round);
+    const auto increment = 1u << (12 - 3 * round);
     const auto sem = get_semaphore(6 + Half);
     for (uint32_t j = 0; j < SHARDS; ++j) {
         if (j != id % SHARDS) {
@@ -86,7 +86,7 @@ inline void share_cutoff(
         }
     }
     noc_async_atomic_barrier();
-    noc_semaphore_wait_min(words(sem), 256u - increment);
+    noc_semaphore_wait_min(words(sem), ((4096u - increment) / 7) * (SHARDS - 1));
     invalidate_l1_cache();
     for (uint32_t r = 0; r < 4; ++r) {
         uint32_t bound = 0xffffffffu;

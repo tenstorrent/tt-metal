@@ -152,7 +152,10 @@ class ProjectionPair:
         tiles = 96 * pair.cols + down * k
         grid = core_set(helper_outputs) if helper_outputs else self.layout.cores
         blocked = bool(self.mode & 512) and local_gate and rows > 64 and "entry" in sync.peers
-        block_m = 2 if self.mode & 32768 else 4
+        ordered = blocked and bool(self.mode & 131072)
+        if ordered:
+            assert self.mode & 1024
+        block_m = 2 if ordered or self.mode & 32768 else 4
         if helper_outputs:
             assert blocked and first == 1 and stop == 2 and len(helper_outputs) == 32
             # The reader and compute kernel already serve the normalization
@@ -162,13 +165,16 @@ class ProjectionPair:
             assert pair.cols == 5 and down == 3 and k == 12
             wt_type = ttnn.bfloat8_b if pair.bfp8 else BF16
             cbs = [
-                self.layout._cb(1, wt_type, 1088 if pair.bfp8 else 2048, 2 * chunk * pair.cols),
-                cb(grid, [2], 2 * block_m * chunk, BF16),
+                self.layout._cb(
+                    1, wt_type, 1088 if pair.bfp8 else 2048, 4 * chunk if ordered else 2 * chunk * pair.cols
+                ),
+                cb(grid, [2], 2 * 96 if ordered else 2 * block_m * chunk, BF16),
                 cb(grid, [3], 2 * k, BF16),
                 cb(grid, [16], 10 if self.mode & 1024 else 8, BF16),
-                cb(grid, [18], block_m * pair.cols),
-                cb(grid, [19], (120 if block_m == 2 else 48) if pair.protect_v else down * k, BF16),
+                cb(grid, [19], (120 if block_m == 2 and not ordered else 48) if pair.protect_v else down * k, BF16),
             ]
+            if not ordered:
+                cbs.append(cb(grid, [18], block_m * pair.cols))
             if self.mode & 1024:
                 # Keep five-tile and three-tile stripes in separate rings.
                 # Their pointer positions are not mutually aligned.
@@ -267,6 +273,7 @@ class ProjectionPair:
                 + ([("NEMO_GDP_EDGES", "1")] if "entry" in sync.peers and name == "io" else [])
                 + ([("NEMO_L1_GATE", "1")] if local_gate else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
+                + ([("NEMO_ORDERED_K", "1")] if ordered else [])
                 + ([("NEMO_GDP_K_BLOCK", str(block_m))] if blocked else [])
                 + ([("NEMO_HELPER_DOWN", "1")] if helper_outputs else [])
                 + ([("NEMO_PACK_STRIPES", "1")] if blocked and self.mode & 1024 else [])
@@ -296,10 +303,10 @@ class ProjectionPair:
             reader,
             kernel("io", ttnn.WriterConfigDescriptor(), wt, ttnn.TensorAccessorArgs(x).get_compile_time_args()),
             kernel(
-                "block_compute" if blocked else "compute",
+                "ordered" if ordered else "block_compute" if blocked else "compute",
                 (
                     prefill_op.compute_config([18])
-                    if blocked
+                    if blocked and not ordered
                     else ttnn.ComputeConfigDescriptor(
                         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
                     )

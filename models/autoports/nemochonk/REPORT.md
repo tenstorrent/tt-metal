@@ -1,4 +1,4 @@
-Current item: Isolate the GDP precision change and measure full-stack prefill with 2048 physical rows | Started 2026-12-18T05:43:57Z | Next: Check the fused three-way path and extend to 32K measured TTFT | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Profile three-way prefill stages and price same-expert weight reuse | Started 2026-12-18T05:46:22Z | Next: Run the fused variant on all layers, measure 32K suffixes | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -533,3 +533,5 @@ Suffix probe uses the warm GDP state and KV pages from the profiled prompt. Rest
 1797572579 1d2ad334ef hybrid native DSA, GDP 81915, MoE 16×8 with 128 windows, overlap tail and plan, parallel routing + L1 panels, T128 and T4096 bit identical to 1797568138 last logits. Median 97.30 ms (86.50–107.42) and 1060.60 ms (1056.17–1078.98). T4096 synchronization by layer type in ms vs FPU floor was GDP 162.46/26.56, DSA 199.49/5.68, E 668.89/42.71, dense 63.44/4.07. Suffix at prefix 4096, exact state restore validation, ms measured vs compulsory reads vs math floor for lengths 128, 512 and 2048 respectively 86.00/26.48/2.49, 169.66/35.76/9.96, 543.17/43.88/39.84. Probe elapsed 0.019 h + binding and planning.
 
 Additional plugin commit ed420ec after d398268 isolates history forwarding for host penalty sampling and bad-word filtering when prefill resumes generation. Opt-in host_resume_sampling_history. Plugin ruff clean. Agent observed 105 of 108 runner tests passing, same DP failures on baseline. CPU serving subset 63/63.
+
+05:46 UTC. 1797572200 T2048, 852 M32 groups, 464 distinct experts. On 48 cores the critical matmul chain is 284 × 96 × 64 / 1.35 GHz = 1.293 ms, asymptotically plus one final down group. Weights require 2.781 ms at 512 GB/s, 1.514 ms with perfect reuse. Measured standalone 5.311 ms. Estimate 0.13 h to measure weight, reorder, W1/W2 communication, scatter, SFPU and FPU costs by suppressing work after the rings are primed. Keep separate from validations. In parallel 1M sparse Q8/S4 sharded cutoff 83.107 µs/token, down from 93.95. Check with prefetched scores and S6.

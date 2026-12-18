@@ -12,6 +12,7 @@
 #include "projection.hpp"
 #endif
 
+#include "partition_probe.hpp"
 void kernel_main() {
 #ifdef MOE_PAYLOAD
     projection::run();
@@ -35,13 +36,13 @@ void kernel_main() {
         cb_wait_front(1, 96);
         tile_regs_acquire();
         for (uint32_t j = 0; j < cols; ++j) {
-            for (uint32_t i = 0; i < k; ++i) {
+            for (uint32_t i = 0; i < ((NEMO_TIMING_MASK & 4) ? 1 : k); ++i) {
                 matmul_tiles(0, 1, i, j * k + i, j);
             }
         }
         cb_pop_front(0, k);
         cb_pop_front(1, 96);
-        if constexpr (k == 24) {
+        if constexpr (k == 24 && !(NEMO_TIMING_MASK & 256)) {
             binop_with_scalar_tile_init();
             for (uint32_t j = 0; j < cols; ++j) {
                 mul_unary_tile(j, 0x3d800000);
@@ -71,7 +72,7 @@ void kernel_main() {
         }
         tile_regs_release();
         cb_push_back(y, cols);
-        if constexpr (k == 24) {
+        if constexpr (k == 24 && !(NEMO_TIMING_MASK & 256)) {
             matmul_init(0, 1);
         }
     }

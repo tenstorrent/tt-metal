@@ -45,9 +45,12 @@ def run(
     split_index,
     share_cutoff,
     fine_cutoff,
+    trim_merge,
     prefetch_index,
 ):
     q, kv, iq, ik, mix = data
+    if dump_row is not None and refine is None:
+        refine = False
     if ties:
         mix = torch.zeros_like(mix)
     end = prefix + tokens
@@ -122,6 +125,7 @@ def run(
         split_index=split_index,
         share_cutoff=share_cutoff,
         fine_cutoff=fine_cutoff,
+        trim_merge=trim_merge,
         prefetch_index=prefetch_index,
         refine=refine,
         canonical=canonical,
@@ -254,7 +258,7 @@ def run(
             worker_limit=workers,
             queries=4 if queries == 8 else queries,
             fabric=fabric,
-            shards=shards // 2 if queries == 8 else shards,
+            shards=2 if shards == 6 else shards // 2 if queries == 8 else shards,
             canonical=canonical,
             refine=refine,
             metadata=state[0] if pad_to else None,
@@ -283,9 +287,10 @@ def main():
     parser.add_argument("--own-queries", action="store_true")
     parser.add_argument("--share-cutoff", action="store_true")
     parser.add_argument("--fine-cutoff", action="store_true")
+    parser.add_argument("--trim-merge", action="store_true")
     parser.add_argument("--prefetch-index", action="store_true")
     parser.add_argument("--split-index", action="store_true")
-    parser.add_argument("--refine", action="store_true")
+    parser.add_argument("--refine", action=argparse.BooleanOptionalAction)
     parser.add_argument("--dump-row", type=int)
     parser.add_argument("--direct", action="store_true")
     parser.add_argument("--paired", action="store_true")
@@ -340,6 +345,7 @@ def main():
                 a.split_index,
                 a.share_cutoff,
                 a.fine_cutoff,
+                a.trim_merge,
                 a.prefetch_index,
             )
     finally:

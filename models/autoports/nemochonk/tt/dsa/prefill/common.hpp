@@ -17,7 +17,7 @@ constexpr uint32_t TOKENS = get_compile_time_arg_val(0), WORKERS = get_compile_t
 constexpr uint32_t RANKS = get_compile_time_arg_val(9);
 constexpr uint32_t SHARDS = get_compile_time_arg_val(10);
 constexpr uint32_t SPLIT = SHARDS > QUERIES ? 2 : 1;
-constexpr uint32_t LOCAL_ROWS = QUERIES * SPLIT / SHARDS;
+constexpr uint32_t LOCAL_ROWS = (QUERIES + SHARDS - 1) / SHARDS;
 constexpr uint32_t ID_ROWS = LOCAL_ROWS * RANKS;
 constexpr uint32_t GROUP = ID_ROWS / SPLIT;
 #ifdef OWN_QUERIES
@@ -25,11 +25,13 @@ constexpr bool ALL_HEADS = true;
 #else
 constexpr bool ALL_HEADS = false;
 #endif
-// When there are two index shards per query, only the first half
-// of each cluster needs to receive Q and return the mixed heads.
-constexpr uint32_t OWNERS = WORKERS / SPLIT;
-constexpr bool owns_heads(uint32_t id) { return id % SHARDS < QUERIES; }
-constexpr uint32_t owner_worker(uint32_t i) { return SPLIT == 2 ? i + i / QUERIES * QUERIES : i; }
+// Only the first owners in each cluster receive queries and return
+// heads. With eight queries and six shards the last two shards only
+// score index keys, giving a 96-worker index and 64-worker attention.
+constexpr uint32_t OWNER_SHARDS = QUERIES / LOCAL_ROWS;
+constexpr uint32_t OWNERS = WORKERS / SHARDS * OWNER_SHARDS;
+constexpr bool owns_heads(uint32_t id) { return id % SHARDS < OWNER_SHARDS; }
+constexpr uint32_t owner_worker(uint32_t i) { return i / OWNER_SHARDS * SHARDS + i % OWNER_SHARDS; }
 constexpr uint32_t HEADS = ALL_HEADS ? 16 : 4;
 // Eight-query compaction uses the idle per-row histograms for the
 // local winners and needs just LOCAL_ROWS slots after the merge.
@@ -39,9 +41,10 @@ constexpr uint32_t heads(uint32_t base, uint32_t row, uint32_t rank) { return ba
 constexpr uint32_t inbox(uint32_t base, uint32_t row, uint32_t rank) {
     return heads(base + ID_SLOTS * 8192, row, rank);
 }
-static_assert(WORKERS % SHARDS == 0 && QUERIES * SPLIT % SHARDS == 0);
+static_assert(WORKERS % SHARDS == 0 && QUERIES % LOCAL_ROWS == 0);
 static_assert(SHARDS == 1 || RANKS == 4);
-constexpr uint32_t EPOCH = GROUP * WORKERS;
+static_assert(SHARDS != 6 || (QUERIES == 8 && ALL_HEADS));
+constexpr uint32_t EPOCH = WORKERS / SHARDS * QUERIES * RANKS;
 constexpr uint32_t CHUNK = get_compile_time_arg_val(2), TOP = 2048;
 constexpr uint32_t INFO = 0, TEMP = 1, IQ_RM = 2, IQ = 3, WEIGHTS = 4, IK_RM = 5, IK = 6, LOGITS = 7;
 constexpr uint32_t SORT = 8, IDS = 9, Q_RM = 10, Q = 11, DATA = 12, TILES = 13, ONES = 14, MASK = 15;
@@ -55,7 +58,7 @@ constexpr uint32_t rows(uint32_t t, uint32_t size, uint32_t valid) {
 // Each cluster scans the same group of four queries in disjoint
 // 32-token-aligned intervals. After merging, each worker owns LOCAL_ROWS
 // rows per rank and consumes their IDs directly from the ring sender.
-constexpr uint32_t group_start(uint32_t epoch, uint32_t id) { return epoch + id / SHARDS * SHARDS * GROUP; }
+constexpr uint32_t group_start(uint32_t epoch, uint32_t id) { return epoch + id / SHARDS * QUERIES * RANKS; }
 constexpr uint32_t query_row(uint32_t first, uint32_t id, uint32_t r, uint32_t owner) {
     if constexpr (ALL_HEADS) {
         return first + owner * QUERIES + (id % SHARDS) * LOCAL_ROWS + r;

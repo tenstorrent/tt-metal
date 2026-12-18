@@ -35,7 +35,7 @@ class DSA:
     paired = False
     full_stripe = False
     direct = False
-    refine = False
+    refine = None
 
     def __init__(self, mesh, w):
         self.mesh = mesh
@@ -96,7 +96,7 @@ class DSA:
                 paired=self.paired and rows in (128, 256, 512),
                 full_stripe=self.full_stripe and not compact,
                 direct=(self.direct or hybrid) and owned and (queries, shards) == (4, 2),
-                refine=(self.refine or (hybrid and context >= 262144)) and shards > 1,
+                refine=self.refine if shards > 1 else False,
             )
         return bind(
             self.mesh,

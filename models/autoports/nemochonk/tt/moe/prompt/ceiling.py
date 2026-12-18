@@ -37,10 +37,15 @@ def run(mesh, args):
     inputs = alloc(n, 768)
     out = alloc(10 * n, 1024)
     Pipeline.ahead = 8
+    Pipeline.partition = args.partition
     for group in args.groups:
         for mask in args.masks:
             kernels, cbs, semaphores, tensors = expert_parts(layer, n, selected, inputs, out, group_rows=group)
             for k in kernels:
+                if args.partition:
+                    if Path(k.kernel_source).name.startswith("partition_"):
+                        k.defines = [*k.defines, ("NEMO_TIMING_MASK", str(mask))]
+                    continue
                 for bit, name, kernel in [
                     (1, "WEIGHTS", "weights.cpp"),
                     (2, "GATHER", "exchange.cpp"),
@@ -63,6 +68,9 @@ def main():
     parser.add_argument("folder", type=Path)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--groups", type=int, nargs="+", default=[16, 32])
+    parser.add_argument(
+        "--partition", action="store_true", help="Three-way pipelines. Additional mask 256 suppresses W1 activation"
+    )
     parser.add_argument("--masks", type=int, nargs="+", default=[0, 1, 2, 3, 4, 7])
     args = parser.parse_args()
     torch.set_num_threads(4)
