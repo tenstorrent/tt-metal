@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+// Post-attention hub F (BRISC): reads the attention rows [32, KTO tiles] into its cb_a and multicasts them to the
+// worker rectangle (F sits outside it), then tells the fabric RISC it may announce readiness to the peer chip
+// (the peer then writes its partials into F's cb_a). For each all-reduce round it waits until the peer's
+// partials have landed and signals the workers (sem_rem = round).
+//
+// Compile-time args: cb_a, KTO, sem_in0, sem_rd, sem_rem, sem_go, NPK (packets per all-reduce), NROUNDS,
+//                    then TensorAccessor args of the attention tensor
+// Runtime args: attn_addr, mx0, my0, mx1, my1, n_rect
+#include <stdint.h>
+#include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
+
+constexpr uint32_t cb_a = get_compile_time_arg_val(0);
+constexpr uint32_t KTO = get_compile_time_arg_val(1);
+constexpr uint32_t sem_in0_id = get_compile_time_arg_val(2);
+constexpr uint32_t sem_rd_id = get_compile_time_arg_val(3);
+constexpr uint32_t sem_rem_id = get_compile_time_arg_val(4);
+constexpr uint32_t sem_go_id = get_compile_time_arg_val(5);
+constexpr uint32_t NPK = get_compile_time_arg_val(6);
+constexpr uint32_t NROUNDS = get_compile_time_arg_val(7);
+constexpr uint32_t T16 = 2048;
+
+FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t addr) {
+    if (noc_index == 0) {
+        return get_noc_multicast_addr(x0, y0, x1, y1, addr);
+    }
+    return get_noc_multicast_addr(x1, y1, x0, y0, addr);
+}
+
+void kernel_main() {
+    uint32_t a = 0;
+    const uint32_t attn_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t mx0 = get_arg_val<uint32_t>(a++);
+    const uint32_t my0 = get_arg_val<uint32_t>(a++);
+    const uint32_t mx1 = get_arg_val<uint32_t>(a++);
+    const uint32_t my1 = get_arg_val<uint32_t>(a++);
+    const uint32_t n_rect = get_arg_val<uint32_t>(a++);
+    constexpr auto attn_args = TensorAccessorArgs<8>();
+    const auto attn = TensorAccessor(attn_args, attn_addr, T16);
+
+    const uint32_t a_base = get_write_ptr(cb_a);
+    for (uint32_t t = 0; t < KTO; ++t) {
+        noc_async_read(attn.get_noc_addr(t), a_base + t * T16, T16);
+    }
+    noc_async_read_barrier();
+    noc_async_write_multicast(a_base, mcast_addr(mx0, my0, mx1, my1, a_base), KTO * T16, n_rect);
+    const uint32_t sem_in0 = get_semaphore(sem_in0_id);
+    volatile tt_l1_ptr uint32_t* sem_in0_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_in0);
+    *sem_in0_ptr = 1;
+    noc_semaphore_set_multicast(sem_in0, mcast_addr(mx0, my0, mx1, my1, sem_in0), n_rect);
+    noc_async_write_barrier();
+    // cb_a is free now: let the fabric RISC announce readiness
+    volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_go_id));
+    *go = 1;
+
+    volatile tt_l1_ptr uint32_t* rd = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_rd_id));
+    const uint32_t sem_rem = get_semaphore(sem_rem_id);
+    volatile tt_l1_ptr uint32_t* rem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_rem);
+    for (uint32_t r = 1; r <= NROUNDS; ++r) {
+        noc_semaphore_wait_min(rd, r * NPK);
+        *rem = r;
+        noc_semaphore_set_multicast(sem_rem, mcast_addr(mx0, my0, mx1, my1, sem_rem), n_rect);
+        noc_async_write_barrier();
+    }
+}

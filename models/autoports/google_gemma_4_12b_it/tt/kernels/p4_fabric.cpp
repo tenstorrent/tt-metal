@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: Apache-2.0
+// Post-attention hub F (NCRISC): the chip-to-chip half of both all-reduces.
+// At start (after the hub RISC freed cb_a) it increments the peer F's global "ready" semaphore: the peer may
+// then write into this chip's cb_a. For each round it waits until all NW workers have staged their partial rows
+// in cb_x (sem_fg), waits for the peer's ready (once), and writes the staged rows into the peer's cb_a with fused
+// write + increment of the peer's sem_rd. Both chips run identical programs, so CB and semaphore addresses match.
+//
+// Compile-time args: cb_x, cb_a, AR_BYTES, MAX_PAYLOAD, sem_fg, sem_rd, sem_go, NW, NROUNDS
+// Runtime args: peer_mesh_id, peer_chip_id, ready_sem_addr (global), then fabric connection args
+#include <stdint.h>
+#include "api/dataflow/dataflow_api.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
+#include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
+#include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+
+constexpr uint32_t cb_x = get_compile_time_arg_val(0);
+constexpr uint32_t cb_a = get_compile_time_arg_val(1);
+constexpr uint32_t AR_BYTES = get_compile_time_arg_val(2);
+constexpr uint32_t MAX_PAYLOAD = get_compile_time_arg_val(3);
+constexpr uint32_t sem_fg_id = get_compile_time_arg_val(4);
+constexpr uint32_t sem_rd_id = get_compile_time_arg_val(5);
+constexpr uint32_t sem_go_id = get_compile_time_arg_val(6);
+constexpr uint32_t NW = get_compile_time_arg_val(7);
+constexpr uint32_t NROUNDS = get_compile_time_arg_val(8);
+
+void kernel_main() {
+    size_t a = 0;
+    const uint32_t peer_mesh = get_arg_val<uint32_t>(a++);
+    const uint32_t peer_chip = get_arg_val<uint32_t>(a++);
+    const uint32_t ready_addr = get_arg_val<uint32_t>(a++);
+    auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);
+    conn.open();
+    PacketHeaderPool::reset();
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::allocate_header();
+    tt::tt_fabric::fabric_set_single_hop_unicast_route(hdr, peer_chip, peer_mesh);
+
+    const uint32_t me_x = my_x[0];
+    const uint32_t me_y = my_y[0];
+    const uint32_t x_base = get_write_ptr(cb_x);
+    const uint32_t a_base = get_write_ptr(cb_a);
+    const uint64_t peer_rd = safe_get_noc_addr(me_x, me_y, get_semaphore(sem_rd_id), 0);
+
+    volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_go_id));
+    noc_semaphore_wait(go, 1);
+    hdr->to_noc_unicast_atomic_inc(
+        tt::tt_fabric::NocUnicastAtomicIncCommandHeader{safe_get_noc_addr(me_x, me_y, ready_addr, 0), 1, true});
+    conn.wait_for_empty_write_slot();
+    conn.send_payload_flush_blocking_from_address((uint32_t)hdr, sizeof(PACKET_HEADER_TYPE));
+
+    volatile tt_l1_ptr uint32_t* fg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_fg_id));
+    volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
+    for (uint32_t r = 0; r < NROUNDS; ++r) {
+        noc_semaphore_wait_min(fg, (r + 1) * NW);
+        if (r == 0) {
+            noc_semaphore_wait_min(ready, 1);
+            // consume one ready (atomic: the peer's next program may already be adding the next one)
+            noc_semaphore_inc(get_noc_addr(ready_addr), (uint32_t)-1);
+            noc_async_atomic_barrier();
+        }
+        const uint32_t src = x_base + r * AR_BYTES;
+        const uint32_t dst = a_base + r * AR_BYTES;
+        for (uint32_t off = 0; off < AR_BYTES; off += MAX_PAYLOAD) {
+            const uint32_t sz = (AR_BYTES - off) < MAX_PAYLOAD ? (AR_BYTES - off) : MAX_PAYLOAD;
+            hdr->to_noc_fused_unicast_write_atomic_inc(
+                tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                    safe_get_noc_addr(me_x, me_y, dst + off, 0), peer_rd, 1, true},
+                sz);
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_without_header_non_blocking_from_address(src + off, sz);
+            conn.send_payload_flush_blocking_from_address((uint32_t)hdr, sizeof(PACKET_HEADER_TYPE));
+        }
+    }
+    conn.close();
+    noc_async_full_barrier();
+}

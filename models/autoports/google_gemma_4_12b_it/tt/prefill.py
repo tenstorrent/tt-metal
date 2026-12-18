@@ -79,6 +79,7 @@ class PrefillModel:
         cache_root=CACHE_ROOT,
         load_embedding=True,
         sdpa_chunks=None,
+        weight_dtype=ttnn.bfloat8_b,
     ):
         self.mesh = mesh
         self.cfg = cfg = cfg or Gemma4Config()
@@ -87,6 +88,7 @@ class PrefillModel:
         assert chunk % ALIGN == 0
         self.max_pos = max_pos
         self.cache_root = cache_root
+        self.wdt = weight_dtype
         self.mm_ck = _ck(mm_fidelity, fp32=True, l1acc=True)
         self.norm_ck = _ck(ttnn.MathFidelity.HiFi4, fp32=True)
         self.sdpa_ck = _ck(ttnn.MathFidelity.HiFi2, fp32=True)
@@ -156,11 +158,11 @@ class PrefillModel:
         rm = lambda key: (lambda: hw()[0][key].reshape(1, 1, -1, 32))
         p = f"L{i:02d}_"
         d = {
-            "wqkv": self._cached(p + "wqkv", qkv, ttnn.bfloat8_b),
-            "wo": self._cached(p + "wo", per_chip("wo"), ttnn.bfloat8_b),
-            "wg": self._cached(p + "wg", per_chip("wg"), ttnn.bfloat8_b),
-            "wu": self._cached(p + "wu", per_chip("wu"), ttnn.bfloat8_b),
-            "wd": self._cached(p + "wd", per_chip("wd"), ttnn.bfloat8_b),
+            "wqkv": self._cached(p + "wqkv", qkv, self.wdt),
+            "wo": self._cached(p + "wo", per_chip("wo"), self.wdt),
+            "wg": self._cached(p + "wg", per_chip("wg"), self.wdt),
+            "wu": self._cached(p + "wu", per_chip("wu"), self.wdt),
+            "wd": self._cached(p + "wd", per_chip("wd"), self.wdt),
             "q_norm": self._cached(p + "q_norm", rm("q_norm"), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, False),
             "k_norm": self._cached(p + "k_norm", rm("k_norm"), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, False),
             "post_attn_norm": self._cached(

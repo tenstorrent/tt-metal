@@ -159,6 +159,52 @@ def run_layers(args):
 FID = {"hifi2": ttnn.MathFidelity.HiFi2, "lofi": ttnn.MathFidelity.LoFi, "hifi4": ttnn.MathFidelity.HiFi4}
 
 
+# --------------------------------------------------------------------------------------------- chained per-layer drift
+def run_chain(args):
+    from accuracy import compare_hidden, compare_logits, format_report
+
+    name = args.text
+    g = load_gold(name, ["ids", "logits"] + [f"layer{i}.out" for i in range(48)])
+    ids = g["ids"][: args.len] if args.len else g["ids"]
+    S = len(ids)
+    mesh = open_mesh()
+    try:
+        pm = P.PrefillModel(mesh, chunk=args.chunk, mm_fidelity=FID[args.fid], weight_dtype=WDT[args.wdtype])
+        from vllm_tables import VllmBlockSim
+
+        cache = allocate(mesh, 512)
+        sim = VllmBlockSim(512)
+        rows = sim.step("r", 0, S)
+        tabs = tables_for(rows)
+        row_tables = {gg: tabs[i][0] for i, (gg, _) in enumerate(vllm_layer_groups(CFG))}
+        ((a, s0, e, Sp),) = pm.plan_row(0, S)
+        cid = torch.zeros(Sp, dtype=torch.int64)
+        cid[:S] = ids
+        x = None
+        ctx = pm._chunk_ctx(cache, row_tables, 0, 0, Sp)
+        x = pm.embed(cid)
+        for i in range(48):
+            xn = pm.layer_forward(i, x, ctx)
+            ttnn.deallocate(x)
+            x = xn
+            h = to_host(x, mesh, False)[0, 0, :S]
+            r = compare_hidden(h, g[f"layer{i}.out"][:S])
+            print(
+                f"chain layer {i:2d}: pcc {r['pcc']:.6f} gain {r['gain']:.5f} relL2 {r['rel_l2']:.3e} "
+                f"rowpcc_min {r['row_pcc_min']:.5f}",
+                flush=True,
+            )
+        lm = torch.cat([P.W.lm_head(CFG, 0), P.W.lm_head(CFG, 1)], 1)
+        lg = torch.cat([P.host_logits(h[j : j + 256], CFG, lm) for j in range(0, S, 256)])
+        rep = compare_logits(lg, g["logits"][:S], role=g.get("role"))
+        print(f"== {name} fid={args.fid} w={args.wdtype}\n" + format_report(rep), flush=True)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+WDT = {"bfp8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}
+
+
 # --------------------------------------------------------------------------------------------- full model helpers
 def run_prompt(pm, mesh, ids, cache, sim, rid, segments, all_rows=False):
     """Prefill ids in segments [(s,e)], vLLM-style tables. Returns last-token hidden per segment (host)
@@ -215,7 +261,7 @@ def run_logits(args):
 # --------------------------------------------------------------------------------------------- chunked == one-shot
 def run_chunked(args):
     lm = torch.cat([P.W.lm_head(CFG, 0), P.W.lm_head(CFG, 1)], 1)
-    S = args.len
+    S = args.len or 3000
     ids = selfref_text(S)
     mesh = open_mesh()
     try:
@@ -352,13 +398,19 @@ if __name__ == "__main__":
     ap.add_argument("--split", type=int, default=1100)
     ap.add_argument("--chunk", type=int, default=4096)
     ap.add_argument("--fid", default="hifi2")
-    ap.add_argument("--len", type=int, default=3000)
+    ap.add_argument("--wdtype", default="bfp8")
+    ap.add_argument("--len", type=int, default=0)
     ap.add_argument("--lens", default="128,4096,32768")
     ap.add_argument("--parts", action="store_true")
     ap.add_argument("--parts-max", type=int, default=32768)
     ap.add_argument("--step", type=int, default=8192)
     ap.add_argument("--embed", action="store_true")
     a = ap.parse_args()
-    {"layers": run_layers, "logits": run_logits, "chunked": run_chunked, "timing": run_timing, "build": run_build}[
-        a.what
-    ](a)
+    {
+        "layers": run_layers,
+        "logits": run_logits,
+        "chunked": run_chunked,
+        "timing": run_timing,
+        "chain": run_chain,
+        "build": run_build,
+    }[a.what](a)
