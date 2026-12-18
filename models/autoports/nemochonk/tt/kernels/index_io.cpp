@@ -5,9 +5,9 @@ void kernel_main() {
     const uint32_t key = get_arg_val<uint32_t>(0);
     const uint32_t bx = get_arg_val<uint32_t>(1);
     const uint32_t by = get_arg_val<uint32_t>(2);
-    const auto src = get_noc_addr(bx, by, get_arg_val<uint32_t>(3));
-    const auto dst = get_noc_addr(bx, by, get_arg_val<uint32_t>(4));
-    constexpr auto args = TensorAccessorArgs<0>();
+    constexpr uint32_t batch = get_compile_time_arg_val(0);
+    constexpr uint32_t stride = get_compile_time_arg_val(1);
+    constexpr auto args = TensorAccessorArgs<2>();
     auto params = TensorAccessor(args, get_arg_val<uint32_t>(5), 6144);
     cb_reserve_back(42, 3);
     cb_reserve_back(43, 3);
@@ -23,17 +23,25 @@ void kernel_main() {
     cb_push_back(42, 3);
     cb_push_back(43, 3);
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1 + key);
-    cb_reserve_back(41, 3);
-    const uint32_t bytes = key ? 256 : 6144;
-    for (uint32_t i = 0; i < 6144; i += bytes) {
-        noc_async_read(src, get_write_ptr(41) + i, bytes);
+    for (uint32_t row = 0; row < batch; ++row) {
+        // Q inputs and results share a local shard on each boundary row.
+        // Projected keys are contiguous rows on the boundary leader.
+        const uint32_t xy = get_arg_val<uint32_t>(12 + (key ? 0 : row));
+        const uint32_t offset = key ? row * stride : 0;
+        const auto src = get_noc_addr(xy >> 16, xy & 65535, get_arg_val<uint32_t>(3) + offset);
+        const auto dst = get_noc_addr(xy >> 16, xy & 65535, get_arg_val<uint32_t>(4) + offset);
+        cb_reserve_back(41, 3);
+        const uint32_t bytes = key ? 256 : 6144;
+        for (uint32_t i = 0; i < 6144; i += bytes) {
+            noc_async_read(src, get_write_ptr(41) + i, bytes);
+        }
+        noc_async_read_barrier();
+        cb_push_back(41, 3);
+        cb_wait_front(48, 3);
+        noc_async_write(get_read_ptr(48), dst, bytes);
+        noc_async_write_barrier();
+        cb_pop_front(48, 3);
     }
-    noc_async_read_barrier();
-    cb_push_back(41, 3);
-    cb_wait_front(48, 3);
-    noc_async_write(get_read_ptr(48), dst, bytes);
-    noc_async_write_barrier();
-    cb_pop_front(48, 3);
     if (key) {
         noc_semaphore_inc(get_noc_addr(bx, by, get_semaphore(2)), 2);
     } else {

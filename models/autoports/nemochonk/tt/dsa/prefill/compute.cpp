@@ -219,10 +219,14 @@ void kernel_main() {
             Norm::row();
         }
     }
-    for (uint32_t i = id * QUERIES; i < TOKENS; i += QUERIES * WORKERS) {
-        const auto nr = rows(i);
-        if (start + i + nr > TOP) {
-            rank_scores(start + i + nr);
+    const auto rank = get_arg_val<uint32_t>(1);
+    for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
+        const auto i = epoch + id * GROUP;
+        const auto nr = rows(i, GROUP);
+        const auto mine = i + rank * QUERIES;
+        const auto end = start + mine + rows(mine);
+        if (mine < TOKENS && end > TOP) {
+            rank_scores(end);
         }
         for (uint32_t r = 0; r < nr; ++r) {
             const auto n = index_tiles(length(start + i + r + 1));

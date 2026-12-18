@@ -23,6 +23,7 @@ def bind(
     params=None,
     worker_limit=110,
     queries=4,
+    fabric=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     tokens = projected.shape[-2] if tokens is None else tokens
@@ -35,12 +36,21 @@ def bind(
     grid = mesh.compute_with_storage_grid_size()
     assert queries in (1, 2, 4)
     queries = min(queries, 2 if tokens < 440 else 4)
-    n = min(110, worker_limit, grid.x * grid.y, (tokens + queries - 1) // queries)
+    ranks = 4 if fabric else 1
+    group_size = ranks * queries
+    n = min(110, worker_limit, grid.x * grid.y - int(fabric), (tokens + group_size - 1) // group_size)
     workers = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
     physical = [mesh.worker_core_from_logical_core(c) for c in workers]
     peers = [(c.x << 16) | c.y for c in physical]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in workers])
-    sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
+    exchange = None
+    shared = cores
+    if fabric:
+        from .fabric import Exchange
+
+        exchange = Exchange(mesh, ttnn.CoreCoord(n % grid.x, n // grid.x), peers)
+        shared = cores.merge(exchange.cores)
+    sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, shared, 0) for i in range(4 if fabric else 2)]
 
     def cb(index, tiles, fp=False):
         page = 4096 if fp else 2048
@@ -52,11 +62,17 @@ def bind(
             # BRISC uses alias 33 until it publishes IDS. QK uses 16 only
             # after consuming IDS and releases it before OUT is published.
             formats.append(ttnn.CBFormatDescriptor(buffer_index=33, data_format=ttnn.float32, page_size=4096))
-        return ttnn.CBDescriptor(total_size=tiles * page, core_ranges=cores, format_descriptors=formats)
+        return ttnn.CBDescriptor(
+            total_size=tiles * page, core_ranges=shared if index == 9 else cores, format_descriptors=formats
+        )
 
     pt_bytes = table.shape[-1] * 4
     stripe = min(40960, (98304 if pt_bytes <= 32768 else 65536 if pt_bytes <= 131072 else 32768) // queries)
+    if fabric:
+        stripe = min(stripe, (65536 if pt_bytes <= 32768 else 40960) // queries)
     cbs = [
+        # Keep the ID exchange CB first, with one common base address.
+        cb(9, 4 * group_size),
         cb(0, 1),
         cb(1, 4 + (pt_bytes + 2047) // 2048),
         cb(2, 4),
@@ -66,7 +82,6 @@ def bind(
         cb(6, 4),
         cb(7, 2, True),
         cb(8, queries * (stripe + 2048) * 4 // 2048),
-        cb(9, 4 * queries),
         cb(10, 8),
         cb(11, 8),
         cb(12, 16),
@@ -85,18 +100,6 @@ def bind(
     if params is not None:
         cbs.extend(cb(i, 1, 28 <= i <= 31) for i in range(24, 33))
     tensors = [projected, pos, table, kv, ik_cache, out]
-    rt = ttnn.RuntimeArgs()
-    cr = ttnn.RuntimeArgs()
-    for i, c in enumerate(workers):
-        rt[c.x][c.y] = [
-            i,
-            *(a.buffer_address() for a in tensors),
-            selected.buffer_address() if selected is not None else 0,
-            timing.buffer_address() if timing is not None else 0,
-            *peers,
-            params.buffer_address() if params is not None else 0,
-        ]
-        cr[c.x][c.y] = [i]
     ct = [
         tokens,
         n,
@@ -107,6 +110,7 @@ def bind(
         int(timing is not None),
         int(params is not None),
         queries,
+        ranks,
     ]
     for a in tensors:
         ct.extend(ttnn.TensorAccessorArgs(a).get_compile_time_args())
@@ -119,26 +123,49 @@ def bind(
     cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
     )
-    kernels = [kernel("compute.cpp", cr, cfg)]
-    for group in (0, 1):
-        active = [c for c in workers if int((c.x + c.y) % 3 != 0) == group]
-        if not active:
-            continue
-        grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in active])
-        nocs = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)
-        read, write = nocs[group], nocs[1 - group]
-        dm = ttnn.DataMovementConfigDescriptor
-        kernels.extend(
-            [
-                kernel("read.cpp", rt, dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read), grid),
-                kernel("write.cpp", rt, dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write), grid),
+
+    def build(rank):
+        rt = ttnn.RuntimeArgs()
+        cr = ttnn.RuntimeArgs()
+        for i, c in enumerate(workers):
+            rt[c.x][c.y] = [
+                i,
+                *(a.buffer_address() for a in tensors),
+                selected.buffer_address() if selected is not None else 0,
+                timing.buffer_address() if timing is not None else 0,
+                *peers,
+                params.buffer_address() if params is not None else 0,
+                rank,
+                exchange.xy if exchange else 0,
             ]
-        )
-    program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
+            cr[c.x][c.y] = [i, rank]
+        kernels = [kernel("compute.cpp", cr, cfg)]
+        for group in (0, 1):
+            active = [c for c in workers if int((c.x + c.y) % 3 != 0) == group]
+            if not active:
+                continue
+            grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in active])
+            nocs = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)
+            read, write = nocs[group], nocs[1 - group]
+            dm = ttnn.DataMovementConfigDescriptor
+            kernels.extend(
+                [
+                    kernel("read.cpp", rt, dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read), grid),
+                    kernel("write.cpp", rt, dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write), grid),
+                ]
+            )
+        return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
+
+    program = exchange.program(ct, build) if exchange else build(0)
     if selected is not None:
         tensors.insert(-1, selected)
     if timing is not None:
         tensors.insert(-1, timing)
     if params is not None:
         tensors.insert(-1, params)
-    return lambda: ttnn.generic_op(tensors, program)
+
+    def run(keepalive=exchange):
+        # Hold the global entry semaphore across repeated calls.
+        return ttnn.generic_op(tensors, program)
+
+    return run

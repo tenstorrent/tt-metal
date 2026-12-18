@@ -72,7 +72,7 @@ class ProjectionPair:
         self.pages = 1 if self.dsa else 6
         self.mask = None if self.dsa else prefill_op.constants(self.mesh)
         avoid = getattr(self.stage, "norm_cores", ())
-        self.layout = stream._BankStreamOp(self.mesh, decode.readers, exclude=avoid)
+        self.layout = stream._BankStreamOp(self.mesh, decode.readers, exclude=(*avoid, (0, 1)))
         self.workers = [a[0] for a in self.layout.assignments]
 
     def fragment(self, x, projected, mixed, partial, rows, first, stop, sync):
@@ -131,21 +131,41 @@ class ProjectionPair:
         ]
         return kernels, cbs, [], [pair.weights]
 
-    def bind(self, x, rows):
+    def bind_wide(self, exchange, res, out, rows, *, lane=0, start=0):
+        """Read and write [3*rows,3072] wide residuals in a single GDP plan or three DSA plans."""
+        x = allocate(self.mesh, rows, 3072)
+        update = allocate(self.mesh, rows, 3072)
+        run, _, _, _ = self.bind(x, rows, lane=lane, start=start, wide=(exchange, res, update, out))
+        return run, x, update
+
+    def bind(self, x, rows, *, lane=0, start=0, wide=None):
         stage = self.stage
         projected = allocate(self.mesh, rows * self.pages, stage.in_width // self.pages)
         mixed = allocate(self.mesh, rows * self.pages, 32 * stage.out_k // self.pages)
         partial = allocate(self.mesh, rows, 3072)
         args = x, projected, mixed, partial, rows
         sync = Sync(self.mesh)
+        grid = self.layout.cores
+        if wide is not None:
+            exchange, res, update, out = wide
+            weights = self.decode.wide
         if self.dsa:
             stage.allocate(rows)
             norm = [ttnn.CoreCoord(*xy) for xy in stage.norm_cores]
             sync.link("qnorm", norm, "up", self.workers, 0)
-            up = assembled([stage.qnorm(x, rows, sync), self.fragment(*args, 0, 1, sync)], sync, [x, projected])
-            body = stage.bind(projected, mixed, rows)
             blank = Sync(self.mesh)
-            down = assembled([self.fragment(*args, 1, 2, blank)], blank, [mixed, partial])
+            if wide is not None:
+                entry = exchange.plan(
+                    weights, res, x, None, None, None, rows, grid.merge(core_set(norm)), sync, first=("qnorm", norm)
+                )
+                exit = exchange.plan(
+                    weights, res, None, partial, update, out, rows, grid, blank, last=("down", self.workers)
+                )
+            parts = [stage.qnorm(x, rows, sync), self.fragment(*args, 0, 1, sync)]
+            up = entry.bind(parts, [projected]) if wide is not None else assembled(parts, sync, [x, projected])
+            body = stage.bind(projected, mixed, rows)
+            parts = [self.fragment(*args, 1, 2, blank)]
+            down = exit.bind(parts, [mixed]) if wide is not None else assembled(parts, blank, [mixed, partial])
 
             def run():
                 up()
@@ -153,6 +173,21 @@ class ProjectionPair:
                 down()
 
         else:
+            if wide is not None:
+                edge = exchange.plan(
+                    weights,
+                    res,
+                    x,
+                    partial,
+                    update,
+                    out,
+                    rows,
+                    grid,
+                    sync,
+                    first=("up", self.workers),
+                    last=("down", self.workers),
+                )
+                grid = grid.merge(edge.reserved)
             state = [stage.packed, stage.history, stage.state]
             body = prefill_op.stage(
                 self.mesh,
@@ -162,11 +197,16 @@ class ProjectionPair:
                 self.mask,
                 rows,
                 self.groups,
-                self.layout.cores,
+                grid,
                 sync=sync,
                 workers=self.workers,
+                lane=lane,
+                start=start,
             )
-            run = assembled(
-                [(*body, [*state, self.mask]), self.fragment(*args, 0, 2, sync)], sync, [x, projected, mixed, partial]
+            parts = [(*body, [*state, self.mask]), self.fragment(*args, 0, 2, sync)]
+            run = (
+                edge.bind(parts, [projected, mixed])
+                if wide is not None
+                else assembled(parts, sync, [x, projected, mixed, partial])
             )
         return run, projected, mixed, partial

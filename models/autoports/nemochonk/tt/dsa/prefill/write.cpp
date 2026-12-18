@@ -133,14 +133,12 @@ inline void select(
     }
 }
 
-inline void index(uint32_t start, uint32_t query, Counters& perf) {
+inline void index(uint32_t start, uint32_t query, uint32_t positions, Counters& perf) {
     const auto nr = rows(query);
     const uint32_t end = start + query + nr;
     constexpr uint32_t bytes = (CHUNK + TOP) * 4;
     static_assert(QUERIES * 8192 + TOP * 8 + bytes <= 64 * 4096);
-    cb_reserve_back(IDS, 4 * QUERIES);
     const auto hist = get_write_ptr(CUTOFF);
-    const auto positions = get_write_ptr(IDS);
     const auto data = get_write_ptr(SORT);
     const auto scratch = hist + QUERIES * 8192;
     uint32_t sizes[QUERIES] = {};
@@ -195,17 +193,18 @@ inline void index(uint32_t start, uint32_t query, Counters& perf) {
         perf.gather += done - begin;
         perf.selection += stamp() - done;
     }
-    for (uint32_t r = 0; r < nr; ++r) {
-        if (const auto trace = get_arg_val<uint32_t>(7)) {
-            if (start + query + r >= TOP) {
-                const auto debug = TensorAccessor(pa, trace, TOP * 4);
-                noc_async_write(get_write_ptr(IDS) + r * TOP * 4, debug.get_noc_addr(query + r), TOP * 4);
-            }
-        }
-    }
-    noc_async_write_barrier();
-    cb_push_back(IDS, 4 * QUERIES);
 }
+
+inline void share() {
+    const uint32_t xy = get_arg_val<uint32_t>(SENDER_ARG);
+    noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(READY)), 1);
+    noc_async_atomic_barrier();
+    auto done = words(get_semaphore(DELIVERED));
+    // Three incoming blocks and one local read-complete notification.
+    noc_semaphore_wait(done, 4);
+    noc_semaphore_set(done, 0);
+}
+
 }  // namespace pf
 
 void kernel_main() {
@@ -222,12 +221,33 @@ void kernel_main() {
     cb_reserve_back(CUTOFF, 1);
     cb_reserve_back(FLAT, 1);
     const auto flat = get_write_ptr(FLAT);
-    for (uint32_t i = id * QUERIES; i < TOKENS; i += QUERIES * WORKERS) {
-        const auto nr = rows(i);
+    const auto rank = get_arg_val<uint32_t>(RANK_ARG);
+    for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
+        const auto i = epoch + id * GROUP;
+        const auto nr = rows(i, GROUP);
+        const auto mine = i + rank * QUERIES;
+        const bool sparse = mine < TOKENS && start + mine + rows(mine) > TOP;
         Counters perf;
         perf.entry = stamp();
-        if (start + i + nr > TOP) {
-            index(start, i, perf);
+        if (RANKS > 1 || sparse) {
+            cb_reserve_back(IDS, 4 * GROUP);
+            const auto dst_id = get_write_ptr(IDS);
+            if (sparse) {
+                index(start, mine, dst_id + rank * QUERIES * TOP * 4, perf);
+            }
+            if constexpr (RANKS > 1) {
+                share();
+            }
+            if (const auto trace = get_arg_val<uint32_t>(7)) {
+                const auto debug = TensorAccessor(pa, trace, TOP * 4);
+                for (uint32_t r = 0; r < nr; ++r) {
+                    if (start + i + r >= TOP) {
+                        noc_async_write(dst_id + r * TOP * 4, debug.get_noc_addr(i + r), TOP * 4);
+                    }
+                }
+                noc_async_write_barrier();
+            }
+            cb_push_back(IDS, 4 * GROUP);
         }
         perf.index = stamp();
         for (uint32_t r = 0; r < nr; ++r) {
@@ -246,6 +266,9 @@ void kernel_main() {
             noc_async_write_barrier();
         }
         if constexpr (profile) {
+            if (!nr) {
+                continue;
+            }
             perf.attention = stamp();
             const auto debug = TensorAccessor(pa, get_arg_val<uint32_t>(8), 64);
             auto timing = words(flat);

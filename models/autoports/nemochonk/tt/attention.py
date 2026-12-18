@@ -23,6 +23,7 @@ def upload(mesh, host):
 
 class Attention:
     excluded = ((3, 3), (3, 4))
+    excluded_batch = excluded
     out_k = 32
     in_width = 2304
     done = 8
@@ -60,6 +61,15 @@ class Attention:
         return torch.stack([torch.cat((q, shared)) for q in w("wq.weight").chunk(4)]), w("wo.weight").chunk(4, 1)
 
     def fragment(self, excluded, projected, mixed, x, peers):
+        return self._fragment(excluded, projected, mixed, x, peers, self.normalized, ())
+
+    def fragment_batch(self, excluded, projected, mixed, boundary, peers, batch):
+        assert batch in (2, 4, 8, 16) and batch <= boundary.capacity
+        normalized = boundary.scratch("index_norm", 3)
+        return self._fragment(excluded, projected, mixed, boundary.x, peers, normalized, boundary.rows[:batch])
+
+    def _fragment(self, excluded, projected, mixed, x, peers, normalized, rows):
+        batch = len(rows) or 1
         assert len(peers) == 24
         assert self.cache is not None
         pos, table, kv, ik, block = self.cache
@@ -76,26 +86,28 @@ class Attention:
             ik,
             block,
             input_stride=self.in_width,
+            batch=batch,
         )
         self.ready = [part.leader]
         xy = self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, 1))
+        rows = rows or [(xy.x << 16) | xy.y]
         rt = ttnn.RuntimeArgs()
         for key, core in enumerate(self.helpers):
             src = addresses[4] if key else x.buffer_address()
-            dst = addresses[4] if key else self.normalized.buffer_address()
-            rt[core.x][core.y] = [key, xy.x, xy.y, src, dst, self.params.buffer_address(), *peers[16:22]]
+            dst = addresses[4] if key else normalized.buffer_address()
+            rt[core.x][core.y] = [key, xy.x, xy.y, src, dst, self.params.buffer_address(), *peers[16:22], *rows]
         read = ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / "index_io.cpp"),
             core_ranges=self.grid,
             runtime_args=rt,
-            compile_time_args=ttnn.TensorAccessorArgs(self.params).get_compile_time_args(),
+            compile_time_args=[batch, 2 * self.in_width, *ttnn.TensorAccessorArgs(self.params).get_compile_time_args()],
             config=ttnn.ReaderConfigDescriptor(),
         )
         compute = ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / "index_norm.cpp"),
             core_ranges=self.grid,
             runtime_args=[],
-            compile_time_args=[],
+            compile_time_args=[batch],
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
             ),
@@ -114,5 +126,5 @@ class Attention:
             [*part.kernels, read, compute],
             part.cbs,
             part.semaphores,
-            [pos, table, kv, ik, self.params, self.normalized],
+            [pos, table, kv, ik, self.params, normalized],
         )
