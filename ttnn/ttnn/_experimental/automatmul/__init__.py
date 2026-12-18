@@ -719,7 +719,8 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
     memory_config: output placement (default DRAM interleaved). L1 interleaved / L1 sharded native; DRAM sharded and
        ND shard specs are converted from an interleaved result.
     dtype: output dtype; None = a's dtype, as ttnn.matmul. bfloat16 / float32 / bfloat8_b / bfloat4_b packed by the
-       kernels (block-float in 32x32 and 16x32 tiles; 8x32 tiles or a bias added after the call: typecast after).
+       kernels (block-float in 32x32 and 16x32 tiles; a bias added after the call: typecast after; 8x32 tiles:
+       refused, as ttnn.typecast writes past its buffer on tiny tiles).
     output_tensor / optional_output_tensor: a preallocated output (written in place when it is the default output's
        spec, else filled by a copy).
     activation: fused into the kernels: "relu", "silu", "gelu" ("gelu_approx" fast), "gelu_tanh", "tanh", "sigmoid",
