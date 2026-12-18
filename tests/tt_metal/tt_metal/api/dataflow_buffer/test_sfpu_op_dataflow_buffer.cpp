@@ -591,6 +591,8 @@ struct SfpuOpTagSpec {
     double grid_step = 0.0;
     double (*in1_of_in)(double) = nullptr;
     bool with_inf_nan = false;
+    // 0.05 on Float32 tiles too, as in the tt-llk tests: it does not judge an op's fp32 accuracy. The Float32 load and
+    // store are checked exactly by op::Identity and op::CopyDestValue (stage d1).
     float rtol = 0.05f;
     float atol = 0.05f;
     double step_slack = 0.0;
