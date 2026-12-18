@@ -308,7 +308,9 @@ class TransformerEncoder(Module):
 
         if vision_mask is not None:
             vision_index, vision_row_mask = self._vision_rows(vision_mask, padded_seq_len=padded_seq_len)
-            x = ttnn.where(vision_row_mask, ttnn.embedding(vision_index, vision_embeds, layout=ttnn.TILE_LAYOUT), x)
+            # The vision token count follows the image sizes; with runtime_rows one program serves every count.
+            vision_rows = ttnn.embedding(vision_index, vision_embeds, layout=ttnn.TILE_LAYOUT, runtime_rows=True)
+            x = ttnn.where(vision_row_mask, vision_rows, x)
 
         hidden_states = []
 
