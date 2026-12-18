@@ -1,0 +1,83 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Independent TP4 in-program transport correctness and timing probe."""
+
+import argparse
+
+import torch
+
+import ttnn
+
+from .fabric import Fabric, fp32_cb, fp32_compute_config
+from .layer import kernel, workers
+from .platform_probe import traced_us
+
+
+def probe(mesh, rows, phases, repeats):
+    print(f"Building transport {rows=} {phases=}", flush=True)
+    fabric = Fabric(mesh, rows, phases)
+    coords, cores = workers(72)
+    rng = torch.Generator().manual_seed(314)
+    tiles = torch.randn((4, phases, 72, 32, 32), generator=rng)
+    expected = (tiles[0] + tiles[1]) + (tiles[2] + tiles[3])
+    mapper = ttnn.ShardTensorToMesh(mesh, dim=0)
+    x = ttnn.from_torch(
+        tiles.reshape(-1, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=mapper
+    )
+    y = ttnn.allocate_tensor_on_device(x.shape, ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+    flags = [("PHASES", str(phases))]
+    compute = fp32_compute_config(
+        unpack_to_dest_fp32=(0,), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False
+    )
+
+    def kernels(rank):
+        def dm(tensor, config):
+            runtime = [(c, [tensor.buffer_address(), i, *fabric.worker_args(rank, i)]) for i, c in enumerate(coords)]
+            return kernel("fabric_probe.cpp", cores, [tensor], config, runtime, flags)
+
+        return [
+            dm(x, ttnn.ReaderConfigDescriptor()),
+            dm(y, ttnn.WriterConfigDescriptor()),
+            kernel("fabric_probe.cpp", cores, [], compute, defines=flags),
+        ]
+
+    program = fabric.program(
+        kernels,
+        [fp32_cb(i) for i in (0, 16, 17)],
+        [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(3)],
+    )
+
+    def launch():
+        return ttnn.generic_op([x, y], program)
+
+    def verify():
+        result = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).reshape_as(tiles)
+        actual = result[..., :rows, :]
+        golden = expected[..., :rows, :].expand_as(actual)
+        error = (actual - golden).abs().max().item()
+        print(f"All {phases} phases across all 4 chips, valid {rows=}, max_abs={error}", flush=True)
+        torch.testing.assert_close(actual, golden, rtol=1e-6, atol=1e-6)
+        assert torch.equal(actual, actual[0].expand_as(actual))
+
+    print("Launching transport", flush=True)
+    launch()
+    verify()
+    us = traced_us(mesh, launch, repeats=repeats)
+    verify()
+    print(f"{rows=} {phases=} {us:.3f} us/program with input read, FP32 copy, all-reduce, output write", flush=True)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--rows", nargs="+", type=int, default=[1, 16, 32])
+    p.add_argument("--phases", type=int, default=2)
+    p.add_argument("--repeats", type=int, default=64)
+    args = p.parse_args()
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
+    try:
+        for rows in args.rows:
+            probe(mesh, rows, args.phases, args.repeats)
+    finally:
+        ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

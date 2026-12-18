@@ -1,0 +1,107 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "api/dataflow/dataflow_buffer.h"
+#ifdef COMPILE_FOR_TRISC
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/tile_move_copy.h"
+#else
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/endpoints.h"
+#include "api/semaphore.h"
+#endif
+
+namespace ink {
+#ifdef COMPILE_FOR_TRISC
+using namespace ckernel;
+// Four ranks in fixed order. Copy directly to FP32 DST to avoid the FPU's
+// reduced precision on elementwise source operands. Output stays FP32.
+inline void fabric_reduce() {
+    DataflowBuffer inputs(4), result(17);
+    inputs.wait_front(4);
+    tile_regs_acquire();
+    reconfig_data_format_srca(4);
+    copy_init(4);
+    for (uint32_t i = 0; i < 4; ++i) {
+        copy_tile(4, i, i);
+    }
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    add_binary_tile(2, 3, 2);
+    add_binary_tile(0, 2, 0);
+    tile_regs_commit();
+    inputs.pop_front(4);
+    result.reserve_back(1);
+    tile_regs_wait();
+    pack_reconfig_data_format(17);
+    pack_tile(0, 17);
+    tile_regs_release();
+    result.push_back(1);
+}
+#else
+// The six words starting at arg are Fabric.worker_args(rank, tile_index).
+// Rows 1 and 16 leave unused output rows unspecified. Only valid rows travel.
+inline void fabric_writer(uint32_t arg) {
+    const Noc noc;
+    const auto x = get_arg_val<uint32_t>(arg), y = get_arg_val<uint32_t>(arg + 1);
+    const auto slot = get_arg_val<uint32_t>(arg + 2), rank = get_arg_val<uint32_t>(arg + 3);
+    const auto bytes = get_arg_val<uint32_t>(arg + 4);
+    Semaphore<> submit(3);
+    DataflowBuffer src(16);
+    src.wait_front(1);
+    submit.wait_min(1);
+    const uint32_t addr = submit.value() + (rank * 36 + slot) * bytes;
+    if (bytes == 128) {
+        // A tile's first row is split between two 16x16 faces.
+        noc.async_write(src, UnicastEndpoint{}, 64, {}, {.noc_x = x, .noc_y = y, .addr = addr});
+        noc.async_write(
+            src, UnicastEndpoint{}, 64, {.offset_bytes = 1024}, {.noc_x = x, .noc_y = y, .addr = addr + 64});
+    } else {
+        noc.async_write(src, UnicastEndpoint{}, bytes, {}, {.noc_x = x, .noc_y = y, .addr = addr});
+    }
+    noc.async_write_barrier();
+    src.pop_front(1);
+    submit.up(noc, x, y, 1);
+    noc.async_atomic_barrier();
+}
+
+inline void fabric_reader(uint32_t arg, uint32_t phase) {
+    const Noc noc;
+    const auto x = get_arg_val<uint32_t>(arg), y = get_arg_val<uint32_t>(arg + 1);
+    const auto slot = get_arg_val<uint32_t>(arg + 2), bytes = get_arg_val<uint32_t>(arg + 4);
+    Semaphore<> submit(3), ready(4);
+    DataflowBuffer dst(4);
+    dst.reserve_back(4);
+    ready.wait(1);
+    ready.set(0);
+    const auto scratch = submit.value();
+    for (uint32_t rank = 0; rank < 4; ++rank) {
+        const uint32_t addr = scratch + (rank * 36 + slot) * bytes;
+        const uint32_t offset = rank * 4096;
+        if (bytes == 128) {
+            noc.async_read(
+                UnicastEndpoint{}, dst, 64, {.noc_x = x, .noc_y = y, .addr = addr}, {.offset_bytes = offset});
+            noc.async_read(
+                UnicastEndpoint{},
+                dst,
+                64,
+                {.noc_x = x, .noc_y = y, .addr = addr + 64},
+                {.offset_bytes = offset + 1024});
+        } else {
+            noc.async_read(
+                UnicastEndpoint{}, dst, bytes, {.noc_x = x, .noc_y = y, .addr = addr}, {.offset_bytes = offset});
+        }
+    }
+    noc.async_read_barrier();
+    if (phase + 1 == get_arg_val<uint32_t>(arg + 5)) {
+        submit.set(0);
+    }
+    dst.push_back(4);
+}
+#endif
+}  // namespace ink
