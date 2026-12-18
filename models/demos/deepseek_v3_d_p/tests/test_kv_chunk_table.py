@@ -678,9 +678,14 @@ def test_glm54_106_positions_and_window_snapshot(tmp_path, monkeypatch):
         assert tuple(p for p in range(106) if table.lookup(p, 0, 0, i).size_bytes) == ids
     assert table.config(2).tensor_type == d.KvChunkTensorType.Snapshot
     assert table.config(2).max_sequence_length == 128
-    # ID 58 occupies the second 128-row span on chip 4 in slot 1, the first in slot 0.
-    for pos, bank in [(0, 4), (32, 5), (64, 6), (96, 7)]:
-        loc = table.lookup(58, pos, 1, 2)
-        assert loc.noc_addr == (bank << 32) | 0x3000_0000
-        assert loc.size_bytes == 22528
-        assert int(table.get_device_group(loc.device_group_index).fabric_node_ids[0].chip_id) == 4
+    assert [table.config(i).chunk_n_tokens for i in range(3)] == [32, 32, 1]
+    assert table.config(2).chunk_size_bytes == 704
+    assert table.num_position_chunks(2) == 128
+    # Layer 58 stays on chip 4. The two slots use banks 0–3 and 4–7.
+    for slot in (0, 1):
+        for pos in range(128):
+            loc = table.lookup(58, pos, slot, 2)
+            bank = slot * 4 + pos // 32
+            assert loc.noc_addr == (bank << 32) | (0x3000_0000 + pos % 32 * 704)
+            assert loc.size_bytes == 704
+            assert int(table.get_device_group(loc.device_group_index).fabric_node_ids[0].chip_id) == 4
