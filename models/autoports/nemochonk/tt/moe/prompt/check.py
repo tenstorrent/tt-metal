@@ -16,6 +16,7 @@ from ...gdp.connection import Exchange
 from ...gdp.mixer import allocate
 from ...probe import traced_us
 from ...runtime import Runtime
+from ...store_trials import controls
 from .. import MoE
 from .front import Prompt
 from .grouped import Pipeline, placement
@@ -293,7 +294,7 @@ def main():
         help="Input-group expert matmul passes. Start with 4 as control. Two passes use phases 0 and 2.",
     )
     p.add_argument("--layers", type=int, nargs="+", default=[5])
-    p.add_argument("--expert-vc", nargs="+", choices=Pipeline.vc_modes, default=[Pipeline.expert_vc])
+    p.add_argument("--expert-vc", nargs="+", choices=Pipeline.vc_modes, default=["inherit"])
     p.add_argument("--read-mode", type=int, nargs="+", choices=range(8), default=[Pipeline.read_mode])
     p.add_argument("--side-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.side_shortcut)])
     p.add_argument("--block", type=int, nargs="+", choices=range(16), default=[Pipeline.block])
@@ -361,6 +362,9 @@ def main():
     p.add_argument("--l1-projection", action="store_true", default=Prompt.l1_projection)
     p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
     a = p.parse_args()
+    experiments = controls(a)
+    if a.rows is None:
+        a.rows = [128] if a.dual or min(a.phases) < 4 else [16, 128]
     if any(a.shared_ahead) and (a.shared_ahead[0] or set(a.rows) - {2048, 4096} or a.compare_prompt):
         p.error("Use --shared-ahead 0 1 2 3 with packed shared projections at 2048 or 4096 rows")
     if a.expert_vc != ["inherit"] and (a.expert_vc[0] != "inherit" or min(a.rows) < 512 or any(a.read_mode)):
@@ -370,8 +374,6 @@ def main():
         p.error("Use --input-groups or --dual with --phases 4 3 2 for paired checks against HiFi4")
     if any(a.fast_dual) and not a.dual:
         p.error("--fast-dual 1 requires --dual")
-    if a.rows is None:
-        a.rows = [128] if a.dual or reduced else [16, 128]
     if a.dual or reduced:
         if min(a.rows) < 128 or a.compare_prompt or (min(a.rows) <= 512 and set(a.small_groups) != {32}):
             p.error("Split weights and reduced phases require the M32 partitioned prompt path from 128 rows")
@@ -434,7 +436,7 @@ def main():
                     planner,
                     packet_tiles,
                     mode,
-                    expert_vc,
+                    (expert_vc, phases, slot_reuse, reader_store),
                     side,
                     network,
                     half,
@@ -448,10 +450,7 @@ def main():
                     lane_pairing,
                     move_readers,
                     fast_dual,
-                    phases,
-                    reader_store,
                     row_gather,
-                    slot_reuse,
                     subpanels,
                     fused_mix,
                 ) in product(
@@ -476,7 +475,7 @@ def main():
                     a.planner,
                     a.packet_tiles,
                     a.read_mode,
-                    a.expert_vc,
+                    experiments,
                     a.side_shortcut,
                     a.shared_network,
                     a.half_sum,
@@ -490,10 +489,7 @@ def main():
                     a.lane_pairing,
                     a.move_readers,
                     a.fast_dual,
-                    a.phases,
-                    a.reader_store,
                     a.row_gather,
-                    a.slot_reuse,
                     a.subpanels,
                     a.fused_mix,
                 ):
@@ -603,6 +599,9 @@ def main():
                         a.profile,
                     )
                     if control is None:
+                        assert expert_vc == "inherit" and phases == 4
+                        if a.dual:
+                            assert slot_reuse == reader_store == 0
                         control = output
                     else:
                         assert control.keys() == output.keys()

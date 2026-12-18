@@ -52,7 +52,34 @@ ALWI void conv() {
     cb_pop_front(raw, 11);
 }
 
+#if defined(NEMO_HALF_DECAY) && defined(TRISC_MATH)
+// For each upper face, destinations 0 and 1 hold eight pairs of rows.
+// Duplicate each pair into two consecutive pairs. Descending order keeps
+// source registers live until their last use. Face 2 is 16 vectors below 0.
+template <int tile>
+inline void duplicate_decay_rows() {
+#pragma GCC unroll 8
+    for (int i = 7; i >= 0; --i) {
+        const auto v = sfpi::vFloat(sfpi::dst_reg[32 * tile + i]);
+        const int offset = 32 * tile + (i >= 4 ? 8 : 0) + 2 * i;
+        sfpi::dst_reg[offset] = v;
+        sfpi::dst_reg[offset + 1] = v;
+    }
+}
+
+inline void expand_decay_faces() {
+    duplicate_decay_rows<0>();
+    duplicate_decay_rows<1>();
+}
+#endif
+
 ALWI void decay() {
+#ifdef NEMO_HALF_DECAY
+    static_assert(rate_tiles == 1);
+    constexpr VectorMode rate_mode = VectorMode::R;
+#else
+    constexpr VectorMode rate_mode = VectorMode::RC;
+#endif
     cb_wait_front(control, 5);
     cb_reserve_back(beta, 1);
     tile_regs_acquire();
@@ -80,10 +107,23 @@ ALWI void decay() {
     }
     softplus_tile_init();
     for (uint32_t i = 0; i < rate_tiles; ++i) {
+#ifdef NEMO_HALF_DECAY
+        MATH(SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_softplus,
+            (APPROX, DST_ACCUM_MODE),
+            i,
+            rate_mode,
+            0x3f800000,
+            0x3f800000,
+            0x41a00000));
+#else
         softplus_tile(i, 0x3f800000, 0x3f800000, 0x41a00000);
+#endif
     }
     exp_tile_init<false>();
-    exp_tile<false>(2);
+    exp_tile<false>(2, rate_mode);
     binop_with_scalar_tile_init();
     mul_unary_tile(2, 0xbf800000);
     mul_binary_tile_init();
@@ -108,9 +148,12 @@ ALWI void decay() {
     }
     exp_tile_init<false>();
     for (uint32_t j = 0; j < 2 * rate_tiles; ++j) {
-        exp_tile<false>(j);
+        exp_tile<false>(j, rate_mode);
     }
     binop_with_scalar_tile_init();
+#ifdef NEMO_HALF_DECAY
+    MATH((_llk_math_eltwise_unary_sfpu_params_(expand_decay_faces, 0, VectorMode::R)));
+#endif
     mul_unary_tile(1, 0xbf800000);
     emit(decays, 2 * rate_tiles);
     cb_push_back(decays, 2 * rate_tiles);

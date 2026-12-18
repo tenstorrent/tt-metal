@@ -815,6 +815,7 @@ class ProjectionPair:
                 reuse_tail=bool(self.mode & (1 << 33)),
                 batch_masks=direct and bool(self.mode & (1 << 57)),
                 conv_sum=direct and bool(self.mode & (1 << 58)),
+                half_decay=direct and bool(self.mode & (1 << 62)),
                 grouped_state=bool(self.mode & (1 << 40)),
                 column_norm=bool(self.mode & (1 << 41)),
                 pipeline_scan=streaming and bool(self.mode & (1 << 44)),
