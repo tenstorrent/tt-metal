@@ -10,8 +10,9 @@ import os
 
 import torch
 from tt.fused.common import LayoutAlloc, core, crs, f32_bits
-from tt.fused.gdn_layer import PACK_CACHE, dev
+from tt.fused.gdn_layer import dev
 from tt.fused.pack import balanced_banks, near_banks, pack_blobs, tiles_of
+from tt.fused.pack_key import pack_dir
 
 import ttnn
 from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
@@ -96,6 +97,7 @@ def hc_banks(md):
 
 
 def hc_blob(L, li, md):
+    PACK_CACHE = pack_dir(_hc_blob_host)  # cache dir keyed by the packing code (tt/fused/pack_key.py)
     banks = hc_banks(md)
     key = f"L{li}.moe_hc.hw" + ("" if banks is None else ".near1")
     pt, pm = os.path.join(PACK_CACHE, key + ".tensorbin"), os.path.join(PACK_CACHE, key + ".meta.pt")

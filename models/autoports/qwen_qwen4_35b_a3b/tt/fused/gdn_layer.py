@@ -10,6 +10,7 @@ import os
 import torch
 from tt.fused.common import LayoutAlloc, const_tiles, core, crs, f32_bits, ts_tensor
 from tt.fused.pack import balanced_banks, pack_blobs, tiles_of
+from tt.fused.pack_key import pack_dir
 
 import ttnn
 from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
@@ -396,6 +397,7 @@ def packed_weights(L, li, md):
 
 
 def _packed_weights(L, li, md):
+    PACK_CACHE = pack_dir(_packed_host)  # cache dir keyed by the packing code (tt/fused/pack_key.py)
     out, meta = {}, None
     hosts = {}
 
