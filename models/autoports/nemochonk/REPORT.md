@@ -1,4 +1,4 @@
-Current item: Check split expert accuracy and whole-model B16 and B1 traces | Started 2026-12-18T15:40:45Z | Next: Measure attention overlap on integrated short and million profiles | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Check mixed GDP bandwidth with protected value channels and precision of native W1 in compact KV | Started 2026-12-18T15:42:35Z | Next: Rebalance the three split expert prompt pipelines | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1333,3 +1333,9 @@ T4096 exposure, 0.08 h. Use standalone timing-only suppression on actual 4096-ro
 15:40 UTC. B16 short prompt admission, estimate 0.15 h. Prior 1+15 arrivals cost ~62 ms for the solo and 445–451 ms packed. Permit up to 8 ms coalescing on idle short work only with evidence of concurrent admission. Seek 31 ms mean TTFT reduction, no solo delay, check whole tokens. [Policy details](serving/notes.md). 1797608302 fa4c92be63 early streaming plus blended screening gave 36.081 µs/token at 811008, still slower than 35.318. 1797608352 same commit, 64 senders and four-row publish T384 exact but 2090.262 µs at 32384. Reject both. 1M fp32 at L48 around 15:39 UTC.
 
 15:41 UTC. Split E2M1 trials across all 28 layers. At B16 estimate near flat (L5 −10, L27 +21 and L61 −2 µs vs BFP8_B). At B1, read floor reduction 161 µs and the extra K loop costs 5–7 µs per layer before phase suppression. Use 0.18 h to measure interruption-free decode, full cold prefill and teacher windows on the adapter before committing to the additional cache capacity. Arithmetic changes can alter expert choices. Check against fp32 with the original bounds.
+
+15:42 UTC. 1797608460 690556a00e native B1 W1 and 103882759, C4096/32768. Forward 7.4122/7.5932 ms, sampled 7.4155/7.6268 ms and 69.343/68.925% DRAM, saving 232/213 µs sampled. Recheck under the compact KV pool, estimate 0.05 h. 1797608517 same commit T1024 directed input 1287.540→1209.671 µs, exact.
+
+1797598093 met bounds using BF16 V stripes with other GDP input weights BFP8_B from layer 1 but required split K and T2048. Measure the achievable B1/B16 timing with current retention before designing an ordered T4096 path. Estimate 0.12 h, up to 0.515 ms read saving, expect 0.43 ms B1 and 0.16–0.40 ms B16 if mixed state overlap works.
+
+1797608368 7ef08605e1 custom passes 0 and 2 plus source-only reconfiguration exact. L5/27 T4096 down to 9943/10052 µs. W2 finished 9288/8336/8489 and 9445/8396/8599 on lanes 0/1/2. Assign lane 0 only 6–11% extra groups vs 20% or use equal groups. Slope bound 500–600 µs per layer, expected exposed benefit 100–300 µs per layer or 22–67 ms at 32K. Estimate 0.08 h.
