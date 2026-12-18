@@ -135,17 +135,19 @@ def main():
         ms = (time.time() - t0) / N * 1000
         print(f"RES decode step B={B} ctx~{n0}: {ms:.3f} ms/step ({1000 / ms:.1f} tok/s/user)", flush=True)
         ttnn.release_trace(mesh, tid)
-        if os.environ.get("NEMO_PROFILE"):  # per-program times (clobbers the state: last)
-            prof = step.profile()
+        if step.step_trace is not None:  # per-program timeline of the last replay (NEMO_STEP_TRACE=1)
+            tl = step.timeline()
             kinds = {}
-            for name, us in prof:
-                k = name.split("_")[0] if not name[:1].isdigit() else name
-                kinds.setdefault(k, []).append(us)
-            for i, (name, us) in enumerate(prof):
-                print(f"RES prog {i} {name} {us:.1f} us", flush=True)
+            for i, (name, a0, a1) in enumerate(tl):
+                nxt = tl[i + 1][1] if i + 1 < len(tl) else None
+                span = (a1 - a0) if a0 is not None else 0.0
+                share = (nxt - a0) if (nxt is not None and a0 is not None) else span
+                print(f"RES tl {i} {name} start {a0:.1f} span {span:.1f} until next {share:.1f} us", flush=True)
+                kinds.setdefault(name.split(".")[0], []).append(share)
             for k, v in kinds.items():
-                print(f"RES kind {k}: n={len(v)} total {sum(v) / 1000:.3f} ms mean {sum(v) / len(v):.1f} us", flush=True)
-            print(f"RES profile sum {sum(u for _, u in prof) / 1000:.3f} ms", flush=True)
+                print(f"RES kind {k}: n={len(v)} total {sum(v) / 1000:.3f} ms mean {sum(v) / len(v):.1f} us",
+                      flush=True)
+            print(f"RES timeline last mark {tl[-1][2]:.1f} us", flush=True)
     finally:
         close_mesh(mesh)
 

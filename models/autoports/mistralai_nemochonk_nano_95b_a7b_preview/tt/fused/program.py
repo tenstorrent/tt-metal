@@ -146,6 +146,7 @@ class FusedProgram:
         self.sems: dict[str, tuple] = {}  # name -> (id, cores, initial)
         self.trace_tensor = None
         self.trace_cores = None
+        self.trace_slot = 0  # word offset per core into a shared step trace (StepTrace)
         self.io_tensors: list = []
         self._next_cb = 0
         self._next_sem = 0
@@ -199,8 +200,17 @@ class FusedProgram:
         self.roles.append(role)
         return role
 
-    def enable_trace(self):
-        """Per-core stage timestamps: an L1 tensor sharded over every core of the program (ncf::Tracer)."""
+    def enable_trace(self, shared=None):
+        """Per-core stage timestamps: an L1 tensor sharded over every core of the program (ncf::Tracer).
+        shared=(StepTrace, k): slot k of one grid-wide tensor shared by the programs of a decode step."""
+        if shared is not None:
+            st, k = shared
+            from .kernels_layout import TRACE_WORDS_PER_CORE
+
+            self.trace_tensor, self.trace_cores = st.tensor, st.cores
+            self.trace_slot = k * TRACE_WORDS_PER_CORE
+            self.io_tensors.append(st.tensor)
+            return
         cores = [c for r in self.roles for c in r.cores]
         # shard k sits on the k-th core of the CoreRangeSet (ranges in order, each row-major), not in role order
         self.trace_cores = list(ttnn.corerange_to_cores(crs(cores), None, True))
@@ -213,7 +223,7 @@ class FusedProgram:
         )
         self.io_tensors.append(self.trace_tensor)
 
-    def footprint(self, chip=None) -> dict:
+    def footprint(self, chip=None) -> dict:  # noqa: D401
         """What the dispatcher writes for one launch (per chip): kernels (3 per variant), core ranges over all
         kernels, per-core runtime-arg words (all cores, RISCs), common words, CBs, semaphores, cores."""
         chip = chip if chip is not None else self.chips[0]
@@ -238,7 +248,8 @@ class FusedProgram:
         cores = crs(variant.cores)
         named = dict(role.named)
         named.update(variant.named)
-        named["trace_addr"] = self.trace_tensor.buffer_address() if self.trace_tensor is not None else 0
+        named["trace_addr"] = (self.trace_tensor.buffer_address() + 4 * self.trace_slot
+                               if self.trace_tensor is not None else 0)
         named_list = [(k, int(v)) for k, v in named.items()]
         defines = [(d, "1") if isinstance(d, str) else d for d in role.defines + variant.defines]
         extra = extra or {}
@@ -359,9 +370,27 @@ class FusedProgram:
             for k, c in enumerate(self.trace_cores):
                 rows = {}
                 for r, name in enumerate(("ncrisc", "brisc", "trisc0", "trisc1", "trisc2")):
-                    w = a[k, r * TRACE_WORDS_PER_RISC : (r + 1) * TRACE_WORDS_PER_RISC].tolist()
+                    o = self.trace_slot + r * TRACE_WORDS_PER_RISC
+                    w = a[k, o : o + TRACE_WORDS_PER_RISC].tolist()
                     ev = [(w[2 * i], w[2 * i + 1]) for i in range(len(w) // 2) if w[2 * i] != 0]
                     rows[name] = ev
                 chip[(c.x, c.y)] = rows
             out[ci] = chip
         return out
+
+
+class StepTrace:
+    """One grid-wide L1 trace tensor with a slot per program of a decode step (profiling: ~1.25 KB per program per
+    core). Program k's Tracer writes slot k; DecodeStep.timeline() reads every slot after a replay."""
+
+    def __init__(self, mesh, nprog):
+        from .kernels_layout import TRACE_WORDS_PER_CORE
+        from .resident import grid_cores
+
+        self.cores = grid_cores(mesh)
+        self.nprog = nprog
+        w = nprog * TRACE_WORDS_PER_CORE
+        shard = ttnn.ShardSpec(crs(self.cores), [1, w], ttnn.ShardOrientation.ROW_MAJOR)
+        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
+        self.tensor = ttnn.allocate_tensor_on_device(ttnn.Shape([len(self.cores), w]), ttnn.uint32,
+                                                     ttnn.ROW_MAJOR_LAYOUT, mesh, mc)

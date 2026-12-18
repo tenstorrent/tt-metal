@@ -12,6 +12,8 @@ program's roles. Landings (resident.py) and the MoE / GDP resident tensors are a
 """
 from __future__ import annotations
 
+import os
+
 import ttnn
 
 from . import ckpt
@@ -208,6 +210,17 @@ class DecodeStep:
                 sa, sb = getattr(a, "streamers", None), getattr(b, "streamers", None)
                 if sa is not None and sb is not None and sa.ring_tensor is not None and sb.ring_tensor is not None:
                     sa.prefetch_into(sb, self.prefetch)
+        self.step_trace = None
+        if os.environ.get("NEMO_STEP_TRACE"):  # profiling: every program's Tracer marks into one shared tensor
+            from .fused.program import StepTrace
+
+            fps = []
+            for q in progs:
+                fps += [q.p1, q.p3] if isinstance(q, MqaMixer) else [getattr(q, "prog", q)]
+            self.step_trace = StepTrace(mesh, len(fps))
+            for k, fp in enumerate(fps):
+                fp.enable_trace(shared=(self.step_trace, k))
+            self._traced = fps
         self._check_l1(progs)
         self.steps = []
         for q in progs:
@@ -218,29 +231,17 @@ class DecodeStep:
                 d = fp.descriptor()
                 self.steps.append(lambda fp=fp, d=d: fp.run(descriptor=d))
 
-    def profile(self, reps=20):
-        """Per-program device time: each step function captured in its own trace and replayed `reps` times back to
-        back (includes its dispatch; state and caches are clobbered: run last). Returns [(name, us)]."""
-        import time
-
-        out = []
-        for q, f in zip(self.programs, self.steps):
-            name = getattr(getattr(q, "prog", q), "name", type(q).__name__)
-            if isinstance(q, MqaMixer):
-                name = "mqa_interim"
-            f()
-            ttnn.synchronize_device(self.mesh)
-            tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
-            f()
-            ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
-            ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=True)
-            t0 = time.time()
-            for _ in range(reps):
-                ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=False)
-            ttnn.synchronize_device(self.mesh)
-            out.append((name, (time.time() - t0) / reps * 1e6))
-            ttnn.release_trace(self.mesh, tid)
-        return out
+    def timeline(self, chip=0):
+        """After a step ran with NEMO_STEP_TRACE=1: per program (name, first mark, last mark) in us from the step's
+        first mark, on one chip (wall clock at 1.35 GHz)."""
+        rows = []
+        for fp in self._traced:
+            tr = fp.read_trace()[chip]
+            ts = [t for core in tr.values() for ev in core.values() for _, t in ev if t]
+            rows.append((fp.name, min(ts) if ts else None, max(ts) if ts else None))
+        t0 = min(r[1] for r in rows if r[1] is not None)
+        wrap = lambda t: ((t - t0) & 0xFFFFFFFF) / 1350.0  # noqa: E731
+        return [(n, wrap(a) if a is not None else None, wrap(b) if b is not None else None) for n, a, b in rows]
 
     def _check_l1(self, progs):
         """L1 contract (doc/DESIGN.md): every decode resident (hub state, landings, shared staging, prefetch rings,
@@ -290,7 +291,7 @@ class DecodeStep:
                   f"below the top)", flush=True)
         print(f"[decode] L1 residents: lowest {low} (top {top}): {self.l1_reserved / 1024:.1f} KB of "
               f"{L1_RESERVE // 1024} KB", flush=True)
-        assert low >= top - L1_RESERVE, (
+        assert low >= top - L1_RESERVE or self.step_trace is not None, (
             f"decode L1 residents take {self.l1_reserved} B below the L1 top, over the {L1_RESERVE} B contract")
 
     def _mqa_io(self, pos, page_table):
