@@ -12,24 +12,36 @@ struct Grid {
     unsigned worker;
     unsigned coord_offset;
     unsigned sem_base;
+    unsigned release_id = sem_base + 1;
+    unsigned epoch_base = 0;
+    bool last = true;
     inline uint64_t remote(unsigned peer, uint32_t address) const {
         const unsigned xy = get_arg_val<uint32_t>(coord_offset + peer);
         return get_noc_addr(xy & 255, xy >> 8, address);
     }
     inline void await(unsigned epoch) const {
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_base + 1)), epoch);
+        noc_semaphore_wait_min(
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(release_id)), epoch_base + epoch);
     }
     // Writer-only arrival. Reader and writer may both observe the monotonic release.
     inline void barrier(unsigned epoch) const {
         unsigned count = get_semaphore(sem_base);
         noc_semaphore_inc(remote(workers - 1, count), 1);
         if (worker == workers - 1) {
-            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(count), workers * epoch);
+            noc_semaphore_wait_min(
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(count), workers * (epoch_base + epoch));
+            // Reset before fan-out: a worker leaving the last barrier may immediately reuse count.
+            if (last && epoch == 5) {
+                noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(count), 0);
+            }
             for (unsigned i = 0; i < workers; ++i) {
-                noc_semaphore_inc(remote(i, get_semaphore(sem_base + 1)), 1);
+                noc_semaphore_inc(remote(i, get_semaphore(release_id)), 1);
             }
         }
         await(epoch);
+        if (last && epoch == 5) {
+            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(release_id)), 0);
+        }
     }
 };
 
