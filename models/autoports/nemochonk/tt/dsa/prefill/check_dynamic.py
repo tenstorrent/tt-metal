@@ -26,6 +26,7 @@ def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing, compr
     exchange = Exchange(mesh).reserve(capacity)
     decode = Mixer(mesh, ckpt, layer, Attention, readers=3)
     pair = ProjectionPair(decode)
+
     pair.stage.sharing = sharing
     residual = allocate(mesh, capacity * 3, 3072)
     out = allocate(mesh, capacity * 3, 3072)
@@ -144,7 +145,9 @@ def main():
     p.add_argument("--capacity", type=int, default=128)
     p.add_argument("--table-width", type=int, default=1024)
     p.add_argument("--prefix", type=int, default=0)
-    p.add_argument("--share", type=int, nargs=2, metavar=("QUERIES", "SHARDS"))
+    flags = p.add_mutually_exclusive_group()
+    flags.add_argument("--share", type=int, nargs=2, metavar=("QUERIES", "SHARDS"))
+    flags.add_argument("--local", action="store_true")
     p.add_argument("--compressed", action="store_true")
     a = p.parse_args()
     torch.set_num_threads(4)
@@ -155,7 +158,17 @@ def main():
     try:
         for idx in a.layers:
             gold = torch.load(a.goldens / f"layer_{idx:02d}.pt", weights_only=True, mmap=True)
-            check(mesh, ckpt, gold, idx, a.capacity, a.table_width, a.prefix, a.share, a.compressed)
+            check(
+                mesh,
+                ckpt,
+                gold,
+                idx,
+                a.capacity,
+                a.table_width,
+                a.prefix,
+                None if a.local else (a.share or "auto"),
+                a.compressed,
+            )
     finally:
         ttnn.close_mesh_device(mesh)
 

@@ -147,6 +147,7 @@ class Model:
             for op in ops:
                 op()
 
+        step.programs = tuple(ops)
         if not include_head:
             return step, project, logits
         return step, logits
@@ -179,6 +180,7 @@ class Model:
             for op in ops:
                 op()
 
+        step.programs = tuple(ops)
         return step, logits
 
     def warmup_prefill(self, cache):

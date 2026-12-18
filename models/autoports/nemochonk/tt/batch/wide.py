@@ -140,10 +140,12 @@ class Boundary:
                 *self.rows[:batch],
                 *peers,
                 *mixer,
+                *([wide.substep if r == 0 else 0] if wide.substep else []),
             ]
             cm[core.x][core.y] = wide.scalars
         reader = ttnn.KernelDescriptor(
             kernel_source=str(HERE / "wide_reader.cpp"),
+            defines=[("NEMO_SUBSTEP", "1")] if wide.substep else [],
             core_ranges=active,
             compile_time_args=[
                 batch,

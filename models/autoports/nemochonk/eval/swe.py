@@ -29,7 +29,8 @@ VERIFIER_VERSION = "4.1.0"
 IMAGE_TAG = f"nemochonk-swebench-{VERIFIER_VERSION}"
 STEPS = 250
 GENERATION_CAP = 16384
-API_TIMEOUT = 300
+API_TIMEOUT = 1800
+API_ATTEMPTS = 2
 VERIFY_TIMEOUT = 1800
 FETCH = re.compile(
     r"\bgit\s+(?:\S+\s+)*(?:fetch|pull|clone)\b|https?://(?:[^/\s]+\.)?github(?:usercontent)?\.com\b", re.I
@@ -173,6 +174,7 @@ def prepare(args):
         "verify_command": verify_cmd,
         "tasks_metadata": {row["instance_id"]: row["repo"] for row in chosen},
         "agent_config": config,
+        "model_attempts": API_ATTEMPTS,
     }
     dump(output / "manifest.json", manifest)
     return manifest
@@ -289,6 +291,7 @@ def main():
         run_env.setdefault("OPENAI_API_KEY", "EMPTY")
         api_base = manifest["agent_config"]["model"]["model_kwargs"]["api_base"]
         if args.phase == "agent":
+            run_env["MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT"] = str(manifest.get("model_attempts", API_ATTEMPTS))
             before = collect_metrics(api_base, output / "metrics.before.txt")
         start = time.monotonic()
         status = subprocess.run(manifest[f"{args.phase}_command"], cwd=output, env=run_env, check=False)

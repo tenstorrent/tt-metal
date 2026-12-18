@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // One row per NCRISC. Only the leader communicates with projection and mixer peers.
 #include "api/dataflow/dataflow_api.h"
+#include "../kernels/substep.hpp"
 
 namespace {
 uint64_t remote(uint32_t xy, uint32_t addr) { return get_noc_addr(xy >> 16, xy & 65535, addr); }
@@ -34,6 +35,12 @@ void kernel_main() {
     const auto row = get_arg_val<uint32_t>(5);
     constexpr uint32_t rows = 6, projections = rows + batch;
     const auto leader = get_arg_val<uint32_t>(rows);
+#ifdef NEMO_SUBSTEP
+    Substep clock(get_arg_val<uint32_t>(projections + peers + mixer));
+#else
+    Substep clock;
+#endif
+    clock.mark(0);
     cb_reserve_back(3, 9);
     if constexpr (incoming) {
         noc_async_read(remote(leader, get_arg_val<uint32_t>(2) + row * 18432), get_write_ptr(3), 18432);
@@ -58,30 +65,36 @@ void kernel_main() {
     }
 
     cb_wait_front(10, 3);
+    clock.mark(1);
     signal(rows, 1, 1);
     if (row == 0) {
         wait_and_clear(1, batch);
         signal(projections, peers, 1);
         if constexpr (mixer > 0) {
             wait_and_clear(2, peers);
+            clock.mark(2);
             signal(projections + peers, mixer, 3);
             wait_and_clear(4, done);
+            clock.mark(3);
             signal(projections, peers, 1);
         }
     }
 
     noc_semaphore_wait(ready, 4);
+    clock.mark(4);
     noc_semaphore_set(ready, 0);
     constexpr uint32_t recv_pages = moe ? 16 : 12;
     cb_reserve_back(4, recv_pages);
     cb_push_back(4, recv_pages);
     if constexpr (moe) {
         cb_wait_front(15, 1);
+        clock.mark(5);
         signal(rows, 1, 1);
         if (row == 0) {
             wait_and_clear(1, batch);
             signal(projections, peers, 6);
             wait_and_clear(7, peers);
+            clock.mark(6);
             signal(rows + 1, batch - 1, 7);
         } else {
             wait_and_clear(7, 1);
@@ -97,4 +110,5 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_pop_front(12, 9);
     }
+    clock.mark(7);
 }

@@ -26,7 +26,7 @@ class DSA:
     excluded = ()
     in_width = 2304
     out_k = 32
-    sharing = None
+    sharing = "auto"
 
     def __init__(self, mesh, w):
         self.mesh = mesh
@@ -58,8 +58,23 @@ class DSA:
     def bind(self, projected, mixed, rows, metadata=None):
         assert self.cache is not None
         options = {}
-        if self.sharing is not None:
-            queries, shards = self.sharing
+        sharing = self.sharing
+        if sharing == "auto":
+            # At 128 rows, give each TP-local query two workers. Larger
+            # buckets already have enough independent queries per rank.
+            context = self.cache[1].shape[-1] * self.cache[-1]
+            sharing = None
+            if metadata is not None and context >= 32768 and rows >= 128:
+                if rows < 256:
+                    sharing = (4, 8) if context <= 65536 else (2, 4)
+                elif rows < 512:
+                    sharing = (2, 2)
+                elif rows < 1024:
+                    sharing = (4, 2)
+                else:
+                    sharing = (4, 1)
+        if sharing is not None:
+            queries, shards = sharing
             options = dict(fabric=True, queries=queries, shards=shards)
         return bind(
             self.mesh, projected, mixed, *self.cache, tokens=rows, params=self.params, metadata=metadata, **options

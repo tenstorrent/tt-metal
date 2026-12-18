@@ -22,7 +22,7 @@ def run(mesh):
             dram(mesh, s.flatten(1, 2).unbind(0), ttnn.float32),
         )
         expected[i] = (h, s)
-    store = StateStore(mesh, 32)
+    store = StateStore(mesh, cache, 32)
     copy = store.copy
     copy(0, 31, save=True)
     copy(1, 0, save=True)

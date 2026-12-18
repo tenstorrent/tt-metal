@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Measure B1 trace replay at a fixed logical position and with device token feedback."""
+"""Measure TP4 trace replay at a fixed logical position and with device token feedback."""
 
 import argparse
 import statistics
@@ -14,23 +14,11 @@ import ttnn
 from ..floors import BANDWIDTH, decode
 from ..reference.fp32 import Checkpoint, snapshot_path
 from ..serving.sampler.reference import VOCAB, pack
-from .dsa.check import extend, projections
+from .dense import flat, ring
+from .dsa.check import seed_cache
 from .model import Model
+from .moe.check_multi import unpack
 from .runtime import Runtime
-
-
-def seed_cache(model, cache, ckpt, folder, rt):
-    torch.manual_seed(9123)
-    for i, kind in enumerate(model.pattern):
-        if kind != "*":
-            continue
-        kv, ik, _ = cache[i]
-        gold = torch.load(folder / f"layer_{i:02d}.pt", weights_only=True, map_location="cpu", mmap=True)
-        _, data, _, keys, _ = projections(gold["attention_input"], lambda k: ckpt(f"layers.{i}.attention." + k))
-        for dst, src in [(kv, data), (ik, keys)]:
-            rt.put(dst, extend(src, dst.shape[0])[: dst.shape[0]].bfloat16())
-    rt.sync()
-    print("seeded KV with short reference projections and noisy continuation")
 
 
 def measure(rt, trace, trials, steps):
@@ -47,7 +35,8 @@ def measure(rt, trace, trials, steps):
 def run(mesh, args):
     size = max(args.contexts) + args.trials * args.steps + 16
     ckpt = Checkpoint(snapshot_path())
-    model = Model(mesh, ckpt, 1, size, cache_dir=args.cache)
+    batch = args.batch
+    model = Model(mesh, ckpt, batch, size, cache_dir=args.cache)
     for kind, layer in zip(model.pattern, model.layers):
         if kind == "M":
             layer.stage.compact = args.compact
@@ -59,26 +48,76 @@ def run(mesh, args):
         mem.largest_contiguous_bytes_free_per_bank,
     )
     pages = (size + 31) // 32
-    cache = model.allocate_kv_cache(pages + 1, 32)
+    cache = model.allocate_kv_cache(pages * batch + 1, 32)
+    compressed = cache[model.pattern.index("*")][0].shape[-1] == 272
+    if args.profile:
+        timeline = flat(mesh, 2)
+        for i, layer in enumerate(model.layers):
+            layer.wide.substep = timeline.buffer_address() + i * 32
     rt = Runtime(mesh)
     seed_cache(model, cache, ckpt, args.folder, rt)
     tokens = rt.zeros(1, 32, unsigned=True)
     pos = rt.zeros(1, 32)
     ids = rt.zeros(1, 32)
-    table = rt.zeros(1, (pages + 31) // 32 * 32)
-    host = torch.zeros(1, table.shape[-1], dtype=torch.int32)
-    host[0, :pages] = torch.arange(1, pages + 1, dtype=torch.int32)
+    table = rt.zeros(batch, (pages + 31) // 32 * 32)
+    host = torch.zeros(batch, table.shape[-1], dtype=torch.int32)
+    host[:, :pages] = torch.arange(1, batch * pages + 1, dtype=torch.int32).reshape(batch, pages)
     rt.put(table, host)
-    rt.set_policy(pack(SimpleNamespace(seed=[17], temperature=[0.8], top_p=[1.0], min_p=[0.005], top_k=[VOCAB])))
-    step, logits = model.bind_decode(cache, tokens, pos, table, ids, 1)
-    sample = rt.bind_sample(logits, tokens, pos, 1)
+    lanes = torch.zeros(1, 32, dtype=torch.int32)
+    lanes[0, :batch] = torch.arange(batch)
+    rt.put(ids, lanes)
+    rt.set_policy(
+        pack(
+            SimpleNamespace(
+                seed=list(range(17, 17 + batch)),
+                temperature=[0.8] * batch,
+                top_p=[1.0] * batch,
+                min_p=[0.005] * batch,
+                top_k=[VOCAB] * batch,
+            )
+        )
+    )
+    step, logits = model.bind_decode(cache, tokens, pos, table, ids, batch)
+    sample = rt.bind_sample(logits, tokens, pos, batch)
+    initial = torch.zeros(1, 32, dtype=torch.int32)
+    initial[0, :batch] = 1043 + torch.arange(batch) * 119
 
     def reset(p):
         loc = torch.full((1, 32), -1, dtype=torch.int32)
-        loc[0, 0] = p
+        loc[0, :batch] = p
         rt.put(pos, loc)
-        rt.put(tokens, torch.full((1, 32), 1043, dtype=torch.int32))
+        rt.put(tokens, initial)
+
+    def prepare(p):
+        # An absolute start of zero clears all recurrent state. Also overwrite
+        # KV[0] reproducibly so the route replay has identical inputs.
+        reset(0)
+        step()
+        reset(p)
         rt.sync()
+
+    def read(tensor):
+        return ttnn.to_torch(ttnn.get_device_tensors(tensor)[0])[0, :batch].clone()
+
+    def routes_for(p, feedback, expected):
+        if batch == 1:
+            return torch.arange(10).view(1, 1, 1, 10).expand(1, 28, 1, 10)
+        prepare(p)
+        selected = model.boundary.scratch("selection", 1)
+        # Re-run all programs with intervening readbacks only in this untimed
+        # pass. The same selection buffer is reused by the next MoE layer.
+        result = []
+        for _ in range(args.trials * args.steps):
+            rows = []
+            for which, op in zip("I" + model.pattern + "O", step.programs, strict=True):
+                op()
+                if which == "E":
+                    rows.append(unpack(selected, batch).view(torch.int32)[:, :10].clone())
+            result.append(torch.stack(rows))
+            if feedback:
+                sample()
+        assert torch.equal(read(tokens), expected)
+        return torch.stack(result)
 
     reset(0)
     step()
@@ -87,21 +126,75 @@ def run(mesh, args):
     traces = [rt.capture(step), rt.capture(lambda: (step(), sample()))]
     try:
         for context in args.contexts:
-            # Every B1 route has ten distinct expert IDs, so the floor is independent of which ten.
-            parts = decode(torch.arange(10).view(1, 1, 1, 10).expand(1, 28, 1, 10), context)
-            floor = sum(parts.values()) * 1000 / BANDWIDTH
             for name, trace in zip(("forward", "feedback"), traces):
-                reset(context)
+                prepare(context)
                 timing, series = measure(rt, trace, args.trials, args.steps)
-                end = ttnn.to_torch(ttnn.get_device_tensors(pos)[0])[0, 0].item()
-                print(
-                    f"{name} B1 {context} floor={floor:.4f}ms step={timing:.4f}ms utilization={floor/timing:.3%} end={end} samples={series}"
-                )
-                assert end == context + (0 if name == "forward" else args.trials * args.steps)
+                end = read(pos)
+                assert (end == context + (0 if name == "forward" else args.trials * args.steps)).all()
                 assert all(torch.isfinite(ttnn.to_torch(t)).all() for t in ttnn.get_device_tensors(logits))
+                label = f"{name}_b{batch}_c{context}"
+                print(label, "timed", series, flush=True)
+                if args.profile:
+                    samples = []
+                    for _ in range(args.profile):
+                        rt.replay(traces[0])
+                        rt.sync()
+                        samples.append(substeps(timeline, len(model.layers)))
+                    report_substeps(label, model.pattern, torch.stack(samples))
+                routes = routes_for(context, name == "feedback", read(tokens))
+                if batch > 1:
+                    torch.save(routes, label + "_routes.pt")
+                parts = decode(routes, context, cache_bytes=17 / 16 if compressed else 2)
+                floor = sum(parts.values()) * 1000 / BANDWIDTH
+                print(
+                    f"{name} B{batch} {context} floor={floor:.4f}ms step={timing:.4f}ms utilization={floor/timing:.3%} end={end.tolist()} samples={series}"
+                )
+                print("floor_us", {k: round(v * 1e6 / BANDWIDTH, 3) for k, v in parts.items()}, flush=True)
+        if args.profile:
+            for label, op in [("embed", step.programs[0]), ("head", step.programs[-1])]:
+                traced = rt.capture(op)
+                try:
+                    print(label, "ms", measure(rt, traced, args.trials, 32))
+                finally:
+                    rt.release(traced)
     finally:
         for t in traces:
             rt.release(t)
+
+
+def substeps(timeline, layers):
+    # Subtract before converting to float, so 32-bit clock rollover works.
+    times = []
+    for t in ttnn.get_device_tensors(timeline):
+        raw = ring.tile_rows_to_flat(ttnn.to_torch(t), 2048).view(torch.int32)[: layers * 8].reshape(layers, 8)
+        jumps = raw[1:, 0] - raw[:-1, 0]
+        assert (jumps > 0).all()
+        delta = raw - raw[:, :1]
+        elapsed = torch.cat([jumps, delta[-1:, 7]])
+        times.append(torch.column_stack([elapsed, delta[:, 1:]]).float() / 1350)
+    return torch.stack(times)
+
+
+def report_substeps(label, pattern, samples):
+    """Median start-to-start intervals. Final layer ends on its reader's last event."""
+    torch.save(samples, label + "_events.pt")
+    times = samples.mean(1).median(0).values
+    for key in "M*-E":
+        rows = times[[i for i, k in enumerate(pattern) if k == key]]
+        events = [0, 1, 4, 7]
+        if key in "M*":
+            events = [0, 1, 2, 3, 4, 7]
+        elif key == "E":
+            events = [0, 1, 4, 5, 6, 7]
+        print(
+            label,
+            key,
+            len(rows),
+            "mean program and cumulative event times us",
+            [round(float(t), 2) for t in rows.mean(0)[events]],
+            "total_ms",
+            float(rows[:, 0].sum() / 1000),
+        )
 
 
 def main():
@@ -110,7 +203,9 @@ def main():
     p.add_argument("--cache", type=Path)
     p.add_argument("--trials", type=int, default=5)
     p.add_argument("--steps", type=int, default=8)
-    p.add_argument("--compact", action="store_true")
+    p.add_argument("--batch", type=int, choices=[1, 2, 4, 8, 16], default=1)
+    p.add_argument("--profile", type=int, default=0, help="Number of untimed boundary timing samples")
+    p.add_argument("--compact", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--contexts", type=int, nargs="+", default=[4096, 32768])
     a = p.parse_args()
     torch.set_num_threads(6)

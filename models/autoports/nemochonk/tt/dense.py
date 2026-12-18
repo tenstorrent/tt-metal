@@ -56,6 +56,7 @@ class Wide:
     """Mix, normalize and consume a four-way fabric reduction on the flat-buffer core."""
 
     def __init__(self, mesh, w, branch):
+        self.substep = None
         base = branch + "_connection."
         read = w(base + "reader.read_logit").sigmoid()
         retain = 1 - 0.1 * (-w(base + "writer.discount.retention_logit")).sigmoid()
@@ -91,6 +92,10 @@ class Wide:
             cbs.extend(
                 [cb(14, 6144, tensor=routed), cb(15, 2048, tensor=latent), cb(16, 2048, tensor=gamma), cb(17, 2048)]
             )
+        if mixer:
+            variant = [("MIXER", str(len(mixer))), ("MIXER_DONE", str(done))]
+        if self.substep:
+            variant.append(("NEMO_SUBSTEP", "1"))
         reader = ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / "wide_reader.cpp"),
             core_ranges=b.cores,
@@ -103,9 +108,10 @@ class Wide:
                     ttnn.get_global_semaphore_address(sem),
                     *peers,
                     *mixer,
+                    *([self.substep] if self.substep else []),
                 ],
             ),
-            defines=[("MIXER", str(len(mixer))), ("MIXER_DONE", str(done))] if mixer else variant,
+            defines=variant,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
         compute = ttnn.KernelDescriptor(
@@ -113,7 +119,7 @@ class Wide:
             core_ranges=b.cores,
             compile_time_args=[],
             runtime_args=args(b.core, self.scalars),
-            defines=variant,
+            defines=[("MOE", "1")] if moe else [],
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
             ),

@@ -1,4 +1,4 @@
-Current item: GPQA-10 and measured stage bounds | Started 2026-12-18T03:08:13Z | Next: API suite and MoE pipeline | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
+Current item: MoE gate traffic and projection overlap during GPQA-10 | Started 2026-12-18T03:13:51Z | Next: profile full step, API suite | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -158,3 +158,12 @@ B1 FUNCTIONAL. vLLM plugin d398268 enables asynchronous scheduling on min_p with
 ## GPQA-10 and stage bounds
 
 Estimated 0.55 h for GPQA-10. Run eight simultaneous requests without prefix caching. Allow 65,536 generated tokens plus prompt under a 73,728 maximum with a shared 530,432-token arena. Record any eviction. Use the published sampling settings with Max reasoning. Neither GPQA Diamond nor SWE-bench Verified scores were found in the pinned model card, release or upstream docs. See [sources and recipe differences](eval/notes.md). These short runs test the serving path, especially long generations and potential corruption. Estimate 0.4 h to extend per-stage measurements to B16 with actual device routes while it runs.
+
+4dfed3107f GPQA-10 job launched 03:10:43 UTC, plugin d398268. Maximum effort probe passed, 0/207 host. Service reported 273.6–274.3 generated tokens/s for two early 10 s windows with eight active. Revised SWE call timeout to 1800 s, at most two attempts. The 300 s timeout was shorter than one allowed 16K response at measured B4. No change to token, step, shell or verification limits. No long evaluation started.
+
+Batched accounting implementation in 0.085 h including warmup monitoring. Index keys are always BF16 even when the DSA KV cache is BFP8. Profile via timestamps on the boundary NCRISC within each fused sublayer. Start-to-next-start includes program transition. Last stop omits the final tail of compute. Retain untouched timing runs as the end-to-end result. Measure expert union using an untimed replay from the same recurrent reset and KV prefix, reading selections before the shared buffer is overwritten. Check final tokens.
+
+## B1 MoE pipeline
+
+ee088cfbc7 layer 5 position 17. Profiled 159.557 µs with alternating fabric slots, 0.0036 h job. On rank 0, shared weights ready after 46.83 µs, gate weights after 44.06. Normalized shortcut 26.39, all gate and latent products 55.00, selected IDs 71.08. W1 results begin at 77.07, last rank-0 worker-0 result at 112.51. All ten ready at 121.71. W2 compute ends 133.89, reduced latent normalized 141.28, final projection 144.56. Other ranks select IDs at 69.69–71.61.
+Plan 0.2 h. Prioritize gate weight fetches over the 17.301 MB of shared and expansion weights. The gate and latent inputs alone have a 15.36 µs DRAM floor. A decision 25 µs earlier could eliminate most of the DRAM gap between shared and expert reads. Let W2 start after the first two activations, expecting to save another 8–10 µs. Sweep independently, keep the simple variant if results are close. Combined upper bound about 1 ms/token.
