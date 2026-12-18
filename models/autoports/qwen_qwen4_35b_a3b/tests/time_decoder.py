@@ -50,9 +50,12 @@ def main():
         # capacity for every step this script runs (warm-up, capture, timed, PROG): the device advances positions each
         # step and a position past the allocated pages / rope table reads garbage
         mbu = (CTX + N + 64 + BLOCK - 1) // BLOCK
-        state = Qwen4State(md, L.cfg, num_blocks=mbu * B, max_blocks_per_user=mbu)
+        # ALIAS=1: every user's page table names the same blocks (timing only: the reads are the same bytes per user as
+        # unaliased; for B x CTX whose KV does not fit the DRAM pool, e.g. B=32 at 32K)
+        nu = 1 if os.environ.get("ALIAS", "0") == "1" else B
+        state = Qwen4State(md, L.cfg, num_blocks=mbu * nu, max_blocks_per_user=mbu)
         for u in range(32):
-            state.page_table[u, :] = [(u % B) * mbu + j for j in range(mbu)]
+            state.page_table[u, :] = [(u % nu) * mbu + j for j in range(mbu)]
         t0 = time.time()
         routes = os.environ.get("ROUTES", "")  # "text": MoE routes forced to fp32 routes of B random acc_text positions
         dec = Qwen4Decoder(md, L, state, B=B, forced=bool(routes))
