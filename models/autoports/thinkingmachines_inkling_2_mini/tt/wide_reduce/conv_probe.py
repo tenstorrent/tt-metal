@@ -1,0 +1,118 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Check fused TP addition, page transitions, history preservation and residual output."""
+
+import torch
+
+import ttnn
+
+from ..decoder.weights import put
+from ..platform_probe import traced_us
+from . import WideReduce
+
+
+def check(mesh, reduction, start, valid, add):
+    rows = (valid + 31) // 32 * 32
+    rng = torch.Generator().manual_seed(5876 + start)
+
+    def rand(*sizes):
+        return torch.randn(*sizes, generator=rng)
+
+    values = rand(4, rows, 2304)
+    base = rand(rows, 2304)
+    taps = rand(4, 2304)
+    table_size = 16 * ((start + valid + 2047) // 2048)
+    table = torch.full((1, table_size), -1, dtype=torch.int32)
+    first = max(start - 3, 0) // 128
+    end = (start + valid + 127) // 128
+    table[0, first:end] = torch.randperm(end - first, generator=rng).int()
+    history = rand((end - first) * 3, 2304)
+    before = history.clone()
+
+    def slot(p):
+        return int(table[0, p // 128]) * 3 + p % 128 % 3
+
+    raw = (values[0] + values[1]) + (values[2] + values[3])
+    prefix = torch.zeros(3, 2304)
+    for d in range(1, min(start, 3) + 1):
+        prefix[-d] = history[slot(start - d)]
+    seq = torch.cat((prefix, raw))
+    expected = raw * taps[0]
+    for lag in range(1, 4):
+        # Emulate one FP32 fused multiply-add by widening before the multiply.
+        expected = (expected.double() + taps[lag].double() * seq[3 - lag : 3 - lag + rows].double()).float()
+    expected = (expected + raw) * 0.44721359549995794
+    if add:
+        expected += base
+    expected[valid:] = 0
+    for i in range(valid):
+        history[slot(start + i)] = raw[i]
+
+    x = put(mesh, list(values), tile=True)
+    out = put(mesh, torch.full_like(base, float("nan")))
+    cache = put(mesh, before)
+    coefficients = taps.view(4, 72, 32).transpose(0, 1).reshape(72, 128)
+    aux = dict(
+        base=put(mesh, base),
+        history=cache,
+        taps=put(mesh, coefficients),
+        pages=put(mesh, table),
+        start=start,
+        valid_rows=valid,
+        add_base=add,
+    )
+
+    def verify():
+        for r, (y, ring) in enumerate(zip(ttnn.get_device_tensors(out), ttnn.get_device_tensors(cache))):
+            actual = ttnn.to_torch(y)
+            torch.testing.assert_close(ttnn.to_torch(ring), history, rtol=0, atol=0)
+            assert torch.count_nonzero(actual[valid:]) == 0
+            print(
+                "rank",
+                r,
+                "max abs",
+                float((actual - expected).abs().max()),
+                "different",
+                int((actual != expected).sum()),
+            )
+            torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
+
+    print("conv", start, valid, rows, add, flush=True)
+    reduction.run(x, out, **aux)
+    verify()
+    # Timing replays at exact page boundaries do not clobber prefix slots.
+    if start % 128 == 0:
+        program = reduction.program(x, out, **aux)
+        tensors = [x, aux["base"], cache, aux["taps"], aux["pages"], out]
+        print("us", traced_us(mesh, lambda: ttnn.generic_op(tensors, program), repeats=16))
+        verify()
+
+
+def main():
+    torch.set_num_threads(4)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
+    )
+    try:
+        reduction = WideReduce(mesh)
+        for args in (
+            (0, 128, False),
+            (1, 1, True),
+            (2, 31, False),
+            (125, 7, True),
+            (2047, 579, True),
+            (2048, 128, True),
+            (32767, 2048, False),
+            (32768, 512, True),
+            (32768, 1024, True),
+            (32768, 2048, True),
+        ):
+            check(mesh, reduction, *args)
+    finally:
+        ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+if __name__ == "__main__":
+    main()

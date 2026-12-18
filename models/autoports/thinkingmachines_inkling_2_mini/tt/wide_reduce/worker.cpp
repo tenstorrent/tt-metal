@@ -16,6 +16,9 @@
 #include "api/tensor/noc_traits.h"
 #endif
 #include "api/dataflow/dataflow_buffer.h"
+#ifdef INK_WIDE_CONV
+#include "conv.hpp"
+#endif
 
 #ifdef COMPILE_FOR_TRISC
 using namespace ckernel;
@@ -38,6 +41,11 @@ inline void pair_sum(uint32_t n, uint32_t reverse) {
         pack_tile(0, Dest);
         tile_regs_release();
         out.push_back(1);
+#ifdef INK_WIDE_CONV
+        if constexpr (Dest == 17) {
+            ink::wide::convolve(i);
+        }
+#endif
     }
     local.pop_front(n);
     other.pop_front(n);
@@ -61,7 +69,7 @@ void kernel_main() {
     const auto tensor = TensorAccessor(args, get_arg_val<uint32_t>(0));
     const uint32_t worker = get_arg_val<uint32_t>(1);
     const uint32_t blocks = get_arg_val<uint32_t>(2);
-    const Noc noc;
+    [[maybe_unused]] const Noc noc;
 #ifdef COMPILE_FOR_NCRISC
     const uint32_t slot = get_arg_val<uint32_t>(3);
     const uint32_t px = get_arg_val<uint32_t>(4), py = get_arg_val<uint32_t>(5);
@@ -92,6 +100,8 @@ void kernel_main() {
     receive(7);
     pair.push_back(blocks);
     noc.async_atomic_barrier();
+#elif defined(INK_WIDE_CONV)
+    ink::wide::write_rows(tensor, worker, blocks);
 #else
     DataflowBuffer result(17);
     for (uint32_t i = 0; i < blocks; ++i) {

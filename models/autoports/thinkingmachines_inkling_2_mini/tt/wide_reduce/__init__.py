@@ -45,10 +45,13 @@ class WideReduce:
             [(core, [blocks, *args])],
         )
 
-    def _workers(self, rank, x, out, blocks):
+    def _workers(self, rank, x, out, blocks, aux, conv):
         compute = fp32_compute_config(
             unpack_to_dest_fp32=(0, 1, 2, 16), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False
         )
+        flags = [("INK_WIDE_CONV", "1")] if aux else []
+        compute.enable_trisc2_rvv = bool(aux)
+        addresses = [t.buffer_address() for t in aux]
         args = []
         for i, coord in enumerate(self.coords):
             link, slot = divmod(i, PER_LINK)
@@ -59,29 +62,68 @@ class WideReduce:
             kernel(
                 "../wide_reduce/worker.cpp",
                 WORKER_SET,
-                [out],
+                [out, *aux],
                 ttnn.WriterConfigDescriptor(),
-                [(c, [out.buffer_address(), i, blocks]) for i, c in enumerate(self.coords)],
+                [(c, [out.buffer_address(), i, blocks, *addresses, *conv]) for i, c in enumerate(self.coords)],
+                flags,
             ),
-            kernel("../wide_reduce/worker.cpp", WORKER_SET, [], compute, [(c, [rank, blocks]) for c in self.coords]),
+            kernel(
+                "../wide_reduce/worker.cpp",
+                WORKER_SET,
+                [],
+                compute,
+                [(c, [rank, blocks, *conv]) for c in self.coords],
+                flags,
+            ),
         ]
 
-    def program(self, x, out):
+    def program(
+        self, x, out, *, base=None, history=None, taps=None, pages=None, start=0, valid_rows=None, add_base=False
+    ):
         rows, width = x.shape
         if rows < 32 or rows > 2048 or rows % 32 or width != 2304 or tuple(out.shape) != tuple(x.shape):
             raise ValueError((x.shape, out.shape))
-        if any(t.dtype != ttnn.float32 or t.layout != ttnn.TILE_LAYOUT for t in (x, out)):
-            raise ValueError("Expected FP32 tile tensors")
+        if x.dtype != ttnn.float32 or x.layout != ttnn.TILE_LAYOUT or out.dtype != ttnn.float32:
+            raise ValueError("Expected FP32 tiled input and FP32 output")
+        aux, conv = [], []
+        if history is None:
+            if any(t is not None for t in (base, taps, pages, valid_rows)) or add_base or start:
+                raise ValueError("Convolution requires a history ring")
+            if out.layout != ttnn.TILE_LAYOUT:
+                raise ValueError("Expected tiled sum")
+        else:
+            valid = rows if valid_rows is None else int(valid_rows)
+            if not 1 <= valid <= rows or start < 0:
+                raise ValueError((start, valid, rows))
+            if pages is None or pages.layout != ttnn.ROW_MAJOR_LAYOUT or pages.dtype != ttnn.int32:
+                raise ValueError("Expected the decoder's int32 page table")
+            if len(pages.shape) != 2 or pages.shape[1] % 8 or start + valid > 128 * pages.shape[1]:
+                raise ValueError((pages.shape, start, valid))
+            if base is None and not add_base:
+                base = out
+            if any(
+                t is None or t.layout != ttnn.ROW_MAJOR_LAYOUT or t.dtype != ttnn.float32
+                for t in (out, base, history, taps)
+            ):
+                raise ValueError("Expected row-major FP32 base, history, taps and output")
+            if tuple(base.shape) != tuple(x.shape) or tuple(taps.shape) != (72, 128):
+                raise ValueError((base.shape, taps.shape))
+            if len(history.shape) != 2 or history.shape[0] % 3 or history.shape[1] != 2304:
+                raise ValueError(history.shape)
+            aux = [base, history, taps, pages]
+            conv = [int(start), valid, int(add_base)]
         blocks = rows // 32
         # Transport cores address the same slots on the source and target workers.
         # Give them the same CB map, so every offset is identical.
         cbs = [fp32_cb(i, blocks, PARTICIPANTS) for i in (0, 1, 2, 16)]
         cbs += [fp32_cb(i, n, PARTICIPANTS) for i, n in ((3, 1), (5, 16), (6, 16), (17, 2), (18, 1))]
+        if aux:
+            cbs.extend(fp32_cb(i, n, PARTICIPANTS) for i, n in ((19, 2), (20, 1), (21, 4)))
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, PARTICIPANTS, 0) for i in (0, 1)]
         program = ttnn.MeshProgramDescriptor()
         f = self.fabric
         for rank, coord in enumerate(f.coords):
-            local = self._workers(rank, x, out, blocks)
+            local = self._workers(rank, x, out, blocks, aux, conv)
             paths = [(step, link) for step in (0, 1) for link in range(LINKS)]
             seed = ttnn.ProgramDescriptor(
                 kernels=local + [self._transport(step, link, blocks, []) for step, link in paths],
@@ -97,6 +139,19 @@ class WideReduce:
             )
         return program
 
-    def run(self, x, out):
-        ttnn.generic_op([x, out], self.program(x, out))
+    def run(self, x, out, *, base=None, history=None, taps=None, pages=None, start=0, valid_rows=None, add_base=False):
+        """Reduce to a tiled sum or, with history, a row-major convolved residual."""
+        program = self.program(
+            x,
+            out,
+            base=base,
+            history=history,
+            taps=taps,
+            pages=pages,
+            start=start,
+            valid_rows=valid_rows,
+            add_base=add_base,
+        )
+        aux = [] if history is None else [base if base is not None else out, history, taps, pages]
+        ttnn.generic_op([x, *aux, out], program)
         return out

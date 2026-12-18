@@ -8,3 +8,4 @@ Keep WideReduce alive through the last replay of its captured programs. Each exc
 |---|---:|---:|---|
 | 16:08 | 0.35 | 0.17 | 1a416048a3d was exact for all elements on all four devices on first launch, after timing and on four fresh-input trace replays. Latencies 117.01, 451.15, 902.13 and 1800.67 µs for 128, 512, 1024 and 2048 rows. |
 | 16:18 | 0.13 | active | Increase useful payload from 2048 to 4096, reuse eight headers and overlap the next worker read with transmission. |
+| 16:31 | 0.25 | active | Fuse post-reduction convolution and residual into WideReduce. Compare all chips with page crossings and partial tiles. |
