@@ -11,7 +11,8 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
 import ttnn  # noqa: E402
 
-K, N = 3072, 4640
+K, N = (int(v) for v in os.environ.get("BENCH_SHAPE", "3072,4640").split(","))  # wo: 384,3072
+FID = getattr(ttnn.MathFidelity, os.environ.get("BENCH_FID", "HiFi3"))
 
 
 def timeit(mesh, fn, n=5):
@@ -61,7 +62,7 @@ def reserved(mesh, Ts):
     torch.manual_seed(0)
     w = (torch.randn(K, N) * K ** -0.5).bfloat16()
     wt = ttnn.from_torch(w, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)
-    fid = ttnn.MathFidelity.HiFi3
+    fid = FID
     for T in Ts:
         x = torch.randn(T, K).bfloat16()
         ref = x.double() @ w.double()
@@ -69,9 +70,19 @@ def reserved(mesh, Ts):
                              mesh_mapper=rep)
         flops = 2 * T * K * N
         out, t = timeit(mesh, lambda: ttnn.linear(xt, wt, dtype=ttnn.bfloat16, compute_kernel_config=cfg(fid)))
+        y = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).double().view(T, N)
         ttnn.deallocate(out)
-        print(f"[proj] reserved T={T} auto {t:6.3f} ms", flush=True)
-        for pm, bw, obh, obw in RESERVED.get(T, []):
+        print(f"[proj] reserved T={T} auto {t:6.3f} ms relerr {((y - ref).norm() / ref.norm()).item():.3e}", flush=True)
+        if (K, N) == (3072, 4640):
+            cands = RESERVED.get(T, [])
+        else:  # generic: per_core_M from the grid rows (as is / even), output blocks of 2 / 4 rows or whole
+            m = T // 32
+            pm0 = -(-m // 10)
+            kt = K // 32
+            cands = []
+            for bw in [d for d in (4, 6, 8, 12) if kt % d == 0]:
+                cands += [(pm0, bw, None, None), (pm0 + pm0 % 2, bw, 2, None), (pm0 + (-pm0) % 4, bw, 4, None)]
+        for pm, bw, obh, obw in cands:
             try:
                 pc = pc2d(11, 10, T, N // 32, bw, obh=obh, obw=obw, pm=pm)
                 out, t = timeit(mesh, lambda: ttnn.linear(xt, wt, dtype=ttnn.bfloat16,
