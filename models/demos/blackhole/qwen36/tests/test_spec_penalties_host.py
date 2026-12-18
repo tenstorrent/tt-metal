@@ -23,6 +23,7 @@ import torch
 
 from models.demos.blackhole.qwen36.tt.spec_mask import MASK_NEG
 from models.demos.blackhole.qwen36.tt.spec_penalties import (
+    ALLOWED_FLOOR,
     MAX_ADDED_TOKENS,
     PenaltyRow,
     VerifyPenalties,
@@ -31,6 +32,7 @@ from models.demos.blackhole.qwen36.tt.spec_penalties import (
     reference_penalties,
     step_penalties,
 )
+from models.demos.blackhole.qwen36.tt.spec_sample import PAD_LOGIT
 from models.demos.blackhole.qwen36.tt.spec_step import VERIFY_STEP_ROWS, draft_anchor, pack_width
 
 V = 96
@@ -222,6 +224,49 @@ def test_no_penalty_lifts_a_masked_token_over_an_allowed_one(repetition):
     assert ids_out[0, 0, 0, :T].tolist() == [10] * T
     others = torch.cat([x[0, 0, :, :10], x[0, 0, :, 11:]], dim=-1).float()
     assert bool((others < x[0, 0, :, 10:11].float()).all()), "a masked token rose above the allowed one"
+
+
+class _FreedOps(TorchOps):
+    """TorchOps whose deallocate fills a float tensor with NaN, so a use after the free shows in the result."""
+
+    @staticmethod
+    def deallocate(t):
+        if isinstance(t, torch.Tensor) and t.is_floating_point():
+            t.fill_(float("nan"))
+
+
+@pytest.mark.parametrize("repetition", [1e-30, 1.1, 1e29, 1e30, 2e30, 1e38])
+def test_the_sampler_pad_stays_below_every_masked_and_allowed_token(repetition):
+    """A sampled masked row with few allowed tokens: the sampler pads each vocabulary shard with PAD_LOGIT, and a pad
+    column's candidate id is not one of the row's tokens. After the penalties every masked token is MASK_NEG and every
+    allowed one at least ALLOWED_FLOOR, so a pad column ranks below both for any repetition penalty vLLM accepts, and a
+    row without penalties keeps its bits. The body frees its intermediates early: none is read after its free."""
+    B, T = 2, 4
+    pen = VerifyPenalties(None, B, T, V, argmax=_lanes_argmax, ops=_FreedOps)
+    pen.rebuild({0: (torch.tensor([7, 11]), torch.tensor([10, 12])), 1: (torch.tensor([3]), torch.tensor([4]))})
+    sp = step_penalties(
+        _sampling(
+            temperature=[0.8, 0.8],
+            repetition_penalty=[repetition, 1.0],
+            presence_penalty=[0.5, 0.0],
+            frequency_penalty=[0.2, 0.0],
+        ),
+        [True, True],
+    )
+    pen.stage(sp, [0] * (B * T))
+    pen.bind(step=_step_buffer(torch.full((B, T), 12)), ids_out=torch.zeros(1, 1, 1, 32, dtype=torch.int64))
+    x = torch.full((1, 1, B * T, V), MASK_NEG, dtype=torch.bfloat16)
+    x[..., 10], x[..., 11], x[..., 12] = -2.0, 3.0, -11.0
+    raw = x.clone()
+    pen.apply_body(x)
+    pad = torch.tensor(PAD_LOGIT, dtype=torch.bfloat16).float()
+    allowed = torch.zeros(V, dtype=torch.bool)
+    allowed[[10, 11, 12]] = True
+    out = x[0, 0, :T].float()
+    assert not bool(out.isnan().any()), "an intermediate was read after its free"
+    assert bool((out[:, ~allowed] == MASK_NEG).all()), "a masked token keeps MASK_NEG"
+    assert bool((out[:, allowed] >= ALLOWED_FLOOR).all()) and MASK_NEG > pad
+    assert torch.equal(x[0, 0, T:], raw[0, 0, T:]), "a row without penalties keeps its bits"
 
 
 def test_a_bucket_scores_its_first_rows_only():
@@ -628,3 +673,28 @@ def _chained_deferred(eng, res, upper, sampling, prompts, outputs):
         prompt_tokens=_padded(prompts, B),
         output_tokens=_padded(outputs, B),
     )
+
+
+def test_a_penalised_verify_without_its_history_moves_no_slot(penalized, expect_error):
+    """A penalty row needs its prompt and output: without them decode_forward raises before the slot_remap moves the
+    per-slot state."""
+    from models.demos.blackhole.qwen36.tests.test_spec_chain_host import _mamba
+
+    eng, log, state, pen, ch = penalized
+    B, T = eng.B, eng.T
+    eng._rope_deltas = list(range(B))
+    before = (list(eng._rope_deltas), set(eng._active), set(eng._no_draft))
+    with expect_error(ValueError, "needs each row's prompt_tokens and output_tokens"):
+        eng.decode_forward(
+            torch.tensor([[1, 2, 3, 4]] * B),
+            torch.tensor([[100 + j for j in range(T)]] * B),
+            num_valid_drafts=torch.full((B,), T - 1, dtype=torch.int32),
+            accepted_counts=torch.ones(B, dtype=torch.int32),
+            page_table=torch.arange(1, B * eng.nb + 1, dtype=torch.int32).reshape(B, eng.nb),
+            spec_mode="argmax_ids",
+            mamba_state=_mamba(eng),
+            sampling=_sampling(presence_penalty=[0.5] * B, temperature=[0.0] * B),
+            defer=True,
+            slot_remap=list(reversed(range(B))),
+        )
+    assert (list(eng._rope_deltas), set(eng._active), set(eng._no_draft)) == before

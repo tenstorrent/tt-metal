@@ -241,3 +241,24 @@ def test_only_the_rows_that_asked_must_answer_a_candidate(expect_error):
     assert torch.allclose(lp[1].double(), want[1], atol=2e-5) and rank[1].tolist() == [1] * T
     with expect_error(RuntimeError, r"verify rows \[0, 1, 2, 3\]"):
         step(None).logprobs_result()
+
+
+def test_a_logprobs_count_per_row_is_checked_before_the_verify(expect_error):
+    """spec_num_logprobs is one count per row of the block; another shape raises before any device work."""
+    from models.demos.blackhole.qwen36.tt.qwen36_vllm import Qwen36MTPContractForCausalLM
+
+    model = object.__new__(Qwen36MTPContractForCausalLM)
+    model._SPEC_K = 3
+    B, T = 4, 4
+    for asked in (torch.tensor([5], dtype=torch.int32), torch.tensor([5, -2], dtype=torch.int32)):
+        with expect_error(ValueError, r"spec_num_logprobs must be \[4\]"):
+            model.decode_forward(
+                tokens=torch.zeros(B, T, dtype=torch.int32),
+                start_pos=torch.zeros(B, T, dtype=torch.int32),
+                page_table=torch.zeros(B, 1, dtype=torch.int32),
+                mamba_state=SimpleNamespace(),
+                spec_mode="argmax_ids",
+                num_valid_drafts=torch.zeros(B, dtype=torch.int32),
+                accepted_counts=torch.ones(B, dtype=torch.int32),
+                spec_num_logprobs=asked,
+            )

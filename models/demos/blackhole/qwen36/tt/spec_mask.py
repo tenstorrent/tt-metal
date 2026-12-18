@@ -50,21 +50,24 @@ def shard_words(vocab, shards):
 
 
 def normalise_rows(mask, vocab):
-    """``mask`` int32 ``[..., W]`` with exactly ``mask_words(vocab)`` words: a narrower mask is padded with zero words
-    (the ids past it no grammar names: disallowed), and the bits of ids at or past ``vocab`` are cleared. A wider mask
-    raises ValueError. A new tensor."""
+    """``mask`` int32 ``[..., W]`` with exactly ``mask_words(vocab)`` words. A row that is -1 in every word allows
+    every token and stays -1 in every word, so ``unconstrained`` still finds it. Any other row of a narrower mask is
+    padded with zero words (the ids past it no grammar names: disallowed) and has the bits of ids at or past ``vocab``
+    cleared. A wider mask raises ValueError. A new tensor."""
     mask = torch.as_tensor(mask).to(torch.int32)
     words = mask_words(vocab)
     width = int(mask.shape[-1])
     if width > words:
         raise ValueError(f"a mask of {width} words is wider than the {words} words of a {vocab}-token vocabulary")
+    free = unconstrained(mask).unsqueeze(-1) & (width > 0)
     if width < words:
-        mask = torch.cat([mask, torch.zeros((*mask.shape[:-1], words - width), dtype=torch.int32)], dim=-1)
+        pad = torch.where(free, -1, 0).to(torch.int32).expand(*mask.shape[:-1], words - width)
+        mask = torch.cat([mask, pad], dim=-1)
     else:
         mask = mask.clone()
     tail = int(vocab) % WORD_BITS
     if tail:
-        mask[..., -1] &= (1 << tail) - 1
+        mask[..., -1] = torch.where(free[..., 0], mask[..., -1], mask[..., -1] & ((1 << tail) - 1))
     return mask
 
 
