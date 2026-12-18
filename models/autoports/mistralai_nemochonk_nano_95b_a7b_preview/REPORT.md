@@ -1,4 +1,4 @@
-STATUS: current item: served path smoke (real adapter, interim decode vehicle) | started 2026-12-18T07:50Z | next: fused decode step (framework + stage agents), then traced decode served | decode DRAM util (b1, 32K): not measured yet
+STATUS: current item: prefix caching (GDP snapshots) + whole-model fused decode integration | started 2026-12-18T07:49Z | next: traced fused decode served + decode speed sweep | decode DRAM util (b1, 32K): not measured yet
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
