@@ -1,0 +1,88 @@
+"""HUB alone: read + RMSNorm -> activation to a sink core; tail write with partials written by the host.
+
+    python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_hub B H
+(any 1xN mesh; every chip runs the same program on the same data)
+"""
+import sys
+import traceback
+
+import torch
+import ttnn
+
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused import mesh as fmesh
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.hub import (
+    D, NCHIP, Hub, HubPlan, ResidualState, from_rtiles, to_rtiles)
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.program import (
+    KERNEL_DIR, FusedProgram, Role, Variant, tile_bytes)
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.streamer import Dest, noc_xy
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_streamer import (
+    l1_tensor, pcc, summarize_trace)
+
+
+def main():
+    B = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+    H = int(sys.argv[2]) if len(sys.argv) > 2 else 3
+    torch.manual_seed(0)
+    X = torch.randn(B, 3, D)
+    gamma = 1 + 0.3 * torch.randn(D)
+    rl, wl, ql = torch.randn(3), torch.randn(3), torch.randn(3)
+    mesh = fmesh.open_mesh()
+    try:
+        hub_cores = [ttnn.CoreCoord(4 + i % 3, i // 3) for i in range(H)]
+        sink = ttnn.CoreCoord(8, 8)
+        plan = HubPlan(mesh, B, hub_cores)
+        p = plan
+        state = ResidualState(plan)
+        state.write_x(X)
+        # partials: 4 chip slots, random, in the hub layout [h][c][rt][f]
+        Z = torch.randn(NCHIP, B, D) * 0.5
+        zl = [to_rtiles(Z[c], p.R, p.RT).reshape(p.RT, p.flat, 1024) for c in range(NCHIP)]
+        shards = []
+        for h in range(p.H):
+            for c in range(NCHIP):
+                shards.append(zl[c][:, h * p.F:(h + 1) * p.F].reshape(-1, 1024))
+        host = ttnn.from_torch(torch.cat(shards), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        ttnn.copy_host_to_device_tensor(host, state.z[0])
+        prog = FusedProgram(mesh, "hub_test")
+        hub = Hub(prog, state, gamma=gamma, read_logits=ql.tolist(), write_logits=wl.tolist(),
+                  retention_logits=rl.tolist(), parity=0, head_write=False, tail_write=True)
+        hub.zcount = [0] * p.H
+        tb = tile_bytes(ttnn.bfloat16, p.R)
+        sink_t = l1_tensor(mesh, sink, (p.RT * 96 * p.R, 32), ttnn.bfloat16)
+        prog.io_tensors.append(sink_t)
+        s_sink = prog.sem("sink", [sink] + hub_cores)
+        sx, sy = noc_xy(mesh, sink)
+        hub.act_dests.append(lambda chip, h, core: [
+            Dest(0, sx, sy, sx, sy, sink_t.buffer_address() + h * p.F * 2048, s_sink, 1, 0, 0, 0, 96 * tb)])
+        hub.role()
+        prog.add_role(Role("sink", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([sink])],
+                           per_core={"brisc": lambda chip, c: [0], "ncrisc": lambda chip, c: [1, s_sink, p.H]}))
+        prog.enable_trace()
+        prog.run()
+        ttnn.synchronize_device(mesh)
+        a = torch.einsum("s,tsd->td", torch.sigmoid(ql), X)
+        g = a * torch.rsqrt(a.pow(2).mean(-1, keepdim=True) + 1e-5) * gamma
+        out = ttnn.to_torch(ttnn.get_device_tensors(sink_t)[0]).float().reshape(-1)
+        gd = from_rtiles(out, p.R, p.RT, D, B)
+        print(f"RES B={B} H={H} norm pcc={pcc(gd, g):.6f} max|err|={float((gd - g).abs().max()):.4g} "
+              f"max|g|={float(g.abs().max()):.3g} gain={float((gd * g).sum() / (g * g).sum()):.5f}", flush=True)
+        for r in range(min(B, 2)):
+            print(f"RES row{r} dev {gd[r, :6].tolist()} ref {g[r, :6].tolist()}", flush=True)
+        u = Z.sum(0)
+        wr = 2.0 * torch.sigmoid(wl)
+        ret = 1.0 - 0.1 * torch.sigmoid(-rl)
+        Xw = X * ret.view(1, 3, 1) + u.unsqueeze(1) * wr.view(1, 3, 1)
+        Xd = state.read_x(0)
+        print(f"RES write pcc={pcc(Xd - X, Xw - X):.7f} max|err|={float((Xd - Xw).abs().max()):.4g}", flush=True)
+        print(f"RES write row0 dev {Xd[0, 0, :4].tolist()} ref {Xw[0, 0, :4].tolist()}", flush=True)
+        summarize_trace(prog, None)
+    except Exception:
+        traceback.print_exc()
+        print("RES ERROR", flush=True)
+    finally:
+        fmesh.close_mesh(mesh)
+
+
+if __name__ == "__main__":
+    main()
