@@ -307,7 +307,9 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0, dbg_topk=None):
     cb.add("cand", "bf16", 4, lm_crs)
     cb.add("scr", "bf16", 1, lm_crs)
     cb.add("mx", "bf16", 1, lm_crs)
-    lm_own = plan.NBUF * 64 * plan.W * 1088 + 16 * 4096 + 6 * 2048
+    cb.add("l2", "fp32", 4, lm_crs)  # logits copy for the SFPU row-max reduce
+    cb.add("rm", "fp32", 16, lm_crs)  # row maxima (column 0), one per logits tile
+    lm_own = plan.NBUF * 64 * plan.W * 1088 + 36 * 4096 + 6 * 2048
     # 4. leaders + hub
     cb.add("dpr", "fp32", 72, lead_hub)
     print(
@@ -385,6 +387,16 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0, dbg_topk=None):
         UnifiedCompileTimeCoreDescriptor("is_xc", crs([cc(plan.xc)]), 1, 0),
         UnifiedCompileTimeCoreDescriptor("is_bd", crs([cc(plan.bd)]), 1, 0),
     ]
+    ccfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("FID", "HiFi4")),
+        fp32_dest_acc_en=True,
+        math_approx_mode=False,
+    )
+    # the logits copy goes straight to DEST (exact fp32 row maxima)
+    ccfg.unpack_to_dest_mode = [
+        ttnn.UnpackToDestMode.UnpackToDestFp32 if i == cb.ids["l2"] else ttnn.UnpackToDestMode.Default
+        for i in range(64)
+    ]
     mpds = []
     for par in range(2):
         mpd = ttnn.MeshProgramDescriptor()
@@ -435,11 +447,7 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0, dbg_topk=None):
                 ncrisc_common_runtime_args=common,
                 brisc_common_runtime_args=common,
                 trisc_common_runtime_args=[f32_bits(1e-6)],
-                trisc_compute_config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("FID", "HiFi4")),
-                    fp32_dest_acc_en=True,
-                    math_approx_mode=False,
-                ),
+                trisc_compute_config=ccfg,
                 unified_compile_time_core_descriptors=roles,
                 per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
                     ncrisc_args=rt, brisc_args=rt, trisc_args=[(cc(c), tr[c]) for c in allc]

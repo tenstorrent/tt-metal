@@ -40,7 +40,7 @@ constexpr uint32_t cb_x = NCT("cb_x"), cb_cst = NCT("cb_cst"), cb_nw = NCT("cb_n
                    cb_dpr = NCT("cb_dpr");
 // LM CBs
 constexpr uint32_t cb_w = NCT("cb_w"), cb_lg = NCT("cb_lg"), cb_cand = NCT("cb_cand"), cb_scr = NCT("cb_scr"),
-                   cb_mx = NCT("cb_mx");
+                   cb_mx = NCT("cb_mx"), cb_l2 = NCT("cb_l2"), cb_rm = NCT("cb_rm");
 
 constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("sem_r"), SEM_H = NCT("sem_h"),
                    SEM_HS = NCT("sem_hs"), SEM_HS2 = NCT("sem_hs2"), SEM_MRG = NCT("sem_mrg"), SEM_XG = NCT("sem_xg"),
@@ -408,11 +408,12 @@ void kernel_main() {
         const uint64_t post = get_noc_addr(ca(A_BDX), ca(A_BDY), get_write_ptr(cb_bd) + pa(P_LI) * 128);
         for (uint32_t t = 0; t < ncol; t++) {
             cb_wait_front(cb_lg, 1);
+            cb_wait_front(cb_rm, 1);
             invalidate_l1_cache();
             const uint32_t n = (c0 + t) * NBANK + bank;  // local column tile
             const uint32_t tile = get_read_ptr(cb_lg);
             noc_async_writes_flushed();  // the previous post has left mx
-            const bool grew = lm::scan_tile(tile, cand, B, voff + n * 32, bnd, mx);
+            const bool grew = lm::scan_tile(tile, get_read_ptr(cb_rm), cand, B, voff + n * 32, bnd, mx);
             if (bon && grew) {
                 noc_async_write(mxa, post, B * 4);
             }
@@ -421,6 +422,7 @@ void kernel_main() {
                 noc_async_writes_flushed();
             }
             cb_pop_front(cb_lg, 1);
+            cb_pop_front(cb_rm, 1);
         }
         if (bon) {
             noc_async_write_barrier();
@@ -559,12 +561,35 @@ void kernel_main() {
             }
             tile_regs_commit();
             cb_reserve_back(cb_lg, w);
+            cb_reserve_back(cb_l2, w);
             tile_regs_wait();
             for (uint32_t q = 0; q < w; q++) {
                 pack_tile<true>(q, cb_lg, q);
+                pack_tile<true>(q, cb_l2, q);
             }
             tile_regs_release();
             cb_push_back(cb_lg, w);
+            cb_push_back(cb_l2, w);
+            // exact fp32 row maxima of each logits tile (column 0 of cb_rm) for the BRISC scan's row filter:
+            // the copy is unpacked straight to DEST (UnpackToDestFp32) and reduced on the SFPU
+            cb_wait_front(cb_l2, w);
+            cb_reserve_back(cb_rm, w);
+            cfg_un(cb_l2, cb_rm);
+            copy_init(cb_l2);
+            sfpu_reduce_init<PoolType::MAX, DataFormat::Float32>();
+            for (uint32_t q = 0; q < w; q++) {
+                tile_regs_acquire();
+                copy_tile(cb_l2, q, 0);
+                sfpu_reduce<PoolType::MAX, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile<true>(0, cb_rm, q);
+                tile_regs_release();
+            }
+            cb_pop_front(cb_l2, w);
+            cb_push_back(cb_rm, w);
+            cfg_mm(cb_hs, cb_w, cb_lg);
+            matmul_init(cb_hs, cb_w);
         }
     }
 #endif

@@ -233,8 +233,10 @@ FORCE_INLINE void merge2(uint32_t out, uint32_t a, uint32_t b) {
 // vocab entries on other cores are known to be >= bnd[r], so a value < bnd[r] can never be in the final top-32 and is
 // skipped (values == bnd[r] are kept, so ties resolve exactly as before). mx[r]: the best key this core has inserted
 // for row r (posted to the board). Returns true if any mx[r] grew.
+// rm: the tile's exact fp32 row maxima in column 0 (TRISC SFPU reduce): with a positive threshold, a row whose max
+// is <= the threshold (or negative: raw < 0) is skipped with one load.
 FORCE_INLINE bool scan_tile(
-    uint32_t tile, uint32_t cand, uint32_t B, uint32_t gid0, const volatile int32_t* bnd, int32_t* mx) {
+    uint32_t tile, uint32_t rm, uint32_t cand, uint32_t B, uint32_t gid0, const volatile int32_t* bnd, int32_t* mx) {
     bool grew = false;
     for (uint32_t r = 0; r < B; r++) {
         int32_t* k = reinterpret_cast<int32_t*>(cand + r * LIST_BYTES);
@@ -243,6 +245,9 @@ FORCE_INLINE bool scan_tile(
         const int32_t bd = bnd[r];
         const int32_t bm1 = bd == KEY_MIN ? KEY_MIN : bd - 1;  // enter iff key > max(root, bnd - 1)
         int32_t thr = k[0] > bm1 ? k[0] : bm1;
+        if (thr >= 0 && reinterpret_cast<const int32_t*>(rm)[(r >> 4) * 512 + (r & 15) * 16] <= thr) {
+            continue;
+        }
         int32_t best = mx[r];
         for (uint32_t h = 0; h < 2; h++) {
             const int32_t* v = row + h * 256;
