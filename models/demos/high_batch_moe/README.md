@@ -24,6 +24,31 @@ device address, and check EP32 overflow reporting. The packing test loads all 64
 matrices from host tensors and checks eager output. Expect substantial host memory use during
 packing. The BF16 staging tensor alone is about 9.4 GB.
 
+## Uniform routing performance
+
+With the same environment, run the [performance sweep](tests/perf.py) explicitly on an idle Galaxy.
+The full sweep compiles many kernel shapes. Allow time for the first run.
+
+```bash
+PYTEST_ADDOPTS=--timeout=6800 scripts/run_safe_pytest.sh --run-all models/demos/high_batch_moe/tests/perf.py -sv
+```
+
+For a shorter comparison, prefix the command with `MOE_TOKENS="76800 480000 1000000"`.
+Lengths are global token counts, in multiples of 32 from 5,120 to 1,000,000. The default covers
+15 lengths. Each token picks 12 distinct experts uniformly at random. All implementations and
+both precisions see the same input and routing at a given length. Repeated synthetic weight
+pools keep setup small. Expert placement can change which pool values an expert reads.
+
+Read the final table by row. It reports full-layer latency in milliseconds for every supported
+method, the fastest method and its throughput in millions of tokens per second. BFP4 uses LoFi
+and BFP8 uses HiFi2. A dash marks a length outside the method's allocation limits. The individual
+`PERF` lines include median sampled AICLK in MHz when sysfs exposes it.
+
+Each time is the median of three blocks of five asynchronous trace replays, with one mesh
+synchronization per block. Weight preparation, trace capture, two warm-up replays, routing
+capacity checks and a finite, nonzero output check on one row are outside the timed interval.
+Use `test_layer.py` for comparison with PyTorch.
+
 ## Data contract
 
 The mesh is **fully sequence sharded** at both boundaries. Each chip owns consecutive tokens
