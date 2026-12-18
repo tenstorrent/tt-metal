@@ -18,3 +18,5 @@ At f17b9e8d9b9 all comparisons passed. Elapsed 0.026 h. The B1/B16 full-distribu
 ## Asynchronous decode
 
 Estimate 0.13 h to exercise the v1 reload contract against TT inputs, fixed logits and independent sampler traces, starting 16:43:08 UTC. The pinned plugin uses sample_on_device_mode=decode_only, so prefill stays on host. Host sampling also handles penalties, grammar constraints, logprobs on TP4, logit bias, min-p and allowed-token filters. A top-p request with unbounded k has no independent routing switch in the plugin.
+
+34c9a0ef97e stopped at the first replay because creating later sampler programs had allocated five live program-cache buffers since the first capture. Elapsed 0.109 h. Estimate 0.06 h to warm all combinations before starting any sampler capture. The enclosing generator also needs both shape programs initialized before capture.

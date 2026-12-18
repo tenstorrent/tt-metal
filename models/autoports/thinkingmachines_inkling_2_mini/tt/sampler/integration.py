@@ -53,6 +53,9 @@ class AsyncDecode:
         self.seeds = {}
 
     def warmup(self, *, trace):
+        pending = []
+        # GenericOp allocates program-cache storage at the first launch of
+        # every distinct shape. Create all of it before starting any trace.
         for rows, plan in self.generator.decode_plans.items():
             sampler = self.samplers[rows]
             sampler.configure(
@@ -63,14 +66,16 @@ class AsyncDecode:
                 if key in self.traces:
                     continue
                 sampler.sample(plan.logits, plan.pos, plan.ids, mode=mode)
-                ttnn.synchronize_device(self.mesh)
-                if trace:
-                    handle = ttnn.begin_trace_capture(self.mesh, cq_id=0)
-                    try:
-                        sampler.sample(plan.logits, plan.pos, plan.ids, mode=mode)
-                    finally:
-                        ttnn.end_trace_capture(self.mesh, handle, cq_id=0)
-                    self.traces[key] = handle
+                pending.append((key, sampler, plan))
+        ttnn.synchronize_device(self.mesh)
+        if trace:
+            for key, sampler, plan in pending:
+                handle = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                try:
+                    sampler.sample(plan.logits, plan.pos, plan.ids, mode=key[1])
+                finally:
+                    ttnn.end_trace_capture(self.mesh, handle, cq_id=0)
+                self.traces[key] = handle
 
     def _remap(self, slot_remap):
         # Model history lives entirely in pages. The only slot-owned host
