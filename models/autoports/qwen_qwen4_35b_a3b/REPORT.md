@@ -408,3 +408,23 @@
   vLLM admits by actual use, so several users still fit; preemption when full), validate >65K prefill/decode, rerun.
   Determinism detail: slot reuse bit-exact (49/49 steps); batch-composition divergences at margins 0.07–0.23.
   Served device time so far: gpqa10+TTFT 11.9 min, API tests 16.3, HEAD validation 10.5, deepswe-short 62.5.
+- 21:35 **long-context accuracy on a long agentic text: in bounds** (root 6d62148f6ec, includes the chip-1 prefill
+  causality fix d7f8ddb0e24). Text: the served deepswe-short kombu trajectory (card settings), 50 messages, 38,245
+  tokens (1,609 prompt / 16,310 assistant / 20,326 tool output), re-encoded with the reference encoder
+  (`reference/long_agentic_text.py`; equals the served prompt_tokens on every call checked). fp32 reference: prefill
+  32768 in 4096 chunks + 300 teacher-forced decode steps (0.29 h CPU). Scored: model-written and prompt tokens; tool
+  output excluded (accuracy skill).
+  | at 32768, TT vs fp32 | KL mean | KL p95 | top-1 |
+  |---|---|---|---|
+  | decode, 300 steps (all assistant) | 0.0031 | 0.013 | 97.3 % |
+  | prefill samples, scored (n=175, 0–32K) | 0.0125 | 0.043 | 97.7 % |
+  | prefill samples, assistant (n=161) | 0.0090 | 0.030 | 97.5 % |
+  | prefill samples, tool output (not scored, n=144) | 0.436 | 2.45 | 82.6 % |
+  | short reference (assistant / forced:0) | 0.0082 / 0.0025 | — / 0.0076 | 97.2 / 98.6 % |
+  Long-position error matches short context (skill rule: within a point or two of short top-1, similar KL). Decode vs
+  the device's own prefill of the same positions: KL 0.0013, top-1 98.7 %. fp32 top-1 hits the actual next token on
+  82 % of assistant samples and 87 % of decode steps, but 35 % on tool output (where fp32 itself predicts
+  <|endoftext|> at 51/144 samples): the tech-report text's flat/EOS-heavy distributions are the same thing.
+  Hard case kept (32K tech-report text, out-of-template; rerun on the same root): decode KL 1.67, p95 8.4, top-1
+  71.3 % (was 1.78 / 67 % before d7f8ddb0e24); prefill last position KL 7e-5. bf16 HF vs fp32 ref differs as much
+  there (see 18:10), so it measures the text, not the port.
