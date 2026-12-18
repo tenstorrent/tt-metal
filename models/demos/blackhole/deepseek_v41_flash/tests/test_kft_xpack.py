@@ -3,7 +3,7 @@
 """kf_tail XPACK (DSV41_KF_TAIL_XPACK, writer side of kf_attn/P1B_LAYOUT.md), full 4x8 mesh: the fused-tail call_post on the packed mHC
 stream against the stock stream.
 
-Per T (KFT_T, default 4,6,8,12,16,24) the same residual x is uploaded stock ([T,1,4,D], rows 0..3 per token) and packed ([1,1,32P,D], tile
+Per T (KFT_XP_T, default 4,6,8,12,16,24) the same residual x is uploaded stock ([T,1,4,D], rows 0..3 per token) and packed ([1,1,32P,D], tile
 row 4 (t % 8) + i = token t stream i); call_post runs on both (same partial, comb, post); the packed output, unpacked on the host, must equal
 the stock output bit for bit on every chip, and the packed buffer's absent-token rows must stay zero. Then the traced us per call of both.
 KFTXP lines + KFT_OUT/kft_xpack.json.
@@ -101,7 +101,7 @@ def test_kft_xpack(mesh_device):
     ar = FT.shared(md)
     _, part = make_part(md, 3)
     res, ok = {}, True
-    for T in [int(t) for t in os.environ.get("KFT_T", "4,6,8,12,16,24").split(",") if t]:
+    for T in [int(t) for t in os.environ.get("KFT_XP_T", "4,6,8,12,16,24").split(",") if t]:
         g = torch.Generator().manual_seed(400 + T)
         xh = torch.randn(T, 1, 4, D, generator=g)
         x, xp = up(xh), up(pack(xh))
