@@ -476,7 +476,8 @@ Tensor launch(
                 std::memcpy(&sc, &tern->s, sizeof(sc));
             }
             return automatmul_2d(a, w, layout, chunks_of(*c.interleaved), activation, odt, bt, e.cb_room, kernel_dir,
-                                 out, arg_tables, bias, false, 0, 0, tern ? std::optional<Tensor>(tern->a) : std::nullopt,
+                                 out, arg_tables, bias, false, 0, 0, 1, nullptr,
+                                 tern ? std::optional<Tensor>(tern->a) : std::nullopt,
                                  tern ? std::optional<Tensor>(tern->b) : std::nullopt, sc);
         }
         // prefill-sized M: the interleaved path on a converted input, the output converted back (_l1s.matmul)
@@ -544,7 +545,7 @@ Tensor launch(
             std::memcpy(&sc, &tern->s, sizeof(sc));
         }
         return automatmul_2d(a, w, layout, chunks_of(p), activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables,
-                             bias, tra, koff, ktf, tf ? std::optional<Tensor>(tern->a) : std::nullopt,
+                             bias, tra, koff, ktf, 1, nullptr, tf ? std::optional<Tensor>(tern->a) : std::nullopt,
                              tf ? std::optional<Tensor>(tern->b) : std::nullopt, sc);
     }
     if (p.mode == "1D" && p.cfg1d) {

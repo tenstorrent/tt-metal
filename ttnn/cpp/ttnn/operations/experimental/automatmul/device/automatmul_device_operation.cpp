@@ -339,7 +339,7 @@ Tensor automatmul_launch(
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{.spec = &spec, .mesh_spec = nullptr, .native = std::nullopt, .hash = spec.hash},
-        Op::tensor_args_t{a, w, output, std::nullopt, std::nullopt, std::nullopt, std::nullopt, tern_a, tern_b});
+        Op::tensor_args_t{a, w, output, std::nullopt, std::nullopt, std::nullopt, std::nullopt, {}, tern_a, tern_b});
 }
 
 Tensor automatmul_native_launch(
@@ -374,7 +374,7 @@ Tensor automatmul_mesh_launch(
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{.spec = nullptr, .mesh_spec = &spec, .native = std::nullopt, .hash = spec.hash},
-        Op::tensor_args_t{a, w, output, std::nullopt, std::nullopt, std::nullopt, std::nullopt, tern_a, tern_b});
+        Op::tensor_args_t{a, w, output, std::nullopt, std::nullopt, std::nullopt, std::nullopt, {}, tern_a, tern_b});
 }
 
 }  // namespace ttnn::prim
