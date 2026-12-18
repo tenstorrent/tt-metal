@@ -188,14 +188,14 @@ struct BuildArgs {
     // R2D3 (DESIGN.md 2.62): an L1-sharded input, i.e. the GATHER program (bands_program's gather variant,
     // l1s_astream.cpp): its own sender rule (no four-sender L1 split outside bank-major strips)
     bool gather_in = false;
-    // R2D5 (DESIGN.md 2.64): GATHER's senders per band forced (s_force, plan="gather:S=n"); 0: the program's rule
+    // R2D5 (DESIGN.md 2.66): GATHER's senders per band forced (s_force, plan="gather:S=n"); 0: the program's rule
     uint32_t s_force = 0;
-    // R2D5 (DESIGN.md 2.64): the L1-sharded input's shard width in tiles (Planner::in_sg; GATHER's read runs)
+    // R2D5 (DESIGN.md 2.66): the L1-sharded input's shard width in tiles (Planner::in_sg; GATHER's read runs)
     uint32_t in_kw = 0;
 };
 
 std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const BuildArgs& a);
-// R2D5 (DESIGN.md 2.64): debug hook BANDS_GPROG ("1": GATHER priced as program_gather runs it; default off)
+// R2D5 (DESIGN.md 2.66): debug hook BANDS_GPROG ("1": GATHER priced as program_gather runs it; default off)
 bool gather_prog_enabled();
 
 struct Detail {

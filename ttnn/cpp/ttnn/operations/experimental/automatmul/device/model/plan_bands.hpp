@@ -31,7 +31,7 @@ struct BandsVariant {
     std::string act = "onerect";
     bool compact = false;
     std::optional<uint32_t> l1b;  // KB: the 900 KB twin
-    // R2D5 (DESIGN.md 2.64): GATHER's activation senders per band, forced (plan="gather:S=n"); 0: the program's rule
+    // R2D5 (DESIGN.md 2.66): GATHER's activation senders per band, forced (plan="gather:S=n"); 0: the program's rule
     uint32_t snd = 0;
     bool operator==(const BandsVariant&) const = default;
     auto operator<=>(const BandsVariant&) const = default;

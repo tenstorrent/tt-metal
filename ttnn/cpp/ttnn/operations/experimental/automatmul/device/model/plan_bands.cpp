@@ -127,7 +127,7 @@ std::vector<BandsVariant> BandsPlanner::variants(
             }
             for (const char* act : (multi ? std::vector<const char*>{"aside", "onerect"} : std::vector<const char*>{"onerect"})) {
                 out.push_back(BandsVariant{sw, act, comp, std::nullopt});
-                // R2D5 (DESIGN.md 2.64): GATHER at P >= 3 (the program's rule: up to S_MAX senders per band, a chain)
+                // R2D5 (DESIGN.md 2.66): GATHER at P >= 3 (the program's rule: up to S_MAX senders per band, a chain)
                 // also prices one sender per band (plan="gather:S=1": s_force)
                 if (gather_in_ && P >= 3 && gather_prog_enabled()) {
                     out.push_back(BandsVariant{sw, act, comp, std::nullopt, 1});

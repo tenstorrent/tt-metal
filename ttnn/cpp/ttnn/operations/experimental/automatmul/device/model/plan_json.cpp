@@ -174,7 +174,7 @@ void fields(BandsVariant& v, F&& fn) {
     fn("act", act);
     fn("compact", compact);
     fn("l1b", l1b);
-    fn("snd", snd);  // R2D5 (DESIGN.md 2.64): GATHER's forced sender count; absent in older plans (read as 0)
+    fn("snd", snd);  // R2D5 (DESIGN.md 2.66): GATHER's forced sender count; absent in older plans (read as 0)
 }
 
 template <class F>

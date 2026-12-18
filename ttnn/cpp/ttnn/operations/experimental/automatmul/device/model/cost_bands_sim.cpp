@@ -523,7 +523,7 @@ struct Sim {
     // (RD1_WS: the stateful split's further pieces at RD1_WS cycles each, in full requests of cpg)
     double act_reqs_row(uint32_t kt8_, uint32_t kr_) const {
         if (pl.in_l1) {
-            // R2D5 (DESIGN.md 2.64): GATHER (l1s_astream.cpp IN_MODE 2, KT8 = 0) reads each shard row's run of a
+            // R2D5 (DESIGN.md 2.66): GATHER (l1s_astream.cpp IN_MODE 2, KT8 = 0) reads each shard row's run of a
             // block's kb tiles with one request (read_run): per block, the shards [k0, k0 + kb) spans (k0 = b kb), the
             // mean over the NB blocks
             if (pl.g_ikw && !kt8_) {

@@ -50,14 +50,14 @@
 
 namespace ttnn::experimental::prim::automatmul::cost {
 
-// R2D5 (DESIGN.md 2.64): debug hook BANDS_GPROG (_debug.py): "1" prices a GATHER plan as program_gather /
+// R2D5 (DESIGN.md 2.66): debug hook BANDS_GPROG (_debug.py): "1" prices a GATHER plan as program_gather /
 // l1s_astream.cpp run it: (a) the activation multicast over the band's own rectangles in one group,
 // each multicast in turn (bands_program.cpp: "one group per band over the band's own rectangles (no aside / onerect
 // regrouping)"), not the act variant's regrouping (onerect's bounding box / aside's per-rectangle groups); (b) one read
 // per contiguous run of a shard row (read_run: IN_MODE 2, KT8 = 0), not one per tile; (c) the single-sender variant at
 // P >= 3 (plan_bands variants(): BandsVariant::snd = 1, s_force). Default off (held): it fixes P = 1 GATHER (measured
 // within -8 .. +4 % against -20 .. -25 % before) but exposes P = 2's own under-price (-6 .. -14 %), so its moves go to P 2
-// where that is measured slower (DESIGN.md 2.64). Read once per debug::set generation, per thread.
+// where that is measured slower (DESIGN.md 2.66). Read once per debug::set generation, per thread.
 bool gather_prog_enabled() {
     thread_local uint64_t gen = ~uint64_t(0);
     thread_local bool on = false;
@@ -479,7 +479,7 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
             return std::make_pair(x.second, x.first) < std::make_pair(y.second, y.first);
         });
         std::vector<std::pair<std::vector<Core>, std::vector<bands::Rect>>> groups{{band_members, br.rects}};
-        // R2D5 (DESIGN.md 2.64): the GATHER program keeps the band's own rectangles (one group, each rectangle
+        // R2D5 (DESIGN.md 2.66): the GATHER program keeps the band's own rectangles (one group, each rectangle
         // multicast in turn); aside / onerect regroup only the interleaved programs
         const bool g_rects = a.gather_in && gather_prog_enabled();
         if (g_rects) {
@@ -527,7 +527,7 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
             // sharded input, else act_senders' rule)
             ag.S = bands::act_senders(a.P, sh.th, sh.Da >= sh.NB, gth ? (l1_par || sh.th < 32) : l1_par,
                                       pl.nchunk, members.size());
-            if (a.gather_in && a.s_force) {  // R2D5 (DESIGN.md 2.64): program_gather's s_force caps the sender count
+            if (a.gather_in && a.s_force) {  // R2D5 (DESIGN.md 2.66): program_gather's s_force caps the sender count
                 ag.S = std::min(ag.S, a.s_force);
             }
             std::vector<std::vector<Core>> sides;
