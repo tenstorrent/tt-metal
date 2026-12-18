@@ -138,7 +138,7 @@ class Harness:
         st.reset_dbg()
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(
-                torch.zeros(self.mdbg.shape, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+                torch.zeros(tuple(self.mdbg.shape), dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
             ),
             self.mdbg,
         )

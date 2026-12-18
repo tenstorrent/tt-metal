@@ -473,7 +473,7 @@ class AttnStage:
     def reset_dbg(self):
         for t in (self.dbg, self.out_dbg):
             z = ttnn.from_torch(
-                torch.zeros(t.shape, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+                torch.zeros(tuple(t.shape), dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
             )
             ttnn.copy_host_to_device_tensor(z, t)
 
