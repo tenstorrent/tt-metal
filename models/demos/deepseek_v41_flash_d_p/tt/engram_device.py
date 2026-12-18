@@ -469,6 +469,54 @@ void kernel_main() {
                                               : DEADC;
                 }
             }
+#if DIRECT
+            auto append = [&](uint32_t l, uint32_t slot, uint32_t t, uint32_t owner, uint32_t lr) {
+                const uint32_t group = (3 * l + owner % 3) * 176;
+                const uint32_t j = it[group];
+                it[group + 1 + j] = lr;
+                it[group] = j + 1;
+                // Word 161 in each request stores the prefix length, including zero.
+                uint32_t ordinal = j;
+#if EARLY
+                if (t - lo < EARLY) it[group + 161] = j + 1;
+                else ordinal += EARLY_ROWS - it[group + 161];
+#endif
+                const uint32_t pos = (2 * l + slot % 2) * RESPONSE_ROWS + ordinal;
+                it[2048 + l * Q + t - lo] = (owner << 20) | (pos << 2) | (lr & 3u);
+            };
+#endif
+#if PIPELINE
+            // Each active requester has one slot per layer. Hoist the slot descriptor
+            // and compute only its n-gram. The host guarantees at most three owners.
+            for (uint32_t l = 0; l < NL; ++l) {
+                const size_t la = layers + l * 16;
+                auto wide = [&](uint32_t i) {
+                    return static_cast<uint64_t>(get_arg_val<uint32_t>(la + i)) |
+                           (static_cast<uint64_t>(get_arg_val<uint32_t>(la + i + 1)) << 32);
+                };
+                const uint64_t m0 = wide(0), m1 = wide(2), m2 = wide(4), m3 = wide(6);
+                const uint32_t nc = get_arg_val<uint32_t>(la + 9);
+                const uint32_t slot = get_arg_val<uint32_t>(la + 11);
+                const uint32_t p = get_arg_val<uint32_t>(la + 12);
+                const uint64_t reciprocal = wide(13);
+                const uint32_t start_row = get_arg_val<uint32_t>(la + 15);
+                const uint32_t first_owner = start_row / nc;
+                const uint32_t offset = start_row - first_owner * nc;
+                for (uint32_t t = lo; t < end; ++t) {
+                    auto ids = comp + t - lo;
+                    const uint32_t c0 = ids[3], c1 = ids[2], c2 = ids[1], c3 = ids[0];
+                    const bool stop0 = c0 == DEADC;
+                    const bool stop1 = stop0 || c1 == DEADC;
+                    const bool stop2 = stop1 || c2 == DEADC;
+                    uint64_t hash = mul64(stop0 ? PAD : c0, m0) ^ mul64(stop1 ? PAD : c1, m1);
+                    if (slot >= HEADS) hash ^= mul64(stop2 ? PAD : c2, m2);
+                    if (slot >= 2 * HEADS) hash ^= mul64(stop2 || c3 == DEADC ? PAD : c3, m3);
+                    uint32_t lr = offset + floormod(hash, p, reciprocal);
+                    const uint32_t delta = (lr >= nc) + (lr >= 2 * nc);
+                    append(l, slot, t, first_owner + delta, lr - delta * nc);
+                }
+            }
+#else
             // the hash, layer by layer, only the sub-tables overlapping my rows
             for (uint32_t t = lo; t < end; ++t) {
                 uint32_t tok[4];
@@ -509,18 +557,7 @@ void kernel_main() {
 #if DIRECT
                         const uint32_t owner = row / nc;
                         const uint32_t lr = row - owner * nc;
-                        const uint32_t group = (3 * l + owner % 3) * 176;
-                        const uint32_t j = it[group];
-                        it[group + 1 + j] = lr;
-                        it[group] = j + 1;
-                        // Word 161 in each request stores the prefix length, including zero.
-                        uint32_t ordinal = j;
-#if EARLY
-                        if (t - lo < EARLY) it[group + 161] = j + 1;
-                        else ordinal += EARLY_ROWS - it[group + 161];
-#endif
-                        const uint32_t pos = (2 * l + slot % 2) * RESPONSE_ROWS + ordinal;
-                        it[2048 + l * Q + t - lo] = (owner << 20) | (pos << 2) | (lr & 3u);
+                        append(l, slot, t, owner, lr);
 #else
                         const uint32_t lr = row - base;  // (wraps past the range: one compare)
                         if (lr < nc) {
@@ -535,6 +572,7 @@ void kernel_main() {
                     la += 11 + 5 * nown;
                 }
             }
+#endif
         }
         const uint32_t hist_end = valid < history_hi ? valid : history_hi;
         if (history_lo < hist_end) {
