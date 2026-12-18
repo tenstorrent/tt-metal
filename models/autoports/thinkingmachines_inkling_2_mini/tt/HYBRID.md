@@ -1,6 +1,6 @@
 # Hybrid KV plan for 1,048,576 tokens
 
-This is a design and a CPU planner check. Device allocation and live serving are unverified. The proposal keeps the pinned plugin and all KV precision, convolution precision, context and attention masks unchanged.
+The CPU planner and a device comparison at 4,096 context have passed. Live hybrid serving is unverified. The proposal keeps the pinned plugin and all KV precision, convolution precision, context and attention masks unchanged.
 
 ## Physical allocation
 
@@ -58,8 +58,14 @@ The standalone target is `models.autoports.thinkingmachines_inkling_2_mini.tt.hy
 - Generator._check_pages delegates rank-three tables to tt.hybrid_layout.check_pages(table, positions, num_blocks, starts=None). Supply the prefill starts and inclusive ends−1 when processing prompt slices. The check ignores inactive decode positions.
 - Plan.update_pages(table) copies just the tables, using the same padding as Plan.update. The hybrid subclass of AsyncDecode invokes it only after reordering active rows and validating their advanced positions. Resident steps avoid assembling the tables.
 
-The adapter and CPU checks took 0.035 h of the first experiment estimate. All eight `tests.test_hybrid` cases passed, including a page-only refresh with reversed slots, stale IDs, null live pages, unaligned long prefill and the final absolute page. The fixture uses mock device calls. The CPU planner check now calls the adapter's spec and allocation functions directly. Hardware validation remains outstanding.
+The adapter and CPU checks took 0.035 h of the first experiment estimate. All eight `tests.test_hybrid` cases passed, including a page-only refresh with reversed slots, stale IDs, null live pages, unaligned long prefill and the final absolute page. The fixture uses mock device calls. The CPU planner check now calls the adapter's spec and allocation functions directly. The hardware result for this configuration follows.
 
 A CPU check using the pinned InklingTextConfig and checkpoint data confirmed sliding_window=1024 via sliding_window_size. The expanded scheduling overlay must also expand local_layer_ids. Reusing the checkpoint's 20 physical indices at 48 visits produced only 20 hybrid_sliding entries. Using the visit list produced the intended 40. The adapter's hook obtains its 48 specifications independently from the visit list.
 
 The dual-layout comparison and replay fixture took about 0.05 h of the 0.13 h estimate. The fixture rotates expired IDs among local groups and retains all global IDs. The offline CPU cases cover page uniqueness within every live range, forks with shared prior pages and independent suffixes, and correct construction and reading of the optional sampling count file.
+
+## Hardware verification
+
+At 8a0e8569d2f the check_hybrid job ran from 17:33:51 to 17:35:36 UTC on the TP4 mesh. The dual-cache fixture took 105.6 seconds. All 12 prefill comparisons were exact over 200,058 logits. The comparison included cuts at 127, 128, 129, 1,023, 1,024 and 1,025, and a suffix resumed at 2,048 produced the exact cold logits. Three resident token steps agreed through a table-only refresh. The two 16-row submissions with holes and reordered users, followed by one active user, all had exactly equal logits.
+
+Estimate 0.10 h to check memory and replay at 1,048,576 configured tokens with the static narrow plan. Use the tests.hybrid_size module via tools/job.py with INKLING_FILTER_PARALLEL=1. It requests 9,232 physical IDs, B16 capacity and a 512 MiB trace region, measures DRAM before and after loading weights, after allocating the cache, after eager warmup and after trace capture, then submits B16 using the last 96 physical IDs at position zero. This exercises the upper end of physical storage. It does not establish 1M-token numerical accuracy or long-prefill runtime.
