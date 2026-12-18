@@ -263,6 +263,9 @@ class DSV41Layer:
         """
         T = self.T
         t0 = [time.perf_counter()]
+        _ffn_outs = (
+            None  # DSV41_KF_TAIL_FPF / _RPF: the FFN front's outputs, allocated before the call_post's prefetch buffers
+        )
 
         def mark(name):
             if profile is not None:
@@ -356,14 +359,14 @@ class DSV41Layer:
         ):  # DSV41_FUSE_TAIL: all-reduce + attention-side mHC post in ONE program (tt/fuse_tail_ar.py)
             self.attention._ft_defer = False
             _buf = mhc_stream_pool.get(self.mesh_device, T, int(xp.shape[3]), self.mhc_pool_tag, "attn")
-            x2 = _FT.shared(self.mesh_device).call_post(
-                a.part,
-                xp,
-                attn_comb,
-                attn_post,
-                _buf,
-                pf=[_kft_front_job(self.mhc_ffn if fuse_pre else None, xp), self._kft_router_job(T, forced_routing)],
-            )
+            _pf = [_kft_front_job(self.mhc_ffn if fuse_pre else None, xp), self._kft_router_job(T, forced_routing)]
+            if fuse_pre and any(j is not None for j in _pf):
+                # DSV41_KF_TAIL_FPF / _RPF: the FFN front's L1 outputs first, above the transient prefetch buffers the call_post allocates;
+                # allocated under them they would push the moe_compute output shard down by the buffers' size (mhc_pre.front_l1_outputs)
+                from models.demos.blackhole.deepseek_v41_flash.tt.mhc_pre import front_l1_outputs
+
+                _ffn_outs = front_l1_outputs(self.mesh_device, int(xp.shape[0]), int(xp.shape[3]), True)
+            x2 = _FT.shared(self.mesh_device).call_post(a.part, xp, attn_comb, attn_post, _buf, pf=_pf)
             ttnn.deallocate(a.part)
             fused = None
             if not fuse_pre:
@@ -399,8 +402,15 @@ class DSV41Layer:
             (ffn_pre, ffn_post, ffn_comb), h, h_tok = fused[1], fused[2], fused[3]
         elif fuse_pre:
             (ffn_pre, ffn_post, ffn_comb), h, h_tok = self.mhc_ffn.mixes_collapse(
-                x2, attn_pre, self.ffn_norm_w, self.eps, emit_rm=True, defer=_CD.enabled(int(x2.shape[0]))
+                x2,
+                attn_pre,
+                self.ffn_norm_w,
+                self.eps,
+                emit_rm=True,
+                defer=_CD.enabled(int(x2.shape[0])),
+                outs=_ffn_outs,
             )
+            _ffn_outs = None
         else:
             h, h_tok = self.mhc_ffn.collapse_norm_rm(
                 x2, attn_pre, self.ffn_norm_w, self.eps
@@ -447,6 +457,7 @@ class DSV41Layer:
                 and (_flag("DSV41_MHC_EXPAND_VALID") or _flag("DSV41_MHC_LANEPAR"))
                 and _flag("DSV41_MHC_EXPAND_V2", "1")
             )
+            _kft_release(self.mesh_device, "router")  # (not taken: freed before moe_compute allocates its output shard)
             m = self.moe.forward(h, h_tok, forced_routing, fold=part, **({"ft_defer": True} if _ft_moe else {}))
             if getattr(m, "tail", None) is None:
                 ttnn.deallocate(

@@ -100,6 +100,24 @@ def _record(io, desc):
     )
 
 
+def mark(name, md, tag=""):
+    """the allocator state at a named point (e.g. right before moe_compute allocates its output shard), keyed by name + tag (the arm's flags):
+    the lowest live L1 allocation seen there over the run"""
+    if not _PATH:
+        return
+    try:
+        v = _alloc_view(md)
+    except Exception:  # noqa: BLE001
+        return
+    key = f"@{name}{tag}"
+    old = _ROWS.get(key)
+    lo = v["lowest_alloc"] if v["lowest_alloc"] is not None else 1 << 40
+    if old is None or lo < old["lowest_alloc_min"]:
+        _ROWS[key] = dict(v, lowest_alloc_min=lo, headroom=lo - (v["base"] or 0), calls=(old or {}).get("calls", 0) + 1)
+    else:
+        old["calls"] += 1
+
+
 def dump(path=None):
     path = path or _PATH
     if path:

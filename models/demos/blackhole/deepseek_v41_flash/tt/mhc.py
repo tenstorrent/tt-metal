@@ -247,7 +247,7 @@ class DSV41MHC:
             and _flag("DSV41_MHC_CN_FUSED", "1")
         )
 
-    def mixes_collapse(self, x, pre_in, w, eps=1e-20, emit_rm=False, defer=False):
+    def mixes_collapse(self, x, pre_in, w, eps=1e-20, emit_rm=False, defer=False, outs=None):
         """== (self.mixes(x), self.collapse_norm[_rm](x, pre_in, w, eps)) in one program, bit-identical:
         -> ((pre, post, comb), h) or ((pre, post, comb), h, h_tok) if emit_rm.  ``defer``: comb is written by a later program
         (tt/comb_defer.py; the caller runs comb_defer.flush before comb is read)."""
@@ -284,6 +284,7 @@ class DSV41MHC:
             wbank=wbank,
             wbf16=wbf,
             resident=res,
+            outs=outs,
         )
         if res is not None:
             ttnn.deallocate(res)  # (enqueued: the front reads it before any later program can reuse the space)

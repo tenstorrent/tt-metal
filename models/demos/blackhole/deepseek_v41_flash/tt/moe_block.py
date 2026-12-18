@@ -98,6 +98,18 @@ class _TailDecode(TTMoEDecode):
             ttnn.deallocate(x_t)
         if d_s:
             ttnn.deallocate(s_t)
+        if os.environ.get("DSV41_KF_TAIL_L1PROBE"):  # diagnostics: the L1 left for moe_compute's output shard, per arm
+            from models.demos.blackhole.deepseek_v41_flash.tt import kft_l1probe
+
+            kft_l1probe.mark(
+                "moe_compute",
+                self._mesh,
+                "|"
+                + ",".join(
+                    f"{k}={os.environ.get(k, '')}"
+                    for k in ("DSV41_KF_TAIL_FPF", "DSV41_KF_TAIL_RPF", "DSV41_ROUTER_LAYOUT")
+                ),
+            )
         _, _, _, l1_out, _, combine = ttnn.experimental.moe_compute(
             sparse,
             o_idx,
