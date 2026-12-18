@@ -53,6 +53,11 @@ on:
         type: boolean
         default: false
         description: "Enable Link Time Optimization (LTO)"
+      build-tt-train:
+        required: false
+        type: boolean
+        default: false
+        description: "Also build tt-train (ttml_tests) into the artifact"
 
 run-name: ${{ inputs.description }}
 jobs:
@@ -112,6 +117,7 @@ jobs:
       platform: ${{ inputs.platform || 'Ubuntu 22.04' }}
       build-type: ${{ inputs.build-type || 'Release' }}
       enable-lto: ${{ inputs.enable-lto || false }}
+      skip-tt-train: ${{ !inputs.build-tt-train }}
   test-dispatch:
     needs: [check-harbor, build-artifact, split-commands]
     if: ${{ !cancelled() && needs.build-artifact.result == 'success' }}
