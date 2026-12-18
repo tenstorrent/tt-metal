@@ -32,6 +32,7 @@
 #include "device/arg_tables.hpp"
 #include "device/automatmul_device_operation.hpp"
 #include "device/ccl/ccl_program.hpp"
+#include "device/ccl/rs_tern.hpp"
 #include "device/model/clock.hpp"
 #include "device/model/call_path.hpp"  // GCL2: cb_room_from_allocator
 #include "device/model/planner.hpp"
@@ -41,6 +42,7 @@
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
+#include "ttnn/operations/eltwise/ternary/ternary.hpp"  // GCL5 (C9): the RS addcmul off a ring
 #include "ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/reduce_scatter_minimal_async.hpp"
 #include "ttnn/operations/experimental/reshape/view.hpp"
 #include "weight_prep.hpp"
@@ -1476,7 +1478,8 @@ Tensor matmul_reduce_scatter(
 // GCL2: tt-metal's reduce-scatter (reduce_scatter_minimal_async, the split path's) of a matmul output p [..., S, N] over
 // the weight's groups: the tt-metal fused RS signatures' second half (automatmul's matmul is the first)
 Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
-                 const std::optional<Tensor>& output) {
+                 const std::optional<Tensor>& output, const std::optional<Tensor>& tern_a,
+                 const std::optional<Tensor>& tern_b, float tern_s) {
     if (w.kind != "rs") {
         throw std::invalid_argument("automatmul: ccl_tt_rs needs a reduce-scatter weight");
     }
@@ -1492,6 +1495,70 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
     o.output = output;
     const auto place = out_place(o);
     const auto user_out = out_view(o, f.M, f.K / ring.n, p_in.dtype());
+    if (tern_a.has_value() != tern_b.has_value()) {
+        throw std::invalid_argument("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together");
+    }
+    if (tern_a) {
+        // GCL5 (C9, DESIGN.md 2.61): out = a + s RS(p) b. a [.., S, N / n], b that or one row, in p's dtype (the RS's
+        // scratch CBs are p's format), TILE 32x32
+        const uint32_t Nr = f.K / ring.n;
+        bool row = false;
+        const Tensor ta = check_tern(*tern_a, f.M, Nr, false, "addcmul_input_tensor1");
+        const Tensor tb = check_tern(*tern_b, f.M, Nr, true, "addcmul_input_tensor2", &row);
+        // native: the ring strided RS with its fused addcmul (rs_tern) on a closed ring, an interleaved output and the
+        // operands in p's dtype; else the RS as below, then one ttnn.addcmul
+        const auto omc = place.convert_to.value_or(place.mc);
+        if (ring.geo.ring && ta.dtype() == f.x.dtype() && tb.dtype() == f.x.dtype() &&
+            omc.memory_layout() == TensorMemoryLayout::INTERLEAVED) {
+            auto& st = g_rs_sems[mesh->id()];
+            if (st.rs.empty()) {
+                const auto g = mesh->compute_with_storage_grid_size();
+                const CoreRangeSet crs(CoreRange(CoreCoord{0, 0}, CoreCoord{g.x - 1, g.y - 1}));
+                for (int s = 0; s < 2; ++s) {
+                    std::vector<GlobalSemaphore> v;
+                    for (int i = 0; i < 3; ++i) {
+                        v.push_back(ttnn::global_semaphore::create_global_semaphore(mesh, crs, 0));
+                    }
+                    st.rs.push_back(v);
+                    st.bar.push_back(ttnn::global_semaphore::create_global_semaphore(mesh, crs, 0));
+                }
+            }
+            const uint32_t si = st.i;
+            st.i ^= 1;
+            // the strided order's unit block (tt-metal's MMRS passes its matmul's M / N blocks): up to 8 x 8 tiles,
+            // N a divisor of the slice's tile columns
+            const uint32_t Mt = f.M / 32, Nrt = Nr / 32;
+            uint32_t bw = 1;
+            for (uint32_t d = 1; d <= 8; ++d) {
+                if (Nrt % d == 0) {
+                    bw = d;
+                }
+            }
+            const auto r = prim::rs_tern::launch(f.x, user_out, std::max<uint32_t>(ring.geo.L, 1), ring.n, omc,
+                                                 st.rs[si], st.bar[si], ring.axis, std::min<uint32_t>(8, Mt), bw, ta, tb,
+                                                 tern_s);
+            Tensor inter = r.at(0);
+            inter.deallocate(true);
+            if (user_out) {
+                return *output;
+            }
+            return unfold(r.at(1), f);
+        }
+        Tensor y0 = ccl_tt_rs(p_in, w, memory_config, std::nullopt);
+        const auto& ys = y0.logical_shape();
+        const Tensor yv = (ys.rank() == 4 && ys[0] == 1 && ys[1] == 1)
+                              ? y0
+                              : ttnn::experimental::view(y0, ttnn::Shape({1, 1, f.M, Nr}));
+        Tensor z = ttnn::addcmul(ta, yv, tb, tern_s, yv.memory_config(), user_out);
+        y0.deallocate(true);
+        add_io(*w.layout, "rs addcmul: ttnn.addcmul after the reduce-scatter (" +
+                              std::string(!ring.geo.ring ? "not a closed ring" : "operands not in p's dtype / sharded output") +
+                              ")");
+        if (user_out) {
+            return *output;
+        }
+        return unfold(z, f);
+    }
     // GCL4: the placement (C6) and the persistent output (C7) written by the RS itself
     Tensor y;
     try {

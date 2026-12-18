@@ -1430,17 +1430,6 @@ def _chunked(y, chunks, chunk_sizes, memory_config):
     return out
 
 
-def _addcmul(y, scalar, t1, t2):
-    """tt-metal's fused ternary: out = t1 + scalar * mm * t2 (converted: one ttnn.addcmul after the matmul)."""
-    if t1 is None and t2 is None:
-        return y
-    if t1 is None or t2 is None:
-        raise ValueError("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together")
-    z = ttnn.addcmul(t1, y, t2, value=1.0 if scalar is None else float(scalar), memory_config=y.memory_config())
-    ttnn.deallocate(y)
-    return z
-
-
 def all_gather_minimal_matmul_async(input_tensor, weight_tensor, *, bias_tensor=None, scalar=None,
                                     addcmul_input_tensor1=None, addcmul_input_tensor2=None, fused_activation=None,
                                     config=None, multi_device_global_semaphore=None, topology=None, memory_config=None,
@@ -1508,7 +1497,7 @@ def all_gather_matmul_async(input_tensor, weight_tensor, persistent_output_buffe
 
 
 def _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, mm_mc, rs_mc, compute_kernel_config,
-               rs_out, intermediate=None, fused_activation=None):
+               rs_out, intermediate=None, fused_activation=None, tern=None):
     if dim not in (3, -1):
         raise ValueError(f"automatmul: dim={dim}: the reduce-scatter runs on the last dim (3)")
     if fused_activation is not None:
@@ -1519,7 +1508,12 @@ def _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, mm_m
     # the matmul's output (tt-metal returns it): materialized by the split path (automatmul's matmul, then the RS)
     mm = matmul(input_tensor, wt if wt is not None else _rs_as_matmul_weight(cw), bias=bias, dtype=dtype,
                 memory_config=mm_mc, output_tensor=intermediate, compute_kernel_config=compute_kernel_config)
-    y = _op().automatmul_ccl_tt_rs(mm, cw, memory_config=rs_mc, output_tensor=rs_out)
+    # GCL5 (C9): the addcmul on the RS output, in the RS's last step (tt-metal's MMRS place for it)
+    ta, tb, ts = tern if tern is not None else (None, None, None)
+    if (ta is None) != (tb is None):
+        raise ValueError("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together")
+    y = _op().automatmul_ccl_tt_rs(mm, cw, memory_config=rs_mc, output_tensor=rs_out, addcmul_a=ta, addcmul_b=tb,
+                                   scalar=None if ts is None else float(ts))
     return [mm, y]
 
 
@@ -1541,13 +1535,14 @@ def minimal_matmul_strided_reduce_scatter_async(input_tensor, weight_tensor, dim
                                                 mm_window_blocks=None, mm_credit_counters=None):
     """ttnn.experimental.minimal_matmul_strided_reduce_scatter_async's signature -> [mm_out, rs_out]: automatmul's
     matmul (bias, dtype, memory_config_mm), then the reduce-scatter (rs_output_mem_config, optional_rs_output_tensor);
-    the addcmul ternary on the RS output (converted)."""
+    the addcmul ternary on the RS output (GCL5: in the reduce-scatter's last step on a ring, DESIGN 2.61)."""
     if sub_device_id is not None:
         raise ValueError("automatmul: sub_device_id is not served by the fused reduce-scatter")
     mm, y = _rs_common(input_tensor, weight_tensor, dim, cluster_axis, bias, dtype, memory_config_mm,
                        rs_output_mem_config, compute_kernel_config, optional_rs_output_tensor,
-                       fused_activation=fused_activation)
-    return [mm, _addcmul(y, fused_ternary_scalar, addcmul_input_tensor1, addcmul_input_tensor2)]
+                       fused_activation=fused_activation,
+                       tern=(addcmul_input_tensor1, addcmul_input_tensor2, fused_ternary_scalar))
+    return [mm, y]
 
 
 def matmul_reduce_scatter_async(input_tensor, weight_tensor, persistent_intermediate_buffer=None,

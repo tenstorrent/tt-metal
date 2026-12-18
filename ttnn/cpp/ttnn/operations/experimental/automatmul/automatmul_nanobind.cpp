@@ -736,8 +736,12 @@ void bind_automatmul(nb::module_& mod) {
     mod.def(
         "automatmul_ccl_tt_rs",
         [](const Tensor& p, amm::CollectiveWeight& w, const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
-           const std::optional<Tensor>& output_tensor) { return amm::ccl_tt_rs(p, w, memory_config, output_tensor); },
+           const std::optional<Tensor>& output_tensor, const std::optional<Tensor>& addcmul_a,
+           const std::optional<Tensor>& addcmul_b, std::optional<float> scalar) {
+            return amm::ccl_tt_rs(p, w, memory_config, output_tensor, addcmul_a, addcmul_b, scalar.value_or(1.0f));
+        },
         nb::arg("p"), nb::arg("w"), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
+        nb::arg("addcmul_a") = nb::none(), nb::arg("addcmul_b") = nb::none(), nb::arg("scalar") = nb::none(),
         R"doc(GCL2: tt-metal's reduce-scatter of a matmul output over the weight's groups (the split path's second half).)doc");
     mod.def("automatmul_ccl_path", &amm::ccl_path, nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
     mod.def(

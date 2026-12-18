@@ -40,9 +40,11 @@ set(TTNN_OP_EXPERIMENTAL_AUTOMATMUL_API_HEADERS
     device/mode1d/mode1d_program.hpp
     device/ccl/ccl_model.hpp
     device/ccl/ccl_program.hpp
+    device/ccl/rs_tern.hpp
 )
 
 set(TTNN_OP_EXPERIMENTAL_AUTOMATMUL_SRCS
+    device/ccl/rs_tern.cpp
     device/automatmul_device_operation.cpp
     device/automatmul_program_factory.cpp
     device/amm_hw.cpp

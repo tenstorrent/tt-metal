@@ -9,7 +9,9 @@ path's 2D plan: amm_tern.h's reads on the in0 RISC, mm2d_compute's AMM_TERN pass
 
 PCC per die against torch on the device-rounded operands. Cases: both paths, b row / full, s = 1 / 0.5, with and without
 a bias, the operands' dtypes, every split plan kind forced through CCL_MM_PLAN, tt-metal's signature (with chunks), the
-refusals (an activation with the ternary, mismatched shapes)."""
+refusals (an activation with the ternary, mismatched shapes). The reduce-scatter's addcmul (on the RS output,
+minimal_matmul_strided_reduce_scatter_async) runs in the RS's last step (tt-metal's ring strided RS program, rs_tern) on
+a closed ring; elsewhere one ttnn.addcmul after the RS (in the weight's io)."""
 import math
 
 import pytest
@@ -34,6 +36,7 @@ from tests.ttnn.unit_tests.operations.matmul.test_automatmul_ccl_io import (
     ngroups,
     per_die,
     rank_of,
+    rs_ref,
     ttnn_weight,
 )
 
@@ -235,3 +238,34 @@ def test_ag_addcmul_refusals(mesh_device, device_params, axis):
     with pytest.raises(ValueError):  # tt-metal's signature: fused_activation with the ternary
         amm().all_gather_minimal_matmul_async(x, wt, cluster_axis=axis, fused_activation="relu",
                                               addcmul_input_tensor1=a, addcmul_input_tensor2=b, scalar=1.0)
+
+
+# ------------------------------------------------------------------------------------------------ reduce-scatter
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("brow", [True, False], ids=["brow", "bfull"])
+@pytest.mark.parametrize("s", [1.0, 0.5], ids=["s1", "s05"])
+@pytest.mark.parametrize("S, Kr, N", [(512, 1024, 4096), (256, 2048, 5120)], ids=["s512_n4096", "s256_n5120"])
+def test_mmrs_addcmul(mesh_device, device_params, axis, brow, s, S, Kr, N):
+    n = ngroups(axis)[1]
+    torch.manual_seed(0)
+    Ws = [torch.randn(Kr, N) / math.sqrt(Kr * n) for _ in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+    Wr = {rank_of(axis, e): t.reshape(Kr, N) for e, t in enumerate(device_rounded(wt))}
+    x, xs = group_x(mesh_device, axis, S, Kr)
+    a, b, ar, br = _operands(mesh_device, axis, S, N // n, brow)
+    bias, bias_r = _bias(mesh_device, axis, n, N)
+    ckc = ttnn.init_device_compute_kernel_config(mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2,
+                                                 fp32_dest_acc_en=True, packer_l1_acc=True)
+    mm, rs = amm().minimal_matmul_strided_reduce_scatter_async(
+        x, wt, 3, None, ttnn.CoreCoord(0, 8), compute_kernel_config=ckc, num_links=2,
+        memory_config_mm=ttnn.DRAM_MEMORY_CONFIG, rs_output_mem_config=ttnn.DRAM_MEMORY_CONFIG,
+        topology=ttnn.Topology.Ring, cluster_axis=axis, bias=bias, fused_ternary_scalar=s, addcmul_input_tensor1=a,
+        addcmul_input_tensor2=b)
+    cw, _ = amm()._ccl_weight(wt, "rs", cluster_axis=axis)
+    io = (amm()._op().automatmul_last_info(cw.layout) or {}).get("io") or []
+    print(f"GCL5 mmrs addcmul S={S} N={N} brow={brow} s={s}: io {io}")
+    check(mm, lambda d: xs[d].reshape(S, Kr) @ Wr[rank_of(axis, d)] + bias_r[rank_of(axis, d)], 0.998, "mmrs mm")
+    check(rs, lambda d: ar[d] + s * rs_ref(axis, xs, Wr, d, bias_r) * br[d], 0.997, f"mmrs addcmul brow={brow}")
