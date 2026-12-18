@@ -24,10 +24,13 @@
 #include <taskflow/taskflow.hpp>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 namespace tt::tt_metal::detail {
-inline static const size_t EXECUTOR_NTHREADS = std::thread::hardware_concurrency() ? std::thread::hardware_concurrency() : 1;
+// TT_METAL_EXECUTOR_THREADS sets the pool size, e.g. for several device processes on one host (each compiles on it).
+// Defined in rtoptions.cpp (RunTimeOptions::get_executor_threads).
+size_t executor_threads();
 
 using Executor = tf::Executor;
 using ExecTask = tf::Task;
@@ -60,7 +63,7 @@ inline Executor& GetExecutor() {
     // The Executor holds no OS resources (no FDs, no shared memory, no
     // GPU handles), so no handles are stranded.
     static Executor* exec = [] {
-        auto* e = new Executor(EXECUTOR_NTHREADS);
+        auto* e = new Executor(executor_threads());
         std::atexit([] {
             delete exec;
             exec = nullptr;
@@ -98,13 +101,13 @@ inline Executor& GetExecutor() {
                 __lsan_ignore_object(exec);
 #undef TT_LSAN_ACTIVE
 #endif
-                exec = new Executor(EXECUTOR_NTHREADS);
+                exec = new Executor(executor_threads());
             });
         return e;
     }();
     return *exec;
 #else
-    static Executor exec(EXECUTOR_NTHREADS);
+    static Executor exec(executor_threads());
     return exec;
 #endif
 }
@@ -126,16 +129,16 @@ auto async(F&& func, Args&&... args) {
     auto task = std::make_shared<std::packaged_task<return_type()>>(
         std::bind(std::forward<F>(func), std::forward<Args>(args)...));
     std::shared_future<return_type> res(std::move(task->get_future()));
-    GetExecutorMutex().lock();
+    // Scoped: a rejected TT_METAL_EXECUTOR_THREADS throws from the first GetExecutor() with the lock held.
+    std::unique_lock<std::mutex> lock(GetExecutorMutex());
 
     if (GetExecutor().num_topologies() >= GetExecutor().num_workers()) {
-        GetExecutorMutex().unlock();
+        lock.unlock();
         (*task)();
         return res;
     }
 
     GetExecutor().silent_async([task] { (*task)(); });
-    GetExecutorMutex().unlock();
     return res;
 }
 }  // namespace tt::tt_metal::detail

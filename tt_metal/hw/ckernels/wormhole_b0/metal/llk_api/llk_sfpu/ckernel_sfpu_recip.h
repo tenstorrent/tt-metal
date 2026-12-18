@@ -28,6 +28,8 @@ namespace sfpu {
 // _softsign_x2_ in ckernel_sfpu_softsign.h carries a two-row interleaved copy of this
 // algorithm (seed, scale, Newton-Raphson steps) on values scaled by -1/2; keep it in sync
 // with changes here.
+// calculate_erfc in ckernel_sfpu_erfc.h open-codes the seed, the scale and one residual step.
+// It reads the fp32 seed that sfpu_reciprocal_init loads.
 template <int max_iter = 2, bool round_to_bf16 = false, bool normalized = false>
 sfpi_inline sfpi::vFloat sfpu_reciprocal_iter(const sfpi::vFloat in) {
     // Combines the sign and exponent of -1.0 with the mantissa of `in`.
