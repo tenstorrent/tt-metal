@@ -115,9 +115,11 @@ ttsl::hash::hash_t MinimalMatmulDeviceOperation::compute_program_hash(
     // A sharded output's accessor args compile its page count and shard grid in, so an op-created sharded
     // output pins M through the input's full spec.
     const bool output_sharded = operation_attributes.output_mem_config.value_or(input.memory_config()).is_sharded();
+    // The factories fold the input's upper dims into its rows, so an interleaved input is keyed by its row width:
+    // one program serves every split of the rows into those dims, such as a VAE's [1, h, w, C] at every h.
     return ttsl::hash::hash_objects_with_default_seed(
         operation_attributes,
-        (input.is_sharded() || output_sharded) ? full_spec(input) : operations::common::hash_spec_without_rows(input),
+        (input.is_sharded() || output_sharded) ? full_spec(input) : operations::common::hash_spec_row_width(input),
         tensor_args.weight_tensor.tensor_spec(),
         spec_without_rows(tensor_args.bias_tensor),
         spec_without_rows(tensor_args.optional_input_tensor),
