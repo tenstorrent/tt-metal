@@ -563,6 +563,9 @@ struct Plan {
 #ifndef QSA_KV_SPLIT
 #define QSA_KV_SPLIT 0
 #endif
+#ifndef QSA_XREAD2K
+#define QSA_XREAD2K 0
+#endif
 FORCE_INLINE void gather_full(uint32_t cache, uint32_t pg, uint32_t tr, uint32_t dst) {
     const InterleavedAddrGenFast<true> g{
         .bank_base_address = cache, .page_size = 2048, .data_format = DataFormat::Float16_b};
@@ -588,6 +591,12 @@ FORCE_INLINE void gather_blk(
         // QSA_KV_SPLIT: odd dim tiles on the other NOC (row reads are latency x outstanding-bound per NOC)
         const uint8_t nc = (QSA_KV_SPLIT && (d & 1)) ? 1 - noc_index : noc_index;
         const uint64_t s = g.get_noc_addr(pg * 16 + tr * 8 + d, 0, nc);
+#if QSA_XREAD2K  // bound experiment (wrong results): one 2 KB read per block (a token-contiguous layout's read)
+        if (d == 0) {
+            noc_async_read(s, dst + dofs, 2048, nc);
+        }
+        continue;
+#endif
 #if QSA_XREAD640  // bound experiment (wrong results): one 640 B read per tile instead of two 128 B reads
         noc_async_read(s + (so & 511), dst + d * 2048, 640, nc);
         continue;
