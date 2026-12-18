@@ -39,7 +39,15 @@ void kernel_main() {
                 noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 1);
             }
         }
-        pull<1, 96, 2048>(src);
+#ifdef NEMO_SHARED_W1_BFP
+        if constexpr (role == shared) {
+            const uint64_t w1 = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(3));
+            pull<1, 96, 1088>(w1 + offset * 96 * 1088);
+        } else
+#endif
+        {
+            pull<1, 96, 2048>(src);
+        }
         if constexpr (role == gate && gate_before_shared) {
             for (uint32_t j = 0; j < 2; ++j) {
                 if (eager_shared & (1u << (2 * offset + j))) {

@@ -20,12 +20,12 @@ def pack_group(w, readers):
     return w.reshape(len(w), 8, readers, -1, 32, w.size(-1)).transpose(-1, -2).reshape(len(w), 8, readers, -1, 32)
 
 
-def dense(mesh, readers, *projs):
+def dense(mesh, readers, *projs, dtype=BF16):
     layouts = []
     for matrices in zip(*projs):
         cols = [pack_group(w.unsqueeze(0), readers)[0] for w in matrices]
         layouts.append(torch.cat(cols, 2).reshape(8, -1, 32).transpose(0, 1).reshape(-1, 256))
-    return stream.as_stream_tensor(mesh, layouts, len(layouts[0]), BF16, None)
+    return stream.as_stream_tensor(mesh, layouts, len(layouts[0]), dtype, None)
 
 
 @cache

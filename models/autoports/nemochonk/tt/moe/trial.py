@@ -53,6 +53,7 @@ def main():
         choices=("w1", "shared", "all"),
         help="Round weights before BF16 upload in this accuracy study only",
     )
+    p.add_argument("--test-w1", action="store_true", help="Layer-only BFP8_B shared W1 reader")
     p.add_argument("--dual", action=argparse.BooleanOptionalAction, default=MoE.dual)
     p.add_argument("--input-groups", action=argparse.BooleanOptionalAction, default=MoE.input_groups)
     p.add_argument("--small-groups", type=int, choices=(0, 16, 32), default=Pipeline.small_groups)
@@ -148,6 +149,9 @@ def main():
             and not (a.pairs or a.block)
         ):
             p.error("Split expert prefill needs 32-row partition groups, four phases and four projection panels")
+    if a.test_w1 and a.check != "tt.moe.check":
+        p.error("Shadow W1 weights are only available for the single-token layer test")
+    MoE.test_w1 = a.test_w1
     MoE.dual = a.dual
     MoE.input_groups = a.input_groups
     MoE.pipeline = a.pipeline

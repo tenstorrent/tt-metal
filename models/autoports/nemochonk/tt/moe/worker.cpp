@@ -90,6 +90,9 @@ void kernel_main() {
         emit<16>();
         cb_pop_front(0, cols);
         if constexpr (role == shared) {
+#ifdef NEMO_SHARED_W1_BFP
+            reconfig_data_format<SrcOrder::Reverse>(2, 3);
+#endif
             matmul_init(2, 3);
             cb_wait_front(2, 32);
             for (uint32_t c = 0; c < 3; ++c) {

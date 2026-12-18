@@ -1,4 +1,4 @@
-Current item: Integrate split expert decode, prefill and accuracy probes | Started 2026-12-18T14:58:47Z | Next: Bound faster single-user shared weights | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Measure BFP8_B shared W1 on the active decode path | Started 2026-12-18T15:00:33Z | Next: Resolve routed precision and speed tradeoffs | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1200,3 +1200,7 @@ Two-pass estimate 0.09 h study, 0.8 h integration if justified. A maximum per 32
 14:57 UTC. 1797605713 66ce7401f7 full GPQA KV capacity B16 matched every one of 503316480 logits from 1797599699 T4096 across four windows. 1797605804 66ce7401f7 B1 split expert passes verified storage and fp32 layer checks at L5/27/61. First configuration 114.097/114.238/113.937 µs each, roughly neutral standalone. Continue for capacity and B16. Combine score blending and screening (0.07 h), est. 4224 × 61 clocks / 1350 / 512 = 0.37 µs at P811008. Also compare early stream (0.12 h), up to 2.16 µs reduction in DRAM floor, CPU passed 48980 position progressions, exhaustive 1M start alignment and 18041344 deferred score words. Require exact residuals and winners at real offsets.
 
 14:58 UTC. Split weights end-to-end probe estimate 0.12 h plus device queue. B1 near neutral at 114 µs standalone. Full-trajectory upper bounds from 896 B reads are 0.161 ms/step at B1 and 1.95 ms at the previous B16 union. The phase split changes accumulation order, so measure the observed expert union and full fp32 KL. Preserve all the split-layout requirements at dispatch. Only 32-row partitioned experts, four phases and 4-panel projection are implemented for prompt. The 128-row served minimum satisfies the partition requirement.
+
+15:00 UTC. 1797605836 8873dd49dd HTTP at 128/4096/32768 in, 128 out. TTFT 0.066864/0.559056/4.777459 s, decode 133.2655/130.1225/126.3474 tokens/s/user, no preemptions and 0/762 host steps. Improvement vs 1797599793 +1.73/+2.10/+2.12 tokens/s/user with TTFT change −1.46/+3.33/+11.93 ms. Keep the B1 schedule through the precision experiments. Still 177 ms over the 32K TTFT request.
+
+Shared W1 test estimate 0.10 h. A shadow tensor solely for layer testing saves 32 × 96 × 960 / 512000 = 5.76 µs/layer of reads. The 113–114 µs step has <20 µs of remaining overlap-free time by the stage report, so test whether the saved bytes reduce critical-path duration before changing prefill or batched readers. If hardware unpack differs from the CPU rounding model, require new served accuracy checks.

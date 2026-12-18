@@ -84,6 +84,7 @@ class Workers:
         bias_words=None,
         delegates=None,
         dual=False,
+        short_w1=None,
     ):
         role = self.role
         rt = ttnn.RuntimeArgs()
@@ -94,7 +95,7 @@ class Workers:
                 bank,
                 r,
                 weights.buffer_address() if weights is not None else 0,
-                0,
+                short_w1.buffer_address() if short_w1 is not None else 0,
                 *b.noc_xy,
                 selected.buffer_address(),
                 *[w.buffer_address() for w in expert_weights],
@@ -140,7 +141,11 @@ class Workers:
 
         cbs = [
             cb(0, BF16, 64, 24 if role == EXPERT else 192 if role == GATE and correction else 96, tiny=True),
-            source(1, 240) if role == EXPERT else cb(1, BF16, 2048, 96),
+            source(1, 240)
+            if role == EXPERT
+            else cb(1, layout.BFP, 1088, 96)
+            if short_w1 is not None
+            else cb(1, BF16, 2048, 96),
             cb(16, ttnn.float32, 128, 1, tiny=True) if role == GATE else cb(16, BF16, 64, 1, tiny=True),
         ]
         if role == SHARED:
@@ -255,6 +260,7 @@ class MoE:
     input_groups = False
     dual = False
     emulate_shared = None
+    test_w1 = False
 
     def __init__(self, mesh, ckpt, index, cache=None):
         self.mesh = mesh
@@ -293,6 +299,9 @@ class MoE:
             layout.dense(mesh, 2, [raw("gate.weight")] * 4),
             layout.dense(mesh, 3, [raw("routed_expert_down_proj.weight")] * 4),
         ]
+        self.short_w1 = None
+        if self.test_w1:
+            self.short_w1 = layout.dense(mesh, 4, raw("shared_experts.w1.weight").chunk(4, 0), dtype=layout.BFP)
         self.dual = type(self).dual
         self.input_groups = type(self).input_groups or self.dual
         if self.dual:
@@ -404,6 +413,7 @@ class MoE:
                         self.router.bias_words if worker is gate and self.schedule & 12288 else None,
                         relays.get(worker),
                         self.dual,
+                        self.short_w1 if worker is shared else None,
                     )
                 )
             defines = [("NEMO_MOE_SCHEDULE", str(self.schedule))]
@@ -417,6 +427,8 @@ class MoE:
                 if self.schedule & (1 << 31) and Path(kernel.kernel_source).name in {"route.cpp", "route_upper.cpp"}:
                     assert ((self.schedule >> 12) & 3) < 2
                     kernel.defines = [*kernel.defines, ("NEMO_BISECT", "1")]
+                if self.short_w1 is not None and Path(kernel.kernel_source).name in {"weights.cpp", "worker.cpp"}:
+                    kernel.defines = [*kernel.defines, ("NEMO_SHARED_W1_BFP", "1")]
                 if self.dual and Path(kernel.kernel_source).name in {"weights.cpp", "worker.cpp"}:
                     kernel.defines = [*kernel.defines, ("NEMO_SPLIT_EXPERT", "1")]
                 if self.input_groups and Path(kernel.kernel_source).name == "worker.cpp":
@@ -454,6 +466,7 @@ class MoE:
             self.router.bias,
             self.gamma,
             *self.dense,
+            *([self.short_w1] if self.short_w1 is not None else []),
             *self.up,
             *self.down,
             x,
