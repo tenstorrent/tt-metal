@@ -16,6 +16,39 @@ from .teacher import Teacher
 
 
 class TeacherTest(unittest.TestCase):
+    @patch.object(http_replay, "VOCAB", 3)
+    def test_running_output_identity(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", INKLING_HTTP_REPLAY=temp):
+            root = Path(temp)
+            records = [dict(prompt_token_ids=[1, 2], token_ids=[2, 0])]
+            (root / "inputs.json").write_text(json.dumps(dict(records=records, vocab=3)))
+            worker = Teacher(None, None, False)
+            p = SimpleNamespace(extra_args={"inkling_replay": 0}, max_tokens=2, temperature=0, ignore_eos=True)
+            ids = []
+
+            def update(out, slot=0, prompt=(1, 2)):
+                worker.update_state(SimpleNamespace(batch_size=1, added=[(slot, p, prompt, out)]))
+
+            update(ids)
+            ids.append(worker.apply(torch.tensor([[1.0, 2.0, 3.0]])).argmax().item())
+            worker.update_state(SimpleNamespace(batch_size=0, added=[]))
+            with self.assertRaises(ValueError):
+                update(ids.copy())
+            with self.assertRaises(ValueError):
+                update(ids, slot=1)
+            with self.assertRaises(ValueError):
+                update(ids, prompt=(2, 1))
+            ids[0] = 1
+            with self.assertRaises(ValueError):
+                update(ids)
+            ids[0] = 2
+            update(ids)
+            ids.append(worker.apply(torch.tensor([[3.0, 1.0, 2.0]])).argmax().item())
+            self.assertEqual(ids, [2, 0])
+            self.assertEqual(http_replay.scores(root, 0, 2).tolist(), [[1, 2, 3], [3, 1, 2]])
+            with self.assertRaises(ValueError):
+                update(ids)
+
     def test_round_trip(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(http_replay, "VOCAB", 3):
             root = Path(temp)

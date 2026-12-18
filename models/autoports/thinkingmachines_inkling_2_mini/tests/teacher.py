@@ -25,9 +25,30 @@ class Teacher:
     def update_state(self, batch_update):
         if batch_update is None:
             return
-        for slot, params, prompt, _ in batch_update.added:
+        for slot, params, prompt, generated in batch_update.added:
             index = (params.extra_args or {}).get("inkling_replay")
             if index is None:
+                continue
+            # TT can temporarily evict the row between prefill and
+            # decode. Its cached request retains the running output
+            # list. A new request can never resume an existing stream.
+            if self.active is not None and generated is self.running:
+                record = self.records[self.next]
+                if (
+                    slot != 0
+                    or batch_update.batch_size != 1
+                    or index != self.next
+                    or params is not self.params
+                    or params.temperature != 0
+                    or not params.ignore_eos
+                    or params.max_tokens != len(self.active)
+                    or list(prompt) != record["prompt_token_ids"]
+                    or list(generated) != self.active[: self.cursor]
+                ):
+                    raise ValueError(
+                        f"Invalid replay reattachment at {self.next}:{self.cursor} with {len(generated)} committed tokens"
+                    )
+                print("Replay reattached", self.next, self.cursor, flush=True)
                 continue
             if self.active is not None or slot or batch_update.batch_size != 1 or index != self.next:
                 raise ValueError("Replay requests must be serial and in manifest order")
@@ -40,6 +61,10 @@ class Teacher:
             self.temp = self.path.with_suffix(".partial")
             if self.temp.exists() or self.path.exists():
                 raise FileExistsError(self.path)
+            if generated:
+                raise ValueError("New replay stream already has generated tokens")
+            self.running = generated
+            self.params = params
             self.active = record["token_ids"]
             self.cursor = 0
             self.scores = np.lib.format.open_memmap(
@@ -65,5 +90,6 @@ class Teacher:
             del self.scores
             self.temp.rename(self.path)
             self.active = None
+            self.running = self.params = None
             self.next += 1
         return logits
