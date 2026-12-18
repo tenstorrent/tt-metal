@@ -34,6 +34,9 @@ sys.path.insert(0, HERE)
 from qwen4_ref import Qwen4Ref, ngram_ids, rope_cos_sin  # noqa: E402
 from weights import TP, Qwen4Weights  # noqa: E402
 
+sys.path.insert(0, os.path.join(HERE, "..", "..", "..", ".."))  # tt-metal root (models.demos helpers)
+from prefill_hc import PrefillHC  # noqa: E402
+
 BF16, FP32, BFP8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
 TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
 DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -161,6 +164,8 @@ class Qwen4Prefill:
         self.dbg = None  # dict -> intermediates are kept for tests
         # exact-state GDN scan: measured o gain 0.9965 vs 0.9955, state rel err 0.0037 vs 0.0043 (layer 0)
         self.gdn_exact_state = os.environ.get("QWEN4_PF_GDN_EXACT", "1") == "1"
+        # HC as custom programs (tt/prefill_hc.py) with QWEN4_PF_HC=1 (default after validation)
+        self.hcp = PrefillHC(mesh, self.cfg, self.cfg.eps) if os.environ.get("QWEN4_PF_HC", "0") == "1" else None
         self._prep_weights()
 
     # -- small helpers ---------------------------------------------------------------------------------------
@@ -670,8 +675,6 @@ class Qwen4Prefill:
             o += n
             r += nblk_e[e] * Mb
             b += nblk_e[e]
-        inv = np.zeros((K, Tp), dtype=np.int64)
-        inv[:, :T] = pos_of.reshape(T, K).T
         self.T("moe_experts")
         x_rm = ttnn.reshape(ttnn.to_layout(ttnn.typecast(xm, BF16), RM), [Tp, c.hidden])
         gi = self.up(torch.as_tensor(gidx, dtype=torch.int32).reshape(1, R), ttnn.uint32, RM)
@@ -710,8 +713,27 @@ class Qwen4Prefill:
             dtype=BF16,
         )
         self.T("moe_e_weight_gather")
+        if os.environ.get("QWEN4_PF_PCR", "0") == "1":
+            # each token's 8 expert rows read in place from the expert-major rows (combine_row_index) and
+            # weighted-summed in one program (bf16 rows and weights, fp32 accumulation)
+            dn_rm = ttnn.reshape(ttnn.to_layout(dn, RM), [R, c.hidden])
+            inv_tk = np.zeros((Tp, K), dtype=np.int64)
+            inv_tk[:T] = pos_of.reshape(T, K)
+            inv_tk[T:] = inv_tk[0]  # pad rows: valid rows with weight 0
+            ri = self.up(torch.as_tensor(inv_tk, dtype=torch.int32).reshape(1, 1, Tp, K), ttnn.uint32, RM)
+            wk = np.zeros((Tp, K), dtype=np.float32)
+            wk[:T] = wts
+            wkd = self.up(torch.as_tensor(wk).reshape(1, 1, Tp, K), BF16, RM)
+            self.T("moe_e_sum")
+            routed = ttnn.experimental.deepseek_prefill.post_combine_reduce(
+                dn_rm, wkd, expert_dim=3, output_memory_config=DRAM, combine_row_index=ri
+            )  # [1,1,Tp,2048] bf16 TILE
+            self.T("moe_post")
+            return ttnn.add(ttnn.typecast(routed, FP32), sh)
         # gather each token's 8 expert rows back (bf16), then the routing-weighted sum in fp32
         dn_rm = ttnn.reshape(ttnn.to_layout(dn, RM), [R, c.hidden])
+        inv = np.zeros((K, Tp), dtype=np.int64)
+        inv[:, :T] = pos_of.reshape(T, K).T
         ii = self.up(torch.as_tensor(inv, dtype=torch.int32).reshape(1, K * Tp), ttnn.uint32, RM)
         g = ttnn.reshape(ttnn.embedding(ii, dn_rm, layout=TILE, dtype=BF16), [K, 1, Tp, c.hidden])
         wk = np.zeros((K, 1, Tp, 1), dtype=np.float32)
@@ -778,8 +800,16 @@ class Qwen4Prefill:
 
     def _chunk(self, tokens, slot, p0, want_logits, all_logits, ctx):
         h = self.prepare(tokens, slot, p0, ctx)
-        for li in range(self.cfg.n_layers):
-            h = self.layer(li, h, ctx)
+        if self.hcp is None:
+            for li in range(self.cfg.n_layers):
+                h = self.layer(li, h, ctx)
+        else:
+            hp = (h, None, None)
+            for li in range(self.cfg.n_layers):
+                hp = self.layer_p(li, hp, ctx)
+            if not want_logits:
+                return None
+            h = self.hcp.combine(*hp)
         if not want_logits:
             return None
         return self.head(h, ctx, all_logits)
@@ -803,23 +833,70 @@ class Qwen4Prefill:
         return h
 
     def layer(self, li, h, ctx, dbg=None):
+        """One layer on a materialized hyper state h; returns the materialized output (h may be updated in place)."""
+        if self.hcp is None:
+            return self._layer_ops(li, h, ctx, dbg)
+        h, y, inj = self.layer_p(li, (h, None, None), ctx, dbg)
+        return self.hcp.combine(h, y, inj)
+
+    def layer_p(self, li, hp, ctx, dbg=None):
+        """hp = (h, y, inj4): hyper state with the previous block's combine pending (y = None: none). Returns the
+        same form; the pending combine is fused into the next HC norm program. h is updated in place."""
+        c = self.cfg
+        h, y, inj = hp
+        T, slot, fresh, p0 = ctx["T"], ctx["slot"], ctx["fresh"], ctx["p0"]
+        lw = self.W.layers[li]
+        if lw.ple is not None:
+            if y is not None:
+                h = self.hcp.combine(h, y, inj)
+                y = inj = None
+            h = self._ple_layer(li, lw, h, ctx)
+            if dbg is not None:
+                dbg["ple_out"] = ttnn.clone(h)
+        self.T("attn_hc")
+        xa, inj = self.hcp.mix(lw.attn_hc, h, y, inj)
+        if lw.kind == "gdn":
+            self.T("gdn_proj")
+            ya = self.gdn(li, lw.attn, xa, T, slot, fresh, ctx["rowmask"])
+        else:
+            self.T("qsa")
+            ya = self.qsa(li, lw.attn, xa, T, p0, ctx["pt_row"], ctx)
+        self.T("attn_allreduce")
+        ya = self.allreduce(ya)
+        self.T("mlp_hc")
+        xm, inj_m = self.hcp.mix(lw.mlp_hc, h, ya, inj)
+        self.T("moe_router_shared")
+        ym = self.moe(li, lw.moe, xm, T)
+        self.T("moe_allreduce")
+        ym = self.allreduce(ym)
+        self.T("combine")
+        if dbg is not None:
+            dbg.update(attn_in=xa, attn_out=ya, moe_in=xm, moe_out=ym)
+        return h, ym, inj_m
+
+    def _ple_layer(self, li, lw, h, ctx):
+        c = self.cfg
+        T, slot, fresh = ctx["T"], ctx["slot"], ctx["fresh"]
+        self.T("ple_host")
+        Tp = ctx["Tp"]
+        if fresh or slot not in self.S.ple_ctx:
+            pctx = torch.full((c.ngram_size - 1,), c.eos, dtype=torch.long)
+        else:
+            pctx = self.S.ple_ctx[slot]
+        mult, sizes, offs, _, _ = self.ref._ple_meta(li)
+        ids = ngram_ids(ctx["pad_tok"], pctx, mult, sizes, offs, c.eos, c.ngram_size, c.heads_per_ngram)
+        pe = self.ref.ple_lookup(li, ids).reshape(Tp, -1)
+        self.S.ple_ctx[slot] = torch.cat([pctx, ctx["tok_t"]])[-(c.ngram_size - 1) :].clone()
+        self.T("ple")
+        pe_d = self.up(pe.reshape(1, 1, Tp, -1), BF16)
+        return self.ple(li, lw.ple, h, pe_d, T, slot, fresh)
+
+    def _layer_ops(self, li, h, ctx, dbg=None):
         c = self.cfg
         T, slot, fresh, p0 = ctx["T"], ctx["slot"], ctx["fresh"], ctx["p0"]
         lw = self.W.layers[li]
         if lw.ple is not None:
-            self.T("ple_host")
-            Tp = ctx["Tp"]
-            if fresh or slot not in self.S.ple_ctx:
-                pctx = torch.full((c.ngram_size - 1,), c.eos, dtype=torch.long)
-            else:
-                pctx = self.S.ple_ctx[slot]
-            mult, sizes, offs, _, _ = self.ref._ple_meta(li)
-            ids = ngram_ids(ctx["pad_tok"], pctx, mult, sizes, offs, c.eos, c.ngram_size, c.heads_per_ngram)
-            pe = self.ref.ple_lookup(li, ids).reshape(Tp, -1)
-            self.S.ple_ctx[slot] = torch.cat([pctx, ctx["tok_t"]])[-(c.ngram_size - 1) :].clone()
-            self.T("ple")
-            pe_d = self.up(pe.reshape(1, 1, Tp, -1), BF16)
-            h = self.ple(li, lw.ple, h, pe_d, T, slot, fresh)
+            h = self._ple_layer(li, lw, h, ctx)
             if dbg is not None:
                 dbg["ple_out"] = h
         self.T("attn_hc")
@@ -849,12 +926,25 @@ class Qwen4Prefill:
     def head(self, h, ctx, all_logits=False):
         T = ctx["T"]
         self.T("head")
-        if all_logits:
-            hs = h
+        if self.hcp is None:
+            if all_logits:
+                hs = h
+            else:
+                hs = ttnn.to_layout(self.rows_rm(ttnn.to_layout(h, RM), T - 1, T), TILE)
+            mixed, _ = self.hc_mix(self.W.final_hc, hs, with_inject=False)
+            mixed = ttnn.typecast(mixed, BF16)
+            r_last = 0
         else:
-            hs = ttnn.to_layout(self.rows_rm(ttnn.to_layout(h, RM), T - 1, T), TILE)
-        mixed, _ = self.hc_mix(self.W.final_hc, hs, with_inject=False)
-        lg = self.mm(ttnn.typecast(mixed, BF16), self.W.lm_head, dtype=FP32)  # [1,1,R,V/2] per chip
+            if all_logits:
+                hs, r_last = h, None
+            else:  # the 32-row tile block holding the last row (the HC programs work on whole tile rows)
+                r0 = (T - 1) // 32 * 32
+                hs = ttnn.slice(h, [0, 0, r0, 0], [1, 1, r0 + 32, h.shape[-1]])
+                r_last = T - 1 - r0
+            mixed, _ = self.hcp.mix(self.W.final_hc, hs, with_inject=False)
+        lg = self.mm(mixed, self.W.lm_head, dtype=FP32)  # [1,1,R,V/2] per chip
         lg_t = ttnn.to_torch(lg, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=-1))
-        R = T if all_logits else 1
-        return lg_t.reshape(-1, lg_t.shape[-1])[:R].float()
+        lg_t = lg_t.reshape(-1, lg_t.shape[-1])
+        if all_logits:
+            return lg_t[:T].float()
+        return lg_t[r_last : r_last + 1].float()
