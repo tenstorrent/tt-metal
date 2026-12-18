@@ -500,13 +500,16 @@ double gather_rd_us(uint32_t tpp, uint32_t tb, int rd_noc, bool row4) {
     return XAG_RD_US * (XAG_RD_INS[tpp] + double(tpp) * cm * XAG_RD_CMD_INS[tpp]) / XAG_RD_INS[2];
 }
 
-LoopCosts fused_ag_loops(uint32_t tpp, uint32_t tb) {
+LoopCosts fused_ag_loops(uint32_t tpp, uint32_t tb, const RingGeo* ring) {
     LoopCosts c = LoopCosts::ag(tpp, tb);
-    // GCL6 (DESIGN.md 2.80, §4 GCL6-1): debug hook CCL_PLRD=1 (A / B) ranks the placement by the packet time fused_of
-    // charges it: the 2-tile reader with its NoC1 split (gather_rd_us; LoopCosts::ag keeps the stamped 2-tile loop), the
-    // NoC1 senders with the incoming payload writes on their links (rx_wr_flits). Off by default: on the Galaxy it moves
-    // q_gdn_out bf16 4096 to NoC1 senders, measured slower there (GCL3 292054: 860 vs 743 us)
-    if (debug::get_or("CCL_PLRD", "") == "1") {
+    // GCL6 (DESIGN.md 2.80, §4 GCL6-1): the placement ranked by the packet time fused_of charges it: the 2-tile reader
+    // with its NoC1 split (gather_rd_us; LoopCosts::ag keeps the stamped 2-tile loop), the NoC1 senders with the incoming
+    // payload writes on their links (rx_wr_flits). On QB2's ring only: on a Galaxy group it moves q_gdn_out bf16 4096
+    // to NoC1 senders priced 0.239 us per packet, measured slower (GCL3 292054: 860 vs 743 us), so one Galaxy NoC1 sender
+    // term is still missing and the Galaxy keeps GCL3's ranking. Debug hook CCL_PLRD=1 / 0 forces it on / off (A / B)
+    const std::string h = debug::get_or("CCL_PLRD", "");
+    const bool on = h.empty() ? (ring != nullptr && !ring->galaxy) : h == "1";  // (QB2's ring; any Galaxy group: off)
+    if (on) {
         if (tpp == 2) {
             c.ret_us = {0.0, gather_rd_us(2, tb, 1) - gather_rd_us(2, tb, 0)};
         }
@@ -856,7 +859,7 @@ AgPrice price_ag(
                 gx = std::max(gx, c.cfg.grid_x);
                 gy = std::max(gy, c.cfg.grid_y);
             }
-            const LoopCosts lc = fused_ag_loops(tpp_f, tb);  // (GCL6: CCL_PLRD)
+            const LoopCosts lc = fused_ag_loops(tpp_f, tb, ring);  // (GCL6: the consistent ranking on the 4-die ring)
             const auto pl_w = choose_workers(*ring, *geo, {gx, gy}, ring->L, lc);
             tp = pl_w.t_pair;
             // GCL3 (DESIGN.md 2.55): the chosen placement's reader at its counted cost on its NoC, the KRN NoC1 split

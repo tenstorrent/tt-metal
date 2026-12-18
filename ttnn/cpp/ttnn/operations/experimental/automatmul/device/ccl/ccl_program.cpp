@@ -547,7 +547,7 @@ AgPlan plan_fused_ag(
     // X9 (X8-3): the gather workers placed by choose_workers with the gather's loops (distinct rows + NoC0 senders
     // where the plan leaves a free column)
     // GCL3: the loops at the plan's packet size and x's tile bytes (the price's placement)
-    const auto pl = choose_workers(ring, geo, used_of(p->chunks), ring.L, fused_ag_loops(pr.tpp, hw::dt_tile_bytes(epi.idt, 32)));  // (GCL6: price_ag's)
+    const auto pl = choose_workers(ring, geo, used_of(p->chunks), ring.L, fused_ag_loops(pr.tpp, hw::dt_tile_bytes(epi.idt, 32), &ring));  // (GCL6: price_ag's)
     out.cores = pl.cores;
     out.noc = pl.noc;
     out.t_pkt = pl.t_pair;

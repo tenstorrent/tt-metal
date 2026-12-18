@@ -175,10 +175,11 @@ struct LoopCosts {  // choose_workers' snd_us / rd_us / ret_us (defaults: the de
     // the receiving die's DRAM through each bank's NoC1 door, acked, as fast as the neighbour sends); 0: not counted
     int rx_wr_flits = 0;
 };
-// GCL6 (DESIGN.md 2.80): the fused gather's loops for its placement (choose_workers): LoopCosts::ag; debug hook
-// CCL_PLRD=1 (A / B) also ranks the 2-tile reader by its counted cost on its NoC (the NoC1 split under the fabric bit,
-// gather_rd_us), the cost fused_of charges the chosen placement
-LoopCosts fused_ag_loops(uint32_t tpp, uint32_t tb);
+// GCL6 (DESIGN.md 2.80): the fused gather's loops for its placement (choose_workers): LoopCosts::ag, ranked by the
+// packet time fused_of charges (the 2-tile reader's NoC1 split, gather_rd_us; NoC1 senders against the incoming payload
+// writes) on QB2's 4-die ring; on any Galaxy group (either axis) GCL3's ranking, because one Galaxy NoC1 sender term is still
+// missing (§4 GCL6-1). A property of the call's topology (ring), not of a die. Debug hook CCL_PLRD=1 / 0 forces either
+LoopCosts fused_ag_loops(uint32_t tpp, uint32_t tb, const RingGeo* ring = nullptr);
 struct PlaceRow {
     std::string place;  // "row" | "rows"
     int noc = 0;
