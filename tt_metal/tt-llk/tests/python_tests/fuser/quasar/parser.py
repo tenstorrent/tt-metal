@@ -58,6 +58,7 @@ from helpers.llk_params import (
     ReduceDimension,
     ReducePool,
 )
+from helpers.tile_shape import reduce_dense_output_tile_dims
 from pydantic import Field
 
 from .fpu.datacopy import DatacopyFpu
@@ -343,6 +344,13 @@ PACKER_MAP = {
     "PackUntilize": (PackUntilize, [PACK_NO_L1_ACC]),
 }
 
+
+def DENSE_REDUCE_DIMS(src_a, tile_dims, reduce_dim):
+    tile_r, tile_c = tile_dims
+    out_r, out_c = reduce_dense_output_tile_dims(tile_dims, reduce_dim)
+    return src_a[0] // tile_r * out_r, src_a[1] // tile_c * out_c
+
+
 OUTPUT_DIMS = {
     "Elwadd": ELTWISE_DIMS,
     "Elwmul": ELTWISE_DIMS,
@@ -350,7 +358,7 @@ OUTPUT_DIMS = {
     "Datacopy": SRC_A_DIMS,
     "Matmul": MATMUL_DIMS,
     "MatmulNoMop": MATMUL_DIMS,
-    "Reduce": SRC_A_DIMS,
+    "Reduce": DENSE_REDUCE_DIMS,
     "ReduceBlockMaxRuntime": SRC_A_DIMS,
     "SubBcastColCustom": SRC_A_DIMS,
     "TransposeDest": SRC_A_DIMS,
@@ -527,6 +535,14 @@ class FpuMathSchema(FpuMathSchemaBase):
     _fpu_map: ClassVar = FPU_MAP
     _unpacker_map: ClassVar = UNPACKER_MAP
     _output_dims: ClassVar = OUTPUT_DIMS
+
+    def get_output_dimensions(self, operands):
+        if self.operation != "Reduce":
+            return super().get_output_dimensions(operands)
+        src_a = operands.get(self.in0)
+        return DENSE_REDUCE_DIMS(
+            src_a.dimensions, src_a.tile_shape.tile_dims, self.reduce_dim
+        )
 
 
 class QuasarUnarySfpuMathSchema(UnarySfpuMathSchema):

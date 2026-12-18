@@ -48,7 +48,7 @@ class ReduceFpu(Fpu):
             config, compute_unit, cfg_type="AluCfgType::DEFAULT"
         ) + (
             f"// Operation {stage}: Reduce {reduce_dim_cpp} FPU\n"
-            f"_llk_math_reduce_init_<{pool_type_cpp}, {reduce_dim_cpp}, {dest_acc}, {math_fidelity}>"
+            f"_llk_math_reduce_init_<{pool_type_cpp}, {reduce_dim_cpp}, {dest_acc}, {math_fidelity}, true /*DENSE_TILES*/>"
             f"({src_a_format}, {src_b_format}, {compute_unit.src_a.tile_shape.cpp_value});\n"
         )
 

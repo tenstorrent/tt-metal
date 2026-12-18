@@ -20,11 +20,18 @@
  * @tparam EN_32BIT_DEST: Set to true to use 32bit destination register mode
  * @tparam math_fidelity: Only works for AVG/SUM pool types,  0 = LoFi, 2 = HiFi2, 3 = HiFi3, 4 = HiFi4 - controls
  * precision of multiplication
+ * @tparam dense_tiles: REDUCE_COL only. Write the 1-row result in the compact Dest layout of a 1x32 (or 16x16) output
+ * tile; pack with that output tile shape. Default false keeps the layout of the input tile.
  * @param operandA: The input operand Data Flow Buffer identifier
  * @param operandB: The scaler input operand Data Flow Buffer identifier
  *
  */
-template <PoolType pool_type, ReduceDim reduce_dim, const bool EN_32BIT_DEST, ckernel::MathFidelity math_fidelity>
+template <
+    PoolType pool_type,
+    ReduceDim reduce_dim,
+    const bool EN_32BIT_DEST,
+    ckernel::MathFidelity math_fidelity,
+    const bool dense_tiles = false>
 inline void llk_math_reduce_init(const std::uint32_t operandA, const std::uint32_t operandB) {
     const std::uint32_t operandA_id = get_operand_id(operandA);
     const std::uint32_t operandB_id = get_operand_id(operandB);
@@ -51,7 +58,8 @@ inline void llk_math_reduce_init(const std::uint32_t operandA, const std::uint32
     };
 
     _configure_alu_cfg_<AluCfgType::DEFAULT, EN_32BIT_DEST>(alu_format(srcA_format), alu_format(srcB_format));
-    _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity>(srcA_format, srcB_format, tensor_shape);
+    _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity, dense_tiles>(
+        srcA_format, srcB_format, tensor_shape);
 }
 
 /**

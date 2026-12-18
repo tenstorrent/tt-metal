@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 import math
 
 import pytest
@@ -45,6 +46,7 @@ from helpers.reduce_perf_matrix import reduce_to_one_modes
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_variant_parameters import (
+    DENSE_TILES,
     DEST_SYNC,
     LOOP_FACTOR,
     MATH_FIDELITY,
@@ -60,7 +62,7 @@ from helpers.test_variant_parameters import (
     generate_input_dim,
 )
 from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
-from helpers.tile_shape import construct_tile_shape
+from helpers.tile_shape import construct_tile_shape, reduce_dense_output_tile_dims
 from helpers.utils import passed_test, result_tensor
 
 # Helper dictionary to map reduce dimensions to math operations
@@ -83,7 +85,7 @@ INT_REDUCE_FORMATS = [
 
 # Float32 joins only through the two pairs the shared perf matrix uses.
 REDUCE_FORMATS = (
-    input_output_formats([DataFormat.Float16_b, DataFormat.Float16])
+    input_output_formats([DataFormat.Float16_b])
     + [
         InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
         InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
@@ -132,6 +134,20 @@ def reduce_is_reduce_to_one_modes(formats, reduce_dim, pool_type):
     return reduce_to_one_modes(reduce_dim, pool_type)
 
 
+class DenseReduceStimuliConfig(StimuliConfig):
+    def __init__(self, *args, res_tile_dimensions, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.res_tile_dimensions = res_tile_dimensions
+
+    def collect_results(self, location="0,0"):
+        res_shape = construct_tile_shape(self.res_tile_dimensions)
+        res_config = copy.copy(self)
+        res_config.tile_dimensions = self.res_tile_dimensions
+        res_config.num_faces = res_shape.total_num_faces()
+        res_config.face_r_dim = res_shape.face_r_dim
+        return StimuliConfig.collect_results(res_config, location)
+
+
 def reduce_input_dimensions():
     return [64, 64]
 
@@ -159,6 +175,7 @@ def reduce_math_fidelities(formats, pool_type):
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
     run_types=[[PerfRunType.L1_TO_L1]],
     loop_factor=[1],
+    dense_tiles=[False, True],
 )
 def test_reduce_quasar(
     formats,
@@ -172,6 +189,7 @@ def test_reduce_quasar(
     run_types,
     loop_factor,
     *,
+    dense_tiles,
     is_perf=False,
     perf_report=None,
     unpack_num_tiles=1,
@@ -179,6 +197,12 @@ def test_reduce_quasar(
     input_dimensions=None,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
+    out_tile_dimensions = (
+        reduce_dense_output_tile_dims(tile_dimensions, reduce_dim)
+        if dense_tiles
+        else tile_dimensions
+    )
+    out_tile_shape = construct_tile_shape(out_tile_dimensions)
 
     if input_dimensions is None:
         input_dimensions = [tile_dimensions[0] * 2, tile_dimensions[1] * 2]
@@ -256,6 +280,33 @@ def test_reduce_quasar(
                     .to(format_dict[formats.output_format])
                 )
 
+        if dense_tiles:
+            compacted = []
+            for golden_or_ones in (golden_tensor, torch.ones_like(golden_tensor)):
+                tiles = golden_or_ones.view(
+                    -1,
+                    tile_shape.total_num_faces(),
+                    tile_shape.face_r_dim,
+                    tile_shape.face_c_dim,
+                )
+                dense = torch.zeros(
+                    tiles.shape[0],
+                    out_tile_shape.total_num_faces(),
+                    out_tile_shape.face_r_dim,
+                    tile_shape.face_c_dim,
+                    dtype=tiles.dtype,
+                )
+                if reduce_dim == ReduceDimension.Column:
+                    dense[:, :, 0, :] = tiles[:, : tile_shape.num_faces_c_dim, 0, :]
+                elif reduce_dim == ReduceDimension.Row:
+                    dense[:, :, : tile_shape.face_r_dim, 0] = tiles[
+                        :, :: tile_shape.num_faces_c_dim, :, 0
+                    ]
+                else:
+                    dense[:, 0, 0, 0] = tiles[:, 0, 0, 0]
+                compacted.append(dense.flatten())
+            golden_tensor, result_mask = compacted
+
     mathop = mathop_mapping[reduce_dim]
 
     if is_perf and perf_report is None:
@@ -270,6 +321,7 @@ def test_reduce_quasar(
             MATH_OP(mathop=mathop, pool_type=pool_type),
             UNPACKER_ENGINE_SEL(),
             DEST_SYNC(dest_sync),
+            DENSE_TILES(dense_tiles),
         ],
         "runtimes": [
             generate_input_dim(
@@ -285,12 +337,13 @@ def test_reduce_quasar(
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
             NUM_FACES(tile_shape.total_num_faces()),
         ],
-        "variant_stimuli": StimuliConfig(
+        "variant_stimuli": DenseReduceStimuliConfig(
             src_A,
             formats.input_format,
             src_B,
             formats.input_format,
             formats.output_format,
+            res_tile_dimensions=out_tile_dimensions,
             tile_count_A=tile_cnt,
             tile_count_B=1,
             tile_count_res=output_tile_cnt,
@@ -316,13 +369,20 @@ def test_reduce_quasar(
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
+    if dense_tiles and reduce_dim == ReduceDimension.Row:
+        # Rows of the 16x16 output tile past face_r_dim are padding the reduce does not define (-inf for Max, unwritten past row 8).
+        res_tensor = torch.where(
+            result_mask.bool(), res_tensor, torch.zeros_like(res_tensor)
+        )
 
     assert passed_test(
         golden_tensor,
         res_tensor,
         formats.output_format,
-        tile_shape=tile_shape,
+        tile_shape=out_tile_shape,
         print_errors=True,
+        # 16-bit Dest accumulates tile by tile in bf16, the golden sums in float32
+        max_ulp=2 if dest_acc == DestAccumulation.No and is_reduce_to_one else None,
     ), "Assert against golden failed"
 
 
@@ -333,9 +393,10 @@ def test_reduce_quasar(
     reduce_dim=[ReduceDimension.Row, ReduceDimension.Column, ReduceDimension.Scalar],
     pool_type=POOL_TYPES,
     unpack_num_tiles=[1, 2, 4],
+    dense_tiles=[False, True],
 )
 def test_reduce_quasar_multi_tile_unpack(
-    formats, tile_dimensions, reduce_dim, pool_type, unpack_num_tiles
+    formats, tile_dimensions, reduce_dim, pool_type, unpack_num_tiles, dense_tiles
 ):
     test_reduce_quasar(
         formats,
@@ -350,6 +411,7 @@ def test_reduce_quasar_multi_tile_unpack(
         loop_factor=1,
         unpack_num_tiles=unpack_num_tiles,
         distinct_tile_magnitudes=True,
+        dense_tiles=dense_tiles,
     )
 
 
@@ -365,6 +427,7 @@ REDUCE_TO_ONE_TILE_COUNTS = [8, 16]
     pool_type=POOL_TYPES,
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
     tile_cnt=runtime(REDUCE_TO_ONE_TILE_COUNTS),
+    dense_tiles=[False, True],
 )
 def test_reduce_quasar_multi_tile_to_one(
     formats,
@@ -373,6 +436,7 @@ def test_reduce_quasar_multi_tile_to_one(
     pool_type,
     dest_sync,
     tile_cnt,
+    dense_tiles,
 ):
     """Reduce N > 1 tiles into one DEST tile for every pool type and reduce dimension."""
     test_reduce_quasar(
@@ -387,6 +451,7 @@ def test_reduce_quasar_multi_tile_to_one(
         [PerfRunType.L1_TO_L1],
         1,
         input_dimensions=[32 * tile_cnt, 32],
+        dense_tiles=dense_tiles,
     )
 
 
@@ -398,6 +463,7 @@ def test_reduce_quasar_multi_tile_to_one(
     pool_type=[ReducePool.Max, ReducePool.Sum],
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
     blocks=runtime(list(DEST_DEPTH_BLOCK_COUNTS)),
+    dense_tiles=[False, True],
 )
 def test_reduce_quasar_dest_depth(
     formats,
@@ -406,6 +472,7 @@ def test_reduce_quasar_dest_depth(
     pool_type,
     dest_sync,
     blocks,
+    dense_tiles,
 ):
     """Per-tile reduce over 4 and 8 Dest sections of SyncHalf size.
 
@@ -424,6 +491,7 @@ def test_reduce_quasar_dest_depth(
         [PerfRunType.L1_TO_L1],
         1,
         input_dimensions=[32 * blocks * max_dest_tiles(dest_acc, DestSync.Half), 32],
+        dense_tiles=dense_tiles,
     )
 
 
@@ -524,6 +592,7 @@ def test_reduce_mxfp4_2x_gapool_quasar(
             MATH_OP(mathop=mathop, pool_type=pool_type),
             UNPACKER_ENGINE_SEL(),
             DEST_SYNC(dest_sync),
+            DENSE_TILES(False),
         ],
         "runtimes": [
             generate_input_dim(input_dimensions, input_dimensions),

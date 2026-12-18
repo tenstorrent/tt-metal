@@ -27,7 +27,7 @@ from fuser.l1_operation import L1Operation
 from fuser.pack_node import PackNode
 from fuser.pipeline_plan import dest_tile_capacity, plan_pipeline
 from fuser.sfpu_node import SfpuNode
-from helpers.chip_architecture import ChipArchitecture
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
     AccToDest,
@@ -45,7 +45,11 @@ from helpers.llk_params import (
     UnpackToDest,
 )
 from helpers.tile_constants import DEFAULT_TILE_C_DIM, DEFAULT_TILE_R_DIM
-from helpers.tile_shape import TileShape, construct_tile_shape
+from helpers.tile_shape import (
+    TileShape,
+    construct_tile_shape,
+    reduce_dense_output_tile_dims,
+)
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -880,7 +884,15 @@ class OperationSchemaBase(BaseModel):
                         f"in0 tile shape {src_a_ts.tile_dims} != in1 tile shape "
                         f"{src_b_ts.tile_dims} for {m.operation}"
                     )
-                output_tile_shapes.append(src_a_ts)
+                out_tile_dims = src_a_ts.tile_dims
+                if (
+                    m.operation == "Reduce"
+                    and get_chip_architecture() == ChipArchitecture.QUASAR
+                ):
+                    out_tile_dims = reduce_dense_output_tile_dims(
+                        out_tile_dims, m.reduce_dim
+                    )
+                output_tile_shapes.append(construct_tile_shape(out_tile_dims))
 
         if not output_tile_shapes:
             output_tile_shapes = [
