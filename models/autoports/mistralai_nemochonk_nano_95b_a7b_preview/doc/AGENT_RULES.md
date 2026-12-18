@@ -46,3 +46,5 @@ prefill static CBs stay below. Program landings are program CBs; one-core landin
 - Before committing any kernel change: `python3 tools/check_kernels.py tt/<dir>` (host-only; headers for
   DeviceZone*/DPRINT, balanced brackets, kernels named by the host exist). A sampler build break (e8ee3307138)
   reached every served commit for an hour.
+- Never edit a job script while a job that runs it is queued: bash reads scripts lazily. Give each queued job its
+  own frozen copy (or put the commands inline in the snapjob call).
