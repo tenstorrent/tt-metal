@@ -9,7 +9,7 @@ from ..roofline import VISITS
 from ..stripe.program import buffers
 
 
-def front(mesh, visit, w, states, prior, out, *, mlp):
+def front(mesh, visit, w, states, prior, out, *, mlp, variant=()):
     index = VISITS[visit]
     controlled = 18 <= visit < 42
     groups = 3 if not mlp and (controlled or index % 6 == 5) else 1
@@ -48,11 +48,12 @@ def front(mesh, visit, w, states, prior, out, *, mlp):
             )
         )
         cargs.append((c, args))
+    flags = [(flag, "1") for flag in variant]
     desc = ttnn.ProgramDescriptor(
         kernels=[
             kernel("../wide/reader.cpp", cores, [qkv], ttnn.ReaderConfigDescriptor(), a),
-            kernel("../wide/writer.cpp", cores, [states[0], out], ttnn.WriterConfigDescriptor(), b),
-            kernel("../wide/compute.cpp", cores, [], compute, cargs),
+            kernel("../wide/writer.cpp", cores, [states[0], out], ttnn.WriterConfigDescriptor(), b, flags),
+            kernel("../wide/compute.cpp", cores, [], compute, cargs, flags),
         ],
         cbs=[
             buffer(cores, 0, ttnn.bfloat16, 72),

@@ -60,7 +60,7 @@ def point(net, cache, rows, opts):
 
     raw = load("ids")
     ids = raw[torch.arange(rows) % len(raw)]
-    plan = Prompt(net, cache, rows, 65536)
+    plan = Prompt(net, cache, rows, 65536, variant=opts.variant)
     table = torch.arange((rows + 127) // 128, dtype=torch.int32).flip(0)
     plan.update(ids, 0, table)
     if rows == 32 and opts.isolate:
@@ -98,7 +98,7 @@ def point(net, cache, rows, opts):
     torch.testing.assert_close(last, net.tail.to_host(plan.logits), atol=0, rtol=0)
     floor = fpu_s(prefill_macs(rows).total(), 1350, 4)
     print("prefill", rows, "seconds", median(times), "FPU", floor / median(times), "trials", times)
-    if opts.trace:
+    if opts.trace or opts.parts:
         try:
             print("capturing", rows, flush=True)
             plan.capture(grouped=opts.grouped, exact=opts.exact)
@@ -112,6 +112,24 @@ def point(net, cache, rows, opts):
             print("traced", rows, "seconds", median(times), "FPU", floor / median(times), "trials", times)
         finally:
             plan.close()
+        if opts.parts:
+            base = median(times)
+            parts = {}
+            for stage in t:
+                try:
+                    plan.capture(grouped=opts.grouped, exact=opts.exact, profile=stage)
+                    samples = []
+                    for _ in range(3):
+                        start = perf_counter()
+                        plan.replay()
+                        ttnn.synchronize_device(mesh)
+                        samples.append(perf_counter() - start)
+                    torch.testing.assert_close(last, net.tail.to_host(plan.logits), atol=0, rtol=0)
+                    parts[stage] = median(samples) - base
+                    print("stage_s", rows, stage, round(parts[stage], 6), "samples", samples, flush=True)
+                finally:
+                    plan.close()
+            print("unattributed_s", rows, round(base - sum(parts.values()), 6), flush=True)
 
 
 if __name__ == "__main__":
@@ -123,7 +141,12 @@ if __name__ == "__main__":
     mode.add_argument("--grouped", action="store_true")
     mode.add_argument("--exact", action="store_true")
     p.add_argument("--trace", action="store_true")
+    p.add_argument("--parts", action="store_true")
+    p.add_argument("--scaled", action="store_true")
+    p.add_argument("--variant", nargs="+", choices=("INK_STRIPE_VECTOR", "INK_STRIPE_RATIONAL"), default=())
     args = p.parse_args()
+    if args.scaled and not args.exact:
+        p.error("--scaled needs --exact")
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
@@ -131,7 +154,7 @@ if __name__ == "__main__":
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=384 << 20
     )
     try:
-        model = Backbone(mesh, Checkpoint(CHECKPOINT))
+        model = Backbone(mesh, Checkpoint(CHECKPOINT), scaled=args.scaled)
         kv = [cache_pages(mesh, (max(args.rows) + 127) // 128) for _ in VISITS]
         for rows in args.rows:
             point(model, kv, rows, args)

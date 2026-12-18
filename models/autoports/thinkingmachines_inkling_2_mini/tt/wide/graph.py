@@ -18,7 +18,8 @@ from .program import front
 
 
 class Workspace:
-    def __init__(self, mesh, rows):
+    def __init__(self, mesh, rows, variant=()):
+        self.variant = variant
         if not 32 <= rows <= 2048 or rows % 32:
             raise ValueError(rows)
         self.rows = rows
@@ -63,6 +64,13 @@ class Workspace:
         assert (valid + 31) // 32 * 32 == self.rows
 
         def timed(name, fn, *args, **kw):
+            # A repeated stage measures the extra work on the same live
+            # activation, including the real route distribution.
+            if isinstance(profile, str):
+                fn(*args, **kw)
+                if name == profile:
+                    fn(*args, **kw)
+                return
             if profile is None:
                 fn(*args, **kw)
                 return
@@ -71,7 +79,7 @@ class Workspace:
             ttnn.synchronize_device(mesh)
             profile[name] += perf_counter() - t0
 
-        timed("front_qkv", front, mesh, visit, w, states, prior, self.qkv, mlp=False)
+        timed("front_qkv", front, mesh, visit, w, states, prior, self.qkv, mlp=False, variant=self.variant)
         timed(
             "attention",
             attention,
@@ -107,12 +115,23 @@ class Workspace:
             add_base=not save,
         )
         blocks = states if save else states[:-1]
-        timed("mlp_mix", front, mesh, visit, w, (*blocks, self.residual), prior, self.router, mlp=True)
+        timed(
+            "mlp_mix",
+            front,
+            mesh,
+            visit,
+            w,
+            (*blocks, self.residual),
+            prior,
+            self.router,
+            mlp=True,
+            variant=self.variant,
+        )
         timed(
             "experts",
             experts,
             self.router,
-            [w[k] for k in ("router", "bias", "w13", "w2")],
+            [w[k] for k in ("router", "bias", "w13", "w2", "factors") if k in w],
             self.partial,
             self.rows if dynamic else valid,
             exact=exact,
@@ -134,13 +153,13 @@ class Workspace:
 
 
 class Prompt:
-    def __init__(self, backbone, cache, rows, context, *, dynamic=False):
+    def __init__(self, backbone, cache, rows, context, *, dynamic=False, variant=()):
         self.dynamic = dynamic
         self.trace = None
         self.net = backbone
         self.cache = cache
         self.context = context
-        self.workspace = Workspace(backbone.mesh, rows)
+        self.workspace = Workspace(backbone.mesh, rows, variant)
         self.states = [self.workspace.allocate() for _ in range(10)]
         self.tokens = backbone.tail.replicate(torch.zeros(1, rows, dtype=torch.int32), ttnn.int32)
         self.pages = backbone.tail.replicate(
@@ -180,7 +199,7 @@ class Prompt:
         rows = self.workspace.rows
         x = self.states[0]
         self.net.tail.embed(self.tokens, rows, out=x)
-        if profile is not None:
+        if profile is not None and not isinstance(profile, str):
             ttnn.synchronize_device(self.net.mesh)
         blocks = prior = ()
         entry = None

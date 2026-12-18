@@ -1,4 +1,4 @@
-Current item: compare two-term decode and chunked prefill, then run the same weights through timing sweeps | started 2026-12-18 17:15:32 UTC | next: reduce wide projection and expert costs | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: profile seven wide stages on traced real activations | started 2026-12-18 17:17:25 UTC | next: cut wide residual and controller cost | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -311,3 +311,7 @@ At 92ba17f7f31 all 40 isolated MoE probes passed. Deferring both weight factors 
 Estimate 0.08 h plus queue. Reuse the backbone after a 579-position exact replay to time both batch sizes. This avoids an extra 45–90 s of host packing and upload for each integrated experiment. In CPU sensitivity analysis, rounding only router inputs caused 4,965 changed expert sets, KL mean 0.01306, p95 0.04775 and top-1 96.75%. Four CPU runs took ~0.38 elapsed h including contention, above the 0.15 h estimate. The first routing discrepancy can affect all subsequent layers, so counts do not add across experiments.
 
 Accounting correction for subsequent runs. The older floor columns counted all 201,024 checkpoint output rows, while the unembedding uses 4 × 50,016. Count the replicated input norm, FP32 final query, FP32 gains, FP32 post-reduction convolution taps and FP32 histories, BF16 raw KV history, and a 1 KiB factor read per visit for split-scale experts. The additional split activation does not increase required expert weight bytes. Earlier percentages above retain the earlier accounting for reproducibility.
+
+### Prompt stage timings
+
+Estimate 0.08 h development, 0.06 h device. In a sequence starting at zero, run each stage twice on all 48 visits and subtract the original replay time. Verify logits match exactly on every such trace. This captures routing, traffic and real synchronization with the other stages. The prefill test includes scaled expert weights and the row-distributed striped front. Based on 50 µs saved per 16-token branch in controlled layers, four branch groups and 24 such layers, forecast ~154 ms saved at length 2048. Limited additional gains are possible by tracing host launch overhead at that length.
