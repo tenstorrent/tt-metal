@@ -13994,6 +13994,14 @@ one in1 K block of one receiver's columns. The matmul takes them only with a `Ma
   block until those ended (last worker 31.2 k; tt-metal's lockstep 29.3 k): wk_mcast_r2 1.048 of tt. Now every worker
   reads block 0 from the banks itself in phase 1 (R - 1 extra copies of one block on the channels, priced in ph1), and
   phase 2 skips owner 0's block 0 (no wait for a bit with nothing left to read).
+- **Activation direct (mcast_in0, interleaved; round C, QB2 293438).** With block 0 direct, wk_mcast_r2 went 1.048 ->
+  1.014 of tt; its zones put blocks 1-2 of the activation at ~4.2-4.7 k cycles: every worker takes the owners in K
+  order, so each owner's NIU sends its block to the 15 others one copy after another, and its bit comes only after its
+  own bank read. The peer price now carries that owner term (own blocks x (R - 1) x block bytes / LINK_B), and the plan
+  takes DIRECT (pipe_in0 ct 13: every worker reads every block from the banks itself, K order, 8 blocks in flight, no
+  bits) when its last block lands first: R x the activation on the 8 channels + the door latency, against phase 1 +
+  the bits + phase 2. wk_mcast_r2 (64 KB activation, R 16): 1 MB on the channels, ~2.9 k cycles: DIRECT. A large M
+  (MR 16+) keeps the peer path (R x MBs).
 - **Price of the stream** (t_stream): the first block one turn after the layer starts (the sender's ring is empty then),
   NB - 1 periods, the last block's compute and the pack. Not priced (DESIGN-open GCB5-1): the row links several senders'
   writes share (the per-sender spread above), the end-of-layer barrier's last ack, the producer's DRAM reader.

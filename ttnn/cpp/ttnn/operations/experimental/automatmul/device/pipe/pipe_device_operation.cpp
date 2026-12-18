@@ -266,6 +266,9 @@ ProgramDescriptor build_descriptor(
     for (uint32_t i = 0; i < s.R; ++i) {
         k0.runtime_args.emplace_back(attrs.workers[i], in0_rt(attrs, dev, i, a_addr));
     }
+    if (const auto w = debug::get("PIPE_IN0W"); w.has_value()) {  // GCB5 A/B hook: the activation reads in flight
+        k0.defines.emplace_back("IN0_WIN", *w);
+    }
     k0.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1,
                                              .noc = swap ? NOC::NOC_0 : NOC::NOC_1};
 

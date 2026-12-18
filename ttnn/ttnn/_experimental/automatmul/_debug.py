@@ -173,6 +173,8 @@ ones this package applies (the ops' arguments):
                       the unpacker reads it (unspilled blocks only; the race test must fail with it; never for use)
   PIPE_STREAM=1       C++ (GCB4): mcast_in0 over pipes streams the activation (a two-block ring, every worker reads
                       every block) at any size, as it does when M x K does not fit L1 (the test of that path)
+  PIPE_IN0W=n         C++ (GCB5, DESIGN.md 2.73): the pipe programs' activation reads in flight (gcb_in0 / pipe_in0
+                      IN0_WIN, 1..15; default 8): the A/B of the activation gather's NoC load against the stream
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / _*_DELAY / _DEPTH / _NSP / _DBG*, XRS_*, are refused as
 unknown since DESIGN.md §2.34.)
@@ -195,7 +197,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "A
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
-                   "PIPE_STREAM"})
+                   "PIPE_STREAM", "PIPE_IN0W"})
 
 
 def _check(names, where):
