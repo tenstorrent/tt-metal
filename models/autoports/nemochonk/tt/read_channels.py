@@ -52,7 +52,7 @@ def channel_schedules():
 
 def pipeline_schedules():
     control = channel_schedules()["all_late2"]
-    both = dict(control, packed_split=True, tilize_latent=True)
+    both = dict(control, packed_split=True, tilize_latent=True, compact_split=True)
     return {
         "all_late2": control,
         "split_tilize": both,

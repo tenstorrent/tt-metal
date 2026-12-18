@@ -5,6 +5,7 @@
 def schedules():
     both = dict(packed_split=True, tilize_latent=True)
     all_three = dict(both, lane_reuse=96)
+    compact = dict(all_three, compact_split=True)
     # The last two columns select the W1 activation and first normalized panel.
     return {
         "all_late2": ({}, 0, 128),
@@ -17,6 +18,8 @@ def schedules():
         "all-three": (all_three, 0, 128),
         "all-three-pack": (all_three, 2, 128),
         "all-three-half": (all_three, 0, 64),
+        "compact": (compact, 0, 128),
+        "compact-pack": (compact, 2, 128),
     }
 
 

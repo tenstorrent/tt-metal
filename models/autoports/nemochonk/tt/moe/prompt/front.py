@@ -50,6 +50,7 @@ class Prompt:
     lane_reuse = 0
     tilize_latent = False
     packed_split = False
+    compact_split = False
     feed = 0
     packed_shared = None
     shared_ahead = 0
@@ -117,7 +118,7 @@ class Prompt:
         self.old, self.res, self.out = old, res, out
         # These schedules use the 4096-row activation and plan aliases.
         # Leave every smaller bucket and the wide plan on its own path.
-        for name in ("lane_reuse", "tilize_latent", "packed_split"):
+        for name in ("lane_reuse", "tilize_latent", "packed_split", "compact_split"):
             value = (self.local_reads or {}).get(name, getattr(self, name))
             setattr(self, name, value if rows == 4096 else 0)
         self.up, self.down, self.shared, other = placement(self.mesh)
@@ -234,6 +235,8 @@ class Prompt:
             assert self.l1 and self.precise_read and self.precise_stat and not self.fused_mix
         if self.shared_ahead:
             assert self.shared_ahead in (1, 2, 3) and self.packed_shared and self.stage_shared and not self.split_shared
+        if self.compact_split:
+            assert self.packed_split
         if self.lane_reuse or self.tilize_latent or self.packed_split:
             assert rows == 4096 and self.local_plans and self.lane_plan == 3 and self.planner == 4
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and Pipeline.balance == 0
@@ -396,6 +399,21 @@ class Prompt:
             # implement the same precise shortcut read as on the helpers.
             staged = self.split_shared == 2 or self.packed_split
             sizes = ((3, 18 if staged else 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3))
+            if self.compact_split:
+                # The last shortcut read retires CB11 before the tiler starts.
+                # Shared W2 writes CB30 only after staging and W1 both finish.
+                assert down and staged and sizes[-1] == (11, 3)
+                sizes = sizes[:-1]
+                triplets = [
+                    ttnn.CBDescriptor(
+                        total_size=12288,
+                        core_ranges=grid,
+                        format_descriptors=[
+                            ttnn.CBFormatDescriptor(buffer_index=11, data_format=ttnn.float32, page_size=4096),
+                            ttnn.CBFormatDescriptor(buffer_index=30, data_format=BF16, page_size=2048),
+                        ],
+                    )
+                ]
             # The tiler and W2 share storage, with a separate counter
             # for each consumer. BRISC retires CB24, unpack retires CB27.
             projection = (
