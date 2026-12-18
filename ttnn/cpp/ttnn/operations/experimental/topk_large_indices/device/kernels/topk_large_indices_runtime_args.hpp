@@ -13,7 +13,14 @@ enum Reader {
     metadata_address = 1,
     search_length = 2,
     input_row_bytes = 3,
-    valid_end_address = 4
+    valid_end_address = 4,
+    // Two-level programs only. A row runs two-level when its search length is at least the cutover (an empty one
+    // always does). block_max_address is the caller's maxima tensor stage 2 reads, block_max_row_bytes its row pitch.
+    // two_level_row_stride: the step between a core's whole rows in two-level mode (see reader_two_level_first_row).
+    two_level_cutover = 5,
+    block_max_address = 6,
+    block_max_row_bytes = 7,
+    two_level_row_stride = 8
 };
 enum Compute { compute_search_length = 0 };
 enum Writer { output_address = 0 };
@@ -32,6 +39,10 @@ enum Reader {
     reader_split_row = 2,
     reader_has_split = 3,
     reader_second_half = 4,
+    // Two-level programs only (the split slots above are always present then): in two-level mode a core's whole rows
+    // are this row and every two_level_row_stride-th after it, so the rows the cores run at once spread over the
+    // DRAM banks; its split row is as above.
+    reader_two_level_first_row = 5,
 };
 enum Compute {
     compute_num_rows = 0,

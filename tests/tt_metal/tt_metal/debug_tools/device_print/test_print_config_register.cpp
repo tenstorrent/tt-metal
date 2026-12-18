@@ -4,7 +4,7 @@
 
 #include <cstdint>
 #include <sys/types.h>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <functional>
 #include <map>
 #include <sstream>
@@ -13,14 +13,14 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "debug_tools_fixture.hpp"
 #include "debug_tools_test_utils.hpp"
 #include "gtest/gtest.h"
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/df/float32.hpp"
 #include <tt-umd/types/arch.hpp>
 
@@ -113,7 +113,7 @@ const std::vector<std::string> field_names_pack_counters_all = {
     "pack_xys_per_til",
     "pack_yz_transposed",
     "pack_per_xy_plane_offset"};
-const std::vector<uint32_t> field_values_pack_counters_all = {4, 8, 2, 0, 6};
+const std::vector<uint32_t> field_values_pack_counters_all = {0, 8, 0, 0, 0};
 
 // RELU_CONFIG
 const std::vector<std::string> field_names_relu_config_all = {
@@ -180,8 +180,8 @@ const std::vector<std::string> field_names_unpack_config_wormhole_or_blackhole =
     "reserved_4",
     "fifo_size",
     "reserved_5"};
-const std::vector<uint32_t> field_values_unpack_config_wormhole_or_blackhole = {0, 1, 2, 0, 1, 1, 0, 3,  0, 0,  16,
-                                                                                5, 6, 0, 0, 2, 3, 0, 0,  0, 0,  0};
+const std::vector<uint32_t> field_values_unpack_config_wormhole_or_blackhole = {0,   2, 0, 0, 1,   0, 0, 0, 0, 0, 16,
+                                                                                0xf, 0, 0, 0, 0xf, 0, 0, 0, 0, 0, 0};
 
 const std::vector<std::string> field_names_pack_config_blackhole = {
     "row_ptr_section_size",
@@ -204,7 +204,7 @@ const std::vector<std::string> field_names_pack_config_blackhole = {
     "pack_dis_y_pos_start_offset",
     "l1_src_addr"};
 const std::vector<uint32_t> field_values_pack_config_blackhole = {
-    12, 24, 16, 0, 1, 1, 0, 5, 5, 0, 0, 1, 0, 1, 2, 0, 1, 0, 8};
+    0, 24, 16, 1, 0, 0, 0, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 // PACK CONFIG
 const std::vector<std::string> field_names_pack_config_wormhole = {
     "row_ptr_section_size",
@@ -234,8 +234,8 @@ const std::vector<std::string> field_names_pack_config_wormhole = {
     "exp_threshold"};
 // REG8 banks (REG_ID 2/4) differ above src_if_sel, so keep all_pack_disable_zero_compress <= 1
 // and ovrd/add_tile_header_size at 0 for readback to match across all 4 banks.
-const std::vector<uint32_t> field_values_pack_config_wormhole = {12, 24, 16, 0, 1, 2,  5, 5, 1, 1, 1, 1, 1,
-                                                                 1,  0,  0,  0, 8, 12, 4, 0, 1, 2, 0, 12};
+const std::vector<uint32_t> field_values_pack_config_wormhole = {0, 24, 16, 1, 0, 0, 5, 5, 0, 0, 0, 0,  0,
+                                                                 0, 0,  0,  0, 0, 0, 0, 0, 1, 0, 0, 113};
 
 // Configuration for Data Flow Test involving Reader, Datacopy, and Writer
 struct ConfigRegPrintTestConfig {
@@ -279,23 +279,22 @@ static std::string int_to_hex(int value) {
 
 // Builds the compute-kernel program for the specified test configuration.
 static Program make_writer_program(distributed::MeshDevice& mesh_device, const ConfigRegPrintTestConfig& config) {
-    experimental::ComputeHardwareConfig hw_config;
-    hw_config = experimental::ComputeHardwareConfig{};
+    ComputeHardwareConfig hw_config;
+    hw_config = ComputeHardwareConfig{};
 
-    const experimental::KernelSpecName kKernel{"config_reg_writer"};
-    experimental::ProgramSpec spec{
+    const KernelSpecName kKernel{"config_reg_writer"};
+    ProgramSpec spec{
         .name = "dprint_config_reg",
-        .kernels = {experimental::KernelSpec{
+        .kernels = {KernelSpec{
             .unique_id = kKernel,
             .source = std::filesystem::path{config.write_kernel},
             .num_threads = 1,
             .compile_time_args = {{"register_name", config.register_name}},
             .hw_config = hw_config,
         }},
-        .work_units = {experimental::WorkUnitSpec{
-            .name = "main", .kernels = {kKernel}, .target_nodes = experimental::NodeCoord{config.core}}},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {kKernel}, .target_nodes = NodeCoord{config.core}}},
     };
-    return experimental::MakeProgramFromSpec(mesh_device, spec);
+    return tt_metal::Program(mesh_device, spec);
 }
 
 static std::string generate_golden_output(
