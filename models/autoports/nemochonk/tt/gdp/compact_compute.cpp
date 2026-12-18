@@ -335,10 +335,15 @@ void kernel_main() {
     cb_wait_front(taps, 4);
     cb_wait_front(scaler, 1);
     for (uint32_t u = 0; u < get_arg_val<uint32_t>(2); ++u) {
+#ifndef NEMO_EARLY_GATE
         conv();
+#endif
         gates();
         cb_wait_front(factors, 2);
         decay_state();
+#ifdef NEMO_EARLY_GATE
+        conv();
+#endif
         cb_wait_front(vectors, 10);
         cb_wait_front(vector_exact, 10);
         system_matrices();

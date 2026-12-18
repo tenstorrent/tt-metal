@@ -29,6 +29,7 @@ def packed_layouts(up, down, readers):
 class GDP:
     bfp8_from = None
     protect_v = False
+    early_gate = False
     excluded = gdp.WORKERS
     out_k = 12
     in_width = 6 * 784
@@ -122,7 +123,7 @@ class Mixer(stream._BankStreamOp):
             args[c.x][c.y] = [int(slot == VALUE_SLOTS[bank])]
         return args
 
-    def weight_reader(self, workers, depth, panels=1):
+    def weight_reader(self, workers, depth, panels=1, early=None):
         """Share decode weights and bank-local reads across both decode and prefill."""
         up_tiles = 96 * self.cols
         down_tiles = self.stage.out_k * (12 // self.readers)
@@ -139,12 +140,20 @@ class Mixer(stream._BankStreamOp):
             source = stream.KERNEL_DIR / "stream_linear_reader.cpp"
             args = [1, chunk, (up_tiles + down_tiles) // chunk, 2048, stream._page_bytes(chunk, 2048), depth]
             cbs = [workers._cb(1, BF16, 2048, chunk * depth)]
+        if early is not None:
+            assert panels == 1
+            source = gdp.HERE / "projection" / "mixed_read.cpp"
+            args = [up_tiles, down_tiles, chunk, depth, panels]
         for c, bank, r, vc in workers.assignments:
             base, index, high = self.up_weight(bank, r)
             if self.bfp8:
                 tail = [index, self.projection_weights[1].buffer_address(), r, high]
             else:
                 tail = [r * (up_tiles + down_tiles) * 2048]
+            if early is not None:
+                if not self.bfp8:
+                    tail = [r, base, r, 0]
+                tail.append(96 * early.get(bank * self.readers + r, (0, 0))[0])
             rt[c.x][c.y] = [base, bank, vc, *tail]
         return (
             ttnn.KernelDescriptor(
@@ -152,7 +161,9 @@ class Mixer(stream._BankStreamOp):
                 core_ranges=workers.cores,
                 compile_time_args=args,
                 runtime_args=rt,
-                defines=[("NEMO_PROTECT_V", "1")] if self.protect_v else [],
+                defines=([("NEMO_PROTECT_V", "1")] if self.protect_v else [])
+                + ([("NEMO_EARLY_GATE", "1")] if early is not None else [])
+                + ([("NEMO_SHARED_WEIGHT_CB", "1")] if early is not None and not self.bfp8 else []),
                 config=ttnn.ReaderConfigDescriptor(),
             ),
             cbs,
@@ -171,6 +182,15 @@ class Mixer(stream._BankStreamOp):
         assert 3 <= depth <= 15
         if indexer:
             assert self.readers == 3
+        early = None
+        if not indexer and self.stage.early_gate:
+            assert self.stage.compact and self.readers == 4
+            early = {}
+            for h, xy in enumerate(self.stage.ready):
+                # Head starts alternate between offsets 0 and 16. Beta
+                # and decay therefore fit within one 32-wide column.
+                owner, column = divmod((h * 784 + 704) // 32, self.cols)
+                early[owner] = (column, xy)
         for core, bank, r, vc in self.assignments:
             idx = bank * self.readers + r
             wt[core.x][core.y] = [
@@ -180,6 +200,7 @@ class Mixer(stream._BankStreamOp):
                 mixed.buffer_address(),
                 partial.buffer_address() + 64 * down_cols * idx,
                 *([idx, *self.stage.xy] if indexer else []),
+                *(early.get(idx, (0, 0)) if early is not None else []),
             ]
         peers = self.cores.merge(b.cores)
         extra_args = (x, self.peers) if indexer else ()
@@ -187,9 +208,15 @@ class Mixer(stream._BankStreamOp):
         if indexer:
             peers = peers.merge(self.stage.grid)
 
+        if early is not None:
+            for kernel in fragment:
+                kernel.defines = [*kernel.defines, ("NEMO_EARLY_GATE", "1")]
+            begin, end = [ttnn.CoreCoord(*xy) for xy in (gdp.WORKERS[0], gdp.WORKERS[-1])]
+            gate_cores = self.cores.merge(ttnn.CoreRangeSet([ttnn.CoreRange(begin, end)]))
+
         def build():
             cb = self._cb
-            reader, wcbs = self.weight_reader(self, depth)
+            reader, wcbs = self.weight_reader(self, depth, early=early)
             cbs = [
                 cb(0, BF16, 64, 96, tiny=True),
                 *wcbs,
@@ -198,7 +225,7 @@ class Mixer(stream._BankStreamOp):
                 cb(17, BF16, 64, down_cols, tiny=True),
             ]
             writer = ttnn.KernelDescriptor(
-                kernel_source=str(KERNELS / "mixer_writer.cpp"),
+                kernel_source=str(gdp.HERE / "early_writer.cpp" if early is not None else KERNELS / "mixer_writer.cpp"),
                 core_ranges=self.cores,
                 compile_time_args=[self.cols, down_cols, down_k],
                 runtime_args=wt,
@@ -207,11 +234,13 @@ class Mixer(stream._BankStreamOp):
             )
             compute = ttnn.KernelDescriptor(
                 kernel_source=str(
-                    gdp.HERE.parent / "batch/project.cpp" if self.bfp8 else KERNELS / "mixer_compute.cpp"
+                    gdp.HERE.parent / "batch/project.cpp"
+                    if self.bfp8 or early is not None
+                    else KERNELS / "mixer_compute.cpp"
                 ),
                 core_ranges=self.cores,
                 compile_time_args=[self.cols, down_cols, down_k, chunk, 1],
-                defines=self.projection_defines,
+                defines=self.projection_defines + ([("NEMO_FLUSH_COLS", "1")] if early is not None else []),
                 runtime_args=self.projection_args(self),
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
@@ -221,6 +250,8 @@ class Mixer(stream._BankStreamOp):
                 b, site, self.peers, res, x, out, update, self.stage.ready, self.stage.done
             )
             sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, peers, 0) for i in (1, 2)]
+            if early is not None:
+                sems.append(ttnn.SemaphoreDescriptor(5, ttnn.CoreType.WORKER, gate_cores, 0))
             return ttnn.ProgramDescriptor(
                 kernels=[reader, writer, compute, *kernels, *fragment], semaphores=sems + signals, cbs=cbs + extra + mem
             )

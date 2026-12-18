@@ -12,12 +12,21 @@ void stream() {
     constexpr uint32_t depth = protect ? 4 : get_compile_time_arg_val(3);
     constexpr uint32_t panels = get_compile_time_arg_val(4);
     constexpr uint32_t cb = protect ? 19 : 1;
-    constexpr uint32_t bytes = chunk * (protect ? 2048 : 1088);
-    constexpr uint32_t packet = protect ? bytes / 2 : bytes;
+#ifdef NEMO_SHARED_WEIGHT_CB
+    constexpr uint32_t tile_bytes = 2048;
+    constexpr uint32_t stride = up_tiles + down_tiles;
+#else
+    constexpr uint32_t tile_bytes = protect ? 2048 : 1088;
+    constexpr uint32_t stride = up_tiles;
+#endif
+    constexpr uint32_t bytes = chunk * tile_bytes;
+    constexpr uint32_t packet = tile_bytes == 2048 ? bytes / 2 : bytes;
     static_assert(packet <= 16384 && up_tiles % chunk == 0 && down_tiles % chunk == 0);
     const uint32_t bank = get_arg_val<uint32_t>(1), vc = get_arg_val<uint32_t>(2), slot = get_arg_val<uint32_t>(3);
     const auto up = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(0));
+#ifndef NEMO_SHARED_WEIGHT_CB
     const auto down = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(4));
+#endif
     const uint32_t base = get_write_ptr(cb);
     // Match stream_linear_reader: keep a second tagged request outstanding
     // while retiring the first. The stream spans every prompt panel.
@@ -25,10 +34,19 @@ void stream() {
     noc_async_read_one_packet_set_state<true>(up, packet, vc);
     uint32_t next = 1, previous = 0;
     for (uint32_t panel = 0; panel < panels; ++panel) {
-        for (uint32_t tile = 0; tile < up_tiles; tile += chunk) {
+        for (uint32_t tile = 0; tile < stride; tile += chunk) {
             cb_reserve_back(cb, previous ? 2 * chunk : chunk);
             noc_async_read_set_trid(next);
-            uint32_t src = (slot * up_tiles + tile) * (protect ? 2048 : 1088);
+            uint32_t position = tile;
+#ifdef NEMO_EARLY_GATE
+            if (tile < up_tiles) {
+                position += get_arg_val<uint32_t>(7);
+                if (position >= up_tiles) {
+                    position -= up_tiles;
+                }
+            }
+#endif
+            uint32_t src = (slot * stride + position) * tile_bytes;
             for (uint32_t off = 0; off < bytes; off += packet) {
                 noc_async_read_one_packet_with_state_with_trid(up, src + off, base + (next - 1) * bytes + off, next);
             }
@@ -43,6 +61,7 @@ void stream() {
     noc_async_read_barrier_with_trid(previous);
     cb_push_back(cb, chunk);
     noc_async_read_set_trid(0);
+#ifndef NEMO_SHARED_WEIGHT_CB
     // The whole down matrix fits in a single 72 KiB CB. Republish it for
     // every output panel without rereading DRAM.
     cb_reserve_back(19, down_tiles);
@@ -54,6 +73,7 @@ void stream() {
         cb_reserve_back(19, down_tiles);
         cb_push_back(19, down_tiles);
     }
+#endif
 #endif
 }
 

@@ -199,3 +199,15 @@ For continuous 32K states on repeated short activations see tt.gdp.check_drift. 
 ### Scratch and prefix checks, estimated 0.05 h starting 04:04
 
 Allocate diagnostic x and update views once per reserved prompt workspace. With 128,256,512,1024,2048 buckets and four dense FFNs this avoids 4 × 2 × 3968 × 6144 bytes/chip (186 MiB). Standalone exact-size uses remain unchanged. Added --piece to tt.gdp.check_windows to check equivalence of 128- and 256-row calls to a 2048-row trace instead of 512-row calls.
+
+### Precision and scheduling follow-ups
+
+At e4e7736064 the V-protected repeated 32K run passed. Layers 0/2/70 saw final state/update errors of .004494/.003950, .009536/.005045, .004933/.004234. The maximum isolated state and update errors at 32K were .003674/.004126, essentially unchanged from BF16. Isolating the state update this way distinguishes errors in recurrence math from errors in the projected vectors.
+
+At 29c0bed766 BFP8_B input with column-by-column release passed at 86.768/91.429/103.148/144.007 µs (batch 2/4/8/16), a reduction of .94/1.67/1.94/14.04 µs from ce6b97fbfb. The gain at batch 16 exceeded the estimate.
+
+At 59d6729848, mode 4091 (row release) passed at 454.659/580.040/939.985 µs on T128/256/512 versus 473.613/622.466/1037.596 under mode 2043. These measurements include profiling. Largest gain 97.61 µs at 512, or 9.4% of the program duration. The same commit passed V-protected prefill at 250.619/465.313/624.734 µs in mode 2043, T32/128/256. These trials took about 0.18 h of development combined, then waited ~0.27 h for board time.
+
+### B1 early gates, estimated 0.25 h starting 04:18 UTC
+
+At bd4368d8bc B1 context 4096 BF16 boundary timestamps average 4.27 µs to normalized, 70.47 µs to projected, 91.37 µs to GDP readout and 96.88 µs to TP ready, with 103.53 µs between programs. 31,457,280 up bytes at 512 GB/s require 61.44 µs of the 70.47. With one BF16 stripe per bank this decreases to 39.84 µs for 20,398,080 bytes. Each head's beta and decay scalars share a single 32-column projection tile. Rotate the stream on six of the 32 workers so each delivers that tile first. Then overlap the sigmoid, softplus, exp, and eight exact state tile scales with the remaining four projected columns. At least 30 µs of other work is available while the scalar computation runs. Aim for 3–5 µs off the 20.90 µs recurrence without changing any arithmetic, weight layout, static memory or defaults.

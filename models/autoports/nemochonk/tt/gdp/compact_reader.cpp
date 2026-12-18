@@ -101,6 +101,26 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_push_back(27, 8);
+        auto publish_gates = [&]() {
+            auto x = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + 3 * 2048);
+            // beta[3] = 1 for the query. Fill two BF16 values per store.
+            auto pair = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scalar);
+            for (uint32_t r = 0; r < 4; ++r) {
+                const uint32_t value = (r == 3 ? 0x42a0 : x[704 + r]) * 0x10001u;
+                for (uint32_t i = 0; i < 8; ++i) {
+                    pair[r * 8 + i] = value;
+                    pair[128 + r * 8 + i] = value;
+                }
+            }
+            sc[1024] = x[707];
+            cb_push_back(25, 6);
+        };
+#ifdef NEMO_EARLY_GATE
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 1);
+        noc_async_read_one_packet(projected + item * 1568 + 1408, src + 3 * 2048 + 1408, 32);
+        noc_async_read_barrier();
+        publish_gates();
+#endif
         if (!u) {
             noc_semaphore_wait(ready, 1);
             noc_semaphore_set(ready, 0);
@@ -108,18 +128,9 @@ void kernel_main() {
         noc_async_read(projected + item * 1568, src + 3 * 2048, 1568);
         noc_async_read_barrier();
         cb_push_back(22, 4);
-        auto x = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + 3 * 2048);
-        // beta[3] = 1 for the query. Fill two BF16 values per store.
-        auto pair = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scalar);
-        for (uint32_t r = 0; r < 4; ++r) {
-            const uint32_t value = (r == 3 ? 0x42a0 : x[704 + r]) * 0x10001u;
-            for (uint32_t i = 0; i < 8; ++i) {
-                pair[r * 8 + i] = value;
-                pair[128 + r * 8 + i] = value;
-            }
-        }
-        sc[1024] = x[707];
-        cb_push_back(25, 6);
+#ifndef NEMO_EARLY_GATE
+        publish_gates();
+#endif
         for (uint32_t t = 0; t < 3; ++t) {
             if (lane.position >= 0) {
                 noc_async_write(src + (t + 1) * 2048, hist.get_noc_addr(lane.id) + 1408 * t, 1408);

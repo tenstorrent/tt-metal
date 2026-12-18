@@ -11,7 +11,7 @@ import ttnn
 
 from ..reference.fp32 import Checkpoint, snapshot_path
 from .check_dense import check
-from .dense import Exchange, flat
+from .dense import Exchange, flat, ring
 from .gdp.cases import fixtures
 from .mixer import Mixer
 from .probe import traced_us
@@ -24,6 +24,8 @@ def main():
     parser.add_argument("--readers", type=int, default=4)
     parser.add_argument("--depth", type=int, default=4)
     parser.add_argument("--compact", action="store_true")
+    parser.add_argument("--early-gate", action="store_true")
+    parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
@@ -38,7 +40,11 @@ def main():
             print("Loading mixer", i)
             layer = Mixer(mesh, ckpt, i, readers=args.readers)
 
-            layer.stage.compact = args.compact
+            layer.stage.compact = args.compact or args.early_gate
+            layer.stage.early_gate = args.early_gate
+            if args.profile:
+                timer = flat(mesh, 2)
+                layer.wide.substep = timer.buffer_address()
             layer.stage.depth = args.depth
 
             def w(key):
@@ -62,6 +68,15 @@ def main():
             other, _, _ = layer.bind(b, 1, res, out)
             us = traced_us(mesh, lambda: (op(), other()), group=8) / 2
             print(f"mixer {i} {us:.3f} us")
+            if args.profile:
+                for rank, t in enumerate(ttnn.get_device_tensors(timer)):
+                    a = ring.tile_rows_to_flat(ttnn.to_torch(t), 2048).view(torch.int32)
+                    print(
+                        "rank",
+                        rank,
+                        "cumulative entry up GDP TP us",
+                        [round(x, 3) for x in ((a[1:5] - a[0]).float() / 1350).tolist()],
+                    )
     finally:
         ttnn.close_mesh_device(mesh)
     assert good
