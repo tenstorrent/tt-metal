@@ -18,6 +18,10 @@ Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.js
   experts take 24 GB/chip and 0.91 ms of the 3.9 ms b1 floor.
 - Default sampler: the common TT sampler (top-k <= 32, top-p, temperature, seeds); max_device_top_k = 32.
 
+## Measured: DRAM per chip after load (05:50Z, job model_prep)
+Total 31.46 GiB free at open; all 40 blocks + embedding + LM head loaded: 25.56 GiB/chip, 5.90 GiB left for KV,
+GDP state, traces and prefill workspace. Load time with warm disk caches: 191 s.
+
 ## Measured hardware facts (QB2, this host; tools/probe/RESULTS.md, stage READMEs)
 - AICLK 1350 MHz under mesh open and DRAM-streaming decode; ~950 MHz (900-1093) under full-grid compute-bound matmul
   -> prefill FPU floors use 0.95 GHz, decode 1.35 GHz.
