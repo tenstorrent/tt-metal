@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// automatmul GCB device operation and host entry (gcb_device_operation.hpp; DESIGN.md 2.55).
+// automatmul GCB device operation and host entry (gcb_device_operation.hpp; DESIGN.md 2.60).
 
 #include "gcb_device_operation.hpp"
 

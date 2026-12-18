@@ -98,6 +98,7 @@ struct CostEpi {
     bool bias = false;  // NAT: a fused bias (BANDS / GATHER native; other modes add it after: bias_add_us)
     Dt bdt = Dt::BF16;  // NAT: the bias's dtype (its CB bytes)
     bool tra = false;   // NAT-4: transpose_a (the activation stored [K, M]; 1D / 2D with the tt in0 sender, C++ only)
+    bool coff = false;  // NAT5: in0_column_offset (a K-column window of a wider activation; 1D / 2D, tt in0 sender)
     bool fp32_out() const { return odt == Dt::FP32; }
     std::optional<OutGeo> out_geo;  // ISR-5: set for an L1-sharded output (native_matmul plan_entry)
 };
@@ -125,6 +126,7 @@ struct AGroup {
 struct McRes {
     std::map<std::pair<int, int>, int> res;
     std::set<std::pair<int, int>> soft, xc;
+    std::map<int, std::set<int>> soft_x;  // FIT2b: group -> the groups whose routes cross its soft rectangles
 };
 
 struct PlanRates;  // P8: channel_rates' clock-free parts, cached on the plan (cost_bands.cpp)
@@ -156,6 +158,10 @@ struct Plan {
     // ISR-5: an L1-sharded output's geometry (build: epi.out_geo when out_l1) and its writes' NoC0 links (out_l1_links)
     std::optional<OutGeo> out_geo;
     std::optional<std::map<Core, std::map<noc::Link, double>>> ol_links;
+    // FIT2b: an L1 input's page landing per sender (l1_page_cyc) and an L1-interleaved output's busiest write link, bytes
+    // (both clock-independent; cached)
+    std::optional<std::map<Core, double>> l1pg;
+    std::optional<double> owl1_mx;
     mutable std::shared_ptr<PlanRates> rates;
 };
 
@@ -217,7 +223,10 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
     const WeightLayout& w, const CostEpi& epi, uint32_t M, bool in_l1, bool out_l1, std::optional<uint32_t> cb_room,
     uint32_t n1_rows = 2);
 
-double xch_cycles(double nbytes, bool loaded = true);
+// FIT2b (DESIGN.md 2.48): the K-split partial exchange, idle (MEAS_dm s9C's 205 + 33 per 2 KB) or with its data at
+// share_bclk (the exchange flow's link share under the weight readers' responses), then the semaphore increment at
+// band 0's core `hops` away
+double xch_cycles(double nbytes, double hops, double share_bclk = 1e9);
 double xchg_cycles(
     double nw = 32, double hops = 10, double tile_bytes = 2048, double chunk_bytes = 16384, double H_mc = 10,
     double dests = 100, bool spread = true, double ahead_chunks = 1);

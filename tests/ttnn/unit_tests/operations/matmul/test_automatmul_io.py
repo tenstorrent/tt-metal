@@ -317,8 +317,8 @@ def test_io_k_padded(device, K, N, wmc):
 @pytest.mark.parametrize("M", [32, 256])
 def test_io_bias(device, bshape, activation, M):
     """act(a W + b), as ttnn.linear. NAT: a row bias ([N], [1, N], [1, 1, 1, N], bf16) is fused by BANDS / GATHER / 2D /
-    1D (added to the fp32 result in the kernels, before the activation); a full [M, N] bias, or a ROWS plan, adds it
-    after the call (ttnn::add, the activation as its post-op)."""
+    1D / ROWS (NAT5) (added to the fp32 result in the kernels, before the activation); a full [M, N] bias adds it after
+    the call (ttnn::add, the activation as its post-op)."""
     w_t, w = weight(device, K0, N0)
     a, a_q = act(device, (1, 1, M, K0))
     torch.manual_seed(5)
@@ -328,7 +328,7 @@ def test_io_bias(device, bshape, activation, M):
     y = amm.linear(a, w, bias=b, activation=activation)
     f = {None: lambda x: x, "silu": torch.nn.functional.silu, "gelu": torch.nn.functional.gelu}[activation]
     ref = f(a_q @ w_t + ttnn.to_torch(b).float().reshape(shp))
-    fused = bshape != "1x1xMxN" and w.last_info["mode"] in ("BANDS", "L1S_GATHER", "2D", "1D")
+    fused = bshape != "1x1xMxN" and w.last_info["mode"] in ("BANDS", "L1S_GATHER", "2D", "1D", "ROWS")
     assert any(s.startswith("bias:") for s in w.last_info["io"]) == (not fused), (w.last_info["mode"], w.last_info["io"])
     if bshape != "1x1xMxN" and M == 32:
         assert fused, w.last_info  # decode: BANDS, the fused bias
@@ -846,6 +846,30 @@ def test_io_sub_device(device, rect, M, w_kind):
         assert not wl.last_info["io"], wl.last_info["io"]
         assert wl.last_info["mode"] in ("1D", "2D"), wl.last_info
         check(f"sub_device:{rect}:{w_kind}:M{M}", wl, y, a_q.reshape(M, K0) @ w_t, shape=[1, 1, M, N])
+    finally:
+        device.clear_loaded_sub_device_manager()
+        device.remove_sub_device_manager(mgr)
+
+
+@pytest.mark.parametrize("rect", [(0, 0, 7, 3), (2, 2, 9, 7)])
+@pytest.mark.parametrize("K, N", [(2048, 2048), (K0, N0)])
+@pytest.mark.parametrize("forced", [False, True])
+def test_io_sub_device_no_rows(device, monkeypatch, rect, K, N, forced):
+    """FIT2-5 (DESIGN.md 2.48 / 4): a sub-device call never plans the 1D rows placement (a forced rows plan on
+    [2,2]-[9,7] hung the device, exabox 290810). Forced: AMM_1D_PLACE=rows, the experiment switch that reached it, now
+    plans another mode or placement instead (the build_1d_program refusal is the second guard)."""
+    if forced:
+        monkeypatch.setenv("AMM_1D_PLACE", "rows")
+    w_t, w = weight(device, K, N)
+    a, a_q = act(device, (1, 1, 32, K))
+    mgr = device.create_sub_device_manager([ttnn.SubDevice([crs(*rect)])], 0)
+    device.load_sub_device_manager(mgr)
+    try:
+        y = amm.matmul(a, w, sub_device_id=ttnn.SubDeviceId(0))
+        li = w.last_info
+        assert not (li.get("mode") == "1D" and li.get("place") == "rows"), li
+        cell = f"sub_device_no_rows:{rect}:{K}x{N}:forced{int(forced)}"
+        check(cell, w, y, a_q.reshape(32, K) @ w_t, shape=[1, 1, 32, N])
     finally:
         device.clear_loaded_sub_device_manager()
         device.remove_sub_device_manager(mgr)
