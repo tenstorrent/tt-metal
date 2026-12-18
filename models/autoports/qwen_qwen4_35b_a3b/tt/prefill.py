@@ -44,7 +44,7 @@ from prefill_moe import MAXI as MOE_MAXI  # noqa: E402
 from prefill_moe import MT as MOE_MT  # noqa: E402
 from prefill_moe import NCORES as MOE_NCORES  # noqa: E402
 from prefill_moe import PrefillMoE, route_layout  # noqa: E402
-from prefill_pagecopy import PrefillPageCopy  # noqa: E402
+from prefill_pagecopy import PrefillDynCopy, PrefillPageCopy  # noqa: E402
 from prefill_ropex import PrefillRopeX  # noqa: E402
 from prefill_route import PrefillRoute  # noqa: E402
 
@@ -202,6 +202,10 @@ class Qwen4Prefill:
         )
         # runtime-offset page copies/gathers: program shapes independent of T, slot and page table
         self.pc = PrefillPageCopy(mesh)
+        self.dc = PrefillDynCopy(mesh)
+        # traced prefill (tt/prefill_trace.py): named persistent device inputs replace every request-dependent upload
+        # and runtime argument while set (None: untraced)
+        self._tin = None
         # prefill starts that are not a multiple of BLOCK take the old QSA path, which compiles per start offset;
         # counted here (and logged) so a served run can show it never happens
         self.stats = defaultdict(int)
@@ -251,6 +255,14 @@ class Qwen4Prefill:
         return ttnn.from_torch(
             t.contiguous(), dtype=dtype, layout=layout, device=self.mesh, mesh_mapper=self.rep, memory_config=DRAM
         )
+
+    def _inp(self, name, fn, dtype, layout=TILE):
+        """A request-dependent device input: uploaded from fn() (untraced), or the traced prefill's persistent
+        buffer `name` (its data is copied in before each replay; tt/prefill_trace.py)."""
+        if self._tin is None:
+            return self.up(fn(), dtype, layout)
+        assert name in self._tin, f"traced prefill: no input {name}"
+        return self._tin[name]
 
     def _make_gdn_consts(self):
         c = 32
@@ -370,22 +382,39 @@ class Qwen4Prefill:
         at a runtime offset and the rows picked by an uploaded index: no program depends on T."""
         Tp, W = x.shape[2], x.shape[-1]
         nr = min(64, Tp)
-        tr0 = max(0, min((T - nstate) // 32, (Tp - nr) // 32)) if T >= nstate else 0
-        win = self.pc.copy(x, tr0 * (W // 32), [1, 1, nr, W])
+        tr0, idx = self.tail_index(T, Tp, nstate)
+        if self._tin is None:
+            win = self.pc.copy(x, tr0 * (W // 32), [1, 1, nr, W])
+        else:  # traced: the tile-row offset is device data
+            win = self.dc.copy_dyn(x, self._tin[f"tr0_{nstate}"], W // 32, [1, 1, nr, W])
         if W != C:
             win = self.cols(win, 0, C)
         win = ttnn.to_layout(ttnn.typecast(win, BF16), RM)
         hist = ttnn.concat([prev_bf, win], dim=2)  # [1,1,nstate+nr,C]
-        idx = [h if h < nstate else nstate + (h - nstate) - tr0 * 32 for h in range(T, T + nstate)]
-        ii = self.up(torch.as_tensor(idx, dtype=torch.int32).reshape(1, nstate), ttnn.uint32, RM)
+        ii = self._inp(f"tail{nstate}", lambda: idx, ttnn.uint32, RM)
         return ttnn.reshape(ttnn.embedding(ii, hist, layout=RM, dtype=BF16), [1, 1, nstate, C])
+
+    def _zeros_rm(self, n, C, dtype):
+        """Cached [1, 1, n, C] RM zeros (the state rows of a fresh slot; read-only)."""
+        key = ("zeros_rm", n, C, dtype)
+        if key not in self._consts:
+            self._consts[key] = self.up(torch.zeros(1, 1, n, C), dtype, RM)
+        return self._consts[key]
+
+    @staticmethod
+    def tail_index(T, Tp, nstate):
+        """state_tail's tile-row offset tr0 and row index [1, nstate] int32 (rows T .. T+nstate-1 of [prev; x])."""
+        nr = min(64, Tp)
+        tr0 = max(0, min((T - nstate) // 32, (Tp - nr) // 32)) if T >= nstate else 0
+        idx = [h if h < nstate else nstate + (h - nstate) - tr0 * 32 for h in range(T, T + nstate)]
+        return tr0, torch.as_tensor(idx, dtype=torch.int32).reshape(1, nstate)
 
     def read_slot_rows_bf(self, st, slot, fresh):
         """State [n, 1, 32, C] bf16 TILE -> rows of `slot` as [1, 1, n, C] bf16 RM (zeros when fresh), picked by
         an uploaded index (no program per slot)."""
         n, C = st.shape[0], st.shape[-1]
         if fresh:
-            return self.up(torch.zeros(1, 1, n, C), BF16, RM)
+            return self._zeros_rm(n, C, BF16)
         r = ttnn.reshape(ttnn.to_layout(st, RM), [1, 1, n * 32, C])
         ii = self.up(
             torch.as_tensor([k * 32 + slot for k in range(n)], dtype=torch.int32).reshape(1, n), ttnn.uint32, RM
@@ -396,7 +425,7 @@ class Qwen4Prefill:
         """State rows of `slot` as [1, 1, n, C] fp32 RM (zeros when fresh)."""
         n, C = st.shape[0], st.shape[-1]
         if fresh:
-            return self.up(torch.zeros(1, 1, n, C), FP32, RM)
+            return self._zeros_rm(n, C, FP32)
         bf = self.read_slot_rows_bf(st, slot, fresh)
         t = ttnn.typecast(ttnn.to_layout(bf, TILE), FP32)
         return self.rows_rm(ttnn.to_layout(t, RM), 0, n)
@@ -405,14 +434,24 @@ class Qwen4Prefill:
         """rows_rm [1, 1, n, C] RM -> state[:, 0, slot, :] (state [n, 1, 32, C] bf16 TILE), written in place:
         where(row == slot, rows, state) over the whole (small) state tensor, then ttnn.copy into its buffer."""
         n, C = st.shape[0], st.shape[-1]
-        key = ("slotmask", n, C, slot)
-        if key not in self._consts:
-            m = torch.zeros(n, 1, 32, C)
-            m[:, :, slot, :] = 1.0
-            self._consts[key] = self.up(m, BF16)
+        if self._tin is None:
+            key = ("slotmask", n, C, slot)
+            if key not in self._consts:
+                m = torch.zeros(n, 1, 32, C)
+                m[:, :, slot, :] = 1.0
+                self._consts[key] = self.up(m, BF16)
+            mask = self._consts[key]
+        else:  # traced: the slot is device data; mask = (row index == slot), once per state shape and replay
+            mk = ("slotmask", n, C)
+            if mk not in self._tin:
+                ik = ("rowidx", n, C)
+                if ik not in self._consts:
+                    self._consts[ik] = self.up(torch.arange(32.0).reshape(1, 1, 32, 1).repeat(n, 1, 1, C), BF16)
+                self._tin[mk] = ttnn.eq(self._consts[ik], self._tin["slot_f"])
+            mask = self._tin[mk]
         r = ttnn.repeat(ttnn.reshape(rows_rm, [n, 1, 1, C]), ttnn.Shape([1, 1, 32, 1]))
         r = ttnn.typecast(ttnn.to_layout(r, TILE), BF16)
-        new = ttnn.where(self._consts[key], r, st)
+        new = ttnn.where(mask, r, st)
         ttnn.copy(new, st)
 
     # -- PLE -----------------------------------------------------------------------------------------------------
@@ -504,7 +543,11 @@ class Qwen4Prefill:
             num_key_heads=nk,
             exact_state=self.gdn_exact_state,
         )
-        ttnn.fill_cache(rec, s1, slot)
+        if self._tin is None:
+            ttnn.fill_cache(rec, s1, slot)
+        else:  # traced: the slot's pages at an offset read from the device
+            n_pg = rec.shape[1] * (rec.shape[2] // 32) * (rec.shape[3] // 32)
+            self.dc.copy_to(rec, s1 if s1.dtype == rec.dtype else ttnn.typecast(s1, rec.dtype), self._tin["slot"], n_pg)
         self.T(f"gdn_post")
         o = ttnn.reshape(o, [1, nv, Tp, c.lv_dim])
         if self.dbg is not None:
@@ -531,6 +574,15 @@ class Qwen4Prefill:
         return ttnn.concat([o1, o2, rest], dim=-1)
 
     def cos_sin(self, pos):
+        pos = np.asarray(pos)
+        if len(pos) and pos[0] == 0:  # fresh chunks (and their compressed keys): constant per length, cached
+            key = ("cos_sin", len(pos), int(pos[1] - pos[0]) if len(pos) > 1 else 1)
+            if key not in self._consts:
+                self._consts[key] = self._cos_sin(pos)
+            return self._consts[key]
+        return self._cos_sin(pos)
+
+    def _cos_sin(self, pos):
         cos, sin = rope_cos_sin(torch.as_tensor(pos), self.cfg.rotary_dim, self.cfg.rope_theta)
         R = cos.shape[0]
         return (self.up(cos[:, :32].reshape(1, 1, R, 32), FP32), self.up(sin[:, :32].reshape(1, 1, R, 32), FP32))
@@ -710,7 +762,7 @@ class Qwen4Prefill:
         key = ("pt_fill", p0, T, Tp)
         if key not in ctx:
             pg = self._pages(pt_row, b0, nb, nvalid)
-            ctx[key] = self.up(torch.as_tensor(pg).reshape(1, nb), ttnn.int32, RM)
+            ctx[key] = self._inp("pt_fill", lambda: torch.as_tensor(pg).reshape(1, nb), ttnn.int32, RM)
         ptf = ctx[key]
         k_t, v_t, ik_t = (ttnn.typecast(t, BF16) for t in (k, v, ik))
         for cache, rows in ((Kc, k_t), (Vc, v_t), (Ic, ik_t)):
@@ -736,8 +788,8 @@ class Qwen4Prefill:
             pt = np.full(npages, pt_row[nvalid - 1], dtype=np.int32)
             pt[:nvalid] = pt_row[:nvalid]
             ctx[key] = (
-                self.up(torch.as_tensor(pt).reshape(1, npages), ttnn.int32, RM),
-                self.up(torch.tensor([p0], dtype=torch.int32), ttnn.int32, RM),
+                self._inp("pt_attn", lambda: torch.as_tensor(pt).reshape(1, npages), ttnn.int32, RM),
+                self._inp("cs", lambda: torch.tensor([p0], dtype=torch.int32), ttnn.int32, RM),
                 pt,
             )
         pt_dev, cs_dev, pt_host = ctx[key]
@@ -777,9 +829,11 @@ class Qwen4Prefill:
         R = c.idx_ratio
         Lv = npages * BLOCK
         gpb = BLOCK // R
-        blk = self.pc.gather(
-            self.S.idx_comp[li], [int(x) for x in pt_host], c.idx_dim // 32, [1, 1, npages * 32, c.idx_dim]
-        )
+        shp = [1, 1, npages * 32, c.idx_dim]
+        if self._tin is None:
+            blk = self.pc.gather(self.S.idx_comp[li], [int(x) for x in pt_host], c.idx_dim // 32, shp)
+        else:  # traced: the page list is device data
+            blk = self.pc.gather_idx(self.S.idx_comp[li], self._tin["pt_gather"], c.idx_dim // 32, shp)
         blk = ttnn.reshape(ttnn.to_layout(blk, RM), [npages, 1, 32, c.idx_dim])
         allc = ttnn.reshape(ttnn.slice(blk, [0, 0, 0, 0], [npages, 1, gpb, c.idx_dim]), [1, 1, Lv // R, c.idx_dim])
         return self._mask_from_keys(iq, allc, a0, Sq, Lv, ctx)
@@ -825,9 +879,9 @@ class Qwen4Prefill:
         R = c.idx_ratio
         iqb = ttnn.typecast(iq, BF16)
         key = ("idx_w", Sq)
-        if key not in ctx:
-            ctx[key] = self.up(torch.full((1, 1, Sq, c.idx_heads), 1.0 / math.sqrt(c.idx_dim)), BF16)
-        wts = ctx[key]
+        if key not in self._consts:
+            self._consts[key] = self.up(torch.full((1, 1, Sq, c.idx_heads), 1.0 / math.sqrt(c.idx_dim)), BF16)
+        wts = self._consts[key]
         kblk = ttnn.to_layout(allc, TILE)
         # seq_shard_axes=[0] (the size-1 mesh axis): every chip uses chunk_start_idx as-is. Unset, the op treats the
         # mesh as a sequence-parallel ring and chip r masks as if its queries started at a0 + r * Sq: chip 1 then
@@ -860,11 +914,18 @@ class Qwen4Prefill:
         else:
             sel = sel2
         ik = ("iota", Lv)
-        if ik not in ctx:
-            ctx[ik] = self.up(torch.arange(Lv, dtype=torch.float32).reshape(1, 1, 1, Lv), FP32)
+        if ik not in self._consts:
+            self._consts[ik] = self.up(torch.arange(Lv, dtype=torch.float32).reshape(1, 1, 1, Lv), FP32)
         p = torch.arange(a0, a0 + Sq, dtype=torch.float64)
         ts = (torch.floor((p + 1) / R) * R).float()
-        tail = ttnn.ge(ctx[ik], self.up(ts.reshape(1, 1, Sq, 1), FP32))
+        if a0 == 0:  # fresh chunks: constant per Sq (cached; traced prefill uploads nothing here)
+            tk = ("tail_ts", Sq)
+            if tk not in self._consts:
+                self._consts[tk] = self.up(ts.reshape(1, 1, Sq, 1), FP32)
+            ts_d = self._consts[tk]
+        else:
+            ts_d = self.up(ts.reshape(1, 1, Sq, 1), FP32)
+        tail = ttnn.ge(self._consts[ik], ts_d)
         allowed = ttnn.typecast(ttnn.logical_or(ttnn.typecast(sel, FP32), tail), FP32)
         if os.environ.get("QWEN4_PF_MASK_CHECK", "0") == "1":
             al2 = ttnn.typecast(ttnn.logical_or(ttnn.typecast(sel2, FP32), tail), FP32)
@@ -1260,9 +1321,10 @@ class Qwen4Prefill:
         pad_tok = torch.cat([tok_t, tok_t[-1:].repeat(Tp - T)])
         ctx["pad_tok"], ctx["tok_t"] = pad_tok, tok_t
         emb = self.ref.embed(pad_tok)  # [Tp, 2048] fp32 (bf16 values)
-        e = ttnn.typecast(self.up(emb.reshape(1, 1, Tp, c.hidden), BF16), FP32)
+        ctx["emb_host"] = emb
+        e = ttnn.typecast(self._inp("emb", lambda: emb.reshape(1, 1, Tp, c.hidden), BF16), FP32)
         h = ttnn.concat([e] * c.hc, dim=-1)  # [1,1,Tp,8192] fp32
-        ctx["rowmask"] = self.up((torch.arange(Tp) < T).float().reshape(1, 1, Tp, 1), FP32)
+        ctx["rowmask"] = self._inp("rowmask", lambda: (torch.arange(Tp) < T).float().reshape(1, 1, Tp, 1), FP32)
         ctx["cos"], ctx["sin"] = self.cos_sin(np.arange(p0, p0 + Tp))
         return h
 
@@ -1321,8 +1383,9 @@ class Qwen4Prefill:
         ids = ngram_ids(ctx["pad_tok"], pctx, mult, sizes, offs, c.eos, c.ngram_size, c.heads_per_ngram)
         pe = self.ref.ple_lookup(li, ids).reshape(Tp, -1)
         self.S.ple_ctx[slot] = torch.cat([pctx, ctx["tok_t"]])[-(c.ngram_size - 1) :].clone()
+        ctx.setdefault("ple_host", {})[li] = pe
         self.T("ple")
-        pe_d = self.up(pe.reshape(1, 1, Tp, -1), BF16)
+        pe_d = self._inp(f"pe{li}", lambda: pe.reshape(1, 1, Tp, -1), BF16)
         return self.ple(li, lw.ple, h, pe_d, T, slot, fresh)
 
     def _layer_ops(self, li, h, ctx, dbg=None):
