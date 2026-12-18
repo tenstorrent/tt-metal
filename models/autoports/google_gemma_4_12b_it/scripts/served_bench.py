@@ -71,6 +71,7 @@ def one(url, model, prompt, max_tokens, out):
         ttft_s=times[0] - t0,
         chunks=n,
         decode_ms_per_tok=(times[-1] - times[0]) / max(1, n - 1) * 1e3,
+        times=times,
     )
 
 
@@ -90,6 +91,16 @@ def run_case(url, model, P, O, C, rng):
     if not ok:
         return {"prompt": P, "out": O, "users": C, "errors": errs}
     wall = max(r["t_last"] for r in ok) - min(r["t_send"] for r in ok)
+    # steady decode: the window in which every request is past its first token and none has finished
+    w0, w1 = max(r["times"][0] for r in ok), min(r["times"][-1] for r in ok)
+    steady = None
+    if w1 - w0 > 1.0:
+        cnt = [sum(1 for t in r["times"] if w0 <= t <= w1) for r in ok]
+        steady = {
+            "window_s": w1 - w0,
+            "tok_s_per_user": sum(cnt) / len(cnt) / (w1 - w0),
+            "tok_s_total": sum(cnt) / (w1 - w0),
+        }
     ms = sum(r["decode_ms_per_tok"] for r in ok) / len(ok)
     return {
         "prompt": P,
@@ -101,6 +112,7 @@ def run_case(url, model, P, O, C, rng):
         "tok_s_per_user": 1000.0 / ms,
         "tok_s_total": len(ok) * O / wall,
         "wall_s": wall,
+        "steady": steady,
         "errors": errs,
     }
 
