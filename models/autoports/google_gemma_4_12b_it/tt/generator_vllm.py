@@ -155,6 +155,8 @@ class Gemma4P150ForCausalLM:
         obj.layout = None
         obj.stats_path = os.environ.get("GEMMA4_STATS_FILE")
         obj._decode_calls = 0
+        obj._host_timing = os.environ.get("GEMMA4_HOST_TIMING", "1") == "1"
+        obj._ht = dict(n=0, inputs=0.0, enqueue=0.0, gap=0.0, last=None)
         obj._tables_checked = 0
         obj._shapes_logged = set()
         log.info(
@@ -380,6 +382,7 @@ class Gemma4P150ForCausalLM:
             raise ValueError("device penalties are not supported (declared supports_device_penalties=False)")
         if not enable_trace:
             raise ValueError("Gemma4P150 decode runs traced only (tt.trace_mode all or decode_only)")
+        _t_in = time.perf_counter()
         g = self.generator
         rows = int(torch.as_tensor(start_pos).numel())
         if slot_remap is not None:
@@ -404,7 +407,27 @@ class Gemma4P150ForCausalLM:
             seeds = self._seeds(sampling_params, rows)
             positions = torch.as_tensor(start_pos).reshape(-1).tolist()
             g.set_seeds([g.seed_base(s) for s in seeds] + [1] * (32 - rows), positions + [0] * (32 - rows))
+        _t_pre = time.perf_counter()
         handle = g.decode(g.pick_bucket(rows), sample)
+        _t_dec = time.perf_counter()
+        # host-time accounting (GEMMA4_HOST_TIMING=1): inputs/tables, trace enqueue, and the gap since the last call
+        if self._host_timing:
+            acc = self._ht
+            acc["n"] += 1
+            acc["inputs"] += _t_pre - _t_in
+            acc["enqueue"] += _t_dec - _t_pre
+            if acc["last"] is not None:
+                acc["gap"] += _t_in - acc["last"]
+            acc["last"] = time.perf_counter()
+            if acc["n"] % 256 == 0:
+                n = acc["n"]
+                log.info(
+                    "Gemma4P150 host per decode call (ms, mean of %d): inputs %.2f, enqueue %.2f, between calls %.2f",
+                    n,
+                    acc["inputs"] / n * 1e3,
+                    acc["enqueue"] / n * 1e3,
+                    acc["gap"] / max(1, n - 1) * 1e3,
+                )
         self._decode_calls += 1
         if self._decode_calls % 2048 == 0:
             st = g.stats
