@@ -159,8 +159,22 @@ just above our 95% interval; the card's prompt, cap and sample count are unknown
 The phases run one after another (each needs the previous one's output, and L1 holds far too little to prefetch
 the O/MLP weights during attention), so the layer reaches its DRAM floor only if each phase does. The b16 losses
 per sliding layer: QKV ~53 µs, attention ~66 µs (attention agent: ~2 ms per step over its KV floor), O+MLP ~25 µs,
-tail 25 µs. The QKV loss appears only at b16 (TH 16). The probe queued for after tau2 (HiFi2 at b16, M-only chain)
-tells whether it is compute or the q/k/v hand-off.
+tail 25 µs. The QKV loss appears only at b16 (TH 16).
+
+Probe at ae28c764bc0 (22:00Z, `work/m_th_probe.sh`), traced step at 4K context:
+
+| chain | b1 ms (util) | b16 ms (util) | sliding layers b16 | gaps |
+|---|---|---|---|---|
+| M engine only (attention output read from DRAM: no attention stage) | 25.60 (0.996 of its weight floor) | 27.16 | 20.43 ms (19.26 weight floor) | 0.075 ms |
+| full decode (attention stage) | 27.80 (0.917) | 44.97 (0.829) | 34.42 ms (29.09 floor) | 0.93–0.97 ms |
+| full decode, HiFi2 instead of HiFi3 | — | 44.11 (0.845) | | |
+
+So the M engine is at its floor at b1 and only +1.2 ms over it at b16 (TH 16 costs 0.9 ms of FPU time: HiFi2
+saves 0.86 ms, but HiFi2 biases q/k/v gains by −0.8%, so HiFi3 stays). The b16 gap is in the attention stage:
+sliding attention adds 14.0 ms at b16 4K over the M-only chain against its 10.5 ms KV floor (~3.5 ms, ~75% of the
+DRAM rate while the M ring waits), full layers ~1.2 ms. The gaps between programs come from switching between
+sliding and full attention programs (the M-only chain has 0.075 ms of gaps): ~0.9 ms per step at b1 and b16
+alike, the target of the larger kernel-config ring test.
 
 ## Attempts log (estimated vs actual agent-hours)
 
