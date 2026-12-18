@@ -318,3 +318,11 @@
   | 32 | 4096 | 45.92 | 24.54 | 0.534 |
   | 32 | 32768 (aliased pages; only ~12 users fit the pool) | 52.18 | 25.69 | 0.492 |
   | any | 1048576 | not run: one user's KV at 1M exceeds the 395K-token pool (max-model-len 65536) | 5.40 / 66.3 | — |
+- 17:40 **Choice: two programs per decoder layer (attention half, MoE half), not one** — measured, not assumed
+  (MoE/GDN agent, docs/HC_MIX.md, tests/probe_launch.py, probe_progspan.py). Of the ~20 µs per-program overhead,
+  dispatch is ~4 µs (the next program's binaries load while the current one runs, whatever its core-group layout);
+  the rest is an ~8 µs start skew between the two chips and a ~7 µs all-reduce tail on the remote chip. A probe at
+  fused-program size costs +5 µs per program, so fusing would save ~12–15 µs per layer (0.5–0.6 ms/step at B=1) for
+  an estimated 25–29 h. Taken instead: HC-mix weight blob (74 KB per HC core) kept resident in L1 across programs
+  and refilled in the previous program's idle DRAM window, x read before the weights (bound −1.3 ms at B=1, ~6 h).
+  The 8 µs chip start skew looks like mesh trace dispatch, outside the model (open question for tt-metal).
