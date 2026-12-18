@@ -31,6 +31,54 @@ void scatter(uint32_t dst) {
     cb_pop_front(cb, batch);
 }
 
+#if NEMO_MOE_STRIPE
+// Each core gathers 6 (gate) or 4 (latent) of the 96 columns and
+// transposes the 16-element faces into a contiguous M-row block.
+void stripe_inputs(uint32_t src, uint32_t slot) {
+    constexpr uint32_t peers = role == gate ? 16 : 24;
+    constexpr uint32_t part = 6144 / peers, first = peer_arg + routers;
+    const uint32_t base = get_write_ptr(10);
+    cb_reserve_back(0, groups * 96);
+    for (uint32_t u = 0; u < batch; ++u) {
+        noc_async_read(row(u, src + part * slot), base + part * u, part);
+    }
+    noc_async_read_barrier();
+    for (uint32_t u = 0; u < batch; ++u) {
+        const uint32_t dst = get_write_ptr(0) + (u / m * 6144 + part * slot) * m + (u % m) * 32;
+        for (uint32_t off = 0; off < part; off += 32) {
+            noc_async_write_one_packet(base + part * u + off, get_noc_addr(dst + off * m), 32);
+        }
+    }
+    noc_async_write_barrier();
+    for (uint32_t g = 0; g < groups; ++g) {
+        uint32_t p = get_write_ptr(0) + (g * 6144 + part * slot) * m;
+        for (uint32_t j = 1; j < peers; ++j) {
+            uint32_t i = (j + slot) % peers;
+            noc_async_write(p, addr(get_arg_val<uint32_t>(first + i), p), part * m);
+        }
+    }
+    noc_async_write_barrier();
+    for (uint32_t i = 0; i < peers; ++i) {
+        signal(get_arg_val<uint32_t>(first + i), 2);
+    }
+    noc_async_atomic_barrier();
+    wait(2, peers);
+    cb_push_back(0, groups * 96);
+}
+
+void stripe_results(uint32_t dst) {
+    constexpr uint32_t face = role == gate ? 64 : 32;
+    cb_wait_front(16, groups);
+    for (uint32_t u = 0; u < batch; ++u) {
+        const uint32_t p = get_read_ptr(16) + (u / m * 2 * m + u % m) * face;
+        noc_async_write_one_packet(p, row(u, dst), face);
+        noc_async_write_one_packet(p + m * face, row(u, dst + face), face);
+    }
+    noc_async_write_barrier();
+    cb_pop_front(16, groups);
+}
+#endif
+
 void kernel_main() {
     Timeline<29, 4 + role> tape;
     tape.mark(0);
@@ -45,7 +93,11 @@ void kernel_main() {
     uint32_t leader = get_arg_val<uint32_t>(row_arg);
     if constexpr (role != expert) {
         wait(1, role == shared ? 1 : routers);
+#if NEMO_MOE_STRIPE
+        stripe_inputs(src, role == gate ? slot / 4 * 2 + slot % 4 : slot);
+#else
         gather<0, 96>(src);
+#endif
         tape.mark(1);
     }
     if constexpr (role == shared) {
@@ -81,6 +133,10 @@ void kernel_main() {
         tape.mark(6);
     }
     if constexpr (role == latent || role == gate) {
+#if NEMO_MOE_STRIPE
+        stripe_results(role == gate ? scores + (slot / 4 * 2 + slot % 4) * 128 : latent_addr + slot * 64);
+        tape.mark(2);
+#else
         if constexpr (role == latent) {
             scatter<16>(latent_addr + slot * 64);
             tape.mark(2);
@@ -88,6 +144,7 @@ void kernel_main() {
             scatter<16, 128>(scores + (slot / 4 * 2 + slot % 4) * 128);
             tape.mark(2);
         }
+#endif
         for (uint32_t r = 0; r < routers; ++r) {
             signal(get_arg_val<uint32_t>(peer_arg + r), 2);
         }

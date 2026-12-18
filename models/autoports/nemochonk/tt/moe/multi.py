@@ -33,8 +33,9 @@ class Group:
         self.cores = ranges([w[0] for w in workers])
         self.peers = coords(mesh, [w[0] for w in workers])
 
-    def fragment(self, layer, b, rows, routers, storage, depth, pipeline, reuse):
+    def fragment(self, layer, b, rows, routers, storage, depth, pipeline, reuse, striped):
         role = self.role
+        striped = striped and role in (GATE, LATENT)
         n = len(routers)
         shortcut, scores, selected, latent, acts = storage
         up = role in (GATE, EXPERT)
@@ -65,6 +66,7 @@ class Group:
                 b.routed.buffer_address(),
                 *row_xy,
                 *peers,
+                *(self.peers if striped else []),
             ]
 
         def kernel(name, config, values):
@@ -72,7 +74,8 @@ class Group:
                 kernel_source=str(HERE / ("multi_" + name + ".cpp")),
                 core_ranges=self.cores,
                 compile_time_args=[role, rows, n],
-                defines=[("NEMO_REUSE", str(reuse))] if reuse and role != SHARED else [],
+                defines=([("NEMO_REUSE", str(reuse))] if reuse and role != SHARED else [])
+                + ([("NEMO_MOE_STRIPE", "1")] if striped else []),
                 runtime_args=values,
                 config=config,
             )
@@ -88,7 +91,19 @@ class Group:
             return cb(index, BF16, 64, count, tiny=True)
 
         cbs = []
-        if role != EXPERT:
+        if striped:
+            m = min(rows, 8)
+            groups = rows // m
+            f32 = role == GATE
+            cbs.extend(
+                [
+                    cb(0, BF16, 64 * m, 96 * groups, tiny=True, rows=m),
+                    cb(1, BF16, 2048, 96),
+                    cb(16, ttnn.float32 if f32 else BF16, (128 if f32 else 64) * m, groups, tiny=True, rows=m),
+                    cb(10, BF16, 2048, 3 if f32 else 2),
+                ]
+            )
+        elif role != EXPERT:
             cbs.extend(
                 [
                     vec(0, rows * 96),
@@ -180,7 +195,7 @@ class Routes:
         return cbs, [read, mix]
 
 
-def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, profile=False, reuse=0):
+def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, profile=False, reuse=0, striped=False):
     assignments, routers = placement(b, min(batch, 4))
     groups = [Group(layer.mesh, i, cores) for i, cores in enumerate(assignments)]
     shared, gate, down, up = groups
@@ -198,7 +213,7 @@ def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, p
 
         add(router.fragment(layer, b, batch, old, storage, down.peers + gate.peers + up.peers))
         for group in groups:
-            add(group.fragment(layer, b, batch, router.peers, storage, depth, pipeline, reuse))
+            add(group.fragment(layer, b, batch, router.peers, storage, depth, pipeline, reuse, striped))
         if profile or pipeline:
             defines = [("NEMO_MOE_PIPELINE", str(int(pipeline)))]
             if profile:

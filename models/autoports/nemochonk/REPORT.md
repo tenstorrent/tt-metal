@@ -1,4 +1,4 @@
-Current item: Overlap prompt MoE fabric delivery with latent expansion during SWE | Started 2026-12-18T04:19:37Z | Next: Verify SWE and measure expert reuse | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Pack batch MoE gate and latent inputs into row tiles | Started 2026-12-18T04:21:59Z | Next: Audit SWE and validate cached expert reads | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -291,3 +291,7 @@ Estimate 0.14 h for column order and packet overlap. Each of 56 readers fetches 
 ### TP4 receive overlap
 
 SWE-easy 1797567445-59d6729848 started at 04:17:26 with 4 slots, 131072 context, 524288 KV and 16 GDP snapshots. In parallel estimate 0.20 h for the existing 16-row receive buffer to cover two or four windows. T2048 1797567341 shows 204.64 µs waiting for the first 256-row TP transfer and a total of 3.49 ms in transfer, latent projection and combination. Seven later transfers could save at most ~1.43 ms if equally costly and fully covered. Give each in-flight window independent packet counts. Every rank must release its slots before any sender reuses them. Target 0.9 ms. Preserve 256-row baseline and check odd tails and repeated transfers against goldens.
+
+### Batch projection stripes
+
+Estimate 0.24 h. B16 gate weights for 16 cores and latent for 24 move 7.86 MB total (15.36 µs) under the same B16 startup. Original 52.34 µs input ready to 126.74 µs gate complete. 96 K tiles × 16 rows × 2 cycles/row / 1350 ≈ 2.28 µs FPU, plus a NoC floor of 96 KiB per core / 43.2 GB/s ≈ 2.28 µs input. Share input in stripes, use two M8 tiles per 16 users rather than 16 M1 tiles, keeping each dot product in order. Allow 25 µs extra for distribution and reconfiguration. Target 40–55 µs per layer, 1.12–1.54 ms B16 step. Verify identical to M1 with and without weight reuse.

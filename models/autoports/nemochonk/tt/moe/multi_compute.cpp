@@ -83,9 +83,28 @@ void reused() {
 void kernel_main() {
     if constexpr (role != expert) {
         compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
+#if NEMO_MOE_STRIPE
+        cb_wait_front(0, groups * 96);
+        cb_wait_front(1, 96);
+        for (uint32_t g = 0; g < groups; ++g) {
+            matmul_init(0, 1);
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < 96; ++k) {
+                matmul_tiles(0, 1, g * 96 + k, k, 0);
+            }
+            if constexpr (role == gate) {
+                sigmoid_tile_init();
+                sigmoid_tile(0);
+            }
+            emit<16>();
+        }
+        cb_pop_front(1, 96);
+        cb_pop_front(0, groups * 96);
+#else
         cb_wait_front(0, batch * 96);
         reused<0, 1, 96, 16>();
         cb_pop_front(0, batch * 96);
+#endif
     }
     if constexpr (role == shared) {
         cb_wait_front(2, batch * 32);
