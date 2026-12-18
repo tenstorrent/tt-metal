@@ -115,6 +115,10 @@ ones this package applies (the ops' arguments):
   2D_RA0=1            C++: the 2D read-ahead in1 sender's block 0 also priced as overtaken by the readers downstream of
                       it on row 0 (their early block 1, less the door column's queue; DESIGN.md 2.46 W32B; held off: alone
                       it over-prices the read-ahead fill against the device)
+  TINY2D=0            C++ (NAT7): the 1D / 2D programs on tiny tiles only where BANDS / GATHER have no plan, as before
+                      2026-12-18 (default: priced beside them; A / B)
+  TINY12D=1           C++ (NAT7): bf16 / fp32 16x32 inputs at any row count passed to the planner as they are (no
+                      retile / typecast in matmul_io), for device checks of the 1D / 2D tiny-tile programs
   2D_NATW=0           C++: an in-place interleaved weight with an L1-sharded output planned with its strips only, as
                       before R2D3 (default on: also planned read in natural column order, the il read with no output
                       permutation, the cheaper plan wins; it moves no pick without 2D_OWL1; DESIGN.md 2.49, 2.60; A / B)
@@ -177,7 +181,7 @@ KNOWN = frozenset({"SP_FORCE", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "A
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY", "1D_SDOY",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
-                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL"})
+                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "TINY2D", "TINY12D"})
 
 
 def _check(names, where):

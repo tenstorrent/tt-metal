@@ -416,7 +416,7 @@ def test_io_bias_out(device, odt, omc):
 @pytest.mark.parametrize("src", ["dram_i", "l1_i", "bf8", "raw_il", "sharded"])
 def test_io_transpose_a(device, M, src):
     """NAT-4: transpose_a read in place by 1D / 2D (the tt in0 sender's swapped strides, the tiles transposed in
-    compute) for an interleaved [K, M] input; a sharded one is transposed first."""
+    compute) for an interleaved [K, M] input; NAT7 (R5): an L1-sharded one too (the 2D program on the shards)."""
     if src == "raw_il":  # a plain DRAM-interleaved ttnn weight read tile by tile (N 1100: not a multiple of 8 tiles)
         torch.manual_seed(0)
         w_t = torch.randn(K0, 1100) / math.sqrt(K0)
@@ -433,11 +433,8 @@ def test_io_transpose_a(device, M, src):
     y = amm.matmul(a, w, transpose_a=True, math_fidelity="HiFi2" if src == "raw_il" else None)
     wl = amm._raw_weight(w, "HiFi2") if src == "raw_il" else w
     io = wl.last_info["io"]
-    if src == "sharded":
-        assert any("transpose_a" in s for s in io), io
-    else:
-        assert not io, io
-        assert wl.last_info["mode"] in ("1D", "2D"), wl.last_info
+    assert not io, io
+    assert wl.last_info["mode"] in ("1D", "2D"), wl.last_info
     check(f"transpose_a:{src}:M{M}", wl, y, a_q.transpose(-1, -2) @ w_t, shape=[1, 1, M, N])
 
 

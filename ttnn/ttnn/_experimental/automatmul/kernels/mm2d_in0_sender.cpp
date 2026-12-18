@@ -150,6 +150,33 @@ void kernel_main() {
         uint32_t prow = tile0 + (g / nblocks / AMM_NOBW) * bh * Kt + blk * ibw + h0 * Kt;
 #endif
         uint32_t dst = l1 + p0 * tb;
+#ifdef AMM_IN0_TRA
+        // NAT7 (R5, transpose_a in the batched mode: one M block per batch, bh = the batch's M tiles = AMM_IN0_TRA):
+        // each batch is stored [K, M], so the tile in row h, column w of K block blk is page batch0 + (blk ibw + w) MtF
+        // + h; the batches sit bh Kt pages apart as in the plain layout (prow's batch offset). One page per read
+        // (tb, as the plain path), its bank from the page number.
+        constexpr uint32_t MtF = AMM_IN0_TRA;
+        const uint32_t pb = prow - blk * ibw - h0 * Kt + blk * ibw * MtF;
+        for (uint32_t h = h0; h < h1; ++h) {
+            const uint32_t wl = h == h0 ? p0 - h0 * ibw : 0;
+            const uint32_t wh = (h + 1) * ibw <= p1 ? ibw : p1 - h * ibw;
+            for (uint32_t w = wl; w < wh; ++w) {
+                const uint32_t page = pb + w * MtF + h;
+#ifdef AMM_IN0_ACC
+                AMM_IN0_RD(s0.get_noc_addr(page), dst, tb);
+#else
+                const uint32_t bank = page % NB, off = in0_addr + (page / NB) * tb;
+                if constexpr (IN0_DRAM == 1) {
+                    AMM_IN0_RD(get_noc_addr_from_bank_id<true>(bank, off), dst, tb);
+                } else {
+                    noc_async_read(get_noc_addr_from_bank_id<false>(bank, off), dst, tb);
+                }
+#endif
+                dst += tb;
+            }
+        }
+        (void)prow;
+#else
         for (uint32_t h = h0; h < h1; ++h) {
             const uint32_t wl = h == h0 ? p0 - h0 * ibw : 0;
             const uint32_t wh = (h + 1) * ibw <= p1 ? ibw : p1 - h * ibw;
@@ -176,6 +203,7 @@ void kernel_main() {
 #endif
             prow += Kt;
         }
+#endif  // AMM_IN0_TRA
         // rows past the tensor (last M block) keep whatever the slot held: their outputs are not written
         noc_async_read_set_trid(0);
     };

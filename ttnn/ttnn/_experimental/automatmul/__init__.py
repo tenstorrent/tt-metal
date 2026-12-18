@@ -728,8 +728,9 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
        program_config.fused_activation is taken when activation is None.
     bias: act(a W + b), as ttnn.linear: fused into the kernels (BANDS, GATHER, 2D, 1D); added by one ttnn op after the
        call otherwise (ROWS, SwiGLU, a full [M, N] bias).
-    transpose_a: a is [..., K, M]: read in place by the 1D / 2D programs (swapped tile strides, tiles transposed in
-       compute, as tt-metal) for an interleaved 32x32-tile input of one batch with an interleaved output; otherwise
+    transpose_a: a is [..., K, M]: read in place (swapped tile strides, tiles transposed in compute, as tt-metal's
+       1D / 2D / reuse) for a 32x32-tile input of one batch (1D / 2D; interleaved or L1-sharded, any output) or of a
+       batched weight's batches (the batched mode); otherwise (leading dims against one weight, tiny tiles)
        transposed first (ttnn.transpose). transpose_b: a plain [N, K] weight read in place, or a prepared one.
     math_fidelity / compute_kernel_config.math_fidelity: a plain ttnn weight's fidelity (default HiFi2, as
        ttnn.linear); a prepared weight's must match. compute_kernel_config.fp32_dest_acc_en (ISR-7): False runs a bf16
