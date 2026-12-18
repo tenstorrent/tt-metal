@@ -43,7 +43,11 @@ void kernel_main() {
         landed[k] = false;
     }
     auto issue = [&](uint32_t j) {
+#if defined(AMM_IN0_KORD) && !defined(AMM_IN0_ROT)
+        const uint32_t k = j;  // (GCB6 A/B hook PIPE_GKORD: every core reads shard 0 first, K order)
+#else
         const uint32_t k = (ring + j) % R;
+#endif
 #ifdef AMM_IN0_COMMON  // GCB5 (pipe programs, Metal 2.0): the ring's NoC x / y are common runtime args
         const uint32_t x = get_common_vararg(2 * k), y = get_common_vararg(2 * k + 1);
 #else
@@ -69,7 +73,11 @@ void kernel_main() {
         cb_push_back(cb_in0, shard_tiles);
         continue;
 #endif
+#if defined(AMM_IN0_KORD)
+        landed[j] = true;
+#else
         landed[(ring + j) % R] = true;
+#endif
         if (j + WIN < R) {
             issue(j + WIN);
         }

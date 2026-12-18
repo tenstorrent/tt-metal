@@ -90,6 +90,39 @@ PipePlan plan_pipe(const PipeShape& s) {
         pack += cost::C::C_COPY * out_tiles + cost::C::C_COPY_PASS * s.MR + cost::C::C_PACK_BF16 * out_tiles;
     }
 
+    // the stream (GCB5, DESIGN.md 2.74 "Window"). The producer (tt-metal's sender: one per pipe, writing each block to
+    // its rpb receivers) refills a ring slot only once that slot's receiver acked it, so per block it runs a credit
+    // loop: the ack atomic reaches the sender's L1 (C_CRED_RET1, a lone credit's issue to completion), the sender sees
+    // it (C_CRED_SEEN), writes the block to its rpb receivers through its NIU (a flit per cycle, a header flit per
+    // packet; the writes leave before the credit, which travels behind them), the credit atomic completes at the
+    // receiver (C_CRED_RET1) and its poll sees it (C_CRED_SEEN): turn. pipe_in1 with a window of WIN blocks acks block
+    // b once compute drained it AND (WIN 2) block b + 1 has landed, so with a ring of E whole entries:
+    //   WIN 2: block b + E lands one turn after block b + 1 did: a period of turn / (E - 1);
+    //   WIN 1: block b + E lands one turn after compute drained block b: (turn + c_block + h) / E, but compute then
+    //          waits for each block's hand-off (pipe_in1 blocks in the ack until compute drained the previous block,
+    //          and only then publishes the next): c_block + h, h = the ack's issue (C_ATOM_ISS) and two L1 polls seeing
+    //          the other side (C_CRED_SEEN each).
+    // Both are bounded below by the sender's own writes and by its bank's channel (the sender reads each block of its
+    // rpb receivers from one GDDR channel, CH_GBPS on the GDDR clock). The smaller period wins; a tie keeps tt-metal's
+    // WIN 2 (the first block's latency is the same, the last block is acked once drained either way).
+    const double entry_b = double(s.KB) * s.W * s.w_tb;
+    const double snd_b = entry_b * double(std::max(1u, s.rpb));
+    const double snd_wr = snd_b / noc::LINK_B + std::ceil(entry_b / noc::PKT_MAX) * std::max(1u, s.rpb);
+    const double turn = 2.0 * (cost::C::C_CRED_RET1 + cost::C::C_CRED_SEEN) + snd_wr;
+    const double floor_cyc = std::max(snd_wr, snd_b / (noc::CH_GBPS / f));
+    const double E = double(std::max(2u, s.ring_blocks));
+    const double h = noc::C_ATOM_ISS + 2.0 * cost::C::C_CRED_SEEN;
+    const double per2 = std::max({turn / (E - 1.0), c_block, floor_cyc});
+    const double per1 = std::max({(turn + c_block + h) / E, c_block + h, floor_cyc});
+    p.win = per1 < per2 ? 1u : 2u;
+    p.turn_cyc = turn;
+    p.period_cyc = p.win == 1 ? per1 : per2;
+    // the stream from its first entry: it starts at the later of the first entry (one turn) and activation block
+    // 0 on every worker (GCB6: compute's first block, so the pipe's first ack, waits for both), then NB - 1 periods,
+    // the last block's compute and the pack
+    auto stream_from = [&](double a0) {
+        return std::max(turn, a0) + double(s.NB - 1) * p.period_cyc + c_block + pack;
+    };
     // the activation on one worker (it ingests all of it through its NIU at a flit per cycle, a header flit per packet,
     // reads issued back to back at C_ISS_FLOOR)
     const double a_bytes = double(s.MR) * s.NB * s.KB * s.a_tb;
@@ -165,49 +198,74 @@ PipePlan plan_pipe(const PipeShape& s) {
         // IN0_WIN (8) blocks in flight: no bits, no owners; R x the activation on the channels (DRAM), or the reader's
         // NIU / L1 banks (L1). Taken when its last block lands before the peer path's.
         const double tiles = double(s.NB) * s.MR * s.KB;
+        const double lat0 = s.in0_dram ? cost::C::L_PAGE_DRAM_US * f * 1e3 : rt;  // a page's first response
         double dir = std::max(tiles * noc::C_ISS_FLOOR, a_bytes / noc::LINK_B + tiles);
-        double dir0 = double(s.MR) * s.KB * noc::C_ISS_FLOOR;
+        // GCB6: block 0 on the last worker: its MR x KB pages sit on min(MR KB, banks) banks, each page read by all R
+        // workers at once, so a bank serves R copies of its pages of block 0 back to back (DRAM: at the channel's rate;
+        // L1: at its port's flit per cycle)
+        const double nbk = s.in0_dram ? 8.0 : 1.0;
+        const double blk0_bank_b = double(s.R) * std::ceil(double(s.MR) * s.KB / nbk) * s.a_tb;
+        double dir0 = double(s.MR) * s.KB * noc::C_ISS_FLOOR +
+                      blk0_bank_b / (s.in0_dram ? noc::CH_GBPS / f : noc::LINK_B);
         if (s.in0_dram) {
-            dir = std::max(dir, double(s.R) * a_bytes / (8.0 * noc::CH_GBPS / f)) + cost::C::L_PAGE_DRAM_US * f * 1e3;
-            dir0 += cost::C::L_PAGE_DRAM_US * f * 1e3;
+            dir = std::max(dir, double(s.R) * a_bytes / (8.0 * noc::CH_GBPS / f)) + lat0;
         } else {
-            dir += rt;
-            dir0 += rt;
+            dir += lat0;
         }
-        if (dir < in0_cyc) {
+        dir0 += lat0;
+        // block 0's landing on every worker, per path (the stream below starts at the later of it and the first entry)
+        double a0 = std::max(ph1, dir0);
+        // GCB6 MCAST (DESIGN.md 2.88; one rectangle of workers): one sender reads the activation once (its NIU takes
+        // it in at a flit per cycle, reads issued at C_ISS_FLOOR; DRAM: once on the channels) and multicasts every
+        // block behind its read (a path-reserving packet to R - 1 destinations: noc::mc_unlinked) and the landed count
+        // behind it (a 4 B multicast write); its NIU sends while it receives (the two directions), so the last block
+        // leaves after the slower of the reads and the sends, plus one block's multicast; the first flit reaches the
+        // far corner mc_hops later. Block 0: its reads, its bytes in, its multicast and count, the trip.
+        const double H = double(s.mc_hops);
+        const double ablk_b = double(s.MR) * s.KB * s.a_tb;
+        const double mcb = noc::mc_unlinked(ablk_b, H, double(s.R - 1)) +
+                           noc::mc_packet(4.0, H, double(s.R - 1), true, false);
+        double rd_mc = std::max(tiles * noc::C_ISS_FLOOR, a_bytes / noc::LINK_B + tiles);
+        if (s.in0_dram) {
+            rd_mc = std::max(rd_mc, a_bytes / (8.0 * noc::CH_GBPS / f));
+        }
+        const double mc_all = lat0 + std::max(rd_mc, double(s.NB) * mcb) + mcb + noc::lat_oneway(H);
+        const double mc0 = lat0 + double(s.MR) * s.KB * noc::C_ISS_FLOOR + ablk_b / noc::LINK_B + mcb +
+                           noc::lat_oneway(H);
+        const bool mc_ok = s.n_rects == 1 && s.R >= 2 && s.mc_hops > 0;
+        // the path: by price (the slower of the resident matmul and the stream block 0 gates), unless the A/B hook
+        // forces one
+        auto total = [&](double in0, double blk0) {
+            return std::max(std::max(in0 + c_block, blk0 + comp) + pack, stream_from(blk0));
+        };
+        const double t_peer = total(in0_cyc, a0), t_dir = total(dir, dir0), t_mc = mc_ok ? total(mc_all, mc0) : 1e300;
+        int pick = 0;
+        if (s.force_in0 >= 0) {
+            pick = (s.force_in0 == 2 && !mc_ok) ? 1 : s.force_in0;
+        } else {
+            // (GCB5's rule kept for peers vs DIRECT: the last block's landing; GCB6: MCAST when its block 0 and its
+            // resident matmul are both no later than DIRECT's / the peers')
+            pick = dir < in0_cyc ? 1 : 0;
+            const double t_pick = pick == 1 ? t_dir : t_peer;
+            const double a_pick = pick == 1 ? dir0 : a0;
+            if (mc_ok && t_mc <= t_pick && mc0 <= a_pick) {
+                pick = 2;
+            }
+        }
+        if (pick == 1) {
             p.in0_direct = 1;
             in0_cyc = dir;
             res_cyc = std::max(dir + c_block, dir0 + comp) + pack;
+            a0 = dir0;
+        } else if (pick == 2) {
+            p.in0_direct = 2;
+            in0_cyc = mc_all;
+            res_cyc = std::max(mc_all + c_block, mc0 + comp) + pack;
+            a0 = mc0;
         }
+        p.t_a0_cyc = a0;
     }
-    // the stream (GCB5, DESIGN.md 2.74 "Window"). The producer (tt-metal's sender: one per pipe, writing each block to
-    // its rpb receivers) refills a ring slot only once that slot's receiver acked it, so per block it runs a credit
-    // loop: the ack atomic reaches the sender's L1 (C_CRED_RET1, a lone credit's issue to completion), the sender sees
-    // it (C_CRED_SEEN), writes the block to its rpb receivers through its NIU (a flit per cycle, a header flit per
-    // packet; the writes leave before the credit, which travels behind them), the credit atomic completes at the
-    // receiver (C_CRED_RET1) and its poll sees it (C_CRED_SEEN): turn. pipe_in1 with a window of WIN blocks acks block
-    // b once compute drained it AND (WIN 2) block b + 1 has landed, so with a ring of E whole entries:
-    //   WIN 2: block b + E lands one turn after block b + 1 did: a period of turn / (E - 1);
-    //   WIN 1: block b + E lands one turn after compute drained block b: (turn + c_block + h) / E, but compute then
-    //          waits for each block's hand-off (pipe_in1 blocks in the ack until compute drained the previous block,
-    //          and only then publishes the next): c_block + h, h = the ack's issue (C_ATOM_ISS) and two L1 polls seeing
-    //          the other side (C_CRED_SEEN each).
-    // Both are bounded below by the sender's own writes and by its bank's channel (the sender reads each block of its
-    // rpb receivers from one GDDR channel, CH_GBPS on the GDDR clock). The smaller period wins; a tie keeps tt-metal's
-    // WIN 2 (the first block's latency is the same, the last block is acked once drained either way).
-    const double entry_b = double(s.KB) * s.W * s.w_tb;
-    const double snd_b = entry_b * double(std::max(1u, s.rpb));
-    const double snd_wr = snd_b / noc::LINK_B + std::ceil(entry_b / noc::PKT_MAX) * std::max(1u, s.rpb);
-    const double turn = 2.0 * (cost::C::C_CRED_RET1 + cost::C::C_CRED_SEEN) + snd_wr;
-    const double floor_cyc = std::max(snd_wr, snd_b / (noc::CH_GBPS / f));
-    const double E = double(std::max(2u, s.ring_blocks));
-    const double h = noc::C_ATOM_ISS + 2.0 * cost::C::C_CRED_SEEN;
-    const double per2 = std::max({turn / (E - 1.0), c_block, floor_cyc});
-    const double per1 = std::max({(turn + c_block + h) / E, c_block + h, floor_cyc});
-    p.win = per1 < per2 ? 1u : 2u;
-    p.turn_cyc = turn;
-    p.period_cyc = p.win == 1 ? per1 : per2;
-    if (p.in0_direct) {
+    if (p.in0_direct == 1) {
         // GCB5 (DESIGN.md 2.74 "Activation direct", QB2 294530): DIRECT's reads in flight cover the loaded DRAM page
         // latency at the stream's pace and no more: every worker's extra blocks in flight only queue at the banks
         // (R x n blocks; block 0 waits behind them and the prefetcher's reads share the banks). wk_mcast_r2: 8 in
@@ -218,9 +276,9 @@ PipePlan plan_pipe(const PipeShape& s) {
         p.in0_win = uint32_t(std::clamp(std::ceil(lat / std::max(1.0, p.period_cyc)), 2.0, 15.0));
     }
     // the last block lands (NB - 1) periods after the first, which lands one turn after the layer starts (the
-    // sender's ring is empty at a layer's start: tt-metal's sender drains it with a barrier at every layer's end);
-    // then the last block's compute and the pack
-    const double stream_cyc = turn + double(s.NB - 1) * p.period_cyc + c_block + pack;
+    // sender's ring is empty at a layer's start: tt-metal's sender drains it with a barrier at every layer's end), or
+    // (mcast_in0 interleaved, GCB6) after activation block 0 if that is later; then the last block's compute and the pack
+    const double stream_cyc = stream_from(p.t_a0_cyc);
     // the interleaved output: one write per real tile, posted, then the fence's round trip to each bank
     double out_cyc = 0;
     if (!s.out_sharded) {

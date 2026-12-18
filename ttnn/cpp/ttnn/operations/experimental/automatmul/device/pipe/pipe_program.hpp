@@ -46,6 +46,10 @@ struct PipeShape {
     uint32_t ring_blocks = 0;  // whole entries the pipe's ring holds
     uint32_t rpb = 1;          // GCB5: receivers of the busiest pipe (its sender writes each block to all of them)
     uint32_t n_rects = 1;      // GCB5: the workers' core rectangles (one kernel group each: the dispatch's launches)
+    // GCB6: n_rects 1: the activation multicast's reach (DESIGN.md 2.88); force_in0: the A/B hook PIPE_IN0MODE (-1 by
+    // price; 0 peers, 1 DIRECT, 2 MCAST where it applies)
+    uint32_t mc_hops = 0;  // the hops from the multicast's sender corner to the rectangle's far corner (its NoC)
+    int32_t force_in0 = -1;
     bool ring_order = false;   // gather_in0 + stream_in1: block b of worker i is K block (i + b) % NB
     bool dram_sender = false;  // the pipes' senders are DRAM cores (the tensor prefetcher)
     In0Src in0 = In0Src::Shards;
@@ -73,8 +77,12 @@ struct PipeShape {
 struct PipePlan {
     uint32_t spill = 0, sbh = 1, sbw = 1, win = 2;
     // GCB5: mcast_in0 interleaved: every worker reads every block from the banks (pipe_in0 DIRECT); in0_win: DIRECT's
-    // reads in flight (0: the kernel's 8)
+    // reads in flight (0: the kernel's 8). GCB6: in0_direct 2 = MCAST (worker 0 reads every block once and multicasts
+    // it to the workers' rectangle, DESIGN.md 2.88)
     uint32_t in0_direct = 0, in0_win = 0;
+    // GCB6: activation block 0 on every worker (cycles from the kernels' start): it gates compute's first block and so
+    // the pipe's first ack (the stream starts at the later of it and the first entry)
+    double t_a0_cyc = 0;
     // GCB5: the producer's credit loop per block (ack to the sender, its writes, the credit back), the stream's period
     // per block with the chosen window, cycles at the price clock
     double turn_cyc = 0, period_cyc = 0;

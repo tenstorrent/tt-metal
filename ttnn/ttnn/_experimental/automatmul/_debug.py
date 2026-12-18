@@ -186,6 +186,14 @@ ones this package applies (the ops' arguments):
                       IN0_WIN, 1..15; default 8): the A/B of the activation gather's NoC load against the stream
   PIPE_B0FIRST=1      C++ (GCB5): mcast_in0 DIRECT reads block 0 alone before the others go in flight (the A/B of
                       block 0's bank contention)
+  PIPE_IN0MODE=m      C++ (GCB6, DESIGN.md 2.88): mcast_in0's interleaved resident activation path forced: peer, direct
+                      or mcast (the sender's multicast; one rectangle of workers, else direct); the A/B of the price's pick
+  PIPE_MCPLANT=1      C++ (GCB6): the planted race of the activation multicast: the landed counts multicast before the
+                      blocks (the race test must fail with it; never for use)
+  PIPE_GKORD=1        C++ (GCB6): gather_in0 K order (stream_in1=False): every ring core reads shard 0 first (K-order
+                      reads) instead of its own neighbour first (the A/B of the ring cores' first block)
+  PIPE_NOBLKZ=1       C++ (GCB6): the pipe programs' compute without its per-block profiler zones (C_W0 / C_W1), so a
+                      profiled run's kernel spans compare with tt-metal's (profiling only)
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / _*_DELAY / _DEPTH / _NSP / _DBG*, XRS_*, are refused as
 unknown since DESIGN.md §2.34.)
@@ -208,7 +216,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "A
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
-                   "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
+                   "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_NOBLKZ", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
                    "CCL_ROW4"})
 
 
