@@ -10,7 +10,20 @@ namespace dsa {
 constexpr uint32_t SIDE = N == 64 ? 8 : 4;
 constexpr uint32_t BINS = 64 / SIDE;
 constexpr uint32_t BYTES = BINS * 4;
+inline uint32_t index_clock() {
+#ifdef INDEX_TIMING
+    return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+#else
+    return 0;
+#endif
+}
+
 struct Epoch {
+#if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
+    uint32_t hist_time = 0;
+    uint32_t refine_time = 0;
+    uint32_t distribute_time = 0;
+#endif
     uint32_t row = 0;
     uint32_t column = 0;
     uint32_t total = 0;
@@ -258,7 +271,14 @@ inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, b
     uint32_t shift = 26;
 #endif
     while (true) {
+#if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
+        const auto hist_start = index_clock();
+#endif
         histogram(id, buf, epoch);
+#if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
+        const auto refine_start = index_clock();
+        epoch.hist_time += refine_start - hist_start;
+#endif
         auto totals = words(buf + 768);
         uint32_t bin = 63;
         while (bin > 0 && totals[bin] < take) {
@@ -309,21 +329,20 @@ inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, b
                 accept(i, pairs[2 * i]);
             }
         }
+#if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
+        const auto accepted = index_clock();
+        epoch.refine_time += accepted - refine_start;
+#endif
         if (done) {
             distribute(id, buf, epoch, wins, keep, take, count, share, ordered_output);
+#if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
+            epoch.distribute_time += index_clock() - accepted;
+#endif
             break;
         }
         active = keep;
         shift = next_shift;
     }
-}
-
-inline uint32_t index_clock() {
-#ifdef INDEX_TIMING
-    return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
-#else
-    return 0;
-#endif
 }
 
 inline uint32_t topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user, uint32_t origin, bool share) {

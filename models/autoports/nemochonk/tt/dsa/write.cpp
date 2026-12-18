@@ -29,7 +29,7 @@ void kernel_main() {
         const uint32_t count = info[0];
 #ifdef OWNER_INDEX
         const auto b = info[3];
-        const auto score = t == 0 && count > TOPK;
+        const auto score = (HEADS == 16 || t == 0) && count > TOPK;
 #else
         const auto b = t * GROUPS + group;
         const auto score = count > TOPK;
@@ -76,6 +76,9 @@ void kernel_main() {
         const auto length = count ? count : 1;
         cb_wait_front(SCORES, GROUPS);
         [[maybe_unused]] const auto qk = index_clock();
+#if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
+        uint32_t sent = qk, prob = qk, combined = qk;
+#endif
         cb_reserve_back(LOGITS, 2);
         cb_reserve_back(P, GROUPS);
         for (uint32_t lane = 0; lane < GROUPS; ++lane) {
@@ -107,8 +110,14 @@ void kernel_main() {
         noc_async_atomic_barrier();
         if (id < HEADS) {
             wait_for(5, N * (t + 1));
+#if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
+            sent = index_clock();
+#endif
             cb_push_back(LOGITS, 2);
             cb_wait_front(PROBS, 2);
+#if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
+            prob = index_clock();
+#endif
             const auto probs = get_read_ptr(PROBS);
             const auto dst = get_write_ptr(P) + id * 32;
             for (uint32_t i = 0; i < N * GROUPS; ++i) {
@@ -126,8 +135,14 @@ void kernel_main() {
         }
         // The unused rows of P cannot affect the active head rows of PV.
         wait_for(6, HEADS * (t + 1));
+#if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
+        const auto recv = index_clock();
+#endif
         cb_push_back(P, GROUPS);
         cb_wait_front(PV, 8 * GROUPS);
+#if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
+        const auto weighted = index_clock();
+#endif
         cb_reserve_back(PARTIALS, 8 * COMBINATIONS);
         // Group each quartet of heads exactly as in the B1 PV reduction.
         // Eight stripes fill a tile, ordered by stripe and then by head.
@@ -159,6 +174,9 @@ void kernel_main() {
         noc_async_atomic_barrier();
         if (combines(id)) {
             wait_for(7, N * (t + 1));
+#if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
+            combined = index_clock();
+#endif
             cb_push_back(PARTIALS, 8 * COMBINATIONS);
             cb_wait_front(OUT, COMBINATIONS);
 #ifdef DSA_OWNER_HEADS
@@ -169,13 +187,16 @@ void kernel_main() {
                 for (uint32_t h = 0; h < 4; ++h) {
                     const auto src = get_read_ptr(OUT) + r * 2048 + h * 32;
                     const auto flat = out + h * 512 + (id % 8) * 64;
-                    noc_async_write(src, at(peer(0), flat), 32);
-                    noc_async_write(src + 512, at(peer(0), flat + 32), 32);
+                    noc_async_write(src, at(peer(t), flat), 32);
+                    noc_async_write(src + 512, at(peer(t), flat + 32), 32);
                 }
             }
             noc_async_write_barrier();
             cb_pop_front(OUT, 2);
             signal(get_arg_val<uint32_t>(68), TP_READY);
+            if (t + 1 < rounds(batch)) {
+                signal(peer(0), 3);
+            }
 #else
             for (uint32_t h = 0; h < 4; ++h) {
                 const auto src = get_read_ptr(OUT) + h * 32;
@@ -210,6 +231,17 @@ void kernel_main() {
             samples[3] = qk - ranked;
             samples[4] = stop - qk;
             samples[5] = stop - entry;
+#ifdef DSA_OWNER_HEADS
+            samples[6] = epoch.hist_time;
+            samples[7] = epoch.refine_time;
+            samples[8] = epoch.distribute_time;
+            samples[9] = sent - qk;
+            samples[10] = prob - sent;
+            samples[11] = recv - prob;
+            samples[12] = weighted - recv;
+            samples[13] = combined - weighted;
+            samples[14] = stop - combined;
+#endif
         } else {
             const auto off = 6 + 3 * (t - 1);
             samples[off] = start - previous;

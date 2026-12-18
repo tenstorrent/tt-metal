@@ -341,27 +341,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 08:32:13 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 562 completed attempts, including 87 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 08:37:02 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 567 completed attempts, including 87 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$705.9568 API-equivalent · 1,297,344,809 tokens
+$714.7793 API-equivalent · 1,314,393,893 tokens
 
-7.3407 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+7.4209 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1292056979 | 1280888755 | 0 | 2591491 | 1294648470 | 705.3609 | 36.4278 |
+| gpt-6.3-astra | 1309075546 | 1297802789 | 0 | 2622008 | 1311697554 | 714.1835 | 36.9080 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1294734538 | 1283492487 | 0 | 2610271 | 1297344809 | 705.9568 | 7.3407 |
+| Total (elapsed) | 1311753105 | 1300406521 | 0 | 2640788 | 1314393893 | 714.7793 | 7.4209 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 438408048 | 434843733 | 0 | 701552 | 439109600 | 230.5141 | 7.3407 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 279163700 | 276613306 | 0 | 644245 | 279807945 | 156.8183 | 7.3309 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 292163173 | 289536970 | 0 | 632493 | 292795666 | 162.1241 | 7.2688 |
+| main | 444978100 | 441381481 | 0 | 708595 | 445686695 | 233.6693 | 7.4209 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 282324965 | 279750776 | 0 | 652596 | 282977561 | 158.5977 | 7.4090 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 296229918 | 293577449 | 0 | 637242 | 296867160 | 164.1404 | 7.4093 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 282322058 | 279894746 | 0 | 613201 | 282935259 | 155.9044 | 7.1877 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.2996 |
-| Total (elapsed) | 1294734538 | 1283492487 | 0 | 2610271 | 1297344809 | 705.9568 | 7.3407 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 285542563 | 283093083 | 0 | 623575 | 286166138 | 157.7761 | 7.2688 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.4000 |
+| Total (elapsed) | 1311753105 | 1300406521 | 0 | 2640788 | 1314393893 | 714.7793 | 7.4209 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -506,8 +506,8 @@ $705.9568 API-equivalent · 1,297,344,809 tokens
 | Compare compressed and BF16 adapter accuracy after separating the two normalization buffers | 4148041 | 4117260 | 0 | 7444 | 4155485 | 2.1909 | 0.0347 |
 | Test three-phase expert matmuls on exact MXFP4 input groups during adapter validation | 2900453 | 2876917 | 0 | 4958 | 2905411 | 1.5374 | 0.0215 |
 | Isolate the B16 route replay failure and separate context inputs | 4828969 | 4789139 | 0 | 9076 | 4838045 | 2.5973 | 0.0281 |
-| Verify the normalization fix across all 28 expert layers and audit both adapter profiles | 3092302 | 3057339 | 0 | 6484 | 3098786 | 1.7620 | 0.0191 |
-| Total (elapsed) | 1294734538 | 1283492487 | 0 | 2610271 | 1297344809 | 705.9568 | 7.3407 |
+| Verify the normalization fix across all 28 expert layers and audit both adapter profiles | 20110869 | 19971373 | 0 | 37001 | 20147870 | 10.5846 | 0.0993 |
+| Total (elapsed) | 1311753105 | 1300406521 | 0 | 2640788 | 1314393893 | 714.7793 | 7.4209 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -932,3 +932,34 @@ Estimate 0.16 h to overlap shared FFN using a rectangular multicast. Previous al
 08:34 UTC. 1797582713 3cbe067859 restored five terminal forward replays and matched all 716800 route IDs, reproducing 31.495/32.798 ms sampled at 4096/32768. The extra diagnostic row at position 4136 explains the mismatch. Keep descending contexts, without that row, on all release runs. Trajectory replay now shows 18.60 ms MoE vs 17.38 when repeatedly profiling the terminal step. GDP 4.93, DSA 6.70, dense 0.480, sample 0.571 ms at 32768.
 
 Estimate 0.08 h for a standalone MoE handoff probe. Measure synchronization independently of payload by priming both activation buffers, omitting further transfers and then relaxing inter-group readiness only after ring wrap is safe. Earlier measurement removing data traffic alone saved 355 µs, exposed per-group gather issues 4–7 µs ×284 (~1.1–2.0 ms upper bound). No model program may use the timing masks.
+
+08:37 UTC. Full 512-position adapter replay 1797582806 at 372dfc4dc3, capacity 16 with BF16 cache and split statistics. Cold prompt 32768 6.1603 s, agent 33811 6.5955 s. Independent CPU recomputation matches all saved windows.
+
+### 1797582806-372dfc4dc3
+
+| Corpus | Position bucket | Scored | KL mean | KL p95 | Top 1 | Gate |
+|---|---|---:|---:|---:|---:|---|
+| short | all from 0 | 482 | 0.0022307 | 0.0055572 | 99.17% | pass |
+| short | 0–127 | 128 | 0.0022860 | 0.0066129 | 97.66% |  |
+| short | 128–255 | 105 | 0.0059080 | 0.0128185 | 100.00% |  |
+| short | 256–383 | 121 | 0.0009835 | 0.0040897 | 99.17% |  |
+| short | 384–511 | 128 | 0.0003380 | 0.0014982 | 100.00% |  |
+| short | all from 128 | 354 | 0.0011792 | 0.0042061 | 98.87% | pass |
+| short | 128–255 | 105 | 0.0016666 | 0.0055496 | 98.10% |  |
+| short | 256–383 | 121 | 0.0011288 | 0.0042068 | 98.35% |  |
+| short | 384–511 | 128 | 0.0008271 | 0.0019119 | 100.00% |  |
+| long_32768 | all from 32768 | 482 | 0.0017761 | 0.0051668 | 98.96% | pass |
+| long_32768 | 32768–32895 | 128 | 0.0027767 | 0.0185698 | 99.22% |  |
+| long_32768 | 32896–33023 | 98 | 0.0034473 | 0.0118958 | 96.94% |  |
+| long_32768 | 33024–33151 | 128 | 0.0007393 | 0.0028922 | 99.22% |  |
+| long_32768 | 33152–33279 | 128 | 0.0005327 | 0.0028613 | 100.00% |  |
+| agent_33811 | all from 33811 | 512 | 0.0019492 | 0.0082254 | 98.83% | pass |
+| agent_33811 | 33792–33919 | 109 | 0.0023456 | 0.0114128 | 98.17% |  |
+| agent_33811 | 33920–34047 | 128 | 0.0020305 | 0.0066079 | 99.22% |  |
+| agent_33811 | 34048–34175 | 128 | 0.0016658 | 0.0070178 | 100.00% |  |
+| agent_33811 | 34176–34303 | 128 | 0.0020280 | 0.0084569 | 97.66% |  |
+| agent_33811 | 34304–34431 | 19 | 0.0005064 | 0.0029829 | 100.00% |  |
+
+1797582917 GDP rotating synchronization 38 W1/W2/both, 32 both 2386.94/2449.29/2419.71/2396.06 µs, exact. Only 23 µs best against the default. Keep the default. B1 GDP depth 4 rebalance verified 1797582971. Batched replica trial estimated 0.13 h. The current load of 160 GDP input tiles includes 12 duplicates and one unused. Fetch 147 as on B1, saves 2555904 B/layer per chip or 159.7 µs per step at peak. The useful minimum remains 28459008 B/layer.
+
+1797582950 L5 B16 exact all 16 combinations. C32768 schedule 2 with user-sharded index only 465.83 µs, filtered 441.85, sharded all-head 353.95, all-head filtered 328.15. This projects to 4.09 ms saved per step against schedule 0 and original distribution, in line with 2.98 + 1.10 to 1.54 ms forecast. Probe tagged index pages (up to 24 µs between scan and its floor) and all-head B4/8 (18.4/36.9 µs new DRAM bounds for 32K keys and top-2048 KV vs 73.7/147.5 and fewer independent computations per query). Estimate 0.20 h. Check full-model route identities on the descending-context control.

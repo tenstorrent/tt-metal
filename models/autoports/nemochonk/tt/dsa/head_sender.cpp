@@ -8,7 +8,8 @@
 // the local four-head slice in each rank's mixed activation on the boundary.
 void kernel_main() {
     using namespace dsa;
-    static_assert(N == 16 && GROUPS == 4);
+    constexpr auto owned = get_compile_time_arg_val(0) / 4;
+    static_assert(owned == 1 || owned == 2 || owned == 4);
     const auto rank = get_arg_val<uint32_t>(0);
     const auto entry = get_arg_val<uint32_t>(1);
     const auto sender = get_arg_val<uint32_t>(2);
@@ -43,20 +44,21 @@ void kernel_main() {
     noc_semaphore_wait(words(entry), 3);
     noc_semaphore_set(words(entry), 0);
     for (uint32_t pass = 0; pass < 2; ++pass) {
-        // One launch notification from group 0 followed by 64 result writers.
-        wait_for(TP_READY, 1 + 64 * pass);
+        // One launch notification and 16 result writers per local user.
+        wait_for(TP_READY, 1 + 16 * owned * pass);
         const auto sem = get_semaphore(pass ? 4 : TP_ARRIVED);
-        // The unchanged boundary waits for 32 credits, two per returned row.
-        const uint8_t credits = pass ? 2 : 1;
-        for (uint32_t g = 0; g < 4; ++g) {
-            const auto leader = peer(g * N);
+        // The unchanged boundary waits for eight credits per worker group.
+        const uint8_t credits = pass ? (8 * GROUPS) / (4 * owned) : 1;
+        for (uint32_t g = 0; g < owned; ++g) {
+            const auto leader = peer((g % GROUPS) * N + g / GROUPS);
             const auto xy = pass ? bx : leader;
-            const auto dst = pass ? y + 2048 * (rank * 4 + g) : base + 2048 * rank;
+            const auto dst = pass ? y + 2048 * (rank * owned + g) : base + 2048 * rank;
             const auto packet = safe_get_noc_addr(xy >> 16, xy & 65535, dst, 0);
             const auto done = safe_get_noc_addr(xy >> 16, xy & 65535, sem, 0);
             for (uint32_t step = 0; step < 4; ++step) {
                 const auto target = (rank + step) % 4;
-                const auto src = pass ? at(leader, base + 8192 + target * 2048) : at(bx, q + (target * 4 + g) * 4608);
+                const auto src =
+                    pass ? at(leader, base + 8192 + target * 2048) : at(bx, q + (target * owned + g) * 4608);
                 noc_async_read(src, base, 2048);
                 noc_async_read_barrier();
                 if (!step) {

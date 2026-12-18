@@ -20,11 +20,26 @@ from .wide import Boundary
 
 
 def run(
-    b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, control, profile, local_input, tile16=False
+    b,
+    ckpt,
+    index,
+    folder,
+    batches,
+    depth,
+    striped,
+    flush_cols,
+    overlap,
+    control,
+    profile,
+    local_input,
+    tile16=False,
+    rebalance=False,
 ):
     mesh = b.mesh_device
     sparse = ckpt.config["hybrid_layer_pattern"][index] == "*"
-    layer = Mixer(mesh, ckpt, index, Attention if sparse else GDP, 3 if sparse else 4)
+    layer = Mixer(
+        mesh, ckpt, index, Attention if sparse else GDP, 3 if sparse else 4, rebalance=rebalance and not sparse
+    )
     gold = torch.load(folder / f"layer_{index:02d}.pt", weights_only=True, mmap=True)
 
     def w(k):
@@ -79,6 +94,7 @@ def run(
                 layer.stage.batch_overlap = False
                 layer.stage.local_input = False
                 layer.stage.tile16 = False
+                layer.stage.batch_rebalance = False
                 baseline, x, update = bind_mixer(layer, b, 0, res, out, batch)
                 baseline()
                 expected = readback(x, update, batch)
@@ -94,6 +110,7 @@ def run(
             layer.stage.batch_overlap = overlap
             layer.stage.local_input = local_input
             layer.stage.tile16 = tile16
+            layer.stage.batch_rebalance = rebalance
             layer.stage.reset(history.flip(0), state.flip(0))
         op, x, update = bind_mixer(layer, b, 0, res, out, batch)
         op()
@@ -146,9 +163,13 @@ def main():
     p.add_argument("--local-input", action="store_true")
     p.add_argument("--overlap", action="store_true")
     p.add_argument("--tile16", action="store_true")
+    p.add_argument("--rebalance", action="store_true")
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
     GDP.head_waves = a.head_waves
+    if a.rebalance:
+        assert not a.head_waves
+        a.overlap = True
     if a.profile:
         a.striped = a.flush_cols = True
     if a.head_waves:
@@ -178,6 +199,7 @@ def main():
                     a.profile,
                     a.local_input,
                     a.tile16,
+                    a.rebalance,
                 )
     finally:
         ttnn.close_mesh_device(mesh)

@@ -443,3 +443,26 @@ Schedule 2 took 237.64/238.03/331.23/465.94 µs, saving 2.98–2.99 ms
 over eight layers. Supply an independent KV read-sharding factor to the
 decode floor. Full query owners shard the index and KV by four while
 index-only owners shard just the index. The table is still replicated.
+
+Detailed all-head profile and index probes. Estimate 0.12 h for counters
+and two-deep tagged reads. The 90 µs index scan at C32768 has a read
+floor of 65.54 µs. Test overlapping one following 8 KiB page and a second
+variant pairing consecutive page computations with the existing math.
+Target 8 µs per layer. Refine the split of the previous 75 µs selection
+measurement between histogram exchange, filtering and distribution.
+
+B4/B8 all-head ownership, estimate 0.3 h. With the same 64 logical
+stripes, use 64 physical workers per local user and run one or two local
+rounds. The unavoidable index plus KV reads at C32768 fall from 73.73 or
+147.46 µs to 18.43 or 36.86 µs respectively. The two rounds use different
+group leaders' query and result mailboxes. Receiving all 16 result writes
+of one round before launching the next protects shared partial tiles.
+Target 0.5–1.6 ms per step across eight layers, subject to fabric overhead.
+
+1797582950 compared four schedules for query ownership and filtering in
+B16. Residuals and attention updates matched exactly. At C32768, index
+ownership took 465.83 µs, adding early rejection took 441.85 µs, full
+head ownership took 353.95 µs and combining both took 328.15 µs. At
+positions 127/511/4096 the combined schedule took 179.32/178.55/220.03 µs.
+Against the original full-model 6.69 ms for all sparse layers, this gives
+an estimated 2.63 ms at C32768 and a new 0.963 ms read floor.

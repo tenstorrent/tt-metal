@@ -15,9 +15,10 @@ class Exchange:
     fwd_hops = 2
     bwd_hops = 1
 
-    def __init__(self, mesh, core, peers, *, owners=False, returns=()):
+    def __init__(self, mesh, core, peers, *, owners=False, returns=(), batch=1):
         self.owners = owners
         self.returns = returns
+        self.batch = batch
         self.mesh_device = mesh
         self.core = core
         self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
@@ -35,11 +36,14 @@ class Exchange:
             *self.peers,
             *self.returns,
         ]
+        defines = [("OWNER_INDEX", "1")] if self.owners else []
+        if self.returns:
+            defines = [("PARALLEL_USERS", "1")] if self.batch == 16 else []
         sender = ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / ("head_sender.cpp" if self.returns else "exchange.cpp")),
             core_ranges=self.cores,
-            compile_time_args=[],
-            defines=[("PARALLEL_USERS", "1")] if self.returns else [("OWNER_INDEX", "1")] if self.owners else [],
+            compile_time_args=[self.batch] if self.returns else [],
+            defines=defines,
             runtime_args=rt,
             config=ttnn.WriterConfigDescriptor(),
         )

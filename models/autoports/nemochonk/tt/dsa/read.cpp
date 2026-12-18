@@ -94,7 +94,11 @@ void kernel_main() {
 #ifdef TP_INDEX
     static_assert(batch == 1 && GROUPS == 1);
 #elif defined(OWNER_INDEX)
+#ifdef DSA_OWNER_HEADS
+    static_assert(rounds(batch) == 1 || rounds(batch) == 2);
+#else
     static_assert(batch == 16 && GROUPS == 4);
+#endif
     cb_reserve_back(TP_BUFFER, 1);
     invalidate_l1_cache();
 #ifndef DSA_OWNER_HEADS
@@ -116,7 +120,10 @@ void kernel_main() {
 #endif
     static_assert(batch % GROUPS == 0);
     for (uint32_t t = 0; t < rounds(batch); ++t) {
-#ifdef OWNER_INDEX
+#ifdef DSA_OWNER_HEADS
+        const auto wave = rank * rounds(batch) + t;
+        constexpr bool local = true;
+#elif defined(OWNER_INDEX)
         // Work on our own four users first. Their QK/PV tail overlaps
         // the broadcast of their selected IDs to the other three ranks.
         const auto wave = (rank + t) % 4;
@@ -175,12 +182,14 @@ void kernel_main() {
             noc_async_write_barrier();
         };
         if (id == 0) {
-            wait_for(3, 1 + 8 * t);
 #ifdef DSA_OWNER_HEADS
-            if (!group) {
+            wait_for(3, 1 + 16 * t);
+            if (!group && !t) {
                 signal(get_arg_val<uint32_t>(78), TP_READY);
                 noc_async_atomic_barrier();
             }
+#else
+            wait_for(3, 1 + 8 * t);
 #endif
             if (active) {
                 publish_cache(b, physical(absolute));
@@ -195,13 +204,13 @@ void kernel_main() {
             }
             noc_async_atomic_barrier();
         } else {
-            wait_for(4, t + 1);
+            wait_for(4, HEADS == 16 ? 2 * t + 1 : t + 1);
         }
 #ifdef DSA_OWNER_HEADS
         // Publish every user's KV on every rank for subsequent batch
         // changes and prefix reuse. Only the owner needs the full page table.
         if (id && id < 4) {
-            const auto user = ((rank + id) % 4) * GROUPS + group;
+            const auto user = (((rank + id) % 4) * rounds(batch) + t) * GROUPS + group;
             const auto other = words(scratch)[user];
             if (static_cast<int32_t>(other) >= 0) {
                 const auto page = other / block;
@@ -251,9 +260,27 @@ void kernel_main() {
             cb_push_back(IQ_RM, 4);
             const auto begin = origin + stripe_start(span, id);
             const auto end = origin + stripe_start(span, id + 1);
+#ifdef TAGGED_INDEX
+            // Each 8 KiB slot has one tag. Reserve space for the outstanding
+            // request as well as the new one before publishing the oldest.
+            reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+            const auto key_base = get_write_ptr(IK_RM);
+            uint32_t previous = 0;
+            auto publish = [&]() {
+                noc_async_read_barrier_with_trid(previous);
+                cb_push_back(IK_RM, 4);
+            };
+#endif
             for (uint32_t i = begin; i < end; i += 32) {
+#ifdef TAGGED_INDEX
+                cb_reserve_back(IK_RM, previous ? 8 : 4);
+                const auto page = ((i - begin) / 32) % 4;
+                const auto dst = key_base + page * 8192;
+                noc_async_read_set_trid(1 + page);
+#else
                 cb_reserve_back(IK_RM, 4);
                 const auto dst = get_write_ptr(IK_RM);
+#endif
                 const auto n = i + 32 <= count ? 32 : count - i;
 #ifdef TILED_INDEX_CACHE
                 index_cache::read_page(keys, physical(i), n, dst, id);
@@ -275,9 +302,22 @@ void kernel_main() {
                 }
                 zero(dst + n * 256, (32 - n) * 256);
 #endif
+#ifdef TAGGED_INDEX
+                noc_async_read_set_trid(0);
+                if (previous) {
+                    publish();
+                }
+                previous = 1 + page;
+#else
                 noc_async_read_barrier();
                 cb_push_back(IK_RM, 4);
+#endif
             }
+#ifdef TAGGED_INDEX
+            if (previous) {
+                publish();
+            }
+#endif
             cb_wait_front(SELECTED, 1);
             invalidate_l1_cache();
             selected = get_read_ptr(SELECTED);
@@ -285,18 +325,22 @@ void kernel_main() {
             cb_push_back(INFO, 1);
         }
 #ifdef DSA_OWNER_HEADS
-        if (id == 0) {
-            // Sender assembles the complete query here while the index runs.
+        if (id == t) {
+            // Each round uses a different inbox. Remote packets can arrive
+            // out of order without releasing an incomplete query.
             wait_for(TP_ARRIVED, 4);
-            for (uint32_t i = 1; i < N; ++i) {
-                signal(peer(i), 4);
+            for (uint32_t i = 0; i < N; ++i) {
+                if (i != t) {
+                    signal(peer(i), 4);
+                }
             }
             noc_async_atomic_barrier();
         } else {
-            wait_for(4, 2);
+            // At B8, leader zero receives only the second round's Q-ready.
+            wait_for(4, id ? 2 * t + 2 : 1);
         }
         if (active) {
-            noc_async_read(at(peer(0), get_write_ptr(TP_BUFFER)), query, 8192);
+            noc_async_read(at(peer(t), get_write_ptr(TP_BUFFER)), query, 8192);
         } else {
             zero(query, 8192);
         }

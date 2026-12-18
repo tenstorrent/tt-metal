@@ -90,6 +90,8 @@ def bind(
 
     fp = ttnn.float32
     # Eight bytes per candidate plus histogram, output and prefix scratch.
+    if batch in (4, 8) and index_mode in ("heads", "heads_filter"):
+        groups = 1
     assert groups in (1, 4) and batch % groups == 0
     per_group = WORKERS // groups
     stripe = -(-(table.shape[-1] * block_size) // (32 * per_group)) * 32
@@ -100,15 +102,17 @@ def bind(
     filtered = index_mode in ("tp_filter", "tp_filter_dual")
     if filtered:
         index_mode = "tp_dual" if index_mode == "tp_filter_dual" else "tp_shared"
-    heads = index_mode in ("heads", "heads_filter")
-    batch_filter = index_mode in ("heads_filter", "owners_filter")
+    tagged = index_mode == "heads_tag"
+    pair_heads = index_mode == "heads_pair"
+    heads = index_mode in ("heads", "heads_filter") or tagged or pair_heads
+    batch_filter = index_mode in ("heads_filter", "owners_filter") or tagged or pair_heads
     if index_mode == "owners_filter":
         index_mode = "owners"
     if heads:
         assert kv.shape[-1] == 512 and input_stride == 2304 and output_stride == 1024
         index_mode = "owners"
     dual = index_mode in ("dual", "owners", "tp_dual", "tp_both")
-    paired = index_mode in ("tp_pair", "tp_both")
+    paired = index_mode in ("tp_pair", "tp_both") or pair_heads
     if index_mode in ("tp_dual", "tp_pair", "tp_both"):
         index_mode = "tp_shared"
     assert index_mode in ("base", "packed", "window", "dual", "tp", "shared", "tp_shared", "owners")
@@ -132,7 +136,7 @@ def bind(
         cb(36, 1),
         cb(37, 1 + (table_bytes + 2047) // 2048),
         cb(38, 4),
-        cb(39, 8),
+        cb(39, 16 if tagged else 8),
         cb(40, 4),
         cb(41, 4),
         cb(42, 4, fp),
@@ -146,6 +150,8 @@ def bind(
     exchange = None
     if filtered or batch_filter:
         cache_options.append(("FILTER_INDEX", "1"))
+    if tagged:
+        cache_options.append(("TAGGED_INDEX", "1"))
     if paired:
         assert not cache.TILED_INDEX, "Paired scoring uses a separate tilization buffer"
         cache_options.append(("PAIR_SCORES", "1"))
@@ -163,12 +169,12 @@ def bind(
 
         assert score_trace is None and available
         if owners:
-            assert batch == 16 and groups == 4
+            assert (batch == 16 and groups == 4) or (heads and batch in (4, 8) and groups == 1)
             index_mode = "dual"
         else:
             assert batch == 1 and groups == 1
         returns = [packed(boundary), q, y] if heads else []
-        exchange = Exchange(mesh, available[0], peers, owners=owners, returns=returns)
+        exchange = Exchange(mesh, available[0], peers, owners=owners, returns=returns, batch=batch)
         combined = cores.merge(exchange.cores)
         cbs.append(cb(49, 8 if heads else 2 if owners else 16, grid=combined))
         semaphores.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, combined, 0) for i in (12, 13, 14))

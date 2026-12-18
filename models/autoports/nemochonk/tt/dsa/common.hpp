@@ -19,10 +19,9 @@ constexpr uint32_t N = 64 / GROUPS, TOPK = 2048;
 constexpr uint32_t ROWS = 32 * GROUPS;
 constexpr uint32_t TP_BUFFER = 49, TP_RANK = 12, TP_READY = 13, TP_ARRIVED = 14;
 #ifdef DSA_OWNER_HEADS
-static_assert(GROUPS == 4);
 constexpr uint32_t HEADS = 16, COMBINATIONS = 2;
-constexpr uint32_t rounds(uint32_t) { return 1; }
-constexpr bool combines(uint32_t) { return true; }
+constexpr uint32_t rounds(uint32_t batch) { return batch / (4 * GROUPS); }
+constexpr bool combines(uint32_t id) { return id < 16; }
 #else
 constexpr uint32_t HEADS = 4, COMBINATIONS = 1;
 constexpr uint32_t rounds(uint32_t batch) { return batch / GROUPS; }

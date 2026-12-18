@@ -11,6 +11,7 @@ from ..attention import Attention
 from ..dense import BF16, coords, flat, stream
 from ..gdp import op as gdp
 from ..gdp.prefill_op import cb
+from ..mixer import SPARE_COLUMNS, input_columns
 from ..terminal.head import compute
 
 HERE = Path(__file__).resolve().parent
@@ -25,6 +26,8 @@ def bind_mixer(layer, b, site, res, out, batch):
     gather = sparse and stage.batch_mode >= 1
     waves = striped and batch == 16 and layer.head_waves and getattr(stage, "batch_waves", True)
     overlap = striped and not waves and getattr(stage, "batch_overlap", False)
+    rebalance = overlap and layer.rebalance and not layer.bfp8 and getattr(stage, "batch_rebalance", False)
+    divide = [("NEMO_REBALANCE", "1")] if rebalance else []
     local = striped and batch == 16 and getattr(stage, "local_input", False)
     direct = [("NEMO_LOCAL_INPUT", "1")] if local else []
     flush = (
@@ -124,6 +127,9 @@ def bind_mixer(layer, b, site, res, out, batch):
         if overlap:
             column, recipients = early.get(idx, (0, ()))
             gates = [column, len(recipients), *recipients]
+            if rebalance:
+                gates.append(input_columns(bank, r, False, True))
+                gates.extend(c if c < 147 else SPARE_COLUMNS[c - 147] for c in range(idx * up, (idx + 1) * up))
         wt[c.x][c.y] = [
             idx,
             src.buffer_address(),
@@ -143,7 +149,7 @@ def bind_mixer(layer, b, site, res, out, batch):
         def activation(index, count):
             return workers._cb(index, BF16, 64 * rows, count * groups, tiny=True, rows=rows)
 
-        reader, wcbs = layer.weight_reader(workers, depth, early=early, waves=waves)
+        reader, wcbs = layer.weight_reader(workers, depth, early=early, waves=waves, rebalance=rebalance)
         cbs = [
             activation(0, 96),
             *wcbs,
@@ -173,6 +179,7 @@ def bind_mixer(layer, b, site, res, out, batch):
                 else flush
                 + timing
                 + direct
+                + divide
                 + ([("NEMO_EARLY_GATE", "1")] if overlap else [])
                 + ([("NEMO_HEAD_WAVES", "1")] if waves else [])
             ),
@@ -182,8 +189,8 @@ def bind_mixer(layer, b, site, res, out, batch):
             kernel_source=str(HERE / "project.cpp"),
             core_ranges=workers.cores,
             compile_time_args=[up, down, dk, chunk, groups],
-            runtime_args=layer.projection_args(workers),
-            defines=layer.projection_defines + flush,
+            runtime_args=layer.projection_args(workers, rebalance=rebalance),
+            defines=layer.projection_defines + flush + divide,
             config=compute(),
         )
         extra, kernels = b.program(layer.wide, site, peers, res, out, batch, ready, done)

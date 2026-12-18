@@ -26,9 +26,17 @@ void kernel_main() {
     [[maybe_unused]] constexpr uint32_t gate_args = first + peers;
 #endif
     const uint32_t slot = get_arg_val<uint32_t>(0);
+#ifdef NEMO_REBALANCE
+    static_assert(up == 5 && width == 6 * 784);
+    // The count and target map follow the early gate recipients.
+    const uint32_t map = gate_args + 2 + get_arg_val<uint32_t>(gate_args + 1);
+    const uint32_t active = get_arg_val<uint32_t>(map);
+#else
+    constexpr uint32_t active = up;
+#endif
     for (uint32_t pass = 0; pass < 2; ++pass) {
         const uint32_t x = pass ? 2 : 0, y = pass ? 17 : 16;
-        const uint32_t kt = pass ? dk : 96, cols = pass ? down : up;
+        const uint32_t kt = pass ? dk : 96, cols = pass ? down : active;
         const uint32_t src = get_arg_val<uint32_t>(1 + pass * 2);
         const uint32_t dst = get_arg_val<uint32_t>(2 + pass * 2);
         const uint32_t count = pass ? 1 : down;
@@ -81,7 +89,11 @@ void kernel_main() {
 #else
             const uint32_t column = c;
 #endif
+#ifdef NEMO_REBALANCE
+            const uint32_t target = pass ? slot * down + c : get_arg_val<uint32_t>(map + 1 + column);
+#else
             uint32_t target = slot * cols + column;
+#endif
 #ifdef NEMO_HEAD_WAVES
             static_assert(users == 16 && up == 5 && peers == 32);
             if (!pass) {
@@ -156,6 +168,12 @@ void kernel_main() {
                     noc_async_write(tile + c * 64 * users + f * 32 * rows, base + c * 64 + f * 32, 32);
                 }
             }
+        }
+#endif
+#ifdef NEMO_REBALANCE
+        // Avoid stale timing data for an omitted fifth column.
+        if (!pass && cols < up) {
+            stamps.mark(1 + up);
         }
 #endif
         noc_async_write_barrier();

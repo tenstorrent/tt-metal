@@ -139,8 +139,13 @@ def run(mesh, args):
                         marks[:, :, :7],
                     )
                 else:
+                    details = (
+                        "select(hist, refine, distribute), AV(logits, softmax, probabilities, PV, transpose, reduce)"
+                        if mode.startswith("heads")
+                        else "3x(wait, receive to QK, AV)"
+                    )
                     show(
-                        "attention us: inputs, scan, select, QK, AV, subtotal, 3x(wait, receive to QK, AV), total",
+                        f"attention us: inputs, scan, select, QK, AV, subtotal, {details}, total",
                         marks[:, :64],
                     )
                     for label, region in (
@@ -204,6 +209,8 @@ def main():
             "owners",
             "heads",
             "heads_filter",
+            "heads_tag",
+            "heads_pair",
             "owners_filter",
             "tp_filter",
             "tp_filter_dual",
@@ -220,7 +227,8 @@ def main():
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
-    assert not {"owners", "heads", "owners_filter", "heads_filter"}.intersection(args.modes) or args.batch == 16
+    assert not {"owners", "owners_filter", "heads_pair", "heads_tag"}.intersection(args.modes) or args.batch == 16
+    assert not {"heads", "heads_filter"}.intersection(args.modes) or args.batch in (4, 8, 16)
     assert args.batch == 1 or not set(args.modes) & {
         "tp",
         "tp_shared",
