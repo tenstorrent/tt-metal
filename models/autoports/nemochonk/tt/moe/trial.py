@@ -57,6 +57,11 @@ def main():
     )
     p.add_argument("--bfp8-w1", action="store_true", help="Native W1 at B1 and rounded weights for other shapes")
     p.add_argument("--test-w1", action="store_true", help="Layer-only BFP8_B shared W1 reader")
+    p.add_argument(
+        "--bf16-million",
+        action="store_true",
+        help="Use split weight savings for the single-user BF16 million-token pool",
+    )
     p.add_argument("--dual", action=argparse.BooleanOptionalAction, default=MoE.dual)
     p.add_argument("--input-groups", action=argparse.BooleanOptionalAction, default=MoE.input_groups)
     p.add_argument("--small-groups", type=int, choices=(0, 16, 32), default=Pipeline.small_groups)
@@ -147,6 +152,10 @@ def main():
             p.error("Weight emulation is reserved for accuracy runs")
         MoE.emulate_shared = a.emulate_shared
         print("BFP8_B shared-weight emulation in BF16 buffers", a.emulate_shared, flush=True)
+    if a.bf16_million:
+        if not a.dual or a.check not in ("tt.bench", "tt.bench_prompt", "serving.accuracy"):
+            p.error("Million-token BF16 cache tests require split weights on a full-model run")
+        Model.bf16_million = True
     if not a.dual and (a.decode_phases != 4 or a.source_only):
         p.error("Decode phase and format trials require split expert operands")
     if a.dual:

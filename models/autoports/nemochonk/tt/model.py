@@ -27,6 +27,7 @@ from .terminal import Embedding, Head
 
 class Model:
     overlap_gdp = True
+    bf16_million = False
     head_precision = HEAD_PRECISION
     wide_fp32 = True
 
@@ -137,6 +138,18 @@ class Model:
         cache = {}
         slots = pages * block_size
         compressed = slots > BF16_SLOTS
+        if self.bf16_million:
+            assert self.capacity == 1 and 1048576 <= slots <= 1049600
+            assert all(layer.dual for kind, layer in zip(self.pattern, self.layers, strict=True) if kind == "E")
+            # Eight replicated attention layers, 512 KV and 128 index
+            # elements per slot. One layer's KV allocation must be contiguous.
+            info = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
+            per_bank = 2 * slots * (512 + 128)
+            free = info.total_bytes_free_per_bank
+            largest = info.largest_contiguous_bytes_free_per_bank
+            print("BF16 million KV per bank", per_bank, "free", free, "largest", largest, flush=True)
+            assert free >= per_bank and largest >= per_bank // 8
+            compressed = False
         print(f"DSA cache slots={slots} KV={'BFP8_B' if compressed else 'BF16'} index=BF16")
         for i, kind in enumerate(self.pattern):
             if kind == "*":
