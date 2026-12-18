@@ -297,15 +297,15 @@ Tensor io_impl(
         for (size_t i = 0; i + 2 < a.logical_shape().rank(); ++i) {
             lead1 = lead1 && a.logical_shape()[i] == 1;
         }
-        // tiny tiles serve M <= 32 of one batch only (the planner's tiny-tile plans); other tiles go through row-major
-        // (NAT-4: 16-row tiles up to 256 rows, batches folded: one BANDS band reads them; 8-row tiles M <= 32)
-        uint32_t rows16 = 0;
-        if (th == 16) {
+        // tiny tiles are read by one BANDS band, batches folded: 16-row tiles up to 256 rows (NAT-4), 8-row tiles up to
+        // 128 rows (TINY, DESIGN.md 2.60); other tiles go through row-major
+        uint32_t rows_t = 0;
+        if (th == 16 || th == 8) {
             uint32_t Bl = 1;
             for (size_t i = 0; i + 2 < a.logical_shape().rank(); ++i) {
                 Bl *= a.logical_shape()[i];
             }
-            rows16 = Bl * ((M + 15) / 16 * 16);
+            rows_t = Bl * ((M + th - 1) / th * th);
         }
         // NAT9 (R3, DESIGN 2.59): fp32 16x32 inputs at any row count go to matmul() as they are: up to 256 rows the
         // tiny-tile BANDS plans read them (NAT5's Float32 16 x 32 in0 CB), above (or where BANDS has no plan) NAT7's 1D /
@@ -315,8 +315,8 @@ Tensor io_impl(
         const bool tiny12 = th == 16 && tw == 32 && !transpose_a &&
                             (a.dtype() == DataType::FLOAT32 ||
                              (a.dtype() == DataType::BFLOAT16 && prim::debug::get_or("TINY12D", "") == "1"));
-        const bool tile_ok = tiny12 || (tw == 32 && (th == 32 || (!transpose_a && ((th == 8 && M <= 32 && lead1) ||
-                                                                                   (th == 16 && rows16 <= 256)))));
+        const bool tile_ok = tiny12 || (tw == 32 && (th == 32 || (!transpose_a && ((th == 8 && rows_t <= 128) ||
+                                                                                   (th == 16 && rows_t <= 256)))));
         if (!tile_ok) {
             if (!(th == 16 && tw == 32)) {
                 // the device retile goes through untilize, which returns wrong data for 8x32 and 32x16 tiles in this
@@ -324,7 +324,7 @@ Tensor io_impl(
                 // tensor differs from its contents; 16x32 is exact). Refused rather than computed wrong.
                 refuse("input in " + std::to_string(th) + "x" + std::to_string(tw) + " tiles " +
                        (tw == 32 ? "at M = " + std::to_string(M) + (lead1 ? "" : " with batch dims") +
-                                       " (8-row tiles are read natively only by the decode plans, M <= 32)"
+                                       " (8-row tiles are read natively up to 128 rows, batches folded)"
                                  : std::string("(tile width must be 32)")) +
                        "; ttnn cannot retile it on device correctly: pass 32x32 or 16x32 tiles");
             }
@@ -546,11 +546,11 @@ Tensor io_impl(
             // 8-row tiles, block-float / fp32 16-row tiles: no correct device retile (see above; NAT5: ttnn's untilize
             // of fp32 tiny tiles is wrong on BH)
             refuse("no plan reads " + std::to_string(th) + "x32-tile " + dt_name(a.dtype()) + " inputs at M = " +
-                   std::to_string(M) + " for this weight (tiny tiles need M / th x the widest weight strip <= 8 tiles), "
+                   std::to_string(M) + " for this weight (no BANDS shape fits its L1 room), "
                    "and ttnn cannot retile them on device correctly: pass 32x32 tiles");
         }
-        // 8/16-row tiles the planner has no plan for at this M and weight (shape5: 8-row tiles need Mt x the widest
-        // strip <= 8 tiles, and no K split): the same call on 32x32 tiles (nothing ran yet)
+        // 16-row tiles the planner has no plan for at this M and weight (no BANDS shape fits the L1 room): the same
+        // call on 32x32 tiles (nothing ran yet)
         Tensor a32 = ttnn::to_layout(ttnn::to_layout(a, Layout::ROW_MAJOR), Layout::TILE);
         for (auto& t : temps) {
             t.deallocate(true);

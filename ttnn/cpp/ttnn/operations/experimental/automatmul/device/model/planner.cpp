@@ -433,11 +433,12 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     if (th && *th != 8 && *th != 16 && *th != 32) {
         throw std::invalid_argument("unsupported activation tile height");
     }
-    // (NAT-4: 16-row tiles in one band up to BANDS_MAX_M: tt-metal's 1D / 2D / reuse take them at any M; 8-row tiles'
-    // plans need M <= 32)
-    const bool over_cap = th && ((*th == 8 && M > 32) || (*th == 16 && M > BANDS_MAX_M));
+    // (NAT-4: 16-row tiles in one band up to BANDS_MAX_M: tt-metal's 1D / 2D / reuse take them at any M. TINY
+    // (DESIGN.md 2.60): 8-row tiles in one band of up to 16 tile rows too (M <= 128), now that their spill and K split
+    // run on the 8-row tiles themselves; before, only M <= 32 without a spill. NAT7: above, the tiny-tile 2D / 1D)
+    const bool over_cap = th && ((*th == 8 && M > TINY8_MAX_M) || (*th == 16 && M > BANDS_MAX_M));
     if (over_cap && !tiny2d) {
-        throw std::invalid_argument("tiny tiles above M = 32 (8-row) / 256 (16-row)");
+        throw std::invalid_argument("tiny tiles above M = 128 (8-row) / 256 (16-row)");
     }
     if (fs && *fs == "ROWS") {
         auto p = rows(M, in_l1, out_l1);
@@ -460,7 +461,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     std::smatch m;
     if (fs && std::regex_match(*fs, m, exact)) {
         auto p = bp_.estimate5(M, std::stoul(m[1]), th, std::stoul(m[2]), std::stoul(m[3]), in_l1, out_l1);
-        if (!p) {
+        if (!p || (th && p->th != *th)) {  // (TINY: the input's tile height, as the unforced walk below)
             throw std::invalid_argument("no such BANDS plan");
         }
         return {from_bands(*p), {from_bands(*p)}};

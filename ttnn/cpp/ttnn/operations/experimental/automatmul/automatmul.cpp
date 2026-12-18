@@ -248,9 +248,16 @@ Tensor automatmul_mlp(
                 PageConfig(Layout::TILE, Tile({th, 32})),
                 MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1))),
         a.device());
+    // TINY (DESIGN.md 2.60): the output in the input's tile shape, as phase B writes it (th-row tiles): the 32-row spec
+    // it had took a 16-row output at M <= 16 by luck (a 16x32 tile is the top half of a 32x32 one) and garbled every
+    // 8-row output (PCC 0.25-0.70, Galaxy 291686)
+    TT_FATAL(config.phase_a.tile_h == th && config.phase_b.tile_h == th, "fused MLP: phases planned on {} / {}-row tiles, input {}",
+             config.phase_a.tile_h, config.phase_b.tile_h, th);
+    TT_FATAL(!output.has_value() || output->tensor_spec().tile().get_height() == th,
+             "fused MLP: the output's tiles must be the input's ({} rows)", th);
     Tensor out = output.has_value()
                      ? *output
-                     : ttnn::create_device_tensor(bands_output_spec(a, *layout_dn, prim::Epilogue{}, 32, out_buffer), a.device());
+                     : ttnn::create_device_tensor(bands_output_spec(a, *layout_dn, prim::Epilogue{}, th, out_buffer), a.device());
     Tensor y = ttnn::prim::automatmul_native_launch(a, w_gu, out, L, w_dn, hidden);
     hidden.deallocate(true);  // as _mlp._run_fused: the hidden activation lives for the call only
     return y;
