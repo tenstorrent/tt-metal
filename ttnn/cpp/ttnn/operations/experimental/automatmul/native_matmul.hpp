@@ -26,7 +26,7 @@
 
 namespace ttnn::experimental::automatmul {
 
-// GCL5 (C9, DESIGN.md 2.64): tt-metal's fused addcmul after the matmul and its bias, out = a + s (x W + bias) b: a
+// GCL5 (C9, DESIGN.md 2.70): tt-metal's fused addcmul after the matmul and its bias, out = a + s (x W + bias) b: a
 // [..., M, N] (the output's shape), b [..., M, N] or one row [1, N] (every leading dim 1); TILE 32x32, bf16 / bf8_b /
 // bf4_b / fp32. The 2D plan applies it in its kernels (last_tern_fused); matmul_io runs ttnn.addcmul after any other.
 struct Tern {

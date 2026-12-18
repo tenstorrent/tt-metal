@@ -31,7 +31,7 @@
 // sender after the K loop, tt-metal's FUSE_BIAS data movement). In the last K block each subblock's fp32 result is
 // packed to the scratch CB, added to the bias row (add_tiles_bcast_rows, row 0 broadcast) back into Dst, then the
 // epilogue and the pack; the matmul configuration is restored for the next subblock.
-// AMM_TERN (= 1: b [M, N], 2: b one row [1, N]; GCL5 C9, DESIGN.md 2.64): tt-metal's fused addcmul, out = a + s (y +
+// AMM_TERN (= 1: b [M, N], 2: b one row [1, N]; GCL5 C9, DESIGN.md 2.70): tt-metal's fused addcmul, out = a + s (y +
 // bias) b (tt-metal's add_bias_and_addcmul_block order). The in0 RISC reads this core's block of a (cb_ta) and b (cb_tb)
 // (amm_tern.h). In the last K block each subblock's result is packed to the scratch CB AMM_TERN_TMP (+ the bias row and
 // packed again with AMM_BIAS), then Dst = scratch x b (bcast rows / eltwise), x s (SFPU, AMM_TERN_SC = the fp32 bits),

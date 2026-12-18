@@ -890,7 +890,7 @@ void check_bias(const Tensor& b, uint32_t N) {
     }
 }
 
-// GCL5 (C9, DESIGN.md 2.64): an addcmul operand per die: [..., M, N] (row_ok: or [..., 1, N] with every other dim 1),
+// GCL5 (C9, DESIGN.md 2.70): an addcmul operand per die: [..., M, N] (row_ok: or [..., 1, N] with every other dim 1),
 // TILE 32x32, bf16 / bf8_b / bf4_b / fp32, any placement (the kernels read it through its TensorAccessor); returned as
 // the call's flat [1, 1, M, N] view (a row as it is: ttnn.addcmul broadcasts it); *row: it is one row
 Tensor check_tern(const Tensor& t, uint32_t M, uint32_t N, bool row_ok, const char* name, bool* row = nullptr) {
@@ -1043,7 +1043,7 @@ Tensor all_gather_matmul(
         }
         check_bias(*o.bias, L.N);
     }
-    // GCL5 (C9, DESIGN.md 2.64): tt-metal's fused addcmul (no activation with it, as tt-metal's op): the 2D programs
+    // GCL5 (C9, DESIGN.md 2.70): tt-metal's fused addcmul (no activation with it, as tt-metal's op): the 2D programs
     // (FusedAG, the split path's 2D plan) apply it in their kernels; any other split plan runs ttnn.addcmul after
     if (o.tern_a.has_value() != o.tern_b.has_value()) {
         throw std::invalid_argument("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together");
@@ -1501,7 +1501,7 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
         throw std::invalid_argument("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together");
     }
     if (tern_a) {
-        // GCL5 (C9, DESIGN.md 2.64): out = a + s RS(p) b. a [.., S, N / n], b that or one row, in p's dtype (the RS's
+        // GCL5 (C9, DESIGN.md 2.70): out = a + s RS(p) b. a [.., S, N / n], b that or one row, in p's dtype (the RS's
         // scratch CBs are p's format), TILE 32x32
         const uint32_t Nr = f.K / ring.n;
         bool row = false;

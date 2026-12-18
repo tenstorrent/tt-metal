@@ -80,7 +80,7 @@ inline double bias_add_us(uint32_t M, uint32_t out_N, Dt odt) {
     return conversion_us(2.0 * double(M) * double(out_N) * ob, 0.0);
 }
 
-// GCL5 (C9, DESIGN.md 2.64): the fused addcmul run after the call (ttnn.addcmul; every plan but 2D): one eltwise op
+// GCL5 (C9, DESIGN.md 2.70): the fused addcmul run after the call (ttnn.addcmul; every plan but 2D): one eltwise op
 // reading the output, a and b (b's row: negligible) and writing the output, priced as a conversion of those bytes [A:
 // as bias_add_us, the op runs at the conversion rate]
 inline double tern_add_us(uint32_t M, uint32_t out_N, Dt odt, uint32_t tern, Dt tadt, Dt tbdt) {

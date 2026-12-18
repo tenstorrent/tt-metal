@@ -336,7 +336,7 @@ inline void sp_rows(const KCtx& c, const Acc& a, const std::string& what) {
     c.read(cmd, ALL_BANKS, what);
 }
 
-// GCL5 (C9, DESIGN.md 2.64): amm_tern.h's reads of the fused addcmul's a and b (AMM_TERN: mm2d_in0_sender.cpp,
+// GCL5 (C9, DESIGN.md 2.70): amm_tern.h's reads of the fused addcmul's a and b (AMM_TERN: mm2d_in0_sender.cpp,
 // xfu_in0_sender.cpp, amm_in0_rcv.cpp): one tile per read through each operand's TensorAccessor (compile-time args at
 // AMM_TERN_CT, b's after a's), built for the kernel's NoC (addr_noc = the issuing NoC), DRAM through amm_dram_read
 // (amm_tern.h rd: <= 1 KiB per command on NoC1, whole on NoC0); the CB pages of cb_ta (14) / cb_tb (15)
@@ -588,8 +588,10 @@ inline void k_xrd_out(const KCtx& c, const std::string& where) {  // xrd_wr.cpp 
 
 // Kernels with no DRAM access (their sources call no bank-id, accessor or address-generator API on DRAM)
 inline const std::set<std::string>& no_dram() {
+    // GCB (DESIGN.md 2.64): gcb_in0.cpp reads the activation from the ring cores' L1, gcb_in1.cpp acks the prefetcher's
+    // global CB pages to its senders' L1: neither touches DRAM
     static const std::set<std::string> s{"tt_mm2d_in0_receiver.cpp", "compute.cpp", "mm2d_compute.cpp",
-                                         "mlp_compute.cpp", "in0d_mc.cpp"};
+                                         "mlp_compute.cpp", "in0d_mc.cpp", "gcb_in0.cpp", "gcb_in1.cpp"};
     return s;
 }
 

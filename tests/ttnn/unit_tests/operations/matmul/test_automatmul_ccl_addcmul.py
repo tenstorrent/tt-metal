@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""GCL5 (C9, DESIGN.md 2.64): the all-gather + matmul's fused addcmul, y = a + s * (gather(x) @ W_r + bias_r) * b, as
+"""GCL5 (C9, DESIGN.md 2.70): the all-gather + matmul's fused addcmul, y = a + s * (gather(x) @ W_r + bias_r) * b, as
 tt-metal's all_gather_minimal_matmul_async (addcmul_input_tensor1 = a [.., S, N'], addcmul_input_tensor2 = b one row
 [1, N'] or [.., S, N'], scalar = s). The 2D programs apply it in their kernels (the fused path's FusedAG, the split
 path's 2D plan: amm_tern.h's reads on the in0 RISC, mm2d_compute's AMM_TERN pass); any other split plan (ROWS, BANDS,
