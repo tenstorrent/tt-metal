@@ -45,6 +45,9 @@ def _destinations(points):
     return packets
 
 
+record_keys = None
+
+
 def bind(
     mesh,
     projected,
@@ -874,8 +877,18 @@ def bind(
     for a in tensors:
         ct.extend(ttnn.TensorAccessorArgs(a).get_compile_time_args())
 
+    record = record_keys if row_offset == 3584 else None
+    if record is not None:
+        assert tokens == 512 and params is not None and ik_cache.dtype == ttnn.bfloat16
+        assert (
+            ttnn.TensorAccessorArgs(record).get_compile_time_args()
+            == ttnn.TensorAccessorArgs(ik_cache).get_compile_time_args()
+        )
+
     def kernel(name, args, config, grid=cores, extra=()):
         defines = cache_options + list(extra)
+        if record is not None and name == "read.cpp":
+            defines.append(("NEMO_RECORD_KEYS", str(record.buffer_address())))
         if name == "multicast.cpp":
             if pipeline_ready:
                 defines.append(("PIPELINE_READY", "1"))
@@ -1003,6 +1016,8 @@ def bind(
         tensors.insert(-1, timing)
     if params is not None:
         tensors.insert(-1, params)
+    if record is not None:
+        tensors.insert(-1, record)
 
     def run(keepalive=exchange):
         # Hold the global entry semaphore across repeated calls.

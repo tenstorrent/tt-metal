@@ -5,7 +5,7 @@ import unittest
 
 import torch
 
-from .recorded import valid_cache, verify_native
+from .recorded import normalized_projection, valid_cache, verify_native
 
 
 class Recorded(unittest.TestCase):
@@ -22,6 +22,19 @@ class Recorded(unittest.TestCase):
                 valid_cache(raw, torch.tensor([[bad, 1, 4, 0]]), 96)
         with self.assertRaises(ValueError):
             valid_cache(raw, table, 95)
+
+    def test_normalized_window(self):
+        projected = torch.zeros(4, 512, 2304, dtype=torch.bfloat16)
+        y = torch.ones(4, 512, 128, dtype=torch.bfloat16)
+        ready = normalized_projection(projected, y)
+        verify_native(projected[0, :, 1024:1536], y[0], ready, 0)
+        self.assertFalse(projected.any())
+        y[2, 211, 50] = 0
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            verify_native(projected[0, :, 1024:1536], y[0], normalized_projection(projected, y), 0)
+        projected[3, 342, 2112] = 1
+        with self.assertRaisesRegex(ValueError, "Raw"):
+            normalized_projection(projected, y)
 
     def test_full_window(self):
         n = 4096

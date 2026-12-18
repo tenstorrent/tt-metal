@@ -156,6 +156,11 @@ void kernel_main() {
             cb_push_back(27, 1);
             cb_wait_front(32, 1);
             if (active) {
+#ifdef NEMO_RECORD_KEYS
+                // Independently address the linear projection and the paged cache.
+                const auto record = TensorAccessor(ia, NEMO_RECORD_KEYS, 256);
+                noc_async_write(get_read_ptr(32), record.get_noc_addr(i), 256);
+#endif
                 store_key(dst, get_read_ptr(32));
             }
             noc_async_write_barrier();

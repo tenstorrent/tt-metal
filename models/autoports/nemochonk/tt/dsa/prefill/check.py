@@ -235,10 +235,11 @@ def run(
         assert prefix >= 2048 and check_transport and prefix % block == tokens % block == 0
         native = replay.get("native_bf16", False)
         if native:
-            from ...recorded import verify_native
+            from ...recorded import normalized_projection, verify_native
 
             assert not compressed and not replay["expand_kv"]
-            verify_native(replay["kv"], replay["keys"], replay["projected"], prefix)
+            normalized = normalized_projection(replay["projected"], replay["normalized_keys"])
+            verify_native(replay["kv"], replay["keys"], normalized, prefix)
         else:
             assert compressed != replay["expand_kv"]
             assert replay["kv"].shape == (end // 2, 272) and replay["kv"].dtype == torch.int32

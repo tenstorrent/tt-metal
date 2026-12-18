@@ -360,6 +360,18 @@ def main():
         worker_l1_size=worker_l1_size(a.ring_kib),
     )
     try:
+        if a.record_dsa:
+            from .dsa import prefill as sparse
+
+            # Separate stream of the normalized key rows before paged writes.
+            # This diagnostic tensor must predate trace capture.
+            sparse.record_keys = ttnn.empty(
+                (512, 128),
+                device=mesh,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
 
         def prepare(adapter):
             model = adapter.generator.model

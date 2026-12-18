@@ -18,6 +18,19 @@ def valid_cache(raw, table, end):
     return selected
 
 
+def normalized_projection(projected, normalized_keys):
+    """Replace only the pre-LayerNorm field for an exact cache comparison."""
+    for value, width in ((projected, 2304), (normalized_keys, 128)):
+        if value.shape != (4, 512, width) or value.dtype != torch.bfloat16 or not value.isfinite().all():
+            raise ValueError("Malformed projection")
+    raw = projected[:, :, 2112:2240].view(torch.int16)
+    if not torch.equal(raw, raw[:1].expand_as(raw)):
+        raise ValueError("Raw projected keys disagree across ranks")
+    result = projected.clone()
+    result[:, :, 2112:2240] = normalized_keys
+    return result
+
+
 def verify_native(kv, keys, projected, prefix):
     end = prefix + 512
     for x, shape in ((kv, (end, 512)), (keys, (end, 128)), (projected, (4, 512, 2304))):

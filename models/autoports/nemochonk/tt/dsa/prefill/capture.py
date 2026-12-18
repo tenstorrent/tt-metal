@@ -35,7 +35,8 @@ def gather(cache, table, end):
 
 def save_native(generator, table, end, layer):
     """After a full traced wide DSA layer, scratch holds its last window."""
-    from ...recorded import valid_cache, verify_native
+    from ...recorded import normalized_projection, valid_cache, verify_native
+    from . import record_keys
 
     p = generator.model.prompt
 
@@ -61,9 +62,11 @@ def save_native(generator, table, end, layer):
 
     keys = unpack_index(select(ik))
     values = select(kv)
-    verify_native(values, keys, projected, prefix)
+    normalized_keys = torch.stack([ttnn.to_torch(item) for item in ttnn.get_device_tensors(record_keys)])
+    verify_native(values, keys, normalized_projection(projected, normalized_keys), prefix)
     capture = dict(
         native_bf16=True,
+        normalized_keys=normalized_keys,
         prefix=prefix,
         layer=layer,
         keys=keys,
