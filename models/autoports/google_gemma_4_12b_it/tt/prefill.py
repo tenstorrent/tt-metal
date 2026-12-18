@@ -82,6 +82,8 @@ class Gemma4Prefill:
         residual_fp32: bool | None = None,
         mm_fidelity=None,
         sdpa_fidelity=None,
+        sdpa_fp32_acc=None,
+        gelu_approx=None,
     ):
         self.dev = dev
         self.w = weights
@@ -124,7 +126,11 @@ class Gemma4Prefill:
             packer_l1_acc=False,
         )
         self.sdpa_cfg = ttnn.init_device_compute_kernel_config(
-            arch, math_fidelity=sdpa_fidelity, math_approx_mode=False, fp32_dest_acc_en=False, packer_l1_acc=False
+            arch,
+            math_fidelity=sdpa_fidelity,
+            math_approx_mode=False,
+            fp32_dest_acc_en=sdpa_fp32_acc,
+            packer_l1_acc=False,
         )
         self.grid = dev.compute_with_storage_grid_size()
         self.q_chunk = int(os.environ.get("GEMMA4_PREFILL_QCHUNK", "128"))
@@ -173,6 +179,16 @@ class Gemma4Prefill:
             compute_kernel_config=self.mm_cfg,
             core_grid=ttnn.CoreGrid(y=self.grid.y, x=self.grid.x),
         )
+
+    @staticmethod
+    def _to_bfp8(t):
+        """bf16 -> bfloat8_b without the device's bias: a direct bf16->bfp8 typecast (and any packer bfp8 output)
+        rounds magnitudes up (+0.28% least-squares gain measured, scripts/probe/bfp8_conv_probe.py); fp32->bfp8 is
+        unbiased, and bf16->fp32 is exact."""
+        t32 = ttnn.typecast(t, ttnn.float32)
+        out = ttnn.typecast(t32, ttnn.bfloat8_b)
+        ttnn.deallocate(t32)
+        return out
 
     def _norm(self, x, weight=None):
         return ttnn.rms_norm(
@@ -341,9 +357,9 @@ class Gemma4Prefill:
         kr = ttnn.experimental.rotary_embedding_hf(kn, cos, sin, memory_config=DRAM)
         ttnn.deallocate(kn)
         self._t("rope")
-        k8 = ttnn.typecast(kr, ttnn.bfloat8_b)
+        k8 = self._to_bfp8(kr)
         ttnn.deallocate(kr)
-        v8 = ttnn.typecast(vn, ttnn.bfloat8_b)
+        v8 = self._to_bfp8(vn)
         ttnn.deallocate(vn)
 
         kc, vc, fk, fv, bs = self._views_for(kv_i, full)
@@ -408,7 +424,10 @@ class Gemma4Prefill:
         ttnn.deallocate(hn)
         self._t("gate_up_mm")
         a = ttnn.multiply(
-            g, u, input_tensor_a_activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0)], memory_config=DRAM
+            g,
+            u,
+            input_tensor_a_activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0 if self.gelu_approx else 0.0)],
+            memory_config=DRAM,
         )
         ttnn.deallocate(g)
         ttnn.deallocate(u)
@@ -437,8 +456,8 @@ class Gemma4Prefill:
         old = cached[0] if n == 1 else ttnn.concat(cached, dim=2, memory_config=DRAM)
         new = ttnn.slice(part, (0, 0, 0, 0), (1, nkv, n * TILE, hd), memory_config=DRAM)
         mask = self._head_mask(tb["keep"], n, nkv, hd)
-        old16 = ttnn.typecast(old, ttnn.bfloat16)
-        new16 = ttnn.typecast(new, ttnn.bfloat16)
+        old16 = ttnn.typecast(old, ttnn.float32)
+        new16 = ttnn.typecast(new, ttnn.float32)
         merged = ttnn.typecast(ttnn.where(mask, old16, new16), ttnn.bfloat8_b)
         ttnn.experimental.paged_fill_cache(cache, part, tb["fill"], batch_idx=0)
         ttnn.experimental.paged_fill_cache(cache, merged, tb["head"], batch_idx=0)
