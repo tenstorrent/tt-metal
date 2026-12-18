@@ -21,6 +21,7 @@ CAP = UQ * TOPK  # union records per unit (each query selects <= 2048 keys of a 
 CAPQ = 6144  # v2: candidates per query row and chip
 SAMP = 16  # v2: sampled key tiles (1 in SAMP) for the candidate threshold
 NEG = -1.0e30
+PROF = {}  # NEMOCHONK_SP_PROF=1: seconds per stage (synchronized), accumulated
 
 _CONST = {}
 
@@ -207,6 +208,9 @@ class Indexer:
         P.run(extra_tensors=ex)
         for h in hins:
             ttnn.deallocate(h)
+        if stats is not None and stats.get("dump"):
+            stats["lst"] = [ttnn.to_torch(t).to(torch.int64) & 0xFFFFFFFF for t in ttnn.get_device_tensors(lst)]
+            stats["h256"] = [ttnn.to_torch(t).to(torch.int64) for t in ttnn.get_device_tensors(h256)]
         h256g = self._gather(h256)
         l256 = _alloc(mesh, [1, 1, Tp, 256], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         flag = _alloc(mesh, [self.nqt, 16], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
@@ -311,19 +315,35 @@ def sparse_attention(mesh, cache, pt, q, qI, wI, p0: int, a: int, n_valid: int, 
     keep: optional dict receiving the records / counts (tests)."""
     nd = mesh.shape[1]
     Tp = int(q.shape[2])
+    prof = PROF if os.environ.get("NEMOCHONK_SP_PROF") else None
+    if prof is not None:
+        import time
+
+        ttnn.synchronize_device(mesh)
+        t0 = time.time()
     idx = Indexer(mesh, cache, pt, p0, a, n_valid, Tp)
     if os.environ.get("NEMOCHONK_SP_IDX", "v2") == "v2":
-        st = {}
+        st = {"dump": keep is not None and keep.get("dump")}
         rec, cnt = idx.run_v2(qI, wI, stats=st)
+        if keep is not None:
+            keep.update({k: v for k, v in st.items() if k in ("lst", "h256")})
         hists = []
         if keep is not None:
             keep["v2_fail_tiles"] = st.get("v2_fail_tiles")
     else:
         rec, cnt, hists = idx.run(qI, wI, keep_hists=keep is not None)
+    if prof is not None:
+        ttnn.synchronize_device(mesh)
+        t1 = time.time()
+        prof["indexer"] = prof.get("indexer", 0.0) + t1 - t0
     q16 = ttnn.reshape(ttnn.multiply(q, 1.0 / 16.0), [1, 1, 16 * Tp, 256])
     att = Attention(mesh, cache, pt, Tp)
     o, m, lt = att.run(q16, rec, cnt)
     ttnn.deallocate(q16)
+    if prof is not None:
+        ttnn.synchronize_device(mesh)
+        t2 = time.time()
+        prof["attention"] = prof.get("attention", 0.0) + t2 - t1
     if keep is not None:
         keep.update(rec=rec, cnt=cnt, o=o, m=m, l=lt, hists=hists)
     else:
@@ -334,4 +354,8 @@ def sparse_attention(mesh, cache, pt, q, qI, wI, p0: int, a: int, n_valid: int, 
         ttnn.deallocate(o)
         ttnn.deallocate(m)
         ttnn.deallocate(lt)
-    return ttnn.reshape(y, [1, 1, Tp, 4096])
+    y = ttnn.reshape(y, [1, 1, Tp, 4096])
+    if prof is not None:
+        ttnn.synchronize_device(mesh)
+        prof["combine"] = prof.get("combine", 0.0) + time.time() - t2
+    return y

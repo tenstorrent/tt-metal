@@ -97,7 +97,7 @@ def run_case(mesh, W, name, L, start, seed):
     qI = bf(Pr["qI"].reshape(L, 512)[rows])
     wI = torch.zeros(Tp, 32)
     wI[:, :4] = bf(Pr["wI"][rows])
-    keep = {}
+    keep = {"dump": True}
     t0 = time.time()
     y = SP.sparse_attention(mesh, cache, pt, rep(mesh, q.reshape(1, 1, Tp, 4096)),
                             rep(mesh, qI.reshape(1, 1, Tp, 512)), rep(mesh, wI.reshape(1, 1, Tp, 32)),
@@ -112,6 +112,46 @@ def run_case(mesh, W, name, L, start, seed):
         fo, fm, fl = (bool(torch.isfinite(ttnn.to_torch(ttnn.get_device_tensors(keep[k])[c]).float()).all())
                       for k in ("o", "m", "l"))
         print(f"DBG {name} chip {c}: finite O {fo} m {fm} l {fl}", flush=True)
+    # debug: candidate keys (v2 lists) vs the host keys of the fp32 scores, for the last row
+    if "lst" in keep:
+        r = a + nv - 1
+        pos = p0 + r
+        sc = G.index_scores(qI[r].reshape(1, 4, 128), wI[r, :4].reshape(1, 4), kid[: pos + 1])[0]
+        uh = okey(sc)
+        for c in range(nd):
+            n = int(keep["h256"][c].reshape(-1, 256)[r].sum())
+            e = keep["lst"][c][r, : 2 * min(n, SP.CAPQ)].reshape(-1, 2)
+            Lp = (e[:, 0] // 32) * B + 32 * c + e[:, 0] % 32
+            ok = Lp <= pos
+            d = (e[ok, 1] - uh[Lp[ok]]).abs()
+            col = e[:, 0] % 32
+            bad = d > 2
+            print(f"DBG {name} row {r} chip {c}: candidates {n}, keys vs host: max|d| {int(d.max()) if len(d) else -1} "
+                  f"bad {int(bad.sum())} of {int(ok.sum())}; bad cols {torch.bincount(col[ok][bad], minlength=32).tolist()}",
+                  flush=True)
+            if bad.any():
+                i = torch.nonzero(bad).flatten()[:4]
+                print(f"   e.g. pos {Lp[ok][i].tolist()} dev {e[ok, 1][i].tolist()} host {uh[Lp[ok][i]].tolist()} "
+                      f"host score {sc[Lp[ok][i]].tolist()}", flush=True)
+    # debug: per-chip attention statistics of unit 0 vs host (m, l of the rows over the chip's selected keys)
+    for c in range(nd):
+        md = ttnn.to_torch(ttnn.get_device_tensors(keep["m"])[c]).float()[0, 0, :256, 0]
+        ld = ttnn.to_torch(ttnn.get_device_tensors(keep["l"])[c]).float()[0, 0, :256, 0]
+        mh, lh = torch.full((256,), SP.NEG), torch.zeros(256)
+        for qq in range(16):
+            r = qq
+            if not (a <= r < a + nv):
+                continue
+            s_ = sel[r]
+            s_ = s_[((s_ % B) // 32) == c]
+            if len(s_) == 0:
+                continue
+            att = (q[r].reshape(16, 256) @ kvd[s_, :256].T) / 16.0
+            mh[qq * 16:(qq + 1) * 16] = att.max(-1).values
+            lh[qq * 16:(qq + 1) * 16] = (att - att.max(-1, keepdim=True).values).exp().sum(-1)
+        dm = (md - mh).abs()
+        print(f"DBG {name} chip {c} unit0: m max|d| {float(dm.max()):.3g} l dev/host {ld[:4].tolist()} {lh[:4].tolist()} "
+              f"m {md[:2].tolist()} {mh[:2].tolist()}", flush=True)
     # debug: device histograms of the passes vs host histograms (fp32 scores from device keys) for a few rows
     chip_of = (torch.arange(L) % B) // 32
     hs = [ttnn.to_torch(ttnn.get_device_tensors(hh)[0]).float() for hh in keep["hists"]]  # [1, nd, Tp, 32]
@@ -205,7 +245,8 @@ def bench(paths=("dense", "sparse")):
         h = G.synthetic_h(W, T, seed=11)
         hd = {}
 
-        def run(p0, n):
+        def run(p0, n, label=None):
+            SP.PROF.clear()
             if n not in hd:
                 hd[n] = rep(mesh, h[:n].reshape(1, 1, n, 3072))
             x = hd[n] if p0 == 0 else rep(mesh, h[p0:p0 + n].reshape(1, 1, n, 3072))
@@ -214,6 +255,8 @@ def bench(paths=("dense", "sparse")):
             ttnn.synchronize_device(mesh)
             dt = (time.time() - t0) * 1e3
             ttnn.deallocate(y)
+            if label and SP.PROF:
+                print(f"PROF {label}: " + " ".join(f"{k} {v * 1e3:.1f} ms" for k, v in SP.PROF.items()), flush=True)
             return dt
 
         for path in paths:
@@ -221,11 +264,11 @@ def bench(paths=("dense", "sparse")):
             run(0, 8192)  # compile / warm-up
             ts = [run(0, 8192) for _ in range(2)]
             print(f"TIME {path} fresh 8192: {min(ts):.2f} ms per layer", flush=True)
-            cs = [run(p0, 8192) for p0 in range(0, T, 8192)]
+            cs = [run(p0, 8192, f"{path} chunk@{p0}") for p0 in range(0, T, 8192)]
             print(f"TIME {path} 32K as 4 x 8K chunks: " + " ".join(f"{c:.1f}" for c in cs) + " ms", flush=True)
             if path == "sparse" or os.environ.get("SP_BENCH_DENSE32K"):
                 run(0, T)
-                print(f"TIME {path} 32768 in one call: {run(0, T):.1f} ms per layer", flush=True)
+                print(f"TIME {path} 32768 in one call: {run(0, T, f'{path} 32K'):.1f} ms per layer", flush=True)
     finally:
         CM.close_mesh(mesh)
     return 0
