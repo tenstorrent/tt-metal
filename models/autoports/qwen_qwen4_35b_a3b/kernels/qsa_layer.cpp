@@ -24,7 +24,9 @@ struct Role {
     static constexpr bool hub = NCT("is_hub") == 1;
     static constexpr bool proj = NCT("is_proj") == 1;
     static constexpr bool att = NCT("is_att") == 1;
+    static constexpr bool red = NCT("is_red") == 1;  // HC-mix down reducer (attention cores 99..107, idle in the mix)
 };
+constexpr uint32_t RED0 = 99;
 
 // shared
 constexpr uint32_t cb_ts = NCT("cb_ts"), cb_xf = NCT("cb_xf"), cb_of = NCT("cb_of");
@@ -32,8 +34,11 @@ constexpr uint32_t cb_ts = NCT("cb_ts"), cb_xf = NCT("cb_xf"), cb_of = NCT("cb_o
 constexpr uint32_t cb_x = NCT("cb_x"), cb_hcst = NCT("cb_hcst"), cb_nw = NCT("cb_nw"), cb_wd = NCT("cb_wd"),
                    cb_wu = NCT("cb_wu"), cb_sq = NCT("cb_sq"), cb_ss = NCT("cb_ss"), cb_ssr = NCT("cb_ssr"),
                    cb_ssl = NCT("cb_ssl"), cb_r = NCT("cb_r"), cb_xn = NCT("cb_xn"), cb_dp = NCT("cb_dp"),
-                   cb_dpr = NCT("cb_dpr"), cb_dl = NCT("cb_dl"), cb_h = NCT("cb_h"), cb_inj = NCT("cb_inj"),
-                   cb_g = NCT("cb_g"), cb_bin = NCT("cb_bin"), cb_hs = NCT("cb_hs"), cb_tmp = NCT("cb_tmp");
+                   cb_h = NCT("cb_h"), cb_inj = NCT("cb_inj"), cb_g = NCT("cb_g"), cb_bin = NCT("cb_bin"),
+                   cb_hs = NCT("cb_hs"), cb_tmp = NCT("cb_tmp");
+// down reducers (docs/HC_MIX.md): 64 fp32 partials in, h tile (or the 4 inject tiles) out; rcs = HC const tiles
+// (reducer 8 only); the reducers' 1-tile fp32 scratch is the attention scratch cb_w1 (free during the mix)
+constexpr uint32_t cb_rdp = NCT("cb_rdp"), cb_rh = NCT("cb_rh"), cb_rcs = NCT("cb_rcs");
 // out-proj, all-reduce, combine
 constexpr uint32_t cb_wo = NCT("cb_wo"), cb_yp = NCT("cb_yp"), cb_rr = NCT("cb_rr"), cb_ys = NCT("cb_ys"),
                    cb_xe = NCT("cb_xe"), cb_hn = NCT("cb_hn"), cb_gg = NCT("cb_gg");
@@ -48,8 +53,8 @@ constexpr uint32_t cb_qc = NCT("cb_qc"), cb_anw = NCT("cb_anw"), cb_cs = NCT("cb
                    cb_atmp = NCT("cb_atmp"), cb_q = NCT("cb_q"), cb_iq = NCT("cb_iq"), cb_c = NCT("cb_c"),
                    cb_w1 = NCT("cb_w1"), cb_sc = NCT("cb_sc"), cb_k = NCT("cb_k"), cb_b = NCT("cb_b"),
                    cb_v = NCT("cb_v"), cb_p = NCT("cb_p"), cb_al = NCT("cb_al"), cb_m = NCT("cb_m"), cb_l = NCT("cb_l"),
-                   cb_o = NCT("cb_o"), cb_mloc = NCT("cb_mloc"), cb_mst = NCT("cb_mst"), cb_M = NCT("cb_M"),
-                   cb_ob = NCT("cb_ob"), cb_xo = NCT("cb_xo"), cb_out = NCT("cb_out");
+                   cb_o = NCT("cb_o"), cb_mloc = NCT("cb_mloc"), cb_M = NCT("cb_M"), cb_ob = NCT("cb_ob"),
+                   cb_xo = NCT("cb_xo"), cb_out = NCT("cb_out");
 #define DMA(n) (get_write_ptr(cb_dm) + NCT("doff_" n))
 #define DMOFF(n) (NCT("off_dm") + NCT("doff_" n))
 // leader-only mailboxes live behind the fold tiles in cb_xo
@@ -128,6 +133,101 @@ FORCE_INLINE void send_to(uint32_t src, uint32_t nbytes, uint32_t x, uint32_t y,
     noc_async_write(src, get_noc_addr(x, y, dst), nbytes);
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(x, y, sem), 1);
+}
+
+// fp32 tiles: write only rows 0..B-1 (rounded up to 8) of each tile: faces 0,1 (rows 0..15), faces 2,3 if B > 16.
+// Rows >= B of the destination keep stale values; every consumer is row-local, so they only reach unused rows.
+FORCE_INLINE void write_rows_f32(
+    uint32_t src, uint32_t x, uint32_t y, uint32_t dst, uint32_t ntiles, uint32_t B, uint8_t noc = noc_index) {
+    const uint32_t r8 = (B + 7) & ~7u;
+    const uint32_t ra = r8 < 16 ? r8 : 16, rb = r8 > 16 ? r8 - 16 : 0;
+    for (uint32_t t = 0; t < ntiles; t++) {
+        const uint32_t o = t * 4096;
+        noc_async_write(src + o, get_noc_addr(x, y, dst + o, noc), ra * 64, noc);
+        noc_async_write(src + o + 1024, get_noc_addr(x, y, dst + o + 1024, noc), ra * 64, noc);
+        if (rb) {
+            noc_async_write(src + o + 2048, get_noc_addr(x, y, dst + o + 2048, noc), rb * 64, noc);
+            noc_async_write(src + o + 3072, get_noc_addr(x, y, dst + o + 3072, noc), rb * 64, noc);
+        }
+    }
+}
+FORCE_INLINE void send_rows(
+    uint32_t src, uint32_t ntiles, uint32_t x, uint32_t y, uint32_t dst, uint32_t sem, uint32_t B) {
+    write_rows_f32(src, x, y, dst, ntiles, B);
+    noc_async_write_barrier();
+    noc_semaphore_inc(get_noc_addr(x, y, sem), 1);
+}
+
+// ---- packed 2-chip all-reduce at B <= 16 (copy of allreduce.hpp ar::*_packed with the core table A_CT):
+// only rows 0..r8-1 of each bf16 partial are live, g = 2048 / piece tiles share one 2 KB fabric packet, sent to the
+// group's first HC core (carrier), which forwards the other pieces to its neighbours' rb slots.
+FORCE_INLINE uint32_t pk_rows(uint32_t B) { return (B + 7) & ~7u; }
+FORCE_INLINE uint32_t pk_group(uint32_t B) { return B > 16 ? 1 : 32 / pk_rows(B); }
+FORCE_INLINE uint32_t pk_piece(uint32_t B) { return B > 16 ? 2048 : 64 * pk_rows(B); }
+FORCE_INLINE void hc_push_packed(
+    uint32_t src, uint32_t B, uint32_t j, uint32_t ar_x, uint32_t ar_y, uint32_t gg, uint32_t sem_g) {
+    const uint32_t piece = pk_piece(B);
+    const uint64_t dst = get_noc_addr(ar_x, ar_y, gg + j * piece);
+    if (B > 16) {
+        noc_async_write(src, dst, 2048);
+    } else {
+        noc_async_write(src, dst, piece / 2);
+        noc_async_write(src + 512, dst + piece / 2, piece / 2);
+    }
+    noc_async_write_barrier();
+    noc_semaphore_inc(get_noc_addr(ar_x, ar_y, sem_g), 1);
+}
+FORCE_INLINE void fabric_send_packed(
+    uint32_t B, uint32_t link, uint32_t gg, uint32_t rb, uint32_t gsem, size_t arg_idx) {
+    arg_idx += 2;
+    auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
+    conn.open();
+    auto rid = PacketHeaderPool::allocate_header_n(1);
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::header_table[rid].first;
+    fabric_set_unicast_route<false>(hdr, 1);
+    const uint32_t g = pk_group(B), n = 64 / g;
+    for (uint32_t p = link * n / 2; p < (link + 1) * n / 2; p++) {
+        const uint32_t c = p * g;
+        const uint32_t x = core_x(c), y = core_y(c);
+        hdr->to_noc_fused_unicast_write_atomic_inc(
+            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                get_noc_addr(x, y, rb), get_noc_addr(x, y, gsem), 1, false},
+            2048);
+        conn.wait_for_empty_write_slot();
+        conn.send_payload_without_header_non_blocking_from_address(gg + p * 2048, 2048);
+        conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
+    }
+    conn.close();
+    noc_async_full_barrier();
+}
+FORCE_INLINE void hc_recv_packed(uint32_t dst, uint32_t B, uint32_t j, uint32_t rb, uint32_t gsem) {
+    volatile tt_l1_ptr uint32_t* gs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem);
+    noc_semaphore_wait_min(gs, 1);
+    noc_semaphore_inc(get_noc_addr(gsem), 0xFFFFFFFFu);
+    noc_async_atomic_barrier();
+    if (B > 16) {
+        noc_async_read(get_noc_addr(rb), dst, 2048);
+        noc_async_read_barrier();
+        return;
+    }
+    const uint32_t g = pk_group(B), piece = pk_piece(B);
+    if (j % g == 0) {
+        for (uint32_t k = 1; k < g; k++) {
+            noc_async_write(rb + k * piece, get_noc_addr(core_x(j + k), core_y(j + k), rb), piece);
+        }
+        noc_async_write_barrier();
+        for (uint32_t k = 1; k < g; k++) {
+            noc_semaphore_inc(get_noc_addr(core_x(j + k), core_y(j + k), gsem), 1);
+        }
+        noc_async_atomic_barrier();
+    }
+    for (uint32_t o = 0; o < 2048; o += MEM_ZEROS_SIZE) {
+        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), dst + o, MEM_ZEROS_SIZE);
+    }
+    noc_async_read_barrier();
+    noc_async_read(get_noc_addr(rb), dst, piece / 2);
+    noc_async_read(get_noc_addr(rb + piece / 2), dst + 512, piece / 2);
+    noc_async_read_barrier();
 }
 
 FORCE_INLINE void fabric_send_tiles(uint32_t t0, uint32_t t1, size_t arg_idx) {
@@ -377,18 +477,12 @@ struct MixPoll {
                 cb_push_back(cb_ssr, 8);
                 st = 1;
             } else if (st == 1) {
-                if (!ge(SEM_R, 1)) {
+                if (!ge(SEM_R, 2)) {  // 1: const tiles (hub multicast), 2: r
                     return;
                 }
                 cb_reserve_back(cb_r, 4);
                 cb_push_back(cb_r, 4);
-                st = Role::leader ? 2 : 3;
-            } else if (st == 2) {
-                if (!ge(SEM_DP, 8)) {
-                    return;
-                }
-                cb_reserve_back(cb_dpr, 72);
-                cb_push_back(cb_dpr, 72);
+                stamp<cb_ts>(11);
                 st = 3;
             } else {
                 if (!ge(SEM_H, 1)) {
@@ -398,11 +492,39 @@ struct MixPoll {
                 cb_push_back(cb_h, 8);
                 cb_reserve_back(cb_inj, 4);
                 cb_push_back(cb_inj, 4);
+                stamp<cb_ts>(13);
                 st = 4;
             }
         }
     }
 };
+
+// reads in flight on one NOC (dynamic NOC mode: both DM RISCs' issue counters)
+FORCE_INLINE uint32_t rd_inflight(uint32_t nc) {
+    return get_noc_counter_val<proc_type, NocBarrierType::READS_NUM_ISSUED>(nc) +
+           get_noc_counter_val<1 - proc_type, NocBarrierType::READS_NUM_ISSUED>(nc) -
+           NOC_STATUS_READ_REG(nc, NIU_MST_RD_RESP_RECEIVED);
+}
+// bank-packed blob read in 8-tile chunks, at most rd_cap in flight per NOC, rd_on of every rd_den chunks on the other
+// NOC, polling the mix in between (one big read stalls the issuing RISC and holds the mix semaphores back; gdn_layer)
+FORCE_INLINE void read_blob_poll(uint32_t base_addr, uint32_t cb, uint32_t p0, uint32_t n, MixPoll& mp) {
+    const uint32_t tsz = get_tile_size(cb);
+    const InterleavedAddrGenFast<true> g{
+        .bank_base_address = base_addr, .page_size = tsz, .data_format = get_dataformat(cb)};
+    for (uint32_t i = 0, k = 0; i < n; i += 8, k++) {
+        const uint32_t nc = (k % NCT("rd_den")) < NCT("rd_on") ? 1 - noc_index : noc_index;
+        while (rd_inflight(nc) >= NCT("rd_cap")) {
+            mp.poll();
+        }
+        const uint32_t m = n - i < 8 ? n - i : 8;
+        noc_async_read(g.get_noc_addr(p0 + i * 8, 0, nc), get_write_ptr(cb) + i * tsz, m * tsz, nc);
+        mp.poll();
+    }
+}
+FORCE_INLINE void read_barrier_both() {
+    noc_async_read_barrier(noc_index);
+    noc_async_read_barrier(1 - noc_index);
+}
 
 // attention core, NCRISC: context, constants, row gathers, tail cache writes, indexer scan reads, K chunks
 FORCE_INLINE void att_ncrisc(uint32_t idx) {
@@ -1110,9 +1232,9 @@ ALWI void att_trisc(uint32_t eps_bits) {
     }
     cb_wait_front(cb_ctl, 2);
     const uint32_t nch = read_tile_value(cb_ctl, 1, 0);
-    // running-max staging in its own CB (cb_mst): cb_mloc carries only the final m to BRISC, whose
-    // cb_wait_front(cb_mloc) would otherwise pass on any staged (intermediate) m and send it to the leader
-    attn(cb_q, cb_k, cb_b, cb_v, cb_qc, cb_w1, cb_p, cb_al, cb_m, cb_l, cb_o, cb_mst, nch);
+    // running-max staging in a TRISC-only CB (cb_w2, idle during attn): cb_mloc carries only the final m to BRISC,
+    // whose cb_wait_front(cb_mloc) would otherwise pass on any staged (intermediate) m and send it to the leader
+    attn(cb_q, cb_k, cb_b, cb_v, cb_qc, cb_w1, cb_p, cb_al, cb_m, cb_l, cb_o, cb_w2, nch);
     copy1(cb_m, 0, cb_mloc);
     rescale(cb_m, cb_l, cb_o, cb_M, cb_al, cb_ob);
     if (leader) {
@@ -1137,14 +1259,11 @@ void kernel_main() {
     const uint32_t nt = proj_nt(idx);
     if constexpr (Role::hc) {
         const uint32_t j = idx;
-        cb_reserve_back(cb_hcst, 12);
-        read_pages(CA(A_CST), cb_hcst, 0, 0, 12, 1);
         cb_reserve_back(cb_x, 4);
         read_pages(CA(A_HIN), cb_x, 0, j, 4, 64);
         cb_reserve_back(cb_nw, 4);
         read_pages(CA(A_HNW), cb_nw, 0, j, 4, 64);
         noc_async_read_barrier();
-        cb_push_back(cb_hcst, 12);
         cb_push_back(cb_x, 4);
         cb_push_back(cb_nw, 4);
         cb_reserve_back(cb_xe, 4);  // exact fp32 copy of x for the combine
@@ -1155,29 +1274,49 @@ void kernel_main() {
         read_blob(CA(A_HWD), cb_wd, 0, get_arg_val<uint32_t>(3), 36);
         cb_reserve_back(cb_wu, 32);
         read_blob(CA(A_HWD), cb_wu, 0, get_arg_val<uint32_t>(3) + 36 * 8, 32);
+        // const tiles: multicast by the hub (one DRAM read instead of 64 on the same pages); SEM_R count 1
+        wait_sem(get_semaphore(SEM_R), 1);
+        cb_reserve_back(cb_hcst, 12);
+        cb_push_back(cb_hcst, 12);
         noc_async_read_barrier();
         cb_push_back(cb_wd, 36);
         cb_push_back(cb_wu, 32);
         stamp<cb_ts>(1);
+        // HC mix inputs are in: tell the hub; bulk prefetch waits for its go (DRAM priority). The mix semaphores are
+        // polled meanwhile, so a leader never holds its group's sum of squares behind the go.
         noc_semaphore_inc(get_noc_addr(CA(A_HUB), CA(A_HUB + 1), get_semaphore(SEM_WR)), 1);
-        wait_sem(get_semaphore(SEM_GO), 1);
         MixPoll mp;
+        while (!MixPoll::ge(SEM_GO, 1)) {
+            mp.poll();
+        }
         if constexpr (Role::proj) {
             cb_reserve_back(cb_wp, nt * 64);
-            read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(4), nt * 64);
+            read_blob_poll(CA(A_WP), cb_wp, get_arg_val<uint32_t>(4), nt * 64, mp);
         }
         cb_reserve_back(cb_wo, 64);
-        read_blob(CA(A_WO), cb_wo, 0, get_arg_val<uint32_t>(5), 64);
+        read_blob_poll(CA(A_WO), cb_wo, get_arg_val<uint32_t>(5), 64, mp);
         while (!mp.done()) {
             mp.poll();
         }
     } else if constexpr (Role::hub) {
         cb_reserve_back(cb_hcst, 12);
         read_pages(CA(A_CST), cb_hcst, 0, 0, 12, 1);
+        noc_async_read_barrier();
+        cb_push_back(cb_hcst, 12);
+        mcast_tiles(
+            cb_hcst,
+            0,
+            12,
+            CA(A_HCR),
+            CA(A_HCR + 1),
+            CA(A_HCR + 2),
+            CA(A_HCR + 3),
+            CA(A_HCR + 4),
+            get_semaphore(SEM_R));
+        stamp<cb_ts>(15);
         // the of gather buffer: rows of absent users stay zero
         qsa::zero_l1(raddr(NCT("off_of")), 64 * 2048);
         noc_async_read_barrier();
-        cb_push_back(cb_hcst, 12);
     }
     if constexpr (Role::proj && !Role::hc) {
         wait_sem(get_semaphore(SEM_GO), 1);
@@ -1185,7 +1324,7 @@ void kernel_main() {
         read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(4), nt * 64);
     }
     if constexpr (Role::proj || Role::hc) {
-        noc_async_read_barrier();
+        read_barrier_both();
         if constexpr (Role::hc) {
             cb_push_back(cb_wo, 64);
         }
@@ -1198,45 +1337,56 @@ void kernel_main() {
         cb_push_back(cb_xf, 64);
         stamp<cb_ts>(3);
     }
+    if constexpr (Role::red) {  // HC-mix down reducer n = idx - RED0: 64 fp32 partials from the HC cores
+        if (idx - RED0 == hc::NT_H) {
+            cb_reserve_back(cb_rcs, 12);
+            read_pages(CA(A_CST), cb_rcs, 0, 0, 12, 1);
+            noc_async_read_barrier();
+            cb_push_back(cb_rcs, 12);
+        }
+        wait_sem(get_semaphore(SEM_DP), 64);
+        cb_reserve_back(cb_rdp, 64);
+        cb_push_back(cb_rdp, 64);
+        stamp<cb_ts>(12);
+    }
     if constexpr (Role::att) {
         wait_sem(get_semaphore(SEM_GO), 1);
         att_ncrisc(idx);
     }
-    if constexpr (Role::hub) {
-        wait_sem(get_semaphore(SEM_WR), 64);
-        noc_semaphore_inc_multicast(
-            mc_addr(CA(A_ALLR), CA(A_ALLR + 1), CA(A_ALLR + 2), CA(A_ALLR + 3), get_semaphore(SEM_GO)),
-            1,
-            CA(A_ALLR + 4) - 1);
-        noc_async_atomic_barrier();
-        stamp<cb_ts>(14);
-        wait_sem(get_semaphore(SEM_SS), 8);
-        cb_reserve_back(cb_ssr, 8);
-        cb_push_back(cb_ssr, 8);
-        wait_sem(get_semaphore(SEM_DP), 8);
-        cb_reserve_back(cb_dpr, 72);
-        cb_push_back(cb_dpr, 72);
-        stamp<cb_ts>(12);
+    if constexpr (Role::hub) {  // GO (all HC mix weights in) and the leaders' sums of squares, whichever comes first
+        bool go = false, ss = false;
+        while (!go || !ss) {
+            if (!go && MixPoll::ge(SEM_WR, 64)) {
+                noc_semaphore_inc_multicast(
+                    mc_addr(CA(A_ALLR), CA(A_ALLR + 1), CA(A_ALLR + 2), CA(A_ALLR + 3), get_semaphore(SEM_GO)),
+                    1,
+                    CA(A_ALLR + 4) - 1);
+                noc_async_atomic_barrier();
+                stamp<cb_ts>(14);
+                go = true;
+            }
+            if (!ss && MixPoll::ge(SEM_SS, 8)) {
+                cb_reserve_back(cb_ssr, 8);
+                cb_push_back(cb_ssr, 8);
+                stamp<cb_ts>(10);
+                ss = true;
+            }
+        }
     }
     if constexpr (Role::hc) {
         wait_sem(get_semaphore(SEM_OF), 1);
         cb_reserve_back(cb_of, 64);
         cb_push_back(cb_of, 64);
         stamp<cb_ts>(4);
-        volatile tt_l1_ptr uint32_t* gs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(CA(A_GSEM));
-        noc_semaphore_wait_min(gs, 1);
-        noc_semaphore_inc(get_noc_addr(CA(A_GSEM)), 0xFFFFFFFFu);
-        noc_async_atomic_barrier();
         cb_reserve_back(cb_rr, 1);
-        noc_async_read(get_noc_addr(CA(A_RB)), get_write_ptr(cb_rr), get_tile_size(cb_rr));
-        noc_async_read_barrier();
+        hc_recv_packed(get_write_ptr(cb_rr), B, idx, CA(A_RB), CA(A_GSEM));
         cb_push_back(cb_rr, 1);
         stamp<cb_ts>(5);
     }
     if constexpr (Role::hub) {
         wait_sem(get_semaphore(SEM_G), 64);
         stamp<cb_ts>(1);
-        fabric_send_tiles(0, 32, 6);
+        fabric_send_packed(B, 0, raddr(NCT("off_gg")), CA(A_RB), CA(A_GSEM), 6);
         stamp<cb_ts>(2);
     }
     noc_async_full_barrier();
@@ -1250,17 +1400,27 @@ void kernel_main() {
         const uint32_t j = idx;
         const uint32_t lx = get_arg_val<uint32_t>(1), ly = get_arg_val<uint32_t>(2);
         cb_wait_front(cb_ss, 1);
-        send_to(get_read_ptr(cb_ss), 4096, lx, ly, raddr(NCT("off_ssr")) + (j % 8) * 4096, s_ss);
+        send_rows(get_read_ptr(cb_ss), 1, lx, ly, raddr(NCT("off_ssr")) + (j % 8) * 4096, s_ss, B);
+        stamp<cb_ts>(10);
         if constexpr (Role::leader) {
             cb_wait_front(cb_ssl, 1);
-            send_to(get_read_ptr(cb_ssl), 4096, hub_x, hub_y, raddr(NCT("off_ssr")) + (j / 8) * 4096, s_ss);
+            send_rows(get_read_ptr(cb_ssl), 1, hub_x, hub_y, raddr(NCT("off_ssr")) + (j / 8) * 4096, s_ss, B);
         }
         cb_wait_front(cb_dp, 9);
-        send_to(get_read_ptr(cb_dp), 9 * 4096, lx, ly, raddr(NCT("off_dpr")) + (j % 8) * 9 * 4096, s_dp);
-        if constexpr (Role::leader) {
-            cb_wait_front(cb_dl, 9);
-            send_to(get_read_ptr(cb_dl), 9 * 4096, hub_x, hub_y, raddr(NCT("off_dpr")) + (j / 8) * 9 * 4096, s_dp);
+        {  // down partial tile n -> reducer n, slot j (rows < B); dp_noc 0: own NOC (NCRISC's NOC carries the weights)
+            const uint32_t src = get_read_ptr(cb_dp), dst = raddr(NCT("off_rdp")) + j * 4096;
+            const uint8_t nc = (NCT("dp_noc") == 1 || (NCT("dp_noc") == 2 && B > 16)) ? 1 - noc_index : noc_index;
+            for (uint32_t k = 0; k < hc::NT_D; k++) {
+                const uint32_t n = (j + k) % hc::NT_D;
+                write_rows_f32(src + n * 4096, core_x(RED0 + n), core_y(RED0 + n), dst, 1, B, nc);
+            }
+            noc_async_write_barrier(nc);
+            noc_async_write_barrier();
+            for (uint32_t n = 0; n < hc::NT_D; n++) {
+                noc_semaphore_inc(get_noc_addr(core_x(RED0 + n), core_y(RED0 + n), s_dp), 1);
+            }
         }
+        stamp<cb_ts>(11);
         cb_wait_front(cb_bin, 1);
         send_to(get_read_ptr(cb_bin), 2048, hub_x, hub_y, raddr(NCT("off_xf")) + j * 2048, get_semaphore(SEM_XG));
         write_pages(CA(A_DBGX), cb_bin, 0, j, 1, 1);
@@ -1269,11 +1429,10 @@ void kernel_main() {
     if constexpr (Role::hub) {
         cb_wait_front(cb_r, 4);
         mcast_tiles(cb_r, 0, 4, CA(A_HCR), CA(A_HCR + 1), CA(A_HCR + 2), CA(A_HCR + 3), CA(A_HCR + 4), s_r);
-        cb_wait_front(cb_h, 8);
-        cb_wait_front(cb_inj, 4);
+        wait_sem(s_dp, hc::NT_D);  // h tiles 0..7 and the inject tiles, from the reducers
         {
             const uint32_t th = get_tile_size(cb_h), ti = get_tile_size(cb_inj);
-            const uint32_t ah = get_read_ptr(cb_h), ai = get_read_ptr(cb_inj);
+            const uint32_t ah = raddr(NCT("off_h")), ai = raddr(NCT("off_inj"));
             const uint32_t x0 = CA(A_HCR), y0 = CA(A_HCR + 1), x1 = CA(A_HCR + 2), y1 = CA(A_HCR + 3),
                            n = CA(A_HCR + 4);
             noc_async_write_multicast(ah, mc_addr(x0, y0, x1, y1, ah), 8 * th, n);
@@ -1333,7 +1492,7 @@ void kernel_main() {
         }
         stamp<cb_ts>(4);
         wait_sem(s_g, 64);
-        fabric_send_tiles(32, 64, 6);
+        fabric_send_packed(B, 1, raddr(NCT("off_gg")), CA(A_RB), CA(A_GSEM), 6);
         stamp<cb_ts>(2);
     }
     if constexpr (Role::proj) {
@@ -1342,13 +1501,21 @@ void kernel_main() {
         noc_async_atomic_barrier();
         stamp<cb_ts>(2);
     }
+    if constexpr (Role::red) {  // h tile n (or the 4 inject tiles) -> the hub, which multicasts them to the HC cores
+        const uint32_t n = idx - RED0, ntl = n == hc::NT_H ? 4 : 1;
+        cb_wait_front(cb_rh, ntl);
+        const uint32_t dst = n == hc::NT_H ? raddr(NCT("off_inj")) : raddr(NCT("off_h")) + n * 2048;
+        send_to(get_read_ptr(cb_rh), ntl * 2048, hub_x, hub_y, dst, s_dp);
+        noc_async_atomic_barrier();
+        stamp<cb_ts>(5);
+    }
     if constexpr (Role::att) {
         att_brisc(idx);
     }
     if constexpr (Role::hc) {
         const uint32_t j = idx;
         cb_wait_front(cb_yp, 1);
-        send_to(get_read_ptr(cb_yp), 2048, hub_x, hub_y, raddr(NCT("off_gg")) + j * 2048, s_g);
+        hc_push_packed(get_read_ptr(cb_yp), B, j, hub_x, hub_y, raddr(NCT("off_gg")), s_g);
         stamp<cb_ts>(3);
         cb_wait_front(cb_hn, 4);
         for (uint32_t s = 0; s < 4; s++) {
@@ -1361,6 +1528,7 @@ void kernel_main() {
     ts_flush<cb_ts>(CA(A_TS), idx);
 #elif defined(COMPILE_FOR_TRISC)
     const uint32_t eps_bits = get_common_arg_val<uint32_t>(0);
+    const uint32_t B = get_common_arg_val<uint32_t>(1);
     const uint32_t idx = get_arg_val<uint32_t>(0);
     if constexpr (Role::hc) {
         compute_kernel_hw_startup(cb_x, cb_x, cb_sq);
@@ -1387,19 +1555,14 @@ void kernel_main() {
         hc::hc_normalize<cb_x, cb_r, cb_nw, cb_tmp, cb_xn>();
         hc::hc_down_partial<cb_xn, cb_wd, cb_dp>();
     }
-    if constexpr (Role::leader) {
-        cb_wait_front(cb_dpr, 72);
-        cb_reserve_back(cb_dl, 9);
-        for (uint32_t n = 0; n < 9; n++) {
-            hc::sum_tiles(cb_dpr, 8, 9, n, cb_dl, n);
+    if constexpr (Role::red) {
+        hc::red_down<cb_rdp, cb_rcs, cb_w1, cb_rh>(idx - RED0, 64);
+        if (idx - RED0 == hc::NT_H) {
+            cb_pop_front(cb_w1, 1);  // red_down leaves its scratch tile pushed; cb_w1 is reused by the attention core
         }
-        cb_push_back(cb_dl, 9);
-    }
-    if constexpr (Role::hub) {
-        hc::hub_down<cb_dpr, cb_hs, cb_hcst, cb_h, cb_inj>();
     }
     if constexpr (Role::hc) {
-        hc::hc_up_gate<cb_h, cb_wu, cb_g, cb_xn, cb_bin>();
+        hc::hc_up_gate_b<cb_h, cb_wu, cb_g, cb_xn, cb_bin>(B);
     }
     if constexpr (Role::proj) {
         mm_cols<cb_xf, cb_wp, cb_po>(proj_nt(idx));

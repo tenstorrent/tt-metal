@@ -546,8 +546,14 @@ def main():
             same_sel = torch.equal(dbgs[0, u, :nb], dbgs[1, u, :nb]) and int(dbgt[0, u, 0]) == int(dbgt[1, u, 0])
             ok &= same_sel
         print(f"selection: {nmis} non-tie differences, {nties} near-tie differences (both chips)")
-        if dsel_all:  # attention over the device's own selection: what is left is compute error
-            gs = golden(L, li, W, h, B, pos, ctx, xa_dev=dbgx[0] if XDEV else None, sel_dev=dsel_all)
+        # second pass rule: attention over the device's own selection (what is left is compute error; the
+        # near-tie selection effect is judged at the logits level, not here)
+        gs = golden(L, li, W, h, B, pos, ctx, xa_dev=dbgx[0] if XDEV else None, sel_dev=dsel_all) if dsel_all else gold
+        wdev = min(pcc(dbgo[c, u], gs["o"][c][u]) for c in range(2) for u in range(B))
+        print(
+            f"device-selection rule (every user >= 0.9998): worst {wdev:.6f} -> {'PASS' if wdev >= 0.9998 else 'FAIL'}"
+        )
+        if dsel_all:
             for c in range(2):
                 pu = sorted((pcc(dbgo[c, u], gs["o"][c][u]), u) for u in range(B))
                 pr = {u: pcc(gold["o"][c][u], gs["o"][c][u]) for _, u in pu}

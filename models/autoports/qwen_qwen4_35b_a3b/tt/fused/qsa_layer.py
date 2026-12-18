@@ -31,6 +31,7 @@ ATT = list(range(ATT0, ATT0 + NATT))
 HCR = list(range(66))  # rectangle (0,0)-(10,5)
 XFR = list(range(66))  # rectangle (0,0)-(10,5)
 ATR = list(range(66, 110))  # rectangle (0,6)-(10,9), includes the hub
+RED = list(range(99, 108))  # HC-mix down reducers (attention cores in row 9, idle during the mix; docs/HC_MIX.md)
 BLOCK = 64
 TOPK = 512
 ROPE_THETA = 1e7
@@ -204,9 +205,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
         ("ys", "fp32", 1, HC),
         ("hn", "fp32", 4, HC),
         ("ssr", "fp32", 8, LEAD + [HUB]),
-        ("dpr", "fp32", 72, LEAD + [HUB]),
         ("ssl", "fp32", 1, LEAD),
-        ("dl", "fp32", 9, LEAD),
         ("hs", "fp32", 16, [HUB]),
         ("gg", "bf16", 64, [HUB]),
         ("wp", "bfp8", 192, PROJ),
@@ -239,11 +238,15 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
         ("l", "fp32", 2, ATT),
         ("o", "fp32", 16, ATT),
         ("mloc", "fp32", 1, ATT),
-        ("mst", "fp32", 1, ATT),
         ("M", "fp32", 1, ATT),
         ("ob", "bf16", 9, ATT),
-        ("xo", "bf16", xo_tiles, leaders),
         ("out", "bf16", 8, ATT),
+        # down reducers, then the leaders' fold buffer: on top of the attention stack, so that neither raises the
+        # other attention cores
+        ("rdp", "fp32", 64, RED),
+        ("rh", "bf16", 4, RED),
+        ("rcs", "bf16", 12, [RED[-1]]),
+        ("xo", "bf16", xo_tiles, leaders),
     ]:
         la.add(name, fmt, n, cores)
     print(f"CB ids {len(la.ids)}, peak L1 for CBs {la.peak_kb():.1f} KB (att core {la.top[ATT0]/1024:.1f} KB)")
@@ -269,11 +272,18 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
         sem_fsel=2,
         sem_sub=3,
     )
+    sems["sem_dp"] = 15  # reducers (64 HC partials) + hub (9 reducer results): an id free on attention cores
     named = (
         la.named_args()
         + list(sems.items())
         + [(f"doff_{k}", v) for k, v in doff.items()]
         + [(f"xoff_{k}", v) for k, v in xoff.items()]
+        + [
+            ("dp_noc", int(os.environ.get("QSA_DP_NOC", "0"))),  # 0: dp on BRISC's NOC (as gdn_layer measured best)
+            ("rd_cap", int(os.environ.get("QSA_RD_CAP", "8"))),  # weight read chunks in flight per NOC
+            ("rd_on", int(os.environ.get("QSA_RD_SPLIT", "1/2").split("/")[0])),  # rd_on of rd_den chunks on the
+            ("rd_den", int(os.environ.get("QSA_RD_SPLIT", "1/2").split("/")[1])),  # other NOC
+        ]
     )
     allc = list(range(110))
     cores = crs([core(i) for i in allc])
@@ -331,6 +341,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
         UnifiedCompileTimeCoreDescriptor("is_hub", crs([core(HUB)]), 1, 0),
         UnifiedCompileTimeCoreDescriptor("is_proj", crs([core(i) for i in PROJ]), 1, 0),
         UnifiedCompileTimeCoreDescriptor("is_att", crs([core(i) for i in ATT]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_red", crs([core(i) for i in RED]), 1, 0),
     ]
     mpd = ttnn.MeshProgramDescriptor()
     for col in range(2):
@@ -355,7 +366,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
         nohub = [i for i in allc if i != HUB]
         sem_cores = dict(
             sem_ss=LEAD + [HUB],
-            sem_dp=LEAD + [HUB],
+            sem_dp=RED + [HUB],
             sem_r=HCR,
             sem_h=HCR,
             sem_xf=XFR,
