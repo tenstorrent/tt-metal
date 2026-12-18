@@ -90,6 +90,28 @@ def check(mesh, args, record=None):
         assert torch.isfinite(y).all()
         if args.record_routing and end - start == CHUNK:
             routes.append(read_records(records, CHUNK).clone())
+            if args.compare_pipeline and (start == 0 or end == length):
+                expected = y.clone()
+                active = wide.workspace.variant
+                assert "INK_WIDE_FLOAT_PIPE" in active
+
+                # All residual-block outputs are replicated. Read each
+                # rank separately to catch an error on a single link.
+                def states():
+                    return [ttnn.to_torch(t).clone() for state in wide.final for t in ttnn.get_device_tensors(state)]
+
+                captured = states()
+                try:
+                    wide.workspace.variant = tuple(k for k in active if k != "INK_WIDE_FLOAT_PIPE")
+                    wide.run(exact=True, project_last=False, records=records)
+                    for before, after in zip(captured, states(), strict=True):
+                        torch.testing.assert_close(after, before, atol=0, rtol=0)
+                    torch.testing.assert_close(read_records(records, CHUNK), routes[-1], atol=0, rtol=0)
+                    net.tail.project(wide.final, 1, out=out, last_indices=[CHUNK - 1])
+                    torch.testing.assert_close(net.tail.to_host(out), expected, atol=0, rtol=0)
+                    print("pipeline exact", start, end, len(captured), flush=True)
+                finally:
+                    wide.workspace.variant = active
         print("prefix", start, end, elapsed, flush=True)
         return y, elapsed
 
@@ -102,6 +124,13 @@ def check(mesh, args, record=None):
             records = allocate_records(mesh, CHUNK)
             wide = sequence.prompts[CHUNK]
             wide.run(exact=True, project_last=False, records=records)
+            if args.compare_pipeline:
+                active = wide.workspace.variant
+                try:
+                    wide.workspace.variant = tuple(k for k in active if k != "INK_WIDE_FLOAT_PIPE")
+                    wide.run(exact=True, project_last=False, records=records)
+                finally:
+                    wide.workspace.variant = active
         net.tail.project(narrow.final, 1, out=out, last_indices=[0])
         ttnn.synchronize_device(mesh)
         one.capture()
@@ -173,6 +202,7 @@ def check(mesh, args, record=None):
 def main(record=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--record-routing", action="store_true")
+    parser.add_argument("--compare-pipeline", action="store_true")
     parser.add_argument(
         "--scheduled", action="store_true", help="Apply the serving row-dependent kernel selection to all three plans"
     )
@@ -184,6 +214,8 @@ def main(record=None):
     parser.add_argument("--corpus", choices=("long", "long131k", "long512k"), default="long")
     parser.add_argument("--variant", nargs="+", required=True)
     args = parser.parse_args()
+    if args.compare_pipeline and not (args.record_routing and "INK_WIDE_FLOAT_PIPE" in args.variant):
+        parser.error("Pipeline comparison requires --record-routing and INK_WIDE_FLOAT_PIPE")
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
