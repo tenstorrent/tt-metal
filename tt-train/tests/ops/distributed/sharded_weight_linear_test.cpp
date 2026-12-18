@@ -1,0 +1,221 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include <gtest/gtest.h>
+
+#include <cstdlib>
+#include <filesystem>
+#include <optional>
+#include <stdexcept>
+#include <tt-umd-workload/cluster.hpp>
+#include <vector>
+
+#include "autograd/auto_context.hpp"
+#include "autograd/tensor.hpp"
+#include "core/tt_tensor_utils.hpp"
+#include "ops/linear_op.hpp"
+#include "test_utils/mesh_utils.hpp"
+#include "test_utils/random_data.hpp"
+#include "test_utils/relative_l2.hpp"
+#include "ttnn/distributed/api.hpp"
+#include "ttnn/distributed/distributed_tensor.hpp"
+#include "ttnn_fixed/distributed/ttnn_ops.hpp"
+
+namespace {
+
+constexpr uint32_t kClusterAxis = 0;
+constexpr uint32_t kRingSize = 4;
+constexpr int kWeightRank = 4;
+constexpr int kWeightRowsDim = 2;
+constexpr int kWeightColumnsDim = 3;
+
+class Mesh4x1ShardedWeightLinearTest : public ttml::test_utils::MeshFixture {
+protected:
+    Mesh4x1ShardedWeightLinearTest() : MeshFixture(tt::tt_metal::distributed::MeshShape(kRingSize, 1)) {
+    }
+
+    void SetUp() override {
+        const char* root = std::getenv("TT_METAL_RUNTIME_ROOT");
+        const auto cluster = tt::umd::Cluster::create_cluster_descriptor();
+        if (std::getenv(kMgdEnv) == nullptr && root != nullptr && cluster->get_arch() == tt::ARCH::BLACKHOLE &&
+            cluster->get_number_of_chips() >= kRingSize) {
+            const auto mgd = std::filesystem::path(root) / "tt-train/configs/mgd/bh_4_1_ring_ring.textproto";
+            if (std::filesystem::exists(mgd)) {
+                setenv(kMgdEnv, mgd.c_str(), 1);
+                m_set_mgd = true;
+            }
+        }
+        MeshFixture::SetUp();
+    }
+
+    void TearDown() override {
+        MeshFixture::TearDown();
+        if (m_set_mgd) {
+            unsetenv(kMgdEnv);
+        }
+    }
+
+    static constexpr const char* kMgdEnv = "TT_MESH_GRAPH_DESC_PATH";
+    bool m_set_mgd = false;
+};
+
+struct Layer {
+    uint32_t rows;
+    uint32_t in_features;
+    uint32_t out_features;
+    bool has_bias;
+};
+
+struct Tensors {
+    ttml::autograd::TensorPtr x;
+    ttml::autograd::TensorPtr weight;
+    ttml::autograd::TensorPtr bias;
+};
+
+// The same numbers for both layers: the weight is whole on every device, or one stripe of it along `shard_dim` per
+// device.
+Tensors make_tensors(const Layer& layer, std::optional<int> shard_dim) {
+    auto* device = &ttml::autograd::ctx().get_device();
+    const auto x = ttml::test_utils::make_uniform_vector<float>(
+        static_cast<size_t>(layer.rows) * layer.in_features, -1.0F, 1.0F, 42);
+    const auto w = ttml::test_utils::make_uniform_vector<float>(
+        static_cast<size_t>(layer.out_features) * layer.in_features, -1.0F, 1.0F, 43);
+    const auto b = ttml::test_utils::make_uniform_vector<float>(layer.out_features, -1.0F, 1.0F, 44);
+
+    Tensors t;
+    t.x = ttml::autograd::create_tensor(
+        ttml::core::from_vector(x, ttnn::Shape({1, 1, layer.rows, layer.in_features}), device),
+        /* requires_grad */ true);
+    const ttnn::Shape w_shape({1, 1, layer.out_features, layer.in_features});
+    if (shard_dim.has_value()) {
+        const auto shard = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, shard_dim.value(), kClusterAxis);
+        t.weight = ttml::autograd::create_tensor(
+            ttml::core::from_vector(w, w_shape, device, ttnn::Layout::TILE, shard.get()), /* requires_grad */ true);
+    } else {
+        t.weight = ttml::autograd::create_tensor(ttml::core::from_vector(w, w_shape, device), /* requires_grad */ true);
+    }
+    if (layer.has_bias) {
+        t.bias = ttml::autograd::create_tensor(
+            ttml::core::from_vector(b, ttnn::Shape({1, 1, 1, layer.out_features}), device), /* requires_grad */ true);
+    }
+    return t;
+}
+
+void expect_close_on_every_device(const ttnn::Tensor& out, const ttnn::Tensor& ref) {
+    const auto outs = ttnn::distributed::get_device_tensors(out);
+    const auto refs = ttnn::distributed::get_device_tensors(ref);
+    ASSERT_EQ(outs.size(), refs.size());
+    for (size_t d = 0; d < outs.size(); ++d) {
+        SCOPED_TRACE(testing::Message() << "device " << d);
+        const xt::xarray<float> o = ttml::core::to_xtensor(outs[d]);
+        const xt::xarray<float> r = ttml::core::to_xtensor(refs[d]);
+        ASSERT_EQ(o.shape(), r.shape());
+        EXPECT_LT(ttml::test_utils::relative_l2(o, r), 1e-2);
+    }
+}
+
+void run_layer(const Layer& layer, int shard_dim = kWeightRowsDim) {
+    SCOPED_TRACE(
+        testing::Message() << "rows=" << layer.rows << " in=" << layer.in_features << " out=" << layer.out_features
+                           << " bias=" << layer.has_bias << " shard_dim=" << shard_dim);
+    auto* device = &ttml::autograd::ctx().get_device();
+    const auto out_grad = ttml::test_utils::make_uniform_vector<float>(
+        static_cast<size_t>(layer.rows) * layer.out_features, -1.0F, 1.0F, 45);
+    const ttnn::Shape out_shape({1, 1, layer.rows, layer.out_features});
+
+    const Tensors ref = make_tensors(layer, /* shard_dim */ std::nullopt);
+    const auto y_ref = ttml::ops::linear_op(ref.x, ref.weight, ref.bias);
+    y_ref->set_grad(ttml::core::from_vector(out_grad, out_shape, device));
+    y_ref->backward();
+
+    const Tensors t = make_tensors(layer, shard_dim);
+    const auto y = ttml::ops::sharded_weight_linear_op(t.x, t.weight, t.bias, kClusterAxis, shard_dim - kWeightRank);
+    ASSERT_EQ(y->get_value().logical_shape(), y_ref->get_value().logical_shape());
+    expect_close_on_every_device(y->get_value(), y_ref->get_value());
+
+    // The backward runs on the stripes too. Every device computes the same whole weight grad here, so the mean of
+    // their reduce-scatter is that grad's own stripe.
+    y->set_grad(ttml::core::from_vector(out_grad, out_shape, device));
+    y->backward();
+
+    expect_close_on_every_device(t.x->get_grad(), ref.x->get_grad());
+    ASSERT_EQ(t.weight->get_grad().logical_shape(), t.weight->get_value().logical_shape());
+    expect_close_on_every_device(
+        ttml::ttnn_fixed::distributed::all_gather(t.weight->get_grad(), shard_dim, kClusterAxis),
+        ref.weight->get_grad());
+    if (layer.has_bias) {
+        expect_close_on_every_device(t.bias->get_grad(), ref.bias->get_grad());
+    }
+    ttml::autograd::ctx().reset_graph();
+}
+
+TEST_F(Mesh4x1ShardedWeightLinearTest, MatchesLinearOnTheWholeWeight) {
+    for (const Layer& layer : {Layer{64, 128, 256, true}, Layer{256, 512, 1024, false}, Layer{128, 1024, 256, true}}) {
+        run_layer(layer);
+    }
+}
+
+TEST_F(Mesh4x1ShardedWeightLinearTest, MatchesLinearOnTheWholeWeightShardedAlongItsInputFeatures) {
+    for (const Layer& layer : {Layer{64, 128, 256, true}, Layer{256, 512, 1024, false}, Layer{128, 1024, 256, true}}) {
+        run_layer(layer, kWeightColumnsDim);
+    }
+}
+
+TEST_F(Mesh4x1ShardedWeightLinearTest, BackToBackCallsOfOneShape) {
+    const Layer layer{128, 256, 512, false};
+    for (const int shard_dim : {kWeightRowsDim, kWeightColumnsDim}) {
+        for (uint32_t call = 0; call < 4; ++call) {
+            SCOPED_TRACE(testing::Message() << "call " << call);
+            run_layer(layer, shard_dim);
+        }
+    }
+}
+
+// Forwards only, with no host read between them: the devices run the calls back to back, alternating the gather
+// buffers and semaphores.
+TEST_F(Mesh4x1ShardedWeightLinearTest, ForwardsWithoutAHostReadBetweenThem) {
+    const Layer layer{128, 256, 512, false};
+    const Tensors ref = make_tensors(layer, /* shard_dim */ std::nullopt);
+    const auto y_ref = ttml::ops::linear_op(ref.x, ref.weight, ref.bias);
+    const Tensors rows = make_tensors(layer, kWeightRowsDim);
+    const Tensors columns = make_tensors(layer, kWeightColumnsDim);
+    std::vector<ttml::autograd::TensorPtr> outs;
+    for (uint32_t call = 0; call < 6; ++call) {
+        const bool along_columns = call % 3U != 0U;
+        const Tensors& t = along_columns ? columns : rows;
+        outs.push_back(ttml::ops::sharded_weight_linear_op(
+            t.x, t.weight, t.bias, kClusterAxis, (along_columns ? kWeightColumnsDim : kWeightRowsDim) - kWeightRank));
+    }
+    for (size_t call = 0; call < outs.size(); ++call) {
+        SCOPED_TRACE(testing::Message() << "call " << call);
+        expect_close_on_every_device(outs[call]->get_value(), y_ref->get_value());
+    }
+    ttml::autograd::ctx().reset_graph();
+}
+
+TEST_F(Mesh4x1ShardedWeightLinearTest, BackwardOnAGatheredWeightIsThePlainOne) {
+    const Layer layer{64, 128, 256, false};
+    auto* device = &ttml::autograd::ctx().get_device();
+    const ttnn::Shape out_shape({1, 1, layer.rows, layer.out_features});
+    for (const int shard_dim : {kWeightRowsDim, kWeightColumnsDim}) {
+        SCOPED_TRACE(testing::Message() << "shard_dim " << shard_dim);
+        const Tensors ref = make_tensors(layer, /* shard_dim */ std::nullopt);
+        const auto y_ref = ttml::ops::linear_op(ref.x, ref.weight, ref.bias);
+        y_ref->set_grad(ttml::core::ones(out_shape, device));
+        y_ref->backward();
+
+        const Tensors t = make_tensors(layer, shard_dim);
+        const auto y =
+            ttml::ops::sharded_weight_linear_op(t.x, t.weight, t.bias, kClusterAxis, shard_dim - kWeightRank);
+        t.weight->set_value(ttml::ttnn_fixed::distributed::all_gather(t.weight->get_value(), shard_dim, kClusterAxis));
+        y->set_grad(ttml::core::ones(out_shape, device));
+        y->backward();
+
+        expect_close_on_every_device(t.x->get_grad(), ref.x->get_grad());
+        expect_close_on_every_device(t.weight->get_grad(), ref.weight->get_grad());
+        ttml::autograd::ctx().reset_graph();
+    }
+}
+
+}  // namespace

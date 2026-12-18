@@ -4,8 +4,31 @@
 #include "ccl_resources.hpp"
 
 #include "autograd/auto_context.hpp"
+#include "core/tt_tensor_utils.hpp"
 
 namespace ttml::core::distributed {
+
+namespace {
+
+const std::vector<tt::tt_metal::GlobalSemaphore>& semaphores_for(
+    std::map<uint32_t, std::vector<tt::tt_metal::GlobalSemaphore>>& sets, uint32_t cluster_axis, uint32_t count) {
+    auto it = sets.find(cluster_axis);
+    if (it == sets.end()) {
+        auto& device = ttml::autograd::ctx().get_device();
+        const auto grid = device.compute_with_storage_grid_size();
+        const tt::tt_metal::CoreRangeSet cores(
+            tt::tt_metal::CoreRange{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{grid.x - 1U, grid.y - 1U}});
+        std::vector<tt::tt_metal::GlobalSemaphore> semaphores;
+        semaphores.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            semaphores.push_back(tt::tt_metal::GlobalSemaphore(device, cores, /* initial_value */ 0));
+        }
+        it = sets.emplace(cluster_axis, std::move(semaphores)).first;
+    }
+    return it->second;
+}
+
+}  // namespace
 
 CCLResources::CCLResources() {
     auto& device = ttml::autograd::ctx().get_device();
@@ -77,6 +100,41 @@ std::vector<tt::tt_metal::GlobalSemaphore> CCLResources::get_all_reduce_barrier_
     all_reduce_barrier_semaphore_index = (all_reduce_barrier_semaphore_index + kNumSemaphoresPerAllReduceBarrierCall) %
                                          (kNumSemaphoresPairs * kNumSemaphoresPerAllReduceBarrierCall);
     return semaphores;
+}
+
+const std::vector<tt::tt_metal::GlobalSemaphore>& CCLResources::get_all_gather_matmul_semaphores(
+    uint32_t cluster_axis) {
+    const uint32_t ring_size = ttml::autograd::ctx().get_device().shape()[cluster_axis];
+    return semaphores_for(all_gather_matmul_semaphores, cluster_axis, ring_size);
+}
+
+// The buffer of `shape` for the next fused matmul on cluster_axis. A neighbour on the ring can be one call ahead and
+// writes into the buffer from the start of its call, so two consecutive calls on an axis must not share a buffer.
+// Calls of different shapes never do. A shape asked for twice in a row gets a second buffer, allocated then.
+ttnn::Tensor CCLResources::next_fused_matmul_buffer(const ttnn::Shape& shape, uint32_t cluster_axis) {
+    std::vector<uint32_t> dims(shape.cbegin(), shape.cend());
+    auto& buffers = fused_matmul_buffers[{cluster_axis, dims}];
+    auto& previous = last_fused_matmul_buffer[cluster_axis];
+    const uint32_t index = previous.shape == dims ? 1U - previous.index : 0U;
+    while (buffers.size() <= index) {
+        // Not filled: the ops read only what a call has written, and a neighbour may already be writing into it.
+        buffers.push_back(core::empty(shape, &ttml::autograd::ctx().get_device(), ttnn::DRAM_MEMORY_CONFIG));
+    }
+    previous = LastBuffer{std::move(dims), index};
+    return buffers[index];
+}
+
+ttnn::Tensor CCLResources::get_all_gather_matmul_buffer(const ttnn::Shape& gathered_shape, uint32_t cluster_axis) {
+    return next_fused_matmul_buffer(gathered_shape, cluster_axis);
+}
+
+const std::vector<tt::tt_metal::GlobalSemaphore>& CCLResources::get_matmul_reduce_scatter_semaphores(
+    uint32_t cluster_axis) {
+    return semaphores_for(matmul_reduce_scatter_semaphores, cluster_axis, /* one per ring direction */ 2U);
+}
+
+ttnn::Tensor CCLResources::get_matmul_reduce_scatter_buffer(const ttnn::Shape& product_shape, uint32_t cluster_axis) {
+    return next_fused_matmul_buffer(product_shape, cluster_axis);
 }
 
 }  // namespace ttml::core::distributed
