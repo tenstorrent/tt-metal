@@ -118,7 +118,7 @@ class GdpMixer:
     def __init__(self, mesh, state: ResidualState, landings: Landings, gdp_resident, consts, slot_tab, weights, *,
                  gamma, read_logits, write_logits, retention_logits, placement, ccl_core, relay_core,
                  users_per_core=1, parity=0, block_tiles=12, ring_blocks=16, max_inflight=2, trace=True,
-                 weight_tensor=None, wdtype=ttnn.bfloat8_b, head=None, cache_name=None, gather=True):
+                 weight_tensor=None, wdtype=ttnn.bfloat8_b, head=None, cache_name=None, gather=None):
         """weights: tt/gdp/decode.py GdpWeights of the block (host fp32); consts: its GdpDecode (head constants +
         the layer's GdpState); gdp_resident: tt/gdp/role.py GdpResident (placement map, landing, constants);
         slot_tab: the [1, 32] uint32 slot table (row -> state slot).
@@ -170,6 +170,8 @@ class GdpMixer:
         w_proj = [gd.projection_weight(weights, c).T.contiguous() for c in range(TP)]  # [4640, 3072]
         runs = gr.landing_runs()  # (head or None, first tile, first slot, count)
 
+        if gather is None:  # B=1: direct multicasts measured 71.9 us vs 75.5 gathered; B=16: 187 -> 143 us
+            gather = B > 1
         NS = gr.LAND_SLOTS
         HB = NS * tb_act  # one head's landing bytes
         if gather:
