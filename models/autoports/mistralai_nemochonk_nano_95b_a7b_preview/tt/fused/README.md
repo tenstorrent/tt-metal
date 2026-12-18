@@ -1,0 +1,102 @@
+# Fused decode-block programs (`tt/fused`)
+
+One program per block (sublayer) per chip, built on `ttnn.generic_op` + `MeshProgramDescriptor`: the same kernels on
+every chip, per-chip runtime args for the TP slices and the fabric connections. Every stage is a *role* on its own
+cores; stages hand data over by NoC writes into the consumer's L1 plus a semaphore increment. No host reads, all
+buffers persistent: the programs run inside ttnn trace capture.
+
+## Files
+
+| file | what |
+|---|---|
+| `program.py` | `FusedProgram` (CB / semaphore pools, roles, per-chip descriptors, trace buffer), `Role`, `Variant`, `cb_addr` |
+| `streamer.py`, `kernels/streamer.hpp`, `kernels/streamer_role.cpp` | STREAMER: table-driven matvec next to the DRAM banks |
+| `hub.py`, `kernels/hub.hpp`, `kernels/sfpu_hub.h`, `kernels/hub_role.cpp` | HUB: wide residual (read+RMSNorm, write), persistent fp32 streams |
+| `ccl.py`, `kernels/ccl.hpp`, `kernels/ccl_role.cpp` | CCL: line all-gather of partial sums over the fabric (reduced by the hub) |
+| `dense_ffn.py` | the dense-FFN sublayer program (first complete block) |
+| `kernels/fused_common.hpp` | `ArgCursor`, `Tracer`, `Dest`, address/semaphore encodings (shared by all stages) |
+| `kernels/send.hpp`, `kernels/feeder_role.cpp` | test feeder/sink roles |
+| `kernels_layout.py` | constants shared with the kernels (keep in sync) |
+| `mesh.py` | open/close of the model's mesh (tt/common.py, FABRIC_1D_RING), the TP `Line` |
+| `tests/` | device tests (run through `tools/devjob.sh`) |
+
+## Roles and kernels
+
+A role = one kernel source compiled three times (`COMPILE_FOR_NCRISC` / `COMPILE_FOR_BRISC` / `COMPILE_FOR_TRISC`),
+the deepseek_v3_b1 unified-kernel pattern. Configuration is by *named* compile-time args (`get_named_compile_time_arg_val`)
+plus `trace_addr` (added by the builder). A role may have variants: core subsets with other named args or the other
+NoC (`Variant.ncrisc_noc`; BRISC always gets the other NoC). Roles may not share cores (`add_role` checks).
+
+Runtime args: `Role.common[risc]` (list or `callable(chip)`) and `Role.per_core[risc]` (`callable(chip, core)`).
+Kernels read them through `ncf::ArgCursor{index, common}`. Fabric connections: `Role.fabric(chip, seed)` calls
+`ttnn.setup_fabric_connection(...)` on the seed descriptor (it adds semaphores) and returns
+`{risc: {(x, y): args}}`, appended to that core's per-core args.
+
+## CBs, semaphores, addresses
+
+* `prog.cb(name, cores, dtype, pages, tile=(R, 32), tensor=None)` gives the next CB id (max 32: custom_mm and most
+  compute APIs take 0..31). A CB is one descriptor over its core set, so it has **one L1 address on all its cores**.
+  Tensor-backed CBs (`tensor=`) sit at the tensor's address (persistent state: residual streams, landings).
+* A landing buffer written by a multicast must exist on every core of the rectangle (put landings on the bounding
+  box of the program's cores; `dense_ffn.py` does).
+* Address fields in runtime args: plain L1 address, or `cb_addr(cb_id, offset)` (bit 31 set) resolved on the
+  *producer* core as that CB's base + offset (valid because the CB has the same address on the consumer).
+* Semaphore fields: `< 1024` = program semaphore id (`prog.sem`, same address on every core), else an L1 address
+  (global semaphore). `NO_SEM = 0xFFFFFFFF`. Program semaphores reset at each launch; global ones do not (the
+  consumer resets after its wait).
+* `ncf::Dest` (11 words): `kind` (0 unicast, 1 multicast), x0 y0 x1 y1 (virtual NoC coords, NOC0 orientation;
+  swapped for NOC1 in the kernel), addr, sem, `ndest | loopback << 16`, first, count, row_stride. A producer writes
+  output tiles `[first, first+count)` of its slice to `addr + (t - first) * tile + rt * row_stride`, then raises
+  `sem` once (after a write barrier).
+
+## Streamer
+
+Per-core weight stream from the DRAM bank nearest the core (`dram_bank_cores`: optimal core per bank, then right
+along its row). One DRAM HEIGHT_SHARDED tensor per role and chip, one shard per bank; a bank shard concatenates the
+streams of its cores; a core's stream is, job after job, `for group g (ct out tiles): for K block (kb tiles): kb x ct
+tiles [k][c]`. Tiles are `W[n-block, k-block]` of the nn.Linear weight (`transposed=True`, custom_mm transposes on
+unpack), so bfp8 shared exponents run along K (aligned with the MX 32-element K blocks).
+
+Job table (common args of BRISC and TRISC): `[num_jobs]` + 10 words per job: `KT, NT, CT, KB, ACT_CB, ACT_SEM,
+ACT_COUNT, OUT_CB, EPI, FLAGS` (`kernels/streamer.hpp`). NCRISC per-core: `[num_segments]` + 6 words per segment:
+`addr, bank, blocks, idx_sem, idx_addr, idx_step` (`idx_sem = NO_SEM`: static; else the segment base is indexed by a
+value in L1, for routed experts). BRISC per-core: per job `ndest` + `ndest` Dest entries (<= 4).
+
+The reader runs ahead across jobs (ring of `ring_blocks` blocks of `block_tiles` tiles, `max_inflight` reads in
+flight with transaction ids). Compute: `custom_mm` (LoFi, fp32 DEST, `rt * ct <= 4` tiles), epilogue (clamped
+squared ReLU in fp32 SFPU), `pack_block_contiguous` to the job's out CB.
+
+## Hub
+
+Activation layout for batch B: `R` rows per `[R, 32]` tile (1, 2, 4, 8), `RT` row tiles. A row tile of 3072 is
+`3R` "flat" 32x32 tiles (same bytes as 96 `[R, 32]` tiles); hub core h of H owns flat tiles `[h F, (h+1) F)` of
+each row tile. Element-wise work is layout-free; row sums use `P @ (sq @ J)` (batch row = flat row mod R).
+
+Persistent state (`ResidualState`, created once per mesh before trace capture): `x` fp32 `[h][s][rt][f]` on the hub
+cores; `z[parity]` fp32 `[chip][rt][f]` landings of the four chips' partial updates; one global semaphore per parity.
+Consecutive sublayer programs alternate parity (races between chips otherwise).
+
+Hub per-core args: NCRISC `zsem, zcount, parts_sem, gamma_addr, nbanks, gamma_page0`; BRISC the parts Dest, then the
+activation Dests. TRISC common args: alpha[3], beta[3], c[3] (fp32 bits: retention, 2 sigmoid(write), sigmoid(read)),
+1/D, eps.
+
+## All-reduce
+
+`LineAllGather`: one CCL core per chip; the partial-producing stage writes its output both into the local hub `z`
+slot (this chip's rank) and into the CCL core's buffer (same `[h][rt][f]` layout). CCL BRISC sends forward (ranks
+above), NCRISC backward, each as line-multicast fused write + atomic-increment packets (`fabric_multicast_noc_fused_
+unicast_with_atomic_inc`, start 1, range = chips in that direction), into the peers' hub `z` slot of this rank. The
+hub waits `local entries + 3 x packets` and sums in fp32.
+
+## Adding a stage
+
+1. Write `kernels/<stage>.hpp` with `reader/writer/compute` functions taking `ArgCursor`s and named CT args
+   prefixed with the stage name; signal consumers through `Dest`.
+2. Host side: allocate CBs/semaphores through the program, return a `Role` with per-core arg callables.
+3. Test it alone with a feeder/sink (`tests/test_streamer.py` pattern), then inside the block.
+
+## Tracing
+
+`prog.enable_trace()` allocates an L1 buffer on every core (320 words: 64 per RISC); kernels call
+`tr.mark(event)`; `prog.read_trace()` returns `{chip: {(x, y): {risc: [(event, wall_clock)]}}}`. Event ids:
+streamer reader 0x1xx, writer 0x2xx (job), hub 0x1x/0x2x/0x3x, CCL 0x5x.

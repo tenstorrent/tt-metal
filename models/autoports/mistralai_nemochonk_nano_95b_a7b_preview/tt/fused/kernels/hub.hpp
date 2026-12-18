@@ -275,8 +275,8 @@ FORCE_INLINE void compute(ArgCursor cc, Tracer& tr) {
         cb_wait_front(C::parts, C::H * C::RT);
         cb_wait_front(C::p, 1);
         cb_reserve_back(C::rs, C::RT);
-        matmul_init(C::p, C::parts);
         for (uint32_t r = 0; r < C::RT; ++r) {
+            matmul_init(C::p, C::parts);  // again per row tile: the rsqrt SFPU init below changes math state
             tile_regs_acquire();
             for (uint32_t h = 0; h < C::H; ++h) {
                 matmul_tiles(C::p, C::parts, 0, h * C::RT + r, 0);
