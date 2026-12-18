@@ -4,6 +4,7 @@ set(LLRT_SRC
     core_descriptor.cpp
     dispatch_engine_cores.cpp
     firmware_capability.cpp
+    mock_board_snapshot.cpp
     rtoptions.cpp
     tt_cluster.cpp
     tt_elffile.cpp
