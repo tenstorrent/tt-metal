@@ -100,3 +100,47 @@ def feature_flags(args):
         )
         if getattr(args, flag[2:].replace("-", "_"), False)
     ]
+
+
+@dataclass(frozen=True)
+class ConversationPool:
+    """BF16-only B16 allocation backed by the space recovered from split routed weights."""
+
+    requested: int
+    users: int
+    context: int
+    compact = False
+    bytes_per_token = 10240
+    prefix_allowed = True
+
+    def __post_init__(self):
+        if (self.requested, self.users, self.context) != (884736, 16, 131072):
+            raise ValueError("Conversation pool requires 884736 KV tokens, B16 and a 131072-token context")
+
+    @property
+    def slots(self):
+        return self.requested + BLOCK * self.users
+
+    @property
+    def kv_bytes(self):
+        return self.slots * self.bytes_per_token
+
+    def check_prefix(self, slots, chunk):
+        if (slots, chunk) != (32, 4096):
+            raise ValueError("Conversation pool requires 32 snapshots and 4096-token chunks")
+
+    def check_memory(self, slots, free, largest):
+        if slots != self.slots:
+            raise ValueError(f"Conversation pool needs {self.slots} physical slots, got {slots}")
+        # Eight banks per Blackhole. Each of eight KV buffers needs an
+        # independent contiguous allocation. Account for 32 snapshot
+        # slots and 1 GiB/chip for the remaining scratch and activations.
+        required = self.kv_bytes + 32 * SNAPSHOT_BYTES + (1 << 30)
+        if free * 8 < required or largest * 8 < self.slots * 1024:
+            raise ValueError(f"Conversation pool cannot fit in {free} bytes per bank, largest range {largest}")
+
+
+def service_pool(args):
+    if getattr(args, "conversation_pool", False):
+        return ConversationPool(args.kv_tokens, args.users, args.context)
+    return CacheSize(args.kv_tokens, args.users, bf16_million=bool(getattr(args, "bf16_million", False)))

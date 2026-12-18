@@ -36,3 +36,32 @@ class TestCacheSize(unittest.TestCase):
         for users, tokens in ((4, 524289), (8, 838849), (8, 1048576)):
             with self.assertRaises(ValueError):
                 CacheSize(tokens, users).check_prefix(1, 128)
+
+    def test_conversation(self):
+        from .cache_size import ConversationPool
+
+        arena = ConversationPool(884736, 16, 131072)
+        self.assertFalse(arena.compact)
+        self.assertEqual(arena.slots, 885248)
+        self.assertEqual(arena.kv_bytes, 885248 * 8 * 2 * (512 + 128))
+        ordinary = CacheSize(arena.requested, arena.users)
+        self.assertTrue(ordinary.compact)
+        with self.assertRaises(ValueError):
+            ordinary.check_prefix(32, 4096)
+        for shape in [(884736, 8, 131072), (884704, 16, 131072), (884736, 16, 65536)]:
+            with self.assertRaises(ValueError):
+                ConversationPool(*shape)
+        for n, t in [(31, 4096), (32, 2048), (33, 4096), (0, 4096)]:
+            with self.assertRaises(ValueError):
+                arena.check_prefix(n, t)
+        arena.check_prefix(32, 4096)
+        least = (arena.kv_bytes + 32 * SNAPSHOT_BYTES + (1 << 30)) // 8
+        contiguous = arena.slots * 1024 // 8
+        arena.check_memory(arena.slots, least, contiguous)
+        for slots, free, largest in [
+            (arena.slots - 32, least, contiguous),
+            (arena.slots, least - 1, contiguous),
+            (arena.slots, least, contiguous - 1),
+        ]:
+            with self.assertRaises(ValueError):
+                arena.check_memory(slots, free, largest)

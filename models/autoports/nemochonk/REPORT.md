@@ -1,4 +1,4 @@
-Current item: Check rolling GDP projection and half-width decay on all layers | Started 2026-12-18T21:04:37Z | Next: Compare paired B16 accuracy and batched prompt speed | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Qualify a B16 BF16 conversation pool with 32 recurrent snapshots | Started 2026-12-18T21:06:22Z | Next: Measure dual expert accuracy and DRAM headroom | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1140,3 +1140,9 @@ Concurrent flow-control and paired matmul changes for million-token prompt atten
 21:04 UTC. Whole-stack GDP comparison, estimate 0.06 h implementation and 0.07 h device. Layer 2 on 1797627439 saved 105.23 µs from a 3997 µs baseline, which projects to 3.37 ms per 4096, about 0.69% of cold prefill. Require identical final logits, recurrent history and memory through every GDP layer. No application to shorter buckets without separate evidence.
 
 21:05 UTC. Added an exact comparison of all 256 GDP shard buffers on the live lane alongside the paired final-logit assertion. CPU 212+7 checks including rejection of incomplete options. Setup took 0.013 h. The dry run retains 192000000 trace bytes as at B16 C73728.
+
+21:05 UTC. B16 BF16 conversation pool estimate 0.30 h engineering and 0.16 h validation. Provisional replay estimates ~25% SWE wall improvement from B8→16 with enough KV to avoid cache churn. B8 1797626298 retained 5.413 GB per chip. The 884736-token B16 pool adds 3693608960 bytes over B8 plus additional state and scratch. The split expert layout saves 4227858432 bytes per chip. Keep standard allocation checks including 5 GiB for ordinary snapshot pools. Only admit the new fixed B16 configuration after checking runtime free DRAM, largest free allocation, actual physical pages and full BF16 format. Target exact logged turns warm vs cold.
+
+21:07 UTC. Fixed conversation pool development 0.024 h including CPU capacity, minimum-free and fragmentation boundary tests. 214+7 checks passed. Warm/cold turn replay should restore 369152 prompt tokens in 160 calls. Added a concurrent CPU projection of SWE100 pressure and latency with the new pool, estimate 0.55 h.
+
+1797627840 at 2c62ee5e9e ran in 0.041 h, all eight BF16-expanded proxies exact at P811008. Adding both striping and load balancing to binned pilot (1797622852) reduced host time 26.538→20.625 µs/query, index 20.921→15.291, shared stream 16.668→11.083. Native BF16 prompt integration pending.

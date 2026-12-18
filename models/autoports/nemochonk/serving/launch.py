@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 from ..tt import dispatch, million_scan
-from ..tt.cache_size import CacheSize, prefix_features
+from ..tt.cache_size import prefix_features, service_pool
 from ..tt.dispatch import resolve_service, ring_option, service_options, shared_environment, worker_l1_size
 from ..tt.page_order import check_order
 
@@ -38,6 +38,11 @@ def interleave_options(parser):
         "--overlap-decode",
         action=argparse.BooleanOptionalAction,
         help="Retain B1 residuals, place value readers near DRAM and pipeline B16 GDP and DSA with --shadow-v",
+    )
+    parser.add_argument(
+        "--conversation-pool",
+        action=argparse.BooleanOptionalAction,
+        help="Reserve a larger BF16 KV pool for 16 concurrent 131072-token sessions with split experts",
     )
     parser.add_argument(
         "--stripe-decode",
@@ -247,9 +252,18 @@ def options(argv=None):
     if args.prefix_slots and args.standin:
         parser.error("Prefix snapshots require the full model")
     try:
-        CacheSize(args.kv_tokens, args.users, bf16_million=bool(args.bf16_million)).check_prefix(
-            args.prefix_slots, args.chunk
-        )
+        if args.conversation_pool and not (
+            args.dual
+            and args.shadow_v
+            and args.prefill_4096
+            and args.prefill_1024
+            and args.prefix_prompt_only
+            and not (args.bf16_million or args.device_penalties)
+        ):
+            raise ValueError(
+                "Conversation pool requires split experts, shadow V, 4096/1024 traces and prompt-only snapshots"
+            )
+        service_pool(args).check_prefix(args.prefix_slots, args.chunk)
     except ValueError as exc:
         parser.error(str(exc))
     return args
@@ -263,6 +277,7 @@ def weight_environment(args):
         NEMO_BATCH_UNPACK=str(int(bool(args.batch_unpack))),
         NEMO_STRIPE_DECODE=str(int(bool(getattr(args, "stripe_decode", False)))),
         NEMO_OVERLAP_DECODE=str(int(bool(args.overlap_decode))),
+        NEMO_CONVERSATION_POOL=str(int(bool(getattr(args, "conversation_pool", False)))),
         NEMO_BF16_MILLION=str(int(bool(args.bf16_million))),
         NEMO_MILLION_SCAN=getattr(args, "million_scan", None) or "striped",
     )

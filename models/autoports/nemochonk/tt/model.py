@@ -13,7 +13,7 @@ from .attention import Attention
 from .batch.dense import bind_dense
 from .batch.mixer import bind_mixer
 from .batch.wide import Boundary
-from .cache_size import BF16_SLOTS
+from .cache_size import BF16_SLOTS, ConversationPool
 from .dense import BF16, Dense, Exchange, flat
 from .dispatch import HEAD_PRECISION
 from .dsa import cache as dsa_cache
@@ -28,6 +28,7 @@ from .terminal import Embedding, Head
 class Model:
     overlap_gdp = True
     bf16_million = False
+    conversation_pool = False
     head_precision = HEAD_PRECISION
     wide_fp32 = True
 
@@ -138,6 +139,18 @@ class Model:
         cache = {}
         slots = pages * block_size
         compressed = slots > BF16_SLOTS
+        if self.conversation_pool:
+            assert not self.bf16_million and block_size == 32
+            assert all(layer.dual for kind, layer in zip(self.pattern, self.layers, strict=True) if kind == "E")
+            pool = ConversationPool(int(os.environ["NEMO_KV_TOKENS"]), self.capacity, self.max_seq_len)
+            info = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
+            free = info.total_bytes_free_per_bank
+            largest = info.largest_contiguous_bytes_free_per_bank
+            print(
+                "B16 BF16 conversation pool bytes", pool.kv_bytes, "per-bank free", free, "largest", largest, flush=True
+            )
+            pool.check_memory(slots, free, largest)
+            compressed = False
         if self.bf16_million:
             assert self.capacity == 1 and 1048576 <= slots <= 1049600
             assert all(layer.dual for kind, layer in zip(self.pattern, self.layers, strict=True) if kind == "E")

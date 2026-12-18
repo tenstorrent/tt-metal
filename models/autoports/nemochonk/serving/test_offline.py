@@ -100,6 +100,21 @@ class Offline(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Rolling projection"):
                 offline.resolve([f for f in opts if f != flag])
 
+    def test_conversation(self):
+        import contextlib
+        import io
+
+        opts = (
+            "session --users 16 --context 131072 --kv-tokens 884736 --prefill-4096 --prefill-1024 "
+            "--chunk 4096 --prefix-slots 32 --dual --shadow-v --conversation-pool -- data"
+        ).split()
+        settings, args = offline.resolve(opts)
+        self.assertEqual(launch.weight_environment(settings)["NEMO_CONVERSATION_POOL"], "1")
+        self.assertIn("--session", args)
+        for remove in ["--conversation-pool", "--dual", "--prefill-1024", "--shadow-v", "--prefill-4096"]:
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                offline.resolve([x for x in opts if x != remove])
+
     def test_session(self):
         flags = "--users 8 --context 131072 --kv-tokens 524288 --chunk 4096 --prefill-4096 --prefill-1024".split()
         request = [*flags, "--prefix-slots", "32", "--prefix-consumed", "--prefix-tail", "--", "data"]

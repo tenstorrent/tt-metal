@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 from ..eval import gpqa
 from ..eval.common import SAMPLING, dump, snapshot
 from ..reference.fp32 import snapshot_path
-from ..tt.cache_size import BLOCK, CacheSize, default_tokens, feature_flags, prefix_features
+from ..tt.cache_size import BLOCK, default_tokens, feature_flags, prefix_features, service_pool
 from ..tt.dispatch import DEFAULT_TRACE_BYTES, INTERMEDIATE_TRACE_BYTES, TRACE_BYTES_4096
 from .check_server import server
 from .launch import NAME
@@ -214,7 +214,7 @@ def task_defaults(args):
             args.kv_tokens = default_tokens(args.users, args.context)
     if args.prefix_slots is None:
         # Explicit cold packing or a larger pool can exclude snapshots.
-        fit = CacheSize(args.kv_tokens, args.users).prefix_allowed
+        fit = service_pool(args).prefix_allowed
         args.prefix_slots = 32 if swe and fit and args.chunk >= BLOCK and not args.pack_prefill else 0
     if args.prefill_1024 is None:
         # Preserve explicit trace budgets sized for the older APC control.
@@ -257,7 +257,7 @@ def main():
         options.append("--log-token-ids")
     if args.prefix_slots:
         try:
-            CacheSize(args.kv_tokens, args.users).check_prefix(args.prefix_slots, args.chunk)
+            service_pool(args).check_prefix(args.prefix_slots, args.chunk)
         except ValueError as exc:
             p.error(str(exc))
         options.extend(["--prefix-slots", str(args.prefix_slots)])

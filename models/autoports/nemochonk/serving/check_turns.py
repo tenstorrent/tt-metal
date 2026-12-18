@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import Barrier
 
 from ..eval.common import dump
-from ..tt.cache_size import BLOCK, CacheSize
+from ..tt.cache_size import BLOCK, service_pool
 from .analyze import lines
 from .check_long import difference, request
 from .check_prefix import reset
@@ -114,7 +114,7 @@ def main():
     args = p.parse_args()
     if not args.load_log or not 2 <= args.users <= 16 or args.stagger_ms < 0 or args.prefix_slots < 1:
         p.error("Select --load-log, 2–16 users, nonnegative stagger and prefix snapshots")
-    CacheSize(args.kv_tokens, args.users).check_prefix(args.prefix_slots, args.chunk)
+    service_pool(args).check_prefix(args.prefix_slots, args.chunk)
     turns = load_turns(args.load_log, args.task_id, args.turn_count)
     waves = plan(turns, args.users, args.context, args.generate)
     if len(waves) * args.users <= args.prefix_slots:

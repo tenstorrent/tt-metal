@@ -14,7 +14,7 @@ import ttnn
 
 from ..reference.fp32 import snapshot_path
 from ..reference.score import score
-from ..tt.cache_size import CacheSize, prefix_features
+from ..tt.cache_size import CacheSize, ConversationPool, prefix_features
 from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option, worker_l1_size
 from ..tt.page_order import check_order, cold_table, page_option
 from ..tt.prefill import Prefill
@@ -174,7 +174,10 @@ def main():
         slots = int(os.environ.get("NEMO_PREFIX_SLOTS", "16"))
         if slots < 1:
             p.error("Session replay requires at least one prefix slot")
-        CacheSize(a.kv_tokens or a.context, a.capacity).check_prefix(slots, a.chunk)
+        if os.getenv("NEMO_CONVERSATION_POOL") == "1":
+            ConversationPool(a.kv_tokens, a.capacity, a.context).check_prefix(slots, a.chunk)
+        else:
+            CacheSize(a.kv_tokens or a.context, a.capacity).check_prefix(slots, a.chunk)
         if a.chunk % 32:
             p.error("Use block-aligned session chunks")
         os.environ["NEMO_PREFIX_SLOTS"] = str(slots)

@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 
 from .. import floors
-from ..tt.cache_size import CacheSize, default_tokens
+from ..tt.cache_size import CacheSize, ConversationPool, default_tokens
 from ..tt.dispatch import SENSITIVE_W1
 
 # Match the split expert trials. VC overrides only apply at 512 rows and above.
@@ -96,6 +96,7 @@ def configure_weights():
         from ..tt.moe.prompt.grouped import Pipeline
 
         split_experts(Model, MoE, Pipeline, Prompt, bf16_million=os.getenv("NEMO_BF16_MILLION") == "1")
+        Model.conversation_pool = os.getenv("NEMO_CONVERSATION_POOL") == "1"
         MoE.batch_unpack = 3 if os.getenv("NEMO_BATCH_UNPACK") == "1" else 0
         if os.getenv("NEMO_STRIPE_DECODE") == "1":
             from ..tt.attention import Attention
@@ -224,9 +225,12 @@ class NemoChonkForCausalLM:
         # The backend allocates only DSA layers and its own recurrent state.
         self.cache = self.generator.allocate_kv_cache(pages, block_size)
         if os.getenv("NEMO_DUAL") == "1":
-            arena = CacheSize(
-                int(os.environ["NEMO_KV_TOKENS"]), self.capacity, bf16_million=os.getenv("NEMO_BF16_MILLION") == "1"
-            )
+            tokens = int(os.environ["NEMO_KV_TOKENS"])
+            if self.generator.model.conversation_pool:
+                arena = ConversationPool(tokens, self.capacity, self.generator.max_seq_len)
+                arena.check_prefix(self.prefix_slots, int(os.environ["NEMO_PREFILL_CHUNK"]))
+            else:
+                arena = CacheSize(tokens, self.capacity, bf16_million=os.getenv("NEMO_BF16_MILLION") == "1")
             verify_split(self.generator.model, self.cache, arena, pages * block_size)
         if self.prefix_slots:
             import vllm_tt_plugin

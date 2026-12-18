@@ -93,6 +93,7 @@ def flags(args):
         "stripe_decode",
         "overlap_decode",
         "dual",
+        "conversation_pool",
         "bf16_million",
         "shadow_v",
         "protect_shared",
