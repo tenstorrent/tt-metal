@@ -433,26 +433,72 @@ GDP_STAGE void recurrence_read(uint32_t k = 0) {
     mul_binary_tile_init();
     mul_b<VectorMode::None, 2>(2, 3, 2);
     to_pack();
-    cb_reserve_back(cb_m, 2);
-    pack_reconfig_data_format(cb_m);
-    pack_tile(1, cb_m);
-    pack_tile(2, cb_m);
-    cb_push_back(cb_m, 2);
+    if constexpr (U4_NOW) {
+        cb_reserve_back(cb_m, 2);
+        pack_reconfig_data_format(cb_m);
+        pack_tile(1, cb_m);
+        pack_tile(2, cb_m);
+        cb_push_back(cb_m, 2);
+    } else {  // M1 -> cb_c2 (free here), M2 -> cb_m
+        cb_reserve_back(cb_c2, 1);
+        pack_to(1, cb_c2);
+        cb_push_back(cb_c2, 1);
+        cb_reserve_back(cb_m, 1);
+        pack_to(2, cb_m);
+        cb_push_back(cb_m, 1);
+    }
     end();
     cb_pop_front(cb_x1, 1);
     cb_pop_front(cb_x2, 1);
     cb_pop_front(cb_na, 1);
     if constexpr (U4_NOW) {
         u4_stage();
+    } else {
+        // two waves: M1F_vt = M1 @ Fsel_vt (a column selection: exact), so that on wave 2 U4_vt = M1F_vt @ n + M2 @ R_vt
+        // straight from the v conv (no Vr step). cb_m pages per item: M2, M1F_0, M1F_1
+        cb_wait_front(cb_c2, 1);
+        begin();
+        mm_init(cb_c2, cb_cb);
+        matmul_tiles(cb_c2, cb_cb, 0, c_FSEL + 0, 0);
+        matmul_tiles(cb_c2, cb_cb, 0, c_FSEL + 1, 1);
+        to_pack();
+        cb_reserve_back(cb_m, 2);
+        pack_reconfig_data_format(cb_m);
+        pack_tile(0, cb_m);
+        pack_tile(1, cb_m);
+        cb_push_back(cb_m, 2);
+        end();
+        cb_pop_front(cb_c2, 1);
     }
 }
 
-// the second x tile (v rows) of the item at the front: conv -> cb_nt (free until the state updates) -> Vr -> cb_v
-GDP_STAGE void v_stage() {
+// two waves: the second x tile (v rows) of the item at the front: conv -> cb_nt (free until the state updates);
+// U4_vt = M1F_vt @ n + M2 @ R_vt (cb_m: M2, M1F_0, M1F_1)
+GDP_STAGE void v_u4_stage() {
     conv_silu(0, cb_nt);
     cb_pop_front(cb_h, 3);
-    v_rows(cb_nt, 0);
+    cb_wait_front(cb_m, 3);
+    cb_wait_front(cb_nt, 1);
+    cb_wait_front(cb_r, 2);
+    begin();
+    mm_init(cb_m, cb_nt);
+    matmul_tiles(cb_m, cb_nt, 1, 0, 0);
+    matmul_tiles(cb_m, cb_nt, 2, 0, 1);
+    mm_init(cb_m, cb_r);
+    matmul_tiles(cb_m, cb_r, 0, 0, 0);
+    matmul_tiles(cb_m, cb_r, 0, 1, 1);
+    to_pack();
+    cb_reserve_back(cb_u, 2);
+    cb_reserve_back(cb_uc, 2);
+    pack_reconfig_data_format(cb_u);
+    pack_tile(0, cb_u);
+    pack_tile(1, cb_u);
+    cb_push_back(cb_u, 2);
+    cb_push_back(cb_uc, 2);
+    end();
+    cb_pop_front(cb_m, 3);
     cb_pop_front(cb_nt, 1);
+    cb_pop_front(cb_r, 2);
 }
 
 // U4 = M1 @ Vr + M2 @ R (the item at the front of cb_m, cb_v, cb_r)
@@ -663,8 +709,7 @@ template <class Tr>
 ALWI void item_wave2(Tr& tr, uint32_t k) {
     {
         DeviceZoneScopedN("gdp-v");
-        v_stage();
-        u4_stage();
+        v_u4_stage();
     }
     tr.mark(0x645 + 8 * k);
     {

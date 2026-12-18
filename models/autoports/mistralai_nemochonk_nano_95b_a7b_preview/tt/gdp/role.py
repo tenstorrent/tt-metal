@@ -182,6 +182,7 @@ class GdpRole:
     PER_ITEM = {0: 1, 1: 3, 4: 2, 5: 3, 6: 8, 12: 2, 13: 1, 18: 4, 25: 2}
     # two waves: also 19 R, 24 M (kept from an item's wave-1 part until its wave-2 part; every item's wave 1 first)
     PER_ITEM_2W = {**PER_ITEM, 19: 2, 24: 2}
+    PAGES_2W = {24: 3}  # cb_m: M2, M1F_0, M1F_1 per item (gdp_compute.h v_u4_stage)
 
     def __init__(self, prog, consts: "gd.GdpDecode", slot_tab, *, batch: int, origin=(0, 0), users_per_core=1,
                  placement: dict | None = None,
@@ -231,6 +232,8 @@ class GdpRole:
         # CBs (ids gdp_cbs.h + cb_base), item-scaled pages for the reader-filled inputs and the state
         resident_cb = {8: self.res.ccb_at, 9: self.res.ccf_at}  # gdp_cbs.h cb_cb, cb_cf: (tensor, offset)
         for ids, dt, pages in gd.CBS:
+            if self.two_wave:
+                pages = self.PAGES_2W.get(ids[0], pages)
             pages = pages * (self.upc if ids[0] in (self.PER_ITEM_2W if self.two_wave else self.PER_ITEM) else 1)
             cname = f"{name}.cb{ids[0]}"
             if ids[0] in resident_cb:
