@@ -414,12 +414,13 @@ After the bus-bar stage, `daily`, `weekly` and `full` run `diag/links.py`:
   and both chips (`data mismatch`, `hung`, `rc N`); a chip with no tt-kmd node is a FAIL for its pairs (F12).
   What a failed pair is judged as follows the port it is wired to. A built-in link (trace, linking board) is in the
   node type's fixed map: it FAILs, and when the same pair fails on every tray the advice names a layout or test-setup
-  cause, not one tray's board. A built-in link up on some trays and not on others FAILs too (that tray's board). A QSFP-DD
+  cause, not one tray's board. A built-in link down on a tray FAILs too, also when it is down on every tray (with all 32
+  chips there; the advice then names a setup, firmware or layout cause). A QSFP-DD
   link FAILs only when the cabling descriptor given (`--qsfp-descriptor`, the factory system descriptor) lists it as
   cabled in this host; with none, or not listed, it is a WARN saying so (there is no one set of valid QSFP-DD cablings,
   only per-deployment descriptors). The stage prints the layout it found (trays, built-in links, QSFP-DD ports with a
-  lane up, ports with no partner on any tray: not cabled in this layout, a note, never a FAIL); the layout is in the
-  check's `layout` and `layout_line` data.
+  lane up, QSFP-DD ports with no partner on any tray: not cabled in this layout, a note, never a FAIL); the layout is in
+  the check's `layout` and `layout_line` data.
 - `links_sweep`: after a failed pair, a failed or hung bus-bar step (`busbar_link_fault`, `busbar_hang`), the stage runs
   `tt-smi -glx_reset` (check `reset_links_glx`) with its root-port rescan and recount, reads the links again, then runs
   the pair test again, no new round past `sweep_s` (default 300 s; the rest are reported not reached, a SKIP). With no

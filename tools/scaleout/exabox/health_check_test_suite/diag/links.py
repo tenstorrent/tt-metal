@@ -12,13 +12,13 @@ sweep  after a link or CCL failure or a hang (in the pair test or a bus-bar step
        reset ends it
 
 What fails and what only warns follows the port a link is wired to (galaxy.UBB_ETH_PORTS):
-  built-in link (board trace, linking board)  a failure under load is a FAIL; a lane that trained on some trays and not on
-                                              others is a FAIL; one that trained on no tray is a layout note
+  built-in link (board trace, linking board)  a failure under load is a FAIL; a lane that did not train on a tray is a
+                                              FAIL, also when on no tray (judged with all 32 chips there)
   QSFP-DD link  a failure under load is a FAIL only when the cabling descriptor the caller passes in (an FSD, the
                 --qsfp-descriptor file) cables that link; with none, or one that does not list it, it is a WARN saying so
-The layout found (trays, built-in links, ports with no partner on any tray) is logged and kept in the check's data. The
-QSFP-DD cables of ports 9, 10, 13, 14 are also judged against cable layouts the caller passes in as data (stage config
-cable_layouts); with none, they are not judged.
+The layout found (trays, built-in links, QSFP-DD ports with no partner on any tray) is logged and kept in the check's
+data. The QSFP-DD cables of ports 9, 10, 13, 14 are also judged against cable layouts the caller passes in as data
+(stage config cable_layouts); with none, they are not judged.
 
 Ethernet bandwidth is judged once, by the tests' eth_bandwidth: the pair test judges data and hangs only.
 """
@@ -111,8 +111,8 @@ def _lane(end: dict) -> tuple[int, int, int]:
 
 def layout(disc: dict) -> dict:
     """The layout UMD found, from the trained links alone: {"trays", "builtin" (links up), "qsfp" (QSFP-DD ports with a lane
-    up), "unused" (ports with no lane up on any tray: not cabled in this layout), "absent" (built-in lanes up on some
-    trays and not on others: [{port, asic, channel, trays}])}."""
+    up), "unused" (QSFP-DD ports with no lane up on any tray: not cabled in this layout), "absent" (built-in lanes down
+    on a tray that has the chip, also when down on every tray: [{port, asic, channel, trays}])}."""
     where = {c: chip(b) for c, b in disc["bdfs"].items()}
     present: dict[int, set[int]] = {}  # asic -> trays with that chip
     up: dict[tuple[int, int], set[int]] = {}  # (asic, channel) -> trays with that lane up
@@ -125,17 +125,20 @@ def layout(disc: dict) -> dict:
                 if _builtin(link_end(disc["bdfs"][c], ch)["port"]):
                     builtin.add(frozenset(((c, ch), tuple(remote))))
     qsfp, unused, absent = [], [], []
+    trays = sorted({t for ts in present.values() for t in ts})
     for (ptype, pid), lanes in sorted(UBB_ETH_PORTS.items()):
         name = port_name(ptype, pid)
-        if not any(up.get(lane) for lane in lanes):
-            unused.append(name)
-        elif ptype == "QSFP_DD":
-            qsfp.append(pid)
-        else:
-            for asic, ch in lanes:
-                if up.get((asic, ch)) and (gone := sorted(present[asic] - up[(asic, ch)])):
-                    absent.append({"port": name, "asic": asic, "channel": ch, "trays": gone})
-    return {"trays": sorted({t for ts in present.values() for t in ts}), "builtin": len(builtin), "qsfp": qsfp,
+        if ptype == "QSFP_DD":
+            (qsfp.append(pid) if any(up.get(lane) for lane in lanes) else unused.append(name))
+            continue
+        for asic, ch in lanes:
+            # A built-in link is there on every Galaxy: down is a fault, also on every tray. With a chip missing, a lane
+            # down everywhere may be one to that chip, so it is judged only against the trays where it is up.
+            if not up.get((asic, ch)) and sum(map(len, present.values())) < 32:
+                continue
+            if gone := sorted(present.get(asic, set()) - up.get((asic, ch), set())):
+                absent.append({"port": name, "asic": asic, "channel": ch, "trays": gone})
+    return {"trays": trays, "builtin": len(builtin), "qsfp": qsfp,
             "unused": unused, "absent": absent}  # fmt: skip
 
 
@@ -421,11 +424,17 @@ def pair_test(
     lost: dict[tuple, list[int]] = {}
     for m in lay["absent"]:
         lost.setdefault((m["port"], m["asic"], tuple(m["trays"])), []).append(m["channel"])
+    every = lay["trays"]
     gone = [
-        f"{port} U{asic} ch{','.join(map(str, chs))} up on the other trays, not on tray {','.join(map(str, trays))}"
+        f"{port} U{asic} ch{','.join(map(str, chs))} "
+        + (
+            "down on every tray: a setup, firmware or layout cause more likely than one board"
+            if list(trays) == every and len(every) > 1
+            else f"down on tray {','.join(map(str, trays))}"
+        )
         for (port, asic, trays), chs in lost.items()
     ]
-    what = "; ".join([fix(f) for f in failed] + [f"FAIL built-in link {g}: that tray's board" for g in gone])
+    what = "; ".join([fix(f) for f in failed] + [f"FAIL built-in link {g}" for g in gone])
     if setup:
         what = "; ".join(filter(None, (what, f"setup error: {setup[0]}: the pairs could not run")))
     if missed:

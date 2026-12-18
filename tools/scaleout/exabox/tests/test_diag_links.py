@@ -236,9 +236,15 @@ class LoggedRun(PairRun):
         return super().start(d, lab, idx, seconds, tt_metal)
 
 
-def galaxy(trace_pairs=((1, 2), (13, 14)), skip=(), cables=(), trays=(1, 2, 3, 4)) -> dict:
+ALL_TRACES = tuple((p, p + 1) for p in range(1, 21, 2))
+# Rev C: the linking boards' tray pairs (tools/scaleout/node/node.cpp).
+LINKING = {1: ((1, 2), (3, 4)), 2: ((1, 2), (3, 4)), 3: ((1, 3), (2, 4))}
+
+
+def galaxy(trace_pairs=ALL_TRACES, skip=(), cables=(), trays=(1, 2, 3, 4), linking=True) -> dict:
     """Galaxy trays of 8 chips whose built-in links are the TRACE port pairs *trace_pairs* on every tray (but not the
-    (tray, first port) of *skip*) and whose QSFP-DD cables are *cables*, a list of (port, tray, tray)."""
+    (tray, first port) of *skip*) and, with *linking*, the linking boards between the trays there, and whose QSFP-DD
+    cables are *cables*, a list of (port, tray, tray)."""
     ids = {(t, a): i for i, (t, a) in enumerate((t, a) for t in trays for a in range(1, 9))}
     links: dict = {i: {} for i in ids.values()}
 
@@ -251,6 +257,11 @@ def galaxy(trace_pairs=((1, 2), (13, 14)), skip=(), cables=(), trays=(1, 2, 3, 4
             if (t, p) not in skip:
                 for l1, l2 in zip(UBB_ETH_PORTS["TRACE", p], UBB_ETH_PORTS["TRACE", q]):
                     join(t, l1, t, l2)
+    for board, tray_pairs in LINKING.items() if linking else ():
+        for (a, b), port in ((ab, port) for ab in tray_pairs for port in (1, 2)):
+            if a in trays and b in trays and (a, f"LB{board}") not in skip:
+                for lane in UBB_ETH_PORTS[f"LINKING_BOARD_{board}", port]:
+                    join(a, lane, b, lane)
     for port, a, b in cables:
         for lane in UBB_ETH_PORTS["QSFP_DD", port]:
             join(a, lane, b, lane)
@@ -272,25 +283,30 @@ class TestLayoutJudgement(unittest.TestCase):
 
     def test_a_full_layout_tests_every_pair_and_says_which_layout_it_found(self):
         c, failed, run = self.run_pairs(galaxy())
-        self.assertEqual((c.status, failed, len(run.started)), (PASS, False, 4 * 2))  # 2 chip pairs per tray
-        self.assertIn("layout: trays 1,2,3,4, 16 built-in links", c.data["layout_line"])
-        self.assertNotIn("TRACE P14", c.data["layout"]["unused"])
+        self.assertEqual((c.status, failed), (PASS, False))
+        self.assertIn("layout: trays 1,2,3,4, 104 built-in links", c.data["layout_line"])
+        self.assertEqual(len(run.started), c.data["pairs"])
         self.assertEqual(c.data["layout"]["absent"], [])
 
-    def test_a_layout_without_a_pair_does_not_test_it_and_names_it_as_not_cabled(self):
-        c, failed, run = self.run_pairs(galaxy(trace_pairs=((1, 2),)))
-        self.assertEqual((c.status, len(run.started)), (PASS, 4))
-        self.assertIn("TRACE P13", c.data["layout"]["unused"])
-        self.assertIn("TRACE P14", c.data["layout"]["unused"])
-        self.assertEqual(c.data["layout"]["absent"], [])  # absent on every tray: a layout note, not a fault
+    def test_a_qsfp_port_without_a_cable_is_named_as_not_cabled(self):
+        c, _, _ = self.run_pairs(galaxy(cables=[(9, 1, 3)]))
+        self.assertEqual(c.status, PASS)
+        self.assertIn("QSFP P1", c.data["layout"]["unused"])
+        self.assertNotIn("QSFP P9", c.data["layout"]["unused"])
         self.assertIn("not cabled in this layout (no partner on any tray)", c.data["layout_line"])
-        self.assertIn("TRACE P14", c.data["layout_line"])
+
+    def test_a_built_in_port_down_on_every_tray_is_a_fail(self):
+        c, failed, _ = self.run_pairs(galaxy(skip={(t, 13) for t in (1, 2, 3, 4)}))
+        self.assertEqual((c.status, failed), (FAIL, True))
+        self.assertIn("TRACE P14 U3 ch6,7 down on every tray", c.details)
+        self.assertEqual(c.data["layout"]["unused"], [p for p in c.data["layout"]["unused"] if p.startswith("QSFP")])
+        three = galaxy(trays=(1, 2, 3), skip={(t, 13) for t in (1, 2, 3)}, linking=False)  # a tray off: not judged
+        self.assertEqual(self.run_pairs(three)[0].status, PASS)
 
     def test_a_pair_one_tray_lacks_and_the_others_have_is_a_fail_naming_that_tray(self):
         c, failed, _ = self.run_pairs(galaxy(skip={(2, 13)}))
         self.assertEqual((c.status, failed), (FAIL, True))
-        self.assertIn("TRACE P14 U3 ch6,7 up on the other trays, not on tray 2", c.details)
-        self.assertIn("that tray's board", c.details)
+        self.assertIn("TRACE P14 U3 ch6,7 down on tray 2", c.details)
         self.assertEqual({m["trays"][0] for m in c.data["layout"]["absent"]}, {2})
 
     def test_the_same_pair_failing_on_every_tray_is_one_layout_or_setup_cause_not_four_boards(self):
@@ -318,11 +334,15 @@ class TestLayoutJudgement(unittest.TestCase):
     def test_a_qsfp_pair_failing_that_the_descriptor_cables_is_a_fail(self):
         for lane in UBB_ETH_PORTS["QSFP_DD", 9]:
             cab = frozenset({frozenset({(1, lane[0], lane[1]), (3, lane[0], lane[1])})})
-            c, failed, _ = self.run_pairs(galaxy(cables=[(9, 1, 3)]), {"03:00.0-c3:00.0": 1}, cabling=(cab, "cabling descriptor x"))
+            c, failed, _ = self.run_pairs(
+                galaxy(cables=[(9, 1, 3)]), {"03:00.0-c3:00.0": 1}, cabling=(cab, "cabling descriptor x")
+            )
             self.assertEqual(c.status, FAIL if lane[0] == 3 else WARN, lane)
 
     def test_a_qsfp_pair_the_descriptor_does_not_list_is_a_warn_naming_the_descriptor(self):
-        c, _, _ = self.run_pairs(galaxy(cables=[(9, 1, 3)]), {"03:00.0-c3:00.0": 1}, cabling=(frozenset(), "cabling descriptor x"))
+        c, _, _ = self.run_pairs(
+            galaxy(cables=[(9, 1, 3)]), {"03:00.0-c3:00.0": 1}, cabling=(frozenset(), "cabling descriptor x")
+        )
         self.assertEqual(c.status, WARN)
         self.assertIn("not cabled in cabling descriptor x", c.details)
 
