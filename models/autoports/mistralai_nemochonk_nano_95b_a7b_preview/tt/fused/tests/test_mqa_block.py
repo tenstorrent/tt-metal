@@ -130,6 +130,10 @@ def main():
         q8 = lambda t: bfp8_roundtrip(t.contiguous()).double()  # noqa: E731
         Wq, Wk, Wv, Wo = q8(W["wq"]), q8(W["wk"]), q8(W["wv"]), q8(W["wo"])
         ok_all = changed == sum(active)
+        def dev_rows(t):  # [B, n] per chip -> list
+            return [ttnn.to_torch(x).double() for x in ttnn.get_device_tensors(t)]
+        hd, qd, kvd, od = dev_rows(mx.h_rm), dev_rows(io["q"]), dev_rows(io["kvnew"]), dev_rows(io["out"])
+        o_model = {}
         y_q = torch.zeros(B, D, dtype=torch.float64)
         y_f = torch.zeros(B, D, dtype=torch.float64)
         for u in range(B):
@@ -147,8 +151,21 @@ def main():
                 s = torch.softmax(Q[:nh] @ K.T / 16.0, dim=-1)
                 o = (s @ V).reshape(-1)  # [nh * 256]
                 if model == "dev":
+                    o_model[u] = (Q, Kn, Vn, o)
                     o = round_srcb(bf(o).float()).double()
                 y[u] = o @ Wo_[:, :nh * 256].T
+        for u in range(B):
+            if not active[u]:
+                continue
+            Q, Kn, Vn, o = o_model[u]
+            for chip in range(TP):
+                qc, oc = Q[4 * chip:4 * chip + 4].reshape(-1), o[1024 * chip:1024 * chip + 1024]
+                print(f"DIAG u{u} chip{chip}: h rel {float((hd[chip][u] - h[u]).norm() / h[u].norm()):.2e} | "
+                      f"q pcc {pcc(qd[chip][u], qc):.6f} gain {gain(qd[chip][u][None], qc[None]):.5f} | "
+                      f"kv pcc {pcc(kvd[chip][u], torch.cat([Kn, Vn])):.6f} "
+                      f"gain {gain(kvd[chip][u][None], torch.cat([Kn, Vn])[None]):.5f} | "
+                      f"o pcc {pcc(od[chip][u], oc):.6f} gain {gain(od[chip][u][None], oc[None]):.5f} "
+                      f"rel {float((od[chip][u] - oc).norm() / oc.norm()):.2e}", flush=True)
         for chip in range(TP):
             zd = read_z(state, 0, chip).double()
             act = torch.tensor(active)
