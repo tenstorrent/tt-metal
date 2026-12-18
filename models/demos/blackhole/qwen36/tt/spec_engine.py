@@ -978,6 +978,10 @@ class MTPSpecEngine:
         logger.info("[spec_engine] shutdown: releasing traces")
         model.release_verify_trace()
         model._vfy_prepared_key = None
+        # release_verify_trace keeps the logprobs buffers for a re-capture; a shutdown ends them too.
+        if getattr(model, "_vfy_logprobs", None) is not None:
+            model._vfy_logprobs.release()
+            model._vfy_logprobs = None
         if self.prefill_recorded and getattr(model, "_chunked_trace_id", None) is not None:
             ttnn.release_trace(model.device, model._chunked_trace_id)
             model._chunked_trace_id = None

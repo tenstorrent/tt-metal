@@ -921,7 +921,12 @@ class Qwen36MTPContractForCausalLM(Qwen36ForCausalLM):
         accepted_counts = kwargs.pop("accepted_counts")
         spec_mode = kwargs.pop("spec_mode")
         asked = kwargs.pop("spec_num_logprobs", None)
-        logprob_rows = None if asked is None else torch.as_tensor(asked).reshape(-1) >= 0
+        if asked is not None and tuple(torch.as_tensor(asked).shape) != (int(tokens.shape[0]),):
+            raise ValueError(
+                f"spec_num_logprobs must be [{int(tokens.shape[0])}], one count per row, got "
+                f"{tuple(torch.as_tensor(asked).shape)}"
+            )
+        logprob_rows = None if asked is None else torch.as_tensor(asked) >= 0
         logprobs = logprob_rows is not None and bool(logprob_rows.any())
         check_spec_side_tensors(num_valid_drafts, accepted_counts, int(tokens.shape[0]), self._SPEC_K)
         predecessor = kwargs.pop("spec_predecessor", None)

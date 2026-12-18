@@ -309,8 +309,7 @@ class PluginRunner:
 
     def check_payload(self, ids, payload, logits, n):
         """The payload of a B = 1 verify's columns 0 .. n against the verify's own logits: ids their argmax, each
-        token's logprob log_softmax's (float64) within LOGPROB_TOL, its rank vLLM's count of logits at or above it (or
-        a lower bound when the token ties a candidate shard boundary), the top-20 ids a stable sort's and their logprobs
+        token's logprob log_softmax's (float64) within LOGPROB_TOL, its rank vLLM's count of logits at or above it, the top-20 ids a stable sort's and their logprobs
         within LOGPROB_TOL."""
         x = logits[: n + 1].float()
         lsm = torch.log_softmax(x.double(), dim=-1)

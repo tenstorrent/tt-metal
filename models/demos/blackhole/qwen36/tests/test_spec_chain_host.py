@@ -1405,7 +1405,7 @@ def test_a_token_masked_chained_verify_with_logprobs_replays_the_logprobs_trace_
     eng, log, state = chained
     B, T, K = eng.B, eng.T, eng.K
     eng.model._vfy_mask = object()
-    eng.model._vfy_logprobs = SimpleNamespace(outputs=["lp_vals", "lp_ids", "lp_sums"])
+    eng.model._vfy_logprobs = SimpleNamespace(outputs=["lp_vals", "lp_ids", "lp_sums", "lp_counts"])
     eng.model._vfy_logprobs_trace_id = "logprobs"
     posts, seen = [], []
     eng.model.verify_enqueue_post = lambda **kw: posts.append(kw)
@@ -1444,4 +1444,13 @@ def test_a_token_masked_chained_verify_with_logprobs_replays_the_logprobs_trace_
     eng.sample_deferred(payload, sampling=_greedy(B), mask=mask, num_valid_drafts=torch.tensor([K, K, 0, K]))
     assert posts[-1]["logprobs"] is True and posts[-1]["mask"] is not None
     assert log["traces"][-2:] == ["step", "drafter"]
-    assert seen[-1] == ["ids", "draws", "lp_vals", "lp_ids", "lp_sums", "pack", *[f"d{k}" for k in range(K)]]
+    assert seen[-1] == [
+        "ids",
+        "draws",
+        "lp_vals",
+        "lp_ids",
+        "lp_sums",
+        "lp_counts",
+        "pack",
+        *[f"d{k}" for k in range(K)],
+    ]
