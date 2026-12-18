@@ -85,8 +85,13 @@ void kernel_main() {
         [[maybe_unused]] const auto ranked = index_clock();
         // One dummy zero row makes the inactive case a finite softmax.
         const auto length = count ? count : 1;
+#if NEMO_KV_PIPELINE & 4
+        cb_wait_front(SCORES, 1);
+        [[maybe_unused]] auto qk = index_clock();
+#else
         cb_wait_front(SCORES, GROUPS);
         [[maybe_unused]] const auto qk = index_clock();
+#endif
 #if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
         uint32_t sent = qk, prob = qk, combined = qk;
 #endif
@@ -96,6 +101,15 @@ void kernel_main() {
             const auto stripe = id * GROUPS + lane;
             const auto start = 32 * stripe;
             const auto valid = length <= start ? 0 : (length >= start + 32 ? 32 : length - start);
+#if NEMO_KV_PIPELINE & 4
+            // Keep the source CB pinned through the final write barrier.
+            if (lane) {
+                cb_wait_front(SCORES, lane + 1);
+                if (lane + 1 == GROUPS) {
+                    qk = index_clock();
+                }
+            }
+#endif
             const auto s = get_read_ptr(SCORES) + 4096 * lane;
             // Scatter FP32 head rows. Each worker owns a contiguous interval on
             // the softmax core. Padding is overwritten before it enters the max.

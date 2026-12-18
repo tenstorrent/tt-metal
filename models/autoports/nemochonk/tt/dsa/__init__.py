@@ -55,6 +55,7 @@ def bind(
     key_burst=1,
     key_wave=1,
     log_key_vc=False,
+    kv_pipeline=0,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -160,7 +161,7 @@ def bind(
     assert index_mode in ("base", "packed", "window", "dual", "tp", "shared", "tp_shared", "owners")
     cbs = [
         cb(20, 8),
-        cb(21, 16),
+        cb(21, 32 if kv_pipeline & 1 else 16),
         cb(22, 8),
         cb(23, 16 * groups),
         cb(24, groups, fp),
@@ -186,6 +187,10 @@ def bind(
         cb(44, 1),
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
+    if kv_pipeline:
+        assert kv_pipeline in range(1, 8) and bins and heads and batch == 16 and groups == 4
+        assert kv.shape[-1] == 512 and block_size == 32
+        cache_options.append(("NEMO_KV_PIPELINE", str(kv_pipeline)))
     if key_wave != 1:
         assert key_wave in (2, 4) and batch == groups == 1 and block_size == 32
         assert padded_bitmap and not (tagged or stream or cache.TILED_INDEX or prefetch_keys)

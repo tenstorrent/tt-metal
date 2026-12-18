@@ -149,6 +149,7 @@ def run(mesh, args, order=None):
             burst,
             pv,
             wave,
+            pipeline,
         ) in product(
             args.modes,
             indices,
@@ -162,7 +163,11 @@ def run(mesh, args, order=None):
             args.key_bursts,
             args.projection_vc,
             args.key_waves,
+            args.kv_pipeline,
         ):
+            layer.stage.kv_pipeline = pipeline
+            if any(args.kv_pipeline):
+                print("KV pipeline", pipeline, flush=True)
             layer.stage.key_wave = wave
             if len(args.key_waves) > 1:
                 print("key wave", wave, flush=True)
@@ -360,6 +365,7 @@ def main():
     )
     parser.add_argument("--histogram", nargs="+", type=int, choices=range(4), default=[Attention.histogram])
     parser.add_argument("--probability", type=int, nargs="+", choices=range(4), default=[Attention.probability])
+    parser.add_argument("--kv-pipeline", type=int, nargs="+", choices=range(8), default=[0])
     parser.add_argument("--key-waves", type=int, nargs="+", choices=(1, 2, 4), default=[1])
     parser.add_argument("--key-bursts", type=int, nargs="+", choices=key_bursts.WIDTHS, default=[1])
     parser.add_argument("--ahead-pages", type=int, nargs="+", choices=range(17), default=[0])
@@ -375,6 +381,10 @@ def main():
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
+    if any(args.kv_pipeline) and (
+        args.kv_pipeline[0] or args.modes != ["heads_bins"] or args.batch != 16 or not args.check_cache
+    ):
+        parser.error("Use --kv-pipeline 0 N with --modes heads_bins --batch 16 --check-cache")
     if any(w != 1 for w in args.key_waves) and (
         args.batch != 1
         or args.key_waves[0] != 1

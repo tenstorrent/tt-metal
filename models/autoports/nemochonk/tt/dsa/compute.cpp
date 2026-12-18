@@ -198,15 +198,24 @@ void kernel_main() {
 #endif
         index_scores();
         tilize_row<Q_RM, Q, 8>();
+#if !(NEMO_KV_PIPELINE & 2)
         for (uint32_t lane = 0; lane < GROUPS; ++lane) {
 #ifdef BFP8_CACHE
             packed_kv::convert<47, KV_RM, 16>();
 #endif
             tilize_row<KV_RM, KV, 16>();
         }
+#endif
         cb_wait_front(Q, 8);
+#if !(NEMO_KV_PIPELINE & 2)
         cb_wait_front(KV, 16 * GROUPS);
+#endif
         for (uint32_t lane = 0; lane < GROUPS; ++lane) {
+#if NEMO_KV_PIPELINE & 2
+            // Keep every stripe live until PV. Only the gather input wraps.
+            tilize_row<KV_RM, KV, 16>();
+            cb_wait_front(KV, 16 * (lane + 1));
+#endif
             configure(KV, Q, SCORES);
             tile_regs_acquire();
             matmul_init(Q, KV, 1);

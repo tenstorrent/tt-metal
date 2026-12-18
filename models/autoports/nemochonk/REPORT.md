@@ -1,4 +1,4 @@
-Current item: Overlap shortcut projection with its next input tile | Started 2026-12-18T18:49:33Z | Next: Time the gate and latent projections separately and together | B1 32768 decode DRAM utilization: 67.781% forward, 67.595% sampled (GDP shadow V + native W1, off for KL)
+Current item: Bound non-compute time in 16-user sparse attention | Started 2026-12-18T18:51:56Z | Next: Test asynchronous movement or overlap of selected KV rows | B1 32768 decode DRAM utilization: 67.781% forward, 67.595% sampled (GDP shadow V + native W1, off for KL)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1816,4 +1816,12 @@ Estimate 0.13 h. In 1797619392 L5 gate routing completes by 1700 µs, last group
 
 18:51 UTC. Ring proof and implementation 0.03 h. check_projection_lead.py verified 513920 ordering pairs in 28 combinations, covering 512, 513, 2047, 2048, 2049, 4095 and 4096 rows, 16 independent tilers and all 40 input streams. Delaying the reader acknowledgements by an extra wrap in the negative control failed as intended. Only the data mover running the projection requests an early read. Gating uses the weight RISC, latent uses the output RISC.
 
-1797619741 L2 GDP 4096 shadow V. Bits 58/59 together 3944.536 µs vs baseline 4015.763 and individually 3975.518/3951.654, same states for each recorded piece. Estimate 2.85 ms gain across the 40 GDP layers before interaction with other stages.
+1797619741 L2 GDP 4096 shadow V. Bits 58/59 together 3944.536 µs vs baseline 4015.763 and individually 3975.518/3951.654, same states for each recorded piece. Estimate 2.28 ms gain across the 32 GDP layers before interaction with other stages.
+
+### B16 selected KV and score pipeline
+
+18:52 UTC. Estimate 0.17 h. In 1797584476 B16 heads_bins 32768, medians in µs were 62.63 inputs, 89.55 scan, 36.52 select, 21.96 QK and 28.04 AV. AV includes 9.24 waiting for all score rows. The 4 × 2048 × 1024 B selected K/V entries per chip take 16.384 µs at peak. Double buffering CB21 can hide conversion behind subsequent 32-entry gathers. Starting QK per stripe and scattering each score stripe independently can hide three of four dot products and three of four logit scatters. The median ceiling is 21.96 − 16.38 + ¾ × 9.24 = 12.51 µs/layer, ~100 µs per 16-user step. First compare equal-layout controls, exact caches and residuals, inactive rows included.
+
+1797619802 B16 single-plane input groups four-pass 22.969/24.126 ms sampled at C4096/32768. Versus 22.979/24.092 in 1797614676 this alone does not help. Two-pass comparison pending. 1797619924 --pilot-bins JIT aborted at sfpi_classes.h:118 on an SFPU spill. The board wrapper automatically reset four chips after the unclean exit. Diagnose in isolation.
+
+18:54 UTC. KV and logit pipeline implementation 0.024 h. One control bit adds 32 KiB per active worker, one issues QK after each K/V stripe while holding all four for PV, one sends each logit stripe as soon as QK produces it and retains all four sources through the write barrier. Last QK time includes any earlier send work. No comparison thresholds changed. 1797619924 failed because the four helper functions returned SFPU vectors across a non-inlined call. Force inline and retest. Isolated links at -Os, -O2, -O3 pass (estimate 0.08 h, actual 0.018 h).

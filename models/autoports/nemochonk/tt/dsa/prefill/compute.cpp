@@ -184,7 +184,7 @@ inline void blend() {
 // rejection bounds. Combine both faces before reducing each
 // eight-instance SFPU lane independently.
 template <uint32_t Distance>
-inline sfpi::vFloat compare_shift(sfpi::vFloat a) {
+ALWI sfpi::vFloat compare_shift(sfpi::vFloat a) {
     auto b = a;
 #pragma GCC unroll 4
     for (uint32_t j = 0; j < Distance; ++j) {
@@ -196,7 +196,7 @@ inline sfpi::vFloat compare_shift(sfpi::vFloat a) {
 // One register for each face is live across the rejection reduction.
 // Every store targets either its original slot or an already read head.
 template <uint32_t W, uint32_t Face>
-inline sfpi::vFloat mixed_register() {
+ALWI sfpi::vFloat mixed_register() {
     auto v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + Face]);
     v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face + 4]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + Face + 4]) + v;
     v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face + 16]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + Face + 16]) + v;
@@ -206,7 +206,7 @@ inline sfpi::vFloat mixed_register() {
 #ifdef PILOT_BINS
 // The pilot only needs an 11-bit histogram bin. Encode it in the low
 // halfword of a normal FP32 value, avoiding any pack-time rounding.
-inline sfpi::vFloat pilot_bin(sfpi::vFloat a) {
+ALWI sfpi::vFloat pilot_bin(sfpi::vFloat a) {
     using namespace sfpi;
     const auto bits = as<vUInt>(a);
     const auto top = (bits >> 18) & vUInt(8191);
@@ -236,7 +236,7 @@ inline void blend_and_bin() {
 
 #ifdef KEY_MASKS
 template <uint32_t Distance>
-inline sfpi::vFloat add_shift(sfpi::vFloat a) {
+ALWI sfpi::vFloat add_shift(sfpi::vFloat a) {
     auto b = a;
 #pragma GCC unroll 4
     for (uint32_t s = 0; s < Distance; ++s) {
