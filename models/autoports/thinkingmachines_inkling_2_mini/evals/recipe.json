@@ -1,0 +1,49 @@
+{
+  "model_revision": "5703cc202c340ac1bfcaa761345d5fd4cfc1d21c",
+  "harbor_version": "0.29.0",
+  "sampling": {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0, "reasoning_effort": "high"},
+  "benchmarks": {
+    "gpqa": {
+      "reference_percent": 86.6,
+      "reference_source": "https://thinkingmachines.ai/model-card/inkling-2-mini/",
+      "reference_setup": "GPQA Diamond",
+      "max_new_tokens": 65536,
+      "output_tokens_per_task": 15000,
+      "new_prefill_tokens_per_task": 250
+    },
+    "swe": {
+      "reference_percent": 79.2,
+      "reference_source": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/README.md",
+      "reference_setup": "SWE-bench Verified, full 500, bash only",
+      "dataset": "swe-bench/swe-bench-verified@2",
+      "agent": "mini-swe-agent",
+      "agent_version": "2.4.6",
+      "max_new_tokens": 8192,
+      "max_turns": 250,
+      "output_tokens_per_task": 13000,
+      "new_prefill_tokens_per_task": 30000
+    },
+    "terminal": {
+      "reference_percent": 71.6,
+      "reference_source": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/README.md",
+      "reference_setup": "Terminal-Bench 2.1, pi 0.83.0",
+      "dataset": "terminal-bench/terminal-bench-2-1@2",
+      "agent": "pi_adapter:InklingPi",
+      "agent_version": "0.83.0",
+      "max_new_tokens": 16384,
+      "output_tokens_per_task": 13000,
+      "new_prefill_tokens_per_task": 30000,
+      "subset": [
+        {"id": "cobol-modernization", "difficulty": "easy"},
+        {"id": "count-dataset-tokens", "difficulty": "medium"},
+        {"id": "kv-store-grpc", "difficulty": "medium"},
+        {"id": "largest-eigenval", "difficulty": "medium"},
+        {"id": "log-summary-date-ranges", "difficulty": "medium"},
+        {"id": "merge-diff-arc-agi-task", "difficulty": "medium"},
+        {"id": "cancel-async-tasks", "difficulty": "hard"},
+        {"id": "torch-tensor-parallelism", "difficulty": "hard"},
+        {"id": "write-compressor", "difficulty": "hard"}
+      ]
+    }
+  }
+}

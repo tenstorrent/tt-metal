@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: Apache-2.0
+
+import csv
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from reply_log import pin_request
+from report import generate, read_json, read_rows, score, write_json
+from run import HERE, gpqa_question
+
+
+class MockChat(BaseHTTPRequestHandler):
+    def log_message(self, _format, *args):
+        pass
+
+    def do_GET(self):
+        body = b'vllm:num_preemptions_total{engine="0"} 0\n'
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.calls.append(payload)
+        result_id = f"request-{len(self.server.calls)}"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.chunk({"id": result_id, "choices": [{"delta": {"reasoning": "Reasoning fragment."}}]})
+        time.sleep(0.025)
+        prompt = payload["messages"][-1]["content"]
+        letter = prompt.split("\n\n")[1].split()[-1] if "\n\n" in prompt else "A"
+        self.chunk(
+            {"id": result_id, "choices": [{"delta": {"content": f"Final answer: {letter}"}, "finish_reason": "stop"}]}
+        )
+        self.chunk(
+            {
+                "id": result_id,
+                "choices": [],
+                "usage": {"prompt_tokens": 23, "completion_tokens": 8, "prompt_tokens_details": {"cached_tokens": 2}},
+            }
+        )
+        self.wfile.write(b"data: [DONE]\n\n")
+
+    def chunk(self, body):
+        self.wfile.write(b"data: " + json.dumps(body).encode() + b"\n\n")
+        self.wfile.flush()
+
+
+def write_gpqa_fixture(path):
+    manifest = read_json(HERE / "tasks.json")["gpqa"]["gpqa10"]
+    known = {task["row"]: task["record_id"] for task in manifest}
+    rows = []
+    for i in range(198):
+        row = {
+            "Record ID": known.get(i, f"fake-{i}"),
+            "Question": "placeholder",
+            "Correct Answer": "one",
+            "Incorrect Answer 1": "two",
+            "Incorrect Answer 2": "three",
+            "Incorrect Answer 3": "four",
+            "Question Difficulty_EV_1": "Hard graduate level",
+            "Question Difficulty_EV_2": "Hard graduate level",
+        }
+        row["Question"] = f"An offline fixture {gpqa_question(row)['expected']}"
+        rows.append(row)
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+class OfflineTest(unittest.TestCase):
+    def test_gpqa_stream_end_to_end(self):
+        with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), MockChat) as server:
+            root = Path(temp)
+            csv_path = root / "fixture.csv"
+            write_gpqa_fixture(csv_path)
+            output = root / "gpqa10"
+            server.calls = []
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(HERE / "run.py"),
+                        "run",
+                        "gpqa10",
+                        "--dataset-path",
+                        str(csv_path),
+                        "--output",
+                        str(output),
+                        "--upstream",
+                        f"http://127.0.0.1:{server.server_port}/v1",
+                        "--parallel",
+                        "4",
+                        "--max-new-tokens",
+                        "24",
+                    ],
+                    check=True,
+                    timeout=20,
+                )
+            finally:
+                server.shutdown()
+                thread.join()
+            summary = read_json(output / "summary.json")
+            self.assertEqual(summary["raw"]["overall"]["correct"], 10)
+            self.assertEqual(summary["service"]["preemptions"], 0)
+            self.assertEqual(summary["service"]["cached_prompt_tokens"], 20)
+            self.assertEqual(summary["service"]["requests_with_usage"], 10)
+            self.assertFalse(summary["reply_scan"])
+            self.assertEqual(len(read_rows(output / "preflight-replies.jsonl")), 1)
+            replies = read_rows(output / "replies.jsonl")
+            self.assertTrue(all(reply["elapsed_s"] - reply["first_token_s"] >= 0.02 for reply in replies))
+            self.assertEqual(Counter(call["max_tokens"] for call in server.calls), {16: 1, 24: 10})
+            self.assertTrue(all(call["top_k"] == 0 and call["reasoning_effort"] == "high" for call in server.calls))
+
+    def test_agent_audit_tracks_missing_trials_and_requires_verdicts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            task_id = "example__repo-1"
+            trial = root / "harbor" / "job" / task_id
+            (trial / "agent").mkdir(parents=True)
+            write_json(
+                root / "plan.json",
+                {
+                    "family": "swe",
+                    "tasks": [
+                        {"id": task_id, "difficulty": "easy"},
+                        {"id": "missing", "difficulty": "hard"},
+                    ],
+                    "estimate": {"model_hours": 1},
+                    "recipe": {
+                        "reference_percent": 79.2,
+                        "reference_source": "test",
+                        "reference_setup": "test",
+                    },
+                },
+            )
+            write_json(
+                trial / "result.json",
+                {
+                    "task_name": task_id,
+                    "trial_name": task_id,
+                    "verifier_result": {"rewards": {"reward": 1}},
+                },
+            )
+            write_json(
+                trial / "agent" / "trajectory.json",
+                {
+                    "steps": [
+                        {"source": "agent", "step_id": 2, "tool_calls": [{"arguments": {"command": "git fetch"}}]}
+                    ],
+                },
+            )
+            report = generate(root)
+            self.assertEqual(report["raw"]["overall"]["percent"], 50.0)
+            self.assertEqual(report["missing_results"], ["missing"])
+            self.assertEqual(report["fetch_audit_pending"], [task_id])
+            self.assertEqual(report["results"][task_id]["fetch_audit_candidates"][0]["step"], 2)
+            self.assertIsNone(report["audited"])
+            audit = root / "audit.json"
+            write_json(audit, {task_id: {"verdict": "fetched_fix", "evidence": "Example fixture"}})
+            self.assertEqual(generate(root, audit)["audited"]["overall"]["correct"], 0)
+
+    def test_pins_openai_caps_and_sampling(self):
+        request = {"max_completion_tokens": 240, "stream": True, "temperature": 0}
+        pin_request(request, "served", {"temperature": 1}, 128)
+        self.assertEqual(
+            request,
+            {
+                "model": "served",
+                "max_tokens": 128,
+                "stream": True,
+                "temperature": 1,
+                "stream_options": {"include_usage": True},
+            },
+        )
+        self.assertAlmostEqual(score(5, 10)["wilson_95_percent"][0], 23.6593, places=3)
+
+
+if __name__ == "__main__":
+    unittest.main()
