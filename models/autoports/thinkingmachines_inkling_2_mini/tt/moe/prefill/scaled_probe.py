@@ -41,8 +41,10 @@ def decode(mesh, weights, hi, lo, mode):
     return torch.cat(all_partials, 1), torch.cat(all_records, 1)
 
 
-def check(mesh, root, visit, sizes, modes, share):
+def check(mesh, root, visit, sizes, modes, share, long):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
+    if long:
+        golden = Path(os.environ["INKLING_LOCAL"]) / "moe_2048"
     g = torch.load(golden / f"layer_{visit:02d}.pt", weights_only=True)
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
     packed, factors = scaled_pack(ckpt, VISITS[visit])
@@ -88,7 +90,7 @@ def check(mesh, root, visit, sizes, modes, share):
                 inputs, weights, out, rows, records=records, exact=True, low_x=residual, low_a="A" in mode, share=share
             )
             tensors = [inputs, *weights, *extra, records, out]
-            us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=4)
+            us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
             partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
             routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
             actual = (
@@ -119,7 +121,10 @@ def main():
     ap.add_argument("--rows", nargs="+", type=int, default=[17, 128, 512, 579, 2048])
     ap.add_argument("--modes", nargs="+", choices=["S", "X", "A", "XA"], default=["S"])
     ap.add_argument("--share", action="store_true")
+    ap.add_argument("--long", action="store_true")
     args = ap.parse_args()
+    if args.long and any(visit not in (0, 5) for visit in args.visits):
+        ap.error("Long MoE goldens cover visits 0 and 5")
     torch.set_num_threads(4)
     root = Path(os.environ["TT_METAL_HOME"])
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
@@ -129,7 +134,7 @@ def main():
     try:
         validate_grid(mesh, root)
         for visit in args.visits:
-            check(mesh, root, visit, args.rows, args.modes, args.share)
+            check(mesh, root, visit, args.rows, args.modes, args.share, args.long)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
