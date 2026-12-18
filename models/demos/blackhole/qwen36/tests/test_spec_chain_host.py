@@ -706,6 +706,32 @@ def test_a_chained_plan_stages_the_seeds_of_every_position_a_count_gives(expect_
         chained_sampling_plan(SimpleNamespace(temperature=[1.0], top_k=[64], top_p=[1.0], seed=[None]), [10], T)
 
 
+def test_a_masked_chained_plan_draws_every_live_row_and_keeps_the_sampled_rows_seeds():
+    """Under a token mask (supports_spec_device_mask) a greedy user draws with top-k 1 and seed candidates 1 at every
+    count; a sampled user keeps the candidates it has without a mask, fresh for an unseeded one and hashed per position
+    for a seeded one; a user the verify does not run draws nothing."""
+    T = 4
+    sp = SimpleNamespace(
+        temperature=[0.0, 0.8, 0.7, 1.0],
+        top_k=[1, 20, 5, 3],
+        top_p=[1.0, 1.0, 1.0, 1.0],
+        seed=[None, None, 77, None],
+    )
+    p0_prev = [100, 200, 300, -1]
+    B = len(p0_prev)
+    fresh = iter(range(1, 1000))
+    plan, cand = chained_sampling_plan(sp, p0_prev, T, fresh_seed=lambda: next(fresh), masked=[True] * B)
+    assert [plan.sampled[u * T] for u in range(B)] == [True, True, True, False]
+    assert plan.k[:T] == [1] * T and plan.temp[:T] == [1.0] * T
+    fresh = iter(range(1, 1000))
+    _, unmasked = chained_sampling_plan(sp, p0_prev, T, fresh_seed=lambda: next(fresh))
+    for c in range(1, T + 1):
+        assert cand[(c - 1) * B].tolist() == [1.0] * T, "a greedy user under a mask reads no random state"
+        assert torch.equal(cand[(c - 1) * B + 1 : (c - 1) * B + 3], unmasked[(c - 1) * B + 1 : (c - 1) * B + 3])
+        assert not bool(cand[(c - 1) * B + 3].any())
+    assert not torch.equal(cand[2], cand[B + 2]), "a seeded user's seeds follow the count"
+
+
 def _sampled_predecessor(eng, state):
     """A device-sampled one-enqueue predecessor whose drawn rows accept over their draws, not their argmax ids."""
     B, T = eng.B, eng.T
@@ -1296,3 +1322,77 @@ def test_a_propose_behind_a_prefill_that_needs_the_host_drafter_raises(chained, 
     )
     with expect_error(ValueError, "a prefill ran behind a verify read on the host"):
         _propose(eng, starts0, committed, counts)
+
+
+def _greedy(B):
+    return SimpleNamespace(temperature=[0.0] * B, top_k=[1] * B, top_p=[1.0] * B, seed=[None] * B)
+
+
+def test_a_token_masked_chained_verify_draws_every_live_row_under_the_mask_it_gets_later(chained, expect_error):
+    """vllm-tt-plugin supports_spec_device_mask with supports_chained_spec_verify: a chained verify submitted with
+    deferred sampling enqueues the chain program and the verify only. Every live row draws (a greedy one with top-k
+    1, which reads no random state), so any row may take a token mask at sample_deferred, after the predecessor's
+    propose filled the block; sample_deferred then enqueues the mask, the sampler, the step and the drafter over the
+    plan its submission staged, and refuses a valid-draft count the chain program did not count."""
+    eng, log, state = chained
+    B, T, K = eng.B, eng.T, eng.K
+    eng.model._vfy_mask = object()
+    posts = []
+    eng.model.verify_enqueue_post = lambda **kw: posts.append(kw)
+    ids0 = torch.tensor([[7, 8, 9, 10], [11, 12, 13, 14], [0, 0, 0, 0], [21, 22, 23, 24]])
+    tokens0 = torch.tensor([[1, 7, 8, 5], [2, 11, 12, 13], [0, 0, 0, 0], [3, 21, 9, 9]])
+    starts0, nv0 = [100, 200, -1, 300], [3, 3, 0, 2]
+    state["ids"] = [ids0, torch.zeros(B, T, dtype=torch.int64)]
+    res0 = _host_verify(eng, tokens0, starts0, nv0)
+    upper = [s + T if s >= 0 else -1 for s in starts0]
+    start_pos = torch.tensor([[s + j if s >= 0 else -1 for j in range(T)] for s in upper])
+    payload = eng.decode_forward(
+        torch.where(torch.tensor([s >= 0 for s in upper]).reshape(B, 1), -1, 0).expand(B, T),
+        start_pos,
+        num_valid_drafts=torch.full((B,), K, dtype=torch.int32),
+        accepted_counts=torch.ones(B, dtype=torch.int32),
+        page_table=torch.arange(1, B * eng.nb + 1, dtype=torch.int32).reshape(B, eng.nb),
+        spec_mode="argmax_ids",
+        mamba_state=_mamba(eng),
+        sampling=_greedy(B),
+        defer=True,
+        predecessor=res0.argmax_ids,
+        defer_sampling=True,
+    )
+    assert isinstance(payload, spec_engine.DeferredVerify) and payload.chained
+    assert log["traces"] == ["step", "drafter", "chain"], "the chained verify's step and drafter wait for its mask"
+    assert log["enqueue"][-1].kw["post"] is False and "sample_plan" not in log["enqueue"][-1].kw
+    assert log["overlay"][-1][CH_DRAWN, :B].tolist() == [1, 1, 0, 1], "every live row draws"
+    seed_cand = log["seed_cand"][-1]
+    assert set(seed_cand.reshape(T, B, T)[:, [0, 1, 3]].reshape(-1).tolist()) == {1.0}
+    plan = payload.step.sample_plan
+    assert plan.k[: 2 * T] == [1] * (2 * T) and plan.seeds is None
+    with expect_error(RuntimeError, "deferred sampling is still to come"):
+        _host_verify(eng, tokens0, starts0, nv0)
+    committed0, counts0 = _walk(res0, tokens0, nv0)
+    _propose(eng, starts0, committed0, counts0)
+    assert res0.argmax_ids.successor is payload.step
+    traces = list(log["traces"])
+    with expect_error(RuntimeError, "deferred sampling is still to come"):
+        eng.decode_forward(
+            torch.zeros(B, T, dtype=torch.int32),
+            torch.where(start_pos >= 0, start_pos + T, -1),
+            num_valid_drafts=torch.full((B,), K, dtype=torch.int32),
+            accepted_counts=torch.ones(B, dtype=torch.int32),
+            page_table=torch.arange(1, B * eng.nb + 1, dtype=torch.int32).reshape(B, eng.nb),
+            spec_mode="argmax_ids",
+            mamba_state=_mamba(eng),
+            sampling=_greedy(B),
+            defer=True,
+            predecessor=payload.step,
+        )
+    assert eng._deferred is payload and payload.step.successor is None and log["traces"] == traces
+    with expect_error(ValueError, "chain program counted"):
+        eng.sample_deferred(payload, sampling=_greedy(B), num_valid_drafts=torch.tensor([K, 1, 0, K]))
+    assert eng._deferred is payload and not posts
+    mask = torch.full((B, T, VOCAB // 32), -1, dtype=torch.int32)
+    mask[3, 1, 0] = 0b1010
+    step = eng.sample_deferred(payload, sampling=_greedy(B), mask=mask, num_valid_drafts=torch.tensor([K, K, 0, K]))
+    assert step is payload.step and eng._deferred is None and eng.masked_steps == 1
+    assert posts[-1]["sample_plan"] is plan and posts[-1]["mask"][3 * T + 1, 0] == 0b1010
+    assert log["traces"][-2:] == ["step", "drafter"]
