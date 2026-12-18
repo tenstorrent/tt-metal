@@ -104,6 +104,15 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
     // All workers have retired earlier uses of the shared routing scratch.
     barrier(72, 1);
     mark(1);
+#ifdef INK_MOE_EARLY
+    // This scratch is available after all writers retire normalization.
+    // Start clearing the unused faces while the router projection runs.
+    if (rows <= 16) {
+        gathered.reserve_back(72);
+        noc.async_write_zeros(gathered, 72 * 2048);
+        noc.write_zeros_l1_barrier();
+    }
+#endif
     if (worker == 0) {
         noc.async_write_zeros(scratch, 128 * 32 * 4, {.offset_bytes = 5120});
         noc.write_zeros_l1_barrier();
@@ -205,6 +214,11 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
     mark(5);
     const uint32_t waves = schedule[0];
     for (uint32_t wave = 0; wave < waves; ++wave) {
+#ifdef INK_MOE_EARLY
+        if (wave > 0 || rows > 16) {
+            gathered.reserve_back(72);
+        }
+#else
         gathered.reserve_back(72);
         if (wave == 0 && rows <= 16) {
             // The buffer always cycles by its entire capacity. Zero the
@@ -212,10 +226,21 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             noc.async_write_zeros(gathered, 72 * 2048);
             noc.write_zeros_l1_barrier();
         }
+#endif
 #ifdef INK_MOE_TRIM
         const uint32_t live = wave + 1 == waves ? schedule[129] : 8;
         const bool active = worker < 9 * live;
         if (active) {
+#endif
+#ifdef INK_MOE_EARLY
+#ifdef INK_MOE_WRITER_ROWS
+            if (worker < 9 * INK_MOE_WRITER_ROWS) {
+                const uint32_t expert = schedule[1 + wave * 8 + worker / 9];
+                mark(64 + 3 * wave);
+                ink::stream<51, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
+                mark(65 + 3 * wave);
+            }
+#endif
 #endif
             scales.reserve_back(1);
             const auto tile = reinterpret_cast<Words>(scales.get_write_ptr());
@@ -230,6 +255,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 }
             }
             scales.push_back(1);
+#ifndef INK_MOE_EARLY
 #ifdef INK_MOE_WRITER_ROWS
             if (worker < 9 * INK_MOE_WRITER_ROWS) {
                 const uint32_t expert = schedule[1 + wave * 8 + worker / 9];
@@ -237,6 +263,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 ink::stream<51, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
                 mark(65 + 3 * wave);
             }
+#endif
 #endif
             // Ping-pong the source so a fast producer can advance one wave
             // while its peers are reading the previous one. The next barrier

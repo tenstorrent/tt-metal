@@ -48,7 +48,7 @@ def validate_grid(mesh, root):
         assert tuple(observed[:2]) == (left + i % 9, origin[1] + i // 9)
 
 
-def program(tensors, rows, writer_rows=0, *, precision=None):
+def program(tensors, rows, writer_rows=0, early=False, *, precision=None):
     import ttnn
 
     from ..fabric import fp32_compute_config
@@ -71,6 +71,8 @@ def program(tensors, rows, writer_rows=0, *, precision=None):
     if precision is not None:
         flags.append(("INK_MOE_OUTER", "1"))
         flags.extend(("INK_MOE_LOW_" + term, "1") for term in precision)
+    if early and writer_rows:
+        flags.append(("INK_MOE_EARLY", "1"))
     extra = [addresses[2]] if writer_rows else []
     scratch = [buffer(cores, 51, ttnn.bfloat16, 16)] if writer_rows else []
     return ttnn.ProgramDescriptor(
@@ -161,7 +163,7 @@ def report_times(t, waves):
     print()
 
 
-def check(mesh, visit, batches, root, variants=(0,)):
+def check(mesh, visit, batches, root, variants=(0,), early=False):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/micro_fp32"
     g = torch.load(golden / f"layer_{visit:02d}.pt", weights_only=True)
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
@@ -196,7 +198,7 @@ def check(mesh, visit, batches, root, variants=(0,)):
     previous = None
     for rows, writer_rows in itertools.product(batches, variants):
         print("writer rows", writer_rows)
-        desc = program(tensors, rows, writer_rows)
+        desc = program(tensors, rows, writer_rows, early)
         union = ids[:rows].unique().numel()
         floor = (2304 * 128 + 3 * 2304 * 288 * union) * 2 / 512000
         print(f"launch rows {rows} union {union} useful DRAM floor {floor:.2f} us", flush=True)
@@ -230,6 +232,7 @@ def main():
     ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
     ap.add_argument("--rows", nargs="+", type=int, default=[1, 16, 32])
     ap.add_argument("--writer-rows", type=int, choices=range(9), nargs="+", default=[0])
+    ap.add_argument("--early", action="store_true")
     args = ap.parse_args()
     torch.set_num_threads(4)
     root = Path(os.environ.get("TT_METAL_HOME", Path.cwd()))
@@ -246,7 +249,7 @@ def main():
     try:
         validate_grid(mesh, root)
         for visit in args.visits:
-            check(mesh, visit, args.rows, root, args.writer_rows)
+            check(mesh, visit, args.rows, root, args.writer_rows, args.early)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
