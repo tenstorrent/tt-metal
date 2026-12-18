@@ -273,6 +273,7 @@ def main():
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--fast2", action="store_true")
     ap.add_argument("--fast3", action="store_true")
+    ap.add_argument("--fast4", action="store_true")
     ap.add_argument("--precise-situ", action="store_true")
     ap.add_argument("--precise-norm", action="store_true")
     ap.add_argument("--resident", action="store_true")
@@ -302,7 +303,7 @@ def main():
                 args.sweep,
                 args.exchanges,
                 args.parallel,
-                3 if args.fast3 else 2 if args.fast2 else args.fast,
+                4 if args.fast4 else 3 if args.fast3 else 2 if args.fast2 else args.fast,
                 args.precise_situ,
                 args.precise_norm,
                 args.resident,

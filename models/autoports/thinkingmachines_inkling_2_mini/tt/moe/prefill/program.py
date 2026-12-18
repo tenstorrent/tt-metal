@@ -216,10 +216,17 @@ def launch(
 
     Mode 2 adds column relays and parallel assignments. Mode 3 also
     distributes low-term routing and uses both NoCs through 1024 rows.
+    Mode 4 keeps W13 and W2 resident for exact XA beyond 1024 rows
+    and follows mode 3 on other shapes.
     Set precise_situ and precise_norm to match decoder flags INK_MOE_SITU and INK_MOE_NORM.
     """
     options = {}
-    if fast and len(weights) == 5:
+    if fast == 4:
+        if rows > 1024 and len(weights) == 5 and low_x is not None and low_a:
+            options = dict(resident=True)
+        else:
+            fast = 3
+    if fast and fast != 4 and len(weights) == 5:
         if low_x is not None:
             options = dict(share=True, reuse="both")
         elif not low_a:
