@@ -384,3 +384,14 @@
   decode B=1 11.66 ms traced / 11.95 ms served loop, B=32 40.83 / 37.45 ms; tracker clean; tokenization parity 0
   mismatches. **128/128: TTFT 0.172 s, 11.77 ms/token = 85.0 tok/s/user** (decode half at COMPLETE ≥ 84.8; TTFT
   FUNCTIONAL, COMPLETE needs ≤ 125 ms). Cold TTFT 2048 → 0.863 s, 8192 → 3.26 s. deepswe-short queued on this root.
+- 20:45 prefill round (prefill agent, ~8.6 h): 1.5–1.7× at every length, all gates pass.
+
+  | length | FPU floor | before s (FPU util) | now s (FPU util) |
+  |---|---|---|---|
+  | 128 | 35.8 ms | 0.268 (0.13) | 0.175 (0.20); traced device ≈ 0.150 |
+  | 4096 | 71.6 ms | 2.46 (0.03) | 1.50 (0.048) |
+  | 32768 | 588 ms | 17.0 (0.035) | 14.55 (0.040) |
+
+  Per-part gap at 4096 (measured / floor, ms): hc_mix 573 / 14, gdn_proj 312 / 21, moe_routed 249 / 33, all-reduce
+  71, qsa_indexer 65 / 0.2, qsa_proj 51 / 6, moe_router 43 / 4, qsa_attention 42 / 3. At 128 the cost is op count
+  (~22 µs/op). Next: hc_mix as one fused program (largest gap at every length, ~3 h), GDN prologue as one program.
