@@ -8171,6 +8171,20 @@ ibw x mc, vc 0 / 1 on four cells; 750 configs a platform):
   smallest busiest-bank tiles per block, then more readers. Offline it moves g4q to 2:5:2, g4_gu_dec to 1:2:4 (measured
   96.8 vs 102.4 Galaxy), kol to 1:3:5 (40.0 vs 43.1), and q36_dn_b1, g4q_idx_dn, glm_dn (unmeasured): round 5 ABBAs all
   18 cells against tt and spm3's picks. Regular picks unchanged (830 / 830).
+- **The DRAM-plateau tie rule is a decision rule standing in for unpriced physics** (as the 1D il tie rule, DESIGN
+  2.33), not a price. What it stands in for: the door-side cost of a reader's per-K-block burst to one DRAM bank (the
+  measured gap between configs the price ties on the DRAM bound, up to 18 %). Evidence: Galaxy 291826 / QB2 291827
+  sweeps above (equal loop work, the busiest bank's 1 vs 2 tiles per block: 86.7 vs 102.1 us Galaxy); the rule's picks
+  measured in round 5 (below). Open item it replaces: agent GDDR's per-(source, door) service law (probes 291501, 291878;
+  scratchpad gddr HANDOFF), priced in plan_sparse's per-block reader term (the SP_DOOR hook's slot: sp_door_pattern
+  already supplies the busiest-bank tiles per block, the reads in flight per door and the readers per door). When that
+  law prices the gap, the rule goes.
+- **Round 5 (Galaxy exabox 292386 bh-glx-110-a09u08, tree 23789f4f11a = both rules; ABBA in fresh processes, tt best of a /
+  b; spm3's picks forced in the same job):** g4q_idx_gu 93.43 us = 0.913 of tt (spm3's pick 102.07 = 0.997), g4_gu_dec
+  0.824 (0.872), kol_idx_gu 0.854 (0.921), q36_dn_b1 0.664 (0.773), glm_gu 522.6 us = 0.723 (564.5 = 0.780; the
+  coordinator-accepted regression is gone), glm_dn 0.669 (0.694), g4q_idx_dn 0.838 (0.831: +0.9 %, the one move that did
+  not gain); the other 11 cells unchanged (0.999-1.001). Every cell <= tt (0.355-0.913). SP_FASTRD: no gain (within
+  +-1 % on decode, +3 % on the prefill chunks): it stays a hook.
 - SP_DOOR (GDDR's hol_waits composition, hook): g4q 0.951 of tt on Galaxy, kol 0.784, but g4_gu_dec 1.032, g4_dn_dec 1.037,
   gpt_down 1.011 (it moves them to ibw 11): over-favours deep ibw; not shippable; planning 0.07-0.66 s.
 - Gates: QB2 sparse tests 85 / 87 (the 2 failures: the F19 test built ttnn.Tile([th, 64]), which ttnn refuses; fixed),
