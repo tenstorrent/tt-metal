@@ -751,6 +751,7 @@ void kernel_main() {
             }
             cbarrier();
             cb_push_back(cb_M, 2);
+            tr.mark(0x44);
         }
         cb_push_back(cb_stackrm, my_ndt * (SROWS / 32) * 2);
         {  // W (fp32) -> the weighted selection tiles (bf16, rounded to nearest)
@@ -772,6 +773,7 @@ void kernel_main() {
             cbarrier();
             cb_push_back(cb_wsc, RT);
             cb_pop_front(cb_mx, 1);
+            tr.mark(0x45);
         }
         cb_wait_front(cb_cout, my_ndt);
         const uint32_t cb0 = get_read_ptr(cb_cout);
@@ -1273,6 +1275,7 @@ void kernel_main() {
             tile_regs_release();
             cb_push_back(cb_mx, 1);
             cb_pop_front(cb_M, 2);
+            tr.mark(0x40);
         }
         reconfig_data_format_srca(cb_stackrm);
         pack_reconfig_data_format(cb_stack);
@@ -1285,8 +1288,10 @@ void kernel_main() {
             cb_pop_front(cb_stackrm, 2);
         }
         tilize_uninit(cb_stackrm, cb_stack);
+        tr.mark(0x41);
         cb_wait_front(cb_stack, my_ndt * RT * 2);
         cb_wait_front(cb_wsc, RT);
+        tr.mark(0x42);
         cb_reserve_back(cb_cout, my_ndt);
         for (uint32_t kk = 0; kk < my_ndt; ++kk) {
             // dst0 = sum_rt Sel x O_rt ; dst1 = sum_rt Sel x l_rt
