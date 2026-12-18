@@ -128,9 +128,10 @@ class DecodeStep:
         self.mqa_choice = f"{self.mqa} ({why})"
         print(f"[decode] decode MQA: {self.mqa_choice}", flush=True)
         self.prefetch = int(os.environ.get("NEMO_DECODE_PREFETCH", "0")) if prefetch is None else prefetch
-        # MoE -> GDP prefetch (opt-in until checked): NEMO_DECODE_PF_MOE="pre:ring[:delay_cycles]" GDP blocks (12
-        # tiles, 13 KB): every GDP mixer streams from one resident ring of `ring` blocks; each MoE FFN program loads
-        # the next GDP's first `pre` blocks per core into it on the GDP streamer cores it leaves free
+        # MoE -> GDP prefetch (opt-in, shelved: job pf_moe placed 0 programs, the MoE expert workers and streamers
+        # occupy every GDP streamer core): NEMO_DECODE_PF_MOE="pre:ring[:delay_cycles]" GDP blocks (12 tiles, 13 KB):
+        # every GDP mixer streams from one resident ring of `ring` blocks; each MoE FFN program loads the next GDP's
+        # first `pre` blocks per core into it on the GDP streamer cores it leaves free
         pf = os.environ.get("NEMO_DECODE_PF_MOE", "")
         self.pf_moe = tuple(int(v) for v in pf.split(":")) if pf else None
         assert not (self.pf_moe and self.prefetch), "NEMO_DECODE_PF_MOE and NEMO_DECODE_PREFETCH are exclusive"
