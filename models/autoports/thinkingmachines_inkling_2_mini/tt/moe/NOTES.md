@@ -90,6 +90,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 23:00 | Reuse uploaded weights across the precision sweep | 0.05 | 0.01 | Python compile passed. Added per-visit signed gain and orthogonal residual measurements. |
 | 23:01 | Joint eight-plane decoder and team prefill | 0.04 | 0.019 | f7b2cd6828 passed 60 bitwise comparisons. 2048 tokens fell from 56.47 to 25.54 ms on average. |
 | 23:03 | Screen wider RVV masks offline | 0.06 | 0.04 | e32m4 spilled a live vector. e16m4 in two groups of four avoided spills, but required a second pass over the input. No device or source changes. |
+| 23:07 | First dot measurement | 0.02 | 0.002 | b7f509c53d stopped before launch. Switched the probe to the required eight replays per trace. |
 
 ### Device results on 8f3296e606b
 

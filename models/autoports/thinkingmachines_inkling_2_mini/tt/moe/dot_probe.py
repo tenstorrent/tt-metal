@@ -109,7 +109,7 @@ def check(mesh, x, w, groups):
     tensors = [upload(mesh, packed, shard=True), upload(mesh, tiles, shard=True), out]
     for count in groups:
         desc = projection(tensors, count)
-        us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=4)
+        us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
         values = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
         result = values.transpose(1, 2).reshape(4, 32, 2304)
         a, b = result[:, :n], result[:, 16 : 16 + n]
