@@ -9,8 +9,11 @@ is the one that counts). "end" = HC hn written.
 |---|---|---|---|
 | EMB0 B1 | 150.4 us | 128.7 us | 0.9999996 |
 | EMB0 B32 | 729.7 us | 561.2 us | 0.999998 |
+| EMB1 B1 | 194.3 us | 170.5 us | 0.9999956 |
+| EMB1 B32 | 761.3 us | 597.4 us | 0.9999915 |
 
-(EMB1 numbers: see the commit log / handback; same changes apply.)
+Whole model (B=1 CTX=4096 PROG=1 time_decoder, logs/time_dec_gdn7.log): GDN halves 142-143 us in the model (were
+166), L0 185 us; step 11.80 ms, DRAM util 0.347 (was 12.74 ms, 0.32; QSA also moved 278 -> 260 us meanwhile).
 
 ## B=1: projection weight stream
 
