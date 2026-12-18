@@ -232,6 +232,7 @@ def main():
         "--projection-ahead", type=int, nargs="+", choices=(0, 1, 2, 4, 6, 8), default=[int(Prompt.projection_ahead)]
     )
     p.add_argument("--route-rows", type=int, nargs="+", choices=(224, 168, 112), default=[Prompt.route_rows])
+    p.add_argument("--async-notify", type=int, nargs="+", choices=(0, 1, 2, 3, 7), default=[Pipeline.async_notify])
     p.add_argument("--w1-lag", type=int, nargs="+", choices=range(4), default=[Pipeline.w1_lag])
     p.add_argument("--compare-prompt", action="store_true")
     p.add_argument("--small-groups", type=int, nargs="+", choices=(0, 16, 32), default=[Pipeline.small_groups])
@@ -296,6 +297,7 @@ def main():
                     (burst, pair, balance, small, stage, networks, activation),
                     ahead,
                     lag,
+                    notify,
                     route_rows,
                     packet_tiles,
                     mode,
@@ -312,6 +314,7 @@ def main():
                     modes,
                     a.projection_ahead,
                     a.w1_lag,
+                    a.async_notify,
                     a.route_rows,
                     a.packet_tiles,
                     a.read_mode,
@@ -345,6 +348,8 @@ def main():
                     Prompt.projection_ahead = ahead
                     Prompt.route_rows = route_rows
                     print("route rows", route_rows, flush=True)
+                    Pipeline.async_notify = notify
+                    print("async notify", notify, flush=True)
                     Pipeline.w1_lag = lag
                     print("W1 lag", lag, flush=True)
                     print("projection ahead", ahead, flush=True)
