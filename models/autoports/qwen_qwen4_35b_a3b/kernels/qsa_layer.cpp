@@ -487,7 +487,7 @@ enum : uint32_t { F_T = 0, F_ALL = 1, F_ROUNDS = 2, F_NL = 3 };
 #ifndef QSA_STREAM
 #define QSA_STREAM 0
 #endif
-constexpr uint32_t SCAP = 1024;
+constexpr uint32_t SCAP = 8192;  // window entries: keys (fp32 bits) + uint16 indices (nown * 16 <= 65536)
 static_assert(
     !QSA_STREAM || (QSA_TIECAP && QSA_LDM),
     "QSA_STREAM keeps exactly TOPK per core (tie cap) and compacts in local memory");
@@ -1219,19 +1219,62 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // QSA_STREAM candidate buffer: keys at ck, indices (k * 16 + i) at ci, nk entries; after the first
         // compaction only keys > tau enter
         uint32_t* const ck = reinterpret_cast<uint32_t*>(keys);
-        uint32_t* const ci = reinterpret_cast<uint32_t*>(keys + SCAP * 4);
+        uint16_t* const ci = reinterpret_cast<uint16_t*>(keys + SCAP * 4);
         uint32_t nk = 0, tau = 0, ncomp = 0;
         bool strict = false;
-        // in-order compaction of the buffer to its top TOPK (needs nk > TOPK); q: quickselect array (local memory)
-        auto compact = [&](uint32_t* qa) {
-            for (uint32_t e = 0; e < nk; e++) {
-                qa[e] = ck[e];
+        // window select: the TOPK-th largest of ck[0..nk) (nk > TOPK) as the local select did it: a threshold T0
+        // from a strided sample (about 1.5 TOPK keys expected >= T0, local memory), one pass collecting the keys
+        // >= T0 (cand; their window positions in the hist area while <= 2048), quickselect among them (exact: with
+        // at least TOPK keys >= T0 the top TOPK are among them; else all keys). gt: keys > T; wn: positions valid.
+        uint32_t* const wcd = reinterpret_cast<uint32_t*>(DMA("cand"));
+        uint32_t* const wix = reinterpret_cast<uint32_t*>(DMA("hist"));
+        uint32_t wn = 0;
+        auto wsel = [&](uint32_t& gt) -> uint32_t {
+            uint32_t* const lq = lbuf_ptr();
+            uint32_t T0 = 0;
+            if (nk > 2048) {
+                const uint32_t st = (nk + 1023) / 1024;
+                uint32_t ns = 0;
+                for (uint32_t e = 0; e < nk; e += st) {
+                    lq[ns++] = ck[e];
+                }
+                const uint32_t rk = (TOPK * 3 / 2) / st + 1;
+                T0 = ns > rk ? qsa_kth_largest(lq, ns, rk) : 0;
             }
-            tau = qsa_kth_largest(qa, nk, TOPK);
+            uint32_t n = 0;
+            for (uint32_t e = 0; e < nk; e++) {
+                const uint32_t v = ck[e];
+                if (v >= T0) {
+                    wix[n & 2047] = e;
+                    wcd[n++] = v;
+                }
+            }
+            wn = n <= 2048 ? n : 0;
+            if (n < TOPK) {  // sample overshot: all keys
+                n = 0;
+                wn = 0;
+                for (uint32_t e = 0; e < nk; e++) {
+                    wcd[n++] = ck[e];
+                }
+            }
+            uint32_t* qa = wcd;
+            if (n <= 1024) {
+                for (uint32_t e = 0; e < n; e++) {
+                    lq[e] = wcd[e];
+                }
+                qa = lq;
+            }
+            const uint32_t T = qsa_kth_largest(qa, n, TOPK);
+            gt = 0;
+            for (uint32_t e = 0; e < n; e++) {
+                gt += qa[e] > T ? 1 : 0;
+            }
+            return T;
+        };
+        // in-order compaction of the full window to its top TOPK (keys > T, then the earliest keys == T)
+        auto compact = [&](uint32_t*) {
             uint32_t gt = 0;
-            for (uint32_t e = 0; e < nk; e++) {
-                gt += ck[e] > tau ? 1 : 0;
-            }
+            tau = wsel(gt);
             uint32_t quota = TOPK - gt, m = 0;
             for (uint32_t e = 0; e < nk; e++) {
                 const uint32_t v = ck[e];
@@ -1273,7 +1316,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                                 }
                             }
                             ck[nk] = key;
-                            ci[nk] = k * 16 + i;
+                            ci[nk] = uint16_t(k * 16 + i);
                             nk++;
                         }
                     }
@@ -1664,13 +1707,40 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         const bool lsel = QSA_LSEL && !QSA_STREAM && c.G == 1 && !gsel && c.nown * 16 > 2048;
         // QSA_STREAM, G == 1: the buffer compacted to the top TOPK is the selection (in index order)
         const bool ssel = QSA_STREAM && c.G == 1;
-        if (ssel) {
+        bool list_done = false;
+        if (ssel) {  // the selection list straight from the window select (no compaction pass)
+            uint32_t* const sl = reinterpret_cast<uint32_t*>(DMA("cand"));
+            uint32_t n = 0;
             if (nk > TOPK) {
-                compact(lbuf);
-                T = tau;
+                uint32_t gt = 0;
+                T = wsel(gt);
+                stamp<cb_ts>(29);
+                uint32_t quota = TOPK - gt;
+                // keys > T and the earliest == T; wcd (= sl) is consumed: read keys from the window
+                auto take = [&](uint32_t e) {
+                    const uint32_t v = ck[e];
+                    if (v > T || (v == T && quota)) {
+                        quota -= v == T ? 1 : 0;
+                        sl[n++] = ci[e];
+                    }
+                };
+                if (wn) {
+                    for (uint32_t q2 = 0; q2 < wn; q2++) {
+                        take(wix[q2]);
+                    }
+                } else {
+                    for (uint32_t e = 0; e < nk; e++) {
+                        take(e);
+                    }
+                }
             } else {
                 T = 0;  // at most TOPK valid keys: all selected
+                for (uint32_t e = 0; e < nk; e++) {
+                    sl[n++] = ci[e];
+                }
             }
+            plist_n = n;
+            list_done = true;
             rounds = 1;
             stamp<cb_ts>(31);
         }
@@ -1933,14 +2003,16 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // demotion the selected set is {key >= T, != INVALID_KEY} among them.
         if (QSA_STREAM) {  // the selected candidates, in index order
             uint32_t* const sl = reinterpret_cast<uint32_t*>(DMA("cand"));
-            uint32_t n = 0;
-            for (uint32_t e = 0; e < nk; e++) {
-                const uint32_t key = ck[e];
-                if (key != INVALID_KEY && key >= T) {
-                    sl[n++] = ci[e];
+            uint32_t n = plist_n;
+            if (!list_done) {
+                for (uint32_t e = 0; e < nk; e++) {
+                    const uint32_t key = ck[e];
+                    if (key != INVALID_KEY && key >= T) {
+                        sl[n++] = ci[e];
+                    }
                 }
+                plist_n = n;
             }
-            plist_n = n;
             if (CA(A_DBGM)) {  // debug: selected-block mask rows of the owned pages
                 const InterleavedAddrGen<true> gd{.bank_base_address = CA(A_DBGM), .page_size = CA(A_DBGSW)};
                 uint32_t e = 0;

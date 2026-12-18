@@ -188,10 +188,11 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
         ("vk", 1536),
         ("rawrow", 1024),
         ("hist", 8192),
-        # QSA_STREAM: candidate buffer (SCAP = 1024 keys + indices) and the radix candidates / selected list (1024
-        # words), independent of the page-table width; else whole key arrays (keys_tiles x 4 KB each)
-        ("keys", 8192 if STREAM else keys_tiles * 4096),
-        ("cand", 4096 if STREAM else keys_tiles * 4096),  # radix candidates (keys matching the current prefix)
+        # QSA_STREAM: candidate window (SCAP = 8192 keys + uint16 indices) and the window-select candidates /
+        # radix candidates / selected list (8192 words), independent of the page-table width; else whole key
+        # arrays (keys_tiles x 4 KB each)
+        ("keys", 8192 * 6 if STREAM else keys_tiles * 4096),  # QSA_STREAM: 8192 keys + 8192 uint16 indices
+        ("cand", 8192 * 4 if STREAM else keys_tiles * 4096),  # radix candidates (keys matching the current prefix)
         ("smb", 8 * 1088),  # radix sub-leader mailboxes (RS = 8 members)
         ("pt", ptw),
         ("rmw", 8 * 2048),
@@ -530,6 +531,7 @@ class QsaAttnLayer:
         G = NATT // B
         MB = state.qsa_MB
         max_own = (MB + G - 1) // G
+        assert not STREAM or max_own * 16 <= 65536, f"QSA_STREAM: uint16 key indices, {max_own * 16} keys per core"
         keys_tiles = max(1, (max_own * 64 + 4095) // 4096)
         t = dict(
             hin=hin,
