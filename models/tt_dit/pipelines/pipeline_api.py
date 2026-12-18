@@ -7,6 +7,8 @@ from __future__ import annotations
 from functools import cached_property
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
+import ttnn
+
 from ..utils.tracing import Tracer
 from .residency import Residency
 
@@ -17,6 +19,57 @@ if TYPE_CHECKING:
 
 
 _R_co = TypeVar("_R_co", covariant=True)
+
+# Every key the mesh_device fixture and ttnn.open_mesh_device take, at ttnn's default.
+BASE_DEVICE_PARAMS = {
+    "l1_small_size": 0,
+    "trace_region_size": 0,  # dynamic trace allocation
+    "worker_l1_size": 0,  # the chip type's size
+    "num_command_queues": 1,
+    "reliability_mode": ttnn.FabricReliabilityMode.STRICT_INIT,
+    "fabric_manager": ttnn.FabricManagerMode.DEFAULT,
+    "require_exact_physical_num_devices": False,
+    # None: the opener picks the value. finish_device_params drops these keys, since the opener checks some by presence.
+    "fabric_config": None,  # no fabric
+    "fabric_router_config": None,  # the chip type's payload
+    "fabric_tensix_config": None,  # the fixture's default for the chip type
+    "dispatch_core_config": None,  # built from dispatch_core_axis and dispatch_core_type
+    "dispatch_core_axis": None,  # the chip type's axis
+    "dispatch_core_type": None,  # worker cores
+    "offset": None,  # the mesh starts at the origin
+    "physical_device_ids": None,  # the opener maps the devices
+}
+
+
+def base_device_params() -> dict:
+    """A copy of BASE_DEVICE_PARAMS, plus what every pipeline sets on this chip type."""
+    params = dict(BASE_DEVICE_PARAMS)
+    if ttnn.device.is_blackhole():
+        router = ttnn.FabricRouterConfig()
+        router.max_packet_payload_size_bytes = 8192
+        params["fabric_router_config"] = router
+    return params
+
+
+def finish_device_params(params: dict, overrides: dict) -> dict:
+    """Apply a caller's overrides, which must be keys of BASE_DEVICE_PARAMS, and drop the keys left at None."""
+    unknown = overrides.keys() - BASE_DEVICE_PARAMS.keys()
+    if unknown:
+        raise TypeError(f"unknown device params: {', '.join(sorted(unknown))}")
+    params.update(overrides)
+    return {key: value for key, value in params.items() if value is not None}
+
+
+def lookup_preset(mesh_shape: tuple[int, ...], *, wh: dict, bh: dict, pipeline: str):
+    """This chip type's preset for the shape, else the other chip type's, else ValueError."""
+    shape = tuple(mesh_shape)
+    here, other = (bh, wh) if ttnn.device.is_blackhole() else (wh, bh)
+    if shape in here:
+        return here[shape]
+    if shape in other:
+        return other[shape]
+    known = ", ".join(map(str, sorted(here.keys() | other.keys())))
+    raise ValueError(f"no {pipeline} preset for mesh shape {shape}; known: {known}")
 
 
 class _Pipeline(Protocol[_R_co]):
@@ -34,6 +87,29 @@ class _Pipeline(Protocol[_R_co]):
 
 
 class PipelineAPIMixin:
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """Kwargs for ttnn.open_mesh_device so that create_pipeline(mesh_device) works on this shape.
+
+        Three layers:
+        1. `base_device_params()`: every key at ttnn's default, plus what all pipelines share.
+        2. Each pipeline sets what is consistent for that model: by shape (its preset, through `lookup_preset`), chip
+           type, and named keywords for real variants of the pipeline (`task=`, ...). A pipeline built on another
+           calls `super()`, then adjusts.
+        3. A caller's one-off needs are `**overrides`, keys of `BASE_DEVICE_PARAMS`, applied by
+           `finish_device_params`.
+        """
+        raise NotImplementedError(f"{cls.__name__} must define get_device_params")
+
+    @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """The pipeline settings for this shape (parallel axes, links, ...), which `create_pipeline` builds from.
+
+        The shape's preset (through `lookup_preset`), with named keywords for real variants of the pipeline and
+        `**overrides` for a caller's one-off needs. Overrides must be preset keys.
+        """
+        raise NotImplementedError(f"{cls.__name__} must define get_pipeline_config")
+
     @cached_property
     def residency(self) -> Residency:
         return Residency(self)
