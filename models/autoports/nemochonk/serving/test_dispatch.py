@@ -29,6 +29,28 @@ class TestDispatch(unittest.TestCase):
                 self.assertEqual(env["NEMO_PACK_PREFILL"], "4")
                 self.assertEqual(argv[argv.index("--max-num-batched-tokens") + 1], str(chunk))
 
+    def test_large_prompt_trace_sizing(self):
+        extra = ["--prefill-4096", "--users", "16"]
+        for width, reserve in ((0, 96000000), (4, 128000000), (16, 192000000)):
+            flags = [*extra, "--pack-prefill", str(width)]
+            for size in (None, reserve, reserve + 4096):
+                args = options(flags + (["--trace-bytes", str(size)] if size else []))
+                self.assertEqual((args.pack_prefill, args.trace_bytes), (width, size or reserve))
+            with patch("sys.stderr") as err, self.assertRaises(SystemExit):
+                options(flags + ["--trace-bytes", str(reserve - 1)])
+            self.assertIn(f"--trace-bytes >= {reserve}", str(err.write.call_args_list))
+        for flags, width, reserve in (
+            ([], 4, 128000000),
+            (["--prefix-slots", "16"], 0, 96000000),
+            (["--users", "1"], 0, 96000000),
+            (["--trace-bytes", "96000000"], 0, 96000000),
+            (["--trace-bytes", "128000000"], 4, 128000000),
+        ):
+            args = options(extra + flags)
+            self.assertEqual((args.pack_prefill, args.trace_bytes), (width, reserve))
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            options(extra + ["--trace-bytes", "64000000"])
+
     def test_release_defaults_and_overrides(self):
         with patch.dict(os.environ, VLLM_SERVER_DEV_MODE="1"):
             for flags, dev, budget in (

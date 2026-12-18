@@ -9,6 +9,7 @@ HEAD_PRECISION = "bfp8"
 DEFAULT_TRACE_BYTES = 64_000_000
 PACKED_TRACE_BYTES = 96_000_000
 WIDE_TRACE_BYTES = 160_000_000
+TRACE_BYTES_4096 = {0: 96_000_000, 4: 128_000_000, 16: 192_000_000}
 
 
 def service_options(parser):
@@ -27,14 +28,20 @@ def service_options(parser):
 
 
 def resolve_service(args):
+    reserves = (
+        TRACE_BYTES_4096 if args.prefill_4096 else {0: DEFAULT_TRACE_BYTES, 4: PACKED_TRACE_BYTES, 16: WIDE_TRACE_BYTES}
+    )
     # A caller reserving the smaller historical arena can retain that
     # memory budget without also needing to disable packing explicitly.
     if args.pack_prefill is None:
-        room = args.trace_bytes is None or args.trace_bytes >= PACKED_TRACE_BYTES
+        room = args.trace_bytes is None or args.trace_bytes >= reserves[4]
         eligible = args.users >= 4 and not args.prefix_slots and not args.standin
         args.pack_prefill = 4 if eligible and room else 0
+    reserve = reserves[args.pack_prefill]
     if args.trace_bytes is None:
-        args.trace_bytes = {0: DEFAULT_TRACE_BYTES, 4: PACKED_TRACE_BYTES, 16: WIDE_TRACE_BYTES}[args.pack_prefill]
+        args.trace_bytes = reserve
+    elif args.prefill_4096 and args.trace_bytes < reserve:
+        raise ValueError(f"--prefill-4096 with --pack-prefill {args.pack_prefill} needs --trace-bytes >= {reserve}")
 
 
 def ring_option(parser):

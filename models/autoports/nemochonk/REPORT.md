@@ -1,4 +1,4 @@
-Current item: Fit the independent 4096-row profiling traces, test parallel vocabulary readout | Started 2026-12-18T12:31:58Z | Next: Validate long sparse selection in the full prompt program | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Profile both KV formats with 4096-row prompts and recheck fp32 at the BF16 capacity boundary | Started 2026-12-18T12:32:36Z | Next: Integrate exact long selection after replay and timing | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -713,3 +713,7 @@ B1 gate priority estimate 0.09 h. The original 1797593620 timeline showed gate w
 1797596915 B16 head 679 µs vs 418 floor. Estimate 0.16 h. Distribute BF16 readout over 16 workers with a parallel gather into projection inputs. Expected 90–160 µs saved if the 32 consumers avoid serialization through the one common 96 KiB source. Require exact normalized scratch and FP32 logits.
 
 1797596828 delayed multicast 65536 + overlapped loader 32.48/44.21 µs at P524288/1048064; 1797596872 adaptive compaction and screening bands + detached multicast 32768 31.20/42.07. Proceed to length 1024 with actual residual and cache checks and the eight recorded P262144 replays. Estimate 0.065 h.
+
+12:33 UTC. Additional 0.09 h for BF16 pool measurement and teacher replay. Requesting 589824 slots with 16 users adds 512 guard slots, so that diagnostic uses compact storage. For 589824 total with BF16 request 589312 slots, as in 1797596661. Both cover 4096 prompts, and compare served-path teacher scores to the 2048 admission control. At T4096, the 568 ms provisional time saved ~71 ms vs 27–34 ms estimated for the MoE alone. Suppress redundant accessor construction only in the path that routes and sums on separate workers. This clears repeated unused variable warnings from the warmup log without touching their checks.
+
+For opt-in 4096 admission the launcher now budgets 96, 128 or 192 MB without packing, with four prompts, or with sixteen. The extra 32 MB for each includes the observed 23 MB increase and headroom for other trace content. At 2048 the previous 64/96/160 MB budgets are unchanged. Estimate 0.05 h, 52 host tests passed.

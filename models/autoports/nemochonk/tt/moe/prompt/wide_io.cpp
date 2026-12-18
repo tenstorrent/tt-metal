@@ -179,9 +179,13 @@ void kernel_main() {
     auto bias = TensorAccessor(a, get_arg_val<uint32_t>(7), 2048);
     auto scores = TensorAccessor(a, get_arg_val<uint32_t>(8), 2048);
 #endif
+#if !defined(NEMO_PARALLEL_ROUTE) || !defined(NEMO_OVERLAP_SUM) || !defined(NEMO_STREAM_TAIL)
     auto selected = TensorAccessor(a, get_arg_val<uint32_t>(9), 128);
+#endif
+#if !defined(NEMO_OVERLAP_SUM) || !defined(NEMO_STREAM_TAIL)
     auto products = TensorAccessor(a, get_arg_val<uint32_t>(10), 2048);
     auto partial = TensorAccessor(a, get_arg_val<uint32_t>(11), 8192);
+#endif
     auto normed = TensorAccessor(a, get_arg_val<uint32_t>(12), 2048);
     auto routed = TensorAccessor(a, get_arg_val<uint32_t>(13), 6144);
     auto update = TensorAccessor(a, get_arg_val<uint32_t>(14), 6144);

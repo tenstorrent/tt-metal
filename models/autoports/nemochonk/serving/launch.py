@@ -95,7 +95,10 @@ def options(argv=None):
     args = parser.parse_args(argv)
     if not 1 <= args.users <= 16 or not 32 <= args.context <= 1048576:
         parser.error("users must be in [1,16] and context in [32,1048576]")
-    resolve_service(args)
+    try:
+        resolve_service(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.prefill_4096 and args.standin:
         parser.error("The 4096-row trace needs the real model")
     if args.pack_prefill and (args.users < args.pack_prefill or args.standin or args.prefix_slots):
