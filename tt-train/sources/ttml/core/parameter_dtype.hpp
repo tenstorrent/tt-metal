@@ -18,10 +18,10 @@ namespace ttml::core {
 // parameters themselves, and forward and backward run on their bf16 view.
 //
 // Load order: build the model, convert, load weights, create the optimizer, then load a training checkpoint, which
-// restores the optimizer state too. Every loader (checkpoints through assign(), the C++ safetensors loaders through
-// serialization::assign_from_floats()) writes the dtype a tensor is stored in, so a value loaded after the conversion
-// keeps its fp32 bits, while one loaded before it is rounded to bf16 and the conversion only widens it. The optimizer
-// state follows the dtype the parameters have when it is created.
+// restores the optimizer state too. Every loader (checkpoints through assign(), the Python safetensors loaders through
+// ttml.autograd.assign_numpy()) writes the dtype a tensor is stored in, so a value loaded after the conversion keeps
+// its fp32 bits, while one loaded before it is rounded to bf16 and the conversion only widens it. The optimizer state
+// follows the dtype the parameters have when it is created.
 void store_trainable_parameters_as(const serialization::NamedParameters& parameters, ttnn::DataType dtype);
 
 // Checks training_config.precision without applying it, with the TT_FATAL apply_precision_config() would raise. The

@@ -8,48 +8,44 @@
 #include <utility>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "experimental/kernel_args.h"
 
-constexpr uint32_t cb_id = get_compile_time_arg_val(0);
-constexpr uint32_t BATCH = get_compile_time_arg_val(1);
-constexpr uint32_t NUM_INPUTS = get_compile_time_arg_val(2);
-constexpr uint32_t CB_PAGE_SIZE = get_compile_time_arg_val(3);
-constexpr uint32_t FIRST_PAGE_BYTES_ARG = 4;
-constexpr uint32_t FIRST_ACCESSOR_ARGS = FIRST_PAGE_BYTES_ARG + NUM_INPUTS;
-
-constexpr uint32_t BASE_OFFSET = 0;
-constexpr uint32_t BLOCK_OFFSET = BASE_OFFSET + NUM_INPUTS;
-constexpr uint32_t STICK_ID_OFFSET = 3;
-
-constexpr auto source_args = make_tensor_accessor_args_tuple<NUM_INPUTS, FIRST_ACCESSOR_ARGS>();
-
-using SourceArgsTuple = std::remove_const_t<decltype(source_args)>;
+using InputTokens = std::remove_cv_t<decltype(tensor::inputs)>;
+constexpr uint32_t NUM_INPUTS = std::tuple_size_v<InputTokens>;
+template <uint32_t Index>
+using InputToken = std::tuple_element_t<Index, InputTokens>;
 
 template <size_t... Index>
 constexpr bool same_bank_type(std::index_sequence<Index...>) {
-    return (
-        (std::tuple_element_t<Index, SourceArgsTuple>::is_dram == std::tuple_element_t<0, SourceArgsTuple>::is_dram) &&
-        ...);
+    return ((InputToken<Index>::args_t::is_dram == InputToken<0>::args_t::is_dram) && ...);
 }
 
 // Every input has the same width, so with a common bank type they share one accessor and page size.
 constexpr bool UNIFORM_PLACEMENT = same_bank_type(std::make_index_sequence<NUM_INPUTS>{});
 
+// The uniform path picks an input's base address at run time, so the binding address words must be consecutive.
+constexpr uint32_t FIRST_ADDRESS_WORD = InputToken<0>::addr_crta_offset / sizeof(uint32_t);
+template <size_t... Index>
+constexpr bool consecutive_address_words(std::index_sequence<Index...>) {
+    return ((InputToken<Index>::addr_crta_offset / sizeof(uint32_t) == FIRST_ADDRESS_WORD + Index) && ...);
+}
+static_assert(!UNIFORM_PLACEMENT || consecutive_address_words(std::make_index_sequence<NUM_INPUTS>{}));
+
 // Mixed DRAM/L1 inputs carry distinct accessor types, so the one to read through is picked by walking the inputs.
-template <uint32_t Index>
-FORCE_INLINE void read_stick(Noc& noc, CircularBuffer& cb, uint32_t input, uint32_t stick_id, uint32_t l1_offset) {
+template <uint32_t Index, typename Dfb>
+FORCE_INLINE void read_stick(Noc& noc, Dfb& cb, uint32_t input, uint32_t stick_id, uint32_t l1_offset) {
     if constexpr (UNIFORM_PLACEMENT) {
-        constexpr auto args = std::get<0>(source_args);
-        constexpr uint32_t page_bytes = get_compile_time_arg_val(FIRST_PAGE_BYTES_ARG);
-        const auto source = TensorAccessor(args, get_common_arg_val<uint32_t>(BASE_OFFSET + input), page_bytes);
+        constexpr auto args = InputToken<0>::args;
+        constexpr uint32_t page_bytes = InputToken<0>::args_t::AlignedPageSize;
+        const auto source = TensorAccessor(args, get_common_arg_val<uint32_t>(FIRST_ADDRESS_WORD + input));
         noc.async_read(source, cb, page_bytes, {.page_id = stick_id}, {.offset_bytes = l1_offset});
     } else if constexpr (Index < NUM_INPUTS) {
         if (input == Index) {
-            constexpr auto args = std::get<Index>(source_args);
             // Compile-time so the accessor's page arithmetic and the read size fold to constants.
-            constexpr uint32_t page_bytes = get_compile_time_arg_val(FIRST_PAGE_BYTES_ARG + Index);
-            const auto source = TensorAccessor(args, get_common_arg_val<uint32_t>(BASE_OFFSET + Index), page_bytes);
+            constexpr uint32_t page_bytes = InputToken<Index>::args_t::AlignedPageSize;
+            const auto source = TensorAccessor(std::get<Index>(tensor::inputs));
             noc.async_read(source, cb, page_bytes, {.page_id = stick_id}, {.offset_bytes = l1_offset});
         } else {
             read_stick<Index + 1>(noc, cb, input, stick_id, l1_offset);
@@ -58,19 +54,23 @@ FORCE_INLINE void read_stick(Noc& noc, CircularBuffer& cb, uint32_t input, uint3
 }
 
 void kernel_main() {
-    uint32_t num_sticks = get_arg_val<uint32_t>(0);
-    uint32_t current_input = get_arg_val<uint32_t>(1);
-    uint32_t current_input_stick = get_arg_val<uint32_t>(2);
+    constexpr uint32_t BATCH = get_arg(args::batch);
+    constexpr uint32_t CB_PAGE_SIZE = get_arg(args::out_page_size);
+    uint32_t num_sticks = get_arg(args::num_sticks);
+    uint32_t current_input = get_arg(args::start_tensor);
+    uint32_t current_input_stick = get_arg(args::start_tensor_id);
 
+    const auto block_sizes = get_arg(args::sticks_per_block);
+    const auto first_stick_ids = get_arg(args::page_ids);
     uint32_t sticks_per_block[NUM_INPUTS];
     uint32_t stick_ids[NUM_INPUTS];
     for (uint32_t input = 0; input < NUM_INPUTS; ++input) {
-        sticks_per_block[input] = get_common_arg_val<uint32_t>(BLOCK_OFFSET + input);
-        stick_ids[input] = get_arg_val<uint32_t>(STICK_ID_OFFSET + input);
+        sticks_per_block[input] = block_sizes[input];
+        stick_ids[input] = first_stick_ids[input];
     }
 
     Noc noc;
-    CircularBuffer input_cb(cb_id);
+    DataflowBuffer input_cb(dfb::out);
 
     uint32_t sticks_left = num_sticks;
     while (sticks_left > 0) {

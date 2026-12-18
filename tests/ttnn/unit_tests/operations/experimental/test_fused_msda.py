@@ -124,7 +124,7 @@ def _pack_value(value: torch.Tensor) -> torch.Tensor:
     return value.reshape(B, S, H * D).contiguous()
 
 
-def _packed_value_fits_dram(num_heads, head_dim):
+def _packed_value_fits_dram(device, num_heads, head_dim):
     """Does the op accept packed value (B, S, H*D) with these heads in DRAM?
 
     Head h is read at byte offset h*D*2 inside one (b, s) page, so with more than one
@@ -132,7 +132,7 @@ def _packed_value_fits_dram(num_heads, head_dim):
     D % 32 == 16 is refused. test_fused_msda_rejects_unaligned_packed_value_heads pins
     the refusal; this helper only tells the other tests where value can go.
     """
-    return num_heads == 1 or (head_dim * 2) % ttnn.device.get_dram_alignment() == 0
+    return num_heads == 1 or (head_dim * 2) % ttnn.device.get_dram_alignment(device) == 0
 
 
 def _num_valid_queries_case(B, Q, H, seed, packed=True, D=32, ref_fp32=False):
@@ -306,7 +306,7 @@ def test_fused_msda_v2_num_valid_queries_tensor_matches_host_list(device, B, Q, 
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
     # _num_valid_queries_case always packs value.
-    memory = "dram" if _packed_value_fits_dram(H, D) else "l1"
+    memory = "dram" if _packed_value_fits_dram(device, H, D) else "l1"
     calls = []
     for seed, num_valid in enumerate(counts):
         tensors, spatial_shapes, reference = _num_valid_queries_case(
@@ -655,7 +655,7 @@ def test_fused_msda_v1_packed_value_equivalence(device, B, Q, H, L, P, D, spatia
     offset) addressing of every gathering RISC differ. A mismatch is an
     addressing bug, not bf16 rounding.
     """
-    if memory == "dram" and not _packed_value_fits_dram(H, D):
+    if memory == "dram" and not _packed_value_fits_dram(device, H, D):
         pytest.skip(
             f"packed value with {D * 2} B heads in DRAM is rejected on this device "
             f"(test_fused_msda_rejects_unaligned_packed_value_heads)"
@@ -1048,7 +1048,6 @@ def test_fused_msda_nonfinite_sampling_location_contributes_nothing(device, path
     _assert_close(ref, out)
 
 
-@pytest.mark.timeout(300)
 @pytest.mark.parametrize("memory", ["dram", "l1"])
 def test_fused_msda_v1_repeated_calls_hit_program_cache(device, memory):
     """Repeated calls reuse one program and stay exact while value moves.
@@ -1636,7 +1635,6 @@ def test_fused_msda_v2_float32_reference_point_sub_ulp(device, packed):
     assert err <= K / 2**11, f"max error {err} exceeds {K / 2**11}: the reference point lost bits"
 
 
-@pytest.mark.timeout(300)
 @pytest.mark.parametrize("P", [4, 8], ids=["LP16", "LP32"])
 def test_fused_msda_v2_repeated_calls_hit_program_cache(device, P):
     """A cached V2 program re-reads reference_points on every launch.
@@ -1775,8 +1773,8 @@ def test_fused_msda_rejects_unaligned_packed_value_heads(device, expect_error):
     heads; the same value in L1 is accepted (test_fused_msda_v1_packed_value_equivalence).
     """
     H, D = 8, 16
-    if _packed_value_fits_dram(H, D):
-        pytest.skip(f"this device's {ttnn.device.get_dram_alignment()} B DRAM alignment permits {D * 2} B heads")
+    if _packed_value_fits_dram(device, H, D):
+        pytest.skip(f"this device's {ttnn.device.get_dram_alignment(device)} B DRAM alignment permits {D * 2} B heads")
     spatial_shapes = [(6, 6), (3, 3)]
     value, loc, attn = _random_case(1, 8, H, len(spatial_shapes), 2, D, spatial_shapes)
     # Output in L1, so the only placement the op can refuse is value's.
@@ -1920,14 +1918,14 @@ def _head_major_value(value: torch.Tensor) -> torch.Tensor:
     return hm.reshape(B, H, pages, HEAD_MAJOR_KEYS_PER_PAGE * D)
 
 
-def _value_stick_aligned(head_dim: int, memory: str) -> bool:
+def _value_stick_aligned(device, head_dim: int, memory: str) -> bool:
     """Do D-wide sticks sit on legal NoC source addresses in this buffer type?
 
     Head-major value stores keys back to back, so key k of a page starts at
     k * D * 2 bytes; the op refuses value whose stick is not a multiple of the
     buffer's alignment (see test_fused_msda_rejects_unaligned_head_major_stick).
     """
-    alignment = ttnn.device.get_dram_alignment() if memory == "dram" else ttnn.device.get_l1_alignment()
+    alignment = ttnn.device.get_dram_alignment(device) if memory == "dram" else ttnn.device.get_l1_alignment(device)
     return (head_dim * 2) % alignment == 0
 
 
@@ -1981,15 +1979,17 @@ def test_fused_msda_v1_head_major_value_scatter_path(device, D, memory):
     needs D*2 to be a multiple of the buffer's alignment. The head-major stick
     still has to meet that alignment at any H.
     """
-    if not _value_stick_aligned(D, memory):
+    if not _value_stick_aligned(device, D, memory):
         pytest.skip(f"a {D * 2}-byte stick is not aligned for {memory} on this device")
     _check_head_major_matches_packed(device, 2, 65, 1, D, memory)
 
 
 def test_fused_msda_rejects_unaligned_head_major_stick(device, expect_error):
     head_dim = 16
-    if _value_stick_aligned(head_dim, "dram"):
-        pytest.skip(f"this device's {ttnn.device.get_dram_alignment()}-byte DRAM alignment permits head_dim {head_dim}")
+    if _value_stick_aligned(device, head_dim, "dram"):
+        pytest.skip(
+            f"this device's {ttnn.device.get_dram_alignment(device)}-byte DRAM alignment permits head_dim {head_dim}"
+        )
     _, loc_t, attn_t, shapes = _valid_inputs(device, H=1, D=head_dim)
     value, _, _ = _random_case(1, 8, 1, 2, 4, head_dim, shapes)
     with expect_error(RuntimeError, "must be a multiple of value's"):
@@ -2109,7 +2109,6 @@ def test_fused_msda_head_major_layout_rejects_packed_value(device, expect_error)
         )
 
 
-@pytest.mark.timeout(300)
 @pytest.mark.parametrize("memory", ["dram", "l1"])
 def test_fused_msda_untilize_and_split_heads_repeated_calls_hit_program_cache(device, memory):
     """untilize_and_split_heads and the op each reuse one program across calls whose buffers sit at different addresses.

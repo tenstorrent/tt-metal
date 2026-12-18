@@ -6,6 +6,7 @@ import pytest
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from test_block_max8 import (
     DST_INDICES,
+    OUT_OF_PLACE_DST_INDICES,
     PERF_FPU_PATTERNS,
     PERF_SFPU_PATTERNS,
     PERF_VALID_COUNTS,
@@ -70,4 +71,29 @@ def test_perf_block_max8_fpu(
         perf_report=perf_report,
         run_types=run_types,
         loop_factor=loop_factor,
+    )
+
+
+@pytest.mark.perf
+@blackhole_only
+@pytest.mark.parametrize("dst_index", OUT_OF_PLACE_DST_INDICES)
+@pytest.mark.parametrize("fpu_calls", [1, 3])
+@pytest.mark.parametrize("run_types", [ALL_PERF_RUN_TYPES])
+@pytest.mark.parametrize("loop_factor", [LOOP_FACTOR])
+@pytest.mark.parametrize("is_perf", [True])
+def test_perf_block_max8_fpu_out_of_place(
+    perf_report, dst_index, fpu_calls, run_types, loop_factor, is_perf
+):
+    _run_block_max8(
+        "sources/block_max8_fpu_test.cpp",
+        dst_index,
+        1024,
+        "random",
+        negative_zero_result=0.0,
+        fpu_calls=fpu_calls,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        out_of_place=True,
     )
