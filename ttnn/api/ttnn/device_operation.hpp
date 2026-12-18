@@ -923,10 +923,9 @@ CompiledProgram compile(
     if (workload != nullptr) {
         detail::validate_on_cache_hit<mesh_device_operation_t>(operation_attributes, tensor_args);
     } else {
-        std::optional<tt::tt_metal::AllocationContextGuard> ctx_guard;
-        if (tt::tt_metal::trace_allocation_tracking_enabled()) [[unlikely]] {
-            ctx_guard.emplace(detail::program_cache_allocation_context<mesh_device_operation_t>(operation_attributes));
-        }
+        // Tagged as launch tags a workload it caches, so the trace allocation tracker can skip these allocations too.
+        tt::tt_metal::AllocationContextGuard ctx_guard(
+            detail::program_cache_allocation_context<mesh_device_operation_t>(operation_attributes));
         workload = std::make_shared<CachedProgramFactory>(detail::create_mesh_workload<mesh_device_operation_t>(
             operation_attributes, tensor_args, tensor_return_value, mesh_device));
         tt::tt_metal::experimental::program_preparation::compile(

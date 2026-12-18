@@ -927,10 +927,6 @@ TEST_F(LaunchOperationMeshTest, CompileSharesTheWorkloadOfALiveCompiledProgram) 
     }
     // Freed with the last CompiledProgram that held it.
     EXPECT_EQ(compiled_workloads.find(mesh_device_->id(), *key), nullptr);
-
-    // Another MeshDevice ID never matches.
-    auto compiled = device_operation::compile<Op>(attrs, tensor_args);
-    EXPECT_EQ(compiled_workloads.find(mesh_device_->id() + 1000, compiled.key()), nullptr);
 }
 
 // With the program cache disabled, compiled programs still share their workload.

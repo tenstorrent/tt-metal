@@ -5,9 +5,10 @@
 #include "ttnn/compiled_program.hpp"
 
 #include <cstddef>
-#include <functional>
 #include <memory>
 #include <mutex>
+
+#include <tt_stl/reflection.hpp>
 
 namespace ttnn::device_operation::detail {
 
@@ -21,8 +22,9 @@ CompiledWorkloads& CompiledWorkloads::instance() {
 }
 
 std::size_t CompiledWorkloads::KeyHasher::operator()(const Key& key) const {
-    const std::size_t hash = ProgramCacheKeyHasher{}(key.key);
-    return hash ^ (std::hash<int>{}(key.mesh_device_id) + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2));
+    std::size_t hash = ProgramCacheKeyHasher{}(key.key);
+    ttsl::hash::hash_combine(hash, key.mesh_device_id);
+    return hash;
 }
 
 std::shared_ptr<CachedProgramFactory> CompiledWorkloads::find(int mesh_device_id, const ProgramCacheKey& key) {
