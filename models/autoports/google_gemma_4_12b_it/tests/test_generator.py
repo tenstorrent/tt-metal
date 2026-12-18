@@ -517,7 +517,40 @@ def test_seeds(c):
     return ok, r
 
 
+def test_speed(c):
+    """Decode step time at 1 and 16 rows: model trace only, sampler trace only, and the full served loop
+    (page tables + model + sampler + async token read), 100 steps each."""
+    g = c.gen
+    out = {}
+    for rows in (1, 16):
+        reqs = [c.req() for _ in range(rows)]
+        for i, q in enumerate(reqs):
+            c.prefill_logits([(q, c.text[i:], 0, 64)])
+        first = [int(c.text[i + 64]) for i in range(rows)]
+        pos = [64] * rows
+        greedy_steps(c, reqs, first, pos, 4, async_read=True)  # warm
+        b = g.pick_bucket(rows)
+        n = 100
+        ttnn.synchronize_device(c.mesh)
+        t0 = time.time()
+        for _ in range(n):
+            ttnn.execute_trace(c.mesh, g.traces[(b, "model")], cq_id=0, blocking=False)
+        ttnn.synchronize_device(c.mesh)
+        model_ms = (time.time() - t0) / n * 1e3
+        t0 = time.time()
+        for _ in range(n):
+            ttnn.execute_trace(c.mesh, g.traces[(0, "sample")], cq_id=0, blocking=False)
+        ttnn.synchronize_device(c.mesh)
+        sample_ms = (time.time() - t0) / n * 1e3
+        t0 = time.time()
+        greedy_steps(c, reqs, first, [p + 4 for p in pos], n, async_read=True)
+        loop_ms = (time.time() - t0) / n * 1e3
+        out[rows] = dict(model_ms=round(model_ms, 2), sample_ms=round(sample_ms, 2), loop_ms=round(loop_ms, 2))
+    return True, out
+
+
 TESTS = dict(
+    speed=test_speed,
     resume=test_resume,
     decode_vs_prefill=test_decode_vs_prefill,
     positions=test_positions,
