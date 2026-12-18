@@ -68,6 +68,11 @@ void PaddedSliceDeviceOperation::validate_on_program_cache_miss(
     // With runtime_shape, the H and W ends of a row-major input may lie past
     // it, and the reader fills that part with zeros.
     const bool ends_may_pass_input = padded_slice_rm_is_shape_free(args, tensor_args);
+    // That reader writes no other pad value.
+    TT_FATAL(
+        !ends_may_pass_input || args.pad_value.value_or(0.0f) == 0.0f,
+        "padded_slice with runtime_shape pads with zeros, so it takes no other pad_value, got {}",
+        args.pad_value.value_or(0.0f));
     for (uint32_t i = 0; i < input_tensor_a.padded_shape().rank(); i++) {
         TT_FATAL(
             args.padded_slice_start[i] < input_tensor_a.padded_shape()[i],
