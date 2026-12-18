@@ -17,11 +17,18 @@ ttnn::Tensor nlp_concat_heads_decode(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids) {
+    if (memory_config.has_value() && optional_output_tensor.has_value()) {
+        TT_FATAL(
+            *memory_config == optional_output_tensor->memory_config(),
+            "nlp_concat_heads_decode: memory_config {} differs from the memory config of output_tensor {}",
+            *memory_config,
+            optional_output_tensor->memory_config());
+    }
     auto output = ttnn::prim::nlp_concat_heads_decode(
         input_tensor, num_heads, memory_config, optional_output_tensor, sub_core_grids);
     // The prim takes memory_config as `/*memory_config*/` and always returns an L1 width-sharded
-    // tensor, so the documented keyword was silently dropped. Materialize the request on the result
-    // (values unchanged); a preallocated output already fixes the configuration.
+    // tensor. Convert the result to the requested configuration (values unchanged); a preallocated output
+    // already has it.
     if (memory_config.has_value() && !optional_output_tensor.has_value()) {
         output = ttnn::to_memory_config(output, *memory_config);
     }

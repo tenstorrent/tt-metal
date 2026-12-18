@@ -36,3 +36,23 @@ def test_nlp_concat_heads_decode_honours_memory_config(device, num_heads, use_su
     assert output.memory_config() == memory_config
     assert torch.equal(ttnn.to_torch(default_output), expected)
     assert torch.equal(ttnn.to_torch(output), expected)
+
+
+def test_nlp_concat_heads_decode_memory_config_must_match_output_tensor(device, expect_error):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 3))})
+    shard_spec = ttnn.ShardSpec(grid, [32, 64], ttnn.ShardOrientation.ROW_MAJOR)
+    input_memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    torch_input = torch.rand(1, 32, 32, 64, dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        torch_input, layout=ttnn.TILE_LAYOUT, device=device, memory_config=input_memory_config
+    )
+    output_tensor = ttnn.experimental.nlp_concat_heads_decode(input_tensor, num_heads=4)
+
+    with expect_error(RuntimeError, "differs from the memory config of output_tensor"):
+        ttnn.experimental.nlp_concat_heads_decode(
+            input_tensor, num_heads=4, memory_config=ttnn.DRAM_MEMORY_CONFIG, output_tensor=output_tensor
+        )
+    ttnn.experimental.nlp_concat_heads_decode(
+        input_tensor, num_heads=4, memory_config=output_tensor.memory_config(), output_tensor=output_tensor
+    )
+    assert torch.equal(ttnn.to_torch(output_tensor), torch_input[:, :, :4, :].reshape(1, 1, 32, -1))
