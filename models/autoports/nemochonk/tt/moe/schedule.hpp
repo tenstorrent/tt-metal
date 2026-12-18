@@ -15,3 +15,7 @@ constexpr bool rotate_vc = NEMO_MOE_SCHEDULE & 1024;
 constexpr bool split_decision = NEMO_MOE_SCHEDULE & 2048;
 constexpr uint32_t gate_reduce = (NEMO_MOE_SCHEDULE >> 12) & 3;
 static_assert(gate_reduce < 3);
+
+// Bit 14 prioritizes the gate. Bit 15 lets it read the original
+// activation on the shortcut worker. With both set split the readers.
+constexpr uint32_t gate_input = (NEMO_MOE_SCHEDULE >> 14) & 3;

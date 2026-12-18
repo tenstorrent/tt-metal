@@ -42,14 +42,33 @@ void kernel_main() {
 #endif
     cb_wait_front(10, cols);
     tape.mark(1);
-    noc_async_write(get_read_ptr(10), addr(3), cols * 2048);
+    const uint32_t local = get_read_ptr(10);
+    noc_async_write(local, addr(3), cols * 2048);
+    constexpr uint32_t direct = gate_input == 2 ? 16 : gate_input == 3 ? 8 : 0;
+    // The initial semaphore is zero. A direct reader gets the CB
+    // address as the value of its sole notification. Keep the buffer
+    // live until every reader has returned its gate result.
+    for (uint32_t i = 0; i < direct; ++i) {
+        const auto xy = get_arg_val<uint32_t>(8 + 24 + i);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(1)), local);
+    }
     noc_async_write_barrier();
-    cb_pop_front(10, cols);
-    for (uint32_t i = 0; i < 40; ++i) {
+    if constexpr (!direct) {
+        cb_pop_front(10, cols);
+    }
+    if constexpr (gate_input) {
+        for (uint32_t i = direct; i < 16; ++i) {
+            notify(24 + i, 1);
+        }
+    }
+    for (uint32_t i = 0; i < (gate_input ? 24 : 40); ++i) {
         notify(i, 1);
     }
     noc_async_atomic_barrier();
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), early_gate ? 16 : 40);
+    if constexpr (direct) {
+        cb_pop_front(10, cols);
+    }
     tape.mark(2);
     noc_async_read(addr(gate_reduce ? 80 : 4), buffer + 2048, 2048);
     noc_async_read_barrier();

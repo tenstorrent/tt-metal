@@ -1,4 +1,4 @@
-Current item: Check full BF16 prompt layout with a larger dispatch buffer | Started 2026-12-18T09:34:08Z | Next: Measure parallel B1 gate selection and first projections | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
+Current item: Prioritize gate workers and serve their shortcut from two independent L1 copies | Started 2026-12-18T09:35:08Z | Next: Measure activation and expert timing on the improved B1 layout | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1135,3 +1135,5 @@ New external plugin commit e57671b after the sweep. Expose min-p to models optin
 Prompt expert column streams, estimate 0.14 h. Waiting for all 96 BF8 tiles before initiating the first FPU operation adds up to 3.41 µs per group vs early publication at tile 24 in HiFi4 (72 tiles × 64 cycles at 1350 MHz), or ≤0.97 ms per 284 groups. Partial overlap already in effect with double buffering. A previous weight suppression probe indicates only ~0.5 ms fully exposed. Test publishing one column per transaction, with and without overlapping transaction IDs, aiming for 0.1–0.3 ms.
 
 09:34 UTC. 1797586289 cb9017e98c at 149 KiB kernel ring removed the GDP dispatch stalls. At 32768 sampled GDP 154.16→144.01 µs, 26.5975→26.2688 ms full sampled step (62.893%, same routes). 4096 sampled 25.3819 ms (62.524%). Net gain 143/69 µs vs 1797585318 with original gather. 716800 IDs match. Loading took 94.34 s during a CPU reference state update. Check the larger reservation with full standard prompt geometry, including static CB layout and exact final logits between prompt and synchronized substeps. Estimate 0.055 h.
+
+09:35 UTC. The projection core sends a 12288-byte shortcut to the TP boundary and previously released 24 latent readers (147456 bytes in total) before the 16 gate readers (196608 bytes, including correction). Earliest avoided gate delay from serving latent bytes first ~3.41 µs at 43.2 GB/s. The existing router CB10 can serve 8 or 16 of the consumers directly while live. Test gate-first, then separate or split sources. Estimate 0.12 h, target 2–4 µs per layer.

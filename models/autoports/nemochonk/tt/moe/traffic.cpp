@@ -43,12 +43,23 @@ void kernel_main() {
     const uint32_t shortcut = get_arg_val<uint32_t>(5);
     const uint32_t activations = get_arg_val<uint32_t>(6);
     if constexpr (role != expert) {
-        wait_for(1, 1);
 #ifdef NEMO_GATE_CORRECTION
-        get<0, role == gate ? 192 : 96>(input);
+        constexpr uint32_t tiles = role == gate ? 192 : 96;
 #else
-        get<0, 96>(input);
+        constexpr uint32_t tiles = 96;
 #endif
+        constexpr uint32_t direct = gate_input == 2 ? 16 : gate_input == 3 ? 8 : 0;
+        if (role == gate && slot < direct) {
+            auto* counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+            noc_semaphore_wait_min(counter, 1);
+            cb_reserve_back(0, tiles);
+            noc_async_read(get_noc_addr(shortcut >> 16, shortcut & 65535, *counter), get_write_ptr(0), 64 * tiles);
+            noc_async_read_barrier();
+            cb_push_back(0, tiles);
+        } else {
+            wait_for(1, 1);
+            get<0, tiles>(input);
+        }
         tape.mark(1);
     }
     if constexpr (role == shared) {
