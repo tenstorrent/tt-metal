@@ -137,7 +137,6 @@ inline void calculate_sfpu_binary(
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
     constexpr bool round_div_to_bf16 = BINOP == BinaryOp::DIV && !is_fp32_dest_acc_en;
     [[maybe_unused]] constexpr float nan = std::numeric_limits<float>::quiet_NaN();
-    [[maybe_unused]] constexpr std::int32_t kAbsMask = 0x7FFFFFFF;
     [[maybe_unused]] constexpr std::int32_t kInfBits = 0x7F800000;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -190,7 +189,7 @@ inline void calculate_sfpu_binary(
             // Flat v_ifs, not one `||` condition.
             v_if(in1 < 0.0f) { result = nan; }
             v_endif;
-            v_if((sfpi::as<sfpi::vInt>(in1) & kAbsMask) > kInfBits) { result = nan; }
+            v_if(sfpi::as<sfpi::vInt>(sfpi::setsgn(in1, 0 /*sign*/)) > kInfBits) { result = nan; }
             v_endif;
         } else if constexpr (BINOP == BinaryOp::NEXTAFTER || BINOP == BinaryOp::NEXTAFTER_BF16) {
             // Step in0 one representable value toward in1 on its bit pattern: consecutive floats of one

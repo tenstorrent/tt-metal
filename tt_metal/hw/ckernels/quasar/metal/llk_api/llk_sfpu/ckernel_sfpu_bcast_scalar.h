@@ -34,10 +34,13 @@ namespace sfpu {
 
 constexpr std::uint32_t BCAST_SCALAR_VECTOR_STRIDE = 2;  // DEST address units per sfpi vector
 constexpr std::uint32_t BCAST_SCALAR_GROUP = 4;          // vectors per SFPLOAD / SFPMUL / SFPSTORE group
+constexpr int BCAST_SCALAR_VECTORS_PER_FACE = 8;         // sfpi vectors per 16x16 face
 
 // LREG14 as an operand (read-only from instructions; written through SFPCONFIG only).
 constexpr std::uint32_t BCAST_SCALAR_LREG_PARKED = 14;
 static_assert(BCAST_SCALAR_LREG_PARKED == p_sfpconfig::PROG_CONST_LREG14, "SFPCONFIG index and LREG index agree");
+// SFPCONFIG with instr_mod1 = 0 reads row 0 of LREG0, so the scalar has to be spread there.
+static_assert(BCAST_COL_LREG_BCAST == p_sfpu::LREG0, "the scalar spread must land in LREG0, which SFPCONFIG reads");
 
 /**
  * @brief Init for the parked-scalar multiply: nothing beyond the common SFPU init.
@@ -97,7 +100,7 @@ inline void _mul_bcast_scalar_group_(const std::uint32_t addr) {
 // parity (the convention of every SFPU body), so 2 iterations are rows 0..3 of the face and 8 the whole face.
 template <int ITERATIONS>
 inline void _mul_bcast_scalar_face_(const std::uint32_t face_addr) {
-    static_assert(ITERATIONS >= 1 && ITERATIONS <= 8, "1..8 vectors per face");
+    static_assert(ITERATIONS >= 1 && ITERATIONS <= BCAST_SCALAR_VECTORS_PER_FACE, "1..8 vectors per face");
     if constexpr (ITERATIONS > static_cast<int>(BCAST_SCALAR_GROUP)) {
         _mul_bcast_scalar_group_<BCAST_SCALAR_GROUP>(face_addr);
         _mul_bcast_scalar_group_<ITERATIONS - BCAST_SCALAR_GROUP>(
