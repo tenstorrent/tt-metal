@@ -1051,7 +1051,7 @@ def sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity=None, program_conf
     """NWT R1 / SPM (DESIGN.md §2.43 R1): ttnn.sparse_matmul's arguments, planned and run natively (no conversion).
 
     input_tensor_b: the experts [1, E, K, N] (TILE 32x32, natural or transposed tiles, or 32x16 tiles (SPM7-T16: with
-       a 32x32-tile activation, the output in [32, 16] tiles, bf16 / fp32 outputs), bf16 / bf8 / bf4 / fp32; DRAM
+       a 32x32-tile activation, the output in [32, 16] tiles), bf16 / bf8 / bf4 / fp32; DRAM
        interleaved, DRAM HEIGHT_SHARDED by expert, or L1 interleaved or sharded), read in place as a batched weight. Modes as ttnn.sparse_matmul:
        b-sparse (a [A.., M, K], sparsity [A.., 1, E], output [A.., 1, E, M, N]), a-sparse (a [A.., M, K] with
        A.. = A' x E batches, sparsity over them, output [A.., M, N]), both (a [1, E, M, K], sparsity [1, 1, 1, E], output

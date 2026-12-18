@@ -14127,15 +14127,32 @@ cmp_sp16.py).
   tw 32 every term is as before (the dense picks and the 39 sparse audit cases are unchanged, below).
 - **Refused, with the reason (ValueError before any device work; `fallback=True` runs ttnn.sparse_matmul).** (a) an
   activation in tiles below 32 rows (an output tile [th, 16]: not taken by NAT8's 1D / 2D either; no retile of tiny
-  tiles, T-2 / T-3); (b) transposed 32x16 tiles (no transposed in1 32x16 MOP on Blackhole, §2.73 (a)); (c) bf8 / bf4
-  outputs (NAT8-2, §2.73), kept: BFP_PROBE. The debug hook SP_T16_BFPO=1 serves them for the probe.
+  tiles, T-2 / T-3); (b) transposed 32x16 tiles (no transposed in1 32x16 MOP on Blackhole, §2.73 (a)).
+- **bf8 / bf4 outputs: served (unlike NAT8's 1D / 2D, §4 NAT8-2).** The sparse program's output and zero CBs step by
+  the 64 B-aligned page (576 / 320 B for [32, 16] bf8 / bf4) and its writer moves whole pages (AMM_OUT_TB, SPM2's
+  block-float tiny-tile path), so the posted-write fence reads a 64 B-aligned window of each bank's last page; NAT8-2's
+  fault was the dense writers' 32 B-off read-back of 544 / 288 B pages (found by NAT15, AMM_OW_A64). First refused,
+  probed behind a debug hook (SP_T16_BFPO, removed): Galaxy 294605, 4 / 4 probe cases (b / a, bf8 / bf4) right and 8
+  calls identical, plain and under FABRIC_BIT=1; then served (test_sparse_t16_bfp_out, the race's t16_bf8o /
+  t16_bf4o).
 - **Offline gates (scratchpad/spm6/t16/g, base 61ec0fb8a99 vs this tree):** dense picks 0 / 332 + 0 / 498 changed,
   both runs identical (determinism), planning max 0.076 s; 551 accuracy identical (stamped -0.009 / 0.064, solved
   +0.004 / 0.055); krn audit 0 / 830 exposed fabric off and FABRIC_BIT=1, no diff vs base; sparse audit (K18 check on)
   39 / 39 OK fabric off and on, no diff vs base; 13 32x16 sparse cases (b / a / ab / idx / bias / cap / L1 / height-
   sharded / fp32 output / DRAM-sharded output, QB2 and Galaxy columns) 0 / 13 exposed fabric off and on, K18 OK, doors
   OK, posted output with the fence, deterministic, plan + build + audit <= 51 ms a case.
-- **Device:** DEVICE_T16.
+- **Device, round 1 (tree d8adb4dd6cb = this code with the bf8 / bf4 refusal and the probe hook, on head bd8d8f8159e).**
+  QB2 294606 (qb2-120-p01t01): test_automatmul_sparse.py's other 86 tests passed (1 skipped), unchanged; ABBA (one
+  process per arm, tt a / amm a / amm b / tt b; tt-metal: its model config and a small config sweep, the best one):
+  amm / tt-best sustained us, t16_q36_gu_b8 (b-sparse, E 64, K 2048, N 1024, bf4, M 8) 324.7 / 454.1 (0.715),
+  t16_g4_gu_dec (E 32, K 2816, N 1408, bf8, M 1) 134.35 / 152.0 (0.884), t16_glm_dn (a and b sparse, E 72, K 256,
+  N 4096, bf8 HiFi2 fp32, M 32, DRAM output) 417.8 / 609.2 (0.686), PCC 0.9999-0.99999 both sides. Galaxy 294605
+  (bh-glx-110-a09u02): the 32x16 tests 63 / 64, plain and FABRIC_BIT=1 (the one: a test bug, bf8 activation with the
+  default output dtype = bf8, then refused; fixed); the other 86 passed / 1 skipped, plain and FAB; race (sp_race16.py:
+  100k producer calls a case, both consumer NoCs, planted check 1) 8 cases (b, grouped b, a, ab, indexed, compact,
+  bf16 experts at N 1040, fp32 output) 0 mismatches of 6.0 M checked runs per NoC, plain and FAB; ABBA 331.8 / 452.5
+  (0.733), 133.9 / 156.5 (0.856), 421.1 / 611.3 (0.689). Every 32x16 cell is below tt-metal's best on both platforms.
+- **Device, round 2 (tree 68675b21df1: bf8 / bf4 outputs served).** ROUND2.
 
 ## 3. Rejected or removed: do not retry
 
@@ -16491,7 +16508,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 
 - **NAT6-2: weight tiles 32x16 (closed by NAT8, §2.73).** Native in the 1D / 2D programs (output in [32, 16] tiles).
   Left: the configurations §2.73 refuses (bias, transpose_b / transposed tiles, tiny-tile or L1-sharded I/O,
-  batched / sparse / collective weights), each with tt-metal's behaviour from the NAT8 probe.
+  batched / sparse / collective weights), each with tt-metal's behaviour from the NAT8 probe. sparse_matmul's experts in
+  32x16 tiles: native since SPM7-T16 (§2.79), bf8 / bf4 outputs included.
 - **NAT8-2: block-float outputs with 32x16 weight tiles (refused, §2.73).** tt-metal serves them (bf8 0.99994, bf4
   0.98437). Fix: output CB pages DRAM-aligned (576 / 320 B) and every writer's L1 offset by the page size; then the
   race and a die-to-die check under the fabric bit.
