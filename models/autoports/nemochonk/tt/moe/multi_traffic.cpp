@@ -103,6 +103,13 @@ void shortcut(uint32_t u, uint32_t src, uint32_t scores, uint32_t selected) {
     noc_async_read(row(u, get_arg_val<uint32_t>(peer_arg + 1)), get_write_ptr(res), 36864);
     noc_async_read(gamma.get_noc_addr(0), get_write_ptr(norm), 6144);
     noc_async_read(bias.get_noc_addr(0), buf, 2048);
+#ifdef NEMO_PADDED_ROUTE
+    constexpr auto p = TensorAccessorArgs<b.next_compile_time_args_offset()>();
+    const auto positions = TensorAccessor(p, get_arg_val<uint32_t>(peer_arg + 4), 128);
+    // The 6144 B scratch contains a bias tile, a score tile and the
+    // 128 B route record. The next two cache lines are private to us.
+    noc_async_read(positions.get_noc_addr(0), buf + 4224, 128);
+#endif
     auto scaler = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(scale));
     for (uint32_t i = 0; i < 512; ++i) {
         scaler[i] = i % 128 < 8 ? 0x3f803f80 : 0;
@@ -118,9 +125,23 @@ void shortcut(uint32_t u, uint32_t src, uint32_t scores, uint32_t selected) {
     signal(coord, 1);
     noc_async_atomic_barrier();
     wait(2, 1);
-    noc_async_read(row(u, scores), buf + 2048, 2048);
-    noc_async_read_barrier();
-    select_experts(buf);
+#ifdef NEMO_PADDED_ROUTE
+    invalidate_l1_cache();
+    if (reinterpret_cast<const volatile tt_l1_ptr int32_t*>(buf + 4224)[u] < 0) {
+        // An inactive lane emits no token. Its weights are zero, and
+        // every slot uses the same cacheable stripe, including W2.
+        auto record = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf + 4096);
+        for (uint32_t i = 0; i < 32; ++i) {
+            record[i] = 0;
+        }
+        asm volatile("fence" ::: "memory");
+    } else
+#endif
+    {
+        noc_async_read(row(u, scores), buf + 2048, 2048);
+        noc_async_read_barrier();
+        select_experts(buf);
+    }
     noc_async_write(buf + 4096, row(u, selected), 128);
     noc_async_write_barrier();
     signal(coord, 7);

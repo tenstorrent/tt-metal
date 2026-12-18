@@ -40,7 +40,7 @@ class Group:
         self.cores = ranges([w[0] for w in workers])
         self.peers = coords(mesh, [w[0] for w in workers])
 
-    def fragment(self, layer, b, rows, routers, storage, depth, pipeline, reuse, striped):
+    def fragment(self, layer, b, rows, routers, storage, depth, pipeline, reuse, striped, positions):
         role = self.role
         tile_out = layer.tail_tiles and role == SHARED and rows >= 8
         striped = striped and role in (GATE, LATENT)
@@ -50,6 +50,7 @@ class Group:
         rt, wt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         row_xy = b.rows[:rows]
         parallel = self.shortcut is not None
+        masked = parallel and positions is not None
         if parallel:
             assert role == EXPERT and n == 1 and layer.correction and layer.precise
             assert self.shortcut.dtype == ttnn.float32
@@ -67,6 +68,9 @@ class Group:
                 layer.router.gamma.buffer_address(),
                 layer.router.bias.buffer_address(),
             ]
+            if masked:
+                ct += ttnn.TensorAccessorArgs(positions).get_compile_time_args()
+                route_args.append(positions.buffer_address())
         else:
             config, scalars, ct, route_args = compute(), [], [], []
         peers = self.peers if role == SHARED else routers
@@ -146,6 +150,7 @@ class Group:
                 )
                 + ([("NEMO_MOE_TILED_OUT", "1")] if tile_out else [])
                 + ([("NEMO_GATE_CORRECTION", "1")] if correction or parallel else [])
+                + ([("NEMO_PADDED_ROUTE", "1")] if masked and name == "traffic" else [])
                 + ([("NEMO_PARALLEL_SHORTCUT", "1"), ("NEMO_FP32_IN", "1"), ("EXACT_MIX", "1")] if parallel else []),
                 runtime_args=values,
                 config=config,
@@ -300,8 +305,25 @@ class Routes:
         return cbs, [read, mix]
 
 
-def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, profile=False, reuse=0, striped=False):
+def bind_moe(
+    layer,
+    b,
+    site,
+    old,
+    res,
+    out,
+    batch,
+    *,
+    depth=4,
+    pipeline=False,
+    profile=False,
+    reuse=0,
+    striped=False,
+    positions=None,
+):
     parallel = layer.parallel_shortcut and batch >= 8
+    if positions is not None:
+        assert parallel and reuse and tuple(positions.shape) == (1, 32)
     mode = layer.reader_mode if layer.reader_mode is not None else (5 if batch == 16 else 0)
     assignments, routers = placement(b, 1 if parallel else min(batch, 4), mode)
     groups = [Group(layer.mesh, i, cores) for i, cores in enumerate(assignments)]
@@ -329,7 +351,7 @@ def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, p
             router.fragment(layer, b, batch, old, storage, down.peers + gate.peers + up.peers, up if parallel else None)
         )
         for group in groups:
-            add(group.fragment(layer, b, batch, router.peers, storage, depth, pipeline, reuse, striped))
+            add(group.fragment(layer, b, batch, router.peers, storage, depth, pipeline, reuse, striped, positions))
         if layer.batch_routing:
             for desc in kernels:
                 if desc.kernel_source in (str(HERE / "multi_route.cpp"), str(HERE / "multi_traffic.cpp")):
@@ -371,6 +393,7 @@ def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, p
         *layer.down,
         *storage,
         *b.tensors(site, moe=True),
+        *([positions] if positions is not None else []),
         out,
     ]
     return lambda: ttnn.generic_op(tensors, plan), dict(

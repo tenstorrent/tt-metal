@@ -211,6 +211,7 @@ class Model:
                     dst,
                     batch,
                     reuse=layer.reuse_window(batch),
+                    positions=positions if layer.padded_route and batch >= 8 else None,
                     striped=layer.striped,
                     pipeline=layer.pipeline and batch >= 8,
                 )

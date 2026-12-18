@@ -45,6 +45,48 @@ def validate(batch, view, gold, pos, bias):
     return good
 
 
+def padded_check(model, b, args, pos, reference, settings):
+    """Keep every active TP replica exact, including lanes after holes."""
+    from ..runtime import Runtime
+
+    rt = Runtime(model.mesh, sampler=False)
+    positions = rt.zeros(1, 32)
+    batch = args[-1]
+    assert batch in (8, 16) and settings["reuse"]
+
+    def outputs(view):
+        return [
+            ring.tile_rows_to_flat(ttnn.to_torch(t), batch * 3 * 3072).reshape(batch, -1).clone()
+            for t in ttnn.get_device_tensors(view["output"])
+        ]
+
+    base = outputs(reference)
+    expected = unpack(reference["selected"], batch).view(torch.int32)[:, :10].clone()
+    op, view = bind_moe(model, b, 0, *args, positions=positions, **settings)
+    other, _ = bind_moe(model, b, 1, *args, positions=positions, **settings)
+    index = torch.arange(batch)
+    for active in (
+        index >= 0,
+        index <= batch // 2,
+        index < batch - 1,
+        index % 3 != 0,
+        index == batch - 1,
+        index < 0,
+        index >= 0,
+    ):
+        mask = torch.full((1, 32), -1, dtype=torch.int32)
+        mask[0, :batch][active] = pos[:batch][active].int()
+        rt.put(positions, mask)
+        us = traced_us(model.mesh, lambda: (op(), other()), group=2) / 2
+        routes = unpack(view["selected"], batch).view(torch.int32)
+        assert torch.equal(routes[active, :10], expected[active])
+        assert not routes[~active, :10].count_nonzero() and not routes[~active, 16:26].count_nonzero()
+        for actual, ref in zip(outputs(view), base, strict=True):
+            assert torch.equal(actual[active], ref[active])
+            assert actual.isfinite().all()
+        print("padded", active.int().tolist(), round(us, 3), "us", flush=True)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("folder", type=Path)
@@ -52,6 +94,7 @@ def main():
     p.add_argument("--layers", nargs="+", type=int, default=[5])
     p.add_argument("--batches", nargs="+", type=int, default=[2, 4, 8, 16])
     p.add_argument("--routing", nargs="+", type=int, choices=range(16), default=[MoE.batch_routing])
+    p.add_argument("--padded", action="store_true")
     p.add_argument("--profile", action="store_true")
     p.add_argument("--depth", nargs="+", type=int, default=[4])
     p.add_argument("--pipeline", nargs="+", type=int, choices=[0, 1], default=[0])
@@ -171,6 +214,16 @@ def main():
                         us = traced_us(mesh, lambda: (op(), other()), group=2) / 2
                         print(f"layer {index} B{batch} {us:.3f} us depth={depth} pipeline={pipeline}")
                         assert validate(batch, view, gold, pos[:batch], bias)
+                        if a.padded:
+                            assert not a.profile
+                            padded_check(
+                                model,
+                                b,
+                                args,
+                                pos,
+                                view,
+                                dict(depth=depth, pipeline=pipeline, reuse=reuse, striped=striped),
+                            )
                         if a.profile:
                             marks = (
                                 unpack(view["selected"], batch)[0].view(torch.int32)[32 : 32 + 9 * 16].reshape(9, 16)

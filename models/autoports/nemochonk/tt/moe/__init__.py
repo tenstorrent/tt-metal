@@ -272,6 +272,7 @@ class MoE:
     correction = True
     pipeline = True
     parallel_shortcut = True
+    padded_route = False
     row_activation = True
     tagged_reads = 0
     bank_mode = None

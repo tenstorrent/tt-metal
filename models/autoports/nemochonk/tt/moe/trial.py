@@ -31,6 +31,7 @@ def main():
     p.add_argument("--cache-level", type=int, choices=range(3), default=MoE.cache_level)
     p.add_argument("--pipeline", action=argparse.BooleanOptionalAction, default=MoE.pipeline)
     p.add_argument("--overlap-gdp", action=argparse.BooleanOptionalAction, default=Model.overlap_gdp)
+    p.add_argument("--padded-route", action=argparse.BooleanOptionalAction, default=MoE.padded_route)
     p.add_argument("--parallel-shortcut", action=argparse.BooleanOptionalAction, default=MoE.parallel_shortcut)
     p.add_argument("--row-activation", action=argparse.BooleanOptionalAction, default=MoE.row_activation)
     p.add_argument("--tail-tiles", action=argparse.BooleanOptionalAction, default=MoE.tail_tiles)
@@ -123,6 +124,7 @@ def main():
     MoE.input_groups = a.input_groups
     MoE.pipeline = a.pipeline
     MoE.parallel_shortcut = a.parallel_shortcut
+    MoE.padded_route = a.padded_route
     MoE.row_activation = a.row_activation
     MoE.tail_tiles = a.tail_tiles
     MoE.correction = a.correction
