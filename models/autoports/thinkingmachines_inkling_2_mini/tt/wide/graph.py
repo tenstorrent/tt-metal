@@ -160,6 +160,7 @@ class Workspace:
             records=records,
             low_a="INK_MOE_LOW_A" in self.variant,
             precise_situ="INK_MOE_SITU" in self.variant,
+            precise_norm="INK_MOE_NORM" in self.variant,
             fast=(
                 3
                 if "INK_WIDE_OVERLAP" in self.variant
