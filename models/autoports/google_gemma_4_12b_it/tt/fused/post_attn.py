@@ -191,7 +191,7 @@ def build_program(
     batch,
     ready_sem,
     full=True,
-    block_tiles=0,
+    block_tiles=20,
     num_bufs=12,
     fidelity=ttnn.MathFidelity.HiFi2,
     layer_scalar=None,

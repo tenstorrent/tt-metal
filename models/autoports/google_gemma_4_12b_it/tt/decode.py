@@ -83,11 +83,16 @@ def make_bucket(mesh, cfg: Gemma4Config, B, th):
 
 FUSED_ATTN = os.environ.get("GEMMA4_FUSED_ATTN", "1") == "1"  # P2 (fused/attn.py); 0: stock SDPA + concat ops
 # P2 also writes the step's new K/V rows into the paged cache (replaces the two paged_update_cache ops)
-P2_KVUPD = os.environ.get("GEMMA4_P2_KVUPD", "1") == "1"
+# Off: experimental. With the enlarged kernel-config ring the two paged_update_cache programs cost ~0.02-0.07 ms/step
+# at b1 and the fused write made b16 0.25-0.5 ms slower; its cache rows also differ from paged_update_cache's
+# (tests/test_attn.py AT_UPD=1 fails, decode KL 0.0325 vs 0.0206). Kept for the record, see REPORT.md attempts.
+P2_KVUPD = os.environ.get("GEMMA4_P2_KVUPD", "0") == "1"
 # P4 weight ring depth in blocks per worker (at most 12: one NoC transaction id each): deep enough to keep DRAM streaming through the all-reduce /
 # all-gather waits between its matmul stages
 P4_NBUF = int(os.environ.get("GEMMA4_P4_NBUF", "12"))
-P4_BLOCK = int(os.environ.get("GEMMA4_P4_BLOCK", "0"))  # tiles per ring block (0: largest that divides every stage)
+P4_BLOCK = int(
+    os.environ.get("GEMMA4_P4_BLOCK", "20")
+)  # tiles per ring block (measured best at 24 workers; 0: largest that divides every stage)
 ABLATE = set(filter(None, os.environ.get("DM_ABLATE", "").split(",")))  # timing ablations (test_decode_model)
 
 

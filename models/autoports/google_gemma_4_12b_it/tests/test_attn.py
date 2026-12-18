@@ -4,7 +4,7 @@ whatever the batch); traced timing of both.
 
 Usage: python tests/test_attn.py   env: AT_B ("1,4,16"), AT_KIND ("sliding,global"), AT_MAXPOS (per kind, default
        "5000,40000"), AT_TIME (traced iterations, 0 = skip), AT_SPLITS / AT_CHUNK (override the kind's defaults), AT_KSCALE (key std, default 0.3),
-       AT_NW (max workers), AT_VW (0: V read by the reader too), AT_RB (reads per barrier), AT_TH (q-row tile height), AT_UNIFORM=1 (all users near maxpos), AT_UPD (1: P2 also writes the step's new K/V rows; checked
+       AT_NW (max workers), AT_VW (0: V read by the reader too), AT_RB (reads per barrier), AT_TH (q-row tile height), AT_UNIFORM=1 (all users near maxpos), AT_UPD (default 0; 1: P2 also writes the step's new K/V rows; checked
        bitwise against paged_update_cache), AT_PROF=1 (2 eager calls per case, read by the device profiler: run under python -m tracy)
 """
 import os
@@ -74,7 +74,7 @@ def run_kind(mesh, cfg, kind, batches, maxpos, iters):
     vd = ttnn.to_torch(v_d, mesh_composer=comp)[:N].float()
     perm = torch.randperm(N)[: Bmax * nblk].reshape(Bmax, nblk).to(torch.int32)
     qall = torch.randn(Bmax, 8, hd).bfloat16()
-    upd = os.environ.get("AT_UPD", "1") == "1"
+    upd = os.environ.get("AT_UPD", "0") == "1"
     knew = (torch.randn(Bmax, nkv, hd) * float(os.environ.get("AT_KSCALE", "0.3"))).bfloat16()
     vnew = torch.randn(Bmax, nkv, hd).bfloat16()
     posall = positions(Bmax, maxpos, win, 11)
