@@ -113,3 +113,11 @@ Next step, exactly:
    `ttp obligation receipt o1133 "<evidence>" --milestone anchor-key-landed`; `tp-commit --check`; result.json.
 3. Not pushed: read the last lines of the push log, fix, and push again (a changed head needs the ponytail verdict
    on the new head).
+
+## Landed, 17:15 PST 2026-12-17
+
+- `ttp push` landed af5c0ae0ab62079bbbcfb46cfb02e239dcf5a1d7 on origin/ltx-rt (5a288021fcf4..af5c0ae0ab62, its 4 checks
+  passed on yyz2-c31u02).
+- `landed:` note posted 17:15 PST; obligation o1133 receipt for milestone anchor-key-landed recorded.
+- Nothing is left to run. Follow-ups are in result.json: the default-on change after ltx-rt-mac's look, the two
+  review notes on anchor_fade.py, and the cause in the latents (not part of the key).
