@@ -112,9 +112,10 @@ class Magi2Config:
     text_max_length: int = 7000
     ref_image_type: str = "original"  # reference images: long edge = the clip's long side ("original") or 320 x 320
     # The most reference-image tokens (latent tokens + one special token per image) a call takes at full size with all
-    # models resident. Provisional (the capacity sweep sets it): 12 original-size 16:9 images (30 x 56 latents), past
-    # the 10 the pricing table runs; with the phase-1 memory fixes the MoE peak at 2 images leaves 2.5 GiB free.
-    ref_max_tokens: int = 12 * (1 + 30 * 56)
+    # models resident, lossless: test_ref_image_capacity (job 291584) fit 16 square "original" images (56 x 56 latents,
+    # 112,640 rows per sequence with a 4,096-row prompt) and not 18; 14 leaves room for the 8,192-row prompt bucket.
+    # That is 26 original-size 16:9 images (30 x 56).
+    ref_max_tokens: int = 14 * (1 + 56 * 56)
 
 
 @dataclass
