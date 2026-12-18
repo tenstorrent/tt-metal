@@ -56,6 +56,33 @@ FORCE_INLINE void sift_root(int32_t* k, uint32_t* id, int32_t kk, uint32_t ii, u
     id[pos] = ii;
 }
 
+// heap with few real entries (pruned scan) -> sorted best first, empty slots last: insertion sort of the real
+// entries only (cost ~n^2 for n real entries)
+FORCE_INLINE void compact_sort(uint32_t addr) {
+    int32_t* k = reinterpret_cast<int32_t*>(addr);
+    uint32_t* id = reinterpret_cast<uint32_t*>(addr + 128);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < K; i++) {
+        const int32_t kk = k[i];
+        const uint32_t ii = id[i];
+        if (kk == KEY_MIN && ii == 0xFFFFFFFFu) {
+            continue;
+        }
+        uint32_t p = n++;
+        while (p > 0 && better(kk, ii, k[p - 1], id[p - 1])) {
+            k[p] = k[p - 1];
+            id[p] = id[p - 1];
+            p--;
+        }
+        k[p] = kk;
+        id[p] = ii;
+    }
+    for (uint32_t i = n; i < K; i++) {
+        k[i] = KEY_MIN;
+        id[i] = 0xFFFFFFFFu;
+    }
+}
+
 // heap (worst at root) -> sorted best first, in place
 FORCE_INLINE void heap_sort(uint32_t addr) {
     int32_t* k = reinterpret_cast<int32_t*>(addr);

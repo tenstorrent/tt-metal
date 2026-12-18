@@ -405,6 +405,14 @@ def report_ts(st, plan, B):
         print(
             f"  scan done min/med/max {rel(br[lm,5].min()):.1f}/{rel(np.median(br[lm,5])):.1f}/{rel(br[lm,5].max()):.1f}; lists sent max {rel(br[lm,6].max()):.1f}"
         )
+        slow = sorted(range(len(lm)), key=lambda i: -br[lm[i], 5])[:4]
+        print(
+            "  slowest scans (x, y, bank: stream done / scan done): "
+            + ", ".join(
+                f"({plan.lm[i][0]},{plan.lm[i][1]},b{plan.lm[i][2]}: {rel(nc[lm[i],3]):.0f}/{rel(br[lm[i],5]):.0f})"
+                for i in slow
+            )
+        )
         if getattr(plan, "bound", 0):
             bd = ci[plan.bd]
             print(

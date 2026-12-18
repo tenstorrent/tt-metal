@@ -452,10 +452,15 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(ca(A_BDX), ca(A_BDY), get_semaphore(SEM_BDN)), 1);
         }
         // small batches: sort the lists so the merger can stop early in each list
-        const bool sorted = B <= SORT_B;
-        if (sorted) {
+        // pruned lists hold few real entries: compact-sort them (cheap), so the merger can stop early too
+        const bool sorted = B <= SORT_B || bon;
+        if (B <= SORT_B) {
             for (uint32_t r = 0; r < B; r++) {
                 lm::heap_sort(cand + r * lm::LIST_BYTES);
+            }
+        } else if (bon) {
+            for (uint32_t r = 0; r < B; r++) {
+                lm::compact_sort(cand + r * lm::LIST_BYTES);
             }
         }
         stamp<cb_ts>(5);
