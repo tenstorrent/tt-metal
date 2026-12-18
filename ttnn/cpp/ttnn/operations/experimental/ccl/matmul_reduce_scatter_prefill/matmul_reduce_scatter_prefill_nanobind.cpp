@@ -96,6 +96,8 @@ void bind_matmul_reduce_scatter_prefill(nb::module_& mod) {
                 room for an L1 output it allocates.
             use_column_major_ccl (bool, optional): put the CCL port cores in the last grid column instead of the first
                 row, so the matmul keeps every row. Defaults to False.
+            dedicated_read_noc (bool, optional): read W on the reader's NoC0 as well, never on the writer's NoC1.
+                Defaults to False (the measured per-shape NoC choice).
 
         Returns:
             ttnn.Tensor: bfloat16 TILE output, the scattered dim divided by the group size.
@@ -116,7 +118,8 @@ void bind_matmul_reduce_scatter_prefill(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("output_tensor") = nb::none(),
         nb::arg("l1_headroom") = nb::none(),
-        nb::arg("use_column_major_ccl") = false);
+        nb::arg("use_column_major_ccl") = false,
+        nb::arg("dedicated_read_noc") = false);
 
     mod.def(
         "_matmul_reduce_scatter_prefill_last_plan",
