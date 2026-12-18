@@ -5,7 +5,16 @@
 // Within each period the primary lane takes one extra group. The next
 // unvisited ID is also the completion watermark used by the sum workers.
 namespace assignment {
-constexpr uint32_t lanes = MOE_PAIRS ? 24 : 3;
+// Modes 1/2 use a single producer per expert. 3..6 permit several
+// groups in flight, with 1, 2, 4 or 8 DRAM banks per producer.
+#if MOE_PAIRS >= 3
+constexpr uint32_t banks = 1 << (MOE_PAIRS - 3);
+#else
+constexpr uint32_t banks = MOE_PAIRS ? 8 : 1;
+#endif
+constexpr uint32_t owners = 8 / banks;
+constexpr uint32_t lanes = 3 * banks;
+inline uint32_t source(uint32_t bank, uint32_t b) { return bank / banks * banks + (bank + b) % banks; }
 constexpr uint32_t rounds = MOE_BALANCE;
 constexpr uint32_t period = rounds * lanes + 1;
 static_assert(!MOE_PAIRS || !rounds);

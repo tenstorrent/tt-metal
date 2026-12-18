@@ -1,4 +1,4 @@
-Current item: Repair million-context accuracy and isolate the compression penalty | Started 2026-12-18T07:08:32Z | Next: Compare nearest rounding, ordered lookup, and KV layouts | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Test expert group widths with local bank reads | Started 2026-12-18T07:11:12Z | Next: Verify reduced-precision cache source and apply bounded correction | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -722,3 +722,7 @@ SWE build support, 0.15 h budget plus unattended local builds. 41/100 instances 
 07:08 UTC. Estimate 0.07 h to bound the paired kernel's 6969 µs problem. With 288 bursts per core, 24.2 µs/burst vs 9.8 µs ideal. Isolate weight reads, activations, transfers and individual matrix chains by job-specific timing variants without changing the complete program.
 
 07:08 UTC. **Open accuracy defect.** Compact KV with the million-context page table on 60c32a41f3 1797577595 gives short 0.002787/0.004817/98.76%, after 128 prefilled 0.001188/0.003410/98.87%, long 0.003207/0.008323/99.17% and agent 0.002284/0.009916/99.02%. The mean exceeds 0.003 at 32K. The first 128 long positions reach 0.007429/0.03936. 32K normal configuration still at 0.001832. Separate cache and merge-order effects. Test rounding QK and affine coefficients before FPU (~0.20 h, .001813→.000793 predicted relative gated error), and probe bitset ordering for long contexts. Keep original bounds.
+
+07:11 UTC. 1797577747 paired T2048 6975 µs. Timing probes removing both weights 4345, W1 alone 4353, W2 alone 4467, dots 6342, activation and dots 5952, all 1242. Bank migration and traffic cost 2.63 ms vs the 2.78 ms DRAM floor that should overlap compute. Estimate 0.18 h for moving worker pairs to groups of 8/4/2/1 per expert, streaming adjacent banks and using ring credits instead of waiting at each handoff. Target <=4.55 ms. 1797577722 T2048 row MOP W1/W2/both 4753/4812/4791 vs 4808 baseline, exact, W1 saving 55 µs. 1797577698 DSA key lookahead with 384 pieces 4.200/5.540/6.808/9.572 µs per row at 2048/16384/30720/31744. 1797577772 14.074/41.100 at 131072/1048064.
+
+07:11 UTC. Estimate 0.18 h. On short layer goldens CPU attention output error from compact KV vs BF16 ~0.00965. Hardware packs ties away from zero, amplifying the largest quantized channels. Correct ties to even at insertion (~0.00870 projected error), unchanged bytes. Require exact encoder comparison on board plus end-to-end fp32. Also probe neighboring GDP workers sharing alternating K blocks to save 0.15–0.35 ms per T2048 (~0.2 h).

@@ -3,6 +3,8 @@
 
 import ttnn
 
+TIES_EVEN = False
+
 
 def allocate(mesh, pages, block_size):
     """Each pair of slots occupies one raw 1088-byte packer tile."""
@@ -31,4 +33,7 @@ def configure(kv, cores, buffers, tiles, peer=None):
         if index == 47 and peer is not None:
             formats.append(ttnn.CBFormatDescriptor(buffer_index=peer, data_format=ttnn.bfloat8_b, page_size=page))
         buffers.append(ttnn.CBDescriptor(total_size=count * page, core_ranges=cores, format_descriptors=formats))
-    return [("BFP8_CACHE", "1"), ("PRECISE_BFP8", "1")]
+    options = [("BFP8_CACHE", "1"), ("PRECISE_BFP8", "1")]
+    if TIES_EVEN:
+        options.append(("KV_TIES_EVEN", "1"))
+    return options

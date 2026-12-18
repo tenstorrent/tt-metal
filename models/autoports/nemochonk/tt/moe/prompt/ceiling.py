@@ -72,7 +72,7 @@ def main():
     parser.add_argument(
         "--partition", action="store_true", help="Three-way pipelines. Additional mask 256 suppresses W1 activation"
     )
-    parser.add_argument("--pairs", type=int, choices=(0, 1, 2), default=0)
+    parser.add_argument("--pairs", type=int, choices=range(7), default=0)
     parser.add_argument("--masks", type=int, nargs="+", default=[0, 1, 2, 3, 4, 7])
     args = parser.parse_args()
     torch.set_num_threads(4)

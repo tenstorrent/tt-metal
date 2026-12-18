@@ -6,6 +6,7 @@ import runpy
 import sys
 
 from ...gdp.mixer import ProjectionPair
+from .. import cache
 from .stage import DSA, norm_strip
 
 
@@ -17,6 +18,7 @@ def main():
     projections.add_argument("--l1-projections", action="store_true")
     projections.add_argument("--l1-qnorm", action="store_true")
     p.add_argument("--long-shards", type=int, choices=(4, 6))
+    p.add_argument("--kv-ties-even", action=argparse.BooleanOptionalAction, default=cache.TIES_EVEN)
     options = (
         "hybrid",
         "hybrid_native",
@@ -45,6 +47,10 @@ def main():
         "check",
         choices=(
             "tt.audit",
+            "tt.dsa.check",
+            "tt.dsa.check_fused",
+            "tt.dsa.prefill.check",
+            "tt.dsa.prefill.check_dynamic",
             "tt.bench_prompt",
             "tt.dsa.prefill.check_windows",
             "tt.dsa.prefill.check_schedule",
@@ -57,6 +63,7 @@ def main():
     )
     p.add_argument("arguments", nargs=argparse.REMAINDER)
     a = p.parse_args()
+    cache.TIES_EVEN = a.kv_ties_even
     if a.qnorm_workers:
         DSA.norm_cores = norm_strip(a.qnorm_workers)
     if a.split_merge and not a.long_shards:

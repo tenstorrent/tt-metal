@@ -183,6 +183,13 @@ class ProjectionPair:
         cached = dedicated and rows >= 512 and bool(self.mode & 262144)
         assert up_layout is None or cached
         paired = bool(cached and self.mode & 1048576)
+        share = (self.mode >> 27) & 3 if sync.streaming and paired else 0
+        if share:
+            assert share <= 2 and self.mode & 524288 and not self.mode & 33554432
+            assert up_layout is None and len(self.workers) == 32 and not pair.head_waves
+            # W1 and W2 are on disjoint workers in this schedule.
+            sync.cores.setdefault(1, {}).update({(c.x, c.y): c for c in self.workers})
+            peer_xy = coords(self.mesh, self.workers)
         block_m = 4 if cached else 2 if ordered or self.mode & 32768 else 4
         if helper_outputs:
             assert blocked and first == 1 and stop == 2 and len(helper_outputs) == 32
@@ -278,6 +285,8 @@ class ProjectionPair:
                 if src is not x and norm_xy:
                     deps = [1, *norm_xy]
             deps.extend(gate_xy)
+            if share:
+                deps.append(peer_xy[index ^ 1])
             for i in range(first, stop):
                 deps.extend(sync(c, ("up", "down")[i]))
             wt[c.x][c.y] = [
@@ -335,6 +344,7 @@ class ProjectionPair:
                     else []
                 )
                 + ([("NEMO_PAIR_X", "1")] if paired else [])
+                + ([("NEMO_NEIGHBOR_X", str(share))] if share and name == "io" else [])
                 + (
                     [("NEMO_PAIR_PUBLISH", "1")]
                     if name == "io" and cached and sync.streaming and self.mode & 16777216

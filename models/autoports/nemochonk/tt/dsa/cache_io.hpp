@@ -6,6 +6,40 @@ namespace packed_kv {
 #ifdef BFP8_CACHE
 constexpr uint32_t bytes = 1088;
 
+#ifdef KV_TIES_EVEN
+// The precise packer rounds halfway away from zero. At exponent gap d,
+// the BF16 significand is divided by 2^(d+1). An exact remainder 2^d
+// with an even retained integer is the only case to correct.
+inline uint32_t correct_byte(uint32_t bf, uint32_t exponent, uint32_t raw) {
+    const uint32_t gap = exponent - ((bf >> 7) & 255);
+    const uint32_t half = 1u << (gap & 31);
+    const uint32_t mantissa = 128 | (bf & 127);
+    if (gap <= 7 && (mantissa & (4 * half - 1)) == half) {
+        // A negative half-quantum becomes canonical positive zero.
+        return (raw & 127) <= 1 ? 0 : raw - 1;
+    }
+    return raw;
+}
+
+inline void ties_even(uint32_t input, uint32_t exp, uint32_t data) {
+    auto source = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(input);
+    auto shared = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(exp);
+    auto packed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(data);
+    invalidate_l1_cache();
+    for (uint32_t group = 0; group < 32; ++group) {
+        const uint32_t exponent = shared[group];
+        for (uint32_t k = 4 * group; k < 4 * group + 4; ++k) {
+            const uint32_t lo = source[2 * k];
+            const uint32_t hi = source[2 * k + 1];
+            const uint32_t x = packed[k];
+            packed[k] = correct_byte(lo, exponent, x & 255) | (correct_byte(lo >> 16, exponent, (x >> 8) & 255) << 8) |
+                        (correct_byte(hi, exponent, (x >> 16) & 255) << 16) |
+                        (correct_byte(hi >> 16, exponent, x >> 24) << 24);
+        }
+    }
+}
+#endif
+
 // Write only the row's own half. An adjacent token can be in a different
 // prefill chunk or assigned to another core.
 template <typename Cache>
@@ -31,6 +65,9 @@ inline void store(const Cache& cache, uint32_t slot, uint32_t input, bool active
         const auto packed = get_read_ptr(46);
         const auto exp = (slot % 2) * 32;
         const auto data = 64 + (slot % 2) * 512;
+#ifdef KV_TIES_EVEN
+        ties_even(input, packed + exp, packed + data);
+#endif
         noc_async_write(packed + exp, dst + exp, 32);
         noc_async_write(packed + data, dst + data, 512);
         noc_async_write_barrier();

@@ -38,7 +38,7 @@ def main():
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
     p.add_argument("--group-rows", type=int, choices=(16, 32), default=Pipeline.group_rows)
     p.add_argument("--block", type=int, choices=range(4), default=Pipeline.block)
-    p.add_argument("--pairs", type=int, choices=(0, 1, 2), default=Pipeline.pairs)
+    p.add_argument("--pairs", type=int, choices=range(7), default=Pipeline.pairs)
     p.add_argument("--pack-rows", action=argparse.BooleanOptionalAction, default=Pipeline.pack_rows)
     p.add_argument("--stages", type=int, choices=range(4), default=Pipeline.stages)
     p.add_argument("--partition", action=argparse.BooleanOptionalAction, default=Pipeline.partition)

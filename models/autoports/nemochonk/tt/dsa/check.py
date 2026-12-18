@@ -13,6 +13,7 @@ from ...reference.fp32 import Checkpoint, snapshot_path
 from ..dense import args, flat, ring
 from ..probe import traced_us
 from . import KERNELS, bind
+from . import cache as kv_format
 
 
 def compare(name, actual, expected):
@@ -50,7 +51,8 @@ def pack_cache(kv):
     # The precise Blackhole packer resolves halfway cases away from zero,
     # as in the Metal LLK Hadamard golden. The host encoder uses ties to even.
     units = torch.ldexp(vals.abs(), 6 - exponent[:, None])
-    quantized = (units + 0.5).floor().clamp_max(127).to(torch.uint8)
+    rounded = units.round() if kv_format.TIES_EVEN else (units + 0.5).floor()
+    quantized = rounded.clamp_max(127).to(torch.uint8)
     negative = (vals < 0) & (quantized != 0)
     signed = (quantized | (negative.to(torch.uint8) << 7)).reshape(rows // 2, 1024)
     return torch.cat((shared, signed), 1).view(torch.int32)

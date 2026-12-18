@@ -118,7 +118,7 @@ def main():
     p.add_argument("--layer", type=int, default=5)
     p.add_argument("--groups", type=int, nargs="+", default=[8])
     p.add_argument("--block", nargs="+", type=int, choices=range(4), default=[Pipeline.block])
-    p.add_argument("--pairs", nargs="+", type=int, choices=(0, 1, 2), default=[int(Pipeline.pairs)])
+    p.add_argument("--pairs", nargs="+", type=int, choices=range(7), default=[int(Pipeline.pairs)])
     p.add_argument("--pack-rows", nargs="+", type=int, choices=(0, 1), default=[Pipeline.pack_rows])
     p.add_argument("--stages", nargs="+", type=int, choices=range(4), default=[Pipeline.stages])
     p.add_argument("--partition", nargs="+", type=int, choices=(0, 1), default=[0])

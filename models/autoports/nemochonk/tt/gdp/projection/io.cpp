@@ -34,6 +34,12 @@ void kernel_main() {
     const uint32_t scan_xy = sync;
     sync += 6;
 #endif
+#ifdef NEMO_NEIGHBOR_X
+    const uint32_t peer = get_arg_val<uint32_t>(sync++);
+    const uint32_t arrival = get_semaphore(1);
+    auto peer_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrival);
+    const uint64_t notify = get_noc_addr(peer >> 16, peer & 65535, arrival);
+#endif
     for (uint32_t pass = first; pass < stop; ++pass) {
 #ifdef NEMO_GDP_K_BLOCK
         const uint32_t m = pass ? 2 : NEMO_GDP_K_BLOCK;
@@ -118,14 +124,42 @@ void kernel_main() {
                 // every helper's X ring. Its full-panel push wraps to base.
                 constexpr uint32_t slices = 16;
                 const auto cache_base = get_write_ptr(52);
+#ifdef NEMO_NEIGHBOR_X
+                const auto cache_tail = get_write_ptr(18);
+#endif
                 for (uint32_t col = 0; col < up; col += columns_per_slice) {
-                    for (uint32_t block = 0; block < 8; ++block) {
+#if defined(NEMO_NEIGHBOR_X) && NEMO_NEIGHBOR_X == 1
+                    if (col == 2) {
+                        noc_semaphore_wait_min(peer_ready, 1 + start / 128);
+                    }
+#endif
+                    for (uint32_t step = 0; step < 8; ++step) {
+#if defined(NEMO_NEIGHBOR_X) && NEMO_NEIGHBOR_X == 2
+                        // Reserve our cached half before the uncached half.
+                        // Each CB still receives its K slices in order.
+                        const uint32_t block = step ^ (index % 2);
+#else
+                        const uint32_t block = step;
+#endif
                         const uint32_t cb = activation_slot(cache_position(block, index % 2));
                         if (col && cb != 2) {
                             continue;
                         }
                         cb_reserve_back(cb, 3 * slices);
                         const auto dst = get_write_ptr(cb);
+#ifdef NEMO_NEIGHBOR_X
+                        if (cb == 2 && (col || NEMO_NEIGHBOR_X == 2)) {
+                            if (!col) {
+                                noc_semaphore_wait_min(peer_ready, start / 32 + block / 2 + 1);
+                            }
+                            constexpr uint32_t bytes = slices * 6144;
+                            uint32_t offset = block < 2 ? cache_base : cache_tail + (block / 2 - 1) * bytes;
+                            noc_async_read(get_noc_addr(peer >> 16, peer & 65535, offset), dst, bytes);
+                            noc_async_read_barrier();
+                            cb_push_back(cb, 3 * slices);
+                            continue;
+                        }
+#endif
 #ifdef NEMO_TWIN_X
                         if (!col) {
                             // Exactly one of these slices lives in CB2.
@@ -164,6 +198,12 @@ void kernel_main() {
                         }
                         noc_async_read_barrier();
                         cb_push_back(cb, 3 * slices);
+#ifdef NEMO_NEIGHBOR_X
+                        if (cb != 2 && (block >= 6 || NEMO_NEIGHBOR_X == 2)) {
+                            noc_semaphore_inc(notify, 1);
+                            noc_async_atomic_barrier();
+                        }
+#endif
                     }
                 }
 #else

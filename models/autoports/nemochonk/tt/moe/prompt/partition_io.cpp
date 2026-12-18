@@ -94,7 +94,7 @@ void kernel_main() {
     events::stamp(3);
     const auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(list);
 #if MOE_PAIRS
-    const uint32_t stream = 3 * bank + lane;
+    const uint32_t stream = 3 * (bank % assignment::banks) + lane;
 #else
     const uint32_t stream = lane;
 #endif
@@ -179,12 +179,19 @@ void kernel_main() {
 #endif
     events::stamp(4);
 #if MOE_PAIRS
-    // Each pair consumes a complete group, rotating the starting DRAM
-    // bank by pair. The W2 worker reverses this rotation on a single
-    // 64 KiB handoff, before consuming the K dimension in original order.
-    static_assert(MOE_GROUP == 32 && MOE_PACK_ROWS && ring % 8 == 0);
-    const uint32_t peer = get_arg_val<uint32_t>(4 + bank);
-    const auto credit = remote(peer, get_write_ptr(24));
+    // Rotate over a local subset of DRAM banks, then reassemble a
+    // full group in K order. Each owner receives its own channel for
+    // producer ready and consumer credits on the opposite projection.
+    constexpr auto banks = assignment::banks, owners = assignment::owners;
+    constexpr auto slots = ring / banks;
+    static_assert(MOE_GROUP == 32 && MOE_PACK_ROWS && ring % banks == 0);
+    auto peer = [&](uint32_t c) { return get_arg_val<uint32_t>(4 + c * banks + bank % banks); };
+    auto publish = [&]() {
+        for (uint32_t c = 0; c < owners; ++c) {
+            noc_semaphore_inc(remote(peer(c), get_write_ptr(24) + 16 * (bank / banks)), 1);
+        }
+        noc_async_atomic_barrier();
+    };
     for (uint32_t g = 0; g < groups; ++g) {
         if (g == groups / 4) {
             events::stamp(5);
@@ -200,7 +207,7 @@ void kernel_main() {
             // A 32-byte read from DRAM into a 32-byte face row can
             // select the other half of the 64-byte line. Transfer whole
             // rows, then permute in L1 or tilize on the unpacker.
-#if MOE_PAIRS == 2
+#if MOE_PAIRS >= 2
             const auto raw = dst;
 #else
             const auto raw = get_write_ptr(17);
@@ -220,27 +227,38 @@ void kernel_main() {
             }
             noc_async_read_barrier();
 #endif
+            if (g >= slots) {
+                for (uint32_t c = 0; c < owners; ++c) {
+                    noc_semaphore_wait_min(count(c), g + 1 - slots);
+                }
+            }
             cb_push_back(0, k);
-            cb_wait_front(16, 32);
-            noc_semaphore_inc(credit, 1);
+            cb_wait_front(16, 4 * banks);
+            publish();
+#if MOE_PAIRS <= 2
             noc_semaphore_wait_min(count(0), g + 1);
-            cb_pop_front(16, 32);
+#endif
+            cb_pop_front(16, 4 * banks);
         } else {
-            noc_semaphore_wait_min(count(0), g + 1);
-            const auto src = remote(peer, tiles + (g % (ring / 8)) * 65536);
-            if (!(NEMO_TIMING_MASK & 2) || g < 3) {
-                for (uint32_t b = 0; b < 8; ++b) {
-                    noc_async_read_one_packet(src + b * 8192, dst + (bank + b) % 8 * 8192, 8192);
+            for (uint32_t j = 0; j < owners; ++j) {
+                const uint32_t c = (bank / banks + j) % owners;
+                noc_semaphore_wait_min(count(c), g + 1);
+                const auto src = remote(peer(c), tiles + (g % slots) * banks * 8192);
+                if (!(NEMO_TIMING_MASK & 2) || g < 3) {
+                    for (uint32_t b = 0; b < banks; ++b) {
+                        const uint32_t target = c * banks + (bank + b) % banks;
+                        noc_async_read_one_packet(src + b * 8192, dst + target * 8192, 8192);
+                    }
                 }
             }
             noc_async_read_barrier();
-            noc_semaphore_inc(credit, 1);
+            publish();
             cb_push_back(0, k);
-            for (uint32_t b = 0; b < 8; ++b) {
+            for (uint32_t b = 0; b < banks; ++b) {
                 cb_wait_front(17, 3);
                 const auto src = get_read_ptr(17);
                 for (uint32_t i = 0; i < n; ++i) {
-                    auto addr = out.get_noc_addr(entry[2 + i]) + 192 * ((bank + b) % 8);
+                    auto addr = out.get_noc_addr(entry[2 + i]) + 192 * assignment::source(bank, b);
                     noc_async_write_one_packet(src + i * 192, addr, 192);
                 }
                 noc_async_write_barrier();
@@ -249,6 +267,11 @@ void kernel_main() {
 #ifdef NEMO_STREAM_TAIL
             ready(assignment::index(stream, g + 1));
 #endif
+        }
+    }
+    if constexpr (k == 24) {
+        for (uint32_t c = 0; c < owners; ++c) {
+            noc_semaphore_wait_min(count(c), groups);
         }
     }
     noc_async_atomic_barrier();

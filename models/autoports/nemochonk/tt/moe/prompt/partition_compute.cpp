@@ -19,6 +19,7 @@
 #endif
 
 #include "partition_probe.hpp"
+#include "assignment.hpp"
 void kernel_main() {
 #ifdef MOE_PAYLOAD
     projection::run();
@@ -56,9 +57,9 @@ void kernel_main() {
         static_assert(!pack_rows || MOE_GROUP == 32);
         pack_untilize_dest_init<3>(y);
     }
-    constexpr uint32_t banks = MOE_PAIRS ? 8 : 1;
+    constexpr uint32_t banks = assignment::banks;
     for (uint32_t g = 0; g < count * banks; ++g) {
-        constexpr uint32_t x = MOE_PAIRS == 2 && k == 24 ? 17 : 0;
+        constexpr uint32_t x = MOE_PAIRS >= 2 && k == 24 ? 17 : 0;
         if constexpr (x == 17) {
             if (g % banks == 0) {
                 cb_wait_front(0, k);
