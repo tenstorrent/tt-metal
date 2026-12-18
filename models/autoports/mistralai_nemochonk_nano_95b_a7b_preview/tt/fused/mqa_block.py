@@ -109,9 +109,7 @@ class MqaMixer:
                       retention_logits=list(head[1]), parity=parity, head_write=True, tail_write=False)
             hub.zcount = list(head[2]) if head[2] is not None else [0] * H
         self.hub = hub
-        L_h = landings.get("act", D // 32)
-        a_h = L_h.buffer_address()
-        cb_h = p1.cb("mqa.h", scores, ttnn.bfloat16, RT * (D // 32), tile=(R, 32), tensor=L_h)
+        cb_h, a_h, _ = landings.cb(p1, "act", D // 32, scores, cb_name="mqa.h")
         box, (bx0, by0), (bx1, by1) = _box(mesh, scores + [relay_core])
         s_act = p1.sem("mqa.act", box)
         s_relay = p1.sem("mqa.relay", [relay_core])
@@ -168,9 +166,7 @@ class MqaMixer:
         # ---------------- P3: wo
         self.p3 = p3 = FusedProgram(mesh, f"mqa_wo.p{parity}")
         hub3 = _HubAddrs(state, parity)  # addresses only: P3 has no hub role (a Hub would add CBs on idle cores)
-        L_o = landings.get("mqa_o", 1024 // 32)
-        a_o = L_o.buffer_address()
-        cb_o = p3.cb("mqa.o", scores, ttnn.bfloat16, RT * 32, tile=(R, 32), tensor=L_o)
+        cb_o, a_o, L_o = landings.cb(p3, "mqa_o", 1024 // 32, scores, cb_name="mqa.o")
         box3, (cx0, cy0), (cx1, cy1) = _box(mesh, scores + [relay_core])
         s_act3 = p3.sem("mqa.act3", box3)
         s_done = p3.sem("mqa.done", [relay_core])
@@ -216,7 +212,7 @@ class MqaMixer:
         _rows_role(p3, relay_core, cb_stage3, R, RT,
                    [1, NO_SEM, 0, a_o, 1024, B, io["out"].buffer_address(), 1, s_done],
                    [1, s_done, 1, a_o, 1, RT * 32 * tb, 1] + mc3.words(), "mqa.relay3")
-        p3.io_tensors += [io["out"], L_o]
+        p3.io_tensors += [io["out"]] + ([L_o] if L_o is not None else [])
         if weight_tensors is not None:
             st3.weight_tensor, st3.core_offset = weight_tensors[1]
             p3.io_tensors.append(st3.weight_tensor)
@@ -332,11 +328,10 @@ class MqaMixerFused:
         rows = sorted({y for x, y in mcores})
         row_rects = [(min(x for x, y in mcores if y == r), r, max(x for x, y in mcores if y == r), r) for r in rows]
 
-        L_act = landings.get("act", D // 32)
-        L_idx = landings.get("mqa_idx", 21, ttnn.float32)
-        L_qkv = landings.get("mqa_qkv", 48)
-        L_o = landings.get("mqa_o", 32)
-        a_act, a_idx, a_qkv, a_o = (t.buffer_address() for t in (L_act, L_idx, L_qkv, L_o))
+        act, a_act, L_act = landings.cb(prog, "act", D // 32, scores)
+        o_in, a_o, L_o = landings.cb(prog, "mqa_o", 32, scores, cb_name="o_in")
+        a_idx, L_idx = landings.raw(prog, "mqa_idx", 21, ttnn.float32)
+        a_qkv, L_qkv = landings.raw(prog, "mqa_qkv", 48)
         s_act = prog.sem("act", grid)  # h on every core (streamers, MQA role)
         s_o = prog.sem("o", grid)  # the attention rows on the streamers
         s_relay_act = prog.sem("relay_act", [relay_core])
@@ -347,8 +342,6 @@ class MqaMixerFused:
         rx, ry = noc_xy(mesh, relay_core)
 
         # ---- streamers: idx job then qkv job (same activation), then wo
-        act = prog.cb("act", scores, ttnn.bfloat16, RT * (D // 32), tile=(R, 32), tensor=L_act)
-        o_in = prog.cb("o_in", scores, ttnn.bfloat16, RT * 32, tile=(R, 32), tensor=L_o)
         out32 = prog.cb("out32", scores, ttnn.float32, 2 * RT * 2, tile=(R, 32))
         out16 = prog.cb("out16", scores, ttnn.bfloat16, 2 * RT * 2, tile=(R, 32))
         wqi, self.wqi_dep = qi_weight(w)
@@ -439,7 +432,7 @@ class MqaMixerFused:
             land=dict(act=(a_act, s_act, 1), idx=(a_idx, s_lidx, 1), qkv=(a_qkv, s_lqkv, 1),
                       out=(a_o, s_out, (relay_core.x, relay_core.y))),
             ln=MD.ln_consts(w, wqi=self.wqi_dep), io=io)
-        self.extra = list(self.stage.extra) + [L_act, L_idx, L_qkv, L_o]
+        self.extra = list(self.stage.extra) + [t for t in (L_act, L_idx, L_qkv, L_o) if t is not None]
 
         if weight_tensor is not None:
             st.weight_tensor, st.core_offset = weight_tensor

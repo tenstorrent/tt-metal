@@ -146,19 +146,17 @@ class GdpMixer:
         gx0, gy0 = noc_xy(mesh, grid[0])
         gx1, gy1 = noc_xy(mesh, grid[-1])
 
-        L_act = landings.get("act", D // 32)
-        L_wo = landings.get("gdp_wo", WO_K // 32)
+        act, a_act, _ = landings.cb(prog, "act", D // 32, scores)
+        wo_in, a_wo, _ = landings.cb(prog, "gdp_wo", WO_K // 32, scores, cb_name="wo_in")
         s_act = prog.sem("act", grid)
         s_wo = prog.sem("wo", grid)
         s_relay = prog.sem("relay", [relay_core])
-        act = prog.cb("act", scores, ttnn.bfloat16, RT * (D // 32), tile=(R, 32), tensor=L_act)
-        wo_in = prog.cb("wo_in", scores, ttnn.bfloat16, RT * (WO_K // 32), tile=(R, 32), tensor=L_wo)
         out_p = prog.cb("out_p", scores, ttnn.bfloat16, 2 * RT * 2, tile=(R, 32))
         out_w = prog.cb("out_w", scores, ttnn.float32, 2 * RT * 2, tile=(R, 32))
 
         # GDP role: p of every item unicast into the relay's copy of the gdp_wo landing
         rx, ry = noc_xy(mesh, relay_core)
-        wo_dest = Dest(0, rx, ry, rx, ry, L_wo.buffer_address(), s_relay, 1)
+        wo_dest = Dest(0, rx, ry, rx, ry, a_wo, s_relay, 1)
         land_counts = {}
         self.gdp = role = gr.GdpRole(prog, consts, slot_tab, batch=B, users_per_core=users_per_core,
                                      resident=gdp_resident, wo_dest=lambda chip: wo_dest,
@@ -283,16 +281,16 @@ class GdpMixer:
 
         # relay: waits for the 6 B item signals, then one multicast of the [B, 384] landing to the grid
         row_bytes = (WO_K // 32) * tb_act
-        relay_dest = Dest(1, gx0, gy0, gx1, gy1, L_wo.buffer_address(), s_wo, len(grid), 1, 0, 0, row_bytes)
+        relay_dest = Dest(1, gx0, gy0, gx1, gy1, a_wo, s_wo, len(grid), 1, 0, 0, row_bytes)
         # the hub's activation goes through the relay (one multicast to the grid instead of H)
         s_relay_act = prog.sem("relay_act", [relay_core])
-        wait1 = hub.act_via_relay(relay_core, lambda off: L_act.buffer_address() + off, s_relay_act)
-        act_dest = Dest(1, gx0, gy0, gx1, gy1, L_act.buffer_address(), s_act, len(grid), 1, 0, 0, 0)
+        wait1 = hub.act_via_relay(relay_core, lambda off: a_act + off, s_relay_act)
+        act_dest = Dest(1, gx0, gy0, gx1, gy1, a_act, s_act, len(grid), 1, 0, 0, 0)
         # s_relay is cumulative: the gathered projection entries first (all arrive before any item can finish),
         # then the 6 B item signals
-        relay_args = ([2 + self.n_gather] + wait1 + [L_act.buffer_address(), 1, RT * (D // 32) * tb_act, 1]
+        relay_args = ([2 + self.n_gather] + wait1 + [a_act, 1, RT * (D // 32) * tb_act, 1]
                       + act_dest.words() + gather_stages
-                      + [s_relay, gd.H_LOCAL * B + (gathered if gather else 0), L_wo.buffer_address(), RT, row_bytes,
+                      + [s_relay, gd.H_LOCAL * B + (gathered if gather else 0), a_wo, RT, row_bytes,
                          1] + relay_dest.words())
         nc_args = [n_nc] + nc_stages
         prog.add_role(Role("relay", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([relay_core])],

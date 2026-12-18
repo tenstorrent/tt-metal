@@ -16,6 +16,19 @@ import ttnn
 # absolute, so a device job can run from a snapshot worktree (tools/snapjob.sh) while this tree is edited
 KERNEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 MAX_CB = 32  # custom_mm and most compute APIs take CB ids 0..31
+NUM_CB = 64  # CB ids on Blackhole (ids >= MAX_CB: no compute API use; landing padding)
+CB_ALIGN = 64  # static CB address alignment (tt-metal allocate_dfb: the DRAM alignment)
+_CB_BASE = {}
+
+
+def cb_base(mesh) -> int:
+    """Address of the first static CB of a program (the allocator's L1 base: no persistent L1 in this process)."""
+    key = id(mesh)
+    if key not in _CB_BASE:
+        from ttnn._ttnn import reports
+
+        _CB_BASE[key] = int(reports.get_device_info(mesh).address_at_first_l1_cb_buffer)
+    return _CB_BASE[key]
 MAX_SEM = 16  # NUM_SEMAPHORES per core
 TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576, ttnn.uint32: 4096}
 NO_SEM = 0xFFFFFFFF
@@ -82,6 +95,8 @@ class CB:
     dtype: object
     tile: tuple
     tensor: object = None  # tensor-backed CB (address = tensor's)
+    landing: bool = False  # program landing: allocated first, on every kernel core of the program (FusedProgram.landing)
+    pad_id: int = -1  # landing: CB id of its padding copy on the program's other kernel cores (>= MAX_CB)
 
     def descriptor(self, chip_tensor=None):
         tile = ttnn.TileDescriptor(self.tile[0], self.tile[1], False)
@@ -148,11 +163,36 @@ class FusedProgram:
         self.trace_cores = None
         self.trace_slot = 0  # word offset per core into a shared step trace (StepTrace)
         self.io_tensors: list = []
+        self._land_end = 0  # bytes of landing CBs so far (from the CB base)
         self._next_cb = 0
         self._next_sem = 0
         self.chips = [ttnn.MeshCoordinate(0, c) for c in range(mesh.shape[1])]
 
     # ------------------------------------------------------------------ resources
+    def landing(self, name, dtype, pages, tile=(32, 32), page=None, consumers=()):
+        """A program-local landing: static CBs emitted before every other CB of the program, covering every kernel
+        core, so its address is the CB base plus the landings declared before it (the same on every core, known on
+        the host: remote writers get it as an argument like a resident's). It holds data produced and consumed
+        inside this program (L1 contract: no resident needed); a multicast over a rectangle may hit any kernel core.
+        `consumers`: cores that read it as a CB (id < MAX_CB, returned); the program's other kernel cores get a
+        padding CB of the same size with an id >= MAX_CB (stage roles use all 32 compute ids).
+        Returns (cb_id or None, address)."""
+        if name in self.cbs:
+            raise ValueError(f"CB {name} allocated twice")
+        page = page if page is not None else tile_bytes(dtype, tile[0])
+        size = page * pages
+        addr = cb_base(self.mesh) + self._land_end
+        self._land_end += -(-size // CB_ALIGN) * CB_ALIGN
+        nland = sum(1 for c in self.cbs.values() if c.landing)
+        cb_id = -1
+        if consumers:
+            mine = {(c.x, c.y) for c in consumers}
+            used = {i for o in self.cbs.values() if mine & {(c.x, c.y) for c in o.cores} for i in (o.id, o.pad_id)}
+            cb_id = next(i for i in range(MAX_CB - 1, -1, -1) if i not in used)
+        self.cbs[name] = CB(cb_id, name, list(consumers), page, pages, dtype, tile, None, landing=True,
+                            pad_id=NUM_CB - 1 - nland)
+        return (cb_id if consumers else None), addr
+
     def cb(self, name, cores, dtype, pages, tile=(32, 32), page=None, tensor=None, cb_id=None) -> int:
         if name in self.cbs:
             raise ValueError(f"CB {name} allocated twice")
@@ -319,7 +359,20 @@ class FusedProgram:
 
     def chip_descriptor(self, chip) -> ttnn.ProgramDescriptor:
         cbs = []
+        lands = [cb for cb in self.cbs.values() if cb.landing]
+        if lands:  # first, in declaration order, on every kernel core: addresses = CB base + prefix sums
+            allc = {(c.x, c.y): c for r in self.roles for c in r.cores}
+            for cb in lands:
+                mine = {(c.x, c.y) for c in cb.cores}
+                assert mine <= set(allc), f"landing {cb.name}: consumers outside the program's kernel cores"
+                if cb.cores:
+                    cbs.append(cb.descriptor())
+                rest = [c for k, c in allc.items() if k not in mine]
+                if rest:
+                    cbs.append(CB(cb.pad_id, cb.name + ".pad", rest, cb.page, cb.pages, cb.dtype, cb.tile).descriptor())
         for cb in self.cbs.values():
+            if cb.landing:
+                continue
             chip_tensor = None
             if cb.tensor is not None:
                 chip_tensor = ttnn.get_device_tensors(cb.tensor)[chip[1]]

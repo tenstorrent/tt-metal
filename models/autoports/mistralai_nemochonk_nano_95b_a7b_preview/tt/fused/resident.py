@@ -14,6 +14,10 @@ import ttnn
 from .hub import rows_for
 from .program import tile_bytes
 
+import os
+
+LANDING_MODE = os.environ.get("NCF_LANDINGS", "cb")
+
 
 def grid_cores(mesh):
     g = mesh.compute_with_storage_grid_size()
@@ -49,6 +53,25 @@ class Landings:
 
     def addr(self, name):
         return self.t[name][0].buffer_address()
+
+    # ---- per-program landings (L1 contract): NCF_LANDINGS=cb (default) puts a landing in the program's own static
+    # CBs (FusedProgram.landing: CB base + prefix, no resident); =resident keeps the grid-wide tensor above
+    def cb(self, prog, name, tiles, consumers, dtype=ttnn.bfloat16, cb_name=None):
+        """Landing `name` read as a CB by `consumers` -> (cb_id, address, tensor or None for io)."""
+        cb_name = cb_name or name
+        if LANDING_MODE == "cb":
+            cid, addr = prog.landing(cb_name, dtype, self.RT * tiles, tile=(self.R, 32), consumers=consumers)
+            return cid, addr, None
+        t = self.get(name, tiles, dtype)
+        cid = prog.cb(cb_name, consumers, dtype, self.RT * tiles, tile=(self.R, 32), tensor=t)
+        return cid, t.buffer_address(), t
+
+    def raw(self, prog, name, tiles, dtype=ttnn.bfloat16):
+        """Landing `name` addressed directly (not a CB) -> (address, tensor or None for io)."""
+        if LANDING_MODE == "cb":
+            return prog.landing(name, dtype, self.RT * tiles, tile=(self.R, 32))[1], None
+        t = self.get(name, tiles, dtype)
+        return t.buffer_address(), t
 
 
 class Rings:

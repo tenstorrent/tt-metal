@@ -112,14 +112,10 @@ class MoEFFN:
         tb = tile_bytes(ttnn.bfloat16, R)
         tb32 = tile_bytes(ttnn.float32, R)
 
-        # ---- landings (grid tensors: absolute addresses, writable from any role) and their CBs on the streamers
-        L_u = landings.get("act", D // 32)
-        L_g = landings.get("act_b", D // 32)
-        L_2 = landings.get(f"moe_act2_{TP}", K2)
-        a_u, a_g, a_2 = L_u.buffer_address(), L_g.buffer_address(), L_2.buffer_address()
-        cb_u = prog.cb("ffn.u", scores, ttnn.bfloat16, RT * (D // 32), tile=(R, 32), tensor=L_u)
-        cb_g = prog.cb("ffn.g", scores, ttnn.bfloat16, RT * (D // 32), tile=(R, 32), tensor=L_g)
-        cb_2 = prog.cb("ffn.a2", scores, ttnn.bfloat16, RT * K2, tile=(R, 32), tensor=L_2)
+        # ---- landings (program landings, resident.Landings.cb: fixed addresses, writable from any role) read as CBs
+        cb_u, a_u, _ = landings.cb(prog, "act", D // 32, scores, cb_name="ffn.u")
+        cb_g, a_g, _ = landings.cb(prog, "act_b", D // 32, scores, cb_name="ffn.g")
+        cb_2, a_2, _ = landings.cb(prog, f"moe_act2_{TP}", K2, scores, cb_name="ffn.a2")
         box_c = scores + [relay]
         xs, ys = [c.x for c in box_c], [c.y for c in box_c]
         box = [ttnn.CoreCoord(x, y) for y in range(min(ys), max(ys) + 1) for x in range(min(xs), max(xs) + 1)]
