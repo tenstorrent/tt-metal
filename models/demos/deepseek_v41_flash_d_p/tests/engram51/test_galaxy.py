@@ -1,0 +1,148 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+"""Standalone Galaxy prefill benchmark. See README.md to provision offline fixtures."""
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+import ttnn
+from models.demos.deepseek_v41_flash_d_p.reference.ngram import EngramHasher
+from models.demos.deepseek_v41_flash_d_p.tt import engram_device as ed
+
+from .oracle import CASES, N
+
+
+def emit(name, **data):
+    print("ENGRAM51 " + json.dumps({"kind": name, **data}), flush=True)
+
+
+def read_shards(t):
+    return [ttnn.to_torch(s) for s in ttnn.get_device_tensors(t)]
+
+
+def collect(t):
+    return torch.cat([v.reshape(160, -1).bfloat16() for v in read_shards(t)])
+
+
+def digest(x):
+    return hashlib.sha256(x.contiguous().view(torch.uint8).numpy()).hexdigest()
+
+
+def project(x, w):
+    cfg = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=(10, 10),
+        in0_block_w=4,
+        out_subblock_h=1,
+        out_subblock_w=4,
+        per_core_M=5,
+        per_core_N=8,
+        fuse_batch=True,
+        fused_activation=None,
+        mcast_in0=True,
+    )
+    kernel = ttnn.BlackholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+    )
+    return ttnn.matmul(x, w, program_config=cfg, compute_kernel_config=kernel, dtype=ttnn.bfloat16)
+
+
+@pytest.mark.skipif("ENGRAM51_RUN" not in os.environ, reason="Requires locally prepared Flash 1017 fixtures")
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params", [dict(l1_small_size=24576, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)], indirect=True
+)
+def test_galaxy(mesh_device):
+    mesh = mesh_device
+    cache = Path(os.environ["C"])
+
+    def load(name):
+        return torch.load(cache / (name + ".pt"), weights_only=True, map_location="cpu", mmap=True)
+
+    h = EngramHasher(**load("hash"))
+    tables = {}
+    for i, count in ((1, 384006168), (14, 384016682)):
+        table = tables[i] = ed.DeviceTable(mesh, count, i)
+        packed = np.memmap(cache / f"1017-L{i}.bin", mode="r", dtype=np.uint8, shape=(count, 272))
+        seconds = table.load(ed.resident_source(packed))
+        emit("setup", layer=i, upload_s=seconds)
+    lookup = ed.EngramLookup(mesh, h, tables, N)
+    hist = ed.new_history(mesh, 160000)
+    inputs = []
+    for name, start, valid in CASES:
+        data = load(name + "1")
+        tokens = ed.engine_ids(mesh, data["ids"], start, N)
+        tail = ed.new_tail(mesh, data["tail"] if name == "resume" else None)
+        inputs.append((tokens, hist, start, valid, tail))
+    hashes = {}
+    for k in (0, 0, 1, 2, 3, 0):
+        name, start, valid = CASES[k]
+        outputs, emb = lookup(*inputs[k])
+        ttnn.synchronize_device(mesh)
+        status = lookup.read_status()
+        assert not any(map(any, status)), status
+        for i in tables:
+            ref = load(f"{name}{i}")
+            got = collect(outputs[i])
+            assert got.shape == ref["rows"].shape
+            diff = got != ref["rows"]
+            emit("rows", case=name, layer=i, mismatches=int(diff.sum()), sha256=digest(got))
+            assert not diff.any(), diff.nonzero()[:8]
+            assert hashes.setdefault((name, i), digest(got)) == digest(got)
+        want = ref["ids"].clone()
+        want[valid:] = lookup.vocab - 1
+        for j, ids in enumerate(read_shards(emb)):
+            assert torch.equal(ids.flatten().long(), want.reshape(8, 640)[j // 4])
+        for ids in read_shards(hist):
+            assert torch.equal(ids.flatten().long()[start : start + valid], want[:valid])
+        assert all(int(t.flatten()[0]) == 0 for t in read_shards(inputs[k][4]))
+    emit("verified", workers=lookup.cores, links=lookup.links, rpp=lookup.rpp)
+
+    def run_lookup():
+        return lookup(*inputs[0])[0]
+
+    def measure(label, fn):
+        for _ in range(3):
+            fn()
+        ttnn.synchronize_device(mesh)
+        samples = []
+        for _ in range(int(os.environ.get("ENGRAM51_REPS", 20))):
+            begin = time.perf_counter_ns()
+            result = fn()
+            ttnn.synchronize_device(mesh)
+            samples.append((time.perf_counter_ns() - begin) / 1e6)
+            del result
+        emit("timing", stage=label, ms=samples)
+
+    measure("lookup", run_lookup)
+    weights = {}
+    for i in tables:
+        weights[i] = ttnn.from_torch(
+            load(f"w{i}").reshape(1, 1, 6144, 25600),
+            device=mesh,
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        y = collect(project(outputs[i], weights[i]))
+        assert torch.equal(y, collect(project(outputs[i], weights[i])))
+        got = y.float().flatten()
+        want = load(f"y{i}").float().flatten()
+        rel = float(torch.linalg.vector_norm(got - want) / torch.linalg.vector_norm(want))
+        pcc = float(torch.nn.functional.cosine_similarity(got - got.mean(), want - want.mean(), dim=0))
+        emit("projection", layer=i, pcc=pcc, relative_l2=rel, sha256=digest(y))
+        assert pcc >= 0.999 and rel <= 0.02
+        measure(f"wkv{i}", lambda: project(outputs[i], weights[i]))
+
+    def combined():
+        xs = run_lookup()
+        return [project(xs[i], weights[i]) for i in tables]
+
+    measure("combined", combined)
