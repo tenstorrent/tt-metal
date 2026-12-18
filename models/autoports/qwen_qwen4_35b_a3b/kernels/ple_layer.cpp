@@ -136,28 +136,14 @@ FORCE_INLINE void make_runs(uint32_t mask, RowRuns& rr) {
     }
 }
 
-// write_pages for bf16 conv-state tiles, but only the user rows of the active mask: the bytes of the other rows in
-// DRAM are never written (bit-exact "unchanged").
-FORCE_INLINE void write_pages_masked(
-    uint32_t base,
-    uint32_t cb,
-    uint32_t slot0,
-    uint32_t p0,
-    uint32_t n,
-    uint32_t stride,
-    uint32_t mask,
-    const RowRuns& rr) {
-    if (mask == 0xFFFFFFFFu) {
-        write_pages(base, cb, slot0, p0, n, stride);
-        return;
-    }
-    const InterleavedAddrGenFast<true> g{
-        .bank_base_address = base, .page_size = 2048, .data_format = DataFormat::Float16_b};
+// In L1: copy the active rows (runs) of tiles [src, src+n) of cb_s into tiles [dst, dst+n) of cb_d (NOC reads of
+// this core's own L1; full-tile DRAM writes afterwards, so inactive rows keep their old bytes exactly: small partial
+// DRAM writes were tried and slow the whole program by ~30 us).
+FORCE_INLINE void copy_rows(uint32_t cb_s, uint32_t src, uint32_t cb_d, uint32_t dst, uint32_t n, const RowRuns& rr) {
     for (uint32_t i = 0; i < n; i++) {
-        const uint32_t l1 = get_read_ptr(cb) + (slot0 + i) * 2048;
-        const uint64_t dst = g.get_noc_addr(p0 + i * stride);
+        const uint32_t ls = get_read_ptr(cb_s) + (src + i) * 2048, ld = get_read_ptr(cb_d) + (dst + i) * 2048;
         for (uint32_t q = 0; q < rr.n; q++) {
-            noc_async_write_one_packet(l1 + rr.off[q], dst + rr.off[q], rr.len[q]);
+            noc_async_read(get_noc_addr(ls + rr.off[q]), ld + rr.off[q], rr.len[q]);
         }
     }
 }
@@ -365,12 +351,24 @@ void kernel_main() {
         stamp<cb_ts>(4);
         // conv state shift, part 1: rows 0..7 <- old rows 1..8 (independent of the compute). WLATE and every slot
         // active: after the partial is sent, in the window where DRAM idles (hub math), instead of during the weight
-        // stream (-9 us). With a partial mask the many small row writes stay early, where the BRISC is idle.
-        const bool late = WLATE && act == 0xFFFFFFFFu;
+        // stream (-9 us). With a partial mask: build new row t in L1 slot t (old row t with the active rows of old
+        // row t+1; ascending, so slot t+1 is still old), once the TRISC is done reading cb_st (cp pushed), then write
+        // full tiles: inactive rows get their own old bytes back.
+        const bool all = act == 0xFFFFFFFFu;
+        const bool late = WLATE && all;
         auto shift_rows = [&]() {
             cb_wait_front(cb_st, 36);
+            if (all) {
+                for (uint32_t r = 0; r < 8; r++) {
+                    write_pages(ca(A_ST), cb_st, (r + 1) * 4, r * 256 + j, 4, 64);
+                }
+                return;
+            }
+            cb_wait_front(cb_cp, 4);  // TRISC has finished with cb_st
             for (uint32_t r = 0; r < 8; r++) {
-                write_pages_masked(ca(A_ST), cb_st, (r + 1) * 4, r * 256 + j, 4, 64, act, rr);
+                copy_rows(cb_st, (r + 1) * 4, cb_st, r * 4, 4, rr);
+                noc_async_read_barrier();
+                write_pages(ca(A_ST), cb_st, r * 4, r * 256 + j, 4, 64);
             }
         };
         if (!late) {
@@ -404,7 +402,14 @@ void kernel_main() {
         stamp<cb_ts>(6);
         // state row 8 <- cin; hout
         cb_wait_front(cb_cinb, 4);
-        write_pages_masked(ca(A_ST), cb_cinb, 0, 8 * 256 + j, 4, 64, act, rr);
+        if (all) {
+            write_pages(ca(A_ST), cb_cinb, 0, 8 * 256 + j, 4, 64);
+        } else {
+            // new row 8 = old row 8 (slot 8, untouched above) with the active rows of cin
+            copy_rows(cb_cinb, 0, cb_st, 32, 4, rr);
+            noc_async_read_barrier();
+            write_pages(ca(A_ST), cb_st, 32, 8 * 256 + j, 4, 64);
+        }
         cb_wait_front(cb_out, 4);
         write_pages(ca(A_OUT), cb_out, 0, j, 4, 64);
         noc_async_write_barrier();
