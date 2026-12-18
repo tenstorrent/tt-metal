@@ -62,6 +62,7 @@ def main():
         ttft = time.perf_counter() - t
         nxt = int(lg[0, 0].argmax())
         gen = [nxt]
+        print(f"[stage] prefill done ({1e3 * ttft:.1f} ms), first token {nxt}", flush=True)
         # decode: step 0 reloads, then steady steps; read N after submitting N+1 (async pattern)
         steps, outs = [], []
         tstart = time.perf_counter()
@@ -82,6 +83,9 @@ def main():
                 reset_sampling_state=first,
             )
             outs.append(o)
+            if i < 3:
+                ttnn.synchronize_device(mesh)
+                print(f"[stage] decode step {i} done", flush=True)
             if len(outs) >= 2:
                 prev = outs.pop(0)
                 gen.append(int(ad.process_decode_output_host(prev, is_tokens=True)[0, 0]))

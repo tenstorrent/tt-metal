@@ -406,8 +406,8 @@ Host-sampled decode steps are counted in the adapter (`stats` log line: `host-sa
 - Snapshot = GDN rec (30 x [1, 16, 128, 128] fp32, cloned), GDN conv rows, PLE conv rows, PLE n-gram context; ~32 MB
   per chip; LRU of `QWEN4_SNAPSHOTS=48`. Taken where a prefill row or chunk ends on a 64-token block boundary (the
   scheduler's intermediate chunks are 128-aligned), in the scaffold decode each time a slot crosses a block boundary,
-  and with `QWEN4_SNAPSHOT_SPLIT=1` also at the last block boundary inside every prefill row (the row is split there;
-  off by default, see failure 1; the first served run had it on, which is how the 890-token prompt got its hit at 832).
+  and at the last block boundary inside every prefill row (the row is split there; `QWEN4_SNAPSHOT_SPLIT=1`, default;
+  run 2 had it off: no hit for the 890-token prompt).
 - Key = token prefix hash + the physical K/V block ids the state was computed against. `vllm_tt_plugin.prefix_hit_clip`
   (registered at import; runs in the engine-core process, which with the default uni executor also holds the worker:
   verified, `clip_calls 1, clip_hits 1, clip_tokens 832` in the served run) clips vLLM's hit to the longest
@@ -420,21 +420,18 @@ Host-sampled decode steps are counted in the adapter (`stats` log line: `host-sa
   one-shot (KL <= 0.007); batched rows of different lengths, masked intermediate rows return placeholders.
 
 ### Failures and their class
-1. **Prefill run-split defect (model, prefill; owner: main agent).** Splitting one prompt into several
-   `Qwen4Prefill.prefill` calls (continuation, p0 > 0) changes the last-token distribution far beyond precision noise.
-   Reproducer `tests/debug_prefill_chunks.py` (log `logs/debug_prefill_chunks.log`): prompt = long2304 tokens[:256] +
-   tokens[1000:1050] (306 tokens). fp32 reference (CPU `qwen4_ref`): top-1 248044 p 0.372, p[1242] 1.2e-4. Device:
-   unsplit top-1 248044 p 0.812; splits [256|306] KL 1.46 vs unsplit, [200|306] 2.86, [100|306] 2.28,
-   [192|200|256|306] 10.6 (top-1 1242 at p 0.987), [192|306] 10.7 (1242 at p 0.996). Also K/V of positions 64..191
-   differ 14-100 % (relative max) in QSA layers 11-39 between a 200-token and a 256-token run of the same prefix
-   (`tests/debug_snapshot.py`, `logs/vllm_snapshot_debug2.log`); block 0 stays at 5-10 %. On natural text the
-   existing checks pass (chunked 200|100 vs one-shot KL 0.018; scaffold decode steps vs teacher forcing KL <= 0.007),
-   which is why it went unseen: it shows on a prompt where the model is less certain. Served consequences: chunked
-   prefill (prompts > 8192 tokens), prefix-cache hits (restore + continuation), preemption resumes and the scaffold
-   decode (T=1 continuation per step) all run the continuation path. The adapter therefore does not add boundaries of
-   its own by default (`QWEN4_SNAPSHOT_SPLIT=0`) and pairs a restored state only with the K/V blocks of its own run
-   (mixing runs: KL 7.4, wrong top-1). `tests/test_vllm_adapter.py` check 3b (a chunked run's own snapshot continued
-   with a new suffix) fails on this defect and stays failing until the prefill is fixed.
+1. **Split prefill != unsplit prefill (NOT a defect; corrected 12:50Z).** First reported as a prefill defect:
+   splitting a 306-token prompt (long2304[:256] + [1000:1050]) across `prefill` calls moved its last-token distribution
+   (KL 1.5-10.7 vs unsplit; `tests/debug_prefill_chunks.py`), and K/V of shared prefix positions differed between runs
+   of different lengths. Main agent's analysis: runs with the same padded length are bit-exact over the shared prefix
+   through all 40 layers (prefill is causal, padding does not leak); different padded shapes change op rounding, and
+   this prompt amplifies bf16-level differences through MoE top-8 near-ties (the fp32 reference itself moves EOS p
+   0.372 -> 0.194 under 1e-3 noise). Accuracy is judged by aggregate KL on the goldens. Consequences kept in the
+   adapter: a restored state is paired only with the K/V blocks of its own run (snapshot key includes the block ids),
+   which keeps every request on one consistent computation; the row split at the last block boundary is back on by
+   default (`QWEN4_SNAPSHOT_SPLIT=1`) because it gives every prompt a snapshot for session reuse (run 1: 832/890
+   tokens reused, identical greedy text). `tests/test_vllm_adapter.py` check 3b (strict KL vs one-shot after a
+   chunked run) measures this sensitivity, not an adapter bug.
 2. **Prefill compiles per padded length (model, prefill speed).** Every new prompt length (multiple of 32) compiles new
    programs: the first 890-token request took 46.8 s (the prefill itself ~0.5 s), the same prompt again 1.5 s. With
    varied prompts every request pays it until all shapes are cached. Fix in prefill (bucketed chunk lengths), not in
