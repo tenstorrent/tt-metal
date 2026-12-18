@@ -1696,3 +1696,29 @@ exponents matched the original mapping, including odd partial pairs,
 L1 cache misses and the transition at position 32768. The extra barrier
 runs only when staging and follows the existing cache write barrier.
 Long contexts pay a per-address test of the staging bit.
+
+### B1 asynchronous index-key reads
+
+Estimate 0.10 h. The tp_digits job 1797603113 spent 190.26 µs on
+the 1M scan and 27.02 µs at 32768. BRISC waited for scores for
+82.24 µs and 13.48 µs respectively. At 512 GB/s the 64 MiB TP shard
+and 8 MiB local stream each need at least 131.07 and 16.38 µs.
+The 128 blocks at 1M each cost 1024 cycles for four HiFi4 matrix
+products or 97.09 µs of compute per worker at 1.35 GHz. Target
+15–30 µs at 1M and 2–5 µs at 32K. Keep two 8192-byte key requests
+outstanding on each score worker with a separate transaction ID
+for each slot. Use the same four-slot 32 KiB key queue as heads_tag.
+For tp_stream restrict the pair buffer to its true maximum. Up to
+65535 keys each of 64 workers handles at most 1024 positions.
+Longer contexts divide the 32-key pages across four ranks and then
+64 workers. At 1M this is only 4096 positions per worker. The later
+TP merge needs 128. At that capacity the reduction in pair scratch
+saves 96 KiB per worker for a net 80 KiB saving.
+
+Implementation and host checks took 0.02 h. The compiled worker
+partition functions covered all 255852736 participating stripes
+at every count from 1 to 1048576. A state enumeration checked 57027
+queue states across zero to 128 key pages, including all page ring
+wraps. No read slot could be reused before its consumer released it.
+Compare tp_digits against tp_stream or all_digits against all_stream
+with projection schedule 2. These are opt-in modes.

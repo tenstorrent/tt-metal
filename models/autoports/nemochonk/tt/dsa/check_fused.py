@@ -139,7 +139,7 @@ def run(mesh, args):
                         "us per core: projections + table, scores, local select, TP wait, global select, attention, total",
                         marks[:, :64, :7],
                     )
-                    if mode.endswith("_digits") or mode in (
+                    if mode.endswith(("_digits", "_stream")) or mode in (
                         "dual_prefix",
                         "dual_query",
                         "dual_group",
@@ -226,6 +226,7 @@ def main():
             "group_digits",
             "tag_digits",
             "all_digits",
+            "all_stream",
             "tp",
             "shared",
             "tp_shared",
@@ -239,6 +240,7 @@ def main():
             "tp_filter",
             "tp_filter_dual",
             "tp_digits",
+            "tp_stream",
             "tp_dual",
             "tp_pair",
             "tp_both",
@@ -272,6 +274,7 @@ def main():
         "group_digits",
         "tag_digits",
         "all_digits",
+        "all_stream",
         "tp",
         "tp_shared",
         "shared",
@@ -281,6 +284,7 @@ def main():
         "tp_filter",
         "tp_filter_dual",
         "tp_digits",
+        "tp_stream",
     }
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

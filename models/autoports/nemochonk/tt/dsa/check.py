@@ -404,11 +404,13 @@ def main():
             "group_digits",
             "tag_digits",
             "all_digits",
+            "all_stream",
             "tp",
             "shared",
             "tp_shared",
             "tp_filter_dual",
             "tp_digits",
+            "tp_stream",
             "owners",
         ),
     )

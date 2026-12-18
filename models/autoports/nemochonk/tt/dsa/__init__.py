@@ -99,6 +99,15 @@ def bind(
         index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
         if block_size % 32:
             index_mode = "base"
+    stream = index_mode in ("all_stream", "tp_stream")
+    if index_mode == "all_stream":
+        index_mode = "all_digits"
+    if index_mode == "tp_stream":
+        # With TP_MINIMUM=65536 the local search needs at most
+        # 1024 entries, the TP4 search divides pages again by 4
+        # and the second pass holds only 128 pairs per worker.
+        stripe = max(min(stripe, 1024), -(-stripe // 128) * 32)
+        index_mode = "tp_digits"
     tp_digits = index_mode == "tp_digits"
     if tp_digits:
         index_mode = "all_digits"
@@ -153,7 +162,7 @@ def bind(
         cb(36, 1),
         cb(37, 1 + (table_bytes + 2047) // 2048),
         cb(38, 4),
-        cb(39, 16 if tagged else 8),
+        cb(39, 16 if tagged or stream else 8),
         cb(40, 4),
         cb(41, 4),
         cb(42, 4, fp),
@@ -183,7 +192,7 @@ def bind(
         cache_options.append(("FILTER_INDEX", "1"))
     if bins:
         cache_options.append(("DSA_BIN_RANGES", "1"))
-    if tagged:
+    if tagged or stream:
         cache_options.append(("TAGGED_INDEX", "1"))
     if paired:
         assert not cache.TILED_INDEX, "Paired scoring uses a separate tilization buffer"
