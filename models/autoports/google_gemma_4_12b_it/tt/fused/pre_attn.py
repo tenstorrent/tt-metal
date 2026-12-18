@@ -336,6 +336,7 @@ def build_program(
     fidelity=ttnn.MathFidelity.HiFi2,
     kv8=None,
     pre_want=0,
+    ring_blocks=None,
 ):
     """kv8: (k8, v8) from kv8_tensors: also write the bfp8 new K/V rows for P2's fused cache update.
     pre_want: nonzero = take the ring blocks the previous program (this layer's predecessor's P4, build_program's
@@ -346,6 +347,7 @@ def build_program(
     t16, t32 = th * 64, th * 128
     gam = W.gam(th)
     tb, bt, nbuf, page_bytes, pages = ring_geometry(W.wdtype, block_tiles, num_bufs)
+    ring_blocks = ring_blocks or nbuf  # ring size in blocks; nbuf - 1 reads in flight
 
     (rx0, ry0), (rx1, ry1) = RECT
     rect = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(rx0, ry0), ttnn.CoreCoord(rx1, ry1))})
@@ -370,7 +372,7 @@ def build_program(
     bf, f32 = ttnn.bfloat16, ttnn.float32
     nt = 2 * MAXU
     cbs = [
-        cbd(CB_W, W.wdtype, tb, bt * nbuf, wcrs, tiny=False),  # first: at the L1 address P4's CB_PRE preloads
+        cbd(CB_W, W.wdtype, tb, bt * ring_blocks, wcrs, tiny=False),  # first: the L1 address P4 preloads
         cbd(CB_X, bf, t16, KTX, rect.merge(fcrs)),
         cbd(CB_Y, f32, t32, nt, wcrs),
         cbd(CB_SQ, f32, t32, nt, wcrs),
@@ -445,7 +447,7 @@ def build_program(
             kernel_source=f"{KDIR}/p4_reader.cpp",
             source_type=FILE,
             core_ranges=wcrs,
-            compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf, CB_POS],
+            compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf, CB_POS, ring_blocks],
             runtime_args=rd_rt,
             defines=[("PRE_IN", "1")],
             config=DM(processor=P1, noc=N0),

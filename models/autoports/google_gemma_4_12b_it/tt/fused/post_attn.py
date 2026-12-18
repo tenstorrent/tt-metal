@@ -222,11 +222,15 @@ def build_program(
     prof=None,
     th=32,
     pre=None,
+    ring_blocks=None,
 ):
     """th: activation tile height (rows per tile, >= batch): 1, 2, 4, 8, 16 or 32.
-    pre: (W1, tag, k, p1_nbuf): preload the first k blocks of the next layer's P1 weight stream (pre_attn weights
-    W1, same block geometry) into the L1 of that P1's ring after this program's own weights (p4_reader.cpp
-    PRE_OUT); the next P1 takes them only if it finds tag there."""
+    ring_blocks: weight ring size in blocks (default num_bufs); num_bufs - 1 reads stay in flight.
+    pre: (W1, tag, k, p1_ring): preload the first k blocks of the next layer's P1 weight stream (pre_attn weights
+    W1, same block geometry, a ring of p1_ring blocks) into this program's ring once its own weights are consumed
+    (the ring is the first CB here and in P1: same L1 address; p4_reader.cpp PRE_OUT); the next P1 takes them
+    only if it finds tag there."""
+    ring_blocks = ring_blocks or num_bufs
     assert th in (1, 2, 4, 8, 16, 32) and 1 <= batch <= min(th, 16)
     ws, banks = workers()
     kto = W.kto
@@ -275,12 +279,11 @@ def build_program(
         return ttnn.CBDescriptor(total_size=page * ntiles, core_ranges=cores, format_descriptors=[fmt])
 
     bf, f32 = ttnn.bfloat16, ttnn.float32
-    # CB_PRE first: it lands at the L1 address of the next P1's ring, also its program's first CB
-    cbs = [cbd(CB_PRE, W.wdtype, tb, bt * pre[3], wcrs, tiny=False)] if pre is not None else []
-    cbs += [
+    assert pre is None or pre[3] <= ring_blocks
+    cbs = [
+        cbd(CB_W, W.wdtype, tb, bt * ring_blocks, wcrs, tiny=False),  # first: at the L1 address of the next P1's ring
         cbd(CB_A, bf, 2048, KTH, rect_f),
         cbd(CB_X, bf, 2048, KTX, rect_fr),
-        cbd(CB_W, W.wdtype, tb, bt * nbuf, wcrs, tiny=False),
         cbd(CB_OUT, bf, 2048, NC, wcrs),
         cbd(CB_REM, bf, 2048, NC, wcrs),
         cbd(CB_XRES, f32, 4096, NC, wcrs),
@@ -468,8 +471,8 @@ def build_program(
                 kernel_source=f"{KDIR}/p4_reader.cpp",
                 source_type=FILE,
                 core_ranges=wcrs,
-                compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf, CB_PROF]
-                + ([CB_PRE, pre[3]] if pre is not None else []),
+                compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf, CB_PROF, ring_blocks]
+                + ([pre[3]] if pre is not None else []),
                 runtime_args=rd_rt,
                 defines=rdef,
                 config=DM(processor=P1, noc=N0),

@@ -115,8 +115,11 @@ ABLATE = set(filter(None, os.environ.get("DM_ABLATE", "").split(",")))  # timing
 # P4 of layer i fills the first PRELOAD_K blocks of layer i + 1's P1 weight ring after its own weights (DRAM is idle
 # in P4's all-reduce / norm tail); that P1 starts with them in L1 (p4_reader.cpp PRE_OUT / PRE_IN)
 PRELOAD = os.environ.get("GEMMA4_PRELOAD", "1") == "1"
-PRELOAD_K = int(os.environ.get("GEMMA4_PRELOAD_K", "11"))
-P1_NBUF = 12
+PRELOAD_K = int(os.environ.get("GEMMA4_PRELOAD_K", "14"))
+# weight ring sizes in 20-tile blocks (11 reads in flight either way): deep rings keep DRAM streaming through
+# P4's O -> gate/up exchange and P1's wait for x
+P4_RING = int(os.environ.get("GEMMA4_P4_RING", "24"))
+P1_RING = int(os.environ.get("GEMMA4_P1_RING", "24"))
 PRE_TAG0 = 0x50000
 
 
@@ -183,13 +186,25 @@ class DecodeLayer:
         pre_on = PRELOAD and "p1" not in ABLATE and "p4" not in ABLATE
         want = PRE_TAG0 + self.i if (pre_on and self.has_prev) else 0
         pr1 = p1.build_program(
-            self.mesh, self.pre, bk.xb[parity], rope, bk.pos, q, k, v, bk.B, bk.th, kv8=kv8, pre_want=want
+            self.mesh,
+            self.pre,
+            bk.xb[parity],
+            rope,
+            bk.pos,
+            q,
+            k,
+            v,
+            bk.B,
+            bk.th,
+            kv8=kv8,
+            pre_want=want,
+            ring_blocks=P1_RING,
         )
         io1 = [bk.xb[parity], rope, bk.pos, q, k, v, self.pre.w, self.pre.gam(bk.th)] + (list(kv8) if kv8 else [])
         attn = bk.attn[self.kind]
         xres, xo, xob = bk.xf[parity], bk.xf[1 - parity], bk.xb[1 - parity]
         nx = self.next_layer
-        assert not (pre_on and nx) or (P4_BLOCK == 20 and PRELOAD_K < P1_NBUF), "preload: P1's ring geometry"
+        assert not (pre_on and nx) or (P4_BLOCK == 20 and PRELOAD_K < P1_RING <= P4_RING), "preload: ring geometry"
         # GEMMA4_P4_PROF_LAYER=i: layer i's P4 writes its stage stamps (tests/test_post_attn.py show_prof) to self.p4prof
         prof = None
         if os.environ.get("GEMMA4_P4_PROF_LAYER") == str(self.i):
@@ -214,7 +229,8 @@ class DecodeLayer:
             num_bufs=P4_NBUF,
             block_tiles=P4_BLOCK,
             prof=prof,
-            pre=(nx.pre, PRE_TAG0 + nx.i, PRELOAD_K, P1_NBUF) if (pre_on and nx is not None) else None,
+            pre=(nx.pre, PRE_TAG0 + nx.i, PRELOAD_K, P1_RING) if (pre_on and nx is not None) else None,
+            ring_blocks=P4_RING,
         )
         io4 = [attn, xres, xo, xob, self.post.w["o"], self.post.w["gu"], self.post.w["d"], self.post.gam(bk.th)]
         io4 += [nx.pre.w] if (pre_on and nx is not None) else []
