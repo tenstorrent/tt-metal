@@ -90,7 +90,9 @@ class Rows:
     KV cache blocks of ``block_size`` tokens (the serving launch's 1024 by default): request r owns ``bpu`` attention
     pages, a destination, a checkpoint and a spare block per GDN group."""
 
-    def __init__(self, mesh_device, monkeypatch, n_layers, n, bmax=BMAX, block_size=1024, ctx=CTX):
+    def __init__(self, mesh_device, monkeypatch, n_layers, n, bmax=BMAX, block_size=1024, ctx=None):
+        # Read at call time: a test that raises this module's CTX gets pages for its longer requests.
+        ctx = CTX if ctx is None else ctx
         stub_vllm_if_missing(monkeypatch)
         from models.demos.blackhole.qwen36.tt.qwen36_vllm import Qwen36ForCausalLM
 
