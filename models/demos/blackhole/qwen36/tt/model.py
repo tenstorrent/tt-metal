@@ -2662,7 +2662,8 @@ class Qwen36Model:
         overwritten by its replay. Also compiles the logits of a prefill whose last chunk is a big one. No set on a
         single device, or when the model's max_seq_len, the page table or the KV cache holds fewer tokens than one big
         chunk: then no prefill has a whole big chunk, and the paged SDPA would pad a shorter page table with a device
-        ttnn.zeros, a host write that a capture cannot hold. Idempotent."""
+        ttnn.zeros, a host write that a capture cannot hold. No set either when the big chunk is not a multiple (> 1)
+        of the prepared set's chunk size and of the KV block size. Idempotent."""
         big = self._PREFILL_BIG_CHUNK
         if self.num_devices < 2:
             return
@@ -2677,6 +2678,15 @@ class Qwen36Model:
         if self._big_chunk_value("_chunked_prepared_key") == key:
             return
         block_size = get_block_size(self._paged_kv_caches)
+        # _prefill_traced_chunked_tp covers a segment's full chunks with whole big chunks, then whole small chunks,
+        # and stages whole page-table blocks per replay; any other big chunk size would skip rows.
+        small = int(self._chunked_chunk_size)
+        if big <= small or big % small or big % block_size:
+            logger.info(
+                f"Big prefill chunk trace skipped: {big} rows is not a multiple (> 1) of the {small}-row chunk "
+                f"and of the {block_size}-token block"
+            )
+            return
         tokens = min(int(page_table.shape[-1]), int(self._paged_kv_caches[0][0].shape[0])) * block_size
         if min(tokens, int(self.args.max_seq_len)) < big:
             logger.info(

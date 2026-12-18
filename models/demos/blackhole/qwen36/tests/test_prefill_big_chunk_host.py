@@ -20,6 +20,7 @@ from models.demos.blackhole.qwen36.tests.test_masked_prefill_trace_host import (
     _model,
     device_calls,
 )
+from models.demos.blackhole.qwen36.tt import model as qwen36_model
 
 BIG = 8192
 BIG_SET = {
@@ -248,6 +249,22 @@ def test_prepare_big_skips_a_model_that_never_prefills_a_big_block(monkeypatch, 
     assert m.prefill_big_chunk_size == 0
     m.record_prefill_trace_chunked_big("mesh")
     assert not any(c[0] == "record" for c in device_calls), why
+
+
+@pytest.mark.parametrize(
+    "chunk, block",
+    [(3072, 1024), (BIG, 1024), (2048, 3072)],
+    ids=["big-not-a-multiple-of-the-chunk", "chunk-as-big-as-the-big-one", "big-not-a-multiple-of-the-block"],
+)
+def test_prepare_big_skips_a_big_chunk_the_full_chunks_cannot_tile(monkeypatch, device_calls, chunk, block):
+    """_prefill_traced_chunked_tp covers a segment's full chunks with whole big chunks, then whole chunks of the
+    prepared set, and stages whole KV blocks per replay: any other big chunk would leave rows unwritten."""
+    m = _preparable(monkeypatch, device_calls)
+    m._chunked_chunk_size = chunk
+    monkeypatch.setattr(qwen36_model, "get_block_size", lambda caches: block)
+    m.prepare_prefill_trace_chunked_big("mesh", torch.zeros(1, 32, dtype=torch.int32))
+    assert not any(c[0] in ("prepare", "forward") for c in device_calls)
+    assert m.prefill_big_chunk_size == 0 and m._chunked_chunk_size == chunk
 
 
 def test_re_preparing_the_2048_row_set_releases_the_big_set(monkeypatch, device_calls):
