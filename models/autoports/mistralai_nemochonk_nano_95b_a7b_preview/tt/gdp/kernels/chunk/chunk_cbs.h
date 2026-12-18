@@ -33,7 +33,6 @@ constexpr uint32_t cb_rs = 26;    // fp32 1
 constexpr uint32_t cb_q = 27;     // bf16 4: Q rows (p3)
 constexpr uint32_t cb_sc = 28;    // fp32 8 UnpackToDestFp32: S^T at the chunk start (p3)
 constexpr uint32_t cb_gx = 29;    // fp32 UnpackToDestFp32 (reader): exact gate tiles (chunk_dm.h gate_tiles_p1 / _p3)
-constexpr uint32_t cb_kraw = 30;  // bf16 (reader scratch): the j-major K (12) and V (6) source tiles
 // phase 2 (scan)
 constexpr uint32_t cb_s = 0;      // fp32 4 UnpackToDestFp32: S^T column vt (exact)
 constexpr uint32_t cb_ain = 1;    // fp32 16: A
