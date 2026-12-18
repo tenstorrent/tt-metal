@@ -29,6 +29,12 @@ from models.demos.blackhole.qwen36.tt import tp_common as tpc
         # a small grid splits less
         (1024, 64, (128, 4)),
         (512, 64, (64, 4)),
+        # P150 (11x10, 44 and 22 Q chunks): the 256-row call splits without the read batches
+        (8192, 110, (128, 2)),
+        (1024, 110, (128, 4)),
+        (512, 110, (64, 4)),
+        (256, 110, (32, 4)),
+        (128, 110, (32, 5)),
     ],
 )
 def test_policy(rows, n_cores, want):

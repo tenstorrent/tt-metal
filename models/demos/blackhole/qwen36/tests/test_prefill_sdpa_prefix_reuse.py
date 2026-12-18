@@ -4,9 +4,10 @@
 leave every byte of a prefill unchanged.
 
 Qwen36ForCausalLM.prefill_forward (eager, 2048-token chunks) prefills four rows whose masked tails sit after a
-2048- or 4096-token prefix: 128- and 256-token buckets (32-row Q chunks with K/V read batches), a 1024-token bucket
-and 2048-token chunks (one Q chunk per core). The logits, the attention K and V of the rows' pages and
-the GDN state they leave must match the same step with every call at its own Q chunk and prefix_reuse 0.
+2048- or 4096-token prefix: a 128-token bucket (32-row Q chunks with K/V read batches), a 256-token bucket (32-row Q
+chunks, with K/V read batches on a 12x10 grid but not on the 11x10 grid of a P150), a 1024-token bucket and 2048-token
+chunks (one Q chunk per core). The logits, the attention K and V of the rows' pages and the GDN state they leave must
+match the same step with every call at its own Q chunk and prefix_reuse 0.
 
     MESH_DEVICE=P150x8 HF_MODEL=<Qwen3.8-27B dir> pytest models/demos/blackhole/qwen36/tests/test_prefill_sdpa_prefix_reuse.py
 """
