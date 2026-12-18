@@ -98,7 +98,7 @@ class DSA:
             if self.long_shards and rows == 512 and context >= 262144 and metadata is not None:
                 # T512 instances still run in sequence for longer prompts.
                 # Preserve exact ordering across the short suffix buckets.
-                assert self.hybrid and not self.paired and self.long_shards in (4, 6)
+                assert self.hybrid and self.long_shards in (4, 6)
                 sharing = (8, self.long_shards)
                 options.update(
                     split_index=True,

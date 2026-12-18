@@ -56,8 +56,8 @@ def main():
     if a.split_merge and not a.long_shards:
         p.error("--split-merge requires --long-shards")
     if a.long_shards:
-        if not a.hybrid or a.paired:
-            p.error("--long-shards requires --hybrid and excludes --paired")
+        if not a.hybrid:
+            p.error("--long-shards requires --hybrid")
         DSA.long_shards = a.long_shards
     if a.l1_qnorm:
         ProjectionPair.dsa_mode = 3

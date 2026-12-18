@@ -160,7 +160,6 @@ void kernel_main() {
             uint32_t sizes[4] = {}, threshold[4] = {};
             Counters counters;
             // The upper four rows use the second 64 KiB of selector scratch.
-            // Dequeue one score tile behind reads to maintain forward progress.
             const auto ingest = [&](uint32_t k) {
                 cb_wait_front(SECOND_LOGITS, 1);
                 invalidate_l1_cache();
@@ -207,6 +206,16 @@ void kernel_main() {
                 cb_pop_front(SECOND_LOGITS, 1);
             };
 #endif
+#if defined(SPLIT_INDEX) || defined(SPLIT_DIRECT)
+            // Paired matmul waits for both keys before either score
+            // becomes available. Keep that many reads ahead of consume.
+#ifdef PAIRED_SCORES
+            constexpr uint32_t delay = 64;
+#else
+            constexpr uint32_t delay = 32;
+#endif
+            uint32_t next = lo;
+#endif
             for (uint32_t k = lo; k < hi; k += 32) {
                 cb_reserve_back(IK_RM, 4);
                 const auto dst = get_write_ptr(IK_RM);
@@ -224,28 +233,33 @@ void kernel_main() {
                     zero(dst + n * 256, (32 - n) * 256);
                 }
 #ifdef SPLIT_DIRECT
-                if (both && k > lo) {
-                    consume_odd(k - 32);
+                if (both && k >= lo + delay) {
+                    consume_odd(next);
+                    next += 32;
                 }
 #endif
 #ifdef PREFETCH_INDEX
                 // The preceding tile needs no more keys. Its compaction
                 // can run while these eight bank requests are in flight.
-                if (k > lo) {
-                    ingest(k - 32);
+                if (k >= lo + delay) {
+                    ingest(next);
+                    next += 32;
                 }
 #endif
                 noc_async_read_barrier();
                 cb_push_back(IK_RM, 4);
 #if defined(SPLIT_INDEX) && !defined(PREFETCH_INDEX)
-                if (k > lo) {
-                    ingest(k - 32);
+                if (k >= lo + delay) {
+                    ingest(next);
+                    next += 32;
                 }
 #endif
             }
 #ifdef SPLIT_DIRECT
             if (both) {
-                consume_odd(lo + 32 * (index_tiles(hi - lo) - 1));
+                for (; next < hi; next += 32) {
+                    consume_odd(next);
+                }
                 const auto gate = words(get_semaphore(4));
                 noc_semaphore_set(gate, 1);
                 noc_semaphore_wait(gate, 2);
@@ -255,7 +269,9 @@ void kernel_main() {
             }
 #endif
 #ifdef SPLIT_INDEX
-            ingest(lo + 32 * (index_tiles(hi - lo) - 1));
+            for (; next < hi; next += 32) {
+                ingest(next);
+            }
             noc_semaphore_set(words(get_semaphore(4)), 1);
 #ifdef SPLIT_MERGE
             cb_wait_front(MERGE_READY, 1);

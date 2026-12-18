@@ -101,13 +101,16 @@ ALWI void rank_scores(uint32_t count, bool both) {
     cb_wait_front(WEIGHTS, 1);
     uint32_t k = 0;
 #ifdef PAIRED_SCORES
-    // K_T is only used by the subsequent attention stage. It holds two
-    // consecutive rows of index-key tiles without growing the L1 footprint.
+    // K_T holds two consecutive rows of index keys. This variant
+    // keeps K_T separate from the selector's scratch allocation.
     static_assert(EPOCH >= TOKENS);
     for (; k + 32 < count; k += 64) {
         tilize_rows<IK_RM, K_T, 4, 2>();
         configure(K_T, IQ, LOGITS);
         cb_reserve_back(LOGITS, 2);
+        if (both) {
+            cb_reserve_back(SECOND_LOGITS, 2);
+        }
         tile_regs_acquire();
         matmul_init(IQ, K_T, 1);
         for (uint32_t n = 0; n < 2; ++n) {
@@ -122,6 +125,9 @@ ALWI void rank_scores(uint32_t count, bool both) {
         MATH((_llk_math_eltwise_unary_sfpu_params_(blend<32>, 1, VectorMode::R)));
         pack_result<LOGITS, 2>();
         cb_push_back(LOGITS, 2);
+        if (both) {
+            cb_push_back(SECOND_LOGITS, 2);
+        }
         cb_pop_front(K_T, 8);
     }
 #endif

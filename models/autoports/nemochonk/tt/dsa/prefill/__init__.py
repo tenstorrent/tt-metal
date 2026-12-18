@@ -114,12 +114,12 @@ def bind(
         assert own_queries
         aliases[18].append(35)
     if split_index:
-        assert queries == 8 and compact and not paired and n // shards * cluster >= tokens
+        assert queries == 8 and compact and n // shards * cluster >= tokens
     if split_merge:
         assert trim_merge and split_index
         aliases[0] = [37, 38]
     if split_direct:
-        assert direct and not paired and not split_index
+        assert direct and not split_index
     if split_index or split_direct:
         aliases.setdefault(7, []).append(34)
 
