@@ -63,6 +63,21 @@ HYB_LLK_SHIM void hyb_llk_unpack_reconfig_data_format_srca_impl_(
         unpack_src_format, unpack_dst_format, tile_size, tensor_shape);
 }
 
+// Legacy face_r_dim/num_faces overload: maps the shape like the LLK one and reuses the copy above.
+template <bool is_fp32_dest_acc_en, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
+inline void hyb_llk_unpack_reconfig_data_format_srca_impl_(
+    const std::uint32_t unpack_src_format,
+    const std::uint32_t unpack_dst_format,
+    const std::uint32_t tile_size,
+    const std::uint32_t unpack_face_r_dim,
+    const std::uint32_t unpack_num_faces) {
+    hyb_llk_unpack_reconfig_data_format_srca_impl_<is_fp32_dest_acc_en, dim_stride_target, skip_int8>(
+        unpack_src_format,
+        unpack_dst_format,
+        tile_size,
+        ckernel::tensor_shape_from_num_faces(unpack_face_r_dim, unpack_num_faces));
+}
+
 #define _llk_unpack_reconfig_data_format_srca_impl_ hyb_llk_unpack_reconfig_data_format_srca_impl_
 
 #include "llk_io_unpack.h"
