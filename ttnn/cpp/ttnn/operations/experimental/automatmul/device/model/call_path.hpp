@@ -35,6 +35,9 @@ std::optional<uint32_t> call_cb_room(uint32_t room);
 struct CallPlan {
     PlanC plan;
     bool half32 = false;  // the 16-row view of a 32-row input (faces 0-1), its rows 16-31 written as zeros
+    // NAT13: a row-major output (epi.rm) served by the tiled plan and ttnn's to_layout after it (priced cheaper than
+    // the native 1D / 2D row-major plan, rm_after_us): the caller converts
+    bool rm_tiled = false;
 };
 // automatmul._matmul's planning on an interleaved call: the plan for the input's tile height, and at M <= 16 with
 // 32-row tiles also the 16-row view (half32), the cheaper one
@@ -72,6 +75,12 @@ inline double conversion_us(double in_bytes, double out_bytes) {
         }
     }
     return s;
+}
+// NAT13: ttnn's to_layout(ROW_MAJOR) of the [M, out_N] output (the row-major call's tiled route): one conversion op
+// over the bytes it reads and writes, as every conversion route
+inline double rm_after_us(uint32_t M, uint32_t out_N, Dt odt) {
+    const double ob = double(hw::dt_tile_bytes(odt, 32)) / 1024.0;
+    return conversion_us(2.0 * double(M) * double(out_N) * ob, 0.0);
 }
 // NAT: a bias added after the call (modes without the fused bias: 2D / 1D / ROWS): one eltwise op over the output,
 // priced as a conversion of its bytes read and written [A: the add runs at the conversion rate]

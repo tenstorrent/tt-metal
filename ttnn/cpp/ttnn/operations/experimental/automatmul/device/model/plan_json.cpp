@@ -200,9 +200,10 @@ void fields(PlanC& p, F&& fn) {
 
 template <class F>
 void fields(CallPlan& p, F&& fn) {
-    auto& [plan, half32] = p;
+    auto& [plan, half32, rm_tiled] = p;
     fn("plan", plan);
     fn("half32", half32);
+    fn("rm_tiled", rm_tiled);  // NAT13
 }
 
 template <class F>

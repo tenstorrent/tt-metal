@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
@@ -70,6 +71,38 @@ std::optional<uint32_t> call_cb_room(uint32_t room) {
 CallPlan plan_call(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
     const Force& force, bool in_l1, bool out_l1) {
+    if (epi.rm) {
+        // NAT13 (DESIGN.md "Row-major output"; nothing slower than the head's route): the tiled route (the best plan of
+        // any family, then to_layout) is planned first; the native 1D / 2D row-major walk is bounded by its price, so
+        // only a cheaper row-major plan is priced in full. A tie keeps the native one (no op after the call).
+        CostEpi et = epi;
+        et.rm = false;
+        std::optional<CallPlan> tiled;
+        try {
+            tiled = plan_call(w, et, cb_room, M, th, force, in_l1, out_l1);
+        } catch (const std::invalid_argument&) {
+        }
+        const uint32_t out_N = hw::is_pair(epi.act) ? w.N / 2 : w.N;
+        const double bound = tiled ? (tiled->plan.t_us + rm_after_us(M, out_N, epi.odt)) * (1.0 + 1e-12) : std::numeric_limits<double>::infinity();
+        try {
+            CostEpi e = epi;
+            e.half32 = false;
+            Planner pl(w, e, cb_room);
+            if (tiled) {
+                pl.bound0 = bound;
+            }
+            CallPlan r{pl.plan(M, th, force, in_l1, out_l1).first, false, false};
+            if (r.plan.t_us <= bound) {  // (a forced family ignores bound0)
+                return r;
+            }
+        } catch (const std::invalid_argument&) {  // (nothing under the bound, or no row-major plan at all)
+            if (!tiled) {
+                throw;
+            }
+        }
+        tiled->rm_tiled = true;
+        return *tiled;
+    }
     CostEpi e = epi;
     e.half32 = false;
     Planner pl(w, e, cb_room);

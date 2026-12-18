@@ -546,7 +546,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     // Per (P, cs, ks) the variant kept is the cheapest, or within TIE the one vpref prefers (DESIGN §2.0 "Ties":
     // onerect > split > aside, then activation on NoC1, then spread over compact).
     std::stable_sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.lb < b.lb; });
-    double best = INF;
+    double best = bound0.value_or(INF);  // (NAT13: the row-major call's tiled route, plan_call)
     bool others = others0 || (tiles_only && fnone);  // NAT: 1D / 2D at any M for a weight read tile by tile
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> order;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::tuple<double, Detail, BandsVariant, bands::Shape5>> st;
